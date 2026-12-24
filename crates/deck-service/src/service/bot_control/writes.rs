@@ -31,7 +31,8 @@ use super::ideas::{IdeaRow, IdeaState};
 use super::issuance::{Verdict, ledger_item};
 use super::ledger::{
     AUTO_MERGE_OFF, AUTO_MERGE_ON, Attempt, AttemptState, HELD_LABEL_OFF, HELD_LABEL_ON,
-    IssuanceKind, IssuanceRow, IssuanceState, QUEUE_LABEL_OFF, UPDATE_BRANCH, fingerprint,
+    IDEA_COLUMN, ISSUE_COMMENT, ISSUE_LABEL, IssuanceKind, IssuanceRow, IssuanceState,
+    QUEUE_LABEL_OFF, UPDATE_BRANCH, fingerprint,
 };
 use super::machine::{self, Audit, Ctx};
 use super::ops::{conflict, fenced, sha256_hex};
@@ -55,7 +56,7 @@ const PAUSING_FAST_SECS: i64 = 300;
 const CREATE_RETRY_SECS: i64 = 30;
 const CREATE_RETRY_MAX_SECS: i64 = 3600;
 /// Issue を目印で探すときの、送った時刻からの余裕。
-const SEARCH_MARGIN_SECS: i64 = 3600;
+pub(super) const SEARCH_MARGIN_SECS: i64 = 3600;
 /// 「Update branch」で GitHub が作るコミットのコミッター。
 const WEB_FLOW: &str = "web-flow";
 
@@ -159,6 +160,15 @@ pub(crate) struct NewIssue<'a> {
     /// いないときだけ作る。
     pub idea: Option<&'a str>,
     pub permit: u64,
+    /// 自動でやり直す要求。断られ続けるほど、間をあける。
+    pub paced: bool,
+}
+
+/// Issue を作れなかった。
+pub(crate) enum NotCreated {
+    /// 停止・保護などで、着手を断った。何も送っていない。
+    Held(ApiError),
+    Failed(SourceError),
 }
 
 /// 書き込みの結果。`Applied` でなければ、呼ぶ側はこの件の残りの操作をやめ、やり終えた印を付けない。
@@ -206,12 +216,12 @@ struct Plan<'a> {
     gate: Gate,
 }
 
-fn repo_id(repo: &RepoRef) -> String {
+pub(super) fn repo_id(repo: &RepoRef) -> String {
     scope::canonical_repo(&format!("{}/{}", repo.owner, repo.name))
 }
 
 /// `repo_id` から読み取りに使う形へ戻す。
-fn repo_ref(id: Option<&str>) -> Option<RepoRef> {
+pub(super) fn repo_ref(id: Option<&str>) -> Option<RepoRef> {
     let (owner, name) = id?.split_once('/')?;
     Some(RepoRef {
         owner: owner.into(),
@@ -238,7 +248,11 @@ impl Service {
     // ---- 着手 ----
 
     /// `Running` の書き込みを許すか（`bot.lock` の中で呼ぶ）。許すなら、今の世代を返す。
-    fn bot_write_gate(&self, item_scope: &BotScope, permit: u64) -> Result<u64, ApiError> {
+    pub(super) fn bot_write_gate(
+        &self,
+        item_scope: &BotScope,
+        permit: u64,
+    ) -> Result<u64, ApiError> {
         let (state, _) = self.bot_read().map_err(internal)?;
         if !self.bot_running() || state.phase != BotPhase::Running {
             return Err(fenced());
@@ -285,7 +299,7 @@ impl Service {
             .is_ok()
     }
 
-    fn bot_save_row(&self, row: &IssuanceRow) -> Result<(), ApiError> {
+    pub(super) fn bot_save_row(&self, row: &IssuanceRow) -> Result<(), ApiError> {
         self.bot_write_docs(
             &[],
             vec![(
@@ -297,7 +311,7 @@ impl Service {
     }
 
     /// 結果を書けないまま残った「送信中」を、結果不明にする（送っている最中のものは変えない）。
-    fn bot_settle_lost_sending(&self, row: &mut IssuanceRow) {
+    pub(super) fn bot_settle_lost_sending(&self, row: &mut IssuanceRow) {
         if !lock(&self.bot.inflight).contains(&row.operation_id) {
             row.turn(
                 AttemptState::Sending,
@@ -406,7 +420,7 @@ impl Service {
     }
 
     /// 試行を1つ持つ新しい行。種類ごとの欄は呼ぶ側が入れる。
-    fn bot_new_row(
+    pub(super) fn bot_new_row(
         &self,
         repo: String,
         print: String,
@@ -731,8 +745,23 @@ impl Service {
         new: &NewIssue<'_>,
         send: impl FnOnce(&str) -> Result<IdeaIssue, SourceError>,
     ) -> Result<u32, Tracked> {
+        self.bot_try_create(new, send).map_err(|error| match error {
+            NotCreated::Held(error) => held(&error),
+            NotCreated::Failed(error) => match IssueResult::of(&error) {
+                IssueResult::Indeterminate(why) => Tracked::Indeterminate(why),
+                _ => Tracked::NotSent(error.to_string()),
+            },
+        })
+    }
+
+    /// [`Self::bot_create_issue`] の中身。
+    pub(super) fn bot_try_create(
+        &self,
+        new: &NewIssue<'_>,
+        send: impl FnOnce(&str) -> Result<IdeaIssue, SourceError>,
+    ) -> Result<u32, NotCreated> {
         self.bot_boundary("write:issue-create");
-        let (ticket, marker) = match self.bot_create_begin(new).map_err(|e| held(&e))? {
+        let (ticket, marker) = match self.bot_create_begin(new).map_err(NotCreated::Held)? {
             CreateStart::Send(ticket, marker) => (ticket, marker),
             CreateStart::Known(number) => return Ok(number),
         };
@@ -746,13 +775,8 @@ impl Service {
                 Ok(issue.number.0)
             }
             Err(error) => {
-                let result = IssueResult::of(&error);
-                let tracked = match &result {
-                    IssueResult::Indeterminate(why) => Tracked::Indeterminate(why.clone()),
-                    _ => Tracked::NotSent(error.to_string()),
-                };
-                self.bot_issue_finish(&ticket, result);
-                Err(tracked)
+                self.bot_issue_finish(&ticket, IssueResult::of(&error));
+                Err(NotCreated::Failed(error))
             }
         }
     }
@@ -792,10 +816,11 @@ impl Service {
             }
             Some(mut row) => {
                 let wait = create_wait(&row.attempts);
-                if row
-                    .attempts
-                    .last()
-                    .is_some_and(|last| elapsed(last.at, now) < wait)
+                if new.paced
+                    && row
+                        .attempts
+                        .last()
+                        .is_some_and(|last| elapsed(last.at, now) < wait)
                 {
                     return Err(conflict(
                         "bot_pause_handoff_unresolved",
@@ -885,8 +910,18 @@ impl Service {
         if row.kind == IssuanceKind::IssueCreate {
             return self.bot_find_request(row, &repo);
         }
+        if row.is_op(ISSUE_COMMENT) {
+            return self.bot_reconcile_comment(row, &repo);
+        }
         let operation = row.operation.as_deref().unwrap_or("");
         let number = row.pr.unwrap_or_default();
+        if operation == IDEA_COLUMN || operation.starts_with(ISSUE_LABEL) {
+            return Verdict::Unresolved(format!(
+                "Issue #{number} の {operation}: 送った結果が分からない。あとから反映されることがないと\
+                 確かめる方法がない（停止は取り消しで抜ける。取り消したあと、このリポジトリへの bot の書き込みは\
+                 止まったままになる）"
+            ));
+        }
         let what = format!("PR #{number} の {operation}");
         if !matches!(operation, UPDATE_BRANCH | AUTO_MERGE_ON) {
             return Verdict::Unresolved(format!(
@@ -1015,9 +1050,7 @@ impl Service {
         let mut closed = Vec::new();
         for row in self.bot_issuance_open_rows()? {
             // ラベルには終端がないので、読んでも閉じられない。
-            let checkable = row.kind == IssuanceKind::IssueCreate
-                || row.is_op(UPDATE_BRANCH)
-                || row.is_op(AUTO_MERGE_ON);
+            let checkable = row.searched() || row.is_op(UPDATE_BRANCH) || row.is_op(AUTO_MERGE_ON);
             let every = recheck_wait(&row, now);
             let recent = lock(&self.bot.checked)
                 .get(&row.operation_id)
@@ -1116,10 +1149,10 @@ fn create_wait(attempts: &[Attempt]) -> i64 {
     }
 }
 
-/// `Running` の間に、開いた行を照合し直すまでの間隔。Issue の作成は、行を作ったあとの Issue と PR を全部読んで探すので、
+/// `Running` の間に、開いた行を照合し直すまでの間隔。Issue の作成とコメントは、行を作ったあとのものを全部読んで探すので、
 /// 日がたつほど重い。送ってから1日を過ぎたら、過ぎた時間に合わせて延ばす（停止の途中は [`pausing_wait`]）。
 fn recheck_wait(row: &IssuanceRow, now: Timestamp) -> i64 {
-    if row.kind != IssuanceKind::IssueCreate {
+    if !row.searched() {
         return RECHECK_SECS;
     }
     let sent = row.attempts.last().map_or(row.created_at, |a| a.at);
@@ -1130,7 +1163,7 @@ fn recheck_wait(row: &IssuanceRow, now: Timestamp) -> i64 {
 /// [`PAUSING_FAST_SECS`] のあとは延ばす。
 pub(super) fn pausing_wait(row: &IssuanceRow, since: Option<Timestamp>, now: Timestamp) -> i64 {
     let sent = row.attempts.last().map_or(row.created_at, |a| a.at);
-    let old = row.kind == IssuanceKind::IssueCreate && elapsed(sent, now) > FIND_REQUEST_FAST_SECS;
+    let old = row.searched() && elapsed(sent, now) > FIND_REQUEST_FAST_SECS;
     let long = since.is_some_and(|since| elapsed(since, now) > PAUSING_FAST_SECS);
     match old && long {
         true => RECHECK_SECS,

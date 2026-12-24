@@ -5,7 +5,8 @@
 //! - **きっかけ**：前の取得から変わった項目。Issue が閉じた（作業の列が Done になった）ことと、PR が
 //!   merge か close されたこと。閉じた Issue の作業は、Project の Status によらず Done になる
 //!   （deck-sources）。きっかけのあった Track は、つないだ Issue がみな Done で、開いた PR が残って
-//!   いなければ Done にする。Refs の PR を merge しても、Issue が開いていれば動かさない。
+//!   いなければ Done にする。Refs の PR を merge しても、Issue が開いていれば動かさない。残った Track は、
+//!   続きがあるかを bot に聞く（`track_leftover.rs`、#808）。
 //! - **見直し**（#379）：きっかけを取りこぼした Track を拾う。PR の merge と Issue のクローズが別の回に
 //!   なったときや、サービスが止まっている間に merge されたとき。Todo・作業中・Preview の Track で、
 //!   つないだ Issue がみな Done、開いた PR がなく、つないだ PR が1つ以上 merge 済みなら Done にする。
@@ -44,7 +45,8 @@ pub(in crate::service) fn mark_manual_move(before: Column, track: &mut Track) {
     }
 }
 
-fn kept_open(track: &Track) -> bool {
+/// 手で Done から出した印があるか。
+pub(in crate::service) fn kept_open(track: &Track) -> bool {
     track.tags.iter().any(|tag| tag.0 == KEEP_OPEN_TAG)
 }
 

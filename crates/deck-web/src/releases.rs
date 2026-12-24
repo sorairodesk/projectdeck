@@ -12,7 +12,8 @@ use crate::cards::ago;
 
 /// 集めている間と、PR を作っている間に取り直す間隔（ミリ秒）。
 const POLL_MS: i32 = 3000;
-/// PR を作るのをサービスが間をあけて試し直している間と、一覧の取得に失敗したあとの間隔（ミリ秒）。
+/// PR を作るのをサービスが間をあけて試し直している間、一覧の取得に失敗したあと、帯を開いている間の間隔
+/// （ミリ秒）。
 const SLOW_MS: i32 = 20_000;
 
 /// `GET /v2/release-candidates` のパスと問い合わせ文字列。
@@ -42,8 +43,9 @@ fn creating(repo: &ReleaseRepo) -> bool {
 }
 
 /// 次に取り直すまでの長さ。取り直さなくてよければ `None`。`list` は最後に取れた一覧、`failed` はそのあとの
-/// 取得に失敗したか。
-pub fn wait_ms(list: Option<&ReleaseList>, failed: bool) -> Option<i32> {
+/// 取得に失敗したか。`open` は帯を開いているか：bot が集め始めたことも、集められなかったことも、サービスから
+/// 知らせが届かない。
+pub fn wait_ms(list: Option<&ReleaseList>, failed: bool, open: bool) -> Option<i32> {
     let Some(list) = list else {
         return failed.then_some(SLOW_MS);
     };
@@ -54,7 +56,7 @@ pub fn wait_ms(list: Option<&ReleaseList>, failed: bool) -> Option<i32> {
         true => Some(POLL_MS),
         false => None,
     });
-    waits.min().or(failed.then_some(SLOW_MS))
+    waits.min().or((failed || open).then_some(SLOW_MS))
 }
 
 /// 開いている、main への PR を作るかの判断待ち。答えると変わるので、変わったら一覧を取り直す。
@@ -233,7 +235,7 @@ mod tests {
         let row = shown(&list);
         assert_eq!(row.start, ("材料を作る", true));
         assert!(row.status.is_empty() && row.facts.is_empty() && row.material.is_none());
-        assert_eq!(wait_ms(Some(&list), false), None);
+        assert_eq!(wait_ms(Some(&list), false, false), None);
     }
 
     #[test]
@@ -244,12 +246,12 @@ mod tests {
         );
         // 取り直しに失敗しても、続ける。
         for failed in [false, true] {
-            assert_eq!(wait_ms(Some(&running), failed), Some(POLL_MS));
+            assert_eq!(wait_ms(Some(&running), failed, true), Some(POLL_MS));
         }
         assert_eq!(shown(&running).start, ("集めています…", false));
         assert_eq!(heading(&running), "main に入れる：材料を集めています…");
         let creating = list(serde_json::Value::Null, latest("creating"));
-        assert_eq!(wait_ms(Some(&creating), false), Some(POLL_MS));
+        assert_eq!(wait_ms(Some(&creating), false, true), Some(POLL_MS));
         assert!(!shown(&creating).start.1);
     }
 
@@ -258,7 +260,7 @@ mod tests {
         let mut retry = latest("creating");
         retry["error"] = "つながらない".into();
         let list = list(serde_json::Value::Null, retry);
-        assert_eq!(wait_ms(Some(&list), false), Some(SLOW_MS));
+        assert_eq!(wait_ms(Some(&list), false, false), Some(SLOW_MS));
         let status = shown(&list).status.join("\n");
         assert!(
             status.contains("試し直しています：つながらない"),
@@ -269,8 +271,8 @@ mod tests {
 
     #[test]
     fn the_first_fetch_is_tried_again() {
-        assert_eq!(wait_ms(None, false), None);
-        assert_eq!(wait_ms(None, true), Some(SLOW_MS));
+        assert_eq!(wait_ms(None, false, false), None);
+        assert_eq!(wait_ms(None, true, false), Some(SLOW_MS));
     }
 
     #[test]
@@ -279,8 +281,9 @@ mod tests {
             serde_json::json!({ "started_at": AT, "finished_at": AT }),
             latest("waiting"),
         );
-        assert_eq!(wait_ms(Some(&list), false), None);
-        assert_eq!(wait_ms(Some(&list), true), Some(SLOW_MS));
+        assert_eq!(wait_ms(Some(&list), false, false), None);
+        assert_eq!(wait_ms(Some(&list), true, false), Some(SLOW_MS));
+        assert_eq!(wait_ms(Some(&list), false, true), Some(SLOW_MS));
         let row = shown(&list);
         assert_eq!(row.ask, Some(AttentionId("release:1".into())));
         assert_eq!(row.material, row.ask);

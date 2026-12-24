@@ -635,6 +635,35 @@ async fn only_the_local_runs_are_resolved_by_a_restart_in_the_middle_of_a_pause(
     assert_eq!(left(&h), []);
 }
 
+/// 同じ会話に、サービスの PC の実行と別の端末の実行があるとき、前者が終わったら、理由は「別の端末」に変わる
+/// （#1186）。
+#[tokio::test]
+async fn the_reason_turns_to_the_other_machine_once_the_local_run_ends() {
+    let place = Place::new();
+    let (h, port) = place.start(&host("b1", ExecMode::Ready, "/a.service", 10));
+    let here = FakeSupervisor::alive();
+    port.register(run_of("both", StartedBy::Bot, here.clone()))
+        .unwrap();
+    run_outside(&port, "both", StartedBy::Bot);
+    pause_bot(&h);
+    let reason = || {
+        h.service.bot_drive().unwrap();
+        let mut left = h.service.bot_status().unwrap().unresolved;
+        assert_eq!(left.len(), 1, "{left:?}");
+        let left = left.pop().unwrap();
+        (left.code, left.detail)
+    };
+    let (code, detail) = reason();
+    assert_eq!(code, "bot_pause_stop_evidence_timeout");
+    assert!(!detail.contains("別の端末"), "{detail}");
+    here.set_observation(deck_agent::Observation::ExitedAndReaped(
+        deck_agent::FAKE_PROOF,
+    ));
+    let (code, detail) = reason();
+    assert_eq!(code, far().0);
+    assert!(detail.contains("別の端末"), "{detail}");
+}
+
 /// 所有者の確認で外れた保護の監査。証明とは別の名前で残る。
 fn confirmed(place: &Place) -> serde_json::Value {
     let released = place.audits("local_hold_released").pop().unwrap();

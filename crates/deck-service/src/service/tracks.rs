@@ -20,7 +20,7 @@ mod progress;
 mod triage;
 
 pub(super) use done::finish_tracks;
-pub(in crate::service) use done::mark_manual_move;
+pub(in crate::service) use done::{kept_open, mark_manual_move};
 pub(super) use progress::ProgressMemory;
 pub(in crate::service) use progress::column_name;
 pub(in crate::service) use progress::{

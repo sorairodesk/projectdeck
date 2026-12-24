@@ -115,6 +115,11 @@ impl Tracer {
         }
     }
 
+    /// 始まって、まだ終わっていないターンがある。
+    pub(crate) fn turn_is_open(&self) -> bool {
+        self.turn.is_some()
+    }
+
     fn turn_id(&self) -> Option<TurnId> {
         self.turn.as_ref().and_then(|span| span.turn_id.clone())
     }

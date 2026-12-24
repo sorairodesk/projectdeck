@@ -127,25 +127,29 @@ fn LoadedBand(shared: Shared, project: ProjectId) -> impl IntoView {
         error: RwSignal::new(None),
         material: RwSignal::new(None),
     };
-    // 集めている間・PR を作っている間・取得に失敗したあとだけ、待って取り直す。待つのは1つだけにする。
-    let sleeping = StoredValue::new(false);
+    let open = RwSignal::new(false);
+    // 集めている間・PR を作っている間・取得に失敗したあと・開いている間だけ、待って取り直す。待つのは1つだけにし、
+    // もっと短い待ちが要るようになったら（開いている間に集め始めた）、それに替える。中身は待ちの番号と長さ。
+    let sleeping = StoredValue::new((0_u32, i32::MAX));
     effect(move |_| {
         let failed = loaded.error.with(Option::is_some);
         let wait = loaded
             .data
-            .with(|list| logic::wait_ms(list.as_ref(), failed));
-        let Some(wait) = wait.filter(|_| !sleeping.get_value()) else {
+            .with(|list| logic::wait_ms(list.as_ref(), failed, open.get()));
+        let (last, waiting) = sleeping.get_value();
+        let Some(wait) = wait.filter(|wait| *wait < waiting) else {
             return;
         };
-        sleeping.set_value(true);
+        let turn = last.wrapping_add(1);
+        sleeping.set_value((turn, wait));
         spawn_local(async move {
             client::sleep(wait).await;
-            if sleeping.try_set_value(false).is_none() {
+            if sleeping.try_get_value() == Some((turn, wait)) {
+                sleeping.set_value((turn, i32::MAX));
                 band.again.try_update(|n| *n += 1);
             }
         });
     });
-    let open = RwSignal::new(false);
     // まとめて1つで描く。信号ごとに分けると、そのぶん WASM が大きくなる（要素は使い回されるので、焦点は残る）。
     move || {
         let list = loaded.data.get()?;
@@ -183,7 +187,13 @@ fn LoadedBand(shared: Shared, project: ProjectId) -> impl IntoView {
                     type="button"
                     class="queue-band-head"
                     aria-expanded=opened.to_string()
-                    on:click=click_fn(move |_| open.update(|o| *o = !*o))
+                    on:click=click_fn(move |_| {
+                        open.set(!opened);
+                        // たたんでいる間は取り直していないので、開いたときに新しくする。
+                        if !opened {
+                            again.update(|n| *n += 1);
+                        }
+                    })
                 >
                     <span class="queue-band-title">{logic::heading(&list)}</span>
                     <span class="queue-band-open">{if opened { "閉じる" } else { "開く" }}</span>

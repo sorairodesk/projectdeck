@@ -8,7 +8,10 @@ async fn one_slot(idle_stop_secs: Option<u32>) -> (Harness, Router) {
     let devices = Devices::in_memory(Vec::new())
         .serving(HostId("server".into()), Vec::new())
         .limiting([(HostId("server".into()), 1)].into());
-    open_queue_with(devices, idle_stop_secs).await
+    let (h, app) = open_queue_with(devices, idle_stop_secs).await;
+    // `deck_state` が空きを測るとき、試験を動かしている機械の本物の重さを読まないようにする。
+    monitor(&h, ROOMY);
+    (h, app)
 }
 
 async fn open_queue(devices: Devices) -> (Harness, Router) {
@@ -161,6 +164,9 @@ async fn waiting_work_is_dropped_when_the_track_is_no_longer_wanted() {
     h.service.start_ready_tracks().unwrap();
     assert!(starts(&h, "#2 を実装する").is_empty());
     assert_eq!(badge(&h, 2).await, None, "待ちをやめている");
+    let lines = dropped_lines(&h).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].summary.contains("採用の列"), "{lines:?}");
 }
 
 /// 前の Track を待つ自動の開始は、混んでいても失敗にならず、空いたら始まる。
@@ -442,6 +448,7 @@ async fn waiting_work_moves_to_the_lane_wait_and_tells_the_dot() {
         text.is_some_and(|t| t.contains("区画の待ちに移りました") && t.contains("モデル"))
     });
     assert!(told);
+    assert!(dropped_lines(&h).await.is_empty(), "待ちは続いている");
 }
 
 /// 選んだ端末につながらない間も、待っている作業は消えず、つながったら始まる。
@@ -1279,13 +1286,51 @@ async fn add_issue(h: &Harness, issue: u32) {
 #[derive(Clone, Default)]
 struct OpenCli {
     script: Arc<deck_agent::fake::FakeCliLauncher>,
-    lines: Arc<Mutex<Vec<std::sync::mpsc::Sender<String>>>>,
+    /// 起こした順の `claude`。
+    opened: Arc<Mutex<Vec<Opened>>>,
 }
 
-struct OpenLines(std::sync::mpsc::Receiver<String>);
+/// 起こした `claude` 1つの、stdout の送り口。
+struct Opened {
+    sender: std::sync::mpsc::Sender<String>,
+    sent: usize,
+    /// 読む側が、行を読みに来た回数。`sent + 1` になれば、送った行はすべて読み終えている。
+    asked: Arc<AtomicUsize>,
+}
+
+impl OpenCli {
+    /// 最後に起こした `claude` の番号。
+    fn last(&self) -> usize {
+        self.opened.lock().unwrap().len() - 1
+    }
+
+    /// `index` の `claude` のターンを終える。読む側が行を受け取り終えるまで待つので、あとで時計を進めても
+    /// 遅れて届く行はない。
+    fn finish_turn(&self, index: usize) {
+        let mut opened = self.opened.lock().unwrap();
+        let cli = &mut opened[index];
+        for line in [
+            serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }),
+            serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
+        ] {
+            cli.sender.send(line.to_string()).unwrap();
+            cli.sent += 1;
+        }
+        for _ in 0..1_000 {
+            if cli.asked.load(Ordering::SeqCst) > cli.sent {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("行を読み終えない");
+    }
+}
+
+struct OpenLines(std::sync::mpsc::Receiver<String>, Arc<AtomicUsize>);
 
 impl deck_agent::CliReader for OpenLines {
     fn read_line(&mut self) -> Result<Option<String>, deck_agent::AgentError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.recv().ok())
     }
 }
@@ -1305,11 +1350,16 @@ impl deck_agent::CliLauncher for OpenCli {
         self.script.scripts.lock().unwrap().push_back(Vec::new());
         let child = self.script.launch(spec)?;
         let (sender, receiver) = std::sync::mpsc::channel();
-        self.lines.lock().unwrap().push(sender);
+        let asked = Arc::new(AtomicUsize::new(0));
+        self.opened.lock().unwrap().push(Opened {
+            sender,
+            sent: 0,
+            asked: asked.clone(),
+        });
         Ok(deck_agent::CliChild {
             pid: child.pid,
             stdin: child.stdin,
-            stdout: OpenLines(receiver),
+            stdout: OpenLines(receiver, asked),
         })
     }
 }
@@ -1363,27 +1413,10 @@ async fn the_user_can_continue_an_idle_session_while_paused() {
     let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
     let id = mine.session.id.0;
     crate::bot_control::pause(&h.service);
-    for line in [
-        serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }),
-        serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
-    ] {
-        cli.lines.lock().unwrap()[0].send(line.to_string()).unwrap();
-    }
-    let state = |h: &Harness| {
-        h.service
-            .session(&SessionId(id.clone()))
-            .unwrap()
-            .session
-            .state
-    };
-    for _ in 0..200 {
-        h.service.pump_runtime();
-        if state(&h) == SessionState::Idle {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(state(&h), SessionState::Idle);
+    cli.finish_turn(cli.last());
+    h.service.pump_runtime();
+    let detail = h.service.session(&SessionId(id.clone())).unwrap();
+    assert_eq!(detail.session.state, SessionState::Idle);
     time.fetch_add(3_600, Ordering::SeqCst);
     h.service.pump_runtime();
     let send = SendRequest {
@@ -1648,7 +1681,7 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
     let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
     set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "auto").await;
     let app = mcp_router(h.service.clone());
-    let mut ids = Vec::new();
+    let (mut ids, mut opened) = (Vec::new(), Vec::new());
     for issue in [1, 2] {
         let request = StartSessionRequest {
             prompt: Some("始める".into()),
@@ -1656,38 +1689,21 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
         };
         let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
         ids.push(mine.session.id.0);
+        opened.push(cli.last());
     }
-    let settle = |h: &Harness, id: &str| {
-        for line in [
-            serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }),
-            serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
-        ] {
-            for sender in cli.lines.lock().unwrap().iter() {
-                let _ = sender.send(line.to_string());
-            }
-        }
-        for _ in 0..200 {
-            h.service.pump_runtime();
-            if h.service
-                .session(&SessionId(id.into()))
-                .unwrap()
-                .session
-                .state
-                == SessionState::Idle
-            {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("待機にならない {id}");
+    let settle = |h: &Harness, i: usize| {
+        cli.finish_turn(opened[i]);
+        h.service.pump_runtime();
+        let detail = h.service.session(&SessionId(ids[i].clone())).unwrap();
+        assert_eq!(detail.session.state, SessionState::Idle);
     };
-    settle(&h, &ids[0]);
-    settle(&h, &ids[1]);
+    settle(&h, 0);
+    settle(&h, 1);
     let send = serde_json::json!({ "session": ids[0], "text": "bot の頼み" });
     let (failed, text) = tool(&app, "project-p", "send_to_session", send).await;
     assert!(!failed, "{text}");
     h.service.pump_runtime();
-    settle(&h, &ids[0]);
+    settle(&h, 0);
     crate::bot_control::pause(&h.service);
     time.fetch_add(61, Ordering::SeqCst);
     h.advance(61);
@@ -1711,7 +1727,7 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
     assert!(h.post(&path, &body).await.status().is_success());
     // 再開したら、いつもどおり止める。
     h.service.pump_runtime();
-    settle(&h, &ids[1]);
+    settle(&h, 1);
     crate::bot_control::carry_on(&h.service);
     let closed = || cli.script.written.lock().unwrap().len();
     let before = closed();
@@ -1720,4 +1736,90 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
     let (path, body) = more(&ids[1], "m2");
     assert!(h.post(&path, &body).await.status().is_success());
     assert_eq!(closed(), before + 1, "無操作で止まり、起こし直していない");
+}
+
+/// 全体の流れに出た、空き待ちをやめた行。
+async fn dropped_lines(h: &Harness) -> Vec<TimelineEntry> {
+    let page: TimelinePage = read(h.get("/v2/timeline?limit=100").await).await;
+    let mut lines = page.entries;
+    lines.retain(|e| e.summary.contains("空き待ちをやめた"));
+    lines
+}
+
+/// 待ちが消えたら、わけを企画の動きに1行だけ出す。始まったときは出さない。
+#[tokio::test]
+async fn a_dropped_wait_is_told_once_in_the_project_activity() {
+    let (h, app) = one_slot(None).await;
+    add_issue(&h, 3).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    for issue in [2, 3] {
+        assert_eq!(start(&h, &app, issue).await["status"], "waiting");
+    }
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(2)),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    h.advance(1);
+    put_state(&h, &first, SessionState::Idle);
+    let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    put_state(&h, &mine.session.id.0, SessionState::Working);
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 2).await.is_none());
+    let lines = dropped_lines(&h).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].work, Some(work_ref(2)));
+    assert!(lines[0].summary.contains("もう始まっている"), "{lines:?}");
+
+    put_state(&h, &mine.session.id.0, SessionState::Idle);
+    // 始めたばかりの作業の数（重さの決まり）で待たないようにする。
+    h.advance(300);
+    h.service.start_ready_tracks().unwrap();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#3 を実装する").len(), 1);
+    assert_eq!(dropped_lines(&h).await.len(), 1, "始まったものは出さない");
+}
+
+/// 始められないわけで待ちをやめたときも、企画の動きに出す。
+#[tokio::test]
+async fn a_wait_that_cannot_start_is_told_in_the_project_activity() {
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, app) = open_queue(failing_mac(away.clone(), Some(1))).await;
+    choose_mac(&h).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    away.store(true, Ordering::SeqCst);
+    put_on_mac(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert!(dropped_lines(&h).await.is_empty(), "1回目はやり直す");
+    h.advance(120);
+    h.service.start_ready_tracks().unwrap();
+    let lines = dropped_lines(&h).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].summary.contains("端末に作業フォルダ"), "{lines:?}");
+}
+
+/// 待っている作業を dot が頼み直して、待っても解けないわけで断られたときも、待ちをやめたことを出す。
+/// 待っていなかった頼みの失敗では出さない。
+#[tokio::test]
+async fn a_wait_dropped_by_asking_again_is_told() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    put_state(&h, &first, SessionState::Idle);
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let again = async || {
+        let track = track_id(&h, 2).await;
+        let args = serde_json::json!({ "track": track, "prompt": "もう一度" });
+        tool(&app, "project-p", "start_track_session", args).await
+    };
+    let (failed, text) = again().await;
+    assert!(failed, "{text}");
+    assert!(badge(&h, 2).await.is_none());
+    assert_eq!(dropped_lines(&h).await.len(), 1);
+    let (failed, _) = again().await;
+    assert!(failed);
+    assert_eq!(dropped_lines(&h).await.len(), 1, "待っていなかった");
 }

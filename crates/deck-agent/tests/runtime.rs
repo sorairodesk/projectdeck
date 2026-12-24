@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ImageInput, LaunchSpec, PermissionDecision, PoolLimits, ProcessExit, ProcessPool, StartFrom,
+    ImageInput, LaunchSpec, PauseKind, PermissionDecision, PoolLimits, ProcessExit, ProcessPool,
+    StartFrom,
 };
 use deck_api::{DeckEvent, HostId, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
@@ -583,7 +584,7 @@ fn wait_background(pool: &Pool, id: &SessionId, running: bool) {
         if pool.background_sessions().contains(id) == running {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
     }
     panic!("裏の作業の知らせが届かない");
 }
@@ -726,10 +727,10 @@ fn pool_park_keeps_a_message_sent_between_result_and_idle() {
     pool.drain_events();
     let p = launcher.process(0);
     p.print(json!({ "type": "result", "subtype": "success", "is_error": false }));
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(200));
     pool.send(&id, "続き").unwrap();
     p.print(json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }));
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(200));
     pool.drain_events();
     assert!(!pool.park(&id), "送ったばかりの発言があるのに止めた");
 }
@@ -1427,4 +1428,152 @@ mod stop_registration_first {
         pool.send(&id, "続き").unwrap();
         assert_eq!(written(&launcher.process(2)), ["続き"]);
     }
+}
+
+/// 操作を1つ始めて、一時停止を頼み、その操作が終わるところまで進める（#1237）。
+fn to_the_boundary(runtime: &mut dyn AgentRuntime, id: &SessionId, process: &Process) {
+    process
+        .print(json!({ "type": "system", "subtype": "session_state_changed", "state": "running" }));
+    process.print(
+        json!({ "type": "assistant", "uuid": "u", "message": { "content": [
+        { "type": "tool_use", "id": "a", "name": "Bash", "input": {} }] } }),
+    );
+    wait_until("操作が始まらない", || {
+        runtime
+            .pause_view(id)
+            .is_some_and(|view| view.tools.len() == 1)
+    });
+    runtime.set_pausing(id, true).unwrap();
+    process.print(
+        json!({ "type": "user", "message": { "role": "user", "content": [
+        { "type": "tool_result", "tool_use_id": "a", "content": "ok" }] } }),
+    );
+    wait_until("中断を出さない", || {
+        let written = process.written.lock().unwrap();
+        written
+            .iter()
+            .any(|line| line["request"]["subtype"] == "interrupt")
+    });
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{what}");
+}
+
+fn aborted() -> Value {
+    json!({ "type": "result", "subtype": "error_during_execution", "is_error": true })
+}
+
+/// 枠を待つ会話があると、一時停止した会話は、出来事を取り出す1回の中で閉じられる。それでも知らせは残る。
+#[test]
+fn a_pause_is_told_even_if_the_process_makes_room_at_once() {
+    let launcher = Launcher::default();
+    let (mut pool, _) = pool(&launcher, Some(1), None);
+    let first = pool.start(chat("a")).unwrap().id;
+    let second = pool.start(chat("b")).unwrap().id;
+    let process = launcher.process(0);
+    to_the_boundary(&mut pool, &first, &process);
+    process.print(aborted());
+    wait_until("枠を譲らない", || {
+        pool.drain_events();
+        launcher.processes.lock().unwrap().len() == 2
+    });
+    assert_eq!(pool.parked_sessions(), std::slice::from_ref(&first));
+    assert!(pool.pause_view(&first).is_none(), "プロセスはもうない");
+    assert_eq!(pool.set_pausing(&first, true), Ok(()));
+    let stops = pool.take_stops();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(
+        (&stops[0].session, stops[0].kind),
+        (&first, PauseKind::Turn)
+    );
+    assert!(pool.take_stops().is_empty());
+    assert!(pool.pause_view(&second).unwrap().in_turn);
+}
+
+/// 終わらせている間に止まったものも、知らせに残る。
+#[test]
+fn a_pause_that_lands_while_closing_is_told() {
+    let launcher = Launcher {
+        ignores_eof: true,
+        ..Launcher::default()
+    };
+    let mut runtime = runtime(&launcher).with_close_grace(Duration::from_millis(500));
+    let id = runtime.start(chat("a")).unwrap().id;
+    let process = launcher.process(0);
+    to_the_boundary(&mut runtime, &id, &process);
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        process.print(aborted());
+    });
+    runtime.close(&id).unwrap();
+    late.join().unwrap();
+    assert_eq!(runtime.take_stops().len(), 1);
+}
+
+/// 自分で終わらないプロセスがいくつあっても、待つのは1つ分。
+#[test]
+fn closing_together_shares_the_grace() {
+    let launcher = Launcher {
+        ignores_eof: true,
+        ..Launcher::default()
+    };
+    let grace = Duration::from_millis(400);
+    let mut runtime = runtime(&launcher).with_close_grace(grace);
+    let mut ids: Vec<_> = (0..4)
+        .map(|_| runtime.start(chat("a")).unwrap().id)
+        .collect();
+    ids.push(SessionId("ない".into()));
+    let started = Instant::now();
+    let closed = runtime.close_all(&ids);
+    assert!(started.elapsed() < grace * 3, "{:?}", started.elapsed());
+    assert!(closed[..4].iter().all(Result::is_ok));
+    assert_eq!(closed[4], Err(AgentError::NotOwned(ids[4].clone())));
+    assert!(runtime.live_sessions().is_empty());
+}
+
+#[test]
+fn pool_closes_running_parked_and_queued_sessions_together() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, Some(1), None);
+    let parked = pool.start(chat("a")).unwrap().id;
+    finish_turn(&mut pool, &parked, &launcher.process(0));
+    clock.fetch_add(60, Ordering::SeqCst);
+    let running = pool.start(chat("b")).unwrap().id;
+    let queued = pool.start(chat("c")).unwrap().id;
+    let closed = pool.close_all(&[parked, running, queued]);
+    assert_eq!(closed, [Ok(()), Ok(()), Ok(())]);
+    assert!(pool.live_sessions().is_empty() && pool.parked_sessions().is_empty());
+}
+
+/// サービスを止める前に、止めた会話への発言だけを取り出す。新しい会話の最初の指示は、起こさないと続かない。
+#[test]
+fn pool_hands_back_the_messages_waiting_for_a_parked_session() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, Some(1), None);
+    let first = pool.start(chat("a")).unwrap().id;
+    finish_turn(&mut pool, &first, &launcher.process(0));
+    clock.fetch_add(60, Ordering::SeqCst);
+    let second = pool.start(chat("b")).unwrap().id;
+    let third = pool.start(chat("c")).unwrap().id;
+    assert!(pool.send(&first, "続き").unwrap().queued);
+    let mut unstarted = pool.unstarted_sessions();
+    unstarted.sort();
+    let mut expected = vec![first.clone(), third.clone()];
+    expected.sort();
+    assert_eq!(unstarted, expected);
+
+    let taken = pool.take_waiting();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].session, first);
+    assert_eq!(taken[0].messages, [("続き".to_string(), vec![])]);
+    assert_eq!(pool.parked_sessions(), [first]);
+    assert_eq!(pool.unstarted_sessions(), [third]);
+    assert!(pool.live_sessions().contains(&second));
 }

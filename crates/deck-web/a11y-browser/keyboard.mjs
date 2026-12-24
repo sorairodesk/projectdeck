@@ -643,6 +643,124 @@ async function decisionKeysRest({ fresh }, base, gaps) {
   return flow;
 }
 
+/// 取り直しの合図（gap）を、つながっている流れに入れられるようにする。
+async function hookStream(context) {
+  await context.addInitScript(() => {
+    const Real = window.EventSource;
+    window.EventSource = class extends Real {
+      constructor(...args) {
+        super(...args);
+        window.deckStream = this;
+      }
+    };
+  });
+}
+
+/// 画面に、全体を取り直させる。
+async function askRefetch(page) {
+  await page.evaluate(() => {
+    const event = { kind: "gap", data: { since: 0, reason: "検査" } };
+    window.deckStream.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ rev: 1_000_000, at: new Date().toISOString(), event }) }));
+  });
+}
+
+/// 動きのマップと進捗（#1462）：開いている間に取り直しても、マップの焦点が同じ項目に残るか。進捗で、題を隠した
+/// 報告の上に別の行が入ったら、題が出るか。看板の「main に入れる」の帯で、画面の外で頼んだ材料集めの失敗が、
+/// 開いたときと開いている間に出るか。
+async function refetched({ fresh }, base, gaps) {
+  const context = await fresh();
+  await hookStream(context);
+  const at = (minute) => `2026-12-01T09:${String(minute).padStart(2, "0")}:00Z`;
+  const work = (issue) => ({ project: BOARD_PROJECT, repo: { owner: "example", name: BOARD_PROJECT }, issue });
+  /// 出来事が1件の項目。版は時刻と同じ順にする。
+  const item = (issue, minute) => ({
+    kind: "issue",
+    label: `#${issue}`,
+    work: work(issue),
+    entries: [{ rev: minute, at: at(minute), kind: "column_changed", summary: `#${issue} を動かした`, work: work(issue) }],
+  });
+  let items = [item(2, 2), item(1, 1)];
+  await context.route("**/v2/projects/*/activity**", (route) =>
+    route.fulfill({
+      json: { generated_at: at(30), project: BOARD_PROJECT, name: BOARD_PROJECT, branches: [{ kind: "project", label: "企画", items }], has_more: false },
+    }),
+  );
+  const post = (id, thread, minute) => ({ at: at(minute), content: { kind: "post", data: { id, thread, pos: minute, body: `${id} の中身`, posted_at: at(minute) } } });
+  // 文字だけの報告は、題を頭に付けた1行で届く。
+  const line = (text, thread, minute) => ({ at: at(minute), content: { kind: "line", data: { kind: "post", text: `「${thread}」${text}`, thread } } });
+  const threads = ["thread-b", "thread-c"].map((id) => ({
+    id, project: BOARD_PROJECT, title: id, post_count: 2, created_at: at(0), last_post_at: at(9), latest_post_id: "p", anchor: { channel: { kind: "project", data: BOARD_PROJECT } },
+  }));
+  let posts = [post("report-2", "thread-a", 9), post("report-1", "thread-a", 7), line("続き", "thread-c", 5), line("はじめ", "thread-c", 3)];
+  await context.route("**/v2/projects/*/history**", (route) =>
+    route.fulfill({ json: { generated_at: at(30), project: BOARD_PROJECT, items: posts, threads, has_more: false } }),
+  );
+  const row = '[data-ui="activity-item"]';
+  const { page, cdp, errors } = await open(context, base, `#/projects/${BOARD_PROJECT}/activity`, row);
+  const flow = new Flow("取り直したあとの焦点と題", page, cdp, gaps);
+  const say = (label, ok, note = "") => {
+    if (!flow.step(label, ok, note)) flow.gap("not-applied", label, note);
+  };
+  const focused = () => page.evaluate(() => ({ text: document.activeElement?.innerText.trim() ?? "", top: document.activeElement?.style.top ?? "" }));
+  const refetch = async (count, text) => {
+    await askRefetch(page);
+    return until(8_000, async () => (await page.$$(row)).length === count && (await page.innerText(`${row} >> nth=0`)).includes(text));
+  };
+  await page.focus(`${row}:has-text("#1")`);
+  const before = await focused();
+  items = [item(3, 3), ...items];
+  const added = await refetch(3, "#3");
+  await page.waitForTimeout(300);
+  let now = await focused();
+  say("上に項目が増えても、焦点が同じ項目に残る", added && now.text === before.text && now.top !== before.top, `${JSON.stringify(before)} → ${JSON.stringify(now)}`);
+  items = [item(1, 4), item(3, 3), item(2, 2)];
+  const moved = await refetch(3, "#1");
+  await page.waitForTimeout(300);
+  now = await focused();
+  say("その項目が新しくなって先頭へ動いても、焦点が残る", moved && now.text === before.text, JSON.stringify(now));
+
+  await page.evaluate((project) => (location.hash = `#/projects/${project}/history`), BOARD_PROJECT);
+  const titled = (id) => page.$(`[data-ui="history-post"][data-ui-key="${id}"] .meta a`);
+  await page.waitForSelector('[data-ui="history-post"]');
+  say("同じスレッドの報告が続くと、下の行の題を隠す", (await titled("report-2")) !== null && (await titled("report-1")) === null);
+  const texts = () => page.$$eval(".history-text", (all) => all.map((el) => el.innerText));
+  say("文字だけの報告でも、下の行の題を外す", (await texts()).join("／") === "「thread-c」続き／はじめ", (await texts()).join("／"));
+  posts = [posts[0], post("other-1", "thread-b", 8), posts[1], posts[2], post("other-2", "thread-b", 4), posts[3]];
+  await askRefetch(page);
+  const came = await until(8_000, async () => (await page.$$('[data-ui="history-post"]')).length === 4);
+  say("間に別の行が入ると、隠した題が出る", came && (await titled("report-1")) !== null);
+  say("文字だけの報告でも、外した題が戻る", (await texts()).join("／") === "「thread-c」続き／「thread-c」はじめ", (await texts()).join("／"));
+
+  let run;
+  await context.route("**/v2/release-candidates?**", (route) =>
+    route.fulfill({ json: { project: BOARD_PROJECT, repos: [{ repo: { owner: "example", name: BOARD_PROJECT }, head: "develop", run }] } }),
+  );
+  const fails = (error) => (run = { started_at: at(1), finished_at: at(2), error });
+  await page.evaluate((project) => (location.hash = `#/projects/${project}`), BOARD_PROJECT);
+  const band = '[data-ui="releases"]';
+  await page.waitForSelector(band);
+  const shows = (text, ms) => until(ms, async () => (await page.innerText(band)).includes(text));
+  fails("1回目の理由");
+  await page.click(`${band} .queue-band-head`);
+  say("帯を開くと、集められなかった理由が出る", await shows("1回目の理由", 8_000));
+  fails("2回目の理由");
+  say("帯を開いたままでも、新しい理由に替わる", await shows("2回目の理由", 30_000));
+  // 20秒の待ちの途中で集め始めても、集めている間の短い間隔で取り直す。
+  await context.route("**/v2/release-candidates", async (route) => {
+    run = { started_at: at(3) };
+    await route.fulfill({ json: { project: BOARD_PROJECT, repos: [{ repo: { owner: "example", name: BOARD_PROJECT }, head: "develop", run }] } });
+  });
+  await page.click(`${band} button:has-text("材料を作る")`);
+  const started = await shows("集めています", 8_000);
+  // 集め始めた直後の取り直しが済むのを待つ。
+  await page.waitForTimeout(1_000);
+  fails("3回目の理由");
+  say("開いたまま集め始めると、終わったことがすぐ出る", started && (await shows("3回目の理由", 8_000)));
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  await context.close();
+  return flow;
+}
+
 /// 似た判断待ちへの送り先（#1018）：切り替えが見えている所で答えたときだけ、そのとき見えていた似た判断待ちにも送るか。
 /// 「あとで見る」に回したり、答えて画面を移り、右の欄で取り消したりしたあとに答え直したときは、その1件にだけ送るか。
 /// 答えてから届くまでの間に来たものには送らないか。
@@ -653,16 +771,7 @@ async function forwardTargets({ fresh }, base, gaps) {
   /// 1つの道筋。答えは見本のサーバーへ渡さず、届いたことにする（後の流れが同じ判断待ちを使う）。
   const run = async (name, want, steps, first = (items) => items) => {
     const context = await fresh({ width: 1600, height: 900 });
-    // 取り直しの合図（gap）を、つながっている流れに入れられるようにする。
-    await context.addInitScript(() => {
-      const Real = window.EventSource;
-      window.EventSource = class extends Real {
-        constructor(...args) {
-          super(...args);
-          window.deckStream = this;
-        }
-      };
-    });
+    await hookStream(context);
     let view = first;
     let items = [];
     await context.route("**/v2/state**", async (route) => {
@@ -734,10 +843,7 @@ async function forwardTargets({ fresh }, base, gaps) {
     /// 開いている判断待ちを変えて、画面に取り直させる。
     const change = async (next) => {
       view = next;
-      await page.evaluate(() => {
-        const event = { kind: "gap", data: { since: 0, reason: "検査" } };
-        window.deckStream.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ rev: 1_000_000, at: new Date().toISOString(), event }) }));
-      });
+      await askRefetch(page);
     };
     /// 似た判断待ちを1つ増やす。画面に出るまで、答えは届かないままにする。
     const addLate = async (next = (all) => all) => {
@@ -1447,6 +1553,44 @@ async function pickPanel({ fresh }, base, gaps) {
   return flows;
 }
 
+/// 狭い画面の UI pick の欄（#1462）：欄の「閉じる」と下のボタンが、右上の道具や下のタブに覆われず、押せるか。
+async function narrowPick({ fresh }, base, gaps) {
+  const flows = [];
+  for (const width of [900, 390]) {
+    const context = await fresh({ width, height: 844 });
+    await context.route("**/v2/ui-pick/context**", (route) => route.fulfill({ json: { project: BOARD_PROJECT, destinations: [] } }));
+    const { page, cdp, errors } = await open(context, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="work-card"]');
+    const flow = new Flow(`UI pick の欄（${width}px）`, page, cdp, gaps);
+    flows.push(flow);
+    const say = (label, ok, note = "") => {
+      if (!flow.step(label, ok, note)) flow.gap("not-applied", label, note);
+    };
+    await page.keyboard.press("Alt+Shift+KeyP");
+    await page.click(".works-name");
+    await page.waitForSelector("html.up-with-panel");
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".up-host").shadowRoot.querySelector(".up-panel")).position === "fixed");
+    /// 欄のボタンの数と、まんなかにほかのものが重なっているボタン。
+    const { count, covered } = await page.evaluate(() => {
+      const host = document.querySelector(".up-host");
+      const buttons = [...host.shadowRoot.querySelectorAll(".up-panel-head button, .up-foot button")].filter((el) => el.checkVisibility());
+      const covered = buttons
+        .filter((el) => {
+          const box = el.getBoundingClientRect();
+          return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) !== host;
+        })
+        .map((el) => el.getAttribute("aria-label") ?? el.innerText.trim());
+      return { count: buttons.length, covered };
+    });
+    say("欄のボタンが、ほかのものに覆われない", count >= 2 && covered.length === 0, `${count} 個 ${covered.join("・")}`);
+    await page.click('.up-panel [data-act="close"]');
+    await page.waitForSelector("html:not(.up-with-panel)");
+    say("閉じると、右上の道具が戻る", await page.isVisible('[data-ui="top-refresh"]'));
+    if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+    await context.close();
+  }
+  return flows;
+}
+
 /// 右上の道具と重なっている、見えているボタン・リンク・文字。
 async function toolsOverlap(page) {
   return page.evaluate(() => {
@@ -1639,6 +1783,7 @@ async function main() {
       ["判断のキー", () => decisionKeys({ fresh }, base, api, gaps)],
       ["判断のキーの残り", () => decisionKeysRest({ fresh }, base, gaps)],
       ["似た判断待ちへの送り先", () => forwardTargets({ fresh }, base, gaps)],
+      ["取り直したあとの焦点と題", () => refetched({ fresh }, base, gaps)],
       ["右の欄の権限の確認", () => sidePermission({ fresh }, base, gaps)],
       ["片付ける順", () => waitingQueue({ fresh }, base, gaps)],
       ["判断", () => decision(desktop, base, api, gaps)],
@@ -1647,6 +1792,7 @@ async function main() {
       ["看板", () => board({ desktop, mobile }, base, gaps)],
       ["3つ並び", () => threePanes({ fresh }, base, gaps)],
       ["UI pick の欄", () => pickPanel({ fresh }, base, gaps)],
+      ["狭い画面の UI pick の欄", () => narrowPick({ fresh }, base, gaps)],
     ];
     for (const [name, run] of runs) {
       console.log(`${name}:`);

@@ -151,7 +151,7 @@ pub struct Devices {
     /// ホストごとの空き。
     capacity: HostCapacities,
     /// ホストごとの、同時に動かす作業用のセッションの上限（設定の `max_work_sessions`）。
-    /// ないホストは、件数では止めない（機械の重さで待たせる、[`placement`]）。
+    /// ないホストは、機械の重さで待たせる（[`placement`]）。
     limits: BTreeMap<HostId, u32>,
     /// `host` を省いた作業を置かない端末（設定の `placement: "explicit"`）。
     explicit: BTreeSet<HostId>,
@@ -236,7 +236,7 @@ impl Devices {
         self
     }
 
-    /// ホストごとの、同時に動かす作業用のセッションの上限。書かないホストは件数では止めない。
+    /// ホストごとの、同時に動かす作業用のセッションの上限。書かないホストは機械の重さで待たせる。
     pub fn limiting(mut self, limits: BTreeMap<HostId, u32>) -> Self {
         self.limits = limits;
         self
