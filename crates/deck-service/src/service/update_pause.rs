@@ -216,6 +216,9 @@ impl Service {
                         }
                         // すぐあとに、終わった記録が続く。
                         Some("process_exited") => {}
+                        // 利用者が「今すぐ伝える」で先へ進めた（#487）。続きの知らせはもう会話に入っているので、
+                        // 頼み直して前の作業へ引き戻さない。
+                        Some(deck_agent::OVERTAKEN) => self.forget_paused(&done.session),
                         // 利用枠が切れて止まった。枠が戻ったあとに続ける（`limit_resume.rs`、#1223）。
                         _ if lock(&self.track_attempts).is_limited(&done.session) => {
                             self.forget_paused(&done.session);
@@ -442,23 +445,33 @@ impl Service {
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
+        self.send_noting_by(runtime, id, text, |runtime, text| match images {
+            [] => runtime.send(id, text),
+            images => runtime.send_with_images(id, text, images),
+        })
+    }
+
+    /// [`Self::send_noting`] の、渡し方を決める形。
+    pub(super) fn send_noting_by(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        text: &str,
+        send: impl FnOnce(&mut dyn AgentRuntime, &str) -> Result<SendOutcome, AgentError>,
+    ) -> Result<SendOutcome, AgentError> {
         self.settle_lost(runtime, id);
         // コマンドに知らせを足すと、コマンドの引数になる。
         let noted = !text.starts_with('/') && {
             let workers = lock(&self.dot_workers);
             workers.paused(id).is_some_and(|e| e.asked.is_none())
         };
-        let mut send = |text: &str| match images {
-            [] => runtime.send(id, text),
-            images => runtime.send_with_images(id, text, images),
-        };
         if !noted {
-            return send(text);
+            return send(runtime, text);
         }
         let text = lock(&self.dot_workers)
             .paused(id)
             .map_or_else(|| text.to_string(), |entry| entry.attach(text));
-        let sent = send(&text);
+        let sent = send(runtime, &text);
         match &sent {
             Ok(outcome) => self.note_sent(id, outcome),
             // その実行には二度と書けないので、残すと永久に待つ。

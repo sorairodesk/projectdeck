@@ -588,7 +588,7 @@ fn DotComposer(
     /// 入力欄のすぐ上に置くもの（選択パネル）。
     children: Children,
 ) -> impl IntoView {
-    use crate::outbox::Outbox;
+    use crate::outbox::{Outbox, Pending};
     use crate::view::composer::{Composer, Draft};
     use crate::view::send_queue::{
         OutboxView, QueueOwner, QueuedMessages, drain_outbox, resume_on_connect,
@@ -621,9 +621,12 @@ fn DotComposer(
         drain_outbox(
             outbox,
             running,
-            move |body: String, attachments, key| {
+            move |next: Pending| {
                 let target = target.clone();
-                async move { client::send_to_coordinator(&target, &body, attachments, key).await }
+                async move {
+                    client::send_to_coordinator(&target, &next.text, next.attachments, next.key)
+                        .await
+                }
             },
             Callback::new(move |outcome: deck_api::CoordinatorSendOutcome| {
                 reload.update(|n| *n = n.wrapping_add(1));

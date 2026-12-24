@@ -232,6 +232,7 @@ async fn what_is_not_the_works_failure_is_not_counted() {
     // 利用者が止めた、セッションを閉じた。
     h.emit(vec![
         finished(&worker, "t", Some("interrupted"), false),
+        finished(&worker, "t", Some(deck_agent::OVERTAKEN), false),
         finished(&worker, "t", Some("process_exited"), false),
     ]);
     // 判断待ち。

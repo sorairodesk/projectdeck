@@ -30,6 +30,7 @@ impl Service {
             let request = SendRequest {
                 text: ASK.into(),
                 attachments: Vec::new(),
+                interrupt: false,
                 idempotency_key: IdempotencyKey(format!("screen-photos:{track}:{session}")),
             };
             self.send_pr_notice(&session, &request, &[])
