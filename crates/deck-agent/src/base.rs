@@ -106,6 +106,9 @@ pub struct LaunchSpec {
     /// Deck が決めて `--session-id` で渡す。呼ぶ側は `None` にし、[`AgentRuntime::start`] が埋める。
     /// [`crate::ProcessPool`] だけは、順番待ちの前に決めた ID を入れて中の runtime に渡す。
     pub session_id: Option<SessionId>,
+    /// この起動の世代（[`LaunchGeneration`] の UUID）。起動の前に保存できるように、呼ぶ側が起動ごとに作る。Codex は
+    /// これがなければ起動を断る。Claude は使わない。
+    pub generation: Option<String>,
     /// このセッションで次に出す発言の `seq`。新しいセッションと fork は 1。`Resume` では、
     /// 呼ぶ側が保存済みの最後の `seq` の次を入れる（同じ `seq` は保存で断られる）。
     pub first_seq: u32,
@@ -322,7 +325,7 @@ impl fmt::Display for AgentError {
                 write!(f, "claude を起こしたあとの準備に失敗した: {reason}")
             }
             AgentError::Fenced => {
-                f.write_str("bot_pause_fenced: bot の一時停止中なので、実行を起こさない")
+                f.write_str("bot_pause_fenced: bot の一時停止中なので、新しい作業は始められず、止まっている会話も起こせない。画面の上の「bot の一時停止」か deck-cli bot で再開してから、もう一度始める")
             }
             AgentError::DeliveryUnknown => f.write_str(
                 "claude が入力を読まないまま時間の上限を過ぎた。届いたかは分からない（送り直していない）",
@@ -365,6 +368,22 @@ pub trait AgentRuntime: Send {
         _limit: Duration,
     ) -> Result<SendOutcome, AgentError> {
         self.send_with_images(session, text, images)
+    }
+    /// 「今すぐ伝える」（#487）。作業中なら、今の操作を終わらせて、この発言に答えさせる。まだプロセスへ
+    /// 渡していない発言があっても、追い越す。動いているプロセスがないか、空いていれば [`AgentRuntime::send_with_images`] と同じ。
+    /// 作業中に呼ぶのは、[`AgentRuntime::can_send_now`] が `true` のときだけにする。
+    fn send_now(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        self.send_with_images(session, text, images)
+    }
+    /// 作業中のセッションへ、今 [`AgentRuntime::send_now`] で割り込めるか。割り込む渡し方を持たない実装は `false`
+    /// で、呼ぶ側は順番待ちに並べる（実装へ直接渡すと、順番待ちの一覧に出ず、取り消せない）。
+    fn can_send_now(&self, _session: &SessionId) -> bool {
+        false
     }
     /// 前の書き込みが届いたか分からないまま（[`AgentError::DeliveryUnknown`]）の実行か。その実行には書かず、待機に
     /// よる終了の対象にもしない（#773）。あとから出来事が届いても戻らない。
@@ -648,6 +667,16 @@ pub trait CliLauncher: Send + Sync {
     /// 起動役は、最初から動いている子を返す（既定は [`CliLauncher::launch`] と同じ）。
     fn launch_held(&self, spec: &LaunchSpec) -> HeldChild<Self::Writer, Self::Reader> {
         Ok(self.launch(spec)?)
+    }
+    /// 検査を通った内容（[`crate::PreparedLaunch`]）だけから、[`CliLauncher::launch_held`] と同じく止めたまま起こす。
+    /// 引数も環境も `spec` と親からは取らない。`spec` から組み立てる道に黙って戻らないよう、できない起動役は断る（既定）。
+    fn launch_prepared(
+        &self,
+        _spec: &LaunchSpec,
+        _prepared: &crate::PreparedLaunch,
+    ) -> HeldChild<Self::Writer, Self::Reader> {
+        let error = "この起動役は、検査を通った内容だけからは起こせない";
+        Err(AgentError::Spawn(error.into()).into())
     }
     /// `spec` の子を、開始を許可するまで動かさずに OS の監督下へ置けるか。置けない起動役（別の端末の ssh、
     /// unix でない環境）は `false`。その起動は、停止のフェンスが開いていると確かめる区間の中で行い、停止の証拠は

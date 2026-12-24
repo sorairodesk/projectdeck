@@ -18,7 +18,7 @@
 //!
 //! 携帯（[`DeviceKind::Phone`]）の印は「使っていいよ」の合図になる。立っている間、統括 dot は
 //! 利用者に頼まれなくても、承認を待たずに Track の作業用のセッションを始めてよい。dot からも、
-//! 印を立ててほしいと判断待ちで頼める。
+//! 印を立ててほしいと判断待ちで頼める。立ててから7日で自動で下りる（[`Device::off_at`]、#865）。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -52,8 +52,18 @@ pub struct Device {
     /// 印を最後に切り替えた時刻。一度も切り替えていなければ省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_at: Option<Timestamp>,
+    /// 印が自動で下りる時刻。携帯の印（「使っていいよ」）が立っている間だけ入る。立て直すと数え直す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_at: Option<Timestamp>,
     /// この端末から同じパスで見える、ほかの PC（サービスの PC か端末）のデータ（設定の `mounts`）。
     pub mounts: Vec<HostId>,
+}
+
+impl Device {
+    /// `now` に印が立っているか。受け取ってから時間がたち、自動で下りる時刻を過ぎていれば立っていない。
+    pub fn is_on(&self, now: Timestamp) -> bool {
+        self.available && self.off_at.is_none_or(|at| now < at)
+    }
 }
 
 /// 端末の一覧（`GET /v2/devices`）。並びは設定の順。
@@ -444,11 +454,11 @@ impl DeviceList {
         }
     }
 
-    /// 「使っていいよ」（[`DeviceList::go_ahead`]）か。携帯のどれかの印が立っていれば立つ。
-    pub fn pick_go_ahead(devices: &[Device]) -> bool {
+    /// 「使っていいよ」（[`DeviceList::go_ahead`]）か。携帯のどれかの印が `now` に立っていれば立つ。
+    pub fn pick_go_ahead(devices: &[Device], now: Timestamp) -> bool {
         devices
             .iter()
-            .any(|device| device.kind == DeviceKind::Phone && device.available)
+            .any(|device| device.kind == DeviceKind::Phone && device.is_on(now))
     }
 }
 
@@ -464,6 +474,7 @@ mod tests {
             runs_sessions,
             available,
             changed_at: None,
+            off_at: None,
             mounts: Vec::new(),
         }
     }
@@ -657,8 +668,17 @@ mod tests {
         let mut phone = device("phone", false, false);
         phone.kind = DeviceKind::Phone;
         let mac = device("mac", true, true);
-        assert!(!DeviceList::pick_go_ahead(&[phone.clone(), mac.clone()]));
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        assert!(!DeviceList::pick_go_ahead(
+            &[phone.clone(), mac.clone()],
+            at(0)
+        ));
         phone.available = true;
-        assert!(DeviceList::pick_go_ahead(&[phone, mac]));
+        let mut devices = [phone, mac];
+        assert!(DeviceList::pick_go_ahead(&devices, at(99)));
+        // 取ってから時間がたって、切る時刻を過ぎた。
+        devices[0].off_at = Some(at(100));
+        assert!(DeviceList::pick_go_ahead(&devices, at(99)));
+        assert!(!DeviceList::pick_go_ahead(&devices, at(100)));
     }
 }

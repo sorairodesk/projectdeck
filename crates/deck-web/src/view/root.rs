@@ -10,6 +10,7 @@ use crate::sync::Shared;
 use crate::view::answer;
 use crate::view::app::App;
 use crate::view::attention::AttentionPage;
+use crate::view::bot_control::{self, BotControlBand};
 use crate::view::ideas::IdeasState;
 use crate::view::minute;
 use crate::view::nav::{DeckNav, TabBar};
@@ -65,6 +66,8 @@ pub fn Root(shared: Shared) -> impl IntoView {
     minute::install();
     // おやすみモードの状態。上のバーのボタンと本文の上の帯が読む。
     overnight::install();
+    // bot の一時停止の状態。同じく、上のバーのボタンと本文の上の帯が読む。
+    bot_control::install(shared);
     // 判断待ちのスヌーズの時計と片付け。同じく画面の外に付ける。
     snooze::install(shared);
     // 未読の印の既読の位置の読み直しと片付け。同じく画面の外に付ける。
@@ -92,6 +95,7 @@ pub fn Root(shared: Shared) -> impl IntoView {
         <TopBar shared=shared refresh=refresh pick=pick page=Signal::from(page) />
         <main>
             <Notices shared=shared refresh=refresh />
+            <BotControlBand />
             <OvernightBand />
             {move || {
                 let current = page.get();

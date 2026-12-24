@@ -427,7 +427,7 @@ impl WorkerReports {
             .unwrap_or(Reading::Missing);
         let cut = matches!(
             turn.stop_reason.as_deref(),
-            Some("interrupted" | "process_exited")
+            Some("interrupted" | "process_exited" | deck_agent::OVERTAKEN)
         );
         (!turn.is_error && !cut).then_some(reading)
     }

@@ -10,7 +10,7 @@ use deck_agent::{
 use deck_service::ClaudeAccounts;
 
 /// 名前のあるアカウントは、フォルダがあってログイン済み（`team` だけは、答えを決められる）。
-struct Login(LoginState);
+pub(crate) struct Login(pub(crate) LoginState);
 
 impl LoginCheck for Login {
     fn check(&self, _: Option<&RemoteHost>, account: &ClaudeAccount) -> LoginState {
@@ -21,11 +21,11 @@ impl LoginCheck for Login {
     }
 }
 
-const HERE: &str = "server";
-const FULL: &str = "You've hit your session limit · resets 3:45pm";
+pub(crate) const HERE: &str = "server";
+pub(crate) const FULL: &str = "You've hit your session limit · resets 3:45pm";
 const TEAM_FIRST: &str = r#"["team", "default"]"#;
 
-fn enable(h: &Harness, order: &str, others: LoginState) {
+pub(crate) fn enable(h: &Harness, order: &str, others: LoginState) {
     let text = format!(
         r#"{{"accounts": {{"team": {{"config_dir": "~/.claude-team"}},
                           "personal": {{"config_dir": "~/.claude-personal"}}}},
@@ -38,7 +38,11 @@ fn enable(h: &Harness, order: &str, others: LoginState) {
 }
 
 /// 企画の dot と、順番（`order`）と、Todo の Track（#1・#2）がある Harness。
-async fn deck_with(order: &str, slots: u32, dots: Option<std::path::PathBuf>) -> (Harness, Router) {
+pub(crate) async fn deck_with(
+    order: &str,
+    slots: u32,
+    dots: Option<std::path::PathBuf>,
+) -> (Harness, Router) {
     let devices = Devices::in_memory(Vec::new())
         .serving(HostId(HERE.into()), Vec::new())
         .limiting([(HostId(HERE.into()), slots)].into());
@@ -58,16 +62,21 @@ async fn deck_with(order: &str, slots: u32, dots: Option<std::path::PathBuf>) ->
     (h, app)
 }
 
-async fn deck(order: &str) -> (Harness, Router) {
+pub(crate) async fn deck(order: &str) -> (Harness, Router) {
     deck_with(order, 4, None).await
 }
 
-async fn track_id(h: &Harness, issue: u32) -> String {
+pub(crate) async fn track_id(h: &Harness, issue: u32) -> String {
     card_of(&h.state().await, issue).track.id.0
 }
 
 /// dot が、Issue の作業を `model` で始める。
-async fn ask_start(h: &Harness, app: &Router, issue: u32, model: &str) -> serde_json::Value {
+pub(crate) async fn ask_start(
+    h: &Harness,
+    app: &Router,
+    issue: u32,
+    model: &str,
+) -> serde_json::Value {
     let arguments = serde_json::json!({
         "track": track_id(h, issue).await,
         "prompt": format!("#{issue} を実装する"),
@@ -79,7 +88,7 @@ async fn ask_start(h: &Harness, app: &Router, issue: u32, model: &str) -> serde_
 }
 
 /// dot が始めて、動き出した作業。会話には最初の指示が残る。
-async fn started(h: &Harness, app: &Router, issue: u32, model: &str) -> SessionId {
+pub(crate) async fn started(h: &Harness, app: &Router, issue: u32, model: &str) -> SessionId {
     let done = ask_start(h, app, issue, model).await;
     assert_eq!(done["status"], "done", "{done}");
     let id = SessionId(done["session"].as_str().unwrap().into());
@@ -92,12 +101,12 @@ async fn started(h: &Harness, app: &Router, issue: u32, model: &str) -> SessionI
     id
 }
 
-fn starts(h: &Harness) -> Vec<LaunchSpec> {
+pub(crate) fn starts(h: &Harness) -> Vec<LaunchSpec> {
     let works = |spec: &LaunchSpec| spec.role == SessionRole::Work;
     h.launched().into_iter().filter(works).collect()
 }
 
-fn last_start(h: &Harness) -> LaunchSpec {
+pub(crate) fn last_start(h: &Harness) -> LaunchSpec {
     starts(h).pop().expect("起動していない")
 }
 
@@ -111,11 +120,11 @@ fn account_of(spec: &LaunchSpec) -> &str {
     }
 }
 
-fn last_session(h: &Harness) -> SessionId {
+pub(crate) fn last_session(h: &Harness) -> SessionId {
     last_start(h).session_id.expect("bot の起動は ID を決める")
 }
 
-fn in_state(id: &SessionId, state: SessionState) -> DeckEvent {
+pub(crate) fn in_state(id: &SessionId, state: SessionState) -> DeckEvent {
     let mut moved = session(&id.0, state);
     moved.role = Some(SessionRole::Work);
     moved.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
@@ -123,14 +132,14 @@ fn in_state(id: &SessionId, state: SessionState) -> DeckEvent {
     DeckEvent::SessionUpdated(moved)
 }
 
-fn said(id: &SessionId, seq: u32, role: MessageRole, text: &str) -> DeckEvent {
+pub(crate) fn said(id: &SessionId, seq: u32, role: MessageRole, text: &str) -> DeckEvent {
     DeckEvent::MessageAppended(ConversationMessage {
         role,
         ..message(&id.0, seq, vec![text_block(text)])
     })
 }
 
-fn finished(id: &SessionId, turn: &str, is_error: bool) -> DeckEvent {
+pub(crate) fn finished(id: &SessionId, turn: &str, is_error: bool) -> DeckEvent {
     DeckEvent::TurnFinished(TurnFinished {
         session: id.clone(),
         turn_id: Some(TurnId(turn.into())),
@@ -146,7 +155,7 @@ fn finished(id: &SessionId, turn: &str, is_error: bool) -> DeckEvent {
     })
 }
 
-fn limit(h: &Harness, kind: RateLimitKind, secs: i64) -> RateLimit {
+pub(crate) fn limit(h: &Harness, kind: RateLimitKind, secs: i64) -> RateLimit {
     RateLimit {
         kind,
         until: Timestamp::from_unix_secs(h.clock.now().unix_secs() + secs),
@@ -156,7 +165,7 @@ fn limit(h: &Harness, kind: RateLimitKind, secs: i64) -> RateLimit {
 }
 
 /// `id` のターンに届いた利用枠の知らせ。
-fn signal(h: &Harness, id: &SessionId, turn: &str, signal: LimitSignal) {
+pub(crate) fn signal(h: &Harness, id: &SessionId, turn: &str, signal: LimitSignal) {
     let seen = LimitSeen {
         session: id.clone(),
         host: HostId(HERE.into()),
@@ -168,13 +177,13 @@ fn signal(h: &Harness, id: &SessionId, turn: &str, signal: LimitSignal) {
 }
 
 /// `id` のターンが、1時間後に戻る利用枠切れで失敗する。
-fn stop_by_limit(h: &Harness, id: &SessionId, turn: &str) {
+pub(crate) fn stop_by_limit(h: &Harness, id: &SessionId, turn: &str) {
     let limit = limit(h, RateLimitKind::Session, 3_600);
     signal(h, id, turn, LimitSignal::Hit(limit));
     fail(h, id, turn);
 }
 
-fn fail(h: &Harness, id: &SessionId, turn: &str) {
+pub(crate) fn fail(h: &Harness, id: &SessionId, turn: &str) {
     h.emit(vec![
         finished(id, turn, true),
         in_state(id, SessionState::Idle),
@@ -182,7 +191,7 @@ fn fail(h: &Harness, id: &SessionId, turn: &str) {
 }
 
 /// 定期の見回り。回るかを見るために、続けて2回。
-fn look(h: &Harness) {
+pub(crate) fn look(h: &Harness) {
     for _ in 0..2 {
         h.service.start_ready_tracks().unwrap();
         h.service.pump_runtime();
@@ -200,7 +209,7 @@ fn closes(h: &Harness) -> Vec<SessionId> {
 }
 
 /// dot に送った知らせのうち、`text` を含むもの。
-fn told(h: &Harness, text: &str) -> usize {
+pub(crate) fn told(h: &Harness, text: &str) -> usize {
     let dots = |spec: &LaunchSpec| spec.role == SessionRole::Coordinator;
     let first = h
         .launched()
@@ -211,18 +220,18 @@ fn told(h: &Harness, text: &str) -> usize {
     first.chain(sent).filter(|sent| sent.contains(text)).count()
 }
 
-async fn badge(h: &Harness, issue: u32) -> Option<String> {
+pub(crate) async fn badge(h: &Harness, issue: u32) -> Option<String> {
     let order = card_of(&h.state().await, issue).display.order;
     order.and_then(|order| order.badge).map(|badge| badge.label)
 }
 
-async fn state_of(h: &Harness, id: &SessionId) -> SessionState {
+pub(crate) async fn state_of(h: &Harness, id: &SessionId) -> SessionState {
     let sessions = h.state().await.sessions;
     sessions.into_iter().find(|s| &s.id == id).unwrap().state
 }
 
 /// 枠切れで止まった作業は、次のアカウントの新しい会話で1回だけ続ける。前の会話は閉じ、dot には失敗として
-/// 知らせない。続きの会話がまた枠切れで止まったら、もう回さずに知らせる。枠が戻れば、先頭で始まる。
+/// 知らせない。続きの会話がまた枠切れで止まったら、もう回さず、枠が戻るのを待つ。枠が戻れば、先頭で始まる。
 #[tokio::test]
 async fn work_stopped_by_a_limit_continues_once_on_the_next_account() {
     let (h, app) = deck(r#"["team", "default", "personal"]"#).await;
@@ -270,7 +279,7 @@ async fn work_stopped_by_a_limit_continues_once_on_the_next_account() {
     stop_by_limit(&h, &second, "t2");
     look(&h);
     assert_eq!(starts(&h).len(), 2);
-    assert_eq!(told(&h, "失敗しました"), 1, "dot に知らせる");
+    assert_eq!(told(&h, "失敗しました"), 0, "待って続ける");
 
     // 枠が戻れば、次に始める作業は先頭から。
     h.advance(3_600);
@@ -278,7 +287,8 @@ async fn work_stopped_by_a_limit_continues_once_on_the_next_account() {
     assert_eq!(account_of(&last_start(&h)), "team");
 }
 
-/// 回さない場面。どれも、今までどおり失敗を dot に知らせる。
+/// 回さない場面。枠切れで止まったものは、枠が戻ったあとに続けるので（`limit_resume.rs`）、dot には知らせない。ほかは、
+/// 今までどおり失敗を知らせる。
 #[tokio::test]
 async fn work_is_not_moved_when_there_is_no_reason_or_no_room() {
     let run = async |order: &str, stop: &dyn Fn(&Harness, &SessionId)| {
@@ -289,6 +299,7 @@ async fn work_is_not_moved_when_there_is_no_reason_or_no_room() {
         (starts(&h).len(), told(&h, "失敗しました"), closes(&h).len())
     };
     let kept = (1, 1, 0);
+    let waits = (1, 0, 0);
     let hit = |h: &Harness, id: &SessionId, limit: RateLimit| {
         signal(h, id, "t1", LimitSignal::Hit(limit));
     };
@@ -305,9 +316,9 @@ async fn work_is_not_moved_when_there_is_no_reason_or_no_room() {
         h.service.note_claude_account_limit(None, &here, limit);
         stop_by_limit(h, id, "t1");
     };
-    assert_eq!(run(TEAM_FIRST, &no_next).await, kept, "次の枠も切れている");
+    assert_eq!(run(TEAM_FIRST, &no_next).await, waits, "次の枠も切れている");
     let alone = |h: &Harness, id: &SessionId| stop_by_limit(h, id, "t1");
-    assert_eq!(run(r#"["team"]"#, &alone).await, kept, "次がない");
+    assert_eq!(run(r#"["team"]"#, &alone).await, waits, "次がない");
     let paying = |h: &Harness, id: &SessionId| {
         let overage = true;
         let limit = limit(h, RateLimitKind::Session, 3_600);
@@ -407,7 +418,7 @@ async fn a_conversation_that_goes_on_while_waiting_is_not_moved() {
     }
 }
 
-/// 待つ間に次のアカウントも使えなくなったら、待ち続けずに dot に知らせる。止まった会話は閉じない。
+/// 待つ間に次のアカウントも使えなくなったら、回すのをやめ、枠が戻ったあとに止まった会話を続ける。
 #[tokio::test]
 async fn the_move_is_dropped_when_the_next_account_is_gone() {
     let (h, app) = deck(TEAM_FIRST).await;
@@ -419,8 +430,14 @@ async fn the_move_is_dropped_when_the_next_account_is_gone() {
     look(&h);
     assert_eq!(starts(&h).len(), 1);
     assert!(closes(&h).is_empty());
-    assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 1);
-    assert_eq!(badge(&h, 1).await, None);
+    // 枠が戻ったら Deck が続けるので、bot に頼み直させない（二重に続きが届く）。
+    assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 0);
+    let label = badge(&h, 1).await.unwrap();
+    assert!(label.contains("戻ったら同じ会話で続ける"), "{label}");
+    h.advance(3_600 + 60);
+    h.advance(600);
+    assert_eq!(sent_to(&h, &first, "Deck からの自動の知らせ"), 1);
+    assert_eq!(starts(&h).len(), 1);
 }
 
 /// 続きを待つ間にサービスを起こし直しても、1回だけ始まり、前の会話は終わった扱いになる。
@@ -702,19 +719,19 @@ done
     assert_eq!(asked("#2 を実装する"), ["team"], "{}", logged());
 }
 
-async fn say_to(h: &Harness, id: &SessionId, text: &str, k: &str) -> SendOutcome {
+pub(crate) async fn say_to(h: &Harness, id: &SessionId, text: &str, k: &str) -> SendOutcome {
     let path = format!("/v2/sessions/{id}/messages");
     read(h.post(&path, &say(text, k)).await).await
 }
 
 /// 本物と同じく、送ると動き出す。
-fn starts_on_send(h: &Harness, id: &SessionId) {
+pub(crate) fn starts_on_send(h: &Harness, id: &SessionId) {
     let working = vec![in_state(id, SessionState::Working)];
     let mut runtime = h.runtime.0.lock().unwrap();
     runtime.on_send.insert(id.clone(), working);
 }
 
-fn sent_to(h: &Harness, id: &SessionId, text: &str) -> usize {
+pub(crate) fn sent_to(h: &Harness, id: &SessionId, text: &str) -> usize {
     let sent = h.sent().into_iter();
     sent.filter(|(to, sent)| to == id && sent.contains(text))
         .count()

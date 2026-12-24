@@ -435,6 +435,26 @@ fn the_kill_is_sent_again_to_descendants_left_behind() {
     drain_until(&mut runtime, |runtime| runtime.unreaped().is_empty());
 }
 
+/// 発言を書くときに子の終わりを知っても、子孫が残っている間は終わりを出さない（#1550）。
+#[test]
+fn an_end_noticed_by_a_send_waits_for_the_descendants() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    launcher.plan(Plan {
+        descendants: Some(2),
+        ..Plan::default()
+    });
+    let id = runtime.start(LaunchSpec::work("/work")).unwrap().id;
+    // 子孫が標準出力を持っているので、読み取りのスレッドは終わりに気づかない。
+    *launcher.child(0).exit.lock().unwrap() = Some(ProcessExit { code: Some(0) });
+    let gone = Err(AgentError::Exited { code: Some(0) });
+    assert_eq!(runtime.send(&id, "続き").map(|_| ()), gone);
+    assert_eq!(ends(&runtime.drain_events(), &id), 0);
+    assert_eq!(runtime.unreaped(), std::slice::from_ref(&id));
+    let events = drain_until(&mut runtime, |runtime| runtime.unreaped().is_empty());
+    assert_eq!(ends(&events, &id), 1);
+}
+
 /// まとめて閉じるとき、消えない子の数だけ待ち時間が延びない。消える子は、いつもどおり終わる。
 #[test]
 fn closing_together_shares_the_limit_too() {

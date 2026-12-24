@@ -674,6 +674,10 @@ pub(crate) fn add_persistent_exclusion(
 
 pub(crate) fn status(state: &BotState, revision: i64, now: Timestamp) -> BotControlStatus {
     let has_open = state.items.iter().any(|i| i.status != ItemStatus::Resolved);
+    let blocking: Vec<&str> = blocking_items(state)
+        .iter()
+        .map(|i| i.id.as_str())
+        .collect();
     let paused_long = matches!(
         state.phase,
         BotPhase::Pausing | BotPhase::Paused | BotPhase::Resuming
@@ -757,6 +761,8 @@ pub(crate) fn status(state: &BotState, revision: i64, now: Timestamp) -> BotCont
                 detail: i.detail.clone(),
                 item_id: Some(i.id.clone()),
                 origin_generation: Some(i.origin_generation),
+                blocks_pause: (state.phase == BotPhase::Pausing)
+                    .then(|| blocking.contains(&i.id.as_str())),
             })
             .collect(),
         exclusions: state
@@ -795,6 +801,8 @@ pub(crate) fn status(state: &BotState, revision: i64, now: Timestamp) -> BotCont
         cancelled_unconfirmed: state.phase == BotPhase::Running && has_open,
         overlong: paused_long,
         checked_at: now,
+        // 要求の相手で決まるので、HTTP の口が付ける。
+        read_only: None,
     }
 }
 
@@ -1535,5 +1543,36 @@ mod tests {
         let shown = status(&state, 1, at(BOT_PAUSE_OVERLONG_SECS));
         assert!(shown.overlong);
         assert_eq!(shown.phase, BotPhase::Pausing, "自動再開・自動取消はしない");
+    }
+
+    /// 前の停止を取り消して残った保護に覆われた項目は、次の停止を妨げない。妨げるかを項目ごとに出す。
+    #[test]
+    fn the_status_tells_which_items_keep_the_stop_open() {
+        let blocks = |state: &BotState| -> Vec<Option<bool>> {
+            let shown = status(state, 1, at(0));
+            shown.unresolved.iter().map(|u| u.blocks_pause).collect()
+        };
+        let mut state = BotState::default();
+        pause(&mut state, &ctx(1), none(), &registry()).unwrap();
+        let stop = state.generation;
+        add_item(
+            &mut state,
+            item(ItemKind::Execution, repo_all("example/a"), stop, "run-1"),
+        );
+        assert_eq!(blocks(&state), [Some(true)]);
+        let cancel = CancelInput {
+            stop_generation: Some(stop),
+            confirm: true,
+        };
+        cancel_pause(&mut state, &ctx(2), cancel).unwrap();
+        assert_eq!(blocks(&state), [None], "動いている間は付けない");
+
+        pause(&mut state, &ctx(3), none(), &registry()).unwrap();
+        let stop = state.generation;
+        add_item(
+            &mut state,
+            item(ItemKind::Ledger, instance_all(), stop, "op-1"),
+        );
+        assert_eq!(blocks(&state), [Some(false), Some(true)]);
     }
 }

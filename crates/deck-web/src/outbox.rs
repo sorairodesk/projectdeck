@@ -24,6 +24,8 @@ pub struct Pending {
     /// 溜めたレビューのコメントをまとめた文。取りやめても送る欄には書き戻さない（コメントは
     /// レビューの一覧に残っていて、そこから送り直せるので、書き戻すと二重に送れてしまう）。
     pub review: bool,
+    /// 「今すぐ伝える」で押した文（#487）。送り直すときも、同じ鍵と同じ頼み方で送る。
+    pub interrupt: bool,
 }
 
 /// 出来事のたびに取り直す一覧（順番待ち・進捗・動きのマップなど）で、どの応答を画面に当てるかを決める番号。
@@ -104,6 +106,8 @@ pub struct Outbox {
     /// 送れなかったのが、サービスが今の状態では受けられないと断ったため（`conflict`）か。
     /// 再開できないセッションなら、画面は「新しいセッションで始める」を出す（#342）。
     refused: bool,
+    /// 先頭の文は、サービスが相手へ書いたが、届いたか分からない（[`Outbox::unconfirmed`]）。
+    unconfirmed: bool,
     /// サービスに届かず、つながるのを待っている。あるあいだは次を送らない（押した順を守る）。
     /// 中身は届かなかった理由。
     offline: Option<String>,
@@ -132,6 +136,18 @@ impl Outbox {
             attachments,
             key,
             review: false,
+            interrupt: false,
+        });
+    }
+
+    /// 「今すぐ伝える」で押した文を並べる（[`Pending::interrupt`]）。
+    pub fn push_now(&mut self, text: String, attachments: Vec<AttachmentId>, key: IdempotencyKey) {
+        self.items.push_back(Pending {
+            text,
+            attachments,
+            key,
+            review: false,
+            interrupt: true,
         });
     }
 
@@ -142,6 +158,7 @@ impl Outbox {
             attachments: Vec::new(),
             key,
             review: true,
+            interrupt: false,
         });
     }
 
@@ -153,12 +170,10 @@ impl Outbox {
         self.items.front().cloned()
     }
 
-    /// 先頭の文をサービスが受け取った。
+    /// 先頭の文をサービスが受け取った。届いたか分からない文を、届いていたと見て外すときも同じ。
     pub fn sent(&mut self) {
         self.items.pop_front();
-        self.failed = None;
-        self.refused = false;
-        self.offline = None;
+        self.retry();
     }
 
     /// 先頭の文を送った結果を当てる。届かなければ待ち、断られたら失敗で止める（サービスが、このセッションは
@@ -174,6 +189,11 @@ impl Outbox {
                 Settled::Waiting
             }
             Err(failure) => {
+                if failure.delivery_unknown() {
+                    self.fail(failure.to_string());
+                    self.unconfirmed = true;
+                    return Settled::Failed;
+                }
                 let reason = format!("送れませんでした：{failure}");
                 if failure.needs_new_session() {
                     self.refuse(reason);
@@ -191,9 +211,16 @@ impl Outbox {
     }
 
     /// つながったので、待っていた文を押した順に送り直す（同じ鍵）。待っていなければ何もしない。
-    /// 断られた文（[`Outbox::failed`]）は、送り直すを押すまで止めたまま。待ちを解いたら `true`。
+    /// 断られた文（[`Outbox::failed`]）は、送り直すを押すまで止めたまま。「今すぐ伝える」で押した文は、つながる
+    /// までに会話が別のことを始めていて、それを止めてしまうかもしれないので、ひとりでには送らない
+    /// （[`Outbox::needs_press`]）。待ちを解いたら `true`。
     pub fn resume(&mut self) -> bool {
-        self.offline.take().is_some()
+        !self.needs_press() && self.offline.take().is_some()
+    }
+
+    /// つながっても、「今すぐ送る」を押すまで待つ文が先頭にあるか。
+    pub fn needs_press(&self) -> bool {
+        self.waiting() && self.items.front().is_some_and(|p| p.interrupt)
     }
 
     /// つながるのを待っているか。
@@ -205,11 +232,12 @@ impl Outbox {
     pub fn fail(&mut self, reason: String) {
         self.failed = Some(reason);
         self.refused = false;
+        self.unconfirmed = false;
     }
 
     /// 先頭の文を、サービスが今の状態では受けられないと断った。残りも止める。
     pub fn refuse(&mut self, reason: String) {
-        self.failed = Some(reason);
+        self.fail(reason);
         self.refused = true;
     }
 
@@ -217,15 +245,14 @@ impl Outbox {
     pub fn retry(&mut self) {
         self.failed = None;
         self.refused = false;
+        self.unconfirmed = false;
         self.offline = None;
     }
 
     /// 送るのをやめる。残っていた文を、押した順に空行でつないで返す（送る欄に書き戻す）。レビューの
     /// 文は返さない（コメントはレビューの一覧に残っている）。
     pub fn discard(&mut self) -> String {
-        self.failed = None;
-        self.refused = false;
-        self.offline = None;
+        self.retry();
         let texts: Vec<String> = self
             .items
             .drain(..)
@@ -253,12 +280,9 @@ impl Outbox {
         (!texts.is_empty()).then(|| texts.join("\n\n"))
     }
 
-    /// 送る待ちの文と、添える画像の数。
-    pub fn texts(&self) -> Vec<(String, usize)> {
-        self.items
-            .iter()
-            .map(|p| (p.text.clone(), p.attachments.len()))
-            .collect()
+    /// 送る待ちの文。
+    pub fn items(&self) -> Vec<Pending> {
+        self.items.iter().cloned().collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -272,6 +296,11 @@ impl Outbox {
 
     pub fn failed(&self) -> Option<&str> {
         self.failed.as_deref()
+    }
+
+    /// 先頭の文が、相手に届いたか分からないか。同じ鍵の送り直しではもう渡らないので、画面は「送り直す」を出さない。
+    pub fn unconfirmed(&self) -> bool {
+        self.failed.is_some() && self.unconfirmed
     }
 
     /// 文だけか（レビューの文も写真もない）。新しいセッションには文しか渡せない（#342）。
@@ -384,8 +413,22 @@ mod tests {
     fn keeps_the_images_with_their_text() {
         let mut outbox = Outbox::default();
         outbox.push_with("見て".into(), vec![AttachmentId("a1".into())], key("k1"));
-        assert_eq!(outbox.texts(), [("見て".to_string(), 1)]);
+        assert_eq!(outbox.next().unwrap().text, "見て");
         assert_eq!(outbox.next().unwrap().attachments.len(), 1);
+    }
+
+    #[test]
+    fn a_message_sent_at_once_stays_so_when_it_is_sent_again() {
+        let mut outbox = Outbox::default();
+        outbox.push_now("止まって".into(), Vec::new(), key("k1"));
+        outbox.push("ついでに".into(), key("k2"));
+        outbox.fail("届いたか分からない".into());
+        outbox.retry();
+        let next = outbox.next().unwrap();
+        assert!(next.interrupt);
+        assert_eq!(next.key, key("k1"));
+        outbox.sent();
+        assert!(!outbox.next().unwrap().interrupt);
     }
 
     #[test]
@@ -501,6 +544,45 @@ mod tests {
         .collect();
         assert_eq!(sent, [key("k1"), key("k2"), key("k3")]);
         assert!(outbox.is_empty());
+    }
+
+    #[test]
+    fn a_message_sent_at_once_waits_for_a_press_after_reconnecting() {
+        let mut outbox = Outbox::default();
+        outbox.push_now("止まって".into(), Vec::new(), key("k1"));
+        outbox.push("ついでに".into(), key("k2"));
+        outbox.settle(&offline());
+        assert!(outbox.needs_press());
+        // つながっても、ひとりでには送らない。後ろの文も先に送らない。
+        assert!(!outbox.resume());
+        assert!(outbox.waiting());
+        assert_eq!(outbox.next(), None);
+        // 押したら、同じ鍵で送る。
+        outbox.retry();
+        assert_eq!(outbox.next().unwrap().key, key("k1"));
+        outbox.sent();
+        outbox.settle(&offline());
+        assert!(!outbox.needs_press());
+        assert!(outbox.resume());
+    }
+
+    #[test]
+    fn an_unconfirmed_text_is_told_apart_until_it_is_taken_out() {
+        let unknown = deck_api::ApiError::new(deck_api::ApiErrorKind::Internal, "分からない")
+            .with_approval_kind(deck_api::approval_kinds::DELIVERY_UNKNOWN);
+        let mut outbox = Outbox::default();
+        outbox.push("一つ目".into(), key("k1"));
+        outbox.push("二つ目".into(), key("k2"));
+        let failed = Err::<(), _>(ClientError::Api(unknown));
+        assert_eq!(outbox.settle(&failed), Settled::Failed);
+        assert!(outbox.unconfirmed());
+        assert_eq!(outbox.next(), None);
+        // 届いていたと見て外せば、残りを送る。
+        outbox.sent();
+        assert!(!outbox.unconfirmed());
+        assert_eq!(outbox.next().unwrap().key, key("k2"));
+        outbox.fail("つながらない".into());
+        assert!(!outbox.unconfirmed());
     }
 
     #[test]

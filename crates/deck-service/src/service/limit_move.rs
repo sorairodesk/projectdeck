@@ -239,15 +239,16 @@ impl Service {
                     if !stopped {
                         // 止まった会話が先に進んだ。
                         self.cancel_limit_move(&turn.session);
-                        continue;
-                    }
-                    if let Err(error) = self.queue_limit_move(&turn.session) {
+                    } else if let Err(error) = self.queue_limit_move(&turn.session) {
                         eprintln!(
                             "deck-service: 利用枠が切れた {} を次のアカウントへ回せない: {}",
                             turn.session, error.message
                         );
                     }
+                    // 回さなかった会話は、枠が戻ったあとに同じ会話で続ける（`limit_resume.rs`）。
+                    self.note_limit_turn(turn, stopped);
                 }
+                DeckEvent::MessageAppended(message) => self.note_limit_message(message),
                 DeckEvent::SessionUpdated(session) if is_ended(session.state) => {
                     lock(&self.limit_stops).hits.remove(&session.id);
                 }

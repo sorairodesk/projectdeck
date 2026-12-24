@@ -1,7 +1,7 @@
 //! すぐには渡せなかった bot の発言の表（#773）。
 
 use deck_api::{QueuedMessageId, RepoRef, Timestamp};
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::SqliteStore;
 use super::read::many;
@@ -69,6 +69,41 @@ fn message(row: &Row<'_>) -> Result<BotMessage, StoreError> {
     })
 }
 
+/// bot の発言を最後に足す。[`crate::DeckStore::write`] は、再送の鍵と同じトランザクションで呼ぶ。
+pub(super) fn append(tx: &Transaction<'_>, messages: &[NewBotMessage]) -> Result<(), StoreError> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    // 行が消えても戻らない、最後に割り当てた番号。まだ1行も足していなければ、ない。
+    let after: i64 = tx
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'send_queue'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    for new in messages {
+        let (kind, target) = columns(&new.target);
+        tx.execute(
+            "INSERT INTO bot_outbox
+                 (id, target_kind, target, repos, text, queued_at, state, after_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                new.id.0,
+                kind,
+                target,
+                repos_text(&new.repos),
+                new.text,
+                new.queued_at.unix_secs(),
+                state_name(BotMessageState::Waiting),
+                after
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 impl BotOutboxStore for SqliteStore {
     fn bot_messages(&self) -> Result<Vec<BotMessage>, StoreError> {
         many(
@@ -93,33 +128,7 @@ impl BotOutboxStore for SqliteStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // 行が消えても戻らない、最後に割り当てた番号。まだ1行も足していなければ、ない。
-        let after: i64 = tx
-            .query_row(
-                "SELECT seq FROM sqlite_sequence WHERE name = 'send_queue'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        for new in messages {
-            let (kind, target) = columns(&new.target);
-            tx.execute(
-                "INSERT INTO bot_outbox
-                     (id, target_kind, target, repos, text, queued_at, state, after_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    new.id.0,
-                    kind,
-                    target,
-                    repos_text(&new.repos),
-                    new.text,
-                    new.queued_at.unix_secs(),
-                    state_name(BotMessageState::Waiting),
-                    after
-                ],
-            )?;
-        }
+        append(&tx, messages)?;
         tx.commit()?;
         Ok(())
     }
@@ -184,11 +193,11 @@ impl BotOutboxStore for SqliteStore {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{CoordinatorId, SessionId};
+    use deck_api::{CoordinatorId, IdempotencyKey, SessionId};
 
     use super::*;
     use crate::fake::MemoryStore;
-    use crate::{DeckStore, QueuedRecord, StoreLocation};
+    use crate::{DeckStore, IdempotentResponse, QueuedRecord, StoreLocation, StoreWrite};
 
     fn at(secs: i64) -> Timestamp {
         Timestamp::from_unix_secs(secs).unwrap()
@@ -291,6 +300,80 @@ mod tests {
         );
         store.remove_bot_messages(&[id("b2"), id("none")]).unwrap();
         assert_eq!(store.bot_messages().unwrap().len(), 1);
+    }
+
+    fn with_key(rows: &[NewBotMessage], queue: &[QueuedRecord], key: &str) -> StoreWrite {
+        StoreWrite {
+            queue: queue.to_vec(),
+            bot_queue: rows.to_vec(),
+            response: Some(IdempotentResponse {
+                key: IdempotencyKey(key.into()),
+                response: "ok".into(),
+            }),
+            ..StoreWrite::default()
+        }
+    }
+
+    /// bot の発言は、再送の鍵と一緒に足すか、どちらも残さない（#1565）。
+    fn check_with_key(store: &mut dyn DeckStore) {
+        let session = QueueTarget::Session(SessionId("s1".into()));
+        let before = store.state().unwrap().rev;
+        user(store, "u1", &session);
+        let first = new("b1", &session, &["r"], 1);
+        let one = std::slice::from_ref(&first);
+        // 同じ書き込みの利用者の発言は、先に足す。
+        let user_row = QueuedRecord {
+            id: id("u2"),
+            target: session.clone(),
+            text: "u2".into(),
+            queued_at: at(1),
+        };
+        let write = with_key(one, &[user_row], "a");
+        assert_eq!(store.write(at(1), write).unwrap(), before);
+        let kept = store.bot_messages().unwrap();
+        assert_eq!((kept.len(), kept[0].after_seq), (1, 2));
+        assert_eq!(kept[0].message, first);
+
+        // もう記録した鍵では足さない。同じ ID の行があれば、前の行も鍵も残さない。
+        let second = new("b2", &session, &[], 2);
+        let two = std::slice::from_ref(&second);
+        assert!(store.write(at(2), with_key(two, &[], "a")).is_err());
+        let both = [second.clone(), first.clone()];
+        assert!(store.write(at(2), with_key(&both, &[], "b")).is_err());
+        let lost = store.idempotent_response(&IdempotencyKey("b".into()));
+        assert_eq!(lost.unwrap(), None);
+        assert_eq!(store.bot_messages().unwrap().len(), 1);
+        store.write(at(2), with_key(two, &[], "b")).unwrap();
+        assert_eq!(store.bot_messages().unwrap()[1].message, second);
+    }
+
+    #[test]
+    fn memory_adds_a_message_of_the_bot_with_its_key_or_not_at_all() {
+        check_with_key(&mut MemoryStore::default());
+    }
+
+    #[test]
+    fn sqlite_adds_a_message_of_the_bot_with_its_key_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteStore::open(StoreLocation {
+            database: dir.path().join("deck.sqlite3"),
+            backup_dir: dir.path().join("backups"),
+        })
+        .unwrap();
+        check_with_key(&mut store);
+
+        // 行を足したあとで鍵を書けなければ、足した行も残らない。
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER no_key BEFORE INSERT ON idempotency
+                 BEGIN SELECT RAISE(ABORT, 'no key'); END;",
+            )
+            .unwrap();
+        let session = QueueTarget::Session(SessionId("s2".into()));
+        let row = new("b3", &session, &[], 3);
+        assert!(store.write(at(3), with_key(&[row], &[], "c")).is_err());
+        assert!(store.bot_messages_for(&session).unwrap().is_empty());
     }
 
     #[test]

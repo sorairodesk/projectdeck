@@ -292,6 +292,32 @@ const COMMANDS: &[Command] = &[
         options: &[],
     },
     Command {
+        name: "bot",
+        actions: &[
+            Action {
+                name: "status",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "pause",
+                options: &["--note", "--yes", "--json", "--server"],
+            },
+            Action {
+                name: "resume",
+                options: &["--yes", "--json", "--server"],
+            },
+            Action {
+                name: "cancel",
+                options: &["--yes", "--json", "--server"],
+            },
+            Action {
+                name: "release",
+                options: &["--evidence", "--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
         name: "hosts",
         actions: &[
             Action {

@@ -150,6 +150,7 @@ pub async fn send_to_thread(
     let body = json_text(&SendRequest {
         text: text.into(),
         attachments,
+        interrupt: false,
         idempotency_key: key,
     })?;
     json_call(

@@ -275,6 +275,12 @@ pub struct SendRequest {
     /// `SendCoordinatorMessage`・`SendThreadMessage` のどれでも同じ。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentId>,
+    /// 「今すぐ伝える」（#487）。作業中の相手の今の操作を終わらせ、順番待ちの発言を追い越して渡す。順番待ちの中身は
+    /// 残る。省くと今までどおりで、作業中なら順番待ちに入る。追い越せない相手（起きる順番や権限の確認を待っている、
+    /// 版の切り替えの準備中など）では順番待ちに入り、[`SendOutcome::queued`] が `true` になる。使えるルートは
+    /// `SendMessage` だけで、`SendCoordinatorMessage`・`SendThreadMessage` では `invalid`。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt: bool,
     /// 同じ鍵の再送は、最初の結果を返して二重に送らない。CLI には同じ仕組みがないので、サービスで止める。
     pub idempotency_key: IdempotencyKey,
 }

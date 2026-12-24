@@ -65,6 +65,8 @@ pub struct RuntimeState {
     pub on_send: HashMap<SessionId, Vec<DeckEvent>>,
     /// 送った発言を、本物のプールの順番待ちに入ったときと同じ返事（ターンの ID がまだない）にする。
     pub queued_sends: bool,
+    /// 送った発言を、本物と同じく利用者の側の発言として出す（ふだんは返事の役で出す）。
+    pub sends_as_user: bool,
     /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
     /// 権限の確認に答えたときに、続けて出す出来事（答えの途中でほかの状態が変わる場合の代わり）。
@@ -82,6 +84,8 @@ pub struct RuntimeState {
     /// 届いたか分からない失敗のあと、本物と同じくその実行に印を残す（[`AgentRuntime::write_unknown`]）。
     pub keep_unknown: bool,
     pub write_unknown: HashSet<SessionId>,
+    /// 作業中に割り込めないセッション（[`AgentRuntime::can_send_now`]）。
+    pub no_interrupt: HashSet<SessionId>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -190,11 +194,31 @@ impl AgentRuntime for TestRuntime {
             outcome.queued = true;
         }
         state.seq += 1;
-        let message = message(&id.0, state.seq, vec![text_block(text)]);
+        let mut message = message(&id.0, state.seq, vec![text_block(text)]);
+        if state.sends_as_user {
+            message.role = MessageRole::User;
+        }
         state.pending.push_back(DeckEvent::MessageAppended(message));
         let after = state.on_send.remove(id).unwrap_or_default();
         state.pending.extend(after);
         Ok(outcome)
+    }
+
+    fn can_send_now(&self, id: &SessionId) -> bool {
+        !self.0.lock().unwrap().no_interrupt.contains(id)
+    }
+
+    fn send_now(
+        &mut self,
+        id: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_send.take() {
+            return Err(error);
+        }
+        state.fake.send_now(id, text, images)
     }
 
     fn mark_bot_work(&mut self, id: &SessionId) -> Result<(), AgentError> {
@@ -1300,6 +1324,7 @@ pub fn say(text: &str, k: &str) -> SendRequest {
     SendRequest {
         text: text.into(),
         attachments: Vec::new(),
+        interrupt: false,
         idempotency_key: key(k),
     }
 }

@@ -76,7 +76,9 @@ pub use icon_suggest::*;
 pub use idea_judge::*;
 pub use input::WRITE_LIMIT;
 pub use memory::{DotFiles, dot_dir_name};
-pub use pause::{BackgroundTask, PauseKind, PauseStop, PauseView, RunningTool, WaitingMessages};
+pub use pause::{
+    BackgroundTask, OVERTAKEN, PauseKind, PauseStop, PauseView, RunningTool, WaitingMessages,
+};
 pub use permit::{Held, Permit, StartPermit};
 pub use pool::*;
 pub use process::*;

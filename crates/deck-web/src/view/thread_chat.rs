@@ -10,7 +10,7 @@ use crate::base::ClientError;
 use crate::client;
 use crate::composer::DraftKey;
 use crate::day_break::{Dated, keyed, with_day_breaks};
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, Pending};
 use crate::sync::Shared;
 use crate::threads;
 use crate::unread::{self, Before};
@@ -314,9 +314,11 @@ fn ThreadWrite(
         drain_outbox(
             ask.outbox,
             ask.running,
-            move |body: String, images, key| {
+            move |next: Pending| {
                 let thread = thread.clone();
-                async move { client::send_to_thread(&thread, &body, images, key).await }
+                async move {
+                    client::send_to_thread(&thread, &next.text, next.attachments, next.key).await
+                }
             },
             Callback::new(move |outcome: deck_api::ThreadSendOutcome| {
                 // 最初の発言ではセッションができたばかりなので、出来事を待たずに入れる。
@@ -336,9 +338,9 @@ fn ThreadWrite(
         drain_outbox_then(
             reply.outbox,
             reply.running,
-            move |body: String, _images, key| {
+            move |next: Pending| {
                 let thread = thread.clone();
-                async move { client::add_text_post(&thread, &body, key).await }
+                async move { client::add_text_post(&thread, &next.text, next.key).await }
             },
             Callback::new(move |post: deck_api::ThreadPost| {
                 // 出来事を待たずに投稿の列へ入れる（出来事で取り直したときと同じ並び）。

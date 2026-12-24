@@ -22,7 +22,7 @@ use crate::service::bot_control::gate::BotTarget;
 use crate::service::bot_send::queued;
 use crate::service::dot_workers::Quiet;
 use crate::service::send_queue::Handed;
-use crate::service::{Chosen, Inner, agent_error, api_error, internal, lock, not_found};
+use crate::service::{Chosen, Inner, agent_error, api_error, internal, invalid, lock, not_found};
 
 /// 全体の dot の ID。
 pub const GLOBAL_COORDINATOR: &str = "global";
@@ -159,7 +159,7 @@ fn dot_error(error: DotError) -> ApiError {
 fn dot_fenced() -> ApiError {
     api_error(
         ApiErrorKind::Conflict,
-        "bot_pause_fenced: bot は停止中（またはまだ状態を復元していない）ので、統括 bot へは送れない",
+        "bot_pause_fenced: bot は停止中（またはまだ状態を復元していない）ので、統括 bot へは送れない。画面の上の「bot の一時停止」か deck-cli bot で再開してから、もう一度送る",
     )
 }
 
@@ -818,6 +818,9 @@ impl Service {
         id: &CoordinatorId,
         request: SendRequest,
     ) -> Result<CoordinatorSendOutcome, ApiError> {
+        if request.interrupt {
+            return Err(invalid("「今すぐ伝える」は作業のセッションだけで使える"));
+        }
         let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(DotRoute::SendCoordinatorMessage, &id.0, &request);
         let target = QueueTarget::Coordinator(id.clone());

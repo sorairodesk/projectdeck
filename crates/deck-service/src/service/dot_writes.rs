@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 
 use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
+use super::charter::Verdict;
 use super::*;
 
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
@@ -126,23 +127,6 @@ pub(super) enum DotWrite {
 }
 
 impl DotWrite {
-    /// 承認待ちに添えるリスクの段階。Track を作る・動かすのは Deck の中の変更で戻せる
-    /// （[`DotWriteKind::risk`] と同じ）。作業を始める・送る・Issue を作る（GitHub に出る）・
-    /// マージキューに入れる（merge と本番投入）は戻せない。段階は添えるだけで、dot の書き込みは
-    /// `risk_policy` にかかわらず、企画の承認の設定と利用者の答えで決める。
-    fn risk(&self) -> RiskTier {
-        match self {
-            DotWrite::CreateTrack { .. } => DotWriteKind::CreateTrack.risk(),
-            DotWrite::MoveTrack { .. } => DotWriteKind::MoveTrack.risk(),
-            DotWrite::StartSession { .. } => DotWriteKind::StartSession.risk(),
-            DotWrite::SendMessage { .. } => DotWriteKind::SendMessage.risk(),
-            DotWrite::EnqueuePr { .. }
-            | DotWrite::CreateIssue { .. }
-            | DotWrite::ReportDeckIssue { .. }
-            | DotWrite::ReviewIdea { .. } => RiskTier::Irreversible,
-        }
-    }
-
     /// Deck の保存だけを変える。残りは子プロセスを操作する。
     fn changes_track(&self) -> bool {
         matches!(
@@ -598,7 +582,7 @@ pub(crate) const NOT_ADOPTED: &str =
 ///
 /// bot が承認なしに作業を始める（[`Service::dot_write`] の `start_track_session`）、窓口から作業の
 /// セッションに送る（`send_to_session`）、Todo の知らせに載せる（`todo_notice.rs`）、夜に許す
-/// （`overnight_decide.rs`）の条件はこれ1つにする。Idea・Done から上げられるのは利用者だけで
+/// （`charter.rs` の `limit`）の条件はこれ1つにする。Idea・Done から上げられるのは利用者だけで
 /// （`move_track`）、bot は採用の列に Track を作れず（`create_track`）、採用した Track に Issue を
 /// 足すのにも承認が要る（`create_issue`）。GitHub の Status とラベルは Track の列を動かさない
 /// （`board_sync.rs`）。なので列が、利用者が採用した印になる（#319 のマージキューの判定と同じ）。
@@ -639,34 +623,11 @@ pub(super) fn picked_up(state: &StoredState, work: &WorkRef, label: &str) -> boo
 
 /// 企画の dot が、承認を待たずに作業を始められる（作業の開始の承認が「自動」）。
 pub(super) fn starts_without_approval(state: &StoredState, project: &ProjectId) -> bool {
-    !needs_approval(
+    !charter::needs_approval(
         state,
         Gate::Kind(DotWriteKind::StartSession),
         Some(std::slice::from_ref(project)),
     )
-}
-
-/// 承認の設定を見る企画の中に、`gate` が「手動」のものがあるか。
-fn needs_approval(state: &StoredState, gate: Gate, projects: Option<&[ProjectId]>) -> bool {
-    match gate {
-        Gate::Enqueue { auto } => return !auto,
-        Gate::Always => return true,
-        Gate::Kind(_) | Gate::IdeaIssue => {}
-    }
-    let Some(projects) = projects else {
-        return true;
-    };
-    projects.iter().any(|project| match gate {
-        Gate::Kind(kind) => state
-            .dot_approvals
-            .iter()
-            .any(|a| &a.project == project && a.mode(kind) == ApprovalMode::Manual),
-        Gate::IdeaIssue => {
-            ideas::mode_of(&state.idea_issue_settings, project) == ApprovalMode::Manual
-        }
-        Gate::Enqueue { auto } => !auto,
-        Gate::Always => true,
-    })
 }
 
 fn approval_id(now: Timestamp, preview: &str) -> AttentionId {
@@ -794,22 +755,14 @@ impl Service {
         // 失敗が続いて止めている Track は、承認も求めずに断る（#1052）。
         self.refuse_stopped_write(&write)?;
         let state = lock(&self.inner).store.state()?;
-        // 「使っていいよ」（携帯の印）の間は、作業を始めるのに承認を待たない。どの企画の作業か
-        // 分からないものは、いつもどおり承認を挟む。
-        let go_ahead = matches!(gate, Gate::Kind(DotWriteKind::StartSession))
-            && projects.is_some()
-            && self.devices.go_ahead();
-        // bot が自分で拾ってよいのは、利用者が Deck で採用した Track（Todo・作業中・Preview）に
-        // つないだ Issue だけ（#299）。公開のリポジトリでだれでも立てられる Issue を、bot が承認なしに
-        // 始めない。
-        if let DotWrite::StartSession { work: started, .. } = write.as_ref()
-            && !adopted_work(&state, started)
-        {
-            let ask = format!("{ask}（{NOT_ADOPTED}ので、承認を待ちます）");
-            return self.ask_dot_write(coordinator, tool, &write, ask, work);
-        }
-        if !go_ahead && needs_approval(&state, gate, projects.as_deref()) {
-            return self.ask_dot_write(coordinator, tool, &write, ask, work);
+        let go_ahead = || self.devices.go_ahead();
+        match charter::judge(&write, gate, projects.as_deref(), &state, go_ahead) {
+            Verdict::Pass => {}
+            Verdict::Ask => return self.ask_dot_write(coordinator, tool, &write, ask, work),
+            Verdict::AskToAdopt => {
+                let ask = format!("{ask}（{NOT_ADOPTED}ので、承認を待ちます）");
+                return self.ask_dot_write(coordinator, tool, &write, ask, work);
+            }
         }
         if write.changes_track() {
             // 取得も Track を書くので、読んでから記録するまで `inner` を持つ。
@@ -1052,9 +1005,7 @@ impl Service {
                 // Idea（か Done）から Todo・作業中・Preview に上げるのは採用で、利用者が決める。
                 // 作業中や Preview へ飛ばしても同じ（#319 のマージキューの判定が、この列を利用者が
                 // 採用した印として見る）。
-                if !merge_queue::adopted_column(track.column)
-                    && merge_queue::adopted_column(args.column)
-                {
+                if charter::move_adopts(track.column, args.column) {
                     return Err(invalid(
                         "Idea・Done から Todo・作業中・Preview に上げる（採用する）のは利用者が決める。bot は動かさない",
                     ));
@@ -1464,7 +1415,7 @@ impl Service {
                     premise: None,
                     replaces: None,
                     resolution: None,
-                    risk: Some(write.risk()),
+                    risk: Some(charter::risk(write)),
                     high_impact: None,
                     by_policy: None,
                     reversal: None,
@@ -1707,7 +1658,7 @@ impl Service {
                     )));
                 }
                 // この版より前に頼まれ、承認を待っていた書き込みも、採用の列へは上げない。
-                if !merge_queue::adopted_column(*from) && merge_queue::adopted_column(*to) {
+                if charter::move_adopts(*from, *to) {
                     return Err(invalid(
                         "Idea・Done から Todo・作業中・Preview に上げる（採用する）のは利用者が決める",
                     ));

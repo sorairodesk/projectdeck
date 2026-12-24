@@ -84,6 +84,17 @@
           "description": "画面に出す名前。",
           "type": "string"
         },
+        "off_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "印が自動で下りる時刻。携帯の印（「使っていいよ」）が立っている間だけ入る。立て直すと数え直す。"
+        },
         "runs_sessions": {
           "description": "Deck がこの端末で作業用のセッションを動かせる（設定に SSH の接続先がある）。",
           "type": "boolean"

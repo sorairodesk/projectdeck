@@ -32,7 +32,7 @@ impl fmt::Display for ClientError {
             ClientError::Offline(reason) => write!(f, "サービスに届かない（{reason}）"),
             // サービスは `message` を画面に出せる文で返す（パスや OS の生のエラーは入れない。#375）。
             // 前置きを付けると、読む文が長くなるだけなので、そのまま出す（#342、#324）。
-            ClientError::Api(error) => f.write_str(&error.message),
+            ClientError::Api(error) => f.write_str(deck_api::without_code(&error.message)),
             ClientError::Decode(reason) => write!(f, "応答を読めない（{reason}）"),
         }
     }
@@ -43,6 +43,13 @@ impl ClientError {
     /// 少し待てば通る断り（`retry_later`）や、印のない失敗は含めない。
     pub fn needs_new_session(&self) -> bool {
         matches!(self, ClientError::Api(error) if error.hint == Some(ApiErrorHint::NewSession))
+    }
+
+    /// サービスが発言を相手へ書いたが、届いたか分からないか。同じ鍵で送り直しても渡さないので、もう一度送るかは、
+    /// 会話を見た利用者が決める（#487）。
+    pub fn delivery_unknown(&self) -> bool {
+        matches!(self, ClientError::Api(error)
+            if error.approval_kind.as_deref() == Some(deck_api::approval_kinds::DELIVERY_UNKNOWN))
     }
 }
 
@@ -158,8 +165,18 @@ mod tests {
             !ClientError::Api(conflict.clone().with_hint(ApiErrorHint::RetryLater))
                 .needs_new_session()
         );
-        assert!(!ClientError::Api(conflict).needs_new_session());
+        assert!(!ClientError::Api(conflict.clone()).needs_new_session());
+        assert!(!ClientError::Api(conflict).delivery_unknown());
         assert!(!ClientError::Offline("切れた".into()).needs_new_session());
+    }
+
+    #[test]
+    fn the_code_of_a_refusal_while_the_bot_is_stopped_is_not_shown() {
+        let shown = |message: &str| {
+            ClientError::Api(ApiError::new(ApiErrorKind::Conflict, message)).to_string()
+        };
+        assert_eq!(shown("bot_pause_fenced: 停止中です"), "停止中です");
+        assert_eq!(shown("企画: 見つからない"), "企画: 見つからない");
     }
 
     #[test]

@@ -899,6 +899,9 @@ pub struct StoreWrite {
     /// 順番待ちの最後に足す、利用者の発言（[`SendQueueStore`]）。再送の鍵と別々に書くと、間で落ちたときの再送で
     /// 同じ発言が2行になる（#804）。同じ ID の行があれば、何も記録せずに失敗する。`rev` は進まない。
     pub queue: Vec<QueuedRecord>,
+    /// `bot_outbox` の最後に足す、bot の発言（[`BotOutboxStore`]）。`queue` の行より後に足す。`queue` と同じく、再送の鍵と
+    /// 別々に書かない（#1565）。
+    pub bot_queue: Vec<NewBotMessage>,
     /// 再送の鍵を持つ要求なら、鍵と応答。
     pub response: Option<IdempotentResponse>,
     /// 判断の説明パック（#246）の厳格範囲の閉鎖のタグ。サーバー側の発行元だけが付ける。区分外の

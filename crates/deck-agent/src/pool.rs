@@ -743,6 +743,15 @@ impl<R: AgentRuntime> ProcessPool<R> {
         limit: Duration,
     ) -> Result<SendOutcome, AgentError> {
         let sent = self.inner.send_within(id, text, images, limit);
+        self.note_delivery(id, sent)
+    }
+
+    /// 発言を渡した結果を覚える。
+    fn note_delivery(
+        &mut self,
+        id: &SessionId,
+        sent: Result<SendOutcome, AgentError>,
+    ) -> Result<SendOutcome, AgentError> {
         // 届いたか分からないときも、届いていれば会話は残り、ターンが動いている。
         let outcome = match sent {
             Ok(outcome) => Ok(outcome),
@@ -1021,6 +1030,25 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             return Ok(waiting());
         }
         self.deliver(session, text, images, limit)
+    }
+
+    /// 動いているプロセスには、渡しきれずに残っている発言も追い越して渡す。プロセスがなければ、ふつうに送る。
+    fn send_now(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        self.sync();
+        match self.sessions.get(session).map(|tracked| &tracked.slot) {
+            Some(Slot::Queued { .. } | Slot::Stopping { .. } | Slot::Stopped) => {
+                self.send_with_images(session, text, images)
+            }
+            Some(Slot::Running { .. }) | None => {
+                let sent = self.inner.send_now(session, text, images);
+                self.note_delivery(session, sent)
+            }
+        }
     }
 
     fn mark_bot_work(&mut self, session: &SessionId) -> Result<(), AgentError> {
@@ -1318,6 +1346,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
 
     fn executor_name(&self) -> &'static str {
         self.inner.executor_name()
+    }
+
+    fn can_send_now(&self, session: &SessionId) -> bool {
+        self.inner.can_send_now(session)
     }
 
     fn write_unknown(&self, session: &SessionId) -> bool {
@@ -1831,5 +1863,36 @@ mod tests {
         pool.drain_events();
         let said: Vec<String> = launcher.said().into_iter().flatten().collect();
         assert_eq!(said, ["first", "held"]);
+    }
+
+    /// 「今すぐ」の発言は、渡しきれずに残っている発言を追い越し、残りは消えない。プロセスがなければ、ふつうに起こす。
+    #[test]
+    fn a_message_sent_at_once_overtakes_what_the_pool_holds() {
+        let launcher = Quiet::default();
+        let (mut pool, deny) = one_slot(&launcher, 4);
+        let id = pool.start(chat("first")).unwrap().id;
+        let message = Pending {
+            text: "held".into(),
+            images: vec![],
+            needs: Needs::Repos(vec![]),
+        };
+        pool.hold(&id, std::iter::once(message));
+        *deny.all.lock().unwrap() = true;
+        pool.send_now(&id, "now", &[]).unwrap();
+        assert_eq!(launcher.said(), [["first", "now"]]);
+        assert!(matches!(
+            pool.sessions[&id].slot,
+            Slot::Running { busy: true }
+        ));
+        *deny.all.lock().unwrap() = false;
+        pool.drain_events();
+        assert_eq!(launcher.said(), [["first", "now", "held"]]);
+
+        if let Some(tracked) = pool.sessions.get_mut(&id) {
+            tracked.slot = Slot::Running { busy: false };
+        }
+        pool.stop(&id);
+        pool.send_now(&id, "again", &[]).unwrap();
+        assert_eq!(launcher.said()[1], ["again"]);
     }
 }

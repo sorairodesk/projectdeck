@@ -151,7 +151,7 @@ final class ClientTests: XCTestCase {
     func testSendCoordinatorMessagePostsToCorrectPath() async throws {
         let transport = FakeTransport([.status(200, try fixture("coordinator_send_outcome"))])
         let client = DeckAPIClient(baseURL: base, transport: transport)
-        let body = SendRequest(text: "確認です", attachments: nil, idempotency_key: "key-1")
+        let body = SendRequest(text: "確認です", attachments: nil, interrupt: nil, idempotency_key: "key-1")
 
         let outcome = try await client.sendCoordinatorMessage("coord-abc", body)
 

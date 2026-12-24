@@ -187,6 +187,10 @@ pub struct BotUnresolvedView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[typeshare(serialized_as = "Option<U53>")]
     pub origin_generation: Option<u64>,
+    /// 停止済みになるのを妨げているか。停止の途中だけ付く（前の停止で残った保護に覆われた項目などは、解けて
+    /// いなくても妨げない）。付いていなければ、妨げるとみなす。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks_pause: Option<bool>,
 }
 
 /// 有効な個別排他。
@@ -253,7 +257,7 @@ pub struct BotControlStatus {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// 操作起点（`web`／`cli`）。
+    /// 操作起点（`web`＝Deck の画面、`cli`、`api`＝ほかの要求）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +291,10 @@ pub struct BotControlStatus {
     /// 停止が目安（24時間）を超えた。警告だけで、自動再開しない。
     pub overlong: bool,
     pub checked_at: Timestamp,
+    /// 画面からは操作できないわけ。画面の印（[`crate::SCREEN_HEADER`] が [`BOT_CONTROL_SCREEN`]）を付けて読んだのに、
+    /// 画面を開いている人の要求と認められないときだけ付く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<String>,
 }
 
 /// `POST /v2/bot-control` の応答。発行した秘密や ID は一度だけここに返す。
@@ -326,3 +334,6 @@ pub const BOT_PAUSE_DEFAULT_REASON: &str = "external_agent_work";
 
 /// 停止がこの秒数を超えたら「長い停止」と表示する（警告だけ。自動再開しない）。
 pub const BOT_PAUSE_OVERLONG_SECS: i64 = 24 * 60 * 60;
+
+/// `/v2/bot-control` での [`crate::SCREEN_HEADER`] の値。
+pub const BOT_CONTROL_SCREEN: &str = "bot-control";
