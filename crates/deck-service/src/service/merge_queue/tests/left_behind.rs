@@ -2,7 +2,7 @@
 //! ラベルだけが外れた PR、merge 先を変えて戻した PR。
 
 use super::ledger::{pause, restart};
-use super::leftovers::{remove, stop_waiting, wait_for_another};
+use super::leftovers::{remove, stop_waiting, wait_for_another, watch};
 use super::withdraw::{STOPPED, diff, has, live, queued, tick_with_workflow, unlabel};
 use super::withdraw_paused::{resume, settle};
 use super::*;
@@ -294,17 +294,50 @@ fn a_pr_the_user_removed_stays_out_after_a_force_push_back() {
     }
 }
 
-/// 前に通した head に戻して待たせた PR は、見送りとしてカードに出ているので、止まりには数えない。
+/// 前の head に戻した PR のカードには、別の head の記録が出る。進まなければ、今の head の理由で知らせる。
 #[test]
-fn a_pr_told_to_wait_after_a_force_push_back_is_not_counted_as_stuck() {
-    let h = left_behind(Lost::Label);
-    h.reviewer.reject(1, "直す");
-    push(&h, "h1b");
-    settle(&h);
-    wait_for_another(&h, false);
-    push(&h, "h1");
-    settle(&h);
-    assert_eq!(live(&h), STOPPED);
-    let stuck = h.service.stuck_prs().prs;
-    assert!(stuck.is_empty(), "{stuck:?}");
+fn a_pr_pushed_back_to_an_old_head_that_cannot_move_on_is_told_to_the_user() {
+    // 前に差し戻した head に戻した。
+    let declined = reviewing(false);
+    declined.open_pr(1);
+    set_pr(&declined, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Blocked;
+    });
+    declined.reviewer.reject(1, "直す");
+    settle(&declined);
+    declined.reviewer.accept(1);
+    push(&declined, "h1b");
+    settle(&declined);
+    assert_eq!(live(&declined), (true, true));
+    // 前に通した head に戻して、待たせた。
+    let waits = left_behind(Lost::Label);
+    waits.reviewer.reject(1, "直す");
+    push(&waits, "h1b");
+    settle(&waits);
+    wait_for_another(&waits, false);
+    // 別の head を利用者が外してから、前に通した head に戻した。
+    let removed = left_behind(Lost::Label);
+    push(&removed, "h1b");
+    settle(&removed);
+    remove(&removed);
+    // 戻した先の head を、利用者が外していた。知らせない。
+    let own = queued();
+    remove(&own);
+    own.reviewer.reject(1, "直す");
+    push(&own, "h1b");
+    settle(&own);
+    for (h, why) in [
+        (declined, Some("差し戻した変更に戻っている")),
+        (waits, Some("まだ終わっていないので見送った")),
+        (removed, Some("入れ直せていない")),
+        (own, None),
+    ] {
+        push(&h, "h1");
+        settle(&h);
+        assert_eq!(live(&h), STOPPED, "{why:?}");
+        let told = watch(&h, 70);
+        assert_eq!(told.is_some(), why.is_some(), "{why:?} {told:?}");
+        assert!(told.unwrap_or_default().contains(why.unwrap_or_default()));
+    }
 }

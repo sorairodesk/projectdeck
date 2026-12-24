@@ -678,7 +678,7 @@ fn letting_a_held_pr_go_keeps_the_refusals() {
 
 /// 定期の処理と止まりの見張りを、5分おきに `minutes` 分回す。最後に開いている、独立レビューの止まりの判断待ちの文を
 /// 返す。
-fn watch(h: &Harness, minutes: i64) -> Option<String> {
+pub(super) fn watch(h: &Harness, minutes: i64) -> Option<String> {
     for _ in 0..minutes / 5 {
         // `tick` が30秒進める。
         h.wait(270);
