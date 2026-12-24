@@ -112,14 +112,17 @@ impl BotUnresolvedView {
     /// 言葉に替える。終わったことを確かめられない PC もあるので、待てば必ず済むとは言わない。
     pub fn explain(&self) -> String {
         let code = self.code.as_str();
-        let run = code == MANUAL_HOLD || code.starts_with("bot_pause_prior_boot_");
-        if self.outside == Some(true) && (run || code == UNSUPERVISED) {
-            return "別の端末（ssh）で動かした作業です。接続先で終わったかを、Deck からは確かめられません。"
-                .to_owned()
-                + match code {
-                    MANUAL_HOLD => "",
-                    _ => "停止を取り消し、残った保護を解くと片付きます。",
-                };
+        if !self.outside.is_empty() {
+            let far = format!(
+                "別の端末（ssh）で動かした作業（会話 {}）が、接続先で終わったかを、Deck からは確かめられません。",
+                self.outside.join("、")
+            );
+            return match code {
+                MANUAL_HOLD => far,
+                _ => {
+                    far + "待っても停止済みになりません。停止を取り消し、残った保護を解くと片付きます。"
+                }
+            };
         }
         match code {
             "bot_pause_stop_evidence_timeout" | "bot_pause_prior_boot_alive" => {
@@ -135,7 +138,7 @@ impl BotUnresolvedView {
                     .into()
             }
             "bot_pause_prior_boot_unverified" => "待っても解けません。PC を再起動すると解けます。".into(),
-            MANUAL_HOLD if self.session.is_none() => {
+            MANUAL_HOLD if self.sessions.is_empty() => {
                 "停止を取り消したときに、まだ終わりを確かめていなかった作業です。会話の一覧にはもうありません\
                  （Deck を再起動する前に始めた作業など）。"
                     .into()
@@ -148,8 +151,10 @@ impl BotUnresolvedView {
     /// 取り消したあとに残った保護の解き方。
     pub fn remedy(&self) -> Option<String> {
         match self.code.as_str() {
-            MANUAL_HOLD if self.outside == Some(true) => Some(
-                "その会話を終わらせ、接続先でプロセスが残っていないことを見てから、解いてください。".into(),
+            MANUAL_HOLD if !self.outside.is_empty() => Some(
+                "会話を終わらせ、接続先でプロセスが残っていないことを見てから、解いてください。終わっているのに\
+                 断られるときは、PC を再起動してから解いてください。"
+                    .into(),
             ),
             MANUAL_HOLD => Some(
                 "終わったと Deck が確かめられれば、解けます。bot の会話は、手が空いてから終わるまで15分ほど\
@@ -160,7 +165,9 @@ impl BotUnresolvedView {
                 Some(_) => "Deck が確かめ続けていて、終わったと分かれば自動で解けます。ラベル・看板の列・Ready 化は\
                      自動では解けないので、GitHub の今の状態を見て、確かめてから閉じます。"
                     .into(),
-                None => "Deck が確かめ続けていますが、自動では解けないことがあります。".into(),
+                None => "Deck が確かめ続けていますが、自動では解けないことがあり、画面からは閉じられません。GitHub で\
+                     今の状態を見てください。"
+                    .into(),
             }),
             RETIRED => Some("この保護は、もう解除できません。".into()),
             _ => None,
@@ -356,22 +363,31 @@ impl BotControlStatus {
             .unresolved
             .iter()
             .find(|u| u.code == MANUAL_HOLD && u.item_id.as_deref() == Some(item_id))?;
+        let checks = match item.outside.as_slice() {
+            [] => vec![
+                "その作業が終わっていることを、先に確かめてください。この PC に残っていれば、Deck は解きません。\
+                 別の端末（ssh）で動かした分は、Deck からは確かめられません。"
+                    .to_owned(),
+            ],
+            far => vec![
+                format!(
+                    "接続先で、作業が終わっていることを見ましたか（会話 {}）。Deck は接続先を確かめずに、まとめて\
+                     解きます。残っていれば、bot と同じところに書き込むことがあります。",
+                    far.join("、")
+                ),
+                "この PC に残っている分は Deck が確かめ、残っていれば解きません。".to_owned(),
+            ],
+        };
         Some(BotConfirm {
             title: "この保護を解きますか",
             parts: vec![BotConfirmPart {
                 title: None,
-                lines: vec![
-                    format!(
-                        "ほかに保護がなければ、{} で bot がまた動き出します。",
-                        item.scope.label()
-                    ),
-                    // この PC と別の端末の両方に残っていることもあるので、確かめる分と確かめない分をいつも言う。
-                    match item.outside {
-                        Some(true) => "接続先で、その作業が終わっていることを見ましたか。Deck は接続先を確かめずに解きます。残っていれば、bot と同じところに書き込むことがあります。",
-                        _ => "その作業が終わっていることを、先に確かめてください。この PC に残っていれば、Deck は解きません。別の端末（ssh）で動かした分は、Deck からは確かめられません。",
-                    }
-                    .into(),
-                ],
+                lines: std::iter::once(format!(
+                    "ほかに保護がなければ、{} で bot がまた動き出します。",
+                    item.scope.label()
+                ))
+                .chain(checks)
+                .collect(),
             }],
             button: "解く",
         })
@@ -601,8 +617,8 @@ mod tests {
             item_id: Some("item-1".into()),
             origin_generation: Some(3),
             blocks_pause: blocks,
-            session: None,
-            outside: None,
+            sessions: vec![],
+            outside: vec![],
             closing: None,
         }
     }
@@ -857,28 +873,26 @@ mod tests {
     fn a_run_on_another_machine_is_never_said_to_be_checked() {
         let mut now = status(BotPhase::Running);
         now.unresolved = vec![item(None, MANUAL_HOLD, None)];
-        now.unresolved[0].outside = Some(true);
+        now.unresolved[0].outside = vec!["far".into(), "far2".into()];
         let hold = &now.unresolved[0];
-        assert!(hold.explain().contains("別の端末（ssh）"));
-        assert!(
-            hold.remedy()
-                .unwrap()
-                .contains("接続先でプロセスが残っていない")
-        );
+        assert!(hold.explain().contains("（会話 far、far2）"));
         let lines = &now.confirm_release("item-1").unwrap().parts[0].lines;
-        assert!(lines[1].contains("接続先を確かめずに解きます"), "{lines:?}");
-        assert!(!lines[1].contains("Deck は解きません"));
-        for code in [UNSUPERVISED, "bot_pause_prior_boot_unverified"] {
+        assert!(lines[1].contains("（会話 far、far2）"), "{lines:?}");
+        assert!(lines[1].contains("接続先を確かめずに"), "{lines:?}");
+        // この PC の分も残っていることがある。
+        for code in [
+            UNSUPERVISED,
+            "bot_pause_prior_boot_unverified",
+            "bot_pause_prior_boot_alive",
+            "bot_pause_stop_evidence_timeout",
+        ] {
             let mut far = item(None, code, Some(true));
-            assert!(far.explain().contains("PC を再起動"), "{code}");
-            far.outside = Some(true);
-            assert!(far.explain().contains("停止を取り消し"), "{code}");
-            assert!(!far.explain().contains("再起動"), "{code}");
+            far.outside = vec!["far".into()];
+            let text = far.explain();
+            assert!(text.contains("待っても停止済みになりません"), "{code}");
+            assert!(text.contains("停止を取り消し"), "{code}");
+            assert!(!text.contains("再起動"), "{code}");
         }
-        // サービスの PC の実行も残っていれば、先にそちらを待つ。
-        let mut both = item(None, "bot_pause_stop_evidence_timeout", Some(true));
-        both.outside = Some(true);
-        assert!(both.explain().contains("終わったと確かめられれば"));
     }
 
     /// 停止を妨げる理由は、待てばよいのか、何かするのかが分かる、ふだんの言葉で出す。

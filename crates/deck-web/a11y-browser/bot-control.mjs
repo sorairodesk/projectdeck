@@ -431,6 +431,39 @@ async function main() {
         assert.deepEqual(at.errors, []);
       }
     },
+    async "残った保護から会話へ移れ、開いた残りの一覧は描き直しても閉じない"() {
+      await running();
+      // 会話の画面があるものは、見本の1つ目を使う。残りは応答だけを作る。
+      const session = (await (await fetch(`${api}/v2/state`, { headers })).json()).sessions[0].id;
+      let count = 7;
+      const change = (now) => ({
+        ...now,
+        unresolved: Array.from({ length: count }, (_, n) => ({
+          code: "bot_pause_manual_hold_required",
+          target: session,
+          scope: { kind: "instance_all" },
+          detail: "x",
+          item_id: `item-${n}`,
+          origin_generation: 1,
+          sessions: [session],
+          outside: [session],
+        })),
+      });
+      const at = await open({ mobile: true, theme: "light", change });
+      const { page, panel } = at;
+      await at.show();
+      await panel.getByText("残りの 2 件も見る").click();
+      count = 8;
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await panel.getByText("残りの 3 件も見る").waitFor();
+      assert.equal(await panel.locator("details").first().evaluate((d) => d.open), true);
+      await panel.getByText(/^別の端末（ssh）で動かした作業/).first().waitFor();
+      await sound(at, "別の端末の保護");
+      await shot(at, "14-held-far-mobile-light");
+      await panel.getByRole("link", { name: "会話を開く" }).first().click();
+      await panel.waitFor({ state: "detached" });
+      assert.match(new URL(page.url()).hash, /^#\/sessions\//);
+    },
     async "操作できない画面では、わけだけを出す"() {
       await running();
       const at = await open({ change: (now) => ({ ...now, read_only: "この Deck には API のトークンがない" }) });

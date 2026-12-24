@@ -493,13 +493,18 @@ fn row_view(state: BotControl, row: Row) -> AnyView {
     let notes: Vec<AnyView> = notes
         .map(|note| view! { <span class="weak">{note}</span> }.into_any())
         .collect();
-    let session = row.session.map(|href| {
-        view! {
-            <a href=href on:click=click_fn(move |_| state.open.set(false)) data-ui="bot-control-session">
-                "会話を開く"
-            </a>
-        }
-    });
+    let sessions: Vec<AnyView> = row
+        .sessions
+        .into_iter()
+        .map(|(name, href)| {
+            view! {
+                <a href=href on:click=click_fn(move |_| state.open.set(false)) data-ui="bot-control-session">
+                    {name}
+                </a>
+            }
+            .into_any()
+        })
+        .collect();
     let acts = row.acts.into_iter();
     let acts: Vec<AnyView> = acts
         .map(|(name, ask)| {
@@ -517,7 +522,7 @@ fn row_view(state: BotControl, row: Row) -> AnyView {
         })
         .collect();
     let acts = (!acts.is_empty()).then(|| view! { <div class="actions">{acts}</div> });
-    view! { <li>{text}{notes}{session}{acts}</li> }.into_any()
+    view! { <li>{text}{notes}{sessions}{acts}</li> }.into_any()
 }
 
 /// 帯の中身。

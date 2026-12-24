@@ -244,7 +244,8 @@ pub fn bot_release_command(
 fn item_lines(item: &BotUnresolvedView, with_remedy: bool, lines: &mut Vec<String>) {
     lines.push(format!("  - {}（{}）", item.title(), item.scope.label()));
     lines.push(format!("    {}", item.explain()));
-    if let Some(session) = &item.session {
+    // 別の端末の分は、説明に出ている。
+    if let Some(session) = item.sessions.first().filter(|_| item.outside.is_empty()) {
         lines.push(format!("    会話：{}", session.0));
     }
     if with_remedy && let Some(remedy) = item.remedy() {
@@ -375,8 +376,8 @@ mod tests {
             item_id: Some("item-1".into()),
             origin_generation: Some(1),
             blocks_pause: None,
-            session: None,
-            outside: None,
+            sessions: vec![],
+            outside: vec![],
             closing: None,
         }
     }

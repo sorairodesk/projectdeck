@@ -121,8 +121,8 @@ pub struct Row {
     pub notes: Vec<String>,
     /// 下に置くボタン（名前と、押したときに頼むこと）。
     pub acts: Vec<(&'static str, Ask)>,
-    /// 会話の画面の `href`。
-    pub session: Option<String>,
+    /// 会話の画面へのリンク（名前と `href`）。
+    pub sessions: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -398,6 +398,7 @@ impl Control {
         self.step = Step::Sending(ask, Box::new(status.clone()));
         if self.unsure.is_none() {
             self.message = Some(Message::Info(LOOKING.into()));
+            self.missed = None;
         }
         Some(command)
     }
@@ -711,7 +712,14 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
                     .chain(seen)
                     .collect(),
                 acts,
-                session: item.session.as_ref().map(session_href),
+                sessions: item
+                    .sessions
+                    .iter()
+                    .map(|id| match item.sessions.len() {
+                        1 => ("会話を開く".into(), session_href(id)),
+                        _ => (format!("会話 {} を開く", id.0), session_href(id)),
+                    })
+                    .collect(),
             }
         });
         rows.collect::<Vec<_>>()
@@ -755,7 +763,7 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
 mod tests {
     use deck_api::{
         ApiError, BotClosingView, BotExclusionView, BotScope, BotScopeKind, BotSeenView,
-        BotWithdrawnView,
+        BotWithdrawnView, SessionId,
     };
 
     use super::*;
@@ -809,8 +817,8 @@ mod tests {
             item_id: Some("item-1".into()),
             origin_generation: Some(2),
             blocks_pause: Some(true),
-            session: None,
-            outside: None,
+            sessions: vec![],
+            outside: vec![],
             closing: None,
         }];
         status
@@ -1262,6 +1270,20 @@ mod tests {
     }
 
     #[test]
+    fn a_run_links_to_every_conversation_to_check() {
+        let mut held = with_item(status(BotPhase::Running, 5));
+        let links = |held: &BotControlStatus| {
+            let shown = sections(held, |_| String::new());
+            shown.last().unwrap().rows[0].sessions.clone()
+        };
+        assert_eq!(links(&held), []);
+        held.unresolved[0].sessions = vec![SessionId("a".into())];
+        assert_eq!(links(&held), [("会話を開く".into(), "#/sessions/a".into())]);
+        held.unresolved[0].sessions.push(SessionId("b".into()));
+        assert_eq!(links(&held)[1].0, "会話 b を開く");
+    }
+
+    #[test]
     fn a_hold_left_by_a_cancel_is_released_from_its_row() {
         let mut held = with_item(status(BotPhase::Running, 5));
         held.unresolved[0].code = "bot_pause_manual_hold_required".into();
@@ -1324,6 +1346,12 @@ mod tests {
         control.finish();
         assert!(text(&control).contains("停止を取り消す操作は、行われませんでした"));
         assert!(control.missed.is_some());
+        // その知らせを読んだあとにもう一度見たら、「見ています」は残らない。
+        control.look("child-1".into(), || "l2".into()).unwrap();
+        control.see(with_write(7, Some((395, "x"))));
+        control.landed();
+        control.finish();
+        assert_eq!(control.message, None);
     }
 
     /// 操作の前に送った読み取りが、操作が通ったあとに遅れて返っても、通ったという知らせを消さない。

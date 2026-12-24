@@ -191,12 +191,12 @@ pub struct BotUnresolvedView {
     /// いなくても妨げない）。付いていなければ、妨げるとみなす。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks_pause: Option<bool>,
-    /// 実行の項目で、その会話。会話の一覧にあるときだけ付く。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<SessionId>,
-    /// 別の端末（ssh）で動かした実行が残っている。接続先で終わったかを、Deck からは確かめられない。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outside: Option<bool>,
+    /// 実行の項目で、その会話。会話の一覧にあるものだけ。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionId>,
+    /// 別の端末（ssh）で動かして残っている実行（会話の ID）。接続先で終わったかを、Deck からは確かめられない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside: Vec<String>,
     /// 結果の分からない書き込みで、所有者が確かめて閉じられる（`resolve_handoff`）もの。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closing: Option<BotClosingView>,

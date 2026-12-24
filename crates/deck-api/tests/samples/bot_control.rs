@@ -49,8 +49,8 @@ fn status_paused() -> BotControlStatus {
                         until: at("2026-12-18T01:16:00Z"),
                     }),
                 }),
-                session: None,
-                outside: None,
+                sessions: vec![],
+                outside: vec![],
             },
             BotUnresolvedView {
                 code: "bot_pause_manual_hold_required".into(),
@@ -61,8 +61,8 @@ fn status_paused() -> BotControlStatus {
                 origin_generation: Some(1),
                 blocks_pause: Some(false),
                 closing: None,
-                session: Some(SessionId("session-1".into())),
-                outside: Some(true),
+                sessions: vec![SessionId("session-1".into())],
+                outside: vec!["session-1".into()],
             },
         ],
         exclusions: vec![BotExclusionView {

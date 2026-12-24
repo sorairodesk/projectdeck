@@ -80,12 +80,16 @@
       "detail": "接続先で終わったかを確かめられない",
       "item_id": "item-0002",
       "origin_generation": 1,
-      "outside": true,
+      "outside": [
+        "session-1"
+      ],
       "scope": {
         "kind": "repo_all",
         "repo": "example/project-deck"
       },
-      "session": "session-1",
+      "sessions": [
+        "session-1"
+      ],
       "target": "session-1"
     }
   ],

@@ -264,25 +264,21 @@
           ]
         },
         "outside": {
-          "description": "別の端末（ssh）で動かした実行が残っている。接続先で終わったかを、Deck からは確かめられない。",
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "description": "別の端末（ssh）で動かして残っている実行（会話の ID）。接続先で終わったかを、Deck からは確かめられない。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "scope": {
           "$ref": "#/$defs/BotScope"
         },
-        "session": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionId"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "実行の項目で、その会話。会話の一覧にあるときだけ付く。"
+        "sessions": {
+          "description": "実行の項目で、その会話。会話の一覧にあるものだけ。",
+          "items": {
+            "$ref": "#/$defs/SessionId"
+          },
+          "type": "array"
         },
         "target": {
           "description": "対象（実行ID・操作ID・保留IDなど）。",

@@ -425,6 +425,32 @@ impl Service {
         Ok(())
     }
 
+    /// 起動の記録 `record` に残る、別の端末で動かした bot の実行。
+    fn bot_outside_runs(&self, record: &BootRecord) -> Vec<String> {
+        let workers = lock(&self.dot_workers);
+        let runs = record.outside_runs.iter();
+        runs.filter(|(id, generations)| {
+            generations.values().any(|bot| *bot)
+                || workers.dot_of(&SessionId((*id).clone())).is_some()
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+    }
+
+    /// 今より前の起動ごとの、別の端末で動かした bot の実行。記録を読むだけで、OS は見ない。読めない記録は飛ばす。
+    pub(super) fn bot_outside_by_boot(&self) -> BTreeMap<u64, Vec<String>> {
+        let current = self.bot_boot_generation();
+        let rows = lock(&self.inner).store.bot_docs(BotTable::ServiceBoots);
+        rows.unwrap_or_default()
+            .into_iter()
+            .filter_map(|(id, body)| {
+                let boot = id.parse::<u64>().ok().filter(|boot| *boot < current)?;
+                let record = serde_json::from_str::<BootRecord>(&body).ok()?;
+                (!record.outside_runs.is_empty()).then(|| (boot, self.bot_outside_runs(&record)))
+            })
+            .collect()
+    }
+
     /// 今より前の起動を全部判定する。保存はしない。OS の観測をするので、制御のロックを持たずに呼ぶ。
     pub(super) fn bot_judge_prior_boots(&self) -> Result<PriorBoots, StoreError> {
         let host = lock(&self.bot.host).clone();
@@ -451,16 +477,7 @@ impl Service {
             let mut verdict = judge(&record, &now, host.as_ref());
             // 出所が分からない起動でも、接続先の実行は、この PC の名前や起動とは関係なく残り得る。
             if matches!(verdict, Verdict::Ended(_) | Verdict::Unknown) {
-                let workers = lock(&self.dot_workers);
-                let outside: Vec<String> = record
-                    .outside_runs
-                    .iter()
-                    .filter(|(id, generations)| {
-                        generations.values().any(|bot| *bot)
-                            || workers.dot_of(&SessionId((*id).clone())).is_some()
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
+                let outside = self.bot_outside_runs(&record);
                 if !outside.is_empty() {
                     verdict = Verdict::Outside {
                         runs: outside,

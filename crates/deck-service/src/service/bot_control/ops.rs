@@ -771,45 +771,56 @@ impl Service {
         status
     }
 
-    /// 実行の項目に、どの会話か、別の端末の実行が残っているかを足す。
+    /// 実行の項目に、どの会話か、別の端末で動かして残っている実行を足す。見せるためだけで、保護を外してよいかは
+    /// [`Item::outside`] と判定で決める。OS は見ない。
     fn bot_show_runs(&self, status: &mut BotControlStatus, state: &BotState) {
-        let is_run = |i: &&Item| {
-            matches!(i.kind, ItemKind::Execution | ItemKind::LocalHold)
-                && i.status == ItemStatus::Open
-        };
-        let runs: HashSet<&str> = state
+        let runs: HashMap<&str, &Item> = state
             .items
             .iter()
-            .filter(is_run)
-            .map(|i| i.reference.as_str())
+            .filter(|i| {
+                matches!(i.kind, ItemKind::Execution | ItemKind::LocalHold)
+                    && i.status == ItemStatus::Open
+            })
+            .map(|i| (i.id.as_str(), i))
             .collect();
         if runs.is_empty() {
             return;
         }
         let port = self.bot_port();
-        // 読めなければ、会話の名前を出さないだけにする。
-        let sessions = lock(&self.inner)
+        let earlier = self.bot_outside_by_boot();
+        // 読めなければ、会話へのリンクを出さないだけにする。
+        let sessions: HashSet<String> = lock(&self.inner)
             .store
             .state()
-            .map(|state| state.sessions)
+            .map(|state| state.sessions.into_iter().map(|s| s.id.0).collect())
             .unwrap_or_default();
         for view in &mut status.unresolved {
-            if !runs.contains(view.target.as_str()) {
+            let Some(item) = view.item_id.as_deref().and_then(|id| runs.get(id)) else {
                 continue;
-            }
-            view.session = sessions
-                .iter()
-                .map(|s| &s.id)
-                .find(|id| id.0 == view.target)
-                .cloned();
-            // 項目に残した分は、サービスの PC の実行が一緒に残っていると付かないので、今の登録も見る。
-            let far = port
-                .iter()
-                .flat_map(|port| port.outside_generations(&view.target))
-                .any(|g| !g.owner_confirmed);
-            if far {
-                view.outside = Some(true);
-            }
+            };
+            let run = &item.reference;
+            view.outside = match (prior_boot(run), item.service_boot) {
+                (Some(boot), _) => earlier.get(&boot).cloned().unwrap_or_default(),
+                (None, from) => {
+                    // 項目に残した分は、サービスの PC の実行が一緒に残っていると付かないので、今の登録と記録も見る。
+                    let now = port
+                        .iter()
+                        .flat_map(|port| port.outside_generations(run))
+                        .any(|g| !g.owner_confirmed);
+                    let before = from.is_some_and(|from| {
+                        let mut boots = earlier.range(from..).map(|(_, runs)| runs);
+                        boots.any(|runs| runs.contains(run))
+                    });
+                    let far = item.outside || now || before;
+                    far.then(|| run.clone()).into_iter().collect()
+                }
+            };
+            view.sessions = std::iter::once(run)
+                .filter(|run| !view.outside.contains(run))
+                .chain(&view.outside)
+                .filter(|id| sessions.contains(*id))
+                .map(|id| SessionId(id.clone()))
+                .collect();
         }
     }
 

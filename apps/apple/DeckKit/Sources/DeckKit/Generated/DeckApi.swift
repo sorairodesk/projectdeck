@@ -1838,14 +1838,14 @@ public struct BotUnresolvedView: Codable, Sendable, Equatable, Hashable {
 	/// 停止済みになるのを妨げているか。停止の途中だけ付く（前の停止で残った保護に覆われた項目などは、解けて
 	/// いなくても妨げない）。付いていなければ、妨げるとみなす。
 	public let blocks_pause: Bool?
-	/// 実行の項目で、その会話。会話の一覧にあるときだけ付く。
-	public let session: SessionId?
-	/// 別の端末（ssh）で動かした実行が残っている。接続先で終わったかを、Deck からは確かめられない。
-	public let outside: Bool?
+	/// 実行の項目で、その会話。会話の一覧にあるものだけ。
+	public let sessions: [SessionId]?
+	/// 別の端末（ssh）で動かして残っている実行（会話の ID）。接続先で終わったかを、Deck からは確かめられない。
+	public let outside: [String]?
 	/// 結果の分からない書き込みで、所有者が確かめて閉じられる（`resolve_handoff`）もの。
 	public let closing: BotClosingView?
 
-	public init(code: String, target: String, scope: BotScope, detail: String, item_id: String?, origin_generation: UInt64?, blocks_pause: Bool?, session: SessionId?, outside: Bool?, closing: BotClosingView?) {
+	public init(code: String, target: String, scope: BotScope, detail: String, item_id: String?, origin_generation: UInt64?, blocks_pause: Bool?, sessions: [SessionId]?, outside: [String]?, closing: BotClosingView?) {
 		self.code = code
 		self.target = target
 		self.scope = scope
@@ -1853,7 +1853,7 @@ public struct BotUnresolvedView: Codable, Sendable, Equatable, Hashable {
 		self.item_id = item_id
 		self.origin_generation = origin_generation
 		self.blocks_pause = blocks_pause
-		self.session = session
+		self.sessions = sessions
 		self.outside = outside
 		self.closing = closing
 	}

@@ -962,8 +962,8 @@ async fn a_deployment_without_execution_unit_supervision_never_reaches_paused() 
             "{reasons}"
         );
         assert_eq!(
-            after.unresolved[0].session.as_ref().unwrap().0,
-            "coord-1",
+            after.unresolved[0].sessions,
+            [SessionId("coord-1".into())],
             "どの会話かが分かる"
         );
         assert!(after.unresolved[0].explain().contains("PC を再起動"));
