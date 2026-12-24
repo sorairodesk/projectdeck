@@ -279,6 +279,7 @@ async function main() {
       assert.deepEqual(at.errors, []);
     },
     async "欄の外を押すと、下にあるものを動かさずに閉じる"() {
+      await running();
       const at = await open();
       const { page, panel } = at;
       await at.show();
