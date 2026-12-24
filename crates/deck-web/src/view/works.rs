@@ -32,6 +32,7 @@ use crate::view::parts::{
     ColumnHeading, Entry, IconSize, Loading, Notice, NoticeKind, ProjectIcon, entry_icon,
     priority_chip, tag_row,
 };
+use crate::view::releases::ReleaseBand;
 use crate::view::side_rail::RailAttention;
 use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::snooze as snoozing;
@@ -218,6 +219,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <MergeQueueBand shared=shared project=dot_project.clone() />
             <OutsideIssueBand shared=shared project=dot_project.clone() />
             <ExternalPrBand shared=shared project=dot_project.clone() />
+            <ReleaseBand shared=shared project=dot_project.clone() />
             <div
                 class="board"
                 role=move || (!narrow.get()).then_some("list")

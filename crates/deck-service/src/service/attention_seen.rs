@@ -138,7 +138,7 @@ impl AttentionSeenLog {
 
 /// 人が答えて（取り下げを含む）閉じた判断待ちか。期限・失効・設定の答えと、セッションが終わったなどで
 /// 答えのないまま閉じたもの、おやすみモードの夜に Deck が答えたもの（`overnight`、
-/// [`DecisionPacks::overnight`]）は違う。
+/// [`DecisionPacks::overnight`]）、整合性の直し（`deck_store::plan_repair`）で閉じたものは違う。
 ///
 /// [`DecisionPacks::overnight`]: super::decision_packs::DecisionPacks::overnight
 pub(super) fn decided_by_person(item: &AttentionItem, overnight: &HashSet<AttentionId>) -> bool {
@@ -147,6 +147,16 @@ pub(super) fn decided_by_person(item: &AttentionItem, overnight: &HashSet<Attent
         && !item.is_by_policy()
         && item.answer.is_some()
         && !overnight.contains(&item.id)
+        && !closed_by_repair(item)
+}
+
+/// 整合性の直しで閉じたか。利用者が賛成したのは直す案で、この判断に答えたのではない（#1016）。
+fn closed_by_repair(item: &AttentionItem) -> bool {
+    matches!(
+        &item.answer,
+        Some(AttentionAnswer::Dismiss(DismissAnswer { reason: Some(reason) }))
+            if reason == deck_store::REPAIR_REASON
+    )
 }
 
 /// 閉じた判断待ちのうち、人の時間を数えるものの、答えた時刻。権限の確認は、週の振り返りの「決めた判断」と
@@ -425,10 +435,12 @@ mod tests {
             reversal: None,
             display: None,
         };
-        let items = [
+        let mut items = [
             item("permission", AttentionKind::Permission),
             item("decision", AttentionKind::Decision),
         ];
+        // 前の版は、セッションの企画を見ずに残した（下の `project: None`）。読むときに今の決め方で補う。
+        items[1].session = Some(SessionId("s".into()));
         for item in &items {
             lock(&service.attention_seen).file.counted.push(Counted {
                 attention: item.id.clone(),
@@ -441,15 +453,23 @@ mod tests {
         }
         let state = {
             let mut inner = lock(&service.inner);
-            let events = items.map(DeckEvent::AttentionOpened).to_vec();
+            let mut events = items.map(DeckEvent::AttentionOpened).to_vec();
+            events.push(DeckEvent::BindingAdded(WorkBinding {
+                target: BindingTarget::Project(ProjectId("p".into())),
+                session: SessionId("s".into()),
+            }));
             inner.store.commit(at(0), events).unwrap();
             inner.store.state().unwrap()
         };
-        let (decisions, unknown) = service
-            .decision_times(&state, at(0), at(200), None)
-            .unwrap();
-        let ids: Vec<&str> = decisions.iter().map(|d| d.attention.0.as_str()).collect();
-        assert_eq!((ids, unknown), (vec!["decision"], 0));
+        let p = ProjectId("p".into());
+        for project in [None, Some(&p)] {
+            let (decisions, unknown) = service
+                .decision_times(&state, at(0), at(200), project)
+                .unwrap();
+            let ids: Vec<&str> = decisions.iter().map(|d| d.attention.0.as_str()).collect();
+            assert_eq!((ids, unknown), (vec!["decision"], 0));
+            assert_eq!(decisions[0].project.as_ref(), Some(&p));
+        }
     }
 
     #[test]

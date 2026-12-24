@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use super::access::Actor;
 
+/// スイッチのファイル（`<data_dir>` の下）。バックアップには写さない（`deck_store::NOT_COPIED`）。
+pub(crate) const TERMINAL_SETTINGS_FILE: &str = "terminal.json";
+
 /// ファイルの形の版。違う版のファイルは読まずに無効にする。
 const VERSION: u32 = 1;
 
@@ -92,7 +95,7 @@ mod tests {
 
     fn load_text(text: &str) -> Result<Settings, String> {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("switch.json");
+        let path = dir.path().join(TERMINAL_SETTINGS_FILE);
         fs::write(&path, text).unwrap();
         load(&path)
     }
@@ -100,7 +103,7 @@ mod tests {
     #[test]
     fn it_is_off_until_someone_turns_it_on() {
         let dir = tempfile::tempdir().unwrap();
-        let settings = load(&dir.path().join("switch.json")).unwrap();
+        let settings = load(&dir.path().join(TERMINAL_SETTINGS_FILE)).unwrap();
         assert_eq!(settings, Settings::OFF);
         // 入れるだけで、エージェントも使える。
         assert!(settings.agents);
@@ -111,7 +114,7 @@ mod tests {
     #[test]
     fn what_is_saved_is_read_back() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("switch.json");
+        let path = dir.path().join(TERMINAL_SETTINGS_FILE);
         for (enabled, agents) in [(true, true), (true, false), (false, true), (false, false)] {
             let settings = Settings { enabled, agents };
             save(&path, settings).unwrap();
@@ -157,7 +160,7 @@ mod tests {
     #[test]
     fn a_half_written_save_leaves_the_old_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("switch.json");
+        let path = dir.path().join(TERMINAL_SETTINGS_FILE);
         let on = Settings {
             enabled: true,
             agents: false,
