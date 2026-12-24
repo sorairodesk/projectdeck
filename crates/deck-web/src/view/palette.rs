@@ -187,7 +187,7 @@ fn PaletteLoading(close: Callback<()>) -> impl IntoView {
 }
 
 /// 焦点を移す。読み込みをまたぐと、要素が画面に付く前に呼ばれることがあり、そのときは付いてから移す。
-fn focus_when_shown(element: web_sys::HtmlElement) {
+pub(super) fn focus_when_shown(element: web_sys::HtmlElement) {
     if element.is_connected() {
         let _ = element.focus();
     } else {

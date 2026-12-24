@@ -32,7 +32,7 @@ impl fmt::Display for ClientError {
             ClientError::Offline(reason) => write!(f, "サービスに届かない（{reason}）"),
             // サービスは `message` を画面に出せる文で返す（パスや OS の生のエラーは入れない。#375）。
             // 前置きを付けると、読む文が長くなるだけなので、そのまま出す（#342、#324）。
-            ClientError::Api(error) => f.write_str(&error.message),
+            ClientError::Api(error) => f.write_str(deck_api::without_code(&error.message)),
             ClientError::Decode(reason) => write!(f, "応答を読めない（{reason}）"),
         }
     }
@@ -168,6 +168,15 @@ mod tests {
         assert!(!ClientError::Api(conflict.clone()).needs_new_session());
         assert!(!ClientError::Api(conflict).delivery_unknown());
         assert!(!ClientError::Offline("切れた".into()).needs_new_session());
+    }
+
+    #[test]
+    fn the_code_of_a_refusal_while_the_bot_is_stopped_is_not_shown() {
+        let shown = |message: &str| {
+            ClientError::Api(ApiError::new(ApiErrorKind::Conflict, message)).to_string()
+        };
+        assert_eq!(shown("bot_pause_fenced: 停止中です"), "停止中です");
+        assert_eq!(shown("企画: 見つからない"), "企画: 見つからない");
     }
 
     #[test]

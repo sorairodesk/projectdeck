@@ -11,6 +11,7 @@ mod attention_stale;
 mod auth;
 mod bot_boots;
 mod bot_control;
+mod bot_control_screen;
 mod bot_outbox;
 mod bot_tools;
 mod budget_policy;

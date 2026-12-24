@@ -308,6 +308,10 @@ impl Service {
                 );
             }
         }
+        // git を動かして調べるので、節目を書き終えてから。
+        for (id, _) in moved.iter().filter(|(_, to)| **to == Column::Preview) {
+            self.ask_for_photos(id);
+        }
         Ok(())
     }
 

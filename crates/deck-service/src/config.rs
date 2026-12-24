@@ -1094,6 +1094,17 @@ pub fn parse_second_review(text: &str) -> Result<Option<SecondReviewSettings>, S
     }))
 }
 
+/// サービスが、設定のファイルの隣から読むファイルの全部。`deploy/deckctl` は、版を切り替えるときにこれだけを版の
+/// 設定の隣へ写す（`SIDE_FILES`、#866）。足すときは両方に足す（ずれると `tests/deploy.rs` が落ちる）。
+pub const CONFIG_SIDE_FILES: [&str; 6] = [
+    CLAUDE_ACCOUNTS_FILE,
+    CLAUDE_PRICES_FILE,
+    SECOND_REVIEW_FILE,
+    crate::GH_IDENTITIES_FILE,
+    crate::WORK_AUTONOMY_FILE,
+    crate::AGENT_TRACES_OFF_FILE,
+];
+
 /// 企画ごとの Claude のアカウント（#646）を書くファイル。設定のファイルと同じフォルダに置く。
 ///
 /// [`CLAUDE_PRICES_FILE`] と同じく設定の欄にしないのは、前の版が設定の知らない欄を受け付けないため。

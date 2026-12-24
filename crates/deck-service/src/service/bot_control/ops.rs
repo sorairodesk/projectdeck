@@ -111,7 +111,8 @@ impl Default for BotRuntime {
     }
 }
 
-/// 操作者。HTTP の入口は、トークン（または Tailscale の利用者）で認証できた要求を `Owner` にする。
+/// 操作者。HTTP の入口は、トークンで認証できた要求と、Tailscale の利用者が Deck の画面から送った停止・再開・
+/// 取り消しを `Owner` にする。
 /// 運用管理者（`Operator`）は、所有者が発行した grant の範囲だけ操作できる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotActor {
