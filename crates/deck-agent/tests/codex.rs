@@ -753,9 +753,28 @@ fn command_approval_replies_once_to_the_original_numeric_or_string_id() {
     }
 }
 
+/// 子の終わりを知ったあと、子孫を待つ間の発言は、列に入れずに断る（#1550）。
 #[test]
-fn file_change_approval_joins_the_item_paths_and_checks_the_scope() {
-    let mut h = Harness::new();
+fn a_message_after_a_noticed_end_is_refused_while_descendants_remain() {
+    let mut h = Harness::try_new(Opts {
+        prompt: None,
+        ..Opts::default()
+    })
+    .unwrap();
+    let world = h.world();
+    world.descendants_alive.store(true, Ordering::SeqCst);
+    // 子孫が標準出力を持っているので、読み取りのスレッドは終わりに気づかない。
+    world.gone.store(true, Ordering::SeqCst);
+    for text in ["a", "b"] {
+        let refused = h.runtime.send(&h.session, text).unwrap_err();
+        assert_eq!(refused, AgentError::Exited { code: Some(0) }, "{text}");
+    }
+    assert_eq!(h.runtime.unreaped(), std::slice::from_ref(&h.session));
+}
+
+/// パッチの要求を4件（範囲内・範囲外・結合できない・`grantRoot` が境界の外）出した会話。
+fn with_file_changes() -> Harness {
+    let h = Harness::new();
     let world = h.world();
     let item = |id: &str, path: &str| {
         json!({
@@ -776,26 +795,26 @@ fn file_change_approval_joins_the_item_paths_and_checks_the_scope() {
     world.push_json(request(2, "f2", json!({})));
     world.push_json(request(3, "missing", json!({})));
     world.push_json(request(4, "f1", json!({ "grantRoot": "/etc" })));
-    let ids: Vec<(String, String)> = (0..4).map(|n| h.card(n)).collect();
-    let try_allow = |h: &mut Harness, n: usize| {
-        let (id, fp) = &ids[n];
-        h.runtime
-            .answer_approval(h.answer(id, fp, ApprovalChoice::AllowOnce))
-    };
-    // 0.177.4 ではパッチの Allow は出さない：範囲内でも、範囲外・結合不可・grantRoot が境界外でも、許可の返信を作れない。
-    for n in 0..4 {
-        assert_eq!(
-            try_allow(&mut h, n).unwrap_err().kind,
-            K::AdapterFailure,
-            "{n}"
-        );
-    }
-    assert!(world.decisions().is_empty(), "accept は書かれない");
+    h
 }
 
 #[test]
-fn command_scope_rejects_outside_cwd_network_and_missing_accept() {
-    let mut h = Harness::new();
+fn file_change_approval_joins_the_item_paths_and_checks_the_scope() {
+    // 0.177.4 ではパッチの Allow は出さない：範囲内でも、範囲外・結合不可・grantRoot が境界外でも、許可の返信を作れない。
+    for n in 0..4 {
+        // 断ると裏で回収が始まり、残りの要求の結び付きも消えるので、1件ごとに起こし直す。
+        let mut h = with_file_changes();
+        let (id, fp) = h.card(n);
+        let answer = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
+        let refused = h.runtime.answer_approval(answer).unwrap_err();
+        assert_eq!(refused.kind, K::AdapterFailure, "{n}");
+        assert!(h.world().decisions().is_empty(), "accept は書かれない");
+    }
+}
+
+/// コマンドの要求を5件（許可できるのは最初の1件だけ）出した会話。
+fn with_commands() -> Harness {
+    let h = Harness::new();
     h.command_request(json!(1), "ls", &format!("{}/sub", work()), None);
     h.command_request(json!(2), "rm -rf x", "/elsewhere", None);
     h.command_request(json!(3), "ls", work(), Some(json!(["decline", "cancel"])));
@@ -810,27 +829,30 @@ fn command_scope_rejects_outside_cwd_network_and_missing_accept() {
         "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": "curl x", "cwd": work(),
                     "networkApprovalContext": { "host": "example.com" } },
     }));
-    let cards: Vec<_> = (0..5).map(|n| h.card(n)).collect();
-    let allow = |h: &mut Harness, n: usize| {
-        h.runtime
-            .answer_approval(h.answer(&cards[n].0, &cards[n].1, ApprovalChoice::AllowOnce))
+    h
+}
+
+#[test]
+fn command_scope_rejects_outside_cwd_network_and_missing_accept() {
+    // 断ると裏で回収が始まり、残りの要求の結び付きも消えるので、1件ごとに起こし直す。
+    let answer = |n: usize, choice| {
+        let mut h = with_commands();
+        let (id, fp) = h.card(n);
+        let answered = h.runtime.answer_approval(h.answer(&id, &fp, choice));
+        (answered.map_err(|error| error.kind), h.world().decisions())
     };
-    assert!(allow(&mut h, 0).is_ok());
+    let (allowed, decisions) = answer(0, ApprovalChoice::AllowOnce);
+    assert!(allowed.is_ok());
+    assert_eq!(decisions, vec![(json!(1), "accept".to_string())]);
     for n in 1..5 {
-        assert_eq!(allow(&mut h, n).unwrap_err().kind, K::AdapterFailure, "{n}");
+        let (refused, decisions) = answer(n, ApprovalChoice::AllowOnce);
+        assert_eq!(refused.unwrap_err(), K::AdapterFailure, "{n}");
+        assert!(decisions.iter().all(|(_, d)| d != "accept"), "{n}");
     }
     // 許可できなくても、拒否は返せる（acceptForSession・amendment は割り当てない）。
-    let deny = h
-        .runtime
-        .answer_approval(h.answer(&cards[2].0, &cards[2].1, ApprovalChoice::Deny));
-    assert!(deny.is_ok());
-    let accepted: Vec<_> = h
-        .world()
-        .decisions()
-        .into_iter()
-        .filter(|(_, d)| d == "accept")
-        .collect();
-    assert_eq!(accepted.len(), 1);
+    let (denied, decisions) = answer(2, ApprovalChoice::Deny);
+    assert!(denied.is_ok());
+    assert!(decisions.iter().all(|(_, d)| d != "accept"));
 }
 
 #[test]
