@@ -66,16 +66,19 @@ pub(crate) enum Quiet {
     /// 再起動でプロセスを閉じた待機中の作業セッションで、開いた PR の結果を待っているもの。続きは Deck が
     /// PR の節目で送り、`send_to_session` でも再開できる。
     Stopped,
+    /// 利用枠が切れて止まり、Deck が次のアカウントの新しい会話で続ける作業（`limit_move.rs`）。
+    LimitMoved,
 }
 
 impl Quiet {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::TurnAwaitingPr,
         Self::Attention,
         Self::Resumed,
         Self::Merged,
         Self::Deployed,
         Self::Stopped,
+        Self::LimitMoved,
     ];
 
     fn label(self) -> &'static str {
@@ -86,6 +89,9 @@ impl Quiet {
             Self::Merged => "マージキューの merge",
             Self::Deployed => "本番への投入",
             Self::Stopped => "再起動で閉じた待機中の作業（PR の結果待ち）",
+            Self::LimitMoved => {
+                "利用枠が切れて止まった作業（Deck が次のアカウントの新しい会話で続ける）"
+            }
         }
     }
 }
@@ -474,6 +480,11 @@ impl DotWorkers {
         self.paused(session).is_some_and(|paused| paused.ask)
     }
 
+    /// 止まったときにターンの途中で、続きを頼むのを待っているか。
+    pub(super) fn is_interrupted(&self, session: &SessionId) -> bool {
+        self.interrupted.contains(session) || self.asks(session)
+    }
+
     /// 止めた会話の記録を足す。もうあれば足し合わせる。
     pub(super) fn add_paused(&mut self, new: Paused) {
         match self.paused.iter_mut().find(|p| p.session == new.session) {
@@ -737,7 +748,7 @@ fn tracks_of(state: &StoredState, session: &SessionId) -> Vec<TrackId> {
 }
 
 /// 先頭の `max` 文字。切ったら印を付ける。
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{}…（以下省略）", &text[..at]),
         None => text.to_string(),
@@ -918,6 +929,14 @@ impl Service {
                 .is_some_and(|s| super::restart_record::asked_to_restart(s, session))
         };
         for Stopped { session, dot, idle } in taken {
+            // 利用枠が切れて止まったので、次のアカウントで続ける。始め直させない。
+            if idle && lock(&self.start_queue).moving(&session) {
+                if let Some(dot) = &dot {
+                    lock(&self.dot_workers).count_quiet(dot, Quiet::LimitMoved);
+                }
+                self.record_restart_handling(&session, RestartAction::Left, reason::LIMIT_MOVED);
+                continue;
+            }
             let Some(dot) = dot else {
                 // 知らせる先のない、Deck が自動で始めた作業は、ターンの途中だったときだけ黙って続きを頼む。
                 let (action, why) = if !idle && auto_started(&session) {
@@ -1096,6 +1115,16 @@ impl Service {
             // 版の切り替えで止めた作業は、Deck が続きを頼む（`update_pause.rs`）。
             if matches!(milestone, Milestone::Turn { .. }) && lock(&self.dot_workers).asks(session)
             {
+                continue;
+            }
+            // 利用枠が切れて止まり、次のアカウントで続けるもの。報告は残し、失敗とは知らせない。
+            if matches!(milestone, Milestone::Turn { is_error: true, .. })
+                && lock(&self.start_queue).moving(session)
+            {
+                lock(&self.dot_workers).count_quiet(&dot, Quiet::LimitMoved);
+                if let Some((turn, reading)) = &ended {
+                    self.record_report(&mut state, turn, reading, None);
+                }
                 continue;
             }
             let open_pr = match &milestone {

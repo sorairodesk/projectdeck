@@ -740,8 +740,6 @@ impl Service {
         };
         // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
         let harness = self.work_harness(role, remote.is_some(), &targets)?;
-        // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
-        let account = self.work_account(role, &targets, remote.as_ref())?;
         let defaults = harness.as_ref().map(|h| &h.harness);
         // モデルを決めた層も一緒に残す（#613。振り分けの提案は手で決めた層を上書きしない）。
         let (model, source) = [
@@ -756,11 +754,22 @@ impl Service {
         .into_iter()
         .find_map(|(model, source)| model.map(|model| (model, source)))
         .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
+        // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
+        // 使えない間は予算の判断待ちも出さないよう、予算より先に見る。
+        let account = |model: &str| self.work_account(role, &targets, remote.as_ref(), model);
+        let picked = account(&model)?;
         // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
         // 止めるときは作業フォルダを用意しない。
+        let asked_model = model.clone();
         let (model, once) = match self.budget_gate(role, &targets, model, source)? {
             super::budget_policy::Gate::Start { model, once } => (model, once),
             super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+        };
+        // 予算でモデルを下げたら、そのモデルの枠（Sonnet だけ、など）で選び直す（#683）。
+        let account = if model == asked_model {
+            picked
+        } else {
+            account(&model)?
         };
         let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
             Some((remote, device)) => {
@@ -999,6 +1008,7 @@ impl Service {
         let session = self.owned_session(id)?;
         // 閉じて終わる会話を、続きを頼むために残さない（#1237）。
         self.forget_paused(id);
+        self.cancel_limit_move(id);
         let closed = runtime.close(id);
         self.pump_locked(runtime.as_mut());
         match closed {

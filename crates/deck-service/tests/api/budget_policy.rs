@@ -55,6 +55,15 @@ pub(crate) fn policy(h: &Harness, json: &str) {
     std::fs::write(h.home.path().join("budget-policy.json"), json).unwrap();
 }
 
+/// 新しく始める作業のモデルを1つ下げる決まりに、もう届いている状態にする。
+pub fn downgrade_new_work(h: &Harness) {
+    busy_five_hours(h);
+    policy(
+        h,
+        r#"{"rules":[{"id":"five","five_hour_percent":80,"action":"downgrade"}]}"#,
+    );
+}
+
 /// 止めたときの判断待ち（答えを受け取るもの）。
 async fn budget_items(h: &Harness) -> Vec<AttentionItem> {
     items_with(h, "budget:").await
