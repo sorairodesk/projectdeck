@@ -1760,3 +1760,60 @@ async fn a_tool_outside_the_scope_opens_no_ask_while_paused() {
     assert!(failed && text.contains("判断待ちに回した"), "{text}");
     assert_eq!(attention_ids(&h).len(), before.len() + 1);
 }
+
+/// PR の出どころを GitHub で調べる間（`runtime` を持ったまま）に停止したら、Track も承認の判断待ちも作らない。
+#[tokio::test]
+async fn a_pause_while_the_pr_origin_is_read_writes_nothing() {
+    for mode in [ApprovalMode::Auto, ApprovalMode::Manual] {
+        let (h, app) = executions_harness().await;
+        set_mode(&h, DotWriteKind::CreateTrack, mode, "create").await;
+        let mut found = pr(PrState::Open);
+        found.number = 42;
+        found.origin = Some(PrOrigin {
+            cross_repository: false,
+            author: "a".into(),
+            head_branch: "b".into(),
+        });
+        let repo = RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        h.works.lock().unwrap().prs.push((repo, found));
+        let service = h.service.clone();
+        *h.before_pr_read.lock().unwrap() = Some(Box::new(move || {
+            service
+                .bot_command(&owner(), "web", pause_none("p1", 0))
+                .unwrap();
+        }));
+        let before = h.state().await.tracks.len();
+        let links = serde_json::json!([{ "kind": "pr", "repo": "o/r", "number": 42 }]);
+        let args = serde_json::json!({ "title": "t", "links": links });
+        let (failed, text) = tool(&app, "project-p", "create_track", args).await;
+        assert!(h.before_pr_read.lock().unwrap().is_none(), "読んでいない");
+        assert!(failed && text.contains("bot_pause_fenced"), "{text}");
+        assert_eq!(h.state().await.tracks.len(), before);
+        assert!(attention_ids(&h).is_empty());
+    }
+}
+
+/// 引き渡しなしで停止する。
+pub(crate) fn pause(service: &deck_service::Service) {
+    let revision = service.bot_status().unwrap().revision;
+    let request = pause_none(&format!("pause-{revision}"), revision);
+    service.bot_command(&owner(), "web", request).unwrap();
+}
+
+/// 停止を取り消して、bot を続ける。
+pub(crate) fn carry_on(service: &deck_service::Service) {
+    let status = service.bot_status().unwrap();
+    let cancel = BotControlCommand {
+        confirm: true,
+        stop_generation: Some(status.generation),
+        ..command(
+            BotOperation::CancelPause,
+            &format!("cancel-{}", status.revision),
+            status.revision,
+        )
+    };
+    service.bot_command(&owner(), "web", cancel).unwrap();
+}

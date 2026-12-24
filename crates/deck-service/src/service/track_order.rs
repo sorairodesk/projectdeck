@@ -15,14 +15,16 @@
 
 use std::collections::HashSet;
 
-use deck_agent::{AgentRuntime, StartedBy};
+use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
 use super::bot_control::gate::BotTarget;
 use super::bot_send::BotSent;
+use super::start_queue::{START_AT_ONCE, is_put_off};
 use super::tracks::{linked_pr, stored_track};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock};
+use crate::devices::placement::AskedBy;
 
 /// 前の Track の数の上限。
 const MAX_AFTER: usize = 20;
@@ -363,6 +365,8 @@ impl Service {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;
+        // 作業の終わった会話のプロセスを止めて、メモリを空けてから始める（#807）。
+        self.park_finished_sessions(runtime.as_mut(), &state);
         // 判断待ちが多い企画は、始めずに待つ（下回ったら次の回に始める）。
         let held = super::todo_notice::attention_held(&state);
         // ハーネスを読めない判断待ちのうち、もう当てはまらないものを閉じる（#296）。
@@ -373,7 +377,11 @@ impl Service {
         if let Err(error) = self.settle_account_asks(&state) {
             eprintln!("deck-service: アカウントを使えない判断待ちを見直せない: {error}");
         }
+        let mut started = 0;
         for track in ready_to_start(&state) {
+            if started >= START_AT_ONCE || self.draining() {
+                break;
+            }
             if held.contains_key(&track.project) {
                 continue;
             }
@@ -382,10 +390,12 @@ impl Service {
             };
             // 始めないまま待つ（ハーネスを読めない）ときは結果を残さず、次の回にもう一度見る。
             if let Some(outcome) = self.auto_start(runtime.as_mut(), &state, track, plan)? {
+                started += usize::from(outcome.session.is_some());
                 self.record_auto_start(&track.id, outcome)?;
             }
         }
-        Ok(())
+        // 続けて、ホストの空きを待っている作業（#807）。
+        self.start_waiting_tracks(runtime.as_mut(), started)
     }
 
     /// `runtime` のロックを持ったまま呼ぶ。企画が選んだハーネスを読めないときは始めず、判断待ちを出して
@@ -421,8 +431,11 @@ impl Service {
         if outcome.error.as_deref().is_some_and(|error| {
             super::budget_policy::is_budget_refusal(error)
                 || super::claude_account::is_account_refusal(error)
+                || super::devices::is_busy_refusal(error)
+                || super::devices::is_unreachable_refusal(error)
         }) {
-            // 企画のアカウントを使えないときも同じく待つ（直ったら次の回に始める。#646）。
+            // 企画のアカウントを使えないとき（#646）と、ホストが混んでいるか端末につながらないとき（#807）も
+            // 同じく待つ。
             return Ok(None);
         }
         // 起動のときに読み直したハーネスが、読んだあとに読めなくなっていたら、同じく待つ。
@@ -530,9 +543,8 @@ impl Service {
             Some(prompt.clone()),
             Chosen::default(),
             super::sessions::StartOptions {
-                host: None,
+                asked: AskedBy::Bot(None),
                 bot_origin: origin.as_ref(),
-                started_by: StartedBy::Bot,
             },
         ) {
             Ok(response) => {
@@ -544,8 +556,8 @@ impl Service {
                     error: None,
                 })
             }
-            // 始めようとしている間に止まったか、保護された。
-            Err(_) if !self.bot.gate.allows(&target) => None,
+            // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。
+            Err(error) if is_put_off(&error.message) || !self.bot.gate.allows(&target) => None,
             Err(error) => failed(error.message),
         }
     }
@@ -573,6 +585,51 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `runtime` を待つ間に停止した回は、判断待ちを閉じも開きもせず、再開したあとの回に残す（#773）。
+    #[test]
+    fn a_round_that_waited_through_a_pause_leaves_the_asks_alone() {
+        use super::super::harness::Unreadable;
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let project = ProjectId("deck".into());
+        let unreadable = |name: &str| Unreadable {
+            pick: HarnessRef {
+                repo: "skills".into(),
+                name: name.into(),
+            },
+            reason: "読めない".into(),
+        };
+        let open = || {
+            let asks = lock(&service.inner).store.state().unwrap().open_attention;
+            asks.into_iter().map(|a| a.id.0).collect::<Vec<_>>()
+        };
+        // 企画はもうこのハーネスを選んでいないので、次の回に閉じる判断待ち。
+        service
+            .ask_harness_unreadable(&project, &unreadable("loop"))
+            .unwrap();
+        let before = open();
+        assert_eq!(before.len(), 1);
+        let held = lock(&service.runtime);
+        std::thread::scope(|scope| {
+            let round = scope.spawn(|| service.start_ready_tracks().unwrap());
+            // 入口の確かめを過ぎて、ロックを待つまで置く。先に停止しても、何もしないことは同じ。
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            service.bot_test_pause_now();
+            drop(held);
+            round.join().unwrap();
+        });
+        assert_eq!(open(), before);
+        service
+            .ask_harness_unreadable(&project, &unreadable("other"))
+            .unwrap();
+        assert_eq!(open(), before, "停止中は新しく聞かない");
+
+        service.bot_drive().unwrap();
+        service.bot_test_command(BotOperation::Resume);
+        service.start_ready_tracks().unwrap();
+        assert!(open().is_empty(), "再開した回に閉じる");
+    }
 
     fn at() -> Timestamp {
         Timestamp::from_unix_secs(1_796_117_400).unwrap()

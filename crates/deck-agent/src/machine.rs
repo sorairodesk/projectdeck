@@ -73,6 +73,9 @@ pub(crate) struct Machine {
     /// 最後に `SessionUpdated` で出した値。
     emitted: Option<AgentSession>,
     exited: Option<Option<i32>>,
+    /// ターンの外で動いている裏の作業の数（`background_tasks_changed`、#807）。CLI は起動のときには
+    /// 何も出さないので、0 から始める。
+    background: usize,
     /// Deck が終わらせようとしている。シグナルで終わっても失敗にしない。
     pub closing: bool,
     /// 実行の記録（#160）。
@@ -148,6 +151,7 @@ impl Machine {
             },
             emitted: None,
             exited: None,
+            background: 0,
             closing: false,
             tracer: Tracer::new(id_for_tracer),
             ms_clock: None,
@@ -181,6 +185,15 @@ impl Machine {
         !self.turns.is_empty()
             || !self.permissions.is_empty()
             || self.session.state == SessionState::Working
+    }
+
+    /// ターンの外で動いている裏の作業（`run_in_background` のコマンド、裏に回ったサブエージェント、
+    /// Monitor）の数。終わったプロセスは 0。
+    pub fn background_tasks(&self) -> usize {
+        match self.exited {
+            Some(_) => 0,
+            None => self.background,
+        }
     }
 
     fn check_running(&self) -> Result<(), AgentError> {
@@ -514,6 +527,16 @@ impl Machine {
                 }
                 _ => {}
             },
+            // 動いている裏の作業の、変わったあとの全部。始まりと終わりの対は数えず、届いた一覧で
+            // 置き換える。`ambient` は見張りなどで、作業ではない。
+            Some("background_tasks_changed") => {
+                if let Some(tasks) = value["tasks"].as_array() {
+                    self.background = tasks
+                        .iter()
+                        .filter(|task| task["ambient"].as_bool() != Some(true))
+                        .count();
+                }
+            }
             _ => {}
         }
     }

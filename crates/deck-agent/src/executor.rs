@@ -59,6 +59,11 @@ pub trait ExecutorSession: Send {
     fn exit_code(&self) -> Option<Option<i32>>;
     /// ターンを処理している。
     fn busy(&self) -> bool;
+    /// ターンの外で動き続けている裏の作業（コマンド、サブエージェント）の数。プロセスを終わらせると
+    /// 失われる。知らせない実行役は 0（#807）。
+    fn background_tasks(&self) -> usize {
+        0
+    }
     /// Deck が終わらせようとしている。このあとシグナルで終わっても失敗にしない。
     fn set_closing(&mut self);
     /// 起動する前に読んだ CLI の版（#225 の③）。[`ExecutorSession::started`] より先に呼ぶ。CLI が
@@ -170,6 +175,10 @@ impl ExecutorSession for Machine {
 
     fn busy(&self) -> bool {
         Machine::busy(self)
+    }
+
+    fn background_tasks(&self) -> usize {
+        Machine::background_tasks(self)
     }
 
     fn set_closing(&mut self) {

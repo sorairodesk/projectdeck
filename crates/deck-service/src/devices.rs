@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::WorkspaceResolver;
 use crate::tunnel::Tunnels;
 use capacity::{HostCapacities, ProbeTarget};
-use placement::{Candidate, DEFAULT_MAX_WORK_SESSIONS, Refusal};
+use placement::{AskedBy, Candidate, Refusal};
 
 /// SSH で入って作業用のセッションを動かす端末の設定。
 #[derive(Clone)]
@@ -151,7 +151,7 @@ pub struct Devices {
     /// ホストごとの空き。
     capacity: HostCapacities,
     /// ホストごとの、同時に動かす作業用のセッションの上限（設定の `max_work_sessions`）。
-    /// ないホストは [`DEFAULT_MAX_WORK_SESSIONS`]。
+    /// ないホストは、件数では止めない（機械の重さで待たせる、[`placement`]）。
     limits: BTreeMap<HostId, u32>,
     /// `host` を省いた作業を置かない端末（設定の `placement: "explicit"`）。
     explicit: BTreeSet<HostId>,
@@ -236,7 +236,7 @@ impl Devices {
         self
     }
 
-    /// ホストごとの、同時に動かす作業用のセッションの上限。書かないホストは既定の上限。
+    /// ホストごとの、同時に動かす作業用のセッションの上限。書かないホストは件数では止めない。
     pub fn limiting(mut self, limits: BTreeMap<HostId, u32>) -> Self {
         self.limits = limits;
         self
@@ -248,12 +248,9 @@ impl Devices {
         self
     }
 
-    /// ホストの作業用のセッションの上限。
-    pub fn work_limit(&self, host: &HostId) -> u32 {
-        self.limits
-            .get(host)
-            .copied()
-            .unwrap_or(DEFAULT_MAX_WORK_SESSIONS)
+    /// ホストの作業用のセッションの上限。書いていなければ `None`。
+    pub fn work_limit(&self, host: &HostId) -> Option<u32> {
+        self.limits.get(host).copied()
     }
 
     /// ホストごとの空きの置き場。
@@ -494,14 +491,14 @@ impl Devices {
 
     /// 新しい作業用のセッションを、どのホストで起こすか。
     ///
-    /// `host` は bot が選んだホスト（サービスの PC なら [`WorkHostChoice::Service`]）。選んでいなくて、
+    /// `asked` に bot が選んだホスト（サービスの PC なら [`WorkHostChoice::Service`]）が入る。選んでいなくて、
     /// 企画の作業の PC とデータの PC がどちらも `auto` なら、`capacity` の空きを見て選ぶ
     /// （[`placement`]）。`prefer` は同じ作業を前に動かしたホスト（新しい順）。企画でホストを決めて
-    /// いれば、これまでどおりそれに従う。
+    /// いれば、それに従う。どの場合も、動かすホストが混んでいれば断る（[`placement::busy`]）。
     pub fn place(
         &self,
         project: Option<&ProjectId>,
-        host: Option<&WorkHostChoice>,
+        asked: AskedBy,
         capacity: &HostCapacityList,
         prefer: &[HostId],
     ) -> Result<HostPlan, PlaceError> {
@@ -512,11 +509,18 @@ impl Devices {
             .cloned()
             .unwrap_or_default();
         drop(saved);
+        let host = match asked {
+            AskedBy::User => None,
+            AskedBy::Bot(host) => host,
+        };
         let candidate = |id: &HostId, service: bool| Candidate {
             host: id.clone(),
             service,
             capacity: capacity.host(id),
             limit: self.work_limit(id),
+            free_memory_mib: self.capacity.free_memory(id),
+            starting: self.capacity.starting(id, capacity.generated_at),
+            ignore_weight: matches!(asked, AskedBy::User),
         };
         let work = match host {
             Some(choice) => {
@@ -534,7 +538,9 @@ impl Devices {
                             Some(_) => id.clone(),
                         }
                     }
-                    WorkHostChoice::Auto => return self.place(project, None, capacity, prefer),
+                    WorkHostChoice::Auto => {
+                        return self.place(project, AskedBy::Bot(None), capacity, prefer);
+                    }
                 };
                 let service = matches!(choice, WorkHostChoice::Service);
                 if let Some(why) = placement::refusal(&candidate(&id, service)) {
@@ -574,14 +580,26 @@ impl Devices {
             },
             None => hosts.work.clone(),
         };
-        DeviceList::plan(
+        let plan = DeviceList::plan(
             &devices,
             &self.service,
             &self.service_mounts,
             &work,
             &hosts.data,
         )
-        .map_err(PlaceError::Plan)
+        .map_err(PlaceError::Plan)?;
+        // 企画で PC を決めていても、データの PC に合わせて動かす先が変わっても、動かすホストの重さは見る。
+        let run = plan.run.as_ref().unwrap_or(&self.service);
+        let run_on = candidate(run, plan.run.is_none());
+        // 利用者が始めるときは、測ったあとにつながるようになったかもしれないので、つないでみる。
+        let unreachable = matches!(asked, AskedBy::Bot(_)) && placement::unreachable(&run_on);
+        let why = unreachable
+            .then_some(Refusal::Unreachable)
+            .or_else(|| placement::busy(&run_on));
+        match why {
+            Some(why) => Err(PlaceError::Refused(vec![(run.clone(), why)])),
+            None => Ok(plan),
+        }
     }
 
     /// 作業の PC が自動のとき、印の立った端末から選ぶ端末。`explicit` の端末は選ばない。
@@ -914,18 +932,31 @@ mod tests {
 
         // host を省くと、空いていてもサービスの PC に置く。
         let open = rooms(vec![room("server", 0, 100), room("mac", 0, 100)]);
-        assert_eq!(devices.place(Some(&p), None, &open, &[]).unwrap().run, None);
+        assert_eq!(
+            devices
+                .place(Some(&p), AskedBy::Bot(None), &open, &[])
+                .unwrap()
+                .run,
+            None
+        );
         // 前に動かしたホストでも、explicit の端末は選ばない。
         assert_eq!(
             devices
-                .place(Some(&p), None, &open, std::slice::from_ref(&mac))
+                .place(
+                    Some(&p),
+                    AskedBy::Bot(None),
+                    &open,
+                    std::slice::from_ref(&mac)
+                )
                 .unwrap()
                 .run,
             None
         );
         // サービスの PC が埋まっていても、explicit の端末へは逃がさず、わけを添えて断る。
         let full = rooms(vec![room("server", 1, 100), room("mac", 0, 100)]);
-        let Err(PlaceError::Refused(refused)) = devices.place(Some(&p), None, &full, &[]) else {
+        let Err(PlaceError::Refused(refused)) =
+            devices.place(Some(&p), AskedBy::Bot(None), &full, &[])
+        else {
             panic!("置けてしまった");
         };
         assert!(refused.contains(&(mac.clone(), Refusal::Explicit)));
@@ -933,7 +964,7 @@ mod tests {
         let chosen = WorkHostChoice::Device(mac.clone());
         assert_eq!(
             devices
-                .place(Some(&p), Some(&chosen), &full, &[])
+                .place(Some(&p), AskedBy::Bot(Some(&chosen)), &full, &[])
                 .unwrap()
                 .run,
             Some(mac.clone())
@@ -949,12 +980,21 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(devices.place(Some(&q), None, &open, &[]).unwrap().run, None);
+        assert_eq!(
+            devices
+                .place(Some(&q), AskedBy::Bot(None), &open, &[])
+                .unwrap()
+                .run,
+            None
+        );
         assert_eq!(devices.list(at(5)).work_host, None);
         // 企画で決めた PC にも置ける。
         devices.set_project_hosts(&p, work(chosen)).unwrap();
         assert_eq!(
-            devices.place(Some(&p), None, &full, &[]).unwrap().run,
+            devices
+                .place(Some(&p), AskedBy::Bot(None), &full, &[])
+                .unwrap()
+                .run,
             Some(mac)
         );
     }
@@ -971,13 +1011,16 @@ mod tests {
     fn places_new_work_on_a_host_with_room_unless_the_project_chose_one() {
         let devices = Devices::in_memory(vec![settings("mac", DeviceKind::Mac, true)])
             .serving(HostId("server".into()), Vec::new())
-            .limiting(BTreeMap::from([(HostId("server".into()), 2)]));
+            .limiting(BTreeMap::from([
+                (HostId("server".into()), 2),
+                (HostId("mac".into()), 4),
+            ]));
         let mac = HostId("mac".into());
         let server = HostId("server".into());
         let p = ProjectId("p".into());
         devices.set_available(&mac, true, at(1)).unwrap();
         let place = |list: &HostCapacityList, host: Option<&WorkHostChoice>, prefer: &[HostId]| {
-            devices.place(Some(&p), host, list, prefer)
+            devices.place(Some(&p), AskedBy::Bot(host), list, prefer)
         };
 
         // 空いていれば、これまでどおり印の立った端末を先に選ぶ。
@@ -1024,10 +1067,18 @@ mod tests {
         );
         devices.set_available(&mac, true, at(3)).unwrap();
 
-        // 企画でホストを決めていれば、空きを見ずにそれに従う。
+        // 企画でホストを決めていれば、ほかが空いていてもそれに従い、混んでいれば待たせる。
         devices
             .set_project_hosts(&p, work(WorkHostChoice::Service))
             .unwrap();
-        assert_eq!(place(&full, None, &[]).unwrap().run, None);
+        assert_eq!(place(&both, None, &[]).unwrap().run, None);
+        let Err(PlaceError::Refused(refused)) = place(&full, None, &[]) else {
+            panic!("置けてしまった");
+        };
+        assert_eq!(refused[0].0, server);
+        assert!(refused[0].1.passes());
+        // 決めた PC のディスクの不足は、これまでどおり作業フォルダの用意に任せる。
+        let low = rooms(vec![room("server", 0, 5)]);
+        assert_eq!(place(&low, None, &[]).unwrap().run, None);
     }
 }

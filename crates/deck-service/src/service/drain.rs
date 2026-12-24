@@ -33,6 +33,11 @@ pub const DRAIN_MAX_SECS: u32 = 6 * 60 * 60;
 pub(crate) const DRAINING: &str = "版の切り替えの準備中（ドレイン）なので、新しいセッションは始めない。\
      切り替えのあと（作業中のターンが終わって数秒）にやり直す。発言は順番待ちにためて、切り替えのあとに渡す";
 
+/// 版の切り替えの準備中なので断られただけか。切り替えたあとの版で始められる。
+pub(super) fn is_drain_refusal(message: &str) -> bool {
+    message.starts_with(DRAINING)
+}
+
 impl Service {
     /// ドレインの期限の中にいる。
     pub(crate) fn draining(&self) -> bool {

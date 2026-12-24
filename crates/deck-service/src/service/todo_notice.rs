@@ -16,8 +16,9 @@
 //!   知らせ直さない。
 //! - 1つの dot に送るのは [`EVERY_SECS`] 秒に1通までで、1通に載せる Track は [`MAX_TRACKS`] 件まで。
 //!   残りは次の回に送る。
-//! - dot の作業セッションのうち、動いているもの（ターンの途中か起こす順番待ち）が [`BUSY_LIMIT`] 件
-//!   以上あれば、その回は知らせない（始められないので、空回りさせない）。
+//! - 動いている作業の数では絞らない（#807）。始められないほど混んでいれば、Deck が待ち行列に入れて、空き
+//!   しだい始める（`start_queue.rs`）。dot の頼みがもう [`MAX_TRACKS`] 件以上そこで待っていれば、その回は
+//!   知らせない（増やしても待つだけなので、空回りさせない）。待っている Track は知らせない。
 //! - ドレインの間は知らせない（切り替えたあとの版が知らせる）。
 //!
 //! # 判断待ちが多いときの止め（#272②）
@@ -66,7 +67,8 @@ pub(crate) const REMIND_SECS: i64 = 6 * 60 * 60;
 pub(crate) const EVERY_SECS: i64 = 10 * 60;
 /// 1通に載せる Track の数の上限。
 pub(crate) const MAX_TRACKS: usize = 5;
-/// dot の作業セッションのうち、動いているものがこの数以上なら知らせない（ビルドを伴う作業は2〜3まで）。
+/// dot の作業セッションのうち、動いているものがこの数以上なら、始まらない Todo を止まりと数えない
+/// （`stall_watch.rs`）。始める数の上限ではない。
 pub(crate) const BUSY_LIMIT: usize = 3;
 
 /// 企画の開いている判断待ちがこの数以上なら、新しい作業の始まりを止める（#272②）。企画の設定
@@ -454,7 +456,7 @@ impl Service {
                 .iter()
                 .map(|t| &t.project),
         );
-        let busy = self.busy_workers(&state);
+        let queued = lock(&self.start_queue).count_by_dot();
         let go_ahead = self.devices.go_ahead();
         let dots: HashSet<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
         // 前の知らせがまだたまっている dot（`todo_notices` を持つ前に読む）。
@@ -504,7 +506,7 @@ impl Service {
                 let dot = coordinator_id(project);
                 if held.contains_key(project)
                     || !dots.contains(&dot)
-                    || busy.get(&dot).copied().unwrap_or(0) >= BUSY_LIMIT
+                    || queued.get(&dot).copied().unwrap_or(0) >= MAX_TRACKS
                     || !(go_ahead || starts_without_approval(&state, project))
                     || pending.contains(&dot)
                 {
@@ -572,7 +574,14 @@ impl Service {
     ) -> BTreeMap<&'s ProjectId, Vec<&'s Track>> {
         let cloud = |id: &TrackId| self.cloud_thread(id).is_some();
         let outside = Outside { cloud: &cloud };
-        waiting_tracks(state, &outside)
+        let mut waiting = waiting_tracks(state, &outside);
+        // ホストの空きを待っているものは、Deck が始める（`start_queue.rs`）。
+        let queue = lock(&self.start_queue);
+        for list in waiting.values_mut() {
+            list.retain(|t| !queue.contains(&t.id));
+        }
+        waiting.retain(|_, list| !list.is_empty());
+        waiting
     }
 
     /// dot ごとの、動いている（ターンの途中か起こす順番待ちの）作業セッションの数。

@@ -5,11 +5,28 @@ use std::collections::BTreeMap;
 use deck_agent::RemoteHost;
 use deck_api::*;
 
-use super::{Service, conflict, internal, lock, not_found, stored_project};
+use super::{Service, conflict, internal, lock, not_found, stored_project, work_slots};
 use crate::WorkHostError;
 use crate::devices::PlaceError;
+use crate::devices::placement::{AskedBy, Refusal};
 use crate::host_status::{AccountUsage, ClaudeBlockLeft, HostMonitor, SessionInfo};
 use deck_store::StoredState;
+
+/// ホストが混んでいて、待てば始められる断りの文の頭。
+const HOSTS_BUSY: &str = "ホストが混んでいるので、新しい作業はまだ始められない";
+
+/// 端末につながらないだけの断りの文の頭。
+const HOST_UNREACHABLE: &str = "端末につながらないので、新しい作業を始められない";
+
+/// 端末につながらないだけの断りか。前から待っている作業は、つながるまで待たせる。
+pub(super) fn is_unreachable_refusal(message: &str) -> bool {
+    message.starts_with(HOST_UNREACHABLE)
+}
+
+/// ホストが混んでいるだけの断りか（#807）。始める側は失敗にせず、空くのを待つ。
+pub(super) fn is_busy_refusal(message: &str) -> bool {
+    message.starts_with(HOSTS_BUSY)
+}
 
 impl Service {
     /// 判断待ちがまだ開いているか（ntfy の知らせを送る前に確かめる）。読めなければ `false`。
@@ -71,6 +88,14 @@ impl Service {
     /// ホストごとの空きを測り直す（定期の処理、約1分ごと）。サービスの PC は稼働状況から、端末は SSH で
     /// 読む。つながらない端末は前の値を残す。
     pub fn refresh_host_capacity(&self) {
+        self.refresh_service_capacity();
+        for target in self.devices.probe_targets() {
+            self.devices.capacity().probe(self.clock.now(), &target);
+        }
+    }
+
+    /// サービスの PC の空きだけを測り直す。
+    fn refresh_service_capacity(&self) {
         let host = self.devices.service_host().clone();
         match self.host_status() {
             Ok(status) => self
@@ -82,8 +107,14 @@ impl Service {
                 .capacity()
                 .record_service_error(&host, error.message),
         }
-        for target in self.devices.probe_targets() {
-            self.devices.capacity().probe(self.clock.now(), &target);
+    }
+
+    /// 作業を始める前に、サービスの PC を一度も測っていなければ測る（`runtime` のロックは持たずに呼ぶ）。
+    /// 起動してすぐの回が、重さを知らないまま待ち行列を始めないようにするため。端末は SSH を待つので
+    /// ここでは測らず、測れるまでは続けて始める数の決まりだけで抑える。
+    pub fn measure_before_first_start(&self) {
+        if self.devices.capacity().is_empty() {
+            self.refresh_service_capacity();
         }
     }
 
@@ -105,31 +136,34 @@ impl Service {
         }
     }
 
-    /// ホストごとの、動いている Deck の作業用のセッションの数。
+    /// ホストごとの、枠を使っている作業用のセッションの数（`work_slots.rs`）。待機中は数えない。
     fn work_sessions_by_host(&self, state: &StoredState) -> BTreeMap<HostId, u32> {
+        let background = self.background_in_slots();
         let mut work_sessions: BTreeMap<HostId, u32> = BTreeMap::new();
         for session in &state.sessions {
-            if session.role == Some(SessionRole::Work)
-                && matches!(session.ownership, Ownership::Owned(_))
-                && !matches!(
-                    session.state,
-                    SessionState::Done | SessionState::Failed | SessionState::Unknown
-                )
-            {
+            if work_slots::takes_slot(session, &background) {
                 *work_sessions.entry(self.session_host(session)).or_default() += 1;
             }
         }
         work_sessions
     }
 
-    /// 新しい作業用のセッションを、どのホストで起こし、どこにフォルダを置くか。`host` は bot が
-    /// 選んだホスト。空きは最後に測った値を使い、ここでは測り直さない（起動を待たせないため）。
+    /// 作業を始めたことを、そのホストの重さの見込みに入れる（`devices/placement.rs`）。
+    pub(super) fn note_work_start(&self, role: SessionRole, session: &AgentSession) {
+        if role == SessionRole::Work {
+            let host = self.session_host(session);
+            self.devices.capacity().note_start(&host, self.clock.now());
+        }
+    }
+
+    /// 新しい作業用のセッションを、どのホストで起こし、どこにフォルダを置くか。`asked` に bot が
+    /// 選んだホストが入る。空きは最後に測った値を使い、ここでは測り直さない（起動を待たせないため）。
     pub(super) fn place_work(
         &self,
         state: &StoredState,
         project: Option<&ProjectId>,
         primary: &BindingTarget,
-        host: Option<&WorkHostChoice>,
+        asked: AskedBy,
     ) -> Result<HostPlan, ApiError> {
         let capacity = self
             .devices
@@ -154,8 +188,16 @@ impl Service {
             }
         }
         self.devices
-            .place(project, host, &capacity, &prefer)
-            .map_err(|error| conflict(self.place_error(error)))
+            .place(project, asked, &capacity, &prefer)
+            .map_err(|error| {
+                let waits = matches!(&error, PlaceError::Refused(refused)
+                    if refused.iter().any(|(_, why)| why.passes()));
+                let refused = conflict(self.place_error(error));
+                match waits {
+                    true => refused.with_hint(ApiErrorHint::RetryLater),
+                    false => refused,
+                }
+            })
     }
 
     /// dot が `start_track_session` の `host` に書いたホスト。サービスの PC の ID（または `service`）か、
@@ -215,10 +257,15 @@ impl Service {
                     .iter()
                     .map(|(host, why)| format!("{}: {}", self.host_name(host), why.describe()))
                     .collect();
-                format!(
-                    "新しい作業を置けるホストがない（{}）。動いている作業が終わるか、空きができるのを待つ",
-                    reasons.join("、")
-                )
+                // 1台でも、待てば空くホストがあれば待てる。
+                let head = if refused.iter().any(|(_, why)| why.passes()) {
+                    HOSTS_BUSY
+                } else if refused.iter().any(|(_, why)| *why == Refusal::Unreachable) {
+                    HOST_UNREACHABLE
+                } else {
+                    "新しい作業を置けるホストがない"
+                };
+                format!("{head}（{}）", reasons.join("、"))
             }
         }
     }

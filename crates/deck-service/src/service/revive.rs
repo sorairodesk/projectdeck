@@ -170,6 +170,7 @@ impl Service {
         } else {
             None
         };
+        let resumed = session.clone();
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
         spec.effort = saved.effort.or(session.effort);
@@ -179,6 +180,8 @@ impl Service {
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         stamp.model_source = source;
         stamp.cli_version = runtime.start(spec).map_err(agent_error)?.cli_version;
+        // 再起動のあとにまとめて起こし直しているところへ、新しい作業を重ねないようにする（#807）。
+        self.note_work_start(role, &resumed);
         self.note_agent_config(id, &used);
         self.note_launch(id, stamp);
         self.pump_locked(runtime);
