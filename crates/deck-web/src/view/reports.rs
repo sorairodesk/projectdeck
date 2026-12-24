@@ -176,18 +176,26 @@ fn line_label(kind: HistoryLineKind) -> &'static str {
 
 fn item_view(row: Row, rows: Memo<Vec<Row>>, saver: Memo<bool>) -> AnyView {
     let Row {
-        key,
-        item,
-        title,
-        repeated,
+        key, item, title, ..
     } = row;
+    // くり返しなので隠した題は、直前の行との間に別の行が入ったら出す。出した題は、上に同じスレッドの報告が
+    // 増えても残す（押そうとしたリンクや焦点が消えないように）。
+    let titled = memo(move |before: Option<&bool>| {
+        before == Some(&true)
+            || rows.with(|rows| rows.iter().any(|row| row.key == key && !row.repeated))
+    });
     let time = local_time(item.at);
     let target = reports::target(&item);
     match item.content {
         HistoryContent::Line(line) => {
             let label = line_label(line.kind);
-            let title = title.as_deref().filter(|_| repeated);
-            let text = reports::without_repeated_title(&line.text, title).to_owned();
+            let text = {
+                let text = line.text.clone();
+                move || {
+                    let title = title.as_deref().filter(|_| !titled.get());
+                    reports::without_repeated_title(&text, title).to_owned()
+                }
+            };
             // 報告の行には、書いた人（名乗り）を出す。名乗りのない投稿はそう書く（#373）。
             let author = (line.kind == HistoryLineKind::Post).then(|| {
                 let name = line.author.clone().unwrap_or_else(|| "名乗りなし".to_owned());
@@ -214,12 +222,6 @@ fn item_view(row: Row, rows: Memo<Vec<Row>>, saver: Memo<bool>) -> AnyView {
         }
         HistoryContent::Post(post) => {
             let title = title.unwrap_or_else(|| "報告".to_owned());
-            // 隠した題は、直前の行との間に別の行が入ったら出す。出した題は、上に同じスレッドの報告が増えても残す
-            // （押そうとしたリンクや焦点が消えないように）。
-            let titled = memo(move |before: Option<&bool>| {
-                before == Some(&true)
-                    || rows.with(|rows| rows.iter().any(|row| row.key == key && !row.repeated))
-            });
             let href = route::thread_href(&post.thread);
             let meta = format!(
                 "{time}{}",

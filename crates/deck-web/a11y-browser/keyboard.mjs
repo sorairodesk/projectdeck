@@ -685,9 +685,14 @@ async function refetched({ fresh }, base, gaps) {
     }),
   );
   const post = (id, thread, minute) => ({ at: at(minute), content: { kind: "post", data: { id, thread, pos: minute, body: `${id} の中身`, posted_at: at(minute) } } });
-  let posts = [post("report-2", "thread-a", 3), post("report-1", "thread-a", 1)];
+  // 文字だけの報告は、題を頭に付けた1行で届く。
+  const line = (text, thread, minute) => ({ at: at(minute), content: { kind: "line", data: { kind: "post", text: `「${thread}」${text}`, thread } } });
+  const threads = ["thread-b", "thread-c"].map((id) => ({
+    id, project: BOARD_PROJECT, title: id, post_count: 2, created_at: at(0), last_post_at: at(9), latest_post_id: "p", anchor: { channel: { kind: "project", data: BOARD_PROJECT } },
+  }));
+  let posts = [post("report-2", "thread-a", 9), post("report-1", "thread-a", 7), line("続き", "thread-c", 5), line("はじめ", "thread-c", 3)];
   await context.route("**/v2/projects/*/history**", (route) =>
-    route.fulfill({ json: { generated_at: at(30), project: BOARD_PROJECT, items: posts, has_more: false } }),
+    route.fulfill({ json: { generated_at: at(30), project: BOARD_PROJECT, items: posts, threads, has_more: false } }),
   );
   const row = '[data-ui="activity-item"]';
   const { page, cdp, errors } = await open(context, base, `#/projects/${BOARD_PROJECT}/activity`, row);
@@ -717,10 +722,13 @@ async function refetched({ fresh }, base, gaps) {
   const titled = (id) => page.$(`[data-ui="history-post"][data-ui-key="${id}"] .meta a`);
   await page.waitForSelector('[data-ui="history-post"]');
   say("同じスレッドの報告が続くと、下の行の題を隠す", (await titled("report-2")) !== null && (await titled("report-1")) === null);
-  posts = [posts[0], post("other-1", "thread-b", 2), posts[1]];
+  const texts = () => page.$$eval(".history-text", (all) => all.map((el) => el.innerText));
+  say("文字だけの報告でも、下の行の題を外す", (await texts()).join("／") === "「thread-c」続き／はじめ", (await texts()).join("／"));
+  posts = [posts[0], post("other-1", "thread-b", 8), posts[1], posts[2], post("other-2", "thread-b", 4), posts[3]];
   await askRefetch(page);
-  const came = await until(8_000, async () => (await page.$$('[data-ui="history-post"]')).length === 3);
+  const came = await until(8_000, async () => (await page.$$('[data-ui="history-post"]')).length === 4);
   say("間に別の行が入ると、隠した題が出る", came && (await titled("report-1")) !== null);
+  say("文字だけの報告でも、外した題が戻る", (await texts()).join("／") === "「thread-c」続き／「thread-c」はじめ", (await texts()).join("／"));
   if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
   await context.close();
   return flow;
@@ -1534,18 +1542,22 @@ async function narrowPick({ fresh }, base, gaps) {
     await page.click(".works-name");
     await page.waitForSelector("html.up-with-panel");
     await page.waitForFunction(() => getComputedStyle(document.querySelector(".up-host").shadowRoot.querySelector(".up-panel")).position === "fixed");
-    /// 欄のボタンのまんなかに、ほかのものが重なっているもの。
-    const covered = await page.evaluate(() => {
+    /// 欄のボタンの数と、まんなかにほかのものが重なっているボタン。
+    const { count, covered } = await page.evaluate(() => {
       const host = document.querySelector(".up-host");
-      return [...host.shadowRoot.querySelectorAll(".up-panel-head button, .up-foot button")]
-        .filter((el) => el.checkVisibility())
+      const buttons = [...host.shadowRoot.querySelectorAll(".up-panel-head button, .up-foot button")].filter((el) => el.checkVisibility());
+      const covered = buttons
         .filter((el) => {
           const box = el.getBoundingClientRect();
           return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) !== host;
         })
         .map((el) => el.getAttribute("aria-label") ?? el.innerText.trim());
+      return { count: buttons.length, covered };
     });
-    say("欄のボタンが、ほかのものに覆われない", covered.length === 0, covered.join("・"));
+    say("欄のボタンが、ほかのものに覆われない", count >= 2 && covered.length === 0, `${count} 個 ${covered.join("・")}`);
+    await page.click('.up-panel [data-act="close"]');
+    await page.waitForSelector("html:not(.up-with-panel)");
+    say("閉じると、右上の道具が戻る", await page.isVisible('[data-ui="top-refresh"]'));
     if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
     await context.close();
   }

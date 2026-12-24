@@ -9,7 +9,7 @@ use std::sync::Arc;
 use deck_api::{ActivityBranch, ActivityBranchKind, ActivityItemKind, ProjectActivity, ProjectId};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::HtmlElement;
+use web_sys::{FocusOptions, HtmlElement};
 
 use crate::activity::{self, BranchKey, BranchLayout, ItemKey, Layout};
 use crate::client;
@@ -238,7 +238,7 @@ fn branch_view(map: Map, key: BranchKey) -> impl IntoView {
         let at = map
             .1
             .iter()
-            .position(|branch| activity::branch_key(branch) == key)?;
+            .position(|branch| branch.kind == key.0 && branch.track == key.1)?;
         Some((map.0.branches.get(at)?.clone(), map.1[at].clone()))
     });
     let label = move || branch.with(|b| b.as_ref().map(|(_, branch)| branch.label.clone()));
@@ -267,23 +267,23 @@ fn branch_view(map: Map, key: BranchKey) -> impl IntoView {
 
 /// 項目（Issue・PR・会話）と、その出来事。項目からは、作業の Issue と PR か、会話へ移れる。
 fn item_view(branch: Memo<Option<(BranchLayout, ActivityBranch)>>, key: ItemKey) -> impl IntoView {
-    let (kind, work, session) = key.clone();
+    let (kind, work, session) = key;
+    let to_session = session.as_ref().map(route::session_href);
+    let to_work = work.as_ref().map(route::work_href);
     let item = memo(move |_| {
         branch.with(|b| {
             let (at, branch) = b.as_ref()?;
-            let n = branch
-                .items
-                .iter()
-                .position(|item| activity::item_key(item) == key)?;
+            let n = branch.items.iter().position(|item| {
+                item.kind == kind && item.work == work && item.session == session
+            })?;
             Some((at.items.get(n)?.clone(), branch.items[n].clone()))
         })
     });
-    let to_session = session.as_ref().map(route::session_href);
     let href = match kind {
         ActivityItemKind::Session => to_session.clone(),
         ActivityItemKind::Issue | ActivityItemKind::Pr => None,
     }
-    .or_else(|| work.as_ref().map(route::work_href))
+    .or(to_work)
     .or(to_session);
     // Issue と PR の名前は番号で種類が分かる。会話の名前は自由なので、種類を札で添える。
     let kind =
@@ -334,7 +334,10 @@ fn keep_focus() {
             .active_element()
             .is_none_or(|at| at.tag_name() == "BODY");
         if lost && focused.is_connected() {
-            let _ = focused.focus();
+            // 焦点を置いたまま離れた所を読んでいることがあるので、画面は送らない。
+            let options = FocusOptions::new();
+            options.set_prevent_scroll(true);
+            let _ = focused.focus_with_options(&options);
         }
     });
 }

@@ -101,12 +101,11 @@ pub fn QueuedMessages(
     };
     ask_again.set_value(Some(Callback::new(move |()| refetch())));
     // 順番待ちが渡されたかもしれないとき。
-    let maybe_passed = move || {
-        if items.with_untracked(Vec::is_empty) {
-            passed.set_value(true);
-        } else {
-            refetch();
-        }
+    let maybe_passed = move || match items.try_with_untracked(Vec::is_empty) {
+        Some(true) => drop(passed.try_set_value(true)),
+        Some(false) => refetch(),
+        // 画面を移った。
+        None => {}
     };
     effect(move |previous: Option<Option<QueueOwner>>| {
         let now = owner.get();
@@ -137,13 +136,14 @@ pub fn QueuedMessages(
     // あとなので、少しおいてもう一度取り直す。
     effect(move |was: Option<bool>| {
         let now = stuck.get();
-        if now && was == Some(false) {
-            refetch();
+        if now && was != Some(true) {
+            // 開いたときにもう終わっていれば、最初の一覧は上で取っている。
+            if was.is_some() {
+                refetch();
+            }
             spawn_local(async move {
                 client::sleep(LEFT_MS).await;
-                if items.try_with_untracked(Vec::is_empty) == Some(false) {
-                    refetch();
-                }
+                maybe_passed();
             });
         }
         now
