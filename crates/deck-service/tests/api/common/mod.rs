@@ -1055,12 +1055,17 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
 
 /// `process` の実行環境で動かす Harness。
 pub fn harness_on(process: Box<dyn AgentRuntime>) -> Harness {
+    harness_on_with_folders(process, false)
+}
+
+/// [`harness_on`]。`work_folders` なら、作業の作業フォルダも用意できる。
+pub fn harness_on_with_folders(process: Box<dyn AgentRuntime>, work_folders: bool) -> Harness {
     let harness = build(
         MemoryStore::default(),
         Setup {
             dots_dir: None,
             data_dir: None,
-            work_folders: false,
+            work_folders,
             limits: None,
             devices: Devices::none(),
             gh_accounts: GhAccounts::default(),

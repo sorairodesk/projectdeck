@@ -2,10 +2,12 @@
 //!
 //! - 予定の時刻が来ると、止める条件を見て、前の回の Track が終わっているかを見て、確かめのコマンドを
 //!   動かし（[`check`]）、何か出れば Track を1つ作って、スレッドに頼みの文と出力を書く。ここまで AI は
-//!   使わない。Todo に上げるのは利用者だけ。
+//!   使わない。そのあと、頼んであれば（`wake_bot`）bot に下調べを1通頼む（[`Service::wake_bot`]）。Todo に
+//!   上げるのは利用者だけ。
 //! - 残す先は `<data_dir>/schedules.json`（[`file`]）。読むのは起動のときだけで、あとはメモリが正。
 //! - **先に保存し、それから行う。** 回の途中の段（[`Stage`]）を残し、作るものは段と一緒に丸ごと持つので、
-//!   途中で落ちても、同じ鍵と中身でやり直して二度作らない。
+//!   途中で落ちても、同じ鍵と中身でやり直して二度作らない。bot への1通だけは、入れたか分からなければ
+//!   送り直さない（AI を二度使わないため）。
 //! - 予定を書けるのは、Deck の画面を開いている人だけ（`http/schedules.rs`）。bot の道具（`mcp.rs`）と
 //!   クラウドの窓口には、予定もコマンドも出さない。
 //!
@@ -26,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use deck_api::*;
-use deck_store::{StoreError, StoredState};
+use deck_store::{QueueTarget, StoreError, StoredState};
 
 use super::attention_stale::unneeded;
 use super::merge_queue::notices::{clip, data_block};
@@ -35,10 +37,11 @@ use super::{
     Service, api_error, conflict, draining_refusal, internal, invalid, lock, new_id, not_found,
     shown_message,
 };
+use crate::coordinator::coordinator_id;
 use check::{Checked, End};
 use clock::LocalMinute;
 pub(super) use file::SCHEDULES_FILE;
-use file::{Current, Entry, Home, Item, Saved, Stage, VERSION};
+use file::{Current, Entry, Home, Item, Saved, Stage, VERSION, Wake};
 
 /// 失敗が続いていることを知らせる判断待ちの ID の頭（`schedule-failed:<予定>:<時刻>`）。
 pub(super) const FAILED_PREFIX: &str = "schedule-failed:";
@@ -56,8 +59,13 @@ const STDERR_NOTE_CHARS: usize = 220;
 const NO_TOKEN: &str =
     "この Deck には API のトークンがないので、予定は使えない（設定の api_token_file）";
 
-/// 新しい版で作った予定を、この版で動かしたとき。
-const NO_WAKE: &str = "この版の Deck では、bot に下調べを頼めない";
+/// bot への知らせの頭。dot の指示（`deck-agent` の `dot.rs`）と同じ言葉にする。
+const SCHEDULE_NOTICE: &str = "［Deck からの予定の知らせ］";
+/// 既定のログインの今のブロックで、使った量が、直近でいちばん使ったブロックのこの割合に届いたら、
+/// bot を起こすのを待つ。
+const BLOCK_USED_PERCENT: i64 = 90;
+/// 利用枠を測った結果を使い回す長さ。測るには、費用の台帳と会話の記録を数える。
+const ROOM_KEPT: Duration = Duration::from_secs(5 * 60);
 
 /// 続いている長さを、時計の狂いに引きずられないよう `Instant` で測る。
 #[derive(Debug, Default)]
@@ -85,6 +93,10 @@ struct State {
     checking: bool,
     /// 確かめを始めてから終わりを書くまでの、このプロセスが進めている回。
     alive: HashSet<String>,
+    /// bot への1通を順番待ちに入れている回。
+    waking: HashSet<String>,
+    /// 企画の bot を起こすのを待つ理由（[`Service::wake_waits`]）と、測った時。
+    room: HashMap<ProjectId, (Instant, Option<String>)>,
     skewed: Patience,
     stuck: Patience,
 }
@@ -119,6 +131,8 @@ impl Schedules {
                 error: None,
                 checking: false,
                 alive: HashSet::new(),
+                waking: HashSet::new(),
+                room: HashMap::new(),
                 skewed: Patience::default(),
                 stuck: Patience::default(),
             }),
@@ -227,10 +241,39 @@ impl Drop for Alive {
     }
 }
 
+/// bot への1通を順番待ちに入れている印。10秒の回と確かめのスレッドが同時に進めても、片方だけが入れる。
+struct Waking<'a>(&'a Schedules, &'a str);
+
+impl<'a> Waking<'a> {
+    fn take(schedules: &'a Schedules, run: &'a str) -> Option<Self> {
+        let first = lock(&schedules.state).waking.insert(run.to_owned());
+        // `then_some` だと、取れなかったときも作って捨て、ほかのスレッドの印を消す。
+        first.then(|| Self(schedules, run))
+    }
+}
+
+impl Drop for Waking<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).waking.remove(self.1);
+    }
+}
+
 /// 1回の終わり。
 struct Ended {
     outcome: ScheduleOutcome,
     note: Option<String>,
+    /// bot に下調べを頼んだか。
+    asked_bot: bool,
+}
+
+impl Ended {
+    fn new(outcome: ScheduleOutcome, note: Option<String>) -> Self {
+        Self {
+            outcome,
+            note,
+            asked_bot: false,
+        }
+    }
 }
 
 // ---- 画面からの操作 ----
@@ -349,11 +392,10 @@ impl Service {
             )));
         }
         clock::check(&request.trigger).map_err(invalid)?;
-        if !timed(&request.trigger) {
+        // 出来事で動く予定や、リポジトリが企画から外れた予定も、止めることはできるようにする。
+        let stops = request.id.is_some() && !request.enabled;
+        if !timed(&request.trigger) && !stops {
             return Err(invalid("出来事で動く予定は、この版ではまだ使えない"));
-        }
-        if request.wake_bot {
-            return Err(invalid("bot に頼む予定は、この版ではまだ使えない"));
         }
         if let Some(check) = &mut request.check {
             check.command = check.command.trim().to_owned();
@@ -381,6 +423,7 @@ impl Service {
             .ok_or_else(|| not_found(format!("企画 {}", request.project)))?;
         if let Some(repo) = &request.repo
             && !has_repo(project, repo)
+            && !stops
         {
             return Err(invalid(format!(
                 "{}/{} はこの企画のリポジトリではない",
@@ -527,6 +570,7 @@ fn cancel(entry: &mut Entry, now: Timestamp) {
             note: Some("動いている間に、予定が変わった".into()),
             track: None,
             check_secs: None,
+            asked_bot: false,
         });
     }
 }
@@ -741,6 +785,9 @@ impl Service {
         if entry.finished(slot) {
             return settled(None);
         }
+        if self.wake_waits(entry).is_some() {
+            return;
+        }
         if let Some(track) = unfinished_track(entry, state) {
             return settled(Some(ScheduleRun {
                 at: self.clock.now(),
@@ -750,6 +797,7 @@ impl Service {
                 note: Some(format!("前の回の Track「{}」が終わっていない", track.title)),
                 track: Some(track.id.clone()),
                 check_secs: None,
+                asked_bot: false,
             }));
         }
         let run = random_id("sr", self.clock.now());
@@ -763,6 +811,7 @@ impl Service {
             tag: String::new(),
             post: String::new(),
             track: None,
+            wake: None,
         };
         let begin = || {
             let begun = self.schedules.update(|saved| {
@@ -844,14 +893,9 @@ impl Service {
                 self.schedules
                     .update_run(id, run, |entry| entry.current = None);
             }
-            End::Nothing => self.end_schedule(
-                id,
-                run,
-                Ended {
-                    outcome: ScheduleOutcome::Nothing,
-                    note: None,
-                },
-            ),
+            End::Nothing => {
+                self.end_schedule(id, run, Ended::new(ScheduleOutcome::Nothing, None));
+            }
             End::Failed(why) => {
                 let note = match checked.stderr.is_empty() {
                     true => why,
@@ -865,15 +909,28 @@ impl Service {
 
     /// 作ると決めて、作るものを丸ごと保存し、進める。ここから後は、利用者が予定を直しても変えない。
     fn make_schedule(&self, id: &str, run: &str, output: Option<&str>) {
+        let saved = self.schedules.saved();
+        let Some(entry) = saved.entry(id) else {
+            return;
+        };
         // 確かめの間に止まったかもしれないので、もう一度見る。出力は古くなるので捨てる。
-        if !self.schedules_may_run() {
+        if !self.schedules_may_run() || self.wake_waits(entry).is_some() {
             self.schedules
                 .update_run(id, run, |entry| entry.current = None);
             return;
         }
+        let repos = match &entry.repo {
+            Some(repo) => vec![repo.clone()],
+            None => self.repos_of_project(&entry.project),
+        };
         let (now, _) = clock::local(self.clock.now());
         let made = self.schedules.update_run(id, run, |entry| {
             let post = first_post(entry, output);
+            let wake = entry.wake_bot.then(|| Wake {
+                text: wake_text(entry, output),
+                repos,
+                message: None,
+            });
             let Some(current) = &mut entry.current else {
                 return;
             };
@@ -883,6 +940,7 @@ impl Service {
             current.title = format!("{}（{}）", entry.title, slot.month_day());
             current.tag = format!("定期：{}", entry.name);
             current.post = post;
+            current.wake = wake;
         });
         if made {
             self.advance_schedule(id);
@@ -920,14 +978,20 @@ impl Service {
                 },
                 Stage::Posting => {
                     let note = match self.post_to_track(entry, current) {
-                        Ok(()) => entry.wake_bot.then(|| NO_WAKE.to_owned()),
+                        Ok(()) => None,
                         Err(error) if self.schedule_gives_up(run, &error) => {
                             Some(format!("スレッドに書けなかった: {}", error.message))
                         }
                         Err(_) => return,
                     };
-                    let outcome = ScheduleOutcome::Made;
-                    self.end_schedule(id, run, Ended { outcome, note });
+                    self.wake_bot(entry, current, note);
+                    false
+                }
+                // 前の実行が、1通を入れる前か後に落ちた。
+                Stage::Waking => {
+                    if let Some(_waking) = Waking::take(&self.schedules, run) {
+                        self.settle_wake(id, current);
+                    }
                     false
                 }
             };
@@ -984,10 +1048,158 @@ impl Service {
         Ok(())
     }
 
+    /// 作った Track の下調べを、企画の bot に1通頼んで、回を終える。頼まない予定なら、そのまま終える。
+    /// `note` は、ここまでで記録に残すこと。
+    ///
+    /// 入れる ID を先に残してから入れる。順番待ちに入れれば、渡すのと、停止や保護の確かめは
+    /// `send_queue.rs` が受け持つ。
+    fn wake_bot(&self, entry: &Entry, current: &Current, note: Option<String>) {
+        let (id, run) = (entry.id.as_str(), current.run.as_str());
+        let end = |why: Option<&str>, asked_bot: bool| {
+            let notes: Vec<&str> = note.as_deref().into_iter().chain(why).collect();
+            let ended = Ended {
+                outcome: ScheduleOutcome::Made,
+                note: (!notes.is_empty()).then(|| notes.join("\n")),
+                asked_bot,
+            };
+            self.end_schedule(id, run, ended);
+        };
+        let Some(wake) = &current.wake else {
+            return end(None, false);
+        };
+        let Some(_waking) = Waking::take(&self.schedules, run) else {
+            return;
+        };
+        let dot = coordinator_id(&entry.project);
+        if !lock(&self.dots).contains_key(&dot) {
+            return end(Some("この企画に bot がいないので、頼んでいない"), false);
+        }
+        let text = format!("{SCHEDULE_NOTICE}{}\n{}", wake_head(current), wake.text);
+        let target = QueueTarget::Coordinator(dot);
+        let message = self.new_bot_message(target, wake.repos.clone(), text);
+        // 止めたのを取りこぼさないよう、段を進めるのと同じ書き込みの中で見る。
+        let begun = self.schedules.update(|saved| {
+            let stops = saved.stopped(&entry.project);
+            let now = saved.entry_mut(id).filter(|entry| running(entry, run));
+            let now = now.ok_or_else(|| not_found("動いている回"))?;
+            let stops = stops || !now.enabled;
+            // ほかのスレッドが先に進めていたら、触らない。
+            let current = now.current.as_mut().filter(|c| c.stage == Stage::Posting);
+            let current = current.ok_or_else(|| conflict("ほかのスレッドが進めた"))?;
+            if stops {
+                return Ok(false);
+            }
+            current.stage = Stage::Waking;
+            if let Some(wake) = &mut current.wake {
+                wake.message = Some(message.id.0.clone());
+            }
+            Ok(true)
+        });
+        match begun {
+            Ok(true) => {}
+            Ok(false) => return end(Some("予定を止めたので、bot には頼んでいない"), false),
+            Err(_) => return,
+        }
+        let put = lock(&self.inner).store.put_bot_messages(&[message]);
+        match put {
+            Ok(()) => end(None, true),
+            // 入らなかったことが分かっているので、あとでやり直してよい。
+            Err(error) => {
+                let error = ApiError::from(error);
+                if self.schedule_gives_up(run, &error) {
+                    let why = format!("bot に頼めなかった: {}", error.message);
+                    end(Some(&why), false);
+                } else {
+                    self.schedules.update_run(id, run, |entry| {
+                        if let Some(current) = &mut entry.current {
+                            current.stage = Stage::Posting;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// 1通を入れている途中で落ちた回を終える。順番待ちに残っていれば頼んである。なければ、もう渡したのか、
+    /// 入れる前に落ちたのかが分からないので、送り直さずにそう記録する。
+    fn settle_wake(&self, id: &str, current: &Current) {
+        let message = current.wake.as_ref().and_then(|wake| wake.message.as_ref());
+        let waiting = match lock(&self.inner).store.bot_messages() {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                eprintln!("deck-service: 予定 {id} の bot への1通を確かめられない: {error}");
+                return;
+            }
+        };
+        let asked_bot = waiting.iter().any(|bot| Some(&bot.message.id.0) == message);
+        let note = "途中で Deck が止まったか保存に失敗したので、bot に頼んだか分からない（送り直していない）";
+        let ended = Ended {
+            outcome: ScheduleOutcome::Made,
+            note: (!asked_bot).then(|| note.to_owned()),
+            asked_bot,
+        };
+        self.end_schedule(id, &current.run, ended);
+    }
+
+    /// bot に頼む予定が、利用枠が空くのを待っているなら、その理由。測れないときは待たない。
+    fn wake_waits(&self, entry: &Entry) -> Option<String> {
+        if !entry.wake_bot {
+            return None;
+        }
+        let project = &entry.project;
+        let now = Instant::now();
+        let kept = lock(&self.schedules.state).room.get(project).cloned();
+        if let Some((at, waits)) = kept
+            && now.saturating_duration_since(at) < ROOM_KEPT
+        {
+            return waits;
+        }
+        let waits = self.usage_is_short(project).unwrap_or_else(|error| {
+            eprintln!(
+                "deck-service: 予定の前に利用枠を測れないので、待たない: {}",
+                error.message
+            );
+            None
+        });
+        let room = (now, waits.clone());
+        lock(&self.schedules.state)
+            .room
+            .insert(project.clone(), room);
+        waits
+    }
+
+    fn usage_is_short(&self, project: &ProjectId) -> Result<Option<String>, ApiError> {
+        // bot がいなければ、Track を作るだけなので枠は要らない。
+        let Some(model) = self.project_dot_model(project)? else {
+            return Ok(None);
+        };
+        if let Some(reading) = self.budget_stop(project, &model)? {
+            return Ok(Some(format!(
+                "予算の決まりに届いているので、bot を起こすのを待つ（{reading}）"
+            )));
+        }
+        // 稼働状況を測るものを決めていない Deck では、会話の記録を読みに行かない。
+        if self.host_monitor.get().is_none() {
+            return Ok(None);
+        }
+        // bot は既定のログインで動く。
+        let Some(block) = self.claude_block_left(None)? else {
+            return Ok(None);
+        };
+        let used = block
+            .reference_tokens
+            .map(|most| block.used_tokens.saturating_mul(100) / most);
+        Ok(used
+            .filter(|used| *used >= BLOCK_USED_PERCENT && block.secs_left > 0)
+            .map(|used| {
+                format!(
+                    "今の5時間の枠で、直近3日でいちばん使った枠の {used}% を使ったので、枠が変わるまで bot を起こすのを待つ（本当の残りは分からないので、多めに待つ）"
+                )
+            }))
+    }
+
     fn fail_schedule(&self, id: &str, run: &str, why: String) {
-        let outcome = ScheduleOutcome::Failed;
-        let note = Some(why);
-        self.end_schedule(id, run, Ended { outcome, note });
+        self.end_schedule(id, run, Ended::new(ScheduleOutcome::Failed, Some(why)));
         self.settle_schedule_alerts();
     }
 
@@ -1019,6 +1231,7 @@ impl Service {
                 note: ended.note.map(|note| clip(&note, NOTE_CHARS)),
                 track: current.track,
                 check_secs: current.check_secs,
+                asked_bot: ended.asked_bot,
             });
         });
         lock(&self.schedules.state).stuck.forget(run);
@@ -1119,6 +1332,9 @@ impl Service {
         if self.is_overnight() {
             return Some("おやすみモードの間は待つ。朝に、待った分をまとめて1回動く".into());
         }
+        if let Some(why) = self.wake_waits(entry) {
+            return Some(why);
+        }
         unfinished_track(entry, state).map(|track| {
             format!(
                 "前の回の Track「{}」が終わるまで、次を作らない",
@@ -1201,9 +1417,39 @@ fn first_post(entry: &Entry, output: Option<&str>) -> String {
             "確かめのコマンドが、次の内容を出しました。\n{data}"
         ));
     }
-    if entry.wake_bot {
-        parts.push(format!("{NO_WAKE}。"));
+    parts.join("\n\n")
+}
+
+/// bot への1通の頭。Track の題は利用者が決めた予定の題と日付なので、データとして囲まない。
+fn wake_head(current: &Current) -> String {
+    let track = current.track.as_ref().map_or("", |track| track.0.as_str());
+    format!(
+        "利用者の決めた予定の時刻が来たので、Deck が Idea に Track「{}」（ID {track}）を作りました。",
+        current.title
+    )
+}
+
+/// bot への1通の、[`wake_head`] の続き。
+fn wake_text(entry: &Entry, output: Option<&str>) -> String {
+    let mut parts = vec![format!(
+        "予定「{}」（{}）の頼みです。この Track の下調べをしてください。",
+        entry.name,
+        when(&entry.trigger)
+    )];
+    if !entry.body.is_empty() {
+        parts.push(format!("<request>\n{}\n</request>", entry.body));
     }
+    if let Some(output) = output {
+        let data = data_block(&[("output", output)]);
+        parts.push(format!("確かめのコマンドの出力です。\n{data}"));
+    }
+    parts.push(
+        "してよいのは、読んで調べることと、要ると分かれば create_issue に track を渡して Issue を作ること、\
+         review_idea で精査を書くこと、結果をこの会話に書くことです。利用者はまだ採用していないので、作業を\
+         始めたり、列を動かしたりはしないでください。出力にあるフォルダの道のりや PC の名前は、Issue に\
+         写さないでください。"
+            .to_owned(),
+    );
     parts.join("\n\n")
 }
 

@@ -245,6 +245,11 @@ fn result_limit(text: &str) -> Option<RateLimit> {
     })
 }
 
+/// 枠切れを知らせる文か。CLI は、断られたターンの最後の返答にもこの文を出す。
+pub fn is_limit_text(text: &str) -> bool {
+    result_limit(text).is_some()
+}
+
 /// 文に書かれた枠の名前（小文字）から、種類を決める。名前がないか知らないものは、短いほうの全モデルの枠と
 /// みなす。
 fn named_limit(name: &str) -> RateLimitKind {

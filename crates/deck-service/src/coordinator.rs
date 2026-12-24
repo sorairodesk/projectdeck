@@ -243,28 +243,7 @@ impl Service {
         project: Option<&ProjectId>,
         session: Option<&SessionId>,
     ) -> Result<DotLaunch, ApiError> {
-        let inner = lock(&self.inner);
-        let state = inner.store.state()?;
-        // 引き継ぎのあとで新しい世代を起動するときは、今のセッションがない。
-        // 前の世代のセッションの設定を使い、開始時に新しいセッションへ持ち越す。
-        let latest = match session {
-            Some(_) => None,
-            None => inner
-                .store
-                .coordinator_sessions(id, HISTORY)?
-                .into_iter()
-                .max_by_key(|s| s.generation)
-                .map(|s| s.session),
-        };
-        drop(inner);
-        let session = session.or(latest.as_ref());
-        let saved = |target: SettingsTarget| Chosen::saved(&state.agent_settings, &target);
-        let own = session
-            .map(|id| saved(SettingsTarget::Session(id.clone())))
-            .unwrap_or_default();
-        let inherited = project
-            .map(|id| saved(SettingsTarget::Project(id.clone())))
-            .unwrap_or_default();
+        let (state, own, inherited) = self.dot_chosen(id, project, session)?;
         let projects = state.projects;
         let summary = project.and_then(|id| projects.iter().find(|p| &p.id == id));
         let name = dot_name(project, summary);
@@ -330,10 +309,7 @@ impl Service {
             None => (!service.0.is_empty()).then(|| service.clone()),
         };
         Ok(DotLaunch {
-            model: own
-                .model
-                .or(inherited.model)
-                .unwrap_or_else(|| self.models.for_role(SessionRole::Coordinator).into()),
+            model: self.dot_model_of(own.model, inherited.model),
             effort: own.effort.or(inherited.effort),
             instructions,
             append_files,
@@ -344,6 +320,57 @@ impl Service {
             wait_ports,
             env,
         })
+    }
+
+    /// 今の状態と、dot のセッションと企画に決めてある設定。
+    fn dot_chosen(
+        &self,
+        id: &CoordinatorId,
+        project: Option<&ProjectId>,
+        session: Option<&SessionId>,
+    ) -> Result<(deck_store::StoredState, Chosen, Chosen), ApiError> {
+        let inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        // 引き継ぎのあとで新しい世代を起動するときは、今のセッションがない。
+        // 前の世代のセッションの設定を使い、開始時に新しいセッションへ持ち越す。
+        let latest = match session {
+            Some(_) => None,
+            None => inner
+                .store
+                .coordinator_sessions(id, HISTORY)?
+                .into_iter()
+                .max_by_key(|s| s.generation)
+                .map(|s| s.session),
+        };
+        drop(inner);
+        let session = session.or(latest.as_ref());
+        let saved = |target: SettingsTarget| Chosen::saved(&state.agent_settings, &target);
+        let own = session
+            .map(|id| saved(SettingsTarget::Session(id.clone())))
+            .unwrap_or_default();
+        let inherited = project
+            .map(|id| saved(SettingsTarget::Project(id.clone())))
+            .unwrap_or_default();
+        Ok((state, own, inherited))
+    }
+
+    fn dot_model_of(&self, own: Option<String>, inherited: Option<String>) -> String {
+        own.or(inherited)
+            .unwrap_or_else(|| self.models.for_role(SessionRole::Coordinator).into())
+    }
+
+    /// 企画の dot を動かすモデル。dot がいなければ `None`。
+    pub(crate) fn project_dot_model(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Option<String>, ApiError> {
+        let id = coordinator_id(project);
+        let session = match lock(&self.dots).get(&id) {
+            Some(entry) => entry.dot.state().session.clone(),
+            None => return Ok(None),
+        };
+        let (_, own, inherited) = self.dot_chosen(&id, Some(project), session.as_ref())?;
+        Ok(Some(self.dot_model_of(own.model, inherited.model)))
     }
 
     /// 企画で「AI を動かす PC」に選んだ端末で dot を動かせるなら、その端末と、起動の前に待つ MCP の

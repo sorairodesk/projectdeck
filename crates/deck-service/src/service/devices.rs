@@ -129,7 +129,7 @@ impl Service {
     }
 
     /// セッションが動いた（動いている）ホスト。端末のセッションはその端末、ほかはサービスの PC。
-    fn session_host(&self, session: &AgentSession) -> HostId {
+    pub(super) fn session_host(&self, session: &AgentSession) -> HostId {
         match self.devices.find(&session.host) {
             Some(device) if device.remote.is_some() => session.host.clone(),
             _ => self.devices.service_host().clone(),

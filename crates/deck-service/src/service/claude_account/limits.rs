@@ -183,9 +183,21 @@ impl AccountLimits {
     }
 
     /// `model` の会話の要求が枠の中で通ったので、そのモデルに当たる枠切れを消す。消したものを返す。
-    pub(super) fn allowed(&self, account: &str, model: Option<&str>) -> Vec<AccountLimit> {
+    ///
+    /// 1つの系統のモデルだけの枠は、まだ待つ間なら消さない。通ったのは、同じ会話の裏で動く、別のモデルの
+    /// サブエージェントかもしれない（知らせにモデルの名前はない）。
+    pub(super) fn allowed(
+        &self,
+        account: &str,
+        model: Option<&str>,
+        now: Timestamp,
+    ) -> Vec<AccountLimit> {
         let mut limits = lock(&self.limits);
-        let over = |known: &AccountLimit| known.account == account && known.kind.applies_to(model);
+        let over = |known: &AccountLimit| {
+            known.account == account
+                && known.kind.applies_to(model)
+                && (known.kind.applies_to(None) || !known.waiting(now))
+        };
         let gone: Vec<_> = limits.iter().filter(|known| over(known)).cloned().collect();
         if !gone.is_empty() {
             limits.retain(|known| !over(known));
@@ -428,9 +440,14 @@ mod tests {
             limits.note(account, event(kind, 500), at(0)).unwrap();
         }
         let kinds = |gone: Vec<AccountLimit>| gone.iter().map(|l| l.kind).collect::<Vec<_>>();
-        assert_eq!(kinds(limits.allowed("team", Some("sonnet"))), [Weekly]);
-        assert_eq!(kinds(limits.allowed("team", Some("sonnet"))), []);
-        assert_eq!(kinds(limits.allowed("team", Some("opus"))), [Opus]);
+        assert_eq!(
+            kinds(limits.allowed("team", Some("sonnet"), at(0))),
+            [Weekly]
+        );
+        assert_eq!(kinds(limits.allowed("team", Some("sonnet"), at(0))), []);
+        // 通ったのは、裏で動く別のモデルのサブエージェントかもしれない。
+        assert_eq!(kinds(limits.allowed("team", Some("opus"), at(0))), []);
+        assert_eq!(kinds(limits.allowed("team", Some("opus"), at(560))), [Opus]);
         assert_eq!(limits.all().len(), 1, "ほかのアカウントは変えない");
     }
 
@@ -474,7 +491,7 @@ mod tests {
         broken.note("team", event(RateLimitKind::Session, 100), at(0));
         assert_eq!(AccountLimits::open(Some(file.clone())).all(), broken.all());
         // 枠が使えると分かれば、ファイルからも消える。
-        broken.allowed("team", None);
+        broken.allowed("team", None, at(0));
         assert!(AccountLimits::open(Some(file)).all().is_empty());
     }
 }
