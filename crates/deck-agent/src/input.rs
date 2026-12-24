@@ -45,6 +45,8 @@ struct Job {
 /// 書き込みのスレッドへの口。閉じる（か、捨てる）と、頼んだ分を書き終えたスレッドが標準入力を閉じて終わる。
 pub(crate) struct InputThread {
     jobs: Mutex<Option<SyncSender<Job>>>,
+    /// 閉じる前の、最後に書く行（[`Self::write_last`]）。
+    last: Arc<Mutex<Vec<String>>>,
     unknown: Arc<AtomicBool>,
     /// 待たずに積む口。あるときは `jobs` は空。
     queue: Option<Arc<Queue>>,
@@ -54,6 +56,8 @@ impl InputThread {
     pub(crate) fn new(mut input: Box<dyn CliInput>) -> Self {
         let (jobs, received) = mpsc::sync_channel::<Job>(1);
         let unknown = Arc::new(AtomicBool::new(false));
+        let last = Arc::<Mutex<Vec<String>>>::default();
+        let (rest, stuck) = (Arc::clone(&last), Arc::clone(&unknown));
         thread::spawn(move || {
             for job in received {
                 let mine = job
@@ -64,9 +68,13 @@ impl InputThread {
                     (job.run)(&mut *input);
                 }
             }
+            let rest = std::mem::take(&mut *lock(&rest));
+            // 書けなくても、このあと閉じる。
+            let _ = write_all(&mut *input, &rest, &stuck);
         });
         Self {
             jobs: Mutex::new(Some(jobs)),
+            last,
             unknown,
             queue: None,
         }
@@ -85,6 +93,7 @@ impl InputThread {
         thread::spawn(move || watcher.watch(limit));
         Self {
             jobs: Mutex::new(None),
+            last: Arc::default(),
             unknown,
             queue: Some(queue),
         }
@@ -159,37 +168,14 @@ impl InputThread {
         if lines.is_empty() {
             return Ok(());
         }
-        self.submit(limit, self.writing(lines))?
-    }
-
-    /// 行を頼むだけで、書けたかは待たない。すぐ閉じるときに使う（閉じても、頼んだ分は書く）。前の書き込みが詰まって
-    /// いれば書かない。
-    pub(crate) fn post(&self, lines: Vec<String>) {
-        let jobs = self.jobs().clone();
-        let Some(jobs) = jobs.filter(|_| !lines.is_empty() && !self.unknown()) else {
-            return;
-        };
-        let write = self.writing(lines);
-        let _ = jobs.try_send(Job {
-            progress: Arc::new(AtomicU8::new(WAITING)),
-            run: Box::new(move |input| drop(write(input))),
-        });
-    }
-
-    fn writing(
-        &self,
-        lines: Vec<String>,
-    ) -> impl FnOnce(&mut dyn CliInput) -> Result<(), AgentError> + Send + 'static {
         let stuck = Arc::clone(&self.unknown);
-        move |input| {
-            lines.iter().try_for_each(|line| {
-                // 前の行で時間切れになっていれば、遅れて空いても続きは書かない。
-                if stuck.load(Ordering::SeqCst) {
-                    return Err(AgentError::InputStuck);
-                }
-                input.write_line(line)
-            })
-        }
+        self.submit(limit, move |input| write_all(input, &lines, &stuck))?
+    }
+
+    /// すぐ閉じるときの、最後の行を預ける。待たない。[`Self::close`] のあと、先に頼まれた分を書き終えてから書く。書かないのは、
+    /// 前の書き込みが届いたか分からないままのときと、相手が終わったときだけ。
+    pub(crate) fn write_last(&self, lines: Vec<String>) {
+        lock(&self.last).extend(lines);
     }
 
     /// `work` を書き込みのスレッドで行い、結果を受け取る。`work` の間に、ほかの書き込みは入らない。`limit` を
@@ -267,8 +253,26 @@ impl InputThread {
     }
 
     fn jobs(&self) -> MutexGuard<'_, Option<SyncSender<Job>>> {
-        self.jobs.lock().unwrap_or_else(|p| p.into_inner())
+        lock(&self.jobs)
     }
+}
+
+/// 行を続けて書く。前の行で時間切れになっていれば、遅れて空いても続きは書かない。
+fn write_all(
+    input: &mut dyn CliInput,
+    lines: &[String],
+    stuck: &AtomicBool,
+) -> Result<(), AgentError> {
+    lines.iter().try_for_each(|line| {
+        if stuck.load(Ordering::SeqCst) {
+            return Err(AgentError::InputStuck);
+        }
+        input.write_line(line)
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Drop for InputThread {
@@ -485,6 +489,30 @@ mod tests {
         // スレッドは自分で終わる（書き先が閉じる）。
         assert_eq!(written.iter().collect::<Vec<_>>(), ["a"]);
         assert!(input.unknown());
+    }
+
+    /// 前の書き込みが2つたまっていても、最後の行は待たずに預けられ、閉じたあと、その後ろに書かれる。
+    #[test]
+    fn last_lines_are_written_after_everything_asked_before_the_close() {
+        let (input, go, written) = gated();
+        let asked: Vec<_> = ["a", "b"]
+            .map(|line| {
+                let writer = Arc::clone(&input);
+                let asked =
+                    thread::spawn(move || writer.write(lines(&[line]), Duration::from_secs(10)));
+                thread::sleep(Duration::from_millis(50));
+                asked
+            })
+            .into();
+        input.write_last(lines(&["c", "d"]));
+        input.close();
+        for _ in 0..4 {
+            go.send(()).unwrap();
+        }
+        assert_eq!(written.iter().collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+        for asked in asked {
+            assert_eq!(asked.join().unwrap(), Ok(()));
+        }
     }
 
     /// 前の書き込みの後ろで待っている間に時間切れになったものは、渡していないと分かる。

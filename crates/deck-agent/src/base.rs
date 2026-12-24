@@ -423,7 +423,9 @@ pub trait AgentRuntime: Send {
     /// [`ApprovalSender`] で答えた分と期限にした分は出ない（答えを保存した側が記録する）。
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError>;
     /// いくつかのセッションをまとめて終わらせる。穏やかな終わりを待つ時間を分け合うので、裏の作業があって自分で
-    /// 終わらないプロセスが多くても、その時間は1つ分で済む（#1237）。返す値は、渡した順の結果。
+    /// 終わらないプロセスが多くても、その時間は1つ分で済む（#1237）。CLI の runtime は、いくつあっても約20秒までに戻る。
+    /// それまでに終わりを確かめられなかったものは `Err` で、「回収待ち」（[`Self::unreaped`]）に残る。返す値は、渡した順の
+    /// 結果。
     fn close_all(&mut self, sessions: &[SessionId]) -> Vec<Result<(), AgentError>> {
         sessions.iter().map(|session| self.close(session)).collect()
     }

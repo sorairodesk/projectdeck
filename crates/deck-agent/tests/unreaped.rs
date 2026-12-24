@@ -477,6 +477,35 @@ fn closing_together_shares_the_limit_too() {
     assert_eq!(ends(&runtime.drain_events(), &ids[2]), 1);
 }
 
+/// 子孫が残るセッションが何個あっても、まとめて終わらせる時間は1つ分。全部の上限も超えない。後で消えれば、終わりが1回出る。
+#[test]
+fn closing_together_shares_the_wait_for_descendants() {
+    let ms = Duration::from_millis;
+    for (grace, all) in [(ms(300), ms(10_000)), (ms(5000), ms(400))] {
+        let launcher = Launcher::default();
+        let mut runtime = ClaudeRuntime::new(launcher.clone(), HostId("host".into()))
+            .with_close_grace(grace)
+            .with_close_all_limit(all);
+        launcher.plan(Plan {
+            descendants: Some(u32::MAX),
+            ..Plan::default()
+        });
+        let ids: Vec<_> = (0..8)
+            .map(|_| runtime.start(LaunchSpec::work("/work")).unwrap().id)
+            .collect();
+        let started = Instant::now();
+        let closed = runtime.close_all(&ids);
+        assert!(started.elapsed() < ms(1000), "{:?}", started.elapsed());
+        assert_eq!(closed, vec![Err(AgentError::DescendantsRunning); 8]);
+        assert_eq!(runtime.unreaped().len(), 8);
+        for at in 0..8 {
+            launcher.child(at).descendants.store(0, SeqCst);
+        }
+        let events = drain_until(&mut runtime, |r| r.live_sessions().is_empty());
+        assert!(ids.iter().all(|id| ends(&events, id) == 1), "{events:?}");
+    }
+}
+
 /// 標準出力だけを閉じた子は、`close` を呼ばなくても、消えるまで終わりにしない。
 #[test]
 fn an_end_is_told_only_after_the_child_is_gone_even_without_a_close() {

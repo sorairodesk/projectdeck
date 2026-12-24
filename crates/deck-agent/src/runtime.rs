@@ -474,7 +474,7 @@ where
                 Ok(replies) if wait => {
                     let _ = write_lines(&handle.child, &handle.input, replies, WRITE_LIMIT);
                 }
-                Ok(replies) => handle.input.post(replies),
+                Ok(replies) => handle.input.write_last(replies),
                 Err(_) => {}
             }
         }

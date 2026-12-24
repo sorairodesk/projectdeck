@@ -231,13 +231,13 @@ fn sessions_that_never_end_share_one_limit() {
         stuck: true,
         ..Plan::default()
     };
-    // 2つ目は、猶予と諦める時刻より、全部の上限のほうが短い。
-    for (reap, all, most) in [(300, 10_000, 1000), (5000, 500, 1000)] {
-        let mut b = Bench::new(200 * MS, reap * MS, all * MS);
+    // 2つ目は諦める時刻より、3つ目は猶予よりも、全部の上限のほうが短い。
+    for (grace, reap, all) in [(200, 300, 10_000), (200, 5000, 500), (5000, 5000, 400)] {
+        let mut b = Bench::new(grace * MS, reap * MS, all * MS);
         b.add(25, stuck);
         let (closed, took) = b.close_all();
         assert_eq!(closed, vec![LEFT; 25]);
-        assert!(took < most * MS, "{took:?}");
+        assert!(took < 1000 * MS, "{took:?}");
         assert!((0..25).all(|at| b.child(at).kills.load(SeqCst) > 0));
         assert!(b.ends().is_empty() && b.runtime.unreaped().len() == 25);
         for at in 0..25 {
