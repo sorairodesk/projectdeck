@@ -478,7 +478,10 @@ async fn a_continuation_overtaken_by_the_user_is_not_asked_again() {
     h.round();
     assert_eq!(h.asked(&id).len(), 1);
     assert_eq!(house.record(), Value::Null);
-    assert_eq!(h.shown(&id).await.paused_for_update, None);
+    let shown = h.shown(&id).await;
+    assert_eq!(shown.paused_for_update, None);
+    let gave_up = shown.restart_handling.map(|handled| handled.action);
+    assert_ne!(gave_up, Some(RestartAction::Left), "あきらめたとは数えない");
 }
 
 /// 知らせだけのターン（Deck の発言の ID が付かない）の返事と終わりは、続きへの返事に数えない。

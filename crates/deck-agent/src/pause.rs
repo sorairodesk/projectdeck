@@ -218,6 +218,22 @@ pub(crate) fn received(slot: &mut Option<Interrupting>, value: &Value) {
     }
 }
 
+/// Deck の発言への返事が来た。「今すぐ伝える」の中断が、相手のターンの普通の終わりとすれ違い、受け取りも済んで
+/// いれば、何も止めずに使い終わっている。残すと、返事のターンの失敗を割り込みと取り違える。
+pub(crate) fn replied(slot: &mut Option<Interrupting>) {
+    if slot
+        .as_ref()
+        .is_some_and(|sent| sent.by == StoppedBy::Overtaken && sent.received && !sent.needs_result)
+    {
+        *slot = None;
+    }
+}
+
+/// 「今すぐ伝える」の中断を、CLI がまだ受け取っていないか。続けて渡した発言も、まだ読まれていない。
+pub(crate) fn unread_overtake(slot: Option<&Interrupting>) -> bool {
+    slot.is_some_and(|sent| sent.by == StoppedBy::Overtaken && !sent.received)
+}
+
 /// 次のターンが始まった。`idle` まで来たのに `result` の来なかった中断は下ろす。まだ受け取っていない
 /// 中断は、このターンに当たる。
 pub(crate) fn next_turn(slot: &mut Option<Interrupting>) {

@@ -117,7 +117,8 @@ async function main() {
       const { page, field, sent } = at;
       assert.ok(await tell(at).isDisabled(), "空の欄で押せる");
       await field.fill(TEXT);
-      await tell(at).click();
+      // 続けて2度押しても、確かめを出すだけにする。
+      await tell(at).dblclick();
       await confirm(at).getByText(/サブエージェントも止まります/).waitFor();
       assert.equal(await tell(at).getAttribute("aria-expanded"), "true");
       assert.deepEqual(sent, [], "確かめる前に送った");

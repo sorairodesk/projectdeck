@@ -366,8 +366,8 @@ pub trait AgentRuntime: Send {
     ) -> Result<SendOutcome, AgentError> {
         self.send_with_images(session, text, images)
     }
-    /// 「今すぐ伝える」（#487）。作業中なら、今の操作を終わらせて、この発言に答えさせる。前に渡して待っている発言が
-    /// あっても、追い越す。動いているプロセスがないか、空いていれば [`AgentRuntime::send_with_images`] と同じ。
+    /// 「今すぐ伝える」（#487）。作業中なら、今の操作を終わらせて、この発言に答えさせる。まだプロセスへ
+    /// 渡していない発言があっても、追い越す。動いているプロセスがないか、空いていれば [`AgentRuntime::send_with_images`] と同じ。
     /// 作業中に呼ぶのは、[`AgentRuntime::can_send_now`] が `true` のときだけにする。
     fn send_now(
         &mut self,

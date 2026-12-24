@@ -1629,7 +1629,12 @@ fn SessionComposer(
                     aria-expanded=move || telling.get().to_string()
                     title="順番待ちを追い越して、作業中の Claude に今すぐ伝える"
                     disabled=move || !tell_ready()
-                    on:click=click_fn(move |_| telling.update(|t| *t = !*t))
+                    // 続けて押した2つ目（ダブルクリック）は、確かめの文を読んでいないので数えない。
+                    on:click=click_fn(move |ev: leptos::ev::MouseEvent| {
+                        if ev.detail() <= 1 {
+                            telling.update(|t| *t = !*t);
+                        }
+                    })
                 >
                     "今すぐ伝える"
                 </button>
@@ -1639,7 +1644,11 @@ fn SessionComposer(
             <div class="tell-now" node_ref=tell_panel role="group" aria-label="今すぐ伝えるの確かめ" data-ui="tell-now-confirm">
                 <p role="status">{chat::TELL_NOW_NOTE}</p>
                 <div class="actions">
-                    <button type="button" class="primary" disabled=move || !tell_ready() on:click=click_fn(move |_| tell_now())>
+                    <button type="button" class="primary" disabled=move || !tell_ready() on:click=click_fn(move |ev: leptos::ev::MouseEvent| {
+                        if ev.detail() <= 1 {
+                            tell_now();
+                        }
+                    })>
                         "今の手を止めて伝える"
                     </button>
                     <button type="button" on:click=click_fn(move |_| {

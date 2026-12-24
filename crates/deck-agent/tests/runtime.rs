@@ -222,11 +222,16 @@ fn state_is(state: SessionState) -> impl Fn(&DeckEvent) -> bool {
     move |event| matches!(event, DeckEvent::SessionUpdated(s) if s.state == state)
 }
 
-/// 「今すぐ伝える」（#487）は、動いているターンへ中断と発言を続けて書く。割り込めない間は、中断を書かない。
+/// 「今すぐ伝える」（#487）は、動いているターンへ中断と発言を続けて書く。割り込めない間は、中断を書かない。本番と
+/// 同じくプールを通す。
 #[test]
 fn telling_now_writes_the_interrupt_then_the_message() {
     let launcher = Launcher::default();
-    let mut runtime = runtime(&launcher);
+    let mut runtime = ProcessPool::new(
+        runtime(&launcher),
+        PoolLimits::default(),
+        HostId("host".into()),
+    );
     let mut spec = LaunchSpec::work("/work");
     spec.prompt = Some("最初の発言".into());
     let id = runtime.start(spec).unwrap().id;

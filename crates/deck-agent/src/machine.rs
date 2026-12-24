@@ -601,7 +601,7 @@ impl Machine {
                 .interrupting
                 .as_ref()
                 .map(|sent| sent.by)
-                .filter(|_| self.pausing);
+                .filter(|by| self.pausing && *by == StoppedBy::Pause);
             self.send_interrupt(by.unwrap_or(StoppedBy::Other), request_id, now, &mut out);
         }
         Ok(out)
@@ -912,6 +912,10 @@ impl Machine {
     /// 前の `result` の時点で残っていて、`idle` になっても結果の来なかった発言を捨てる。今のターンに
     /// 取り込まれたか、フックが断ったもの。
     fn drop_absorbed(&mut self) {
+        // 前のターンの終わりとすれ違った「今すぐ伝える」の発言は、CLI がまだ読んでいない。
+        if pause::unread_overtake(self.interrupting.as_ref()) {
+            return;
+        }
         let absorbed = self.turns_at_result.min(self.turns.len());
         self.turns.drain(..absorbed);
         self.turns_at_result = 0;
@@ -922,6 +926,7 @@ impl Machine {
     fn note_owner(&mut self, value: &Value) {
         if !pause::answered(value).is_empty() {
             self.echoes_ids = true;
+            pause::replied(&mut self.interrupting);
             self.owner = Some(self.answered_turn(value).map_or(Owner::Cli, Owner::Deck));
         } else if self.owner.is_none() {
             self.owner = Some(match self.turns.front() {
@@ -1142,7 +1147,7 @@ impl Machine {
         });
         let origin = str_of(&value["origin"], "kind").filter(|kind| *kind != "human");
         let told = !ids.is_empty() || origin.is_some();
-        if !told {
+        if !told && self.owner != Some(Owner::Cli) {
             ended = self.turns.pop_front();
         }
         (ended, told)

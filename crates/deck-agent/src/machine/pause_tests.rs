@@ -923,6 +923,93 @@ fn telling_now_waits_while_the_cli_is_not_ready_for_it() {
     assert!(!machine.can_send_now());
     feed(&mut machine, status(json!(null)));
     assert!(machine.can_send_now());
+    machine.set_pausing(true, at(1));
+    assert!(!machine.can_send_now());
+    machine.set_pausing(false, at(1));
+    assert!(machine.can_send_now());
+    let ask = json!({ "type": "control_request", "request_id": "r", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "rm -rf x" } } });
+    feed(&mut machine, ask);
+    assert_eq!(machine.snapshot().state, SessionState::WaitingPermission);
+    assert!(!machine.can_send_now());
     machine.exit(Some(0), at(2));
     assert!(!machine.can_send_now());
+}
+
+/// 前のターンの普通の終わりとすれ違っても、渡した発言を捨てない。使い終わった印は、返事が来たら下ろす。
+#[test]
+fn telling_now_as_the_turn_ends_keeps_the_message() {
+    for idle_first in [false, true] {
+        let mut machine = with_a_tool();
+        send_now(&mut machine, "t2");
+        let mut lines = [result(&["t1"], 0.1), state("idle")];
+        if idle_first {
+            lines.reverse();
+        }
+        for line in lines {
+            feed(&mut machine, line);
+            assert_eq!(machine.snapshot().state, SessionState::Working);
+        }
+        feed(&mut machine, received("now"));
+        feed(&mut machine, state("running"));
+        feed(&mut machine, says(Some("t2"), tool("b")));
+        assert!(machine.can_send_now());
+        // 返事のターンが本当に失敗したら、割り込みと取り違えない。
+        let out = feed(&mut machine, aborted_for("t2"));
+        let ended = finished(&out);
+        assert_eq!(ended[0].turn_id, turn("t2"));
+        assert!(ended[0].is_error && notes(&out).is_empty());
+    }
+}
+
+/// `idle` が来ないすれ違い。
+#[test]
+fn telling_now_does_not_mark_the_next_turn_without_an_idle() {
+    let mut machine = with_a_tool();
+    send_now(&mut machine, "t2");
+    feed(&mut machine, result(&["t1"], 0.1));
+    feed(&mut machine, received("now"));
+    feed(&mut machine, says(Some("t2"), tool("b")));
+    assert!(machine.can_send_now());
+    let out = feed(&mut machine, aborted_for("t2"));
+    assert!(finished(&out)[0].is_error && notes(&out).is_empty());
+}
+
+/// CLI が自分で始めたターンに割り込み、結果に出所がなくても、渡した発言を終わったことにしない。
+#[test]
+fn telling_now_into_a_turn_of_the_cli_keeps_the_message() {
+    let mut machine = with_a_tool();
+    feed(&mut machine, result(&["t1"], 0.1));
+    feed(&mut machine, state("idle"));
+    feed(&mut machine, state("running"));
+    feed(&mut machine, says(None, tool("b")));
+    let (_, out) = send_now(&mut machine, "t2");
+    assert!(interrupt_of(&out).is_some());
+    feed(&mut machine, received("now"));
+    let out = feed(&mut machine, aborted());
+    assert_eq!(finished(&out)[0].turn_id, None);
+    assert_eq!(machine.snapshot().state, SessionState::Working);
+    feed(&mut machine, says(Some("t2"), text()));
+    let out = feed(&mut machine, result(&["t2"], 0.2));
+    assert_eq!(finished(&out)[0].turn_id, turn("t2"));
+}
+
+/// 割り込みの結果を待つ間に閉じても、割り込んだ発言のターンまで「今すぐ伝える」で止めたとは残さない。
+#[test]
+fn closing_after_telling_now_leaves_one_note() {
+    let mut machine = with_a_tool();
+    send_now(&mut machine, "t2");
+    machine.set_pausing(true, at(1));
+    machine.closing = true;
+    machine.interrupt_to_close("close", at(1)).unwrap();
+    let mut said = Vec::new();
+    for line in [
+        received("now"),
+        aborted_for("t1"),
+        received("close"),
+        aborted_for("t2"),
+    ] {
+        said.extend(notes(&feed(&mut machine, line)));
+    }
+    assert!(said.len() <= 1, "{said:?}");
 }
