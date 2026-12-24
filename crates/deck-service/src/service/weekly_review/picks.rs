@@ -40,7 +40,7 @@ impl Service {
         if review.picks.is_some() && !request.redo {
             return Ok(review);
         }
-        // 版の切り替えの途中では選び始めない（切り替えが、終わるまで待つか打ち切ることになる）。
+        // 版の切り替えの途中では選び始めない（始めても、切り替えで打ち切ることになる）。
         self.refuse_while_draining()?;
         let file = self.weekly_reviews_file();
         let (items, evidence) = items_of(&review);

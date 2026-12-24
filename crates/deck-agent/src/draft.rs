@@ -100,6 +100,8 @@ const STOP_POLL: Duration = Duration::from_millis(100);
 ///
 /// 答えを `spawn_blocking` の中で待つものがあり、tokio は終わるときにそれを待つ。打ち切らないと、答えの
 /// 時間の上限（長いもので数分）まで終われない（#837）。打ち切った回は失敗として返り、頼み直せばよい。
+/// 終了が待たないスレッドで動くもの（Idea の下書きなど）は、打ち切る前にプロセスが終わることがある。
+/// そのとき残った子は、ここでは止めない（本番では systemd が片付ける）。
 pub fn stop_disposable_runs() {
     STOPPING.store(true, Ordering::SeqCst);
 }
