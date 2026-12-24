@@ -91,8 +91,12 @@ pub(super) fn move_adopts(from: Column, to: Column) -> bool {
 
 /// 行うと、利用者がまだ採用していない仕事を採用したことになるか。
 ///
-/// 作業のセッションに送るのは、採用を取り消した作業へでも、ここでは採用と数えない。止めるのは [`limit`] で、
-/// 企画の設定が「自動」のときは今も聞かずに届く（#1636）。
+/// [`limit`] と食い違う所が2つある。
+///
+/// - 作業のセッションに送るのは、採用を取り消した作業へでも、ここでは採用と数えない。止めるのは [`limit`] で、
+///   企画の設定が「自動」のときは今も聞かずに届く（#1636）。
+/// - Done から採用の列へ動かすのは採用だが、[`limit`] には当たらない。bot からは頼む所と行う所の両方で断るので
+///   （[`move_adopts`]）、承認待ちにならない。[`limit`] だけを見て任せるときは、ここも見る。
 pub(super) fn adopts(write: &DotWrite, state: &StoredState) -> bool {
     match write {
         DotWrite::CreateTrack { column, .. } => merge_queue::adopted_column(*column),

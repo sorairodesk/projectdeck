@@ -131,6 +131,8 @@ fn bindings() -> Vec<(&'static str, SessionRole, Vec<BindingTarget>)> {
         ("mixed", work, vec![to_track("t"), to_project("p")]),
         ("other", work, vec![to_track("t"), to_project("other")]),
         ("elsewhere", work, vec![to_work("other", 9)]),
+        ("far", work, vec![to_track("far")]),
+        ("lost", work, vec![to_track("t"), to_track("しまった")]),
         ("unbound", work, vec![]),
         ("chat", SessionRole::Chat, vec![to_track("t")]),
     ]
@@ -452,6 +454,21 @@ fn what_may_be_answered_for_the_user_is_the_same_as_before() {
             "{}",
             op(write)
         );
+    }
+}
+
+/// 判断待ちに添える段階が、企画の設定で見せる段階（deck-api）とずれない。
+#[test]
+fn the_risk_matches_the_one_shown_in_the_settings() {
+    for write in &writes() {
+        let shown = match op(write).as_str() {
+            "create_track" => DotWriteKind::CreateTrack.risk(),
+            "move_track" => DotWriteKind::MoveTrack.risk(),
+            "start_session" => DotWriteKind::StartSession.risk(),
+            "send_message" => DotWriteKind::SendMessage.risk(),
+            _ => RiskTier::Irreversible,
+        };
+        assert_eq!(risk(write), shown, "{}", op(write));
     }
 }
 

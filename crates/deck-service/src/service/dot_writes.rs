@@ -582,7 +582,7 @@ pub(crate) const NOT_ADOPTED: &str =
 ///
 /// bot が承認なしに作業を始める（[`Service::dot_write`] の `start_track_session`）、窓口から作業の
 /// セッションに送る（`send_to_session`）、Todo の知らせに載せる（`todo_notice.rs`）、夜に許す
-/// （`overnight_decide.rs`）の条件はこれ1つにする。Idea・Done から上げられるのは利用者だけで
+/// （`charter.rs` の `limit`）の条件はこれ1つにする。Idea・Done から上げられるのは利用者だけで
 /// （`move_track`）、bot は採用の列に Track を作れず（`create_track`）、採用した Track に Issue を
 /// 足すのにも承認が要る（`create_issue`）。GitHub の Status とラベルは Track の列を動かさない
 /// （`board_sync.rs`）。なので列が、利用者が採用した印になる（#319 のマージキューの判定と同じ）。
