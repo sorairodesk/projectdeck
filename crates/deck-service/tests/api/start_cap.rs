@@ -1,6 +1,6 @@
 //! 企画ごとの上限と、始めるのを待っている作業の並び・わけ・記録（#484）。
 
-use deck_agent::{LimitSignal, RateLimitKind};
+use deck_agent::{LimitSignal, LoginState, RateLimitKind};
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -716,6 +716,94 @@ async fn only_work_of_the_limited_model_waits_unless_the_hold_is_off() {
     let file = h.home.path().join("start-policy.json");
     std::fs::write(file, r#"{"usage_hold": false}"#).unwrap();
     begin(&h, &app, 11).await;
+}
+
+/// 予算の決まりでモデルが下がる作業は、下がったあとのモデルの枠で見る。待つ間は、予算の知らせを出さない。
+#[tokio::test]
+async fn work_lowered_by_the_budget_waits_for_the_model_it_starts_on() {
+    for (out, status) in [
+        (RateLimitKind::Opus, "done"),
+        (RateLimitKind::Sonnet, "waiting"),
+    ] {
+        let (h, app) = open_house(false, None).await;
+        crate::budget_policy::downgrade_new_work(&h);
+        h.set(project_target(), Some("opus"), None, "s1").await;
+        let limit = crate::limit_move::limit(&h, out, 7 * 86_400);
+        h.service
+            .note_claude_account_limit(None, &HostId("server".into()), limit);
+        let asked = json!({ "track": track_id(&h, 10).await, "prompt": "#10 を実装する" });
+        let (_, text) = tool(&app, "project-p", "start_track_session", asked).await;
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["status"], status, "{text}");
+        let models: Vec<_> = starts(&h, "を実装する")
+            .into_iter()
+            .map(|spec| spec.model.unwrap())
+            .collect();
+        let state = h.state().await;
+        let noted = |item: &&AttentionItem| item.id.0.starts_with("budget");
+        let notes = state.attention.iter().filter(noted).count();
+        match status {
+            "done" => assert_eq!((models, notes), (vec!["sonnet".to_owned()], 1)),
+            _ => assert_eq!((models.len(), notes), (0, 0)),
+        }
+    }
+}
+
+/// 枠は、企画に決めたアカウントと、動かす端末の既定のログインで見る。
+#[tokio::test]
+async fn the_limit_of_the_account_the_work_starts_on_counts() {
+    use crate::limit_move::{HERE, Login, limit};
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    let text =
+        r#"{"accounts": {"team": {"config_dir": "~/.claude-team"}}, "projects": {"p": "team"}}"#;
+    let accounts = deck_service::ClaudeAccounts::read(text, &[HERE], &["p"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, Arc::new(Login(LoginState::Ready)))
+        .unwrap();
+    let session = limit(&h, RateLimitKind::Session, 3_600);
+    let note = |h: &Harness, account, host: &str| {
+        h.service
+            .note_claude_account_limit(account, &HostId(host.into()), session);
+    };
+    note(&h, None, HERE);
+    begin(&h, &app, 10).await;
+    note(&h, Some("team"), HERE);
+    assert_eq!(start(&h, &app, 11).await["reason"], "usage");
+
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, app) = open_queue(failing_mac(away, None)).await;
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    let set = SetProjectHostsRequest {
+        work: Some(WorkHostChoice::Device(HostId("macbook".into()))),
+        data: None,
+    };
+    let _: ProjectHosts = read(h.post("/v2/projects/p/hosts", &set).await).await;
+    note(&h, None, HERE);
+    begin(&h, &app, 1).await;
+    note(&h, None, "macbook");
+    assert_eq!(start(&h, &app, 2).await["reason"], "usage");
+}
+
+/// 戻ったかを1件ずつ試す間は、止まった会話の続きが、新しい作業より先。
+#[tokio::test]
+async fn stopped_work_is_tried_before_new_work() {
+    use crate::limit_move as moves;
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    h.runtime.0.lock().unwrap().sends_as_user = true;
+    let first = moves::started(&h, &app, 10, "opus").await;
+    moves::stop_by_limit(&h, &first, "t1");
+    h.service.pump_runtime();
+    assert_eq!(start(&h, &app, 11).await["reason"], "usage");
+    let ran = || starts(&h, "を実装する").len();
+    let resumed = || moves::sent_to(&h, &first, "同じ会話で続けます");
+    // 続きを送る定期の処理より先に、始める見回りが来る。
+    h.clock.0.fetch_add(3_660, Ordering::SeqCst);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!((resumed(), ran()), (1, 1));
+    h.clock.0.fetch_add(300, Ordering::SeqCst);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!((resumed(), ran()), (1, 2));
 }
 
 /// 上限が 0 でも、利用枠が切れて止まった作業は、次のアカウントで続ける。
