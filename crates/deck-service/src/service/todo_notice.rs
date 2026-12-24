@@ -10,6 +10,10 @@
 //! - dot が承認なしで始められるものだけを知らせる。Issue をつないでいて（採用した Track の Issue は
 //!   承認なしに始められる。`adopted_work`）、企画の作業の開始の承認が「自動」か、「使っていいよ」が ON のとき。承認が要るなら知らせない
 //!   （起こすたびに判断待ちを開かない）。
+//! - 前の段の PR が merge 済みで、開いた PR がない Track には、その PR の番号を添え、続きがあるかを先に確かめて
+//!   もらう（終わった作業をもう一度始めないため）。続きがなければ、始めずに Done へ移してよいと書く。この知らせを
+//!   送る Track には、`track_leftover.rs` の知らせを重ねない（#1485）。利用者が手で Done から戻した Track
+//!   （`done:manual`）には添えない。
 //! - 前の知らせがまだ dot に届かずにたまっていれば、新しい知らせを積まない。
 //! - 同じ Track は、知らせてから [`REMIND_SECS`] 秒たつまで知らせ直さない。Todo から出た Track の印は
 //!   消すので、また Todo に入れば知らせる。知らせた印は `todo_notices.json` に残し、版の切り替えでは
@@ -54,6 +58,7 @@ use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::dot_writes::{adopted_work, starts_without_approval};
+use super::track_leftover::merged_only;
 use super::{
     Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, track_order,
     tracks,
@@ -342,13 +347,38 @@ fn adopted_issues(track: &Track, state: &StoredState) -> Vec<u32> {
         .collect()
 }
 
+/// 知らせに載せる Track。
+struct Listed<'a> {
+    track: &'a Track,
+    /// 採用している Issue の番号。
+    issues: Vec<u32>,
+    /// 前の段の、merge 済みの PR の番号。
+    merged: BTreeSet<u32>,
+}
+
+impl<'a> Listed<'a> {
+    fn new(track: &'a Track, state: &StoredState) -> Self {
+        let merged = if tracks::kept_open(track) {
+            BTreeSet::new()
+        } else {
+            merged_only(track, state)
+        };
+        Self {
+            track,
+            issues: adopted_issues(track, state),
+            merged,
+        }
+    }
+}
+
+fn numbers<'a>(list: impl IntoIterator<Item = &'a u32>) -> String {
+    let shown: Vec<String> = list.into_iter().map(|n| format!("#{n}")).collect();
+    shown.join("・")
+}
+
 /// 送る知らせの本文。Track ごとに、採用している Issue の番号を添える（ほかの Issue で始めると、また
 /// 承認待ちになるため）。
-fn notice_text(
-    tracks: &[(&Track, Vec<u32>)],
-    more: usize,
-    released: Option<(usize, u32)>,
-) -> String {
+fn notice_text(tracks: &[Listed<'_>], more: usize, released: Option<(usize, u32)>) -> String {
     let mut head = TODO_NOTICE.to_owned();
     if let Some((open, limit)) = released {
         head.push_str(&released_text(open, limit));
@@ -357,14 +387,21 @@ fn notice_text(
         "{head}作業の始まっていない Todo の Track が {} 件あります。",
         tracks.len() + more
     )];
-    for (track, numbers) in tracks {
-        let issues: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
-        let issues = if issues.is_empty() {
+    for listed in tracks {
+        let mut notes = Vec::new();
+        if !listed.issues.is_empty() {
+            notes.push(numbers(&listed.issues));
+        }
+        if !listed.merged.is_empty() {
+            notes.push(format!("PR {} は merge 済み", numbers(&listed.merged)));
+        }
+        let notes = if notes.is_empty() {
             String::new()
         } else {
-            format!("（{}）", issues.join("・"))
+            format!("（{}）", notes.join("、"))
         };
-        lines.push(format!("- 「{}」{issues} Track {}", track.title, track.id));
+        let track = listed.track;
+        lines.push(format!("- 「{}」{notes} Track {}", track.title, track.id));
     }
     if more > 0 {
         lines.push(format!("- ほか {more} 件は、次の知らせで送ります。"));
@@ -372,6 +409,15 @@ fn notice_text(
     lines.push(
         "指示の「Todo の Track を始める」のとおり、区画を決めて順に始めてください。".to_owned(),
     );
+    if tracks.iter().any(|listed| !listed.merged.is_empty()) {
+        lines.push(
+            "「merge 済み」と書いた Track は、始める前に deck_work で Issue と PR を読み、続きがあるかを確かめて\
+             ください。続きがなければ始めずに、move_track で Done に移します（この印のある Track だけは、\
+             この知らせで決めて動かしてかまいません。Issue を閉じるかは利用者が決めます）。決められなければ \
+             ask_user で利用者に聞いてください。"
+                .to_owned(),
+        );
+    }
     lines.join("\n")
 }
 
@@ -540,10 +586,8 @@ impl Service {
                 }
                 notices.file.sent.insert(dot.clone(), now);
                 changed = true;
-                let listed: Vec<(&Track, Vec<u32>)> = now_tracks
-                    .iter()
-                    .map(|t| (*t, adopted_issues(t, &state)))
-                    .collect();
+                let listed: Vec<Listed<'_>> =
+                    now_tracks.iter().map(|t| Listed::new(t, &state)).collect();
                 // 止めたことを知らせていれば、戻したことを頭に書いて、記録を消す。
                 let released = notices
                     .file
@@ -565,6 +609,17 @@ impl Service {
             self.queue_dot_result(runtime.as_mut(), &dot, repos, text);
         }
         Ok(())
+    }
+
+    /// Todo の知らせが受け持つ Track：作業の始まっていない Todo の Track のうち、dot が承認なしに始められる企画の
+    /// もの。まだ送っていないもの（間隔や順番を待つもの）も含む。
+    pub(super) fn startable_todo(&self, state: &StoredState) -> Vec<TrackId> {
+        let go_ahead = self.devices.go_ahead();
+        self.waiting_todo(state)
+            .into_iter()
+            .filter(|(project, _)| go_ahead || starts_without_approval(state, project))
+            .flat_map(|(_, list)| list.into_iter().map(|t| t.id.clone()))
+            .collect()
     }
 
     /// 企画ごとの、作業の始まっていない Todo の Track（知らせる順）。
@@ -732,6 +787,43 @@ mod tests {
         assert_eq!(ids, ["p0", "p2", "p4", "unlabelled-old", "unlabelled-new"]);
     }
 
+    /// 前の段の PR が merge 済みの Track は、続きがあるかを先に確かめてもらう（#1485）。
+    #[test]
+    fn the_notice_marks_a_track_whose_earlier_pr_was_merged() {
+        let text_of = |state: Option<deck_api::PrState>, tag: Option<&str>| {
+            let mut a = track("a", Column::Todo, None, 12);
+            a.tags = tag.map(|t| deck_api::Tag(t.into())).into_iter().collect();
+            let mut work = work(12, "採用");
+            work.pr = state.map(|state| deck_api::PrRef {
+                number: 7,
+                url: String::new(),
+                state,
+                head_sha: None,
+                ci: None,
+                origin: None,
+            });
+            let state = StoredState {
+                tracks: vec![a.clone()],
+                works: vec![work],
+                ..StoredState::default()
+            };
+            notice_text(&[Listed::new(&a, &state)], 0, None)
+        };
+        let merged = text_of(Some(deck_api::PrState::Merged), None);
+        assert!(merged.contains("（#12、PR #7 は merge 済み）"), "{merged}");
+        assert!(merged.contains("move_track"), "{merged}");
+        // 利用者が Done から戻したものは続けると決まっているので、Done を勧めない。
+        let kept = text_of(Some(deck_api::PrState::Merged), Some("done:manual"));
+        for plain in [
+            text_of(None, None),
+            text_of(Some(deck_api::PrState::Open), None),
+            kept,
+        ] {
+            assert!(!plain.contains("merge 済み"), "{plain}");
+            assert!(!plain.contains("move_track"), "{plain}");
+        }
+    }
+
     #[test]
     fn the_notice_names_each_track_and_the_rest() {
         let mut a = track("a", Column::Todo, None, 12);
@@ -750,14 +842,14 @@ mod tests {
         };
         let issues = adopted_issues(&a, &state);
         assert_eq!(issues, [12]);
-        let text = notice_text(&[(&a, issues.clone())], 2, None);
+        let text = notice_text(&[Listed::new(&a, &state)], 2, None);
         assert!(text.starts_with(TODO_NOTICE), "{text}");
         assert!(text.contains("3 件"), "{text}");
         assert!(text.contains("「a」（#12） Track a"), "{text}");
         assert!(text.contains("ほか 2 件"), "{text}");
         assert!(!text.contains("戻します"), "{text}");
         // 止めていたのを戻したあとの最初の知らせは、頭にそう書く。
-        let text = notice_text(&[(&a, issues)], 0, Some((4, 10)));
+        let text = notice_text(&[Listed::new(&a, &state)], 0, Some((4, 10)));
         assert!(
             text.starts_with(&format!(
                 "{TODO_NOTICE}開いている判断待ちが 4 件で上限の 10 件を下回ったので"
