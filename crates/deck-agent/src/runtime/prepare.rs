@@ -23,27 +23,39 @@ pub(super) struct Preparation {
 }
 
 /// 準備ができたら最初の発言を渡して [`ExecutorSignal::Ready`] を出す。断られるか期限を過ぎたら、理由を
-/// [`ExecutorSignal::Refused`] で出して回収を頼む。Deck が閉じたときは、どちらも出さない。
+/// [`ExecutorSignal::Refused`] で出して回収を頼む。どちらか1つだけで、Deck が閉じたときは出さない。
 pub(super) fn watch<W: CliWriter + 'static>(
     sup: &Supervised<W>,
     session: SessionId,
     todo: Preparation,
 ) {
     if let Err(reason) = prepare(sup, &session, todo) {
-        eprintln!("deck-agent: {session} の Codex を断った: {reason}");
-        if let Some(generation) = *lock(&sup.generation) {
-            sup.events.signal(ExecutorSignal::Refused {
-                session,
-                generation,
-                reason,
-            });
-        }
-        sup.input.close();
-        reclaim::begin(sup, false);
+        refuse(sup, session, reason);
     }
     if let Some(reclaim) = &sup.reclaim {
         reclaim.prepared();
     }
+}
+
+/// 失敗として終わらせる。知らせるのと終わらせるのを1つのロックの中で行うので、後から閉じても `Failed` のまま。
+fn refuse<W: CliWriter + 'static>(sup: &Supervised<W>, session: SessionId, reason: String) {
+    let generation = *lock(&sup.generation);
+    let mut machine = lock(&sup.machine);
+    if machine.readiness() == Readiness::Closing {
+        return;
+    }
+    eprintln!("deck-agent: {session} の Codex を断った: {reason}");
+    if let Some(generation) = generation {
+        sup.events.signal(ExecutorSignal::Refused {
+            session,
+            generation,
+            reason,
+        });
+    }
+    let out = machine.exit(None, now());
+    sup.emit(out);
+    sup.input.close();
+    reclaim::begin(sup, false);
 }
 
 fn prepare<W: CliWriter + 'static>(
@@ -78,12 +90,16 @@ fn prepare<W: CliWriter + 'static>(
         if stage == ReadinessStage::Inputs {
             if let Some(recheck) = recheck.take() {
                 let (done, result) = mpsc::channel();
-                thread::spawn(move || done.send(recheck()));
+                let check = move || done.send(recheck());
+                let started = thread::Builder::new().spawn(check);
+                started.map_err(|e| format!("起動の入力を確かめられない: {e}"))?;
                 checked = Some(result);
             }
             match checked.as_ref().map(Receiver::try_recv) {
                 Some(Ok(Ok(()))) => {
-                    admit(sup, session, todo.prompt.as_deref())?;
+                    if admit(sup, session, todo.prompt.as_deref())? {
+                        return Ok(());
+                    }
                     // 始められなかったなら、終わる途中になっている。次の回に見る。
                     checked = None;
                 }
@@ -103,29 +119,31 @@ fn prepare<W: CliWriter + 'static>(
 }
 
 /// 送受信を始める。最初の発言と合図は、始めたのと同じロックの中で出す（ほかの発言に追い越されない）。もう回収を
-/// 始めていれば、何もしない。
+/// 始めていれば、何もしない。始めたかを返す。
 fn admit<W: CliWriter + 'static>(
     sup: &Supervised<W>,
     session: &SessionId,
     prompt: Option<&str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let turn = match prompt {
         Some(text) => Some((TurnId(new_uuid().map_err(|e| e.to_string())?), text)),
         None => None,
     };
     let generation = *lock(&sup.generation);
     let mut machine = lock(&sup.machine);
-    if sup.can_write()
-        && let Some((thread_id, out)) = machine.admit(turn, now())
-    {
-        sup.emit(out);
-        if let Some(generation) = generation {
-            sup.events.signal(ExecutorSignal::Ready {
-                session: session.clone(),
-                generation,
-                thread_id,
-            });
-        }
+    if !sup.can_write() {
+        return Ok(false);
     }
-    Ok(())
+    let Some((thread_id, out)) = machine.admit(turn, now()) else {
+        return Ok(false);
+    };
+    sup.emit(out);
+    if let Some(generation) = generation {
+        sup.events.signal(ExecutorSignal::Ready {
+            session: session.clone(),
+            generation,
+            thread_id,
+        });
+    }
+    Ok(true)
 }

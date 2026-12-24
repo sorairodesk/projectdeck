@@ -951,6 +951,28 @@ impl<R: AgentRuntime> AgentRuntime for Counting<R> {
     }
 }
 
+/// Pool がほかの操作の中で取り込んだ合図も、それより前の出来事を渡すまで見せない。
+#[test]
+fn pool_shows_a_signal_only_after_the_events_before_it() {
+    let opts = Opts::default();
+    let launcher = launcher(&opts);
+    let runtime = runtime_for(&launcher, &Arc::default(), &Arc::default(), &opts);
+    let mut pool = ProcessPool::new(runtime, PoolLimits::default(), HostId("host".into()));
+    let id = pool.start(spec(Some("go"))).unwrap().id;
+    launcher.worlds.lock().unwrap()[0].settle("turn/start");
+    std::thread::sleep(Duration::from_millis(50));
+    // 発言を渡すと、中の出来事も取り込む。
+    pool.send(&id, "next").unwrap();
+    assert_eq!(pool.drain_signals(), []);
+    let events = pool.drain_events();
+    let said = |event: &&DeckEvent| matches!(event, DeckEvent::MessageAppended(_));
+    assert_eq!(events.iter().filter(said).count(), 2);
+    let signals = pool.drain_signals();
+    assert!(
+        matches!(&signals[..], [deck_agent::ExecutorSignal::Ready { session, .. }] if *session == id)
+    );
+}
+
 #[test]
 fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
     let opts = Opts::default();
@@ -967,9 +989,7 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
         idle_stop_secs: None,
     };
     let mut pool = ProcessPool::new(counting, limits, HostId("host".into()));
-    // Pool は、最初の発言を起動のすぐ後に自分で渡す。準備を待ってから渡すのは、まだできない。
-    let (started, mut events) = start_ready(&mut pool, spec(None)).unwrap();
-    pool.send(&started.id, "go").unwrap();
+    let (started, mut events) = start_ready(&mut pool, spec(Some("go"))).unwrap();
     let world = launcher.worlds.lock().unwrap()[0].clone();
     world.settle("turn/start");
     world.push_json(

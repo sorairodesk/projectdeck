@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use codex_support::*;
 use deck_agent::{
-    AgentError, AgentRuntime, BotStopRequest, CodexFaults, ExecutorSignal, LaunchGeneration,
-    StopOp, StopPort,
+    AgentError, AgentRuntime, BotStopRequest, CliRuntime, CodexFaults, ExecutorSignal,
+    LaunchGeneration, StopOp, StopPort, StopResult,
 };
 use deck_api::{DeckEvent, SessionId, SessionState};
 use serde_json::json;
@@ -34,9 +34,14 @@ struct Bench {
 impl Bench {
     /// 起こして、準備を待たずに返す。
     fn start(opts: &Opts) -> Self {
+        Self::with(opts, |runtime| runtime)
+    }
+
+    fn with(opts: &Opts, set: fn(CliRuntime<Launcher>) -> CliRuntime<Launcher>) -> Self {
         let (launcher, port) = (launcher(opts), StopPort::new(1));
         let runtime = runtime_for(&launcher, &Arc::default(), &Arc::default(), opts)
             .with_stop_port(port.clone());
+        let runtime = set(runtime);
         let mut b = Self {
             h: Harness {
                 runtime,
@@ -150,7 +155,7 @@ impl Bench {
         assert!(!self.h.runtime.live_sessions().contains(&id), "{reason}");
     }
 
-    fn stop(&self) -> BotStopRequest {
+    fn stop(&self, op: StopOp) -> BotStopRequest {
         let (registered, _, scope_digest) = self.port.registered().pop().unwrap();
         BotStopRequest {
             request_id: "r".into(),
@@ -159,7 +164,7 @@ impl Bench {
             execution_generation: registered.execution_generation,
             service_boot: registered.service_boot,
             scope_digest,
-            op: StopOp::Terminate,
+            op,
         }
     }
 }
@@ -211,7 +216,9 @@ fn a_session_that_is_not_ready_is_working_and_takes_nothing() {
 fn a_silent_start_does_not_hold_up_the_others() {
     let mut opts = silent();
     opts.script.leaves = true;
-    let mut b = Bench::start(&opts);
+    // 1つ目の期限が、2つ目の準備より先に来ないようにする。
+    let limit = |runtime: CliRuntime<Launcher>| runtime.with_init_timeouts(1500 * MS, 1500 * MS);
+    let mut b = Bench::with(&opts, limit);
     let world = b.h.world();
     b.wait("initialize", |_| world.count_method("initialize") == 1);
     let (id, generation) = (b.h.session.clone(), b.h.generation);
@@ -320,6 +327,8 @@ static NO_WAY_BACK: AtomicBool = AtomicBool::new(false);
 static SLOW: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+static STRAY: AtomicBool = AtomicBool::new(false);
 
 fn held_by(gate: &AtomicBool) {
     while gate.load(SeqCst) {
@@ -401,7 +410,7 @@ fn stopping_before_it_is_ready_sends_no_prompt() {
                 b.h.runtime.close(&b.h.session.clone()).unwrap();
             } else {
                 let until = Instant::now() + 5000 * MS;
-                b.port.request(b.stop(), until).unwrap();
+                b.port.request(b.stop(StopOp::Terminate), until).unwrap();
             }
             let end = |b: &Bench| b.count(SessionState::Done) + b.count(SessionState::Failed);
             b.wait("終わり", |b| end(b) > 0);
@@ -430,4 +439,111 @@ fn a_refused_session_is_kept_until_it_is_closed() {
     let mut again = spec(None);
     again.session_id = Some(session);
     b.h.runtime.start(again).unwrap();
+}
+
+/// 準備ができた直後に契約違反が来ても、「断った」とは言わない。最初の発言は、もう渡してある。
+#[test]
+fn a_violation_right_after_it_is_ready_is_not_a_refusal() {
+    for _ in 0..5 {
+        let mut opts = Opts::default();
+        opts.script.silent_start = true;
+        let mut b = Bench::start(&opts);
+        let world = b.h.world();
+        while world.count_method("turn/start") == 0 {
+            std::thread::yield_now();
+        }
+        world.push("{");
+        b.wait("失敗", |b| b.count(SessionState::Failed) == 1);
+        assert_eq!(b.signals(), [&Seen::Ready("th1".into())]);
+        assert_eq!(b.prompts(), 1);
+    }
+}
+
+/// 準備の途中の「止める」は、まだ渡していない最初の発言を取り消す。会話は残り、次の発言を受ける。
+#[test]
+fn an_interrupt_before_it_is_ready_cancels_the_first_prompt() {
+    for from_the_port in [false, true] {
+        let mut b = Bench::start(&held(&CANCELLED, || held_by(&CANCELLED)));
+        b.wait("検査", |_| CANCELLED.load(SeqCst));
+        if from_the_port {
+            let until = Instant::now() + 5000 * MS;
+            let done = b.port.request(b.stop(StopOp::Interrupt), until).unwrap();
+            assert_eq!(done.result, StopResult::InterruptAcknowledged);
+        } else {
+            b.h.runtime.interrupt(&b.h.session).unwrap();
+        }
+        CANCELLED.store(false, SeqCst);
+        b.wait("準備", |b| !b.signals().is_empty());
+        std::thread::sleep(50 * MS);
+        b.look();
+        assert_eq!(b.signals(), [&Seen::Ready("th1".into())]);
+        assert_eq!(b.prompts(), 0);
+        assert_eq!(b.count(SessionState::Idle), 1);
+        b.h.runtime.send(&b.h.session, "次").unwrap();
+        b.h.world().settle("turn/start");
+        assert_eq!(b.prompts(), 1);
+    }
+}
+
+/// 標準入力を閉じても終わらない相手は、断った後に止める。その間は「終わる途中」。
+#[test]
+fn a_refused_child_that_stays_is_killed() {
+    let mut b = Bench::start(&silent());
+    let world = b.h.world();
+    world.stuck.store(true, SeqCst);
+    b.wait("断る", |b| !b.signals().is_empty());
+    b.wait("止める", |_| world.kills.load(SeqCst) > 0);
+    assert_eq!(b.h.last_state(), Some(SessionState::Interrupted));
+    let me = std::slice::from_ref(&b.h.session);
+    assert_eq!(b.h.runtime.unreaped(), me);
+    world.stuck.store(false, SeqCst);
+    b.assert_refused("期限切れ");
+}
+
+/// 期限と `close` が重なっても、「断って失敗」か「何も言わずに終わり」のどちらか。
+#[test]
+fn a_limit_and_a_close_at_once_tell_one_story() {
+    let limit = |runtime: CliRuntime<Launcher>| runtime.with_init_timeouts(30 * MS, 30 * MS);
+    for at in 0..150 {
+        let mut b = Bench::with(&silent(), limit);
+        std::thread::sleep(28 * MS + MS / 20 * at);
+        let _ = b.h.runtime.close(&b.h.session.clone());
+        let end = |b: &Bench| b.count(SessionState::Done) + b.count(SessionState::Failed);
+        b.wait("終わり", |b| end(b) > 0);
+        let told = (b.signals().len(), b.count(SessionState::Failed));
+        assert!(told == (0, 0) || told == (1, 1), "{at} {:?}", b.seen);
+        assert_eq!(end(&b), 1);
+    }
+}
+
+/// 準備の途中に、終わったターンの知らせが届いても、手が空いたとは言わない。閉じれば「終わる途中」になる。
+#[test]
+fn a_stray_turn_end_does_not_make_it_idle() {
+    let opts = held(&STRAY, || held_by(&STRAY));
+    let mut b = Bench::with(&opts, |runtime| {
+        let slow = runtime.with_close_grace(Duration::from_secs(5));
+        let slow = slow.with_init_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+        slow.with_close_all_limit(50 * MS)
+    });
+    let world = b.h.world();
+    b.wait("検査", |_| STRAY.load(SeqCst));
+    // 読み返しの残りの応答を読み終えて、検査の段になるまで待つ。
+    std::thread::sleep(50 * MS);
+    let turn = json!({ "id": "tu0", "status": "completed" });
+    world.push_json(json!({ "method": "turn/completed",
+        "params": { "threadId": "th1", "turn": turn } }));
+    world.read_all();
+    b.look();
+    assert_eq!(b.h.last_state(), Some(SessionState::Working));
+    assert_eq!(b.count(SessionState::Idle), 0);
+    world.stuck.store(true, SeqCst);
+    let closed = b.h.runtime.close_all(std::slice::from_ref(&b.h.session));
+    assert_eq!(closed, [Err(AgentError::NotReaped)]);
+    b.look();
+    assert_eq!(b.h.last_state(), Some(SessionState::Interrupted));
+    world.stuck.store(false, SeqCst);
+    world.crash();
+    STRAY.store(false, SeqCst);
+    b.wait("終わり", |b| b.count(SessionState::Done) == 1);
+    assert!(b.signals().is_empty());
 }

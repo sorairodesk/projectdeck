@@ -380,14 +380,15 @@ impl std::error::Error for AgentError {}
 /// 起動を待たない実行役（Codex）が、起動のあとに知らせること。どれも、1つの世代のもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutorSignal {
-    /// 準備ができた。最初の発言は、もう渡してある。
+    /// 準備ができた。最初の発言は、もう渡してある（準備の途中の中断で取り消したものを除く）。
     Ready {
         session: SessionId,
         generation: LaunchGeneration,
         /// 提供元の会話の ID。再開に使う。
         thread_id: String,
     },
-    /// 準備ができなかった。最初の発言は渡していない。このあと、消えたと確かめてから `Failed` になる。
+    /// 準備ができなかった。最初の発言は渡していない。このあと、消えたと確かめてから `Failed` になる。Deck が
+    /// 閉じ始めたあとの失敗は、知らせないことがある。
     Refused {
         session: SessionId,
         generation: LaunchGeneration,

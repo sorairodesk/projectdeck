@@ -203,6 +203,9 @@ pub struct ProcessPool<R> {
     sessions: HashMap<SessionId, Tracked>,
     /// 次の [`AgentRuntime::drain_events`] で渡す出来事。
     events: Vec<DeckEvent>,
+    /// [`Self::events`] と一緒に取り込んだ合図と、そのうち、出来事を渡し終えたもの。
+    signals: Vec<crate::ExecutorSignal>,
+    told: Vec<crate::ExecutorSignal>,
     next_order: u64,
     /// bot の発言を渡してよいかを聞く先（#773）。
     permit: Arc<dyn StartPermit>,
@@ -217,6 +220,8 @@ impl<R: AgentRuntime> ProcessPool<R> {
             clock: Box::new(now),
             sessions: HashMap::new(),
             events: Vec::new(),
+            signals: Vec::new(),
+            told: Vec::new(),
             next_order: 0,
             permit: Arc::new(AlwaysPermit),
         }
@@ -233,6 +238,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         for event in self.inner.drain_events() {
             self.observe(event);
         }
+        self.signals.extend(self.inner.drain_signals());
         self.release_gone();
         // 裏の作業が動いている間は、無操作の時間を進めない。終わった知らせで続きのターンが始まる前に、
         // 止めないようにするため。
@@ -1494,6 +1500,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.stop_idle();
         self.run_held();
         self.run_queued();
+        self.told.append(&mut self.signals);
         std::mem::take(&mut self.events)
     }
 
@@ -1506,7 +1513,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     }
 
     fn drain_signals(&mut self) -> Vec<crate::ExecutorSignal> {
-        self.inner.drain_signals()
+        std::mem::take(&mut self.told)
     }
 
     /// 動いているセッションと、順番を待っているセッション。

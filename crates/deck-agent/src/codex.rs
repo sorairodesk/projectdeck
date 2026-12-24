@@ -571,6 +571,8 @@ struct CodexSession {
     emitted: Option<AgentSession>,
     exited: Option<Option<i32>>,
     closing: bool,
+    /// 準備の途中で中断された。最初の発言は始めない。
+    unwanted: bool,
     /// 終わり方。閉じ始めたときに決めて、変えない。
     failed: bool,
     fatal: bool,
@@ -664,6 +666,7 @@ impl CodexSession {
             emitted: None,
             exited: None,
             closing: false,
+            unwanted: false,
             failed: false,
             fatal: false,
             faults,
@@ -1986,7 +1989,8 @@ impl ExecutorSession for CodexSession {
     }
 
     fn set_closing(&mut self) {
-        self.closing = true;
+        // 終わった後では、終わり方は変わらない。
+        self.closing |= self.exited.is_none();
     }
 
     fn note_cli_version(&mut self, version: String) {
@@ -2064,6 +2068,8 @@ impl ExecutorSession for CodexSession {
         if let Some(code) = self.exited {
             return Err(AgentError::Exited { code });
         }
+        // まだ渡していない最初の発言は、取り消す。
+        self.unwanted |= self.stage != Stage::Ready;
         let mut out = SessionOutput::default();
         self.request_interrupt(true, &mut out);
         // 今のターンが、応答待ちの発言のものとは限らない間は、その発言も止める。
@@ -2213,7 +2219,7 @@ impl ExecutorSession for CodexSession {
         }
         let thread = self.thread_id.clone()?;
         self.stage = Stage::Ready;
-        let out = match prompt {
+        let out = match prompt.filter(|_| !self.unwanted) {
             Some((turn, text)) => self.send(text, &[], turn, now).ok()?.1,
             None => {
                 let mut out = SessionOutput::default();
