@@ -25,6 +25,8 @@
 //! - つないだ Issue が1つ以上開いている。
 //! - 動いているセッションがない（ターンの途中、起こす順番待ち、権限や入力の待ち、裏の作業、Deck の外で使って
 //!   いるもの）。Deck がこれから始めるもの（自動の開始の前、ホストの空き待ち）と、クラウドで作業するものも除く。
+//! - 作業の失敗が続いて止めていない（`track_attempts.rs`）。再開するかを利用者に聞いているので、Done に動かすと、
+//!   答えの前に問いが閉じる（#1704）。再開したあと、また最初から数える。
 //! - 手で Done から出した印（`done:manual`）がない。利用者が続けると決めたものなので、bot に Done を勧めない。
 //!
 //! # 1回だけ知らせる
@@ -195,7 +197,7 @@ impl TrackLeftovers {
 /// 保存の外の条件。
 struct Outside<'a> {
     /// ほかが受け持つ Track：ホストの空きを待って Deck がこれから始める、クラウドで作業する、Todo の知らせが
-    /// 送る。
+    /// 送る、失敗が続いて止め、再開するかを利用者が決める。
     elsewhere: &'a HashSet<TrackId>,
     /// 裏の作業が動いているセッション。
     background: &'a HashSet<SessionId>,
@@ -441,7 +443,11 @@ impl Service {
             .tracks
             .iter()
             .map(|track| &track.id)
-            .filter(|id| self.cloud_thread(id).is_some() || lock(&self.start_queue).contains(id))
+            .filter(|id| {
+                self.cloud_thread(id).is_some()
+                    || self.track_stopped(id)
+                    || lock(&self.start_queue).contains(id)
+            })
             .cloned()
             .collect();
         elsewhere.extend(self.startable_todo(state));
