@@ -139,29 +139,32 @@ fn a_stop_during_a_stuck_answer_drops_the_next_allow() {
 /// 送るのと同時に終わらせる。中断の後ろに許可が出ることはない。
 #[test]
 fn an_allow_never_follows_the_interrupt_of_a_close() {
-    thread::scope(|scope| {
-        for round in 0..32_u64 {
-            scope.spawn(move || {
-                let (mut h, card) = cards(patient(), 1);
-                let world = h.world();
-                let sender = h.sender();
-                let answer = h.answer(&card[0].0, &card[0].1, ApprovalChoice::AllowOnce);
-                let answering = thread::spawn(move || {
-                    thread::sleep(Duration::from_micros(round * 20 % 300));
-                    sender.answer(answer)
+    // 一度に起こしすぎると、重い機械では準備が期限に間に合わない。
+    for first in (0..32_u64).step_by(8) {
+        thread::scope(|scope| {
+            for round in first..first + 8 {
+                scope.spawn(move || {
+                    let (mut h, card) = cards(patient(), 1);
+                    let world = h.world();
+                    let sender = h.sender();
+                    let answer = h.answer(&card[0].0, &card[0].1, ApprovalChoice::AllowOnce);
+                    let answering = thread::spawn(move || {
+                        thread::sleep(Duration::from_micros(round * 20 % 300));
+                        sender.answer(answer)
+                    });
+                    h.runtime.close(&h.session).unwrap();
+                    let _ = answering.join().unwrap();
+                    let frames = world.sent();
+                    let at = |found: &dyn Fn(&Value) -> bool| frames.iter().position(found);
+                    let interrupt = at(&|frame| frame["method"] == "turn/interrupt");
+                    let allow = at(&|frame| frame.pointer("/result/decision").is_some());
+                    if let (Some(interrupt), Some(allow)) = (interrupt, allow) {
+                        assert!(allow < interrupt, "{frames:?}");
+                    }
                 });
-                h.runtime.close(&h.session).unwrap();
-                let _ = answering.join().unwrap();
-                let frames = world.sent();
-                let at = |found: &dyn Fn(&Value) -> bool| frames.iter().position(found);
-                let interrupt = at(&|frame| frame["method"] == "turn/interrupt");
-                let allow = at(&|frame| frame.pointer("/result/decision").is_some());
-                if let (Some(interrupt), Some(allow)) = (interrupt, allow) {
-                    assert!(allow < interrupt, "{frames:?}");
-                }
-            });
-        }
-    });
+            }
+        });
+    }
 }
 
 #[test]
@@ -325,6 +328,8 @@ fn an_answered_request_is_closed_without_an_event() {
             }
         }
         h.assert_closed(&card[1].0);
+        let written = if case < 2 { 2 } else { 0 };
+        assert_eq!(h.world().decisions().len(), written);
         // 答えた後に届く「解決した」の知らせでも、出さない。
         let world = h.world();
         for rpc in 0..2 {
