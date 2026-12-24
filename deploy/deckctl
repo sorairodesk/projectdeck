@@ -1335,7 +1335,9 @@ drain_until_quiet() { # <上限の分> [pause]
     fi
     until=$((SECONDS + minutes * minute))
     checked=$SECONDS
-    while ((SECONDS < until)); do
+    # 上限を過ぎたと決める前に、必ず1度は様子を見る。始めに比べると、ここまでで上限の時刻に届いたとき、何も見ずに
+    # 「残っている」と決めてしまう。
+    while :; do
         sleep "$poll"
         if [ "$(active_id)" != "$from" ]; then
             drain_release
@@ -1360,8 +1362,8 @@ drain_until_quiet() { # <上限の分> [pause]
             say "作業中のターンが終わったか、一時停止した（$DRAIN_WAITED 秒待った）"
             return 0
         fi
+        if ((SECONDS >= until)); then return 2; fi
     done
-    return 2
 }
 
 # drain_until_quiet で入ったドレインを解く（切り替えをやめたとき）。ためた発言は今の版が渡し始める。
