@@ -113,7 +113,7 @@ impl Fixture {
         });
         let accounts = GhAccounts::new([("Own".to_string(), PathBuf::from("/secret/gh-own"))]);
         let root = dir.path().join("worktrees");
-        let clones = Clones::with_host(root, accounts, Box::new(Arc::clone(&host)));
+        let clones = Clones::with_host(root, dir.path(), accounts, Box::new(Arc::clone(&host)));
         Self { dir, host, clones }
     }
 
@@ -236,7 +236,7 @@ fn makes_a_clone_that_keeps_using_gh_for_its_login() {
 #[test]
 fn runs_commands_and_measures_the_disk_of_this_pc() {
     let dir = tempfile::tempdir().unwrap();
-    let clones = Clones::new(dir.path().into(), GhAccounts::default());
+    let clones = Clones::new(dir.path().into(), dir.path(), GhAccounts::default());
     let version = clones.run(&repo("o/r"), "git", &["--version"], SHORT_LIMIT, true);
     assert!(version.unwrap().starts_with("git version"));
     assert!(clones.host.free_mib(dir.path()).unwrap() > 0);
@@ -300,7 +300,7 @@ fn does_nothing_until_begun_and_then_cleans_up_and_makes_what_is_missing() {
     f.origin("o/a");
     f.origin("o/b");
     let root = f.dir.path().join("worktrees/.clones");
-    let half = root.join(".tmp-old/clone/.git");
+    let half = root.join(format!("{}old/clone/.git", f.clones.temp_prefix));
     fs::create_dir_all(&half).unwrap();
     fs::create_dir_all(root.join("o/b")).unwrap();
     let both = [target("o/a", None), target("o/b", None)];
@@ -315,6 +315,31 @@ fn does_nothing_until_begun_and_then_cleans_up_and_makes_what_is_missing() {
     assert_eq!(f.settled(&repo("o/a")), CloneState::Ready);
     assert!(f.temps().is_empty());
     assert_eq!(f.host.count(" clone --quiet"), 1, "ある方は作らない");
+}
+
+/// `worktree_root` が同じ別の Deck（本番と試しの Deck など）の作りかけは、起動しても、作っても、消さない。
+#[test]
+fn another_deck_s_half_made_clone_is_left_alone() {
+    let f = Fixture::new();
+    f.origin("o/a");
+    let data = tempfile::tempdir().unwrap();
+    let root = f.dir.path().join("worktrees");
+    let there = |data: &Path| {
+        Clones::new(root.clone(), data, GhAccounts::default())
+            .temp_prefix
+            .clone()
+    };
+    let other = there(data.path());
+    assert_ne!(other, f.clones.temp_prefix);
+    // 起動し直しても、書き方の違う同じ場所でも、印は同じ。
+    assert_eq!(there(&data.path().join(".")), other);
+
+    let half = root.join(format!(".clones/{other}new/clone/.git"));
+    fs::create_dir_all(&half).unwrap();
+    f.clones.begin(vec![target("o/a", None)]);
+    assert_eq!(f.settled(&repo("o/a")), CloneState::Ready);
+    assert!(half.exists());
+    assert_eq!(f.temps(), [format!("{other}new")]);
 }
 
 #[test]

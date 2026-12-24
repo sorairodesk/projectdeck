@@ -2,8 +2,10 @@
 //!
 //! - 置き場所は `<worktree_root>/.clones/<owner（小文字）>/<リポジトリ名>` に決め打ち。パスは画面から受け取らない。
 //!   GitHub の owner は `.` で始まらないので、作業フォルダ（`<worktree_root>/<owner>/…`）とぶつからない。
-//! - `.clones/.tmp-<乱数>` の中で作り、できあがってから名前を変える。**その名前のフォルダがあることが、用意できた
+//! - `.clones/.tmp-<持ち主>-<乱数>` の中で作り、できあがってから名前を変える。**その名前のフォルダがあることが、用意できた
 //!   印**で、ほかには残さない。失敗と途中は覚えるだけなので、起動し直すと [`Clones::begin`] が1回ずつやり直す。
+//! - 作りかけの名前に、作った Deck の印（データのフォルダの場所から決める）を入れ、片付けるのは自分の分だけにする。
+//!   `worktree_root` が同じ Deck がもう1つあっても（本番と試しの Deck など）、相手の作りかけを消さない。
 //! - 1度に1つずつ作る。[`Clones::begin`] を呼ぶまでは、何も作らず、消さず、新しくもしない（`--standby` の間は
 //!   呼ばない。前の版がまだ作っているかもしれないため）。
 //! - どの企画の分を作るかは [`targets`] が決める。外した企画と、設定のファイルに負けた企画は入らない。
@@ -23,6 +25,7 @@ use deck_sources::{
     CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, ProjectConfig, SourceError,
     SystemRunner,
 };
+use sha2::{Digest as _, Sha256};
 
 use crate::config::valid_branch;
 use crate::devices::placement::MIN_FREE_DISK_MIB;
@@ -31,7 +34,7 @@ use crate::redact::redacted;
 
 /// clone の置き場所（`worktree_root` の中）。
 const CLONES_DIR: &str = ".clones";
-/// 作りかけの置き場所の頭。
+/// 作りかけの置き場所の頭。あとに、作った Deck の印（[`owner_mark`]）と乱数が続く。
 const TEMP_PREFIX: &str = ".tmp-";
 
 /// clone を待つ時間。
@@ -128,6 +131,13 @@ fn key(repo: &RepoRef) -> String {
     format!("{}/{}", repo.owner, repo.name).to_ascii_lowercase()
 }
 
+/// データのフォルダの場所から決める、Deck の印。起動し直しても変わらず、別の場所に写した Deck とは違う。
+fn owner_mark(data_dir: &Path) -> String {
+    let place = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let digest = Sha256::digest(place.as_os_str().as_encoded_bytes());
+    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// 外とのやり取り。試験は差し替える。
 trait Host: Send + Sync {
     /// `stop` なら、サービスを止めるときに途中でも打ち切る。
@@ -190,6 +200,8 @@ struct State {
 /// Deck が作る clone の全部。
 pub(crate) struct Clones {
     worktree_root: PathBuf,
+    /// この Deck の作りかけの頭（[`TEMP_PREFIX`] と印）。
+    temp_prefix: String,
     accounts: GhAccounts,
     host: Box<dyn Host>,
     state: Mutex<State>,
@@ -198,12 +210,20 @@ pub(crate) struct Clones {
 }
 
 impl Clones {
-    pub(crate) fn new(worktree_root: PathBuf, accounts: GhAccounts) -> Arc<Self> {
-        Self::with_host(worktree_root, accounts, Box::new(ThisPc))
+    /// `data_dir` は、この Deck のデータのフォルダ。1つを同時に使う Deck は1つなので（`service_lock.rs`）、
+    /// 作りかけの持ち主を見分けるのに使う。
+    pub(crate) fn new(worktree_root: PathBuf, data_dir: &Path, accounts: GhAccounts) -> Arc<Self> {
+        Self::with_host(worktree_root, data_dir, accounts, Box::new(ThisPc))
     }
 
-    fn with_host(worktree_root: PathBuf, accounts: GhAccounts, host: Box<dyn Host>) -> Arc<Self> {
+    fn with_host(
+        worktree_root: PathBuf,
+        data_dir: &Path,
+        accounts: GhAccounts,
+        host: Box<dyn Host>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            temp_prefix: format!("{TEMP_PREFIX}{}-", owner_mark(data_dir)),
             worktree_root,
             accounts,
             host,
@@ -402,11 +422,14 @@ impl Clones {
         }
     }
 
-    /// 前に落ちたときの作りかけを消す。
+    /// この Deck が前に落ちたときの作りかけを消す。
     fn sweep(&self) {
         for entry in fs::read_dir(self.root()).into_iter().flatten().flatten() {
             let name = entry.file_name();
-            if name.to_str().is_some_and(|n| n.starts_with(TEMP_PREFIX)) {
+            if name
+                .to_str()
+                .is_some_and(|n| n.starts_with(&self.temp_prefix))
+            {
                 remove_temp(&entry.path());
             }
         }
@@ -421,7 +444,7 @@ impl Clones {
         fs::create_dir_all(&root).map_err(|error| format!("{}: {error}", root.display()))?;
         self.check_space(&target.repo)?;
         let temp = tempfile::Builder::new()
-            .prefix(TEMP_PREFIX)
+            .prefix(&self.temp_prefix)
             .tempdir_in(&root)
             .map_err(|error| format!("{}: {error}", root.display()))?;
         let made = self.fill(target, temp.path(), &place);
