@@ -4,20 +4,21 @@
 //! PR は黙って止まる。定期の処理のたびに、待っていても進まないかもしれない PR をここに書き出す。続いた長さは
 //! 止まりの見張り（`service/stall_watch.rs`）が数え、1時間続いたら利用者に知らせる。
 //!
-//! - 今の head をまだ読み終えていない：順番待ち、読んでいる途中、読めないので読み直している。
+//! - 今の head をまだ読み終えていないか、通したあとキューに入れられずにいる：順番待ち（差し戻しのあと題か本文を
+//!   直したものも）、読んでいる途中、読めないので読み直している、判断中。
 //! - `merge:held` が付いたまま、Deck が読まない PR に変わった（[`super::gate`]。Track を Done にした、など）。
 //! - レビューは通ったのに、キューから外れて `merge:held` だけが残っている。
 //!
 //! 差し戻しは作業セッションに知らせ、決まりの見送りはカードに出ているので、入れない。Draft はまだ merge する
 //! ものではないので、入れない。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deck_api::PrReviewState;
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
-use super::withdraw::{held, latest_review, not_ours};
+use super::withdraw::{held, last_entry, latest_review, not_ours};
 use super::*;
 
 /// 進まないかもしれない PR の1件。
@@ -28,6 +29,14 @@ pub(crate) struct Stuck {
     pub(crate) title: String,
     /// 進まない理由。
     pub(crate) why: String,
+}
+
+/// 今の一覧（[`Service::stuck_prs`]）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StuckPrs {
+    pub(crate) prs: Vec<Stuck>,
+    /// 起動してからか停止・保護を解いてから、まだ見ていないリポジトリ（`owner/name`、小文字）。
+    pub(crate) unseen: HashSet<String>,
 }
 
 /// リポジトリごとの、最後の定期の処理で見た一覧。起動してからと、停止を解いてから、まだ見ていなければ入れない。
@@ -51,13 +60,21 @@ fn why(
     }
     let review = latest_review(state, config, pr)
         .filter(|r| r.head_sha == pr.head_sha && r.state != PrReviewState::Closed);
-    match review.map(|r| (r.state, r.message.as_deref())) {
-        None => Some("レビューの順番を待っている".into()),
-        Some((PrReviewState::Reviewing, message)) => Some(message.unwrap_or("レビュー中").into()),
-        Some((PrReviewState::Enqueued, _)) if held(pr) => {
+    const WAITS: &str = "レビューの順番を待っている";
+    let Some(review) = review else {
+        return Some(WAITS.into());
+    };
+    let message = || review.message.clone().unwrap_or("レビュー中".into());
+    // 利用者がカードから外した件は `Removed` になる。自分で外したので知らせない。
+    let fell_out =
+        || last_entry(state, config, pr).is_some_and(|e| e.state == MergeQueueState::Failed);
+    match review.state {
+        PrReviewState::Reviewing | PrReviewState::Judging => Some(message()),
+        PrReviewState::Declined if super::reread::wanted(review, pr) => Some(WAITS.into()),
+        PrReviewState::Enqueued if held(pr) && fell_out() => {
             Some("レビューは通ったが、キューから外れて `merge:held` が残っている".into())
         }
-        Some(_) => None,
+        _ => None,
     }
 }
 
@@ -89,16 +106,22 @@ impl Service {
         lock(&queue.stuck).remove(&super::conflicts::repo_name(config));
     }
 
-    /// 進まないかもしれない PR。独立レビューを使うリポジトリのどれかをまだ見ていなければ `None`。
-    pub(in crate::service) fn stuck_prs(&self) -> Option<Vec<Stuck>> {
+    /// 独立レビューを使うリポジトリの、進まないかもしれない PR。
+    pub(in crate::service) fn stuck_prs(&self) -> StuckPrs {
+        let mut found = StuckPrs::default();
         let Some(queue) = self.merge_queue.get() else {
-            return Some(Vec::new());
+            return found;
         };
         let lists = lock(&queue.stuck);
-        let mut all = Vec::new();
         for config in queue.repos.iter().filter(|config| config.agent_review) {
-            all.extend_from_slice(lists.get(&super::conflicts::repo_name(config))?);
+            let name = super::conflicts::repo_name(config);
+            match lists.get(&name) {
+                Some(list) => found.prs.extend_from_slice(list),
+                None => {
+                    found.unseen.insert(name);
+                }
+            }
         }
-        Some(all)
+        found
     }
 }

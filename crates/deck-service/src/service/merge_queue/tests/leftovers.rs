@@ -744,6 +744,7 @@ fn a_stuck_review_is_still_counted_after_a_restart() {
         if paused {
             pause(&h);
             h.tick();
+            assert!(!h.service.stuck_prs().unseen.is_empty());
             resume(&h);
         } else {
             restart(&h);
@@ -775,6 +776,48 @@ fn a_stopped_pr_deck_no_longer_reads_is_told_to_the_user() {
         assert_eq!(watch(&h, 10), None, "{read:?}");
         assert!(live(&h).0 && !has(&h, "merge:held"), "{read:?}");
     }
+}
+
+/// ほかの、進まないまま止まる道。
+#[test]
+fn other_ways_a_pr_stays_stopped_are_told_to_the_user() {
+    // レビューは通ったが、キューのラベルを付けられない。
+    let h = opened_with_auto_merge(Read::Failed);
+    h.reviewer.fail(None);
+    h.github.repo.lock().unwrap().fail_label = Some("queue".into());
+    let told = watch(&h, 70).unwrap();
+    assert!(told.contains("次の回に入れ直す"), "{told}");
+    // 差し戻しのあと本文だけを直したが、順番が来ない。
+    let h = opened_with_auto_merge(Read::Declined);
+    h.tick();
+    h.review_slot_taken(true);
+    h.body(1, "直した");
+    let told = watch(&h, 70).unwrap();
+    assert!(told.contains("順番を待っている"), "{told}");
+    // キューに入れたすぐあとに、merge 先を変えて戻した。利用者がカードから外したときは知らせない。
+    for by_user in [false, true] {
+        let h = opened_with_auto_merge(Read::NotYet);
+        h.tick();
+        h.review_slot_taken(false);
+        h.tick();
+        assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+        match by_user {
+            true => remove(&h),
+            false => {
+                set_pr(&h, 1, |pr| pr.base = "main".into());
+                h.tick();
+                set_pr(&h, 1, |pr| pr.base = "develop".into());
+            }
+        }
+        let told = watch(&h, 70);
+        assert_eq!(told.is_none(), by_user, "{told:?}");
+    }
+    // 自動で入れない設定に変わったあとに、印だけが残った。
+    let h = harness_with(|c| c.agent_review = true);
+    h.open_pr(1);
+    h.label(1, &["merge:held"]);
+    let told = watch(&h, 70).unwrap();
+    assert!(told.contains("設定に変わった"), "{told}");
 }
 
 /// 差し戻し・見送り・Draft と、Deck が止めていない PR は、独立レビューの止まりに入れない。
