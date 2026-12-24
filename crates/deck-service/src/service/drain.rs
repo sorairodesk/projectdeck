@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 
 use deck_agent::AgentRuntime;
 use deck_api::*;
-use deck_store::QueueTarget;
+use deck_store::{QueueTarget, QueuedRecord};
 use serde_json::{Value, json};
 
+use super::bot_send::queued;
 use super::{Service, conflict, invalid, lock};
 
 /// ドレインの API。`POST`（本文 `{"secs": 秒}`）で入れ、`DELETE` で解き、`GET` で今の様子を返す。
@@ -65,13 +66,20 @@ impl Service {
         target: QueueTarget,
         text: &str,
     ) -> Result<SendOutcome, ApiError> {
+        let row = self.draining_row(target, text);
+        lock(&self.inner).store.put_queued_message(&row)?;
+        Ok(queued())
+    }
+
+    /// [`Self::hold_while_draining`] でためる行。保存はしない。
+    pub(crate) fn draining_row(&self, target: QueueTarget, text: &str) -> QueuedRecord {
         let now = self.clock.now();
         let key = IdempotencyKey(format!(
             "drain-{}-{}",
             now.unix_secs(),
             self.drain_held.fetch_add(1, Ordering::SeqCst)
         ));
-        self.enqueue_message(target, text, &key)
+        self.queue_row(target, text, &key)
     }
 
     /// `POST /v2/drain`。今から `secs` 秒のドレインに入る（入っていれば期限を置き換える）。`pause` なら、動いている
