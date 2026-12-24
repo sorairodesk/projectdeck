@@ -296,7 +296,7 @@ pub trait ExecutorSession: Send {
     fn readiness(&self) -> Readiness {
         Readiness::Ready
     }
-    /// この起動世代（[`crate::CliRuntime`] が採番して渡す）。Claude は使わない。
+    /// この起動の世代（[`LaunchSpec::generation`]）。Claude は使わない。
     fn set_generation(&mut self, _generation: LaunchGeneration) {}
     /// 承認の経路。
     fn route(&self) -> ExecutorRoute {

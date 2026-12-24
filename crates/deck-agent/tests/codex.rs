@@ -12,7 +12,7 @@ use deck_agent::{
     AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswerErrorKind as K,
     ApprovalAnswerOutcome, ApprovalChoice, ApprovalPolicy, ApprovalRecovery as R, CliRuntime,
     CodexProfile, Executor, LaunchKind, LaunchPreparationError as E, LaunchPreparationRequest,
-    LaunchSpec, ResumeBinding, SandboxMode, StartFrom,
+    ResumeBinding, SandboxMode, StartFrom,
 };
 use deck_api::{SessionId, SessionState};
 use serde_json::json;
@@ -198,7 +198,7 @@ fn init_timeout_is_a_failed_start_with_no_prompt() {
 
 fn prepare(profile: CodexProfile, version: Option<&str>) -> Result<deck_agent::PreparedLaunch, E> {
     let executor = deck_agent::CodexAppServerExecutor::new(profile);
-    let spec = LaunchSpec::work("/work");
+    let spec = spec(None);
     executor.prepare_launch(&LaunchPreparationRequest {
         spec: &spec,
         kind: LaunchKind::Start,
@@ -283,19 +283,24 @@ fn prepare_launch_fails_closed() {
     no_cap.verified_capabilities.pop();
     assert_eq!(prepare(no_cap, v).unwrap_err(), E::CapabilityUnavailable);
 
-    // 別の端末・相対パスの作業フォルダは不可。
+    // 相対パスの作業フォルダと、世代のない・UUID でない起動は不可。
     let executor = deck_agent::CodexAppServerExecutor::new(ok());
-    let relative = LaunchSpec::work("relative");
-    let request = LaunchPreparationRequest {
-        spec: &relative,
-        kind: LaunchKind::Start,
-        cli_version: v.map(String::from),
-        resume: None,
-    };
-    assert_eq!(
-        executor.prepare_launch(&request).unwrap_err(),
-        E::InvalidLaunchSpec
-    );
+    let mut bad = [spec(None), spec(None), spec(None)];
+    bad[0].cwd = "relative".into();
+    bad[1].generation = None;
+    bad[2].generation = Some("1".into());
+    for spec in &bad {
+        let request = LaunchPreparationRequest {
+            spec,
+            kind: LaunchKind::Start,
+            cli_version: v.map(String::from),
+            resume: None,
+        };
+        assert_eq!(
+            executor.prepare_launch(&request).unwrap_err(),
+            E::InvalidLaunchSpec
+        );
+    }
 }
 
 #[test]
@@ -326,6 +331,49 @@ fn prepare_failure_never_launches_a_process() {
     }
 }
 
+/// 世代は起動ごとに違う。同じ設定で起こし直しても、前の起動の判断待ちと ID が重ならず、前の答えは届かない。
+#[test]
+fn each_launch_needs_its_own_generation() {
+    let opts = Opts::default();
+    let launcher = launcher(&opts);
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(T0));
+    let mut h = Harness {
+        runtime: runtime_for(&launcher, &clock, &std::sync::Arc::default(), &opts),
+        launcher,
+        clock,
+        hook: std::sync::Arc::default(),
+        events: Vec::new(),
+        session: SessionId("s1".into()),
+        generation: deck_agent::LaunchGeneration(0),
+    };
+    let mut asked = Vec::new();
+    for turn in 0..2 {
+        let mut spec = spec(Some("go"));
+        spec.session_id = Some(h.session.clone());
+        let id = spec.generation.clone().unwrap();
+        h.runtime.start(spec.clone()).unwrap();
+        h.generation = h.runtime.generation(&h.session).unwrap();
+        assert_eq!(h.generation.to_string(), id);
+        h.command_request(json!(7), "ls", "/work", None);
+        let (request, fingerprint) = h.card(turn);
+        assert_eq!(request, format!("cx-{id}-1"));
+        asked.push(h.answer(&request, &fingerprint, ApprovalChoice::AllowOnce));
+        if turn == 0 {
+            h.runtime.close(&h.session).unwrap();
+            // 終わったあとでも、同じ世代では起こさない。
+            let error = h.runtime.start(spec).unwrap_err();
+            assert!(error.to_string().contains("invalid_launch_spec"), "{error}");
+            assert_eq!(h.launcher.launches.load(Ordering::SeqCst), 1);
+        }
+    }
+    assert_ne!(asked[0].request_id, asked[1].request_id);
+    let stale = h.runtime.answer_approval(asked[0].clone());
+    assert_eq!(stale.unwrap_err().kind, K::StaleGeneration);
+    assert!(h.world().decisions().is_empty());
+    h.runtime.answer_approval(asked[1].clone()).unwrap();
+    assert_eq!(h.world().decisions().len(), 1);
+}
+
 #[test]
 fn resume_requires_the_stored_binding() {
     let binding = ResumeBinding {
@@ -334,7 +382,7 @@ fn resume_requires_the_stored_binding() {
         profile_revision: 0,
     };
     let id = SessionId("s-resume".into());
-    let mut spec = LaunchSpec::work("/work");
+    let mut spec = spec(None);
     spec.start = StartFrom::Resume(id.clone());
     let executor =
         deck_agent::CodexAppServerExecutor::new(test_profile()).with_resume(binding.clone());
@@ -380,8 +428,8 @@ fn resume_requires_the_stored_binding() {
     let mut runtime: CliRuntime<Launcher> =
         runtime_for(&l, &clock, &std::sync::Arc::default(), &opts)
             .with_resume_binding(binding.clone());
-    let mut resume = LaunchSpec::work("/work");
-    resume.start = StartFrom::Resume(id.clone());
+    let mut resume = spec.clone();
+    resume.generation = Some(new_generation());
     runtime.start(resume.clone()).expect("再開できる");
     let world = l.worlds.lock().unwrap()[0].clone();
     let frames = world.sent();

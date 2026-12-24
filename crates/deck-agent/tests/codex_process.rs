@@ -43,6 +43,7 @@ fn spec(cwd: &PathBuf, env: Vec<(String, String)>) -> LaunchSpec {
     let mut spec = LaunchSpec::work(cwd);
     spec.prompt = Some("go".into());
     spec.env = env;
+    spec.generation = Some(codex_support::new_generation());
     spec
 }
 

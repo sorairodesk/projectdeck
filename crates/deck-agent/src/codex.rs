@@ -284,6 +284,10 @@ impl Executor for CodexAppServerExecutor {
         if spec.remote.is_some() || !spec.cwd.is_absolute() {
             return Err(E::InvalidLaunchSpec);
         }
+        let generation = spec.generation.as_deref();
+        if generation.and_then(LaunchGeneration::parse).is_none() {
+            return Err(E::InvalidLaunchSpec);
+        }
         let Some(version) = request.cli_version.as_deref().and_then(version_token) else {
             return Err(E::BinaryUnverified);
         };
@@ -1068,8 +1072,8 @@ impl CodexSession {
         let rpc = binding.rpc_id.clone();
         self.next_deck_request += 1;
         let request_id = format!(
-            "cx{}-{}",
-            self.bindings.generation().0,
+            "cx-{}-{}",
+            self.bindings.generation(),
             self.next_deck_request
         );
         self.bindings.insert(request_id.clone(), binding);

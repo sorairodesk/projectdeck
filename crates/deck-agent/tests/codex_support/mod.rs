@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -381,7 +381,13 @@ pub fn launcher(opts: &Opts) -> Launcher {
 pub fn spec(prompt: Option<&str>) -> LaunchSpec {
     let mut spec = LaunchSpec::work("/work");
     spec.prompt = prompt.map(String::from);
+    spec.generation = Some(new_generation());
     spec
+}
+
+/// 起動ごとに違う世代。
+pub fn new_generation() -> String {
+    deck_agent::new_session_id().unwrap().0
 }
 
 pub fn runtime_for(
@@ -399,15 +405,14 @@ pub fn runtime_for(
         .with_interrupt_timeout(opts.interrupt_timeout)
         .with_clock(move || ts(clock_for_runtime.load(Ordering::SeqCst)))
         .with_pre_writer_hook(
-            move |generation: &AtomicU64, session: &mut dyn ExecutorSession| match hook
-                .lock()
-                .unwrap()
-                .clone()
+            move |generation: &Mutex<Option<LaunchGeneration>>,
+                  session: &mut dyn ExecutorSession| match hook.lock().unwrap().clone()
             {
                 Hook::None => {}
                 Hook::AdvanceClockTo(secs) => clock_for_hook.store(secs, Ordering::SeqCst),
                 Hook::BumpGeneration => {
-                    generation.fetch_add(1, Ordering::SeqCst);
+                    let mut generation = generation.lock().unwrap();
+                    *generation = generation.map(|now| LaunchGeneration(now.0 + 1));
                 }
                 Hook::RevokeScope(id) => session.revoke_scope(&id),
                 Hook::Line(line) => {

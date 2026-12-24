@@ -246,8 +246,7 @@ where
                     machine.writer_scope_ok(&request_id, allow),
                 )
             };
-            let generation_ok =
-                original.is_some_and(|g| g.0 == sup.generation.load(Ordering::SeqCst));
+            let generation_ok = original.is_some() && original == *lock(&sup.generation);
             if !generation_ok || !scope_ok || !sup.comm_ok.load(Ordering::SeqCst) {
                 return Written::Rejected;
             }
@@ -344,7 +343,7 @@ fn start_recovery<W: CliWriter + 'static>(
     target: &RecoveryTarget,
     interrupt_ok: bool,
 ) -> ApprovalRecovery {
-    if sup.generation.load(Ordering::SeqCst) != target.generation.0 {
+    if *lock(&sup.generation) != Some(target.generation) {
         // 世代の不一致だけで already_gone にはしない。元のハンドルで回収を開始する。
     }
     if child_gone(sup) {
@@ -426,8 +425,8 @@ fn recover_if_unresolved<W: CliWriter + 'static>(
     request_id: &str,
     generation: LaunchGeneration,
 ) -> ApprovalRecovery {
-    let confirmed = generation.0 == sup.generation.load(Ordering::SeqCst)
-        && lock(&sup.open).contains(request_id);
+    let confirmed =
+        *lock(&sup.generation) == Some(generation) && lock(&sup.open).contains(request_id);
     if !confirmed {
         return ApprovalRecovery::NotNeeded;
     }

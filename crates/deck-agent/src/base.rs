@@ -106,6 +106,9 @@ pub struct LaunchSpec {
     /// Deck が決めて `--session-id` で渡す。呼ぶ側は `None` にし、[`AgentRuntime::start`] が埋める。
     /// [`crate::ProcessPool`] だけは、順番待ちの前に決めた ID を入れて中の runtime に渡す。
     pub session_id: Option<SessionId>,
+    /// この起動の世代（[`LaunchGeneration`] の UUID）。起動の前に保存できるように、呼ぶ側が起動ごとに作る。Codex は
+    /// これがなければ起動を断る。Claude は使わない。
+    pub generation: Option<String>,
     /// このセッションで次に出す発言の `seq`。新しいセッションと fork は 1。`Resume` では、
     /// 呼ぶ側が保存済みの最後の `seq` の次を入れる（同じ `seq` は保存で断られる）。
     pub first_seq: u32,

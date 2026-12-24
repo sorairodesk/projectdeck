@@ -739,7 +739,7 @@ fn direct_session(faults: CodexFaults) -> (Box<dyn ExecutorSession>, String, Str
     (session, id, fp)
 }
 
-fn ans(id: &str, fp: &str, gen_: u64) -> ApprovalAnswer {
+fn ans(id: &str, fp: &str, gen_: u128) -> ApprovalAnswer {
     ApprovalAnswer {
         route: ExecutorRoute::CodexAppServer,
         session: SessionId("s".into()),
@@ -753,7 +753,7 @@ fn ans(id: &str, fp: &str, gen_: u64) -> ApprovalAnswer {
     }
 }
 
-fn exp(id: &str, fp: &str, gen_: u64) -> ApprovalExpiry {
+fn exp(id: &str, fp: &str, gen_: u128) -> ApprovalExpiry {
     ApprovalExpiry {
         route: ExecutorRoute::CodexAppServer,
         session: SessionId("s".into()),
