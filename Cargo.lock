@@ -824,6 +824,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
+ "pty-process",
  "rusqlite",
  "rustix 1.1.6",
  "schemars",
@@ -3212,6 +3213,16 @@ name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
+
+[[package]]
+name = "pty-process"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f0cff49b5194f464ce14bfaef7d6dba180889934e9bfa37ca5f2528ea515c0b"
+dependencies = [
+ "rustix 1.1.6",
+ "tokio",
+]
 
 [[package]]
 name = "pulldown-cmark"

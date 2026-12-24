@@ -160,7 +160,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `<data_dir>` の下 | 写すか | 理由 |
 |---|---|---|
 | `deck.sqlite3` | 写す（1） | 保存先。Online Backup API で写す |
-| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`measurement-contracts.json`・`measurement-results.jsonl`・`attention-feedback.json`・`idea-judgments.json`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`gateway-answers.json`・`mcp-servers.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、計測の契約と候補ごとの結果、答えたあとの「材料が足りなかった」の印、Idea の一括の判定とその費用、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画と届いた答え、MCP サーバーの一覧、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント。ほかから作り直せない |
+| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`measurement-contracts.json`・`measurement-results.jsonl`・`attention-feedback.json`・`idea-judgments.json`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`gateway-answers.json`・`mcp-servers.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json`・`terminal-log.jsonl`・`terminal-log.old.jsonl` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、計測の契約と候補ごとの結果、答えたあとの「材料が足りなかった」の印、Idea の一括の判定とその費用、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画と届いた答え、MCP サーバーの一覧、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント、端末を開いた・閉じた記録（打った文字と出力は入っていない）。ほかから作り直せない |
 | `chat/`・`drafts/`・`reviews/`・`judges/` | 写さない | 使い捨ての claude の作業フォルダ。会話の記録と保存先に残る |
 | `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
@@ -170,6 +170,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `claude-account-limits.json` | 写さない | Claude のアカウントの枠切れの記録。なくしても次の枠切れで書き直す |
 | `service.lock` | 写さない | 同じ保存先で動く deck-service を1つにする排他。中身はない |
 | `gh-gate/` | 写さない | 会話の中の `gh` の[名義の関門](gh-identity.md)。起動のたびに置き直す。止めた記録は1分ほどで判断待ちになる |
+| `terminal.json` | 写さない | 端末のスイッチ。写しから作った Deck で、知らないうちに端末が使えるようにならないように外す。戻したあとは画面で入れ直す |
 | `integrity-backups/` | 写さない | 整合性の監査で直す前に取った保存先の写し（新しい3つだけ残す）。写しそのもの |
 
 表にない名前が `data_dir` にあると、`backup-files` が「知らない名前なので写していない」と出します。サービスに新しいデータの置き場所を足したら、`crates/deck-store/src/data_files.rs` の表にも足します。足し忘れは deck-service のテスト（`tests/data_files.rs`）が、`data_dir.join(…)` の名前を拾って落とします。写すもの（`attachments/` など）が `data_dir` の直下で symlink（別のディスクを指す、など）なら、写さずに「symlink なので写していない」と出すので、指す先は別に守ります。その下の symlink は、指す先をたどらず symlink のまま写します。

@@ -91,6 +91,10 @@ pub const DATA_FILES: &[&str] = &[
     "claude-account-choices.json",
     // 判断の控え（#246）。判断が決まった時点の材料で、あとから作り直せない（材料は後で変わる）。
     "decision-packs.jsonl",
+    // 端末を開いた・閉じた記録（#170）と、大きくなって横に回した前の分。あとから確かめるためのもので、
+    // ほかから作り直せない。打った文字と出力は入っていない。
+    "terminal-log.jsonl",
+    "terminal-log.old.jsonl",
 ];
 
 /// 写さないもの。どれも理由があって外す。ここにも [`DATA_FILES`] にもない名前は、知らないものとして
@@ -125,6 +129,9 @@ pub const NOT_COPIED: &[&str] = &[
     "service.lock",
     // 会話の中の `gh` の名義の関門（#306）。起動のたびに置き直す。止めた記録は1分ほどで判断待ちになる。
     "gh-gate",
+    // 端末のスイッチ（#170）。写しから作った Deck（試しの Deck など）で、知らないうちに端末が使える
+    // ようにならないよう、写さない。戻したあとは画面で入れ直す。
+    "terminal.json",
 ];
 
 /// 名前が SQLite の横のファイルか、書きかけの一時フォルダか。
@@ -308,6 +315,8 @@ mod tests {
         fs::write(data.join("ssh/id_ed25519"), "鍵").unwrap();
         fs::write(data.join("backups/deck-20261201T000000Z.sqlite3"), "old").unwrap();
         fs::write(data.join("catalog.sqlite3"), "legacy").unwrap();
+        fs::write(data.join("terminal.json"), "{}").unwrap();
+        fs::write(data.join("terminal-log.jsonl"), "{}\n").unwrap();
         std::os::unix::fs::symlink("1.md", data.join("ideas/p/link.md")).unwrap();
         data
     }
@@ -319,8 +328,17 @@ mod tests {
         let backups = root.path().join("backups");
         let report = backup_data_files(&data, &backups).unwrap();
 
-        assert_eq!(report.copied, ["ideas", "icons", "docs", "devices.json"]);
-        assert_eq!(report.files, 5);
+        assert_eq!(
+            report.copied,
+            [
+                "ideas",
+                "icons",
+                "docs",
+                "devices.json",
+                "terminal-log.jsonl"
+            ]
+        );
+        assert_eq!(report.files, 6);
         assert_eq!(report.unknown, ["catalog.sqlite3"]);
         assert!(report.links.is_empty());
         let dir = &report.dir;
@@ -349,7 +367,15 @@ mod tests {
             fs::read_link(dir.join("ideas/p/link.md")).unwrap(),
             Path::new("1.md")
         );
-        for skipped in ["deck.sqlite3", "deck.sqlite3-wal", "chat", "backups", "ssh"] {
+        // 端末のスイッチを写すと、写しから作った Deck で知らないうちに端末が使える。
+        for skipped in [
+            "deck.sqlite3",
+            "deck.sqlite3-wal",
+            "chat",
+            "backups",
+            "ssh",
+            "terminal.json",
+        ] {
             assert!(!dir.join(skipped).exists(), "{skipped}");
         }
         assert_eq!(
