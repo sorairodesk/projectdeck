@@ -624,6 +624,36 @@ async fn work_stopped_by_a_limit_moves_on_whatever_the_cap_is() {
     assert_eq!(moves::starts(&h).len(), 2);
 }
 
+/// 止まった作業が次のアカウントを待つ間に、同じ Track の別の Issue の作業を頼んだら、上限を見て、始めたことも記録に
+/// 残す（#1719）。
+#[tokio::test]
+async fn another_issue_beside_a_waiting_move_counts_as_a_new_start() {
+    use crate::limit_move as moves;
+    use crate::limit_resume::{start_issue, two_issues};
+    for max in [1, 5] {
+        let (h, app) = moves::deck(r#"["team", "default"]"#).await;
+        let track = two_issues(&h).await;
+        let first = start_issue(&app, &track, 1, "opus").await;
+        let first = SessionId(first["session"].as_str().unwrap().into());
+        moves::started(&h, &app, 2, "opus").await;
+        cap(&h, max);
+        // 続けて始めたところでは、機械の重さが測れるまで待つ。
+        h.advance(180);
+        moves::stop_by_limit(&h, &first, "t1");
+        assert!(h.service.limit_moved(&first));
+        let asked = start_issue(&app, &track, 3, "sonnet").await;
+        let begun = log(&h).iter().filter(|e| e["kind"] == "started").count();
+        if max == 1 {
+            assert_eq!(asked["status"], "waiting", "{asked}");
+            assert_eq!(begun, 2, "{:?}", log(&h));
+        } else {
+            assert_eq!(asked["status"], "done", "{asked}");
+            assert_eq!(begun, 3, "{:?}", log(&h));
+            assert!(h.service.limit_moved(&first), "止まった作業の待ちは残る");
+        }
+    }
+}
+
 /// 利用者が前の Track を待たせた作業は、枠切れで止まっても、待たずに次のアカウントで続けない。
 #[tokio::test]
 async fn held_work_stopped_by_a_limit_does_not_move_on_before_its_turn() {

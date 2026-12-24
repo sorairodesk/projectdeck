@@ -590,14 +590,14 @@ async fn the_bot_is_not_told_again_about_a_declined_conversation() {
     }
 }
 
-/// 同じ Track の別の作業が始まって待つのをやめた会話は、bot が「続く」と聞いたままなので、更新で閉じたら知らせる。
+/// 同じ作業の別の会話が始まって待つのをやめた会話は、bot が「続く」と聞いたままなので、更新で閉じたら知らせる。
 #[tokio::test]
 async fn the_bot_is_told_about_work_dropped_without_a_word() {
     let dir = tempfile::tempdir().unwrap();
     let h = open(dir.path(), None);
     let id = limited(&h).await;
     let track = two_issues(&h).await;
-    start_issue(&mcp_router(h.service.clone()), &track, 3, "opus").await;
+    start_issue(&mcp_router(h.service.clone()), &track, 1, "opus").await;
     rounds(&h);
     assert!(states(&h).await.is_empty());
     let h = update(dir.path(), h);

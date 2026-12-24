@@ -323,11 +323,17 @@ impl Service {
         let Some(project) = project else {
             return Ok(());
         };
+        // 同じ Track の別の Issue の作業は、止まった会話の代わりではない（#1719）。
+        let work = targets.iter().find_map(|target| match target {
+            BindingTarget::Work(work) => Some(work),
+            BindingTarget::Track(_) | BindingTarget::Project(_) => None,
+        });
         let moves = {
             let queue = lock(&self.start_queue);
-            targets
-                .iter()
-                .any(|target| matches!(target, BindingTarget::Track(id) if queue.moves_track(id)))
+            targets.iter().any(|target| {
+                matches!(target, BindingTarget::Track(id) if queue.moves_track(id)
+                    && !work.is_some_and(|work| queue.moves_other(id, work)))
+            })
         };
         if moves {
             return Ok(());
