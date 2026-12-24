@@ -27,6 +27,7 @@
 | 場所 | 中身 |
 |---|---|
 | `config.json` | 本番の設定。`bind`・`web_dir`・`cloud_mcp.bind`・`preview.bind` は版ごとに deckctl が上書きする |
+| `claude-accounts.json` など | サービスが設定の隣から読むファイル。進めるとき、deckctl が版のフォルダへ写す（[設定の隣のファイル](#設定の隣のファイル)） |
 | `entry.json` | 入口の設定（雛形 [`deploy/entry.example.json`](../deploy/entry.example.json)） |
 | `active.json` | 今の版と中継先。deckctl が書き、入口が読む |
 | `previous` | 1つ前の版の名前 |
@@ -36,6 +37,18 @@
 | `backups/` | 切り替えの直前に取った保存先の写し |
 | `backups/daily/` | 定期のバックアップ（`deckctl backup`）の写し。`DECK_BACKUP_DIR` で別の場所にできる |
 | `backups/.staging/` | 定期のバックアップが、保存先を `DECK_BACKUP_DIR` へ写す前に置く一時の置き場所 |
+
+### 設定の隣のファイル
+
+サービスは、設定の欄にしていない決まりを、読んだ `config.json` と同じフォルダのファイルから読みます。本番では `DECK_HOME/config.json` の隣に置きます。`releases/<版>/` に直に置くと、次の版では使われません。
+
+`claude-accounts.json`・`claude-prices.json`・`second-review.json`・`github-identities.json`・`work-autonomy.json`・`agent-traces-off`（空のファイル）
+
+- **進めるとき**（`switch`・`auto`）と **`preflight`**：この6つだけを、版の設定の隣へ写します。`DECK_HOME` から消したものは、版のフォルダからも消します。置いたり書き換えたりした中身が効くのは、次に版を切り替えたときです。
+- **戻すとき**（`rollback`）：戻す版のフォルダにあるファイルをそのまま使い、写しも消しもしません（`config.json` と同じ。新しい書き方を古い版が読めず、起動しないのを避けるため）。今の `DECK_HOME` と違うものは、名前だけを注意に出します。
+- 写したファイルは、持ち主だけが読めます（0600。元がそれより狭ければ合わせます）。symlink は、リンクでなく中身を写します。リンク先がないなど読めないものがあれば、前の版を止める前にやめます。
+- `deckctl backup` は `data_dir` だけを写すので、この6つと `config.json` は入りません。
+- 一覧は `deploy/deckctl` の `SIDE_FILES` と、サービスの `CONFIG_SIDE_FILES` の2か所にあります。ずれると試験が落ちます。
 
 ## 初めての準備（1回だけ）
 

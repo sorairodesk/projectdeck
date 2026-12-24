@@ -18,10 +18,11 @@
 #
 # 置き場所（DECK_HOME、既定 ~/.local/share/projectdeck-deploy）:
 #   config.json             本番の設定（bind・web_dir・cloud_mcp.bind・preview.bind は版ごとに上書きする）
+#   claude-accounts.json など  サービスが設定の隣から読むファイル（SIDE_FILES）。進めるとき、版のフォルダへ写す
 #   entry.json              入口（deck-entry）の設定
 #   active.json             今の版と中継先。入口が接続ごとに読む
 #   previous                1つ前の版の名前
-#   releases/<版>/          bin/（deck-service・deck-store-admin・deck-entry）、site/web/、config.json、
+#   releases/<版>/          bin/（deck-service・deck-store-admin・deck-entry）、site/web/、config.json と隣のファイル、
 #                           release.json（版・commit・repo・作った時刻・読める保存先の版）
 #   backups/                切り替えの直前に取った保存先の写し
 #   backups/daily/          deckctl backup の写し（DECK_BACKUP_DIR で変えられる）
@@ -149,6 +150,74 @@ except BaseException:
         pass
     raise
 PY
+}
+
+# サービスが設定のファイルの隣から読むファイル。これだけを、版の設定の隣へ写す（隣にあるほかのものは写さない）。
+# deck-service の CONFIG_SIDE_FILES と同じにする（ずれると crates/deck-service/tests/deploy.rs が落ちる）。
+SIDE_FILES="claude-accounts.json claude-prices.json second-review.json github-identities.json work-autonomy.json agent-traces-off"
+
+# SIDE_FILES を、元の設定の隣から作る設定の隣へ写す。元にないものは、作る設定の隣からも消す（外した設定が、
+# 前に写したファイルで効き続けないように）。書き込む前に全部を読むので、読めないものがあれば何も変えない。
+# symlink は中身を写す。鍵や名義を書くことがあるので、設定と同じく持ち主だけが読めるように作る。
+copy_side_files() { # <元の設定> <出力の設定>
+    # shellcheck disable=SC2086  # 名前を1つずつ渡す
+    python3 -I - "$1" "$2" $SIDE_FILES <<'PY' || die "設定の隣のファイルを写せない"
+import os, stat, sys
+base, out, *names = sys.argv[1:]
+source, target = os.path.dirname(base), os.path.dirname(out)
+files = {}
+for name in names:
+    path = os.path.join(source, name)
+    if not os.path.lexists(path):
+        files[name] = None
+        continue
+    try:
+        mode = os.stat(path).st_mode
+        if not stat.S_ISREG(mode):
+            raise OSError("普通のファイルでない")
+        with open(path, "rb") as f:
+            files[name] = (f.read(), (0o600 & mode) | 0o400)
+    except OSError as error:
+        sys.exit(f"deckctl: {path} を読めない: {error.strerror or error}")
+for name, found in files.items():
+    path = os.path.join(target, name)
+    tmp = path + ".tmp"
+    for stale in (tmp,) if found else (tmp, path):
+        try:
+            os.unlink(stale)
+        except FileNotFoundError:
+            pass
+    if not found:
+        continue
+    data, mode = found
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+PY
+}
+
+# 戻す版は、前に動いたときの隣のファイルのまま起こす（新しい書き方を、古い版は読めずに起動しないことがある）。
+# 今の本番の設定の隣と違えば、名前だけを知らせる（中身は出さない）。
+note_side_files() { # <戻す版の設定>
+    local name now="$DECK_HOME" used differ=""
+    used="$(dirname "$1")"
+    for name in $SIDE_FILES; do
+        if [ -e "$now/$name" ] || [ -e "$used/$name" ]; then
+            cmp -s "$now/$name" "$used/$name" || differ="$differ $name"
+        fi
+    done
+    [ -z "$differ" ] || say "注意: 戻す版は、前に動いたときの設定の隣のファイルを使う。今の $DECK_HOME と違うもの:$differ"
 }
 
 # 枠のポート（API、クラウド、プレビューの入口）を、空白で分けて出す。
@@ -520,6 +589,7 @@ cmd_preflight() {
         done
         if [ "$skip" = 0 ]; then cp -a "$entry" "$snap/data/"; fi
     done
+    copy_side_files "$(base_config)" "$snap/config.json"
     PREVIEW_PORT="$preview" make_config "$(base_config)" "$snap/config.json" "$api" "$cloud" "$rel/site" "$snap/data"
     say "待機の起動で確かめる（127.0.0.1:$api）"
     "$rel/bin/deck-service" --standby "$snap/config.json" >"$snap/service.log" 2>&1 &
@@ -756,6 +826,7 @@ cmd_switch() {
         check_entry_tailscale "$source" "$rel"
     fi
     preview="$(preview_port "$rel/bin/deck-service" "$source" "$preview" "$api" "$cloud")" || exit 1
+    if [ "$source" = "$rel/config.json" ]; then note_side_files "$source"; else copy_side_files "$source" "$rel/config.json"; fi
     TAILSCALE_OFF="$TAILSCALE_OFF" PREVIEW_PORT="$preview" make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
     # 見出しを使う版へは、入口に PROXY の行を送らせる（入口と版が扱えることは上で確かめた）。
     local proxy=0

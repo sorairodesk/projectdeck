@@ -65,6 +65,71 @@ fn deckctl_switch_holds_back() {
     run("switch-pause-held.sh");
 }
 
+/// 設定の隣のファイルを、切り替えた版でも読めるようにする（#866）。
+#[test]
+fn deckctl_copies_the_files_beside_the_config() {
+    run("switch-side-files.sh");
+}
+
+/// サービスが設定の隣から読む名前は、`CONFIG_SIDE_FILES` に全部あり、deckctl が写す名前と同じ（#866）。
+#[test]
+fn deckctl_knows_every_file_beside_the_config() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let deckctl = std::fs::read_to_string(root.join("../../deploy/deckctl")).unwrap();
+    let copied = deckctl
+        .lines()
+        .find_map(|line| line.strip_prefix("SIDE_FILES=\"")?.strip_suffix('"'))
+        .unwrap();
+    let sorted = |names: Vec<&str>| {
+        let mut names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        sorted(copied.split(' ').collect()),
+        sorted(deck_service::CONFIG_SIDE_FILES.to_vec())
+    );
+
+    // 設定のファイルの隣を作る式（`config_path.with_file_name(名前)` と `config_path.parent()…join(名前)`）の名前が、
+    // 一覧の定数に入っている。
+    let mut read = Vec::new();
+    sources(&root.join("src"), &mut |text| {
+        let code: String = text.split_whitespace().collect();
+        for (start, call) in [
+            ("config_path.with_file_name(", ""),
+            ("config_path.parent()", ".join("),
+        ] {
+            for rest in code.split(start).skip(1) {
+                let name = rest.split_once(call).map_or("", |(_, name)| name);
+                read.push(name.split(')').next().unwrap().to_owned());
+            }
+        }
+    });
+    let config = std::fs::read_to_string(root.join("src/config.rs")).unwrap();
+    let list = config.split_once("CONFIG_SIDE_FILES: ").unwrap().1;
+    let list = list.split_once("];").unwrap().0;
+    assert_eq!(
+        read.len(),
+        deck_service::CONFIG_SIDE_FILES.len(),
+        "{read:?}"
+    );
+    for name in read {
+        assert!(list.contains(&name), "{name} が CONFIG_SIDE_FILES にない");
+    }
+}
+
+/// `dir` の下の Rust のファイルを、1つずつ `each` に渡す。
+fn sources(dir: &Path, each: &mut dyn FnMut(&str)) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            sources(&path, each);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            each(&std::fs::read_to_string(&path).unwrap());
+        }
+    }
+}
+
 /// deckctl が版と一緒に書いておく、読める保存先の版。
 #[test]
 fn the_service_says_which_stores_it_can_read() {
