@@ -1463,8 +1463,12 @@ mod tests {
         let shown = sections(&now, time);
         let words: Vec<&str> = shown[0].rows.iter().map(|r| &*r.text).collect();
         assert_eq!(
-            words[..2],
-            ["T0 に、画面 から止めました。", "メモ：手で直す"]
+            words[..3],
+            [
+                "T0 に、画面 から止めました。",
+                "止まるのは bot だけです。あなたは、画面から作業を始めたり、自分の会話を続けたりできます。",
+                "メモ：手で直す"
+            ]
         );
         assert_eq!(
             shown[1].title.as_deref(),

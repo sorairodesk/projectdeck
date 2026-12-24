@@ -481,3 +481,14 @@ fn a_session_that_took_a_bot_message_is_no_longer_the_users_alone() {
     assert_eq!(origin(&h).unwrap(), "{");
     assert!(!h.service.user_may_run(&session()));
 }
+
+/// 担当の bot がいる会話は、起動元の行がなくても、停止中に利用者の会話として起こさない（#1455）。
+#[test]
+fn a_session_assigned_to_a_bot_is_not_the_users_alone() {
+    let (h, _) = sending();
+    assert!(h.service.user_may_run(&session()));
+    h.service
+        .assign_worker(&session(), &CoordinatorId("dot-1".into()));
+    assert!(origin(&h).is_none());
+    assert!(!h.service.user_may_run(&session()));
+}

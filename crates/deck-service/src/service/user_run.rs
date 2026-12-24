@@ -52,26 +52,32 @@ impl Service {
     /// 中から呼ばれる。`inner` と `dot_workers` は1つずつ取り、bot の門と dot のロックは取らない。
     pub(super) fn user_may_run(&self, id: &SessionId) -> bool {
         let read = || -> Result<bool, StoreError> {
-            let (state, origin) = {
-                let inner = lock(&self.inner);
-                let origin = inner.store.bot_doc(BotTable::SessionOrigins, &id.0)?;
-                (inner.store.state()?, origin)
-            };
-            let dot = state
-                .sessions
-                .iter()
-                .any(|s| &s.id == id && s.role == Some(SessionRole::Coordinator));
+            let origin = lock(&self.inner)
+                .store
+                .bot_doc(BotTable::SessionOrigins, &id.0)?;
             // 行があるのに読めなければ、bot の会話とみなす。
             let bots = origin.is_some_and(|body| {
                 serde_json::from_str::<SessionOrigin>(&body).map_or(true, |o| o.is_bots())
             });
-            Ok(!dot && !bots && !auto_started(&state, id) && !self.bot_confirming(id)?)
+            if bots || self.bot_confirming(id)? {
+                return Ok(false);
+            }
+            let assigned = lock(&self.dot_workers).dot_of(id).is_some();
+            if assigned {
+                return Ok(false);
+            }
+            // 保存先の全部を読むので、最後に見る。
+            let state = lock(&self.inner).store.state()?;
+            let dot = state
+                .sessions
+                .iter()
+                .any(|s| &s.id == id && s.role == Some(SessionRole::Coordinator));
+            Ok(!dot && !auto_started(&state, id))
         };
-        let free = read().unwrap_or_else(|error| {
+        read().unwrap_or_else(|error| {
             eprintln!("deck-service: {id} が bot の会話かを読めない: {error}");
             false
-        });
-        free && lock(&self.dot_workers).dot_of(id).is_none()
+        })
     }
 
     /// 停止中に、画面の人の発言でも起こせない会話なら、断る。

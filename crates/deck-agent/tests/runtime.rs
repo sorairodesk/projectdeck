@@ -2081,6 +2081,38 @@ mod stop_registration_first {
         assert_eq!(processes(&launcher), 4);
         assert_eq!(written(&launcher.process(3)), ["続き"]);
     }
+
+    /// 呼ぶ側が持つ画面の人の発言が取り消されたら、プールに画面の外からの発言が残っていても起こさない。画面の人の発言を
+    /// プールも持っていれば、起こす（#1455）。
+    #[test]
+    fn a_cancelled_message_of_the_person_leaves_no_mark_for_the_others() {
+        for person_too in [false, true] {
+            let launcher = Launcher::default();
+            let (mut pool, clock, port, _) = paused_pool(&launcher, Some(1), Some(60));
+            let slept = pool.start(users("眠る", false)).unwrap().id;
+            finish_turn(&mut pool, &slept, &launcher.process(0));
+            clock.fetch_add(60, Ordering::SeqCst);
+            pool.drain_events();
+            let busy = pool.start(users("一", false)).unwrap().id;
+            assert!(pool.send(&slept, "画面の外").unwrap().queued);
+            port.set_fence(Fence::Paused);
+            pool.note_person_waits(&slept, true);
+            if person_too {
+                pool.send_by_person(&slept, "画面", false).unwrap();
+            }
+            pool.note_person_waits(&slept, false);
+            finish_turn(&mut pool, &busy, &launcher.process(1));
+            clock.fetch_add(5, Ordering::SeqCst);
+            pool.drain_events();
+            assert_eq!(processes(&launcher), 2 + usize::from(person_too));
+            if !person_too {
+                // もう一度話しかければ、起きる。
+                pool.note_person_waits(&slept, true);
+                pool.drain_events();
+                assert_eq!(processes(&launcher), 3);
+            }
+        }
+    }
 }
 
 /// 操作を1つ始めて、一時停止を頼み、その操作が終わるところまで進める（#1237）。

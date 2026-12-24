@@ -119,7 +119,9 @@ enum Slot {
 #[derive(Clone, Copy, PartialEq)]
 enum Person {
     No,
-    /// 発言が待っている。
+    /// 発言が待っている。発言は呼ぶ側が持っていて（[`AgentRuntime::note_person_waits`]）、取り消されることがある。
+    Row,
+    /// 発言が待っている。発言はこのプールが持っている。
     Message,
     /// 始めた作業が待っている。
     Start,
@@ -133,9 +135,9 @@ impl Person {
         }
     }
 
-    /// 画面の人の発言が加わった。
+    /// 画面の人の発言が、プールの順番待ちに加わった。
     fn add_message(&mut self, person: bool) {
-        if person && *self == Self::No {
+        if person && matches!(self, Self::No | Self::Row) {
             *self = Self::Message;
         }
     }
@@ -609,8 +611,19 @@ impl<R: AgentRuntime> ProcessPool<R> {
         mut spec: LaunchSpec,
         person: bool,
     ) -> Result<StartedSession, AgentError> {
-        spec.by_person = person && spec.is_users() && self.permit.user_may_run(id);
-        self.inner.start(spec)
+        let users = spec.is_users();
+        spec.by_person = person && users && self.permit.user_may_run(id);
+        let passes = spec.by_person;
+        // 中の runtime が分かるのは、断ったことだけ。利用者の会話に「bot の作業は始められない」と言わない。
+        self.inner.start(spec).map_err(|error| match error {
+            AgentError::Fenced(FencedWhy::Paused) if users && !passes => {
+                AgentError::Fenced(match person {
+                    true => FencedWhy::BotSession,
+                    false => FencedWhy::NotScreen,
+                })
+            }
+            error => error,
+        })
     }
 
     /// もう1つ起こせるように、必要なら無操作のプロセスを止める。起こせない実行のために待機中のプロセスを止めない
@@ -730,7 +743,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             StartedBy::Bot => Needs::Repos(spec.bot_repos.clone()),
             StartedBy::Manual => Needs::Nothing,
         };
-        let messages = spec
+        let messages: Vec<Pending> = spec
             .prompt
             .take()
             .map(|text| Pending {
@@ -740,15 +753,17 @@ impl<R: AgentRuntime> ProcessPool<R> {
             })
             .into_iter()
             .collect();
+        let person = match &spec.start {
+            _ if !spec.by_person => Person::No,
+            StartFrom::Resume(_) if messages.is_empty() => Person::Row,
+            StartFrom::Resume(_) => Person::Message,
+            StartFrom::New | StartFrom::Fork(_) => Person::Start,
+        };
         let slot = Slot::Queued {
             order: self.order(),
             since: (self.clock)(),
             messages,
-            person: match &spec.start {
-                _ if !spec.by_person => Person::No,
-                StartFrom::Resume(_) => Person::Message,
-                StartFrom::New | StartFrom::Fork(_) => Person::Start,
-            },
+            person,
         };
         self.track(id.clone(), NO_PID, spec, slot);
         self.announce(&id, SessionState::Queued);
@@ -1199,15 +1214,12 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
 
     fn note_person_waits(&mut self, session: &SessionId, waits: bool) {
         if let Some(tracked) = self.sessions.get_mut(session)
-            && let Slot::Queued {
-                messages, person, ..
-            } = &mut tracked.slot
+            && let Slot::Queued { person, .. } = &mut tracked.slot
         {
             match person {
-                Person::No => person.add_message(waits),
-                // プールの中に残る発言は、画面の人のものかもしれない。
-                Person::Message if !waits && messages.is_empty() => *person = Person::No,
-                Person::Message | Person::Start => {}
+                Person::No if waits => *person = Person::Row,
+                Person::Row if !waits => *person = Person::No,
+                Person::No | Person::Row | Person::Message | Person::Start => {}
             }
         }
     }

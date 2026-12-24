@@ -5,6 +5,7 @@ use deck_agent::{
     PauseView, ProcessState, RateLimit, RateLimitKind, RateLimitSource, Registration, RunningTool,
     StartedBy, StopPort, Supervision, TreeState, WaitingMessages, scope_digest,
 };
+use deck_store::BotControlStore;
 use serde_json::{Value, json};
 
 use crate::bot_boots::{Host, host, root};
@@ -1278,9 +1279,31 @@ async fn the_bot_is_not_told_about_a_pause() {
         assert!(h.sent().iter().all(|(session, _)| session == &id));
         id
     };
+    let store = || {
+        deck_store::SqliteStore::open(deck_store::StoreLocation {
+            database: house.0.path().join("deck.sqlite3"),
+            backup_dir: house.0.path().join("backups"),
+        })
+        .unwrap()
+    };
+    // 起動元の行がない会話でも、続きを頼むときに、bot の仕事を受けたと残す（#1455）。
+    let origins = deck_store::BotTable::SessionOrigins;
+    store()
+        .bot_control_commit(&deck_store::BotControlCommit {
+            at: at(T0),
+            expected_revision: 0,
+            control: None,
+            audit: vec![],
+            docs: vec![],
+            remove: vec![(origins, id.0.clone())],
+            boots: vec![],
+        })
+        .unwrap();
     let h = house.open();
     h.round();
     h.round();
+    let row = store().bot_doc(origins, &id.0).unwrap().unwrap();
+    assert!(row.contains(r#""bot_work":true"#), "{row}");
     assert_eq!(h.asked(&id).len(), 1);
     assert_eq!(h.sent().len(), 1, "{:?}", h.sent());
     assert_eq!(

@@ -118,16 +118,18 @@ impl Place {
         Deck { h, cli, port, time }
     }
 
-    /// 会話の起動元の行を書く。
-    fn write_origin(&self, id: &SessionId, body: &str) {
+    /// 会話の起動元の行を書く。`None` なら消す（行を残さなかった前の版の形）。
+    fn write_origin(&self, id: &SessionId, body: Option<&str>) {
+        let row = (BotTable::SessionOrigins, id.0.clone());
+        let docs = body.map(|body| (row.0, row.1.clone(), body.into()));
         self.store()
             .bot_control_commit(&BotControlCommit {
                 at: at(T0),
                 expected_revision: 0,
                 control: None,
                 audit: vec![],
-                docs: vec![(BotTable::SessionOrigins, id.0.clone(), body.into())],
-                remove: vec![],
+                remove: Vec::from_iter(docs.is_none().then_some(row)),
+                docs: Vec::from_iter(docs),
                 boots: vec![],
             })
             .unwrap();
@@ -436,7 +438,7 @@ async fn a_bot_session_is_not_woken_even_by_the_person() {
         let place = Place::new();
         let mut d = place.open(None);
         let id = d.asleep("一").await;
-        place.write_origin(&id, row);
+        place.write_origin(&id, Some(row));
         d.paused();
         for text in ["二", "起動し直したあと"] {
             let before = d.launched();
@@ -460,7 +462,7 @@ async fn a_bot_session_is_not_woken_even_by_the_person() {
 }
 
 /// 担当の bot がいない企画で Deck が自動で始めた作業も、起動元を残すので、サービスを起動し直したあとも bot の会話と
-/// 分かる。
+/// 分かる。起動元を残さなかった前の版で始めたものも、Track の記録で分かる。
 #[tokio::test]
 async fn work_deck_started_by_itself_stays_the_bots_after_a_restart() {
     let place = Place::new();
@@ -472,10 +474,15 @@ async fn work_deck_started_by_itself_stays_the_bots_after_a_restart() {
     pause(&d.h.service);
     refused(d.say(person(), &id, "続き").await).await;
     drop(d);
-    let d = place.open(None);
-    let told = refused(d.say(person(), &id, "続き").await).await;
-    assert!(told.contains("bot が仕事を頼んだ会話"), "{told}");
-    assert_eq!(d.launched(), 0);
+    for row_kept in [true, false] {
+        if !row_kept {
+            place.write_origin(&id, None);
+        }
+        let d = place.open(None);
+        let told = refused(d.say(person(), &id, "続き").await).await;
+        assert!(told.contains("bot が仕事を頼んだ会話"), "{told}");
+        assert_eq!(d.launched(), 0);
+    }
 }
 
 /// 停止の確認が終わっていない会話は、画面の人でも起こせない。起こすと、停止済みに進まなくなる。
