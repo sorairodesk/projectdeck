@@ -1135,4 +1135,12 @@ async fn work_of_a_stopped_track_is_moved_only_after_the_user_resumes_it() {
     look(&h);
     assert_eq!(starts(&h).len(), 2);
     assert_eq!(account_of(&last_start(&h)), "default");
+    // bot には、重ねて始めるよう頼まない（#1593）。
+    let dots = h.service.coordinators().unwrap().coordinators;
+    if let Some(dot) = dots.into_iter().find_map(|dot| dot.session) {
+        h.owned_state(&dot, SessionState::Idle, SessionRole::Coordinator);
+    }
+    h.service.tick_coordinators();
+    assert_eq!(told(&h, "Deck が自分で進めます"), 1);
+    assert_eq!(told(&h, "send_to_session で続けてください"), 0);
 }
