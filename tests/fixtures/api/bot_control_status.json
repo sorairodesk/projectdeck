@@ -73,6 +73,20 @@
         "repo": "example/project-deck"
       },
       "target": "op-0001"
+    },
+    {
+      "blocks_pause": false,
+      "code": "bot_pause_manual_hold_required",
+      "detail": "接続先で終わったかを確かめられない",
+      "item_id": "item-0002",
+      "origin_generation": 1,
+      "outside": true,
+      "scope": {
+        "kind": "repo_all",
+        "repo": "example/project-deck"
+      },
+      "session": "session-1",
+      "target": "session-1"
     }
   ],
   "withdrawn": [

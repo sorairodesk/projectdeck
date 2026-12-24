@@ -737,6 +737,10 @@ async fn a_remote_run_is_not_cleared_while_its_ssh_is_running() {
     pause_bot(&h);
     assert_eq!(left(&h), [far()]);
     cancel_bot_pause(&h);
+    // 別の端末の作業だと分かり、Deck が確かめるとは言わない。
+    let hold = &h.service.bot_status().unwrap().unresolved[0];
+    assert_eq!(hold.outside, Some(true));
+    assert!(hold.explain().contains("別の端末"), "{}", hold.explain());
     let refused = resolve_bot_holds(&h).unwrap_err();
     assert!(
         refused.message.contains("手元の ssh"),

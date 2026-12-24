@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::Timestamp;
+use crate::{SessionId, Timestamp};
 
 /// 停止の4状態。`Pausing` は新規を遮断して排出している途中で、外部作業はまだ始められない。
 #[typeshare]
@@ -191,6 +191,12 @@ pub struct BotUnresolvedView {
     /// いなくても妨げない）。付いていなければ、妨げるとみなす。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks_pause: Option<bool>,
+    /// 実行の項目で、その会話。会話の一覧にあるときだけ付く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    /// 別の端末（ssh）で動かした実行が残っている。接続先で終わったかを、Deck からは確かめられない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<bool>,
     /// 結果の分からない書き込みで、所有者が確かめて閉じられる（`resolve_handoff`）もの。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closing: Option<BotClosingView>,

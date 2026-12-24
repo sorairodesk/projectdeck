@@ -285,7 +285,8 @@ impl Service {
                 Ok(())
             }
             _ => Err(unresolved(format!(
-                "先に今の状態を見る（confirm を付けずに送る）。見てから{}分以内に閉じる",
+                "まだ見ていないか、見てから{}分たったので閉じられない。もう一度、今の状態を見てから閉じる（API では \
+                 confirm を付けずに送る）",
                 SEEN_SECS / 60
             ))),
         }
@@ -481,8 +482,18 @@ pub(super) fn show(status: &mut BotControlStatus, rows: &[IssuanceRow]) {
         if row.kind == IssuanceKind::Unknown || row.withdraws() {
             continue;
         }
-        // 元の行と子の行を一緒に閉じるので、最後に送ったほうから数える（[`Service::bot_closable`]）。
-        let sent = row.last_sent().max(item.last_sent());
+        // 元の行と子の行を一緒に閉じるので、最後に送ったものから数える（[`Service::bot_closable`]）。
+        let children: Vec<_> = rows
+            .iter()
+            .filter(|r| r.parent_operation_id.as_ref() == Some(&row.operation_id) && r.state.open())
+            .collect();
+        if children.iter().any(|c| c.kind == IssuanceKind::RunCancel) {
+            continue;
+        }
+        let sent = children
+            .iter()
+            .map(|c| c.last_sent())
+            .fold(row.last_sent(), Ord::max);
         view.closing = Some(BotClosingView {
             operation_id: row.operation_id.clone(),
             risk: risk(row).into(),

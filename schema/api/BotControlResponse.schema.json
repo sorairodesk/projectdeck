@@ -408,8 +408,26 @@
             "null"
           ]
         },
+        "outside": {
+          "description": "別の端末（ssh）で動かした実行が残っている。接続先で終わったかを、Deck からは確かめられない。",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "scope": {
           "$ref": "#/$defs/BotScope"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "実行の項目で、その会話。会話の一覧にあるときだけ付く。"
         },
         "target": {
           "description": "対象（実行ID・操作ID・保留IDなど）。",
@@ -451,6 +469,10 @@
         "at"
       ],
       "type": "object"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
     },
     "Timestamp": {
       "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",

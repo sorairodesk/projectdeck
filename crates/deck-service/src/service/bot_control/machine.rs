@@ -763,6 +763,8 @@ pub(crate) fn status(state: &BotState, revision: i64, now: Timestamp) -> BotCont
                 origin_generation: Some(i.origin_generation),
                 blocks_pause: (state.phase == BotPhase::Pausing)
                     .then(|| blocking.contains(&i.id.as_str())),
+                session: None,
+                outside: i.outside.then_some(true),
                 closing: None,
             })
             .collect(),

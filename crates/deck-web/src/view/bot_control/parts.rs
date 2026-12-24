@@ -229,6 +229,8 @@ fn has_focus() -> bool {
 fn Panel(state: BotControl) -> impl IntoView {
     let control = state.control;
     let heading = NodeRef::<html::H2>::new();
+    // 開いた「残りの N 件も見る」の題。描き直しても開いたままにする。
+    let unfolded = RwSignal::new(Vec::<String>::new());
     // 段が変わるたびに、描き直しで消えた焦点を見出しへ移す。確かめの文を出したときは、その見出しへ。
     // Esc で閉じる。中の描き直しで焦点が消えたあとも閉じられるように window で受け、ほかの部品で押した分は除く。
     let esc = window_event_listener(leptos::ev::keydown, move |ev: web_sys::KeyboardEvent| {
@@ -324,7 +326,10 @@ fn Panel(state: BotControl) -> impl IntoView {
                 <Confirm state=state ask=ask confirm=confirm />
             })}
             <div class="bot-control-details" data-ui="bot-control-details">
-                {move || details.get().into_iter().map(|s| section_view(state, s)).collect::<Vec<_>>()}
+                {move || {
+                    let sections = details.get().into_iter();
+                    sections.map(|s| section_view(state, s, unfolded)).collect::<Vec<_>>()
+                }}
             </div>
             <Show when=move || asking.with(Option::is_none)>
                 <div class="actions">
@@ -446,7 +451,7 @@ fn new_id() -> String {
 }
 
 /// 欄の中身の1まとまり。
-fn section_view(state: BotControl, section: Section) -> AnyView {
+fn section_view(state: BotControl, section: Section, unfolded: RwSignal<Vec<String>>) -> AnyView {
     let Section { title, rows } = section;
     let Some(title) = title else {
         let lines = rows.into_iter().map(|row| view! { <p>{row.text}</p> });
@@ -455,12 +460,20 @@ fn section_view(state: BotControl, section: Section) -> AnyView {
     let more = rows.len().saturating_sub(SHOWN_ITEMS);
     let mut rows: Vec<AnyView> = rows.into_iter().map(|row| row_view(state, row)).collect();
     let rest = rows.split_off(rows.len() - more);
+    // 件数は変わるので、題の頭だけで見分ける。
+    let name = title.split('（').next().unwrap_or_default().to_owned();
+    let open = unfolded.with_untracked(|all| all.contains(&name));
     view! {
         <h3 class="bot-control-part">{title}</h3>
         <ul class="bot-control-items">{rows}</ul>
         {(more > 0).then(|| view! {
-            <details>
-                <summary>{format!("残りの {more} 件も見る")}</summary>
+            <details open=open>
+                <summary on:click=click_fn(move |_| unfolded.update(|all| {
+                    match all.iter().position(|n| *n == name) {
+                        Some(at) => drop(all.remove(at)),
+                        None => all.push(name.clone()),
+                    }
+                }))>{format!("残りの {more} 件も見る")}</summary>
                 <ul class="bot-control-items">{rest}</ul>
             </details>
         })}
@@ -480,6 +493,13 @@ fn row_view(state: BotControl, row: Row) -> AnyView {
     let notes: Vec<AnyView> = notes
         .map(|note| view! { <span class="weak">{note}</span> }.into_any())
         .collect();
+    let session = row.session.map(|href| {
+        view! {
+            <a href=href on:click=click_fn(move |_| state.open.set(false)) data-ui="bot-control-session">
+                "会話を開く"
+            </a>
+        }
+    });
     let acts = row.acts.into_iter();
     let acts: Vec<AnyView> = acts
         .map(|(name, ask)| {
@@ -497,7 +517,7 @@ fn row_view(state: BotControl, row: Row) -> AnyView {
         })
         .collect();
     let acts = (!acts.is_empty()).then(|| view! { <div class="actions">{acts}</div> });
-    view! { <li>{text}{notes}{acts}</li> }.into_any()
+    view! { <li>{text}{notes}{session}{acts}</li> }.into_any()
 }
 
 /// 帯の中身。

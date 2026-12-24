@@ -9,6 +9,7 @@ use deck_api::{
 };
 
 use crate::base::ClientError;
+use crate::route::session_href;
 
 /// 途中の段階を、短い間隔で聞く長さ。長く止まらないことがあるので、そのあとは間を空ける。届いたか分からない
 /// 要求も、この長さだけ待って何も変わらなければ、届いていないとみなす。
@@ -120,6 +121,8 @@ pub struct Row {
     pub notes: Vec<String>,
     /// 下に置くボタン（名前と、押したときに頼むこと）。
     pub acts: Vec<(&'static str, Ask)>,
+    /// 会話の画面の `href`。
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -148,6 +151,8 @@ pub struct Control {
     /// 途中の段階（か、届いたか分からない間）を初めて見た時刻（ミリ秒）。
     busy_from: Option<f64>,
 }
+
+const LOOKING: &str = "GitHub の今の状態を見ています…";
 
 const WIDENED: &str = "取り消すと残る範囲が増えました。もう一度確かめてください。";
 
@@ -306,7 +311,7 @@ impl Control {
                 )),
             });
             // 送り直している間の分は、その結果を `again` が欄に出す。
-            let sending = matches!(self.step, Step::Sending(..));
+            let sending = matches!(self.step, Step::Sending(Ask::Op(_), _));
             self.missed = (!reached && !sending).then(|| format!("{what}は、行われませんでした"));
             self.unsure = None;
         }
@@ -391,7 +396,9 @@ impl Control {
         let ask = Ask::Look(target);
         let command = ask.command(status, new_id(), "")?;
         self.step = Step::Sending(ask, Box::new(status.clone()));
-        self.message = Some(Message::Info("GitHub の今の状態を見ています…".into()));
+        if self.unsure.is_none() {
+            self.message = Some(Message::Info(LOOKING.into()));
+        }
         Some(command)
     }
 
@@ -434,9 +441,12 @@ impl Control {
             }
             _ => ask.command(seen, new_id(), note)?,
         };
+        // 止める・再開するが届いたか分からない間の注意は、項目への操作では消さない。
+        if matches!(ask, Ask::Op(_)) || self.unsure.is_none() {
+            self.message = None;
+            self.missed = None;
+        }
         self.step = Step::Sending(ask.clone(), seen.clone());
-        self.message = None;
-        self.missed = None;
         self.unread = false;
         Some(command)
     }
@@ -457,13 +467,20 @@ impl Control {
             return;
         }
         let gone = self.status.as_ref().is_some_and(|now| !ask.remains(now));
+        // 待っていた操作の結果が、この読み直しで分かったら、そちらを残す。
+        if self.missed.is_some() && !matches!(ask, Ask::Op(_)) {
+            return;
+        }
         let told = |text: &str| Some(Message::Info(text.into()));
         match ask {
             Ask::Op(_) => {}
             Ask::Look(_) if gone => {
                 self.message = told("終わっていたと分かったので、項目は自動で解けました。");
             }
-            Ask::Look(_) => self.message = None,
+            Ask::Look(_) => {
+                self.message
+                    .take_if(|m| matches!(m, Message::Info(text) if text == LOOKING));
+            }
             Ask::Close(_) if gone => self.message = told("書き込みを閉じました。"),
             Ask::Release(_) if gone => self.message = told("保護を解きました。"),
             Ask::Close(_) | Ask::Release(_) => {}
@@ -475,23 +492,21 @@ impl Control {
         if is_fenced(error) {
             return true;
         }
+        let on_item = matches!(
+            command.op,
+            BotOperation::ResolveHandoff | BotOperation::ResolveLocalHold
+        );
         self.message = Some(match error {
             ClientError::Api(_) => {
-                self.unsure = None;
+                if !on_item {
+                    self.unsure = None;
+                }
                 Message::Error(error.to_string())
             }
             // 項目への操作は、読み直せば、残っているかで分かる。
-            ClientError::Offline(_) | ClientError::Decode(_)
-                if matches!(
-                    command.op,
-                    BotOperation::ResolveHandoff | BotOperation::ResolveLocalHold
-                ) =>
-            {
-                Message::Warn(
-                    "操作が届いたか分かりません。項目が残っていたら、もう一度押してください。"
-                        .into(),
-                )
-            }
+            ClientError::Offline(_) | ClientError::Decode(_) if on_item => Message::Warn(
+                "操作が届いたか分かりません。項目が残っていたら、もう一度押してください。".into(),
+            ),
             // 応答を読めなかったときも、行われたかもしれない。
             ClientError::Offline(_) | ClientError::Decode(_) => {
                 self.unsure = Some(command.clone());
@@ -696,6 +711,7 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
                     .chain(seen)
                     .collect(),
                 acts,
+                session: item.session.as_ref().map(session_href),
             }
         });
         rows.collect::<Vec<_>>()
@@ -704,7 +720,7 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
         text: format!("{repo}#{pr}"),
         href: Some(format!("https://github.com/{repo}/pull/{pr}")),
         notes: vec![detail.to_owned()],
-        acts: vec![],
+        ..Row::default()
     };
     let withdrawn = status.withdrawn.iter();
     let late = status.late_auto_merge.iter();
@@ -793,6 +809,8 @@ mod tests {
             item_id: Some("item-1".into()),
             origin_generation: Some(2),
             blocks_pause: Some(true),
+            session: None,
+            outside: None,
             closing: None,
         }];
         status
@@ -1264,6 +1282,50 @@ mod tests {
         assert_eq!(control.band(), None);
     }
 
+    /// 止める・再開するが届いたか分からない間の注意は、項目への操作で消えない。
+    #[test]
+    fn an_operation_on_an_item_keeps_the_doubt_about_a_resume() {
+        let held = |phase, revision| {
+            let mut held = with_item(status(phase, revision));
+            held.unresolved[0].code = "bot_pause_manual_hold_required".into();
+            held.unresolved[0].blocks_pause = None;
+            held
+        };
+        let mut control = seeing(held(BotPhase::Paused, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.finish();
+        control.ask_for(Ask::Release("item-1".into()));
+        let release = control.start("見た", || "r".into()).unwrap();
+        assert!(text(&control).contains("遅れて再開される"));
+        let refused = ClientError::Api(ApiError {
+            kind: ApiErrorKind::Conflict,
+            message: "bot_pause_manual_hold_required: まだ動いている".into(),
+            hint: None,
+            approval_kind: None,
+        });
+        assert!(!control.failed(&release, &refused));
+        control.finish();
+        assert_eq!(
+            control.band(),
+            Some(Band::Unsure(
+                "bot を再開する操作が届いたか分かりません".into()
+            ))
+        );
+
+        // 取り消しが行われなかったと、今の状態を見る間に分かった。
+        let mut control = seeing(with_write(5, None));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.finish();
+        control.look("child-1".into(), || "l".into()).unwrap();
+        control.see(with_write(6, Some((390, "x"))));
+        control.landed();
+        control.finish();
+        assert!(text(&control).contains("停止を取り消す操作は、行われませんでした"));
+        assert!(control.missed.is_some());
+    }
+
     /// 操作の前に送った読み取りが、操作が通ったあとに遅れて返っても、通ったという知らせを消さない。
     #[test]
     fn a_read_sent_before_the_operation_does_not_hide_that_it_went_through() {
@@ -1413,7 +1475,7 @@ mod tests {
         held.unresolved[0].blocks_pause = None;
         let shown = sections(&held, time);
         assert_eq!(shown[0].title.as_deref(), Some("残っている保護（1 件）"));
-        assert!(shown[0].rows[0].notes[1].contains("終わっていれば解けます"));
+        assert!(shown[0].rows[0].notes[1].contains("Deck が確かめられれば"));
     }
 
     #[test]

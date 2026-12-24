@@ -13,7 +13,7 @@ use deck_agent::{BotStopRequest, STOP_DEADLINE, StartedBy, StopError, StopOp, St
 use deck_api::{
     ApiError, ApiErrorKind, AttentionItem, BotApprovalKind, BotControlCommand, BotControlResponse,
     BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope, DeckEvent, Ownership,
-    SessionId, SessionRole, SessionState, Timestamp,
+    SessionId, SessionRole, SessionState, Timestamp, without_code,
 };
 use deck_store::{BootRewrite, BotControlCommit, BotTable, StoreError};
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,7 @@ impl Default for BotRuntime {
 }
 
 /// 操作者。HTTP の入口は、トークンで認証できた要求と、Tailscale の利用者が Deck の画面から送った停止・再開・
-/// 取り消しを `Owner` にする。
+/// 取り消し・書き込みを閉じること・保護を解くことを `Owner` にする。
 /// 運用管理者（`Operator`）は、所有者が発行した grant の範囲だけ操作できる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotActor {
@@ -767,7 +767,50 @@ impl Service {
             }
             Err(_) => status.conditions.push("ledger_unreadable".into()),
         }
+        self.bot_show_runs(&mut status, state);
         status
+    }
+
+    /// 実行の項目に、どの会話か、別の端末の実行が残っているかを足す。
+    fn bot_show_runs(&self, status: &mut BotControlStatus, state: &BotState) {
+        let is_run = |i: &&Item| {
+            matches!(i.kind, ItemKind::Execution | ItemKind::LocalHold)
+                && i.status == ItemStatus::Open
+        };
+        let runs: HashSet<&str> = state
+            .items
+            .iter()
+            .filter(is_run)
+            .map(|i| i.reference.as_str())
+            .collect();
+        if runs.is_empty() {
+            return;
+        }
+        let port = self.bot_port();
+        // 読めなければ、会話の名前を出さないだけにする。
+        let sessions = lock(&self.inner)
+            .store
+            .state()
+            .map(|state| state.sessions)
+            .unwrap_or_default();
+        for view in &mut status.unresolved {
+            if !runs.contains(view.target.as_str()) {
+                continue;
+            }
+            view.session = sessions
+                .iter()
+                .map(|s| &s.id)
+                .find(|id| id.0 == view.target)
+                .cloned();
+            // 項目に残した分は、サービスの PC の実行が一緒に残っていると付かないので、今の登録も見る。
+            let far = port
+                .iter()
+                .flat_map(|port| port.outside_generations(&view.target))
+                .any(|g| !g.owner_confirmed);
+            if far {
+                view.outside = Some(true);
+            }
+        }
     }
 
     /// 制御状態を復元したか（起動の途中と、読めなかったときは偽）。
@@ -1372,8 +1415,9 @@ impl Service {
             conflict(
                 "bot_pause_manual_hold_required",
                 format!(
-                    "停止の証拠も、前の Service の実行が終わった証拠もない。{}",
-                    error.message
+                    "まだ動いているか、終わったと確かめられないので解けない。終わってからもう一度解くか、PC を再起動して\
+                     から解く（{}）",
+                    without_code(&error.message)
                 ),
             )
         })?;

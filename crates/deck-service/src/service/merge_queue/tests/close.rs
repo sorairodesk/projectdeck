@@ -132,7 +132,10 @@ fn a_write_sent_again_must_be_looked_at_again() {
         }
         assert_eq!(by_id(&h, &id).attempts.len(), 2, "{during}");
         h.wait(300);
-        assert!(refused(&h, &id).contains("先に今の状態を見る"), "{during}");
+        assert!(
+            refused(&h, &id).contains("もう一度、今の状態を見てから"),
+            "{during}"
+        );
         look(&h, &id);
         close(&h, &id).unwrap();
     }
@@ -154,7 +157,7 @@ fn the_owner_closes_a_label_whose_result_is_unknown() {
     // 見ていないか、送ってから5分たっていなければ閉じない。
     assert!(refused(&h, &id).contains("5分たっていない"));
     h.wait(300);
-    assert!(refused(&h, &id).contains("先に今の状態を見る"));
+    assert!(refused(&h, &id).contains("もう一度、今の状態を見てから"));
     let shown = look(&h, &id);
     for part in [
         "開いている",
@@ -186,7 +189,7 @@ fn the_owner_closes_a_label_whose_result_is_unknown() {
     look(&h, &id);
     // 見てから10分を過ぎたら、見直しから。
     h.wait(601);
-    assert!(refused(&h, &id).contains("先に今の状態を見る"));
+    assert!(refused(&h, &id).contains("もう一度、今の状態を見てから"));
     look(&h, &id);
     let closed = close(&h, &id).unwrap();
     assert!(closed.status.unresolved.is_empty(), "{closed:?}");
@@ -229,7 +232,7 @@ fn a_state_that_cannot_be_read_closes_nothing() {
     // PR #1 は GitHub にない。
     let shown = look(&h, &id);
     assert!(shown.contains("読めなかった"), "{shown}");
-    assert!(refused(&h, &id).contains("先に今の状態を見る"));
+    assert!(refused(&h, &id).contains("もう一度、今の状態を見てから"));
     h.open_pr(1);
     look(&h, &id);
     h.github.repo.lock().unwrap().prs.clear();

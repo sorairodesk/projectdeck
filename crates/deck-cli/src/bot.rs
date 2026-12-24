@@ -244,6 +244,9 @@ pub fn bot_release_command(
 fn item_lines(item: &BotUnresolvedView, with_remedy: bool, lines: &mut Vec<String>) {
     lines.push(format!("  - {}（{}）", item.title(), item.scope.label()));
     lines.push(format!("    {}", item.explain()));
+    if let Some(session) = &item.session {
+        lines.push(format!("    会話：{}", session.0));
+    }
     if with_remedy && let Some(remedy) = item.remedy() {
         lines.push(format!("    解き方：{remedy}"));
         if item.closing.is_some() {
@@ -372,6 +375,8 @@ mod tests {
             item_id: Some("item-1".into()),
             origin_generation: Some(1),
             blocks_pause: None,
+            session: None,
+            outside: None,
             closing: None,
         }
     }
@@ -577,7 +582,7 @@ mod tests {
                 "メモ：PR を手で直す",
                 "停止済みになるのを妨げているもの（1 件）",
                 "  - まだ動いている作業がある（Deck 全体）",
-                "    終わると、自動で停止済みになります。",
+                "    終わったと確かめられれば、自動で停止済みになります。",
             ]
         );
         assert_eq!(
