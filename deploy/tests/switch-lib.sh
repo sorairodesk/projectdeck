@@ -1,4 +1,4 @@
-# switch.sh・switch-pause.sh・switch-pause-held.sh・switch-pause-moved.sh・switch-side-files.sh が読み込む、偽の deck-service・systemctl と場面の用意。
+# switch.sh・switch-pause.sh・switch-pause-held.sh・switch-pause-moved.sh・switch-pause-off.sh・switch-side-files.sh が読み込む、偽の deck-service・systemctl と場面の用意。
 # 本物の deck-service と systemctl は使わず、偽物を渡す。待ち受けはこのPCの中の空いたポートだけ。
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

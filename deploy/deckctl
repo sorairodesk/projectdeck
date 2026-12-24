@@ -802,7 +802,7 @@ cmd_switch() {
                     if [ "$DRAIN_BUSY" = 0 ]; then drain_record switch; else drain_record interrupt; fi
                     note="$(drain_unstarted_note)"
                     [ -z "$note" ] || say "$note"
-                    say "${why}が、--force なので切り替える（$(drain_continues "$why")）"
+                    say "${why}が、--force なので切り替える（$(drain_continues)）"
                 else
                     drain_record postpone
                     drain_release
@@ -815,7 +815,7 @@ cmd_switch() {
                     local note
                     note="$(drain_unstarted_note)"
                     [ -z "$note" ] || say "$note"
-                    say "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。--force なので割り込んで切り替える（$(drain_continues "$(drain_hold_reason "$DRAIN_LAST")")）"
+                    say "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。--force なので割り込んで切り替える（$(drain_continues)）"
                 else
                     drain_record postpone
                     drain_release
@@ -1214,9 +1214,11 @@ except Exception:
     print("ドレインの様子を読めない")' "$1" "$HOLD_STOPPED"
 }
 
-# 切り替えたあと、止めた作業がどう続くか。bot の停止中は、次の版も続きを頼まない。
-drain_continues() { # <割り込めないわけか空>
-    if [ "$1" = "$HOLD_STOPPED" ]; then
+# 切り替えたあと、止めた作業がどう続くか。bot の停止中は、一時停止を使わなかったときも、次の版は続きを頼まない。
+drain_continues() {
+    local status="$DRAIN_LAST"
+    if [ -z "$DRAIN_PAUSE" ]; then status="$(drain_status)"; fi
+    if python3 -I -c 'import json,sys; sys.exit(json.loads(sys.argv[1])["can_pause"] is not False)' "$status" 2>/dev/null; then
         printf '止めた作業は、bot を再開すると次の版が続ける'
     else
         printf '次の版が同じ会話を続ける'
@@ -1475,15 +1477,17 @@ cmd_auto() {
     local last_commit last_result last_version tries=0 short="${commit:0:7}"
     # 待っている間に、手の rollback などで版が替わった。人が選んだ版を上書きしないよう、この commit には続けない。
     auto_moved() { # <前の版>
-        local now
+        local now how
         now="$(active_field version)"
         if [ "$now" = "${version:-}" ]; then
             auto_record "$commit" ok "手で $now に切り替わった" "version=$now" "pause_timeouts=" "pause_at=" "pause_version="
             say "待っている間に、手で $now に切り替わった"
             return 0
         fi
-        auto_record "$commit" blocked "待っている間に、手で $1 から $now に替わった" "version=${version:-}" "tries=$tries"
-        auto_notify "自動の切り替えをやめました" "main の $short への切り替えを待っている間に、手で $1 から $now に替わったので、続けない。次の commit が main に入れば、また自動で試す（同じ commit は deckctl auto --retry）。"
+        how="手で $1 から $now に替わった"
+        [ "$now" != "$1" ] || how="手で版が替わった（別の版を経て、今は $now）"
+        auto_record "$commit" blocked "待っている間に、$how" "version=${version:-}" "tries=$tries"
+        auto_notify "自動の切り替えをやめました" "main の $short への切り替えを待っている間に、${how}ので、続けない。次の commit が main に入れば、また自動で試す（同じ commit は deckctl auto --retry）。"
     }
     last_commit="$(auto_state commit)"
     last_result="$(auto_state result)"
@@ -1621,20 +1625,22 @@ cmd_auto() {
                 fi
             fi
         fi
-        local note
+        local note what
         if [ "$on_timeout" = interrupt ] && [ -z "$hold" ]; then
             drain_record interrupt
             note="$(drain_unstarted_note)"
             say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。割り込んで切り替える（次の版が同じ会話を続ける）${note:+。$note}"
             return 0
         fi
-        # 作業を止めたあとに切り替えられなくなった回は、6時間を過ぎていても見送る（bot が停止されたままなら、次の回は
-        # 一時停止を使わずに待つ）。
-        if [ "$status" != 4 ] && ((now - since >= hours * 3600)); then
+        # 作業を止めたあとに bot が停止された回は、6時間を過ぎていても見送る（次の回も停止中なら、一時停止を使わずに待つ
+        # ので、続かない）。
+        if { [ "$status" != 4 ] || [ "$hold" != "$HOLD_STOPPED" ]; } && ((now - since >= hours * 3600)); then
             drain_record interrupt
             note="$(drain_unstarted_note)"
-            say "作業中のセッション（$DRAIN_BUSY）が $hours 時間を過ぎても終わらない。割り込んで切り替える（$(drain_continues "$hold")）"
-            auto_notify "作業を割り込んで切り替えます" "main の $short へ、$hours 時間待っても作業中のセッションがあるので割り込んで切り替える。$(drain_continues "$hold")。$note"
+            what="作業中のセッションがある（$DRAIN_BUSY）"
+            [ "$status" != 4 ] || what="$hold"
+            say "$hours 時間を過ぎても${what}。割り込んで切り替える（$(drain_continues)）"
+            auto_notify "作業を割り込んで切り替えます" "main の $short へ、$hours 時間待っても${what}ので割り込んで切り替える。$(drain_continues)。$note"
             return 0
         fi
         drain_record postpone
@@ -1644,7 +1650,7 @@ cmd_auto() {
         if [ -n "$pause" ] && [ -z "$hold" ]; then
             counted=("pause_timeouts=$timeouts" "pause_at=$now" "pause_version=$from")
         fi
-        local what="上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）"
+        what="上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）"
         [ "$status" != 4 ] || what="作業を止めている間に、切り替えられなくなった"
         auto_record "$commit" busy "$what${hold:+。割り込む回数には数えない（$hold）}" \
             "busy_since=$since" "busy_told=$told" "postponed_at=$now" "tries=$((tries - 1))" ${counted[@]+"${counted[@]}"}

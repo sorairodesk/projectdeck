@@ -18,6 +18,14 @@ finishes() {
     wait "$waiting" || code=$?
     out="$(cat "$work/later")"
 }
+switched_by_hand() { # 手で別の版に替えて、また戻した（ロックを取っている間は deckctl を使えないので、記録だけを替える）
+    python3 -I - "$DECK_HOME/active.json" <<'PY'
+import json, sys
+active = json.load(open(sys.argv[1]))
+active["switched_at"] = "2000-01-01T00:00:00+00:00"
+json.dump(active, open(sys.argv[1], "w"))
+PY
+}
 gave_up() { # 戻した old のまま、同じ commit は --retry まで試さない
     runs old
     [ "$(active)" = old ] || fail "戻した版を上書きした"
@@ -67,18 +75,31 @@ exec 7>"$DECK_HOME/.lock"
 flock 7
 drains blocking=0
 begins "$waiting" "作業中のターンが終わったか"
-python3 -I - "$DECK_HOME/active.json" <<'PY'
-import json, sys
-active = json.load(open(sys.argv[1]))
-active["switched_at"] = "2000-01-01T00:00:00+00:00"
-json.dump(active, open(sys.argv[1], "w"))
-PY
+switched_by_hand
 exec 7>&-
 finishes
 [ "$code" = 0 ] || fail "失敗にした"
 [ "$(active)" = new ] || fail "替わった版を上書きした"
 [ "$(field result)" = blocked ] || fail "記録が $(field result)"
 grep -q "ドレインを解く" "$FAKE/log" || fail "解いていない"
+
+# ドレインの前にロックを待っている間。替わった版の作業を止めない。
+pause_scene moved_before_drain
+# 確かめが終わるところでロックを取り、auto がロックを待つところまで進める。
+printf '%s\n' 'echo 確かめ >>"$FAKE/log"; until [ -f "$FAKE/held" ]; do sleep 0.1; done' >"$FAKE/drill-hook"
+later auto
+begins "$waiting" "確かめ"
+exec 7>"$DECK_HOME/.lock"
+flock 7
+touch "$FAKE/held"
+rm "$FAKE/drill-hook"
+sleep 2
+switched_by_hand
+exec 7>&-
+finishes
+[ "$(field result)" = blocked ] || fail "記録が $(field result)"
+has "手で版が替わった（別の版を経て、今は new）"
+! grep -q "ドレイン {" "$FAKE/log" || fail "替わった版をドレインに入れた"
 
 # 待っている間に手で同じ版へ切り替えたら、やめたとは知らせない。
 pause_scene moved_same
