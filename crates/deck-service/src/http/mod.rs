@@ -49,6 +49,7 @@ mod auth;
 mod bot_control;
 mod calibration_stats;
 mod decision_explanation;
+mod delegation;
 mod devices;
 mod dot;
 mod export;
@@ -220,6 +221,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(limit_resume::routes())
         .merge(role_models::routes())
         .merge(start_stats::routes())
+        .merge(delegation::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
@@ -809,6 +811,7 @@ fn send_queue_routes() -> Router<Arc<Service>> {
     async fn update(
         State(service): State<Arc<Service>>,
         UrlPath(id): UrlPath<String>,
+        principal: Option<Extension<auth::Authenticated>>,
         headers: HeaderMap,
         payload: Body,
     ) -> Response {
@@ -822,7 +825,9 @@ fn send_queue_routes() -> Router<Arc<Service>> {
         };
         blocking(service, move |s| {
             let request = body(&headers, &payload)?;
-            json(s.update_queued_message(&QueuedMessageId(id), request)?)
+            let principal = principal.as_ref().map(|Extension(principal)| principal);
+            let person = person::sessions_person(s, &headers, principal);
+            json(s.update_queued_message(&QueuedMessageId(id), request, person)?)
         })
         .await
     }

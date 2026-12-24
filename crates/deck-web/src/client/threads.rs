@@ -1,13 +1,13 @@
 use deck_api::{
     AddTextPostRequest, AttachmentId, ConfirmDraftRequest, CreateTextThreadRequest, IdempotencyKey,
-    NewThread, ProjectId, SendRequest, ThreadAnchor, ThreadId, ThreadListPage, ThreadPage,
-    ThreadPost, ThreadPostId, ThreadRoute, ThreadSendOutcome, UpdateDraftRequest,
+    NewThread, ProjectId, SESSIONS_SCREEN, SendRequest, ThreadAnchor, ThreadId, ThreadListPage,
+    ThreadPage, ThreadPost, ThreadPostId, ThreadRoute, ThreadSendOutcome, UpdateDraftRequest,
 };
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Blob;
 
-use super::{ClientError, NO_TIMEOUT, json_call, json_text, offline, send};
+use super::{ClientError, NO_TIMEOUT, json_call, json_text, offline, screen_call, send};
 use crate::route;
 
 /// 企画のスレッドの一覧（`GET /v2/projects/{project}/threads`）。
@@ -153,9 +153,9 @@ pub async fn send_to_thread(
         interrupt: false,
         idempotency_key: key,
     })?;
-    json_call(
-        "POST",
+    screen_call(
         &route::api_path(ThreadRoute::SendThreadMessage, &[&thread.0]),
+        SESSIONS_SCREEN,
         Some(body),
     )
     .await

@@ -32,6 +32,9 @@ pub mod schedule_paths {
 pub const SCREEN_HEADER: &str = "x-deck-screen";
 /// 予定の口での [`SCREEN_HEADER`] の値。
 pub const SCHEDULES_SCREEN: &str = "schedules";
+/// 作業を始める口と、会話・スレッドへの発言の口での [`SCREEN_HEADER`] の値（#1455）。なくても受けるが、bot の停止中に
+/// 起こすのは、これの付いた画面の人の要求だけ。
+pub const SESSIONS_SCREEN: &str = "sessions";
 
 /// 企画ごとの予定の数の上限と、全部の上限。
 pub const SCHEDULES_PER_PROJECT: usize = 20;

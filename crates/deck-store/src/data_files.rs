@@ -60,6 +60,8 @@ pub const DATA_FILES: &[&str] = &[
     "start-waits.json",
     // 作業を始めた・待った・やめた記録（#484）。ほかから作り直せない。
     "start-log.jsonl",
+    // 利用者に聞かずに行った、bot の書き込みの記録（#236）。ほかから作り直せない。
+    "delegated-acts.jsonl",
     // Idea・Track に付けた計測の契約（#205）。ほかから作り直せない。
     "measurement-contracts.json",
     // 候補ごとの計測の結果と判定（#205）。計ったときの契約の写しつきで、ほかから作り直せない。

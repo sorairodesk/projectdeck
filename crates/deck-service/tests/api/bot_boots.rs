@@ -319,7 +319,7 @@ async fn items_of_an_earlier_boot_are_resolved_only_when_every_boot_since_has_en
         let (h, port) = place.start(&now);
         assert_eq!(left(&h), [run(), alive(1)]);
         // 停止中でも、利用者の作業は起きる。
-        port.set_fence(false);
+        port.set_fence(deck_agent::Fence::Open);
         port.register(run_of("other", StartedBy::Manual, FakeSupervisor::alive()))
             .unwrap();
         assert_eq!(left(&h), [run(), alive(1)]);
@@ -330,7 +330,7 @@ async fn items_of_an_earlier_boot_are_resolved_only_when_every_boot_since_has_en
     let (h, port) = place.start(&last);
     // 元の起動が終わっていても、間の起動が残っていれば解消しない。
     assert_eq!(left(&h), [run(), alive(2)]);
-    port.set_fence(false);
+    port.set_fence(deck_agent::Fence::Open);
     let again = FakeSupervisor::alive();
     port.register(run_of("w", StartedBy::Bot, again.clone()))
         .unwrap();

@@ -1,11 +1,13 @@
 //! 始めるのを待っている作業の控え（`<data_dir>/start-waits.json`、#484）。
 //!
 //! 待ちそのものは、Track の自動の開始（`track_order.rs`）と待ち行列（`start_queue.rs`）にある。ここには、Track ごとに
-//! 次の3つだけを置く。
+//! 次の4つだけを置く。
 //!
 //! - **わけと時刻**（[`Wait`]）：待ち始めた時刻、今のわけ、わけごとに待った秒数。わけが変わったときだけ書く。
 //! - **利用者の印**（[`Mark`]）：利用者が決めた待ちか。つなぐ Issue と指示に結び、どちらかが変われば効かない。
 //! - **足した前の Track**（`added`）：区画がふさがっていて Deck が足したもの。利用者が置いた順番と見分ける（#1668）。
+//! - **聞かずに受けた頼みの印**（[`Unasked`]）：自動の開始を待つ分。始めたときに、記録（`delegated_acts.rs`）の待ちの
+//!   行と結ぶ。順番待ちの分は `start_queue.rs` が持つ（同じ Track が両方で待つことがある）。
 //!
 //! このファイルを失っても待ちは続く。わけは次に見たときから数え直し、印は付いていないものとみなす。
 //!
@@ -16,7 +18,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use deck_api::{ProjectId, StartWait, Timestamp, Track, TrackId, TrackItem, WorkRef};
+use deck_api::{ActBasis, ProjectId, StartWait, Timestamp, Track, TrackId, TrackItem, WorkRef};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -83,6 +85,22 @@ struct Mark {
     adopted: bool,
 }
 
+/// 利用者に聞かずに受けて、待っている頼み（#236）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Unasked {
+    /// 記録の行の ID。
+    pub(super) act: String,
+    pub(super) basis: ActBasis,
+}
+
+/// 自動の開始を待つ、聞かずに受けた頼み。指示が変われば、別の頼みになったので効かない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct UnaskedAuto {
+    #[serde(flatten)]
+    unasked: Unasked,
+    prompt: String,
+}
+
 /// 指示の指紋。指示がなければ空の指示と同じ。
 fn fingerprint(prompt: Option<&str>) -> String {
     Sha256::digest(prompt.unwrap_or_default().trim().as_bytes())
@@ -122,6 +140,12 @@ struct Kept {
         skip_serializing_if = "Option::is_none"
     )]
     added: Option<Vec<TrackId>>,
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unasked: Option<UnaskedAuto>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -284,11 +308,32 @@ impl StartWaits {
 
     /// `track` を始めたか、待つのをやめた。わけと印を消し、わけごとに待った秒数を返す。待っていなければ空。足した前の
     /// Track は、`after` に残っている間は残す（`lane_lock.rs` の `drop_stale_lane_waits` が外す）。
+    /// 聞かずに受けた頼みの印も残す（頼み直しが先に始まっても、自動の開始はまだ待っていることがある）。
     pub(super) fn finish(&mut self, track: &TrackId, now: Timestamp) -> WaitedBy {
         let wait = self.tracks.get(track).and_then(|kept| kept.wait.as_ref());
         let waited = wait.map(|wait| wait.waited(now)).unwrap_or_default();
         self.change(track, |kept| (kept.wait, kept.mark) = (None, None));
         waited
+    }
+
+    /// `track` の今の自動の開始が、聞かずに受けた頼みかを残す（`None` なら印を外す）。
+    pub(super) fn set_unasked(&mut self, track: &Track, unasked: Option<Unasked>) {
+        let auto = track.auto_start.as_ref();
+        let prompt = fingerprint(auto.and_then(|auto| auto.prompt.as_deref()));
+        self.change(&track.id, |kept| {
+            kept.unasked = unasked.map(|unasked| UnaskedAuto { unasked, prompt });
+        });
+    }
+
+    pub(super) fn drop_unasked(&mut self, track: &TrackId) {
+        self.change(track, |kept| kept.unasked = None);
+    }
+
+    /// `track` の今の自動の開始が、聞かずに受けた頼みなら、その印。
+    pub(super) fn unasked(&self, track: &Track) -> Option<&Unasked> {
+        let kept = self.tracks.get(&track.id)?.unasked.as_ref()?;
+        let auto = track.auto_start.as_ref()?;
+        (kept.prompt == fingerprint(auto.prompt.as_deref())).then_some(&kept.unasked)
     }
 
     /// 利用者が決めた待ちだと残す。`adopted` は、今、採用の列にあるか。
@@ -307,12 +352,13 @@ impl StartWaits {
                 prompt: fingerprint(prompt),
                 adopted,
             });
+            kept.unasked = None;
         });
     }
 
-    /// 利用者の印を外す。
+    /// 利用者が自動の開始を書き直したので、前の印をどれも外す。
     pub(super) fn unmark(&mut self, track: &TrackId) {
-        self.change(track, |kept| kept.mark = None);
+        self.change(track, |kept| (kept.mark, kept.unasked) = (None, None));
     }
 
     /// 利用者が「作業を始める」を1件ずつ許可した自動の開始なら、許可した Issue。許可してから指示が変わったか、

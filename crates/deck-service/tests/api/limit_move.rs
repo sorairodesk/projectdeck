@@ -9,6 +9,7 @@ use deck_agent::{
     RateLimitSource, StartedBy,
 };
 use deck_service::ClaudeAccounts;
+use deck_store::BotControlStore;
 
 /// 名前のあるアカウントは、フォルダがあってログイン済み（`team` だけは、答えを決められる）。
 pub(crate) struct Login(pub(crate) LoginState);
@@ -24,7 +25,7 @@ impl LoginCheck for Login {
 
 pub(crate) const HERE: &str = "server";
 pub(crate) const FULL: &str = "You've hit your session limit · resets 3:45pm";
-const TEAM_FIRST: &str = r#"["team", "default"]"#;
+pub(crate) const TEAM_FIRST: &str = r#"["team", "default"]"#;
 
 pub(crate) fn enable(h: &Harness, order: &str, others: LoginState) {
     let text = format!(
@@ -485,6 +486,12 @@ async fn a_waiting_move_survives_a_restart() {
     look(&h);
     assert_eq!(starts(&h).len(), 1);
     assert_eq!(account_of(&last_start(&h)), "default");
+    // 移した先の会話も、bot の会話と分かるように、起動元を残す（#1455）。
+    let store = deck_store::SqliteStore::open(location.clone()).unwrap();
+    let table = deck_store::BotTable::SessionOrigins;
+    let row = store.bot_doc(table, &last_session(&h).0).unwrap().unwrap();
+    let row: serde_json::Value = serde_json::from_str(&row).unwrap();
+    assert!(row["bot"].is_string() || row["bot_work"] == true, "{row}");
     assert_eq!(state_of(&h, &first).await, SessionState::Done);
     assert_eq!(told(&h, "始め直さないで") + told(&h, "閉じました"), 0);
 }

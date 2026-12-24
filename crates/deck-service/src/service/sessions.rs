@@ -140,6 +140,8 @@ pub(super) struct StartOptions<'a> {
     pub asked: AskedBy<'a>,
     /// 起こす bot（dot）。あれば、最初に動く前に起動元として保存する（#773）。
     pub bot_origin: Option<&'a CoordinatorId>,
+    /// Deck の画面を開いている人が始めるか。bot の停止中も始める（#1455）。
+    pub person: bool,
 }
 
 /// 発言を渡した結果。再送の鍵と一緒に残す。前の版は `unconfirmed` を読まず、渡したものとして返す。
@@ -555,6 +557,12 @@ impl Service {
         } else {
             None
         };
+        // 起動元の行のない bot の会話は、起動し直すと利用者の会話と見分けられない。起こす前に残す（#1455）。
+        if spec.started_by == StartedBy::Bot && spec.session_id.is_none() {
+            let id = deck_agent::new_session_id().map_err(agent_error)?;
+            self.note_bot_work(&id)?;
+            spec.session_id = Some(id);
+        }
         // 別の端末で動かすセッションには渡さない（フォルダはサービスの PC のパス）。
         if spec.remote.is_none() && spec.env.is_empty() {
             spec.env = self.gh_env(&targets);
@@ -634,7 +642,12 @@ impl Service {
         })
     }
 
-    pub fn start_session(&self, request: StartSessionRequest) -> Result<SessionResponse, ApiError> {
+    /// `person` は、Deck の画面を開いている人の要求か（#1455）。
+    pub fn start_session(
+        &self,
+        request: StartSessionRequest,
+        person: bool,
+    ) -> Result<SessionResponse, ApiError> {
         let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(SessionRoute::StartSession, "", &request);
         let key = request.idempotency_key.clone();
@@ -658,6 +671,7 @@ impl Service {
                 StartOptions {
                     asked: AskedBy::User,
                     bot_origin: None,
+                    person,
                 },
             )?;
             self.user_started(runtime.as_ref(), &response.session);
@@ -696,7 +710,11 @@ impl Service {
         own: Chosen,
         options: StartOptions<'_>,
     ) -> Result<SessionResponse, ApiError> {
-        let StartOptions { asked, bot_origin } = options;
+        let StartOptions {
+            asked,
+            bot_origin,
+            person,
+        } = options;
         let by = match asked {
             AskedBy::User => StartedBy::Manual,
             AskedBy::Bot(_) => StartedBy::Bot,
@@ -841,6 +859,7 @@ impl Service {
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
         // 起動の記録の `Manual` は、停止しても止めない起動。利用者が画面から始めたものだけ。
         spec.started_by = by;
+        spec.by_person = person;
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
@@ -869,10 +888,12 @@ impl Service {
         Ok(response)
     }
 
+    /// `person` は、Deck の画面を開いている人の要求か（#1455）。元が bot の会話でも、新しい会話は利用者のもの。
     pub fn fork_session(
         &self,
         id: &SessionId,
         request: ForkSessionRequest,
+        person: bool,
     ) -> Result<SessionResponse, ApiError> {
         let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(SessionRoute::ForkSession, &id.0, &request);
@@ -918,6 +939,7 @@ impl Service {
             let mut spec = launch_spec(role, cwd.into(), start, request.prompt);
             // fork は利用者が画面から始める。
             spec.started_by = StartedBy::Manual;
+            spec.by_person = person;
             spec.permission_mode = self.permission_mode_for(role);
             spec.risk_policy = self.risk_policy_for(role);
             spec.remote = remote;
@@ -976,16 +998,21 @@ impl Service {
 
     /// 会話へ発言を送る。同じ鍵の再送は、前と同じ結果を返す。届いたか分からないまま終わった鍵も、もう一度は
     /// 書かずに「分からない」と返す（書いた分が遅れて届くと、2回になる。#487）。
+    ///
+    /// `person` は、Deck の画面を開いている人の発言か。止まっている会話を、bot の停止中も起こす（#1455）。
     pub fn send_message(
         &self,
         id: &SessionId,
         request: SendRequest,
+        person: bool,
     ) -> Result<SendOutcome, ApiError> {
         let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(SessionRoute::SendMessage, &id.0, &request);
         let target = deck_store::QueueTarget::Session(id.clone());
         // 順番待ちに足した発言の画像。印は、鍵と一緒に保存できたあとに置く（#804）。
         let mut kept = None;
+        // 順番待ちに足した行。
+        let mut added = None;
         let (handed, duplicate) = self.once_sending(&request.idempotency_key, print, || {
             // dot は定期整理の途中に割り込まないように、dot の窓口で受ける。
             if self.owned_session(id)?.role == Some(SessionRole::Coordinator) {
@@ -1007,7 +1034,11 @@ impl Service {
             }
             // 作業フォルダの worktree をチェックポイントへ戻している間は、送らず並べもしない。
             self.ensure_not_restoring(id)?;
-            let row = || self.queue_row(target.clone(), &text, &request.idempotency_key);
+            let mut row = || {
+                let row = self.queue_row(target.clone(), &text, &request.idempotency_key);
+                added = Some(row.id.clone());
+                row
+            };
             // ドレインの間は起こさずにためる。切り替えたあとの版が、起こし直して渡す。
             if self.draining() {
                 kept = Some(prepared);
@@ -1015,14 +1046,15 @@ impl Service {
             }
             // 版の切り替えで止めた会話に枠がなければ、プールの順番待ちに入れず、続きの知らせと一緒に渡せるまで
             // 保存先にためる（#1237）。
-            if lock(&self.dot_workers).paused(id).is_some() && !runtime.can_run_now(id) {
+            let noted = lock(&self.dot_workers).paused(id).is_some();
+            if noted && !runtime.can_run_now(id) {
                 kept = Some(prepared);
                 return Ok((queued().into(), Some(row())));
             }
             // 前の実行が持っていたセッションは、同じ会話を `--resume` で起こし直してから送る。
             let state = match state {
                 SessionState::Unknown => {
-                    self.revive_if_unknown(runtime.as_mut(), id, StartedBy::Manual)?;
+                    self.revive_if_unknown(runtime.as_mut(), id, StartedBy::Manual, person)?;
                     self.owned_session(id)?.state
                 }
                 state => state,
@@ -1041,10 +1073,10 @@ impl Service {
                 return Ok((queued().into(), Some(row())));
             }
             let sent = self.send_noting_by(runtime.as_mut(), id, &text, |runtime, text| {
-                if now {
-                    runtime.send_now(id, text, &[])
-                } else {
-                    runtime.send(id, text)
+                match (person, now) {
+                    (true, now) => runtime.send_by_person(id, text, now),
+                    (false, true) => runtime.send_now(id, text, &[]),
+                    (false, false) => runtime.send(id, text),
                 }
             });
             // 届いていれば利用者が進めたので、古い続きを頼まない（#1186）。
@@ -1063,6 +1095,12 @@ impl Service {
             return Err(agent_error(AgentError::DeliveryUnknown));
         }
         let mut outcome = handed.outcome;
+        if person
+            && !duplicate
+            && let Some(row) = added
+        {
+            self.note_person_row(runtime.as_mut(), id, row);
+        }
         self.mark_queued_attachments(&target, &request, kept, duplicate);
         // 発言はもう渡したので、ここの失敗では断らない（送り直すと2回届く）。
         if !duplicate && let Err(error) = self.user_moved(id) {

@@ -1,11 +1,9 @@
-//! 事実を `charter.rs` に寄せても、答えが前と同じこと（設計の9章の6・7）。
+//! bot の書き込みを聞くか、どの決まりで聞かずに行うかと、越えない線。
 
 use serde_json::json;
 
 use super::*;
 use crate::service::cloud::answer_line::{By, refusal};
-
-mod before;
 
 const COLUMNS: [Column; 5] = [
     Column::Idea,
@@ -377,85 +375,81 @@ fn risks() -> [Option<RiskTier>; 4] {
     ]
 }
 
-/// bot が頼んだとき：操作 × Track の列 × 見る設定（`dot_enqueue` を含む）× 企画の設定 × 使っていいよ。
+/// 通るのは、見る設定が全部の企画で「自動」のときと、「使っていいよ」の間に作業を始めるときだけ。両方なら設定の方を
+/// 根拠にする。採用していない作業は、どれでも聞く。
 #[test]
-fn what_the_bot_asks_is_judged_as_before() {
+fn what_passes_names_the_rule_that_let_it() {
     let one = [ProjectId("p".into())];
     let two = [ProjectId("other".into()), ProjectId("p".into())];
     let projects: [Option<&[ProjectId]>; 4] = [None, Some(&[]), Some(&one), Some(&two)];
     let mut seen = std::collections::BTreeSet::new();
     for place in places() {
         let mut state = state(place);
+        let adopted = matches!(
+            place,
+            Place::In(Column::Todo | Column::InProgress | Column::Preview)
+        );
         for (approvals, ideas) in settings() {
+            let manual = approvals[0].manual.clone();
+            let idea_auto = ideas.first().map(|s| s.mode) == Some(ApprovalMode::Auto);
             state.dot_approvals = approvals;
             state.idea_issue_settings = ideas;
             for write in &writes() {
+                // 1番の Issue だけが、比べる Track につながっている。
+                let unadopted = matches!(write, DotWrite::StartSession { work, .. }
+                    if !(adopted && work.issue == IssueNumber(1)));
                 for gate in gates() {
                     for projects in projects {
+                        // 企画 `other` は、作業の種類はどれも「自動」で、Issue を作るのは未設定（手動）。
+                        let own = projects.is_some_and(|p| p.contains(&one[0]));
+                        let other = projects.is_some_and(|p| p.len() == 2);
+                        let by_setting = match gate {
+                            Gate::Kind(kind) => {
+                                projects.is_some() && !(own && manual.contains(&kind))
+                            }
+                            Gate::IdeaIssue => projects.is_some() && (!own || idea_auto) && !other,
+                            Gate::Enqueue { auto } => auto,
+                            Gate::Always => false,
+                        };
                         for go_ahead in [false, true] {
-                            let old = before::judge(write, gate, projects, &state, go_ahead);
-                            let new = judge(write, gate, projects, &state, || go_ahead);
+                            let starts = matches!(gate, Gate::Kind(DotWriteKind::StartSession));
+                            let expected = if unadopted {
+                                Verdict::AskToAdopt
+                            } else if by_setting && matches!(gate, Gate::Enqueue { .. }) {
+                                Verdict::Pass(ActBasis::DotEnqueue)
+                            } else if by_setting {
+                                Verdict::Pass(ActBasis::ProjectSetting)
+                            } else if go_ahead && starts && projects.is_some() {
+                                Verdict::Pass(ActBasis::GoAhead)
+                            } else {
+                                Verdict::Ask
+                            };
+                            let found = judge(write, gate, projects, &state, || go_ahead);
                             assert_eq!(
-                                new, old,
+                                found, expected,
                                 "{write:?} / Track {place:?} / {gate:?} / 企画 {projects:?} / 使っていいよ {go_ahead} / {:?} / {:?}",
                                 state.dot_approvals, state.idea_issue_settings,
                             );
-                            seen.insert((op(write), format!("{old:?}")));
+                            seen.insert(format!("{found:?}"));
                         }
                     }
                 }
             }
         }
     }
-    for write in &writes() {
-        for verdict in ["Pass", "Ask"] {
-            let seen = seen.contains(&(op(write), verdict.into()));
-            assert!(seen, "{} が {verdict} になる組を試していない", op(write));
-        }
-    }
-    assert!(seen.contains(&("start_session".into(), "AskToAdopt".into())));
+    assert_eq!(seen.len(), 5, "{seen:?}");
 }
 
-/// 夜の答えと、窓口からの答え：操作 × Track の列 × 頼んだ bot × 段階。断るわけの文も同じ。
+/// 種類の名前が、保存する形（`op`）とずれない。
 #[test]
-fn what_may_be_answered_for_the_user_is_the_same_as_before() {
-    let night = By::Overnight { ends: at(30_000) };
+fn the_kind_is_named_as_it_is_stored() {
     let mut seen = std::collections::BTreeSet::new();
-    for place in places() {
-        let state = state(place);
-        for write in &writes() {
-            assert_eq!(risk(write), before::risk(write), "{write:?}");
-            let preview = serde_json::to_string(write).unwrap();
-            for dot in ["dot-p", "dot-all", "知らない"] {
-                for risk in risks() {
-                    let item = ask(Some(preview.clone()), dot, risk);
-                    for by in [By::Gateway, night] {
-                        let old = before::refusal(&item, &state, &dots(), by);
-                        let new = refusal(&item, &state, &dots(), by, at(1000));
-                        assert_eq!(
-                            new, old,
-                            "{write:?} / Track {place:?} / {dot} / {risk:?} / {by:?}"
-                        );
-                        seen.insert((op(write), old.is_none()));
-                    }
-                }
-            }
-        }
-    }
     for write in &writes() {
-        assert!(seen.contains(&(op(write), false)), "{}", op(write));
-        // キューに入れるのと Deck の不具合の報告は、いつも利用者を待つ。
-        let always_waits = matches!(
-            write,
-            DotWrite::EnqueuePr { .. } | DotWrite::ReportDeckIssue { .. }
-        );
-        assert_eq!(
-            seen.contains(&(op(write), true)),
-            !always_waits,
-            "{}",
-            op(write)
-        );
+        let name = serde_json::to_value(super::op(write)).unwrap();
+        assert_eq!(name, op(write));
+        seen.insert(super::op(write));
     }
+    assert!(seen.into_iter().eq(BotOp::ALL));
 }
 
 /// 判断待ちに添える段階が、企画の設定で見せる段階（deck-api）とずれない。
@@ -494,6 +488,48 @@ fn the_project_is_found_by_the_request_or_the_session() {
     assert_eq!(unknown, Some(Limit::NotOwnWork), "企画が分からない");
 }
 
+/// 精査を書いてよいのは、頼んだ bot の企画の Issue だけ。企画を持たない bot なら、Deck の Issue のどれでも。
+#[test]
+fn a_review_stays_within_the_bots_project() {
+    let write = DotWrite::ReviewIdea {
+        project: ProjectId("p".into()),
+        track: TrackId("t".into()),
+        issues: vec![issue(9)],
+        recommend: IdeaRecommendation::Adopt,
+        text: "精査".into(),
+    };
+    let text = serde_json::to_string(&write).unwrap();
+    let state = state(Place::In(Column::Idea));
+    let found = |dot| limit_of(&ask(Some(text.clone()), dot, None), &state, &dots());
+    assert_eq!(found("dot-p"), Some(Limit::OthersIssue));
+    assert_eq!(found("dot-all"), None);
+}
+
+/// Issue を足す Track が、頼んだあとでなくなっていたら、利用者を待つ。Idea の Track に足すのは待たない。
+#[test]
+fn an_issue_for_a_track_that_is_gone_waits() {
+    let write = |track: &str| DotWrite::CreateIssue {
+        project: ProjectId("p".into()),
+        repo: Some(repo()),
+        title: "題".into(),
+        body: "本文".into(),
+        idea: None,
+        track: Some(TrackId(track.into())),
+        adopted_track: false,
+    };
+    let state = state(Place::Gone);
+    let found = |track: &str| {
+        let item = ask(
+            Some(serde_json::to_string(&write(track)).unwrap()),
+            "dot-p",
+            None,
+        );
+        limit_of(&item, &state, &dots())
+    };
+    assert_eq!(found("t"), Some(Limit::TrackChanged));
+    assert_eq!(found("idea"), None);
+}
+
 /// 知らない種類、中身を読めないものは、聞く側になる。
 #[test]
 fn what_cannot_be_read_waits_for_the_user() {
@@ -522,7 +558,6 @@ fn what_cannot_be_read_waits_for_the_user() {
             for by in [By::Gateway, By::Overnight { ends: at(30_000) }] {
                 let new = refusal(&item, &state, &dots(), by, at(1000));
                 assert!(new.is_some(), "{preview:?} / {risk:?} / {by:?}");
-                assert_eq!(new, before::refusal(&item, &state, &dots(), by));
             }
         }
     }

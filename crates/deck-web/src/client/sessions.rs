@@ -1,14 +1,14 @@
 use deck_api::{
     AgentList, AttachmentId, AttachmentRef, BindingRequest, BlockBody, BlockId, ChatPage,
     Checkpoint, CheckpointList, CreateCheckpointRequest, Detail, IdempotencyKey, MessagePage,
-    RestoreCheckpointOutcome, RestoreCheckpointRequest, SendOutcome, SendRequest, SessionDiff,
-    SessionId, SessionResponse, SessionRoute, SpanQuery, StartSessionRequest, TraceList,
-    WorkBinding, trace_paths,
+    RestoreCheckpointOutcome, RestoreCheckpointRequest, SESSIONS_SCREEN, SendOutcome, SendRequest,
+    SessionDiff, SessionId, SessionResponse, SessionRoute, SpanQuery, StartSessionRequest,
+    TraceList, WorkBinding, trace_paths,
 };
 
 use super::{
     ClientError, detail_param, fetch, json_call, json_call_within, json_text, offline,
-    response_text,
+    response_text, screen_call, screen_call_within,
 };
 use crate::route;
 use wasm_bindgen::JsValue;
@@ -49,12 +49,12 @@ pub async fn fetch_trace_spans(query: &SpanQuery) -> Result<TraceList, ClientErr
 /// 起動は、作業用では worktree の用意と GitHub からの取得を待つ。
 const START_TIMEOUT_MS: u32 = 90_000;
 
-/// セッションを起動する（`POST /v2/sessions`）。
+/// セッションを起動する（`POST /v2/sessions`）。画面の印があるので、bot の停止中も始められる（#1455）。
 pub async fn start_session(request: &StartSessionRequest) -> Result<SessionResponse, ClientError> {
     let body = json_text(request)?;
-    json_call_within(
-        "POST",
+    screen_call_within(
         SessionRoute::StartSession.path(),
+        SESSIONS_SCREEN,
         Some(body),
         START_TIMEOUT_MS,
     )
@@ -132,9 +132,9 @@ pub async fn send_message(
         interrupt,
         idempotency_key: key,
     })?;
-    json_call(
-        "POST",
+    screen_call(
         &route::api_path(SessionRoute::SendMessage, &[&session.0]),
+        SESSIONS_SCREEN,
         Some(body),
     )
     .await

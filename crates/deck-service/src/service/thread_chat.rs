@@ -73,11 +73,12 @@ impl Service {
         Ok(page.messages.into_iter().find(|m| m.seq == at.seq))
     }
 
-    /// `POST /v2/threads/{thread}/messages`。
+    /// `POST /v2/threads/{thread}/messages`。`person` は、Deck の画面を開いている人の発言か（#1455）。
     pub fn send_thread_message(
         &self,
         id: &ThreadId,
         request: SendRequest,
+        person: bool,
     ) -> Result<ThreadSendOutcome, ApiError> {
         if request.interrupt {
             return Err(invalid("「今すぐ伝える」は作業のセッションだけで使える"));
@@ -95,16 +96,20 @@ impl Service {
             let (session, text) = match &page.session {
                 Some(session) => {
                     self.ensure_not_restoring(session)?;
-                    self.wake(runtime.as_mut(), session)?;
+                    self.wake(runtime.as_mut(), session, person)?;
                     (session.clone(), body.clone())
                 }
                 None => {
-                    let session = self.start_thread_session(runtime.as_mut(), &page)?;
+                    let session = self.start_thread_session(runtime.as_mut(), &page, person)?;
                     let text = format!("{}\n\n{body}", self.thread_lead(&page));
                     (session, text)
                 }
             };
-            let outcome = runtime.send(&session, &text).map_err(agent_error)?;
+            let outcome = match person {
+                true => runtime.send_by_person(&session, &text, false),
+                false => runtime.send(&session, &text),
+            }
+            .map_err(agent_error)?;
             self.mark_attachments_sent(&prepared);
             self.pump_locked(runtime.as_mut());
             Ok((ThreadSendOutcome { session, outcome }, Vec::new()))
@@ -114,7 +119,12 @@ impl Service {
     }
 
     /// プロセスが終わっているスレッドのセッションを、`--resume` で起動し直す。
-    fn wake(&self, runtime: &mut dyn AgentRuntime, id: &SessionId) -> Result<(), ApiError> {
+    fn wake(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        person: bool,
+    ) -> Result<(), ApiError> {
         if runtime.live_sessions().contains(id) {
             return Ok(());
         }
@@ -131,6 +141,7 @@ impl Service {
         let mut spec = launch_spec(SessionRole::Chat, cwd.into(), start, None);
         // スレッドの会話は、利用者の発言で起こす。
         spec.started_by = StartedBy::Manual;
+        spec.by_person = person;
         spec.env = self.gh_env_of_session(id);
         // 層の決め方は `revive.rs` と同じ。
         let source = if saved.model.is_some() {
@@ -159,6 +170,7 @@ impl Service {
         &self,
         runtime: &mut dyn AgentRuntime,
         page: &ThreadPage,
+        person: bool,
     ) -> Result<SessionId, ApiError> {
         let target = match &page.anchor.channel {
             ChannelRef::Project(id) => BindingTarget::Project(id.clone()),
@@ -209,6 +221,7 @@ impl Service {
         };
         let mut spec = launch_spec(SessionRole::Chat, cwd, start, None);
         spec.started_by = StartedBy::Manual;
+        spec.by_person = person;
         let fallback = self.role_now(SessionRole::Chat);
         let (model, source) = [
             (own.model.clone(), ModelSource::Request),

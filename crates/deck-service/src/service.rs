@@ -137,6 +137,8 @@ pub use decision_explanation::{
     PRESENTATION_REQUIRED, SCOPE_NOT_SUPPORTED, SCOPE_ROUTE_CONFLICT, is_unprocessable,
 };
 mod decision_packs;
+mod delegated_acts;
+mod delegation;
 mod lane_lock;
 mod lane_plan;
 mod limit_move;
@@ -191,6 +193,7 @@ mod track_places;
 mod tracks;
 mod ui_pick;
 mod update_pause;
+mod user_run;
 mod vault;
 mod waiting;
 mod weekly_review;
@@ -328,6 +331,8 @@ pub struct Service {
     start_policy: Mutex<start_gate::PolicyFile>,
     /// 作業を始めた・待った記録（`start_log.rs`、#484）。
     start_log_file: PathBuf,
+    /// 聞かずに行った bot の書き込みの記録（`delegated_acts.rs`、#236）。
+    delegated_acts_file: PathBuf,
     /// 始めるのを待っている作業の控え（`start_waits.rs`、#484）。ほかのロックを持ったまま取ってよい。
     start_waits: Mutex<start_waits::StartWaits>,
     /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
@@ -670,9 +675,9 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         | AgentError::DescendantsRunning
         | AgentError::NotReaped
         | AgentError::InputStuck
-        | AgentError::Fenced => ApiErrorKind::Conflict,
+        | AgentError::Fenced(_) => ApiErrorKind::Conflict,
         // 送ったかもしれないので、送り直してよい失敗にしない（#773）。
-        AgentError::DeliveryUnknown => ApiErrorKind::Internal,
+        AgentError::DeliveryUnknown | AgentError::BotWorkUnrecorded(_) => ApiErrorKind::Internal,
         AgentError::Spawn(_)
         | AgentError::LaunchedThenFailed { .. }
         | AgentError::Io(_)
@@ -978,6 +983,7 @@ impl Service {
                 data_dir.join(start_gate::START_POLICY_FILE),
             )),
             start_log_file: data_dir.join(start_log::START_LOG_FILE),
+            delegated_acts_file: data_dir.join(delegated_acts::DELEGATED_ACTS_FILE),
             start_waits: Mutex::new(start_waits::StartWaits::open(
                 data_dir.join(start_waits::START_WAITS_FILE),
             )),

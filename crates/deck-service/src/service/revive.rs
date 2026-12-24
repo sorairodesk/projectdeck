@@ -67,11 +67,13 @@ impl Service {
     /// 起こし直す。それ以外のときは何もしない。`runtime` のロックを持ったまま呼ぶ。
     ///
     /// `by` は起こし直す側（#773）。bot が起こした会話は、利用者の発言で起こし直しても bot の実行のままにする。
+    /// `person` は、Deck の画面を開いている人の発言を渡すためか。利用者の会話なら、bot の停止中も起こす（#1455）。
     pub(crate) fn revive_if_unknown(
         &self,
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
         by: StartedBy,
+        person: bool,
     ) -> Result<(), ApiError> {
         if runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id) {
             return Ok(());
@@ -84,6 +86,9 @@ impl Service {
         }
         if session.state != SessionState::Unknown {
             return Ok(());
+        }
+        if person {
+            self.refuse_bot_session_while_paused(id)?;
         }
         // 起こすと、前の起動の裏の作業のことが分からなくなるので、先に見る（#1237）。
         self.settle_lost(runtime, id);
@@ -136,6 +141,7 @@ impl Service {
         } else {
             by
         };
+        spec.by_person = person;
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
