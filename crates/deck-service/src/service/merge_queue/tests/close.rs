@@ -38,8 +38,23 @@ fn handoff(
 /// 見る。妨げている項目の説明を返す。
 fn look(h: &Harness, operation: &str) -> String {
     let status = handoff(h, operation, json!({})).unwrap().status;
-    let details: Vec<String> = status.unresolved.into_iter().map(|u| u.detail).collect();
-    details.join("\n")
+    let shown: Vec<String> = status.unresolved.iter().map(item_text).collect();
+    shown.join("\n")
+}
+
+/// 項目の説明と、確かめて閉じるために見せるもの。
+fn item_text(item: &BotUnresolvedView) -> String {
+    let closing = item.closing.as_ref();
+    let seen = closing.and_then(|c| c.seen.as_ref());
+    format!(
+        "{}。{}。{}",
+        item.detail,
+        seen.map_or_else(String::new, |s| match s.failed {
+            true => format!("読めなかった：{}", s.text),
+            false => format!("見た今の状態：{}", s.text),
+        }),
+        closing.map_or("", |c| c.risk.as_str())
+    )
 }
 
 fn close(h: &Harness, operation: &str) -> Result<BotControlResponse, ApiError> {
@@ -117,7 +132,10 @@ fn a_write_sent_again_must_be_looked_at_again() {
         }
         assert_eq!(by_id(&h, &id).attempts.len(), 2, "{during}");
         h.wait(300);
-        assert!(refused(&h, &id).contains("先に今の状態を見る"), "{during}");
+        assert!(
+            refused(&h, &id).contains("もう一度、今の状態を見てから"),
+            "{during}"
+        );
         look(&h, &id);
         close(&h, &id).unwrap();
     }
@@ -139,7 +157,7 @@ fn the_owner_closes_a_label_whose_result_is_unknown() {
     // 見ていないか、送ってから5分たっていなければ閉じない。
     assert!(refused(&h, &id).contains("5分たっていない"));
     h.wait(300);
-    assert!(refused(&h, &id).contains("先に今の状態を見る"));
+    assert!(refused(&h, &id).contains("もう一度、今の状態を見てから"));
     let shown = look(&h, &id);
     for part in [
         "開いている",
@@ -152,7 +170,16 @@ fn the_owner_closes_a_label_whose_result_is_unknown() {
     // 停止の進行が説明を書き直しても、見せた状態は残る。
     assert_eq!(drive_later(&h), BotPhase::Pausing);
     let shown = h.service.bot_status().unwrap().unresolved;
-    assert!(shown[0].detail.contains("ラベル：a、b"), "{shown:?}");
+    assert!(item_text(&shown[0]).contains("ラベル：a、b"), "{shown:?}");
+    // 画面が、閉じられる間を出せる。
+    let closing = shown[0].closing.as_ref().unwrap();
+    assert_eq!(closing.operation_id, id);
+    let seen = closing.seen.as_ref().unwrap();
+    assert_eq!(seen.at.secs_until(seen.until), 600);
+    assert_eq!(
+        by_id(&h, &id).last_sent().secs_until(closing.not_before),
+        300
+    );
 
     // 何を確かめたかがないと断る。状態が変わっていたら、見直しから。
     let nothing = handoff(&h, &id, json!({ "confirm": true, "evidence_ref": " " }));
@@ -162,7 +189,7 @@ fn the_owner_closes_a_label_whose_result_is_unknown() {
     look(&h, &id);
     // 見てから10分を過ぎたら、見直しから。
     h.wait(601);
-    assert!(refused(&h, &id).contains("先に今の状態を見る"));
+    assert!(refused(&h, &id).contains("もう一度、今の状態を見てから"));
     look(&h, &id);
     let closed = close(&h, &id).unwrap();
     assert!(closed.status.unresolved.is_empty(), "{closed:?}");
@@ -205,7 +232,7 @@ fn a_state_that_cannot_be_read_closes_nothing() {
     // PR #1 は GitHub にない。
     let shown = look(&h, &id);
     assert!(shown.contains("読めなかった"), "{shown}");
-    assert!(refused(&h, &id).contains("先に今の状態を見る"));
+    assert!(refused(&h, &id).contains("もう一度、今の状態を見てから"));
     h.open_pr(1);
     look(&h, &id);
     h.github.repo.lock().unwrap().prs.clear();

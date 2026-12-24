@@ -1,5 +1,39 @@
 {
   "$defs": {
+    "BotClosingView": {
+      "description": "結果の分からない書き込みを、所有者が確かめて閉じるときに見せるもの。",
+      "properties": {
+        "not_before": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "これより前は閉じられない（送った直後の「まだない」を見て閉じないように待つ）。"
+        },
+        "operation_id": {
+          "description": "`resolve_handoff` の `operation_id`。",
+          "type": "string"
+        },
+        "risk": {
+          "description": "閉じたあとに、前の送信が遅れて届いたら起きること。",
+          "type": "string"
+        },
+        "seen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotSeenView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後に見た、GitHub の今の状態。まだ見ていなければ付かない。"
+        }
+      },
+      "required": [
+        "operation_id",
+        "risk",
+        "not_before"
+      ],
+      "type": "object"
+    },
     "BotControlStatus": {
       "description": "`GET /v2/bot-control` の応答。通信断のときクライアントは最終確認時刻（`checked_at`）と状態未確認を出し、\n成功を先取りしない。",
       "properties": {
@@ -303,6 +337,32 @@
       ],
       "type": "string"
     },
+    "BotSeenView": {
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "failed": {
+          "description": "読めなかった。",
+          "type": "boolean"
+        },
+        "text": {
+          "description": "見た状態。読めなかったときは、そのわけ。",
+          "type": "string"
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "これより後は、見直さないと閉じられない。"
+        }
+      },
+      "required": [
+        "at",
+        "text",
+        "failed",
+        "until"
+      ],
+      "type": "object"
+    },
     "BotUnresolvedView": {
       "description": "未確定の項目（確認対象）。",
       "properties": {
@@ -312,6 +372,17 @@
             "boolean",
             "null"
           ]
+        },
+        "closing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotClosingView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "結果の分からない書き込みで、所有者が確かめて閉じられる（`resolve_handoff`）もの。"
         },
         "code": {
           "description": "理由コード（`bot_pause_handoff_unresolved`・`bot_pause_stop_registration_missing` など）。",
@@ -337,8 +408,22 @@
             "null"
           ]
         },
+        "outside": {
+          "description": "別の端末（ssh）で動かして残っている実行（会話の ID）。接続先で終わったかを、Deck からは確かめられない。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "scope": {
           "$ref": "#/$defs/BotScope"
+        },
+        "sessions": {
+          "description": "実行の項目で、その会話。会話の一覧にあるものだけ。",
+          "items": {
+            "$ref": "#/$defs/SessionId"
+          },
+          "type": "array"
         },
         "target": {
           "description": "対象（実行ID・操作ID・保留IDなど）。",
@@ -380,6 +465,10 @@
         "at"
       ],
       "type": "object"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
     },
     "Timestamp": {
       "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",

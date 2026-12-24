@@ -4,14 +4,14 @@
 //! 状態は全体の状態（`StateSnapshot`）にも出来事にも入らないので、間をおいてサービスへ聞く。画面が隠れて
 //! いる間は聞かない。
 
-use deck_api::{BotConfirm, BotOperation};
+use deck_api::{BotConfirm, BotControlCommand, BotOperation};
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
 
 use super::{BotControl, Part, pause_icon};
 use crate::base::Connection;
-use crate::bot_control::{self, Band, Control, Message, Row, Section, Step};
+use crate::bot_control::{self, Ask, Band, Control, Message, Row, Section, Step};
 use crate::browser;
 use crate::client;
 use crate::view::palette::focus_when_shown;
@@ -118,11 +118,27 @@ impl BotControl {
 
     /// 確かめの文で、送るボタンを押した。
     fn press(self, note: String) {
+        if !self.just_pressed() {
+            self.send(self.control.try_update(|c| c.start(&note, new_id)));
+        }
+    }
+
+    /// 項目の下のボタンを押した。見るだけのものは、確かめの文を出さずに送る。
+    fn act(self, ask: Ask) {
         if self.just_pressed() {
             return;
         }
-        let new_id = || client::new_key().0;
-        let Some(Some(mut command)) = self.control.try_update(|c| c.start(&note, new_id)) else {
+        match ask {
+            Ask::Look(target) => self.send(self.control.try_update(|c| c.look(target, new_id))),
+            ask => {
+                self.pressed_at.set(browser::now_ms());
+                self.control.update(|c| c.ask_for(ask));
+            }
+        }
+    }
+
+    fn send(self, command: Option<Option<BotControlCommand>>) {
+        let Some(Some(mut command)) = command else {
             return;
         };
         self.pressed_at.set(browser::now_ms());
@@ -140,7 +156,7 @@ impl BotControl {
                 // 応答の状態は使わない。同じ要求の送り直しには、最初の結果が返るため。
                 self.read().await;
                 if answer.is_ok() {
-                    self.control.try_update(|c| c.landed(command.op));
+                    self.control.try_update(Control::landed);
                 }
                 if !fenced {
                     break;
@@ -213,6 +229,8 @@ fn has_focus() -> bool {
 fn Panel(state: BotControl) -> impl IntoView {
     let control = state.control;
     let heading = NodeRef::<html::H2>::new();
+    // 開いた「残りの N 件も見る」の題。描き直しても開いたままにする。
+    let unfolded = RwSignal::new(Vec::<String>::new());
     // 段が変わるたびに、描き直しで消えた焦点を見出しへ移す。確かめの文を出したときは、その見出しへ。
     // Esc で閉じる。中の描き直しで焦点が消えたあとも閉じられるように window で受け、ほかの部品で押した分は除く。
     let esc = window_event_listener(leptos::ev::keydown, move |ev: web_sys::KeyboardEvent| {
@@ -242,14 +260,7 @@ fn Panel(state: BotControl) -> impl IntoView {
         })
     });
     let message = memo(move |_| control.with(|c| c.message.clone()));
-    let asking = memo(move |_| {
-        control.with(|c| match &c.step {
-            Step::Asking(op, seen) | Step::Sending(op, seen) => {
-                seen.confirm(*op).map(|text| (*op, text))
-            }
-            Step::Idle => None,
-        })
-    });
+    let asking = memo(move |_| control.with(Control::asking));
     // 段が変わったときと、確かめの文が描き直されて焦点が消えたときに、焦点を見出しへ移す。
     effect(move |before: Option<u8>| {
         let now = stage.get();
@@ -272,7 +283,10 @@ fn Panel(state: BotControl) -> impl IntoView {
     // 開いた一覧と焦点が消えないように）。
     let details = memo(move |_| {
         control.with(|c| match (&c.step, &c.status) {
-            (Step::Idle, Some(status)) => bot_control::sections(status, local_time),
+            // 見ている間は、一覧を出したままにする。
+            (Step::Idle | Step::Sending(Ask::Look(_), _), Some(status)) => {
+                bot_control::sections(status, local_time)
+            }
             _ => Vec::new(),
         })
     });
@@ -308,11 +322,14 @@ fn Panel(state: BotControl) -> impl IntoView {
             {move || refused.get().map(|why| view! {
                 <p class="notice notice-amber" data-ui="bot-control-read-only">{why}</p>
             })}
-            {move || asking.get().map(|(op, confirm)| view! {
-                <Confirm state=state op=op confirm=confirm />
+            {move || asking.get().map(|(ask, confirm)| view! {
+                <Confirm state=state ask=ask confirm=confirm />
             })}
             <div class="bot-control-details" data-ui="bot-control-details">
-                {move || details.get().into_iter().map(section_view).collect::<Vec<_>>()}
+                {move || {
+                    let sections = details.get().into_iter();
+                    sections.map(|s| section_view(state, s, unfolded)).collect::<Vec<_>>()
+                }}
             </div>
             <Show when=move || asking.with(Option::is_none)>
                 <div class="actions">
@@ -353,10 +370,16 @@ fn Panel(state: BotControl) -> impl IntoView {
 
 /// 送る前の確かめの文。
 #[component]
-fn Confirm(state: BotControl, op: BotOperation, confirm: BotConfirm) -> impl IntoView {
+fn Confirm(state: BotControl, ask: Ask, confirm: BotConfirm) -> impl IntoView {
     let note = RwSignal::new(String::new());
     let control = state.control;
     let sending = memo(move |_| control.with(|c| matches!(c.step, Step::Sending(..))));
+    let evidence = ask.needs_evidence();
+    let label = match &ask {
+        Ask::Op(BotOperation::Pause) => Some("メモ（書かなくてもよい）"),
+        _ if evidence => Some("何を確かめたか（記録に残ります）"),
+        _ => None,
+    };
     let parts = confirm
         .parts
         .into_iter()
@@ -378,9 +401,9 @@ fn Confirm(state: BotControl, op: BotOperation, confirm: BotConfirm) -> impl Int
                 {confirm.title}
             </h3>
             {parts}
-            {(op == BotOperation::Pause).then(|| view! {
+            {label.map(|label| view! {
                 <label class="bot-control-note">
-                    <span>"メモ（書かなくてもよい）"</span>
+                    <span>{label}</span>
                     <input
                         type="text"
                         maxlength="200"
@@ -394,7 +417,10 @@ fn Confirm(state: BotControl, op: BotOperation, confirm: BotConfirm) -> impl Int
                 <button
                     type="button"
                     class="primary"
-                    disabled=move || control.with(|c| c.can_press().is_none())
+                    disabled=move || {
+                        !control.with(Control::can_send)
+                            || (evidence && note.with(|n| n.trim().is_empty()))
+                    }
                     on:click=click_fn(move |_| state.press(note.get_untracked()))
                     data-ui="bot-control-send"
                 >
@@ -420,22 +446,34 @@ fn Confirm(state: BotControl, op: BotOperation, confirm: BotConfirm) -> impl Int
     }
 }
 
+fn new_id() -> String {
+    client::new_key().0
+}
+
 /// 欄の中身の1まとまり。
-fn section_view(section: Section) -> AnyView {
+fn section_view(state: BotControl, section: Section, unfolded: RwSignal<Vec<String>>) -> AnyView {
     let Section { title, rows } = section;
     let Some(title) = title else {
         let lines = rows.into_iter().map(|row| view! { <p>{row.text}</p> });
         return lines.collect_view().into_any();
     };
     let more = rows.len().saturating_sub(SHOWN_ITEMS);
-    let mut rows: Vec<AnyView> = rows.into_iter().map(row_view).collect();
+    let mut rows: Vec<AnyView> = rows.into_iter().map(|row| row_view(state, row)).collect();
     let rest = rows.split_off(rows.len() - more);
+    // 件数は変わるので、題の頭だけで見分ける。
+    let name = title.split('（').next().unwrap_or_default().to_owned();
+    let open = unfolded.with_untracked(|all| all.contains(&name));
     view! {
         <h3 class="bot-control-part">{title}</h3>
         <ul class="bot-control-items">{rows}</ul>
         {(more > 0).then(|| view! {
-            <details>
-                <summary>{format!("残りの {more} 件も見る")}</summary>
+            <details open=open>
+                <summary on:click=click_fn(move |_| unfolded.update(|all| {
+                    match all.iter().position(|n| *n == name) {
+                        Some(at) => drop(all.remove(at)),
+                        None => all.push(name.clone()),
+                    }
+                }))>{format!("残りの {more} 件も見る")}</summary>
                 <ul class="bot-control-items">{rest}</ul>
             </details>
         })}
@@ -443,7 +481,7 @@ fn section_view(section: Section) -> AnyView {
     .into_any()
 }
 
-fn row_view(row: Row) -> AnyView {
+fn row_view(state: BotControl, row: Row) -> AnyView {
     let text = match row.href {
         Some(href) => {
             view! { <a href=href target="_blank" rel="noopener noreferrer">{row.text}</a> }
@@ -455,7 +493,36 @@ fn row_view(row: Row) -> AnyView {
     let notes: Vec<AnyView> = notes
         .map(|note| view! { <span class="weak">{note}</span> }.into_any())
         .collect();
-    view! { <li>{text}{notes}</li> }.into_any()
+    let sessions: Vec<AnyView> = row
+        .sessions
+        .into_iter()
+        .map(|(name, href)| {
+            view! {
+                <a href=href on:click=click_fn(move |_| state.open.set(false)) data-ui="bot-control-session">
+                    {name}
+                </a>
+            }
+            .into_any()
+        })
+        .collect();
+    let acts = row.acts.into_iter();
+    let acts: Vec<AnyView> = acts
+        .map(|(name, ask)| {
+            view! {
+                <button
+                    type="button"
+                    disabled=move || !state.control.with(Control::can_send)
+                    on:click=click_fn(move |_| state.act(ask.clone()))
+                    data-ui="bot-control-act"
+                >
+                    {name}
+                </button>
+            }
+            .into_any()
+        })
+        .collect();
+    let acts = (!acts.is_empty()).then(|| view! { <div class="actions">{acts}</div> });
+    view! { <li>{text}{notes}{sessions}{acts}</li> }.into_any()
 }
 
 /// 帯の中身。

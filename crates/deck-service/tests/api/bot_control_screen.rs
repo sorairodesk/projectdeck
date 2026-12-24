@@ -117,10 +117,12 @@ async fn a_person_at_the_screen_stops_and_resumes_the_bot() {
 #[tokio::test]
 async fn a_person_at_the_screen_cancels_a_stop_that_does_not_finish() {
     use deck_agent::{
-        FakeSupervisor, Registration, StartedBy, StopPort, Supervision, scope_digest,
+        ExitProof, FakeSupervisor, Observation, Registration, StartedBy, StopPort, Supervision,
+        scope_digest,
     };
     for who in [cookie(), tailscale()] {
         let h = guarded();
+        let supervisor = FakeSupervisor::alive();
         let port = StopPort::new(0);
         port.register(Registration {
             execution_id: "run-1".into(),
@@ -129,7 +131,7 @@ async fn a_person_at_the_screen_cancels_a_stop_that_does_not_finish() {
             bot_work: true,
             scope_digest: scope_digest(&["run-1"]),
             supervision: Supervision::ExecutionUnit,
-            supervisor: FakeSupervisor::alive(),
+            supervisor: supervisor.clone(),
         })
         .unwrap();
         h.service.set_bot_stop_port(port);
@@ -153,6 +155,25 @@ async fn a_person_at_the_screen_cancels_a_stop_that_does_not_finish() {
         let cancelled: BotControlResponse = read(post(&h, as_person(), &cancel).await).await;
         assert_eq!(cancelled.status.phase, BotPhase::Running);
         assert_eq!(cancelled.status.held_scopes(), pausing.cancel_scopes());
+
+        // 残った保護は、その作業が動いている間は解けず、終わったら解ける。
+        let held = cancelled.status;
+        let item = held.unresolved[0].item_id.clone().unwrap();
+        let release = |now: &BotControlStatus, id: &str| {
+            now.release_command(&item, id.into(), "会話が終わったのを見た".into())
+                .unwrap()
+        };
+        let refused = post(&h, as_person(), &release(&held, "h1")).await;
+        error(refused, ApiErrorKind::Conflict).await;
+        supervisor.set_observation(Observation::ExitedAndReaped(ExitProof {
+            process_group: 1,
+            descendants_gone: true,
+            never_launched: false,
+        }));
+        let released: BotControlResponse =
+            read(post(&h, as_person(), &release(&held, "h2")).await).await;
+        assert!(released.status.unresolved.is_empty());
+        assert!(released.status.held_scopes().is_empty());
     }
 }
 
@@ -211,7 +232,7 @@ async fn a_tailscale_request_without_the_marks_of_the_screen_is_refused() {
     }
 }
 
-/// 画面の印は偽れるので、Tailscale の利用者が画面からできるのは、画面が出す3つだけ。
+/// 画面の印は偽れるので、Tailscale の利用者が画面からできるのは、画面が出すものだけ。
 #[tokio::test]
 async fn a_tailscale_person_gets_only_what_the_screen_offers() {
     let h = guarded();
@@ -231,6 +252,17 @@ async fn a_tailscale_person_gets_only_what_the_screen_offers() {
         operation_id: Some("op-1".into()),
         ..with(BotOperation::ResolveHandoff)
     };
+    // 画面を開いていれば、相手を探すところまで進む（ここにはない）。画面の印がなければ、所有者として扱わない。
+    for offered in [&release, &close] {
+        error(post(&h, as_person(), offered).await, ApiErrorKind::NotFound).await;
+        let refused = post(&h, tailscale(), offered).await;
+        error(refused, ApiErrorKind::Forbidden).await;
+    }
+    // 承認を使う回収は、画面にない。
+    let recover = BotControlCommand {
+        approval_id: Some("approval-1".into()),
+        ..close
+    };
     // 引き渡しを伴う停止は、画面からは解放も再開もできないので、始めさせない。
     let hand_over = BotControlCommand {
         handoff_mode: Some(BotHandoffMode::Registered),
@@ -244,8 +276,7 @@ async fn a_tailscale_person_gets_only_what_the_screen_offers() {
     for refused in [
         grant,
         hand_over,
-        release,
-        close,
+        recover,
         with(BotOperation::RetireLocalHold),
         with(BotOperation::ReleaseHandoff),
         with(BotOperation::ForceInterrupt),
