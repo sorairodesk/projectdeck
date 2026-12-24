@@ -30,7 +30,8 @@ const HEAD_CHARS: usize = 80;
 struct Holding {
     /// 採用していないか、終わった Track。しまった Track（Idea で見送ったもの）も入る。
     tracks: Vec<TrackId>,
-    /// 見送った Issue だけに紐づくとき、その企画。しまった Track は状態に入っておらず、どれだったか分からない。
+    /// Track に紐づかず、見送った Issue に紐づくとき、その企画。しまった Track は状態に入っておらず、どれだったか
+    /// 分からない。
     declined: Option<ProjectId>,
 }
 
@@ -54,13 +55,15 @@ impl Holding {
         if mine.iter().any(|t| t.column != Column::Done) {
             return held;
         }
-        for binding in state.bindings.iter().filter(|b| &b.session == session) {
+        let bound = || state.bindings.iter().filter(|b| &b.session == session);
+        let has_track = bound().any(|b| matches!(b.target, BindingTarget::Track(_)));
+        for binding in bound() {
             match &binding.target {
                 BindingTarget::Track(id) if !state.tracks.iter().any(|t| &t.id == id) => {
                     held.tracks.push(id.clone());
                 }
                 BindingTarget::Work(work)
-                    if state.works.iter().any(|w| &w.work == work && declined(w)) =>
+                    if !has_track && state.works.iter().any(|w| &w.work == work && declined(w)) =>
                 {
                     held.declined = Some(work.project.clone());
                 }
@@ -90,9 +93,15 @@ impl Holding {
             adopted.then(|| mine().next_back()).flatten()
         };
         let declined = |project: &ProjectId| {
-            columns
-                .iter()
-                .rfind(|at| at.archived && &at.project == project && at.at >= since)
+            columns.iter().enumerate().rev().find_map(|(index, at)| {
+                // 前からしまってあったものは、待つ間に見送ったのではない。
+                let before = || columns[..index].iter().rfind(|b| b.track == at.track);
+                (at.archived
+                    && &at.project == project
+                    && at.at >= since
+                    && before().is_some_and(|before| !before.archived))
+                .then_some(at)
+            })
         };
         let found = self.tracks.iter().find_map(left);
         found.or_else(|| self.declined.as_ref().and_then(declined))

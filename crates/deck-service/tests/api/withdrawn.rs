@@ -97,6 +97,59 @@ async fn a_message_to_work_that_was_declined_is_dropped() {
     assert_eq!(told(&h, "- bot の続き"), 1);
 }
 
+/// 見送ったあとに頼んだものは、採用していない作業へあとから送ったものなので、渡す。Track だけに紐づく会話でも、待つ間に
+/// 見送れば渡さない。
+#[tokio::test]
+async fn a_message_asked_after_the_work_was_declined_is_handed() {
+    for (case, handed) in [
+        ("bot が始めた会話", 1),
+        ("Issue だけに紐づく会話", 1),
+        ("Track だけに紐づき、待つ間に見送る", 0),
+    ] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let track = first_track(&h).await;
+        let id = if case == "bot が始めた会話" {
+            working(&h, &app).await
+        } else {
+            let target = match handed {
+                1 => BindingTarget::Work(work_ref(1)),
+                _ => BindingTarget::Track(track.clone()),
+            };
+            let request = StartSessionRequest {
+                target,
+                ..start_request(SessionRole::Work, "by-hand")
+            };
+            let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+            started.session.id
+        };
+        h.owned_state(&id, SessionState::Working, SessionRole::Work);
+        let mut ask = None;
+        if handed == 0 {
+            bot_says(&app, &id, "片付けて").await;
+        } else if case == "bot が始めた会話" {
+            // 許可を頼んでおき、利用者が見送ったあとに許可する。
+            set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Manual, "ask").await;
+            let send = serde_json::json!({ "session": id, "text": "片付けて" });
+            let asked = written(&app, "send_to_session", send).await;
+            ask = Some(AttentionId(asked["attention"].as_str().unwrap().into()));
+        }
+        h.advance(5);
+        h.service.start_drain(600, false).unwrap();
+        move_to(&h, &track, Column::Idea, "back").await;
+        decline(&h, &track).await;
+        h.service.stop_drain().unwrap();
+        h.advance(5);
+        if let Some(ask) = &ask {
+            let answered = answer(&h, ask, allow(), "allow").await;
+            assert_eq!(answered.status(), StatusCode::OK);
+        } else if handed == 1 {
+            bot_says(&app, &id, "片付けて").await;
+        }
+        rest(&h, &id);
+        assert_eq!(h.sent_to(&id).len(), handed, "{case}: {:?}", h.sent_to(&id));
+    }
+}
+
 /// Done に動かしても PR が開いたままの作業と、前の段の Track だけが終わった作業には、渡す。
 #[tokio::test]
 async fn a_message_to_work_that_goes_on_is_handed() {

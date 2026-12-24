@@ -1812,6 +1812,7 @@ async fn work_withdrawn_while_paused_is_not_continued() {
         ("切り替えてから Idea へ戻す", 0),
         ("採用していない作業", 1),
         ("止める前に Idea へ戻す", 1),
+        ("止める前に見送る", 1),
     ] {
         let house = House::new();
         let mut h = house.open();
@@ -1823,8 +1824,11 @@ async fn work_withdrawn_while_paused_is_not_continued() {
         let id = by_hand(&h, "w").await;
         h.see(&id, in_turn(&["Bash"]));
         h.owned_state(&id, SessionState::Working, SessionRole::Work);
-        if case == "止める前に Idea へ戻す" {
+        if case == "止める前に Idea へ戻す" || case == "止める前に見送る" {
             move_to(&h, &track, Column::Idea, "back").await;
+        }
+        if case == "止める前に見送る" {
+            crate::withdrawn::decline(&h, &track).await;
         }
         if case != "切り替えてから Idea へ戻す" {
             h.advance(5);
