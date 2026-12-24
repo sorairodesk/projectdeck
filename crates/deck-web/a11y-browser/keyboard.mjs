@@ -277,9 +277,13 @@ const rowOf = (id) => `[data-ui="attention-item"][data-ui-key="${id}"]`;
 async function seenOnce({ desktop, mobile, fresh }, base, gaps) {
   const { page, cdp, errors, writes } = await open(desktop, base, "#/attention", '[data-ui="attention-item"]');
   const flow = new Flow("見た", page, cdp, gaps);
+  // 画面は開いて 500ms（`DWELL_MS`）たってから送り、そのあと往復がある。CI が重いと遅れるので、望みの数が届くまで
+  // 待つ（#1570）。届いてからも決まった時間を待ち、余計に送らないことを見る。
   const expect = async (label, list, id, want) => {
+    const count = () => (id ? countCalls(list, "seen", id) : list.filter((w) => w.includes("/seen")).length);
+    await until(10_000, async () => count() >= want);
     await new Promise((r) => setTimeout(r, 700));
-    const got = id ? countCalls(list, "seen", id) : list.filter((w) => w.includes("/seen")).length;
+    const got = count();
     if (!flow.step(label, got === want, `${got} 回（望み ${want} 回）`)) flow.gap("not-applied", label, list.join(", "));
   };
   await expect("開いただけで操作がなければ送らない", writes, "", 0);

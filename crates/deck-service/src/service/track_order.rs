@@ -367,6 +367,8 @@ impl Service {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;
+        // 失敗が続いて止めた Track の、判断待ちと答え（#1052）。
+        self.sweep_track_attempts(&state);
         // 作業の終わった会話のプロセスを止めて、メモリを空けてから始める（#807）。
         self.park_finished_sessions(runtime.as_mut(), &state);
         // 版の切り替えで止めた作業に続きを頼み終えるまで、新しい作業を始めない（#1237）。
@@ -388,7 +390,8 @@ impl Service {
             if started >= START_AT_ONCE || self.draining() {
                 break;
             }
-            if held.contains_key(&track.project) {
+            // 失敗が続いて止めている Track も始めない（#1052）。
+            if held.contains_key(&track.project) || self.track_stopped(&track.id) {
                 continue;
             }
             let Some(plan) = plan(track, &state) else {
@@ -433,6 +436,10 @@ impl Service {
         let Some(outcome) = started else {
             return Ok(None);
         };
+        // 利用枠が戻るのを待つことを、Track に出す（#683）。
+        let back = outcome.error.as_deref();
+        let back = back.and_then(super::claude_account::limit_refusal_until);
+        lock(&self.start_queue).note_limit(&track.id, back);
         // 予算の決まりで止めたときは、結果を残さずに待つ（答えか期間の切り替わりのあと、次の回に始める。#223）。
         if outcome.error.as_deref().is_some_and(|error| {
             super::budget_policy::is_budget_refusal(error)

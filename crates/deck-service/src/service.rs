@@ -137,6 +137,7 @@ pub use decision_explanation::{
 mod decision_packs;
 mod lane_lock;
 mod lane_plan;
+mod limit_move;
 mod measurement;
 mod pressure;
 mod pressure_access;
@@ -173,6 +174,7 @@ mod threads;
 mod time_use;
 mod todo_notice;
 mod traces;
+mod track_attempts;
 mod track_leftover;
 mod track_order;
 mod track_places;
@@ -304,6 +306,8 @@ pub struct Service {
     track_leftovers: Mutex<track_leftover::TrackLeftovers>,
     /// ホストの空きを待つ作業（`start_queue.rs`、#807）。ほかのロックを持ったまま取ってよい。
     start_queue: Mutex<start_queue::StartQueue>,
+    /// 動いているターンに届いた利用枠切れ（`limit_move.rs`、#683）。ほかのロックを持ったまま取ってよい。
+    limit_stops: Mutex<limit_move::LimitStops>,
     /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
     background: Mutex<work_slots::BackgroundWork>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
@@ -422,6 +426,8 @@ pub struct Service {
     run_outcomes: Mutex<run_outcomes::RunOutcomes>,
     /// 判断の控え（`decision_packs.rs`、#246）。`inner` を持ったまま取る。
     decision_packs: Mutex<decision_packs::DecisionPacks>,
+    /// 作業の失敗が続いた Track（`track_attempts.rs`、#1052）。ほかのロックを持ったまま取ってよい。
+    track_attempts: Mutex<track_attempts::TrackAttempts>,
     /// 作業の終わりの報告（`worker_report.rs`、#1224）。持ったままほかのロックは取らない。
     worker_reports: Mutex<worker_report::WorkerReports>,
     /// 検索の質の記録（`search_log.rs`、#218）。
@@ -922,6 +928,7 @@ impl Service {
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
             track_leftovers: Mutex::new(track_leftover::TrackLeftovers::open(&deps.dots.dir)),
             start_queue: Mutex::new(start_queue::StartQueue::open(&deps.dots.dir)),
+            limit_stops: Default::default(),
             background: Mutex::default(),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
@@ -1021,6 +1028,9 @@ impl Service {
                 data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
                 &at_start,
                 started,
+            )),
+            track_attempts: Mutex::new(track_attempts::TrackAttempts::open(
+                data_dir.join(track_attempts::TRACK_ATTEMPTS_FILE),
             )),
             worker_reports: Mutex::new(worker_report::WorkerReports::open(
                 data_dir.join(worker_report::WORKER_REPORTS_FILE),
@@ -1441,16 +1451,20 @@ impl Service {
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
         self.record_events(&events);
-        self.note_limits(runtime.drain_limits());
+        let limits = runtime.drain_limits();
+        lock(&self.track_attempts).hear_limits(&limits);
+        self.note_limits(&limits);
         // 起きた会話のホストと役割は、記録したものから読む。
         self.note_background(runtime, &events);
         self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);
         // 一時停止で止まった作業を、dot に「中断した」と知らせる前に記録する（#1237）。
-        self.note_pauses(runtime, &events);
+        let counted = self.note_pauses(runtime, &events);
+        // 利用枠が切れて止まった作業を、次のアカウントへ回す（#683）。
+        self.note_limit_stops(&limits, &events);
         // dot が始めた作業の節目を、その dot に知らせる。
-        self.notify_dot_workers(runtime, &events);
+        self.notify_dot_workers(runtime, &events, counted);
     }
 
     fn record_events(&self, events: &[DeckEvent]) {
@@ -1968,6 +1982,7 @@ fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), Ap
     integrity_watch::check_integrity_answer(item, answer)?;
     measurement::check_measurement_answer(item, answer)?;
     release_candidate::check_release_answer(item, answer)?;
+    track_attempts::check_attempt_answer(item, answer)?;
     if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
         return Err(
             ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)
