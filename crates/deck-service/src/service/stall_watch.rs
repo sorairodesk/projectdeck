@@ -1731,12 +1731,11 @@ impl Service {
                     .get(&(project, *kind))
                     .is_some_and(|list| list.iter().any(|s| !file.reported.contains(&s.key)));
             // まだ解けたか分からないものが並んでいれば、残す。
-            if !more
-                && plan
-                    .held
-                    .iter()
-                    .any(|(p, k, key)| (k, p) == (kind, project) && own(key))
-            {
+            let unsure = plan
+                .held
+                .iter()
+                .any(|(p, k, key)| (k, p) == (kind, project) && own(key));
+            if !more && unsure {
                 continue;
             }
             let uncounted: Vec<&str> = plan
@@ -1757,7 +1756,7 @@ impl Service {
                 .iter()
                 .any(|s| own(&s.key) && file.reported.contains(&s.key));
             if (gone || more) && *kind != StallKind::Subagent {
-                let solved = match gone {
+                let solved = match gone && !unsure {
                     true => "並べた止まりが解けた",
                     false => "止まりが増えたので、出し直した",
                 };
@@ -2315,6 +2314,25 @@ mod tests {
         for name in ["o/a#1", "o/a#2", "o/b#1"] {
             assert!(asks[0].contains(name), "{asks:?}");
         }
+    }
+
+    /// 並べた PR がまだ見えないだけのときは、解けたとは書かない。
+    #[test]
+    fn a_notice_replaced_while_its_repository_is_hidden_does_not_say_solved() {
+        let h = super::super::board_sync::tests::harness();
+        let (service, state) = (&h.service, StoredState::default());
+        let mut world = World::new();
+        world.stuck.prs = vec![stuck("b", 1)];
+        round(service, &world, &state, 0);
+        assert!(round(service, &world, &state, 3600)[0].contains("o/b#1"));
+        let first = open_id(service);
+        world.stuck.prs = vec![stuck("a", 1)];
+        world.stuck.unseen = HashSet::from(["o/b".to_owned()]);
+        round(service, &world, &state, 3900);
+        let asks = round(service, &world, &state, 7500);
+        assert!(asks[0].contains("o/a#1"), "{asks:?}");
+        let why = close_reason(service, &first);
+        assert!(why.contains("増えた") && !why.contains("解けた"), "{why}");
     }
 
     /// 前の知らせで数えなくなった止まりは、開き直した知らせの閉じる理由に出さない（#894）。

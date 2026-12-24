@@ -276,9 +276,13 @@ impl SecondReview {
                     second.reason
                 ))
             }
-            Err(AgentError::ReviewSkipped(reason)) => noted(format!("{SECOND_NONE}（{reason}）")),
+            Err(AgentError::ReviewSkipped(reason)) => {
+                let reason = crate::redact::redacted_note(&reason);
+                noted(format!("{SECOND_NONE}（{reason}）"))
+            }
             Err(error) => {
-                let error: String = error.to_string().chars().take(200).collect();
+                let error = crate::redact::redacted_note(&error.to_string());
+                let error: String = error.chars().take(200).collect();
                 eprintln!(
                     "deck-service: 別の目のレビュー: {} の #{} を読めなかった: {error}",
                     request.repo, request.number
@@ -307,10 +311,18 @@ fn unmark(text: &str) -> String {
 
 /// 理由が空の判断は、判断として扱わない（#302）。読めなかったのと同じく、読み直す。
 fn with_reason(verdict: PrVerdict) -> Result<PrVerdict, AgentError> {
-    match verdict.reason.trim().is_empty() {
-        true => Err(AgentError::Review("判断に理由がない".into())),
-        false => Ok(verdict),
+    if verdict.reason.trim().is_empty() {
+        return Err(AgentError::Review("判断に理由がない".into()));
     }
+    // 2人の理由は、つなぐ前に別々に伏せる（片方の伏字が、もう片方の文を消さないように）。
+    Ok(PrVerdict {
+        reason: crate::redact::redacted_note(&verdict.reason),
+        test_ideas: verdict
+            .test_ideas
+            .as_deref()
+            .map(crate::redact::redacted_note),
+        ..verdict
+    })
 }
 
 /// 理由のない判断の記録か（前の版のもの）。理由がなければ次の一手を決められないので、読み直す。
@@ -348,7 +360,7 @@ struct Outcome {
     check: Option<&'static str>,
     /// 差分の変えた行だけの指紋（[`super::prechecks::diff_print`]）。差分を読めたときだけ（#249）。
     diff: Option<String>,
-    /// 当たり外れの記録に残す判断（担当, 判断）の並び。`None` なら（`reviewer`, `verdict`）を残す。
+    /// 当たり外れの記録に残す判断（担当, 判断）の並び。`None` なら（`reviewers` の先頭, `verdict`）を残す。
     /// 2人目も読んだときに、記録の文に足した2人目の指摘を混ぜずに担当ごとの判断を残すため（#685）。
     findings: Option<Vec<(String, PrVerdict)>>,
 }
@@ -529,19 +541,13 @@ fn run_review(
         .and_then(with_reason)
         .map_err(|error| error.to_string())?;
     // 1人目が通したら、決めた区画かファイルに触る PR だけを2人目にも読ませる（#685）。
-    let (mut verdict, reviewers, mut findings) = match second {
+    let (verdict, reviewers, findings) = match second {
         Some(second) if verdict.pass && second.wanted(github, repo, base, &request.diff) => {
             let looked = second.look(&request, verdict, who);
             (looked.verdict, looked.reviewers, Some(looked.findings))
         }
         _ => (verdict, vec![who], None),
     };
-    // 理由は AI が PR を読んで書くので、記録と知らせに出す前に、秘密の形を伏せる。
-    let judged = findings.iter_mut().flatten().map(|(_, verdict)| verdict);
-    for verdict in judged.chain([&mut verdict]) {
-        verdict.reason = crate::redact::redacted(&verdict.reason);
-        verdict.test_ideas = verdict.test_ideas.as_deref().map(crate::redact::redacted);
-    }
     Ok(Outcome {
         verdict,
         print: Some(print),
@@ -1124,12 +1130,12 @@ impl Service {
                 }
                 Taken::Done(Err(error)) => {
                     self.bot_boundary("result_taken");
+                    let error = crate::redact::redacted_note(&error);
                     eprintln!(
                         "deck-service: マージキュー {repo} の #{} をレビューできなかった: {error}",
                         pr.number
                     );
                     review.updated_at = now;
-                    let error = crate::redact::redacted(&error);
                     review.message = Some(format!(
                         "レビューできなかったので、少しして読み直す（{}）",
                         error.chars().take(200).collect::<String>()

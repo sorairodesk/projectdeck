@@ -853,6 +853,61 @@ pub(crate) fn redacted(text: &str) -> String {
     redact(text).map_or_else(|| text.to_string(), |(redacted, _)| redacted)
 }
 
+/// 終わりの行のない秘密鍵のあとで、鍵の中身とみなす、続いた base64 の文字の最短。
+const KEY_BODY_MIN: usize = 24;
+
+/// 説明の文（レビューの理由など）を伏字にした写し。[`redacted`] と違い、秘密鍵の終わりの行がなければ、頭の行と、
+/// そのあとの鍵の中身らしい所（[`KEY_BODY_MIN`] 文字以上続く base64 の文字）だけを伏せる。頭の行の形に触れた
+/// だけの文で、そのあとに書いた説明まで消さないため。
+pub(crate) fn redacted_note(text: &str) -> String {
+    let close = format!("{KEY_KIND}{KEY_DASHES}");
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = key_header(rest, 0) {
+        let Some(after) = rest[at..]
+            .find(&close)
+            .map(|found| at + found + close.len())
+        else {
+            break;
+        };
+        let ended = rest[after..]
+            .find(&end_mark)
+            .is_some_and(|found| rest[after + found..].contains(&close));
+        out.push_str(&redacted(&rest[..at]));
+        out.push_str(&mask(PRIVATE_KEY));
+        if ended {
+            rest = &rest[key_end(rest, at)..];
+        } else {
+            out.push_str(&redacted_note(&without_key_body(&rest[after..])));
+            return out;
+        }
+    }
+    out.push_str(&redacted(rest));
+    out
+}
+
+/// 鍵の中身らしい所を伏せた写し。
+fn without_key_body(text: &str) -> String {
+    let body = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(body) {
+        let len = rest[start..]
+            .find(|c| !body(c))
+            .unwrap_or(rest.len() - start);
+        let (before, run) = (&rest[..start], &rest[start..start + len]);
+        out.push_str(before);
+        match len >= KEY_BODY_MIN {
+            true => out.push_str(&mask(PRIVATE_KEY)),
+            false => out.push_str(run),
+        }
+        rest = &rest[start + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 文の秘密だけを伏字にして、伏せたものを `found` に足す。
 fn redact_secrets_in_place(text: &mut String, found: &mut Found) {
     if let Some((redacted, hit)) = redact_secrets(text) {
@@ -1716,6 +1771,39 @@ mod tests {
             "[伏字: 秘密鍵]",
             "終わりがなければ最後まで"
         );
+    }
+
+    /// 説明の文では、終わりの行がなくても、あとの説明を残す。鍵の中身は残さない。
+    #[test]
+    fn a_note_about_a_key_header_keeps_what_follows() {
+        let header = format!("{KEY_DASHES}{KEY_BEGIN} {KEY_KIND}{KEY_DASHES}");
+        assert_eq!(
+            redacted_note(&format!(
+                "表に `{header}` がない。直すのは a.rs。\n再現: cargo test"
+            )),
+            "表に `[伏字: 秘密鍵]` がない。直すのは a.rs。\n再現: cargo test"
+        );
+        let body = "MIIEowIBAAKCAQEA/+x9".repeat(3);
+        let token = github_token();
+        for text in [
+            format!("{header}\n{body}\n{body}\nここで切れた。{token}"),
+            format!("+{header}\n+Proc-Type: 4,ENCRYPTED\n+\n+{body}\nここで切れた。{token}"),
+            format!("{header}\\n{body}\\n{header} ここで切れた。{token}"),
+        ] {
+            let note = redacted_note(&text);
+            assert!(!note.contains("MIIEow") && !note.contains(&token), "{note}");
+            assert!(
+                !note.contains(KEY_BEGIN) && note.contains("ここで切れた"),
+                "{note}"
+            );
+        }
+        // 終わりの行があれば、間をすべて伏せる。
+        let whole = format!("前 {} 後 {header} 終", key(&["MIIE", "ab"]));
+        assert_eq!(
+            redacted_note(&whole),
+            "前 [伏字: 秘密鍵] 後 [伏字: 秘密鍵] 終"
+        );
+        assert_eq!(redacted_note("ふつうの文"), "ふつうの文");
     }
 
     fn line(kind: DiffLineKind, text: &str) -> DiffLine {
