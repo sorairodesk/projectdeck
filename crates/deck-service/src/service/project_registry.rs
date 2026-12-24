@@ -29,6 +29,8 @@ use deck_sources::{
     look_up_repo,
 };
 
+use super::attention_stale::cloud_asker;
+use super::cloud::is_cloud_ask;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{DotWrite, dot_requester, is_dot_write};
 use super::restart_record::reason::PROJECT_REMOVED;
@@ -448,8 +450,8 @@ impl Service {
     }
 
     /// 外した企画の、待っていた開始・続き・承認待ちをやめ、DB の企画を「使わない」にする。外したばかり（`fresh`）で
-    /// なく「使わない」なら、前に終えているか、外す前から「使わない」だったので、外したあとに利用者が送った発言の
-    /// 続きは残す。`runtime` のロックを持って呼ぶ。
+    /// なく「使わない」なら、前に終えているか、外す前から「使わない」だったので、外したあとにできたものと見分けられない
+    /// 続きと送信の承認待ちは残す。`runtime` のロックを持って呼ぶ。
     fn stop_removed_project(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -460,8 +462,9 @@ impl Service {
         let Some(stored) = state.projects.iter().find(|p| &p.id == id) else {
             return Ok(());
         };
+        let all = stored.active || fresh;
         self.drop_project_waits(runtime, &state, id);
-        if stored.active || fresh {
+        if all {
             for session in &state.sessions {
                 let mut targets = state.bindings.iter().filter(|b| b.session == session.id);
                 let own = targets.any(|b| project_of(&b.target, &state.tracks) == Some(id));
@@ -476,7 +479,7 @@ impl Service {
                 self.give_up_limit_stop(runtime, &session, true);
             }
         }
-        self.withdraw_project_asks(runtime, &state, id)?;
+        self.withdraw_project_asks(runtime, &state, id, all)?;
         self.record_project_active(id, false)?;
         Ok(())
     }
@@ -496,13 +499,14 @@ impl Service {
         self.drop_waiting_bot_messages(id).map(|_| ())
     }
 
-    /// 企画 `id` の bot が開いた開始と送信の承認待ちと、ほかの bot が開いた、この企画の作業の開始の承認待ちを取り下げる。
-    /// 残すと、許可しても断られて閉じられない。ほかの bot には、取り下げたことを知らせる。
+    /// 企画 `id` の作業の開始の承認待ちと、`all` ならその企画の bot が開いた開始と送信の承認待ちも取り下げる。開始の
+    /// 承認待ちを残すと、許可しても断られて閉じられない。ほかの bot には、取り下げたことを知らせる。
     fn withdraw_project_asks(
         &self,
         runtime: &mut dyn AgentRuntime,
         state: &StoredState,
         id: &ProjectId,
+        all: bool,
     ) -> Result<(), ApiError> {
         let own = coordinator_id(id);
         let mut asks = Vec::new();
@@ -523,7 +527,7 @@ impl Service {
             };
             let asker = dot_requester(&mut inner, item)?;
             let by_own = asker.as_ref() == Some(&own);
-            if starts.is_none() && !by_own {
+            if starts.is_none() && !(all && by_own) {
                 continue;
             }
             asks.push(item.id.clone());
@@ -548,6 +552,51 @@ impl Service {
     pub(crate) fn removed_projects(&self) -> HashSet<ProjectId> {
         let registry = self.project_registry.get();
         registry.map(ProjectRegistry::removed).unwrap_or_default()
+    }
+
+    /// 外した企画の判断待ちなので、Deck からは答えも閉じもせず、利用者の答えを待つか。`inner` を持たずに呼ぶ。
+    pub(super) fn waits_with_removed_project(&self, item: &AttentionItem) -> bool {
+        self.concerns_removed(item).unwrap_or_else(|error| {
+            eprintln!(
+                "deck-service: 判断待ち {} の企画を読めないので、Deck からは答えない: {error}",
+                item.id
+            );
+            true
+        })
+    }
+
+    /// `item` が外した企画のものか：外した企画の bot が聞いたか、書き込み・作業・会話・Track のどれかがその企画のもの。
+    fn concerns_removed(&self, item: &AttentionItem) -> Result<bool, StoreError> {
+        let removed = self.removed_projects();
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        let mut inner = lock(&self.inner);
+        let asker = match is_dot_write(&item.id) {
+            true => dot_requester(&mut inner, item)?,
+            false => dot_questions::asker(&item.id),
+        };
+        if asker.is_some_and(|dot| removed.iter().any(|id| coordinator_id(id) == dot)) {
+            return Ok(true);
+        }
+        let state = inner.store.state()?;
+        let write = item.permission.as_ref().filter(|_| is_dot_write(&item.id));
+        let write = write.and_then(|p| serde_json::from_str::<DotWrite>(&p.input_preview).ok());
+        let mut projects: Vec<&ProjectId> = Vec::new();
+        projects.extend(item.work.as_ref().map(|work| &work.project));
+        projects.extend(write.as_ref().and_then(DotWrite::project));
+        if is_cloud_ask(&item.id) {
+            let asker = cloud_asker(&item.id);
+            let track = state.tracks.iter().find(|t| Some(&t.id) == asker.as_ref());
+            projects.extend(track.map(|track| &track.project));
+        }
+        let to = match &write {
+            Some(DotWrite::SendMessage { session, .. }) => Some(session),
+            _ => item.session.as_ref(),
+        };
+        let bound = state.bindings.iter().filter(|b| Some(&b.session) == to);
+        projects.extend(bound.filter_map(|b| project_of(&b.target, &state.tracks)));
+        Ok(projects.into_iter().any(|id| removed.contains(id)))
     }
 
     /// 企画 `id` を外してあるか。ほかのロックを持ったまま呼んでよい。

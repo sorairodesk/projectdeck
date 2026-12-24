@@ -133,7 +133,6 @@ fn work_session(id: &SessionId, dir: &Path, state: SessionState) -> AgentSession
     seen
 }
 
-/// 開いている組ごとの判断待ち。
 /// ぶつかりを bot に知らせ、続いたので利用者に聞いたところ。
 pub(crate) async fn pair_asked(places: &Path) -> (Harness, AttentionItem) {
     let store = MemoryStore::default();
@@ -147,6 +146,7 @@ pub(crate) async fn pair_asked(places: &Path) -> (Harness, AttentionItem) {
     (h, ask)
 }
 
+/// 開いている組ごとの判断待ち。
 async fn pair_asks(h: &Harness) -> Vec<AttentionItem> {
     h.state()
         .await

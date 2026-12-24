@@ -890,8 +890,8 @@ impl Service {
                 if !self.mark_limit_asked(id) {
                     return false;
                 }
-                // 渡せなければ、ほかの知らせと同じ列に残り、あとで1回だけ渡る。外した企画の bot で待っているのは、
-                // 外したあとの利用者の発言への返事だけなので、続ける（#419）。
+                // 渡せなければ、ほかの知らせと同じ列に残り、あとで1回だけ渡る。外した企画の bot でも、
+                // 外したときに待っていた分は取り消してあり、残るのは話している途中の返事なので、続ける（#419）。
                 self.queue_dot_answer(runtime, dot, Vec::new(), LIMIT_RESUME_DOT_TEXT.into());
                 Ok(())
             }

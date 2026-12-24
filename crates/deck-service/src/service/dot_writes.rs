@@ -129,6 +129,20 @@ pub(super) enum DotWrite {
 }
 
 impl DotWrite {
+    /// 書き込む先の企画。会話への送信は、会話から決まるので `None`。
+    pub(super) fn project(&self) -> Option<&ProjectId> {
+        match self {
+            DotWrite::CreateTrack { project, .. }
+            | DotWrite::MoveTrack { project, .. }
+            | DotWrite::EnqueuePr { project, .. }
+            | DotWrite::CreateIssue { project, .. }
+            | DotWrite::ReportDeckIssue { project, .. }
+            | DotWrite::ReviewIdea { project, .. } => Some(project),
+            DotWrite::StartSession { work, .. } => Some(&work.project),
+            DotWrite::SendMessage { .. } => None,
+        }
+    }
+
     /// Deck の保存だけを変える。残りは子プロセスを操作する。
     fn changes_track(&self) -> bool {
         matches!(

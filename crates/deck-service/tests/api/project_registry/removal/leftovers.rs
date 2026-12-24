@@ -2,10 +2,11 @@
 
 use std::ops::Deref;
 
-use deck_agent::{PauseKind, PauseStop, PauseView};
+use deck_agent::{LimitSignal, PauseKind, PauseStop, PauseView, RateLimitKind};
 
 use super::*;
-use crate::dot::{dot_harness, new_project_dot_harness, written};
+use crate::dot::{dot_harness, new_project_dot_harness, set_up_dot, written};
+use crate::limit_move;
 use crate::overlap_watch::pair_asked;
 use crate::overnight::night_until;
 use crate::track_attempts;
@@ -244,32 +245,77 @@ async fn deck_does_not_answer_the_bot_at_night() {
     }
 }
 
-/// クラウドのエージェントの質問にも、外した企画の Track の分は、夜の Deck が代わりに答えない。
+/// 期限が来たら閉じる質問も、外した企画の bot の分は、利用者が答えるまで開いたまま待つ。
 #[tokio::test]
-async fn deck_does_not_answer_the_cloud_at_night() {
+async fn an_expired_question_does_not_wake_the_bot() {
+    for remove in [false, true] {
+        let (h, bot) = dot_harness(MemoryStore::default()).await;
+        let question = json!({
+            "question": "どちら", "options": ["甲", "乙"], "recommended": 0,
+            "deadline_minutes": 60, "on_timeout": "cancel",
+        });
+        let (failed, text) = tool(&bot, "project-p", "ask_user", question).await;
+        assert!(!failed, "{text}");
+        let h = added(h);
+        if remove {
+            remove_p(&h);
+        }
+        let before = h.sent().len() + h.launched().len();
+        h.advance(3600);
+        h.service.tick_coordinators();
+        h.service.tick_coordinators();
+        assert_eq!(h.sent().len() + h.launched().len() == before, remove);
+        assert_eq!(h.state().await.attention.len(), usize::from(remove));
+    }
+}
+
+/// 企画をまたぐ bot とクラウドのエージェントの判断待ちにも、外した企画の話の分は（つないだ Issue がなくても）、夜の
+/// Deck が代わりに答えない。
+#[tokio::test]
+async fn deck_does_not_answer_others_about_the_project_at_night() {
     for remove in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let deck = startable(dir.path());
         deck.added("app", "me/app").await;
         deck.fetch();
-        let track = deck.track("app", 1).await.id;
-        let mut ask = attention(&format!("cloud-ask:{track}:1"), AttentionKind::Decision);
-        ask.options = vec!["甲".into(), "乙".into()];
-        ask.recommended = Some(0);
-        ask.reversal = Some(ReversalPlan {
-            reversibility: Reversibility::Instant,
-            how: None,
-            until: None,
+        let mut track = deck.track("app", 1).await;
+        track.id = TrackId("bare".into());
+        track.links.clear();
+        deck.h.emit(vec![DeckEvent::TrackUpdated(track)]);
+        let ask = |id: &str, work| {
+            let mut ask = attention(id, AttentionKind::Decision);
+            ask.options = vec!["甲".into(), "乙".into()];
+            ask.recommended = Some(0);
+            ask.reversal = Some(ReversalPlan {
+                reversibility: Reversibility::Instant,
+                how: None,
+                until: None,
+            });
+            ask.high_impact = Some(false);
+            ask.work = work;
+            ask.session = None;
+            DeckEvent::AttentionOpened(ask)
+        };
+        let about = work("app", "me/app", 1).work;
+        deck.h.emit(vec![
+            ask("cloud-ask:bare:1", None),
+            ask("dot-ask:global:1", Some(about)),
+        ]);
+        let manual = json!({
+            "project": "app", "kind": "create_track", "mode": "manual",
+            "idempotency_key": "manual",
         });
-        ask.high_impact = Some(false);
-        ask.work = None;
-        ask.session = None;
-        deck.h.emit(vec![DeckEvent::AttentionOpened(ask)]);
+        let _: Value = read(deck.post("/v2/dot-approvals", &manual).await).await;
+        let bot = mcp_router(deck.h.service.clone());
+        let create = json!({"project": "app", "title": "あとで見る", "column": "idea"});
+        let (failed, text) = tool(&bot, "global", "create_track", create).await;
+        assert!(!failed && text.contains("awaiting_approval"), "{text}");
         if remove {
             deck.removed("app").await;
         }
         a_night_passes(&deck.h);
-        assert_eq!(deck.state().await.attention.len(), usize::from(remove));
+        let left = deck.state().await.attention;
+        assert_eq!(left.len(), if remove { 3 } else { 0 }, "{left:#?}");
     }
 }
 
@@ -363,4 +409,131 @@ async fn an_answered_overlap_is_not_asked_again_after_coming_back() {
     watch(6);
     assert_eq!(about(&h, "merge されたあと"), told);
     assert_eq!(h.state().await.attention, []);
+}
+
+/// ぶつかりに「待たせる」と答えると、外した企画の Track は順番だけが変わり、会話には何も届かない。
+#[tokio::test]
+async fn holding_a_track_does_not_start_its_work() {
+    for remove in [false, true] {
+        let places = tempfile::tempdir().unwrap();
+        let (h, ask) = pair_asked(places.path()).await;
+        let h = added(h);
+        if remove {
+            remove_p(&h);
+        }
+        let before = h.sent().len();
+        let answered = answer(&h, &ask.id, choose(0), "hold").await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        h.service.tick_coordinators();
+        assert_eq!(h.sent().len() == before, remove, "{:?}", h.sent());
+        let tracks = h.state().await.tracks;
+        assert!(tracks.iter().any(|card| !card.track.after.is_empty()));
+    }
+}
+
+/// 外したあとに、その企画の bot が利用者と話して開いた送信の承認待ちは、起動し直しても消えない。
+#[tokio::test]
+async fn an_ask_opened_after_removal_survives_a_restart() {
+    let (h, bot) = dot_harness(MemoryStore::default()).await;
+    let work = h.start(SessionRole::Work, "w").await.session.id;
+    h.owned_state(&work, SessionState::Idle, SessionRole::Work);
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Manual, "ask").await;
+    let h = added(h);
+    remove_p(&h);
+    let message = json!({"session": work, "text": "続けて"});
+    let asked = written(&bot, "send_to_session", message).await;
+    assert_eq!(asked["status"], "awaiting_approval");
+    let asks = h.state().await.attention;
+    assert_eq!(asks.len(), 1);
+    h.service.settle_removed_projects();
+    assert_eq!(h.state().await.attention, asks);
+}
+
+/// 枠切れで止まった bot 自身のターンは、外すと続けない。外したあとに利用者が話して止まった分は続ける。
+#[tokio::test]
+async fn only_later_talk_with_the_bot_goes_on_after_the_limit() {
+    for (before, after, goes_on) in [
+        (false, false, true),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let (h, _) = limit_move::deck(r#"["team"]"#).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let h = added(h);
+        if before {
+            remove_p(&h);
+        }
+        let path = "/v2/coordinators/project-p/messages";
+        let sent = h.say(path, "進めて", "say").await;
+        let bot = sent.session.clone();
+        let turn = sent.outcome.turn_id.clone().unwrap().0;
+        let seen = |state| {
+            let mut seen = session(&bot.0, state);
+            seen.role = Some(SessionRole::Coordinator);
+            seen.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+            seen.host = HostId("server".into());
+            DeckEvent::SessionUpdated(seen)
+        };
+        let hit = LimitSignal::Hit(limit_move::limit(&h, RateLimitKind::Session, 3_600));
+        limit_move::signal(&h, &bot, &turn, hit);
+        let stopped = finished(&bot, &turn, true);
+        h.emit(vec![
+            seen(SessionState::Working),
+            stopped,
+            seen(SessionState::Idle),
+        ]);
+        if after {
+            remove_p(&h);
+        }
+        h.advance(BACK + 600);
+        look(&h);
+        let asked = limit_move::told(&h, "deck_state で今の様子を見直してから");
+        assert_eq!(asked, usize::from(goes_on), "{before} {after}");
+    }
+}
+
+/// 再起動で止まり、リポジトリの保護中なので続きを待っている作業は、外すと、解けても続けない。
+#[tokio::test]
+async fn work_stopped_by_a_restart_is_not_continued() {
+    for state in [SessionState::Working, SessionState::WaitingInput] {
+        for remove in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let work = {
+                let h = harness_in_data_dir(dir.path());
+                let bot = set_up_dot(&h, "1").await;
+                let track = card_of(&h.state().await, 1).track.id.0;
+                let start = json!({"track": track, "prompt": "実装して"});
+                let started = written(&bot, "start_track_session", start).await;
+                let work = SessionId(started["session"].as_str().unwrap().into());
+                let mut busy = h.service.session(&work).unwrap().session;
+                busy.state = state;
+                busy.role = Some(SessionRole::Work);
+                busy.cwd = Some(dir.path().display().to_string());
+                h.emit(vec![DeckEvent::SessionUpdated(busy)]);
+                h.runtime.0.lock().unwrap().silent_start = true;
+                h.service.shutdown();
+                work
+            };
+            let h = harness_in_data_dir(dir.path());
+            let _ = set_up_dot(&h, "2").await;
+            register_sessions(&h, Some(&work));
+            pause_bot(&h);
+            cancel_bot_pause(&h);
+            let h = added(h);
+            h.service.tick_coordinators();
+            assert_eq!(h.sent_to(&work), Vec::<String>::new());
+            if remove {
+                remove_p(&h);
+            }
+            register_sessions(&h, None);
+            h.service.bot_drive().unwrap();
+            resolve_bot_holds(&h).unwrap();
+            for _ in 0..3 {
+                h.service.tick_coordinators();
+                h.service.pump_runtime();
+            }
+            let said = h.sent_to(&work);
+            assert_eq!(said.is_empty(), remove, "{state:?} {said:?}");
+        }
+    }
 }

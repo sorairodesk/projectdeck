@@ -773,6 +773,8 @@ impl Service {
                 TimeoutDefault::Cancel if item.kind == AttentionKind::Permission => {
                     answered |= self.expire_permission(runtime, &item, now);
                 }
+                // 閉じると、答えを待つ bot が起きる（#419）。
+                TimeoutDefault::Cancel if self.waits_with_removed_project(&item) => {}
                 TimeoutDefault::Cancel => {
                     let reason = Some(TIMEOUT_CANCEL_REASON.into());
                     self.answer_on_timeout(

@@ -1085,10 +1085,15 @@ impl Service {
             "deck-service: ぶつかりの見張り: 「{}」を「{}」が終わるまで待たせる",
             asked.later.title, asked.earlier.title
         );
+        // 外した企画の作業は、もう Deck からは進めないので、順番だけを変える（#419）。
+        let later = state.tracks.iter().find(|t| t.id == asked.later.track);
+        if later.is_some_and(|track| self.is_project_removed(&track.project)) {
+            return Ok(());
+        }
         // 後の Track の、今動いている作業のセッションすべてに知らせる（見つけたときのセッションが
         // 閉じて、別のセッションで続けていることもある）。
         let mut sessions: BTreeSet<SessionId> = BTreeSet::new();
-        if let Some(track) = state.tracks.iter().find(|t| t.id == asked.later.track) {
+        if let Some(track) = later {
             sessions.extend(
                 tracks::track_session_ids(track, &state.bindings)
                     .into_iter()
