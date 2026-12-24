@@ -32,6 +32,7 @@ use deck_api::{
 use deck_store::{QueueTarget, StoredState};
 
 use super::dot_workers::clip;
+use super::limit_resume::still_adopted;
 use super::start_queue::{Moving, Waiting, work_sessions};
 use super::{Chosen, MAX_PAGE, Service, dot_workers, is_ended, lock, merge_queue, tracks};
 
@@ -288,6 +289,10 @@ impl Service {
         let Some((track, work)) = bound_to(&state, id) else {
             return Ok(());
         };
+        // 採用を外したなら、続けない意思とみなす（#1709）。枠が戻っても続けず、失敗として bot に知らせる。
+        if !still_adopted(&state, id) {
+            return Ok(());
+        }
         // 待つ間に頼まれて、また枠切れで止まったなら、初めに止まったときから見る。
         let ended = self.limit_ended(id);
         let ended = ended.unwrap_or_else(|| dot_workers::ended_prs(&state, id));

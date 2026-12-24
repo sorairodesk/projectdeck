@@ -583,7 +583,9 @@ fn no_longer_wanted(state: &StoredState, waiting: &Waiting) -> Option<(StartDrop
         let reason = "前の Track か区画を待って、自動で始める設定に変わった";
         return Some((StartDrop::Cancelled, reason));
     }
-    if waiting.adopted && !merge_queue::adopted_column(track.column) {
+    // 枠切れで止まった会話の続きは、採用した作業だけ（前の版は、採用していないものも待たせた。#1709）。
+    let adopted = waiting.adopted || waiting.moved_from.is_some() && !waiting.asked_again;
+    if adopted && !merge_queue::adopted_column(track.column) {
         let reason = "Track が採用の列（Todo・作業中・Preview）から外れた";
         return Some((StartDrop::Unadopted, reason));
     }
