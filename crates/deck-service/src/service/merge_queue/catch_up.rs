@@ -50,6 +50,9 @@ pub(super) const GRACE_SECS: i64 = 300;
 pub(super) const STUCK_SECS: i64 = 1800;
 /// 候補が変わらないときに、GitHub を読み直す間隔。
 pub(super) const RESCAN_SECS: i64 = 120;
+/// 「Update branch」を頼んでから、結果のコミットができるまでの上限（GitHub との時計のずれも、この中とみなす）。
+/// ふつうは数秒で、過ぎたものは読み直す。
+const MERGED_WITHIN_SECS: i64 = 60;
 
 /// PR の1つの head（リポジトリ, 番号, head）。リポジトリは `owner/name` を小文字にしたもの。
 type Head = (String, u32, String);
@@ -61,8 +64,9 @@ pub(super) struct CatchUp {
     last: HashMap<String, (u32, Timestamp)>,
     /// 追いつかせた（結果の分からないものも含む）head。head が変わるまで押し直さない。
     tried: HashSet<Head>,
-    /// PR ごとの、最後に「Update branch」を頼んだ head。送っていないと分かった分は消す。
-    asked: HashMap<(String, u32), String>,
+    /// PR ごとの、最後に「Update branch」を頼んだ head と時刻。送っていないと分かった分と、衝突を見た分
+    /// （[`MergeQueue::forget_asked`]）は消す。
+    asked: HashMap<(String, u32), (String, Timestamp)>,
     /// 断られた head と、最後の時刻、続けて断られた回数（1から）。間隔があくまで候補にせず、次の PR に進む。
     refused: HashMap<Head, (Timestamp, u32)>,
     /// リポジトリごとの、最後に 403 か 429 で断られたか、つながらなかった時刻。
@@ -90,12 +94,17 @@ fn rate_limited(why: &str) -> bool {
 
 impl MergeQueue {
     /// `pr` の今の head が、Deck が `before` に頼んだ「Update branch」の結果のコミットか：親が `before` と
-    /// merge 先にあるコミットの2つで、GitHub が作っている。確かめられなければ `false`。
+    /// merge 先にあるコミットの2つで、GitHub が、頼んでから [`MERGED_WITHIN_SECS`] のうちに作っている。
+    /// 確かめられなければ `false`。
+    ///
+    /// GitHub の画面で衝突を直したコミットも、親と作り手は同じ形になる。衝突していれば「Update branch」は
+    /// 断られるので、頼んだすぐあとにできたものだけを結果とみなす。
     pub(super) fn caught_up_by_deck(&self, config: &QueueRepo, pr: &QueuePr, before: &str) -> bool {
         let key = (super::conflicts::repo_name(config), pr.number);
-        if lock(&self.catch_up).asked.get(&key).map(String::as_str) != Some(before) {
+        let asked = lock(&self.catch_up).asked.get(&key).cloned();
+        let Some((_, at)) = asked.filter(|(head, _)| head == before) else {
             return false;
-        }
+        };
         let found = || -> Result<bool, SourceError> {
             let commits = self.github.pr_commits(&config.repo, pr.number)?;
             let Some(commit) = commits.iter().find(|c| c.sha == pr.head_sha) else {
@@ -104,7 +113,9 @@ impl MergeQueue {
             let [first, second] = commit.parents.as_slice() else {
                 return Ok(false);
             };
+            let after = commit.committed_at.unix_secs() - at.unix_secs();
             Ok(first == before
+                && after.abs() <= MERGED_WITHIN_SECS
                 && commit.committer.as_deref() == Some(WEB_FLOW)
                 && self.github.contains(&config.repo, second, &config.base)?)
         };
@@ -115,6 +126,13 @@ impl MergeQueue {
             );
             false
         })
+    }
+
+    /// `number` の PR が衝突した。このあとにできる取り込みのコミットは、人が衝突を直したものかもしれないので、
+    /// 頼んだ覚えを消す。
+    pub(super) fn forget_asked(&self, config: &QueueRepo, number: u32) {
+        let key = (super::conflicts::repo_name(config), number);
+        lock(&self.catch_up).asked.remove(&key);
     }
 }
 
@@ -200,7 +218,9 @@ impl Service {
             Scan::Update(Some((number, head))) => {
                 memory.scanned.remove(&key);
                 memory.tried.insert((key.clone(), number, head.clone()));
-                memory.asked.insert((key.clone(), number), head.clone());
+                memory
+                    .asked
+                    .insert((key.clone(), number), (head.clone(), now));
                 drop(memory);
                 let target = queue.write_target(config, number, &head);
                 let result = self.bot_tracked_write(WriteOp::UpdateBranch, &target, || {

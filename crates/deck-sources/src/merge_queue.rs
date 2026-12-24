@@ -1198,6 +1198,25 @@ mod tests {
         assert!(unknown(&github.add_label(&repo(), 7, "queue").unwrap_err()));
     }
 
+    /// `gh` は番号を文の終わりに書く。本物の利用制限の文は長いので、切っても番号と理由が残ること。
+    #[test]
+    fn a_long_rate_limit_message_keeps_its_status() {
+        let long = "gh: API rate limit exceeded for user ID 1234567. If you reach out to GitHub Support for \
+                    help, please include the request ID AAAA:BBBBBB:CCCCCCC:DDDDDDD:EEEEEEEE and timestamp \
+                    2026-12-24 08:00:00 UTC. For more on scraping GitHub and how it may affect your rights, \
+                    please review our Terms of Service (https://docs.github.com/en/site-policy/github-terms/github-terms-of-service) (HTTP 403)";
+        assert!(long.chars().count() > 300);
+        let (github, _) = queue(vec![fail(long)]);
+        let error = github.update_branch(&repo(), 7, "h").unwrap_err();
+        assert!(matches!(error, SourceError::Refused(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(
+            text.contains("HTTP 403") && text.contains("rate limit"),
+            "{text}"
+        );
+        assert_eq!(text.matches("HTTP 403").count(), 1, "{text}");
+    }
+
     #[test]
     fn graphql_errors_are_refused_only_for_known_types() {
         let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":false,

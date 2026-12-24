@@ -1316,7 +1316,7 @@ fn a_catch_up_by_deck_that_only_moves_the_change_stays_in_the_queue() {
 #[test]
 fn a_moved_change_is_read_again_unless_deck_asked_github_for_the_merge() {
     type Case = (&'static str, fn(&Harness));
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
         ("手元で取り込んだ", |h| {
             taken_in(h, "h1b", &["h1", "d9"], Some("deck-user"), 50)
         }),
@@ -1347,6 +1347,13 @@ fn a_moved_change_is_read_again_unless_deck_asked_github_for_the_merge() {
             taken_in(h, "h1b", &["h1", "d9"], GITHUB, 50);
             set_pr(h, 1, |pr| pr.title = "別の題".into());
         }),
+        (
+            "頼んでから時間がたってできた（画面で衝突を直したかもしれない）",
+            |h| {
+                h.wait(120);
+                taken_in(h, "h1b", &["h1", "d9"], GITHUB, 50);
+            },
+        ),
         ("取り込んだコミットを読めない", |h| {
             taken_in(h, "h1b", &["h1", "d9"], GITHUB, 50);
             let mut repo = h.github.repo.lock().unwrap();
@@ -1360,11 +1367,16 @@ fn a_moved_change_is_read_again_unless_deck_asked_github_for_the_merge() {
         assert_eq!(h.reviewer.requests().len(), 2, "{name}");
     }
 
-    // Deck が頼んでいない（断られた）ときは、同じ形のコミットでも読み直す。
-    let h = caught_up(Some(SourceError::Refused("HTTP 422".into())));
-    taken_in(&h, "h1b", &["h1", "d9"], GITHUB, 50);
-    h.tick();
-    assert_eq!(h.reviewer.requests().len(), 2);
+    // Deck の頼みが届いていない・断られたときは、同じ形のコミットでも読み直す。
+    for error in [
+        SourceError::Refused("HTTP 422".into()),
+        SourceError::Unavailable("error connecting to api.github.com".into()),
+    ] {
+        let h = caught_up(Some(error.clone()));
+        taken_in(&h, "h1b", &["h1", "d9"], GITHUB, 50);
+        h.tick();
+        assert_eq!(h.reviewer.requests().len(), 2, "{error}");
+    }
 
     // 再起動のあとは、何を頼んだかも何を通したかも覚えていないので、読み直す。
     let h = caught_up(None);
@@ -1372,6 +1384,29 @@ fn a_moved_change_is_read_again_unless_deck_asked_github_for_the_merge() {
     super::ledger::restart(&h);
     h.tick();
     assert_eq!(h.reviewer.requests().len(), 2);
+}
+
+/// 「Update branch」の結果が分からないまま衝突し、人が GitHub の画面で直した。できるコミットは、Deck の
+/// 取り込みと同じ形で、同じ行を別の場所へ移していても、変えた行は同じになる。
+#[test]
+fn a_conflict_resolved_on_the_web_after_an_unknown_catch_up_is_read_again() {
+    let h = caught_up(Some(SourceError::Failed("時間切れ".into())));
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+    h.wait(super::super::catch_up::RESCAN_SECS);
+    h.tick();
+    assert!(has(&h, "merge:conflict"), "{:?}", h.writes());
+    h.reviewer.reject(1, "確認の行が、守る対象から外れた");
+    taken_in(&h, "h1w", &["h1", "d9"], GITHUB, 50);
+    // 衝突を見たことだけでも読み直す（時刻が頼んだすぐあとでも）。
+    let asked = h.service.clock.now().unix_secs() - super::super::catch_up::RESCAN_SECS - 30;
+    let mut repo = h.github.repo.lock().unwrap();
+    repo.commits.get_mut(&1).unwrap()[0].committed_at = Timestamp::from_unix_secs(asked).unwrap();
+    drop(repo);
+    h.tick();
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 2);
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    assert_eq!(live(&h), STOPPED);
 }
 
 // ---- 書き込みの直前の push（#1186） ----
