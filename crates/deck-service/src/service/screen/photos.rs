@@ -155,6 +155,9 @@ pub(super) struct Note {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<String>,
+    /// `files` を作った、画面のファイルの形。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
 }
 
 /// 写真の名前に付ける幅。
@@ -228,33 +231,40 @@ pub(super) fn read(photos: &Path, track: &TrackId, id: &str) -> io::Result<Vec<u
     fs::read(folder(photos, track).join(format!("{id}.png")))
 }
 
-/// 写真を撮ったときの画面のファイルを、`now`（今の様子か、読めないわけ）と比べる。
-pub(super) fn compare(
-    (width, id, note): (PhotoWidth, String, Note),
-    now: &Result<Stamp, String>,
-) -> TrackPhoto {
-    let (state, reason) = match (&note.files, now) {
-        (_, Err(why)) => (PhotoState::Unknown, Some(why.clone())),
-        (
-            Some(then),
-            Ok(Stamp {
-                files: Some(now), ..
-            }),
-        ) if then == now => (PhotoState::Current, None),
-        (Some(_), Ok(Stamp { files: Some(_), .. })) => (PhotoState::Outdated, None),
-        _ => (
-            PhotoState::Unknown,
-            Some(
-                "この企画では、どれが画面のファイルかを決めていない（screen.json の files）".into(),
-            ),
+/// 写真と比べる、今の様子。
+pub(super) struct Now<'a> {
+    /// 画面のファイルの形。
+    pub patterns: &'a [String],
+    /// 「アプリを見る」の worktree の今の様子と、そこで動く作業のセッション。読めなければ、そのわけ。
+    pub place: Result<(Stamp, Vec<SessionId>), String>,
+}
+
+/// 写真を撮ったときの画面のファイルを、`now` と比べる。
+pub(super) fn compare((width, id, note): (PhotoWidth, String, Note), now: &Now<'_>) -> TrackPhoto {
+    const UNKNOWN: PhotoState = PhotoState::Unknown;
+    let (state, reason) = match &now.place {
+        _ if now.patterns.is_empty() => (
+            UNKNOWN,
+            "どれが画面のファイルかを決めていない。Deck の設定（screen.json の files）で決める",
         ),
+        _ if note.patterns != now.patterns => (
+            UNKNOWN,
+            "撮ったあとに、どれが画面のファイルかの決め方が変わった",
+        ),
+        Err(why) => (UNKNOWN, why.as_str()),
+        Ok((stamp, _)) if stamp.files == note.files => (PhotoState::Current, ""),
+        Ok((_, sessions)) if !sessions.contains(&note.session) => (
+            UNKNOWN,
+            "いま「アプリを見る」で開くものとは別の作業のフォルダで撮った",
+        ),
+        Ok(_) => (PhotoState::Outdated, ""),
     };
     TrackPhoto {
         id,
         width,
         taken_at: note.taken_at,
         state,
-        reason,
+        reason: (!reason.is_empty()).then(|| reason.to_owned()),
     }
 }
 
@@ -429,6 +439,7 @@ mod tests {
                 taken_at: Timestamp::from_unix_secs(at).unwrap(),
                 head: None,
                 files: Some("f".into()),
+                patterns: vec!["p".into()],
             };
             keep(&photos, &photo, &note).unwrap();
         };

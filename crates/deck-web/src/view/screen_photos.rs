@@ -1,40 +1,90 @@
 //! bot が残した、作っているアプリの画面の写真（#1225）。看板の Preview のカードと、「アプリを見る」の画面で見せる。
-//! 文は [`crate::preview::photo_text`]。サービスは画面のファイルを読んで比べるので、欄を開いたときだけ読む。
+//! 文は [`crate::preview::photo_lines`]。サービスは画面のファイルを読んで比べるので、欄を開いたときだけ読む。
 
 use std::collections::BTreeMap;
 
-use deck_api::{PhotoWidth, TrackId, TrackPhoto, TrackPhotos};
+use deck_api::{PhotoWidth, Timestamp, TrackId, TrackPhoto, TrackPhotos};
 use leptos::prelude::*;
 
+use crate::browser;
+use crate::cards;
 use crate::client;
-use crate::preview::{photo_name, photo_text};
+use crate::preview::{photo_lines, photo_name};
+use crate::view::minute;
 use crate::view::parts::{Notice, NoticeKind};
-use crate::view::small::spawn_local;
+use crate::view::small::{effect, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
+
+/// 読んだばかりのものを、欄の作り直しのたびには読まない間（秒）。
+const FRESH_SECS: i64 = 10;
 
 /// 読んだ写真の一覧。看板のカードは観測が届くたびに作り直されるので、カードの外に置く。
 #[derive(Clone, Copy)]
 pub struct PhotosIndex {
-    found: RwSignal<BTreeMap<String, Result<TrackPhotos, String>>>,
+    found: RwSignal<BTreeMap<String, Found>>,
+    /// Track ごとの、最後に頼んだ番号と時刻（この端末の時計）。
+    asked: StoredValue<BTreeMap<String, (u32, i64)>>,
     /// 欄を開いているカードの Track。
     opened: StoredValue<Vec<String>>,
+}
+
+#[derive(Clone, Default)]
+struct Found {
+    /// 最後に読めたものと、読めた時刻。
+    photos: Option<(TrackPhotos, Timestamp)>,
+    /// そのあと読み直せなかったわけ。
+    error: Option<String>,
 }
 
 impl PhotosIndex {
     pub fn new() -> Self {
         PhotosIndex {
             found: RwSignal::new(BTreeMap::new()),
+            asked: StoredValue::new(BTreeMap::new()),
             opened: StoredValue::new(Vec::new()),
         }
     }
 
     /// 読み直す。読めるまでは、前のものを出しておく。
-    pub fn read(self, track: TrackId) {
-        spawn_local(async move {
-            let found = client::fetch_track_photos(&track).await;
-            let found = found.map_err(|error| format!("写真を取得できません：{error}"));
-            self.found.try_update(|all| all.insert(track.0, found));
+    fn read(self, track: TrackId) {
+        let at = now().unix_secs();
+        let turn = self.asked.try_update_value(|asked| {
+            let last = asked.entry(track.0.clone()).or_default();
+            *last = (last.0 + 1, at);
+            last.0
         });
+        spawn_local(async move {
+            let answer = client::fetch_track_photos(&track).await;
+            // 比べるのに時間がかかり、返事の順は入れ替わる。最後に頼んだものだけを見せる。
+            let latest = |asked: &BTreeMap<_, (u32, i64)>| asked.get(&track.0).map(|last| last.0);
+            if self.asked.try_with_value(latest).flatten() != turn {
+                return;
+            }
+            self.found.try_update(|all| {
+                let found = all.entry(track.0).or_default();
+                match answer {
+                    Ok(photos) => {
+                        *found = Found {
+                            photos: Some((photos, now())),
+                            error: None,
+                        }
+                    }
+                    Err(error) => found.error = Some(format!("写真を取得できません：{error}")),
+                }
+            });
+        });
+    }
+
+    /// 読んだばかりでなければ、読み直す。
+    fn refresh(self, track: &TrackId) {
+        let last = self
+            .asked
+            .with_value(|asked| asked.get(&track.0).map(|last| last.1));
+        // 時計が戻ったときは読む。
+        let fresh = last.is_some_and(|at| (0..FRESH_SECS).contains(&(now().unix_secs() - at)));
+        if !fresh {
+            self.read(track.clone());
+        }
     }
 }
 
@@ -81,40 +131,52 @@ pub fn TrackPhotosPanel(track: String) -> impl IntoView {
 /// 欄の中身。看板を開くのに要らないので、WASM を分けるビルドでは別の WASM に置く（#520）。
 #[cfg_attr(feature = "split", lazy)]
 async fn panel_body(index: PhotosIndex, track: String) -> AnyView {
-    view! { <ScreenPhotos index=index track=TrackId(track) in_card=true /> }.into_any()
+    view! { <ScreenPhotos index=index track=TrackId(track) shown=true in_card=true /> }.into_any()
 }
 
-/// 写真を並べて、いつのどの画面のものかを添える。
+/// 写真を並べて、いつのどの画面のものかを添える。見えているあいだは、1分ごとに読み直す。
 #[component]
 pub fn ScreenPhotos(
     index: PhotosIndex,
     track: TrackId,
+    #[prop(into)] shown: Signal<bool>,
     /// カードの欄か。欄は自分で開くものなので、写真のないわけも出す。
     #[prop(optional)]
     in_card: bool,
 ) -> impl IntoView {
     let key = track.0.clone();
+    let minute = minute::local();
+    effect(move |_| {
+        minute.track();
+        if shown.get() && browser::is_visible() {
+            index.refresh(&track);
+        }
+    });
     move || {
         let found = index.found.with(|all| all.get(&key).cloned());
-        match found {
-            None => in_card
-                .then(|| view! { <p class="weak">"読み込み中…"</p> })
-                .into_any(),
-            Some(Err(error)) => {
-                view! { <Notice kind=NoticeKind::Error>{error}</Notice> }.into_any()
+        let Found { photos, error } = found.unwrap_or_default();
+        let empty = |text: &'static str| view! { <p class="weak">{text}</p> }.into_any();
+        let body = match photos {
+            None if in_card && error.is_none() => empty("読み込み中…"),
+            None => ().into_any(),
+            Some((found, _)) if !found.enabled && in_card => {
+                empty("この Deck では、bot に画面を開く道具を渡していません。")
             }
-            Some(Ok(found)) if !found.enabled => in_card
-                .then(|| view! { <p class="weak">"この Deck では、bot に画面を開く道具を渡していません。"</p> })
-                .into_any(),
-            Some(Ok(found)) if found.photos.is_empty() => {
-                view! { <p class="weak">"bot が撮った画面の写真は、まだありません。"</p> }.into_any()
+            Some((found, _)) if !found.enabled => ().into_any(),
+            Some((found, _)) if found.photos.is_empty() => {
+                empty("bot が撮った画面の写真は、まだありません。")
             }
-            Some(Ok(found)) => shots(found).into_any(),
+            Some((found, at)) => shots(found, at).into_any(),
+        };
+        view! {
+            {body}
+            {error.map(|error| view! { <Notice kind=NoticeKind::Error>{error}</Notice> })}
         }
     }
 }
 
-fn shots(found: TrackPhotos) -> impl IntoView {
+/// `at` に確かめた写真。
+fn shots(found: TrackPhotos, at: Timestamp) -> impl IntoView {
     let TrackPhotos { track, photos, .. } = found;
     let picture = |photo: &TrackPhoto| {
         let src = client::track_photo_url(&track, &photo.id);
@@ -130,15 +192,16 @@ fn shots(found: TrackPhotos) -> impl IntoView {
             </a>
         }
     };
-    let line = |photo: &TrackPhoto| {
-        let text = photo_text(photo, now(), utc_offset_secs());
-        view! { <li>{text}</li> }
-    };
+    let offset = utc_offset_secs();
+    let lines = photo_lines(&photos, at, offset);
+    let checked = cards::clock(at, at, offset);
     view! {
         <div class="screen-photos" data-ui="screen-photos">
             <div class="screen-photo-row">{photos.iter().map(picture).collect_view()}</div>
-            <ul class="screen-photo-lines">{photos.iter().map(line).collect_view()}</ul>
-            <p class="hint">"bot が撮った写真です。最後の確認はアプリで。"</p>
+            <ul class="screen-photo-lines">
+                {lines.into_iter().map(|line| view! { <li>{line}</li> }).collect_view()}
+            </ul>
+            <p class="hint">{format!("{checked} に確かめました。bot が撮った写真です。最後の確認はアプリで。")}</p>
         </div>
     }
 }

@@ -18,7 +18,7 @@ use crate::preview::{
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::preview_inspect::PreviewInspect;
 use crate::view::screen_photos::{PhotosIndex, ScreenPhotos};
-use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
+use crate::view::small::{Show, click_fn, memo, spawn_local};
 
 /// 枠の中のページに許すこと。Deck の画面を移す許し（`allow-top-navigation`）は付けない。
 const SANDBOX: &str = "allow-scripts allow-same-origin allow-forms allow-popups allow-modals \
@@ -108,14 +108,6 @@ pub fn PreviewView(
             load_log();
         }
     };
-
-    // bot が残した写真は、見えるたびに読み直す。
-    let photos = PhotosIndex::new();
-    effect(move |_| {
-        if shown.get() {
-            photos.read(track.get_value());
-        }
-    });
 
     // 見えているあいだ、様子を取り直す。動いていれば、見ている印も付ける（だれも見ないと 30 分で止まる）。
     let alive = Arc::new(AtomicBool::new(true));
@@ -332,7 +324,7 @@ pub fn PreviewView(
                 <PreviewInspect track session shown frame=frame_node loads url=frame />
                 <p class="hint">"同じブラウザで見られるのは、あとから開いた作業のアプリだけです。前に開いた作業のアプリのタブは閉じてください。"</p>
             })}
-            <ScreenPhotos index=photos track=track.get_value() />
+            <ScreenPhotos index=PhotosIndex::new() track=track.get_value() shown=shown />
         </section>
     }
 }

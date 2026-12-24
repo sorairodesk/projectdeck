@@ -917,7 +917,7 @@ impl Service {
         opened: &Opened,
         now: (Seen, u64),
     ) -> Result<bool, String> {
-        let (track, _) = self.screen_track(&caller.session)?;
+        let (track, patterns) = self.screen_track(&caller.session)?;
         let (stamp, known) = same_screen(opened, now)?;
         let note = Note {
             track,
@@ -925,6 +925,7 @@ impl Service {
             taken_at: self.clock.now(),
             head: stamp.head,
             files: stamp.files,
+            patterns,
         };
         let setup = self.screens.setup.get().ok_or(GONE)?;
         let _keeping = lock(&self.screens.keeping);
@@ -947,11 +948,13 @@ impl Service {
         let mut photos = Vec::new();
         if let Some(setup) = setup.filter(|_| !found.is_empty()) {
             let patterns = setup.settings.files.get(&project.0);
+            let patterns = patterns.map_or(&[][..], Vec::as_slice);
             let place = self.preview_source_place(track);
-            let now = place.map_err(|error| error.message).and_then(|place| {
-                let patterns = patterns.map_or(&[][..], Vec::as_slice);
-                photos::stamp(&place.dir, patterns, Instant::now() + STAMP_MAX)
+            let place = place.map_err(|error| error.message).and_then(|place| {
+                let stamp = photos::stamp(&place.dir, patterns, Instant::now() + STAMP_MAX)?;
+                Ok((stamp, place.sessions))
             });
+            let now = photos::Now { patterns, place };
             photos.extend(found.into_iter().map(|one| photos::compare(one, &now)));
         }
         Ok(TrackPhotos {

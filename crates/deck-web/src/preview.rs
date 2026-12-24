@@ -102,17 +102,27 @@ pub fn photo_name(width: PhotoWidth) -> &'static str {
     }
 }
 
-/// bot が残した写真に添える文（#1225）：幅、撮った時刻、今の画面のものか。
-pub fn photo_text(photo: &TrackPhoto, now: Timestamp, offset: i64) -> String {
-    let state = match (photo.state, &photo.reason) {
-        (PhotoState::Current, _) => "今の画面".to_owned(),
-        (PhotoState::Outdated, _) => "この写真のあとに変更あり".to_owned(),
-        (PhotoState::Unknown, None) => "今の画面かは不明".to_owned(),
-        (PhotoState::Unknown, Some(why)) => format!("今の画面かは不明（{why}）"),
+/// bot が残した写真に添える文（#1225）：1枚ずつの、幅・撮った時刻・今の画面のものか。続けて、分からないわけ。
+/// わけは2枚で同じことが多いので、同じなら1回だけにする。
+pub fn photo_lines(photos: &[TrackPhoto], now: Timestamp, offset: i64) -> Vec<String> {
+    let line = |photo: &TrackPhoto| {
+        let state = match photo.state {
+            PhotoState::Current => "今の画面",
+            PhotoState::Outdated => "この写真のあとに変更あり",
+            PhotoState::Unknown => "今の画面かは不明",
+        };
+        let name = photo_name(photo.width);
+        let at = crate::cards::clock(photo.taken_at, now, offset);
+        format!("{name}：{at}、{state}")
     };
-    let name = photo_name(photo.width);
-    let at = crate::cards::clock(photo.taken_at, now, offset);
-    format!("{name}：{at}、{state}")
+    let mut lines: Vec<String> = photos.iter().map(line).collect();
+    for why in photos.iter().filter_map(|photo| photo.reason.as_ref()) {
+        let why = format!("不明のわけ：{why}");
+        if !lines.contains(&why) {
+            lines.push(why);
+        }
+    }
+    lines
 }
 
 /// アプリを出す枠の大きさ。
@@ -169,23 +179,36 @@ mod tests {
     }
 
     #[test]
-    fn a_photo_says_when_and_whether_it_is_of_now() {
+    fn photos_say_when_and_whether_they_are_of_now() {
         let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
-        let text = |state, reason: Option<&str>| {
-            let photo = TrackPhoto {
-                id: "0-pc".into(),
-                width: PhotoWidth::Pc,
-                taken_at: at(3_600),
-                state,
-                reason: reason.map(Into::into),
-            };
-            photo_text(&photo, at(7_200), 0)
+        let photo = |width, state, reason: &str| TrackPhoto {
+            id: "0-pc".into(),
+            width,
+            taken_at: at(3_600),
+            state,
+            reason: (!reason.is_empty()).then(|| reason.into()),
         };
-        assert_eq!(text(PhotoState::Current, None), "PC：1:00、今の画面");
-        let old = text(PhotoState::Outdated, None);
-        assert_eq!(old, "PC：1:00、この写真のあとに変更あり");
-        let unknown = text(PhotoState::Unknown, Some("わけ"));
-        assert_eq!(unknown, "PC：1:00、今の画面かは不明（わけ）");
+        let lines = |photos: &[TrackPhoto]| photo_lines(photos, at(7_200), 0);
+        let (pc, phone) = (PhotoWidth::Pc, PhotoWidth::Phone);
+        assert_eq!(
+            lines(&[
+                photo(pc, PhotoState::Current, ""),
+                photo(phone, PhotoState::Outdated, ""),
+            ]),
+            [
+                "PC：1:00、今の画面",
+                "スマホ：1:00、この写真のあとに変更あり"
+            ]
+        );
+        let unknown = PhotoState::Unknown;
+        assert_eq!(
+            lines(&[photo(pc, unknown, "甲"), photo(phone, unknown, "甲")]),
+            [
+                "PC：1:00、今の画面かは不明",
+                "スマホ：1:00、今の画面かは不明",
+                "不明のわけ：甲",
+            ]
+        );
     }
 
     #[test]

@@ -24,6 +24,8 @@ fn stamp(html: &str) -> String {
 struct Kept {
     place: Place,
     data: tempfile::TempDir,
+    /// 撮った作業。
+    session: SessionId,
 }
 
 impl Kept {
@@ -40,7 +42,20 @@ impl Kept {
             .service
             .enable_screen(data.path(), "http://127.0.0.1:1");
         assert_eq!(enabled, Ok(true));
-        Kept { place, data }
+        let state = place.h.state().await;
+        let on_track = |b: &&WorkBinding| b.target == BindingTarget::Track(place.track.clone());
+        let session = state
+            .bindings
+            .iter()
+            .find(on_track)
+            .unwrap()
+            .session
+            .clone();
+        Kept {
+            place,
+            data,
+            session,
+        }
     }
 
     fn folder(&self) -> PathBuf {
@@ -53,8 +68,8 @@ impl Kept {
         std::fs::create_dir_all(&dir).unwrap();
         let at: i64 = id.split_once('-').unwrap().0.parse().unwrap();
         let note = serde_json::json!({
-            "track": self.place.track, "session": "s", "taken_at": Timestamp::from_unix_secs(at).unwrap(),
-            "files": files,
+            "track": self.place.track, "session": self.session, "taken_at": Timestamp::from_unix_secs(at).unwrap(),
+            "files": files, "patterns": files.map(|_| ["index.html"]).into_iter().flatten().collect::<Vec<_>>(),
         });
         std::fs::write(dir.join(format!("{id}.json")), note.to_string()).unwrap();
         std::fs::write(dir.join(format!("{id}.png")), format!("png {id}")).unwrap();
@@ -137,21 +152,37 @@ async fn photos_are_shown_with_whether_they_are_of_now() {
     error(kept.place.h.get(&missing).await, ApiErrorKind::NotFound).await;
 }
 
-/// どれが画面のファイルかを決めていない企画では、今の画面のものかは分からない。道具を渡さない Deck には写真がない。
+/// 比べられないときは、「変更あり」と言わずに、わけを返す。
 #[tokio::test]
 async fn photos_that_cannot_be_compared_say_why() {
+    let why = |photos: TrackPhotos| {
+        assert_eq!(photos.photos[0].state, PhotoState::Unknown);
+        photos.photos[0].reason.clone().unwrap()
+    };
+    // 画面のファイルを決めていない。撮ったあとで決めた。決め方を変えた。
     let kept = Kept::new(None).await;
     kept.keep("1000-pc", None);
-    let found = kept.photos().await;
-    assert_eq!(found.photos[0].state, PhotoState::Unknown);
-    assert!(
-        found.photos[0]
-            .reason
-            .as_deref()
-            .unwrap()
-            .contains("決めていない")
-    );
+    assert!(why(kept.photos().await).contains("決めていない"));
+    let kept = Kept::new(Some("index.html")).await;
+    kept.write("一");
+    kept.keep("1000-pc", None);
+    assert!(why(kept.photos().await).contains("決め方が変わった"));
+    let kept = Kept::new(Some("**")).await;
+    kept.write("一");
+    kept.keep("1000-pc", Some(&stamp("一")));
+    assert!(why(kept.photos().await).contains("決め方が変わった"));
 
+    // 撮ったあとに、別のフォルダで次の作業を始めた。中身が同じなら、今の画面と言ってよい。
+    let kept = Kept::new(Some("index.html")).await;
+    kept.write("一");
+    kept.keep("1000-pc", Some(&stamp("一")));
+    let (second, _) = kept.place.add_worktree("two", T0 + 60).await;
+    std::fs::write(second.join("index.html"), "零").unwrap();
+    assert!(why(kept.photos().await).contains("別の作業"));
+    std::fs::write(second.join("index.html"), "一").unwrap();
+    assert_eq!(kept.photos().await.photos[0].state, PhotoState::Current);
+
+    // 道具を渡さない Deck には写真がない。
     let place = Place::new().await;
     let none = photos(&place).await;
     assert!(!none.enabled && none.photos.is_empty());

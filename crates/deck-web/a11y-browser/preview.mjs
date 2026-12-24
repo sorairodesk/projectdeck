@@ -44,8 +44,10 @@ async function main() {
   const [base, origin] = [await listen(web), await listen(app)];
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
-  /// 作業 12 を Deck の作業のセッションが Preview まで進めた Deck。アプリの `path` を開かせる。`photos` は残した写真。
+  /// 作業 12 を Deck の作業のセッションが Preview まで進めた Deck。アプリの `path` を開かせる。`kept.photos` は残した
+  /// 写真で、あとから替えられる。`kept.wait` は、次の一覧の返事だけを遅らせるミリ秒。
   async function deck(path, { mobile = false, photos = [] } = {}) {
+    const kept = { photos, wait: 0, fail: false };
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
       isMobile: mobile,
@@ -93,26 +95,30 @@ async function main() {
       return route.fulfill(json({ track, state: "running", approval: "approved", viewable: true }));
     });
     const asked = [];
-    await page.route(/\/v2\/track-photo/, (route) => {
+    await page.route(/\/v2\/track-photo/, async (route) => {
       const { pathname, searchParams } = new URL(route.request().url());
       asked.push(pathname);
+      const { photos, wait, fail } = kept;
       const photo = photos.find(({ id }) => id === searchParams.get("id"));
       if (photo) return route.fulfill({ status: 200, contentType: "image/png", body: photo.png });
+      kept.wait = 0;
+      await new Promise((done) => setTimeout(done, wait));
+      if (fail) return route.abort();
       const listed = photos.map(({ png, ...rest }) => rest);
       return route.fulfill(json({ track: searchParams.get("track"), enabled: true, photos: listed }));
     });
-    return { page, errors, resolved, asked };
+    return { page, errors, resolved, asked, kept };
   }
 
   /// セッションの「アプリを見る」で、`path` のアプリを枠の中に開く。
   async function open(path = "/", options = {}) {
-    const { page, errors, resolved } = await deck(path, options);
+    const { page, errors, resolved, kept } = await deck(path, options);
     await page.goto(`${base}/web/#/sessions/${SESSION}/app`);
     await page.getByRole("button", { name: "ここで開く" }).click();
     await page.getByRole("button", { name: "要素を選ぶ" }).waitFor();
     const frame = await until(() => page.frames().find((one) => one.url().startsWith(origin)));
     await frame.waitForLoadState("load");
-    return { page, frame, errors, resolved };
+    return { page, frame, errors, resolved, kept };
   }
 
   async function until(check, what = "待っていたこと") {
@@ -215,7 +221,73 @@ async function main() {
     assert.deepEqual(errors, []);
   }
 
+  /// 撮り直した写真。前のものは、直す前の画面。
+  const retaken = (photos) => photos.map((photo) => ({ ...photo, id: `new-${photo.id}`, taken_at: "2026-12-24T10:40:00Z" }));
+  const shownIds = (within) =>
+    within.locator("[data-ui=screen-photos] img").evaluateAll((all) => all.map((image) => new URL(image.src).searchParams.get("id")));
+  const seesNew = (within) => until(async () => (await shownIds(within)).join() === "new-2-pc,new-1-phone", "新しい写真に替わること");
+
   const checks = {
+    async "見えているあいだに撮り直した写真に替わる"() {
+      const { page, kept, errors } = await deck("/", { photos: await twoPhotos() });
+      await page.clock.install();
+      await page.goto(`${base}/web/#/sessions/${SESSION}/app`);
+      const within = page.locator(".app-preview");
+      await seesPhotos(within);
+      kept.photos = retaken(kept.photos);
+      await page.clock.fastForward(61_000);
+      await seesNew(within);
+      // 読み直せなければ、前の写真を残して、そう言う。
+      kept.fail = true;
+      await page.clock.fastForward(61_000);
+      await within.getByText("写真を取得できません").waitFor();
+      await seesNew(within);
+      assert.deepEqual(errors, []);
+    },
+    async "Preview に戻ってきたカードは、撮り直した写真を見せる"() {
+      const { page, kept } = await deck("/", { photos: await twoPhotos() });
+      await page.clock.install();
+      await page.goto(`${base}/web/#/projects/shop`);
+      const one = page.locator("[data-ui=work-card]").filter({ has: page.locator(".issue", { hasText: /^#12$/ }) });
+      await one.hover();
+      const fold = one.locator("[data-ui=track-photos]");
+      await fold.locator("summary").click();
+      await seesPhotos(fold);
+      // 本物の API で動かし、出来事で届かせる。
+      const track = await one.getAttribute("data-ui-key");
+      const move = async (column) => {
+        const answer = await fetch(`${api}/v2/tracks/${track}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ column, idempotency_key: `${column}-${Date.now()}` }),
+        });
+        assert.equal(answer.status, 200);
+        await page.locator(`[data-ui=column][data-ui-key=${column}]`).locator(".issue", { hasText: /^#12$/ }).waitFor({ state: "attached" });
+      };
+      await move("todo");
+      kept.photos = retaken(kept.photos);
+      await page.clock.fastForward(15_000);
+      await move("preview");
+      await one.hover();
+      await seesNew(fold);
+      await move("in_progress");
+    },
+    async "遅れて届いた古い返事は捨てる"() {
+      const { page, kept } = await deck("/", { photos: await twoPhotos() });
+      await page.goto(`${base}/web/#/projects/shop`);
+      const one = page.locator("[data-ui=work-card]").filter({ has: page.locator(".issue", { hasText: /^#12$/ }) });
+      await one.hover();
+      const fold = one.locator("[data-ui=track-photos]");
+      kept.wait = 1500;
+      await fold.locator("summary").click();
+      await page.waitForTimeout(300);
+      kept.photos = retaken(kept.photos);
+      await fold.locator("summary").click();
+      await fold.locator("summary").click();
+      await seesNew(fold);
+      await page.waitForTimeout(1800);
+      await seesNew(fold);
+    },
     async "bot が残した写真を、アプリの欄で見る"() {
       const { page, errors } = await open("/", { photos: await twoPhotos() });
       await seesPhotos(page.locator(".app-preview"));
