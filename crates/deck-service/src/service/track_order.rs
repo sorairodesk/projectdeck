@@ -7,7 +7,7 @@
 //!   止めない（[`before_done`]）。
 //! - [`Track::auto_start`] がある Track は、前の Track がすべて終わったら、Track の Issue の worktree で
 //!   作業のセッションを1回だけ始める。Deck がもう同じ Track のセッションを持っていれば、新しく始めず、
-//!   そのセッションに指示を送る。結果は [`AutoStarted`] に残し、もう一度は始めない。
+//!   そのセッション（いくつもあれば、動いているか新しいもの）に指示を送る。結果は [`AutoStarted`] に残し、もう一度は始めない。
 //! - 始めるのは、始める直前に採用されている（[`adopted`]）Track だけ（#845）。待つ間に利用者が Idea に
 //!   戻したものは、待つ設定を残したまま始めず、Todo に戻した次の回に始める。
 //!
@@ -497,6 +497,10 @@ pub(super) fn work_of(track: &Track, state: &StoredState) -> Option<WorkRef> {
 }
 
 /// Deck がもう持っている、この Track の作業のセッション。あれば、新しく始めずにそこへ送る。
+///
+/// 待つ間に利用者が画面から始めて、いくつもあるときに前の会話を起こすと、同じ作業が2つ動く。別の Issue の作業で
+/// ないもの、動いているもの、新しいものの順に選ぶ（#1721）。許可や回答を待って止まったままのものは、動いているものに
+/// 数えない。
 fn live_work<'a>(
     runtime: &dyn AgentRuntime,
     state: &'a StoredState,
@@ -514,11 +518,23 @@ fn live_work<'a>(
         .map(|b| &b.session)
         .collect();
     let live = held_sessions(runtime);
-    state.sessions.iter().find(|s| {
+    let other_issue = |s: &AgentSession| {
+        let own = state.bindings.iter().filter(|b| b.session == s.id);
+        let mut works = own.filter_map(|b| match &b.target {
+            BindingTarget::Work(w) => Some(w),
+            _ => None,
+        });
+        works.clone().next().is_some() && !works.any(|w| w == work)
+    };
+    let candidates = state.sessions.iter().filter(|s| {
         bound.contains(&s.id)
             && live.contains(&s.id)
             && s.role == Some(SessionRole::Work)
             && !is_ended(s.state)
+    });
+    candidates.max_by_key(|s| {
+        let moving = matches!(s.state, SessionState::Queued | SessionState::Working);
+        (!other_issue(s), moving, s.started_at)
     })
 }
 
