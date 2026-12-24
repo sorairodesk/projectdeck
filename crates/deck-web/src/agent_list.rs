@@ -12,7 +12,7 @@ use deck_api::{
 };
 
 use crate::cards::{ago, card_tone_class, clock, session_class};
-use crate::chat::state_label;
+use crate::chat::{PAUSED_LABEL, paused_since, state_label};
 use crate::route;
 use crate::sort::SmallSort;
 
@@ -77,6 +77,8 @@ pub struct Side {
     pub pr: Option<String>,
     /// PR の検査の結果と、色を選ぶクラス。
     pub checks: Option<(String, &'static str)>,
+    /// Deck の更新のために一時停止しているか（[`paused_since`]）。
+    pub paused: bool,
     /// セッションの開始。
     pub started_at: Option<Timestamp>,
     /// 出しておく再起動のあとの扱い（[`shown_restart`]）。
@@ -200,6 +202,8 @@ fn group_of(kind: AgentSectionKind, state: SessionState, side: &Side) -> Group {
     match kind {
         // 開いた判断待ちは手元の状態がいちばん新しいので、一覧の取り直しを待たない。
         _ if side.asking || side.failed => Group::Waiting,
+        // 更新が済んだら Deck が続きを頼むので、終わったものにも、人を待つものにも入れない。
+        _ if side.paused => Group::Idle,
         // 許可待ちなのに開いた判断待ちがないのは、答えた直後で状態がまだ追いついていないとき。人が決めることは
         // 残っていないので、上に出さない。Deck が決まりに従って自分で答えた許可
         // （[`deck_api::AttentionItem::is_by_policy`]）は、開くと同時に閉じるので、ここにも来ない。
@@ -294,6 +298,7 @@ fn is_finished_unread(
         && !session.state.in_turn()
         && !just_failed(state, session, now)
         && !is_asking(state, &session.id)
+        && paused_since(session).is_none()
 }
 
 /// `unread`（まだ読んでいない返答か知らせのあるセッション）のうち、終わって未読のもの。発言の新しい順
@@ -337,6 +342,7 @@ pub fn side_of(state: &StateSnapshot, id: &SessionId, unread: bool, now: Timesta
         checks: pr
             .and_then(|pr| pr.ci.as_ref())
             .map(|ci| (ci.label.clone(), card_tone_class(ci.tone))),
+        paused: paused_since(session).is_some(),
         started_at: session.started_at,
         restart: shown_restart(session, &state.said, now).cloned(),
     }
@@ -408,6 +414,9 @@ fn row_view(row: &AgentRow, side: &Side, offline: bool, now: Timestamp, offset: 
     } else if side.failed {
         // 失敗はプロセスの終わりの状態で、観測が古くなっても変わらない。
         SessionState::Failed
+    } else if side.paused {
+        // 止めたあとの観測は古くなるが、止めたことはサービスの記録で分かっている。
+        SessionState::Interrupted
     } else {
         row.state
     };
@@ -419,7 +428,11 @@ fn row_view(row: &AgentRow, side: &Side, offline: bool, now: Timestamp, offset: 
             Some(project) => format!("{project}：{}", row.title),
             None => row.title.clone(),
         },
-        badge: state_label(state),
+        badge: if side.paused && !side.failed && !offline {
+            PAUSED_LABEL
+        } else {
+            state_label(state)
+        },
         // つながらない間は、今の動きと検査を事実として出さない。
         moved: (!offline).then(|| moved_label(side, now)).flatten(),
         pr: side.pr.clone(),
@@ -1295,6 +1308,31 @@ mod tests {
         );
         assert_eq!(title, "Track の題名");
         assert_eq!(work_of_track(&track(serde_json::json!([])), &[]), None);
+    }
+
+    /// 更新のために止めたセッション（#1237）は、観測が古くても待機に入れてそう出し、読んでいない返答があっても
+    /// 終わったものにしない。サービスに届かない間は、ほかと同じく未確認にする。
+    #[test]
+    fn a_session_paused_for_an_update_waits_among_the_idle() {
+        let mut state = snapshot();
+        let mut paused = session("p", "interrupted", "stale");
+        paused.paused_for_update = Some(at(NOW - 60));
+        state.sessions = vec![paused];
+        let id = SessionId("p".into());
+        let side = side_of(&state, &id, true, at(NOW));
+        assert!(side.paused && !side.unread);
+        assert!(finished_unread(&state, state.sessions.iter(), at(NOW)).is_empty());
+        assert_eq!(
+            group_of(AgentSectionKind::Others, SessionState::Unknown, &side),
+            Group::Idle
+        );
+        let row = row("p", SessionState::Unknown, Some(NOW - 60));
+        let badge = |offline| row_view(&row, &side, offline, at(NOW), 0).badge;
+        assert_eq!((badge(false), badge(true)), (PAUSED_LABEL, "未確認"));
+
+        // 続きが動き出したら、返事が来るまで印が残っていても、動いているものとして出す。
+        state.sessions[0].state = SessionState::Working;
+        assert!(!side_of(&state, &id, false, at(NOW)).paused);
     }
 
     #[test]

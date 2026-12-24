@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
     AgentSession, AttentionItem, BindingRequest, BindingTarget, BlockId, ChannelRef, ContentBlock,
-    ConversationMessage, Detail, IdempotencyKey, MessageRef, MessageRole, OmitReason, ProjectId,
-    SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp, Truncation,
-    WorkBinding, WorkRef,
+    ConversationMessage, Detail, Freshness, IdempotencyKey, MessageRef, MessageRole, OmitReason,
+    ProjectId, SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp,
+    Truncation, WorkBinding, WorkRef,
 };
 use leptos::prelude::*;
 
@@ -233,7 +233,9 @@ struct Info {
 impl Info {
     /// 古い値の状態は、事実として出さない。
     fn state_label(&self) -> &'static str {
-        if self
+        if self.paused_since().is_some() {
+            chat::PAUSED_LABEL
+        } else if self
             .session
             .freshness
             .for_display(self.generated_at, now())
@@ -243,6 +245,16 @@ impl Info {
         } else {
             "未確認"
         }
+    }
+
+    /// Deck の更新のために一時停止した時刻。止めたことはサービスの記録で分かっているので、観測が古くなっても
+    /// 出す。応答そのものが古ければ出さない。
+    fn paused_since(&self) -> Option<Timestamp> {
+        chat::paused_since(&self.session).filter(|_| {
+            Freshness::Fresh
+                .for_display(self.generated_at, now())
+                .is_fresh()
+        })
     }
 }
 
@@ -806,6 +818,7 @@ fn SessionHead(
                 .restart_handling
                 .as_ref()
                 .map(|h| agent_list::restart_label(h, now(), utc_offset_secs()));
+            let paused = info.paused_since().map(|since| chat::paused_note(since, now()));
             view! {
                 <div class="reading-row">
                     <h2>{name}</h2>
@@ -813,6 +826,9 @@ fn SessionHead(
                     <Chip>{info.state_label()}</Chip>
                 </div>
                 <p class="meta session-facts" data-ui="session-facts">{facts}</p>
+                {paused.map(|text| view! {
+                    <p class="meta session-facts" data-ui="session-paused">{text}</p>
+                })}
                 {restart.map(|text| view! {
                     <p class="meta session-facts session-restart" data-ui="session-restart">{text}</p>
                 })}

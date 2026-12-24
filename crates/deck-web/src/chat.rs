@@ -1,5 +1,6 @@
 //! 開いている会話の状態と、画面に出す判断。ブラウザに触れないので、そのまま試験できる。
 
+use crate::cards::ago;
 use crate::sort::SmallSort;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use deck_api::{
     AgentConfigUse, AgentSession, AttentionItem, BindingTarget, ContentBlock, ConversationMessage,
     DeckEvent, LaunchStamp, MessagePage, SessionId, SessionRole, SessionState, StateSnapshot,
-    WorkBinding, WorkRef,
+    Timestamp, WorkBinding, WorkRef,
 };
 
 /// 一度に取る発言の数。
@@ -251,6 +252,25 @@ pub fn state_label(state: SessionState) -> &'static str {
         SessionState::Failed => "失敗",
         _ => "未確認",
     }
+}
+
+/// Deck の更新のために一時停止しているセッションの、一時停止した時刻（#1237）。続きがもう動いているときと、
+/// 失敗したときは、その状態のほうを出すので `None`。
+pub fn paused_since(session: &AgentSession) -> Option<Timestamp> {
+    session
+        .paused_for_update
+        .filter(|_| !session.state.in_turn() && session.state != SessionState::Failed)
+}
+
+/// 一時停止しているあいだ、「中断」などのかわりに出す状態。
+pub const PAUSED_LABEL: &str = "更新のため一時停止中";
+
+/// 一時停止しているセッションの画面に出す1行。
+pub fn paused_note(since: Timestamp, now: Timestamp) -> String {
+    format!(
+        "Deck の更新のため、{}に一時停止しました。更新が済んだら Deck が続きを頼みます。bot の停止中と、リポジトリの保護中は、解いたあとに頼みます。",
+        ago(since, now)
+    )
 }
 
 pub fn role_label(role: Option<SessionRole>) -> &'static str {

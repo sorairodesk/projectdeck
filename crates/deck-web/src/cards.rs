@@ -5,7 +5,7 @@
 //! 並べ方と文言は egui の deck-ui（`crates/deck-ui/src/ui/`）の `/` の画面に合わせる。
 
 use deck_api::{
-    AttentionItem, BindingTarget, BranchPush, CardTone, Column, Coordinator, FetchState,
+    AttentionItem, BindingTarget, BranchPush, CardTone, Column, Coordinator, FetchState, Freshness,
     GitHubItem, IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview,
     PrReviewId, PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
     RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
@@ -13,6 +13,7 @@ use deck_api::{
     WeeklyTimeUse, WorkRef, WorktreeState, percent_encode, project_hue,
 };
 
+use crate::chat;
 use crate::kind::kind_labels;
 use crate::markdown::safe_href;
 use crate::pulse::Pulse;
@@ -433,6 +434,8 @@ pub struct CardSessions {
     /// `work` の画面を「アプリを見る」（作っているアプリ、#102）で開く。その画面にアプリの欄が出るとき
     /// （Deck が持つ作業用のセッションで、この Track のもの）だけ。
     pub app: Option<String>,
+    /// 作業のセッションを、Deck の更新のために一時停止した時刻（[`chat::paused_since`]）。
+    pub paused: Option<Timestamp>,
     /// 作業のセッションを、再起動のあと Deck がどう扱ったか（#491）。扱いの記録がないとき、扱いが
     /// 1日より前のとき、扱いのあとそのセッションが発言したときは `None`
     /// （[`crate::agent_list::shown_restart`]）。
@@ -1183,6 +1186,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
     let restart = work.and_then(|(_, _, session)| {
         crate::agent_list::shown_restart(session, &snapshot.said, now).cloned()
     });
+    let paused = work.and_then(|(_, _, session)| chat::paused_since(session));
     let steps = work
         .and_then(|(_, id, _)| crate::steps::of(snapshot, id))
         .filter(|steps| shows_steps(card.track.column, steps))
@@ -1200,6 +1204,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         work: href(work),
         chat: href(chat),
         app,
+        paused,
         restart,
         steps,
     }
@@ -1276,6 +1281,16 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
     // 切れていれば手元の値が古いかもしれないので、応答の時刻から下げる。
     let as_of = if live { now } else { snapshot.generated_at };
     let agent = card.agent_badge(as_of, now);
+    let sessions = card_sessions(snapshot, card, now);
+    // 作業のセッションを更新のために止めているなら、「中断」や「未確認」のかわりにそう出す。人を待っているものと、
+    // ほかのセッションが動いているものは、そちらを出す。
+    let paused = sessions.paused.filter(|_| {
+        card.open_attention == 0
+            && !card
+                .activity
+                .is_some_and(|a| a.in_turn() || a == SessionState::Failed)
+            && Freshness::Fresh.for_display(as_of, now).is_fresh()
+    });
     BoardCard {
         id: card.track.id.0.clone(),
         title: card.track.title.clone(),
@@ -1301,17 +1316,24 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
                 .as_ref()
                 .map(|ci| (ci.label.clone(), card_tone_class(ci.tone))),
         }),
-        agent: agent.label.clone(),
-        tone: card_tone_class(agent.tone),
+        agent: match paused {
+            Some(_) => chat::PAUSED_LABEL.to_owned(),
+            None => agent.label.clone(),
+        },
+        tone: card_tone_class(match paused {
+            Some(_) => CardTone::Idle,
+            None => agent.tone,
+        }),
         observed_at: card.activity.and(card.observed_at),
         pulse: card.activity.map(|activity| Pulse {
             activity,
             observing: card.freshness.for_display(as_of, now).is_fresh(),
             observed_at: card.observed_at,
             moved_at: card.moved_at,
+            paused_at: paused,
         }),
         waiting: card.open_attention > 0,
-        sessions: card_sessions(snapshot, card, now),
+        sessions,
         queue: card.display.queue.as_ref().map(|q| q.label.clone()),
         enqueue: card.display.enqueue.clone(),
         order: card.display.order.as_ref().map(|order| {
@@ -2349,6 +2371,7 @@ mod tests {
                 observing: true,
                 observed_at: Some(at()),
                 moved_at: None,
+                paused_at: None,
             })
         );
         assert!(card.waiting);
@@ -3113,6 +3136,7 @@ mod tests {
                 work: None,
                 chat: Some(route::session_href(&SessionId("chat".into()))),
                 app: None,
+                paused: None,
                 restart: None,
                 steps: None,
             }
@@ -3129,6 +3153,7 @@ mod tests {
                 work: Some(route::session_href(&SessionId("imported".into()))),
                 chat: None,
                 app: None,
+                paused: None,
                 restart: None,
                 steps: None,
             }
@@ -3252,6 +3277,38 @@ mod tests {
             Some("1/1 すべて済み".into())
         );
         assert_eq!(line(Column::Preview, finished), None);
+    }
+
+    /// 更新のために止めた作業（#1237）は、「中断」のかわりにそう出す。人を待っているときと、続きが動いたあとは出さない。
+    #[test]
+    fn a_card_says_its_work_is_paused_for_an_update() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let mut card = track("t", "p", Column::InProgress, vec![]);
+        card.activity = Some(SessionState::Interrupted);
+        card.open_attention = 0;
+        state.tracks = vec![card];
+        let mut work = session("w", Some(SessionRole::Work));
+        work.state = SessionState::Interrupted;
+        work.paused_for_update = Some(at());
+        state.sessions = vec![work];
+        state.bindings = vec![WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId("w".into()),
+        }];
+        let shown = |state: &StateSnapshot| {
+            let card = board_cards(state, "p", Column::InProgress, at(), true).remove(0);
+            (
+                card.agent == chat::PAUSED_LABEL,
+                card.pulse.unwrap().paused_at,
+            )
+        };
+        assert_eq!(shown(&state), (true, Some(at())));
+        state.tracks[0].open_attention = 1;
+        assert_eq!(shown(&state), (false, None));
+        state.tracks[0].open_attention = 0;
+        state.tracks[0].activity = Some(SessionState::Working);
+        state.sessions[0].state = SessionState::Working;
+        assert_eq!(shown(&state), (false, None));
     }
 
     /// 再起動のあとの扱い（#491）は、カードが開く作業のセッションの分を、1日以内で、そのあと

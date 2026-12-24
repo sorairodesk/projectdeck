@@ -353,7 +353,11 @@ pub fn card(written: &Written, snapshot: &StateSnapshot) -> BotCard {
                 title: linked
                     .or_else(|| session.and_then(|s| s.name.clone()))
                     .unwrap_or_else(|| "作業セッション".into()),
-                status: state.map_or("状態を取れない", chat::state_label).to_owned(),
+                status: match session {
+                    Some(session) if chat::paused_since(session).is_some() => chat::PAUSED_LABEL,
+                    _ => state.map_or("状態を取れない", chat::state_label),
+                }
+                .to_owned(),
                 tone: session_class(state),
                 pending: false,
                 link: Some(Link {
