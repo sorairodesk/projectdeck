@@ -284,9 +284,6 @@ impl Service {
                 .push(milestone);
         }
         let moved = self.advance_columns(&by_track)?;
-        for (id, _) in moved.iter().filter(|(_, to)| **to == Column::Preview) {
-            self.ask_for_photos(id);
-        }
         let state = lock(&self.inner).store.state()?;
         for (id, items) in &by_track {
             let Some(track) = state.tracks.iter().find(|t| &t.id == id) else {
@@ -310,6 +307,10 @@ impl Service {
                     track.id, error.message
                 );
             }
+        }
+        // git を動かして調べるので、節目を書き終えてから。
+        for (id, _) in moved.iter().filter(|(_, to)| **to == Column::Preview) {
+            self.ask_for_photos(id);
         }
         Ok(())
     }

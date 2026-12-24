@@ -38,15 +38,17 @@ pub(super) struct Stamp {
     pub files: Option<String>,
 }
 
+/// git の失敗を記録し、画面に出せるわけを返す。
+fn failed(error: ReadError) -> String {
+    eprintln!(
+        "deck-service: 画面のファイルを読めない: {}: {}",
+        error.shown, error.detail
+    );
+    format!("画面のファイルを読めない: {}", error.shown)
+}
+
 /// `worktree` の今の様子を、`until` までに読む。`patterns` は画面のファイルの形（空なら、決めていない）。
 pub(super) fn stamp(worktree: &Path, patterns: &[String], until: Instant) -> Result<Stamp, String> {
-    let failed = |error: ReadError| {
-        eprintln!(
-            "deck-service: 画面のファイルを読めない: {}: {}",
-            error.shown, error.detail
-        );
-        format!("画面のファイルを読めない: {}", error.shown)
-    };
     let Prepared { git, root } = worktree_diff::prepare(worktree, until).map_err(failed)?;
     let head = git
         .run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
@@ -146,7 +148,6 @@ pub(super) fn changed(
     patterns: &[String],
     until: Instant,
 ) -> Result<bool, String> {
-    let failed = |error: ReadError| format!("画面の変更を読めない: {}", error.shown);
     let Prepared { git, .. } = worktree_diff::prepare(worktree, until).map_err(failed)?;
     let Some(base) = worktree_diff::pick_base(&git, bases).map_err(failed)? else {
         return Ok(false);
