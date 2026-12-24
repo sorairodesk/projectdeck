@@ -6,11 +6,14 @@ use super::{Chosen, Service, check_target, invalid, lock, todo_notice};
 use crate::{check_model, model_choices};
 
 impl Service {
-    /// 役割ごとの既定と、選べるモデルと推論の強さ。推論の強さの既定は置いていないので、どの役割も省く。
+    /// 役割ごとの既定と、選べるモデルと推論の強さ。
     pub fn agent_defaults(&self) -> AgentDefaults {
-        let role = |role| RoleDefault {
-            model: self.models.for_role(role).into(),
-            effort: None,
+        let role = |role| {
+            let now = self.role_now(role);
+            RoleDefault {
+                model: now.model,
+                effort: now.effort,
+            }
         };
         AgentDefaults {
             chat: role(SessionRole::Chat),

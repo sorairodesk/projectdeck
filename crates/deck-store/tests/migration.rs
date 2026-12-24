@@ -826,6 +826,7 @@ fn v40_to_v41_reads_old_launches_without_an_account_and_keeps_new_names() {
         settings_hash: hash.into(),
         at: at(),
         model_source: None,
+        role_model_saved: false,
         cli_version: None,
         claude_account: account.map(Into::into),
         claude_default_login: false,

@@ -272,6 +272,11 @@ pub struct LaunchStamp {
     )]
     #[schemars(with = "Option<ModelSource>")]
     pub model_source: Option<ModelSource>,
+    /// `model_source` が `role_default` で、そのモデルが画面で保存した既定（#407）。`false` なら設定ファイルか
+    /// 組み込みの既定。層の名前を増やすと、前に配ったアプリが応答ごと読めなくなるので、欄を分ける。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[typeshare(skip)]
+    pub role_model_saved: bool,
     /// 起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の
     /// 端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は
     /// `AgentSession::cli_version` にあることがある）。

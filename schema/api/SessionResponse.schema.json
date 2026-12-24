@@ -309,6 +309,10 @@
             "null"
           ]
         },
+        "role_model_saved": {
+          "description": "`model_source` が `role_default` で、そのモデルが画面で保存した既定（#407）。`false` なら設定ファイルか\n組み込みの既定。層の名前を増やすと、前に配ったアプリが応答ごと読めなくなるので、欄を分ける。",
+          "type": "boolean"
+        },
         "settings_hash": {
           "description": "起動の主な設定（使ってよいツール、権限の扱い、渡したプラグインや案内など）のハッシュ\n（SHA-256 の先頭16桁）。中身は持たず、同じかどうかだけを見分ける。",
           "type": "string"

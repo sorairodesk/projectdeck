@@ -246,6 +246,9 @@ pub struct DotState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DotLaunch {
     pub model: String,
+    /// `model` を決めた層と、それが画面で保存した既定か（[`deck_api::LaunchStamp`]、#407）。
+    pub model_source: Option<deck_api::ModelSource>,
+    pub role_model_saved: bool,
     /// 省くと `--effort` を渡さない。
     pub effort: Option<Effort>,
     /// システムプロンプトの本文（[`dot_instructions`]）。
@@ -272,6 +275,8 @@ impl DotLaunch {
     pub fn empty() -> Self {
         Self {
             model: String::new(),
+            model_source: None,
+            role_model_saved: false,
             effort: None,
             instructions: String::new(),
             append_files: Vec::new(),
@@ -720,6 +725,8 @@ impl Dot {
             spec.prior_usage = info.prior_usage;
         }
         let mut stamp = crate::launch_stamp(runtime.executor_name(), &spec, now);
+        stamp.model_source = self.launch.model_source;
+        stamp.role_model_saved = self.launch.role_model_saved;
         let started = runtime.start(spec)?;
         stamp.cli_version = started.cli_version.clone();
         self.launches.push((started.id.clone(), stamp));

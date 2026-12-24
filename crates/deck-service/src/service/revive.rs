@@ -175,13 +175,13 @@ impl Service {
         };
         let resumed = session.clone();
         let model = saved.model.or(session.model);
-        spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
+        spec.model = Some(model.unwrap_or_else(|| self.role_now(role).model));
         spec.effort = saved.effort.or(session.effort);
         let info = resume_info(&self.inner, id);
         spec.first_seq = info.first_seq;
         spec.prior_usage = info.prior_usage;
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
-        stamp.model_source = source;
+        self.note_model_source(&mut stamp, role, source);
         stamp.cli_version = runtime.start(spec).map_err(agent_error)?.cli_version;
         // 再起動のあとにまとめて起こし直しているところへ、新しい作業を重ねないようにする（#807）。
         self.note_work_start(role, &resumed);

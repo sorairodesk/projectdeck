@@ -22,7 +22,9 @@ use crate::service::bot_control::gate::BotTarget;
 use crate::service::bot_send::queued;
 use crate::service::dot_workers::Quiet;
 use crate::service::send_queue::Handed;
-use crate::service::{Chosen, Inner, agent_error, api_error, internal, invalid, lock, not_found};
+use crate::service::{
+    Chosen, Inner, RoleNow, agent_error, api_error, internal, invalid, lock, not_found,
+};
 
 /// 全体の dot の ID。
 pub const GLOBAL_COORDINATOR: &str = "global";
@@ -200,6 +202,17 @@ pub(crate) fn resume_info(inner: &std::sync::Mutex<Inner>, session: &SessionId) 
     }
 }
 
+/// dot を動かすモデルと、それを決めた層。dot のセッションの設定、企画の設定、役割の既定の順。
+fn dot_model(
+    own: Option<String>,
+    inherited: Option<String>,
+    now: &RoleNow,
+) -> (String, ModelSource) {
+    own.map(|model| (model, ModelSource::Request))
+        .or(inherited.map(|model| (model, ModelSource::Project)))
+        .unwrap_or_else(|| (now.model.clone(), ModelSource::RoleDefault))
+}
+
 impl Service {
     /// 保存してある dot を開き、全体の dot がなければ作る。起動のときに1回呼ぶ。
     pub(crate) fn open_coordinators(&self) -> Result<(), StoreError> {
@@ -308,9 +321,13 @@ impl Service {
             Some(remote) => Some(remote.host.clone()),
             None => (!service.0.is_empty()).then(|| service.clone()),
         };
+        let now = self.role_now(SessionRole::Coordinator);
+        let (model, source) = dot_model(own.model, inherited.model, &now);
         Ok(DotLaunch {
-            model: self.dot_model_of(own.model, inherited.model),
-            effort: own.effort.or(inherited.effort),
+            model,
+            model_source: Some(source),
+            role_model_saved: source == ModelSource::RoleDefault && now.saved,
+            effort: own.effort.or(inherited.effort).or(now.effort),
             instructions,
             append_files,
             mcp_config,
@@ -354,11 +371,6 @@ impl Service {
         Ok((state, own, inherited))
     }
 
-    fn dot_model_of(&self, own: Option<String>, inherited: Option<String>) -> String {
-        own.or(inherited)
-            .unwrap_or_else(|| self.models.for_role(SessionRole::Coordinator).into())
-    }
-
     /// 企画の dot を動かすモデル。dot がいなければ `None`。
     pub(crate) fn project_dot_model(
         &self,
@@ -370,7 +382,8 @@ impl Service {
             None => return Ok(None),
         };
         let (_, own, inherited) = self.dot_chosen(&id, Some(project), session.as_ref())?;
-        Ok(Some(self.dot_model_of(own.model, inherited.model)))
+        let now = self.role_now(SessionRole::Coordinator);
+        Ok(Some(dot_model(own.model, inherited.model, &now).0))
     }
 
     /// 企画で「AI を動かす PC」に選んだ端末で dot を動かせるなら、その端末と、起動の前に待つ MCP の

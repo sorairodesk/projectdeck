@@ -189,10 +189,24 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/tell-now.mjs target/a11y-web http://127.0.0.1:18773
+      # 役割ごとの既定のモデル（#407）を画面から変えて戻す（role-models.mjs）。
+      - name: 役割ごとの既定のモデルを変える
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          token="$(openssl rand -hex 32)"
+          target/debug/examples/dev_server --sample --token "$token" 127.0.0.1:18774 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18774/login && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/role-models.mjs target/a11y-web http://127.0.0.1:18774 "$token"
       - name: 画面の写真を記録に書き出す
         if: ${{ !cancelled() && inputs.print }}
         run: |
-          for file in crates/deck-web/a11y-browser/{schedules,bot-control,tell-now}/*.png; do
+          for file in crates/deck-web/a11y-browser/{schedules,bot-control,tell-now,role-models}/*.png; do
             echo "BEGIN $(basename "$file")"
             base64 -w 0 "$file"
             echo
@@ -209,6 +223,7 @@ jobs:
             crates/deck-web/a11y-browser/schedules/
             crates/deck-web/a11y-browser/bot-control/
             crates/deck-web/a11y-browser/tell-now/
+            crates/deck-web/a11y-browser/role-models/
           if-no-files-found: ignore
 
   startup:

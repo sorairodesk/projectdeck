@@ -1,11 +1,11 @@
 use deck_api::{
     AgentDefaults, AgentSettings, AttentionLimits, Effort, HarnessRef, HarnessesResponse,
-    NotificationAttempt, NotificationSettings, ProjectId, SetAgentSettingsRequest,
-    SetAttentionLimitRequest, SetNotificationSettingsRequest, SetProjectHarnessRequest,
-    SettingsRoute, SettingsTarget,
+    NotificationAttempt, NotificationSettings, ProjectId, ROLE_MODELS_PATH, ROLE_MODELS_SCREEN,
+    RoleModels, SetAgentSettingsRequest, SetAttentionLimitRequest, SetNotificationSettingsRequest,
+    SetProjectHarnessRequest, SetRoleModelRequest, SettingsRoute, SettingsTarget,
 };
 
-use super::{ClientError, json_call, json_text, new_key};
+use super::{ClientError, json_call, json_text, new_key, screen_call};
 
 /// 役割ごとの既定と、選べるモデルと推論の強さ（`GET /v2/agent-defaults`）。
 pub async fn fetch_agent_defaults() -> Result<AgentDefaults, ClientError> {
@@ -118,4 +118,15 @@ pub async fn set_notification_settings(
 /// 今の設定でテストの通知を1通送る（`POST /v2/notification-settings/test`）。
 pub async fn test_notification() -> Result<NotificationAttempt, ClientError> {
     json_call("POST", SettingsRoute::TestNotification.path(), None).await
+}
+
+/// 役割ごとの今の既定と、どこで決まったか（`GET /v2/role-models`、#407）。
+pub async fn fetch_role_models() -> Result<RoleModels, ClientError> {
+    screen_call(ROLE_MODELS_PATH, ROLE_MODELS_SCREEN, None).await
+}
+
+/// 1つの役割の、画面で保存した既定を置き換える。何度送っても同じ状態になるので、鍵は付けない。
+pub async fn set_role_model(request: SetRoleModelRequest) -> Result<RoleModels, ClientError> {
+    let body = json_text(&request)?;
+    screen_call(ROLE_MODELS_PATH, ROLE_MODELS_SCREEN, Some(body)).await
 }

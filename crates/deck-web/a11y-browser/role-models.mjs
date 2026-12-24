@@ -1,0 +1,181 @@
+// 「モデルと推論」の役割ごとの既定（#407）を、headless Chrome で、本物のサービスの受け口につないで通す。
+//
+// 使い方: node role-models.mjs <deck-web の出力先> <API のオリジン> <API のトークン>
+// API は見本のサーバーに、トークンを設定したもの（dev_server --sample --token …）。既定を変えられるのは、画面を
+// 開いている人だけなので、ログインしたのと同じ Cookie で開く。
+//
+// 見ること：選んで保存すると今の値とその出どころが変わる、読み直しても残る、外すと元に戻る、画面の印のない要求は
+// 断られる、変えられない相手には選ぶ欄を出さない、狭い画面ではみ出さない、axe の違反がない。
+// 画面の写真を role-models/ に残す（見た目の確かめに使う）。
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { serve } from "./run.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const axeSource = fs.readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
+const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+const SHOTS = path.join(here, "role-models");
+const PATH = "/v2/role-models";
+
+async function main() {
+  const [webDir, api, token] = process.argv.slice(2);
+  if (!webDir || !api || !token) {
+    console.error("使い方: node role-models.mjs <deck-web の出力先> <API のオリジン> <API のトークン>");
+    process.exit(2);
+  }
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const web = serve(webDir, api);
+  await new Promise((done) => web.listen(0, "127.0.0.1", done));
+  const base = `http://127.0.0.1:${web.address().port}`;
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
+
+  async function open({ mobile = false, theme = "dark", change } = {}) {
+    const context = await browser.newContext({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
+      isMobile: mobile,
+      hasTouch: mobile,
+      reducedMotion: "reduce",
+      locale: "ja-JP",
+      timezoneId: "Asia/Tokyo",
+    });
+    await context.addCookies([{ name: "deck_token", value: token, url: base }]);
+    const page = await context.newPage();
+    page.setDefaultTimeout(30_000);
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(String(error)));
+    if (change) {
+      await page.route(`**${PATH}`, async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: change(await response.json()) });
+      });
+    }
+    await page.goto(`${base}/web/?theme=${theme}#/models`);
+    const panel = page.getByRole("region", { name: "役割ごとの既定" });
+    await panel.getByText(/^今は モデル/).first().waitFor();
+    const role = (name) => ({
+      row: panel.getByRole("listitem").filter({ has: page.getByText(name, { exact: true }) }),
+      model: panel.getByLabel(`${name} のモデル`),
+      effort: panel.getByLabel(`${name} の推論の強さ`),
+      save: panel.getByRole("button", { name: `${name} の既定を保存` }),
+    });
+    return { page, panel, role, errors };
+  }
+
+  async function sound({ page, panel }, what) {
+    const wide = await panel.evaluate((el) => el.scrollWidth - el.clientWidth);
+    assert.ok(wide <= 1, `${what}：横に ${wide}px はみ出す`);
+    await page.addScriptTag({ content: axeSource });
+    const violations = await page.evaluate(
+      async (tags) =>
+        (await window.axe.run(document.querySelector('[aria-label="役割ごとの既定"]'), { runOnly: { type: "tag", values: tags } }))
+          .violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join("、")}`),
+      TAGS,
+    );
+    assert.deepEqual(violations, [], what);
+  }
+
+  const shot = ({ panel }, name) => panel.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+
+  const checks = {
+    async "選んで保存すると、今の値と出どころが変わり、読み直しても残り、外すと戻る"() {
+      const at = await open();
+      const { page } = at;
+      const { row, model, effort, save } = at.role("作業用");
+      await row.getByText(/^今は モデル sonnet（組み込みの既定）/).waitFor();
+      assert.ok(await save.isDisabled(), "変えるまで押せない");
+      await model.selectOption("opus");
+      await effort.selectOption("high");
+      await sound(at, "選んだところ");
+      await save.click();
+      await row.getByText("今は モデル opus（画面で保存した値）・推論の強さ high").waitFor();
+      await row.getByText("保存しました").waitFor();
+      assert.ok(await save.isDisabled());
+      assert.equal(await at.panel.getByText(/（画面で保存した値）/).count(), 1, "ほかの役割は変わらない");
+      await sound(at, "保存したところ");
+      await shot(at, "saved-dark");
+
+      await page.reload();
+      await row.getByText("今は モデル opus（画面で保存した値）・推論の強さ high").waitFor();
+      assert.equal(await model.inputValue(), "opus");
+      assert.equal(await effort.inputValue(), "high");
+      await model.selectOption({ label: "指定しない：sonnet（組み込みの既定）" });
+      await effort.selectOption({ label: "Claude Code の既定" });
+      await save.click();
+      await row.getByText(/^今は モデル sonnet（組み込みの既定）/).waitFor();
+      assert.deepEqual(at.errors, []);
+    },
+    async "狭い画面でも、はみ出さずに変えられる"() {
+      const at = await open({ mobile: true, theme: "light" });
+      const { row, model, save } = at.role("作業用");
+      await model.selectOption("opus");
+      await save.tap();
+      await row.getByText(/^今は モデル opus（画面で保存した値）/).waitFor();
+      await sound(at, "狭い画面");
+      await shot(at, "saved-mobile-light");
+      await model.selectOption("");
+      await save.tap();
+      await row.getByText(/^今は モデル sonnet（組み込みの既定）/).waitFor();
+      assert.deepEqual(at.errors, []);
+    },
+    async "保存できなかったら、わけを出して、選んだ値を残す"() {
+      const at = await open();
+      const { row, model, save } = at.role("作業用");
+      await at.page.route(`**${PATH}`, (route) =>
+        route.request().method() === "POST" ? route.abort("connectionrefused") : route.continue(),
+      );
+      await model.selectOption("opus");
+      await save.click();
+      await row.getByText(/^保存できません：/).waitFor();
+      assert.equal(await model.inputValue(), "opus");
+      assert.ok(await save.isEnabled(), "もう一度押せる");
+      await row.getByText(/^今は モデル sonnet/).waitFor();
+    },
+    async "画面の印のない要求では、変えられない"() {
+      const { page } = await open();
+      const status = await page.evaluate(
+        async (url) =>
+          (await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: '{"role":"work","model":"opus"}' })).status,
+        PATH,
+      );
+      assert.equal(status, 403);
+    },
+    async "変えられない相手には、今の値だけを出す"() {
+      for (const [change, why] of [
+        [(shown) => ({ ...shown, read_only: "この画面からは変えられない" }), "この画面からは変えられない"],
+        [(shown) => ({ ...shown, unreadable: true }), /^保存した既定（role-models\.json）を読めない/],
+      ]) {
+        const at = await open({ change });
+        await at.panel.getByText(why).waitFor();
+        assert.equal(await at.panel.getByText(/^今は モデル/).count(), 3);
+        assert.equal(await at.panel.getByRole("combobox").count(), 0);
+        await sound(at, String(why));
+        assert.deepEqual(at.errors, []);
+      }
+    },
+  };
+
+  let failed = 0;
+  for (const [name, check] of Object.entries(checks)) {
+    try {
+      await check();
+      console.log(`ok   ${name}`);
+    } catch (error) {
+      failed += 1;
+      console.log(`NG   ${name}\n${error.stack}`);
+    }
+  }
+  await browser.close();
+  web.closeAllConnections();
+  web.close();
+  process.exit(failed ? 1 : 0);
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

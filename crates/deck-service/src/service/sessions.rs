@@ -576,7 +576,7 @@ impl Service {
         }
         self.apply_work_autonomy(&mut spec, &targets)?;
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
-        stamp.model_source = model_source;
+        self.note_model_source(&mut stamp, spec.role, model_source);
         let started = runtime.start(spec).map_err(agent_error)?;
         // `pump_locked` は順番待ちを起こすときに門を取るので、呼ぶ前に放す。
         drop(bot_gate);
@@ -777,6 +777,7 @@ impl Service {
         let harness = self.work_harness(role, remote.is_some(), &targets)?;
         let defaults = harness.as_ref().map(|h| &h.harness);
         // モデルを決めた層も一緒に残す（#613。振り分けの提案は手で決めた層を上書きしない）。
+        let fallback = self.role_now(role);
         let (model, source) = [
             (own.model.clone(), ModelSource::Request),
             (track_model, ModelSource::Track),
@@ -788,7 +789,7 @@ impl Service {
         ]
         .into_iter()
         .find_map(|(model, source)| model.map(|model| (model, source)))
-        .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
+        .unwrap_or((fallback.model, ModelSource::RoleDefault));
         // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
         // 使えない間は予算の判断待ちも出さないよう、予算より先に見る。
         let account = |model: &str| self.work_account(role, &targets, remote.as_ref(), model);
@@ -829,7 +830,8 @@ impl Service {
         spec.effort = own
             .effort
             .or(project.effort)
-            .or_else(|| defaults.and_then(|h| h.work_effort));
+            .or_else(|| defaults.and_then(|h| h.work_effort))
+            .or(fallback.effort);
         // bot が起こすセッションは、最初に動く前に ID を決めて起動元を保存する（#773）。保存できなければ起動しない。
         if let Some(dot) = bot_origin {
             let id = deck_agent::new_session_id().map_err(agent_error)?;
@@ -906,6 +908,7 @@ impl Service {
             spec.claude_account =
                 self.session_account(role, &targets, spec.remote.as_ref(), &recorded)?;
             let defaults = harness.as_ref().map(|h| &h.harness);
+            let fallback = self.role_now(role);
             let (model, source) = [
                 (own.model.clone(), ModelSource::Request),
                 (parent.model, ModelSource::Parent),
@@ -917,7 +920,7 @@ impl Service {
             ]
             .into_iter()
             .find_map(|(model, source)| model.map(|model| (model, source)))
-            .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
+            .unwrap_or((fallback.model, ModelSource::RoleDefault));
             // 予算の決まり（#223）。fork の元から引き継いだモデルは下げずに知らせるだけ。
             let (model, once) = match self.budget_gate(role, &targets, model, source)? {
                 super::budget_policy::Gate::Start { model, once } => (model, once),
@@ -927,7 +930,8 @@ impl Service {
             spec.effort = own
                 .effort
                 .or(project.effort)
-                .or_else(|| defaults.and_then(|h| h.work_effort));
+                .or_else(|| defaults.and_then(|h| h.work_effort))
+                .or(fallback.effort);
             // CLI の累計は fork 先に引き継がれるので、元の累計を渡して差分を数える。
             spec.prior_usage = parent.usage;
             let response =
@@ -1149,6 +1153,7 @@ pub(crate) fn append_launch(inner: &mut super::Inner, id: &SessionId, stamp: Lau
         && let Some(last) = &last
     {
         stamp.model_source = last.model_source;
+        stamp.role_model_saved = last.role_model_saved;
     }
     if last.is_some_and(|last| deck_agent::same_launch(&last, &stamp)) {
         return;

@@ -350,6 +350,7 @@ async fn requests_without_the_token_learn_nothing_about_the_host() {
         "/v2/external-prs",
         "/v2/time-use",
         "/v2/agent-defaults",
+        "/v2/role-models",
         "/v2/harnesses",
     ] {
         let response = h.get(path).await;

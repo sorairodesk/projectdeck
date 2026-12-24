@@ -295,7 +295,7 @@ public enum Effort: String, Codable, Sendable, Equatable, Hashable {
 public struct RoleDefault: Codable, Sendable, Equatable, Hashable {
 	/// `claude --model` に渡す別名か ID。
 	public let model: String
-	/// 省くと `--effort` を渡さず、Claude Code の既定になる。今はどの役割も省く。
+	/// 省くと `--effort` を渡さず、Claude Code の既定になる。
 	public let effort: Effort?
 
 	public init(model: String, effort: Effort?) {
@@ -316,7 +316,8 @@ public struct ModelChoice: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
-/// 役割ごとの既定と、画面で選べる値（`GET /v2/agent-defaults`）。サービスの起動中は変わらない。
+/// 役割ごとの既定と、画面で選べる値（`GET /v2/agent-defaults`）。役割ごとの既定は、画面で保存すると変わる
+/// （[`crate::RoleModels`]、#407）。
 public struct AgentDefaults: Codable, Sendable, Equatable, Hashable {
 	/// 普通の会話用（[`crate::SessionRole::Chat`]）。
 	public let chat: RoleDefault

@@ -57,6 +57,8 @@ pub struct DefaultModels {
     pub work: String,
     /// 統括（dot）。
     pub coordinator: String,
+    /// 設定ファイルに書いてあった役割。ほかは組み込みの既定（画面で見分けるため、#407）。
+    pub in_config: Vec<SessionRole>,
     /// 作業用のセッションに渡す `--permission-mode`（[`WORK_PERMISSION_MODES`] のどれか）。設定で
     /// 省くと [`DEFAULT_WORK_PERMISSION_MODE`]。`None` は渡さず、`claude` の既定にする（テスト用）。
     pub work_permission_mode: Option<String>,
@@ -82,6 +84,7 @@ impl Default for DefaultModels {
             chat: "sonnet".into(),
             work: "sonnet".into(),
             coordinator: "opus".into(),
+            in_config: Vec::new(),
             work_permission_mode: Some(DEFAULT_WORK_PERMISSION_MODE.into()),
             risk_policy: deck_agent::RiskPolicy::default(),
         }

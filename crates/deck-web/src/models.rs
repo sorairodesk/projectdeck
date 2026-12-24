@@ -4,7 +4,7 @@
 
 use deck_api::{
     AgentDefaults, AgentSession, BindingTarget, Effort, HarnessRef, HarnessesResponse, ProjectId,
-    SessionRole, SettingsTarget, StateSnapshot,
+    RoleModel, RoleModelSource, SettingsTarget, StateSnapshot,
 };
 
 use crate::chat::role_label;
@@ -90,27 +90,39 @@ pub fn model_note(model: &str) -> Option<&'static str> {
     }
 }
 
-/// 役割ごとの既定の1行。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoleRow {
-    pub role: &'static str,
-    pub model: String,
-    /// 指定しないとき（Claude Code の既定になる）は [`EFFORT_UNSET`]。
-    pub effort: &'static str,
+/// 役割の既定で、画面で保存してある値（#407）。保存していない項目は `None`。
+pub fn role_saved(role: &RoleModel) -> Choice {
+    Choice {
+        model: (role.source == RoleModelSource::Screen).then(|| role.model.clone()),
+        effort: role.effort,
+    }
 }
 
-pub fn role_rows(defaults: &AgentDefaults) -> Vec<RoleRow> {
-    [
-        (SessionRole::Chat, &defaults.chat),
-        (SessionRole::Work, &defaults.work),
-        (SessionRole::Coordinator, &defaults.coordinator),
-    ]
-    .map(|(role, value)| RoleRow {
-        role: role_label(Some(role)),
-        model: value.model.clone(),
-        effort: value.effort.map_or(EFFORT_UNSET, Effort::as_str),
-    })
-    .into()
+/// 役割の今の既定と、そのモデルがどこで決まったか。
+pub fn role_line(role: &RoleModel) -> String {
+    format!(
+        "今は モデル {}（{}）・推論の強さ {}",
+        role.model,
+        source_label(role.source),
+        role.effort.map_or(EFFORT_UNSET, Effort::as_str),
+    )
+}
+
+/// 役割の既定のモデルを「指定しない」ときの選択肢。画面で保存した値を外すと何になるかを書く。
+pub fn role_unset(role: &RoleModel) -> String {
+    format!(
+        "指定しない：{}（{}）",
+        role.base_model,
+        source_label(role.base_source)
+    )
+}
+
+fn source_label(source: RoleModelSource) -> &'static str {
+    match source {
+        RoleModelSource::Screen => "画面で保存した値",
+        RoleModelSource::Config => "設定ファイルの値",
+        RoleModelSource::BuiltIn => "組み込みの既定",
+    }
 }
 
 /// セッションが実際に使っているモデルと推論の強さの1行。
@@ -331,9 +343,38 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_role_effort_names_what_is_used() {
-        let rows = role_rows(&defaults());
-        assert!(rows.iter().all(|row| row.effort == EFFORT_UNSET));
+    fn a_role_default_says_where_it_was_decided() {
+        let built_in = RoleModel {
+            role: deck_api::SessionRole::Work,
+            model: "sonnet".into(),
+            source: RoleModelSource::BuiltIn,
+            effort: None,
+            base_model: "sonnet".into(),
+            base_source: RoleModelSource::BuiltIn,
+        };
+        assert_eq!(role_saved(&built_in), Choice::default());
+        assert_eq!(
+            role_line(&built_in),
+            "今は モデル sonnet（組み込みの既定）・推論の強さ Claude Code の既定"
+        );
+        assert_eq!(
+            role_unset(&built_in),
+            "指定しない：sonnet（組み込みの既定）"
+        );
+        let saved = RoleModel {
+            model: "opus".into(),
+            source: RoleModelSource::Screen,
+            effort: Some(Effort::High),
+            base_model: "haiku".into(),
+            base_source: RoleModelSource::Config,
+            ..built_in
+        };
+        assert_eq!(role_saved(&saved), choice(Some("opus"), Some(Effort::High)));
+        assert_eq!(
+            role_line(&saved),
+            "今は モデル opus（画面で保存した値）・推論の強さ high"
+        );
+        assert_eq!(role_unset(&saved), "指定しない：haiku（設定ファイルの値）");
         assert_ne!(EFFORT_UNSET, INHERIT);
     }
 

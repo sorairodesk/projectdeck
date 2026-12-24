@@ -95,7 +95,7 @@ pub struct SetAgentSettingsRequest {
 pub struct RoleDefault {
     /// `claude --model` に渡す別名か ID。
     pub model: String,
-    /// 省くと `--effort` を渡さず、Claude Code の既定になる。今はどの役割も省く。
+    /// 省くと `--effort` を渡さず、Claude Code の既定になる。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
 }
@@ -109,7 +109,8 @@ pub struct ModelChoice {
     pub efforts: Vec<Effort>,
 }
 
-/// 役割ごとの既定と、画面で選べる値（`GET /v2/agent-defaults`）。サービスの起動中は変わらない。
+/// 役割ごとの既定と、画面で選べる値（`GET /v2/agent-defaults`）。役割ごとの既定は、画面で保存すると変わる
+/// （[`crate::RoleModels`]、#407）。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentDefaults {

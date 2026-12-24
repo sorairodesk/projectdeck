@@ -55,6 +55,7 @@ mod projects;
 mod release_candidates;
 mod reports;
 mod risk;
+mod role_models;
 mod run_outcomes;
 mod run_tally;
 mod schedules;
