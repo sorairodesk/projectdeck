@@ -63,6 +63,15 @@ impl UpdatePause {
     }
 }
 
+/// 画面に出す、続きをまだ頼めないわけ。利用者が解けるものだけを出す。
+fn hold_of(entry: &Paused) -> Option<PausedHold> {
+    match entry.blocked.filter(|_| entry.asked.is_none())? {
+        Blocked::BotStopped => Some(PausedHold::BotStopped),
+        Blocked::RepoProtected => Some(PausedHold::RepoProtected),
+        Blocked::Busy | Blocked::Process | Blocked::Held => None,
+    }
+}
+
 /// 続きを頼もうとした結果。
 enum Outcome {
     /// 渡した。
@@ -554,12 +563,12 @@ impl Service {
         }
     }
 
-    /// 返すセッションに、更新のため一時停止した時刻を入れる。
+    /// 返すセッションに、更新のため一時停止した時刻と、続きをまだ頼めないわけを入れる。
     pub(super) fn show_paused(&self, session: &mut AgentSession) {
-        session.paused_for_update = lock(&self.dot_workers)
-            .paused(&session.id)
-            .filter(|entry| entry.ask)
-            .map(|entry| entry.since);
+        let workers = lock(&self.dot_workers);
+        let entry = workers.paused(&session.id).filter(|entry| entry.ask);
+        session.paused_for_update = entry.map(|entry| entry.since);
+        session.paused_hold = entry.and_then(hold_of);
     }
 
     pub(super) fn show_paused_in(&self, event: &mut DeckEvent) {
@@ -636,14 +645,19 @@ impl Service {
                 Outcome::Asked | Outcome::Done => {}
                 Outcome::Later(blocked) => {
                     let now = self.clock.now();
+                    let mut changed = false;
                     lock(&self.dot_workers).change_paused(id, |entry| {
+                        let before = hold_of(entry);
                         entry.blocked = blocked;
-                        match blocked {
-                            Some(Blocked::Process) => entry.process_seen.get_or_insert(now),
-                            _ => return true,
-                        };
+                        changed = hold_of(entry) != before;
+                        if blocked == Some(Blocked::Process) {
+                            entry.process_seen.get_or_insert(now);
+                        }
                         true
                     });
+                    if changed {
+                        self.show_again(id);
+                    }
                 }
                 Outcome::Failed(why) => {
                     self.give_up(runtime, id, &why, false);
@@ -727,7 +741,7 @@ impl Service {
             Err(error) => return Outcome::Failed(error.to_string()),
         };
         if (by_bot && !self.bot.gate.allows(&gate)) || (!live && !self.bot_running()) {
-            return Outcome::Later(Some(Blocked::Held));
+            return Outcome::Later(Some(self.held_by_bot()));
         }
         // 失敗が続いて止めている Track の作業には、だれが始めたものでも、利用者が再開するまで頼まない（#1052）。
         // 利用者の発言が待っていれば渡す。その発言が続きの代わりになる。
@@ -772,10 +786,10 @@ impl Service {
             StartedBy::Manual
         };
         if let Err(error) = self.revive_if_unknown(runtime, id, by) {
-            let later = !self.bot_running() || error.hint == Some(ApiErrorHint::RetryLater);
-            return match later {
-                true => Outcome::Later(Some(Blocked::Held)),
-                false => Outcome::Failed(error.message),
+            return match error.hint {
+                _ if !self.bot_running() => Outcome::Later(Some(Blocked::BotStopped)),
+                Some(ApiErrorHint::RetryLater) => Outcome::Later(Some(Blocked::Held)),
+                _ => Outcome::Failed(error.message),
             };
         }
         // 起こす間に枠が埋まった。プールの順番待ちには入れない。
@@ -824,7 +838,7 @@ impl Service {
         let sent = if by_bot {
             self.bot_boundary("continue_paused");
             let Some(permit) = self.bot.gate.permit(gate) else {
-                return Outcome::Later(Some(Blocked::Held));
+                return Outcome::Later(Some(self.held_by_bot()));
             };
             let marked = runtime.mark_bot_work(id);
             let sent = marked.and_then(|()| runtime.send(id, &text));
@@ -844,6 +858,14 @@ impl Service {
             // 起こした直後に終わった。終わった記録が来て、回数を数える。
             Err(AgentError::Exited { .. } | AgentError::NotOwned(_)) => Outcome::Later(None),
             Err(error) => Outcome::Failed(agent_error(error).message),
+        }
+    }
+
+    /// bot の停止か保護で頼めないとき、そのどちらか。
+    fn held_by_bot(&self) -> Blocked {
+        match self.bot_running() {
+            true => Blocked::RepoProtected,
+            false => Blocked::BotStopped,
         }
     }
 

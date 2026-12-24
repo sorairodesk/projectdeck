@@ -382,6 +382,7 @@ pub(super) mod tests {
             started_at: None,
             restart_handling: None,
             paused_for_update: None,
+            paused_hold: None,
         };
         let mut inner = lock(&service.inner);
         service

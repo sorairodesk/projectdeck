@@ -587,6 +587,14 @@ public struct RestartHandling: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 更新のために一時停止した作業の続きを、まだ頼めないわけ（#1237）。どちらも、利用者が解けば Deck が続きを頼む。
+public enum PausedHold: String, Codable, Sendable, Equatable, Hashable {
+	/// bot を停止している。
+	case botStopped = "bot_stopped"
+	/// 作業のリポジトリを保護している。
+	case repoProtected = "repo_protected"
+}
+
 /// Agent のセッション。
 public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 	public let id: SessionId
@@ -638,8 +646,12 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 	/// 保存せず、サービスが返すときに埋めるので、記録するときに渡した値は使わない。一時停止していない
 	/// セッションと、この欄を足す前の版の応答では省く。
 	public let paused_for_update: Date?
+	/// 一時停止した作業の続きを、更新が済んでもまだ頼めないわけ。`paused_for_update` と同じく、保存せず、
+	/// サービスが返すときに埋める。更新が済めば頼めるときと、枠や前のプロセスを待つだけのとき、この欄を足す
+	/// 前の版の応答では省く。この版が知らないわけも、省いたものとして読む。
+	public let paused_hold: PausedHold?
 
-	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?, started_at: Date?, restart_handling: RestartHandling?, paused_for_update: Date?) {
+	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?, started_at: Date?, restart_handling: RestartHandling?, paused_for_update: Date?, paused_hold: PausedHold?) {
 		self.id = id
 		self.provider = provider
 		self.role = role
@@ -661,6 +673,7 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 		self.started_at = started_at
 		self.restart_handling = restart_handling
 		self.paused_for_update = paused_for_update
+		self.paused_hold = paused_hold
 	}
 }
 

@@ -229,6 +229,7 @@ pub fn cases() -> Vec<Case> {
                 session: AgentSession {
                     state: SessionState::Interrupted,
                     paused_for_update: Some(at("2026-12-01T09:29:50Z")),
+                    paused_hold: Some(PausedHold::BotStopped),
                     ..session_owned()
                 },
                 agent_configs: Vec::new(),

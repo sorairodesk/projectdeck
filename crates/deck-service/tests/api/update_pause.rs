@@ -309,10 +309,46 @@ async fn nothing_is_paused_while_the_bot_is_stopped() {
     let h = house.open();
     h.round();
     assert!(h.asked(&stopped).is_empty(), "起こせないので残す");
+    let hold = h.shown(&stopped).await.paused_hold;
+    assert_eq!(hold, Some(PausedHold::BotStopped));
     assert_eq!(house.record()["paused"][0]["session"], json!(stopped));
     resume_bot(&h);
     h.round();
     assert_eq!(h.asked(&stopped).len(), 1);
+    assert_eq!(h.shown(&stopped).await.paused_hold, None);
+}
+
+/// リポジトリの保護中は、bot の作業に続きを頼まず、そのわけを画面に出す。手動の作業には頼む。
+#[tokio::test]
+async fn bot_work_in_a_protected_repository_waits_and_says_why() {
+    let house = House::new();
+    let h = house.open();
+    let id = bot_work(&h).await;
+    h.drain();
+    h.halt(stop(&id), &[]);
+    register_sessions(&h, Some(&id));
+    pause_bot(&h);
+    cancel_bot_pause(&h);
+    let mut live = h.service.subscribe(None).unwrap().live;
+    h.put_off();
+    assert!(h.asked(&id).is_empty());
+    let hold = h.shown(&id).await.paused_hold;
+    assert_eq!(hold, Some(PausedHold::RepoProtected));
+    // 開いている画面にも、わけが届く。
+    let mut seen = Vec::new();
+    while let Ok(envelope) = live.try_recv() {
+        if let DeckEvent::SessionUpdated(session) = &envelope.event {
+            seen.push(session.paused_hold);
+        }
+    }
+    assert_eq!(seen.last(), Some(&hold), "{seen:?}");
+
+    register_sessions(&h, None);
+    h.service.bot_drive().unwrap();
+    resolve_bot_holds(&h).unwrap();
+    h.round();
+    assert_eq!(h.asked(&id).len(), 1);
+    assert_eq!(h.shown(&id).await.paused_hold, None);
 }
 
 // ---- 続きを頼む ----

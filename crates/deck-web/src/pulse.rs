@@ -13,7 +13,7 @@
 //!
 //! 時刻の文言は1分ごとに進む「今」で作り直す（カードごとにタイマーは持たない）。
 
-use deck_api::{Column, SessionState, Timestamp};
+use deck_api::{Column, PausedHold, SessionState, Timestamp};
 
 use crate::cards::ago;
 use crate::chat::state_label;
@@ -37,6 +37,8 @@ pub struct Pulse {
     pub moved_at: Option<Timestamp>,
     /// Deck の更新のために一時停止した時刻（[`crate::chat::paused_since`]）。
     pub paused_at: Option<Timestamp>,
+    /// その続きを、更新が済んでもまだ頼めないわけ。
+    pub paused_hold: Option<PausedHold>,
 }
 
 /// 動きの様子の分け方。
@@ -151,7 +153,15 @@ impl Pulse {
             ),
             PulseKind::Paused => (
                 format!("一時停止 {}", ago(self.paused_at.unwrap_or(now), now)),
-                "Deck の更新のために止めています。更新が済んだら Deck が続きを頼みます",
+                match self.paused_hold {
+                    None => "Deck の更新のために止めています。更新が済んだら Deck が続きを頼みます",
+                    Some(PausedHold::BotStopped) => {
+                        "Deck の更新のために止めました。bot を再開したら Deck が続きを頼みます"
+                    }
+                    Some(PausedHold::RepoProtected) => {
+                        "Deck の更新のために止めました。リポジトリの保護を解いたら Deck が続きを頼みます"
+                    }
+                },
             ),
             PulseKind::Ended => (
                 match self.last_move() {
@@ -185,6 +195,7 @@ mod tests {
             observed_at: observed.map(at),
             moved_at: moved.map(at),
             paused_at: None,
+            paused_hold: None,
         }
     }
 
@@ -200,6 +211,18 @@ mod tests {
         assert_eq!(line.kind, PulseKind::Paused);
         assert_eq!(line.text, "一時停止 4時間前");
         assert!(!line.warn);
+        assert!(line.note.contains("更新が済んだら"));
+        for (hold, why) in [
+            (PausedHold::BotStopped, "bot を再開したら"),
+            (PausedHold::RepoProtected, "リポジトリの保護を解いたら"),
+        ] {
+            let held = Pulse {
+                paused_hold: Some(hold),
+                ..paused
+            };
+            let note = held.line(Column::InProgress, false, at(0)).note;
+            assert!(note.contains(why), "{note}");
+        }
     }
 
     #[test]
