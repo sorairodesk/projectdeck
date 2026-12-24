@@ -558,6 +558,7 @@ fn no_request_creates_an_issue_once_the_adoption_is_decided() {
             request: &asked.id.0,
             idea: Some(ID),
             permit: h.service.bot_generation(),
+            paced: true,
         };
         let made = h.service.bot_create_issue(&new, |_| panic!("送った"));
         match abandoned {
@@ -577,6 +578,7 @@ fn a_recreation_that_becomes_unneeded_while_sending_ends_when_it_fails() {
         request: &asked.id.0,
         idea: Some(ID),
         permit: h.service.bot_generation(),
+        paced: true,
     };
     let sent = h.service.bot_create_issue(&new, |_| {
         assert!(h.service.bot_idea_adopt(ID, A).unwrap());

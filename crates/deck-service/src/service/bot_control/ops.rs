@@ -1575,6 +1575,7 @@ impl Service {
                     }
                 }
                 Some((code, detail)) => {
+                    let detail_now = detail.clone();
                     let id = machine::add_item(
                         &mut state,
                         Item {
@@ -1594,6 +1595,10 @@ impl Service {
                     if let Some(item) = state.items.iter_mut().find(|i| i.id == id)
                         && item.service_boot == Some(self.bot_boot_generation())
                     {
+                        // 残っている実行が変わると、理由も変わる（サービスの PC の実行が終わって、別の端末の
+                        // 実行だけが残ったとき、など）。
+                        item.code = code.into();
+                        item.detail = detail_now;
                         item.outside = outside;
                     }
                 }

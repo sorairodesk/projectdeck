@@ -12,6 +12,7 @@ mod auth;
 mod bot_boots;
 mod bot_control;
 mod bot_outbox;
+mod bot_tools;
 mod budget_policy;
 mod calibration;
 mod claude_account;
