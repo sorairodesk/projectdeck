@@ -117,17 +117,19 @@ pub async fn fetch_chat(
     .await
 }
 
-/// 発言を送る（`POST /v2/sessions/{session}/messages`）。
+/// 発言を送る（`POST /v2/sessions/{session}/messages`）。`interrupt` なら、作業中でも順番待ちを追い越して
+/// 今すぐ渡すよう頼む（#487）。
 pub async fn send_message(
     session: &SessionId,
     text: &str,
     attachments: Vec<AttachmentId>,
+    interrupt: bool,
     key: IdempotencyKey,
 ) -> Result<SendOutcome, ClientError> {
     let body = json_text(&SendRequest {
         text: text.into(),
         attachments,
-        interrupt: false,
+        interrupt,
         idempotency_key: key,
     })?;
     json_call(

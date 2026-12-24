@@ -181,6 +181,20 @@ pub fn is_busy(state: SessionState) -> bool {
     )
 }
 
+/// 「今すぐ伝える」（#487）を押せる状態か。割り込めるのは手を動かしている間だけで、許可や答えを待っている
+/// 間と起こす順番を待っている間は、今までどおり順番待ちに入れる。
+pub fn can_tell_now(state: SessionState) -> bool {
+    state == SessionState::Working
+}
+
+/// 「今すぐ伝える」を押したあとの確かめに出す文。
+pub const TELL_NOW_NOTE: &str = "今の手を止めて、この文を先に伝えます。途中の書き込みやコマンドは中断し、\
+     背後で動いているサブエージェントも止まります。順番待ちの文は消えず、このあとに渡します。";
+
+/// 「今すぐ伝える」で押したのに、割り込めずに順番待ちに入ったときの知らせ。
+pub const TELL_NOW_QUEUED: &str = "今は割り込めない状態だったので、順番待ちに入れました。急がなければ、\
+     このまま待てば渡ります。";
+
 /// プロセスが終わっていて、続きを送れない状態か。
 pub fn is_ended(state: SessionState) -> bool {
     matches!(state, SessionState::Done | SessionState::Failed)
@@ -775,6 +789,21 @@ mod tests {
             paused_note(at(1_000), at(1_180))
                 .starts_with("Deck の更新のために一時停止しました（3分前）。更新が済んだら")
         );
+    }
+
+    #[test]
+    fn only_a_working_session_can_be_told_at_once() {
+        assert!(can_tell_now(SessionState::Working));
+        for state in [
+            SessionState::Queued,
+            SessionState::WaitingPermission,
+            SessionState::WaitingInput,
+            SessionState::Idle,
+            SessionState::Done,
+            SessionState::Unknown,
+        ] {
+            assert!(!can_tell_now(state), "{state:?}");
+        }
     }
 
     #[test]

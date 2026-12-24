@@ -6,15 +6,12 @@
 
 use std::future::Future;
 
-use deck_api::{
-    AttachmentId, CoordinatorId, IdempotencyKey, QueuedMessage, QueuedMessageId, QueuedMessageList,
-    SessionId,
-};
+use deck_api::{CoordinatorId, QueuedMessage, QueuedMessageId, QueuedMessageList, SessionId};
 use leptos::prelude::*;
 
 use crate::base::{ClientError, Connection};
 use crate::client;
-use crate::outbox::{Fetches, Outbox, Settled, keep_editing};
+use crate::outbox::{Fetches, Outbox, Pending, Settled, keep_editing};
 use crate::sync::Shared;
 use crate::view::load::paced;
 use crate::view::small::{For, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
@@ -327,7 +324,7 @@ pub fn drain_outbox<T, F, Fut>(
     on_sent: Callback<T>,
 ) where
     T: 'static,
-    F: Fn(String, Vec<AttachmentId>, IdempotencyKey) -> Fut + 'static,
+    F: Fn(Pending) -> Fut + 'static,
     Fut: Future<Output = Result<T, ClientError>> + 'static,
 {
     drain_outbox_then(outbox, running, send, on_sent, Callback::new(|()| {}));
@@ -343,7 +340,7 @@ pub fn drain_outbox_then<T, F, Fut>(
     on_settled: Callback<()>,
 ) where
     T: 'static,
-    F: Fn(String, Vec<AttachmentId>, IdempotencyKey) -> Fut + 'static,
+    F: Fn(Pending) -> Fut + 'static,
     Fut: Future<Output = Result<T, ClientError>> + 'static,
 {
     if running.get_untracked() {
@@ -362,7 +359,7 @@ pub fn drain_outbox_then<T, F, Fut>(
                 }
                 continue;
             };
-            let result = send(next.text, next.attachments, next.key).await;
+            let result = send(next).await;
             let Some(settled) = outbox.try_update(|o| o.settle(&result)) else {
                 // 画面を移って片付いた。
                 break;
@@ -431,7 +428,7 @@ pub fn OutboxView(
         on_discard.run(text);
     };
     let photo_note = move || {
-        outbox.with(|o| o.texts().iter().any(|(_, images)| *images > 0)).then(|| view! {
+        outbox.with(|o| o.items().iter().any(|p| !p.attachments.is_empty())).then(|| view! {
             <p class="hint">"写真つきの文を取りやめると、写真は外れます。書き戻したあとで選び直してください。"</p>
         })
     };
@@ -445,12 +442,13 @@ pub fn OutboxView(
                     </p>
                 })}
                 <ol class="posts">
-                    {move || outbox.with(Outbox::texts).into_iter().map(|(text, images)| view! {
+                    {move || outbox.with(Outbox::items).into_iter().map(|p| (p.text, p.attachments.len(), p.interrupt)).map(|(text, images, now)| view! {
                         <li class="card post queued-post">
                             <p class="meta">
                                 <span class="chip">
                                     {move || if held() { "未送信" } else { "送信中" }}
                                 </span>
+                                {now.then(|| view! { " "<span class="chip">"今すぐ伝える"</span> })}
                             </p>
                             <p class="queued-text">{text}</p>
                             {(images > 0).then(|| view! { <p class="weak">{format!("写真 {images} 枚つき")}</p> })}

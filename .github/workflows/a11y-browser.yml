@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       print:
-        description: 予定の写真を base64 で記録にも書き出す（成果物を取り出せない所から画像を受け取るため）
+        description: 予定と「今すぐ伝える」の写真を base64 で記録にも書き出す（成果物を取り出せない所から画像を受け取るため）
         type: boolean
         default: false
   pull_request:
@@ -162,10 +162,23 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/schedules.mjs target/a11y-web http://127.0.0.1:18771 "$token"
-      - name: 予定の写真を記録に書き出す
+      # 作業中の会話の「今すぐ伝える」（#487）を、送る要求を受けて見る（tell-now.mjs）。
+      - name: 作業中の会話に今すぐ伝える
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18772 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18772/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/tell-now.mjs target/a11y-web http://127.0.0.1:18772
+      - name: 写真を記録に書き出す
         if: ${{ !cancelled() && inputs.print }}
         run: |
-          for file in crates/deck-web/a11y-browser/schedules/*.png; do
+          for file in crates/deck-web/a11y-browser/schedules/*.png crates/deck-web/a11y-browser/tell-now/*.png; do
             echo "BEGIN $(basename "$file")"
             base64 -w 0 "$file"
             echo
@@ -180,6 +193,7 @@ jobs:
             crates/deck-web/a11y-browser/keyboard.txt
             crates/deck-web/a11y-browser/speech.txt
             crates/deck-web/a11y-browser/schedules/
+            crates/deck-web/a11y-browser/tell-now/
           if-no-files-found: ignore
 
   startup:

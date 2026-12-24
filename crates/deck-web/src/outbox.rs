@@ -24,6 +24,8 @@ pub struct Pending {
     /// 溜めたレビューのコメントをまとめた文。取りやめても送る欄には書き戻さない（コメントは
     /// レビューの一覧に残っていて、そこから送り直せるので、書き戻すと二重に送れてしまう）。
     pub review: bool,
+    /// 「今すぐ伝える」で押した文（#487）。送り直すときも、同じ鍵と同じ頼み方で送る。
+    pub interrupt: bool,
 }
 
 /// 出来事のたびに取り直す一覧（順番待ち・進捗・動きのマップなど）で、どの応答を画面に当てるかを決める番号。
@@ -132,6 +134,18 @@ impl Outbox {
             attachments,
             key,
             review: false,
+            interrupt: false,
+        });
+    }
+
+    /// 「今すぐ伝える」で押した文を並べる（[`Pending::interrupt`]）。
+    pub fn push_now(&mut self, text: String, attachments: Vec<AttachmentId>, key: IdempotencyKey) {
+        self.items.push_back(Pending {
+            text,
+            attachments,
+            key,
+            review: false,
+            interrupt: true,
         });
     }
 
@@ -142,6 +156,7 @@ impl Outbox {
             attachments: Vec::new(),
             key,
             review: true,
+            interrupt: false,
         });
     }
 
@@ -253,12 +268,9 @@ impl Outbox {
         (!texts.is_empty()).then(|| texts.join("\n\n"))
     }
 
-    /// 送る待ちの文と、添える画像の数。
-    pub fn texts(&self) -> Vec<(String, usize)> {
-        self.items
-            .iter()
-            .map(|p| (p.text.clone(), p.attachments.len()))
-            .collect()
+    /// 送る待ちの文。
+    pub fn items(&self) -> Vec<Pending> {
+        self.items.iter().cloned().collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -384,8 +396,22 @@ mod tests {
     fn keeps_the_images_with_their_text() {
         let mut outbox = Outbox::default();
         outbox.push_with("見て".into(), vec![AttachmentId("a1".into())], key("k1"));
-        assert_eq!(outbox.texts(), [("見て".to_string(), 1)]);
+        assert_eq!(outbox.next().unwrap().text, "見て");
         assert_eq!(outbox.next().unwrap().attachments.len(), 1);
+    }
+
+    #[test]
+    fn a_message_sent_at_once_stays_so_when_it_is_sent_again() {
+        let mut outbox = Outbox::default();
+        outbox.push_now("止まって".into(), Vec::new(), key("k1"));
+        outbox.push("ついでに".into(), key("k2"));
+        outbox.fail("届いたか分からない".into());
+        outbox.retry();
+        let next = outbox.next().unwrap();
+        assert!(next.interrupt);
+        assert_eq!(next.key, key("k1"));
+        outbox.sent();
+        assert!(!outbox.next().unwrap().interrupt);
     }
 
     #[test]
