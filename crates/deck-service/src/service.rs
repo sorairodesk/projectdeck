@@ -229,7 +229,8 @@ pub struct Deps {
     pub board_writer: Arc<dyn BoardWriter>,
     /// GitHub Projects の Status と、Issue・PR・CI の変化を読む。
     pub board_reader: Arc<dyn BoardReader>,
-    /// `false` なら `board_writer` を呼ばず、列を書く待ちを残す。
+    /// `false` なら看板に列を書かず、列を書く待ちを残す。「採用」ラベルだけを書くかは
+    /// `Service::set_adopted_label_write` で決める。
     pub github_projects_write: bool,
     /// Vault で扱わないフォルダの名前（設定の `exclude_names`）。この名前の要素を通るパスは出さない。
     pub vault_exclude_names: Vec<String>,

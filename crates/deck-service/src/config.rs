@@ -2126,6 +2126,27 @@ mod tests {
     }
 
     #[test]
+    fn the_adopted_label_follows_the_board_setting_unless_written() {
+        // 省いたことと `false` を分けて読む。省くと `github_projects_write` に従う（#775）。
+        assert_eq!(
+            FileConfig::parse(SAMPLE)
+                .unwrap()
+                .github_adopted_label_write,
+            None
+        );
+        for write in [true, false] {
+            let text = SAMPLE.replacen(
+                '{',
+                &format!("{{\"github_adopted_label_write\": {write},"),
+                1,
+            );
+            let config = FileConfig::parse(&text).unwrap();
+            assert_eq!(config.github_adopted_label_write, Some(write));
+            assert!(!config.github_projects_write);
+        }
+    }
+
+    #[test]
     fn a_project_priority_the_previous_version_cannot_read_is_refused() {
         let with = |priority: &str| {
             let text = SAMPLE.replace(

@@ -1178,6 +1178,14 @@ fn the_label_is_written_while_the_board_is_stopped() {
     h.board.state.lock().unwrap().labels.clear();
     h.sync();
     assert_eq!(h.label_writes(), [(1, true)]);
+    // 書くものがない間は、利用枠も調べない（送る回ごとに `gh` を呼び続けない）。
+    h.board.state.lock().unwrap().fail_fetch = None;
+    h.sync();
+    h.board.state.lock().unwrap().fail_quota = Some(SourceError::Failed("利用枠".into()));
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.source().message, None);
+    h.board.state.lock().unwrap().fail_quota = None;
+    h.board.state.lock().unwrap().fail_fetch = Some(SourceError::Failed("看板がない".into()));
     h.board
         .state
         .lock()
