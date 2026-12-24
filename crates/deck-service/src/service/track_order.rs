@@ -23,10 +23,13 @@ use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
-use super::bot_control::gate::BotTarget;
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
-use super::start_queue::{START_AT_ONCE, is_put_off};
+use super::start_gate::{start_order, wait_of_refusal};
+use super::start_log::StartVia;
+use super::start_queue::is_put_off;
+use super::start_round::{Round, waits_auto};
+use super::todo_notice::attention_held;
 use super::tracks::{kept_open, linked_pr, stored_track};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock, merge_queue};
 use crate::devices::placement::AskedBy;
@@ -171,43 +174,45 @@ pub(super) fn pending_auto(track: &Track) -> bool {
         .is_some_and(|auto| auto.started.is_none())
 }
 
-/// 自動で始める条件がそろった Track。まだ始めておらず、採用されていて（[`adopted`]）、前の Track がすべて
-/// 終わり（[`before_done`]）、区画が空いているもの（`lane_lock.rs`）。同じ区画を待つ Track が2つ以上あれば、
-/// 先に並ぶ1つだけを返す（残りは、その Track が終わるまで待つ）。Issue のない Track は、採用を見ずに返す
-/// （[`plan`] が失敗を残す）。始まらないので、区画は取らない。
-pub(super) fn ready_to_start(state: &StoredState) -> Vec<&Track> {
-    let holders = lane_lock::holders(state);
-    let mut taken: HashSet<(&ProjectId, &str)> = HashSet::new();
-    let mut ready = Vec::new();
-    for track in state.tracks.iter().filter(|track| {
-        track.archived_at.is_none() && !(track.after.is_empty() && track.lanes.is_empty())
-    }) {
-        let has_issue = issue_of(track).is_some();
-        // 採用は、下で区画を取る前に見る。あとで見ると、始まらない Track が区画を取り、同じ区画の採用した
-        // 作業が始まらない。
-        if !pending_auto(track) || (has_issue && !adopted(track, state)) {
-            continue;
-        }
-        let after_done = open_after(track, state)
-            .iter()
-            .all(|before| before_done(before, track, &state.works));
-        if !after_done {
-            continue;
-        }
-        let free = track.lanes.iter().all(|lane| {
-            let key = (&track.project, lane.as_str());
-            !taken.contains(&key) && holders.get(&key).is_none_or(|h| h.id == track.id)
-        });
-        if !free {
-            continue;
-        }
-        if has_issue {
-            let lanes = track.lanes.iter();
-            taken.extend(lanes.map(|lane| (&track.project, lane.as_str())));
-        }
-        ready.push(track);
+/// 自動の開始を待つ Track が、まだ始める番でないわけ。始めてよければ `None`。採用（[`adopted`]。`approved` は、利用者が
+/// 1件ずつ許可した待ちで、採用を見ない）、前の Track（[`before_done`]）、区画（`lane_lock.rs`）の順に見る。Issue の
+/// ない Track は、採用を見ない（[`plan`] が失敗を残す）。
+fn not_yet(
+    track: &Track,
+    state: &StoredState,
+    holders: &lane_lock::Holders<'_>,
+    approved: bool,
+) -> Option<StartWait> {
+    if issue_of(track).is_some() && !approved && !adopted(track, state) {
+        return Some(StartWait::NotAdopted);
     }
-    ready
+    let open: Vec<&Track> = open_after(track, state)
+        .into_iter()
+        .filter(|before| !before_done(before, track, &state.works))
+        .collect();
+    let same_lane = |before: &&Track| before.lanes.iter().any(|lane| track.lanes.contains(lane));
+    if !open.iter().all(same_lane) {
+        return Some(StartWait::Before);
+    }
+    let lane = !open.is_empty() || !lane_lock::blockers(track, holders).is_empty();
+    lane.then_some(StartWait::Lane)
+}
+
+/// 自動の開始を待つ Track と、まだ始める番でないわけ（[`not_yet`]）。始める順に並べる。前の Track も区画もない
+/// ものは、自動では始めない。同じ区画を待つものが2つ以上あれば、どれも返す（先に始まったものが区画を取り、残りは待つ）。
+pub(super) fn pending_starts<'a>(
+    state: &'a StoredState,
+    approved: &dyn Fn(&Track) -> bool,
+) -> Vec<(&'a Track, Option<StartWait>)> {
+    let holders = lane_lock::holders(state);
+    let tracks = state.tracks.iter();
+    let mut pending: Vec<&Track> = tracks.filter(|track| waits_auto(track)).collect();
+    pending.sort_by_cached_key(|track| start_order(track));
+    let reason = |track| not_yet(track, state, &holders, approved(track));
+    pending
+        .into_iter()
+        .map(|track| (track, reason(track)))
+        .collect()
 }
 
 fn order_track(track: &Track, works: &[WorkSummary]) -> CardOrderTrack {
@@ -223,6 +228,20 @@ pub(super) fn card_order(
     track: &Track,
     state: &StoredState,
     holders: &lane_lock::Holders<'_>,
+) -> Option<CardOrder> {
+    order_of(track, state, holders, false)
+}
+
+/// 利用者が1件ずつ許可した自動の開始を待つ Track の、[`card_order`]。採用されていなくても始まる。
+pub(super) fn approved_card_order(track: &Track, state: &StoredState) -> Option<CardOrder> {
+    order_of(track, state, &lane_lock::holders(state), true)
+}
+
+fn order_of(
+    track: &Track,
+    state: &StoredState,
+    holders: &lane_lock::Holders<'_>,
+    approved: bool,
 ) -> Option<CardOrder> {
     let after: Vec<CardOrderTrack> = open_after(track, state)
         .into_iter()
@@ -246,7 +265,7 @@ pub(super) fn card_order(
         track,
         &after,
         &lane_waits,
-        not_startable(track, state).as_ref(),
+        not_startable(track, state).filter(|_| !approved).as_ref(),
     );
     if after.is_empty() && next.is_empty() && badge.is_none() {
         return None;
@@ -434,21 +453,64 @@ enum Plan {
     Fail(String),
 }
 
-fn plan(track: &Track, state: &StoredState) -> Option<Plan> {
-    let Some(issue) = issue_of(track) else {
+/// `approved` は、利用者が1件ずつ許可した Issue。なければ、つないだ最初の Issue で始める。
+fn plan(track: &Track, state: &StoredState, approved: Option<WorkRef>) -> Option<Plan> {
+    let Some(first) = issue_of(track) else {
         return Some(Plan::Fail(
             "Track に Issue がないので、作業フォルダを用意できない".into(),
         ));
     };
+    let work = approved.or_else(|| work_of(track, state))?;
+    let issue = match work.issue == first.number() && same_repo(&work.repo, first.repo()) {
+        true => first.clone(),
+        false => GitHubItem::new(work.repo.clone(), work.issue),
+    };
+    Some(Plan::Start { work, issue })
+}
+
+/// 作業を始める Issue の、保存の作業。まだ取り込んでいなければ `None`。
+pub(super) fn work_of(track: &Track, state: &StoredState) -> Option<WorkRef> {
+    let issue = issue_of(track)?;
     let work = state.works.iter().find(|w| {
         w.work.project == track.project
             && w.work.issue == issue.number()
             && same_repo(&w.work.repo, issue.repo())
     })?;
-    Some(Plan::Start {
-        work: work.work.clone(),
-        issue: issue.clone(),
+    Some(work.work.clone())
+}
+
+/// Deck がもう持っている、この Track の作業のセッション。あれば、新しく始めずにそこへ送る。
+fn live_work<'a>(
+    runtime: &dyn AgentRuntime,
+    state: &'a StoredState,
+    track: &Track,
+    work: &WorkRef,
+) -> Option<&'a AgentSession> {
+    let bound: HashSet<&SessionId> = state
+        .bindings
+        .iter()
+        .filter(|b| match &b.target {
+            BindingTarget::Track(id) => id == &track.id,
+            BindingTarget::Work(w) => w == work,
+            BindingTarget::Project(_) => false,
+        })
+        .map(|b| &b.session)
+        .collect();
+    let live = held_sessions(runtime);
+    state.sessions.iter().find(|s| {
+        bound.contains(&s.id)
+            && live.contains(&s.id)
+            && s.role == Some(SessionRole::Work)
+            && !is_ended(s.state)
     })
+}
+
+/// 自動の開始を1回試した結果。
+enum Attempt {
+    /// 始めたか、始められないと決まった。結果を Track に残す。
+    Done(AutoStarted),
+    /// 結果を残さずに待つ。次の回にもう一度見る。
+    Wait(StartWait),
 }
 
 impl Service {
@@ -472,12 +534,6 @@ impl Service {
         self.sweep_track_attempts(&state);
         // 作業の終わった会話のプロセスを止めて、メモリを空けてから始める（#807）。
         self.park_finished_sessions(runtime.as_mut(), &state);
-        // 版の切り替えで止めた作業に続きを頼み終えるまで、新しい作業を始めない（#1237）。
-        if self.continuations_wait() {
-            return Ok(());
-        }
-        // 判断待ちが多い企画は、始めずに待つ（下回ったら次の回に始める）。
-        let held = super::todo_notice::attention_held(&state);
         // ハーネスを読めない判断待ちのうち、もう当てはまらないものを閉じる（#296）。
         if let Err(error) = self.settle_harness_asks(&state) {
             eprintln!("deck-service: ハーネスを読めない判断待ちを見直せない: {error}");
@@ -486,89 +542,130 @@ impl Service {
         if let Err(error) = self.settle_account_asks(&state) {
             eprintln!("deck-service: アカウントを使えない判断待ちを見直せない: {error}");
         }
-        let mut started = 0;
-        let ready: Vec<TrackId> = ready_to_start(&state)
-            .into_iter()
-            .map(|track| track.id.clone())
-            .collect();
-        for id in ready {
-            if started >= START_AT_ONCE || self.draining() {
-                break;
-            }
-            // 前の1件を始める間に、GitHub の取得が Done に動かしたり、同じ Issue の別の Track を作ったりする
-            // ことがある（利用者の列の変更は `runtime` のロックを待つので、間に入らない）。
-            let state = lock(&self.inner).store.state()?;
-            let Some(track) = ready_to_start(&state).into_iter().find(|t| t.id == id) else {
-                continue;
-            };
-            // 失敗が続いて止めている Track も始めない（#1052）。
-            if held.contains_key(&track.project) || self.track_stopped(&track.id) {
-                continue;
-            }
-            let Some(plan) = plan(track, &state) else {
-                continue;
-            };
-            // 始めないまま待つ（ハーネスを読めない）ときは結果を残さず、次の回にもう一度見る。
-            if let Some(outcome) = self.auto_start(runtime.as_mut(), &state, track, plan)? {
-                started += usize::from(outcome.session.is_some());
-                self.record_auto_start(&track.id, outcome)?;
-            }
-        }
-        // 続けて、ホストの空きを待っている作業（#807）。
-        self.start_waiting_tracks(runtime.as_mut(), started)
+        self.start_round(runtime.as_mut())
     }
 
-    /// `runtime` のロックを持ったまま呼ぶ。企画が選んだハーネスを読めないときは始めず、判断待ちを出して
-    /// `None`（Track は待ったままにし、組み込みに戻すか直したら、次の回に始める。#296）。
+    /// 自動の開始を1件試す。待たせたら、わけを `round` に残す。`runtime` のロックを持ったまま呼ぶ。
+    pub(super) fn try_auto_start(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        round: &mut Round,
+        id: &TrackId,
+    ) -> Result<(), StoreError> {
+        // 前の1件を始める間に、GitHub の取得が Done に動かしたり、同じ Issue の別の Track を作ったりすることが
+        // ある（利用者の列の変更は `runtime` のロックを待つので、間に入らない）。
+        let state = self.round_state(round)?;
+        let pending = self.pending_starts(&state);
+        let Some((track, wait)) = pending.into_iter().find(|(track, _)| &track.id == id) else {
+            return Ok(());
+        };
+        if let Some(wait) = wait {
+            round.wait(id, &track.project, wait);
+            return Ok(());
+        }
+        let approved = lock(&self.start_waits).approved(track).cloned();
+        let Some(plan) = plan(track, &state, approved) else {
+            round.wait(id, &track.project, StartWait::NotAdopted);
+            return Ok(());
+        };
+        let gate = match &plan {
+            // 保護中のリポジトリの Track は始めず、解けたあとの回に見直す（#773）。
+            Plan::Start { work, .. } => self.gate_wait(&work.repo),
+            Plan::Fail(_) => None,
+        };
+        // 失敗が続いて止めている Track も始めない（#1052）。判断待ちが多い企画は、下回った次の回に始める。
+        let attention = || attention_held(&state).contains_key(&track.project);
+        let hold = gate
+            .or_else(|| self.track_stopped(id).then_some(StartWait::Failures))
+            .or_else(|| attention().then_some(StartWait::Attention));
+        let attempt = match hold {
+            Some(wait) => Attempt::Wait(wait),
+            None => self.auto_start(runtime, round, &state, track, plan)?,
+        };
+        match attempt {
+            Attempt::Wait(wait) => round.wait(id, &track.project, wait),
+            Attempt::Done(outcome) => {
+                let session = outcome.session.clone();
+                self.record_auto_start(id, outcome)?;
+                if let Some(session) = session {
+                    round.started += 1;
+                    self.note_started(track, StartVia::Auto, &session);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `runtime` のロックを持ったまま呼ぶ。企画が選んだハーネスを読めないときは始めず、判断待ちを出して待つ
+    /// （組み込みに戻すか直したら、次の回に始める。#296）。
     fn auto_start(
         &self,
         runtime: &mut dyn AgentRuntime,
+        round: &mut Round,
         state: &StoredState,
         track: &Track,
         plan: Plan,
-    ) -> Result<Option<AutoStarted>, StoreError> {
+    ) -> Result<Attempt, StoreError> {
+        let now = self.clock.now();
         let (work, issue) = match plan {
             Plan::Start { work, issue } => (work, issue),
             Plan::Fail(error) => {
-                return Ok(Some(AutoStarted {
-                    at: self.clock.now(),
+                return Ok(Attempt::Done(AutoStarted {
+                    at: now,
                     session: None,
                     error: Some(error),
                 }));
             }
         };
+        let live = live_work(runtime, state, track, &work);
+        // 上限は、時間のかかる確かめの前に見る。もうある会話へ送るものは止めない（#484）。
+        if live.is_none() && self.over_cap(state, track) {
+            lock(&self.start_queue).note_limit(&track.id, None);
+            return Ok(Attempt::Wait(StartWait::ProjectCap));
+        }
+        // 端末に作業フォルダを用意できなかったら、少し待ってからやり直す（#877）。
+        if lock(&self.start_queue).auto_folder_rests(&track.id, now) {
+            return Ok(Attempt::Wait(StartWait::Folder));
+        }
         let harness_start = match self.read_project_harness(&track.project)? {
             Ok(harness) => {
                 harness.and_then(|h| h.harness.start_body(&issue.to_string(), &track.title))
             }
-            Err(unreadable) => return self.hold_for_harness(&track.project, &unreadable),
+            Err(unreadable) => return Ok(self.hold_for_harness(&track.project, &unreadable)),
         };
-        let started = self.start_track_work(runtime, state, track, work, issue, harness_start);
-        let Some(outcome) = started else {
-            return Ok(None);
+        let attempt = self.start_track_work(
+            runtime,
+            round,
+            state,
+            track,
+            (work, issue),
+            harness_start,
+            live,
+        );
+        let Attempt::Done(outcome) = attempt else {
+            return Ok(attempt);
         };
-        // 利用枠が戻るのを待つことを、Track に出す（#683）。
-        let back = outcome.error.as_deref();
-        let back = back.and_then(super::claude_account::limit_refusal_until);
+        let error = outcome.error.as_deref();
+        // 利用枠が戻る時刻を、bot の `deck_state` に出す（#683）。
+        let back = error.and_then(super::claude_account::limit_refusal_until);
         lock(&self.start_queue).note_limit(&track.id, back);
-        // 予算の決まりで止めたときは、結果を残さずに待つ（答えか期間の切り替わりのあと、次の回に始める。#223）。
-        if outcome.error.as_deref().is_some_and(|error| {
-            super::budget_policy::is_budget_refusal(error)
-                || super::claude_account::is_account_refusal(error)
-                || super::devices::is_busy_refusal(error)
-                || super::devices::is_unreachable_refusal(error)
-        }) {
-            // 企画のアカウントを使えないとき（#646）と、ホストが混んでいるか端末につながらないとき（#807）も
-            // 同じく待つ。
-            return Ok(None);
+        // 予算の決まり・アカウント・ホストの混雑など、待てば始められる断りなら、結果を残さずに待つ。
+        if let Some(wait) = error.and_then(wait_of_refusal) {
+            round.refused((track.project.clone(), None), wait);
+            let retry = wait != StartWait::Folder
+                || lock(&self.start_queue).retry_auto_folder(&track.id, now);
+            return Ok(match retry {
+                true => Attempt::Wait(wait),
+                false => Attempt::Done(outcome),
+            });
         }
         // 起動のときに読み直したハーネスが、読んだあとに読めなくなっていたら、同じく待つ。
         if outcome.session.is_none()
             && let Err(unreadable) = self.read_project_harness(&track.project)?
         {
-            return self.hold_for_harness(&track.project, &unreadable);
+            return Ok(self.hold_for_harness(&track.project, &unreadable));
         }
-        Ok(Some(outcome))
+        Ok(Attempt::Done(outcome))
     }
 
     /// ハーネスを読めないので始めずに待ち、判断待ちを出す。出せなくても Track は待ったままにする（次の
@@ -577,60 +674,47 @@ impl Service {
         &self,
         project: &ProjectId,
         unreadable: &super::harness::Unreadable,
-    ) -> Result<Option<AutoStarted>, StoreError> {
+    ) -> Attempt {
         if let Err(error) = self.ask_harness_unreadable(project, unreadable) {
             eprintln!(
                 "deck-service: 企画 {} のハーネスを読めない判断待ちを出せない: {error}",
                 project.0
             );
         }
-        Ok(None)
+        Attempt::Wait(StartWait::Harness)
     }
 
-    /// 自動で始める作業のセッションを始める（もう持っていれば、そこへ送る）。bot の停止か保護で始めなかったら
-    /// `None`。
+    /// 自動で始める作業のセッションを始める（もう持っていれば、そこへ送る）。bot の停止か保護で始めなかったら待つ。
+    #[allow(clippy::too_many_arguments)]
     fn start_track_work(
         &self,
         runtime: &mut dyn AgentRuntime,
+        round: &Round,
         state: &StoredState,
         track: &Track,
-        work: WorkRef,
-        issue: GitHubItem,
+        (work, issue): (WorkRef, GitHubItem),
         harness_start: Option<String>,
-    ) -> Option<AutoStarted> {
+        live: Option<&AgentSession>,
+    ) -> Attempt {
         let at = self.clock.now();
         let failed = |error: String| {
-            Some(AutoStarted {
+            Attempt::Done(AutoStarted {
                 at,
                 session: None,
                 error: Some(error),
             })
         };
-        // 保護中のリポジトリの Track は始めず、解けたあとの回に見直す（#773）。
-        let target = BotTarget::repo(&work.repo);
-        if !self.bot.gate.allows(&target) {
-            return None;
-        }
-        let prompt = start_prompt(track, state, &issue, harness_start);
-        // Deck がもう持っている、この Track の作業のセッションがあれば、そこへ送る。
-        let bound: HashSet<&SessionId> = state
-            .bindings
-            .iter()
-            .filter(|b| match &b.target {
-                BindingTarget::Track(id) => id == &track.id,
-                BindingTarget::Work(w) => w == &work,
-                BindingTarget::Project(_) => false,
+        let begun = |session: SessionId| {
+            Attempt::Done(AutoStarted {
+                at,
+                session: Some(session),
+                error: None,
             })
-            .map(|b| &b.session)
-            .collect();
-        let held = held_sessions(runtime);
-        let running = state.sessions.iter().find(|s| {
-            bound.contains(&s.id)
-                && held.contains(&s.id)
-                && s.role == Some(SessionRole::Work)
-                && !is_ended(s.state)
-        });
-        if let Some(session) = running {
+        };
+        // bot の停止中か、リポジトリの保護中。始めていないので、解けたあとの回に見直す。
+        let held = || Attempt::Wait(self.gate_wait(&work.repo).unwrap_or(StartWait::Paused));
+        let prompt = start_prompt(track, state, &issue, harness_start);
+        if let Some(session) = live {
             return match self.bot_send_to_session(
                 runtime,
                 &session.id,
@@ -640,20 +724,19 @@ impl Service {
                 Ok(BotSent::Sent(_) | BotSent::Queued(_)) => {
                     self.assign_project_dot(&session.id, &track.project);
                     self.remember_decided(&session.id, &prompt, state, &work);
-                    Some(AutoStarted {
-                        at,
-                        session: Some(session.id.clone()),
-                        error: None,
-                    })
+                    begun(session.id.clone())
                 }
-                // bot の停止中か、リポジトリの保護中。始めていないので、解けたあとの回に見直す。
-                Ok(BotSent::Held) => None,
+                Ok(BotSent::Held) => held(),
                 // 届いていれば2回になるので、始め直さずに見てもらう。
                 Ok(BotSent::Unconfirmed) => failed(
                     "作業のセッションに頼んだが、届いたか分からない。会話を見て確かめる".into(),
                 ),
                 Err(error) => failed(format!("セッションに送れない: {}", error.message)),
             };
+        }
+        // 新しい会話は、混んでいるかつながらない端末には始めない。
+        if let Some(wait) = round.full(&(track.project.clone(), None)) {
+            return Attempt::Wait(wait);
         }
         let targets = vec![
             BindingTarget::Work(work.clone()),
@@ -674,20 +757,23 @@ impl Service {
             Ok(response) => {
                 self.assign_project_dot(&response.session.id, &track.project);
                 self.remember_decided(&response.session.id, &prompt, state, &work);
-                Some(AutoStarted {
-                    at,
-                    session: Some(response.session.id),
-                    error: None,
-                })
+                begun(response.session.id)
             }
             // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。
-            Err(error) if is_put_off(&error.message) || !self.bot.gate.allows(&target) => None,
+            Err(error) if is_put_off(&error.message) => {
+                Attempt::Wait(wait_of_refusal(&error.message).unwrap_or(StartWait::Paused))
+            }
+            Err(_) if self.gate_wait(&work.repo).is_some() => held(),
             Err(error) => failed(error.message),
         }
     }
 
     /// 結果を Track に残す。読んだあとに設定が変わって、もう待っていなければ残さない。
-    fn record_auto_start(&self, id: &TrackId, outcome: AutoStarted) -> Result<(), StoreError> {
+    pub(super) fn record_auto_start(
+        &self,
+        id: &TrackId,
+        outcome: AutoStarted,
+    ) -> Result<(), StoreError> {
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
         let Some(mut track) = state.tracks.into_iter().find(|t| &t.id == id) else {
@@ -838,6 +924,14 @@ mod tests {
         }
     }
 
+    fn ready_to_start(s: &StoredState) -> Vec<&Track> {
+        let pending = pending_starts(s, &|_| false).into_iter();
+        pending
+            .filter(|(_, wait)| wait.is_none())
+            .map(|(track, _)| track)
+            .collect()
+    }
+
     fn ids(s: &StoredState) -> Vec<String> {
         ready_to_start(s).iter().map(|t| t.id.0.clone()).collect()
     }
@@ -875,7 +969,8 @@ mod tests {
         order.badge.map(|b| b.label)
     }
 
-    /// 採用していない Track は始めず、同じ区画の採用した Track を止めない（#845）。
+    /// 採用していない Track は始めず、同じ区画の採用した Track を止めない（#845）。どちらも採用していれば、始める順に
+    /// 試し、先に始まったほうが区画を取る（断られた Track は区画を取らない）。
     #[test]
     fn only_adopted_tracks_start_and_the_others_do_not_take_the_lane() {
         let works = || vec![work(1, None), work(2, None)];
@@ -885,8 +980,15 @@ mod tests {
             t.lanes = vec!["api".into()];
             t.auto_start = waiting();
         }
-        // どちらも採用していれば、先に並ぶ a だけ。
-        assert_eq!(ids(&state(vec![a.clone(), b.clone()], works())), ["a"]);
+        let both = state(vec![a.clone(), b.clone()], works());
+        assert_eq!(ids(&both), ["a", "b"]);
+        let mut begun = both;
+        begun.bindings = vec![WorkBinding {
+            target: BindingTarget::Track(a.id.clone()),
+            session: SessionId("s".into()),
+        }];
+        let waits = pending_starts(&begun, &|_| false);
+        assert_eq!(waits[1].1, Some(StartWait::Lane));
         for column in [Column::Idea, Column::Done] {
             a.column = column;
             let s = state(vec![a.clone(), b.clone()], works());
@@ -908,7 +1010,7 @@ mod tests {
         let mut bare = track("n", 9, None);
         (bare.links, bare.column) = (vec![], Column::Idea);
         (bare.lanes, bare.auto_start) = (vec!["api".into()], waiting());
-        assert_eq!(ids(&state(vec![bare, b], works())), ["n", "b"]);
+        assert_eq!(ids(&state(vec![bare, b], works())), ["b", "n"]);
     }
 
     /// 前の Track にしたリファクタが Idea に戻ると、待たずに始める。採用している間は待つ（#845）。
@@ -1243,15 +1345,15 @@ mod tests {
     #[test]
     fn plan_waits_until_the_issue_is_fetched() {
         let t = track("a", 1, None);
-        assert!(plan(&t, &state(vec![], vec![])).is_none());
+        assert!(plan(&t, &state(vec![], vec![]), None).is_none());
         assert!(matches!(
-            plan(&t, &state(vec![], vec![work(1, None)])),
+            plan(&t, &state(vec![], vec![work(1, None)]), None),
             Some(Plan::Start { .. })
         ));
         let mut no_issue = t.clone();
         no_issue.links.clear();
         assert!(matches!(
-            plan(&no_issue, &state(vec![], vec![])),
+            plan(&no_issue, &state(vec![], vec![]), None),
             Some(Plan::Fail(_))
         ));
     }

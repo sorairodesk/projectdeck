@@ -1,5 +1,4 @@
-//! 作業を始めるのを待たせているわけの集計（`GET /v2/start-stats`、#484）。始める処理はまだここを見ないので、上限を
-//! 書いても動きは変わらない。
+//! 作業を始めるのを待たせているわけの集計（`GET /v2/start-stats`、#484）。上限で待たせることは `start_cap.rs` が見る。
 
 use serde_json::json;
 
@@ -34,7 +33,7 @@ async fn it_shows_the_caps_and_what_runs_now() {
     assert!(empty.projects.is_empty() && empty.waiting.is_empty());
     assert!(empty.oldest.is_none() && empty.policy_problems.is_empty());
 
-    // 設定は使うたびに読む。上限を超えても、今は止めない。
+    // 設定は使うたびに読む。
     let policy = dir.path().join("start-policy.json");
     let text =
         r#"{"projects": [{"project": "p", "max_running": 1}, {"project": "x", "max_running": 0}]}"#;
@@ -55,14 +54,14 @@ async fn it_shows_the_caps_and_what_runs_now() {
         "{problems:?}"
     );
 
-    // 手が空けば、数えない。
+    // 手が空けば、数えない。読めない設定に替わっても、最後に読めた上限を使う。
     h.owned_state(&first, SessionState::Idle, SessionRole::Work);
     h.advance(120);
     assert_eq!(stats(&h).await.projects[0].running, 0);
     std::fs::write(&policy, "{").unwrap();
     let broken = stats(&h).await;
-    assert!(broken.projects.is_empty() && broken.policy_problems.len() == 1);
-    assert!(!dir.path().join("start-log.jsonl").exists());
+    assert_eq!(broken.projects[0].max_running, Some(1));
+    assert_eq!(broken.policy_problems.len(), 2);
 }
 
 /// 前に残した記録と控えを読む。
@@ -70,7 +69,14 @@ async fn it_shows_the_caps_and_what_runs_now() {
 async fn it_counts_the_log_and_lists_the_waits() {
     let dir = tempfile::tempdir().unwrap();
     let h = open(dir.path());
-    let track = card_of(&h.state().await, 1).track.id;
+    let mut waiting = card_of(&h.state().await, 1).track;
+    waiting.lanes = vec!["tracks".into()];
+    waiting.auto_start = Some(AutoStart {
+        prompt: None,
+        started: None,
+    });
+    let track = waiting.id.clone();
+    h.emit(vec![DeckEvent::TrackUpdated(waiting)]);
     let now = stats(&h).await.until;
     let at = serde_json::to_value(now).unwrap();
     let log = json!({
