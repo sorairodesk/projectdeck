@@ -5,16 +5,21 @@ use super::*;
 
 const P: &str = "p";
 
-/// 企画 `p` のある、トークンを設定した Deck。
+/// 企画 `p` のある Deck。
 struct Deck {
     service: Arc<Service>,
     _home: tempfile::TempDir,
 }
 
 fn harness() -> Deck {
-    let (service, _home) = deck().shared();
+    let deck = without_token();
     let token = crate::ApiToken::new(&"0123456789abcdef".repeat(4)).unwrap();
-    service.enable_api_token(token).unwrap();
+    deck.service.enable_api_token(token).unwrap();
+    deck
+}
+
+fn without_token() -> Deck {
+    let (service, _home) = deck().shared();
     let project: ProjectSummary = serde_json::from_value(serde_json::json!({
         "id": P, "name": "企画", "column": "in_progress", "active": true,
         "repos": [{"owner": "o", "name": "r"}],
@@ -312,4 +317,97 @@ fn patience_runs_out_only_when_it_lasts() {
     assert!(patience.over("a", start + PATIENCE));
     patience.forget("a");
     assert!(!patience.over("a", start + PATIENCE));
+}
+
+/// 何日も前からの回が来ている予定にする。
+fn overdue(service: &Service, id: &str, change: impl FnOnce(&mut Entry)) {
+    let update = |saved: &mut Saved| {
+        let entry = saved.entry_mut(id).unwrap();
+        entry.base = LocalMinute::parse("2020-01-01T09:00").unwrap();
+        change(entry);
+        Ok(())
+    };
+    service.schedules.update(update).unwrap();
+}
+
+#[test]
+fn a_schedule_in_the_file_does_not_run_without_a_token() {
+    let h = without_token();
+    let service = &h.service;
+    let id = add(service, "見回り");
+    overdue(service, &id, |_| {});
+    service.tick_schedules().unwrap();
+    assert_eq!(
+        (counts(service), entry(service, &id).runs.len()),
+        ((0, 0), 0)
+    );
+    let list = service.schedules(&ProjectId(P.into()), None).unwrap();
+    assert!(
+        list.schedules[0]
+            .waiting
+            .as_ref()
+            .unwrap()
+            .contains("トークン")
+    );
+}
+
+#[test]
+fn what_a_newer_version_made_is_left_alone_or_only_makes_a_track() {
+    let h = harness();
+    let service = &h.service;
+    let (opened, red, wakes) = (
+        add(service, "PR"),
+        add(service, "CI"),
+        add(service, "見回り"),
+    );
+    overdue(service, &opened, |entry| {
+        entry.trigger = ScheduleTrigger::PrOpened
+    });
+    overdue(service, &red, |entry| {
+        entry.trigger = ScheduleTrigger::BranchRed {
+            branch: "develop".into(),
+            ignore: Vec::new(),
+        };
+    });
+    overdue(service, &wakes, |entry| entry.wake_bot = true);
+    service.tick_schedules().unwrap();
+    assert_eq!(counts(service), (1, 1));
+    for id in [&opened, &red] {
+        assert!(entry(service, id).runs.is_empty());
+    }
+    let run = entry(service, &wakes).runs.remove(0);
+    assert_eq!(
+        (run.outcome, run.note.as_deref()),
+        (ScheduleOutcome::Made, Some(NO_WAKE))
+    );
+}
+
+#[test]
+fn stopping_the_project_wins_over_a_turn_that_is_about_to_start() {
+    let h = harness();
+    let service = &h.service;
+    let id = add(service, "見回り");
+    overdue(service, &id, |_| {});
+    // 10秒の回が一覧の写しを取ったあとに、利用者が止めた。
+    let seen = entry(service, &id);
+    let state = lock(&service.inner).store.state().unwrap();
+    let stop = StopSchedulesRequest {
+        project: ProjectId(P.into()),
+        stopped: true,
+    };
+    service.stop_schedules(&stop).unwrap();
+    let slot = LocalMinute::parse("2026-11-30T09:00").unwrap();
+    service.start_schedule(&seen, slot, &state);
+    assert_eq!(counts(service), (0, 0));
+}
+
+#[test]
+fn accepting_twice_does_not_throw_away_a_turn() {
+    let h = harness();
+    let service = &h.service;
+    let id = add(service, "見回り");
+    put(service, &id, Some(half_done(Stage::Making, None)));
+    let before = service.schedules.saved();
+    service.accept_schedules().unwrap();
+    assert_eq!(service.schedules.saved(), before);
 }

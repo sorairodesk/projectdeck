@@ -18,7 +18,7 @@ mod check;
 mod clock;
 mod file;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -50,9 +50,14 @@ const SKEW_HOURS: i64 = 48;
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// 記録に残す説明の長さ（文字）。
 const NOTE_CHARS: usize = 300;
+/// そのうち、標準エラーの終わりに使う長さ。わけの文と合わせて [`NOTE_CHARS`] に収める。
+const STDERR_NOTE_CHARS: usize = 220;
 
 const NO_TOKEN: &str =
     "この Deck には API のトークンがないので、予定は使えない（設定の api_token_file）";
+
+/// 新しい版で作った予定を、この版で動かしたとき。
+const NO_WAKE: &str = "この版の Deck では、bot に下調べを頼めない";
 
 /// 続いている長さを、時計の狂いに引きずられないよう `Instant` で測る。
 #[derive(Debug, Default)]
@@ -78,6 +83,8 @@ struct State {
     error: Option<String>,
     /// 確かめのコマンドが動いている（全部の予定を通して1つだけ）。
     checking: bool,
+    /// 確かめを始めてから終わりを書くまでの、このプロセスが進めている回。
+    alive: HashSet<String>,
     skewed: Patience,
     stuck: Patience,
 }
@@ -111,6 +118,7 @@ impl Schedules {
                 broken,
                 error: None,
                 checking: false,
+                alive: HashSet::new(),
                 skewed: Patience::default(),
                 stuck: Patience::default(),
             }),
@@ -203,6 +211,22 @@ impl Drop for CheckSlot {
     }
 }
 
+/// 進めている回の印。終わりを書けずに放したら、次の10秒の回が、その回を捨てて最初から始める。
+struct Alive(Arc<Service>, String);
+
+impl Alive {
+    fn new(service: &Arc<Service>, run: &str) -> Self {
+        lock(&service.schedules.state).alive.insert(run.to_owned());
+        Self(service.clone(), run.to_owned())
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        lock(&self.0.schedules.state).alive.remove(&self.1);
+    }
+}
+
 /// 1回の終わり。
 struct Ended {
     outcome: ScheduleOutcome,
@@ -221,14 +245,20 @@ impl Service {
     ) -> Result<ScheduleList, ApiError> {
         let state = lock(&self.inner).store.state()?;
         let projects = self.schedule_projects(&state);
-        if !projects.iter().any(|p| &p.id == project) {
-            return Err(not_found(format!("企画 {project}")));
-        }
         let (saved, error) = {
             let kept = lock(&self.schedules.state);
             let error = kept.broken.clone().or_else(|| kept.error.clone());
             (kept.saved.clone(), error)
         };
+        // 設定から外した企画に残った予定も、見て消せるようにする。
+        let known = projects
+            .iter()
+            .chain(&state.projects)
+            .any(|p| &p.id == project)
+            || saved.entries().any(|entry| &entry.project == project);
+        if !known {
+            return Err(not_found(format!("企画 {project}")));
+        }
         let (now, zone) = clock::local(self.clock.now());
         let schedules = saved
             .entries()
@@ -407,6 +437,10 @@ impl Service {
     pub(crate) fn accept_schedules(&self) -> Result<(), ApiError> {
         let (local, _) = clock::local(self.clock.now());
         self.schedules.update(|saved| {
+            // 古い画面からもう一度押されても、動いている回と待っている回を捨てない。
+            if !self.schedules.moved(saved) {
+                return Ok(());
+            }
             saved.home = Some(self.schedules.here.clone());
             for entry in saved.entries_mut() {
                 entry.base = local;
@@ -613,8 +647,14 @@ impl Service {
         if !self.schedules_may_run() {
             return Ok(());
         }
-        for entry in saved.entries().filter(|entry| entry.current.is_some()) {
-            self.advance_schedule(&entry.id);
+        for entry in saved.entries() {
+            match &entry.current {
+                Some(current) if current.stage == Stage::Checking => {
+                    self.drop_lost_check(&entry.id, &current.run);
+                }
+                Some(_) => self.advance_schedule(&entry.id),
+                None => {}
+            }
         }
         let state = lock(&self.inner).store.state()?;
         let projects = self.schedule_projects(&state);
@@ -637,6 +677,22 @@ impl Service {
             self.start_schedule(entry, slot, &state);
         }
         Ok(())
+    }
+
+    /// 終わりを書けなかった（ディスクがいっぱいなど）か、スレッドがなくなった確かめを捨てる。済んだことに
+    /// していないので、また来た回として最初から始まる。
+    fn drop_lost_check(&self, id: &str, run: &str) {
+        if !lock(&self.schedules.state).alive.contains(run) {
+            self.schedules.update_run(id, run, |entry| {
+                if entry
+                    .current
+                    .as_ref()
+                    .is_some_and(|now| now.stage == Stage::Checking)
+                {
+                    entry.current = None;
+                }
+            });
+        }
     }
 
     /// 済んだ回が先の方にあれば、時計が狂っていた跡なので、続くようなら今に直す。直すかを待っている間は
@@ -710,12 +766,17 @@ impl Service {
         };
         let begin = || {
             let begun = self.schedules.update(|saved| {
-                let entry = saved.entry_mut(&entry.id).filter(|now| same(now));
+                // 一覧の写しを取ったあとに、利用者が企画を止めたかもしれない。
+                let stopped = saved.stopped(&entry.project);
+                let entry = saved
+                    .entry_mut(&entry.id)
+                    .filter(|now| same(now) && !stopped);
                 entry.ok_or_else(|| not_found("予定"))?.current = Some(current);
                 Ok(())
             });
             begun.is_ok()
         };
+        let alive = Alive::new(self, &run);
         let Some(check) = entry.check.clone() else {
             if begin() {
                 self.make_schedule(&entry.id, &run, None);
@@ -731,7 +792,8 @@ impl Service {
         }
         let service = self.clone();
         let entry = entry.clone();
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _alive = alive;
             let stop = || {
                 service.schedules_halted()
                     || !service.bot_running()
@@ -741,6 +803,9 @@ impl Service {
             drop(held);
             service.finish_check(&entry.id, &run, checked);
         });
+        if let Err(error) = spawned {
+            eprintln!("deck-service: 予定の確かめを始められない（次の回にやり直す）: {error}");
+        }
     }
 
     fn run_check(&self, entry: &Entry, check: &ScheduleCheck, stop: &dyn Fn() -> bool) -> Checked {
@@ -790,7 +855,7 @@ impl Service {
             End::Failed(why) => {
                 let note = match checked.stderr.is_empty() {
                     true => why,
-                    false => format!("{why}\n{}", checked.stderr),
+                    false => format!("{why}\n{}", check::tail(&checked.stderr, STDERR_NOTE_CHARS)),
                 };
                 self.fail_schedule(id, run, note);
             }
@@ -855,7 +920,7 @@ impl Service {
                 },
                 Stage::Posting => {
                     let note = match self.post_to_track(entry, current) {
-                        Ok(()) => None,
+                        Ok(()) => entry.wake_bot.then(|| NO_WAKE.to_owned()),
                         Err(error) if self.schedule_gives_up(run, &error) => {
                             Some(format!("スレッドに書けなかった: {}", error.message))
                         }
@@ -1137,7 +1202,7 @@ fn first_post(entry: &Entry, output: Option<&str>) -> String {
         ));
     }
     if entry.wake_bot {
-        parts.push("この版の Deck では、bot に下調べを頼めません。".into());
+        parts.push(format!("{NO_WAKE}。"));
     }
     parts.join("\n\n")
 }

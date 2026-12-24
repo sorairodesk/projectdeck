@@ -162,6 +162,13 @@ async fn tick(h: &Harness) -> Schedule {
     settled(h).await
 }
 
+/// [`tick`] のあと、知らせの開け閉めまで済ませる（知らせは、回が終わったあとに別のスレッドで開くため）。
+async fn tick_told(h: &Harness) -> Schedule {
+    let schedule = tick(h).await;
+    h.service.tick_schedules().unwrap();
+    schedule
+}
+
 async fn settled(h: &Harness) -> Schedule {
     for _ in 0..600 {
         let schedule = only(h).await;
@@ -272,10 +279,12 @@ async fn silence_makes_nothing_but_is_recorded() {
 #[tokio::test]
 async fn repeated_failures_tell_the_user_once() {
     let h = guarded();
-    add(&h, Some("echo ある; echo 認証が切れた >&2; exit 4")).await;
+    // 長い標準エラーでは、理由の書いてある終わりを残す。
+    let command = "echo ある; yes 途中の行 | head -n 200 >&2; echo 認証が切れた >&2; exit 4";
+    add(&h, Some(command)).await;
     for (turn, told) in [(1, 0), (2, 1), (3, 1)] {
         h.advance(DAY);
-        let schedule = tick(&h).await;
+        let schedule = tick_told(&h).await;
         assert_eq!(outcomes(&schedule), vec![ScheduleOutcome::Failed; turn]);
         let note = schedule.runs[0].note.clone().unwrap();
         assert!(
@@ -298,8 +307,7 @@ async fn repeated_failures_tell_the_user_once() {
     fixed.check.as_mut().unwrap().command = "true".into();
     set(&h, &fixed).await;
     h.advance(DAY);
-    assert_eq!(outcomes(&tick(&h).await)[0], ScheduleOutcome::Nothing);
-    h.service.tick_schedules().unwrap();
+    assert_eq!(outcomes(&tick_told(&h).await)[0], ScheduleOutcome::Nothing);
     assert!(alerts(&h).is_empty());
 }
 
@@ -309,7 +317,7 @@ async fn an_alert_the_user_closed_stays_closed_until_it_fails_twice_again() {
     add(&h, Some("exit 1")).await;
     for _ in 0..2 {
         h.advance(DAY);
-        tick(&h).await;
+        tick_told(&h).await;
     }
     let alert = alerts(&h).remove(0);
     let closed = AnswerRequest {
@@ -320,7 +328,7 @@ async fn an_alert_the_user_closed_stays_closed_until_it_fails_twice_again() {
     h.service.answer_attention(&alert.id, closed).unwrap();
     for told in [0, 1] {
         h.advance(DAY);
-        tick(&h).await;
+        tick_told(&h).await;
         assert_eq!(alerts(&h).len(), told);
     }
     // 予定を消せば、知らせも閉じる。
@@ -494,12 +502,22 @@ async fn a_project_or_repo_taken_out_of_the_settings_stops_its_schedules() {
     h.works.lock().unwrap().projects[0].repos.clear();
     h.advance(DAY);
     assert!(tick(&h).await.waiting.unwrap().contains("外れた"));
-    // 企画がなくなっても、保存の企画には残っている。
+    // 企画を設定から外しても、残った予定を見て、止めて、消せる。
     let mut project = project();
     project.id = ProjectId("q".into());
     h.works.lock().unwrap().projects = vec![project];
-    h.service.tick_schedules().unwrap();
-    assert!(made(&h).is_empty());
+    assert!(tick(&h).await.waiting.unwrap().contains("設定にない"));
+    let stop = StopSchedulesRequest {
+        project: p(),
+        stopped: true,
+    };
+    let _: ScheduleList = read(send(&h, Who::Screen, STOP, &stop).await).await;
+    let target = ScheduleRef {
+        project: p(),
+        id: only(&h).await.id,
+    };
+    let left: ScheduleList = read(send(&h, Who::Screen, REMOVE, &target).await).await;
+    assert!(left.schedules.is_empty() && made(&h).is_empty());
 }
 
 // ---- だれが書けるか ----
@@ -575,6 +593,43 @@ async fn without_a_token_nothing_can_be_written_or_run() {
     .await;
     assert!(refused.message.contains("トークン"), "{}", refused.message);
     assert!(list(&h).await.read_only.unwrap().contains("トークン"));
+}
+
+#[tokio::test]
+async fn a_failed_save_at_the_end_starts_the_turn_over() {
+    let h = guarded();
+    let (go, tmp) = (
+        h.home.path().join("go"),
+        h.home.path().join("schedules.json.tmp"),
+    );
+    let command = format!(
+        "while [ ! -e {} ]; do sleep 0.05; done; echo ある",
+        go.display()
+    );
+    add(&h, Some(&command)).await;
+    h.advance(60);
+    h.service.tick_schedules().unwrap();
+    assert!(only(&h).await.running);
+    // コマンドが動いている間に、書けなくなる。
+    fs::create_dir(&tmp).unwrap();
+    fs::write(tmp.join("x"), "").unwrap();
+    fs::write(&go, "").unwrap();
+    for _ in 0..600 {
+        if list(&h).await.error.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(list(&h).await.error.is_some() && made(&h).is_empty());
+    fs::remove_dir_all(&tmp).unwrap();
+    for _ in 0..200 {
+        if !made(&h).is_empty() {
+            break;
+        }
+        h.service.tick_schedules().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(outcomes(&settled(&h).await), [ScheduleOutcome::Made]);
 }
 
 #[tokio::test]

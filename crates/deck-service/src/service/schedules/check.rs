@@ -5,7 +5,9 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::fs::Permissions;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -85,7 +87,11 @@ pub(super) fn run(
         stderr,
         secs: u32::try_from(started.elapsed().as_secs()).unwrap_or(u32::MAX),
     };
-    let dir = match tempfile::Builder::new().prefix("deck-schedule-").tempdir() {
+    let dir = match tempfile::Builder::new()
+        .prefix("deck-schedule-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+    {
         Ok(dir) => dir,
         Err(error) => {
             let why = format!("作業フォルダを作れない: {error}");
@@ -128,7 +134,11 @@ pub(super) fn run(
         Ok(status) => End::Failed(why_failed(status)),
         Err(error) => End::Failed(format!("終わり方を読めない: {error}")),
     });
-    done(end, head(&redacted(&out)), tail(&redacted(&err)))
+    done(
+        end,
+        head(&redacted(&out)),
+        tail(&redacted(&err), STDERR_CHARS),
+    )
 }
 
 fn why_failed(status: ExitStatus) -> String {
@@ -278,10 +288,10 @@ fn head(text: &str) -> String {
     }
 }
 
-/// 終わりの `STDERR_CHARS` 字。
-fn tail(text: &str) -> String {
+/// 終わりの `max` 字。
+pub(super) fn tail(text: &str, max: usize) -> String {
     let count = text.chars().count();
-    match text.char_indices().nth(count.saturating_sub(STDERR_CHARS)) {
+    match text.char_indices().nth(count.saturating_sub(max)) {
         Some((at, _)) if at > 0 => format!("（省略）…{}", &text[at..]),
         _ => text.to_owned(),
     }
@@ -423,13 +433,13 @@ mod tests {
         }
         let given = [("DECK_PROJECT", OsString::from("p"))];
         let checked = run(
-            "echo \"$DECK_PROJECT\"; ls -A | wc -l; pwd",
+            "echo \"$DECK_PROJECT\"; ls -A | wc -l; stat -c %a .; pwd",
             Duration::from_secs(20),
             &given,
             &|| false,
         );
         let lines: Vec<&str> = checked.stdout.lines().map(str::trim).collect();
-        assert_eq!(lines[..2], ["p", "0"]);
-        assert!(!Path::new(lines[2]).exists(), "終わったら消す");
+        assert_eq!(lines[..3], ["p", "0", "700"]);
+        assert!(!Path::new(lines[3]).exists(), "終わったら消す");
     }
 }
