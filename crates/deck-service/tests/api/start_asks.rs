@@ -452,7 +452,12 @@ async fn third_issue_waits() -> (Harness, Router, TrackId) {
     (h, app, track)
 }
 
-/// 答えを待つ間に、同じ Track の別の Issue が始まっても、待ちと問いは残り、許可すれば始まる。
+/// #1 の指示で始めた会話。
+fn first_work(h: &Harness) -> String {
+    starts(h, "#1 を実装する")[0].session_id.clone().unwrap().0
+}
+
+/// 答えを待つ間に、同じ Track の別の Issue が始まっても、待ちと問いは残り、許可すれば届く。
 #[tokio::test]
 async fn another_issue_of_the_track_does_not_end_the_wait() {
     let (h, app, track) = third_issue_waits().await;
@@ -476,7 +481,11 @@ async fn another_issue_of_the_track_does_not_end_the_wait() {
     let yes = answer(&h, &ask.id, pick(0), "yes").await;
     assert!(yes.status().is_success());
     look(&h, 2);
-    assert_eq!(starts(&h, "#3 を実装する").len(), 1);
+    // Track の会話がもう動いていれば、そこへ届く。
+    let begun = SessionId(first_work(&h));
+    let told = crate::limit_move::sent_to(&h, &begun, "#3 を実装する");
+    assert_eq!(told, 1);
+    assert!(shown(&h).await.waits.is_empty());
 }
 
 /// 利用者が画面で順番だけを保存し直しても、頼まれた Issue で始まる。

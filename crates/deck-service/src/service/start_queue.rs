@@ -1549,8 +1549,26 @@ mod tests {
         }];
         {
             let mut inner = lock(&service.inner);
-            let event = deck_api::DeckEvent::TrackUpdated(own);
-            service.record(&mut inner, at(0), event).unwrap();
+            let imported = deck_api::WorkSummary {
+                work: work.clone(),
+                title: "W".into(),
+                column: Column::Todo,
+                priority: None,
+                tags: vec![],
+                pr: None,
+                updated_at: None,
+                outside_author: None,
+                triage: None,
+            };
+            let manual = deck_api::DotApproval::for_new_project(ProjectId("p".into()));
+            let events = [
+                DeckEvent::WorkUpdated(imported),
+                DeckEvent::TrackUpdated(own),
+                DeckEvent::DotApprovalUpdated(manual),
+            ];
+            service
+                .record_all(&mut inner, at(0), events.into())
+                .unwrap();
         }
         lock(&service.start_queue).push(item);
         lock(&service.track_attempts).test_stop(&id, true);
