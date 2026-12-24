@@ -13,7 +13,8 @@
 //! 最初の回は、残したファイルと比べ、知らせ済みでない節目（再起動のあいだに現れたものも）を送る。
 //! ファイルがないか読めないとき、またはファイルを書いた時刻（`saved_at`）が [`NOTICES_STALE_SECS`] より
 //! 前のときは、前と同じく今ある節目を「知らせ済み」として覚えるだけで送らない（止まっていたあいだの
-//! 古い節目を、まとめて送らないため）。古いときは直しの繰り返しの記録も捨てる（指していた判断待ちは、
+//! 古い節目を、まとめて送らないため）。bot の一時停止の間も、Deck が動いていれば `saved_at` は新しくする
+//! （止めていた間の節目は、再開したあとに送るため。#1703）。古いときは直しの繰り返しの記録も捨てる（指していた判断待ちは、
 //! 記録から指されていないものとして `service/fix_loop.rs` が失効させる）。ファイルには、そのとき今の
 //! 状態にある節目だけを残すので、消えてから再起動のあいだにまた現れた節目は、もう一度送ることがある
 //! （CI の失敗は、同じ head なら直しの回数には数えない）。作業の PR の merge か close だけは、別の PR に
@@ -665,6 +666,8 @@ impl NoticeMemory {
                 if fresh {
                     memory.seeded = true;
                     memory.seen = saved.seen.into_iter().collect();
+                    // 最初の回の前に書き直しても、知らせ済みの節目を落とさない（[`Self::touch`]）。
+                    memory.current = memory.seen.clone();
                     memory.loops = saved.loops;
                 } else {
                     // 終わった PR は古くならない。今は別の PR に隠れていて、最初の回に覚えられないものも残す。
@@ -699,6 +702,15 @@ impl NoticeMemory {
     fn keep(&mut self, state: &StoredState, now: Timestamp) {
         self.remember_closed(state);
         self.save(now.unix_secs());
+    }
+
+    /// 節目を取り出さない間（bot の一時停止）も、記録が古く見えないように書き直す。止めている間に版を切り替えても、
+    /// 再開した最初の回で、止めていた間の節目を知らせるため（#1703）。今ある節目をまだ1回も覚えていなければ
+    /// 何もしない（知らせ済みのない記録を残すと、次の起動で全部を知らせる）。
+    fn touch(&mut self, now: Timestamp) {
+        if self.seeded {
+            self.save(now.unix_secs());
+        }
     }
 
     /// 記録をファイルに残す（変わっていなければ、[`NOTICES_REFRESH_SECS`] ごとにだけ書く）。一時の
@@ -921,6 +933,11 @@ fn gave_up_text(text: &str) -> String {
 }
 
 impl Service {
+    /// 停止中の回に、知らせの記録を新しく保つ（[`NoticeMemory::touch`]）。
+    pub(super) fn keep_notices_fresh(&self) {
+        lock(&self.pr_notices).touch(self.clock.now());
+    }
+
     /// 新しい PR の節目を、書いている作業セッションか企画の dot に知らせる。`runtime`・`inner`・
     /// `queue_lock` を持たずに呼ぶ。
     pub(crate) fn send_pr_notices(&self) {
