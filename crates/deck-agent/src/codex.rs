@@ -868,6 +868,11 @@ impl CodexSession {
             Call::TurnStart => {
                 let attempt = self.starting.take().unwrap_or_default();
                 if failed {
+                    // 始められなかったのに動いているターンがあれば、「止める」はそちらに付ける。
+                    if let Some(turn) = self.current_turn.clone() {
+                        self.name_stop(&turn.0);
+                        self.send_stops(out);
+                    }
                     self.stops.retain(|stop| stop.what != StopOf::Attempt);
                     // 開始できなかったターンは、失敗として閉じる（結果不明の再送はしない）。
                     if let Some(turn) = self.deck_turn.take() {
@@ -1222,7 +1227,14 @@ impl CodexSession {
                 .turn
                 .as_ref()
                 .is_some_and(|turn| self.is_stopped(turn));
-        let allow = binding.allow_in_scope && reflected && going;
+        // 応答を待つ間は、この発言のものと決まったターンだけ。決まらないうちに止めたなら、応答まで許可できない。
+        let of = binding.turn.as_ref().map(|turn| &turn.0);
+        let settled = self
+            .starting
+            .as_ref()
+            .is_none_or(|start| start.started.as_ref() == of)
+            && !self.stops.iter().any(|stop| stop.what == StopOf::Attempt);
+        let allow = binding.allow_in_scope && reflected && going && settled;
         let deny = binding.decline_representable || binding.cancel_representable;
         [
             (allow, ApprovalChoice::AllowOnce),

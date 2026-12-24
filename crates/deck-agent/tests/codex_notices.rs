@@ -902,6 +902,12 @@ fn a_stop_does_not_outlive_its_turn() {
             stop(&mut s);
         }
         assert!(interrupted(&s.started(Some("th1"), "tu1")).is_empty());
+        // どのターンか決まるまで、許可は選べない。
+        let (id, _) = s.ask(json!(2));
+        assert!(
+            !s.0.approval_choices(&id)
+                .contains(&ApprovalChoice::AllowOnce)
+        );
         assert_eq!(interrupted(&s.accept(call, "tu1")), ["tu1"], "{stop_first}");
         let (id, _) = s.ask(json!(1));
         assert!(
@@ -958,6 +964,24 @@ fn a_stop_does_not_outlive_its_turn() {
     assert!(!s.0.stop_open(again.unwrap()));
     s.completed("th1", "tu1");
     assert!(s.say("b").is_some());
+
+    // 応答がエラーでも、動いているターンがあれば、「止める」はそちらに付く。
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    stop(&mut s);
+    s.started(None, "tu0");
+    assert!(interrupted(&s.started(Some("th1"), "tu1")).is_empty());
+    let out = s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
+    assert_eq!(interrupted(&out), ["tu1"]);
+
+    // 頼んでいないターンも混ざって、応答の前に両方終わった。発言の終わりは1回だけ知らせる。
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    s.started(None, "tu1");
+    s.started(Some("th1"), "tu2");
+    s.completed("th1", "tu1");
+    let outs = [s.completed("th1", "tu2"), s.accept(call, "tu1")];
+    assert_eq!(outs.iter().map(|out| finished(out).len()).sum::<usize>(), 1);
 
     // 今のターンが別のものになっていても、応答待ちの発言も止める。
     let mut s = S::new();
@@ -1094,6 +1118,8 @@ fn a_stop_is_kept_in_any_order() {
         seen: bool,
         over: bool,
         stopped: bool,
+        /// 応答を待つ間に止めた。
+        held: bool,
         /// 止めた発言のものと取り違えてよい。
         mistaken: bool,
         interrupts: usize,
@@ -1117,6 +1143,9 @@ fn a_stop_is_kept_in_any_order() {
     }
     let (mut kept, mut finished) = (0, 0);
     for seed in 0..3000_u64 {
+        // 3回に1回は、頼んだターンだけで、失敗もしない。
+        let ordinary = seed % 3 == 0;
+        let mut serials = Vec::new();
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut roll = |n: usize| {
             state ^= state << 13;
@@ -1133,7 +1162,7 @@ fn a_stop_is_kept_in_any_order() {
             let what = roll(10);
             let live = |t: &Turn| !t.over;
             // 応答を待つ間に始まったターンは、応答が来るまで、その発言のものとみなす。
-            let waiting = |t: &Turn| t.call.is_some() && t.stopped;
+            let waiting = |t: &Turn| t.call.is_some() && t.held;
             let waiting = turns.iter().any(waiting);
             let extra = turns.iter().filter(|t| !t.mine).count();
             let out = match (what, turns.get_mut(pick)) {
@@ -1141,7 +1170,7 @@ fn a_stop_is_kept_in_any_order() {
                     log.push("say".into());
                     s.0.send("x", &[], TurnId("x".into()), ts(T0)).unwrap().1
                 }
-                (1, _) if extra < 2 => {
+                (1, _) if extra < 2 && !ordinary => {
                     let id = format!("u{}", turns.len());
                     turns.push(Turn {
                         id,
@@ -1153,6 +1182,7 @@ fn a_stop_is_kept_in_any_order() {
                     log.push("stop".into());
                     // 今のターンと、応答を待っている発言を止める。
                     for turn in &mut turns {
+                        turn.held |= turn.call.is_some();
                         turn.stopped |= live(turn) && (turn.call.is_some() || turn.id == current);
                     }
                     s.0.interrupt("r", ts(T0)).unwrap()
@@ -1182,22 +1212,36 @@ fn a_stop_is_kept_in_any_order() {
                     }
                     s.accept(call, &id)
                 }
-                (9, Some(turn)) if turn.call.is_some() && roll(3) == 0 => {
+                (9, Some(turn)) if turn.call.is_some() && !ordinary && roll(3) == 0 => {
                     log.push(format!("error {}", turn.id));
                     turn.failed = true;
+                    let held = turn.held;
                     let call = turn.call.take().unwrap();
+                    // 動いているターンがあれば、「止める」はそちらに移る。
+                    for turn in turns.iter_mut().filter(|t| t.id == current) {
+                        turn.mistaken |= held;
+                    }
                     s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }))
                 }
                 _ => continue,
             };
             watch(&mut turns, &out, &log);
+            serials.extend(out.stop_started);
+            let strange = turns.iter().any(|t| !t.mine || t.failed);
             if s.0.fatal() {
+                assert!(strange, "ふつうの順番は、契約違反にしない: {log:?}");
                 break;
             }
             for (at, turn) in turns.iter().enumerate() {
-                let known = turn.mine && turn.call.is_none() && !turn.failed && !turn.over;
-                if known && turn.stopped {
+                if turn.mine && turn.stopped && !turn.failed && !turn.over {
                     kept += 1;
+                    let watched = serials.iter().any(|serial| s.0.stop_open(*serial));
+                    // 応答の前に頼んでいないターンと取り違えていれば、応答が契約違反になって回収する。
+                    let mistaken = turn.call.is_some() && strange;
+                    assert!(watched || mistaken, "期限を計っている: {log:?}");
+                    if turn.call.is_none() && turn.seen && turn.id == current {
+                        assert_eq!(turn.interrupts, 1, "{}: {log:?}", turn.id);
+                    }
                     let rpc = json!(step * 100 + at);
                     let (card, _) = s.ask_in(&turn.id, rpc.clone());
                     let allow = s.0.approval_choices(&card);
