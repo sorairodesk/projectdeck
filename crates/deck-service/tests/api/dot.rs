@@ -4963,8 +4963,9 @@ async fn the_check_of_an_issue_fetched_later_than_its_pr_is_still_sent_once() {
     h.works.lock().unwrap().works[1] = second(PrState::Open);
     refetched(&h, work_with_pr(7, PrState::Open)).await;
 
-    // #1 だけが先に merge された値になる。#2 の値は古いまま。
+    // #1 だけが先に merge された値になる。#2 の値は古いまま。#1 に続きの PR が付いても、開き直したとは見ない。
     refetched(&h, work_with_pr(7, PrState::Merged)).await;
+    refetched(&h, work_with_pr(9, PrState::Open)).await;
     let told = |h: &Harness, issue: u32| {
         let line = format!("Issue {issue} の食い違い");
         converge_notices(h)
@@ -4975,8 +4976,8 @@ async fn the_check_of_an_issue_fetched_later_than_its_pr_is_still_sent_once() {
     assert_eq!((told(&h, 1), told(&h, 2)), (1, 0));
 
     h.works.lock().unwrap().works[1] = second(PrState::Merged);
-    refetched(&h, work_with_pr(7, PrState::Merged)).await;
-    refetched(&h, work_with_pr(7, PrState::Merged)).await;
+    refetched(&h, work_with_pr(9, PrState::Open)).await;
+    refetched(&h, work_with_pr(9, PrState::Open)).await;
     assert_eq!((told(&h, 1), told(&h, 2)), (1, 1));
     assert_eq!(next_notices(&h).len(), 1, "{:?}", next_notices(&h));
 }
