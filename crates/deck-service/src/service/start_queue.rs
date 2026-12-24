@@ -159,7 +159,8 @@ impl Waiting {
             at: moving.at,
             dot: moving.dot,
             adopted: merge_queue::adopted_column(track.column),
-            over_auto: track_order::pending_auto(track),
+            // 利用者が「前の Track を待つ」と決めた作業は、枠切れの続きも待たせる（`limit_resume.rs` と同じ）。
+            over_auto: false,
             known: known_sessions(state, track),
             folder_failed: None,
             moved_from: Some(moving.from),

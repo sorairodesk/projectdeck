@@ -623,3 +623,22 @@ async fn work_stopped_by_a_limit_moves_on_whatever_the_cap_is() {
     moves::look(&h);
     assert_eq!(moves::starts(&h).len(), 2);
 }
+
+/// 利用者が前の Track を待たせた作業は、枠切れで止まっても、待たずに次のアカウントで続けない。
+#[tokio::test]
+async fn held_work_stopped_by_a_limit_does_not_move_on_before_its_turn() {
+    use crate::limit_move as moves;
+    let (h, app) = moves::deck(r#"["team", "default"]"#).await;
+    let first = moves::started(&h, &app, 1, "opus").await;
+    let hold = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 2).await)],
+        auto_start: true,
+        prompt: Some("先のものを取り込んで続ける".into()),
+        idempotency_key: key("hold"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 1).await);
+    let _: Track = read(h.post(&path, &hold).await).await;
+    moves::stop_by_limit(&h, &first, "t1");
+    moves::look(&h);
+    assert_eq!(moves::starts(&h).len(), 1);
+}
