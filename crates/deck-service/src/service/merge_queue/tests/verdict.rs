@@ -87,6 +87,38 @@ fn the_reviewer_and_the_record_are_kept_through_an_inherited_pass() {
     }
 }
 
+/// 引き継いだ判断が指すのは、同じ PR の、その head を AI が読んで通した記録。同じ head の差し戻し、引き継いだ
+/// 記録、ほかの PR の記録は指さない。
+#[test]
+fn an_inherited_pass_points_at_the_record_that_was_read() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.label(1, &["hold"]);
+    h.reviewer.reject(1, "本文を直す");
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    h.reviewer.accept(1);
+    set_pr(&h, 1, |pr| pr.body = "直した本文".into());
+    h.wait(super::super::review::DRAFT_QUIET_SECS);
+    h.tick();
+    let read = h.review(1);
+    assert_eq!(basis(&h).evidence, findings_of(&read.id));
+    // ほかの PR が、同じ head をあとから読む。
+    h.open_pr(2);
+    set_pr(&h, 2, |pr| pr.head_sha = "h1".into());
+    h.tick();
+    assert_eq!(h.review(2).head_sha, "h1");
+    // 別の head で引き継ぎ、前の head に戻って引き継ぎ、また進む。
+    for head in ["h1b", "h1", "h1c"] {
+        h.push(1, head);
+        h.tick();
+        assert_eq!(h.review(1).head_sha, head);
+        let basis = basis(&h);
+        assert_eq!(basis.evidence, findings_of(&read.id), "{head}");
+    }
+    assert_eq!(h.reviewer.requests().len(), 3);
+}
+
 #[test]
 fn both_reviewers_are_named_and_the_one_who_decided_comes_first() {
     let h = second_reviewing();
@@ -194,4 +226,82 @@ fn a_secret_in_the_reason_is_masked() {
     assert!(!text.contains(&token) && text.contains("伏字"), "{text}");
     let lines = format!("{:?}", findings(&h));
     assert!(!lines.contains(&token) && lines.contains("伏字"), "{lines}");
+    // 2人目を読めなかったときの文も。
+    h.second.fail(Some(&format!("{}{token}", "あ".repeat(180))));
+    pr_touching(&h, 1, "crates/s/src/q/other.rs");
+    h.push(1, "h1b");
+    h.tick();
+    let text = h.review(1).review.unwrap();
+    assert!(
+        !text.contains("ghp_") && text.contains("読めなかった"),
+        "{text}"
+    );
+}
+
+/// 1人目の理由に秘密鍵の頭の行だけがあっても、直す点と2人目の指摘は残る。
+#[test]
+fn a_key_header_in_the_reason_does_not_cut_the_rest() {
+    let dashes = "-".repeat(5);
+    let header = format!("{dashes}BEGIN {}{dashes}", "PRIVATE KEY");
+    let h = second_reviewing();
+    pr_touching(&h, 1, "crates/s/src/q/run.rs");
+    h.reviewer
+        .pass_with(1, &format!("表に `{header}` がないが、問題ない。"));
+    h.second.pass_with(1, "ほかも見た");
+    h.tick();
+    let text = h.review(1).review.unwrap();
+    assert!(!text.contains(&header), "{text}");
+    assert!(
+        text.contains("問題ない。") && text.contains("ほかも見た"),
+        "{text}"
+    );
+
+    // 理由に頭の行、再現に終わりの行があっても、2人目の再現つきの差し戻しは効く。
+    let footer = format!("{dashes}END {}{dashes}", "PRIVATE KEY");
+    let reason =
+        format!("`{header}` のあとを消す。\n\n再現:\nredacted(\"{header} abc {footer}\") が落ちる");
+    h.second.reject_as(1, KIND_NEEDS_REPRO, &reason);
+    pr_touching(&h, 1, "crates/s/src/q/other.rs");
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    let text = h.review(1).review.unwrap();
+    assert!(
+        text.contains("のあとを消す。") && text.contains("が落ちる"),
+        "{text}"
+    );
+    assert!(!text.contains(&header) && !text.contains(&footer), "{text}");
+}
+
+/// 1人目の失敗、2人目を飛ばした理由、テストの案、当たった項目にも、秘密の形を残さない。
+#[test]
+fn a_secret_outside_the_reason_is_masked_too() {
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let h = second_reviewing();
+    pr_touching(&h, 1, "crates/s/src/q/run.rs");
+    h.reviewer.fail(Some(&token));
+    h.tick();
+    let message = h.review(1).message.unwrap();
+    assert!(
+        message.contains("伏字") && !message.contains(&token),
+        "{message}"
+    );
+    h.reviewer.fail(None);
+    h.reviewer.suggest_tests(1, &format!("{token} を試す"));
+    h.second.skip(Some(&token));
+    h.wait(600);
+    h.tick();
+    let text = h.review(1).review.unwrap();
+    assert_eq!(text.matches("伏字").count(), 2, "{text}");
+    assert!(!text.contains(&token), "{text}");
+    h.second.skip(None);
+    h.second.reject_as(1, &token, "直す");
+    pr_touching(&h, 1, "crates/s/src/q/other.rs");
+    h.push(1, "h1b");
+    h.tick();
+    let text = h.review(1).review.unwrap();
+    assert!(
+        text.contains("差し戻し相当（[伏字") && !text.contains(&token),
+        "{text}"
+    );
 }

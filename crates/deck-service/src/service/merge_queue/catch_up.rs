@@ -218,9 +218,9 @@ impl Service {
             Scan::Update(Some((number, head))) => {
                 memory.scanned.remove(&key);
                 memory.tried.insert((key.clone(), number, head.clone()));
-                memory
-                    .asked
-                    .insert((key.clone(), number), (head.clone(), now));
+                // PR を読むのに時間がかかることがあるので、送る直前の時刻を覚える。
+                let asked = (head.clone(), self.clock.now());
+                memory.asked.insert((key.clone(), number), asked);
                 drop(memory);
                 let target = queue.write_target(config, number, &head);
                 let result = self.bot_tracked_write(WriteOp::UpdateBranch, &target, || {
