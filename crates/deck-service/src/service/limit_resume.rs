@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::attention_stale::may_continue;
-use super::claude_account::limits::LimitPhase;
+use super::claude_account::limits::{LimitPhase, TRY_EVERY_SECS};
 use super::dot_workers::{Milestone, ended_prs, finished_since, tracks_of};
 use super::merge_queue::notices::PR_NOTICE;
 use super::revive::previous_process_running;
@@ -57,8 +57,6 @@ pub(crate) const LIMIT_RESUME_FILE: &str = "limit-resume.json";
 const RESUME_WITHIN_SECS: i64 = 24 * 3600;
 /// 自動では続けない会話を、一覧に残す秒数（止まってから7日）。
 const LISTED_SECS: i64 = 7 * 24 * 3600;
-/// 戻ったかが分からない間に、続きを頼む間隔（秒）。
-const TRY_EVERY_SECS: i64 = 5 * 60;
 /// 戻ったと分かってから、続きを頼む間隔（秒）。
 const SEND_EVERY_SECS: i64 = 10;
 /// 続きがこれだけ続けて枠切れで止まったら、やめる。

@@ -801,7 +801,20 @@ impl Service {
         .unwrap_or((fallback.model, ModelSource::RoleDefault));
         // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
         // 使えない間は予算の判断待ちも出さないよう、予算より先に見る。
-        let account = |model: &str| self.work_account(role, &targets, remote.as_ref(), model, by);
+        let account = |model: &str| {
+            let account = self.work_account(role, &targets, remote.as_ref(), model, by)?;
+            // 枠が切れている間は、Deck と bot の新しい作業を始めない（#484）。利用者が始めるものは止めない。
+            let login = match (role, by) {
+                (SessionRole::Work, StartedBy::Bot) => {
+                    self.held_login(&targets, account.as_ref(), remote.as_ref())?
+                }
+                _ => None,
+            };
+            if let Some(login) = &login {
+                self.refuse_on_limit(login, model)?;
+            }
+            Ok::<_, ApiError>((account, login))
+        };
         let picked = account(&model)?;
         // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
         // 止めるときは作業フォルダを用意しない。
@@ -811,7 +824,7 @@ impl Service {
             super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
         };
         // 予算でモデルを下げたら、そのモデルの枠（Sonnet だけ、など）で選び直す（#683）。
-        let account = if model == asked_model {
+        let (account, login) = if model == asked_model {
             picked
         } else {
             account(&model)?
@@ -832,7 +845,7 @@ impl Service {
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
         spec.claude_account = account;
-        spec.model = Some(model);
+        spec.model = Some(model.clone());
         spec.effort = own
             .effort
             .or(project.effort)
@@ -845,6 +858,9 @@ impl Service {
             spec.session_id = Some(id);
         }
         let response = self.launch(runtime, spec, targets, own, harness, Some(source))?;
+        if let Some(login) = login {
+            self.note_new_start(&login, &model);
+        }
         // 「今回だけ」は、始められてから使い切る。
         if let Some(once) = once {
             self.use_budget_once(once);

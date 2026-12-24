@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AccountSlot;
 
-use self::limits::{AccountLimits, LimitPhase, blocking, first_usable};
+use self::limits::{AccountLimits, LimitPhase, TRY_EVERY_SECS, blocking, first_usable};
 use super::bot_control::fenced;
 use super::{
     MAX_PAGE, Service, api_error, attention_timeout, check_target, conflict, invalid, lock,
@@ -44,7 +44,7 @@ pub(crate) const ACCOUNT_ASK_PREFIX: &str = "claude-account:";
 
 /// 企画のアカウントを使えないので開始を断ったときの、理由の頭。
 const REFUSAL_HEAD: &str = "企画の Claude アカウントを使えないので、作業セッションを始めない：";
-/// 順番（`order`）のアカウントがどれも使えず、枠が戻れば始められるときの、理由の頭。続けて、いちばん早く戻る
+/// アカウント（順番を使う企画では、そのどれも）の利用枠が切れていて、戻れば始められるときの、理由の頭。続けて、いちばん早く戻る
 /// 時刻と `）` を書く（[`limit_refusal_until`] が読む）。
 const LIMIT_HEAD: &str = "Claude の利用枠が戻るまで、作業セッションを始めない（戻るのは ";
 
@@ -713,6 +713,53 @@ impl Service {
             let order = set.order_for(project);
             first_usable(order, named, &limits, model, self.clock.now()).is_some()
         })
+    }
+
+    /// Deck か bot が、順番（`order`）を使わない企画の作業を `account` で始めるときに、枠が切れていないかを見る
+    /// アカウントの、記録での名前（#484）。順番を使う企画は、使えるものを選ぶときに見てある。見ない設定
+    /// （`start-policy.json` の `usage_hold`）なら `None`。
+    pub(super) fn held_login(
+        &self,
+        targets: &[BindingTarget],
+        account: Option<&ClaudeAccount>,
+        remote: Option<&RemoteHost>,
+    ) -> Result<Option<String>, ApiError> {
+        if let Some((set, project)) = self.account_project(SessionRole::Work, targets)?
+            && !set.order_for(&project).is_empty()
+        {
+            return Ok(None);
+        }
+        let state = lock(&self.inner).store.state()?;
+        if self.start_policy(&state).start_on_limit {
+            return Ok(None);
+        }
+        let host = remote.map_or_else(|| self.devices.service_host(), |remote| &remote.host);
+        Ok(Some(self.login_name(
+            account.map(|account| account.name.as_str()),
+            host,
+        )))
+    }
+
+    /// `login` の枠が `model` で切れている間は、新しい作業を断る（#484）。戻る時刻を過ぎても、戻ったと分かる
+    /// までは、止まった会話の続き（`limit_resume.rs`）と合わせて [`TRY_EVERY_SECS`] 秒に1件だけ通す。
+    pub(super) fn refuse_on_limit(&self, login: &str, model: &str) -> Result<(), ApiError> {
+        let now = self.clock.now();
+        let until = match self.account_limits().phase(login, Some(model), now) {
+            LimitPhase::Open { until, .. } => until,
+            LimitPhase::HalfOpen { let_at: Some(at) } if at.secs_until(now) < TRY_EVERY_SECS => {
+                Timestamp::from_unix_secs(at.unix_secs() + TRY_EVERY_SECS).unwrap_or(at)
+            }
+            LimitPhase::HalfOpen { .. } | LimitPhase::Closed => return Ok(()),
+        };
+        Err(conflict(format!(
+            "{LIMIT_HEAD}{until}）：この作業を始める Claude アカウントの利用枠が切れている"
+        )))
+    }
+
+    /// 戻る時刻を過ぎた `login` で、`model` の新しい作業を1件試したことを残す。
+    pub(super) fn note_new_start(&self, login: &str, model: &str) {
+        self.account_limits()
+            .let_through(login, Some(model), self.clock.now());
     }
 
     /// 枠切れの記録での、順番のアカウントの名前。

@@ -26,6 +26,8 @@ const LONGEST_RETRY_SECS: i64 = 4 * 3600;
 const MARGIN_SECS: i64 = 60;
 /// 試し始めてからこの秒数、枠切れが届かなければ、終わったものとして忘れる（延ばした間隔も初めに戻す）。
 const FORGET_SECS: i64 = 3600;
+/// 戻ったかが分からない間に、1件ずつ試す間隔（秒）。止まった会話の続きと、新しい作業を合わせて数える。
+pub(in crate::service) const TRY_EVERY_SECS: i64 = 5 * 60;
 
 /// アカウントの枠の様子。枠切れで止まった会話の続き（`limit_resume.rs`、#1223）が、いつ・どれだけ頼むかに使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
