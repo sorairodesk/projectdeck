@@ -237,6 +237,7 @@ fn session_owned() -> AgentSession {
             action: RestartAction::Resumed,
             reason: "ターンの途中で止まったので、同じ会話の続きを頼んだ".into(),
         }),
+        paused_for_update: None,
     }
 }
 
@@ -268,6 +269,7 @@ fn session_external() -> AgentSession {
         last_message_preview: None,
         started_at: None,
         restart_handling: None,
+        paused_for_update: None,
     }
 }
 
