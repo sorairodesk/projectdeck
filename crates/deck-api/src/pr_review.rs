@@ -59,6 +59,30 @@ impl PrReviewState {
     }
 }
 
+/// レビューの判断を出したもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSource {
+    /// レビュー担当（AI）が読んだ。
+    Ai,
+    /// 決まった検査。AI は呼んでいない。
+    Check,
+    /// 変更が前に通した head と同じなので、その判断を引き継いだ。
+    Inherited,
+}
+
+/// レビューの判断の出どころ（#302）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewBasis {
+    pub source: ReviewSource,
+    /// 読んだ担当（ハーネス・モデル・指示の版、足した AI の構成）。先頭が、判断を決めた担当。引き継いだときは、
+    /// 前に読んだ担当。決まった検査では空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewers: Vec<String>,
+    /// 根拠の場所：当たった検査の名前か、記録のファイルとレビューの ID。
+    pub evidence: String,
+}
+
 /// PR の1つの head のレビューと判断。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -78,6 +102,10 @@ pub struct PrReview {
     /// レビュー担当の判断の理由。通さなかったときは直す点。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
+    /// その判断の出どころ。判断の前と、この欄を足す前の版の記録では省く。Swift には書き出さない。
+    #[typeshare(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ReviewBasis>,
     /// キューに入れるかの判断の理由（どの決まりに当たったか、当たらなかったか）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judgment: Option<String>,
@@ -111,3 +139,18 @@ impl PrReview {
 
 /// [`crate::StateSnapshot::pr_reviews`] に入れる、merge・close 済みの PR の終わった件の数（企画ごと）。
 pub const PR_REVIEW_RECENT: usize = 10;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_basis_keeps_its_shape_and_leaves_out_empty_reviewers() {
+        let ai = r#"{"source":"ai","reviewers":["claude opus 指示 9f86d081"],"evidence":"e"}"#;
+        let check = r#"{"source":"check","evidence":"決まった検査：fork からの PR"}"#;
+        for json in [ai, check] {
+            let basis: ReviewBasis = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&basis).unwrap(), json);
+        }
+    }
+}

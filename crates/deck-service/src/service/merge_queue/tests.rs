@@ -1355,6 +1355,7 @@ fn a_review_left_unfinished_by_a_restart_is_read_again() {
             head_sha: "h1".into(),
             state: PrReviewState::Reviewing,
             review: None,
+            basis: None,
             judgment: None,
             entry: None,
             message: None,
@@ -2530,3 +2531,6 @@ mod paused_review;
 mod reread;
 /// テストの案の行と、Issue の作り直し（#773）。
 mod test_ideas;
+
+/// レビューの判断に残る理由と出どころ（#302）。
+mod verdict;

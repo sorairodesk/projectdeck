@@ -1723,10 +1723,19 @@ impl Service {
             let own = |key: &String| {
                 listed.is_none_or(|keys| keys.contains(key) && file.reported.contains(key))
             };
-            if plan
-                .held
-                .iter()
-                .any(|(p, k, key)| (k, p) == (kind, project) && own(key))
+            // 止めた PR は知らせないと気づけないので、並べていない PR が増えたら、残っていても出し直す。利用の
+            // 上限などで次々に増えるときに鳴り続けないよう、前の知らせから1時間はあける。
+            let more = *kind == StallKind::Review
+                && open.created_at.secs_until(now) >= REVIEW_STALL_SECS
+                && groups
+                    .get(&(project, *kind))
+                    .is_some_and(|list| list.iter().any(|s| !file.reported.contains(&s.key)));
+            // まだ解けたか分からないものが並んでいれば、残す。
+            if !more
+                && plan
+                    .held
+                    .iter()
+                    .any(|(p, k, key)| (k, p) == (kind, project) && own(key))
             {
                 continue;
             }
@@ -1747,11 +1756,6 @@ impl Service {
             let gone = !list
                 .iter()
                 .any(|s| own(&s.key) && file.reported.contains(&s.key));
-            // 止めた PR は知らせないと気づけないので、並べていない PR が増えたら、残っていても出し直す。利用の
-            // 上限などで次々に増えるときに鳴り続けないよう、前の知らせから1時間はあける。
-            let more = *kind == StallKind::Review
-                && open.created_at.secs_until(now) >= REVIEW_STALL_SECS
-                && list.iter().any(|s| !file.reported.contains(&s.key));
             if (gone || more) && *kind != StallKind::Subagent {
                 let solved = match gone {
                     true => "並べた止まりが解けた",
@@ -1760,6 +1764,13 @@ impl Service {
                 let reason = closed_reason(&open.ask, solved, &uncounted);
                 self.close_unneeded_stall(&open.id, &reason, now);
                 replaced.insert(&open.id);
+                // まだ見ていなくて出し直す知らせに並ばないものは、見えたら並べ直す。
+                let hidden = plan.held.iter().filter(|(p, k, key)| {
+                    more && (k, p) == (kind, project) && !list.iter().any(|s| &s.key == key)
+                });
+                for (_, _, key) in hidden {
+                    file.reported.remove(key);
+                }
             }
         }
         for ((project, kind), list) in groups {
@@ -2280,6 +2291,29 @@ mod tests {
             noticed(&mut world, "c", 0);
             let asks = round(service, &world, &state(&["a", "c"]), 4500);
             assert!(asks[0].contains("「c」"), "{asks:?}");
+        }
+    }
+
+    /// まだ見ていないリポジトリの PR が並んだ知らせでも、増えた PR を並べて出し直す。見えたら、また並べる。
+    #[test]
+    fn a_hidden_repository_does_not_hold_back_a_new_stuck_review() {
+        let h = super::super::board_sync::tests::harness();
+        let (service, state) = (&h.service, StoredState::default());
+        let mut world = World::new();
+        world.stuck.prs = vec![stuck("a", 1), stuck("b", 1)];
+        assert!(round(service, &world, &state, 0).is_empty());
+        let asks = round(service, &world, &state, 3600);
+        assert!(asks[0].contains("o/a#1") && asks[0].contains("o/b#1"));
+        world.stuck.prs = vec![stuck("a", 1), stuck("a", 2)];
+        world.stuck.unseen = HashSet::from(["o/b".to_owned()]);
+        assert_eq!(round(service, &world, &state, 3900), asks);
+        let asks = round(service, &world, &state, 7500);
+        assert!(asks[0].contains("o/a#1") && asks[0].contains("o/a#2"));
+        world.stuck.prs.push(stuck("b", 1));
+        world.stuck.unseen.clear();
+        let asks = round(service, &world, &state, 7500 + 3600);
+        for name in ["o/a#1", "o/a#2", "o/b#1"] {
+            assert!(asks[0].contains(name), "{asks:?}");
         }
     }
 
@@ -2850,6 +2884,7 @@ mod tests {
                 entry: None,
                 message: None,
                 text_print: None,
+                basis: None,
                 started_at: at(0),
                 updated_at: at(0),
             }],

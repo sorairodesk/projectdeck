@@ -802,7 +802,10 @@ fn other_ways_a_pr_stays_stopped_are_told_to_the_user() {
         h.tick();
         assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
         match by_user {
-            true => remove(&h),
+            true => {
+                remove(&h);
+                h.external.lock().unwrap().insert(1);
+            }
             false => {
                 set_pr(&h, 1, |pr| pr.base = "main".into());
                 h.tick();
@@ -812,12 +815,12 @@ fn other_ways_a_pr_stays_stopped_are_told_to_the_user() {
         let told = watch(&h, 70);
         assert_eq!(told.is_none(), by_user, "{told:?}");
     }
-    // 自動で入れない設定に変わったあとに、印だけが残った。
+    // 自動で入れない設定のリポジトリに、印だけが残っている。
     let h = harness_with(|c| c.agent_review = true);
     h.open_pr(1);
     h.label(1, &["merge:held"]);
     let told = watch(&h, 70).unwrap();
-    assert!(told.contains("設定に変わった"), "{told}");
+    assert!(told.contains("自動でキューに入れない設定"), "{told}");
 }
 
 /// 差し戻し・見送り・Draft と、Deck が止めていない PR は、独立レビューの止まりに入れない。
