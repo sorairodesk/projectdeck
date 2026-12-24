@@ -1292,6 +1292,8 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     }
 
     fn finish_closing(&mut self) {
+        // 最後のターンの終わりなどを先に取り込む。
+        self.sync();
         for id in self.stopping() {
             let Some(tracked) = self.sessions.get_mut(&id) else {
                 continue;

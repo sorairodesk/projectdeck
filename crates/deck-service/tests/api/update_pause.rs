@@ -1771,7 +1771,10 @@ async fn a_closed_chat_whose_process_remains_is_not_continued_by_the_next_versio
         h.service.poll_works().unwrap();
         let id = h.working("w").await;
         h.runtime.0.lock().unwrap().stuck = vec![id.clone()];
+        h.drain();
         if closed {
+            // 閉じている間に、切り替えの準備の一時停止で止まる。
+            h.runtime.0.lock().unwrap().stops_on_close = vec![stop(&id)];
             let path = format!("/v2/sessions/{id}/close");
             let closing = h.post(&path, &serde_json::json!({})).await;
             error(closing, ApiErrorKind::Conflict).await;

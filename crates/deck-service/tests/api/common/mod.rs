@@ -88,6 +88,8 @@ pub struct RuntimeState {
     pub no_interrupt: HashSet<SessionId>,
     /// 閉じても消えないプロセス。
     pub stuck: Vec<SessionId>,
+    /// 閉じている間に、一時停止で止まったと知らせるもの。
+    pub stops_on_close: Vec<PauseStop>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -267,6 +269,8 @@ impl AgentRuntime for TestRuntime {
 
     fn close(&mut self, id: &SessionId) -> Result<(), AgentError> {
         let mut state = self.0.lock().unwrap();
+        let stops = std::mem::take(&mut state.stops_on_close);
+        state.fake.pending_stops.extend(stops);
         if state.stuck.contains(id) {
             return Err(AgentError::NotReaped);
         }

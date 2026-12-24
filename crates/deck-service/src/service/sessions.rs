@@ -1078,15 +1078,23 @@ impl Service {
         self.drop_limit_stop(id);
         let closed = runtime.close(id);
         self.pump_locked(runtime.as_mut());
-        match closed {
+        let left = match closed {
             Err(AgentError::NotOwned(_))
-                if is_ended(session.state) || session.state == SessionState::Unknown => {}
-            closed => closed.map_err(agent_error)?,
-        }
+                if is_ended(session.state) || session.state == SessionState::Unknown =>
+            {
+                None
+            }
+            // 終わらせると決まっていて、消えるのを待つだけなので、続きの頼みは下で外す。
+            Err(AgentError::NotReaped) => Some(agent_error(AgentError::NotReaped)),
+            closed => {
+                closed.map_err(agent_error)?;
+                None
+            }
+        };
         // 再起動で出し直した再開の判断待ちと、続きの頼みは、もう要らない。閉じている間に止まったものも外す。
         self.forget_paused(id);
         self.user_moved(id)?;
-        self.session(id)
+        left.map_or_else(|| self.session(id), Err)
     }
 
     pub fn add_binding(&self, request: BindingRequest) -> Result<WorkBinding, ApiError> {
