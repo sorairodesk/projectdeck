@@ -315,7 +315,9 @@ async fn project_activity_groups_entries_under_tracks_and_items() {
     let mut work = work_summary(1, Column::Todo);
     work.updated_at = Some(at(T0));
     h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
-    work.column = Column::Preview;
+    let mut track = card_of(&h.state().await, 1).track;
+    track.column = Column::Preview;
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
     work.pr = Some(pr(PrState::Open));
     h.emit(vec![DeckEvent::WorkUpdated(work)]);
     // 企画に紐づけていないセッションの判断待ちは入れない。
@@ -424,8 +426,9 @@ async fn project_history_mixes_timeline_and_posts_and_pages_to_the_oldest() {
     // 初めて取得した作業は基準になるだけで、履歴に出ない。
     h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
     h.advance(10);
-    work.column = Column::InProgress;
-    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    let mut track = card_of(&h.state().await, 1).track;
+    track.column = Column::InProgress;
+    h.emit(vec![DeckEvent::TrackUpdated(track.clone())]);
     h.advance(10);
     let text = CreateTextThreadRequest {
         idempotency_key: key("t1"),
@@ -436,7 +439,8 @@ async fn project_history_mixes_timeline_and_posts_and_pages_to_the_oldest() {
     };
     let text: NewThread = read(h.post("/v2/projects/p/threads", &text).await).await;
     h.advance(10);
-    work.column = Column::Preview;
+    track.column = Column::Preview;
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
     work.pr = Some(pr(PrState::Open));
     h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
     h.advance(10);

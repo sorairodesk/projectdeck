@@ -62,11 +62,12 @@ Idea の列の「まとめて判定」を押すと、AI が Idea をまとめて
 - **看板にない Issue：** 看板に足します。Track の列で足し、「見送り」ラベルの Issue は足しません（`board_sync/triage.rs`）。
 - **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、最後の失敗から 1 日たったら積み直します。もう書くことがなければ（GitHub が同じ列か Done、Track をアーカイブした、看板に足す必要がなくなった）消します。
 - **採用のラベル：** Deck で Track を Todo・作業中・Preview に動かすと、つないだ Issue に「採用」ラベル（看板の `adopted_label`）を付けます。Todo から先の Track に Issue をつないだときも付けます。Todo から先の Track を Idea へ戻すと外します。もとから Idea の Track、Status の書き直し、看板への追加、Done への移動ではラベルに触りません。GitHub で人が付けたラベル（復旧の手がかり）を消さないためです。PR には付けません。ラベルは列と同じ待ちで、列のあとに送ります。ラベルを書けなくても列は写し、ラベルだけを再試行します（取得元の状態に「採用のラベルを書けない」と出ます）。待ちを積み直すときもラベルの指示は引き継ぎ、諦めた待ちは GitHub が同じ列でも 1 日おいて積み直します。前の版の Deck へ戻して積み直した待ちは、ラベルの指示を持ちません。
-- **書き込みを止めているとき**（`github_projects_write` が `false`）：何も書かず、書き直しも積みません。Status を読むだけです。
+- **書き込みを止めているとき**（`github_projects_write` が `false`）：看板には何も書かず、書き直しも積みません。Status を読むだけです。「採用」ラベルも、下の設定を書かなければ止まります。
+- **看板を止めて「採用」ラベルだけを書くとき**（`github_projects_write` が `false`、`github_adopted_label_write` が `true`、#775）：Track の列を動かすと、ラベルだけを付け外しします。看板の項目を読めなくても、看板になくても書きます。列の待ちは残り（取得元の状態の `held_writes` に件数が出ます）、`github_projects_write` を `true` に戻すとまとめて送ります。ラベルを書けないときの再試行と諦め方は上と同じで、諦めた待ちも1日おいて送り直します。
 
 ### 画面と bot に出す列（`service/work_column.rs`、#775）
 
-Issue ごとの列（検索、Issue の詳細、bot のカード、`deck_state` の `works[].column`、進捗）も、看板の Status ではなく Track の列で出します。閉じた Issue は Track の列によらず Done、Track のない Issue としまった Track の Issue は Idea です。保存している作業の値は看板の Status の写しのままで、外へ出すときだけ置き換えます。そのため、書き込みを止めて Status が古いまま残っても、画面と bot は今の列を出します。開いた Issue でも Track が Done なら Done で出すので、`include_done` を付けない `deck_state` には Track と一緒に出ません。
+Issue ごとの列（検索、Issue の詳細、bot のカード、`deck_state` の `works[].column`、進捗）も、看板の Status ではなく Track の列で出します。閉じた Issue は Track の列によらず Done、Track のない Issue としまった Track の Issue は Idea です。保存している作業の値は看板の Status の写しのままで、外へ出すときだけ置き換えます。そのため、書き込みを止めて Status が古いまま残っても、画面と bot は今の列を出します。全体の流れの「〜が Todo に移った」の行も Track の列の変化から出し、1回の移動で1行です。看板の Status だけが変わったときは出ません。Track のない Issue は、閉じたときと開き直したときに出します。開いた Issue でも Track が Done なら Done で出すので、`include_done` を付けない `deck_state` には Track と一緒に出ません。
 
 ## 復旧（GitHub から手で取り込む）
 

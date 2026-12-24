@@ -415,6 +415,17 @@ impl BoardSyncStore for MemoryStore {
         entry.last_error = Some(error.to_owned());
         Ok(true)
     }
+
+    fn settle_outbox_label(&mut self, entry: &OutboxEntry) -> Result<bool, StoreError> {
+        let Some(entry) = self.outbox.iter_mut().find(|e| e.seq == entry.seq) else {
+            return Ok(false);
+        };
+        entry.label = None;
+        entry.attempts = 0;
+        entry.last_error = None;
+        entry.next_at = entry.next_at.min(entry.enqueued_at);
+        Ok(true)
+    }
 }
 
 impl MemoryStore {
