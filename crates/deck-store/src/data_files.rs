@@ -47,6 +47,8 @@ pub const DATA_FILES: &[&str] = &[
     "run-outcomes.jsonl",
     // 作業の終わりの報告と、bot への知らせの文字数（#1224）。ほかから作り直せない。
     "worker-reports.jsonl",
+    // 作業の失敗が続いた Track の、回数とわけと止めた印（#1052）。ほかから作り直せない。
+    "track-attempts.json",
     // Idea・Track に付けた計測の契約（#205）。ほかから作り直せない。
     "measurement-contracts.json",
     // 候補ごとの計測の結果と判定（#205）。計ったときの契約の写しつきで、ほかから作り直せない。
@@ -142,6 +144,8 @@ pub const NOT_COPIED: &[&str] = &[
     // その起動ごとの MCP の設定（合言葉が入る）と、ブラウザの使い捨てのフォルダ。起動のときに片付ける。
     "mcp-launch",
     "screen-browsers",
+    // bot が残した画面の写真。見るための控えで、撮り直せる。秘密が写っていることがあるので、写しに広げない。
+    "screen-photos",
     // 端末のスイッチ（#170）。写しから作った Deck（試しの Deck など）で、知らないうちに端末が使える
     // ようにならないよう、写さない。戻したあとは画面で入れ直す。
     "terminal.json",

@@ -202,7 +202,7 @@ fn ideas_of_another_head_are_not_asked() {
     resume(&h);
     ticks(&h, 3);
     assert!(test_ideas_attention(&h, 1).is_none());
-    assert_eq!(h.writes(), ["label #1 queue"]);
+    assert_eq!(h.writes(), ["label #1 merge:held", "label #1 queue"]);
 }
 
 /// レビューの記録を保存する前に落ちても、案は使われないだけで、読み直した結果から1回だけ聞く。
@@ -222,7 +222,7 @@ fn a_crash_between_the_ideas_and_the_review_asks_once() {
     ticks(&h, 3);
     assert_eq!(idea(&h).state, IdeaState::Asked);
     assert_eq!(h.reviewer.requests().len(), 2);
-    assert_eq!(h.writes(), ["label #1 queue"]);
+    assert_eq!(h.writes(), ["label #1 merge:held", "label #1 queue"]);
 }
 
 /// 案の行のない判断待ち（前の版が開いたもの）は起動時に拾う。終わった行は30日残り、消えたあとに起こし直しても、

@@ -209,6 +209,10 @@ impl Service {
     /// なる。`Unknown` なら、起動のあとに同じ会話を `--resume` で起こし直せる。`shutdown` から、`runtime`
     /// のロックを持ったまま、閉じて出来事を記録したあとに呼ぶ。
     pub(super) fn keep_resumable(&self, held: &[SessionId]) {
+        // 終わったと記録しないので、見回りでは消えない。起こし直すときは、新しい合言葉を渡す。
+        for id in held {
+            self.forget_screens(id);
+        }
         let now = self.clock.now();
         let mut inner = super::lock(&self.inner);
         let Ok(state) = inner.store.state() else {

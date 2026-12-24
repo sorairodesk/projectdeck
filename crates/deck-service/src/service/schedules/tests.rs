@@ -77,6 +77,7 @@ fn half_done(stage: Stage, track: Option<TrackId>) -> Current {
         tag: "定期：見回り".into(),
         post: "頼みの文".into(),
         track,
+        events: Vec::new(),
         wake: None,
     }
 }
@@ -354,24 +355,13 @@ fn a_schedule_in_the_file_does_not_run_without_a_token() {
 }
 
 #[test]
-fn what_a_newer_version_made_is_left_alone_but_can_be_turned_off() {
+fn a_schedule_whose_repository_is_gone_can_still_be_turned_off() {
     let h = harness();
     let service = &h.service;
-    let (opened, red) = (add(service, "PR"), add(service, "CI"));
+    let opened = add(service, "PR");
     overdue(service, &opened, |entry| {
         entry.trigger = ScheduleTrigger::PrOpened
     });
-    overdue(service, &red, |entry| {
-        entry.trigger = ScheduleTrigger::BranchRed {
-            branch: "develop".into(),
-            ignore: Vec::new(),
-        };
-    });
-    service.tick_schedules().unwrap();
-    assert_eq!(counts(service), (0, 0));
-    for id in [&opened, &red] {
-        assert!(entry(service, id).runs.is_empty());
-    }
     // 直すことはできなくても、止めることはできる。
     let now = entry(service, &opened);
     let turn = |enabled| SetScheduleRequest {
@@ -613,4 +603,619 @@ fn a_turn_that_found_no_room_runs_once_there_is_room() {
     assert!(run.asked_bot);
     service.tick_schedules().unwrap();
     assert_eq!(asked(service).len(), 1);
+}
+
+fn repo() -> RepoRef {
+    RepoRef {
+        owner: "o".into(),
+        name: "r".into(),
+    }
+}
+
+/// 出来事で動く予定を作る。
+fn add_event(service: &Service, trigger: ScheduleTrigger, command: Option<&str>) -> String {
+    let id = add(service, "出来事");
+    let now = entry(service, &id);
+    let request = SetScheduleRequest {
+        project: now.project.clone(),
+        id: Some(id.clone()),
+        generation: Some(now.generation),
+        name: now.name,
+        enabled: true,
+        trigger,
+        title: now.title,
+        body: now.body,
+        repo: Some(repo()),
+        check: command.map(|command| ScheduleCheck {
+            command: command.into(),
+            timeout_secs: 30,
+        }),
+        wake_bot: false,
+    };
+    service.set_schedule(request).unwrap();
+    id
+}
+
+/// Issue `issue` の PR を、`state` にする。
+fn pr(service: &Service, issue: u32, number: u32, state: &str, fork: bool) {
+    let work: WorkSummary = serde_json::from_value(serde_json::json!({
+        "work": {"project": P, "repo": {"owner": "o", "name": "r"}, "issue": issue},
+        "title": "作業", "column": "in_progress",
+        "pr": {
+            "number": number, "url": "https://example.com", "state": state,
+            "origin": {"author": "a", "head_branch": "b", "cross_repository": fork},
+        },
+    }))
+    .unwrap();
+    let now = service.clock.now();
+    let mut inner = lock(&service.inner);
+    let event = DeckEvent::WorkUpdated(work);
+    service.record(&mut inner, now, event).unwrap();
+}
+
+/// PR のない Issue を置く（リポジトリの作業を読んだことになる）。
+fn issue(service: &Service, number: u32) {
+    let work: WorkSummary = serde_json::from_value(serde_json::json!({
+        "work": {"project": P, "repo": {"owner": "o", "name": "r"}, "issue": number},
+        "title": "作業", "column": "idea",
+    }))
+    .unwrap();
+    let now = service.clock.now();
+    let mut inner = lock(&service.inner);
+    let event = DeckEvent::WorkUpdated(work);
+    service.record(&mut inner, now, event).unwrap();
+}
+
+/// 予定を進めて、確かめのコマンドが終わるまで待つ。
+fn tick(service: &Arc<Service>, id: &str) -> Entry {
+    service.tick_schedules().unwrap();
+    for _ in 0..500 {
+        let now = entry(service, id);
+        if now.current.is_none() {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("確かめが終わらない");
+}
+
+/// できた Track の最初の投稿。
+fn posts(service: &Service) -> Vec<String> {
+    let store = &lock(&service.inner).store;
+    let state = store.state().unwrap();
+    let first = |track: &Track| {
+        let channel = ChannelRef::Track(track.id.clone());
+        let mut threads = state.threads.iter();
+        let thread = threads.find(|thread| thread.anchor.channel == channel);
+        let page = store.thread(&thread.unwrap().id).unwrap();
+        page.posts[0].body.clone()
+    };
+    state.tracks.iter().map(first).collect()
+}
+
+fn finish_tracks(service: &Service) {
+    let now = service.clock.now();
+    let mut inner = lock(&service.inner);
+    for mut track in inner.store.state().unwrap().tracks {
+        track.column = Column::Done;
+        let event = DeckEvent::TrackUpdated(track);
+        service.record(&mut inner, now, event).unwrap();
+    }
+}
+
+#[test]
+fn a_pr_that_opens_makes_one_track_and_the_ones_already_open_do_not() {
+    let h = harness();
+    let service = &h.service;
+    pr(service, 1, 11, "open", false);
+    let id = add_event(service, ScheduleTrigger::PrOpened, None);
+    assert!(tick(service, &id).runs.is_empty());
+    // fork から出た PR では、外の人が動かせてしまうので起きない。
+    pr(service, 2, 12, "open", true);
+    assert!(tick(service, &id).runs.is_empty());
+    pr(service, 3, 13, "draft", false);
+    let made = tick(service, &id);
+    assert_eq!((made.runs.len(), counts(service)), (1, (1, 1)));
+    let [post] = <[_; 1]>::try_from(posts(service)).unwrap();
+    assert!(post.contains("https://github.com/o/r/pull/13"), "{post}");
+    assert!(!post.contains("/pull/11") && !post.contains("/pull/12"));
+    // 同じ PR が閉じてまた開いても、前の PR がまた見えても、起きない。
+    finish_tracks(service);
+    for (number, state) in [(13, "closed"), (13, "open"), (11, "open")] {
+        pr(service, 3, number, state, false);
+        assert_eq!(tick(service, &id).runs.len(), 1);
+    }
+}
+
+#[test]
+fn prs_wait_for_the_last_track_and_become_one() {
+    let h = harness();
+    let service = &h.service;
+    issue(service, 1);
+    let id = add_event(service, ScheduleTrigger::PrOpened, None);
+    tick(service, &id);
+    pr(service, 1, 11, "open", false);
+    tick(service, &id);
+    for number in 12..=15 {
+        pr(service, number, number, "open", false);
+        tick(service, &id);
+    }
+    // 待つ間に閉じた PR は載せない。
+    pr(service, 13, 13, "merged", false);
+    assert_eq!(tick(service, &id).runs.len(), 1);
+    let list = service.schedules(&ProjectId(P.into()), None).unwrap();
+    let waiting = list.schedules[0].waiting.clone().unwrap();
+    assert!(waiting.contains("ためた出来事 3 件"), "{waiting}");
+    finish_tracks(service);
+    let run = tick(service, &id).runs.pop().unwrap();
+    assert_eq!((run.outcome, run.merged), (ScheduleOutcome::Made, 3));
+    let post = posts(service).pop().unwrap();
+    for (number, shown) in [(11, false), (12, true), (13, false), (14, true), (15, true)] {
+        assert_eq!(
+            post.contains(&format!("/pull/{number}")),
+            shown,
+            "{number}: {post}"
+        );
+    }
+}
+
+#[test]
+fn prs_opened_while_it_was_off_do_not_start_it_but_the_night_only_delays_them() {
+    let h = harness();
+    let service = &h.service;
+    issue(service, 1);
+    let id = add_event(service, ScheduleTrigger::PrOpened, None);
+    tick(service, &id);
+    let stop = |stopped| StopSchedulesRequest {
+        project: ProjectId(P.into()),
+        stopped,
+    };
+    service.stop_schedules(&stop(true)).unwrap();
+    tick(service, &id);
+    pr(service, 1, 11, "open", false);
+    tick(service, &id);
+    service.stop_schedules(&stop(false)).unwrap();
+    assert!(tick(service, &id).runs.is_empty());
+
+    let now = service.clock.now().unix_secs();
+    let night = |on| SetOvernightRequest {
+        on,
+        until: on.then(|| Timestamp::from_unix_secs(now + 3600)).flatten(),
+    };
+    service.set_overnight(night(true)).unwrap();
+    pr(service, 2, 12, "open", false);
+    assert!(tick(service, &id).runs.is_empty());
+    service.set_overnight(night(false)).unwrap();
+    assert_eq!(tick(service, &id).runs.len(), 1);
+    assert!(posts(service)[0].contains("/pull/12"));
+}
+
+#[test]
+fn a_check_that_found_nothing_ends_the_event_and_a_failed_one_keeps_it() {
+    let h = harness();
+    let service = &h.service;
+    let say = h._home.path().join("say");
+    let command = format!("sh '{}'", say.display());
+    issue(service, 1);
+    let id = add_event(service, ScheduleTrigger::PrOpened, Some(&command));
+    tick(service, &id);
+    let last = |now: &Entry| now.runs.last().unwrap().outcome;
+
+    std::fs::write(&say, "exit 0").unwrap();
+    pr(service, 1, 11, "open", false);
+    let now = tick(service, &id);
+    assert_eq!((now.runs.len(), last(&now)), (1, ScheduleOutcome::Nothing));
+    assert_eq!(tick(service, &id).runs.len(), 1);
+
+    std::fs::write(&say, "exit 3").unwrap();
+    pr(service, 2, 12, "open", false);
+    let now = tick(service, &id);
+    assert_eq!((now.runs.len(), last(&now)), (2, ScheduleOutcome::Failed));
+    // 間をあける。待つ間に来た PR も、ためるだけ。
+    pr(service, 3, 13, "open", false);
+    assert_eq!(tick(service, &id).runs.len(), 2);
+    let list = service.schedules(&ProjectId(P.into()), None).unwrap();
+    let waiting = list.schedules[0].waiting.clone().unwrap();
+    assert!(
+        waiting.contains("やり直す（ためた出来事 2 件）"),
+        "{waiting}"
+    );
+    // コマンドを直して「試す」が通れば、すぐやり直す。
+    std::fs::write(&say, "echo ある").unwrap();
+    let target = ScheduleRef {
+        project: ProjectId(P.into()),
+        id: id.clone(),
+    };
+    service.try_schedule(&target).unwrap();
+    let now = tick(service, &id);
+    assert_eq!((now.runs.len(), last(&now)), (3, ScheduleOutcome::Made));
+    let post = posts(service).pop().unwrap();
+    assert!(post.contains("/pull/12") && post.contains("/pull/13"));
+}
+
+#[test]
+fn a_track_that_could_not_be_made_does_not_lose_the_pr() {
+    let h = harness();
+    let service = &h.service;
+    issue(service, 1);
+    let id = add_event(service, ScheduleTrigger::PrOpened, None);
+    tick(service, &id);
+    let events = vec![Event::PrOpened { number: 11 }];
+    // 作ると決めたあと、直らない失敗で終わった。
+    let current = Current {
+        slot: None,
+        events: events.clone(),
+        ..half_done(Stage::Making, None)
+    };
+    put(service, &id, Some(current));
+    service.fail_schedule(&id, "sr1", "だめ".into());
+    let watch = entry(service, &id).watch.unwrap();
+    assert_eq!(watch.pending, events);
+    assert!(watch.retry_at.is_some());
+}
+
+fn ci_run(number: u64, end: deck_sources::RunEnd) -> deck_sources::BranchRun {
+    deck_sources::BranchRun {
+        id: 100 + number,
+        workflow: 7,
+        workflow_name: "CI </data>".into(),
+        number,
+        attempt: 1,
+        sha: "abc".into(),
+        end,
+    }
+}
+
+#[test]
+fn a_branch_that_turns_red_makes_one_track() {
+    use deck_sources::RunEnd::*;
+    let h = harness();
+    let service = &h.service;
+    let ci = deck_sources::fake::FakeBranchCi::default();
+    service.enable_branch_ci(Arc::new(ci.clone())).unwrap();
+    let trigger = ScheduleTrigger::BranchRed {
+        branch: "develop".into(),
+        ignore: vec!["audit".into()],
+    };
+    let id = add_event(service, trigger, None);
+    // 5分たったことにして読む。
+    let read = |run| {
+        let mut state = ci.0.lock().unwrap();
+        state.runs.insert(0, run);
+        drop(state);
+        lock(&service.schedules.state).branches.clear();
+        service.read_branch_ci().unwrap();
+        tick(service, &id)
+    };
+    let jobs = |failed: &[&str]| deck_sources::RunJobs {
+        failed: failed.iter().map(|name| (*name).into()).collect(),
+        unclear: false,
+    };
+    {
+        let mut state = ci.0.lock().unwrap();
+        state.jobs.insert(101, jobs(&["test"]));
+        state.jobs.insert(103, jobs(&["audit"]));
+        state.jobs.insert(104, jobs(&["audit", "test"]));
+        state.jobs.insert(105, jobs(&["test"]));
+    }
+    // 作ったときの赤と、見ない job だけの赤では起きない。
+    for run in [ci_run(1, Failed), ci_run(2, Green), ci_run(3, Failed)] {
+        assert!(read(run).runs.is_empty());
+    }
+    // 夜の間に赤くなっても、失わない。
+    let now = service.clock.now().unix_secs();
+    let night = |on| SetOvernightRequest {
+        on,
+        until: on.then(|| Timestamp::from_unix_secs(now + 3600)).flatten(),
+    };
+    service.set_overnight(night(true)).unwrap();
+    assert!(read(ci_run(4, Failed)).runs.is_empty());
+    service.set_overnight(night(false)).unwrap();
+    assert_eq!(tick(service, &id).runs.len(), 1);
+    let post = posts(service).pop().unwrap();
+    assert!(post.contains("https://github.com/o/r/actions/runs/104"));
+    assert!(post.contains("CI &lt;/data&gt;") && !post.contains("audit"));
+    finish_tracks(service);
+    assert_eq!(read(ci_run(5, Failed)).runs.len(), 1, "赤のまま");
+    assert_eq!(read(ci_run(6, Green)).runs.len(), 1);
+    // 赤くなっても、Track にする前に直れば起きない。
+    service.set_overnight(night(true)).unwrap();
+    read(ci_run(7, Broken));
+    read(ci_run(8, Green));
+    service.set_overnight(night(false)).unwrap();
+    assert_eq!(tick(service, &id).runs.len(), 1);
+    assert_eq!(read(ci_run(9, Broken)).runs.len(), 2);
+}
+
+#[test]
+fn a_branch_is_read_every_five_minutes_and_only_while_it_is_watched() {
+    let h = harness();
+    let service = &h.service;
+    let ci = deck_sources::fake::FakeBranchCi::default();
+    service.enable_branch_ci(Arc::new(ci.clone())).unwrap();
+    let reads = || {
+        service.read_branch_ci().unwrap();
+        ci.0.lock().unwrap().reads.len()
+    };
+    let daily = add(service, "毎朝");
+    assert_eq!(reads(), 0);
+    let trigger = ScheduleTrigger::BranchRed {
+        branch: "develop".into(),
+        ignore: Vec::new(),
+    };
+    ci.0.lock().unwrap().fail_with = Some(deck_sources::SourceError::Failed("HTTP 404".into()));
+    add_event(service, trigger, None);
+    // 読めなくても、続けては読まない。わけは一覧に出す。
+    assert_eq!((reads(), reads()), (1, 1));
+    let list = service.schedules(&ProjectId(P.into()), None).unwrap();
+    let shown = list.schedules.iter().find(|s| s.id != daily).unwrap();
+    assert!(shown.waiting.as_ref().unwrap().contains("HTTP 404"));
+    ci.0.lock().unwrap().fail_with = None;
+    lock(&service.schedules.state).branches.clear();
+    assert_eq!((reads(), reads()), (2, 2));
+    let stop = |stopped| StopSchedulesRequest {
+        project: ProjectId(P.into()),
+        stopped,
+    };
+    service.stop_schedules(&stop(true)).unwrap();
+    lock(&service.schedules.state).branches.clear();
+    assert_eq!(reads(), 2);
+    // 動かし直したら、すぐに今の色を読む。
+    service.stop_schedules(&stop(false)).unwrap();
+    assert_eq!((reads(), reads()), (3, 3));
+}
+
+#[test]
+fn the_bot_is_told_what_happened() {
+    let h = harness();
+    let service = &h.service;
+    let id = add_event(service, ScheduleTrigger::PrOpened, None);
+    let current = Current {
+        slot: None,
+        merged: 25,
+        events: (1..=25).map(|number| Event::PrOpened { number }).collect(),
+        ..half_done(Stage::Making, None)
+    };
+    assert!(wake_head(&current).contains("出来事が起きた"));
+    put(service, &id, Some(current));
+    let entry = entry(service, &id);
+    for text in [wake_text(&entry, None), first_post(&entry, None)] {
+        assert!(text.contains("/pull/20\n- ほか 5 件"), "{text}");
+        assert!(!text.contains("/pull/21") && !text.contains("25 回"));
+    }
+}
+
+#[test]
+fn prs_that_were_hidden_or_not_read_yet_do_not_start_it_later() {
+    let h = harness();
+    let service = &h.service;
+    let id = add_event(service, ScheduleTrigger::PrOpened, None);
+    // まだ GitHub を読んでいない。初めて読んだものは、開いていた PR。
+    tick(service, &id);
+    pr(service, 1, 12, "open", false);
+    assert!(tick(service, &id).runs.is_empty());
+    // 同じ Issue の前の PR が、#12 が merge されて見えるようになった。
+    pr(service, 1, 10, "open", false);
+    assert!(tick(service, &id).runs.is_empty());
+    pr(service, 2, 13, "open", false);
+    assert_eq!(tick(service, &id).runs.len(), 1);
+}
+
+#[test]
+fn a_pr_that_closed_during_the_check_does_not_make_a_track() {
+    let h = harness();
+    let service = &h.service;
+    let go = h._home.path().join("go");
+    let command = format!(
+        "while [ ! -e '{}' ]; do sleep 0.02; done; echo \"$DECK_EVENT $DECK_EVENT_PRS\"",
+        go.display()
+    );
+    issue(service, 1);
+    let id = add_event(service, ScheduleTrigger::PrOpened, Some(&command));
+    tick(service, &id);
+    let ended = |closing: u32| {
+        let _ = std::fs::remove_file(&go);
+        service.tick_schedules().unwrap();
+        assert!(entry(service, &id).current.is_some());
+        pr(service, closing, closing, "merged", false);
+        service.tick_schedules().unwrap();
+        std::fs::write(&go, "").unwrap();
+        tick(service, &id).runs.pop().unwrap()
+    };
+    pr(service, 11, 11, "open", false);
+    let run = ended(11);
+    assert_eq!(run.outcome, ScheduleOutcome::Nothing);
+    assert!(run.note.unwrap().contains("閉じた"));
+    for number in [12, 13] {
+        pr(service, number, number, "open", false);
+    }
+    let run = ended(12);
+    assert_eq!((run.outcome, run.merged), (ScheduleOutcome::Made, 1));
+    let post = posts(service).pop().unwrap();
+    assert!(!post.contains("/pull/12") && post.contains("/pull/13"));
+    assert!(post.contains("pr_opened 12 13"), "{post}");
+}
+
+#[test]
+fn a_change_of_what_is_watched_forgets_what_the_running_turn_held() {
+    let h = harness();
+    let service = &h.service;
+    issue(service, 1);
+    let id = add_event(service, ScheduleTrigger::PrOpened, None);
+    let events = vec![Event::PrOpened { number: 11 }];
+    for change in 0..4 {
+        let see = |saved: &mut Saved| {
+            saved.entry_mut(&id).unwrap().watch = Some(Default::default());
+            Ok(())
+        };
+        service.schedules.update(see).unwrap();
+        let making = Current {
+            slot: None,
+            events: events.clone(),
+            ..half_done(Stage::Making, None)
+        };
+        put(service, &id, Some(making));
+        let now = entry(service, &id);
+        let mut request = SetScheduleRequest {
+            project: now.project,
+            id: Some(id.clone()),
+            generation: Some(now.generation),
+            name: now.name,
+            enabled: true,
+            trigger: now.trigger,
+            title: now.title,
+            body: now.body,
+            repo: now.repo,
+            check: None,
+            wake_bot: false,
+        };
+        match change {
+            0 => request.repo.as_mut().unwrap().name = "R".into(),
+            1 => {
+                request.trigger = ScheduleTrigger::BranchRed {
+                    branch: "main".into(),
+                    ignore: Vec::new(),
+                }
+            }
+            2 => {
+                for stopped in [true, false] {
+                    let stop = StopSchedulesRequest {
+                        project: request.project.clone(),
+                        stopped,
+                    };
+                    service.stop_schedules(&stop).unwrap();
+                }
+            }
+            _ => {
+                request.enabled = false;
+                service.set_schedule(request.clone()).unwrap();
+                request.generation = Some(now.generation + 1);
+                request.enabled = true;
+            }
+        }
+        if change != 2 {
+            service.set_schedule(request).unwrap();
+        }
+        assert_eq!(entry(service, &id).watch, None, "{change}");
+        // 途中の回は続いていて、新しく見始めたあとに失敗した。
+        service.schedules.update(see).unwrap();
+        service.fail_schedule(&id, "sr1", "だめ".into());
+        let watch = entry(service, &id).watch.unwrap();
+        assert_eq!(watch, Default::default(), "{change}");
+    }
+}
+
+type Act = Box<dyn FnOnce(&Service) + Send>;
+
+/// 読んでいる間に、決めたことをする CI。
+struct Slow(std::sync::Weak<Service>, Mutex<Option<Act>>);
+
+impl BranchCi for Slow {
+    fn runs(
+        &self,
+        _: &RepoRef,
+        _: &str,
+    ) -> Result<Vec<deck_sources::BranchRun>, deck_sources::SourceError> {
+        if let Some(act) = lock(&self.1).take() {
+            act(&self.0.upgrade().unwrap());
+        }
+        Ok(vec![ci_run(1, deck_sources::RunEnd::Green)])
+    }
+
+    fn jobs(
+        &self,
+        _: &RepoRef,
+        _: u64,
+        _: u32,
+    ) -> Result<deck_sources::RunJobs, deck_sources::SourceError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn what_was_read_before_a_change_is_not_used_after_it() {
+    let h = harness();
+    let service = &h.service;
+    let trigger = ScheduleTrigger::BranchRed {
+        branch: "develop".into(),
+        ignore: Vec::new(),
+    };
+    let id = add_event(service, trigger, None);
+    let stop = |stopped| StopSchedulesRequest {
+        project: ProjectId(P.into()),
+        stopped,
+    };
+    let request = stop(true);
+    let act: Act = Box::new(move |service| service.stop_schedules(&request).unwrap());
+    let ci = Slow(Arc::downgrade(service), Mutex::new(Some(act)));
+    service.enable_branch_ci(Arc::new(ci)).unwrap();
+    // 読んでいる間に、企画が止まった。
+    service.read_branch_ci().unwrap();
+    assert_eq!(entry(service, &id).watch, None);
+    service.stop_schedules(&stop(false)).unwrap();
+    service.read_branch_ci().unwrap();
+    assert_eq!(entry(service, &id).watch.unwrap().colors.len(), 1);
+    // 読んでいる間に、見るブランチが変わった。前のブランチの色は使わない。
+    let mut now = entry(service, &id);
+    now.watch = None;
+    let request = SetScheduleRequest {
+        project: now.project.clone(),
+        id: Some(id.clone()),
+        generation: Some(now.generation),
+        name: now.name.clone(),
+        enabled: true,
+        trigger: ScheduleTrigger::BranchRed {
+            branch: "main".into(),
+            ignore: Vec::new(),
+        },
+        title: now.title.clone(),
+        body: now.body.clone(),
+        repo: now.repo.clone(),
+        check: None,
+        wake_bot: false,
+    };
+    service
+        .schedules
+        .update(|saved| {
+            saved.entry_mut(&id).unwrap().watch = None;
+            Ok(())
+        })
+        .unwrap();
+    let act: Act = Box::new(move |service| service.set_schedule(request).unwrap());
+    let ci = Slow(Arc::downgrade(service), Mutex::new(Some(act)));
+    service.read_branch(&ci, &[&now]);
+    assert_eq!(entry(service, &id).watch, None);
+    lock(&service.schedules.state).branches.clear();
+    service.read_branch_ci().unwrap();
+    // 5分たったら、また読む。
+    let due = |ago| {
+        let key = {
+            let mut state = lock(&service.schedules.state);
+            let (key, read) = state.branches.iter_mut().next().unwrap();
+            read.at = Instant::now()
+                .checked_sub(Duration::from_secs(ago))
+                .unwrap();
+            key.clone()
+        };
+        service.branch_is_due(&key, &[&entry(service, &id)])
+    };
+    assert!(!due(290) && due(300));
+}
+
+#[test]
+fn a_failed_check_does_not_bring_back_what_ended_meanwhile() {
+    let h = harness();
+    let service = &h.service;
+    issue(service, 1);
+    let id = add_event(service, ScheduleTrigger::PrOpened, None);
+    tick(service, &id);
+    let checking = Current {
+        slot: None,
+        events: vec![Event::PrOpened { number: 11 }],
+        ..half_done(Stage::Checking, None)
+    };
+    put(service, &id, Some(checking));
+    service.fail_schedule(&id, "sr1", "だめ".into());
+    let watch = entry(service, &id).watch.unwrap();
+    assert!(watch.pending.is_empty() && watch.retry_at.is_some());
 }

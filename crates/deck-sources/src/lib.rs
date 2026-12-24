@@ -4,7 +4,8 @@
 //! と [`ReleaseGitHub`]（main への Draft の PR）だけで、呼ぶのは deck-service だけ。
 //!
 //! - GitHub: [`GitHubSource`]（`gh`）。GitHub Projects との同期は [`GitHubBoards`]。`gh` のアカウントは
-//!   GitHub の owner ごとに [`GhAccounts`] で選ぶ。
+//!   GitHub の owner ごとに [`GhAccounts`] で選ぶ。読み書きする企画の一覧は [`ProjectCatalog`] を共有し、
+//!   動いたまま入れ替えられる。
 //! - Claude Code: [`ClaudeAgentsSource`]（`claude agents --json`）と、会話の記録を読む
 //!   [`TranscriptReader`]。[`ClaudeSessions`] が2つを合わせる。
 //! - Orca: `OrcaCli`（Orca から Deck への引き継ぎの読み取りだけ。feature `orca-import` のときだけ入る）。
@@ -13,6 +14,8 @@
 mod accounts;
 mod base;
 mod board;
+mod branch_ci;
+mod catalog;
 mod claude;
 mod command;
 pub mod conformance;
@@ -24,6 +27,7 @@ mod merge_queue;
 pub mod orca;
 mod path_policy;
 mod release;
+mod repo_check;
 mod sessions;
 mod slack;
 mod squash_body;
@@ -34,6 +38,8 @@ mod transcript;
 pub use accounts::{AccountRunner, GH_CONFIG_DIR, GH_TOKEN_VARS, GhAccounts};
 pub use base::*;
 pub use board::GitHubBoards;
+pub use branch_ci::{BranchCi, BranchRun, GitHubBranchCi, RunEnd, RunJobs};
+pub use catalog::{CatalogSnapshot, ProjectCatalog};
 pub use claude::{CLAUDE_CONFIG_DIR, CLAUDE_TOKEN_VARS, ClaudeAgentsSource};
 pub use command::{SystemRunner, stop_commands};
 pub use github::{GitHubBoard, GitHubSource, ProjectConfig};
@@ -48,6 +54,7 @@ pub use path_policy::PathPolicy;
 pub use release::{
     GitHubRelease, ReleaseDraft, ReleaseGitHub, ReleaseMaterial, ReleasePr, release_branch,
 };
+pub use repo_check::{RepoFacts, RepoLookup, look_up_repo};
 pub use sessions::ClaudeSessions;
 pub use slack::{
     SLACK_API, SLACK_MAX_MESSAGES, SlackApi, SlackChannel, SlackMe, SlackMessage, SlackPage,

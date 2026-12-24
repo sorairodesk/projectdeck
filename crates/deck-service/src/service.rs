@@ -174,6 +174,7 @@ mod threads;
 mod time_use;
 mod todo_notice;
 mod traces;
+mod track_attempts;
 mod track_leftover;
 mod track_order;
 mod track_places;
@@ -425,6 +426,8 @@ pub struct Service {
     run_outcomes: Mutex<run_outcomes::RunOutcomes>,
     /// 判断の控え（`decision_packs.rs`、#246）。`inner` を持ったまま取る。
     decision_packs: Mutex<decision_packs::DecisionPacks>,
+    /// 作業の失敗が続いた Track（`track_attempts.rs`、#1052）。ほかのロックを持ったまま取ってよい。
+    track_attempts: Mutex<track_attempts::TrackAttempts>,
     /// 作業の終わりの報告（`worker_report.rs`、#1224）。持ったままほかのロックは取らない。
     worker_reports: Mutex<worker_report::WorkerReports>,
     /// 検索の質の記録（`search_log.rs`、#218）。
@@ -633,6 +636,7 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         | AgentError::UnknownRequest(_)
         // 子孫の停止を確認できるまで枠を渡さない：今の状態と食い違うので Conflict。
         | AgentError::DescendantsRunning
+        | AgentError::NotReaped
         | AgentError::InputStuck
         | AgentError::Fenced => ApiErrorKind::Conflict,
         // 送ったかもしれないので、送り直してよい失敗にしない（#773）。
@@ -1031,6 +1035,9 @@ impl Service {
                 data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
                 &at_start,
                 started,
+            )),
+            track_attempts: Mutex::new(track_attempts::TrackAttempts::open(
+                data_dir.join(track_attempts::TRACK_ATTEMPTS_FILE),
             )),
             worker_reports: Mutex::new(worker_report::WorkerReports::open(
                 data_dir.join(worker_report::WORKER_REPORTS_FILE),
@@ -1452,6 +1459,7 @@ impl Service {
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
         self.record_events(&events);
         let limits = runtime.drain_limits();
+        lock(&self.track_attempts).hear_limits(&limits);
         self.note_limits(&limits);
         // 起きた会話のホストと役割は、記録したものから読む。
         self.note_background(runtime, &events);
@@ -1459,11 +1467,11 @@ impl Service {
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);
         // 一時停止で止まった作業を、dot に「中断した」と知らせる前に記録する（#1237）。
-        self.note_pauses(runtime, &events);
+        let counted = self.note_pauses(runtime, &events);
         // 利用枠が切れて止まった作業を、次のアカウントへ回す（#683）。
         self.note_limit_stops(&limits, &events);
         // dot が始めた作業の節目を、その dot に知らせる。
-        self.notify_dot_workers(runtime, &events);
+        self.notify_dot_workers(runtime, &events, counted);
     }
 
     fn record_events(&self, events: &[DeckEvent]) {
@@ -1981,6 +1989,7 @@ fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), Ap
     integrity_watch::check_integrity_answer(item, answer)?;
     measurement::check_measurement_answer(item, answer)?;
     release_candidate::check_release_answer(item, answer)?;
+    track_attempts::check_attempt_answer(item, answer)?;
     if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
         return Err(
             ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)

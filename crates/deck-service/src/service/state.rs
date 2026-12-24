@@ -58,6 +58,7 @@ impl Service {
             &from_body,
         );
         start_queue::fill_cards(&lock(&self.start_queue), &mut tracks);
+        super::track_attempts::fill_cards(&lock(&self.track_attempts), &mut tracks);
         round.into_inner().finish(&mut inner.moved);
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);

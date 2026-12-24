@@ -14,8 +14,8 @@ use serde_json::json;
 
 use crate::{
     AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliInput,
-    CliLauncher, CliReader, CliWriter, Executor, LaunchSpec, ProcessExit, RemoteHost, SshKeys,
-    StartFrom, Supervision, WORK_ASK_RULES,
+    CliLauncher, CliReader, CliWriter, Executor, HeldChild, LaunchFailure, LaunchSpec, ProcessExit,
+    RemoteHost, SshKeys, StartFrom, Supervision, WORK_ASK_RULES,
     exec_cgroup::{ExecCell, ExecCgroup, ExecRoot},
     launch_push_branch, own_push_rules,
 };
@@ -551,13 +551,15 @@ impl CliLauncher for ProcessCliLauncher {
         spec: &LaunchSpec,
     ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
         if self.cells.is_none() {
-            return self.spawn_child(spec, false);
+            return self
+                .spawn_child(spec, false)
+                .map_err(|failure| failure.error);
         }
         // cgroup を使うときは、止めておいて入れてから動かす。
-        let mut child = self.launch_held(spec)?;
+        let mut child = self.launch_held(spec).map_err(|failure| failure.error)?;
         match child.stdin.release() {
             Ok(()) => Ok(child),
-            Err(_) => Err(child.stdin.fail_after_spawn("止めた子を動かせない")),
+            Err(_) => Err(child.stdin.fail_after_spawn("止めた子を動かせない").error),
         }
     }
 
@@ -565,10 +567,7 @@ impl CliLauncher for ProcessCliLauncher {
     /// 停止したのを確かめてから返すので、呼ぶ側は OS のハンドルとプロセスグループを持った状態で開始の可否を
     /// 決められる（[`CliWriter::release`] で動かす）。別の端末（ssh）や unix でない環境は、止められないので
     /// 最初から動かす。
-    fn launch_held(
-        &self,
-        spec: &LaunchSpec,
-    ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
+    fn launch_held(&self, spec: &LaunchSpec) -> HeldChild<ProcessCliWriter, ProcessCliReader> {
         self.spawn_child(spec, self.can_hold(spec))
     }
 
@@ -637,7 +636,7 @@ impl ProcessCliLauncher {
         &self,
         spec: &LaunchSpec,
         hold: bool,
-    ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
+    ) -> HeldChild<ProcessCliWriter, ProcessCliReader> {
         let mut command = self.command(spec)?;
         drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
         // 接続先の実行は、手元の cgroup では終わりを確かめられないので、入れない。
@@ -646,7 +645,8 @@ impl ProcessCliLauncher {
             // 止めておけない子は、動き出す前に cgroup へ入れられない。
             return Err(AgentError::Spawn(
                 "この起動先は、実行ごとの cgroup に入れてから動かせない".into(),
-            ));
+            )
+            .into());
         }
         // 実行ごとの監督単位の目印。診断用で、帰属の判断には使わない。
         if spec.remote.is_none() {
@@ -670,7 +670,8 @@ impl ProcessCliLauncher {
                     &self.program,
                     self.executor.default_program(),
                     &error,
-                )));
+                ))
+                .into());
             }
         }
         let mut cell = match cells {
@@ -731,6 +732,7 @@ impl ProcessCliLauncher {
             group,
             held: false,
             stopping: false,
+            kill_failed: false,
             exit: None,
             cell: cell.take(),
         };
@@ -818,6 +820,8 @@ pub struct ProcessCliWriter {
     held: bool,
     /// 止めると決めた。直接の子を回収する前に、グループの残りへ SIGKILL を送る。
     stopping: bool,
+    /// cgroup へ終了を送れないことを、もう記録した（送り直すたびには書かない）。
+    kill_failed: bool,
     /// 直接の子を回収した。このあと、グループの番号は使い回され得る。
     exit: Option<ProcessExit>,
     /// 実行ごとの cgroup。あるときは、子孫の有無をここだけで決める。
@@ -828,8 +832,8 @@ impl ProcessCliWriter {
     /// 子を起こしたあとの失敗：グループごと止めて回収し、子孫までいなくなったかを確かめて返す。
     ///
     /// cgroup に入れられなかった子は、cgroup の空を証拠に使わない（`group_empty` が、止めたままの子のグループで
-    /// 決める）。
-    fn fail_after_spawn(&mut self, reason: &str) -> AgentError {
+    /// 決める）。確かめられなければ、子も一緒に返す。
+    fn fail_after_spawn(mut self, reason: &str) -> LaunchFailure<Self> {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut reaped = false;
         loop {
@@ -846,10 +850,13 @@ impl ProcessCliWriter {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        AgentError::LaunchedThenFailed {
-            reason: reason.to_string(),
-            group: self.group,
-            reaped,
+        LaunchFailure {
+            error: AgentError::LaunchedThenFailed {
+                reason: reason.to_string(),
+                group: self.group,
+                reaped,
+            },
+            child: (!reaped).then(|| Box::new(self)),
         }
     }
 }
@@ -904,6 +911,10 @@ impl CliWriter for ProcessCliWriter {
     }
 
     fn kill(&mut self) -> Result<(), AgentError> {
+        if self.exit.is_some() {
+            // 回収したあとの番号は、別のプロセスのものになり得る。
+            return Ok(());
+        }
         match self.child.kill() {
             // 終わっているプロセスを止めるのは失敗にしない。
             Err(error) if error.kind() != ErrorKind::InvalidInput => Err(io_error(error)),
@@ -925,8 +936,15 @@ impl CliWriter for ProcessCliWriter {
                 None => {}
             }
         }
-        let status = self.child.try_wait().map_err(io_error)?;
-        Ok(status.map(|status| self.reaped(status)))
+        match self.child.try_wait() {
+            Ok(status) => Ok(status.map(|status| self.reaped(status))),
+            // もう自分の子ではない（ほかで回収された）。待っても終わりは見えないので、終了コード不明で回収済みにする。
+            Err(error) if group::not_a_child(&error) => {
+                self.exit = Some(ProcessExit { code: None });
+                Ok(self.exit)
+            }
+            Err(error) => Err(io_error(error)),
+        }
     }
 
     fn wait(&mut self) -> Result<ProcessExit, AgentError> {
@@ -951,7 +969,9 @@ impl CliWriter for ProcessCliWriter {
         self.stopping = true;
         if let Some(cell) = &self.cell {
             // 番号の使い回しで別の実行に届くので、グループの番号には送らない。失敗は `group_empty` に出る。
-            if let Err(error) = cell.kill() {
+            if let Err(error) = cell.kill()
+                && !std::mem::replace(&mut self.kill_failed, true)
+            {
                 eprintln!("deck-agent: 実行の cgroup に終了を送れない: {error}");
             }
             return self.kill();
@@ -1055,6 +1075,17 @@ mod group {
 
     #[cfg(not(unix))]
     pub(super) fn wait_stopped(_: u32, _: std::time::Duration) -> bool {
+        false
+    }
+
+    /// 待った相手が、このプロセスの子ではない（ECHILD）。
+    #[cfg(unix)]
+    pub(super) fn not_a_child(error: &std::io::Error) -> bool {
+        error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn not_a_child(_: &std::io::Error) -> bool {
         false
     }
 
@@ -2405,6 +2436,21 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         }
     }
 
+    /// ほかで回収された子は、もう待てない。終了コード不明で回収済みとし、その番号には何も送らない。
+    #[test]
+    fn a_child_reaped_elsewhere_counts_as_ended_with_an_unknown_code() {
+        let dir = TempDir::new();
+        let launcher =
+            ProcessCliLauncher::default().with_program(script(dir.path(), "claude", "exit 3"));
+        let mut child = launcher.launch(&work(dir.path())).unwrap();
+        let pid = rustix::process::Pid::from_raw(child.pid as i32);
+        rustix::process::waitpid(pid, rustix::process::WaitOptions::empty()).unwrap();
+        let ended = Some(ProcessExit { code: None });
+        assert_eq!(child.stdin.try_wait(), Ok(ended));
+        assert_eq!(child.stdin.kill(), Ok(()));
+        assert!(child.stdin.kill_group().is_err());
+    }
+
     /// 移したあとの道のりが違えば、起動を断って子を回収し、cgroup を消す。実行役は動かない。
     #[test]
     fn a_child_that_did_not_enter_its_cgroup_is_refused_and_reaped() {
@@ -2418,7 +2464,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             group: Some(pid),
             reaped: true,
             ..
-        } = error
+        } = error.error
         else {
             panic!("{error:?}");
         };

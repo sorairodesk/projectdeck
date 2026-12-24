@@ -735,6 +735,36 @@ impl Service {
         }
     }
 
+    /// 企画の bot が使う既定のログインの枠が、bot のモデルで切れていると分かっていれば、また使えるとみなす
+    /// 時刻と、それが Claude Code の知らせた時刻か（#843）。bot がいなければ `None`。
+    pub(super) fn bot_limit(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Option<(Timestamp, bool)>, ApiError> {
+        let host = match self.devices.bot_host(Some(project)).0 {
+            BotHost::Device(host) => host,
+            BotHost::Service | BotHost::Fallback { .. } => self.devices.service_host().clone(),
+        };
+        let name = self.login_name(None, &host);
+        let now = self.clock.now();
+        // 戻る時刻ちょうどには起こさない。余裕のうちに断られると、同じ枠切れの続きとみなして残さず、ほかの
+        // 予定も断られに行く。
+        let mut limits = self.account_limits().all();
+        limits.retain(|known| known.account == name && known.waiting(now));
+        // モデルは、記録を読まないと分からない。切れた枠がなければ読みに行かない。
+        if limits.is_empty() {
+            return Ok(None);
+        }
+        let Some(model) = self.project_dot_model(project)? else {
+            return Ok(None);
+        };
+        Ok(limits
+            .iter()
+            .filter(|known| known.kind.applies_to(Some(&model)))
+            .max_by_key(|known| known.until)
+            .map(|limit| (limit.until, limit.known())))
+    }
+
     /// 動いているセッションから届いた利用枠の知らせを、アカウントごとに残す（#1223）。動いているセッションは
     /// 変えない（次に始める作業から効く）。
     pub(super) fn note_limits(&self, seen: &[LimitSeen]) {

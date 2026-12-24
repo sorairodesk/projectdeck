@@ -933,6 +933,14 @@ impl Service {
             if !self.bot.gate.allows(&BotTarget::of(&repos)) {
                 continue;
             }
+            // 失敗が続いて止めている Track の作業への知らせも、再開するまで同じ扱いにする。落ちた検査を読む前に
+            // 見ないと、渡せないまま回のたびに読み直す（#1052）。
+            if !notice.to_worker_dot
+                && pick_writer(&writers(&state, &notice.target))
+                    .is_some_and(|s| self.stopped_in(&state, &s.id).is_some())
+            {
+                continue;
+            }
             let seen = |key: &str| lock(&self.pr_notices).mark_seen(key);
             // CI の直しの知らせは、何回目かを送信の再送の鍵に入れる（同じ head を数え直したあとにもう一度
             // 知らせるとき、前の知らせの再送として捨てられないように）。

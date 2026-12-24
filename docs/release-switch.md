@@ -160,12 +160,13 @@ Environment=DECK_EXEC_CGROUP=1
 | `<data_dir>` の下 | 写すか | 理由 |
 |---|---|---|
 | `deck.sqlite3` | 写す（1） | 保存先。Online Backup API で写す |
-| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`worker-reports.jsonl`・`measurement-contracts.json`・`measurement-results.jsonl`・`attention-feedback.json`・`idea-judgments.json`・`release-candidates.json`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`gateway-answers.json`・`mcp-servers.json`・`schedules.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json`・`terminal-log.jsonl`・`terminal-log.old.jsonl` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、作業の終わりの報告の記録、計測の契約と候補ごとの結果、答えたあとの「材料が足りなかった」の印、Idea の一括の判定とその費用、main へ入れる前の材料と作った PR、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画と届いた答え、MCP サーバーの一覧、決めた時刻に Track を作る予定（別の場所に写した Deck では、画面で認めるまで動かない）、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント、端末を開いた・閉じた記録（打った文字と出力は入っていない）。ほかから作り直せない |
+| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`worker-reports.jsonl`・`track-attempts.json`・`measurement-contracts.json`・`measurement-results.jsonl`・`attention-feedback.json`・`idea-judgments.json`・`release-candidates.json`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`gateway-answers.json`・`mcp-servers.json`・`schedules.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json`・`terminal-log.jsonl`・`terminal-log.old.jsonl` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、作業の終わりの報告の記録、失敗が続いた Track の回数と止めた印、計測の契約と候補ごとの結果、答えたあとの「材料が足りなかった」の印、Idea の一括の判定とその費用、main へ入れる前の材料と作った PR、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画と届いた答え、MCP サーバーの一覧、決めた時刻に Track を作る予定（別の場所に写した Deck では、画面で認めるまで動かない）、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント、端末を開いた・閉じた記録（打った文字と出力は入っていない）。ほかから作り直せない |
 | `chat/`・`drafts/`・`reviews/`・`judges/` | 写さない | 使い捨ての claude の作業フォルダ。会話の記録と保存先に残る |
 | `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
 | `ssh/` | 写さない | 端末に入る SSH の鍵。鍵は写しに入れない。なくしたら作り直して端末に登録し直す |
 | `backups/` | 写さない | 移行の前の写しの置き場所 |
+| `screen.json`・`mcp-launch/`・`screen-browsers/`・`screen-photos/` | 写さない | [bot が作っているアプリの画面を開く道具](security.md#bot-が作っているアプリの画面を開く道具任意既定は使わない)の設定、起動ごとの MCP の設定、ブラウザの使い捨てのフォルダ、残した写真。写しから作った Deck で、知らないうちにブラウザを動かさない。写真は撮り直せて、秘密が写ることがある |
 | `agent-check/` | 写さない | `deck-service --agent-check` の使い捨ての作業フォルダ |
 | `claude-account-limits.json` | 写さない | Claude のアカウントの枠切れの記録。なくしても次の枠切れで書き直す |
 | `service.lock` | 写さない | 同じ保存先で動く deck-service を1つにする排他。中身はない |
@@ -242,7 +243,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `dot_notified` | 統括 bot に止まったことを知らせた（手すきだった、続きを頼めなかった、頼んだが届いたか分からない） |
 | `awaiting_pr` | 手すきで、開いた PR の結果を待っている。PR の知らせで起き直す |
 | `asked_user` | 権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした（#331） |
-| `left` | 何もしなかった（PR が済んでいる、Track が Done、知らせる bot がいない、前の版が落ちて様子が分からない、続きを頼んだが届いたか分からず、知らせる bot もいない、続きを頼む前に利用者が発言したか会話を閉じた） |
+| `left` | 何もしなかった（PR が済んでいる、Track が Done、知らせる bot がいない、前の版が落ちて様子が分からない、続きを頼んだが届いたか分からず、知らせる bot もいない、続きを頼む前に利用者が発言したか、会話を閉じたか、同じ作業を画面から新しく始めた） |
 
 ターンの途中だった作業でも、bot の停止中か、そのリポジトリの保護中は続きを頼みません。中断した作業として残し、解けたあとに頼みます。その前に利用者が会話に発言したか、会話を閉じたら、頼みません（例外は [github.md](github.md#deck-が代わりに答えることと続きを頼むこと)）。続きを頼んだ文が届いたか分からないときは、二重に頼まないように送り直しません。
 

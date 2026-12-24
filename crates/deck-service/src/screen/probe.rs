@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::browser::{Browser, OnEvent};
+use super::browser::{Browser, Nest, OnEvent};
 use super::exit::Exit;
 
 /// ページが「試し終わった」と言うまで待つ長さ。
@@ -40,10 +40,10 @@ pub enum Failed {
 }
 
 /// `chrome` を、いつもの旗と出口で起こして確かめる。
-pub fn run(chrome: &Path, dirs: &Path) -> Result<(), Failed> {
+pub fn run(chrome: &Path, nest: &Nest) -> Result<(), Failed> {
     let reached = attempt(|port, on_event| {
         let exit = Exit::start(port, || true).map_err(|error| error.to_string())?;
-        let browser = Browser::launch(chrome, dirs, exit.port(), on_event)?;
+        let browser = Browser::launch(chrome, nest, exit.port(), on_event)?;
         Ok((browser, Some(exit)))
     })
     .map_err(Failed::Unknown)?;
@@ -60,7 +60,7 @@ pub fn run(chrome: &Path, dirs: &Path) -> Result<(), Failed> {
 /// 試しのページを `launch` のブラウザで開き、許していない先に届いたものを返す。`launch` には、許す先のポートを
 /// 渡す。
 pub(super) fn attempt(
-    launch: impl FnOnce(u16, OnEvent) -> Result<(Browser, Option<Exit>), String>,
+    launch: impl FnOnce(u16, OnEvent) -> Result<(Arc<Browser>, Option<Exit>), String>,
 ) -> Result<BTreeSet<String>, String> {
     let fail = |error: std::io::Error| format!("確かめのサーバーを作れない: {error}");
     let app = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(fail)?;
@@ -127,7 +127,7 @@ pub(super) fn attempt(
         )?;
         let until = Instant::now() + RUN_WAIT;
         while !done.load(Ordering::SeqCst) {
-            if Instant::now() > until {
+            if Instant::now() > until || !browser.is_alive() {
                 let asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
                 let alive = if browser.is_alive() {
                     "動いている"

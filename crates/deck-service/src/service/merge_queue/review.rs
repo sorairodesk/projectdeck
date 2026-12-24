@@ -1336,14 +1336,18 @@ impl Service {
         if !self.bot_repo_writable(&config.repo) {
             return Ok(());
         }
+        // 件を記録するまで自動マージが有効にならないよう、Draft には先に印を付ける。印は、件ができたあとの回に外す
+        // （[`super::withdraw`]）。途中で止まっても、読んでいない head は入らない。
+        //
+        // Ready なのに自動マージが有効でない PR（衝突したまま開いて `auto-merge.yml` が動かなかった、など）にも
+        // 付ける。外すときに有効になるので、入れ直しと同じ道で見届けられる。
+        if (pr.state == PrState::Draft || !pr.auto_merge)
+            && !super::withdraw::held(pr)
+            && self.write_held(queue, config, pr, true, false) != Tracked::Applied
+        {
+            return Ok(());
+        }
         if pr.state == PrState::Draft {
-            // 件を記録するまで自動マージが有効にならないよう、先に印を付ける。印は、件ができたあとの回に外す
-            // （[`super::withdraw`]）。途中で止まっても、読んでいない head は入らない。
-            if !super::withdraw::held(pr)
-                && self.write_held(queue, config, pr, true, false) != Tracked::Applied
-            {
-                return Ok(());
-            }
             // 送信の前に、世代・repo つきの発行記録を台帳へ永続化する（外部発行ロックの内側で Running・保護範囲を
             // 再照合する）。断られたら、この回は送らない。送信中・結果不明の記録は、停止側が引き渡しを確定する
             // のを止める。
