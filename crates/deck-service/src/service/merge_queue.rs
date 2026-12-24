@@ -645,6 +645,7 @@ impl Service {
             }
         }
         let unfinished = self.withdraw_unfit(queue, config, &mut open)?;
+        self.hold_left_behind(queue, config, &open)?;
         let advanced = self.advance_open(queue, config, &mut open, &unfinished, &left);
         // ほかの PR の失敗で途中で終わっても、止めている PR は見る。
         self.keep_withheld(queue, config, &open)?;

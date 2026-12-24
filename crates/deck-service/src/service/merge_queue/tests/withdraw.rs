@@ -68,10 +68,10 @@ pub(super) fn queued() -> Harness {
 pub(super) fn queued_with(drafts: bool) -> Harness {
     let h = reviewing(drafts);
     h.open_pr(1);
+    set_pr(&h, 1, |pr| pr.auto_merge = true);
     h.tick();
     assert_eq!(h.review(1).state, PrReviewState::Enqueued);
     assert_eq!(h.writes(), ["label #1 queue"]);
-    set_pr(&h, 1, |pr| pr.auto_merge = true);
     h
 }
 
