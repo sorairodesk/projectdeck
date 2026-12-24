@@ -73,7 +73,7 @@ fn run(h: &Harness, c: BotControlCommand) -> Result<BotControlResponse, ApiError
 }
 
 /// 停止を受け付けたあと、確認対象がなければ進行で Paused に確定する。
-fn pause_to_paused(h: &Harness) -> BotControlStatus {
+pub(crate) fn pause_to_paused(h: &Harness) -> BotControlStatus {
     let status = run(h, pause_none("p1", 0)).unwrap().status;
     assert_eq!(status.phase, BotPhase::Pausing);
     h.service.bot_drive().unwrap();

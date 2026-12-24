@@ -118,6 +118,8 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
         load_first();
     });
 
+    let rows = memo(move |_| history.with(|h| h.as_ref().map(reports::rows).unwrap_or_default()));
+
     view! {
         <div class="page-head">
             <a class="button" href=works>{move || format!("← {}", name.get())}</a>
@@ -146,9 +148,9 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
         <Show when=move || history.with(|h| h.as_ref().is_some_and(|h| !h.items.is_empty()))>
             <ol class="history" aria-label="進捗" data-ui="history">
                 <For
-                    each=move || history.with(|h| h.as_ref().map(reports::rows).unwrap_or_default())
+                    each=move || rows.get()
                     key=|row| row.key.clone()
-                    children=move |row| item_view(row, saver)
+                    children=move |row| item_view(row, rows, saver)
                 />
             </ol>
         </Show>
@@ -172,20 +174,28 @@ fn line_label(kind: HistoryLineKind) -> &'static str {
     }
 }
 
-fn item_view(row: Row, saver: Memo<bool>) -> AnyView {
+fn item_view(row: Row, rows: Memo<Vec<Row>>, saver: Memo<bool>) -> AnyView {
     let Row {
-        item,
-        title,
-        repeated,
-        ..
+        key, item, title, ..
     } = row;
+    // くり返しなので隠した題は、直前の行との間に別の行が入ったら出す。出した題は、上に同じスレッドの報告が
+    // 増えても残す（押そうとしたリンクや焦点が消えないように）。
+    let titled = memo(move |before: Option<&bool>| {
+        before == Some(&true)
+            || rows.with(|rows| rows.iter().any(|row| row.key == key && !row.repeated))
+    });
     let time = local_time(item.at);
     let target = reports::target(&item);
     match item.content {
         HistoryContent::Line(line) => {
             let label = line_label(line.kind);
-            let title = title.as_deref().filter(|_| repeated);
-            let text = reports::without_repeated_title(&line.text, title).to_owned();
+            let text = {
+                let text = line.text.clone();
+                move || {
+                    let title = title.as_deref().filter(|_| !titled.get());
+                    reports::without_repeated_title(&text, title).to_owned()
+                }
+            };
             // 報告の行には、書いた人（名乗り）を出す。名乗りのない投稿はそう書く（#373）。
             let author = (line.kind == HistoryLineKind::Post).then(|| {
                 let name = line.author.clone().unwrap_or_else(|| "名乗りなし".to_owned());
@@ -226,7 +236,7 @@ fn item_view(row: Row, saver: Memo<bool>) -> AnyView {
                 <li class="history-item">
                     <article class="card history-post" data-ui="history-post" data-ui-key=post.id.0.clone()>
                         <p class="meta">
-                            {(!repeated).then(|| view! { <a href=href>{title}</a> " " })}
+                            {move || titled.get().then(|| view! { <a href=href.clone()>{title.clone()}</a> " " })}
                             <span class="weak">{meta}</span>
                         </p>
                         {media_view(&post, saver)}

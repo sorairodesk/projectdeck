@@ -118,6 +118,7 @@ impl Machine {
                 last_message_preview: None,
                 started_at: None,
                 restart_handling: None,
+                paused_for_update: None,
             },
             turns: VecDeque::new(),
             turns_at_result: 0,
