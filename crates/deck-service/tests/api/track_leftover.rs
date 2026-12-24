@@ -1,5 +1,7 @@
 //! 作業は終わったのに Done に入らない Track と、後ろで待つ作業（#808）。
 
+use deck_store::{BotMessageState, BotOutboxStore, QueueTarget};
+
 use crate::common::*;
 
 /// 残った Track の知らせの、頭に続く文。
@@ -239,6 +241,118 @@ async fn a_wip_track_is_told_by_the_stall_watch_alone() {
     assert_eq!(sent(&h, "作業中の列にありますが").len(), 1);
 }
 
+/// 2段目の PR まで merge した作業中の Track は、前の段の PR の状態が取れず、止まりの見張りが見ないので、
+/// ここで知らせる。
+#[tokio::test]
+async fn a_wip_track_after_its_second_pr_is_told_once() {
+    let h = served(MemoryStore::default(), None);
+    h.service.poll_works().unwrap();
+    add_dot(&h).await;
+    let app = mcp_router(h.service.clone());
+    let session = merged_by_refs(&h, &app).await;
+    fetch_pr(&h, 8, PrState::Merged);
+    move_to(&h, 1, Column::InProgress, "wip").await;
+    put_state(&h, &session, SessionState::Idle);
+    round(&h);
+    for _ in 0..4 {
+        h.advance(30 * 60);
+        round(&h);
+    }
+    let told = sent(&h, HEAD).len() + sent(&h, "作業中の列にありますが").len();
+    assert_eq!(told, 1);
+}
+
+/// `n` 件の Track を、PR が merge されたまま残す。
+async fn leave_many(h: &Harness, n: u32) {
+    h.works.lock().unwrap().works = (1..=n)
+        .map(|issue| {
+            let mut work = work_summary(issue, Column::Todo);
+            let mut merged = pr(PrState::Merged);
+            merged.number = 100 + issue;
+            work.pr = Some(merged);
+            work
+        })
+        .collect();
+    h.service.poll_works().unwrap();
+    for issue in 1..=n {
+        move_to(h, issue, Column::Preview, &format!("adopt{issue}")).await;
+    }
+}
+
+/// bot がまだ受け取っていない知らせの文。
+fn queued(store: &SqliteStore) -> Vec<String> {
+    let dot = QueueTarget::Coordinator(CoordinatorId("project-p".into()));
+    let rows = store.bot_messages_for(&dot).unwrap();
+    rows.into_iter()
+        .filter(|row| row.state == BotMessageState::Waiting)
+        .map(|row| row.message.text)
+        .collect()
+}
+
+/// 残った Track が多いときは5件ずつ送り、前の分を bot が受け取るまで次を入れない。
+#[tokio::test]
+async fn many_left_tracks_are_told_five_at_a_time() {
+    let (_dir, h, store) = on_disk();
+    add_dot(&h).await;
+    leave_many(&h, 7).await;
+    // bot をターンの途中にして、知らせを受け取れなくする。
+    let turn = h
+        .say("/v2/coordinators/project-p/messages", "調べて", "say")
+        .await;
+    h.owned_state(
+        &turn.session,
+        SessionState::Working,
+        SessionRole::Coordinator,
+    );
+    h.service.watch_leftover_tracks().unwrap();
+    h.advance(30 * 60);
+    for _ in 0..3 {
+        h.service.watch_leftover_tracks().unwrap();
+    }
+    assert_eq!(queued(&store).len(), 5);
+    assert!(sent(&h, HEAD).is_empty());
+
+    // bot が前の5件を受け取ったあとに、残りの2件を入れる。
+    h.owned_state(&turn.session, SessionState::Idle, SessionRole::Coordinator);
+    h.service.tick_coordinators();
+    let bundled = sent(&h, HEAD);
+    assert_eq!(bundled.len(), 1);
+    assert_eq!(bundled[0].matches(HEAD).count(), 5);
+    h.owned_state(
+        &turn.session,
+        SessionState::Working,
+        SessionRole::Coordinator,
+    );
+    h.service.watch_leftover_tracks().unwrap();
+    assert_eq!(queued(&store).len(), 2);
+}
+
+/// ファイルのデータベースの Harness と、同じデータベースを読む口。
+fn on_disk() -> (tempfile::TempDir, Harness, SqliteStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let h = served(SqliteStore::open(location.clone()).unwrap(), None);
+    h.service.poll_works().unwrap();
+    let store = SqliteStore::open(location).unwrap();
+    (dir, h, store)
+}
+
+/// 止めているあいだは、順番待ちにも入れない（再開したときに古い知らせが届かないように）。
+#[tokio::test]
+async fn nothing_is_queued_while_the_bot_is_paused() {
+    let (_dir, h, store) = on_disk();
+    add_dot(&h).await;
+    leave_many(&h, 1).await;
+    pause(&h);
+    h.service.watch_leftover_tracks().unwrap();
+    h.advance(40 * 60);
+    h.service.watch_leftover_tracks().unwrap();
+    assert!(queued(&store).is_empty());
+}
+
 /// bot がいないあいだと、止めているあいだは送らずに待つ。
 #[tokio::test]
 async fn the_notice_waits_for_a_bot_and_for_a_paused_bot() {
@@ -304,6 +418,39 @@ fn pause(h: &Harness) {
 fn resume(h: &Harness) {
     command(h, BotOperation::Resume, None, "resume");
     assert!(h.service.bot_running());
+}
+
+/// 起動の直後は、止まっていたあいだの変化をまだ知らないので、GitHub の取得が1回成功するまで待つ。
+#[tokio::test]
+async fn the_notice_waits_for_the_first_fetch_after_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let open = || {
+        served(
+            SqliteStore::open(location.clone()).unwrap(),
+            Some(dir.path().join("coordinators")),
+        )
+    };
+    {
+        let h = open();
+        h.service.poll_works().unwrap();
+        add_dot(&h).await;
+        leave_many(&h, 1).await;
+        round(&h);
+        h.service.shutdown();
+    }
+    let h = open();
+    h.advance(60 * 60);
+    round(&h);
+    assert!(sent(&h, HEAD).is_empty(), "まだ取得していない");
+    // 止まっているあいだに Issue が閉じていた。
+    h.works.lock().unwrap().works[0].column = Column::Done;
+    h.service.poll_works().unwrap();
+    round(&h);
+    assert!(sent(&h, HEAD).is_empty());
 }
 
 /// 知らせた印は、起こし直しても残る。

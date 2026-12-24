@@ -9,8 +9,10 @@
 //!
 //! 次が全部そろい、[`LEFTOVER_SECS`] 秒続いたもの。
 //!
-//! - しまっていなくて、Todo か Preview の列にある。作業中の列は、止まりの見張り（`stall_watch.rs` の「作業中の
-//!   Track の取り残し」）が同じ長さで同じことを頼むので、重ねて知らせない。
+//! - しまっていなくて、Todo・作業中・Preview の列にある。ただし作業中の列で、つないだ PR の状態がすべて分かる
+//!   ものは、止まりの見張り（`stall_watch.rs` の「作業中の Track の取り残し」）が同じ長さで同じことを頼むので、
+//!   重ねて知らせない。見張りは、状態の分からない PR（2段目より後の Track に残る、前の段の PR など）があると
+//!   待っているものとして飛ばすので、その Track はここで知らせる。
 //! - つないだ Issue の作業の PR が1つ以上 merge 済みで、つないだ PR に開いたものがない。Issue ごとの取得は、開いた
 //!   PR があればそれを選ぶので、状態の分からない PR（前の段の PR など）は開いていないものとする。
 //! - つないだ Issue が1つ以上開いている。
@@ -26,6 +28,8 @@
 //!   （bot が作業の会話に聞き返すたびに、また知らせることになるため）。
 //! - 企画に bot がいない、bot を止めている、リポジトリを保護している、ドレインの間は、送らずに待つ。待つあいだも
 //!   Track の動きは見続ける。
+//! - 起動してから GitHub の取得が1回成功するまでも待つ。止まっていたあいだに Issue が閉じたり、次の PR が開いたり
+//!   していることがあるため。
 //! - 1つの企画に1回に送るのは [`MAX_TRACKS`] 件まで。前の分を bot が受け取ってから、残りを送る。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -51,8 +55,7 @@ use crate::coordinator::coordinator_id;
 pub(crate) const LEFTOVER_SECS: i64 = 30 * 60;
 /// 1つの企画に、1回に知らせる Track の数の上限。
 const MAX_TRACKS: usize = 5;
-/// 覚えのファイルの名前と形の版。
-const FILE_NAME: &str = "track_leftovers.json";
+/// 覚えのファイルの形の版。
 const FILE_VERSION: u32 = 1;
 
 /// 残った Track の覚え1件。
@@ -89,7 +92,7 @@ impl TrackLeftovers {
         if dir.as_os_str().is_empty() {
             return Self::default();
         }
-        let path = dir.join(FILE_NAME);
+        let path = dir.join("track_leftovers.json");
         let read = match fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str::<LeftoversFile>(&text).map_err(io::Error::other),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LeftoversFile::default()),
@@ -215,7 +218,7 @@ fn issue_works<'s>(track: &Track, state: &'s StoredState) -> Vec<&'s WorkSummary
 /// Track」）。
 fn is_left(track: &Track, state: &StoredState, outside: &Outside<'_>) -> bool {
     if !remembered(track)
-        || track.column == Column::InProgress
+        || seen_by_stall_watch(track, state)
         || tracks::kept_open(track)
         || outside.elsewhere.contains(&track.id)
         || track
@@ -237,8 +240,19 @@ fn is_left(track: &Track, state: &StoredState, outside: &Outside<'_>) -> bool {
         && !has_live_session(track, state, outside.background)
 }
 
-fn has_open_pr(track: &Track, state: &StoredState) -> bool {
-    let known: HashMap<GitHubItem, PrState> = state
+/// 作業中の列の取り残しとして、止まりの見張りが見る Track か。見張りは、状態の分からない PR が1つでもあれば
+/// 見ない（`stall_watch.rs` の `pr_look`）。
+fn seen_by_stall_watch(track: &Track, state: &StoredState) -> bool {
+    let known = known_prs(state);
+    track.column == Column::InProgress
+        && track_prs(track, state)
+            .iter()
+            .all(|item| known.contains_key(item))
+}
+
+/// 取得で状態の分かる PR。Issue ごとに、選ばれた1つだけが分かる。
+fn known_prs(state: &StoredState) -> HashMap<GitHubItem, PrState> {
+    state
         .works
         .iter()
         .filter_map(|w| {
@@ -246,7 +260,11 @@ fn has_open_pr(track: &Track, state: &StoredState) -> bool {
             let item = GitHubItem::new(w.work.repo.clone(), IssueNumber(pr.number));
             Some((item, pr.state))
         })
-        .collect();
+        .collect()
+}
+
+fn has_open_pr(track: &Track, state: &StoredState) -> bool {
+    let known = known_prs(state);
     track_prs(track, state)
         .iter()
         .any(|item| matches!(known.get(item), Some(PrState::Open | PrState::Draft)))
@@ -353,14 +371,14 @@ fn notice_text(track: &Track, state: &StoredState) -> String {
 impl Service {
     /// 終わったのか分からないまま残った Track を、企画の bot に知らせる。定期の処理から呼ぶ。
     pub fn watch_leftover_tracks(&self) -> Result<(), StoreError> {
-        // 動きは、bot を止めているあいだも見る（止めているあいだに動いた Track を、再開してすぐ知らせない）。
+        // 動きは、送れないあいだも見る（止めているあいだに動いた Track を、再開してすぐ知らせない）。
         let state = lock(&self.inner).store.state()?;
-        if self.due_leftovers(&state).is_empty() || !self.bot_running() || self.draining() {
+        if self.due_leftovers(&state).is_empty() || !self.may_tell_leftovers() {
             return Ok(());
         }
         let mut runtime = lock(&self.runtime);
         // `runtime` を待つ間に止まったか、Track が動いたかもしれないので、見直す。
-        if !self.bot_running() || self.draining() {
+        if !self.may_tell_leftovers() {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;
@@ -390,6 +408,13 @@ impl Service {
             self.send_dot_results(runtime.as_mut(), &dot);
         }
         Ok(())
+    }
+
+    /// 今、残った Track を知らせてよいか。bot が動いていて、切り替えの途中でなく、起動してから GitHub の作業を
+    /// 1回は取得できている。
+    fn may_tell_leftovers(&self) -> bool {
+        let fetched = lock(&self.inner).sources[0].last_success_at.is_some();
+        fetched && self.bot_running() && !self.draining()
     }
 
     /// 覚えを今の状態に合わせ、知らせる時が来た Track を返す。
@@ -551,6 +576,11 @@ mod tests {
         assert!(with(&|s| s.tracks[0]
             .links
             .push(auto(TrackItem::Pr(item(9))))));
+        // 止まりの見張りは、状態の分からない PR があると作業中の Track を見ない。
+        assert!(with(&|s| {
+            s.tracks[0].column = Column::InProgress;
+            s.tracks[0].links.push(auto(TrackItem::Pr(item(9))));
+        }));
         // 閉じた Issue と開いた Issue をつないでいる。
         assert!(with(&|s| {
             s.works = vec![
