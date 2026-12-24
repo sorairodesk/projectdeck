@@ -54,13 +54,18 @@
 //! 5. **サブエージェントの詰まり**（#98）：作業中の作業セッションと dot の中で、終わっていないサブエージェントが
 //!    動かない、長すぎる、トークンを使いすぎている（`subagent_watch.rs`）。dot には知らせず、すぐ利用者に
 //!    知らせる（止めると作業が失われるので、止めるかは利用者が決める）。サブエージェントが終われば解ける。
+//! 6. **独立レビューの止まり**（#901）：今の head がレビューを通るまで、Deck は PR を merge させない。レビューが
+//!    1時間たっても終わらない（読めない、順番待ち）PR と、止めたあとで Deck が読まない PR に変わったもの
+//!    など（`merge_queue/stuck.rs`）を、利用者に知らせる。同じ PR を 3 では数えない。知らせが開いたままでも、
+//!    並べていない PR が増えたら、閉じて出し直す（気づかないまま止まるのを避けるため。前の知らせから1時間は
+//!    あける）。起動か再開のすぐあとで、定期の処理がまだ見ていない間は、解けたことにしない。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
 //!
 //! # 知らせ方と上限
 //!
-//! - 利用者への知らせは、企画と種類（上の 1〜5）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
+//! - 利用者への知らせは、企画と種類（上の 1〜6）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
 //!   まとめる。同じ種類の判断待ちが開いている間は、新しく開かない。
 //! - 1つの止まりを利用者に知らせるのは1回まで。止まりが解けて（始まった、merge された、など）また
 //!   止まれば、また知らせる。
@@ -72,7 +77,8 @@
 //! - 解けたのではなく、止まりに数えなくなっただけ（外したリポジトリの PR、昔になった失敗）で閉じるときは、
 //!   理由にそう書く。
 //! - 覚えのファイルを失って起動したら、最初の回に、開いている判断待ちに並べた行から覚えを戻す
-//!   （[`StallWatch::recall`]。同じ中身で閉じて鳴らし直さないため）。
+//!   （[`StallWatch::recall`]。同じ中身で閉じて鳴らし直さないため）。サブエージェントと独立レビューの分は
+//!   戻さないので、続いていれば出し直す。
 //! - 止まりがすべて解けたら、開いている判断待ちは失効させる（`superseded`）。dot の作業が多い間、
 //!   失敗の時刻が読めない間、同じ head の CI が走り直している間は、数えないが解けたことにもしない
 //!   （行ったり来たりで判断待ちを開き直さないため）。
@@ -90,8 +96,8 @@ use std::path::{Path, PathBuf};
 use deck_api::{
     AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
     AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, GitHubItem,
-    IssueNumber, Ownership, PrRef, PrState, ProjectId, ProjectSummary, SessionId, SessionRole,
-    SessionState, TimeoutDefault, Timestamp, Track, TrackId, TrackItem, WorkRef,
+    IssueNumber, Ownership, PrRef, PrReviewState, PrState, ProjectId, ProjectSummary, SessionId,
+    SessionRole, SessionState, TimeoutDefault, Timestamp, Track, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 
@@ -101,6 +107,7 @@ use serde::{Deserialize, Serialize};
 use super::attention_stale::{is_open, unneeded};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
+use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
 use super::todo_notice::BUSY_LIMIT;
 use super::{
@@ -124,6 +131,9 @@ pub(crate) const FAILED_STALL_SECS: i64 = 30 * 60;
 pub(crate) const FAILED_LOOKBACK_SECS: i64 = 3 * 24 * 60 * 60;
 /// Open の PR が CI 緑のまま止まっていると見なすまで（1時間）。
 pub(crate) const PR_STALL_SECS: i64 = 60 * 60;
+/// 独立レビューが終わらない PR を知らせるまで（1時間）。失敗したら10分おきに読み直すので、5回ほど続けて
+/// 読めなかったころ。
+pub(crate) const REVIEW_STALL_SECS: i64 = 60 * 60;
 /// Draft の PR が CI 緑のまま止まっていると見なすまで（3時間）。
 pub(crate) const DRAFT_STALL_SECS: i64 = 3 * 60 * 60;
 /// 作業中の Track の取り残しを、dot に知らせるまで（30分）。
@@ -148,15 +158,17 @@ pub(crate) enum StallKind {
     Pr,
     Left,
     Subagent,
+    Review,
 }
 
 impl StallKind {
-    const ALL: [StallKind; 5] = [
+    const ALL: [StallKind; 6] = [
         StallKind::Todo,
         StallKind::Session,
         StallKind::Pr,
         StallKind::Left,
         StallKind::Subagent,
+        StallKind::Review,
     ];
 
     fn name(self) -> &'static str {
@@ -166,6 +178,7 @@ impl StallKind {
             StallKind::Pr => "pr",
             StallKind::Left => "left",
             StallKind::Subagent => "subagent",
+            StallKind::Review => "review",
         }
     }
 
@@ -179,6 +192,9 @@ impl StallKind {
             StallKind::Left => "作業中の列にあるのに、作業が動いていない Track があります。",
             StallKind::Subagent => {
                 "セッションの中のサブエージェントが、止まっているか、長く動きすぎているか、トークンを使いすぎています。"
+            }
+            StallKind::Review => {
+                "Deck が止めたまま、独立レビューからキューへ進んでいない PR があります。レビューできていなければ、レビュー担当（claude）のログインと利用の上限を確かめてください。レビューを待たずに入れるときは、カードからキューに入れます。"
             }
         }
     }
@@ -223,6 +239,8 @@ pub(crate) struct Inputs<'a> {
     /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
     /// 設定を変えて起動した直後は、取得が終わるまで新しいものがない）。
     pub(crate) configured: Option<&'a [ProjectSummary]>,
+    /// 独立レビューが終わらずに止まっている PR（`merge_queue/stuck.rs`）。
+    pub(crate) stuck: &'a StuckPrs,
 }
 
 /// 1回の見張りで決めたこと。
@@ -241,6 +259,16 @@ pub(crate) struct Plan {
     uncounted: BTreeMap<(ProjectId, StallKind, String), &'static str>,
 }
 
+/// 独立レビューが終わらずに止まっている PR の覚え。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Unread {
+    project: ProjectId,
+    /// `owner/name`（小文字）。
+    repo: String,
+    /// 最初に見た時刻。
+    since: Timestamp,
+}
+
 /// 覚えのファイルの中身。サービスの再起動をまたいで「1回まで」を守るため、dot の記憶のフォルダの
 /// `stall_watch.json` に残す（Deck の保存の形は変えない）。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +283,9 @@ struct WatchFile {
     /// CI が通った PR を最初に見た時刻（`owner/repo#番号@head` ごと）。
     #[serde(default)]
     green: BTreeMap<String, Timestamp>,
+    /// 独立レビューが終わらずに止まっている PR（[`review_key`] ごと）。
+    #[serde(default)]
+    unread: BTreeMap<String, Unread>,
     /// 利用者に知らせた止まりの鍵。
     #[serde(default)]
     reported: BTreeSet<String>,
@@ -387,6 +418,7 @@ impl StallWatch {
         let mut plan = Plan::default();
         self.todo_stalls(now, inputs, &mut plan);
         let taken = self.session_stalls(state, now, inputs, &mut plan);
+        self.review_stalls(now, inputs, &mut plan);
         self.pr_stalls(state, now, inputs, &mut plan);
         self.left_stalls(state, now, inputs, &taken, &mut plan);
         self.rounds = self.rounds.saturating_add(1);
@@ -399,7 +431,7 @@ impl StallWatch {
     /// 開いている判断待ちに並べた止まりの鍵が分からなければ（覚えを失ったか、前の版が開いた）、行の文から
     /// 戻す。`lost`（覚えのファイルを失った）なら、知らせた印と時計も戻す。並べた止まりは、開いたときにもう
     /// 利用者に知らせる長さだけ続いていたので、時計もそこから続ける。題などが変わっていて行と合わないものは
-    /// 戻さない（閉じて出し直す）。サブエージェントの分と、「ほか N 件」に入って行のないものは戻せない（利用者が
+    /// 戻さない（閉じて出し直す）。サブエージェントと独立レビューの分と、「ほか N 件」に入って行のないものは戻せない（利用者が
     /// その知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。
     fn recall(&mut self, state: &StoredState, inputs: &Inputs<'_>, lost: bool) {
         let before = |at: Timestamp, secs: i64| {
@@ -474,7 +506,7 @@ impl StallWatch {
                         }
                     }
                 }
-                StallKind::Subagent => {}
+                StallKind::Subagent | StallKind::Review => {}
             }
             if lost {
                 self.file.reported.extend(keys.iter().cloned());
@@ -670,6 +702,52 @@ impl StallWatch {
         taken
     }
 
+    /// 独立レビューが終わらずに止まっている PR。head が変わっても、解けるまでは同じ止まりとして数える。
+    fn review_stalls(&mut self, now: Timestamp, inputs: &Inputs<'_>, plan: &mut Plan) {
+        let mut before = std::mem::take(&mut self.file.unread);
+        // 起動か再開のすぐあとでまだ見ていないリポジトリの分は、時計を止めず、解けたことにもしない。
+        for (key, seen) in before.extract_if(.., |_, seen| inputs.stuck.unseen.contains(&seen.repo))
+        {
+            let held = (seen.project.clone(), StallKind::Review, key.clone());
+            plan.held.push(held);
+            self.file.unread.insert(key, seen);
+        }
+        for pr in &inputs.stuck.prs {
+            let key = review_key(&pr.pr);
+            let since = before.remove(&key).map_or(now, |seen| seen.since);
+            let project = pr.project.clone();
+            let repo = pr.pr.repo();
+            let repo = format!("{}/{}", repo.owner, repo.name).to_ascii_lowercase();
+            let seen = Unread {
+                project,
+                repo,
+                since,
+            };
+            self.file.unread.insert(key.clone(), seen);
+            if since.secs_until(now) < REVIEW_STALL_SECS {
+                continue;
+            }
+            let (name, minutes) = (pr_name(&pr.pr), since.secs_until(now) / 60);
+            plan.stalls.push(Stall {
+                key,
+                project: pr.project.clone(),
+                kind: StallKind::Review,
+                line: one_line(&format!(
+                    "PR {name}（「{}」）: {minutes}分。{}",
+                    pr.title, pr.why
+                )),
+                work: None,
+                session: None,
+            });
+        }
+    }
+
+    /// 独立レビューの止まりとして知らせる PR か（CI が通った PR の方では数えない）。
+    fn told_unread(&self, item: &GitHubItem, now: Timestamp) -> bool {
+        let seen = self.file.unread.get(&review_key(item));
+        seen.is_some_and(|seen| seen.since.secs_until(now) >= REVIEW_STALL_SECS)
+    }
+
     fn pr_stalls(
         &mut self,
         state: &StoredState,
@@ -720,7 +798,10 @@ impl StallWatch {
                 let first = *self.file.green.entry(green_key.clone()).or_insert(now);
                 seen.insert(green_key);
                 // 同じ PR を2つの Track がつないでいても、1回だけ並べる。
-                if first.secs_until(now) < limit || !listed.insert(item.clone()) {
+                if first.secs_until(now) < limit
+                    || self.told_unread(&item, now)
+                    || !listed.insert(item.clone())
+                {
                     continue;
                 }
                 let what = match pr.state {
@@ -732,9 +813,10 @@ impl StallWatch {
                     project: track.project.clone(),
                     kind: StallKind::Pr,
                     line: format!(
-                        "{}: CI が通ってから{}分、{what}",
+                        "{}: CI が通ってから{}分、{what}{}",
                         pr_what(&item, head, track),
                         first.secs_until(now) / 60,
+                        review_what(state, &item, head),
                     ),
                     work: Some(work.clone()),
                     session: None,
@@ -945,6 +1027,31 @@ fn session_what(track: &Track, session: &AgentSession) -> String {
 fn pr_what(item: &GitHubItem, head: &str, track: &Track) -> String {
     let (name, short) = (pr_name(item), short_head(head));
     format!("PR {name}（「{}」、head {short}）", track.title)
+}
+
+/// 判断待ちの文は行で数えるので、1行にする。
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 独立レビューの止まりの鍵。
+fn review_key(item: &GitHubItem) -> String {
+    format!("review:{}", pr_name(item))
+}
+
+/// CI が通った PR の止まりの行に添える、独立レビューの様子（差し戻しか、見送りの理由）。
+fn review_what(state: &StoredState, item: &GitHubItem, head: &str) -> String {
+    let review = state.pr_reviews.iter().rev().find(|r| &r.pr == item);
+    let Some(review) = review.filter(|r| r.head_sha == head) else {
+        return String::new();
+    };
+    match (review.state, review.judgment.as_deref()) {
+        (PrReviewState::Declined, _) => format!("（{}）", review.state_label()),
+        (PrReviewState::Held, Some(why)) => {
+            format!("（{}：{}）", review.state_label(), one_line(why))
+        }
+        _ => String::new(),
+    }
 }
 
 /// セッションの止まりを見る Track（しまっていない、Todo か作業中の列）。
@@ -1355,6 +1462,7 @@ impl Service {
             .collect();
         let cloud = |id: &TrackId| cloud.contains(id);
         let configured = self.configured_projects();
+        let stuck = self.stuck_prs();
         let inputs = Inputs {
             todo: &todo,
             noticed: &noticed,
@@ -1365,6 +1473,7 @@ impl Service {
             moved_at: &moved_at,
             cloud: &cloud,
             configured: configured.as_deref(),
+            stuck: &stuck,
         };
         let (mut plan, left) = {
             let mut watch = lock(&self.stall_watch);
@@ -1638,8 +1747,17 @@ impl Service {
             let gone = !list
                 .iter()
                 .any(|s| own(&s.key) && file.reported.contains(&s.key));
-            if gone && *kind != StallKind::Subagent {
-                let reason = closed_reason(&open.ask, "並べた止まりが解けた", &uncounted);
+            // 止めた PR は知らせないと気づけないので、並べていない PR が増えたら、残っていても出し直す。利用の
+            // 上限などで次々に増えるときに鳴り続けないよう、前の知らせから1時間はあける。
+            let more = *kind == StallKind::Review
+                && open.created_at.secs_until(now) >= REVIEW_STALL_SECS
+                && list.iter().any(|s| !file.reported.contains(&s.key));
+            if (gone || more) && *kind != StallKind::Subagent {
+                let solved = match gone {
+                    true => "並べた止まりが解けた",
+                    false => "止まりが増えたので、出し直した",
+                };
+                let reason = closed_reason(&open.ask, solved, &uncounted);
                 self.close_unneeded_stall(&open.id, &reason, now);
                 replaced.insert(&open.id);
             }
@@ -1744,6 +1862,8 @@ impl Service {
 
 #[cfg(test)]
 mod tests {
+    use deck_api::PrReview;
+
     use super::*;
     use deck_api::{
         AgentSession, BindingTarget, Freshness, HostId, LinkOrigin, OwnedProcess, Ownership,
@@ -1856,6 +1976,7 @@ mod tests {
         held: bool,
         moved: HashMap<SessionId, Timestamp>,
         cloud: HashSet<TrackId>,
+        stuck: StuckPrs,
     }
 
     impl World {
@@ -1868,6 +1989,7 @@ mod tests {
                 held: false,
                 moved: HashMap::new(),
                 cloud: HashSet::new(),
+                stuck: StuckPrs::default(),
             }
         }
 
@@ -1895,6 +2017,7 @@ mod tests {
                     moved_at: &moved_at,
                     cloud: &cloud,
                     configured: None,
+                    stuck: &self.stuck,
                 },
             )
         }
@@ -2636,6 +2759,116 @@ mod tests {
         let plan = world.plan(&mut watch, &state, at(3 * 3600 + 60));
         assert_eq!(keys(&plan), ["pr:o/r#12:bbbbbbb"]);
         assert_eq!(watch.file.green.len(), 2);
+    }
+
+    fn stuck(repo: &str, number: u32) -> super::super::merge_queue::stuck::Stuck {
+        let repo = RepoRef {
+            owner: "o".into(),
+            name: repo.into(),
+        };
+        super::super::merge_queue::stuck::Stuck {
+            project: project(),
+            pr: GitHubItem::new(repo, IssueNumber(number)),
+            title: "題\n2行目".into(),
+            why: "読めない".into(),
+        }
+    }
+
+    /// 読めないリポジトリがあっても、ほかのリポジトリの独立レビューの止まりは知らせる。見ていない分は解けたことに
+    /// しない。長さはファイルに残す。
+    #[test]
+    fn a_stuck_review_is_reported_per_repository_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StoredState::default();
+        let mut world = World::new();
+        let mut watch = StallWatch::open(dir.path());
+        world.stuck.prs = vec![stuck("a", 1), stuck("b", 2)];
+        assert_eq!(world.plan(&mut watch, &state, at(0)), Plan::default());
+        // b をまだ見ていない間に、サービスを起動し直す。
+        world.stuck.prs = vec![stuck("a", 1), stuck("a", 3)];
+        world.stuck.unseen = HashSet::from(["o/b".to_owned()]);
+        let mut watch = StallWatch::open(dir.path());
+        let plan = world.plan(&mut watch, &state, at(3600));
+        assert_eq!(keys(&plan), ["review:o/a#1"]);
+        assert_eq!(
+            plan.stalls[0].line,
+            "PR o/a#1（「題 2行目」）: 60分。読めない"
+        );
+        assert_eq!(
+            plan.held,
+            [(project(), StallKind::Review, "review:o/b#2".to_owned())]
+        );
+        // 見えたら、続きから数える。設定から外したリポジトリの分は消える。
+        world.stuck.prs = vec![stuck("b", 2)];
+        world.stuck.unseen.clear();
+        let plan = world.plan(&mut watch, &state, at(3700));
+        assert_eq!(keys(&plan), ["review:o/b#2"]);
+        assert!(plan.held.is_empty() && watch.file.unread.len() == 1);
+    }
+
+    /// 独立レビューの止まりとして知らせる PR は、CI が通ったままの PR として重ねて知らせない。
+    #[test]
+    fn a_stuck_review_is_not_reported_twice() {
+        let state = StoredState {
+            tracks: vec![track("open", Column::InProgress, 1)],
+            works: vec![work(
+                1,
+                Some((11, PrState::Open, Some(CiState::Passed), "aaaaaaaa1")),
+            )],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.stuck.prs = vec![stuck("r", 11)];
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        assert_eq!(
+            keys(&world.plan(&mut watch, &state, at(3600))),
+            ["review:o/r#11"]
+        );
+    }
+
+    /// レビューを通るまで merge されないので、差し戻しか見送りなら、それを添えて知らせる。
+    #[test]
+    fn a_green_pr_stopped_by_its_review_is_reported_with_the_reason() {
+        let mut state = StoredState {
+            tracks: vec![track("open", Column::InProgress, 1)],
+            works: vec![work(
+                1,
+                Some((11, PrState::Open, Some(CiState::Passed), "aaaaaaaa1")),
+            )],
+            pr_reviews: vec![PrReview {
+                id: deck_api::PrReviewId("rv1".into()),
+                project: project(),
+                pr: GitHubItem::new(repo(), IssueNumber(11)),
+                title: "t".into(),
+                url: "u".into(),
+                base: "develop".into(),
+                head_sha: "aaaaaaaa1".into(),
+                state: PrReviewState::Held,
+                review: None,
+                judgment: Some("前の\nTrack を待つ".into()),
+                entry: None,
+                message: None,
+                text_print: None,
+                started_at: at(0),
+                updated_at: at(0),
+            }],
+            ..StoredState::default()
+        };
+        let line = |state: &StoredState| {
+            let mut watch = StallWatch::default();
+            let world = World::new();
+            world.plan(&mut watch, state, at(0));
+            let plan = world.plan(&mut watch, state, at(60 * 60));
+            plan.stalls[0].line.clone()
+        };
+        let held = "merge されないまま（キュー入りを見送り中：前の Track を待つ）";
+        assert!(line(&state).ends_with(held), "{}", line(&state));
+        state.pr_reviews[0].state = PrReviewState::Declined;
+        assert!(line(&state).ends_with("merge されないまま（レビューで差し戻し）"));
+        // 前の head の記録は添えない。
+        state.pr_reviews[0].head_sha = "old".into();
+        assert!(line(&state).ends_with("merge されないまま"));
     }
 
     #[test]
