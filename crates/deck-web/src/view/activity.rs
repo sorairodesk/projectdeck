@@ -11,7 +11,7 @@ use crate::activity::{self, ItemLayout};
 use crate::client;
 use crate::route;
 use crate::sync::Shared;
-use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
+use crate::view::small::{Show, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
 
 #[component]
@@ -98,7 +98,7 @@ pub fn ActivityPage(shared: Shared, project: ProjectId) -> impl IntoView {
 
     // 出来事が届いたら最初のページを取り直す。省通信の間は、最初の1回のあとは操作を待つ。
     effect(move |_| {
-        pulse.track();
+        follow(pulse);
         if saver.get() && tree.with_untracked(Option::is_some) {
             return;
         }

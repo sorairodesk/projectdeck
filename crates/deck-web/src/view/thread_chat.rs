@@ -21,7 +21,7 @@ use crate::view::markdown::markdown_view;
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::send_queue::{OutboxView, drain_outbox, drain_outbox_then, resume_on_connect};
-use crate::view::small::{For, Show, change_fn, click_fn, memo};
+use crate::view::small::{For, Show, change_fn, click_fn, follow, memo};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::thread_handoff::{ThreadHandoff, reconnects};
 use crate::view::time::{local_date, local_time};
@@ -61,7 +61,7 @@ pub fn ThreadChat(
     });
     let reconnected = reconnects(shared);
     let loaded = load(move || {
-        observed.track();
+        follow(observed);
         sent.track();
         // つながり直したら取り直す。
         reconnected.track();
@@ -142,7 +142,7 @@ pub fn ThreadChat(
     let shown = RwSignal::new(Shown::Chat);
     // ステップを見ている間は、セッションの状態が変わるたびに取り直す（進んでいるターンを映す）。
     let steps_shown = Signal::derive(move || {
-        observed.track();
+        follow(observed);
         shown.get() == Shown::Steps
     });
     let shown_tab = move |which: Shown, name: &'static str, title: &'static str| {

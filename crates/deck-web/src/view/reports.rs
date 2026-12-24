@@ -5,17 +5,17 @@
 //! （GitHub の Issue・PR か、Deck のスレッド）を開く。
 
 use deck_api::{
-    HistoryContent, HistoryItem, HistoryLineKind, ProjectHistory, ProjectId, ReportMediaKind,
-    ThreadPost, ThreadRoute,
+    HistoryContent, HistoryLineKind, ProjectHistory, ProjectId, ReportMediaKind, ThreadPost,
+    ThreadRoute,
 };
 use leptos::prelude::*;
 
 use crate::client;
 use crate::markdown::safe_external;
-use crate::reports::{self, Target};
+use crate::reports::{self, Row, Target};
 use crate::route;
 use crate::sync::Shared;
-use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Show, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
 
 #[component]
@@ -102,7 +102,7 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
 
     // 出来事が届いたら最初のページを取り直す。省通信の間は、最初の1回のあとは操作を待つ。
     effect(move |_| {
-        pulse.track();
+        follow(pulse);
         if saver.get() && history.with_untracked(Option::is_some) {
             return;
         }
@@ -134,25 +134,15 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
                 })
                 .map(|text| view! { <p class="weak">{text}</p> })
         }}
-        {move || {
-            history.with(|h| {
-                h.as_ref().filter(|h| !h.items.is_empty()).map(|h| {
-                    // 直前の行と同じスレッドへの報告なら、題をくり返さない。
-                    let mut previous: Option<deck_api::ThreadId> = None;
-                    let rows = h
-                        .items
-                        .iter()
-                        .map(|item| {
-                            let thread = reports::post_thread(item).cloned();
-                            let repeated = thread.is_some() && thread == previous;
-                            previous = thread;
-                            item_view(h, item.clone(), saver, repeated)
-                        })
-                        .collect_view();
-                    view! { <ol class="history" aria-label="進捗" data-ui="history">{rows}</ol> }
-                })
-            })
-        }}
+        <Show when=move || history.with(|h| h.as_ref().is_some_and(|h| !h.items.is_empty()))>
+            <ol class="history" aria-label="進捗" data-ui="history">
+                <For
+                    each=move || history.with(|h| h.as_ref().map(reports::rows).unwrap_or_default())
+                    key=|row| row.key.clone()
+                    children=move |row| item_view(row, saver)
+                />
+            </ol>
+        </Show>
         <Show when=move || history.with(|h| h.as_ref().is_some_and(|h| h.has_more))>
             <div class="actions history-older">
                 <button type="button" on:click=click_fn(move |_| load_older()) disabled=move || loading_older.get()>
@@ -173,23 +163,19 @@ fn line_label(kind: HistoryLineKind) -> &'static str {
     }
 }
 
-/// `repeated` は、直前の行と同じスレッドへの報告。題をくり返さない。
-fn item_view(
-    history: &ProjectHistory,
-    item: HistoryItem,
-    saver: Memo<bool>,
-    repeated: bool,
-) -> AnyView {
+fn item_view(row: Row, saver: Memo<bool>) -> AnyView {
+    let Row {
+        item,
+        title,
+        repeated,
+        ..
+    } = row;
     let time = local_time(item.at);
     let target = reports::target(&item);
     match item.content {
         HistoryContent::Line(line) => {
             let label = line_label(line.kind);
-            let title = line
-                .thread
-                .as_ref()
-                .filter(|_| repeated)
-                .and_then(|thread| reports::thread_title(history, thread));
+            let title = title.as_deref().filter(|_| repeated);
             let text = reports::without_repeated_title(&line.text, title).to_owned();
             // 報告の行には、書いた人（名乗り）を出す。名乗りのない投稿はそう書く（#373）。
             let author = (line.kind == HistoryLineKind::Post).then(|| {
@@ -216,9 +202,7 @@ fn item_view(
             view! { <li class="history-item">{row}</li> }.into_any()
         }
         HistoryContent::Post(post) => {
-            let title = reports::thread_title(history, &post.thread)
-                .unwrap_or("報告")
-                .to_string();
+            let title = title.unwrap_or_else(|| "報告".to_owned());
             let href = route::thread_href(&post.thread);
             let meta = format!(
                 "{time}{}",

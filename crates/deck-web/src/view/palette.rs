@@ -25,7 +25,7 @@ use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::answer::{hold_choice, is_pending, short_ask, undo_choice};
 use crate::view::quick_reply as quick_replies;
-use crate::view::small::{Show, change_fn, click_fn, effect, memo};
+use crate::view::small::{Show, change_fn, click_fn, effect, follow, memo};
 use crate::view::snooze as snoozing;
 use crate::view::time::now;
 use crate::{composer, quick_reply};
@@ -265,7 +265,7 @@ fn PaletteBody(
     });
     // 結果が変わったら、いちばん上を選び直す。
     effect(move |_| {
-        groups.track();
+        follow(groups);
         selected.try_set(0);
     });
     // 語と出た数が変わったら、記録に見せる（探す段のときだけ）。
@@ -322,7 +322,7 @@ fn PaletteBody(
     });
     // さばく段で次の判断待ちに移ったら、選ぶ先をいちばん上に戻す。
     effect(move |_| {
-        current.track();
+        follow(current);
         chosen.try_set(0);
     });
     let chosen_id = memo(move |_| {

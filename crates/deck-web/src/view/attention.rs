@@ -36,7 +36,7 @@ use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::explained::ExplainedGate;
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{answer, attention_keys, browser, cards, client, route, snooze};
@@ -622,7 +622,7 @@ pub(super) fn watch_seen(
     let watch = StoredValue::new_local(observer.map(|observer| (observer, on_resize)));
     effect(move |_| {
         // 開いた1件が替わると要素も替わることがある（右の欄）ので、見張り直す。描かれてから探す。
-        opened.track();
+        follow(opened);
         request_animation_frame(move || {
             let Some(root) = root() else {
                 return;
@@ -1191,7 +1191,7 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
         })
     });
     effect(move |_| {
-        open_ids.track();
+        follow(open_ids);
         spawn_local(async move {
             let result = client::fetch_resolved_attention()
                 .await

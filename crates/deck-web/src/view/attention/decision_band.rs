@@ -25,7 +25,7 @@ use crate::route;
 use crate::sort::SmallSort;
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
-use crate::view::small::{For, Show, effect, memo, spawn_local};
+use crate::view::small::{For, Show, effect, follow, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::{now, utc_offset_secs};
 
@@ -135,7 +135,7 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
         if open.with(Option::is_none) {
             return;
         }
-        open.track();
+        follow(open);
         spawn_local(async move {
             if let Ok(stats) = client::fetch_attention_stats(utc_offset_secs()).await {
                 answered.set(stats.budget.map(|budget| budget.answered_today));

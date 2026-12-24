@@ -5,7 +5,7 @@
 
 use deck_api::{
     HistoryContent, HistoryCursor, HistoryItem, HistoryLineKind, ProjectHistory, ProjectId,
-    ReportRoute, ThreadId, percent_encode,
+    ReportRoute, ThreadId, Timestamp, percent_encode,
 };
 
 use crate::route;
@@ -106,6 +106,89 @@ pub fn post_thread(item: &HistoryItem) -> Option<&ThreadId> {
     }
 }
 
+/// 画面の1行。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub key: RowId,
+    pub item: HistoryItem,
+    /// 項目が指すスレッドの題。
+    pub title: Option<String>,
+    /// 直前の行と同じスレッドへの報告。題をくり返さない。
+    pub repeated: bool,
+}
+
+/// 取り直しても同じ行かを見分ける値。中身が同じ行は作り直さず、再生中の動画や焦点を残す。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RowId {
+    at: Timestamp,
+    /// 投稿の ID か、行の元（URL かスレッド）。
+    source: String,
+    text: String,
+    title: Option<String>,
+    repeated: bool,
+    /// ほかがすべて同じ行の中で、何番目か。
+    nth: usize,
+}
+
+/// 履歴を、画面に出す行にする。
+pub fn rows(history: &ProjectHistory) -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::with_capacity(history.items.len());
+    let mut previous = None;
+    for item in &history.items {
+        let thread = post_thread(item);
+        let repeated = thread.is_some() && thread == previous;
+        previous = thread;
+        let title = match &item.content {
+            HistoryContent::Line(line) => line.thread.as_ref(),
+            HistoryContent::Post(post) => Some(&post.thread),
+        }
+        .and_then(|thread| thread_title(history, thread))
+        .map(str::to_owned);
+        let mut key = match &item.content {
+            HistoryContent::Line(line) => RowId {
+                at: item.at,
+                source: line
+                    .url
+                    .clone()
+                    .or_else(|| line.thread.as_ref().map(|t| t.0.clone()))
+                    .unwrap_or_default(),
+                text: line.text.clone(),
+                title: title.clone(),
+                repeated,
+                nth: 0,
+            },
+            // 上に同じスレッドの報告が増えても作り直さない（再生中の動画が止まる）。題が続けて出るだけで済む。
+            HistoryContent::Post(post) => RowId {
+                at: item.at,
+                source: post.id.0.clone(),
+                text: post.body.clone(),
+                title: title.clone(),
+                repeated: false,
+                nth: 0,
+            },
+        };
+        // 同じ時刻の行は続いて並ぶ。
+        key.nth = rows
+            .iter()
+            .rev()
+            .take_while(|row| row.key.at == key.at)
+            .filter(|row| {
+                RowId {
+                    nth: 0,
+                    ..row.key.clone()
+                } == key
+            })
+            .count();
+        rows.push(Row {
+            key,
+            item: item.clone(),
+            title,
+            repeated,
+        });
+    }
+    rows
+}
+
 /// 項目を押したときに開く先。GitHub の Issue か PR なら外の URL、スレッドなら Deck の中の `href`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -144,7 +227,7 @@ mod tests {
             "「段0」まとめた"
         );
     }
-    use deck_api::{HistoryLine, HistoryLineKind, Timestamp};
+    use deck_api::{HistoryLine, HistoryLineKind, ThreadPost};
 
     fn line(secs: i64, text: &str) -> HistoryItem {
         HistoryItem {
@@ -169,6 +252,48 @@ mod tests {
             has_more: next.is_some(),
             next_before: next.map(|n| HistoryCursor(n.into())),
         }
+    }
+
+    #[test]
+    fn a_row_keeps_its_key_when_newer_items_arrive() {
+        let shown = rows(&page(vec![line(3, "a"), line(1, "b")], None));
+        let fresh = rows(&page(
+            vec![line(5, "new"), line(3, "a"), line(1, "b")],
+            None,
+        ));
+        assert_eq!(shown[0].key, fresh[1].key);
+        assert_eq!(shown[1].key, fresh[2].key);
+    }
+
+    #[test]
+    fn rows_that_look_the_same_have_different_keys() {
+        let rows = rows(&page(
+            vec![line(1, "a"), line(1, "b"), line(1, "a"), line(1, "a")],
+            None,
+        ));
+        for (i, row) in rows.iter().enumerate() {
+            assert!(rows[i + 1..].iter().all(|other| other.key != row.key));
+        }
+    }
+
+    #[test]
+    fn a_post_is_not_remade_when_the_same_thread_reports_again_above_it() {
+        let post = |secs: i64, id: &str| {
+            let at = Timestamp::from_unix_secs(1_764_000_000 + secs).unwrap();
+            let post: ThreadPost = serde_json::from_value(serde_json::json!({
+                "id": id, "thread": "t1", "pos": 1, "body": "まとめた", "posted_at": at,
+            }))
+            .unwrap();
+            HistoryItem {
+                at,
+                content: HistoryContent::Post(post),
+            }
+        };
+        let shown = rows(&page(vec![post(1, "p1")], None));
+        let fresh = rows(&page(vec![post(2, "p2"), post(1, "p1")], None));
+        assert!(!shown[0].repeated && fresh[1].repeated);
+        assert_eq!(shown[0].key, fresh[1].key);
+        assert_ne!(fresh[0].key, fresh[1].key);
     }
 
     fn texts(history: &ProjectHistory) -> Vec<String> {

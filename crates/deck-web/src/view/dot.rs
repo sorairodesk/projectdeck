@@ -17,7 +17,7 @@ use crate::view::dot_channel::DotChannel;
 use crate::view::load::{Loaded, load};
 use crate::view::parts::{BackLink, PageHead, PageTitle};
 use crate::view::pick::Pick;
-use crate::view::small::{Show, click_fn, effect, memo};
+use crate::view::small::{Show, click_fn, effect, follow, memo};
 use crate::view::snooze as snoozing;
 use crate::view::time::local_time;
 use crate::view::ui_pick::{QuoteClose, QuotePane, Quotes};
@@ -76,8 +76,8 @@ pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
         let project = project.clone();
         move || {
             if !saver.get() {
-                asks.track();
-                pulse.track();
+                follow(asks);
+                follow(pulse);
             }
             let project = project.clone();
             async move { client::fetch_dot_report(&project).await }

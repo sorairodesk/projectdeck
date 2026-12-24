@@ -16,7 +16,7 @@ use crate::base::{ClientError, Connection};
 use crate::client;
 use crate::outbox::{Fetches, Outbox, Settled};
 use crate::sync::Shared;
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 順番待ちの持ち主。
@@ -32,6 +32,9 @@ async fn fetch(owner: &QueueOwner) -> Result<QueuedMessageList, ClientError> {
         QueueOwner::Coordinator(id) => client::fetch_coordinator_queue(id).await,
     }
 }
+
+/// 全体の版が進んでから、一覧を取り直すまで。
+const SOON_MS: i32 = 2_000;
 
 /// 順番待ちの一覧。空なら何も出さない。
 #[component]
@@ -87,11 +90,28 @@ pub fn QueuedMessages(
         refetch();
         now
     });
+    // 版はどの企画の出来事でも進み、エージェントが並んで動く間は1秒に何度も変わる。そのたびに取らず、
+    // 少し待って、その間の分を1回にまとめる。
+    let soon = StoredValue::new(false);
+    let refetch_soon = move || {
+        if soon.get_value() {
+            return;
+        }
+        soon.set_value(true);
+        spawn_local(async move {
+            client::sleep(SOON_MS).await;
+            soon.try_set_value(false);
+            // 待つ間に空になっていれば（会話の発言で先に取り直したなど）、取らない。
+            if items.try_with_untracked(Vec::is_empty) == Some(false) {
+                refetch();
+            }
+        });
+    };
     let rev = memo(move |_| shared.snapshot.with(|s| s.as_ref().map(|s| s.rev)));
     effect(move |seen: Option<()>| {
-        rev.track();
+        follow(rev);
         if seen.is_some() && !items.with_untracked(Vec::is_empty) {
-            refetch();
+            refetch_soon();
         }
     });
 
@@ -103,7 +123,7 @@ pub fn QueuedMessages(
             .with(|c| c.messages().last().map(|m| (m.session.clone(), m.seq)))
     });
     effect(move |seen: Option<()>| {
-        last_seq.track();
+        follow(last_seq);
         if seen.is_some() && !items.with_untracked(Vec::is_empty) {
             refetch();
         }

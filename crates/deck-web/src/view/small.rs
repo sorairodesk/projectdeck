@@ -29,6 +29,15 @@ pub fn memo<T: PartialEq + Send + Sync + 'static>(
     boxed(Box::new(fun))
 }
 
+/// 値は使わず、`memo` が変わったことだけを追う（取り直しのきっかけなど）。
+///
+/// `.track()` では追わない。`Memo` は値を読まれるまで計算されず、計算されるまで元の信号とつながらないので、
+/// ほかに読む所がないと、元の信号が変わっても届かない。ここでは値を読んで、必ずつなぐ。
+#[track_caller]
+pub fn follow<T: Send + Sync + 'static>(memo: Memo<T>) {
+    memo.with(|_| ());
+}
+
 /// `Effect::new`。
 #[track_caller]
 pub fn effect<T: 'static>(fun: impl FnMut(Option<T>) -> T + 'static) -> Effect<LocalStorage> {
