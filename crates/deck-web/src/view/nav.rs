@@ -466,7 +466,7 @@ fn MoreMenu(
             {menu_link(Tab::QuickReplies, "quick-replies", route::QUICK_REPLIES_HREF, "定型文")}
             <ThemeSwitch />
         </section>
-        <DeviceMenu />
+        <DeviceMenu shared=shared />
         <CloudMenu snapshot=shared.snapshot />
         <section>
             <h2>"通信と取得"</h2>
