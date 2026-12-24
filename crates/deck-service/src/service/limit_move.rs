@@ -130,7 +130,7 @@ pub(super) fn still_stopped(
 }
 
 /// ターンの途中か、これから始まるか。
-fn in_motion(session: &AgentSession) -> bool {
+pub(super) fn in_motion(session: &AgentSession) -> bool {
     matches!(
         session.state,
         SessionState::Working

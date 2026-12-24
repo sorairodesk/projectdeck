@@ -35,8 +35,7 @@ pub(super) mod reason {
     pub(crate) const LIMIT_WAITS: &str =
         "利用枠が切れて止まり、枠が戻ったら同じ会話で続けるので、そのままにした";
     pub(crate) const WORK_FINISHED: &str = "Track が Done かしまわれているので、そのままにした";
-    pub(crate) const USER_MOVED: &str =
-        "ターンの途中で止まったが、続きを頼む前に利用者が発言したか閉じたので、頼んでいない";
+    pub(crate) const USER_MOVED: &str = "ターンの途中で止まったが、続きを頼む前に利用者が発言したか、閉じたか、同じ作業を新しく始めたので、頼んでいない";
     pub(crate) const ASKED: &str =
         "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした";
     pub(crate) const ASKED_DOT: &str = "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。dot には止まったことだけ知らせた";

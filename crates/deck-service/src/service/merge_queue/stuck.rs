@@ -9,7 +9,8 @@
 //! - `merge:held` が付いたまま、Deck が読まない PR に変わった（[`super::gate`]。Track を Done にした、など）。
 //! - レビューは通ったのに、キューから外れて `merge:held` だけが残っている。
 //!
-//! 差し戻しは作業セッションに知らせ、決まりの見送りはカードに出ているので、入れない。Draft はまだ merge する
+//! 差し戻しは作業セッションに知らせ、決まりの見送りはカードに出ているので、入れない。ただし、前の head に戻した PR
+//! では、カードに別の head の記録が出るので、どちらも入れる。Draft はまだ merge する
 //! ものではないので、入れない。
 
 use std::collections::{HashMap, HashSet};
@@ -18,7 +19,7 @@ use deck_api::PrReviewState;
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
-use super::withdraw::{held, last_entry, latest_review, not_ours};
+use super::withdraw::{entries_of_head, held, latest_review, not_ours};
 use super::*;
 
 /// 進まないかもしれない PR の1件。
@@ -52,12 +53,20 @@ fn why(
     if pr.state != PrState::Open || not_ours(state, config, pr) {
         return None;
     }
-    // 利用者がカードから外した件は `Removed` で、レビューの記録は「入れた」のまま。自分で外したので知らせない。
-    let review = latest_review(state, config, pr)
-        .filter(|r| r.head_sha == pr.head_sha && r.state != PrReviewState::Closed);
-    let entered = review.is_some_and(|r| r.state == PrReviewState::Enqueued);
-    let last = last_entry(state, config, pr).map(|entry| entry.state);
-    if entered && last == Some(MergeQueueState::Removed) {
+    let of_head = |r: &&PrReview| {
+        same_repo(r.pr.repo(), &config.repo)
+            && r.pr.number().0 == pr.number
+            && r.base == config.base
+            && r.head_sha == pr.head_sha
+            && r.state != PrReviewState::Closed
+    };
+    let here = state.pr_reviews.iter().rev().find(of_head);
+    // 利用者がこの head をカードから外した件は `Removed` で、レビューの記録は「入れた」のまま。自分で外したので
+    // 知らせない。
+    if here.is_some_and(|r| {
+        r.state == PrReviewState::Enqueued
+            && entries_of_head(state, config, pr, r).any(|e| e.state == MergeQueueState::Removed)
+    }) {
         return None;
     }
     if !config.auto_enqueue {
@@ -68,13 +77,22 @@ fn why(
         return held(pr).then(|| format!("Deck が読まない PR になった（{why}）"));
     }
     const WAITS: &str = "レビューの順番を待っている";
-    let Some(review) = review else {
+    let Some(review) = here else {
         return Some(WAITS.into());
     };
     let message = || review.message.clone().unwrap_or("レビュー中".into());
+    // 前の head に戻した PR のカードには、あとから読んだ別の head の記録が出る。差し戻しや見送りも、ここで知らせる。
+    let returned = latest_review(state, config, pr).is_some_and(|latest| latest.id != review.id);
     match review.state {
         PrReviewState::Reviewing | PrReviewState::Judging => Some(message()),
         PrReviewState::Declined if super::reread::wanted(review, pr) => Some(WAITS.into()),
+        PrReviewState::Declined if returned => {
+            Some("前にレビューで差し戻した変更に戻っている".into())
+        }
+        PrReviewState::Held if returned => Some(review.judgment.clone().unwrap_or_else(message)),
+        PrReviewState::Enqueued if returned && !pr.auto_merge => {
+            Some("前にレビューを通した変更に戻ったが、キューに入れ直せていない".into())
+        }
         PrReviewState::Enqueued if held(pr) => {
             Some("レビューは通ったが、キューから外れて `merge:held` が残っている".into())
         }

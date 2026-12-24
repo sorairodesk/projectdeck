@@ -30,13 +30,16 @@ use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::attention_stale::same_work;
 use super::bot_control::Opening;
 use super::bot_send::track_repos;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::dot_writes::DotWrite;
+use super::limit_move::in_motion;
 use super::merge_queue::notices::repo_key;
+use super::restart_record::reason;
 use super::worker_report::Reading;
-use super::{Service, conflict, invalid, lock, stall_watch};
+use super::{Service, conflict, invalid, is_ended, lock, stall_watch};
 
 /// 記録のファイル（`<data_dir>` の下）。
 pub(crate) const TRACK_ATTEMPTS_FILE: &str = "track-attempts.json";
@@ -514,8 +517,8 @@ impl Service {
         }
     }
 
-    /// 利用者が画面から作業を始めた。その Track の回数を 0 に戻す。止めていたなら、前の会話に待たせていた続きは
-    /// 頼まない。新しい会話と、同じ作業を同時に進めてしまう。
+    /// 利用者が画面から作業を始めた。その Track の回数を 0 に戻す。止めていたなら、同じ作業の前の会話に待たせていた
+    /// 続きと bot の発言は渡さない。新しい会話と、同じ作業を同時に進めてしまう。
     pub(super) fn user_started(&self, runtime: &dyn AgentRuntime, session: &AgentSession) {
         if session.role != Some(SessionRole::Work)
             || lock(&self.track_attempts).file.tracks.is_empty()
@@ -525,13 +528,20 @@ impl Service {
         let Ok(state) = lock(&self.inner).store.state() else {
             return;
         };
+        // Issue に紐づかない会話なら、Track の作業をまとめて引き受けたとみなす。
+        let whole = !state
+            .bindings
+            .iter()
+            .any(|b| b.session == session.id && matches!(b.target, BindingTarget::Work(_)));
         let mut close = Vec::new();
         for track in tracks_of(&state, &session.id) {
             if self.track_stopped(&track) {
                 for other in state.sessions.iter().map(|other| &other.id) {
-                    if other != &session.id && tracks_of(&state, other).contains(&track) {
-                        self.drop_continuation(runtime, other);
-                        lock(&self.dot_workers).drop_interrupted(other);
+                    if other != &session.id
+                        && tracks_of(&state, other).contains(&track)
+                        && (whole || same_work(&state, other, &session.id))
+                    {
+                        self.leave_to_new_session(runtime, &state, &track, other);
                     }
                 }
             }
@@ -540,6 +550,69 @@ impl Service {
         for id in close {
             self.close_attempt_stop(id);
         }
+    }
+
+    /// `old` の作業を、利用者が始めた新しい会話に任せる。
+    fn leave_to_new_session(
+        &self,
+        runtime: &dyn AgentRuntime,
+        state: &StoredState,
+        track: &TrackId,
+        old: &SessionId,
+    ) {
+        if self.drop_continuation(runtime, old) {
+            self.record_restart_handling(old, RestartAction::Left, reason::USER_MOVED);
+        }
+        let dropped = self
+            .user_moved(old)
+            .and_then(|()| self.drop_waiting_bot_messages(old));
+        let count = match dropped {
+            Ok(count) => count,
+            Err(error) => {
+                eprintln!("deck-service: {old} に待たせていた続きを取り消せない: {error}");
+                return;
+            }
+        };
+        let Some(track) = state.tracks.iter().find(|t| &t.id == track) else {
+            return;
+        };
+        if count > 0
+            && let Some(dot) = self.project_dot_origin(&track.project)
+        {
+            let text = format!(
+                "{WORKER_NOTICE}失敗が続いて止めていた Track「{}」（ID {}）の作業を、利用者が画面から新しく始めました。\
+                 前の会話（ID {old}）に送って順番を待っていた発言 {count} 件は、同じ作業が2つ動かないように取り消しました。\
+                 重ねて始めないでください。",
+                track.title, track.id
+            );
+            self.push_dot_result(&dot, track_repos(track), text);
+        }
+    }
+
+    /// 再開したあと、bot に頼まなくても進むもの：自動の開始、ホストの空きか次のアカウントを待つ開始と、動いているか、
+    /// 続きか発言を待たせている作業のセッション。
+    fn going_on(&self, state: &StoredState, track: &Track) -> Vec<String> {
+        let mut going = Vec::new();
+        let auto = track.auto_start.as_ref();
+        if auto.is_some_and(|auto| auto.started.is_none()) {
+            going.push("自動で始める作業".to_owned());
+        }
+        if lock(&self.start_queue).contains(&track.id) {
+            going.push("順番を待っている開始".to_owned());
+        }
+        for session in &state.sessions {
+            let id = &session.id;
+            let work = session.role == Some(SessionRole::Work) && !is_ended(session.state);
+            if work
+                && tracks_of(state, id).contains(&track.id)
+                && (in_motion(session)
+                    || lock(&self.dot_workers).is_interrupted(id)
+                    || self.limit_move_unsent(id))
+            {
+                going.push(format!("作業のセッション（ID {id}）"));
+            }
+        }
+        going
     }
 
     /// 記録を今の状態に合わせる：PR が merge された・終わった Track の記録を捨て、判断待ちの答えを読み、まだ
@@ -643,10 +716,21 @@ impl Service {
             return;
         };
         if resumes && let Some(dot) = self.project_dot_origin(&track.project) {
+            // もう進むものを bot にも頼むと、同じ作業が2つ動く（#1593）。
+            let going = self.going_on(state, track);
+            let next = match going.is_empty() {
+                false => format!(
+                    "bot が頼まなくても進むもの: {}。同じ作業を重ねて start_track_session や send_to_session で頼まないで\
+                     ください。この Track にほかの止まった作業があるときだけ、前の失敗のわけを read_session で確かめて、\
+                     それを続けてください。",
+                    going.join("、")
+                ),
+                true => "前の失敗のわけを read_session で確かめ、同じことを繰り返さない頼み方にしてから、\
+                         start_track_session か send_to_session で続けてください。"
+                    .to_owned(),
+            };
             let text = format!(
-                "{WORKER_NOTICE}失敗が続いて止めていた Track「{}」（ID {}）について、利用者が再開を選びました。\
-                 前の失敗のわけを read_session で確かめ、同じことを繰り返さない頼み方にしてから、start_track_session か \
-                 send_to_session で続けてください。",
+                "{WORKER_NOTICE}失敗が続いて止めていた Track「{}」（ID {}）について、利用者が再開を選びました。{next}",
                 track.title, track.id
             );
             self.push_dot_result(&dot, track_repos(track), text);
