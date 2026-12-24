@@ -431,6 +431,7 @@ fn adapter_failure_is_an_entry_error_and_recovers_only_a_confirmed_unresolved_re
     let opts = || Opts {
         faults: CodexFaults {
             adapter_failure: true,
+            ..CodexFaults::default()
         },
         ..Opts::default()
     };
@@ -838,6 +839,7 @@ fn session_error_mapping_covers_every_internal_error_with_zero_consumption() {
     // AdapterFailure：照合後・期限前・消費前。
     let (mut s, id, fp) = direct_session(CodexFaults {
         adapter_failure: true,
+        ..CodexFaults::default()
     });
     assert_eq!(
         s.answer_approval(&ans(&id, &fp, 1), now).unwrap_err(),
@@ -923,6 +925,9 @@ impl<R: AgentRuntime> AgentRuntime for Counting<R> {
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         self.inner.drain_events()
     }
+    fn drain_signals(&mut self) -> Vec<deck_agent::ExecutorSignal> {
+        self.inner.drain_signals()
+    }
     fn live_sessions(&self) -> Vec<SessionId> {
         self.inner.live_sessions()
     }
@@ -946,6 +951,28 @@ impl<R: AgentRuntime> AgentRuntime for Counting<R> {
     }
 }
 
+/// Pool がほかの操作の中で取り込んだ合図も、それより前の出来事を渡すまで見せない。
+#[test]
+fn pool_shows_a_signal_only_after_the_events_before_it() {
+    let opts = Opts::default();
+    let launcher = launcher(&opts);
+    let runtime = runtime_for(&launcher, &Arc::default(), &Arc::default(), &opts);
+    let mut pool = ProcessPool::new(runtime, PoolLimits::default(), HostId("host".into()));
+    let id = pool.start(spec(Some("go"))).unwrap().id;
+    launcher.worlds.lock().unwrap()[0].settle("turn/start");
+    std::thread::sleep(Duration::from_millis(50));
+    // 発言を渡すと、中の出来事も取り込む。
+    pool.send(&id, "next").unwrap();
+    assert_eq!(pool.drain_signals(), []);
+    let events = pool.drain_events();
+    let said = |event: &&DeckEvent| matches!(event, DeckEvent::MessageAppended(_));
+    assert_eq!(events.iter().filter(said).count(), 2);
+    let signals = pool.drain_signals();
+    assert!(
+        matches!(&signals[..], [deck_agent::ExecutorSignal::Ready { session, .. }] if *session == id)
+    );
+}
+
 #[test]
 fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
     let opts = Opts::default();
@@ -962,14 +989,13 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
         idle_stop_secs: None,
     };
     let mut pool = ProcessPool::new(counting, limits, HostId("host".into()));
-    let started = pool.start(spec(Some("go"))).unwrap();
+    let (started, mut events) = start_ready(&mut pool, spec(Some("go"))).unwrap();
     let world = launcher.worlds.lock().unwrap()[0].clone();
     world.settle("turn/start");
     world.push_json(
         json!({"id": 7, "method": "item/commandExecution/requestApproval",
         "params": {"threadId":"th1","turnId":"tu1","itemId":"i","command":"ls","cwd":work()}}),
     );
-    let mut events = Vec::new();
     wait("カード", || {
         events.extend(pool.drain_events());
         events

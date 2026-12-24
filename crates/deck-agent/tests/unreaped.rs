@@ -8,11 +8,10 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, ClaudeCodeExecutor, ClaudeRuntime, CliChild, CliInput, CliLauncher,
-    CliReader, CliWriter, Executor, ExecutorSession, Fence, HeldChild, ImageInput, LaunchFailure,
-    LaunchSpec, PermissionDecision, PoolLimits, ProcessExit, ProcessPool, Readiness, SessionOutput,
-    StartFrom, StartedBy, StopPort,
+    CliReader, CliWriter, Executor, ExecutorSession, Fence, HeldChild, LaunchFailure, LaunchSpec,
+    PoolLimits, ProcessExit, ProcessPool, StartFrom, StartedBy, StopPort,
 };
-use deck_api::{AgentSession, DeckEvent, HostId, SessionId, SessionState, Timestamp, TurnId};
+use deck_api::{DeckEvent, HostId, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
 
 const GRACE: Duration = Duration::from_millis(50);
@@ -74,8 +73,6 @@ enum Fail {
     Launch,
     /// 止めておいた子の開始を許可できない。
     Release,
-    /// 持ったあと、準備の確認で断る（最初の発言は送らない）。
-    Ready,
     /// 持ったあと、最初の発言を書けない。
     Write,
 }
@@ -124,7 +121,7 @@ impl Launcher {
     }
 }
 
-/// Claude Code の実行役。[`Fail::Ready`] の間だけ、準備の確認で断るセッションを作る。
+/// Claude Code の実行役。子孫を見張るかを、台本で決める。
 #[derive(Debug, Clone, Default)]
 struct Plans(Arc<Mutex<Plan>>);
 
@@ -151,60 +148,7 @@ impl Executor for Plans {
         host: HostId,
         pid: u32,
     ) -> Box<dyn ExecutorSession> {
-        let session = ClaudeCodeExecutor.session(spec, id, host, pid);
-        match self.0.lock().unwrap().fail {
-            Some(Fail::Ready) => Box::new(Refused(session)),
-            _ => session,
-        }
-    }
-}
-
-struct Refused(Box<dyn ExecutorSession>);
-
-impl ExecutorSession for Refused {
-    fn readiness(&self) -> Readiness {
-        Readiness::Rejected
-    }
-    fn snapshot(&self) -> AgentSession {
-        self.0.snapshot()
-    }
-    fn exit_code(&self) -> Option<Option<i32>> {
-        self.0.exit_code()
-    }
-    fn busy(&self) -> bool {
-        self.0.busy()
-    }
-    fn set_closing(&mut self) {
-        self.0.set_closing();
-    }
-    fn started(&mut self, now: Timestamp) -> SessionOutput {
-        self.0.started(now)
-    }
-    fn send(
-        &mut self,
-        _: &str,
-        _: &[ImageInput],
-        _: TurnId,
-        _: Timestamp,
-    ) -> Result<(bool, SessionOutput), AgentError> {
-        unreachable!("断った実行に送った")
-    }
-    fn answer_permission(
-        &mut self,
-        id: &str,
-        decision: PermissionDecision,
-        now: Timestamp,
-    ) -> Result<SessionOutput, AgentError> {
-        self.0.answer_permission(id, decision, now)
-    }
-    fn interrupt(&mut self, id: &str, now: Timestamp) -> Result<SessionOutput, AgentError> {
-        self.0.interrupt(id, now)
-    }
-    fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput {
-        self.0.line(line, now)
-    }
-    fn exit(&mut self, code: Option<i32>, now: Timestamp) -> SessionOutput {
-        self.0.exit(code, now)
+        ClaudeCodeExecutor.session(spec, id, host, pid)
     }
 }
 
@@ -696,18 +640,18 @@ fn state(events: &[DeckEvent], id: &SessionId) -> Option<SessionState> {
 #[test]
 fn a_child_left_by_a_failed_start_keeps_its_slot() {
     // 最初の発言まで送るのは、すぐ起こす道だけ。
-    let fails = [Fail::Launch, Fail::Release, Fail::Ready, Fail::Write];
+    let fails = [Fail::Launch, Fail::Release, Fail::Write];
     a_left_child_keeps_its_slot("start", &fails);
 }
 
 #[test]
 fn a_child_left_by_a_queued_start_keeps_its_slot() {
-    a_left_child_keeps_its_slot("queue", &[Fail::Launch, Fail::Release, Fail::Ready]);
+    a_left_child_keeps_its_slot("queue", &[Fail::Launch, Fail::Release]);
 }
 
 #[test]
 fn a_child_left_by_waking_a_parked_chat_keeps_its_slot() {
-    a_left_child_keeps_its_slot("send", &[Fail::Launch, Fail::Release, Fail::Ready]);
+    a_left_child_keeps_its_slot("send", &[Fail::Launch, Fail::Release]);
 }
 
 fn a_left_child_keeps_its_slot(path: &str, fails: &[Fail]) {

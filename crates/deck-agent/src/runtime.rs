@@ -12,20 +12,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, TurnId};
 
 use approvals::track_events;
+use prepare::Preparation;
 use reclaim::Reclaim;
 
 use crate::{
     AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, CliChild, CliInput,
-    CliLauncher, CliReader, CliWriter, ExecutorRoute, ExecutorSession, ExitProof, Fence, FencedWhy,
-    ImageInput, LaunchFailure, LaunchGeneration, LaunchKind, LaunchPreparationError,
-    LaunchPreparationRequest, LaunchSpec, LimitSeen, Observation, OutsideNote, PauseStop,
-    PauseView, PermissionDecision, ProcessCliLauncher, ProcessExit, Readiness, ReadinessStage,
-    Registered, Registration, ResumeBinding, SessionOutput, StartFrom, StartedBy, StartedSession,
-    StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT, input::InputThread, scope_digest,
-    stop_port::NEVER_LAUNCHED,
+    CliLauncher, CliReader, CliWriter, ExecutorRoute, ExecutorSession, ExecutorSignal, ExitProof,
+    Fence, FencedWhy, ImageInput, LaunchFailure, LaunchGeneration, LaunchKind,
+    LaunchPreparationError, LaunchPreparationRequest, LaunchSpec, LimitSeen, Observation,
+    OutsideNote, PauseStop, PauseView, PermissionDecision, ProcessCliLauncher, ProcessExit,
+    Readiness, ReadinessStage, Registered, Registration, ResumeBinding, SessionOutput, StartFrom,
+    StartedBy, StartedSession, StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT,
+    input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
 };
 
 mod approvals;
+mod prepare;
 mod reclaim;
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
@@ -200,9 +202,11 @@ pub struct CliRuntime<L: CliLauncher = ProcessCliLauncher> {
     /// 終わりを確かめるまで持ち続ける子（[`AgentRuntime::unreaped`]）。
     unreaped: HashMap<SessionId, Unreaped<L::Writer>>,
     events: Sinks,
-    received: Receiver<DeckEvent>,
+    received: Receiver<Sent>,
     spans_received: Receiver<TraceSpan>,
     limits_received: Receiver<LimitSeen>,
+    /// 出来事と一緒に取り出した合図。
+    signals: Vec<ExecutorSignal>,
     /// 手放したプロセスの、まだ取り出されていない止まった知らせ（#1237）。
     stops: Vec<PauseStop>,
     /// 終わらせたあと、子孫が残っていないと cgroup で確かめたセッション（#1237）。
@@ -232,9 +236,21 @@ pub type ClaudeRuntime<L = ProcessCliLauncher> = CliRuntime<L>;
 /// 子プロセスを読むスレッドから、出来事・実行の記録・利用枠の知らせを渡す先。
 #[derive(Clone)]
 struct Sinks {
-    events: Sender<DeckEvent>,
+    events: Sender<Sent>,
     spans: Sender<TraceSpan>,
     limits: Sender<LimitSeen>,
+}
+
+/// 出来事と合図。1本の列にして、出した順に取り出す。
+enum Sent {
+    Event(Box<DeckEvent>),
+    Signal(ExecutorSignal),
+}
+
+impl Sinks {
+    fn signal(&self, signal: ExecutorSignal) {
+        let _ = self.events.send(Sent::Signal(signal));
+    }
 }
 
 impl<L: CliLauncher> CliRuntime<L>
@@ -263,6 +279,7 @@ where
             received,
             spans_received,
             limits_received,
+            signals: Vec::new(),
             stops: Vec::new(),
             emptied: HashSet::new(),
             stop_port: None,
@@ -376,43 +393,6 @@ where
     pub fn with_reap_limit(mut self, limit: Duration) -> Self {
         self.reap_limit = limit;
         self
-    }
-
-    /// Ready になるまで待つ。Claude は起動した時点で Ready。拒否・期限切れなら子を回収する側（呼び出し元）が
-    /// `close` するので、ここは理由を返すだけ（未送信のまま初回の発言を送らない）。
-    fn wait_ready(&self, session: &SessionId, started_at: Instant) -> Result<(), AgentError> {
-        let handle = self.handle(session)?;
-        let mut stage_since = (ReadinessStage::Initialize, started_at, self.init_timeout);
-        loop {
-            // 一度に読む。分けて読むと、断って終わった実行を「準備の前に終わった」と取り違えることがある。
-            let (readiness, exited) = {
-                let machine = lock(&handle.machine);
-                (machine.readiness(), machine.exit_code().is_some())
-            };
-            match readiness {
-                Readiness::Ready => return Ok(()),
-                Readiness::Rejected => {
-                    return Err(AgentError::Spawn(
-                        "起動を断った: 契約・版・認証・権限の確認に合わなかった".into(),
-                    ));
-                }
-                Readiness::Initializing(stage) => {
-                    if exited {
-                        return Err(AgentError::Spawn("準備の前にプロセスが終わった".into()));
-                    }
-                    if stage != stage_since.0 {
-                        stage_since = (stage, Instant::now(), self.rpc_timeout);
-                    }
-                    if stage_since.1.elapsed() >= stage_since.2 {
-                        // 結果不明の要求は再送しない。初期化の期限切れは起動の失敗。
-                        return Err(AgentError::Spawn(format!(
-                            "初期化の期限切れ（{stage:?}）。起動を止めた"
-                        )));
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
     }
 
     fn handle(&self, session: &SessionId) -> Result<&Handle<L::Writer>, AgentError> {
@@ -539,19 +519,6 @@ where
         }
     }
 
-    /// 起動の途中で失敗したセッションを終わらせる。Codex は、Deck が閉じたのではなく失敗として終わる。
-    fn abandon_start(&mut self, session: &SessionId) {
-        let handle = self.sessions.get_mut(session);
-        let Some(handle) = handle.filter(|handle| handle.sup.reclaim.is_some()) else {
-            let _ = self.close(session);
-            return;
-        };
-        handle.closed = true;
-        handle.input.close();
-        reclaim::begin(&handle.sup, false);
-        let _ = self.wait_reclaimed(session, None);
-    }
-
     /// 元の世代の回収を始めたあとは、新しい入力を受けない（stdin は閉じ、子は止まる途中）。
     fn refuse_while_reaping(&self, session: &SessionId) -> Result<(), AgentError> {
         let handle = self.handle(session)?;
@@ -564,14 +531,15 @@ where
         })
     }
 
-    /// 子に終わりを頼む。終わりは待たない。`wait` なら、中断の行を書き終えるのは待つ。
+    /// 子に終わりを頼む。終わりは待たない。`wait` なら、中断の行を書き終えるのは待つ。Codex は、作業中でなくても、
+    /// 書き込みが壊れていても、判断待ちを閉じて「終わらせている途中」にする（壊れていれば、行は捨てられる）。
     fn begin_shutdown(&self, handle: &Handle<L::Writer>, wait: bool) {
         let busy = {
             let mut machine = lock(&handle.machine);
             machine.set_closing();
             machine.busy() && machine.exit_code().is_none()
         };
-        if busy && !handle.input.unknown() {
+        if handle.sup.reclaim.is_some() || (busy && !handle.input.unknown()) {
             // stdin を閉じるだけだと今のターンの終わりを待つので、先に止める。
             let replies = new_uuid().and_then(|id| {
                 let mut machine = lock(&handle.machine);
@@ -856,7 +824,9 @@ where
                 None => self.launcher.launch_held(&spec),
                 Some(_) => {
                     let executor = self.launcher.executor();
-                    executor.recheck_launch(&spec, &prepared).map_err(refused)?;
+                    if let Some(recheck) = executor.launch_recheck(&spec, &prepared) {
+                        recheck().map_err(refused)?;
+                    }
                     self.launcher.launch_prepared(&spec, &prepared)
                 }
             };
@@ -1071,22 +1041,20 @@ where
             },
         );
         if let Some(error) = write_failed {
-            self.abandon_start(&id);
+            let _ = self.close(&id);
             return Err(error);
         }
-        // 準備ができるまで（Codex：initialize → 認証 → 設定の読み返し → thread → もう一度読み返し）、初回の発言も
-        // 送らない。起こした後に入力が変わっていないかも、その前に見る。
-        let ready = self.wait_ready(&id, started_at);
-        let ready = ready.and_then(|()| match prepared.program {
-            None => Ok(()),
-            Some(_) => {
-                let executor = self.launcher.executor();
-                executor.recheck_launch(&spec, &prepared).map_err(refused)
-            }
-        });
-        if let Err(error) = ready {
-            self.abandon_start(&id);
-            return Err(error);
+        // 準備ができるのを待たない実行役（Codex）では、最初の発言も、準備ができてから見張りが渡す。
+        if let Some(recheck) = self.launcher.executor().launch_recheck(&spec, &prepared) {
+            let todo = Preparation {
+                recheck,
+                prompt: spec.prompt.take(),
+                started_at,
+                init_timeout: self.init_timeout,
+                rpc_timeout: self.rpc_timeout,
+            };
+            let (sup, session) = (self.handle(&id)?.sup.clone(), id.clone());
+            thread::spawn(move || prepare::watch(&sup, session, todo));
         }
         if let Some(prompt) = &spec.prompt
             && let Err(error) = self.send(&id, prompt)
@@ -1097,7 +1065,7 @@ where
             {
                 let _ = lock(&handle.child).kill_group();
             }
-            self.abandon_start(&id);
+            let _ = self.close(&id);
             return Err(error);
         }
         let pid = self.handle(&id)?.pid;
@@ -1282,7 +1250,13 @@ where
             done && !handle.reclaimed
         });
         let ended: Vec<SessionId> = ended.map(|(id, _)| id.clone()).collect();
-        let events = self.received.try_iter().collect();
+        let mut events = Vec::new();
+        for sent in self.received.try_iter() {
+            match sent {
+                Sent::Event(event) => events.push(*event),
+                Sent::Signal(signal) => self.signals.push(signal),
+            }
+        }
         if let Some(hook) = &self.after_collect_hook {
             hook();
         }
@@ -1308,6 +1282,10 @@ where
 
     fn drain_limits(&mut self) -> Vec<LimitSeen> {
         self.limits_received.try_iter().collect()
+    }
+
+    fn drain_signals(&mut self) -> Vec<ExecutorSignal> {
+        std::mem::take(&mut self.signals)
     }
 
     fn live_sessions(&self) -> Vec<SessionId> {
@@ -1364,7 +1342,8 @@ where
 
     fn generation(&self, session: &SessionId) -> Option<LaunchGeneration> {
         let handle = self.sessions.get(session)?;
-        (!handle.gone())
+        let ready = lock(&handle.machine).readiness() == Readiness::Ready;
+        (ready && !handle.gone())
             .then(|| *lock(&handle.sup.generation))
             .flatten()
     }
@@ -1644,7 +1623,7 @@ fn emit(sinks: &Sinks, out: SessionOutput) -> Vec<String> {
         let _ = sinks.limits.send(limit);
     }
     for event in out.events {
-        let _ = sinks.events.send(event);
+        let _ = sinks.events.send(Sent::Event(Box::new(event)));
     }
     for span in out.spans {
         let _ = sinks.spans.send(span);

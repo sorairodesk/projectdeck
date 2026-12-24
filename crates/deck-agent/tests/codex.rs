@@ -23,7 +23,7 @@ fn spawn_err(opts: Opts) -> (String, usize) {
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(T0));
     let hook = std::sync::Arc::default();
     let mut runtime = runtime_for(&launcher, &clock, &hook, &opts);
-    let error = runtime.start(spec(opts.prompt)).expect_err("起動できない");
+    let error = start_ready(&mut runtime, spec(opts.prompt)).expect_err("起動できない");
     let AgentError::Spawn(message) = error else {
         panic!("Spawn 以外: {error:?}");
     };
@@ -90,7 +90,10 @@ fn mismatched_or_missing_effective_cwd_rejects_start_and_sends_no_prompt() {
         let launcher = launcher(&opts);
         let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(T0));
         let mut runtime = runtime_for(&launcher, &clock, &std::sync::Arc::default(), &opts);
-        assert!(runtime.start(spec(Some("go"))).is_err(), "{cwd}");
+        assert!(
+            start_ready(&mut runtime, spec(Some("go"))).is_err(),
+            "{cwd}"
+        );
         let world = launcher.worlds.lock().unwrap()[0].clone();
         assert_eq!(world.count_method("turn/start"), 0, "初回発話なし {cwd}");
     }
@@ -162,7 +165,7 @@ fn missing_or_mismatched_policy_sandbox_rejects_and_sends_no_prompt() {
         let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(T0));
         let mut runtime = runtime_for(&launcher, &clock, &std::sync::Arc::default(), &opts);
         assert!(
-            runtime.start(spec(Some("go"))).is_err(),
+            start_ready(&mut runtime, spec(Some("go"))).is_err(),
             "{policy:?} {sandbox:?} {raw:?} {reviewer:?}"
         );
         let world = launcher.worlds.lock().unwrap()[0].clone();
@@ -498,7 +501,7 @@ fn settings_that_differ_when_read_back_stop_the_start() {
                 .with_stop_port(StopPort::new(1));
             let mut spec = place.spec();
             spec.prompt = Some("go".into());
-            let error = runtime.start(spec).expect_err(&shown);
+            let error = start_ready(&mut runtime, spec).expect_err(&shown);
             assert!(
                 error.to_string().contains("起動を断った"),
                 "{shown}: {error}"
@@ -535,7 +538,7 @@ fn a_change_after_the_launch_stops_before_the_first_prompt() {
             CliRuntime::new(launcher.clone(), HostId("h".into())).with_stop_port(StopPort::new(1));
         let mut spec = place.spec();
         spec.prompt = Some("go".into());
-        let started = runtime.start(spec);
+        let started = start_ready(&mut runtime, spec).map(drop);
         let world = launcher.worlds.lock().unwrap()[0].clone();
         if refused {
             assert_eq!(started, Err(AgentError::Spawn(REFUSED.into())), "{name}");
@@ -566,7 +569,7 @@ fn start_in(
     if let Some(port) = port {
         runtime = runtime.with_stop_port(port);
     }
-    let AgentError::Spawn(message) = runtime.start(place.spec()).unwrap_err() else {
+    let AgentError::Spawn(message) = start_ready(&mut runtime, place.spec()).unwrap_err() else {
         panic!("Spawn 以外");
     };
     (message, launcher.launches.load(Ordering::SeqCst))
@@ -592,7 +595,8 @@ fn each_launch_needs_its_own_generation() {
         let mut spec = spec(Some("go"));
         spec.session_id = Some(h.session.clone());
         let id = spec.generation.clone().unwrap();
-        h.runtime.start(spec.clone()).unwrap();
+        h.events
+            .extend(start_ready(&mut h.runtime, spec.clone()).unwrap().1);
         h.world().settle("turn/start");
         h.generation = h.runtime.generation(&h.session).unwrap();
         assert_eq!(h.generation.to_string(), id);
@@ -673,7 +677,7 @@ fn resume_requires_the_stored_binding() {
             .with_resume_binding(binding.clone());
     let mut resume = spec.clone();
     resume.generation = Some(new_generation());
-    runtime.start(resume.clone()).expect("再開できる");
+    start_ready(&mut runtime, resume.clone()).expect("再開できる");
     let world = l.worlds.lock().unwrap()[0].clone();
     let frames = world.sent();
     let resumed = frames
@@ -705,7 +709,7 @@ fn resume_requires_the_stored_binding() {
         let mut rb: CliRuntime<Launcher> =
             runtime_for(&lb, &clock, &std::sync::Arc::default(), &bad)
                 .with_resume_binding(binding.clone());
-        assert!(rb.start(resume.clone()).is_err());
+        assert!(start_ready(&mut rb, resume.clone()).is_err());
         let w = lb.worlds.lock().unwrap()[0].clone();
         assert_eq!(w.count_method("turn/start"), 0);
     }
@@ -719,7 +723,7 @@ fn resume_requires_the_stored_binding() {
     );
     let mut runtime2: CliRuntime<Launcher> =
         runtime_for(&l2, &clock, &std::sync::Arc::default(), &wrong).with_resume_binding(binding);
-    assert!(runtime2.start(resume).is_err());
+    assert!(start_ready(&mut runtime2, resume).is_err());
 }
 
 // ---- 2. command／file の server 要求・ID の型・元 ID への一回の応答 --------------------------
