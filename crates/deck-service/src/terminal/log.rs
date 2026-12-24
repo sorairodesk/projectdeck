@@ -4,8 +4,8 @@
 //! 種類だけにして、中身が文として紛れ込む道を作らない。端末の出力に伏字は掛けられない（途中で切れ、
 //! カーソルを動かす記号が混じる）ので、外へ流さないことで守る。
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -265,13 +265,29 @@ impl TerminalLog {
             fs::rename(&*file, old(&file))?;
         }
         // login と相手のアドレスが入るので、持ち主だけが読めるようにする。
-        OpenOptions::new()
+        let mut out = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .mode(0o600)
-            .open(&*file)?
-            .write_all(text.as_bytes())
+            .open(&*file)?;
+        // 前の行が途中までしか書けていなければ、行を改める（つながると2行とも読めなくなる）。
+        if !ends_with_newline(&mut out)? {
+            text.insert(0, '\n');
+        }
+        out.write_all(text.as_bytes())
     }
+}
+
+/// 空か、改行で終わっているか。
+fn ends_with_newline(file: &mut File) -> io::Result<bool> {
+    if file.seek(SeekFrom::End(0))? == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last == *b"\n")
 }
 
 /// 回した先（`terminal-log.old.jsonl`）。
@@ -472,6 +488,27 @@ mod tests {
                 "failed"
             ])
         );
+    }
+
+    #[test]
+    fn a_half_written_line_does_not_swallow_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TERMINAL_LOG_FILE);
+        fs::write(&path, "{\"v\":1,\"at\":").unwrap();
+        let log = TerminalLog::new(path.clone());
+        for n in 1..=2 {
+            log.record(at(n), None, PLACE, Event::Opened).unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(serde_json::from_str::<Value>(lines[0]).is_err());
+        for line in &lines[1..] {
+            assert_eq!(
+                serde_json::from_str::<Value>(line).unwrap()["event"],
+                "opened"
+            );
+        }
     }
 
     #[test]

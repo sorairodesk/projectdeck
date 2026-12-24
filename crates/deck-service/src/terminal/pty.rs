@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use pty_process::{OwnedReadPty, OwnedWritePty};
 use rustix::process::{Pid, Signal, kill_process};
-use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
+use rustix::termios::{
+    InputModes, OptionalActions, Winsize, tcgetattr, tcgetpgrp, tcsetattr, tcsetwinsize,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
 use tokio::sync::watch;
@@ -132,15 +134,21 @@ struct State {
     /// つないだ回数。画面は自分の番号と違えば、ほかの画面に取られたと分かる。
     turn: u64,
     viewer: Option<Viewer>,
+    /// シェルが終わり、残りの出力を読み切るところ。
+    finishing: bool,
     ended: Option<Ended>,
 }
 
 impl State {
     /// もう1回読んでよいか。渡していない分は [`Ring`] に、渡した分は [`MAX_LAG`] に収める。
+    ///
+    /// シェルが終わったあとは、返事を待たない。残りはカーネルが持っている少しだけで、待っている間に
+    /// 閉じると、いちばん見たい終わりの行が消えるため。
     fn has_room(&self) -> bool {
         self.viewer.is_none_or(|viewer| {
             let end = self.ring.end();
-            end - viewer.sent <= (CAPACITY - CHUNK) as u64 && end - viewer.acked < MAX_LAG
+            end - viewer.sent <= (CAPACITY - CHUNK) as u64
+                && (self.finishing || end - viewer.acked < MAX_LAG)
         })
     }
 }
@@ -177,6 +185,10 @@ impl Terminal {
         // こちらの側を持って行っても閉じられるように、`close_session` は HUP を自分でも送る。
         let (pty, pts) = pty_process::open().map_err(|e| failed(&e))?;
         tcsetwinsize(&pty, spawn.size.winsize()).map_err(|e| failed(&e))?;
+        // 日本語を Backspace で消したとき、カーネルの行の編集が1バイトでなく1文字を消すようにする。
+        let mut modes = tcgetattr(&pty).map_err(|e| failed(&e))?;
+        modes.input_modes |= InputModes::IUTF8;
+        tcsetattr(&pty, OptionalActions::Now, &modes).map_err(|e| failed(&e))?;
         let control = pty.as_fd().try_clone_to_owned().map_err(|e| failed(&e))?;
         let child = pty_process::Command::new(setpriv)
             .args(["--no-new-privs", "--"])
@@ -201,7 +213,11 @@ impl Terminal {
             control: Arc::new(Mutex::new(Some(control))),
             shell,
         };
-        tokio::spawn(run(Running {
+        let unfinished = Unfinished {
+            state: terminal.state.clone(),
+            closing: terminal.closing.clone(),
+        };
+        let running = Running {
             reader,
             child,
             shell,
@@ -209,7 +225,8 @@ impl Terminal {
             closing: terminal.closing.clone(),
             writer: terminal.writer.clone(),
             control: terminal.control.clone(),
-        }));
+        };
+        tokio::spawn(run(running, unfinished));
         Ok(terminal)
     }
 
@@ -297,14 +314,25 @@ impl Drop for Terminal {
 }
 
 /// [`View::next`] が返すもの。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Next {
     /// 続きの出力と、その最初の位置。
     Output { start: u64, bytes: Vec<u8> },
     /// ほかの画面がつないだ。
     Taken,
-    /// 端末が終わった。出力は全部渡し終えている。
+    /// 端末が終わった。溜めてある出力は全部渡し終えている。
     Ended(Ended),
+}
+
+/// 出力の中身は出さない（ログに書いても漏れないように）。
+impl std::fmt::Debug for Next {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Output { start, bytes } => write!(f, "Output({start}, {} バイト)", bytes.len()),
+            Self::Taken => write!(f, "Taken"),
+            Self::Ended(ended) => write!(f, "{ended:?}"),
+        }
+    }
 }
 
 /// つないでいる画面。捨てると切れる。
@@ -394,8 +422,30 @@ struct Running {
     control: Arc<Mutex<Option<OwnedFd>>>,
 }
 
+/// 裏のタスクが途中で消えた（実行環境が止まった、panic した）ときに、待っているものを放す。
+struct Unfinished {
+    state: watch::Sender<State>,
+    closing: watch::Sender<bool>,
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        self.closing.send_replace(true);
+        self.state.send_if_modified(|state| {
+            let unfinished = state.ended.is_none();
+            if unfinished {
+                state.ended = Some(Ended {
+                    by_shell: false,
+                    code: None,
+                });
+            }
+            unfinished
+        });
+    }
+}
+
 /// 終わるか、閉じるよう言われるまで読み、片付ける。
-async fn run(mut running: Running) {
+async fn run(mut running: Running, _unfinished: Unfinished) {
     let mut buffer = vec![0; CHUNK];
     let mut room = running.state.subscribe();
     let mut closing = running.closing.subscribe();
@@ -420,7 +470,9 @@ async fn run(mut running: Running) {
     }
     let by_shell = !running.closing.send_replace(true);
     if by_shell {
-        // 終わる直前の出力（`exit` のあとの文など）は、まだ残っていることがある。
+        // 終わる直前の出力（`exit` のあとの文など）は、まだ残っていることがある。残った仕事が書き続けて
+        // いても、決めた時間でやめる。
+        running.state.send_modify(|state| state.finishing = true);
         let _ = tokio::time::timeout(LAST_OUTPUT, async {
             while let Ok(count @ 1..) =
                 read_when_room(&mut running.reader, &mut room, &mut buffer).await
@@ -460,7 +512,8 @@ async fn read_when_room(
 
 /// 端末を閉じ、シェルとその仲間を片付ける。シェルの終了コードを返す（`reaped` は、もう受け取った）。
 ///
-/// 1. 擬似端末のこちらの側を全部閉じる。カーネルがシェルと前面のコマンドに HUP を送る。
+/// 1. 擬似端末のこちらの側を全部閉じる。カーネルがシェルと前面のコマンドに HUP を送る。打つ途中のものが
+///    口を持ったままでも、2 から先は進める（手放したときに閉じる）。
 /// 2. 同じセッション番号のものを `/proc` で集めて、HUP を送る。`&` の仕事は別のまとまりになるので、
 ///    1 だけでは届かないことがある。止めてあるもの（Ctrl+Z）にも届くように、CONT も送る。
 /// 3. [`GRACE`] 待って残ったもの（`nohup` など）に、KILL を送る。
@@ -476,7 +529,12 @@ async fn close_session(running: Running, mut reaped: bool) -> Option<i32> {
         ..
     } = running;
     drop(reader);
-    writer.lock().await.take();
+    let release_writer = || {
+        if let Ok(mut writer) = writer.try_lock() {
+            writer.take();
+        }
+    };
+    release_writer();
     control
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -486,6 +544,7 @@ async fn close_session(running: Running, mut reaped: bool) -> Option<i32> {
     signal_session(shell, reaped, &[Signal::HUP, Signal::CONT]).await;
     let mut code = None;
     loop {
+        release_writer();
         if !reaped && let Ok(status) = tokio::time::timeout(RECHECK, child.wait()).await {
             reaped = true;
             code = status.ok().and_then(|status| status.code());

@@ -310,6 +310,114 @@ async fn closing_does_not_wait_for_typing_that_is_stuck() {
     assert_eq!(resized, Ok(()));
 }
 
+/// 打つ途中のものを持ったまま進めなくても（ほかのことを待っているなど）、閉じて片付ける。
+#[tokio::test]
+async fn closing_does_not_need_the_typing_to_move() {
+    let shell = Shell::open();
+    shell
+        .send("stty raw -echo; echo $$ > raw; exec sleep 1009\n")
+        .await;
+    let front = shell.pid("raw").await;
+    let paste = vec![b'x'; 1024 * 1024];
+    let mut typing = Box::pin(shell.terminal.write(&paste));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut typing)
+            .await
+            .is_err()
+    );
+    closed(&shell.terminal).await;
+    assert!(!alive(front));
+    assert_eq!(typing.await, Err(Closed));
+}
+
+/// 裏のタスクごと実行環境が止まっても、待っているものは終わり、シェルは残らない。
+#[test]
+fn a_stopped_runtime_leaves_nobody_waiting() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let first = runtime();
+    let (shell, pid) = first.block_on(async {
+        let shell = Shell::open();
+        shell.send("echo $$ > shell\n").await;
+        let pid = shell.pid("shell").await;
+        (shell, pid)
+    });
+    drop(first);
+    runtime().block_on(async {
+        let ended = closed(&shell.terminal).await;
+        assert_eq!(
+            ended,
+            Ended {
+                by_shell: false,
+                code: None
+            }
+        );
+        assert_eq!(shell.terminal.write(b"x").await, Err(Closed));
+        until(|| !alive(pid)).await;
+    });
+}
+
+/// 画面の返事が遅れているときにシェルが終わっても、終わりの行は届く。
+#[tokio::test]
+async fn the_last_line_arrives_even_when_the_screen_answers_late() {
+    let shell = Shell::open();
+    shell.read_until("ready> ").await;
+    let (_, mut view) = shell.terminal.attach(None, 0);
+    // 返事の要る量をちょうど超え、残りがカーネルに溜まったままシェルが終わる。
+    shell
+        .send("head -c 526000 /dev/zero | tr '\\0' z; echo la''st; exit 3\n")
+        .await;
+    let mut seen = Vec::new();
+    // 返事を一度もしない。
+    let ended = loop {
+        match tokio::time::timeout(LONG, view.next()).await.unwrap() {
+            Next::Output { bytes, .. } => seen.extend(bytes),
+            Next::Ended(ended) => break ended,
+            Next::Taken => panic!("取られていない"),
+        }
+    };
+    assert_eq!(ended.code, Some(3));
+    assert!(seen.ends_with(b"last\r\n"), "{} バイト", seen.len());
+}
+
+/// 行の編集を自分でしないものでも、Backspace は1文字を消す。
+#[tokio::test]
+async fn backspace_erases_a_whole_character() {
+    let shell = Shell::open();
+    shell.read_until("ready> ").await;
+    shell.send("cat > typed\n").await;
+    until(|| shell.terminal.running()).await;
+    shell.send("あい\x7f\n\x04").await;
+    until(|| !shell.terminal.running()).await;
+    assert_eq!(
+        fs::read_to_string(shell.dir.path().join("typed")).unwrap(),
+        "あ\n"
+    );
+    closed(&shell.terminal).await;
+}
+
+/// ログに `{:?}` で書いても、出力の中身は出ない。
+#[tokio::test]
+async fn debug_output_does_not_show_what_was_on_the_screen() {
+    let shell = Shell::open();
+    shell.send("echo se''cret\n").await;
+    shell.read_until("secret\r\n").await;
+    let (replay, mut view) = shell.terminal.attach(None, usize::MAX);
+    shell.send("echo se''cret\n").await;
+    let next = view.next().await;
+    let shown = format!("{:?} {replay:?} {view:?} {next:?}", shell.terminal);
+    // バイト列は数の並びで出るので、「s」「e」「c」の並びも見る。
+    assert!(
+        !shown.contains("secret") && !shown.contains("115, 101, 99"),
+        "{shown}"
+    );
+    closed(&shell.terminal).await;
+}
+
 /// 画面が受け取らない間は読むのを止め、途中を抜かさずに続きを渡す。
 #[tokio::test]
 async fn a_slow_screen_stops_the_reading_and_loses_nothing() {
@@ -406,9 +514,17 @@ async fn the_newer_screen_takes_over_and_the_older_one_is_told() {
     assert_eq!((second.restart, second.bytes.len()), (false, 0));
     assert_eq!(older.next().await, Next::Taken);
     // 前の画面が後から切れても、受け取ったと言っても、今の画面には響かない。
-    older.ack(have);
+    let acked = || shell.terminal.state.borrow().viewer.unwrap().acked;
+    shell.send("echo fi''rst\n").await;
+    let Next::Output { start, bytes } = newer.next().await else {
+        panic!("出力が来るはず");
+    };
+    let end = start + bytes.len() as u64;
+    older.ack(end);
+    assert_eq!(acked(), have);
     drop(older);
-    assert!(shell.terminal.state.borrow().viewer.is_some());
+    newer.ack(end);
+    assert_eq!(acked(), end);
     shell.send("echo he''re\n").await;
     let mut seen = Vec::new();
     while !String::from_utf8_lossy(&seen).contains("here\r\n") {
