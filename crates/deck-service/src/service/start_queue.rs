@@ -38,9 +38,10 @@ use super::bot_control::gate::BotTarget;
 use super::bot_control::{fenced, held, is_pause_refusal};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
+use super::drain::is_drain_refusal;
 use super::sessions::DEVICE_FOLDER;
 use super::todo_notice::attention_held;
-use super::{Service, budget_policy, claude_account, devices, is_ended, lock, merge_queue, tracks};
+use super::{Service, budget_policy, claude_account, devices, lock, merge_queue, tracks};
 
 const FILE: &str = "start_queue.json";
 
@@ -65,7 +66,8 @@ struct Waiting {
     dot: Option<CoordinatorId>,
     /// 頼んだとき、Track が採用の列にあった。待つ間に出たら、待ちをやめる。
     adopted: bool,
-    /// 頼んだとき、Track にもうあった作業のセッション。これ以外が動き出したら、別に始まったと見る。
+    /// 頼んだとき、Track にもうあった作業のセッション。これ以外があれば、別に始まったと見る。bot の停止中は
+    /// 見回らないので、その間に始まって終わったものも数える。
     #[serde(default)]
     known: Vec<SessionId>,
     /// 端末に作業フォルダを用意できなかった時刻。測る前に SSH が切れたのかもしれないので、
@@ -219,15 +221,13 @@ fn track_of<'a>(state: &'a StoredState, id: &TrackId) -> Option<&'a Track> {
     state.tracks.iter().find(|t| &t.id == id)
 }
 
-/// Track の、終わっていない作業のセッション。
-fn open_sessions(state: &StoredState, track: &Track) -> Vec<SessionId> {
+/// Track の作業のセッション（終わったものも含む）。
+fn work_sessions(state: &StoredState, track: &Track) -> Vec<SessionId> {
     let bound = tracks::track_session_ids(track, &state.bindings);
     state
         .sessions
         .iter()
-        .filter(|s| {
-            bound.contains(&s.id) && s.role == Some(SessionRole::Work) && !is_ended(s.state)
-        })
+        .filter(|s| bound.contains(&s.id) && s.role == Some(SessionRole::Work))
         .map(|s| s.id.clone())
         .collect()
 }
@@ -253,10 +253,15 @@ fn no_longer_wanted(state: &StoredState, waiting: &Waiting) -> Option<&'static s
     if waiting.adopted && !merge_queue::adopted_column(track.column) {
         return Some("Track が採用の列（Todo・作業中・Preview）から外れた");
     }
-    open_sessions(state, track)
+    work_sessions(state, track)
         .iter()
         .any(|id| !waiting.known.contains(id))
         .then_some("Track の作業がもう始まっている")
+}
+
+/// 作業そのものとは関係なく、いまは始めないだけの断りか（bot の停止・リポジトリの保護・版の切り替えの準備）。
+pub(super) fn is_put_off(message: &str) -> bool {
+    is_pause_refusal(message) || is_drain_refusal(message)
 }
 
 /// 待っていれば、そのうち始められる断りか。
@@ -319,8 +324,8 @@ impl Service {
             return Err(held());
         }
         match self.process_dot_write(runtime, write, requester) {
-            // 始めようとしている間に止まったか、保護された。前からの待ちは残す。
-            Err(error) if is_pause_refusal(&error.message) => Err(error),
+            // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。前からの待ちは残す。
+            Err(error) if is_put_off(&error.message) => Err(error),
             Err(error) if devices::is_busy_refusal(&error.message) => {
                 let state = lock(&self.inner).store.state()?;
                 let found = track_of(&state, track);
@@ -329,7 +334,7 @@ impl Service {
                     at: self.clock.now(),
                     dot: requester.cloned(),
                     adopted: found.is_some_and(|t| merge_queue::adopted_column(t.column)),
-                    known: found.map_or_else(Vec::new, |t| open_sessions(&state, t)),
+                    known: found.map_or_else(Vec::new, |t| work_sessions(&state, t)),
                     folder_failed: None,
                     write: write.clone(),
                 });
@@ -375,7 +380,8 @@ impl Service {
         // 混んでいるかつながらなくて断られた、企画とホストの組。同じ組の残りは、この回はもう見ない。
         let mut full: Vec<(ProjectId, Option<WorkHostChoice>)> = Vec::new();
         for id in order {
-            if started >= START_AT_ONCE {
+            // 1件ごとに時間がかかるので、途中で版の切り替えの準備に入ることがある。残りは次の版が始める。
+            if started >= START_AT_ONCE || self.draining() {
                 break;
             }
             let found = lock(&self.start_queue).get(&id).cloned();
@@ -414,8 +420,8 @@ impl Service {
             }
             let dot = waiting.dot.as_ref();
             match self.process_dot_write(runtime, &waiting.write, dot) {
-                // 確かめたあとに停止したか、保護された。並びは残す。
-                Err(error) if is_pause_refusal(&error.message) => {}
+                // 確かめたあとに、同じわけで断られた。並びは残す。
+                Err(error) if is_put_off(&error.message) => {}
                 Err(error) if keeps_waiting(&error.message) => {
                     if devices::is_busy_refusal(&error.message)
                         || devices::is_unreachable_refusal(&error.message)

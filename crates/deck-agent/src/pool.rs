@@ -269,11 +269,12 @@ impl<R: AgentRuntime> ProcessPool<R> {
     }
 
     /// 止めてよいプロセス。ターンの途中でなく、裏の作業も動いていないもの。届いたか分からない書き込みが残る
-    /// 実行も止めない（#773）。
+    /// 実行と、渡しきれずに残した発言を持つ実行も止めない（#773。残した発言は、動いている実行にだけ渡す）。
     fn stoppable(&self) -> impl Iterator<Item = (&SessionId, &Tracked)> {
         let background = self.inner.background_sessions();
         self.sessions.iter().filter(move |(id, tracked)| {
             matches!(tracked.slot, Slot::Running { busy: false })
+                && tracked.held.is_empty()
                 && !background.contains(id)
                 && !self.inner.write_unknown(id)
         })
@@ -389,8 +390,11 @@ impl<R: AgentRuntime> ProcessPool<R> {
             return;
         };
         let now = (self.clock)();
+        // bot の停止中は、止めた会話を起こし直せない。利用者が始めた会話は、停止中も続けられるように残す（#773）。
+        let fenced = self.inner.is_fenced();
         let idle: Vec<SessionId> = self
             .stoppable()
+            .filter(|(_, tracked)| !fenced || tracked.spec.started_by != StartedBy::Manual)
             .filter(|(_, tracked)| tracked.idle_from().secs_until(now) >= i64::from(limit))
             .map(|(id, _)| id.clone())
             .take(STOP_AT_ONCE)
@@ -1289,5 +1293,73 @@ mod tests {
         pool.mark_bot_work(&id).unwrap();
         pool.send(&id, "by bot").unwrap();
         assert!(live(&port).1 || marks(&port).iter().filter(|(_, bot)| *bot).count() == 2);
+    }
+
+    /// 届いたか分からない書き込みが残る実行は、枠を空けるためのどの道でも止めない。
+    #[test]
+    fn a_run_with_an_unknown_write_is_never_stopped_for_room() {
+        let launcher = Quiet::default();
+        let (mut pool, _) = one_slot(&launcher, 1);
+        let time = Arc::new(std::sync::atomic::AtomicI64::new(1_796_117_400));
+        let clock = Arc::clone(&time);
+        pool = pool.with_clock(move || {
+            Timestamp::from_unix_secs(clock.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
+        });
+        pool.limits.idle_stop_secs = Some(60);
+        let id = pool.start(chat("first")).unwrap().id;
+        pool.drain_events();
+        let message = Pending {
+            text: "second".into(),
+            images: vec![],
+            needs: Needs::Nothing,
+        };
+        pool.hold(&id, std::iter::once(message));
+        let stdin = launcher.0.0.written.lock().unwrap()[0].clone();
+        let stuck = stdin.lock().unwrap();
+        pool.run_held();
+        assert!(pool.write_unknown(&id));
+        if let Some(tracked) = pool.sessions.get_mut(&id) {
+            tracked.slot = Slot::Running { busy: false };
+        }
+        let waiting = pool.start(chat("other")).unwrap().id;
+        // 無操作、merge 後、件数の上限、置き忘れ。
+        time.fetch_add(LEFTOVER_SECS * 2, std::sync::atomic::Ordering::SeqCst);
+        pool.drain_events();
+        assert!(!pool.park(&id));
+        assert!(!pool.stop_leftover(&waiting));
+        assert_eq!(pool.inner.live_sessions(), [id]);
+        assert_eq!(states(&pool, &waiting), SessionState::Queued);
+        drop(stuck);
+    }
+
+    /// 保護で渡せずに残っている発言がある実行は、無操作でも止めず、解ければ渡す。
+    #[test]
+    fn a_held_message_is_delivered_after_a_long_idle() {
+        let launcher = Quiet::default();
+        let (mut pool, deny) = one_slot(&launcher, 4);
+        pool.limits.idle_stop_secs = Some(1);
+        let time = Arc::new(std::sync::atomic::AtomicI64::new(1_796_117_400));
+        let clock = Arc::clone(&time);
+        pool = pool.with_clock(move || {
+            Timestamp::from_unix_secs(clock.load(std::sync::atomic::Ordering::SeqCst)).unwrap()
+        });
+        let id = pool.start(chat("first")).unwrap().id;
+        let message = Pending {
+            text: "held".into(),
+            images: vec![],
+            needs: Needs::Repos(vec![]),
+        };
+        pool.hold(&id, std::iter::once(message));
+        *deny.all.lock().unwrap() = true;
+        pool.drain_events();
+        if let Some(tracked) = pool.sessions.get_mut(&id) {
+            tracked.slot = Slot::Running { busy: false };
+        }
+        time.fetch_add(60, std::sync::atomic::Ordering::SeqCst);
+        pool.drain_events();
+        *deny.all.lock().unwrap() = false;
+        pool.drain_events();
+        let said: Vec<String> = launcher.said().into_iter().flatten().collect();
+        assert_eq!(said, ["first", "held"]);
     }
 }

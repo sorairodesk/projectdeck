@@ -20,9 +20,8 @@ use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
 use super::bot_control::gate::BotTarget;
-use super::bot_control::is_pause_refusal;
 use super::bot_send::BotSent;
-use super::start_queue::START_AT_ONCE;
+use super::start_queue::{START_AT_ONCE, is_put_off};
 use super::tracks::{linked_pr, stored_track};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock};
 use crate::devices::placement::AskedBy;
@@ -380,7 +379,7 @@ impl Service {
         }
         let mut started = 0;
         for track in ready_to_start(&state) {
-            if started >= START_AT_ONCE {
+            if started >= START_AT_ONCE || self.draining() {
                 break;
             }
             if held.contains_key(&track.project) {
@@ -557,10 +556,8 @@ impl Service {
                     error: None,
                 })
             }
-            // 始めようとしている間に止まったか、保護された。
-            Err(error) if is_pause_refusal(&error.message) || !self.bot.gate.allows(&target) => {
-                None
-            }
+            // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。
+            Err(error) if is_put_off(&error.message) || !self.bot.gate.allows(&target) => None,
             Err(error) => failed(error.message),
         }
     }

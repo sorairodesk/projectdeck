@@ -1136,31 +1136,6 @@ async fn waiting_work_stays_put_while_the_bot_is_paused_and_continues_in_order()
     assert!(badge(&h, 2).await.is_none() && badge(&h, 3).await.is_none());
 }
 
-/// 停止中でも、利用者が画面から始める作業は始まる。停止で止める起動には数えない。
-#[tokio::test]
-async fn the_user_can_start_waiting_work_while_the_bot_is_paused() {
-    let (h, app) = one_slot(None).await;
-    let first = started_session(&start(&h, &app, 1).await);
-    put_state(&h, &first, SessionState::Working);
-    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
-    crate::bot_control::pause(&h.service);
-    put_state(&h, &first, SessionState::Idle);
-    let request = StartSessionRequest {
-        target: BindingTarget::Work(work_ref(2)),
-        prompt: Some("利用者の指示".into()),
-        ..start_request(SessionRole::Work, "by-user")
-    };
-    let response = h.post("/v2/sessions", &request).await;
-    assert!(response.status().is_success(), "{}", response.status());
-    let launched = starts(&h, "利用者の指示");
-    assert_eq!(launched.len(), 1);
-    assert_eq!(launched[0].started_by, deck_agent::StartedBy::Manual);
-    crate::bot_control::carry_on(&h.service);
-    h.service.start_ready_tracks().unwrap();
-    assert!(badge(&h, 2).await.is_none(), "待ちが残っている");
-    assert!(starts(&h, "#2 を実装する").is_empty(), "二重に始めた");
-}
-
 /// 停止中に、作業の開始の頼みを利用者が承認しても、始めも並べもしない。判断待ちは開いたまま残り、再開した
 /// あとに承認し直せる。
 #[tokio::test]
@@ -1298,4 +1273,207 @@ async fn add_issue(h: &Harness, issue: u32) {
     h.service.poll_works().unwrap();
     let id = track_id(h, issue).await;
     adopt(h, &id, &format!("adopt-{issue}")).await;
+}
+
+/// stdout に出す行を試験が送る、自分では終わらない偽の `claude`。
+#[derive(Clone, Default)]
+struct OpenCli {
+    script: Arc<deck_agent::fake::FakeCliLauncher>,
+    lines: Arc<Mutex<Vec<std::sync::mpsc::Sender<String>>>>,
+}
+
+struct OpenLines(std::sync::mpsc::Receiver<String>);
+
+impl deck_agent::CliReader for OpenLines {
+    fn read_line(&mut self) -> Result<Option<String>, deck_agent::AgentError> {
+        Ok(self.0.recv().ok())
+    }
+}
+
+impl deck_agent::CliLauncher for OpenCli {
+    type Writer = deck_agent::fake::FakeCliWriter;
+    type Reader = OpenLines;
+
+    fn executor(&self) -> &dyn deck_agent::Executor {
+        &deck_agent::ClaudeCodeExecutor
+    }
+
+    fn launch(
+        &self,
+        spec: &LaunchSpec,
+    ) -> Result<deck_agent::CliChild<Self::Writer, OpenLines>, deck_agent::AgentError> {
+        self.script.scripts.lock().unwrap().push_back(Vec::new());
+        let child = self.script.launch(spec)?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.lines.lock().unwrap().push(sender);
+        Ok(deck_agent::CliChild {
+            pid: child.pid,
+            stdin: child.stdin,
+            stdout: OpenLines(receiver),
+        })
+    }
+}
+
+/// 本番（`bin/deck-service.rs`）と同じつなぎ方：停止ポートを付けた `ClaudeRuntime` を `ProcessPool` で包み、
+/// 同じポートを Service に渡す。無操作の上限は既定の15分。
+fn wired() -> (Harness, OpenCli, Arc<std::sync::atomic::AtomicI64>) {
+    let cli = OpenCli::default();
+    let port = deck_agent::StopPort::new(0);
+    let time = Arc::new(std::sync::atomic::AtomicI64::new(T0));
+    let clock = time.clone();
+    let runtime = deck_agent::ClaudeRuntime::new(cli.clone(), HostId("deck-server".into()))
+        .with_stop_port(port.clone())
+        .with_close_grace(std::time::Duration::from_millis(10));
+    let limits = deck_agent::PoolLimits {
+        max_live_processes: None,
+        idle_stop_secs: Some(900),
+    };
+    let pool = deck_agent::ProcessPool::new(runtime, limits, HostId("deck-server".into()))
+        .with_clock(move || at(clock.load(Ordering::SeqCst)));
+    let h = harness_on(Box::new(pool));
+    h.service.set_bot_stop_port(port);
+    (h, cli, time)
+}
+
+/// 停止中は、新しいプロセスを1つも起こさない。利用者が画面から始める作業も断り、再開すれば始まる。
+#[tokio::test]
+async fn nothing_new_starts_while_paused_not_even_by_the_user() {
+    let (h, _cli, _) = wired();
+    crate::bot_control::pause(&h.service);
+    let request = start_request(SessionRole::Work, "paused");
+    let refused = error(
+        h.post("/v2/sessions", &request).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(refused.message.contains("bot_pause_fenced"), "{refused:?}");
+    crate::bot_control::carry_on(&h.service);
+    let again = start_request(SessionRole::Work, "after");
+    assert!(h.post("/v2/sessions", &again).await.status().is_success());
+}
+
+/// 利用者が始めた会話は、停止中は無操作でも止めないので、続きを送れる。再開したら、いつもどおり止める。
+#[tokio::test]
+async fn the_user_can_continue_an_idle_session_while_paused() {
+    let (h, cli, time) = wired();
+    let request = StartSessionRequest {
+        prompt: Some("始める".into()),
+        ..start_request(SessionRole::Work, "mine")
+    };
+    let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    let id = mine.session.id.0;
+    crate::bot_control::pause(&h.service);
+    for line in [
+        serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }),
+        serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
+    ] {
+        cli.lines.lock().unwrap()[0].send(line.to_string()).unwrap();
+    }
+    let state = |h: &Harness| {
+        h.service
+            .session(&SessionId(id.clone()))
+            .unwrap()
+            .session
+            .state
+    };
+    for _ in 0..200 {
+        h.service.pump_runtime();
+        if state(&h) == SessionState::Idle {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(state(&h), SessionState::Idle);
+    time.fetch_add(3_600, Ordering::SeqCst);
+    h.service.pump_runtime();
+    let send = SendRequest {
+        text: "続き".into(),
+        idempotency_key: key("more"),
+        attachments: Vec::new(),
+    };
+    let response = h.post(&format!("/v2/sessions/{id}/messages"), &send).await;
+    let status = response.status();
+    let body = String::from_utf8(bytes(response).await).unwrap();
+    assert!(status.is_success(), "{status} {body}");
+}
+
+/// 停止の直前に利用者が画面から始めて、停止中に終えた作業を、再開したあとに bot がもう一度始めない。
+#[tokio::test]
+async fn work_the_user_finished_during_the_pause_is_not_started_again() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    put_state(&h, &first, SessionState::Idle);
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(2)),
+        prompt: Some("利用者の指示".into()),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    let launched = starts(&h, "利用者の指示");
+    assert_eq!(launched[0].started_by, deck_agent::StartedBy::Manual);
+    crate::bot_control::pause(&h.service);
+    put_state(&h, &mine.session.id.0, SessionState::Working);
+    put_state(&h, &mine.session.id.0, SessionState::Done);
+    h.advance(600);
+    crate::bot_control::carry_on(&h.service);
+    h.service.start_ready_tracks().unwrap();
+    assert!(starts(&h, "#2 を実装する").is_empty(), "二重に始めた");
+    assert!(badge(&h, 2).await.is_none(), "待ちが残っている");
+}
+
+/// 待っている作業の用意の途中で版の切り替えの準備（ドレイン）に入っても、待ちは残る。
+#[tokio::test]
+async fn a_drain_in_the_middle_of_a_round_keeps_everything_waiting() {
+    let hook = PrReadHook::default();
+    let (h, _app, made) = two_waiting_for_the_mac(&hook).await;
+    let service = h.service.clone();
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        service.start_drain(600).unwrap();
+    }));
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "を実装する").len(), 1, "ドレインのあとに始めた");
+    assert_eq!(made.load(Ordering::SeqCst), 1, "2件目の用意は始めない");
+    let left = [badge(&h, 2).await.is_some(), badge(&h, 3).await.is_some()];
+    assert_eq!(left, [true, true], "待ちが消えた");
+}
+
+/// ドレインの間に dot が頼み直しても、前の待ちは残る。
+#[tokio::test]
+async fn asking_again_while_draining_keeps_the_wait() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    put_state(&h, &first, SessionState::Idle);
+    h.service.start_drain(600).unwrap();
+    let again = serde_json::json!({ "track": track_id(&h, 2).await, "prompt": "もう一度" });
+    let (failed, text) = tool(&app, "project-p", "start_track_session", again).await;
+    assert!(failed, "{text}");
+    assert!(badge(&h, 2).await.is_some(), "待ちが消えた: {text}");
+}
+
+/// 自動の開始の用意の途中でドレインに入っても、失敗と記録しない。
+#[tokio::test]
+async fn a_drain_in_the_middle_of_an_automatic_start_is_not_a_failure() {
+    let hook = PrReadHook::default();
+    let (devices, made) = hooked_mac(hook.clone());
+    let (h, _app) = open_queue(devices).await;
+    choose_mac(&h).await;
+    let before = done_track(&h).await;
+    for issue in [1, 2] {
+        wait_after(&h, issue, &before).await;
+    }
+    let service = h.service.clone();
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        service.start_drain(600).unwrap();
+    }));
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(made.load(Ordering::SeqCst), 1, "2件目の用意は始めない");
+    let state = h.state().await;
+    for issue in [1, 2] {
+        let auto = card_of(&state, issue).track.auto_start.unwrap();
+        assert_eq!(auto.started, None, "#{issue}");
+    }
 }
