@@ -340,6 +340,8 @@ fn another_deck_s_half_made_clone_is_left_alone() {
     assert_eq!(f.settled(&repo("o/a")), CloneState::Ready);
     assert!(half.exists());
     assert_eq!(f.temps(), [format!("{other}new")]);
+    // 作るときも、自分の印を付ける（付けないと、落ちたときに、どの Deck も片付けない）。
+    assert!(f.host.count(&f.clones.temp_prefix) > 0);
 }
 
 #[test]

@@ -131,7 +131,8 @@ fn key(repo: &RepoRef) -> String {
     format!("{}/{}", repo.owner, repo.name).to_ascii_lowercase()
 }
 
-/// データのフォルダの場所から決める、Deck の印。起動し直しても変わらず、別の場所に写した Deck とは違う。
+/// データのフォルダの場所から決める、同じ PC の中での Deck の印。起動し直しても変わらず、別の場所に写した Deck とは
+/// 違う。データのフォルダを動かすと変わり、動かす前の作りかけは残る（手で消す）。フォルダができてから呼ぶ。
 fn owner_mark(data_dir: &Path) -> String {
     let place = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let digest = Sha256::digest(place.as_os_str().as_encoded_bytes());
