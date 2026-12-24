@@ -667,6 +667,27 @@ async fn work_stopped_by_a_limit_moves_on_whatever_the_cap_is() {
     assert_eq!(moves::starts(&h).len(), 2);
 }
 
+/// 枠切れで止まった会話の続きを待つ作業を、bot が頼み直してすぐ始まれば、番の来ていた自動の開始も済む。
+#[tokio::test]
+async fn an_ask_that_replaces_the_continuation_also_replaces_the_automatic_start() {
+    use crate::limit_move as moves;
+    let (h, app) = moves::deck(r#"["team", "default"]"#).await;
+    let first = moves::started(&h, &app, 1, "opus").await;
+    let mut track = card_of(&h.state().await, 1).track;
+    track.lanes = vec!["tracks".into()];
+    track.auto_start = Some(AutoStart {
+        prompt: Some("古い指示".into()),
+        started: None,
+    });
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    moves::stop_by_limit(&h, &first, "t1");
+    let done = moves::ask_start(&h, &app, 1, "sonnet").await;
+    assert_eq!(done["status"], "done", "{done}");
+    moves::look(&h);
+    let calls = format!("{:?}", h.runtime.calls());
+    assert!(!calls.contains("古い指示"), "{calls}");
+}
+
 /// 利用者が前の Track を待たせた作業は、枠切れで止まっても、待たずに次のアカウントで続けない。
 #[tokio::test]
 async fn held_work_stopped_by_a_limit_does_not_move_on_before_its_turn() {
