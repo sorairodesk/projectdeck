@@ -322,7 +322,7 @@ impl fmt::Display for AgentError {
                 write!(f, "claude を起こしたあとの準備に失敗した: {reason}")
             }
             AgentError::Fenced => {
-                f.write_str("bot_pause_fenced: bot の一時停止中なので、実行を起こさない")
+                f.write_str("bot_pause_fenced: bot の一時停止中なので、新しい作業は始められず、止まっている会話も起こせない。画面の上の「bot の一時停止」か deck-cli bot で再開してから、もう一度始める")
             }
             AgentError::DeliveryUnknown => f.write_str(
                 "claude が入力を読まないまま時間の上限を過ぎた。届いたかは分からない（送り直していない）",

@@ -276,6 +276,104 @@ fn pr_choice_prefers_closing_then_open_then_newest() {
     assert_eq!(linked[&2].number, 15);
 }
 
+/// develop 向けの PR は GitHub の「閉じる Issue」に入らないので、本文の `Closes` からもつなぐ（#1485）。
+#[test]
+fn a_pr_that_only_says_closes_in_its_body_is_linked() {
+    let prs: Vec<Pr> = serde_json::from_str(&json(vec![
+        pr(10, "OPEN", true, "直した。\n\nCloses #1\nFixes #2", &[]),
+        pr(11, "MERGED", false, "Closes #3", &[]),
+        // 続きの段の PR が開いていれば、`Closes` を書いて merge した PR より先に選ぶ。
+        pr(13, "OPEN", true, "Refs #3", &[]),
+        // GitHub が読んだ対応は、今までどおり本文より強い。
+        pr(14, "MERGED", false, "", &[4]),
+        pr(15, "OPEN", false, "Closes #4", &[]),
+        fork_pr(16, "OPEN", false, "Closes #5", &[]),
+        // 別の Issue の `Refs` も書いた PR は、今までどおり `Refs` の作業にだけ付ける。
+        pr(17, "MERGED", false, "Refs #7", &[]),
+        pr(18, "OPEN", false, "Closes #8\n\nRefs #7", &[]),
+    ]))
+    .unwrap();
+    let linked = link_prs(&repo(), &prs).unwrap();
+    let mut numbers: Vec<(u32, u32)> = linked.iter().map(|(i, pr)| (*i, pr.number)).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, [(1, 10), (3, 13), (4, 14), (7, 18)]);
+}
+
+#[test]
+fn closing_words_are_read_as_github_reads_them() {
+    let read = |body: &str| closing::first_closing(&repo(), body);
+    for word in [
+        "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+        "CLOSES", "Fixes",
+    ] {
+        assert_eq!(read(&format!("{word} #1")), Some(1), "{word}");
+        assert_eq!(read(&format!("（{word}: #1）")), Some(1), "{word}:");
+    }
+    assert_eq!(
+        read("- fixes O/r#2。\n- Closes #1"),
+        Some(2),
+        "先に書いた方"
+    );
+    assert_eq!(read("closes other/r#1, closes #3"), Some(3));
+    assert_eq!(read("closes https://github.com/o/r/issues/7"), Some(7));
+    for body in [
+        "",
+        "Closes",
+        "Closes #",
+        "Closes#1",
+        "Closes #x",
+        "Closes #1a",
+        "Closes #99999999999",
+        "fixes the bug of #1",
+        "discloses #1",
+        "auto-close #1",
+        "closes other/r#1",
+        "closes o/r2#1",
+        "closes https://github.com/o/other/issues/7",
+        "Refs #1",
+    ] {
+        assert_eq!(read(body), None, "{body}");
+    }
+}
+
+/// 例や引用に書いた `Closes` で、受け持っていない Issue につながない。
+#[test]
+fn closing_words_in_examples_and_quotes_are_not_read() {
+    let read = |body: &str| closing::first_closing(&repo(), body);
+    for body in [
+        "本文に `Closes #1` を書く",
+        "``a ` closes #1`` を書く",
+        "Closes `#1`",
+        "closes `x` #1",
+        "```\nCloses #1\n```",
+        "~~~md\n```\nCloses #1\n~~~",
+        "````\n```\nCloses #1\n````",
+        "```\nCloses #1",
+        "```\n``` まだ中\nCloses #1\n```",
+        "- ```\n  Closes #1\n  ```",
+        "1. ~~~\n   Closes #1\n   ~~~",
+        "> Closes #1",
+        "<!-- 閉じる Issue は Closes #1 -->",
+        "<!--\nCloses #1\n-->",
+        "<details>\n<blockquote>\n<li>fixes #1</li>\n</blockquote>\n</details>",
+    ] {
+        assert_eq!(read(body), None, "{body}");
+    }
+    for body in [
+        "```\nx\n```\nCloses #1",
+        "`x` を直す。closes #1",
+        "閉じていない ` のあと closes #1",
+        "```x``` closes #1",
+        "<!-- 説明 -->\nCloses #1",
+        "> 引用\n\nCloses #1",
+        "- ```\n  x\n  ```\n- Closes #1",
+        "<!--\n```\n-->\nCloses #1",
+        "`<!--` を書く\nCloses #1",
+    ] {
+        assert_eq!(read(body), Some(1), "{body}");
+    }
+}
+
 /// fork から `Closes #N` の Ready の PR を出しても、作業セッションの Draft の PR に代わってつながらない
 /// （#319）。fork の PR しかない Issue には PR を付けない。
 #[test]

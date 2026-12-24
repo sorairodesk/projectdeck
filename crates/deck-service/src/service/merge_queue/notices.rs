@@ -1144,7 +1144,7 @@ impl Service {
 
     /// PR の知らせを作業セッションに渡す（同じ鍵では1度だけ）。Deck が止まったか、bot の停止か保護で渡さ
     /// なかったら `false` で、鍵も覚えない。
-    fn send_pr_notice(
+    pub(in crate::service) fn send_pr_notice(
         &self,
         id: &SessionId,
         request: &SendRequest,

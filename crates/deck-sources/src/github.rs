@@ -2,7 +2,8 @@
 //!
 //! - 企画は設定（[`ProjectConfig`]）から作る。GitHub には企画にあたるものがないため。
 //! - 作業は企画の repo の Issue。列は GitHub Projects の Status、優先度は `priority:0/1/2/3/4` のラベル。
-//! - PR との対応は、PR の「閉じる Issue」と、本文の最初の `Refs #番号`（このプロジェクトの書き方）。
+//! - PR との対応は、PR の「閉じる Issue」と、本文の最初の `Refs #番号`（このプロジェクトの書き方）。`Refs` が
+//!   なければ、本文の最初の `Closes #番号`（`github/closing.rs`）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -333,6 +334,14 @@ fn first_refs(body: &str) -> Option<u32> {
     })
 }
 
+/// 本文に書いた、PR の受け持つ Issue。最初の `Refs`、なければ最初の `Closes`（develop 向けの PR の `Closes` は
+/// GitHub が読まない。#1485）。両方を別の Issue に書いた PR は、どちらの Track が受け持つか決められないので、
+/// 今までどおり `Refs` を使う。`Closes` を `Refs` より強くもしない：`Closes` を書いた PR を merge したあと、続きの
+/// PR を `Refs` で開いても merge 済みの方が選ばれ、Track が終わったことになるため。
+fn written_issue(repo: &RepoRef, body: &str) -> Option<u32> {
+    first_refs(body).or_else(|| closing::first_closing(repo, body))
+}
+
 fn pr_state(pr: &Pr) -> Result<PrState, SourceError> {
     state_of(pr.number, &pr.state, pr.is_draft)
 }
@@ -368,8 +377,8 @@ fn pr_origin(repo: &RepoRef, pr: &PrHead) -> PrOrigin {
 
 /// Issue 番号ごとに、カードに出す PR を1つ選ぶ。
 ///
-/// 「閉じる Issue」の対応を `Refs` より優先し、次に Open、Draft、Merged、Closed の順、
-/// 最後に番号の新しいもの。
+/// GitHub が読んだ「閉じる Issue」の対応を、本文に書いた対応（[`written_issue`]）より優先し、次に Open、Draft、
+/// Merged、Closed の順、最後に番号の新しいもの。
 ///
 /// fork から出た PR は選ばない。公開のリポジトリでは誰でも fork から `Closes #N` の PR を出せるので、
 /// 選ぶと作業セッションの PR に代わって Track につながり、列も動いてしまう（#319）。Deck の作業
@@ -400,8 +409,8 @@ fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceErr
                     && reference.repository.name.eq_ignore_ascii_case(&repo.name)
             })
             .map(|reference| (reference.number, true));
-        let referred = first_refs(&pr.body).map(|number| (number, false));
-        for (issue, is_closing) in closing.chain(referred) {
+        let written = written_issue(repo, &pr.body).map(|number| (number, false));
+        for (issue, is_closing) in closing.chain(written) {
             let key = (is_closing, state_rank, pr.number);
             if best.get(&issue).is_none_or(|(current, _)| key > *current) {
                 let linked = PrRef {
@@ -1306,6 +1315,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     }
 }
 
+mod closing;
 mod idea_materials;
 mod triage;
 
