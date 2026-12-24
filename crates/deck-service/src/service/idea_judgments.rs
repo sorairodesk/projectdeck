@@ -49,6 +49,8 @@ const COMMENT_CHARS: usize = 600;
 /// 問いと答えの全部が入る長さにする。
 const ANSWER_HEAD: &str = "要相談への答え（利用者が Deck で記入）";
 const ANSWER_CHARS: usize = IDEA_ANSWER_MAX_CHARS + 600;
+/// 新しい方から [`COMMENTS`] 件の外にあっても渡す、要相談への答えの数の上限。
+const ANSWERS: usize = 3;
 const COMMENTS: usize = 5;
 /// 重なりを見るために渡す、ほかの Idea と作業の題の数の上限。
 const OTHERS: usize = 300;
@@ -769,32 +771,40 @@ fn fingerprint(title: &str, materials: &[&IdeaMaterial], comments: bool) -> Stri
         .collect()
 }
 
-/// 判定役に渡す形にする。`answer` は、まだ読んでいない利用者の答え（[`answer_comment`] の文）で、
-/// 材料に見えなくても（外の人のコメントに押し出された、GitHub からまだ返らない）必ず渡す。
+/// 判定役に渡す形にする。コメントは元の順のまま新しい方から [`COMMENTS`] 件で、要相談への答えはその外に
+/// あっても新しい [`ANSWERS`] 件まで渡す（答えを忘れて、同じことを聞き直さない）。`answer` は、まだ読んで
+/// いない利用者の答え（[`answer_comment`] の文）で、材料に見えなければ（外の人のコメントに押し出された、
+/// GitHub からまだ返らない）最後に足す。
 fn to_judge(target: &Target, materials: &[&IdeaMaterial], answer: Option<&String>) -> IdeaToJudge {
     let bodies: Vec<&str> = materials.iter().map(|m| m.body.trim()).collect();
-    // まだ読んでいない答えは、ほかのコメントの数に押し出されないよう、いつも最後に置く。
-    let same = |comment: &str| {
+    let mut comments: Vec<&String> = materials.iter().flat_map(|m| &m.comments).collect();
+    if let Some(answer) = answer {
         // GitHub は改行を CRLF で返すことがある。
-        answer.is_some_and(|answer| comment.replace("\r\n", "\n").trim() == answer.trim())
-    };
-    let mut comments: Vec<&String> = materials
-        .iter()
-        .flat_map(|m| &m.comments)
-        .filter(|comment| !same(comment))
-        .collect();
-    comments.extend(answer);
+        let same = |c: &&String| c.replace("\r\n", "\n").trim() == answer.trim();
+        if !comments.iter().any(same) {
+            comments.push(answer);
+        }
+    }
+    let is_answer = |comment: &str| comment.starts_with(ANSWER_HEAD);
+    let recent = comments.split_off(comments.len().saturating_sub(COMMENTS));
+    comments.retain(|c| is_answer(c));
+    comments.drain(..comments.len().saturating_sub(ANSWERS));
+    comments.extend(recent);
     IdeaToJudge {
         reference: String::new(),
         number: Some(target.issue.number().0),
         title: target.title.clone(),
         labels: target.labels.clone(),
         body: cut(&bodies.join("\n\n"), BODY_CHARS),
-        comments: comments[comments.len().saturating_sub(COMMENTS)..]
+        comments: comments
             .iter()
             .map(|c| {
-                let answer = c.starts_with(ANSWER_HEAD);
-                cut(c.trim(), if answer { ANSWER_CHARS } else { COMMENT_CHARS })
+                let max = if is_answer(c) {
+                    ANSWER_CHARS
+                } else {
+                    COMMENT_CHARS
+                };
+                cut(c.trim(), max)
             })
             .collect(),
         merged_prs: materials

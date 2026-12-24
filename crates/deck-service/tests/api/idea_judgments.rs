@@ -846,10 +846,17 @@ async fn a_new_answer_reaches_the_judge_whole_behind_any_number_of_our_comments(
     }
     j.run().await;
     let (sent, _) = j.judge.calls().pop().unwrap();
-    let last = sent[0].comments.last().unwrap();
-    assert!(last.ends_with("ただし月に1回まで"), "{last}");
-    assert_eq!(sent[0].comments.len(), 5);
-    assert_eq!(sent[0].comments[3], "進み具合 9");
+    let given = &sent[0].comments;
+    assert!(given[0].ends_with("ただし月に1回まで"), "{given:?}");
+    // 並びは元のまま。答えのあとに書いた直しが、答えより後ろに来る。
+    let later: Vec<String> = (5..=9).map(|n| format!("進み具合 {n}")).collect();
+    assert_eq!(given[1..], later);
+
+    // 読んだあとも、答えは次の読み直しで落とさない。
+    j.rewrite(1, "直した本文");
+    j.run().await;
+    let (again, _) = j.judge.calls().pop().unwrap();
+    assert_eq!(&again[0].comments, given);
 }
 
 #[tokio::test]
