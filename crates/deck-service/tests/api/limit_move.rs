@@ -972,6 +972,97 @@ async fn another_issue_that_waits_sends_the_stopped_work_back_to_the_reset() {
     }
 }
 
+/// CLI が裏の作業の知らせで自分で始めたターンが、枠切れで終わる。
+pub(crate) fn own_turn_hits_the_limit(h: &Harness, id: &SessionId) {
+    let hit = LimitSignal::Hit(limit(h, RateLimitKind::Session, 3_600));
+    signal(h, id, "own", hit);
+    h.runtime
+        .0
+        .lock()
+        .unwrap()
+        .fake
+        .pending_limits
+        .last_mut()
+        .unwrap()
+        .turn = None;
+    let DeckEvent::TurnFinished(mut turn) = finished(id, "own", true) else {
+        unreachable!()
+    };
+    turn.turn_id = None;
+    h.emit(vec![
+        in_state(id, SessionState::Working),
+        DeckEvent::TurnFinished(turn),
+        in_state(id, SessionState::Idle),
+    ]);
+    look(h);
+}
+
+/// 回すのを待つ会話を利用者が中断したら、次のアカウントでも、枠が戻っても続けない（#1720）。プロセスがもうない
+/// 会話でも、中断は成功として返る。
+#[tokio::test]
+async fn an_interrupt_cancels_the_move() {
+    for case in ["裏の作業なし", "裏の作業あり", "プロセスなし"] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let first = started(&h, &app, 1, "opus").await;
+        if case == "裏の作業あり" {
+            // 裏のサブエージェントが動いている間は、ターンが終わっても「作業中」。
+            let hit = LimitSignal::Hit(limit(&h, RateLimitKind::Session, 3_600));
+            signal(&h, &first, "t1", hit);
+            h.emit(vec![finished(&first, "t1", true)]);
+            look(&h);
+            assert_eq!(starts(&h).len(), 1, "作業中の間は待つ");
+        } else {
+            stop_by_limit(&h, &first, "t1");
+        }
+        assert!(h.service.limit_moved(&first), "{case}");
+        if case == "プロセスなし" {
+            h.runtime
+                .0
+                .lock()
+                .unwrap()
+                .fake
+                .owned
+                .retain(|id| id != &first);
+        }
+        let path = format!("/v2/sessions/{first}/interrupt");
+        let _: SessionResponse = read(h.post(&path, &serde_json::json!({})).await).await;
+        assert!(!h.service.limit_moved(&first), "{case}");
+        h.emit(vec![in_state(&first, SessionState::Idle)]);
+        look(&h);
+        // 残った裏のコマンドが終わり、CLI が自分で始めたターンも、枠切れで終わる。
+        own_turn_hits_the_limit(&h, &first);
+        assert!(!h.service.limit_moved(&first), "{case}");
+        for _ in 0..3 {
+            h.advance(3_660);
+            look(&h);
+        }
+        assert_eq!(starts(&h).len(), 1, "{case}: 止めたのに始まった");
+        assert!(h.sent().is_empty(), "{case}: {:?}", h.sent());
+        assert_eq!(badge(&h, 1).await, None, "{case}");
+    }
+}
+
+/// 中断しても、bot が頼み直して待っている分は、ふつうの頼みとして残る（#1720）。
+#[tokio::test]
+async fn an_interrupt_leaves_the_start_asked_again() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    let session = limit(&h, RateLimitKind::Session, 3_600);
+    h.service
+        .note_claude_account_limit(None, &HostId(HERE.into()), session);
+    let held = ask_start(&h, &app, 1, "sonnet").await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    let path = format!("/v2/sessions/{first}/interrupt");
+    let _: SessionResponse = read(h.post(&path, &serde_json::json!({})).await).await;
+    h.advance(3_660);
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    assert_eq!(last_start(&h).model.as_deref(), Some("sonnet"));
+    assert!(closes(&h).is_empty(), "回したのではないので、閉じない");
+}
+
 /// 別の Issue の作業を始めている間に、作業が枠切れで止まっても、始まった作業を続きとはみなさない（#1719）。
 #[tokio::test]
 async fn work_that_stops_while_another_issue_starts_is_still_moved() {

@@ -14,9 +14,10 @@
 //!   いた PR は、前の段のものかもしれないので見ない）。
 //!
 //! 待つ間に、止まった会話へ続きが頼まれたら（発言がたまっているときも）、その結果を見てから決める。枠切れで
-//! なく終わったら、回すのをやめる。また枠切れなら、届いた頼みも新しい会話に渡す。dot が同じ Track を頼み直した
-//! ら、その指示で始める。同じ Track の別の Issue の作業は続きとみなさず、手が空くのを待つ（順番待ちに入ったら、待ちは
-//! Track に1つなので、回すのをやめて枠の戻りを待つ）。新しい会話が始まったら、前の会話は閉じる。同じ作業フォルダで
+//! なく終わったら、回すのをやめる。また枠切れなら、届いた頼みも新しい会話に渡す。利用者が止まった会話を中断するか
+//! 閉じたときも、回すのをやめる。dot が同じ Track を頼み直したら、その指示で始める。同じ Track の別の Issue の作業は
+//! 続きとみなさず、手が空くのを待つ（順番待ちか区画の待ちに入ったら、待ちは Track に1つなので、回すのをやめて枠の
+//! 戻りを待つ）。新しい会話が始まったら、前の会話は閉じる。同じ作業フォルダで
 //! 2つ動くことと、PR の知らせが前の会話へ届くことを防ぐため。
 
 use std::collections::{BTreeSet, HashMap};
@@ -472,13 +473,15 @@ impl Service {
         lock(&self.start_queue).moved(session)
     }
 
-    /// 止まった会話を次のアカウントへ回すのをやめる。待っていなければ何もしない。
-    pub(super) fn cancel_limit_move(&self, session: &SessionId) {
-        if lock(&self.start_queue).cancel_move(session) {
+    /// 止まった会話を次のアカウントへ回すのをやめる。待っていれば `true`。
+    pub(super) fn cancel_limit_move(&self, session: &SessionId) -> bool {
+        let cancelled = lock(&self.start_queue).cancel_move(session);
+        if cancelled {
             eprintln!(
-                "deck-service: 利用枠が切れて止まった {session} が先に進んだので、次のアカウントへ回さない"
+                "deck-service: 利用枠が切れて止まった {session} が先に進んだか止められたので、次のアカウントへ回さない"
             );
         }
+        cancelled
     }
 
     /// 回すのを待つ会話に、だれかが続きを頼んでいて、まだ結果が出ていないか。渡すのを待っている発言（bot の停止や
