@@ -707,6 +707,7 @@ async fn a_queued_bot_run_starts_with_its_first_message_once_after_the_resume() 
     assert_eq!(status.phase, BotPhase::Paused, "{:?}", status.unresolved);
     // 枠が空いても起きない。
     h.owned_state(&first, SessionState::Idle, SessionRole::Work);
+    h.clock.0.fetch_add(5, Ordering::SeqCst);
     h.service.pump_runtime();
     h.service.pump_runtime();
     assert_eq!(h.launched().len(), 1);
@@ -718,6 +719,119 @@ async fn a_queued_bot_run_starts_with_its_first_message_once_after_the_resume() 
     assert_eq!(h.launched().len(), 2);
     let sent = h.sent_to(&queued);
     assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+/// 枠が数秒で空くときも、bot の発言は `ProcessPool` の順番待ちに入れず、`bot_outbox` で待つ（#877）。
+#[tokio::test]
+async fn a_bot_message_stays_in_the_outbox_until_the_idle_chat_has_settled() {
+    let h = one_slot();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "auto").await;
+    let app = mcp_router(h.service.clone());
+    let id = by_hand(&h, work_ref(1), "first").await;
+    turn(&h, &id);
+    h.clock.0.fetch_add(60, Ordering::SeqCst);
+    // 枠を譲らせて、`id` を止めておく。
+    let other = by_hand(&h, work_ref(2), "second").await;
+    turn(&h, &other);
+
+    h.clock.0.fetch_add(1, Ordering::SeqCst);
+    assert!(bot_says(&app, &id, "b1").await);
+    h.service.pump_runtime();
+    assert_eq!(h.session_queue(&id).await.len(), 1);
+    let session = |state: StateSnapshot| state.sessions.into_iter().find(|s| s.id == id);
+    let state = session(h.state().await).unwrap().state;
+    assert_eq!(
+        state,
+        SessionState::Idle,
+        "`ProcessPool` の順番待ちに入った"
+    );
+    assert_eq!(h.launched().len(), 2);
+
+    h.clock.0.fetch_add(4, Ordering::SeqCst);
+    h.service.tick_coordinators();
+    h.service.pump_runtime();
+    assert_eq!(h.sent_to(&id), ["b1"]);
+    assert!(h.session_queue(&id).await.is_empty());
+}
+
+/// 前の起動の会話（この起動のプールは知らない）。
+fn of_the_last_run(h: &Harness, id: &str) -> SessionId {
+    let mut old = session(id, SessionState::Unknown);
+    old.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    old.role = Some(SessionRole::Work);
+    old.cwd = Some(std::env::temp_dir().display().to_string());
+    let id = old.id.clone();
+    h.emit(vec![
+        DeckEvent::SessionUpdated(old),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Work(work_ref(1)),
+            session: id.clone(),
+        }),
+    ]);
+    id
+}
+
+/// 前の起動の会話へたまった bot の発言は、並んだ順に、順番が来て起きたその回に渡る（起きたばかりの会話は、渡す前に
+/// 枠を譲らない。#877）。
+#[tokio::test]
+async fn bot_messages_to_chats_of_the_last_run_go_out_in_the_order_they_queued() {
+    let h = one_slot();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "auto").await;
+    let app = mcp_router(h.service.clone());
+    let first = by_hand(&h, work_ref(1), "first").await;
+    h.owned_state(&first, SessionState::Working, SessionRole::Work);
+    let old = ["o1", "o2", "o3"].map(|id| of_the_last_run(&h, id));
+    for id in &old {
+        assert!(bot_says(&app, id, "b").await);
+        h.service.tick_coordinators();
+    }
+    turn(&h, &first);
+    let mut order: Vec<SessionId> = Vec::new();
+    for _ in 0..40 {
+        h.clock.0.fetch_add(1, Ordering::SeqCst);
+        h.service.tick_coordinators();
+        h.service.pump_runtime();
+        for id in &old {
+            if !order.contains(id) && h.sent_to(id) == ["b"] {
+                order.push(id.clone());
+                turn(&h, id);
+            }
+        }
+    }
+    assert_eq!(order, old);
+    assert_eq!(h.launched().len(), 4, "渡す前に止めて、起こし直した");
+}
+
+/// 前の起動の会話は、発言なしで起こし直して順番を待つ。発言は保存先に残るが、置き忘れの裏の作業が枠を使い続けて
+/// いれば、ほかの順番待ちと同じく5分ほどで場所を空ける（#877）。
+#[tokio::test]
+async fn a_message_to_a_chat_of_the_last_run_is_not_held_back_by_leftover_work() {
+    let h = one_slot();
+    let old = of_the_last_run(&h, "old");
+    let server = by_hand(&h, work_ref(2), "server").await;
+    turn(&h, &server);
+    h.runtime.0.lock().unwrap().background = vec![server.clone()];
+    h.clock.0.fetch_add(3600, Ordering::SeqCst);
+    let path = format!("/v2/sessions/{old}/messages");
+    let _: SendOutcome = read(h.post(&path, &say("続き", "u1")).await).await;
+    assert_eq!(h.session_queue(&old).await.len(), 1);
+    let minutes = (0..10)
+        .position(|_| {
+            h.clock.0.fetch_add(60, Ordering::SeqCst);
+            h.service.tick_coordinators();
+            h.service.pump_runtime();
+            h.sent_to(&old) == ["続き"]
+        })
+        .expect("届かない");
+    assert!((4..7).contains(&minutes), "{minutes}");
 }
 
 /// 起動した直後の利用者の相談は、止められた知らせに妨げられない（dot 宛ての待ちは、渡せるものだけを数える）。

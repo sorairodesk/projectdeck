@@ -2,7 +2,8 @@
 //!
 //! - 企画は設定（[`ProjectConfig`]）から作る。GitHub には企画にあたるものがないため。
 //! - 作業は企画の repo の Issue。列は GitHub Projects の Status、優先度は `priority:0/1/2/3/4` のラベル。
-//! - PR との対応は、PR の「閉じる Issue」と、本文の最初の `Refs #番号`（このプロジェクトの書き方）。
+//! - PR との対応は、PR の「閉じる Issue」と、本文の最初の `Refs #番号`（このプロジェクトの書き方）。`Refs` が
+//!   なければ、本文の最初の `Closes #番号`（`github/closing.rs`）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,10 +19,12 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::command::{SystemRunner, http_status, stderr_excerpt, write_failure};
-use crate::{AccountRunner, CommandRunner, Fetched, GhAccounts, SourceError, WorkSource};
+use crate::{
+    AccountRunner, CommandRunner, Fetched, GhAccounts, ProjectCatalog, SourceError, WorkSource,
+};
 
 /// 1回の一覧で取る件数の上限。届いたら一部しか取れていないので、失敗にする。
-const LIST_LIMIT: usize = 1000;
+pub(crate) const LIST_LIMIT: usize = 1000;
 
 /// `gh` が認証を求めるときの終了コード。
 const GH_EXIT_AUTH: i32 = 4;
@@ -331,6 +334,14 @@ fn first_refs(body: &str) -> Option<u32> {
     })
 }
 
+/// 本文に書いた、PR の受け持つ Issue。最初の `Refs`、なければ最初の `Closes`（develop 向けの PR の `Closes` は
+/// GitHub が読まない。#1485）。両方を別の Issue に書いた PR は、どちらの Track が受け持つか決められないので、
+/// 今までどおり `Refs` を使う。`Closes` を `Refs` より強くもしない：`Closes` を書いた PR を merge したあと、続きの
+/// PR を `Refs` で開いても merge 済みの方が選ばれ、Track が終わったことになるため。
+fn written_issue(repo: &RepoRef, body: &str) -> Option<u32> {
+    first_refs(body).or_else(|| closing::first_closing(repo, body))
+}
+
 fn pr_state(pr: &Pr) -> Result<PrState, SourceError> {
     state_of(pr.number, &pr.state, pr.is_draft)
 }
@@ -366,8 +377,8 @@ fn pr_origin(repo: &RepoRef, pr: &PrHead) -> PrOrigin {
 
 /// Issue 番号ごとに、カードに出す PR を1つ選ぶ。
 ///
-/// 「閉じる Issue」の対応を `Refs` より優先し、次に Open、Draft、Merged、Closed の順、
-/// 最後に番号の新しいもの。
+/// GitHub が読んだ「閉じる Issue」の対応を、本文に書いた対応（[`written_issue`]）より優先し、次に Open、Draft、
+/// Merged、Closed の順、最後に番号の新しいもの。
 ///
 /// fork から出た PR は選ばない。公開のリポジトリでは誰でも fork から `Closes #N` の PR を出せるので、
 /// 選ぶと作業セッションの PR に代わって Track につながり、列も動いてしまう（#319）。Deck の作業
@@ -398,8 +409,8 @@ fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceErr
                     && reference.repository.name.eq_ignore_ascii_case(&repo.name)
             })
             .map(|reference| (reference.number, true));
-        let referred = first_refs(&pr.body).map(|number| (number, false));
-        for (issue, is_closing) in closing.chain(referred) {
+        let written = written_issue(repo, &pr.body).map(|number| (number, false));
+        for (issue, is_closing) in closing.chain(written) {
             let key = (is_closing, state_rank, pr.number);
             if best.get(&issue).is_none_or(|(current, _)| key > *current) {
                 let linked = PrRef {
@@ -691,7 +702,7 @@ pub(crate) fn gh_unauthorized(output: &crate::CommandOutput) -> bool {
 }
 
 /// `gh` の応答を読む。終わりのコードが失敗なら、アカウントの問題かどうかを見分けて失敗にする。
-fn gh_output_json<T: DeserializeOwned>(
+pub(crate) fn gh_output_json<T: DeserializeOwned>(
     output: crate::CommandOutput,
     args: &[&str],
 ) -> Result<T, SourceError> {
@@ -713,7 +724,7 @@ fn gh_output_json<T: DeserializeOwned>(
 /// `gh` を使う [`WorkSource`]。
 #[derive(Debug, Clone)]
 pub struct GitHubSource<R = SystemRunner> {
-    projects: Vec<ProjectConfig>,
+    catalog: ProjectCatalog,
     runner: R,
     /// owner ごとの `gh` のアカウント。
     accounts: GhAccounts,
@@ -724,15 +735,15 @@ pub struct GitHubSource<R = SystemRunner> {
 }
 
 impl GitHubSource {
-    pub fn new(projects: Vec<ProjectConfig>) -> Self {
-        Self::with_runner(projects, SystemRunner::reads())
+    pub fn new(catalog: impl Into<ProjectCatalog>) -> Self {
+        Self::with_runner(catalog, SystemRunner::reads())
     }
 }
 
 impl<R: CommandRunner> GitHubSource<R> {
-    pub fn with_runner(projects: Vec<ProjectConfig>, runner: R) -> Self {
+    pub fn with_runner(catalog: impl Into<ProjectCatalog>, runner: R) -> Self {
         Self {
-            projects,
+            catalog: catalog.into(),
             runner,
             accounts: GhAccounts::default(),
             boards: SharedBoards::default(),
@@ -1096,8 +1107,9 @@ fn complete(count: usize, args: &[&str]) -> Result<(), SourceError> {
 
 impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
-        let items = self
-            .projects
+        let catalog = self.catalog.snapshot();
+        let items = catalog
+            .projects()
             .iter()
             .map(|project| ProjectSummary {
                 id: project.id.clone(),
@@ -1132,7 +1144,9 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     /// - Issue の一覧か PR の一覧が取れないリポジトリは、取らない。
     /// - 列などが読めない Issue は、その Issue だけを除く。
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
-        let checks = rate_limit_failures(&self.runner, &self.accounts, &self.projects, false);
+        let catalog = self.catalog.snapshot();
+        let projects = catalog.projects();
+        let checks = rate_limit_failures(&self.runner, &self.accounts, projects, false);
         let limited = checks.failures;
         let viewers = checks.viewers;
         if let Ok(mut known) = self.viewers.lock() {
@@ -1143,7 +1157,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             problems.push(error.clone());
         }
         let mut items = Vec::new();
-        for project in &self.projects {
+        for project in projects {
             let skipped = project_owners(std::slice::from_ref(project)).any(|owner| {
                 limited
                     .iter()
@@ -1193,8 +1207,9 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     ///
     /// 差分は GitHub が返す全文を入れる。`detail=summary` で落とすのは呼ぶ側。
     fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError> {
-        let project = self
-            .projects
+        let catalog = self.catalog.snapshot();
+        let project = catalog
+            .projects()
             .iter()
             .find(|project| project.id == work.project && project.repos.contains(&work.repo))
             .ok_or_else(|| {
@@ -1300,6 +1315,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     }
 }
 
+mod closing;
 mod idea_materials;
 mod triage;
 

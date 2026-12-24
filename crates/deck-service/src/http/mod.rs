@@ -67,6 +67,7 @@ mod release_candidates;
 mod reports;
 mod run_tally;
 mod schedules;
+mod screen_photos;
 mod search_log;
 mod sessions;
 mod settings;
@@ -209,6 +210,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(calibration_stats::routes())
         .merge(track_provenance::routes())
         .merge(preview::routes())
+        .merge(screen_photos::routes())
         .merge(terminals::routes())
         .merge(track_places::routes())
         .merge(limit_resume::routes())

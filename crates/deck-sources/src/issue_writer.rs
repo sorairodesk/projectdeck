@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::board::put_in_column;
 use crate::command::SystemRunner;
 use crate::github::{gh_json, gh_write_json};
-use crate::{CommandRunner, GhAccounts, GitHubBoard, ProjectConfig, SourceError};
+use crate::{CommandRunner, GhAccounts, GitHubBoard, ProjectCatalog, SourceError};
 
 #[derive(Debug, Deserialize)]
 struct ApiIssue {
@@ -76,20 +76,20 @@ pub struct PostedComment {
 }
 
 pub struct GitHubIssueWriter {
-    projects: Vec<ProjectConfig>,
+    catalog: ProjectCatalog,
     runner: Box<dyn CommandRunner>,
     /// owner ごとの `gh` のアカウント。
     accounts: GhAccounts,
 }
 
 impl GitHubIssueWriter {
-    pub fn new(projects: Vec<ProjectConfig>) -> Self {
-        Self::with_runner(projects, Box::new(SystemRunner::default()))
+    pub fn new(catalog: impl Into<ProjectCatalog>) -> Self {
+        Self::with_runner(catalog, Box::new(SystemRunner::default()))
     }
 
-    pub fn with_runner(projects: Vec<ProjectConfig>, runner: Box<dyn CommandRunner>) -> Self {
+    pub fn with_runner(catalog: impl Into<ProjectCatalog>, runner: Box<dyn CommandRunner>) -> Self {
         Self {
-            projects,
+            catalog: catalog.into(),
             runner,
             accounts: GhAccounts::default(),
         }
@@ -126,8 +126,9 @@ impl GitHubIssueWriter {
         project: &ProjectId,
         repo: Option<&RepoRef>,
     ) -> Result<IdeaTarget, String> {
-        let config = self
-            .projects
+        let catalog = self.catalog.snapshot();
+        let config = catalog
+            .projects()
             .iter()
             .find(|config| &config.id == project)
             .ok_or_else(|| format!("企画 {project} は設定にない"))?;
@@ -203,7 +204,9 @@ impl GitHubIssueWriter {
 
     /// 設定の企画のリポジトリか。ほかのリポジトリは読み書きしない。
     fn check_repo(&self, repo: &RepoRef) -> Result<(), SourceError> {
-        let configured = self.projects.iter().flat_map(|p| &p.repos).any(|known| {
+        let catalog = self.catalog.snapshot();
+        let mut repos = catalog.projects().iter().flat_map(|p| &p.repos);
+        let configured = repos.any(|known| {
             known.owner.eq_ignore_ascii_case(&repo.owner)
                 && known.name.eq_ignore_ascii_case(&repo.name)
         });
@@ -288,7 +291,9 @@ impl GitHubIssueWriter {
 
     /// 企画にボードの設定があるか。
     pub fn has_board(&self, project: &ProjectId) -> bool {
-        let config = self.projects.iter().find(|config| &config.id == project);
+        let catalog = self.catalog.snapshot();
+        let mut projects = catalog.projects().iter();
+        let config = projects.find(|config| &config.id == project);
         config.is_none_or(|config| config.board.is_some())
     }
 
@@ -299,7 +304,9 @@ impl GitHubIssueWriter {
                 && known.name.eq_ignore_ascii_case(&repo.name)
         };
         let mut boards: Vec<GitHubBoard> = Vec::new();
-        for project in self.projects.iter().filter(|p| p.repos.iter().any(same)) {
+        let catalog = self.catalog.snapshot();
+        let projects = catalog.projects().iter();
+        for project in projects.filter(|p| p.repos.iter().any(same)) {
             if let Some(board) = project.board.as_ref().filter(|b| !boards.contains(b)) {
                 boards.push(board.clone());
             }
@@ -313,8 +320,9 @@ impl GitHubIssueWriter {
         project: &ProjectId,
         issue: &GitHubItem,
     ) -> Result<(), SourceError> {
-        let board = self
-            .projects
+        let catalog = self.catalog.snapshot();
+        let board = catalog
+            .projects()
             .iter()
             .find(|config| &config.id == project)
             .ok_or_else(|| SourceError::Refused(format!("企画 {project} は設定にない")))?
@@ -332,8 +340,8 @@ impl GitHubIssueWriter {
 #[cfg(test)]
 mod comment_tests {
     use super::*;
-    use crate::CommandOutput;
     use crate::testing::FakeRunner;
+    use crate::{CommandOutput, ProjectConfig};
 
     fn writer(runner: FakeRunner) -> GitHubIssueWriter {
         let config = ProjectConfig {
@@ -444,7 +452,7 @@ mod tests {
 
     use super::*;
     use crate::testing::FakeRunner;
-    use crate::{CommandOutput, GitHubBoard};
+    use crate::{CommandOutput, GitHubBoard, ProjectConfig};
 
     struct Shared(Arc<FakeRunner>);
 
@@ -646,5 +654,26 @@ mod tests {
         assert!(runner.calls.lock().unwrap().is_empty());
         writer.put_in_idea_column(&id("one"), &issue()).unwrap();
         assert_eq!(*runner.calls.lock().unwrap(), column_lines());
+    }
+
+    #[test]
+    fn a_replaced_catalog_changes_what_may_be_written() {
+        let catalog = ProjectCatalog::from(vec![config("one", &["a"], true)]);
+        let writer = GitHubIssueWriter::with_runner(
+            catalog.clone(),
+            Box::new(Shared(Arc::new(FakeRunner::default()))),
+        );
+        assert!(writer.target(&id("two"), None).is_err());
+        assert!(writer.check_repo(&repo("b")).is_err());
+        catalog.replace(crate::CatalogSnapshot::new(
+            vec![config("two", &["b"], false)],
+            [],
+        ));
+        assert_eq!(writer.target(&id("two"), None).unwrap().repo, repo("b"));
+        assert!(writer.check_repo(&repo("b")).is_ok());
+        assert!(!writer.has_board(&id("two")));
+        assert!(writer.target(&id("one"), None).is_err());
+        assert!(writer.check_repo(&repo("a")).is_err());
+        assert!(writer.boards_of(&repo("a")).is_empty());
     }
 }

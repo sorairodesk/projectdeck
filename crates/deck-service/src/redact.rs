@@ -296,22 +296,97 @@ fn mid_word(before: &str) -> bool {
     before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !after_escape(before)
 }
 
-/// `before` の終わりが、文字で書いた改行などの逃がし（`\n`・`\0`・`\u000a` など）か。JSON を文字にした値や、
-/// 型の違う引数の失敗の文では、改行がこの形になる。続く文字は、語の途中ではなく頭（#829）。
+/// `before` の終わりが逃がしの書き方か。続く文字は、語の途中ではなく頭（#829・#920）。どれも終わりから決まった
+/// 長さだけを見る（数字の並ぶ長い文で、1文字ずつ呼ばれるため）。
 fn after_escape(before: &str) -> bool {
-    if ["\\n", "\\r", "\\t", "\\b", "\\f", "\\0"]
-        .iter()
-        .any(|e| before.ends_with(e))
-    {
-        return true;
-    }
-    let Some(at) = before.len().checked_sub(6) else {
+    let before = before.as_bytes();
+    after_escaped_char(before) || after_percent(before) || after_terminal_code(before)
+}
+
+/// 文字で書いた改行など（`\n`・`\0`・`\u000a`・`\x0a`・`\012`）。JSON を文字にした値や、型の違う引数の失敗の文では、
+/// 改行や日本語がこの形になる。
+fn after_escaped_char(before: &[u8]) -> bool {
+    let hex = |mark: &[u8], digits: usize| {
+        before.len().checked_sub(digits).is_some_and(|at| {
+            before[..at].ends_with(mark) && before[at..].iter().all(u8::is_ascii_hexdigit)
+        })
+    };
+    matches!(before, [.., b'\\', b'n' | b'r' | b't' | b'b' | b'f' | b'0'])
+        || matches!(before, [.., b'\\', b'0'..=b'3', b'0'..=b'7', b'0'..=b'7'])
+        || hex(b"\\u", 4)
+        || hex(b"\\x", 2)
+}
+
+/// URL の逃がし（`%3D`）。重ねて逃がしたもの（`%253D`）も。
+fn after_percent(before: &[u8]) -> bool {
+    let Some(at) = before.len().checked_sub(2) else {
         return false;
     };
-    before.as_bytes()[at..].starts_with(b"\\u")
-        && before.as_bytes()[at + 2..]
-            .iter()
-            .all(u8::is_ascii_hexdigit)
+    let (mut rest, code) = before.split_at(at);
+    if !code.iter().all(u8::is_ascii_hexdigit) {
+        return false;
+    }
+    for _ in 0..4 {
+        let Some(outer) = rest.strip_suffix(b"25") else {
+            break;
+        };
+        rest = outer;
+    }
+    rest.ends_with(b"%")
+}
+
+/// 端末の色などの逃がし：`ESC[` のあとに数字と `;` など、終わりに英字1文字（`ESC[1;32m`・`ESC[K`）。ESC は、そのままの
+/// 文字のほか、文字で書いた形（[`ends_with_esc`]）も見る。色（`[32m`）は、ESC が落ちていても見る。文字の集まりを選ぶ
+/// `ESC(B` など、ESC に続く短い形も見る。
+fn after_terminal_code(before: &[u8]) -> bool {
+    /// 数字と `;` などの長さの上限。
+    const PARAMS_MAX: usize = 48;
+    let Some((&last, head)) = before.split_last() else {
+        return false;
+    };
+    if !last.is_ascii_alphanumeric() {
+        return false;
+    }
+    // `ESC(B`・`ESC7`
+    let short = head.strip_suffix(b"(").or(head.strip_suffix(b")"));
+    if short.is_some_and(ends_with_esc) || head.ends_with(b"\x1b") {
+        return true;
+    }
+    if !last.is_ascii_alphabetic() {
+        return false;
+    }
+    let params = head
+        .iter()
+        .rev()
+        .take(PARAMS_MAX)
+        .take_while(|b| matches!(b, b'0'..=b'?'))
+        .count();
+    let (open, params) = head.split_at(head.len() - params);
+    // ESC と `[` を1文字にしたもの（U+009B）。
+    if open.ends_with("\u{9b}".as_bytes()) {
+        return true;
+    }
+    let Some(esc) = open
+        .strip_suffix(b"[")
+        .or(open.strip_suffix(b"%5B"))
+        .or(open.strip_suffix(b"%5b"))
+    else {
+        return false;
+    };
+    ends_with_esc(esc) || (last == b'm' && params.iter().any(u8::is_ascii_digit))
+}
+
+/// `text` の終わりが ESC か。文字で書いた形（`\x1b`・`\u001b`・`\u{1b}`・`\033`・`\e`・`^[`・`%1B`・`␛`）も。
+fn ends_with_esc(text: &[u8]) -> bool {
+    const WRITTEN: [&str; 8] = [
+        "\\x1b", "\\u001b", "\\u{1b}", "\\033", "\\e", "^[", "%1b", "␛",
+    ];
+    text.ends_with(b"\x1b")
+        || WRITTEN.iter().any(|esc| {
+            text.len()
+                .checked_sub(esc.len())
+                .is_some_and(|at| text[at..].eq_ignore_ascii_case(esc.as_bytes()))
+        })
 }
 
 // ---- 個人情報の形 ----
@@ -345,7 +420,8 @@ fn joins_numbers(c: char, wide: bool) -> bool {
 fn number_before(text: &str, at: usize, wide: bool) -> bool {
     let mut back = text[..at].chars().rev();
     match back.next() {
-        Some(c) if c.is_ascii_alphanumeric() || c == '_' => true,
+        // `\n` や色の逃がしの終わりは、続きではない。
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => !after_escape(&text[..at]),
         Some(c) if joins_numbers(c, wide) => back.next().is_some_and(|c| c.is_ascii_digit()),
         _ => false,
     }
@@ -754,7 +830,8 @@ fn pii_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut ranges = email_ranges(text);
     let mut prev_digit = false;
     for (at, c) in text.char_indices() {
-        let digit_start = c.is_ascii_digit() && !prev_digit;
+        // 数字で終わる逃がし（`%20`・`\u53f7`）のあとの数字は、そこから始まる数としても見る。
+        let digit_start = c.is_ascii_digit() && (!prev_digit || after_escape(&text[..at]));
         prev_digit = c.is_ascii_digit();
         let found = if digit_start {
             if number_before(text, at, false) {
@@ -1684,6 +1761,100 @@ mod tests {
         }
     }
 
+    /// 鍵や番号の直前に来る、語の続きではない書き方：端末の色など、URL の逃がし、文字で書いた改行など。
+    const ESCAPES: [&str; 38] = [
+        "\u{1b}[32m",
+        "\u{1b}[1;38;2;255;100;0m",
+        "\u{1b}[m",
+        "\u{1b}[K",
+        "\u{1b}[0K",
+        "\u{1b}[?25h",
+        "\u{1b}(B",
+        "\u{1b}7",
+        "\u{9b}32m",
+        "[32m",
+        "語[0;1m",
+        "\\x1b[32m",
+        "\\x1B[m",
+        "\\u001b[1;32m",
+        "\\u001B[K",
+        "\\u{1b}[K",
+        "\\033[0K",
+        "\\e[K",
+        "^[[32m",
+        "^[[K",
+        "␛[K",
+        "%1B%5B32m",
+        "%1b[K",
+        "token%3D",
+        "a%3d",
+        "a%253D",
+        "a%25253D",
+        "q=%20",
+        "x%0A",
+        "A\\n",
+        "A\\r\\n",
+        "a\\t",
+        "\\0",
+        "\\u000a",
+        "番\\u53f7",
+        "\\x0a",
+        "\\x3D",
+        "\\012",
+    ];
+
+    /// 語の途中の書き方。逃がしに似ていても、形がそろわなければ語の続き。
+    const WORDS: [&str; 14] = [
+        "m", "32m", "ESC32m", "[m", "[K", "[32K", "[;m", "3D", "%3", "%G1", "a%x3D", "x1b", "\\x3",
+        "u000a",
+    ];
+
+    #[test]
+    fn a_token_after_an_escape_is_hidden() {
+        let token = github_token();
+        for before in ESCAPES {
+            let text = format!("{before}{token} 後");
+            let hidden = format!("{before}[伏字: GitHub のトークン] 後");
+            assert_eq!(redacted(&text), hidden, "{before:?}");
+            assert_eq!(kind_in(&text), Some("GitHub のトークン"), "{before:?}");
+            // 途中経過が短く分かれて届いても、逃がしの途中で割れても同じ。
+            for size in [1, 2, 3, 5, 7, 20] {
+                let (out, ..) = stream(&chunks(&text, size));
+                assert_eq!(out, hidden, "{before:?} {size}");
+            }
+        }
+        for before in WORDS {
+            let text = format!("{before}{token} 後");
+            assert_eq!(redacted(&text), text, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_number_after_an_escape_is_hidden() {
+        for (number, kind) in [
+            ("090-1234-5678", PHONE),
+            ("09012345678", PHONE),
+            ("+81 90-1234-5678", PHONE),
+            ("(03)1234-5678", PHONE),
+            ("4111 1111 1111 1111", CARD),
+            ("4111111111111111", CARD),
+        ] {
+            for before in ESCAPES {
+                let text = format!("{before}{number} 後");
+                assert_eq!(
+                    redacted(&text),
+                    format!("{before}[伏字: {kind}] 後"),
+                    "{before:?} {number}"
+                );
+            }
+            // かっこのあとの数字は、かっこの前が何でも番号の頭として見る（前から）。
+            for before in WORDS.iter().filter(|_| !number.starts_with('(')) {
+                let text = format!("{before}{number} 後");
+                assert_eq!(kinds(&text), "", "{before:?} {number}");
+            }
+        }
+    }
+
     #[test]
     fn attention_text_is_hidden_and_cannot_be_edited_from_the_hidden_copy() {
         let token = github_token();
@@ -2275,7 +2446,7 @@ mod tests {
             "abcdefXYZ",
             "xyzSECRET",
         ];
-        let separators = [" ", "\n", "。", ", "];
+        let separators = [" ", "\n", "。", ", ", "\u{1b}[32m", "%3D", "\\n"];
         let mut seed = 0x9876_5432_1abc_def0_u64;
         let mut next = |below: usize| {
             seed ^= seed << 13;

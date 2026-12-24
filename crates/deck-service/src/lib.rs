@@ -50,6 +50,15 @@ mod otel;
 mod perf;
 mod preview_proxy;
 mod progress;
+// 画面から足した企画（#419）。読み書きと決まりだけで、まだ呼ばない。
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "企画を足す・外す API を入れるときに呼び始める（#419）"
+    )
+)]
+mod project_registry;
 mod redact;
 mod screen;
 mod service;
