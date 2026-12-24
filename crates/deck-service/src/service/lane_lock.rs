@@ -210,7 +210,8 @@ fn first_group(track: &Track, state: &StoredState) -> bool {
 /// 区画を持つ Track の列。前にあるものほど先に区画を使う。
 ///
 /// 並びは、始めたもの、外で進めているもの（[`outside`]）、まだ始めていない予約の順で、組の中は作った順。古いリファクタを
-/// あとから採用しても「作業中」に動かしても、もう動いている作業から区画を取らない（#845）。
+/// あとから採用しても「作業中」に動かしても、もう動いている作業から区画を取らない（#845）。始めたあとで区画を足して待って
+/// いるもの（自動の開始を待つもの）は、組の後ろに並べ、足した区画で動いている作業を追い越さない。
 #[derive(Debug)]
 pub(super) struct Holders<'a> {
     line: Vec<&'a Track>,
@@ -240,7 +241,11 @@ impl<'a> Holders<'a> {
 pub(super) fn holders(state: &StoredState) -> Holders<'_> {
     let mut line: Vec<&Track> = state.tracks.iter().filter(|t| holding(t, state)).collect();
     line.sort_by_cached_key(|t| {
-        let group = (!started(t, state), !outside(t));
+        let group = (
+            !started(t, state),
+            !outside(t),
+            track_order::pending_auto(t),
+        );
         (group, t.created_at, t.id.0.clone())
     });
     let going = line.iter().take_while(|t| first_group(t, state)).count();
@@ -366,8 +371,8 @@ impl Service {
 
     /// この版より前に Deck が足した前の Track は、利用者が置いた順番と見分けられない。起動のときに1回だけ、前の版が「予約して
     /// いる間だけ待つ」と決めていたもの（同じ区画の、まだ始めていないリファクタ）を、Deck が足した分として控えに移し、何を
-    /// 移したかを残す。もう待たなくてよいものは、次の見回りが外す（#1668）。Deck が足すのは自動の開始を付けた採用済みの Track
-    /// だけなので、ほかの Track の順番は触らない。
+    /// 移したかを残す。もう待たなくてよいものは、次の見回りが外す（#1668）。自動の開始を付けた採用済みの Track だけを見て、
+    /// ほかの Track の順番は触らない（利用者が1件だけ許可した Idea の Track の分は残る。カードに出るので、画面で外せる）。
     ///
     /// 待つものが何もないまま残っていた、もう始めた Track の自動の開始も外す。前の版では始まらなかったので、残すと、更新の
     /// 直後に古い指示が届く。
@@ -1171,6 +1176,50 @@ mod tests {
         let mut asked = s;
         asked.lanes = lanes(&["api", "web"]);
         assert_eq!(blockers(&asked, &holders(&state))[0].track, h.id);
+    }
+
+    /// 足した区画を待っている間に、どちらを頼み直しても、動いている作業と重ならず、両方が止まることもない。
+    #[test]
+    fn a_running_track_that_waits_for_another_lane_does_not_overtake_or_block() {
+        for ordered in [false, true] {
+            let h = super::super::board_sync::tests::harness();
+            let service = &h.service;
+            let s = track("s", 1, &["api"], 0);
+            let mut held = track("h", 2, &["web"], 1);
+            if ordered {
+                held = after(held, &["s"]);
+            }
+            put(service, &[&s, &held]);
+            for (id, session) in [("s", "s1"), ("h", "s2")] {
+                let event = DeckEvent::BindingAdded(bound(id, session));
+                let mut inner = lock(&service.inner);
+                service.record(&mut inner, at(0), event).unwrap();
+            }
+            let lanes = ["api".to_owned(), "web".to_owned()];
+            let ask = |id: &TrackId, lanes: Option<&[String]>| {
+                let claimed = service.claim_lanes(id, lanes, "続ける", false).unwrap();
+                claimed.is_some()
+            };
+            assert!(ask(&s.id, Some(&lanes)), "{ordered}");
+            assert!(ask(&s.id, Some(&lanes)), "頼み直しても待つ: {ordered}");
+            assert!(ask(&s.id, None), "{ordered}");
+            assert!(!ask(&held.id, None), "動いているほうは待たない: {ordered}");
+            let state = lock(&service.inner).store.state().unwrap();
+            let waits = track_order::pending_starts(&state, &|_| true);
+            assert!(waits.iter().all(|(_, wait)| wait.is_some()), "{ordered}");
+        }
+    }
+
+    /// 始めた作業が待つ Track も、同じ区画で動いている別の作業は待つ。
+    #[test]
+    fn a_track_a_running_work_waits_for_still_waits_for_running_work() {
+        let s = after(track("s", 1, &["a"], 0), &["x"]);
+        let h = track("h", 2, &["b"], 1);
+        let x = track("x", 3, &["b"], 2);
+        let begun = vec![bound("s", "s1"), bound("h", "s2")];
+        let works = (1..4).map(|issue| work(issue, None)).collect();
+        let state = state(vec![s, h.clone(), x.clone()], works, begun);
+        assert_eq!(blockers(&x, &holders(&state))[0].track, h.id);
     }
 
     /// 古いリファクタを「作業中」に動かしても、同じ区画でもう動いている作業より先にはならない。
