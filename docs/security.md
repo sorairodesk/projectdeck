@@ -203,10 +203,11 @@ Duet・Muse など利用者が許可したエージェントが bot と話す窓
 | [予定](schedules.md)（`POST /v2/schedules/*`） | Deck の画面を開いている人（上の節） |
 | 会話ごとの「この会話は続けない」（`POST /v2/limit-resume/cancel`） | ほかの API と同じ。使う量を減らすだけなので |
 | 企画・会話のモデルと推論の強さ（`POST /v2/agent-settings`） | ほかの API と同じ（トークンでも変えられる）。役割の既定より先に効く |
-| Track のモデル（`POST /v2/tracks`、`POST /v2/tracks/{track}`）と、始める会話のモデルと推論の強さ（`POST /v2/sessions`） | ほかの API と同じ（トークンでも選べる）。会話、Track、企画の順に先に効く |
+| Track のモデル（`POST /v2/tracks`、`POST /v2/tracks/{track}`）と、始める会話のモデルと推論の強さ（`POST /v2/sessions`） | ほかの API と同じ（トークンでも選べる）。モデルは会話、Track（作業の会話だけ）、企画の順に、推論の強さは会話、企画の順に先に効く |
+| 企画のハーネス（`POST /v2/project-harness`、[harness.md](harness.md)） | ほかの API と同じ（トークンでも変えられる）。ハーネスが作業のモデルと推論の強さを決めていれば、企画の指定のあと、役割の既定より先に効く |
 | 企画の Claude のアカウント（`POST /v2/project-claude-account`） | ほかの API と同じ（トークンでも変えられる） |
 
-表の口は、どれも bot・作業セッションに渡す道具にも、クラウドの窓口（`/mcp-cloud`）の道具にもしていません。ただし統括 bot は、作る Track と始める作業のモデル・推論の強さを自分で選べます（`create_track`・`start_track_session`）。画面の人の見分け方は、停止と再開・予定・端末と同じ1か所（`crates/deck-service/src/http/person.rs`）です。印は偽れるので、わざと変えるものは止められません。
+表の口は、どれも bot・作業セッションに渡す道具にも、クラウドの窓口（`/mcp-cloud`）の道具にもしていません。ただし統括 bot は、作る Track のモデルと、始める作業のモデル・推論の強さを自分で選べます（`create_track`・`start_track_session`）。画面の人の見分け方は、停止と再開・予定・端末と同じ1か所（`crates/deck-service/src/http/person.rs`）です。印は偽れるので、わざと変えるものは止められません。
 
 ### 役割ごとの既定のモデルを変える口
 
