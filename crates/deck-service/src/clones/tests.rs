@@ -395,16 +395,19 @@ fn says_why_it_cannot_make_one() {
 }
 
 #[test]
-fn the_reason_hides_the_account_folder() {
+fn the_reason_hides_keys_and_the_account_folder() {
     let f = Fixture::new();
-    f.host.hook(|_| {
+    // 1行に書くと、このファイルが秘密の検査に当たる。
+    let key = format!("{}{}", "ghp_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let said = format!(
+        "{}\nfatal: {key} では /secret/gh-own/hosts.yml を読めない\n",
+        "x".repeat(400)
+    );
+    f.host.hook(move |_| {
         Some(Ok(CommandOutput {
             code: Some(128),
             stdout: String::new(),
-            stderr: format!(
-                "{}fatal: /secret/gh-own/hosts.yml を読めない\n",
-                "x".repeat(400)
-            ),
+            stderr: said.clone(),
         }))
     });
     f.clones.begin(vec![target("own/App", None)]);
@@ -413,6 +416,7 @@ fn the_reason_hides_the_account_folder() {
         !why.contains("/secret") && why.contains("を読めない"),
         "{why}"
     );
+    assert!(!why.contains("a1B2"), "{why}");
     assert!(why.chars().count() <= REASON_CHARS);
 }
 
@@ -564,6 +568,36 @@ fn a_tag_with_the_same_name_does_not_hide_the_branch() {
 }
 
 #[test]
+fn follows_a_default_branch_with_an_unusual_name() {
+    let f = Fixture::new();
+    let origin = f.origin("o/r");
+    let target = target("o/r", None);
+    let clone = f.made(&target);
+    sh(&origin, "git checkout -q -b 'next+1@開発'");
+    f.clones.refresh_one(&target).unwrap();
+    assert_eq!(
+        sh(&clone, "git symbolic-ref HEAD"),
+        "refs/heads/next+1@開発"
+    );
+}
+
+#[test]
+fn a_refresh_starts_what_was_left_waiting() {
+    let f = Fixture::new();
+    f.origin("o/r");
+    f.clones.begin(Vec::new());
+    assert_eq!(f.settled(&repo("o/r")), CloneState::Missing);
+    // スレッドを起こせなかったあとの形。
+    {
+        let mut state = f.clones.lock();
+        state.progress.insert("o/r".into(), Progress::Queued);
+        state.queue.push_back(target("o/r", None));
+    }
+    f.clones.refresh(&[]);
+    assert_eq!(f.settled(&repo("o/r")), CloneState::Ready);
+}
+
+#[test]
 fn other_branches_do_not_stop_the_refresh() {
     let f = Fixture::new();
     let origin = f.origin("o/r");
@@ -581,6 +615,8 @@ fn other_branches_do_not_stop_the_refresh() {
     };
     sh(&origin, "git branch -D release && git branch release/1.0");
     assert_eq!(next("2"), "2");
+    // `a` が消えて `a/b` ができても、取れない枝を残さない。
+    f.clones.refresh_one(&target).unwrap();
     // 取れない枝があっても、取れた分までは進める。
     f.host.hook(|args| {
         args.contains(&"fetch")

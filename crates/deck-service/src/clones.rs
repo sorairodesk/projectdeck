@@ -48,7 +48,8 @@ const NO_HELPER: &str = "credential.https://github.com.helper=";
 const GH_HELPER: &str = "credential.https://github.com.helper=!gh auth git-credential";
 
 /// どの git にも付ける。clone の設定とフックは、作業のセッションが入れた道具（lefthook など）が書き足すことがある。
-/// サービスから動かさない（`gh` のアカウントを渡しているのと、フックの作ったファイルで更新が止まるため）。
+/// サービスから動かさない（`gh` のアカウントを渡しているのと、フックの作ったファイルで更新が止まるため）。LFS に
+/// 要る `filter.*` は止めない。
 const QUIET_GIT: [&str; 4] = [
     "-c",
     "core.hooksPath=/dev/null",
@@ -509,7 +510,17 @@ impl Clones {
             Some(base) => base.clone(),
             None => {
                 // 手元の origin/HEAD は clone したときのままなので、聞き直す。
-                self.git(repo, &clone, &["remote", "set-head", "origin", "--auto"])?;
+                if fetched.is_ok() {
+                    let ask = [
+                        "-C",
+                        text(&clone)?,
+                        "remote",
+                        "set-head",
+                        "origin",
+                        "--auto",
+                    ];
+                    self.run(repo, "git", &ask, SHORT_LIMIT, true)?;
+                }
                 let head = ["symbolic-ref", "refs/remotes/origin/HEAD"];
                 let head = self.git(repo, &clone, &head)?;
                 let name = head.trim().strip_prefix("refs/remotes/origin/");
@@ -535,6 +546,7 @@ impl Clones {
             if self.git(repo, &clone, &known).is_ok() {
                 self.git(repo, &clone, &["switch", "--quiet", &base])?;
             } else {
+                // 前の起点の `a` が手元に残っていると `a/b` は作れず、失敗し続ける。まれなので、手で消してもらう。
                 let new = ["switch", "--quiet", "--track", "-c", &base, &remote];
                 self.git(repo, &clone, &new)?;
             }
