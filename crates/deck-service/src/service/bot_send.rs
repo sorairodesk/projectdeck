@@ -1,7 +1,9 @@
 //! bot が作業セッションへ送る文の入口（#773）。
 //!
 //! Deck の知らせ（PR の節目、ぶつかりの見張り）、自動で始める Track、中断した作業の再開、dot の道具と窓口からの
-//! 送信は、すべて [`Service::bot_send_to_session`] を通る。利用者の送信（`sessions.rs`）は変えない。
+//! 送信は、すべて [`Service::bot_post_to_session`] を通る。順番待ちに足す行は、PR の節目だけが再送の鍵と一緒に
+//! 保存し（[`Service::once_bot_sending`]）、ほかは [`Service::bot_send_to_session`] が保存する。利用者の送信
+//! （`sessions.rs`）は変えない。
 //!
 //! - 停止と保護の確認は、起動の門（[`super::bot_control::gate`]）の読み取りロックの中で行い、渡し終えるまで持つ。
 //!   停止は門の書き込みロックの中でフェンスを閉じるので、送信は「閉じる前に済んだ」か「行われない」のどちらかに
@@ -276,6 +278,22 @@ impl Service {
         text: &str,
         repos: &[RepoRef],
     ) -> Result<BotSent, ApiError> {
+        let (sent, row) = self.bot_post_to_session(runtime, id, text, repos)?;
+        if let Some(row) = row {
+            lock(&self.inner).store.put_bot_messages(&[row])?;
+        }
+        Ok(sent)
+    }
+
+    /// [`Self::bot_send_to_session`] の、`bot_outbox` にためる行を保存せずに返す形（[`BotSent::Queued`] のとき
+    /// だけ返す）。呼ぶ側が、再送の鍵と一緒に保存する（[`Service::once_bot_sending`]）。
+    pub(crate) fn bot_post_to_session(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        text: &str,
+        repos: &[RepoRef],
+    ) -> Result<(BotSent, Option<NewBotMessage>), ApiError> {
         self.pump_locked(runtime);
         if is_ended(self.owned_session(id)?.state) {
             return Err(ended_session());
@@ -284,11 +302,11 @@ impl Service {
         let target = self.bot_target_of(id, repos)?;
         // 渡せない相手のプロセスを、わざわざ起こし直さない。渡してよいかは、下の許可で決める。
         if !self.bot.gate.allows(&target) {
-            return Ok(BotSent::Held);
+            return Ok((BotSent::Held, None));
         }
         // 失敗が続いて止めている Track の作業は、利用者が再開を選ぶまで進めない（#1052）。
         if self.session_stopped(id) {
-            return Ok(BotSent::Held);
+            return Ok((BotSent::Held, None));
         }
         let draining = self.draining();
         // 版の切り替えで止めた会話は、枠が空くまで起こさない。空いたら、続きの知らせと一緒に渡す（#1237）。
@@ -299,12 +317,12 @@ impl Service {
             return if self.bot_running() {
                 Err(error)
             } else {
-                Ok(BotSent::Held)
+                Ok((BotSent::Held, None))
             };
         }
         self.bot_boundary("bot_send");
         let Some(permit) = self.bot.gate.permit(&target) else {
-            return Ok(BotSent::Held);
+            return Ok((BotSent::Held, None));
         };
         let queue = QueueTarget::Session(id.clone());
         let ready = !later
@@ -312,19 +330,20 @@ impl Service {
             && !self.has_deliverable(&queue)?
             && runtime.can_run_now(id);
         if !ready {
-            self.put_bot_message(queue, repos.to_vec(), text)?;
-            return Ok(BotSent::Queued(queued()));
+            let row = self.new_bot_message(queue, repos.to_vec(), text.to_owned());
+            return Ok((BotSent::Queued(queued()), Some(row)));
         }
         let sent = self.bot_deliver(&permit, runtime, id, text);
         // `pump_locked` は順番待ちを起こすときに門を取るので、呼ぶ前に放す。
         drop(permit);
         self.pump_locked(runtime);
-        match sent {
-            Ok(outcome) => Ok(BotSent::Sent(outcome)),
-            Err(AgentError::Fenced) => Ok(BotSent::Held),
-            Err(AgentError::DeliveryUnknown) => Ok(BotSent::Unconfirmed),
-            Err(error) => Err(agent_error(error)),
-        }
+        let sent = match sent {
+            Ok(outcome) => BotSent::Sent(outcome),
+            Err(AgentError::Fenced) => BotSent::Held,
+            Err(AgentError::DeliveryUnknown) => BotSent::Unconfirmed,
+            Err(error) => return Err(agent_error(error)),
+        };
+        Ok((sent, None))
     }
 
     /// 許可を持って、bot の文を動ける相手に渡す。渡す前に「bot の仕事を受けた」と記録し、渡せなくても消さない
