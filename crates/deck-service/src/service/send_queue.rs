@@ -538,6 +538,14 @@ impl Service {
                 .session_of(target)
                 .is_some_and(|session| runtime.write_unknown(&session));
         if !ready {
+            // 前の実行の会話は、発言なしで起こし直すので、プールからは送るものがないように見える。ここで場所を頼む。
+            if let QueueTarget::Session(id) = target
+                && self
+                    .find_session(&lock(&self.inner), id)
+                    .is_ok_and(|s| s.state == SessionState::Queued)
+            {
+                self.want_room();
+            }
             return;
         }
         // 版の切り替えの知らせを添える発言は、枠が空くまで、プールの順番待ちに入れない（#1237）。

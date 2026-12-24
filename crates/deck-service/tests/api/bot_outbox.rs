@@ -758,6 +758,35 @@ async fn a_bot_message_stays_in_the_outbox_until_the_idle_chat_has_settled() {
     assert!(h.session_queue(&id).await.is_empty());
 }
 
+/// 前の起動の会話は、発言なしで起こし直して順番を待つ。発言は保存先に残るが、置き忘れの裏の作業が枠を使い続けて
+/// いれば、ほかの順番待ちと同じく5分ほどで場所を空ける（#877）。
+#[tokio::test]
+async fn a_message_to_a_chat_of_the_last_run_is_not_held_back_by_leftover_work() {
+    let h = one_slot();
+    let old = SessionId("old".into());
+    let mut last_run = session(&old.0, SessionState::Unknown);
+    last_run.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    last_run.role = Some(SessionRole::Work);
+    last_run.cwd = Some(std::env::temp_dir().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(last_run)]);
+    let server = by_hand(&h, work_ref(2), "server").await;
+    turn(&h, &server);
+    h.runtime.0.lock().unwrap().background = vec![server.clone()];
+    h.clock.0.fetch_add(3600, Ordering::SeqCst);
+    let path = format!("/v2/sessions/{old}/messages");
+    let _: SendOutcome = read(h.post(&path, &say("続き", "u1")).await).await;
+    assert_eq!(h.session_queue(&old).await.len(), 1);
+    let minutes = (0..10)
+        .position(|_| {
+            h.clock.0.fetch_add(60, Ordering::SeqCst);
+            h.service.tick_coordinators();
+            h.service.pump_runtime();
+            h.sent_to(&old) == ["続き"]
+        })
+        .expect("届かない");
+    assert!((4..7).contains(&minutes), "{minutes}");
+}
+
 /// 起動した直後の利用者の相談は、止められた知らせに妨げられない（dot 宛ての待ちは、渡せるものだけを数える）。
 #[tokio::test]
 async fn a_user_message_to_the_dot_is_not_queued_behind_notices_that_cannot_go() {

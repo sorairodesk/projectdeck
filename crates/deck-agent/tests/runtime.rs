@@ -947,6 +947,22 @@ fn only_silent_waits_stop_nothing_and_do_not_hold_back_a_continuation() {
     assert!(pool.can_run_now(&SessionId("other".into())));
 }
 
+/// 先に並んだ会話があれば、手が空いた会話へ次を渡さずに枠を譲る。渡し続けると、譲る時が来ない（#877）。
+#[test]
+fn an_idle_chat_gives_way_to_the_one_already_waiting() {
+    let launcher = Launcher::default();
+    let (mut pool, clock) = pool(&launcher, Some(1), None);
+    let first = pool.start(chat("a")).unwrap().id;
+    finish_turn(&mut pool, &first, &launcher.process(0));
+    assert!(pool.can_run_now(&first), "待つものがなければ、続けて渡す");
+    let second = pool.start(chat("b")).unwrap().id;
+    assert!(!pool.can_run_now(&first));
+    clock.fetch_add(5, Ordering::SeqCst);
+    pool.drain_events();
+    assert_eq!(pool.parked_sessions(), [first]);
+    assert!(pool.can_run_now(&second));
+}
+
 /// bot の停止は、ターンが終わって1分たてば、裏の作業が残っていても終える。待つと停止済みに進めないため（#773）。
 #[test]
 fn stop_if_idle_does_not_wait_for_background_work() {

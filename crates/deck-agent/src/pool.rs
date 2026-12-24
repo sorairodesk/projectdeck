@@ -443,6 +443,16 @@ impl<R: AgentRuntime> ProcessPool<R> {
             .is_some_and(|tracked| tracked.idle_from().secs_until(now) >= IDLE_SETTLE_SECS)
     }
 
+    /// 手が空いて5秒たてば、先に並んでいる会話へ枠を譲るもの。その前に次の発言を渡すと、譲る時が来ない（#877）。
+    fn gives_way(&self, id: &SessionId) -> bool {
+        self.next_runnable().is_some()
+            && self
+                .limits
+                .max_live_processes
+                .is_some_and(|max| self.running() >= max as usize)
+            && self.longest_idle().as_ref() == Some(id)
+    }
+
     /// `waiting` が [`LEFTOVER_WAIT_SECS`] 秒待っても場所が空かないとき、置き忘れの裏の作業を持つプロセスを
     /// 1つ止める。止めたら `true`。
     fn stop_leftover_for(&mut self, waiting: &SessionId) -> bool {
@@ -1340,7 +1350,9 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         let tracked = self.sessions.get(session);
         match tracked.map(|tracked| &tracked.slot) {
             Some(Slot::Running { .. }) => {
-                !self.inner.write_unknown(session) && tracked.is_some_and(|t| t.held.is_empty())
+                !self.inner.write_unknown(session)
+                    && tracked.is_some_and(|t| t.held.is_empty())
+                    && !self.gives_way(session)
             }
             Some(Slot::Queued { .. } | Slot::Stopping { .. }) => false,
             Some(Slot::Stopped) | None => {
@@ -1666,6 +1678,18 @@ mod tests {
     }
 
     /// 許可の取れない実行のために、待機中のプロセスを止めない。
+    /// 保護で起こせない bot の発言だけが待っている間は、続きの頼みのための場所空けを妨げない。
+    #[test]
+    fn a_message_that_may_not_run_does_not_count_as_waiting() {
+        let launcher = Quiet::default();
+        let (mut pool, deny) = one_slot(&launcher, 1);
+        pool.start(chat("first")).unwrap();
+        pool.start(about("a", "held")).unwrap();
+        assert!(pool.message_waits());
+        deny.held.lock().unwrap().push("a".into());
+        assert!(!pool.message_waits());
+    }
+
     #[test]
     fn an_idle_process_is_not_stopped_for_a_run_that_may_not_start() {
         let launcher = Quiet::default();
