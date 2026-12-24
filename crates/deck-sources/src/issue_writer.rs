@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::board::put_in_column;
 use crate::command::SystemRunner;
 use crate::github::{gh_json, gh_write_json};
-use crate::{CommandRunner, GhAccounts, ProjectConfig, SourceError};
+use crate::{CommandRunner, GhAccounts, GitHubBoard, ProjectConfig, SourceError};
 
 #[derive(Debug, Deserialize)]
 struct ApiIssue {
@@ -32,6 +32,11 @@ struct ApiComment {
     /// 書いた応答では使わない。
     #[serde(default)]
     body: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiLabel {
+    name: String,
 }
 
 impl ApiComment {
@@ -269,6 +274,39 @@ impl GitHubIssueWriter {
         Ok(())
     }
 
+    /// Issue に付いているラベルの名前。
+    pub fn labels(&self, repo: &RepoRef, number: IssueNumber) -> Result<Vec<String>, SourceError> {
+        self.check_repo(repo)?;
+        // 1つの Issue に付けられるラベルは100まで。
+        let path = format!(
+            "repos/{}/{}/issues/{}/labels?per_page=100",
+            repo.owner, repo.name, number.0
+        );
+        let labels: Vec<ApiLabel> = self.gh(&repo.owner, &["api", &path])?;
+        Ok(labels.into_iter().map(|label| label.name).collect())
+    }
+
+    /// 企画にボードの設定があるか。
+    pub fn has_board(&self, project: &ProjectId) -> bool {
+        let config = self.projects.iter().find(|config| &config.id == project);
+        config.is_none_or(|config| config.board.is_some())
+    }
+
+    /// `repo` を持つ企画のボード（重なりは除く）。
+    pub fn boards_of(&self, repo: &RepoRef) -> Vec<GitHubBoard> {
+        let same = |known: &RepoRef| {
+            known.owner.eq_ignore_ascii_case(&repo.owner)
+                && known.name.eq_ignore_ascii_case(&repo.name)
+        };
+        let mut boards: Vec<GitHubBoard> = Vec::new();
+        for project in self.projects.iter().filter(|p| p.repos.iter().any(same)) {
+            if let Some(board) = project.board.as_ref().filter(|b| !boards.contains(b)) {
+                boards.push(board.clone());
+            }
+        }
+        boards
+    }
+
     /// 企画のボードがあれば、Issue を加えて Idea の列にする。何度呼んでも項目は増えない。
     pub fn put_in_idea_column(
         &self,
@@ -503,6 +541,13 @@ mod tests {
         let refused = |error: SourceError| matches!(error, SourceError::Refused(_));
         let [lookup, add, set] = column_lines();
         assert!(refused(result(&lookup, "", "timeout")));
+        // 権限の不足は、断られたのではなく、アカウントの問題として出す。
+        let scopes = r#"{"errors": [{"type": "INSUFFICIENT_SCOPES", "message": "x"}]}"#;
+        let stderr = "gh: Your token has not been granted the required scopes";
+        for line in [&add, &set] {
+            let error = result(line, scopes, stderr);
+            assert!(matches!(error, SourceError::Unauthorized(_)), "{error:?}");
+        }
         let missing = r#"{"errors": [{"type": "NOT_FOUND", "message": "x"}]}"#;
         for line in [&add, &set] {
             assert!(refused(result(line, missing, "gh: x")));

@@ -449,7 +449,12 @@ impl Service {
             if still_unknown(inner.store.as_ref(), &rows, operation)? {
                 continue;
             }
-            let why = "作った Issue が見つかったか、採用が終わったので、作り直さない";
+            // 所有者が「届いていない」と確かめて閉じたら、聞かずに作り直す（次の回）。
+            let again = answered_by_owner(inner.store.as_ref(), &rows, operation)?;
+            let why = match again {
+                true => "所有者が、前の作成は届いていないと確かめたので、聞かずに作り直す",
+                false => "作った Issue が見つかったか、採用が終わったので、作り直さない",
+            };
             self.record(&mut inner, now, unneeded(&id, why, now))?;
         }
         Ok(())
@@ -654,8 +659,26 @@ fn still_unknown(
     rows: &[IdeaRow],
     operation: &str,
 ) -> Result<bool, StoreError> {
+    Ok(wanted(store, rows, operation)?.is_some_and(|sent| sent.state == IssuanceState::Unresolved))
+}
+
+/// 作成の操作 `operation` を所有者が「届いていない」と閉じ、採用がまだ続いているか。
+fn answered_by_owner(
+    store: &dyn DeckStore,
+    rows: &[IdeaRow],
+    operation: &str,
+) -> Result<bool, StoreError> {
+    Ok(wanted(store, rows, operation)?.is_some_and(|sent| sent.never_sent()))
+}
+
+/// 作成の操作 `operation` の行。その採用がまだ続いていて、番号も決まっていないときだけ。
+fn wanted(
+    store: &dyn DeckStore,
+    rows: &[IdeaRow],
+    operation: &str,
+) -> Result<Option<IssuanceRow>, StoreError> {
     let Some(body) = store.bot_doc(BotTable::Issuance, operation)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let sent: IssuanceRow = serde_json::from_str(&body)
         .map_err(|e| StoreError::Io(format!("台帳の行を読めない: {e}")))?;
@@ -664,7 +687,7 @@ fn still_unknown(
             && row.issue.is_none()
             && sent.request.as_deref().is_some_and(|r| row.owns(r))
     });
-    Ok(adopting && sent.state == IssuanceState::Unresolved)
+    Ok(adopting.then_some(sent))
 }
 
 #[cfg(test)]

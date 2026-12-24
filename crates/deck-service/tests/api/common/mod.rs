@@ -486,6 +486,8 @@ pub struct GitHubState {
     pub during_write: Option<Box<dyn FnOnce() + Send>>,
     /// この番号の Issue へのコメントだけを失敗にする。
     pub fail_comment_on: Option<u32>,
+    /// `Some` なら、このリポジトリ（`o/r` など）の一覧にだけ Issue が出る。
+    pub issues_in: Option<String>,
 }
 
 impl TestGitHub {
@@ -493,14 +495,14 @@ impl TestGitHub {
         self.0.lock().unwrap()
     }
 
-    pub fn writer(&self) -> GitHubIssueWriter {
+    pub fn writer(&self, repos: Vec<RepoRef>) -> GitHubIssueWriter {
         let config = ProjectConfig {
             id: ProjectId("p".into()),
             name: "P".into(),
             column: Column::Todo,
             priority: None,
             tags: vec![],
-            repos: vec![work_ref(1).repo],
+            repos,
             board: Some(GitHubBoard {
                 owner: "o".into(),
                 number: 3,
@@ -622,6 +624,18 @@ impl CommandRunner for TestGitHub {
                 .expect("ラベルの名前がある");
             state.labels.push((args[1].to_string(), label.to_string()));
             return ok(serde_json::json!([]));
+        }
+        if args[0] == "api" && args[1].contains("/labels?") {
+            let path = args[1].split('?').next().unwrap();
+            let names = state.labels.iter().filter(|(at, _)| at == path);
+            let names: Vec<_> = names
+                .map(|(_, name)| serde_json::json!({ "name": name }))
+                .collect();
+            return ok(serde_json::json!(names));
+        }
+        let elsewhere = |repo: &String| !args[1].contains(&format!("repos/{repo}/issues?"));
+        if args.contains(&"--paginate") && state.issues_in.as_ref().is_some_and(elsewhere) {
+            return ok(serde_json::json!([[]]));
         }
         if args.contains(&"--paginate") {
             let issues: Vec<_> = (FIRST_NUMBER..)
@@ -757,6 +771,7 @@ pub fn harness_with_limits(
             models,
             host: Arc::new(deck_service::UnwiredHostObserver),
             process: None,
+            repos: vec![work_ref(1).repo],
         },
     )
 }
@@ -778,6 +793,7 @@ pub fn harness_on_host(
             models: DefaultModels::default(),
             host,
             process: None,
+            repos: vec![work_ref(1).repo],
         },
     )
 }
@@ -803,6 +819,7 @@ pub fn harness_in_data_dir(data_dir: &std::path::Path) -> Harness {
             },
             host: Arc::new(deck_service::UnwiredHostObserver),
             process: None,
+            repos: vec![work_ref(1).repo],
         },
     )
 }
@@ -819,6 +836,32 @@ struct Setup {
     host: Arc<dyn deck_service::HostObserver>,
     /// `Some` なら、`TestRuntime` の代わりにこの実行環境で動かす（偽の `claude` を本当に起動する試験）。
     process: Option<Box<dyn AgentRuntime>>,
+    /// Issue を作れるリポジトリ（企画 `p`）。
+    repos: Vec<RepoRef>,
+}
+
+/// 企画に `o/r` と `o/r2` の2つのリポジトリがある Harness（作業フォルダつき）。
+pub fn harness_with_two_repos(store: impl DeckStore + 'static) -> Harness {
+    let first = work_ref(1).repo;
+    let second = RepoRef {
+        owner: first.owner.clone(),
+        name: format!("{}2", first.name),
+    };
+    build(
+        store,
+        Setup {
+            dots_dir: None,
+            data_dir: None,
+            work_folders: true,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels::default(),
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: None,
+            repos: vec![first, second],
+        },
+    )
 }
 
 fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
@@ -832,6 +875,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
         models,
         host,
         process,
+        repos,
     } = setup;
     let idle_stop_secs = limits.and_then(|limits| limits.idle_stop_secs);
     let runtime = TestRuntime::default();
@@ -906,7 +950,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
                 },
             },
             ideas: IdeaStore::new(home.path().join("ideas")),
-            issues: github.writer(),
+            issues: github.writer(repos),
             drafter: Arc::new(drafter.clone()),
             picker: Arc::new(picker.clone()),
             reports_dir: data_dir.join("reports"),
@@ -956,6 +1000,7 @@ pub fn harness_on(process: Box<dyn AgentRuntime>) -> Harness {
             models: DefaultModels::default(),
             host: Arc::new(deck_service::UnwiredHostObserver),
             process: Some(process),
+            repos: vec![work_ref(1).repo],
         },
     );
     harness.service.poll_works().unwrap();

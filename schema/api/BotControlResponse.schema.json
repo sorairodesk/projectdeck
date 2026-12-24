@@ -203,7 +203,7 @@
       "type": "object"
     },
     "BotLateAutoMergeView": {
-      "description": "結果の分からない自動マージの有効化が残り、「遅れて自動マージが入り得る」PR。PR が merge されるまで消えない。",
+      "description": "結果の分からない自動マージの有効化が残り、「遅れて自動マージが入り得る」PR。PR が merge されるか、所有者が確かめて閉じるまで消えない。",
       "properties": {
         "detail": {
           "description": "残っている危険と、確実に止める手段。",

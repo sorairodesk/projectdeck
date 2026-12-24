@@ -141,10 +141,10 @@ fn ledger_doc(row: &IssuanceRow) -> Result<(BotTable, String, String), StoreErro
 }
 
 /// これから書くもの（`docs`）を当てた、`table` の全部の行。
-fn overlaid<T: serde::de::DeserializeOwned>(
+pub(super) fn overlaid<T: serde::de::DeserializeOwned>(
     store: &dyn DeckStore,
     table: BotTable,
-    docs: &Docs,
+    docs: &[(BotTable, String, String)],
 ) -> Result<Vec<T>, StoreError> {
     let mut rows = store.bot_docs(table)?;
     for (_, id, body) in docs.iter().filter(|(t, _, _)| *t == table) {

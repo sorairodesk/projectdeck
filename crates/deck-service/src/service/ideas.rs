@@ -19,13 +19,16 @@ use deck_api::*;
 use deck_sources::SourceError;
 use deck_store::{IdeaRecord, StoreError};
 
-use super::bot_control::{NotCreated, ToolSet, ToolTarget};
+use super::bot_control::{NotCreated, ToolSet, ToolTarget, is_pause_refusal};
 use super::{
     Service, api_error, check_target, conflict, internal, invalid, lock, not_found, upstream,
 };
 
 /// Issue の題名の長さの上限（本文の1行目から取る）。
 const TITLE_CHARS: usize = 100;
+
+/// 停止か保護で、bot が看板の列に入れられなかったときの、画面の文。
+const COLUMN_HELD: &str = "Issue はできたが、bot が停止中かリポジトリが保護中なので、看板の Idea の列には入れていない。ここから続けるか、解けてから bot に頼み直す";
 
 const KEY_MAX_CHARS: usize = 200;
 
@@ -292,7 +295,11 @@ impl Service {
             Some(id) => {
                 let idea = self.idea_record(id)?.idea;
                 if idea.state != IdeaState::Promoted {
-                    let target = match idea.target {
+                    // Issue ができていれば、残りはその Issue の列だけ。まだなら、頼まれた作成先に書く。
+                    let made = idea
+                        .target
+                        .filter(|_| idea.state == IdeaState::ColumnPending);
+                    let target = match made {
                         Some(target) => target,
                         None => self.issues.target(project, repo).map_err(invalid)?,
                     };
@@ -381,8 +388,17 @@ impl Service {
         }
         // bot が前に頼んだ作成の結果が分からない間は、bot からは作り直さない（二重にできる）。
         if bot.is_some()
-            && let Some(issue) = self.bot_tool_issue_sent(&record.idea.id)?
+            && let Some((repo, issue)) = self.bot_tool_issue_sent(&record.idea.id)?
         {
+            // そのあとに利用者が別のリポジトリへ作ろうとしていても、できた Issue のほうに合わせる。
+            let known = record.idea.target.iter().map(|target| &target.project);
+            let target = known
+                .chain([&request.project])
+                .find_map(|project| self.issues.target(project, Some(&repo)).ok());
+            record.idea.target = Some(target.unwrap_or(IdeaTarget {
+                project: request.project,
+                repo,
+            }));
             return self.save_issue(record, issue);
         }
         let before = record.clone();
@@ -457,8 +473,8 @@ impl Service {
         let item = GitHubItem::new(target.repo.clone(), issue.number);
         let put = || self.issues.put_in_idea_column(&target.project, &item);
         let put = match bot {
-            None => put().map_err(upstream),
-            Some(bot) => {
+            // 看板のない企画では何も送らないので、台帳を通さない（停止中も終えられる）。
+            Some(bot) if self.issues.has_board(&target.project) => {
                 let to = ToolTarget {
                     repo: &target.repo,
                     issue: issue.number,
@@ -466,11 +482,15 @@ impl Service {
                 };
                 self.bot_tool_set(&to, ToolSet::IdeaColumn, put)
             }
+            _ => put().map_err(upstream),
         };
         match put {
             Ok(()) => {
                 record.idea.state = IdeaState::Promoted;
                 record.idea.error = None;
+            }
+            Err(error) if is_pause_refusal(&error.message) => {
+                record.idea.error = Some(COLUMN_HELD.into());
             }
             Err(error) => record.idea.error = Some(error.message),
         }

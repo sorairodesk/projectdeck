@@ -114,6 +114,20 @@ pub(crate) enum RequestEnd {
     Abandoned,
 }
 
+/// 所有者に見せた GitHub の今の状態（[`super::close`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Seen {
+    pub at: Timestamp,
+    /// 読めた状態。読めなかったときは、その理由。
+    pub text: String,
+    /// 読めなかった。閉じる根拠にならない。
+    #[serde(default)]
+    pub failed: bool,
+}
+
+/// 所有者が確かめて閉じた試行の `note`。
+pub(crate) const OWNER_CLOSED: &str = "所有者が確かめて閉じた";
+
 /// 停止済みを妨げない、外す操作の名前（決定5）。
 pub(crate) const AUTO_MERGE_OFF: &str = "auto-merge:off";
 pub(crate) const QUEUE_LABEL_OFF: &str = "queue-label:-";
@@ -195,11 +209,28 @@ pub(crate) struct IssuanceRow {
     pub issue: Option<u32>,
     #[serde(default)]
     pub end: Option<RequestEnd>,
+    /// 結果の分からない行について、所有者に最後に見せた GitHub の状態。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Seen>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 
 impl IssuanceRow {
+    /// `other` と、見せた状態（`seen`）のほかは同じか。照合の間に書き込みの結果が入ったかを見るのに使う。
+    pub(crate) fn same_write(&self, other: &IssuanceRow) -> bool {
+        let bare = |row: &IssuanceRow| IssuanceRow {
+            seen: None,
+            ..row.clone()
+        };
+        bare(self) == bare(other)
+    }
+
+    /// 最後に送った時刻。
+    pub(crate) fn last_sent(&self) -> Timestamp {
+        self.attempts.last().map_or(self.created_at, |a| a.at)
+    }
+
     /// 1行の中に試行を並べる種類か。
     pub(crate) fn tracks_attempts(&self) -> bool {
         matches!(
