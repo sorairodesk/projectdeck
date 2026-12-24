@@ -7,8 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use deck_agent::{
-    AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliLauncher, Executor, LaunchSpec,
-    ProcessCliLauncher, StopPort,
+    AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliLauncher, Executor, HeldChild,
+    LaunchSpec, ProcessCliLauncher, StopPort,
 };
 use deck_api::*;
 
@@ -16,6 +16,10 @@ use deck_api::*;
 struct FenceOnceHeld(ProcessCliLauncher, StopPort);
 
 type Child = CliChild<
+    <ProcessCliLauncher as CliLauncher>::Writer,
+    <ProcessCliLauncher as CliLauncher>::Reader,
+>;
+type Held = HeldChild<
     <ProcessCliLauncher as CliLauncher>::Writer,
     <ProcessCliLauncher as CliLauncher>::Reader,
 >;
@@ -32,7 +36,7 @@ impl CliLauncher for FenceOnceHeld {
         self.0.launch(spec)
     }
 
-    fn launch_held(&self, spec: &LaunchSpec) -> Result<Child, AgentError> {
+    fn launch_held(&self, spec: &LaunchSpec) -> Held {
         let child = self.0.launch_held(spec)?;
         self.1.set_fence(true);
         Ok(child)
