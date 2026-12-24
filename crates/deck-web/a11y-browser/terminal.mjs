@@ -3,7 +3,7 @@
 // 使い方: node terminal.mjs <サーバーのオリジン> [chromium|webkit]
 //   先に: cargo run -p deck-service --example dev_server -- --terminal <deck-web の出力先> 127.0.0.1:18772
 //   CHROME_PATH は chromium のときの実行ファイル（なければ playwright の置き場所）。
-//   SHOTS は写真を置くフォルダ（なければ撮らない）。
+//   SHOTS は写真を置くフォルダ（なければ撮らない）。ONLY は、名前にこの文を含む項目だけにする。
 //
 // PC と、iPhone の大きさ（指で触る画面）の両方で見る。webkit は Safari に近いが、本物の iPhone の鍵盤と日本語の
 // 変換は、実機で見る（docs/security.md の「作業場所で開くターミナル」）。
@@ -122,6 +122,12 @@ async function main() {
     await type(at, command);
     await at.page.keyboard.press("Enter");
   };
+  /// `command` を動かし、始まるまで待つ。押した Enter は、まだシェルに届いていないことがある。そこで回線を切ると
+  /// Enter ごと失われ、続けて打つと、コマンドの前の行に入る。
+  const start = async (at, command) => {
+    await run(at, `echo beg''un; ${command}`);
+    await shows(at, "begun");
+  };
   async function open(device) {
     const at = await visit(device);
     await at.panel.getByRole("button", { name: "新しく開く" }).click();
@@ -231,10 +237,12 @@ async function main() {
       "切れても続きからつながり、溜めた問い合わせに返事をしない",
       async (device) => {
         const at = await open(device);
-        await run(at, "sleep 1.5; printf '\\033[6n\\033[c\\033]11;?\\007'; echo aft''er");
+        await start(at, "sleep 3; printf '\\033[6n\\033[c\\033]11;?\\007'; echo aft''er");
         wire.cut(true);
         await state(at, "切れました");
-        await at.page.waitForTimeout(2_500);
+        // 続きは、切れている間に出る。
+        assert.doesNotMatch(await shown(at), /after/);
+        await at.page.waitForTimeout(4_500);
         wire.mend();
         await state(at, "つながっています");
         await shows(at, "after");
@@ -319,7 +327,7 @@ async function main() {
         const at = await open(device);
         if (!chromium) unseen("Alt+]");
         else {
-          await run(at, "cat -v");
+          await start(at, "cat -v");
           await at.page.keyboard.press("Alt+]");
           await at.page.keyboard.press("Enter");
           await shows(at, "^[]");
@@ -365,7 +373,7 @@ async function main() {
         const size = await at.screen.locator("textarea").evaluate((area) => parseFloat(getComputedStyle(area).fontSize));
         assert.ok(size >= 16, `入力の文字が ${size}px`);
         const press = (name) => keys.getByRole("button", { name, exact: true }).tap();
-        await run(at, "sleep 60");
+        await start(at, "sleep 60");
         await press("Ctrl と C（止める）");
         await run(at, "echo st''opped");
         await shows(at, "stopped");
@@ -380,7 +388,8 @@ async function main() {
         await run(at, "echo ri''ght");
         await shows(at, "right");
         await press("上");
-        await shows(at, "echo ri''ght");
+        // 前に打った行のほかに、もう1つ出る。
+        await at.screen.locator(".term-row", { hasText: "echo ri''ght" }).nth(1).waitFor();
         await press("Ctrl と C（止める）");
         return at;
       },
@@ -436,13 +445,15 @@ async function main() {
     ],
   ];
 
+  const chosen = checks.filter(([name]) => name.includes(process.env.ONLY ?? ""));
+  assert.ok(chosen.length > 0, "ONLY に当たる項目がない");
   let failed = 0;
   try {
     for (const [device, where] of [
       [PC, "PC"],
       [PHONE, "iPhone の大きさ"],
     ]) {
-      for (const [name, check] of checks) {
+      for (const [name, check] of chosen) {
         await settings(true);
         await call("POST", "/v2/terminals/close-all");
         missed = [];
