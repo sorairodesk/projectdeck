@@ -4,8 +4,8 @@
 //!   （`<時刻>-<幅>.json`）の組。Track ごと・幅ごとに新しい [`KEPT`] 枚だけを残し、[`OLD`] より前から増えて
 //!   いない Track の分は消す。
 //! - 印は、画面のファイル（`screen.json` の `files`）の道のりと中身から作る。HEAD や差分では比べない（撮ったあとに
-//!   コミットするだけで変わってしまう）。symlink は先の名前だけを見る。submodule や入れ子のリポジトリの中身と、
-//!   git が無視しているファイルは見ない。
+//!   コミットするだけで変わってしまう）。symlink は先の名前だけを見る。submodule と入れ子のリポジトリ、git が
+//!   無視しているファイル、UTF-8 でない名前のファイルは見ない。
 //! - 写真の中の文字は伏せられない。外へは出さず、Deck の中だけで見せる。
 
 use std::collections::BTreeSet;
@@ -95,15 +95,18 @@ pub(super) fn stamp(worktree: &Path, patterns: &[String], until: Instant) -> Res
             return Err(SLOW.into());
         }
         let file = root.look(name);
-        // 消したものは、`git add` するまで一覧に残る。した後と同じになるように飛ばす。
-        if matches!(file, Opened::Missing) {
+        // 消したものと、同じ名前のフォルダに替えたものは、`git add` するまで一覧に残る。した後と同じになるように
+        // 飛ばす。
+        let path = worktree.join(name);
+        let folder = || fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+        if matches!(file, Opened::Missing) || matches!(file, Opened::Other) && folder() {
             continue;
         }
         seen = true;
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name);
         let Opened::File(mut file, _) = file else {
-            let link = fs::read_link(worktree.join(name)).unwrap_or_default();
+            let link = fs::read_link(&path).unwrap_or_default();
             hash.update([0]);
             hash.update(Sha256::digest(link.as_os_str().as_bytes()));
             continue;
@@ -288,6 +291,17 @@ mod tests {
         git(root, &["commit", "-qm", "3"]);
         assert_eq!(web(), moved);
         fs::rename(root.join("web/src/c.ts"), &a).unwrap();
+        // ファイルをフォルダに替えるのも同じ。
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "4"]);
+        fs::remove_file(&a).unwrap();
+        fs::create_dir(&a).unwrap();
+        fs::write(a.join("in.ts"), "").unwrap();
+        let folder = web();
+        git(root, &["add", "-A"]);
+        assert_eq!(web(), folder);
+        fs::remove_dir_all(&a).unwrap();
+        fs::write(&a, "1").unwrap();
 
         // 中身・新しいファイル・消すこと・symlink の付け替えでは変わり、戻せば戻る。
         let mut seen = vec![first.clone()];

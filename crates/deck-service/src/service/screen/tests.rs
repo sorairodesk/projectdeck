@@ -752,10 +752,10 @@ fn a_photo_must_show_the_screen_of_now() {
         }),
     };
     let same = |before: Seen, now: Seen| {
-        same_screen(Some(&(before, 1)), (now, 1)).map(|stamp| stamp.files)
+        same_screen(&Ok((before, 1)), (now, 1)).map(|(stamp, known)| (stamp.files, known))
     };
     let ready = |id| Some((id, "ready"));
-    let shown = Ok(Some("f".to_owned()));
+    let shown = Ok((Some("f".to_owned()), true));
     assert_eq!(same(at(None, "f"), at(None, "f")), shown);
     assert_eq!(same(at(ready("1"), "f"), at(ready("1"), "f")), shown);
     let silent = || Seen {
@@ -797,8 +797,21 @@ fn a_photo_must_show_the_screen_of_now() {
     let error = same(unread, at(None, "f")).unwrap_err();
     assert!(error.contains("読めない") && error.contains("開き直して"));
     // 開けていない・自分で読み直された。
-    assert!(same_screen(None, (at(None, "f"), 1)).is_err());
-    assert!(same_screen(Some(&(at(None, "f"), 1)), (at(None, "f"), 2)).is_err());
+    assert!(same_screen(&Err(NOT_OPENED), (at(None, "f"), 1)).is_err());
+    assert!(same_screen(&Ok((at(None, "f"), 1)), (at(None, "f"), 2)).is_err());
+    // 名前を付けないアプリには、ファイルが変わったとは言わない。
+    let error = same(at(ready(""), "f"), at(ready(""), "f")).unwrap_err();
+    assert!(error.contains("id を返さない"), "{error}");
+    // 画面のファイルを決めていなければ、組み立ての様子が分かるときだけ確かめたと言う。
+    let loose = |build| Seen {
+        stamp: Ok(Stamp {
+            head: None,
+            files: None,
+        }),
+        ..at(build, "")
+    };
+    assert_eq!(same(loose(None), loose(None)), Ok((None, false)));
+    assert_eq!(same(loose(ready("1")), loose(ready("1"))), Ok((None, true)));
 }
 
 /// 写真を Track に残す。開いたあとに画面のファイルを変えたら、開き直すまで残さない。
@@ -846,23 +859,33 @@ fn photos_are_kept_for_the_track() {
     assert!(keep().unwrap().contains("Deck に残した"));
     assert_eq!((kept("-phone.png"), kept("-pc.png")), (1, 1));
 
-    // 画面の中のリンクで別の文書へ移ったときは、押す直前の様子が新しい画面のもの。
-    let press = |list: &str| {
-        let line = list.lines().find(|line| line.contains("\"次\"")).unwrap();
+    // 画面の中のリンクで別の文書へ移っても、何も変えていなければ残せる。
+    let press = |list: &str, name: &str| {
+        let name = format!("\"{name}\"");
+        let line = list.lines().find(|line| line.contains(&name)).unwrap();
         let at = &line[line.rfind('[').unwrap() + 1..line.len() - 1];
         let press = json!({ "do": "click", "ref": at });
         deck.call(&token, "screen_act", press).unwrap()
     };
-    page(&path, "<p>一</p><a href='/?2'>次</a>");
+    let first = "<p>一</p><a href='/?2'>次</a><button onclick='history.back()'>前</button>";
+    page(&path, first);
+    let list = deck.open(&token).unwrap();
+    press(&list, "次");
+    keep().unwrap();
+    // 直してから「戻る」を押すと、前に読んだ画面がそのまま出ることがある。
+    let list = deck.call(&token, "screen_look", json!({})).unwrap();
+    page(&path, "<p>二</p>");
+    press(&list, "前");
+    let error = keep().unwrap_err();
+    assert!(error.contains("変わってから"), "{error}");
+    // 直す → 移る → 元に戻す。
+    page(&path, first);
     let list = deck.open(&token).unwrap();
     page(&path, "<p>二</p>");
-    assert!(press(&list).contains("二"));
-    page(&path, "<p>一</p><a href='/?2'>次</a>");
+    assert!(press(&list, "次").contains("二"));
+    page(&path, first);
     let error = keep().unwrap_err();
-    assert!(error.contains("変わっている"), "{error}");
-    let list = deck.open(&token).unwrap();
-    press(&list);
-    keep().unwrap();
+    assert!(error.contains("変わってから"), "{error}");
     // ページが自分で読み直したあとと、開けなかったあとは、開き直すまで残さない。
     page(
         &path,

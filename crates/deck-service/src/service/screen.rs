@@ -177,9 +177,13 @@ struct Open {
     permit: Permit,
     watched: Watched,
     used: Instant,
-    /// 今の画面を開く直前の様子と、そのあとの文書の番号（[`Page::documents`]）。
-    opened: Option<(Seen, u64)>,
+    opened: Opened,
 }
+
+/// 今の画面を開く直前の様子と、そのあとの文書の番号（[`Page::documents`]）。分からなければ、そのわけ。
+type Opened = Result<(Seen, u64), &'static str>;
+
+const NOT_OPENED: &str = "画面を開けていない";
 
 /// 画面のファイルと組み立ての、ある時の様子。写真を残すとき、開いたときと同じかを見る。
 struct Seen {
@@ -436,7 +440,7 @@ impl Held {
             permit,
             watched: watched.clone(),
             used: Instant::now(),
-            opened: None,
+            opened: Err(NOT_OPENED),
         })));
         let mut state = lock(&self.shared.state);
         let grant = state.grants.get_mut(&self.token).ok_or(GONE)?;
@@ -799,21 +803,32 @@ impl Service {
             match &ask {
                 Ask::Open { path, width } => {
                     // 開く前に読む。あとで変わっていれば、開いた画面のものではない。
-                    open.opened = None;
+                    open.opened = Err(NOT_OPENED);
                     let seen = self.screen_seen(&caller, open.watched.port, until);
                     let text = screen.page().open(path, *width)?;
-                    open.opened = Some((seen, screen.page().documents()));
+                    open.opened = Ok((seen, screen.page().documents()));
                     Ok(ScreenReply::Text(text))
                 }
                 Ask::Look { under } => screen.page().look(under.as_deref()).map(ScreenReply::Text),
                 Ask::Act(act) => {
-                    // 押すと別の文書へ移ることがある。そのときは、押す直前の様子が、新しい画面のもの。
-                    let seen = self.screen_seen(&caller, open.watched.port, until);
+                    // 押すと別の文書へ移ることがある。直してから移ったときは、読み直した画面とも、前に読んだ
+                    // 画面（戻る・先読み）とも言えないので、開き直すまで写真を残さない。
+                    let same = open.opened.as_ref().is_ok_and(|(opened, _)| {
+                        opened.stamp.is_ok()
+                            && opened.is_like(&self.screen_seen(&caller, open.watched.port, until))
+                    });
                     let before = screen.page().documents();
                     let done = screen.page().act(act);
                     let after = screen.page().documents();
-                    if after != before {
-                        open.opened = Some((seen, after));
+                    if after != before
+                        && let Ok((_, shown)) = &mut open.opened
+                    {
+                        if same && *shown == before {
+                            *shown = after;
+                        } else {
+                            open.opened =
+                                Err("画面のファイルか組み立てが変わってから、別の画面へ移った");
+                        }
                     }
                     done.map(ScreenReply::Text)
                 }
@@ -830,12 +845,12 @@ impl Service {
                         let documents = screen.page().documents();
                         let now = self.screen_seen(&caller, open.watched.port, until);
                         let known = self
-                            .keep_photo(&caller, &photo, open.opened.as_ref(), (now, documents))
+                            .keep_photo(&caller, &photo, &open.opened, (now, documents))
                             .map_err(|why| format!("写真を残さなかった。{why}"))?;
                         text.push_str("。この写真を Deck に残した");
                         if !known {
                             text.push_str(
-                                "（画面のファイルを決めていない企画なので、今のソースのものかは確かめていない）",
+                                "（画面のファイルを決めていない企画で、組み立ての様子も分からないので、今のソースのものかは確かめていない）",
                             );
                         }
                     }
@@ -893,17 +908,16 @@ impl Service {
     }
 
     /// 撮った写真を Track に残す。`opened` は開いたとき、`now` は撮ったあとの様子で、画面のファイルか組み立てか
-    /// 文書が替わっていれば残さない。画面のファイルを決めてあって、確かめられたかを返す。
+    /// 文書が替わっていれば残さない。今のソースのものだと確かめられたかを返す。
     fn keep_photo(
         &self,
         caller: &Caller,
         photo: &Photo,
-        opened: Option<&(Seen, u64)>,
+        opened: &Opened,
         now: (Seen, u64),
     ) -> Result<bool, String> {
         let (track, _) = self.screen_track(&caller.session)?;
-        let stamp = same_screen(opened, now)?;
-        let known = stamp.files.is_some();
+        let (stamp, known) = same_screen(opened, now)?;
         let note = Note {
             track,
             session: caller.session.clone(),
@@ -1119,11 +1133,20 @@ impl Service {
     }
 }
 
-/// 開いた画面が、`now` の画面のファイルを組み立てたものなら、その印を返す。数は文書の番号。
-fn same_screen(opened: Option<&(Seen, u64)>, now: (Seen, u64)) -> Result<Stamp, String> {
+impl Seen {
+    /// 画面のファイルも組み立ても同じか。
+    fn is_like(&self, other: &Self) -> bool {
+        matches!((&self.stamp, &other.stamp), (Ok(a), Ok(b)) if a.files == b.files)
+            && self.build == other.build
+    }
+}
+
+/// 開いた画面が、`now` の画面のファイルを組み立てたものなら、その印を返す。画面のファイルも組み立ての様子も
+/// 分からない企画では、見分けられないので `false` を添える。数は文書の番号。
+fn same_screen(opened: &Opened, now: (Seen, u64)) -> Result<(Stamp, bool), String> {
     const AGAIN: &str = "screen_open で開き直してから撮る";
     let (now, documents) = now;
-    let (opened, shown) = opened.ok_or_else(|| format!("画面を開けていない。{AGAIN}"))?;
+    let (opened, shown) = opened.as_ref().map_err(|why| format!("{why}。{AGAIN}"))?;
     if *shown != documents {
         return Err(format!("画面が自分で読み直された。{AGAIN}"));
     }
@@ -1147,11 +1170,18 @@ fn same_screen(opened: Option<&(Seen, u64)>, now: (Seen, u64)) -> Result<Stamp, 
         (_, Ok(Some(build))) if build.state == BuildState::Failed => {
             return Err(format!("組み立てに失敗している。直して、{AGAIN}"));
         }
+        (_, Ok(Some(build))) if build.state == BuildState::Ready && build.id.is_empty() => {
+            return Err(
+                "dev server の /.deck-build が id を返さないので、今のソースの画面かを確かめられない"
+                    .into(),
+            );
+        }
         (Ok(Some(before)), Ok(Some(now)))
-            if now.state == BuildState::Ready && before.id == now.id && !now.id.is_empty() => {}
+            if now.state == BuildState::Ready && before.id == now.id => {}
         _ => return Err(changed()),
     }
-    Ok(after)
+    let known = after.files.is_some() || matches!(now.build, Ok(Some(_)));
+    Ok((after, known))
 }
 
 const SWITCHING: &str = "Deck の版の切り替えか停止の途中なので、いまは画面を開けない";
