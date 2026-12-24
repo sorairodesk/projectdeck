@@ -1362,7 +1362,14 @@ fn false_positive_turn_end_rejects_the_session_and_never_settles_the_target() {
         let out = s.line(&line.to_string(), now);
         assert!(s.fatal(), "偽陽性の終了通知は契約違反: {line}");
         assert_eq!(s.readiness(), deck_agent::Readiness::Rejected, "{line}");
-        assert!(s.stopping(&target(Some("tu1"))), "{line}");
+        assert!(!s.nothing_to_recover("x", &target(Some("tu1")), true));
+        // 遅れて届いた後片付けでも、「手が空いた」には戻らない。
+        s.close_request("x", now);
+        assert_eq!(
+            s.snapshot().state,
+            deck_api::SessionState::Interrupted,
+            "{line}"
+        );
         assert!(
             !out.replies.iter().any(|r| r.contains("turn/start")),
             "{line}"

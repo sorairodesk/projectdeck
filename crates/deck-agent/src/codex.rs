@@ -30,8 +30,8 @@ use crate::{
     DeclineUnrepresentable, Executor, ExecutorRoute, ExecutorSession, ExpireApprovalErrorKind,
     ExpiryPlan, ImageInput, LaunchGeneration, LaunchKind, LaunchPreparationError,
     LaunchPreparationRequest, LaunchSpec, PermissionDecision, PreparedLaunch, ProviderTurnId,
-    Readiness, ReadinessStage, RecoveryTarget, ResumeBinding, SandboxMode, SessionOutput,
-    StartFrom, Supervision,
+    Readiness, ReadinessStage, Reclaimed, RecoveryTarget, ResumeBinding, SandboxMode,
+    SessionOutput, StartFrom, Supervision,
 };
 
 mod binary;
@@ -560,6 +560,8 @@ struct CodexSession {
     emitted: Option<AgentSession>,
     exited: Option<Option<i32>>,
     closing: bool,
+    /// 終わり方。閉じ始めたときに決めて、変えない。
+    failed: bool,
     fatal: bool,
     faults: CodexFaults,
     /// 未知・未対応の server 要求の件数（診断。本文は残さない）。
@@ -651,6 +653,7 @@ impl CodexSession {
             emitted: None,
             exited: None,
             closing: false,
+            failed: false,
             fatal: false,
             faults,
             unsupported: 0,
@@ -706,8 +709,35 @@ impl CodexSession {
     fn reject(&mut self, now: Timestamp, out: &mut SessionOutput) {
         self.stage = Stage::Rejected;
         self.fatal = true;
+        self.end(None, now, out);
+    }
+
+    /// ターンと判断待ちを閉じて、「終わる途中」にする。このあとは何も読まず、状態も変えない。終わりは、消えたと
+    /// 証明されてから [`ExecutorSession::reclaimed`] で出す。
+    fn end(&mut self, code: Option<i32>, now: Timestamp, out: &mut SessionOutput) {
+        if self.exited.is_some() {
+            return;
+        }
+        self.exited = Some(code);
+        // app-server は自分では終わらない。Deck が終わらせたとき以外の EOF・終了は、終了コードによらず失敗
+        // （送信済みの処理の結果は未確認）。
+        self.failed = !self.closing || self.fatal;
+        self.stops.clear();
+        self.forget_commands();
+        // 終わっていないターンは、結果を未確認として閉じる。保留の承認は全て失効させる。
+        self.starting = None;
+        if let Some(turn) = self.deck_turn.take() {
+            out.events.push(finished(
+                &self.session.id,
+                Some(turn),
+                self.failed,
+                "process_exited",
+                0,
+            ));
+        }
         self.fail_pending(now, out);
-        self.session.state = SessionState::Failed;
+        self.current_turn = None;
+        self.session.state = SessionState::Interrupted;
         self.refresh(now, out);
     }
 
@@ -719,16 +749,16 @@ impl CodexSession {
     }
 
     fn settle_state(&mut self) {
-        if matches!(
-            self.session.state,
-            SessionState::Failed | SessionState::Done
-        ) {
+        if self.exited.is_some() {
             return;
         }
         self.session.state = if self.bindings.pending_len() > 0 {
             SessionState::WaitingPermission
         } else if self.turn_open() || self.cleaning() {
             SessionState::Working
+        } else if self.closing {
+            // 終わるのを待っているだけで、手が空いたのではない。
+            SessionState::Interrupted
         } else {
             SessionState::Idle
         };
@@ -1392,6 +1422,10 @@ impl CodexSession {
         now: Timestamp,
         out: &mut SessionOutput,
     ) {
+        if self.closing {
+            // 終わらせている途中。答える機会がもうない。
+            return;
+        }
         let rpc = binding.rpc_id.clone();
         self.next_deck_request += 1;
         let request_id = format!(
@@ -1596,9 +1630,9 @@ impl CodexSession {
     }
 
     /// 手が空いていれば、キューの先頭の発言でターンを始める。前のターンが動いている間、`turn/start` の応答を
-    /// 待つ間、回収した元のターンの終わりを確かめるまでの間は、始めない。
+    /// 待つ間、回収した元のターンの終わりを確かめるまでの間、会話を終わらせている間は、始めない。
     fn start_next_queued(&mut self, out: &mut SessionOutput) {
-        if self.turn_open() || self.recovery_open() {
+        if self.closing || self.turn_open() || self.recovery_open() {
             return;
         }
         if let Some((turn, text)) = self.queued.pop_front() {
@@ -2025,6 +2059,19 @@ impl ExecutorSession for CodexSession {
         Ok(out)
     }
 
+    /// もう答えを書けないので、判断待ちはすぐ閉じる。ターンの終わりは、子が終わるまで待つ。
+    fn interrupt_to_close(
+        &mut self,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        let mut out = self.interrupt(request_id, now)?;
+        self.fail_pending(now, &mut out);
+        self.settle_state();
+        self.refresh(now, &mut out);
+        Ok(out)
+    }
+
     /// 回収の対象（元の世代・ターン）だけを止める。今のターンが対象と違えば、何も送らない。
     fn interrupt_target(
         &mut self,
@@ -2069,7 +2116,7 @@ impl ExecutorSession for CodexSession {
 
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput {
         let mut out = SessionOutput::default();
-        if self.fatal {
+        if self.exited.is_some() {
             return out;
         }
         let Ok(frame) = serde_json::from_str::<Value>(line) else {
@@ -2100,35 +2147,24 @@ impl ExecutorSession for CodexSession {
 
     fn exit(&mut self, code: Option<i32>, now: Timestamp) -> SessionOutput {
         let mut out = SessionOutput::default();
-        if self.exited.is_some() {
-            return out;
-        }
+        self.end(code, now, &mut out);
+        out
+    }
+
+    fn reclaimed(
+        &mut self,
+        _proof: &Reclaimed,
+        code: Option<i32>,
+        now: Timestamp,
+    ) -> SessionOutput {
+        let mut out = SessionOutput::default();
+        self.end(code, now, &mut out);
         self.exited = Some(code);
-        self.stops.clear();
-        self.forget_commands();
-        // 終わっていないターンは、結果を未確認として閉じる。保留の承認は全て失効させる。
-        self.starting = None;
-        if let Some(turn) = self.deck_turn.take() {
-            out.events.push(finished(
-                &self.session.id,
-                Some(turn),
-                !self.closing,
-                "process_exited",
-                0,
-            ));
-        }
-        self.fail_pending(now, &mut out);
-        self.current_turn = None;
-        // app-server は自分では終わらない。Deck が終わらせたとき以外の EOF・終了は、終了コードによらず失敗
-        // （送信済みの処理の結果は未確認）。
-        let ok = self.closing;
-        if !matches!(self.session.state, SessionState::Failed) {
-            self.session.state = if ok {
-                SessionState::Done
-            } else {
-                SessionState::Failed
-            };
-        }
+        self.session.state = if self.failed {
+            SessionState::Failed
+        } else {
+            SessionState::Done
+        };
         self.refresh(now, &mut out);
         out
     }
@@ -2310,8 +2346,8 @@ impl ExecutorSession for CodexSession {
         if !self.armed(request_id) {
             return BeginSend::Revoked;
         }
-        // 契約に合わない行を読んだあとは、子を止めるまでの間も出さない。
-        let in_scope = !self.fatal
+        // 終わる途中（契約に合わない行を読んだあとも）は、子が動いていても出さない。
+        let in_scope = self.exited.is_none()
             && self.tickets[request_id]
                 .allow
                 .as_ref()
@@ -2357,8 +2393,7 @@ impl ExecutorSession for CodexSession {
         target: &RecoveryTarget,
         stopping: bool,
     ) -> bool {
-        if self.fatal
-            || self.exited.is_some()
+        if self.exited.is_some()
             || target.generation != self.bindings.generation()
             || target.session_id != self.session.id
         {

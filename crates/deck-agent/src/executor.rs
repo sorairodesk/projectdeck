@@ -20,7 +20,7 @@ use crate::{
     AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice,
     ApprovalExpiry, ApprovalValidationError, ExecutorRoute, ExpireApprovalErrorKind, ExpiryPlan,
     ImageInput, LaunchGeneration, LaunchInputs, LaunchSpec, LimitSeen, PauseStop, PauseView,
-    PermissionDecision, RecoveryTarget, Supervision,
+    PermissionDecision, Reclaimed, RecoveryTarget, Supervision,
 };
 
 /// コーディングエージェントの CLI 1種類。
@@ -334,8 +334,18 @@ pub trait ExecutorSession: Send {
     }
     /// CLI の stdout の1行。
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput;
-    /// プロセスが終わった。
+    /// プロセスが終わった。Codex では「終わる途中」：ターンと判断待ちを閉じるだけで、終わりは
+    /// [`ExecutorSession::reclaimed`] が出す。子がまだ動いていることもある。
     fn exit(&mut self, code: Option<i32>, now: Timestamp) -> SessionOutput;
+    /// 子孫も含めて消えたと証明した（Codex 用）。[`ExecutorSession::exit`] のあとに1回だけ呼ぶ。証明がなければ呼べない。
+    fn reclaimed(
+        &mut self,
+        _proof: &Reclaimed,
+        _code: Option<i32>,
+        _now: Timestamp,
+    ) -> SessionOutput {
+        SessionOutput::default()
+    }
     /// 送受信を始めてよいか。Claude は起動した時点で `Ready`。
     fn readiness(&self) -> Readiness {
         Readiness::Ready
