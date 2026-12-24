@@ -1936,7 +1936,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let claude = remote_command(&remote_spec, remote_spec.remote.as_ref().unwrap()).unwrap();
         assert!(
             claude.contains(
-                "exec env CLAUDE_CODE_ENTRYPOINT=project-deck CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1 '/opt/other-agent' '-p'"
+                "exec env CLAUDE_CODE_ENTRYPOINT=project-deck CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1 CLAUDE_CODE_BG_TASKS_REPORT_RUNNING=0 '/opt/other-agent' '-p'"
             ),
             "{claude}"
         );

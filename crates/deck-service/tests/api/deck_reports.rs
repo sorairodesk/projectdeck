@@ -804,3 +804,26 @@ async fn a_paused_bot_reports_nothing() {
     resume_bot(&h);
     asked(&h, &sent(&app, report()).await).await;
 }
+
+/// 報告の Issue に付けるラベルの結果が分からなければ、bot は停止済みにならない（#1186）。
+#[tokio::test]
+async fn a_label_whose_result_is_unknown_holds_the_pause() {
+    for refused in [false, true] {
+        let (h, app) = lab_harness().await;
+        let item = asked(&h, &sent(&app, report()).await).await;
+        {
+            let mut github = h.github.state();
+            github.fail_label = true;
+            github.refused = refused;
+        }
+        let response = answer(&h, &item.id, allow(), "a").await;
+        assert!(response.status().is_success(), "Issue はできている");
+        register_sessions(&h, None);
+        pause_bot(&h);
+        let expected = match refused {
+            true => BotPhase::Paused,
+            false => BotPhase::Pausing,
+        };
+        assert_eq!(h.service.bot_drive().unwrap(), expected);
+    }
+}

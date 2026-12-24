@@ -341,6 +341,12 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             every.coordinators,
             Service::notify_todo_tracks,
         ),
+        // PR が merge されたまま Done に入らない Track を dot に知らせる（#808）。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_leftover_tracks,
+        ),
         // 開発の止まりを見張る（5分おき。中で間隔を数える）。
         repeat(service.clone(), every.coordinators, Service::watch_stalls),
         // 並列の作業が merge でぶつかりそうかを見張る（15分おき。中で間隔を数える）。

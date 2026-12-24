@@ -467,12 +467,23 @@ pub struct GitHubState {
     /// 作成の応答を失敗にする。`created_anyway` なら Issue はできている（応答だけが失われた）。
     pub fail_create: bool,
     pub created_anyway: bool,
+    /// 看板の列の書き込みを失敗にする。
     pub fail_column: bool,
+    /// 看板の列を書く前の読み取りを失敗にする。
+    pub unreadable_board: bool,
     /// 書いたコメント（Issue の API のパスと本文）と、足したラベル（パスとラベル）（#163）。
     pub comments: Vec<(String, String)>,
     pub labels: Vec<(String, String)>,
     /// コメントの書き込みを失敗にする。
     pub fail_comment: bool,
+    /// コメントの失敗を返しても、GitHub の側では書けている（応答だけが失われた）。
+    pub commented_anyway: bool,
+    /// 失敗を、GitHub が断ったことにする（結果が分からないのではなく、反映されない）。
+    pub refused: bool,
+    /// ラベルを足すのを失敗にする。
+    pub fail_label: bool,
+    /// 次の書き込みを `gh` が送っている間に、1回だけ呼ぶ。
+    pub during_write: Option<Box<dyn FnOnce() + Send>>,
     /// この番号の Issue へのコメントだけを失敗にする。
     pub fail_comment_on: Option<u32>,
 }
@@ -513,7 +524,14 @@ pub fn issue_json(number: usize, body: &str) -> serde_json::Value {
 impl CommandRunner for TestGitHub {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
         assert_eq!(program, "gh");
+        if !args.contains(&"--paginate") {
+            let hook = self.state().during_write.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut state = self.state();
+        let refused = state.refused;
         state
             .calls
             .push(args.iter().map(|a| a.to_string()).collect());
@@ -521,7 +539,7 @@ impl CommandRunner for TestGitHub {
             Ok(CommandOutput {
                 code: Some(1),
                 stdout: String::new(),
-                stderr: "boom".into(),
+                stderr: if refused { "gh: no (HTTP 422)" } else { "boom" }.into(),
             })
         };
         let ok = |value: serde_json::Value| {
@@ -531,16 +549,35 @@ impl CommandRunner for TestGitHub {
                 stderr: String::new(),
             })
         };
-        if args[0] == "project" {
-            return if state.fail_column {
-                failed()
-            } else {
-                ok(serde_json::json!({}))
-            };
+        if args[..2] == ["api", "graphql"] {
+            // ボードの列：ID を引く読み取り、項目を足す変更、欄を書く変更。
+            let sends = |what: &str| args.iter().any(|arg| arg.contains(what));
+            if sends("query=query") {
+                return match state.unreadable_board {
+                    true => failed(),
+                    false => ok(serde_json::json!({ "data": {
+                        "repositoryOwner": { "projectV2": { "id": "P", "field": {
+                            "id": "F", "options": [{ "id": "idea-option", "name": "Idea" }],
+                        } } },
+                        "repository": { "issueOrPullRequest": { "id": "I" } },
+                    } })),
+                };
+            }
+            if state.fail_column {
+                return failed();
+            }
+            let item = serde_json::json!({ "id": "T", "updatedAt": "2026-12-13T05:00:00Z" });
+            return ok(match sends("addProjectV2ItemById") {
+                true => serde_json::json!({ "data": { "addProjectV2ItemById": { "item": item } } }),
+                false => serde_json::json!({ "data": {
+                    "updateProjectV2ItemFieldValue": { "projectV2Item": item },
+                } }),
+            });
         }
         if args[0] == "api" && args[1].ends_with("/comments") {
             let issue = format!("/issues/{}/", state.fail_comment_on.unwrap_or(0));
-            if state.fail_comment || args[1].contains(&issue) {
+            let fail = state.fail_comment || args[1].contains(&issue);
+            if fail && !state.commented_anyway {
                 return failed();
             }
             let body = args
@@ -548,6 +585,9 @@ impl CommandRunner for TestGitHub {
                 .find_map(|arg| arg.strip_prefix("body="))
                 .expect("コメントには本文がある");
             state.comments.push((args[1].to_string(), body.to_string()));
+            if fail {
+                return failed();
+            }
             let id = state.comments.len();
             let issue = args[1].trim_end_matches("/comments").replace("repos/", "");
             return ok(serde_json::json!({
@@ -555,7 +595,27 @@ impl CommandRunner for TestGitHub {
                 "created_at": "2026-12-13T05:00:00Z",
             }));
         }
+        if args[0] == "api" && args[1].contains("/comments?") {
+            let path = args[1].split('?').next().unwrap();
+            let comments: Vec<_> = state
+                .comments
+                .iter()
+                .enumerate()
+                .filter(|(_, (at, _))| at == path)
+                .map(|(id, (_, body))| {
+                    serde_json::json!({
+                        "html_url": format!("https://github.com/#issuecomment-{}", id + 1),
+                        "created_at": "2026-12-13T05:00:00Z",
+                        "body": body,
+                    })
+                })
+                .collect();
+            return ok(serde_json::json!([comments]));
+        }
         if args[0] == "api" && args[1].ends_with("/labels") {
+            if state.fail_label {
+                return failed();
+            }
             let label = args
                 .iter()
                 .find_map(|arg| arg.strip_prefix("labels[]="))
@@ -689,6 +749,7 @@ pub fn harness_with_limits(
         store,
         Setup {
             dots_dir,
+            data_dir: None,
             work_folders,
             limits,
             devices,
@@ -709,6 +770,7 @@ pub fn harness_on_host(
         store,
         Setup {
             dots_dir: None,
+            data_dir: None,
             work_folders: false,
             limits: None,
             devices: Devices::none(),
@@ -720,8 +782,35 @@ pub fn harness_on_host(
     )
 }
 
+/// `data_dir` のデータベース・bot の記憶・知らせの記録で組み立てる（同じ場所で開き直すと、Deck の再起動になる）。
+pub fn harness_in_data_dir(data_dir: &std::path::Path) -> Harness {
+    let location = StoreLocation {
+        database: data_dir.join("deck.sqlite3"),
+        backup_dir: data_dir.join("backups"),
+    };
+    build(
+        SqliteStore::open(location).unwrap(),
+        Setup {
+            dots_dir: Some(data_dir.join("coordinators")),
+            data_dir: Some(data_dir.to_path_buf()),
+            work_folders: true,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels {
+                work_permission_mode: Some("bypassPermissions".into()),
+                ..DefaultModels::default()
+            },
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: None,
+        },
+    )
+}
+
 struct Setup {
     dots_dir: Option<PathBuf>,
+    /// `Some` なら、`<data_dir>` に置くファイル（知らせの記録など）を、一時のホームの代わりにここに置く。
+    data_dir: Option<PathBuf>,
     work_folders: bool,
     limits: Option<PoolLimits>,
     devices: Devices,
@@ -735,6 +824,7 @@ struct Setup {
 fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
     let Setup {
         dots_dir,
+        data_dir,
         work_folders,
         limits,
         devices,
@@ -749,6 +839,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
     // 会話の記録は、テストごとの空のホームから読む。
     let home = tempfile::tempdir().unwrap();
+    let data_dir = data_dir.unwrap_or_else(|| home.path().to_path_buf());
     let media = FakeMedia::default();
     let works = FakeWorkSource {
         projects: vec![project()],
@@ -818,7 +909,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
             issues: github.writer(),
             drafter: Arc::new(drafter.clone()),
             picker: Arc::new(picker.clone()),
-            reports_dir: home.path().join("reports"),
+            reports_dir: data_dir.join("reports"),
             reports_limit_bytes: 1 << 30,
             media_runner: Arc::new(media.clone()),
             icons: IconStore::new(home.path().join("icons")),
@@ -857,6 +948,7 @@ pub fn harness_on(process: Box<dyn AgentRuntime>) -> Harness {
         MemoryStore::default(),
         Setup {
             dots_dir: None,
+            data_dir: None,
             work_folders: false,
             limits: None,
             devices: Devices::none(),

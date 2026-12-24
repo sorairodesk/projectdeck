@@ -584,6 +584,7 @@ impl Service {
             request: &request,
             idea: Some(&row.id),
             permit: queue.permit.load(Ordering::SeqCst),
+            paced: true,
         };
         let created = self.bot_create_issue(&new, |mark| {
             self.issues

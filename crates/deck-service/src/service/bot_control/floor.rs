@@ -33,10 +33,12 @@ pub(crate) fn needs_bot_tables(rows: &BotReaderRows, at: Timestamp) -> bool {
 }
 
 /// 台帳の行が「済み」でない。Issue の作成は、GitHub の側が終わっていても、Track につなぐか要らなくなるまで残る。
+/// 統括 bot の道具が頼んだものは数えない（作った Issue は、知らない版も Idea の目印で見つける）。
 /// 外す操作は、遅れて反映されても merge されにくくなるだけなので数えない。
 fn unfinished(row: &IssuanceRow) -> bool {
     !row.withdraws()
-        && (row.state.open() || (row.kind == IssuanceKind::IssueCreate && row.end.is_none()))
+        && (row.state.open()
+            || (row.kind == IssuanceKind::IssueCreate && row.end.is_none() && !row.by_tool()))
 }
 
 /// 案の行に、知らない版が処理し直しかねない答えが残っている。Track までできた件（`adopted`）は数えない。
@@ -144,10 +146,15 @@ mod tests {
                 assert!(!issuance(state, json!({ "operation": withdrawal })));
             }
         }
+        let tool = json!({ "kind": "issue_create", "request": "bot-idea:i" });
+        assert!(issuance("unresolved", tool));
         for state in ["settled", "not_sent"] {
             assert!(!issuance(state, json!({ "operation": AUTO_MERGE_ON })));
             // Issue の要求は、Track につなぐか要らなくなるまで残る。
             assert!(issuance(state, json!({ "kind": "issue_create" })));
+            // 統括 bot の道具が頼んだものは、終わっていれば数えない。
+            let tool = json!({ "kind": "issue_create", "request": "bot-idea:i" });
+            assert!(!issuance(state, tool));
             for end in ["tracked", "unneeded", "abandoned"] {
                 let done = json!({ "kind": "issue_create", "end": end });
                 assert!(!issuance(state, done), "{end}");

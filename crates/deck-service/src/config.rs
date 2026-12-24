@@ -199,7 +199,7 @@ pub struct DeviceConfig {
     /// `ssh` がある端末だけ。
     #[serde(default)]
     pub known_hosts: Option<PathBuf>,
-    /// この端末で同時に動かす作業用のセッションの上限。省くと件数では止めず、
+    /// この端末で同時に動かす作業用のセッションの上限。省くと件数では止めず（メモリを読めなければ4件まで）、
     /// 空きメモリと load average で待たせる。1以上。`ssh` がある端末だけ。
     #[serde(default)]
     pub max_work_sessions: Option<u32>,
@@ -754,7 +754,7 @@ pub struct FileConfig {
     #[serde(default)]
     pub reports_limit_gib: Option<u32>,
     /// サービスの PC で同時に動かす作業用のセッションの上限。数えるのは枠を使っているもの（ターンの途中・
-    /// 権限の待ち・裏の作業）だけで、待機中は数えない。省くと件数では止めず、空きメモリと load average で
+    /// 権限の待ち・裏の作業）だけで、待機中は数えない。省くと件数では止めず（メモリを読めなければ4件まで）、空きメモリと load average で
     /// 待たせる（`devices/placement.rs`、#807）。1以上。端末の上限は devices の `max_work_sessions`。企画の作業の PC とデータの PC をどちらも決めていない作業は、
     /// 上限に届いたホストを避けて起こす。
     #[serde(default)]
@@ -763,6 +763,11 @@ pub struct FileConfig {
     /// 送っていない変更は残る。
     #[serde(default)]
     pub github_projects_write: bool,
+    /// Track を採用した印の「採用」ラベルを、つないだ Issue に書くか（#775）。省くと
+    /// `github_projects_write` と同じ。`github_projects_write` が `false` でこちらが `true` なら、看板には
+    /// 書かずラベルだけを書く。
+    #[serde(default)]
+    pub github_adopted_label_write: Option<bool>,
     /// GitHub の owner（利用者か組織の login。大文字と小文字は区別しない）ごとに、`gh` が使う設定の
     /// フォルダ（`GH_CONFIG_DIR` に渡す絶対パス）。その owner のリポジトリと GitHub Projects の読み書き、
     /// その owner の Issue の作業用のセッションで使う。ここにない owner と、省いたときは、サービスの
@@ -2118,6 +2123,27 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.json");
         let text = std::fs::read_to_string(&path).unwrap();
         FileConfig::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn the_adopted_label_follows_the_board_setting_unless_written() {
+        // 省いたことと `false` を分けて読む。省くと `github_projects_write` に従う（#775）。
+        assert_eq!(
+            FileConfig::parse(SAMPLE)
+                .unwrap()
+                .github_adopted_label_write,
+            None
+        );
+        for write in [true, false] {
+            let text = SAMPLE.replacen(
+                '{',
+                &format!("{{\"github_adopted_label_write\": {write},"),
+                1,
+            );
+            let config = FileConfig::parse(&text).unwrap();
+            assert_eq!(config.github_adopted_label_write, Some(write));
+            assert!(!config.github_projects_write);
+        }
     }
 
     #[test]

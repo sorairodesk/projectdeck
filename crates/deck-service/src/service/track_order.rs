@@ -1,8 +1,10 @@
 //! Track の前後のつながり（依存）と、前の Track が終わったら作業のセッションを自動で始める処理。
 //!
 //! - Track は前の Track（[`Track::after`]）を持つ。前の Track が終わるまで、カードは「待ち」を出す。
-//! - 終わったとは、選んだ PR（[`linked_pr`]）が merge されたこと。PR のない Track は Done の列に
-//!   あること。しまった Track と見つからない Track は待たない。
+//! - 終わったとは、Track が Done の列にあるか、選んだ PR（[`linked_pr`]）が merge されたこと。Done に動かした
+//!   のが利用者でも Deck でも同じ（#808）。しまった Track と見つからない Track は待たない。
+//! - 手で Done から戻した Track は、PR が merge 済みでも、また Done に入るまで待つ。もう始めた後ろの作業は
+//!   止めない（[`before_done`]）。
 //! - [`Track::auto_start`] がある Track は、前の Track がすべて終わったら、Track の Issue の worktree で
 //!   作業のセッションを1回だけ始める。Deck がもう同じ Track のセッションを持っていれば、新しく始めず、
 //!   そのセッションに指示を送る。結果は [`AutoStarted`] に残し、もう一度は始めない。
@@ -22,7 +24,7 @@ use deck_store::{StoreError, StoredState};
 use super::bot_control::gate::BotTarget;
 use super::bot_send::BotSent;
 use super::start_queue::{START_AT_ONCE, is_put_off};
-use super::tracks::{linked_pr, stored_track};
+use super::tracks::{kept_open, linked_pr, stored_track};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock};
 use crate::devices::placement::AskedBy;
 
@@ -105,21 +107,21 @@ pub(super) fn reaches(state: &StoredState, from: &TrackId, target: &TrackId) -> 
     false
 }
 
-/// Track が終わったか。選んだ PR が merge されていれば終わり。PR の状態を知らなければ Done の列で決める。
+/// Track が終わったか。Done の列にあるか、選んだ PR が merge されていれば終わり。
 pub(super) fn is_done(track: &Track, works: &[WorkSummary]) -> bool {
-    match linked_pr(track, works) {
-        Some(pr) => pr.state == PrState::Merged,
-        None => track.column == Column::Done,
-    }
+    track.column == Column::Done
+        || linked_pr(track, works).is_some_and(|pr| pr.state == PrState::Merged)
 }
 
 /// `track` から見て、前の Track `before` が終わったか。同じ区画を持つ前の Track は、区画を手放した
 /// とき（Done の列に入るかしまったとき）に終わる。契約 PR のように途中で PR を merge しても、区画を
-/// 持っているあいだは終わっていない（#50）。ほかの前の Track は [`is_done`]。
+/// 持っているあいだは終わっていない（#50）。ほかの前の Track は [`is_done`]。ただし利用者が手で Done から
+/// 戻したものは、また Done に入るまで終わりにしない。後ろの作業を始めるかだけに使い、もう始めた作業の
+/// PR の順番（`merge_queue/rules.rs`）は変えない（#808）。
 fn before_done(before: &Track, track: &Track, works: &[WorkSummary]) -> bool {
     match before.lanes.iter().any(|lane| track.lanes.contains(lane)) {
         true => lane_lock::frees(before, track),
-        false => is_done(before, works),
+        false => is_done(before, works) && !kept_open(before),
     }
 }
 
@@ -770,11 +772,17 @@ mod tests {
     }
 
     #[test]
-    fn a_track_is_done_when_its_pr_is_merged_or_it_is_in_done_without_a_pr() {
+    fn a_track_is_done_when_its_pr_is_merged_or_it_is_in_done() {
         let with_pr = track("a", 1, Some(10));
         assert!(!is_done(&with_pr, &[work(1, Some((10, PrState::Open)))]));
         assert!(!is_done(&with_pr, &[work(1, Some((10, PrState::Closed)))]));
         assert!(is_done(&with_pr, &[work(1, Some((10, PrState::Merged)))]));
+        // Done の列にあれば、つないだ PR の状態によらず終わり（#808）。
+        let mut in_done = with_pr;
+        in_done.column = Column::Done;
+        for pr in [PrState::Open, PrState::Draft, PrState::Closed] {
+            assert!(is_done(&in_done, &[work(1, Some((10, pr)))]), "{pr:?}");
+        }
 
         let mut no_pr = track("b", 2, None);
         assert!(!is_done(&no_pr, &[]));
@@ -821,6 +829,35 @@ mod tests {
             error: None,
         });
         assert!(ids(&state(vec![a, b, started], vec![merged(1), merged(2)])).is_empty());
+    }
+
+    /// 手で Done から戻した前の Track は、PR が merge 済みでも、また Done に入るまで終わりにしない（#808）。
+    #[test]
+    fn a_track_taken_out_of_done_by_hand_is_waited_for_again() {
+        let mut a = track("a", 1, Some(10));
+        a.column = Column::Done;
+        let mut b = track("b", 2, None);
+        b.after = vec![a.id.clone()];
+        b.auto_start = Some(AutoStart {
+            prompt: None,
+            started: None,
+        });
+        let merged = || vec![work(1, Some((10, PrState::Merged)))];
+        let ready = |a: &Track| ready_to_start(&state(vec![a.clone(), b.clone()], merged())).len();
+        assert_eq!(ready(&a), 1);
+
+        let before = a.column;
+        a.column = Column::InProgress;
+        super::super::tracks::mark_manual_move(before, &mut a);
+        assert_eq!(ready(&a), 0);
+        let s = state(vec![a.clone(), b.clone()], merged());
+        let order = card_order(&b, &s, &lane_lock::holders(&s)).unwrap();
+        assert!(!order.after[0].done);
+
+        let before = a.column;
+        a.column = Column::Done;
+        super::super::tracks::mark_manual_move(before, &mut a);
+        assert_eq!(ready(&a), 1);
     }
 
     #[test]

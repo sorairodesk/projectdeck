@@ -1908,6 +1908,46 @@ fn board_outbox_keeps_the_label_until_a_move_says_otherwise() {
     assert_eq!(reopened.outbox().unwrap(), memory.outbox().unwrap());
 }
 
+/// ラベルだけを済みにすると、列の待ちは残り、失敗の数え直しですぐ送れる。積み直した待ちには触らない。
+#[test]
+fn board_outbox_settles_only_the_label() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<String> {
+        let write = |store: &mut dyn DeckStore, offset: i64, column: Column| {
+            let write = StoreWrite {
+                moves: vec![BoardMove {
+                    board: BoardRef::new("example", 2),
+                    item: github(127),
+                    column,
+                    label: Some(true),
+                }],
+                ..StoreWrite::default()
+            };
+            store.write(at(offset), write).unwrap();
+            store.outbox().unwrap()[0].clone()
+        };
+        let mut log = Vec::new();
+        let old = write(store, 1, Column::Todo);
+        let entry = write(store, 2, Column::InProgress);
+        store.retry_outbox(&entry, at(500), "boom").unwrap();
+        for entry in [&old, &entry] {
+            log.push(format!("{}", store.settle_outbox_label(entry).unwrap()));
+            log.push(format!("{:?}", store.outbox().unwrap()));
+        }
+        log
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    assert_eq!((log[0].as_str(), log[2].as_str()), ("false", "true"));
+    let left = &sqlite.outbox().unwrap()[0];
+    assert_eq!(left.column, Column::InProgress);
+    assert_eq!((left.label, left.attempts), (None, 0));
+    assert_eq!((left.next_at, &left.last_error), (at(2), &None));
+}
+
 fn handling(action: deck_api::RestartAction, reason: &str, time: i64) -> deck_api::RestartHandling {
     deck_api::RestartHandling {
         at: at(time),

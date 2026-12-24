@@ -17,8 +17,11 @@
 
 use std::collections::HashMap;
 
-use deck_api::{Column, GitHubItem, Rev, Track, WorkSummary};
-use deck_store::StoreError;
+use deck_api::{
+    Column, DeckEvent, GitHubItem, Rev, TimelineEntry, TimelineKind, Timestamp, Track, WorkRef,
+    WorkSummary,
+};
+use deck_store::{StoreError, StoredState};
 
 use super::{Service, lock};
 
@@ -44,15 +47,84 @@ impl WorkColumns {
         if work.column == Column::Done {
             return;
         }
-        let item = GitHubItem::new(work.work.repo.clone(), work.work.issue);
-        work.column = self.0.get(&item).copied().unwrap_or(Column::Idea);
+        work.column = self.of_work(work).unwrap_or(Column::Idea);
     }
+
+    /// つないだ、しまっていない Track の列。
+    fn of_work(&self, work: &WorkSummary) -> Option<Column> {
+        self.0.get(&item_of(work)).copied()
+    }
+}
+
+fn item_of(work: &WorkSummary) -> GitHubItem {
+    GitHubItem::new(work.work.repo.clone(), work.work.issue)
 }
 
 /// 出来事を続けて送る間に使い回す [`WorkColumns`]。版が進んだときだけ読み直すので、一度にたくさんの
 /// 作業が変わっても、保存の全体を読むのは1回で済む。
 #[derive(Debug, Default)]
 pub(crate) struct HeldWorkColumns(Option<(Rev, WorkColumns)>);
+
+/// 全体の流れの「〜が Todo に移った」の行。`before` は出来事を記録する前の状態。
+///
+/// 列を決めるのは Track なので、Track の列が変わったときに1行出す（つないだ Issue が複数でも1行）。
+/// 看板の Status の変化では出さない。Track のない Issue だけは、閉じたか開き直したときに出す。
+/// 閉じて Track も Done になるときは、Track の行だけになる。
+pub(super) fn moved_line(
+    before: &StoredState,
+    at: Timestamp,
+    event: &DeckEvent,
+) -> Option<TimelineEntry> {
+    let (title, column, work) = match event {
+        DeckEvent::TrackUpdated(track) => {
+            let old = before.tracks.iter().find(|t| t.id == track.id)?;
+            (old.column != track.column).then_some(())?;
+            (&track.title, track.column, first_work(before, track))
+        }
+        DeckEvent::WorkUpdated(work) => {
+            // 初めて取得した作業は基準にするだけ（`timeline_of` と同じ）。
+            let old = before
+                .works
+                .iter()
+                .find(|w| w.work == work.work && w.updated_at.is_some())?;
+            let columns = WorkColumns::of(&before.tracks);
+            let (mut old, mut new) = (old.clone(), work.clone());
+            (columns.of_work(work).is_none()).then_some(())?;
+            columns.show(&mut old);
+            columns.show(&mut new);
+            (old.column != new.column).then_some(())?;
+            (&work.title, new.column, Some(work.work.clone()))
+        }
+        _ => return None,
+    };
+    let column = match column {
+        Column::Idea => "Idea",
+        Column::Todo => "Todo",
+        Column::InProgress => "WIP",
+        Column::Preview => "Preview",
+        Column::Done => "Done",
+    };
+    // `rev` と `at` は保存が上書きする。
+    Some(TimelineEntry {
+        rev: Rev(0),
+        at,
+        kind: TimelineKind::ColumnChanged,
+        summary: format!("「{title}」が {column} に移った"),
+        work,
+        session: None,
+    })
+}
+
+/// Track につないだ Issue のうち、取得した作業にある最初のもの。
+fn first_work(state: &StoredState, track: &Track) -> Option<WorkRef> {
+    let mut items = track.links.iter().filter_map(|link| link.item.github());
+    items.find_map(|item| {
+        let mut found = state.works.iter().filter(|w| item_of(w) == *item);
+        let first = found.clone().next();
+        let own = found.find(|w| w.work.project == track.project);
+        own.or(first).map(|w| w.work.clone())
+    })
+}
 
 impl Service {
     /// 今の Track の列で、作業を出す列に置き換える。

@@ -42,6 +42,8 @@ bot と agent の一覧（`inventory.json`）、答えを待っている質問�
 
 看板にない開いた Issue は、Deck が利用者に聞かずに看板に足します。Track につないでいれば Track の列、「見送り」ラベルがあれば足さず、ほかは候補です。看板にある項目の列は変えません。列を書く待ちが残っている項目にも触りません。GitHub Projects の取得が成功したあとにだけ動き、`github_projects_write` が `false` なら動きません。
 
+看板への書き込みを止めても、採用した印の「採用」ラベルを Issue に書き続けるには、`github_projects_write` を `false`、`github_adopted_label_write` を `true` にします（#775）。`github_adopted_label_write` を省くと `github_projects_write` と同じで、`github_projects_write` だけを `false` にした設定では GitHub に何も書きません。`false` にすると、列は写してもラベルは書きません。動きは [github.md](github.md#github-projects-との同期serviceboard_syncrs) にあります。この欄を知らない前の版は、欄のある設定では起動しません。`deckctl rollback` は前の版が使っていた設定で戻すので、そのまま戻せます。手で前の版を起動するときは、この欄を消します。
+
 ## CI の直しの止めどころ
 
 作業セッションの PR の CI が落ちると、Deck は書いているセッションに head ごとに1回知らせ、直して push し直してもらいます（知らせには、push の前に手元でフォーマット・lint・テストを通すよう添えます）。直しても落ち続ける PR で回り続けないよう、PR ごとに知らせた回数を数え、次のどれかに当たったら、セッションへの直しの知らせをやめて判断待ち（期限なし、`hold`）を開きます。判断待ちには、当たった条件、PR、落ちた検査を出します。
