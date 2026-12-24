@@ -617,7 +617,9 @@ impl Service {
         for id in self.notices_waiting_for(state, &track.id) {
             let session = format!("作業のセッション（ID {id}）");
             if !going.contains(&session) {
-                going.push(format!("止めている間の PR の知らせを渡す{session}"));
+                going.push(format!(
+                    "止めている間の PR の知らせを渡す（直しの上限に達していれば、続けるかを利用者に聞く）{session}"
+                ));
             }
         }
         going
