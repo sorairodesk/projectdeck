@@ -19,7 +19,7 @@ use deck_api::PrReviewState;
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
-use super::withdraw::{held, latest_review, not_ours};
+use super::withdraw::{entries_of_head, held, latest_review, not_ours};
 use super::*;
 
 /// 進まないかもしれない PR の1件。
@@ -63,11 +63,10 @@ fn why(
     let here = state.pr_reviews.iter().rev().find(of_head);
     // 利用者がこの head をカードから外した件は `Removed` で、レビューの記録は「入れた」のまま。自分で外したので
     // 知らせない。
-    let removed = in_repo(&state.merge_queue, config)
-        .filter(|e| e.pr.number().0 == pr.number && e.head_sha == pr.head_sha)
-        .max_by_key(|e| e.enqueued_at)
-        .is_some_and(|e| e.state == MergeQueueState::Removed);
-    if removed && here.is_some_and(|r| r.state == PrReviewState::Enqueued) {
+    if here.is_some_and(|r| {
+        r.state == PrReviewState::Enqueued
+            && entries_of_head(state, config, pr, r).any(|e| e.state == MergeQueueState::Removed)
+    }) {
         return None;
     }
     if !config.auto_enqueue {
@@ -91,7 +90,7 @@ fn why(
             Some("前にレビューで差し戻した変更に戻っている".into())
         }
         PrReviewState::Held if returned => Some(review.judgment.clone().unwrap_or_else(message)),
-        PrReviewState::Enqueued if returned => {
+        PrReviewState::Enqueued if returned && !pr.auto_merge => {
             Some("前にレビューを通した変更に戻ったが、キューに入れ直せていない".into())
         }
         PrReviewState::Enqueued if held(pr) => {

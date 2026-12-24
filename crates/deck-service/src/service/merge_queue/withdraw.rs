@@ -201,12 +201,13 @@ pub(super) fn withheld(
     if not_ours(state, config, pr) {
         return false;
     }
+    // 今の head は通っているので、別の head をあとから差し戻していても、待つ決まりだけを見る。
+    if left_behind(queue, state, config, pr).is_some() {
+        return super::rules::wait_reason(state, &config.repo, pr, open).is_some();
+    }
     let read = latest_review(state, config, pr).map(|review| entered_as_read(review, pr));
     match read {
-        Some(true) => {
-            left_behind(queue, state, config, pr).is_some()
-                && super::rules::wait_reason(state, &config.repo, pr, open).is_some()
-        }
+        Some(true) => false,
         Some(false) if held(pr) || last_entry(state, config, pr).is_some() => true,
         _ => config.auto_enqueue && (queue.pr_gate)(state, &config.repo, pr).is_ok(),
     }
@@ -274,14 +275,27 @@ fn left_behind<'a>(
         entry.state == MergeQueueState::Removed
             && entered_by(state, entry).is_some_and(|r| r.state == PrReviewState::Enqueued)
     };
-    let last = last_entry(state, config, pr)?;
     // 利用者がこの head を入れるか外すかしていれば、そのあと別の head を入れていても、入れ直さない。
-    let here = in_repo(&state.merge_queue, config)
-        .filter(|e| e.pr.number().0 == pr.number && e.head_sha == pr.head_sha)
-        .max_by_key(|e| e.enqueued_at);
-    let kept_out = removed_by_user(last)
-        || here.is_some_and(|e| entered_by(state, e).is_none() || removed_by_user(e));
+    let kept_out = last_entry(state, config, pr).is_none_or(removed_by_user)
+        || entries_of_head(state, config, pr, review)
+            .any(|e| entered_by(state, e).is_none() || removed_by_user(e));
     (!kept_out && (queue.pr_gate)(state, &config.repo, pr).is_ok()).then_some(review)
+}
+
+/// 今の head の件：head が同じ中で一番新しい件と、今の head を通したレビューの記録 `review` が指す件。停止中は、
+/// develop を取り込んだ push で記録の head だけが進み、件の head は前のままなので、両方を見る。
+pub(super) fn entries_of_head<'a>(
+    state: &'a StoredState,
+    config: &'a QueueRepo,
+    pr: &'a QueuePr,
+    review: &'a PrReview,
+) -> impl Iterator<Item = &'a MergeQueueEntry> {
+    let of_pr = || in_repo(&state.merge_queue, config).filter(|e| e.pr.number().0 == pr.number);
+    let newest = of_pr()
+        .filter(|e| e.head_sha == pr.head_sha)
+        .max_by_key(|e| e.enqueued_at);
+    let entered = of_pr().find(|e| review.entry.as_ref() == Some(&e.id));
+    newest.into_iter().chain(entered)
 }
 
 /// 利用者がカードから外した PR を、merge されないようにする：[`HELD_LABEL`] を付け、自動マージとキューの

@@ -294,6 +294,75 @@ fn a_pr_the_user_removed_stays_out_after_a_force_push_back() {
     }
 }
 
+/// 停止中は件の head が進まない。develop を取り込んだ head を停止中に外しても、外したことを忘れない。
+#[test]
+fn a_removal_while_paused_is_remembered_for_the_head_that_took_in_develop() {
+    let h = queued();
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    pause(&h);
+    h.push(1, "h1m");
+    h.tick();
+    remove(&h);
+    resume(&h);
+    settle(&h);
+    assert_eq!(live(&h), STOPPED);
+    assert_eq!(watch(&h, 70), None);
+    push(&h, "h1b");
+    settle(&h);
+    assert_eq!(live(&h), (true, true));
+    push(&h, "h1");
+    h.push(1, "h1m");
+    settle(&h);
+    settle(&h);
+    assert_eq!(live(&h), STOPPED);
+    assert_eq!(watch(&h, 70), None);
+}
+
+/// 別の head を差し戻したあとで前に通した head に戻った PR も、待たせていなければ `queue` を付け直さない。
+#[test]
+fn a_queue_label_removed_after_a_force_push_back_is_not_put_back() {
+    let h = left_behind(Lost::Label);
+    h.reviewer.reject(1, "直す");
+    push(&h, "h1b");
+    settle(&h);
+    push(&h, "h1");
+    settle(&h);
+    assert_eq!(live(&h), (true, true));
+    unlabel(&h, "queue");
+    let before = h.writes().len();
+    settle(&h);
+    assert_eq!(live(&h), (false, true));
+    assert_eq!(h.writes().len(), before, "{:?}", h.writes());
+    // 検査が長くても、入るのを待っているだけなので知らせない。
+    assert_eq!(watch(&h, 70), None);
+}
+
+/// 衝突で自動マージが外れたまま件が終わり、別の head を差し戻したあとで、前に通した head に戻った PR も、衝突が
+/// 解ければ入る。
+#[test]
+fn a_conflict_left_behind_is_resolved_after_a_force_push_back() {
+    let h = opened_with_a_conflict();
+    set_pr(&h, 1, |pr| {
+        pr.branch_state = BranchState::Blocked;
+        pr.auto_merge = true;
+    });
+    settle(&h);
+    assert_eq!(live(&h), (true, true));
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+    h.wait(600);
+    settle(&h);
+    assert!(has(&h, "merge:conflict") && !live(&h).1);
+    unlabel(&h, "queue");
+    settle(&h);
+    h.reviewer.reject(1, "直す");
+    push(&h, "h1b");
+    settle(&h);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    push(&h, "h1");
+    settle(&h);
+    assert!(live(&h).1 && !has(&h, "merge:conflict"));
+}
+
 /// 前の head に戻した PR のカードには、別の head の記録が出る。進まなければ、今の head の理由で知らせる。
 #[test]
 fn a_pr_pushed_back_to_an_old_head_that_cannot_move_on_is_told_to_the_user() {
