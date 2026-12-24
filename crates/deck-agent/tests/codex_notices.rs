@@ -1122,7 +1122,8 @@ fn nothing_to_stop_and_nothing_asked_for() {
 }
 
 /// 提供元が、頼んでいないターンを混ぜ、通知と応答をどの順で送っても：「止める」を受け付けた発言は、終わるまで許可
-/// できず、中断は1回まで。止めていない発言は中断しない。全部終われば、次の発言が進む。
+/// できず、中断は1回まで。止めていない発言は中断しない。止めた発言のコマンドが残る間は、止まったとしない。全部終われば、次の
+/// 発言が進む。
 #[test]
 fn a_stop_is_kept_in_any_order() {
     #[derive(Default)]
@@ -1174,16 +1175,57 @@ fn a_stop_is_kept_in_any_order() {
         let mut turns: Vec<Turn> = Vec::new();
         let mut log = Vec::new();
         let mut current = String::new();
-        for step in 0..24 {
+        // 動いているコマンドと、始めたターン。裏の端末の口への、答えていない要求。
+        let mut commands: Vec<(String, String)> = Vec::new();
+        let mut asked: Vec<(String, i64)> = Vec::new();
+        // 口が失敗した。終わりの知らせが来なければ、期限で回収する。
+        let mut doomed = false;
+        for step in 0..32 {
             let pick = roll(turns.len().max(1));
-            let what = roll(10);
+            let what = roll(14);
             let live = |t: &Turn| !t.over;
             // 応答を待つ間に始まったターンは、応答が来るまで、その発言のものとみなす。
             let waiting = |t: &Turn| t.call.is_some() && t.held;
             let waiting = turns.iter().any(waiting);
             let extra = turns.iter().filter(|t| !t.mine).count();
             let out = match (what, turns.get_mut(pick)) {
-                (0, _) if step < 18 => {
+                (10, Some(turn)) if live(turn) && turn.id == current => {
+                    let item = format!("c{step}");
+                    log.push(format!("command {} {item}", turn.id));
+                    s.command(&turn.id, &item);
+                    commands.push((item, turn.id.clone()));
+                    continue;
+                }
+                (11, _) if !commands.is_empty() => {
+                    let (item, _) = commands.swap_remove(roll(commands.len()));
+                    log.push(format!("command over {item}"));
+                    s.command_over(Some("th1"), &item)
+                }
+                (12, _) if !asked.is_empty() => {
+                    let (method, id) = asked.remove(0);
+                    let failed = roll(4) == 0;
+                    log.push(format!("{method} {}", if failed { "error" } else { "ok" }));
+                    doomed |= failed;
+                    if failed {
+                        s.feed(json!({ "id": id, "error": { "code": 1, "message": "no" } }))
+                    } else if method == "clean" {
+                        // 終わりの知らせは来ない。まれに、止め損ねる。
+                        commands.retain(|_| roll(4) == 0);
+                        s.feed(json!({ "id": id, "result": {} }))
+                    } else {
+                        let items: Vec<&str> = commands.iter().map(|c| c.0.as_str()).collect();
+                        s.listed(id, &items)
+                    }
+                }
+                (13, _) => {
+                    let serials = serials.iter();
+                    let outs = serials.map(|serial| s.0.recheck_stop(*serial));
+                    outs.fold(SessionOutput::default(), |mut all, out| {
+                        all.replies.extend(out.replies);
+                        all
+                    })
+                }
+                (0, _) if step < 26 => {
                     log.push("say".into());
                     s.0.send("x", &[], TurnId("x".into()), ts(T0)).unwrap().1
                 }
@@ -1244,6 +1286,15 @@ fn a_stop_is_kept_in_any_order() {
             };
             watch(&mut turns, &out, &log);
             serials.extend(out.stop_started);
+            asked.extend(terminals(&out));
+            assert!(asked.len() <= 1, "同時に1つまで: {log:?}");
+            assert!(asked.is_empty() || !serials.is_empty(), "{log:?}");
+            for turn in turns.iter().filter(|t| ordinary && t.stopped && t.over) {
+                // 止めたターンのコマンドが動いている間は、止まったとしない。
+                let left = commands.iter().any(|command| command.1 == turn.id);
+                assert!(!left || s.0.busy(), "{}: {log:?}", turn.id);
+                assert!(!left || start_of(&out).is_none(), "{}: {log:?}", turn.id);
+            }
             let strange = turns.iter().any(|t| !t.mine || t.failed);
             if s.0.fatal() {
                 assert!(strange, "ふつうの順番は、契約違反にしない: {log:?}");
@@ -1270,24 +1321,367 @@ fn a_stop_is_kept_in_any_order() {
             }
         }
         // 残りを全部終わらせると、次の発言が始まる。
-        while !s.0.fatal()
-            && let Some(turn) = turns.iter_mut().find(|t| t.call.is_some() || !t.over)
-        {
-            let id = turn.id.clone();
-            let out = if let Some(call) = turn.call.take() {
-                log.push(format!("response {id}"));
-                s.accept(call, &id)
+        while !s.0.fatal() {
+            let open = turns.iter_mut().find(|t| t.call.is_some() || !t.over);
+            let out = if let Some((method, id)) = asked.pop() {
+                log.push(format!("last {method}"));
+                match method.as_str() {
+                    "clean" => s.feed(json!({ "id": id, "result": {} })),
+                    _ => s.listed(id, &[]),
+                }
+            } else if let Some(turn) = open {
+                let id = turn.id.clone();
+                if let Some(call) = turn.call.take() {
+                    log.push(format!("response {id}"));
+                    s.accept(call, &id)
+                } else {
+                    log.push(format!("completed {id}"));
+                    turn.over = true;
+                    s.completed("th1", &id)
+                }
+            } else if let Some((item, _)) = commands.pop() {
+                s.command_over(Some("th1"), &item)
             } else {
-                log.push(format!("completed {id}"));
-                turn.over = true;
-                s.completed("th1", &id)
+                break;
             };
             watch(&mut turns, &out, &log);
+            asked.extend(terminals(&out));
+            for serial in &serials {
+                asked.extend(terminals(&s.0.recheck_stop(*serial)));
+            }
         }
-        if !s.0.fatal() {
+        if !s.0.fatal() && !doomed {
             finished += 1;
             assert!(s.say("last").is_some(), "{log:?}");
         }
     }
     assert!(kept > 1000 && finished > 1000, "{kept} {finished}");
+}
+
+// ---- 止めた後に残ったコマンド（#90 設計 v2.9l 2.6） ---------------------------------------------
+
+/// 残ったコマンドを止める口の要求（`clean` か `list`、RPC の ID）。
+fn terminals(out: &SessionOutput) -> Vec<(String, i64)> {
+    let frames = out.replies.iter();
+    frames
+        .map(|reply| serde_json::from_str::<Value>(reply).unwrap())
+        .filter_map(|frame| {
+            let method = frame["method"].as_str()?;
+            let method = method.strip_prefix("thread/backgroundTerminals/")?;
+            assert_eq!(frame["params"], json!({ "threadId": "th1" }));
+            Some((method.to_string(), frame["id"].as_i64().unwrap()))
+        })
+        .collect()
+}
+
+impl S {
+    fn command(&mut self, turn: &str, item: &str) {
+        let item = json!({ "type": "commandExecution", "id": item, "status": "inProgress" });
+        self.note(
+            "item/started",
+            json!({ "threadId": "th1", "turnId": turn, "item": item }),
+        );
+    }
+
+    fn command_over(&mut self, thread: Option<&str>, item: &str) -> SessionOutput {
+        let item = json!({ "type": "commandExecution", "id": item, "status": "completed" });
+        self.note("item/completed", on(thread, json!({ "item": item })))
+    }
+
+    /// `out` が出した `clean` に答え、続けて出た `list` の ID を返す。
+    fn cleaned(&mut self, out: &SessionOutput) -> i64 {
+        let [(method, id)] = &terminals(out)[..] else {
+            panic!("clean が1件: {:?}", out.replies);
+        };
+        assert_eq!(method, "clean");
+        let out = self.feed(json!({ "id": id, "result": {} }));
+        let [(method, id)] = &terminals(&out)[..] else {
+            panic!("list が1件: {:?}", out.replies);
+        };
+        assert_eq!(method, "list");
+        *id
+    }
+
+    fn listed(&mut self, id: i64, items: &[&str]) -> SessionOutput {
+        let data: Vec<Value> = items.iter().map(|id| json!({ "itemId": id })).collect();
+        self.feed(json!({ "id": id, "result": { "data": data, "nextCursor": null } }))
+    }
+
+    /// 前のターン tu1 が裏にコマンド `dev` を残して、ふつうに終わった。
+    fn with_leftover() -> Self {
+        let mut s = working();
+        s.command("tu1", "dev");
+        let out = s.completed("th1", "tu1");
+        assert!(terminals(&out).is_empty());
+        s
+    }
+
+    /// 次の発言を tu2 として始める。
+    fn next_turn(&mut self) {
+        let call = self.say("b").unwrap();
+        self.accept(call, "tu2");
+        self.started(Some("th1"), "tu2");
+    }
+}
+
+/// 利用者が止めたターンがコマンドを残したら、`clean` のあと `list` が空になるまで、止まったとしない。
+#[test]
+fn a_stop_also_stops_the_commands_left_behind() {
+    let mut s = working();
+    s.command("tu1", "a");
+    assert_eq!(s.0.background_tasks(), 0, "今のターンのコマンド");
+    let serial = s.0.interrupt("r", ts(T0)).unwrap().stop_started.unwrap();
+    s.say("next");
+    let out = s.completed("th1", "tu1");
+    assert_eq!(finished(&out).len(), 1);
+    assert!(start_of(&out).is_none() && s.0.busy() && s.0.stop_open(serial));
+    assert_eq!(
+        (s.state(), s.0.background_tasks()),
+        (SessionState::Working, 1)
+    );
+    assert!(s.0.stopping(&target("tu1")) && !s.0.stopping(&target("tu9")));
+    assert!(s.0.recheck_stop(serial).replies.is_empty(), "応答を待つ間");
+    let list = s.cleaned(&out);
+    // まだ残っている。見張りの合図で確かめ直す。続きのページがあるうちは、空とみなさない。
+    assert!(s.listed(list, &["a"]).replies.is_empty());
+    assert!(s.0.recheck_stop(serial + 1).replies.is_empty());
+    let [(_, list)] = &terminals(&s.0.recheck_stop(serial))[..] else {
+        panic!("list を出し直す");
+    };
+    s.feed(json!({ "id": list, "result": { "data": [], "nextCursor": "p2" } }));
+    assert!(s.0.stop_open(serial));
+    let [(_, list)] = &terminals(&s.0.recheck_stop(serial))[..] else {
+        panic!("list を出し直す");
+    };
+    let out = s.listed(*list, &[]);
+    assert_eq!(start_of(&out).unwrap().1, "next");
+    assert!(!s.0.stop_open(serial) && s.0.recheck_stop(serial).replies.is_empty());
+    assert_eq!(s.0.background_tasks(), 0);
+
+    // コマンドを残さず終われば、何も出さない。
+    let mut s = working();
+    s.command("tu1", "a");
+    stop(&mut s);
+    s.command_over(Some("th1"), "a");
+    let out = s.completed("th1", "tu1");
+    assert!(terminals(&out).is_empty() && s.state() == SessionState::Idle);
+}
+
+/// `clean` の応答を待つ間に全部終わっても、応答までは次を始めない。失敗したら出し直さず、自分で終わるのを待つ。
+#[test]
+fn a_command_that_ends_by_itself_also_ends_the_stop() {
+    let leaving = || {
+        let mut s = working();
+        s.command("tu1", "a");
+        let serial = s.0.interrupt("r", ts(T0)).unwrap().stop_started.unwrap();
+        s.say("next");
+        let out = s.completed("th1", "tu1");
+        (s, serial, out)
+    };
+    let (mut s, _, out) = leaving();
+    let clean = terminals(&out)[0].1;
+    assert!(start_of(&s.command_over(None, "a")).is_none());
+    let out = s.feed(json!({ "id": clean, "result": {} }));
+    assert!(terminals(&out).is_empty() && start_of(&out).is_some());
+
+    let no = |id: i64| json!({ "id": id, "error": { "code": 1, "message": "no" } });
+    for case in 0..4 {
+        let (mut s, serial, out) = leaving();
+        let failed = match case {
+            0 => no(terminals(&out)[0].1),
+            1 => no(s.cleaned(&out)),
+            2 => json!({ "id": s.cleaned(&out), "result": {} }),
+            _ => json!({ "id": s.cleaned(&out), "result": { "data": [{}] } }),
+        };
+        assert!(s.feed(failed).replies.is_empty());
+        assert!(s.0.recheck_stop(serial).replies.is_empty(), "{case}");
+        assert!(s.0.stop_open(serial) && !s.0.fatal());
+        let out = s.command_over(Some("th1"), "a");
+        assert!(start_of(&out).is_some() && !s.0.stop_open(serial));
+    }
+}
+
+/// ふつうに終わったターンのコマンドは止めない。数だけを知らせ、次の発言は始まる。
+#[test]
+fn a_command_left_by_a_normal_end_keeps_running() {
+    for thread in [Some("th1"), None] {
+        let mut s = S::with_leftover();
+        assert_eq!((s.state(), s.0.background_tasks()), (SessionState::Idle, 1));
+        // 数えないもの：別の thread のコマンド、コマンドでない item。
+        let other = json!({ "type": "commandExecution", "id": "x" });
+        s.note("item/started", json!({ "threadId": "th9", "item": other }));
+        let text = json!({ "type": "agentMessage", "id": "y", "text": "" });
+        s.note("item/started", json!({ "threadId": "th1", "item": text }));
+        assert_eq!(s.0.background_tasks(), 1);
+        s.next_turn();
+        s.command("tu2", "b");
+        assert_eq!(s.0.background_tasks(), 1);
+        s.command_over(Some("th9"), "dev");
+        assert_eq!(s.0.background_tasks(), 1);
+        s.command_over(thread, "dev");
+        assert_eq!(s.0.background_tasks(), 0);
+        // 終わりを見ないまま別のターンに替わったら、前のターンのものは残ったものに数える。
+        s.started(Some("th1"), "tu3");
+        assert_eq!(s.0.background_tasks(), 1);
+        s.0.exit(Some(0), ts(T0));
+        assert_eq!(s.0.background_tasks(), 0);
+    }
+}
+
+/// 何も動いていないときの「止める」は、残ったコマンドを止める。2回目は、期限も要求も増やさない。
+#[test]
+fn a_stop_without_a_turn_stops_the_leftover_commands() {
+    let mut s = S::with_leftover();
+    let out = s.0.interrupt("r", ts(T0)).unwrap();
+    let serial = out.stop_started.unwrap();
+    assert_eq!(s.state(), SessionState::Working);
+    let list = s.cleaned(&out);
+    let again = s.0.interrupt("r", ts(T0)).unwrap();
+    assert!(again.replies.is_empty() && again.stop_started.is_none());
+    assert!(s.say("next").is_none());
+    assert!(start_of(&s.listed(list, &[])).is_some() && !s.0.stop_open(serial));
+
+    // 終わらせる途中は、待っても仕方がないので付けない。
+    let mut s = S::with_leftover();
+    s.0.set_closing();
+    assert!(
+        s.0.interrupt_to_close("r", ts(T0))
+            .unwrap()
+            .replies
+            .is_empty()
+    );
+}
+
+/// Deck が送った中断では、そのターンのコマンドだけを見る。利用者も止めたなら、前のターンのものも止める。
+#[test]
+fn an_interrupt_by_the_deck_leaves_earlier_commands_alone() {
+    let ask = json!({ "id": 9, "method": "unknown/ask", "params": {} });
+    // 前のターンのものだけが残る。
+    let mut s = S::with_leftover();
+    s.next_turn();
+    assert_eq!(interrupted(&s.feed(ask.clone())), ["tu2"]);
+    let out = s.completed("th1", "tu2");
+    assert!(terminals(&out).is_empty() && !s.0.busy());
+    // そのターンのものも残る。`clean` が失敗しても、そのターンのものが終われば続ける。
+    let mut s = S::with_leftover();
+    s.next_turn();
+    s.command("tu2", "b");
+    s.feed(ask.clone());
+    let clean = terminals(&s.completed("th1", "tu2"))[0].1;
+    s.feed(json!({ "id": clean, "error": { "code": 1, "message": "no" } }));
+    assert!(s.0.busy());
+    s.command_over(Some("th1"), "b");
+    assert!(!s.0.busy() && s.0.background_tasks() == 1);
+    // 途中で利用者も止めた。ターンの終わる前でも、後でも。
+    for late in [false, true] {
+        let mut s = S::with_leftover();
+        s.next_turn();
+        s.command("tu2", "b");
+        let serial = s.feed(ask.clone()).stop_started.unwrap();
+        if !late {
+            assert!(stop(&mut s).is_empty());
+        }
+        let out = s.completed("th1", "tu2");
+        if late {
+            assert!(stop(&mut s).is_empty());
+        }
+        let list = s.cleaned(&out);
+        s.command_over(Some("th1"), "b");
+        s.listed(list, &["dev"]);
+        assert!(s.0.stop_open(serial), "{late}");
+        s.command_over(Some("th1"), "dev");
+        assert!(!s.0.stop_open(serial));
+    }
+    // 応答待ちの発言を利用者が止め、そのターンを Deck も止めた。1つにまとめても、利用者が頼んだことは残る。
+    let mut s = S::with_leftover();
+    let call = s.say("b").unwrap();
+    s.started(None, "tu9");
+    stop(&mut s);
+    s.started(Some("th1"), "tu2");
+    s.feed(ask);
+    s.accept(call, "tu2");
+    let out = s.completed("th1", "tu2");
+    s.cleaned(&out);
+}
+
+/// 応答待ちの発言を止め、始められなかった。利用者の「止める」なので、前のターンのコマンドは止める。
+#[test]
+fn a_stop_that_found_no_turn_still_stops_the_commands() {
+    let mut s = S::with_leftover();
+    let call = s.say("b").unwrap();
+    assert!(stop(&mut s).is_empty());
+    let out = s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
+    let list = s.cleaned(&out);
+    s.listed(list, &[]);
+    assert!(!s.0.busy());
+}
+
+/// 動いているほかのターンのコマンドは、残ったものに数えない。後から増えた分のために、`clean` はもう1回出す。
+#[test]
+fn commands_of_a_running_turn_are_not_left_behind() {
+    let mut s = working();
+    s.command("tu1", "a");
+    let first = s.0.interrupt("r", ts(T0)).unwrap().stop_started.unwrap();
+    s.started(Some("th1"), "tu2");
+    s.command("tu2", "b");
+    let clean = s.completed("th1", "tu1");
+    let list = s.cleaned(&clean);
+    // tu2 を取り消すための中断は、`Commands` の印があっても出す。
+    assert!(!s.0.stopping(&target("tu2")));
+    let second = s.0.interrupt_target("r", &target("tu2"), ts(T0)).unwrap();
+    assert_eq!(interrupted(&second), ["tu2"]);
+    let second = second.stop_started.unwrap();
+    // `list` を待つ間に tu2 も終わり、コマンドを残した。
+    assert!(terminals(&s.completed("th1", "tu2")).is_empty());
+    assert!(
+        s.0.stop_open(first) && !s.0.stop_open(second),
+        "期限は先のほう"
+    );
+    let out = s.listed(list, &["b"]);
+    let list = s.cleaned(&out);
+    s.listed(list, &[]);
+    assert!(!s.0.busy());
+
+    // `clean` の前に始まりを見ていない端末も、利用者の「止める」なら待つ。動いているターンのものは待たない。
+    let mut s = working();
+    s.command("tu1", "a");
+    let serial = s.0.interrupt("r", ts(T0)).unwrap().stop_started.unwrap();
+    s.started(Some("th1"), "tu2");
+    s.command("tu2", "b");
+    let out = s.completed("th1", "tu1");
+    let list = s.cleaned(&out);
+    s.listed(list, &["b", "x"]);
+    assert!(s.0.stop_open(serial));
+    let list = terminals(&s.0.recheck_stop(serial))[0].1;
+    s.listed(list, &["b"]);
+    assert!(!s.0.stop_open(serial) && s.0.background_tasks() == 0);
+    assert_eq!(s.state(), SessionState::Working);
+}
+
+/// 追加の権限を求めるコマンドは、カードに出していないので許可できない。同じ ID で中身だけを変えた再送も断る。
+#[test]
+fn extra_permissions_cannot_be_allowed() {
+    let ask = |s: &mut S, extra: Value| {
+        s.feed(json!({
+            "id": 5, "method": "item/commandExecution/requestApproval",
+            "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": "ls",
+                "cwd": "/work", "additionalPermissions": extra },
+        }))
+    };
+    let choices = |s: &S, out: &SessionOutput| {
+        let card = out.events.iter().find_map(|event| match event {
+            DeckEvent::AttentionOpened(item) => item.permission.clone(),
+            _ => None,
+        });
+        s.0.approval_choices(&card.unwrap().request_id)
+    };
+    let mut s = working();
+    let out = ask(&mut s, Value::Null);
+    assert!(choices(&s, &out).contains(&ApprovalChoice::AllowOnce));
+    let out = ask(&mut s, json!({ "network": true }));
+    assert!(out.replies[0].contains("conflicting request id"));
+    let mut s = working();
+    let out = ask(&mut s, json!({ "network": true }));
+    let want = [ApprovalChoice::Deny, ApprovalChoice::Cancel];
+    assert_eq!(choices(&s, &out), want);
 }

@@ -300,6 +300,10 @@ pub trait ExecutorSession: Send {
     fn stop_open(&self, _serial: u64) -> bool {
         false
     }
+    /// 「止める」の終わりを、もう一度確かめる。見張りが、終わるまでの間に何度か呼ぶ。
+    fn recheck_stop(&mut self, _serial: u64) -> SessionOutput {
+        SessionOutput::default()
+    }
     /// プロセスを終わらせる前に、今のターンを止める。利用者や bot が止めたことにはしない（#1237）。
     fn interrupt_to_close(
         &mut self,
