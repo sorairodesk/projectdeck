@@ -26,11 +26,12 @@ use sha2::{Digest, Sha256};
 use crate::approval::{Admit, ApprovalBindings, ApprovalMethod, PendingBinding, Reopen, RpcId};
 use crate::{
     AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice,
-    ApprovalExpiry, ApprovalPolicy, BeginSend, CancelUnrepresentable, DeclineUnrepresentable,
-    Executor, ExecutorRoute, ExecutorSession, ExpireApprovalErrorKind, ExpiryPlan, ImageInput,
-    LaunchGeneration, LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec,
-    PermissionDecision, PreparedLaunch, ProviderTurnId, Readiness, ReadinessStage, RecoveryTarget,
-    ResumeBinding, SandboxMode, SessionOutput, StartFrom, Supervision,
+    ApprovalExpiry, ApprovalPolicy, ApprovalValidationError, BeginSend, CancelUnrepresentable,
+    DeclineUnrepresentable, Executor, ExecutorRoute, ExecutorSession, ExpireApprovalErrorKind,
+    ExpiryPlan, ImageInput, LaunchGeneration, LaunchKind, LaunchPreparationError,
+    LaunchPreparationRequest, LaunchSpec, PermissionDecision, PreparedLaunch, ProviderTurnId,
+    Readiness, ReadinessStage, RecoveryTarget, ResumeBinding, SandboxMode, SessionOutput,
+    StartFrom, Supervision,
 };
 
 mod binary;
@@ -1091,25 +1092,26 @@ impl CodexSession {
             self.refresh(now, out);
             return;
         }
-        // 答えを組み立てたあと。まだ書いていない許可は出さない。もう書いた返信には何もしない。
-        match self.tickets.get_mut(&request_id) {
-            Some(ticket) if ticket.state == TicketState::Armed && ticket.allow.is_some() => {
-                self.tickets.remove(&request_id);
-                self.rpc_to_deck.remove(&rpc);
-            }
-            // 返信がまだこの ID を使う。書き終えたら忘れる。
-            Some(ticket) if ticket.state != TicketState::Done => ticket.closed = true,
-            _ => {
-                self.rpc_to_deck.remove(&rpc);
-            }
+        // 答えを組み立てたあと。まだ書いていない返信は出さない。書いている途中なら、まだこの ID を使うので、書き
+        // 終えたら忘れる。もう書いた返信には何もしない。
+        self.bindings.withdraw(&request_id);
+        if let Some(ticket) = self.tickets.get_mut(&request_id)
+            && ticket.state == TicketState::Sending
+        {
+            ticket.closed = true;
+            return;
         }
+        if self.armed(&request_id) {
+            self.tickets.remove(&request_id);
+        }
+        self.rpc_to_deck.remove(&rpc);
     }
 
-    /// 終わったターンの要求を忘れる。同じ ID が後のターンで使われたら、新しいカードを出す（出さないと、待ったまま
-    /// 止まる）。まだ書いていない返信の ID だけは、書き終えるか失効するまで残す。
+    /// 終わったターンの要求を忘れ、まだ書いていない返信を出さない。同じ ID が後のターンで使われたら、新しいカードを
+    /// 出す（出さないと、待ったまま止まる）。書いている途中の返信の ID だけは、書き終えるまで残す。
     fn forget_requests(&mut self) {
         self.tickets
-            .retain(|_, ticket| ticket.state != TicketState::Done);
+            .retain(|_, ticket| ticket.state == TicketState::Sending);
         let tickets = &mut self.tickets;
         self.rpc_to_deck
             .retain(|_, request_id| match tickets.get_mut(request_id) {
@@ -1119,6 +1121,11 @@ impl CodexSession {
                 }
                 None => false,
             });
+    }
+
+    fn armed(&self, request_id: &str) -> bool {
+        let ticket = self.tickets.get(request_id);
+        ticket.is_some_and(|ticket| ticket.state == TicketState::Armed)
     }
 
     /// 組み立てた返信を1回だけ書けるようにする。
@@ -1132,13 +1139,25 @@ impl CodexSession {
         self.tickets.insert(request_id.to_string(), ticket);
     }
 
-    /// 送信券を捨てる。提供元で片づいた要求なら、その ID も忘れる。
-    fn drop_ticket(&mut self, request_id: &str) {
-        if let Some(ticket) = self.tickets.remove(request_id)
-            && ticket.closed
-        {
-            self.rpc_to_deck.remove(&ticket.rpc);
-        }
+    /// いま選べる答え。取消は、返信で表せなければ、ターンを止めることで表す。
+    fn choices(&self, binding: &PendingBinding) -> Vec<ApprovalChoice> {
+        // 差分の中身が届いていない（版がない）変更は許可できない。
+        let reflected = binding
+            .reopen
+            .as_ref()
+            .is_none_or(|reopen| self.patch_versions.contains_key(&reopen.item_id));
+        let deny = binding.decline_representable || binding.cancel_representable;
+        [
+            (
+                binding.allow_in_scope && reflected,
+                ApprovalChoice::AllowOnce,
+            ),
+            (deny, ApprovalChoice::Deny),
+            (true, ApprovalChoice::Cancel),
+        ]
+        .into_iter()
+        .filter_map(|(open, choice)| open.then_some(choice))
+        .collect()
     }
 
     /// 許可を消費したときの束縛（世代・thread・turn・item・差分版）が、今も同じか。
@@ -1398,7 +1417,7 @@ impl CodexSession {
                         ticket.allow = None;
                     }
                 } else {
-                    self.drop_ticket(&id);
+                    self.tickets.remove(&id);
                 }
             }
             if written {
@@ -1508,6 +1527,16 @@ fn admit_to_answer(e: Admit) -> ApprovalAnswerSessionError {
     }
 }
 
+fn admit_to_validation(e: Admit) -> ApprovalValidationError {
+    match e {
+        Admit::WrongRoute => ApprovalValidationError::WrongRoute,
+        Admit::StaleGeneration => ApprovalValidationError::StaleGeneration,
+        Admit::FingerprintMismatch => ApprovalValidationError::FingerprintMismatch,
+        Admit::AlreadyConsumed => ApprovalValidationError::AlreadyConsumed,
+        Admit::RpcBindingMissing => ApprovalValidationError::RpcBindingMissing,
+    }
+}
+
 fn admit_to_expire(e: Admit) -> ExpireApprovalErrorKind {
     match e {
         Admit::WrongRoute => ExpireApprovalErrorKind::WrongRoute,
@@ -1591,11 +1620,11 @@ struct ScopeStamp {
 /// 承認の返信1件の送信券（#90 設計 v2.9l 2.3）。失効は、券を捨てることで表す。
 #[derive(Debug)]
 struct Ticket {
-    /// 許可なら、消費した時点の束縛。拒否は `None`（いつ書いても、許可より広いことは起きない）。
+    /// 許可なら、消費した時点の束縛。断りは `None`（いつ書いても、許可より広いことは起きない）。
     allow: Option<ScopeStamp>,
     rpc: RpcId,
     state: TicketState,
-    /// 提供元ではもう片づいた。返信を書き終えるか失効したら、`rpc` を忘れてよい。
+    /// 書いている途中に、提供元では片づいた。書き終えたら `rpc` を忘れる。
     closed: bool,
 }
 
@@ -1928,8 +1957,12 @@ impl ExecutorSession for CodexSession {
         }
         let reply = match answer.choice {
             ApprovalChoice::AllowOnce => {
-                if !binding.allow_in_scope {
-                    return Err(ApprovalAnswerSessionError::AdapterFailure);
+                if !self.choices(&binding).contains(&ApprovalChoice::AllowOnce) {
+                    // 保存する前の検査のあとに、範囲の外になった。人の確定は残し、返信は作らない（A7）。
+                    self.bindings.consume(&answer.request_id);
+                    let output = self.close_unsent(answer, now);
+                    let target = self.target(binding.turn);
+                    return Ok(ApprovalAnswerPlan::AbortBeforeReply { output, target });
                 }
                 Reply::Decision("accept")
             }
@@ -1953,14 +1986,7 @@ impl ExecutorSession for CodexSession {
                 (reopen.item_id.clone(), version.unwrap_or(0))
             }),
         });
-        // 未反映の差分（版 0）の許可は出さない：消費はしたので、券なしの扱い（送信不可）にする。
-        let unreflected = allow.as_ref().is_some_and(|stamp| {
-            stamp
-                .item
-                .as_ref()
-                .is_some_and(|(_, version)| *version == 0)
-        });
-        if !matches!(reply, Reply::Unrepresentable) && !unreflected {
+        if !matches!(reply, Reply::Unrepresentable) {
             self.arm(&answer.request_id, allow, &consumed.rpc_id);
         }
         let human = match answer.choice {
@@ -2044,7 +2070,7 @@ impl ExecutorSession for CodexSession {
         }
     }
 
-    fn close_after_deadline(&mut self, answer: &ApprovalAnswer, now: Timestamp) -> SessionOutput {
+    fn close_unsent(&mut self, answer: &ApprovalAnswer, now: Timestamp) -> SessionOutput {
         let human = match answer.choice {
             ApprovalChoice::AllowOnce => AttentionAnswer::Allow(deck_api::AllowAnswer {
                 remember: false,
@@ -2066,11 +2092,7 @@ impl ExecutorSession for CodexSession {
         deadline: Option<Timestamp>,
         now: Timestamp,
     ) -> BeginSend {
-        let armed = self
-            .tickets
-            .get(request_id)
-            .is_some_and(|ticket| ticket.state == TicketState::Armed);
-        if !armed {
+        if !self.armed(request_id) {
             return BeginSend::Revoked;
         }
         // 契約に合わない行を読んだあとは、子を止めるまでの間も出さない。
@@ -2088,32 +2110,77 @@ impl ExecutorSession for CodexSession {
         };
         match self.tickets.get_mut(request_id) {
             Some(ticket) if begin == BeginSend::Go => ticket.state = TicketState::Sending,
-            _ => self.drop_ticket(request_id),
+            _ => drop(self.tickets.remove(request_id)),
         }
         begin
     }
 
     fn finish_send(&mut self, request_id: &str) {
-        let Some(ticket) = self.tickets.get_mut(request_id) else {
+        let Some(mut ticket) = self.tickets.remove(request_id) else {
             return;
         };
+        if ticket.closed {
+            self.rpc_to_deck.remove(&ticket.rpc);
+        }
         // 書いた許可は、差分が変わったときに今のターンを止めるため、そのターンの間だけ覚えておく。
         let of_this_turn = |stamp: &ScopeStamp| stamp.turn == self.current_turn;
         if ticket.allow.as_ref().is_some_and(of_this_turn) {
             ticket.state = TicketState::Done;
-            if std::mem::take(&mut ticket.closed) {
-                self.rpc_to_deck.remove(&ticket.rpc);
-            }
-        } else {
-            self.drop_ticket(request_id);
+            self.tickets.insert(request_id.to_string(), ticket);
         }
     }
 
     fn revoke_send(&mut self, request_id: &str) {
-        let state = self.tickets.get(request_id).map(|ticket| ticket.state);
-        if state == Some(TicketState::Armed) {
-            self.drop_ticket(request_id);
+        if self.armed(request_id) {
+            self.tickets.remove(request_id);
         }
+    }
+
+    fn nothing_to_recover(
+        &self,
+        request_id: &str,
+        target: &RecoveryTarget,
+        stopping: bool,
+    ) -> bool {
+        if self.fatal
+            || self.exited.is_some()
+            || target.generation != self.bindings.generation()
+            || target.session_id != self.session.id
+        {
+            return false;
+        }
+        let over = |turn: &ProviderTurnId| self.completed_turns.contains(&turn.0);
+        target.turn_id.as_ref().is_some_and(over)
+            || (!stopping && self.bindings.is_withdrawn(request_id))
+    }
+
+    fn validate_approval(
+        &self,
+        answer: &ApprovalAnswer,
+        now: Timestamp,
+    ) -> Result<(), ApprovalValidationError> {
+        let binding = self
+            .bindings
+            .admit(
+                answer.route == ExecutorRoute::CodexAppServer,
+                &answer.session,
+                answer.generation,
+                &answer.request_id,
+                &answer.fingerprint,
+            )
+            .map_err(admit_to_validation)?;
+        if now >= answer.deadline {
+            return Err(ApprovalValidationError::DeadlineElapsed);
+        }
+        if !self.choices(binding).contains(&answer.choice) {
+            return Err(ApprovalValidationError::ResponseNotAllowed);
+        }
+        Ok(())
+    }
+
+    fn approval_choices(&self, request_id: &str) -> Vec<ApprovalChoice> {
+        let binding = self.bindings.pending(request_id);
+        binding.map_or_else(Vec::new, |binding| self.choices(binding))
     }
 
     fn recovery_target(&self) -> Option<RecoveryTarget> {

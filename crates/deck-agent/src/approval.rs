@@ -172,6 +172,26 @@ pub enum ApprovalAnswerPlan {
         cause: CancelUnrepresentable,
         target: RecoveryTarget,
     },
+    /// 人の許可を確定したあとに、出してよい範囲の外になっていた（A7）。元の ID は消費済み。`replies` は空。
+    AbortBeforeReply {
+        output: crate::SessionOutput,
+        target: RecoveryTarget,
+    },
+}
+
+/// 答えを保存する前の検査（[`crate::ExecutorSession::validate_approval`]）で断った理由。どれも、状態を変えず、
+/// 中断も回収も始めない（#90 設計 追補A）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalValidationError {
+    WrongRoute,
+    StaleGeneration,
+    FingerprintMismatch,
+    AlreadyConsumed,
+    RpcBindingMissing,
+    /// 期限ちょうどから。選べる答えは見ない。
+    DeadlineElapsed,
+    /// いま選べる答えではない。ほかの答えは選べる。
+    ResponseNotAllowed,
 }
 
 /// 送達の状態（人回答側 A1〜A6）。
@@ -194,9 +214,11 @@ pub enum AnswerCause {
     WriterRejected,
     CancelUnrepresentable,
     DeliveryUncertain,
+    /// A7：確定したあと、返信を組み立てる前に、許可の範囲の外になっていた。
+    ScopeRevokedAtAssembly,
 }
 
-/// 人回答側の結果。許容される組合せは §3.1 の表 A1〜A6 のみ（[`ApprovalAnswerOutcome::new`] が検査する）。
+/// 人回答側の結果。許容される組合せは §3.1 の表 A1〜A7 のみ（[`ApprovalAnswerOutcome::new`] が検査する）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApprovalAnswerOutcome {
     pub delivery: AnswerDelivery,
@@ -214,10 +236,6 @@ impl ApprovalAnswerOutcome {
         use AnswerCause as C;
         use AnswerDelivery as D;
         use ApprovalRecovery as R;
-        let not_sent_recovery = matches!(
-            recovery,
-            R::InterruptRequested | R::Reaping | R::AlreadyGone
-        );
         let ok = match (delivery, cause) {
             (D::Written, C::None) => recovery == R::NotNeeded,
             (
@@ -225,8 +243,9 @@ impl ApprovalAnswerOutcome {
                 C::DeadlineAtAssembly
                 | C::DeadlineAtWriter
                 | C::WriterRejected
-                | C::CancelUnrepresentable,
-            ) => not_sent_recovery,
+                | C::CancelUnrepresentable
+                | C::ScopeRevokedAtAssembly,
+            ) => true,
             (D::Unknown, C::DeliveryUncertain) => {
                 matches!(recovery, R::Reaping | R::AlreadyGone)
             }
@@ -332,10 +351,7 @@ impl ApprovalExpiryOutcome {
         let ok = match (plan, approval_delivery, cause) {
             (P::Decline, D::Written, C::None) => recovery == R::NotNeeded,
             (P::Decline, D::NotSent, C::WriterRejected)
-            | (P::InterruptUnrepresentable, D::NotSent, C::DeclineUnrepresentable) => matches!(
-                recovery,
-                R::InterruptRequested | R::Reaping | R::AlreadyGone
-            ),
+            | (P::InterruptUnrepresentable, D::NotSent, C::DeclineUnrepresentable) => true,
             (P::Decline, D::NotSent, C::ZeroByteWriteFailure)
             | (P::Decline, D::Unknown, C::DeliveryUncertain) => {
                 matches!(recovery, R::Reaping | R::AlreadyGone)
@@ -417,6 +433,8 @@ pub(crate) struct ConsumedStamp {
     pub request_id: String,
     pub fingerprint: String,
     pub rpc_id: RpcId,
+    /// 消費したあとに、提供元が要求を取り下げた。
+    pub withdrawn: bool,
 }
 
 /// 印の目安の大きさ（索引込み約256バイト）。件数の警告のしきい値の計算に使う。
@@ -533,6 +551,7 @@ impl ApprovalBindings {
                 request_id: request_id.to_string(),
                 fingerprint: binding.fingerprint.clone(),
                 rpc_id: binding.rpc_id.clone(),
+                withdrawn: false,
             },
         );
         if self.consumed.len() > STAMP_WARN_COUNT && !self.warned {
@@ -544,6 +563,22 @@ impl ApprovalBindings {
             );
         }
         Some(binding)
+    }
+
+    /// 消費した要求を、提供元が取り下げた。
+    pub fn withdraw(&mut self, request_id: &str) {
+        if let Some(stamp) = self.consumed.get_mut(request_id) {
+            stamp.withdrawn = true;
+        }
+    }
+
+    pub fn is_withdrawn(&self, request_id: &str) -> bool {
+        let stamp = self.consumed.get(request_id);
+        stamp.is_some_and(|stamp| stamp.withdrawn)
+    }
+
+    pub fn pending(&self, request_id: &str) -> Option<&PendingBinding> {
+        self.pending.get(request_id)
     }
 
     /// 世代の失効（EOF・クラッシュ・切断）。保留束縛を全て捨てる。印は世代が生きている間は残す。
@@ -594,6 +629,38 @@ mod tests {
         }
     }
 
+    /// 人の側の表にある組だけを作れる。後始末が要らない（`NotNeeded`）のは、出さなかったと確定した行だけで、書き込みの
+    /// 障害と「届いたか不明」では、必ず回収する。
+    #[test]
+    fn answer_outcome_accepts_only_table_rows() {
+        use AnswerDelivery as D;
+        use ApprovalRecovery as R;
+        let recoveries = [
+            R::NotNeeded,
+            R::InterruptRequested,
+            R::Reaping,
+            R::AlreadyGone,
+        ];
+        let allowed = |make: &dyn Fn(R) -> bool| recoveries.map(make);
+        let (none, any) = ([false; 4], [true; 4]);
+        let written = [true, false, false, false];
+        let collected = [false, false, true, true];
+        for delivery in [D::Written, D::NotSent, D::Unknown] {
+            for (cause, by_delivery) in [
+                (AnswerCause::None, [written, none, none]),
+                (AnswerCause::DeadlineAtAssembly, [none, any, none]),
+                (AnswerCause::DeadlineAtWriter, [none, any, none]),
+                (AnswerCause::WriterRejected, [none, any, none]),
+                (AnswerCause::CancelUnrepresentable, [none, any, none]),
+                (AnswerCause::ScopeRevokedAtAssembly, [none, any, none]),
+                (AnswerCause::DeliveryUncertain, [none, none, collected]),
+            ] {
+                let made = |r| ApprovalAnswerOutcome::new(delivery, cause, r).is_some();
+                assert_eq!(allowed(&made), by_delivery[delivery as usize], "{cause:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_generation_is_exactly_one_lower_case_uuid() {
         let text = "0b1e4f7a-0000-4c3d-8e9f-00000000002a";
@@ -612,48 +679,20 @@ mod tests {
     }
 
     #[test]
-    fn answer_outcome_accepts_only_table_rows() {
-        use AnswerCause as C;
-        use AnswerDelivery as D;
-        use ApprovalRecovery as R;
-        assert!(ApprovalAnswerOutcome::new(D::Written, C::None, R::NotNeeded).is_some());
-        assert!(ApprovalAnswerOutcome::new(D::Written, C::None, R::Reaping).is_none());
-        for cause in [
-            C::DeadlineAtAssembly,
-            C::DeadlineAtWriter,
-            C::WriterRejected,
-            C::CancelUnrepresentable,
-        ] {
-            for recovery in [R::InterruptRequested, R::Reaping, R::AlreadyGone] {
-                assert!(ApprovalAnswerOutcome::new(D::NotSent, cause, recovery).is_some());
-            }
-            assert!(ApprovalAnswerOutcome::new(D::NotSent, cause, R::NotNeeded).is_none());
-        }
-        assert!(ApprovalAnswerOutcome::new(D::Unknown, C::DeliveryUncertain, R::Reaping).is_some());
-        assert!(
-            ApprovalAnswerOutcome::new(D::Unknown, C::DeliveryUncertain, R::AlreadyGone).is_some()
-        );
-        assert!(
-            ApprovalAnswerOutcome::new(D::Unknown, C::DeliveryUncertain, R::InterruptRequested)
-                .is_none()
-        );
-        assert!(ApprovalAnswerOutcome::new(D::Written, C::WriterRejected, R::NotNeeded).is_none());
-    }
-
-    #[test]
     fn expiry_outcome_accepts_only_the_five_rows() {
         use AnswerDelivery as D;
         use ApprovalRecovery as R;
         use ExpiryDeliveryCause as C;
         use ExpiryPlanKind as P;
+        let all_rec = [
+            R::NotNeeded,
+            R::InterruptRequested,
+            R::Reaping,
+            R::AlreadyGone,
+        ];
         let rows = [
             (P::Decline, D::Written, C::None, vec![R::NotNeeded]),
-            (
-                P::Decline,
-                D::NotSent,
-                C::WriterRejected,
-                vec![R::InterruptRequested, R::Reaping, R::AlreadyGone],
-            ),
+            (P::Decline, D::NotSent, C::WriterRejected, all_rec.to_vec()),
             (
                 P::Decline,
                 D::NotSent,
@@ -670,14 +709,8 @@ mod tests {
                 P::InterruptUnrepresentable,
                 D::NotSent,
                 C::DeclineUnrepresentable,
-                vec![R::InterruptRequested, R::Reaping, R::AlreadyGone],
+                all_rec.to_vec(),
             ),
-        ];
-        let all_rec = [
-            R::NotNeeded,
-            R::InterruptRequested,
-            R::Reaping,
-            R::AlreadyGone,
         ];
         let all_cause = [
             C::None,
@@ -703,7 +736,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(allowed, 1 + 3 + 2 + 2 + 3);
+        assert_eq!(allowed, 1 + 4 + 2 + 2 + 4);
     }
 
     #[test]
