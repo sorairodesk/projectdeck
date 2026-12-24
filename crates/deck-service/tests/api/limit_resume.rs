@@ -213,6 +213,111 @@ async fn nothing_is_sent_when_the_work_moved_on() {
     }
 }
 
+/// `issue` の作業の PR `number` が `state` になる。
+pub(crate) fn show_pr(h: &Harness, issue: u32, number: u32, state: PrState) {
+    let mut work = work_summary(issue, Column::InProgress);
+    work.pr = Some(PrRef {
+        number,
+        url: format!("https://example.invalid/{number}"),
+        ..pr(state)
+    });
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+}
+
+/// #1 の Track に #3 もつなぐ。
+pub(crate) async fn two_issues(h: &Harness) -> TrackId {
+    let track = TrackId(track_id(h, 1).await);
+    let link = link_request(TrackItem::Issue(item(3)), "link");
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}/links"), &link).await).await;
+    let more = work_summary(3, Column::InProgress);
+    h.emit(vec![DeckEvent::WorkUpdated(more)]);
+    track
+}
+
+/// `track` の `issue` の作業を、dot が始める。
+pub(crate) async fn start_issue(app: &Router, track: &TrackId, issue: u32, model: &str) -> Value {
+    let arguments = json!({ "track": track, "repo": "o/r", "issue": issue, "model": model,
+                            "prompt": format!("#{issue} を実装する") });
+    let (is_error, text) = tool(app, "project-p", "start_track_session", arguments).await;
+    assert!(!is_error, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// 止まる前から終わっていた PR（前の段か、別の Issue のもの）は、この作業の終わりではないので、続ける。止まったあとに
+/// この作業の PR が終われば、続けない（#1702）。
+#[tokio::test]
+async fn only_a_pr_that_ended_after_the_stop_ends_the_wait() {
+    for (case, goes_on) in [
+        ("前の段の PR が merge 済み", true),
+        ("前の段の PR が閉じている", true),
+        ("前の段のあと、この段の PR も merge された", false),
+        ("別の Issue の PR が merge 済み", true),
+        ("待つ間に、別の Issue の PR が merge された", true),
+        ("待つ間に、この Issue の PR が merge された", false),
+        (
+            "別の Issue の PR が開いたまま、この Issue の PR が merge された",
+            false,
+        ),
+        ("待つ間に、Track につないだ PR が merge された", false),
+    ] {
+        let (h, app) = alone().await;
+        let id = if case.starts_with("前の段") {
+            let before = match case {
+                "前の段の PR が閉じている" => PrState::Closed,
+                _ => PrState::Merged,
+            };
+            show_pr(&h, 1, 7, before);
+            started(&h, &app, 1, "opus").await
+        } else {
+            let track = two_issues(&h).await;
+            if case == "別の Issue の PR が merge 済み" {
+                show_pr(&h, 1, 7, PrState::Merged);
+            }
+            let done = start_issue(&app, &track, 3, "opus").await;
+            let id = SessionId(done["session"].as_str().unwrap().into());
+            h.emit(vec![in_state(&id, SessionState::Working)]);
+            id
+        };
+        stop_by_limit(&h, &id, "t1");
+        look(&h);
+        assert_eq!(states(&h).await, [LimitStopState::Waiting], "{case}");
+        match case {
+            "前の段のあと、この段の PR も merge された" => {
+                show_pr(&h, 1, 8, PrState::Open);
+                look(&h);
+                assert_eq!(states(&h).await, [LimitStopState::Waiting], "{case}");
+                show_pr(&h, 1, 8, PrState::Merged);
+            }
+            "待つ間に、別の Issue の PR が merge された" => {
+                show_pr(&h, 1, 7, PrState::Merged);
+            }
+            "待つ間に、この Issue の PR が merge された" => {
+                show_pr(&h, 3, 8, PrState::Merged);
+            }
+            "別の Issue の PR が開いたまま、この Issue の PR が merge された" => {
+                show_pr(&h, 1, 7, PrState::Open);
+                show_pr(&h, 3, 8, PrState::Merged);
+            }
+            "待つ間に、Track につないだ PR が merge された" => {
+                // PR は、この Track にない Issue の作業にだけ出る。
+                let path = format!("/v2/tracks/{}/links", track_id(&h, 1).await);
+                let link = link_request(TrackItem::Pr(item(12)), "pr");
+                let _: Track = read(h.post(&path, &link).await).await;
+                show_pr(&h, 5, 12, PrState::Merged);
+            }
+            _ => {}
+        }
+        for _ in 0..3 {
+            h.advance(BACK);
+            look(&h);
+        }
+        assert_eq!(asked(&h, &id), usize::from(goes_on), "{case}");
+        assert_eq!(told(&h, "失敗しました"), 0, "{case}");
+        answered(&h, &id, "t2");
+        assert!(states(&h).await.is_empty(), "{case}");
+    }
+}
+
 async fn move_to(h: &Harness, track: &TrackId, column: Column) {
     let change = UpdateTrackRequest {
         column: Some(column),
@@ -921,6 +1026,74 @@ async fn a_restart_neither_forgets_nor_repeats() {
     assert_eq!(sent(&h, &id), 0);
     assert!(states(&h).await.is_empty());
     assert_eq!(lines(&h, "サービスが止まりました").await, 0);
+}
+
+/// 続きがまた枠切れで止まっても、初めに止まったときから見る。間にこの段の PR が終わっていれば、もう続けない。
+#[tokio::test]
+async fn a_pr_that_ended_between_two_stops_ends_the_wait() {
+    for ends in [false, true] {
+        let (h, app) = alone().await;
+        show_pr(&h, 1, 7, PrState::Merged);
+        let id = started(&h, &app, 1, "opus").await;
+        stop_by_limit(&h, &id, "t1");
+        h.advance(BACK);
+        assert_eq!(asked(&h, &id), 1);
+        if ends {
+            show_pr(&h, 1, 8, PrState::Merged);
+        }
+        stop_by_limit(&h, &id, "t2");
+        h.advance(BACK);
+        h.advance(600);
+        assert_eq!(asked(&h, &id), if ends { 1 } else { 2 });
+    }
+}
+
+/// 前の段の PR が merge 済みでも、同じ Track のほかの会話が動いている間は待ち、手が空いてから1回だけ頼む。
+#[tokio::test]
+async fn the_wait_after_a_merged_step_lets_the_other_conversation_finish() {
+    let (h, app) = alone().await;
+    show_pr(&h, 1, 7, PrState::Merged);
+    let other = by_user(&h, 1).await;
+    h.advance(10);
+    let id = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &id, "t1");
+    for _ in 0..3 {
+        h.advance(BACK);
+        look(&h);
+    }
+    assert_eq!(asked(&h, &id), 0, "ほかの会話が動いている");
+    h.emit(vec![in_state(&other, SessionState::Idle)]);
+    h.advance(10);
+    look(&h);
+    assert_eq!(asked(&h, &id), 1);
+}
+
+/// 止まったときに終わっていた PR は、再起動しても覚えている。覚えていない前の版の記録は、今の様子だけで決める。
+#[tokio::test]
+async fn the_prs_that_had_ended_survive_a_restart() {
+    for old_file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let h = open(dir.path(), None);
+            show_pr(&h, 1, 7, PrState::Merged);
+            let id = stop_in(&h).await;
+            assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+            h.service.shutdown();
+            id
+        };
+        let mut file = stops_file(dir.path());
+        let stop = file["stops"][0].as_object_mut().unwrap();
+        assert_eq!(stop["ended"], json!(["https://example.invalid/7"]));
+        if old_file {
+            stop.remove("ended");
+            std::fs::write(dir.path().join("limit-stops.json"), file.to_string()).unwrap();
+        }
+        let h = open(dir.path(), Some(3_600));
+        show_pr(&h, 1, 7, PrState::Merged);
+        h.advance(10);
+        h.advance(BACK);
+        assert_eq!(sent(&h, &id), usize::from(!old_file));
+    }
 }
 
 /// 前の版に戻している間に進んだ会話には、進め直しても送らない（前の版は、この記録を読まず、消しもしない）。

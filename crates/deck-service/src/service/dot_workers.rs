@@ -16,7 +16,7 @@
 //! 送らなかった知らせは種類ごとの数だけメモリに持ち、次に dot へ送る発言の終わりに1行で添える
 //! （[`DotWorkers::take_quiet_line`]）。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -217,6 +217,68 @@ pub(super) fn pr_finished(state: &StoredState, session: &SessionId) -> bool {
         && prs
             .iter()
             .all(|pr| matches!(pr.state, PrState::Merged | PrState::Closed))
+}
+
+/// `session` の作業そのものの PR。[`bound_prs`] から、同じ Track につないだ別の Issue の作業だけに出る PR を除く。
+/// Issue に紐づかない会話では除かない。
+fn own_prs<'a>(state: &'a StoredState, session: &SessionId) -> Vec<&'a PrRef> {
+    let mut mine: Vec<&WorkRef> = Vec::new();
+    let mut linked: Vec<&GitHubItem> = Vec::new();
+    for b in state.bindings.iter().filter(|b| &b.session == session) {
+        match &b.target {
+            BindingTarget::Work(work) => mine.push(work),
+            BindingTarget::Track(id) => linked.extend(
+                state
+                    .tracks
+                    .iter()
+                    .filter(|t| &t.id == id)
+                    .flat_map(|t| &t.links)
+                    .filter_map(|link| match &link.item {
+                        TrackItem::Issue(item) => Some(item),
+                        TrackItem::Pr(_) | TrackItem::Doc(_) => None,
+                    }),
+            ),
+            BindingTarget::Project(_) => {}
+        }
+    }
+    let shown_in = |pr: &PrRef, wanted: &dyn Fn(&WorkRef) -> bool| {
+        let shows = |w: &WorkSummary| w.pr.as_ref().is_some_and(|other| other.url == pr.url);
+        state.works.iter().any(|w| shows(w) && wanted(&w.work))
+    };
+    let is_mine = |work: &WorkRef| mine.contains(&work);
+    let is_linked =
+        |work: &WorkRef| linked.contains(&&GitHubItem::new(work.repo.clone(), work.issue));
+    let mut prs = bound_prs(state, session);
+    prs.retain(|pr| mine.is_empty() || shown_in(pr, &is_mine) || !shown_in(pr, &is_linked));
+    prs
+}
+
+fn has_ended(pr: &PrRef) -> bool {
+    matches!(pr.state, PrState::Merged | PrState::Closed)
+}
+
+/// `session` の作業の、merge か close で終わった PR（URL）。会話が利用枠切れで止まったときに残し、[`finished_since`]
+/// で比べる。
+pub(super) fn ended_prs(state: &StoredState, session: &SessionId) -> BTreeSet<String> {
+    let prs = own_prs(state, session).into_iter();
+    prs.filter(|pr| has_ended(pr))
+        .map(|pr| pr.url.clone())
+        .collect()
+}
+
+/// 会話が止まったあとに、作業の PR が merge か close で終わり、開いたものもないか。`ended` は、止まったときの
+/// [`ended_prs`]。前からの PR は、Issue を段に分けたときの前の段のものかもしれないので、終わったと見なさない。
+/// `ended` を残していない前の版の記録は、今の様子だけで決める。
+pub(super) fn finished_since(
+    state: &StoredState,
+    session: &SessionId,
+    ended: Option<&BTreeSet<String>>,
+) -> bool {
+    let Some(before) = ended else {
+        return pr_finished(state, session);
+    };
+    let prs = own_prs(state, session);
+    prs.iter().all(|pr| has_ended(pr)) && prs.iter().any(|pr| !before.contains(&pr.url))
 }
 
 /// 送らなかった知らせの数を1行にする。なければ `None`。
