@@ -4942,6 +4942,203 @@ async fn start_with_difference(h: &Harness, app: &Router) {
     assert!(started["session"].is_string(), "{started}");
 }
 
+/// #875：1つの PR が2つの Issue を閉じ、片方の取得だけが遅れても、遅れた側の確かめが1回届く。
+/// 「次にすることがあれば」は PR ごとに1回のまま。
+#[tokio::test]
+async fn the_check_of_an_issue_fetched_later_than_its_pr_is_still_sent_once() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        let start = serde_json::json!({
+            "track": track, "prompt": "実装して",
+            "clarify": { "analyzed": { "found": [format!("Issue {issue} の食い違い")] } },
+        });
+        written(&app, "start_track_session", start).await;
+    }
+    let second = |state| {
+        let mut work = work_summary(2, Column::InProgress);
+        work.pr = Some(pr(state));
+        work
+    };
+    h.works.lock().unwrap().works[1] = second(PrState::Open);
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+
+    // #1 だけが先に merge された値になる。#2 の値は古いまま。#1 に続きの PR が付いても、開き直したとは見ない。
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
+    refetched(&h, work_with_pr(9, PrState::Open)).await;
+    let told = |h: &Harness, issue: u32| {
+        let line = format!("Issue {issue} の食い違い");
+        converge_notices(h)
+            .iter()
+            .filter(|text| text.contains(&line))
+            .count()
+    };
+    assert_eq!((told(&h, 1), told(&h, 2)), (1, 0));
+
+    h.works.lock().unwrap().works[1] = second(PrState::Merged);
+    refetched(&h, work_with_pr(9, PrState::Open)).await;
+    refetched(&h, work_with_pr(9, PrState::Open)).await;
+    assert_eq!((told(&h, 1), told(&h, 2)), (1, 1));
+    assert_eq!(next_notices(&h).len(), 1, "{:?}", next_notices(&h));
+}
+
+/// 落ちた検査を読んでいる間に、1回だけ割り込む偽物。割り込みが終わるか、1秒たつまで待つ。
+#[derive(Clone, Default)]
+struct InterruptedChecks(Arc<Mutex<Option<Interrupt>>>);
+
+type Interrupt = Box<dyn FnOnce() + Send>;
+
+impl deck_service::FailedChecks for InterruptedChecks {
+    fn failed_checks(&self, _: &RepoRef, _: &str) -> Result<deck_service::CheckResults, String> {
+        if let Some(interrupt) = self.0.lock().unwrap().take() {
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                interrupt();
+                let _ = done.send(());
+            });
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
+        }
+        Ok(deck_service::CheckResults {
+            failed: vec!["test".into()],
+            pending: true,
+        })
+    }
+}
+
+/// #875：マージキューの回が、別の PR の落ちた検査を読み直している間に、作業の PR の読み直しが merge を
+/// 見つけても、「次にすることがあれば」は1回だけ届く（古い状態を読んだ回が、知らせた節目を忘れない）。
+#[tokio::test]
+async fn a_merge_found_while_another_round_reads_checks_is_told_once() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let checks = InterruptedChecks::default();
+    h.service
+        .enable_fix_loop(deck_service::FixLoop {
+            settings: Default::default(),
+            checks: Some(Arc::new(checks.clone())),
+        })
+        .unwrap();
+    start_with_difference(&h, &app).await;
+    let track = card_of(&h.state().await, 2).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    written(&app, "start_track_session", start).await;
+    let workers: Vec<SessionId> = h
+        .state()
+        .await
+        .sessions
+        .iter()
+        .filter(|s| s.role == Some(SessionRole::Work))
+        .map(|s| s.id.clone())
+        .collect();
+    for session in &workers {
+        h.owned_state(session, SessionState::Idle, SessionRole::Work);
+    }
+    let other = |head: &str, ci| {
+        let mut work = work_summary(2, Column::InProgress);
+        let mut open = pr(PrState::Open);
+        open.number = 8;
+        open.head_sha = Some(head.into());
+        open.ci = Some(ci);
+        work.pr = Some(open);
+        work
+    };
+    h.works.lock().unwrap().works[1] = other("aaaaaaa111", CiState::Pending);
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+    // #8 の失敗を知らせる。検査は出そろわないので、次の回に読み直す。
+    h.works.lock().unwrap().works[1] = other("aaaaaaa111", CiState::Failed);
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+
+    h.advance(61);
+    let (service, works) = (h.service.clone(), h.works.clone());
+    let (finished, wait) = std::sync::mpsc::channel();
+    let interrupt = move || {
+        {
+            let repo = work_summary(1, Column::Todo).work.repo;
+            let (merged, pushed) = (
+                work_with_pr(7, PrState::Merged),
+                other("bbbbbbb222", CiState::Pending),
+            );
+            let mut github = works.lock().unwrap();
+            github.prs = vec![
+                (repo.clone(), merged.pr.clone().unwrap()),
+                (repo, pushed.pr.clone().unwrap()),
+            ];
+            github.works[0] = merged;
+            github.works[1] = pushed;
+        }
+        service.poll_work_prs().unwrap();
+        finished.send(()).unwrap();
+    };
+    *checks.0.lock().unwrap() = Some(Box::new(interrupt));
+    h.service.advance_merge_queue().unwrap();
+    wait.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("割り込みが起きて、終わる");
+    for _ in 0..3 {
+        h.service.tick_coordinators();
+        for dot in h.service.coordinators().unwrap().coordinators {
+            if let Some(session) = dot.session {
+                h.owned_state(&session, SessionState::Idle, SessionRole::Coordinator);
+            }
+        }
+        notice_round(&h);
+    }
+    let count = |what: &str| -> usize {
+        let texts = worker_notices(&h);
+        texts.iter().map(|text| text.matches(what).count()).sum()
+    };
+    assert_eq!(count("作業の終わりの確かめとして"), 1);
+    assert_eq!(count("PR #7 が merge されました。この作業で次に"), 1);
+}
+
+/// #875：落ちた検査を読んで CI の失敗を知らせている回に、別の回が並んでも、同じ回に見つけた merge は
+/// 1回だけ届く。
+#[tokio::test]
+async fn a_merge_picked_up_by_two_overlapping_rounds_is_told_once() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let checks = InterruptedChecks::default();
+    h.service
+        .enable_fix_loop(deck_service::FixLoop {
+            settings: Default::default(),
+            checks: Some(Arc::new(checks.clone())),
+        })
+        .unwrap();
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        written(&app, "start_track_session", start).await;
+    }
+    let second = |state| {
+        let mut work = work_summary(2, Column::InProgress);
+        let mut this = pr(state);
+        this.number = 8;
+        work.pr = Some(this);
+        work
+    };
+    h.works.lock().unwrap().works[1] = second(PrState::Open);
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+
+    // #7 の CI の失敗と、#8 の merge を同じ回に見つける。#7 の検査を読む間に、別の回が来る。
+    let mut failed = work_with_pr(7, PrState::Open);
+    let open = failed.pr.as_mut().unwrap();
+    open.head_sha = Some("aaaaaaa111".into());
+    open.ci = Some(CiState::Failed);
+    h.works.lock().unwrap().works[1] = second(PrState::Merged);
+    let service = h.service.clone();
+    let (finished, wait) = std::sync::mpsc::channel();
+    *checks.0.lock().unwrap() = Some(Box::new(move || {
+        service.advance_merge_queue().unwrap();
+        finished.send(()).unwrap();
+    }));
+    refetched(&h, failed).await;
+    wait.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("割り込みが起きて、終わる");
+    notice_round(&h);
+    let count: usize = worker_notices(&h)
+        .iter()
+        .map(|text| text.matches("PR #8 が merge されました。").count())
+        .sum();
+    assert_eq!(count, 1, "{:?}", worker_notices(&h));
+}
+
 /// Deck を再起動したあとの最初の取り直しで、前からある merge は知らせ直さない（知らせたものも、確かめが
 /// 届かなかった前の版で merge されたものも）。再起動のあとに見つけた merge は1回だけ知らせる。
 #[tokio::test]
