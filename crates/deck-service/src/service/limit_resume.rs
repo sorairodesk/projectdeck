@@ -5,8 +5,9 @@
 //!
 //! - **いつ：** アカウントとモデルの枠の様子（[`LimitPhase`]）で決める。戻る時刻を過ぎて、戻ったかがまだ分から
 //!   ない間は、アカウントごとに5分に1件。戻ったと分かれば、10秒に1件（止まって5分は待つ）。bot、Track の優先度、止まった順に頼む。
-//! - **送らずに外す：** だれかが先に進めた・止めた・閉じた、作業が終わった、Track の採用が外れた、同じ Track の
-//!   新しい会話か頼みがある。bot にも知らせない（知らせると、さらに始め直すため）。
+//! - **送らずに外す：** だれかが先に進めた・止めた・閉じた、止まったあとに作業が終わった（止まる前から終わっていた
+//!   PR は、前の段のものかもしれないので見ない）、Track の採用が外れた、同じ Track の新しい会話か頼みがある。bot にも
+//!   知らせない（知らせると、さらに始め直すため）。
 //! - **送らずに待つ：** bot の停止・保護、失敗が続いて止めた Track（#1052）、自動の開始を待つ Track、前のプロセスが
 //!   残っている、ほかの会話が同じ Track で動いている、起動の枠がない。版の切り替えの準備の間は、そもそも呼ばれない。
 //! - **自動では続けず、一覧に残す：** 止まってから24時間を過ぎた、続きが3回続けて枠切れで止まった、全体の設定が
@@ -24,6 +25,7 @@
 //! 記録は `<data_dir>/limit-stops.json`、全体の入・切は `<data_dir>/limit-resume.json` に置く。どちらも、知らない
 //! 前の版に戻すと、続けないだけになる。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -35,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::claude_account::limits::LimitPhase;
-use super::dot_workers::{Milestone, pr_finished, tracks_of};
+use super::dot_workers::{Milestone, ended_prs, finished_since, tracks_of};
 use super::revive::previous_process_running;
 use super::send_queue::session_busy;
 use super::start_queue::{StartQueue, work_sessions};
@@ -111,6 +113,9 @@ struct Stop {
     /// 前の版に戻した間に進んだことも、これで分かる）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seq: Option<u32>,
+    /// 止まったときに、もう終わっていた PR（[`ended_prs`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<BTreeSet<String>>,
     /// 自動では続けないと決めたわけ（[`LimitStopState`] の「続けない」もの）。決めたときに知らせるので、あとから
     /// 続けることはない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,8 +331,9 @@ impl Service {
             self.drop_limit_stop(id);
             return;
         }
-        // 版の切り替えで止めた作業は、あちらが続きを頼む。
-        if lock(&self.dot_workers).asks(id) {
+        // 版の切り替えで止めた作業は、あちらが続きを頼む。続けないと決めたあとに、CLI が自分で始めたターンがまた枠切れに
+        // なっても、待つものに戻さない（#1698）。
+        if lock(&self.dot_workers).asks(id) || self.is_declined(id) {
             return;
         }
         match self.limit_stop_of(id) {
@@ -382,6 +388,7 @@ impl Service {
                 stop.tries + u32::from(known && stop.asked.is_some())
             }),
             seq,
+            ended: again.map_or_else(|| Some(ended_prs(&state, id)), |stop| stop.ended.clone()),
             left: None,
             asked: None,
             reopened: false,
@@ -406,7 +413,7 @@ impl Service {
     }
 
     /// 会話の最後の発言の番号。
-    fn last_seq(&self, id: &SessionId) -> Result<Option<u32>, ApiError> {
+    pub(super) fn last_seq(&self, id: &SessionId) -> Result<Option<u32>, ApiError> {
         let latest = lock(&self.inner)
             .store
             .latest_messages(std::slice::from_ref(id))?;
@@ -414,7 +421,7 @@ impl Service {
     }
 
     /// 会話の `seq` 番よりあとに、だれかが進めた発言があるか。
-    fn moved_on_after(&self, id: &SessionId, seq: u32) -> Result<bool, ApiError> {
+    pub(super) fn moved_on_after(&self, id: &SessionId, seq: u32) -> Result<bool, ApiError> {
         let mut after = seq;
         loop {
             let query = MessagePageQuery {
@@ -467,10 +474,37 @@ impl Service {
         dropped
     }
 
+    /// 続けないと決めた会話の記録を外す。更新のあとの続き（`update_pause.rs`）も頼まない（#1698）。あれば `true`。
+    pub(super) fn give_up_limit_stop(
+        &self,
+        runtime: &dyn AgentRuntime,
+        session: &SessionId,
+    ) -> bool {
+        let dropped = self.drop_limit_stop(session);
+        if dropped {
+            self.decline_continuation(runtime, session);
+        }
+        dropped
+    }
+
+    /// 枠切れで止まったままで、続きをまだ頼んでいない会話か（続けないと決めたもの、次のアカウントへ回すものも）。
+    pub(super) fn limit_decides(&self, session: &SessionId) -> bool {
+        lock(&self.start_queue).moving(session)
+            || lock(&self.limit_resumes)
+                .get(session)
+                .is_some_and(|stop| stop.asked.is_none())
+    }
+
     /// 枠切れで止まり、枠が戻ったら同じ会話で続けるのを待っているか。bot には失敗と知らせない。
     pub(super) fn limit_waits(&self, session: &SessionId) -> bool {
         let moving = lock(&self.start_queue).moving(session);
         !moving && self.limit_goes_on(session)
+    }
+
+    /// 止まったまま記録が残っている会話の、止まったときに終わっていた PR。
+    pub(super) fn limit_ended(&self, session: &SessionId) -> Option<BTreeSet<String>> {
+        let resumes = lock(&self.limit_resumes);
+        resumes.get(session).and_then(|stop| stop.ended.clone())
     }
 
     /// 次のアカウントへ回さなければ、枠が戻ったら同じ会話で続けるか。
@@ -525,8 +559,12 @@ impl Service {
             let id = &stop.session;
             match self.limit_verdict(runtime, &state, &stop) {
                 Ok(Verdict::Wait) => {}
-                Ok(Verdict::Drop) => {
+                // 頼んだあとなら、続きは版の切り替えの側が持っていることがある。
+                Ok(Verdict::Drop) if stop.asked.is_some() => {
                     self.drop_limit_stop(id);
+                }
+                Ok(Verdict::Drop) => {
+                    self.give_up_limit_stop(runtime, id);
                 }
                 Ok(Verdict::Tell(left, why)) => {
                     self.tell_limit_left(runtime, &stop, why, Some(left));
@@ -600,7 +638,9 @@ impl Service {
                     && (!is_ended(other.state) || other.state == SessionState::Done)
             })
         };
-        if stop.dot.is_none() && (pr_finished(state, id) || tracks.iter().any(newer)) {
+        if stop.dot.is_none()
+            && (finished_since(state, id, stop.ended.as_ref()) || tracks.iter().any(newer))
+        {
             return Ok(Verdict::Drop);
         }
         let found = state.sessions.iter().find(|s| &s.id == id);
@@ -676,7 +716,7 @@ impl Service {
         let id = &session.id;
         // 順が来れば、自動の開始がこの会話へ送る（`track_order.rs`）。
         let auto = |t: &&Track| t.auto_start.as_ref().is_some_and(|a| a.started.is_none());
-        let elsewhere = |t: &&Track| limit_move::still_stopped(state, &t.id, id) == Ok(false);
+        let elsewhere = |t: &&Track| limit_move::busy_elsewhere(state, t, id);
         if tracks.iter().any(auto) || tracks.iter().any(elsewhere) || self.session_stopped(id) {
             return Ok(false);
         }
@@ -684,7 +724,7 @@ impl Service {
         {
             let workers = lock(&self.dot_workers);
             let asked = workers.paused(id).is_some_and(|p| p.asked.is_some());
-            if asked || (workers.is_interrupted(id) && !workers.asks(id)) {
+            if asked || (workers.is_recorded(id) && !workers.asks(id)) {
                 return Ok(false);
             }
         }
@@ -864,6 +904,7 @@ impl Service {
             }
             None => {
                 lock(&self.limit_resumes).take(id);
+                self.decline_continuation(runtime, id);
             }
         }
         if stop.left.is_some() {
@@ -966,7 +1007,7 @@ impl Service {
             let waiting = lock(&self.limit_resumes)
                 .get(&request.session)
                 .is_some_and(|stop| stop.asked.is_none());
-            if !waiting || !self.drop_limit_stop(&request.session) {
+            if !waiting || !self.give_up_limit_stop(runtime.as_ref(), &request.session) {
                 return Err(not_found(
                     "枠が戻るのを待っている会話ではない（もう続いたか、だれかが進めた）",
                 ));

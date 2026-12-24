@@ -83,11 +83,14 @@ impl<W> Clone for Supervised<W> {
     }
 }
 
-impl<W> Supervised<W> {
+impl<W: CliWriter + 'static> Supervised<W> {
     /// 出来事を渡し、開いた承認要求の記録も進める。CLI に書く行を返す。待たずに積む口（[`InputThread::queued`]）では、
     /// ここで積んで、空を返す。状態を変えた順に積むため、`machine` のロックの中で呼ぶ。
     fn emit(&self, out: SessionOutput) -> Vec<String> {
         track_events(&self.open, &out.events);
+        if let Some(serial) = out.stop_started {
+            approvals::watch_stop(self.clone(), serial);
+        }
         let replies = emit(&self.events, out);
         if self.input.is_queued() && !self.can_write() {
             return Vec::new();
@@ -117,7 +120,7 @@ struct Handle<W> {
     contained: bool,
 }
 
-impl<W: CliWriter> Handle<W> {
+impl<W: CliWriter + 'static> Handle<W> {
     /// 書こうとしたら、直接の子が終わっていた。子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも
     /// 終了にする。子孫が消えるまで待つ実行役では、子孫が残っている間は終了にせず、「回収待ち」を返す（#1550）。
     fn note_exited(&self, code: Option<i32>) -> Option<Unreaped<W>> {
@@ -748,6 +751,7 @@ where
                             whole_unit: self.launcher.supervision(&spec)
                                 == Supervision::ExecutionUnit,
                             exited: Arc::clone(&exited),
+                            sup: OnceLock::new(),
                         });
                         **slot = Slot::Attached(Arc::clone(&supervisor));
                         // 開始の許可は、ハンドルを持ってフェンスを確かめた同じ排他区間で出す。確認と解放は
@@ -867,6 +871,11 @@ where
             interrupt_timeout: self.interrupt_timeout,
             descendants,
         };
+        if let Some(gate) = &gate
+            && let Slot::Attached(supervisor) = &*lock(&gate.slot)
+        {
+            let _ = supervisor.sup.set(sup.clone());
+        }
         input.on_broken({
             let sup = sup.clone();
             move || approvals::begin_reap(&sup)
@@ -1324,6 +1333,30 @@ struct ChildSupervisor<W> {
     whole_unit: bool,
     /// 直接の子の終わりを見た時刻。
     exited: Arc<OnceLock<Instant>>,
+    /// 起動の途中で、後から入れる。
+    sup: OnceLock<Supervised<W>>,
+}
+
+impl<W: CliWriter + 'static> ChildSupervisor<W> {
+    /// 積むだけの口での中断。書けなかったことがここへ返らないので、届かないと分かっていれば先に断る。
+    fn interrupt_queued(&self) -> Result<(), AgentError> {
+        if let Some(exit) = lock(&self.child).try_wait()? {
+            return Err(AgentError::Exited { code: exit.code });
+        }
+        if let Some(refused) = self.input.refusal() {
+            return Err(refused);
+        }
+        // 起動の途中と、回収を始めたあとは、届かせられない。
+        let sup = self.sup.get().ok_or(AgentError::InputStuck)?;
+        let request_id = new_uuid()?;
+        let mut machine = lock(&sup.machine);
+        if !sup.can_write() {
+            return Err(AgentError::InputStuck);
+        }
+        let out = machine.interrupt(&request_id, now())?;
+        sup.emit(out);
+        Ok(())
+    }
 }
 
 impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
@@ -1332,12 +1365,7 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
             return Err(AgentError::InputStuck.to_string());
         }
         if self.input.is_queued() {
-            // 積むだけの口では、書けなかったことがここへ返らないので、先に確かめる。
-            let gone = lock(&self.child).try_wait().map_err(|e| e.to_string())?;
-            let gone = gone.map(|exit| AgentError::Exited { code: exit.code });
-            if let Some(refused) = gone.or_else(|| self.input.refusal()) {
-                return Err(refused.to_string());
-            }
+            return self.interrupt_queued().map_err(|e| e.to_string());
         }
         let request_id = new_uuid().map_err(|e| e.to_string())?;
         let replies = {
@@ -1346,7 +1374,7 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
                 .interrupt(&request_id, now())
                 .map_err(|e| e.to_string())?;
             track_events(&self.open, &out.events);
-            self.input.enqueue(emit(&self.events, out))
+            emit(&self.events, out)
         };
         write_lines(&self.child, &self.input, replies, WRITE_LIMIT).map_err(|e| e.to_string())
     }
@@ -1603,7 +1631,7 @@ fn confirm_descendants_gone<W: CliWriter>(
     }
 }
 
-fn read_loop<R: CliReader, W: CliWriter>(
+fn read_loop<R: CliReader, W: CliWriter + 'static>(
     mut stdout: R,
     sup: &Supervised<W>,
     exited: &OnceLock<Instant>,

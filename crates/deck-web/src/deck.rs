@@ -354,6 +354,7 @@ mod tests {
             pr_reviews: vec![],
             said: vec![],
             steps: vec![],
+            limit_waits: vec![],
         }
     }
 

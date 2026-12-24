@@ -1425,3 +1425,33 @@ async fn a_request_with_a_wrong_token_is_nobody() {
         assert_eq!(deck.h.raw(open()).await.status(), StatusCode::CREATED);
     }
 }
+
+/// bot を止めても、開いているターミナルは残る。bot の実行には数えないので、停止済みを妨げもしない
+/// （docs/github.md の「停止済みが言えること」と、止める前の確かめの文に書いてある。#1712）。
+#[tokio::test]
+async fn stopping_the_bot_leaves_the_terminals_open() {
+    let deck = deck().await;
+    let terminal = deck.opened(By::Bearer).await;
+    let addr = deck.listen().await;
+    let mut screen = Screen::fresh(addr, &terminal.id, By::Bearer).await;
+    screen.type_in("kept=before; echo re''ady\n").await;
+    screen.until("ready").await;
+    let status = || deck.h.service.bot_status().unwrap();
+    let pause = status().command(deck_api::BotOperation::Pause, "p1".into(), None);
+    let body = serde_json::to_value(&pause).unwrap();
+    let sent = deck
+        .h
+        .raw(ask(By::Bearer, "POST", "/v2/bot-control", Some(body)))
+        .await;
+    assert_eq!(sent.status(), StatusCode::OK);
+    let end = std::time::Instant::now() + LONG;
+    while status().phase != deck_api::BotPhase::Paused {
+        assert!(std::time::Instant::now() < end, "停止済みにならない");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(status().unresolved.is_empty());
+    // 閉じ始めた端末は、一覧に残っていてもつなげない。つないで、前と同じシェルが返事をするのを見る。
+    let mut again = Screen::attach(addr, &terminal.id, By::Bearer, None, None).await;
+    again.type_in("echo sa''me-$kept\n").await;
+    again.until("same-before").await;
+}

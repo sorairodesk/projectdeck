@@ -50,9 +50,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use deck_api::{
-    AttentionItem, AttentionStatus, Column, CoordinatorId, DEFAULT_ATTENTION_HOLD_LIMIT,
-    HeldProject, ProjectId, SessionRole, SessionState, Timestamp, Track, TrackId, TrackItem,
-    WorkRef,
+    AgentSession, AttentionItem, AttentionStatus, Column, CoordinatorId,
+    DEFAULT_ATTENTION_HOLD_LIMIT, HeldProject, ProjectId, SessionRole, SessionState, Timestamp,
+    Track, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -645,12 +645,15 @@ impl Service {
 
     /// dot ごとの、動いている（ターンの途中か起こす順番待ちの）作業セッションの数。
     pub(super) fn busy_workers(&self, state: &StoredState) -> BTreeMap<CoordinatorId, usize> {
-        let workers = lock(&self.dot_workers);
-        let mut busy = BTreeMap::new();
-        for session in state.sessions.iter().filter(|s| {
+        let moving = |s: &&AgentSession| {
             s.role == Some(SessionRole::Work)
                 && matches!(s.state, SessionState::Working | SessionState::Queued)
-        }) {
+                && !self.limit_waits(&s.id)
+        };
+        let moving: Vec<&AgentSession> = state.sessions.iter().filter(moving).collect();
+        let workers = lock(&self.dot_workers);
+        let mut busy = BTreeMap::new();
+        for session in moving {
             if let Some(dot) = workers.dot_of(&session.id) {
                 *busy.entry(dot).or_insert(0) += 1;
             }

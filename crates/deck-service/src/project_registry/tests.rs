@@ -568,6 +568,26 @@ fn a_renamed_repository_is_still_held_under_its_old_name() {
         ..both
     };
     assert_eq!(moved.place("former", "me/new"), resumes("me/new"));
+    // 今の名前の Track がほかの企画に残っていれば、前の名前を持つだけの企画では続けない。
+    let elsewhere = World {
+        stored: vec![stored("a", &["me/old"]), stored("b", &["me/new"])],
+        renamed: renamed(vec![]),
+        with_tracks: vec![id("b")],
+        ..World::default()
+    };
+    let refusal = elsewhere.place("a", "me/new").unwrap_err();
+    assert_eq!(refusal.former, Some(id("b")));
+    // Track の残る ID を設定のファイルが使っていれば、ID でなく、直し方を返す。
+    let used = World {
+        config: vec![config("app", &["me/z"])],
+        with_tracks: vec![id("app")],
+        ..World::default()
+    };
+    let refusal = suggest(&repo("me/app"), &used.around()).unwrap_err();
+    assert!(
+        refusal.message.contains("設定のファイルに ID「app」で"),
+        "{refusal:?}"
+    );
     // 2つの名前の Track が別々の企画に残っていれば、どちらの ID も案内しない。
     let split = World {
         stored: vec![stored("a", &["me/old"]), stored("b", &["me/new"])],

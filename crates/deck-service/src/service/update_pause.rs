@@ -53,6 +53,9 @@ pub(super) struct UpdatePause {
     wants_room: bool,
     /// 枠がなくて渡せないものが、続けて残っている始まり。
     no_room_since: Option<Timestamp>,
+    /// 枠切れで止まったまま続けないと決めた会話と、そのときの最後の発言の番号（#1698）。止める時に、続きを頼まない
+    /// ものとして残すためのもので、閉じれば裏の作業もなくなるので、メモリだけに持つ。
+    declined: HashMap<SessionId, u32>,
 }
 
 impl UpdatePause {
@@ -279,9 +282,52 @@ impl Service {
             && self.drop_continuation(runtime, id)
     }
 
+    /// 枠切れで止まったまま続けないと決めた会話に、更新のあとの続きも頼まない（#1698）。失った裏の作業の知らせは、
+    /// 次の発言に添えるために残す。これから更新するときのために、だれかが進めるまで覚えておく。
+    pub(super) fn decline_continuation(&self, runtime: &dyn AgentRuntime, id: &SessionId) {
+        self.drop_continuation(runtime, id);
+        match self.last_seq(id) {
+            Ok(seq) => {
+                let seq = seq.unwrap_or(0);
+                lock(&self.update_pause).declined.insert(id.clone(), seq);
+            }
+            Err(error) => eprintln!("deck-service: {id} の発言を読めない: {}", error.message),
+        }
+    }
+
+    /// 続けないと決めてから、だれも進めていない会話か。
+    pub(super) fn is_declined(&self, id: &SessionId) -> bool {
+        let Some(seq) = lock(&self.update_pause).declined.get(id).copied() else {
+            return false;
+        };
+        // 読めなければ、決めたとおり頼まない。
+        let moved = self.moved_on_after(id, seq).unwrap_or(false);
+        if moved {
+            lock(&self.update_pause).declined.remove(id);
+        }
+        !moved
+    }
+
+    /// 枠切れの側に任せた会話が、枠切れの記録が外れたあとも頼まれないまま残っているか。CLI が自分で始めたターンで
+    /// 進んだときで、止まった裏の作業のことは、ふつうの作業と同じく、こちらから知らせる。
+    fn left_behind(&self, id: &SessionId) -> bool {
+        let left = lock(&self.dot_workers)
+            .paused(id)
+            .is_some_and(|entry| entry.left_to_limit && entry.asked.is_none());
+        left && !self.limit_decides(id) && !self.is_declined(id)
+    }
+
     /// 止まった記録を足す。裏の作業の一覧は、今の様子に合わせる。
-    fn keep_paused(&self, runtime: &dyn AgentRuntime, entry: Paused, stopped_by_other: bool) {
+    fn keep_paused(&self, runtime: &dyn AgentRuntime, mut entry: Paused, stopped_by_other: bool) {
         let (id, boot) = (entry.session.clone(), self.bot_boot_generation());
+        // 枠切れで止まった会話を続けるかは、枠切れの側だけが決める。ターンの途中だったなら、CLI が自分で進めている。
+        let limited = entry.kind == PausedKind::Background && self.limit_decides(&id);
+        if self.is_declined(&id) {
+            entry.ask = false;
+        } else if limited {
+            entry.left_to_limit = entry.ask;
+            entry.ask = false;
+        }
         let view = runtime.pause_view(&id);
         let gone = runtime.left_nothing(&id);
         {
@@ -309,6 +355,10 @@ impl Service {
         };
         let now = self.clock.now();
         let boot = self.bot_boot_generation();
+        let recent = |view: &PauseView| {
+            view.turn_ended
+                .is_none_or(|at| at.secs_until(now) < BACKGROUND_ASK_SECS)
+        };
         for session in &state.sessions {
             let id = &session.id;
             if session.role != Some(SessionRole::Work) || !held.contains(id) {
@@ -347,7 +397,9 @@ impl Service {
                     Some(entry)
                 }
                 _ if lock(&self.dot_workers).paused(id).is_some() => {
+                    let back = recent(&view) && self.left_behind(id);
                     lock(&self.dot_workers).change_paused(id, |entry| {
+                        entry.ask |= back;
                         if known {
                             entry.refresh(&view.background, boot);
                         }
@@ -360,10 +412,7 @@ impl Service {
                 }
                 _ if !running.is_empty() && !tracks_finished(&state, id) => {
                     let mut entry = new(PausedKind::Background);
-                    let recent = view
-                        .turn_ended
-                        .is_none_or(|at| at.secs_until(now) < BACKGROUND_ASK_SECS);
-                    entry.ask = recent && !view.stopped_by_other;
+                    entry.ask = recent(&view) && !view.stopped_by_other;
                     Some(entry)
                 }
                 _ => None,
@@ -611,7 +660,7 @@ impl Service {
         if !lock(&self.dot_workers).asks(id) {
             // 知らせを添えた発言も止まったので、次の発言に添え直す。
             lock(&self.dot_workers).change_paused(id, |entry| {
-                entry.asked = None;
+                entry.stopped_by_other();
                 true
             });
             return false;
@@ -635,8 +684,17 @@ impl Service {
         }
         let entries = lock(&self.dot_workers).all_paused().to_vec();
         let mut woken = 0;
-        for entry in entries {
-            let id = &entry.session;
+        for mut entry in entries {
+            let id = &entry.session.clone();
+            if !entry.ask && self.left_behind(id) {
+                entry.ask = true;
+                lock(&self.dot_workers).change_paused(id, |entry| {
+                    entry.ask = true;
+                    entry.left_to_limit = false;
+                    true
+                });
+                self.show_again(id);
+            }
             if !entry.ask {
                 // 知らせを添える相手がもういない。
                 if self.owned_session(id).map_or(true, |s| is_ended(s.state)) {
@@ -727,9 +785,15 @@ impl Service {
                 return Outcome::Later(None);
             }
         };
-        // 利用枠が切れて止まった会話には、枠が戻ってから、知らせを添えて1回だけ頼む（`limit_resume.rs`、#1223）。
-        if next.is_none() && self.limit_waits(id) {
-            return Outcome::Later(Some(Blocked::Held));
+        // 利用枠が切れて止まった会話を続けるかは、枠切れの側が決める。続けるなら、枠が戻ってから、知らせを添えて1回だけ
+        // 頼む（`limit_resume.rs`、#1223）。続けないと決めたあとに、こちらから頼まない（#1698）。
+        if next.is_none() && self.limit_decides(id) {
+            self.drop_continuation(runtime, id);
+            lock(&self.dot_workers).change_paused(id, |entry| {
+                entry.left_to_limit = true;
+                true
+            });
+            return Outcome::Done;
         }
         let by_bot = match &next {
             Some(Next::User(_)) => false,

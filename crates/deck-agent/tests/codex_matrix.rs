@@ -777,6 +777,7 @@ fn session_level_duplicates_before_the_writer_consume_exactly_once_in_every_dire
     let now = ts(T0);
     // 人回答が先着（writer 待機中）：後着の人回答・期限処理は既消費。消費は1、後着の副作用は0。
     let (mut s, id, fp) = direct_session(CodexFaults::default());
+    s.line(&started("tu1"), now);
     let plan = s.answer_approval(&ans(&id, &fp, 1), now).unwrap();
     assert!(matches!(&plan, ApprovalAnswerPlan::Reply { output, .. } if output.replies.is_empty()));
     assert_eq!(s.consumed_stamps(), 1);
@@ -1181,7 +1182,6 @@ fn interrupt_and_settle_are_scoped_to_the_original_turn_and_generation() {
     let now = ts(T0);
     let (mut s, _id, _fp) = direct_session(CodexFaults::default());
     s.line(&started("tu1"), now);
-    assert!(!s.target_settled(&target(Some("tu1"))));
 
     // 別のターンを名指しされても、今のターンを止めない（送信なし）。
     let out = s
@@ -1204,7 +1204,7 @@ fn interrupt_and_settle_are_scoped_to_the_original_turn_and_generation() {
             .is_empty()
     );
     assert!(
-        s.target_settled(&other_gen),
+        !s.stopping(&other_gen),
         "別世代の対象は、今の世代の busy では待たない"
     );
 
@@ -1223,7 +1223,7 @@ fn interrupt_and_settle_are_scoped_to_the_original_turn_and_generation() {
     );
     s.line(&started("tu2"), now);
     assert!(s.busy(), "別ターンが走っている");
-    assert!(s.target_settled(&target(Some("tu1"))));
+    assert!(!s.stopping(&target(Some("tu1"))));
     // 終わった元のターンへ中断を送らない＝走っている tu2 に影響しない。
     assert!(
         s.interrupt_target("r", &target(Some("tu1")), now)
@@ -1231,7 +1231,6 @@ fn interrupt_and_settle_are_scoped_to_the_original_turn_and_generation() {
             .replies
             .is_empty()
     );
-    assert!(!s.target_settled(&target(Some("tu2"))));
 }
 
 #[test]
@@ -1252,7 +1251,7 @@ fn recovery_holds_new_input_and_queued_turn_until_the_original_turn_ends() {
         "元ターンの終了前に turn/start を送らない"
     );
     assert!(s.busy());
-    assert!(!s.target_settled(&target(Some("tu1"))));
+    assert!(s.stopping(&target(Some("tu1"))));
 
     // 別ターンの通知では解けない（元ターンはまだ今のターン）。
     // 元ターンの終了で初めてキュー済みターンが一度だけ起動する。
@@ -1266,7 +1265,7 @@ fn recovery_holds_new_input_and_queued_turn_until_the_original_turn_ends() {
         .filter(|r| r.contains("\"turn/start\""))
         .count();
     assert_eq!(starts, 1, "終了確認の後にだけ、キューを一度起動する");
-    assert!(s.target_settled(&target(Some("tu1"))));
+    assert!(!s.stopping(&target(Some("tu1"))));
 }
 
 // ---- 親だけの終了は回収済みにしない／別スレッド・別ターンの完了では元ターンを終端にしない ----
@@ -1323,11 +1322,11 @@ fn completion_of_another_thread_or_turn_neither_settles_the_target_nor_starts_th
             !out.replies.iter().any(|r| r.contains("turn/start")),
             "{line}"
         );
-        assert!(!s.target_settled(&target(Some("tu1"))), "{line}");
+        assert!(s.stopping(&target(Some("tu1"))), "{line}");
     }
     // 一致する終端で初めて確認済みになり、キューが一度だけ起動する。
     let out = s.line(&completed("th1", "tu1"), now);
-    assert!(s.target_settled(&target(Some("tu1"))));
+    assert!(!s.stopping(&target(Some("tu1"))));
     assert_eq!(
         out.replies
             .iter()
@@ -1381,7 +1380,7 @@ fn false_positive_turn_end_rejects_the_session_and_never_settles_the_target() {
         let out = s.line(&line.to_string(), now);
         assert!(s.fatal(), "偽陽性の終了通知は契約違反: {line}");
         assert_eq!(s.readiness(), deck_agent::Readiness::Rejected, "{line}");
-        assert!(!s.target_settled(&target(Some("tu1"))), "{line}");
+        assert!(s.stopping(&target(Some("tu1"))), "{line}");
         assert!(
             !out.replies.iter().any(|r| r.contains("turn/start")),
             "{line}"
@@ -1404,7 +1403,7 @@ fn switching_to_another_turn_does_not_lift_the_recovery_hold_without_the_origina
         &json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu2","status":"completed"}}}).to_string(),
         now,
     );
-    assert!(!s.target_settled(&target(Some("tu1"))));
+    assert!(s.stopping(&target(Some("tu1"))));
     assert!(s.busy(), "元のターンの終端が無い間は、新規入力を通さない");
     assert!(!out.replies.iter().any(|r| r.contains("turn/start")));
     let out = s
@@ -1417,7 +1416,7 @@ fn switching_to_another_turn_does_not_lift_the_recovery_hold_without_the_origina
         &json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1","status":"interrupted"}}}).to_string(),
         now,
     );
-    assert!(s.target_settled(&target(Some("tu1"))));
+    assert!(!s.stopping(&target(Some("tu1"))));
     assert_eq!(
         out.replies
             .iter()

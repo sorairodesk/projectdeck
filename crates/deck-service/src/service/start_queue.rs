@@ -23,7 +23,7 @@
 //!   書かないので、このファイルを知らない前の版に戻すと、ふつうの Todo の Track に戻る。dot にまた知らせが
 //!   届くのは、前の知らせから `todo_notice` の間隔（6時間）が過ぎてから。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -97,6 +97,9 @@ pub(super) struct Waiting {
     /// 利用枠が切れて止まり、次のアカウントで続ける会話（`limit_move.rs`）。始めたら閉じる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     moved_from: Option<SessionId>,
+    /// `moved_from` が止まったときに、もう終わっていた PR（`dot_workers.rs` の `ended_prs`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<BTreeSet<String>>,
     /// `moved_from` の続きを、dot が自分の指示で頼み直した。ふつうの頼みとして待ち、始めたら `moved_from` を閉じる。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     asked_again: bool,
@@ -108,6 +111,7 @@ pub(super) struct Waiting {
 pub(super) struct Moving {
     /// 止まった会話。
     pub(super) from: SessionId,
+    pub(super) ended: BTreeSet<String>,
     pub(super) at: Timestamp,
     pub(super) dot: Option<CoordinatorId>,
     pub(super) prompt: String,
@@ -132,6 +136,7 @@ impl Waiting {
             known: known_sessions(state, track),
             folder_failed: None,
             moved_from: Some(moving.from),
+            ended: Some(moving.ended),
             asked_again: false,
             write: DotWrite::StartSession {
                 track: track.id.clone(),
@@ -627,6 +632,7 @@ impl Service {
                     known: found.map_or_else(Vec::new, |t| known_sessions(&state, t)),
                     folder_failed: None,
                     moved_from: None,
+                    ended: None,
                     asked_again: false,
                     write: write.clone(),
                 });
@@ -669,7 +675,7 @@ impl Service {
                     );
                     self.tell_dropped(&state, &waiting, &error.message);
                     if let Some(from) = &waiting.moved_from {
-                        self.drop_limit_stop(from);
+                        self.give_up_limit_stop(runtime, from);
                     }
                 }
                 Err(error)
@@ -738,7 +744,7 @@ impl Service {
             }
             let pure_move = from.filter(|_| !waiting.asked_again);
             if let Some(from) = pure_move {
-                match limit_move::still_stopped(&state, &id, from) {
+                match limit_move::still_stopped(&state, &id, from, waiting.ended.as_ref()) {
                     Ok(true) => {}
                     // 同じ Track の作業がほかで動いている。手が空くまで待つ。
                     Ok(false) => continue,
@@ -874,7 +880,7 @@ impl Service {
         lock(&self.start_queue).remove(id);
         // 続きは bot に任せるので、枠が戻っても Deck からは頼まない（#1223）。
         if let Some(from) = &waiting.moved_from {
-            self.drop_limit_stop(from);
+            self.give_up_limit_stop(runtime, from);
         }
         eprintln!("deck-service: 空きを待っていた {id} を始められない: {reason}");
         self.tell_dropped(state, waiting, reason);
@@ -978,6 +984,7 @@ mod tests {
             known: Vec::new(),
             folder_failed: None,
             moved_from: None,
+            ended: None,
             asked_again: false,
             write: DotWrite::StartSession {
                 track: TrackId(track.into()),

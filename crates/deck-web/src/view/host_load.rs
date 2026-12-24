@@ -121,7 +121,7 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                     .into_any()
                 }
             }}
-            <LimitResumePanel saver />
+            <LimitResumePanel shared saver />
             // 費用の台帳は5秒ごとに描き直す欄の外に置き、開いたときと「取り直す」でだけ取る（#229）。
             <CostLedgerPanel again names />
             <RunTallyPanel again names />

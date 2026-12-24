@@ -693,7 +693,7 @@ pub(crate) fn suggest(repo: &RepoRef, around: &Around) -> Result<(ProjectId, boo
             return Ok((id, true));
         }
     }
-    let mut first = None;
+    let mut last = None;
     for id in [own.clone(), with_owner].into_iter().chain(numbered) {
         match fits(&id) {
             Ok(place) => return Ok((id, matches!(place, Place::Resume(_)))),
@@ -703,11 +703,12 @@ pub(crate) fn suggest(repo: &RepoRef, around: &Around) -> Result<(ProjectId, boo
                 {
                     return Ok((former.clone(), true));
                 }
-                first.get_or_insert(refusal)
+                // 先の ID の話でなく、リポジトリのわけが残るように、最後のわけを返す。
+                last = Some(refusal);
             }
         };
     }
-    Err(first.expect("候補は1つ以上ある"))
+    Err(last.expect("候補は1つ以上ある"))
 }
 
 /// 企画 `id` の名前に使える形にした `name`。
