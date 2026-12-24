@@ -1,5 +1,7 @@
 use std::sync::atomic::AtomicBool;
 
+use deck_agent::AgentError;
+
 use crate::attachments::{upload, with_images};
 use crate::common::*;
 use crate::dot::{MESSAGES, dot_harness, written};
@@ -524,4 +526,108 @@ async fn a_message_resent_after_a_restart_stays_one_row() {
     assert!(!mark.exists());
     let again: SendOutcome = read(h.post(&path, &request).await).await;
     assert!(again.duplicate && !mark.exists());
+}
+
+// ---- 今すぐ伝える（#487） ----
+
+fn at_once(text: &str, k: &str) -> SendRequest {
+    SendRequest {
+        interrupt: true,
+        ..say(text, k)
+    }
+}
+
+impl Harness {
+    /// 割り込んで渡した発言。
+    fn sent_at_once(&self) -> Vec<String> {
+        let calls = self.runtime.calls().into_iter();
+        calls
+            .filter_map(|call| match call {
+                RuntimeCall::SendNow { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// 作業中の相手には、順番待ちを追い越して1回だけ渡る。順番待ちの中身は残り、ターンのあとに渡る。
+#[tokio::test]
+async fn a_message_sent_at_once_overtakes_the_queue_and_leaves_it() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    let path = format!("/v2/sessions/{id}/messages");
+    let waiting: SendOutcome = read(h.post(&path, &say("あとで", "q1")).await).await;
+    assert!(waiting.queued);
+
+    let request = at_once("方針を変えて", "n1");
+    let sent: SendOutcome = read(h.post(&path, &request).await).await;
+    assert!(!sent.queued && sent.turn_id.is_some());
+    assert_eq!(h.sent_at_once(), ["方針を変えて"]);
+    assert_eq!(h.session_queue(&id).await, ["あとで"]);
+    // 同じ鍵の再送は、もう一度割り込まない。
+    let again: SendOutcome = read(h.post(&path, &request).await).await;
+    assert!(again.duplicate);
+    assert_eq!(h.sent_at_once().len(), 1);
+
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    assert_eq!(h.sent_to(&id), ["あとで"]);
+    assert!(h.session_queue(&id).await.is_empty());
+}
+
+/// 起きる順番・権限の確認・回答を待つ相手と、版の切り替え中は、ふつうに並べて、並べたと返す。
+#[tokio::test]
+async fn a_message_sent_at_once_waits_when_it_cannot_overtake() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let path = format!("/v2/sessions/{id}/messages");
+    let states = [
+        SessionState::Queued,
+        SessionState::WaitingPermission,
+        SessionState::WaitingInput,
+    ];
+    for (n, state) in states.into_iter().enumerate() {
+        h.owned_state(&id, state, SessionRole::Work);
+        let request = at_once("今すぐ", &format!("n{n}"));
+        let sent: SendOutcome = read(h.post(&path, &request).await).await;
+        assert!(sent.queued, "{state:?}");
+    }
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    drain(&h).await;
+    let sent: SendOutcome = read(h.post(&path, &at_once("今すぐ", "n9")).await).await;
+    assert!(sent.queued);
+    assert_eq!(h.session_queue(&id).await.len(), 4);
+    assert!(h.sent_at_once().is_empty());
+}
+
+/// 届いたか分からなければ、そう返す。順番待ちには足さず、その実行にはもう割り込まない。
+#[tokio::test]
+async fn an_unconfirmed_message_sent_at_once_says_so() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    let path = format!("/v2/sessions/{id}/messages");
+    h.runtime.0.lock().unwrap().fail_send = Some(AgentError::DeliveryUnknown);
+    let refused = h.post(&path, &at_once("今すぐ", "n1")).await;
+    let refused = error(refused, ApiErrorKind::Internal).await;
+    assert_eq!(refused.message, AgentError::DeliveryUnknown.to_string());
+    assert!(h.session_queue(&id).await.is_empty());
+
+    let state = &h.runtime.0;
+    state.lock().unwrap().write_unknown.insert(id.clone());
+    let sent: SendOutcome = read(h.post(&path, &at_once("もう一度", "n2")).await).await;
+    assert!(sent.queued);
+    assert!(h.sent_at_once().is_empty());
+}
+
+/// bot とスレッドの会話では使えない。
+#[tokio::test]
+async fn only_work_sessions_take_a_message_at_once() {
+    let h = harness();
+    let refused = h.post(MESSAGES, &at_once("今すぐ", "n1")).await;
+    error(refused, ApiErrorKind::Invalid).await;
+    let request = at_once("今すぐ", "n2");
+    let refused = h.post("/v2/threads/t/messages", &request).await;
+    error(refused, ApiErrorKind::Invalid).await;
+    assert!(h.sent().is_empty());
 }

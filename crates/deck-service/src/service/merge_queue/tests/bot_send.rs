@@ -283,6 +283,7 @@ fn a_pause_right_before_the_user_speaks_to_the_dot_refuses_the_message() {
     let request = SendRequest {
         text: "相談".into(),
         attachments: Vec::new(),
+        interrupt: false,
         idempotency_key: IdempotencyKey("k".into()),
     };
     let refused = h

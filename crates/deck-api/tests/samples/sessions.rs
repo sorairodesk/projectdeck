@@ -264,6 +264,7 @@ pub fn cases() -> Vec<Case> {
             SendRequest {
                 text: "続けてください".into(),
                 attachments: Vec::new(),
+                interrupt: false,
                 idempotency_key: IdempotencyKey("9b2d6c1e-send-0001".into()),
             },
         ),
@@ -275,7 +276,17 @@ pub fn cases() -> Vec<Case> {
                     AttachmentId("at00000000-0000000000000001".into()),
                     AttachmentId("at00000000-0000000000000002".into()),
                 ],
+                interrupt: false,
                 idempotency_key: IdempotencyKey("9b2d6c1e-send-0002".into()),
+            },
+        ),
+        case(
+            "send_request_interrupting",
+            SendRequest {
+                text: "その方針をやめて、先に試験を直してください".into(),
+                attachments: Vec::new(),
+                interrupt: true,
+                idempotency_key: IdempotencyKey("9b2d6c1e-send-0003".into()),
             },
         ),
         case(

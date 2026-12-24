@@ -197,6 +197,19 @@ impl AgentRuntime for TestRuntime {
         Ok(outcome)
     }
 
+    fn send_now(
+        &mut self,
+        id: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_send.take() {
+            return Err(error);
+        }
+        state.fake.send_now(id, text, images)
+    }
+
     fn mark_bot_work(&mut self, id: &SessionId) -> Result<(), AgentError> {
         self.0.lock().unwrap().bot_work.push(id.clone());
         Ok(())
@@ -1295,6 +1308,7 @@ pub fn say(text: &str, k: &str) -> SendRequest {
     SendRequest {
         text: text.into(),
         attachments: Vec::new(),
+        interrupt: false,
         idempotency_key: key(k),
     }
 }

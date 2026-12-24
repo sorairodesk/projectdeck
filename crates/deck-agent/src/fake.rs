@@ -171,6 +171,11 @@ pub enum RuntimeCall {
         text: String,
         images: Vec<ImageInput>,
     },
+    /// 「今すぐ伝える」の送信（#487）。
+    SendNow {
+        session: SessionId,
+        text: String,
+    },
     AnswerPermission {
         session: SessionId,
         request_id: String,
@@ -283,6 +288,25 @@ impl AgentRuntime for FakeAgentRuntime {
                 text,
                 images: images.to_vec(),
             }
+        });
+        self.turns += 1;
+        Ok(SendOutcome {
+            turn_id: Some(TurnId(format!("fake-turn-{}", self.turns))),
+            queued: false,
+            duplicate: false,
+        })
+    }
+
+    fn send_now(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        _images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        self.check_owned(session)?;
+        self.calls.push(RuntimeCall::SendNow {
+            session: session.clone(),
+            text: text.to_string(),
         });
         self.turns += 1;
         Ok(SendOutcome {

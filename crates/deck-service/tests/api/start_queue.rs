@@ -1424,6 +1424,7 @@ async fn the_user_can_continue_an_idle_session_while_paused() {
     h.service.pump_runtime();
     let send = SendRequest {
         text: "続き".into(),
+        interrupt: false,
         idempotency_key: key("more"),
         attachments: Vec::new(),
     };
@@ -1716,6 +1717,7 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
             format!("/v2/sessions/{id}/messages"),
             SendRequest {
                 text: "続き".into(),
+                interrupt: false,
                 idempotency_key: key(k),
                 attachments: Vec::new(),
             },

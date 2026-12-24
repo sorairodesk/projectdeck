@@ -79,6 +79,9 @@ impl Service {
         id: &ThreadId,
         request: SendRequest,
     ) -> Result<ThreadSendOutcome, ApiError> {
+        if request.interrupt {
+            return Err(invalid("「今すぐ伝える」は作業のセッションだけで使える"));
+        }
         let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(ThreadRoute::SendThreadMessage, &id.0, &request);
         let (mut sent, duplicate) = self.once(&request.idempotency_key, print, || {

@@ -948,11 +948,23 @@ impl Service {
                 }
                 state => state,
             };
-            if super::send_queue::session_busy(state) || self.has_deliverable(&target)? {
+            let busy = super::send_queue::session_busy(state);
+            // 「今すぐ伝える」（#487）は、順番待ちを残したまま追い越す。起きる順番や権限の確認・回答を待つ相手と、前の
+            // 発言が届いたか分からない実行には、ふつうに並べる。
+            let now = request.interrupt
+                && (!busy || state == SessionState::Working)
+                && !runtime.write_unknown(id);
+            if !now && (busy || self.has_deliverable(&target)?) {
                 kept = Some(prepared);
                 return Ok((queued(), Some(row())));
             }
-            let sent = self.send_noting(runtime.as_mut(), id, &text, &[]);
+            let sent = self.send_noting_by(runtime.as_mut(), id, &text, |runtime, text| {
+                if now {
+                    runtime.send_now(id, text, &[])
+                } else {
+                    runtime.send(id, text)
+                }
+            });
             // 届いていれば利用者が進めたので、古い続きを頼まない（#1186）。
             if matches!(sent, Err(AgentError::DeliveryUnknown))
                 && let Err(error) = self.user_moved(id)

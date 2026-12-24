@@ -360,6 +360,17 @@ pub trait AgentRuntime: Send {
     ) -> Result<SendOutcome, AgentError> {
         self.send_with_images(session, text, images)
     }
+    /// 「今すぐ伝える」（#487）。作業中なら、今の操作を終わらせて、この発言に答えさせる。前に渡して待っている発言が
+    /// あっても、追い越す。動いているプロセスがなければ [`AgentRuntime::send_with_images`] と同じ。割り込めない
+    /// 実装は、同じに送る（今のターンのあとになり、`queued` が `true`）。
+    fn send_now(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        self.send_with_images(session, text, images)
+    }
     /// 前の書き込みが届いたか分からないまま（[`AgentError::DeliveryUnknown`]）の実行か。その実行には書かず、待機に
     /// よる終了の対象にもしない（#773）。あとから出来事が届いても戻らない。
     fn write_unknown(&self, _session: &SessionId) -> bool {

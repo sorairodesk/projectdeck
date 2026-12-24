@@ -132,6 +132,7 @@ final class ConformanceTests: XCTestCase {
         case "mcp_import_preview": try roundTrip(McpImportPreview.self, name)
         case "set_mcp_server_request": try roundTrip(SetMcpServerRequest.self, name)
         case "send_request_with_attachments": try roundTrip(SendRequest.self, name)
+        case "send_request_interrupting": try roundTrip(SendRequest.self, name)
         case "session_diff": try roundTrip(SessionDiff.self, name)
         case "checkpoint": try roundTrip(Checkpoint.self, name)
         case "checkpoint_list": try roundTrip(CheckpointList.self, name)
