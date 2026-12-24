@@ -38,6 +38,7 @@ mod ideas;
 mod lane_drift;
 mod limit_move;
 mod limit_resume;
+mod limit_update;
 mod limits;
 mod mcp_scopes;
 mod mcp_usage;

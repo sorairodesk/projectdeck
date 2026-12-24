@@ -21,7 +21,7 @@ use crate::limit_move::{
 /// 続きを頼む文だけにある言葉。
 const TEXT: &str = "枠が戻る時刻を過ぎたので、同じ会話で続けます";
 /// 1時間後に戻る枠を試し始めるまでの秒数。
-const BACK: i64 = 3_600 + 60;
+pub(crate) const BACK: i64 = 3_600 + 60;
 /// 順番に次のアカウントがない。
 const ALONE: &str = r#"["team"]"#;
 
@@ -39,7 +39,7 @@ async fn list(h: &Harness) -> LimitResumeList {
     read(h.get(LIMIT_RESUME_PATH).await).await
 }
 
-async fn states(h: &Harness) -> Vec<LimitStopState> {
+pub(crate) async fn states(h: &Harness) -> Vec<LimitStopState> {
     list(h)
         .await
         .stops
@@ -48,7 +48,7 @@ async fn states(h: &Harness) -> Vec<LimitStopState> {
         .collect()
 }
 
-async fn switch(h: &Harness, enabled: bool) -> LimitResumeList {
+pub(crate) async fn switch(h: &Harness, enabled: bool) -> LimitResumeList {
     read(
         h.post(LIMIT_RESUME_PATH, &SetLimitResumeRequest { enabled })
             .await,
@@ -56,7 +56,7 @@ async fn switch(h: &Harness, enabled: bool) -> LimitResumeList {
     .await
 }
 
-async fn cancel(h: &Harness, id: &SessionId) -> Response {
+pub(crate) async fn cancel(h: &Harness, id: &SessionId) -> Response {
     let request = CancelLimitResumeRequest {
         session: id.clone(),
     };
@@ -128,7 +128,7 @@ async fn adopted_work_started_from_the_screen_goes_on() {
     assert_eq!(asked(&h, &id), 1);
 }
 
-async fn by_user(h: &Harness, issue: u32) -> SessionId {
+pub(crate) async fn by_user(h: &Harness, issue: u32) -> SessionId {
     let request = StartSessionRequest {
         target: BindingTarget::Track(TrackId(track_id(h, issue).await)),
         ..start_request(SessionRole::Work, &format!("by-user-{issue}"))
@@ -318,7 +318,7 @@ async fn only_a_pr_that_ended_after_the_stop_ends_the_wait() {
     }
 }
 
-async fn move_to(h: &Harness, track: &TrackId, column: Column) {
+pub(crate) async fn move_to(h: &Harness, track: &TrackId, column: Column) {
     let change = UpdateTrackRequest {
         column: Some(column),
         ..track_change("move")
@@ -949,7 +949,7 @@ done
 // ---- 再起動をまたぐ ----
 
 /// `dir` の Deck を開く。枠切れの記録はこの試験では残していないので、`left` 秒後に戻るものを入れ直す。
-fn open(dir: &Path, left: Option<i64>) -> Harness {
+pub(crate) fn open(dir: &Path, left: Option<i64>) -> Harness {
     let h = harness_in_data_dir(dir);
     h.runtime.0.lock().unwrap().sends_as_user = true;
     h.service.poll_works().unwrap();
@@ -962,7 +962,7 @@ fn open(dir: &Path, left: Option<i64>) -> Harness {
 }
 
 /// 採用した Track の作業が、枠切れで止まっている。
-async fn stop_in(h: &Harness) -> SessionId {
+pub(crate) async fn stop_in(h: &Harness) -> SessionId {
     let track = track_id(h, 1).await;
     adopt(h, &track, "adopt").await;
     let request = StartSessionRequest {
@@ -976,7 +976,7 @@ async fn stop_in(h: &Harness) -> SessionId {
     id
 }
 
-fn stop_again(h: &Harness, id: &SessionId, turn: &str) {
+pub(crate) fn stop_again(h: &Harness, id: &SessionId, turn: &str) {
     let seen = LimitSeen {
         session: id.clone(),
         host: HostId(String::new()),
@@ -989,7 +989,7 @@ fn stop_again(h: &Harness, id: &SessionId, turn: &str) {
     h.owned_state(id, SessionState::Idle, SessionRole::Work);
 }
 
-fn sent(h: &Harness, id: &SessionId) -> usize {
+pub(crate) fn sent(h: &Harness, id: &SessionId) -> usize {
     asked(h, id)
 }
 
@@ -1220,7 +1220,7 @@ async fn a_crash_before_the_answer_is_told() {
 }
 
 /// 全体の流れの、`text` を含む行の数。
-async fn lines(h: &Harness, text: &str) -> usize {
+pub(crate) async fn lines(h: &Harness, text: &str) -> usize {
     let page: TimelinePage = read(h.get("/v2/timeline?limit=100").await).await;
     let has = |line: &&TimelineEntry| line.summary.contains(text);
     page.entries.iter().filter(has).count()
