@@ -1206,8 +1206,7 @@ async fn work_waiting_for_a_reservation_starts_once_the_refactor_is_back_in_idea
     let after = |state: &StateSnapshot| card_of(state, 2).track.after;
     assert_eq!(after(&h.state().await), std::slice::from_ref(&reserved));
 
-    // リファクタを Idea に戻すと、待っていた作業が始まる。利用者が置いたものと見分けられないので、
-    // 前の Track の設定は残る（待たない）。
+    // リファクタを Idea に戻すと、待っていた作業が始まる。Deck が足した前の Track は、待たなくてよくなったので外れる。
     move_to(&h, &reserved, Column::Idea, "idea").await;
     let calls = h.runtime.calls().len();
     h.service.start_ready_tracks().unwrap();
@@ -1216,7 +1215,7 @@ async fn work_waiting_for_a_reservation_starts_once_the_refactor_is_back_in_idea
         [RuntimeCall::Start(_)]
     ));
     let card = card_of(&h.state().await, 2);
-    assert_eq!(card.track.after, std::slice::from_ref(&reserved));
+    assert_eq!(card.track.after, []);
     let order = card.display.order.expect("自動で始めた札");
     assert!(order.after.is_empty(), "待たないものは出さない: {order:?}");
 

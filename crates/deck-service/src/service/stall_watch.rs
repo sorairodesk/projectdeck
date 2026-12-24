@@ -4231,6 +4231,12 @@ mod tests {
             tracks: vec![refactor, waiting.clone()],
             ..StoredState::default()
         };
+        // まだ始めていなければ、利用者が置いた順番なので待つ。
+        assert!(waits_in_order(&waiting, &state));
+        state.bindings = vec![deck_api::WorkBinding {
+            target: deck_api::BindingTarget::Track(waiting.id.clone()),
+            session: SessionId("s".into()),
+        }];
         assert!(!waits_in_order(&waiting, &state));
         state.tracks[0].column = Column::InProgress;
         assert!(waits_in_order(&waiting, &state));

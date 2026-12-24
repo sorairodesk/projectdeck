@@ -28,6 +28,9 @@ use super::{lane_lock, merge_queue};
 /// 控えのファイル（`<data_dir>` の下）。
 pub(crate) const START_WAITS_FILE: &str = "start-waits.json";
 
+/// 区画がふさがっていて Deck が足した前の Track（Track ごと）。
+pub(super) type Added = BTreeMap<TrackId, Vec<TrackId>>;
+
 /// わけごとの、待った秒数。
 pub(super) type WaitedBy = BTreeMap<StartWait, u64>;
 
@@ -124,6 +127,9 @@ struct Kept {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct WaitsFile {
     version: u32,
+    /// 前の版が足した前の Track を片付けた（`lane_lock.rs` の `settle_old_lane_waits`）。
+    #[serde(default)]
+    settled: bool,
     #[serde(default)]
     tracks: BTreeMap<TrackId, Kept>,
 }
@@ -134,6 +140,7 @@ struct WaitsFile {
 pub(crate) struct StartWaits {
     path: PathBuf,
     tracks: BTreeMap<TrackId, Kept>,
+    settled: bool,
     /// まだファイルに書いていない変わり目がある。書けなかったときも残り、次に触ったときに書き直す。
     unsaved: bool,
     /// まとめて書く間（[`StartWaits::together`]）。
@@ -143,9 +150,15 @@ pub(crate) struct StartWaits {
 impl StartWaits {
     /// `path` を読む。なければ空。壊れていれば、次に書くときに消さないよう別の名前に移して、空で始める。
     pub(crate) fn open(path: PathBuf) -> Self {
+        // 壊れていて読めなければ、前の版が足した分の片付けはもうしない（どれを足したかの控えがないまま、利用者が置いた順番を
+        // 外さないように、待つ側に倒す）。別の名前に移したあとで起こし直しても同じになるよう、済んだ印は起動のときに書く。
+        let mut settled = true;
         let tracks = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<WaitsFile>(&bytes) {
-                Ok(file) => file.tracks,
+                Ok(file) => {
+                    settled = file.settled;
+                    file.tracks
+                }
                 Err(error) => {
                     let kept = path.with_extension("json.broken");
                     eprintln!(
@@ -160,7 +173,8 @@ impl StartWaits {
                 }
             },
             Err(error) => {
-                if error.kind() != io::ErrorKind::NotFound {
+                settled = error.kind() != io::ErrorKind::NotFound;
+                if settled {
                     eprintln!("deck-service: {} を読めない: {error}", path.display());
                 }
                 BTreeMap::new()
@@ -169,6 +183,7 @@ impl StartWaits {
         Self {
             path,
             tracks,
+            settled,
             unsaved: false,
             together: false,
         }
@@ -198,6 +213,7 @@ impl StartWaits {
         }
         let file = WaitsFile {
             version: 1,
+            settled: self.settled,
             tracks: self.tracks.clone(),
         };
         let written = serde_json::to_string_pretty(&file)
@@ -266,12 +282,12 @@ impl StartWaits {
         self.tracks.keys().cloned().collect()
     }
 
-    /// `track` を始めたか、待つのをやめた。控えを全部消し（足した前の Track も。始めるのは、どれも終わったか、もう
-    /// 待たない分を `after` から外したあとなので、要らない）、わけごとに待った秒数を返す。待っていなければ空。
+    /// `track` を始めたか、待つのをやめた。わけと印を消し、わけごとに待った秒数を返す。待っていなければ空。足した前の
+    /// Track は、`after` に残っている間は残す（`lane_lock.rs` の `drop_stale_lane_waits` が外す）。
     pub(super) fn finish(&mut self, track: &TrackId, now: Timestamp) -> WaitedBy {
         let wait = self.tracks.get(track).and_then(|kept| kept.wait.as_ref());
         let waited = wait.map(|wait| wait.waited(now)).unwrap_or_default();
-        self.change(track, |kept| *kept = Kept::default());
+        self.change(track, |kept| (kept.wait, kept.mark) = (None, None));
         waited
     }
 
@@ -349,15 +365,37 @@ impl StartWaits {
         });
     }
 
-    /// 区画がふさがっていて Deck が足した、前の Track。前に残したものに代える。
-    #[cfg_attr(not(test), expect(dead_code, reason = "#1668 の直しが使う"))]
-    pub(super) fn set_added(&mut self, track: &TrackId, added: Vec<TrackId>) {
+    /// 区画がふさがっていて Deck が足した、前の Track。前に残したものに代える。ファイルに書けていれば `true`。
+    pub(super) fn set_added(&mut self, track: &TrackId, added: Vec<TrackId>) -> bool {
         self.change(track, |kept| {
             kept.added = (!added.is_empty()).then_some(added);
         });
+        !self.unsaved
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "#1668 の直しが使う"))]
+    /// 足した前の Track の全部。
+    pub(super) fn all_added(&self) -> Added {
+        let added = |(id, kept): (&TrackId, &Kept)| Some((id.clone(), kept.added.clone()?));
+        self.tracks.iter().filter_map(added).collect()
+    }
+
+    /// 前の版が足した前の Track の片付けが、もう要らないか。
+    pub(super) fn settled(&self) -> bool {
+        self.settled
+    }
+
+    /// 片付けが済んだ（か、しない）ことを残す。
+    pub(super) fn settle(&mut self) {
+        self.settled = true;
+        self.unsaved = true;
+        self.save();
+    }
+
+    /// 壊れていて、別の名前に移したか。
+    pub(super) fn lost(&self) -> bool {
+        self.settled && !self.path.exists()
+    }
+
     pub(super) fn added(&self, track: &TrackId) -> &[TrackId] {
         let kept = self.tracks.get(track);
         kept.and_then(|kept| kept.added.as_deref()).unwrap_or(&[])
@@ -591,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn added_tracks_are_kept_until_the_wait_ends() {
+    fn added_tracks_are_kept_until_they_leave_the_order() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(START_WAITS_FILE);
         let mut waits = StartWaits::open(path.clone());
@@ -600,8 +638,12 @@ mod tests {
         waits.set_added(&track("t"), vec![track("b")]);
         let mut waits = StartWaits::open(path.clone());
         assert_eq!(waits.added(&track("t")), [track("b")]);
-        waits.finish(&track("u"), at(0));
+        // 待ちが終わっても、`after` に残っている間は控えも残す。
         waits.finish(&track("t"), at(0));
+        assert_eq!(waits.added(&track("t")), [track("b")]);
+        for id in ["t", "u"] {
+            assert!(waits.set_added(&track(id), Vec::new()));
+        }
         let waits = StartWaits::open(path);
         assert!(waits.added(&track("t")).is_empty() && waits.added(&track("u")).is_empty());
         assert!(waits.tracks.is_empty(), "空の控えは残さない");

@@ -216,9 +216,12 @@ impl Service {
     ) -> Result<Track, ApiError> {
         let print = Self::fingerprint(TrackRoute::SetTrackAfter, &id.0, &request);
         let _writes = lock(&self.runtime);
+        let added = lock(&self.start_waits).all_added();
+        let mut kept = None;
         let track = self.write_track_held(&request.idempotency_key, print, |_, state, now| {
             let before = stored_track(state, id)?;
-            let mut track = track_order::with_after(state, before, &request)?;
+            let mut track = track_order::with_after(state, before, &request, &added)?;
+            kept = Some(lane_lock::still_added(&added, before, &mut track, None));
             if &track == before {
                 return Ok(Change::none(track));
             }
@@ -230,6 +233,9 @@ impl Service {
                 moved: Vec::new(),
             })
         })?;
+        if let Some(kept) = kept {
+            lock(&self.start_waits).set_added(id, kept);
+        }
         self.mark_start(&track, MarkedBy::UserSet, None);
         Ok(track)
     }
@@ -246,6 +252,8 @@ impl Service {
         key: &IdempotencyKey,
     ) -> Result<Track, ApiError> {
         let print = format!("hold-track-after:{}:{}", later.0, earlier.0);
+        let added = lock(&self.start_waits).all_added();
+        let mut kept = None;
         let track = self.write_track_held(key, print, |_, state, now| {
             let before = stored_track(state, later)?;
             if !matches!(
@@ -267,7 +275,13 @@ impl Service {
                 prompt: Some(prompt.to_owned()),
                 idempotency_key: key.clone(),
             };
-            let mut track = track_order::with_after(state, before, &request)?;
+            let mut track = track_order::with_after(state, before, &request, &added)?;
+            kept = Some(lane_lock::still_added(
+                &added,
+                before,
+                &mut track,
+                Some(earlier),
+            ));
             if track.column == Column::InProgress {
                 track.column = Column::Todo;
             }
@@ -288,6 +302,9 @@ impl Service {
                 moved,
             })
         })?;
+        if let Some(kept) = kept {
+            lock(&self.start_waits).set_added(later, kept);
+        }
         self.mark_start(&track, MarkedBy::UserSet, None);
         Ok(track)
     }
