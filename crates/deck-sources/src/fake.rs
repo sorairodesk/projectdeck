@@ -465,6 +465,8 @@ pub struct FakeQueueRepo {
     pub ready_then_fail: bool,
     /// `Some` なら、次に Ready にするのと同時に、この head が push される。
     pub push_on_ready: Option<String>,
+    /// `Some((書き込みの行の頭, PR, head))` なら、その書き込みが届く直前に、この head が push される。
+    pub push_on_write: Option<(String, u32, String)>,
     /// PR の差分。ない PR は `+change`。`Some(None)` は GitHub が大きすぎて出さない差分。
     pub diffs: std::collections::HashMap<u32, Option<String>>,
     /// PR を1つずつ読んだ回数（開いている PR の一覧は数えない）。
@@ -510,6 +512,13 @@ fn fake_write(repo: &mut FakeQueueRepo, write: String) -> (bool, Result<(), Sour
         .iter()
         .find(|f| write.starts_with(&f.write))
         .cloned();
+    if let Some((_, number, head)) = repo
+        .push_on_write
+        .take_if(|(on, ..)| write.starts_with(&*on))
+        && let Some(pr) = repo.prs.get_mut(&number)
+    {
+        pr.head_sha = head;
+    }
     repo.writes.push(write);
     match failure {
         Some(f) => (f.applied, Err(f.error)),

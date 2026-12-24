@@ -41,6 +41,7 @@ use deck_api::{PrReview, PrReviewId, PrReviewState, ReviewBasis, ReviewSource};
 use deck_sources::{MergeQueueGitHub, QueuePr};
 
 use super::super::bot_control::Tracked;
+use super::prechecks::Prints;
 use super::*;
 
 /// レビューに失敗したら、この長さ待ってからやり直す。
@@ -336,7 +337,7 @@ type JobKey = (String, u32, String);
 /// レビューの結果と、そのときの変更の指紋（差分を読めたときだけ）。
 struct Outcome {
     verdict: PrVerdict,
-    print: Option<u64>,
+    print: Option<Prints>,
     /// 前に通した head（ここに入る）と同じ変更なので、読まずに引き継いだ。
     inherited: Option<String>,
     /// 変えたファイルとテストの対応表（[`super::test_map`]）。作らなかったときは `None`。
@@ -365,10 +366,10 @@ pub(crate) struct Jobs {
     slots: HashMap<JobKey, Slot>,
     /// Draft の PR ごとの、今の head とそれを最初に見た時刻。
     draft_heads: HashMap<(String, u32), (String, Timestamp)>,
-    /// PR ごとの、最後に通した変更の指紋（[`super::prechecks::change_print`]）と、レビュー担当が実際に
+    /// PR ごとの、最後に通した変更の指紋（[`Prints`]）と、レビュー担当が実際に
     /// 読んだ head（引き継ぎが続いても、最初に読んだ head のまま）。メモリだけに持つので、サービスを
     /// 入れ替えたあとの最初の新しい head は読み直す。
-    passed: HashMap<(String, u32), (u64, String)>,
+    passed: HashMap<(String, u32), (Prints, String)>,
     /// リポジトリごとの、GitHub から読んだ開いている PR（Draft を含む）の番号。定期の処理が読むたびに
     /// 置き換える。応答に出す終わったレビューを、PR が開いているかで分けるのに使う。まだ読んでいない
     /// リポジトリは、開いている PR がないものとして扱う。
@@ -423,7 +424,7 @@ fn run_review(
     (reviewer, second): (&dyn PrReviewer, Option<&SecondReview>),
     (repo, base): (&RepoRef, &str),
     pr: &QueuePr,
-    passed: Option<(u64, String)>,
+    passed: Option<(Prints, String)>,
     (guide_files, who): (Vec<std::path::PathBuf>, String),
     issues: Vec<u32>,
 ) -> Result<Outcome, String> {
@@ -500,8 +501,8 @@ fn run_review(
     if let Some(reason) = super::done_checks::decline_reason(&checks, &material.body) {
         return declined("Issue の完了の条件", reason);
     }
-    let print = super::prechecks::change_print(&pr.title, &material.body, &diff);
-    if let Some((_, read)) = passed.filter(|(before, _)| *before == print) {
+    let print = Prints::of(&pr.title, &material.body, &diff);
+    if let Some((_, read)) = passed.filter(|(before, _)| before.exact == print.exact) {
         let reason = format!(
             "差分と題・本文が前に通した head と同じ（develop の取り込みだけ）なので、\
              読み直さずに前のレビューを引き継いだ（レビュー担当が読んだ head は {}）",
@@ -681,7 +682,7 @@ impl MergeQueue {
     }
 
     /// 通した変更の指紋と、レビュー担当が実際に読んだ head を覚える。
-    fn remember_passed(&self, repo: &RepoRef, number: u32, print: u64, read: String) {
+    fn remember_passed(&self, repo: &RepoRef, number: u32, print: Prints, read: String) {
         self.jobs()
             .passed
             .insert((repo_key(repo), number), (print, read));
@@ -692,25 +693,44 @@ impl MergeQueue {
         matches!(self.jobs().slots.get(key), Some(Slot::Done(_)))
     }
 
-    /// `pr` の差分と題・本文が、最後に通した head と同じか（develop を取り込んだだけか）。前に通した
-    /// 記録がない（サービスを入れ替えたあとなど）か、差分を読めなければ、違うものとして扱う。
-    pub(super) fn same_as_passed(&self, repo: &RepoRef, pr: &QueuePr) -> bool {
+    /// `pr` の差分と題・本文が、最後に通した head（`before`）と同じか（develop を取り込んだだけか）。前に
+    /// 通した記録がない（サービスを入れ替えたあとなど）か、差分を読めなければ、違うものとして扱う。
+    ///
+    /// develop が同じファイルを変えて位置や前後の行が動いたときは、Deck が頼んだ「Update branch」の結果だと
+    /// 確かめられて（[`Self::caught_up_by_deck`]）、変えた行も同じなら、同じとみなす（#855）。変えた行も
+    /// 比べるのは、GitHub の画面で衝突を直したコミットも同じ形になるため。
+    pub(super) fn same_as_passed(&self, config: &QueueRepo, pr: &QueuePr, before: &str) -> bool {
+        let repo = &config.repo;
         let key = (repo_key(repo), pr.number);
-        let Some((passed, _)) = self.jobs().passed.get(&key).cloned() else {
+        let Some((passed, read)) = self.jobs().passed.get(&key).cloned() else {
             return false;
         };
-        match self.github.review_material(repo, pr.number, &pr.head_sha) {
-            Ok(material) => material.diff.is_some_and(|diff| {
-                super::prechecks::change_print(&pr.title, &material.body, &diff) == passed
-            }),
+        let material = match self.github.review_material(repo, pr.number, &pr.head_sha) {
+            Ok(material) => material,
             Err(error) => {
                 eprintln!(
                     "deck-service: {}#{} の新しい head の差分を読めないので、読み直す: {error}",
                     key.0, pr.number
                 );
-                false
+                return false;
             }
+        };
+        let Some(diff) = material.diff else {
+            return false;
+        };
+        let print = Prints::of(&pr.title, &material.body, &diff);
+        if print.exact == passed.exact {
+            return true;
         }
+        if print.lines != passed.lines || !self.caught_up_by_deck(config, pr, before) {
+            return false;
+        }
+        eprintln!(
+            "deck-service: {}#{} は Deck の追いつかせで位置だけが動いたので、レビューを引き継ぐ",
+            key.0, pr.number
+        );
+        self.remember_passed(repo, pr.number, print, read);
+        true
     }
 
     /// 開いている PR の番号を覚え直す（Merged と Closed は含めない）。
@@ -1187,11 +1207,12 @@ impl Service {
                     }
                     // 案は、レビューの記録より先に書く（間で落ちても、案が使われないだけで済む）。聞くのは、
                     // キューに入れるかを決めるとき。
-                    match (print, &inherited) {
+                    let exact = print.as_ref().map(|print| print.exact);
+                    match (exact, &inherited) {
                         (Some(print), Some(_)) => {
                             self.carry_test_ideas(config, pr, print, now)?;
                         }
-                        _ => self.keep_test_ideas(config, pr, print, ideas.as_deref(), now)?,
+                        _ => self.keep_test_ideas(config, pr, exact, ideas.as_deref(), now)?,
                     }
                     self.bot_boundary("ideas_saved");
                     if let Some(print) = print {

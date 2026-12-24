@@ -108,13 +108,18 @@ pub enum AutoMerge<'a> {
     Off,
 }
 
+/// GitHub が作ったコミット（「Update branch」など）のコミッターのアカウント。
+pub const WEB_FLOW: &str = "web-flow";
+
 /// PR のコミット1つ。追いつかせの結果のコミットを見分けるのに使う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrCommit {
     pub sha: String,
     /// 親のコミット。1つ目が、取り込む前の head。
     pub parents: Vec<String>,
-    /// 著者とコミッターの GitHub のアカウント（login）。結び付いていなければ `None`。
+    /// 著者とコミッターの GitHub のアカウント（login）。結び付いていなければ `None`。GitHub 自身
+    /// （[`WEB_FLOW`]）は、署名を GitHub が確かめたときだけ入れる（メールアドレスをまねれば、だれでもこの
+    /// 名前になるため）。
     pub author: Option<String>,
     pub committer: Option<String>,
     pub committed_at: Timestamp,
@@ -340,6 +345,14 @@ struct ApiSha {
 #[derive(Deserialize)]
 struct ApiCommitBody {
     committer: ApiCommitDate,
+    #[serde(default)]
+    verification: ApiVerification,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiVerification {
+    #[serde(default)]
+    verified: bool,
 }
 
 #[derive(Deserialize)]
@@ -812,11 +825,15 @@ impl MergeQueueGitHub for GitHubMergeQueue {
                     .map_err(|error| {
                         SourceError::Failed(format!("コミットの時刻を読めない: {error}"))
                     })?;
+                let verified = commit.commit.verification.verified;
                 Ok(PrCommit {
                     sha: commit.sha,
                     parents: commit.parents.into_iter().map(|p| p.sha).collect(),
                     author: commit.author.map(|u| u.login),
-                    committer: commit.committer.map(|u| u.login),
+                    committer: commit
+                        .committer
+                        .map(|u| u.login)
+                        .filter(|login| login != WEB_FLOW || verified),
                     committed_at,
                 })
             })
@@ -1181,6 +1198,25 @@ mod tests {
         assert!(unknown(&github.add_label(&repo(), 7, "queue").unwrap_err()));
     }
 
+    /// `gh` は番号を文の終わりに書く。本物の利用制限の文は長いので、切っても番号と理由が残ること。
+    #[test]
+    fn a_long_rate_limit_message_keeps_its_status() {
+        let long = "gh: API rate limit exceeded for user ID 1234567. If you reach out to GitHub Support for \
+                    help, please include the request ID AAAA:BBBBBB:CCCCCCC:DDDDDDD:EEEEEEEE and timestamp \
+                    2026-12-24 08:00:00 UTC. For more on scraping GitHub and how it may affect your rights, \
+                    please review our Terms of Service (https://docs.github.com/en/site-policy/github-terms/github-terms-of-service) (HTTP 403)";
+        assert!(long.chars().count() > 300);
+        let (github, _) = queue(vec![fail(long)]);
+        let error = github.update_branch(&repo(), 7, "h").unwrap_err();
+        assert!(matches!(error, SourceError::Refused(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(
+            text.contains("HTTP 403") && text.contains("rate limit"),
+            "{text}"
+        );
+        assert_eq!(text.matches("HTTP 403").count(), 1, "{text}");
+    }
+
     #[test]
     fn graphql_errors_are_refused_only_for_known_types() {
         let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":false,
@@ -1228,15 +1264,21 @@ mod tests {
                  "commit":{"committer":{"date":"2026-12-22T00:00:00Z"}}}],
                 [{"sha":"c2","parents":[{"sha":"c1"},{"sha":"m"}],"author":{"login":"bot"},
                  "committer":{"login":"web-flow"},
-                 "commit":{"committer":{"date":"2026-12-22T00:01:00Z"}}}
+                 "commit":{"committer":{"date":"2026-12-22T00:01:00Z"},
+                           "verification":{"verified":true,"reason":"valid"}}},
+                 {"sha":"c3","parents":[{"sha":"c2"},{"sha":"m"}],"author":{"login":"bot"},
+                 "committer":{"login":"web-flow"},
+                 "commit":{"committer":{"date":"2026-12-22T00:02:00Z"},
+                           "verification":{"verified":false,"reason":"unsigned"}}}
             ]]"#),
             ok(r#"{"login":"bot"}"#),
         ]);
         let commits = github.pr_commits(&repo(), 7).unwrap();
-        assert_eq!(commits.len(), 2);
+        assert_eq!(commits.len(), 3);
         assert_eq!(commits[0].author, None);
         assert_eq!(commits[1].parents, ["c1", "m"]);
         assert_eq!(commits[1].committer.as_deref(), Some("web-flow"));
+        assert_eq!(commits[2].committer, None, "署名のない web-flow は信じない");
         assert_eq!(github.viewer(&repo()).unwrap(), "bot");
         let calls = script.calls.lock().unwrap();
         assert_eq!(

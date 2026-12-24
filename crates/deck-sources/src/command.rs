@@ -196,8 +196,15 @@ impl SystemRunner {
 /// エラーの文に入れる stderr の長さ。
 const STDERR_CHARS: usize = 300;
 
+/// `stderr` の頭。`gh` は HTTP の番号を文の終わりに書くので、切り落としたら足す（利用制限の文は長く、番号が
+/// なくなると、受け取る側で見分けられない）。
 pub(crate) fn stderr_excerpt(output: &CommandOutput) -> String {
-    output.stderr.trim().chars().take(STDERR_CHARS).collect()
+    let text = output.stderr.trim();
+    let head: String = text.chars().take(STDERR_CHARS).collect();
+    match http_status(text) {
+        Some(status) if http_status(&head) != Some(status) => format!("{head}…（HTTP {status}）"),
+        _ => head,
+    }
 }
 
 /// 書き込みに使った `gh` の失敗を、反映されないと分かるものと、結果の分からないものに分ける。`what` は

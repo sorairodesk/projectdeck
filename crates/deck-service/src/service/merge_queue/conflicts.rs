@@ -97,6 +97,7 @@ impl Service {
         pr: &QueuePr,
         head: &str,
     ) -> bool {
+        queue.forget_asked(config, pr.number);
         // 印を先に付ける。逆だと、あいだで失敗したときに、直っても自動マージを付け直せない。
         if !has_label(pr, CONFLICT_LABEL)
             && self.write_conflict_label(queue, config, pr, true) != Tracked::Applied
