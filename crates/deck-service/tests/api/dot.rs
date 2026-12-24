@@ -6371,7 +6371,7 @@ async fn a_pr_of_a_stopped_track_without_a_writer_waits_for_the_user() {
 }
 
 /// 差し戻したレビュー。
-fn declined_review(head: &str) -> DeckEvent {
+fn declined_review(head: &str, started: i64) -> DeckEvent {
     DeckEvent::PrReviewUpdated(PrReview {
         id: PrReviewId(format!("review-{head}")),
         project: ProjectId("p".into()),
@@ -6387,23 +6387,26 @@ fn declined_review(head: &str) -> DeckEvent {
         entry: None,
         message: None,
         text_print: None,
-        started_at: at(T0),
-        updated_at: at(T0),
+        started_at: at(started),
+        updated_at: at(started),
     })
 }
 
-/// 止めている間に待たせた差し戻しは、再開したら今の head の分だけ届く。その前に merge されたら、もう届かない。
+/// 止めている間に待たせた差し戻しは、再開したら最後のレビューの分だけ届く（作業の head の取得が遅れていても）。
+/// その前に merge されたら、次の PR が出たあとも、もう届かない。
 #[tokio::test]
 async fn held_reviews_are_told_only_while_they_still_matter() {
-    for merged in [false, true] {
+    for (merged, late) in [(false, false), (false, true), (true, false)] {
         let (h, session, mut work) = fix_loop_harness(Default::default(), None).await;
         stop_by_failures(&h, &session);
         h.owned_state(&session, SessionState::Failed, SessionRole::Work);
-        for head in ["1111111aaa", "2222222aaa"] {
-            work.pr.as_mut().unwrap().head_sha = Some(head.into());
+        for (n, head) in ["1111111aaa", "2222222aaa"].into_iter().enumerate() {
+            if n == 0 || !late {
+                work.pr.as_mut().unwrap().head_sha = Some(head.into());
+            }
             h.emit(vec![
                 DeckEvent::WorkUpdated(work.clone()),
-                declined_review(head),
+                declined_review(head, T0 + n as i64),
             ]);
             notice_rounds_with_idle_dots(&h);
         }
@@ -6416,9 +6419,19 @@ async fn held_reviews_are_told_only_while_they_still_matter() {
             resume_stopped_track(&h).await;
         }
         notice_rounds_with_idle_dots(&h);
-        let texts = worker_notices(&h);
+        if merged {
+            let next = work.pr.as_mut().unwrap();
+            (next.number, next.state) = (8, PrState::Draft);
+            h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+            notice_rounds_with_idle_dots(&h);
+        }
+        let texts: Vec<String> = h.sent().into_iter().map(|(_, text)| text).collect();
         let count = |what: &str| -> usize { texts.iter().map(|t| t.matches(what).count()).sum() };
         assert_eq!(count("1111111aaa の直す点"), 0, "{merged}: {texts:?}");
-        assert_eq!(count("2222222aaa の直す点"), usize::from(!merged));
+        assert_eq!(
+            count("2222222aaa の直す点"),
+            usize::from(!merged),
+            "{texts:?}"
+        );
     }
 }

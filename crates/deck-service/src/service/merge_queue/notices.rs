@@ -541,23 +541,18 @@ fn pr_over(state: &StoredState, pr: &GitHubItem) -> bool {
     found.next().is_some_and(over) && found.all(over)
 }
 
-/// 差し戻しの知らせで、PR の head がもうそのレビューのものでないか。
+/// 差し戻しの知らせで、その PR の別の head のレビューがあとから始まっているか。作業の head は取得が遅れることが
+/// あるので、レビューどうしで比べる。
 fn past_review(state: &StoredState, notice: &PrNotice) -> bool {
-    let NoticeTarget::Pr(pr) = &notice.target else {
+    let reviews = declined_reviews(state);
+    let Some((_, old)) = reviews.iter().find(|(key, _)| key == &notice.key) else {
         return false;
     };
-    let prefix = format!("review-declined:{}:", repo_key(pr));
-    let Some(head) = notice.key.strip_prefix(&prefix) else {
-        return false;
-    };
-    let mut heads = state.works.iter().filter_map(|w| {
-        let this = w.pr.as_ref()?;
-        let same = this.number == pr.number().0 && same_repo(&w.work.repo, pr.repo());
-        this.head_sha.as_deref().filter(|_| same)
-    });
-    heads
-        .next()
-        .is_some_and(|now| !head.starts_with(now) && heads.all(|now| !head.starts_with(now)))
+    state.pr_reviews.iter().any(|new| {
+        repo_key(&new.pr) == repo_key(&old.pr)
+            && new.head_sha != old.head_sha
+            && new.started_at > old.started_at
+    })
 }
 
 /// 知らせる先を書いている、Deck が持つ作業セッション（終わったものを除く）。保存の順。
@@ -975,6 +970,9 @@ impl Service {
                 && let NoticeTarget::Pr(pr) = &notice.target
                 && pr_over(&state, pr)
             {
+                if works_merged(&state, pr) {
+                    lock(&self.pr_notices).mark_seen(&notice.key);
+                }
                 continue;
             }
             // 失敗が続いて止めている Track の作業への知らせも、再開するまで同じ扱いにする。落ちた検査を読む前に
@@ -983,7 +981,7 @@ impl Service {
                 if let Some(FixMark::Passed { pr, .. }) = &notice.fix {
                     self.fix_passed_unsaid(pr, now);
                 }
-                // 待たせている間に push があれば、前の head の差し戻しはもう要らない。
+                // 待たせている間に新しい head のレビューが始まれば、前の head の差し戻しはもう要らない。
                 if past_review(&state, &notice) {
                     lock(&self.pr_notices).mark_seen(&notice.key);
                 }
