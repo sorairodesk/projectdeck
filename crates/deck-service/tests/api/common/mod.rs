@@ -1104,6 +1104,29 @@ pub fn harness_on_with_folders(process: Box<dyn AgentRuntime>, work_folders: boo
     harness
 }
 
+/// [`harness_on_with_folders`] を、`store` と `data_dir` に保存して動かす（サービスを起動し直す試験）。
+pub fn harness_kept_on(
+    store: impl DeckStore + 'static,
+    data_dir: PathBuf,
+    process: Box<dyn AgentRuntime>,
+) -> Harness {
+    build(
+        store,
+        Setup {
+            dots_dir: Some(data_dir.join("coordinators")),
+            data_dir: Some(data_dir),
+            work_folders: true,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels::default(),
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: Some(process),
+            repos: vec![work_ref(1).repo],
+        },
+    )
+}
+
 /// 企画と作業を取り込んだ状態。
 pub fn harness() -> Harness {
     let harness = harness_with(MemoryStore::default());

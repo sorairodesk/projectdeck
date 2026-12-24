@@ -312,7 +312,7 @@ impl Service {
         // 版の切り替えで止めた会話は、枠が空くまで起こさない。空いたら、続きの知らせと一緒に渡す（#1237）。
         let noted = lock(&self.dot_workers).paused(id).is_some();
         let later = draining || (noted && !runtime.can_run_now(id));
-        if !later && let Err(error) = self.revive_if_unknown(runtime, id, StartedBy::Bot) {
+        if !later && let Err(error) = self.revive_if_unknown(runtime, id, StartedBy::Bot, false) {
             // 起こし直しは停止ポートのフェンスを通る。止まったために断られたのなら、失敗ではない。
             return if self.bot_running() {
                 Err(error)
@@ -339,7 +339,7 @@ impl Service {
         self.pump_locked(runtime);
         let sent = match sent {
             Ok(outcome) => BotSent::Sent(outcome),
-            Err(AgentError::Fenced) => BotSent::Held,
+            Err(AgentError::Fenced(_)) => BotSent::Held,
             Err(AgentError::DeliveryUnknown) => BotSent::Unconfirmed,
             Err(error) => return Err(agent_error(error)),
         };
@@ -355,7 +355,7 @@ impl Service {
         id: &SessionId,
         text: &str,
     ) -> Result<SendOutcome, AgentError> {
-        runtime.mark_bot_work(id)?;
+        self.mark_for_bot(runtime, id)?;
         self.send_noting(runtime, id, text, &[])
     }
 

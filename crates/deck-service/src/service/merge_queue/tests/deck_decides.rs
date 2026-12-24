@@ -433,7 +433,7 @@ fn user_says(h: &Harness, text: &str) {
         idempotency_key: IdempotencyKey(format!("say-{text}")),
         attachments: vec![],
     };
-    h.service.send_message(&session(), request).unwrap();
+    h.service.send_message(&session(), request, false).unwrap();
 }
 
 /// 続きが届いたか分からないときは、頼めなかったと知らせない（dot が頼み直すと2回届く）。

@@ -189,7 +189,9 @@ async fn a_user_message_in_the_queue_is_not_held() {
     assert_eq!((list.messages.len(), list.hold), (2, None));
     // 前の実行の会話は、起こし直せるのが bot を再開してからなので、利用者の発言も待つ。
     // 本物のプールは、停止中の起動をこう断る。
-    h.runtime.0.lock().unwrap().fail_send = Some(deck_agent::AgentError::Fenced);
+    h.runtime.0.lock().unwrap().fail_send = Some(deck_agent::AgentError::Fenced(
+        deck_agent::FencedWhy::Paused,
+    ));
     h.emit(vec![in_state(&id, SessionState::Unknown)]);
     let list = queue(&h, &id).await;
     let held = Some(WaitHold::BotStopped);

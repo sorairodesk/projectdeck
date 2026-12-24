@@ -65,6 +65,23 @@ fn origin(headers: &HeaderMap) -> Origin {
     }
 }
 
+/// 作業を始める要求と会話への発言が、Deck の画面を開いている人のものか（#1455）。違っても受けるが、bot の停止中は
+/// 起こさない。
+pub(super) fn sessions_person(
+    service: &Service,
+    headers: &HeaderMap,
+    authenticated: Option<&Authenticated>,
+) -> bool {
+    check_person(
+        service,
+        headers,
+        authenticated,
+        deck_api::SESSIONS_SCREEN,
+        Ask::Write,
+    )
+    .is_ok()
+}
+
 /// 人の要求かを確かめる。引数は [`who`] と同じ。
 pub(super) fn check_person(
     service: &Service,

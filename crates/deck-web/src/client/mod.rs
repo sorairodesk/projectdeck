@@ -226,13 +226,24 @@ async fn screen_call_within<T: DeserializeOwned>(
     body: Option<String>,
     timeout_ms: u32,
 ) -> Result<T, ClientError> {
+    let method = if body.is_some() { "POST" } else { "GET" };
+    screen_send(method, path, screen, body, timeout_ms).await
+}
+
+/// [`screen_call`] の、メソッドも選べる形。
+async fn screen_send<T: DeserializeOwned>(
+    method: &str,
+    path: &str,
+    screen: &str,
+    body: Option<String>,
+    timeout_ms: u32,
+) -> Result<T, ClientError> {
     let headers = Headers::new().map_err(offline)?;
     headers.set(SCREEN_HEADER, screen).map_err(offline)?;
     let init = RequestInit::new();
-    init.set_method("GET");
+    init.set_method(method);
     init.set_signal(Some(&AbortSignal::timeout_with_u32(timeout_ms)));
     if let Some(body) = body {
-        init.set_method("POST");
         headers
             .set("content-type", "application/json")
             .map_err(offline)?;

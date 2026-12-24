@@ -752,6 +752,7 @@ impl Service {
             super::sessions::StartOptions {
                 asked: AskedBy::Bot(None),
                 bot_origin: origin.as_ref(),
+                person: false,
             },
         ) {
             Ok(response) => {

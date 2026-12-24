@@ -16,9 +16,9 @@ use approvals::track_events;
 use crate::{
     AgentError, AgentRuntime, ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerOutcome,
     ApprovalExpiry, ApprovalExpiryOutcome, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ExecutorRoute, ExecutorSession, ExitProof, ExpireApprovalError, ImageInput, LaunchFailure,
-    LaunchGeneration, LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec,
-    LimitSeen, Observation, OutsideNote, PauseStop, PauseView, PermissionDecision,
+    ExecutorRoute, ExecutorSession, ExitProof, ExpireApprovalError, Fence, FencedWhy, ImageInput,
+    LaunchFailure, LaunchGeneration, LaunchKind, LaunchPreparationError, LaunchPreparationRequest,
+    LaunchSpec, LimitSeen, Observation, OutsideNote, PauseStop, PauseView, PermissionDecision,
     ProcessCliLauncher, ProcessExit, Readiness, ReadinessStage, Registration, ResumeBinding,
     SessionOutput, StartFrom, StartedBy, StartedSession, StopError, StopPort, Supervision,
     Supervisor, WRITE_LIMIT, input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
@@ -618,11 +618,12 @@ where
         // 子のいない監督者を登録する。フェンスが閉じている・ポートが閉じているときは、何も動かさずに断る。
         // 子の起動は、登録の中のゲート（`GatedSupervisor`）のロックの下で、フェンスを確かめてから行う。
         // 登録後に停止の要求が来ても、子の起動前なら「起動しない」で確定し、起動後なら通常の回収になる。
+        let pass = spec.passes_pause();
         let (gate, generation) = match &self.stop_port {
             Some(port) => {
                 let digest = scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]);
                 let reservation = port
-                    .reserve_for(&id.0, &digest, spec.started_by, spec.bot_work)
+                    .reserve_for(&id.0, &digest, spec.started_by, spec.bot_work, pass)
                     .map_err(Refusal::from)?;
                 let generation = reservation.execution_generation();
                 if spec.remote.is_some() {
@@ -672,7 +673,7 @@ where
                 let refuse = if !matches!(**held, Slot::Waiting) {
                     // 停止の要求が、子を起こす前に先に取り消した。
                     Some(Refusal::Fenced)
-                } else if port.is_fenced() {
+                } else if port.fence().refuses(pass) {
                     Some(Refusal::Fenced)
                 } else {
                     None
@@ -703,7 +704,7 @@ where
                 // 起こした時点で動き出すので、フェンスの更新と直列にする。起こしたものは登録に残り、停止の証拠は
                 // 出せない（登録の監督の方式が `ProcessWide`）。
                 Some(port) if !holds => port
-                    .with_open_fence(launch)
+                    .with_open_fence(pass, launch)
                     .unwrap_or_else(|error| Err(AgentError::from(Refusal::from(error)).into())),
                 _ => launch(),
             };
@@ -757,7 +758,7 @@ where
                         // 開始の許可は、ハンドルを持ってフェンスを確かめた同じ排他区間で出す。確認と解放は
                         // フェンスの更新と直列なので、確認のあとに停止が割り込んで解放されることはない。
                         let released = if holds {
-                            port.with_open_fence(|| lock(&child).release())
+                            port.with_open_fence(pass, || lock(&child).release())
                         } else {
                             Ok(Ok(()))
                         };
@@ -1162,8 +1163,8 @@ where
             .is_some_and(|handle| handle.input.unknown())
     }
 
-    fn is_fenced(&self) -> bool {
-        self.stop_port.as_ref().is_some_and(StopPort::is_fenced)
+    fn fence(&self) -> Fence {
+        self.stop_port.as_ref().map_or(Fence::Open, StopPort::fence)
     }
 
     fn approval_fingerprint(&self, session: &SessionId, request_id: &str) -> Option<String> {
@@ -1219,7 +1220,7 @@ impl From<StopError> for Refusal {
 impl From<Refusal> for AgentError {
     fn from(refusal: Refusal) -> Self {
         match refusal {
-            Refusal::Fenced => AgentError::Fenced,
+            Refusal::Fenced => AgentError::Fenced(FencedWhy::Paused),
             Refusal::Closed => registration_failed("停止ポートが閉じている"),
             Refusal::NotRegistered(reason) => registration_failed(reason),
         }
@@ -1861,7 +1862,7 @@ mod gate_tests {
             let started = Instant::now();
             let stop = thread::spawn(move || {
                 begun.recv().unwrap();
-                port.set_fence(true);
+                port.set_fence(Fence::Paused);
                 ask(&port, crate::StopOp::Terminate)
             });
             assert!(c.runtime.start(c.spec.clone()).is_err());
@@ -1979,11 +1980,14 @@ mod gate_tests {
                 let (mut c, ran) = remote(cells);
                 if late {
                     let port = c.port.clone();
-                    c.runtime.before_gate = Some(Arc::new(move || port.set_fence(true)));
+                    c.runtime.before_gate = Some(Arc::new(move || port.set_fence(Fence::Paused)));
                 } else {
-                    c.port.set_fence(true);
+                    c.port.set_fence(Fence::Paused);
                 }
-                assert_eq!(c.runtime.start(c.spec.clone()), Err(AgentError::Fenced));
+                assert_eq!(
+                    c.runtime.start(c.spec.clone()),
+                    Err(AgentError::Fenced(FencedWhy::Paused))
+                );
                 thread::sleep(Duration::from_millis(100));
                 assert!(!ran.exists(), "cell={cells} late={late}: 停止中に起きた");
                 assert!(c.port.unproven().is_empty());
@@ -2080,7 +2084,7 @@ mod gate_tests {
                         ask(&port, crate::StopOp::Terminate);
                     }))
                 }
-                1 => c.runtime.before_gate = Some(Arc::new(move || port.set_fence(true))),
+                1 => c.runtime.before_gate = Some(Arc::new(move || port.set_fence(Fence::Paused))),
                 _ => c.runtime.launcher.ssh_program = "/no/such/ssh".into(),
             }
             let seen: Arc<Mutex<Vec<(u64, OutsideNote)>>> = Arc::default();

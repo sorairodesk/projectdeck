@@ -346,6 +346,45 @@ async fn parked_work_says_that_the_bot_is_stopped() {
     assert_eq!(h.asked(&id).len(), 1);
 }
 
+/// 版の切り替えで止めた会話は、bot の停止中も、画面の人の発言が待っていれば、知らせと1つにまとめて続ける。ほかの
+/// 発言だけなら、再開を待つ（#1455）。
+#[tokio::test]
+async fn paused_work_continues_during_a_stop_only_with_the_persons_message() {
+    for person in [false, true] {
+        let h = harness();
+        let id = h.working("w").await;
+        h.drain();
+        let stopped = PauseStop {
+            tools: vec!["Bash".into()],
+            ..stop(&id)
+        };
+        h.halt(stopped, &[]);
+        {
+            let mut runtime = h.runtime.0.lock().unwrap();
+            runtime.fake.owned.clear();
+            runtime.fake.parked = vec![id.clone()];
+        }
+        pause_bot(&h);
+        h.set_room(false);
+        h.put_off();
+        let sent = h
+            .service
+            .send_message(&id, say("こう直して", "m"), person)
+            .unwrap();
+        assert!(sent.queued);
+        h.set_room(true);
+        h.round();
+        h.round();
+        let told = h.sent_to(&id);
+        if person {
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].starts_with("こう直して\n\n（ここから Deck の知らせ）"));
+        } else {
+            assert!(told.is_empty(), "{told:?}");
+        }
+    }
+}
+
 /// 企画の、今動いている作業の数（`GET /v2/start-stats`）。
 async fn running(h: &Harness) -> u32 {
     let stats: StartStats = read(h.get(START_STATS_PATH).await).await;

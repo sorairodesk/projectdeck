@@ -295,11 +295,36 @@ struct Retired {
     supervision: Supervision,
 }
 
+/// 停止のフェンス（#773・#1455）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fence {
+    /// bot が動いている。どの起動も通す。
+    Open,
+    /// bot の停止中（止めている途中と、再開の途中を含む）。利用者が Deck の画面から始める起動だけを通す。
+    Paused,
+    /// 停止の状態をまだ復元していない。どの起動も通さない。
+    Unknown,
+}
+
+impl Fence {
+    /// 起動を断るか。フェンスを見る所は、どこもこの式で決める。`pass` は、利用者が Deck の画面から始める起動か
+    /// （[`crate::LaunchSpec::passes_pause`]）。
+    pub fn refuses(self, pass: bool) -> bool {
+        match self {
+            Self::Open => false,
+            Self::Paused => !pass,
+            Self::Unknown => true,
+        }
+    }
+}
+
 /// 監督者の登録を待っている予約。
 struct Pending {
     generation: u64,
     started_by: StartedBy,
     bot_work: bool,
+    /// 停止中も通す起動。登録するときに、もう一度フェンスを見る。
+    pass: bool,
     scope_digest: String,
 }
 
@@ -326,8 +351,8 @@ struct Registry {
     /// 実行IDごとに次の世代。登録を消しても使い回さない。
     next_generation: HashMap<String, u64>,
     closed: bool,
-    /// 停止のフェンス（Running 以外）。閉じている間は、予約も登録も受けない。
-    fenced: bool,
+    /// 停止のフェンス。閉じている間は、利用者が画面から始める起動のほかは、予約も登録も受けない。
+    fence: Fence,
     /// 予約済みで、監督者の登録がまだ済んでいない実行（実行ID → 世代）。予約が解決するまで、その実行の
     /// 書き込み能力は未確認として扱う。
     pending: HashMap<String, Pending>,
@@ -341,6 +366,17 @@ impl Registry {
             .into_iter()
             .chain(self.displaced.iter())
             .filter(move |e| e.registration.execution_id == execution_id)
+    }
+
+    /// 登録表が閉じておらず、フェンスが断らないか（`pass` は [`Fence::refuses`]）。
+    fn check_open(&self, pass: bool) -> Result<(), StopError> {
+        if self.closed {
+            Err(StopError::Closed)
+        } else if self.fence.refuses(pass) {
+            Err(StopError::Fenced)
+        } else {
+            Ok(())
+        }
     }
 
     /// `generation` の予約を外す。その世代の予約がなければ `None`。
@@ -418,7 +454,7 @@ impl StopPort {
                 displaced: Vec::new(),
                 next_generation: HashMap::new(),
                 closed: false,
-                fenced: false,
+                fence: Fence::Open,
                 pending: HashMap::new(),
             })),
         }
@@ -558,15 +594,8 @@ impl StopPort {
         sent
     }
 
-    fn check_open(&self) -> Result<(), StopError> {
-        let registry = self.lock();
-        if registry.closed {
-            return Err(StopError::Closed);
-        }
-        if registry.fenced {
-            return Err(StopError::Fenced);
-        }
-        Ok(())
+    fn check_open(&self, pass: bool) -> Result<(), StopError> {
+        self.lock().check_open(pass)
     }
 
     /// 登録を受けなくする（登録できない実行は起動を拒否する側の試験・停止用）。
@@ -574,18 +603,21 @@ impl StopPort {
         self.lock().closed = true;
     }
 
-    /// 停止のフェンスを合わせる（Running 以外で `true`）。閉じている間は、新しい予約・登録を受けない。
-    /// Service が制御状態を保存・復元するたびに呼ぶ。
-    pub fn set_fence(&self, fenced: bool) {
-        self.lock().fenced = fenced;
+    /// 停止のフェンスを合わせる。Service が制御状態を保存・復元するたびに呼ぶ。
+    pub fn set_fence(&self, fence: Fence) {
+        self.lock().fence = fence;
     }
 
-    /// フェンスが開いている間だけ `action` を行う。確認と `action` は登録表のロックの下で行うので、
+    /// フェンスが断らない間だけ `action` を行う（`pass` は [`Fence::refuses`]）。確認と `action` は登録表のロックの下で行うので、
     /// フェンスの更新（`set_fence`）とは直列になる。確認のあと `action` の前にフェンスが閉じることはない。
     /// 開始の許可（子の解放）はこれで出す。`action` の中でこのポートを呼ばないこと（ロックを持っている）。
-    pub fn with_open_fence<R>(&self, action: impl FnOnce() -> R) -> Result<R, StopError> {
+    pub fn with_open_fence<R>(
+        &self,
+        pass: bool,
+        action: impl FnOnce() -> R,
+    ) -> Result<R, StopError> {
         let registry = self.lock();
-        if registry.fenced {
+        if registry.fence.refuses(pass) {
             return Err(StopError::Fenced);
         }
         let out = action();
@@ -593,9 +625,9 @@ impl StopPort {
         Ok(out)
     }
 
-    /// フェンスが閉じているか。
-    pub fn is_fenced(&self) -> bool {
-        self.lock().fenced
+    /// 今のフェンス。
+    pub fn fence(&self) -> Fence {
+        self.lock().fence
     }
 
     /// 予約中で、監督者がまだ登録されていない実行のID。
@@ -614,31 +646,27 @@ impl StopPort {
         scope_digest: &str,
         started_by: StartedBy,
     ) -> Result<Reservation, StopError> {
-        self.reserve_for(execution_id, scope_digest, started_by, false)
+        self.reserve_for(execution_id, scope_digest, started_by, false, false)
     }
 
-    /// [`Self::reserve`] に、bot の仕事を受けた実行として起こすかを添える。
+    /// [`Self::reserve`] に、bot の仕事を受けた実行として起こすかと、停止中も通すか（[`Fence::refuses`]）を添える。
     pub fn reserve_for(
         &self,
         execution_id: &str,
         scope_digest: &str,
         started_by: StartedBy,
         bot_work: bool,
+        pass: bool,
     ) -> Result<Reservation, StopError> {
         if execution_id.is_empty() || scope_digest.is_empty() {
             return Err(StopError::NotRegistered(
                 "実行IDまたは区画 digest が空".into(),
             ));
         }
-        self.check_open()?;
+        self.check_open(pass)?;
         self.record_first_run()?;
         let mut registry = self.lock();
-        if registry.closed {
-            return Err(StopError::Closed);
-        }
-        if registry.fenced {
-            return Err(StopError::Fenced);
-        }
+        registry.check_open(pass)?;
         let next = registry
             .next_generation
             .entry(execution_id.to_string())
@@ -651,6 +679,7 @@ impl StopPort {
                 generation,
                 started_by,
                 bot_work,
+                pass,
                 scope_digest: scope_digest.to_string(),
             },
         );
@@ -669,15 +698,10 @@ impl StopPort {
                 "実行IDまたは区画 digest が空".into(),
             ));
         }
-        self.check_open()?;
+        self.check_open(false)?;
         self.record_first_run()?;
         let mut registry = self.lock();
-        if registry.closed {
-            return Err(StopError::Closed);
-        }
-        if registry.fenced {
-            return Err(StopError::Fenced);
-        }
+        registry.check_open(false)?;
         let next = registry
             .next_generation
             .entry(registration.execution_id.clone())
@@ -715,13 +739,9 @@ impl StopPort {
         };
         // 予約から登録の間にフェンスが閉じた：登録しない。登録は子を起こす前に行うので、まだ子はいない
         // （呼び出し側は何も起動せずに断る）。
-        if registry.closed || registry.fenced {
+        if let Err(error) = registry.check_open(pending.pass) {
             registry.note_never_launched(execution_id, pending);
-            return Err(if registry.closed {
-                StopError::Closed
-            } else {
-                StopError::Fenced
-            });
+            return Err(error);
         }
         registry.supersede(execution_id);
         let registered = Registered {
@@ -1728,7 +1748,7 @@ mod tests {
             let reservation = port.reserve("s1", &digest, StartedBy::Bot).unwrap();
             let generation = reservation.execution_generation();
             if refuse {
-                port.set_fence(true);
+                port.set_fence(Fence::Paused);
                 assert_eq!(
                     reservation.activate(registration("s1", FakeSupervisor::alive())),
                     Err(StopError::Fenced)

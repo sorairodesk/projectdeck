@@ -7,8 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use deck_agent::{
-    AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliLauncher, Executor, HeldChild,
-    LaunchSpec, ProcessCliLauncher, StopPort,
+    AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliLauncher, Executor, Fence, FencedWhy,
+    HeldChild, LaunchSpec, ProcessCliLauncher, StopPort,
 };
 use deck_api::*;
 
@@ -38,7 +38,7 @@ impl CliLauncher for FenceOnceHeld {
 
     fn launch_held(&self, spec: &LaunchSpec) -> Held {
         let child = self.0.launch_held(spec)?;
-        self.1.set_fence(true);
+        self.1.set_fence(Fence::Paused);
         Ok(child)
     }
 
@@ -71,7 +71,10 @@ fn a_held_child_refused_by_the_fence_is_reaped_and_reported_as_fenced() {
         .with_close_grace(Duration::from_secs(5));
     let mut spec = LaunchSpec::work(&dir);
     spec.session_id = Some(SessionId("held-1".into()));
-    assert_eq!(runtime.start(spec), Err(AgentError::Fenced));
+    assert_eq!(
+        runtime.start(spec),
+        Err(AgentError::Fenced(FencedWhy::Paused))
+    );
     assert!(port.registered().is_empty());
     assert!(port.pending().is_empty());
     assert!(!marker.exists(), "実行役が動いた");

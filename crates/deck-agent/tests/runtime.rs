@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, ClaudeRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ImageInput, LaunchSpec, LimitSignal, PauseKind, PermissionDecision, PoolLimits, ProcessExit,
-    ProcessPool, RateLimitKind, StartFrom,
+    Fence, FencedWhy, ImageInput, LaunchSpec, LimitSignal, PauseKind, PermissionDecision,
+    PoolLimits, ProcessExit, ProcessPool, RateLimitKind, StartFrom,
 };
 use deck_api::{DeckEvent, HostId, MessageRole, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
@@ -1265,7 +1265,7 @@ fn the_launchers_executor_reads_the_sessions_output() {
 
 mod stop_registration_first {
     use super::*;
-    use deck_agent::StopPort;
+    use deck_agent::{StartedBy, StopPort};
 
     fn spec() -> LaunchSpec {
         let mut spec = LaunchSpec::work(std::env::temp_dir());
@@ -1298,7 +1298,7 @@ mod stop_registration_first {
         // 再開すればやり直せる「停止中」だけを、ほかの失敗と分けて返す。
         for (close, fenced) in [
             (
-                (|port: &StopPort| port.set_fence(true)) as fn(&StopPort),
+                (|port: &StopPort| port.set_fence(Fence::Paused)) as fn(&StopPort),
                 true,
             ),
             (|port: &StopPort| port.close(), false),
@@ -1308,7 +1308,11 @@ mod stop_registration_first {
             close(&port);
             let mut runtime = runtime(&launcher).with_stop_port(port.clone());
             let error = runtime.start(spec()).unwrap_err();
-            assert_eq!(error == AgentError::Fenced, fenced, "{error:?}");
+            assert_eq!(
+                error == AgentError::Fenced(FencedWhy::Paused),
+                fenced,
+                "{error:?}"
+            );
             assert_eq!(
                 format!("{error:?}").contains("bot_pause_stop_registration_failed"),
                 !fenced,
@@ -1367,7 +1371,7 @@ mod stop_registration_first {
                         let port = port.clone();
                         let done = Arc::clone(&done);
                         move || {
-                            port.set_fence(true);
+                            port.set_fence(Fence::Paused);
                             *done.lock().unwrap() = true;
                         }
                     });
@@ -1386,7 +1390,7 @@ mod stop_registration_first {
         // 解放は閉じる更新より前に完了し、更新はそのあとに反映される。
         assert!(*launcher.process(0).released.lock().unwrap());
         assert!(*done.lock().unwrap());
-        assert!(port.is_fenced());
+        assert_eq!(port.fence(), Fence::Paused);
         // 解放後に閉じたので、実行は登録に残り、停止が止めて回収する。
         assert_eq!(port.registered().len(), 1);
     }
@@ -1406,7 +1410,7 @@ mod stop_registration_first {
                     let (port, closed) = (port.clone(), Arc::new(Mutex::new(false)));
                     let done = Arc::clone(&closed);
                     *update.lock().unwrap() = Some(std::thread::spawn(move || {
-                        port.set_fence(true);
+                        port.set_fence(Fence::Paused);
                         *done.lock().unwrap() = true;
                     }));
                     std::thread::sleep(Duration::from_millis(100));
@@ -1419,12 +1423,15 @@ mod stop_registration_first {
         runtime.start(spec()).unwrap();
         update.lock().unwrap().take().unwrap().join().unwrap();
         assert!(!*early.lock().unwrap(), "起こしている間にフェンスが閉じた");
-        assert!(port.is_fenced());
+        assert_eq!(port.fence(), Fence::Paused);
         assert_eq!(port.unproven().len(), 1);
         // 閉じたあとは、何も起こさずに断る。
         let mut next = spec();
         next.session_id = Some(SessionId("next".into()));
-        assert_eq!(runtime.start(next), Err(AgentError::Fenced));
+        assert_eq!(
+            runtime.start(next),
+            Err(AgentError::Fenced(FencedWhy::Paused))
+        );
         assert_eq!(launcher.processes.lock().unwrap().len(), 1);
         assert!(port.pending().is_empty());
         // 停止ポートのない利用も、これまでどおり起動できる。
@@ -1531,7 +1538,7 @@ mod stop_registration_first {
         let port = StopPort::new(1);
         // 登録の直後にフェンスを閉じる：版の問い合わせより前＝起動の前に確かめて断る。
         // （起動の前にはフックがないので、起動の前のフェンスは set_fence を先に呼んだ場合と同じ道を通る。）
-        port.set_fence(true);
+        port.set_fence(Fence::Paused);
         let launcher = Launcher::default();
         let mut runtime = runtime(&launcher).with_stop_port(port.clone());
         assert!(runtime.start(spec()).is_err());
@@ -1547,7 +1554,7 @@ mod stop_registration_first {
             // 停止状態で起こした直後（ハンドルを持ったあと）にフェンスが閉じる。
             during_launch: Some({
                 let port = port.clone();
-                Arc::new(move || port.set_fence(true))
+                Arc::new(move || port.set_fence(Fence::Paused))
             }),
             ..Default::default()
         };
@@ -1743,7 +1750,7 @@ mod stop_registration_first {
         let idle = pool.start(chat("手動")).unwrap().id;
         let second = pool.start(chat("二つ目")).unwrap().id;
         let third = pool.start(chat("三つ目")).unwrap().id;
-        port.set_fence(true);
+        port.set_fence(Fence::Paused);
         finish_turn(&mut pool, &idle, &launcher.process(0));
         clock.fetch_add(5, Ordering::SeqCst);
         let events = pool.drain_events();
@@ -1751,7 +1758,10 @@ mod stop_registration_first {
             !events.iter().any(state_is(SessionState::Failed)),
             "{events:?}"
         );
-        assert_eq!(pool.start(chat("四つ目")), Err(AgentError::Fenced));
+        assert_eq!(
+            pool.start(chat("四つ目")),
+            Err(AgentError::Fenced(FencedWhy::Paused))
+        );
         assert_eq!(launcher.processes.lock().unwrap().len(), 1);
         assert!(!*launcher.process(0).killed.lock().unwrap());
         assert!(launcher.process(0).exit.lock().unwrap().is_none());
@@ -1763,7 +1773,7 @@ mod stop_registration_first {
         assert_eq!(live, expected);
 
         // 再開したあとの回で、先に待っていたものから起きる。
-        port.set_fence(false);
+        port.set_fence(Fence::Open);
         pool.drain_events();
         assert_eq!(pool.parked_sessions(), [idle]);
         assert_eq!(launcher.processes.lock().unwrap().len(), 2);
@@ -1780,7 +1790,7 @@ mod stop_registration_first {
         pool.start(chat("二つ目")).unwrap();
         finish_turn(&mut pool, &first, &launcher.process(0));
         assert!(!pool.can_run_now(&first));
-        port.set_fence(true);
+        port.set_fence(Fence::Paused);
         assert!(pool.can_run_now(&first));
     }
 
@@ -1796,15 +1806,280 @@ mod stop_registration_first {
         pool.drain_events();
         assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
         let other = pool.start(chat("別の会話")).unwrap().id;
-        port.set_fence(true);
+        port.set_fence(Fence::Paused);
         finish_turn(&mut pool, &other, &launcher.process(1));
         clock.fetch_add(5, Ordering::SeqCst);
-        assert_eq!(pool.send(&id, "続き"), Err(AgentError::Fenced));
+        assert_eq!(
+            pool.send(&id, "続き"),
+            Err(AgentError::Fenced(FencedWhy::Paused))
+        );
         assert_eq!(pool.parked_sessions(), std::slice::from_ref(&id));
         assert_eq!(pool.live_sessions(), std::slice::from_ref(&other));
-        port.set_fence(false);
+        port.set_fence(Fence::Open);
         pool.send(&id, "続き").unwrap();
         assert_eq!(written(&launcher.process(2)), ["続き"]);
+    }
+
+    /// bot の会話を決める、偽の許可。
+    #[derive(Default)]
+    struct Bots {
+        bots: Mutex<Vec<SessionId>>,
+        /// あれば、次に聞かれた直後（起こす直前）に、このポートのフェンスを閉じる。
+        then_pause: Mutex<Option<StopPort>>,
+    }
+
+    impl deck_agent::StartPermit for Bots {
+        fn allowed(&self, _: &[deck_api::RepoRef]) -> bool {
+            false
+        }
+        fn acquire<'a>(&'a self, _: &[deck_api::RepoRef]) -> Option<deck_agent::Permit<'a>> {
+            None
+        }
+        fn acquire_open(&self) -> Option<deck_agent::Permit<'_>> {
+            None
+        }
+        fn user_may_run(&self, id: &SessionId) -> bool {
+            if let Some(port) = self.then_pause.lock().unwrap().take() {
+                port.set_fence(Fence::Paused);
+            }
+            !self.bots.lock().unwrap().contains(id)
+        }
+    }
+
+    /// 利用者が始める会話。`person` は、Deck の画面を開いている人の要求か。
+    fn users(prompt: &str, person: bool) -> LaunchSpec {
+        LaunchSpec {
+            started_by: StartedBy::Manual,
+            by_person: person,
+            ..chat(prompt)
+        }
+    }
+
+    fn paused_pool(
+        launcher: &Launcher,
+        max: Option<u32>,
+        idle: Option<u32>,
+    ) -> (Pool, Arc<AtomicI64>, StopPort, Arc<Bots>) {
+        let port = StopPort::new(1);
+        let (mut pool, clock) = fenced_pool(launcher, &port, max, idle);
+        let permit = Arc::new(Bots::default());
+        pool.set_start_permit(permit.clone());
+        (pool, clock, port, permit)
+    }
+
+    fn refused(why: FencedWhy) -> AgentError {
+        AgentError::Fenced(why)
+    }
+
+    fn processes(launcher: &Launcher) -> usize {
+        launcher.processes.lock().unwrap().len()
+    }
+
+    /// 停止中は、画面の人が始める利用者の作業だけを起こす。状態を復元する前は、それも起こさない（#1455）。
+    #[test]
+    fn only_a_person_at_the_screen_starts_work_while_paused() {
+        let launcher = Launcher::default();
+        let (mut pool, _, port, _) = paused_pool(&launcher, None, None);
+        port.set_fence(Fence::Unknown);
+        assert_eq!(
+            pool.start(users("a", true)),
+            Err(refused(FencedWhy::Restoring))
+        );
+        port.set_fence(Fence::Paused);
+        let dot = LaunchSpec {
+            role: deck_api::SessionRole::Coordinator,
+            ..users("a", true)
+        };
+        let worked = LaunchSpec {
+            bot_work: true,
+            ..users("a", true)
+        };
+        let bot = LaunchSpec {
+            by_person: true,
+            ..chat("a")
+        };
+        for (spec, why) in [
+            (users("a", false), FencedWhy::NotScreen),
+            (chat("a"), FencedWhy::Paused),
+            (dot, FencedWhy::BotSession),
+            (worked, FencedWhy::BotSession),
+            (bot, FencedWhy::BotSession),
+        ] {
+            assert_eq!(pool.start(spec), Err(refused(why)));
+        }
+        assert_eq!(processes(&launcher), 0);
+        pool.start(users("b", true)).unwrap();
+        assert_eq!(written(&launcher.process(0)), ["b"]);
+        assert_eq!(port.registered().len(), 1);
+    }
+
+    /// 起こしたあとの会話は、画面の人の発言だけで、また起きる。印は残らない（#1455）。
+    #[test]
+    fn a_persons_mark_is_spent_by_one_start() {
+        let launcher = Launcher::default();
+        let (mut pool, clock, port, permit) = paused_pool(&launcher, None, Some(60));
+        port.set_fence(Fence::Paused);
+        let id = pool.start(users("a", true)).unwrap().id;
+        finish_turn(&mut pool, &id, &launcher.process(0));
+        // 停止中は、利用者の会話を無操作で止めない。
+        clock.fetch_add(60, Ordering::SeqCst);
+        pool.drain_events();
+        assert!(pool.stop_if_idle(&id, 60).unwrap());
+        assert_eq!(pool.send(&id, "b"), Err(refused(FencedWhy::NotScreen)));
+        assert_eq!(
+            pool.send_now(&id, "b", &[]),
+            Err(refused(FencedWhy::NotScreen))
+        );
+        permit.bots.lock().unwrap().push(id.clone());
+        for now in [false, true] {
+            assert_eq!(
+                pool.send_by_person(&id, "b", now),
+                Err(refused(FencedWhy::BotSession))
+            );
+        }
+        permit.bots.lock().unwrap().clear();
+        assert_eq!(processes(&launcher), 1);
+        pool.send_by_person(&id, "c", false).unwrap();
+        assert_eq!(written(&launcher.process(1)), ["c"]);
+        // 動いている会話には、だれの発言も渡る。
+        finish_turn(&mut pool, &id, &launcher.process(1));
+        pool.send_by_person(&id, "d", false).unwrap();
+        finish_turn(&mut pool, &id, &launcher.process(1));
+        assert!(pool.stop_if_idle(&id, 0).unwrap());
+        assert_eq!(pool.send(&id, "e"), Err(refused(FencedWhy::NotScreen)));
+        assert_eq!(processes(&launcher), 2);
+    }
+
+    /// 動いている間に受けた画面の人の発言でも、起こす直前に停止が入ったら、bot の会話は起こさない。利用者の会話は
+    /// 起こす。すぐに起こす道と、順番待ちから起こす道の両方で見る（#1455）。
+    #[test]
+    fn a_stop_right_before_a_start_lets_only_the_users_session_through() {
+        for (bots, queued) in [(true, false), (true, true), (false, false), (false, true)] {
+            let launcher = Launcher::default();
+            let (mut pool, clock, port, permit) = paused_pool(&launcher, Some(1), Some(60));
+            let id = pool.start(users("一", false)).unwrap().id;
+            finish_turn(&mut pool, &id, &launcher.process(0));
+            clock.fetch_add(60, Ordering::SeqCst);
+            pool.drain_events();
+            if bots {
+                permit.bots.lock().unwrap().push(id.clone());
+            }
+            let pause = || *permit.then_pause.lock().unwrap() = Some(port.clone());
+            let sent = if queued {
+                let busy = pool.start(users("二", false)).unwrap().id;
+                assert!(pool.send_by_person(&id, "続き", false).unwrap().queued);
+                finish_turn(&mut pool, &busy, &launcher.process(1));
+                clock.fetch_add(5, Ordering::SeqCst);
+                pause();
+                pool.drain_events();
+                None
+            } else {
+                pause();
+                Some(pool.send_by_person(&id, "続き", false))
+            };
+            assert_eq!(port.fence(), Fence::Paused, "起こす直前に聞いていない");
+            let before = 1 + usize::from(queued);
+            if bots {
+                assert_eq!(processes(&launcher), before, "bot の会話を起こした");
+                assert!(port.pending().is_empty());
+                assert!(matches!(sent, None | Some(Err(AgentError::Fenced(_)))));
+                assert_eq!(pool.unstarted_sessions().contains(&id), queued);
+            } else {
+                assert_eq!(processes(&launcher), before + 1);
+                assert_eq!(written(&launcher.process(before)), ["続き"]);
+            }
+        }
+    }
+
+    /// 開始の許可まで止めておけない起動先（別の端末など）でも、停止中は画面の人の要求だけを通す（#1455）。
+    #[test]
+    fn a_launcher_that_cannot_hold_lets_only_the_person_through() {
+        let launcher = Launcher {
+            cannot_hold: true,
+            ..Default::default()
+        };
+        let (mut pool, clock, port, _) = paused_pool(&launcher, None, Some(60));
+        let id = pool.start(users("一", false)).unwrap().id;
+        finish_turn(&mut pool, &id, &launcher.process(0));
+        clock.fetch_add(60, Ordering::SeqCst);
+        pool.drain_events();
+        port.set_fence(Fence::Paused);
+        assert_eq!(pool.send(&id, "二"), Err(refused(FencedWhy::NotScreen)));
+        pool.send_by_person(&id, "二", false).unwrap();
+        assert_eq!(processes(&launcher), 2);
+    }
+
+    /// bot の件が先に並んでいても、後ろの画面の人の件は、枠が空いたら始まる。先に並んだ件は、順番を保って残る。
+    #[test]
+    fn a_persons_queued_work_passes_the_bots_while_paused() {
+        let launcher = Launcher::default();
+        let (mut pool, clock, port, permit) = paused_pool(&launcher, Some(1), None);
+        let idle = pool.start(users("一", false)).unwrap().id;
+        let bot = pool.start(chat("bot")).unwrap().id;
+        let token = pool.start(users("画面の外", false)).unwrap().id;
+        let turned = pool.start(users("bot になる", true)).unwrap().id;
+        let mine = pool.start(users("画面", true)).unwrap().id;
+        permit.bots.lock().unwrap().push(turned.clone());
+        port.set_fence(Fence::Paused);
+        assert_eq!(processes(&launcher), 1);
+        finish_turn(&mut pool, &idle, &launcher.process(0));
+        clock.fetch_add(5, Ordering::SeqCst);
+        pool.drain_events();
+        assert_eq!(processes(&launcher), 2);
+        assert_eq!(written(&launcher.process(1)), ["画面"]);
+        let mut waiting = pool.unstarted_sessions();
+        waiting.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expected = vec![bot, token.clone(), turned];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(waiting, expected);
+
+        // 印なしで並んでいる会話も、画面の人が話しかければ起きる。
+        pool.note_person_waits(&token, true);
+        finish_turn(&mut pool, &mine, &launcher.process(1));
+        clock.fetch_add(5, Ordering::SeqCst);
+        pool.drain_events();
+        assert_eq!(processes(&launcher), 3);
+        assert_eq!(written(&launcher.process(2)), ["画面の外"]);
+    }
+
+    /// 待っている間の印は、中断と、待っていた発言の取り消しで消える（#1455）。
+    #[test]
+    fn a_waiting_mark_goes_with_what_the_person_waits_for() {
+        let launcher = Launcher::default();
+        let (mut pool, clock, port, _) = paused_pool(&launcher, Some(1), Some(60));
+        let slept = pool.start(users("眠る", false)).unwrap().id;
+        finish_turn(&mut pool, &slept, &launcher.process(0));
+        clock.fetch_add(60, Ordering::SeqCst);
+        pool.drain_events();
+        assert_eq!(pool.parked_sessions(), std::slice::from_ref(&slept));
+        let busy = pool.start(users("一", false)).unwrap().id;
+        port.set_fence(Fence::Paused);
+        // 発言は呼ぶ側が持つ形（起こす順番だけを待つ）。
+        let resume = |person| LaunchSpec {
+            start: StartFrom::Resume(slept.clone()),
+            prompt: None,
+            ..users("", person)
+        };
+        pool.start(resume(true)).unwrap();
+        pool.note_person_waits(&slept, false);
+        // 発言をプールが持っていれば、消さない。
+        let mine = pool.start(users("二", true)).unwrap().id;
+        pool.note_person_waits(&mine, false);
+        let cut = pool.start(users("三", true)).unwrap().id;
+        pool.interrupt(&cut).unwrap();
+        finish_turn(&mut pool, &busy, &launcher.process(1));
+        clock.fetch_add(5, Ordering::SeqCst);
+        pool.drain_events();
+        assert_eq!(processes(&launcher), 3);
+        assert_eq!(written(&launcher.process(2)), ["二"]);
+        finish_turn(&mut pool, &mine, &launcher.process(2));
+        clock.fetch_add(5, Ordering::SeqCst);
+        pool.drain_events();
+        assert_eq!(processes(&launcher), 3, "印の消えた会話を起こした");
+        assert!(pool.send_by_person(&slept, "続き", false).unwrap().queued);
+        pool.drain_events();
+        assert_eq!(processes(&launcher), 4);
+        assert_eq!(written(&launcher.process(3)), ["続き"]);
     }
 }
 

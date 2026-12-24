@@ -911,11 +911,7 @@ impl Service {
         session: &SessionId,
         dot: &CoordinatorId,
     ) -> Result<(), ApiError> {
-        let origin = super::restart_permission::SessionOrigin {
-            session: session.0.clone(),
-            bot: Some(dot.0.clone()),
-            provider: serde_json::to_value(deck_api::Provider::ClaudeCode).unwrap_or_default(),
-        };
+        let origin = super::restart_permission::SessionOrigin::new(session, Some(dot.0.clone()))?;
         let body = serde_json::to_string(&origin)
             .map_err(|error| super::internal(format!("起動元を書き出せない: {error}")))?;
         self.bot_write_session_origin(&session.0, body)

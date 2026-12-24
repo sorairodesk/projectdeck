@@ -1,5 +1,6 @@
 //! `Sessions` の区画の HTTP の振り分け。
 
+use super::person::sessions_person;
 use super::*;
 use crate::service::{BlockAttachment, BlockReply};
 use sha2::{Digest, Sha256};
@@ -36,8 +37,10 @@ pub(super) fn dispatch(
         uri,
         headers,
         payload,
+        authenticated,
         ..
     } = *req;
+    let person = || sessions_person(service, headers, authenticated);
     // ひな形の `{…}` の数だけ値がある。
     let param = |index: usize| params[index].clone();
     let session = || SessionId(param(0));
@@ -64,7 +67,7 @@ pub(super) fn dispatch(
         }
         SessionRoute::ListAgents => json(service.agents()?),
         SessionRoute::StartSession => json(view::session_response(
-            service.start_session(body(headers, payload)?)?,
+            service.start_session(body(headers, payload)?, person())?,
         )),
         SessionRoute::GetSession => json(view::session_response(service.session(&session())?)),
         SessionRoute::ListMessages => {
@@ -75,7 +78,7 @@ pub(super) fn dispatch(
             with_etag(headers, &ChatPage::from_messages(&page))
         }
         SessionRoute::SendMessage => {
-            json(service.send_message(&session(), body(headers, payload)?)?)
+            json(service.send_message(&session(), body(headers, payload)?, person())?)
         }
         SessionRoute::GetBlock => {
             // 添付は本体をそのまま返す（JSON にしない）。添付でなければ省いた本文を返す。
@@ -89,9 +92,11 @@ pub(super) fn dispatch(
         SessionRoute::InterruptSession => json(view::session_response(
             service.interrupt_session(&session())?,
         )),
-        SessionRoute::ForkSession => json(view::session_response(
-            service.fork_session(&session(), body(headers, payload)?)?,
-        )),
+        SessionRoute::ForkSession => json(view::session_response(service.fork_session(
+            &session(),
+            body(headers, payload)?,
+            person(),
+        )?)),
         SessionRoute::CloseSession => {
             json(view::session_response(service.close_session(&session())?))
         }

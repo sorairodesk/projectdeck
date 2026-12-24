@@ -803,7 +803,7 @@ async fn other_failures_are_not_continued() {
 #[tokio::test]
 async fn an_unconfirmed_continuation_is_not_sent_again() {
     let (h, _app, id) = stopped().await;
-    h.runtime.0.lock().unwrap().fail_send = Some(AgentError::Fenced);
+    h.runtime.0.lock().unwrap().fail_send = Some(AgentError::Fenced(deck_agent::FencedWhy::Paused));
     h.advance(BACK);
     assert_eq!(states(&h).await, [LimitStopState::Waiting]);
     h.runtime.0.lock().unwrap().fail_send = Some(AgentError::DeliveryUnknown);

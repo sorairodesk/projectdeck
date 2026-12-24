@@ -857,7 +857,12 @@ impl Service {
             }
             // 送る前に bot が止まったなら、次の回に見直す。起こした直後に終わったなら、取り出すターンの終わりが失敗として
             // 記録を外し、bot へのふつうの失敗の知らせになる。
-            Err(AgentError::Fenced | AgentError::Exited { .. } | AgentError::NotOwned(_)) => {
+            Err(
+                AgentError::Fenced(_)
+                | AgentError::BotWorkUnrecorded(_)
+                | AgentError::Exited { .. }
+                | AgentError::NotOwned(_),
+            ) => {
                 // 送りかけた発言の出来事を、だれかが進めたと取り違えないよう、印を戻す前に取り出す。
                 self.pump_locked(runtime);
                 self.unmark_limit_asked(id);
@@ -886,7 +891,7 @@ impl Service {
             true => StartedBy::Bot,
             false => StartedBy::Manual,
         };
-        if let Err(error) = self.revive_if_unknown(runtime, id, by) {
+        if let Err(error) = self.revive_if_unknown(runtime, id, by, false) {
             let later = !self.bot_running() || error.hint == Some(ApiErrorHint::RetryLater);
             if !later {
                 self.tell_limit_left(runtime, stop, &error.message, None);

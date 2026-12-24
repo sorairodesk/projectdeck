@@ -69,6 +69,7 @@ mod settings;
 mod start_cap;
 mod start_queue;
 mod start_stats;
+mod start_while_paused;
 mod state;
 mod steps;
 mod terminals;

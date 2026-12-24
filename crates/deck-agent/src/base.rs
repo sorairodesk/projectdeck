@@ -77,6 +77,9 @@ pub struct LaunchSpec {
     pub started_by: crate::StartedBy,
     /// bot が仕事を送った実行として起こす（#773）。起動元とは別で、手動で始めたセッションにも付く。
     pub bot_work: bool,
+    /// Deck の画面を開いている人の要求で、この1回だけ起こす（#1455）。bot の停止中も起こせるのは、これが付いた
+    /// 起動だけ（[`LaunchSpec::passes_pause`]）。会話には残さない。
+    pub by_person: bool,
     /// bot が始めた実行の対象のリポジトリ。枠の順番待ちから起こすときに、保護中でないかを確かめるのに使う
     /// （[`crate::StartPermit`]）。リポジトリに属さないものは `None`。
     pub bot_repos: Vec<deck_api::RepoRef>,
@@ -251,6 +254,38 @@ pub enum PermissionDecision {
     },
 }
 
+/// bot の停止のフェンスが断った理由（#1455）。画面と CLI に出す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FencedWhy {
+    /// bot か Deck の起動。
+    Paused,
+    /// 利用者の起動だが、Deck の画面からの要求ではない。
+    NotScreen,
+    /// bot が始めたか、bot が仕事を頼んだ会話。
+    BotSession,
+    /// 停止の状態を、まだ復元していない。
+    Restoring,
+}
+
+impl fmt::Display for FencedWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Paused => {
+                "bot の一時停止中なので、bot の作業は始められない。画面の上の「bot の一時停止」か deck-cli bot で再開してから、もう一度始める"
+            }
+            Self::NotScreen => {
+                "bot の一時停止中に作業を始めたり、止まっている会話を起こしたりするには、Deck の画面の「作業を始める」か、会話の発言欄を使う（API のトークンを設定した Deck に限る）。ほかの方法では、bot を再開してから、もう一度始める"
+            }
+            Self::BotSession => {
+                "bot が始めたか、bot が仕事を頼んだ会話なので、bot の一時停止中は起こせない。bot の再開を待つか、新しい作業を始める"
+            }
+            Self::Restoring => {
+                "Deck が起動したばかりで、bot の停止の状態をまだ読み込んでいない。少し待ってから、もう一度始める"
+            }
+        })
+    }
+}
+
 /// deck-agent の失敗。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentError {
@@ -291,7 +326,9 @@ pub enum AgentError {
     },
     /// bot の一時停止のフェンスが閉じている（#773）。実行役は動かしていない（起こした子は回収を確かめた）。
     /// 再開したあとなら、同じ起動をやり直せる。
-    Fenced,
+    Fenced(FencedWhy),
+    /// bot の仕事を頼んだことを保存できないので、渡さなかった（#1455）。理由だけを持つ。
+    BotWorkUnrecorded(String),
     /// 標準入力への書き込みが時間の上限（[`crate::WRITE_LIMIT`]）を過ぎた。遅れて届くことがあるので、同じ発言を
     /// 自動では送り直さない（#773）。
     DeliveryUnknown,
@@ -324,8 +361,9 @@ impl fmt::Display for AgentError {
             AgentError::LaunchedThenFailed { reason, .. } => {
                 write!(f, "claude を起こしたあとの準備に失敗した: {reason}")
             }
-            AgentError::Fenced => {
-                f.write_str("bot_pause_fenced: bot の一時停止中なので、新しい作業は始められず、止まっている会話も起こせない。画面の上の「bot の一時停止」か deck-cli bot で再開してから、もう一度始める")
+            AgentError::Fenced(why) => write!(f, "bot_pause_fenced: {why}"),
+            AgentError::BotWorkUnrecorded(reason) => {
+                write!(f, "bot の仕事を頼んだことを記録できないので、渡さなかった: {reason}")
             }
             AgentError::DeliveryUnknown => f.write_str(
                 "claude が入力を読まないまま時間の上限を過ぎた。届いたかは分からない（送り直していない）",
@@ -385,6 +423,24 @@ pub trait AgentRuntime: Send {
     fn can_send_now(&self, _session: &SessionId) -> bool {
         false
     }
+    /// Deck の画面を開いている人の発言を渡す（#1455）。`now` なら [`AgentRuntime::send_now`]、ほかは
+    /// [`AgentRuntime::send`] と同じで、違うのは、止まっている会話を bot の停止中も起こせることだけ。
+    /// 順番待ちを持たない実装は、同じに送る。
+    fn send_by_person(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        now: bool,
+    ) -> Result<SendOutcome, AgentError> {
+        match now {
+            true => self.send_now(session, text, &[]),
+            false => self.send(session, text),
+        }
+    }
+    /// 起きる順番を待っている会話に、呼ぶ側が画面の人の発言を持っている（`waits`）か、もう持っていないかを知らせる
+    /// （#1455）。持っている間は、bot の停止中も順番が来たら起こす。画面の人が始めた作業の順番待ちと、並んで
+    /// いない会話では、何も変えない。
+    fn note_person_waits(&mut self, _session: &SessionId, _waits: bool) {}
     /// 前の書き込みが届いたか分からないまま（[`AgentError::DeliveryUnknown`]）の実行か。その実行には書かず、待機に
     /// よる終了の対象にもしない（#773）。あとから出来事が届いても戻らない。
     fn write_unknown(&self, _session: &SessionId) -> bool {
@@ -505,10 +561,10 @@ pub trait AgentRuntime: Send {
     /// セッションを動かす実行役の名前（[`crate::Executor::name`]）。起動の記録に残す。包む runtime は
     /// 中のものに任せる（既定を持たせないのは、包むときに任せ忘れて別の名前を残さないため）。
     fn executor_name(&self) -> &'static str;
-    /// bot の一時停止のフェンスが閉じていて、新しい実行を起こせない（#773）。包む runtime は中のものに
-    /// 任せる。停止ポートにつながない実装は `false`。
-    fn is_fenced(&self) -> bool {
-        false
+    /// bot の一時停止のフェンス（#773）。包む runtime は中のものに任せる。停止ポートにつながない実装は、いつも
+    /// 開いている。
+    fn fence(&self) -> crate::Fence {
+        crate::Fence::Open
     }
     /// このセッションに送ると、順番を待たずに処理が始まる。持っていないセッションなら、新しく起こしても
     /// 順番を待たない。

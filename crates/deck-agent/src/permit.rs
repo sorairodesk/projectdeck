@@ -3,7 +3,7 @@
 //! bot の停止と保護の範囲は deck-service が持つ。[`crate::ProcessPool`] はその中身を知らず、ここで聞くだけに
 //! する。
 
-use deck_api::RepoRef;
+use deck_api::{RepoRef, SessionId};
 
 /// 許可。持っている間、停止は「閉じる」のを待つ。渡し終えたら捨てる。
 pub trait Held {}
@@ -20,6 +20,12 @@ pub trait StartPermit: Send + Sync {
     fn acquire<'a>(&'a self, repos: &[RepoRef]) -> Option<Permit<'a>>;
     /// 止まっていなければ許可を返す。保護は見ない（利用者が統括 dot に話した発言）。
     fn acquire_open(&self) -> Option<Permit<'_>>;
+    /// 画面の人の発言で、この会話を bot の停止中に起こしてよいか（#1455）。bot が始めたか、bot が仕事を頼んだ会話と、
+    /// 分からない会話は `false`。まだ記録のない ID は、これから起こす新しい会話として扱う。
+    ///
+    /// 会話の記録を読むので、呼ぶ側（deck-service）は、その記録のロックを持ったまま [`crate::AgentRuntime`] を
+    /// 呼ばない。
+    fn user_may_run(&self, session: &SessionId) -> bool;
 }
 
 /// 常に許す（停止の仕組みにつながない使い方）。
@@ -36,5 +42,9 @@ impl StartPermit for AlwaysPermit {
 
     fn acquire_open(&self) -> Option<Permit<'_>> {
         Some(Box::new(()))
+    }
+
+    fn user_may_run(&self, _: &SessionId) -> bool {
+        true
     }
 }

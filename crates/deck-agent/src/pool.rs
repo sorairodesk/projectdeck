@@ -32,9 +32,9 @@ use crate::runtime::{new_uuid, now};
 use crate::{
     AgentError, AgentRuntime, ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerErrorKind,
     ApprovalAnswerOutcome, ApprovalExpiry, ApprovalExpiryOutcome, ClaudeCodeExecutor, Executor,
-    ExecutorRoute, ExpireApprovalError, ExpireApprovalErrorKind, ImageInput, LaunchGeneration,
-    LaunchSpec, PauseStop, PauseView, PermissionDecision, Permit, StartFrom, StartPermit,
-    StartedBy, StartedSession, WaitingMessages,
+    ExecutorRoute, ExpireApprovalError, ExpireApprovalErrorKind, Fence, FencedWhy, ImageInput,
+    LaunchGeneration, LaunchSpec, PauseStop, PauseView, PermissionDecision, Permit, StartFrom,
+    StartPermit, StartedBy, StartedSession, WaitingMessages,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -105,11 +105,40 @@ enum Slot {
         /// 待ち始めた時刻。
         since: Timestamp,
         messages: Vec<Pending>,
+        person: Person,
     },
     Stopping {
         then: After,
         messages: Vec<Pending>,
+        person: Person,
     },
+}
+
+/// Deck の画面を開いている人が、この会話が起きるのを待っているか（#1455）。待っていれば、bot の停止中も順番が来たら
+/// 起こす。枠と一緒に消えるので、起こしたあとの起動には残らない。
+#[derive(Clone, Copy, PartialEq)]
+enum Person {
+    No,
+    /// 発言が待っている。
+    Message,
+    /// 始めた作業が待っている。
+    Start,
+}
+
+impl Person {
+    fn message(person: bool) -> Self {
+        match person {
+            true => Self::Message,
+            false => Self::No,
+        }
+    }
+
+    /// 画面の人の発言が加わった。
+    fn add_message(&mut self, person: bool) {
+        if person && *self == Self::No {
+            *self = Self::Message;
+        }
+    }
 }
 
 /// 止めている途中のプロセスが消えたあと、どうするか。
@@ -339,11 +368,17 @@ impl<R: AgentRuntime> ProcessPool<R> {
         if self.inner.unreaped().contains(id)
             && let Some(tracked) = self.sessions.get_mut(id)
         {
-            let messages = match &mut tracked.slot {
-                Slot::Queued { messages, .. } => std::mem::take(messages),
-                _ => Vec::new(),
+            let (messages, person) = match &mut tracked.slot {
+                Slot::Queued {
+                    messages, person, ..
+                } => (std::mem::take(messages), *person),
+                _ => (Vec::new(), Person::No),
             };
-            tracked.slot = Slot::Stopping { then, messages };
+            tracked.slot = Slot::Stopping {
+                then,
+                messages,
+                person,
+            };
         }
     }
 
@@ -358,17 +393,22 @@ impl<R: AgentRuntime> ProcessPool<R> {
             let Some(tracked) = self.sessions.get_mut(id) else {
                 continue;
             };
-            let Slot::Stopping { then, messages } = &mut tracked.slot else {
+            let Slot::Stopping {
+                then,
+                messages,
+                person,
+            } = &mut tracked.slot
+            else {
                 continue;
             };
-            let messages = std::mem::take(messages);
+            let (messages, person) = (std::mem::take(messages), *person);
             match *then {
                 After::Stopped(_) if messages.is_empty() => tracked.slot = Slot::Stopped,
                 After::Stopped(_) => {
                     // 前に渡しきれなかった発言を、追い越さない。
                     let mut all = std::mem::take(&mut tracked.held);
                     all.extend(messages);
-                    self.wait_in_line(id, all);
+                    self.wait_in_line(id, all, person);
                 }
                 After::Closed => {
                     // 持つ前に失敗した子は、終わりの出来事を出さない。
@@ -385,11 +425,12 @@ impl<R: AgentRuntime> ProcessPool<R> {
     }
 
     /// 止めた会話を起こす順番を待つ。
-    fn wait_in_line(&mut self, id: &SessionId, messages: Vec<Pending>) {
+    fn wait_in_line(&mut self, id: &SessionId, messages: Vec<Pending>, person: Person) {
         let slot = Slot::Queued {
             order: self.order(),
             since: (self.clock)(),
             messages,
+            person,
         };
         if let Some(tracked) = self.sessions.get_mut(id) {
             tracked.slot = slot;
@@ -400,7 +441,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
     /// 利用者が終わらせるので、止めている途中のものも、消えたら起こし直さない。
     fn give_up_waiting(&mut self, id: &SessionId) {
         if let Some(tracked) = self.sessions.get_mut(id)
-            && let Slot::Stopping { then, messages } = &mut tracked.slot
+            && let Slot::Stopping { then, messages, .. } = &mut tracked.slot
         {
             if *then != After::Forget {
                 *then = After::Closed;
@@ -446,10 +487,9 @@ impl<R: AgentRuntime> ProcessPool<R> {
     }
 
     /// 手が空いて5秒たてば、先に並んでいる会話へ枠を譲るもの。その前に次の発言を渡すと、譲る時が来ない（#877）。
-    /// 停止中は譲る時が来ないので、渡してよい。順番が来て起きたばかりの会話は、待っていた発言を受け取ってから譲る。
+    /// 順番が来て起きたばかりの会話は、待っていた発言を受け取ってから譲る。
     fn gives_way(&self, id: &SessionId) -> bool {
-        !self.inner.is_fenced()
-            && self.sessions.get(id).is_some_and(|tracked| !tracked.unused)
+        self.sessions.get(id).is_some_and(|tracked| !tracked.unused)
             && self.next_runnable().is_some()
             && self
                 .limits
@@ -517,25 +557,64 @@ impl<R: AgentRuntime> ProcessPool<R> {
 
     /// 送るものがあって順番を待っているうち、今の停止と保護で起こせるものがあるか。
     fn message_waits(&self) -> bool {
-        self.sessions.values().any(|tracked| {
-            matches!(&tracked.slot, Slot::Queued { messages, .. }
-                if !messages.is_empty() && needs_of(messages).allowed(self.permit.as_ref()))
+        self.sessions.iter().any(|(id, tracked)| {
+            matches!(&tracked.slot, Slot::Queued { messages, .. } if !messages.is_empty())
+                && self.runnable(id)
         })
     }
 
-    /// 順番待ちのうち、今の停止と保護で起こせる先頭。許可の取れない bot の実行は先客に数えない。保護が続く間、
-    /// 関係のないリポジトリの起動まで後ろに並び続けるのを防ぐ（#773）。
+    /// 順番待ちのうち、今の停止と保護で起こせる先頭。起こせない実行は先客に数えない。保護や停止が続く間、関係の
+    /// ないリポジトリの起動や、利用者が画面から始める作業まで後ろに並び続けるのを防ぐ（#773・#1455）。
     fn next_runnable(&self) -> Option<SessionId> {
-        self.queued().into_iter().find(|id| {
-            let Some(Slot::Queued { messages, .. }) = self.sessions.get(id).map(|t| &t.slot) else {
-                return false;
-            };
-            needs_of(messages).allowed(self.permit.as_ref())
+        self.queued().into_iter().find(|id| self.runnable(id))
+    }
+
+    /// 順番待ちの `id` を、今の停止と保護で起こせるか。
+    fn runnable(&self, id: &SessionId) -> bool {
+        matches!(self.sessions.get(id).map(|t| &t.slot), Some(Slot::Queued { messages, .. })
+            if needs_of(messages).allowed(self.permit.as_ref()))
+            && self.passes_fence(id)
+    }
+
+    /// 順番待ちの `id` を起こすのを、今のフェンスが断らないか。
+    fn passes_fence(&self, id: &SessionId) -> bool {
+        self.sessions.get(id).is_some_and(|tracked| {
+            matches!(tracked.slot, Slot::Queued { person, .. }
+                if self.refusal(id, &tracked.spec, person != Person::No).is_none())
         })
+    }
+
+    /// `spec` の会話を起こすのを、今のフェンスが断るなら、その理由。`person` は、画面の人の要求か（#1455）。
+    fn refusal(&self, id: &SessionId, spec: &LaunchSpec, person: bool) -> Option<FencedWhy> {
+        match self.inner.fence() {
+            Fence::Open => None,
+            Fence::Unknown => Some(FencedWhy::Restoring),
+            Fence::Paused if !spec.is_users() => Some(match person {
+                true => FencedWhy::BotSession,
+                false => FencedWhy::Paused,
+            }),
+            Fence::Paused if !person => Some(FencedWhy::NotScreen),
+            Fence::Paused if self.permit.user_may_run(id) => None,
+            Fence::Paused => Some(FencedWhy::BotSession),
+        }
+    }
+
+    /// 中の runtime でプロセスを起こす。起こすのは、ここからだけにする。
+    ///
+    /// 画面の人の要求（`person`）でも、起こす直前に、bot の会話になっていないかをもう一度聞く。フェンスが開いていても
+    /// 聞く。枠を空けるのを待つ間に bot が停止すると、bot の会話がそのまま通ってしまうため（#1455）。
+    fn start_inner(
+        &mut self,
+        id: &SessionId,
+        mut spec: LaunchSpec,
+        person: bool,
+    ) -> Result<StartedSession, AgentError> {
+        spec.by_person = person && spec.is_users() && self.permit.user_may_run(id);
+        self.inner.start(spec)
     }
 
     /// もう1つ起こせるように、必要なら無操作のプロセスを止める。起こせない実行のために待機中のプロセスを止めない
-    /// よう、フェンスが開いていると確かめてから呼ぶ（#773）。
+    /// よう、今のフェンスが断らないと確かめてから呼ぶ（#773）。
     fn make_room(&mut self) -> Room {
         let Some(max) = self.limits.max_live_processes else {
             return Room::Free;
@@ -559,6 +638,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         tracked.slot = Slot::Stopping {
             then: After::Stopped(tracked.record.state),
             messages: Vec::new(),
+            person: Person::No,
         };
         if let Err(error) = self.inner.close(id) {
             eprintln!("deck-agent: {id} を止められない: {error}");
@@ -599,8 +679,9 @@ impl<R: AgentRuntime> ProcessPool<R> {
             return;
         };
         let now = (self.clock)();
-        // bot の停止中は、止めた会話を起こし直せない。利用者が始めた会話は、停止中も続けられるように残す（#773）。
-        let fenced = self.inner.is_fenced();
+        // bot の停止中は、止めた会話を起こし直せないことがある（画面の外からの発言）。利用者が始めた会話は、停止中も
+        // 続けられるように残す（#773）。
+        let fenced = self.inner.fence() != Fence::Open;
         let idle: Vec<SessionId> = self
             .stoppable()
             .filter(|(_, tracked)| !fenced || tracked.spec.started_by != StartedBy::Manual)
@@ -614,7 +695,9 @@ impl<R: AgentRuntime> ProcessPool<R> {
     }
 
     /// 起こした（か順番待ちにした）セッションを持つ。
-    fn track(&mut self, id: SessionId, pid: u32, spec: LaunchSpec, slot: Slot) {
+    fn track(&mut self, id: SessionId, pid: u32, mut spec: LaunchSpec, slot: Slot) {
+        // 画面の人の要求は、この1回の起動だけのもの（#1455）。
+        spec.by_person = false;
         // 包む runtime の実行役は分からないので、今は Claude Code の記録の形で作る（実行役は Claude Code
         // だけ、#90）。
         let mut record = ClaudeCodeExecutor
@@ -661,6 +744,11 @@ impl<R: AgentRuntime> ProcessPool<R> {
             order: self.order(),
             since: (self.clock)(),
             messages,
+            person: match &spec.start {
+                _ if !spec.by_person => Person::No,
+                StartFrom::Resume(_) => Person::Message,
+                StartFrom::New | StartFrom::Fork(_) => Person::Start,
+            },
         };
         self.track(id.clone(), NO_PID, spec, slot);
         self.announce(&id, SessionState::Queued);
@@ -692,6 +780,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         let slot = Slot::Stopping {
             then: After::Forget,
             messages: Vec::new(),
+            person: Person::No,
         };
         self.track(id.clone(), NO_PID, spec, slot);
         if let Some(record) = shown
@@ -707,8 +796,8 @@ impl<R: AgentRuntime> ProcessPool<R> {
         self.next_order
     }
 
-    /// 止めたセッションか順番待ちのセッションのプロセスを起こす。
-    fn launch(&mut self, id: &SessionId) -> Result<(), AgentError> {
+    /// 止めたセッションか順番待ちのセッションのプロセスを起こす。`person` は、画面の人の要求か。
+    fn launch(&mut self, id: &SessionId, person: bool) -> Result<(), AgentError> {
         let Some(tracked) = self.sessions.get(id) else {
             return Err(AgentError::NotOwned(id.clone()));
         };
@@ -719,7 +808,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         } else if !matches!(spec.start, StartFrom::Resume(_)) {
             spec.session_id = Some(id.clone());
         }
-        let started = self.inner.start(spec)?;
+        let started = self.start_inner(id, spec, person)?;
         let now = (self.clock)();
         if let Some(tracked) = self.sessions.get_mut(id) {
             tracked.slot = Slot::Running { busy: false };
@@ -769,19 +858,25 @@ impl<R: AgentRuntime> ProcessPool<R> {
         outcome
     }
 
-    /// 順番待ちを、起こせるだけ起こす。同じ候補は1回の処理で1度だけ試す。bot の一時停止中（#773）は何も
-    /// 起こさず、発言も順番もそのまま残して、再開したあとの回に任せる。
+    /// 順番待ちを、起こせるだけ起こす。同じ候補は1回の処理で1度だけ試す。bot の一時停止中（#773）は、画面の人が
+    /// 待っている利用者の会話だけを起こし（#1455）、ほかは発言も順番もそのまま残して、再開したあとの回に任せる。
     ///
     /// bot の発言を持つ候補は、許可を取ってから起こし、ためた発言を渡し終えるまで持つ。取れなければ、枠を空けず、
     /// 起こさずに、次の候補へ進む（個別の保護は候補ごとに違うため）。
     fn run_queued(&mut self) {
         let permits = Arc::clone(&self.permit);
         for id in self.queued() {
-            if self.inner.is_fenced() {
-                break;
+            if !self.passes_fence(&id) {
+                continue;
             }
-            let (needs, silent) = match self.sessions.get(&id).map(|tracked| &tracked.slot) {
-                Some(Slot::Queued { messages, .. }) => (needs_of(messages), messages.is_empty()),
+            let (needs, silent, person) = match self.sessions.get(&id).map(|t| &t.slot) {
+                Some(Slot::Queued {
+                    messages, person, ..
+                }) => (
+                    needs_of(messages),
+                    messages.is_empty(),
+                    *person != Person::No,
+                ),
                 _ => continue,
             };
             let Some(_permit) = needs.acquire(permits.as_ref()) else {
@@ -801,11 +896,11 @@ impl<R: AgentRuntime> ProcessPool<R> {
                 Some(Slot::Queued { messages, .. }) => std::mem::take(messages),
                 _ => continue,
             };
-            match self.launch(&id) {
+            match self.launch(&id, person) {
                 Ok(()) => {}
                 // 確かめたあとにフェンスが閉じた。起こしていないので、発言を元の並びで戻して待たせておく
                 // （枠は順番待ちのままなので、順番の値は変わっていない）。
-                Err(AgentError::Fenced) => {
+                Err(AgentError::Fenced(_)) => {
                     if let Some(Tracked {
                         slot: Slot::Queued { messages: held, .. },
                         ..
@@ -813,7 +908,11 @@ impl<R: AgentRuntime> ProcessPool<R> {
                     {
                         *held = messages;
                     }
-                    break;
+                    // 停止中なら、後ろで待つ利用者の会話は起こせる。
+                    if self.inner.fence() == Fence::Open {
+                        break;
+                    }
+                    continue;
                 }
                 Err(error) => {
                     eprintln!("deck-agent: 順番を待っていた {id} を起こせない: {error}");
@@ -899,6 +998,104 @@ impl<R: AgentRuntime> ProcessPool<R> {
             tracked.held.extend(messages);
         }
     }
+
+    /// [`AgentRuntime::send_within`] の中身。`person` は、画面の人の発言か（#1455）。
+    fn send_from(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+        limit: Duration,
+        person: bool,
+    ) -> Result<SendOutcome, AgentError> {
+        self.sync();
+        // 統括 dot のターンは、利用者の発言で始まるものも bot のターンなので、止まっている間は渡さない（#773）。
+        let dot = self
+            .sessions
+            .get(session)
+            .is_some_and(|tracked| tracked.spec.role == SessionRole::Coordinator);
+        let pending = || Pending {
+            text: text.to_string(),
+            images: images.to_vec(),
+            needs: if dot { Needs::Open } else { Needs::Nothing },
+        };
+        let others_waiting = self.next_runnable().is_some();
+        let refused = self
+            .sessions
+            .get(session)
+            .filter(|tracked| matches!(tracked.slot, Slot::Stopped))
+            .and_then(|tracked| self.refusal(session, &tracked.spec, person));
+        match self
+            .sessions
+            .get_mut(session)
+            .map(|tracked| &mut tracked.slot)
+        {
+            Some(Slot::Queued {
+                messages,
+                person: waits,
+                ..
+            }) => {
+                messages.push(pending());
+                waits.add_message(person);
+                return Ok(waiting());
+            }
+            Some(Slot::Stopping {
+                then: After::Stopped(_),
+                messages,
+                person: waits,
+            }) => {
+                messages.push(pending());
+                waits.add_message(person);
+                return Ok(waiting());
+            }
+            Some(Slot::Stopping { .. }) => return Err(AgentError::NotReaped),
+            Some(Slot::Stopped) => {
+                if let Some(why) = refused {
+                    return Err(AgentError::Fenced(why));
+                }
+                if others_waiting || self.make_room() != Room::Free {
+                    self.wait_in_line(session, vec![pending()], Person::message(person));
+                    return Ok(waiting());
+                }
+                if let Err(error) = self.launch(session, person) {
+                    if let Some(tracked) = self.sessions.get(session) {
+                        let state = tracked.record.state;
+                        self.keep_if_left(session, After::Stopped(state));
+                    }
+                    return Err(error);
+                }
+            }
+            Some(Slot::Running { .. }) | None => {}
+        }
+        // 前の発言が渡しきれずに残っていれば、追い越さない。
+        if let Some(tracked) = self.sessions.get_mut(session)
+            && !tracked.held.is_empty()
+        {
+            tracked.held.push(pending());
+            return Ok(waiting());
+        }
+        self.deliver(session, text, images, limit)
+    }
+
+    /// [`AgentRuntime::send_now`] の中身。
+    fn send_now_from(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+        person: bool,
+    ) -> Result<SendOutcome, AgentError> {
+        self.sync();
+        match self.sessions.get(session).map(|tracked| &tracked.slot) {
+            Some(Slot::Queued { .. } | Slot::Stopping { .. } | Slot::Stopped) => {
+                self.send_from(session, text, images, WRITE_LIMIT, person)
+            }
+            Some(Slot::Running { .. }) | None => {
+                let sent = self.inner.send_now(session, text, images);
+                self.note_delivery(session, sent)
+            }
+        }
+    }
 }
 
 fn waiting() -> SendOutcome {
@@ -913,9 +1110,6 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     /// 順番待ちにしたときの `pid` は 0。
     fn start(&mut self, mut spec: LaunchSpec) -> Result<StartedSession, AgentError> {
         self.sync();
-        if self.inner.is_fenced() {
-            return Err(AgentError::Fenced);
-        }
         // 起こす前に記録と紐づけを作るのと、失敗したときに残った子を引けるように、ID を先に決める。呼び出し側が
         // 先に決めていれば（起動元を起動前に保存するため、#773）それを使う。
         let id = match (&spec.start, &spec.session_id) {
@@ -925,6 +1119,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         if !matches!(spec.start, StartFrom::Resume(_)) {
             spec.session_id = Some(id.clone());
         }
+        let person = spec.by_person;
+        if let Some(why) = self.refusal(&id, &spec, person) {
+            return Err(AgentError::Fenced(why));
+        }
         if self.stopping().contains(&id) {
             return Err(AgentError::NotReaped);
         }
@@ -932,7 +1130,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         if self.next_runnable().is_some() || self.make_room() != Room::Free {
             return self.enqueue(id, spec);
         }
-        let started = match self.inner.start(spec.clone()) {
+        let started = match self.start_inner(&id, spec.clone(), person) {
             Ok(started) => started,
             Err(error) => {
                 self.start_failed(id, spec);
@@ -974,62 +1172,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         images: &[ImageInput],
         limit: Duration,
     ) -> Result<SendOutcome, AgentError> {
-        self.sync();
-        // 統括 dot のターンは、利用者の発言で始まるものも bot のターンなので、止まっている間は渡さない（#773）。
-        let dot = self
-            .sessions
-            .get(session)
-            .is_some_and(|tracked| tracked.spec.role == SessionRole::Coordinator);
-        let pending = || Pending {
-            text: text.to_string(),
-            images: images.to_vec(),
-            needs: if dot { Needs::Open } else { Needs::Nothing },
-        };
-        let others_waiting = self.next_runnable().is_some();
-        let fenced = self.inner.is_fenced();
-        match self
-            .sessions
-            .get_mut(session)
-            .map(|tracked| &mut tracked.slot)
-        {
-            Some(Slot::Queued { messages, .. }) => {
-                messages.push(pending());
-                return Ok(waiting());
-            }
-            Some(Slot::Stopping {
-                then: After::Stopped(_),
-                messages,
-            }) => {
-                messages.push(pending());
-                return Ok(waiting());
-            }
-            Some(Slot::Stopping { .. }) => return Err(AgentError::NotReaped),
-            Some(Slot::Stopped) => {
-                if fenced {
-                    return Err(AgentError::Fenced);
-                }
-                if others_waiting || self.make_room() != Room::Free {
-                    self.wait_in_line(session, vec![pending()]);
-                    return Ok(waiting());
-                }
-                if let Err(error) = self.launch(session) {
-                    if let Some(tracked) = self.sessions.get(session) {
-                        let state = tracked.record.state;
-                        self.keep_if_left(session, After::Stopped(state));
-                    }
-                    return Err(error);
-                }
-            }
-            Some(Slot::Running { .. }) | None => {}
-        }
-        // 前の発言が渡しきれずに残っていれば、追い越さない。
-        if let Some(tracked) = self.sessions.get_mut(session)
-            && !tracked.held.is_empty()
-        {
-            tracked.held.push(pending());
-            return Ok(waiting());
-        }
-        self.deliver(session, text, images, limit)
+        self.send_from(session, text, images, limit, false)
     }
 
     /// 動いているプロセスには、渡しきれずに残っている発言も追い越して渡す。プロセスがなければ、ふつうに送る。
@@ -1039,14 +1182,32 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
-        self.sync();
-        match self.sessions.get(session).map(|tracked| &tracked.slot) {
-            Some(Slot::Queued { .. } | Slot::Stopping { .. } | Slot::Stopped) => {
-                self.send_with_images(session, text, images)
-            }
-            Some(Slot::Running { .. }) | None => {
-                let sent = self.inner.send_now(session, text, images);
-                self.note_delivery(session, sent)
+        self.send_now_from(session, text, images, false)
+    }
+
+    fn send_by_person(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        now: bool,
+    ) -> Result<SendOutcome, AgentError> {
+        match now {
+            true => self.send_now_from(session, text, &[], true),
+            false => self.send_from(session, text, &[], WRITE_LIMIT, true),
+        }
+    }
+
+    fn note_person_waits(&mut self, session: &SessionId, waits: bool) {
+        if let Some(tracked) = self.sessions.get_mut(session)
+            && let Slot::Queued {
+                messages, person, ..
+            } = &mut tracked.slot
+        {
+            match person {
+                Person::No => person.add_message(waits),
+                // プールの中に残る発言は、画面の人のものかもしれない。
+                Person::Message if !waits && messages.is_empty() => *person = Person::No,
+                Person::Message | Person::Start => {}
             }
         }
     }
@@ -1145,12 +1306,18 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             .get_mut(session)
             .map(|tracked| &mut tracked.slot)
         {
-            Some(Slot::Queued { messages, .. }) => {
+            Some(Slot::Queued {
+                messages, person, ..
+            }) => {
                 messages.clear();
+                *person = Person::No;
                 Ok(())
             }
-            Some(Slot::Stopping { messages, .. }) => {
+            Some(Slot::Stopping {
+                messages, person, ..
+            }) => {
                 messages.clear();
+                *person = Person::No;
                 if let Some(tracked) = self.sessions.get_mut(session) {
                     tracked.held.clear();
                 }
@@ -1264,8 +1431,12 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             let Some(tracked) = self.sessions.get_mut(&id) else {
                 continue;
             };
-            let (Slot::Queued { messages, .. } | Slot::Stopping { messages, .. }) =
-                &mut tracked.slot
+            let (Slot::Queued {
+                messages, person, ..
+            }
+            | Slot::Stopping {
+                messages, person, ..
+            }) = &mut tracked.slot
             else {
                 continue;
             };
@@ -1273,6 +1444,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             if !tracked.has_input || matches!(needs_of(messages), Needs::Repos(_)) {
                 continue;
             }
+            *person = Person::No;
             let messages = std::mem::take(messages);
             if matches!(tracked.slot, Slot::Queued { .. }) {
                 tracked.slot = Slot::Stopped;
@@ -1372,8 +1544,8 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.write_unknown(session)
     }
 
-    fn is_fenced(&self) -> bool {
-        self.inner.is_fenced()
+    fn fence(&self) -> Fence {
+        self.inner.fence()
     }
 
     /// 止めている途中のものも、消えたら同じように起こせるので入れる。
@@ -1397,7 +1569,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             && self.longest_idle().is_none()
             // 止めても起こせない（#773）か、先に待つ発言が枠を取るなら、止めない。送るもののない順番待ちは、
             // 自分では場所を空けないので、数えると続きの頼みがずっと待つ。
-            && !self.inner.is_fenced()
+            && self.inner.fence() == Fence::Open
             && !self.message_waits()
             && self.stop_oldest_leftover()
     }
@@ -1502,7 +1674,7 @@ mod tests {
     #[test]
     fn a_stop_between_the_registration_and_the_child_keeps_the_queued_messages_in_order() {
         type Stop = fn(&StopPort);
-        let fence: Stop = |port| port.set_fence(true);
+        let fence: Stop = |port| port.set_fence(Fence::Paused);
         let cancel: Stop = |port| {
             let (registered, _, digest) = port
                 .registered()
@@ -1570,7 +1742,7 @@ mod tests {
 
             // 再開したあとの回で、元の順に1回だけ届く。
             pool.inner.before_gate = None;
-            port.set_fence(false);
+            port.set_fence(Fence::Open);
             pool.drain_events();
             pool.drain_events();
             assert_eq!(launcher.said(), [vec!["a1"], vec!["b1", "b2"]]);
@@ -1601,6 +1773,9 @@ mod tests {
         }
         fn acquire_open(&self) -> Option<crate::Permit<'_>> {
             (!*self.stopped.lock().unwrap()).then(|| Box::new(()) as _)
+        }
+        fn user_may_run(&self, _: &SessionId) -> bool {
+            true
         }
     }
 

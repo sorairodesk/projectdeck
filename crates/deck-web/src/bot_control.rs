@@ -672,6 +672,7 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
                 None => format!("{who} から止めました。"),
             });
         }
+        texts.extend(status.still_yours().map(Into::into));
         texts.extend(status.note.as_ref().map(|note| format!("メモ：{note}")));
         if status.overlong {
             texts.push("24時間を超えて止まっています。".into());

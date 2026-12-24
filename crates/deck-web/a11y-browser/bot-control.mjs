@@ -160,7 +160,7 @@ async function main() {
     await headline("bot は動いています");
     await press(button(panel, "bot を止める…"));
     await panel.getByText("止まるもの", { exact: true }).waitFor();
-    await panel.getByText("止めている間、あなたもできないこと", { exact: true }).waitFor();
+    await panel.getByText(/^あなたが画面から始める作業と、あなたの会話/).waitFor();
     assert.equal(at.posts.length, 0, "確かめの前に送った");
     await panel.getByLabel("メモ（書かなくてもよい）").fill("PR を手で直す");
     await sound(at, "止める前の確かめ");
@@ -181,6 +181,7 @@ async function main() {
 
     await headline("bot は停止中です");
     await panel.getByText(/、画面 から止めました。$/).waitFor();
+    await panel.getByText(/^止まるのは bot だけです。/).waitFor();
     await sound(at, "停止中");
     await shot(at, `3-paused-${suffix}`);
     // 欄を閉じても、ほかの画面へ移っても、帯は残る。

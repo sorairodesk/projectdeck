@@ -851,16 +851,21 @@ impl Service {
                 Err(error) => return Outcome::Failed(error.message),
             },
         };
+        // 画面の人の発言が待っていれば、停止中も、その発言と一緒に続ける（#1455）。
+        let person = matches!(next, Some(Next::User(_)))
+            && self.person_row_waits(&target)
+            && (self.bot_running() || self.user_may_run(id));
+        let stopped = !self.bot_running() && !person;
         let live = runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id);
         let gate = match self.bot_target_of(id, &[]) {
             Ok(gate) => gate,
             Err(error) => return Outcome::Failed(error.to_string()),
         };
-        if (by_bot && !self.bot.gate.allows(&gate)) || (!live && !self.bot_running()) {
+        if (by_bot && !self.bot.gate.allows(&gate)) || (!live && stopped) {
             return Outcome::Later(Some(self.held_by_bot()));
         }
         // 枠のために止めた会話も、続けるにはプロセスを起こすので、停止中は待つ。枠を待った長さは数え続ける。
-        if !self.bot_running() && !runtime.live_sessions().contains(id) {
+        if stopped && !runtime.live_sessions().contains(id) {
             if !runtime.can_run_now(id) {
                 self.want_room();
             }
@@ -908,7 +913,7 @@ impl Service {
         } else {
             StartedBy::Manual
         };
-        if let Err(error) = self.revive_if_unknown(runtime, id, by) {
+        if let Err(error) = self.revive_if_unknown(runtime, id, by, person) {
             return match error.hint {
                 _ if !self.bot_running() => Outcome::Later(Some(Blocked::BotStopped)),
                 Some(ApiErrorHint::RetryLater) => Outcome::Later(Some(Blocked::Held)),
@@ -921,7 +926,7 @@ impl Service {
         }
         let outcome = match next {
             Some(next) => {
-                self.hand_with_continuation(runtime, id, next);
+                self.hand_with_continuation(runtime, id, next, person);
                 // 渡せなければ、発言は順番待ちに、続きは記録に残っている。
                 let asked = |entry: &Paused| entry.asked.is_some();
                 let asked = lock(&self.dot_workers).paused(id).map(asked);
@@ -963,7 +968,7 @@ impl Service {
             let Some(permit) = self.bot.gate.permit(gate) else {
                 return Outcome::Later(Some(self.held_by_bot()));
             };
-            let marked = runtime.mark_bot_work(id);
+            let marked = self.mark_for_bot(runtime, id);
             let sent = marked.and_then(|()| runtime.send(id, &text));
             drop(permit);
             sent
@@ -976,10 +981,12 @@ impl Service {
         self.pump_locked(runtime);
         match sent {
             Ok(_) => Outcome::Asked,
-            Err(AgentError::Fenced) if !self.bot_running() => {
+            Err(AgentError::Fenced(_)) if !self.bot_running() => {
                 Outcome::Later(Some(Blocked::BotStopped))
             }
-            Err(AgentError::Fenced) => Outcome::Later(Some(Blocked::Held)),
+            Err(AgentError::Fenced(_) | AgentError::BotWorkUnrecorded(_)) => {
+                Outcome::Later(Some(Blocked::Held))
+            }
             Err(AgentError::DeliveryUnknown) => Outcome::Unconfirmed,
             // 起こした直後に終わった。終わった記録が来て、回数を数える。
             Err(AgentError::Exited { .. } | AgentError::NotOwned(_)) => Outcome::Later(None),
