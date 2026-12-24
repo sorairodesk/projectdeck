@@ -244,6 +244,20 @@ impl Drop for Reservation {
     }
 }
 
+/// 1つの実行（世代）が、子孫も含めて消えたことの証明。[`StopPort::reclaimed`] だけが作る。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reclaimed {
+    execution: Registered,
+    proof: ExitProof,
+}
+
+impl Reclaimed {
+    /// どの実行（ID・実行の世代・サービスの起動の世代）の証明か。
+    pub(crate) fn execution(&self) -> &Registered {
+        &self.execution
+    }
+}
+
 /// 停止要求の失敗。いずれも安全の証拠にならない（Pausing を維持する）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopError {
@@ -846,6 +860,48 @@ impl StopPort {
             ));
         }
         true
+    }
+
+    /// `execution` が書き込めなくなったことを、停止の確認と同じ道で確かめる。止めない。`limit` までに証拠がそろわ
+    /// なければ `None`（まだ分からないだけなので、また確かめる）。この runtime の中の確認なので、bot の停止の記録には
+    /// 残さない（#90 設計 v2.9l 6.1）。
+    pub(crate) fn reclaimed(
+        &self,
+        execution: &Registered,
+        scope_digest: &str,
+        limit: Duration,
+    ) -> Option<Reclaimed> {
+        let request = BotStopRequest {
+            request_id: format!("reclaim-{}", execution.execution_generation),
+            stop_generation: 0,
+            execution_id: execution.execution_id.clone(),
+            execution_generation: execution.execution_generation,
+            service_boot: execution.service_boot,
+            scope_digest: scope_digest.into(),
+            op: StopOp::CapabilityCheck,
+        };
+        let evidence = self.request(request, Instant::now() + limit).ok()?;
+        let process_group = evidence
+            .process_group
+            .filter(|_| evidence.proves_no_write())?;
+        Some(Reclaimed {
+            execution: execution.clone(),
+            proof: ExitProof {
+                process_group,
+                descendants_gone: true,
+                never_launched: evidence.supervision == Supervision::NeverStarted,
+            },
+        })
+    }
+
+    /// 消えたと証明した実行を、登録から外す。
+    pub(crate) fn retire_reclaimed(&self, gone: &Reclaimed) -> bool {
+        let execution = &gone.execution;
+        self.retire(
+            &execution.execution_id,
+            execution.execution_generation,
+            gone.proof,
+        )
     }
 
     fn supervision_of(entry: &Entry, proof: ExitProof) -> Supervision {
@@ -1453,6 +1509,39 @@ mod tests {
             .unwrap();
         assert!(later.supervision_unverified());
         assert!(!later.proves_no_write(), "{later:?}");
+    }
+
+    /// 消えたことの証明は、実行単位で確かめられ、世代も起動も同じ実行にだけ出る。
+    #[test]
+    fn a_reclaim_is_proven_only_for_the_same_execution_and_unit() {
+        let port = StopPort::new(1);
+        let (digest, limit) = (scope_digest(&["/work", "s1"]), Duration::from_millis(100));
+        let fake = FakeSupervisor::alive();
+        let reg = port.register(registration("s1", fake.clone())).unwrap();
+        assert_eq!(port.reclaimed(&reg, &digest, limit), None, "動いている");
+        fake.set_observation(Observation::ExitedAndReaped(FAKE_PROOF));
+        let mut other = [reg.clone(), reg.clone()];
+        other[0].execution_generation += 1;
+        other[1].service_boot += 1;
+        for other in &other {
+            assert_eq!(port.reclaimed(other, &digest, limit), None);
+        }
+        fake.set_delay(limit * 3);
+        assert_eq!(port.reclaimed(&reg, &digest, limit), None, "期限切れ");
+        fake.set_delay(Duration::ZERO);
+        let proof = port.reclaimed(&reg, &digest, limit).unwrap();
+        assert_eq!(proof.execution(), &reg);
+        assert!(port.retire_reclaimed(&proof) && port.registered().is_empty());
+        assert_eq!(
+            port.reclaimed(&reg, &digest, limit),
+            Some(proof),
+            "外した後"
+        );
+
+        let wide = process_wide("s2", FakeSupervisor::exited());
+        let reg = port.register(wide).unwrap();
+        let digest = scope_digest(&["/work", "s2"]);
+        assert_eq!(port.reclaimed(&reg, &digest, limit), None);
     }
 
     /// 子を一度も起こさなかった実行は、監督の能力に関わらず証拠になる（確かめる子孫がいない）。
