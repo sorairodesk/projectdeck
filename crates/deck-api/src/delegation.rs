@@ -1,0 +1,181 @@
+//! bot の書き込みを、いま聞かずに行うかと、聞かずに行ったものの記録（`GET /v2/delegation`、#236）。
+//!
+//! 今は利用者と CLI の読み取りだけに使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`]
+//! に入れない。
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{ProjectId, SessionId, Timestamp, TrackId};
+
+/// 見る口のパス。読み取りだけ。
+pub const DELEGATION_PATH: &str = "/v2/delegation";
+/// 返す記録の件数（新しい順）。
+pub const DELEGATED_ACTS_SHOWN: usize = 50;
+
+/// 絞り込み（`GET /v2/delegation` のクエリ）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationQuery {
+    /// 省けば、全部の企画。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+}
+
+/// bot の書き込みの種類。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BotOp {
+    CreateTrack,
+    MoveTrack,
+    StartSession,
+    SendMessage,
+    CreateIssue,
+    /// Idea の Issue に精査のコメントを書く。
+    ReviewIdea,
+    /// Deck 自身の不具合を報告する。
+    ReportDeckIssue,
+    /// マージキューに入れる。
+    EnqueuePr,
+}
+
+impl BotOp {
+    pub const ALL: [Self; 8] = [
+        Self::CreateTrack,
+        Self::MoveTrack,
+        Self::StartSession,
+        Self::SendMessage,
+        Self::CreateIssue,
+        Self::ReviewIdea,
+        Self::ReportDeckIssue,
+        Self::EnqueuePr,
+    ];
+}
+
+/// 書き込みが届く先。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotReach {
+    /// Deck の中（看板とラベルへは写る）。
+    Deck,
+    /// 作業フォルダと、その作業の枝と PR。
+    Work,
+    /// 企画のリポジトリの Issue。
+    Issues,
+    /// Deck 自身のリポジトリ。
+    DeckRepo,
+    /// マージキューの merge 先の枝。
+    MergeTarget,
+}
+
+/// 聞かずに行ってよいとした決まり。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActBasis {
+    /// 企画の承認の設定（Issue は、Idea から Issue を作るときの設定）が「自動」。
+    ProjectSetting,
+    /// config.json の `merge_queue` の `dot_enqueue` が `auto`。
+    DotEnqueue,
+    /// 携帯の「使っていいよ」が ON。
+    GoAhead,
+}
+
+/// 行った結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActState {
+    /// 行った。
+    Done,
+    /// 前の Track・区画・空きなどを待っていて、まだ始めていない。
+    Waiting,
+    /// 待ったあとに始めた。
+    Started,
+    /// 待つのをやめたか、別の頼みに代わった。
+    Dropped,
+    /// 送ったが、届いたか分からない。
+    Unconfirmed,
+    /// 途中まで行った。
+    Partial,
+}
+
+/// いま聞くかと、聞かずに行ったもの。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Delegation {
+    pub at: Timestamp,
+    /// 「使っていいよ」が切れる時刻。OFF なら省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_ahead_until: Option<Timestamp>,
+    /// おやすみモードの夜の終わり。この間に聞いたもののうち、戻せるものは Deck が答える。OFF なら省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overnight_until: Option<Timestamp>,
+    /// 企画ごと（Deck の並び）。
+    pub projects: Vec<ProjectDelegation>,
+    /// 聞かずに行ったもの。新しい順に [`DELEGATED_ACTS_SHOWN`] 件まで。
+    pub acts: Vec<DelegatedAct>,
+}
+
+/// 1つの企画の、いまの決まり。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectDelegation {
+    pub project: ProjectId,
+    /// [`BotOp::ALL`] の順。
+    pub ops: Vec<OpDelegation>,
+    /// 作業のセッションの中の操作を、確認なしで進める設定（`docs/work-autonomy.md`）が入っているか。入って
+    /// いなければ、聞かずに始めた作業も、途中の確認で止まることがある。
+    pub work_autonomy: bool,
+}
+
+/// 1つの種類を、いま聞くか。道具そのものを使わせない範囲の設定（`/v2/mcp-scopes`）は含まない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OpDelegation {
+    pub op: BotOp,
+    pub reach: BotReach,
+    /// いま頼まれたら、利用者に聞くか。
+    pub asks: bool,
+    /// 聞かないときの決まり。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ActBasis>,
+    /// 聞かないのがいつまでか。期限がなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+    /// 聞かない設定でも、聞く場合。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_asks: Option<String>,
+}
+
+/// 聞かずに行ったもの1件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegatedAct {
+    /// 頼まれた時刻。
+    pub at: Timestamp,
+    pub projects: Vec<ProjectId>,
+    pub op: BotOp,
+    pub basis: ActBasis,
+    pub state: ActState,
+    pub target: ActTarget,
+    /// 待ったあとに始めた時刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// 戻し方。戻せないか、まだ始めていなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+}
+
+/// 書き込みの対象。当てはまるものだけ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ActTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<TrackId>,
+    /// Track か Issue の題（秘密は伏せてある）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Issue（`owner/repo#番号`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<String>,
+    /// PR（`owner/repo#番号`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+}

@@ -1,11 +1,12 @@
 //! 始めるのを待っている作業の控え（`<data_dir>/start-waits.json`、#484）。
 //!
 //! 待ちそのものは、Track の自動の開始（`track_order.rs`）と待ち行列（`start_queue.rs`）にある。ここには、Track ごとに
-//! 次の3つだけを置く。
+//! 次の4つだけを置く。
 //!
 //! - **わけと時刻**（[`Wait`]）：待ち始めた時刻、今のわけ、わけごとに待った秒数。わけが変わったときだけ書く。
 //! - **利用者の印**（[`Mark`]）：利用者が決めた待ちか。つなぐ Issue と指示に結び、どちらかが変われば効かない。
 //! - **足した前の Track**（`added`）：区画がふさがっていて Deck が足したもの。利用者が置いた順番と見分ける（#1668）。
+//! - **聞かずに受けた頼みの印**（[`Unasked`]）：始めたときに、記録（`delegated_acts.rs`）の待ちの行と結ぶ。
 //!
 //! このファイルを失っても待ちは続く。わけは次に見たときから数え直し、印は付いていないものとみなす。
 //!
@@ -16,7 +17,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use deck_api::{ProjectId, StartWait, Timestamp, Track, TrackId, TrackItem, WorkRef};
+use deck_api::{ActBasis, ProjectId, StartWait, Timestamp, Track, TrackId, TrackItem, WorkRef};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -80,6 +81,14 @@ struct Mark {
     adopted: bool,
 }
 
+/// 利用者に聞かずに受けて、待っている頼み（#236）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Unasked {
+    /// 記録の行の ID。
+    pub(super) act: String,
+    pub(super) basis: ActBasis,
+}
+
 /// 指示の指紋。指示がなければ空の指示と同じ。
 fn fingerprint(prompt: Option<&str>) -> String {
     Sha256::digest(prompt.unwrap_or_default().trim().as_bytes())
@@ -119,6 +128,12 @@ struct Kept {
         skip_serializing_if = "Option::is_none"
     )]
     added: Option<Vec<TrackId>>,
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unasked: Option<Unasked>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -275,6 +290,25 @@ impl StartWaits {
         waited
     }
 
+    /// `track` の、聞かずに受けた頼みの印を代え、前の印を返す。
+    pub(super) fn set_unasked(
+        &mut self,
+        track: &TrackId,
+        unasked: Option<Unasked>,
+    ) -> Option<Unasked> {
+        let mut before = None;
+        self.change(track, |kept| {
+            before = std::mem::replace(&mut kept.unasked, unasked)
+        });
+        before
+    }
+
+    /// 待っている、聞かずに受けた頼みの ID。
+    pub(super) fn unasked(&self) -> impl Iterator<Item = &str> {
+        let kept = self.tracks.values();
+        kept.filter_map(|kept| Some(kept.unasked.as_ref()?.act.as_str()))
+    }
+
     /// 利用者が決めた待ちだと残す。`adopted` は、今、採用の列にあるか。
     pub(super) fn mark(
         &mut self,
@@ -291,6 +325,7 @@ impl StartWaits {
                 prompt: fingerprint(prompt),
                 adopted,
             });
+            kept.unasked = None;
         });
     }
 

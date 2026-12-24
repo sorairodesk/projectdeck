@@ -4,7 +4,7 @@
 //! 使う側は、ここの答えを受けて「行う・聞く」を選ぶだけにする。
 //!
 //! - bot が頼んだとき（`dot_writes.rs` の `dot_write`）：[`judge`]。利用者が企画と種類を選んだ設定か、
-//!   「使っていいよ」で通るものだけを、聞かずに行う。
+//!   「使っていいよ」で通るものだけを、聞かずに行う。通した決まりは、記録（`delegated_acts.rs`）に残す。
 //! - おやすみモードの夜の答えと、窓口（Duet・Muse）からの答え（`cloud/answer_line.rs`）：[`limit_of`]。線に
 //!   当たるものは、利用者が Deck の画面で答えるまで待つ。
 //!
@@ -17,28 +17,28 @@ use deck_store::{CoordinatorRecord, StoredState};
 use super::dot_writes::{DotWrite, Gate, adopted_work, same_repo};
 use super::{ideas, merge_queue};
 
-/// 書き込みが届く先。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Reach {
-    /// Deck の中（看板とラベルへは写る）。
-    Deck,
-    /// 作業フォルダと、その作業の枝と PR（公開のリポジトリに出る）。
-    Work,
-    /// 企画のリポジトリの Issue（公開。立てた人や watch している人に通知が届く）。
-    Issues,
-    /// Deck 自身のリポジトリ（公開。ほかの企画の中身が混じりうる）。
-    DeckRepo,
-    /// マージキューの merge 先の枝。
-    MergeTarget,
+pub(super) fn op(write: &DotWrite) -> BotOp {
+    match write {
+        DotWrite::CreateTrack { .. } => BotOp::CreateTrack,
+        DotWrite::MoveTrack { .. } => BotOp::MoveTrack,
+        DotWrite::StartSession { .. } => BotOp::StartSession,
+        DotWrite::SendMessage { .. } => BotOp::SendMessage,
+        DotWrite::CreateIssue { .. } => BotOp::CreateIssue,
+        DotWrite::ReviewIdea { .. } => BotOp::ReviewIdea,
+        DotWrite::ReportDeckIssue { .. } => BotOp::ReportDeckIssue,
+        DotWrite::EnqueuePr { .. } => BotOp::EnqueuePr,
+    }
 }
 
-pub(super) fn reach(write: &DotWrite) -> Reach {
-    match write {
-        DotWrite::CreateTrack { .. } | DotWrite::MoveTrack { .. } => Reach::Deck,
-        DotWrite::StartSession { .. } | DotWrite::SendMessage { .. } => Reach::Work,
-        DotWrite::CreateIssue { .. } | DotWrite::ReviewIdea { .. } => Reach::Issues,
-        DotWrite::ReportDeckIssue { .. } => Reach::DeckRepo,
-        DotWrite::EnqueuePr { .. } => Reach::MergeTarget,
+/// 書き込みが届く先。作業の枝と PR、Issue、Deck 自身のリポジトリは公開で、Issue は立てた人や watch している人に
+/// 通知が届く。Deck 自身のリポジトリには、ほかの企画の中身が混じりうる。
+pub(super) fn reach(op: BotOp) -> BotReach {
+    match op {
+        BotOp::CreateTrack | BotOp::MoveTrack => BotReach::Deck,
+        BotOp::StartSession | BotOp::SendMessage => BotReach::Work,
+        BotOp::CreateIssue | BotOp::ReviewIdea => BotReach::Issues,
+        BotOp::ReportDeckIssue => BotReach::DeckRepo,
+        BotOp::EnqueuePr => BotReach::MergeTarget,
     }
 }
 
@@ -46,9 +46,9 @@ pub(super) fn reach(write: &DotWrite) -> Reach {
 /// 「元に戻せない」とする（企画の設定で見せる [`DotWriteKind::risk`] と同じ）。段階は添えるだけで、dot の
 /// 書き込みは `risk_policy` にかかわらず、企画の承認の設定と利用者の答えで決める。
 pub(super) fn risk(write: &DotWrite) -> RiskTier {
-    match reach(write) {
-        Reach::Deck => RiskTier::ReversibleWrite,
-        Reach::Work | Reach::Issues | Reach::DeckRepo | Reach::MergeTarget => {
+    match reach(op(write)) {
+        BotReach::Deck => RiskTier::ReversibleWrite,
+        BotReach::Work | BotReach::Issues | BotReach::DeckRepo | BotReach::MergeTarget => {
             RiskTier::Irreversible
         }
     }
@@ -91,7 +91,7 @@ pub(super) fn move_adopts(from: Column, to: Column) -> bool {
 
 /// 行うと、利用者がまだ採用していない仕事を採用したことになるか。
 ///
-/// [`limit`] と食い違う所が2つある。
+/// [`limit`] との食い違いで、気をつけるものが2つある。
 ///
 /// - 作業のセッションに送るのは、採用を取り消した作業へでも、ここでは採用と数えない。止めるのは [`limit`] で、
 ///   企画の設定が「自動」のときは今も聞かずに届く（#1636）。
@@ -198,8 +198,8 @@ pub(super) fn limit_of(
 /// bot が頼んだ書き込みを、どうするか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Verdict {
-    /// 聞かずに行う。
-    Pass,
+    /// この決まりで、聞かずに行う。
+    Pass(ActBasis),
     /// 利用者の承認を待つ。
     Ask,
     /// 採用していない仕事を始めるので、設定にかかわらず承認を待つ。
@@ -219,14 +219,29 @@ pub(super) fn judge(
     if matches!(write, DotWrite::StartSession { .. }) && adopts(write, state) {
         return Verdict::AskToAdopt;
     }
+    match unasked(gate, projects, state, go_ahead) {
+        Some(basis) => Verdict::Pass(basis),
+        None => Verdict::Ask,
+    }
+}
+
+/// `gate` の書き込みを、聞かずに行ってよいとする決まり。なければ `None`（聞く）。採用（[`adopts`]）は見ない。
+pub(super) fn unasked(
+    gate: Gate,
+    projects: Option<&[ProjectId]>,
+    state: &StoredState,
+    go_ahead: impl FnOnce() -> bool,
+) -> Option<ActBasis> {
+    if !needs_approval(state, gate, projects) {
+        return Some(match gate {
+            Gate::Enqueue { .. } => ActBasis::DotEnqueue,
+            Gate::Kind(_) | Gate::IdeaIssue | Gate::Always => ActBasis::ProjectSetting,
+        });
+    }
     // 「使っていいよ」（携帯の印）の間は、作業を始めるのに承認を待たない。どの企画の作業か分からないものは、
     // いつもどおり承認を挟む。
-    let go_ahead =
-        matches!(gate, Gate::Kind(DotWriteKind::StartSession)) && projects.is_some() && go_ahead();
-    match go_ahead || !needs_approval(state, gate, projects) {
-        true => Verdict::Pass,
-        false => Verdict::Ask,
-    }
+    let starts = matches!(gate, Gate::Kind(DotWriteKind::StartSession)) && projects.is_some();
+    (starts && go_ahead()).then_some(ActBasis::GoAhead)
 }
 
 /// 承認の設定を見る企画の中に、`gate` が「手動」のものがあるか。

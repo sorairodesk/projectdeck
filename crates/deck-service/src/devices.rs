@@ -737,14 +737,20 @@ impl Devices {
 
     /// 「使っていいよ」：携帯のどれかの印が立っているか。
     pub fn go_ahead(&self) -> bool {
+        self.go_ahead_until().is_some()
+    }
+
+    /// 「使っていいよ」が切れる時刻。携帯が2台以上立っていれば、あとまで残る方。立っていなければ `None`。
+    pub fn go_ahead_until(&self) -> Option<Timestamp> {
         let saved = self.lock();
         let now = self.clock.now();
-        self.settings.iter().any(|settings| {
-            settings.kind == DeviceKind::Phone
-                && self
-                    .flag_at(&saved, settings, now)
-                    .is_some_and(|flag| flag.available)
-        })
+        self.settings
+            .iter()
+            .filter(|settings| settings.kind == DeviceKind::Phone)
+            .filter_map(|settings| self.flag_at(&saved, settings, now))
+            .filter(|flag| flag.available)
+            .filter_map(|flag| flag.off_at)
+            .max()
     }
 
     /// 携帯の印を今の時刻に合わせてファイルに残す（切る時刻を入れ、過ぎたものを下ろす）。変わらなければ書かない。

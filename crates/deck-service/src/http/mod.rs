@@ -49,6 +49,7 @@ mod auth;
 mod bot_control;
 mod calibration_stats;
 mod decision_explanation;
+mod delegation;
 mod devices;
 mod dot;
 mod export;
@@ -220,6 +221,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(limit_resume::routes())
         .merge(role_models::routes())
         .merge(start_stats::routes())
+        .merge(delegation::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
