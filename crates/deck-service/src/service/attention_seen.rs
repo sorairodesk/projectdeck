@@ -322,11 +322,12 @@ impl Service {
                 (&item.id, (answered, project_of(item, &projects)))
             })
             .collect();
-        // 前の版は、権限の確認なども数え、企画も今より分からないまま残した。読むときに今の数え方に直す。
+        // 前の版は、権限の確認なども数え、企画も今より分からないまま残した。読むときに今の数え方に直す。読む
+        // 件数から押し出された古い判断は、「決めた判断」にも出ないので、こちらでも数えない（#1456）。
         let counts = |row: &Counted| {
             closed
                 .get(&row.attention)
-                .is_none_or(|(answered, _)| answered.is_some())
+                .is_some_and(|(answered, _)| answered.is_some())
         };
         let row_project = |row: &Counted| {
             closed
@@ -401,12 +402,9 @@ mod tests {
         assert!(log.file.open.is_empty() && log.file.counted.is_empty());
     }
 
-    /// 前の版が数えて残した権限の確認は、読むときに外す（#819）。
-    #[test]
-    fn permissions_counted_by_a_previous_version_are_left_out() {
-        let home = tempfile::tempdir().unwrap();
-        let service = super::super::checkpoints::tests::service(home.path());
-        let item = |id: &str, kind: AttentionKind| AttentionItem {
+    /// `at(100)` に人が答えた判断待ち。
+    fn item(id: &str, kind: AttentionKind) -> AttentionItem {
+        AttentionItem {
             id: AttentionId(id.into()),
             kind,
             status: AttentionStatus::Answered,
@@ -434,7 +432,25 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
-        };
+        }
+    }
+
+    fn counted(item: &AttentionItem) -> Counted {
+        Counted {
+            attention: item.id.clone(),
+            project: None,
+            track: None,
+            ask: item.ask.clone(),
+            first_seen_at: at(40),
+            answered_at: at(100),
+        }
+    }
+
+    /// 前の版が数えて残した権限の確認は、読むときに外す（#819）。
+    #[test]
+    fn permissions_counted_by_a_previous_version_are_left_out() {
+        let home = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
         let mut items = [
             item("permission", AttentionKind::Permission),
             item("decision", AttentionKind::Decision),
@@ -442,14 +458,8 @@ mod tests {
         // 前の版は、セッションの企画を見ずに残した（下の `project: None`）。読むときに今の決め方で補う。
         items[1].session = Some(SessionId("s".into()));
         for item in &items {
-            lock(&service.attention_seen).file.counted.push(Counted {
-                attention: item.id.clone(),
-                project: None,
-                track: None,
-                ask: item.ask.clone(),
-                first_seen_at: at(40),
-                answered_at: at(100),
-            });
+            let row = counted(item);
+            lock(&service.attention_seen).file.counted.push(row);
         }
         let state = {
             let mut inner = lock(&service.inner);
@@ -470,6 +480,30 @@ mod tests {
             assert_eq!((ids, unknown), (vec!["decision"], 0));
             assert_eq!(decisions[0].project.as_ref(), Some(&p));
         }
+    }
+
+    /// 読む件数から押し出された判断は「決めた判断」に出ないので、見た時刻を数えてあっても出さない（#1456）。
+    #[test]
+    fn a_decision_pushed_out_of_the_read_range_is_left_out() {
+        let home = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let old = item("old", AttentionKind::Decision);
+        let row = counted(&old);
+        lock(&service.attention_seen).file.counted.push(row);
+        let add = |items: Vec<AttentionItem>| {
+            let events = items.into_iter().map(DeckEvent::AttentionOpened).collect();
+            let mut inner = lock(&service.inner);
+            inner.store.commit(at(0), events).unwrap();
+            inner.store.state().unwrap()
+        };
+        let counts = |state: &StoredState| {
+            let (decisions, unknown) = service.decision_times(state, at(0), at(200), None).unwrap();
+            (decisions.len(), unknown)
+        };
+        assert_eq!(counts(&add(vec![old])), (1, 0));
+        let limit = super::super::attention_stats::STATS_CLOSED_LIMIT;
+        let newer = (0..limit).map(|n| item(&format!("n{n}"), AttentionKind::Decision));
+        assert_eq!(counts(&add(newer.collect())), (0, limit));
     }
 
     #[test]
