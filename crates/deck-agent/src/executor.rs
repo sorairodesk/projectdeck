@@ -149,7 +149,7 @@ pub enum SandboxMode {
     DangerFullAccess,
 }
 
-/// 検査を通った起動の内容。秘密の値は持たない。
+/// 検査を通った起動の内容。`env` にはプロファイルの値がそのまま入るので、記録や画面に出さない。
 ///
 /// `program` があれば、起動はこの値だけから組み立てる（[`crate::CliLauncher::launch_prepared`]）。検査をしない
 /// 実行役（Claude）では `program` は `None`、`argv` は空で、「決めていない」の意味。起動は今までどおり

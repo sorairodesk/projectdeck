@@ -123,7 +123,8 @@ impl CodexProfile {
         let mut env = Vec::new();
         for (key, dir) in [("CODEX_HOME", &dirs.codex_home), ("HOME", &dirs.home)] {
             // 検査したフォルダと違う所を読ませない。
-            if self.env.iter().any(|(set, _)| set == key) {
+            // 相対パスは、検査する側と、企画の作業フォルダで動く子とで、別の場所になる。
+            if !dir.is_absolute() || self.env.iter().any(|(set, _)| set == key) {
                 return None;
             }
             env.push((key.to_string(), dir.to_str()?.to_string()));

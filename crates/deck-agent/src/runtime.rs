@@ -525,7 +525,9 @@ where
             })
             .map_err(refused)?;
         // 同じ世代で2回起こすと、前の起動の要求 ID と重なる。
+        // 検査した内容から起こす実行役だけ。Claude は、同じ設定のまま何度でも起こし直す。
         let launch_generation = spec.generation.as_deref();
+        let launch_generation = launch_generation.filter(|_| prepared.program.is_some());
         let launch_generation = launch_generation.and_then(LaunchGeneration::parse);
         if launch_generation.is_some_and(|new| self.used_generations.contains(&new)) {
             return Err(refused(LaunchPreparationError::InvalidLaunchSpec));

@@ -249,6 +249,11 @@ fn prepare_launch_fails_closed() {
         assert_eq!(prepare(profile).unwrap_err(), E::InvalidLaunchSpec);
     }
 
+    // 相対パスは、検査する側と子とで別の場所になる。
+    let mut profile = ok();
+    profile.dirs.as_mut().unwrap().home = "home".into();
+    assert_eq!(prepare(profile).unwrap_err(), E::InvalidLaunchSpec);
+
     // 子孫の終わりを確かめられない起動（実行ごとの cgroup がない）は断る。
     let plain = |request: &mut LaunchPreparationRequest| {
         request.supervision = Supervision::ProcessWide;

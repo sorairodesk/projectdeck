@@ -662,6 +662,9 @@ impl ProcessCliLauncher {
         prepared: Option<&PreparedLaunch>,
         hold: bool,
     ) -> HeldChild<ProcessCliWriter, ProcessCliReader> {
+        // 起こせなかったときに見せる名前。
+        let program = prepared.and_then(|prepared| prepared.program.as_deref());
+        let program = program.unwrap_or(&self.program);
         let mut command = match prepared {
             Some(prepared) => prepared_command(prepared)?,
             None => self.command(spec)?,
@@ -695,7 +698,7 @@ impl ProcessCliLauncher {
                 let error = std::io::Error::from(ErrorKind::NotFound);
                 return Err(AgentError::Spawn(spawn_failure(
                     spec,
-                    &self.program,
+                    program,
                     self.executor.default_program(),
                     &error,
                 ))
@@ -737,18 +740,18 @@ impl ProcessCliLauncher {
                 // 誰も入れていない。
                 cell.finish();
             }
-            let program = match &spec.remote {
+            let name = match &spec.remote {
                 Some(remote) => format!("{} の {}", remote.host, remote.program),
-                None => self.program.display().to_string(),
+                None => program.display().to_string(),
             };
             // 画面に出る文にはパスと OS の生のエラーを入れず、詳しくはログに残す（#375）。
             eprintln!(
-                "deck-agent: {program} を {} で起動できない: {error}",
+                "deck-agent: {name} を {} で起動できない: {error}",
                 spec.cwd.display()
             );
             AgentError::Spawn(spawn_failure(
                 spec,
-                &self.program,
+                program,
                 self.executor.default_program(),
                 &error,
             ))
@@ -2713,7 +2716,8 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             spec.remote = remote_spec(dir.path(), dir.path()).remote;
             assert!(launcher.launch_prepared(&spec, &prepared).is_err());
             spec.remote = None;
-            for program in [None, Some("recorder".into())] {
+            // 作業フォルダには本当にあるので、絶対パスの検査がなければ動いてしまう。
+            for program in [None, Some("./recorder".into())] {
                 prepared.program = program;
                 assert!(launcher.launch_prepared(&spec, &prepared).is_err());
             }
