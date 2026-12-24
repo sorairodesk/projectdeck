@@ -309,6 +309,7 @@ fn a_call_that_must_wait_says_why() {
     let deck = Deck::without_chrome();
     let path = deck.worktree("a");
     let unbound = token_of(&deck.launch(&path));
+    assert!(deck.service.knows_screen(&unbound));
     let error = deck.open(&unbound).unwrap_err();
     assert!(error.contains("起こしている途中"), "{error}");
 
@@ -337,6 +338,17 @@ fn a_call_that_must_wait_says_why() {
     let error = deck.open(&token).unwrap_err();
     assert!(error.contains("いまは画面を開けない"), "{error}");
     assert_eq!(preview::status(&path), None);
+
+    // 残りの時間が少なければ、起こし始めない。
+    let caller = Caller {
+        worktree: path.clone(),
+        bot: None,
+    };
+    let watched = Watched { port: 1, bot: None };
+    let soon = Instant::now() + OPEN_NEEDS / 2;
+    let error = deck.service.opened(&token, &caller, watched, soon).err();
+    assert!(error.unwrap().contains("続きから開く"));
+    assert_eq!(lock(&deck.service.screens.shared.state).running, 0);
 
     // 渡した worktree と違う所で動くセッションに結んだ。
     let other = deck.worktree("b");
@@ -601,6 +613,8 @@ fn the_limit_holds_while_a_browser_is_closing() {
         opened.unwrap();
     });
     assert_eq!(most.into_inner(), 2);
+    // 1つ閉じている途中なので、残りのものまでは閉じない。
+    assert!(look(&works[2]).is_ok());
 
     // 途中のものも、Deck を止めるときは閉じ終わるまで待つ。
     let held = screens
@@ -659,7 +673,9 @@ fn a_running_call_ends_with_the_reason() {
             scope.spawn(|| deck.call(&token, "screen_act", json!({ "do": "click", "ref": at })));
         thread::sleep(Duration::from_secs(2));
         deck.service.screens.close(&token, BOT_STOPPED, None);
-        assert_eq!(call.join().unwrap(), Err(BOT_STOPPED.into()));
+        let error = call.join().unwrap().unwrap_err();
+        assert!(error.starts_with(BOT_STOPPED), "{error}");
+        assert!(error.contains("届いたかもしれない"), "{error}");
     });
     assert!(began.elapsed() < Duration::from_secs(8));
     assert_eq!(deck.browsers(), 0);

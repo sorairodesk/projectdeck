@@ -733,9 +733,14 @@ impl Service {
                 Ask::Errors => Ok(ScreenReply::Text(screen.errors())),
             }
         });
-        // 途中で止めたときは、ブラウザの返事でなく、止めたわけを返す。
-        if let Some(why) = held.stopped() {
-            return Err(why.into());
+        // 途中で止めたときは、ブラウザの失敗でなく、止めたわけを返す。
+        if result.is_err()
+            && let Some(why) = held.stopped()
+        {
+            return Err(match ask {
+                Ask::Act(_) => format!("{why}。その前に、操作は届いたかもしれない"),
+                _ => why.into(),
+            });
         }
         result.map(|reply| match reply {
             ScreenReply::Text(text) => ScreenReply::Text(format!("{head}{text}")),

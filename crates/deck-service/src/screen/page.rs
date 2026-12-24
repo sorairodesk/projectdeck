@@ -801,20 +801,8 @@ impl Page {
 
     fn click(&self, at: &str) -> Result<(), String> {
         let (x, y) = self.spot(at, self.node(at)?, false)?;
-        if self.width == Width::Phone {
-            let points = json!([{"x": x, "y": y}]);
-            self.call(
-                "Input.dispatchTouchEvent",
-                json!({"type": "touchStart", "touchPoints": points}),
-            )
-            .map_err(unsure)?;
-            self.call(
-                "Input.dispatchTouchEvent",
-                json!({"type": "touchEnd", "touchPoints": []}),
-            )
-            .map_err(unsure)?;
-            return Ok(());
-        }
+        // スマホの幅でも、マウスとして押す。指で押すと、Chrome が近くのボタンやリンクへ寄せ、確かめた所と違う
+        // ものが押される。
         for (kind, button) in [
             ("mouseMoved", "none"),
             ("mousePressed", "left"),
@@ -836,7 +824,11 @@ impl Page {
         let node = self.node(at)?;
         // 窓の下の欄などには焦点が当たらず、打った文が別の欄に入る。
         self.spot(at, node, false)?;
-        match self.on(node, FILL, &[json!(text)])?.as_str() {
+        match self
+            .on(node, FILL, &[json!(text)])
+            .map_err(unsure)?
+            .as_str()
+        {
             // 日付・色など、打って入れられないものは、もう入れてある。
             Some("set") => Ok(()),
             Some("type") if text.is_empty() => {
@@ -844,13 +836,15 @@ impl Page {
                     self.call(
                         "Input.dispatchKeyEvent",
                         json!({"type": kind, "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}),
-                    )?;
+                    )
+                    .map_err(unsure)?;
                 }
                 Ok(())
             }
             Some("type") => self
                 .call("Input.insertText", json!({"text": text}))
-                .map(drop),
+                .map(drop)
+                .map_err(unsure),
             Some("locked") => Err(format!("{at} には今は入れられない（disabled か読むだけ）")),
             Some("away") => Err(format!("{at} に焦点を当てられないので、入れなかった")),
             Some("refused") => Err(format!("{at} は、その形の値を受け付けない")),
@@ -861,7 +855,7 @@ impl Page {
     fn select(&self, at: &str, text: &str) -> Result<(), String> {
         let node = self.node(at)?;
         self.spot(at, node, true)?;
-        let answer = self.on(node, SELECT, &[json!(text)])?;
+        let answer = self.on(node, SELECT, &[json!(text)]).map_err(unsure)?;
         if answer == true {
             return Ok(());
         }

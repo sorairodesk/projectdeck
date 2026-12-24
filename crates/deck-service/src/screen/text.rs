@@ -300,11 +300,15 @@ fn open_key_end(text: &str, start: usize) -> usize {
                 .iter()
                 .any(|head| line.starts_with(head));
         at = next;
-        let number = line.len() <= 4 && line.bytes().all(|b| b.is_ascii_digit());
+        let number = line
+            .trim_end_matches([':', '.', '|', ')', '：', '．', '）', ' '])
+            .chars()
+            .all(char::is_numeric)
+            && line.chars().count() <= 6;
         others += usize::from(!number);
         if inside && (end > head || line.len() >= BODY_MIN) {
             end = next;
-        } else if end > head {
+        } else if end > head && !number {
             break;
         }
     }
@@ -438,10 +442,20 @@ mod tests {
         ];
         assert_eq!(shown(&open), [&mask, "", "", "", "ここから 説明", "Save"]);
         // 行の番号だけが先に並ぶ。
-        let mut numbered = vec![(Apart, &*begin)];
-        numbered.extend(["1", "2", "3", "4", "5", "6"].map(|n| (Line, n)));
-        numbered.extend([(Line, "MIIEvQIBADANBgkqhkiG"), (Line, "AbCd")]);
-        assert_eq!(shown(&numbered).concat(), mask);
+        for numbers in [
+            ["1", "2", "3", "4", "5", "6"],
+            ["1:", "2:", "3:", "4:", "5:", "6:"],
+            ["1.", "2)", "3 |", "４", "５：", "６"],
+        ] {
+            let mut lines = vec![(Apart, &*begin)];
+            lines.extend(numbers.map(|n| (Apart, n)));
+            lines.extend([
+                (Apart, "MIIEvQIBADANBgkqhkiG"),
+                (Apart, "7:"),
+                (Apart, "AbCd"),
+            ]);
+            assert_eq!(shown(&lines).concat(), mask, "{numbers:?}");
+        }
         // 頭の行と中身のあいだに、短い文が挟まっていても伏せる。
         let copied = [
             (Apart, &*begin),
