@@ -207,6 +207,41 @@ fn a_waiting_pr_is_still_told_about_its_conflict() {
     assert_eq!(h.service.merge_conflict_notices().len(), 1);
 }
 
+/// 待っているあいだに一度直り、先の PR が入ってまた衝突したら、もう一度知らせる。
+#[test]
+fn a_waiting_pr_that_conflicts_again_is_told_again() {
+    for push in [false, true] {
+        let h = conflicted_before_the_queue();
+        wait_for_another(&h, false);
+        fix_the_conflict(&h, BranchState::Blocked);
+        for _ in 0..3 {
+            h.wait(120);
+            tick_with_workflow(&h);
+        }
+        // 直っているあいだは、衝突として扱わない。
+        assert!(h.service.merge_conflict_notices().is_empty(), "push={push}");
+        if push {
+            h.push(1, "h1c");
+        }
+        set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+        h.wait(120);
+        tick_with_workflow(&h);
+        let notices = h.service.merge_conflict_notices();
+        let head = if push { ":h1c" } else { ":h1b" };
+        assert_eq!(notices.len(), 1, "push={push}");
+        assert!(notices[0].key.ends_with(head), "{}", notices[0].key);
+        // 待つ理由がなくなり、直せば入る。
+        stop_waiting(&h, false);
+        set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+        for _ in 0..4 {
+            h.wait(120);
+            tick_with_workflow(&h);
+        }
+        assert_eq!(live(&h), (true, true), "push={push}");
+        assert!(h.service.merge_conflict_notices().is_empty());
+    }
+}
+
 /// `merge:held` を外せずに残っているあいだに利用者がカードから外したら、その印は外さない。
 #[test]
 fn removing_from_the_card_keeps_a_held_label_that_was_left_halfway() {

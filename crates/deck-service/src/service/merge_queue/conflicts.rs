@@ -255,8 +255,11 @@ impl Service {
             .map(|(_, retry)| *retry);
         let conflicted = matches!(branch.state, BranchState::Conflicted | BranchState::Unknown);
         if not_yet && !conflicted {
+            // もう衝突していないので、知らせる衝突から外す。また衝突したら、知らせ直す。
             let again = (branch.head_sha, Retry::read(before, now));
-            lock(&queue.conflicts).checked.insert(id.clone(), again);
+            let mut memory = lock(&queue.conflicts);
+            memory.checked.insert(id.clone(), again);
+            memory.found.remove(id);
             return Ok(());
         }
         match branch.state {
