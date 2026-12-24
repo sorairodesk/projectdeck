@@ -22,7 +22,7 @@
 //!   Claude Code の会話の記録から読んだ発言もここを通る）の2か所で伏せる。
 //!
 //! 秘密鍵は、頭の行（ダッシュ5つ・BEGIN・… PRIVATE KEY・ダッシュ5つ）から終わりの行までを伏せる。
-//! 終わりの行がなければ、文の終わりまでを伏せる。
+//! 終わりの行がなければ、文の終わりまでを伏せる。説明の文だけは、あとの説明を残す（[`redacted_note`]）。
 //!
 //! 途中経過は届いた分ずつ来るので、2つの途中経過にまたがる値がある（#617）。[`DeltaTails`] が
 //! セッションごとに直前の途中経過の末尾を持ち、末尾が秘密の形の頭になりうるときだけ、その末尾を次の
@@ -853,56 +853,85 @@ pub(crate) fn redacted(text: &str) -> String {
     redact(text).map_or_else(|| text.to_string(), |(redacted, _)| redacted)
 }
 
-/// 終わりの行のない秘密鍵のあとで、鍵の中身とみなす、続いた base64 の文字の最短。
-const KEY_BODY_MIN: usize = 24;
-
 /// 説明の文（レビューの理由など）を伏字にした写し。[`redacted`] と違い、秘密鍵の終わりの行がなければ、頭の行と、
-/// そのあとの鍵の中身らしい所（[`KEY_BODY_MIN`] 文字以上続く base64 の文字）だけを伏せる。頭の行の形に触れた
-/// だけの文で、そのあとに書いた説明まで消さないため。
+/// そのあとの鍵の中身らしい所（[`without_key_body`]）だけを伏せる。頭の行の形に触れただけの文で、そのあとに書いた
+/// 説明まで消さないため。
 pub(crate) fn redacted_note(text: &str) -> String {
     let close = format!("{KEY_KIND}{KEY_DASHES}");
     let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
     let mut out = String::new();
     let mut rest = text;
-    while let Some(at) = key_header(rest, 0) {
-        let Some(after) = rest[at..]
-            .find(&close)
-            .map(|found| at + found + close.len())
-        else {
-            break;
-        };
-        let ended = rest[after..]
-            .find(&end_mark)
-            .is_some_and(|found| rest[after + found..].contains(&close));
-        out.push_str(&redacted(&rest[..at]));
-        out.push_str(&mask(PRIVATE_KEY));
-        if ended {
-            rest = &rest[key_end(rest, at)..];
-        } else {
-            out.push_str(&redacted_note(&without_key_body(&rest[after..])));
+    // 終わりの行のない頭の行のあとか。そのあとに終わりの行はない。
+    let mut open = false;
+    loop {
+        let header = key_header(rest, 0).and_then(|at| {
+            let found = rest[at..].find(&close)?;
+            Some((at, at + found + close.len()))
+        });
+        let plain = redacted(&rest[..header.map_or(rest.len(), |(at, _)| at)]);
+        out.push_str(&match open {
+            true => without_key_body(&plain),
+            false => plain,
+        });
+        let Some((at, after)) = header else {
             return out;
-        }
+        };
+        out.push_str(&mask(PRIVATE_KEY));
+        open = open
+            || !rest[after..]
+                .find(&end_mark)
+                .is_some_and(|found| rest[after + found..].contains(&close));
+        rest = match open {
+            true => &rest[after..],
+            false => &rest[key_end(rest, at)..],
+        };
     }
-    out.push_str(&redacted(rest));
-    out
 }
 
-/// 鍵の中身らしい所を伏せた写し。
+/// 鍵の中身とみなす、続いた文字の最短。
+const KEY_BODY_MIN: usize = 16;
+/// 頭の行か鍵の中身のすぐ次の行なら、これだけ続けば中身とみなす。
+const KEY_BODY_NEXT_MIN: usize = 8;
+
+/// 頭の行のあとの文 `text` の、鍵の中身らしい所を伏せた写し。base64 の文字の並びで、大文字・小文字・数字がそろうものを中身とみなす。道のり・
+/// URL・コミットの SHA は、どれかがそろわないので残る。中身の最後の行が [`KEY_BODY_NEXT_MIN`] 文字より短いと、その切れ端は残る。
 fn without_key_body(text: &str) -> String {
-    let body = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+    let body = |c: char| c.is_ascii_alphanumeric() || "+/=-_%".contains(c);
+    let count = |run: &str, kind: fn(&char) -> bool| run.chars().filter(kind).count();
+    let looks_like_body = |run: &str, next: bool| {
+        let digits = count(run, char::is_ascii_digit);
+        let lower = count(run, char::is_ascii_lowercase);
+        // 文の頭の大文字は数えない。
+        let upper = count(run.get(1..).unwrap_or(""), char::is_ascii_uppercase);
+        if next && run.len() >= KEY_BODY_NEXT_MIN {
+            return upper > 0 || (digits > 0 && lower > 0);
+        }
+        // 鍵なら数字は6文字に1つほどある。長い道のりに数字が1つ混ざっただけのものは残す。
+        run.len() >= KEY_BODY_MIN && lower > 0 && upper > 0 && digits > run.len() / 24
+    };
     let mut out = String::new();
     let mut rest = text;
+    // 頭の行の次の行は、中身の続きと同じに見る（改行は、文字で書いた `\\n` のこともある）。
+    let mut next = rest.trim_start_matches(' ').starts_with(['\r', '\n', '\\']);
     while let Some(start) = rest.find(body) {
-        let len = rest[start..]
-            .find(|c| !body(c))
-            .unwrap_or(rest.len() - start);
-        let (before, run) = (&rest[..start], &rest[start..start + len]);
-        out.push_str(before);
-        match len >= KEY_BODY_MIN {
+        let gap = &rest[..start];
+        let mut end = start;
+        // JSON の `\/` は、`/` と同じに読む。
+        while let Some(c) = rest[end..].chars().next() {
+            if !body(c) && !rest[end..].starts_with("\\/") {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        let run = &rest[start..end];
+        next = next && !gap.chars().any(char::is_alphanumeric);
+        next = looks_like_body(run, next);
+        out.push_str(gap);
+        match next {
             true => out.push_str(&mask(PRIVATE_KEY)),
             false => out.push_str(run),
         }
-        rest = &rest[start + len..];
+        rest = &rest[end..];
     }
     out.push_str(rest);
     out
@@ -1797,6 +1826,44 @@ mod tests {
                 "{note}"
             );
         }
+        // 狭い折り返し、`/` の別の書き方、base64url でも、中身は残さない。
+        let body = "MIIEowIBAAKCAQEAx9Yz7Qk/3Rv+Tn5bWc8LpJ2h/G6sDf4Ua0eXmN1oViZrHtCy";
+        let wrapped = |width: usize| {
+            let bytes = body.as_bytes().chunks(width);
+            let lines: Vec<&str> = bytes.map(|b| std::str::from_utf8(b).unwrap()).collect();
+            lines.join("\n")
+        };
+        for body in [
+            wrapped(16),
+            wrapped(20),
+            wrapped(23),
+            body.replace('/', "\\/"),
+            body.replace('/', "%2F"),
+            body.replace('/', "_").replace('+', "-"),
+        ] {
+            let note = redacted_note(&format!("{header}\n{body}\nここで切れた。"));
+            let left = note
+                .replace(&mask(PRIVATE_KEY), "")
+                .replace("ここで切れた。", "");
+            // 最後の行の、短い切れ端だけは残りうる。
+            assert!(left.trim().len() < KEY_BODY_NEXT_MIN, "{body}: {left}");
+        }
+        // 道のり・URL・SHA・ふつうの英文は残す。
+        for text in [
+            "crates/deck-service/src/service/merge_queue/review.rs:314 を直す",
+            "apps/apple/DeckKit/Sources/DeckKit/Networking/ApiV2Client.swift を直す",
+            "https://github.com/sorairodesk/projectdeck/pull/1532 と同じ",
+            "4431fcb4eb9b2931bb2bc12347dd34c10e5c6688 で入った",
+            "The header alone is masked. Something else follows: a_long_test_name_in_snake_case",
+        ] {
+            let note = redacted_note(&format!("`{header}` のあと。{text}"));
+            assert!(note.ends_with(text), "{note}");
+        }
+        let anthropic = format!("sk-ant-api03-{}", "abc-DEF_".repeat(4));
+        let note = redacted_note(&format!("{header} {anthropic} 終"));
+        assert_eq!(note, "[伏字: 秘密鍵] [伏字: Anthropic の API キー] 終");
+        // 頭の行がいくつあっても落ちない。
+        assert!(!redacted_note(&header.repeat(5000)).contains(KEY_BEGIN));
         // 終わりの行があれば、間をすべて伏せる。
         let whole = format!("前 {} 後 {header} 終", key(&["MIIE", "ab"]));
         assert_eq!(

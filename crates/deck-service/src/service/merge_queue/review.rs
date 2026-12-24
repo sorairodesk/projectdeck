@@ -314,14 +314,15 @@ fn with_reason(verdict: PrVerdict) -> Result<PrVerdict, AgentError> {
     if verdict.reason.trim().is_empty() {
         return Err(AgentError::Review("判断に理由がない".into()));
     }
-    // 2人の理由は、つなぐ前に別々に伏せる（片方の伏字が、もう片方の文を消さないように）。
+    // 2人の理由は、つなぐ前に別々に伏せる（片方の伏字が、もう片方の文を消さないように）。理由と再現も、間の印を
+    // 残すために別々に伏せる（印で差し戻すかを決める）。
+    let note = crate::redact::redacted_note;
+    let parts: Vec<String> = verdict.reason.split(REPRO_MARK).map(note).collect();
     Ok(PrVerdict {
-        reason: crate::redact::redacted_note(&verdict.reason),
-        test_ideas: verdict
-            .test_ideas
-            .as_deref()
-            .map(crate::redact::redacted_note),
-        ..verdict
+        pass: verdict.pass,
+        reason: parts.join(REPRO_MARK),
+        test_ideas: verdict.test_ideas.as_deref().map(note),
+        kind: verdict.kind.as_deref().map(note),
     })
 }
 
