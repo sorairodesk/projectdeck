@@ -13,9 +13,9 @@ use deck_agent::{
     AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, ApprovalSender,
     BinaryIdentity, CliChild, CliInput, CliLauncher, CliReader, CliRuntime, CliWriter,
     CodexAppServerExecutor, CodexFaults, CodexProfile, Executor, ExecutorRoute, ExecutorSession,
-    FrameWrite, HeldChild, HomeItem, InputDirs, KnownVersion, LaunchGeneration, LaunchSpec,
-    PreparedLaunch, ProcessExit, REQUIRED_CAPABILITIES, Setting, Supervision, VerifiedBinary,
-    render_config,
+    FrameWrite, HeldChild, HomeItem, InputDirs, KnownVersion, LaunchFailure, LaunchGeneration,
+    LaunchSpec, PreparedLaunch, ProcessExit, REQUIRED_CAPABILITIES, Setting, StopPort, Supervision,
+    VerifiedBinary, render_config,
 };
 use deck_api::{AttentionKind, DeckEvent, HostId, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
@@ -44,6 +44,8 @@ pub struct Script {
     pub terminals: Vec<String>,
     /// `turn/start` に、応答も開始も返さない。
     pub silent_start: bool,
+    /// 親が終わっても、子孫が残る（[`World::descendants_alive`] の初めの値）。
+    pub leaves: bool,
     /// 設定の読み返しの応答を書き換える（呼び方、何回目か（0から）、応答）。
     pub settings: SettingsHook,
 }
@@ -81,6 +83,7 @@ impl Default for Script {
             ack_interrupt: false,
             terminals: Vec::new(),
             silent_start: false,
+            leaves: false,
             settings: Arc::new(|_, _, _| {}),
         }
     }
@@ -123,6 +126,12 @@ pub struct World {
     pub gone: Arc<AtomicBool>,
     /// 親が終わっても残っている子孫（同じ監督単位）。立てている間は `descendants_gone` が偽。
     pub descendants_alive: Arc<AtomicBool>,
+    /// 止める信号でも終わらない。
+    pub stuck: Arc<AtomicBool>,
+    /// 終わったかを確かめるのに失敗する。
+    pub unseen: Arc<AtomicBool>,
+    /// グループが空かが分からない。
+    pub group_unknown: Arc<AtomicBool>,
     pub kills: Arc<AtomicUsize>,
     pub closes: Arc<AtomicUsize>,
     pub fault: Arc<Mutex<Option<Fault>>>,
@@ -285,7 +294,9 @@ struct Input(World);
 impl Drop for Input {
     fn drop(&mut self) {
         self.0.closes.fetch_add(1, Ordering::SeqCst);
-        self.0.crash();
+        if !self.0.stuck.load(Ordering::SeqCst) {
+            self.0.crash();
+        }
     }
 }
 
@@ -337,11 +348,16 @@ impl CliWriter for Writer {
 
     fn kill(&mut self) -> Result<(), AgentError> {
         self.0.kills.fetch_add(1, Ordering::SeqCst);
-        self.0.crash();
+        if !self.0.stuck.load(Ordering::SeqCst) {
+            self.0.crash();
+        }
         Ok(())
     }
 
     fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError> {
+        if self.0.unseen.load(Ordering::SeqCst) {
+            return Err(AgentError::Io("確かめられない".into()));
+        }
         Ok(self
             .0
             .gone
@@ -355,6 +371,18 @@ impl CliWriter for Writer {
 
     fn descendants_gone(&mut self) -> bool {
         !self.0.descendants_alive.load(Ordering::SeqCst)
+    }
+
+    fn process_group(&self) -> Option<u32> {
+        Some(4242)
+    }
+
+    fn group_empty(&self) -> Option<bool> {
+        if self.0.group_unknown.load(Ordering::SeqCst) {
+            return None;
+        }
+        let gone = self.0.gone.load(Ordering::SeqCst);
+        Some(gone && !self.0.descendants_alive.load(Ordering::SeqCst))
     }
 }
 
@@ -374,6 +402,10 @@ pub struct Launcher {
     pub supervision: Supervision,
     /// 登録のあと、子を起こす直前（2回目の検査の前）に呼ぶ。
     pub before_launch: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 起こした子の準備に失敗し、子を残したまま返す。
+    pub fails_after_launch: bool,
+    /// 子を起こした直後に、このポートのフェンスを閉じる。
+    pub fences_after_launch: Option<StopPort>,
 }
 
 impl CliLauncher for Launcher {
@@ -416,7 +448,10 @@ impl CliLauncher for Launcher {
             stdout: Arc::new(Mutex::new(Some(tx))),
             frames: Arc::default(),
             gone: Arc::default(),
-            descendants_alive: Arc::default(),
+            descendants_alive: Arc::new(AtomicBool::new(self.script.lock().unwrap().leaves)),
+            stuck: Arc::default(),
+            unseen: Arc::default(),
+            group_unknown: Arc::default(),
             kills: Arc::default(),
             closes: Arc::default(),
             fault: Arc::default(),
@@ -427,6 +462,19 @@ impl CliLauncher for Launcher {
             asked: Arc::default(),
         };
         self.worlds.lock().unwrap().push(world.clone());
+        if let Some(port) = &self.fences_after_launch {
+            port.set_fence(deck_agent::Fence::Paused);
+        }
+        if self.fails_after_launch {
+            return Err(LaunchFailure {
+                error: AgentError::LaunchedThenFailed {
+                    reason: "準備の失敗".into(),
+                    group: Some(4242),
+                    reaped: false,
+                },
+                child: Some(Box::new(Writer(world))),
+            });
+        }
         Ok(CliChild {
             pid: 4242,
             stdin: Writer(world.clone()),
@@ -598,6 +646,8 @@ pub fn launcher(opts: &Opts) -> Launcher {
         launches: Arc::default(),
         supervision: Supervision::ExecutionUnit,
         before_launch: None,
+        fails_after_launch: false,
+        fences_after_launch: None,
     }
 }
 
@@ -627,6 +677,7 @@ pub fn runtime_for(
         }
     };
     CliRuntime::new(launcher.clone(), HostId("host".into()))
+        .with_stop_port(StopPort::new(1))
         .with_close_grace(Duration::from_millis(100))
         .with_init_timeouts(Duration::from_millis(400), Duration::from_millis(400))
         .with_interrupt_timeout(opts.interrupt_timeout)

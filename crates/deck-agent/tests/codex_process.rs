@@ -73,6 +73,7 @@ fn runtime(clock: i64, place: &Place, env: Vec<(String, String)>) -> CliRuntime<
     let launcher =
         ProcessCliLauncher::with_executor(Arc::new(CodexAppServerExecutor::new(profile)));
     CliRuntime::new(InUnit(launcher), HostId("host".into()))
+        .with_stop_port(deck_agent::StopPort::new(1))
         .with_close_grace(Duration::from_secs(2))
         .with_init_timeouts(Duration::from_secs(10), Duration::from_secs(10))
         .with_clock(move || ts(clock))

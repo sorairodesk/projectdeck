@@ -373,7 +373,8 @@ fn prepare_failure_never_launches_a_process() {
     }
     let mut launcher = launcher(&Opts::default());
     launcher.supervision = Supervision::ProcessWide;
-    let mut runtime = CliRuntime::new(launcher.clone(), HostId("h".into()));
+    let mut runtime =
+        CliRuntime::new(launcher.clone(), HostId("h".into())).with_stop_port(StopPort::new(1));
     let error = runtime.start(spec(None)).unwrap_err();
     assert!(error.to_string().contains("supervision_unavailable"));
     assert_eq!(launcher.launches.load(Ordering::SeqCst), 0);
@@ -493,7 +494,8 @@ fn settings_that_differ_when_read_back_stop_the_start() {
                 }
             });
             let launcher = launcher(&opts);
-            let mut runtime = CliRuntime::new(launcher.clone(), HostId("h".into()));
+            let mut runtime = CliRuntime::new(launcher.clone(), HostId("h".into()))
+                .with_stop_port(StopPort::new(1));
             let mut spec = place.spec();
             spec.prompt = Some("go".into());
             let error = runtime.start(spec).expect_err(&shown);
@@ -529,7 +531,8 @@ fn a_change_after_the_launch_stops_before_the_first_prompt() {
         let put = place.clone();
         opts.script.settings = std::sync::Arc::new(move |_, _, _| put.put(name, ""));
         let launcher = launcher(&opts);
-        let mut runtime = CliRuntime::new(launcher.clone(), HostId("h".into()));
+        let mut runtime =
+            CliRuntime::new(launcher.clone(), HostId("h".into())).with_stop_port(StopPort::new(1));
         let mut spec = place.spec();
         spec.prompt = Some("go".into());
         let started = runtime.start(spec);
@@ -558,7 +561,8 @@ fn start_in(
     let mut parts = (launcher(&opts), None);
     change(&mut parts);
     let (launcher, port) = parts;
-    let mut runtime = CliRuntime::new(launcher.clone(), HostId("h".into()));
+    let mut runtime =
+        CliRuntime::new(launcher.clone(), HostId("h".into())).with_stop_port(StopPort::new(1));
     if let Some(port) = port {
         runtime = runtime.with_stop_port(port);
     }

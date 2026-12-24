@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use deck_api::{DeckEvent, Timestamp};
 
-use super::{PreWriterHook, Supervised, lock, new_uuid, now, reap_whole};
+use super::{PreWriterHook, Supervised, lock, new_uuid, now};
 use crate::{
     AgentError, AnswerCause, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
     ApprovalAnswerErrorKind, ApprovalAnswerOutcome, ApprovalAnswerPlan, ApprovalAnswerSessionError,
@@ -487,12 +487,10 @@ fn start_recovery<W: CliWriter + 'static>(
     ApprovalRecovery::Reaping
 }
 
-/// 監督単位の全体が終わっている。子孫が消えるまで待つ実行役では、親だけの終了では `true` にしない。
+/// 監督単位の全体が終わっている。親だけの終了では `true` にしない。
 fn child_gone<W: CliWriter>(sup: &Supervised<W>) -> bool {
-    // 2つのロックを重ねて持たない（子のロックは、回収を待つ間、長く持たれることがある）。
-    let exited = lock(&sup.machine).exit_code().is_some();
-    let parent_gone = exited || matches!(lock(&sup.child).try_wait(), Ok(Some(_)));
-    parent_gone && (!sup.descendants || lock(&sup.child).descendants_gone())
+    let mut child = lock(&sup.child);
+    matches!(child.try_wait(), Ok(Some(_))) && child.descendants_gone()
 }
 
 /// 「止める」の終わりを確かめ直す間隔。
@@ -526,18 +524,12 @@ pub(super) fn watch_stop<W: CliWriter + 'static>(sup: Supervised<W>, serial: u64
     });
 }
 
-/// stdin を閉じ、猶予を過ぎたら kill して回収する（待つ間はロックを持たない）。一度だけ始める。
-pub(super) fn begin_reap<W: CliWriter + 'static>(sup: &Supervised<W>) {
-    if sup.reaping.swap(true, Ordering::SeqCst) {
-        return;
-    }
+/// stdin を閉じて回収を頼む。待たない。状態のロックの中からも呼べる。
+pub(super) fn begin_reap<W>(sup: &Supervised<W>) {
     sup.comm_ok.store(false, Ordering::SeqCst);
     // 積んだ行は捨てる。壊れた通信路や、もう信用しない世代に、続きを書かない。
     sup.input.abandon();
-    let sup = sup.clone();
-    thread::spawn(move || {
-        let _ = reap_whole(&sup, sup.close_grace);
-    });
+    super::reclaim::begin(sup, false);
 }
 
 /// `rpc_binding_missing`／`adapter_failure` のとき、呼出し入力とは独立した監督記録で元の世代・要求が

@@ -82,6 +82,8 @@ pub(super) struct StartPolicy {
     /// 書いていない企画の上限。
     default_max: Option<u32>,
     projects: BTreeMap<ProjectId, u32>,
+    /// 利用枠が切れていても、新しい作業を始める（`"usage_hold": false`）。
+    pub(super) start_on_limit: bool,
     /// 使わなかった所と、そのわけ。
     pub(super) problems: Vec<String>,
     /// 全体が読めなかった。
@@ -162,9 +164,20 @@ impl StartPolicy {
             }
         };
         let mut policy = Self::default();
-        policy.note_unknown("", &root, &["default_max_running", "projects"]);
+        policy.note_unknown(
+            "",
+            &root,
+            &["default_max_running", "usage_hold", "projects"],
+        );
         if let Some(value) = root.get("default_max_running") {
             policy.default_max = policy.cap_of("default_max_running", value);
+        }
+        match root.get("usage_hold") {
+            None => {}
+            Some(Value::Bool(hold)) => policy.start_on_limit = !hold,
+            Some(_) => policy
+                .problems
+                .push("usage_hold が true か false でないので使わない".to_owned()),
         }
         match root.get("projects") {
             None => {}
@@ -528,9 +541,12 @@ mod tests {
             assert!(has(text), "{text}: {:?}", policy.problems);
         }
 
-        let policy = StartPolicy::parse(r#"{"default_max_running": -1, "projects": {}}"#);
+        let policy = StartPolicy::parse(
+            r#"{"default_max_running": -1, "usage_hold": "no", "projects": {}}"#,
+        );
         assert_eq!(policy.cap(&project("p")), None);
-        assert_eq!(policy.problems.len(), 2);
+        assert!(!policy.start_on_limit, "書いていないのと同じ");
+        assert_eq!(policy.problems.len(), 3);
     }
 
     fn session(id: &str, state: SessionState) -> AgentSession {

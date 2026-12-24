@@ -7,6 +7,7 @@ use deck_api::*;
 
 use super::bot_control::gate::BotTarget;
 use super::bot_send::queued;
+use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -822,10 +823,21 @@ impl Service {
         // 使えない間は予算の判断待ちも出さないよう、予算より先に見る。
         let account = |model: &str| self.work_account(role, &targets, remote.as_ref(), model, by);
         let picked = account(&model)?;
+        // 枠が切れている間は、Deck と bot の新しい作業を始めない（#484）。利用者が始めるものは止めない。
+        let login = match (role, by) {
+            (SessionRole::Work, StartedBy::Bot) => {
+                self.held_login(&targets, picked.as_ref(), remote.as_ref())?
+            }
+            _ => None,
+        };
+        let limited = |model: &str| match &login {
+            Some(login) => self.refuse_on_limit(login, model),
+            None => Ok(()),
+        };
         // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
         // 止めるときは作業フォルダを用意しない。
         let asked_model = model.clone();
-        let (model, once) = match self.budget_gate(role, &targets, model, source, by)? {
+        let (model, once) = match self.budget_gate(role, &targets, model, source, by, &limited)? {
             super::budget_policy::Gate::Start { model, once } => (model, once),
             super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
         };
@@ -852,7 +864,7 @@ impl Service {
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
         spec.claude_account = account;
-        spec.model = Some(model);
+        spec.model = Some(model.clone());
         spec.effort = own
             .effort
             .or(project.effort)
@@ -865,6 +877,9 @@ impl Service {
             spec.session_id = Some(id);
         }
         let response = self.launch(runtime, spec, targets, own, harness, Some(source))?;
+        if let Some(login) = login {
+            self.note_new_start(&login, &model);
+        }
         // 「今回だけ」は、始められてから使い切る。
         if let Some(once) = once {
             self.use_budget_once(once);
@@ -958,7 +973,9 @@ impl Service {
             .unwrap_or((fallback.model, ModelSource::RoleDefault));
             // 予算の決まり（#223）。fork の元から引き継いだモデルは下げずに知らせるだけ。
             let (model, once) =
-                match self.budget_gate(role, &targets, model, source, spec.started_by)? {
+                match self
+                    .budget_gate(role, &targets, model, source, spec.started_by, &|_| Ok(()))?
+                {
                     super::budget_policy::Gate::Start { model, once } => (model, once),
                     super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
                 };
@@ -1118,7 +1135,37 @@ impl Service {
             self.drop_queue(&deck_store::QueueTarget::Session(id.clone()))?;
         }
         self.pump_locked(runtime.as_mut());
-        self.session(id)
+        let response = self.session(id)?;
+        if state == SessionState::Queued && response.session.state == SessionState::Done {
+            self.tell_never_ran(id);
+        }
+        Ok(response)
+    }
+
+    /// bot が始めた作業を、一度も動かないうちに利用者が中断した（会話は終わる）。だれも進めない Track が残らない
+    /// ように、受け持つ bot に知らせる（#1722）。
+    fn tell_never_ran(&self, id: &SessionId) {
+        let Some(dot) = lock(&self.dot_workers).dot_of(id) else {
+            return;
+        };
+        let titles: String = match lock(&self.inner).store.state() {
+            Ok(state) => {
+                let own = tracks_of(&state, id);
+                let own = state.tracks.iter().filter(|track| own.contains(&track.id));
+                own.map(|track| format!("Track「{}」の", track.title))
+                    .collect()
+            }
+            Err(error) => {
+                eprintln!("deck-service: {id} の Track を読めない: {error}");
+                String::new()
+            }
+        };
+        let text = format!(
+            "{WORKER_NOTICE}{titles}作業のセッション {id} を、起こす順番を待っている間に、利用者が中断しました。\
+             一度も動いていないので、会話を終わらせました。最初の指示は渡っておらず、作業は進んでいません。\
+             続けるかは、利用者に確かめてから決めてください。"
+        );
+        self.push_dot_result(&dot, self.repos_of_session(id), text);
     }
 
     /// 持っているプロセスがないセッション（終わったもの、前の実行が持っていた未確認のもの）を
@@ -1131,8 +1178,13 @@ impl Service {
         self.forget_paused(id);
         self.cancel_limit_move(id);
         self.drop_limit_stop(id);
+        self.closing(id);
         let closed = runtime.close(id);
         self.pump_locked(runtime.as_mut());
+        // 消えるのを待つものは、消えた記録が出るまで覚えておく。
+        if !matches!(closed, Err(AgentError::NotReaped)) {
+            self.not_closing(id);
+        }
         let left = match closed {
             Err(AgentError::NotOwned(_))
                 if is_ended(session.state) || session.state == SessionState::Unknown =>

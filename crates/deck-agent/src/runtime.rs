@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, TurnId};
 
 use approvals::track_events;
+use reclaim::Reclaim;
 
 use crate::{
     AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, CliChild, CliInput,
@@ -19,18 +20,21 @@ use crate::{
     ImageInput, LaunchFailure, LaunchGeneration, LaunchKind, LaunchPreparationError,
     LaunchPreparationRequest, LaunchSpec, LimitSeen, Observation, OutsideNote, PauseStop,
     PauseView, PermissionDecision, ProcessCliLauncher, ProcessExit, Readiness, ReadinessStage,
-    Registration, ResumeBinding, SessionOutput, StartFrom, StartedBy, StartedSession, StopError,
-    StopPort, Supervision, Supervisor, WRITE_LIMIT, input::InputThread, scope_digest,
+    Registered, Registration, ResumeBinding, SessionOutput, StartFrom, StartedBy, StartedSession,
+    StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT, input::InputThread, scope_digest,
     stop_port::NEVER_LAUNCHED,
 };
 
 mod approvals;
+mod reclaim;
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
 /// 止める信号を送ってから、子の終わりを待つ上限。過ぎたら「回収待ち」として持ち続ける。
 const DEFAULT_REAP_LIMIT: Duration = Duration::from_secs(5);
+/// 「回収待ち」の子の、停止ポートの1回の確認を待つ上限。
+const PROOF_WAIT: Duration = Duration::from_millis(200);
 /// 「回収待ち」の子を確かめ直す間隔。
 const RECHECK: Duration = Duration::from_secs(1);
 /// まとめて終わらせるときに、全部合わせて待つ上限。サービスは 60 秒で落とされるので、記録と後片付けの分を残す（#90）。
@@ -64,6 +68,8 @@ struct Supervised<W> {
     interrupt_timeout: Duration,
     /// 子孫が消えるまで、終了も実行枠の解放も待つ（[`crate::Executor::supervise_descendants`]）。
     descendants: bool,
+    /// Codex の回収の進み。Claude は `None`。
+    reclaim: Option<Arc<Reclaim>>,
 }
 
 impl<W> Clone for Supervised<W> {
@@ -81,6 +87,7 @@ impl<W> Clone for Supervised<W> {
             reap_limit: self.reap_limit,
             interrupt_timeout: self.interrupt_timeout,
             descendants: self.descendants,
+            reclaim: self.reclaim.clone(),
         }
     }
 }
@@ -120,9 +127,21 @@ struct Handle<W> {
     outside: bool,
     /// 子孫の終わりを、実行ごとの cgroup で確かめられる。
     contained: bool,
+    /// Codex：Deck が終わらせた（起動の失敗も）。終わりを渡したら、持つのをやめる。
+    closed: bool,
+    /// Codex：消えたと証明され、終わりの出来事も渡した。
+    reclaimed: bool,
 }
 
 impl<W: CliWriter + 'static> Handle<W> {
+    /// 同じ会話を、もう起こしてよい。Codex では、証明された終わりを渡すまで `false`。
+    fn gone(&self) -> bool {
+        match self.sup.reclaim {
+            Some(_) => self.reclaimed,
+            None => lock(&self.machine).exit_code().is_some(),
+        }
+    }
+
     /// 書こうとしたら、直接の子が終わっていた。子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも
     /// 終了にする。子孫が消えるまで待つ実行役では、子孫が残っている間は終了にせず、「回収待ち」を返す（#1550）。
     fn note_exited(&self, code: Option<i32>) -> Option<Unreaped<W>> {
@@ -143,6 +162,8 @@ struct Unreaped<W> {
     descendants: bool,
     /// 停止ポートに登録したときの実行世代。
     generation: Option<u64>,
+    /// Codex：消えたと停止ポートで証明できるまで残す。登録と、区画の digest。
+    execution: Option<(Registered, String)>,
     /// 次に確かめる時刻。`None` は確かめ終えたもので、終わりの出来事を渡すまで残す。
     next: Option<Instant>,
 }
@@ -153,6 +174,7 @@ impl<W> Unreaped<W> {
             child,
             descendants,
             generation,
+            execution: None,
             next: Some(Instant::now() + RECHECK),
         }
     }
@@ -198,6 +220,7 @@ pub struct CliRuntime<L: CliLauncher = ProcessCliLauncher> {
     resume_binding: Option<ResumeBinding>,
     pre_writer_hook: Option<PreWriterHook>,
     pre_recovery_hook: Option<PreWriterHook>,
+    after_collect_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 試験用：監督者を登録したあと、子を起こす前に呼ぶ（その間に停止が届く場合を作る）。
     #[cfg(test)]
     pub(crate) before_gate: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -252,6 +275,7 @@ where
             resume_binding: None,
             pre_writer_hook: None,
             pre_recovery_hook: None,
+            after_collect_hook: None,
             #[cfg(test)]
             before_gate: None,
         }
@@ -314,6 +338,13 @@ where
     pub fn reap_trigger(&self, session: &SessionId) -> Option<impl Fn() + Send + Sync + use<L>> {
         let sup = self.sessions.get(session)?.sup.clone();
         Some(move || approvals::begin_reap(&sup))
+    }
+
+    /// 出来事を集めた直後に呼ぶ（その間に終わりが証明される場合を作る）。試験専用。
+    #[doc(hidden)]
+    pub fn with_after_collect_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.after_collect_hook = Some(Arc::new(hook));
+        self
     }
 
     /// 答えを消費したあと、出さなかった要求の後始末を決める前に呼ぶ。試験専用。
@@ -412,9 +443,7 @@ where
         if handle.input.is_queued() {
             let gone = lock(&handle.child).try_wait()?;
             if let Some(exit) = gone {
-                if let Some(kept) = handle.note_exited(exit.code) {
-                    self.unreaped.entry(session.clone()).or_insert(kept);
-                }
+                reclaim::begin(&handle.sup, false);
                 return Err(AgentError::Exited { code: exit.code });
             }
         }
@@ -454,6 +483,85 @@ where
         {
             eprintln!("deck-agent: {id} を起こさなかったことを記録できない: {error:?}");
         }
+    }
+
+    /// Codex に終わりを頼む。待たない。もう終わらせているか、自分で終わっていれば、終わり方は変えない。
+    fn begin_close(&mut self, session: &SessionId) {
+        let Some(handle) = self.sessions.get(session) else {
+            return;
+        };
+        let exited = matches!(lock(&handle.child).try_wait(), Ok(Some(_)));
+        if !exited && !handle.sup.reaping.load(Ordering::SeqCst) {
+            self.begin_shutdown(handle, false);
+        }
+        reclaim::begin(&handle.sup, !exited);
+        self.sessions
+            .entry(session.clone())
+            .and_modify(|h| h.closed = true);
+    }
+
+    /// Codex の終わりが証明されるのを待つ。待つ長さは、回収を頼んだ時から数える（2回目の `close` は待たない）。過ぎたら
+    /// 「回収待ち」のまま持ち続ける。
+    fn wait_reclaimed(
+        &mut self,
+        session: &SessionId,
+        end: Option<Instant>,
+    ) -> Result<(), AgentError> {
+        if self.unreaped.contains_key(session) {
+            return self.recheck(session);
+        }
+        let handle = self.handle(session)?;
+        let Some(reclaim) = &handle.sup.reclaim else {
+            return Ok(());
+        };
+        let begun = reclaim.begun().unwrap_or_else(Instant::now);
+        let until = begun + self.close_grace + self.reap_limit;
+        if !reclaim.wait_done(end.map_or(until, |end| end.min(until))) {
+            let exited = matches!(lock(&handle.child).try_wait(), Ok(Some(_)));
+            let left = AgentError::DescendantsRunning;
+            return Err(if exited { left } else { AgentError::NotReaped });
+        }
+        self.settle_reclaimed(session);
+        Ok(())
+    }
+
+    /// 証明された Codex の終わりを取り込む。Deck が終わらせたものは、ここで手放す。
+    fn settle_reclaimed(&mut self, session: &SessionId) {
+        let Some(handle) = self.sessions.get_mut(session) else {
+            return;
+        };
+        handle.reclaimed = true;
+        if handle.contained {
+            self.emptied.insert(session.clone());
+        }
+        if handle.closed {
+            self.sessions.remove(session);
+        }
+    }
+
+    /// 起動の途中で失敗したセッションを終わらせる。Codex は、Deck が閉じたのではなく失敗として終わる。
+    fn abandon_start(&mut self, session: &SessionId) {
+        let handle = self.sessions.get_mut(session);
+        let Some(handle) = handle.filter(|handle| handle.sup.reclaim.is_some()) else {
+            let _ = self.close(session);
+            return;
+        };
+        handle.closed = true;
+        handle.input.close();
+        reclaim::begin(&handle.sup, false);
+        let _ = self.wait_reclaimed(session, None);
+    }
+
+    /// 元の世代の回収を始めたあとは、新しい入力を受けない（stdin は閉じ、子は止まる途中）。
+    fn refuse_while_reaping(&self, session: &SessionId) -> Result<(), AgentError> {
+        let handle = self.handle(session)?;
+        if !handle.sup.reaping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(match lock(&handle.child).try_wait() {
+            Ok(Some(exit)) => AgentError::Exited { code: exit.code },
+            _ => AgentError::Protocol("世代の回収中は入力を受けない".into()),
+        })
     }
 
     /// 子に終わりを頼む。終わりは待たない。`wait` なら、中断の行を書き終えるのは待つ。
@@ -573,7 +681,16 @@ where
         if kept.next.is_none() {
             return Ok(());
         }
-        match try_reap(&kept.child, kept.descendants) {
+        let reaped = try_reap(&kept.child, kept.descendants).and_then(|reaped| {
+            let (Some(port), Some((execution, scope))) = (&self.stop_port, &kept.execution) else {
+                return Ok(reaped);
+            };
+            let proof = port.reclaimed(execution, scope, PROOF_WAIT);
+            let proof = proof.ok_or(AgentError::DescendantsRunning)?;
+            port.retire_reclaimed(&proof);
+            Ok(reaped)
+        });
+        match reaped {
             Ok((exit, proof)) => {
                 kept.next = None;
                 let generation = kept.generation;
@@ -608,13 +725,22 @@ where
         self.recheck(&id)?;
         self.unreaped.remove(&id);
         if let Some(handle) = self.sessions.get(&id) {
-            let mut machine = lock(&handle.machine);
-            if machine.exit_code().is_none() {
-                return Err(AgentError::Spawn(format!("{id} はもう動いている")));
+            if !handle.gone() {
+                let reaping = handle.sup.reaping.load(Ordering::SeqCst);
+                let running = AgentError::Spawn(format!("{id} はもう動いている"));
+                return Err(if reaping {
+                    AgentError::NotReaped
+                } else {
+                    running
+                });
             }
-            self.stops.extend(machine.take_stops());
-            drop(machine);
+            self.stops.extend(lock(&handle.machine).take_stops());
             self.sessions.remove(&id);
+        }
+        // 終わりを証明できない Codex は起こさない。
+        let codex = self.launcher.executor().route() == ExecutorRoute::CodexAppServer;
+        if codex && self.stop_port.is_none() {
+            return Err(registration_failed("停止ポートがない"));
         }
         spec.session_id = Some(id.clone());
         // 起動の前の検査（#90 設計 v2.9 §2.1）。Claude の既定は失敗しない。停止ポートの席を取る前に行い、断ったら
@@ -649,6 +775,7 @@ where
         // 子の起動は、登録の中のゲート（`GatedSupervisor`）のロックの下で、フェンスを確かめてから行う。
         // 登録後に停止の要求が来ても、子の起動前なら「起動しない」で確定し、起動後なら通常の回収になる。
         let pass = spec.passes_pause();
+        let mut execution = None;
         let (gate, generation) = match &self.stop_port {
             Some(port) => {
                 let digest = scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]);
@@ -673,14 +800,17 @@ where
                     role: format!("{:?}", spec.role).to_ascii_lowercase(),
                     started_by: spec.started_by,
                     bot_work: spec.bot_work,
-                    scope_digest: digest,
+                    scope_digest: digest.clone(),
                     supervision: self.launcher.supervision(&spec),
                     supervisor: Arc::clone(&gate) as Arc<dyn Supervisor>,
                 };
                 // 子はまだいない。登録できなければ何も起動せずに断る。
-                if let Err(error) = reservation.activate(registration) {
-                    self.never_launched(&spec, &id, Some(generation));
-                    return Err(Refusal::from(error).into());
+                match reservation.activate(registration) {
+                    Ok(registered) => execution = codex.then_some((registered, digest)),
+                    Err(error) => {
+                        self.never_launched(&spec, &id, Some(generation));
+                        return Err(Refusal::from(error).into());
+                    }
                 }
                 (Some(gate), Some(generation))
             }
@@ -801,13 +931,9 @@ where
                             // 子は存在する。止めて回収まで確かめ、確かめられたときだけ登録を外す。
                             let _ = supervisor.terminate_and_reap();
                             let Observation::ExitedAndReaped(proof) = supervisor.observe() else {
-                                keep_unreaped(
-                                    &mut self.unreaped,
-                                    id,
-                                    child,
-                                    descendants,
-                                    generation,
-                                );
+                                let mut left = Unreaped::new(child, descendants, generation);
+                                left.execution = execution;
+                                keep_unreaped(&mut self.unreaped, id, left);
                                 // 確かめられなければ登録を残し、やり直せる「停止中」ではなく失敗にする。
                                 return Err(registration_failed(format!(
                                     "開始を許可しなかった子の回収を確かめられない（{refused}）"
@@ -822,7 +948,8 @@ where
                         let released = lock(&child).release();
                         if let Err(error) = released {
                             let _ = reap(&child, Duration::ZERO, self.reap_limit);
-                            keep_unreaped(&mut self.unreaped, id, child, descendants, generation);
+                            let left = Unreaped::new(child, descendants, generation);
+                            keep_unreaped(&mut self.unreaped, id, left);
                             return Err(error);
                         }
                     }
@@ -868,7 +995,9 @@ where
                         self.never_launched(&spec, &id, generation);
                     }
                     if let Some(child) = left {
-                        keep_unreaped(&mut self.unreaped, id, child, descendants, generation);
+                        let mut left = Unreaped::new(child, descendants, generation);
+                        left.execution = execution;
+                        keep_unreaped(&mut self.unreaped, id, left);
                     }
                     return Err(error);
                 }
@@ -901,7 +1030,14 @@ where
             reap_limit: self.reap_limit,
             interrupt_timeout: self.interrupt_timeout,
             descendants,
+            reclaim: execution
+                .as_ref()
+                .map(|(registered, _)| Arc::new(Reclaim::new(registered.clone()))),
         };
+        if let (Some(port), Some((_, scope))) = (self.stop_port.clone(), execution) {
+            let (sup, exited) = (sup.clone(), Arc::clone(&exited));
+            thread::spawn(move || reclaim::run(sup, port, scope, exited));
+        }
         if let Some(gate) = &gate
             && let Slot::Attached(supervisor) = &*lock(&gate.slot)
         {
@@ -930,10 +1066,12 @@ where
                 generation,
                 outside: spec.remote.is_some(),
                 contained: self.launcher.supervision(&spec) == Supervision::ExecutionUnit,
+                closed: false,
+                reclaimed: false,
             },
         );
         if let Some(error) = write_failed {
-            let _ = self.close(&id);
+            self.abandon_start(&id);
             return Err(error);
         }
         // 準備ができるまで（Codex：initialize → 認証 → 設定の読み返し → thread → もう一度読み返し）、初回の発言も
@@ -947,7 +1085,7 @@ where
             }
         });
         if let Err(error) = ready {
-            let _ = self.close(&id);
+            self.abandon_start(&id);
             return Err(error);
         }
         if let Some(prompt) = &spec.prompt
@@ -959,7 +1097,7 @@ where
             {
                 let _ = lock(&handle.child).kill_group();
             }
-            let _ = self.close(&id);
+            self.abandon_start(&id);
             return Err(error);
         }
         let pid = self.handle(&id)?.pid;
@@ -990,10 +1128,7 @@ where
         images: &[ImageInput],
         limit: Duration,
     ) -> Result<SendOutcome, AgentError> {
-        // 元の世代の回収を始めたあとは、新規入力を受けない（stdin は閉じ、子は止まる途中）。
-        if self.handle(session)?.sup.reaping.load(Ordering::SeqCst) {
-            return Err(AgentError::Protocol("世代の回収中は入力を受けない".into()));
-        }
+        self.refuse_while_reaping(session)?;
         let turn = TurnId(new_uuid()?);
         let queued = self.apply_within(session, limit, |machine| {
             machine.send(text, images, turn.clone(), now())
@@ -1019,9 +1154,7 @@ where
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
-        if self.handle(session)?.sup.reaping.load(Ordering::SeqCst) {
-            return Err(AgentError::Protocol("世代の回収中は入力を受けない".into()));
-        }
+        self.refuse_while_reaping(session)?;
         let turn = TurnId(new_uuid()?);
         let request_id = new_uuid()?;
         let queued = self.apply(session, |machine| {
@@ -1059,6 +1192,10 @@ where
         if self.unreaped.contains_key(session) {
             return self.recheck(session);
         }
+        if self.handle(session)?.sup.reclaim.is_some() {
+            self.begin_close(session);
+            return self.wait_reclaimed(session, None);
+        }
         let handle = self
             .sessions
             .remove(session)
@@ -1071,6 +1208,13 @@ where
     /// 全部に先に終わりを頼み、待つ時間を分け合う。
     fn close_all(&mut self, sessions: &[SessionId]) -> Vec<Result<(), AgentError>> {
         let end = Instant::now() + self.close_all_limit;
+        if self.launcher.executor().route() == ExecutorRoute::CodexAppServer {
+            sessions
+                .iter()
+                .for_each(|session| self.begin_close(session));
+            let wait = |session| self.wait_reclaimed(session, Some(end));
+            return sessions.iter().map(wait).collect();
+        }
         let mut handles = Vec::new();
         for session in sessions {
             if !self.unreaped.contains_key(session)
@@ -1132,13 +1276,30 @@ where
             // 確かめられなければ、次の回に見る。
             let _ = self.recheck(&id);
         }
+        // 先に終わりを見てから集める。逆だと、終わりの出来事を渡す前に「回収待ち」から外れる。
+        let ended = self.sessions.iter().filter(|(_, handle)| {
+            let done = handle.sup.reclaim.as_ref().is_some_and(|r| r.done());
+            done && !handle.reclaimed
+        });
+        let ended: Vec<SessionId> = ended.map(|(id, _)| id.clone()).collect();
         let events = self.received.try_iter().collect();
+        if let Some(hook) = &self.after_collect_hook {
+            hook();
+        }
         self.unreaped.retain(|_, kept| kept.next.is_some());
+        for id in ended {
+            self.settle_reclaimed(&id);
+        }
         events
     }
 
     fn unreaped(&self) -> Vec<SessionId> {
-        self.unreaped.keys().cloned().collect()
+        let reclaiming = self.sessions.iter().filter(|(_, handle)| {
+            let begun = handle.sup.reclaim.as_ref().and_then(|r| r.begun());
+            begun.is_some() && !handle.reclaimed
+        });
+        let reclaiming = reclaiming.map(|(id, _)| id);
+        self.unreaped.keys().chain(reclaiming).cloned().collect()
     }
 
     fn drain_spans(&mut self) -> Vec<TraceSpan> {
@@ -1152,7 +1313,7 @@ where
     fn live_sessions(&self) -> Vec<SessionId> {
         self.sessions
             .iter()
-            .filter(|(_, handle)| lock(&handle.machine).exit_code().is_none())
+            .filter(|(_, handle)| !handle.gone())
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -1203,10 +1364,9 @@ where
 
     fn generation(&self, session: &SessionId) -> Option<LaunchGeneration> {
         let handle = self.sessions.get(session)?;
-        if lock(&handle.machine).exit_code().is_some() {
-            return None;
-        }
-        *lock(&handle.sup.generation)
+        (!handle.gone())
+            .then(|| *lock(&handle.sup.generation))
+            .flatten()
     }
 
     fn approval_sender(
@@ -1672,16 +1832,14 @@ fn try_reap<W: CliWriter>(
     Ok((exit, proof))
 }
 
-/// 起動の途中で失敗した子が、止めても残っていれば持ち続ける。
+/// 起動の途中で失敗した子が、止めても残っていれば持ち続ける。Codex は、消えたと証明できるまで残す。
 fn keep_unreaped<W: CliWriter>(
     unreaped: &mut HashMap<SessionId, Unreaped<W>>,
     session: SessionId,
-    child: Arc<Mutex<W>>,
-    descendants: bool,
-    generation: Option<u64>,
+    left: Unreaped<W>,
 ) {
-    if try_reap(&child, descendants).is_err() {
-        unreaped.insert(session, Unreaped::new(child, descendants, generation));
+    if left.execution.is_some() || try_reap(&left.child, left.descendants).is_err() {
+        unreaped.insert(session, left);
     }
 }
 
@@ -1758,6 +1916,9 @@ fn read_loop<R: CliReader, W: CliWriter + 'static>(
                 if fatal {
                     // 必須フレームの破損・契約不一致：追加の RPC は送らず、実行の全員を止めて回収する。
                     sup.comm_ok.store(false, Ordering::SeqCst);
+                    if sup.reclaim.is_some() {
+                        approvals::begin_reap(sup);
+                    }
                     let _ = lock(&sup.child).kill_group();
                 }
             }
@@ -1768,9 +1929,11 @@ fn read_loop<R: CliReader, W: CliWriter + 'static>(
             }
         }
     }
-    if sup.input.is_queued() {
-        // 子が自分で終わったときは、だれも閉じない。書き込みのスレッドと見張りを終わらせる。
-        sup.input.abandon();
+    if let Some(reclaim) = &sup.reclaim {
+        // 終わりは、回収のスレッドが出す。書き込みのスレッドと見張りも、ここで終わる。
+        reclaim.read_all();
+        approvals::begin_reap(sup);
+        return;
     }
     // 直接の子の終わり（と、待つ実行役では子孫の停止）を確認できるまで、終了（作業フォルダ・実行枠の解放の合図）を
     // 出さない。

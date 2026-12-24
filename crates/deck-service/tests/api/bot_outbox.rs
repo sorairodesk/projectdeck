@@ -970,3 +970,65 @@ async fn a_queued_user_message_to_the_dot_that_may_not_have_arrived_is_never_res
     assert_eq!(h.sent_to(&first.session).len(), sent, "渡し直した");
     assert_eq!(h.coordinator_queue(DOT).await, ["その次"]);
 }
+
+/// 枠を待っている間に bot を長く止めても、再開したとたんに、ほかの会話の裏の作業を止めない（#1722）。
+#[tokio::test]
+async fn a_pause_does_not_count_as_waiting_for_room() {
+    for paused in [false, true] {
+        let h = one_slot();
+        let old = of_the_last_run(&h, "old");
+        let server = by_hand(&h, work_ref(2), "server").await;
+        turn(&h, &server);
+        h.runtime.0.lock().unwrap().background = vec![server.clone()];
+        h.clock.0.fetch_add(3600, Ordering::SeqCst);
+        let path = format!("/v2/sessions/{old}/messages");
+        let _: SendOutcome = read(h.post(&path, &say("続き", "u1")).await).await;
+        let round = |secs| {
+            h.clock.0.fetch_add(secs, Ordering::SeqCst);
+            h.service.tick_coordinators();
+            h.service.pump_runtime();
+        };
+        round(10);
+        if paused {
+            pause_bot(&h);
+            (0..20).for_each(|_| round(60));
+            resume_bot(&h);
+        }
+        round(10);
+        round(10);
+        let closed = RuntimeCall::Close(server);
+        assert!(!h.runtime.calls().contains(&closed), "停止: {paused}");
+    }
+}
+
+/// 枠を待っている bot の開始を利用者が中断したら、会話を終わらせて bot に1回知らせる。あとで指示のないまま起きて、
+/// だれも進めない Track が残らない（#1722）。
+#[tokio::test]
+async fn an_interrupted_start_ends_and_the_bot_is_told() {
+    let h = one_slot();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    let first = by_hand(&h, work_ref(1), "first").await;
+    user_says(&h, &first, "長い作業").await;
+    second_track_may_start(&h).await;
+    h.service.start_ready_tracks().unwrap();
+    let queued = card_of(&h.state().await, 2).track.auto_start.unwrap();
+    let queued = queued.started.unwrap().session.unwrap();
+    let act = format!("/v2/sessions/{queued}/interrupt");
+    let done: SessionResponse = read(h.post(&act, &serde_json::json!({})).await).await;
+    assert_eq!(done.session.state, SessionState::Done);
+    turn(&h, &first);
+    for _ in 0..5 {
+        h.clock.0.fetch_add(60, Ordering::SeqCst);
+        h.service.tick_coordinators();
+        h.service.start_ready_tracks().unwrap();
+        h.service.pump_runtime();
+    }
+    let works = |spec: &LaunchSpec| spec.role == SessionRole::Work;
+    assert_eq!(h.launched().into_iter().filter(works).count(), 1);
+    assert!(h.sent_to(&queued).is_empty());
+    let told = crate::limit_move::told(&h, "一度も動いていないので、会話を終わらせました");
+    assert_eq!(told, 1);
+}
