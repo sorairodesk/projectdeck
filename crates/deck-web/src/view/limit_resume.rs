@@ -3,16 +3,17 @@
 
 use std::future::Future;
 
-use deck_api::{LimitResumeList, LimitStopped};
+use deck_api::{LimitResumeList, LimitStopped, LimitWaiting};
 use leptos::prelude::*;
 
 use crate::base::ClientError;
 use crate::client;
 use crate::limit_resume;
 use crate::route;
+use crate::sync::Shared;
 use crate::view::parts::SectionTitle;
 use crate::view::poll::{Polled, poll};
-use crate::view::small::{click_fn, spawn_local};
+use crate::view::small::{click_fn, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 取り直す間隔（秒）。
@@ -43,13 +44,19 @@ impl Panel {
 }
 
 #[component]
-pub fn LimitResumePanel(saver: Memo<bool>) -> impl IntoView {
+pub fn LimitResumePanel(shared: Shared, saver: Memo<bool>) -> impl IntoView {
     let panel = Panel {
         polled: poll(EVERY_SECS, saver, client::fetch_limit_resume),
         busy: RwSignal::new(false),
         error: RwSignal::new(None),
     };
     let loaded = panel.polled.loaded;
+    let waits = memo(move |_| {
+        shared
+            .snapshot
+            .with(|s| s.as_ref().map(|s| s.limit_waits.clone()))
+            .unwrap_or_default()
+    });
     let failure = move || {
         let read = || loaded.error.get();
         let read = || read().map(|error| format!("一覧を取得できません：{error}"));
@@ -78,7 +85,7 @@ pub fn LimitResumePanel(saver: Memo<bool>) -> impl IntoView {
                     </div>
                     {empty.then(|| view! { <p class="hint">"止まっている会話はありません。"</p> })}
                     <ul class="mcp-server-list">
-                        {list.stops.into_iter().map(|stop| row(panel, stop)).collect_view()}
+                        {list.stops.into_iter().map(|stop| row(panel, waits, stop)).collect_view()}
                     </ul>
                 }
             })}
@@ -86,16 +93,25 @@ pub fn LimitResumePanel(saver: Memo<bool>) -> impl IntoView {
     }
 }
 
-fn row(panel: Panel, stop: LimitStopped) -> impl IntoView {
+fn row(panel: Panel, waits: Memo<Vec<LimitWaiting>>, stop: LimitStopped) -> impl IntoView {
     let session = stop.session.clone();
+    let hold = {
+        let id = stop.session.clone();
+        move || waits.with(|waits| waits.iter().find(|w| w.session == id)?.hold)
+    };
+    let (title, label) = (
+        limit_resume::title(&stop),
+        limit_resume::remove_label(stop.state),
+    );
+    let (href, since) = (route::session_href(&stop.session), stop.stopped_at);
     view! {
         <li class="mcp-server">
             <div class="mcp-server-head">
-                <a href=route::session_href(&stop.session)>{limit_resume::title(&stop)}</a>
-                <span class="hint">{format!("{} に停止", local_time(stop.stopped_at))}</span>
+                <a href=href>{title}</a>
+                <span class="hint">{format!("{} に停止", local_time(since))}</span>
             </div>
-            <span>{limit_resume::state_text(&stop, local_time)}</span>
-            {limit_resume::remove_label(stop.state).map(|label| view! {
+            <span>{move || limit_resume::state_text(&stop, hold(), local_time)}</span>
+            {label.map(|label| view! {
                 <div class="actions">
                     <button
                         type="button"

@@ -1644,6 +1644,29 @@
       },
       "type": "object"
     },
+    "LimitWaiting": {
+      "description": "利用枠が切れて止まり、枠が戻ったら同じ会話で続けるのを待っている会話（#1223）。",
+      "properties": {
+        "hold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitHold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "枠が戻っても、まだ続けられないわけ。"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
     "LinkOrigin": {
       "description": "つないだ経緯。",
       "oneOf": [
@@ -3209,6 +3232,31 @@
       ],
       "type": "object"
     },
+    "WaitHold": {
+      "description": "ためた発言や続きを、いまは渡さないわけ。待っていても解けず、利用者が解くものだけ。",
+      "oneOf": [
+        {
+          "const": "track_stopped",
+          "description": "失敗が続いて止めている Track の作業（#1052）。",
+          "type": "string"
+        },
+        {
+          "const": "bot_stopped",
+          "description": "bot を止めている（#773）。",
+          "type": "string"
+        },
+        {
+          "const": "track_and_bot_stopped",
+          "description": "上の2つが重なっている。判断待ちの答えも、bot を再開するまで読まない。",
+          "type": "string"
+        },
+        {
+          "const": "repo_protected",
+          "description": "リポジトリの保護中（#773）。",
+          "type": "string"
+        }
+      ]
+    },
     "WorkBinding": {
       "description": "企画・作業とセッションの紐づけ。1つのセッションを複数の先に紐づけてよい（統括 dot など）。",
       "properties": {
@@ -3357,6 +3405,13 @@
       "description": "Idea を Issue にするときの設定が「自動」の企画。ない企画は「手動」。",
       "items": {
         "$ref": "#/$defs/IdeaIssueSetting"
+      },
+      "type": "array"
+    },
+    "limit_waits": {
+      "description": "利用枠が切れて止まり、枠が戻るのを待っている会話（#1223）。Swift の型には書き出さない。",
+      "items": {
+        "$ref": "#/$defs/LimitWaiting"
       },
       "type": "array"
     },
