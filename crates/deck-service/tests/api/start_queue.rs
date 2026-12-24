@@ -249,7 +249,7 @@ async fn a_merged_session_is_parked_and_resumes_on_the_next_message() {
 
 /// 決まった値を返す稼働状況。
 #[derive(Clone, Copy)]
-struct FixedProbe {
+pub(crate) struct FixedProbe {
     cores: u32,
     free_mib: u32,
     load: u32,
@@ -263,7 +263,7 @@ const HEAVY: FixedProbe = FixedProbe {
 };
 
 /// 空いている16コアの機械。
-const ROOMY: FixedProbe = FixedProbe {
+pub(crate) const ROOMY: FixedProbe = FixedProbe {
     cores: 16,
     free_mib: 64_000,
     load: 0,
@@ -281,7 +281,7 @@ impl deck_service::HostProbe for FixedProbe {
     }
 }
 
-fn monitor(h: &Harness, probe: FixedProbe) {
+pub(crate) fn monitor(h: &Harness, probe: FixedProbe) {
     h.service
         .enable_host_monitor(deck_service::HostMonitor::new(Box::new(probe), None))
         .unwrap();
