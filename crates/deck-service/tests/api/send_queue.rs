@@ -593,14 +593,42 @@ async fn a_message_sent_at_once_waits_when_it_cannot_overtake() {
         assert!(sent.queued, "{state:?}");
     }
     h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    // 割り込む渡し方のない実装へは、直接渡さない（順番待ちの一覧に出ず、取り消せなくなる）。
+    let no_interrupt = |on: bool| {
+        let mut state = h.runtime.0.lock().unwrap();
+        state.no_interrupt = on.then(|| id.clone()).into_iter().collect();
+    };
+    no_interrupt(true);
+    let sent: SendOutcome = read(h.post(&path, &at_once("今すぐ", "n8")).await).await;
+    assert!(sent.queued);
+    no_interrupt(false);
     drain(&h).await;
     let sent: SendOutcome = read(h.post(&path, &at_once("今すぐ", "n9")).await).await;
     assert!(sent.queued);
-    assert_eq!(h.session_queue(&id).await.len(), 4);
+    assert_eq!(h.session_queue(&id).await.len(), 5);
     assert!(h.sent_at_once().is_empty());
 }
 
-/// 届いたか分からなければ、そう返す。順番待ちには足さず、その実行にはもう割り込まない。
+/// 押すのとターンの終わりが重なり、順番待ちがまだ残っていても、「今すぐ」は先に渡る。
+#[tokio::test]
+async fn a_message_sent_at_once_goes_first_even_if_the_turn_just_ended() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    let path = format!("/v2/sessions/{id}/messages");
+    read::<SendOutcome>(h.post(&path, &say("あとで", "q1")).await).await;
+    // ターンが終わった知らせは、送る要求の中で初めて読まれる。
+    let mut idle = session(&id.0, SessionState::Idle);
+    idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    idle.role = Some(SessionRole::Work);
+    h.runtime.push(DeckEvent::SessionUpdated(idle));
+    let sent: SendOutcome = read(h.post(&path, &at_once("今すぐ", "n1")).await).await;
+    assert!(!sent.queued);
+    assert_eq!(h.sent_at_once(), ["今すぐ"]);
+}
+
+/// 届いたか分からなければ、そう返す。順番待ちには足さず、その実行にはもう割り込まない。同じ鍵の再送は、相手が
+/// また書けるようになっても渡さず、同じことを返す。
 #[tokio::test]
 async fn an_unconfirmed_message_sent_at_once_says_so() {
     let h = harness();
@@ -611,13 +639,51 @@ async fn an_unconfirmed_message_sent_at_once_says_so() {
     let refused = h.post(&path, &at_once("今すぐ", "n1")).await;
     let refused = error(refused, ApiErrorKind::Internal).await;
     assert_eq!(refused.message, AgentError::DeliveryUnknown.to_string());
-    assert!(h.session_queue(&id).await.is_empty());
+    let unknown = Some(deck_api::approval_kinds::DELIVERY_UNKNOWN);
+    assert_eq!(refused.approval_kind.as_deref(), unknown);
 
-    let state = &h.runtime.0;
-    state.lock().unwrap().write_unknown.insert(id.clone());
-    let sent: SendOutcome = read(h.post(&path, &at_once("もう一度", "n2")).await).await;
-    assert!(sent.queued);
+    h.runtime.0.lock().unwrap().write_unknown.insert(id.clone());
+    let again = error(
+        h.post(&path, &at_once("今すぐ", "n1")).await,
+        ApiErrorKind::Internal,
+    )
+    .await;
+    assert_eq!(again, refused);
+    let other = h.post(&path, &at_once("もう一度", "n2")).await;
+    let other = error(other, ApiErrorKind::Conflict).await;
+    assert_eq!(other.message, AgentError::InputStuck.to_string());
+
+    h.runtime.0.lock().unwrap().write_unknown.clear();
+    let again = error(
+        h.post(&path, &at_once("今すぐ", "n1")).await,
+        ApiErrorKind::Internal,
+    )
+    .await;
+    assert_eq!(again, refused);
+    assert!(h.session_queue(&id).await.is_empty());
     assert!(h.sent_at_once().is_empty());
+}
+
+/// ふつうの送信も、届いたか分からないまま終わった鍵では、もう一度渡さない。
+#[tokio::test]
+async fn an_unconfirmed_message_is_not_handed_over_again_with_its_key() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    let path = format!("/v2/sessions/{id}/messages");
+    h.runtime.0.lock().unwrap().fail_send = Some(AgentError::DeliveryUnknown);
+    let first = error(
+        h.post(&path, &say("一度", "s1")).await,
+        ApiErrorKind::Internal,
+    )
+    .await;
+    let again = error(
+        h.post(&path, &say("一度", "s1")).await,
+        ApiErrorKind::Internal,
+    )
+    .await;
+    assert_eq!(first, again);
+    assert!(h.sent_to(&id).is_empty());
 }
 
 /// bot とスレッドの会話では使えない。

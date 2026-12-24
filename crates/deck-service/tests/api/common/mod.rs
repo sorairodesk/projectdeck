@@ -82,6 +82,8 @@ pub struct RuntimeState {
     /// 届いたか分からない失敗のあと、本物と同じくその実行に印を残す（[`AgentRuntime::write_unknown`]）。
     pub keep_unknown: bool,
     pub write_unknown: HashSet<SessionId>,
+    /// 作業中に割り込めないセッション（[`AgentRuntime::can_send_now`]）。
+    pub no_interrupt: HashSet<SessionId>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -195,6 +197,10 @@ impl AgentRuntime for TestRuntime {
         let after = state.on_send.remove(id).unwrap_or_default();
         state.pending.extend(after);
         Ok(outcome)
+    }
+
+    fn can_send_now(&self, id: &SessionId) -> bool {
+        !self.0.lock().unwrap().no_interrupt.contains(id)
     }
 
     fn send_now(

@@ -1329,6 +1329,16 @@ fn SessionComposer(
     // 「今すぐ伝える」で送ったが、割り込めずに順番待ちに入った。次に送るまで知らせる。
     let told_late = RwSignal::new(false);
     let tell_button = NodeRef::<leptos::html::Button>::new();
+    let tell_panel = NodeRef::<leptos::html::Div>::new();
+    // 順番待ちの文が全部渡るか取り消されたら、「順番待ちに入れました」はもう要らない。
+    let any_queued = RwSignal::new(false);
+    effect(move |had: Option<bool>| {
+        let any = any_queued.get();
+        if had == Some(true) && !any {
+            told_late.set(false);
+        }
+        any
+    });
 
     // 順番待ちに入れたレビューの発言の鍵と、そこに入れたコメント。送れたら、そのコメントを外す
     // （送っている間に足したコメントは残す）。
@@ -1413,10 +1423,25 @@ fn SessionComposer(
             draft.refocus();
         }
     };
-    // 確かめの間に作業が終わったら、割り込むものがないので閉じる（ふつうに送れる）。
+    // 確かめの間に作業が終わったら、割り込むものがないので閉じる（ふつうに送れる）。中のボタンにあった焦点は、
+    // 失わないよう書く欄へ移す。
     effect(move |_| {
-        if !can_tell_now() && telling.get_untracked() {
-            telling.set(false);
+        if can_tell_now() || !telling.get_untracked() {
+            return;
+        }
+        let inside = tell_panel.get_untracked().is_some_and(|panel| {
+            let active = document().active_element();
+            panel.contains(active.as_ref().map(AsRef::as_ref))
+        });
+        telling.set(false);
+        if inside {
+            draft.refocus();
+        }
+    });
+    // 指で触る端末では、下のタブに確かめのボタンが隠れるので、下まで送る。
+    effect(move |_| {
+        if telling.get() && is_touch() {
+            scroll_to_bottom();
         }
     });
     // 溜めたレビューを1つの発言にして、入力欄と同じ道（順番待ち）で送る。終わったセッションと、
@@ -1552,6 +1577,7 @@ fn SessionComposer(
                 !paused.get() && (ended() || state.get() == Some(SessionState::Unknown))
             })
             paused=paused
+            any=any_queued
         />
         <ReviewPending
             review=review
@@ -1610,7 +1636,7 @@ fn SessionComposer(
             </Show>
         </Composer>
         <Show when=move || telling.get()>
-            <div class="tell-now" role="group" aria-label="今すぐ伝えるの確かめ" data-ui="tell-now-confirm">
+            <div class="tell-now" node_ref=tell_panel role="group" aria-label="今すぐ伝えるの確かめ" data-ui="tell-now-confirm">
                 <p role="status">{chat::TELL_NOW_NOTE}</p>
                 <div class="actions">
                     <button type="button" class="primary" disabled=move || !tell_ready() on:click=click_fn(move |_| tell_now())>

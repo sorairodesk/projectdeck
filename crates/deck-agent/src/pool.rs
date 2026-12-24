@@ -1095,6 +1095,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         self.inner.executor_name()
     }
 
+    fn can_send_now(&self, session: &SessionId) -> bool {
+        self.inner.can_send_now(session)
+    }
+
     fn write_unknown(&self, session: &SessionId) -> bool {
         self.inner.write_unknown(session)
     }

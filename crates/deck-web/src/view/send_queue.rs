@@ -47,8 +47,16 @@ pub fn QueuedMessages(
     /// 相手を Deck の更新のために止めているか。
     #[prop(optional)]
     paused: Option<Signal<bool>>,
+    /// 順番待ちの文が1つ以上あるかを、ここへ書く。
+    #[prop(optional)]
+    any: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let items = RwSignal::new(Vec::<QueuedMessage>::new());
+    if let Some(any) = any {
+        effect(move |_| {
+            any.try_set(!items.with(Vec::is_empty));
+        });
+    }
     // 書き直しと取り消しができなかった理由。一覧の取り直しでは消さない（読む前に消えるため）。
     let error = RwSignal::new(None::<String>);
     // 一覧を取れなかった理由。
@@ -423,6 +431,21 @@ pub fn OutboxView(
     };
     let waiting = move || outbox.with(Outbox::waiting);
     let held = move || waiting() || outbox.with(|o| o.failed().is_some());
+    // 先頭の文の印。後ろの文はまだ送っていない。
+    let mark = move |first: bool| {
+        if first && outbox.with(Outbox::unconfirmed) {
+            "届いたか不明"
+        } else if held() {
+            "未送信"
+        } else {
+            "送信中"
+        }
+    };
+    // 届いたか分からない文を、届いていたと見て外し、残りを送る。
+    let took = move |_| {
+        outbox.try_update(Outbox::sent);
+        on_retry.run(());
+    };
     let discard = move |_| {
         let text = outbox.try_update(Outbox::discard).unwrap_or_default();
         on_discard.run(text);
@@ -438,15 +461,19 @@ pub fn OutboxView(
                 {move || waiting().then(|| view! {
                     <p class="outbox-count" role="status" data-ui="outbox-waiting">
                         <span class="chip chip-warn">{move || format!("未送信 {} 件", outbox.with(Outbox::len))}</span>
-                        "　サービスにつながっていません。つながったら、押した順に送ります。"
+                        {move || if outbox.with(Outbox::needs_press) {
+                            "　サービスにつながりませんでした。「今すぐ伝える」の文は、ひとりでには送りません。今も割り込むなら「今すぐ送る」を押してください。"
+                        } else {
+                            "　サービスにつながっていません。つながったら、押した順に送ります。"
+                        }}
                     </p>
                 })}
                 <ol class="posts">
-                    {move || outbox.with(Outbox::items).into_iter().map(|p| (p.text, p.attachments.len(), p.interrupt)).map(|(text, images, now)| view! {
+                    {move || outbox.with(Outbox::items).into_iter().enumerate().map(|(at, p)| (at, p.text, p.attachments.len(), p.interrupt)).map(|(at, text, images, now)| view! {
                         <li class="card post queued-post">
                             <p class="meta">
                                 <span class="chip">
-                                    {move || if held() { "未送信" } else { "送信中" }}
+                                    {move || mark(at == 0)}
                                 </span>
                                 {now.then(|| view! { " "<span class="chip">"今すぐ伝える"</span> })}
                             </p>
@@ -463,7 +490,18 @@ pub fn OutboxView(
                         <button type="button" data-ui="outbox-discard" on:click=click_fn(discard)>"取りやめて書き戻す"</button>
                     </div>
                 })}
-                {move || outbox.with(|o| o.failed().map(str::to_owned)).map(|reason| view! {
+                {move || outbox.with(|o| o.failed().filter(|_| o.unconfirmed()).map(str::to_owned)).map(|reason| view! {
+                    <p class="notice notice-error" role="alert">{reason}</p>
+                    <p class="hint">"もう一度送ると、2回届くことがあります。会話に返事が出ていないか見てから決めてください。"</p>
+                    {photo_note()}
+                    <div class="actions" data-ui="outbox-unconfirmed">
+                        <button type="button" on:click=click_fn(took)>"届いていたので外す"</button>
+                        <button type="button" data-ui="outbox-discard" on:click=click_fn(discard)>
+                            "欄に書き戻す"
+                        </button>
+                    </div>
+                })}
+                {move || outbox.with(|o| o.failed().filter(|_| !o.unconfirmed()).map(str::to_owned)).map(|reason| view! {
                     <p class="notice notice-error" role="alert">{reason}</p>
                     {photo_note()}
                     {restart().map(|_| view! {

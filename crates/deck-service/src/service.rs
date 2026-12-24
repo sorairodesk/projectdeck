@@ -627,7 +627,7 @@ pub(crate) fn internal(error: impl std::fmt::Display) -> ApiError {
 
 /// 外部のセッションは呼ぶ前に断るので、ここの `NotOwned` はプロセスがもうない場合になる。
 pub(crate) fn agent_error(error: AgentError) -> ApiError {
-    let kind = match error {
+    let kind = match &error {
         AgentError::NotOwned(_)
         | AgentError::Exited { .. }
         | AgentError::UnknownRequest(_)
@@ -646,7 +646,13 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         | AgentError::ReviewSkipped(_) => ApiErrorKind::Upstream,
         AgentError::EditRefused(_) => ApiErrorKind::Invalid,
     };
-    api_error(kind, error.to_string())
+    let failed = api_error(kind, error.to_string());
+    match error {
+        AgentError::DeliveryUnknown => {
+            failed.with_approval_kind(deck_api::approval_kinds::DELIVERY_UNKNOWN)
+        }
+        _ => failed,
+    }
 }
 
 pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

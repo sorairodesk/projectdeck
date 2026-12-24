@@ -361,8 +361,8 @@ pub trait AgentRuntime: Send {
         self.send_with_images(session, text, images)
     }
     /// 「今すぐ伝える」（#487）。作業中なら、今の操作を終わらせて、この発言に答えさせる。前に渡して待っている発言が
-    /// あっても、追い越す。動いているプロセスがなければ [`AgentRuntime::send_with_images`] と同じ。割り込めない
-    /// 実装は、同じに送る（今のターンのあとになり、`queued` が `true`）。
+    /// あっても、追い越す。動いているプロセスがないか、空いていれば [`AgentRuntime::send_with_images`] と同じ。
+    /// 作業中に呼ぶのは、[`AgentRuntime::can_send_now`] が `true` のときだけにする。
     fn send_now(
         &mut self,
         session: &SessionId,
@@ -370,6 +370,11 @@ pub trait AgentRuntime: Send {
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
         self.send_with_images(session, text, images)
+    }
+    /// 作業中のセッションへ、今 [`AgentRuntime::send_now`] で割り込めるか。割り込む渡し方を持たない実装は `false`
+    /// で、呼ぶ側は順番待ちに並べる（実装へ直接渡すと、順番待ちの一覧に出ず、取り消せない）。
+    fn can_send_now(&self, _session: &SessionId) -> bool {
+        false
     }
     /// 前の書き込みが届いたか分からないまま（[`AgentError::DeliveryUnknown`]）の実行か。その実行には書かず、待機に
     /// よる終了の対象にもしない（#773）。あとから出来事が届いても戻らない。

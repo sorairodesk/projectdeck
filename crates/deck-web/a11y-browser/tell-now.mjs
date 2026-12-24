@@ -50,10 +50,12 @@ async function main() {
     page.setDefaultTimeout(30_000);
     const errors = [];
     const sent = [];
+    // 途中で変えられる、セッションの今の状態。
+    const now = { state };
     page.on("pageerror", (error) => errors.push(String(error)));
     const own = (session) => {
       session.ownership = { kind: "owned", data: { pid: 1 } };
-      session.state = state;
+      session.state = now.state;
       return session;
     };
     await page.route(/\/v2\/state(\?|$)/, async (route) => {
@@ -68,13 +70,14 @@ async function main() {
     await page.route(new RegExp(`/v2/sessions/${SESSION}/messages$`), (route) => {
       if (route.request().method() !== "POST") return route.fallback();
       sent.push(route.request().postDataJSON());
-      return route.fulfill(answers.shift() ?? { json: { queued: false, duplicate: false } });
+      const answer = answers.shift() ?? { json: { queued: false, duplicate: false } };
+      return answer === "offline" ? route.abort("internetdisconnected") : route.fulfill(answer);
     });
     await page.goto(`${base}/web/?theme=${theme}#/sessions/${SESSION}`);
     const field = page.getByRole("textbox", { name: "Claude に送る文" });
     await field.waitFor();
     await page.getByText(WAITING).waitFor();
-    return { page, field, errors, sent };
+    return { page, field, errors, sent, now };
   }
 
   const tell = ({ page }) => page.locator('[data-ui="tell-now"]');
@@ -166,20 +169,69 @@ async function main() {
       await at.page.getByText(/今は割り込めない状態/).waitFor();
       assert.deepEqual(at.errors, []);
     },
-    async "届いたか分からないときは理由を出し、同じ鍵と印で送り直す"() {
-      const reason = "届いたか確かめられない";
-      const failed = { status: 500, json: { kind: "internal", message: reason } };
+    async "届いたか分からないときは、送り直しを勧めず、見てから決めてもらう"() {
+      const message = "届いたかは分からない";
+      const failed = { status: 500, json: { kind: "internal", message, approval_kind: "delivery_unknown" } };
       const at = await open({ answers: [failed] });
       await at.field.fill(TEXT);
       await tell(at).click();
       await button(confirm(at), "今の手を止めて伝える").click();
-      await at.page.getByText(new RegExp(reason)).waitFor();
-      await at.page.locator(".outbox .chip", { hasText: "今すぐ伝える" }).waitFor();
+      const box = at.page.locator(".outbox");
+      await box.getByText("届いたか不明", { exact: true }).waitFor();
+      await box.getByText(message).waitFor();
+      await box.getByText(/2回届くことがあります/).waitFor();
+      assert.equal(await button(at.page, "送り直す").count(), 0);
+      await button(box, "欄に書き戻す").click();
+      await box.waitFor({ state: "detached" });
+      assert.equal(await at.field.inputValue(), TEXT);
       assert.equal(at.sent.length, 1, "ひとりでに送り直した");
+      assert.deepEqual(at.errors, []);
+    },
+    async "断られたら理由を出し、同じ鍵と印で送り直せる"() {
+      const at = await open({ answers: [{ status: 409, json: { kind: "conflict", message: "今は送れない" } }] });
+      await at.field.fill(TEXT);
+      await tell(at).click();
+      await button(confirm(at), "今の手を止めて伝える").click();
+      await at.page.getByText(/今は送れない/).waitFor();
+      await at.page.locator(".outbox .chip", { hasText: "今すぐ伝える" }).waitFor();
+      // 前の文が残っている間は、次の「今すぐ」を押せない。
+      await at.field.fill("次の文");
+      assert.ok(await tell(at).isDisabled(), "前の文が残っているのに押せる");
       await button(at.page, "送り直す").click();
       await settled(() => at.sent.length === 2, "送り直した状態");
       assert.equal(at.sent[1].idempotency_key, at.sent[0].idempotency_key);
       assert.equal(at.sent[1].interrupt, true);
+      assert.deepEqual(at.errors, []);
+    },
+    async "つながらなかった「今すぐ」は、ひとりでには送らず、押すのを待つ"() {
+      const at = await open({ answers: ["offline"] });
+      await at.field.fill(TEXT);
+      await tell(at).click();
+      await button(confirm(at), "今の手を止めて伝える").click();
+      await at.page.getByText(/ひとりでには送りません/).waitFor();
+      // ふつうの文がひとりでに送り直される間（15秒）より長く待つ。
+      await at.page.waitForTimeout(17_000);
+      assert.equal(at.sent.length, 1, "ひとりでに割り込んだ");
+      await button(at.page, "今すぐ送る").click();
+      await settled(() => at.sent.length === 2, "送った状態");
+      assert.equal(at.sent[1].idempotency_key, at.sent[0].idempotency_key);
+      assert.equal(at.sent[1].interrupt, true);
+      assert.deepEqual(at.errors, []);
+    },
+    async "確かめの間に作業が終わったら閉じて、焦点を書く欄へ移す"() {
+      const at = await open();
+      await at.field.fill(TEXT);
+      await tell(at).click();
+      await button(confirm(at), "今の手を止めて伝える").focus();
+      at.now.state = "idle";
+      // 出来事のストリームを1度だけ断り、つなぎ直しで今の状態を取り直させる。
+      await at.page.route(/\/v2\/events(\?|$)/, (route) => route.fulfill({ status: 503 }), { times: 1 });
+      await at.page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await confirm(at).waitFor({ state: "detached" });
+      await settled(() => focused(at.field), "焦点が書く欄にある状態");
+      assert.equal(await tell(at).count(), 0);
+      assert.equal(await at.field.inputValue(), TEXT);
+      assert.deepEqual(at.sent, []);
       assert.deepEqual(at.errors, []);
     },
     async "許可を待っている間は出さない"() {
@@ -195,7 +247,15 @@ async function main() {
       await tell(at).tap();
       await confirm(at).waitFor();
       await sound(at, "狭い画面");
-      await shot(at, "confirm-mobile-light");
+      // 下のタブに隠れず、そのまま押せる。
+      const go = button(confirm(at), "今の手を止めて伝える");
+      const clear = () =>
+        go.evaluate((el) => {
+          const { left, top, width, height } = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+        });
+      await settled(clear, "確かめのボタンが見えている状態");
+      await at.page.screenshot({ path: path.join(SHOTS, "confirm-mobile-light.png") });
       await button(confirm(at), "今の手を止めて伝える").tap();
       await settled(() => at.sent.length === 1, "送った状態");
       assert.equal(at.sent[0].interrupt, true);

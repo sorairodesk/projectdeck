@@ -297,6 +297,10 @@ impl AgentRuntime for FakeAgentRuntime {
         })
     }
 
+    fn can_send_now(&self, _session: &SessionId) -> bool {
+        true
+    }
+
     fn send_now(
         &mut self,
         session: &SessionId,
