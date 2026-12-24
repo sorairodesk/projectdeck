@@ -161,6 +161,13 @@
     "BotUnresolvedView": {
       "description": "未確定の項目（確認対象）。",
       "properties": {
+        "blocks_pause": {
+          "description": "停止済みになるのを妨げているか。停止の途中だけ付く（前の停止で残った保護に覆われた項目などは、解けて\nいなくても妨げない）。付いていなければ、妨げるとみなす。",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "code": {
           "description": "理由コード（`bot_pause_handoff_unresolved`・`bot_pause_stop_registration_missing` など）。",
           "type": "string"
@@ -305,7 +312,7 @@
       ]
     },
     "origin": {
-      "description": "操作起点（`web`／`cli`）。",
+      "description": "操作起点（`web`＝Deck の画面、`cli`、`api`＝ほかの要求）。",
       "type": [
         "string",
         "null"
@@ -328,6 +335,13 @@
         }
       ],
       "description": "過去の起動（再起動の前の Service）の実行を確かめたか。起動の記録が1件もなければ省く（今の起動だけの停止）。"
+    },
+    "read_only": {
+      "description": "画面からは操作できないわけ。画面の印（[`crate::SCREEN_HEADER`] が [`BOT_CONTROL_SCREEN`]）を付けて読んだのに、\n画面を開いている人の要求と認められないときだけ付く。",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "reason": {
       "type": [

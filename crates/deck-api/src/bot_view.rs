@@ -1,0 +1,693 @@
+//! bot の一時停止（#773）の見せ方と、押したあとの決まり。画面と `deck-cli` が同じ文と同じ判断を使う。
+//!
+//! 通信と時刻は持たない。状態（[`BotControlStatus`]）から、出す文・押せる操作・送る要求を作る。
+
+use crate::{
+    BotControlCommand, BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope,
+    BotScopeKind, BotUnresolvedView,
+};
+
+/// 引き渡しの保護の `source`。
+const HANDOFF: &str = "handoff";
+const MANUAL_HOLD: &str = "bot_pause_manual_hold_required";
+const LEDGER: &str = "bot_pause_handoff_unresolved";
+const RETIRED: &str = "bot_pause_retired_read_only";
+
+/// 版か世代が古いという断りの理由コード。`ApiError::message` の先頭に付く。
+pub const BOT_PAUSE_FENCED: &str = "bot_pause_fenced";
+
+impl BotPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            BotPhase::Running => "bot は動いています",
+            BotPhase::Pausing => "bot を止めています",
+            BotPhase::Paused => "bot は停止中です",
+            BotPhase::Resuming => "bot を再開しています",
+        }
+    }
+}
+
+impl BotScope {
+    /// この範囲が `other` をすべて含むか（重なるだけなら偽）。
+    pub fn covers(&self, other: &BotScope) -> bool {
+        use BotScopeKind::{InstanceAll, Partition, RepoAll};
+        match (self.kind, other.kind) {
+            (InstanceAll, _) => true,
+            (RepoAll, RepoAll | Partition) => self.repo == other.repo,
+            (Partition, Partition) => self.repo == other.repo && self.partition == other.partition,
+            (Partition, RepoAll | InstanceAll) | (RepoAll, InstanceAll) => false,
+        }
+    }
+
+    /// 人に見せる名前。
+    pub fn label(&self) -> String {
+        let repo = self.repo.as_deref().unwrap_or("（不明なリポジトリ）");
+        match self.kind {
+            BotScopeKind::InstanceAll => "Deck 全体".into(),
+            BotScopeKind::RepoAll => repo.into(),
+            BotScopeKind::Partition => {
+                format!("{repo} の {}", self.partition.as_deref().unwrap_or("？"))
+            }
+        }
+    }
+}
+
+/// `scopes` から、ほかに含まれるものと重なりを除く。
+fn widest<'a>(scopes: impl Iterator<Item = &'a BotScope>) -> Vec<BotScope> {
+    let mut kept: Vec<BotScope> = Vec::new();
+    for scope in scopes {
+        if kept.iter().any(|k| k.covers(scope)) {
+            continue;
+        }
+        kept.retain(|k| !scope.covers(k));
+        kept.push(scope.clone());
+    }
+    kept
+}
+
+fn scope_names(scopes: &[BotScope]) -> String {
+    let names: Vec<String> = scopes.iter().map(BotScope::label).collect();
+    names.join("、")
+}
+
+fn has_instance(scopes: &[BotScope]) -> bool {
+    scopes.iter().any(|s| s.kind == BotScopeKind::InstanceAll)
+}
+
+impl BotUnresolvedView {
+    /// 理由の短い名前。知らないコードはそのまま出す。
+    pub fn title(&self) -> &str {
+        match self.code.as_str() {
+            MANUAL_HOLD => "取り消した停止で残った、終わりを確かめていない実行",
+            LEDGER => "GitHub への書き込みの結果が分からない",
+            RETIRED => "解除できないと決めた保護",
+            "bot_pause_stop_registration_missing" => "実行の記録がなく、終わりを確かめられない",
+            "bot_pause_stop_registration_failed" => "実行の記録に失敗した",
+            "bot_pause_stop_evidence_timeout" => "実行がまだ終わっていない",
+            "bot_pause_supervision_unsupported" => {
+                "この設定か、別の PC の実行で、終わりを確かめられない"
+            }
+            "bot_pause_prior_boot_alive" => "再起動の前に始めた実行が残っている",
+            "bot_pause_prior_boot_unverified" => "再起動の前に始めた実行の終わりを確かめられない",
+            code => code,
+        }
+    }
+
+    /// 取り消したあとに残った保護の解き方。
+    pub fn remedy(&self) -> Option<String> {
+        match self.code.as_str() {
+            MANUAL_HOLD => Some(format!(
+                "その会話が終わってから `deck-cli bot release {} --evidence <確かめたこと>` で解除します。\
+                 bot の会話は、手が空いてから終わるまで15分ほどかかります。急ぐなら、もう一度止め、\
+                 停止済みになってから解除して、再開します。",
+                self.item_id.as_deref().unwrap_or("<ID>")
+            )),
+            LEDGER => Some(
+                "Deck が確かめ続けていて、終わったと分かれば自動で解けます。ラベル・看板の列・Ready 化は\
+                 自動では解けないので、GitHub を見て確かめてから閉じます（手順は docs/github.md）。"
+                    .into(),
+            ),
+            RETIRED => Some("この保護は、もう解除できません。".into()),
+            _ => None,
+        }
+    }
+}
+
+/// 確かめの文の1つのまとまり。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotConfirmPart {
+    pub title: Option<&'static str>,
+    pub lines: Vec<String>,
+}
+
+/// 送る前に出す確かめの文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotConfirm {
+    pub title: &'static str,
+    pub parts: Vec<BotConfirmPart>,
+    /// 送るボタンの名前。
+    pub button: &'static str,
+}
+
+/// 409（[`BOT_PAUSE_FENCED`]）のあと、読み直した状態を見て決めること。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotAfterConflict {
+    /// 段階も世代も同じで、版だけ進んでいた。新しい版で1度だけ送り直してよい。
+    Resend,
+    /// 取り消すと残る保護の範囲が、見せたものより広い。確かめの文を出し直す。
+    Widened,
+    /// ほかの操作が先に入った。
+    Moved,
+}
+
+impl BotControlStatus {
+    /// 停止済みになるのを妨げている項目。
+    pub fn blocking(&self) -> impl Iterator<Item = &BotUnresolvedView> {
+        let pausing = self.phase == BotPhase::Pausing;
+        self.unresolved
+            .iter()
+            .filter(move |u| pausing && u.blocks_pause != Some(false))
+    }
+
+    /// 残っているが、停止済みになるのは妨げない項目。
+    pub fn remaining(&self) -> impl Iterator<Item = &BotUnresolvedView> {
+        let pausing = self.phase == BotPhase::Pausing;
+        self.unresolved
+            .iter()
+            .filter(move |u| !pausing || u.blocks_pause == Some(false))
+    }
+
+    /// 停止を取り消したあとに残って、bot を止めたままにしている範囲（引き渡しを除く）。
+    pub fn held_scopes(&self) -> Vec<BotScope> {
+        widest(
+            self.exclusions
+                .iter()
+                .filter(|e| e.source != HANDOFF)
+                .map(|e| &e.scope),
+        )
+    }
+
+    /// いま停止を取り消すと、残る保護の範囲。
+    pub fn cancel_scopes(&self) -> Vec<BotScope> {
+        widest(self.blocking().map(|u| &u.scope))
+    }
+
+    /// 解放していない引き渡し。残っている間は再開できない。
+    pub fn open_handoffs(&self) -> Vec<BotScope> {
+        self.handoffs
+            .iter()
+            .filter(|h| !matches!(h.state.as_str(), "released" | "cancelled"))
+            .map(|h| h.scope.clone())
+            .collect()
+    }
+
+    /// 画面と CLI から、いま始められる操作。
+    pub fn operation(&self) -> Option<BotOperation> {
+        match self.phase {
+            BotPhase::Running => Some(BotOperation::Pause),
+            BotPhase::Pausing => Some(BotOperation::CancelPause),
+            BotPhase::Paused if self.open_handoffs().is_empty() => Some(BotOperation::Resume),
+            BotPhase::Paused | BotPhase::Resuming => None,
+        }
+    }
+
+    /// いまの状態の見出し。取り消しで Deck 全体の保護が残っていれば、動いているとは言わない。
+    pub fn headline(&self) -> String {
+        let held = self.held_scopes();
+        match self.phase {
+            BotPhase::Running if has_instance(&held) => {
+                "bot は、止めたのを取り消したあとも、Deck 全体で止まったままです".into()
+            }
+            BotPhase::Running if !held.is_empty() => format!(
+                "bot は動いていますが、{} では止まったままです",
+                scope_names(&held)
+            ),
+            phase => phase.label().into(),
+        }
+    }
+
+    /// だれがどこから止めたか。止めていなければ `None`。
+    pub fn stopped_by(&self) -> Option<String> {
+        if self.phase == BotPhase::Running {
+            return None;
+        }
+        let place = match self.origin.as_deref()? {
+            "web" => "画面",
+            "cli" => "deck-cli",
+            _ => "API",
+        };
+        let actor = self.actor.as_deref().unwrap_or_default();
+        let (role, name) = actor.split_once(':').unwrap_or(("", actor));
+        Some(match (role, name) {
+            // トークンで入った要求は、だれかまでは分からない。
+            ("owner", "deck") | (_, "") => place.into(),
+            ("operator", name) => format!("{place}（{name}、運用管理者）"),
+            (_, name) => format!("{place}（{name}）"),
+        })
+    }
+
+    /// `conditions` のうち、人が読む文。コードだけのものは、段階と項目の表示で足りるので出さない。
+    pub fn condition_texts(&self) -> Vec<String> {
+        self.conditions
+            .iter()
+            .filter_map(|condition| match condition.as_str() {
+                "ledger_unreadable" => Some(
+                    "GitHub への書き込みの記録を読めないので、残りがあるかを確かめられません"
+                        .into(),
+                ),
+                code if code.chars().all(is_code_char) => None,
+                code if code.starts_with("release_handoff:") => None,
+                // 文の先頭の理由コードは落とす。
+                text => Some(match text.split_once(": ") {
+                    Some((code, rest)) if code.chars().all(is_code_char) => rest.into(),
+                    _ => text.into(),
+                }),
+            })
+            .collect()
+    }
+
+    /// 確かめていない、再起動の前の実行についての注意（停止済みだけ。停止済みを妨げないので、別に出す）。
+    pub fn unknown_boots_text(&self) -> Option<String> {
+        let unknown = self.prior_boots.as_ref()?.unknown;
+        (self.phase == BotPhase::Paused && unknown > 0).then(|| {
+            format!(
+                "Deck の過去の起動のうち {unknown} 回分は、実行が残っていないかを確かめていません"
+            )
+        })
+    }
+
+    /// `op` を送る前に出す確かめの文。画面と CLI が出さない操作は `None`。
+    pub fn confirm(&self, op: BotOperation) -> Option<BotConfirm> {
+        let part = |title, lines: &[&str]| BotConfirmPart {
+            title,
+            lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+        };
+        Some(match op {
+            BotOperation::Pause => BotConfirm {
+                title: "bot を止めますか",
+                parts: vec![
+                    part(
+                        Some("止まるもの"),
+                        &[
+                            "bot の返事と判断、bot が始める作業（動いている分は、終わるのを待ちます）",
+                            "マージキューに新しく入れること、予定、おやすみモードの代わりの答え",
+                        ],
+                    ),
+                    part(
+                        Some("続くもの"),
+                        &[
+                            "自動レビュー、クラウドと窓口のエージェント",
+                            "あなたが始めて動いている作業（bot が仕事を頼んだ会話は、手が空くと終わります）",
+                            "もう自動マージが有効な PR の merge",
+                        ],
+                    ),
+                    part(
+                        Some("止めている間、あなたもできないこと"),
+                        &["新しい作業を始める、止まっている会話や bot に話しかける"],
+                    ),
+                ],
+                button: "止める",
+            },
+            BotOperation::Resume => BotConfirm {
+                title: "bot を再開しますか",
+                parts: vec![part(
+                    None,
+                    &[
+                        "bot がすぐに動き出します。",
+                        "Deck の外で進めている作業（直接動かした Claude Code など）が、同じリポジトリに残っていないことを確かめてください。",
+                    ],
+                )],
+                button: "再開する",
+            },
+            BotOperation::CancelPause => {
+                let scopes = self.cancel_scopes();
+                let mut lines = vec![
+                    "急がなければ、停止済みになるのを待ってから再開するほうが安全です。保護が残りません。"
+                        .to_owned(),
+                ];
+                if scopes.is_empty() {
+                    lines.push(
+                        "いま残っている実行や書き込みは見つかっていません。確かめ終わる前なので、取り消したあとに見つかれば、その範囲で bot は止まったままになります。"
+                            .into(),
+                    );
+                } else {
+                    lines.push(format!(
+                        "取り消しても、{} では bot は止まったままになります。自動では解けないことがあります。",
+                        scope_names(&scopes)
+                    ));
+                }
+                if has_instance(&scopes) {
+                    lines.push("Deck 全体が入るので、bot はほとんど動けません。".into());
+                }
+                lines.push("Deck の外の作業を、まだ始めていないことを確かめてください。".into());
+                BotConfirm {
+                    title: "停止を取り消しますか",
+                    parts: vec![BotConfirmPart { title: None, lines }],
+                    button: "取り消す",
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// `op` の要求。版と世代は、この状態のものを使う。
+    pub fn command(
+        &self,
+        op: BotOperation,
+        request_id: String,
+        note: Option<String>,
+    ) -> BotControlCommand {
+        let mut command = BotControlCommand::new(op, request_id, self.revision);
+        match op {
+            BotOperation::Pause => {
+                command.handoff_mode = Some(BotHandoffMode::Without);
+                command.note = note;
+            }
+            BotOperation::Resume => command.confirm = true,
+            BotOperation::CancelPause => {
+                command.confirm = true;
+                // 停止の途中は、停止世代は稼働世代と同じ。
+                command.stop_generation = Some(self.generation);
+            }
+            _ => {}
+        }
+        command
+    }
+
+    /// 残った保護 `item_id` を解く要求。項目がなければ `None`。
+    pub fn release_command(
+        &self,
+        item_id: &str,
+        request_id: String,
+        evidence: String,
+    ) -> Option<BotControlCommand> {
+        let item = self
+            .unresolved
+            .iter()
+            .find(|u| u.item_id.as_deref() == Some(item_id))?;
+        let mut command =
+            BotControlCommand::new(BotOperation::ResolveLocalHold, request_id, self.revision);
+        command.hold_id = Some(item_id.into());
+        command.stop_generation = item.origin_generation;
+        command.evidence_ref = Some(evidence);
+        Some(command)
+    }
+
+    /// この状態を見て送った `op` が、版の違いで断られたあと、読み直した状態が `now` だったとき。
+    pub fn after_conflict(&self, op: BotOperation, now: &BotControlStatus) -> BotAfterConflict {
+        if self.phase != now.phase || self.generation != now.generation {
+            return BotAfterConflict::Moved;
+        }
+        let widened = op == BotOperation::CancelPause && self.widens(now);
+        match widened {
+            true => BotAfterConflict::Widened,
+            false => BotAfterConflict::Resend,
+        }
+    }
+
+    /// `now` で取り消すと残る範囲に、この状態で見せた範囲に入らないものがあるか。
+    pub fn widens(&self, now: &BotControlStatus) -> bool {
+        let shown = self.cancel_scopes();
+        now.cancel_scopes()
+            .iter()
+            .any(|scope| !shown.iter().any(|s| s.covers(scope)))
+    }
+
+    /// `op` が目当ての段階に進んでいるか（届いたか分からない要求が、届いていたかを見る）。
+    pub fn reached(&self, op: BotOperation) -> bool {
+        match op {
+            BotOperation::Pause => matches!(self.phase, BotPhase::Pausing | BotPhase::Paused),
+            BotOperation::Resume => matches!(self.phase, BotPhase::Resuming | BotPhase::Running),
+            BotOperation::CancelPause => self.phase == BotPhase::Running,
+            _ => false,
+        }
+    }
+}
+
+fn is_code_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+impl BotControlCommand {
+    /// 操作と版だけの要求。使う欄は、操作ごとに足す。
+    pub fn new(op: BotOperation, request_id: String, expected_revision: i64) -> Self {
+        Self {
+            op,
+            request_id,
+            expected_revision,
+            stop_generation: None,
+            reason: None,
+            note: None,
+            handoff_mode: None,
+            scopes: Vec::new(),
+            handoff_id: None,
+            operation_id: None,
+            hold_id: None,
+            execution_id: None,
+            execution_generation: None,
+            run_id: None,
+            run_attempt: None,
+            approval_id: None,
+            approval_kind: None,
+            evidence_ref: None,
+            link: None,
+            confirm: false,
+            grant_operation: None,
+            subject: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BotExclusionView, BotHandoffView, BotPriorBootsView, Timestamp};
+
+    fn scope(repo: Option<&str>) -> BotScope {
+        BotScope {
+            kind: repo.map_or(BotScopeKind::InstanceAll, |_| BotScopeKind::RepoAll),
+            repo: repo.map(Into::into),
+            partition: None,
+        }
+    }
+
+    fn item(repo: Option<&str>, code: &str, blocks: Option<bool>) -> BotUnresolvedView {
+        BotUnresolvedView {
+            code: code.into(),
+            target: "run-1".into(),
+            scope: scope(repo),
+            detail: "まだ終わっていない".into(),
+            item_id: Some("item-1".into()),
+            origin_generation: Some(3),
+            blocks_pause: blocks,
+        }
+    }
+
+    fn held(repo: Option<&str>, source: &str) -> BotExclusionView {
+        BotExclusionView {
+            exclusion_id: "excl-1".into(),
+            scope: scope(repo),
+            origin_generation: 3,
+            source: source.into(),
+        }
+    }
+
+    fn status(phase: BotPhase) -> BotControlStatus {
+        BotControlStatus {
+            phase,
+            revision: 7,
+            generation: 4,
+            reason: None,
+            note: None,
+            origin: Some("web".into()),
+            actor: Some("owner:deck".into()),
+            since: None,
+            handoff_mode: None,
+            handoffs: vec![],
+            unresolved: vec![],
+            exclusions: vec![],
+            conditions: vec![],
+            prior_boots: None,
+            withdrawn: vec![],
+            late_auto_merge: vec![],
+            external_work_ready: false,
+            cancelled_unconfirmed: false,
+            overlong: false,
+            checked_at: Timestamp::from_unix_secs(1_800_000_000).unwrap(),
+            read_only: None,
+        }
+    }
+
+    const A: Option<&str> = Some("example/a");
+    const B: Option<&str> = Some("example/b");
+
+    #[test]
+    fn each_phase_offers_one_operation() {
+        assert_eq!(
+            status(BotPhase::Running).operation(),
+            Some(BotOperation::Pause)
+        );
+        assert_eq!(
+            status(BotPhase::Pausing).operation(),
+            Some(BotOperation::CancelPause)
+        );
+        assert_eq!(
+            status(BotPhase::Paused).operation(),
+            Some(BotOperation::Resume)
+        );
+        assert_eq!(status(BotPhase::Resuming).operation(), None);
+    }
+
+    #[test]
+    fn a_handoff_that_is_not_released_keeps_resume_away() {
+        let mut paused = status(BotPhase::Paused);
+        let handoff = |state: &str| BotHandoffView {
+            handoff_id: "handoff-1".into(),
+            scope: scope(A),
+            state: state.into(),
+        };
+        paused.handoffs = vec![handoff("released"), handoff("active")];
+        assert_eq!(paused.operation(), None);
+        assert_eq!(paused.open_handoffs(), [scope(A)]);
+        paused.handoffs.pop();
+        assert_eq!(paused.operation(), Some(BotOperation::Resume));
+    }
+
+    #[test]
+    fn only_items_that_block_are_counted_while_pausing() {
+        let mut now = status(BotPhase::Pausing);
+        now.unresolved = vec![
+            item(A, LEDGER, Some(true)),
+            item(B, MANUAL_HOLD, Some(false)),
+            // 欄を知らないサービスの項目は、妨げるとみなす。
+            item(None, LEDGER, None),
+        ];
+        assert_eq!(now.blocking().count(), 2);
+        assert_eq!(now.remaining().count(), 1);
+        now.phase = BotPhase::Running;
+        assert_eq!(now.blocking().count(), 0);
+        assert_eq!(now.remaining().count(), 3);
+    }
+
+    #[test]
+    fn cancel_names_the_scopes_that_stay_held() {
+        let mut now = status(BotPhase::Pausing);
+        let text = |now: &BotControlStatus| {
+            now.confirm(BotOperation::CancelPause).unwrap().parts[0]
+                .lines
+                .join("\n")
+        };
+        assert!(text(&now).contains("見つかっていません"));
+        now.unresolved = vec![item(A, LEDGER, Some(true)), item(B, LEDGER, Some(false))];
+        assert!(text(&now).contains("取り消しても、example/a では"));
+        assert!(!text(&now).contains("ほとんど動けません"));
+        now.unresolved.push(item(None, MANUAL_HOLD, Some(true)));
+        assert!(text(&now).contains("取り消しても、Deck 全体 では"));
+        assert!(text(&now).contains("ほとんど動けません"));
+        assert!(text(&now).contains("まだ始めていないこと"));
+    }
+
+    #[test]
+    fn a_running_bot_with_held_scopes_is_not_called_running_everywhere() {
+        let mut now = status(BotPhase::Running);
+        assert_eq!(now.headline(), "bot は動いています");
+        now.exclusions = vec![held(A, HANDOFF)];
+        assert!(now.held_scopes().is_empty(), "引き渡しは別に出す");
+        now.exclusions = vec![held(A, "ledger"), held(A, "local_hold")];
+        assert_eq!(
+            now.headline(),
+            "bot は動いていますが、example/a では止まったままです"
+        );
+        now.exclusions.push(held(None, "local_hold"));
+        assert_eq!(now.held_scopes(), [scope(None)]);
+        assert!(!now.headline().contains("動いています"));
+    }
+
+    #[test]
+    fn who_stopped_it_is_told_only_as_far_as_it_is_known() {
+        let mut now = status(BotPhase::Paused);
+        assert_eq!(now.stopped_by().as_deref(), Some("画面"));
+        now.actor = Some("owner:a@example.com".into());
+        assert_eq!(now.stopped_by().as_deref(), Some("画面（a@example.com）"));
+        now.actor = Some("operator:a@example.com".into());
+        now.origin = Some("api".into());
+        assert_eq!(
+            now.stopped_by().as_deref(),
+            Some("API（a@example.com、運用管理者）")
+        );
+        now.phase = BotPhase::Running;
+        assert_eq!(now.stopped_by(), None);
+    }
+
+    #[test]
+    fn conditions_show_only_sentences() {
+        let mut now = status(BotPhase::Pausing);
+        now.conditions = [
+            "bot_pause_stop_evidence_timeout",
+            "bot_pause_handoff_scope_held: example/a は Deck 全体 と重なる",
+            "release_handoff:handoff-0001",
+            "cancel_pause",
+            "ledger_unreadable",
+        ]
+        .map(String::from)
+        .to_vec();
+        let shown = now.condition_texts();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert_eq!(shown[0], "example/a は Deck 全体 と重なる");
+        assert!(shown[1].contains("記録を読めない"));
+    }
+
+    #[test]
+    fn unknown_boots_are_told_only_once_paused() {
+        let mut now = status(BotPhase::Paused);
+        now.prior_boots = Some(BotPriorBootsView {
+            ended: 3,
+            unknown: 2,
+            detail: String::new(),
+        });
+        assert!(now.unknown_boots_text().unwrap().contains("2 回分"));
+        now.phase = BotPhase::Pausing;
+        assert_eq!(now.unknown_boots_text(), None);
+    }
+
+    #[test]
+    fn a_conflict_is_resent_only_when_nothing_the_person_saw_changed() {
+        let seen = status(BotPhase::Running);
+        let mut now = seen.clone();
+        now.revision += 1;
+        let after = |op, now: &BotControlStatus| seen.after_conflict(op, now);
+        assert_eq!(after(BotOperation::Pause, &now), BotAfterConflict::Resend);
+        // 別の端末が止めて再開した。段階は同じでも世代が違う。
+        now.generation += 2;
+        assert_eq!(after(BotOperation::Pause, &now), BotAfterConflict::Moved);
+        now.generation = seen.generation;
+        now.phase = BotPhase::Pausing;
+        assert_eq!(after(BotOperation::Pause, &now), BotAfterConflict::Moved);
+    }
+
+    #[test]
+    fn a_cancel_is_not_resent_when_it_would_hold_more() {
+        let mut seen = status(BotPhase::Pausing);
+        let mut now = seen.clone();
+        now.unresolved = vec![item(None, MANUAL_HOLD, Some(true))];
+        let op = BotOperation::CancelPause;
+        assert_eq!(seen.after_conflict(op, &now), BotAfterConflict::Widened);
+        // Deck 全体と見せたあとに A だけになったのは、減ったほう。
+        seen.unresolved = now.unresolved.clone();
+        now.unresolved = vec![item(A, LEDGER, Some(true))];
+        assert_eq!(seen.after_conflict(op, &now), BotAfterConflict::Resend);
+        seen.unresolved = vec![item(B, LEDGER, Some(true))];
+        assert_eq!(seen.after_conflict(op, &now), BotAfterConflict::Widened);
+        // 妨げない項目は、取り消しても保護を足さない。
+        now.unresolved = vec![item(A, LEDGER, Some(false))];
+        assert_eq!(seen.after_conflict(op, &now), BotAfterConflict::Resend);
+    }
+
+    #[test]
+    fn commands_carry_the_revision_and_generation_they_were_built_from() {
+        let now = status(BotPhase::Pausing);
+        let cancel = now.command(BotOperation::CancelPause, "r".into(), None);
+        assert_eq!((cancel.expected_revision, cancel.confirm), (7, true));
+        assert_eq!(cancel.stop_generation, Some(4));
+        let pause = now.command(BotOperation::Pause, "r".into(), Some("メモ".into()));
+        assert_eq!(pause.handoff_mode, Some(BotHandoffMode::Without));
+        assert_eq!(pause.note.as_deref(), Some("メモ"));
+        assert!(!pause.confirm);
+    }
+
+    #[test]
+    fn a_release_uses_the_generation_of_the_item_not_of_the_bot() {
+        let mut now = status(BotPhase::Running);
+        now.unresolved = vec![item(None, MANUAL_HOLD, None)];
+        let release = |id| now.release_command(id, "r".into(), "見た".into());
+        let command = release("item-1").unwrap();
+        assert_eq!(command.stop_generation, Some(3));
+        assert_eq!(command.hold_id.as_deref(), Some("item-1"));
+        assert!(release("item-2").is_none());
+        assert!(now.unresolved[0].remedy().unwrap().contains("item-1"));
+        assert!(
+            !item(A, LEDGER, None).remedy().unwrap().contains("release"),
+            "台帳の保護は release では解けない"
+        );
+    }
+}

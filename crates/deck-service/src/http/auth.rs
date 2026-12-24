@@ -32,8 +32,9 @@ pub(super) struct ModOriginOnly;
 /// 変更操作は、この印のある要求だけを所有者として受ける。トークンを設定していない構成や、mod のオリジンだけで
 /// 通した要求には付かない。要求の外からは付けられない。
 ///
-/// 認証した主体も運ぶ。トークンは Deck の所有者、Tailscale の利用者の見出しだけで通した要求は、その login の
-/// 運用管理者（所有者が発行した grant の範囲だけ。設計 §2：回収・取消・発行は所有者だけ）。
+/// 認証した主体も運ぶ。トークンは Deck の所有者。Tailscale の利用者の見出しで通した要求は、Deck の画面を開いて
+/// いる人なら停止・再開・取り消しに限って所有者、ほかはその login の運用管理者（所有者が発行した grant の範囲
+/// だけ）。分けるのは `http/bot_control.rs`。
 #[derive(Clone, Debug)]
 pub(super) enum Authenticated {
     Token,

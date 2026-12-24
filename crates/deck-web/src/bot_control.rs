@@ -1,0 +1,721 @@
+//! bot の一時停止と再開（#773）の画面の決まり：いつ押せるか、版が食い違ったとき・届いたか分からないときに
+//! どうするか、いつ聞き直すか。文と操作の中身は `deck_api` の [`BotControlStatus`] にある（`deck-cli` と共有）。
+//!
+//! 状態は [`Control`] に1つだけ持つ。描画と通信は `view/bot_control.rs`。
+
+use deck_api::{
+    ApiErrorKind, BOT_PAUSE_FENCED, BotAfterConflict, BotControlCommand, BotControlStatus,
+    BotOperation, BotPhase, Timestamp,
+};
+
+use crate::base::ClientError;
+
+/// 途中の段階を、短い間隔で聞く長さ。長く止まらないことがあるので、そのあとは間を空ける。届いたか分からない
+/// 要求も、この長さだけ待って何も変わらなければ、届いていないとみなす。
+const BUSY_MS: f64 = 120_000.0;
+
+/// 押している途中。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Step {
+    #[default]
+    Idle,
+    /// 確かめの文を出している。中の状態は、文に出しているもの。
+    Asking(BotOperation, Box<BotControlStatus>),
+    /// 送っている（読み直し終わるまで）。中の状態は、送る要求を作ったもの。
+    Sending(BotOperation, Box<BotControlStatus>),
+}
+
+/// 欄に出す知らせ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Info(String),
+    Warn(String),
+    Error(String),
+}
+
+/// どの画面でも本文の上に出す帯。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Band {
+    /// 今の状態。`since` は止めた時刻。
+    Now {
+        text: String,
+        since: Option<Timestamp>,
+        overlong: bool,
+    },
+    /// 今は確かめられない。最後に確かめた時刻と、そのときの状態。
+    Unconfirmed { at: Timestamp, then: String },
+    /// 送った操作が届いたか分からない。
+    Unsure(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Control {
+    /// 最後に読めた状態。
+    pub status: Option<BotControlStatus>,
+    /// 状態を受けた回数。読み取りを送ったときの値と比べて、遅れて返った古い応答を見分ける。
+    received: u32,
+    /// 最後の読み取りに失敗したわけ。
+    pub lost: Option<String>,
+    /// 画面がサービスにつながっていない。
+    pub offline: bool,
+    pub step: Step,
+    pub message: Option<Message>,
+    /// 届いたか分からない要求。版が変わるか、しばらく待つまで持つ。
+    unsure: Option<BotControlCommand>,
+    /// 届いたか分からない要求について、読み直しを始めた時刻（ミリ秒）。
+    unsure_from: Option<f64>,
+    /// 途中の段階（か、届いたか分からない間）を初めて見た時刻（ミリ秒）。
+    busy_from: Option<f64>,
+}
+
+fn op_name(op: BotOperation) -> &'static str {
+    match op {
+        BotOperation::Resume => "bot を再開する操作",
+        BotOperation::CancelPause => "停止を取り消す操作",
+        _ => "bot を止める操作",
+    }
+}
+
+fn is_fenced(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api(e)
+        if e.kind == ApiErrorKind::Conflict && e.message.starts_with(BOT_PAUSE_FENCED))
+}
+
+impl Control {
+    /// 読み取りを送るときに控える値。[`Self::read`] に渡す。
+    pub fn mark(&self) -> u32 {
+        self.received
+    }
+
+    /// 読み取りの結果を当てる。`mark` は送ったときの [`Self::mark`]。
+    pub fn read(&mut self, mark: u32, result: Result<BotControlStatus, ClientError>, now_ms: f64) {
+        match result {
+            Err(error) => {
+                // あとから送った読み取りがもう読めていれば、遅れて届いた失敗は捨てる。
+                if mark == self.received {
+                    self.lost = Some(error.to_string());
+                }
+            }
+            Ok(status) => {
+                if self.accepts(mark, &status) {
+                    self.lost = None;
+                    self.received = self.received.wrapping_add(1);
+                    self.status = Some(status);
+                    self.settle();
+                    self.give_up_waiting(now_ms);
+                }
+            }
+        }
+        if self.busy() {
+            self.busy_from.get_or_insert(now_ms);
+        } else {
+            self.busy_from = None;
+        }
+    }
+
+    /// 遅れて返った応答で、新しい状態を巻き戻さない。版は書くたびに進むが、保存先を写しから戻すと下がるので、
+    /// 今の状態を受けたあとに送った読み取りなら、小さくても受ける。
+    fn accepts(&self, mark: u32, next: &BotControlStatus) -> bool {
+        self.status.as_ref().is_none_or(|current| {
+            mark == self.received
+                || next.revision > current.revision
+                || (next.revision == current.revision && next.checked_at >= current.checked_at)
+        })
+    }
+
+    /// 届いたか分からない要求を待つのをやめる。
+    fn give_up_waiting(&mut self, now_ms: f64) {
+        let Some(sent) = &self.unsure else {
+            self.unsure_from = None;
+            return;
+        };
+        if now_ms - *self.unsure_from.get_or_insert(now_ms) >= BUSY_MS {
+            self.message = Some(Message::Warn(format!(
+                "{}は、届いていないようです。必要なら、もう一度押してください。",
+                op_name(sent.op)
+            )));
+            self.unsure = None;
+        }
+    }
+
+    /// 新しい状態を受けて、出している確かめの文と、届いたか分からない要求を見直す。
+    fn settle(&mut self) {
+        let Some(now) = &self.status else { return };
+        if let Some(sent) = &self.unsure
+            && sent.expected_revision != now.revision
+        {
+            let what = op_name(sent.op);
+            self.message = Some(match now.reached(sent.op) {
+                true => Message::Info(format!("{what}は、届いていました。")),
+                false => Message::Warn(format!(
+                    "{what}は、行われませんでした。ほかの操作が先に入ったか、状態が変わっています。"
+                )),
+            });
+            self.unsure = None;
+        }
+        if let Step::Asking(op, seen) = &self.step {
+            let moved = seen.phase != now.phase || seen.generation != now.generation;
+            if moved || now.operation() != Some(*op) {
+                self.message = Some(Message::Warn(
+                    "状態が変わったので、確かめを閉じました。".into(),
+                ));
+                self.step = Step::Idle;
+            } else {
+                if *op == BotOperation::CancelPause && seen.widens(now) {
+                    self.message = Some(Message::Warn(
+                        "取り消すと残る範囲が増えました。もう一度確かめてください。".into(),
+                    ));
+                }
+                self.step = Step::Asking(*op, Box::new(now.clone()));
+            }
+        }
+    }
+
+    /// 今の状態を、今のものとして出してよいか。
+    pub fn confirmed(&self) -> bool {
+        self.status.is_some() && self.lost.is_none() && !self.offline
+    }
+
+    /// 今押せる操作。確かめられないとき、送っている間、この画面から操作できないときは `None`。
+    pub fn can_press(&self) -> Option<BotOperation> {
+        let status = self.status.as_ref().filter(|s| s.read_only.is_none())?;
+        let free = self.confirmed() && !matches!(self.step, Step::Sending(..));
+        status.operation().filter(|_| free)
+    }
+
+    /// 確かめの文を出す。
+    pub fn ask(&mut self) {
+        if let (Some(op), Some(status)) = (self.can_press(), &self.status) {
+            self.step = Step::Asking(op, Box::new(status.clone()));
+            // 届いたか分からない間の注意は、出したままにする。
+            if self.unsure.is_none() {
+                self.message = None;
+            }
+        }
+    }
+
+    pub fn decline(&mut self) {
+        if matches!(self.step, Step::Asking(..)) {
+            self.step = Step::Idle;
+        }
+    }
+
+    /// 送る要求を作り、送っている印を付ける。押せないとき（二度押しを含む）は `None`。
+    ///
+    /// 届いたか分からない要求と同じ操作で、版も変わっていなければ、同じ要求をそのまま送る。サービスは同じ
+    /// `request_id` を1度しか行わない。
+    pub fn start(
+        &mut self,
+        note: &str,
+        new_id: impl FnOnce() -> String,
+    ) -> Option<BotControlCommand> {
+        self.can_press()?;
+        let Step::Asking(op, seen) = std::mem::take(&mut self.step) else {
+            return None;
+        };
+        let command = match &self.unsure {
+            Some(sent) if sent.op == op && sent.expected_revision == seen.revision => sent.clone(),
+            _ => {
+                let note = Some(note.trim()).filter(|n| !n.is_empty() && op == BotOperation::Pause);
+                seen.command(op, new_id(), note.map(Into::into))
+            }
+        };
+        self.step = Step::Sending(op, seen);
+        self.message = None;
+        Some(command)
+    }
+
+    /// 失敗を当てる。版の違いで断られたときは真（読み直して [`Self::again`] を呼ぶ）。
+    pub fn failed(&mut self, command: &BotControlCommand, error: &ClientError) -> bool {
+        if is_fenced(error) {
+            return true;
+        }
+        self.message = Some(match error {
+            ClientError::Api(_) => {
+                self.unsure = None;
+                Message::Error(error.to_string())
+            }
+            // 応答を読めなかったときも、行われたかもしれない。
+            ClientError::Offline(_) | ClientError::Decode(_) => {
+                self.unsure = Some(command.clone());
+                self.unsure_from = None;
+                let late = match command.op {
+                    BotOperation::Resume => {
+                        "遅れて再開されることがあるので、Deck の外の作業を始めるのは待ってください。"
+                    }
+                    _ => "",
+                };
+                Message::Warn(format!(
+                    "{}が届いたか分かりません。状態を確かめています。{late}",
+                    op_name(command.op)
+                ))
+            }
+        });
+        false
+    }
+
+    /// 版の違いで断られ、読み直したあと。もう1度送ってよければ、その要求を返す。
+    pub fn again(
+        &mut self,
+        sent: &BotControlCommand,
+        resent: bool,
+        new_id: impl FnOnce() -> String,
+    ) -> Option<BotControlCommand> {
+        let Step::Sending(op, seen) = &self.step else {
+            return None;
+        };
+        let op = *op;
+        let Some(now) = self.status.as_ref().filter(|_| self.lost.is_none()) else {
+            self.message = Some(Message::Error(
+                "状態が変わっていたので、行いませんでした。今の状態を読めません。".into(),
+            ));
+            return None;
+        };
+        let warn = |text: String| Some(Message::Warn(text));
+        self.message = match seen.after_conflict(op, now) {
+            BotAfterConflict::Resend if !resent => {
+                let command = now.command(op, new_id(), sent.note.clone());
+                self.step = Step::Sending(op, Box::new(now.clone()));
+                return Some(command);
+            }
+            BotAfterConflict::Resend => {
+                warn("状態が続けて変わっています。もう一度押してください。".into())
+            }
+            BotAfterConflict::Widened => {
+                self.step = Step::Asking(op, Box::new(now.clone()));
+                warn("取り消すと残る範囲が増えました。もう一度確かめてください。".into())
+            }
+            // 届いたか分からなかった要求の押し直しは、自分の分が先に済んでいることがある（知らせは読み直しで付く）。
+            BotAfterConflict::Moved if self.message.is_some() => return None,
+            BotAfterConflict::Moved => warn(format!(
+                "ほかの操作が先に入ったので、行いませんでした。{}。",
+                now.headline()
+            )),
+        };
+        None
+    }
+
+    /// 送り終えて、読み直しも済んだ。
+    pub fn finish(&mut self) {
+        if matches!(self.step, Step::Sending(..)) {
+            self.step = Step::Idle;
+        }
+    }
+
+    /// すぐに変わりそうな間か。
+    fn busy(&self) -> bool {
+        self.unsure.is_some()
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|s| matches!(s.phase, BotPhase::Pausing | BotPhase::Resuming))
+    }
+
+    /// 次に聞くまでの間（ミリ秒）。
+    pub fn wait_ms(&self, saver: bool, now_ms: f64) -> i32 {
+        let secs = if self.lost.is_some() {
+            if saver { 30 } else { 10 }
+        } else if self.busy() {
+            let fresh = self.busy_from.is_none_or(|from| now_ms - from < BUSY_MS);
+            match (saver, fresh) {
+                (true, _) => 30,
+                (false, true) => 3,
+                (false, false) => 20,
+            }
+        } else if saver {
+            300
+        } else if self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.phase == BotPhase::Paused)
+        {
+            30
+        } else {
+            60
+        };
+        secs * 1000
+    }
+
+    /// どの画面でも出す帯。ふつうに動いていれば `None`。
+    pub fn band(&self) -> Option<Band> {
+        let status = self.status.as_ref()?;
+        if let Some(sent) = &self.unsure {
+            return Some(Band::Unsure(format!(
+                "{}が届いたか分かりません",
+                op_name(sent.op)
+            )));
+        }
+        if status.phase == BotPhase::Running && status.held_scopes().is_empty() {
+            return None;
+        }
+        Some(match self.confirmed() {
+            true => Band::Now {
+                text: status.headline(),
+                since: status.since.filter(|_| status.phase == BotPhase::Paused),
+                overlong: status.overlong,
+            },
+            false => Band::Unconfirmed {
+                at: status.checked_at,
+                then: status.headline(),
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{ApiError, BotExclusionView, BotScope, BotScopeKind, BotUnresolvedView};
+
+    use super::*;
+
+    const T0: i64 = 1_800_000_000;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_unix_secs(T0 + secs).unwrap()
+    }
+
+    fn status(phase: BotPhase, revision: i64) -> BotControlStatus {
+        BotControlStatus {
+            phase,
+            revision,
+            generation: 2,
+            reason: None,
+            note: None,
+            origin: Some("web".into()),
+            actor: Some("owner:deck".into()),
+            since: Some(at(0)),
+            handoff_mode: None,
+            handoffs: vec![],
+            unresolved: vec![],
+            exclusions: vec![],
+            conditions: vec![],
+            prior_boots: None,
+            withdrawn: vec![],
+            late_auto_merge: vec![],
+            external_work_ready: false,
+            cancelled_unconfirmed: false,
+            overlong: false,
+            checked_at: at(revision),
+            read_only: None,
+        }
+    }
+
+    fn whole_deck() -> BotScope {
+        BotScope {
+            kind: BotScopeKind::InstanceAll,
+            repo: None,
+            partition: None,
+        }
+    }
+
+    fn with_item(mut status: BotControlStatus) -> BotControlStatus {
+        status.unresolved = vec![BotUnresolvedView {
+            code: "bot_pause_stop_evidence_timeout".into(),
+            target: "run-1".into(),
+            scope: whole_deck(),
+            detail: String::new(),
+            item_id: Some("item-1".into()),
+            origin_generation: Some(2),
+            blocks_pause: Some(true),
+        }];
+        status
+    }
+
+    fn offline() -> ClientError {
+        ClientError::Offline("時間切れ".into())
+    }
+
+    fn refused(kind: ApiErrorKind, message: &str) -> ClientError {
+        ClientError::Api(ApiError::new(kind, message))
+    }
+
+    fn fenced() -> ClientError {
+        refused(ApiErrorKind::Conflict, "bot_pause_fenced: 版が古い")
+    }
+
+    impl Control {
+        /// 今送った読み取りが、すぐ返った。
+        fn see(&mut self, status: BotControlStatus) {
+            let mark = self.mark();
+            self.read(mark, Ok(status), 0.0);
+        }
+    }
+
+    fn seeing(status: BotControlStatus) -> Control {
+        let mut control = Control::default();
+        control.see(status);
+        control
+    }
+
+    /// 押して、送る要求を作るまで。
+    fn press(control: &mut Control, id: &str) -> Option<BotControlCommand> {
+        control.ask();
+        control.start("", || id.into())
+    }
+
+    fn text(control: &Control) -> &str {
+        match control.message.as_ref() {
+            Some(Message::Info(t) | Message::Warn(t) | Message::Error(t)) => t,
+            None => "",
+        }
+    }
+
+    #[test]
+    fn the_second_press_sends_nothing() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        control.ask();
+        let sent = control.start(" 手で直す ", || "a".into()).unwrap();
+        assert_eq!(sent.note.as_deref(), Some("手で直す"));
+        assert_eq!(sent.expected_revision, 5);
+        // 送っている間は、確かめの文も出せず、もう1度も送れない。
+        assert_eq!(control.start("", || "b".into()), None);
+        assert_eq!(press(&mut control, "c"), None);
+        control.see(status(BotPhase::Pausing, 6));
+        assert!(
+            matches!(control.step, Step::Sending(..)),
+            "読み直しでは終わらない"
+        );
+        control.finish();
+        assert_eq!(control.can_press(), Some(BotOperation::CancelPause));
+    }
+
+    #[test]
+    fn nothing_can_be_sent_without_the_question() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        assert_eq!(control.start("", || "a".into()), None);
+        control.ask();
+        control.decline();
+        assert_eq!(control.start("", || "a".into()), None);
+    }
+
+    #[test]
+    fn a_status_that_cannot_be_confirmed_takes_the_buttons_away() {
+        let mut control = seeing(status(BotPhase::Paused, 5));
+        assert_eq!(control.can_press(), Some(BotOperation::Resume));
+        let mark = control.mark();
+        control.read(mark, Err(offline()), 0.0);
+        assert_eq!(control.can_press(), None);
+        assert_eq!(
+            control.band(),
+            Some(Band::Unconfirmed {
+                at: at(5),
+                then: "bot は停止中です".into()
+            })
+        );
+        control.see(status(BotPhase::Paused, 5));
+        assert_eq!(control.can_press(), Some(BotOperation::Resume));
+        control.offline = true;
+        assert_eq!(control.can_press(), None);
+        assert!(matches!(control.band(), Some(Band::Unconfirmed { .. })));
+    }
+
+    #[test]
+    fn a_screen_that_may_not_operate_offers_nothing() {
+        let mut only_read = status(BotPhase::Running, 1);
+        only_read.read_only = Some("トークンがない".into());
+        let mut control = seeing(only_read);
+        assert_eq!(control.can_press(), None);
+        assert_eq!(press(&mut control, "a"), None);
+    }
+
+    #[test]
+    fn a_change_from_another_device_closes_the_question() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        control.ask();
+        control.see(status(BotPhase::Running, 6));
+        assert!(matches!(control.step, Step::Asking(..)), "版だけなら続ける");
+        control.see(status(BotPhase::Pausing, 7));
+        assert_eq!(control.step, Step::Idle);
+        assert!(text(&control).contains("状態が変わった"));
+        assert_eq!(control.start("", || "a".into()), None);
+    }
+
+    #[test]
+    fn a_question_about_cancelling_follows_the_scopes_that_would_stay() {
+        let mut control = seeing(status(BotPhase::Pausing, 5));
+        control.ask();
+        control.see(with_item(status(BotPhase::Pausing, 6)));
+        let Step::Asking(BotOperation::CancelPause, seen) = &control.step else {
+            panic!("{:?}", control.step);
+        };
+        assert_eq!(seen.cancel_scopes(), [whole_deck()]);
+        assert!(text(&control).contains("範囲が増えました"));
+    }
+
+    #[test]
+    fn a_stale_revision_is_resent_once() {
+        let mut control = seeing(status(BotPhase::Pausing, 5));
+        let sent = press(&mut control, "a").unwrap();
+        assert!(control.failed(&sent, &fenced()));
+        control.see(status(BotPhase::Pausing, 6));
+        let again = control.again(&sent, false, || "b".into()).unwrap();
+        assert_eq!((again.expected_revision, &*again.request_id), (6, "b"));
+        assert!(control.failed(&again, &fenced()));
+        control.see(status(BotPhase::Pausing, 7));
+        assert_eq!(control.again(&again, true, || "c".into()), None);
+        assert!(text(&control).contains("続けて変わって"));
+    }
+
+    #[test]
+    fn a_cancel_is_asked_again_when_more_would_stay() {
+        let mut control = seeing(status(BotPhase::Pausing, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &fenced());
+        control.see(with_item(status(BotPhase::Pausing, 6)));
+        assert_eq!(control.again(&sent, false, || "b".into()), None);
+        control.finish();
+        assert!(matches!(control.step, Step::Asking(..)));
+    }
+
+    #[test]
+    fn another_device_that_was_first_is_told_with_the_state_now() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &fenced());
+        control.see(status(BotPhase::Pausing, 6));
+        assert_eq!(control.again(&sent, false, || "b".into()), None);
+        control.finish();
+        assert!(text(&control).contains("ほかの操作が先"));
+        assert!(text(&control).contains("止めています"));
+        assert_eq!(control.step, Step::Idle);
+    }
+
+    #[test]
+    fn a_lost_answer_is_not_called_a_success_and_the_same_request_is_sent_again() {
+        let mut control = seeing(status(BotPhase::Paused, 5));
+        let sent = press(&mut control, "a").unwrap();
+        assert!(!control.failed(&sent, &offline()));
+        assert!(text(&control).contains("届いたか分かりません"));
+        assert!(text(&control).contains("遅れて再開"));
+        // 読み直せるまでは押せない。
+        let mark = control.mark();
+        control.read(mark, Err(offline()), 0.0);
+        control.finish();
+        assert_eq!(press(&mut control, "b"), None);
+        // 版が変わっていなければ、注意を残したまま、同じ要求をもう1度送る。
+        control.see(status(BotPhase::Paused, 5));
+        assert!(matches!(control.band(), Some(Band::Unsure(_))));
+        control.ask();
+        assert!(text(&control).contains("届いたか分かりません"));
+        assert_eq!(control.start("", || "c".into()).unwrap(), sent);
+    }
+
+    #[test]
+    fn a_request_that_never_arrives_is_given_up_after_a_while() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.finish();
+        for (now_ms, waiting) in [(10.0, true), (100_000.0, true), (120_010.0, false)] {
+            let mark = control.mark();
+            control.read(mark, Ok(status(BotPhase::Running, 5)), now_ms);
+            assert_eq!(control.unsure.is_some(), waiting, "{now_ms}");
+        }
+        assert!(text(&control).contains("届いていないようです"));
+        assert_ne!(press(&mut control, "b").unwrap(), sent);
+    }
+
+    #[test]
+    fn a_request_that_had_arrived_is_told_so() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.finish();
+        control.see(status(BotPhase::Pausing, 6));
+        assert!(text(&control).contains("届いていました"));
+        assert!(!matches!(control.band(), Some(Band::Unsure(_))));
+
+        // 押し直しが版の違いで断られたときも、自分の分が先に済んだだけなら、ほかの操作とは言わない。
+        let mut control = seeing(status(BotPhase::Running, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.see(status(BotPhase::Running, 5));
+        control.finish();
+        let resent = press(&mut control, "b").unwrap();
+        control.failed(&resent, &fenced());
+        control.see(status(BotPhase::Pausing, 6));
+        assert_eq!(control.again(&resent, false, || "c".into()), None);
+        assert!(
+            text(&control).contains("届いていました"),
+            "{}",
+            text(&control)
+        );
+    }
+
+    #[test]
+    fn a_refusal_shows_the_words_without_the_code() {
+        let mut control = seeing(status(BotPhase::Paused, 5));
+        let sent = press(&mut control, "a").unwrap();
+        let why = refused(
+            ApiErrorKind::Conflict,
+            "bot_pause_handoff_unresolved: 確認対象が残っている",
+        );
+        assert!(!control.failed(&sent, &why));
+        assert_eq!(
+            control.message,
+            Some(Message::Error("確認対象が残っている".into()))
+        );
+    }
+
+    #[test]
+    fn a_late_answer_does_not_turn_the_state_back() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        let early = control.mark();
+        control.see(status(BotPhase::Pausing, 6));
+        control.read(early, Ok(status(BotPhase::Running, 5)), 0.0);
+        assert_eq!(control.status.as_ref().unwrap().revision, 6);
+        control.read(early, Err(offline()), 0.0);
+        assert_eq!(control.lost, None, "遅れた失敗も捨てる");
+        // 同じ版でも、台帳から作る欄は変わる。新しく読んだほうを受ける。
+        let mut newer = status(BotPhase::Pausing, 6);
+        newer.checked_at = at(60);
+        control.read(early, Ok(newer), 0.0);
+        assert_eq!(control.status.as_ref().unwrap().checked_at, at(60));
+        // 写しから戻して版が下がった。あとから送った読み取りなら受ける。
+        control.see(status(BotPhase::Running, 1));
+        assert_eq!(control.status.as_ref().unwrap().revision, 1);
+    }
+
+    #[test]
+    fn the_state_is_asked_often_only_for_a_while() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        assert_eq!(control.wait_ms(false, 0.0), 60_000);
+        assert_eq!(control.wait_ms(true, 0.0), 300_000);
+        control.see(status(BotPhase::Pausing, 6));
+        assert_eq!(control.wait_ms(false, 1_000.0), 3_000);
+        assert_eq!(control.wait_ms(false, 121_000.0), 20_000);
+        assert_eq!(control.wait_ms(true, 1_000.0), 30_000);
+        let mark = control.mark();
+        control.read(mark, Err(offline()), 1_000.0);
+        assert_eq!(control.wait_ms(false, 1_000.0), 10_000);
+        control.see(status(BotPhase::Paused, 7));
+        assert_eq!(control.wait_ms(false, 200_000.0), 30_000);
+    }
+
+    #[test]
+    fn the_band_shows_while_stopped_and_while_a_cancelled_stop_still_holds() {
+        assert_eq!(seeing(status(BotPhase::Running, 1)).band(), None);
+        let mut long = status(BotPhase::Paused, 1);
+        long.overlong = true;
+        assert_eq!(
+            seeing(long).band(),
+            Some(Band::Now {
+                text: "bot は停止中です".into(),
+                since: Some(at(0)),
+                overlong: true
+            })
+        );
+        let mut held = status(BotPhase::Running, 1);
+        held.exclusions = vec![BotExclusionView {
+            exclusion_id: "excl-1".into(),
+            scope: whole_deck(),
+            origin_generation: 1,
+            source: "local_hold".into(),
+        }];
+        let Some(Band::Now { text, since, .. }) = seeing(held).band() else {
+            panic!("帯が出ない");
+        };
+        assert!(text.contains("止まったまま"));
+        assert_eq!(since, None, "止めた時刻は、もう今の話ではない");
+    }
+}

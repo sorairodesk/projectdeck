@@ -122,6 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if with_sample {
         sample::arrange(&service)?;
         sample::enable_releases(&service, root.path())?;
+        sample::run_a_bot(&service);
         // 「作る」と答えた材料から、偽の PR を作る（本番では deck-service の本体が回す）。
         let service = service.clone();
         tokio::spawn(async move {
