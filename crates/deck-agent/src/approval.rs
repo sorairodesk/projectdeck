@@ -28,13 +28,9 @@ pub enum ExecutorRoute {
     CodexAppServer,
 }
 
-/// 人が選べる決定（単発のみ）。編集付き許可・継続許可は Claude だけの能力で、ここには無い。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalChoice {
-    AllowOnce,
-    Deny,
-    Cancel,
-}
+/// 人が選べる決定（単発のみ）。編集付き許可・継続許可は Claude だけの能力で、ここには無い。画面から届く答えの型と
+/// 同じもの。
+pub use deck_api::ApprovalChoice;
 
 /// 人の回答。判断者・時刻・セッションはサーバーが確定する（クライアント入力を信頼しない）。
 #[derive(Debug, Clone, PartialEq, Eq)]

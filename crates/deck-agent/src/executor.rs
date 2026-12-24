@@ -139,6 +139,9 @@ pub enum SandboxMode {
 }
 
 /// 検査を通った起動の内容。秘密の値は持たない。
+///
+/// 今は、断るかどうかと、断らなかったときの方針の記録だけに使う。**起動は、まだこの値からは組み立てない。**
+/// 検査をしない実行役（Claude）では、`argv` は空、`program` は `None` で、「決めていない」の意味。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedLaunch {
     /// 検証済みの実行先。`None` は既存どおり launcher の `program`。

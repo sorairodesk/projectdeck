@@ -10,7 +10,7 @@
 //! 限る。`acceptForSession`・execpolicy／network-policy の amendment・managed network・permissions・
 //! MCP elicitation・未知の要求は許可に割り当てない。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use deck_api::{
@@ -393,6 +393,11 @@ struct CodexSession {
     file_items: HashMap<String, Vec<FileChange>>,
     /// `turn/completed` で終了を確認できたターン（新しいものが後ろ。上限あり）。
     completed_turns: Vec<String>,
+    /// `turn/start` の応答を待つ間に終わりが届いた、今のターンでないターンと、その status。応答の ID がこの中に
+    /// あれば、そこで閉じる。
+    early_ends: Vec<(String, String)>,
+    /// 今のターンで始まった item の ID（`threadId` のない通知を読んでよいかを決める）。
+    turn_items: HashSet<String>,
     /// 回収で中断を送った元ターン。終了を確認するまで、新規入力もキュー済みターンも起動しない。
     recovering: Option<RecoveryTarget>,
     /// 許可の範囲内として消費した要求と、その消費時の束縛（writer 直前の範囲検査に使う）。
@@ -409,6 +414,19 @@ struct CodexSession {
     faults: CodexFaults,
     /// 未知・未対応の server 要求の件数（診断。本文は残さない）。
     unsupported: u32,
+    /// 今の thread のものと言えないので読まなかった通知の件数（診断。本文は残さない）。
+    foreign: u32,
+}
+
+/// 通知がどの thread のものか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// 今の thread。
+    Mine,
+    /// `threadId` がない。
+    Unnamed,
+    /// 別の thread（下請けの会話など）。
+    Other,
 }
 
 impl CodexSession {
@@ -465,6 +483,8 @@ impl CodexSession {
             rpc_to_deck: HashMap::new(),
             file_items: HashMap::new(),
             completed_turns: Vec::new(),
+            early_ends: Vec::new(),
+            turn_items: HashSet::new(),
             recovering: None,
             scope_ok: HashMap::new(),
             patch_versions: HashMap::new(),
@@ -477,6 +497,7 @@ impl CodexSession {
             fatal: false,
             faults,
             unsupported: 0,
+            foreign: 0,
         }
     }
 
@@ -536,16 +557,7 @@ impl CodexSession {
     /// 保留中の承認を全て失効させる（`WaitingPermission` を残さない）。印は世代の間は残す。
     fn fail_pending(&mut self, now: Timestamp, out: &mut SessionOutput) {
         for request_id in self.bindings.fail_all_pending() {
-            if let Some(card) = self.cards.remove(&request_id) {
-                out.events
-                    .push(DeckEvent::AttentionResolved(AttentionResolved {
-                        id: card.attention,
-                        status: AttentionStatus::Dismissed,
-                        answer: None,
-                        resolved_at: now,
-                        resolution: None,
-                    }));
-            }
+            self.dismiss_card(&request_id, now, out);
         }
     }
 
@@ -678,6 +690,9 @@ impl CodexSession {
                             0,
                         ));
                     }
+                    self.early_ends.clear();
+                    // ためた発言は、元の順で続ける（後から送った発言に追い越させない）。
+                    self.start_next_queued(out);
                     self.settle_state();
                     self.refresh(now, out);
                     return;
@@ -687,7 +702,7 @@ impl CodexSession {
                     .and_then(|t| t.get("id"))
                     .and_then(Value::as_str)
                 {
-                    self.current_turn = Some(ProviderTurnId(turn.to_string()));
+                    self.turn_accepted(turn, now, out);
                 }
             }
             Call::Interrupt => {}
@@ -701,11 +716,21 @@ impl CodexSession {
         now: Timestamp,
         out: &mut SessionOutput,
     ) {
+        let origin = self.origin(params);
         match method {
             "turn/started" => {
-                if let Some(turn) = params.pointer("/turn/id").and_then(Value::as_str) {
-                    self.current_turn = Some(ProviderTurnId(turn.to_string()));
+                let turn = params.pointer("/turn/id").and_then(Value::as_str);
+                // 別の thread の開始で今のターンを替えると、「止める」が違うターンに向き、元のターンが終わっても
+                // 作業中のまま残る。終わったターンの開始が遅れて届いても、生き返らせない。`threadId` のない開始は、
+                // `turn/start` の応答で分かるのを待つ。
+                let Some(turn) = turn.filter(|_| origin == Origin::Mine) else {
+                    self.foreign = self.foreign.saturating_add(1);
+                    return;
+                };
+                if self.completed_turns.iter().any(|done| done == turn) {
+                    return;
                 }
+                self.begin_turn(turn);
                 self.settle_state();
                 self.refresh(now, out);
             }
@@ -724,6 +749,7 @@ impl CodexSession {
                 };
                 // 別スレッドの完了通知は、この thread の証拠にならない。
                 if Some(thread) != self.thread_id.as_deref() {
+                    self.foreign = self.foreign.saturating_add(1);
                     return;
                 }
                 self.completed_turns.push(completed.to_string());
@@ -736,35 +762,29 @@ impl CodexSession {
                     .as_ref()
                     .is_some_and(|current| completed == current.0);
                 if !matches_current {
+                    // 応答より先に終わったターンかもしれない。どの発言のターンかは、応答の ID で分かる。
+                    if self.calls.values().any(|call| *call == Call::TurnStart) {
+                        self.early_ends
+                            .push((completed.to_string(), status.to_string()));
+                    }
                     // 回収中の元のターンの終端が、別のターンの終了のあとに届いた場合：ここで初めて制限が解け、
                     // ターンが動いていなければキューを起動する。
-                    if self.current_turn.is_none() && !self.recovery_open() {
-                        self.start_next_queued(out);
-                    }
+                    self.start_next_queued(out);
                     self.settle_state();
                     self.refresh(now, out);
                     return;
                 }
-                let failed = !matches!(status, "completed" | "interrupted");
                 self.current_turn = None;
-                // 今のターンの保留中の承認は、終わったターンのものなので失効させる。
-                self.fail_pending(now, out);
-                out.events.push(finished(
-                    &self.session.id,
-                    self.deck_turns.pop_front(),
-                    failed,
-                    status,
-                    0,
-                ));
-                // 回収中の元ターンの終了を確認できてから（ここで current_turn は None）キューを起動する。
-                if !self.recovery_open() {
-                    self.start_next_queued(out);
-                }
-                self.settle_state();
-                self.refresh(now, out);
+                self.end_turn(status, now, out);
             }
             "item/started" => {
                 let item = &params["item"];
+                if !self.reads_item(origin, item.get("id")) {
+                    return;
+                }
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    self.turn_items.insert(id.to_string());
+                }
                 if item.get("type").and_then(Value::as_str) == Some("fileChange")
                     && let Some(id) = item.get("id").and_then(Value::as_str)
                 {
@@ -773,7 +793,7 @@ impl CodexSession {
             }
             // パッチの更新：旧承認を失効し、最新のパッチで出し直す。別スレッドの通知は読まない。
             "item/fileChange/patchUpdated" => {
-                if params.get("threadId").and_then(Value::as_str) == self.thread_id.as_deref()
+                if self.reads_item(origin, params.get("itemId"))
                     && let Some(id) = params.get("itemId").and_then(Value::as_str)
                 {
                     self.update_file_item(id, params.get("changes"), now, out);
@@ -781,6 +801,9 @@ impl CodexSession {
             }
             "item/completed" => {
                 let item = &params["item"];
+                if !self.reads_item(origin, item.get("id")) {
+                    return;
+                }
                 if item.get("type").and_then(Value::as_str) == Some("fileChange")
                     && let Some(id) = item.get("id").and_then(Value::as_str)
                     && item.get("changes").is_some()
@@ -798,8 +821,117 @@ impl CodexSession {
                     self.refresh(now, out);
                 }
             }
+            "serverRequest/resolved" => self.request_resolved(origin, params, now, out),
             // 表示の delta・reasoning・usage・未知の通知：確定 item が正本。未知の任意通知は成功や承認に解釈しない。
             _ => {}
+        }
+    }
+
+    fn origin(&self, params: &Value) -> Origin {
+        match params.get("threadId").filter(|thread| !thread.is_null()) {
+            None => Origin::Unnamed,
+            Some(thread) if thread.as_str() == self.thread_id.as_deref() => Origin::Mine,
+            Some(_) => Origin::Other,
+        }
+    }
+
+    /// item の通知を読むか。`threadId` がないものは、今のターンで始まった item だけを読む。読まないものは数える。
+    fn reads_item(&mut self, origin: Origin, id: Option<&Value>) -> bool {
+        let read = match origin {
+            Origin::Mine => true,
+            Origin::Unnamed => id
+                .and_then(Value::as_str)
+                .is_some_and(|id| self.turn_items.contains(id)),
+            Origin::Other => false,
+        };
+        if !read {
+            self.foreign = self.foreign.saturating_add(1);
+        }
+        read
+    }
+
+    /// 今のターンにする。
+    fn begin_turn(&mut self, turn: &str) {
+        let turn = ProviderTurnId(turn.to_string());
+        if self.current_turn.as_ref() != Some(&turn) {
+            self.turn_items.clear();
+            self.current_turn = Some(turn);
+        }
+    }
+
+    /// `turn/start` の応答。もう終わったターンの ID なら、受け付けられたことだけが分かる（今のターンにはしない）。
+    /// 先に始まった今のターンと ID が違えば、どちらを止めればよいか分からないので契約違反にする。
+    fn turn_accepted(&mut self, turn: &str, now: Timestamp, out: &mut SessionOutput) {
+        let early = std::mem::take(&mut self.early_ends);
+        if let Some((_, status)) = early.iter().find(|(id, _)| id == turn) {
+            return self.end_turn(status, now, out);
+        }
+        if self.completed_turns.iter().any(|done| done == turn) {
+            return;
+        }
+        if self.current_turn.as_ref().is_some_and(|now| now.0 != turn) {
+            return self.reject(now, out);
+        }
+        self.begin_turn(turn);
+    }
+
+    /// 先頭の発言のターンが終わった。
+    fn end_turn(&mut self, status: &str, now: Timestamp, out: &mut SessionOutput) {
+        let failed = !matches!(status, "completed" | "interrupted");
+        self.turn_items.clear();
+        // 今のターンの保留中の承認は、終わったターンのものなので失効させる。
+        self.fail_pending(now, out);
+        out.events.push(finished(
+            &self.session.id,
+            self.deck_turns.pop_front(),
+            failed,
+            status,
+            0,
+        ));
+        self.start_next_queued(out);
+        self.settle_state();
+        self.refresh(now, out);
+    }
+
+    /// 提供元で要求が片づいた。答えたときにも、答える前にターンの開始・完了・中断で消えたときにも届くので、
+    /// 相手が受け取ったことや、実行したことの証拠にはしない（#90 設計 v2.9 3章）。
+    fn request_resolved(
+        &mut self,
+        origin: Origin,
+        params: &Value,
+        now: Timestamp,
+        out: &mut SessionOutput,
+    ) {
+        let known = RpcId::from_value(&params["requestId"])
+            .filter(|_| origin == Origin::Mine)
+            .and_then(|rpc| self.rpc_to_deck.get(&rpc).cloned().map(|id| (rpc, id)));
+        let Some((rpc, request_id)) = known else {
+            self.foreign = self.foreign.saturating_add(1);
+            return;
+        };
+        if self.bindings.revoke_pending(&request_id).is_some() {
+            // 答える相手がもういない。同じ ID で新しい要求が来たら、新しいカードを出す。
+            self.rpc_to_deck.remove(&rpc);
+            self.dismiss_card(&request_id, now, out);
+            self.settle_state();
+            self.refresh(now, out);
+        } else {
+            // 答えを組み立てたあと。まだ書いていない許可は出さない。もう書いた返信には何もしない。
+            self.scope_ok.remove(&request_id);
+        }
+    }
+
+    /// カードを「答えずに閉じた」にする。
+    fn dismiss_card(&mut self, request_id: &str, now: Timestamp, out: &mut SessionOutput) {
+        if let Some(card) = self.cards.remove(request_id) {
+            out.events
+                .push(DeckEvent::AttentionResolved(AttentionResolved {
+                    id: card.attention,
+                    status: AttentionStatus::Dismissed,
+                    answer: None,
+                    resolved_at: now,
+                    resolution: None,
+                }));
         }
     }
 
@@ -1044,16 +1176,7 @@ impl CodexSession {
             let Some(old) = self.bindings.revoke_pending(&request_id) else {
                 continue;
             };
-            if let Some(card) = self.cards.remove(&request_id) {
-                out.events
-                    .push(DeckEvent::AttentionResolved(AttentionResolved {
-                        id: card.attention,
-                        status: AttentionStatus::Dismissed,
-                        answer: None,
-                        resolved_at: now,
-                        resolution: None,
-                    }));
-            }
+            self.dismiss_card(&request_id, now, out);
             self.rpc_to_deck.remove(&old.rpc_id);
             let binding = PendingBinding {
                 fingerprint,
@@ -1072,8 +1195,12 @@ impl CodexSession {
             && target.turn_id == self.current_turn
     }
 
-    /// キューの先頭の発言でターンを始める（あれば）。呼ぶ側が、回収中でないことを確かめる。
+    /// 手が空いていれば、キューの先頭の発言でターンを始める。前のターンが動いている間、`turn/start` の応答を
+    /// 待つ間、回収した元のターンの終わりを確かめるまでの間は、始めない。
     fn start_next_queued(&mut self, out: &mut SessionOutput) {
+        if self.current_turn.is_some() || !self.deck_turns.is_empty() || self.recovery_open() {
+            return;
+        }
         if let Some((turn, text)) = self.queued.pop_front()
             && let Some(frame) = self.start_turn_frame(&text)
         {

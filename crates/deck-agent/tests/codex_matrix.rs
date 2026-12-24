@@ -273,9 +273,10 @@ fn cancel_falls_back_to_decline_when_only_decline_is_confirmed() {
     );
 }
 
+/// `Stuck` は、書き込みが本当に戻らないとき。上限の5秒で待つのをやめ、届いたか分からないとする。
 #[test]
 fn a6_delivery_uncertain_never_sends_an_interrupt_rpc() {
-    for fault in [Fault::Partial, Fault::Unknown] {
+    for fault in [Fault::Partial, Fault::Unknown, Fault::Stuck] {
         let (mut h, id, fp) = card_with(Opts::default(), None);
         *h.world().fault.lock().unwrap() = Some(fault);
         let out = h

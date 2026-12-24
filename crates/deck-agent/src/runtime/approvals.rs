@@ -16,8 +16,8 @@ use crate::{
     AgentError, AnswerCause, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
     ApprovalAnswerErrorKind, ApprovalAnswerOutcome, ApprovalAnswerPlan, ApprovalAnswerSessionError,
     ApprovalExpiry, ApprovalExpiryOutcome, ApprovalRecovery, CliLauncher, CliWriter,
-    ExpireApprovalError, ExpireApprovalErrorKind, ExpiryDeliveryCause, ExpiryPlan, ExpiryPlanKind,
-    FrameWrite, LaunchGeneration, RecoveryTarget, WRITE_LIMIT,
+    ExecutorSession, ExpireApprovalError, ExpireApprovalErrorKind, ExpiryDeliveryCause, ExpiryPlan,
+    ExpiryPlanKind, FrameWrite, LaunchGeneration, RecoveryTarget, SessionOutput, WRITE_LIMIT,
 };
 
 impl<L: CliLauncher> CliRuntime<L>
@@ -38,21 +38,16 @@ where
         let now_ts = (self.clock)();
         let sup = handle.sup.clone();
         // 状態と計画の確定（消費を含む）までを、セッションの排他の中で行う。
-        let planned = {
-            let mut machine = lock(&sup.machine);
-            // 出来事は、読むスレッドの出来事（子の終わりなど）と入れ替わらないよう、放す前に渡す。
+        let planned = sup.change(|machine| {
             machine
                 .answer_approval(&answer, now_ts)
                 .map(|plan| match plan {
                     ApprovalAnswerPlan::Interrupt { output, target, .. } => {
-                        sup.emit(output);
-                        Planned::Interrupt(target)
+                        (Next::Interrupt(target), output)
                     }
-                    ApprovalAnswerPlan::Reply { output, target } => {
-                        Planned::Reply(target, sup.emit(output))
-                    }
+                    ApprovalAnswerPlan::Reply { output, target } => (Next::Reply(target), output),
                 })
-        };
+        });
         let plan = match planned {
             Ok(plan) => plan,
             Err(error) => {
@@ -69,10 +64,7 @@ where
                     }
                     ApprovalAnswerSessionError::DeadlineElapsed { target } => {
                         // A2：返信は作らず、人の確定を判断待ちの終端として残し、元の世代を中断／回収する。
-                        {
-                            let mut machine = lock(&sup.machine);
-                            sup.emit(machine.close_after_deadline(&answer, now_ts));
-                        }
+                        sup.record(|machine| machine.close_after_deadline(&answer, now_ts));
                         let recovery = start_recovery(&sup, &target, true);
                         return Ok(outcome(
                             AnswerDelivery::NotSent,
@@ -89,7 +81,7 @@ where
             }
         };
         match plan {
-            Planned::Interrupt(target) => {
+            (Next::Interrupt(target), _) => {
                 // A5：承認フレームを作らず、元のターンを中断する。
                 let recovery = start_recovery(&sup, &target, true);
                 Ok(outcome(
@@ -98,7 +90,7 @@ where
                     recovery,
                 ))
             }
-            Planned::Reply(target, frames) => {
+            (Next::Reply(target), frames) => {
                 let allow = answer.choice == crate::ApprovalChoice::AllowOnce;
                 // writer 直前の期限検査は人回答の返信にだけ適用する。
                 let written = self.write_approval(
@@ -155,20 +147,16 @@ where
         };
         let now_ts = (self.clock)();
         let sup = handle.sup.clone();
-        let planned = {
-            let mut machine = lock(&sup.machine);
+        let planned = sup.change(|machine| {
             machine
                 .expire_approval(&expiry, now_ts)
                 .map(|plan| match plan {
                     ExpiryPlan::Interrupt { output, target, .. } => {
-                        sup.emit(output);
-                        Planned::Interrupt(target)
+                        (Next::Interrupt(target), output)
                     }
-                    ExpiryPlan::Decline { output, target } => {
-                        Planned::Reply(target, sup.emit(output))
-                    }
+                    ExpiryPlan::Decline { output, target } => (Next::Reply(target), output),
                 })
-        };
+        });
         let plan = match planned {
             Ok(plan) => plan,
             Err(kind) => {
@@ -183,7 +171,7 @@ where
             }
         };
         match plan {
-            Planned::Interrupt(target) => {
+            (Next::Interrupt(target), _) => {
                 let recovery = start_recovery(&sup, &target, true);
                 Ok(expiry_outcome(
                     ExpiryPlanKind::InterruptUnrepresentable,
@@ -192,7 +180,7 @@ where
                     recovery,
                 ))
             }
-            Planned::Reply(target, frames) => {
+            (Next::Reply(target), frames) => {
                 // 期限側の拒否には、世代・束縛・範囲の検査だけ（期限の検査は適用しない）。
                 let written = self.write_approval(&sup, &expiry.request_id, false, None, frames);
                 // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
@@ -288,12 +276,32 @@ where
     }
 }
 
-/// 確定した計画のうち、出来事を渡したあとに残るもの。どちらも、承認の束縛が指す元のターンを持つ。
-enum Planned {
+/// 計画が確定したあとに行うこと。どちらも、承認の束縛が指す元のターンを持つ。
+enum Next {
     /// 返信を作れないので、元のターンを中断する。
     Interrupt(RecoveryTarget),
-    /// この行を書く。
-    Reply(RecoveryTarget, Vec<String>),
+    /// 組み立てた返信を書く。
+    Reply(RecoveryTarget),
+}
+
+impl<W> Supervised<W> {
+    /// セッションの状態を変え、出来事を、排他を放す前に渡す。読むスレッドの出来事（子の終わりなど）と入れ替わら
+    /// ないようにするため、承認で状態を変える所は、全部ここか [`Self::record`] を通す。CLI に書く行も返す。
+    fn change<T, E>(
+        &self,
+        change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), E>,
+    ) -> Result<(T, Vec<String>), E> {
+        let mut machine = lock(&self.machine);
+        let (value, out) = change(&mut **machine)?;
+        Ok((value, self.emit(out)))
+    }
+
+    /// [`Self::change`] のうち、失敗せず、CLI に何も書かないもの。
+    fn record(&self, change: impl FnOnce(&mut dyn ExecutorSession) -> SessionOutput) {
+        let mut machine = lock(&self.machine);
+        let out = change(&mut **machine);
+        self.emit(out);
+    }
 }
 
 /// 書込みの結果（承認の返信）。
@@ -347,10 +355,12 @@ fn start_recovery<W: CliWriter + 'static>(
     }
     if interrupt_ok && sup.comm_ok.load(Ordering::SeqCst) && target.turn_id.is_some() {
         let interrupted = new_uuid().ok().and_then(|request_id| {
-            lock(&sup.machine)
-                .interrupt_target(&request_id, target, now())
-                .ok()
-                .map(|out| sup.emit(out))
+            sup.change(|machine| {
+                let out = machine.interrupt_target(&request_id, target, now())?;
+                Ok::<_, AgentError>(((), out))
+            })
+            .ok()
+            .map(|((), frames)| frames)
         });
         if let Some(frames) = interrupted
             && !frames.is_empty()
