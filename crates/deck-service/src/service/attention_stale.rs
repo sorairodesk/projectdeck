@@ -219,6 +219,17 @@ fn work_over(state: &Look<'_>, work: &WorkRef, since: Timestamp) -> Option<Over>
 /// Issue に紐づかなければ同じ Track の作業どうしを見る（1つの Track で Issue ごとに分けて進めている作業を
 /// 取り違えない）。失敗で終わったものは、続けたことにしない。
 fn taken_over(state: &StoredState, session: &SessionId, since: Timestamp) -> bool {
+    state.sessions.iter().any(|other| {
+        &other.id != session
+            && other.role == Some(SessionRole::Work)
+            && other.state != SessionState::Failed
+            && other.started_at.is_some_and(|at| at > since)
+            && same_work(state, session, &other.id)
+    })
+}
+
+/// `other` が `session` と同じ作業か。`session` が Issue に紐づけば Issue で、紐づかなければ Track で見る。
+pub(super) fn same_work(state: &StoredState, session: &SessionId, other: &SessionId) -> bool {
     let targets = |id: &SessionId, works: bool| -> Vec<&BindingTarget> {
         state
             .bindings
@@ -234,15 +245,9 @@ fn taken_over(state: &StoredState, session: &SessionId, since: Timestamp) -> boo
     };
     let by_work = !targets(session, true).is_empty();
     let mine = targets(session, by_work);
-    state.sessions.iter().any(|other| {
-        &other.id != session
-            && other.role == Some(SessionRole::Work)
-            && other.state != SessionState::Failed
-            && other.started_at.is_some_and(|at| at > since)
-            && targets(&other.id, by_work)
-                .iter()
-                .any(|target| mine.contains(target))
-    })
+    targets(other, by_work)
+        .iter()
+        .any(|target| mine.contains(target))
 }
 
 /// セッションに紐づく Track に、`since` かあとに作業中の列にいたもの（今いるものを含む）があるか。更新が
