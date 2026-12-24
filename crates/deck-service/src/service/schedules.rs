@@ -61,7 +61,8 @@ const NO_TOKEN: &str =
 
 /// bot への知らせの頭。dot の指示（`deck-agent` の `dot.rs`）と同じ言葉にする。
 const SCHEDULE_NOTICE: &str = "［Deck からの予定の知らせ］";
-/// 既定のログインの今のブロックで、使った量が上限の目安のこの割合に届いたら、bot を起こすのを待つ。
+/// 既定のログインの今のブロックで、使った量が、直近でいちばん使ったブロックのこの割合に届いたら、
+/// bot を起こすのを待つ。
 const BLOCK_USED_PERCENT: i64 = 90;
 /// 利用枠を測った結果を使い回す長さ。測るには、費用の台帳と会話の記録を数える。
 const ROOM_KEPT: Duration = Duration::from_secs(5 * 60);
@@ -390,7 +391,7 @@ impl Service {
             )));
         }
         clock::check(&request.trigger).map_err(invalid)?;
-        // 動かせない予定も、止めることはいつでもできるようにする。
+        // 出来事で動く予定や、リポジトリが企画から外れた予定も、止めることはできるようにする。
         let stops = request.id.is_some() && !request.enabled;
         if !timed(&request.trigger) && !stops {
             return Err(invalid("出来事で動く予定は、この版ではまだ使えない"));
@@ -1065,35 +1066,41 @@ impl Service {
         let Some(wake) = &current.wake else {
             return end(None, false);
         };
+        let Some(_waking) = Waking::take(&self.schedules, run) else {
+            return;
+        };
+        let stopped = "予定を止めたので、bot には頼んでいない";
         if !entry.enabled || saved.stopped(&entry.project) {
-            return end(Some("予定を止めたので、bot には頼んでいない"), false);
+            return end(Some(stopped), false);
         }
         let dot = coordinator_id(&entry.project);
         if !lock(&self.dots).contains_key(&dot) {
             return end(Some("この企画に bot がいないので、頼んでいない"), false);
         }
-        let Some(_waking) = Waking::take(&self.schedules, run) else {
-            return;
-        };
         let text = format!("{SCHEDULE_NOTICE}{}\n{}", wake_head(current), wake.text);
         let target = QueueTarget::Coordinator(dot);
         let message = self.new_bot_message(target, wake.repos.clone(), text);
-        let mark = |stage: Stage, message: Option<String>| {
-            let mut mine = false;
-            self.schedules.update_run(id, run, |entry| {
-                // ほかのスレッドが先に進めていたら、触らない。
-                if let Some(current) = &mut entry.current
-                    && current.stage != stage
-                    && let Some(wake) = &mut current.wake
-                {
-                    wake.message = message;
-                    current.stage = stage;
-                    mine = true;
-                }
-            }) && mine
-        };
-        if !mark(Stage::Waking, Some(message.id.0.clone())) {
-            return;
+        // 上で見たあとに止めたのも拾うよう、段を進めるのと同じ書き込みの中でもう一度見る。
+        let begun = self.schedules.update(|saved| {
+            let stops = saved.stopped(&entry.project);
+            let now = saved.entry_mut(id).filter(|entry| running(entry, run));
+            let now = now.ok_or_else(|| not_found("動いている回"))?;
+            if stops || !now.enabled {
+                return Ok(false);
+            }
+            // ほかのスレッドが先に進めていたら、触らない。
+            let current = now.current.as_mut().filter(|c| c.stage == Stage::Posting);
+            let current = current.ok_or_else(|| conflict("ほかのスレッドが進めた"))?;
+            current.stage = Stage::Waking;
+            if let Some(wake) = &mut current.wake {
+                wake.message = Some(message.id.0.clone());
+            }
+            Ok(true)
+        });
+        match begun {
+            Ok(true) => {}
+            Ok(false) => return end(Some(stopped), false),
+            Err(_) => return,
         }
         let put = lock(&self.inner).store.put_bot_messages(&[message]);
         match put {
@@ -1105,7 +1112,11 @@ impl Service {
                     let why = format!("bot に頼めなかった: {}", error.message);
                     end(Some(&why), false);
                 } else {
-                    mark(Stage::Posting, None);
+                    self.schedules.update_run(id, run, |entry| {
+                        if let Some(current) = &mut entry.current {
+                            current.stage = Stage::Posting;
+                        }
+                    });
                 }
             }
         }
@@ -1123,7 +1134,7 @@ impl Service {
             }
         };
         let asked_bot = waiting.iter().any(|bot| Some(&bot.message.id.0) == message);
-        let note = "途中で Deck が止まったので、bot に頼んだか分からない（送り直していない）";
+        let note = "途中で Deck が止まったか保存に失敗したので、bot に頼んだか分からない（送り直していない）";
         let ended = Ended {
             outcome: ScheduleOutcome::Made,
             note: (!asked_bot).then(|| note.to_owned()),
@@ -1184,7 +1195,7 @@ impl Service {
             .filter(|used| *used >= BLOCK_USED_PERCENT && block.secs_left > 0)
             .map(|used| {
                 format!(
-                    "5時間の利用枠を、上限の目安の {used}% まで使ったので、枠が変わるまで bot を起こすのを待つ"
+                    "今の5時間の枠で、直近3日でいちばん使った枠の {used}% を使ったので、枠が変わるまで bot を起こすのを待つ（本当の残りは分からないので、多めに待つ）"
                 )
             }))
     }

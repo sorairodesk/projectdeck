@@ -666,7 +666,7 @@ fn form_view(panel: Panel, repos: Vec<RepoRef>) -> impl IntoView {
                 />
                 "作ったあと、bot に下調べを頼む"
             </label>
-            <p class="hint">"bot が Track を読んで調べ、結果を会話に書きます。作業は始めません。AI の利用枠を使うので、残りが少ないときは、枠が空くまで待ってから動きます。"</p>
+            <p class="hint">"bot が Track を読んで調べ、結果を会話に書きます。作業は始めません。AI の利用枠を使うので、残りが少なそうなときは、枠が変わるまで待ってから動きます。"</p>
             {error_view(panel)}
             <div class="actions">
                 <button type="button" class="primary" on:click=click_fn(move |_| {

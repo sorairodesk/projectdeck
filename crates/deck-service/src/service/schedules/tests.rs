@@ -530,3 +530,51 @@ fn two_threads_moving_one_turn_ask_the_bot_once() {
         assert_eq!(entry(service, &id).runs.len(), turn);
     }
 }
+
+#[test]
+fn a_stop_after_the_look_still_keeps_the_bot_unasked() {
+    let h = harness();
+    let service = &h.service;
+    with_bot(service);
+    let id = add(service, "見回り");
+    let current = Current {
+        wake: wake(None),
+        ..half_done(Stage::Posting, None)
+    };
+    put(service, &id, Some(current.clone()));
+    // 段を進めるスレッドが読んだあとに、止めた。
+    let seen = service.schedules.saved();
+    let stop = StopSchedulesRequest {
+        project: ProjectId(P.into()),
+        stopped: true,
+    };
+    service.stop_schedules(&stop).unwrap();
+    service.wake_bot(&seen, seen.entry(&id).unwrap(), &current, None);
+    let run = entry(service, &id).runs.last().unwrap().clone();
+    assert!(!run.asked_bot && run.note.unwrap().contains("止めた"));
+    assert!(asked(service).is_empty());
+}
+
+#[test]
+fn a_turn_that_found_no_room_runs_once_there_is_room() {
+    let h = harness();
+    let service = &h.service;
+    with_bot(service);
+    let id = add(service, "見回り");
+    overdue(service, &id, |entry| entry.wake_bot = true);
+    let measured = |ago: Duration| {
+        let at = Instant::now().checked_sub(ago).unwrap();
+        let room = (at, Some("枠が足りない".to_owned()));
+        lock(&service.schedules.state)
+            .room
+            .insert(ProjectId(P.into()), room);
+        service.tick_schedules().unwrap();
+        entry(service, &id).runs
+    };
+    assert!(measured(Duration::ZERO).is_empty());
+    // 測った結果が古くなると、測り直す（今度は足りる）。待った回が1度だけ動く。
+    let [run] = <[_; 1]>::try_from(measured(ROOM_KEPT)).unwrap();
+    assert!(run.asked_bot);
+    service.tick_schedules().unwrap();
+    assert_eq!(asked(service).len(), 1);
+}

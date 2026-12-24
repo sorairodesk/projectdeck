@@ -336,7 +336,7 @@ async fn a_schedule_for_the_bot_waits_for_room_and_the_others_do_not() {
         h.advance(60);
         let waiting = tick(&h).await;
         let why = waiting.waiting.unwrap();
-        let expected = policy.map_or("5時間の利用枠", |_| "予算の決まり");
+        let expected = policy.map_or("5時間の枠", |_| "予算の決まり");
         assert!(why.contains(expected), "{why}");
         assert!(waiting.runs.is_empty() && !ran.exists() && made(&h).is_empty());
         // 待つだけで、済んだことにはしない。bot に頼まない形に直せば、その回が動く。
