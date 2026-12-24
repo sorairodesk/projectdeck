@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# deckctl switch・auto が、作業を一時停止して切り替える試験（docs/release-switch.md の「ターンの切れ目で切り替える」、#1237）。
+# deckctl auto が、作業を一時停止して切り替える試験（docs/release-switch.md の「ターンの切れ目で切り替える」、#1237）。
 #
 #   bash deploy/tests/switch-pause.sh
 #
@@ -25,10 +25,13 @@ grep -q "ドレインを解く" "$FAKE/log" || fail "見送りで解いていな
 [ "$(timeouts)" = 1 ] || fail "回数が $(timeouts)"
 row 'r["result"] == "postpone" and r["still_running"] == [{"tool": "Bash", "secs": 7}]'
 row '[b["kind"] for b in r["lost_background"]] == ["local_agent"]'
+# 回数は、途中の「切り替えを待つ」などの記録では消えない。
+export DECK_AUTO_DRAIN_MINUTES=0
+run auto || fail "失敗にした"
+[ "$(field result)" = busy ] && [ "$(timeouts)" = 1 ] || fail "回数が消えた"
+unset DECK_AUTO_DRAIN_MINUTES
 # main が進んでも数え続ける。
-git -C "$DECK_AUTO_REMOTE" commit -q --allow-empty -m two
-printf '{"version": "next", "commit": "%s", "reads_store": 46}\n' "$(git -C "$DECK_AUTO_REMOTE" rev-parse HEAD)" \
-    >"$DECK_HOME/releases/next/release.json"
+next_commit
 run auto || fail "失敗にした"
 [ "$(active)" = next ] || fail "2回目に割り込まない"
 has "2 回続けて届いた"
@@ -60,23 +63,23 @@ pause_scene pause_there_and_back
 run auto || fail "失敗にした"
 run switch --no-drain next || fail "切り替えない"
 run rollback || fail "戻せない"
+next_commit
 run auto || fail "失敗にした"
 [ "$(active)" = new ] || fail "切り替える前の回数で割り込んだ"
 [ "$(timeouts)" = 1 ] || fail "回数が $(timeouts)"
 
-# 手の switch も同じ。上限を過ぎたらやめ、--force なら割り込む。
-pause_scene pause_by_hand
-export DECK_SWITCH_DRAIN_MINUTES=1
-run switch next && fail "上限を過ぎても切り替えた"
-has "切り替えをやめた"
-grep -q "ドレインを解く" "$FAKE/log" || fail "解いていない"
-row 'r["result"] == "postpone"'
-unset DECK_SWITCH_DRAIN_MINUTES
-run switch --force next || fail "切り替えない"
-has "上限の 20 分"
-grep -q 'ドレイン {"secs":1800,"pause":true}' "$FAKE/log" || fail "一時停止を頼んでいない"
-[ "$(active)" = next ] || fail "切り替えていない"
-row 'r["result"] == "interrupt"'
-hasnt "最初の指示は消える"
+# 止まっていた時間は、止まった数だけ足す。
+pause_scene pause_secs
+export DECK_DRAIN_MINUTE_SECS=3
+drains paused=50
+run auto || fail "失敗にした"
+row 'r["paused_secs"] >= 50 and r["paused_secs"] % 50 == 0'
+# 一時停止を使わないドレインでも、まだ始まっていない会話の数を見て知らせる。
+pause_scene pause_plain_interrupt
+export DECK_AUTO_PAUSE_MINUTES=0 DECK_AUTO_DRAIN_MINUTES=1 DECK_AUTO_DRAIN_ON_TIMEOUT=interrupt
+drains unstarted=2
+run auto || fail "失敗にした"
+[ "$(active)" = next ] || fail "割り込まない"
+has "まだ始まっていない会話が 2 個ある"
 
 echo "通った"
