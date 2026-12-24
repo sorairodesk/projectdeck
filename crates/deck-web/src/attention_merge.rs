@@ -98,6 +98,7 @@ pub struct Plan {
 #[derive(Default)]
 pub struct Forwards {
     shown: HashMap<AttentionId, Plan>,
+    /// 送る待ちか、送っている途中の答えの送り先。切り替えを入れずに答えたものも、空で持つ。
     answered: HashMap<AttentionId, Plan>,
 }
 
@@ -111,8 +112,9 @@ impl Forwards {
     /// なら、`plan` にない相手（ほかで閉じた、組から外した）へは送らない。足しはしない。
     pub fn show(&mut self, id: &AttentionId, plan: Plan) {
         if let Some(answered) = self.answered.get_mut(id) {
-            let left = |target: &AttentionItem| plan.targets.iter().any(|t| t.id == target.id);
-            answered.targets.retain(left);
+            let before = std::mem::take(&mut answered.targets);
+            // 残す相手は、いまの中身にする（選択肢の並びが替わっていても、同じ案を選ぶため）。
+            answered.targets = in_both(&plan.targets, &before).cloned().collect();
         }
         if plan.targets.is_empty() {
             self.shown.remove(id);
@@ -123,40 +125,41 @@ impl Forwards {
 
     /// 利用者が `id` の切り替えを入れた。答えて届くのを待っている間なら、いま見せている送り先にも送る。
     pub fn switch_on(&mut self, id: &AttentionId, plan: Plan) {
-        self.answered.insert(id.clone(), plan.clone());
+        if let Some(answered) = self.answered.get_mut(id) {
+            *answered = plan.clone();
+        }
         self.show(id, plan);
     }
 
-    /// `id` の切り替えが画面から消えた。答えた分は残す。
+    /// `id` の切り替えが画面から消えた。答えて届くのを待っている間は、戻ってきたときのために残す。
     pub fn put_away(&mut self, id: &AttentionId) {
-        self.shown.remove(id);
+        if !self.answered.contains_key(id) {
+            self.shown.remove(id);
+        }
     }
 
-    /// `id` に答えた。切り替えが見えていれば（`seen`）送り先をいま見せているものに決め、見えていなければ忘れる。
-    /// 送るのを待っている間の押し直し（`again`）では、初めに決めた送り先のままにする。
+    /// `id` に答えた。切り替えが見えていれば（`seen`）送り先をいま見せているものに決め、見えていなければ送り先なし
+    /// にする。送るのを待っている間の押し直し（`again`）では、初めに決めた送り先のままにする。
     pub fn answer(&mut self, id: &AttentionId, seen: bool, again: bool) {
-        if !seen {
-            self.shown.remove(id);
-            self.answered.remove(id);
-        } else if !again {
-            match self.shown.get(id) {
-                Some(plan) => drop(self.answered.insert(id.clone(), plan.clone())),
-                None => drop(self.answered.remove(id)),
-            }
+        if seen && again && self.answered.contains_key(id) {
+            return;
         }
+        let plan = self.shown.get(id).filter(|_| seen).cloned();
+        self.answered.insert(id.clone(), plan.unwrap_or_default());
     }
 
-    /// `id` の答えを取り消した。切り替えが見えていなければ、切に戻す。
-    pub fn undo(&mut self, id: &AttentionId, seen: bool) {
+    /// `id` の答えを取り消したか、送れなかった。切り替えが画面になければ（`placed` が偽）、切に戻す。
+    pub fn stop(&mut self, id: &AttentionId, placed: bool) {
         self.answered.remove(id);
-        if !seen {
+        if !placed {
             self.shown.remove(id);
         }
     }
 
-    /// `id` に答えたときの送り先の数。答えていないか、切り替えを入れずに答えたなら `None`。
-    pub fn going(&self, id: &AttentionId) -> Option<usize> {
-        self.answered.get(id).map(|plan| plan.targets.len())
+    /// `id` の答えが届いたら送る相手の、`shown` の中での数。届くのを待っている答えがなければ `None`。
+    pub fn going(&self, id: &AttentionId, shown: &[AttentionItem]) -> Option<usize> {
+        let plan = self.answered.get(id)?;
+        Some(in_both(shown, &plan.targets).count())
     }
 
     /// `id` の答えが届いた。同じ答えを送る組があれば取り出す。
@@ -166,6 +169,16 @@ impl Forwards {
             .remove(id)
             .filter(|plan| !plan.targets.is_empty())
     }
+}
+
+/// `items` のうち、`others` にもあるもの。
+fn in_both<'a>(
+    items: &'a [AttentionItem],
+    others: &'a [AttentionItem],
+) -> impl Iterator<Item = &'a AttentionItem> {
+    items
+        .iter()
+        .filter(|item| others.iter().any(|other| other.id == item.id))
 }
 
 /// 直近に閉じた似た問いへの、利用者の答え1つ。
@@ -354,7 +367,7 @@ mod tests {
         // 答えたあとに d が来て、b はほかで閉じた。押し直しても、送り先は増えない。
         f.show(&a, plan(&["c", "d"]));
         f.answer(&a, true, true);
-        assert_eq!(f.going(&a), Some(1));
+        assert_eq!(f.going(&a, &plan(&["c", "d"]).targets), Some(1));
         assert_eq!(sent(&mut f, &a), ["c"]);
         assert!(!f.is_on(&a) && sent(&mut f, &a).is_empty());
     }
@@ -372,7 +385,7 @@ mod tests {
         // 答えて画面を移り、切り替えの見えない所で取り消して、答え直した。
         f.switch_on(&a, plan(&["b"]));
         f.answer(&a, true, false);
-        f.undo(&a, false);
+        f.stop(&a, false);
         assert!(!f.is_on(&a));
         f.answer(&a, false, false);
         assert!(sent(&mut f, &a).is_empty());
@@ -390,7 +403,6 @@ mod tests {
         // 切のまま答え、届く前に入れた。
         f.show(&a, plan(&[]));
         f.answer(&a, true, false);
-        assert_eq!(f.going(&a), None);
         f.switch_on(&a, plan(&["b"]));
         assert_eq!(sent(&mut f, &a), ["b"]);
         // 入れて答え、届く前に切った。
@@ -398,11 +410,44 @@ mod tests {
         f.answer(&a, true, false);
         f.show(&a, plan(&[]));
         assert!(sent(&mut f, &a).is_empty());
-        // 入れて答え、画面を離れた。
+        // 入れて答え、画面を離れて戻った。
         f.switch_on(&a, plan(&["b"]));
         f.answer(&a, true, false);
         f.put_away(&a);
+        assert!(f.is_on(&a));
+        f.show(&a, plan(&["b"]));
         assert_eq!(sent(&mut f, &a), ["b"]);
+    }
+
+    #[test]
+    fn a_failed_answer_starts_over() {
+        let a = AttentionId("a".to_owned());
+        let mut f = Forwards::default();
+        // 切のまま答えて送れず、そのあとで入れて画面を離れ、見えない所で送り直した。
+        f.answer(&a, true, false);
+        f.stop(&a, true);
+        f.switch_on(&a, plan(&["b"]));
+        f.put_away(&a);
+        f.answer(&a, false, false);
+        assert!(sent(&mut f, &a).is_empty());
+        // 入れて答えて送れず、同じ画面で送り直した。
+        f.switch_on(&a, plan(&["b"]));
+        f.answer(&a, true, false);
+        f.stop(&a, true);
+        f.answer(&a, true, false);
+        assert_eq!(sent(&mut f, &a), ["b"]);
+    }
+
+    #[test]
+    fn targets_are_sent_as_they_are_now() {
+        let a = AttentionId("a".to_owned());
+        let mut f = Forwards::default();
+        f.switch_on(&a, plan(&["b"]));
+        f.answer(&a, true, false);
+        let mut now = plan(&["b"]);
+        now.targets[0].options = vec!["いいえ".to_owned(), "はい".to_owned()];
+        f.show(&a, now.clone());
+        assert_eq!(f.take(&a).map(|plan| plan.targets), Some(now.targets));
     }
 
     #[test]

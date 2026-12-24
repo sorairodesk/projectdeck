@@ -296,7 +296,7 @@ pub(crate) fn hold_choice(id: AttentionId, index: u32, label: String, ask: Strin
 pub(crate) fn undo_choice(id: &AttentionId) -> bool {
     let undone = holds().try_update(|h| h.undo(id)).unwrap_or(false);
     if undone {
-        super::attention::answer_undone(id);
+        super::attention::answer_stopped(id);
     }
     undone
 }
@@ -371,6 +371,10 @@ async fn send(id: AttentionId, now: bool) -> Option<Outcome> {
         receipt_for(item);
     }
     let outcome = Outcome::of(&result);
+    // つながるのを待って送り直すものは、答えたときのままにする。
+    if result.is_err() && outcome != Outcome::Offline {
+        super::attention::answer_stopped(&id);
+    }
     let open = open_ids();
     holds.update(|h| {
         h.finish(&id, outcome.clone());
@@ -542,7 +546,11 @@ impl Sending {
         explained::clear_error(&id);
         spawn_local(async move {
             // 送っている間に画面から消えることがある（出来事が先に届いた場合）。
-            match client::answer_attention(&id, &request).await {
+            let result = client::answer_attention(&id, &request).await;
+            if result.is_err() {
+                super::attention::answer_stopped(&id);
+            }
+            match result {
                 Ok(item) => {
                     // 文章・取り下げで答えたら、送れなかった1タップの答えは使われていないので忘れる。
                     holds().maybe_update(|h| h.forget(&id));
@@ -1267,7 +1275,10 @@ fn one_tap_choices(
                 <button
                     type="button"
                     class="notice-action"
-                    on:click=click_fn(move |_| send_held(id.get_value(), true))
+                    on:click=click_fn(move |_| {
+                        super::attention::answer_started(&id.get_value(), false);
+                        send_held(id.get_value(), true);
+                    })
                 >
                     "もう一度送る"
                 </button>

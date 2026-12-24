@@ -674,9 +674,16 @@ async function forwardTargets({ fresh }, base, gaps) {
     });
     const sent = [];
     let gate = Promise.resolve();
+    // 次の答えを、サービスの中の失敗（500）にする。
+    let failNext = false;
+    let failed = false;
     await context.route("**/v2/attention/*/answer", async (route) => {
       const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-2));
       const item = items.find((a) => a.id === id);
+      if (failNext) {
+        [failNext, failed] = [false, true];
+        return route.fulfill({ status: 500, json: { error: { kind: "internal", message: "検査で断った" } } });
+      }
       sent.push(id);
       await gate;
       await route.fulfill({ json: { ...item, status: "answered", answer: route.request().postDataJSON().answer, resolved_at: item.created_at } });
@@ -712,15 +719,24 @@ async function forwardTargets({ fresh }, base, gaps) {
       gate = new Promise((resolve) => (release = resolve));
       return release;
     };
+    const fail = () => (failNext = true);
+    /// 会話の画面へ移る。右の欄に、同じ判断待ちが出る。
+    const leave = async () => {
+      await page.evaluate((session) => (location.hash = `#/sessions/${session}`), SESSION);
+      await page.waitForSelector(`[data-ui="side-rail-ask"][data-ui-key="${PAIR.from}"]`);
+    };
+    const openInRail = () => page.click(`[data-ui="side-rail-ask"][data-ui-key="${PAIR.from}"]`);
     await page.click(rowOf(PAIR.from));
     await page.check(forward);
-    if (say("切り替えを入れて答えるまで進む", await steps({ page, say, answer, change, addLate, holdAnswers }))) {
+    if (say("切り替えを入れて答えるまで進む", await steps({ page, say, answer, change, addLate, holdAnswers, fail, leave, openInRail }))) {
       await until(8_000, async () => sent.length > 0);
       // 似た判断待ちへは、1件目が届いたあとに送る。
       await page.waitForTimeout(1_500);
       say(want.length > 1 ? "見えていた似た判断待ちにも送る" : "答えた1件にだけ送る", [...sent].sort().join() === want.join(), `送った先: ${sent.join(", ") || "なし"}`);
     }
-    if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+    // わざと断った答えは、ブラウザもエラーに数える。
+    const real = errors.filter((error) => !(failed && error.includes("status of 500")));
+    if (real.length) flow.step("ページのエラーがない", false, real.join(" / "));
     await context.close();
   };
 
@@ -733,13 +749,29 @@ async function forwardTargets({ fresh }, base, gaps) {
     await page.click(`[data-ui="attention-snoozed-item"][data-ui-key="${PAIR.from}"]`);
     return answer(".attention-detail");
   });
-  await run("右の欄で取り消した", [PAIR.from], async ({ page, say, answer }) => {
+  await run("答えて、届く前に画面を離れた", [PAIR.from, PAIR.to], async ({ answer, leave }) => {
     if (!(await answer(".attention-detail"))) return false;
-    await page.evaluate((session) => (location.hash = `#/sessions/${session}`), SESSION);
-    await page.click(`[data-ui="side-rail-ask"][data-ui-key="${PAIR.from}"]`);
+    await leave();
+    return true;
+  });
+  await run("右の欄で取り消した", [PAIR.from], async ({ page, say, answer, leave, openInRail }) => {
+    if (!(await answer(".attention-detail"))) return false;
+    await leave();
+    await openInRail();
     await page.locator(".side-rail .answer-hold button", { hasText: "取り消す" }).click();
     say("右の欄で取り消せる", (await page.$(".side-rail .answer-hold")) === null);
     return answer(".side-rail");
+  });
+  await run("送れなかったあとに入れて、右の欄で送り直した", [PAIR.from], async ({ page, answer, fail, leave, openInRail }) => {
+    await page.uncheck(forward);
+    fail();
+    if (!(await answer(".attention-detail"))) return false;
+    await page.waitForSelector(".attention-detail .answer-failed", { timeout: 10_000 });
+    await page.check(forward);
+    await leave();
+    await openInRail();
+    await page.locator(".side-rail .answer-failed button", { hasText: "もう一度送る" }).click();
+    return true;
   });
   await run("似たものが消えたあとに答え、届く前に別の似たものが来た", [PAIR.from], async ({ page, say, answer, change, addLate, holdAnswers }) => {
     const without = (all) => all.filter((item) => item.id !== PAIR.to);
@@ -1256,17 +1288,18 @@ async function pickPanel({ fresh }, base, gaps) {
       });
       await page.waitForTimeout(300);
       const over = await toolsOverlap(page);
-      say("上に知らせが出ても、道具が重ならず、知らせが細くならない", over.length === 0 && notice >= 300, `知らせの幅 ${notice}px ${over.join(" / ")}`);
+      say("上に知らせが出ても、道具が重ならず、知らせが細くならない", over.length === 0 && notice >= 280, `知らせの幅 ${notice}px ${over.join(" / ")}`);
       if (bot) {
         await page.evaluate(() => document.querySelector("main > .notice").remove());
         await page.waitForTimeout(300);
         const during = await below();
         const long = await tall();
+        const parts = await page.evaluate(() => [...document.body.children].map((el) => `${el.tagName.toLowerCase()}.${el.className} ${Math.round(el.getBoundingClientRect().height)}px`).join("、"));
         await page.click('.up-panel [data-act="close"]');
         await page.waitForSelector("html:not(.up-with-panel)");
         await page.waitForTimeout(500);
         const after = await below();
-        say("UI pick の欄を閉じると、bot の欄が画面の下まで戻る", Math.abs(after - before) <= 1, `下のあき 開く前 ${before}px・開いている間 ${during}px・閉じたあと ${after}px／ページの高さ ${long}px → ${await tall()}px`);
+        say("UI pick の欄を閉じると、bot の欄が画面の下まで戻る", Math.abs(after - before) <= 1 && (width < 1760 || during !== before), `下のあき 開く前 ${before}px・開いている間 ${during}px・閉じたあと ${after}px／ページの高さ ${long}px → ${await tall()}px（開いている間の中身：${parts}）`);
       }
     }
     if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));

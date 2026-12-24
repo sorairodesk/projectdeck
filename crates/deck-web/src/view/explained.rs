@@ -187,6 +187,9 @@ fn ExplainedAnswer(
             let failed = |message: String| {
                 drafts().maybe_update(|d| d.fail(&id, message));
             };
+            if result.is_err() {
+                super::attention::answer_stopped(&id);
+            }
             match result {
                 Ok(item) => {
                     done.try_set(true);

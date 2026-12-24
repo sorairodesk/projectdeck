@@ -58,7 +58,7 @@ const MAX_CONTEXT_MEDIA: usize = 4;
 
 pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
 pub(super) use feedback::MaterialMarkButton;
-pub(super) use forward::{answer_started, answer_undone, answered};
+pub(super) use forward::{answer_started, answer_stopped, answered};
 pub(super) use keys::{Keys, Move, focus_row, has_draft, press};
 
 /// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
@@ -922,13 +922,11 @@ fn MergeNote(
             forward::with(|f| f.show(&id, shown));
         });
     }
-    // 画面を離れたら、答えていなければ切り替えを忘れる。取り消せる間は、戻ってきたときのために残す。
+    // 画面を離れたら、答えていなければ切り替えを忘れる。
     {
         let id = id.clone();
         on_cleanup(move || {
-            if !crate::view::answer::is_pending(&id) {
-                forward::with(|f| f.put_away(&id));
-            }
+            forward::with(|f| f.put_away(&id));
         });
     }
     let id = StoredValue::new(id);
@@ -947,16 +945,19 @@ fn MergeNote(
             "似た判断待ちがほかに {} 件あります（{group_reason}）。同じ答えでよいか、合わせて見てください。",
             others.len(),
         );
-        let toggle = (!can.is_empty()).then(|| {
-            let count = can.len();
+        let plan = plan.clone();
+        let toggle = (!can.is_empty()).then(move || {
             // 答えたあとに似たものが来ても、送るのは答えたときの分だけ。
             let label = move || {
-                let going = (on.get() && id.with_value(crate::view::answer::is_pending))
-                    .then(|| id.with_value(|id| forward::with(|f| f.going(id))))
-                    .flatten();
-                format!("似た {} 件にも同じ答えを送る", going.unwrap_or(count))
+                let going = id.with_value(|id| {
+                    // 押した・取り消したときに数え直す。
+                    crate::view::answer::is_pending(id);
+                    on.get()
+                        .then(|| forward::with(|f| f.going(id, &can)))
+                        .flatten()
+                });
+                format!("似た {} 件にも同じ答えを送る", going.unwrap_or(can.len()))
             };
-            let plan = plan.clone();
             view! {
                 <label class="merge-forward" data-ui="merge-forward" data-ui-key=id.with_value(|id| id.0.clone())>
                     <input

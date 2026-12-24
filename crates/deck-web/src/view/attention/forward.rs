@@ -49,8 +49,8 @@ pub(super) fn with<R>(f: impl FnOnce(&mut Forwards) -> R) -> R {
     FORWARDS.with(|forwards| f(&mut forwards.borrow_mut()))
 }
 
-/// `id` の切り替えが、いま画面に出ているか。
-fn seen(id: &AttentionId) -> bool {
+/// `id` の切り替えが、いまの画面にあるか。
+fn placed(id: &AttentionId) -> bool {
     document()
         .query_selector(SWITCH)
         .ok()
@@ -60,17 +60,18 @@ fn seen(id: &AttentionId) -> bool {
         == Some(&id.0)
 }
 
-/// `id` に答え始めた。どの道の答えも、送る前にここを通る。`again` は、送るのを待っている間の押し直し。
-/// 届かなかった答えの送り直しは通らず、答えたときの送り先を引き継ぐ。
+/// `id` に答え始めた。どの道の答えも、送れなかった答えの送り直しも、送る前にここを通る。`again` は、送るのを
+/// 待っている間の押し直し。つながるのを待って自動で送り直すものは通らず、答えたときの送り先のままにする。
 pub(crate) fn answer_started(id: &AttentionId, again: bool) {
-    let seen = seen(id);
+    // 手前に開いた枠（コマンドパレットなど）の後ろの切り替えは、見えない。
+    let seen = placed(id) && !super::keys::dialog_is_open();
     with(|f| f.answer(id, seen, again));
 }
 
-/// 持っていた `id` の答えを取り消した。
-pub(crate) fn answer_undone(id: &AttentionId) {
-    let seen = seen(id);
-    with(|f| f.undo(id, seen));
+/// 持っていた `id` の答えを取り消したか、送れなかった。
+pub(crate) fn answer_stopped(id: &AttentionId) {
+    let placed = placed(id);
+    with(|f| f.stop(id, placed));
 }
 
 /// 判断待ちに答えが届いた（サービスが返した閉じた判断待ち）。切り替えを入れていれば、組のほかへも送る。

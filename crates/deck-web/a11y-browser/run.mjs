@@ -49,7 +49,7 @@ const ROUTES = [
 
 // 看板・bot の欄・判断待ちの3つが並んでいること（#1018）。どれも見えている間だけ当てはまる。
 const THREE_PANES = [
-  '.works-split.three-panes .works-center [data-ui="work-card"]',
+  '.works-split.three-panes .works-center [data-ui="works-head"]',
   '.works-split.three-panes [data-ui="bot-pane"]',
   '.works-split.three-panes [data-ui="asks-pane"] .rail-section',
 ];
@@ -62,7 +62,7 @@ const VIEWS = [
   // 高いコントラスト（#265）。色の差の約束はダークより強いので、広い画面で1通り見る
   { name: "desktop-contrast", viewport: { width: 1280, height: 900 }, theme: "contrast" },
   // 看板・bot の欄・判断待ちを横に並べる広い画面（#384）。並ぶのは看板だけなので、ほかの画面は見ない
-  { name: "wide-dark", viewport: { width: 1760, height: 1000 }, theme: "dark", routes: [{ route: "#/projects/shop", ready: THREE_PANES }] },
+  { name: "wide-dark", viewport: { width: 1760, height: 1000 }, theme: "dark", routes: [{ route: "#/projects/sample", ready: THREE_PANES }] },
 ];
 
 const TYPES = {
