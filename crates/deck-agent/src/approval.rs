@@ -160,8 +160,10 @@ pub enum CancelUnrepresentable {
 #[derive(Debug)]
 pub enum ApprovalAnswerPlan {
     /// 元 ID への返信1件。`target` は承認の束縛が指す元の世代・ターン（送信後に今のターンから取り直さない）。
+    /// `frame` は、[`crate::ExecutorSession::begin_send`] が許したときだけ書く。`output` の行とは別に扱う。
     Reply {
         output: crate::SessionOutput,
+        frame: String,
         target: RecoveryTarget,
     },
     /// 取消・拒否のどちらも表せない。承認 `replies` は空。中断の発行はランタイムのみ。
@@ -276,9 +278,10 @@ pub enum DeclineUnrepresentable {
 /// `ExecutorSession::expire_approval` の成功値。
 #[derive(Debug)]
 pub enum ExpiryPlan {
-    /// 元 ID への拒否1件。`target` は承認の束縛が指す元の世代・ターン。
+    /// 元 ID への拒否1件。`target` は承認の束縛が指す元の世代・ターン。`frame` は [`ApprovalAnswerPlan::Reply`] と同じ。
     Decline {
         output: crate::SessionOutput,
+        frame: String,
         target: RecoveryTarget,
     },
     /// 拒否を表せない。`replies` は空。
@@ -465,10 +468,6 @@ impl ApprovalBindings {
             .get(request_id)
             .map(|b| b.fingerprint.clone())
             .or_else(|| self.consumed.get(request_id).map(|s| s.fingerprint.clone()))
-    }
-
-    pub fn is_consumed(&self, request_id: &str) -> bool {
-        self.consumed.contains_key(request_id)
     }
 
     pub fn pending_len(&self) -> usize {

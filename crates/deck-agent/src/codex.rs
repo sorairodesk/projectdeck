@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 use crate::approval::{Admit, ApprovalBindings, ApprovalMethod, PendingBinding, Reopen, RpcId};
 use crate::{
     AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice,
-    ApprovalExpiry, ApprovalPolicy, CancelUnrepresentable, DeclineUnrepresentable, Executor,
-    ExecutorRoute, ExecutorSession, ExpireApprovalErrorKind, ExpiryPlan, ImageInput,
+    ApprovalExpiry, ApprovalPolicy, BeginSend, CancelUnrepresentable, DeclineUnrepresentable,
+    Executor, ExecutorRoute, ExecutorSession, ExpireApprovalErrorKind, ExpiryPlan, ImageInput,
     LaunchGeneration, LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec,
     PermissionDecision, PreparedLaunch, ProviderTurnId, Readiness, ReadinessStage, RecoveryTarget,
     ResumeBinding, SandboxMode, SessionOutput, StartFrom, Supervision,
@@ -504,8 +504,8 @@ struct CodexSession {
     turn_items: HashSet<String>,
     /// 回収で中断を送った元ターン。終了を確認するまで、新規入力もキュー済みターンも起動しない。
     recovering: Option<RecoveryTarget>,
-    /// 許可の範囲内として消費した要求と、その消費時の束縛（writer 直前の範囲検査に使う）。
-    scope_ok: HashMap<String, ScopeStamp>,
+    /// 組み立てた承認の返信の送信券。無ければ、出してはいけない（失効したか、許可の範囲外）。
+    tickets: HashMap<String, Ticket>,
     /// fileChange の item ごとの差分の版（内容が変わるたびに増える。未登録は 0 = 未反映）。
     patch_versions: HashMap<String, u64>,
     next_deck_request: u64,
@@ -593,7 +593,7 @@ impl CodexSession {
             completed_turns: Vec::new(),
             turn_items: HashSet::new(),
             recovering: None,
-            scope_ok: HashMap::new(),
+            tickets: HashMap::new(),
             patch_versions: HashMap::new(),
             next_deck_request: 0,
             next_seq: spec.first_seq,
@@ -1054,6 +1054,7 @@ impl CodexSession {
         self.turn_items.clear();
         // 今のターンの保留中の承認は、終わったターンのものなので失効させる。
         self.fail_pending(now, out);
+        self.forget_requests();
         out.events.push(finished(
             &self.session.id,
             self.deck_turn.take(),
@@ -1088,10 +1089,67 @@ impl CodexSession {
             self.dismiss_card(&request_id, now, out);
             self.settle_state();
             self.refresh(now, out);
-        } else {
-            // 答えを組み立てたあと。まだ書いていない許可は出さない。もう書いた返信には何もしない。
-            self.scope_ok.remove(&request_id);
+            return;
         }
+        // 答えを組み立てたあと。まだ書いていない許可は出さない。もう書いた返信には何もしない。
+        match self.tickets.get_mut(&request_id) {
+            Some(ticket) if ticket.state == TicketState::Armed && ticket.allow.is_some() => {
+                self.tickets.remove(&request_id);
+                self.rpc_to_deck.remove(&rpc);
+            }
+            // 返信がまだこの ID を使う。書き終えたら忘れる。
+            Some(ticket) if ticket.state != TicketState::Done => ticket.closed = true,
+            _ => {
+                self.rpc_to_deck.remove(&rpc);
+            }
+        }
+    }
+
+    /// 終わったターンの要求を忘れる。同じ ID が後のターンで使われたら、新しいカードを出す（出さないと、待ったまま
+    /// 止まる）。まだ書いていない返信の ID だけは、書き終えるか失効するまで残す。
+    fn forget_requests(&mut self) {
+        self.tickets
+            .retain(|_, ticket| ticket.state != TicketState::Done);
+        let tickets = &mut self.tickets;
+        self.rpc_to_deck
+            .retain(|_, request_id| match tickets.get_mut(request_id) {
+                Some(ticket) => {
+                    ticket.closed = true;
+                    true
+                }
+                None => false,
+            });
+    }
+
+    /// 組み立てた返信を1回だけ書けるようにする。
+    fn arm(&mut self, request_id: &str, allow: Option<ScopeStamp>, rpc: &RpcId) {
+        let ticket = Ticket {
+            allow,
+            rpc: rpc.clone(),
+            state: TicketState::Armed,
+            closed: false,
+        };
+        self.tickets.insert(request_id.to_string(), ticket);
+    }
+
+    /// 送信券を捨てる。提供元で片づいた要求なら、その ID も忘れる。
+    fn drop_ticket(&mut self, request_id: &str) {
+        if let Some(ticket) = self.tickets.remove(request_id)
+            && ticket.closed
+        {
+            self.rpc_to_deck.remove(&ticket.rpc);
+        }
+    }
+
+    /// 許可を消費したときの束縛（世代・thread・turn・item・差分版）が、今も同じか。
+    fn still_in_scope(&self, stamp: &ScopeStamp) -> bool {
+        stamp.generation == self.bindings.generation()
+            && stamp.thread == self.thread_id
+            && stamp.turn.is_some()
+            && stamp.turn == self.current_turn
+            && stamp.item.as_ref().is_none_or(|(item, version)| {
+                self.patch_versions.get(item).copied() == Some(*version)
+            })
     }
 
     /// カードを「答えずに閉じた」にする。
@@ -1321,19 +1379,29 @@ impl CodexSession {
         self.file_items.insert(item.to_string(), parsed);
         if changed {
             *self.patch_versions.entry(item.to_string()).or_insert(0) += 1;
-            // 許可を消費済みで、まだ書き終わっていない（または書いた）旧版の承認：許可の束縛を失効させる。
-            // writer 直前の検査は同じセッションの排他の中で行うので、失効後の返信は書かれない。すでに書いた
-            // 返信は取り戻せないので、今のターンを止めて、更新後の差分が許可なしに進まないようにする。
-            let stale: Vec<String> = self
-                .scope_ok
+            // 旧版の許可。まだ書いていなければ失効させる（回収は、答えた側が「書かなかった」を受け取って行う）。
+            // もう書き始めたものは取り戻せないので、今のターンを止めて、更新後の差分が許可なしに進まないようにする。
+            let stale: Vec<(String, TicketState)> = self
+                .tickets
                 .iter()
-                .filter(|(_, stamp)| stamp.item.as_ref().is_some_and(|(i, _)| i == item))
-                .map(|(id, _)| id.clone())
+                .filter(|(_, ticket)| {
+                    let item_of = |stamp: &ScopeStamp| stamp.item.clone().map(|(item, _)| item);
+                    ticket.allow.as_ref().and_then(item_of).as_deref() == Some(item)
+                })
+                .map(|(id, ticket)| (id.clone(), ticket.state))
                 .collect();
-            if !stale.is_empty() {
-                for id in stale {
-                    self.scope_ok.remove(&id);
+            let written = stale.iter().any(|(_, state)| *state != TicketState::Armed);
+            for (id, state) in stale {
+                if state == TicketState::Sending {
+                    // 書き終えるまで券は要る。更新のたびに中断を出さないよう、許可であることだけ忘れる。
+                    if let Some(ticket) = self.tickets.get_mut(&id) {
+                        ticket.allow = None;
+                    }
+                } else {
+                    self.drop_ticket(&id);
                 }
+            }
+            if written {
                 self.push_turn_interrupt(out);
             }
         }
@@ -1518,6 +1586,26 @@ struct ScopeStamp {
     turn: Option<ProviderTurnId>,
     /// パッチ承認だけ：(item ID, 承認時の差分の版)。
     item: Option<(String, u64)>,
+}
+
+/// 承認の返信1件の送信券（#90 設計 v2.9l 2.3）。失効は、券を捨てることで表す。
+#[derive(Debug)]
+struct Ticket {
+    /// 許可なら、消費した時点の束縛。拒否は `None`（いつ書いても、許可より広いことは起きない）。
+    allow: Option<ScopeStamp>,
+    rpc: RpcId,
+    state: TicketState,
+    /// 提供元ではもう片づいた。返信を書き終えるか失効したら、`rpc` を忘れてよい。
+    closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketState {
+    /// まだ書いていない。ここからだけ失効できる。
+    Armed,
+    /// 書き始めた。もう取り戻せない。
+    Sending,
+    Done,
 }
 
 /// パッチ承認の変更1件。`digest` は元の変更（元・移動先・種別・diff を含む JSON 全体）の指紋。
@@ -1856,24 +1944,24 @@ impl ExecutorSession for CodexSession {
             .bindings
             .consume(&answer.request_id)
             .ok_or(ApprovalAnswerSessionError::RpcBindingMissing)?;
-        if consumed.allow_in_scope && answer.choice == ApprovalChoice::AllowOnce {
-            let item = consumed.reopen.as_ref().map(|reopen| {
+        let allow = (answer.choice == ApprovalChoice::AllowOnce).then(|| ScopeStamp {
+            generation: self.bindings.generation(),
+            thread: self.thread_id.clone(),
+            turn: consumed.turn.clone(),
+            item: consumed.reopen.as_ref().map(|reopen| {
                 let version = self.patch_versions.get(&reopen.item_id).copied();
                 (reopen.item_id.clone(), version.unwrap_or(0))
-            });
-            // 未反映の差分（版 0）の許可は出さない：消費はしたので、束縛なしの扱い（開始不可）にする。
-            let unreflected = item.as_ref().is_some_and(|(_, version)| *version == 0);
-            if !unreflected {
-                self.scope_ok.insert(
-                    answer.request_id.clone(),
-                    ScopeStamp {
-                        generation: self.bindings.generation(),
-                        thread: self.thread_id.clone(),
-                        turn: consumed.turn.clone(),
-                        item,
-                    },
-                );
-            }
+            }),
+        });
+        // 未反映の差分（版 0）の許可は出さない：消費はしたので、券なしの扱い（送信不可）にする。
+        let unreflected = allow.as_ref().is_some_and(|stamp| {
+            stamp
+                .item
+                .as_ref()
+                .is_some_and(|(_, version)| *version == 0)
+        });
+        if !matches!(reply, Reply::Unrepresentable) && !unreflected {
+            self.arm(&answer.request_id, allow, &consumed.rpc_id);
         }
         let human = match answer.choice {
             ApprovalChoice::AllowOnce => AttentionAnswer::Allow(deck_api::AllowAnswer {
@@ -1889,9 +1977,13 @@ impl ExecutorSession for CodexSession {
         self.resolved_event(&answer.request_id, Some(human), None, now, &mut output);
         match reply {
             Reply::Decision(decision) => {
-                output.replies.push(rpc_reply(&consumed.rpc_id, decision));
+                let frame = rpc_reply(&consumed.rpc_id, decision);
                 let target = self.target(consumed.turn);
-                Ok(ApprovalAnswerPlan::Reply { output, target })
+                Ok(ApprovalAnswerPlan::Reply {
+                    output,
+                    frame,
+                    target,
+                })
             }
             Reply::Unrepresentable => Ok(ApprovalAnswerPlan::Interrupt {
                 output,
@@ -1935,9 +2027,14 @@ impl ExecutorSession for CodexSession {
             &mut output,
         );
         if binding.decline_representable {
-            output.replies.push(rpc_reply(&consumed.rpc_id, "decline"));
+            self.arm(&expiry.request_id, None, &consumed.rpc_id);
+            let frame = rpc_reply(&consumed.rpc_id, "decline");
             let target = self.target(consumed.turn);
-            Ok(ExpiryPlan::Decline { output, target })
+            Ok(ExpiryPlan::Decline {
+                output,
+                frame,
+                target,
+            })
         } else {
             Ok(ExpiryPlan::Interrupt {
                 output,
@@ -1963,24 +2060,60 @@ impl ExecutorSession for CodexSession {
         output
     }
 
-    fn writer_scope_ok(&self, request_id: &str, allow: bool) -> bool {
-        // 消費済みの印があり、許可を出すなら範囲内として消費したものだけ。
-        let stamped = self.bindings.is_consumed(request_id);
-        if !allow {
-            return stamped;
+    fn begin_send(
+        &mut self,
+        request_id: &str,
+        deadline: Option<Timestamp>,
+        now: Timestamp,
+    ) -> BeginSend {
+        let armed = self
+            .tickets
+            .get(request_id)
+            .is_some_and(|ticket| ticket.state == TicketState::Armed);
+        if !armed {
+            return BeginSend::Revoked;
         }
-        // 許可は、消費時の束縛（世代・thread・turn・item・差分版）が今も同じ場合だけ。差分の更新通知は
-        // 同じセッションの排他の中で束縛を失効させるので、ここで食い違いを見つけられる。
-        stamped
-            && self.scope_ok.get(request_id).is_some_and(|stamp| {
-                stamp.generation == self.bindings.generation()
-                    && stamp.thread == self.thread_id
-                    && stamp.turn.is_some()
-                    && stamp.turn == self.current_turn
-                    && stamp.item.as_ref().is_none_or(|(item, version)| {
-                        self.patch_versions.get(item).copied() == Some(*version)
-                    })
-            })
+        // 契約に合わない行を読んだあとは、子を止めるまでの間も出さない。
+        let in_scope = !self.fatal
+            && self.tickets[request_id]
+                .allow
+                .as_ref()
+                .is_none_or(|stamp| self.still_in_scope(stamp));
+        let begin = if !in_scope {
+            BeginSend::Revoked
+        } else if deadline.is_some_and(|deadline| now >= deadline) {
+            BeginSend::Deadline
+        } else {
+            BeginSend::Go
+        };
+        match self.tickets.get_mut(request_id) {
+            Some(ticket) if begin == BeginSend::Go => ticket.state = TicketState::Sending,
+            _ => self.drop_ticket(request_id),
+        }
+        begin
+    }
+
+    fn finish_send(&mut self, request_id: &str) {
+        let Some(ticket) = self.tickets.get_mut(request_id) else {
+            return;
+        };
+        // 書いた許可は、差分が変わったときに今のターンを止めるため、そのターンの間だけ覚えておく。
+        let of_this_turn = |stamp: &ScopeStamp| stamp.turn == self.current_turn;
+        if ticket.allow.as_ref().is_some_and(of_this_turn) {
+            ticket.state = TicketState::Done;
+            if std::mem::take(&mut ticket.closed) {
+                self.rpc_to_deck.remove(&ticket.rpc);
+            }
+        } else {
+            self.drop_ticket(request_id);
+        }
+    }
+
+    fn revoke_send(&mut self, request_id: &str) {
+        let state = self.tickets.get(request_id).map(|ticket| ticket.state);
+        if state == Some(TicketState::Armed) {
+            self.drop_ticket(request_id);
+        }
     }
 
     fn recovery_target(&self) -> Option<RecoveryTarget> {
@@ -1997,10 +2130,6 @@ impl ExecutorSession for CodexSession {
 
     fn consumed_stamps(&self) -> usize {
         self.bindings.consumed_len()
-    }
-
-    fn revoke_scope(&mut self, request_id: &str) {
-        self.scope_ok.remove(request_id);
     }
 }
 
@@ -2066,6 +2195,56 @@ mod tests {
         }
         let mixed = parse_file_changes(Some(&json!([ok, { "diff": "-a" }])), cwd);
         assert!(!changes_in_scope(&mixed, true), "欠落した1件を飛ばさない");
+    }
+
+    /// 差分が変わったときの、旧版の許可。まだ書いていなければ失効だけ。もう書き始めたなら今のターンを止める（1回だけ）。
+    /// 差分の許可は今は出せないので、券を直接作る。
+    #[test]
+    fn a_changed_patch_revokes_an_unsent_allow_and_stops_the_turn_of_a_sent_one() {
+        for (state, stops) in [
+            (TicketState::Armed, 0),
+            (TicketState::Sending, 1),
+            (TicketState::Done, 1),
+        ] {
+            let mut session = CodexSession::new(
+                &LaunchSpec::work("/work"),
+                SessionId("s".into()),
+                HostId("h".into()),
+                0,
+                &CodexProfile::default(),
+                None,
+                CodexFaults::default(),
+            );
+            session.thread_id = Some("th".into());
+            session.begin_turn("tu");
+            let change = |diff: &str| json!([{ "path": "a", "kind": { "type": "update", "move_path": null }, "diff": diff }]);
+            let now = Timestamp::from_unix_secs(1).unwrap();
+            let mut out = SessionOutput::default();
+            session.update_file_item("i", Some(&change("-a")), now, &mut out);
+            let stamp = ScopeStamp {
+                generation: session.bindings.generation(),
+                thread: session.thread_id.clone(),
+                turn: session.current_turn.clone(),
+                item: Some(("i".into(), 1)),
+            };
+            session.arm("r", Some(stamp), &RpcId::Number(1));
+            if state != TicketState::Armed {
+                assert_eq!(session.begin_send("r", None, now), BeginSend::Go);
+            }
+            if state == TicketState::Done {
+                session.finish_send("r");
+            }
+            // 同じ内容の知らせでは、何も起きない。
+            session.update_file_item("i", Some(&change("-a")), now, &mut out);
+            assert!(out.replies.is_empty(), "{state:?}");
+            for diff in ["-b", "-c"] {
+                session.update_file_item("i", Some(&change(diff)), now, &mut out);
+            }
+            assert_eq!(out.replies.len(), stops, "{state:?}");
+            assert_eq!(session.begin_send("r", None, now), BeginSend::Revoked);
+            session.finish_send("r");
+            assert!(session.tickets.is_empty(), "{state:?}");
+        }
     }
 
     #[test]
