@@ -1373,10 +1373,17 @@ async fn a_leftover_background_task_does_not_block_continuations_forever() {
     h.advance(29 * 60);
     h.round();
     assert!(h.asked(&id).is_empty(), "まだ使っているかもしれない");
+    // bot の停止中は、止めても起こせないので止めない。
+    pause_bot(&h);
+    h.advance(10 * 60);
+    assert!(h.asked(&id).is_empty());
+    let closed = RuntimeCall::Close(server.clone());
+    assert!(!h.runtime.calls().contains(&closed));
+    resume_bot(&h);
     h.advance(60);
     h.round();
     assert_eq!(h.asked(&id).len(), 1);
-    assert!(h.runtime.calls().contains(&RuntimeCall::Close(server)));
+    assert!(h.runtime.calls().contains(&closed));
 }
 
 /// 裏のサブエージェントだけが動く会話（「作業中」に見える）は、続きを進める文でなく、失ったことの知らせを受ける。
@@ -1423,4 +1430,79 @@ async fn an_unreadable_entry_does_not_hide_the_others() {
     let h = house.open();
     h.round();
     assert_eq!(h.asked(&kept).len(), 1);
+}
+
+/// 知らせを添えた発言がプールの順番待ちに入ったら、ターンの ID がなくても、最初の返事で記録を外す。待っている間に
+/// 版を切り替えたら、保存先に移した発言が知らせを持つので、記録は外す。
+#[tokio::test]
+async fn a_noted_message_in_the_pool_keeps_one_note() {
+    for switched in [false, true] {
+        let house = House::new();
+        let h = house.open();
+        let id = h.working("w").await;
+        h.drain();
+        let stopped = PauseStop {
+            tools: vec!["Edit".into()],
+            ..stop(&id)
+        };
+        h.halt(stopped, &[]);
+        h.runtime.0.lock().unwrap().queued_sends = true;
+        h.service.stop_drain().unwrap();
+        let path = format!("/v2/sessions/{id}/messages");
+        let _: SendOutcome = read(h.post(&path, &say("再開して", "m")).await).await;
+        let text = h.sent_to(&id).remove(0);
+        assert!(text.starts_with("再開して") && text.contains("Edit 1件"));
+        if !switched {
+            h.reply(&id);
+            assert_eq!(house.record(), Value::Null);
+            continue;
+        }
+        h.runtime.0.lock().unwrap().fake.waiting = vec![WaitingMessages {
+            session: id.clone(),
+            messages: vec![(text.clone(), Vec::new())],
+        }];
+        h.see(&id, idle_with(&[]));
+        h.service.shutdown();
+        drop(h);
+        let h = house.open();
+        h.round();
+        h.round();
+        assert_eq!(h.sent_to(&id), [text]);
+    }
+}
+
+/// 起こした直後にプロセスが終わっても、1回で諦めずに頼み直す。
+#[tokio::test]
+async fn a_process_that_ends_before_the_send_is_tried_again() {
+    let h = harness();
+    let id = h.working("w").await;
+    h.drain();
+    h.halt(stop(&id), &[]);
+    h.runtime.0.lock().unwrap().fail_send = Some(AgentError::Exited { code: Some(1) });
+    h.put_off();
+    h.round();
+    assert_eq!(h.asked(&id).len(), 1);
+}
+
+/// 一時停止したあとに停止の強制の中断が届いた作業は、版を切り替えても起こさない。
+#[tokio::test]
+async fn a_pause_followed_by_a_forced_stop_is_not_continued() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.working("w").await;
+        h.drain();
+        h.halt(stop(&id), &[]);
+        let stopped = PauseView {
+            stopped_by_other: true,
+            ..idle_with(&[])
+        };
+        h.see(&id, stopped);
+        h.service.shutdown();
+        id
+    };
+    assert_eq!(house.record()["paused"], Value::Null);
+    let h = house.open();
+    h.round();
+    assert!(h.asked(&id).is_empty());
 }

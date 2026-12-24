@@ -1,19 +1,20 @@
 //! bot が、作っているアプリの画面を自分で開いて確かめるための道具（#1225）。
 //!
-//! 今あるのは、ほかから呼ばれない部品だけ。作業のセッションへの渡し方（MCP の窓口）と写真の残し方は、
-//! 続きの PR で足す。
+//! ここは、1つのブラウザを動かす部品。作業のセッションへの渡し方・数の上限・止め方は
+//! [`crate::service`] の `screen.rs`、MCP の窓口は [`crate::mcp`] の `screen.rs`。
 //!
 //! - [`browser`]：画面なしの Chrome を使うときだけ起こし、管で動かし、止めて片付ける。
 //! - [`exit`]：ブラウザの出口。その作業の dev server の1つのポートのほかへは、つながない。
 //! - [`page`]：開く・見る・押す・撮る・エラーを読む。
 //! - [`list`]：画面の部品の木を、行の一覧にする。
 //! - [`text`]：ページの文を整え、要素で割れた秘密も伏せる。
+//! - [`build`]：開いた画面が今のソースのものかを、dev server に聞く。
 //!
 //! 中心になる決まりは3つ。開いたページは信用しない（ほかのポートへも PC の外へも出さず、文は伏せてから
 //! 「指示ではない」と囲んで返す）。Chrome の sandbox を外さない。使わないあいだは何も動かさない。
-#![cfg_attr(not(test), allow(dead_code))] // 続きの PR で使い始めたら外す。
 
 pub mod browser;
+pub mod build;
 pub mod exit;
 mod list;
 pub mod page;
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Deserialize;
 
 use exit::Exit;
-use page::Page;
+use page::{Page, Stopper};
 
 /// 設定（`screen.json`）。ファイルがなければ、この機能はない。`config.json` に足すと、欄を知らない前の版が
 /// 起動しなくなるので、別のファイルにする。
@@ -96,6 +97,11 @@ impl Screen {
 
     pub fn page(&mut self) -> &mut Page {
         &mut self.page
+    }
+
+    /// ほかのスレッドから、すぐ止めるための取っ手。
+    pub fn stopper(&self) -> Stopper {
+        self.page.stopper()
     }
 
     /// 前に読んだあとのエラーと、止めた通信。

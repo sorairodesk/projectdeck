@@ -8,6 +8,7 @@
 //! - 使い捨てのフォルダ（0700）を `HOME` とプロフィールにし、終わったら消す。
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
@@ -454,19 +455,20 @@ fn new_dir(dirs: &Path) -> io::Result<PathBuf> {
 /// 番号が使い回されて別のプロセスがいるあいだは残り、そのプロセスが終わったあとの回に消える。
 pub fn remove_leftovers(dirs: &Path) {
     for entry in fs::read_dir(dirs).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let owner = name
-            .to_str()
-            .and_then(|name| name.split_once('-'))
-            .and_then(|(pid, _)| pid.parse::<u32>().ok());
-        if let Some(pid) = owner
-            && pid != std::process::id()
-            && is_gone(pid)
-        {
+        if owner_is_gone(&entry.file_name()) {
             remove_socket(&entry.path());
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// `<プロセスの番号>-…` という名前のものを作ったプロセスが、もういないか。
+pub fn owner_is_gone(name: &OsStr) -> bool {
+    let owner = name
+        .to_str()
+        .and_then(|name| name.split_once('-'))
+        .and_then(|(pid, _)| pid.parse::<u32>().ok());
+    owner.is_some_and(|pid| pid != std::process::id() && is_gone(pid))
 }
 
 fn is_gone(pid: u32) -> bool {

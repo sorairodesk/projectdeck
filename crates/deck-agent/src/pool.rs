@@ -27,9 +27,11 @@ use crate::input::WRITE_LIMIT;
 use crate::permit::AlwaysPermit;
 use crate::runtime::{new_uuid, now};
 use crate::{
-    AgentError, AgentRuntime, ClaudeCodeExecutor, Executor, ImageInput, LaunchSpec, PauseStop,
-    PauseView, PermissionDecision, Permit, StartFrom, StartPermit, StartedBy, StartedSession,
-    WaitingMessages,
+    AgentError, AgentRuntime, ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerErrorKind,
+    ApprovalAnswerOutcome, ApprovalExpiry, ApprovalExpiryOutcome, ClaudeCodeExecutor, Executor,
+    ExecutorRoute, ExpireApprovalError, ExpireApprovalErrorKind, ImageInput, LaunchGeneration,
+    LaunchSpec, PauseStop, PauseView, PermissionDecision, Permit, StartFrom, StartPermit,
+    StartedBy, StartedSession, WaitingMessages,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -319,7 +321,9 @@ impl<R: AgentRuntime> ProcessPool<R> {
         eprintln!(
             "deck-agent: 上限に届いて待っているものがあるので、裏の作業が残ったままの {id} を止める"
         );
-        self.stop(&id);
+        if !self.stop(&id) {
+            return false;
+        }
         self.announce(&id, SessionState::Interrupted);
         true
     }
@@ -364,16 +368,23 @@ impl<R: AgentRuntime> ProcessPool<R> {
         true
     }
 
-    /// プロセスだけを終わらせる。セッションの状態は、止める前のまま見せる。
-    fn stop(&mut self, id: &SessionId) {
+    /// プロセスだけを終わらせる。セッションの状態は、止める前のまま見せる。実行枠が空いたら `true`。
+    fn stop(&mut self, id: &SessionId) -> bool {
         let Some(tracked) = self.sessions.get_mut(id) else {
-            return;
+            return false;
         };
         tracked.slot = Slot::Stopped;
         let state = tracked.record.state;
-        // 失敗しても中の runtime はプロセスを手放すので、止めたものとして扱う。
+        // 失敗しても中の runtime はプロセスを手放すので、止めたものとして扱う。ただし子孫の停止を確認できない
+        // ときは別：実行枠を空けず（無操作の掃除の対象からも外す）、確認できるまで再利用しない。
         if let Err(error) = self.inner.close(id) {
             eprintln!("deck-agent: {id} を止められない: {error}");
+            if matches!(error, AgentError::DescendantsRunning)
+                && let Some(tracked) = self.sessions.get_mut(id)
+            {
+                tracked.slot = Slot::Running { busy: true };
+                return false;
+            }
         }
         for mut event in self.inner.drain_events() {
             if let DeckEvent::SessionUpdated(session) = &mut event
@@ -390,6 +401,33 @@ impl<R: AgentRuntime> ProcessPool<R> {
             }
             self.observe(event);
         }
+        true
+    }
+
+    /// 委譲の前に、保存済みの経路・実行枠・世代を確かめる。どれかが合わなければ委譲も回収もしない。
+    /// 経路の不一致は `wrong_route`、経路が一致しても実行枠・生きた委譲先がない、または世代が
+    /// 一致しなければ `stale_generation`（v2.9 §3.1）。
+    fn approval_gate(
+        &self,
+        route: ExecutorRoute,
+        session: &SessionId,
+        generation: LaunchGeneration,
+    ) -> Result<(), ApprovalAnswerErrorKind> {
+        let mine = match self.inner.executor_name() {
+            crate::CodexAppServerExecutor::NAME => ExecutorRoute::CodexAppServer,
+            _ => ExecutorRoute::ClaudeCode,
+        };
+        if route != mine {
+            return Err(ApprovalAnswerErrorKind::WrongRoute);
+        }
+        let running = matches!(
+            self.sessions.get(session).map(|t| &t.slot),
+            Some(Slot::Running { .. })
+        );
+        if !running || self.inner.generation(session) != Some(generation) {
+            return Err(ApprovalAnswerErrorKind::StaleGeneration);
+        }
+        Ok(())
     }
 
     fn stop_idle(&mut self) {
@@ -786,10 +824,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             matches!(tracked.slot, Slot::Running { busy: false })
                 && tracked.last_activity.secs_until(now) >= i64::from(min_idle_secs)
         }) && !self.inner.write_unknown(session);
-        if idle {
-            self.stop(session);
-        }
-        Ok(idle)
+        Ok(idle && self.stop(session))
     }
 
     fn set_start_permit(&mut self, permit: Arc<dyn StartPermit>) {
@@ -809,6 +844,48 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             tracked.last_activity = now;
         }
         Ok(())
+    }
+
+    fn answer_approval(
+        &mut self,
+        answer: ApprovalAnswer,
+    ) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
+        self.approval_gate(answer.route, &answer.session, answer.generation)
+            .map_err(ApprovalAnswerError::not_needed)?;
+        let session = answer.session.clone();
+        // 委譲後は、結果の型も意味も変えずに伝える。
+        let result = self.inner.answer_approval(answer);
+        if let Some(tracked) = self.sessions.get_mut(&session) {
+            tracked.last_activity = (self.clock)();
+        }
+        result
+    }
+
+    fn expire_approval(
+        &mut self,
+        expiry: ApprovalExpiry,
+    ) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
+        self.approval_gate(expiry.route, &expiry.session, expiry.generation)
+            .map_err(|kind| {
+                ExpireApprovalError::not_needed(match kind {
+                    ApprovalAnswerErrorKind::WrongRoute => ExpireApprovalErrorKind::WrongRoute,
+                    _ => ExpireApprovalErrorKind::StaleGeneration,
+                })
+            })?;
+        let session = expiry.session.clone();
+        let result = self.inner.expire_approval(expiry);
+        if let Some(tracked) = self.sessions.get_mut(&session) {
+            tracked.last_activity = (self.clock)();
+        }
+        result
+    }
+
+    fn generation(&self, session: &SessionId) -> Option<LaunchGeneration> {
+        self.inner.generation(session)
+    }
+
+    fn approval_fingerprint(&self, session: &SessionId, request_id: &str) -> Option<String> {
+        self.inner.approval_fingerprint(session, request_id)
     }
 
     /// 順番待ちでは、ためた発言を取り消す。止めたセッションには、止めるターンがない。
@@ -983,10 +1060,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         let stoppable = self.stoppable().any(|(id, tracked)| {
             id == session && tracked.idle_from().secs_until(now) >= PARK_GRACE_SECS
         });
-        if stoppable {
-            self.stop(session);
-        }
-        stoppable
+        stoppable && self.stop(session)
     }
 
     fn executor_name(&self) -> &'static str {
@@ -1014,6 +1088,9 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             .max_live_processes
             .is_some_and(|max| self.running() >= max as usize)
             && self.longest_idle().is_none()
+            // 止めても起こせない（#773）か、空いた枠を先に待つものが取るなら、止めない。
+            && !self.inner.is_fenced()
+            && self.next_runnable().is_none()
             && self.stop_oldest_leftover()
     }
 

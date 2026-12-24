@@ -26,11 +26,11 @@ use super::super::{Service, batch, lock};
 use super::{github_items, issue_of, pr_of};
 
 /// 節目を書くスレッドの題の頭（クラウドで動かさない Track）。
-const THREAD_PREFIX: &str = "作業の節目：";
+pub(in crate::service) const THREAD_PREFIX: &str = "作業の節目：";
 /// クラウドで動かす Track のスレッドの題の頭（`service/cloud.rs` と同じ）。
 const CLOUD_THREAD_PREFIX: &str = "クラウドの作業：";
 /// 節目の投稿の書き手。
-const AUTHOR: &str = "Deck";
+pub(in crate::service) const AUTHOR: &str = "Deck";
 
 /// 1つの節目。
 #[derive(Debug, Clone, PartialEq, Eq)]

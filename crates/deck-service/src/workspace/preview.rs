@@ -123,6 +123,8 @@ pub struct Status {
     /// dev server に渡したポート。
     pub port: u16,
     pub state: State,
+    /// 始めた時刻。
+    pub started: Instant,
     /// 出力を残しているファイル。
     #[cfg_attr(not(test), allow(dead_code))]
     pub log: PathBuf,
@@ -174,6 +176,7 @@ impl Preview {
         Status {
             port: self.port,
             state: self.state(),
+            started: self.started,
             log: self.log.clone(),
         }
     }
@@ -694,7 +697,7 @@ pub(crate) mod tests {
     }
 
     /// clone と、その worktree を1つ作り、帯を空いているポートにする。
-    fn worktree(dir: &Path) -> (PathBuf, u16) {
+    pub(crate) fn worktree(dir: &Path) -> (PathBuf, u16) {
         let repo = dir.join("repo");
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "--quiet", "-b", "develop"]);

@@ -184,7 +184,8 @@ fn nothing_is_left_behind() {
     let group = held.page().group();
     assert!(processes(group) > 1);
     drop(held);
-    assert_eq!(processes(group), 0);
+    // 親を失った子は、止めたあと少し遅れて消える。
+    assert!(wait_until(|| processes(group) == 0));
     assert_eq!(fs::read_dir(dirs.path()).unwrap().count(), 0);
 
     let mut deck = Command::new(std::env::current_exe().unwrap())
@@ -233,11 +234,12 @@ fn a_page_that_never_answers_is_stopped() {
     let began = Instant::now();
     let error = click(&mut screen, &list, "止まる").unwrap_err();
     assert!(error.contains("無限ループ"), "{error}");
+    assert!(error.contains("届いたかもしれない"), "{error}");
     assert!(began.elapsed() < Duration::from_secs(30));
     assert!(!screen.page().is_alive());
     assert!(screen.page().look(None).is_err());
     drop(screen);
-    assert_eq!(processes(group), 0);
+    assert!(wait_until(|| processes(group) == 0));
 
     // 大きすぎるページは読めないと返し、ブラウザは使い続けられる。
     let mut screen = self::screen(dirs.path(), port);
@@ -392,6 +394,8 @@ fn odd_pages_are_read_as_they_are() {
              <label>止めた種類 <select disabled><option>あ</option></select></label>\
              <label>音量 <input type=range min=0 max=9 value=4></label>\
              <label>切り替え <input type=checkbox style='opacity:0;width:0;height:0;margin:0' onchange=\"x.textContent = '切った'\"></label>\
+             <p><label><input type=checkbox aria-label=規約 style='opacity:0;width:0;height:0;margin:0' onchange=\"x.textContent = '同意した'\"><a href='#terms' style='display:inline-block;width:600px'>利用規約</a>.</label></p>\
+             <p><label style='display:inline-block'><input type=checkbox aria-label=隙間なし style='opacity:0;width:0;height:0;margin:0;position:absolute'><button onclick=\"x.textContent='消した'\">削除</button></label></p>\
              <iframe srcdoc=\"<body style='margin:0'><button style='display:block;height:30px' onclick=b.textContent='一を押した'>一</button><button style='display:block;height:30px' onclick=b.textContent='二を押した'>二</button><p id=b></p>\" style='padding:30px;transform:scale(.5)'></iframe>\
              <label>裏 <input oninput=\"document.title='裏'\"></label>\
              <label>裏の種類 <select onchange=\"document.title='裏'\"><option>a</option><option>b</option></select></label>\
@@ -430,8 +434,14 @@ fn odd_pages_are_read_as_they_are() {
     let at = number(&list, "\"止めた種類\"");
     let error = screen.page().act(&select(at, "あ")).unwrap_err();
     assert!(error.contains("disabled"), "{error}");
-    let toggled = click(&mut screen, &list, "checkbox").unwrap();
+    let toggled = click(&mut screen, &list, "\"切り替え\"").unwrap();
     assert!(toggled.contains("切った"), "{toggled}");
+    // <label> の中のリンクやボタンは押さない。
+    let agreed = click(&mut screen, &list, "\"規約\"").unwrap();
+    assert!(agreed.contains("同意した"), "{agreed}");
+    assert!(!agreed.contains("#terms"), "{agreed}");
+    let error = click(&mut screen, &list, "\"隙間なし\"").unwrap_err();
+    assert!(error.contains("押せる所がない"), "{error}");
     // 余白と縮尺の付いた枠の中でも、頼んだものを押す。
     let framed = click(&mut screen, &list, "\"二\"").unwrap();
     assert!(framed.contains("二を押した"), "{framed}");
@@ -452,6 +462,88 @@ fn odd_pages_are_read_as_they_are() {
     );
     let list = screen.page().look(None).unwrap();
     assert!(!list.contains("裏へ"), "{list}");
+}
+
+/// スマホの幅でも、隣のボタンやリンクへ寄らずに、頼んだものを押す。
+#[test]
+#[ignore = "Chrome が要る"]
+fn a_phone_presses_what_was_asked() {
+    let dirs = tempfile::tempdir().unwrap();
+    let port = app(&[(
+        "/",
+        "<p id=x></p>\
+         <p><label><input type=checkbox aria-label=同意 style='opacity:0;width:0;height:0;margin:0' onchange=\"x.textContent+='印'\"><button onclick=\"x.textContent+='消した'\">全部削除</button>.</label></p>\
+         <p><span role=button id=s>+</span><a href='#away'>となり</a></p>\
+         <script>document.addEventListener('click', (e) => { if (e.target.id === 's') x.textContent += '足した' })</script>",
+    )]);
+    let mut screen = screen(dirs.path(), port);
+    let list = screen.page().open("/", Width::Phone).unwrap();
+    let now = click(&mut screen, &list, "\"同意\"").unwrap();
+    assert!(now.contains("印") && !now.contains("消した"), "{now}");
+    let now = click(&mut screen, &list, "button \"+\"").unwrap();
+    assert!(now.contains("足した") && !now.contains("#away"), "{now}");
+}
+
+/// 横にはみ出したページのスマホの幅でも、頼んだ行を押す（見えている所が、窓の中でずれる）。
+#[test]
+#[ignore = "Chrome が要る"]
+fn a_wide_page_on_a_phone_presses_the_asked_row() {
+    let dirs = tempfile::tempdir().unwrap();
+    let port = app(&[(
+        "/",
+        "<meta name=viewport content='width=device-width, initial-scale=1'><p id=x></p>\
+         <div id=l style='width:420px'></div>\
+         <script>for (let i = 1; i <= 40; i++) l.innerHTML += `<p><button onclick=\"x.textContent='押した${i}番'\">編集${i}</button></p>`</script>",
+    )]);
+    let mut screen = screen(dirs.path(), port);
+    let list = screen.page().open("/", Width::Phone).unwrap();
+    for row in [3, 40, 21, 30, 9, 33, 1] {
+        click(&mut screen, &list, &format!("\"編集{row}\"")).unwrap();
+        let now = screen.page().look(None).unwrap();
+        assert!(now.contains(&format!("押した{row}番")), "{row}: {now}");
+    }
+}
+
+/// 押したあと・入れたあとに時間が切れたら、もう届いたかもしれないと言う。
+#[test]
+#[ignore = "Chrome が要る"]
+fn an_unfinished_act_may_have_been_done() {
+    let dirs = tempfile::tempdir().unwrap();
+    let port = app(&[(
+        "/",
+        "<script>const busy = () => { const until = Date.now() + 3000; while (Date.now() < until); }</script>\
+         <button onclick='setTimeout(busy, 0)'>あとで重い</button>\
+         <input type=date aria-label=日 onchange='busy()'>\
+         <input aria-label=文 oninput='busy()'>\
+         <select aria-label=種 onchange='busy()'><option>a</option><option>b</option></select>",
+    )]);
+    let mut screen = screen(dirs.path(), port);
+    let list = screen.page().open("/", Width::Pc).unwrap();
+    let at = |part: &str| number(&list, part);
+    for act in [
+        Act::Click {
+            at: at("\"あとで重い\""),
+        },
+        Act::Fill {
+            at: at("\"日\""),
+            text: "2027-01-02".into(),
+        },
+        Act::Fill {
+            at: at("\"文\""),
+            text: "あ".into(),
+        },
+        Act::Select {
+            at: at("\"種\""),
+            text: "b".into(),
+        },
+    ] {
+        screen
+            .page()
+            .finish_by(Instant::now() + Duration::from_millis(1500));
+        let error = screen.page().act(&act).unwrap_err();
+        assert!(error.contains("届いたかもしれない"), "{act:?}: {error}");
+        thread::sleep(Duration::from_secs(3));
+    }
 }
 
 /// 確かめ終わらなかったときの答えは、ずっとは覚えない。
@@ -664,7 +756,7 @@ fn a_form_can_be_operated() {
     let photo = screen.page().photo().unwrap();
     assert_eq!(image::load_from_memory(&photo.png).unwrap().width(), 1280);
 
-    // スマホの幅では、指で押す。
+    // スマホの幅。
     let list = screen.page().open("/form", Width::Phone).unwrap();
     assert!(
         click(&mut screen, &list, "\"たずねる\"")

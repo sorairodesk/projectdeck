@@ -11,6 +11,10 @@ on:
       - crates/deck-service/src/screen.rs
       - crates/deck-service/src/screen/**
       - crates/deck-service/src/redact.rs
+      - crates/deck-service/src/service/screen.rs
+      - crates/deck-service/src/service/screen/**
+      - crates/deck-service/src/service/preview.rs
+      - crates/deck-service/src/workspace/preview.rs
       - .github/workflows/screen.yml
 
 permissions:

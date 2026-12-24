@@ -479,6 +479,15 @@ impl FakePrReviewer {
         );
     }
 
+    /// `number` の PR を、理由 `reason` で通す。
+    pub fn pass_with(&self, number: u32, reason: &str) {
+        self.reject(number, reason);
+        self.state()
+            .verdicts
+            .entry(number)
+            .and_modify(|v| v.pass = true);
+    }
+
     /// `number` の PR を、当たった項目の名前 `kind` を付けて通さない。
     pub fn reject_as(&self, number: u32, kind: &str, reason: &str) {
         self.state().verdicts.insert(

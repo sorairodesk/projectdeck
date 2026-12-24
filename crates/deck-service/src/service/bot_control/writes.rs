@@ -6,14 +6,15 @@
 //!
 //! 台帳の行は「対象」で、送信1回が「試行」（[`Attempt`]）。結果の分からない試行が残る行は開いたままにし、
 //! 停止済みにしない。閉じるのは、これから反映されることがないと確かめたとき（終端）だけで、時間がたったこと、
-//! 望んだ状態を見たこと、PR が閉じたこと、送り直しが成功したことは終端の証拠にしない。
+//! 望んだ状態を見たこと、PR が閉じたこと、送り直しが成功したことは終端の証拠にしない。所有者は、今の状態を確かめて
+//! 閉じられる（[`super::close`]）。
 //!
 //! 所有者への説明に要ること：
 //!
 //! - 外す操作が遅れて届くと、利用者が付け直したラベルや自動マージが外れることがある。引き渡しの直前に送った
 //!   ものが、引き渡しのあとに届くこともある。利用者がもう1度付ければ戻る。
 //! - ラベルの付け外しには終端がない。1回でも時間切れになると、次の停止は停止済みにならず、停止を取り消した
-//!   あと、そのリポジトリへの bot の書き込みは止まったままになる。
+//!   あと、所有者が確かめて閉じるまで、そのリポジトリへの bot の書き込みは止まったままになる。
 //! - 結果の分からない自動マージの有効化は、あとから無効にしても遅れて届き得る。確実に止めるには、PR を Draft
 //!   に戻すか、必須のチェックで止める。
 
@@ -32,7 +33,7 @@ use super::issuance::{Verdict, ledger_item};
 use super::ledger::{
     AUTO_MERGE_OFF, AUTO_MERGE_ON, Attempt, AttemptState, HELD_LABEL_OFF, HELD_LABEL_ON,
     IDEA_COLUMN, ISSUE_COMMENT, ISSUE_LABEL, IssuanceKind, IssuanceRow, IssuanceState,
-    QUEUE_LABEL_OFF, UPDATE_BRANCH, fingerprint,
+    OWNER_CLOSED, QUEUE_LABEL_OFF, UPDATE_BRANCH, fingerprint,
 };
 use super::machine::{self, Audit, Ctx};
 use super::ops::{conflict, fenced, sha256_hex};
@@ -59,6 +60,10 @@ const CREATE_RETRY_MAX_SECS: i64 = 3600;
 pub(super) const SEARCH_MARGIN_SECS: i64 = 3600;
 /// 「Update branch」で GitHub が作るコミットのコミッター。
 const WEB_FLOW: &str = "web-flow";
+
+/// 終わったと確かめる方法のない書き込みの説明の終わり。
+const OWNER_CAN_CLOSE: &str = "所有者が今の状態を確かめて閉じる（resolve_handoff）か、停止を取り消す（取り消しても、\
+     閉じるまでは、このリポジトリへの bot の書き込みは止まったままになる）";
 
 /// `Running` のときだけ送る操作。
 #[derive(Debug, Clone, Copy)]
@@ -454,6 +459,7 @@ impl Service {
             marker: None,
             issue: None,
             end: None,
+            seen: None,
             created_at: now,
             updated_at: now,
         }
@@ -833,7 +839,7 @@ impl Service {
             None => {
                 let print = Self::bot_request_print(new.repo, new.request);
                 let digest = sha256_hex(&print);
-                let marker = format!("<!-- deck-issue-request:{} -->", &digest[..32]);
+                let marker = request_marker(&digest);
                 IssuanceRow {
                     kind: IssuanceKind::IssueCreate,
                     request: Some(new.request.to_string()),
@@ -918,16 +924,14 @@ impl Service {
         if operation == IDEA_COLUMN || operation.starts_with(ISSUE_LABEL) {
             return Verdict::Unresolved(format!(
                 "Issue #{number} の {operation}: 送った結果が分からない。あとから反映されることがないと\
-                 確かめる方法がない（停止は取り消しで抜ける。取り消したあと、このリポジトリへの bot の書き込みは\
-                 止まったままになる）"
+                 確かめる方法がない。{OWNER_CAN_CLOSE}"
             ));
         }
         let what = format!("PR #{number} の {operation}");
         if !matches!(operation, UPDATE_BRANCH | AUTO_MERGE_ON) {
             return Verdict::Unresolved(format!(
                 "{what}: 送った結果が分からない。ラベルの付け外しは merge や close のあとも効くので、\
-                 終わったと確かめる方法がない（停止は取り消しで抜ける。取り消したあと、このリポジトリへの \
-                 bot の書き込みは止まったままになる）"
+                 終わったと確かめる方法がない。{OWNER_CAN_CLOSE}"
             ));
         }
         let Some(queue) = self.merge_queue.get() else {
@@ -979,7 +983,8 @@ impl Service {
             .iter()
             .filter(|other| other.head_sha.as_deref() == Some(head))
             .flat_map(|other| &other.attempts)
-            .filter(|a| a.state != AttemptState::NotSent)
+            // 所有者が閉じた分は数えない。どちらも head を指定して送ったので、両方が通ることはない。
+            .filter(|a| a.state != AttemptState::NotSent && a.note.as_deref() != Some(OWNER_CLOSED))
             .collect();
         let [only] = sent.as_slice() else {
             return Err(
@@ -1021,16 +1026,10 @@ impl Service {
 
     /// 要求の目印のある Issue を探す。1つの目印は1回しか送らないので、見つかれば反映済み。
     fn bot_find_request(&self, row: &IssuanceRow, repo: &RepoRef) -> Verdict {
-        let (Some(marker), Some(since)) = (
-            row.marker.as_deref(),
-            Timestamp::from_unix_secs(row.created_at.unix_secs() - SEARCH_MARGIN_SECS),
-        ) else {
-            return Verdict::Unresolved("Issue を探す目印がない".into());
-        };
-        match self.issues.find_issue(repo, marker, since) {
-            Ok(Some(issue)) => Verdict::Closed {
-                evidence: format!("この要求の目印のある Issue #{} を見つけた", issue.number.0),
-                issue: Some(issue.number.0),
+        match self.bot_look_for_issue(row, repo) {
+            Ok(Some(number)) => Verdict::Closed {
+                evidence: format!("この要求の目印のある Issue #{number} を見つけた"),
+                issue: Some(number),
             },
             Ok(None) => Verdict::Unresolved(
                 "Issue の作成の結果が分からない（目印のある Issue がまだ見つからない）。自動では作り直さない"
@@ -1038,6 +1037,21 @@ impl Service {
             ),
             Err(error) => Verdict::Unresolved(format!("作った Issue を探せない: {error}")),
         }
+    }
+
+    /// 要求の目印のある Issue の番号。
+    pub(super) fn bot_look_for_issue(
+        &self,
+        row: &IssuanceRow,
+        repo: &RepoRef,
+    ) -> Result<Option<u32>, String> {
+        let marker = row.marker.as_deref().ok_or("Issue を探す目印がない")?;
+        let since = Timestamp::from_unix_secs(row.created_at.unix_secs() - SEARCH_MARGIN_SECS)
+            .ok_or("Issue を探す起点の時刻が範囲外")?;
+        let found = self.issues.find_issue(repo, marker, since);
+        found
+            .map(|issue| issue.map(|issue| issue.number.0))
+            .map_err(|e| e.to_string())
     }
 
     /// `Running` の間の、台帳の後片付け。終わったと確かめられた行を閉じ、送信の結果が入って終わった項目を
@@ -1079,7 +1093,7 @@ impl Service {
         for (row, verdict) in closed {
             // 読んでいる間に行が変わっていたら、次の回に見直す（`Running` では新しい項目を作らない）。
             let current = self.bot_doc::<IssuanceRow>(BotTable::Issuance, &row.operation_id)?;
-            if current.as_ref() == Some(&row) {
+            if current.is_some_and(|current| current.same_write(&row)) {
                 let generation = state.generation;
                 self.bot_apply_ledger(&mut state, &ctx, generation, row, verdict, &mut docs);
             }
@@ -1122,10 +1136,15 @@ impl Service {
     }
 }
 
+/// Issue の要求の目印。1つの目印は1回しか送らない。
+pub(super) fn request_marker(digest: &str) -> String {
+    format!("<!-- deck-issue-request:{} -->", &digest[..32])
+}
+
 fn late_auto_merge(number: u32) -> String {
     format!(
         "PR #{number}: 自動マージの有効化の結果が分からず、遅れて自動マージが入り得る。無効にしても、merge \
-         されるまでこの状態は消えない。確実に止めるには、GitHub で PR を Draft に戻すか、必須のチェックで止める"
+         されるか、所有者が確かめて閉じるまで、この状態は消えない。確実に止めるには、GitHub で PR を Draft に戻すか、必須のチェックで止める"
     )
 }
 
@@ -1155,14 +1174,14 @@ fn recheck_wait(row: &IssuanceRow, now: Timestamp) -> i64 {
     if !row.searched() {
         return RECHECK_SECS;
     }
-    let sent = row.attempts.last().map_or(row.created_at, |a| a.at);
+    let sent = row.last_sent();
     ((elapsed(sent, now) - FIND_REQUEST_FAST_SECS) / 6).clamp(RECHECK_SECS, FIND_REQUEST_MAX_SECS)
 }
 
 /// `since` からの停止の途中に、開いた行を照合し直すまでの間隔。1日を過ぎた Issue の作成は、停止の最初の
 /// [`PAUSING_FAST_SECS`] のあとは延ばす。
 pub(super) fn pausing_wait(row: &IssuanceRow, since: Option<Timestamp>, now: Timestamp) -> i64 {
-    let sent = row.attempts.last().map_or(row.created_at, |a| a.at);
+    let sent = row.last_sent();
     let old = row.searched() && elapsed(sent, now) > FIND_REQUEST_FAST_SECS;
     let long = since.is_some_and(|since| elapsed(since, now) > PAUSING_FAST_SECS);
     match old && long {

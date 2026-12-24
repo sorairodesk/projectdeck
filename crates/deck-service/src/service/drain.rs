@@ -83,7 +83,7 @@ impl Service {
             )));
         }
         let until = self.clock.now().unix_secs() + i64::from(secs);
-        lock(&self.update_pause).wanted = pause;
+        lock(&self.update_pause).begin(pause);
         self.drain_until.store(until, Ordering::SeqCst);
         eprintln!("deck-service: ドレインに入った（{secs} 秒まで。新しいターンを始めない）");
         self.drain_status()

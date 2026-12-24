@@ -150,6 +150,9 @@ mod restart_record;
 mod revive;
 mod run_outcomes;
 mod said;
+mod schedules;
+mod screen;
+pub(crate) use screen::{SCREEN_MCP_PATH, ScreenReply};
 mod search_log;
 pub(crate) mod send_queue;
 mod sessions;
@@ -476,10 +479,14 @@ pub struct Service {
     pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
     pub(crate) mcp_servers: crate::mcp_servers::McpServers,
+    /// 決めた時刻に Track を作る予定（`schedules.rs`、#843）。ほかのロックを持ったまま取ってよい。
+    schedules: schedules::Schedules,
     /// Deck 内 bot の一時停止（#773）の実行時の覚えと口。
     pub(crate) bot: bot_control::BotRuntime,
     /// このサービスが始めたプレビュー（`preview.rs`、#102）。
     previews: preview::Previews,
+    /// 作っているアプリの画面を開く道具（`screen.rs`、#1225）。
+    screens: screen::Screens,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -611,6 +618,8 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         AgentError::NotOwned(_)
         | AgentError::Exited { .. }
         | AgentError::UnknownRequest(_)
+        // 子孫の停止を確認できるまで枠を渡さない：今の状態と食い違うので Conflict。
+        | AgentError::DescendantsRunning
         | AgentError::InputStuck
         | AgentError::Fenced => ApiErrorKind::Conflict,
         // 送ったかもしれないので、送り直してよい失敗にしない（#773）。
@@ -884,6 +893,10 @@ impl Service {
             });
         }
         let started = deps.clock.now();
+        let schedules = schedules::Schedules::open(
+            data_dir.join(schedules::SCHEDULES_FILE),
+            deps.devices.service_host().clone(),
+        );
         let service = Self {
             ideas: Mutex::new(deps.ideas),
             issues: deps.issues,
@@ -1043,7 +1056,9 @@ impl Service {
             mcp_servers: crate::mcp_servers::McpServers::open(
                 data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
             ),
+            schedules,
             previews: Default::default(),
+            screens: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             bot: Default::default(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(

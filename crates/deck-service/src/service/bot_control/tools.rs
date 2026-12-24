@@ -5,7 +5,8 @@
 //! もう1度頼んだときだけ続きを行うこと。
 //!
 //! - Issue の作成とコメントは、目印で探して届いたかを確かめる。確かめられない間は送り直さない（二重に書かない）。
-//! - ラベルと看板の列は、何度書いても同じなので、間をあけて送り直せる。終わったと確かめる方法はない。
+//! - ラベルと看板の列は、何度書いても同じなので、間をあけて送り直せる。終わったと確かめる方法はないので、分から
+//!   ないままになったら、所有者が確かめて閉じる（[`super::close`]）。
 
 use deck_api::{ApiError, IdeaId, IdeaIssue, IssueNumber, RepoRef, Timestamp};
 use deck_sources::{PostedComment, SourceError, write_mark};
@@ -95,8 +96,11 @@ impl Service {
     // ---- Issue の作成 ----
 
     /// Idea `idea` の Issue の作成を、前に送ったことがあれば、その結果。作った Issue の番号が決まっていれば
-    /// それを返し、結果が分からなければ断る。リポジトリが違っても、同じ Idea から2つ目を作らない。
-    pub(crate) fn bot_tool_issue_sent(&self, idea: &IdeaId) -> Result<Option<IdeaIssue>, ApiError> {
+    /// リポジトリと一緒に返し、結果が分からなければ断る。リポジトリが違っても、同じ Idea から2つ目を作らない。
+    pub(crate) fn bot_tool_issue_sent(
+        &self,
+        idea: &IdeaId,
+    ) -> Result<Option<(RepoRef, IdeaIssue)>, ApiError> {
         let request = request_of(idea);
         let rows: Vec<IssuanceRow> = self
             .bot_docs::<IssuanceRow>(BotTable::Issuance)?
@@ -108,10 +112,11 @@ impl Service {
             .collect();
         let made = rows.iter().find_map(|row| {
             let repo = super::writes::repo_ref(row.repo.as_deref())?;
-            Some(issue_of(&repo, row.issue?))
+            let issue = issue_of(&repo, row.issue?);
+            Some((repo, issue))
         });
         match made {
-            Some(issue) => Ok(Some(issue)),
+            Some(made) => Ok(Some(made)),
             None if rows.iter().any(|row| row.state.open()) => {
                 Err(conflict("bot_pause_handoff_unresolved", UNSURE_ISSUE))
             }
@@ -185,7 +190,7 @@ impl Service {
         sent.map_err(|error| failed(error, UNSURE_COMMENT))
     }
 
-    fn bot_look_for_comment(
+    pub(super) fn bot_look_for_comment(
         &self,
         row: &IssuanceRow,
         repo: &RepoRef,

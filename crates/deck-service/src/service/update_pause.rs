@@ -44,7 +44,7 @@ const BACKGROUND_ASK_SECS: i64 = 2 * 60 * 60;
 #[derive(Debug, Default)]
 pub(super) struct UpdatePause {
     /// 今のドレインは、一時停止もする。
-    pub wanted: bool,
+    wanted: bool,
     /// 印を合わせたセッションと、作業用か（作業用だけに印を付ける）。
     marked: HashMap<SessionId, bool>,
     /// 起動のあと、止まった作業に続きを頼む回が、もう一度は回った。
@@ -53,6 +53,14 @@ pub(super) struct UpdatePause {
     wants_room: bool,
     /// 枠がなくて渡せないものが、続けて残っている始まり。
     no_room_since: Option<Timestamp>,
+}
+
+impl UpdatePause {
+    /// ドレインに入る。その間は渡さないので、枠を待った長さは数え直す。
+    pub fn begin(&mut self, pause: bool) {
+        self.wanted = pause;
+        self.no_room_since = None;
+    }
 }
 
 /// 続きを頼もうとした結果。
@@ -361,22 +369,24 @@ impl Service {
                 || QueueTarget::Session(id.clone()),
                 QueueTarget::Coordinator,
             );
-            // 知らせは、もうこの発言に付いている。残すと二重に付く。
-            let noted = |entry: &Paused| entry.asked.is_some();
-            let noted = lock(&self.dot_workers).paused(id).is_some_and(noted);
-            if noted {
-                self.forget_paused(id);
-            }
+            let mut kept = true;
             for (text, images) in &waiting.messages {
                 if !images.is_empty() {
                     eprintln!("deck-service: {id} への発言の画像は、順番待ちに残せない");
                 }
                 if let Err(error) = self.hold_while_draining(target.clone(), text) {
+                    kept = false;
                     eprintln!(
                         "deck-service: {id} への発言を順番待ちに残せない: {}",
                         error.message
                     );
                 }
+            }
+            // 知らせは、もうこの発言に付いている。残すと二重に付く。
+            let noted = |entry: &Paused| entry.asked.is_some();
+            let noted = lock(&self.dot_workers).paused(id).is_some_and(noted);
+            if kept && noted {
+                self.forget_paused(id);
             }
         }
     }
@@ -415,9 +425,9 @@ impl Service {
         text: &str,
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
+        self.settle_lost(runtime, id);
         // コマンドに知らせを足すと、コマンドの引数になる。
         let noted = !text.starts_with('/') && {
-            self.settle_lost(runtime, id);
             let workers = lock(&self.dot_workers);
             workers.paused(id).is_some_and(|e| e.asked.is_none())
         };
@@ -469,7 +479,7 @@ impl Service {
             pause.no_room_since
         };
         let long = since.is_some_and(|since| since.secs_until(now) >= ROOM_WAIT_SECS);
-        if long && runtime.stop_leftover() {
+        if long && self.bot_running() && runtime.stop_leftover() {
             self.pump_locked(runtime);
         }
     }
@@ -544,6 +554,11 @@ impl Service {
     /// いた会話なら `true`。
     pub(super) fn drop_continuation(&self, runtime: &dyn AgentRuntime, id: &SessionId) -> bool {
         if !lock(&self.dot_workers).asks(id) {
+            // 知らせを添えた発言も止まったので、次の発言に添え直す。
+            lock(&self.dot_workers).change_paused(id, |entry| {
+                entry.asked = None;
+                true
+            });
             return false;
         }
         self.settle_lost(runtime, id);

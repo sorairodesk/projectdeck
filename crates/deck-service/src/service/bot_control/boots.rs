@@ -503,9 +503,21 @@ impl Service {
         Ok(found)
     }
 
-    /// 1時間ごと：前の起動の観測と、時間がたつとなくなる理由での `min_reader` の計算し直し。
+    /// 1時間ごと：前の起動の観測、台帳の照合と終わった行の片づけ、時間がたつとなくなる理由での `min_reader` の計算し直し。
     pub fn bot_hourly(&self) -> Result<(), StoreError> {
         self.bot_clear_prior_boots()?;
+        // マージキューの設定がなければ、`Running` の間に台帳の照合を進めるものがほかにない。
+        for tidied in [
+            self.bot_settle_ledger(),
+            self.bot_forget_finished().map(|_| ()),
+        ] {
+            if let Err(error) = tidied {
+                eprintln!(
+                    "deck-service: 外部発行台帳を片づけられない: {}",
+                    error.message
+                );
+            }
+        }
         let now = self.clock.now();
         lock(&self.inner).store.refresh_min_reader(now)?;
         Ok(())

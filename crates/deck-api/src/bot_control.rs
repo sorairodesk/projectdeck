@@ -142,14 +142,14 @@ pub struct BotControlCommand {
     pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_kind: Option<BotApprovalKind>,
-    /// 証跡の参照・理由（`resolve_local_hold`・`retire_local_hold`・`release_handoff`）。
+    /// 証跡の参照・理由（`resolve_local_hold`・`retire_local_hold`・`release_handoff`）。`resolve_handoff`＝何を確かめて閉じるか。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_ref: Option<String>,
     /// 成果物のリンク（`release_handoff`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
     /// 操作ごとの明示確認。`resume`＝外部作業・引き渡しがない確認（`none` の再開）、`cancel_pause`＝
-    /// 引き渡しは開始していない確認、`release_handoff`＝終了・今後書込みなしの確認。
+    /// 引き渡しは開始していない確認、`release_handoff`＝終了・今後書込みなしの確認、`resolve_handoff`＝見た状態のまま閉じる確認。
     #[serde(default)]
     pub confirm: bool,
     /// `issue_grant`：許可する操作（`force_interrupt`／`force_terminate`／`pause`）と主体。
@@ -215,7 +215,7 @@ pub struct BotWithdrawnView {
     pub at: Timestamp,
 }
 
-/// 結果の分からない自動マージの有効化が残り、「遅れて自動マージが入り得る」PR。PR が merge されるまで消えない。
+/// 結果の分からない自動マージの有効化が残り、「遅れて自動マージが入り得る」PR。PR が merge されるか、所有者が確かめて閉じるまで消えない。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotLateAutoMergeView {
