@@ -319,7 +319,7 @@ where
 
     /// 状態を変え、出来事を積んでから、CLI に行を書く。
     fn apply<T>(
-        &self,
+        &mut self,
         session: &SessionId,
         change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), AgentError>,
     ) -> Result<T, AgentError> {
@@ -329,7 +329,7 @@ where
     /// [`Self::apply`] を、書き込みを待つ上限を決めて行う。前の書き込みが届いたか分からない実行では、状態も
     /// 変えずに断る。
     fn apply_within<T>(
-        &self,
+        &mut self,
         session: &SessionId,
         limit: Duration,
         change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), AgentError>,
@@ -344,10 +344,18 @@ where
             (value, handle.sup.emit(out))
         };
         if let Err(error) = write_lines(&handle.child, &handle.input, replies, limit) {
-            // 子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも終了にする。
+            // 子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも終了にする。子孫が消えるまで待つ
+            // 実行役では、子孫が残っている間は終了にせず、「回収待ち」として確かめ直す（#1550）。
             if let AgentError::Exited { code } = error {
-                let out = lock(&handle.machine).exit(code, now());
-                handle.sup.emit(out);
+                let descendants = handle.sup.descendants;
+                if descendants && !lock(&handle.child).descendants_gone() {
+                    let child = Arc::clone(&handle.child);
+                    let kept = Unreaped::new(child, descendants, handle.generation);
+                    self.unreaped.entry(session.clone()).or_insert(kept);
+                } else {
+                    let out = lock(&handle.machine).exit(code, now());
+                    handle.sup.emit(out);
+                }
             }
             return Err(error);
         }
