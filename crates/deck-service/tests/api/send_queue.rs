@@ -268,14 +268,20 @@ async fn interrupting_a_session_waiting_to_start_drops_its_queue() {
     let id = h.start(SessionRole::Work, "k").await.session.id;
     h.owned_state(&id, SessionState::Queued, SessionRole::Work);
     let path = format!("/v2/sessions/{id}/messages");
-    let queued: SendOutcome = read(h.post(&path, &say("あとで", "i1")).await).await;
+    let image: AttachmentRef = read(h.raw(upload("up", "image/png", small_png(1))).await).await;
+    let request = with_images("あとで", &[&image], "i1");
+    let queued: SendOutcome = read(h.post(&path, &request).await).await;
     assert!(queued.queued);
-    assert_eq!(h.session_queue(&id).await, ["あとで"]);
+    assert_eq!(h.session_queue(&id).await.len(), 1);
+    let mark = h.home.path();
+    let mark = mark.join(format!("attachments/{}.sent", image.id.0));
+    assert!(mark.exists());
     let interrupt = Request::post(format!("/v2/sessions/{id}/interrupt"))
         .body(Body::empty())
         .unwrap();
     read::<SessionResponse>(h.raw(interrupt).await).await;
     assert!(h.session_queue(&id).await.is_empty());
+    assert!(!mark.exists(), "渡さずに消した");
     h.owned_state(&id, SessionState::Idle, SessionRole::Work);
     assert!(h.sent_to(&id).is_empty());
 }

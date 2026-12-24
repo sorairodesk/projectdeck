@@ -318,28 +318,34 @@ impl Service {
         Ok(view(record))
     }
 
-    /// 送り先にためた発言を、すべて消す。`runtime` のロックを持ったまま呼ぶ。
+    /// 送り先にためた発言を、すべて取り消す。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn drop_queue(&self, target: &QueueTarget) -> Result<(), ApiError> {
-        for record in self.clear_queue(target)? {
-            self.release_attachments(&record.text);
-        }
-        Ok(())
+        self.empty_queue(target, false)
     }
 
-    /// 送り先にためた発言を、すべて消す。添えたファイルは、ほかの会話に渡したものとして印を付けて残す。消した利用者の
-    /// 発言を返す。`runtime` のロックを持ったまま呼ぶ。
-    pub(super) fn clear_queue(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, ApiError> {
+    /// ほかの会話に渡したので、送り先にためた発言をすべて消す。`runtime` のロックを持ったまま呼ぶ。
+    pub(super) fn clear_queue(&self, target: &QueueTarget) -> Result<(), ApiError> {
+        self.empty_queue(target, true)
+    }
+
+    /// 送り先にためた発言を、すべて消す。添えた画像の印は、`delivered` なら消す前に付け、取り消しなら消したあとに
+    /// 外す。途中で失敗しても、消した発言の分は済ませておく。
+    fn empty_queue(&self, target: &QueueTarget, delivered: bool) -> Result<(), ApiError> {
         let mut inner = lock(&self.inner);
-        let records = inner.store.queued_messages(target)?;
-        for record in &records {
-            self.mark_delivered_attachments(&record.text);
+        for record in inner.store.queued_messages(target)? {
+            if delivered {
+                self.mark_delivered_attachments(&record.text);
+            }
             inner.store.remove_queued_message(&record.id)?;
+            if !delivered {
+                self.release_attachments(&record.text);
+            }
         }
         let bots: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(target)?)
             .map(|bot| bot.message.id)
             .collect();
         inner.store.remove_bot_messages(&bots)?;
-        Ok(records)
+        Ok(())
     }
 
     /// 終わったセッションに、渡すのを待っている bot の発言を消す（もう渡す相手がいない）。起動時と、配送のたびに
