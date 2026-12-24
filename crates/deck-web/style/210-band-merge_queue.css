@@ -26,4 +26,7 @@
 .external-line { overflow-wrap: anywhere; }
 .external-line > a { flex-basis: 100%; }
 .outside-confirm { flex-basis: 100%; margin: 0; }
+.release-line > a { flex: none; }
+.release-facts { flex-basis: 100%; margin: 0; padding-left: 1.2em; overflow-wrap: anywhere; }
+.release-material { flex-basis: 100%; min-width: 0; max-height: 60vh; overflow: auto; padding: var(--space-4); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); overflow-wrap: anywhere; }
 .outside-toggle { margin: 0 var(--space-5) var(--space-5); font-size: var(--text-sm); }
