@@ -484,7 +484,8 @@ impl StallWatch {
     /// 戻さない（閉じて出し直す）。同じ文の止まりが行より多ければ、どれを並べたのか分からないので、知らせた印は
     /// その知らせが開いている間だけにする（[`WatchFile::unsure`]）。1件だけの知らせは、付いているセッションからも
     /// 見分ける。サブエージェントと独立レビューの分と、「ほか N 件」に入って行のないものは戻せない（利用者がその
-    /// 知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。
+    /// 知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。並べた止まりがもう数えないものになり、同じ文の
+    /// 別の止まりが1つだけあるときは、それを並べたものと見る。
     ///
     /// `old`（前の版のファイル）なら、前の版が覚えを失って、並べたか分からないものにまで知らせた印を付けて
     /// いることがあるので、`listed` が残っていても `unsure` だけは付ける。
@@ -606,8 +607,14 @@ impl StallWatch {
                 }
                 StallKind::Subagent | StallKind::Review => {}
             }
-            // セッションが付くのは、1件だけの知らせ。見つかれば、並べたのはそれで、同じ文のほかの止まりではない。
-            let single = hits.iter().any(|hit| hit.own);
+            // セッションが付くのは、1件だけの知らせ。その止まりが1つに決まれば、並べたのはそれで、同じ文の
+            // ほかの止まりではない（同じ Issue をつないだ Track は、セッションも共有する）。
+            let own: BTreeSet<String> = hits
+                .iter()
+                .filter(|hit| hit.own)
+                .map(|hit| hit.key.clone())
+                .collect();
+            let single = own.len() == 1;
             // 文ごとの、合った数と、合った止まりのうち、今も数えて、知らせた印のあるものの鍵。
             let listed = self.file.listed.get(&open.id);
             let mut found: BTreeMap<&str, (usize, BTreeSet<&String>)> = BTreeMap::new();
@@ -627,11 +634,11 @@ impl StallWatch {
                 .iter()
                 .map(|(what, (count, _))| lines(what).min(*count))
                 .sum();
-            let own: BTreeSet<&String> = hits.iter().filter(|h| h.own).map(|h| &h.key).collect();
             let unsure: BTreeSet<String> = found
                 .iter()
-                .filter(|(what, (_, keys))| keys.len() > lines(what))
-                .flat_map(|(_, (_, keys))| keys.difference(&own).map(|key| (*key).clone()))
+                .filter(|(what, (_, keys))| single || keys.len() > lines(what))
+                .flat_map(|(_, (_, keys))| keys.iter().map(|key| (*key).clone()))
+                .filter(|key| !(single && own.contains(key)))
                 .collect();
             let first = listed.is_none();
             hits.retain(|hit| hit.own || !single);
@@ -2865,33 +2872,84 @@ mod tests {
         assert_eq!(file.reported, ["session:s0".to_owned()].into());
     }
 
-    /// 前の版が覚えを失って、同じ文の止まりにも知らせた印を付けていても、1件だけの知らせを閉じれば、並べて
-    /// いなかった方は知らせる（#1575）。
+    /// 前の版が覚えを失って、同じ文の止まりにも知らせた印を付けていても、1件だけの知らせが閉じれば、並べて
+    /// いなかった方だけを知らせる（#1575）。知らせを利用者が閉じても、並べた方が解けて Deck が閉じても同じ。
     #[test]
     fn an_old_single_notice_does_not_silence_its_twin() {
+        // 前の版の間に並べた方が解けたか。入れ替えの間に終わったか。利用者が閉じたあとに動くのはどちらか。
+        for (gone, done, moves) in [
+            (false, false, 0),
+            (false, false, 1),
+            (true, false, 0),
+            (false, true, 0),
+        ] {
+            let h = super::super::board_sync::tests::harness();
+            let service = &h.service;
+            let (world, mut state) = left_world(&["a", "a"]);
+            state.sessions[1].state = SessionState::Working;
+            round(service, &world, &state, 0);
+            assert_eq!(round(service, &world, &state, 1800).len(), 1);
+            let first = open_id(service);
+            state.sessions[1].state = SessionState::Idle;
+            round(service, &world, &state, 2100);
+            {
+                let file = &mut lock(&service.stall_watch).file;
+                file.version = 1;
+                let both = BTreeSet::from(["left:t0".to_owned(), "left:t1".into()]);
+                file.reported.extend(both.iter().cloned());
+                file.listed.insert(first.clone(), both);
+                if gone {
+                    file.reported.remove("left:t0");
+                }
+            }
+            if gone {
+                state.sessions[0].state = SessionState::Working;
+            }
+            if done {
+                state.tracks[0].column = Column::Done;
+            }
+            round(service, &world, &state, 3900);
+            if !gone && !done {
+                assert_eq!(open_id(service), first);
+                service.close_stall(&first, at(4000));
+                state.sessions[moves].state = SessionState::Working;
+            }
+            // 並べた `t0` が止まったままでも、鳴らし直さない。並べていない `t1` は知らせる。
+            let asks: Vec<_> = (4200..=6000)
+                .step_by(300)
+                .map(|secs| round(service, &world, &state, secs))
+                .collect();
+            let told = usize::from(moves == 0);
+            assert!(asks.iter().all(|a| a.len() == told), "{asks:?}");
+            if told == 1 {
+                let id = open_id(service);
+                assert_ne!(id, first);
+                let open = lock(&service.inner).store.attention(&id).unwrap();
+                assert_eq!(open.session, Some(SessionId("s1".into())));
+            }
+        }
+    }
+
+    /// 同じ Issue をつないだ同じ題の Track はセッションも共有するので、セッションでは見分けない（#1575）。
+    #[test]
+    fn a_shared_session_does_not_tell_twins_apart() {
         let h = super::super::board_sync::tests::harness();
         let service = &h.service;
         let (world, mut state) = left_world(&["a", "a"]);
-        state.sessions[1].state = SessionState::Working;
+        state.sessions.pop();
+        state.bindings[1] = bind("s0", "t1");
+        state.tracks[1].column = Column::Todo;
         round(service, &world, &state, 0);
         assert_eq!(round(service, &world, &state, 1800).len(), 1);
-        let first = open_id(service);
-        state.sessions[1].state = SessionState::Idle;
+        *lock(&service.stall_watch) = StallWatch {
+            lost: true,
+            ..StallWatch::default()
+        };
+        state.tracks[1].column = Column::InProgress;
         round(service, &world, &state, 2100);
-        {
-            let file = &mut lock(&service.stall_watch).file;
-            file.version = 1;
-            let both = BTreeSet::from(["left:t0".to_owned(), "left:t1".into()]);
-            file.reported.extend(both.iter().cloned());
-            file.listed.insert(first.clone(), both);
-        }
-        round(service, &world, &state, 3900);
-        service.close_stall(&first, at(4000));
-        state.sessions[0].state = SessionState::Working;
-        assert_eq!(round(service, &world, &state, 4200).len(), 1);
-        let second = open_id(service);
-        let second = lock(&service.inner).store.attention(&second).unwrap();
-        assert_eq!(second.session, Some(SessionId("s1".into())));
+        assert_eq!(lock(&service.stall_watch).file.unsure.len(), 1);
+        service.close_stall(&open_id(service), at(2200));
+        assert_eq!(round(service, &world, &state, 3900).len(), 1);
     }
 
     /// 前の版が覚えを失って残した `listed` は、数が行と合っていても、並べたか分からない止まりを含みうる
