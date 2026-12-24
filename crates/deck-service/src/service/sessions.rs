@@ -1061,8 +1061,9 @@ impl Service {
         self.pump_locked(runtime.as_mut());
         let state = self.owned_session(id)?.state;
         let interrupted = runtime.interrupt(id);
-        // 続きを待つだけの会話は、プロセスがなくても止められる。
-        let limited = self.drop_limit_stop(id);
+        // 続きを待つだけの会話は、プロセスがなくても止められる。次のアカウントの新しい会話で続けるのもやめる。
+        let moved = self.cancel_limit_move(id);
+        let limited = self.drop_limit_stop(id) || moved;
         if !self.drop_continuation(runtime.as_mut(), id) && !limited {
             interrupted.map_err(agent_error)?;
         }
