@@ -348,12 +348,12 @@ class Output(WithFake):
     def test_copied_text_does_nothing_on_github(self):
         for line, want in (
             ("Closes #12 と fixes: o/r#3", "Closes ＃12 と fixes: o/r＃3"),
-            ("closes GH-5", "closes GH－5"),
+            ("closes gh-5", "closes gh－5"),
             ("resolved https://github.com/o/r/issues/4", "resolved https：//github.com/o/r/issues/4"),
             # 日本語・/・閉じ忘れた ` の直後と、コードの中。
             ("さん@someone、cc/@org/team、` 閉じ忘れ `@a", "さん＠someone、cc/＠org/team、` 閉じ忘れ `＠a"),
             ("\\`Closes #1\\` と `Closes #2`", "＼`Closes ＃1＼` と `Closes ＃2`"),
-            ("Closes GH\\-12、https:\\/\\/github.com、日本語GH-12", "Closes GH＼-12、https:＼/＼/github.com、日本語GH－12"),
+            ("Closes GH\\-12、https:\\/\\/github.com、日本語GH-12、high-5", "Closes GH＼-12、https:＼/＼/github.com、日本語GH－12、high-5"),
             # 見えない文字を挟んだもの、文字の番号で書いたもの、後ろを隠すもの。
             ("@\u200bsomeone Clo\u200bses #12 #\u200b13", "＠someone Closes ＃12 ＃13"),
             ("&#64;someone Closes &#35;12 A&B", "＆＃64;someone Closes ＆＃35;12 A&B"),

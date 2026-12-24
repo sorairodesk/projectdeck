@@ -355,7 +355,7 @@ fn ask_text(record: &Record) -> String {
         ));
     }
     lines.push(format!(
-        "作るのは Draft までで、{base} への merge はあなたが GitHub で行う。"
+        "作るのは Draft までで、{base} への merge はあなたが GitHub で行う。材料の全部は、企画の看板の「main に入れる」で見る。"
     ));
     lines.join("\n")
 }
