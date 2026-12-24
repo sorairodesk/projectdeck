@@ -732,6 +732,7 @@ impl ProcessCliLauncher {
             group,
             held: false,
             stopping: false,
+            kill_failed: false,
             exit: None,
             cell: cell.take(),
         };
@@ -819,6 +820,8 @@ pub struct ProcessCliWriter {
     held: bool,
     /// 止めると決めた。直接の子を回収する前に、グループの残りへ SIGKILL を送る。
     stopping: bool,
+    /// cgroup へ終了を送れないことを、もう記録した（送り直すたびには書かない）。
+    kill_failed: bool,
     /// 直接の子を回収した。このあと、グループの番号は使い回され得る。
     exit: Option<ProcessExit>,
     /// 実行ごとの cgroup。あるときは、子孫の有無をここだけで決める。
@@ -966,7 +969,9 @@ impl CliWriter for ProcessCliWriter {
         self.stopping = true;
         if let Some(cell) = &self.cell {
             // 番号の使い回しで別の実行に届くので、グループの番号には送らない。失敗は `group_empty` に出る。
-            if let Err(error) = cell.kill() {
+            if let Err(error) = cell.kill()
+                && !std::mem::replace(&mut self.kill_failed, true)
+            {
                 eprintln!("deck-agent: 実行の cgroup に終了を送れない: {error}");
             }
             return self.kill();

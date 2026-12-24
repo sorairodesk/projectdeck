@@ -1366,14 +1366,15 @@ fn reap<W: CliWriter>(
     }
 }
 
-/// 止める信号を送り直してから、終わったかを1回だけ見る。待たない。子孫が消えるまで待つ実行役では、子孫まで見る。
+/// 終わったかを1回だけ見る。まだなら、止める信号を送り直す。待たない。子孫が消えるまで待つ実行役では、子孫まで見る。
 fn try_reap<W: CliWriter>(
     child: &Mutex<W>,
     descendants: bool,
 ) -> Result<(ProcessExit, Option<ExitProof>), AgentError> {
     let mut locked = lock(child);
-    let _ = locked.kill_group();
+    // 先に見る。ほかで回収された子の番号は、別のプロセスのものになり得る。
     let Ok(Some(exit)) = locked.try_wait() else {
+        let _ = locked.kill_group();
         return Err(AgentError::NotReaped);
     };
     if descendants && !locked.descendants_gone() {

@@ -380,6 +380,21 @@ fn a_child_that_never_dies_holds_neither_close_nor_drop() {
     assert!(launcher.child(3).exit.lock().unwrap().is_some());
 }
 
+/// 止める信号を送れなかった子にも、確かめ直すときに送り直すので、いつか消える。
+#[test]
+fn the_kill_is_sent_again_until_it_works() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    let id = runtime.start(LaunchSpec::work("/work")).unwrap().id;
+    let child = launcher.child(0);
+    child.ignores_eof.store(true, SeqCst);
+    child.kill_fails.store(u32::MAX, SeqCst);
+    assert_eq!(runtime.close(&id), Err(AgentError::NotReaped));
+    child.kill_fails.store(0, SeqCst);
+    let events = drain_until(&mut runtime, |runtime| runtime.unreaped().is_empty());
+    assert_eq!(ends(&events, &id), 1);
+}
+
 /// まとめて閉じるとき、消えない子の数だけ待ち時間が延びない。消える子は、いつもどおり終わる。
 #[test]
 fn closing_together_shares_the_limit_too() {
@@ -740,6 +755,10 @@ fn a_failed_first_message_is_shown_once() {
         "{events:?}"
     );
     assert_eq!(ends(&events, &id), 1);
+    // 版の切り替えで、続きを頼む相手に数えない。
+    assert_eq!(pool.unreaped(), std::slice::from_ref(&id));
+    assert!(pool.live_sessions().is_empty());
+    assert!(pool.parked_sessions().is_empty());
     launcher.child(0).vanish();
     let events = drain_until(&mut pool, |pool| pool.unreaped().is_empty());
     assert_eq!(state(&events, &id), None, "{events:?}");

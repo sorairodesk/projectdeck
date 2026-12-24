@@ -1243,6 +1243,11 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
     /// 動いているセッションと、順番を待っているセッション。
     fn live_sessions(&self) -> Vec<SessionId> {
         let mut live = self.inner.live_sessions();
+        // 起動の失敗を知らせた会話は、プロセスが残っていても、続けられるものとして見せない。
+        live.retain(|id| {
+            let slot = self.sessions.get(id).map(|tracked| &tracked.slot);
+            !matches!(slot, Some(Slot::Stopping { then, .. }) if *then == After::Forget)
+        });
         live.extend(
             self.sessions
                 .iter()
