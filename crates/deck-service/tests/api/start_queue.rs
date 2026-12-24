@@ -1283,13 +1283,51 @@ async fn add_issue(h: &Harness, issue: u32) {
 #[derive(Clone, Default)]
 struct OpenCli {
     script: Arc<deck_agent::fake::FakeCliLauncher>,
-    lines: Arc<Mutex<Vec<std::sync::mpsc::Sender<String>>>>,
+    /// 起こした順の `claude`。
+    opened: Arc<Mutex<Vec<Opened>>>,
 }
 
-struct OpenLines(std::sync::mpsc::Receiver<String>);
+/// 起こした `claude` 1つの、stdout の送り口。
+struct Opened {
+    sender: std::sync::mpsc::Sender<String>,
+    sent: usize,
+    /// 読む側が、行を読みに来た回数。`sent + 1` になれば、送った行はすべて読み終えている。
+    asked: Arc<AtomicUsize>,
+}
+
+impl OpenCli {
+    /// 最後に起こした `claude` の番号。
+    fn last(&self) -> usize {
+        self.opened.lock().unwrap().len() - 1
+    }
+
+    /// `index` の `claude` のターンを終える。読む側が行を受け取り終えるまで待つので、あとで時計を進めても
+    /// 遅れて届く行はない。
+    fn finish_turn(&self, index: usize) {
+        let mut opened = self.opened.lock().unwrap();
+        let cli = &mut opened[index];
+        for line in [
+            serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }),
+            serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
+        ] {
+            cli.sender.send(line.to_string()).unwrap();
+            cli.sent += 1;
+        }
+        for _ in 0..1_000 {
+            if cli.asked.load(Ordering::SeqCst) > cli.sent {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("行を読み終えない");
+    }
+}
+
+struct OpenLines(std::sync::mpsc::Receiver<String>, Arc<AtomicUsize>);
 
 impl deck_agent::CliReader for OpenLines {
     fn read_line(&mut self) -> Result<Option<String>, deck_agent::AgentError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.recv().ok())
     }
 }
@@ -1309,11 +1347,16 @@ impl deck_agent::CliLauncher for OpenCli {
         self.script.scripts.lock().unwrap().push_back(Vec::new());
         let child = self.script.launch(spec)?;
         let (sender, receiver) = std::sync::mpsc::channel();
-        self.lines.lock().unwrap().push(sender);
+        let asked = Arc::new(AtomicUsize::new(0));
+        self.opened.lock().unwrap().push(Opened {
+            sender,
+            sent: 0,
+            asked: asked.clone(),
+        });
         Ok(deck_agent::CliChild {
             pid: child.pid,
             stdin: child.stdin,
-            stdout: OpenLines(receiver),
+            stdout: OpenLines(receiver, asked),
         })
     }
 }
@@ -1367,27 +1410,10 @@ async fn the_user_can_continue_an_idle_session_while_paused() {
     let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
     let id = mine.session.id.0;
     crate::bot_control::pause(&h.service);
-    for line in [
-        serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }),
-        serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
-    ] {
-        cli.lines.lock().unwrap()[0].send(line.to_string()).unwrap();
-    }
-    let state = |h: &Harness| {
-        h.service
-            .session(&SessionId(id.clone()))
-            .unwrap()
-            .session
-            .state
-    };
-    for _ in 0..200 {
-        h.service.pump_runtime();
-        if state(&h) == SessionState::Idle {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(state(&h), SessionState::Idle);
+    cli.finish_turn(cli.last());
+    h.service.pump_runtime();
+    let detail = h.service.session(&SessionId(id.clone())).unwrap();
+    assert_eq!(detail.session.state, SessionState::Idle);
     time.fetch_add(3_600, Ordering::SeqCst);
     h.service.pump_runtime();
     let send = SendRequest {
@@ -1652,7 +1678,7 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
     let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
     set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "auto").await;
     let app = mcp_router(h.service.clone());
-    let mut ids = Vec::new();
+    let (mut ids, mut opened) = (Vec::new(), Vec::new());
     for issue in [1, 2] {
         let request = StartSessionRequest {
             prompt: Some("始める".into()),
@@ -1660,38 +1686,21 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
         };
         let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
         ids.push(mine.session.id.0);
+        opened.push(cli.last());
     }
-    let settle = |h: &Harness, id: &str| {
-        for line in [
-            serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }),
-            serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
-        ] {
-            for sender in cli.lines.lock().unwrap().iter() {
-                let _ = sender.send(line.to_string());
-            }
-        }
-        for _ in 0..200 {
-            h.service.pump_runtime();
-            if h.service
-                .session(&SessionId(id.into()))
-                .unwrap()
-                .session
-                .state
-                == SessionState::Idle
-            {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("待機にならない {id}");
+    let settle = |h: &Harness, i: usize| {
+        cli.finish_turn(opened[i]);
+        h.service.pump_runtime();
+        let detail = h.service.session(&SessionId(ids[i].clone())).unwrap();
+        assert_eq!(detail.session.state, SessionState::Idle);
     };
-    settle(&h, &ids[0]);
-    settle(&h, &ids[1]);
+    settle(&h, 0);
+    settle(&h, 1);
     let send = serde_json::json!({ "session": ids[0], "text": "bot の頼み" });
     let (failed, text) = tool(&app, "project-p", "send_to_session", send).await;
     assert!(!failed, "{text}");
     h.service.pump_runtime();
-    settle(&h, &ids[0]);
+    settle(&h, 0);
     crate::bot_control::pause(&h.service);
     time.fetch_add(61, Ordering::SeqCst);
     h.advance(61);
@@ -1715,7 +1724,7 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
     assert!(h.post(&path, &body).await.status().is_success());
     // 再開したら、いつもどおり止める。
     h.service.pump_runtime();
-    settle(&h, &ids[1]);
+    settle(&h, 1);
     crate::bot_control::carry_on(&h.service);
     let closed = || cli.script.written.lock().unwrap().len();
     let before = closed();
