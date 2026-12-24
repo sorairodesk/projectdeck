@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use deck_agent::{
-    AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, BinaryIdentity,
-    CliChild, CliInput, CliLauncher, CliReader, CliRuntime, CliWriter, CodexAppServerExecutor,
-    CodexFaults, CodexProfile, Executor, ExecutorRoute, ExecutorSession, FrameWrite, HeldChild,
-    HomeItem, InputDirs, KnownVersion, LaunchGeneration, LaunchSpec, PreparedLaunch, ProcessExit,
-    REQUIRED_CAPABILITIES, Setting, Supervision, VerifiedBinary, render_config,
+    AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, ApprovalSender,
+    BinaryIdentity, CliChild, CliInput, CliLauncher, CliReader, CliRuntime, CliWriter,
+    CodexAppServerExecutor, CodexFaults, CodexProfile, Executor, ExecutorRoute, ExecutorSession,
+    FrameWrite, HeldChild, HomeItem, InputDirs, KnownVersion, LaunchGeneration, LaunchSpec,
+    PreparedLaunch, ProcessExit, REQUIRED_CAPABILITIES, Setting, Supervision, VerifiedBinary,
+    render_config,
 };
 use deck_api::{AttentionKind, DeckEvent, HostId, SessionId, SessionState, Timestamp};
 use serde_json::{Value, json};
@@ -716,6 +717,23 @@ impl Harness {
         }
     }
 
+    pub fn sender(&mut self) -> Box<dyn ApprovalSender> {
+        let (route, generation) = (ExecutorRoute::CodexAppServer, self.generation);
+        let sender = self
+            .runtime
+            .approval_sender(route, &self.session, generation);
+        sender.expect("送り口")
+    }
+
+    /// 答えたか期限になった要求が、`AttentionResolved` を出さずに閉じた（記録するのは、答えを保存した側）。
+    pub fn assert_closed(&mut self, request_id: &str) {
+        self.wait_until("待ちが消える", |h| {
+            h.last_state() != Some(SessionState::WaitingPermission)
+        });
+        assert!(self.resolved().is_empty(), "{:?}", self.resolved());
+        assert_eq!(self.sender().choices(request_id), Ok(Vec::new()));
+    }
+
     /// 判断待ち（権限）の Deck 要求 ID のうち、n 件目。
     pub fn card(&mut self, n: usize) -> (String, String) {
         self.wait_until("判断待ち", |h| h.cards().len() > n);
@@ -772,6 +790,7 @@ impl Harness {
             decided_at: ts(T0 + 1),
             choice,
             deadline: ts(DEADLINE),
+            stamp: None,
         }
     }
 

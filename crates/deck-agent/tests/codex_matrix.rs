@@ -13,10 +13,10 @@ use deck_agent::{
     AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswer,
     ApprovalAnswerError, ApprovalAnswerErrorKind as K, ApprovalAnswerOutcome, ApprovalAnswerPlan,
     ApprovalAnswerSessionError as SE, ApprovalChoice, ApprovalExpiry, ApprovalExpiryOutcome,
-    ApprovalRecovery as R, CodexAppServerExecutor, CodexFaults, ExecutorRoute, ExecutorSession,
-    ExpireApprovalError, ExpireApprovalErrorKind as XK, ExpiryDeliveryCause as XC, ExpiryPlan,
-    ExpiryPlanKind as XP, ImageInput, LaunchGeneration, LaunchSpec, PermissionDecision, PoolLimits,
-    ProcessPool, StartedSession,
+    ApprovalRecovery as R, ApprovalSender, CodexAppServerExecutor, CodexFaults, ExecutorRoute,
+    ExecutorSession, ExpireApprovalError, ExpireApprovalErrorKind as XK, ExpiryDeliveryCause as XC,
+    ExpiryPlan, ExpiryPlanKind as XP, ImageInput, LaunchGeneration, LaunchSpec, PermissionDecision,
+    PoolLimits, ProcessPool, StartedSession,
 };
 use deck_api::{DeckEvent, HostId, SendOutcome, SessionId};
 use serde_json::{Value, json};
@@ -99,9 +99,7 @@ fn a2_deadline_at_assembly_interrupts_the_original_turn_once() {
     let world = h.world();
     assert!(world.decisions().is_empty(), "accept も decline も0件");
     one_interrupt(&h);
-    // 人の許可は確定記録として残る（Expired ではない）。判断待ちは閉じる。
-    h.wait_until("解決", |h| !h.resolved().is_empty());
-    assert!(h.resolved()[0].resolution.is_none());
+    h.assert_closed(&id);
     // 元の ID は消費済み。再送しない。
     let again = h
         .runtime
@@ -263,12 +261,7 @@ fn a5_cancel_unrepresentable_interrupts_without_an_approval_frame() {
         );
         assert!(h.world().decisions().is_empty(), "返信の組立て・書込み0");
         one_interrupt(&h);
-        // 取消が確定として保存され、巻戻し成功は表示しない（人の拒否として閉じる）。
-        h.wait_until("解決", |h| !h.resolved().is_empty());
-        assert!(matches!(
-            h.resolved()[0].answer,
-            Some(deck_api::AttentionAnswer::Deny(_))
-        ));
+        h.assert_closed(&id);
     }
 }
 
@@ -304,12 +297,7 @@ fn a6_delivery_uncertain_never_sends_an_interrupt_rpc() {
         no_interrupt(&h);
         let w = h.world();
         wait("回収", || w.closes.load(Ordering::SeqCst) == 1);
-        // 人のAllowは確定のまま。送達は不明。
-        h.wait_until("解決", |h| !h.resolved().is_empty());
-        assert!(matches!(
-            h.resolved()[0].answer,
-            Some(deck_api::AttentionAnswer::Allow(_))
-        ));
+        h.assert_closed(&id);
     }
     // 元世代が既に消えている場合は already_gone。
     let (mut h, id, fp) = card_with(Opts::default(), None);
@@ -328,7 +316,7 @@ fn a6_delivery_uncertain_never_sends_an_interrupt_rpc() {
 // ---- 期限側の結果表（5行）と入口エラー -------------------------------------------------------
 
 #[test]
-fn expiry_written_ignores_the_writer_deadline_check_and_records_expired() {
+fn expiry_written_ignores_the_writer_deadline_check() {
     let (mut h, id, fp) = card_with(Opts::default(), None);
     // 実装前の明記1：writer 直前の期限検査は人回答の返信にだけ。期限側の拒否は期限を越えていても書く。
     h.clock.store(DEADLINE + 30, Ordering::SeqCst);
@@ -342,13 +330,7 @@ fn expiry_written_ignores_the_writer_deadline_check_and_records_expired() {
         vec![(json!(7), "decline".to_string())],
         "適格な decline が1件、accept は0件"
     );
-    h.wait_until("解決", |h| !h.resolved().is_empty());
-    let resolved = h.resolved();
-    assert!(resolved[0].answer.is_none(), "人の answer なし");
-    assert_eq!(
-        resolved[0].resolution,
-        Some(deck_api::AttentionResolution::Expired)
-    );
+    h.assert_closed(&id);
     assert_eq!(
         h.last_state(),
         Some(deck_api::SessionState::Working),
@@ -411,11 +393,7 @@ fn expiry_rows_writer_rejected_zero_byte_uncertain_and_unrepresentable() {
         )
     );
     assert!(h.world().decisions().is_empty());
-    h.wait_until("解決", |h| !h.resolved().is_empty());
-    assert_eq!(
-        h.resolved()[0].resolution,
-        Some(deck_api::AttentionResolution::Expired)
-    );
+    h.assert_closed(&id);
 }
 
 #[test]
@@ -562,8 +540,7 @@ fn crossing_duplicates_after_delivery_in_all_three_directions() {
         vec![(json!(7), "decline".to_string())],
         "先着の送達は変わらない"
     );
-    h.wait_until("解決", |h| !h.resolved().is_empty());
-    assert_eq!(h.resolved().len(), 1, "Expired の記録は一つ");
+    h.assert_closed(&id);
 
     // 人回答→期限
     let (mut h, id, fp) = card_with(Opts::default(), None);
@@ -587,12 +564,7 @@ fn crossing_duplicates_after_delivery_in_all_three_directions() {
         )
     );
     assert_eq!(w.decisions(), vec![(json!(7), "accept".to_string())]);
-    h.wait_until("解決", |h| !h.resolved().is_empty());
-    assert_eq!(h.resolved().len(), 1);
-    assert!(
-        h.resolved()[0].resolution.is_none(),
-        "Expired に書き換えない"
-    );
+    h.assert_closed(&id);
 }
 
 #[test]
@@ -757,6 +729,7 @@ fn ans(id: &str, fp: &str, gen_: u128) -> ApprovalAnswer {
         decided_at: ts(T0),
         choice: ApprovalChoice::AllowOnce,
         deadline: ts(DEADLINE),
+        stamp: None,
     }
 }
 
@@ -960,19 +933,14 @@ impl<R: AgentRuntime> AgentRuntime for Counting<R> {
     fn approval_fingerprint(&self, session: &SessionId, request_id: &str) -> Option<String> {
         self.inner.approval_fingerprint(session, request_id)
     }
-    fn answer_approval(
+    fn approval_sender(
         &mut self,
-        answer: ApprovalAnswer,
-    ) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
+        route: ExecutorRoute,
+        session: &SessionId,
+        generation: LaunchGeneration,
+    ) -> Result<Box<dyn ApprovalSender>, K> {
         self.delegated.fetch_add(1, Ordering::SeqCst);
-        self.inner.answer_approval(answer)
-    }
-    fn expire_approval(
-        &mut self,
-        expiry: ApprovalExpiry,
-    ) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
-        self.delegated.fetch_add(1, Ordering::SeqCst);
-        self.inner.expire_approval(expiry)
+        self.inner.approval_sender(route, session, generation)
     }
 }
 
@@ -987,7 +955,11 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
         inner: runtime,
         delegated: Arc::clone(&delegated),
     };
-    let mut pool = ProcessPool::new(counting, PoolLimits::default(), HostId("host".into()));
+    let limits = PoolLimits {
+        max_live_processes: Some(1),
+        idle_stop_secs: None,
+    };
+    let mut pool = ProcessPool::new(counting, limits, HostId("host".into()));
     let started = pool.start(spec(Some("go"))).unwrap();
     let world = launcher.worlds.lock().unwrap()[0].clone();
     world.settle("turn/start");
@@ -1021,6 +993,7 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
         decided_at: ts(T0),
         choice: ApprovalChoice::AllowOnce,
         deadline: ts(DEADLINE),
+        stamp: None,
     };
     let mk_exp = |route, session: &SessionId, gen_: LaunchGeneration| ApprovalExpiry {
         route,
@@ -1087,12 +1060,19 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
             recovery: R::NotNeeded
         }
     );
+    let queued = pool.start(spec(Some("later"))).unwrap().id;
+    let refused = pool.approval_sender(codex, &queued, generation).err();
+    assert_eq!(refused, Some(K::StaleGeneration), "順番待ち");
     assert_eq!(delegated.load(Ordering::SeqCst), 0, "委譲前に拒否");
     assert!(world.decisions().is_empty());
-    // 委譲後は結果を変換せず伝搬する。
-    let out = pool
-        .answer_approval(mk(codex, &started.id, generation))
-        .unwrap();
+    // 委譲後は結果を変換せず伝搬する。取った送り口は、Pool を使っている間も送れる。
+    let sender = pool.approval_sender(codex, &started.id, generation);
+    let sender = sender.unwrap();
+    let busy = &mut pool;
+    let mut answer = mk(codex, &started.id, generation);
+    answer.stamp = Some(sender.validate(&answer).unwrap());
+    let out = sender.answer(answer).unwrap();
+    busy.drain_events();
     assert_eq!(out, answer_outcome(D::Written, C::None, R::NotNeeded));
     let dup = pool
         .expire_approval(mk_exp(codex, &started.id, generation))
@@ -1105,6 +1085,9 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
         }
     );
     assert_eq!(delegated.load(Ordering::SeqCst), 2);
+    pool.close(&started.id).unwrap();
+    let refused = pool.approval_sender(codex, &started.id, generation).err();
+    assert_eq!(refused, Some(K::StaleGeneration), "止めたセッション");
 }
 
 #[test]
@@ -1121,6 +1104,7 @@ fn claude_runtimes_refuse_the_codex_paths_without_touching_anything() {
         decided_at: ts(T0),
         choice: ApprovalChoice::AllowOnce,
         deadline: ts(DEADLINE),
+        stamp: None,
     };
     assert_eq!(
         fake.answer_approval(answer).unwrap_err().kind,
@@ -1155,11 +1139,7 @@ fn a7_allow_outside_the_scope_is_never_written() {
     );
     one_interrupt(&h);
     assert_dup(h.runtime.answer_approval(answer).unwrap_err());
-    h.wait_until("解決", |h| !h.resolved().is_empty());
-    assert!(matches!(
-        h.resolved()[0].answer,
-        Some(deck_api::AttentionAnswer::Allow(_))
-    ));
+    h.assert_closed(&id);
     assert!(h.world().decisions().is_empty());
 }
 

@@ -403,9 +403,13 @@ pub trait ExecutorSession: Send {
     fn recovery_target(&self) -> Option<RecoveryTarget> {
         None
     }
-    /// 組立て時の期限（`DeadlineElapsed`）で返信を作らなかったとき、人の確定（許可／拒否・非 Expired）を
-    /// 判断待ちの終端として出す。元の ID は消費済み。送らなかったことは送達の欄に別に残る。
-    fn close_unsent(&mut self, _answer: &ApprovalAnswer, _now: Timestamp) -> SessionOutput {
+    /// 「止める」を受けた回数（[`ApprovalStamp`] に入れる）。
+    fn stop_count(&self) -> u64 {
+        0
+    }
+    /// 答えたか期限になった要求を閉じる：カードを消し、待ちを数え直す。`AttentionResolved` は出さない（答えを保存した
+    /// 側が記録する）。
+    fn close_request(&mut self, _request_id: &str, _now: Timestamp) -> SessionOutput {
         SessionOutput::default()
     }
     /// 保留中の承認要求の Deck 要求 ID。
@@ -447,6 +451,8 @@ pub struct SessionOutput {
     pub limits: Vec<LimitSeen>,
     /// ターンを止め始めた（#90 設計 v2.9l 2.6）。ランタイムが期限を計り、終わらなければ回収する。Claude は `None`。
     pub stop_started: Option<u64>,
+    /// 答えたか期限になって閉じた承認の要求（[`ExecutorSession::close_request`]）。Claude は空。
+    pub closed_requests: Vec<String>,
 }
 
 /// Claude Code（`claude -p --input-format stream-json --output-format stream-json`）。

@@ -30,11 +30,9 @@ use crate::input::WRITE_LIMIT;
 use crate::permit::AlwaysPermit;
 use crate::runtime::{new_uuid, now};
 use crate::{
-    AgentError, AgentRuntime, ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerErrorKind,
-    ApprovalAnswerOutcome, ApprovalExpiry, ApprovalExpiryOutcome, ClaudeCodeExecutor, Executor,
-    ExecutorRoute, ExpireApprovalError, ExpireApprovalErrorKind, ImageInput, LaunchGeneration,
-    LaunchSpec, PauseStop, PauseView, PermissionDecision, Permit, StartFrom, StartPermit,
-    StartedBy, StartedSession, WaitingMessages,
+    AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, ClaudeCodeExecutor,
+    Executor, ExecutorRoute, ImageInput, LaunchGeneration, LaunchSpec, PauseStop, PauseView,
+    PermissionDecision, Permit, StartFrom, StartPermit, StartedBy, StartedSession, WaitingMessages,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -1096,38 +1094,18 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         Ok(())
     }
 
-    fn answer_approval(
+    fn approval_sender(
         &mut self,
-        answer: ApprovalAnswer,
-    ) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
-        self.approval_gate(answer.route, &answer.session, answer.generation)
-            .map_err(ApprovalAnswerError::not_needed)?;
-        let session = answer.session.clone();
-        // 委譲後は、結果の型も意味も変えずに伝える。
-        let result = self.inner.answer_approval(answer);
-        if let Some(tracked) = self.sessions.get_mut(&session) {
+        route: ExecutorRoute,
+        session: &SessionId,
+        generation: LaunchGeneration,
+    ) -> Result<Box<dyn ApprovalSender>, ApprovalAnswerErrorKind> {
+        self.approval_gate(route, session, generation)?;
+        let sender = self.inner.approval_sender(route, session, generation)?;
+        if let Some(tracked) = self.sessions.get_mut(session) {
             tracked.last_activity = (self.clock)();
         }
-        result
-    }
-
-    fn expire_approval(
-        &mut self,
-        expiry: ApprovalExpiry,
-    ) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
-        self.approval_gate(expiry.route, &expiry.session, expiry.generation)
-            .map_err(|kind| {
-                ExpireApprovalError::not_needed(match kind {
-                    ApprovalAnswerErrorKind::WrongRoute => ExpireApprovalErrorKind::WrongRoute,
-                    _ => ExpireApprovalErrorKind::StaleGeneration,
-                })
-            })?;
-        let session = expiry.session.clone();
-        let result = self.inner.expire_approval(expiry);
-        if let Some(tracked) = self.sessions.get_mut(&session) {
-            tracked.last_activity = (self.clock)();
-        }
-        result
+        Ok(sender)
     }
 
     fn generation(&self, session: &SessionId) -> Option<LaunchGeneration> {
