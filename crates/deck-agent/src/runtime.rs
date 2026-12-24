@@ -191,6 +191,7 @@ pub struct CliRuntime<L: CliLauncher = ProcessCliLauncher> {
     write_limit: Duration,
     resume_binding: Option<ResumeBinding>,
     pre_writer_hook: Option<PreWriterHook>,
+    pre_recovery_hook: Option<PreWriterHook>,
     /// 試験用：監督者を登録したあと、子を起こす前に呼ぶ（その間に停止が届く場合を作る）。
     #[cfg(test)]
     pub(crate) before_gate: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -243,6 +244,7 @@ where
             write_limit: WRITE_LIMIT,
             resume_binding: None,
             pre_writer_hook: None,
+            pre_recovery_hook: None,
             #[cfg(test)]
             before_gate: None,
         }
@@ -305,6 +307,19 @@ where
     pub fn reap_trigger(&self, session: &SessionId) -> Option<impl Fn() + Send + Sync + use<L>> {
         let sup = self.sessions.get(session)?.sup.clone();
         Some(move || approvals::begin_reap(&sup))
+    }
+
+    /// 答えを消費したあと、出さなかった要求の後始末を決める前に呼ぶ。試験専用。
+    #[doc(hidden)]
+    pub fn with_pre_recovery_hook(
+        mut self,
+        hook: impl Fn(&Mutex<Option<LaunchGeneration>>, &mut dyn ExecutorSession)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.pre_recovery_hook = Some(Arc::new(hook));
+        self
     }
 
     pub fn with_close_grace(mut self, grace: Duration) -> Self {

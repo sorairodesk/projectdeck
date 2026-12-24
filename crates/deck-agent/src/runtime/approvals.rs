@@ -16,9 +16,10 @@ use super::{CliRuntime, Supervised, lock, new_uuid, now, reap_whole};
 use crate::{
     AgentError, AnswerCause, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
     ApprovalAnswerErrorKind, ApprovalAnswerOutcome, ApprovalAnswerPlan, ApprovalAnswerSessionError,
-    ApprovalExpiry, ApprovalExpiryOutcome, ApprovalRecovery, BeginSend, CliLauncher, CliWriter,
-    ExecutorSession, ExpireApprovalError, ExpireApprovalErrorKind, ExpiryDeliveryCause, ExpiryPlan,
-    ExpiryPlanKind, FrameWrite, LaunchGeneration, RecoveryTarget, SessionOutput,
+    ApprovalChoice, ApprovalExpiry, ApprovalExpiryOutcome, ApprovalRecovery, BeginSend,
+    CliLauncher, CliWriter, ExecutorSession, ExpireApprovalError, ExpireApprovalErrorKind,
+    ExpiryDeliveryCause, ExpiryPlan, ExpiryPlanKind, FrameWrite, LaunchGeneration, RecoveryTarget,
+    SessionOutput,
 };
 
 impl<L: CliLauncher> CliRuntime<L>
@@ -38,6 +39,11 @@ where
         };
         let now_ts = (self.clock)();
         let sup = handle.sup.clone();
+        // 取消は、元のターンを止めるために選ばれる。取り下げだけでは、済んだことにしない。
+        let cancel = answer.choice == ApprovalChoice::Cancel;
+        let recover = |target: &RecoveryTarget, stopping, interrupt_ok| {
+            self.recover(&sup, &answer.request_id, target, stopping, interrupt_ok)
+        };
         // 状態と計画の確定（消費を含む）までを、セッションの排他の中で行う。
         let planned = sup.change(|machine| {
             machine
@@ -45,6 +51,9 @@ where
                 .map(|plan| match plan {
                     ApprovalAnswerPlan::Interrupt { output, target, .. } => {
                         (Next::Interrupt(target), output)
+                    }
+                    ApprovalAnswerPlan::AbortBeforeReply { output, target } => {
+                        (Next::Abort(target), output)
                     }
                     ApprovalAnswerPlan::Reply {
                         output,
@@ -74,8 +83,8 @@ where
                     }
                     ApprovalAnswerSessionError::DeadlineElapsed { target } => {
                         // A2：返信は作らず、人の確定を判断待ちの終端として残し、元の世代を中断／回収する。
-                        sup.record(|machine| machine.close_after_deadline(&answer, now_ts));
-                        let recovery = start_recovery(&sup, &target, true);
+                        sup.record(|machine| machine.close_unsent(&answer, now_ts));
+                        let recovery = recover(&target, cancel, true);
                         return Ok(outcome(
                             AnswerDelivery::NotSent,
                             AnswerCause::DeadlineAtAssembly,
@@ -93,17 +102,21 @@ where
         match plan {
             Next::Interrupt(target) => {
                 // A5：承認フレームを作らず、元のターンを中断する。
-                let recovery = start_recovery(&sup, &target, true);
                 Ok(outcome(
                     AnswerDelivery::NotSent,
                     AnswerCause::CancelUnrepresentable,
-                    recovery,
+                    recover(&target, true, true),
                 ))
             }
+            Next::Abort(target) => Ok(outcome(
+                AnswerDelivery::NotSent,
+                AnswerCause::ScopeRevokedAtAssembly,
+                recover(&target, cancel, true),
+            )),
             Next::Reply(target, sent) => {
                 let written = self.await_approval(&sup, &answer.request_id, sent);
                 // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
-                let recover = |interrupt_ok: bool| start_recovery(&sup, &target, interrupt_ok);
+                let recover = |interrupt_ok: bool| recover(&target, cancel, interrupt_ok);
                 Ok(match written {
                     Written::Complete => outcome(
                         AnswerDelivery::Written,
@@ -149,6 +162,9 @@ where
         };
         let now_ts = (self.clock)();
         let sup = handle.sup.clone();
+        let recover = |target: &RecoveryTarget, interrupt_ok| {
+            self.recover(&sup, &expiry.request_id, target, false, interrupt_ok)
+        };
         let planned = sup.change(|machine| {
             machine
                 .expire_approval(&expiry, now_ts)
@@ -181,8 +197,8 @@ where
             }
         };
         match plan {
-            Next::Interrupt(target) => {
-                let recovery = start_recovery(&sup, &target, true);
+            Next::Interrupt(target) | Next::Abort(target) => {
+                let recovery = recover(&target, true);
                 Ok(expiry_outcome(
                     ExpiryPlanKind::InterruptUnrepresentable,
                     AnswerDelivery::NotSent,
@@ -193,7 +209,7 @@ where
             Next::Reply(target, sent) => {
                 let written = self.await_approval(&sup, &expiry.request_id, sent);
                 // 回収先は承認の束縛が指す元のターン。書込み後に今のターンから取り直さない。
-                let recover = |interrupt_ok: bool| start_recovery(&sup, &target, interrupt_ok);
+                let recover = |interrupt_ok: bool| recover(&target, interrupt_ok);
                 use ExpiryDeliveryCause as C;
                 Ok(match written {
                     Written::Complete => expiry_outcome(
@@ -308,6 +324,22 @@ where
         }
         written
     }
+
+    /// 出さなかった要求の後始末（[`start_recovery`]）。
+    fn recover(
+        &self,
+        sup: &Supervised<L::Writer>,
+        request_id: &str,
+        target: &RecoveryTarget,
+        stopping: bool,
+        interrupt_ok: bool,
+    ) -> ApprovalRecovery {
+        if let Some(hook) = &self.pre_recovery_hook {
+            let mut machine = lock(&sup.machine);
+            hook(&sup.generation, &mut **machine);
+        }
+        start_recovery(sup, request_id, target, stopping, interrupt_ok)
+    }
 }
 
 /// 積んだ承認の返信。
@@ -321,6 +353,8 @@ struct Sent {
 enum Next {
     /// 返信を作れないので、元のターンを中断する。
     Interrupt(RecoveryTarget),
+    /// 許可の範囲の外になっていた。返信は作らない。
+    Abort(RecoveryTarget),
     /// 組み立てた返信を積んだ。
     Reply(RecoveryTarget, Sent),
 }
@@ -380,10 +414,13 @@ fn expiry_outcome(
 
 /// 元の世代を回収する。`interrupt_ok` かつ通信路が健全で、確認できたターンがあれば一度だけ中断を送り
 /// `InterruptRequested`（中断期限を過ぎたら世代回収へ切り替える）。それ以外は、stdin を閉じて回収する。
-/// 子が既に消えていれば `AlreadyGone`。別の世代には触れない。
+/// 子が既に消えていれば `AlreadyGone`。別の世代には触れない。通信路が健全で、対象のターンが終わっているか要求が
+/// 取り下げられていれば、止めるものがないので何もしない（`NotNeeded`。回収すると会話が失われる）。
 fn start_recovery<W: CliWriter + 'static>(
     sup: &Supervised<W>,
+    request_id: &str,
     target: &RecoveryTarget,
+    stopping: bool,
     interrupt_ok: bool,
 ) -> ApprovalRecovery {
     if *lock(&sup.generation) != Some(target.generation) {
@@ -397,15 +434,22 @@ fn start_recovery<W: CliWriter + 'static>(
     }
     // 積むだけの口では、終わった子に積んでも分からないので、先に確かめる（子孫だけが残っているときに届く）。
     let running = matches!(lock(&sup.child).try_wait(), Ok(None));
-    if interrupt_ok && running && sup.can_write() && target.turn_id.is_some() {
-        let interrupted = new_uuid().ok().and_then(|request_id| {
+    if interrupt_ok && running && sup.can_write() && sup.input.refusal().is_none() {
+        // 後始末が要るかと、中断を積むのを、同じロックの中で決める（間にターンが終わると、回収へ落ちる）。
+        let needed = new_uuid().ok().and_then(|id| {
             sup.change(|machine| {
-                let out = machine.interrupt_target(&request_id, target, now())?;
-                Ok::<_, AgentError>((!out.replies.is_empty(), out))
+                if machine.nothing_to_recover(request_id, target, stopping) {
+                    return Ok((None, SessionOutput::default()));
+                }
+                let out = machine.interrupt_target(&id, target, now())?;
+                Ok::<_, AgentError>((Some(!out.replies.is_empty()), out))
             })
             .ok()
         });
-        if interrupted == Some(true) && sup.input.refusal().is_none() {
+        if needed == Some(None) {
+            return ApprovalRecovery::NotNeeded;
+        }
+        if needed == Some(Some(true)) && sup.input.refusal().is_none() {
             let sup = sup.clone();
             let target = target.clone();
             thread::spawn(move || {
