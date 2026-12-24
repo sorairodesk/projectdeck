@@ -2,6 +2,7 @@
 
 use deck_api::{ProjectCheck, ProjectId, ProjectRegistry};
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::add_project::{self as rules, AddForm, Removal};
 use crate::client;
@@ -17,6 +18,8 @@ use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 /// 足した企画が画面のスナップショットに届くのを待つ、1回の長さと回数。届かなくても移る。
 const ARRIVE_STEP_MS: i32 = 200;
 const ARRIVE_STEPS: u32 = 25;
+/// 「足しました」を見せて、読み上げが読み始めるまで待つ長さ。
+const SAY_MS: i32 = 1_500;
 
 /// 送っているもの。終わるまで次を送らない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,12 +86,13 @@ impl Adding {
         }
         spawn_local(async move {
             if let Err(failure) = client::add_project(&request).await {
-                (self.add_error).try_set(Some(format!("足せませんでした：{failure}")));
+                (self.add_error).try_set(Some(rules::failed(&failure)));
                 self.doing.try_set(None);
                 return;
             }
             self.said
                 .try_set("足しました。企画の画面へ移ります。".into());
+            client::sleep(SAY_MS).await;
             // 足した企画は出来事で届く。先に移ると「この企画は見つかりません」が一瞬出る。
             for _ in 0..ARRIVE_STEPS {
                 let arrived = shared.snapshot.try_with_untracked(|s| {
@@ -348,6 +352,16 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
     }
 }
 
+/// 描き直したあとで、焦点を移す。
+fn focus(selector: &'static str) {
+    request_animation_frame(move || {
+        let found = document().query_selector(selector).ok().flatten();
+        if let Some(element) = found.and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+            let _ = element.focus();
+        }
+    });
+}
+
 /// 企画の設定の一番下の「この企画を外す」。
 #[component]
 pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
@@ -357,6 +371,15 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let done = RwSignal::new(false);
+    // 押したボタンは消えるので、次に押すものへ焦点を移す。
+    let ask = move |asking: bool| {
+        confirming.set(asking);
+        focus(if asking {
+            "[data-ui=remove-project-confirm]"
+        } else {
+            "[data-ui=remove-project]"
+        });
+    };
     let removal = memo(move |_| {
         let of = |r: &ProjectRegistry| project.with_value(|id| rules::removal(r, id));
         registry.data.with(|r| r.as_ref().map(of))
@@ -375,11 +398,15 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
             match result {
                 Ok(list) => {
                     done.set(true);
+                    confirming.set(false);
                     registry.data.set(Some(list));
+                    focus("[data-ui=remove-project-panel] > summary");
                 }
-                Err(failure) => error.set(Some(format!("外せませんでした：{failure}"))),
+                Err(failure) => {
+                    error.set(Some(rules::failed(&failure)));
+                    ask(false);
+                }
             }
-            confirming.set(false);
         });
     };
     let body = move || {
@@ -391,9 +418,10 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
             }
             None => view! { <Loading /> }.into_any(),
         },
-        Some(Removal::Config) => view! {
+        Some(Removal::Config { also_added }) => view! {
             <p class="hint">
                 "この企画は、サービスの設定のファイル（config.json）に書いてあります。外すには、設定のファイルから消して、サービスを起動し直します。"
+                {also_added.then_some("画面から足した記録もあるので、起動し直しても企画が残っていたら、ここでもう一度外します。")}
             </p>
         }
         .into_any(),
@@ -414,7 +442,11 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
             <div class="actions"><button type="button" disabled=true>"この企画を外す"</button></div>
         }
         .into_any(),
-        Some(Removal::Open) => view! {
+        Some(open @ (Removal::Open | Removal::Unused(_))) => view! {
+            {match open {
+                Removal::Unused(why) => Some(view! { <p class="hint">{format!("画面から足した企画ですが、いまは使っていません：{why}")}</p> }),
+                _ => None,
+            }}
             <ul class="hint add-project-notes">
                 <li>"止まるもの：Issue と PR の取得、bot と会話への知らせ、新しい作業の開始。順番待ちの開始は取り下げます。"</li>
                 <li>"残るもの：Track、書類、会話、手元の clone、GitHub のリポジトリ。"</li>
@@ -426,7 +458,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
                     fallback=move || view! {
                         <button type="button" data-ui="remove-project" on:click=click_fn(move |_| {
                             error.set(None);
-                            confirming.set(true);
+                            ask(true);
                         })>
                             "この企画を外す"
                         </button>
@@ -441,7 +473,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
                     >
                         {move || if busy.get() { "外しています…" } else { "もう一度押すと外します" }}
                     </button>
-                    <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| confirming.set(false))>"やめる"</button>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| ask(false))>"やめる"</button>
                 </Show>
             </div>
         }

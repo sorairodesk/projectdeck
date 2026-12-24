@@ -32,6 +32,8 @@ const REPO = "sorairodesk/example-guide";
 const WARNINGS = ["名義 sorairodesk は書き込めない。看板は使えるが、作業の PR は出せない"];
 const BUSY = "作業の会話が動いているか、答えか順番を待っているので外せない。終わるのを待つか、止めてから外す: 「見本の会話」";
 
+const UNREADABLE = "projects.json を読めない（手で直すまで、企画を足す・外すは使えない）: expected value at line 1 column 1";
+
 const checked = (more = {}) => ({
   login: "sorairodesk",
   found: { repo: { owner: "sorairodesk", name: "example-guide" }, private: false, default_branch: "main", size_kib: 5300 },
@@ -53,9 +55,10 @@ async function main() {
   const base = `http://127.0.0.1:${web.address().port}`;
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
-  /// 画面を開く。`none` は企画のない Deck、`added` は初めから足してある企画。`checks`・`adds`・`removes` は
+  /// 画面を開く。`none` は企画のない Deck、`added` は初めから足してある企画。`early` は、足す答えより先に
+  /// 企画が画面に届いたことにする（本物のサービスはこの順で返す）。`checks`・`adds`・`removes` は
   /// 口の答えを順に並べたもの（省くと、うまくいく）。
-  async function open(at, { theme = "dark", mobile = false, none = false, added = [], change = {}, checks = [], adds = [], removes = [] } = {}) {
+  async function open(at, { theme = "dark", mobile = false, none = false, added = [], early = false, change = {}, checks = [], adds = [], removes = [] } = {}) {
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
       isMobile: mobile,
@@ -83,6 +86,8 @@ async function main() {
       const snapshot = await response.json();
       const like = snapshot.projects.find((project) => project.id === "shop");
       const own = (project) => project === ID || none;
+      if (none) snapshot.attention = [];
+      if (early) snapshot.projects.push({ ...like, id: ID, name: "使い方の見本", active: true });
       for (const list of ["works", "tracks"]) snapshot[list] = snapshot[list].filter((row) => !own(row.work?.project ?? row.project));
       if (none) snapshot.projects = [];
       // 足した企画は、サービスが出来事で届ける。ここでは、足したあとに読む値に入れておく。
@@ -171,7 +176,7 @@ async function main() {
       await page.keyboard.type("使い方の見本");
       await tabTo("button", "企画を足す");
       await page.keyboard.press("Enter");
-      await said(page, "足しました。企画の画面へ移ります。").catch(() => {});
+      await said(page, "足しました。企画の画面へ移ります。");
       await page.waitForFunction((id) => location.hash === `#/projects/${id}`, ID);
       assert.deepEqual(sent, [
         ["check", { repo: REPO }],
@@ -179,8 +184,31 @@ async function main() {
       ]);
       assert.deepEqual(errors, []);
     },
-    async "失敗の文がそのまま出て、入れた値は消えず、同じ中身で押し直せる"() {
+    async "足した企画が先に届いていても、足せたことを言ってから移る"() {
+      const { page, errors } = await open("#/new-project", { early: true });
+      await check(page);
+      await addButton(page).click();
+      await said(page, "足しました。企画の画面へ移ります。");
+      await page.waitForFunction((id) => location.hash === `#/projects/${id}`, ID);
+      await page.getByText("Issue を読み込んでいます（長くて約3分）").waitFor();
+      assert.deepEqual(errors, []);
+    },
+    async "確かめたあとに名義が変わったら、わけを出し、確かめ直すと足せる"() {
       const why = "確かめたときの名義は sorairodesk で、今は other。もう一度確かめる";
+      const { page, errors, sent } = await open("#/new-project", { checks: [checked(), checked({ login: "other" })], adds: [why] });
+      await check(page);
+      await page.getByLabel("企画の名前").fill("見本");
+      await addButton(page).click();
+      await page.getByRole("alert").getByText(why, { exact: true }).waitFor();
+      await button(page, "確かめる").click();
+      await page.locator('[data-ui="add-project-result"]').getByText("other", { exact: true }).waitFor();
+      await addButton(page).click();
+      await page.waitForFunction((id) => location.hash === `#/projects/${id}`, ID);
+      assert.deepEqual(sent.at(-1), ["project-registry", { id: ID, name: "見本", repo: REPO, expected_login: "other" }]);
+      assert.deepEqual(errors, []);
+    },
+    async "失敗の文がそのまま出て、入れた値は消えず、同じ中身で押し直せる"() {
+      const why = "projects.json に書けない: 空きがない";
       const { page, errors, sent } = await open("#/new-project", { adds: [why] });
       await check(page);
       await page.getByLabel("企画の名前").fill("見本");
@@ -201,7 +229,7 @@ async function main() {
     async "リポジトリを変えたら、もう一度確かめるまで押せない"() {
       const refused = "sorairodesk/none を名義 sorairodesk で読めない。名前が違うか、sorairodesk に読む権限がない";
       const { page, errors } = await open("#/new-project", {
-        checks: [checked(), checked({ found: undefined, suggested: undefined, refusals: [refused] }), checked({ suggested: { id: "Old_Guide", name: "前の見本", resumes: true } })],
+        checks: [checked(), checked({ found: undefined, suggested: undefined, refusals: [refused] }), checked({ suggested: { id: "other-guide", name: "other-guide", resumes: false } }), checked({ suggested: { id: "Old_Guide", name: "前の見本", resumes: true } })],
       });
       assert.ok(await button(page, "確かめる").isDisabled());
       await check(page);
@@ -220,10 +248,14 @@ async function main() {
       assert.ok(await addButton(page).isDisabled());
       await sound(page, "足せないリポジトリ");
       await shot(page, "refused-desktop-dark");
-      // 前の企画の続きは、前の ID でだけ足せる。
-      await check(page);
+      // 間に足せないリポジトリを挟んでも、前のリポジトリの ID は残らない。
+      await check(page, "sorairodesk/other-guide");
       const id = page.getByLabel(/^ID（/);
       await id.waitFor();
+      assert.equal(await id.inputValue(), "other-guide");
+      // 前の企画の続きは、前の ID でだけ足せる。
+      await check(page);
+      await page.locator('[data-ui="add-project-form"] input[readonly]').waitFor();
       assert.equal(await id.inputValue(), "Old_Guide");
       assert.equal(await id.getAttribute("readonly"), "");
       assert.equal(await page.getByLabel("企画の名前").inputValue(), "見本");
@@ -233,7 +265,7 @@ async function main() {
     async "足せない相手には、わけを出して押せないようにする"() {
       for (const [change, why] of [
         [{ read_only: "この画面からは企画を変えられない" }, "いまは企画を足せません：この画面からは企画を変えられない"],
-        [{ unreadable: "projects.json が JSON でない" }, /足した企画の記録を読めないので.*projects\.json が JSON でない/],
+        [{ unreadable: UNREADABLE }, `いまは企画を足せません：${UNREADABLE}`],
       ]) {
         const { page, errors } = await open("#/new-project", { change });
         await page.getByText(why).waitFor();
@@ -307,6 +339,51 @@ async function main() {
         assert.deepEqual(sent, [["remove", { id: ID }], ["remove", { id: ID }]]);
         assert.deepEqual(errors, []);
       }
+    },
+    async "キーボードだけで外せて、焦点が次に押すものへ移る"() {
+      const { page, errors, sent } = await open(`#/projects/${ID}/settings`, { added: [{ id: ID, name: "使い方の見本" }], removes: [BUSY] });
+      const panel = page.locator('[data-ui="remove-project-panel"]');
+      const onFocus = async (target) => page.waitForFunction((el) => el === document.activeElement, await target.elementHandle());
+      const first = button(panel, "この企画を外す");
+      const again = button(panel, "もう一度押すと外します");
+      await panel.locator("summary").focus();
+      await page.keyboard.press("Enter");
+      await first.waitFor();
+      await page.keyboard.press("Tab");
+      await onFocus(first);
+      await page.keyboard.press("Enter");
+      await onFocus(again);
+      await page.keyboard.press("Tab");
+      await onFocus(button(panel, "やめる"));
+      await page.keyboard.press("Enter");
+      await onFocus(first);
+      assert.deepEqual(sent, []);
+      // 1回目は断られ、焦点が元のボタンに戻る。2回目で外れる。
+      await page.keyboard.press("Enter");
+      await onFocus(again);
+      await page.keyboard.press("Enter");
+      await panel.getByRole("alert").getByText(BUSY).waitFor();
+      await onFocus(first);
+      await page.keyboard.press("Enter");
+      await onFocus(again);
+      await page.keyboard.press("Enter");
+      await panel.getByRole("status").getByText("外しました。").waitFor();
+      await onFocus(panel.locator("summary"));
+      assert.equal(sent.length, 2);
+      assert.deepEqual(errors, []);
+    },
+    async "設定のファイルの企画に負けて使っていない企画も、わけを読んで外せる"() {
+      const reason = "設定のファイルの企画「shop」に同じリポジトリがある";
+      const { page, errors } = await open("#/projects/tools/settings", {
+        change: { unused: [{ id: "tools", reason, config_wins: true }] },
+      });
+      const panel = page.locator('[data-ui="remove-project-panel"]');
+      await panel.locator("summary").click();
+      await panel.getByText(`画面から足した企画ですが、いまは使っていません：${reason}`).waitFor();
+      await sound(page, "使っていない企画");
+      await button(panel, "この企画を外す").click();
+      await button(panel, "もう一度押すと外します").waitFor();
+      assert.deepEqual(errors, []);
     },
     async "設定のファイルの企画は、外し方だけを書く"() {
       const { page, errors } = await open("#/projects/shop/settings");

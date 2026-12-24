@@ -82,7 +82,7 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                 <SchedulesPanel shared=shared project=project.get_value() />
                 <ModSettings project=project.get_value() pick=pick />
                 <AddProjectHint />
-                <p class="weak">
+                <p class="weak project-models-link">
                     "Agent のモデルと推論の強さは "
                     <a href=route::MODELS_HREF>"モデルと推論"</a>
                     " で決める。"

@@ -1,7 +1,10 @@
 /* 企画を足す画面と、企画の設定の「この企画を外す」（#419） */
 .add-project { display: grid; gap: var(--space-4); min-width: 0; }
 .add-project .hint, .add-project .notice, .add-project .notice > p, .add-project-said { margin: 0; overflow-wrap: anywhere; }
-.add-project-said:empty { display: none; }
+/* 読み上げの欄は、空の間も消さない（文と一緒に現れると、読まれないことがある）。空の間の間隔だけを詰める */
+.add-project-said:empty { margin-bottom: calc(-1 * var(--space-4)); }
+/* 文の中のリンクは、色だけで見分けさせない */
+[data-ui="add-project"] a, .remove-project .hint a, .project-models-link a { text-decoration: underline; }
 .add-project-field { display: grid; gap: var(--space-2); min-width: 0; }
 .add-project-field > span:first-child { font-size: var(--text-sm); color: var(--ink-muted); }
 .add-project-field input { width: 100%; min-width: 0; box-sizing: border-box; padding: 0 var(--space-3); }
@@ -12,5 +15,7 @@
 .add-project-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .add-project .notice ul, .add-project-notes { margin: 0; padding-left: 1.4em; display: grid; gap: var(--space-2); }
 .remove-project button.danger { color: var(--danger); border-color: var(--danger); }
-/* 左の欄の「企画」の見出しの ＋ */
+/* 左の欄の「企画」の見出しの ＋。リンクなので、指で触る端末の広げる規則（350-touch.css）が中身を付けない */
+.nav-add { position: relative; }
+@media (pointer: coarse) { .nav-add::after { content: ""; position: absolute; inset: min(0%, calc((100% - var(--size-touch)) / 2)) 0; } }
 .nav-add:hover { text-decoration: none; background: var(--surface-hover); }

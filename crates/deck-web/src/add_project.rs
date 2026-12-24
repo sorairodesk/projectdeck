@@ -4,15 +4,17 @@
 
 use deck_api::{
     AddProjectRequest, CheckedRepo, ProjectCheck, ProjectId, ProjectRegistry, RegisteredProject,
-    SourceKind, StateSnapshot, Timestamp,
+    SourceKind, StateSnapshot, SuggestedProject, Timestamp,
 };
+
+use crate::base::ClientError;
 
 /// 足す画面の、手元の clone についての注意。`startable` が `false` の企画にも同じ文を出す。
 pub const BOARD_ONLY: &str =
     "看板・Idea・会話だけを使えます。作業を始めるには、手元の clone が要ります。";
 
 /// 足したあと、最初の取得を待つ長さ。サービスの定期の処理は90秒ごとで、前の取得から60秒空ける。
-const FIRST_ISSUES_SECS: i64 = 5 * 60;
+const FIRST_ISSUES_SECS: i64 = 210;
 
 /// 足したあとの取得とみなすまでの間。足したときに始まっていた取得が、あとから終わることがある。
 const FIRST_FETCH_SECS: i64 = 60;
@@ -35,14 +37,16 @@ pub struct AddForm {
     pub id: String,
     pub name: String,
     pub checked: Option<Checked>,
+    /// 最後に出たおすすめ。間に足せないリポジトリを確かめても忘れず、書き換えたかを見分ける。
+    pub offered: Option<SuggestedProject>,
 }
 
 impl AddForm {
     /// 確かめた結果を入れる。おすすめの ID と名前は、利用者が書き換えていなければ入れ替える。前の企画の続きなら、
     /// ID はいつもその企画のものにする。
     pub fn put_check(&mut self, asked: String, result: ProjectCheck) {
-        let before = self.checked.take().and_then(|c| c.result.suggested);
         if let Some(new) = &result.suggested {
+            let before = self.offered.replace(new.clone());
             let untouched = |text: &str, old: Option<&str>| {
                 text.trim().is_empty() || old.is_some_and(|old| old == text)
             };
@@ -117,9 +121,16 @@ pub fn closed(registry: &ProjectRegistry) -> Option<String> {
         return Some(why.clone());
     }
     let why = registry.unreadable.as_ref()?;
-    Some(format!(
-        "足した企画の記録を読めないので、直すまで足すことも外すこともできません：{why}"
-    ))
+    Some(why.clone())
+}
+
+/// 足す・外すの失敗の文。サービスの文は、そのまま読める（「登録は済んでいるが」のように、途中まで済んだことも言う）。
+/// 応答がなければ、サービスでは済んでいることがある。
+pub fn failed(error: &ClientError) -> String {
+    match error {
+        ClientError::Api(_) => error.to_string(),
+        _ => format!("終わったかを確かめられませんでした。同じ内容で、もう一度押せます：{error}"),
+    }
 }
 
 /// 公開か非公開か。
@@ -193,23 +204,34 @@ pub fn added_band(
 pub enum Removal {
     /// 押せる。
     Open,
+    /// 画面から足したが、設定のファイルの企画に負けて使っていない。わけを添えて、押せる。
+    Unused(String),
     /// 画面から足した企画だが、いまは外せないわけがある。
     Closed(String),
     /// もう外してある。
     Removed,
-    /// 設定のファイルの企画。
-    Config,
+    /// 設定のファイルの企画。`also_added` は、画面から足した件も残っているか。
+    Config { also_added: bool },
     /// どちらでもない企画（設定のファイルから消したもの）。何も出さない。
     Neither,
 }
 
 pub fn removal(registry: &ProjectRegistry, id: &ProjectId) -> Removal {
-    if registry.config_projects.contains(id) {
-        return Removal::Config;
+    let same = |other: &str| other.eq_ignore_ascii_case(&id.0);
+    let mut unused = registry.unused.iter();
+    let unused = unused.find(|item| item.config_wins && same(&item.id));
+    if registry.config_projects.iter().any(|own| same(&own.0)) {
+        return Removal::Config {
+            also_added: unused.is_some(),
+        };
     }
     // 記録を読めなければ、足した企画かも分からない。
     if registry.unreadable.is_some() {
         return closed(registry).map_or(Removal::Neither, Removal::Closed);
+    }
+    if let Some(item) = unused {
+        return closed(registry)
+            .map_or_else(|| Removal::Unused(item.reason.clone()), Removal::Closed);
     }
     match registry.projects.iter().find(|p| &p.id == id) {
         None => Removal::Neither,
@@ -271,7 +293,7 @@ mod tests {
             repo: "owner/example".into(),
             id: "example".into(),
             name: "Example".into(),
-            checked: None,
+            ..AddForm::default()
         };
         assert!(fresh.request().unwrap_err().contains("先にリポジトリ"));
         fresh.put_check("owner/example".into(), check("example", false));
@@ -326,6 +348,44 @@ mod tests {
         // 続きでないリポジトリに替えたら、その ID は残さない。
         form.put_check("owner/other".into(), check("other", false));
         assert_eq!(form.id, "other");
+    }
+
+    /// 後から変えられない ID なので、間に打ち間違いを挟んでも、前のリポジトリの ID を残さない。
+    #[test]
+    fn a_refused_check_in_between_does_not_leave_the_former_id() {
+        let refused = || ProjectCheck {
+            suggested: None,
+            refusals: vec!["読めない".into()],
+            ..check("none", false)
+        };
+        let mut form = form("owner/a", check("a", false));
+        form.put_check("owner/none".into(), refused());
+        form.repo = "owner/c".into();
+        form.put_check("owner/c".into(), check("c", false));
+        assert_eq!(form.request().unwrap().id.0, "c");
+        // 続きの企画の ID も残さない。書き換えた名前は残す。
+        form.put_check("owner/c".into(), check("Old_One", true));
+        form.name = "手引き".into();
+        form.put_check("owner/none".into(), refused());
+        form.put_check("owner/c".into(), check("c", false));
+        let request = form.request().unwrap();
+        assert_eq!(
+            (request.id.0.as_str(), request.name.as_str()),
+            ("c", "手引き")
+        );
+    }
+
+    #[test]
+    fn a_failure_without_an_answer_does_not_say_it_was_not_done() {
+        let api = ClientError::Api(deck_api::ApiError {
+            kind: deck_api::ApiErrorKind::Conflict,
+            message: "登録は済んでいるが、残りがある".into(),
+            hint: None,
+            approval_kind: None,
+        });
+        assert_eq!(failed(&api), "登録は済んでいるが、残りがある");
+        let lost = failed(&ClientError::Offline("時間切れ".into()));
+        assert!(lost.contains("もう一度押せます") && lost.contains("時間切れ"));
     }
 
     #[test]
@@ -403,8 +463,8 @@ mod tests {
             board_only: false,
         };
         assert_eq!(band(&state, true, 0), Some(loading));
-        assert_eq!(band(&state, true, 299), Some(loading));
-        assert_eq!(band(&state, true, 300), None);
+        assert_eq!(band(&state, true, 209), Some(loading));
+        assert_eq!(band(&state, true, 210), None);
         let source = |last| SourceStatus {
             source: SourceKind::GitHub,
             state: FetchState::Ok,
@@ -451,7 +511,10 @@ mod tests {
         let mut registry = registry(true);
         assert_eq!(of(&registry, "added"), Removal::Open);
         assert_eq!(of(&registry, "gone"), Removal::Removed);
-        assert_eq!(of(&registry, "config"), Removal::Config);
+        assert_eq!(
+            of(&registry, "config"),
+            Removal::Config { also_added: true }
+        );
         assert_eq!(of(&registry, "none"), Removal::Neither);
         assert_eq!(closed(&registry), None);
         registry.read_only = Some("トークンがない".into());
@@ -466,7 +529,25 @@ mod tests {
             panic!("外せない");
         };
         assert!(why.contains("JSON でない"));
-        assert_eq!(of(&registry, "config"), Removal::Config);
+        registry.unused.clear();
+        assert_eq!(
+            of(&registry, "config"),
+            Removal::Config { also_added: false }
+        );
+    }
+
+    /// 同じリポジトリを別の ID で設定のファイルに書くと、足した件は使わなくなるが、画面から外せる。
+    #[test]
+    fn a_project_that_lost_to_the_config_can_still_be_removed() {
+        let mut registry = registry(true);
+        registry.unused[0].id = "lost".into();
+        let of = |registry: &ProjectRegistry| removal(registry, &ProjectId("lost".into()));
+        assert_eq!(
+            of(&registry),
+            Removal::Unused("設定のファイルが勝つ".into())
+        );
+        registry.unused[0].config_wins = false;
+        assert_eq!(of(&registry), Removal::Neither);
     }
 
     #[test]
