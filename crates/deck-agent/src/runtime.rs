@@ -12,10 +12,10 @@ use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, 
 
 use crate::{
     AgentError, AgentRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
-    ExecutorSession, ExitProof, ImageInput, LaunchSpec, Observation, OutsideNote,
-    PermissionDecision, ProcessCliLauncher, ProcessExit, Registration, SessionOutput, StartFrom,
-    StartedBy, StartedSession, StopError, StopPort, Supervision, Supervisor, WRITE_LIMIT,
-    input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
+    ExecutorSession, ExitProof, ImageInput, LaunchSpec, Observation, OutsideNote, PauseStop,
+    PauseView, PermissionDecision, ProcessCliLauncher, ProcessExit, Registration, SessionOutput,
+    StartFrom, StartedBy, StartedSession, StopError, StopPort, Supervision, Supervisor,
+    WRITE_LIMIT, input::InputThread, scope_digest, stop_port::NEVER_LAUNCHED,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
@@ -48,6 +48,8 @@ pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     events: Sinks,
     received: Receiver<DeckEvent>,
     spans_received: Receiver<TraceSpan>,
+    /// 手放したプロセスの、まだ取り出されていない止まった知らせ（#1237）。
+    stops: Vec<PauseStop>,
     /// #773：すべての実行の開始時に監督者を登録する停止ポート。付けたときは、登録できない実行を起動しない。
     stop_port: Option<StopPort>,
     /// 試験用：監督者を登録したあと、子を起こす前に呼ぶ（その間に停止が届く場合を作る）。
@@ -79,6 +81,7 @@ where
             events,
             received,
             spans_received,
+            stops: Vec::new(),
             stop_port: None,
             #[cfg(test)]
             before_gate: None,
@@ -154,9 +157,8 @@ where
         }
     }
 
-    /// 子を終わらせて回収する。直接の子の回収に加え、プロセスグループの全員が消えたことまで確かめた
-    /// 結果（実終了の証明）も返す。確かめられなかったときは `None`。
-    fn shutdown(&self, handle: Handle<L::Writer>) -> (Result<(), AgentError>, Option<ExitProof>) {
+    /// 子に終わりを頼む。待たない。
+    fn begin_shutdown(&self, handle: &Handle<L::Writer>) {
         let busy = {
             let mut machine = lock(&handle.machine);
             machine.set_closing();
@@ -164,7 +166,7 @@ where
         };
         if busy && !handle.input.unknown() {
             // stdin を閉じるだけだと今のターンの終わりを待つので、先に止める。
-            let out = new_uuid().map(|id| lock(&handle.machine).interrupt(&id, now()));
+            let out = new_uuid().map(|id| lock(&handle.machine).interrupt_to_close(&id, now()));
             if let Ok(Ok(out)) = out {
                 emit(&self.events, out.events, out.spans);
                 // 書けなくても、このあと閉じるか止める。
@@ -175,7 +177,20 @@ where
         lock(&handle.child).begin_stop();
         // 閉じるのは頼むだけで、書き込みのスレッドは待たない。猶予を過ぎたら強制終了する。
         handle.input.close();
-        let exit = reap(&handle.child, self.close_grace);
+    }
+
+    /// [`Self::begin_shutdown`] を頼んだ子の終わりを `until` まで待ち、過ぎたら止めて回収する。直接の子の回収に
+    /// 加え、プロセスグループの全員が消えたことまで確かめた結果（実終了の証明）も返す。確かめられなかった
+    /// ときは `None`。
+    fn finish_shutdown(
+        &mut self,
+        handle: Handle<L::Writer>,
+        until: Instant,
+    ) -> (Result<(), AgentError>, Option<ExitProof>) {
+        let exit = reap(
+            &handle.child,
+            until.saturating_duration_since(Instant::now()),
+        );
         // 子が残した子孫も止めて、グループが空になるまで確かめる。
         let proof = if exit.is_ok() {
             settle_group(&handle.child, self.close_grace)
@@ -189,9 +204,33 @@ where
             thread::sleep(POLL);
         }
         let code = exit.as_ref().ok().and_then(|exit| exit.code);
-        let out = lock(&handle.machine).exit(code, now());
+        let mut machine = lock(&handle.machine);
+        let out = machine.exit(code, now());
+        // 終わらせている間に止まったものも、ここまでで知らせになっている。
+        self.stops.extend(machine.take_stops());
+        drop(machine);
         emit(&self.events, out.events, out.spans);
         (exit.map(|_| ()), proof)
+    }
+
+    /// 終わりを待つ。証明がそろったものだけ、停止ポートの登録から外す。
+    fn finish_close(
+        &mut self,
+        session: &SessionId,
+        handle: Handle<L::Writer>,
+        until: Instant,
+    ) -> Result<(), AgentError> {
+        let generation = handle.generation;
+        let (closed, proof) = self.finish_shutdown(handle, until);
+        // 回収し、プロセスグループの全員が消えたことまで確かめたセッションだけ登録から外す。直接の子が
+        // 回収済みなだけでは外さない（未確認のまま残し、停止の確認が子孫まで見る）。
+        if closed.is_ok()
+            && let (Some(port), Some(proof), Some(generation)) =
+                (&self.stop_port, proof, generation)
+        {
+            port.retire(&session.0, generation, proof);
+        }
+        closed
     }
 }
 
@@ -209,9 +248,12 @@ where
             },
         };
         if let Some(handle) = self.sessions.get(&id) {
-            if lock(&handle.machine).exit_code().is_none() {
+            let mut machine = lock(&handle.machine);
+            if machine.exit_code().is_none() {
                 return Err(AgentError::Spawn(format!("{id} はもう動いている")));
             }
+            self.stops.extend(machine.take_stops());
+            drop(machine);
             self.sessions.remove(&id);
         }
         spec.session_id = Some(id.clone());
@@ -515,20 +557,56 @@ where
             .sessions
             .remove(session)
             .ok_or_else(|| AgentError::NotOwned(session.clone()))?;
-        let generation = handle.generation;
-        let (closed, proof) = self.shutdown(handle);
-        // 回収し、プロセスグループの全員が消えたことまで確かめたセッションだけ登録から外す。直接の子が
-        // 回収済みなだけでは外さない（未確認のまま残し、停止の確認が子孫まで見る）。
-        if closed.is_ok()
-            && let (Some(port), Some(proof), Some(generation)) =
-                (&self.stop_port, proof, generation)
-        {
-            port.retire(&session.0, generation, proof);
+        self.begin_shutdown(&handle);
+        let until = Instant::now() + self.close_grace;
+        self.finish_close(session, handle, until)
+    }
+
+    /// 全部に先に終わりを頼み、待つ時間を分け合う。
+    fn close_all(&mut self, sessions: &[SessionId]) -> Vec<Result<(), AgentError>> {
+        let handles: Vec<_> = sessions
+            .iter()
+            .map(|session| (session, self.sessions.remove(session)))
+            .collect();
+        for (_, handle) in &handles {
+            if let Some(handle) = handle {
+                self.begin_shutdown(handle);
+            }
         }
-        closed
+        let until = Instant::now() + self.close_grace;
+        handles
+            .into_iter()
+            .map(|(session, handle)| match handle {
+                Some(handle) => self.finish_close(session, handle, until),
+                None => Err(AgentError::NotOwned(session.clone())),
+            })
+            .collect()
+    }
+
+    fn set_pausing(&mut self, session: &SessionId, pausing: bool) -> Result<(), AgentError> {
+        self.apply(session, |machine| {
+            Ok(((), machine.set_pausing(pausing, now())))
+        })
+    }
+
+    fn pause_view(&self, session: &SessionId) -> Option<PauseView> {
+        let machine = lock(&self.sessions.get(session)?.machine);
+        machine.exit_code().is_none().then(|| machine.pause_view())
+    }
+
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        let mut stops = std::mem::take(&mut self.stops);
+        for handle in self.sessions.values() {
+            stops.extend(lock(&handle.machine).take_stops());
+        }
+        stops
     }
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {
+        for handle in self.sessions.values() {
+            let out = lock(&handle.machine).tick(now());
+            emit(&self.events, out.events, out.spans);
+        }
         self.received.try_iter().collect()
     }
 

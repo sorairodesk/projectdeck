@@ -384,6 +384,34 @@ pub trait AgentRuntime: Send {
     /// 権限の確認の `AttentionResolved` は deck-agent が出す（答えたとき、中断やプロセスの終了で
     /// 取り下げたとき）。deck-service は自分で `AttentionResolved` を作らず、この出来事を記録する。
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError>;
+    /// いくつかのセッションをまとめて終わらせる。穏やかな終わりを待つ時間を分け合うので、裏の作業があって自分で
+    /// 終わらないプロセスが多くても、待つのは1つ分で済む（#1237）。返す値は、渡した順の結果。
+    fn close_all(&mut self, sessions: &[SessionId]) -> Vec<Result<(), AgentError>> {
+        sessions.iter().map(|session| self.close(session)).collect()
+    }
+    /// 版を切り替える前に、操作の切れ目で一時停止するように頼む・やめる（#1237）。何度付けても同じ。プロセスを
+    /// 持たないセッション（止めたもの、順番待ち）では何もしない。
+    fn set_pausing(&mut self, _session: &SessionId, _pausing: bool) -> Result<(), AgentError> {
+        Ok(())
+    }
+    /// 今の様子。プロセスを持たないセッションは `None`。
+    fn pause_view(&self, _session: &SessionId) -> Option<crate::PauseView> {
+        None
+    }
+    /// 前に呼んでから、一時停止で止まった知らせを全部取り出す。プロセスを終わらせたあとも、取り出すまで残る。
+    fn take_stops(&mut self) -> Vec<crate::PauseStop> {
+        Vec::new()
+    }
+    /// 順番待ちのうち、発言がまだメモリにしかないセッション（新しい会話の最初の指示と、止めた会話への発言）。
+    /// サービスを止めると、[`AgentRuntime::take_waiting`] で取り出せるもののほかは失われる。
+    fn unstarted_sessions(&self) -> Vec<SessionId> {
+        Vec::new()
+    }
+    /// 止めた会話に渡そうとして、順番を待っている発言を取り出す。会話は止めたままに戻る。続きから起こせない
+    /// 新しい会話の最初の指示は、取り出さない。
+    fn take_waiting(&mut self) -> Vec<crate::WaitingMessages> {
+        Vec::new()
+    }
     /// 前に呼んでから届いた出来事を、届いた順に取り出す。呼ぶ間隔は deck-service が決める
     /// （途中経過をまとめる間隔もこれで決まる）。記録の時刻は deck-service が `commit` に渡す時刻になる。
     fn drain_events(&mut self) -> Vec<DeckEvent>;
