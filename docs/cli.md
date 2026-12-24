@@ -221,7 +221,7 @@ deck-cli overnight summary              # 最後に終わった夜のまとめ�
 ```sh
 deck-cli bot                                       # 動いているか、だれがいつ止めたか、妨げているもの、残っている保護
 deck-cli bot pause [--note <文>] [--yes]            # 止める
-deck-cli bot resume [--yes]                        # 停止済みの bot を再開する
+deck-cli bot resume [--yes]                        # 停止中の bot を再開する
 deck-cli bot cancel [--yes]                        # 止めている途中の停止を取り消す
 deck-cli bot release <ID> --evidence <確かめたこと>  # 取り消したあとに残った保護を1つ解く
 ```

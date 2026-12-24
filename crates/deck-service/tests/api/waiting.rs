@@ -188,9 +188,45 @@ async fn a_user_message_in_the_queue_is_not_held() {
     let list = queue(&h, &id).await;
     assert_eq!((list.messages.len(), list.hold), (2, None));
     // 前の実行の会話は、起こし直せるのが bot を再開してからなので、利用者の発言も待つ。
+    // 本物のプールは、停止中の起動をこう断る。
+    h.runtime.0.lock().unwrap().fail_send = Some(deck_agent::AgentError::Fenced);
     h.emit(vec![in_state(&id, SessionState::Unknown)]);
-    let hold = queue(&h, &id).await.hold;
-    assert_eq!(hold, Some(WaitHold::BotStopped));
+    let list = queue(&h, &id).await;
+    let held = Some(WaitHold::BotStopped);
+    assert_eq!((list.messages.len(), list.hold), (2, held));
+}
+
+/// 統括 bot への利用者の発言は、bot を止めている間は渡らない。
+#[tokio::test]
+async fn a_message_to_the_bot_waits_until_it_resumes() {
+    let (h, _app, _id) = working().await;
+    let path = "/v2/coordinators/project-p/messages";
+    let dot = h.say(path, "進めて", "s1").await.session;
+    h.owned_state(&dot, SessionState::Working, SessionRole::Coordinator);
+    assert!(h.say(path, "これも", "s2").await.outcome.queued);
+    let queue = async || -> QueuedMessageList {
+        read(h.get("/v2/coordinators/project-p/queue").await).await
+    };
+    assert_eq!(queue().await.hold, None);
+    pause_bot(&h);
+    let list = queue().await;
+    let held = Some(WaitHold::BotStopped);
+    assert_eq!((list.messages.len(), list.hold), (1, held));
+}
+
+/// 採用を外した Track の会話は、枠が戻っても続けないので、待っているとは言わない。
+#[tokio::test]
+async fn a_limited_session_does_not_wait_after_its_track_goes_back_to_idea() {
+    let (h, _app, id) = working().await;
+    stop_by_limit(&h, &id, "t1");
+    assert_eq!(h.state().await.limit_waits.len(), 1);
+    let track = crate::limit_move::track_id(&h, 1).await;
+    let change = UpdateTrackRequest {
+        column: Some(Column::Idea),
+        ..track_change("idea")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &change).await).await;
+    assert!(h.state().await.limit_waits.is_empty());
 }
 
 /// 枠が戻るのを待つ会話は、状態の一覧で分かる。bot を止めている間は、カードも「戻ったら続ける」と言わない。

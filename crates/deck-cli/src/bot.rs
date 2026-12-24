@@ -16,13 +16,13 @@ use crate::weekly::short;
 use crate::{CliError, Endpoint, args};
 
 pub const BOT_USAGE: &str = "deck-cli bot [status] [--json] [--server <URL>]
-    bot が動いているか、止まっているか。止めた人、停止済みになるのを妨げているもの、残っている保護も出す。
+    bot が動いているか、止まっているか。止めた人、停止中になるのを妨げているもの、残っている保護も出す。
 
 deck-cli bot pause [--note <文>] [--yes] [--json] [--server <URL>]
-    bot を止める。動いている bot の作業が終わるのを待って「停止済み」になる。
+    bot を止める。動いている bot の作業が終わるのを待って「停止中」になる。
 
 deck-cli bot resume [--yes] [--json] [--server <URL>]
-    停止済みの bot を再開する。Deck の外で進めている作業が残っていないことを確かめてから使う。
+    停止中の bot を再開する。Deck の外で進めている作業が残っていないことを確かめてから使う。
 
 deck-cli bot cancel [--yes] [--json] [--server <URL>]
     止めている途中の停止を取り消す。終わりを確かめていない範囲では、bot は止まったままになる。
@@ -248,7 +248,10 @@ fn item_lines(item: &BotUnresolvedView, with_remedy: bool, lines: &mut Vec<Strin
     if let Some(session) = item.sessions.first().filter(|_| item.outside.is_empty()) {
         lines.push(format!("    会話：{}", session.0));
     }
-    if with_remedy && let Some(remedy) = item.remedy() {
+    // 画面から閉じる書き込みは、待っていても解けないことがある。止めている途中でも、解き方を出す。
+    if (with_remedy || item.closing.is_some())
+        && let Some(remedy) = item.remedy()
+    {
         lines.push(format!("    解き方：{remedy}"));
         if item.closing.is_some() {
             lines.push("    閉じるのは、画面の「bot の一時停止」から".into());
@@ -291,7 +294,7 @@ pub fn bot_lines(status: &BotControlStatus, offset_secs: i32) -> Vec<String> {
         }
     };
     section(
-        "停止済みになるのを妨げているもの".into(),
+        "停止中になるのを妨げているもの".into(),
         status.blocking().collect(),
         false,
     );
@@ -325,7 +328,9 @@ pub fn bot_lines(status: &BotControlStatus, offset_secs: i32) -> Vec<String> {
 mod tests {
     use std::cell::RefCell;
 
-    use deck_api::{ApiError, BotHandoffMode, BotHandoffView, BotScope, BotScopeKind, Timestamp};
+    use deck_api::{
+        ApiError, BotClosingView, BotHandoffMode, BotHandoffView, BotScope, BotScopeKind, Timestamp,
+    };
 
     use super::*;
 
@@ -581,14 +586,33 @@ mod tests {
                 "bot を止めています",
                 "止めたのは 12/13 00:00、画面 から",
                 "メモ：PR を手で直す",
-                "停止済みになるのを妨げているもの（1 件）",
+                "停止中になるのを妨げているもの（1 件）",
                 "  - まだ動いている作業がある（Deck 全体）",
-                "    終わったと確かめられれば、自動で停止済みになります。",
+                "    終わったと確かめられれば、自動で停止中になります。",
             ]
         );
         assert_eq!(
             bot_lines(&status(BotPhase::Running, 1), JST),
             ["bot は動いています"]
+        );
+        // 結果の分からない書き込みは、止めている途中でも、どこで閉じるかを出す。
+        pausing.unresolved = vec![BotUnresolvedView {
+            closing: Some(BotClosingView {
+                operation_id: "op-1".into(),
+                risk: "遅れて届くことがある".into(),
+                not_before: Timestamp::from_unix_secs(1_797_087_600).unwrap(),
+                seen: None,
+            }),
+            ..item("bot_pause_handoff_unresolved")
+        }];
+        let lines = bot_lines(&pausing, JST).join("\n");
+        assert!(
+            lines.contains("解き方：") && lines.contains("確かめてから閉じます"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("閉じるのは、画面の「bot の一時停止」から"),
+            "{lines}"
         );
         let mut held = status(BotPhase::Running, 1);
         held.unresolved = vec![item("bot_pause_manual_hold_required")];

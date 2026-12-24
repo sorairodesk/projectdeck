@@ -585,7 +585,7 @@ impl Control {
             BotAfterConflict::Moved
                 if op == BotOperation::CancelPause && now.phase == BotPhase::Paused =>
             {
-                warn("先に停止済みになったので、取り消しませんでした。".into())
+                warn("先に停止中になったので、取り消しませんでした。".into())
             }
             BotAfterConflict::Moved => warn(format!(
                 "ほかの操作が先に入ったので、行いませんでした。{}。",
@@ -689,7 +689,7 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
         if status.blocking().next().is_none() {
             texts.push("動いているものが残っていないか、確かめています…".into());
         }
-        texts.push("停止済みになるのを待ってから再開すると、新しい保護が残りません。".into());
+        texts.push("停止中になるのを待ってから再開すると、新しい保護が残りません。".into());
     }
     texts.extend(status.condition_texts());
     texts.extend(status.unknown_boots_text());
@@ -734,7 +734,7 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
     let late = status.late_auto_merge.iter();
     let listed = [
         (
-            "停止済みになるのを妨げているもの",
+            "停止中になるのを妨げているもの",
             items(&mut status.blocking(), false),
         ),
         ("残っている保護", items(&mut status.remaining(), true)),
@@ -1467,7 +1467,7 @@ mod tests {
         );
         assert_eq!(
             shown[1].title.as_deref(),
-            Some("停止済みになるのを妨げているもの（1 件）")
+            Some("停止中になるのを妨げているもの（1 件）")
         );
         assert!(!words.iter().any(|w| w.contains("確かめています")));
         now.unresolved.clear();

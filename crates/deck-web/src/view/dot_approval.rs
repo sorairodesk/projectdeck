@@ -106,7 +106,7 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
             })}
             {move || (go_ahead.get() && start_manual.get()).then(|| view! {
                 <p class="notice notice-amber" role="note" data-ui="go-ahead-overrides">
-                    "「使っていいよ」が ON の間は、「作業を始める」にチェックがあっても、bot は採用した（Todo に上げた）Track の Issue の作業を判断待ちなしで始めます。承認を待たせたいときは、上のメニューの「開発に使う端末」で携帯の印を OFF にしてください。"
+                    "「使っていいよ」が ON の間は、「作業を始める」にチェックがあっても、bot は採用した（Todo に上げた）Track の Issue の作業を判断待ちなしで始めます。承認を待たせたいときは、「その他」の「開発に使う端末」で携帯の印を OFF にしてください。"
                 </p>
             })}
             {DotWriteKind::ALL

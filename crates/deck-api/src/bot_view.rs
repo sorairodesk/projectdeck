@@ -120,20 +120,20 @@ impl BotUnresolvedView {
             return match code {
                 MANUAL_HOLD => far,
                 _ => {
-                    far + "待っても停止済みになりません。停止を取り消し、残った保護を解くと片付きます。"
+                    far + "待っても停止中になりません。停止を取り消し、残った保護を解くと片付きます。"
                 }
             };
         }
         match code {
             "bot_pause_stop_evidence_timeout" | "bot_pause_prior_boot_alive" => {
-                "終わったと確かめられれば、自動で停止済みになります。".into()
+                "終わったと確かめられれば、自動で停止中になります。".into()
             }
             "bot_pause_stop_registration_missing" | "bot_pause_stop_registration_failed" => {
                 "Deck に、この作業を始めた記録がありません。しばらく待っても消えなければ、停止を取り消してください。"
                     .into()
             }
             UNSUPERVISED => {
-                "この PC には、作業の終わりを確かめる設定がないので、待っても停止済みになりません。PC を再起動すると\
+                "この PC には、作業の終わりを確かめる設定がないので、待っても停止中になりません。PC を再起動すると\
                  解けます（設定は docs/release-switch.md の「bot の停止を最後まで進める設定」）。"
                     .into()
             }
@@ -442,7 +442,7 @@ impl BotControlStatus {
             BotOperation::CancelPause => {
                 let scopes = self.cancel_scopes();
                 let mut lines = vec![
-                    "急がなければ、停止済みになるのを待ってから再開するほうが安全です。新しい保護が残りません。"
+                    "急がなければ、停止中になるのを待ってから再開するほうが安全です。新しい保護が残りません。"
                         .to_owned(),
                 ];
                 if scopes.is_empty() {
@@ -902,7 +902,7 @@ mod tests {
             let mut far = item(None, code, Some(true));
             far.outside = vec!["far".into()];
             let text = far.explain();
-            assert!(text.contains("待っても停止済みになりません"), "{code}");
+            assert!(text.contains("待っても停止中になりません"), "{code}");
             assert!(text.contains("停止を取り消し"), "{code}");
             assert!(!text.contains("再起動"), "{code}");
         }
