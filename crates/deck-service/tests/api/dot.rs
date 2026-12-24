@@ -6369,3 +6369,56 @@ async fn a_pr_of_a_stopped_track_without_a_writer_waits_for_the_user() {
     notice_rounds_with_idle_dots(&h);
     assert_eq!(asked(&h), 1);
 }
+
+/// 差し戻したレビュー。
+fn declined_review(head: &str) -> DeckEvent {
+    DeckEvent::PrReviewUpdated(PrReview {
+        id: PrReviewId(format!("review-{head}")),
+        project: ProjectId("p".into()),
+        pr: item(7),
+        title: "PR".into(),
+        url: String::new(),
+        base: "develop".into(),
+        head_sha: head.into(),
+        state: PrReviewState::Declined,
+        review: Some(format!("{head} の直す点")),
+        basis: None,
+        judgment: None,
+        entry: None,
+        message: None,
+        text_print: None,
+        started_at: at(T0),
+        updated_at: at(T0),
+    })
+}
+
+/// 止めている間に待たせた差し戻しは、再開したら今の head の分だけ届く。その前に merge されたら、もう届かない。
+#[tokio::test]
+async fn held_reviews_are_told_only_while_they_still_matter() {
+    for merged in [false, true] {
+        let (h, session, mut work) = fix_loop_harness(Default::default(), None).await;
+        stop_by_failures(&h, &session);
+        h.owned_state(&session, SessionState::Failed, SessionRole::Work);
+        for head in ["1111111aaa", "2222222aaa"] {
+            work.pr.as_mut().unwrap().head_sha = Some(head.into());
+            h.emit(vec![
+                DeckEvent::WorkUpdated(work.clone()),
+                declined_review(head),
+            ]);
+            notice_rounds_with_idle_dots(&h);
+        }
+        if merged {
+            work.pr.as_mut().unwrap().state = PrState::Merged;
+            h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+            h.service.start_ready_tracks().unwrap();
+            assert!(h.state().await.attention.is_empty(), "merge で止めが解ける");
+        } else {
+            resume_stopped_track(&h).await;
+        }
+        notice_rounds_with_idle_dots(&h);
+        let texts = worker_notices(&h);
+        let count = |what: &str| -> usize { texts.iter().map(|t| t.matches(what).count()).sum() };
+        assert_eq!(count("1111111aaa の直す点"), 0, "{merged}: {texts:?}");
+        assert_eq!(count("2222222aaa の直す点"), usize::from(!merged));
+    }
+}

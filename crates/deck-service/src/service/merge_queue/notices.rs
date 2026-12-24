@@ -531,6 +531,35 @@ fn works_merged(state: &StoredState, pr: &GitHubItem) -> bool {
     })
 }
 
+/// PR がもう merge か close されたか。開いた値の作業が1つでもあるか、どの作業にもなければ `false`。
+fn pr_over(state: &StoredState, pr: &GitHubItem) -> bool {
+    let mut found = state.works.iter().filter_map(|w| {
+        let this = w.pr.as_ref()?;
+        (this.number == pr.number().0 && same_repo(&w.work.repo, pr.repo())).then_some(this.state)
+    });
+    let over = |state| matches!(state, PrState::Merged | PrState::Closed);
+    found.next().is_some_and(over) && found.all(over)
+}
+
+/// 差し戻しの知らせで、PR の head がもうそのレビューのものでないか。
+fn past_review(state: &StoredState, notice: &PrNotice) -> bool {
+    let NoticeTarget::Pr(pr) = &notice.target else {
+        return false;
+    };
+    let prefix = format!("review-declined:{}:", repo_key(pr));
+    let Some(head) = notice.key.strip_prefix(&prefix) else {
+        return false;
+    };
+    let mut heads = state.works.iter().filter_map(|w| {
+        let this = w.pr.as_ref()?;
+        let same = this.number == pr.number().0 && same_repo(&w.work.repo, pr.repo());
+        this.head_sha.as_deref().filter(|_| same)
+    });
+    heads
+        .next()
+        .is_some_and(|now| !head.starts_with(now) && heads.all(|now| !head.starts_with(now)))
+}
+
 /// 知らせる先を書いている、Deck が持つ作業セッション（終わったものを除く）。保存の順。
 pub(crate) fn writers<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<&'a AgentSession> {
     let (works, tracks): (Vec<&WorkRef>, Vec<TrackId>) = match target {
@@ -941,11 +970,22 @@ impl Service {
             if !self.bot.gate.allows(&BotTarget::of(&repos)) {
                 continue;
             }
+            // もう merge か close された PR の直しは頼まない。待たせている間に終わったもの（#1593）。開き直せば頼む。
+            if !notice.to_worker_dot
+                && let NoticeTarget::Pr(pr) = &notice.target
+                && pr_over(&state, pr)
+            {
+                continue;
+            }
             // 失敗が続いて止めている Track の作業への知らせも、再開するまで同じ扱いにする。落ちた検査を読む前に
             // 見ないと、渡せないまま回のたびに読み直す（#1052）。CI が通ったら、直しを止めた判断待ちだけは閉じる。
             if !notice.to_worker_dot && self.target_stopped(&state, &notice.target) {
                 if let Some(FixMark::Passed { pr, .. }) = &notice.fix {
                     self.fix_passed_unsaid(pr, now);
+                }
+                // 待たせている間に push があれば、前の head の差し戻しはもう要らない。
+                if past_review(&state, &notice) {
+                    lock(&self.pr_notices).mark_seen(&notice.key);
                 }
                 continue;
             }
