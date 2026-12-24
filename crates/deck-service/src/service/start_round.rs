@@ -315,10 +315,11 @@ impl Service {
         let ended = {
             let mut waits = lock(&self.start_waits);
             let project = waits.wait(track).map(|wait| wait.project.clone());
-            let waited = waits.finish(track, false, self.clock.now());
-            // Done に入れてから戻せば、同じ頼みで始まる。
+            // Done に入れてから戻せば、同じ頼みで始まる（1件ずつの許可は、Done で切れる）。
             let kept = |t: &Track| t.archived_at.is_none() && track_order::pending_auto(t);
-            if !found.is_some_and(kept) {
+            let kept = found.is_some_and(kept);
+            let waited = waits.finish(track, kept, self.clock.now());
+            if !kept {
                 waits.drop_asked(track);
             }
             project.map(|project| (project, waited))
@@ -352,7 +353,7 @@ impl Service {
     }
 
     /// `track` に書いた自動の開始の設定に、利用者が決めた印を付ける。自動の開始を待たない設定なら印を外す。書いたあとに
-    /// 設定が変わっていれば（再送など）、何もしない。`work` を省くと、始める Issue（つないだ最初のもの）に結ぶ。
+    /// 設定が変わっていれば（再送など）、何もしない。`work` を省くと、始める Issue（bot が頼んだもの、なければつないだ最初のもの）に結ぶ。
     pub(super) fn mark_start(&self, track: &Track, by: MarkedBy, work: Option<&WorkRef>) {
         let id = &track.id;
         let state = match lock(&self.inner).store.state() {
@@ -380,6 +381,7 @@ impl Service {
         }
         let work = work
             .cloned()
+            .or_else(|| waits.own_work(found).cloned())
             .or_else(|| track_order::work_of(found, &state));
         let prompt = found.auto_start.as_ref();
         let prompt = prompt.and_then(|auto| auto.prompt.as_deref());

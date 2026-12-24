@@ -161,6 +161,7 @@ struct Kept {
     added: Option<Vec<TrackId>>,
     #[serde(
         default,
+        alias = "unasked",
         deserialize_with = "known",
         skip_serializing_if = "Option::is_none"
     )]
@@ -349,6 +350,8 @@ impl StartWaits {
         let auto = track.auto_start.as_ref();
         let prompt = fingerprint(auto.and_then(|auto| auto.prompt.as_deref()));
         self.change(&track.id, |kept| {
+            // 前に別の Issue へ付けた印は、この頼みのものではない。
+            kept.mark.take_if(|mark| &mark.work != work);
             kept.asked = Some(Asked {
                 work: Some(work.clone()),
                 unasked,
@@ -427,12 +430,23 @@ impl StartWaits {
     /// 利用者が「作業を始める」を1件ずつ許可した自動の開始なら、許可した Issue。許可してから指示が変わったか、
     /// その Issue が Track から外れていれば `None`。
     pub(super) fn approved(&self, track: &Track) -> Option<&WorkRef> {
+        let mark = self.mark_of(track)?;
+        (mark.by == MarkedBy::UserApproved).then_some(&mark.work)
+    }
+
+    /// `track` の今の自動の開始に効いている、利用者の印。
+    fn mark_of(&self, track: &Track) -> Option<&Mark> {
         let mark = self.tracks.get(&track.id)?.mark.as_ref()?;
         let auto = track.auto_start.as_ref()?;
-        (mark.by == MarkedBy::UserApproved
-            && linked(track, &mark.work)
-            && mark.prompt == fingerprint(auto.prompt.as_deref()))
-        .then_some(&mark.work)
+        (linked(track, &mark.work) && mark.prompt == fingerprint(auto.prompt.as_deref()))
+            .then_some(mark)
+    }
+
+    /// `track` の今の自動の開始が始める Issue。bot が頼んだもの、利用者が決めたもの。控えがなければ `None`（つないだ最初の
+    /// Issue で始める）。
+    pub(super) fn own_work(&self, track: &Track) -> Option<&WorkRef> {
+        let asked = self.asked_work(track);
+        asked.or_else(|| Some(&self.mark_of(track)?.work))
     }
 
     /// `track` の `work` を `prompt` で始める待ちに、効いている印。

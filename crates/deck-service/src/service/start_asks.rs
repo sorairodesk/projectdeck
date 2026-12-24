@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use super::attention_stale::unneeded;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{Gate, adopted_work};
-use super::start_queue::one_line;
+use super::start_queue::{one_line, started_meanwhile};
 use super::start_round::waits_auto;
 use super::start_waits::MarkedBy;
 use super::{Service, charter, invalid, lock, track_order};
@@ -93,6 +93,8 @@ pub(super) struct Held {
     prompt: Option<String>,
     pub(super) place: Place,
     pub(super) permit: Permit,
+    /// 枠切れで止まった会話の続きも兼ねる。
+    continues: bool,
 }
 
 impl Held {
@@ -116,12 +118,16 @@ fn ask_item(held: &Held, now: Timestamp) -> AttentionItem {
     if shown.len() < prompt.len() {
         shown.push('…');
     }
+    let also = match held.continues {
+        true => "「待ちをやめる」を選ぶと、利用枠が切れて止まった前の会話の続きも止まります。",
+        false => "",
+    };
     AttentionItem {
         id: AttentionId(format!("{}{:x}", held.head(), now.unix_secs())),
         kind: AttentionKind::Decision,
         status: AttentionStatus::Open,
         ask: format!(
-            "待っていた Track「{}」の作業を、順番が来たら始めてよいですか。頼まれたときの許しが切れたか、企画の設定が「手動」なので、止めています。",
+            "待っていた Track「{}」の作業を、順番が来たら始めてよいですか。頼まれたときの許しが切れたか、企画の設定が「手動」なので、止めています。{also}",
             held.title
         ),
         options: vec![START_OPTION.into(), DROP_OPTION.into()],
@@ -185,8 +191,8 @@ impl Service {
         let prompt = auto.prompt.clone();
         let (work, user) = {
             let waits = lock(&self.start_waits);
-            let asked = waits.approved(track).or_else(|| waits.asked_work(track));
-            let work = asked
+            let work = waits
+                .own_work(track)
                 .cloned()
                 .or_else(|| track_order::work_of(track, state))?;
             let user = waits.marked(&track.id, &work, prompt.as_deref());
@@ -200,6 +206,7 @@ impl Service {
             work,
             prompt,
             place: Place::Auto,
+            continues: false,
         })
     }
 
@@ -207,6 +214,7 @@ impl Service {
     pub(super) fn held_queued(&self, state: &StoredState, track: &Track) -> Option<Held> {
         let (work, prompt, by_user) = lock(&self.start_queue).asked(&track.id)?;
         let user = by_user.then_some(MarkedBy::UserApproved);
+        let continues = lock(&self.start_queue).continues(&track.id);
         Some(Held {
             track: track.id.clone(),
             title: track.title.clone(),
@@ -215,6 +223,7 @@ impl Service {
             work,
             prompt: Some(prompt),
             place: Place::Queue,
+            continues,
         })
     }
 
@@ -433,6 +442,10 @@ impl Service {
             return Ok(());
         };
         for held in same {
+            // 答える間に採用をやめていれば、許可にしない。Todo に戻したときに、また聞く。
+            if starts && held.permit == Permit::NotAdopted {
+                continue;
+            }
             match (starts, held.place) {
                 (true, Place::Auto) => {
                     self.mark_start(track, MarkedBy::UserApproved, Some(&held.work));
@@ -480,7 +493,7 @@ impl Service {
     }
 }
 
-/// `since` のあとに始まった、`work` の作業のセッション。
+/// `since` のあとに始まった、`work` の作業のセッション。始めてすぐ失敗したものは数えない。
 pub(super) fn begun_since(
     state: &StoredState,
     work: &WorkRef,
@@ -495,7 +508,7 @@ pub(super) fn begun_since(
         .sessions
         .iter()
         .filter(|s| s.role == Some(SessionRole::Work))
-        .filter(|s| s.started_at.is_some_and(|at| at > since))
+        .filter(|s| s.started_at.is_some_and(|at| at > since) && started_meanwhile(s, since))
         .find(|s| on_work(s))
         .map(|s| s.id.clone())
 }

@@ -366,6 +366,11 @@ impl StartQueue {
         Some((work.clone(), prompt.clone(), by_user))
     }
 
+    /// 待っている `track` の頼みが、枠切れで止まった会話の続きも兼ねるか。
+    pub(super) fn continues(&self, track: &TrackId) -> bool {
+        self.get(track).is_some_and(|w| w.moved_from.is_some())
+    }
+
     /// 待っている `track` の頼みを、もう始めなくてよいか。
     pub(super) fn is_over(&self, state: &StoredState, track: &TrackId) -> bool {
         let waiting = self.get(track);
@@ -629,7 +634,7 @@ pub(super) fn work_sessions<'a>(state: &'a StoredState, track: &Track) -> Vec<&'
 
 /// 待つ間に始まった作業か。もう終わったものは、待ち始めたあとに始まって最後まで進んだものだけを数える（前に
 /// 終わった作業のある Issue をつないだときと、始めてすぐ失敗したときに、待ちを消さない）。
-fn started_meanwhile(session: &AgentSession, since: Timestamp) -> bool {
+pub(super) fn started_meanwhile(session: &AgentSession, since: Timestamp) -> bool {
     !is_ended(session.state)
         || (session.state == SessionState::Done && session.started_at.is_some_and(|at| at >= since))
 }
@@ -718,7 +723,7 @@ fn wait_label(reason: StartWait, cap: Option<u32>) -> String {
         StartWait::Usage => "Claude の利用枠の戻り待ち（戻ったら自動で開始）",
         StartWait::Budget => "予算の決まりで待っている（判断待ちで答えられる）",
         StartWait::Approval => "承認を待っています（判断待ちで答えられる）",
-        StartWait::NotAdopted => "Todo にすると自動で開始",
+        StartWait::NotAdopted => "採用待ち（Todo にすると自動で開始）",
         StartWait::Before | StartWait::Lane | StartWait::Host => {
             "ホストの空き待ち（空いたら自動で開始）"
         }
@@ -1285,15 +1290,10 @@ impl Service {
                 Some(session) => {
                     // 始める番の来ていた自動の開始は、この頼みで済んだ。残すと、次の見回りで古い指示も届く。採用だけを
                     // 待っていたものも、利用者が許可したこの頼みで済む。止まった会話の続きは頼みではないので、自動の開始の
-                    // 指示はそのあとに送る。利用者が付けた自動の開始は、つないだ最初の
-                    // Issue の作業なので、別の Issue の頼みでは済まない（区画待ちで Deck が付けたものは、頼まれた Issue のもの）。
-                    let prompt = track.auto_start.as_ref().and_then(|a| a.prompt.as_deref());
-                    let users = |first: &WorkRef| {
-                        let by = lock(&self.start_waits).marked(&track.id, first, prompt);
-                        by == Some(MarkedBy::UserSet)
-                    };
-                    let first = track_order::work_of(track, &state);
-                    let same = first.is_none_or(|first| &first == work || !users(&first));
+                    // 指示はそのあとに送る。別の Issue を始める自動の開始は、
+                    // この頼みでは済まない。
+                    let own = lock(&self.start_waits).own_work(track).cloned();
+                    let same = own.is_none_or(|own| &own == work);
                     if asked && same && track_order::turn_has_come(track, &state) {
                         let outcome = AutoStarted {
                             at: now,
@@ -1526,6 +1526,48 @@ mod tests {
         lock(&service.track_attempts).test_stop(&id, false);
         service.start_round(runtime.as_mut()).unwrap();
         assert!(!lock(&service.start_queue).contains(&id), "解けたら見る");
+    }
+
+    /// 失敗が続いて止めている Track の待ちは、許しがなくなっても聞かない。再開したら聞く（#236）。
+    #[test]
+    fn a_stopped_track_is_not_asked_about_until_the_user_resumes_it() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let id = TrackId("t".into());
+        let mut item = waiting("t", 0, "始める");
+        item.allowed = None;
+        let DotWrite::StartSession { work, .. } = &item.write else {
+            unreachable!()
+        };
+        let mut own = track("t", None);
+        own.links = vec![deck_api::TrackLink {
+            item: deck_api::TrackItem::Issue(deck_api::GitHubItem::new(
+                work.repo.clone(),
+                work.issue,
+            )),
+            origin: deck_api::LinkOrigin::Auto,
+        }];
+        {
+            let mut inner = lock(&service.inner);
+            let event = deck_api::DeckEvent::TrackUpdated(own);
+            service.record(&mut inner, at(0), event).unwrap();
+        }
+        lock(&service.start_queue).push(item);
+        lock(&service.track_attempts).test_stop(&id, true);
+        let asked = || {
+            let mut runtime = lock(&service.runtime);
+            service.start_round(runtime.as_mut()).unwrap();
+            let open = lock(&service.inner).store.state().unwrap().open_attention;
+            let asks = open
+                .iter()
+                .filter(|item| super::super::start_asks::is_start_wait_ask(&item.id));
+            let reason = lock(&service.start_waits).wait(&id).map(|wait| wait.reason);
+            (asks.count(), reason)
+        };
+        assert_eq!(asked(), (0, Some(StartWait::Failures)));
+        lock(&service.track_attempts).test_stop(&id, false);
+        assert_eq!(asked(), (1, Some(StartWait::Approval)));
+        assert!(lock(&service.start_queue).contains(&id));
     }
 
     #[test]

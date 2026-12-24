@@ -1,8 +1,10 @@
 //! 待っている作業に今の決まりを当て直し、許しがなければ止めて1回だけ聞く（#236）。
 
+use deck_agent::RateLimitKind;
 use serde_json::json;
 
 use crate::common::*;
+use crate::limit_move::{HERE, TEAM_FIRST, ask_start, deck_with, limit, started, stop_by_limit};
 use crate::limit_resume::{start_issue, two_issues};
 use crate::start_queue::*;
 
@@ -413,6 +415,167 @@ async fn at_night_the_wait_goes_on_and_is_listed_in_the_morning() {
     waits.only_ask().await;
 }
 
+/// 問いは「判断待ちが多い」に数えない。数えると、夜の許しで始められる作業まで、答えるまで止まる。
+#[tokio::test]
+async fn the_ask_does_not_hold_the_project() {
+    let waits = Waits::at(Place::Lane).await;
+    let h = &waits.h;
+    let limit = SetAttentionLimitRequest {
+        project: ProjectId("p".into()),
+        hold_limit: Some(1),
+        daily_target: None,
+        idempotency_key: key("limit"),
+    };
+    let _: AttentionLimits = read(h.post("/v2/attention-limits", &limit).await).await;
+    mode(h, ApprovalMode::Manual, "manual").await;
+    look(h, 1);
+    waits.only_ask().await;
+    crate::overnight::night_until(h, T0 + 3_600);
+    waits.free().await;
+    look(h, 2);
+    assert_eq!(waits.started(), 1);
+}
+
+/// #1 と #3 の Track で、bot の頼んだ #3 が、#2 の持つ区画を待っている Deck。
+async fn third_issue_waits() -> (Harness, Router, TrackId) {
+    let (h, app) = open_queue(devices()).await;
+    monitor(&h, ROOMY);
+    let track = two_issues(&h).await;
+    let holder = Waits::ask(&h, &app, Place::Lane, 2).await;
+    put_state(&h, &started_session(&holder), SessionState::Working);
+    let mut own = card_of(&h.state().await, 1).track;
+    own.lanes = vec!["tracks".into()];
+    h.emit(vec![DeckEvent::TrackUpdated(own)]);
+    let held = start_issue(&app, &track, 3, "opus").await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    assert_eq!(shown(&h).await.waits[0].issue, "o/r#3");
+    (h, app, track)
+}
+
+/// 答えを待つ間に、同じ Track の別の Issue が始まっても、待ちと問いは残り、許可すれば始まる。
+#[tokio::test]
+async fn another_issue_of_the_track_does_not_end_the_wait() {
+    let (h, app, track) = third_issue_waits().await;
+    mode(&h, ApprovalMode::Manual, "manual").await;
+    move_to(&h, 2, Column::Done, "done-2").await;
+    look(&h, 1);
+    let ask = asks(&h).await.remove(0);
+    let other = start_issue(&app, &track, 1, "opus").await;
+    let id = AttentionId(other["attention"].as_str().unwrap().into());
+    assert!(
+        answer(&h, &id, allow(), "allow")
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(starts(&h, "#1 を実装する").len(), 1);
+    look(&h, 2);
+    let open: Vec<_> = asks(&h).await.into_iter().map(|item| item.id).collect();
+    assert_eq!(open, std::slice::from_ref(&ask.id));
+    assert!(starts(&h, "#3 を実装する").is_empty());
+    let yes = answer(&h, &ask.id, pick(0), "yes").await;
+    assert!(yes.status().is_success());
+    look(&h, 2);
+    assert_eq!(starts(&h, "#3 を実装する").len(), 1);
+}
+
+/// 利用者が画面で順番だけを保存し直しても、頼まれた Issue で始まる。
+#[tokio::test]
+async fn saving_the_order_again_keeps_the_issue() {
+    let (h, _app, track) = third_issue_waits().await;
+    mode(&h, ApprovalMode::Manual, "manual").await;
+    for k in ["save-1", "save-2"] {
+        let again = SetTrackAfterRequest {
+            after: vec![TrackId(track_id(&h, 2).await)],
+            auto_start: true,
+            prompt: Some("#3 を実装する".into()),
+            idempotency_key: key(k),
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{track}/after"), &again).await).await;
+        let wait = shown(&h).await.waits.remove(0);
+        assert_eq!(wait.issue, "o/r#3");
+        assert_eq!(wait.basis, Some(ActBasis::UserSet));
+    }
+    // Done に入れて戻しても、利用者が決めたもののまま。
+    move_to(&h, 1, Column::Done, "done-1").await;
+    look(&h, 1);
+    move_to(&h, 1, Column::Todo, "todo-1").await;
+    move_to(&h, 2, Column::Done, "done-2").await;
+    look(&h, 2);
+    assert!(asks(&h).await.is_empty());
+    let state = h.state().await;
+    let bound = |issue| {
+        let target = BindingTarget::Work(work_ref(issue));
+        state.bindings.iter().filter(|b| b.target == target).count()
+    };
+    assert_eq!((bound(3), bound(1)), (1, 0));
+}
+
+/// 利用枠が切れて止まった作業の続きは、「手動」でも聞かずに次のアカウントで続ける。bot が頼み直して待っているものは
+/// 聞き、やめれば、止まった会話の続きもやめる。
+#[tokio::test]
+async fn a_continuation_after_a_limit_is_not_a_new_start() {
+    let (h, app) = deck_with(TEAM_FIRST, 1, None).await;
+    let first = started(&h, &app, 1, "opus").await;
+    mode(&h, ApprovalMode::Manual, "manual").await;
+    stop_by_limit(&h, &first, "t1");
+    crate::limit_move::look(&h);
+    assert_eq!(crate::limit_move::starts(&h).len(), 2);
+    assert!(asks(&h).await.is_empty());
+
+    let (h, app) = deck_with(TEAM_FIRST, 1, None).await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    let opus = limit(&h, RateLimitKind::Opus, 3_600);
+    h.service
+        .note_claude_account_limit(None, &HostId(HERE.into()), opus);
+    let held = ask_start(&h, &app, 1, "opus").await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    mode(&h, ApprovalMode::Manual, "manual").await;
+    look(&h, 2);
+    let ask = asks(&h).await.remove(0);
+    assert!(
+        ask.ask.contains("前の会話の続きも止まります"),
+        "{}",
+        ask.ask
+    );
+    let no = answer(&h, &ask.id, pick(1), "no").await;
+    assert!(no.status().is_success());
+    h.advance(3_700);
+    look(&h, 3);
+    assert_eq!(crate::limit_move::starts(&h).len(), 1);
+    assert!(asks(&h).await.is_empty());
+}
+
+/// 聞いたあとで指示が変わったか、採用をやめた待ちには、前の問いへの「始めてよい」は効かない。
+#[tokio::test]
+async fn a_yes_does_not_reach_a_changed_wait() {
+    for idea in [false, true] {
+        let waits = Waits::at(Place::Lane).await;
+        let h = &waits.h;
+        mode(h, ApprovalMode::Manual, "manual").await;
+        look(h, 1);
+        if idea {
+            move_to(h, 2, Column::Idea, "idea").await;
+        } else {
+            let mut track = card_of(&h.state().await, 2).track;
+            track.auto_start.as_mut().unwrap().prompt = Some("別の指示".into());
+            h.emit(vec![DeckEvent::TrackUpdated(track)]);
+        }
+        assert!(waits.answer(pick(0), "yes").await.status().is_success());
+        waits.free().await;
+        look(h, 2);
+        assert_eq!(
+            h.launched()
+                .iter()
+                .filter(|s| s.role == SessionRole::Work)
+                .count(),
+            1
+        );
+        assert_eq!(asks(h).await.len(), usize::from(!idea), "{idea}");
+    }
+}
+
 /// 聞いている間に、利用者が画面からその作業を始めたら、閉じて二度と聞かず、もう1つは始めない。
 #[tokio::test]
 async fn work_the_user_started_meanwhile_is_not_asked() {
@@ -443,17 +606,7 @@ async fn work_the_user_started_meanwhile_is_not_asked() {
 /// 区画を待った作業も、頼まれた Issue で始まる（Track の最初の Issue ではなく）。
 #[tokio::test]
 async fn the_issue_that_was_asked_for_is_the_one_that_starts() {
-    let (h, app) = open_queue(devices()).await;
-    monitor(&h, ROOMY);
-    let track = two_issues(&h).await;
-    let holder = Waits::ask(&h, &app, Place::Lane, 2).await;
-    put_state(&h, &started_session(&holder), SessionState::Working);
-    let mut own = card_of(&h.state().await, 1).track;
-    own.lanes = vec!["tracks".into()];
-    h.emit(vec![DeckEvent::TrackUpdated(own)]);
-    let held = start_issue(&app, &track, 3, "opus").await;
-    assert_eq!(held["status"], "waiting", "{held}");
-    assert_eq!(shown(&h).await.waits[0].issue, "o/r#3");
+    let (h, _app, _) = third_issue_waits().await;
     move_to(&h, 2, Column::Done, "done-2").await;
     look(&h, 2);
     let state = h.state().await;
