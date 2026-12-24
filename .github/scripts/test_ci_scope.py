@@ -208,6 +208,8 @@ class Readers(unittest.TestCase):
     # 道のりの形をしているが、読まずに文字として使っているもの（試験の見本など）。
     WORDS = {
         ("deck-service", "docs/attention.md"),
+        # 作業の worktree の中の道のり。このリポジトリのものは読まない。
+        ("deck-service", ".deck/hooks.json"),
         ("deck-service", "apps/apple/DeckKit/Tests/DeckKitTests/ClientTests.swift"),
         ("deck-service", "apps/apple/DeckKit/Sources/DeckKit/Generated/DeckApi.swift"),
     }

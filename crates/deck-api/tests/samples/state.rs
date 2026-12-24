@@ -103,6 +103,8 @@ pub fn cases() -> Vec<Case> {
                     seq: 41,
                     at: at("2026-12-01T09:27:00Z"),
                 }],
+                // Swift の型には書き出さないので、両方で読む見本には入れない（形は `src/steps.rs` の試験が見る）。
+                steps: Vec::new(),
             },
         ),
         case(

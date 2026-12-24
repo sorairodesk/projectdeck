@@ -825,15 +825,18 @@ impl Service {
             )?;
             self.publish(&inner, rev, count)?;
             drop(inner);
-            self.post_move_reason(&write, now);
+            // 理由の投稿は、番号を決めるために `runtime` のロックを自分で取る。持ったまま呼ぶと、
+            // 自分を待って止まり、あとの書き込みも全部止まる。
+            drop(runtime);
+            self.post_move_reason(&write, rev);
             return Ok(value);
         }
         self.process_dot_write(runtime.as_mut(), &write, Some(coordinator))
     }
 
     /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
-    /// 動かしたことは取り消さない。
-    fn post_move_reason(&self, write: &DotWrite, now: Timestamp) {
+    /// 動かしたことは取り消さない。`runtime` と `inner` のロックを持たずに呼ぶ。
+    fn post_move_reason(&self, write: &DotWrite, rev: Rev) {
         let DotWrite::MoveTrack {
             track,
             from,
@@ -859,7 +862,8 @@ impl Service {
             tracks::column_name(*from),
             tracks::column_name(*to)
         );
-        let key = format!("move:{}", now.unix_secs());
+        // 時刻だと、同じ秒に2度動かしたときに鍵が重なり、2度目の理由が書けない。
+        let key = format!("move:{}", rev.0);
         if let Err(error) = self.post_milestone(&state, found, &text, &key) {
             eprintln!(
                 "deck-service: Track {track} の理由を書けない: {}",

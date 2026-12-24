@@ -30,6 +30,28 @@ pub struct SaidGistPage {
     pub has_more: bool,
 }
 
+/// ツールの呼び出し1つ（[`DeckStore::tool_calls`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    /// 呼び出しのある発言の `seq`。
+    pub seq: u32,
+    pub turn_id: Option<TurnId>,
+    pub tool_use_id: String,
+    pub name: String,
+    /// 入力（JSON の文字列）。
+    pub input: String,
+}
+
+/// ツールの結果1つ（[`DeckStore::tool_outputs`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    /// 結果のある発言の `seq`。
+    pub seq: u32,
+    pub tool_use_id: String,
+    pub is_error: bool,
+    pub text: String,
+}
+
 /// [`DeckStore::session_moved_at`] がさかのぼる版の数。動きに数えない版（観測の時刻と新しさだけ、
 /// 名前などの設定だけが変わった版、再起動で状態を `unknown` にした版）がこれより続けば、調べたうち
 /// いちばん古い版の時刻にする。そのとき実際に動いた時刻はそれより前かもしれない（動きがない時間は
@@ -999,11 +1021,26 @@ pub trait DeckStore:
         session: &SessionId,
         query: &MessagePageQuery,
     ) -> Result<SaidGistPage, StoreError>;
-    /// `sessions` のそれぞれの、最新の発言の `seq`。発言のないセッションは入れない。
-    fn latest_message_seqs(
+    /// セッションの本体（サブエージェントの中を除く）が呼んだツールのうち、名前が `names` のもの。発言の
+    /// 順。`after` があれば、その `seq` より後の発言だけを見る。
+    fn tool_calls(
+        &self,
+        session: &SessionId,
+        names: &[&str],
+        after: Option<u32>,
+    ) -> Result<Vec<ToolCall>, StoreError>;
+    /// 呼び出し `calls`（`tool_use_id`）の結果。発言の順。`after` は [`DeckStore::tool_calls`] と同じ。
+    fn tool_outputs(
+        &self,
+        session: &SessionId,
+        calls: &[String],
+        after: Option<u32>,
+    ) -> Result<Vec<ToolOutput>, StoreError>;
+    /// `sessions` のそれぞれの、最新の発言の `seq` と時刻。発言のないセッションは入れない。
+    fn latest_messages(
         &self,
         sessions: &[SessionId],
-    ) -> Result<HashMap<SessionId, u32>, StoreError>;
+    ) -> Result<HashMap<SessionId, (u32, Timestamp)>, StoreError>;
     /// `[since, until)` の間に終わったターンを、終わった時刻と組にして古い順に読む。費用の台帳（#229）
     /// が使う。ターンの記録は消さないので、昔の期間も同じ答えになる。
     fn finished_turns(

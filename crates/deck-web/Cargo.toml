@@ -95,3 +95,8 @@ workspace = true
 # 画面ごとに WASM を分ける（#520）。`build.sh` が wasm-split-cli のあるときにだけ付ける。
 # 付けたビルドは wasm-split-cli を通さないと動かない（分けた画面を外から読む形になる）。
 split = []
+
+# Deck 自身のプレビュー（#1225）。中の試験を `cargo test` で走らせる（example の試験は既定では走らない）。
+[[example]]
+name = "preview"
+test = true

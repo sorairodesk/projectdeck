@@ -19,6 +19,7 @@ const DETAIL_FRESH_SECS: i64 = 60;
 impl Service {
     pub fn snapshot(&self) -> Result<StateSnapshot, ApiError> {
         let now = self.clock.now();
+        self.read_steps(now)?;
         let mut inner = lock(&self.inner);
         self.refresh_locked(&mut inner, now)?;
         let mut state = inner.store.state()?;
@@ -63,8 +64,11 @@ impl Service {
                     .get()
                     .is_some_and(|queue| queue.is_open_pr(pr))
             });
-        let Inner { store, said, .. } = &mut *inner;
+        let Inner {
+            store, said, steps, ..
+        } = &mut *inner;
         let said = said.said(&**store, &state.sessions);
+        let steps = steps.steps(&**store, &state.sessions, now);
         let columns = WorkColumns::of(&state.tracks);
         state.works.iter_mut().for_each(|work| columns.show(work));
         Ok(StateSnapshot {
@@ -83,6 +87,7 @@ impl Service {
             merge_queue,
             pr_reviews,
             said,
+            steps,
         })
     }
 

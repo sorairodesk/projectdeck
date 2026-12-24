@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
-    ApprovalMode, AttentionId, AttentionItem, AttentionStatus, CoordinatorId, DeckEvent,
-    EventEnvelope, GitHubItem, IdempotencyKey, MessagePage, MessagePageQuery, ProgressReport,
-    ProjectId, ProjectMod, QueuedMessageId, ReportId, Rev, SessionId, SessionObservation, ThreadId,
-    ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, TimelineEntry, TimelinePage,
-    TimelineQuery, Timestamp, UiNote, UiNoteId,
+    ApprovalMode, AttentionId, AttentionItem, AttentionStatus, ContentBlock, CoordinatorId,
+    DeckEvent, EventEnvelope, GitHubItem, IdempotencyKey, MessagePage, MessagePageQuery,
+    ProgressReport, ProjectId, ProjectMod, QueuedMessageId, ReportId, Rev, SessionId,
+    SessionObservation, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId,
+    TimelineEntry, TimelinePage, TimelineQuery, Timestamp, UiNote, UiNoteId,
 };
 
 use crate::{
@@ -976,6 +976,23 @@ impl HarnessStore for MemoryStore {
 
 impl crate::DecisionExplanationStore for MemoryStore {}
 
+impl MemoryStore {
+    /// セッションの `after` より後の発言。`seq` の昇順。
+    fn messages_after(
+        &self,
+        session: &SessionId,
+        after: Option<u32>,
+    ) -> Vec<&deck_api::ConversationMessage> {
+        let mut found: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| &m.session == session && after.is_none_or(|after| m.seq > after))
+            .collect();
+        found.sort_by_key(|m| m.seq);
+        found
+    }
+}
+
 impl DeckStore for MemoryStore {
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
         self.write_with_records(at, write, &[], None)
@@ -1244,15 +1261,67 @@ impl DeckStore for MemoryStore {
         })
     }
 
-    fn latest_message_seqs(
+    fn tool_calls(
+        &self,
+        session: &SessionId,
+        names: &[&str],
+        after: Option<u32>,
+    ) -> Result<Vec<crate::ToolCall>, StoreError> {
+        let main = self
+            .messages_after(session, after)
+            .into_iter()
+            .filter(|m| m.parent_tool_use_id.is_none());
+        let calls = main.flat_map(|m| {
+            m.blocks.iter().filter_map(move |block| match block {
+                ContentBlock::ToolUse(tool) => Some(crate::ToolCall {
+                    seq: m.seq,
+                    turn_id: m.turn_id.clone(),
+                    tool_use_id: tool.tool_use_id.clone(),
+                    name: tool.name.clone(),
+                    input: tool.input_preview.clone(),
+                }),
+                _ => None,
+            })
+        });
+        Ok(calls
+            .filter(|call| names.contains(&call.name.as_str()))
+            .collect())
+    }
+
+    fn tool_outputs(
+        &self,
+        session: &SessionId,
+        calls: &[String],
+        after: Option<u32>,
+    ) -> Result<Vec<crate::ToolOutput>, StoreError> {
+        let outputs = self
+            .messages_after(session, after)
+            .into_iter()
+            .flat_map(|m| {
+                m.blocks.iter().filter_map(move |block| match block {
+                    ContentBlock::ToolResult(result) => Some(crate::ToolOutput {
+                        seq: m.seq,
+                        tool_use_id: result.tool_use_id.clone(),
+                        is_error: result.is_error,
+                        text: result.preview.clone(),
+                    }),
+                    _ => None,
+                })
+            });
+        Ok(outputs
+            .filter(|output| calls.contains(&output.tool_use_id))
+            .collect())
+    }
+
+    fn latest_messages(
         &self,
         sessions: &[SessionId],
-    ) -> Result<HashMap<SessionId, u32>, StoreError> {
+    ) -> Result<HashMap<SessionId, (u32, Timestamp)>, StoreError> {
         let mut out = HashMap::new();
         for m in &self.messages {
             if sessions.contains(&m.session) {
-                let seq = out.entry(m.session.clone()).or_insert(m.seq);
-                *seq = (*seq).max(m.seq);
+                let latest = out.entry(m.session.clone()).or_insert((m.seq, m.at));
+                *latest = (*latest).max((m.seq, m.at));
             }
         }
         Ok(out)

@@ -376,7 +376,8 @@ impl Service {
         Ok(moved)
     }
 
-    /// Track のスレッドに節目を書く。スレッドがなければ作る。
+    /// Track のスレッドに節目を書く。スレッドがなければ作る。投稿が `runtime` と `inner` のロックを取るので、
+    /// どちらも持たずに呼ぶ。
     pub(in crate::service) fn post_milestone(
         &self,
         state: &StoredState,

@@ -14,6 +14,8 @@
 //!   [`cloud_router`] を `cloud_mcp.bind` で待ち受け、トンネルの先にする。設定は [`FileConfig`] の `cloud_mcp`。
 //! - プレビューの入口（[`preview_router`]）：作っているアプリの dev server を、画面の API とは別のポートで
 //!   中継する（#102）。設定は [`FileConfig`] の `preview`。
+//! - bot が作っているアプリの画面を開いて確かめる道具（`screen.rs`、#1225）：画面なしの Chrome を使うときだけ
+//!   起こし、出口をその作業の dev server の1つのポートだけにする。まだどこからも呼ばない。
 //! - MCP の道具の定義と返却の大きさの見積もり（`GET /v2/mcp-usage`、#144）：dot・Duet・クラウドの
 //!   MCP の道具ごとに、定義と返却をトークンの数に見積もって数える。`mcp_usage.rs`。
 //! - MCP の窓口で呼ばれた道具の履歴（`GET /v2/mcp-calls`、#244）：dot・Duet・クラウドの `tools/call` を
@@ -49,6 +51,7 @@ mod perf;
 mod preview_proxy;
 mod progress;
 mod redact;
+mod screen;
 mod service;
 mod service_lock;
 mod terminal;

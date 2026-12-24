@@ -552,11 +552,29 @@ impl DeckStore for SqliteStore {
         )
     }
 
-    fn latest_message_seqs(
+    fn tool_calls(
+        &self,
+        session: &SessionId,
+        names: &[&str],
+        after: Option<u32>,
+    ) -> Result<Vec<crate::ToolCall>, StoreError> {
+        read::tool_calls(&self.connection, session, names, after)
+    }
+
+    fn tool_outputs(
+        &self,
+        session: &SessionId,
+        calls: &[String],
+        after: Option<u32>,
+    ) -> Result<Vec<crate::ToolOutput>, StoreError> {
+        read::tool_outputs(&self.connection, session, calls, after)
+    }
+
+    fn latest_messages(
         &self,
         sessions: &[SessionId],
-    ) -> Result<std::collections::HashMap<SessionId, u32>, StoreError> {
-        read::latest_message_seqs(&self.connection, sessions)
+    ) -> Result<std::collections::HashMap<SessionId, (u32, deck_api::Timestamp)>, StoreError> {
+        read::latest_messages(&self.connection, sessions)
     }
 
     fn finished_turns(
