@@ -441,7 +441,8 @@ async fn the_move_is_dropped_when_the_next_account_is_gone() {
     assert_eq!(starts(&h).len(), 1);
 }
 
-/// 続きを待つ間にサービスを起こし直しても、1回だけ始まり、前の会話は終わった扱いになる。
+/// 続きを待つ間にサービスを起こし直しても、1回だけ始まり、前の会話は終わった扱いになる。前の段の PR が merge 済みでも
+/// 変わらない。
 #[tokio::test]
 async fn a_waiting_move_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -466,6 +467,7 @@ async fn a_waiting_move_survives_a_restart() {
     set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
     let track = track_id(&h, 1).await;
     adopt(&h, &track, "adopt-1").await;
+    show_pr(&h, 1, 7, PrState::Merged);
     let app = mcp_router(h.service.clone());
     let first = started(&h, &app, 1, "opus").await;
     stop_by_limit(&h, &first, "t1");
@@ -473,6 +475,7 @@ async fn a_waiting_move_survives_a_restart() {
     drop((h, app));
 
     let h = open();
+    show_pr(&h, 1, 7, PrState::Merged);
     // 枠切れの記録は、選んだ対応の隣に残す。この試験では残していないので入れ直す。
     let here = HostId(HERE.into());
     let session = limit(&h, RateLimitKind::Session, 3_600);

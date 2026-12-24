@@ -219,30 +219,49 @@ pub(super) fn pr_finished(state: &StoredState, session: &SessionId) -> bool {
             .all(|pr| matches!(pr.state, PrState::Merged | PrState::Closed))
 }
 
-/// `session` の作業の、merge か close で終わった PR（URL）。会話が利用枠切れで止まったときに残し、[`finished_since`]
-/// で比べる。会話が Issue に紐づけば、同じ Track のほかの Issue だけの PR は、この会話の作業ではないので入れない。
-pub(super) fn ended_prs(state: &StoredState, session: &SessionId) -> BTreeSet<String> {
-    let mine: Vec<&WorkRef> = state
-        .bindings
-        .iter()
-        .filter(|b| &b.session == session)
-        .filter_map(|b| match &b.target {
-            BindingTarget::Work(work) => Some(work),
-            BindingTarget::Track(_) | BindingTarget::Project(_) => None,
-        })
-        .collect();
-    let of_others = |pr: &PrRef| {
-        let shows = |w: &&WorkSummary| w.pr.as_ref().is_some_and(|other| other.url == pr.url);
-        let (own, others): (Vec<&WorkSummary>, Vec<&WorkSummary>) = state
-            .works
-            .iter()
-            .filter(shows)
-            .partition(|w| mine.contains(&&w.work));
-        !mine.is_empty() && own.is_empty() && !others.is_empty()
+/// `session` の作業そのものの PR。[`bound_prs`] から、同じ Track につないだ別の Issue の作業だけに出る PR を除く。
+/// Issue に紐づかない会話では除かない。
+fn own_prs<'a>(state: &'a StoredState, session: &SessionId) -> Vec<&'a PrRef> {
+    let mut mine: Vec<&WorkRef> = Vec::new();
+    let mut linked: Vec<&GitHubItem> = Vec::new();
+    for b in state.bindings.iter().filter(|b| &b.session == session) {
+        match &b.target {
+            BindingTarget::Work(work) => mine.push(work),
+            BindingTarget::Track(id) => linked.extend(
+                state
+                    .tracks
+                    .iter()
+                    .filter(|t| &t.id == id)
+                    .flat_map(|t| &t.links)
+                    .filter_map(|link| match &link.item {
+                        TrackItem::Issue(item) => Some(item),
+                        TrackItem::Pr(_) | TrackItem::Doc(_) => None,
+                    }),
+            ),
+            BindingTarget::Project(_) => {}
+        }
+    }
+    let shown_in = |pr: &PrRef, wanted: &dyn Fn(&WorkRef) -> bool| {
+        let shows = |w: &WorkSummary| w.pr.as_ref().is_some_and(|other| other.url == pr.url);
+        state.works.iter().any(|w| shows(w) && wanted(&w.work))
     };
-    bound_prs(state, session)
-        .into_iter()
-        .filter(|pr| matches!(pr.state, PrState::Merged | PrState::Closed) && !of_others(pr))
+    let is_mine = |work: &WorkRef| mine.contains(&work);
+    let is_linked =
+        |work: &WorkRef| linked.contains(&&GitHubItem::new(work.repo.clone(), work.issue));
+    let mut prs = bound_prs(state, session);
+    prs.retain(|pr| mine.is_empty() || shown_in(pr, &is_mine) || !shown_in(pr, &is_linked));
+    prs
+}
+
+fn has_ended(pr: &PrRef) -> bool {
+    matches!(pr.state, PrState::Merged | PrState::Closed)
+}
+
+/// `session` の作業の、merge か close で終わった PR（URL）。会話が利用枠切れで止まったときに残し、[`finished_since`]
+/// で比べる。
+pub(super) fn ended_prs(state: &StoredState, session: &SessionId) -> BTreeSet<String> {
+    let prs = own_prs(state, session).into_iter();
+    prs.filter(|pr| has_ended(pr))
         .map(|pr| pr.url.clone())
         .collect()
 }
@@ -255,8 +274,11 @@ pub(super) fn finished_since(
     session: &SessionId,
     ended: Option<&BTreeSet<String>>,
 ) -> bool {
-    pr_finished(state, session)
-        && ended.is_none_or(|before| !ended_prs(state, session).is_subset(before))
+    let Some(before) = ended else {
+        return pr_finished(state, session);
+    };
+    let prs = own_prs(state, session);
+    prs.iter().all(|pr| has_ended(pr)) && prs.iter().any(|pr| !before.contains(&pr.url))
 }
 
 /// 送らなかった知らせの数を1行にする。なければ `None`。
