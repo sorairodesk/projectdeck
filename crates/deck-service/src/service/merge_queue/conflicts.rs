@@ -78,10 +78,12 @@ fn done(late: bool) -> String {
 }
 
 impl MergeQueue {
-    /// 衝突のラベルの付いた PR を、間隔を待たずに読み直す。
-    pub(super) fn forget_checked(&self, config: &QueueRepo, number: u32) {
+    /// 衝突のラベルの付いた PR を、間隔を待たずに読み直す。断られた回数は残す。
+    pub(super) fn check_conflict_now(&self, config: &QueueRepo, number: u32) {
         let id = (repo_name(config), number);
-        lock(&self.conflicts).checked.remove(&id);
+        if let Some((_, retry)) = lock(&self.conflicts).checked.get_mut(&id) {
+            *retry = retry.read_now();
+        }
     }
 }
 
@@ -209,10 +211,6 @@ impl Service {
         }
         let now = self.clock.now();
         let state = lock(&self.inner).store.state()?;
-        let waiting = |number: u32| {
-            in_repo(&state.merge_queue, config)
-                .any(|e| e.state == MergeQueueState::Waiting && e.pr.number().0 == number)
-        };
         for pr in labelled {
             if pr.from_fork || pr.state != PrState::Open || declared_hold(pr).is_some() {
                 continue;
@@ -227,8 +225,8 @@ impl Service {
             {
                 let memory = lock(&queue.conflicts);
                 stopped = held(pr) && !memory.letting_go.contains(&id);
-                // 入れ直した件の印と衝突は、[`Service::release_returned`] が見る。
-                if stopped && waiting(pr.number) {
+                // 入れ直した件は [`Service::release_returned`] が見る。利用者がカードから外した PR は知らせない。
+                if stopped && super::withdraw::not_ours(&state, config, pr) {
                     continue;
                 }
                 if let Some((head, retry)) = memory.checked.get(&id)

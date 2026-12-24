@@ -4,6 +4,7 @@
 use deck_sources::fake::FakeWriteFailure;
 
 use super::super::review::DRAFT_QUIET_SECS;
+use super::super::withdraw::{Retry, refused_wait};
 use super::ledger::{pause, restart};
 use super::reread::{declined_without_results, writer};
 use super::withdraw::{
@@ -577,8 +578,8 @@ fn a_pr_never_queued_that_waits_loses_auto_merge_while_paused() {
     }
 }
 
-/// Deck が読まない PR に印を付けると、だれも外さない。外部 PR と、自動で入れないリポジトリの PR、利用者が
-/// 入れた PR には、待つ決まりがあっても手を出さない。
+/// Deck が読まない PR に印を付けると、だれも外さない。外部 PR と、自動で入れないリポジトリの
+/// PR には、待つ決まりがあっても手を出さない。
 #[test]
 fn a_waiting_pr_deck_never_reads_keeps_its_auto_merge() {
     for external in [true, false] {
@@ -596,4 +597,34 @@ fn a_waiting_pr_deck_never_reads_keeps_its_auto_merge() {
         assert_eq!(live(&h), (false, true), "external={external}");
         assert!(h.writes().is_empty(), "{:?}", h.writes());
     }
+}
+
+/// 利用者がカードから外した PR は、Deck が付け直さないので、そのあとの衝突を知らせない。
+#[test]
+fn a_pr_the_user_removed_is_not_told_about_a_new_conflict() {
+    let h = conflicted_before_the_queue();
+    h.enqueue(1);
+    remove(&h);
+    // 外す前の衝突の覚えをなくす。
+    restart(&h);
+    fix_the_conflict(&h, BranchState::Conflicted);
+    h.reviewer.reject(1, "まだ違う");
+    for _ in 0..3 {
+        h.wait(120);
+        tick_with_workflow(&h);
+    }
+    assert!(has(&h, "merge:held") && has(&h, "merge:conflict"));
+    assert!(h.service.merge_conflict_notices().is_empty());
+}
+
+/// 止めて入れ直しても、有効化を断られた回数は数え直さない。
+#[test]
+fn letting_a_held_pr_go_keeps_the_refusals() {
+    let at = |secs: i64| Timestamp::from_unix_secs(T0 + secs).unwrap();
+    let now = at(0);
+    let refused = Retry::refused(Some(Retry::refused(None, now)), now).read_now();
+    assert!(refused.due(now));
+    let wait = refused_wait(2);
+    assert!(!refused.may_ask(at(wait - 1)));
+    assert!(refused.may_ask(at(wait)));
 }

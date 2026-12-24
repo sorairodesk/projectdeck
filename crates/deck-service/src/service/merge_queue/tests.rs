@@ -381,13 +381,13 @@ impl Harness {
         self.github.repo.lock().unwrap().writes.clone()
     }
 
-    /// `number` の PR の一番新しいレビューの記録。
     /// 同時に読む数を、ほかの PR のレビューで1つ埋めておく（`false` で空ける）。
     fn review_slot_taken(&self, taken: bool) {
         let queue = self.service.merge_queue.get().unwrap();
         queue.occupy_review_slot(&repo(), taken);
     }
 
+    /// `number` の PR の一番新しいレビューの記録。
     fn review(&self, number: u32) -> deck_api::PrReview {
         self.service
             .review_records()

@@ -58,8 +58,8 @@ const REFUSED_MAX_SECS: i64 = 3600;
 /// 通って merge できるようになれば、すぐ次の手（[`turn_on`]）に進む。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Retry {
-    /// 最後に PR を読んだ（待ち始めた）時刻。
-    read_at: Timestamp,
+    /// 最後に PR を読んだ（待ち始めた）時刻。すぐ読み直すなら `None`。
+    read_at: Option<Timestamp>,
     /// 最後に断られた時刻と、続けて断られた回数。
     refused: Option<(Timestamp, u32)>,
 }
@@ -67,7 +67,7 @@ pub(super) struct Retry {
 impl Retry {
     pub(super) fn new(now: Timestamp) -> Self {
         Self {
-            read_at: now,
+            read_at: Some(now),
             refused: None,
         }
     }
@@ -75,7 +75,7 @@ impl Retry {
     /// `before` のあと `now` に読んだが、有効にするのは頼んでいない。
     pub(super) fn read(before: Option<Self>, now: Timestamp) -> Self {
         Self {
-            read_at: now,
+            read_at: Some(now),
             refused: before.and_then(|b| b.refused),
         }
     }
@@ -84,7 +84,7 @@ impl Retry {
     pub(super) fn refused(before: Option<Self>, now: Timestamp) -> Self {
         let times = before.and_then(|b| b.refused).map_or(0, |(_, times)| times);
         Self {
-            read_at: now,
+            read_at: Some(now),
             refused: Some((now, times.saturating_add(1))),
         }
     }
@@ -97,9 +97,18 @@ impl Retry {
         }
     }
 
+    /// 次に読むのを待たない。断られた回数は残す。
+    pub(super) fn read_now(self) -> Self {
+        Self {
+            read_at: None,
+            ..self
+        }
+    }
+
     /// PR を読み直してよいか。
     pub(super) fn due(self, now: Timestamp) -> bool {
-        now.unix_secs() - self.read_at.unix_secs() >= RELEASE_WAIT_SECS
+        self.read_at
+            .is_none_or(|at| now.unix_secs() - at.unix_secs() >= RELEASE_WAIT_SECS)
     }
 
     /// 自動マージを有効にするのを、また頼んでよいか。
@@ -165,6 +174,13 @@ pub(super) fn withdrawn(review: &PrReview) -> bool {
     review.state == PrReviewState::Closed && review.entry.is_some()
 }
 
+/// 待つ決まりと読み直しで Deck が止めない PR か：キューで待つ件（[`Service::withdraw_unfit`] が見る）と、最後に
+/// 利用者か dot が入れた PR。
+pub(super) fn not_ours(state: &StoredState, config: &QueueRepo, pr: &QueuePr) -> bool {
+    last_entry(state, config, pr)
+        .is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none())
+}
+
 /// Deck が merge を止めている PR か。Deck がキューに入れたか入れかけた（[`HELD_LABEL`] がある）PR では、今の
 /// head がまだレビューを通っていないとき。入れたことのない PR では、待つ決まりに当たるとき（二重の見送りと
 /// 差し戻しだけでは止めない）。キューにある件と、最後に利用者か dot が入れた PR は止めていない。
@@ -179,11 +195,10 @@ pub(super) fn withheld(
     pr: &QueuePr,
     open: &[QueuePr],
 ) -> bool {
-    let last = last_entry(state, config, pr);
-    if last.is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none()) {
+    if not_ours(state, config, pr) {
         return false;
     }
-    if (last.is_some() || held(pr))
+    if (last_entry(state, config, pr).is_some() || held(pr))
         && let Some(review) = latest_review(state, config, pr)
     {
         return !entered_as_read(review, pr);
@@ -206,15 +221,12 @@ pub(super) fn not_yet(
     pr: &QueuePr,
     open: &[QueuePr],
 ) -> bool {
-    let last = last_entry(state, config, pr);
-    if !config.agent_review
-        || last
-            .is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none())
-    {
+    if !config.agent_review || not_ours(state, config, pr) {
         return false;
     }
     let read = || latest_review(state, config, pr).is_some_and(|r| entered_as_read(r, pr));
-    super::rules::wait_reason(state, &config.repo, pr, open).is_some() || last.is_some() && !read()
+    super::rules::wait_reason(state, &config.repo, pr, open).is_some()
+        || last_entry(state, config, pr).is_some() && !read()
 }
 
 /// `pr` の、一番新しいレビューの記録。
@@ -576,7 +588,7 @@ impl Service {
             }
             pr.labels.retain(|l| !l.eq_ignore_ascii_case(HELD_LABEL));
             // 止めているあいだに衝突を読んだ間隔で、付け直すのを待たせない。
-            queue.forget_checked(config, pr.number);
+            queue.check_conflict_now(config, pr.number);
         }
         true
     }
