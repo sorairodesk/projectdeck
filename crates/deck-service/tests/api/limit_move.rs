@@ -1062,6 +1062,7 @@ async fn another_issue_that_waits_for_its_lane_does_not_drop_the_stopped_work() 
         let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
         assert!(!is_error && text.contains("holders"), "{case}: {text}");
         assert!(!h.service.limit_moved(&first), "{case}");
+        h.advance(10);
         look(&h);
         assert_eq!((starts(&h).len(), closes(&h).len()), (2, 0), "{case}");
         let given_up =

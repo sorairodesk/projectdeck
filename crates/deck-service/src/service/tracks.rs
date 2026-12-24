@@ -10,6 +10,7 @@ use crate::check_model;
 use deck_api::*;
 use deck_store::{BoardMove, DeckStore, IdempotentResponse, StoreWrite, StoredState, TrackRecord};
 
+use super::start_waits::MarkedBy;
 use super::{
     Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
     lock, measurement, not_found, stall_watch::LEFT_NOTICE_SECS, stored_project, track_order,
@@ -214,7 +215,8 @@ impl Service {
         request: SetTrackAfterRequest,
     ) -> Result<Track, ApiError> {
         let print = Self::fingerprint(TrackRoute::SetTrackAfter, &id.0, &request);
-        self.write_track(&request.idempotency_key, print, |_, state, now| {
+        let _writes = lock(&self.runtime);
+        let track = self.write_track_held(&request.idempotency_key, print, |_, state, now| {
             let before = stored_track(state, id)?;
             let mut track = track_order::with_after(state, before, &request)?;
             if &track == before {
@@ -227,7 +229,9 @@ impl Service {
                 changed: true,
                 moved: Vec::new(),
             })
-        })
+        })?;
+        self.mark_start(&track, MarkedBy::UserSet, None);
+        Ok(track)
     }
 
     /// merge でぶつかりそうな組の後の Track を、先の Track が終わるまで待たせる（#248、
@@ -242,7 +246,7 @@ impl Service {
         key: &IdempotencyKey,
     ) -> Result<Track, ApiError> {
         let print = format!("hold-track-after:{}:{}", later.0, earlier.0);
-        self.write_track_held(key, print, |_, state, now| {
+        let track = self.write_track_held(key, print, |_, state, now| {
             let before = stored_track(state, later)?;
             if !matches!(
                 before.column,
@@ -283,7 +287,9 @@ impl Service {
                 changed: true,
                 moved,
             })
-        })
+        })?;
+        self.mark_start(&track, MarkedBy::UserSet, None);
+        Ok(track)
     }
 
     /// 再送の確認、読み取り、書き込みを、`inner` を持ったまま行う。取得（`fetch_works_locked`）も

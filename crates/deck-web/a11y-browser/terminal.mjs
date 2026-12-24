@@ -10,7 +10,7 @@
 //
 // 見ること：開くまで部品を読まない・スイッチ・打つ・打つ行が隠れない・終わる・ほかの画面に取られる・切れて
 // つなぎ直す・離れたら切れる・流し直しの間に何も送らない・改行のある貼り付けとリンクの確かめ・出力の中の仕掛けが
-// 効かない・キーボードだけで入って出る・鍵の列・横にはみ出さない・axe。
+// 効かない・キーボードだけで入って出る・パレットの定型文が届かない・鍵の列・横にはみ出さない・axe。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -347,6 +347,40 @@ async function main() {
         await at.page.keyboard.press("Enter");
         await run(at, "echo ba''ck");
         await shows(at, "back");
+        return at;
+      },
+    ],
+    [
+      "Cmd+K のパレットから、定型文をシェルに打ち込まない",
+      async (device) => {
+        const words = "ありがとう";
+        const search = async (page) => {
+          await page.keyboard.press("Meta+k");
+          await page.locator(".palette-input").fill(words);
+        };
+        const found = (page) => page.locator(".palette").getByRole("option", { name: words });
+        const at = await open(device);
+        await search(at.page);
+        await found(at.page).or(at.page.locator(".palette-empty", { hasText: "見つかりません" })).first().waitFor();
+        const offered = await found(at.page).count();
+        await shot(at, "7-palette");
+        // 並んでいれば選ぶ。シェルに届くかまで見る。
+        await at.page.keyboard.press("Enter");
+        if (offered === 0) await at.page.keyboard.press("Escape");
+        await at.page.locator(".palette").waitFor({ state: "detached" });
+        await at.page.keyboard.press("Enter");
+        await run(at, "echo af''ter");
+        await shows(at, "after");
+        assert.ok(!(await shown(at)).includes(words), "定型文がシェルに届いた");
+        assert.equal(offered, 0);
+        // 会話の入力欄には、今までどおり差し込める。
+        await at.page.getByRole("button", { name: "会話", exact: true }).click();
+        const field = at.page.getByRole("textbox", { name: "Claude に送る文" });
+        await field.focus();
+        await search(at.page);
+        await found(at.page).waitFor();
+        await at.page.keyboard.press("Enter");
+        await at.page.waitForFunction((text) => document.activeElement?.value === text, words);
         return at;
       },
     ],

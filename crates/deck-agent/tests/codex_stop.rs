@@ -166,6 +166,46 @@ fn a_leftover_card_never_interrupts_the_next_message() {
     assert_eq!(world.count_method("turn/interrupt"), 0);
 }
 
+/// 止めたターンが裏にコマンドを残した。確かめ直しても消えなければ回収し、消えれば会話を残す。
+#[test]
+fn a_leftover_command_is_cleaned_or_collected() {
+    for gone in [false, true] {
+        let mut opts = Opts {
+            interrupt_timeout: Duration::from_millis(1000),
+            ..Opts::default()
+        };
+        opts.script.ack_interrupt = true;
+        opts.script.terminals = vec!["c".into()];
+        let mut h = Harness::try_new(opts).unwrap();
+        let world = h.world();
+        // 裏の端末の口は、これを有効にしないと使えない。
+        let capabilities = json!({ "experimentalApi": true });
+        assert_eq!(world.sent()[0]["params"]["capabilities"], capabilities);
+        let item = json!({ "type": "commandExecution", "id": "c" });
+        let params = json!({ "threadId": "th1", "turnId": "tu1", "item": item });
+        world.push_json(json!({ "method": "item/started", "params": params }));
+        world.read_all();
+        let started = Instant::now();
+        h.runtime.interrupt(&h.session).unwrap();
+        h.runtime.send(&h.session, "next").unwrap();
+        let list = "thread/backgroundTerminals/list";
+        wait("確かめ直す", || world.count_method(list) >= 3);
+        assert_eq!(world.count_method("turn/start"), 1);
+        if gone {
+            world.script.lock().unwrap().terminals.clear();
+            wait("次の発言", || world.count_method("turn/start") == 2);
+            std::thread::sleep(Duration::from_millis(1100));
+            assert!(!collected(&world));
+        } else {
+            wait("回収", || collected(&world));
+            assert!(started.elapsed() >= Duration::from_millis(1000));
+            assert!(world.count_method(list) <= 10);
+        }
+        assert_eq!(world.count_method("thread/backgroundTerminals/clean"), 1);
+        assert_eq!(world.count_method("turn/interrupt"), 1);
+    }
+}
+
 /// 停止ポート（#773）の中断も同じ。動いているターンがなければ、何も送らずに成功する。
 #[test]
 fn a_stop_port_interrupt_has_the_same_limit() {

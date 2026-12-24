@@ -3,18 +3,21 @@
 //!
 //! - 上限は `<data_dir>/start-policy.json` に書く。使うたびに読むので、書き換えは次に見るときから効く。ファイルが
 //!   なければ上限なし。おかしい所はその所だけを使わず、わけを全部返す（`GET /v2/start-stats` で読める）。JSON として
-//!   読めなければ、ファイルがないのと同じにする。
+//!   読めなければ、最後に読めた設定を使い続ける（起動してから一度も読めていなければ、上限なし）。
 //! - 上限で待たせるのは、Deck と bot が始める新しい作業だけ。利用者が始めたものも数に入れるが、止めない。
 //! - 待つわけの一覧と見る順は [`StartWait`]。
 //!
-//! 今は集計（`GET /v2/start-stats`）だけが使う。始める処理（`track_order.rs`・`start_queue.rs`）は、まだここを見ない。
+//! 上限は、作業を始める所（`sessions.rs` の `start_new_on`）で見て断る。断りの文は [`wait_of_refusal`] が見分ける。
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use deck_api::{ProjectId, SessionId, StartWait, Timestamp, Track, is_plain_id};
+use deck_api::{
+    ApiError, ApiErrorHint, BindingTarget, ProjectId, SessionId, StartWait, Timestamp, Track,
+    is_plain_id,
+};
 use deck_store::StoredState;
 use serde_json::{Map, Value};
 
@@ -22,7 +25,7 @@ use super::bot_control::{held, is_pause_refusal};
 use super::claude_account::{is_account_refusal, limit_refusal_until};
 use super::drain::is_drain_refusal;
 use super::sessions::DEVICE_FOLDER;
-use super::{budget_policy, devices, is_ended, project_of, work_slots};
+use super::{Service, budget_policy, conflict, devices, is_ended, lock, project_of, work_slots};
 
 /// 上限の設定のファイル（`<data_dir>` の下）。
 pub(crate) const START_POLICY_FILE: &str = "start-policy.json";
@@ -33,12 +36,20 @@ const MAX_CAP: u64 = 100;
 /// 会話を作業に紐づけてから、状態が届いていなくても動いているものと数える秒数。
 const STARTING_SECS: i64 = 60;
 
+/// 企画の上限で断るときの、文の頭。
+const CAPPED: &str =
+    "この企画で同時に動かす作業の上限に届いているので、新しい作業はまだ始められない";
+
+/// 企画の上限で断られただけか。
+pub(super) fn is_cap_refusal(message: &str) -> bool {
+    message.starts_with(CAPPED)
+}
+
 /// 作業を始めようとして返った断り（`start_new_on`）が、待てば始められるものなら、そのわけ。待っても始められない
 /// 断りは `None`。
 ///
 /// 始めようとする前に見て止めるものは、ここを通さない。失敗が続いて止めた Track（[`StartWait::Failures`]）と、
 /// 止まった会話に頼んだ続きを待つもの（[`StartWait::SessionBusy`]）がそう。
-#[cfg_attr(not(test), expect(dead_code, reason = "始める処理につなぐのは次の PR"))]
 pub(super) fn wait_of_refusal(message: &str) -> Option<StartWait> {
     if is_pause_refusal(message) {
         return Some(match message.starts_with(&held().message) {
@@ -49,6 +60,7 @@ pub(super) fn wait_of_refusal(message: &str) -> Option<StartWait> {
     // 枠切れの断りは、アカウントを使えない断りの1つなので先に見る。
     let known = [
         (is_drain_refusal(message), StartWait::Update),
+        (is_cap_refusal(message), StartWait::ProjectCap),
         (devices::is_busy_refusal(message), StartWait::Host),
         (
             devices::is_unreachable_refusal(message),
@@ -72,6 +84,51 @@ pub(super) struct StartPolicy {
     projects: BTreeMap<ProjectId, u32>,
     /// 使わなかった所と、そのわけ。
     pub(super) problems: Vec<String>,
+    /// 全体が読めなかった。
+    unusable: bool,
+}
+
+/// 上限の設定のファイルと、その覚え。
+#[derive(Debug, Default)]
+pub(crate) struct PolicyFile {
+    path: PathBuf,
+    /// 最後に読めた設定。
+    last: StartPolicy,
+    /// journal に出したわけ。同じものは繰り返さない。
+    told: Vec<String>,
+}
+
+impl PolicyFile {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            ..Self::default()
+        }
+    }
+
+    /// 今の設定。全体が読めなければ、最後に読めた設定に、読めないわけを付けて返す。`known` は登録されている企画か。
+    pub(super) fn read(&mut self, known: impl Fn(&ProjectId) -> bool) -> StartPolicy {
+        let mut now = StartPolicy::read(&self.path);
+        if now.unusable {
+            now = StartPolicy {
+                problems: now.problems,
+                ..self.last.clone()
+            };
+        } else {
+            self.last = StartPolicy {
+                problems: Vec::new(),
+                ..now.clone()
+            };
+        }
+        now.note_unregistered(known);
+        if now.problems != self.told {
+            for problem in &now.problems {
+                eprintln!("deck-service: {START_POLICY_FILE}: {problem}");
+            }
+            self.told.clone_from(&now.problems);
+        }
+        now
+    }
 }
 
 impl StartPolicy {
@@ -80,13 +137,16 @@ impl StartPolicy {
         match fs::read_to_string(file) {
             Ok(text) => Self::parse(&text),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(error) => Self::unusable(format!("読めないので、上限なしにする: {error}")),
+            Err(error) => Self::unusable(format!("読めない: {error}")),
         }
     }
 
     fn unusable(problem: String) -> Self {
         Self {
-            problems: vec![problem],
+            problems: vec![format!(
+                "{problem}（直るまでは、最後に読めた設定で動く。起動してから一度も読めていなければ、上限なし）"
+            )],
+            unusable: true,
             ..Self::default()
         }
     }
@@ -95,10 +155,10 @@ impl StartPolicy {
         let root = match serde_json::from_str(text) {
             Ok(Value::Object(root)) => root,
             Ok(_) => {
-                return Self::unusable("全体が { } の形でないので、上限なしにする".to_owned());
+                return Self::unusable("全体が { } の形でない".to_owned());
             }
             Err(error) => {
-                return Self::unusable(format!("JSON として読めないので、上限なしにする: {error}"));
+                return Self::unusable(format!("JSON として読めない: {error}"));
             }
         };
         let mut policy = Self::default();
@@ -246,6 +306,63 @@ pub(super) fn start_order(track: &Track) -> impl Ord + use<> {
     )
 }
 
+impl Service {
+    /// 今の上限の設定。
+    pub(super) fn start_policy(&self, state: &StoredState) -> StartPolicy {
+        let known = |id: &ProjectId| state.projects.iter().any(|project| &project.id == id);
+        lock(&self.start_policy).read(known)
+    }
+
+    /// Deck と bot が `targets` の新しい作業を始めると、企画の上限を超えるなら断る。枠切れで止まった会話の代わりに
+    /// 始めるもの（`limit_move.rs`）は、始めてある作業の続きなので止めない。
+    pub(super) fn check_project_cap(&self, targets: &[BindingTarget]) -> Result<(), ApiError> {
+        let state = lock(&self.inner).store.state()?;
+        let project = targets
+            .iter()
+            .find_map(|target| project_of(target, &state.tracks));
+        let Some(project) = project else {
+            return Ok(());
+        };
+        // 同じ Track の別の Issue の作業は、止まった会話の代わりではない（#1719）。
+        let work = targets.iter().find_map(|target| match target {
+            BindingTarget::Work(work) => Some(work),
+            BindingTarget::Track(_) | BindingTarget::Project(_) => None,
+        });
+        let moves = {
+            let queue = lock(&self.start_queue);
+            targets.iter().any(|target| {
+                matches!(target, BindingTarget::Track(id) if queue.moves_track(id)
+                    && !work.is_some_and(|work| queue.moves_other(id, work)))
+            })
+        };
+        if moves {
+            return Ok(());
+        }
+        let Some((running, cap)) = self.cap_reached(&state, project) else {
+            return Ok(());
+        };
+        let refused = conflict(format!(
+            "{CAPPED}（動いている {running} 件、上限 {cap} 件）"
+        ));
+        Err(refused.with_hint(ApiErrorHint::RetryLater))
+    }
+
+    /// `project` が上限に届いていれば、動いている数と上限。
+    fn cap_reached(&self, state: &StoredState, project: &ProjectId) -> Option<(u32, u32)> {
+        let cap = self.start_policy(state).cap(project)?;
+        let running = self.running_works(state).get(project).copied();
+        let running = running.unwrap_or(0);
+        (running >= cap).then_some((running, cap))
+    }
+
+    /// 待っている `track` を新しい会話で始めると、[`Service::check_project_cap`] に断られるか。見回りで、時間のかかる
+    /// 確かめの前に見る。
+    pub(super) fn over_cap(&self, state: &StoredState, track: &Track) -> bool {
+        !lock(&self.start_queue).moves_track(&track.id)
+            && self.cap_reached(state, &track.project).is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use deck_api::{
@@ -275,6 +392,10 @@ mod tests {
         assert_eq!(wait_of_refusal("作業フォルダを用意できない: だめ"), None);
         assert_eq!(wait_of_refusal(DRAINING), Some(StartWait::Update));
         for (message, wait) in [
+            (
+                "この企画で同時に動かす作業の上限に届いているので、新しい作業はまだ始められない（動いている 1 件、上限 1 件）",
+                StartWait::ProjectCap,
+            ),
             (
                 "ホストが混んでいるので、新しい作業はまだ始められない（空き 0）",
                 StartWait::Host,
@@ -335,6 +456,27 @@ mod tests {
         let policy = StartPolicy::read(dir.path());
         assert_eq!(policy.cap(&project("p")), None);
         assert_eq!(policy.problems.len(), 1);
+    }
+
+    /// 書き換えの途中や書き間違いで読めない間は、最後に読めた設定で動く。
+    #[test]
+    fn an_unreadable_file_keeps_the_last_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(START_POLICY_FILE);
+        let mut file = PolicyFile::new(path.clone());
+        let mut read = || {
+            let policy = file.read(|id| id == &project("p"));
+            (policy.cap(&project("p")), policy.problems.len())
+        };
+        fs::write(&path, "{").unwrap();
+        assert_eq!(read(), (None, 1));
+        let text = r#"{"projects": [{"project": "p", "max_running": 2}, {"project": "x", "max_running": 1}]}"#;
+        fs::write(&path, text).unwrap();
+        assert_eq!(read(), (Some(2), 1));
+        fs::write(&path, "").unwrap();
+        assert_eq!(read(), (Some(2), 2));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read(), (None, 0), "消せば上限なし");
     }
 
     /// おかしい所だけを使わず、ほかは効く。わけは全部並べる。

@@ -1,0 +1,361 @@
+//! 待っている作業を始める見回り（#484）。前の Track か区画を待つ自動の開始（`track_order.rs`）と、bot の頼みの待ち行列
+//! （`start_queue.rs`）を、1つの並びにして順に試す。
+//!
+//! - 順は、枠切れで止まった会話の続き（`limit_move.rs`）が先頭、あとは優先度・Track を作った時刻・ID
+//!   （[`start_order`]）。1回に始めるのは [`START_AT_ONCE`] 件まで。
+//! - 1件ごとに、直前に状態を読み直す。断られたら、その作業だけを飛ばして次を試す。ある企画が上限に届いていても、
+//!   ほかの企画の作業は始まる。
+//! - 待たせたわけは控え（`start_waits.rs`）に残し、変わったときだけ、記録（`start_log.rs`）に1行書いて、看板のカードを
+//!   出し直す。
+//! - bot の停止中と版の切り替えの準備中は見回らないので、その間の時間は、直前のわけに足される。
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use deck_agent::AgentRuntime;
+use deck_api::*;
+use deck_store::{StoreError, StoredState};
+
+use super::bot_control::gate::BotTarget;
+use super::start_gate::start_order;
+use super::start_log::{StartEvent, StartVia};
+use super::start_queue::START_AT_ONCE;
+use super::start_waits::MarkedBy;
+use super::{Service, lane_lock, lock, merge_queue, track_order};
+
+/// 企画と、頼みで決めた端末。
+pub(super) type Place = (ProjectId, Option<WorkHostChoice>);
+
+/// 1回の見回りの覚え。
+#[derive(Debug, Default)]
+pub(super) struct Round {
+    pub(super) started: usize,
+    /// 混んでいるか、つながらなくて断られた企画と端末の組。同じ組の残りは、この回はもう見ない。
+    full: Vec<(Place, StartWait)>,
+    waits: Vec<(TrackId, ProjectId, StartWait)>,
+    /// 最後に読んだ状態と、その版。待っている件数だけ保存の全体を読まないよう、版が進むまで使い回す。
+    state: Option<(i64, Arc<StoredState>)>,
+}
+
+impl Round {
+    pub(super) fn wait(&mut self, track: &TrackId, project: &ProjectId, reason: StartWait) {
+        self.waits.push((track.clone(), project.clone(), reason));
+    }
+
+    /// `reason` で断られた。端末のわけなら、同じ組の残りも待たせる。
+    pub(super) fn refused(&mut self, place: Place, reason: StartWait) {
+        if matches!(
+            reason,
+            StartWait::Host | StartWait::Unreachable | StartWait::Folder
+        ) {
+            self.full.push((place, reason));
+        }
+    }
+
+    pub(super) fn full(&self, place: &Place) -> Option<StartWait> {
+        let found = self.full.iter().find(|(full, _)| full == place);
+        found.map(|(_, reason)| *reason)
+    }
+}
+
+enum Turn {
+    Auto(TrackId),
+    Queued(TrackId),
+}
+
+/// 自動の開始を待っているか（始める候補か）。前の Track も区画もなくなったものは、自動では始めない。
+pub(super) fn waits_auto(track: &Track) -> bool {
+    track_order::pending_auto(track)
+        && !lane_lock::released(track)
+        && !(track.after.is_empty() && track.lanes.is_empty())
+}
+
+/// Track ごとに1つのわけに絞る。順番待ちと自動の開始の両方で待っていれば、始める番なのに待っているほうを先に、あとは
+/// 見る順（[`StartWait`] の並び）で選ぶ。
+fn one_each(
+    waits: Vec<(TrackId, ProjectId, StartWait)>,
+) -> impl Iterator<Item = (TrackId, ProjectId, StartWait)> {
+    let mut chosen: BTreeMap<TrackId, (ProjectId, StartWait)> = BTreeMap::new();
+    let rank = |reason: StartWait| (reason.preparing(), reason);
+    for (track, project, reason) in waits {
+        let kept = chosen.entry(track).or_insert((project, reason));
+        kept.1 = std::cmp::min_by_key(kept.1, reason, |reason| rank(*reason));
+    }
+    let flat = |(track, (project, reason))| (track, project, reason);
+    chosen.into_iter().map(flat)
+}
+
+/// 待つのをやめたわけ。どこかで取り消されたり、別に始まったりしたあとの、今の様子から決める。
+fn why_ended(state: &StoredState, id: &TrackId) -> StartDrop {
+    let Some(track) = state.tracks.iter().find(|track| &track.id == id) else {
+        return StartDrop::Gone;
+    };
+    let started = track.auto_start.as_ref();
+    let started = started.and_then(|auto| auto.started.as_ref());
+    if track.archived_at.is_some() {
+        StartDrop::Gone
+    } else if track.column == Column::Done {
+        StartDrop::Done
+    } else if started.is_some_and(|started| started.error.is_some()) {
+        StartDrop::Refused
+    } else if started.is_some() {
+        StartDrop::AlreadyStarted
+    } else {
+        StartDrop::Cancelled
+    }
+}
+
+impl Service {
+    /// 待っている作業を、始められるだけ始める。`runtime` のロックを持ったまま呼ぶ。
+    pub(super) fn start_round(&self, runtime: &mut dyn AgentRuntime) -> Result<(), StoreError> {
+        // 止まった会話が、送ったばかりの続きで動き出していれば、閉じないように先に知る（`limit_move.rs`）。
+        if lock(&self.start_queue).has_moves() {
+            self.pump_locked(runtime);
+        }
+        let mut round = Round::default();
+        let state = self.round_state(&mut round)?;
+        let mut turns = Vec::new();
+        let find = |id: &TrackId| state.tracks.iter().find(|track| &track.id == id);
+        // 許可の取り消しを、書いた直後に落ちて伝え損ねていても、ここで拾う。
+        self.note_columns(&state.tracks.iter().collect::<Vec<_>>());
+        // 同じ Track が両方にあれば、行列のほうを先に見る。自動の開始を待つところへあとから届いた頼みなら、並んでいる間は
+        // 自動の開始を試さない（古い指示が先に始まると、新しい頼みが消える）。
+        let asked = lock(&self.start_queue).asked_over_auto();
+        for (id, moves) in lock(&self.start_queue).turns() {
+            let order = find(&id).filter(|_| !moves).map(start_order);
+            turns.push(((order, false), Turn::Queued(id)));
+        }
+        for (track, reason) in self.pending_starts(&state) {
+            match reason {
+                Some(reason) => round.wait(&track.id, &track.project, reason),
+                None if asked.contains(&track.id) => {}
+                None => {
+                    let order = Some(start_order(track));
+                    turns.push(((order, true), Turn::Auto(track.id.clone())));
+                }
+            }
+        }
+        turns.sort_by(|(a, _), (b, _)| a.cmp(b));
+        // 版の切り替えで止めた作業に続きを頼み終えるまで、新しい作業を始めない（#1237）。
+        let updating = self.continuations_wait();
+        for (_, turn) in turns {
+            if updating {
+                let (Turn::Auto(id) | Turn::Queued(id)) = &turn;
+                if let Some(track) = find(id) {
+                    round.wait(id, &track.project, StartWait::Update);
+                }
+                continue;
+            }
+            // 1件ごとに時間がかかるので、途中で版の切り替えの準備に入ることがある。残りは次の版が始める。
+            if round.started >= START_AT_ONCE || self.draining() {
+                // 見なかったものは、前のわけのまま残す。
+                let (Turn::Auto(id) | Turn::Queued(id)) = &turn;
+                round.waits.retain(|(track, ..)| track != id);
+                continue;
+            }
+            match turn {
+                Turn::Auto(id) => self.try_auto_start(runtime, &mut round, &id)?,
+                Turn::Queued(id) => self.try_waiting(runtime, &mut round, &id)?,
+            }
+        }
+        self.settle_starts(round.waits)
+    }
+
+    /// 見回りの間に使う、今の状態。前に読んでから何も記録されていなければ、読み直さない。
+    pub(super) fn round_state(&self, round: &mut Round) -> Result<Arc<StoredState>, StoreError> {
+        let inner = lock(&self.inner);
+        let rev = self.rev.load(Ordering::SeqCst);
+        if let Some((_, state)) = round.state.as_ref().filter(|(read, _)| *read == rev) {
+            return Ok(state.clone());
+        }
+        let state = Arc::new(inner.store.state()?);
+        round.state = Some((rev, state.clone()));
+        Ok(state)
+    }
+
+    /// 書いた Track の列を、許可の印と順番待ちに伝える。見回りの間が空いても（bot の停止中など）、採用の列に入って
+    /// 出たことを落とさないように、記録したその場で呼ぶ。`inner` を持ったまま呼んでよい。
+    pub(super) fn note_columns(&self, tracks: &[&Track]) {
+        let mut waits = lock(&self.start_waits);
+        waits.together(|waits| tracks.iter().for_each(|track| waits.note_column(track)));
+        drop(waits);
+        let mut queue = lock(&self.start_queue);
+        tracks.iter().for_each(|track| queue.note_column(track));
+    }
+
+    /// 自動の開始を待つ Track と、まだ始める番でないわけ（始めてよければ `None`）。
+    pub(super) fn pending_starts<'a>(
+        &self,
+        state: &'a StoredState,
+    ) -> Vec<(&'a Track, Option<StartWait>)> {
+        let waits = lock(&self.start_waits);
+        track_order::pending_starts(state, &|track| waits.approved(track).is_some())
+    }
+
+    /// `repo` の作業を、bot の停止か保護で始められないわけ（#773）。
+    pub(super) fn gate_wait(&self, repo: &RepoRef) -> Option<StartWait> {
+        if self.bot.gate.allows(&BotTarget::repo(repo)) {
+            return None;
+        }
+        Some(match self.bot_running() {
+            true => StartWait::Protected,
+            false => StartWait::Paused,
+        })
+    }
+
+    /// 同じ企画で、始める順が `track` より先の作業が、上限かホストの空きを待っていれば、そのわけ。あとから頼まれた作業が
+    /// 追い越さないように見る。
+    pub(super) fn ahead_of(&self, state: &StoredState, track: &Track) -> Option<StartWait> {
+        let waits = lock(&self.start_waits);
+        let mine = start_order(track);
+        waits
+            .waits()
+            .filter(|(_, wait)| wait.project == track.project)
+            .filter(|(_, wait)| matches!(wait.reason, StartWait::ProjectCap | StartWait::Host))
+            .find(|(id, _)| {
+                let other = state.tracks.iter().find(|other| &other.id == *id);
+                other.is_some_and(|other| other.id != track.id && start_order(other) < mine)
+            })
+            .map(|(_, wait)| wait.reason)
+    }
+
+    /// 待っているわけを控え、変わったものを記録し、カードを出し直す。`inner` を持たずに、`runtime` を持って呼ぶ。
+    pub(super) fn note_waits(
+        &self,
+        state: &StoredState,
+        waits: Vec<(TrackId, ProjectId, StartWait)>,
+    ) {
+        let capped =
+            |(.., reason): &(TrackId, ProjectId, StartWait)| *reason == StartWait::ProjectCap;
+        let policy = waits.iter().any(capped).then(|| self.start_policy(state));
+        let now = self.clock.now();
+        let changed = lock(&self.start_waits).together(|kept| {
+            let mut changed = Vec::new();
+            for (track, project, reason) in waits {
+                let policy = policy.as_ref().filter(|_| reason == StartWait::ProjectCap);
+                let cap = policy.and_then(|policy| policy.cap(&project));
+                if kept.note(&track, &project, reason, cap, now) {
+                    changed.push((track, project, reason, cap));
+                }
+            }
+            changed
+        });
+        if changed.is_empty() {
+            return;
+        }
+        let running = self.running_works(state);
+        for (track, project, reason, cap) in &changed {
+            let back = lock(&self.start_queue).back_at(track);
+            let what = StartEvent::Waited {
+                reason: *reason,
+                running: cap.map(|_| running.get(project).copied().unwrap_or(0)),
+                max_running: *cap,
+                back_at: back.filter(|_| *reason == StartWait::Usage),
+            };
+            self.log_start(project, track, what);
+        }
+        // 前の Track と区画の待ちは、カードがその場で出している。
+        let shown = changed.iter().filter(|(.., reason, _)| !reason.preparing());
+        self.show_tracks_again(&shown.map(|(track, ..)| track).collect());
+    }
+
+    /// 中身は変えずに Track を記録し直して版を進め、開いている画面のカードを出し直す。
+    fn show_tracks_again(&self, ids: &HashSet<&TrackId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let recorded = inner.store.state().and_then(|state| {
+            let tracks = state.tracks.into_iter().filter(|t| ids.contains(&t.id));
+            let events = tracks.map(DeckEvent::TrackUpdated).collect();
+            self.record_all(&mut inner, now, events)
+        });
+        if let Err(error) = recorded {
+            eprintln!("deck-service: 待っている作業のカードを出し直せない: {error}");
+        }
+    }
+
+    /// `track` を始めた。待っていれば、わけごとの待った時間と一緒に記録する。
+    pub(super) fn note_started(&self, track: &Track, via: StartVia, session: &SessionId) {
+        let waited = lock(&self.start_waits).finish(&track.id, self.clock.now());
+        let what = StartEvent::Started {
+            via: Some(via),
+            session: session.clone(),
+            waited,
+        };
+        self.log_start(&track.project, &track.id, what);
+    }
+
+    /// `track` を始めずに、待つのをやめた。自動の開始をまだ待っていれば、何もしない。
+    pub(super) fn end_wait(&self, state: &StoredState, track: &TrackId, reason: StartDrop) {
+        let found = state.tracks.iter().find(|found| &found.id == track);
+        if found.is_some_and(waits_auto) {
+            return;
+        }
+        let ended = {
+            let mut waits = lock(&self.start_waits);
+            let project = waits.wait(track).map(|wait| wait.project.clone());
+            let waited = waits.finish(track, self.clock.now());
+            project.map(|project| (project, waited))
+        };
+        if let Some((project, waited)) = ended {
+            let reason = Some(reason);
+            self.log_start(&project, track, StartEvent::Dropped { reason, waited });
+        }
+    }
+
+    /// 見回りの終わりに、控えを今の様子に合わせる。
+    fn settle_starts(&self, waits: Vec<(TrackId, ProjectId, StartWait)>) -> Result<(), StoreError> {
+        let state = lock(&self.inner).store.state()?;
+        let queued = lock(&self.start_queue).tracks();
+        let find = |id: &TrackId| state.tracks.iter().find(|track| &track.id == id);
+        let waiting = |id: &TrackId| queued.contains(id) || find(id).is_some_and(waits_auto);
+        let waits = one_each(waits).filter(|(id, ..)| waiting(id)).collect();
+        self.note_waits(&state, waits);
+        let kept = lock(&self.start_waits).kept();
+        for id in kept.iter().filter(|id| !waiting(id)) {
+            self.end_wait(&state, id, why_ended(&state, id));
+        }
+        Ok(())
+    }
+
+    /// `track` に書いた自動の開始の設定に、利用者が決めた印を付ける。自動の開始を待たない設定なら印を外す。書いたあとに
+    /// 設定が変わっていれば（再送など）、何もしない。`work` を省くと、始める Issue（つないだ最初のもの）に結ぶ。
+    pub(super) fn mark_start(&self, track: &Track, by: MarkedBy, work: Option<&WorkRef>) {
+        let id = &track.id;
+        let state = match lock(&self.inner).store.state() {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("deck-service: {id} の自動の開始を決めた人を残せない: {error}");
+                return;
+            }
+        };
+        let found = state.tracks.iter().find(|found| &found.id == id);
+        let Some(found) = found.filter(|found| found.auto_start == track.auto_start) else {
+            return;
+        };
+        if by == MarkedBy::UserSet {
+            lock(&self.start_queue).auto_set(id);
+        }
+        let mut waits = lock(&self.start_waits);
+        if !waits_auto(found) {
+            waits.unmark(id);
+            return;
+        }
+        // 順番だけを直したときは、同じ指示への1件ずつの許可を残す。
+        if by == MarkedBy::UserSet && waits.approved(found).is_some() {
+            return;
+        }
+        let work = work
+            .cloned()
+            .or_else(|| track_order::work_of(found, &state));
+        let prompt = found.auto_start.as_ref();
+        let prompt = prompt.and_then(|auto| auto.prompt.as_deref());
+        if let Some(work) = work {
+            let adopted = merge_queue::adopted_column(found.column);
+            waits.mark(id, by, &work, prompt, adopted);
+        }
+    }
+}

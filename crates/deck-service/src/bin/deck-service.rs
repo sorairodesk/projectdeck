@@ -33,15 +33,15 @@ use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
     DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, LocalLinuxHost, MergeQueue,
-    PREVIEW_FEATURE, PROXY_V1_FEATURE, SecondReview, Service, Shell, SlackAccess, SystemClock,
-    SystemDeployer, TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config,
-    has_refusal, hold_service_lock, mcp_router, router_with_web, spawn_background,
-    spawn_preview_proxy,
+    PREVIEW_FEATURE, PROXY_V1_FEATURE, ProjectRegistry, RepoRules, SecondReview, Service, Shell,
+    SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity, Workspaces, check_harnesses,
+    cloud_router, examine_config, has_refusal, hold_service_lock, mcp_router, router_with_web,
+    spawn_background, spawn_preview_proxy,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubBranchCi, GitHubIssueWriter,
-    GitHubMergeQueue, GitHubRelease, GitHubSource, ProjectCatalog, ProjectConfig, SlackReader,
-    SlackWeb, SystemRunner, TranscriptReader,
+    GitHubMergeQueue, GitHubRelease, GitHubSource, ProjectConfig, SlackReader, SlackWeb,
+    SystemRunner, TranscriptReader,
 };
 use deck_store::{BoardRef, IconStore, IdeaStore, SUPPORTED_SCHEMA, SqliteStore, StoreLocation};
 use tokio::net::TcpListener;
@@ -368,7 +368,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     match exec.reason() {
         Some(reason) => println!(
-            "deck-service: 実行ごとの cgroup を使わない（{}: {reason}）。bot の停止は停止済みに進まない",
+            "deck-service: 実行ごとの cgroup を使わない（{}: {reason}）。bot を止めても「停止中」にならない",
             exec.mode().as_str()
         ),
         None => println!("deck-service: 実行ごとの cgroup を使う"),
@@ -388,8 +388,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ))
         })
         .collect();
-    // GitHub を読み書きする部品は、同じ一覧を見る（動いたまま企画を足せるように。#419）。
-    let catalog = ProjectCatalog::from(projects);
+    // 画面から足した企画（projects.json、#419）を、設定のファイルの企画に合わせる。GitHub を読み書きする
+    // 部品は、同じ一覧を見る（動いたまま企画を足せるように）。
+    let registry = ProjectRegistry::open(
+        &settings.data_dir,
+        projects,
+        config.repos.keys().cloned(),
+        RepoRules {
+            runner: Arc::new(SystemRunner::reads()),
+            accounts: gh_accounts.clone(),
+            identities: gh_identities.clone(),
+            exclude_names: config.exclude_names.clone(),
+            exclude_dirs: config.exclude_dirs.clone(),
+        },
+    );
+    let catalog = registry.catalog();
     let board_io = Arc::new(GitHubBoards::new(catalog.clone()).with_accounts(gh_accounts.clone()));
     // #773：すべての実行を開始時に登録する停止ポート。起動世代は Service が決めてから合わせる。
     let stop_port = deck_agent::StopPort::new(0);
@@ -449,6 +462,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         host: bot_host,
     })?);
     service.set_bot_stop_port(stop_port);
+    service.enable_project_registry(registry)?;
     if let Some(write) = config.github_adopted_label_write {
         service.set_adopted_label_write(write);
     }

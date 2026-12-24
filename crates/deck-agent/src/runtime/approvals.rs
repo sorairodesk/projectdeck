@@ -473,21 +473,30 @@ fn child_gone<W: CliWriter>(sup: &Supervised<W>) -> bool {
     parent_gone && (!sup.descendants || lock(&sup.child).descendants_gone())
 }
 
+/// 「止める」の終わりを確かめ直す間隔。
+const RECHECK: Duration = Duration::from_millis(100);
+
 /// 「止める」の見張り。最初に頼んだときから `interrupt_timeout` のうちに、対象のターンの終わりを確かめられなければ、
 /// 世代を回収する。
 pub(super) fn watch_stop<W: CliWriter + 'static>(sup: Supervised<W>, serial: u64) {
     let deadline = Instant::now() + sup.interrupt_timeout;
     thread::spawn(move || {
+        let mut recheck = Instant::now() + RECHECK;
         loop {
             let late = Instant::now() >= deadline;
             // 見直しと回収の開始は、同じロックの中で行う（期限ちょうどに終わったターンを回収しない）。
-            let machine = lock(&sup.machine);
+            let mut machine = lock(&sup.machine);
             if machine.exit_code().is_some() || !machine.stop_open(serial) {
                 return;
             }
             if late {
                 begin_reap(&sup);
                 return;
+            }
+            if Instant::now() >= recheck {
+                recheck = Instant::now() + RECHECK;
+                let out = machine.recheck_stop(serial);
+                sup.emit(out);
             }
             drop(machine);
             thread::sleep(Duration::from_millis(5));

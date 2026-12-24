@@ -151,11 +151,11 @@ Environment=DECK_EXEC_CGROUP=1
 - **入れたあとに確かめる**：`systemctl --user show -p Delegate deck-service@<版>` が `yes`、journal に「実行ごとの cgroup を使う」と出ている、作業を1つ動かすと `systemctl --user status deck-service@<版>` に `deck-exec-…/e-…` が出て、終えると `e-…` が消える。
 - **使えないとき**：2行があっても条件に合わなければ、サービスは今まで通り動き、理由を journal と停止の状態に出します。版を戻す必要はありません。
 - **戻す**：2行を外し、`systemctl --user daemon-reload` して、次の版へ切り替えます。
-- 2行のないまま同じ版を再起動すると、再起動の前の実行が残っていないことを確かめられず、次の停止が停止済みにならないことがあります。別の版への切り替えなら、前のユニットの cgroup が空になったことで確かめます。
+- 2行のないまま同じ版を再起動すると、再起動の前の実行が残っていないことを確かめられず、次の停止が「停止中」にならないことがあります。別の版への切り替えなら、前のユニットの cgroup が空になったことで確かめます。
 
-- この2行があっても、Deck が ssh で別の端末に起動した bot の実行は、終わったことを確かめられません。残っていると停止済みに進まず、版の切り替えや PC の再起動でも解消しません。解除のしかたは [github.md](github.md#停止済みが言えること) の「別の端末で動かす実行」にあります。
+- この2行があっても、Deck が ssh で別の端末に起動した bot の実行は、終わったことを確かめられません。残っていると「停止中」にならず、版の切り替えや PC の再起動でも解消しません。解除のしかたは [github.md](github.md#停止済みが言えること) の「別の端末で動かす実行」にあります。
 
-停止済みの表示が何を確かめたものかも、[github.md](github.md#停止済みが言えること) にあります。
+「bot は停止中です」の表示が何を確かめたものかも、[github.md](github.md#停止済みが言えること) にあります。
 
 ## 定期のバックアップ
 
@@ -176,7 +176,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `<data_dir>` の下 | 写すか | 理由 |
 |---|---|---|
 | `deck.sqlite3` | 写す（1） | 保存先。Online Backup API で写す |
-| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`worker-reports.jsonl`・`track-attempts.json`・`limit-resume.json`・`role-models.json`・`start-policy.json`・`start-waits.json`・`start-log.jsonl`・`measurement-contracts.json`・`measurement-results.jsonl`・`attention-feedback.json`・`idea-judgments.json`・`release-candidates.json`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`gateway-answers.json`・`mcp-servers.json`・`schedules.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json`・`terminal-log.jsonl`・`terminal-log.old.jsonl` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、作業の終わりの報告の記録、失敗が続いた Track の回数と止めた印、枠切れで止まった会話を自動で続けるかの設定、画面で保存した役割ごとの既定のモデル、企画ごとの同時に動かす作業の上限と、始めるのを待つ作業の控えと記録、計測の契約と候補ごとの結果、答えたあとの「材料が足りなかった」の印、Idea の一括の判定とその費用、main へ入れる前の材料と作った PR、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画と届いた答え、MCP サーバーの一覧、決めた時刻に Track を作る予定（別の場所に写した Deck では、画面で認めるまで動かない）、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント、端末を開いた・閉じた記録（打った文字と出力は入っていない）。ほかから作り直せない |
+| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`worker-reports.jsonl`・`track-attempts.json`・`limit-resume.json`・`role-models.json`・`start-policy.json`・`start-waits.json`・`start-log.jsonl`・`measurement-contracts.json`・`measurement-results.jsonl`・`attention-feedback.json`・`idea-judgments.json`・`release-candidates.json`・`search-log.jsonl`・`gateway.json`・`gateway-events.json`・`gateway-reads.json`・`gateway-answers.json`・`mcp-servers.json`・`schedules.json`・`notifications.json`・`overnight.json`・`pr-notices.json`・`incidents.jsonl`・`review-findings.jsonl`・`mcp-calls.jsonl`・`perf.jsonl`・`decision-packs.jsonl`・`claude-account-choices.json`・`projects.json`・`terminal-log.jsonl`・`terminal-log.old.jsonl` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、作業の終わりの報告の記録、失敗が続いた Track の回数と止めた印、枠切れで止まった会話を自動で続けるかの設定、画面で保存した役割ごとの既定のモデル、企画ごとの同時に動かす作業の上限と、始めるのを待つ作業の控えと記録、計測の契約と候補ごとの結果、答えたあとの「材料が足りなかった」の印、Idea の一括の判定とその費用、main へ入れる前の材料と作った PR、検索の記録、窓口のトークンの指紋と出来事の控えと読んでよい企画と届いた答え、MCP サーバーの一覧、決めた時刻に Track を作る予定（別の場所に写した Deck では、画面で認めるまで動かない）、通知とおやすみモードの設定、PR の知らせ済みの印、失敗・レビュー・MCP の呼び出し・表示時間の記録、判断の控え、画面で選んだ企画の Claude アカウント、画面から足した企画、端末を開いた・閉じた記録（打った文字と出力は入っていない）。ほかから作り直せない |
 | `chat/`・`drafts/`・`reviews/`・`judges/` | 写さない | 使い捨ての claude の作業フォルダ。会話の記録と保存先に残る |
 | `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
@@ -265,7 +265,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `dot_notified` | 統括 bot に止まったことを知らせた（手すきだった、続きを頼めなかった、頼んだが届いたか分からない） |
 | `awaiting_pr` | 手すきで、開いた PR の結果を待っている。PR の知らせで起き直す |
 | `asked_user` | 権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした（#331） |
-| `left` | 何もしなかった（PR が済んでいる、Track が Done、知らせる bot がいない、前の版が落ちて様子が分からない、続きを頼んだが届いたか分からず、知らせる bot もいない、続きを頼む前に利用者が発言したか、会話を閉じたか、同じ作業を画面から新しく始めた） |
+| `left` | 何もしなかった（PR が済んでいる、Track が Done、知らせる bot がいない、前の版が落ちて様子が分からない、続きを頼んだが届いたか分からず、知らせる bot もいない、続きを頼む前に利用者が発言したか、会話を閉じたか、同じ作業を画面から新しく始めた、手すきで止まり、起動のあとに発言が渡って続いている） |
 
 ターンの途中だった作業でも、bot の停止中か、そのリポジトリの保護中は続きを頼みません。中断した作業として残し、解けたあとに頼みます。その前に利用者が会話に発言したか、会話を閉じたら、頼みません（例外は [github.md](github.md#deck-が代わりに答えることと続きを頼むこと)）。続きを頼んだ文が届いたか分からないときは、二重に頼まないように送り直しません。
 

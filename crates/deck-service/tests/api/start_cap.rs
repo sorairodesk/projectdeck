@@ -1,0 +1,674 @@
+//! 企画ごとの上限と、始めるのを待っている作業の並び・わけ・記録（#484）。
+
+use serde_json::{Value, json};
+
+use crate::common::*;
+use crate::start_queue::*;
+
+/// 企画 `p` の上限を `max` にする。
+fn cap(h: &Harness, max: u32) {
+    let text = json!({ "projects": [{ "project": "p", "max_running": max }] });
+    std::fs::write(h.home.path().join("start-policy.json"), text.to_string()).unwrap();
+}
+
+fn log(h: &Harness) -> Vec<Value> {
+    let text = std::fs::read_to_string(h.home.path().join("start-log.jsonl")).unwrap_or_default();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+async fn stats(h: &Harness) -> StartStats {
+    read(h.get(START_STATS_PATH).await).await
+}
+
+async fn priority(h: &Harness, issue: u32, priority: Priority) {
+    let mut track = card_of(&h.state().await, issue).track;
+    track.priority = Some(priority);
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+}
+
+async fn begin(h: &Harness, app: &Router, issue: u32) -> String {
+    let id = started_session(&start(h, app, issue).await);
+    put_state(h, &id, SessionState::Working);
+    id
+}
+
+/// もう終わった Track の後ろに置き、自動で始める設定にする。
+async fn auto(h: &Harness, issue: u32, prompt: &str) {
+    let create = CreateTrackRequest {
+        column: Column::Done,
+        ..new_track("先に終わるもの", vec![], &format!("before-{issue}"))
+    };
+    let before: Track = read(h.post("/v2/tracks", &create).await).await;
+    let after = SetTrackAfterRequest {
+        after: vec![before.id],
+        auto_start: true,
+        prompt: Some(prompt.into()),
+        idempotency_key: key(&format!("after-{issue}")),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(h, issue).await);
+    let _: Track = read(h.post(&path, &after).await).await;
+}
+
+/// 上限2の企画に3件を頼むと、3件目は待ち、わけがカードと集計と記録に出る。1件の手が空けば始まる。
+#[tokio::test]
+async fn work_over_the_project_cap_waits_and_says_why() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    cap(&h, 2);
+    let first = begin(&h, &app, 10).await;
+    begin(&h, &app, 11).await;
+    let held = start(&h, &app, 12).await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    assert_eq!(held["reason"], "project_cap", "{held}");
+    let label = badge(&h, 12).await.unwrap();
+    assert!(label.contains("この企画の上限（2件）"), "{label}");
+    let (_, text) = tool(&app, "project-p", "deck_state", json!({})).await;
+    assert!(text.contains(r#""start_wait":"project_cap""#), "{text}");
+
+    // 何回見回っても、変わらなければ記録も版も増えない。
+    h.advance(120);
+    let rev = h.state().await.rev;
+    for _ in 0..10 {
+        h.service.start_ready_tracks().unwrap();
+    }
+    assert_eq!(h.state().await.rev, rev);
+    assert!(starts(&h, "#12 を実装する").is_empty());
+    let shown = stats(&h).await;
+    let project = &shown.projects[0];
+    assert_eq!((project.max_running, project.running), (Some(2), 2));
+    assert_eq!((project.started, project.waited), (2, 0));
+    let [waiting] = shown.waiting.as_slice() else {
+        panic!("{shown:?}");
+    };
+    assert_eq!(
+        (waiting.reason, waiting.place),
+        (StartWait::ProjectCap, Some(1))
+    );
+    let lines = log(&h);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[2]["kind"], "waited");
+    assert_eq!(
+        (&lines[2]["running"], &lines[2]["max_running"]),
+        (&json!(2), &json!(2))
+    );
+    assert!(!lines.iter().any(|l| l.to_string().contains("を実装する")));
+
+    // 上限を変えれば、カードの数も変わる。
+    cap(&h, 1);
+    h.service.start_ready_tracks().unwrap();
+    assert!(h.state().await.rev > rev);
+    assert!(badge(&h, 12).await.unwrap().contains("（1件）"));
+    cap(&h, 2);
+    put_state(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#12 を実装する").len(), 1);
+    assert_eq!(badge(&h, 12).await, None);
+    let lines = log(&h);
+    let last = lines.last().unwrap();
+    assert_eq!(
+        (&last["kind"], &last["via"]),
+        (&json!("started"), &json!("bot"))
+    );
+    assert_eq!(last["waited"]["project_cap"], 120);
+    let project = &stats(&h).await.projects[0];
+    assert_eq!((project.started, project.waited), (3, 1));
+}
+
+/// 設定がなければ上限はない。0 なら自動では始めない。利用者が画面から始めるものは止めず、数に入る。
+#[tokio::test]
+async fn only_automatic_starts_are_held() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    for issue in 10..13 {
+        begin(&h, &app, issue).await;
+    }
+    cap(&h, 0);
+    let held = start(&h, &app, 13).await;
+    assert_eq!(held["reason"], "project_cap", "{held}");
+    let label = badge(&h, 13).await.unwrap();
+    assert!(label.contains("自動で始めない"), "{label}");
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(14)),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    assert!(h.post("/v2/sessions", &request).await.status().is_success());
+    assert_eq!(stats(&h).await.projects[0].running, 4);
+}
+
+/// 自動の開始と bot の頼みは、1つの並びで、優先度・作った時刻の順に始まる。空いた直後に届いた頼みも追い越さない。
+#[tokio::test]
+async fn one_line_in_priority_order() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    cap(&h, 1);
+    let first = begin(&h, &app, 10).await;
+    assert_eq!(start(&h, &app, 11).await["status"], "waiting");
+    assert_eq!(start(&h, &app, 12).await["status"], "waiting");
+    auto(&h, 13, "13 の続き").await;
+    priority(&h, 13, Priority::P1).await;
+    priority(&h, 12, Priority::P2).await;
+    priority(&h, 11, Priority::P3).await;
+    h.service.start_ready_tracks().unwrap();
+    let auto_started = |issue| {
+        let h = &h;
+        async move {
+            card_of(&h.state().await, issue)
+                .track
+                .auto_start
+                .unwrap()
+                .started
+        }
+    };
+    assert_eq!(auto_started(13).await, None, "失敗として終わらせない");
+    let label = badge(&h, 13).await.unwrap();
+    assert!(label.contains("この企画の上限"), "{label}");
+    let order: Vec<_> = stats(&h)
+        .await
+        .waiting
+        .into_iter()
+        .map(|w| w.place)
+        .collect();
+    assert_eq!(order, [Some(1), Some(2), Some(3)]);
+
+    h.advance(120);
+    put_state(&h, &first, SessionState::Idle);
+    let late = start(&h, &app, 14).await;
+    assert_eq!(late["reason"], "project_cap", "追い越さない: {late}");
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "13 の続き").len(), 1);
+    assert!(starts(&h, "を実装する").len() == 1, "上限は1件");
+    let session = auto_started(13).await.unwrap().session.unwrap();
+    let via = |h: &Harness| log(h).last().unwrap()["via"].clone();
+    assert_eq!(via(&h), "auto");
+
+    for (issue, before) in [(12, session.0), (11, "".into())] {
+        h.advance(120);
+        let ended = match before.is_empty() {
+            false => before,
+            true => {
+                let spec = starts(&h, "#12 を実装する").pop().unwrap();
+                spec.session_id.unwrap().0
+            }
+        };
+        put_state(&h, &ended, SessionState::Idle);
+        h.service.start_ready_tracks().unwrap();
+        let text = format!("#{issue} を実装する");
+        assert_eq!(starts(&h, &text).len(), 1, "{issue}");
+    }
+}
+
+/// 待ちをやめたら、わけを記録に1行残す。
+#[tokio::test]
+async fn a_dropped_wait_is_logged_with_its_reason() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    cap(&h, 1);
+    begin(&h, &app, 10).await;
+    for issue in [11, 12] {
+        assert_eq!(start(&h, &app, issue).await["status"], "waiting");
+    }
+    auto(&h, 13, "13 の続き").await;
+    h.service.start_ready_tracks().unwrap();
+    for (issue, column) in [(11, Column::Idea), (12, Column::Done)] {
+        move_to(&h, issue, column, &format!("out-{issue}")).await;
+    }
+    let mut track = card_of(&h.state().await, 13).track;
+    track.auto_start = None;
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    h.advance(30);
+    h.service.start_ready_tracks().unwrap();
+    h.service.start_ready_tracks().unwrap();
+    let mut dropped: Vec<_> = log(&h)
+        .into_iter()
+        .filter(|line| line["kind"] == "dropped")
+        .map(|line| {
+            (
+                line["reason"].clone(),
+                line["waited"]["project_cap"].clone(),
+            )
+        })
+        .collect();
+    dropped.sort_by_key(|(reason, _)| reason.to_string());
+    let expected = ["cancelled", "done", "unadopted"].map(|reason| (json!(reason), json!(30)));
+    assert_eq!(dropped, expected);
+    assert!(stats(&h).await.waiting.is_empty());
+}
+
+/// 採用していない作業でも、利用者が1件ずつ許可したものは、区画が空いたら始まる。Todo に上げてから戻すと始まらない。
+#[tokio::test]
+async fn an_approved_start_waits_for_the_lane_without_being_adopted() {
+    for withdrawn in [false, true] {
+        let (h, app) = one_slot(None).await;
+        let first = started_session(&start(&h, &app, 1).await);
+        put_state(&h, &first, SessionState::Idle);
+        for issue in [1, 2] {
+            let mut track = card_of(&h.state().await, issue).track;
+            track.lanes = vec!["tracks".into()];
+            if issue == 2 {
+                track.column = Column::Idea;
+            }
+            h.emit(vec![DeckEvent::TrackUpdated(track)]);
+        }
+        let asked = start(&h, &app, 2).await;
+        let id = AttentionId(asked["attention"].as_str().unwrap().into());
+        let answered = answer(&h, &id, allow(), "allow").await;
+        assert!(answered.status().is_success());
+        let auto = card_of(&h.state().await, 2).track.auto_start.unwrap();
+        assert_eq!(auto.started, None);
+        h.service.start_ready_tracks().unwrap();
+        let label = badge(&h, 2).await.unwrap();
+        assert!(
+            label.contains("自動で開始") && !label.contains("Todo"),
+            "{label}"
+        );
+
+        let to = |column, k: &str| UpdateTrackRequest {
+            column: Some(column),
+            ..track_change(k)
+        };
+        let two = format!("/v2/tracks/{}", track_id(&h, 2).await);
+        if withdrawn {
+            for (column, k) in [(Column::Todo, "up"), (Column::Idea, "down")] {
+                let _: Track = read(h.post(&two, &to(column, k)).await).await;
+                h.service.start_ready_tracks().unwrap();
+            }
+        }
+        let one = format!("/v2/tracks/{}", track_id(&h, 1).await);
+        let _: Track = read(h.post(&one, &to(Column::Done, "done")).await).await;
+        h.advance(120);
+        h.service.start_ready_tracks().unwrap();
+        let started = starts(&h, "#2 を実装する").len();
+        assert_eq!(started, usize::from(!withdrawn), "取り消した: {withdrawn}");
+    }
+}
+
+/// 端末に作業フォルダを用意できなくても、自動の開始は1回は待ってやり直す。続けて2回なら失敗として残す（#877）。
+#[tokio::test]
+async fn an_automatic_start_retries_the_folder_on_a_device() {
+    for back in [true, false] {
+        let away = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (h, _app) = open_queue(failing_mac(away.clone(), None)).await;
+        let on = SetDeviceAvailableRequest { available: true };
+        read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+        let set = SetProjectHostsRequest {
+            work: Some(WorkHostChoice::Device(HostId("macbook".into()))),
+            data: None,
+        };
+        let _: ProjectHosts = read(h.post("/v2/projects/p/hosts", &set).await).await;
+        auto(&h, 1, "1 の続き").await;
+        h.service.start_ready_tracks().unwrap();
+        let label = badge(&h, 1).await.unwrap();
+        assert!(label.contains("作業フォルダを用意できない"), "{label}");
+        away.store(!back, Ordering::SeqCst);
+        h.advance(60);
+        h.service.start_ready_tracks().unwrap();
+        let started = async || {
+            card_of(&h.state().await, 1)
+                .track
+                .auto_start
+                .unwrap()
+                .started
+        };
+        assert_eq!(started().await, None, "まだやり直さない");
+        h.advance(60);
+        h.service.start_ready_tracks().unwrap();
+        let started = started().await.unwrap();
+        assert_eq!(started.session.is_some(), back);
+        let last = log(&h).pop().unwrap();
+        assert_eq!(last["kind"], if back { "started" } else { "dropped" });
+        assert_eq!(last["waited"]["folder"], 120);
+    }
+}
+
+async fn move_to(h: &Harness, issue: u32, column: Column, k: &str) {
+    let update = UpdateTrackRequest {
+        column: Some(column),
+        ..track_change(k)
+    };
+    let path = format!("/v2/tracks/{}", track_id(h, issue).await);
+    let _: Track = read(h.post(&path, &update).await).await;
+}
+
+/// `issue` の開始を頼み、判断待ちで利用者が許可する。
+async fn approved(h: &Harness, app: &Router, issue: u32) {
+    let ask = |mode, k: &'static str| set_mode(h, DotWriteKind::StartSession, mode, k);
+    ask(ApprovalMode::Manual, "ask").await;
+    let asked = start(h, app, issue).await;
+    let id = AttentionId(asked["attention"].as_str().unwrap().into());
+    let answered = answer(h, &id, allow(), "allow").await;
+    assert!(answered.status().is_success());
+    ask(ApprovalMode::Auto, "auto-again").await;
+}
+
+/// 許可したあとで Todo に上げ、Idea に戻して取り消した作業は、見回りがその間に入っていなくても始めない。上限で順番待ちに
+/// あるときも、区画を待っているときも同じ。
+#[tokio::test]
+async fn withdrawing_an_approved_start_between_rounds_stops_it() {
+    for lane in [false, true] {
+        for looked in [false, true] {
+            let (h, app) = open_house(false, Some(ROOMY)).await;
+            cap(&h, 1);
+            let first = begin(&h, &app, 10).await;
+            for issue in [10, 11] {
+                let mut track = card_of(&h.state().await, issue).track;
+                if lane {
+                    track.lanes = vec!["tracks".into()];
+                }
+                if issue == 11 {
+                    track.column = Column::Idea;
+                }
+                h.emit(vec![DeckEvent::TrackUpdated(track)]);
+            }
+            approved(&h, &app, 11).await;
+            h.service.start_ready_tracks().unwrap();
+            move_to(&h, 11, Column::Todo, "up").await;
+            if looked {
+                h.service.start_ready_tracks().unwrap();
+            }
+            pause_bot(&h);
+            move_to(&h, 11, Column::Idea, "down").await;
+            put_state(&h, &first, SessionState::Idle);
+            move_to(&h, 10, Column::Done, "done").await;
+            h.advance(120);
+            resume_bot(&h);
+            h.service.start_ready_tracks().unwrap();
+            h.service.start_ready_tracks().unwrap();
+            assert!(starts(&h, "#11 を実装する").is_empty(), "{lane} {looked}");
+        }
+    }
+}
+
+/// 許可した指示を利用者が書き換えたら、許可は切れる。順番だけを保存し直したときは残る。
+#[tokio::test]
+async fn an_approval_covers_only_the_instruction_that_was_approved() {
+    for changed in [false, true] {
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        begin(&h, &app, 10).await;
+        for issue in [10, 11] {
+            let mut track = card_of(&h.state().await, issue).track;
+            track.lanes = vec!["tracks".into()];
+            if issue == 11 {
+                track.column = Column::Idea;
+            }
+            h.emit(vec![DeckEvent::TrackUpdated(track)]);
+        }
+        approved(&h, &app, 11).await;
+        let track = card_of(&h.state().await, 11).track;
+        let kept = track.auto_start.unwrap().prompt.unwrap();
+        let again = SetTrackAfterRequest {
+            after: track.after,
+            auto_start: true,
+            prompt: Some(if changed { "別の指示".into() } else { kept }),
+            idempotency_key: key("again"),
+        };
+        let path = format!("/v2/tracks/{}/after", track.id);
+        let _: Track = read(h.post(&path, &again).await).await;
+        move_to(&h, 10, Column::Done, "done").await;
+        h.advance(120);
+        h.service.start_ready_tracks().unwrap();
+        let works = h.launched().into_iter();
+        let works = works.filter(|spec| spec.role == SessionRole::Work).count();
+        assert_eq!(works, 1 + usize::from(!changed), "書き換えた: {changed}");
+    }
+}
+
+/// 許可の印が付くのは、利用者が答えたときだけ。おやすみモードの答えと、聞かずに通した設定には付けない。
+#[tokio::test]
+async fn only_the_users_own_answer_is_an_approval() {
+    for by in ["user", "night", "settings"] {
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        begin(&h, &app, 10).await;
+        for issue in [10, 11] {
+            let mut track = card_of(&h.state().await, issue).track;
+            track.lanes = vec!["tracks".into()];
+            h.emit(vec![DeckEvent::TrackUpdated(track)]);
+        }
+        match by {
+            "user" => approved(&h, &app, 11).await,
+            "settings" => {
+                start(&h, &app, 11).await;
+            }
+            _ => {
+                set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "ask").await;
+                start(&h, &app, 11).await;
+                let night = SetOvernightRequest {
+                    on: true,
+                    until: Timestamp::from_unix_secs(h.clock.now().unix_secs() + 8 * 3600),
+                };
+                h.service.set_overnight(night).unwrap();
+                h.advance(60);
+            }
+        }
+        let auto = card_of(&h.state().await, 11).track.auto_start;
+        assert!(auto.is_some(), "{by}: 区画を待っている");
+        let kept = std::fs::read_to_string(h.home.path().join("start-waits.json")).unwrap();
+        assert_eq!(kept.contains("user_approved"), by == "user", "{by}: {kept}");
+    }
+}
+
+/// 前の Track を待って自動で始める Track を、bot が「今始めて」と頼んで上限で待つと、その頼みが残って、空けば始まる。
+#[tokio::test]
+async fn an_ask_newer_than_the_automatic_start_keeps_its_place() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    cap(&h, 1);
+    let first = begin(&h, &app, 10).await;
+    let after = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 12).await)],
+        auto_start: true,
+        prompt: Some("古い指示".into()),
+        idempotency_key: key("after"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 11).await);
+    let _: Track = read(h.post(&path, &after).await).await;
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 11).await.unwrap().starts_with("待ち："));
+
+    assert_eq!(start(&h, &app, 11).await["reason"], "project_cap");
+    h.service.start_ready_tracks().unwrap();
+    let label = badge(&h, 11).await.unwrap();
+    assert!(label.contains("この企画の上限"), "{label}");
+    // 2つのわけで待っていても、控えは1つ。見回るたびに版と記録が増えない。
+    let (rev, lines) = (h.state().await.rev, log(&h).len());
+    for _ in 0..3 {
+        h.service.start_ready_tracks().unwrap();
+    }
+    assert_eq!((h.state().await.rev, log(&h).len()), (rev, lines));
+
+    h.advance(120);
+    put_state(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#11 を実装する").len(), 1);
+    assert!(starts(&h, "古い指示").is_empty());
+}
+
+/// 自動の開始の番が来ている Track への新しい頼みは、並んでも、すぐ始まっても、古い指示の代わりになる。
+#[tokio::test]
+async fn an_ask_replaces_an_automatic_start_whose_turn_has_come() {
+    for held in [true, false] {
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        cap(&h, 1);
+        let first = begin(&h, &app, 10).await;
+        auto(&h, 11, "古い指示").await;
+        h.service.start_ready_tracks().unwrap();
+        if held {
+            assert_eq!(start(&h, &app, 11).await["reason"], "project_cap");
+        }
+        h.advance(120);
+        put_state(&h, &first, SessionState::Idle);
+        if !held {
+            begin(&h, &app, 11).await;
+        }
+        for _ in 0..3 {
+            h.service.start_ready_tracks().unwrap();
+            h.service.pump_runtime();
+        }
+        assert_eq!(starts(&h, "#11 を実装する").len(), 1, "{held}");
+        let calls = format!("{:?}", h.runtime.calls());
+        assert!(!calls.contains("古い指示"), "{held}: {calls}");
+        let auto = card_of(&h.state().await, 11).track.auto_start.unwrap();
+        assert!(auto.started.unwrap().session.is_some(), "{held}");
+        let started = log(&h).into_iter().filter(|l| l["kind"] == "started");
+        assert_eq!(started.count(), 2, "{held}");
+    }
+}
+
+/// 頼みの端末だけが使えなくても、並んだ頼みを差し置いて、古い指示を別の端末で始めない。
+#[tokio::test]
+async fn an_automatic_start_does_not_overtake_a_newer_ask_for_another_device() {
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (h, app) = open_queue(failing_mac(away.clone(), Some(1))).await;
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    let ask = async |issue: u32| {
+        let arguments = json!({
+            "track": track_id(&h, issue).await, "prompt": format!("#{issue} を実装する"),
+            "model": "opus", "host": "macbook",
+        });
+        let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+        assert!(!is_error, "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    away.store(false, Ordering::SeqCst);
+    let first = started_session(&ask(2).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    // 企画の作業は、ふだんはサービスの PC で動く。
+    let mut track = card_of(&h.state().await, 1).track;
+    track.lanes = vec!["tracks".into()];
+    track.auto_start = Some(AutoStart {
+        prompt: Some("古い指示".into()),
+        started: None,
+    });
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    let held = ask(1).await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    for _ in 0..3 {
+        h.service.start_ready_tracks().unwrap();
+    }
+    assert!(starts(&h, "古い指示").is_empty());
+    h.advance(120);
+    put_on_mac(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#1 を実装する").len(), 1);
+}
+
+/// 同じ区画の自動の開始が2件とも始める番でも、1回の見回りで始まるのは1件だけ（1件ごとに状態を読み直す）。
+#[tokio::test]
+async fn one_round_starts_one_work_per_lane() {
+    let (h, _app) = open_house(false, Some(ROOMY)).await;
+    for issue in [10, 11] {
+        auto(&h, issue, &format!("{issue} の続き")).await;
+        let mut track = card_of(&h.state().await, issue).track;
+        track.lanes = vec!["tracks".into()];
+        h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    }
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "の続き").len(), 1);
+}
+
+/// 並んだあとで利用者が自動の開始を付け直したら、頼みのほうをやめる。
+#[tokio::test]
+async fn an_automatic_start_set_after_the_ask_takes_over() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    cap(&h, 1);
+    begin(&h, &app, 10).await;
+    auto(&h, 11, "はじめの指示").await;
+    assert_eq!(start(&h, &app, 11).await["reason"], "project_cap");
+    let again = SetTrackAfterRequest {
+        after: card_of(&h.state().await, 11).track.after,
+        auto_start: true,
+        prompt: Some("新しい指示".into()),
+        idempotency_key: key("again"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 11).await);
+    let _: Track = read(h.post(&path, &again).await).await;
+    cap(&h, 5);
+    h.service.start_ready_tracks().unwrap();
+    assert!(starts(&h, "#11 を実装する").is_empty());
+    assert_eq!(starts(&h, "新しい指示").len(), 1);
+
+    // 前の Track も区画もなくなった自動の開始は、始まらないので、待っているとも出さない。
+    cap(&h, 1);
+    auto(&h, 12, "12 の続き").await;
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 12).await.unwrap().contains("上限"));
+    let mut track = card_of(&h.state().await, 12).track;
+    track.after = Vec::new();
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    assert!(stats(&h).await.waiting.is_empty(), "見回りの前でも出さない");
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(log(&h).last().unwrap()["kind"], "dropped");
+}
+
+/// 上限が 0 でも、Track にもうある会話へは、自動の開始の指示を送る。
+#[tokio::test]
+async fn an_automatic_start_goes_to_the_conversation_the_track_already_has() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    let first = begin(&h, &app, 10).await;
+    put_state(&h, &first, SessionState::Idle);
+    cap(&h, 0);
+    auto(&h, 10, "10 の続き").await;
+    h.service.start_ready_tracks().unwrap();
+    let auto = card_of(&h.state().await, 10).track.auto_start.unwrap();
+    let started = auto.started.expect("待たせない");
+    assert_eq!(started.session, Some(SessionId(first)));
+    assert!(starts(&h, "10 の続き").is_empty(), "新しくは始めない");
+}
+
+/// 上限が 0 でも、利用枠が切れて止まった作業は、次のアカウントで続ける。
+#[tokio::test]
+async fn work_stopped_by_a_limit_moves_on_whatever_the_cap_is() {
+    use crate::limit_move as moves;
+    let (h, app) = moves::deck(r#"["team", "default"]"#).await;
+    let first = moves::started(&h, &app, 1, "opus").await;
+    cap(&h, 0);
+    moves::stop_by_limit(&h, &first, "t1");
+    moves::look(&h);
+    assert_eq!(moves::starts(&h).len(), 2);
+}
+
+/// 止まった作業が次のアカウントを待つ間に、同じ Track の別の Issue の作業を頼んだら、上限を見て、始めたことも記録に
+/// 残す（#1719）。
+#[tokio::test]
+async fn another_issue_beside_a_waiting_move_counts_as_a_new_start() {
+    use crate::limit_move as moves;
+    use crate::limit_resume::{start_issue, two_issues};
+    for max in [1, 5] {
+        let (h, app) = moves::deck(r#"["team", "default"]"#).await;
+        let track = two_issues(&h).await;
+        let first = start_issue(&app, &track, 1, "opus").await;
+        let first = SessionId(first["session"].as_str().unwrap().into());
+        moves::started(&h, &app, 2, "opus").await;
+        cap(&h, max);
+        // 続けて始めたところでは、機械の重さが測れるまで待つ。
+        h.advance(180);
+        moves::stop_by_limit(&h, &first, "t1");
+        assert!(h.service.limit_moved(&first));
+        let asked = start_issue(&app, &track, 3, "sonnet").await;
+        let begun = log(&h).iter().filter(|e| e["kind"] == "started").count();
+        if max == 1 {
+            assert_eq!(asked["status"], "waiting", "{asked}");
+            assert_eq!(begun, 2, "{:?}", log(&h));
+        } else {
+            assert_eq!(asked["status"], "done", "{asked}");
+            assert_eq!(begun, 3, "{:?}", log(&h));
+            assert!(h.service.limit_moved(&first), "止まった作業の待ちは残る");
+        }
+    }
+}
+
+/// 利用者が前の Track を待たせた作業は、枠切れで止まっても、待たずに次のアカウントで続けない。
+#[tokio::test]
+async fn held_work_stopped_by_a_limit_does_not_move_on_before_its_turn() {
+    use crate::limit_move as moves;
+    let (h, app) = moves::deck(r#"["team", "default"]"#).await;
+    let first = moves::started(&h, &app, 1, "opus").await;
+    let hold = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 2).await)],
+        auto_start: true,
+        prompt: Some("先のものを取り込んで続ける".into()),
+        idempotency_key: key("hold"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 1).await);
+    let _: Track = read(h.post(&path, &hold).await).await;
+    moves::stop_by_limit(&h, &first, "t1");
+    moves::look(&h);
+    assert_eq!(moves::starts(&h).len(), 1);
+}
