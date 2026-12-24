@@ -1388,9 +1388,8 @@ async fn a_note_waiting_for_room_is_delivered_once() {
     assert_eq!(house.record(), Value::Null);
 }
 
-/// 枠が置き忘れの裏の作業で埋まっていても、しばらく待ったら空けて、続きを頼む。
-#[tokio::test]
-async fn a_leftover_background_task_does_not_block_continuations_forever() {
+/// 続きの頼みを待つ会話 `id` と、置き忘れの開発サーバーを残して枠を持つ会話。
+async fn continuation_behind_a_server() -> (Harness, SessionId, SessionId) {
     let limits = PoolLimits {
         max_live_processes: Some(1),
         idle_stop_secs: None,
@@ -1415,6 +1414,13 @@ async fn a_leftover_background_task_does_not_block_continuations_forever() {
     h.runtime.0.lock().unwrap().background = vec![server.clone()];
     h.see(&server, idle_with(&[command("dev")]));
     h.owned_state(&server, SessionState::Idle, SessionRole::Work);
+    (h, id, server)
+}
+
+/// 枠が置き忘れの裏の作業で埋まっていても、しばらく待ったら空けて、続きを頼む。
+#[tokio::test]
+async fn a_leftover_background_task_does_not_block_continuations_forever() {
+    let (h, id, server) = continuation_behind_a_server().await;
     h.put_off();
     h.advance(29 * 60);
     h.round();
@@ -1430,6 +1436,28 @@ async fn a_leftover_background_task_does_not_block_continuations_forever() {
     h.round();
     assert_eq!(h.asked(&id).len(), 1);
     assert!(h.runtime.calls().contains(&closed));
+}
+
+/// 切り替えの準備の間は、枠を待った長さに数えない。見送ったあと、また5分待ってから裏の作業を止める（#1550）。
+#[tokio::test]
+async fn the_wait_for_room_starts_over_after_a_put_off_switch() {
+    let (h, id, server) = continuation_behind_a_server().await;
+    h.put_off();
+    h.advance(4 * 60);
+    h.round();
+    // 裏の作業が置き忘れに見える長さまで、準備を続ける。
+    for _ in 0..4 {
+        h.drain();
+        h.round();
+        h.advance(9 * 60);
+    }
+    h.put_off();
+    let closed = RuntimeCall::Close(server);
+    assert!(!h.runtime.calls().contains(&closed), "準備の間も数えた");
+    h.advance(5 * 60);
+    h.round();
+    assert!(h.runtime.calls().contains(&closed));
+    assert_eq!(h.asked(&id).len(), 1);
 }
 
 /// 裏のサブエージェントだけが動く会話（「作業中」に見える）は、続きを進める文でなく、失ったことの知らせを受ける。
