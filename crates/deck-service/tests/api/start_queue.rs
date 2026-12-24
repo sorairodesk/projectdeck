@@ -1352,7 +1352,7 @@ async fn nothing_new_starts_while_paused_not_even_by_the_user() {
     assert!(h.post("/v2/sessions", &again).await.status().is_success());
 }
 
-/// 利用者が始めた会話は、停止中は無操作でも止めないので、続きを送れる。再開したら、いつもどおり止める。
+/// 利用者が始めた会話は、停止中は無操作でも止めないので、続きを送れる。
 #[tokio::test]
 async fn the_user_can_continue_an_idle_session_while_paused() {
     let (h, cli, time) = wired();
@@ -1476,4 +1476,248 @@ async fn a_drain_in_the_middle_of_an_automatic_start_is_not_a_failure() {
         let auto = card_of(&state, issue).track.auto_start.unwrap();
         assert_eq!(auto.started, None, "#{issue}");
     }
+}
+
+/// 待っている Track に、前に作業を終えた Issue をつないでも（2つの Track をまとめるなど）、待ちは残る。
+#[tokio::test]
+async fn linking_an_issue_with_finished_work_keeps_the_wait() {
+    let (h, app) = one_slot(None).await;
+    add_issue(&h, 3).await;
+    // #3 の作業は、#2 を頼む前に終わっている。
+    let old = started_session(&start(&h, &app, 3).await);
+    put_state(&h, &old, SessionState::Working);
+    put_state(&h, &old, SessionState::Done);
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    h.advance(600);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    let item3 = TrackItem::Issue(item(3));
+    let from = track_id(&h, 3).await;
+    let to = track_id(&h, 2).await;
+    let remove = TrackLinkRequest {
+        item: item3.clone(),
+        idempotency_key: key("rm3"),
+    };
+    let _: Track = read(
+        h.post(&format!("/v2/tracks/{from}/links/remove"), &remove)
+            .await,
+    )
+    .await;
+    let add = TrackLinkRequest {
+        item: item3,
+        idempotency_key: key("add3"),
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{to}/links"), &add).await).await;
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 2).await.is_some(), "待ちが消えた");
+    put_state(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#2 を実装する").len(), 1, "始まらない");
+}
+
+/// 待つ間に利用者が画面から始めて、すぐ失敗した（claude が起きなかった）ら、待ちは残って、あとで始まる。
+#[tokio::test]
+async fn a_manual_start_that_failed_at_once_keeps_the_wait() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    put_state(&h, &first, SessionState::Idle);
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(2)),
+        prompt: Some("利用者の指示".into()),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    put_state(&h, &mine.session.id.0, SessionState::Failed);
+    h.advance(300);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#2 を実装する").len(), 1, "待ちが消えた");
+}
+
+/// ドレインを取り消したら、待っている作業が同じ順で続く。
+#[tokio::test]
+async fn a_cancelled_drain_continues_the_round() {
+    let hook = PrReadHook::default();
+    let (h, _app, made) = two_waiting_for_the_mac(&hook).await;
+    let service = h.service.clone();
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        service.start_drain(600).unwrap();
+    }));
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(made.load(Ordering::SeqCst), 1, "ドレインの間は用意しない");
+    h.service.stop_drain().unwrap();
+    h.service.start_ready_tracks().unwrap();
+    let all = starts(&h, "を実装する");
+    assert_eq!(all.len(), 3);
+    assert!(all[1].prompt.as_ref().unwrap().contains("#2 を実装する"));
+}
+
+/// ドレインが期限で解けたあと、自動の開始が続く。
+#[tokio::test]
+async fn an_expired_drain_continues_the_automatic_start() {
+    let hook = PrReadHook::default();
+    let (devices, _made) = hooked_mac(hook.clone());
+    let (h, _app) = open_queue(devices).await;
+    choose_mac(&h).await;
+    let before = done_track(&h).await;
+    for issue in [1, 2] {
+        wait_after(&h, issue, &before).await;
+    }
+    let service = h.service.clone();
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        service.start_drain(600).unwrap();
+    }));
+    h.service.start_ready_tracks().unwrap();
+    assert!(starts(&h, "続きの作業").is_empty());
+    h.advance(601);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "続きの作業").len(), 2);
+}
+
+/// ドレインの間に頼み直して断られたあと、再起動した版が前の頼みを始める。
+#[tokio::test]
+async fn the_wait_survives_a_drain_and_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dots = dir.path().join("dots");
+    let slot = || {
+        Devices::in_memory(Vec::new())
+            .serving(HostId("server".into()), Vec::new())
+            .limiting([(HostId("server".into()), 1)].into())
+    };
+    let h = harness_full(
+        SqliteStore::open(store.clone()).unwrap(),
+        Some(dots.clone()),
+        true,
+        None,
+        slot(),
+    );
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    for issue in [1, 2] {
+        let id = track_id(&h, issue).await;
+        adopt(&h, &id, &format!("adopt-{issue}")).await;
+    }
+    let app = mcp_router(h.service.clone());
+    // #2 には前に終えた作業がある。
+    let old = started_session(&start(&h, &app, 2).await);
+    put_state(&h, &old, SessionState::Working);
+    put_state(&h, &old, SessionState::Done);
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    put_state(&h, &first, SessionState::Idle);
+    h.advance(300);
+    h.service.start_drain(600).unwrap();
+    let again = serde_json::json!({ "track": track_id(&h, 2).await, "prompt": "もう一度" });
+    let (failed, text) = tool(&app, "project-p", "start_track_session", again).await;
+    assert!(failed, "{text}");
+    drop(app);
+    drop(h);
+    let h = harness_full(
+        SqliteStore::open(store).unwrap(),
+        Some(dots),
+        true,
+        None,
+        slot(),
+    );
+    h.service.poll_works().unwrap();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#2 を実装する").len(), 1);
+}
+
+/// 利用者が始めて、dot が仕事を頼んだ会話は、停止を始めて60秒で終える。利用者だけの会話は残る。再開した
+/// あとは、いつもどおり無操作で止める。
+#[tokio::test]
+async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
+    let (h, cli, time) = wired();
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "auto").await;
+    let app = mcp_router(h.service.clone());
+    let mut ids = Vec::new();
+    for issue in [1, 2] {
+        let request = StartSessionRequest {
+            prompt: Some("始める".into()),
+            ..start_request(SessionRole::Work, &format!("mine-{issue}"))
+        };
+        let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+        ids.push(mine.session.id.0);
+    }
+    let settle = |h: &Harness, id: &str| {
+        for line in [
+            serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }),
+            serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
+        ] {
+            for sender in cli.lines.lock().unwrap().iter() {
+                let _ = sender.send(line.to_string());
+            }
+        }
+        for _ in 0..200 {
+            h.service.pump_runtime();
+            if h.service
+                .session(&SessionId(id.into()))
+                .unwrap()
+                .session
+                .state
+                == SessionState::Idle
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("待機にならない {id}");
+    };
+    settle(&h, &ids[0]);
+    settle(&h, &ids[1]);
+    let send = serde_json::json!({ "session": ids[0], "text": "bot の頼み" });
+    let (failed, text) = tool(&app, "project-p", "send_to_session", send).await;
+    assert!(!failed, "{text}");
+    h.service.pump_runtime();
+    settle(&h, &ids[0]);
+    crate::bot_control::pause(&h.service);
+    time.fetch_add(61, Ordering::SeqCst);
+    h.advance(61);
+    h.service.pump_runtime();
+    let more = |id: &str, k: &str| {
+        (
+            format!("/v2/sessions/{id}/messages"),
+            SendRequest {
+                text: "続き".into(),
+                idempotency_key: key(k),
+                attachments: Vec::new(),
+            },
+        )
+    };
+    let (path, body) = more(&ids[0], "m0");
+    let refused = h.post(&path, &body).await;
+    assert_eq!(refused.status(), 409, "停止で終えていない");
+    time.fetch_add(3_600, Ordering::SeqCst);
+    h.service.pump_runtime();
+    let (path, body) = more(&ids[1], "m1");
+    assert!(h.post(&path, &body).await.status().is_success());
+    // 再開したら、いつもどおり止める。
+    h.service.pump_runtime();
+    settle(&h, &ids[1]);
+    crate::bot_control::carry_on(&h.service);
+    let closed = || cli.script.written.lock().unwrap().len();
+    let before = closed();
+    time.fetch_add(901, Ordering::SeqCst);
+    h.service.pump_runtime();
+    let (path, body) = more(&ids[1], "m2");
+    assert!(h.post(&path, &body).await.status().is_success());
+    assert_eq!(closed(), before + 1, "無操作で止まり、起こし直していない");
 }

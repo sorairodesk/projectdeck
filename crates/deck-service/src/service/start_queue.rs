@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 
 use deck_agent::AgentRuntime;
 use deck_api::{
-    ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, ProjectId, SessionId,
-    SessionRole, Timestamp, Track, TrackCard, TrackId, WorkHostChoice,
+    AgentSession, ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, ProjectId,
+    SessionId, SessionRole, SessionState, Timestamp, Track, TrackCard, TrackId, WorkHostChoice,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,7 @@ use super::dot_writes::DotWrite;
 use super::drain::is_drain_refusal;
 use super::sessions::DEVICE_FOLDER;
 use super::todo_notice::attention_held;
-use super::{Service, budget_policy, claude_account, devices, lock, merge_queue, tracks};
+use super::{Service, budget_policy, claude_account, devices, is_ended, lock, merge_queue, tracks};
 
 const FILE: &str = "start_queue.json";
 
@@ -66,8 +66,8 @@ struct Waiting {
     dot: Option<CoordinatorId>,
     /// 頼んだとき、Track が採用の列にあった。待つ間に出たら、待ちをやめる。
     adopted: bool,
-    /// 頼んだとき、Track にもうあった作業のセッション。これ以外があれば、別に始まったと見る。bot の停止中は
-    /// 見回らないので、その間に始まって終わったものも数える。
+    /// 頼んだとき、Track にもうあった作業のセッション。これ以外が始まっていれば、別に始まったと見る
+    /// （[`started_meanwhile`]）。bot の停止中は見回らないので、その間に終わったものも見る。
     #[serde(default)]
     known: Vec<SessionId>,
     /// 端末に作業フォルダを用意できなかった時刻。測る前に SSH が切れたのかもしれないので、
@@ -222,14 +222,20 @@ fn track_of<'a>(state: &'a StoredState, id: &TrackId) -> Option<&'a Track> {
 }
 
 /// Track の作業のセッション（終わったものも含む）。
-fn work_sessions(state: &StoredState, track: &Track) -> Vec<SessionId> {
+fn work_sessions<'a>(state: &'a StoredState, track: &Track) -> Vec<&'a AgentSession> {
     let bound = tracks::track_session_ids(track, &state.bindings);
     state
         .sessions
         .iter()
         .filter(|s| bound.contains(&s.id) && s.role == Some(SessionRole::Work))
-        .map(|s| s.id.clone())
         .collect()
+}
+
+/// 待つ間に始まった作業か。もう終わったものは、待ち始めたあとに始まって最後まで進んだものだけを数える（前に
+/// 終わった作業のある Issue をつないだときと、始めてすぐ失敗したときに、待ちを消さない）。
+fn started_meanwhile(session: &AgentSession, since: Timestamp) -> bool {
+    !is_ended(session.state)
+        || (session.state == SessionState::Done && session.started_at.is_some_and(|at| at >= since))
 }
 
 /// もう始めなくてよいわけ。
@@ -255,7 +261,7 @@ fn no_longer_wanted(state: &StoredState, waiting: &Waiting) -> Option<&'static s
     }
     work_sessions(state, track)
         .iter()
-        .any(|id| !waiting.known.contains(id))
+        .any(|s| !waiting.known.contains(&s.id) && started_meanwhile(s, waiting.at))
         .then_some("Track の作業がもう始まっている")
 }
 
@@ -334,7 +340,10 @@ impl Service {
                     at: self.clock.now(),
                     dot: requester.cloned(),
                     adopted: found.is_some_and(|t| merge_queue::adopted_column(t.column)),
-                    known: found.map_or_else(Vec::new, |t| work_sessions(&state, t)),
+                    known: found.map_or_else(Vec::new, |t| {
+                        let sessions = work_sessions(&state, t);
+                        sessions.into_iter().map(|s| s.id.clone()).collect()
+                    }),
                     folder_failed: None,
                     write: write.clone(),
                 });
