@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -118,7 +118,7 @@ const ASKED_MAX: usize = 200;
 const WAITING_MAX: usize = 1_000;
 
 pub struct Page {
-    browser: Browser,
+    browser: Arc<Browser>,
     session: String,
     port: u16,
     width: Width,
@@ -126,11 +126,24 @@ pub struct Page {
     mark: String,
     /// 今の操作を打ち切る時刻。
     until: Instant,
+    /// 呼んだ側が待てる時刻（[`Page::finish_by`]）。
+    limit: Option<Instant>,
     heard: Arc<Mutex<Heard>>,
     /// 部品（`backendDOMNodeId`）の番号。同じ部品は、見直しても同じ番号。
     numbers: HashMap<i64, usize>,
     /// 最後に見た画面の行。
     last: Vec<Line>,
+}
+
+/// ブラウザを、使っている途中でもすぐ止める。使っている側の呼び出しは、わけを返して終わる。
+pub struct Stopper(Weak<Browser>);
+
+impl Stopper {
+    pub fn stop(&self) {
+        if let Some(browser) = self.0.upgrade() {
+            browser.kill();
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -305,12 +318,12 @@ impl Page {
         let mark = crate::new_trace_secret().map_err(|error| format!("乱数を作れない: {error}"))?;
         let mark = mark.iter().take(8).map(|b| format!("{b:02x}")).collect();
         let hearing = Arc::clone(&heard);
-        let browser = Browser::launch(
+        let browser = Arc::new(Browser::launch(
             chrome,
             dirs,
             proxy,
             Box::new(move |event| lock(&hearing).hear(event)),
-        )?;
+        )?);
         let made = browser.call(None, "Target.createTarget", json!({"url": "about:blank"}))?;
         let target = made["targetId"].as_str().unwrap_or("").to_owned();
         lock(&heard).target.clone_from(&target);
@@ -326,6 +339,7 @@ impl Page {
             width: Width::Pc,
             mark,
             until: Instant::now() + WHOLE_WAIT,
+            limit: None,
             heard,
             numbers: HashMap::new(),
             last: Vec::new(),
@@ -358,9 +372,20 @@ impl Page {
         Ok(page)
     }
 
+    /// 次からの操作を、`limit` までに終わらせる。
+    pub fn finish_by(&mut self, limit: Instant) {
+        self.limit = Some(limit);
+    }
+
+    /// 今から `wait` たった時刻。呼んだ側が待てる時刻は超えない。
+    fn within(&self, wait: Duration) -> Instant {
+        let until = Instant::now() + wait;
+        self.limit.map_or(until, |limit| until.min(limit))
+    }
+
     /// 1回の操作を始める。
     fn begin(&mut self) {
-        self.until = Instant::now() + WHOLE_WAIT;
+        self.until = self.within(WHOLE_WAIT);
         lock(&self.heard).active = Instant::now();
     }
 
@@ -372,10 +397,7 @@ impl Page {
             .call_within(Some(&self.session), method, params, wait)?;
         answer.ok_or_else(|| {
             if wait < CALL_WAIT {
-                return format!(
-                    "ページが重く、{} 秒で終わらないので途中でやめた",
-                    WHOLE_WAIT.as_secs()
-                );
+                return "ページが重く、決めた時間で終わらないので途中でやめた".into();
             }
             self.browser.kill();
             format!(
@@ -383,6 +405,11 @@ impl Page {
                 CALL_WAIT.as_secs()
             )
         })
+    }
+
+    /// ほかのスレッドから、すぐ止めるための取っ手。
+    pub fn stopper(&self) -> Stopper {
+        Stopper(Arc::downgrade(&self.browser))
     }
 
     /// まだ使えるか（止めた・落ちたなら `false`）。
@@ -432,24 +459,33 @@ impl Page {
         self.call("Page.navigate", json!({"url": "about:blank"}))?;
         lock(&self.heard).waiting.clear();
         let url = format!("http://localhost:{}{path}", self.port);
+        let first = self
+            .within(FIRST_WAIT)
+            .saturating_duration_since(Instant::now());
         let answer = self.browser.call_within(
             Some(&self.session),
             "Page.navigate",
             json!({"url": url}),
-            FIRST_WAIT,
+            first,
         )?;
         self.begin();
         let Some(answer) = answer else {
-            self.call("Page.stopLoading", json!({}))?;
+            // 呼んだ側が待てる時刻を過ぎていても、読み込みは止める。
+            self.browser.call_within(
+                Some(&self.session),
+                "Page.stopLoading",
+                json!({}),
+                Duration::from_secs(1),
+            )?;
             return Err(format!(
                 "アプリのサーバーが、{} 秒たってもまだ返事をしていない（組み立て中かもしれない）。少し待って開き直す",
-                FIRST_WAIT.as_secs()
+                first.as_secs()
             ));
         };
         if let Some(error) = answer["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(format!("開けない: {error}"));
         }
-        let until = Instant::now() + OPEN_MAX;
+        let until = self.until.min(Instant::now() + OPEN_MAX);
         let mut waiting;
         loop {
             waiting = self.settle(OPEN_QUIET, until);
