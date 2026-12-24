@@ -680,12 +680,14 @@ async function forwardTargets({ fresh }, base, gaps) {
     await context.route("**/v2/attention/*/answer", async (route) => {
       const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-2));
       const item = items.find((a) => a.id === id);
+      const opened = gate;
       if (failNext) {
         [failNext, failed] = [false, true];
+        await opened;
         return route.fulfill({ status: 500, json: { error: { kind: "internal", message: "検査で断った" } } });
       }
       sent.push(id);
-      await gate;
+      await opened;
       await route.fulfill({ json: { ...item, status: "answered", answer: route.request().postDataJSON().answer, resolved_at: item.created_at } });
     });
     await context.route("**/v2/attention/groups", (route) => (route.request().method() === "POST" ? route.fulfill({ json: {} }) : route.continue()));
@@ -786,6 +788,7 @@ async function forwardTargets({ fresh }, base, gaps) {
     return came;
   });
   // 権限の確認は、取り消せる間がなく、すぐ送る。
+  const permissions = (all) => all.map((item) => ([PAIR.from, PAIR.to].includes(item.id) ? asPermission(item) : item));
   await run(
     "権限の確認を送っている間に、別の似たものが来た",
     [PAIR.from, PAIR.to],
@@ -796,7 +799,25 @@ async function forwardTargets({ fresh }, base, gaps) {
       release();
       return came;
     },
-    (all) => all.map((item) => ([PAIR.from, PAIR.to].includes(item.id) ? asPermission(item) : item)),
+    permissions,
+  );
+  // 送れなければ、札は新しく来たものも数え直し、答え直すとその数だけ送る。
+  await run(
+    "権限の確認を送れず、その間に来た分も数え直して答え直した",
+    [late, PAIR.from, PAIR.to],
+    async ({ page, say, addLate, holdAnswers, fail }) => {
+      const label = (count) => page.waitForSelector(`[data-ui="merge-forward"]:has-text("似た ${count} 件")`, { timeout: 10_000 }).then(() => true, () => false);
+      const release = holdAnswers();
+      fail();
+      await page.click('.attention-detail [data-ui="answer-deny"]');
+      const came = await addLate();
+      say("送っている間は、答えたときの1件のまま", await label(1));
+      release();
+      say("送れなかったら、2件に数え直す", await label(2));
+      await page.click('.attention-detail [data-ui="answer-deny"]');
+      return came;
+    },
+    permissions,
   );
   return flows;
 }

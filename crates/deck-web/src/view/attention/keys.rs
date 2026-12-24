@@ -206,7 +206,7 @@ fn back_to_row_after(undo: HtmlElement, root: Element, id: Option<AttentionId>) 
 }
 
 /// 上に重なる欄が出ているか。焦点が欄の外（文書の地）に落ちていても、後ろの判断待ちには答えない。
-pub(super) fn dialog_is_open() -> bool {
+fn dialog_is_open() -> bool {
     document().document_element().is_some_and(|page| {
         all::<Element>(&page, DIALOG)
             .iter()

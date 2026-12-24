@@ -949,13 +949,10 @@ fn MergeNote(
         let toggle = (!can.is_empty()).then(move || {
             // 答えたあとに似たものが来ても、送るのは答えたときの分だけ。
             let label = move || {
-                let going = id.with_value(|id| {
-                    // 押した・取り消したときに数え直す。
-                    crate::view::answer::is_pending(id);
-                    on.get()
-                        .then(|| forward::with(|f| f.going(id, &can)))
-                        .flatten()
-                });
+                let going = on
+                    .get()
+                    .then(|| id.with_value(|id| forward::going(id, &can)))
+                    .flatten();
                 format!("似た {} 件にも同じ答えを送る", going.unwrap_or(can.len()))
             };
             view! {
