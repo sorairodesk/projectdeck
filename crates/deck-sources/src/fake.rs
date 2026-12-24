@@ -131,6 +131,37 @@ impl IdeaMaterialSource for FakeIdeaMaterials {
     }
 }
 
+/// 決めた実行を返す [`crate::BranchCi`]。
+#[derive(Debug, Clone, Default)]
+pub struct FakeBranchCi(pub Arc<Mutex<FakeBranchCiState>>);
+
+#[derive(Debug, Default)]
+pub struct FakeBranchCiState {
+    pub runs: Vec<crate::BranchRun>,
+    /// 実行の ID ごとの job。なければ、job を読むのは失敗にする。
+    pub jobs: HashMap<u64, crate::RunJobs>,
+    pub fail_with: Option<SourceError>,
+    /// [`crate::BranchCi::runs`] で読んだリポジトリとブランチ（呼ばれた順）。
+    pub reads: Vec<(RepoRef, String)>,
+}
+
+impl crate::BranchCi for FakeBranchCi {
+    fn runs(&self, repo: &RepoRef, branch: &str) -> Result<Vec<crate::BranchRun>, SourceError> {
+        let mut state = self.0.lock().unwrap();
+        state.reads.push((repo.clone(), branch.to_owned()));
+        match &state.fail_with {
+            Some(error) => Err(error.clone()),
+            None => Ok(state.runs.clone()),
+        }
+    }
+
+    fn jobs(&self, _repo: &RepoRef, run: u64) -> Result<crate::RunJobs, SourceError> {
+        let state = self.0.lock().unwrap();
+        let jobs = state.jobs.get(&run).cloned();
+        jobs.ok_or_else(|| SourceError::Failed(format!("実行 {run} の job を読めない")))
+    }
+}
+
 /// 1つのリポジトリをまねる [`crate::ReleaseGitHub`]。既定のブランチは `main`。
 #[derive(Debug, Clone, Default)]
 pub struct FakeRelease(pub Arc<Mutex<FakeReleaseState>>);

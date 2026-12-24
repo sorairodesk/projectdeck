@@ -1,4 +1,4 @@
-//! 企画の設定の「予定」（#843）。決めた時刻に Idea の Track を作る予定を、足して直して消し、確かめの
+//! 企画の設定の「予定」（#843）。決めた時刻や出来事で Idea の Track を作る予定を、足して直して消し、確かめの
 //! コマンドを試す。書けるのは Deck の画面を開いている人だけで、サービスが書けないと答えたら
 //! （[`ScheduleList::read_only`]）、わけを出して押すものを出さない。
 
@@ -289,7 +289,7 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
             <summary>"予定"</summary>
             <div class="schedule-body">
             <p class="hint">
-                "決めた時刻に、Idea の Track を1つ作ります。確かめのコマンドを書くと、何か出たときだけ作ります。AI が動くのは、作ったあとに bot に下調べを頼むときだけです。Todo に上げるのは、今までどおりあなただけです。"
+                "決めた時刻か、リポジトリの出来事（PR が開いた・CI が赤くなった）で、Idea の Track を1つ作ります。確かめのコマンドを書くと、何か出たときだけ作ります。AI が動くのは、作ったあとに bot に下調べを頼むときだけです。Todo に上げるのは、今までどおりあなただけです。"
             </p>
             {move || {
                 let (read_only, broken) = problem.get();
@@ -337,7 +337,12 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
                                 type="button"
                                 disabled=busy
                                 data-ui="schedule-add"
-                                on:click=click_fn(move |_| panel.open(ScheduleForm::default()))
+                                on:click=click_fn(move |_| {
+                                    let mut form = ScheduleForm::default();
+                                    let known = data.with_untracked(|list| list.as_ref()?.branch.clone());
+                                    form.branch = known.unwrap_or(form.branch);
+                                    panel.open(form);
+                                })
                             >
                                 "予定を足す"
                             </button>
@@ -426,20 +431,15 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
     let enabled = schedule.enabled;
     let id = StoredValue::new(schedule.id.clone());
     let actions = move || {
-        let form = form.clone();
+        let (form, mut flipped) = (form.clone(), form.clone());
+        flipped.enabled = !enabled;
         writable.get().then(move || view! {
-            {form.map(|form| {
-                let mut flipped = form.clone();
-                flipped.enabled = !enabled;
-                view! {
-                    <button type="button" disabled=closed on:click=click_fn(move |_| panel.open(form.clone()))>
-                        "直す"
-                    </button>
-                    <button type="button" disabled=closed on:click=click_fn(move |_| panel.save(&flipped))>
-                        {if enabled { "無効にする" } else { "有効にする" }}
-                    </button>
-                }
-            })}
+            <button type="button" disabled=closed on:click=click_fn(move |_| panel.open(form.clone()))>
+                "直す"
+            </button>
+            <button type="button" disabled=closed on:click=click_fn(move |_| panel.save(&flipped))>
+                {if enabled { "無効にする" } else { "有効にする" }}
+            </button>
             {has_check.then(|| view! {
                 <button type="button" disabled=move || panel.testing() on:click=click_fn(move |_| panel.try_command(id.get_value(), tried.get_value()))>
                     "コマンドを試す"
@@ -638,8 +638,20 @@ fn form_view(panel: Panel, repos: Vec<RepoRef>) -> impl IntoView {
             <div hidden=move || every.get() != Every::Month>
                 {text_field(form, "毎月の日", "1〜31。その月にない日は、月の終わりの日にします。", "number", |f| f.day.clone(), |f, v| f.day = v)}
             </div>
-            {text_field(form, "時刻", "", "time", |f| f.time.clone(), |f, v| f.time = v)}
-            <p class="hint">{clock}</p>
+            <div hidden=move || every.get().is_event()>
+                {text_field(form, "時刻", "", "time", |f| f.time.clone(), |f, v| f.time = v)}
+                <p class="hint">{clock}</p>
+            </div>
+            <p class="hint" hidden=move || every.get() != Every::Pr>
+                "Issue につないだ PR だけを見ます。fork から出た PR では動きません。いま開いている PR は見たことにします。"
+            </p>
+            <div hidden=move || every.get() != Every::Red>
+                {text_field(form, "CI を見るブランチ", "GitHub Actions を5分ごとに読み、ワークフローが緑から赤に変わったら動きます。いま赤いものは、一度緑に戻るまで動きません。", "text", |f| f.branch.clone(), |f, v| f.branch = v)}
+                {text_field(form, "赤と数えない job", "落ちても気にしない job の名前を、1行に1つ書きます。", "lines", |f| f.ignore.clone(), |f, v| f.ignore = v)}
+            </div>
+            <p class="hint" hidden=move || !every.get().is_event()>
+                "続けて起きたものは、前の回の Track が終わってから1つの Track にまとめます。"
+            </p>
             {text_field(form, "作る Track の題", "日付を後ろに足します。", "text", |f| f.title.clone(), |f, v| f.title = v)}
             {text_field(form, "頼みの文", "Track のスレッドに書きます。", "lines", |f| f.body.clone(), |f, v| f.body = v)}
             <label class="field">
@@ -652,9 +664,9 @@ fn form_view(panel: Panel, repos: Vec<RepoRef>) -> impl IntoView {
                     <option value="" prop:selected=picked.is_empty()>"選ばない"</option>
                     {options}
                 </select>
-                <span class="hint">"選ぶと、コマンドの環境変数 DECK_REPO に入り、gh はその持ち主のアカウントで動きます。"</span>
+                <span class="hint">"出来事で動く予定では、ここで選んだリポジトリを見ます。選ぶと、コマンドの環境変数 DECK_REPO に入り、gh はその持ち主のアカウントで動きます。"</span>
             </label>
-            {text_field(form, "確かめのコマンド", "サービスの PC で、あなたと同じ権限で、空のフォルダの中で動きます。何も出さなければ、Track を作りません。空にすると、毎回作ります。見つからないと 1 で終わる grep には、終わりに || true を付けます。保存したあと「コマンドを試す」で確かめられます。", "code", |f| f.command.clone(), |f, v| f.command = v)}
+            {text_field(form, "確かめのコマンド", "サービスの PC で、あなたと同じ権限で、空のフォルダの中で動きます。何も出さなければ、Track を作りません。空にすると、いつも作ります。見つからないと 1 で終わる grep には、終わりに || true を付けます。保存したあと「コマンドを試す」で確かめられます。", "code", |f| f.command.clone(), |f, v| f.command = v)}
             <div hidden=move || no_command.get()>
                 {text_field(form, "コマンドの上限の時間（秒）", "5〜300。過ぎると止めて「失敗」にします。", "number", |f| f.timeout.clone(), |f, v| f.timeout = v)}
             </div>

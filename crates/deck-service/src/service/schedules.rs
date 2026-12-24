@@ -1,4 +1,4 @@
-//! 決めた時刻に、Idea の Track を1つ作る「予定」（#843）。使い方と決まりは `docs/schedules.md`。
+//! 決めた時刻や出来事（[`events`]）で、Idea の Track を1つ作る「予定」（#843）。使い方と決まりは `docs/schedules.md`。
 //!
 //! - 予定の時刻が来ると、止める条件を見て、前の回の Track が終わっているかを見て、確かめのコマンドを
 //!   動かし（[`check`]）、何か出れば Track を1つ作って、スレッドに頼みの文と出力を書く。ここまで AI は
@@ -18,16 +18,18 @@
 
 mod check;
 mod clock;
+mod events;
 mod file;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use deck_api::*;
+use deck_sources::BranchCi;
 use deck_store::{QueueTarget, StoreError, StoredState};
 
 use super::attention_stale::unneeded;
@@ -40,6 +42,7 @@ use super::{
 use crate::coordinator::coordinator_id;
 use check::{Checked, End};
 use clock::LocalMinute;
+use events::Event;
 pub(super) use file::SCHEDULES_FILE;
 use file::{Current, Entry, Home, Item, Saved, Stage, VERSION, Wake};
 
@@ -95,6 +98,8 @@ struct State {
     alive: HashSet<String>,
     /// bot への1通を順番待ちに入れている回。
     waking: HashSet<String>,
+    /// 出来事の予定のために CI を読んだブランチ。
+    branches: HashMap<events::Branch, events::Read>,
     /// 企画の bot を起こすのを待つ理由（[`Service::wake_waits`]）と、測った時。
     room: HashMap<ProjectId, (Instant, Option<String>)>,
     skewed: Patience,
@@ -105,6 +110,8 @@ struct State {
 pub(crate) struct Schedules {
     path: PathBuf,
     here: Home,
+    /// ブランチの CI を読む相手（[`Service::enable_branch_ci`]）。
+    ci: OnceLock<Arc<dyn BranchCi>>,
     state: Mutex<State>,
 }
 
@@ -125,6 +132,7 @@ impl Schedules {
                 data_dir: data_dir.display().to_string(),
                 host_id,
             },
+            ci: OnceLock::new(),
             state: Mutex::new(State {
                 saved,
                 broken,
@@ -132,6 +140,7 @@ impl Schedules {
                 checking: false,
                 alive: HashSet::new(),
                 waking: HashSet::new(),
+                branches: HashMap::new(),
                 room: HashMap::new(),
                 skewed: Patience::default(),
                 stuck: Patience::default(),
@@ -199,6 +208,11 @@ impl Schedules {
             .entry(id)
             .is_some_and(|entry| running(entry, run))
     }
+}
+
+/// 写しを取ってから、利用者が変えても、ほかのスレッドが回を始めてもいないか。
+fn unchanged(copy: &Entry, now: &Entry) -> bool {
+    now.generation == copy.generation && now.current.is_none()
 }
 
 fn running(entry: &Entry, run: &str) -> bool {
@@ -349,9 +363,21 @@ impl Service {
             moved: self.schedules.moved(&saved),
             now: now.to_string(),
             zone,
+            branch: self.queue_branch(project, &projects),
             read_only,
             error: error.map(|why| shown_message(&why)),
         })
+    }
+
+    /// 企画のリポジトリのうち、マージキューが merge する先のブランチ。画面が、CI を見るブランチの最初の値にする。
+    fn queue_branch(&self, project: &ProjectId, projects: &[ProjectSummary]) -> Option<String> {
+        let project = projects.iter().find(|p| &p.id == project)?;
+        let queue = self.merge_queue.get()?;
+        let found = queue
+            .repos
+            .iter()
+            .find(|queue| has_repo(project, &queue.repo));
+        found.map(|queue| queue.base.clone())
     }
 
     /// 作る・直す。
@@ -392,11 +418,15 @@ impl Service {
             )));
         }
         clock::check(&request.trigger).map_err(invalid)?;
-        // 出来事で動く予定や、リポジトリが企画から外れた予定も、止めることはできるようにする。
-        let stops = request.id.is_some() && !request.enabled;
-        if !timed(&request.trigger) && !stops {
-            return Err(invalid("出来事で動く予定は、この版ではまだ使えない"));
+        if let ScheduleTrigger::BranchRed { branch, ignore } = &mut request.trigger {
+            *branch = branch.trim().to_owned();
+            for name in ignore {
+                *name = name.trim().to_owned();
+            }
         }
+        events::check(&request.trigger, request.repo.as_ref()).map_err(invalid)?;
+        // リポジトリが企画から外れた予定も、止めることはできるようにする。
+        let stops = request.id.is_some() && !request.enabled;
         if let Some(check) = &mut request.check {
             check.command = check.command.trim().to_owned();
             if check.command.is_empty() || check.command.contains('\0') {
@@ -470,6 +500,7 @@ impl Service {
                 cancel(entry, now);
                 if !request.stopped {
                     entry.base = local;
+                    entry.watch = None;
                 }
             }
             Ok(())
@@ -487,6 +518,7 @@ impl Service {
             saved.home = Some(self.schedules.here.clone());
             for entry in saved.entries_mut() {
                 entry.base = local;
+                entry.watch = None;
                 entry.current = None;
             }
             Ok(())
@@ -520,6 +552,19 @@ impl Service {
             End::Failed(why) => (ScheduleTestResult::Failed, Some(why)),
             End::Stopped => return Err(draining_refusal()),
         };
+        if result != ScheduleTestResult::Failed {
+            // 直ったので、失敗した出来事をすぐやり直す。
+            let _ = self.schedules.update(|saved| {
+                let now = saved.entry_mut(&entry.id);
+                if let Some(watch) = now
+                    .filter(|now| now.generation == entry.generation)
+                    .and_then(|now| now.watch.as_mut())
+                {
+                    watch.retry_at = None;
+                }
+                Ok(())
+            });
+        }
         Ok(ScheduleTest {
             result,
             note,
@@ -605,6 +650,7 @@ fn add_entry(
         base: local,
         current: None,
         last_track: None,
+        watch: None,
         failures: 0,
         alert: None,
         runs: Vec::new(),
@@ -631,6 +677,13 @@ fn change_entry(
     // 自分で止めていた間と、前の時刻の回は動かさない。
     if entry.trigger != request.trigger || (request.enabled && !entry.enabled) {
         entry.base = local;
+        entry.watch = None;
+    }
+    if entry.repo != request.repo {
+        entry.watch = None;
+    }
+    if let Some(watch) = &mut entry.watch {
+        watch.retry_at = None;
     }
     if entry.check != request.check {
         entry.check_changed_at = Some(now);
@@ -688,6 +741,14 @@ impl Service {
             return Ok(());
         }
         self.settle_schedule_alerts();
+        self.forget_branches(&saved);
+        if self.schedules_halted() {
+            return Ok(());
+        }
+        let state = lock(&self.inner).store.state()?;
+        let projects = self.schedule_projects(&state);
+        // 待っている間に来た出来事も、ためておく。
+        self.see_opened_prs(&state, &projects);
         if !self.schedules_may_run() {
             return Ok(());
         }
@@ -700,12 +761,14 @@ impl Service {
                 None => {}
             }
         }
+        // 途中の回を進めたので、Track と予定を読み直す。
         let state = lock(&self.inner).store.state()?;
-        let projects = self.schedule_projects(&state);
+        let saved = self.schedules.saved();
         let (now, _) = clock::local(self.clock.now());
-        let mut due: Vec<(LocalMinute, &Entry)> = Vec::new();
+        let mut due: Vec<(Option<LocalMinute>, &Entry)> = Vec::new();
         for entry in saved.entries().filter(|entry| entry.current.is_none()) {
-            if self.mend_schedule_clock(entry, now)
+            let mending = timed(&entry.trigger) && self.mend_schedule_clock(entry, now);
+            if mending
                 || !entry.enabled
                 || saved.stopped(&entry.project)
                 || left_out(entry, &projects).is_some()
@@ -713,12 +776,27 @@ impl Service {
                 continue;
             }
             if let Some(slot) = clock::latest(&entry.trigger, now).filter(|at| *at > entry.base) {
-                due.push((slot, entry));
+                due.push((Some(slot), entry));
+            } else if !timed(&entry.trigger)
+                && (entry.watch.as_ref()).is_some_and(|watch| watch.ready(self.clock.now()))
+            {
+                due.push((None, entry));
             }
         }
         due.sort_by_key(|(slot, _)| *slot);
         for (slot, entry) in due {
-            self.start_schedule(entry, slot, &state);
+            match slot {
+                Some(slot) => self.start_schedule(entry, slot, &state),
+                // 前の Track が終わるまで、ためたまま待つ。
+                None if unfinished_track(entry, &state).is_some() => {}
+                None if self.wake_waits(entry).is_some() => {}
+                None => {
+                    let events = (entry.watch.as_ref()).map(|watch| watch.pending.clone());
+                    let events = events.unwrap_or_default();
+                    let merged = u32::try_from(events.len()).unwrap_or(u32::MAX);
+                    self.begin_schedule(entry, None, merged, events);
+                }
+            }
         }
         Ok(())
     }
@@ -769,11 +847,13 @@ impl Service {
 
     /// 来た回を始める。`entry` は一覧の写しなので、書くときに変わっていないかを確かめる。
     fn start_schedule(self: &Arc<Self>, entry: &Entry, slot: LocalMinute, state: &StoredState) {
-        let same = |now: &Entry| now.generation == entry.generation && now.current.is_none();
         let merged = clock::count(&entry.trigger, entry.base, slot);
         let settled = |log: Option<ScheduleRun>| {
             let _ = self.schedules.update(|saved| {
-                if let Some(entry) = saved.entry_mut(&entry.id).filter(|now| same(now)) {
+                if let Some(entry) = saved
+                    .entry_mut(&entry.id)
+                    .filter(|now| unchanged(entry, now))
+                {
                     entry.base = slot;
                     if let Some(log) = log {
                         entry.log(log);
@@ -800,17 +880,29 @@ impl Service {
                 asked_bot: false,
             }));
         }
+        self.begin_schedule(entry, Some(slot), merged, Vec::new());
+    }
+
+    /// 回を始める。確かめがあれば別のスレッドで動かし、なければすぐに Track を作る。
+    fn begin_schedule(
+        self: &Arc<Self>,
+        entry: &Entry,
+        slot: Option<LocalMinute>,
+        merged: u32,
+        events: Vec<Event>,
+    ) {
         let run = random_id("sr", self.clock.now());
         let current = Current {
             run: run.clone(),
             stage: Stage::Checking,
-            slot: Some(slot),
+            slot,
             merged,
             check_secs: None,
             title: String::new(),
             tag: String::new(),
             post: String::new(),
             track: None,
+            events,
             wake: None,
         };
         let begin = || {
@@ -819,7 +911,7 @@ impl Service {
                 let stopped = saved.stopped(&entry.project);
                 let entry = saved
                     .entry_mut(&entry.id)
-                    .filter(|now| same(now) && !stopped);
+                    .filter(|now| unchanged(entry, now) && !stopped);
                 entry.ok_or_else(|| not_found("予定"))?.current = Some(current);
                 Ok(())
             });
@@ -934,8 +1026,13 @@ impl Service {
             let Some(current) = &mut entry.current else {
                 return;
             };
+            if let Some(watch) = &mut entry.watch {
+                watch.done(&current.events);
+            }
             let slot = current.slot.unwrap_or(now);
-            entry.base = entry.base.max(slot);
+            if current.slot.is_some() {
+                entry.base = entry.base.max(slot);
+            }
             current.stage = Stage::Making;
             current.title = format!("{}（{}）", entry.title, slot.month_day());
             current.tag = format!("定期：{}", entry.name);
@@ -1215,6 +1312,9 @@ impl Service {
             }
             if ended.outcome == ScheduleOutcome::Failed {
                 entry.failures += 1;
+                if let Some(watch) = &mut entry.watch {
+                    watch.failed(current.events, entry.failures, now);
+                }
                 if entry.failures >= FAILURES_TO_TELL && entry.alert.is_none() {
                     let id = format!("{FAILED_PREFIX}{id}:{:x}", now.unix_secs());
                     entry.alert = Some(AttentionId(id));
@@ -1222,6 +1322,9 @@ impl Service {
             } else {
                 entry.failures = 0;
                 entry.alert = None;
+                if let Some(watch) = &mut entry.watch {
+                    watch.done(&current.events);
+                }
             }
             entry.log(ScheduleRun {
                 at: now,
@@ -1320,9 +1423,6 @@ impl Service {
         if let Some(why) = left_out(entry, projects) {
             return Some(why);
         }
-        if !timed(&entry.trigger) {
-            return Some("出来事で動く予定は、この版ではまだ動かない".into());
-        }
         if self.schedules_halted() {
             return Some("Deck の版を切り替えている".into());
         }
@@ -1335,12 +1435,30 @@ impl Service {
         if let Some(why) = self.wake_waits(entry) {
             return Some(why);
         }
-        unfinished_track(entry, state).map(|track| {
+        if let Some(why) = self.branch_problem(entry) {
+            return Some(why);
+        }
+        let track = unfinished_track(entry, state).map(|track| {
             format!(
                 "前の回の Track「{}」が終わるまで、次を作らない",
                 track.title
             )
-        })
+        });
+        let Some(watch) = entry
+            .watch
+            .as_ref()
+            .filter(|watch| !watch.pending.is_empty())
+        else {
+            return track;
+        };
+        let found = watch.pending.len();
+        match track {
+            Some(why) => Some(format!("{why}（ためた出来事 {found} 件）")),
+            None if watch.ready(self.clock.now()) => None,
+            None => Some(format!(
+                "失敗したので、間をあけてやり直す（ためた出来事 {found} 件）"
+            )),
+        }
     }
 }
 
@@ -1402,12 +1520,17 @@ fn first_post(entry: &Entry, output: Option<&str>) -> String {
         entry.name,
         when(&entry.trigger)
     )];
-    let merged = entry.current.as_ref().map_or(1, |current| current.merged);
+    let timed = entry
+        .current
+        .as_ref()
+        .filter(|current| current.slot.is_some());
+    let merged = timed.map_or(1, |current| current.merged);
     if merged > 1 {
         parts.push(format!(
             "動けなかった間の {merged} 回を、1回にまとめています。"
         ));
     }
+    parts.extend(happened(entry));
     if !entry.body.is_empty() {
         parts.push(entry.body.clone());
     }
@@ -1420,11 +1543,21 @@ fn first_post(entry: &Entry, output: Option<&str>) -> String {
     parts.join("\n\n")
 }
 
+/// 出来事で動いた回なら、何が起きたか。
+fn happened(entry: &Entry) -> Option<String> {
+    let current = entry.current.as_ref()?;
+    events::text(&current.events, entry.repo.as_ref())
+}
+
 /// bot への1通の頭。Track の題は利用者が決めた予定の題と日付なので、データとして囲まない。
 fn wake_head(current: &Current) -> String {
     let track = current.track.as_ref().map_or("", |track| track.0.as_str());
+    let why = match current.slot {
+        Some(_) => "利用者の決めた予定の時刻が来た",
+        None => "利用者が予定に決めた出来事が起きた",
+    };
     format!(
-        "利用者の決めた予定の時刻が来たので、Deck が Idea に Track「{}」（ID {track}）を作りました。",
+        "{why}ので、Deck が Idea に Track「{}」（ID {track}）を作りました。",
         current.title
     )
 }
@@ -1439,6 +1572,7 @@ fn wake_text(entry: &Entry, output: Option<&str>) -> String {
     if !entry.body.is_empty() {
         parts.push(format!("<request>\n{}\n</request>", entry.body));
     }
+    parts.extend(happened(entry));
     if let Some(output) = output {
         let data = data_block(&[("output", output)]);
         parts.push(format!("確かめのコマンドの出力です。\n{data}"));
