@@ -389,6 +389,22 @@ impl Service {
         inner.store.remove_bot_messages(&resumes)
     }
 
+    /// `session` に渡すのを待っている bot の発言を消し、消した数を返す。利用者の発言は残す。
+    pub(super) fn drop_waiting_bot_messages(
+        &self,
+        session: &SessionId,
+    ) -> Result<usize, StoreError> {
+        let mut inner = lock(&self.inner);
+        let target = QueueTarget::Session(session.clone());
+        let bots: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(&target)?)
+            .map(|bot| bot.message.id)
+            .collect();
+        if !bots.is_empty() {
+            inner.store.remove_bot_messages(&bots)?;
+        }
+        Ok(bots.len())
+    }
+
     /// 起動時に、前の実行が渡している途中だった bot の発言を「渡したか分からない」にし、古い記録と、終わった
     /// セッション宛てのものを消す。
     pub(super) fn open_bot_outbox(&self) -> Result<(), StoreError> {

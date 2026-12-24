@@ -193,7 +193,7 @@ fn a_failed_question_leaves_the_pr_in_judging() {
     h.fail_attention.store(false, Ordering::SeqCst);
     ticks(&h, 2);
     assert_eq!(open_questions(&h), 1);
-    assert_eq!(h.writes(), ["label #1 queue"]);
+    assert_eq!(h.writes(), ["label #1 merge:held", "label #1 queue"]);
     assert_eq!(h.reviewer.requests().len(), 1);
 }
 
@@ -240,7 +240,7 @@ fn a_carried_over_pass_keeps_its_ideas_and_the_head_that_was_read() {
         let asked = test_ideas_attention(&h, 1).expect("案を聞く");
         assert!(asked.ask.contains("空の入力で n が落ちないか"));
         assert_eq!(open_questions(&h), 1);
-        assert_eq!(h.writes(), ["label #1 queue"]);
+        assert_eq!(h.writes(), ["label #1 merge:held", "label #1 queue"]);
     }
 }
 
@@ -259,7 +259,7 @@ fn a_new_pass_without_ideas_drops_the_old_ones() {
     resume(&h);
     ticks(&h, 3);
     assert_eq!(open_questions(&h), 0);
-    assert_eq!(h.writes(), ["label #1 queue"]);
+    assert_eq!(h.writes(), ["label #1 merge:held", "label #1 queue"]);
     assert_eq!(h.entry(1).head_sha, "h1b");
 }
 
@@ -282,7 +282,7 @@ fn the_section_mark_in_the_review_text_is_never_read_as_ideas() {
     restart(&h);
     resume(&h);
     ticks(&h, 3);
-    assert_eq!(h.writes(), ["label #1 queue"]);
+    assert_eq!(h.writes(), ["label #1 merge:held", "label #1 queue"]);
     assert_eq!(open_questions(&h), 0);
 }
 
