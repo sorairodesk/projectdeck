@@ -379,11 +379,11 @@ fn a_refused_update_does_not_hold_the_next_pr() {
     assert_eq!(rows(&h, "update-branch").len(), 2);
 }
 
-/// 前の4本が断られ続けても、まだ断られていない5本目に順番が回る。利用制限かもしれない断り（403・429）のあとは、
+/// 前の4本が断られ続けても、まだ断られていない5本目に順番が回る。利用制限かもしれない断り（403）のあとは、
 /// リポジトリごと間隔をあける。
 #[test]
 fn four_refused_updates_do_not_starve_the_fifth_pr() {
-    for (status, within) in [("HTTP 422", 6), ("HTTP 403", 20), ("HTTP 429", 20)] {
+    for (status, within) in [("HTTP 422", 6), ("HTTP 403", 20)] {
         let h = catching_up(&[1, 2, 3, 4, 5]);
         for number in 1..=4 {
             let error = SourceError::Refused(format!("追いつかせ: gh: no ({status})"));
@@ -407,6 +407,39 @@ fn four_refused_updates_do_not_starve_the_fifth_pr() {
                 "{status}: {gaps:?}"
             );
         }
+    }
+}
+
+/// 利用制限と、つながらない・認証切れで送れなかった分は、その PR が断られた回数に数えない（#1186）。通るように
+/// なったら、後回しにせず、同じ PR から送る。その間は、リポジトリごと間隔をあける。
+#[test]
+fn an_update_github_never_judged_is_not_counted_against_the_pr() {
+    let refused = |text: &str| SourceError::Refused(format!("追いつかせ: gh: {text}"));
+    for error in [
+        refused("no (HTTP 429)"),
+        refused("API rate limit exceeded for user (HTTP 403)"),
+        refused("You have exceeded a secondary rate limit (HTTP 403)"),
+        SourceError::Unavailable("error connecting to api.github.com".into()),
+        SourceError::Unauthorized("HTTP 401".into()),
+    ] {
+        let h = catching_up(&[1, 2]);
+        let update = |error| h.github.repo.lock().unwrap().fail_update = error;
+        update(Some(error.clone()));
+        ticks(&h, 20);
+        let sent = updates(&h);
+        assert!(
+            sent.iter().all(|w| w == "update #1 h1"),
+            "{error}: {sent:?}"
+        );
+        assert!(
+            (3..=5).contains(&sent.len()),
+            "10分に {}: {error}",
+            sent.len()
+        );
+        update(None);
+        ticks(&h, 4);
+        let sent = updates(&h).split_off(sent.len());
+        assert_eq!(sent, ["update #1 h1"], "{error}");
     }
 }
 

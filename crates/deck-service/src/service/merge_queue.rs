@@ -869,7 +869,12 @@ impl Service {
         // ラベルを付ける直前に、停止のフェンス・保護範囲を台帳の取引の内側で再照合する（#773）。
         // 停止が先なら送らず、次の回に見直す。
         match self.hand_over_tracked(&mut entry) {
-            Ok(ticket) => Some((entry, ticket)),
+            Ok(ticket) => {
+                if let Some(queue) = self.merge_queue.get().filter(|_| config.agent_review) {
+                    self.hold_if_moved(queue, config, pr);
+                }
+                Some((entry, ticket))
+            }
             Err(error) => {
                 eprintln!(
                     "deck-service: マージキュー {}/{} の #{} に Actions のラベルを付けられなかった: {}",

@@ -24,7 +24,7 @@ use deck_api::{
     ApiError, ApiErrorKind, BotControlStatus, BotLateAutoMergeView, BotPhase, BotScope,
     BotWithdrawnView, IdeaIssue, PrState, RepoRef, Timestamp,
 };
-use deck_sources::{MergeQueueGitHub, SourceError};
+use deck_sources::{MergeQueueGitHub, SourceError, WEB_FLOW};
 use deck_store::BotTable;
 use serde_json::json;
 
@@ -58,8 +58,6 @@ const CREATE_RETRY_SECS: i64 = 30;
 const CREATE_RETRY_MAX_SECS: i64 = 3600;
 /// Issue を目印で探すときの、送った時刻からの余裕。
 pub(super) const SEARCH_MARGIN_SECS: i64 = 3600;
-/// 「Update branch」で GitHub が作るコミットのコミッター。
-const WEB_FLOW: &str = "web-flow";
 
 /// 終わったと確かめる方法のない書き込みの説明の終わり。
 const OWNER_CAN_CLOSE: &str = "所有者が今の状態を確かめて閉じる（resolve_handoff）か、停止を取り消す（取り消しても、\

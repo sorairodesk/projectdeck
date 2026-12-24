@@ -40,7 +40,7 @@ pub use github::{GitHubBoard, GitHubSource, ProjectConfig};
 pub use issue_writer::{GitHubIssueWriter, PostedComment, write_mark};
 pub use merge_queue::{
     AutoMerge, BranchState, ChecksSummary, GitHubMergeQueue, MergeQueueGitHub, OPEN_PRS_MAX,
-    PrBranch, PrCommit, QueuePr, ReviewMaterial,
+    PrBranch, PrCommit, QueuePr, ReviewMaterial, WEB_FLOW,
 };
 #[cfg(feature = "orca-import")]
 pub use orca::{OrcaCli, OrcaInventory, OrcaItemQuestion, OrcaTranscript};

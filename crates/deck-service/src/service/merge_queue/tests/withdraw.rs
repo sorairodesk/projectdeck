@@ -1238,3 +1238,237 @@ fn a_head_pushed_after_the_list_is_not_let_in() {
     h.tick();
     assert!(!has(&h, "merge:conflict"));
 }
+
+// ---- 追いつかせで位置だけが動いた PR（#855） ----
+
+/// レビューを通してキューに入れた PR 1 が古くなり、Deck が「Update branch」を頼んだところ。
+fn caught_up(fail: Option<SourceError>) -> Harness {
+    let h = harness_with(|config| {
+        config.auto_enqueue = true;
+        config.agent_review = true;
+        config.catch_up = true;
+    });
+    h.open_pr(1);
+    diff(&h, &moved_diff(10, "a"));
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+    h.github.repo.lock().unwrap().fail_update = fail;
+    set_pr(&h, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Behind;
+    });
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1"]);
+    h.github
+        .repo
+        .lock()
+        .unwrap()
+        .descendants
+        .insert(("d9".into(), "develop".into()));
+    h
+}
+
+/// PR 1 の head が、`parents` を親に持つコミット `sha` になる。差分は `line` 行目に動く。
+fn taken_in(h: &Harness, sha: &str, parents: &[&str], committer: Option<&str>, line: u32) {
+    let commit = deck_sources::PrCommit {
+        sha: sha.into(),
+        parents: parents.iter().map(|p| p.to_string()).collect(),
+        author: Some("deck-user".into()),
+        committer: committer.map(str::to_owned),
+        committed_at: h.service.clock.now(),
+    };
+    let mut repo = h.github.repo.lock().unwrap();
+    repo.commits.entry(1).or_default().push(commit);
+    drop(repo);
+    diff(h, &moved_diff(line, &format!("near{line}")));
+    h.push(1, sha);
+    set_pr(h, 1, |pr| pr.branch_state = BranchState::Blocked);
+}
+
+const GITHUB: Option<&str> = Some(deck_sources::WEB_FLOW);
+
+#[test]
+fn a_catch_up_by_deck_that_only_moves_the_change_stays_in_the_queue() {
+    // 頼んだ結果が分からなくても、できたコミットで確かめられれば同じ。
+    for unknown in [false, true] {
+        let h = caught_up(unknown.then(|| SourceError::Failed("時間切れ".into())));
+        h.github.repo.lock().unwrap().fail_update = None;
+        taken_in(&h, "h1+", &["h1", "d9"], GITHUB, 50);
+        h.tick();
+        assert_eq!(live(&h), (true, true), "unknown={unknown}");
+        assert_eq!(h.review(1).head_sha, "h1+");
+        assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+
+        // 続けて古くなっても、前の取り込みの続きとして引き継ぐ。
+        h.wait(super::super::catch_up::GRACE_SECS);
+        set_pr(&h, 1, |pr| pr.branch_state = BranchState::Behind);
+        h.tick();
+        assert_eq!(updates(&h).last().unwrap(), "update #1 h1+");
+        taken_in(&h, "h1++", &["h1+", "d9"], GITHUB, 90);
+        h.tick();
+        assert_eq!(live(&h), (true, true), "unknown={unknown}");
+        assert_eq!(h.review(1).head_sha, "h1++");
+        assert_eq!(h.reviewer.requests().len(), 1, "AI は呼ばない");
+        assert!(!has(&h, "merge:held"));
+    }
+}
+
+#[test]
+fn a_moved_change_is_read_again_unless_deck_asked_github_for_the_merge() {
+    type Case = (&'static str, fn(&Harness));
+    let cases: [Case; 10] = [
+        ("手元で取り込んだ", |h| {
+            taken_in(h, "h1b", &["h1", "d9"], Some("deck-user"), 50)
+        }),
+        ("署名を確かめられない", |h| {
+            taken_in(h, "h1b", &["h1", "d9"], None, 50)
+        }),
+        ("取り込みでないコミット", |h| {
+            taken_in(h, "h1b", &["h1"], GITHUB, 50)
+        }),
+        ("頼んだ head が親でない", |h| {
+            taken_in(h, "h1b", &["h0", "d9"], GITHUB, 50)
+        }),
+        ("merge 先にないコミットを取り込んだ", |h| {
+            taken_in(h, "h1b", &["h1", "x9"], GITHUB, 50)
+        }),
+        ("取り込みのあとに push した", |h| {
+            taken_in(h, "h1+", &["h1", "d9"], GITHUB, 50);
+            taken_in(h, "h1b", &["h1+"], GITHUB, 50);
+        }),
+        (
+            "画面で衝突を直して、変えた行が変わった",
+            |h| {
+                taken_in(h, "h1b", &["h1", "d9"], GITHUB, 50);
+                diff(h, &moved_diff(50, "b").replace("return;", "panic!();"));
+            },
+        ),
+        ("題も直した", |h| {
+            taken_in(h, "h1b", &["h1", "d9"], GITHUB, 50);
+            set_pr(h, 1, |pr| pr.title = "別の題".into());
+        }),
+        (
+            "頼んでから時間がたってできた（画面で衝突を直したかもしれない）",
+            |h| {
+                h.wait(120);
+                taken_in(h, "h1b", &["h1", "d9"], GITHUB, 50);
+            },
+        ),
+        ("取り込んだコミットを読めない", |h| {
+            taken_in(h, "h1b", &["h1", "d9"], GITHUB, 50);
+            let mut repo = h.github.repo.lock().unwrap();
+            repo.fail_contains = Some(SourceError::Failed("時間切れ".into()));
+        }),
+    ];
+    for (name, push) in cases {
+        let h = caught_up(None);
+        push(&h);
+        h.tick();
+        assert_eq!(h.reviewer.requests().len(), 2, "{name}");
+    }
+
+    // Deck の頼みが届いていない・断られたときは、同じ形のコミットでも読み直す。
+    for error in [
+        SourceError::Refused("HTTP 422".into()),
+        SourceError::Unavailable("error connecting to api.github.com".into()),
+    ] {
+        let h = caught_up(Some(error.clone()));
+        taken_in(&h, "h1b", &["h1", "d9"], GITHUB, 50);
+        h.tick();
+        assert_eq!(h.reviewer.requests().len(), 2, "{error}");
+    }
+
+    // 再起動のあとは、何を頼んだかも何を通したかも覚えていないので、読み直す。
+    let h = caught_up(None);
+    taken_in(&h, "h1+", &["h1", "d9"], GITHUB, 50);
+    super::ledger::restart(&h);
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 2);
+}
+
+/// 「Update branch」の結果が分からないまま衝突し、人が GitHub の画面で直した。できるコミットは、Deck の
+/// 取り込みと同じ形で、同じ行を別の場所へ移していても、変えた行は同じになる。
+#[test]
+fn a_conflict_resolved_on_the_web_after_an_unknown_catch_up_is_read_again() {
+    let h = caught_up(Some(SourceError::Failed("時間切れ".into())));
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+    h.wait(super::super::catch_up::RESCAN_SECS);
+    h.tick();
+    assert!(has(&h, "merge:conflict"), "{:?}", h.writes());
+    h.reviewer.reject(1, "確認の行が、守る対象から外れた");
+    taken_in(&h, "h1w", &["h1", "d9"], GITHUB, 50);
+    // 衝突を見たことだけでも読み直す（時刻が頼んだすぐあとでも）。
+    let asked = h.service.clock.now().unix_secs() - super::super::catch_up::RESCAN_SECS - 30;
+    let mut repo = h.github.repo.lock().unwrap();
+    repo.commits.get_mut(&1).unwrap()[0].committed_at = Timestamp::from_unix_secs(asked).unwrap();
+    drop(repo);
+    h.tick();
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 2);
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    assert_eq!(live(&h), STOPPED);
+}
+
+// ---- 書き込みの直前の push（#1186） ----
+
+/// PR 1 の、書き込み `write` が届く直前に、読んでいない変更が push される。
+fn push_just_before(h: &Harness, write: &str) {
+    diff(h, "+another change");
+    h.reviewer.reject(1, "直す");
+    h.github.repo.lock().unwrap().push_on_write = Some((write.into(), 1, "h1x".into()));
+}
+
+#[test]
+fn a_push_just_before_the_held_label_comes_off_puts_it_back_at_once() {
+    let h = quiet_draft();
+    h.tick();
+    assert!(has(&h, "queue") && has(&h, "merge:held"));
+    push_just_before(&h, "unlabel #1 merge:held");
+    h.tick();
+    assert!(
+        h.writes().contains(&"unlabel #1 merge:held".into()),
+        "{:?}",
+        h.writes()
+    );
+    assert!(has(&h, "merge:held"), "次の回を待たない: {:?}", h.writes());
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    assert_eq!(live(&h), STOPPED);
+    assert!(has(&h, "merge:held"));
+}
+
+#[test]
+fn a_push_just_before_the_queue_label_is_held_at_once() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.github.repo.lock().unwrap().push_on_write = Some(("label #1 queue".into(), 1, "h1x".into()));
+    h.tick();
+    assert!(
+        has(&h, "queue") && has(&h, "merge:held"),
+        "{:?}",
+        h.writes()
+    );
+    diff(&h, "+another change");
+    h.reviewer.reject(1, "直す");
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    assert_eq!(live(&h), STOPPED);
+}
+
+#[test]
+fn a_push_to_a_pr_the_user_queued_is_not_held() {
+    // 利用者が入れた PR は、入れたあとの push も止めない。
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.enqueue(1);
+    h.label(1, &["queue", "merge:held"]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    push_just_before(&h, "unlabel #1 merge:held");
+    h.tick();
+    assert!(
+        h.writes().contains(&"unlabel #1 merge:held".into()),
+        "{:?}",
+        h.writes()
+    );
+    assert!(!has(&h, "merge:held"));
+}
