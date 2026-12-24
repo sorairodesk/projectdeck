@@ -60,6 +60,8 @@ pub struct MemoryStore {
     pub fail_bot_outbox_removes: Arc<AtomicBool>,
     /// 判断待ちを開く書き込みを失敗させる（保存の失敗の試験用、#773）。複製とも共有する。
     pub fail_attention_opens: Arc<AtomicBool>,
+    /// 再送の鍵を含む書き込みだけを失敗させる（鍵を保存する前に落ちたのと同じ形を作る試験用、#804）。複製とも共有する。
+    pub fail_keyed_writes: Arc<AtomicBool>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
@@ -1030,6 +1032,9 @@ impl DeckStore for MemoryStore {
         {
             return Err(StoreError::idempotency_known(key));
         }
+        if write.response.is_some() && self.fail_keyed_writes.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("再送の鍵の保存に失敗（試験）".into()));
+        }
         if self.fail_attention_opens.load(Ordering::SeqCst)
             && write
                 .events
@@ -1114,6 +1119,12 @@ impl DeckStore for MemoryStore {
                 last_error,
                 enqueued_at: at,
             });
+        }
+        for record in &write.queue {
+            if next.queued_message(&record.id)?.is_some() {
+                return Err(StoreError::Io("同じ ID の発言がある".into()));
+            }
+            next.put_queued_message(record)?;
         }
         if let Some(IdempotentResponse { key, response }) = write.response {
             next.responses.insert(key, response);

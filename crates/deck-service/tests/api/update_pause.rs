@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::bot_boots::{Host, host, root};
 use crate::common::*;
+use crate::send_queue::harness_failing_keys;
 
 /// Deck が続きを頼む文の頭。
 const NOTICE: &str = "［Deck からの自動の知らせ］";
@@ -809,13 +810,19 @@ async fn a_queued_message_and_the_notice_go_out_as_one() {
 /// 枠を待つ間に利用者が送った発言は、プールでなく保存先で待ち、知らせと1つになる。
 #[tokio::test]
 async fn a_message_sent_while_waiting_for_room_is_stored() {
-    let h = harness();
+    let (h, failing) = harness_failing_keys();
     let id = h.working("w").await;
     h.drain();
     h.halt(stop(&id), &[]);
     h.set_room(false);
     h.put_off();
     let path = format!("/v2/sessions/{id}/messages");
+    // 再送の鍵を保存できなければ、断って行も残さない（#804）。
+    failing.store(true, Ordering::SeqCst);
+    let refused = h.post(&path, &say("こう直して", "m")).await;
+    assert!(!refused.status().is_success());
+    failing.store(false, Ordering::SeqCst);
+    assert!(h.session_queue(&id).await.is_empty());
     let sent: SendOutcome = read(h.post(&path, &say("こう直して", "m")).await).await;
     assert!(sent.queued);
     assert_eq!(h.session_queue(&id).await, ["こう直して"]);

@@ -269,6 +269,7 @@ impl DeckStore for SqliteStore {
         let (rev, revs) = apply_events_revs(&tx, at, &write.events)?;
         decision_explanation::finish(&tx, at, &write, &plan, &revs)?;
         board::enqueue(&tx, at, &write.moves)?;
+        send_queue::append(&tx, &write.queue)?;
         if let Some(IdempotentResponse { key, response }) = &write.response {
             tx.execute(
                 "INSERT INTO idempotency(key, response) VALUES (?1, ?2)",
