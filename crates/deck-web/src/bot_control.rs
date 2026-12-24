@@ -4,15 +4,73 @@
 //! 状態は [`Control`] に1つだけ持つ。描画と通信は `view/bot_control.rs`。
 
 use deck_api::{
-    ApiErrorKind, BOT_PAUSE_FENCED, BotAfterConflict, BotControlCommand, BotControlStatus,
-    BotOperation, BotPhase, BotUnresolvedView, Timestamp,
+    ApiErrorKind, BOT_PAUSE_FENCED, BotAfterConflict, BotConfirm, BotControlCommand,
+    BotControlStatus, BotOperation, BotPhase, BotUnresolvedView, Timestamp,
 };
 
 use crate::base::ClientError;
+use crate::route::session_href;
 
 /// 途中の段階を、短い間隔で聞く長さ。長く止まらないことがあるので、そのあとは間を空ける。届いたか分からない
 /// 要求も、この長さだけ待って何も変わらなければ、届いていないとみなす。
 const BUSY_MS: f64 = 120_000.0;
+
+/// 頼むこと。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    /// 止める・再開する・取り消す。
+    Op(BotOperation),
+    /// 結果の分からない書き込み（`target`）の、GitHub の今の状態を見る。確かめの文は出さない。
+    Look(String),
+    /// 見た状態のまま、確かめたものとして閉じる（`target`）。
+    Close(String),
+    /// 残った保護を解く（`item_id`）。
+    Release(String),
+}
+
+impl Ask {
+    fn name(&self) -> &'static str {
+        match self {
+            Ask::Op(op) => op_name(*op),
+            Ask::Look(_) => "GitHub の今の状態を見る操作",
+            Ask::Close(_) => "書き込みを閉じる操作",
+            Ask::Release(_) => "保護を解く操作",
+        }
+    }
+
+    /// 何を確かめたかを書かないと送れないもの。
+    pub fn needs_evidence(&self) -> bool {
+        matches!(self, Ask::Close(_) | Ask::Release(_))
+    }
+
+    /// 相手の項目が `status` に残っているか。
+    fn remains(&self, status: &BotControlStatus) -> bool {
+        let mut items = status.unresolved.iter();
+        match self {
+            Ask::Op(_) => true,
+            Ask::Look(id) | Ask::Close(id) => items.any(|u| &u.target == id),
+            Ask::Release(id) => items.any(|u| u.item_id.as_ref() == Some(id)),
+        }
+    }
+
+    /// `status` を見て送る要求。
+    fn command(
+        &self,
+        status: &BotControlStatus,
+        id: String,
+        note: &str,
+    ) -> Option<BotControlCommand> {
+        let note = Some(note.trim().to_owned()).filter(|n| !n.is_empty());
+        match self {
+            Ask::Op(op) => {
+                Some(status.command(*op, id, note.filter(|_| *op == BotOperation::Pause)))
+            }
+            Ask::Look(target) => status.close_command(target, id, None),
+            Ask::Close(target) => status.close_command(target, id, Some(note?)),
+            Ask::Release(item) => status.release_command(item, id, note?),
+        }
+    }
+}
 
 /// 押している途中。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -20,9 +78,9 @@ pub enum Step {
     #[default]
     Idle,
     /// 確かめの文を出している。中の状態は、文に出しているもの。
-    Asking(BotOperation, Box<BotControlStatus>),
+    Asking(Ask, Box<BotControlStatus>),
     /// 送っている（読み直し終わるまで）。中の状態は、送る要求を作ったもの。
-    Sending(BotOperation, Box<BotControlStatus>),
+    Sending(Ask, Box<BotControlStatus>),
 }
 
 /// 欄に出す知らせ。
@@ -61,6 +119,10 @@ pub struct Row {
     pub href: Option<String>,
     /// 弱い字で下に添える文。
     pub notes: Vec<String>,
+    /// 下に置くボタン（名前と、押したときに頼むこと）。
+    pub acts: Vec<(&'static str, Ask)>,
+    /// 会話の画面へのリンク（名前と `href`）。
+    pub sessions: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -84,9 +146,13 @@ pub struct Control {
     missed: Option<String>,
     /// 欄の知らせが、要求は通ったのに状態を読めないというものか。読めたら消す。
     unread: bool,
+    /// これより前の [`Self::mark`] の読み取りは、通った要求より前の状態かもしれないので、版が進んでいなければ捨てる。
+    floor: u32,
     /// 途中の段階（か、届いたか分からない間）を初めて見た時刻（ミリ秒）。
     busy_from: Option<f64>,
 }
+
+const LOOKING: &str = "GitHub の今の状態を見ています…";
 
 const WIDENED: &str = "取り消すと残る範囲が増えました。もう一度確かめてください。";
 
@@ -96,6 +162,59 @@ fn op_name(op: BotOperation) -> &'static str {
         BotOperation::CancelPause => "停止を取り消す操作",
         _ => "bot を止める操作",
     }
+}
+
+/// `ask` を送る前に出す確かめの文。
+fn confirm(ask: &Ask, status: &BotControlStatus) -> Option<BotConfirm> {
+    match ask {
+        Ask::Op(op) => status.confirm(*op),
+        Ask::Look(_) => None,
+        Ask::Close(target) => status.confirm_close(target),
+        Ask::Release(item) => status.confirm_release(item),
+    }
+}
+
+/// 項目の下に置くボタンと、添える文。
+fn acts_of(
+    item: &BotUnresolvedView,
+    now: Timestamp,
+    time: &impl Fn(Timestamp) -> String,
+) -> (Vec<String>, Vec<(&'static str, Ask)>) {
+    if item.is_hold()
+        && let Some(id) = &item.item_id
+    {
+        return (vec![], vec![("保護を解く…", Ask::Release(id.clone()))]);
+    }
+    let Some(closing) = &item.closing else {
+        return (vec![], vec![]);
+    };
+    let look = |name| (name, Ask::Look(item.target.clone()));
+    let wait = (now < closing.not_before).then(|| {
+        format!(
+            "送ったばかりなので、{} までは閉じられません。",
+            time(closing.not_before)
+        )
+    });
+    let Some(seen) = &closing.seen else {
+        return (
+            wait.into_iter().collect(),
+            vec![look("GitHub の今の状態を見る")],
+        );
+    };
+    let at = time(seen.at);
+    let mut notes = vec![match seen.failed {
+        true => format!("{at} に、今の状態を読めませんでした：{}", seen.text),
+        false => format!("{at} に見た今の状態：{}", seen.text),
+    }];
+    let mut acts = Vec::new();
+    if !seen.failed && now > seen.until {
+        notes.push("見てから時間がたったので、閉じる前に見直します。".into());
+    } else if !seen.failed && wait.is_none() {
+        acts.push(("確かめて閉じる…", Ask::Close(item.target.clone())));
+    }
+    notes.extend(wait);
+    acts.push(look("今の状態を見直す"));
+    (notes, acts)
 }
 
 fn is_fenced(error: &ClientError) -> bool {
@@ -128,8 +247,9 @@ impl Control {
                     let same = |now: &BotControlStatus| {
                         now.phase == status.phase && now.generation == status.generation
                     };
-                    if !self.status.as_ref().is_some_and(same) {
-                        self.missed = None;
+                    if !self.status.as_ref().is_some_and(same) && self.missed.take().is_some() {
+                        // 欄の「もう一度押してください」は、今のボタンのことではなくなる。
+                        self.message = None;
                     }
                     self.status = Some(status);
                     self.settle();
@@ -148,6 +268,9 @@ impl Control {
     /// 今の状態を受けたあとに送った読み取りなら、小さくても受ける。
     fn accepts(&self, mark: u32, next: &BotControlStatus) -> bool {
         self.status.as_ref().is_none_or(|current| {
+            if mark < self.floor {
+                return next.revision > current.revision;
+            }
             mark == self.received
                 || next.revision > current.revision
                 || (next.revision == current.revision && next.checked_at >= current.checked_at)
@@ -188,23 +311,30 @@ impl Control {
                 )),
             });
             // 送り直している間の分は、その結果を `again` が欄に出す。
-            let sending = matches!(self.step, Step::Sending(..));
+            let sending = matches!(self.step, Step::Sending(Ask::Op(_), _));
             self.missed = (!reached && !sending).then(|| format!("{what}は、行われませんでした"));
             self.unsure = None;
         }
-        if let Step::Asking(op, seen) = &self.step {
-            let moved = seen.phase != now.phase || seen.generation != now.generation;
-            if moved || now.operation() != Some(*op) {
+        if let Step::Asking(ask, seen) = &self.step {
+            let moved = match ask {
+                Ask::Op(op) => {
+                    seen.phase != now.phase
+                        || seen.generation != now.generation
+                        || now.operation() != Some(*op)
+                }
+                item => confirm(item, seen) != confirm(item, now),
+            };
+            if moved {
                 self.message = Some(Message::Warn(
                     "状態が変わったので、確かめを閉じました。".into(),
                 ));
                 self.step = Step::Idle;
-            } else if *op == BotOperation::CancelPause && seen.widens(now) {
+            } else if *ask == Ask::Op(BotOperation::CancelPause) && seen.widens(now) {
                 // 読む前に押せないように、文を閉じる。
                 self.message = Some(Message::Warn(WIDENED.into()));
                 self.step = Step::Idle;
             } else {
-                self.step = Step::Asking(*op, Box::new(now.clone()));
+                self.step = Step::Asking(ask.clone(), Box::new(now.clone()));
             }
         }
     }
@@ -214,22 +344,63 @@ impl Control {
         self.status.is_some() && self.lost.is_none() && !self.offline
     }
 
-    /// 今押せる操作。確かめられないとき、送っている間、この画面から操作できないときは `None`。
+    /// 今、何か送れるか。確かめられないとき、送っている間、この画面から操作できないときは偽。
+    pub fn can_send(&self) -> bool {
+        let allowed = self.status.as_ref().is_some_and(|s| s.read_only.is_none());
+        allowed && self.confirmed() && !matches!(self.step, Step::Sending(..))
+    }
+
+    /// 今押せる操作（止める・再開する・取り消す）。
     pub fn can_press(&self) -> Option<BotOperation> {
-        let status = self.status.as_ref().filter(|s| s.read_only.is_none())?;
-        let free = self.confirmed() && !matches!(self.step, Step::Sending(..));
-        status.operation().filter(|_| free)
+        let status = self.status.as_ref().filter(|_| self.can_send())?;
+        status.operation()
     }
 
     /// 確かめの文を出す。
     pub fn ask(&mut self) {
-        if let (Some(op), Some(status)) = (self.can_press(), &self.status) {
-            self.step = Step::Asking(op, Box::new(status.clone()));
+        if let Some(op) = self.can_press() {
+            self.ask_for(Ask::Op(op));
+        }
+    }
+
+    /// `ask` の確かめの文を出す。見せるものがなければ何もしない。
+    pub fn ask_for(&mut self, ask: Ask) {
+        if let Some(status) = self.status.as_ref().filter(|_| self.can_send())
+            && confirm(&ask, status).is_some()
+        {
+            self.step = Step::Asking(ask, Box::new(status.clone()));
             // 届いたか分からない間の注意は、出したままにする。
             if self.unsure.is_none() {
                 self.message = None;
             }
         }
+    }
+
+    /// 出している確かめの文。
+    pub fn asking(&self) -> Option<(Ask, BotConfirm)> {
+        match &self.step {
+            Step::Asking(ask, seen) | Step::Sending(ask, seen) => {
+                Some((ask.clone(), confirm(ask, seen)?))
+            }
+            Step::Idle => None,
+        }
+    }
+
+    /// `target` の今の状態を見る要求を作り、送っている印を付ける。
+    pub fn look(
+        &mut self,
+        target: String,
+        new_id: impl FnOnce() -> String,
+    ) -> Option<BotControlCommand> {
+        let status = self.status.as_ref().filter(|_| self.can_send())?;
+        let ask = Ask::Look(target);
+        let command = ask.command(status, new_id(), "")?;
+        self.step = Step::Sending(ask, Box::new(status.clone()));
+        if self.unsure.is_none() {
+            self.message = Some(Message::Info(LOOKING.into()));
+            self.missed = None;
+        }
+        Some(command)
     }
 
     /// 確かめをやめる、または欄を閉じる。読み終えた知らせも片付ける。
@@ -259,32 +430,61 @@ impl Control {
         note: &str,
         new_id: impl FnOnce() -> String,
     ) -> Option<BotControlCommand> {
-        self.can_press()?;
-        let Step::Asking(op, seen) = std::mem::take(&mut self.step) else {
+        let Step::Asking(ask, seen) = &self.step else {
             return None;
         };
+        if !self.can_send() {
+            return None;
+        }
         let command = match &self.unsure {
-            Some(sent) if sent.op == op && sent.expected_revision == seen.revision => sent.clone(),
-            _ => {
-                let note = Some(note.trim()).filter(|n| !n.is_empty() && op == BotOperation::Pause);
-                seen.command(op, new_id(), note.map(Into::into))
+            Some(sent) if *ask == Ask::Op(sent.op) && sent.expected_revision == seen.revision => {
+                sent.clone()
             }
+            _ => ask.command(seen, new_id(), note)?,
         };
-        self.step = Step::Sending(op, seen);
-        self.message = None;
-        self.missed = None;
+        // 止める・再開するが届いたか分からない間の注意は、項目への操作では消さない。
+        if matches!(ask, Ask::Op(_)) || self.unsure.is_none() {
+            self.message = None;
+            self.missed = None;
+        }
+        self.step = Step::Sending(ask.clone(), seen.clone());
         self.unread = false;
         Some(command)
     }
 
     /// 要求は通り、読み直しも終えた。読み直せていなければ、前の状態だけを見て「行われていない」と取られないように知らせる。
-    pub fn landed(&mut self, op: BotOperation) {
+    pub fn landed(&mut self) {
+        let Step::Sending(ask, _) = &self.step else {
+            return;
+        };
         if self.lost.is_some() {
             self.unread = true;
+            self.received = self.received.wrapping_add(1);
+            self.floor = self.received;
             self.message = Some(Message::Warn(format!(
                 "{}は届きましたが、今の状態を読めません。",
-                op_name(op)
+                ask.name()
             )));
+            return;
+        }
+        let gone = self.status.as_ref().is_some_and(|now| !ask.remains(now));
+        // 待っていた操作の結果が、この読み直しで分かったら、そちらを残す。
+        if self.missed.is_some() && !matches!(ask, Ask::Op(_)) {
+            return;
+        }
+        let told = |text: &str| Some(Message::Info(text.into()));
+        match ask {
+            Ask::Op(_) => {}
+            Ask::Look(_) if gone => {
+                self.message = told("終わっていたと分かったので、項目は自動で解けました。");
+            }
+            Ask::Look(_) => {
+                self.message
+                    .take_if(|m| matches!(m, Message::Info(text) if text == LOOKING));
+            }
+            Ask::Close(_) if gone => self.message = told("書き込みを閉じました。"),
+            Ask::Release(_) if gone => self.message = told("保護を解きました。"),
+            Ask::Close(_) | Ask::Release(_) => {}
         }
     }
 
@@ -293,11 +493,21 @@ impl Control {
         if is_fenced(error) {
             return true;
         }
+        let on_item = matches!(
+            command.op,
+            BotOperation::ResolveHandoff | BotOperation::ResolveLocalHold
+        );
         self.message = Some(match error {
             ClientError::Api(_) => {
-                self.unsure = None;
+                if !on_item {
+                    self.unsure = None;
+                }
                 Message::Error(error.to_string())
             }
+            // 項目への操作は、読み直せば、残っているかで分かる。
+            ClientError::Offline(_) | ClientError::Decode(_) if on_item => Message::Warn(
+                "操作が届いたか分かりません。項目が残っていたら、もう一度押してください。".into(),
+            ),
             // 応答を読めなかったときも、行われたかもしれない。
             ClientError::Offline(_) | ClientError::Decode(_) => {
                 self.unsure = Some(command.clone());
@@ -324,10 +534,9 @@ impl Control {
         resent: bool,
         new_id: impl FnOnce() -> String,
     ) -> Option<BotControlCommand> {
-        let Step::Sending(op, seen) = &self.step else {
+        let Step::Sending(ask, seen) = &self.step else {
             return None;
         };
-        let op = *op;
         let Some(now) = self.status.as_ref().filter(|_| self.lost.is_none()) else {
             self.message = Some(Message::Error(
                 "状態が変わっていたので、行いませんでした。今の状態を読めません。".into(),
@@ -335,10 +544,34 @@ impl Control {
             return None;
         };
         let warn = |text: String| Some(Message::Warn(text));
+        let Ask::Op(op) = ask else {
+            // 項目が同じままなら、新しい版で1度だけ送り直す。
+            let same = matches!(ask, Ask::Look(_)) || confirm(ask, seen) == confirm(ask, now);
+            let note = sent.evidence_ref.as_deref().unwrap_or_default();
+            let next = ask
+                .command(now, new_id(), note)
+                .filter(|_| same && ask.remains(now) && !resent);
+            match next {
+                Some(command) => {
+                    self.step = Step::Sending(ask.clone(), Box::new(now.clone()));
+                    return Some(command);
+                }
+                None if !ask.remains(now) => {
+                    self.message = Some(Message::Info("この項目は、もう解けていました。".into()));
+                }
+                None => {
+                    self.message = warn(
+                        "状態が変わったので、行いませんでした。もう一度確かめてください。".into(),
+                    );
+                }
+            }
+            return None;
+        };
+        let op = *op;
         self.message = match seen.after_conflict(op, now) {
             BotAfterConflict::Resend if !resent => {
                 let command = now.command(op, new_id(), sent.note.clone());
-                self.step = Step::Sending(op, Box::new(now.clone()));
+                self.step = Step::Sending(Ask::Op(op), Box::new(now.clone()));
                 // 読み直しで付いた知らせは、送り直すので消す。
                 self.message = None;
                 return Some(command);
@@ -466,12 +699,28 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
     });
 
     let items = |items: &mut dyn Iterator<Item = &BotUnresolvedView>, with_remedy: bool| {
-        let rows = items.map(|item| Row {
-            text: format!("{}（{}）", item.title(), item.scope.label()),
-            href: None,
-            notes: std::iter::once(item.detail.clone())
-                .chain(item.remedy().filter(|_| with_remedy))
-                .collect(),
+        let rows = items.map(|item| {
+            let (seen, acts) = match status.read_only {
+                Some(_) => (vec![], vec![]),
+                None => acts_of(item, status.checked_at, &time),
+            };
+            Row {
+                text: format!("{}（{}）", item.title(), item.scope.label()),
+                href: None,
+                notes: std::iter::once(item.explain())
+                    .chain(item.remedy().filter(|_| with_remedy || !acts.is_empty()))
+                    .chain(seen)
+                    .collect(),
+                acts,
+                sessions: item
+                    .sessions
+                    .iter()
+                    .map(|id| match item.sessions.len() {
+                        1 => ("会話を開く".into(), session_href(id)),
+                        _ => (format!("会話 {} を開く", id.0), session_href(id)),
+                    })
+                    .collect(),
+            }
         });
         rows.collect::<Vec<_>>()
     };
@@ -479,6 +728,7 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
         text: format!("{repo}#{pr}"),
         href: Some(format!("https://github.com/{repo}/pull/{pr}")),
         notes: vec![detail.to_owned()],
+        ..Row::default()
     };
     let withdrawn = status.withdrawn.iter();
     let late = status.late_auto_merge.iter();
@@ -511,7 +761,10 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{ApiError, BotExclusionView, BotScope, BotScopeKind, BotWithdrawnView};
+    use deck_api::{
+        ApiError, BotClosingView, BotExclusionView, BotScope, BotScopeKind, BotSeenView,
+        BotWithdrawnView, SessionId,
+    };
 
     use super::*;
 
@@ -564,6 +817,9 @@ mod tests {
             item_id: Some("item-1".into()),
             origin_generation: Some(2),
             blocks_pause: Some(true),
+            sessions: vec![],
+            outside: vec![],
+            closing: None,
         }];
         status
     }
@@ -847,7 +1103,7 @@ mod tests {
         control.read(mark + 1, Ok(status(BotPhase::Running, 5)), 130_000.0);
         assert_eq!(control.message, None);
         control.see(status(BotPhase::Pausing, 6));
-        control.landed(sent.op);
+        control.landed();
         control.finish();
         assert!(text(&control).contains("届いていました"));
     }
@@ -855,10 +1111,10 @@ mod tests {
     #[test]
     fn a_request_that_went_through_is_told_even_when_the_state_cannot_be_read() {
         let mut control = seeing(status(BotPhase::Running, 5));
-        let sent = press(&mut control, "a").unwrap();
+        press(&mut control, "a").unwrap();
         let mark = control.mark();
         control.read(mark, Err(offline()), 0.0);
-        control.landed(sent.op);
+        control.landed();
         control.finish();
         assert!(text(&control).contains("届きましたが"));
         assert!(control.needs_a_look());
@@ -867,9 +1123,249 @@ mod tests {
         assert_eq!(control.message, None);
 
         let mut control = seeing(status(BotPhase::Running, 5));
-        let sent = press(&mut control, "a").unwrap();
+        press(&mut control, "a").unwrap();
         control.see(status(BotPhase::Pausing, 6));
-        control.landed(sent.op);
+        control.landed();
+        assert_eq!(control.message, None);
+    }
+
+    /// 結果の分からない書き込みが1件ある状態。`seen` は、見た時刻と見えたもの。
+    fn with_write(revision: i64, seen: Option<(i64, &str)>) -> BotControlStatus {
+        let mut status = with_item(status(BotPhase::Pausing, revision));
+        status.checked_at = at(400);
+        let item = &mut status.unresolved[0];
+        item.code = "bot_pause_handoff_unresolved".into();
+        item.target = "child-1".into();
+        item.closing = Some(BotClosingView {
+            operation_id: "op-1".into(),
+            risk: "閉じたあとに遅れて届くと、ラベルが変わる".into(),
+            not_before: at(300),
+            seen: seen.map(|(secs, text)| BotSeenView {
+                at: at(secs),
+                text: text.into(),
+                failed: false,
+                until: at(secs + 600),
+            }),
+        });
+        status
+    }
+
+    /// 一覧の先頭の項目の、添えた文とボタンの名前。
+    fn first_row(status: &BotControlStatus) -> (String, Vec<&'static str>) {
+        let shown = sections(status, |at| format!("T{}", at.unix_secs() - T0));
+        let row = &shown.last().unwrap().rows[0];
+        let names = row.acts.iter().map(|(name, _)| *name).collect();
+        (row.notes.join("/"), names)
+    }
+
+    #[test]
+    fn an_unsure_write_is_looked_at_and_then_closed_with_what_was_checked() {
+        let target = || "child-1".to_owned();
+        let mut control = seeing(with_write(5, None));
+        assert_eq!(
+            first_row(control.status.as_ref().unwrap()).1,
+            ["GitHub の今の状態を見る"]
+        );
+        // 見るまでは閉じられない。
+        control.ask_for(Ask::Close(target()));
+        assert_eq!(control.step, Step::Idle);
+
+        let look = control.look(target(), || "l".into()).unwrap();
+        assert_eq!(look.op, BotOperation::ResolveHandoff);
+        assert_eq!(look.operation_id.as_deref(), Some("op-1"));
+        assert!(!look.confirm);
+        assert_eq!(control.look(target(), || "l2".into()), None);
+        control.see(with_write(6, Some((390, "ラベル：queue"))));
+        control.landed();
+        control.finish();
+        assert_eq!(control.message, None);
+        let (notes, names) = first_row(control.status.as_ref().unwrap());
+        assert!(
+            notes.contains("T390 に見た今の状態：ラベル：queue"),
+            "{notes}"
+        );
+        assert_eq!(names, ["確かめて閉じる…", "今の状態を見直す"]);
+
+        control.ask_for(Ask::Close(target()));
+        let (_, shown) = control.asking().unwrap();
+        let lines: Vec<&String> = shown.parts.iter().flat_map(|p| &p.lines).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("遅れて届くと、ラベルが変わる"))
+        );
+        // 何を確かめたかがなければ送らず、文は出したまま。
+        assert_eq!(control.start(" ", || "c".into()), None);
+        assert!(control.asking().is_some());
+        let close = control.start("画面で見た", || "c".into()).unwrap();
+        assert!(close.confirm);
+        assert_eq!(close.evidence_ref.as_deref(), Some("画面で見た"));
+        control.see(status(BotPhase::Pausing, 7));
+        control.landed();
+        control.finish();
+        assert_eq!(text(&control), "書き込みを閉じました。");
+    }
+
+    #[test]
+    fn a_write_is_not_offered_for_closing_too_early_or_too_late() {
+        let mut early = with_write(5, Some((250, "x")));
+        early.checked_at = at(260);
+        let (notes, names) = first_row(&early);
+        assert!(notes.contains("T300 までは閉じられません"), "{notes}");
+        assert_eq!(names, ["今の状態を見直す"]);
+
+        let mut late = with_write(5, Some((310, "x")));
+        late.checked_at = at(1000);
+        assert_eq!(first_row(&late).1, ["今の状態を見直す"]);
+
+        let mut unread = with_write(5, Some((310, "PR を読めない")));
+        let closing = unread.unresolved[0].closing.as_mut().unwrap();
+        closing.seen.as_mut().unwrap().failed = true;
+        let (notes, names) = first_row(&unread);
+        assert!(notes.contains("読めませんでした：PR を読めない"), "{notes}");
+        assert_eq!(names, ["今の状態を見直す"]);
+
+        // 操作できない画面には、ボタンを出さない。
+        let mut refused = with_write(5, None);
+        refused.read_only = Some("わけ".into());
+        assert_eq!(first_row(&refused).1, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn closing_is_asked_again_when_what_was_shown_changes() {
+        let ask = || Ask::Close("child-1".into());
+        let shown = |revision, text| with_write(revision, Some((390, text)));
+        let mut control = seeing(shown(5, "a"));
+        control.ask_for(ask());
+        // 版だけ進んだのなら、文は出したまま、新しい版で送る。
+        control.see(shown(6, "a"));
+        let sent = control.start("見た", || "c1".into()).unwrap();
+        assert_eq!(sent.expected_revision, 6);
+        assert!(control.failed(&sent, &fenced()));
+        control.see(shown(7, "a"));
+        let again = control.again(&sent, false, || "c2".into()).unwrap();
+        assert_eq!(again.expected_revision, 7);
+        assert_eq!(again.evidence_ref, sent.evidence_ref);
+        assert_eq!(control.again(&again, true, || "c3".into()), None);
+        control.finish();
+        assert!(text(&control).contains("もう一度確かめて"));
+
+        // 見せたものと違えば、送り直さない。出している文も閉じる。
+        control.ask_for(ask());
+        let sent = control.start("見た", || "d".into()).unwrap();
+        control.see(shown(8, "b"));
+        assert_eq!(control.again(&sent, false, || "d2".into()), None);
+        control.finish();
+        control.ask_for(ask());
+        control.see(shown(9, "c"));
+        assert_eq!(control.step, Step::Idle);
+        assert!(text(&control).contains("確かめを閉じました"));
+
+        // ほかで先に解けていた。
+        control.ask_for(ask());
+        let sent = control.start("見た", || "e".into()).unwrap();
+        control.see(status(BotPhase::Paused, 10));
+        assert_eq!(control.again(&sent, false, || "e2".into()), None);
+        assert!(text(&control).contains("もう解けていました"));
+    }
+
+    #[test]
+    fn a_run_links_to_every_conversation_to_check() {
+        let mut held = with_item(status(BotPhase::Running, 5));
+        let links = |held: &BotControlStatus| {
+            let shown = sections(held, |_| String::new());
+            shown.last().unwrap().rows[0].sessions.clone()
+        };
+        assert_eq!(links(&held), []);
+        held.unresolved[0].sessions = vec![SessionId("a".into())];
+        assert_eq!(links(&held), [("会話を開く".into(), "#/sessions/a".into())]);
+        held.unresolved[0].sessions.push(SessionId("b".into()));
+        assert_eq!(links(&held)[1].0, "会話 b を開く");
+    }
+
+    #[test]
+    fn a_hold_left_by_a_cancel_is_released_from_its_row() {
+        let mut held = with_item(status(BotPhase::Running, 5));
+        held.unresolved[0].code = "bot_pause_manual_hold_required".into();
+        held.unresolved[0].blocks_pause = None;
+        assert_eq!(first_row(&held).1, ["保護を解く…"]);
+        let mut control = seeing(held);
+        control.ask_for(Ask::Release("item-1".into()));
+        let sent = control.start("終わったのを見た", || "r".into()).unwrap();
+        assert_eq!(sent.op, BotOperation::ResolveLocalHold);
+        assert_eq!(sent.hold_id.as_deref(), Some("item-1"));
+        assert_eq!(sent.stop_generation, Some(2));
+        // 届いたか分からなくても、止める操作のような待ちには入らない。
+        control.failed(&sent, &offline());
+        control.finish();
+        assert!(text(&control).contains("届いたか分かりません"));
+        assert!(control.can_press().is_some());
+        control.see(status(BotPhase::Running, 6));
+        assert_eq!(control.band(), None);
+    }
+
+    /// 止める・再開するが届いたか分からない間の注意は、項目への操作で消えない。
+    #[test]
+    fn an_operation_on_an_item_keeps_the_doubt_about_a_resume() {
+        let held = |phase, revision| {
+            let mut held = with_item(status(phase, revision));
+            held.unresolved[0].code = "bot_pause_manual_hold_required".into();
+            held.unresolved[0].blocks_pause = None;
+            held
+        };
+        let mut control = seeing(held(BotPhase::Paused, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.finish();
+        control.ask_for(Ask::Release("item-1".into()));
+        let release = control.start("見た", || "r".into()).unwrap();
+        assert!(text(&control).contains("遅れて再開される"));
+        let refused = ClientError::Api(ApiError {
+            kind: ApiErrorKind::Conflict,
+            message: "bot_pause_manual_hold_required: まだ動いている".into(),
+            hint: None,
+            approval_kind: None,
+        });
+        assert!(!control.failed(&release, &refused));
+        control.finish();
+        assert_eq!(
+            control.band(),
+            Some(Band::Unsure(
+                "bot を再開する操作が届いたか分かりません".into()
+            ))
+        );
+
+        // 取り消しが行われなかったと、今の状態を見る間に分かった。
+        let mut control = seeing(with_write(5, None));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.finish();
+        control.look("child-1".into(), || "l".into()).unwrap();
+        control.see(with_write(6, Some((390, "x"))));
+        control.landed();
+        control.finish();
+        assert!(text(&control).contains("停止を取り消す操作は、行われませんでした"));
+        assert!(control.missed.is_some());
+        // その知らせを読んだあとにもう一度見たら、「見ています」は残らない。
+        control.look("child-1".into(), || "l2".into()).unwrap();
+        control.see(with_write(7, Some((395, "x"))));
+        control.landed();
+        control.finish();
+        assert_eq!(control.message, None);
+    }
+
+    /// 操作の前に送った読み取りが、操作が通ったあとに遅れて返っても、通ったという知らせを消さない。
+    #[test]
+    fn a_read_sent_before_the_operation_does_not_hide_that_it_went_through() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        let early = control.mark();
+        press(&mut control, "a").unwrap();
+        control.read(control.mark(), Err(offline()), 0.0);
+        control.landed();
+        control.finish();
+        control.read(early, Ok(status(BotPhase::Running, 5)), 0.0);
+        assert!(text(&control).contains("届きましたが"));
+        control.see(status(BotPhase::Pausing, 6));
         assert_eq!(control.message, None);
     }
 
@@ -1007,7 +1503,7 @@ mod tests {
         held.unresolved[0].blocks_pause = None;
         let shown = sections(&held, time);
         assert_eq!(shown[0].title.as_deref(), Some("残っている保護（1 件）"));
-        assert!(shown[0].rows[0].notes[1].contains("release item-1"));
+        assert!(shown[0].rows[0].notes[1].contains("Deck が確かめられれば"));
     }
 
     #[test]

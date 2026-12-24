@@ -162,7 +162,7 @@ impl Service {
         // ある）。名前が残っていなければ、その時点の企画の対応で渡す（#646）。使えなければ起こし直さない。
         let recorded = self.recorded_account(id)?;
         spec.claude_account =
-            self.session_account(role, &targets, spec.remote.as_ref(), &recorded)?;
+            self.session_account(role, &targets, spec.remote.as_ref(), &recorded, by)?;
         // セッションに保存した設定で決めたら手の層。前の実行がモデルを知らせずに終わっていたら
         // 役割の既定。どちらでもなければ前の実行のモデルの続きなので、前の記録の層を引き継ぐ
         // （`append_launch`）。

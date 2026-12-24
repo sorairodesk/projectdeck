@@ -13,7 +13,7 @@ use deck_agent::{BotStopRequest, STOP_DEADLINE, StartedBy, StopError, StopOp, St
 use deck_api::{
     ApiError, ApiErrorKind, AttentionItem, BotApprovalKind, BotControlCommand, BotControlResponse,
     BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope, DeckEvent, Ownership,
-    SessionId, SessionRole, SessionState, Timestamp,
+    SessionId, SessionRole, SessionState, Timestamp, without_code,
 };
 use deck_store::{BootRewrite, BotControlCommit, BotTable, StoreError};
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,7 @@ impl Default for BotRuntime {
 }
 
 /// 操作者。HTTP の入口は、トークンで認証できた要求と、Tailscale の利用者が Deck の画面から送った停止・再開・
-/// 取り消しを `Owner` にする。
+/// 取り消し・書き込みを閉じること・保護を解くことを `Owner` にする。
 /// 運用管理者（`Operator`）は、所有者が発行した grant の範囲だけ操作できる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotActor {
@@ -490,6 +490,12 @@ impl Service {
         self.bot.gate.running()
     }
 
+    /// `by` が始める作業のことを、判断待ちで聞いてよいか。利用者が始めたものは、bot の停止中でも聞く。`inner` を
+    /// 取ったあとに見る（停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない）。
+    pub(crate) fn may_ask_for(&self, by: StartedBy) -> bool {
+        by == StartedBy::Manual || self.bot_running()
+    }
+
     /// 今の稼働世代。旧世代の起点は新規確定できない。
     pub fn bot_generation(&self) -> u64 {
         self.bot.generation.load(Ordering::SeqCst)
@@ -767,7 +773,61 @@ impl Service {
             }
             Err(_) => status.conditions.push("ledger_unreadable".into()),
         }
+        self.bot_show_runs(&mut status, state);
         status
+    }
+
+    /// 実行の項目に、どの会話か、別の端末で動かして残っている実行を足す。見せるためだけで、保護を外してよいかは
+    /// [`Item::outside`] と判定で決める。OS は見ない。
+    fn bot_show_runs(&self, status: &mut BotControlStatus, state: &BotState) {
+        let runs: HashMap<&str, &Item> = state
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(i.kind, ItemKind::Execution | ItemKind::LocalHold)
+                    && i.status == ItemStatus::Open
+            })
+            .map(|i| (i.id.as_str(), i))
+            .collect();
+        if runs.is_empty() {
+            return;
+        }
+        let port = self.bot_port();
+        let earlier = self.bot_outside_by_boot();
+        // 読めなければ、会話へのリンクを出さないだけにする。
+        let sessions: HashSet<String> = lock(&self.inner)
+            .store
+            .state()
+            .map(|state| state.sessions.into_iter().map(|s| s.id.0).collect())
+            .unwrap_or_default();
+        for view in &mut status.unresolved {
+            let Some(item) = view.item_id.as_deref().and_then(|id| runs.get(id)) else {
+                continue;
+            };
+            let run = &item.reference;
+            view.outside = match (prior_boot(run), item.service_boot) {
+                (Some(boot), _) => earlier.get(&boot).cloned().unwrap_or_default(),
+                (None, from) => {
+                    // 項目に残した分は、サービスの PC の実行が一緒に残っていると付かないので、今の登録と記録も見る。
+                    let now = port
+                        .iter()
+                        .flat_map(|port| port.outside_generations(run))
+                        .any(|g| !g.owner_confirmed);
+                    let before = from.is_some_and(|from| {
+                        let mut boots = earlier.range(from..).map(|(_, runs)| runs);
+                        boots.any(|runs| runs.contains(run))
+                    });
+                    let far = item.outside || now || before;
+                    far.then(|| run.clone()).into_iter().collect()
+                }
+            };
+            view.sessions = std::iter::once(run)
+                .filter(|run| !view.outside.contains(run))
+                .chain(&view.outside)
+                .filter(|id| sessions.contains(*id))
+                .map(|id| SessionId(id.clone()))
+                .collect();
+        }
     }
 
     /// 制御状態を復元したか（起動の途中と、読めなかったときは偽）。
@@ -1372,8 +1432,9 @@ impl Service {
             conflict(
                 "bot_pause_manual_hold_required",
                 format!(
-                    "停止の証拠も、前の Service の実行が終わった証拠もない。{}",
-                    error.message
+                    "まだ動いているか、終わったと確かめられないので解けない。終わってからもう一度解くか、PC を再起動して\
+                     から解く（{}）",
+                    without_code(&error.message)
                 ),
             )
         })?;

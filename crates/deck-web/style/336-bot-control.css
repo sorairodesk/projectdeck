@@ -33,6 +33,7 @@
 .bot-control-lines { display: flex; flex-direction: column; gap: var(--space-2); padding-left: var(--space-5); }
 .bot-control-items { display: flex; flex-direction: column; gap: var(--space-4); padding: 0; list-style: none; }
 .bot-control-items > li { display: flex; flex-direction: column; gap: var(--space-1); }
+.bot-control-items a { align-self: flex-start; display: inline-flex; align-items: center; }
 .bot-control-note { display: flex; flex-direction: column; gap: var(--space-2); }
 .bot-control-panel .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .bot-control-band { display: flex; align-items: center; gap: var(--space-4); }
@@ -42,7 +43,7 @@
   .bot-control-panel { position: fixed; top: var(--space-6); right: var(--space-5); left: var(--space-5); width: auto; }
   /* 下のタブ（260-glass.css）に隠れない高さまで */
   .bot-control-panel { max-height: calc(100dvh - var(--size-icon-lg) - var(--space-6) * 4 - env(safe-area-inset-bottom)); }
-  .bot-control-panel .actions button, .bot-control-note input, .bot-control-panel summary { min-height: var(--size-touch); }
+  .bot-control-panel .actions button, .bot-control-items a, .bot-control-note input, .bot-control-panel summary { min-height: var(--size-touch); }
 }
 @media (max-width: 759px) {
   /* 右上の道具の左に残る幅では数文字ごとに折れるので、道具の下から幅いっぱいに置く */

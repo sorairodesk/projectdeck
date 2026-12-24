@@ -961,6 +961,17 @@ async fn a_deployment_without_execution_unit_supervision_never_reaches_paused() 
             reasons.contains("bot_pause_supervision_unsupported"),
             "{reasons}"
         );
+        assert_eq!(
+            after.unresolved[0].sessions,
+            [SessionId("coord-1".into())],
+            "どの会話かが分かる"
+        );
+        assert!(after.unresolved[0].explain().contains("PC を再起動"));
+        // 取り消して残った保護は、終わっていても確かめられないので解けない。断る文で、次にすることが分かる。
+        cancel_bot_pause(&h);
+        let refused = resolve_bot_holds(&h).unwrap_err().message;
+        assert!(refused.contains("PC を再起動してから解く"), "{refused}");
+        assert_eq!(refused.matches("bot_pause_").count(), 1, "{refused}");
     }
 }
 

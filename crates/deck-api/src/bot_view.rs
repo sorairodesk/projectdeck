@@ -11,6 +11,7 @@ use crate::{
 const HANDOFF: &str = "handoff";
 const MANUAL_HOLD: &str = "bot_pause_manual_hold_required";
 const LEDGER: &str = "bot_pause_handoff_unresolved";
+const UNSUPERVISED: &str = "bot_pause_supervision_unsupported";
 const RETIRED: &str = "bot_pause_retired_read_only";
 
 /// 版か世代が古いという断りの理由コード。`ApiError::message` の先頭に付く。
@@ -83,38 +84,91 @@ fn has_instance(scopes: &[BotScope]) -> bool {
 }
 
 impl BotUnresolvedView {
+    /// 取り消したあとに残った、作業の保護か（`resolve_local_hold` で解ける）。
+    pub fn is_hold(&self) -> bool {
+        self.code == MANUAL_HOLD
+    }
+
     /// 理由の短い名前。知らないコードはそのまま出す。
     pub fn title(&self) -> &str {
         match self.code.as_str() {
             MANUAL_HOLD => "取り消した停止で残った、終わりを確かめていない実行",
             LEDGER => "GitHub への書き込みの結果が分からない",
             RETIRED => "解除できないと決めた保護",
-            "bot_pause_stop_registration_missing" => "実行の記録がなく、終わりを確かめられない",
-            "bot_pause_stop_registration_failed" => "実行の記録に失敗した",
-            "bot_pause_stop_evidence_timeout" => "実行がまだ終わっていない",
-            "bot_pause_supervision_unsupported" => {
-                "この設定か、別の PC の実行で、終わりを確かめられない"
+            "bot_pause_stop_registration_missing" | "bot_pause_stop_registration_failed" => {
+                "終わったかを確かめられない作業がある"
             }
-            "bot_pause_prior_boot_alive" => "再起動の前に始めた実行が残っている",
-            "bot_pause_prior_boot_unverified" => "再起動の前に始めた実行の終わりを確かめられない",
+            "bot_pause_stop_evidence_timeout" => "まだ動いている作業がある",
+            UNSUPERVISED => "終わっても、Deck から確かめられない作業がある",
+            "bot_pause_prior_boot_alive" => "Deck の再起動の前に始めた作業が、まだ動いている",
+            "bot_pause_prior_boot_unverified" => {
+                "Deck の再起動の前に始めた作業が、終わったかを確かめられない"
+            }
             code => code,
+        }
+    }
+
+    /// 何が起きていて、待てばよいのか。細かい理由（`detail`）は、読んでも利用者には決められないものだけ、ふだんの
+    /// 言葉に替える。終わったことを確かめられない PC もあるので、待てば必ず済むとは言わない。
+    pub fn explain(&self) -> String {
+        let code = self.code.as_str();
+        if !self.outside.is_empty() {
+            let far = format!(
+                "別の端末（ssh）で動かした作業（会話 {}）が、接続先で終わったかを、Deck からは確かめられません。",
+                self.outside.join("、")
+            );
+            return match code {
+                MANUAL_HOLD => far,
+                _ => {
+                    far + "待っても停止済みになりません。停止を取り消し、残った保護を解くと片付きます。"
+                }
+            };
+        }
+        match code {
+            "bot_pause_stop_evidence_timeout" | "bot_pause_prior_boot_alive" => {
+                "終わったと確かめられれば、自動で停止済みになります。".into()
+            }
+            "bot_pause_stop_registration_missing" | "bot_pause_stop_registration_failed" => {
+                "Deck に、この作業を始めた記録がありません。しばらく待っても消えなければ、停止を取り消してください。"
+                    .into()
+            }
+            UNSUPERVISED => {
+                "この PC には、作業の終わりを確かめる設定がないので、待っても停止済みになりません。PC を再起動すると\
+                 解けます（設定は docs/release-switch.md の「bot の停止を最後まで進める設定」）。"
+                    .into()
+            }
+            "bot_pause_prior_boot_unverified" => "待っても解けません。PC を再起動すると解けます。".into(),
+            MANUAL_HOLD if self.sessions.is_empty() => {
+                "停止を取り消したときに、まだ終わりを確かめていなかった作業です。会話の一覧にはもうありません\
+                 （Deck を再起動する前に始めた作業など）。"
+                    .into()
+            }
+            MANUAL_HOLD => "停止を取り消したときに、まだ終わりを確かめていなかった作業です。".into(),
+            _ => self.detail.clone(),
         }
     }
 
     /// 取り消したあとに残った保護の解き方。
     pub fn remedy(&self) -> Option<String> {
         match self.code.as_str() {
-            MANUAL_HOLD => Some(format!(
-                "その会話が終わってから `deck-cli bot release {} --evidence <確かめたこと>` で解除します。\
-                 bot の会話は、手が空いてから終わるまで15分ほどかかります。急ぐなら、もう一度止め、\
-                 停止済みになってから解除して、再開します。",
-                self.item_id.as_deref().unwrap_or("<ID>")
-            )),
-            LEDGER => Some(
-                "Deck が確かめ続けていて、終わったと分かれば自動で解けます。ラベル・看板の列・Ready 化は\
-                 自動では解けないので、GitHub を見て確かめてから閉じます（手順は docs/github.md）。"
+            MANUAL_HOLD if !self.outside.is_empty() => Some(
+                "会話を終わらせ、接続先でプロセスが残っていないことを見てから、解いてください。終わっているのに\
+                 断られるときは、PC を再起動してから解いてください。"
                     .into(),
             ),
+            MANUAL_HOLD => Some(
+                "終わったと Deck が確かめられれば、解けます。bot の会話は、手が空いてから終わるまで15分ほど\
+                 かかります。終わっているのに断られるときは、PC を再起動してから解いてください。"
+                    .into(),
+            ),
+            LEDGER => Some(match self.closing {
+                Some(_) => "Deck が確かめ続けていて、終わったと分かれば自動で解けます。ラベル・看板の列・Ready 化は\
+                     自動では解けないので、GitHub の今の状態を見て、確かめてから閉じます。"
+                    .into(),
+                None => "Deck が確かめ続けていますが、自動では解けないことがあり、画面からは閉じられません。GitHub で\
+                     今の状態を見てください。"
+                    .into(),
+            }),
             RETIRED => Some("この保護は、もう解除できません。".into()),
             _ => None,
         }
@@ -275,6 +329,70 @@ impl BotControlStatus {
         })
     }
 
+    /// `resolve_handoff` で閉じる前に出す確かめの文。まだ状態を見ていないか、読めなかったものは `None`。
+    pub fn confirm_close(&self, target: &str) -> Option<BotConfirm> {
+        let item = self.unresolved.iter().find(|u| u.target == target)?;
+        let closing = item.closing.as_ref()?;
+        let seen = closing.seen.as_ref().filter(|seen| !seen.failed)?;
+        Some(BotConfirm {
+            title: "この書き込みを、確かめたものとして閉じますか",
+            parts: vec![
+                BotConfirmPart {
+                    title: Some("閉じる書き込み"),
+                    lines: vec![format!("{}（{}）", item.detail, item.scope.label())],
+                },
+                BotConfirmPart {
+                    title: Some("GitHub で見た今の状態"),
+                    lines: vec![seen.text.clone()],
+                },
+                BotConfirmPart {
+                    title: Some("閉じると"),
+                    lines: vec![
+                        "Deck は、この書き込みの結果を待つのをやめます。GitHub には何も書きません。".into(),
+                        format!("{}。", closing.risk),
+                    ],
+                },
+            ],
+            button: "閉じる",
+        })
+    }
+
+    /// 残った保護 `item_id` を解く前に出す確かめの文。
+    pub fn confirm_release(&self, item_id: &str) -> Option<BotConfirm> {
+        let item = self
+            .unresolved
+            .iter()
+            .find(|u| u.code == MANUAL_HOLD && u.item_id.as_deref() == Some(item_id))?;
+        let checks = match item.outside.as_slice() {
+            [] => vec![
+                "その作業が終わっていることを、先に確かめてください。この PC に残っていれば、Deck は解きません。\
+                 別の端末（ssh）で動かした分は、Deck からは確かめられません。"
+                    .to_owned(),
+            ],
+            far => vec![
+                format!(
+                    "接続先で、作業が終わっていることを見ましたか（会話 {}）。Deck は接続先を確かめずに、まとめて\
+                     解きます。残っていれば、bot と同じところに書き込むことがあります。",
+                    far.join("、")
+                ),
+                "この PC に残っている分は Deck が確かめ、残っていれば解きません。".to_owned(),
+            ],
+        };
+        Some(BotConfirm {
+            title: "この保護を解きますか",
+            parts: vec![BotConfirmPart {
+                title: None,
+                lines: std::iter::once(format!(
+                    "ほかに保護がなければ、{} で bot がまた動き出します。",
+                    item.scope.label()
+                ))
+                .chain(checks)
+                .collect(),
+            }],
+            button: "解く",
+        })
+    }
+
     /// `op` を送る前に出す確かめの文。画面と CLI が出さない操作は `None`。
     pub fn confirm(&self, op: BotOperation) -> Option<BotConfirm> {
         let part = |title, lines: &[&str]| BotConfirmPart {
@@ -394,6 +512,24 @@ impl BotControlStatus {
         Some(command)
     }
 
+    /// 結果の分からない書き込み `target` の、GitHub の今の状態を見る要求。`evidence` があれば、見せた状態のまま
+    /// 閉じる要求。見せるものがなければ `None`。
+    pub fn close_command(
+        &self,
+        target: &str,
+        request_id: String,
+        evidence: Option<String>,
+    ) -> Option<BotControlCommand> {
+        let item = self.unresolved.iter().find(|u| u.target == target)?;
+        let closing = item.closing.as_ref()?;
+        let mut command =
+            BotControlCommand::new(BotOperation::ResolveHandoff, request_id, self.revision);
+        command.operation_id = Some(closing.operation_id.clone());
+        command.confirm = evidence.is_some();
+        command.evidence_ref = evidence;
+        Some(command)
+    }
+
     /// この状態を見て送った `op` が、版の違いで断られたあと、読み直した状態が `now` だったとき。
     pub fn after_conflict(&self, op: BotOperation, now: &BotControlStatus) -> BotAfterConflict {
         if self.phase != now.phase || self.generation != now.generation {
@@ -481,6 +617,9 @@ mod tests {
             item_id: Some("item-1".into()),
             origin_generation: Some(3),
             blocks_pause: blocks,
+            sessions: vec![],
+            outside: vec![],
+            closing: None,
         }
     }
 
@@ -719,10 +858,66 @@ mod tests {
         assert_eq!(command.stop_generation, Some(3));
         assert_eq!(command.hold_id.as_deref(), Some("item-1"));
         assert!(release("item-2").is_none());
-        assert!(now.unresolved[0].remedy().unwrap().contains("item-1"));
+        let confirm = now.confirm_release("item-1").unwrap();
+        assert!(confirm.parts[0].lines[0].contains("また動き出します"));
+        assert!(confirm.parts[0].lines[1].contains("この PC に残っていれば、Deck は解きません"));
+        assert_eq!(now.confirm_release("item-9"), None);
         assert!(
             !item(A, LEDGER, None).remedy().unwrap().contains("release"),
             "台帳の保護は release では解けない"
         );
+    }
+
+    /// 別の端末の作業は Deck が確かめずに解くので、確かめるとは言わない。
+    #[test]
+    fn a_run_on_another_machine_is_never_said_to_be_checked() {
+        let mut now = status(BotPhase::Running);
+        now.unresolved = vec![item(None, MANUAL_HOLD, None)];
+        now.unresolved[0].outside = vec!["far".into(), "far2".into()];
+        let hold = &now.unresolved[0];
+        assert!(hold.explain().contains("（会話 far、far2）"));
+        let lines = &now.confirm_release("item-1").unwrap().parts[0].lines;
+        assert!(lines[1].contains("（会話 far、far2）"), "{lines:?}");
+        assert!(lines[1].contains("接続先を確かめずに"), "{lines:?}");
+        // この PC の分も残っていることがある。
+        for code in [
+            UNSUPERVISED,
+            "bot_pause_prior_boot_unverified",
+            "bot_pause_prior_boot_alive",
+            "bot_pause_stop_evidence_timeout",
+        ] {
+            let mut far = item(None, code, Some(true));
+            far.outside = vec!["far".into()];
+            let text = far.explain();
+            assert!(text.contains("待っても停止済みになりません"), "{code}");
+            assert!(text.contains("停止を取り消し"), "{code}");
+            assert!(!text.contains("再起動"), "{code}");
+        }
+    }
+
+    /// 停止を妨げる理由は、待てばよいのか、何かするのかが分かる、ふだんの言葉で出す。
+    #[test]
+    fn what_blocks_the_stop_is_told_in_plain_words() {
+        let codes = [
+            "bot_pause_stop_evidence_timeout",
+            "bot_pause_prior_boot_alive",
+            "bot_pause_stop_registration_missing",
+            "bot_pause_stop_registration_failed",
+            "bot_pause_supervision_unsupported",
+            "bot_pause_prior_boot_unverified",
+            MANUAL_HOLD,
+        ];
+        for code in codes {
+            let mut item = item(None, code, None);
+            item.detail = "書き込み能力の失効を証明できない".into();
+            assert!(!item.title().starts_with("bot_pause"), "{code}");
+            assert!(!item.explain().contains("失効"), "{code}");
+        }
+        // 書き込みと、知らない理由は、対象が分かるように中身を出す。
+        for code in [LEDGER, "bot_pause_later"] {
+            let mut item = item(None, code, None);
+            item.detail = "PR #7 のラベル".into();
+            assert_eq!(item.explain(), "PR #7 のラベル");
+        }
     }
 }

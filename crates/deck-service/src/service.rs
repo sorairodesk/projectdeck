@@ -1799,6 +1799,8 @@ impl Service {
     /// 持っているセッションをすべて終わらせて、終わりを記録する。サービスを止める前に呼ぶ。
     pub fn shutdown(&self) {
         let mut runtime = lock(&self.runtime);
+        // 利用者が終わらせた会話は、プロセスが消えていなくても終わったものにする。残すと、次の版が続きを頼む。
+        runtime.finish_closing();
         // 直前までの出来事を先に記録して、終わったターンを途中と数えない。
         self.pump_locked(runtime.as_mut());
         {

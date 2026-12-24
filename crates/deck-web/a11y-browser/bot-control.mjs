@@ -73,7 +73,7 @@ async function main() {
 
   // ---- 画面 ----
 
-  async function open({ mobile = false, theme = "dark", change } = {}) {
+  async function open({ mobile = false, theme = "dark", change, answer } = {}) {
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
       isMobile: mobile,
@@ -93,7 +93,9 @@ async function main() {
     });
     if (change) {
       await page.route(`**${PATH}`, async (route) => {
-        if (route.request().method() !== "GET") return route.continue();
+        if (route.request().method() !== "GET") {
+          return answer ? route.fulfill({ json: await answer(route.request().postDataJSON()) }) : route.continue();
+        }
         const response = await route.fetch();
         return route.fulfill({ response, json: change(await response.json()) });
       });
@@ -362,10 +364,105 @@ async function main() {
       await at.press(button(panel, "取り消す"));
       await band.getByText("bot は、止めたのを取り消したあとも、Deck 全体で止まったままです", { exact: true }).waitFor();
       await panel.getByText("残っている保護（1 件）").waitFor();
-      await panel.getByText(/deck-cli bot release item-/).waitFor();
       await sound(at, "取り消したあとに残った保護");
       await shot(at, "10-held-dark");
+      // 見本の作業（止めてから8秒で終わる）が終わったら、画面から解ける。
+      await sleep(9000);
+      await at.press(button(panel, "保護を解く…"));
+      assert.equal(await button(panel, "解く").isDisabled(), true, "何を確かめたかを書く前に押せる");
+      await panel.getByLabel("何を確かめたか（記録に残ります）").fill("会話が終わったのを見た");
+      await reading();
+      await sound(at, "保護を解く確かめ");
+      await shot(at, "11-release-dark");
+      await at.press(button(panel, "解く"));
+      await panel.getByText("保護を解きました。", { exact: true }).waitFor();
+      await at.headline("bot は動いています");
+      await band.waitFor({ state: "detached" });
       assert.deepEqual(at.errors, []);
+    },
+    async "結果の分からない書き込みは、今の状態を見てから閉じる"() {
+      await running();
+      // 見本には GitHub への書き込みがないので、応答だけを作る。
+      const minutes = (n) => new Date(Date.now() + n * 60_000).toISOString();
+      let seen;
+      let left = true;
+      const sent = [];
+      const write = () => ({
+        code: "bot_pause_handoff_unresolved",
+        target: "op-1",
+        scope: { kind: "repo_all", repo: "example/shop" },
+        detail: "PR #15 の label:remove:queue は、終わったと確かめる方法がない",
+        item_id: "item-91",
+        origin_generation: 1,
+        closing: { operation_id: "op-1", risk: "閉じたあとに遅れて届くと、ラベルが変わる", not_before: minutes(-1), ...(seen && { seen }) },
+      });
+      const change = (now) => ({ ...now, unresolved: left ? [write()] : [] });
+      for (const [options, suffix] of [[{}, "dark"], [{ mobile: true, theme: "light" }, "mobile-light"]]) {
+        seen = undefined;
+        left = true;
+        sent.length = 0;
+        const answer = (command) => {
+          sent.push(command);
+          if (command.confirm) left = false;
+          else seen = { at: minutes(0), text: "PR #15（開いている、自動マージは無効、ラベル：なし）", failed: false, until: minutes(10) };
+          return {};
+        };
+        const at = await open({ ...options, change, answer });
+        const { panel } = at;
+        await at.show();
+        await panel.getByText("残っている保護（1 件）").waitFor();
+        await at.press(button(panel, "GitHub の今の状態を見る"));
+        await panel.getByText(/に見た今の状態：PR #15/).waitFor();
+        await sound(at, "見たあと");
+        await shot(at, `12-write-seen-${suffix}`);
+        await reading();
+        await at.press(button(panel, "確かめて閉じる…"));
+        await panel.getByText("この書き込みを、確かめたものとして閉じますか", { exact: true }).waitFor();
+        await panel.getByLabel("何を確かめたか（記録に残ります）").fill("PR の画面でラベルを見た");
+        await sound(at, "閉じる前の確かめ");
+        await shot(at, `13-write-close-${suffix}`);
+        await reading();
+        await at.press(button(panel, "閉じる").first());
+        await panel.getByText("書き込みを閉じました。", { exact: true }).waitFor();
+        assert.deepEqual(sent.map((c) => [c.op, c.confirm, c.evidence_ref]), [
+          ["resolve_handoff", false, undefined],
+          ["resolve_handoff", true, "PR の画面でラベルを見た"],
+        ]);
+        assert.deepEqual(at.errors, []);
+      }
+    },
+    async "残った保護から会話へ移れ、開いた残りの一覧は描き直しても閉じない"() {
+      await running();
+      // 会話の画面があるものは、見本の1つ目を使う。残りは応答だけを作る。
+      const session = (await (await fetch(`${api}/v2/state`, { headers })).json()).sessions[0].id;
+      let count = 7;
+      const change = (now) => ({
+        ...now,
+        unresolved: Array.from({ length: count }, (_, n) => ({
+          code: "bot_pause_manual_hold_required",
+          target: session,
+          scope: { kind: "instance_all" },
+          detail: "x",
+          item_id: `item-${n}`,
+          origin_generation: 1,
+          sessions: [session],
+          outside: [session],
+        })),
+      });
+      const at = await open({ mobile: true, theme: "light", change });
+      const { page, panel } = at;
+      await at.show();
+      await panel.getByText("残りの 2 件も見る").click();
+      count = 8;
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await panel.getByText("残りの 3 件も見る").waitFor();
+      assert.equal(await panel.locator("details").first().evaluate((d) => d.open), true);
+      await panel.getByText(/^別の端末（ssh）で動かした作業/).first().waitFor();
+      await sound(at, "別の端末の保護");
+      await shot(at, "14-held-far-mobile-light");
+      await panel.getByRole("link", { name: "会話を開く" }).first().click();
+      await panel.waitFor({ state: "detached" });
+      assert.match(new URL(page.url()).hash, /^#\/sessions\//);
     },
     async "操作できない画面では、わけだけを出す"() {
       await running();

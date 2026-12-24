@@ -437,6 +437,9 @@ pub struct CardSessions {
     pub app: Option<String>,
     /// 作業のセッションを、Deck の更新のために一時停止した時刻（[`chat::paused_since`]）。
     pub paused: Option<Timestamp>,
+    /// `work` の画面を「ターミナル」（#170）で開く。その画面にターミナルの欄が出るとき（Deck が持つ作業用の
+    /// セッション）だけ。
+    pub terminal: Option<String>,
     /// 作業のセッションを、再起動のあと Deck がどう扱ったか（#491）。扱いの記録がないとき、扱いが
     /// 1日より前のとき、扱いのあとそのセッションが発言したときは `None`
     /// （[`crate::agent_list::shown_restart`]）。
@@ -1218,12 +1221,14 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         .and_then(|(_, id, _)| crate::steps::of(snapshot, id))
         .filter(|steps| shows_steps(card.track.column, steps))
         .map(crate::steps::line);
-    let app = work
-        .filter(|(_, id, session)| {
-            session.role == Some(SessionRole::Work)
-                && session.ownership.accepts_send()
-                && crate::preview::track_of(&snapshot.bindings, &snapshot.tracks, id).as_ref()
-                    == Some(&card.track.id)
+    let owned = work.filter(|(_, _, session)| {
+        session.role == Some(SessionRole::Work) && session.ownership.accepts_send()
+    });
+    let terminal = owned.map(|(_, id, _)| route::session_terminal_href(id));
+    let app = owned
+        .filter(|(_, id, _)| {
+            crate::preview::track_of(&snapshot.bindings, &snapshot.tracks, id).as_ref()
+                == Some(&card.track.id)
         })
         .map(|(_, id, _)| route::session_app_href(id));
     let href = |found: Option<(_, &SessionId, _)>| found.map(|(_, id, _)| route::session_href(id));
@@ -1232,6 +1237,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         chat: href(chat),
         app,
         paused,
+        terminal,
         restart,
         steps,
     }
@@ -3159,6 +3165,7 @@ mod tests {
                 chat: Some(route::session_href(&SessionId("chat".into()))),
                 app: None,
                 paused: None,
+                terminal: None,
                 restart: None,
                 steps: None,
             }
@@ -3176,6 +3183,7 @@ mod tests {
                 chat: None,
                 app: None,
                 paused: None,
+                terminal: None,
                 restart: None,
                 steps: None,
             }
@@ -3211,15 +3219,18 @@ mod tests {
             ),
             track("other", "p", Column::InProgress, vec![]),
         ];
-        let app = |state: &StateSnapshot| {
+        let sessions = |state: &StateSnapshot| {
             board_cards(state, "p", Column::InProgress, at(), true)
                 .iter()
                 .find(|card| card.id == "t")
                 .unwrap()
                 .sessions
-                .app
                 .clone()
         };
+        let app = |state: &StateSnapshot| sessions(state).app;
+        // ターミナル（#170）は作業のフォルダで開くので、どの Track のものでも出す。
+        let terminal = |state: &StateSnapshot| sessions(state).terminal;
+        let terminal_href = Some(route::session_terminal_href(&SessionId("w".into())));
         let mut work = session("w", Some(SessionRole::Work));
         work.ownership =
             serde_json::from_value(serde_json::json!({ "kind": "owned", "data": { "pid": 1 } }))
@@ -3232,19 +3243,21 @@ mod tests {
         state.bindings = vec![bind(BindingTarget::Work(work_ref("p", 1)))];
         let href = Some(route::session_app_href(&SessionId("w".into())));
         assert_eq!(app(&state), href);
+        assert_eq!(terminal(&state), terminal_href);
 
         // 別の Track に直接つないだセッションは、開くとその Track のアプリになる。
         state
             .bindings
             .push(bind(BindingTarget::Track(TrackId("other".into()))));
         assert_eq!(app(&state), None);
+        assert_eq!(terminal(&state), terminal_href);
         state.bindings.pop();
 
         // 観測しているだけのセッションと、役割の分からないセッションの画面には、アプリの欄がない。
         state.sessions[0].role = None;
-        assert_eq!(app(&state), None);
+        assert_eq!((app(&state), terminal(&state)), (None, None));
         state.sessions = vec![session("w", Some(SessionRole::Work))];
-        assert_eq!(app(&state), None);
+        assert_eq!((app(&state), terminal(&state)), (None, None));
     }
 
     /// 手順の進み（#1226）は、カードが開く作業のセッションの分だけを、進みを見せる列に出す。

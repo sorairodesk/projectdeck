@@ -976,3 +976,32 @@ fn closing_a_chat_whose_wake_left_a_child_still_ends_it() {
     let events = drain_until(&mut pool, |pool| pool.unreaped().is_empty());
     assert_eq!(count(&events, &id, SessionState::Done), 1, "{events:?}");
 }
+
+/// サービスを止める直前には、利用者が終わらせた会話だけを、消えるのを待たずに終わったものとして出す。
+#[test]
+fn only_closed_chats_are_finished_before_their_child_is_gone() {
+    for closed in [true, false] {
+        let launcher = Launcher::default();
+        let (mut pool, clock) = pool(&launcher, 1, Some(60));
+        launcher.plan(STUCK);
+        let id = idle_chat(&mut pool, &launcher, 0);
+        if closed {
+            assert_eq!(pool.close(&id), Err(AgentError::NotReaped));
+        } else {
+            clock.fetch_add(60, SeqCst);
+        }
+        pool.drain_events();
+        assert_eq!(pool.unreaped(), std::slice::from_ref(&id));
+        pool.finish_closing();
+        pool.finish_closing();
+        let events = pool.drain_events();
+        assert_eq!(count(&events, &id, SessionState::Done), usize::from(closed));
+        let held = [pool.live_sessions(), pool.parked_sessions()].concat();
+        assert_eq!(held.contains(&id), !closed);
+        // 枠は、消えるまで空かない。
+        assert!(!pool.can_run_now(&SessionId("other".into())));
+        launcher.child(0).vanish();
+        drain_until(&mut pool, |pool| pool.unreaped().is_empty());
+        assert!(pool.can_run_now(&SessionId("other".into())));
+    }
+}

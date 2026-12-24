@@ -60,7 +60,7 @@ const CREATE_RETRY_MAX_SECS: i64 = 3600;
 pub(super) const SEARCH_MARGIN_SECS: i64 = 3600;
 
 /// 終わったと確かめる方法のない書き込みの説明の終わり。
-const OWNER_CAN_CLOSE: &str = "所有者が今の状態を確かめて閉じる（resolve_handoff）か、停止を取り消す（取り消しても、\
+const OWNER_CAN_CLOSE: &str = "所有者が今の状態を確かめて閉じるか、停止を取り消す（取り消しても、\
      閉じるまでは、このリポジトリへの bot の書き込みは止まったままになる）";
 
 /// `Running` のときだけ送る操作。
