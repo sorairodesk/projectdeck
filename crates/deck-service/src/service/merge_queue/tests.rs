@@ -2516,6 +2516,8 @@ fn a_pause_just_before_auto_add_puts_no_label_and_makes_no_entry() {
 mod bot_send;
 /// 定期の処理の書き込みと外部発行台帳（#773）。
 mod ledger;
+/// 引き戻しのあとの、まれな重なり（#901）。
+mod leftovers;
 /// 停止中と保護中の自動レビュー（#773）。
 mod paused_review;
 /// 題か本文だけを直した差し戻しの読み直し（#786）。

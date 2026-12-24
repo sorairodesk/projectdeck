@@ -150,14 +150,15 @@ impl Service {
     }
 
     /// [`CONFLICT_LABEL`] の付いた PR のうち、衝突が解けたものの自動マージを付け直し、ラベルを外す。
-    /// `unfinished` は、この回に引き戻しか入れ直しを終えられなかった PR。GitHub の失敗はログに出すだけにする。
+    /// `unfinished` は、この回に引き戻しか入れ直しを終えられなかった PR。まだ入れてはいけない PR
+    /// （[`super::withdraw::not_yet`]）は、衝突が解けても付け直さない。GitHub の失敗はログに出すだけにする。
     pub(super) fn restore_resolved(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &[QueuePr],
         unfinished: &[u32],
-    ) {
+    ) -> Result<(), StoreError> {
         let key = repo_name(config);
         let labelled: Vec<&QueuePr> = open
             .iter()
@@ -168,7 +169,7 @@ impl Service {
             Ok(going) => going,
             Err(error) => {
                 eprintln!("deck-service: 外部発行台帳を読めない: {}", error.message);
-                return;
+                return Ok(());
             }
         };
         {
@@ -195,13 +196,20 @@ impl Service {
                 self.bot_follow_up_done(&config.repo, number, FollowUp::LetGo);
             }
         }
+        if labelled.is_empty() {
+            return Ok(());
+        }
         let now = self.clock.now();
+        let state = lock(&self.inner).store.state()?;
         for pr in labelled {
             if pr.from_fork || pr.state != PrState::Open || declared_hold(pr).is_some() {
                 continue;
             }
             // 引き戻しか入れ直しを終えられなかった PR の自動マージは、ここで決めない。
             if unfinished.contains(&pr.number) {
+                continue;
+            }
+            if super::withdraw::not_yet(&state, config, pr, open) {
                 continue;
             }
             let id = (key.clone(), pr.number);
@@ -224,6 +232,7 @@ impl Service {
                 );
             }
         }
+        Ok(())
     }
 
     /// 1つの PR を [`Self::restore_resolved`] のとおりに進める。今の head が、この回に読んだ一覧の head と
