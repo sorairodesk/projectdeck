@@ -56,8 +56,9 @@
 //!    知らせる（止めると作業が失われるので、止めるかは利用者が決める）。サブエージェントが終われば解ける。
 //! 6. **独立レビューの止まり**（#901）：今の head がレビューを通るまで、Deck は PR を merge させない。レビューが
 //!    1時間たっても終わらない（読めない、順番待ち）PR と、止めたあとで Deck が読まない PR に変わったもの
-//!    （`merge_queue/stuck.rs`）を、利用者に知らせる。同じ PR を 3 では数えない。知らせが開いたままでも、並べて
-//!    いない PR が増えたら、閉じて出し直す（気づかないまま止まるのを避けるため）。
+//!    など（`merge_queue/stuck.rs`）を、利用者に知らせる。同じ PR を 3 では数えない。知らせが開いたままでも、
+//!    並べていない PR が増えたら、閉じて出し直す（気づかないまま止まるのを避けるため。前の知らせから1時間は
+//!    あける）。起動か再開のすぐあとで、定期の処理がまだ見ていない間は、解けたことにしない。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
@@ -76,7 +77,8 @@
 //! - 解けたのではなく、止まりに数えなくなっただけ（外したリポジトリの PR、昔になった失敗）で閉じるときは、
 //!   理由にそう書く。
 //! - 覚えのファイルを失って起動したら、最初の回に、開いている判断待ちに並べた行から覚えを戻す
-//!   （[`StallWatch::recall`]。同じ中身で閉じて鳴らし直さないため）。
+//!   （[`StallWatch::recall`]。同じ中身で閉じて鳴らし直さないため）。サブエージェントと独立レビューの分は
+//!   戻さないので、続いていれば出し直す。
 //! - 止まりがすべて解けたら、開いている判断待ちは失効させる（`superseded`）。dot の作業が多い間、
 //!   失敗の時刻が読めない間、同じ head の CI が走り直している間は、数えないが解けたことにもしない
 //!   （行ったり来たりで判断待ちを開き直さないため）。
@@ -129,6 +131,9 @@ pub(crate) const FAILED_STALL_SECS: i64 = 30 * 60;
 pub(crate) const FAILED_LOOKBACK_SECS: i64 = 3 * 24 * 60 * 60;
 /// Open の PR が CI 緑のまま止まっていると見なすまで（1時間）。
 pub(crate) const PR_STALL_SECS: i64 = 60 * 60;
+/// 独立レビューが終わらない PR を知らせるまで（1時間）。失敗したら10分おきに読み直すので、5回ほど続けて
+/// 読めなかったころ。
+pub(crate) const REVIEW_STALL_SECS: i64 = 60 * 60;
 /// Draft の PR が CI 緑のまま止まっていると見なすまで（3時間）。
 pub(crate) const DRAFT_STALL_SECS: i64 = 3 * 60 * 60;
 /// 作業中の Track の取り残しを、dot に知らせるまで（30分）。
@@ -234,8 +239,8 @@ pub(crate) struct Inputs<'a> {
     /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
     /// 設定を変えて起動した直後は、取得が終わるまで新しいものがない）。
     pub(crate) configured: Option<&'a [ProjectSummary]>,
-    /// 独立レビューの止まりとして知らせる PR か（`merge_queue/stuck.rs`。CI が通った PR の方では数えない）。
-    pub(crate) unread: &'a dyn Fn(&GitHubItem) -> bool,
+    /// 独立レビューが終わらずに止まっている PR（`merge_queue/stuck.rs`）。まだ見ていなければ `None`。
+    pub(crate) stuck: Option<&'a [Stuck]>,
 }
 
 /// 1回の見張りで決めたこと。
@@ -254,6 +259,14 @@ pub(crate) struct Plan {
     uncounted: BTreeMap<(ProjectId, StallKind, String), &'static str>,
 }
 
+/// 独立レビューが終わらずに止まっている PR の覚え。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Unread {
+    project: ProjectId,
+    /// 最初に見た時刻。
+    since: Timestamp,
+}
+
 /// 覚えのファイルの中身。サービスの再起動をまたいで「1回まで」を守るため、dot の記憶のフォルダの
 /// `stall_watch.json` に残す（Deck の保存の形は変えない）。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +281,9 @@ struct WatchFile {
     /// CI が通った PR を最初に見た時刻（`owner/repo#番号@head` ごと）。
     #[serde(default)]
     green: BTreeMap<String, Timestamp>,
+    /// 独立レビューが終わらずに止まっている PR（[`review_key`] ごと）。
+    #[serde(default)]
+    unread: BTreeMap<String, Unread>,
     /// 利用者に知らせた止まりの鍵。
     #[serde(default)]
     reported: BTreeSet<String>,
@@ -400,6 +416,7 @@ impl StallWatch {
         let mut plan = Plan::default();
         self.todo_stalls(now, inputs, &mut plan);
         let taken = self.session_stalls(state, now, inputs, &mut plan);
+        self.review_stalls(now, inputs, &mut plan);
         self.pr_stalls(state, now, inputs, &mut plan);
         self.left_stalls(state, now, inputs, &taken, &mut plan);
         self.rounds = self.rounds.saturating_add(1);
@@ -412,7 +429,7 @@ impl StallWatch {
     /// 開いている判断待ちに並べた止まりの鍵が分からなければ（覚えを失ったか、前の版が開いた）、行の文から
     /// 戻す。`lost`（覚えのファイルを失った）なら、知らせた印と時計も戻す。並べた止まりは、開いたときにもう
     /// 利用者に知らせる長さだけ続いていたので、時計もそこから続ける。題などが変わっていて行と合わないものは
-    /// 戻さない（閉じて出し直す）。サブエージェントの分と、「ほか N 件」に入って行のないものは戻せない（利用者が
+    /// 戻さない（閉じて出し直す）。サブエージェントと独立レビューの分と、「ほか N 件」に入って行のないものは戻せない（利用者が
     /// その知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。
     fn recall(&mut self, state: &StoredState, inputs: &Inputs<'_>, lost: bool) {
         let before = |at: Timestamp, secs: i64| {
@@ -683,6 +700,48 @@ impl StallWatch {
         taken
     }
 
+    /// 独立レビューが終わらずに止まっている PR。head が変わっても、解けるまでは同じ止まりとして数える。
+    fn review_stalls(&mut self, now: Timestamp, inputs: &Inputs<'_>, plan: &mut Plan) {
+        let Some(stuck) = inputs.stuck else {
+            // 起動か再開のすぐあとで、まだ見ていない。時計は止めず、解けたことにもしない。
+            let unread = self.file.unread.iter();
+            plan.held.extend(
+                unread.map(|(key, seen)| (seen.project.clone(), StallKind::Review, key.clone())),
+            );
+            return;
+        };
+        let mut before = std::mem::take(&mut self.file.unread);
+        for pr in stuck {
+            let key = review_key(&pr.pr);
+            let since = before.remove(&key).map_or(now, |seen| seen.since);
+            let project = pr.project.clone();
+            self.file
+                .unread
+                .insert(key.clone(), Unread { project, since });
+            if since.secs_until(now) < REVIEW_STALL_SECS {
+                continue;
+            }
+            let (name, minutes) = (pr_name(&pr.pr), since.secs_until(now) / 60);
+            plan.stalls.push(Stall {
+                key,
+                project: pr.project.clone(),
+                kind: StallKind::Review,
+                line: one_line(&format!(
+                    "PR {name}（「{}」）: {minutes}分。{}",
+                    pr.title, pr.why
+                )),
+                work: None,
+                session: None,
+            });
+        }
+    }
+
+    /// 独立レビューの止まりとして知らせる PR か（CI が通った PR の方では数えない）。
+    fn told_unread(&self, item: &GitHubItem, now: Timestamp) -> bool {
+        let seen = self.file.unread.get(&review_key(item));
+        seen.is_some_and(|seen| seen.since.secs_until(now) >= REVIEW_STALL_SECS)
+    }
+
     fn pr_stalls(
         &mut self,
         state: &StoredState,
@@ -734,7 +793,7 @@ impl StallWatch {
                 seen.insert(green_key);
                 // 同じ PR を2つの Track がつないでいても、1回だけ並べる。
                 if first.secs_until(now) < limit
-                    || (inputs.unread)(&item)
+                    || self.told_unread(&item, now)
                     || !listed.insert(item.clone())
                 {
                     continue;
@@ -964,24 +1023,14 @@ fn pr_what(item: &GitHubItem, head: &str, track: &Track) -> String {
     format!("PR {name}（「{}」、head {short}）", track.title)
 }
 
-/// 独立レビューの止まり。head が変わっても、解けるまでは同じ止まりとして数える。
-fn review_stall(stuck: &Stuck, now: Timestamp) -> Stall {
-    let name = pr_name(&stuck.pr);
-    // 判断待ちの文は行で数えるので、1行にする。
-    let line = format!(
-        "PR {name}（「{}」）: {}分。{}",
-        stuck.title,
-        stuck.since.secs_until(now) / 60,
-        stuck.why
-    );
-    Stall {
-        key: format!("review:{name}"),
-        project: stuck.project.clone(),
-        kind: StallKind::Review,
-        line: line.split_whitespace().collect::<Vec<_>>().join(" "),
-        work: None,
-        session: None,
-    }
+/// 判断待ちの文は行で数えるので、1行にする。
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 独立レビューの止まりの鍵。
+fn review_key(item: &GitHubItem) -> String {
+    format!("review:{}", pr_name(item))
 }
 
 /// CI が通った PR の止まりの行に添える、独立レビューの様子（差し戻しか、見送りの理由）。
@@ -993,8 +1042,7 @@ fn review_what(state: &StoredState, item: &GitHubItem, head: &str) -> String {
     match (review.state, review.judgment.as_deref()) {
         (PrReviewState::Declined, _) => format!("（{}）", review.state_label()),
         (PrReviewState::Held, Some(why)) => {
-            let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("（{}：{why}）", review.state_label())
+            format!("（{}：{}）", review.state_label(), one_line(why))
         }
         _ => String::new(),
     }
@@ -1408,7 +1456,7 @@ impl Service {
             .collect();
         let cloud = |id: &TrackId| cloud.contains(id);
         let configured = self.configured_projects();
-        let stuck = self.stuck_reviews(&state, now);
+        let stuck = self.stuck_prs();
         let inputs = Inputs {
             todo: &todo,
             noticed: &noticed,
@@ -1419,15 +1467,13 @@ impl Service {
             moved_at: &moved_at,
             cloud: &cloud,
             configured: configured.as_deref(),
-            unread: &|item| stuck.iter().any(|s| &s.pr == item),
+            stuck: stuck.as_deref(),
         };
         let (mut plan, left) = {
             let mut watch = lock(&self.stall_watch);
             let plan = watch.plan(&state, now, &inputs);
             (plan, watch.left_behind(now))
         };
-        plan.stalls
-            .extend(stuck.iter().map(|s| review_stall(s, now)));
         self.add_subagent_stalls(&state, now, &mut plan);
         // 看板のカードが読む、取り残しの Track の一覧（見張りの覚えを直接読むとロックの順が逆になる）。
         *lock(&self.left_tracks) = left;
@@ -1695,9 +1741,11 @@ impl Service {
             let gone = !list
                 .iter()
                 .any(|s| own(&s.key) && file.reported.contains(&s.key));
-            // 止めた PR は知らせないと気づけないので、並べていない PR が増えたら、残っていても出し直す。
-            let more =
-                *kind == StallKind::Review && list.iter().any(|s| !file.reported.contains(&s.key));
+            // 止めた PR は知らせないと気づけないので、並べていない PR が増えたら、残っていても出し直す。利用の
+            // 上限などで次々に増えるときに鳴り続けないよう、前の知らせから1時間はあける。
+            let more = *kind == StallKind::Review
+                && open.created_at.secs_until(now) >= REVIEW_STALL_SECS
+                && list.iter().any(|s| !file.reported.contains(&s.key));
             if (gone || more) && *kind != StallKind::Subagent {
                 let solved = match gone {
                     true => "並べた止まりが解けた",
@@ -1922,6 +1970,7 @@ mod tests {
         held: bool,
         moved: HashMap<SessionId, Timestamp>,
         cloud: HashSet<TrackId>,
+        stuck: Vec<Stuck>,
     }
 
     impl World {
@@ -1934,6 +1983,7 @@ mod tests {
                 held: false,
                 moved: HashMap::new(),
                 cloud: HashSet::new(),
+                stuck: Vec::new(),
             }
         }
 
@@ -1961,7 +2011,7 @@ mod tests {
                     moved_at: &moved_at,
                     cloud: &cloud,
                     configured: None,
-                    unread: &|_| false,
+                    stuck: Some(&self.stuck),
                 },
             )
         }

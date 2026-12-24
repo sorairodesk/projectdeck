@@ -226,7 +226,7 @@ pub(super) fn not_yet(
 }
 
 /// `pr` の、一番新しいレビューの記録。
-fn latest_review<'a>(
+pub(super) fn latest_review<'a>(
     state: &'a StoredState,
     config: &QueueRepo,
     pr: &QueuePr,
@@ -799,7 +799,7 @@ impl Service {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;
-        self.note_orphans(queue, config, &state, open);
+        self.note_stuck(queue, config, &state, open);
         for pr in open
             .iter()
             .filter(|pr| pr.auto_merge && withheld(queue, &state, config, pr))

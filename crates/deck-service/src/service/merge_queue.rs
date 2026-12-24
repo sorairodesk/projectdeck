@@ -176,8 +176,8 @@ pub struct MergeQueue {
     /// 引き戻したあとキューに戻し、自動マージが有効になるのを待っている PR（リポジトリと番号）の、head と待つ
     /// 覚え（[`withdraw`]）。
     released: Mutex<HashMap<(String, u32), (String, withdraw::Retry)>>,
-    /// 止めているのに、Deck が読まない PR に変わったもの（[`stuck`]）。
-    orphans: Mutex<stuck::Orphans>,
+    /// 独立レビューが終わらずに止まっている PR の一覧（[`stuck`]）。
+    stuck: Mutex<stuck::StuckLists>,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
     test_ideas: Mutex<test_ideas::Pending>,
     /// 2人目のレビュー担当（#685）。なければ1人目だけで読む。
@@ -208,7 +208,7 @@ impl MergeQueue {
             take_offs: Default::default(),
             permit: Default::default(),
             released: Default::default(),
-            orphans: Default::default(),
+            stuck: Default::default(),
             test_ideas: Default::default(),
             second_review: None,
             open_lists: Default::default(),
@@ -614,6 +614,7 @@ impl Service {
         queue: &MergeQueue,
         config: &QueueRepo,
     ) -> Result<(), StoreError> {
+        self.forget_stuck(queue, config);
         let mut open = take_off::OpenList::new(queue, config);
         report(config, self.take_off_only(queue, config, &mut open))?;
         report(config, self.review_only_repo(queue, config, &mut open))

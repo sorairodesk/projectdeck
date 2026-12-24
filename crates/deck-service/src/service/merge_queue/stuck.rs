@@ -1,12 +1,15 @@
-//! 独立レビューを通らないまま Deck が止めている PR のうち、待っていても進まないもの（#901）。
+//! 独立レビューが終わらないために止まっている PR（#901）。
 //!
 //! 今の head がレビューを通るまで merge させない（[`super::withdraw::withheld`]）ので、レビューの方が止まると、
-//! PR は黙って止まる。止まりの見張り（`service/stall_watch.rs`）が、ここの一覧を利用者に知らせる。差し戻しは
-//! 作業セッションに、決まりの見送りはカードに出ているので、ここには入れない。
+//! PR は黙って止まる。定期の処理のたびに、待っていても進まないかもしれない PR をここに書き出す。続いた長さは
+//! 止まりの見張り（`service/stall_watch.rs`）が数え、1時間続いたら利用者に知らせる。
 //!
-//! 1. 読み始めてから [`STUCK_SECS`] 秒たっても結果が出ない head（読めないので読み直している、順番待ち）。
-//! 2. 止めたあとで、Deck が読まない PR に変わったもの（[`super::gate`]。Track を Done にした、しまった、など）。
-//!    読まないので、レビューは進まない。
+//! - 今の head をまだ読み終えていない：順番待ち、読んでいる途中、読めないので読み直している。
+//! - `merge:held` が付いたまま、Deck が読まない PR に変わった（[`super::gate`]。Track を Done にした、など）。
+//! - レビューは通ったのに、キューから外れて `merge:held` だけが残っている。
+//!
+//! 差し戻しは作業セッションに知らせ、決まりの見送りはカードに出ているので、入れない。Draft はまだ merge する
+//! ものではないので、入れない。
 
 use std::collections::HashMap;
 
@@ -14,95 +17,88 @@ use deck_api::PrReviewState;
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
-use super::withdraw::{held, withheld};
+use super::withdraw::{held, latest_review, not_ours};
 use super::*;
 
-/// 知らせるまでの長さ（1時間）。レビューに失敗したら10分おきに読み直すので、5回ほど続けて読めなかったころ。
-pub(crate) const STUCK_SECS: i64 = 60 * 60;
-
-/// 進まない PR の1件。
+/// 進まないかもしれない PR の1件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stuck {
     pub(crate) project: ProjectId,
     pub(crate) pr: GitHubItem,
     pub(crate) title: String,
-    pub(crate) since: Timestamp,
     /// 進まない理由。
     pub(crate) why: String,
 }
 
-/// 読まない PR に変わったのに止めている PR（リポジトリと番号）の覚え。再起動したら数え直す。
-pub(super) type Orphans = HashMap<(String, u32), Stuck>;
+/// リポジトリごとの、最後の定期の処理で見た一覧。起動してからと、停止を解いてから、まだ見ていなければ入れない。
+pub(super) type StuckLists = HashMap<String, Vec<Stuck>>;
+
+/// `pr` が進まない理由。進むか、ほかで知らせていれば `None`。
+fn why(
+    queue: &MergeQueue,
+    state: &StoredState,
+    config: &QueueRepo,
+    pr: &QueuePr,
+) -> Option<String> {
+    if pr.state != PrState::Open || not_ours(state, config, pr) {
+        return None;
+    }
+    if !config.auto_enqueue {
+        return held(pr).then(|| "自動でキューに入れない設定に変わった".into());
+    }
+    if let Err(why) = (queue.pr_gate)(state, &config.repo, pr) {
+        return held(pr).then(|| format!("Deck が読まない PR になった（{why}）"));
+    }
+    let review = latest_review(state, config, pr)
+        .filter(|r| r.head_sha == pr.head_sha && r.state != PrReviewState::Closed);
+    match review.map(|r| (r.state, r.message.as_deref())) {
+        None => Some("レビューの順番を待っている".into()),
+        Some((PrReviewState::Reviewing, message)) => Some(message.unwrap_or("レビュー中").into()),
+        Some((PrReviewState::Enqueued, _)) if held(pr) => {
+            Some("レビューは通ったが、キューから外れて `merge:held` が残っている".into())
+        }
+        Some(_) => None,
+    }
+}
 
 impl Service {
-    /// `open`（この回に読んだ開いている PR）のうち、止めているのに読まない PR を覚え直す。
-    pub(super) fn note_orphans(
+    /// `open`（この回に読んだ開いている PR）から、進まないかもしれない PR を書き出す。
+    pub(super) fn note_stuck(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         state: &StoredState,
         open: &[QueuePr],
     ) {
-        let name = super::conflicts::repo_name(config);
-        let now = self.clock.now();
-        let mut orphans = lock(&queue.orphans);
-        let mut before: Orphans = orphans.extract_if(|(repo, _), _| *repo == name).collect();
-        for pr in open {
-            if !held(pr) || !withheld(queue, state, config, pr) {
-                continue;
-            }
-            let Err(why) = (queue.pr_gate)(state, &config.repo, pr) else {
-                continue;
-            };
-            let id = (name.clone(), pr.number);
-            let since = before.remove(&id).map_or(now, |stuck| stuck.since);
-            let stuck = Stuck {
-                project: config.project.clone(),
-                pr: GitHubItem::new(config.repo.clone(), IssueNumber(pr.number)),
-                title: pr.title.clone(),
-                since,
-                why: format!("Deck が読まない PR になった（{why}）"),
-            };
-            orphans.insert(id, stuck);
-        }
+        let list = open
+            .iter()
+            .filter_map(|pr| {
+                Some(Stuck {
+                    project: config.project.clone(),
+                    pr: GitHubItem::new(config.repo.clone(), IssueNumber(pr.number)),
+                    title: pr.title.clone(),
+                    why: why(queue, state, config, pr)?,
+                })
+            })
+            .collect();
+        lock(&queue.stuck).insert(super::conflicts::repo_name(config), list);
     }
 
-    /// [`STUCK_SECS`] 秒より長く進まない PR。独立レビューを使うリポジトリだけを見る。
-    pub(in crate::service) fn stuck_reviews(
-        &self,
-        state: &StoredState,
-        now: Timestamp,
-    ) -> Vec<Stuck> {
+    /// 停止中と保護中は、レビューを通しても入れない。止まりには数えず、再開したあとに見直す。
+    pub(super) fn forget_stuck(&self, queue: &MergeQueue, config: &QueueRepo) {
+        lock(&queue.stuck).remove(&super::conflicts::repo_name(config));
+    }
+
+    /// 進まないかもしれない PR。独立レビューを使うリポジトリのどれかをまだ見ていなければ `None`。
+    pub(in crate::service) fn stuck_prs(&self) -> Option<Vec<Stuck>> {
         let Some(queue) = self.merge_queue.get() else {
-            return Vec::new();
+            return Some(Vec::new());
         };
-        let mut stuck: Vec<Stuck> = lock(&queue.orphans).values().cloned().collect();
-        stuck.sort_by_key(|s| s.pr.number());
-        let reads = |review: &PrReview| {
-            queue.repos.iter().any(|config| {
-                config.auto_enqueue
-                    && config.agent_review
-                    && config.base == review.base
-                    && same_repo(&config.repo, review.pr.repo())
-            })
-        };
-        for review in super::review::latest_reviews(state.pr_reviews.clone()) {
-            if review.state != PrReviewState::Reviewing
-                || !reads(&review)
-                || stuck.iter().any(|s| s.pr == review.pr)
-            {
-                continue;
-            }
-            let why = review.message.unwrap_or_else(|| "レビュー中".into());
-            stuck.push(Stuck {
-                project: review.project,
-                pr: review.pr,
-                title: review.title,
-                since: review.started_at,
-                why,
-            });
+        let lists = lock(&queue.stuck);
+        let mut all = Vec::new();
+        for config in queue.repos.iter().filter(|config| config.agent_review) {
+            all.extend_from_slice(lists.get(&super::conflicts::repo_name(config))?);
         }
-        stuck.retain(|s| s.since.secs_until(now) >= STUCK_SECS);
-        stuck
+        Some(all)
     }
 }

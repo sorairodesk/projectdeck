@@ -676,71 +676,128 @@ fn letting_a_held_pr_go_keeps_the_refusals() {
     assert!(refused.may_ask(at(wait)));
 }
 
-/// 開いている、独立レビューの止まりの判断待ちの文。
-fn stuck_notices(h: &Harness) -> Vec<String> {
-    h.wait(300);
-    h.service.watch_stalls().unwrap();
+/// 定期の処理と止まりの見張りを、5分おきに `minutes` 分回す。最後に開いている、独立レビューの止まりの判断待ちの文を
+/// 返す。
+fn watch(h: &Harness, minutes: i64) -> Option<String> {
+    for _ in 0..minutes / 5 {
+        // `tick` が30秒進める。
+        h.wait(270);
+        tick_with_workflow(h);
+        h.service.watch_stalls().unwrap();
+    }
     let state = h.service.inner.lock().unwrap().store.state().unwrap();
-    let open = state.open_attention.iter();
-    open.filter(|a| a.id.0.starts_with("stall:review:"))
-        .map(|a| a.ask.clone())
-        .collect()
+    let mut open = state.open_attention.iter();
+    let found = open.find(|a| a.id.0.starts_with("stall:review:"));
+    found.map(|a| a.ask.clone())
 }
 
-/// レビューが読めないままの PR は、黙って止めず、利用者に知らせる。前の知らせが開いたままでも、増えたら出し直す。
+/// レビューが終わらないままの PR は、黙って止めず、1時間で利用者に知らせる。順番待ちのままでも、push があっても
+/// 同じ。
 #[test]
-fn a_pr_whose_review_keeps_failing_is_told_to_the_user() {
-    let h = opened_with_auto_merge(Read::Failed);
-    tick_with_workflow(&h);
-    h.wait(1800);
-    tick_with_workflow(&h);
-    assert!(stuck_notices(&h).is_empty());
-    h.open_pr(2);
-    h.tick();
-    h.wait(1500);
-    h.tick();
-    let told = stuck_notices(&h);
-    assert_eq!(told.len(), 1);
-    assert!(
-        told[0].contains("project-deck#1（") && told[0].contains("時間切れ"),
-        "{told:?}"
-    );
-    assert!(!told[0].contains("project-deck#2（"), "{told:?}");
-    h.wait(1800);
-    h.tick();
-    let told = stuck_notices(&h);
-    assert_eq!(told.len(), 1);
-    for name in ["project-deck#1（", "project-deck#2（"] {
-        assert!(told[0].contains(name), "{told:?}");
+fn a_pr_whose_review_never_ends_is_told_to_the_user() {
+    for (read, why) in [
+        (Read::Failed, "時間切れ"),
+        (Read::NotYet, "順番を待っている"),
+    ] {
+        let h = opened_with_auto_merge(read);
+        assert_eq!(watch(&h, 30), None, "{read:?}");
+        diff(&h, "+another change");
+        h.push(1, "h1b");
+        assert_eq!(watch(&h, 30), None, "{read:?}");
+        let told = watch(&h, 10).unwrap();
+        assert!(
+            told.contains("project-deck#1（") && told.contains(why),
+            "{told}"
+        );
+        // 読めれば入り、知らせも閉じる。
+        let_the_review_pass(&h, read);
+        assert_eq!(watch(&h, 20), None, "{read:?}");
+        assert_eq!(live(&h), (true, true), "{read:?}");
     }
-    // 読めれば入り、知らせも閉じる。
-    h.reviewer.fail(None);
-    h.wait(600);
-    settle(&h);
-    assert_eq!(live(&h), (true, true));
-    assert!(stuck_notices(&h).is_empty());
+}
+
+/// 前の知らせが開いたままでも、並べていない PR が増えたら出し直す。続けて増えても、1時間はあける。
+#[test]
+fn a_new_stuck_pr_is_added_to_the_open_notice() {
+    let h = opened_with_auto_merge(Read::Failed);
+    watch(&h, 30);
+    h.open_pr(2);
+    let told = watch(&h, 40).unwrap();
+    assert!(!told.contains("project-deck#2（"), "{told}");
+    // 2件目の1時間は過ぎたが、前の知らせから1時間たっていない。
+    assert_eq!(watch(&h, 30), Some(told));
+    let told = watch(&h, 40).unwrap();
+    for name in ["project-deck#1（", "project-deck#2（"] {
+        assert!(told.contains(name), "{told}");
+    }
+}
+
+/// 再起動しても、停止して再開しても、続いている止まりを「解けた」にしない。長さも数え直さない。
+#[test]
+fn a_stuck_review_is_still_counted_after_a_restart() {
+    let h = opened_with_auto_merge(Read::Failed);
+    assert_eq!(watch(&h, 50), None);
+    restart(&h);
+    let told = watch(&h, 15);
+    assert!(told.is_some());
+    for paused in [false, true] {
+        if paused {
+            pause(&h);
+            h.tick();
+            resume(&h);
+        } else {
+            restart(&h);
+        }
+        // 定期の処理より先に見張る。
+        h.wait(300);
+        h.service.watch_stalls().unwrap();
+        assert_eq!(watch(&h, 0), told, "paused={paused}");
+        assert_eq!(watch(&h, 10), told, "paused={paused}");
+    }
 }
 
 /// 止めたあとで Deck が読まない PR に変わっても、読んでいない head は入れず、利用者に知らせる。
 #[test]
 fn a_stopped_pr_deck_no_longer_reads_is_told_to_the_user() {
+    for read in [Read::Declined, Read::NotYet] {
+        let h = opened_with_auto_merge(read);
+        tick_with_workflow(&h);
+        h.external.lock().unwrap().insert(1);
+        if read == Read::Declined {
+            set_pr(&h, 1, |pr| pr.auto_merge = true);
+        }
+        assert_eq!(watch(&h, 60), None, "{read:?}");
+        assert_eq!(live(&h), STOPPED, "{read:?}");
+        let told = watch(&h, 10).unwrap();
+        assert!(told.contains("読まない PR"), "{told}");
+        // 利用者がカードから入れれば解ける。
+        h.enqueue(1);
+        assert_eq!(watch(&h, 10), None, "{read:?}");
+        assert!(live(&h).0 && !has(&h, "merge:held"), "{read:?}");
+    }
+}
+
+/// 差し戻し・見送り・Draft と、Deck が止めていない PR は、独立レビューの止まりに入れない。
+#[test]
+fn only_a_pr_that_cannot_move_on_is_told_to_the_user() {
     let h = opened_with_auto_merge(Read::Declined);
-    tick_with_workflow(&h);
-    h.external.lock().unwrap().insert(1);
-    set_pr(&h, 1, |pr| pr.auto_merge = true);
-    tick_with_workflow(&h);
-    assert_eq!(live(&h), STOPPED);
-    assert!(stuck_notices(&h).is_empty());
-    h.wait(3600);
-    tick_with_workflow(&h);
-    let told = stuck_notices(&h);
-    assert_eq!(told.len(), 1);
-    assert!(told[0].contains("読まない PR"), "{told:?}");
-    // 利用者がカードから入れれば解ける。
-    h.enqueue(1);
-    settle(&h);
-    assert!(live(&h).0 && !has(&h, "merge:held"));
-    assert!(stuck_notices(&h).is_empty());
+    h.open_pr(2);
+    h.label(2, &["hold"]);
+    h.open_pr(3);
+    h.external.lock().unwrap().insert(3);
+    assert_eq!(watch(&h, 120), None);
+    // 読めないまま、カードから入れるか Draft に戻す。
+    for draft in [false, true] {
+        let h = opened_with_auto_merge(Read::Failed);
+        watch(&h, 30);
+        match draft {
+            true => set_pr(&h, 1, |pr| pr.state = PrState::Draft),
+            false => {
+                h.enqueue(1);
+            }
+        }
+        assert_eq!(watch(&h, 120), None, "draft={draft}");
+    }
 }
 
 /// Deck が読まない PR でも、待たせているあいだは、衝突が直っただけで自動マージを付け直さない。
