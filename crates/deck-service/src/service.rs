@@ -45,6 +45,7 @@ mod attention_stale;
 mod attention_stats;
 mod attention_timeout;
 mod calibration;
+mod charter;
 pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
