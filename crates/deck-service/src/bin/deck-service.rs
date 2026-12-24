@@ -772,7 +772,7 @@ fn spawn_board_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
 const OVERNIGHT_TICK: Duration = Duration::from_secs(60);
 
 /// おやすみモードの夜が終わったら、朝のまとめを携帯の通知で1通送る。期限の近い判断待ちの知らせ
-/// （#268）、1日の目安に届いた企画の判断待ちの朝のまとめ（#272）、閉じた判断待ちの見た時刻の数え（#237・#254）と、週に1回の費用の見張り（#229 の③）と表示の速さの見張り（#243）、`gh` の名義の関門が止めた記録（#306）も、同じ1分ごとに見る。
+/// （#268）、1日の目安に届いた企画の判断待ちの朝のまとめ（#272）、閉じた判断待ちの見た時刻の数え（#237・#254）と、週に1回の費用の見張り（#229 の③）と表示の速さの見張り（#243）、「使っていいよ」の期限（#865）、`gh` の名義の関門が止めた記録（#306）も、同じ1分ごとに見る。
 fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(OVERNIGHT_TICK);
@@ -782,6 +782,7 @@ fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 service.overnight_tick();
                 service.remind_deadlines();
+                service.go_ahead_tick();
                 service.attention_digest_tick();
                 service.settle_attention_seen();
                 service.cost_watch_tick();

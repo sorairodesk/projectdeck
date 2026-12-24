@@ -917,6 +917,7 @@ impl Service {
             });
         }
         let started = deps.clock.now();
+        let clock = deps.clock.clone();
         let schedules = schedules::Schedules::open(
             data_dir.join(schedules::SCHEDULES_FILE),
             deps.devices.service_host().clone(),
@@ -974,7 +975,7 @@ impl Service {
             transcripts: deps.transcripts,
             clock: deps.clock,
             workspaces: deps.workspaces,
-            devices: deps.devices,
+            devices: deps.devices.timed(clock),
             models: deps.models,
             host_names: deps.host_names,
             api_token: std::sync::OnceLock::new(),

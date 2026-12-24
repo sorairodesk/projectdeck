@@ -142,7 +142,7 @@ final class ScreenLabelsTests: XCTestCase {
 
     func testDeviceCaptionsAndIcons() {
         func device(_ kind: DeviceKind, runs: Bool) -> Device {
-            Device(id: "d", name: "端末", kind: kind, runs_sessions: runs, available: true, changed_at: nil, mounts: [])
+            Device(id: "d", name: "端末", kind: kind, runs_sessions: runs, available: true, changed_at: nil, off_at: nil, mounts: [])
         }
         XCTAssertEqual(
             Presentation.deviceCaption(device(.phone, runs: true)), "使っていいよ：ON の間、bot は承認を待たずに作業を始めます")
