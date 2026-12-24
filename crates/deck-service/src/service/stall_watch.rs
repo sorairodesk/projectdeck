@@ -1562,6 +1562,8 @@ impl Service {
         if !lock(&self.stall_watch).due(now) {
             return Ok(());
         }
+        // 状態より先に読む。あとで読むと、間に始まった作業が、待ちにもなく動いてもいないように見える。
+        let queued = lock(&self.start_queue).tracks();
         let mut state = lock(&self.inner).store.state()?;
         self.show_paused_as_moving(&mut state);
         let todo = self.waiting_todo(&state);
@@ -1612,12 +1614,6 @@ impl Service {
             .map(|t| t.id.clone())
             .collect();
         let cloud = |id: &TrackId| cloud.contains(id);
-        // これも、見張りの覚えを持ったまま取らないように、先に読む。
-        let queued: HashSet<TrackId> = {
-            let queue = lock(&self.start_queue);
-            let ids = state.tracks.iter().map(|t| &t.id);
-            ids.filter(|id| queue.contains(id)).cloned().collect()
-        };
         let queued = |id: &TrackId| queued.contains(id);
         let configured = self.configured_projects();
         let stuck = self.stuck_prs();

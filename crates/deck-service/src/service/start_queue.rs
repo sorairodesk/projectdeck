@@ -23,7 +23,7 @@
 //!   書かないので、このファイルを知らない前の版に戻すと、ふつうの Todo の Track に戻る。dot にまた知らせが
 //!   届くのは、前の知らせから `todo_notice` の間隔（6時間）が過ぎてから。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -219,6 +219,12 @@ impl StartQueue {
 
     pub(super) fn contains(&self, track: &TrackId) -> bool {
         self.get(track).is_some()
+    }
+
+    /// 待っている Track。
+    pub(super) fn tracks(&self) -> HashSet<TrackId> {
+        let tracks = self.file.waiting.iter().map(|w| w.track.clone());
+        tracks.collect()
     }
 
     /// dot ごとの、待っている作業の数。
