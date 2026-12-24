@@ -2611,6 +2611,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
 
     /// 親に決まった環境だけを渡して、試験 `name` を起こし直す（親の環境が子に届くかを見るため）。起こし直した側では
     /// `true`。
+    #[cfg(target_os = "linux")]
     fn in_a_known_environment(name: &str) -> bool {
         const AGAIN: &str = "DECK_TEST_KNOWN_ENV";
         if std::env::var_os(AGAIN).is_some() {
@@ -2638,6 +2639,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
     }
 
     /// 届いた引数・環境・作業フォルダを、自分の置き場所に書く実行役。
+    #[cfg(target_os = "linux")]
     fn recorder(dir: &Path) -> PathBuf {
         let at = dir.display();
         let body = format!(
@@ -2647,6 +2649,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
     }
 
     /// 子が終わるのを待ち、[`recorder`] が書いたものを読む。シェルが足す名前は除く。
+    #[cfg(target_os = "linux")]
     fn received(
         dir: &Path,
         mut child: ProcessCliWriter,

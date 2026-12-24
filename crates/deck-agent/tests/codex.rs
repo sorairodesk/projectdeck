@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use deck_agent::{
     AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswerErrorKind as K,
-    ApprovalAnswerOutcome, ApprovalChoice, ApprovalPolicy, ApprovalRecovery as R, CliRuntime,
-    CodexProfile, Executor, KnownVersion, LaunchKind, LaunchPreparationError as E,
-    LaunchPreparationRequest, ResumeBinding, SandboxMode, StartFrom, StopPort, Supervision,
+    ApprovalAnswerOutcome, ApprovalChoice, ApprovalPolicy, ApprovalRecovery as R, CliLauncher,
+    CliRuntime, CodexProfile, Executor, KnownVersion, LaunchKind, LaunchPreparationError as E,
+    LaunchPreparationRequest, ProcessCliLauncher, ResumeBinding, SandboxMode, StartFrom, StopPort,
+    Supervision,
 };
 use deck_api::{HostId, SessionId, SessionState};
 use serde_json::json;
@@ -35,26 +36,24 @@ fn spawn_err(opts: Opts) -> (String, usize) {
 fn handshake_orders_frames_and_sends_first_prompt_only_after_ready() {
     let h = Harness::new();
     let world = h.world();
-    h.wait_until_frames(&world, 5);
-    assert_eq!(
-        world.methods(),
-        [
-            "initialize",
-            "initialized",
-            "account/read",
-            "thread/start",
-            "turn/start"
-        ]
-    );
+    h.wait_until_frames(&world, 11);
+    // 効いている設定は、thread を始める前と、始めた後の2回読む。
+    let read = ["config/read", "configRequirements/read", "hooks/list"];
+    let mut expected = vec!["initialize", "initialized", "account/read"];
+    expected.extend(read);
+    expected.push("thread/start");
+    expected.extend(read);
+    expected.push("turn/start");
+    assert_eq!(world.methods(), expected);
     let frames = world.sent();
-    let thread = &frames[3]["params"];
+    let thread = &frames[6]["params"];
     // 方針と sandbox は thread 要求で明示する（argv ではない）。
     assert_eq!(thread["approvalPolicy"], "on-request");
     assert_eq!(thread["sandbox"], "read-only");
     // 承認の送り先は人に固定して要求する。
     assert_eq!(thread["approvalsReviewer"], "user");
-    assert_eq!(frames[4]["params"]["input"][0]["text"], "go");
-    assert_eq!(frames[4]["params"]["threadId"], "th1");
+    assert_eq!(frames[10]["params"]["input"][0]["text"], "go");
+    assert_eq!(frames[10]["params"]["threadId"], "th1");
 }
 
 impl Harness {
@@ -373,6 +372,14 @@ fn prepare_failure_never_launches_a_process() {
     let error = runtime.start(spec(None)).unwrap_err();
     assert!(error.to_string().contains("supervision_unavailable"));
     assert_eq!(launcher.launches.load(Ordering::SeqCst), 0);
+
+    // `spec` から引数を組み立てる道でも、`--version` を聞く道でも、実行ファイルは動かない。
+    let executor = deck_agent::CodexAppServerExecutor::new(test_profile());
+    assert_eq!(executor.version_args(), None);
+    let plain = ProcessCliLauncher::with_executor(std::sync::Arc::new(executor));
+    let plain = plain.with_program("/bin/sh");
+    assert!(plain.launch(&spec(None)).is_err());
+    assert!(plain.launch_held(&spec(None)).is_err());
 }
 
 /// 確認なしの許可が入り得るものがあれば、子を起こさずに断る。
@@ -420,6 +427,115 @@ fn a_change_between_the_check_and_the_launch_never_starts_a_child() {
         assert_eq!(result, (reason.into(), 0), "{name}");
         assert_eq!(*seen.lock().unwrap(), 1, "登録のあとに変えた");
         assert!(port.registered().is_empty() && port.unproven().is_empty());
+    }
+}
+
+/// 効いている設定が決めた値と違えば、違うと分かった所で止める：thread を始める前なら `thread/start` を、始めた後でも
+/// 最初の発言を送らず、子を回収する。
+#[test]
+fn settings_that_differ_when_read_back_stop_the_start() {
+    use serde_json::Value;
+    type Case = (&'static str, &'static str, Value);
+    let config = |at, value| ("config/read", at, value);
+    let cases: Vec<Case> = vec![
+        config("/config/approval_policy", json!("never")),
+        config("/config/approval_policy", Value::Null),
+        config("/config/features/hooks", json!(true)),
+        config("/config/features/hooks", json!("false")),
+        // 表にない機能を、組織の設定が有効にした。
+        config("/config/features/new_thing", json!(true)),
+        config("/config/mcp_servers", json!({ "x": { "command": "y" } })),
+        config("/config/notify", json!(["cmd"])),
+        // 表に書いていなくても断る。
+        config("/config/plugins", json!({ "x": {} })),
+        config("/config/projects", json!({})),
+        config("/config", json!({})),
+        (
+            "configRequirements/read",
+            "/requirements",
+            json!({ "hooks": { "x": 1 } }),
+        ),
+        ("configRequirements/read", "/requirements", json!([])),
+        ("configRequirements/read", "", json!({})),
+        ("hooks/list", "/data/0/hooks", json!([{ "command": "x" }])),
+        ("hooks/list", "/data/0/errors", json!(["読めない"])),
+        ("hooks/list", "/data", json!([])),
+        ("hooks/list", "", json!({})),
+    ];
+    let place = Place::new("readback");
+    let trusted = json!({ place.work().to_str().unwrap(): { "trust_level": "trusted" } });
+    let trusted = config("/config/projects", trusted);
+    for (method, at, value) in cases.into_iter().chain([trusted]) {
+        for nth in [0, 1] {
+            let shown = format!("{method} {at} {value} {nth}回目");
+            let mut opts = Opts {
+                profile: place.profile(),
+                ..Opts::default()
+            };
+            let value = value.clone();
+            opts.script.settings = std::sync::Arc::new(move |called, seen, result| {
+                if (called, seen) == (method, nth) {
+                    let (parent, name) = at.rsplit_once('/').unwrap_or(("", ""));
+                    match name {
+                        "" => *result = value.clone(),
+                        _ => match result.pointer_mut(parent).unwrap() {
+                            Value::Array(list) => {
+                                list[name.parse::<usize>().unwrap()] = value.clone()
+                            }
+                            table => table[name] = value.clone(),
+                        },
+                    }
+                }
+            });
+            let launcher = launcher(&opts);
+            let mut runtime = CliRuntime::new(launcher.clone(), HostId("h".into()));
+            let mut spec = place.spec();
+            spec.prompt = Some("go".into());
+            let error = runtime.start(spec).expect_err(&shown);
+            assert!(
+                error.to_string().contains("起動を断った"),
+                "{shown}: {error}"
+            );
+            let world = launcher.worlds.lock().unwrap()[0].clone();
+            assert_eq!(world.count_method("thread/start"), nth, "{shown}");
+            assert_eq!(world.count_method("turn/start"), 0, "{shown}");
+            assert!(world.gone.load(Ordering::SeqCst), "{shown}");
+        }
+    }
+}
+
+/// 起こした後（`initialize` の応答より後）に入力が変わったら、最初の発言を渡さずに回収する。
+#[test]
+fn a_change_after_the_launch_stops_before_the_first_prompt() {
+    for (name, refused) in [
+        ("work/.codex/config.toml", true),
+        ("codex-home/hooks.json", true),
+        ("home/.agents/skills", true),
+        // Codex が動くと増えるもの。
+        ("codex-home/sessions/one.jsonl", false),
+        ("home/.cache/thing", false),
+        ("work/new.rs", false),
+    ] {
+        let place = Place::new("after");
+        let mut opts = Opts {
+            profile: place.profile(),
+            ..Opts::default()
+        };
+        let put = place.clone();
+        opts.script.settings = std::sync::Arc::new(move |_, _, _| put.put(name, ""));
+        let launcher = launcher(&opts);
+        let mut runtime = CliRuntime::new(launcher.clone(), HostId("h".into()));
+        let mut spec = place.spec();
+        spec.prompt = Some("go".into());
+        let started = runtime.start(spec);
+        let world = launcher.worlds.lock().unwrap()[0].clone();
+        if refused {
+            assert_eq!(started, Err(AgentError::Spawn(REFUSED.into())), "{name}");
+            assert_eq!(world.count_method("turn/start"), 0, "{name}");
+            assert!(world.gone.load(Ordering::SeqCst), "{name}");
+        } else {
+            started.unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
     }
 }
 

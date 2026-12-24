@@ -759,7 +759,7 @@ where
         // 別プロセスで `--version` を動かす問い合わせは、OS の監督（停止の登録）の外で実行役の実行ファイルを
         // 動かすことになるので、停止の監督下では行わない。版は CLI の最初の `init` が知らせる。
         let version = if prepared.program.is_some() {
-            prepared.version
+            prepared.version.clone()
         } else if gate.is_some() {
             None
         } else {
@@ -808,8 +808,17 @@ where
             let _ = self.close(&id);
             return Err(error);
         }
-        // 準備ができるまで（Codex：initialize → 認証 → thread）、初回の発言も送らない。
-        if let Err(error) = self.wait_ready(&id, started_at) {
+        // 準備ができるまで（Codex：initialize → 認証 → 設定の読み返し → thread → もう一度読み返し）、初回の発言も
+        // 送らない。起こした後に入力が変わっていないかも、その前に見る。
+        let ready = self.wait_ready(&id, started_at);
+        let ready = ready.and_then(|()| match prepared.program {
+            None => Ok(()),
+            Some(_) => {
+                let executor = self.launcher.executor();
+                executor.recheck_launch(&spec, &prepared).map_err(refused)
+            }
+        });
+        if let Err(error) = ready {
             let _ = self.close(&id);
             return Err(error);
         }

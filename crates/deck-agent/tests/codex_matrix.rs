@@ -711,14 +711,7 @@ fn direct_session(faults: CodexFaults) -> (Box<dyn ExecutorSession>, String, Str
     );
     session.set_generation(LaunchGeneration(1));
     let now = ts(T0);
-    session.started(now);
-    session.line(r#"{"id":1,"result":{"userAgent":"codex/0.177.4"}}"#, now);
-    session.line(r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#, now);
-    session.line(
-        r#"{"id":3,"result":{"thread":{"id":"th1"},"cwd":"/work","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"approvalsReviewer":"user"}}"#,
-        now,
-    );
-    assert_eq!(session.readiness(), deck_agent::Readiness::Ready);
+    make_ready(session.as_mut(), "/work");
     let out = session.line(
         &json!({"id": 5, "method": "item/commandExecution/requestApproval",
             "params": {"threadId":"th1","turnId":"tu1","itemId":"i","command":"ls","cwd":"/work"}})

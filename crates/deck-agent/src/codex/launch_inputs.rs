@@ -68,7 +68,7 @@ pub struct InputDirs {
     pub codex_home: PathBuf,
     pub home: PathBuf,
     pub etc_codex: PathBuf,
-    /// `/etc/codex` に期待する中身のハッシュ（[`digest`] で、この層だけを数えたもの）。
+    /// `/etc/codex` に期待する中身のハッシュ（`digest` で、この層だけを数えたもの）。
     pub etc_codex_sha256: Option<String>,
 }
 

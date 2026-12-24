@@ -35,6 +35,9 @@ use crate::{
 
 mod binary;
 mod launch_inputs;
+mod readback;
+
+use readback::SettingsRead;
 
 pub use binary::{BinaryIdentity, BinaryRefusal, VerifiedBinary, inspect_binary};
 pub use launch_inputs::{
@@ -435,6 +438,8 @@ impl Executor for CodexAppServerExecutor {
 enum Stage {
     AwaitInitialize,
     AwaitAuth,
+    /// 効いている設定の読み返し。`thread/start` の前と、その応答の後の2回。
+    AwaitSettings,
     AwaitThread,
     Ready,
     Rejected,
@@ -445,6 +450,7 @@ enum Stage {
 enum Call {
     Initialize,
     Auth,
+    Settings(SettingsRead),
     Thread,
     TurnStart,
     Interrupt,
@@ -468,10 +474,14 @@ struct PendingCard {
 struct CodexSession {
     session: AgentSession,
     cwd: PathBuf,
+    /// 動かしている版の行。読み返した設定を比べるのに使う。
+    known: Option<&'static KnownVersion>,
     policy: ApprovalPolicy,
     sandbox: SandboxMode,
     resume_thread: Option<String>,
     stage: Stage,
+    /// 読み返しで、まだ応答の来ていない数。
+    unread: usize,
     next_call: i64,
     calls: HashMap<i64, Call>,
     thread_id: Option<String>,
@@ -561,10 +571,12 @@ impl CodexSession {
                 paused_for_update: None,
             },
             cwd: spec.cwd.clone(),
+            known: profile.known(),
             policy: profile.approval_policy,
             sandbox: profile.sandbox,
             resume_thread,
             stage: Stage::AwaitInitialize,
+            unread: 0,
             next_call: 0,
             calls: HashMap::new(),
             thread_id: None,
@@ -675,6 +687,36 @@ impl CodexSession {
         self.current_turn.is_some() || self.deck_turn.is_some() || self.starting.is_some()
     }
 
+    fn read_settings(&mut self, out: &mut SessionOutput) {
+        self.stage = Stage::AwaitSettings;
+        self.unread = SettingsRead::ALL.len();
+        let cwd = self.cwd.display().to_string();
+        for read in SettingsRead::ALL {
+            let (method, params) = read.request(&cwd);
+            let frame = self.call(Call::Settings(read), method, params);
+            out.replies.push(frame);
+        }
+    }
+
+    fn start_thread(&mut self, out: &mut SessionOutput) {
+        self.stage = Stage::AwaitThread;
+        let mut params = json!({
+            "cwd": self.cwd.display().to_string(),
+            "approvalPolicy": policy_str(self.policy),
+            "sandbox": sandbox_str(self.sandbox),
+            "approvalsReviewer": APPROVALS_REVIEWER,
+        });
+        let method = match &self.resume_thread {
+            Some(thread) => {
+                params["threadId"] = json!(thread);
+                "thread/resume"
+            }
+            None => "thread/start",
+        };
+        let frame = self.call(Call::Thread, method, params);
+        out.replies.push(frame);
+    }
+
     /// 発言 `turn` でターンを始める。
     fn start_turn(&mut self, turn: TurnId, text: &str, out: &mut SessionOutput) {
         let Some(thread) = self.thread_id.clone() else {
@@ -723,22 +765,29 @@ impl CodexSession {
                 if failed || !account.is_some_and(Value::is_object) {
                     return self.reject(now, out); // 認証を確認できなければ、初回発話を送らない。
                 }
-                self.stage = Stage::AwaitThread;
-                let mut params = json!({
-                    "cwd": self.cwd.display().to_string(),
-                    "approvalPolicy": policy_str(self.policy),
-                    "sandbox": sandbox_str(self.sandbox),
-                    "approvalsReviewer": APPROVALS_REVIEWER,
-                });
-                let method = match &self.resume_thread {
-                    Some(thread) => {
-                        params["threadId"] = json!(thread);
-                        "thread/resume"
-                    }
-                    None => "thread/start",
+                // MCP のサーバーは thread の開始で起こされるので、その前に読む。
+                self.read_settings(out);
+            }
+            Call::Settings(read) => {
+                let cwd = self.cwd.display().to_string();
+                let refusal = match (self.known, result.filter(|_| !failed)) {
+                    (Some(known), Some(result)) => read.refusal(known, &cwd, result),
+                    _ => Some("読み返せない".into()),
                 };
-                let frame = self.call(Call::Thread, method, params);
-                out.replies.push(frame);
+                if let Some(key) = refusal {
+                    eprintln!("deck-agent: Codex で効いている設定を断った: {read:?} {key}");
+                    return self.reject(now, out);
+                }
+                self.unread = self.unread.saturating_sub(1);
+                if self.unread > 0 {
+                    return;
+                }
+                if self.thread_id.is_none() {
+                    return self.start_thread(out);
+                }
+                self.stage = Stage::Ready;
+                self.session.state = SessionState::Idle;
+                self.refresh(now, out);
             }
             Call::Thread => {
                 let result = result.filter(|_| !failed);
@@ -774,9 +823,8 @@ impl CodexSession {
                             && resumed_ok =>
                     {
                         self.thread_id = Some(thread.to_string());
-                        self.stage = Stage::Ready;
-                        self.session.state = SessionState::Idle;
-                        self.refresh(now, out);
+                        // thread の開始で、企画が信頼済みに書き換えられていないかも見る。
+                        self.read_settings(out);
                     }
                     _ => self.reject(now, out),
                 }
@@ -1738,6 +1786,7 @@ impl ExecutorSession for CodexSession {
         match self.stage {
             Stage::AwaitInitialize => Readiness::Initializing(ReadinessStage::Initialize),
             Stage::AwaitAuth => Readiness::Initializing(ReadinessStage::Auth),
+            Stage::AwaitSettings => Readiness::Initializing(ReadinessStage::Settings),
             Stage::AwaitThread => Readiness::Initializing(ReadinessStage::Thread),
             Stage::Ready => Readiness::Ready,
             Stage::Rejected => Readiness::Rejected,

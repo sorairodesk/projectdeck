@@ -70,7 +70,7 @@ pub trait Executor: Send + Sync + fmt::Debug {
         None
     }
     /// もう一度読み、[`Self::prepare_launch`] が見たときから変わっていないかを確かめる。検査を通った内容から起こす
-    /// 実行役（[`PreparedLaunch::program`] を決めるもの）だけに、起こす直前に聞く。
+    /// 実行役（[`PreparedLaunch::program`] を決めるもの）だけに、起こす直前と、準備ができた後に聞く。
     fn recheck_launch(
         &self,
         _spec: &LaunchSpec,
@@ -221,6 +221,8 @@ pub enum ReadinessStage {
     Initialize,
     /// 認証の確認待ち（30秒）。
     Auth,
+    /// 効いている設定の読み返しの応答待ち（30秒。thread の開始の前と後の2回）。
+    Settings,
     /// `thread/start`・`thread/resume` の応答待ち（30秒）。
     Thread,
 }

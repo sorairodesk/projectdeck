@@ -39,6 +39,26 @@ pub struct Script {
     pub cwd: Option<Value>,
     /// `turn/interrupt` を受けたら `turn/completed (interrupted)` を返す。
     pub ack_interrupt: bool,
+    /// 設定の読み返しの応答を書き換える（呼び方、何回目か（0から）、応答）。
+    pub settings: SettingsHook,
+}
+
+pub type SettingsHook = Arc<dyn Fn(&str, usize, &mut Value) + Send + Sync>;
+
+/// 決めた値のとおりの、設定の読み返しの応答。読み返しでない呼び方なら `None`。
+pub fn settings_result(method: &str, cwd: &str) -> Option<Value> {
+    Some(match method {
+        "config/read" => json!({ "config": {
+            "approval_policy": "on-request",
+            "features": { "hooks": false, "unified_exec": true },
+            "mcp_servers": {},
+            "notify": [],
+            "projects": { cwd: { "trust_level": "untrusted" } },
+        } }),
+        "configRequirements/read" => json!({ "requirements": null }),
+        "hooks/list" => json!({ "data": [{ "cwd": cwd, "hooks": [], "errors": [] }] }),
+        _ => return None,
+    })
 }
 
 impl Default for Script {
@@ -54,6 +74,7 @@ impl Default for Script {
             reviewer: Some("user".into()),
             cwd: None,
             ack_interrupt: false,
+            settings: Arc::new(|_, _, _| {}),
         }
     }
 }
@@ -83,6 +104,8 @@ pub enum Hook {
 /// 偽の子プロセスを外から操作する口。
 #[derive(Clone)]
 pub struct World {
+    /// 起こした作業フォルダ。
+    pub cwd: String,
     pub script: Arc<Mutex<Script>>,
     stdout: Arc<Mutex<Option<Sender<String>>>>,
     pub frames: Arc<Mutex<Vec<Value>>>,
@@ -155,6 +178,11 @@ impl World {
             Some("turn/start") => {
                 self.push_json(json!({ "id": id, "result": { "turn": { "id": "tu1" } } }));
                 self.push_json(json!({ "method": "turn/started", "params": { "threadId": "th1", "turn": { "id": "tu1" } } }));
+            }
+            Some(method) if settings_result(method, "").is_some() => {
+                let mut result = settings_result(method, &self.cwd).unwrap();
+                (script.settings)(method, self.count_method(method) - 1, &mut result);
+                self.push_json(json!({ "id": id, "result": result }));
             }
             Some("turn/interrupt") if script.ack_interrupt => {
                 self.push_json(json!({ "method": "turn/completed", "params": { "threadId": "th1", "turn": { "id": "tu1", "status": "interrupted" } } }));
@@ -312,11 +340,12 @@ impl CliLauncher for Launcher {
     fn launch_prepared(
         &self,
         _spec: &LaunchSpec,
-        _prepared: &PreparedLaunch,
+        prepared: &PreparedLaunch,
     ) -> HeldChild<Writer, Reader> {
         self.launches.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         let world = World {
+            cwd: prepared.cwd.to_str().unwrap().to_string(),
             script: Arc::clone(&self.script),
             stdout: Arc::new(Mutex::new(Some(tx))),
             frames: Arc::default(),
@@ -670,6 +699,28 @@ impl Harness {
             "id": rpc, "method": "item/commandExecution/requestApproval", "params": params,
         }));
     }
+}
+
+/// セッションを直接動かして、準備ができた所まで進める。
+pub fn make_ready(session: &mut dyn ExecutorSession, cwd: &str) {
+    let mut frames = session.started(ts(T0)).replies;
+    while let Some(frame) = frames.pop() {
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        let result = match frame["method"].as_str().unwrap() {
+            "initialized" => continue,
+            "initialize" => json!({ "userAgent": "codex/0.177.4" }),
+            "account/read" => json!({ "account": { "type": "chatgpt" } }),
+            "thread/start" => json!({
+                "thread": { "id": "th1" }, "cwd": cwd, "approvalPolicy": "on-request",
+                "sandbox": { "type": "readOnly", "networkAccess": false },
+                "approvalsReviewer": "user",
+            }),
+            method => settings_result(method, cwd).unwrap(),
+        };
+        let line = json!({ "id": frame["id"], "result": result }).to_string();
+        frames.extend(session.line(&line, ts(T0)).replies);
+    }
+    assert_eq!(session.readiness(), deck_agent::Readiness::Ready);
 }
 
 /// 起動して、1件の command 承認が開くところまで進める。

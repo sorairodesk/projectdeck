@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codex_support::{DEADLINE, Place, T0, ts, verified};
+use codex_support::{DEADLINE, Place, T0, settings_result, ts, verified};
 use deck_agent::{
     AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswer,
     ApprovalChoice, ApprovalRecovery as R, CliChild, CliLauncher, CliRuntime,
@@ -61,6 +61,15 @@ fn runtime(clock: i64, place: &Place, env: Vec<(String, String)>) -> CliRuntime<
     let mut profile = place.profile();
     profile.binary = Some(verified(&fake_server()));
     profile.env = env;
+    let cwd = place.work().to_str().unwrap().to_string();
+    let replies: serde_json::Map<_, _> = ["config/read", "configRequirements/read", "hooks/list"]
+        .into_iter()
+        .map(|method| (method.to_string(), settings_result(method, &cwd).unwrap()))
+        .collect();
+    let replies = Value::from(replies).to_string();
+    profile
+        .env
+        .push(("FAKE_APP_SERVER_REPLIES".into(), replies));
     let launcher =
         ProcessCliLauncher::with_executor(Arc::new(CodexAppServerExecutor::new(profile)));
     CliRuntime::new(InUnit(launcher), HostId("host".into()))
@@ -155,6 +164,7 @@ fn real_child_process_round_trip_answers_the_original_request_id_once() {
         frames
             .iter()
             .filter_map(|f| f["method"].as_str())
+            .filter(|method| settings_result(method, "").is_none())
             .collect::<Vec<_>>(),
         [
             "initialize",
