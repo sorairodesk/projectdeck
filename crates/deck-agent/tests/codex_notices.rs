@@ -150,6 +150,13 @@ fn finished(out: &SessionOutput) -> Vec<&TurnFinished> {
         .collect()
 }
 
+fn turns(out: &SessionOutput) -> Vec<String> {
+    finished(out)
+        .iter()
+        .map(|done| done.turn_id.clone().unwrap().0)
+        .collect()
+}
+
 fn messages(out: &SessionOutput) -> usize {
     out.events
         .iter()
@@ -184,6 +191,23 @@ fn notices_of_another_thread_change_nothing() {
     assert_eq!(messages(&s.message(Some("child"), "m9")), 0);
     let out = s.completed("child", "tu1");
     assert!(finished(&out).is_empty());
+    for turn in [
+        json!({ "id": "tu1", "status": "cancelled" }),
+        json!({ "id": "tu1", "status": "inProgress" }),
+        json!({ "id": "tu1" }),
+        json!(null),
+    ] {
+        s.note(
+            "turn/completed",
+            json!({ "threadId": "child", "turn": turn }),
+        );
+        assert!(!s.0.fatal(), "形を知らなくても、今の会話は止めない");
+    }
+    s.note(
+        "item/started",
+        json!({ "threadId": "child", "item": { "type": "agentMessage", "id": "m8" } }),
+    );
+    assert_eq!(messages(&s.message(None, "m8")), 0, "別の thread の item");
     assert_eq!(s.state(), SessionState::Working);
     assert_eq!(
         s.interrupts().as_deref(),
@@ -238,6 +262,57 @@ fn a_late_response_does_not_revive_a_finished_turn() {
     assert!(s.say("b").is_some(), "次の発言がすぐ渡る");
 }
 
+/// 開始と終わりが応答より先に届いても、応答が来るまで次の発言を始めない。遅れた応答が、次の発言に当たらない。
+#[test]
+fn the_next_message_waits_for_the_response_of_the_one_before() {
+    let ended_early = || {
+        let mut s = S::new();
+        let call = s.say("a").unwrap();
+        assert_eq!(s.say("b"), None);
+        s.started(Some("th1"), "tu1");
+        let out = s.completed("th1", "tu1");
+        assert_eq!(turns(&out), ["a"]);
+        assert!(start_of(&out).is_none(), "応答待ちは1つまで");
+        assert_eq!(s.state(), SessionState::Working);
+        (s, call)
+    };
+    let (mut s, call) = ended_early();
+    let out = s.accept(call, "tu1");
+    assert!(finished(&out).is_empty());
+    let (next, text) = start_of(&out).unwrap();
+    assert_eq!(text, "b");
+    s.accept(next, "tu2");
+    assert_eq!(turns(&s.completed("th1", "tu2")), ["b"]);
+    assert_eq!(s.state(), SessionState::Idle);
+
+    // 応答がエラーでも、もう閉じた発言は閉じ直さず、次の発言にも当てない。
+    let (mut s, call) = ended_early();
+    let out = s.feed(json!({ "id": call, "error": { "code": -1, "message": "no" } }));
+    assert!(finished(&out).is_empty());
+    assert_eq!(start_of(&out).unwrap().1, "b");
+
+    // 応答の ID が、先に終わったターンと違う。
+    let (mut s, call) = ended_early();
+    assert!(start_of(&s.accept(call, "tu3")).is_none());
+    assert!(s.0.fatal());
+}
+
+/// 終わりを確かめられない応答では、待ち続けない。
+#[test]
+fn a_response_that_names_no_new_turn_is_a_violation() {
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    s.feed(json!({ "id": call, "result": { "turn": {} } }));
+    assert!(s.0.fatal(), "ターンの ID がない");
+
+    let mut s = working();
+    s.completed("th1", "tu1");
+    let call = s.say("b").unwrap();
+    s.completed("th1", "tu1");
+    s.accept(call, "tu1");
+    assert!(s.0.fatal(), "前の発言で終わったターン");
+}
+
 /// 開始を読めなかった（`threadId` がない）ターンの終わりが、応答より先に届いた。応答で、その発言のターンだけを閉じる。
 #[test]
 fn an_end_before_the_response_closes_the_turn_when_the_response_names_it() {
@@ -258,6 +333,20 @@ fn an_end_before_the_response_closes_the_turn_when_the_response_names_it() {
         (Some(TurnId("a".into())), false)
     );
     assert_eq!(start_of(&out).unwrap().1, "b");
+}
+
+/// 開始を読めなくても、応答より先に始まった item は、このターンのもの。
+#[test]
+fn an_item_started_before_the_response_belongs_to_the_turn() {
+    let mut s = S::new();
+    let call = s.say("a").unwrap();
+    s.started(None, "tu1");
+    s.note(
+        "item/started",
+        json!({ "threadId": "th1", "item": { "type": "agentMessage", "id": "m1" } }),
+    );
+    s.accept(call, "tu1");
+    assert_eq!(messages(&s.message(None, "m1")), 1);
 }
 
 /// 応答を待つ間に、前のターンの終わりがもう一度届いても、今の発言のターンは閉じない。
