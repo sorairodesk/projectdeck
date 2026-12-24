@@ -162,6 +162,10 @@ mod start_queue;
 mod state;
 mod steps;
 mod subagent_watch;
+mod terminals;
+pub(crate) use terminals::{
+    Caller, Connection as TerminalConnection, Open as OpenTerminal, no_terminals,
+};
 mod thread_chat;
 mod threads;
 mod time_use;
@@ -481,6 +485,8 @@ pub struct Service {
     pub(crate) bot: bot_control::BotRuntime,
     /// このサービスが始めたプレビュー（`preview.rs`、#102）。
     previews: preview::Previews,
+    /// 作業場所で開くターミナル（`terminals.rs`、#170）。設定しなければ使えない。
+    terminals: std::sync::OnceLock<Arc<terminals::Terminals>>,
     /// 作っているアプリの画面を開く道具（`screen.rs`、#1225）。
     screens: screen::Screens,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
@@ -1053,6 +1059,7 @@ impl Service {
             ),
             schedules,
             previews: Default::default(),
+            terminals: Default::default(),
             screens: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             bot: Default::default(),
@@ -1775,6 +1782,7 @@ impl Service {
         // 渡す。
         self.keep_dot_results();
         self.stop_previews();
+        self.stop_terminals();
     }
 
     // ---- 書き込み ----
