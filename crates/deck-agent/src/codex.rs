@@ -465,8 +465,8 @@ struct Attempt {
     started: Option<String>,
     /// 応答を待つ間に終わったターンと、その status。
     ended: Vec<(String, String)>,
-    /// 応答より先に来た、`threadId` のない開始。どのターンかは、応答の ID で分かる。
-    unnamed: Vec<String>,
+    /// 応答を待つ間に開始を見たターン（`threadId` のない通知も含む）。どれがこの発言のものかは、応答の ID で分かる。
+    seen: Vec<String>,
     /// 応答を待つ間に届いた、承認の要求のターン。
     asked: Vec<String>,
 }
@@ -474,9 +474,8 @@ struct Attempt {
 impl Attempt {
     /// この発言のターンは、もう終わっている（応答だけが残っている）。
     fn over(&self) -> bool {
-        self.ended.iter().any(|(turn, _)| {
-            self.started.as_ref() == Some(turn) || self.unnamed.iter().any(|seen| seen == turn)
-        })
+        let ended = |started| self.ended.iter().any(|(turn, _)| turn == started);
+        self.started.as_ref().is_some_and(ended)
     }
 }
 
@@ -915,7 +914,7 @@ impl CodexSession {
                 // `turn/start` の応答で分かるのを待つ。
                 if let (Origin::Unnamed, Some(turn)) = (origin, turn) {
                     if let Some(attempt) = &mut self.starting {
-                        attempt.unnamed.push(turn.to_string());
+                        attempt.seen.push(turn.to_string());
                     } else if self.current_turn.as_ref().is_some_and(|now| now.0 == turn) {
                         self.turn_started = true;
                         self.send_stops(out);
@@ -934,8 +933,14 @@ impl CodexSession {
                     return;
                 }
                 let first = self.starting.as_mut().is_some_and(|attempt| {
-                    let first = attempt.started.is_none() && !attempt.over();
-                    attempt.started.get_or_insert_with(|| turn.to_string());
+                    // ほかのターンも見ていれば、どちらがこの発言のものかは、応答まで決めない。
+                    let first = attempt.started.is_none()
+                        && attempt.ended.is_empty()
+                        && attempt.seen.iter().all(|seen| seen == turn);
+                    if first {
+                        attempt.started = Some(turn.to_string());
+                    }
+                    attempt.seen.push(turn.to_string());
                     first
                 });
                 self.begin_turn(turn);
@@ -976,9 +981,6 @@ impl CodexSession {
                         attempt
                             .ended
                             .push((completed.to_string(), status.to_string()));
-                        if attempt.over() {
-                            self.stops.retain(|stop| stop.what != StopOf::Attempt);
-                        }
                     }
                 }
                 // 今のターン以外（古い・別のターン）の完了では、今のターンの状態を動かさない。
@@ -1091,24 +1093,24 @@ impl CodexSession {
         now: Timestamp,
         out: &mut SessionOutput,
     ) {
-        let first = attempt.started.as_deref();
+        if attempt.started.as_ref().is_some_and(|first| first != turn) {
+            return self.reject(now, out);
+        }
         if let Some((_, status)) = attempt.ended.iter().find(|(id, _)| id == turn) {
             // 応答より先に終わった。受け付けられたことだけが分かる。
             self.stops.retain(|stop| stop.what != StopOf::Attempt);
-            if first.is_none() && self.current_turn.is_none() {
+            if self.deck_turn.is_some() && self.current_turn.is_none() {
                 return self.end_turn(status, now, out);
             }
             // 終わりを見た時に、もう閉じている。待たせていた次の発言を始める。
             self.start_next_queued(out);
-        } else if first.is_some_and(|first| first != turn)
-            || self.completed_turns.iter().any(|done| done == turn)
+        } else if self.completed_turns.iter().any(|done| done == turn)
             || self.current_turn.as_ref().is_some_and(|now| now.0 != turn)
         {
             return self.reject(now, out);
         } else {
             self.begin_turn(turn);
-            self.turn_started |=
-                first == Some(turn) || attempt.unnamed.iter().any(|seen| seen == turn);
+            self.turn_started |= attempt.seen.iter().any(|seen| seen == turn);
             self.name_stop(turn);
             self.send_stops(out);
         }
@@ -1558,26 +1560,40 @@ impl CodexSession {
             None if self.starting.as_ref().is_some_and(|start| !start.over()) => StopOf::Attempt,
             None => return,
         };
+        self.mark_stop(what, out);
+        self.send_stops(out);
+    }
+
+    /// 印を付ける。1回の操作で付ける印は、同じ番号にする（見張りは1つ）。
+    fn mark_stop(&mut self, what: StopOf, out: &mut SessionOutput) {
         if self.stops.iter().any(|stop| stop.what == what) {
             return;
         }
-        self.next_stop += 1;
+        let serial = *out.stop_started.get_or_insert_with(|| {
+            self.next_stop += 1;
+            self.next_stop
+        });
         self.stops.push(Stop {
-            serial: self.next_stop,
+            serial,
             what,
             sent: false,
         });
-        out.stop_started = Some(self.next_stop);
         self.revoke_stopped();
-        self.send_stops(out);
     }
 
     /// 応答を待っていた `turn/start` の印を、そのターンの印にする。
     fn name_stop(&mut self, turn: &str) {
-        for stop in &mut self.stops {
-            if stop.what == StopOf::Attempt {
-                stop.what = StopOf::Turn(ProviderTurnId(turn.to_string()));
-            }
+        let waiting = |stop: &Stop| stop.what == StopOf::Attempt;
+        let Some(at) = self.stops.iter().position(waiting) else {
+            return;
+        };
+        let mut stop = self.stops.remove(at);
+        stop.what = StopOf::Turn(ProviderTurnId(turn.to_string()));
+        // そのターンをもう止めていれば、1つにまとめる。期限は、先に頼んだほうのまま。
+        if let Some(same) = self.stops.iter_mut().find(|same| same.what == stop.what) {
+            same.serial = same.serial.min(stop.serial);
+        } else {
+            self.stops.push(stop);
         }
         self.revoke_stopped();
     }
@@ -1947,6 +1963,12 @@ impl ExecutorSession for CodexSession {
         }
         let mut out = SessionOutput::default();
         self.request_interrupt(&mut out);
+        // 今のターンが、応答待ちの発言のものとは限らない間は、その発言も止める。
+        let now_running = self.current_turn.as_ref().map(|turn| &turn.0);
+        let apart = |start: &Attempt| !start.over() && start.started.as_ref() != now_running;
+        if self.starting.as_ref().is_some_and(apart) {
+            self.mark_stop(StopOf::Attempt, &mut out);
+        }
         self.refresh(now, &mut out);
         Ok(out)
     }

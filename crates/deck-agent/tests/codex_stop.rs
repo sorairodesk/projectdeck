@@ -139,9 +139,9 @@ fn the_first_of_two_stops_keeps_its_own_limit() {
     assert_eq!(world.count_method("turn/interrupt"), 2);
 }
 
-/// 前の発言のカードに答えても、後から始まった別の発言は止めない。止めたことを確かめられないので、回収する。
+/// 前の発言のカードに答えても、後から始まった別の発言に中断を向けない。止めたことを確かめられないので、世代を回収する。
 #[test]
-fn a_leftover_card_does_not_stop_the_next_message() {
+fn a_leftover_card_never_interrupts_the_next_message() {
     let mut opts = Opts {
         prompt: None,
         ..Opts::default()
@@ -194,11 +194,13 @@ fn a_stop_port_interrupt_has_the_same_limit() {
             op: StopOp::Interrupt,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
+        world
+            .descendants_alive
+            .store(prompt.is_some(), Ordering::SeqCst);
         let done = port.request(request("1"), deadline).unwrap();
         assert_eq!(done.result, StopResult::InterruptAcknowledged);
         if prompt.is_some() {
             // 回収を始めたあとは、届かないので、成功とは答えない。
-            world.descendants_alive.store(true, Ordering::SeqCst);
             wait("回収の始まり", || {
                 world.kills.load(Ordering::SeqCst) > 0
             });
