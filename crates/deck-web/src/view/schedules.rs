@@ -20,11 +20,14 @@ use crate::schedules::{self as rules, DAYS, Every, ScheduleForm};
 use crate::sync::Shared;
 use crate::view::parts::{Chip, Notice, NoticeKind};
 use crate::view::poll::{Polled, poll};
-use crate::view::small::{For, change_fn, click_fn, memo, spawn_local};
+use crate::view::small::{For, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 次の回や結果を取り直す間隔。
 const EVERY_SECS: u32 = 30;
+
+/// 試した結果か、試せなかったわけ。動いている間は `None`。
+type Tested = Option<Result<ScheduleTest, String>>;
 
 /// 欄の全体の状態。どの部品も同じものを持つ。
 #[derive(Clone, Copy)]
@@ -37,8 +40,8 @@ struct Panel {
     done: RwSignal<Option<&'static str>>,
     /// もう一度押すのを待っているもの（消す予定の ID か [`ACCEPT`]）。
     confirm: RwSignal<Option<String>>,
-    /// 最後に試した予定の ID と、その結果。動いている間は `None`。
-    test: RwSignal<Option<(String, Option<ScheduleTest>)>>,
+    /// 最後に試した予定の ID と、その結果。
+    test: RwSignal<Option<(String, Tested)>>,
 }
 
 impl Panel {
@@ -75,19 +78,18 @@ impl Panel {
             };
             match written {
                 Ok(list) => {
+                    self.forget_test(&list);
                     self.polled.loaded.data.try_set(Some(list));
                     if saved {
-                        // 前のコマンドの結果を、直したコマンドのものに見せない。
-                        self.test.try_set(None);
                         self.close();
                     }
                     self.done.try_set(Some("保存しました"));
                 }
                 Err(failure) => {
                     self.fail("保存できませんでした", &failure);
-                    // 押せなくしていた間に外れた焦点を、書きかけの欄に戻す。
+                    // 押せなくしていた間に外れた焦点を戻す。わけは「保存」のすぐ上に出る。
                     if saved && self.editing() {
-                        focus(".schedule-form");
+                        focus(".schedule-form .primary");
                     }
                 }
             }
@@ -96,6 +98,23 @@ impl Panel {
             self.polled.again.try_update(|n| *n += 1);
             self.busy.try_set(false);
         });
+    }
+
+    /// 試したコマンドが `fresh` で変わったか消えていれば、前のコマンドの結果を、直したものの結果に見せない。
+    fn forget_test(self, fresh: &ScheduleList) {
+        let changed = |list: &ScheduleList, id: &str| {
+            (list.schedules.iter().find(|s| s.id == id)).map(|s| s.check_changed_at)
+        };
+        let stale = self.test.try_with_untracked(|test| {
+            test.as_ref().is_some_and(|(id, _)| {
+                let shown = self.polled.loaded.data;
+                shown.with_untracked(|list| list.as_ref().and_then(|list| changed(list, id)))
+                    != changed(fresh, id)
+            })
+        });
+        if stale == Some(true) {
+            self.test.try_set(None);
+        }
     }
 
     /// 欄を開いているか。書きかけを失わないように、その間は、欄の外で直す・消す・移ることをさせない。
@@ -161,25 +180,17 @@ impl Panel {
         {
             return;
         }
-        self.error.set(None);
-        self.done.set(None);
         self.test.set(Some((id.clone(), None)));
         spawn_local(async move {
             let result = client::check_schedule(&self.target(&id)).await;
             // 待っている間に予定を直していたら、前のコマンドの結果なので出さない。
-            let waiting = |test: &Option<(String, Option<ScheduleTest>)>| matches!(test, Some((of, None)) if *of == id);
+            let waiting =
+                |test: &Option<(String, Tested)>| matches!(test, Some((of, None)) if *of == id);
             if self.test.try_with_untracked(waiting) != Some(true) {
                 return;
             }
-            match result {
-                Ok(test) => {
-                    self.test.try_set(Some((id, Some(test))));
-                }
-                Err(failure) => {
-                    self.test.try_set(None);
-                    self.fail("試せませんでした", &failure);
-                }
-            }
+            let result = result.map_err(|failure| format!("試せませんでした：{failure}"));
+            self.test.try_set(Some((id, Some(result))));
         });
     }
 
@@ -274,10 +285,17 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
     });
     let busy = move || panel.busy.get();
     let editing = memo(move |_| panel.form.with(Option::is_some));
+    // 開いている間に書けなくなったら、欄は出なくなるので、開いた扱いも終える。
+    effect(move |_| {
+        if data.with(Option::is_some) && !writable.get() && editing.get() {
+            panel.form.set(None);
+        }
+    });
 
     view! {
         <details class="fold schedules" open=true data-ui="schedules-panel">
             <summary>"予定"</summary>
+            <div class="schedule-body">
             <p class="hint">
                 "決めた時刻に、Idea の Track を1つ作ります。確かめのコマンドを書くと、何か出たときだけ作ります。ここまで AI は動きません。Todo に上げるのは、今までどおりあなただけです。"
             </p>
@@ -347,6 +365,7 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
                     .into_any()
                 }
             }}
+            </div>
         </details>
     }
 }
@@ -444,7 +463,7 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
                 <Chip>{state}</Chip>
             </div>
             {next.map(|text| view! { <p class="hint">{text}</p> })}
-            <p class="schedule-title">{schedule.title}{repo.map(|repo| format!("（{repo}）"))}</p>
+            <p class="schedule-title">"作る Track："{schedule.title}{repo.map(|repo| format!("（{repo}）"))}</p>
             {command}
             {changed.map(|at| view! { <p class="hint">{format!("コマンドを変えた時刻：{}", local_time(at))}</p> })}
             {last.map(|run| view! { <div class="hint">"最後の回 "{run}</div> })}
@@ -493,10 +512,16 @@ fn remove_button(panel: Panel, id: StoredValue<String>) -> impl IntoView {
 }
 
 /// 「試す」の結果。
-fn test_view(test: Option<ScheduleTest>) -> AnyView {
-    let Some(test) = test else {
-        return view! { <p class="hint" role="status">"確かめのコマンドを動かしています…"</p> }
-            .into_any();
+fn test_view(test: Tested) -> AnyView {
+    let test = match test {
+        None => {
+            return view! { <p class="hint" role="status">"確かめのコマンドを動かしています…"</p> }
+                .into_any();
+        }
+        Some(Err(why)) => {
+            return view! { <Notice kind=NoticeKind::Error>{why}</Notice> }.into_any();
+        }
+        Some(Ok(test)) => test,
     };
     let output = |name: &'static str, text: &str| {
         (!text.trim().is_empty()).then(|| {

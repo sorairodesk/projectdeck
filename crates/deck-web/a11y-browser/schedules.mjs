@@ -169,13 +169,14 @@ async function main() {
     },
     async "試している間も操作でき、直したら前の結果は残らない"() {
       const at = await open();
-      const { panel } = at;
+      const { page, panel } = at;
       const go = path.join(os.tmpdir(), `schedules-go-${process.pid}`);
+      const slow = `while [ ! -e '${go}' ]; do sleep 0.1; done; echo 前の結果`;
       await button(panel, "予定を足す").click();
       const form = panel.getByRole("group", { name: "予定を足す" });
       await form.getByLabel("名前").fill("長い確かめ");
       await form.getByLabel("作る Track の題").fill("見回る");
-      await form.getByLabel("確かめのコマンド").fill(`while [ ! -e '${go}' ]; do sleep 0.1; done; echo 前の結果`);
+      await form.getByLabel("確かめのコマンド").fill(slow);
       await button(form, "保存").click();
       const made = row(at, "長い確かめ");
       await button(made, "コマンドを試す").click();
@@ -193,6 +194,25 @@ async function main() {
       await button(edit, "保存").click();
       await edit.waitFor({ state: "detached" });
       assert.equal(await made.getByText("前の結果", { exact: true }).count(), 0);
+
+      // 試している間に直しても、あとから届いた前のコマンドの結果を出さない。
+      await button(made, "直す").click();
+      await edit.getByLabel("確かめのコマンド").fill(slow);
+      await button(edit, "保存").click();
+      const ended = page.waitForResponse((response) => response.url().endsWith("/v2/schedules/check"));
+      await button(made, "コマンドを試す").click();
+      await made.getByText("確かめのコマンドを動かしています…").waitFor();
+      await button(made, "直す").click();
+      await edit.getByLabel("確かめのコマンド").fill("echo 後のコマンド");
+      await button(edit, "保存").click();
+      await edit.waitFor({ state: "detached" });
+      fs.writeFileSync(go, "");
+      await (await ended).finished();
+      await page.waitForTimeout(300);
+      assert.equal(await made.getByText("前の結果", { exact: true }).count(), 0);
+      await button(made, "コマンドを試す").click();
+      await made.locator("pre").getByText("後のコマンド", { exact: true }).waitFor();
+      fs.rmSync(go);
       await remove(at, made);
       assert.deepEqual(at.errors, []);
     },
@@ -222,7 +242,7 @@ async function main() {
       await button(made, "直す").click();
       await edit.getByLabel("作る Track の題").fill("後の題");
       await button(edit, "保存").click();
-      await made.getByText("後の題").waitFor();
+      await made.getByText("作る Track：後の題").waitFor();
       await remove(at, made);
       assert.deepEqual([...at.errors, ...other.errors], []);
     },

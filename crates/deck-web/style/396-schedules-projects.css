@@ -1,6 +1,6 @@
 /* 企画の設定の「予定」（#843）。一覧の行と、作る・直す欄 */
-.schedules[open] { display: grid; gap: var(--space-4); min-width: 0; }
-.schedules > button, .schedules .fold > summary { justify-self: start; }
+.schedule-body { display: grid; gap: var(--space-4); min-width: 0; }
+.schedule-body > button, .schedules .fold > summary { justify-self: start; }
 .schedules .hint, .schedules .notice, .schedule-title, .schedule-form h3 { margin: 0; }
 .schedule-list, .schedule-runs { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); min-width: 0; }
 .schedule, .schedule-form { border-top: var(--border-hair) solid var(--line); padding-top: var(--space-3); display: grid; gap: var(--space-3); min-width: 0; }
