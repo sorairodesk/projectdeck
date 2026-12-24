@@ -62,6 +62,22 @@ impl Shell {
         String::from_utf8_lossy(&seen).into_owned()
     }
 
+    /// つないだときの `from` から `stop` まで溜まって読むのが止まったあとに、`last` と出してシェルを終わらせる。
+    ///
+    /// 1回で `stop` を超えるまで書かせると、書く側が待っている間に読むのが止まることがある。カーネルは、次に
+    /// 読まれるまで書く側を起こさない（溜めに空きがあっても）ので、シェルが終わらなくなる。止まる前に大きい方を
+    /// 書き終わらせ、そのあとは、待たずに書ける量だけを出す。
+    async fn end_after_the_reading_stops(&self, from: u64, stop: u64) {
+        let written = || self.terminal.output_bytes() - from;
+        let most = stop - 1_000;
+        self.send(&format!("head -c {most} /dev/zero | tr '\\0' z\n"))
+            .await;
+        until(|| written() > most && !self.terminal.running()).await;
+        self.send("head -c 2000 /dev/zero | tr '\\0' z\n").await;
+        until(|| written() > stop).await;
+        self.send("echo la''st; exit 3\n").await;
+    }
+
     /// 裏で動かしたものが `name` に書いた番号。
     async fn pid(&self, name: &str) -> i32 {
         let path = self.dir.path().join(name);
@@ -367,20 +383,20 @@ fn a_stopped_runtime_leaves_nobody_waiting() {
 async fn the_last_line_arrives_even_when_the_screen_answers_late() {
     let shell = Shell::open();
     shell.read_until("ready> ").await;
-    let (_, mut view) = shell.terminal.attach(None, 0);
-    // 返事の要る量をちょうど超え、残りがカーネルに溜まったままシェルが終わる。
-    shell
-        .send("head -c 526000 /dev/zero | tr '\\0' z; echo la''st; exit 3\n")
-        .await;
+    let (replay, mut view) = shell.terminal.attach(None, 0);
     let mut seen = Vec::new();
     // 返事を一度もしない。
-    let ended = loop {
-        match tokio::time::timeout(LONG, view.next()).await.unwrap() {
-            Next::Output { bytes, .. } => seen.extend(bytes),
-            Next::Ended(ended) => break ended,
-            Next::Taken => panic!("取られていない"),
+    let taking = async {
+        loop {
+            match tokio::time::timeout(LONG, view.next()).await.unwrap() {
+                Next::Output { bytes, .. } => seen.extend(bytes),
+                Next::Ended(ended) => break ended,
+                Next::Taken => panic!("取られていない"),
+            }
         }
     };
+    let ending = shell.end_after_the_reading_stops(replay.start, MAX_LAG);
+    let ((), ended) = tokio::join!(ending, taking);
     assert_eq!(ended.code, Some(3));
     assert!(seen.ends_with(b"last\r\n"), "{} バイト", seen.len());
 }
@@ -418,10 +434,9 @@ async fn a_job_that_trickles_on_after_exit_does_not_hold_the_terminal() {
 async fn the_last_line_stays_even_when_the_screen_takes_nothing() {
     let shell = Shell::open();
     shell.read_until("ready> ").await;
-    let (_, mut view) = shell.terminal.attach(None, 0);
-    // 溜める量を少し超え、残りがカーネルに溜まったままシェルが終わる。
+    let (replay, mut view) = shell.terminal.attach(None, 0);
     shell
-        .send("head -c 250000 /dev/zero | tr '\\0' z; echo la''st; exit 3\n")
+        .end_after_the_reading_stops(replay.start, (CAPACITY - CHUNK) as u64)
         .await;
     let ended = tokio::time::timeout(LONG, shell.terminal.ended())
         .await

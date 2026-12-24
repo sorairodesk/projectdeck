@@ -17,6 +17,7 @@ use crate::preview::{
 };
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::preview_inspect::PreviewInspect;
+use crate::view::screen_photos::{PhotosIndex, ScreenPhotos};
 use crate::view::small::{Show, click_fn, memo, spawn_local};
 
 /// 枠の中のページに許すこと。Deck の画面を移す許し（`allow-top-navigation`）は付けない。
@@ -323,6 +324,7 @@ pub fn PreviewView(
                 <PreviewInspect track session shown frame=frame_node loads url=frame />
                 <p class="hint">"同じブラウザで見られるのは、あとから開いた作業のアプリだけです。前に開いた作業のアプリのタブは閉じてください。"</p>
             })}
+            <ScreenPhotos index=PhotosIndex::new() track=track.get_value() shown=shown />
         </section>
     }
 }
