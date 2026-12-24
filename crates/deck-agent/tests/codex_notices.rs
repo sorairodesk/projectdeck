@@ -772,6 +772,13 @@ fn a_stop_and_an_allow_are_ordered() {
     assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Go);
     assert_eq!(stop(&mut s), ["tu1"]);
     s.0.finish_send(&id);
+    // 消費 → 別のターンに替わる → 止める → 元のターンに戻る → 書き始め。
+    let (mut s, id, allow) = asked();
+    s.0.answer_approval(&allow, ts(T0)).unwrap();
+    s.started(Some("th1"), "tu2");
+    assert_eq!(stop(&mut s), ["tu2"]);
+    s.started(Some("th1"), "tu1");
+    assert_eq!(s.0.begin_send(&id, None, ts(T0)), BeginSend::Revoked);
     // 断りは、止めたあとでも書く。
     let (mut s, id, mut deny) = asked();
     deny.choice = ApprovalChoice::Deny;
@@ -805,6 +812,16 @@ fn a_stop_waits_for_the_turn_to_start() {
     stop(&mut s);
     assert_eq!(interrupted(&s.started(Some("th1"), "tu1")), ["tu1"]);
     assert!(interrupted(&s.accept(call, "tu1")).is_empty());
+
+    // 開始が先なら、応答の前でも許可できる。
+    let mut s = S::new();
+    s.say("a").unwrap();
+    s.started(Some("th1"), "tu1");
+    let (id, _) = s.ask(json!(1));
+    assert!(
+        s.0.approval_choices(&id)
+            .contains(&ApprovalChoice::AllowOnce)
+    );
 
     // 応答のあとに止める。
     let mut s = S::new();

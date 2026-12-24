@@ -1578,6 +1578,7 @@ impl CodexSession {
 
     /// 印を付ける。1回の操作で付ける印は、同じ番号にする（見張りは1つ）。
     fn mark_stop(&mut self, what: StopOf, out: &mut SessionOutput) {
+        self.revoke_allows();
         if self.stops.iter().any(|stop| stop.what == what) {
             return;
         }
@@ -1590,7 +1591,6 @@ impl CodexSession {
             what,
             sent: false,
         });
-        self.revoke_stopped();
     }
 
     /// 応答を待っていた `turn/start` の印を、そのターンの印にする。
@@ -1607,7 +1607,7 @@ impl CodexSession {
         } else {
             self.stops.push(stop);
         }
-        self.revoke_stopped();
+        self.revoke_allows();
     }
 
     fn is_stopped(&self, turn: &ProviderTurnId) -> bool {
@@ -1615,14 +1615,11 @@ impl CodexSession {
         self.stops.iter().any(of)
     }
 
-    /// 止めているターンの、まだ書いていない許可を失効させる。断りは書いてよい。
-    fn revoke_stopped(&mut self) {
-        let mut tickets = std::mem::take(&mut self.tickets);
-        tickets.retain(|_, ticket| {
-            let turn = ticket.allow.as_ref().and_then(|allow| allow.turn.as_ref());
-            ticket.state != TicketState::Armed || !turn.is_some_and(|turn| self.is_stopped(turn))
-        });
-        self.tickets = tickets;
+    /// まだ書いていない許可を、全部失効させる。断りは書いてよい。どのターンのものかは見ない（許可を書けるのは今のターン
+    /// だけで、今は替わられたターンも、後で今のターンに戻り得る）。
+    fn revoke_allows(&mut self) {
+        self.tickets
+            .retain(|_, ticket| ticket.state != TicketState::Armed || ticket.allow.is_none());
     }
 
     /// 今のターンの中断を、まだなら出す。始まったと分かる前に出すと、提供元が断り得るので、それまで待つ。
