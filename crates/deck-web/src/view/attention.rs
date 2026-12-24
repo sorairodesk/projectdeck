@@ -58,7 +58,7 @@ const MAX_CONTEXT_MEDIA: usize = 4;
 
 pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
 pub(super) use feedback::MaterialMarkButton;
-pub(super) use forward::answered;
+pub(super) use forward::{answer_started, answered};
 pub(super) use keys::{Keys, Move, focus_row, has_draft, press};
 
 /// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
@@ -506,7 +506,7 @@ fn watch_keys(on: PageKeys) {
                         let entries = entries.as_deref().unwrap_or_default();
                         merge.with_untracked(|groups| MergeSplit::of(item, groups, entries))
                     })
-                    .is_none_or(|split| !attention_keys::can_forward(&split.can, now()))
+                    .is_some_and(|split| !attention_keys::can_forward(&split.can, now()))
         });
         let moved = press(
             &event,
@@ -875,8 +875,23 @@ fn MergeNote(
     let on = RwSignal::new(forward::is_on(&id));
     // 切り替えと組の顔ぶれに合わせて、答えが届いたら送る相手を覚え直す。この1件が一覧から消えたら
     // （答えた）、覚えた相手はそのままにする。答えが届くより先に一覧が更新されると組がほどけ、送る相手を
-    // 忘れてしまうため（#718 のキーボードの検査で見つけた）。
+    // 忘れてしまうため（#718 のキーボードの検査で見つけた）。答えずに「あとで見る」に回して消えたときは、切り替えも
+    // 見えなくなるので、切に戻す。
+    let unanswered = {
+        let id = id.clone();
+        move || {
+            let open = shared
+                .snapshot
+                .try_with_untracked(|s| {
+                    s.as_ref()
+                        .is_some_and(|s| s.attention.iter().any(|a| a.id == id))
+                })
+                .unwrap_or(false);
+            open && !crate::view::answer::is_pending(&id)
+        }
+    };
     {
+        let unanswered = unanswered.clone();
         let id = id.clone();
         let item = item.clone();
         effect(move |_| {
@@ -885,9 +900,14 @@ fn MergeNote(
                     .is_some_and(|e| e.iter().any(|entry| entry.item.id == id))
             });
             if !open {
+                if unanswered() {
+                    on.set(false);
+                    forward::set_plan(&id, forward::Plan::default(), false);
+                }
                 return;
             }
             let mut plan = forward::Plan::default();
+            let answering = on.get() && crate::view::answer::is_pending(&id);
             if on.get() {
                 split.with(|s| {
                     if let Some(MergeSplit { can, cannot, .. }) = s {
@@ -908,22 +928,15 @@ fn MergeNote(
                     })
                 });
             }
-            forward::set_plan(&id, plan);
+            forward::set_plan(&id, plan, answering);
         });
     }
     // 答えずに画面を離れたら忘れる。答えて閉じた（または送る待ちの）ものは、届いたときに送るので残す。
     {
         let id = id.clone();
         on_cleanup(move || {
-            let open = shared
-                .snapshot
-                .try_with_untracked(|s| {
-                    s.as_ref()
-                        .is_some_and(|s| s.attention.iter().any(|a| a.id == id))
-                })
-                .unwrap_or(false);
-            if open && !crate::view::answer::is_pending(&id) {
-                forward::set_plan(&id, forward::Plan::default());
+            if unanswered() {
+                forward::set_plan(&id, forward::Plan::default(), false);
             }
         });
     }
@@ -942,7 +955,7 @@ fn MergeNote(
         let toggle = (!can.is_empty()).then(|| {
             let label = format!("似た {} 件にも同じ答えを送る", can.len());
             view! {
-                <label class="merge-forward" data-ui="merge-forward">
+                <label class="merge-forward" data-ui="merge-forward" data-ui-key=id.0.clone()>
                     <input
                         type="checkbox"
                         prop:checked=move || on.get()

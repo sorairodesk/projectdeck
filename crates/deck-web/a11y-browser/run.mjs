@@ -47,6 +47,13 @@ const ROUTES = [
   { route: "#/", label: "#/ その他の欄", mobileOnly: true, after: '[data-ui="tab-item"][data-ui-key="more"]' },
 ];
 
+// 看板・bot の欄・判断待ちの3つが並んでいること（#1018）。どれも見えている間だけ当てはまる。
+const THREE_PANES = [
+  '.works-split.three-panes .works-center [data-ui="work-card"]',
+  '.works-split.three-panes [data-ui="bot-pane"]',
+  '.works-split.three-panes [data-ui="asks-pane"] .rail-section',
+];
+
 // 画面の見え方。routes があれば、ROUTES の代わりにそれだけを回る。配色は ?theme= で選ぶ（deck-web がこの端末の設定より先に従う）。
 const VIEWS = [
   { name: "desktop-dark", viewport: { width: 1280, height: 900 }, theme: "dark" },
@@ -55,7 +62,7 @@ const VIEWS = [
   // 高いコントラスト（#265）。色の差の約束はダークより強いので、広い画面で1通り見る
   { name: "desktop-contrast", viewport: { width: 1280, height: 900 }, theme: "contrast" },
   // 看板・bot の欄・判断待ちを横に並べる広い画面（#384）。並ぶのは看板だけなので、ほかの画面は見ない
-  { name: "wide-dark", viewport: { width: 1760, height: 1000 }, theme: "dark", routes: [{ route: "#/projects/sample" }] },
+  { name: "wide-dark", viewport: { width: 1760, height: 1000 }, theme: "dark", routes: [{ route: "#/projects/shop", ready: THREE_PANES }] },
 ];
 
 const TYPES = {
@@ -185,6 +192,8 @@ async function main() {
         await page.goto(`${base}/web/?theme=${view.theme}${step.route}`, { waitUntil: "load" });
         // 画面の部品が出て、読み込みが落ち着くまで待つ（SSE がつながったままなので networkidle は使えない）。
         await page.waitForSelector("[data-ui]", { state: "attached", timeout: 60_000 });
+        // 見たい並びが出なければ、その画面を見たことにせず失敗にする。
+        for (const selector of step.ready ?? []) await page.waitForSelector(selector, { timeout: 60_000 });
         await page.waitForTimeout(1500);
         if (step.after) {
           await page.click(step.after);

@@ -20,6 +20,8 @@ use crate::{answer, client};
 
 /// 送れなかった問いを知らせに出す長さの上限（文字）。
 const ASK_CHARS: usize = 40;
+/// 「似た N 件にも同じ答えを送る」の切り替え。`data-ui-key` が答える判断待ち。
+const SWITCH: &str = r#"[data-ui="merge-forward"]"#;
 
 thread_local! {
     /// 切り替えを入れた判断待ちと、答えが届いたら同じ答えを送る組。
@@ -55,14 +57,20 @@ fn report() -> ArcRwSignal<Option<ForwardReport>> {
 }
 
 /// `id` の答えが届いたら、`plan` の相手にも同じ答えを送る。相手がなければ、覚えていたものを忘れる。
-pub(super) fn set_plan(id: &AttentionId, plan: Plan) {
+///
+/// `answering`（もう答えて、送る待ちか送っている）なら、答えたときに見せた相手だけを残し、あとから来た
+/// 似た判断待ちは足さない。
+pub(super) fn set_plan(id: &AttentionId, mut plan: Plan, answering: bool) {
     FORWARDS.with(|f| {
         let mut f = f.borrow_mut();
-        if plan.targets.is_empty() {
+        let shown = f.get(id).filter(|_| answering);
+        if let Some(shown) = shown {
+            attention_merge::keep_shown(&mut plan.targets, &shown.targets);
+        } else if plan.targets.is_empty() {
             f.remove(id);
-        } else {
-            f.insert(id.clone(), plan);
+            return;
         }
+        f.insert(id.clone(), plan);
     });
 }
 
@@ -71,12 +79,27 @@ pub(super) fn is_on(id: &AttentionId) -> bool {
     FORWARDS.with(|f| f.borrow().contains_key(id))
 }
 
+/// `id` に答え始める。切り替えが画面に出ていなければ、残っている送り先を忘れる。
+///
+/// 送り先の覚えは、「あとで見る」に回したり、答えてから画面を移って取り消したりすると残る。切り替えの見えない所
+/// （「あとで見る」の中、右の欄など）で答えたときに、見ていない判断待ちへも送らないようにする（#1018）。
+pub(crate) fn answer_started(id: &AttentionId) {
+    let shown = document()
+        .query_selector(SWITCH)
+        .ok()
+        .flatten()
+        .and_then(|switch| switch.get_attribute("data-ui-key"));
+    if shown.as_ref() != Some(&id.0) {
+        FORWARDS.with(|f| f.borrow_mut().remove(id));
+    }
+}
+
 /// 判断待ちに答えが届いた（サービスが返した閉じた判断待ち）。切り替えを入れていれば、組のほかへも送る。
 pub(crate) fn answered(item: &AttentionItem) {
     let Some(plan) = FORWARDS.with(|f| f.borrow_mut().remove(&item.id)) else {
         return;
     };
-    let Some(given) = item.answer.clone() else {
+    let Some(given) = item.answer.clone().filter(|_| !plan.targets.is_empty()) else {
         return;
     };
     let item = item.clone();

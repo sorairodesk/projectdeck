@@ -77,6 +77,12 @@ pub fn forwarded(
     }
 }
 
+/// もう答えたあとの送り先 `targets` から、答えたときに見せた `shown` にないものを除く。答えが届くまでの間に来た
+/// 似た判断待ちは、利用者が見ていないので送らない。
+pub fn keep_shown(targets: &mut Vec<AttentionItem>, shown: &[AttentionItem]) {
+    targets.retain(|target| shown.iter().any(|shown| shown.id == target.id));
+}
+
 /// 直近に閉じた似た問いへの、利用者の答え1つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EarlierAnswer {
@@ -238,6 +244,16 @@ mod tests {
             Err("選択肢のない問い")
         );
         assert_eq!(can_send_together(&a, &open), Err("種類が違う"));
+    }
+
+    #[test]
+    fn ones_that_came_after_the_answer_are_not_sent() {
+        let of = |id: &str| item(id, 1, AttentionKind::Decision, "マージする？", &["はい"]);
+        let mut targets = vec![of("b"), of("c")];
+        keep_shown(&mut targets, &[of("a"), of("b")]);
+        assert_eq!(targets, [of("b")]);
+        keep_shown(&mut targets, &[]);
+        assert!(targets.is_empty());
     }
 
     #[test]

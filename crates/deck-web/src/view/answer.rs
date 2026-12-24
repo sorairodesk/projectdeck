@@ -274,6 +274,7 @@ pub(crate) fn hold_choice(id: AttentionId, index: u32, label: String, ask: Strin
     if !tapped {
         return;
     }
+    super::attention::answer_started(&id);
     spawn_local(async move {
         // 押し直すと期限が延びるので、起きるたびに残りを読み直す。先に始めた待ちは、何もせずに終わる。
         loop {
@@ -529,6 +530,7 @@ impl Sending {
         };
         let id = self.id.get_value();
         let ask = self.ask.get_value();
+        super::attention::answer_started(&id);
         self.busy.set(true);
         self.error.set(None);
         ask_again().maybe_update(|ids| ids.remove(&id));
