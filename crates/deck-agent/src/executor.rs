@@ -16,7 +16,7 @@ use deck_api::{AgentSession, DeckEvent, HostId, SessionId, Timestamp, TraceSpan,
 
 use crate::machine::Machine;
 use crate::otel::TraceExport;
-use crate::{AgentError, ImageInput, LaunchSpec, PermissionDecision};
+use crate::{AgentError, ImageInput, LaunchSpec, PauseStop, PauseView, PermissionDecision};
 
 /// コーディングエージェントの CLI 1種類。
 pub trait Executor: Send + Sync + fmt::Debug {
@@ -88,6 +88,34 @@ pub trait ExecutorSession: Send {
     ) -> Result<SessionOutput, AgentError>;
     /// 今のターンを止める。`request_id` は CLI への要求に付ける ID。
     fn interrupt(&mut self, request_id: &str, now: Timestamp) -> Result<SessionOutput, AgentError>;
+    /// プロセスを終わらせる前に、今のターンを止める。利用者や bot が止めたことにはしない（#1237）。
+    fn interrupt_to_close(
+        &mut self,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        self.interrupt(request_id, now)
+    }
+    /// 版を切り替える前に、操作の切れ目で一時停止するように頼む・やめる（#1237）。何度付けても同じ。
+    /// 切れ目で止められない実行役は何もしない（ターンの終わりまで待つ）。
+    fn set_pausing(&mut self, _pausing: bool, _now: Timestamp) -> SessionOutput {
+        SessionOutput::default()
+    }
+    /// 今の様子。
+    fn pause_view(&self) -> PauseView {
+        PauseView {
+            in_turn: self.busy(),
+            ..PauseView::default()
+        }
+    }
+    /// 前に呼んでから、一時停止で止まった知らせを取り出す。
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        Vec::new()
+    }
+    /// 時間で変わる状態を進める。[`crate::ClaudeRuntime`] が、出来事を取り出すたびに呼ぶ。
+    fn tick(&mut self, _now: Timestamp) -> SessionOutput {
+        SessionOutput::default()
+    }
     /// CLI の stdout の1行。
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput;
     /// プロセスが終わった。
@@ -108,10 +136,13 @@ pub struct SessionOutput {
 pub struct ClaudeCodeExecutor;
 
 /// Deck が起動する `claude` に渡す環境変数。
-const CLAUDE_LAUNCH_ENV: [(&str, &str); 2] = [
+const CLAUDE_LAUNCH_ENV: [(&str, &str); 3] = [
     ("CLAUDE_CODE_ENTRYPOINT", "project-deck"),
     // `running`・`requires_action`・`idle` の出来事を出させる。
     ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
+    // 裏のサブエージェントが動いていても、ターンの終わりで `idle` を出させる（#1237）。裏だけ動く会話を
+    // 「作業中」と見せるのは、`background_tasks_changed` を見て Deck が決める。
+    ("CLAUDE_CODE_BG_TASKS_REPORT_RUNNING", "0"),
 ];
 
 impl ClaudeCodeExecutor {
@@ -210,6 +241,30 @@ impl ExecutorSession for Machine {
 
     fn interrupt(&mut self, request_id: &str, now: Timestamp) -> Result<SessionOutput, AgentError> {
         Machine::interrupt(self, request_id, now)
+    }
+
+    fn interrupt_to_close(
+        &mut self,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        Machine::interrupt_to_close(self, request_id, now)
+    }
+
+    fn set_pausing(&mut self, pausing: bool, now: Timestamp) -> SessionOutput {
+        Machine::set_pausing(self, pausing, now)
+    }
+
+    fn pause_view(&self) -> PauseView {
+        Machine::pause_view(self)
+    }
+
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        Machine::take_stops(self)
+    }
+
+    fn tick(&mut self, now: Timestamp) -> SessionOutput {
+        Machine::tick(self, now)
     }
 
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput {
