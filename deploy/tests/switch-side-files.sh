@@ -81,6 +81,7 @@ for broken in link folder; do
     : >"$FAKE/log"
     before="$(state)"
     run preflight new && fail "preflight が通った"
+    ! find "$DECK_HOME/preflight" -name 'deck*.sqlite3' | grep -q . || fail "先に保存先を写した"
     run switch new && fail "切り替えた"
     has "work-autonomy.json を読めない"
     has "設定の隣のファイルを写せない"
@@ -88,5 +89,22 @@ for broken in link folder; do
     unused new claude-accounts.json
     [ ! -s "$FAKE/log" ] || fail "何かを動かした"
 done
+
+# 本番の設定が symlink でも、読むのは DECK_HOME の中（リンク先の隣ではない）。
+scene linked
+run rollback || fail "戻せない"
+mv "$DECK_HOME/config.json" "$DECK_HOME/data/config.json"
+ln -s "$DECK_HOME/data/config.json" "$DECK_HOME/config.json"
+put claude-accounts.json here
+echo there >"$DECK_HOME/data/claude-accounts.json"
+run switch new || fail "切り替えられない"
+used new claude-accounts.json here
+
+# auto が切り戻したときは、違うものの名前を記録と知らせに書く。
+auto_scene auto_note
+put work-autonomy.json 1
+run auto && fail "失敗を伝えない"
+runs new
+grep -q "と違うもの: work-autonomy.json" "$DECK_HOME/auto/auto.json" || fail "違うものを書いていない"
 
 echo "通った"

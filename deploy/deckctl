@@ -4,7 +4,7 @@
 #   deckctl install <版> <ソースのフォルダ>  ソースから版を作って releases/<版>/ に置く
 #   deckctl preflight <版>                   本番の保存先の写しで、待機の起動を確かめる（本番は触らない）
 #   deckctl switch [--no-drain] [--force] <版>  前の版を止め、新しい版を空いた枠で立て、確かめてから入口を向け直す。
-#                                            作業中のセッションがあれば、先にドレインでターンが終わるのを待つ
+#                                            作業中のセッションがあれば、先にドレインで一時停止するか、ターンが終わるのを待つ
 #   deckctl rollback                         1つ前の版へ同じ手順で戻す
 #   deckctl status                           今の版・前の版・動いているかを出す
 #   deckctl health <host:port> [<host:port>] 起動確認だけを行う（API と、あればクラウドの MCP）
@@ -208,8 +208,8 @@ PY
 }
 
 # 戻す版は、前に動いたときの隣のファイルのまま起こす（新しい書き方を、古い版は読めずに起動しないことがある）。
-# 今の本番の設定の隣と違えば、名前だけを知らせる（中身は出さない）。
-note_side_files() { # <戻す版の設定>
+# 今の本番の設定の隣と違えば、名前だけを知らせる文を出す（中身は出さない）。同じなら何も出さない。
+side_files_note() { # <戻す版の設定>
     local name now="$DECK_HOME" used differ=""
     used="$(dirname "$1")"
     for name in $SIDE_FILES; do
@@ -217,7 +217,7 @@ note_side_files() { # <戻す版の設定>
             cmp -s "$now/$name" "$used/$name" || differ="$differ $name"
         fi
     done
-    [ -z "$differ" ] || say "注意: 戻す版は、前に動いたときの設定の隣のファイルを使う。今の $DECK_HOME と違うもの:$differ"
+    [ -z "$differ" ] || printf '戻す版は、前に動いたときの設定の隣のファイルを使う。今の %s と違うもの:%s' "$DECK_HOME" "$differ"
 }
 
 # 枠のポート（API、クラウド、プレビューの入口）を、空白で分けて出す。
@@ -570,6 +570,7 @@ cmd_preflight() {
     snap="$(mktemp -d "$DECK_HOME/preflight/$version.XXXXXX")"
     # data_dir になるので、本番と同じく持ち主だけが入れるように作る（起動前の検査が注意を出さないように）。
     mkdir -p -m 700 "$snap/data"
+    copy_side_files "$(base_config)" "$snap/config.json"
     say "本番の保存先の写しを作る: $snap"
     if [ -f "$db" ]; then
         local copy
@@ -589,7 +590,6 @@ cmd_preflight() {
         done
         if [ "$skip" = 0 ]; then cp -a "$entry" "$snap/data/"; fi
     done
-    copy_side_files "$(base_config)" "$snap/config.json"
     PREVIEW_PORT="$preview" make_config "$(base_config)" "$snap/config.json" "$api" "$cloud" "$rel/site" "$snap/data"
     say "待機の起動で確かめる（127.0.0.1:$api）"
     "$rel/bin/deck-service" --standby "$snap/config.json" >"$snap/service.log" 2>&1 &
@@ -826,7 +826,13 @@ cmd_switch() {
         check_entry_tailscale "$source" "$rel"
     fi
     preview="$(preview_port "$rel/bin/deck-service" "$source" "$preview" "$api" "$cloud")" || exit 1
-    if [ "$source" = "$rel/config.json" ]; then note_side_files "$source"; else copy_side_files "$source" "$rel/config.json"; fi
+    if [ "$source" = "$rel/config.json" ]; then
+        local note
+        note="$(side_files_note "$source")"
+        [ -z "$note" ] || say "注意: $note"
+    else
+        copy_side_files "$source" "$rel/config.json"
+    fi
     TAILSCALE_OFF="$TAILSCALE_OFF" PREVIEW_PORT="$preview" make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
     # 見出しを使う版へは、入口に PROXY の行を送らせる（入口と版が扱えることは上で確かめた）。
     local proxy=0
@@ -1606,7 +1612,9 @@ cmd_auto() {
         local rolled=0
         DECK_DETACHED=1 "$0" rollback >>"$log" 2>&1 9>&- 8>&- || rolled=$?
         if [ "$rolled" = 0 ] && auto_entry_answers "$current" "$HEALTH_SECS" >>"$log" 2>&1; then
-            auto_fail "切り替えたあとに確かめる" "${broken}ので $current に戻した" failed final
+            local note
+            note="$(side_files_note "$(release_dir "$current")/config.json")"
+            auto_fail "切り替えたあとに確かめる" "${broken}ので $current に戻した${note:+（$note）}" failed final
         fi
         if [ "$rolled" = "$EXIT_UNREADABLE" ]; then
             auto_record "$commit" failed "戻さなかった（前の版が保存先を読めない）" "version=$version" "tries=$tries"

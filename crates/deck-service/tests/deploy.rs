@@ -90,32 +90,45 @@ fn deckctl_knows_every_file_beside_the_config() {
         sorted(deck_service::CONFIG_SIDE_FILES.to_vec())
     );
 
-    // 設定のファイルの隣を作る式（`config_path.with_file_name(名前)` と `config_path.parent()…join(名前)`）の名前が、
-    // 一覧の定数に入っている。
-    let mut read = Vec::new();
+    // 「あるファイルの隣」を作る式（`….with_file_name(名前)` と `….parent().unwrap_or(Path::new("")).join(名前)`）の
+    // 名前を全部拾う。設定の隣のものは一覧の定数に、ほかのファイルの隣のものは `ELSEWHERE` に入っている。
+    const ELSEWHERE: [&str; 8] = [
+        "MCP_LAUNCH_FILE",
+        "results::MEASUREMENT_RESULTS_FILE",
+        "\"claude-account-limits.json\"",
+        "\"interrupted.json\"",
+        "\"gateway.json\"",
+        "\"gateway-events.json\"",
+        "\"gateway-reads.json\"",
+        "\"gateway-answers.json\"",
+    ];
+    let mut found = Vec::new();
     sources(&root.join("src"), &mut |text| {
+        let text = text.split("#[cfg(test)]\nmod ").next().unwrap();
         let code: String = text.split_whitespace().collect();
-        for (start, call) in [
-            ("config_path.with_file_name(", ""),
-            ("config_path.parent()", ".join("),
+        for start in [
+            ".with_file_name(",
+            ".parent().unwrap_or(Path::new(\"\")).join(",
         ] {
             for rest in code.split(start).skip(1) {
-                let name = rest.split_once(call).map_or("", |(_, name)| name);
-                read.push(name.split(')').next().unwrap().to_owned());
+                found.push(rest.split(')').next().unwrap().to_owned());
             }
         }
     });
     let config = std::fs::read_to_string(root.join("src/config.rs")).unwrap();
     let list = config.split_once("CONFIG_SIDE_FILES: ").unwrap().1;
     let list = list.split_once("];").unwrap().0;
-    assert_eq!(
-        read.len(),
-        deck_service::CONFIG_SIDE_FILES.len(),
-        "{read:?}"
-    );
-    for name in read {
-        assert!(list.contains(&name), "{name} が CONFIG_SIDE_FILES にない");
+    let (elsewhere, beside): (Vec<_>, Vec<_>) = found
+        .iter()
+        .partition(|name| ELSEWHERE.contains(&name.as_str()));
+    assert_eq!(elsewhere.len(), ELSEWHERE.len(), "{elsewhere:?}");
+    for name in &beside {
+        assert!(
+            list.contains(name.as_str()),
+            "{name} は、設定の隣なら CONFIG_SIDE_FILES に、ほかのファイルの隣なら ELSEWHERE に足す"
+        );
     }
+    assert_eq!(beside.len(), deck_service::CONFIG_SIDE_FILES.len());
 }
 
 /// `dir` の下の Rust のファイルを、1つずつ `each` に渡す。
