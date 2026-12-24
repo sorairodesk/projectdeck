@@ -66,7 +66,7 @@
 //!   止まれば、また知らせる。
 //! - 開いている判断待ちに並べた止まりがすべて解けて、同じ種類の別の止まりだけが残っていれば、閉じて、残った
 //!   止まりで開き直す（解けた Track のカードに印が残らないように。#798）。どの止まりを知らせたかは鍵
-//!   （`reported`）で見る。行の文は、題を変えただけでも変わるため。
+//!   （`reported`）で、どの判断待ちに並べたかは `listed` で見る。行の文は、題を変えただけでも変わるため。
 //! - 企画から外したリポジトリ（企画ごと設定から外したものも）の PR は、もう取得しないので状態が古いまま
 //!   変わらない。止まりに数えない。
 //! - 解けたのではなく、止まりに数えなくなっただけ（外したリポジトリの PR、昔になった失敗）で閉じるときは、
@@ -264,6 +264,19 @@ struct WatchFile {
     /// 取り残しを dot に知らせた Track と、その時刻。
     #[serde(default)]
     left_told: BTreeMap<TrackId, Timestamp>,
+    /// 開いている止まりの判断待ちごとの、並べた止まりの鍵（同じ種類の別の止まりと取り違えないため）。
+    #[serde(default)]
+    listed: BTreeMap<AttentionId, BTreeSet<String>>,
+}
+
+impl WatchFile {
+    /// 判断待ちに並べた止まりの鍵。覚えがないか行より少ない（前の版が開いた、行から戻しきれない）か、鍵の
+    /// 変わるサブエージェントなら `None`。
+    fn listed_in(&self, open: &AttentionItem, kind: StallKind) -> Option<&BTreeSet<String>> {
+        self.listed
+            .get(&open.id)
+            .filter(|keys| kind != StallKind::Subagent && keys.len() >= listed_count(&open.ask))
+    }
 }
 
 /// 見張りの覚え。見張りだけが取る。
@@ -369,9 +382,8 @@ impl StallWatch {
         inputs: &Inputs<'_>,
     ) -> Plan {
         let before = self.file.clone();
-        if std::mem::take(&mut self.lost) {
-            self.recall(state, inputs);
-        }
+        let lost = std::mem::take(&mut self.lost);
+        self.recall(state, inputs, lost);
         let mut plan = Plan::default();
         self.todo_stalls(now, inputs, &mut plan);
         let taken = self.session_stalls(state, now, inputs, &mut plan);
@@ -384,11 +396,12 @@ impl StallWatch {
         plan
     }
 
-    /// 失った覚えを、開いている判断待ちに並べた行から戻す。並べた止まりは、開いたときにもう利用者に知らせる
-    /// 長さだけ続いていたので、時計もそこから続ける。題などが変わっていて行と合わないものは戻さない（閉じて
-    /// 出し直す）。サブエージェントの分は、開いている間は閉じも増やしもしないので戻さない。「ほか N 件」に入って
-    /// 行のないものも戻せない（利用者がその知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。
-    fn recall(&mut self, state: &StoredState, inputs: &Inputs<'_>) {
+    /// 開いている判断待ちに並べた止まりの鍵が分からなければ（覚えを失ったか、前の版が開いた）、行の文から
+    /// 戻す。`lost`（覚えのファイルを失った）なら、知らせた印と時計も戻す。並べた止まりは、開いたときにもう
+    /// 利用者に知らせる長さだけ続いていたので、時計もそこから続ける。題などが変わっていて行と合わないものは
+    /// 戻さない（閉じて出し直す）。サブエージェントの分と、「ほか N 件」に入って行のないものは戻せない（利用者が
+    /// その知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。
+    fn recall(&mut self, state: &StoredState, inputs: &Inputs<'_>, lost: bool) {
         let before = |at: Timestamp, secs: i64| {
             Timestamp::from_unix_secs(at.unix_secs() - secs).unwrap_or(at)
         };
@@ -396,31 +409,39 @@ impl StallWatch {
             let Some((kind, project)) = parse_id(&open.id) else {
                 continue;
             };
+            if self.file.listed.contains_key(&open.id) {
+                continue;
+            }
             let listed = |what: &str| {
                 let head = format!("- {what}: ");
                 open.ask.lines().any(|line| line.starts_with(&head))
             };
+            let mut keys = BTreeSet::new();
             let tracks = state.tracks.iter().filter(|t| t.project == project);
             match kind {
                 StallKind::Todo => {
-                    for track in inputs.todo.get(&project).into_iter().flatten() {
-                        if !listed(&track_what(track)) {
-                            continue;
+                    let todo = inputs.todo.get(&project).into_iter().flatten();
+                    for track in todo.filter(|t| listed(&track_what(t))) {
+                        keys.insert(todo_key(track));
+                        if lost {
+                            // Todo の知らせの時刻も一緒に失っていれば、送り直されてから数える。
+                            let opened = before(open.created_at, TODO_STALL_SECS);
+                            let told = inputs.noticed.get(&track.id).copied();
+                            let nudged = told.map_or(opened, |at| at.min(opened));
+                            self.file.nudged.insert(track.id.clone(), nudged);
                         }
-                        self.file.reported.insert(todo_key(track));
-                        // Todo の知らせの時刻も一緒に失っていれば、送り直されてから数える。
-                        let opened = before(open.created_at, TODO_STALL_SECS);
-                        let told = inputs.noticed.get(&track.id).copied();
-                        let nudged = told.map_or(opened, |at| at.min(opened));
-                        self.file.nudged.insert(track.id.clone(), nudged);
                     }
                 }
                 StallKind::Session => {
                     for track in tracks {
                         let ids = tracks::track_session_ids(track, &state.bindings);
-                        for session in state.sessions.iter().filter(|s| ids.contains(&s.id)) {
-                            if listed(&session_what(track, session)) {
-                                self.file.reported.insert(session_key(&session.id));
+                        for session in state.sessions.iter().filter(|s| {
+                            s.state == SessionState::Failed
+                                && ids.contains(&s.id)
+                                && listed(&session_what(track, s))
+                        }) {
+                            keys.insert(session_key(&session.id));
+                            if lost {
                                 let told = before(open.created_at, FAILED_STALL_SECS);
                                 self.file.failed.insert(session.id.clone(), told);
                             }
@@ -432,11 +453,12 @@ impl StallWatch {
                     for track in tracks {
                         for item in track_prs(track, state) {
                             let head = prs.get(&item).and_then(|(pr, _)| pr.head_sha.as_ref());
-                            let Some(head) = head else {
+                            let Some(head) = head.filter(|h| listed(&pr_what(&item, h, track)))
+                            else {
                                 continue;
                             };
-                            if listed(&pr_what(&item, head, track)) {
-                                self.file.reported.insert(pr_key(&item, head));
+                            keys.insert(pr_key(&item, head));
+                            if lost {
                                 let green = before(open.created_at, DRAFT_STALL_SECS);
                                 self.file.green.insert(green_key(&item, head), green);
                             }
@@ -445,13 +467,19 @@ impl StallWatch {
                 }
                 StallKind::Left => {
                     for track in tracks.filter(|t| listed(&track_what(t))) {
-                        self.file.reported.insert(left_key(track));
-                        let first = before(open.created_at, LEFT_NOTICE_SECS);
-                        self.file.left.insert(track.id.clone(), first);
+                        keys.insert(left_key(track));
+                        if lost {
+                            let first = before(open.created_at, LEFT_NOTICE_SECS);
+                            self.file.left.insert(track.id.clone(), first);
+                        }
                     }
                 }
                 StallKind::Subagent => {}
             }
+            if lost {
+                self.file.reported.extend(keys.iter().cloned());
+            }
+            self.file.listed.insert(open.id.clone(), keys);
         }
     }
 
@@ -615,12 +643,14 @@ impl StallWatch {
                 }
                 continue;
             }
+            let key = session_key(&session.id);
             match self.file.failed.get(&session.id) {
                 Some(at) if at.secs_until(now) >= FAILED_STALL_SECS => {
                     plan.stalls.push(stall("dot に知らせても始め直されない"));
                 }
-                Some(_) => {}
+                Some(_) => self.keep_reported(track, StallKind::Session, key, plan),
                 None if failed_at.secs_until(now) >= FAILED_NOTICE_SECS => {
+                    self.keep_reported(track, StallKind::Session, key, plan);
                     self.file.failed.insert(session.id.clone(), now);
                     plan.dot_notices.push((
                         track.project.clone(),
@@ -1231,19 +1261,22 @@ fn closed_reason(ask: &str, solved: &str, uncounted: &[&str]) -> String {
         }
     }
     let whys = whys.join("と");
-    let listed: usize = ask
-        .lines()
+    if uncounted.len() < listed_count(ask) {
+        format!("{solved}か、{whys}なので止まりに数えなくなった")
+    } else {
+        format!("{whys}なので、止まりに数えなくなった")
+    }
+}
+
+/// 判断待ちに並べた止まりの数（並べきれなかった「ほか N 件」も足す）。
+fn listed_count(ask: &str) -> usize {
+    ask.lines()
         .filter_map(|line| line.strip_prefix("- "))
         .map(|line| {
             let more = line.strip_prefix(MORE).and_then(|l| l.strip_suffix(" 件"));
             more.and_then(|n| n.parse().ok()).unwrap_or(1)
         })
-        .sum();
-    if uncounted.len() < listed {
-        format!("{solved}か、{whys}なので止まりに数えなくなった")
-    } else {
-        format!("{whys}なので、止まりに数えなくなった")
-    }
+        .sum()
 }
 
 /// 判断待ちの問い。
@@ -1541,72 +1574,71 @@ impl Service {
                 .or_default()
                 .push(stall);
         }
-        let held: HashSet<(&ProjectId, StallKind)> =
-            plan.held.iter().map(|(p, kind, _)| (p, *kind)).collect();
-        let opened: HashSet<(StallKind, ProjectId)> = state
-            .open_attention
-            .iter()
-            .filter_map(|a| parse_id(&a.id))
-            .collect();
         let current: HashSet<&str> = plan
             .stalls
             .iter()
             .map(|s| s.key.as_str())
             .chain(plan.held.iter().map(|(_, _, key)| key.as_str()))
-            // 数えなくなっただけのものは、知らせが開いている間は残す（並べたほかの止まりがあとの回に解けて
-            // 閉じるとき、理由に書くため）。
-            .chain(
-                plan.uncounted
-                    .keys()
-                    .filter(|(project, kind, _)| opened.contains(&(*kind, project.clone())))
-                    .map(|(_, _, key)| key.as_str()),
-            )
             .collect();
-        let mut watch = lock(&self.stall_watch);
-        let before = watch.file.reported.len();
-        watch
-            .file
-            .reported
-            .retain(|key| current.contains(key.as_str()));
-        let mut changed = watch.file.reported.len() != before;
-        // 止まりがなくなった種類の、開いている判断待ちは失効させる。
-        let mut replaced: HashSet<&AttentionId> = HashSet::new();
-        for open in state
+        let opens: Vec<(&AttentionItem, StallKind, ProjectId)> = state
             .open_attention
             .iter()
-            .filter(|a| a.id.0.starts_with(STALL_PREFIX))
-        {
-            let parsed = parse_id(&open.id);
-            let held = parsed
-                .as_ref()
-                .is_some_and(|(kind, project)| held.contains(&(project, *kind)));
-            let list = parsed
-                .as_ref()
-                .and_then(|(kind, project)| groups.get(&(project, *kind)));
-            // `reported` には知らせに並べた止まりの鍵が入り、解けた鍵はすぐ上で外れている。残った止まりに
-            // その鍵が1つもなければ、並べた止まりはすべて解けて別の止まりだけが残ったので、閉じて出し直す
-            // （前の Track のカードに印が残らないように）。行の文は題や時間で変わるので比べない。サブエージェントの
-            // 鍵は、同じものでも当たる決まりが変われば変わるので、ここでは決めない。
-            if held {
+            .filter_map(|a| parse_id(&a.id).map(|(kind, project)| (a, kind, project)))
+            .collect();
+        let mut watch = lock(&self.stall_watch);
+        let before = watch.file.clone();
+        let file = &mut watch.file;
+        file.listed
+            .retain(|id, _| opens.iter().any(|(open, _, _)| &open.id == id));
+        // 数えなくなっただけのものは、並べた知らせが開いている間は残す（並べたほかの止まりがあとの回に解けて
+        // 閉じるとき、理由に書くため）。
+        let mut reported = std::mem::take(&mut file.reported);
+        reported.retain(|key| {
+            current.contains(key.as_str())
+                || plan.uncounted.keys().any(|(project, kind, gone)| {
+                    gone == key
+                        && opens.iter().any(|(open, k, p)| {
+                            (k, p) == (kind, project)
+                                && file.listed_in(open, *k).is_none_or(|l| l.contains(key))
+                        })
+                })
+        });
+        file.reported = reported;
+        // 止まりがなくなった種類の、開いている判断待ちは失効させる。
+        let mut replaced: HashSet<&AttentionId> = HashSet::new();
+        for (open, kind, project) in &opens {
+            // その知らせに並べた止まりだけで決める。同じ種類の別の止まり（利用者が前に閉じた知らせのものなど）が
+            // 続いていても、並べた止まりがすべて解ければ閉じる。`reported` からは、解けた鍵がすぐ上で外れている。
+            // 並べた鍵が分からない知らせは、同じ企画と種類の止まりをどれも並べたものとして見る。
+            let listed = file.listed_in(open, *kind);
+            let own = |key: &String| {
+                listed.is_none_or(|keys| keys.contains(key) && file.reported.contains(key))
+            };
+            if plan
+                .held
+                .iter()
+                .any(|(p, k, key)| (k, p) == (kind, project) && own(key))
+            {
                 continue;
             }
             let uncounted: Vec<&str> = plan
                 .uncounted
                 .iter()
-                .filter(|((project, kind, _), _)| {
-                    parsed
-                        .as_ref()
-                        .is_some_and(|(k, p)| (k, p) == (kind, project))
-                })
+                .filter(|((p, k, key), _)| (k, p) == (kind, project) && own(key))
                 .map(|(_, why)| *why)
                 .collect();
-            let Some(list) = list else {
+            let Some(list) = groups.get(&(project, *kind)) else {
                 let reason = closed_reason(&open.ask, "止まりが解けた", &uncounted);
                 self.close_unneeded_stall(&open.id, &reason, now);
                 continue;
             };
-            let gone = !list.iter().any(|s| watch.file.reported.contains(&s.key));
-            if gone && list.iter().all(|s| s.kind != StallKind::Subagent) {
+            // 並べた止まりがすべて解けて別の止まりだけが残れば、閉じて出し直す（前の Track のカードに印が残らない
+            // ように）。行の文は題や時間で変わるので比べない。サブエージェントの鍵は、同じものでも当たる決まりが
+            // 変われば変わるので、ここでは決めない。
+            let gone = !list
+                .iter()
+                .any(|s| own(&s.key) && file.reported.contains(&s.key));
+            if gone && *kind != StallKind::Subagent {
                 let reason = closed_reason(&open.ask, "並べた止まりが解けた", &uncounted);
                 self.close_unneeded_stall(&open.id, &reason, now);
                 replaced.insert(&open.id);
@@ -1625,8 +1657,9 @@ impl Service {
                 continue;
             }
             let single = (list.len() == 1).then(|| list[0]);
+            let id = AttentionId(format!("{head}{:x}", now.unix_secs()));
             let item = AttentionItem {
-                id: AttentionId(format!("{head}{:x}", now.unix_secs())),
+                id: id.clone(),
                 kind: AttentionKind::Blocked,
                 status: AttentionStatus::Open,
                 ask: ask_text(kind, &list),
@@ -1663,18 +1696,16 @@ impl Service {
                         kind.name(),
                         list.len()
                     );
-                    watch
-                        .file
-                        .reported
-                        .extend(list.iter().map(|s| s.key.clone()));
-                    changed = true;
+                    let keys: BTreeSet<String> = list.iter().map(|s| s.key.clone()).collect();
+                    watch.file.reported.extend(keys.iter().cloned());
+                    watch.file.listed.insert(id, keys);
                 }
                 Err(error) => eprintln!(
                     "deck-service: 止まりの判断待ちを開けない（次の回に開き直す）: {error}"
                 ),
             }
         }
-        if changed {
+        if watch.file != before {
             watch.save();
         }
     }
@@ -2053,6 +2084,146 @@ mod tests {
                 round(&world, &StoredState::default(), 205);
                 assert!(open().is_empty());
             }
+        }
+    }
+
+    /// 見張りを1回通し、開いている判断待ちを返す。
+    fn round(service: &Service, world: &World, state: &StoredState, secs: i64) -> Vec<String> {
+        let open = || lock(&service.inner).store.state().unwrap().open_attention;
+        let state = StoredState {
+            open_attention: open(),
+            ..state.clone()
+        };
+        let plan = world.plan(&mut lock(&service.stall_watch), &state, at(secs));
+        service.report_stalls(&state, &plan, at(secs));
+        let asks = open().into_iter().map(|a| a.ask);
+        asks.map(|ask| ask.lines().skip(1).collect::<Vec<_>>().join("/"))
+            .collect()
+    }
+
+    fn close_reason(service: &Service, id: &AttentionId) -> String {
+        format!(
+            "{:?}",
+            lock(&service.inner).store.attention(id).unwrap().answer
+        )
+    }
+
+    fn open_id(service: &Service) -> AttentionId {
+        let open = lock(&service.inner).store.state().unwrap().open_attention;
+        assert_eq!(open.len(), 1);
+        open[0].id.clone()
+    }
+
+    /// 知らせは、並べた止まりだけで閉じる。利用者が閉じた知らせの Track がまだ始まっていなくても、別の Track の
+    /// 解けた知らせを残さず、次の止まりも黙らせない（#894）。前の版が開いた知らせ（`listed` がない）でも同じ。
+    #[test]
+    fn a_notice_follows_only_the_stalls_it_lists() {
+        for old_version in [false, true] {
+            let h = super::super::board_sync::tests::harness();
+            let service = &h.service;
+            let state = |ids: &[&str]| StoredState {
+                tracks: ids.iter().map(|id| track(id, Column::Todo, 1)).collect(),
+                ..StoredState::default()
+            };
+            let mut world = World::new();
+            // 前に知らせ直してあり、`secs` に送られたことにする。
+            let noticed = |world: &mut World, id: &str, secs: i64| {
+                let mut watch = lock(&service.stall_watch);
+                watch.file.nudged.insert(TrackId(id.into()), at(-60));
+                world.noticed.insert(TrackId(id.into()), at(secs));
+            };
+            noticed(&mut world, "a", 0);
+            assert!(round(service, &world, &state(&["a"]), 1800)[0].contains("「a」"));
+            service.close_stall(&open_id(service), at(1801));
+            // `a` の知らせ直しを待つ間に、`b` だけの知らせが開く。
+            noticed(&mut world, "a", 1900);
+            noticed(&mut world, "b", 0);
+            let asks = round(service, &world, &state(&["a", "b"]), 2100);
+            assert!(
+                asks[0].contains("「b」") && !asks[0].contains("「a」"),
+                "{asks:?}"
+            );
+            if old_version {
+                lock(&service.stall_watch).file.listed.clear();
+            }
+            assert_eq!(round(service, &world, &state(&["a", "b"]), 2400), asks);
+            let shown = open_id(service);
+            // `b` が始まれば閉じ、`c` が止まれば知らせる。閉じられた `a` は知らせ直さない。
+            assert!(round(service, &world, &state(&["a"]), 2700).is_empty());
+            assert!(close_reason(service, &shown).contains("止まりが解けた"));
+            assert!(round(service, &world, &state(&["a"]), 4200).is_empty());
+            noticed(&mut world, "a", 4300);
+            noticed(&mut world, "c", 0);
+            let asks = round(service, &world, &state(&["a", "c"]), 4500);
+            assert!(asks[0].contains("「c」"), "{asks:?}");
+        }
+    }
+
+    /// 前の知らせで数えなくなった止まりは、開き直した知らせの閉じる理由に出さない（#894）。
+    #[test]
+    fn an_uncounted_stall_of_the_last_notice_is_not_the_reason_of_the_next() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let day = 24 * 60 * 60;
+        let mut state = StoredState {
+            tracks: vec![
+                track("x", Column::InProgress, 1),
+                track("z", Column::InProgress, 2),
+            ],
+            sessions: vec![session("x1", SessionState::Failed)],
+            bindings: vec![bind("x1", "x"), bind("z1", "z")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.has_dot = false;
+        world.moved.insert(SessionId("x1".into()), at(0));
+        assert!(round(service, &world, &state, 3600)[0].contains("「x」"));
+        let first = open_id(service);
+        state.sessions.push(session("z1", SessionState::Failed));
+        world.moved.insert(SessionId("z1".into()), at(day));
+        assert_eq!(round(service, &world, &state, day + 3600).len(), 1);
+        assert_eq!(open_id(service), first);
+        let asks = round(service, &world, &state, 3 * day);
+        assert!(
+            asks[0].contains("「z」") && !asks[0].contains("「x」"),
+            "{asks:?}"
+        );
+        let why = close_reason(service, &first);
+        assert!(
+            why.contains("3日たった") && !why.contains("解けた"),
+            "{why}"
+        );
+        let second = open_id(service);
+        state.sessions.push(session("z2", SessionState::Working));
+        state.bindings.push(bind("z2", "z"));
+        assert!(round(service, &world, &state, 3 * day + 300).is_empty());
+        let why = close_reason(service, &second);
+        assert!(
+            why.contains("止まりが解けた") && !why.contains("3日"),
+            "{why}"
+        );
+        assert!(lock(&service.stall_watch).file.listed.len() <= 1);
+    }
+
+    /// 知らせた失敗を、あとから来た dot に知らせて待つ間も、解けたことにしない。
+    #[test]
+    fn a_reported_failure_stays_open_while_a_new_dot_is_told() {
+        let h = super::super::board_sync::tests::harness();
+        let state = StoredState {
+            tracks: vec![track("x", Column::InProgress, 1)],
+            sessions: vec![session("x1", SessionState::Failed)],
+            bindings: vec![bind("x1", "x")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.has_dot = false;
+        world.moved.insert(SessionId("x1".into()), at(0));
+        assert_eq!(round(&h.service, &world, &state, 3600).len(), 1);
+        let first = open_id(&h.service);
+        world.has_dot = true;
+        for minutes in (65..=120).step_by(5) {
+            round(&h.service, &world, &state, minutes * 60);
+            assert_eq!(open_id(&h.service), first, "{minutes}分");
         }
     }
 
