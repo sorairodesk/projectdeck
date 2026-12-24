@@ -424,6 +424,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 fetched.try_set(Some(Info {
                     session: response.session,
                     generated_at: response.generated_at,
+                    // 出すときに、今の値で置き換える。
                     online: true,
                 }));
             }
@@ -1493,18 +1494,22 @@ fn SessionComposer(
         });
     };
 
+    let paused = Signal::derive(move || {
+        info.with(|i| {
+            i.as_ref()
+                .is_some_and(|i| chat::paused_since(&i.session).is_some())
+        })
+    });
     view! {
         <QueuedMessages
             shared=shared
             owner=Signal::derive(move || Some(QueueOwner::Session(id.get_value())))
             reload=reload
+            // 更新のために止めた会話へは、更新が済んだら続きと一緒に渡す。
             stuck=Signal::derive(move || {
-                // 更新のために止めた会話へは、更新が済んだら続きと一緒に渡す。
-                let paused = info.with(|i| {
-                    i.as_ref().is_some_and(|i| chat::paused_since(&i.session).is_some())
-                });
-                !paused && (ended() || state.get() == Some(SessionState::Unknown))
+                !paused.get() && (ended() || state.get() == Some(SessionState::Unknown))
             })
+            paused=paused
         />
         <ReviewPending
             review=review

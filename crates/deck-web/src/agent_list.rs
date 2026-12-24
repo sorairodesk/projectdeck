@@ -1327,6 +1327,7 @@ mod tests {
             Group::Idle
         );
         let row = row("p", SessionState::Unknown, Some(NOW - 60));
+        assert_eq!(row_view(&row, &side, false, at(NOW), 0).class, "ses-idle");
         let badge = |offline| row_view(&row, &side, offline, at(NOW), 0).badge;
         assert_eq!((badge(false), badge(true)), (PAUSED_LABEL, "未確認"));
 

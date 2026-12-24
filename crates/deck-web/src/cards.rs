@@ -5,12 +5,13 @@
 //! 並べ方と文言は egui の deck-ui（`crates/deck-ui/src/ui/`）の `/` の画面に合わせる。
 
 use deck_api::{
-    AttentionItem, BindingTarget, BranchPush, CardTone, Column, Coordinator, FetchState, Freshness,
-    GitHubItem, IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview,
-    PrReviewId, PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
-    RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
-    Timestamp, TrackActor, TrackCard, TrackItem, TrackPlaces, TrackProvenance, TrackWorktree,
-    WeeklyTimeUse, WorkRef, WorktreeState, percent_encode, project_hue,
+    AgentSession, AttentionItem, BindingTarget, BranchPush, CardTone, Column, Coordinator,
+    FetchState, Freshness, GitHubItem, IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId,
+    MergeQueueState, PrReview, PrReviewId, PrReviewState, PrState, Priority, ProjectId,
+    ProjectRoute, ProjectSummary, RepoRef, RestartHandling, SessionId, SessionRole, SessionState,
+    SourceKind, StateSnapshot, Tag, Timestamp, TrackActor, TrackCard, TrackItem, TrackPlaces,
+    TrackProvenance, TrackWorktree, WeeklyTimeUse, WorkRef, WorktreeState, percent_encode,
+    project_hue,
 };
 
 use crate::chat;
@@ -1145,6 +1146,9 @@ pub fn project_dot<'a>(
         .or_else(|| coordinators.iter().find(|c| c.scope.is_empty()))
 }
 
+/// カードに出す候補のセッション（観測の時刻・ID・中身）。
+type Picked<'a> = (Option<Timestamp>, &'a SessionId, &'a AgentSession);
+
 /// Track に直接、またはつないだ Issue の作業に紐づくセッション（サービスがカードの状態を選ぶ範囲と同じ）。
 /// 作業のセッションに、出す再起動のあとの扱い（[`crate::agent_list::shown_restart`]）があれば、それも返す。
 fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> CardSessions {
@@ -1158,7 +1162,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
     let mut work = None;
     let mut chat = None;
     let mut paused = None;
-    let mut failed = false;
+    let mut failed = Vec::new();
     for binding in &snapshot.bindings {
         let bound = match &binding.target {
             BindingTarget::Track(id) => *id == card.track.id,
@@ -1182,18 +1186,29 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         };
         let observed = session.observed.as_ref().map(|o| o.at);
         if session.role != Some(SessionRole::Chat) {
-            if chat::paused_since(session).is_some() {
+            // 止めた作業がいくつもあれば、いちばん後に始めたもの。
+            if chat::paused_since(session).is_some()
+                && paused.is_none_or(|(_, _, other): Picked| other.started_at < session.started_at)
+            {
                 paused = Some((observed, &session.id, session));
             }
-            failed |= crate::agent_list::just_failed(snapshot, session, now);
+            if session.state == SessionState::Failed {
+                failed.push(session);
+            }
         }
         if latest.is_none_or(|(at, _, _)| at < observed) {
             *latest = Some((observed, &session.id, session));
         }
     }
-    // 更新のために止めた作業は、Deck が続きを頼む相手なので、前に終わった作業より先に選ぶ（止めたあとは観測の時刻が
-    // なくなり、新しさでは選べない）。ほかの作業が動いているか、だれも続けていない失敗があれば、そちらを出す。
-    let paused = paused.filter(|_| !failed && !card.activity.is_some_and(SessionState::in_turn));
+    // 更新のために止めた作業は、Deck が続きを頼む相手なので、終わった作業や手すきの作業より先に選ぶ（止めたあとは
+    // 観測の時刻がなくなり、新しさでは選べない）。ほかの作業が動いているか、だれも続けていない失敗があれば、
+    // そちらを出す。失敗を調べるのは重いので、止めた作業があるときだけにする。
+    let paused = paused.filter(|_| {
+        !card.activity.is_some_and(SessionState::in_turn)
+            && !failed
+                .iter()
+                .any(|session| crate::agent_list::just_failed(snapshot, session, now))
+    });
     let work = paused.or(work);
     let paused = paused.and_then(|(_, _, session)| chat::paused_since(session));
     let restart = work.and_then(|(_, _, session)| {
@@ -3335,6 +3350,18 @@ mod tests {
         state.bindings.push(bound);
         state.tracks[0].activity = Some(SessionState::Done);
         assert_eq!(shown(&state), (true, href("w")));
+
+        // 相談の会話は見ない。止めた作業がいくつもあれば、いちばん後に始めたものを出す。
+        let mut other = state.clone();
+        other.sessions[0].role = Some(SessionRole::Chat);
+        assert_eq!(shown(&other), (false, href("old")));
+        for (first, second, picked) in [(1, 2, "old"), (2, 1, "w")] {
+            let mut two = state.clone();
+            two.sessions[0].started_at = Some(Timestamp::from_unix_secs(first).unwrap());
+            two.sessions[1].started_at = Some(Timestamp::from_unix_secs(second).unwrap());
+            two.sessions[1].paused_for_update = Some(at());
+            assert_eq!(shown(&two), (true, href(picked)));
+        }
 
         // ほかの作業が動いているか、だれも続けていない失敗があれば、そちらを出す。
         state.tracks[0].activity = Some(SessionState::Working);
