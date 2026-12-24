@@ -6,8 +6,12 @@
 //! - 語は [`WORDS`]（大文字と小文字は区別しない、後ろに `:` があってもよい）。1つの語は、すぐ後ろの Issue
 //!   1つだけを指す（`Closes #1, #2` は #1 だけ）。
 //! - Issue は `#12`・`owner/repo#12`・Issue の URL。ほかのリポジトリを指すものは読まない。
+//! - 読むのは、本文で最初に閉じると書いた1つだけ（`Refs` と同じ）。1つの PR を2つの Issue の作業に付けると、PR の
+//!   link は1つの Track にしか付かないので、もう片方の Track が merge のあとも終わらない。
 //! - 例や引用として書いたものは読まない：コードの囲み、行の中のコード、引用（`>` と `<blockquote>`。更新の PR に
-//!   貼られる、ほかのリポジトリの変更の一覧など）、HTML のコメント（ひな形の説明）。
+//!   貼られる、ほかのリポジトリの変更の一覧など）、HTML のコメント（ひな形の説明）。Markdown のすべては読まない：
+//!   4字下げのコード、`<pre>`・`<code>`、属性の付いた `<blockquote>`、行をまたぐ行の中のコードは、ふつうの文として
+//!   読む。
 
 use deck_api::RepoRef;
 
@@ -18,8 +22,8 @@ const WORDS: [&str; 9] = [
 /// 除いた所に置く字。前後の語と番号がつながって読まれないように、空白にはしない。
 const CUT: &str = "`";
 
-/// `repo` の Issue のうち、本文が閉じると書いているものの番号（書いた順ではない）。
-pub(super) fn closing_numbers(repo: &RepoRef, body: &str) -> Vec<u32> {
+/// 本文が最初に閉じると書いている、`repo` の Issue の番号。
+pub(super) fn first_closing(repo: &RepoRef, body: &str) -> Option<u32> {
     let text = prose(&body.to_ascii_lowercase());
     let name = format!("{}/{}", repo.owner, repo.name).to_ascii_lowercase();
     let heads = [
@@ -27,7 +31,7 @@ pub(super) fn closing_numbers(repo: &RepoRef, body: &str) -> Vec<u32> {
         format!("{name}#"),
         format!("https://github.com/{name}/issues/"),
     ];
-    let mut found = Vec::new();
+    let mut first: Option<(usize, u32)> = None;
     for word in WORDS {
         for (start, _) in text.match_indices(word) {
             if text[..start].ends_with(joins_a_word) {
@@ -39,14 +43,17 @@ pub(super) fn closing_numbers(repo: &RepoRef, body: &str) -> Vec<u32> {
             if target.len() == rest.len() {
                 continue;
             }
-            found.extend(
-                heads
-                    .iter()
-                    .find_map(|head| number(target.strip_prefix(head)?)),
-            );
+            let issue = heads
+                .iter()
+                .find_map(|head| number(target.strip_prefix(head)?));
+            if let Some(issue) = issue
+                && first.is_none_or(|(at, _)| start < at)
+            {
+                first = Some((start, issue));
+            }
         }
     }
-    found
+    first.map(|(_, issue)| issue)
 }
 
 /// 頭の番号。後ろに字が続くもの（`#12a`）は番号ではない。
@@ -69,30 +76,59 @@ fn prose(body: &str) -> String {
     let mut kept = String::new();
     // 開いているコードの囲みの字と長さ。
     let mut fence: Option<(char, usize)> = None;
+    let mut comment = false;
     for line in body.lines() {
-        let text = line.trim_start();
+        let line = match (comment, line.split_once("-->")) {
+            (false, _) => line,
+            (true, Some((_, after))) => after,
+            (true, None) => continue,
+        };
+        comment = false;
+        kept.push('\n');
+        let text = after_list_mark(line);
         let mark = text.chars().next().filter(|c| matches!(c, '`' | '~'));
         let long = mark.map_or(0, |mark| text.chars().take_while(|c| *c == mark).count());
-        match (fence, mark) {
-            (Some((open, length)), _) => {
-                let closes = mark == Some(open) && long >= length;
-                if closes && text[long..].trim().is_empty() {
-                    fence = None;
-                }
+        if let Some((open, length)) = fence {
+            // 後ろに字のある行は、囲みを閉じない。
+            if mark == Some(open) && long >= length && text[long..].trim().is_empty() {
+                fence = None;
             }
-            // ` の囲みを始める行は、後ろに ` を持たない（持てば行の中のコード）。
-            (None, Some(mark)) if long >= 3 && !(mark == '`' && text[long..].contains('`')) => {
-                fence = Some((mark, long));
-            }
-            (None, _) if !text.starts_with('>') => {
-                kept.push_str(&without_code_spans(line));
-            }
-            (None, _) => {}
+            continue;
         }
-        kept.push('\n');
+        // ` の囲みを始める行は、後ろに ` を持たない（持てば行の中のコード）。
+        if let Some(mark) = mark
+            && long >= 3
+            && !(mark == '`' && text[long..].contains('`'))
+        {
+            fence = Some((mark, long));
+            continue;
+        }
+        if text.starts_with('>') {
+            continue;
+        }
+        let line = without_code_spans(line);
+        let (shown, open) = without_blocks(&line, "<!--", "-->");
+        kept.push_str(&shown);
+        comment = open;
     }
-    let kept = without_blocks(&kept, "<!--", "-->");
-    without_blocks(&kept, "<blockquote>", "</blockquote>")
+    without_blocks(&kept, "<blockquote>", "</blockquote>").0
+}
+
+/// 字下げと、箇条書きの印（`- `・`1. ` など）を外した行。
+fn after_list_mark(line: &str) -> &str {
+    let mut text = line.trim_start();
+    loop {
+        let digits = text.trim_start_matches(|c: char| c.is_ascii_digit());
+        let mark = if digits.len() < text.len() {
+            digits.strip_prefix(['.', ')'])
+        } else {
+            text.strip_prefix(['-', '*', '+'])
+        };
+        match mark.filter(|rest| rest.starts_with([' ', '\t'])) {
+            Some(rest) => text = rest.trim_start(),
+            None => return text,
+        }
+    }
 }
 
 /// 行の中のコード（同じ数の ` で囲んだ所）を除く。閉じていない ` は、ただの字とする。
@@ -127,15 +163,18 @@ fn ticks(text: &str) -> usize {
     text.len() - text.trim_start_matches('`').len()
 }
 
-/// `open` から次の `close` まで（なければ終わりまで）を除く。
-fn without_blocks(text: &str, open: &str, close: &str) -> String {
+/// `open` から次の `close` までを除いた文と、閉じていない `open` があって終わりまで除いたか。
+fn without_blocks(text: &str, open: &str, close: &str) -> (String, bool) {
     let mut kept = String::new();
     let mut rest = text;
     while let Some((before, inner)) = rest.split_once(open) {
         kept.push_str(before);
         kept.push_str(CUT);
-        rest = inner.split_once(close).map_or("", |(_, after)| after);
+        let Some((_, after)) = inner.split_once(close) else {
+            return (kept, true);
+        };
+        rest = after;
     }
     kept.push_str(rest);
-    kept
+    (kept, false)
 }
