@@ -426,6 +426,10 @@ fn update_holds(
 impl Service {
     /// 作業の始まっていない Todo の Track を、企画の dot に知らせる。定期の処理から呼ぶ。
     pub fn notify_todo_tracks(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() {
             return Ok(());
         }
@@ -490,7 +494,11 @@ impl Service {
                 }
                 hold.told = Some(now);
                 changed = true;
-                sent.push((dot, hold_text(*open, limit_of(project))));
+                sent.push((
+                    dot,
+                    self.repos_of_project(project),
+                    hold_text(*open, limit_of(project)),
+                ));
             }
             for (project, list) in &waiting {
                 let dot = coordinator_id(project);
@@ -540,14 +548,19 @@ impl Service {
                     .held
                     .remove(*project)
                     .map(|hold| (counts.get(*project).copied().unwrap_or(0), hold.limit));
-                sent.push((dot, notice_text(&listed, rest.len(), released)));
+                let repos = super::bot_send::distinct(
+                    now_tracks
+                        .iter()
+                        .flat_map(|t| super::bot_send::track_repos(t)),
+                );
+                sent.push((dot, repos, notice_text(&listed, rest.len(), released)));
             }
             if changed {
                 notices.save();
             }
         }
-        for (dot, text) in sent {
-            self.queue_dot_result(runtime.as_mut(), &dot, text);
+        for (dot, repos, text) in sent {
+            self.queue_dot_result(runtime.as_mut(), &dot, repos, text);
         }
         Ok(())
     }

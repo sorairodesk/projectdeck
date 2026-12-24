@@ -50,6 +50,7 @@ use deck_api::*;
 use deck_store::{QueueTarget, StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
+use super::bot_send::BotSent;
 use super::diff::session_repos;
 use super::dot_workers::WORKER_NOTICE;
 use super::{Service, is_ended, lock, tracks};
@@ -798,6 +799,10 @@ fn split_text(asked: &Asked) -> String {
 impl Service {
     /// 並列の作業のぶつかりを見張る。定期の処理から呼び、[`EVERY_SECS`] 秒より詰めない。
     pub fn watch_overlaps(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
@@ -871,7 +876,13 @@ impl Service {
             let mut runtime = lock(&self.runtime);
             for (project, text) in &plan.dot_notices {
                 eprintln!("deck-service: ぶつかりの見張り: {project} の dot にぶつかりを知らせる");
-                self.queue_dot_result(runtime.as_mut(), &coordinator_id(project), text.clone());
+                let repos = self.repos_of_project(project);
+                self.queue_dot_result(
+                    runtime.as_mut(),
+                    &coordinator_id(project),
+                    repos,
+                    text.clone(),
+                );
             }
         }
         self.report_overlaps(&state, &plan, now);
@@ -986,6 +997,12 @@ impl Service {
         );
         let opened = {
             let mut inner = lock(&self.inner);
+            // 頭で確かめてからここまでの間に停止していれば、開かずに次の回へ残す（#773）。
+            if !self.bot_running() {
+                drop(inner);
+                lock(&self.overlap_watch).forget_asked(&ask.key, &id);
+                return;
+            }
             self.record(&mut inner, now, DeckEvent::AttentionOpened(item))
         };
         match opened {
@@ -1075,8 +1092,7 @@ impl Service {
         sessions.insert(asked.later.session.clone());
         let text = stop_text(asked);
         for session in sessions {
-            let key = IdempotencyKey(format!("{}-{}", key.0, session.0));
-            if let Err(error) = self.tell_session(runtime, &session, &text, &key) {
+            if let Err(error) = self.tell_session(runtime, &session, &text) {
                 eprintln!(
                     "deck-service: ぶつかりの見張り: {session} に止まるよう知らせられない: {}",
                     error.message
@@ -1094,7 +1110,6 @@ impl Service {
         runtime: &mut dyn AgentRuntime,
         id: &SessionId,
         text: &str,
-        key: &IdempotencyKey,
     ) -> Result<(), ApiError> {
         // 届いている出来事を先に取り込み、今の状態で決める。
         self.pump_locked(runtime);
@@ -1105,28 +1120,22 @@ impl Service {
         {
             return Ok(());
         }
-        let target = QueueTarget::Session(id.clone());
-        if self.draining() {
-            self.hold_while_draining(target, text)?;
-            return Ok(());
+        // チェックポイントへ戻している間と、bot の停止中・リポジトリの保護中は、ためるだけにする（渡すときに確かめ
+        // 直す）。答えを受けて1度だけ知らせるので、ここで捨てると、待たせたことがセッションに伝わらない。
+        if self.ensure_not_restoring(id).is_ok() {
+            match self.bot_send_to_session(runtime, id, text, &[]) {
+                Ok(BotSent::Sent(_) | BotSent::Queued(_)) => return Ok(()),
+                // 届いたか分からないものは、送り直さない。
+                Ok(sent @ BotSent::Unconfirmed) => return sent.accepted(true).map(|_| ()),
+                Err(error) if error.kind == ApiErrorKind::Internal => return Err(error),
+                Ok(BotSent::Held) => {}
+                Err(error) => eprintln!(
+                    "deck-service: ぶつかりの見張り: {id} にすぐ渡せないので、順番待ちにためる: {}",
+                    error.message
+                ),
+            }
         }
-        // ターンの途中、ためた発言がある、チェックポイントへ戻している間は、順番待ちにためる（あとで
-        // 順番に渡る）。
-        if super::send_queue::session_busy(session.state)
-            || self.has_queued(&target)?
-            || self.ensure_not_restoring(id).is_err()
-        {
-            self.enqueue_message(target, text, key)?;
-            return Ok(());
-        }
-        if let Err(error) = runtime.send(id, text) {
-            eprintln!(
-                "deck-service: ぶつかりの見張り: {id} にすぐ渡せないので、順番待ちにためる: {error}"
-            );
-            self.enqueue_message(target, text, key)?;
-            return Ok(());
-        }
-        self.pump_locked(runtime);
+        self.put_bot_message(QueueTarget::Session(id.clone()), Vec::new(), text)?;
         Ok(())
     }
 
@@ -1147,7 +1156,8 @@ impl Service {
             );
             return Err("知らせる dot がいない".into());
         }
-        self.queue_dot_result(runtime, &id, split_text(asked));
+        let repos = self.repos_of_project(project);
+        self.queue_dot_result(runtime, &id, repos, split_text(asked));
         Ok(())
     }
 }
@@ -1314,6 +1324,34 @@ mod tests {
         has_dot: &dyn Fn(&ProjectId) -> bool,
     ) -> Plan {
         watch.plan(found, now, has_dot, &BTreeSet::new())
+    }
+
+    /// 調べているあいだに停止したら、組の判断待ちを開かず、聞いたとも覚えない（#773）。
+    #[test]
+    fn a_pause_while_looking_opens_no_pair_and_forgets_it() {
+        let h = super::super::board_sync::tests::harness();
+        let clash = clash("a", "b", "p");
+        let [earlier, later] = clash.sides;
+        let ask = PairAsk {
+            key: clash.key,
+            earlier,
+            later,
+            files: clash.files,
+            dot: None,
+            failed: None,
+        };
+        let open = || {
+            let state = lock(&h.service.inner).store.state().unwrap();
+            state.open_attention.len()
+        };
+        h.service.bot_test_pause_now();
+        h.service.open_pair(&ask, at(0));
+        assert_eq!(open(), 0);
+        assert!(lock(&h.service.overlap_watch).file.asked.is_empty());
+        assert_eq!(h.service.bot_drive().unwrap(), BotPhase::Paused);
+        h.service.bot_test_command(BotOperation::Resume);
+        h.service.open_pair(&ask, at(60));
+        assert_eq!(open(), 1);
     }
 
     #[test]

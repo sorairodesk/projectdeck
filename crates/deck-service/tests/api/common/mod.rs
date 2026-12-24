@@ -28,7 +28,7 @@ pub use deck_store::{
 pub use http_body_util::BodyExt;
 pub use serde::Serialize;
 pub use serde::de::DeserializeOwned;
-pub use std::collections::{HashMap, VecDeque};
+pub use std::collections::{HashMap, HashSet, VecDeque};
 pub use std::io::Read;
 pub use std::path::PathBuf;
 pub use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -65,6 +65,15 @@ pub struct RuntimeState {
     pub on_permission: Vec<DeckEvent>,
     /// 次の取り出しで渡す実行の記録（#160）。
     pub spans: Vec<TraceSpan>,
+    /// bot の仕事を受けたと記録された実行（#773）。
+    pub bot_work: Vec<SessionId>,
+    /// 今すぐ動かせないことにする実行（枠が空いていない、#773）。
+    pub no_room: bool,
+    /// 次の送信を、この失敗にする（渡していない）。
+    pub fail_send: Option<AgentError>,
+    /// 届いたか分からない失敗のあと、本物と同じくその実行に印を残す（[`AgentRuntime::write_unknown`]）。
+    pub keep_unknown: bool,
+    pub write_unknown: HashSet<SessionId>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -88,6 +97,10 @@ impl AgentRuntime for TestRuntime {
 
     fn live_sessions(&self) -> Vec<SessionId> {
         self.0.lock().unwrap().fake.live_sessions()
+    }
+
+    fn write_unknown(&self, id: &SessionId) -> bool {
+        self.0.lock().unwrap().write_unknown.contains(id)
     }
 
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
@@ -124,11 +137,26 @@ impl AgentRuntime for TestRuntime {
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
         let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_send.take() {
+            if state.keep_unknown && error == AgentError::DeliveryUnknown {
+                state.write_unknown.insert(id.clone());
+            }
+            return Err(error);
+        }
         let outcome = state.fake.send_with_images(id, text, images)?;
         state.seq += 1;
         let message = message(&id.0, state.seq, vec![text_block(text)]);
         state.pending.push_back(DeckEvent::MessageAppended(message));
         Ok(outcome)
+    }
+
+    fn mark_bot_work(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        self.0.lock().unwrap().bot_work.push(id.clone());
+        Ok(())
+    }
+
+    fn can_run_now(&self, _: &SessionId) -> bool {
+        !self.0.lock().unwrap().no_room
     }
 
     fn answer_permission(
@@ -625,30 +653,90 @@ pub fn harness_with_models(
     gh_accounts: GhAccounts,
     models: DefaultModels,
 ) -> Harness {
-    harness_over(
+    let limits = idle_stop_secs.map(|secs| PoolLimits {
+        max_live_processes: None,
+        idle_stop_secs: Some(secs),
+    });
+    harness_with_limits(
         store,
         dots_dir,
         work_folders,
-        idle_stop_secs,
+        limits,
         devices,
         gh_accounts,
         models,
-        None,
     )
 }
 
-/// `process` を渡すと、`TestRuntime` の代わりにその実行環境で動かす（偽の `claude` を本当に起動する試験）。
-#[allow(clippy::too_many_arguments)]
-fn harness_over(
+/// 同時に動かすプロセスの枠を決めた Harness。
+pub fn harness_with_limits(
     store: impl DeckStore + 'static,
     dots_dir: Option<PathBuf>,
     work_folders: bool,
-    idle_stop_secs: Option<u32>,
+    limits: Option<PoolLimits>,
     devices: Devices,
     gh_accounts: GhAccounts,
     models: DefaultModels,
-    process: Option<Box<dyn AgentRuntime>>,
 ) -> Harness {
+    build(
+        store,
+        Setup {
+            dots_dir,
+            work_folders,
+            limits,
+            devices,
+            gh_accounts,
+            models,
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: None,
+        },
+    )
+}
+
+/// ホストの観測口（起動の記録と、前の Service の実行の観測）を渡して組み立てる。
+pub fn harness_on_host(
+    store: impl DeckStore + 'static,
+    host: Arc<dyn deck_service::HostObserver>,
+) -> Harness {
+    build(
+        store,
+        Setup {
+            dots_dir: None,
+            work_folders: false,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels::default(),
+            host,
+            process: None,
+        },
+    )
+}
+
+struct Setup {
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    limits: Option<PoolLimits>,
+    devices: Devices,
+    gh_accounts: GhAccounts,
+    models: DefaultModels,
+    host: Arc<dyn deck_service::HostObserver>,
+    /// `Some` なら、`TestRuntime` の代わりにこの実行環境で動かす（偽の `claude` を本当に起動する試験）。
+    process: Option<Box<dyn AgentRuntime>>,
+}
+
+fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
+    let Setup {
+        dots_dir,
+        work_folders,
+        limits,
+        devices,
+        gh_accounts,
+        models,
+        host,
+        process,
+    } = setup;
+    let idle_stop_secs = limits.and_then(|limits| limits.idle_stop_secs);
     let runtime = TestRuntime::default();
     let agents = SharedAgents::default();
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
@@ -680,14 +768,10 @@ fn harness_over(
     let github = TestGitHub::default();
     let drafter = FakeIdeaDrafter::default();
     let picker = deck_agent::FakeWeeklyPicker::default();
-    let process: Box<dyn AgentRuntime> = match (process, idle_stop_secs) {
+    let process: Box<dyn AgentRuntime> = match (process, limits) {
         (Some(process), _) => process,
         (None, None) => Box::new(runtime.clone()),
-        (None, Some(secs)) => {
-            let limits = PoolLimits {
-                max_live_processes: None,
-                idle_stop_secs: Some(secs),
-            };
+        (None, Some(limits)) => {
             let clock = clock.clone();
             let host = HostId("deck-server".into());
             Box::new(
@@ -738,6 +822,7 @@ fn harness_over(
             vault_exclude_names: vec!["company".into()],
             devices,
             gh_accounts,
+            host,
         })
         .unwrap(),
     );
@@ -761,15 +846,18 @@ fn harness_over(
 
 /// `process` の実行環境で動かす Harness。
 pub fn harness_on(process: Box<dyn AgentRuntime>) -> Harness {
-    let harness = harness_over(
+    let harness = build(
         MemoryStore::default(),
-        None,
-        false,
-        None,
-        Devices::none(),
-        GhAccounts::default(),
-        DefaultModels::default(),
-        Some(process),
+        Setup {
+            dots_dir: None,
+            work_folders: false,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels::default(),
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: Some(process),
+        },
     );
     harness.service.poll_works().unwrap();
     harness
@@ -1370,4 +1458,122 @@ pub fn card_of(state: &StateSnapshot, issue: u32) -> TrackCard {
         .find(|card| card.track.links.iter().any(|link| link.item == wanted))
         .unwrap_or_else(|| panic!("#{issue} の Track がない"))
         .clone()
+}
+
+/// bot を止める（#773）。引き渡しのない停止で、停止済みまで進むかは見ない。
+pub fn pause_bot(h: &Harness) {
+    pause_bot_on(&h.service);
+}
+
+/// [`pause_bot`] を、サービスだけで行う（処理の途中に差し込むため）。
+pub fn pause_bot_on(service: &Service) {
+    let mut command = bot_command(service, BotOperation::Pause);
+    command.handoff_mode = Some(BotHandoffMode::Without);
+    run_bot_command(service, command);
+    assert!(!service.bot_running());
+}
+
+/// 停止ポートを、今あるすべてのセッションの実行を登録したものにする。`alive` の1つだけは動いていて、
+/// ほかは終わったと確かめられる。
+pub fn register_sessions(h: &Harness, alive: Option<&SessionId>) {
+    register_sessions_on(&h.service, alive);
+}
+
+pub fn register_sessions_on(service: &Arc<Service>, alive: Option<&SessionId>) {
+    let port = deck_agent::StopPort::new(0);
+    for session in service.snapshot().unwrap().sessions {
+        port.register(deck_agent::Registration {
+            execution_id: session.id.0.clone(),
+            role: "work".into(),
+            started_by: deck_agent::StartedBy::Bot,
+            bot_work: false,
+            scope_digest: deck_agent::scope_digest(&["/tmp/ws-work", &session.id.0]),
+            supervision: deck_agent::Supervision::ExecutionUnit,
+            supervisor: if alive == Some(&session.id) {
+                deck_agent::FakeSupervisor::alive()
+            } else {
+                deck_agent::FakeSupervisor::exited()
+            },
+        })
+        .unwrap();
+    }
+    service.set_bot_stop_port(port);
+}
+
+/// 停止を終わらせて（動いていた実行がすべて終わったと確かめられたことにする）から、再開する。
+pub fn resume_bot(h: &Harness) {
+    register_sessions(h, None);
+    h.service.bot_drive().unwrap();
+    let mut command = bot_command(&h.service, BotOperation::Resume);
+    command.confirm = true;
+    run_bot_command(&h.service, command);
+    assert!(h.service.bot_running());
+}
+
+/// 停止の途中で取り消す。終わったと確かめられなかった実行の範囲は、保護として残る。
+pub fn cancel_bot_pause(h: &Harness) {
+    cancel_bot_pause_on(&h.service);
+}
+
+/// [`cancel_bot_pause`] を、サービスだけで行う（処理の途中に差し込むため）。
+pub fn cancel_bot_pause_on(service: &Service) {
+    service.bot_drive().unwrap();
+    let status = service.bot_status().unwrap();
+    let mut command = bot_command(service, BotOperation::CancelPause);
+    command.confirm = true;
+    command.stop_generation = Some(status.generation);
+    run_bot_command(service, command);
+    assert!(service.bot_running());
+}
+
+fn run_bot_command(service: &Service, command: BotControlCommand) {
+    try_bot_command(service, command).unwrap();
+}
+
+pub fn try_bot_command(
+    service: &Service,
+    command: BotControlCommand,
+) -> Result<BotControlResponse, ApiError> {
+    let owner = deck_service::BotActor::Owner("deck".into());
+    service.bot_command(&owner, "web", command)
+}
+
+/// 停止を取り消したあとの保留を、所有者として全部解除する。1つでも断られたら、その理由を返す。
+pub fn resolve_bot_holds(h: &Harness) -> Result<(), ApiError> {
+    for held in h.service.bot_status().unwrap().unresolved {
+        let mut command = bot_command(&h.service, BotOperation::ResolveLocalHold);
+        command.hold_id = held.item_id;
+        command.stop_generation = held.origin_generation;
+        command.evidence_ref = Some("実行の終わりを見た".into());
+        try_bot_command(&h.service, command)?;
+    }
+    Ok(())
+}
+
+pub fn bot_command(service: &Service, op: BotOperation) -> BotControlCommand {
+    let revision = service.bot_status().unwrap().revision;
+    BotControlCommand {
+        op,
+        request_id: format!("bot-{revision}"),
+        expected_revision: revision,
+        stop_generation: None,
+        reason: None,
+        note: None,
+        handoff_mode: None,
+        scopes: Vec::new(),
+        handoff_id: None,
+        operation_id: None,
+        hold_id: None,
+        execution_id: None,
+        execution_generation: None,
+        run_id: None,
+        run_attempt: None,
+        approval_id: None,
+        approval_kind: None,
+        evidence_ref: None,
+        link: None,
+        confirm: false,
+        grant_operation: None,
+        subject: None,
+    }
 }

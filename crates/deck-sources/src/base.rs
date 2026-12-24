@@ -25,12 +25,15 @@ pub struct Fetched<T> {
 /// 取得の失敗。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
-    /// コマンド（`gh`、`claude`）が見つからない、または起動できない。
+    /// コマンド（`gh`、`claude`）が見つからない、起動できない、または相手に接続できない。何も届いていない。
     Unavailable(String),
     /// コマンドが失敗した、または応答が想定の形でない。
     Failed(String),
     /// 認証が切れている。
     Unauthorized(String),
+    /// 書き込みが断られ、反映されないと分かっている（GitHub の 408 以外の 4xx、GraphQL の権限・対象なし・条件の
+    /// 不成立、送る前の読み取りの失敗）。書き込みだけが返す。結果の分からない失敗は [`SourceError::Failed`]。
+    Refused(String),
 }
 
 impl fmt::Display for SourceError {
@@ -39,6 +42,7 @@ impl fmt::Display for SourceError {
             SourceError::Unavailable(message) => write!(f, "取得元を使えない: {message}"),
             SourceError::Failed(message) => write!(f, "取得に失敗した: {message}"),
             SourceError::Unauthorized(message) => write!(f, "認証が必要: {message}"),
+            SourceError::Refused(message) => write!(f, "断られた: {message}"),
         }
     }
 }
@@ -51,7 +55,8 @@ impl SourceError {
         match self {
             SourceError::Unavailable(message)
             | SourceError::Failed(message)
-            | SourceError::Unauthorized(message) => message,
+            | SourceError::Unauthorized(message)
+            | SourceError::Refused(message) => message,
         }
     }
 
@@ -61,6 +66,7 @@ impl SourceError {
             SourceError::Unavailable(message) => SourceError::Unavailable(f(message)),
             SourceError::Failed(message) => SourceError::Failed(f(message)),
             SourceError::Unauthorized(message) => SourceError::Unauthorized(f(message)),
+            SourceError::Refused(message) => SourceError::Refused(f(message)),
         }
     }
 }

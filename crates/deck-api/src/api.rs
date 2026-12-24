@@ -162,6 +162,7 @@ macro_rules! lanes {
 }
 
 mod attention;
+mod bot_control;
 mod devices;
 mod dot;
 mod ideas;
@@ -177,6 +178,7 @@ mod ui_pick;
 mod vault;
 
 pub use attention::AttentionRoute;
+pub use bot_control::BotControlRoute;
 pub use devices::DeviceRoute;
 pub use dot::DotRoute;
 pub use ideas::IdeaRoute;
@@ -206,6 +208,7 @@ lanes! {
     Devices(DeviceRoute) = "devices",
     MergeQueue(MergeQueueRoute) = "merge_queue",
     Vault(VaultRoute) = "vault",
+    BotControl(BotControlRoute) = "bot_control",
 }
 
 /// 失敗の種類。
@@ -392,13 +395,13 @@ mod tests {
         }
     }
 
-    /// 区画は14。ルートの件数はここに書かない（ルートを足す PR が区画のファイルだけで済むように）。
+    /// 区画は15。ルートの件数はここに書かない（ルートを足す PR が区画のファイルだけで済むように）。
     #[test]
     fn lane_names_are_unique() {
         let mut lanes = HashSet::new();
         for route in Route::all() {
             lanes.insert(route.lane());
         }
-        assert_eq!(lanes.len(), 14);
+        assert_eq!(lanes.len(), 15);
     }
 }

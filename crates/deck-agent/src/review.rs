@@ -103,6 +103,9 @@ pub struct PrVerdict {
 }
 
 /// 独立したレビュー担当として PR を読み、merge してよい内容かを判断する。deck-service のテストは差し替えた実装を使う。
+///
+/// レビュー担当は書き込みの道具を持たないので、bot の停止中も動かし、停止の確認対象にしない（#773）。書き込める
+/// 担当を足すときは、停止ポートへの登録（統括 bot の実行と同じ扱い）が要る。
 pub trait PrReviewer: Send + Sync {
     /// 終わるまで返らないので、呼ぶ側は別のスレッドで呼ぶ。
     fn review(&self, request: &PrReviewRequest) -> Result<PrVerdict, AgentError>;

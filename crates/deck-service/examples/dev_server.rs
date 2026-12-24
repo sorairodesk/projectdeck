@@ -96,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vault_exclude_names: Vec::new(),
         devices: deck_service::Devices::none(),
         gh_accounts: Default::default(),
+        host: Arc::new(deck_service::UnwiredHostObserver),
     })?);
     // Idea の判定（#163）は決まった勧めを返し、`claude` も GitHub も呼ばない。
     let judge = deck_agent::FakeIdeaJudge::default();

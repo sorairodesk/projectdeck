@@ -182,6 +182,9 @@ impl LaunchSpec {
     fn new(role: SessionRole, cwd: PathBuf) -> Self {
         Self {
             role,
+            started_by: crate::StartedBy::default(),
+            bot_work: false,
+            bot_repos: Vec::new(),
             cwd,
             start: StartFrom::New,
             prompt: None,

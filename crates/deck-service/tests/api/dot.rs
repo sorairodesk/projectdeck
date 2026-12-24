@@ -2639,6 +2639,48 @@ fn reads_of(h: &Harness, number: u32) -> usize {
     pr_reads(h).iter().filter(|(_, n)| *n == number).count()
 }
 
+/// #773：停止中も PR の読み直しと取り直しは動くが、知らせは送らず、知らせ済みにもしない。再開後の回に
+/// 1回だけ届く。
+#[tokio::test]
+async fn pr_notices_found_while_the_bot_is_paused_are_told_once_after_the_resume() {
+    let (h, sessions) = prs_being_written().await;
+    pause_bot(&h);
+    set_github_pr(&h, |pr| {
+        pr.head_sha = Some("head1b".into());
+        pr.ci = Some(CiState::Failed);
+    });
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(stored_pr(&h).ci, Some(CiState::Failed), "読んで記録はする");
+    assert_eq!(ci_failures_told(&h, &sessions[0]), 0);
+    resume_bot(&h);
+    h.service.advance_merge_queue().unwrap();
+    h.service.advance_merge_queue().unwrap();
+    assert_eq!(ci_failures_told(&h, &sessions[0]), 1);
+}
+
+/// #773：停止中の取り直しで見つけた merge は、再開後に、作業の終わりの確かめ・次の知らせの順で1回ずつ届く。
+#[tokio::test]
+async fn a_merge_found_while_the_bot_is_paused_is_told_once_in_order_after_the_resume() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    start_with_difference(&h, &app).await;
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+    pause_bot(&h);
+    refetched(&h, work_with_pr(7, PrState::Merged)).await;
+    h.service.poll_work_prs().unwrap();
+    notice_round(&h);
+    assert!(converge_notices(&h).is_empty());
+    assert!(next_notices(&h).is_empty());
+    resume_bot(&h);
+    notice_round(&h);
+    notice_round(&h);
+    let notices = converge_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let check = notices[0].find("作業の終わりの確かめ").unwrap();
+    let next = notices[0].find("この作業で次にすることがあれば");
+    assert!(next.is_some_and(|next| check < next), "{}", notices[0]);
+    assert_eq!(next_notices(&h).len(), 1);
+}
+
 /// 1つの PR が読めなくても、ほかの PR は読んで記録する。読めなかった PR は次の回も読む。
 #[tokio::test]
 async fn a_pr_that_cannot_be_read_does_not_stop_the_others() {
@@ -2931,6 +2973,71 @@ struct BrokenChecks;
 impl deck_service::FailedChecks for BrokenChecks {
     fn failed_checks(&self, _: &RepoRef, _: &str) -> Result<deck_service::CheckResults, String> {
         Err("gh: boom".into())
+    }
+}
+
+/// 読んでいる間に1回だけ何かを差し込む偽物。落ちた検査はいつも同じ。
+#[derive(Default)]
+struct HookedChecks(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl deck_service::FailedChecks for HookedChecks {
+    fn failed_checks(
+        &self,
+        repo: &RepoRef,
+        head: &str,
+    ) -> Result<deck_service::CheckResults, String> {
+        let hook = self.0.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        SameChecks.failed_checks(repo, head)
+    }
+}
+
+/// CI の失敗を調べている間に停止・保護が入ったら、直しを止めた判断待ちは開かず、再開後（保護の
+/// 解除のあと）に1件だけ開く（#773）。
+#[tokio::test]
+async fn a_pause_while_reading_the_failed_checks_opens_no_fix_stop_until_it_is_over() {
+    for protected in [false, true] {
+        let settings = deck_service::FixLoopSettings {
+            max_rounds: 1,
+            max_minutes: 120,
+        };
+        let checks = Arc::new(HookedChecks::default());
+        let (h, session, mut work) = fix_loop_harness(settings, Some(checks.clone())).await;
+        ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        assert!(fix_stops(&h.state().await).is_empty());
+        let service = h.service.clone();
+        *checks.0.lock().unwrap() = Some(Box::new(move || {
+            if protected {
+                register_sessions_on(&service, Some(&session));
+            }
+            pause_bot_on(&service);
+            if protected {
+                cancel_bot_pause_on(&service);
+            }
+        }));
+        ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+        assert!(checks.0.lock().unwrap().is_none(), "差し込めていない");
+        for _ in 0..3 {
+            h.service.advance_merge_queue().unwrap();
+        }
+        assert!(fix_stops(&h.state().await).is_empty(), "保護 {protected}");
+        if protected {
+            // 終わったと確かめられないうちは解除できず、終わっても自動では解除しない。
+            assert!(resolve_bot_holds(&h).is_err());
+            register_sessions(&h, None);
+            h.service.bot_drive().unwrap();
+            h.service.advance_merge_queue().unwrap();
+            assert!(fix_stops(&h.state().await).is_empty());
+            resolve_bot_holds(&h).unwrap();
+        } else {
+            resume_bot(&h);
+        }
+        for _ in 0..3 {
+            h.service.advance_merge_queue().unwrap();
+        }
+        assert_eq!(fix_stops(&h.state().await).len(), 1);
     }
 }
 
@@ -5303,6 +5410,61 @@ async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_aga
     assert!(
         told[0].contains("rollback") && told[0].contains("聞き直して"),
         "{told:?}"
+    );
+}
+
+/// bot（dot）が起こす作業の起動元は、最初に動く前に保存する（#773）。起こしたセッションの ID は起動の前に決まり、
+/// その行が保存されている。利用者が手で起こしたセッション（同じプロバイダー）には起動元の行を作らない。
+#[tokio::test]
+async fn a_bot_started_session_has_its_origin_saved_before_it_runs() {
+    use deck_store::{BotControlStore, BotTable};
+    let location = |dir: &tempfile::TempDir| StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, manual) = {
+        let (h, app) = dot_harness(SqliteStore::open(location(&dir)).unwrap()).await;
+        let track = card_of(&h.state().await, 1).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        let started = written(&app, "start_track_session", start).await;
+        let worker = SessionId(started["session"].as_str().unwrap().into());
+        // 起動に渡した ID が、保存した起動元の ID と同じ（起動の前に ID を決めている）。
+        let Some(RuntimeCall::Start(spec)) = h.runtime.calls().pop() else {
+            panic!("起動していない");
+        };
+        assert_eq!(spec.session_id.as_ref(), Some(&worker));
+        let manual = h.start(SessionRole::Work, "own").await.session.id;
+        (worker, manual)
+    };
+    // 再起動のあと（保存を開き直す）も、bot の起動元だけが残り、手動のセッションには行がない。
+    let store = SqliteStore::open(location(&dir)).unwrap();
+    let origins = store.bot_docs(BotTable::SessionOrigins).unwrap();
+    let ids: Vec<&str> = origins.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, [worker.0.as_str()]);
+    assert!(!ids.contains(&manual.0.as_str()));
+    assert!(
+        origins[0].1.contains("\"bot\":\"project-p\""),
+        "{origins:?}"
+    );
+}
+
+/// 起動元を保存できないときは、セッションを起こさない（bot 所有を判別できないセッションを作らない）。
+#[tokio::test]
+async fn a_bot_start_is_refused_when_its_origin_cannot_be_saved() {
+    let mut store = MemoryStore::default();
+    store.fail_session_origin_writes = true;
+    let (h, app) = dot_harness(store).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", start).await;
+    assert!(is_error, "{text}");
+    assert!(
+        !h.runtime
+            .calls()
+            .iter()
+            .any(|call| matches!(call, RuntimeCall::Start(_))),
+        "起動元を保存できないのに起こした"
     );
 }
 

@@ -1,6 +1,7 @@
 //! 準拠テストの見本の値と、Schema を書き出す型の一覧。値はすべて架空（実データではない）。
 
 mod attention;
+mod bot_control;
 mod calibration;
 mod devices;
 mod dot;
@@ -40,6 +41,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
     schemas.extend(ui_pick::root_schemas());
     schemas.extend(vault::root_schemas());
     schemas.extend(calibration::root_schemas());
+    schemas.extend(bot_control::root_schemas());
     schemas
 }
 
@@ -731,5 +733,6 @@ pub fn cases() -> Vec<Case> {
     cases.extend(ui_pick::cases());
     cases.extend(vault::cases());
     cases.extend(calibration::cases());
+    cases.extend(bot_control::cases());
     cases
 }

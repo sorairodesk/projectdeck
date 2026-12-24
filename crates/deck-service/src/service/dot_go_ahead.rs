@@ -79,6 +79,10 @@ impl Service {
         }
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
+        // bot 一時停止（#773）：停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let session = inner
             .store
             .coordinators()?
@@ -156,6 +160,7 @@ impl Service {
                     self.queue_dot_result(
                         runtime,
                         &coordinator,
+                        Vec::new(),
                         "［Deck からの答えの知らせ］利用者は「使っていいよ」を選びましたが、印を立てる携帯が設定にないので、ON になっていません。頼まれていない作業は始めないでください。".into(),
                     );
                 }
@@ -169,7 +174,8 @@ impl Service {
         let Some(coordinator) = asker(&item.id) else {
             return Ok(());
         };
-        self.queue_dot_result(runtime, &coordinator, go_ahead_notice(item.answer.as_ref()));
+        let text = go_ahead_notice(item.answer.as_ref());
+        self.queue_dot_result(runtime, &coordinator, Vec::new(), text);
         Ok(())
     }
 
@@ -209,7 +215,8 @@ impl Service {
             closed
         };
         for coordinator in closed {
-            self.queue_dot_result(runtime, &coordinator, go_ahead_notice(Some(&answer)));
+            let text = go_ahead_notice(Some(&answer));
+            self.queue_dot_result(runtime, &coordinator, Vec::new(), text);
         }
         Ok(())
     }

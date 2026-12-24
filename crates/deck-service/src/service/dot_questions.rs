@@ -654,6 +654,10 @@ impl Service {
         let ask = parse_ask(input, now, &self.dot_asker(coordinator))?;
         let note = ask_note(&ask);
         let mut inner = lock(&self.inner);
+        // bot 一時停止（#773）：停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let mine = |id: &AttentionId| asker(id).as_ref() == Some(coordinator);
         let Prepared {
             waiting,
@@ -795,7 +799,8 @@ impl Service {
     /// 閉じた dot の質問の答えを、頼んだ dot に送る。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn deliver_dot_answer(&self, runtime: &mut dyn AgentRuntime, item: &AttentionItem) {
         if let Some((coordinator, text)) = self.dot_answer_notice(item) {
-            self.queue_dot_result(runtime, &coordinator, text);
+            let repos = self.repos_of_attention(item);
+            self.queue_dot_result(runtime, &coordinator, repos, text);
         }
     }
 

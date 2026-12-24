@@ -18,6 +18,7 @@ use crate::check_model;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite, TrackRecord};
 use serde_json::{Map, Value, json};
 
+use super::bot_send::BotSent;
 use super::*;
 
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
@@ -510,6 +511,10 @@ pub(super) fn dot_requester(
         .map(|r| r.id))
 }
 
+/// 送ったが、届いたか分からないときの状態と、確かめ方。
+const UNCONFIRMED: &str = "unconfirmed";
+const UNCONFIRMED_SEND: &str = "ただし、届いたか分かりません。同じ指示を送り直さず、read_session で相手の会話を見て、届いたかを確かめてください。";
+
 /// 答えの結果を dot に知らせる文。
 fn dot_write_report(
     item: &AttentionItem,
@@ -538,6 +543,9 @@ fn dot_write_report(
                 reason => reason,
             };
             format!("断られました。何も行っていません。理由: {reason}")
+        }
+        (_, Ok((_, Some(result)))) if result["status"] == UNCONFIRMED => {
+            format!("許可され、送りました。{UNCONFIRMED_SEND}")
         }
         (_, Ok((_, result))) => {
             let verb = match edited {
@@ -760,7 +768,15 @@ impl Service {
         tool: &str,
         input: &Value,
     ) -> Result<Value, ApiError> {
+        // bot 一時停止（#773）：統括 bot の書き込み（承認の起票を含む）は、停止中は受けない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let mut runtime = lock(&self.runtime);
+        // `runtime` を待つ間に停止していれば、作業を始める前の判断待ち（予算やアカウント）も出さない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let scope = self.coordinator_scope(coordinator)?;
         let resolved = self.resolve_dot_write(coordinator, scope.as_ref(), tool, input)?;
         let (write, gate, projects, ask, work) = match resolved {
@@ -795,6 +811,10 @@ impl Service {
             // 取得も Track を書くので、読んでから記録するまで `inner` を持つ。
             let now = self.clock.now();
             let mut inner = lock(&self.inner);
+            // 承認の要らない書き込みかを調べる間に、停止していることがある。
+            if !self.bot_running() {
+                return Err(super::bot_control::fenced());
+            }
             let (value, events, moves, records) =
                 self.track_dot_write(&inner, &write, Some(coordinator), now)?;
             let events = batch(&inner, now, events)?;
@@ -1361,6 +1381,10 @@ impl Service {
 
     /// dot が送れるセッション。Deck が持つ、統括 dot でないもの。
     pub(super) fn dot_send_target(&self, id: &SessionId) -> Result<AgentSession, ApiError> {
+        // bot 一時停止（#773）：統括 bot から作業セッションへの新規の指示は、停止中は送らない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let session = self.owned_session(id)?;
         if session.role == Some(SessionRole::Coordinator) {
             return Err(api_error(
@@ -1382,6 +1406,10 @@ impl Service {
         let now = self.clock.now();
         let preview = serde_json::to_string_pretty(write).map_err(internal)?;
         let mut inner = lock(&self.inner);
+        // bot 一時停止（#773）：停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let session = inner
             .store
             .coordinators()?
@@ -1514,7 +1542,8 @@ impl Service {
                 &closed,
                 &self.via_note(&item.id),
             );
-            self.queue_dot_result(runtime, &coordinator, report);
+            let repos = self.repos_of_attention(&item);
+            self.queue_dot_result(runtime, &coordinator, repos, report);
         }
         closed.map(|(item, _)| item)
     }
@@ -1754,7 +1783,12 @@ impl Service {
                         model: model.clone(),
                         effort: *effort,
                     },
-                    host.as_ref(),
+                    super::sessions::StartOptions {
+                        host: host.as_ref(),
+                        // 起動元（bot）は、最初に動く前に保存する。
+                        bot_origin: requester,
+                        started_by: StartedBy::Bot,
+                    },
                 )?;
                 if let Some(dot) = requester {
                     self.assign_worker(&response.session.id, dot);
@@ -1765,22 +1799,31 @@ impl Service {
             DotWrite::SendMessage { session, text } => {
                 self.dot_send_target(session)?;
                 // 送ったあとの出来事で知らせられるように、先に覚える。
+                let before = lock(&self.dot_workers).dot_of(session);
                 if let Some(dot) = requester {
                     self.assign_worker(session, dot);
                 }
-                // 作業フォルダの worktree をチェックポイントへ戻している間は送らない。
-                self.ensure_not_restoring(session)?;
-                // ドレインの間は渡さずにためる（切り替えたあとの版が渡す）。
-                if self.draining() {
-                    let target = deck_store::QueueTarget::Session(session.clone());
-                    self.hold_while_draining(target, text)?;
-                    return Ok(done(json!({ "session": session, "queued": true })));
+                // 相手が作業中か、ドレインの間は、ためておいてあとで渡す。
+                let sent = self.bot_send_to_session(runtime, session, text, &[])?;
+                // 停止か保護で渡していないので、節目の知らせ先も変えない。
+                if sent == BotSent::Held {
+                    self.restore_worker(session, before.as_ref());
                 }
-                // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
-                self.revive_if_unknown(runtime, session)?;
-                runtime.send(session, text).map_err(agent_error)?;
-                self.pump_locked(runtime);
-                Ok(done(json!({ "session": session })))
+                // 届いたか分からない送信は、もう送り直さない。失敗にすると判断待ちが開いたまま残り、もう一度の
+                // 許可で二重に送るので、行ったものとして閉じ、確かめ方を返す。
+                if matches!(sent, BotSent::Unconfirmed) {
+                    return Ok(json!({
+                        "status": UNCONFIRMED,
+                        "session": session,
+                        "message": UNCONFIRMED_SEND,
+                    }));
+                }
+                let sent = sent.accepted(self.bot_running())?;
+                Ok(done(if sent.queued {
+                    json!({ "session": session, "queued": true })
+                } else {
+                    json!({ "session": session })
+                }))
             }
             DotWrite::EnqueuePr {
                 project,

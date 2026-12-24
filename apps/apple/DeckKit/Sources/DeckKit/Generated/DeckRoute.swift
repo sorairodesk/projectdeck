@@ -151,6 +151,10 @@ public enum DeckRoute: CaseIterable, Sendable {
     case listVaultTags
     case getVaultTag
 
+    // MARK: - bot_control
+    case getBotControl
+    case postBotControl
+
     public var name: String {
         switch self {
         // MARK: - state
@@ -300,6 +304,10 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getVaultLinks: return "get_vault_links"
         case .listVaultTags: return "list_vault_tags"
         case .getVaultTag: return "get_vault_tag"
+
+        // MARK: - bot_control
+        case .getBotControl: return "get_bot_control"
+        case .postBotControl: return "post_bot_control"
         }
     }
 
@@ -452,6 +460,10 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getVaultLinks: return "GET"
         case .listVaultTags: return "GET"
         case .getVaultTag: return "GET"
+
+        // MARK: - bot_control
+        case .getBotControl: return "GET"
+        case .postBotControl: return "POST"
         }
     }
 
@@ -605,6 +617,10 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getVaultLinks: return "/v2/projects/{project}/vault/links"
         case .listVaultTags: return "/v2/projects/{project}/vault/tags"
         case .getVaultTag: return "/v2/projects/{project}/vault/tag"
+
+        // MARK: - bot_control
+        case .getBotControl: return "/v2/bot-control"
+        case .postBotControl: return "/v2/bot-control"
         }
     }
 }

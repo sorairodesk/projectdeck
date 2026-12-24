@@ -53,6 +53,7 @@ mod progress;
 mod redact;
 mod screen;
 mod service;
+mod service_lock;
 mod terminal;
 mod tunnel;
 mod view;
@@ -111,6 +112,7 @@ pub use service::{
     RunningRelease, SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use service::{IconSuggest, RepoAbout};
+pub use service_lock::{ServiceLock, hold_service_lock};
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
 pub use service::apply_work_harness;
 pub use service::{
@@ -123,6 +125,11 @@ pub use service::{
     is_unprocessable,
 };
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
+// bot 一時停止（#773）の外部口と操作者。
+pub use service::{
+    BotActor, HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost,
+    PartitionRegistry, RunObservation, RunSetup, UnwiredHandoffPort, UnwiredHostObserver,
+};
 // 作業セッションを許可待ちで止めずに進める企画（service/work_autonomy.rs）。
 pub use service::{WORK_AUTONOMY_FILE, WorkAutonomySettings, load_work_autonomy};
 pub use workspace::{Shell, Workspaces};

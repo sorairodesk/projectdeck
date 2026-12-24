@@ -8,7 +8,7 @@
 use deck_api::{IdeaIssue, IdeaTarget, IssueNumber, ProjectId, RepoRef, Timestamp};
 use serde::Deserialize;
 
-use crate::command::SystemRunner;
+use crate::command::{SystemRunner, write_failure};
 use crate::github::gh_json;
 use crate::{CommandRunner, GhAccounts, ProjectConfig, SourceError};
 
@@ -137,6 +137,7 @@ impl GitHubIssueWriter {
             }))
     }
 
+    /// Issue を作る。断られて作られないと分かる失敗は [`SourceError::Failed`] 以外で返す。
     pub fn create_issue(
         &self,
         repo: &RepoRef,
@@ -146,7 +147,16 @@ impl GitHubIssueWriter {
         let path = format!("repos/{}/{}/issues", repo.owner, repo.name);
         let title = format!("title={title}");
         let body = format!("body={body}");
-        let issue: ApiIssue = self.gh(&repo.owner, &["api", &path, "-f", &title, "-f", &body])?;
+        let output = self
+            .accounts
+            .runner(&*self.runner, &repo.owner)
+            .run("gh", &["api", &path, "-f", &title, "-f", &body])?;
+        if output.code != Some(0) {
+            return Err(write_failure(&output, &format!("gh api {path}")));
+        }
+        let issue: ApiIssue = serde_json::from_str(&output.stdout).map_err(|error| {
+            SourceError::Failed(format!("gh api {path} の応答の形が想定と違う: {error}"))
+        })?;
         Ok(IdeaIssue {
             number: IssueNumber(issue.number),
             url: issue.html_url,

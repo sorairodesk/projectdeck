@@ -362,7 +362,7 @@ pub struct FakeQueueRepo {
     pub fail_contains: Option<SourceError>,
     /// `Some` なら、自動マージの付け外し（`set_auto_merge`）だけがこの失敗を返す。
     pub fail_auto_merge: Option<SourceError>,
-    /// `Some` なら、この名前のラベルの付け外しだけが失敗する。
+    /// `Some` なら、この名前のラベルの付け外しだけを断る（反映されない）。
     pub fail_label: Option<String>,
     /// Ready にできない PR。
     pub fail_ready: std::collections::HashSet<u32>,
@@ -382,11 +382,44 @@ pub struct FakeQueueRepo {
     pub writes: Vec<String>,
     /// `Some` なら、追いつかせ（`update_branch`）だけがこの失敗を返す。
     pub fail_update: Option<SourceError>,
+    /// `Some` なら、`mark_ready` は送信（書き込みの記録）のあとでこの失敗を返す（結果不明の再現）。
+    pub ready_error: Option<SourceError>,
     pub fail_with: Option<SourceError>,
+    /// 決めた書き込みだけを失敗させる。
+    pub fail_writes: Vec<FakeWriteFailure>,
+    /// PR のコミット（追いつかせの照合用）。
+    pub commits: std::collections::HashMap<u32, Vec<crate::PrCommit>>,
+    /// トークンの持ち主。空なら読めない。
+    pub viewer: String,
+    /// 自動マージの有効化に付いてきた、期待する head。
+    pub expected_heads: Vec<String>,
     /// Issue の本文。ない Issue は空。
     pub issue_bodies: std::collections::HashMap<u32, String>,
     /// head のファイル（道のりと中身）。どの sha でも同じものを返す。
     pub files: std::collections::BTreeMap<String, String>,
+}
+
+/// 書き込みの失敗。[`FakeQueueRepo::writes`] の行が `write` で始まるものに当たる。
+#[derive(Debug, Clone)]
+pub struct FakeWriteFailure {
+    pub write: String,
+    pub error: SourceError,
+    /// 失敗を返しても、GitHub の側では反映されている（時間切れのまね）。
+    pub applied: bool,
+}
+
+/// 書き込みを記録し、失敗を決めてあれば（反映するか, 失敗）を返す。
+fn fake_write(repo: &mut FakeQueueRepo, write: String) -> (bool, Result<(), SourceError>) {
+    let failure = repo
+        .fail_writes
+        .iter()
+        .find(|f| write.starts_with(&f.write))
+        .cloned();
+    repo.writes.push(write);
+    match failure {
+        Some(f) => (f.applied, Err(f.error)),
+        None => (true, Ok(())),
+    }
 }
 
 /// 1つのリポジトリをまねる [`crate::MergeQueueGitHub`]。
@@ -416,7 +449,7 @@ fn fake_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<&mut FakeQueuePr, So
 
 fn fake_label(repo: &FakeQueueRepo, label: &str) -> Result<(), SourceError> {
     match repo.fail_label.as_deref() == Some(label) {
-        true => Err(SourceError::Failed("ラベルを変えられない".into())),
+        true => Err(SourceError::Refused("ラベルを変えられない".into())),
         false => Ok(()),
     }
 }
@@ -533,6 +566,9 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
             if let Some(head) = repo.push_on_ready.take() {
                 fake_pr(repo, number)?.head_sha = head;
             }
+            if let Some(error) = &repo.ready_error {
+                return Err(error.clone());
+            }
             match std::mem::take(&mut repo.ready_then_fail) {
                 true => Err(SourceError::Failed("時間切れ".into())),
                 false => Ok(()),
@@ -555,22 +591,26 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
 
     fn add_label(&self, _: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
         self.with(|repo| {
-            repo.writes.push(format!("label #{number} {label}"));
+            let (applied, result) = fake_write(repo, format!("label #{number} {label}"));
             fake_label(repo, label)?;
             let pr = fake_pr(repo, number)?;
-            if !pr.labels.iter().any(|l| l == label) {
+            if applied && !pr.labels.iter().any(|l| l == label) {
                 pr.labels.push(label.to_owned());
             }
-            Ok(())
+            result
         })
     }
 
     fn remove_label(&self, _: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
         self.with(|repo| {
-            repo.writes.push(format!("unlabel #{number} {label}"));
+            let (applied, result) = fake_write(repo, format!("unlabel #{number} {label}"));
             fake_label(repo, label)?;
-            fake_pr(repo, number)?.labels.retain(|l| l != label);
-            Ok(())
+            let pr = fake_pr(repo, number)?;
+            if applied {
+                pr.labels.retain(|l| l != label);
+                pr.labeled_before.push(label.to_string());
+            }
+            result
         })
     }
 
@@ -596,15 +636,40 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         self.with(|repo| Ok(repo.issue_bodies.get(&number).cloned().unwrap_or_default()))
     }
 
-    fn set_auto_merge(&self, _: &RepoRef, number: u32, on: bool) -> Result<(), SourceError> {
+    fn set_auto_merge(
+        &self,
+        _: &RepoRef,
+        number: u32,
+        to: crate::AutoMerge<'_>,
+    ) -> Result<(), SourceError> {
         self.with(|repo| {
-            let word = if on { "on" } else { "off" };
-            repo.writes.push(format!("auto-merge #{number} {word}"));
+            let (on, word) = match to {
+                crate::AutoMerge::On { expected_head } => {
+                    repo.expected_heads.push(expected_head.to_owned());
+                    (true, "on")
+                }
+                crate::AutoMerge::Off => (false, "off"),
+            };
+            let (applied, result) = fake_write(repo, format!("auto-merge #{number} {word}"));
             if let Some(error) = &repo.fail_auto_merge {
                 return Err(error.clone());
             }
-            fake_pr(repo, number)?.auto_merge = on;
-            Ok(())
+            let pr = fake_pr(repo, number)?;
+            if applied {
+                pr.auto_merge = on;
+            }
+            result
+        })
+    }
+
+    fn pr_commits(&self, _: &RepoRef, number: u32) -> Result<Vec<crate::PrCommit>, SourceError> {
+        self.with(|repo| Ok(repo.commits.get(&number).cloned().unwrap_or_default()))
+    }
+
+    fn viewer(&self, _: &RepoRef) -> Result<String, SourceError> {
+        self.with(|repo| match repo.viewer.is_empty() {
+            true => Err(SourceError::Failed("持ち主を読めない".into())),
+            false => Ok(repo.viewer.clone()),
         })
     }
 
@@ -637,8 +702,7 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         expected_head_sha: &str,
     ) -> Result<(), SourceError> {
         self.with(|repo| {
-            repo.writes
-                .push(format!("update #{number} {expected_head_sha}"));
+            fake_write(repo, format!("update #{number} {expected_head_sha}")).1?;
             if let Some(error) = &repo.fail_update {
                 return Err(error.clone());
             }

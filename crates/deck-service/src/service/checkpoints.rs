@@ -350,6 +350,7 @@ pub(super) mod tests {
             github_projects_write: false,
             vault_exclude_names: Vec::new(),
             gh_accounts: Default::default(),
+            host: Arc::new(crate::UnwiredHostObserver),
         })
         .unwrap()
     }

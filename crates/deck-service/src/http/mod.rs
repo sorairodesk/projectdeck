@@ -46,6 +46,7 @@ mod attention;
 mod attention_feedback;
 mod attention_groups;
 mod auth;
+mod bot_control;
 mod calibration_stats;
 mod decision_explanation;
 mod devices;
@@ -109,11 +110,13 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         };
         let handler = move |State(service): State<Arc<Service>>,
                             mod_origin_only: Option<Extension<auth::ModOriginOnly>>,
+                            authenticated: Option<Extension<auth::Authenticated>>,
                             params: RawPathParams,
                             uri: Uri,
                             headers: HeaderMap,
                             body: Body| async move {
             let mod_origin_only = mod_origin_only.is_some();
+            let authenticated = authenticated.map(|Extension(principal)| principal);
             let params: Vec<String> = params.iter().map(|(_, v)| v.to_string()).collect();
             if route == Route::State(StateRoute::StreamEvents) {
                 return state::stream_events(service, &uri, &headers)
@@ -159,6 +162,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                     headers: &headers,
                     payload: &body,
                     mod_origin_only,
+                    authenticated: authenticated.as_ref(),
                 };
                 dispatch(&service, route, &req)
             })
@@ -270,6 +274,9 @@ pub async fn serve(service: Arc<Service>, listener: TcpListener) -> std::io::Res
 /// ホストごとの空きを測り直す間隔。
 const HOST_CAPACITY_EVERY: Duration = Duration::from_secs(60);
 
+/// 保存先を古い版で開けない理由と、過去の起動を見直す間隔。
+const BOT_REVIEW_EVERY: Duration = Duration::from_secs(60 * 60);
+
 /// 出来事の取り出し、`freshness` の判定、取得元の定期取得を始める。
 /// 取得が遅くてもほかが止まらないように、別々の task にする。
 pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHandle<()>> {
@@ -297,6 +304,15 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             s.pump_runtime();
             Ok(())
         }),
+        // 停止の進行（#773）：Pausing の確認対象を実測し、そろえば Paused に確定する。Running では何もしない。
+        repeat(service.clone(), every.runtime, |s| {
+            if let Err(error) = s.bot_drive() {
+                eprintln!("deck-service: bot 停止の進行に失敗した: {}", error.message);
+            }
+            Ok(())
+        }),
+        // 過去の起動の観測と、時間がたつとなくなる理由での `min_reader` の計算し直し（#773）。
+        repeat(service.clone(), BOT_REVIEW_EVERY, Service::bot_hourly),
         repeat(service.clone(), every.freshness, Service::refresh_freshness),
         repeat(service.clone(), every.agents, Service::poll_agents),
         repeat(service.clone(), every.owned, Service::observe_owned),
@@ -1078,6 +1094,8 @@ struct Req<'a> {
     /// トークンなしで、mod のオリジンだからと通した要求（[`auth::ModOriginOnly`]）。応答で
     /// 内部の文を見せない。
     mod_origin_only: bool,
+    /// トークンか Tailscale の利用者の見出しで認証できた要求（[`auth::Authenticated`]）。
+    authenticated: Option<&'a auth::Authenticated>,
 }
 
 fn dispatch(service: &Arc<Service>, route: Route, req: &Req) -> Result<Response, ApiError> {
@@ -1097,6 +1115,7 @@ fn dispatch(service: &Arc<Service>, route: Route, req: &Req) -> Result<Response,
         Route::Devices(route) => devices::dispatch(service, route, &req),
         Route::MergeQueue(route) => merge_queue::dispatch(service, route, &req),
         Route::Vault(route) => vault::dispatch(service, route, &req),
+        Route::BotControl(route) => bot_control::dispatch(service, route, &req),
     }
 }
 

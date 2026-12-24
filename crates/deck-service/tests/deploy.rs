@@ -46,3 +46,21 @@ fn run(script: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// 切り替えと切り戻しで、保存先を読めない版を起こさない（#773）。
+#[test]
+fn deckctl_switch() {
+    run("switch.sh");
+}
+
+/// deckctl が版と一緒に書いておく、読める保存先の版。
+#[test]
+fn the_service_says_which_stores_it_can_read() {
+    let output = Command::new(env!("CARGO_BIN_EXE_deck-service"))
+        .arg("--features")
+        .output()
+        .unwrap();
+    let lines = String::from_utf8(output.stdout).unwrap();
+    let expected = format!("store-v{}", deck_store::SUPPORTED_SCHEMA);
+    assert!(lines.lines().any(|line| line == expected), "{lines}");
+}

@@ -6,7 +6,7 @@ use deck_api::{LinkOrigin, TrackLink};
 
 use super::*;
 
-fn track(h: &Harness, id: &str, pr: Option<u32>, column: Column) {
+pub(super) fn track(h: &Harness, id: &str, pr: Option<u32>, column: Column) {
     let now = h.service.clock.now();
     let track = Track {
         id: TrackId(id.into()),
@@ -42,14 +42,14 @@ fn record(h: &Harness, track: Track) {
 }
 
 /// Track `id` を Done の列にする（PR のない Track は、これで終わる）。
-fn finish_track(h: &Harness, id: &str) {
+pub(super) fn finish_track(h: &Harness, id: &str) {
     let mut track = tracks(h).into_iter().find(|t| t.id.0 == id).unwrap();
     track.column = Column::Done;
     record(h, track);
 }
 
 /// 「待たせる」を選んだときと同じ道（`overlap_watch.rs` の `hold_later`）で、`later` を待たせる。
-fn hold(h: &Harness, later: &str, earlier: &str) {
+pub(super) fn hold(h: &Harness, later: &str, earlier: &str) {
     h.service
         .hold_track_after(
             &TrackId(later.into()),
@@ -61,7 +61,7 @@ fn hold(h: &Harness, later: &str, earlier: &str) {
 }
 
 /// PR 1 をレビューに通してキューに入れ、自動マージが有効になったところ。
-fn queued() -> Harness {
+pub(super) fn queued() -> Harness {
     queued_with(false)
 }
 
@@ -75,21 +75,21 @@ fn queued_with(drafts: bool) -> Harness {
     h
 }
 
-fn diff(h: &Harness, text: &str) {
+pub(super) fn diff(h: &Harness, text: &str) {
     let mut repo = h.github.repo.lock().unwrap();
     repo.diffs.insert(1, Some(text.into()));
 }
 
 /// PR 1 の今の（キューのラベルが付いているか, 検査が通れば merge されるか）。Draft は自動マージが有効でも
 /// merge されない。
-fn live(h: &Harness) -> (bool, bool) {
+pub(super) fn live(h: &Harness) -> (bool, bool) {
     let repo = h.github.repo.lock().unwrap();
     let pr = &repo.prs[&1];
     let queued = pr.labels.iter().any(|l| l == "queue");
     (queued, pr.auto_merge && pr.state == PrState::Open)
 }
 
-fn has(h: &Harness, name: &str) -> bool {
+pub(super) fn has(h: &Harness, name: &str) -> bool {
     h.github.repo.lock().unwrap().prs[&1]
         .labels
         .iter()
@@ -101,7 +101,7 @@ fn unlabel(h: &Harness, name: &str) {
     set_pr(h, 1, |pr| pr.labels.retain(|l| l != name));
 }
 
-const STOPPED: (bool, bool) = (false, false);
+pub(super) const STOPPED: (bool, bool) = (false, false);
 
 #[test]
 fn a_queued_pr_told_to_wait_leaves_and_comes_back_when_the_earlier_track_ends() {
@@ -271,6 +271,8 @@ fn a_pr_stays_in_the_queue_until_it_is_really_a_draft() {
     assert_eq!(live(&h), (true, true));
     assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
     fail(None);
+    // 結果の分からない操作は、台帳の間隔をあけて送り直す。
+    h.wait(300);
     h.tick();
     assert_eq!(live(&h), STOPPED);
     assert_eq!(h.entry(1).state, MergeQueueState::Removed);
@@ -369,6 +371,8 @@ fn a_change_is_still_seen_after_a_withdrawal_that_failed_once() {
     h.tick();
     assert_eq!(live(&h), (true, true));
     fail(None);
+    // 結果の分からない操作は、台帳の間隔をあけて送り直す。
+    h.wait(300);
     h.tick();
     assert_eq!(live(&h), STOPPED);
     assert_eq!(h.reviewer.requests().len(), 2, "新しい head を読む");
@@ -848,7 +852,7 @@ fn deck_does_not_turn_auto_merge_on_while_the_author_holds_the_pr() {
 }
 
 /// [`Harness::tick`] のあと、その回の書き込みで動く `auto-merge.yml` をまねる。
-fn tick_with_workflow(h: &Harness) {
+pub(super) fn tick_with_workflow(h: &Harness) {
     let from = h.writes().len();
     h.tick();
     for event in &h.writes()[from..] {
@@ -865,7 +869,7 @@ fn tick_with_workflow(h: &Harness) {
 }
 
 /// 検査を待っている PR 1 を、待たせるか（`push` なら）中身の変わる push をしたところ。
-fn about_to_withdraw(push: bool) -> Harness {
+pub(super) fn about_to_withdraw(push: bool) -> Harness {
     let h = queued();
     set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
     if push {
@@ -1027,7 +1031,7 @@ fn a_withdrawn_pr_that_was_declined_comes_back_after_a_body_fix() {
 }
 
 /// キューの件のない PR 1 が衝突し、直って、もう merge できるところ。
-fn fixed_conflict_without_an_entry() -> Harness {
+pub(super) fn fixed_conflict_without_an_entry() -> Harness {
     let h = catching_up(&[1]);
     set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
     h.tick();
@@ -1110,7 +1114,7 @@ fn a_held_label_that_became_a_stop_is_not_taken_off() {
 }
 
 /// 自動マージを有効にするのを頼んだ回数。
-fn asked(h: &Harness) -> usize {
+pub(super) fn asked(h: &Harness) -> usize {
     let writes = h.writes();
     writes.iter().filter(|w| *w == "auto-merge #1 on").count()
 }
@@ -1130,7 +1134,7 @@ fn refused() -> [Harness; 2] {
     for h in &both {
         set_pr(h, 1, |pr| pr.branch_state = BranchState::Blocked);
         h.github.repo.lock().unwrap().fail_auto_merge =
-            Some(SourceError::Failed("Auto merge is not allowed".into()));
+            Some(SourceError::Refused("Auto merge is not allowed".into()));
     }
     both
 }
@@ -1184,7 +1188,7 @@ fn push_after_the_list(h: &Harness, sha: &str) {
     h.service
         .release_returned(queue, config, &mut open, &[])
         .unwrap();
-    h.service.restore_resolved(queue, config, &open);
+    h.service.restore_resolved(queue, config, &open, &[]);
 }
 
 #[test]

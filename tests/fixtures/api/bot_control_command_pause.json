@@ -1,0 +1,14 @@
+{
+  "confirm": false,
+  "expected_revision": 3,
+  "handoff_mode": "registered",
+  "op": "pause",
+  "reason": "external_agent_work",
+  "request_id": "9b2d6c1e-bot-pause-0001",
+  "scopes": [
+    {
+      "kind": "repo_all",
+      "repo": "example/project-deck"
+    }
+  ]
+}

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::runtime::new_uuid;
 use crate::{
     AgentError, CliChild, CliLauncher, CliReader, CliWriter, LaunchSpec, ProcessCliLauncher,
+    WRITE_LIMIT, input::InputThread,
 };
 
 /// 1件の下書きを待つ時間の上限。
@@ -168,7 +169,12 @@ where
         "message": { "role": "user", "content": content },
     });
     let deadline = Instant::now() + timeout;
-    let outcome = stdin.write_line(&message.to_string()).and_then(|()| {
+    let input = stdin.take_input().map(InputThread::new);
+    let sent = match &input {
+        Some(input) => input.write(vec![message.to_string()], WRITE_LIMIT.min(timeout)),
+        None => Err(AgentError::Io("stdin を開けない".into())),
+    };
+    let outcome = sent.and_then(|()| {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match received.recv_timeout(left) {
@@ -190,7 +196,7 @@ where
         }
     });
     // 使い捨てなので、結果を受けたら（失敗しても）止めて回収する。
-    let _ = stdin.close_stdin();
+    drop(input);
     let _ = stdin.kill();
     let _ = stdin.wait();
     outcome

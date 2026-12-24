@@ -792,3 +792,15 @@ async fn a_repository_that_extends_decks_own_name_is_private() {
     let (is_error, reply) = send(&app, with(json!({"happened": "o/r-lab で起きる"}))).await;
     assert!(is_error && reply.contains("リポジトリの名前"), "{reply}");
 }
+
+/// bot の停止中（#773）は、承認の判断待ちも開かない。
+#[tokio::test]
+async fn a_paused_bot_reports_nothing() {
+    let (h, app) = lab_harness().await;
+    pause_bot(&h);
+    let (is_error, text) = send(&app, report()).await;
+    assert!(is_error && text.contains("bot_pause_fenced"), "{text}");
+    assert!(h.state().await.attention.is_empty());
+    resume_bot(&h);
+    asked(&h, &sent(&app, report()).await).await;
+}

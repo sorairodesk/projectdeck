@@ -73,13 +73,16 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const DUET_MCP_PATH: &str = "/mcp-duet";
 /// 窓口が使えるツール。`claude` の設定の許可のリストにも使う（サーバーの名前は
 /// [`deck_agent::DECK_MCP_SERVER`]）。
-pub const DUET_TOOLS: [&str; 5] = [
+pub const DUET_TOOLS: [&str; 6] = [
     "deck_state",
     "deck_work",
     "list_dots",
     "read_dot",
     "send_to_dot",
+    BOT_CONTROL_STATUS_TOOL,
 ];
+/// bot 一時停止（#773）の状態を読むだけのツール。所有者が発行した閲覧委任のトークンが要る。
+pub const BOT_CONTROL_STATUS_TOOL: &str = "bot_control_status";
 /// `read_dot` で返す発言の数の既定と上限。
 const READ_DOT_DEFAULT: u32 = 10;
 const READ_DOT_MAX: u32 = 30;
@@ -172,7 +175,14 @@ async fn respond(
     let Some(id) = request.get("id").cloned() else {
         return StatusCode::ACCEPTED.into_response();
     };
-    let answer = spawn_blocking(move || answer(&service, &caller, &request)).await;
+    // 閲覧委任のトークンは `Authorization: Bearer` だけから受ける（引数・応答・ログには載せない）。
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let answer =
+        spawn_blocking(move || answer(&service, &caller, &request, bearer.as_deref())).await;
     let mut reply = json!({ "jsonrpc": "2.0", "id": id });
     match answer {
         Ok(Ok(result)) => reply["result"] = result,
@@ -186,6 +196,7 @@ fn answer(
     service: &Arc<Service>,
     caller: &Caller,
     request: &Value,
+    bearer: Option<&str>,
 ) -> Result<Value, (i64, String)> {
     let params = &request["params"];
     match request["method"].as_str().unwrap_or_default() {
@@ -213,6 +224,17 @@ fn answer(
                 Caller::Dot(coordinator) => service.coordinator_scope(coordinator).ok().flatten(),
                 Caller::Duet => None,
             };
+            // 停止の状態読取は、道具スコープの判定（範囲外の起票を伴う）を通さず、委任トークンで認可する。
+            if matches!(caller, Caller::Duet) && name == BOT_CONTROL_STATUS_TOOL {
+                let result = bot_control_status_call(service, bearer);
+                let (text, is_error) = match result {
+                    Ok(value) => (value.to_string(), false),
+                    Err(error) => (error.message, true),
+                };
+                return Ok(
+                    json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
+                );
+            }
             let outside = scopes::check(
                 service,
                 &scopes::ScopeCheck {
@@ -625,6 +647,29 @@ fn read_session_tool() -> Value {
     })
 }
 
+/// `bot_control_status`：委任トークンを呼出しごとに照合し、通れば bot の状態を返す（読むだけ）。
+fn bot_control_status_call(
+    service: &Arc<Service>,
+    bearer: Option<&str>,
+) -> Result<Value, ApiError> {
+    let Some(token) = bearer else {
+        return Err(ApiError {
+            hint: None,
+            approval_kind: None,
+            kind: ApiErrorKind::Forbidden,
+            message: "状態閲覧の委任（Authorization: Bearer）がない".into(),
+        });
+    };
+    service.bot_verify_read_token(token)?;
+    let status = service.bot_status()?;
+    serde_json::to_value(status).map_err(|error| ApiError {
+        hint: None,
+        approval_kind: None,
+        kind: ApiErrorKind::Internal,
+        message: error.to_string(),
+    })
+}
+
 /// 窓口のツール。`deck_state` と `deck_work` は dot と同じもの。
 pub(crate) fn duet_tools() -> Value {
     let dot_tools = tools();
@@ -653,6 +698,12 @@ pub(crate) fn duet_tools() -> Value {
                 },
                 "required": ["dot"],
             },
+        }),
+        json!({
+            "name": BOT_CONTROL_STATUS_TOOL,
+            "annotations": scopes::hints(true, false),
+            "description": "Deck 内 bot の一時停止の状態（状態・世代・理由・時刻）を返す。読み取りだけ。所有者が Deck で発行した閲覧委任のトークンが要る（15分）。変更はできない。",
+            "inputSchema": { "type": "object", "properties": {} },
         }),
         json!({
             "name": "send_to_dot",

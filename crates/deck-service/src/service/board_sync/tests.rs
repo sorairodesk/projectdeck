@@ -67,8 +67,9 @@ fn github_board() -> GitHubBoard {
     }
 }
 
-struct Harness {
-    service: Service,
+/// 企画「deck」の看板があるサービス。看板のほかの試験（見張りなど）も使う。
+pub(in crate::service) struct Harness {
+    pub(in crate::service) service: Service,
     board: Arc<FakeBoard>,
     clock: Arc<TestClock>,
     work_fetches: Arc<AtomicUsize>,
@@ -118,6 +119,7 @@ fn build(works: Vec<WorkSummary>, github_projects_write: bool) -> Harness {
         vault_exclude_names: Vec::new(),
         devices: crate::Devices::none(),
         gh_accounts: Default::default(),
+        host: Arc::new(crate::UnwiredHostObserver),
     })
     .unwrap();
     Harness {
@@ -129,7 +131,7 @@ fn build(works: Vec<WorkSummary>, github_projects_write: bool) -> Harness {
     }
 }
 
-fn harness() -> Harness {
+pub(in crate::service) fn harness() -> Harness {
     harness_with(Vec::new())
 }
 
@@ -1150,4 +1152,30 @@ fn a_given_up_label_is_queued_again_even_when_the_column_matches() {
     h.service.send_board_moves().unwrap();
     assert_eq!(h.label_writes(), [(1, true)]);
     assert!(h.pending().is_empty());
+}
+
+/// 入口を通った dot の書き込みが `runtime` を待つ間に停止したら、待ったあとで何も記録しない（#773）。
+#[test]
+fn a_dot_write_that_waited_through_a_pause_records_nothing() {
+    let h = harness();
+    let dot = CoordinatorId(crate::coordinator::GLOBAL_COORDINATOR.into());
+    h.add_track(&[1]);
+    let tracks = || lock(&h.service.inner).store.state().unwrap().tracks;
+    let before = tracks();
+    let held = lock(&h.service.runtime);
+    std::thread::scope(|scope| {
+        let (service, id) = (&h.service, before[0].id.clone());
+        let write = scope.spawn(move || {
+            let to = serde_json::json!({ "track": id, "column": "done", "reason": "済んだ" });
+            service.dot_write(&dot, "move_track", &to)
+        });
+        // 書き込みが入口の確かめを過ぎて、ロックを待つまで置く。先に停止しても、断られることは同じ。
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        service.bot_test_pause_now();
+        drop(held);
+        let refused = write.join().unwrap().unwrap_err();
+        assert!(refused.message.contains("停止中"), "{refused:?}");
+    });
+    assert_eq!(tracks(), before);
+    assert!(h.pending().is_empty(), "看板への書き込みも積まない");
 }

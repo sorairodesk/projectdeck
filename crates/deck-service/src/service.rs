@@ -10,10 +10,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use deck_agent::{AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom, WeeklyPicker};
+use deck_agent::{
+    AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom, StartedBy, WeeklyPicker,
+};
 use deck_api::*;
 use deck_sources::{
     AgentSource, BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubIssueWriter,
@@ -46,6 +48,8 @@ mod calibration;
 pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::{SUPERSEDED_REASON, ask_timeout_properties};
 mod board_sync;
+pub(crate) mod bot_control;
+mod bot_send;
 mod budget_policy;
 mod clarify;
 mod claude_account;
@@ -75,6 +79,11 @@ pub use dot_slack::SlackAccess;
 mod dot_workers;
 mod dot_writes;
 mod drain;
+pub use bot_control::ports::{
+    HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost, RunObservation,
+    RunSetup, UnwiredHandoffPort, UnwiredHostObserver,
+};
+pub use bot_control::{BotActor, PartitionRegistry};
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
 pub(crate) use drain::draining_refusal;
 pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
@@ -138,7 +147,7 @@ mod revive;
 mod run_outcomes;
 mod said;
 mod search_log;
-mod send_queue;
+pub(crate) mod send_queue;
 mod sessions;
 mod settings;
 mod settle;
@@ -224,6 +233,8 @@ pub struct Deps {
     /// GitHub の owner ごとの `gh` のアカウント（設定の `github_accounts`）。サービスの PC で起こす
     /// セッションに、紐づけ先の owner のアカウントを `GH_CONFIG_DIR` で渡す。
     pub gh_accounts: GhAccounts,
+    /// ホストの観測口（#773）。起動の記録に使うので、組み立てのときに渡す。
+    pub host: Arc<dyn HostObserver>,
 }
 
 pub(crate) struct Inner {
@@ -374,7 +385,9 @@ pub struct Service {
     /// 処理は `runtime` を取らない）。
     queue_lock: Mutex<()>,
     /// キューの処理が dot へ送る知らせ。`queue_lock` を放してから送る。
-    queue_notes: Mutex<Vec<(CoordinatorId, String)>>,
+    queue_notes: Mutex<Vec<(CoordinatorId, RepoRef, String)>>,
+    /// dot への知らせに付ける次の番号。
+    pub(crate) next_dot_notice: AtomicU64,
     /// 作業セッションに知らせた PR の節目（`merge_queue/notices.rs`）。ほかのロックを持たずに取る。
     pr_notices: Mutex<merge_queue::NoticeMemory>,
     /// 失敗の記録（`merge_queue/incidents.rs`、#150）。
@@ -440,6 +453,8 @@ pub struct Service {
     pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
     pub(crate) mcp_servers: crate::mcp_servers::McpServers,
+    /// Deck 内 bot の一時停止（#773）の実行時の覚えと口。
+    pub(crate) bot: bot_control::BotRuntime,
     /// このサービスが始めたプレビュー（`preview.rs`、#102）。
     previews: preview::Previews,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
@@ -570,10 +585,15 @@ pub(crate) fn internal(error: impl std::fmt::Display) -> ApiError {
 /// 外部のセッションは呼ぶ前に断るので、ここの `NotOwned` はプロセスがもうない場合になる。
 pub(crate) fn agent_error(error: AgentError) -> ApiError {
     let kind = match error {
-        AgentError::NotOwned(_) | AgentError::Exited { .. } | AgentError::UnknownRequest(_) => {
-            ApiErrorKind::Conflict
-        }
+        AgentError::NotOwned(_)
+        | AgentError::Exited { .. }
+        | AgentError::UnknownRequest(_)
+        | AgentError::InputStuck
+        | AgentError::Fenced => ApiErrorKind::Conflict,
+        // 送ったかもしれないので、送り直してよい失敗にしない（#773）。
+        AgentError::DeliveryUnknown => ApiErrorKind::Internal,
         AgentError::Spawn(_)
+        | AgentError::LaunchedThenFailed { .. }
         | AgentError::Io(_)
         | AgentError::Protocol(_)
         | AgentError::Draft(_)
@@ -930,6 +950,7 @@ impl Service {
             host_monitor: std::sync::OnceLock::new(),
             queue_lock: Mutex::default(),
             queue_notes: Mutex::default(),
+            next_dot_notice: AtomicU64::new(1),
             work_prs: Mutex::default(),
             pr_notices: Mutex::new(merge_queue::NoticeMemory::open(
                 data_dir.join(merge_queue::NOTICES_FILE),
@@ -995,11 +1016,17 @@ impl Service {
             ),
             previews: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
+            bot: Default::default(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
             )),
         };
+        // 停止の状態を復元してから、プロセスの整理と統括 bot の起動に進む（復元できなければ起動しない）。
+        *lock(&service.bot.host) = deps.host;
+        service.bot_open()?;
+        lock(&service.runtime).set_start_permit(service.bot.gate.clone());
         service.forget_owned_processes()?;
+        service.open_bot_outbox()?;
         service.open_coordinators()?;
         service.fail_interrupted_drafts();
         Ok(service)
@@ -1007,9 +1034,18 @@ impl Service {
 
     fn forget_owned_processes(&self) -> Result<(), StoreError> {
         let now = self.clock.now();
+        // bot 一時停止（#773 §5）：フェンスが閉じている間は、古い確認は失効で閉じるが、新しい「作業を再開するか」
+        // の判断待ちは出さない（復元した停止状態で見る。`bot_open` が先に済んでいる）。
+        let may_ask = self.bot_running();
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
         let mut asked: Vec<SessionId> = Vec::new();
+        let bot_origins = restart_permission::bot_origin_ids(
+            inner
+                .store
+                .bot_docs(deck_store::BotTable::SessionOrigins)
+                .unwrap_or_default(),
+        );
         for item in state.open_attention {
             // 確認を出したプロセスがなくなり答えられないので、失効で閉じ、再開の判断待ちを出す
             // （`restart_permission.rs`）。ふつうの停止では `shutdown` が先に済ませているので、ここに
@@ -1017,11 +1053,14 @@ impl Service {
             if !restart_permission::lost_on_restart(&item) {
                 continue;
             }
+            // 抑えるのは bot 所有のセッション（保存した役割が統括 bot）だけ。利用者の手動セッションは、停止中でも
+            // 再開の判断待ちを出す。
             let reissue = item.session.as_ref().is_some_and(|id| {
-                state
-                    .sessions
-                    .iter()
-                    .any(|s| &s.id == id && !is_ended(s.state))
+                state.sessions.iter().any(|s| {
+                    &s.id == id
+                        && !is_ended(s.state)
+                        && (may_ask || !restart_permission::is_bot_owned(s, &bot_origins))
+                })
             });
             self.supersede_lost_permission(&mut inner, now, &item, reissue)?;
             if reissue && let Some(session) = item.session {
@@ -1685,6 +1724,9 @@ impl Service {
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();
         self.keep_resumable(&resumable);
+        // メモリにためた dot への知らせを、保護中のリポジトリの分も含めて残す（#773）。次の版が、1通にまとめて
+        // 渡す。
+        self.keep_dot_results();
         self.stop_previews();
     }
 

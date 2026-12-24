@@ -2,15 +2,17 @@
 
 use deck_api::*;
 use deck_store::{
-    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardSyncStore, DeckStore,
-    EventsSince, IdempotentResponse, SchemaVersion, SqliteStore, StoreError, StoreLocation,
-    StoreWrite, TrackRecord,
+    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardSyncStore, BotControlStore,
+    DeckStore, EventsSince, IdempotentResponse, SchemaVersion, SqliteStore, StoreError,
+    StoreLocation, StoreWrite, TrackRecord,
 };
 
-/// いまの最新の版（判断の説明パックの移行）。移行を足すときはここだけ直す。
-const LATEST: u32 = 44;
-/// 説明パックの移行の直前の版。
-const BEFORE_LATEST: usize = LATEST as usize - 1;
+/// いまの最新の版（bot の一時停止の表の移行）。移行を足すときはここだけ直す。
+const LATEST: u32 = 45;
+/// 影響の印の移行（V44）の直前の版。
+const BEFORE_IMPACT_MARK: usize = 43;
+/// bot の一時停止の表の移行（V45）の直前の版。
+const BEFORE_BOT_CONTROL: usize = 44;
 /// 区分を ON にしていない保存先が書く「読める最も古い版」。
 const OLDEST_READER: u32 = 22;
 
@@ -1114,6 +1116,108 @@ fn a_v42_store_keeps_its_pressure_policy_and_stays_open_to_v42_while_scopes_are_
     );
 }
 
+fn temp_location(dir: &tempfile::TempDir) -> StoreLocation {
+    StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    }
+}
+
+/// #773: 直前の版（V44）の保存先を開くと、bot の一時停止の表が空で足され、既存のデータは残る。
+/// 読める最も古い版は上げない。
+#[test]
+fn a_v44_store_gains_the_bot_control_tables_and_keeps_existing_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = temp_location(&dir);
+    let before = {
+        let mut store =
+            SqliteStore::create_up_to_version(location.clone(), BEFORE_BOT_CONTROL).unwrap();
+        store
+            .commit(
+                at(),
+                vec![project(), DeckEvent::AttentionOpened(open_decision("a1"))],
+            )
+            .unwrap();
+        store.state().unwrap()
+    };
+    assert_eq!(tables_starting_with(&location, "bot_"), 0);
+
+    let store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    assert_eq!(store.state().unwrap(), before);
+    assert_eq!(store.bot_control_load().unwrap(), None);
+    assert_eq!(tables_starting_with(&location, "bot_"), 11);
+    drop(store);
+    let floor: u32 = rusqlite::Connection::open(&location.database)
+        .unwrap()
+        .query_row("SELECT min_reader FROM deck_compat", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(floor, OLDEST_READER);
+}
+
+/// #773: 版が 44 以下なのに bot の一時停止の表がある保存先（この機能の開発中の版が作ったもの）は、
+/// 移行も写しもせずに断る。表が1つだけ残っていても同じ。
+#[test]
+fn a_store_made_by_a_development_build_is_refused_without_migrating() {
+    for (version, table) in [
+        (42, "bot_external_issuance"),
+        (43, "bot_control"),
+        (41, "bot_session_origins"),
+        (43, "bot_test_ideas"),
+        (44, "bot_control"),
+        (44, "bot_outbox"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let location = temp_location(&dir);
+        drop(SqliteStore::create_up_to_version(location.clone(), version).unwrap());
+        rusqlite::Connection::open(&location.database)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE {table} (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL)"
+            ))
+            .unwrap();
+
+        let Err(StoreError::Conflict(message)) = SqliteStore::open(location.clone()) else {
+            panic!("版 {version} の {table} を開いた");
+        };
+        assert!(message.contains("開発中の版"), "{message}");
+        assert!(message.contains(table), "{message}");
+        let c = rusqlite::Connection::open(&location.database).unwrap();
+        let after: u32 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(after as usize, version, "移行していない");
+        assert!(!location.backup_dir.exists(), "写しも作らない");
+    }
+}
+
+/// #773: 版は 45 でも、V45 の表か欄が欠けている保存先（表を足す前の開発中の版が作ったもの）は断る。
+#[test]
+fn a_v45_store_missing_a_bot_table_or_column_is_refused() {
+    for (damage, missing) in [
+        ("DROP TABLE bot_service_boots", "bot_service_boots"),
+        ("DROP TABLE bot_test_ideas", "bot_test_ideas"),
+        (
+            "ALTER TABLE bot_control_audit DROP COLUMN body",
+            "bot_control_audit.body",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let location = temp_location(&dir);
+        drop(SqliteStore::open(location.clone()).unwrap());
+        drop(SqliteStore::open(location.clone()).unwrap());
+        rusqlite::Connection::open(&location.database)
+            .unwrap()
+            .execute_batch(damage)
+            .unwrap();
+        let Err(StoreError::Conflict(message)) = SqliteStore::open(location) else {
+            panic!("{missing} が欠けた保存先を開いた");
+        };
+        assert!(message.contains("開発中の版"), "{message}");
+        assert!(message.contains(missing), "{message}");
+    }
+}
+
 /// #829: V43 で開いた質問は、印の列が足されても「かかわるか分からない」（`None`）のまま読める。新しい版で
 /// 付けた印は残り、`min_reader` は上がらない。前の版（V43 までの移行だけを知るコード）でも開け、前の版が
 /// 開いた質問は、戻ってきたときに印なしになる。
@@ -1134,7 +1238,8 @@ fn a_v43_store_gains_the_impact_mark_and_stays_open_to_v43() {
         DeckEvent::AttentionOpened(item)
     };
     {
-        let mut old = SqliteStore::create_up_to_version(location.clone(), BEFORE_LATEST).unwrap();
+        let mut old =
+            SqliteStore::create_up_to_version(location.clone(), BEFORE_IMPACT_MARK).unwrap();
         old.commit(at(), vec![project(), mark("old", None)])
             .unwrap();
     }
@@ -1151,7 +1256,8 @@ fn a_v43_store_gains_the_impact_mark_and_stays_open_to_v43() {
         .unwrap();
     assert_eq!(floor, OLDEST_READER);
     {
-        let mut back = SqliteStore::create_up_to_version(location.clone(), BEFORE_LATEST).unwrap();
+        let mut back =
+            SqliteStore::create_up_to_version(location.clone(), BEFORE_IMPACT_MARK).unwrap();
         back.commit(at2(), vec![mark("from-old", None)]).unwrap();
     }
     let mut read = marks(&SqliteStore::open(location).unwrap());

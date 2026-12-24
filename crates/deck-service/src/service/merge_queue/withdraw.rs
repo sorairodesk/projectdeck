@@ -19,10 +19,22 @@
 //!
 //! 1 と 2 は、レビューを通して Deck が入れた件だけにする。利用者がカードから入れた件は、利用者の承認なので
 //! 決まりでは外さない。GitHub の操作に失敗したら、件を残して次の回にやり直す。
+//!
+//! bot の停止（#773）との関係：
+//!
+//! - 書き込みは全部、外部発行の台帳を通し、送る直前に停止と保護を確かめる。結果の分からない書き込みは、台帳の
+//!   間隔（5分）があくまで送り直さない。断られたと分かっている有効化だけを、[`Retry`] が間隔を延ばして頼み直す。
+//! - 停止中と保護中に引き戻す理由ができた PR からは、自動マージとキューのラベルだけを外す
+//!   （[`Service::take_off_unfit`]）。印は付けず、件の記録も変えない。
+//! - 外す前に、続きがあることを台帳の行に書く（[`FollowUp::Withdraw`]）。再開したあとの
+//!   [`Service::withdraw_unfit`] は、それを見て、理由が残っていれば印を付けて引き戻しを終え、なくなっていれば
+//!   入れ直す。途中で止まったときも、再起動したときも同じ。
 
 use deck_api::PrReviewState;
-use deck_sources::{BranchState, QueuePr};
+use deck_sources::{AutoMerge, BranchState, QueuePr};
 
+use super::super::bot_control::{FollowUp, Tracked, Withdraw, WriteOp, WriteTarget};
+use super::take_off::log_write;
 use super::*;
 
 /// 引き戻した PR と、入れかけの PR に付けるラベル。付いているあいだ、`auto-merge.yml` は自動マージを有効にしない。
@@ -90,13 +102,13 @@ impl Retry {
 }
 
 /// 続けて `times` 回断られたあと、もう一度頼むまでの秒。
-fn refused_wait(times: u32) -> i64 {
+pub(super) fn refused_wait(times: u32) -> i64 {
     // 5回で上限を超えるので、それより先は数えない（あふれさせない）。
     (RELEASE_WAIT_SECS << times.min(5)).min(REFUSED_MAX_SECS)
 }
 
 /// キューから引き戻す理由。
-enum Why {
+pub(super) enum Why {
     /// 今は入れない。理由がなくなれば、同じレビューのまま入れ直す。
     Hold(String),
     /// レビューしていない変更が push された。
@@ -132,7 +144,10 @@ fn last_entry<'a>(
 }
 
 /// この件を入れたレビューの記録。利用者か dot が入れた件では `None`。
-fn entered_by<'a>(state: &'a StoredState, entry: &MergeQueueEntry) -> Option<&'a PrReview> {
+pub(super) fn entered_by<'a>(
+    state: &'a StoredState,
+    entry: &MergeQueueEntry,
+) -> Option<&'a PrReview> {
     let mut reviews = state.pr_reviews.iter().rev();
     reviews.find(|r| r.entry.as_ref() == Some(&entry.id))
 }
@@ -145,7 +160,12 @@ pub(super) fn withdrawn(review: &PrReview) -> bool {
 /// Deck が merge を止めている PR か。Deck がキューに入れたか入れかけた（[`HELD_LABEL`] がある）PR では、今の
 /// head がまだレビューを通っていないとき。入れたことのない PR では、待つ決まりで見送っているときだけ
 /// （二重の見送りと差し戻しでは止めない）。キューにある件と、最後に利用者か dot が入れた PR は止めていない。
-fn withheld(state: &StoredState, config: &QueueRepo, pr: &QueuePr, open: &[QueuePr]) -> bool {
+pub(super) fn withheld(
+    state: &StoredState,
+    config: &QueueRepo,
+    pr: &QueuePr,
+    open: &[QueuePr],
+) -> bool {
     let last = last_entry(state, config, pr);
     if last.is_some_and(|e| e.state == MergeQueueState::Waiting || entered_by(state, e).is_none()) {
         return false;
@@ -168,48 +188,30 @@ fn withheld(state: &StoredState, config: &QueueRepo, pr: &QueuePr, open: &[Queue
     })
 }
 
-/// PR を merge されないようにする：[`HELD_LABEL`] を付け、自動マージとキューのラベルを外す。
-pub(super) fn try_stop_merge(
+/// 利用者がカードから外した PR を、merge されないようにする：[`HELD_LABEL`] を付け、自動マージとキューの
+/// ラベルを外す。利用者の操作は停止中も行うので、bot の台帳は通さない（bot の書き込みは
+/// [`Service::stop_merge`]）。
+pub(super) fn stop_for_user(
     queue: &MergeQueue,
     config: &QueueRepo,
-    pr: &mut QueuePr,
+    pr: &QueuePr,
 ) -> Result<(), SourceError> {
     let github = &queue.github;
-    // 衝突の解けた PR に付け外ししている途中の印でも、ここからは止めるための印になる。
-    super::conflicts::keep_held(queue, config, pr.number);
     // 印を先に付ける。逆だと、外したすぐあとにワークフローが有効にし直しうる。
     if !held(pr) {
         github.add_label(&config.repo, pr.number, HELD_LABEL)?;
-        pr.labels.push(HELD_LABEL.into());
     }
     if pr.auto_merge {
-        github.set_auto_merge(&config.repo, pr.number, false)?;
+        github.set_auto_merge(&config.repo, pr.number, AutoMerge::Off)?;
     }
     if pr.labels.contains(&config.label) {
         github.remove_label(&config.repo, pr.number, &config.label)?;
-        pr.labels.retain(|label| label != &config.label);
     }
     Ok(())
 }
 
-/// 自動マージを有効にする。もう merge できる PR には GitHub の自動マージを付けられない見込みなので、
-/// [`HELD_LABEL`] を付け外しして `auto-merge.yml` に任せる（`gh` はその場で merge する）。
-pub(super) fn turn_on(
-    queue: &MergeQueue,
-    config: &QueueRepo,
-    pr: &QueuePr,
-    branch: BranchState,
-) -> Result<(), SourceError> {
-    let (github, repo) = (&queue.github, &config.repo);
-    if branch == BranchState::Mergeable {
-        github.add_label(repo, pr.number, HELD_LABEL)?;
-        return github.remove_label(repo, pr.number, HELD_LABEL);
-    }
-    github.set_auto_merge(repo, pr.number, true)
-}
-
 /// 自動マージを有効にするのを断られたことを、ログに出す。
-pub(super) fn log_refused(config: &QueueRepo, pr: &QueuePr, error: &SourceError) {
+pub(super) fn log_refused(config: &QueueRepo, pr: &QueuePr, error: &str) {
     eprintln!(
         "deck-service: {}#{} の自動マージを有効にできない（間隔を延ばしてやり直す）: {error}",
         super::conflicts::repo_name(config),
@@ -217,27 +219,28 @@ pub(super) fn log_refused(config: &QueueRepo, pr: &QueuePr, error: &SourceError)
     );
 }
 
-fn clear_held(queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> Result<(), SourceError> {
-    if held(pr) {
-        queue
-            .github
-            .remove_label(&config.repo, pr.number, HELD_LABEL)?;
-        pr.labels.retain(|l| !l.eq_ignore_ascii_case(HELD_LABEL));
-    }
-    Ok(())
-}
-
 impl Service {
+    /// 台帳に残る続き。読めなければ、この回はこのリポジトリを進めない（続きを忘れた扱いにしないため）。
+    fn follow_ups(&self, config: &QueueRepo, which: FollowUp) -> Result<HashSet<u32>, QueueError> {
+        self.bot_follow_ups(&config.repo, which).map_err(|error| {
+            QueueError::Source(SourceError::Failed(format!(
+                "外部発行台帳を読めない: {}",
+                error.message
+            )))
+        })
+    }
+
     /// キューにある件を見直し、入れたままにできないものを引き戻す。`open` はこの回に読んだ開いている PR で、
     /// 引き戻した PR（途中で失敗したものも）は自動マージのない PR に直し、この回の残りの処理が扱わない
-    /// ようにする。引き戻しを終えられなかった PR の番号を返す。
+    /// ようにする。引き戻し（か、入れ直し）を終えられなかった PR の番号を返す。
     pub(super) fn withdraw_unfit(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &mut [QueuePr],
-    ) -> Result<Vec<u32>, StoreError> {
+    ) -> Result<Vec<u32>, QueueError> {
         let mut unfinished = Vec::new();
+        let mut left = self.follow_ups(config, FollowUp::Withdraw)?;
         let state = lock(&self.inner).store.state()?;
         for entry in in_repo(&state.merge_queue, config) {
             if entry.state != MergeQueueState::Waiting {
@@ -247,20 +250,26 @@ impl Service {
             let Some(at) = open.iter().position(|pr| pr.number == number) else {
                 continue;
             };
+            let left = left.remove(&number);
             // ラベルのない件は、だれかが外したものとして [`Service::follow`] が終わらせる（引き戻しの途中を
             // 除く）。
             let labeled = open[at].labels.contains(&config.label);
-            if !labeled && !held(&open[at]) {
+            if !labeled && !held(&open[at]) && !left {
                 continue;
             }
             let review = entered_by(&state, entry).filter(|_| config.agent_review);
-            let why = self
-                .unfit(queue, config, &state, review, &open[at], open)?
-                .or_else(|| (!labeled).then(|| Why::Hold(UNFINISHED_REASON.into())));
-            let Some(why) = why else {
-                continue;
+            let why = match self.unfit(queue, config, &state, review, &open[at], open)? {
+                Some(why) => why,
+                None if left && (labeled || review.is_none()) => {
+                    if !self.put_back(queue, config, entry, &mut open[at])? {
+                        unfinished.push(number);
+                    }
+                    continue;
+                }
+                None if labeled => continue,
+                None => Why::Hold(UNFINISHED_REASON.into()),
             };
-            let done = self.stop_merge(queue, config, &mut open[at]);
+            let done = self.stop_merge(queue, config, &mut open[at], Some(&entry.id));
             open[at].auto_merge = false;
             if !done {
                 unfinished.push(number);
@@ -304,13 +313,110 @@ impl Service {
                 self.save_review(&review)?;
             }
             self.finish(entry, MergeQueueState::Removed, message)?;
+            self.bot_follow_up_done(&config.repo, number, FollowUp::Withdraw);
+        }
+        // 待っている件のない PR（一度も入れていない PR や、件を終わらせたあとに止まったもの）。印があれば、
+        // 次に入れるときに [`Service::release_returned`] が自動マージを戻す。
+        for number in left {
+            if let Some(pr) = open.iter_mut().find(|pr| pr.number == number)
+                && match pr.auto_merge {
+                    // 前の「外す」が遅れて届き得る間は、続きを残して待つ。
+                    true => self.auto_merge_off_may_land(config, number),
+                    false => !self.mark_held(queue, config, pr),
+                }
+            {
+                continue;
+            }
+            self.bot_follow_up_done(&config.repo, number, FollowUp::Withdraw);
         }
         Ok(unfinished)
     }
 
+    /// 引き戻しのために外したが、もう理由のない件を、キューに戻す：印とキューのラベルを付ける。印は、このあと
+    /// [`Self::release_returned`] が外し、自動マージが有効になるのを見届ける。やり終えたら `true`。
+    fn put_back(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        entry: &MergeQueueEntry,
+        pr: &mut QueuePr,
+    ) -> Result<bool, StoreError> {
+        // 引き戻しの続きを残したまま待つので、遅れて外れても、次の回に印を付けて戻せる。
+        if !self.auto_merge_off_over(config, pr) {
+            return Ok(false);
+        }
+        if !pr.auto_merge && !self.mark_held(queue, config, pr) {
+            return Ok(false);
+        }
+        if !pr.labels.contains(&config.label) {
+            let mut entry = entry.clone();
+            let ticket = match self.hand_over_tracked(&mut entry) {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    eprintln!(
+                        "deck-service: 外した件 {} をまだキューに戻せない: {}",
+                        entry.pr, error.message
+                    );
+                    return Ok(false);
+                }
+            };
+            pr.labels.push(config.label.clone());
+            entry.updated_at = self.clock.now();
+            self.save_entry(&entry)?;
+            self.bot_issue_settle(&ticket);
+        }
+        self.bot_follow_up_done(&config.repo, pr.number, FollowUp::Withdraw);
+        Ok(true)
+    }
+
+    /// 停止中と保護中の見直し。引き戻す理由のある PR から、自動マージとキューのラベルだけを外す。続き（印を
+    /// 付けて引き戻しを終えるか、入れ直す）は、再開したあとの [`Self::withdraw_unfit`] が行う。
+    ///
+    /// 印がないので、題を直すなどで `auto-merge.yml` が有効にし直すことがある。自動マージは、理由がある間は
+    /// 見るたびに外す。キューのラベルを付けるのは人だけなので、同じ head について外すのは1度だけにする。
+    pub(super) fn take_off_unfit(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        open: &[QueuePr],
+    ) -> Result<(), QueueError> {
+        let state = lock(&self.inner).store.state()?;
+        for entry in in_repo(&state.merge_queue, config) {
+            let number = entry.pr.number().0;
+            let waiting = entry.state == MergeQueueState::Waiting;
+            let Some(pr) = open.iter().find(|pr| waiting && pr.number == number) else {
+                continue;
+            };
+            let mut pr = pr.clone();
+            if pr.labels.contains(&config.label)
+                && self
+                    .bot_label_taken_off(&config.repo, number, &entry.id.0, &pr.head_sha)
+                    .unwrap_or(true)
+            {
+                pr.labels.retain(|label| label != &config.label);
+            }
+            if !pr.auto_merge && !pr.labels.contains(&config.label) {
+                continue;
+            }
+            let review = entered_by(&state, entry).filter(|_| config.agent_review);
+            if self
+                .unfit(queue, config, &state, review, &pr, open)?
+                .is_some()
+            {
+                self.stop_merge(queue, config, &mut pr, Some(&entry.id));
+            }
+        }
+        for pr in open {
+            if config.agent_review && pr.auto_merge && withheld(&state, config, pr, open) {
+                self.stop_merge(queue, config, &mut pr.clone(), None);
+            }
+        }
+        Ok(())
+    }
+
     /// キューに入れたままにできない理由。`review` は、この件を入れたレビューの記録（利用者か dot が入れた件
     /// では `None`）。develop を取り込んだだけの head なら、記録の head をそれに進める。
-    fn unfit(
+    pub(super) fn unfit(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
@@ -337,18 +443,128 @@ impl Service {
             .map(Why::Hold))
     }
 
-    /// [`try_stop_merge`]。できなければログに出して `false`（次の回にやり直す）。
-    fn stop_merge(&self, queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> bool {
-        match try_stop_merge(queue, config, pr) {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!(
-                    "deck-service: マージキュー {}/{} の #{} を引き戻せない（次の回にやり直す）: {error}",
-                    config.repo.owner, config.repo.name, pr.number
-                );
-                false
+    /// PR を merge されないようにする：[`HELD_LABEL`] を付け、自動マージとキューのラベルを外す。全部できたら
+    /// `true`。できなければ、次の回に足りない分だけを行う。
+    ///
+    /// 印を付けられないとき（停止中と保護中、失敗したとき）も、merge されない向きの2つは外す。続きがあることは
+    /// 外す前に台帳へ書くので、呼ぶ側は、引き戻しを記録し終えてから消す。`entry` は、キューで待っている件。
+    fn stop_merge(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        pr: &mut QueuePr,
+        entry: Option<&MergeQueueEntryId>,
+    ) -> bool {
+        // 衝突の解けた PR に付け外ししている途中の印でも、ここからは止めるための印になる。
+        self.keep_held(queue, config, pr.number);
+        // 印を先に付ける。逆だと、外したすぐあとにワークフローが有効にし直しうる。
+        let mut done = self.mark_held(queue, config, pr);
+        if pr.auto_merge {
+            let result = self.bot_withdraw_write(queue, config, Withdraw::AutoMergeOff, pr, true);
+            pr.auto_merge = result != Tracked::Applied;
+            done &= !pr.auto_merge;
+            // 印が付いていれば merge は止まっているので、続きは次の回に行う。
+            if pr.auto_merge && held(pr) {
+                return false;
+            }
+        } else {
+            self.auto_merge_seen_off(config, pr.number);
+        }
+        if pr.labels.contains(&config.label) {
+            let base = pr.base.clone();
+            let what = Withdraw::QueueLabelOff {
+                entry: entry.map_or("", |id| &id.0),
+                base: &base,
+            };
+            match self.bot_withdraw_write(queue, config, what, pr, true) {
+                Tracked::Applied => pr.labels.retain(|label| label != &config.label),
+                _ => done = false,
             }
         }
+        done
+    }
+
+    /// [`HELD_LABEL`] がなければ付け、付いていれば `true`。
+    fn mark_held(&self, queue: &MergeQueue, config: &QueueRepo, pr: &mut QueuePr) -> bool {
+        if !held(pr) {
+            if self.write_held(queue, config, pr, true, false) != Tracked::Applied {
+                return false;
+            }
+            pr.labels.push(HELD_LABEL.into());
+        }
+        true
+    }
+
+    /// [`HELD_LABEL`] があれば外し、なければ `true`。`watch` なら、自動マージが有効になるのを見届ける
+    /// （[`FollowUp::Release`]）。
+    fn clear_held(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        pr: &mut QueuePr,
+        watch: bool,
+    ) -> bool {
+        if held(pr) {
+            if self.write_held(queue, config, pr, false, watch) != Tracked::Applied {
+                return false;
+            }
+            pr.labels.retain(|l| !l.eq_ignore_ascii_case(HELD_LABEL));
+        }
+        true
+    }
+
+    /// [`HELD_LABEL`] を、台帳を通して付け外しする。`follow_up` は [`FollowUp`]。
+    pub(super) fn write_held(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        pr: &QueuePr,
+        add: bool,
+        follow_up: bool,
+    ) -> Tracked {
+        let target = WriteTarget {
+            follow_up,
+            ..queue.write_target(config, pr.number, &pr.head_sha)
+        };
+        let result = self.bot_tracked_write(WriteOp::HeldLabel { add }, &target, || {
+            let github = &queue.github;
+            match add {
+                true => github.add_label(&config.repo, pr.number, HELD_LABEL),
+                false => github.remove_label(&config.repo, pr.number, HELD_LABEL),
+            }
+        });
+        log_write(config, pr.number, "引き戻しの印", &result);
+        result
+    }
+
+    /// 自動マージを有効にする。もう merge できる PR には GitHub の自動マージを付けられない見込みなので、
+    /// [`HELD_LABEL`] を付け外しして `auto-merge.yml` に任せる（`gh` はその場で merge する）。印がもう付いて
+    /// いれば、外すだけにする。`let_go` なら、付けた印をあとで外すことを台帳に残す（[`FollowUp::LetGo`]）。
+    pub(super) fn turn_on(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        pr: &QueuePr,
+        branch: BranchState,
+        let_go: bool,
+    ) -> Tracked {
+        if branch == BranchState::Mergeable {
+            let added = match held(pr) {
+                true => Tracked::Applied,
+                false => self.write_held(queue, config, pr, true, let_go),
+            };
+            return match added {
+                Tracked::Applied => self.write_held(queue, config, pr, false, false),
+                other => other,
+            };
+        }
+        let to = AutoMerge::On {
+            expected_head: &pr.head_sha,
+        };
+        let target = queue.write_target(config, pr.number, &pr.head_sha);
+        self.bot_tracked_write(WriteOp::AutoMergeOn, &target, || {
+            queue.github.set_auto_merge(&config.repo, pr.number, to)
+        })
     }
 
     /// キューに入れた PR の [`HELD_LABEL`] を外し、自動マージが有効になるのを見届ける。
@@ -357,15 +573,26 @@ impl Service {
     /// と同じく衝突として知らせ、直ったら Deck が付ける（[`super::conflicts`]）。追いつかせを止めている
     /// リポジトリでは、衝突が直るまで印を外さない。印を外しても [`RELEASE_WAIT_SECS`] のあいだ有効に
     /// ならなければ（ワークフローの失敗など）、Deck が有効にする。それも断られたら、間隔を延ばしながら
-    /// やり直す（[`Retry`]）。GitHub の失敗はログに出すだけにする。
+    /// やり直す（[`Retry`]）。GitHub の失敗はログに出すだけにする。見届けている途中であることは台帳にも残し、
+    /// 再起動したら待ち始めからやり直す。
     pub(super) fn release_returned(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &mut [QueuePr],
         unfinished: &[u32],
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), QueueError> {
         let entries = self.queue_entries()?;
+        let watched = self.follow_ups(config, FollowUp::Release)?;
+        let forget = |number: u32| {
+            if watched.contains(&number) {
+                self.bot_follow_up_done(&config.repo, number, FollowUp::Release);
+            }
+        };
+        watched
+            .iter()
+            .filter(|number| !open.iter().any(|pr| pr.number == **number))
+            .for_each(|number| forget(*number));
         // 引き戻しを終えられなかった PR も「印あり・待っている」に見えるので、ここで印を外さない。
         for pr in open
             .iter_mut()
@@ -382,9 +609,15 @@ impl Service {
                 || (!held(pr) && pr.auto_merge)
             {
                 lock(&queue.released).remove(&id);
+                forget(pr.number);
                 continue;
             }
             let now = self.clock.now();
+            let released = released.or_else(|| {
+                let restarted = watched.contains(&pr.number).then(|| Retry::new(now))?;
+                lock(&queue.released).insert(id.clone(), restarted);
+                Some(restarted)
+            });
             let due = held(pr) || released.is_some_and(|retry| retry.due(now));
             if !due {
                 continue;
@@ -395,6 +628,7 @@ impl Service {
                 }
                 Ok(None) => {
                     lock(&queue.released).remove(&id);
+                    forget(pr.number);
                 }
                 Err(error) => {
                     eprintln!(
@@ -425,36 +659,47 @@ impl Service {
         if branch.head_sha != pr.head_sha {
             return Ok(released);
         }
+        // できなかった書き込みは、台帳の間隔を守って、次に読むときにやり直す。
+        let again = Ok(Some(Retry::read(released, now)));
+        if !self.auto_merge_off_over(config, pr) {
+            return again;
+        }
         if pr.auto_merge {
-            clear_held(queue, config, pr)?;
-            return Ok(None);
+            return match self.clear_held(queue, config, pr, false) {
+                true => Ok(None),
+                false => again,
+            };
         }
         match branch.state {
             BranchState::Unknown => Ok(released),
             BranchState::Conflicted if !config.catch_up => Ok(released.map(|_| Retry::new(now))),
             BranchState::Conflicted => {
-                self.withdraw_conflicted(queue, config, pr, &branch.head_sha)?;
+                if !self.withdraw_conflicted(queue, config, pr, &branch.head_sha) {
+                    return again;
+                }
                 pr.labels.push(super::conflicts::CONFLICT_LABEL.into());
-                clear_held(queue, config, pr)?;
-                Ok(None)
+                match self.clear_held(queue, config, pr, false) {
+                    true => Ok(None),
+                    false => again,
+                }
             }
-            _ if held(pr) => {
-                clear_held(queue, config, pr)?;
-                Ok(Some(Retry::new(now)))
+            _ if held(pr) => match self.clear_held(queue, config, pr, true) {
+                true => Ok(Some(Retry::new(now))),
+                false => again,
+            },
+            BranchState::Blocked | BranchState::Behind
+                if released.is_some_and(|retry| !retry.may_ask(now)) =>
+            {
+                again
             }
-            BranchState::Mergeable => {
-                turn_on(queue, config, pr, branch.state)?;
-                Ok(None)
-            }
-            _ if released.is_some_and(|retry| !retry.may_ask(now)) => {
-                Ok(Some(Retry::read(released, now)))
-            }
-            _ => match turn_on(queue, config, pr, branch.state) {
-                Ok(()) => Ok(None),
-                Err(error) => {
-                    log_refused(config, pr, &error);
+            _ => match self.turn_on(queue, config, pr, branch.state, false) {
+                Tracked::Applied => Ok(None),
+                // 断られたと分かったときだけ、頼む間隔を延ばす。
+                Tracked::NotSent(why) if branch.state != BranchState::Mergeable => {
+                    log_refused(config, pr, &why);
                     Ok(Some(Retry::refused(released, now)))
                 }
+                _ => again,
             },
         }
     }
@@ -475,7 +720,9 @@ impl Service {
             .iter()
             .filter(|pr| pr.auto_merge && withheld(&state, config, pr, open))
         {
-            self.stop_merge(queue, config, &mut pr.clone());
+            if self.stop_merge(queue, config, &mut pr.clone(), None) {
+                self.bot_follow_up_done(&config.repo, pr.number, FollowUp::Withdraw);
+            }
         }
         Ok(())
     }

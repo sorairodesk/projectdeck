@@ -184,6 +184,28 @@ async fn different_answers_to_the_same_question_open_one_ask() {
     assert_eq!(settled_notices(&h).await.len(), 1);
 }
 
+/// bot の停止中（#773）に決めた答えは、bot に渡さずにためて、再開したあとに1回だけ知らせる。
+#[tokio::test]
+async fn a_conflict_settled_while_the_bot_is_paused_is_told_after_the_resume() {
+    let h = deck().await;
+    answered(&h, ask("1", QUESTION), pick(0)).await;
+    h.advance(600);
+    answered(&h, ask("2", QUESTION), pick(1)).await;
+    pause_bot(&h);
+    let open = conflicts(&h).await;
+    assert_eq!(open.len(), 1);
+    reply(&h, &open[0].id, pick(0)).await;
+    h.advance(60);
+    h.service.tick_coordinators();
+    assert!(settled_notices(&h).await.is_empty());
+    let queued = h.coordinator_queue("project-p").await.concat();
+    assert!(queued.contains("決まった答え: 「YAML」"), "{queued}");
+
+    resume_bot(&h);
+    h.service.tick_coordinators();
+    assert_eq!(settled_notices(&h).await.len(), 1);
+}
+
 #[tokio::test]
 async fn the_same_answer_opens_nothing_even_in_another_order() {
     let h = deck().await;

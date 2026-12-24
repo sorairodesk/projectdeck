@@ -267,6 +267,10 @@ fn advanced(track: &Track, fresh: &[&Milestone]) -> Option<Column> {
 impl Service {
     /// 新しい節目で Track の列を進め、Track のスレッドに書く。定期の処理から呼ぶ。
     pub fn advance_track_progress(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         let state = lock(&self.inner).store.state()?;
         let fresh = lock(&self.track_progress).take_new(milestones(&state));
         if fresh.is_empty() {

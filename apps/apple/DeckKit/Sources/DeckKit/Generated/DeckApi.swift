@@ -1635,6 +1635,313 @@ public struct BlockBody: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 操作の種類。
+public enum BotOperation: String, Codable, Sendable, Equatable, Hashable {
+	case pause
+	case resume
+	case cancelPause = "cancel_pause"
+	case releaseHandoff = "release_handoff"
+	case forceInterrupt = "force_interrupt"
+	case forceTerminate = "force_terminate"
+	case resolveHandoff = "resolve_handoff"
+	case resolveLocalHold = "resolve_local_hold"
+	case retireLocalHold = "retire_local_hold"
+	case issueApproval = "issue_approval"
+	case revokeApproval = "revoke_approval"
+	case issueReadDelegation = "issue_read_delegation"
+	case revokeReadDelegation = "revoke_read_delegation"
+	case issueGrant = "issue_grant"
+	case revokeGrant = "revoke_grant"
+}
+
+/// 引き渡しの種類。省略や空の範囲を `Without` に解釈しない。
+public enum BotHandoffMode: String, Codable, Sendable, Equatable, Hashable {
+	/// 1件以上の範囲を登録して外部へ引き渡す。
+	case registered
+	/// 外部へ引き渡さない全体停止（`none`）。「外部作業開始可」は出さない。
+	case without = "none"
+}
+
+/// 範囲の種類。`Partition` は管理者が登録した区画、`RepoAll` は同じ repo の全区画、`InstanceAll` は
+/// この Deck インスタンスの全 repo。
+public enum BotScopeKind: String, Codable, Sendable, Equatable, Hashable {
+	case partition
+	case repoAll = "repo_all"
+	case instanceAll = "instance_all"
+}
+
+/// 作業範囲。`repo` は正規の repo ID（`owner/name`、小文字）。`InstanceAll` では持たない。
+/// `partition` は `Partition` だけが持つ。
+public struct BotScope: Codable, Sendable, Equatable, Hashable {
+	public let kind: BotScopeKind
+	public let repo: String?
+	public let partition: String?
+
+	public init(kind: BotScopeKind, repo: String?, partition: String?) {
+		self.kind = kind
+		self.repo = repo
+		self.partition = partition
+	}
+}
+
+/// 別承認の種類（`bot_control_approvals`）。
+public enum BotApprovalKind: String, Codable, Sendable, Equatable, Hashable {
+	case forceInterrupt = "force_interrupt"
+	case forceTerminate = "force_terminate"
+	case handoffRemoveLabel = "handoff_remove_label"
+	case handoffCancelRun = "handoff_cancel_run"
+}
+
+/// `POST /v2/bot-control` の本文。どの操作も `request_id` と `expected_revision` を持つ。同じ
+/// `request_id` の再送は最初の結果を返すだけで、副作用を重ねない。操作ごとに使う欄は決まっていて、
+/// 使わない欄を入れた要求は断る。
+public struct BotControlCommand: Codable, Sendable, Equatable, Hashable {
+	public let op: BotOperation
+	public let request_id: String
+	public let expected_revision: Int64
+	/// 停止世代。`cancel_pause`・`release_handoff` と、停止世代に束縛する操作が使う。
+	public let stop_generation: UInt64?
+	/// `pause`：理由の選択（既定 `external_agent_work`）。
+	public let reason: String?
+	public let note: String?
+	/// `pause`：引き渡しの種類（必須）。
+	public let handoff_mode: BotHandoffMode?
+	/// `pause`：引き渡す範囲。`release_handoff`：解放した範囲。
+	public let scopes: [BotScope]?
+	public let handoff_id: String?
+	/// `resolve_handoff`：元の台帳の `operation_id`。
+	public let operation_id: String?
+	/// `resolve_local_hold`・`retire_local_hold`：保留ID。
+	public let hold_id: String?
+	public let execution_id: String?
+	public let execution_generation: UInt64?
+	/// `issue_approval`（`handoff_cancel_run`）：取り消す Actions run とその attempt。
+	public let run_id: UInt64?
+	public let run_attempt: UInt32?
+	/// 別承認の ID（`force_*`・`resolve_handoff`）、または失効させる承認・委任・grant の ID。
+	public let approval_id: String?
+	public let approval_kind: BotApprovalKind?
+	/// 証跡の参照・理由（`resolve_local_hold`・`retire_local_hold`・`release_handoff`）。
+	public let evidence_ref: String?
+	/// 成果物のリンク（`release_handoff`）。
+	public let link: String?
+	/// 操作ごとの明示確認。`resume`＝外部作業・引き渡しがない確認（`none` の再開）、`cancel_pause`＝
+	/// 引き渡しは開始していない確認、`release_handoff`＝終了・今後書込みなしの確認。
+	public let confirm: Bool?
+	/// `issue_grant`：許可する操作（`force_interrupt`／`force_terminate`／`pause`）と主体。
+	public let grant_operation: String?
+	public let subject: String?
+
+	public init(op: BotOperation, request_id: String, expected_revision: Int64, stop_generation: UInt64?, reason: String?, note: String?, handoff_mode: BotHandoffMode?, scopes: [BotScope]?, handoff_id: String?, operation_id: String?, hold_id: String?, execution_id: String?, execution_generation: UInt64?, run_id: UInt64?, run_attempt: UInt32?, approval_id: String?, approval_kind: BotApprovalKind?, evidence_ref: String?, link: String?, confirm: Bool?, grant_operation: String?, subject: String?) {
+		self.op = op
+		self.request_id = request_id
+		self.expected_revision = expected_revision
+		self.stop_generation = stop_generation
+		self.reason = reason
+		self.note = note
+		self.handoff_mode = handoff_mode
+		self.scopes = scopes
+		self.handoff_id = handoff_id
+		self.operation_id = operation_id
+		self.hold_id = hold_id
+		self.execution_id = execution_id
+		self.execution_generation = execution_generation
+		self.run_id = run_id
+		self.run_attempt = run_attempt
+		self.approval_id = approval_id
+		self.approval_kind = approval_kind
+		self.evidence_ref = evidence_ref
+		self.link = link
+		self.confirm = confirm
+		self.grant_operation = grant_operation
+		self.subject = subject
+	}
+}
+
+/// 停止の4状態。`Pausing` は新規を遮断して排出している途中で、外部作業はまだ始められない。
+public enum BotPhase: String, Codable, Sendable, Equatable, Hashable {
+	case running
+	case pausing
+	case paused
+	case resuming
+}
+
+/// 引き渡し1件（`registered`）の表示。
+public struct BotHandoffView: Codable, Sendable, Equatable, Hashable {
+	public let handoff_id: String
+	public let scope: BotScope
+	/// `requested`／`active`／`released`／`cancelled`。
+	public let state: String
+
+	public init(handoff_id: String, scope: BotScope, state: String) {
+		self.handoff_id = handoff_id
+		self.scope = scope
+		self.state = state
+	}
+}
+
+/// 未確定の項目（確認対象）。
+public struct BotUnresolvedView: Codable, Sendable, Equatable, Hashable {
+	/// 理由コード（`bot_pause_handoff_unresolved`・`bot_pause_stop_registration_missing` など）。
+	public let code: String
+	/// 対象（実行ID・操作ID・保留IDなど）。
+	public let target: String
+	public let scope: BotScope
+	/// 不足している証拠・次の確認。
+	public let detail: String
+	/// 保留の操作（`resolve_local_hold`・`retire_local_hold`）の `hold_id` に使う ID。
+	public let item_id: String?
+	/// 項目が生まれた停止の世代。保留の操作の `stop_generation` に使う。
+	public let origin_generation: UInt64?
+
+	public init(code: String, target: String, scope: BotScope, detail: String, item_id: String?, origin_generation: UInt64?) {
+		self.code = code
+		self.target = target
+		self.scope = scope
+		self.detail = detail
+		self.item_id = item_id
+		self.origin_generation = origin_generation
+	}
+}
+
+/// 有効な個別排他。
+public struct BotExclusionView: Codable, Sendable, Equatable, Hashable {
+	public let exclusion_id: String
+	public let scope: BotScope
+	/// 元の停止世代。
+	public let origin_generation: UInt64
+	/// 由来（`cancelled_unconfirmed`・`ledger`・`local_hold`・`persistent_exclusion`・`handoff`）。
+	public let source: String
+
+	public init(exclusion_id: String, scope: BotScope, origin_generation: UInt64, source: String) {
+		self.exclusion_id = exclusion_id
+		self.scope = scope
+		self.origin_generation = origin_generation
+		self.source = source
+	}
+}
+
+/// 過去の起動の確認。停止の途中・停止済みのときだけ付く。残っている・確かめられない起動は `unresolved` に出る。
+public struct BotPriorBootsView: Codable, Sendable, Equatable, Hashable {
+	/// 実行が残っていないと確かめた起動の数。
+	public let ended: UInt32
+	/// 出所が分からず（この版より前か、別のホストの記録）、確かめていない起動の数。停止済みは妨げない。
+	public let unknown: UInt32
+	/// 人に向けた説明。
+	public let detail: String
+
+	public init(ended: UInt32, unknown: UInt32, detail: String) {
+		self.ended = ended
+		self.unknown = unknown
+		self.detail = detail
+	}
+}
+
+/// 停止中に bot が GitHub へ送った「外す操作」（キューのラベルか自動マージを外す）。停止中に送るのはこの2つ
+/// だけで、どちらも PR が merge されにくくなる向きにしか動かない。
+public struct BotWithdrawnView: Codable, Sendable, Equatable, Hashable {
+	/// `owner/name`。
+	public let repo: String
+	public let pr: UInt32
+	/// 何をしたかと、結果が分かっているか。
+	public let detail: String
+	public let at: Date
+
+	public init(repo: String, pr: UInt32, detail: String, at: Date) {
+		self.repo = repo
+		self.pr = pr
+		self.detail = detail
+		self.at = at
+	}
+}
+
+/// 結果の分からない自動マージの有効化が残り、「遅れて自動マージが入り得る」PR。PR が merge されるまで消えない。
+public struct BotLateAutoMergeView: Codable, Sendable, Equatable, Hashable {
+	/// `owner/name`。
+	public let repo: String
+	public let pr: UInt32
+	/// 残っている危険と、確実に止める手段。
+	public let detail: String
+
+	public init(repo: String, pr: UInt32, detail: String) {
+		self.repo = repo
+		self.pr = pr
+		self.detail = detail
+	}
+}
+
+/// `GET /v2/bot-control` の応答。通信断のときクライアントは最終確認時刻（`checked_at`）と状態未確認を出し、
+/// 成功を先取りしない。
+public struct BotControlStatus: Codable, Sendable, Equatable, Hashable {
+	public let phase: BotPhase
+	public let revision: Int64
+	/// 稼働世代。停止のたびに進み、旧世代の起点は新規確定できない。
+	public let generation: UInt64
+	public let reason: String?
+	public let note: String?
+	/// 操作起点（`web`／`cli`）。
+	public let origin: String?
+	public let actor: String?
+	public let since: Date?
+	public let handoff_mode: BotHandoffMode?
+	public let handoffs: [BotHandoffView]?
+	public let unresolved: [BotUnresolvedView]?
+	public let exclusions: [BotExclusionView]?
+	/// 解除条件・次にできること（理由コード）。
+	public let conditions: [String]?
+	/// 過去の起動（再起動の前の Service）の実行を確かめたか。起動の記録が1件もなければ省く（今の起動だけの停止）。
+	public let prior_boots: BotPriorBootsView?
+	/// 停止中に外したもの（この停止の間に送った分）。停止中も、この2つの外す操作だけは GitHub に書く。
+	public let withdrawn: [BotWithdrawnView]?
+	/// 遅れて自動マージが入り得る PR。
+	public let late_auto_merge: [BotLateAutoMergeView]?
+	/// 「外部作業開始可」。`Paused` で `registered` の引き渡しが `active` のときだけ真。
+	public let external_work_ready: Bool
+	/// 停止取消済みで、対象は未確認（Running でも外部作業可と表示しない）。
+	public let cancelled_unconfirmed: Bool
+	/// 停止が目安（24時間）を超えた。警告だけで、自動再開しない。
+	public let overlong: Bool
+	public let checked_at: Date
+
+	public init(phase: BotPhase, revision: Int64, generation: UInt64, reason: String?, note: String?, origin: String?, actor: String?, since: Date?, handoff_mode: BotHandoffMode?, handoffs: [BotHandoffView]?, unresolved: [BotUnresolvedView]?, exclusions: [BotExclusionView]?, conditions: [String]?, prior_boots: BotPriorBootsView?, withdrawn: [BotWithdrawnView]?, late_auto_merge: [BotLateAutoMergeView]?, external_work_ready: Bool, cancelled_unconfirmed: Bool, overlong: Bool, checked_at: Date) {
+		self.phase = phase
+		self.revision = revision
+		self.generation = generation
+		self.reason = reason
+		self.note = note
+		self.origin = origin
+		self.actor = actor
+		self.since = since
+		self.handoff_mode = handoff_mode
+		self.handoffs = handoffs
+		self.unresolved = unresolved
+		self.exclusions = exclusions
+		self.conditions = conditions
+		self.prior_boots = prior_boots
+		self.withdrawn = withdrawn
+		self.late_auto_merge = late_auto_merge
+		self.external_work_ready = external_work_ready
+		self.cancelled_unconfirmed = cancelled_unconfirmed
+		self.overlong = overlong
+		self.checked_at = checked_at
+	}
+}
+
+/// `POST /v2/bot-control` の応答。発行した秘密や ID は一度だけここに返す。
+public struct BotControlResponse: Codable, Sendable, Equatable, Hashable {
+	public let status: BotControlStatus
+	/// `issue_approval`・`issue_grant`・`issue_read_delegation`・`resolve_handoff` が返す ID。
+	public let issued_id: String?
+	/// `issue_read_delegation` が一度だけ返す不透明トークン。サービスは平文を保存しない。
+	public let issued_token: String?
+
+	public init(status: BotControlStatus, issued_id: String?, issued_token: String?) {
+		self.status = status
+		self.issued_id = issued_id
+		self.issued_token = issued_token
+	}
+}
+
 /// 件数。`asked` は `hits`・`misses`・`unanswered`・`open` の合計。
 public struct CalibrationCounts: Codable, Sendable, Equatable, Hashable {
 	/// 聞いた数。

@@ -464,6 +464,10 @@ fn audit_live(database: &Path) -> Result<AuditReport, StoreError> {
 impl Service {
     /// 週に1回、今の保存先の整合性を調べ、見つけたものがあれば直す案を判断待ちで聞く（定期の処理）。
     pub fn watch_integrity(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() {
             return Ok(());
         }
@@ -495,6 +499,10 @@ impl Service {
     fn after_audit(&self, report: &AuditReport, now: Timestamp) -> Result<(), StoreError> {
         let found = signature(report);
         let mut inner = lock(&self.inner);
+        // 頭で確かめてからここまでの間に停止していれば、開かずに次の回へ残す（#773）。
+        if !self.bot_running() {
+            return Ok(());
+        }
         let open: Vec<AttentionId> = inner
             .store
             .state()?
@@ -721,6 +729,25 @@ mod tests {
             skipped_references: false,
             checks,
         }
+    }
+
+    /// 監査のあいだに停止したら、判断待ちを開かずに次の回へ残す（#773）。再開すれば開く。
+    #[test]
+    fn a_pause_during_the_audit_leaves_the_ask_for_the_next_round() {
+        let h = super::super::board_sync::tests::harness();
+        let found = report(vec![check("binding_without_target", 3)]);
+        let asks = || {
+            let state = lock(&h.service.inner).store.state().unwrap();
+            let open = state.open_attention.into_iter();
+            open.filter(|a| is_integrity_ask(&a.id)).count()
+        };
+        h.service.bot_test_pause_now();
+        h.service.after_audit(&found, at(100)).unwrap();
+        assert_eq!(asks(), 0);
+        assert_eq!(h.service.bot_drive().unwrap(), BotPhase::Paused);
+        h.service.bot_test_command(BotOperation::Resume);
+        h.service.after_audit(&found, at(200)).unwrap();
+        assert_eq!(asks(), 1);
     }
 
     #[test]

@@ -598,5 +598,15 @@
     "method": "GET",
     "name": "get_vault_tag",
     "path": "/v2/projects/{project}/vault/tag"
+  },
+  {
+    "method": "GET",
+    "name": "get_bot_control",
+    "path": "/v2/bot-control"
+  },
+  {
+    "method": "POST",
+    "name": "post_bot_control",
+    "path": "/v2/bot-control"
   }
 ]

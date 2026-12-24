@@ -472,6 +472,35 @@ impl Dot {
         Ok(DotSent { session, outcome })
     }
 
+    /// Deck の知らせを送る。会話が今すぐ動けなければ、送らずに `None` を返す（#773）。
+    ///
+    /// 知らせを [`crate::ProcessPool`] の順番待ちに入れると、渡す直前に停止と保護を確かめ直せない。呼ぶ側が
+    /// 1件ずつの一覧のまま残し、次の回に送る。
+    pub fn send_notice(
+        &mut self,
+        runtime: &mut dyn AgentRuntime,
+        text: &str,
+        now: Timestamp,
+        resume: &dyn Fn(&SessionId) -> ResumeInfo,
+    ) -> Result<Option<DotSent>, DotError> {
+        if self.handing_off() {
+            return Err(DotError::HandingOff);
+        }
+        // 会話がまだなければ、持っていない ID で聞き、枠が空いているかを見る。
+        let session = self.state.session.clone();
+        if !runtime.can_run_now(&session.unwrap_or_else(|| SessionId(String::new()))) {
+            return Ok(None);
+        }
+        let session = self.ensure_running(runtime, now, resume)?;
+        if !runtime.can_run_now(&session) {
+            return Ok(None);
+        }
+        let outcome = runtime.send(&session, text)?;
+        self.state.used = true;
+        self.set_busy(true);
+        Ok(Some(DotSent { session, outcome }))
+    }
+
     /// 定期整理。条件を満たせば引き継ぎを始め、進める。
     pub fn tick(
         &mut self,

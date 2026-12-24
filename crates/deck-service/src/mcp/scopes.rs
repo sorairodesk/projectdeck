@@ -183,7 +183,12 @@ pub(crate) fn check(service: &crate::Service, check: &ScopeCheck<'_>) -> Option<
         return None;
     };
     let id = match service.ask_mcp_scope(check, kind, project.as_ref(), &reason) {
-        Ok(id) => id,
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return Some(format!(
+                "範囲の外なので実行しなかった（{reason}）。bot は停止中なので、判断待ちも出していない。再開してから呼び直す。"
+            ));
+        }
         Err(error) => {
             eprintln!("deck-service: MCP の範囲の外の判断待ちを出せない: {error}");
             return Some(format!(

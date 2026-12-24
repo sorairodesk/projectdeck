@@ -26,21 +26,23 @@ use std::time::Duration;
 use deck_agent::otel::TraceExport;
 use deck_agent::{
     AgentCheck, AntigravityPrReviewer, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime,
-    DEFAULT_AGENT_CHECK_TIMEOUT, PrReviewer, ProcessCliLauncher, ProcessPool, run_agent_check,
+    DEFAULT_AGENT_CHECK_TIMEOUT, ExecCgroup, PrReviewer, ProcessCliLauncher, ProcessPool,
+    run_agent_check,
 };
 use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
-    DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, MergeQueue, PREVIEW_FEATURE,
-    PROXY_V1_FEATURE, SecondReview, Service, Shell, SlackAccess, SystemClock, SystemDeployer,
-    TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config, has_refusal,
-    mcp_router, router_with_web, spawn_background, spawn_preview_proxy,
+    DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, LocalLinuxHost, MergeQueue,
+    PREVIEW_FEATURE, PROXY_V1_FEATURE, SecondReview, Service, Shell, SlackAccess, SystemClock,
+    SystemDeployer, TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config,
+    has_refusal, hold_service_lock, mcp_router, router_with_web, spawn_background,
+    spawn_preview_proxy,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
     GitHubSource, ProjectConfig, SlackReader, SlackWeb, SystemRunner, TranscriptReader,
 };
-use deck_store::{BoardRef, IconStore, IdeaStore, SqliteStore, StoreLocation};
+use deck_store::{BoardRef, IconStore, IdeaStore, SUPPORTED_SCHEMA, SqliteStore, StoreLocation};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
@@ -49,6 +51,8 @@ const USAGE: &str = "使い方: deck-service [--standby] <設定.json>（起動�
 
 /// `--agent-check` の作業フォルダ（data_dir の下）。外のセッションの一覧にも出さない。
 const AGENT_CHECK_DIR: &str = "agent-check";
+/// 同じ保存先の前の Service が終わるのを待つ長さ。
+const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// 小さなエージェントで、この版がエージェントを起こして1ターンを終えられるかを見る。
 fn agent_check(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -87,6 +91,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if args.len() == 1 && args[0] == "--features" {
         println!("{PROXY_V1_FEATURE}");
         println!("{HARNESS_FEATURE}");
+        println!("store-v{SUPPORTED_SCHEMA}");
         println!("{PREVIEW_FEATURE}");
         return Ok(());
     }
@@ -222,6 +227,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .create(&settings.data_dir)
             .map_err(|error| format!("data_dir {}: {error}", settings.data_dir.display()))?;
     }
+    // 同じ保存先で2つ目を動かさない。前の版が終わるのを少し待つ。プロセスが終わるまで放さない。
+    let _service_lock = hold_service_lock(&settings.data_dir, SERVICE_LOCK_WAIT)?;
     let store = SqliteStore::open(StoreLocation {
         database: settings.data_dir.join("deck.sqlite3"),
         backup_dir: settings.data_dir.join("backups"),
@@ -347,7 +354,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let mut launcher = ProcessCliLauncher::default();
+    // 実行ごとの cgroup（#773）。使えるかは起動時に1度だけ決め、起動役と起動の記録で同じものを使う。
+    let exec = if standby {
+        ExecCgroup::off("待機の起動")
+    } else {
+        ExecCgroup::detect()
+    };
+    match exec.reason() {
+        Some(reason) => println!(
+            "deck-service: 実行ごとの cgroup を使わない（{}: {reason}）。bot の停止は停止済みに進まない",
+            exec.mode().as_str()
+        ),
+        None => println!("deck-service: 実行ごとの cgroup を使う"),
+    }
+    let mut launcher = ProcessCliLauncher::default().with_exec_cgroup(&exec);
     if let Some((_, export)) = &traces {
         launcher = launcher.with_trace_export(export.clone());
     }
@@ -363,12 +383,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
     let board_io = Arc::new(GitHubBoards::new(projects.clone()).with_accounts(gh_accounts.clone()));
+    // #773：すべての実行を開始時に登録する停止ポート。起動世代は Service が決めてから合わせる。
+    let stop_port = deck_agent::StopPort::new(0);
+    stop_port.set_first_run_record(|| Err("起動の途中".into()));
+    let bot_host = Arc::new(LocalLinuxHost::new(config.host_id.clone(), exec));
     let idea_judge_dir = draft_dir.join("idea-judge");
     let idea_materials = GitHubSource::new(projects.clone()).with_accounts(gh_accounts.clone());
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
-            ClaudeRuntime::new(launcher, host.clone()),
+            ClaudeRuntime::new(launcher, host.clone()).with_stop_port(stop_port.clone()),
             config.pool_limits(),
             host.clone(),
         )),
@@ -414,7 +438,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         vault_exclude_names: config.exclude_names.clone(),
         devices,
         gh_accounts: gh_accounts.clone(),
+        host: bot_host,
     })?);
+    service.set_bot_stop_port(stop_port);
     // Idea の一括の判定（#163）。精査は統括 bot の仕事なので、統括のモデルで動かす。作業フォルダは下書きと
     // 同じ置き場の中なので、セッションの一覧に出ない。
     service.enable_idea_judge(deck_service::IdeaJudging {

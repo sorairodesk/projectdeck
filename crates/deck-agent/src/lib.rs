@@ -30,13 +30,16 @@ mod check;
 mod cli_version;
 mod dot;
 mod draft;
+mod exec_cgroup;
 mod executor;
 pub mod fake;
 mod icon_suggest;
 mod idea_judge;
+mod input;
 mod machine;
 mod memory;
 pub mod otel;
+mod permit;
 mod pool;
 mod process;
 mod rate_limit;
@@ -46,6 +49,7 @@ mod risk;
 mod runtime;
 mod spec;
 mod stamp;
+mod stop_port;
 #[cfg(test)]
 mod testing;
 mod trace;
@@ -58,10 +62,16 @@ pub use check::*;
 pub use cli_version::{CliVersion, Probe as CliVersionProbe};
 pub use dot::*;
 pub use draft::*;
+pub use exec_cgroup::{
+    ENABLE_ENV as EXEC_CGROUP_ENV, ExecCgroup, ExecMode, ExecPaths, FakeKernel, ProcessState,
+    ServiceProcess, TreeState, observe_process, observe_tree,
+};
 pub use executor::*;
 pub use icon_suggest::*;
 pub use idea_judge::*;
+pub use input::WRITE_LIMIT;
 pub use memory::{DotFiles, dot_dir_name};
+pub use permit::{Held, Permit, StartPermit};
 pub use pool::*;
 pub use process::*;
 pub use rate_limit::*;
@@ -71,4 +81,5 @@ pub use risk::*;
 pub use runtime::*;
 pub use spec::*;
 pub use stamp::*;
+pub use stop_port::*;
 pub use weekly_pick::*;

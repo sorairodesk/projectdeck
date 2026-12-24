@@ -146,7 +146,7 @@ impl CliVersion {
 
 /// 起動するプログラムの実行ファイル。名前だけなら起動と同じ PATH から探す。リンクは辿った先にする
 /// （CLI の更新でリンクの先が変わったら、別のファイルとして読み直すため）。
-fn resolve(probe: Probe<'_>) -> Option<PathBuf> {
+pub(crate) fn resolve(probe: Probe<'_>) -> Option<PathBuf> {
     let program = probe.program;
     let found = if program.is_absolute() {
         program.is_file().then(|| program.to_path_buf())

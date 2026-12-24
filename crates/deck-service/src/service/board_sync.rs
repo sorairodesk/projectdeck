@@ -390,4 +390,4 @@ mod drift;
 mod triage;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

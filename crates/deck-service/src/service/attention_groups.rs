@@ -1124,7 +1124,7 @@ impl Service {
             .cloned()
             .collect();
         for conflict in waiting {
-            let notices: Vec<(CoordinatorId, String)> = {
+            let notices: Vec<(CoordinatorId, AttentionItem, String)> = {
                 let inner = lock(&self.inner);
                 let Some(state) = state_of(&inner, &conflict) else {
                     continue;
@@ -1136,13 +1136,15 @@ impl Service {
                     let told = |id: &AttentionId| {
                         let dot = dot_questions::asker(id)?;
                         let asked = inner.store.attention(id).ok()?;
-                        Some((dot, settled_notice(&asked, &settled)))
+                        let text = settled_notice(&asked, &settled);
+                        Some((dot, asked, text))
                     };
                     settled.changed.iter().filter_map(told).collect()
                 })
             };
-            for (dot, text) in notices {
-                self.queue_dot_result(runtime, &dot, text);
+            for (dot, asked, text) in notices {
+                let repos = self.repos_of_attention(&asked);
+                self.queue_dot_result(runtime, &dot, repos, text);
             }
             lock(&self.attention_groups).change(|file| {
                 for record in &mut file.conflicts {

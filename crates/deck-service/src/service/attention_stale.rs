@@ -41,6 +41,7 @@
 //! - PR が merge・close されただけの作業の再開の確認：Refs の PR のあとに続きがあることも、close した PR を
 //!   作り直すこともある。Issue も閉じれば Track が Done になり（`tracks/done.rs`）、そこで閉じる。
 //! - 足りないテストの案（`merge_queue/test_ideas.rs`）：PR が merge されたあとでも、案を Track にするかを選べる。
+//!   その Issue を「もう1度作る／やめる」は、元の Issue が見つかったときに `test_ideas.rs` が閉じる。
 //! - 予算の知らせ（`budget_policy.rs`）：次の期間のものを出すときに差し替えるだけで、この整理では見ていない。
 //! - 止まりとぶつかりの知らせ、CLI の権限の確認、ハーネス・アカウントなどの確認：それぞれの見張りが
 //!   自分で閉じる。
@@ -385,7 +386,7 @@ impl Service {
     /// 終わった作業のセッションを片付けた（`settle_stale_sessions`）あとに呼ぶ。
     pub(crate) fn close_stale_attention(&self, runtime: &mut dyn AgentRuntime) {
         let now = self.clock.now();
-        let mut told: Vec<(CoordinatorId, String)> = Vec::new();
+        let mut told: Vec<(CoordinatorId, AttentionItem, String)> = Vec::new();
         // 本体のロックを持ったまま Idea のロックを取らないよう、先に写す（中身はフォルダの場所だけ）。
         let ideas = lock(&self.ideas).clone();
         // フォルダごと見えないとき（置き場が外れているなど）は、消されたことにしない。
@@ -409,12 +410,14 @@ impl Service {
                 if is_dot_write(&item.id)
                     && let Ok(Some(coordinator)) = dot_requester(&mut inner, &item)
                 {
-                    told.push((coordinator, closed_write_text(&item, &reason)));
+                    let text = closed_write_text(&item, &reason);
+                    told.push((coordinator, item, text));
                 }
             }
         }
-        for (coordinator, text) in told {
-            self.queue_dot_result(runtime, &coordinator, text);
+        for (coordinator, item, text) in told {
+            let repos = self.repos_of_attention(&item);
+            self.queue_dot_result(runtime, &coordinator, repos, text);
         }
     }
 }

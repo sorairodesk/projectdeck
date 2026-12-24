@@ -96,6 +96,12 @@ impl Service {
             for target in inner.store.queue_targets()? {
                 held += inner.store.queued_messages(&target)?.len();
             }
+            held += inner
+                .store
+                .bot_messages()?
+                .iter()
+                .filter(|bot| bot.state == deck_store::BotMessageState::Waiting)
+                .count();
             (inner.store.state()?, held)
         };
         let busy: Vec<&SessionId> = state

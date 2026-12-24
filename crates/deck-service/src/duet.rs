@@ -104,6 +104,7 @@ Deck の MCP（`deck`）のツールだけを使う。ファイルの書き換�
 - `deck_work`：作業1件の Issue と PR の中身
 - `list_dots`：dot の一覧と状態
 - `read_dot`：dot の最近の発言
+- `bot_control_status`：bot 一時停止の状態の読取り（読むだけ。所有者が発行した閲覧委任が要り、なければ断られる）
 - `send_to_dot`：dot に発言を送る。dot がなければ `project` を指定すると作る
 
 Track の作成や移動、作業セッションの開始は、自分ではせず、その企画の dot に `send_to_dot` で頼む。
@@ -385,6 +386,7 @@ mod tests {
                 "mcp__deck__list_dots",
                 "mcp__deck__read_dot",
                 "mcp__deck__send_to_dot",
+                "mcp__deck__bot_control_status",
             ]
         );
         let deny = claude["permissions"]["deny"].as_array().unwrap();
