@@ -269,20 +269,8 @@ impl Service {
         let delivery = self.delivery();
         let _delivery = lock(&delivery);
         let inner = lock(&self.inner);
-        // 渡す順（`next_in`）に並べる。bot の発言は、その `after_seq` までの利用者の発言のあと。
-        let mut listed: Vec<((i64, i64), QueuedMessage)> = inner
-            .store
-            .queue_rows(target)?
-            .into_iter()
-            .map(|row| ((row.seq, 0), view(row.record)))
-            .collect();
-        listed.extend(
-            waiting(inner.store.bot_messages_for(target)?)
-                .map(|bot| ((bot.after_seq, bot.seq), bot_view(bot))),
-        );
-        listed.sort_by_key(|(order, _)| *order);
         Ok(QueuedMessageList {
-            messages: listed.into_iter().map(|(_, message)| message).collect(),
+            messages: list_in(inner.store.as_ref(), target)?,
         })
     }
 
@@ -329,16 +317,25 @@ impl Service {
 
     /// 送り先にためた発言を、すべて消す。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn drop_queue(&self, target: &QueueTarget) -> Result<(), ApiError> {
-        let mut inner = lock(&self.inner);
-        for record in inner.store.queued_messages(target)? {
-            inner.store.remove_queued_message(&record.id)?;
+        for record in self.clear_queue(target)? {
             self.release_attachments(&record.text);
+        }
+        Ok(())
+    }
+
+    /// 送り先にためた発言を、すべて消す。添えたファイルは、ほかの会話に渡したものとして残す。消した利用者の発言を
+    /// 返す。`runtime` のロックを持ったまま呼ぶ。
+    pub(super) fn clear_queue(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, ApiError> {
+        let mut inner = lock(&self.inner);
+        let records = inner.store.queued_messages(target)?;
+        for record in &records {
+            inner.store.remove_queued_message(&record.id)?;
         }
         let bots: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(target)?)
             .map(|bot| bot.message.id)
             .collect();
         inner.store.remove_bot_messages(&bots)?;
-        Ok(())
+        Ok(records)
     }
 
     /// 終わったセッションに、渡すのを待っている bot の発言を消す（もう渡す相手がいない）。起動時と、配送のたびに
@@ -357,7 +354,9 @@ impl Service {
             .into_iter()
             .filter(|bot| match &bot.message.target {
                 QueueTarget::Session(id) => {
+                    // 次のアカウントの会話に回すのを待っていれば、残った発言もそこへ渡す（`limit_move.rs`）。
                     sessions.iter().any(|s| &s.id == id && is_ended(s.state))
+                        && !lock(&self.start_queue).moving(id)
                 }
                 QueueTarget::Coordinator(_) => false,
             })
@@ -782,6 +781,24 @@ pub(super) fn queued_in(
 ) -> Result<bool, StoreError> {
     Ok(!store.queued_messages(target)?.is_empty()
         || waiting(store.bot_messages_for(target)?).next().is_some())
+}
+
+/// 送り先にためた発言を、渡す順（`next_in`）に並べる。bot の発言は、その `after_seq` までの利用者の発言のあと。
+pub(super) fn list_in(
+    store: &dyn deck_store::DeckStore,
+    target: &QueueTarget,
+) -> Result<Vec<QueuedMessage>, StoreError> {
+    let mut listed: Vec<((i64, i64), QueuedMessage)> = store
+        .queue_rows(target)?
+        .into_iter()
+        .map(|row| ((row.seq, 0), view(row.record)))
+        .collect();
+    listed.extend(
+        waiting(store.bot_messages_for(target)?)
+            .map(|bot| ((bot.after_seq, bot.seq), bot_view(bot))),
+    );
+    listed.sort_by_key(|(order, _)| *order);
+    Ok(listed.into_iter().map(|(_, message)| message).collect())
 }
 
 fn waiting_bot(

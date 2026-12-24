@@ -995,9 +995,17 @@ async fn the_order_starts_on_the_first_account_with_room() {
     assert_eq!(last_start(&h).claude_account, None);
     finish(&h, &forked.session.id).await;
 
-    // モデルごとの枠は、モデルをアカウントより先に決めるまで見ない（#683 の2段目）。
+    // モデルごとの枠は、そのモデルで始める作業だけに効く。
     limit_for(&h, Some("team"), RateLimitKind::Opus, 3_600);
-    assert_eq!(ran_on(&h, "w5").await, team());
+    let on = async |model: &str, k: &str| {
+        let mut request = work_request(k);
+        request.model = Some(model.into());
+        let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+        finish(&h, &started.session.id).await;
+        last_start(&h).claude_account
+    };
+    assert_eq!(on("opus", "w5").await, None);
+    assert_eq!(on("sonnet", "w6").await, team());
 }
 
 /// 前の実行のセッションを起こし直すときも、順番ではなく、残った記録のアカウントで起こす。
@@ -1077,6 +1085,105 @@ async fn projects_with_unreadable_choices_do_not_join_the_order() {
     read::<ClaudeAccountsResponse>(h.post("/v2/project-claude-account", &file_choice).await).await;
     assert_eq!(ran_on(&h, "w2").await, team());
     assert_eq!(ran_on(&deck("{}"), "w1").await, team());
+}
+
+/// 読めない項目は、ほかの企画を選び直しても消さない（起こし直したあと、固定していたかもしれない企画が順番に
+/// 入らないように）。その企画を選び直したときだけ消える。
+#[tokio::test]
+async fn unreadable_choices_are_written_back_until_chosen_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("claude-account-choices.json");
+    std::fs::write(
+        &file,
+        r#"{"projects": {"p": {"later": 1}, "gone": {"x": [2]}}}"#,
+    )
+    .unwrap();
+    let saved = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+    };
+    let deck = || {
+        let h = work_harness();
+        let accounts = ClaudeAccounts::read(ORDER, &["server", "macbook", "iphone"], &["p"]);
+        let login = FakeLogin::new(LoginState::Ready);
+        h.service
+            .enable_claude_accounts_saved(accounts.unwrap(), Arc::new(login), file.clone())
+            .unwrap();
+        h
+    };
+    let h = deck();
+    let choice = pick("p", Some("team"), false, "c1");
+    read::<ClaudeAccountsResponse>(h.post("/v2/project-claude-account", &choice).await).await;
+    assert_eq!(
+        saved()["projects"],
+        serde_json::json!({"p": "team", "gone": {"x": [2]}})
+    );
+    read::<ClaudeAccountsResponse>(
+        deck()
+            .post("/v2/project-claude-account", &pick("p", None, false, "c2"))
+            .await,
+    )
+    .await;
+    assert_eq!(saved()["projects"], serde_json::json!({"gone": {"x": [2]}}));
+}
+
+/// 順番のアカウントを使えない理由が、利用者が閉じた理由に戻ったら、途中の理由の判断待ちは残さない。
+#[tokio::test]
+async fn an_ask_for_a_past_reason_closes_even_if_the_reason_was_dismissed() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::NoFolder);
+    enable(&h, ORDER, &login);
+    assert_eq!(ran_on(&h, "w1").await, None);
+    let first = account_asks(&h).await.pop().expect("判断待ち");
+    assert!(
+        first.ask.contains("またこのアカウントも順番に入ります"),
+        "{}",
+        first.ask
+    );
+    let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+    let _: AttentionItem = read(answer(&h, &first.id, dismiss, "d1").await).await;
+
+    login.set(LoginState::NotLoggedIn);
+    h.advance(61);
+    assert_eq!(ran_on(&h, "w2").await, None);
+    assert_eq!(account_asks(&h).await.len(), 1);
+
+    login.set(LoginState::NoFolder);
+    h.advance(61);
+    h.service.start_ready_tracks().unwrap();
+    assert!(account_asks(&h).await.is_empty(), "前の理由のまま残さない");
+    assert_eq!(ran_on(&h, "w3").await, None);
+    assert!(
+        account_asks(&h).await.is_empty(),
+        "閉じたものは出し直さない"
+    );
+}
+
+/// 2台の端末で同じアカウントを使えないとき、始めるたびに判断待ちが入れ替わらない。
+#[tokio::test]
+async fn asks_do_not_alternate_between_devices() {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    let login = FakeLogin::new(LoginState::NoFolder);
+    let text = ORDER.replace(
+        r#""~/.claude-team""#,
+        r#""~/.claude-team", "devices": {"macbook": "/Users/user/.claude-team"}"#,
+    );
+    enable(&h, &text, &login);
+    let mac = async |available: bool| {
+        let on = SetDeviceAvailableRequest { available };
+        read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    };
+    mac(true).await;
+    assert_eq!(ran_on(&h, "w1").await, None);
+    assert!(last_start(&h).remote.is_some());
+    let first = account_asks(&h).await.pop().expect("判断待ち");
+    mac(false).await;
+    h.advance(61);
+    assert_eq!(ran_on(&h, "w2").await, None);
+    assert!(last_start(&h).remote.is_none());
+    let asks = account_asks(&h).await;
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(asks[0].id, first.id);
 }
 
 /// 順番で既定でないアカウントになったセッションの会話は、企画にアカウントを決めていなくても、窓口には

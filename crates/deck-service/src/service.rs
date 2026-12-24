@@ -137,6 +137,7 @@ pub use decision_explanation::{
 mod decision_packs;
 mod lane_lock;
 mod lane_plan;
+mod limit_move;
 mod measurement;
 mod pressure;
 mod pressure_access;
@@ -304,6 +305,8 @@ pub struct Service {
     track_leftovers: Mutex<track_leftover::TrackLeftovers>,
     /// ホストの空きを待つ作業（`start_queue.rs`、#807）。ほかのロックを持ったまま取ってよい。
     start_queue: Mutex<start_queue::StartQueue>,
+    /// 動いているターンに届いた利用枠切れ（`limit_move.rs`、#683）。ほかのロックを持ったまま取ってよい。
+    limit_stops: Mutex<limit_move::LimitStops>,
     /// 裏の作業が動いているセッション（`work_slots.rs`、#807）。ほかのロックを持ったまま取ってよい。
     background: Mutex<work_slots::BackgroundWork>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
@@ -922,6 +925,7 @@ impl Service {
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
             track_leftovers: Mutex::new(track_leftover::TrackLeftovers::open(&deps.dots.dir)),
             start_queue: Mutex::new(start_queue::StartQueue::open(&deps.dots.dir)),
+            limit_stops: Default::default(),
             background: Mutex::default(),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
@@ -1441,7 +1445,8 @@ impl Service {
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
         self.record_events(&events);
-        self.note_limits(runtime.drain_limits());
+        let limits = runtime.drain_limits();
+        self.note_limits(&limits);
         // 起きた会話のホストと役割は、記録したものから読む。
         self.note_background(runtime, &events);
         self.record_spans(&runtime.drain_spans());
@@ -1449,6 +1454,8 @@ impl Service {
         self.observe_coordinators(&events);
         // 一時停止で止まった作業を、dot に「中断した」と知らせる前に記録する（#1237）。
         self.note_pauses(runtime, &events);
+        // 利用枠が切れて止まった作業を、次のアカウントへ回す（#683）。
+        self.note_limit_stops(&limits, &events);
         // dot が始めた作業の節目を、その dot に知らせる。
         self.notify_dot_workers(runtime, &events);
     }
