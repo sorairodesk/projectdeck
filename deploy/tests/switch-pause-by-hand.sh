@@ -27,6 +27,16 @@ export DECK_SWITCH_DRAIN_MINUTES=1
 drains unstarted=2
 run switch --force next || fail "切り替えない"
 has "まだ始まっていない会話が 2 個ある"
+# 待ち始めたときにもう上限の時刻でも、1度は様子を見てから決める。
+pause_scene pause_limit_already_past
+export DECK_SWITCH_DRAIN_MINUTES=1 DECK_DRAIN_MINUTE_SECS=0
+drains unstarted=2
+run switch next && fail "上限を過ぎても切り替えた"
+has "作業中のセッションがある（1）"
+row 'r["result"] == "postpone" and r["paused"] == 2 and r["still_running"]'
+drains blocking=0
+run switch next || fail "止まった作業を見ずに、切り替えをやめた"
+row 'r["result"] == "switch"'
 pause_scene pause_force_unreadable
 export DECK_SWITCH_DRAIN_MINUTES=1
 drains blocking=null unstarted=null

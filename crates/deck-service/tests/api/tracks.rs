@@ -1232,3 +1232,179 @@ async fn work_waiting_for_a_reservation_starts_once_the_refactor_is_back_in_idea
         [RuntimeCall::Start(_)]
     ));
 }
+
+/// 自動の開始を待つ Track #1 と、手の空いた前の会話。#2 が終わると始まる。
+async fn waiting_with_an_old_conversation(h: &Harness) -> (TrackId, SessionId) {
+    crate::start_queue::monitor(h, crate::start_queue::ROOMY);
+    let app = lane_dot(h).await;
+    let state = h.state().await;
+    let (track, before) = (card_of(&state, 1).track.id, card_of(&state, 2).track.id);
+    let started = dot_start(&app, &track, &[]).await;
+    let old = SessionId(started["session"].as_str().unwrap().into());
+    h.owned_state(&old, SessionState::Idle, SessionRole::Work);
+    let path = format!("/v2/tracks/{track}/after");
+    let _: Track = read(
+        h.post(
+            &path,
+            &set_after(vec![before], true, Some("続きをして"), "after"),
+        )
+        .await,
+    )
+    .await;
+    h.clock.0.fetch_add(60, Ordering::SeqCst);
+    (track, old)
+}
+
+/// 画面から始める。
+async fn by_hand(h: &Harness, role: SessionRole, target: BindingTarget) -> SessionId {
+    let request = StartSessionRequest {
+        target,
+        ..start_request(role, "by-hand")
+    };
+    let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    h.owned_state(&started.session.id, SessionState::Working, role);
+    started.session.id
+}
+
+/// #2 の PR が merge され、自動の開始と PR の知らせの回が来る。続きの指示が届いた会話と、新しく起こした数を返す。
+async fn finish_the_track_before(h: &Harness) -> (Vec<SessionId>, usize) {
+    // PR の知らせは、最初の回では今の様子を覚えるだけ。
+    h.service.advance_merge_queue().unwrap();
+    let mut done = work_summary(2, Column::Done);
+    done.pr = Some(pr(PrState::Merged));
+    h.works.lock().unwrap().works[1] = done;
+    h.service.poll_works().unwrap();
+    let works = || {
+        let launched = h.launched().into_iter();
+        launched.filter(|l| l.role == SessionRole::Work).count()
+    };
+    let launched = works();
+    for _ in 0..2 {
+        h.service.start_ready_tracks().unwrap();
+        h.service.advance_merge_queue().unwrap();
+        h.service.tick_coordinators();
+    }
+    let mut asked = Vec::new();
+    for session in h.state().await.sessions {
+        let sent = h.sent_to(&session.id);
+        if sent.iter().any(|text| text.contains("前の Track ")) {
+            asked.push(session.id);
+        }
+    }
+    (asked, works() - launched)
+}
+
+/// 本物の保存先。セッションを、変わったのが古い順に返す。
+fn sqlite(dir: &tempfile::TempDir) -> SqliteStore {
+    let store = SqliteStore::open(StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    });
+    store.unwrap()
+}
+
+/// 待つ間に利用者が同じ作業を画面から始めたら、続きは、その会話の手が空いてから1回だけ頼む。前の会話には何も
+/// 届かず、新しくも起こさない。失敗が続いて止めた Track でも同じ（#1721）。
+#[tokio::test]
+async fn work_started_by_hand_gets_the_automatic_start_instead_of_the_old_conversation() {
+    let hows = ["Issue", "Track", "fork"].into_iter();
+    let cases = hows.flat_map(|how| [(how, false), (how, true)]);
+    // 会話の一覧は、記録が変わった古い順に並ぶ。前の会話が先のときと、あとのときの両方を見る。
+    let cases = cases.flat_map(|(how, stopped)| [(how, stopped, false), (how, stopped, true)]);
+    for (how, stopped, old_changed_last) in cases {
+        let case = format!("{how} 止めた: {stopped} 前の会話の記録があと: {old_changed_last}");
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness_built(sqlite(&dir), None, true, None);
+        let (track, old) = waiting_with_an_old_conversation(&h).await;
+        if stopped {
+            (0..3).for_each(|_| crate::track_attempts::fail(&h, &old));
+            h.service.start_ready_tracks().unwrap();
+            let asks = h.state().await.attention;
+            assert!(asks.iter().any(|a| a.id.0.starts_with("track-attempts:")));
+        }
+        let new = match how {
+            "Issue" => by_hand(&h, SessionRole::Work, BindingTarget::Work(work_ref(1))).await,
+            "Track" => by_hand(&h, SessionRole::Work, BindingTarget::Track(track)).await,
+            _ => {
+                let fork = ForkSessionRequest {
+                    prompt: Some("別の案で進めて".into()),
+                    idempotency_key: key("fork"),
+                };
+                let path = format!("/v2/sessions/{old}/fork");
+                let forked: SessionResponse = read(h.post(&path, &fork).await).await;
+                forked.session.id
+            }
+        };
+        h.owned_state(&new, SessionState::Working, SessionRole::Work);
+        if old_changed_last {
+            h.owned_state(&old, SessionState::Idle, SessionRole::Work);
+        }
+        let before = h.sent_to(&old).len();
+        assert_eq!(finish_the_track_before(&h).await, (vec![], 0), "{case}");
+        h.owned_state(&new, SessionState::Idle, SessionRole::Work);
+        h.service.tick_coordinators();
+        assert_eq!(finish_the_track_before(&h).await, (vec![new.clone()], 0));
+        assert_eq!(h.sent_to(&old).len(), before, "{case}");
+        let sent = h.sent_to(&new);
+        let started = sent.iter().filter(|text| text.contains("前の Track "));
+        assert_eq!(started.count(), 1, "{case}: {sent:?}");
+    }
+}
+
+/// 同じ作業の会話がいくつもあれば、記録が変わった順によらず、動いているか新しいものへ頼む。終わった会話と、同じ
+/// Track の別の Issue の作業へは頼まない（#1721）。
+#[tokio::test]
+async fn an_automatic_start_goes_to_the_latest_conversation_of_the_work() {
+    let cases = [
+        "新しい",
+        "新しい（前の会話の記録があと）",
+        "前のものが動いている",
+        "前のものが許可待ち",
+        "終わった",
+        "別の Issue",
+    ];
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness_built(sqlite(&dir), None, true, None);
+        let (track, old) = waiting_with_an_old_conversation(&h).await;
+        let issue = if case == "別の Issue" { 3 } else { 1 };
+        if issue == 3 {
+            let links = format!("/v2/tracks/{track}/links");
+            let link = link_request(TrackItem::Issue(item(3)), "l3");
+            let _: Track = read(h.post(&links, &link).await).await;
+            let more = work_summary(3, Column::Todo);
+            h.works.lock().unwrap().works.push(more);
+            h.service.poll_works().unwrap();
+        }
+        let target = BindingTarget::Work(work_ref(issue));
+        let new = by_hand(&h, SessionRole::Work, target).await;
+        if issue == 3 {
+            // 画面は、始めたあとで Track への紐づけも足す。
+            let bind = BindingRequest {
+                binding: WorkBinding {
+                    target: BindingTarget::Track(track),
+                    session: new.clone(),
+                },
+                idempotency_key: key("bind"),
+            };
+            let _: WorkBinding = read(h.post("/v2/bindings", &bind).await).await;
+        }
+        let (old_now, new_now, asked) = match case {
+            "前のものが許可待ち" => {
+                let waiting = SessionState::WaitingPermission;
+                (waiting, SessionState::Idle, vec![new.clone()])
+            }
+            // ターンが終わるまで、順番待ちに入る。
+            "前のものが動いている" => (SessionState::Working, SessionState::Idle, vec![]),
+            "終わった" => (SessionState::Idle, SessionState::Done, vec![old.clone()]),
+            "別の Issue" => (SessionState::Idle, SessionState::Working, vec![old.clone()]),
+            _ => (SessionState::Idle, SessionState::Idle, vec![new.clone()]),
+        };
+        h.owned_state(&new, new_now, SessionRole::Work);
+        h.owned_state(&old, old_now, SessionRole::Work);
+        if ["新しい", "前のものが動いている"].contains(&case) {
+            h.owned_state(&new, new_now, SessionRole::Work);
+        }
+        assert_eq!(finish_the_track_before(&h).await, (asked, 0), "{case}");
+    }
+}

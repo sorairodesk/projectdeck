@@ -25,7 +25,7 @@ fn finished(session: &SessionId, turn: &str, stop: Option<&str>, is_error: bool)
     })
 }
 
-fn fail(h: &Harness, session: &SessionId) {
+pub(crate) fn fail(h: &Harness, session: &SessionId) {
     h.owned_state(session, SessionState::Working, SessionRole::Work);
     h.emit(vec![finished(
         session,
