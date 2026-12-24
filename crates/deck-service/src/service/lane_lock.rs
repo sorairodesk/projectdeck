@@ -11,7 +11,8 @@
 //!   同じ区画を2つの Track が持っているとき（区画を書く前に両方を始めた、など）は、先に作った Track を
 //!   持ち主とする。
 //! - リファクタの Track（`refactor` のラベル）は、始める前から区画を取っておく（予約）。取っておくのは、
-//!   採用されていて、自動の開始を待っている間だけ（#845）。始めた Track があれば、予約より先に持ち主になる。
+//!   採用されていて自動の開始を待っている間と、作業中・Preview の列にある間（Deck の外で進めている）だけ
+//!   （#845）。始めた Track があれば、予約より先に持ち主になる。
 //! - dot が作業を始めるとき、区画がほかの Track に持たれていれば始めない。持ち主の Track を前の Track
 //!   （[`Track::after`]）にして、自動で始める設定（[`Track::auto_start`]）にする（[`Service::claim_lanes`]）。
 //! - 自動で始めるときも、区画が空いているかを確かめる（`track_order.rs` の `ready_to_start`）。区画を
@@ -118,11 +119,16 @@ pub(super) fn from_labels(tags: &[Tag]) -> (Vec<String>, Option<AutoStart>) {
     (lanes, auto_start)
 }
 
-/// まだ始めていないリファクタの Track が、区画を取っておくか。採用されていて、自動の開始を待っている間だけ。
-/// 始まらない Track が区画をふさがないように、始める条件（`track_order.rs` の `ready_to_start`）と同じ
-/// 採用の判定で見る（#845）。
+/// Deck がまだ始めていないリファクタの Track が、区画を取っておくか（#845）。
+///
+/// - 採用されていて、自動の開始を待っている間。始まらない Track が区画をふさがないように、始める条件
+///   （`track_order.rs` の `ready_to_start`）と同じ採用の判定で見る。
+/// - 作業中か Preview の列にある間。Deck の外で進めているので、同じ区画の作業を重ねない。開いた PR では
+///   見ない（公開のリポジトリでは、だれの PR でも Issue につながる）。
 fn reserving(track: &Track, state: &StoredState) -> bool {
-    refactor(track) && track_order::pending_auto(track) && track_order::adopted(track, state)
+    let outside = matches!(track.column, Column::InProgress | Column::Preview);
+    refactor(track)
+        && (outside || (track_order::pending_auto(track) && track_order::adopted(track, state)))
 }
 
 /// `before` が `track` と同じ区画のまだ始めていないリファクタで、`track` の前の Track になっていても待たなくて
@@ -130,14 +136,15 @@ fn reserving(track: &Track, state: &StoredState) -> bool {
 ///
 /// - 予約していない（[`reserving`]）もの。予約している間に前の Track にされ、そのあと Idea に戻ったものを
 ///   待つと、始まらない Track を待ち続ける。
-/// - `track` がもう作業を始めていて区画を持つとき。予約は `track` が手放すまで始まらないので、待つと両方が
-///   止まる。
+/// - `track` がもう作業を始めていて、`before` が自動の開始を待っているとき。`before` は `track` が区画を
+///   手放すまで始まらないので、待つと両方が止まる。
 pub(super) fn passes_reservation(track: &Track, before: &Track, state: &StoredState) -> bool {
     refactor(before)
         && !released(before)
         && before.lanes.iter().any(|lane| track.lanes.contains(lane))
         && !started(before, state)
-        && (!reserving(before, state) || started(track, state))
+        && (!reserving(before, state)
+            || (started(track, state) && track_order::pending_auto(before)))
 }
 
 /// Track が今、自分の区画を持っているか。作業を始めた Track と、予約しているリファクタの Track。
@@ -256,12 +263,12 @@ impl Service {
             return Ok(None);
         }
         // 承認を受けて始める、採用していない Track も、自動の開始は採用されてからになる（#845）。
-        let start = match track_order::adopted(&track, &state) {
-            true => "この指示で自動で始める",
-            false => {
-                "この指示を残して待つ。採用していないので、空いただけでは始まらず、\
-                 利用者が Track を Todo にすると自動で始まる"
-            }
+        let start = match track_order::not_startable(&track, &state) {
+            None => "この指示で自動で始める".to_owned(),
+            Some(held) => format!(
+                "この指示を残して待つが、空いただけでは始まらない。{}",
+                held.alone()
+            ),
         };
         let busy: Vec<String> = blockers
             .iter()

@@ -268,11 +268,11 @@ fn started_auto(track: &Track) -> bool {
 }
 
 /// 自動の開始を待っているのに、採用されていないので始めないわけ。
-enum NotAdopted {
+pub(super) enum NotAdopted {
     /// Track が採用の列にない。Todo にすると始まる。
     Column,
-    /// Track は採用の列にあるが、同じ Issue をつないだ、この題名の Track が採用の列にない。
-    Other(String),
+    /// Track は採用の列にあるが、同じ Issue をつないだ、この題名の Track が Idea か Done にある。
+    Other(String, Column),
 }
 
 impl NotAdopted {
@@ -280,24 +280,27 @@ impl NotAdopted {
     fn after_wait(&self, when: &str) -> String {
         match self {
             Self::Column => format!("（Todo にすると、{when}自動で開始）"),
-            Self::Other(_) => format!("（{}）", self.alone()),
+            Self::Other(..) => format!("（{}）", self.alone()),
         }
     }
 
     /// ほかに待つものがないときの言葉。
-    fn alone(&self) -> String {
+    pub(super) fn alone(&self) -> String {
         match self {
             Self::Column => "Todo にすると自動で開始".into(),
-            Self::Other(title) => {
-                format!("同じ Issue の「{title}」が採用されていないので、自動では始めない")
+            Self::Other(title, Column::Done) => {
+                format!("同じ Issue の「{title}」が Done にあるので始めない（しまうと自動で開始）")
             }
+            Self::Other(title, _) => format!(
+                "同じ Issue の「{title}」が Idea にあるので始めない（Todo にするか、しまうと自動で開始）"
+            ),
         }
     }
 }
 
 /// 採用されていないので自動では始めないか。Issue がないもの、まだ取り込んでいないもの、終わった Track は
 /// 別の話なので `None`。
-fn not_startable(track: &Track, state: &StoredState) -> Option<NotAdopted> {
+pub(super) fn not_startable(track: &Track, state: &StoredState) -> Option<NotAdopted> {
     let issue = issue_of(track)?;
     if !pending_auto(track) || lane_lock::released(track) || adopted(track, state) {
         return None;
@@ -317,7 +320,7 @@ fn not_startable(track: &Track, state: &StoredState) -> Option<NotAdopted> {
             && !merge_queue::adopted_column(other.column)
             && links(other)
     })?;
-    Some(NotAdopted::Other(other.title.clone()))
+    Some(NotAdopted::Other(other.title.clone(), other.column))
 }
 
 /// 前の Track か区画を待っているか、自動で始めたかのバッジ。`held` は、採用されていないので始めないわけ。
@@ -490,7 +493,8 @@ impl Service {
             if started >= START_AT_ONCE || self.draining() {
                 break;
             }
-            // 前の1件を始める間に、利用者が Idea に戻していることがある（#845）。
+            // 前の1件を始める間に、GitHub の取得が Done に動かしたり、同じ Issue の別の Track を作ったりする
+            // ことがある（利用者の列の変更は `runtime` のロックを待つので、間に入らない）。
             let state = lock(&self.inner).store.state()?;
             let Some(track) = ready_to_start(&state).into_iter().find(|t| t.id == id) else {
                 continue;
@@ -684,14 +688,24 @@ impl Service {
     fn record_auto_start(&self, id: &TrackId, outcome: AutoStarted) -> Result<(), StoreError> {
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
-        let Some(mut track) = state.tracks.into_iter().find(|t| &t.id == id) else {
+        let Some(mut track) = state.tracks.iter().find(|t| &t.id == id).cloned() else {
             return Ok(());
         };
+        let asked = track.clone();
         let Some(auto) = track.auto_start.as_mut().filter(|a| a.started.is_none()) else {
             return Ok(());
         };
         if track.archived_at.is_some() {
             return Ok(());
+        }
+        // 待たずに始めた予約（`lane_lock.rs`）は、前の Track から外す。残すと、この作業の PR が merge の順番で
+        // 予約の Track を待ち、予約の Track は区画を待って、両方が止まる（#845）。
+        if outcome.session.is_some() {
+            let passed: HashSet<TrackId> = (state.tracks.iter())
+                .filter(|before| lane_lock::passes_reservation(&asked, before, &state))
+                .map(|before| before.id.clone())
+                .collect();
+            track.after.retain(|before| !passed.contains(before));
         }
         auto.started = Some(outcome);
         let now = self.clock.now();
@@ -926,6 +940,19 @@ mod tests {
         let text = start_prompt(&b, &s, &issue, None);
         assert!(!text.contains("Track r"), "{text}");
 
+        // 作業中か Preview のものは、Deck が始めていなくても、外で進めているので待つ。
+        for (column, auto) in [
+            (Column::InProgress, None),
+            (Column::Preview, None),
+            (Column::InProgress, waiting()),
+        ] {
+            let mut outside = r.clone();
+            (outside.column, outside.auto_start) = (column, auto.clone());
+            let s = state(vec![outside, b.clone()], works());
+            assert!(!ids(&s).contains(&"b".to_string()), "{column:?} {auto:?}");
+            let label = badge_of(&b, &s).unwrap();
+            assert!(label.starts_with("待ち：「Track r」"), "{label}");
+        }
         // 自動の開始を外したリファクタも、始まらないので待たない。
         r.column = Column::Todo;
         r.auto_start = None;
@@ -961,6 +988,10 @@ mod tests {
             session: SessionId("s".into()),
         }];
         assert_eq!(ids(&s), ["b"]);
+        // 外で進めているリファクタは、`b` を待たずに終わるので、待つ。
+        s.tracks[0].column = Column::InProgress;
+        s.tracks[0].auto_start = None;
+        assert!(ids(&s).is_empty());
     }
 
     /// 採用していないので始めないことを、カードに出す（#845）。
@@ -996,11 +1027,18 @@ mod tests {
         b.column = Column::Todo;
         let mut twin = track("twin", 2, None);
         twin.column = Column::Idea;
+        let s = state(vec![b.clone(), twin.clone()], works());
+        assert!(ids(&s).is_empty());
+        assert_eq!(
+            badge_of(&b, &s).unwrap(),
+            "同じ Issue の「Track twin」が Idea にあるので始めない（Todo にするか、しまうと自動で開始）"
+        );
+        twin.column = Column::Done;
         let s = state(vec![b.clone(), twin], works());
         assert!(ids(&s).is_empty());
         assert_eq!(
             badge_of(&b, &s).unwrap(),
-            "同じ Issue の「Track twin」が採用されていないので、自動では始めない"
+            "同じ Issue の「Track twin」が Done にあるので始めない（しまうと自動で開始）"
         );
 
         // Done に入った Track には、始めるとも始めないとも出さない。
