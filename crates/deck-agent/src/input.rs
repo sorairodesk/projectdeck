@@ -285,8 +285,9 @@ enum Phase {
 #[derive(Default)]
 struct QueueState {
     waiting: VecDeque<Queued>,
-    /// 書いている行：書き始めた時刻と、[`Queued::reports`]。
-    writing: Option<(Instant, bool)>,
+    /// 書いている行を書き始めた時刻。結果を自分で伝える行では `None`：頼んだ側が時間を計っていて、見張りも計ると、
+    /// ちょうど書き終えたときに「書けた」と「壊れた」の両方になり得る。
+    writing: Option<Instant>,
     phase: Phase,
     /// 標準入力を閉じてよい。
     released: bool,
@@ -324,7 +325,14 @@ impl Queue {
 
     /// もう書かない。溜まった行と [`QueueState::on_broken`] を捨てる（返す）。先に終わっていれば何もしない。
     fn end(&self, phase: Phase) -> Option<Box<dyn FnOnce() + Send>> {
-        let mut state = self.state();
+        self.end_locked(self.state(), phase)
+    }
+
+    fn end_locked(
+        &self,
+        mut state: MutexGuard<'_, QueueState>,
+        phase: Phase,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
         if matches!(state.phase, Phase::Ended | Phase::Broken) {
             return None;
         }
@@ -367,7 +375,7 @@ impl Queue {
                 drop(self.end(Phase::Ended));
                 return;
             };
-            state.writing = Some((Instant::now(), line.reports));
+            state.writing = (!line.reports).then(Instant::now);
             self.changed.notify_all();
             drop(state);
             let written = (line.run)(&mut *input);
@@ -382,14 +390,16 @@ impl Queue {
     fn watch(&self, limit: Duration) {
         let mut state = self.state();
         while matches!(state.phase, Phase::Open | Phase::Closing) {
-            let Some((started, reports)) = state.writing else {
+            let Some(started) = state.writing else {
                 state = self.wait(state);
                 continue;
             };
             let left = limit.saturating_sub(started.elapsed());
             if left.is_zero() {
-                drop(state);
-                self.break_off(reports);
+                // まだ書いている、と見たのと同じロックの中で終わらせる。
+                if let Some(act) = self.end_locked(state, Phase::Broken) {
+                    act();
+                }
                 return;
             }
             // 途中で起きても、次の行に移っていれば、その行の時刻で見直す。

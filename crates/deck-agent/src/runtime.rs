@@ -300,6 +300,13 @@ where
         self
     }
 
+    /// 呼ぶと、その世代の回収を始める。試験専用（[`Self::with_pre_writer_hook`] の中から呼べる）。
+    #[doc(hidden)]
+    pub fn reap_trigger(&self, session: &SessionId) -> Option<impl Fn() + Send + Sync + use<L>> {
+        let sup = self.sessions.get(session)?.sup.clone();
+        Some(move || approvals::begin_reap(&sup))
+    }
+
     pub fn with_close_grace(mut self, grace: Duration) -> Self {
         self.close_grace = grace;
         self

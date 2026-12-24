@@ -989,6 +989,7 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
     let mut pool = ProcessPool::new(counting, PoolLimits::default(), HostId("host".into()));
     let started = pool.start(spec(Some("go"))).unwrap();
     let world = launcher.worlds.lock().unwrap()[0].clone();
+    world.settle("turn/start");
     world.push_json(
         json!({"id": 7, "method": "item/commandExecution/requestApproval",
         "params": {"threadId":"th1","turnId":"tu1","itemId":"i","command":"ls","cwd":work()}}),

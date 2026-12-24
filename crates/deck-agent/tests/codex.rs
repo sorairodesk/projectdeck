@@ -589,6 +589,7 @@ fn each_launch_needs_its_own_generation() {
         spec.session_id = Some(h.session.clone());
         let id = spec.generation.clone().unwrap();
         h.runtime.start(spec.clone()).unwrap();
+        h.world().settle("turn/start");
         h.generation = h.runtime.generation(&h.session).unwrap();
         assert_eq!(h.generation.to_string(), id);
         h.command_request(json!(7), "ls", work(), None);

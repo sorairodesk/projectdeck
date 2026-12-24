@@ -90,7 +90,7 @@ pub enum Fault {
 }
 
 /// writer 直前の仕掛け。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub enum Hook {
     #[default]
     None,
@@ -99,6 +99,7 @@ pub enum Hook {
     RevokeScope(String),
     /// 回答を組み立てて ID を消費した後、writer の検査の直前に、この通知の行を受信する（差分の更新の注入）。
     Line(String),
+    Call(Arc<dyn Fn() + Send + Sync>),
 }
 
 /// 偽の子プロセスを外から操作する口。
@@ -605,6 +606,7 @@ pub fn runtime_for(
                     *generation = generation.map(|now| LaunchGeneration(now.0 + 1));
                 }
                 Hook::RevokeScope(id) => session.revoke_send(&id),
+                Hook::Call(act) => act(),
                 Hook::Line(line) => {
                     let _ = session.line(&line, ts(T0));
                 }

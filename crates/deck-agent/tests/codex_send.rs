@@ -5,12 +5,14 @@ mod codex_support;
 
 use codex_support::*;
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswerErrorKind as K,
-    ApprovalAnswerOutcome, ApprovalChoice, ApprovalRecovery as R, ExpiryDeliveryCause,
+    ApprovalAnswerOutcome, ApprovalChoice, ApprovalRecovery as R, BotStopRequest,
+    ExpiryDeliveryCause, StopOp, StopPort, StopResult,
 };
 use serde_json::{Value, json};
 
@@ -64,6 +66,23 @@ fn what_arrives_between_the_answer_and_the_write_stops_an_allow() {
         assert_eq!(again.kind, K::AlreadyConsumed);
         std::thread::sleep(Duration::from_millis(30));
         assert!(h.world().decisions().is_empty(), "{line}");
+    }
+}
+
+/// 答えを組み立ててから書くまでに回収が始まっても、許可は書かない。
+#[test]
+fn a_collection_that_starts_before_the_write_stops_an_allow() {
+    for choice in [ApprovalChoice::AllowOnce, ApprovalChoice::Deny] {
+        let (mut h, id, fp) = card(Opts::default(), json!(7));
+        let world = h.world();
+        let collect = h.runtime.reap_trigger(&h.session).unwrap();
+        *h.hook.lock().unwrap() = Hook::Call(Arc::new(collect));
+        let out = h.runtime.answer_approval(h.answer(&id, &fp, choice));
+        let out = out.unwrap();
+        assert_eq!((out.delivery, out.cause), (D::NotSent, C::WriterRejected));
+        wait("回収", || world.closes.load(Ordering::SeqCst) == 1);
+        assert!(world.decisions().is_empty());
+        assert_eq!(world.count_method("turn/interrupt"), 0);
     }
 }
 
@@ -236,6 +255,58 @@ fn recovery_does_not_ask_a_dead_parent_to_interrupt() {
     assert_eq!(out.recovery, R::Reaping);
     assert_eq!(world.count_method("turn/interrupt"), 0);
     world.descendants_alive.store(false, Ordering::SeqCst);
+}
+
+/// 停止ポート（#773）からの中断も、終わった子や、もう読まない子には「受け付けた」と答えない。
+#[test]
+fn a_stop_port_interrupt_is_not_acknowledged_when_it_cannot_arrive() {
+    let interrupt = |port: &StopPort| {
+        let (registered, _, scope_digest) = port.registered().pop().unwrap();
+        let request = BotStopRequest {
+            request_id: "r".into(),
+            stop_generation: 1,
+            execution_id: registered.execution_id,
+            execution_generation: registered.execution_generation,
+            service_boot: registered.service_boot,
+            scope_digest,
+            op: StopOp::Interrupt,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        port.request(request, deadline).unwrap().result
+    };
+    for (dead, want) in [
+        (None, StopResult::InterruptAcknowledged),
+        (Some(true), StopResult::Unknown),
+        (Some(false), StopResult::Unknown),
+    ] {
+        let opts = short();
+        let launcher = launcher(&opts);
+        let port = StopPort::new(1);
+        let mut runtime = runtime_for(&launcher, &Arc::default(), &Arc::default(), &opts)
+            .with_stop_port(port.clone());
+        runtime.start(spec(Some("go"))).unwrap();
+        let world = launcher.worlds.lock().unwrap()[0].clone();
+        world.settle("turn/start");
+        let mut before = 0;
+        match dead {
+            None => before = 1,
+            // 親だけが終わり、標準出力は開いたまま。
+            Some(true) => world.gone.store(true, Ordering::SeqCst),
+            // 前の行を読まず、上限を過ぎた。回収が終わらないよう、子孫を残しておく。
+            Some(false) => {
+                world.descendants_alive.store(true, Ordering::SeqCst);
+                *world.unread.lock().unwrap() = Some("turn/interrupt");
+                assert_eq!(interrupt(&port), StopResult::InterruptAcknowledged);
+                wait("諦める", || world.kills.load(Ordering::SeqCst) > 0);
+            }
+        }
+        assert_eq!(interrupt(&port), want, "{dead:?}");
+        if before == 1 {
+            world.settle("turn/interrupt");
+        }
+        assert_eq!(world.count_method("turn/interrupt"), before);
+        world.descendants_alive.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 作業中に終わらせると、中断を書いてから標準入力を閉じる。
