@@ -66,6 +66,9 @@ const FOLDER_FORGET_SECS: i64 = 10 * 60;
 /// 企画の動きに出す、待ちをやめたわけの文字数の上限。
 const REASON_CHARS: usize = 300;
 
+/// 回すのをやめたとき、dot への知らせに載せる、渡せなかった頼みの文字数の上限。
+const UNSENT_SHOWN: usize = 1_000;
+
 /// 渡せない発言を続けて見ているとみなす、見回りの間の秒数（見回りは10秒ごと）。
 const UNSENT_GAP_SECS: i64 = 120;
 
@@ -468,6 +471,18 @@ fn begun(state: &StoredState, waiting: &Waiting) -> Option<SessionId> {
         .map(|s| s.id.clone())
 }
 
+/// 枠切れで止まった会話の続きとして、もう始まった作業。待つ間につながった、前からある会話は続きではない。
+fn continued(state: &StoredState, waiting: &Waiting) -> Option<SessionId> {
+    let track = track_of(state, &waiting.track)?;
+    let meanwhile = |s: &&AgentSession| {
+        !waiting.known.contains(&s.id)
+            && started_meanwhile(s, waiting.at)
+            && s.started_at.is_some_and(|at| at >= waiting.at)
+    };
+    let mut found = work_sessions(state, track).into_iter().filter(meanwhile);
+    found.next().map(|s| s.id.clone())
+}
+
 /// 企画の動きに出すわけ。`git` や SSH の出力が入り得るので、秘密を伏せて、1行にして切る。途中で切ると秘密の
 /// 形が分からなくなるので、伏せるのが先。
 fn one_line(reason: &str) -> String {
@@ -557,10 +572,10 @@ impl Service {
         // 結果が出るまで重ねて始めない（`limit_move.rs`）。
         let moved_from = lock(&self.start_queue)
             .get(track)
-            .and_then(|waiting| waiting.moved_from.clone());
+            .and_then(|waiting| Some((waiting.moved_from.clone()?, waiting.at)));
         let mut unsent = None;
         let mut asked = write.clone();
-        if let Some(from) = moved_from {
+        if let Some((from, since)) = moved_from {
             // 送ったばかりの続きで動き出したことも見る。
             self.pump_locked(runtime);
             let state = lock(&self.inner).store.state()?;
@@ -570,12 +585,10 @@ impl Service {
                      その結果が出るまで、この Track の作業を重ねて始めない"
                 )));
             }
-            if self.limit_move_unsent(&from)
-                && let DotWrite::StartSession { prompt, .. } = &mut asked
-            {
-                *prompt = self.with_limit_unsent(prompt, &from);
-                unsent = Some(from);
+            if let DotWrite::StartSession { prompt, .. } = &mut asked {
+                *prompt = self.with_limit_undone(prompt, &from, since);
             }
+            unsent = Some(from).filter(|from| self.limit_move_unsent(from));
         }
         match self.process_dot_write(runtime, &asked, requester) {
             // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。前からの待ちは残す。
@@ -682,10 +695,15 @@ impl Service {
             }
             // 続きがもう始まっている（始めたことを残す前にサービスが落ちたか、利用者が始めた）。
             if let Some(from) = from
-                && let Some(to) = begun(&state, &waiting)
+                && let Some(to) = continued(&state, &waiting)
             {
                 eprintln!("deck-service: {from} の続きは、もう {to} で始まっている");
                 self.end_waiting(runtime, &id, &json!({ "session": to }))?;
+                continue;
+            }
+            // 前からある会話が Track につながった。続きを進めているとは限らないので、頼んだ dot に知らせる。
+            if from.is_some() && begun(&state, &waiting).is_some() {
+                self.drop_waiting(runtime, &state, &waiting, "Track に別の会話がつながった");
                 continue;
             }
             if let Some(reason) = no_longer_wanted(&state, &waiting) {
@@ -732,20 +750,16 @@ impl Service {
                 continue;
             }
             let dot = waiting.dot.as_ref();
-            // 止まった会話が終わったか、渡せない発言が残っているなら、並べたときの指示にない頼みがある。
+            // 並べたあとに、止まった会話へ頼みが届いたり、取り消されたりしている。始める直前の中身で作り直す。
             let mut write = waiting.write.clone();
             let unsent = from.filter(|from| self.limit_move_unsent(from));
-            let ended = |from: &SessionId| {
-                let found = state.sessions.iter().find(|s| &s.id == from);
-                found.is_none_or(|session| is_ended(session.state))
-            };
-            if let DotWrite::StartSession { prompt, .. } = &mut write {
-                if let Some(from) = pure_move.filter(|from| unsent.is_some() || ended(from)) {
-                    if let Some(new) = self.limit_move_prompt(&state, from) {
-                        *prompt = new;
-                    }
-                } else if let Some(from) = unsent {
-                    *prompt = self.with_limit_unsent(prompt, from);
+            if let DotWrite::StartSession { prompt, .. } = &mut write
+                && let Some(from) = from
+            {
+                if waiting.asked_again {
+                    *prompt = self.with_limit_undone(prompt, from, waiting.at);
+                } else if let Some(new) = self.limit_move_prompt(&state, from) {
+                    *prompt = new;
                 }
             }
             let result = self.process_dot_write(runtime, &write, dot);
@@ -821,9 +835,24 @@ impl Service {
         };
         let title = track_of(state, id).map_or("", |t| t.title.as_str());
         let text = match &waiting.moved_from {
-            Some(from) if !waiting.asked_again => format!(
-                "{WORKER_NOTICE}\nTrack「{title}」（{id}）の作業セッション（ID {from}）が Claude の利用枠切れで止まり、次のアカウントでは続けられませんでした。\n理由: {reason}\n止まった会話は残っています。続きが要るなら、枠が戻ってから send_to_session で頼むか、直せるなら直して始め直してください。"
-            ),
+            Some(from) if !waiting.asked_again => {
+                let found = state.sessions.iter().find(|s| &s.id == from);
+                let next = if found.is_some_and(|s| !is_ended(s.state)) {
+                    "止まった会話は残っています。続きが要るなら、枠が戻ってから send_to_session で頼むか、直せるなら直して始め直してください。".to_owned()
+                } else {
+                    // 終わった会話に渡せなかった頼みは、待ちがなくなると消える。
+                    let unsent = self.limit_unsent_text(from, UNSENT_SHOWN);
+                    let unsent = unsent
+                        .map(|text| format!("\n渡せなかった頼み:\n{text}"))
+                        .unwrap_or_default();
+                    format!(
+                        "止まった会話も終わっています。続きが要るなら、直せるなら直して始め直してください。{unsent}"
+                    )
+                };
+                format!(
+                    "{WORKER_NOTICE}\nTrack「{title}」（{id}）の作業セッション（ID {from}）が Claude の利用枠切れで止まり、次のアカウントでは続けられませんでした。\n理由: {reason}\n{next}"
+                )
+            }
             _ => format!(
                 "{WORKER_NOTICE}\nホストの空きを待っていた Track「{title}」（{id}）を始められず、順番待ちをやめました。\n理由: {reason}\n直せるなら直して、もう一度始めてください。"
             ),

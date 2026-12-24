@@ -317,16 +317,25 @@ impl Service {
 
     /// 送り先にためた発言を、すべて消す。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn drop_queue(&self, target: &QueueTarget) -> Result<(), ApiError> {
-        let mut inner = lock(&self.inner);
-        for record in inner.store.queued_messages(target)? {
-            inner.store.remove_queued_message(&record.id)?;
+        for record in self.clear_queue(target)? {
             self.release_attachments(&record.text);
+        }
+        Ok(())
+    }
+
+    /// 送り先にためた発言を、すべて消す。添えたファイルは、ほかの会話に渡したものとして残す。消した利用者の発言を
+    /// 返す。`runtime` のロックを持ったまま呼ぶ。
+    pub(super) fn clear_queue(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, ApiError> {
+        let mut inner = lock(&self.inner);
+        let records = inner.store.queued_messages(target)?;
+        for record in &records {
+            inner.store.remove_queued_message(&record.id)?;
         }
         let bots: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(target)?)
             .map(|bot| bot.message.id)
             .collect();
         inner.store.remove_bot_messages(&bots)?;
-        Ok(())
+        Ok(records)
     }
 
     /// 終わったセッションに、渡すのを待っている bot の発言を消す（もう渡す相手がいない）。起動時と、配送のたびに

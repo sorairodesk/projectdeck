@@ -23,8 +23,8 @@ use deck_agent::{AgentError, AgentRuntime, LimitSeen, LimitSignal, escape_data, 
 use deck_api::{
     AgentSession, ApiError, BindingTarget, Column, DeckEvent, Detail, MessagePageQuery,
     MessageRole, Ownership, Rev, SessionId, SessionRole, SessionState, SettingsTarget,
-    TimelineEntry, TimelineKind, Track, TrackId, TrackItem, TurnFinished, TurnId, WorkHostChoice,
-    WorkRef,
+    TimelineEntry, TimelineKind, Timestamp, Track, TrackId, TrackItem, TurnFinished, TurnId,
+    WorkHostChoice, WorkRef,
 };
 use deck_store::{QueueTarget, StoredState};
 
@@ -196,14 +196,18 @@ fn prompt(state: &StoredState, track: &Track, work: &WorkRef, before: &Before) -
             "\n\n［そのあと前の会話に届いた頼み（古い順）。済んでいるものも、枠が切れて手が付いていないものも\
              あります。1つずつ、済んでいるかを確かめてください］",
         );
-        if before.cut {
-            text.push_str("\n（長いので、古い頼みは省きました）");
-        }
-        for (index, ask) in before.asks.iter().enumerate() {
-            text.push_str(&format!("\n\n--- 頼み {} ---\n{ask}", index + 1));
-        }
+        push_asks(&mut text, before);
     }
     text
+}
+
+fn push_asks(text: &mut String, before: &Before) {
+    if before.cut {
+        text.push_str("\n（長いので、古い頼みは省きました）");
+    }
+    for (index, ask) in before.asks.iter().enumerate() {
+        text.push_str(&format!("\n\n--- 頼み {} ---\n{ask}", index + 1));
+    }
 }
 
 /// 頼みを `max` 文字で切る。Deck の知らせの `<data>` の途中で切れたら、囲みを閉じる。
@@ -294,7 +298,7 @@ impl Service {
                 from: id.clone(),
                 at: self.clock.now(),
                 dot: dot.or_else(|| self.project_dot_origin(&track.project)),
-                prompt: prompt(&state, track, &work, &self.before_of(id)),
+                prompt: prompt(&state, track, &work, &self.before_of(id, None)),
                 model: own.model,
                 effort: own.effort,
                 // 作業フォルダ（push していない変更がある）のあるホストで続ける。
@@ -321,16 +325,32 @@ impl Service {
         from: &SessionId,
     ) -> Option<String> {
         let (track, work) = bound_to(state, from)?;
-        Some(prompt(state, track, &work, &self.before_of(from)))
+        Some(prompt(state, track, &work, &self.before_of(from, None)))
     }
 
-    /// dot が頼み直した指示に、`from` に渡せなかった発言を添える。
-    pub(super) fn with_limit_unsent(&self, prompt: &str, from: &SessionId) -> String {
-        let mut text = format!("{prompt}\n\n［前の作業セッションに渡せなかった頼み（古い順）］");
-        for (index, ask) in self.unsent(from).iter().enumerate() {
-            text.push_str(&format!("\n\n--- 頼み {} ---\n{ask}", index + 1));
+    /// dot が頼み直した指示に、待つ間（`since` から）に `from` へ届いて枠切れで進まなかった頼みと、渡せなかった
+    /// 頼みを添える（待つ間に進んだなら、回すのをやめている）。
+    pub(super) fn with_limit_undone(
+        &self,
+        prompt: &str,
+        from: &SessionId,
+        since: Timestamp,
+    ) -> String {
+        let undone = self.before_of(from, Some(since));
+        if undone.asks.is_empty() {
+            return prompt.to_owned();
         }
+        let mut text = format!(
+            "{prompt}\n\n［前の会話が利用枠切れで止まっている間に届き、手が付いていない頼み（古い順）］"
+        );
+        push_asks(&mut text, &undone);
         text
+    }
+
+    /// `from` に渡せなかった頼み。1つの文にまとめて `max` 文字で切る。なければ `None`。
+    pub(super) fn limit_unsent_text(&self, from: &SessionId, max: usize) -> Option<String> {
+        let unsent = self.unsent(from);
+        (!unsent.is_empty()).then(|| clip_ask(&unsent.join("\n\n"), max))
     }
 
     /// `from` に渡すのを待っている発言の本文（渡す順）。
@@ -342,8 +362,9 @@ impl Service {
     }
 
     /// 前の会話の、最初の指示・そのあとに届いた頼み（まだ渡していないものも）・最後の返答。どの頼みまで済んだかは
-    /// 記録から分からないので、新しいものから入るだけ入れる。読めないものは省く。
-    fn before_of(&self, id: &SessionId) -> Before {
+    /// 記録から分からないので、新しいものから入るだけ入れる。読めないものは省く。`since` があれば、頼みはそのあとに
+    /// 届いたものだけにする。
+    fn before_of(&self, id: &SessionId, since: Option<Timestamp>) -> Before {
         let page = |before, after, limit| {
             let query = MessagePageQuery {
                 before,
@@ -406,6 +427,10 @@ impl Service {
                 if reply.is_none() {
                     reply = said(message, MessageRole::Assistant).map(|(_, text)| text);
                 }
+                if since.is_some_and(|since| message.at < since) {
+                    open = false;
+                    break;
+                }
                 let ask = said(message, MessageRole::User)
                     .filter(|(seq, _)| first.as_ref().is_none_or(|(first, _)| first != seq));
                 if let Some((_, text)) = ask {
@@ -416,6 +441,9 @@ impl Service {
                 break;
             }
         }
+        // 読むページの上限に当たった。
+        let start = first.as_ref().map_or(0, |(seq, _)| *seq);
+        cut = cut || (open && before.is_some_and(|before| before > start));
         asks.reverse();
         Before {
             first: first.map(|(_, text)| text),
@@ -467,7 +495,7 @@ impl Service {
 
     /// 残った発言を新しい会話に渡したので、止まった会話の列から消す。
     pub(super) fn drop_limit_unsent(&self, from: &SessionId) {
-        if let Err(error) = self.drop_queue(&QueueTarget::Session(from.clone())) {
+        if let Err(error) = self.clear_queue(&QueueTarget::Session(from.clone())) {
             eprintln!(
                 "deck-service: 新しい会話に渡した {from} の発言を消せない: {}",
                 error.message

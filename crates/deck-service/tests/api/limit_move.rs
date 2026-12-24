@@ -967,3 +967,143 @@ async fn a_move_already_begun_only_closes_the_old_conversation() {
     assert!(h.service.limit_moved(&first));
     assert_eq!(badge(&h, 1).await, None);
 }
+
+/// 待つ間に止まった会話へ届き、また枠切れで失敗した頼みは、次のアカウントも一時使えなかったときも、dot が
+/// 頼み直したときも、新しい会話に渡る。
+#[tokio::test]
+async fn an_ask_that_failed_while_waiting_is_handed_over() {
+    for again in [false, true] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        let first = started(&h, &app, 1, "opus").await;
+        h.emit(vec![said(&first, 101, MessageRole::User, "前からの頼み")]);
+        h.advance(60);
+        pause_bot(&h);
+        stop_by_limit(&h, &first, "t1");
+        look(&h);
+        assert_eq!(starts(&h).len(), 1);
+        h.advance(60);
+        let asked = ConversationMessage {
+            role: MessageRole::User,
+            at: h.clock.now(),
+            ..message(&first.0, 102, vec![text_block("待つ間の頼み")])
+        };
+        h.emit(vec![DeckEvent::MessageAppended(asked)]);
+        // 続きの会話が使うはずのアカウントも、しばらく使えない。
+        let here = HostId(HERE.into());
+        let short = limit(&h, RateLimitKind::Session, 60);
+        h.service.note_claude_account_limit(None, &here, short);
+        fail_by_limit_again(&h, &first);
+        h.advance(120);
+        resume_bot(&h);
+        if again {
+            let done = ask_start(&h, &app, 1, "opus").await;
+            assert_eq!(done["status"], "done", "{done}");
+        }
+        look(&h);
+        assert_eq!(starts(&h).len(), 2);
+        let prompt = last_start(&h).prompt.unwrap();
+        assert_eq!(prompt.matches("待つ間の頼み").count(), 1, "{prompt}");
+        assert_eq!(prompt.contains("前からの頼み"), !again, "{prompt}");
+        assert_eq!(closes(&h), [first]);
+    }
+}
+
+fn fail_by_limit_again(h: &Harness, id: &SessionId) {
+    h.emit(vec![in_state(id, SessionState::Working)]);
+    stop_by_limit(h, id, "t2");
+}
+
+/// 待つ間に取り消した頼みは、新しい会話に渡さない。
+#[tokio::test]
+async fn a_cancelled_message_is_not_handed_over() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "send").await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    h.runtime.0.lock().unwrap().no_room = true;
+    let arguments = serde_json::json!({ "session": first.0, "text": "取り消す頼み" });
+    let (is_error, text) = tool(&app, "project-p", "send_to_session", arguments).await;
+    assert!(!is_error && text.contains("queued"), "{text}");
+    // 並べ直した指示には、渡していない頼みも入る。
+    fail_by_limit_again(&h, &first);
+    let path = format!("/v2/sessions/{first}/queue");
+    let left: QueuedMessageList = read(h.get(&path).await).await;
+    assert_eq!(left.messages.len(), 1);
+    for message in left.messages {
+        h.service.cancel_queued_message(&message.id).unwrap();
+    }
+    h.runtime.0.lock().unwrap().no_room = false;
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(!prompt.contains("取り消す頼み"), "{prompt}");
+}
+
+/// 待つ間に、前からある会話が Track につながっただけでは、続きが始まったとみなさない。待ちをやめて dot に知らせ、
+/// 止まった会話は閉じない。
+#[tokio::test]
+async fn an_older_conversation_is_not_taken_for_the_continuation() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    let other = SessionId("other".into());
+    h.emit(vec![in_state(&other, SessionState::Idle)]);
+    h.advance(60);
+    pause_bot(&h);
+    stop_by_limit(&h, &first, "t1");
+    look(&h);
+    let bind = BindingRequest {
+        binding: WorkBinding {
+            target: BindingTarget::Track(TrackId(track_id(&h, 1).await)),
+            session: other,
+        },
+        idempotency_key: key("bind"),
+    };
+    let _: WorkBinding = read(h.post("/v2/bindings", &bind).await).await;
+    resume_bot(&h);
+    look(&h);
+    assert_eq!(starts(&h).len(), 1);
+    assert!(closes(&h).is_empty());
+    assert!(!h.service.limit_moved(&first));
+    assert_eq!(told(&h, "Track に別の会話がつながった"), 1);
+}
+
+/// 止まった会話も落ちてから回すのをやめたら、そこへ送れとは言わず、渡せなかった頼みを dot に返す。
+#[tokio::test]
+async fn a_dropped_move_returns_the_undelivered_message() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "send").await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    h.runtime.0.lock().unwrap().no_room = true;
+    let arguments = serde_json::json!({ "session": first.0, "text": "表も直して" });
+    let (is_error, text) = tool(&app, "project-p", "send_to_session", arguments).await;
+    assert!(!is_error && text.contains("queued"), "{text}");
+    h.emit(vec![in_state(&first, SessionState::Failed)]);
+    let here = HostId(HERE.into());
+    let weekly = limit(&h, RateLimitKind::Weekly, 86_400);
+    h.service.note_claude_account_limit(None, &here, weekly);
+    look(&h);
+    assert_eq!(starts(&h).len(), 1);
+    h.runtime.0.lock().unwrap().no_room = false;
+    look(&h);
+    h.advance(60);
+    look(&h);
+    assert_eq!(told(&h, "渡せなかった頼み:\n表も直して"), 1);
+    assert_eq!(told(&h, "止まった会話は残っています"), 0);
+}
+
+/// 記録が長くて最初まで読まなかったときも、省いたことを書く。
+#[tokio::test]
+async fn a_long_record_says_that_older_asks_may_be_missing() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    let mut events = vec![said(&first, 100, MessageRole::User, "古い頼み")];
+    events.extend((101..4_200).map(|seq| said(&first, seq, MessageRole::Assistant, "作業")));
+    events.push(said(&first, 4_200, MessageRole::User, "新しい頼み"));
+    h.emit(events);
+    stop_by_limit(&h, &first, "t1");
+    look(&h);
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(prompt.contains("新しい頼み") && !prompt.contains("--- 頼み 2 ---"));
+    assert!(prompt.contains("古い頼みは省きました"));
+}
