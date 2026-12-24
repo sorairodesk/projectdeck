@@ -1043,7 +1043,7 @@ fn a_change_of_what_is_watched_forgets_what_the_running_turn_held() {
     issue(service, 1);
     let id = add_event(service, ScheduleTrigger::PrOpened, None);
     let events = vec![Event::PrOpened { number: 11 }];
-    for change in 0..3 {
+    for change in 0..4 {
         let see = |saved: &mut Saved| {
             saved.entry_mut(&id).unwrap().watch = Some(Default::default());
             Ok(())
@@ -1077,6 +1077,15 @@ fn a_change_of_what_is_watched_forgets_what_the_running_turn_held() {
                     ignore: Vec::new(),
                 }
             }
+            2 => {
+                for stopped in [true, false] {
+                    let stop = StopSchedulesRequest {
+                        project: request.project.clone(),
+                        stopped,
+                    };
+                    service.stop_schedules(&stop).unwrap();
+                }
+            }
             _ => {
                 request.enabled = false;
                 service.set_schedule(request.clone()).unwrap();
@@ -1084,7 +1093,9 @@ fn a_change_of_what_is_watched_forgets_what_the_running_turn_held() {
                 request.enabled = true;
             }
         }
-        service.set_schedule(request).unwrap();
+        if change != 2 {
+            service.set_schedule(request).unwrap();
+        }
         assert_eq!(entry(service, &id).watch, None, "{change}");
         // 途中の回は続いていて、新しく見始めたあとに失敗した。
         service.schedules.update(see).unwrap();
@@ -1144,6 +1155,38 @@ fn what_was_read_before_a_change_is_not_used_after_it() {
     service.stop_schedules(&stop(false)).unwrap();
     service.read_branch_ci().unwrap();
     assert_eq!(entry(service, &id).watch.unwrap().colors.len(), 1);
+    // 読んでいる間に、見るブランチが変わった。前のブランチの色は使わない。
+    let mut now = entry(service, &id);
+    now.watch = None;
+    let request = SetScheduleRequest {
+        project: now.project.clone(),
+        id: Some(id.clone()),
+        generation: Some(now.generation),
+        name: now.name.clone(),
+        enabled: true,
+        trigger: ScheduleTrigger::BranchRed {
+            branch: "main".into(),
+            ignore: Vec::new(),
+        },
+        title: now.title.clone(),
+        body: now.body.clone(),
+        repo: now.repo.clone(),
+        check: None,
+        wake_bot: false,
+    };
+    service
+        .schedules
+        .update(|saved| {
+            saved.entry_mut(&id).unwrap().watch = None;
+            Ok(())
+        })
+        .unwrap();
+    let act: Act = Box::new(move |service| service.set_schedule(request).unwrap());
+    let ci = Slow(Arc::downgrade(service), Mutex::new(Some(act)));
+    service.read_branch(&ci, &[&now]);
+    assert_eq!(entry(service, &id).watch, None);
+    lock(&service.schedules.state).branches.clear();
+    service.read_branch_ci().unwrap();
     // 5分たったら、また読む。
     let due = |ago| {
         let key = {
@@ -1157,4 +1200,22 @@ fn what_was_read_before_a_change_is_not_used_after_it() {
         service.branch_is_due(&key, &[&entry(service, &id)])
     };
     assert!(!due(290) && due(300));
+}
+
+#[test]
+fn a_failed_check_does_not_bring_back_what_ended_meanwhile() {
+    let h = harness();
+    let service = &h.service;
+    issue(service, 1);
+    let id = add_event(service, ScheduleTrigger::PrOpened, None);
+    tick(service, &id);
+    let checking = Current {
+        slot: None,
+        events: vec![Event::PrOpened { number: 11 }],
+        ..half_done(Stage::Checking, None)
+    };
+    put(service, &id, Some(checking));
+    service.fail_schedule(&id, "sr1", "だめ".into());
+    let watch = entry(service, &id).watch.unwrap();
+    assert!(watch.pending.is_empty() && watch.retry_at.is_some());
 }

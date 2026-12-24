@@ -80,7 +80,7 @@ pub(super) struct Color {
 /// 予定が見たものと、まだ Track にしていない出来事。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Watch {
-    /// この番号までの PR は、見たことにする（[`SEEN_KEPT`] を超えて捨てた分）。
+    /// この番号までの PR は、見たことにする（見始めたときにあったものと、[`SEEN_KEPT`] を超えて捨てた分）。
     #[serde(default)]
     seen_to: u32,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -157,12 +157,10 @@ impl Watch {
         self.pending.iter().filter(still).cloned().collect()
     }
 
-    /// 失敗した回の出来事を戻し、あとでやり直す。`failures` は続けて失敗した数。
-    pub(super) fn failed(&mut self, events: Vec<Event>, failures: u32, now: Timestamp) {
-        if events.is_empty() {
-            return;
-        }
-        let mut pending: Vec<Event> = events
+    /// 失敗した回を、あとでやり直す。`lost` は、作ると決めて外した出来事で、ためた方に戻す。`failures` は
+    /// 続けて失敗した数。
+    pub(super) fn failed(&mut self, lost: Vec<Event>, failures: u32, now: Timestamp) {
+        let mut pending: Vec<Event> = lost
             .into_iter()
             .filter(|event| !self.pending.iter().any(|had| had.same(event)))
             .collect();
@@ -523,7 +521,7 @@ impl Service {
     }
 
     /// 1つのブランチを読んで、見ている予定の色を決め直す。読めなかったわけを返す。
-    fn read_branch(&self, ci: &dyn BranchCi, entries: &[&Entry]) -> Option<String> {
+    pub(super) fn read_branch(&self, ci: &dyn BranchCi, entries: &[&Entry]) -> Option<String> {
         let (repo, branch) = watched_branch(entries.first()?)?;
         let runs = match ci.runs(repo, branch) {
             Ok(runs) => runs,
@@ -590,7 +588,7 @@ impl Service {
         let read = state.branches.get(&branch_key(repo, branch))?;
         let why = shown_message(read.problem.as_ref()?);
         Some(format!(
-            "{branch} の CI を読めないので、赤くなっても動かない: {why}"
+            "{branch} の CI を見られないので、赤くなっても動かない: {why}"
         ))
     }
 }

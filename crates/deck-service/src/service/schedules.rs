@@ -1336,8 +1336,15 @@ impl Service {
             }
             if ended.outcome == ScheduleOutcome::Failed {
                 entry.failures += 1;
-                if let Some(watch) = &mut entry.watch {
-                    watch.failed(current.events, entry.failures, now);
+                if let Some(watch) = &mut entry.watch
+                    && !current.events.is_empty()
+                {
+                    // 確かめの途中なら、まだためたまま。その間に閉じた PR や直った CI は、戻さない。
+                    let lost = match current.stage {
+                        Stage::Checking => Vec::new(),
+                        _ => current.events,
+                    };
+                    watch.failed(lost, entry.failures, now);
                 }
                 if entry.failures >= FAILURES_TO_TELL && entry.alert.is_none() {
                     let id = format!("{FAILED_PREFIX}{id}:{:x}", now.unix_secs());
