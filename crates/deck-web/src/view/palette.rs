@@ -862,13 +862,15 @@ fn caret_at_end(field: Option<web_sys::HtmlInputElement>) -> bool {
     value.is_empty() || matches!(field.selection_start(), Ok(Some(at)) if at >= len)
 }
 
-/// 書き込める複数行の欄なら、その欄。
+/// 書き込める複数行の欄なら、その欄。ターミナルも打った文字を見えない `textarea` で受けるが、差し込むとシェルに
+/// 打ち込まれるので除く（#1701）。
 fn writable_area(element: &web_sys::HtmlElement) -> Option<web_sys::HtmlTextAreaElement> {
     let area = element
         .clone()
         .dyn_into::<web_sys::HtmlTextAreaElement>()
         .ok()?;
-    (!area.read_only() && !area.disabled()).then_some(area)
+    let terminal = matches!(area.closest(".terminal-screen"), Ok(Some(_)));
+    (!area.read_only() && !area.disabled() && !terminal).then_some(area)
 }
 
 /// 欄に定型文を差し込み、欄の `input` を起こして画面の下書きにも写す。カーソルは入れた文の直後。
