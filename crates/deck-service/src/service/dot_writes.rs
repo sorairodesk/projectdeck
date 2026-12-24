@@ -773,6 +773,10 @@ impl Service {
             return Err(super::bot_control::fenced());
         }
         let mut runtime = lock(&self.runtime);
+        // `runtime` を待つ間に停止していれば、作業を始める前の判断待ち（予算やアカウント）も出さない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let scope = self.coordinator_scope(coordinator)?;
         let resolved = self.resolve_dot_write(coordinator, scope.as_ref(), tool, input)?;
         let (write, gate, projects, ask, work) = match resolved {
@@ -807,7 +811,7 @@ impl Service {
             // 取得も Track を書くので、読んでから記録するまで `inner` を持つ。
             let now = self.clock.now();
             let mut inner = lock(&self.inner);
-            // 入口で確かめてから `runtime` を待つ間に、停止していることがある。
+            // 承認の要らない書き込みかを調べる間に、停止していることがある。
             if !self.bot_running() {
                 return Err(super::bot_control::fenced());
             }

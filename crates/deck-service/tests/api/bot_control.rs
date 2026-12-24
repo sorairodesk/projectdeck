@@ -1735,3 +1735,28 @@ async fn a_dot_cannot_ask_for_the_go_ahead_while_paused() {
     assert!(failed && text.contains("停止中"), "{text}");
     assert!(attention_ids(&h).is_empty());
 }
+
+/// 道具の範囲を絞った dot が範囲の外の道具を呼んでも、停止中は判断待ちを出さない。
+#[tokio::test]
+async fn a_tool_outside_the_scope_opens_no_ask_while_paused() {
+    let (h, app) = executions_harness().await;
+    let mut dot = McpServerScope::open(McpCallServer::Dot);
+    dot.allow = vec![McpToolKind::Read];
+    let scopes = McpScopes { servers: vec![dot] };
+    let _: McpScopesView = read(h.put(mcp_scope_paths::MCP_SCOPES, &scopes).await).await;
+    let status = pause_to_paused(&h);
+    let before = attention_ids(&h);
+    let title = serde_json::json!({ "title": "範囲の外" });
+    let (failed, text) = tool(&app, "project-p", "create_track", title.clone()).await;
+    assert!(failed && text.contains("停止中"), "{text}");
+    assert_eq!(attention_ids(&h), before);
+
+    let resume = BotControlCommand {
+        confirm: true,
+        ..command(BotOperation::Resume, "r1", status.revision)
+    };
+    run(&h, resume).unwrap();
+    let (failed, text) = tool(&app, "project-p", "create_track", title).await;
+    assert!(failed && text.contains("判断待ちに回した"), "{text}");
+    assert_eq!(attention_ids(&h).len(), before.len() + 1);
+}

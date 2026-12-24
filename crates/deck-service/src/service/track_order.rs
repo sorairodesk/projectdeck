@@ -358,6 +358,10 @@ impl Service {
             return Ok(());
         }
         let mut runtime = lock(&self.runtime);
+        // `runtime` を待つ間に停止していれば、始める前の判断待ち（ハーネスを読めないなど）も出さない（#773）。
+        if !self.bot_running() {
+            return Ok(());
+        }
         let state = lock(&self.inner).store.state()?;
         // 判断待ちが多い企画は、始めずに待つ（下回ったら次の回に始める）。
         let held = super::todo_notice::attention_held(&state);

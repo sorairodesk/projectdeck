@@ -1676,6 +1676,34 @@ mod tests {
         }
     }
 
+    /// 並べた止まりが解けて前の判断待ちを閉じたところで停止しても、残りは再開後の回で知らせる（#773）。
+    #[test]
+    fn a_pause_while_looking_leaves_the_stall_for_the_next_round() {
+        let h = super::super::board_sync::tests::harness();
+        let stall = |key: &str| Stall {
+            key: key.into(),
+            project: ProjectId("deck".into()),
+            kind: StallKind::Pr,
+            line: key.into(),
+            work: None,
+            session: None,
+        };
+        let plan = |key: &str| Plan {
+            stalls: vec![stall(key)],
+            ..Plan::default()
+        };
+        let state = || lock(&h.service.inner).store.state().unwrap();
+        h.service.report_stalls(&state(), &plan("a"), at(0));
+        assert_eq!(state().open_attention.len(), 1);
+        h.service.bot_test_pause_now();
+        h.service.report_stalls(&state(), &plan("b"), at(60));
+        assert!(state().open_attention.is_empty());
+        assert_eq!(h.service.bot_drive().unwrap(), deck_api::BotPhase::Paused);
+        h.service.bot_test_command(deck_api::BotOperation::Resume);
+        h.service.report_stalls(&state(), &plan("b"), at(120));
+        assert_eq!(state().open_attention.len(), 1);
+    }
+
     fn keys(plan: &Plan) -> Vec<&str> {
         plan.stalls.iter().map(|s| s.key.as_str()).collect()
     }
