@@ -930,7 +930,7 @@ impl Service {
         };
         for Stopped { session, dot, idle } in taken {
             // 利用枠が切れて止まったので、次のアカウントで続ける。始め直させない。
-            if idle && self.limit_moved(&session) {
+            if idle && lock(&self.start_queue).moving(&session) {
                 if let Some(dot) = &dot {
                     lock(&self.dot_workers).count_quiet(dot, Quiet::LimitMoved);
                 }
@@ -1119,7 +1119,7 @@ impl Service {
             }
             // 利用枠が切れて止まり、次のアカウントで続けるもの。報告は残し、失敗とは知らせない。
             if matches!(milestone, Milestone::Turn { is_error: true, .. })
-                && self.limit_moved(session)
+                && lock(&self.start_queue).moving(session)
             {
                 lock(&self.dot_workers).count_quiet(&dot, Quiet::LimitMoved);
                 if let Some((turn, reading)) = &ended {

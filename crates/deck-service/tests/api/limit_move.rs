@@ -86,7 +86,8 @@ async fn started(h: &Harness, app: &Router, issue: u32, model: &str) -> SessionI
     let first = last_start(h).prompt.unwrap();
     h.emit(vec![
         in_state(&id, SessionState::Working),
-        said(&id, 1, MessageRole::User, &first),
+        // 偽の実行環境が送った発言に付ける番号（1から）と重ならないようにする。
+        said(&id, 50, MessageRole::User, &first),
     ]);
     id
 }
@@ -228,9 +229,9 @@ async fn work_stopped_by_a_limit_continues_once_on_the_next_account() {
     let first = started(&h, &app, 1, "opus").await;
     assert_eq!(account_of(&last_start(&h)), "team");
     h.emit(vec![
-        said(&first, 5, MessageRole::Assistant, "解析まで書きました"),
-        said(&first, 6, MessageRole::User, "CI も直してください"),
-        said(&first, 7, MessageRole::Assistant, FULL),
+        said(&first, 55, MessageRole::Assistant, "解析まで書きました"),
+        said(&first, 56, MessageRole::User, "CI も直してください"),
+        said(&first, 57, MessageRole::Assistant, FULL),
     ]);
 
     stop_by_limit(&h, &first, "t1");
@@ -418,7 +419,7 @@ async fn the_move_is_dropped_when_the_next_account_is_gone() {
     look(&h);
     assert_eq!(starts(&h).len(), 1);
     assert!(closes(&h).is_empty());
-    assert_eq!(told(&h, "次のアカウントでも続けられませんでした"), 1);
+    assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 1);
     assert_eq!(badge(&h, 1).await, None);
 }
 
@@ -699,4 +700,160 @@ done
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     assert_eq!(asked("#2 を実装する"), ["team"], "{}", logged());
+}
+
+async fn say_to(h: &Harness, id: &SessionId, text: &str, k: &str) -> SendOutcome {
+    let path = format!("/v2/sessions/{id}/messages");
+    read(h.post(&path, &say(text, k)).await).await
+}
+
+/// 本物と同じく、送ると動き出す。
+fn starts_on_send(h: &Harness, id: &SessionId) {
+    let working = vec![in_state(id, SessionState::Working)];
+    let mut runtime = h.runtime.0.lock().unwrap();
+    runtime.on_send.insert(id.clone(), working);
+}
+
+fn sent_to(h: &Harness, id: &SessionId, text: &str) -> usize {
+    let sent = h.sent().into_iter();
+    sent.filter(|(to, sent)| to == id && sent.contains(text))
+        .count()
+}
+
+/// 発言がたまったまま枠が切れたら、先に渡し、その結果で1回だけ決める。1回目の失敗も dot に知らせない。また枠
+/// 切れなら、その発言も新しい会話に渡す。
+#[tokio::test]
+async fn messages_waiting_for_the_stopped_conversation_go_first() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    assert!(say_to(&h, &first, "表も直して", "m1").await.queued);
+    starts_on_send(&h, &first);
+    let limit = limit(&h, RateLimitKind::Session, 3_600);
+    signal(&h, &first, "t1", LimitSignal::Hit(limit));
+    h.runtime.push(finished(&first, "t1", true));
+    h.runtime.push(in_state(&first, SessionState::Idle));
+    // 発言を渡すより先に見回りが来ても、始めない。
+    h.runtime.0.lock().unwrap().no_room = true;
+    h.service.start_ready_tracks().unwrap();
+    h.service.pump_runtime();
+    look(&h);
+    assert_eq!(sent_to(&h, &first, "表も直して"), 1, "止まった会話に渡す");
+    assert_eq!(told(&h, "失敗しました"), 0);
+
+    assert_eq!(starts(&h).len(), 1, "動き出したので待つ");
+    h.emit(vec![said(&first, 58, MessageRole::User, "表も直して")]);
+    stop_by_limit(&h, &first, "t2");
+    look(&h);
+    assert_eq!(starts(&h).len(), 2, "1回だけ始める");
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(prompt.contains("表も直して"), "{prompt}");
+    assert_eq!(told(&h, "失敗しました"), 0);
+    assert_eq!(closes(&h), [first]);
+}
+
+/// 待つ間に bot が止まった会話へ送り、枠がなくてためた発言は、消えずに渡るまで待つ。
+#[tokio::test]
+async fn a_message_held_for_the_stopped_conversation_is_not_lost() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "send").await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    h.runtime.0.lock().unwrap().no_room = true;
+    let arguments = serde_json::json!({ "session": first.0, "text": "続けて" });
+    let (is_error, text) = tool(&app, "project-p", "send_to_session", arguments).await;
+    assert!(!is_error && text.contains("queued"), "{text}");
+    look(&h);
+    assert_eq!(starts(&h).len(), 1, "渡すまで始めない");
+    assert!(closes(&h).is_empty());
+
+    h.runtime.0.lock().unwrap().no_room = false;
+    starts_on_send(&h, &first);
+    h.advance(10);
+    assert_eq!(sent_to(&h, &first, "続けて"), 1);
+    // 動き出した知らせを Deck がまだ取り出していなくても、閉じない。
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h).len(), 1);
+    stop_by_limit(&h, &first, "t2");
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    assert_eq!(closes(&h), [first]);
+}
+
+/// 利用者が続きを頼んで動いている会話は、dot が同じ Track を頼み直しても閉じない。
+#[tokio::test]
+async fn a_start_asked_while_the_conversation_goes_on_is_refused() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    say_to(&h, &first, "続けて", "m1").await;
+    h.emit(vec![in_state(&first, SessionState::Working)]);
+    let arguments = serde_json::json!({ "track": track_id(&h, 1).await, "prompt": "始め直す" });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+    assert!(is_error && text.contains("重ねて始めない"), "{text}");
+    look(&h);
+    assert_eq!(starts(&h).len(), 1);
+    assert!(closes(&h).is_empty());
+}
+
+/// 待ちになった dot の頼み直しも、始まれば止まった会話を閉じる。どのアカウントも使えなくても待つ。止まった会話が
+/// 先に進んだら、頼みはふつうの待ちに戻り、その会話の失敗はふつうに知らせる。
+#[tokio::test]
+async fn a_start_asked_again_waits_with_the_stopped_conversation() {
+    for goes_on in [false, true] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        let first = started(&h, &app, 1, "opus").await;
+        stop_by_limit(&h, &first, "t1");
+        let here = HostId(HERE.into());
+        let session = limit(&h, RateLimitKind::Session, 3_600);
+        h.service.note_claude_account_limit(None, &here, session);
+        let held = ask_start(&h, &app, 1, "sonnet").await;
+        assert_eq!(held["status"], "waiting", "{held}");
+        look(&h);
+        assert!(badge(&h, 1).await.is_some(), "待ち続ける");
+        if goes_on {
+            h.emit(vec![in_state(&first, SessionState::Working)]);
+            h.advance(3_600);
+            look(&h);
+            assert_eq!(starts(&h).len(), 1, "動いている間は始めない");
+            fail(&h, &first, "t2");
+            assert_eq!(told(&h, "失敗しました"), 1);
+            assert!(!h.service.limit_moved(&first));
+        }
+        h.advance(3_600);
+        look(&h);
+        assert_eq!(starts(&h).len(), 2);
+        assert_eq!(last_start(&h).model.as_deref(), Some("sonnet"));
+        assert_eq!(closes(&h).len(), usize::from(!goes_on));
+        assert_eq!(h.service.limit_moved(&first), !goes_on);
+    }
+}
+
+/// 待つ間に、同じ Track の前からある会話が動き出したら、手が空くまで待つ。PR が終わったら、続けずに知らせる。
+#[tokio::test]
+async fn the_track_is_looked_at_again_before_the_move() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let request = StartSessionRequest {
+        target: BindingTarget::Track(TrackId(track_id(&h, 1).await)),
+        ..start_request(SessionRole::Work, "older")
+    };
+    let older = read::<SessionResponse>(h.post("/v2/sessions", &request).await).await;
+    let older = older.session.id;
+    h.emit(vec![in_state(&older, SessionState::Idle)]);
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    h.emit(vec![in_state(&older, SessionState::Working)]);
+    look(&h);
+    assert_eq!(starts(&h).len(), 2, "同じ作業フォルダで2つ動かさない");
+    assert!(badge(&h, 1).await.is_some());
+
+    let mut work = work_summary(1, Column::InProgress);
+    work.pr = Some(pr(PrState::Closed));
+    h.emit(vec![
+        in_state(&older, SessionState::Idle),
+        DeckEvent::WorkUpdated(work),
+    ]);
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    assert_eq!(badge(&h, 1).await, None);
+    assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 1);
 }

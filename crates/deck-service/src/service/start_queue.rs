@@ -46,7 +46,10 @@ use super::dot_writes::DotWrite;
 use super::drain::is_drain_refusal;
 use super::sessions::DEVICE_FOLDER;
 use super::todo_notice::attention_held;
-use super::{Service, budget_policy, claude_account, devices, is_ended, lock, merge_queue, tracks};
+use super::{
+    Service, budget_policy, claude_account, conflict, devices, is_ended, limit_move, lock,
+    merge_queue, tracks,
+};
 
 const FILE: &str = "start_queue.json";
 
@@ -88,6 +91,9 @@ pub(super) struct Waiting {
     /// 利用枠が切れて止まり、次のアカウントで続ける会話（`limit_move.rs`）。始めたら閉じる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     moved_from: Option<SessionId>,
+    /// `moved_from` の続きを、dot が自分の指示で頼み直した。ふつうの頼みとして待ち、始めたら `moved_from` を閉じる。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    asked_again: bool,
     /// 頼みの中身（[`DotWrite::StartSession`]）。
     write: DotWrite,
 }
@@ -120,6 +126,7 @@ impl Waiting {
             known: known_sessions(state, track),
             folder_failed: None,
             moved_from: Some(moving.from),
+            asked_again: false,
             write: DotWrite::StartSession {
                 track: track.id.clone(),
                 work,
@@ -223,12 +230,10 @@ impl StartQueue {
             .find(|w| w.track == waiting.track)
         {
             Some(old) => {
-                // 枠切れで止まった会話の続きを、dot の頼みに替える。止まった会話には、もう続きを頼まない。
-                if let Some(from) = old.moved_from.take() {
-                    let at = waiting.at;
-                    self.file.moved.push(Moved { from, to: None, at });
-                }
                 waiting.at = old.at;
+                // 枠切れで止まった会話の続きを、dot の頼みに替える。止まった会話は、始めたら閉じる。
+                waiting.moved_from = old.moved_from.take();
+                waiting.asked_again = waiting.moved_from.is_some();
                 *old = waiting;
             }
             None => self.file.waiting.push(waiting),
@@ -236,47 +241,75 @@ impl StartQueue {
         self.save();
     }
 
-    /// 枠切れで止まった会話の続きを並べる。同じ Track に dot の頼みが待っていれば、そちらが始まるので並べない。
+    /// 枠切れで止まった会話の続きを並べ、並べたら `true`。同じ会話の続きがもう待っていれば、順番はそのままで、
+    /// 渡す指示だけを新しくする。同じ Track に dot の頼みが待っていれば、そちらが始まるので変えない。
     pub(super) fn push_move(&mut self, waiting: Waiting) -> bool {
-        let free = !self.contains(&waiting.track);
-        if free {
-            self.push(waiting);
+        let same = |w: &&mut Waiting| w.track == waiting.track;
+        match self.file.waiting.iter_mut().find(same) {
+            None => {
+                self.push(waiting);
+                true
+            }
+            Some(old) if old.moved_from == waiting.moved_from && !old.asked_again => {
+                old.write = waiting.write;
+                self.save();
+                false
+            }
+            Some(_) => false,
         }
-        free
     }
 
-    /// 枠切れで止まった `session` を回してよいか。もう待っているものと、回して始めた会話は回さない。
+    /// 枠切れで止まった `session` を回してよいか。回した会話と、回して始めた会話は、もう回さない。
     pub(super) fn may_move(&self, session: &SessionId) -> bool {
-        let born = |moved: &Moved| moved.to.as_ref() == Some(session);
-        !self.moved(session) && !self.file.moved.iter().any(born)
+        let seen = |moved: &Moved| &moved.from == session || moved.to.as_ref() == Some(session);
+        !self.file.moved.iter().any(seen)
+    }
+
+    /// `session` の続きを、次のアカウントで始めるのを待っているか。
+    pub(super) fn moving(&self, session: &SessionId) -> bool {
+        let waits = |waiting: &Waiting| waiting.moved_from.as_ref() == Some(session);
+        self.file.waiting.iter().any(waits)
     }
 
     /// `session` を次のアカウントへ回したか、回すのを待っているか。
     pub(super) fn moved(&self, session: &SessionId) -> bool {
-        let waits = |waiting: &Waiting| waiting.moved_from.as_ref() == Some(session);
-        self.file.waiting.iter().any(waits)
-            || self.file.moved.iter().any(|moved| &moved.from == session)
+        self.moving(session) || self.file.moved.iter().any(|moved| &moved.from == session)
     }
 
-    /// `session` の続きの待ちを消す。待っていれば `true`。
+    /// `session` の続きの待ちを消す。待っていれば `true`。dot が頼み直した分は、ふつうの頼みとして残す。
     pub(super) fn cancel_move(&mut self, session: &SessionId) -> bool {
-        let before = self.file.waiting.len();
-        self.file
-            .waiting
-            .retain(|w| w.moved_from.as_ref() != Some(session));
-        let gone = self.file.waiting.len() != before;
-        if gone {
-            self.save();
+        if !self.moving(session) {
+            return false;
         }
-        gone
+        self.file.waiting.retain_mut(|waiting| {
+            if waiting.moved_from.as_ref() != Some(session) {
+                return true;
+            }
+            waiting.moved_from = None;
+            std::mem::take(&mut waiting.asked_again)
+        });
+        self.save();
+        true
     }
 
-    /// 回したことを覚える。
-    pub(super) fn note_moved(&mut self, from: SessionId, to: Option<SessionId>, at: Timestamp) {
-        self.file.moved.push(Moved { from, to, at });
-        let extra = self.file.moved.len().saturating_sub(MOVED_KEPT);
-        self.file.moved.drain(..extra);
+    /// 始まった（`to`。区画の待ちに移ったときは `None`）ので待ちを消す。枠切れで止まった会話の続きなら、回した
+    /// ことも同じ保存で残す。待っていれば、消したものを返す。
+    fn started(
+        &mut self,
+        track: &TrackId,
+        to: Option<SessionId>,
+        at: Timestamp,
+    ) -> Option<Waiting> {
+        let index = self.file.waiting.iter().position(|w| &w.track == track)?;
+        let done = self.file.waiting.remove(index);
+        self.limited.remove(track);
+        if let Some(from) = done.moved_from.clone() {
+            self.file.moved.push(Moved { from, to, at });
+            let extra = self.file.moved.len().saturating_sub(MOVED_KEPT);
+            self.file.moved.drain(..extra);
+        }
         self.save();
+        Some(done)
     }
 
     /// 利用枠が戻るのを待っている時刻を入れ直す。待っていなければ `None` で消す。
@@ -492,6 +525,22 @@ impl Service {
         if !self.bot.gate.allows(&BotTarget::repo(&work.repo)) {
             return Err(held());
         }
+        // 利用枠が切れて止まった会話が、続きを頼まれて動いているか、これから動く。始めると閉じることになるので、
+        // 結果が出るまで重ねて始めない（`limit_move.rs`）。
+        let moved_from = lock(&self.start_queue)
+            .get(track)
+            .and_then(|waiting| waiting.moved_from.clone());
+        if let Some(from) = moved_from {
+            // 送ったばかりの続きで動き出したことも見る。
+            self.pump_locked(runtime);
+            let state = lock(&self.inner).store.state()?;
+            if self.limit_move_held(&state, &from) {
+                return Err(conflict(format!(
+                    "利用枠が切れて止まった作業セッション（ID {from}）に続きが頼まれているので、\
+                     その結果が出るまで、この Track の作業を重ねて始めない"
+                )));
+            }
+        }
         match self.process_dot_write(runtime, write, requester) {
             // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。前からの待ちは残す。
             Err(error) if is_put_off(&error.message) => Err(error),
@@ -512,6 +561,7 @@ impl Service {
                     known: found.map_or_else(Vec::new, |t| known_sessions(&state, t)),
                     folder_failed: None,
                     moved_from: None,
+                    asked_again: false,
                     write: write.clone(),
                 });
                 Ok(json!({
@@ -536,10 +586,7 @@ impl Service {
             }
             Ok(done) => {
                 // 始まったか、区画の待ちに移った。
-                let waited = lock(&self.start_queue).remove(track);
-                if let Some(waiting) = waited {
-                    self.end_moved(runtime, &waiting, &done)?;
-                }
+                self.end_waiting(runtime, track, &done)?;
                 Ok(done)
             }
             Err(error) => {
@@ -564,8 +611,17 @@ impl Service {
         runtime: &mut dyn AgentRuntime,
         mut started: usize,
     ) -> Result<(), StoreError> {
-        if lock(&self.start_queue).file.waiting.is_empty() {
+        let (none, moves) = {
+            let waiting = &lock(&self.start_queue).file.waiting;
+            let moves = waiting.iter().any(|w| w.moved_from.is_some());
+            (waiting.is_empty(), moves)
+        };
+        if none {
             return Ok(());
+        }
+        // 止まった会話が、送ったばかりの続きで動き出していれば、閉じないように先に知る（`limit_move.rs`）。
+        if moves {
+            self.pump_locked(runtime);
         }
         let mut state = lock(&self.inner).store.state()?;
         let order = lock(&self.start_queue).order(&state);
@@ -587,10 +643,20 @@ impl Service {
                 continue;
             }
             // 止まった会話に続きを頼まれていれば、その結果を見てから決める（`limit_move.rs`）。
-            if let Some(from) = &waiting.moved_from
-                && self.limit_move_held(&state, from)
-            {
-                continue;
+            if let Some(from) = &waiting.moved_from {
+                if self.limit_move_held(&state, from) {
+                    continue;
+                }
+                match limit_move::still_stopped(&state, &id, from) {
+                    _ if waiting.asked_again => {}
+                    Ok(true) => {}
+                    // 同じ Track の作業がほかで動いている。手が空くまで待つ。
+                    Ok(false) => continue,
+                    Err(reason) => {
+                        self.drop_waiting(runtime, &state, &waiting, reason);
+                        continue;
+                    }
+                }
             }
             if let Some(at) = waiting.folder_failed
                 && at.secs_until(self.clock.now()) < FOLDER_RETRY_SECS
@@ -624,6 +690,7 @@ impl Service {
             lock(&self.start_queue).note_limit(&id, back);
             // 次のアカウントも使えなくなったら、回すのをやめる。枠が戻れば、止まった会話をそのまま続けられる。
             let no_next = waiting.moved_from.is_some()
+                && !waiting.asked_again
                 && refused.is_some_and(claude_account::is_account_refusal);
             match result {
                 // 確かめたあとに、同じわけで断られた。並びは残す。
@@ -647,8 +714,7 @@ impl Service {
                     full.extend(place);
                 }
                 Ok(done) => {
-                    lock(&self.start_queue).remove(&id);
-                    self.end_moved(runtime, &waiting, &done)?;
+                    self.end_waiting(runtime, &id, &done)?;
                     if done["status"] == "waiting" {
                         // 区画の待ちに移った。待ち方と、引き継がないもの（モデルなど）を dot に伝える。
                         if let Some((dot, message)) = dot.zip(done["message"].as_str()) {
@@ -665,48 +731,60 @@ impl Service {
                     // 始めると枠と区画が変わるので、読み直す。
                     state = lock(&self.inner).store.state()?;
                 }
-                Err(error) => {
-                    lock(&self.start_queue).remove(&id);
-                    eprintln!(
-                        "deck-service: 空きを待っていた {id} を始められない: {}",
-                        error.message
-                    );
-                    self.tell_dropped(&state, &waiting, &error.message);
-                    if let Some(dot) = dot {
-                        let title = track_of(&state, &id).map_or("", |t| t.title.as_str());
-                        let text = match &waiting.moved_from {
-                            Some(from) => format!(
-                                "{WORKER_NOTICE}\nTrack「{title}」（{id}）の作業セッション（ID {from}）が Claude の利用枠切れで止まり、次のアカウントでも続けられませんでした。\n理由: {}\n止まった会話は残っています。枠が戻ってから send_to_session で続きを頼むか、直せるなら直して始め直してください。",
-                                error.message
-                            ),
-                            None => format!(
-                                "{WORKER_NOTICE}\nホストの空きを待っていた Track「{title}」（{id}）を始められず、順番待ちをやめました。\n理由: {}\n直せるなら直して、もう一度始めてください。",
-                                error.message
-                            ),
-                        };
-                        self.queue_dot_result(runtime, dot, repos, text);
-                    }
-                }
+                Err(error) => self.drop_waiting(runtime, &state, &waiting, &error.message),
             }
         }
         Ok(())
     }
 
-    /// 枠切れで止まった会話の続きが始まったら、前の会話を片付ける。
-    fn end_moved(
+    /// 始められないので待ちをやめ、頼んだ dot にわけを知らせる。
+    fn drop_waiting(
         &self,
         runtime: &mut dyn AgentRuntime,
+        state: &StoredState,
         waiting: &Waiting,
+        reason: &str,
+    ) {
+        let id = &waiting.track;
+        lock(&self.start_queue).remove(id);
+        eprintln!("deck-service: 空きを待っていた {id} を始められない: {reason}");
+        self.tell_dropped(state, waiting, reason);
+        let (Some(dot), DotWrite::StartSession { work, .. }) = (&waiting.dot, &waiting.write)
+        else {
+            return;
+        };
+        let title = track_of(state, id).map_or("", |t| t.title.as_str());
+        let text = match &waiting.moved_from {
+            Some(from) if !waiting.asked_again => format!(
+                "{WORKER_NOTICE}\nTrack「{title}」（{id}）の作業セッション（ID {from}）が Claude の利用枠切れで止まり、次のアカウントでは続けられませんでした。\n理由: {reason}\n止まった会話は残っています。続きが要るなら、枠が戻ってから send_to_session で頼むか、直せるなら直して始め直してください。"
+            ),
+            _ => format!(
+                "{WORKER_NOTICE}\nホストの空きを待っていた Track「{title}」（{id}）を始められず、順番待ちをやめました。\n理由: {reason}\n直せるなら直して、もう一度始めてください。"
+            ),
+        };
+        self.queue_dot_result(runtime, dot, vec![work.repo.clone()], text);
+    }
+
+    /// 始まったので待ちを消し、枠切れで止まった会話の続きなら、前の会話を片付ける。
+    fn end_waiting(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        track: &TrackId,
         done: &Value,
     ) -> Result<(), StoreError> {
+        let to = done["session"].as_str().map(|id| SessionId(id.to_owned()));
+        let now = self.clock.now();
+        let waited = lock(&self.start_queue).started(track, to.clone(), now);
+        let Some(waiting) = waited else {
+            return Ok(());
+        };
         let (Some(from), DotWrite::StartSession { work, .. }) =
             (&waiting.moved_from, &waiting.write)
         else {
             return Ok(());
         };
         let state = lock(&self.inner).store.state()?;
-        if let Some(track) = track_of(&state, &waiting.track) {
-            let to = done["session"].as_str().map(|id| SessionId(id.to_owned()));
+        if let Some(track) = track_of(&state, track) {
             self.finish_limit_move(runtime, track, work, from, to);
         }
         Ok(())
@@ -756,6 +834,7 @@ mod tests {
             known: Vec::new(),
             folder_failed: None,
             moved_from: None,
+            asked_again: false,
             write: DotWrite::StartSession {
                 track: TrackId(track.into()),
                 work: WorkRef {
