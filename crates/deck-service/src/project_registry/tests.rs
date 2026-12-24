@@ -342,7 +342,9 @@ fn a_new_project_needs_an_unused_id_and_repository() {
         ..World::default()
     };
     assert_eq!(world.place("new-1", "me/new"), Ok(Place::New));
-    // 同じ要求の再送。ID の大文字と小文字が違えば、同じ要求とみなさない（下の "A"）。
+    // 同じ要求の再送。ID の大文字と小文字が違えば、同じ要求とみなさない。
+    let shouted = place(&id("A"), "a", &repo("me/a"), &world.around());
+    assert_eq!(shouted.unwrap_err().kind, RefusalKind::Conflict);
     assert_eq!(world.place("a", "ME/a"), Ok(Place::Already));
     let renamed = place(&id("a"), "別の名前", &repo("me/a"), &world.around());
     assert_eq!(renamed.unwrap_err().kind, RefusalKind::Conflict);
@@ -388,7 +390,8 @@ fn a_former_project_continues_only_under_its_own_id() {
         ..World::default()
     };
     assert_eq!(world.place("gone", "me/gone"), resumes("me/gone"));
-    assert_eq!(world.place("Old_1", "me/old2"), resumes("me/old2"));
+    // 前の書き方のまま続ける。
+    assert_eq!(world.place("Old_1", "Me/OLD2"), resumes("me/old2"));
     // DB にまだ記録がなくても、外した件があれば続きになる。
     assert_eq!(world.place("back", "me/back"), resumes("me/back"));
     // Track が1つもなければ、別の ID でも足せる。
@@ -433,6 +436,38 @@ fn tracks_left_under_another_id_point_back_to_it() {
     // 2つの企画に Track が残っていても、そのどちらかの ID なら続けられる。
     let both = left(&["used", "gone"]);
     assert_eq!(both.place("gone", "me/app"), resumes("me/app"));
+}
+
+/// 画面で外したあと、同じ ID を設定のファイルで別のリポジトリにし、またそこから消した企画。
+#[test]
+fn the_suggested_id_is_always_accepted() {
+    let world = |item: Value, stored_repos: &[&str]| World {
+        saved: saved(vec![item]),
+        stored: vec![stored("a", stored_repos)],
+        with_tracks: vec![id("a")],
+        ..World::default()
+    };
+    let suggests = |world: &World, target: &str| {
+        let (_, message) = world.refused("b", target);
+        message.contains("ID を「a」にすると続き")
+    };
+    let widened = world(item("a", "me/x", removed()), &["me/x", "me/y"]);
+    assert!(suggests(&widened, "me/y"));
+    assert_eq!(widened.place("a", "me/y"), resumes("me/y"));
+    let changed = world(item("a", "me/x", removed()), &["me/y"]);
+    assert!(suggests(&changed, "me/x"));
+    assert_eq!(changed.place("a", "me/x"), resumes("me/x"));
+    // 続けた件は、選んだリポジトリだけになる。
+    let mut saved = widened.saved.clone();
+    saved.put(&id("a"), "a", &repo("me/y"), now());
+    assert_eq!(saved.catalog(&[]).projects()[0].repos, [repo("me/y")]);
+    // 外していない件が設定のファイルに負けているときは、その ID を案内しない。
+    let hidden = World {
+        config: vec![config("c", &["me/x"])],
+        ..world(item("a", "me/x", json!({})), &["me/x", "me/y"])
+    };
+    assert!(!suggests(&hidden, "me/y"));
+    assert!(hidden.refused("a", "me/y").1.contains("先にその企画を外す"));
 }
 
 #[test]

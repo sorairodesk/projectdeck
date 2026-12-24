@@ -578,7 +578,8 @@ impl Service {
         // ホストの空きを待っているものは、Deck が始める（`start_queue.rs`）。
         let queue = lock(&self.start_queue);
         for list in waiting.values_mut() {
-            list.retain(|t| !queue.contains(&t.id));
+            // 失敗が続いて止めているものは、利用者が再開を選ぶまで知らせない（#1052）。
+            list.retain(|t| !queue.contains(&t.id) && !self.track_stopped(&t.id));
         }
         waiting.retain(|_, list| !list.is_empty());
         waiting

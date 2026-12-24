@@ -479,6 +479,28 @@ pub(crate) fn place(
             own.id
         )));
     }
+    // Track は前の ID に残るので、別の ID で足すと、もうある Issue の Track が新しい企画に出ない。
+    if !around.with_tracks.is_empty() && !around.with_tracks.contains(id) {
+        return Err(former_id_refusal(&shown, repo, around, &resolved));
+    }
+    if let Some(former) = resume(id, repo, around, &resolved)? {
+        return Ok(Place::Resume(former));
+    }
+    if !is_new_id(&id.0) {
+        return Err(new_id_refusal());
+    }
+    Ok(Place::New)
+}
+
+/// 前にあった企画 `id` の続きなら、前の記録の書き方の `repo`。前の記録がなければ `None`。
+///
+/// 企画のリポジトリは、外したあとに設定のファイルで変わっていることがあるので、DB を先に、なければ外した件を見る。
+fn resume(
+    id: &ProjectId,
+    repo: &RepoRef,
+    around: &Around,
+    resolved: &Resolved,
+) -> Result<Option<RepoRef>, Refusal> {
     // 読めない件を残したまま同じ ID を足すと、直したときに2つになる。
     if let Some(broken) = resolved
         .unused
@@ -490,44 +512,28 @@ pub(crate) fn place(
             broken.reason
         )));
     }
+    let removed = resolved.removed.iter().find(|p| same_id(&p.id, id));
     // 使わずに残している件（リポジトリが重なる件）の ID で足すと、その件の陰に隠れて一覧に出ない。
     if let Some(first) = around.saved.first(id)
-        && !resolved.removed.iter().any(|p| p.id == first.id)
+        && removed.is_none()
     {
         return Err(Refusal::conflict(format!(
-            "{PROJECTS_FILE} に、使っていない同じ ID「{}」の件がある",
+            "{PROJECTS_FILE} に、使っていない同じ ID「{}」の件がある。先にその企画を外す",
             first.id
         )));
     }
-    // Track は前の ID に残るので、別の ID で足すと、もうある Issue の Track が新しい企画に出ない。
-    if !around.with_tracks.is_empty() && !around.with_tracks.contains(id) {
-        return Err(former_id_refusal(&shown, repo, around, &resolved));
-    }
-    if let Some(own) = resolved.removed.iter().find(|p| same_id(&p.id, id)) {
-        let former = own.repos().find(|r| same_repo(r, repo));
-        return resume(id, &own.id, former, &shown);
-    }
-    if let Some(own) = around.stored.iter().find(|p| same_id(&p.id, id)) {
-        let former = own.repos.iter().find(|r| same_repo(r, repo));
-        return resume(id, &own.id, former.cloned(), &shown);
-    }
-    if !is_new_id(&id.0) {
-        return Err(new_id_refusal());
-    }
-    Ok(Place::New)
-}
-
-/// 前にあった企画 `former` の続きにできるか。
-fn resume(
-    id: &ProjectId,
-    former: &ProjectId,
-    repo: Option<RepoRef>,
-    shown: &str,
-) -> Result<Place, Refusal> {
-    let Some(repo) = repo else {
+    let stored = around.stored.iter().find(|p| same_id(&p.id, id));
+    let Some(former) = removed.map(|p| &p.id).or(stored.map(|p| &p.id)) else {
+        return Ok(None);
+    };
+    let own = stored
+        .and_then(|p| p.repos.iter().find(|own| same_repo(own, repo)).cloned())
+        .or_else(|| removed?.repos().find(|own| same_repo(own, repo)));
+    let Some(own) = own else {
         return Err(Refusal::conflict(format!(
             "ID「{former}」は、別のリポジトリの企画の記録に残っている。混ざらないよう、別の ID にする（前の\
-             企画に {shown} を加えて続けるなら、設定のファイルに ID「{former}」で、使うリポジトリを全部書く）"
+             企画に {}/{} を加えて続けるなら、設定のファイルに ID「{former}」で、使うリポジトリを全部書く）",
+            repo.owner, repo.name
         )));
     };
     if id != former {
@@ -535,7 +541,7 @@ fn resume(
             "前の記録の続きにするには、ID を「{former}」と、大文字と小文字もそろえて書く"
         )));
     }
-    Ok(Place::Resume(repo))
+    Ok(Some(own))
 }
 
 /// このリポジトリの Track が別の ID の企画に残っているときの断り方。その ID で足せるなら、そう案内する。
@@ -544,13 +550,8 @@ fn former_id_refusal(shown: &str, repo: &RepoRef, around: &Around, resolved: &Re
         around.config.iter().any(|p| same_id(&p.id, id))
             || resolved.active.iter().any(|p| same_id(&p.id, id))
     };
-    let continues = |id: &ProjectId| {
-        !in_use(id)
-            && around
-                .stored
-                .iter()
-                .any(|p| p.id == *id && p.repos.iter().any(|own| same_repo(own, repo)))
-    };
+    let continues =
+        |id: &ProjectId| !in_use(id) && matches!(resume(id, repo, around, resolved), Ok(Some(_)));
     if let Some(former) = around.with_tracks.iter().find(|id| continues(id)) {
         return Refusal::conflict(format!(
             "{shown} の Track が企画「{former}」に残っている。ID を「{former}」にすると続きになる（名前は\

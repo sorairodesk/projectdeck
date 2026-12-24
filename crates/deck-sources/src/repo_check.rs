@@ -201,7 +201,7 @@ fn facts(login: String, found: Repository) -> RepoFacts {
             .flatten()
             .filter(|issue| {
                 let labels = || issue.labels.nodes.iter().flatten().map(|l| l.name.as_str());
-                // GitHub の絞り込みは大文字と小文字を区別しないが、取り込みは区別する。
+                // 取り込みと同じく、大文字と小文字も同じラベルだけを数える（絞り込みに任せない）。
                 labels().any(|name| name == "refactor")
                     && labels().any(|name| name.starts_with("lane:"))
             })

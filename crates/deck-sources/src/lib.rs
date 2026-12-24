@@ -14,6 +14,7 @@
 mod accounts;
 mod base;
 mod board;
+mod branch_ci;
 mod catalog;
 mod claude;
 mod command;
@@ -37,6 +38,7 @@ mod transcript;
 pub use accounts::{AccountRunner, GH_CONFIG_DIR, GH_TOKEN_VARS, GhAccounts};
 pub use base::*;
 pub use board::GitHubBoards;
+pub use branch_ci::{BranchCi, BranchRun, GitHubBranchCi, RunEnd, RunJobs};
 pub use catalog::{CatalogSnapshot, ProjectCatalog};
 pub use claude::{CLAUDE_CONFIG_DIR, CLAUDE_TOKEN_VARS, ClaudeAgentsSource};
 pub use command::{SystemRunner, stop_commands};

@@ -444,6 +444,7 @@ impl Service {
                 "採用した Track（Todo・作業中・Preview）につないだ Issue の作業セッションにだけ送れる。ほかは send_to_dot で bot に頼む",
             ));
         }
+        self.refuse_stopped_session(&session)?;
         let text = format!("{}{text}", session_prefix(agent));
         // 版の切り替えの前のドレインの間と、相手が作業中の間は、渡さずにためる。
         let draining = self.draining();

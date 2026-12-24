@@ -808,7 +808,8 @@ async fn refuses_requests_that_make_no_sense() {
                 time: "25:00".into(),
             }
         }),
-        with(&|r| r.trigger = ScheduleTrigger::PrOpened),
+        // 出来事で動く予定は、見るリポジトリが要る。
+        with(&|r| (r.trigger, r.repo) = (ScheduleTrigger::PrOpened, None)),
         with(&|r| r.check.as_mut().unwrap().command = "  ".into()),
         with(&|r| r.check.as_mut().unwrap().timeout_secs = 1),
         with(&|r| r.check.as_mut().unwrap().timeout_secs = 301),

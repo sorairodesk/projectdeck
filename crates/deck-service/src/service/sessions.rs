@@ -552,8 +552,10 @@ impl Service {
         self.note_agent_config(&started.id, &used);
         self.note_launch(&started.id, stamp);
         self.pump_locked(runtime);
-        screen.bind(&started.id);
         let response = self.bind_started(&started.id, targets, settings);
+        if response.is_ok() {
+            screen.bind(&started.id);
+        }
         if response.is_ok()
             && let Some(dir) = &setup_dir
         {
@@ -626,6 +628,7 @@ impl Service {
                     bot_origin: None,
                 },
             )?;
+            self.user_started(runtime.as_ref(), &response.session);
             Ok((response, Vec::new()))
         })?;
         Ok(response)
@@ -901,6 +904,7 @@ impl Service {
                 self.use_budget_once(once);
             }
             self.note_work_start(role, &response.session);
+            self.user_started(runtime.as_ref(), &response.session);
             Ok((response, Vec::new()))
         })?;
         Ok(response)

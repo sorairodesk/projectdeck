@@ -791,6 +791,8 @@ impl Service {
                 work,
             } => (write, gate, projects, ask, work),
         };
+        // 失敗が続いて止めている Track は、承認も求めずに断る（#1052）。
+        self.refuse_stopped_write(&write)?;
         let state = lock(&self.inner).store.state()?;
         // 「使っていいよ」（携帯の印）の間は、作業を始めるのに承認を待たない。どの企画の作業か
         // 分からないものは、いつもどおり承認を挟む。

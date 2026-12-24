@@ -23,7 +23,7 @@
 //!   書かないので、このファイルを知らない前の版に戻すと、ふつうの Todo の Track に戻る。dot にまた知らせが
 //!   届くのは、前の知らせから `todo_notice` の間隔（6時間）が過ぎてから。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -219,6 +219,12 @@ impl StartQueue {
 
     pub(super) fn contains(&self, track: &TrackId) -> bool {
         self.get(track).is_some()
+    }
+
+    /// 待っている Track。
+    pub(super) fn tracks(&self) -> HashSet<TrackId> {
+        let tracks = self.file.waiting.iter().map(|w| w.track.clone());
+        tracks.collect()
     }
 
     /// dot ごとの、待っている作業の数。
@@ -536,6 +542,7 @@ impl Service {
         let Some(tracks) = summary.get_mut("tracks").and_then(Value::as_array_mut) else {
             return;
         };
+        self.mark_stopped_tracks(tracks);
         for track in tracks {
             let Some(id) = track["id"].as_str().map(|id| TrackId(id.to_owned())) else {
                 continue;
@@ -557,6 +564,8 @@ impl Service {
         write: &DotWrite,
         requester: Option<&CoordinatorId>,
     ) -> Result<Value, ApiError> {
+        // 失敗が続いて止めている Track（#1052）。前から待っていれば、並びは残す。
+        self.refuse_stopped_write(write)?;
         let DotWrite::StartSession { track, work, .. } = write else {
             return self.process_dot_write(runtime, write, requester);
         };
@@ -710,6 +719,10 @@ impl Service {
                 eprintln!("deck-service: {id} の空き待ちをやめる: {reason}");
                 lock(&self.start_queue).remove(&id);
                 self.tell_dropped(&state, &waiting, reason);
+                continue;
+            }
+            // 失敗が続いて止めている Track は、利用者が再開を選ぶまで飛ばす（#1052）。
+            if self.track_stopped(&id) {
                 continue;
             }
             let pure_move = from.filter(|_| !waiting.asked_again);
@@ -1026,6 +1039,32 @@ mod tests {
         assert!(lock(&service.start_queue).contains(&id));
 
         service.bot_test_clear_exclusions();
+        service.start_waiting_tracks(runtime.as_mut(), 0).unwrap();
+        assert!(!lock(&service.start_queue).contains(&id), "解けたら見る");
+    }
+
+    /// 失敗が続いて止めている Track も、始めも消しもせずに飛ばす（#1052）。
+    #[test]
+    fn work_of_a_stopped_track_is_skipped_until_the_user_resumes_it() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let (item, id) = (waiting("t", 0, "始める"), TrackId("t".into()));
+        {
+            let mut inner = lock(&service.inner);
+            let event = deck_api::DeckEvent::TrackUpdated(track("t", None));
+            service.record(&mut inner, at(0), event).unwrap();
+        }
+        lock(&service.start_queue).push(item.clone());
+        lock(&service.track_attempts).test_stop(&id, true);
+        let mut runtime = lock(&service.runtime);
+        service.start_waiting_tracks(runtime.as_mut(), 0).unwrap();
+        let refused = service
+            .run_dot_write(runtime.as_mut(), &item.write, None)
+            .unwrap_err();
+        assert!(refused.message.contains("止めている"), "{refused:?}");
+        assert!(lock(&service.start_queue).contains(&id));
+
+        lock(&service.track_attempts).test_stop(&id, false);
         service.start_waiting_tracks(runtime.as_mut(), 0).unwrap();
         assert!(!lock(&service.start_queue).contains(&id), "解けたら見る");
     }

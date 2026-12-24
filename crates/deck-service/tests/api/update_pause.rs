@@ -1,9 +1,9 @@
 //! 版を切り替える前に作業を一時停止し、切り替えたあとに続きを頼む（#1237、docs/release-switch.md）。
 
 use deck_agent::{
-    BackgroundTask, ExecMode, FakeSupervisor, PauseKind, PauseStop, PauseView, ProcessState,
-    Registration, RunningTool, StartedBy, StopPort, Supervision, TreeState, WaitingMessages,
-    scope_digest,
+    BackgroundTask, ExecMode, FakeSupervisor, LimitSeen, LimitSignal, PauseKind, PauseStop,
+    PauseView, ProcessState, RateLimit, RateLimitKind, RateLimitSource, Registration, RunningTool,
+    StartedBy, StopPort, Supervision, TreeState, WaitingMessages, scope_digest,
 };
 use serde_json::{Value, json};
 
@@ -1526,4 +1526,173 @@ async fn a_pause_followed_by_a_forced_stop_is_not_continued() {
     let h = house.open();
     h.round();
     assert!(h.asked(&id).is_empty());
+}
+
+// ---- 失敗が続いた Track（#1052） ----
+
+/// bot が始めて、ターンの途中の作業。
+async fn bot_work(h: &Harness) -> SessionId {
+    let app = crate::dot::set_up_dot(h, "bot-work").await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = json!({ "track": track, "prompt": "実装して" });
+    let started = crate::dot::written(&app, "start_track_session", start).await;
+    let id = SessionId(started["session"].as_str().unwrap().into());
+    h.see(&id, in_turn(&["Bash"]));
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    id
+}
+
+fn failed_turn(id: &SessionId, turn: Option<TurnId>, stop_reason: &str) -> DeckEvent {
+    let DeckEvent::TurnFinished(turn) = finished(id, turn, Some(stop_reason)) else {
+        unreachable!()
+    };
+    DeckEvent::TurnFinished(TurnFinished {
+        is_error: true,
+        ..turn
+    })
+}
+
+impl House {
+    fn failures(&self) -> u64 {
+        let Ok(text) = std::fs::read_to_string(self.0.path().join("track-attempts.json")) else {
+            return 0;
+        };
+        let file: Value = serde_json::from_str(&text).unwrap();
+        let tracks = file["tracks"].as_object().unwrap();
+        tracks.values().map(|t| t["count"].as_u64().unwrap()).sum()
+    }
+}
+
+/// 頼んだ続きが失敗したら、終わりの知らせと、続きをあきらめたことを、合わせて1回と数える。枠切れなら数えない。
+#[tokio::test]
+async fn a_failed_continuation_is_counted_once() {
+    for limited in [false, true] {
+        let house = House::new();
+        let h = house.open();
+        let id = bot_work(&h).await;
+        h.drain();
+        h.halt(stop(&id), &[]);
+        h.put_off();
+        assert_eq!(h.asked(&id).len(), 1);
+        let turn = h.last_turn(&id);
+        if limited {
+            let seen = LimitSeen {
+                session: id.clone(),
+                host: HostId("h".into()),
+                model: None,
+                turn: Some(turn.clone()),
+                signal: LimitSignal::Hit(RateLimit {
+                    kind: RateLimitKind::Session,
+                    until: None,
+                    source: RateLimitSource::Event,
+                    overage: false,
+                }),
+            };
+            let mut runtime = h.runtime.0.lock().unwrap();
+            runtime.fake.pending_limits.push(seen);
+        }
+        // 1回の落ち方で、待っていた発言の終わりも一緒に届く。
+        h.emit(vec![
+            failed_turn(&id, Some(turn), "error_during_execution"),
+            failed_turn(&id, Some(TurnId("waiting".into())), "process_exited"),
+        ]);
+        h.round();
+        assert_eq!(house.failures(), u64::from(!limited));
+        assert_eq!(house.record(), Value::Null);
+    }
+}
+
+/// 続きの返事の前にプロセスが終わるうちは頼み直し、あきらめたときに1回と数える。
+#[tokio::test]
+async fn a_continuation_that_keeps_dying_is_counted_once() {
+    let house = House::new();
+    let h = house.open();
+    let id = bot_work(&h).await;
+    h.drain();
+    h.halt(stop(&id), &[]);
+    h.put_off();
+    for times in 1..=3 {
+        assert_eq!(h.asked(&id).len(), times);
+        h.runtime.0.lock().unwrap().fake.owned.retain(|s| s != &id);
+        let mut gone = h.shown(&id).await;
+        gone.state = SessionState::Failed;
+        gone.cwd = Some("/tmp".into());
+        let turn = Some(h.last_turn(&id));
+        h.emit(vec![
+            failed_turn(&id, turn, "process_exited"),
+            DeckEvent::SessionUpdated(gone),
+        ]);
+        assert_eq!(house.failures(), u64::from(times == 3), "{times}回目");
+        h.round();
+    }
+}
+
+/// 失敗が続いて止めている Track の作業には、切り替えのあとも、利用者が再開するまで続きを頼まない。
+#[tokio::test]
+async fn a_stopped_track_is_not_continued_until_the_user_resumes_it() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = bot_work(&h).await;
+        for _ in 0..3 {
+            h.emit(vec![failed_turn(&id, None, "error_during_execution")]);
+        }
+        h.drain();
+        h.halt(stop(&id), &[]);
+        h.service.shutdown();
+        id
+    };
+    let h = house.open();
+    h.round();
+    h.round();
+    assert!(h.asked(&id).is_empty(), "{:?}", h.asked(&id));
+    assert_eq!(house.record()["paused"].as_array().unwrap().len(), 1);
+    h.service.start_ready_tracks().unwrap();
+    let asks = h.state().await.attention;
+    let ask = asks.iter().find(|a| a.id.0.starts_with("track-attempts:"));
+    let resume = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    let answered = answer(&h, &ask.unwrap().id, resume, "resume").await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    h.service.start_ready_tracks().unwrap();
+    h.round();
+    assert_eq!(h.asked(&id).len(), 1);
+}
+
+/// 利用者が画面から始めた、Issue #1 の作業。
+async fn by_hand(h: &Harness, k: &str) -> SessionId {
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(1)),
+        ..start_request(SessionRole::Work, k)
+    };
+    let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    started.session.id
+}
+
+/// 画面から始めた作業にも、止めている間は続きを頼まない。画面から新しく始めたら、待っていた会話の続きは頼まない
+/// （2つの会話が、同じ作業を同時に進めないように）。
+#[tokio::test]
+async fn starting_from_the_screen_replaces_a_held_continuation() {
+    let house = House::new();
+    let h = house.open();
+    let id = by_hand(&h, "w").await;
+    h.see(&id, in_turn(&["Bash"]));
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    for _ in 0..3 {
+        h.emit(vec![failed_turn(&id, None, "error_during_execution")]);
+    }
+    assert_eq!(house.failures(), 3);
+    h.drain();
+    h.halt(stop(&id), &[]);
+    h.put_off();
+    h.round();
+    assert!(h.asked(&id).is_empty(), "{:?}", h.asked(&id));
+    by_hand(&h, "again").await;
+    assert_eq!(house.failures(), 0);
+    h.round();
+    h.round();
+    assert!(h.asked(&id).is_empty(), "{:?}", h.asked(&id));
+    assert_eq!(h.shown(&id).await.paused_for_update, None);
 }
