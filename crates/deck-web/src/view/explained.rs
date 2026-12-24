@@ -181,11 +181,15 @@ fn ExplainedAnswer(
         });
         // 送っている間に欄が作り直されることがあるので、結果は欄の外の書きかけに書く。
         let id = id.get_value();
+        super::attention::answer_started(&id, false);
         spawn_local(async move {
             let result = client::explained_answer(&id, &request).await;
             let failed = |message: String| {
                 drafts().maybe_update(|d| d.fail(&id, message));
             };
+            if result.is_err() {
+                super::attention::answer_stopped(&id);
+            }
             match result {
                 Ok(item) => {
                     done.try_set(true);
