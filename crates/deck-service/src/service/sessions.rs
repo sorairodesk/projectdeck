@@ -6,6 +6,7 @@ use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom, StartedBy};
 use deck_api::*;
 
 use super::bot_control::gate::BotTarget;
+use super::bot_send::queued;
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -905,7 +906,10 @@ impl Service {
     ) -> Result<SendOutcome, ApiError> {
         let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(SessionRoute::SendMessage, &id.0, &request);
-        let (mut outcome, duplicate) = self.once(&request.idempotency_key, print, || {
+        let target = deck_store::QueueTarget::Session(id.clone());
+        // 順番待ちに足した発言の画像。印は、鍵と一緒に保存できたあとに置く（#804）。
+        let mut kept = None;
+        let (mut outcome, duplicate) = self.once_sending(&request.idempotency_key, print, || {
             // dot は定期整理の途中に割り込まないように、dot の窓口で受ける。
             if self.owned_session(id)?.role == Some(SessionRole::Coordinator) {
                 return Err(api_error(
@@ -926,20 +930,17 @@ impl Service {
             }
             // 作業フォルダの worktree をチェックポイントへ戻している間は、送らず並べもしない。
             self.ensure_not_restoring(id)?;
+            let row = || self.queue_row(target.clone(), &text, &request.idempotency_key);
             // ドレインの間は起こさずにためる。切り替えたあとの版が、起こし直して渡す。
             if self.draining() {
-                let target = deck_store::QueueTarget::Session(id.clone());
-                let outcome = self.hold_while_draining(target, &text)?;
-                self.mark_attachments_sent(&prepared);
-                return Ok((outcome, Vec::new()));
+                kept = Some(prepared);
+                return Ok((queued(), Some(row())));
             }
             // 版の切り替えで止めた会話に枠がなければ、プールの順番待ちに入れず、続きの知らせと一緒に渡せるまで
             // 保存先にためる（#1237）。
             if lock(&self.dot_workers).paused(id).is_some() && !runtime.can_run_now(id) {
-                let target = deck_store::QueueTarget::Session(id.clone());
-                let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
-                self.mark_attachments_sent(&prepared);
-                return Ok((outcome, Vec::new()));
+                kept = Some(prepared);
+                return Ok((queued(), Some(row())));
             }
             // 前の実行が持っていたセッションは、同じ会話を `--resume` で起こし直してから送る。
             let state = match state {
@@ -949,11 +950,9 @@ impl Service {
                 }
                 state => state,
             };
-            let target = deck_store::QueueTarget::Session(id.clone());
             if super::send_queue::session_busy(state) || self.has_deliverable(&target)? {
-                let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
-                self.mark_attachments_sent(&prepared);
-                return Ok((outcome, Vec::new()));
+                kept = Some(prepared);
+                return Ok((queued(), Some(row())));
             }
             let sent = self.send_noting(runtime.as_mut(), id, &text, &[]);
             // 届いていれば利用者が進めたので、古い続きを頼まない（#1186）。
@@ -965,8 +964,9 @@ impl Service {
             let outcome = sent.map_err(agent_error)?;
             self.mark_attachments_sent(&prepared);
             self.pump_locked(runtime.as_mut());
-            Ok((outcome, Vec::new()))
+            Ok((outcome, None))
         })?;
+        self.mark_queued_attachments(&target, &request, kept, duplicate);
         // 発言はもう渡したので、ここの失敗では断らない（送り直すと2回届く）。
         if !duplicate && let Err(error) = self.user_moved(id) {
             eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");

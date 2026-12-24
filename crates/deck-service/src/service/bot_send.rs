@@ -379,7 +379,7 @@ pub(super) fn repos_or_unknown(repos: Vec<RepoRef>) -> BotTarget {
 }
 
 /// 順番待ちにためた結果。
-pub(super) fn queued() -> SendOutcome {
+pub(crate) fn queued() -> SendOutcome {
     SendOutcome {
         turn_id: None,
         queued: true,

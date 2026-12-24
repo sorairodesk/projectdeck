@@ -47,6 +47,9 @@ pub fn QueuedMessages(
     /// 相手がもう受け取れない（終わったセッション、前の実行のセッション）。
     #[prop(into, default = Signal::stored(false))]
     stuck: Signal<bool>,
+    /// 相手を Deck の更新のために止めているか。
+    #[prop(optional)]
+    paused: Option<Signal<bool>>,
 ) -> impl IntoView {
     let items = RwSignal::new(Vec::<QueuedMessage>::new());
     // 書き直しと取り消しができなかった理由。一覧の取り直しでは消さない（読む前に消えるため）。
@@ -286,6 +289,8 @@ pub fn QueuedMessages(
                 {move || {
                     let note = if stuck.get() {
                         "相手がもう受け取れないので、この文は渡せません。取り消してください。"
+                    } else if paused.is_some_and(|paused| paused.get()) {
+                        "更新が済んだら、続きと一緒に渡します。"
                     } else {
                         "相手のターンが終わったら、古い順に1つずつ渡します。"
                     };

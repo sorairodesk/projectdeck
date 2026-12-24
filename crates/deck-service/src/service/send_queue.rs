@@ -27,6 +27,7 @@ use deck_agent::{AgentError, AgentRuntime, StartedBy};
 use deck_api::*;
 use deck_store::{BotMessage, BotMessageState, QueueRow, QueueTarget, QueuedRecord, StoreError};
 
+use super::attachments::Prepared;
 use super::bot_control::gate::BotTarget;
 use super::{Service, invalid, is_ended, lock, new_id, not_found};
 
@@ -210,27 +211,45 @@ impl Service {
         }
     }
 
-    /// 発言を順番待ちの最後に足す。
-    pub(crate) fn enqueue_message(
+    /// 順番待ちの最後に足す行を作る。保存はしない。鍵のある要求では [`Service::once_sending`] に返し、鍵と一緒に
+    /// 書く（#804）。
+    pub(crate) fn queue_row(
         &self,
         target: QueueTarget,
         text: &str,
         key: &IdempotencyKey,
-    ) -> Result<SendOutcome, ApiError> {
+    ) -> QueuedRecord {
         let now = self.clock.now();
         let random = std::hash::RandomState::new().hash_one(&key.0 as &str);
-        let record = QueuedRecord {
+        QueuedRecord {
             id: QueuedMessageId(new_id("qm", now, random)),
             target,
             text: text.to_owned(),
             queued_at: now,
-        };
-        lock(&self.inner).store.put_queued_message(&record)?;
-        Ok(SendOutcome {
-            turn_id: None,
-            queued: true,
-            duplicate: false,
-        })
+        }
+    }
+
+    /// 順番待ちに足した発言の画像に、保存できたあとで「添えた」印を置く。`kept` は、今足した発言の画像。再送
+    /// （`duplicate`）なら、保存と印の間で落ちた分を、発言がまだ残っていれば置き直す。
+    pub(crate) fn mark_queued_attachments(
+        &self,
+        target: &QueueTarget,
+        request: &SendRequest,
+        kept: Option<Prepared>,
+        duplicate: bool,
+    ) {
+        if let Some(prepared) = &kept {
+            self.mark_attachments_sent(prepared);
+        }
+        if !duplicate || request.attachments.is_empty() {
+            return;
+        }
+        let ids = &request.attachments;
+        let carries = |row: &QueuedRecord| ids.iter().all(|id| row.text.contains(&id.0));
+        let waiting = lock(&self.inner).store.queued_messages(target);
+        if waiting.is_ok_and(|rows| rows.iter().any(carries)) {
+            self.mark_attachment_ids(ids);
+        }
     }
 
     /// `GET /v2/sessions/{session}/queue`。
