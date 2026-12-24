@@ -606,6 +606,7 @@ impl Service {
                 if let Some(session) = session {
                     round.started += 1;
                     self.note_started(track, StartVia::Auto, &session);
+                    self.note_unasked_auto(track, &session);
                 }
             }
         }

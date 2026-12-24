@@ -34,7 +34,7 @@ pub(crate) fn queue_repo(owner: &str, base: &str) -> QueueRepo {
 }
 
 /// fork の Draft（main 向け）と、Track のないこのリポジトリの PR が開いているリポジトリをつなぐ。
-fn with_queue(h: &Harness, repos: Vec<QueueRepo>) -> Arc<FakeMergeQueueGitHub> {
+pub(crate) fn with_queue(h: &Harness, repos: Vec<QueueRepo>) -> Arc<FakeMergeQueueGitHub> {
     let github = Arc::new(FakeMergeQueueGitHub::default());
     {
         let mut repo = github.repo.lock().unwrap();

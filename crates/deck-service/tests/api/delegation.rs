@@ -1,5 +1,6 @@
 //! bot の書き込みを、いま聞かずに行うかと、聞かずに行ったものの記録（`GET /v2/delegation`、#236）。
 
+use deck_service::QueueRepo;
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -195,14 +196,8 @@ async fn a_wait_the_user_replaced_is_not_a_delegated_start() {
     let first = started_session(&start(&h, &app, 1).await);
     put_state(&h, &first, SessionState::Working);
     assert_eq!(start(&h, &app, 2).await["status"], "waiting");
-    let after = SetTrackAfterRequest {
-        after: vec![TrackId(track_id(&h, 1).await)],
-        auto_start: true,
-        prompt: Some("利用者の指示".into()),
-        idempotency_key: key("by-user"),
-    };
-    let path = format!("/v2/tracks/{}/after", track_id(&h, 2).await);
-    let _: Track = read(h.post(&path, &after).await).await;
+    user_auto(&h, "by-user").await;
+    h.service.start_ready_tracks().unwrap();
     assert_eq!(view(&h).await.acts[0].state, ActState::Dropped);
     let mut done = card_of(&h.state().await, 1).track;
     done.column = Column::Done;
@@ -212,4 +207,216 @@ async fn a_wait_the_user_replaced_is_not_a_delegated_start() {
     assert_eq!(starts(&h, "利用者の指示").len(), 1);
     assert_eq!(view(&h).await.acts[0].state, ActState::Dropped);
     assert_eq!(log(&h).len(), 2);
+}
+
+/// #2 を、#1 のあとに自動で始める設定にする（利用者の操作）。
+async fn user_auto(h: &Harness, k: &str) {
+    let after = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(h, 1).await)],
+        auto_start: true,
+        prompt: Some("利用者の指示".into()),
+        idempotency_key: key(k),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(h, 2).await);
+    let _: Track = read(h.post(&path, &after).await).await;
+}
+
+async fn move_to(h: &Harness, issue: u32, column: Column, k: &str) {
+    let update = UpdateTrackRequest {
+        column: Some(column),
+        ..track_change(k)
+    };
+    let path = format!("/v2/tracks/{}", track_id(h, issue).await);
+    assert!(h.post(&path, &update).await.status().is_success());
+}
+
+fn states(shown: &Delegation) -> Vec<ActState> {
+    shown.acts.iter().map(|act| act.state).collect()
+}
+
+/// 利用者の自動の開始と bot の頼みが同じ Track で待ち、bot の頼みだけが外れたら、利用者の指示の始まりは記録しない。
+#[tokio::test]
+async fn the_users_start_is_not_taken_for_the_bots() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    user_auto(&h, "by-user").await;
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    assert_eq!(states(&view(&h).await), [ActState::Waiting, ActState::Done]);
+    move_to(&h, 2, Column::Idea, "idea").await;
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(states(&view(&h).await), [ActState::Dropped, ActState::Done]);
+    move_to(&h, 2, Column::Todo, "todo").await;
+    move_to(&h, 1, Column::Done, "done").await;
+    put_state(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "利用者の指示").len(), 1);
+    assert_eq!(states(&view(&h).await), [ActState::Dropped, ActState::Done]);
+    assert_eq!(log(&h).len(), 2);
+}
+
+/// 区画を待つ頼みを残したまま、頼み直しが先に始まっても、残った頼みが届いたら、その待ちの行と結ぶ。
+#[tokio::test]
+async fn an_older_wait_that_is_delivered_later_is_recorded() {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    monitor(&h, ROOMY);
+    let app = crate::dot::set_up_dot(&h, "").await;
+    let ask = async |issue: u32, prompt: &str, lanes: Value| {
+        let track = track_id(&h, issue).await;
+        let args = json!({ "track": track, "prompt": prompt, "lanes": lanes });
+        call(&app, "start_track_session", args).await
+    };
+    assert_eq!(ask(1, "先", json!(["tracks"])).await["status"], "done");
+    let held = ask(2, "古い頼み", json!(["tracks"])).await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    let again = ask(2, "新しい頼み", json!([])).await;
+    let session = started_session(&again);
+    let shown = view(&h).await;
+    assert_eq!(
+        states(&shown),
+        [ActState::Done, ActState::Waiting, ActState::Done]
+    );
+    put_state(&h, &session, SessionState::Idle);
+    move_to(&h, 1, Column::Done, "done").await;
+    h.service.start_ready_tracks().unwrap();
+    let shown = view(&h).await;
+    assert_eq!(
+        states(&shown),
+        [ActState::Done, ActState::Started, ActState::Done]
+    );
+    let delivered = shown.acts[1].target.session.as_ref().unwrap();
+    assert_eq!(delivered.0, session, "動いている会話に届く");
+}
+
+/// 聞かずに受けて待っていた頼みに、利用者が許可した頼みが代わったら、その始まりは記録しない。
+#[tokio::test]
+async fn an_approved_start_replaces_the_unasked_wait() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    set_mode(
+        &h,
+        DotWriteKind::StartSession,
+        ApprovalMode::Manual,
+        "manual",
+    )
+    .await;
+    let asked = start(&h, &app, 2).await;
+    assert_eq!(asked["status"], "awaiting_approval", "{asked}");
+    put_state(&h, &first, SessionState::Idle);
+    let id = AttentionId(asked["attention"].as_str().unwrap().into());
+    let answered = answer(&h, &id, allow(), "allow").await;
+    assert!(answered.status().is_success(), "{answered:?}");
+    assert_eq!(starts(&h, "#2 を実装する").len(), 1);
+    assert_eq!(states(&view(&h).await), [ActState::Dropped, ActState::Done]);
+    assert_eq!(log(&h).len(), 2);
+}
+
+/// 頼み直しが断られて前の頼みが待ち続けるなら、前の頼みは待ったまま。
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_retry_leaves_the_older_wait_recorded() {
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, app) = open_queue(failing_mac(away.clone(), Some(1))).await;
+    choose_mac(&h).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    away.store(true, Ordering::SeqCst);
+    put_on_mac(&h, &first, SessionState::Idle);
+    let args = json!({ "track": track_id(&h, 2).await, "prompt": "#2 を実装する" });
+    let (refused, _) = tool(&app, "project-p", "start_track_session", args).await;
+    assert!(refused);
+    assert_eq!(states(&view(&h).await), [ActState::Waiting, ActState::Done]);
+    assert_eq!(log(&h).len(), 2);
+}
+
+/// 作業を始める以外も、対象つきで残る。
+#[tokio::test]
+async fn the_other_writes_are_recorded_with_their_targets() {
+    let (h, app) = crate::dot::dot_harness(MemoryStore::default()).await;
+    h.set_mode(ApprovalMode::Auto, "ideas").await;
+    let session = started_session(&start(&h, &app, 1).await);
+    let send = json!({ "session": session, "text": "続けて" });
+    call(&app, "send_to_session", send).await;
+    let issue = json!({ "title": "通知を減らす", "body": "詳しく" });
+    call(&app, "create_issue", issue).await;
+    move_to(&h, 2, Column::Idea, "idea").await;
+    let idea = track_id(&h, 2).await;
+    let review = json!({ "track": idea, "recommend": "adopt", "text": "良い点: 早い" });
+    call(&app, "review_idea", review).await;
+    let shown = view(&h).await;
+    let found: Vec<_> = shown
+        .acts
+        .iter()
+        .rev()
+        .map(|act| (act.op, act.basis, act.state, act.undo.is_some()))
+        .collect();
+    let by = |op| (op, ActBasis::ProjectSetting, ActState::Done, true);
+    assert_eq!(
+        found,
+        [
+            by(BotOp::StartSession),
+            by(BotOp::SendMessage),
+            by(BotOp::CreateIssue),
+            by(BotOp::ReviewIdea),
+        ]
+    );
+    let target = |op| &shown.acts.iter().find(|act| act.op == op).unwrap().target;
+    let sent = target(BotOp::SendMessage).session.as_ref().unwrap();
+    assert_eq!(sent.0, session);
+    let made = format!("o/r#{FIRST_NUMBER}");
+    assert_eq!(target(BotOp::CreateIssue).issues, [made]);
+    assert_eq!(target(BotOp::ReviewIdea).issues, ["o/r#2"]);
+    assert!(!format!("{:?}", log(&h)).contains("続けて"));
+}
+
+/// 種類ごとに、見る設定だけで変わる。キューは、リポジトリごとの設定を見る。
+#[tokio::test]
+async fn each_kind_follows_its_own_setting() {
+    let (h, _) = open().await;
+    for kind in DotWriteKind::ALL {
+        set_mode(&h, kind, ApprovalMode::Manual, &format!("off-{kind:?}")).await;
+    }
+    let unasked = async || -> Vec<BotOp> {
+        let shown = view(&h).await;
+        let ops = shown.projects[0].ops.iter().filter(|o| !o.asks);
+        ops.map(|o| o.op).collect()
+    };
+    assert_eq!(unasked().await, []);
+    for (kind, op) in [
+        (DotWriteKind::CreateTrack, BotOp::CreateTrack),
+        (DotWriteKind::MoveTrack, BotOp::MoveTrack),
+        (DotWriteKind::StartSession, BotOp::StartSession),
+        (DotWriteKind::SendMessage, BotOp::SendMessage),
+    ] {
+        set_mode(&h, kind, ApprovalMode::Auto, &format!("on-{kind:?}")).await;
+        assert_eq!(unasked().await, [op]);
+        set_mode(&h, kind, ApprovalMode::Manual, &format!("back-{kind:?}")).await;
+    }
+    h.set_mode(ApprovalMode::Auto, "ideas").await;
+    assert_eq!(unasked().await, [BotOp::CreateIssue, BotOp::ReviewIdea]);
+
+    let auto = QueueRepo {
+        dot_enqueue_auto: true,
+        ..crate::external_prs::queue_repo("o", "develop")
+    };
+    let asks = crate::external_prs::queue_repo("o2", "develop");
+    crate::external_prs::with_queue(&h, vec![auto, asks]);
+    let shown = view(&h).await;
+    let queue = op_of(&shown, BotOp::EnqueuePr);
+    assert_eq!(
+        (queue.asks, queue.basis),
+        (false, Some(ActBasis::DotEnqueue))
+    );
+    assert_eq!(queue.still_asks.as_deref(), Some("o2/r の PR は聞く"));
+    assert!(!shown.bot_paused);
+    crate::bot_control::pause(&h.service);
+    assert!(view(&h).await.bot_paused);
+
+    // 記録を読めなくても、決まりは出す。
+    std::fs::create_dir(h.home.path().join("delegated-acts.jsonl")).unwrap();
+    let broken = view(&h).await;
+    assert!(broken.acts_error.is_some() && broken.projects.len() == 1);
 }

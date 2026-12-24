@@ -2,7 +2,7 @@
 //!
 //! - 1件1行。いつ・どの企画で・何を・どの決まりで行ったかと、戻し方。利用者が許可したものと、断ったものは書かない。
 //! - 作業を始める頼みが待ちに入ったら `waiting` を1行、始まったら同じ ID で `started` を1行足す。待っている間の ID
-//!   は `start-waits.json` に置く（`start_waits.rs` の `Unasked`）。
+//!   は、順番待ちの頼み（`start_queue.rs`）か、自動の開始の控え（`start_waits.rs`）に付けて置く。
 //! - 書けなくても、書き込みは止めない。題と戻し方は、秘密を伏せてから書く。指示の本文は書かない。
 //! - [`MAX_BYTES`] を超えたら、新しいほうの半分を残す。読めない行は飛ばす。
 //!
@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use super::dot_writes::DotWrite;
 use super::overnight_decide::{undo_start, undo_write};
+use super::start_round::waits_auto;
 use super::start_waits::Unasked;
 use super::{Service, charter, internal, lock, start_log};
 use crate::redact::{Found, redact_in_place};
@@ -160,7 +161,7 @@ fn latest(
         }
         let mut started_at = None;
         match line.state {
-            // 頼まれた行が古くて消えていても出せるよう、あとで拾う。
+            // 待ちの行とまとめる。待ちの行が古くて消えていれば、終わりに拾う。
             ActState::Started => {
                 started.insert(line.id.clone(), line);
                 continue;
@@ -178,18 +179,31 @@ fn latest(
             },
             _ => {}
         }
-        acts.push(DelegatedAct {
-            at: line.at,
-            projects: line.projects,
-            op: line.op,
-            basis: line.basis,
-            state: line.state,
-            target: line.target,
-            started_at,
-            undo: line.undo,
+        acts.push(shown_act(line, started_at));
+    }
+    if acts.len() < shown {
+        let alone = started.into_values().map(|line| {
+            let at = line.at;
+            shown_act(line, Some(at))
         });
+        acts.extend(alone);
+        acts.sort_by_key(|act| std::cmp::Reverse(act.at));
+        acts.truncate(shown);
     }
     acts
+}
+
+fn shown_act(line: Line, started_at: Option<Timestamp>) -> DelegatedAct {
+    DelegatedAct {
+        at: line.at,
+        projects: line.projects,
+        op: line.op,
+        basis: line.basis,
+        state: line.state,
+        target: line.target,
+        started_at,
+        undo: line.undo,
+    }
 }
 
 impl Service {
@@ -223,9 +237,23 @@ impl Service {
         let random = RandomState::new().hash_one(at.unix_secs());
         let id = format!("{:x}-{random:016x}", at.unix_secs());
         let waits = done == ActState::Waiting;
+        if let DotWrite::StartSession { track, .. } = write
+            && waits
+        {
+            let unasked = Some(Unasked {
+                act: id.clone(),
+                basis,
+            });
+            // 区画の待ち（ふさいでいる Track が付く）なら自動の開始に、ほかは順番待ちに入っている。
+            if value["holders"].is_array() {
+                self.set_unasked_auto(track, unasked);
+            } else {
+                lock(&self.start_queue).set_unasked(track, unasked);
+            }
+        }
         self.log_act(Line {
             v: VERSION,
-            id: id.clone(),
+            id,
             at,
             projects,
             op: charter::op(write),
@@ -234,16 +262,23 @@ impl Service {
             target: target_of(write, value, state),
             undo: undo_write(write, state).filter(|_| !waits),
         });
-        if let DotWrite::StartSession { track, .. } = write
-            && waits
-        {
-            let unasked = Unasked { act: id, basis };
-            lock(&self.start_waits).set_unasked(track, Some(unasked));
+    }
+
+    fn set_unasked_auto(&self, track: &TrackId, unasked: Option<Unasked>) {
+        let state = match lock(&self.inner).store.state() {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("deck-service: 聞かずに受けた {track} の待ちを残せない: {error}");
+                return;
+            }
+        };
+        if let Some(track) = state.tracks.iter().find(|t| &t.id == track) {
+            lock(&self.start_waits).set_unasked(track, unasked);
         }
     }
 
-    /// 作業を始める頼み `write` を `run` で行う。同じ Track で待っていた、聞かずに受けた頼みはこれに代わるので、印を
-    /// 外す。断られたら、前の頼みがまだ待っているので戻す。`runtime` を持って呼ぶ。
+    /// 作業を始める頼み `write` を `run` で行う。同じ Track の順番待ちにあった頼みはこれに代わり、始まらなかったことに
+    /// なるので、聞かずに受けた印を外す。断られて前の頼みがまだ待っていれば戻す。`runtime` を持って呼ぶ。
     pub(super) fn replacing_unasked<T>(
         &self,
         write: &DotWrite,
@@ -252,12 +287,25 @@ impl Service {
         let DotWrite::StartSession { track, .. } = write else {
             return run();
         };
-        let before = lock(&self.start_waits).set_unasked(track, None);
+        let before = lock(&self.start_queue).set_unasked(track, None);
         let result = run();
         if result.is_err() && before.is_some() {
-            lock(&self.start_waits).set_unasked(track, before);
+            lock(&self.start_queue).set_unasked(track, before);
         }
         result
+    }
+
+    /// `track`（始める前のもの）の自動の開始が始まった。聞かずに受けた頼みなら残す。
+    pub(super) fn note_unasked_auto(&self, track: &Track, session: &SessionId) {
+        let unasked = {
+            let mut waits = lock(&self.start_waits);
+            let unasked = waits.unasked(track).cloned();
+            waits.drop_unasked(&track.id);
+            unasked
+        };
+        if let Some(unasked) = unasked {
+            self.note_unasked_started(track, unasked, session);
+        }
     }
 
     /// 聞かずに受けて待っていた `track` の頼みが始まった。`inner` を持たずに呼ぶ。
@@ -296,9 +344,22 @@ impl Service {
         });
     }
 
+    /// 聞かずに受けて、まだ待っている頼みの ID。
+    fn unasked_waits(&self, state: &StoredState) -> HashSet<String> {
+        let mut found: HashSet<String> = lock(&self.start_queue)
+            .unasked()
+            .map(|unasked| unasked.act.clone())
+            .collect();
+        let waits = lock(&self.start_waits);
+        let autos = state.tracks.iter().filter(|track| waits_auto(track));
+        found.extend(autos.filter_map(|track| Some(waits.unasked(track)?.act.clone())));
+        found
+    }
+
     /// 聞かずに行った書き込みの、新しいもの。
     pub(super) fn delegated_acts(
         &self,
+        state: &StoredState,
         project: Option<&ProjectId>,
     ) -> Result<Vec<DelegatedAct>, ApiError> {
         let text = match fs::read(&self.delegated_acts_file) {
@@ -310,10 +371,7 @@ impl Service {
                 )));
             }
         };
-        let waiting = lock(&self.start_waits)
-            .unasked()
-            .map(str::to_owned)
-            .collect();
+        let waiting = self.unasked_waits(state);
         Ok(latest(&text, project, &waiting, DELEGATED_ACTS_SHOWN))
     }
 }
@@ -342,8 +400,28 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_pr_is_named_with_its_repository() {
+        let repo = RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let write = DotWrite::EnqueuePr {
+            project: ProjectId("p".into()),
+            pr: GitHubItem::new(repo, IssueNumber(7)),
+            requested_by: CoordinatorId("dot".into()),
+        };
+        let state = StoredState::default();
+        let target = target_of(&write, &Value::Null, &state);
+        assert_eq!(target.pr.as_deref(), Some("o/r#7"));
+        assert_eq!(own_project(&write), Some(&ProjectId("p".into())));
+        // merge 先を本番が追うかが分からないので、戻し方は書かない。
+        assert_eq!(undo_write(&write, &state), None);
+    }
+
+    #[test]
     fn a_wait_and_its_start_read_as_one() {
         let text = [
+            line(-9, "z", "q", ActState::Started),
             line(0, "a", "p", ActState::Waiting),
             line(1, "b", "p", ActState::Waiting),
             line(2, "c", "p", ActState::Waiting),
@@ -367,10 +445,12 @@ mod tests {
             (at(2), ActState::Dropped, None, false),
             (at(1), ActState::Waiting, None, false),
             (at(0), ActState::Started, Some(at(9)), true),
+            // 待ちの行は、切り詰めで消えた。
+            (at(-9), ActState::Started, Some(at(-9)), true),
         ];
         assert_eq!(states(None, 50), all);
         assert_eq!(states(None, 2), all[..2]);
-        assert_eq!(states(Some("p"), 50), all[1..]);
+        assert_eq!(states(Some("p"), 50), all[1..4]);
         assert!(states(Some("r"), 50).is_empty());
     }
 }

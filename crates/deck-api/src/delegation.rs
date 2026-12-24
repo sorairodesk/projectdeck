@@ -109,10 +109,15 @@ pub struct Delegation {
     /// おやすみモードの夜の終わり。この間に聞いたもののうち、戻せるものは Deck が答える。OFF なら省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overnight_until: Option<Timestamp>,
+    /// bot の停止中か。停止中は、聞きも行いもせずに断る。
+    pub bot_paused: bool,
     /// 企画ごと（Deck の並び）。
     pub projects: Vec<ProjectDelegation>,
     /// 聞かずに行ったもの。新しい順に [`DELEGATED_ACTS_SHOWN`] 件まで。
     pub acts: Vec<DelegatedAct>,
+    /// 記録を読めなかったわけ。読めれば省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acts_error: Option<String>,
 }
 
 /// 1つの企画の、いまの決まり。
@@ -139,7 +144,7 @@ pub struct OpDelegation {
     /// 聞かないのがいつまでか。期限がなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<Timestamp>,
-    /// 聞かない設定でも、聞く場合。
+    /// 聞かない設定でも、聞く場合（マージキューに、聞くリポジトリも混じるときなど）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still_asks: Option<String>,
 }

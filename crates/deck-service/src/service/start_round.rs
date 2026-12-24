@@ -279,16 +279,7 @@ impl Service {
 
     /// `track` を始めた。待っていれば、わけごとの待った時間と一緒に記録する。
     pub(super) fn note_started(&self, track: &Track, via: StartVia, session: &SessionId) {
-        let (unasked, waited) = {
-            let mut waits = lock(&self.start_waits);
-            waits.together(|waits| {
-                let unasked = waits.set_unasked(&track.id, None);
-                (unasked, waits.finish(&track.id, self.clock.now()))
-            })
-        };
-        if let Some(unasked) = unasked {
-            self.note_unasked_started(track, unasked, session);
-        }
+        let waited = lock(&self.start_waits).finish(&track.id, self.clock.now());
         let what = StartEvent::Started {
             via: Some(via),
             session: session.clone(),
@@ -307,6 +298,7 @@ impl Service {
             let mut waits = lock(&self.start_waits);
             let project = waits.wait(track).map(|wait| wait.project.clone());
             let waited = waits.finish(track, self.clock.now());
+            waits.drop_unasked(track);
             project.map(|project| (project, waited))
         };
         if let Some((project, waited)) = ended {

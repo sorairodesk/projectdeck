@@ -488,6 +488,31 @@ fn the_project_is_found_by_the_request_or_the_session() {
     assert_eq!(unknown, Some(Limit::NotOwnWork), "企画が分からない");
 }
 
+/// Issue を足す Track が、頼んだあとでなくなっていたら、利用者を待つ。Idea の Track に足すのは待たない。
+#[test]
+fn an_issue_for_a_track_that_is_gone_waits() {
+    let write = |track: &str| DotWrite::CreateIssue {
+        project: ProjectId("p".into()),
+        repo: Some(repo()),
+        title: "題".into(),
+        body: "本文".into(),
+        idea: None,
+        track: Some(TrackId(track.into())),
+        adopted_track: false,
+    };
+    let state = state(Place::Gone);
+    let found = |track: &str| {
+        let item = ask(
+            Some(serde_json::to_string(&write(track)).unwrap()),
+            "dot-p",
+            None,
+        );
+        limit_of(&item, &state, &dots())
+    };
+    assert_eq!(found("t"), Some(Limit::TrackChanged));
+    assert_eq!(found("idea"), None);
+}
+
 /// 知らない種類、中身を読めないものは、聞く側になる。
 #[test]
 fn what_cannot_be_read_waits_for_the_user() {
