@@ -27,7 +27,7 @@ fn summary(item: &AttentionItem) -> String {
         .unwrap_or_default()
 }
 
-async fn move_to(h: &Harness, track: &TrackId, column: Column, k: &str) {
+pub(crate) async fn move_to(h: &Harness, track: &TrackId, column: Column, k: &str) {
     let change = UpdateTrackRequest {
         column: Some(column),
         ..track_change(k)

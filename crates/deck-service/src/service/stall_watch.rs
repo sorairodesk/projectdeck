@@ -15,8 +15,8 @@
 //!      dot の作業が多い（`todo_notice::BUSY_LIMIT` 件以上動いている）間は、待っているだけなので数えない。
 //!    - dot が始められない企画（dot がいない、作業の開始に承認が要り「使っていいよ」も OFF）：Track が
 //!      最後に変わってから [`UNSTARTABLE_SECS`] 秒たったら、利用者に知らせる。
-//! 2. **作業セッションが失敗で終わったまま**：Todo か作業中の列の Track で、終わっていない作業セッションが
-//!    なく、紐づいた作業セッションが失敗（`Failed`）で終わっているもの。失敗で終わったセッションは
+//! 2. **作業セッションが失敗で終わったまま**：Todo か作業中の列の Track で、終わっていない作業セッションも、
+//!    Deck が始めるのを待つ作業（`start_queue.rs`）もなく、紐づいた作業セッションが失敗（`Failed`）で終わっているもの。失敗で終わったセッションは
 //!    続きから再開できない（`revive.rs`）ので、dot に新しく始め直すよう知らせる。失敗から
 //!    [`FAILED_NOTICE_SECS`] 秒たっても始め直されていなければ dot に1回知らせ、知らせてから
 //!    [`FAILED_STALL_SECS`] 秒たっても始め直されなければ、利用者に知らせる。dot のいない企画は、すぐ利用者
@@ -30,7 +30,8 @@
 //!    もの。紐づいたセッションが動いている（ターンの途中、起こす順番待ち、権限や入力の待ち）か、Deck の外で
 //!    使われていて終わっていない。開いた PR があり、CI・レビュー・キューのどれかを待っている（CI が落ちた
 //!    PR は待っていない。状態の読めない PR は待っているものとする）。前の Track か区画の順番を待っている
-//!    （`auto_start` を始める前、前の Track が終わっていない）。Track の作業かセッションについて、利用者の
+//!    （`auto_start` を始める前、前の Track が終わっていない）。ホストの空きか Claude の利用枠の戻りを待って
+//!    いて、Deck が始める（`start_queue.rs`）。Track の作業かセッションについて、利用者の
 //!    答えを待つ判断待ちが開いている。クラウドで作業している。失敗で終わったセッションの止まり（上の 2）で
 //!    見ている。本番の入れ替えなどで作業セッションが止まっても、Track は作業中のまま残り、だれも知らせない
 //!    ため。
@@ -240,6 +241,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) moved_at: &'a dyn Fn(&SessionId) -> Option<Timestamp>,
     /// クラウドで作業する印のある Track か（Deck のセッションでは動かない）。
     pub(crate) cloud: &'a dyn Fn(&TrackId) -> bool,
+    /// 作業が順番待ちにあり、始められるようになれば Deck が始める Track か（`start_queue.rs`）。
+    pub(crate) queued: &'a dyn Fn(&TrackId) -> bool,
     /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
     /// 設定を変えて起動した直後は、取得が終わるまで新しいものがない）。
     pub(crate) configured: Option<&'a [ProjectSummary]>,
@@ -730,7 +733,8 @@ impl StallWatch {
         let todo: HashSet<&TrackId> = inputs.todo.values().flatten().map(|t| &t.id).collect();
         let mut seen: HashSet<SessionId> = HashSet::new();
         let mut taken: HashSet<TrackId> = HashSet::new();
-        for track in stall_candidates(state).filter(|t| !todo.contains(&t.id)) {
+        let watched = |t: &&Track| !todo.contains(&t.id) && !(inputs.queued)(&t.id);
+        for track in stall_candidates(state).filter(watched) {
             let ids = tracks::track_session_ids(track, &state.bindings);
             let work: Vec<_> = state
                 .sessions
@@ -976,6 +980,7 @@ impl StallWatch {
         {
             if taken.contains(&track.id)
                 || (inputs.cloud)(&track.id)
+                || (inputs.queued)(&track.id)
                 || waits_in_order(track, state)
                 || asks_user(track, state)
             {
@@ -1607,6 +1612,13 @@ impl Service {
             .map(|t| t.id.clone())
             .collect();
         let cloud = |id: &TrackId| cloud.contains(id);
+        // これも、見張りの覚えを持ったまま取らないように、先に読む。
+        let queued: HashSet<TrackId> = {
+            let queue = lock(&self.start_queue);
+            let ids = state.tracks.iter().map(|t| &t.id);
+            ids.filter(|id| queue.contains(id)).cloned().collect()
+        };
+        let queued = |id: &TrackId| queued.contains(id);
         let configured = self.configured_projects();
         let stuck = self.stuck_prs();
         let inputs = Inputs {
@@ -1618,6 +1630,7 @@ impl Service {
             held: &held,
             moved_at: &moved_at,
             cloud: &cloud,
+            queued: &queued,
             configured: configured.as_deref(),
             stuck: &stuck,
         };
@@ -2136,6 +2149,7 @@ mod tests {
         held: bool,
         moved: HashMap<SessionId, Timestamp>,
         cloud: HashSet<TrackId>,
+        queued: HashSet<TrackId>,
         stuck: StuckPrs,
     }
 
@@ -2149,6 +2163,7 @@ mod tests {
                 held: false,
                 moved: HashMap::new(),
                 cloud: HashSet::new(),
+                queued: HashSet::new(),
                 stuck: StuckPrs::default(),
             }
         }
@@ -2164,6 +2179,7 @@ mod tests {
             let held = |_: &ProjectId| self.held;
             let moved_at = |id: &SessionId| self.moved.get(id).copied();
             let cloud = |id: &TrackId| self.cloud.contains(id);
+            let queued = |id: &TrackId| self.queued.contains(id);
             watch.plan(
                 state,
                 now,
@@ -2176,6 +2192,7 @@ mod tests {
                     held: &held,
                     moved_at: &moved_at,
                     cloud: &cloud,
+                    queued: &queued,
                     configured: None,
                     stuck: &self.stuck,
                 },
@@ -3712,6 +3729,51 @@ mod tests {
         assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
         assert!(plan.dot_notices[0].1.contains("失敗で終わったまま"));
         assert!(watch.file.left.is_empty(), "{:?}", watch.file.left);
+    }
+
+    /// 順番待ちにある作業は Deck が始めるので、dot にも利用者にも知らせず、開いた知らせも閉じる。待ちが消えて
+    /// まだ動いていなければ、はじめから数え直す。
+    #[test]
+    fn a_track_queued_to_start_is_not_a_stall() {
+        let state = StoredState {
+            tracks: vec![
+                track("left", Column::InProgress, 1),
+                track("failed", Column::InProgress, 2),
+            ],
+            sessions: vec![
+                session("s1", SessionState::Idle),
+                session("broken", SessionState::Failed),
+            ],
+            bindings: vec![bind("s1", "left"), bind("broken", "failed")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.moved.insert(SessionId("broken".into()), at(0));
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        assert_eq!(
+            world
+                .plan(&mut watch, &state, at(30 * 60))
+                .dot_notices
+                .len(),
+            2
+        );
+        assert_eq!(keys(&world.plan(&mut watch, &state, at(90 * 60))).len(), 2);
+
+        world.queued = ["left", "failed"].map(|id| TrackId(id.into())).into();
+        for minutes in [95, 300] {
+            let plan = world.plan(&mut watch, &state, at(minutes * 60));
+            assert_eq!(plan, Plan::default());
+        }
+        assert!(watch.left_behind(at(300 * 60)).is_empty());
+
+        world.queued.clear();
+        let plan = world.plan(&mut watch, &state, at(301 * 60));
+        assert!(plan.stalls.is_empty(), "{plan:?}");
+        assert_eq!(plan.dot_notices.len(), 1, "失敗の知らせだけ");
+        let plan = world.plan(&mut watch, &state, at(331 * 60));
+        assert_eq!(keys(&plan), ["session:broken"]);
+        assert!(plan.dot_notices[0].1.contains("Track left"), "{plan:?}");
     }
 
     #[test]
