@@ -346,7 +346,8 @@ struct Hit {
     /// 行の、何が止まったかの部分。
     what: String,
     key: String,
-    /// 今も止まりとして数えるものか。
+    /// 知らせを開いたときに、並べえたものか。そのあとで終わったか、しまったものも含む（除くと、並べていない
+    /// 同じ文の止まりを、並べたものと取り違える）。
     live: bool,
     /// 知らせに付いているセッションのものか。
     own: bool,
@@ -461,7 +462,7 @@ impl StallWatch {
         if old {
             self.upgrade(state);
         }
-        self.recall(state, now, inputs, lost, old);
+        self.recall(state, inputs, lost, old);
         if old {
             self.rename_reported(state);
         }
@@ -484,19 +485,11 @@ impl StallWatch {
     /// 戻さない（閉じて出し直す）。同じ文の止まりが行より多ければ、どれを並べたのか分からないので、知らせた印は
     /// その知らせが開いている間だけにする（[`WatchFile::unsure`]）。1件だけの知らせは、付いているセッションからも
     /// 見分ける。サブエージェントと独立レビューの分と、「ほか N 件」に入って行のないものは戻せない（利用者がその
-    /// 知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。並べた止まりがもう数えないものになり、同じ文の
-    /// 別の止まりが1つだけあるときは、それを並べたものと見る。
+    /// 知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。
     ///
     /// `old`（前の版のファイル）なら、前の版が覚えを失って、並べたか分からないものにまで知らせた印を付けて
     /// いることがあるので、`listed` が残っていても `unsure` だけは付ける。
-    fn recall(
-        &mut self,
-        state: &StoredState,
-        now: Timestamp,
-        inputs: &Inputs<'_>,
-        lost: bool,
-        old: bool,
-    ) {
+    fn recall(&mut self, state: &StoredState, inputs: &Inputs<'_>, lost: bool, old: bool) {
         let open = |id: &AttentionId| state.open_attention.iter().any(|a| &a.id == id);
         let WatchFile {
             unsure, reported, ..
@@ -556,11 +549,12 @@ impl StallWatch {
                             .filter(|s| at(s).is_none_or(|at| at <= open.created_at))
                             .collect();
                         let newest = failed.iter().max_by_key(|s| (at(s), &s.id));
-                        let watched = is_stall_candidate(track);
+                        let watched = watched_at(track, &STALL_COLUMNS, open.created_at);
                         for s in &failed {
                             let told = before(open.created_at, FAILED_STALL_SECS);
-                            let recent =
-                                at(s).is_none_or(|at| at.secs_until(now) < FAILED_LOOKBACK_SECS);
+                            let recent = at(s).is_none_or(|at| {
+                                at.secs_until(open.created_at) < FAILED_LOOKBACK_SECS
+                            });
                             let newest = newest.is_some_and(|new| new.id == s.id);
                             listed(Hit {
                                 what: session_what(track, s),
@@ -599,7 +593,7 @@ impl StallWatch {
                         listed(Hit {
                             what: track_what(track),
                             key: left_key(track),
-                            live: track.archived_at.is_none() && track.column == Column::InProgress,
+                            live: watched_at(track, &[Column::InProgress], open.created_at),
                             own: session.is_some_and(|id| ids.contains(id)),
                             clock,
                         });
@@ -615,7 +609,7 @@ impl StallWatch {
                 .map(|hit| hit.key.clone())
                 .collect();
             let single = own.len() == 1;
-            // 文ごとの、合った数と、合った止まりのうち、今も数えて、知らせた印のあるものの鍵。
+            // 文ごとの、合った数と、合った止まりのうち、並べえて、知らせた印のあるものの鍵。
             let listed = self.file.listed.get(&open.id);
             let mut found: BTreeMap<&str, (usize, BTreeSet<&String>)> = BTreeMap::new();
             for hit in &hits {
@@ -1264,14 +1258,22 @@ fn review_what(state: &StoredState, item: &GitHubItem, head: &str) -> String {
     }
 }
 
+/// セッションの止まりを見る列。
+const STALL_COLUMNS: [Column; 2] = [Column::Todo, Column::InProgress];
+
 /// セッションの止まりを見る Track（しまっていない、Todo か作業中の列）。
 fn stall_candidates(state: &StoredState) -> impl Iterator<Item = &Track> {
-    state.tracks.iter().filter(|t| is_stall_candidate(t))
+    state
+        .tracks
+        .iter()
+        .filter(|t| t.archived_at.is_none() && STALL_COLUMNS.contains(&t.column))
 }
 
-/// [`stall_candidates`] に入る Track か。
-fn is_stall_candidate(track: &Track) -> bool {
-    track.archived_at.is_none() && matches!(track.column, Column::Todo | Column::InProgress)
+/// `at` に、しまっておらず、`columns` のどれかの列にあったかもしれない Track か。前の列は残っていないので、
+/// あとで変わったものは、あったかもしれないとする。
+fn watched_at(track: &Track, columns: &[Column], at: Timestamp) -> bool {
+    track.archived_at.is_none_or(|archived| archived >= at)
+        && (columns.contains(&track.column) || track.updated_at >= at)
 }
 
 /// 保存の作業の PR を、PR から引けるようにする。
@@ -2870,6 +2872,61 @@ mod tests {
         let file = &lock(&service.stall_watch).file;
         assert!(file.unsure.is_empty());
         assert_eq!(file.reported, ["session:s0".to_owned()].into());
+    }
+
+    /// 並べた止まりの Track が、知らせのあとで終わったか、しまったか、失敗から3日を過ぎても、並べていない同じ文の
+    /// 止まりを、並べたものと取り違えない（#1575）。
+    #[test]
+    fn a_listed_track_that_ended_does_not_silence_its_twin() {
+        // 並べた失敗の時刻（なければ取り残し）。知らせのあとで終わったか。しまったか。
+        for (failed_at, done, archived) in [
+            (Some(0), true, false),
+            (Some(0), false, true),
+            (Some(2500 - FAILED_LOOKBACK_SECS), false, false),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            let case = format!("{failed_at:?} {done} {archived}");
+            let h = super::super::board_sync::tests::harness();
+            let service = &h.service;
+            let (mut world, mut state) = left_world(&["a", "a"]);
+            world.by_text = true;
+            state.sessions[1].state = SessionState::Working;
+            if let Some(secs) = failed_at {
+                state.sessions.iter_mut().for_each(|s| s.name = None);
+                state.sessions[0].state = SessionState::Failed;
+                world.moved.insert(SessionId("s0".into()), at(secs));
+            }
+            round(service, &world, &state, 600);
+            // 失敗は 600 秒に、取り残しは 2400 秒に知らせる。
+            assert_eq!(round(service, &world, &state, 2400).len(), 1, "{case}");
+            let first = open_id(service);
+            *lock(&service.stall_watch) = StallWatch {
+                lost: true,
+                ..StallWatch::default()
+            };
+            state.sessions[1].state = SessionState::Idle;
+            if failed_at.is_some() {
+                state.sessions[1].state = SessionState::Failed;
+                world.moved.insert(SessionId("s1".into()), at(500));
+            }
+            if done {
+                state.tracks[0].column = Column::Done;
+                state.tracks[0].updated_at = at(2500);
+            }
+            state.tracks[0].archived_at = archived.then(|| at(2500));
+            // 並べた止まりが解けたので Deck が閉じることも、開いたままで利用者が閉じることもある。
+            if !round(service, &world, &state, 2700).is_empty() {
+                service.close_stall(&first, at(2800));
+            }
+            let kind = parse_id(&first).unwrap().0;
+            let told = (1..=12).any(|n| {
+                round(service, &world, &state, 2700 + n * 300);
+                let open = lock(&service.inner).store.state().unwrap().open_attention;
+                open.iter().any(|a| parse_id(&a.id).unwrap().0 == kind)
+            });
+            assert!(told, "{case}");
+        }
     }
 
     /// 前の版が覚えを失って、同じ文の止まりにも知らせた印を付けていても、1件だけの知らせが閉じれば、並べて
