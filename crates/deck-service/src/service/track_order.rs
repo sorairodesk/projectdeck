@@ -436,6 +436,10 @@ impl Service {
         let Some(outcome) = started else {
             return Ok(None);
         };
+        // 利用枠が戻るのを待つことを、Track に出す（#683）。
+        let back = outcome.error.as_deref();
+        let back = back.and_then(super::claude_account::limit_refusal_until);
+        lock(&self.start_queue).note_limit(&track.id, back);
         // 予算の決まりで止めたときは、結果を残さずに待つ（答えか期間の切り替わりのあと、次の回に始める。#223）。
         if outcome.error.as_deref().is_some_and(|error| {
             super::budget_policy::is_budget_refusal(error)

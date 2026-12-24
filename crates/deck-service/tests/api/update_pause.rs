@@ -1660,3 +1660,39 @@ async fn a_stopped_track_is_not_continued_until_the_user_resumes_it() {
     h.round();
     assert_eq!(h.asked(&id).len(), 1);
 }
+
+/// 利用者が画面から始めた、Issue #1 の作業。
+async fn by_hand(h: &Harness, k: &str) -> SessionId {
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(1)),
+        ..start_request(SessionRole::Work, k)
+    };
+    let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    started.session.id
+}
+
+/// 画面から始めた作業にも、止めている間は続きを頼まない。画面から新しく始めたら、待っていた会話の続きは頼まない
+/// （2つの会話が、同じ作業を同時に進めないように）。
+#[tokio::test]
+async fn starting_from_the_screen_replaces_a_held_continuation() {
+    let house = House::new();
+    let h = house.open();
+    let id = by_hand(&h, "w").await;
+    h.see(&id, in_turn(&["Bash"]));
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    for _ in 0..3 {
+        h.emit(vec![failed_turn(&id, None, "error_during_execution")]);
+    }
+    assert_eq!(house.failures(), 3);
+    h.drain();
+    h.halt(stop(&id), &[]);
+    h.put_off();
+    h.round();
+    assert!(h.asked(&id).is_empty(), "{:?}", h.asked(&id));
+    by_hand(&h, "again").await;
+    assert_eq!(house.failures(), 0);
+    h.round();
+    h.round();
+    assert!(h.asked(&id).is_empty(), "{:?}", h.asked(&id));
+    assert_eq!(h.shown(&id).await.paused_for_update, None);
+}

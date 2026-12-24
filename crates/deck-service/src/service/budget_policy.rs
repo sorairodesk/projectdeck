@@ -496,6 +496,34 @@ impl Service {
         }
     }
 
+    /// `project` の `model` の仕事が、予算の決まりの `stop` に当たっているなら、測った値の説明。見るだけで、
+    /// 判断待ちは出さない（予定で統括の dot を起こす前に見る。#843）。先に当たるのがほかの振る舞いなら止めない。
+    pub(super) fn budget_stop(
+        &self,
+        project: &ProjectId,
+        model: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let Some(dir) = self.budget_dir() else {
+            return Ok(None);
+        };
+        // 読めない決まりは使わない（journal には、作業を始めるときの確かめが出す）。
+        let Ok(Some(rules)) = read_policy(&dir) else {
+            return Ok(None);
+        };
+        let state = lock(&self.inner).store.state()?;
+        let scope = Scope {
+            project: Some(project),
+            project_name: &project.0,
+            model,
+            overrides: &Overrides::read(&dir),
+            now: self.clock.now(),
+        };
+        let hit = self.first_hit(&rules, &scope, &state);
+        Ok(hit
+            .filter(|hit| hit.rule.action == Action::Stop)
+            .map(|hit| hit.reading))
+    }
+
     /// 起動が済んだので、使った「今回だけ」を消す。
     pub(super) fn use_budget_once(&self, once: OnceUse) {
         let now = self.clock.now();

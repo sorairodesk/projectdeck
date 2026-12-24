@@ -24,7 +24,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use deck_agent::{LimitSeen, LimitSignal};
+use deck_agent::{AgentRuntime, LimitSeen, LimitSignal};
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -250,11 +250,13 @@ impl TrackAttempts {
     }
 
     /// 利用枠の知らせを覚える。枠の中で通ったら、そのセッションの分を忘れる。追加の従量課金で通っているものは、
-    /// 断られていないので枠切れに数えない。
+    /// 断られていないので枠切れに数えない。別のモデルの枠は、サブエージェントのもので、このターンの失敗のわけではない。
     pub(crate) fn hear_limits(&mut self, seen: &[LimitSeen]) {
         for seen in seen {
             match seen.signal {
-                LimitSignal::Hit(limit) if !limit.overage => {
+                LimitSignal::Hit(limit)
+                    if !limit.overage && limit.kind.applies_to(seen.model.as_deref()) =>
+                {
                     self.limited.push((seen.session.clone(), seen.turn.clone()));
                 }
                 LimitSignal::Hit(_) => {}
@@ -512,8 +514,9 @@ impl Service {
         }
     }
 
-    /// 利用者が画面から作業を始めた。その Track の回数を 0 に戻す。
-    pub(super) fn user_started(&self, session: &AgentSession) {
+    /// 利用者が画面から作業を始めた。その Track の回数を 0 に戻す。止めていたなら、前の会話に待たせていた続きは
+    /// 頼まない。新しい会話と、同じ作業を同時に進めてしまう。
+    pub(super) fn user_started(&self, runtime: &dyn AgentRuntime, session: &AgentSession) {
         if session.role != Some(SessionRole::Work)
             || lock(&self.track_attempts).file.tracks.is_empty()
         {
@@ -524,6 +527,14 @@ impl Service {
         };
         let mut close = Vec::new();
         for track in tracks_of(&state, &session.id) {
+            if self.track_stopped(&track) {
+                for other in state.sessions.iter().map(|other| &other.id) {
+                    if other != &session.id && tracks_of(&state, other).contains(&track) {
+                        self.drop_continuation(runtime, other);
+                        lock(&self.dot_workers).drop_interrupted(other);
+                    }
+                }
+            }
             lock(&self.track_attempts).change(&track, |attempts| close.extend(attempts.reset()));
         }
         for id in close {

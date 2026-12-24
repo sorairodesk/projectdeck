@@ -696,9 +696,9 @@ impl Service {
         if (by_bot && !self.bot.gate.allows(&gate)) || (!live && !self.bot_running()) {
             return Outcome::Later(Some(Blocked::Held));
         }
-        // 失敗が続いて止めている Track の作業には、利用者が再開するまで頼まない（#1052）。最後に動かしたのが
-        // 利用者の発言でも同じ。利用者がまた発言すれば、その発言が続きの代わりになる。
-        if by_bot && self.session_stopped(id) {
+        // 失敗が続いて止めている Track の作業には、だれが始めたものでも、利用者が再開するまで頼まない（#1052）。
+        // 利用者の発言が待っていれば渡す。その発言が続きの代わりになる。
+        if !matches!(next, Some(Next::User(_))) && self.session_stopped(id) {
             return Outcome::Later(Some(Blocked::Held));
         }
         if self.ensure_not_restoring(id).is_err() {

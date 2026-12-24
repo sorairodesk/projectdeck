@@ -271,6 +271,12 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
     });
     let busy = move || panel.busy.get();
     let editing = memo(move |_| panel.form.with(Option::is_some));
+    // 書き直したら、前の保存の失敗のわけは消す。
+    effect(move |_| {
+        if panel.form.with(Option::is_some) {
+            panel.error.set(None);
+        }
+    });
     // 開いている間に書けなくなったら、欄は出なくなるので、開いた扱いも終える。
     effect(move |_| {
         if data.with(Option::is_some) && !writable.get() && editing.get() {
@@ -283,7 +289,7 @@ pub fn SchedulesPanel(shared: Shared, project: ProjectId) -> impl IntoView {
             <summary>"予定"</summary>
             <div class="schedule-body">
             <p class="hint">
-                "決めた時刻に、Idea の Track を1つ作ります。確かめのコマンドを書くと、何か出たときだけ作ります。ここまで AI は動きません。Todo に上げるのは、今までどおりあなただけです。"
+                "決めた時刻に、Idea の Track を1つ作ります。確かめのコマンドを書くと、何か出たときだけ作ります。AI が動くのは、作ったあとに bot に下調べを頼むときだけです。Todo に上げるのは、今までどおりあなただけです。"
             </p>
             {move || {
                 let (read_only, broken) = problem.get();
@@ -447,6 +453,7 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
             <div class="schedule-head">
                 <strong>{schedule.name}</strong>
                 <span>{rules::when_text(&schedule.trigger)}</span>
+                {schedule.wake_bot.then(|| view! { <Chip>"bot に頼む"</Chip> })}
                 <Chip>{state}</Chip>
             </div>
             {next.map(|text| view! { <p class="hint">{text}</p> })}
@@ -462,10 +469,17 @@ fn schedule_view(panel: Panel, writable: Memo<bool>, schedule: Schedule) -> impl
             })}
             <div class="actions">{track}{actions}</div>
             {move || {
-                let shown = |trial: &Trial| {
-                    id.with_value(|id| trial.id == *id) && tried.with_value(|tried| trial.of == *tried)
-                };
-                panel.trial.get().filter(shown).map(|trial| test_view(trial.result))
+                let shown = |trial: &Trial| tried.with_value(|tried| trial.of == *tried);
+                let trial = panel.trial.get().filter(|trial| id.with_value(|id| trial.id == *id))?;
+                if shown(&trial) {
+                    Some(test_view(trial.result))
+                } else {
+                    // 直す前のコマンドが終わるまで、次は試せない。
+                    let running = trial.result.is_none();
+                    running.then(|| view! {
+                        <p class="hint" role="status">"直す前のコマンドがまだ動いています。終わると、また試せます。"</p>
+                    }.into_any())
+                }
             }}
         </li>
     }
@@ -644,6 +658,15 @@ fn form_view(panel: Panel, repos: Vec<RepoRef>) -> impl IntoView {
             <div hidden=move || no_command.get()>
                 {text_field(form, "コマンドの上限の時間（秒）", "5〜300。過ぎると止めて「失敗」にします。", "number", |f| f.timeout.clone(), |f, v| f.timeout = v)}
             </div>
+            <label class="check">
+                <input
+                    type="checkbox"
+                    prop:checked=first.wake_bot
+                    on:change=change_fn(move |_| edit(&|f| f.wake_bot = !f.wake_bot))
+                />
+                "作ったあと、bot に下調べを頼む"
+            </label>
+            <p class="hint">"bot が Track を読んで調べ、結果を会話に書きます。作業は始めません。AI の利用枠を使うので、残りが少なそうなときは、枠が変わるまで待ってから動きます。"</p>
             {error_view(panel)}
             <div class="actions">
                 <button type="button" class="primary" on:click=click_fn(move |_| {
