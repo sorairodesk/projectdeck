@@ -143,18 +143,59 @@ async fn the_switch_is_read_again_every_time() {
     let deck = Deck::new();
     let mine = deck.open(&person());
     let theirs = deck.open(&token());
-    let file = deck.data.path().join(TERMINAL_SETTINGS_FILE);
-    std::fs::write(&file, r#"{"version":1,"enabled":true,"agents":false}"#).unwrap();
-    assert!(theirs.type_in(b"touch typed\n").await.is_err());
+    // 見張りが書きかけを読まないように、書き終えてから置き換える。
+    let write = |text: &str| {
+        let ready = deck.data.path().join("ready.json");
+        std::fs::write(&ready, text).unwrap();
+        std::fs::rename(ready, deck.data.path().join(TERMINAL_SETTINGS_FILE)).unwrap();
+    };
+    let (_, _, my_connection) = mine.attach(person(), None, None);
+    let (_, _, their_connection) = theirs.attach(token(), None, None);
+    write(r#"{"version":1,"enabled":true,"agents":false}"#);
+    assert!(their_connection.type_in(b"touch typed\n").await.is_err());
     assert_eq!(gone(&theirs).await, TerminalCloseReason::SwitchedOff);
-    assert!(mine.type_in(b"\n").await.is_ok());
+    assert!(my_connection.type_in(b"\n").await.is_ok());
     // 壊れたファイルは、切れているのと同じ。見張りが閉じる。
-    std::fs::write(&file, "{").unwrap();
+    write("{");
     assert_eq!(gone(&mine).await, TerminalCloseReason::SwitchedOff);
     assert!(!deck.worktree.path().join("typed").exists());
     let list = deck.service.terminal_list(Actor::Person);
     assert!(!list.available);
     assert!(list.reason.unwrap().contains("形が違う"));
+}
+
+/// 取られた画面からは、つながりが残っていても、打つことも大きさを変えることもできない。
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_newest_screen_can_type() {
+    let deck = Deck::new();
+    let open = deck.open(&person());
+    let (_, _, older) = open.attach(person(), None, None);
+    let untaken = tokio::time::timeout(Duration::from_millis(50), older.taken()).await;
+    assert!(untaken.is_err());
+    let (_, _, newer) = open.attach(person(), None, None);
+    tokio::time::timeout(LONG, older.taken()).await.unwrap();
+    assert!(older.type_in(b"touch older\n").await.is_err());
+    older.resize(10, 10);
+    assert_eq!(lock(&open.link).size, Size { cols: 80, rows: 24 });
+    newer.type_in(b"touch newer; exit\n").await.unwrap();
+    assert_eq!(gone(&open).await, TerminalCloseReason::Shell);
+    assert!(deck.worktree.path().join("newer").exists());
+    assert!(!deck.worktree.path().join("older").exists());
+}
+
+/// 切ったことを残せなくても、開いているものは閉じる。
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_it_off_closes_even_when_it_cannot_be_saved() {
+    let deck = Deck::new();
+    let open = deck.open(&person());
+    std::fs::create_dir(deck.data.path().join("terminal.json.tmp")).unwrap();
+    let off = TerminalSettings {
+        enabled: false,
+        agents: true,
+    };
+    let error = deck.service.switch_terminals(&person(), off).err().unwrap();
+    assert_eq!(error.kind, ApiErrorKind::Internal);
+    assert_eq!(gone(&open).await, TerminalCloseReason::SwitchedOff);
 }
 
 #[tokio::test(flavor = "multi_thread")]

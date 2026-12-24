@@ -45,7 +45,8 @@ pub const GRACE: Duration = Duration::from_secs(5);
 const GIVE_UP: Duration = Duration::from_secs(2);
 /// 閉じる間に、残りを見直す間隔。
 const RECHECK: Duration = Duration::from_millis(100);
-/// シェルが終わったあと、最後の出力を読み切るのに待つ時間の合計。
+/// シェルが終わったあと、最後の出力を読み切るのに待つ時間。画面が受け取るのを待ちながら読む分と、古いものを
+/// 捨てて読む分の、それぞれの上限。
 const LAST_OUTPUT: Duration = Duration::from_millis(500);
 
 /// `setpriv`（util-linux）の置き場所。`PATH` は使わない（利用者の足したフォルダを先に見るため）。
@@ -490,15 +491,19 @@ async fn run(_unfinished: Unfinished, mut running: Running) {
         })
         .await;
         // 画面が受け取り自体を止めていて、渡していない分が溜まりきっていても、終わりの行は残す。代わりに
-        // 途中が抜ける（渡す位置が飛ぶ）。
-        let mut left = LAST_LAG as usize;
-        while left > 0
-            && let Ok(Ok(count @ 1..)) =
-                tokio::time::timeout(LAST_READ, running.reader.read(&mut buffer)).await
-        {
-            push(&running.state, &buffer[..count]);
-            left = left.saturating_sub(count);
-        }
+        // 途中が抜ける（渡す位置が飛ぶ）。残った仕事が少しずつ書き続けていても、決めた時間でやめる
+        // （やめるまで片付けに進まないので、閉じられなくなる）。
+        let _ = tokio::time::timeout(LAST_OUTPUT, async {
+            let mut left = LAST_LAG as usize;
+            while left > 0
+                && let Ok(Ok(count @ 1..)) =
+                    tokio::time::timeout(LAST_READ, running.reader.read(&mut buffer)).await
+            {
+                push(&running.state, &buffer[..count]);
+                left = left.saturating_sub(count);
+            }
+        })
+        .await;
     }
     let state = running.state.clone();
     let code = close_session(running, exited.is_some()).await;

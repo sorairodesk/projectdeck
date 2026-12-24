@@ -160,7 +160,9 @@ mod state;
 mod steps;
 mod subagent_watch;
 mod terminals;
-pub(crate) use terminals::{Caller, Open as OpenTerminal, no_terminals};
+pub(crate) use terminals::{
+    Caller, Connection as TerminalConnection, Open as OpenTerminal, no_terminals,
+};
 mod thread_chat;
 mod threads;
 mod time_use;

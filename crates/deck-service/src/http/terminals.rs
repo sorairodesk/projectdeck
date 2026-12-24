@@ -14,7 +14,7 @@ use tokio::time::interval_at;
 
 use super::*;
 use crate::ClientAddr;
-use crate::service::{Caller, OpenTerminal, no_terminals};
+use crate::service::{Caller, OpenTerminal, TerminalConnection, no_terminals};
 use crate::terminal::access::{Ask, Facts, Origin, Refusal, actor};
 use crate::terminal::pty::{Next as Output, View};
 use crate::terminal::ring::Replay;
@@ -27,6 +27,8 @@ const PING: Duration = Duration::from_secs(20);
 const SILENT: Duration = Duration::from_secs(45);
 /// 受け取ったが、まだシェルに渡していない量の上限。シェルの側が読まないのに打ち続けたら切る。
 const INPUT_WAITING: usize = 1024 * 1024;
+/// 文1つを持つのにかかる分。空の文を送り続けても、[`INPUT_WAITING`] で止まるようにする。
+const INPUT_EACH: usize = 64;
 /// 切れる直前に届いた文字を、シェルに渡し終えるのを待つ時間。
 const LAST_INPUT: Duration = Duration::from_secs(1);
 /// 終わりの文を送ってから、相手が切るのを待つ時間。待たずに閉じると、最後の文が届かないことがある。
@@ -267,13 +269,13 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
         let (acked, acks) = watch::channel(0);
         let held = AtomicUsize::new(0);
         let sending = send(&mut tx, &open, replay, view, acks, notices);
-        let reading = read(&mut rx, &open, typed, &held, acked);
+        let reading = read(&mut rx, &connection, typed, &held, acked);
         let writing = async {
             while let Some(typed) = waiting.recv().await {
-                if open.type_in(&typed).await.is_err() {
+                if connection.type_in(&typed).await.is_err() {
                     break;
                 }
-                held.fetch_sub(typed.len(), Ordering::Relaxed);
+                held.fetch_sub(typed.len() + INPUT_EACH, Ordering::Relaxed);
             }
         };
         tokio::pin!(sending, reading, writing);
@@ -288,6 +290,11 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
                     break;
                 }
                 () = &mut writing, if !wrote => wrote = true,
+                // 相手が受け取らず、送る途中で止まっているかもしれないので、待つのは少しだけ。
+                () = connection.taken() => {
+                    let _ = timeout(GOODBYE, &mut sending).await;
+                    break;
+                }
             }
         }
     }
@@ -383,7 +390,7 @@ async fn output(tx: &mut Sink, start: u64, bytes: &[u8]) -> Result<(), axum::Err
 /// 画面からの文を受ける。切れたか、決まりに合わない文が来たら終わる。
 async fn read(
     rx: &mut SplitStream<WebSocket>,
-    open: &OpenTerminal,
+    connection: &TerminalConnection,
     typed: mpsc::UnboundedSender<Bytes>,
     held: &AtomicUsize,
     acked: watch::Sender<u64>,
@@ -391,13 +398,13 @@ async fn read(
     while let Ok(Some(Ok(message))) = timeout(SILENT, rx.next()).await {
         match message {
             Message::Binary(bytes) => {
-                let waiting = held.fetch_add(bytes.len(), Ordering::Relaxed);
+                let waiting = held.fetch_add(bytes.len() + INPUT_EACH, Ordering::Relaxed);
                 if waiting > INPUT_WAITING || typed.send(bytes).is_err() {
                     return;
                 }
             }
             Message::Text(text) => match serde_json::from_str(&text) {
-                Ok(TerminalClientMessage::Resize { cols, rows }) => open.resize(cols, rows),
+                Ok(TerminalClientMessage::Resize { cols, rows }) => connection.resize(cols, rows),
                 Ok(TerminalClientMessage::Ack { position }) => {
                     acked.send_replace(position);
                 }

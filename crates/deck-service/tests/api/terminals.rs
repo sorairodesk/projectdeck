@@ -779,11 +779,19 @@ async fn asking_all_at_once_does_not_get_past_the_limit() {
             opened
         }
     };
+    // トークンには、どちらの上限に当たったのかを言わない（人の端末の数が分かるため）。
+    let full = |response| async { error(response, ApiErrorKind::Conflict).await.message };
     let limits = deck.list(By::Cookie).await.limits;
     assert_eq!((limits.per_host, limits.tokens_per_host), (4, 2));
     assert_eq!(many(By::Bearer).await, 2);
+    let own = full(deck.open(By::Bearer).await).await;
     assert_eq!(many(By::Cookie).await, 2);
     assert_eq!(deck.list(By::Cookie).await.terminals.len(), 4);
+    let theirs = deck.list(By::Bearer).await.terminals;
+    let closed = deck.close(By::Bearer, &theirs[0].id).await;
+    assert_eq!(closed.0, StatusCode::NO_CONTENT);
+    deck.opened(By::Cookie).await;
+    assert_eq!(full(deck.open(By::Bearer).await).await, own);
 
     let request = from_screen(By::Cookie, "POST", terminal_paths::CLOSE_ALL, None);
     assert_eq!(deck.h.raw(request).await.status(), StatusCode::NO_CONTENT);
@@ -874,6 +882,36 @@ async fn a_cut_replay_makes_full_screen_programs_draw_again() {
     screen.until("drawn 24 80").await;
 }
 
+/// 出力を受け取らずに詰まっている画面も、取られたら打てなくなり、切れる。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_screen_loses_the_terminal_too() {
+    let deck = deck().await;
+    let addr = deck.listen().await;
+    let id = deck.opened(By::Cookie).await.id;
+    let mut stuck = Screen::fresh(addr, &id, By::Cookie).await;
+    stuck.type_in("yes\n").await;
+    // 受け取らずに返事だけをして、サービスを送る途中で止める。
+    for step in 1..=200 {
+        let position = stuck.position + step * 100_000;
+        stuck.tell(&TerminalClientMessage::Ack { position }).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut screen = Screen::attach(addr, &id, By::Cookie, None, Some(0)).await;
+    screen.until_replayed().await;
+    screen.type_in("\u{3}").await;
+    stuck.type_in("\ntouch stuck\n").await;
+    screen.type_in("\necho no''w\n").await;
+    screen.until("now").await;
+    let count = |log: String| log.matches(r#""event":"disconnected""#).count();
+    let started = std::time::Instant::now();
+    while count(deck.log()) < 1 {
+        assert!(started.elapsed() < LONG, "前の画面が切れない");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!deck.worktree.path().join("stuck").exists());
+    assert!(deck.list(By::Cookie).await.terminals[0].connected);
+}
+
 /// 決まりに合わない相手は切る。
 #[tokio::test]
 async fn a_socket_that_breaks_the_rules_is_cut() {
@@ -908,6 +946,26 @@ async fn a_socket_that_breaks_the_rules_is_cut() {
     let left = deck.list(By::Bearer).await.terminals;
     assert_eq!(left.len(), 1);
     assert!(!deck.worktree.path().join("early").exists());
+}
+
+/// シェルが読まない間に、空の文を送り続ける相手も切る（溜めるものが増え続けないように）。
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_messages_do_not_pile_up() {
+    let deck = deck().await;
+    let addr = deck.listen().await;
+    let id = deck.opened(By::Bearer).await.id;
+    let mut screen = Screen::fresh(addr, &id, By::Bearer).await;
+    screen
+        .type_in("stty raw -echo; echo ra''w; sleep 60\n")
+        .await;
+    screen.until("raw").await;
+    screen.type_in(&"z".repeat(TERMINAL_INPUT_MAX_BYTES)).await;
+    let empty = || Message::Binary(Vec::new().into());
+    // 切るまでに、打ち終わりと別れの文を待つ時間（あわせて3秒）がある。
+    let started = std::time::Instant::now();
+    while screen.socket.send(empty()).await.is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(10), "切られない");
+    }
 }
 
 /// 返事をしなくなった相手は、45秒で切れたことにする。

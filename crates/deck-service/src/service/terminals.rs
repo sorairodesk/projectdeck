@@ -127,6 +127,8 @@ pub(crate) struct Open {
     owner: Actor,
     terminal: Terminal,
     link: Mutex<Link>,
+    /// つないだ回数。最後につないだ画面の番号になる。[`Self::link`] を持ったまま変える。
+    turn: watch::Sender<u64>,
     /// 閉じるよう頼まれたわけと、頼んだもの。最初の1つだけ。
     asked: OnceLock<(CloseReason, Option<Caller>)>,
     /// つながっている画面への、もうすぐ閉じる知らせ（わけと残りの秒）。
@@ -139,8 +141,6 @@ pub(crate) struct Open {
 /// つながりの様子。
 struct Link {
     life: Lifecycle,
-    /// つないだ回数。
-    turn: u64,
     connected: bool,
     size: Size,
 }
@@ -157,13 +157,49 @@ impl Drop for Connection {
         {
             let mut link = lock(&self.open.link);
             // ほかの画面が取ったあとなら、つながったまま。
-            if link.turn == self.turn {
+            if self.is_current() {
                 link.connected = false;
                 link.life.disconnect(Instant::now());
             }
         }
         self.open
             .record(Some(self.caller.who()), Event::Disconnected);
+    }
+}
+
+impl Connection {
+    /// まだほかの画面に取られていない。
+    fn is_current(&self) -> bool {
+        *self.open.turn.borrow() == self.turn
+    }
+
+    /// ほかの画面に取られるまで待つ。
+    pub(crate) async fn taken(&self) {
+        let mut turn = self.open.turn.subscribe();
+        let _ = turn.wait_for(|turn| *turn != self.turn).await;
+    }
+
+    /// 打つ。シェルの側が読まなければ待つ。取られたあとは打てない。
+    pub(crate) async fn type_in(&self, typed: &[u8]) -> Result<(), Closed> {
+        if !self.is_current() || !self.open.keep_allowed() {
+            return Err(Closed);
+        }
+        lock(&self.open.link).life.typed(Instant::now());
+        tokio::select! {
+            biased;
+            () = self.taken() => Err(Closed),
+            written = self.open.terminal.write(typed) => written,
+        }
+    }
+
+    /// 窓の大きさを変える。取られたあとは変えられない。
+    pub(crate) fn resize(&self, cols: u16, rows: u16) {
+        let mut link = lock(&self.open.link);
+        if self.is_current() {
+            link.size = Size { cols, rows };
+            // もう閉じていれば、することはない。
+            let _ = self.open.terminal.resize(link.size);
+        }
     }
 }
 
@@ -199,10 +235,11 @@ impl Open {
             // 番号の順と、端末が見ている「今の画面」の順をそろえるため、同じ鍵の中でつなぐ。
             let mut link = lock(&self.link);
             let (replay, view) = self.terminal.attach(after, max);
-            link.turn += 1;
             link.connected = true;
             link.life.connect(Instant::now());
-            (replay, view, link.turn)
+            let turn = *self.turn.borrow() + 1;
+            self.turn.send_replace(turn);
+            (replay, view, turn)
         };
         self.record(Some(caller.who()), Event::Connected);
         let connection = Connection {
@@ -211,22 +248,6 @@ impl Open {
             caller,
         };
         (replay, view, connection)
-    }
-
-    /// 打つ。シェルの側が読まなければ待つ。
-    pub(crate) async fn type_in(&self, typed: &[u8]) -> Result<(), Closed> {
-        if !self.keep_allowed() {
-            return Err(Closed);
-        }
-        lock(&self.link).life.typed(Instant::now());
-        self.terminal.write(typed).await
-    }
-
-    pub(crate) fn resize(&self, cols: u16, rows: u16) {
-        let size = Size { cols, rows };
-        lock(&self.link).size = size;
-        // もう閉じていれば、することはない。
-        let _ = self.terminal.resize(size);
     }
 
     /// 全画面のプログラムに描き直させる。流し直しが途中から始まったときに使う。
@@ -446,7 +467,8 @@ impl Service {
         }
     }
 
-    /// スイッチを変える。使わせなくした端末は閉じ始めるので、呼ぶ側が [`Open::gone`] で待つ。
+    /// スイッチを変える。使わせなくした端末は閉じ始めるので、呼ぶ側が [`Open::gone`] で待つ。残せなかった
+    /// ときも、閉じるほうは行う。
     pub(crate) fn switch_terminals(
         &self,
         caller: &Caller,
@@ -459,15 +481,7 @@ impl Service {
             agents: to.agents,
         };
         let open = lock(&terminals.open);
-        settings::save(&terminals.rules.switch, to).map_err(|error| {
-            api_error(
-                ApiErrorKind::Internal,
-                format!("端末のスイッチを残せない: {error}"),
-            )
-        })?;
-        terminals
-            .rules
-            .record(Some(caller.who()), Place::default(), Event::Switched(to));
+        let saved = settings::save(&terminals.rules.switch, to);
         let closing: Vec<_> = open
             .iter()
             .filter(|open| !to.allows(open.owner))
@@ -476,6 +490,15 @@ impl Service {
         for open in &closing {
             open.close(CloseReason::SwitchedOff, Some(caller));
         }
+        saved.map_err(|error| {
+            api_error(
+                ApiErrorKind::Internal,
+                format!("端末のスイッチを残せない: {error}"),
+            )
+        })?;
+        terminals
+            .rules
+            .record(Some(caller.who()), Place::default(), Event::Switched(to));
         Ok(closing)
     }
 
@@ -543,7 +566,14 @@ impl Service {
             &host.0,
             caller.actor,
         )
-        .map_err(|full| Refused::new(full.into(), ApiErrorKind::Conflict, full.to_string()))?;
+        .map_err(|full| {
+            let message = match caller.actor {
+                Actor::Person => full.to_string(),
+                // どちらの上限かを言うと、見せていない人の端末の数が分かる。
+                Actor::Token => "この PC では、今はこれ以上端末を開けない".into(),
+            };
+            Refused::new(full.into(), ApiErrorKind::Conflict, message)
+        })?;
         let failed =
             |message: String| Refused::new(RefuseReason::Failed, ApiErrorKind::Internal, message);
         let id = new_id().map_err(|error| failed(format!("端末の ID を作れない: {error}")))?;
@@ -578,10 +608,10 @@ impl Service {
             terminal,
             link: Mutex::new(Link {
                 life: Lifecycle::new(Instant::now()),
-                turn: 0,
                 connected: false,
                 size,
             }),
+            turn: watch::Sender::new(0),
             asked: OnceLock::new(),
             notice: watch::Sender::new(None),
             gone: watch::Sender::new(false),
@@ -596,6 +626,9 @@ impl Service {
     }
 
     /// セッションから、開く場所と渡す環境を決める。変更（diff）を見られる worktree だけ。
+    ///
+    /// 終わった PR の worktree の片付けが、使っているかを確かめ終えてから外すまでの短い間に開くと、外されて
+    /// いく worktree で開くことがある（作業は失わない。シェルのいるフォルダがなくなるだけ）。
     fn terminal_place(&self, terminals: &Terminals, id: &SessionId) -> Result<Where, ApiError> {
         let (dir, _) = self.work_dir(id, "端末を開ける")?;
         let session = self.owned_session(id)?;

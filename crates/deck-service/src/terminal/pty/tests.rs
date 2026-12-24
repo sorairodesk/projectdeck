@@ -400,6 +400,19 @@ async fn a_job_that_writes_on_after_exit_does_not_flood_the_screen() {
     assert!(got <= MAX_LAG + 2 * (LAST_LAG + CHUNK as u64), "{got}");
 }
 
+/// シェルのあとに残った仕事が、間をあけずに少しずつ書き続けていても、すぐ片付く。
+#[tokio::test]
+async fn a_job_that_trickles_on_after_exit_does_not_hold_the_terminal() {
+    let shell = Shell::open();
+    shell.read_until("ready> ").await;
+    shell
+        .send("(while :; do printf x; sleep 0.005; done) & exit 4\n")
+        .await;
+    // 残った仕事は HUP で終わるので、KILL までは待たない。
+    let ended = tokio::time::timeout(GRACE, shell.terminal.ended()).await;
+    assert_eq!(ended.unwrap().code, Some(4));
+}
+
 /// 画面が受け取り自体を止めていて、溜める所が埋まっていても、終わりの行は残る。
 #[tokio::test]
 async fn the_last_line_stays_even_when_the_screen_takes_nothing() {
