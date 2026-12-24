@@ -140,9 +140,12 @@ impl Service {
             let rows = inner.store.queue_rows(target)?;
             (rows, inner.store.bot_messages_for(target)?)
         };
+        // 失敗が続いて止めている Track の作業には、bot の発言を解けるまで渡さない（#1052）。
+        let stopped = !bots.is_empty()
+            && matches!(target, QueueTarget::Session(id) if self.session_stopped(id));
         let mut allowed = Vec::new();
         for bot in &bots {
-            if self.bot.gate.allows(&self.bot_row_target(target, bot)?) {
+            if !stopped && self.bot.gate.allows(&self.bot_row_target(target, bot)?) {
                 allowed.push(bot.seq);
             }
         }

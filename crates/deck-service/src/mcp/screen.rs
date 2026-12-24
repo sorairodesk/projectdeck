@@ -116,8 +116,13 @@ fn tools() -> Value {
         {
             "name": "screen_photo",
             "annotations": scopes::hints(false, false),
-            "description": "今の画面の写真を撮って見せる。見た目を確かめるときに使う。",
-            "inputSchema": { "type": "object", "properties": {} },
+            "description": "今の画面の写真を撮って見せる。見た目を確かめるときに使う。keep を付けると、利用者が見る写真として Deck に残す（開いたあとに画面のファイルや組み立てが変わっていれば残さない）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "keep": { "type": "boolean", "description": "直し終えた画面を、利用者に見せるために残す。PC とスマホの幅で1枚ずつ" },
+                },
+            },
         },
         {
             "name": "screen_errors",
