@@ -689,6 +689,7 @@ pub fn harness_with_limits(
         store,
         Setup {
             dots_dir,
+            data_dir: None,
             work_folders,
             limits,
             devices,
@@ -709,6 +710,7 @@ pub fn harness_on_host(
         store,
         Setup {
             dots_dir: None,
+            data_dir: None,
             work_folders: false,
             limits: None,
             devices: Devices::none(),
@@ -720,8 +722,35 @@ pub fn harness_on_host(
     )
 }
 
+/// `data_dir` のデータベース・bot の記憶・知らせの記録で組み立てる（同じ場所で開き直すと、Deck の再起動になる）。
+pub fn harness_in_data_dir(data_dir: &std::path::Path) -> Harness {
+    let location = StoreLocation {
+        database: data_dir.join("deck.sqlite3"),
+        backup_dir: data_dir.join("backups"),
+    };
+    build(
+        SqliteStore::open(location).unwrap(),
+        Setup {
+            dots_dir: Some(data_dir.join("coordinators")),
+            data_dir: Some(data_dir.to_path_buf()),
+            work_folders: true,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels {
+                work_permission_mode: Some("bypassPermissions".into()),
+                ..DefaultModels::default()
+            },
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: None,
+        },
+    )
+}
+
 struct Setup {
     dots_dir: Option<PathBuf>,
+    /// `Some` なら、`<data_dir>` に置くファイル（知らせの記録など）を、一時のホームの代わりにここに置く。
+    data_dir: Option<PathBuf>,
     work_folders: bool,
     limits: Option<PoolLimits>,
     devices: Devices,
@@ -735,6 +764,7 @@ struct Setup {
 fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
     let Setup {
         dots_dir,
+        data_dir,
         work_folders,
         limits,
         devices,
@@ -749,6 +779,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
     // 会話の記録は、テストごとの空のホームから読む。
     let home = tempfile::tempdir().unwrap();
+    let data_dir = data_dir.unwrap_or_else(|| home.path().to_path_buf());
     let media = FakeMedia::default();
     let works = FakeWorkSource {
         projects: vec![project()],
@@ -818,7 +849,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
             issues: github.writer(),
             drafter: Arc::new(drafter.clone()),
             picker: Arc::new(picker.clone()),
-            reports_dir: home.path().join("reports"),
+            reports_dir: data_dir.join("reports"),
             reports_limit_bytes: 1 << 30,
             media_runner: Arc::new(media.clone()),
             icons: IconStore::new(home.path().join("icons")),
@@ -857,6 +888,7 @@ pub fn harness_on(process: Box<dyn AgentRuntime>) -> Harness {
         MemoryStore::default(),
         Setup {
             dots_dir: None,
+            data_dir: None,
             work_folders: false,
             limits: None,
             devices: Devices::none(),
