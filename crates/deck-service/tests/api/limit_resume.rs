@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 
 use crate::common::*;
 use crate::limit_move::{
-    FULL, HERE, Login, ask_start, badge, deck, fail, finished, in_state, limit, look, said, say_to,
-    sent_to, signal, started, starts, starts_on_send, stop_by_limit, told, track_id,
+    FULL, HERE, Login, ask_start, badge, deck, fail, finished, in_state, limit, look,
+    own_turn_hits_the_limit, said, say_to, sent_to, signal, started, starts, starts_on_send,
+    stop_by_limit, told, track_id,
 };
 
 /// 続きを頼む文だけにある言葉。
@@ -1136,6 +1137,33 @@ async fn work_on_another_issue_does_not_end_the_wait() {
         assert_eq!(asked(&h, &id), waits, "{case}");
         assert_eq!(starts(&h).len(), 2, "{case}");
     }
+}
+
+/// 枠の戻りを待つ会話を中断したら、残った裏のコマンドの知らせのターンが枠切れで終わっても、枠が戻ってから続けない
+/// （#1720）。利用者が続きを頼めば、そのあとの枠切れは今までどおり続ける。
+#[tokio::test]
+async fn an_interrupted_conversation_is_not_continued_after_its_own_turn() {
+    let (h, app) = alone().await;
+    let id = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &id, "t1");
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+    let path = format!("/v2/sessions/{id}/interrupt");
+    let _: SessionResponse = read(h.post(&path, &serde_json::json!({})).await).await;
+    own_turn_hits_the_limit(&h, &id);
+    assert!(states(&h).await.is_empty());
+    for _ in 0..3 {
+        h.advance(BACK);
+        look(&h);
+    }
+    assert_eq!(asked(&h, &id), 0);
+
+    say_to(&h, &id, "続けて", "m1").await;
+    h.emit(vec![
+        in_state(&id, SessionState::Working),
+        said(&id, 900, MessageRole::User, "続けて"),
+    ]);
+    stop_by_limit(&h, &id, "t2");
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
 }
 
 /// 続きがまた枠切れで止まっても、初めに止まったときから見る。間にこの段の PR が終わっていれば、もう続けない。

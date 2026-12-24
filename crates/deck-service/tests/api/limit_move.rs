@@ -972,6 +972,31 @@ async fn another_issue_that_waits_sends_the_stopped_work_back_to_the_reset() {
     }
 }
 
+/// CLI が裏の作業の知らせで自分で始めたターンが、枠切れで終わる。
+pub(crate) fn own_turn_hits_the_limit(h: &Harness, id: &SessionId) {
+    let hit = LimitSignal::Hit(limit(h, RateLimitKind::Session, 3_600));
+    signal(h, id, "own", hit);
+    h.runtime
+        .0
+        .lock()
+        .unwrap()
+        .fake
+        .pending_limits
+        .last_mut()
+        .unwrap()
+        .turn = None;
+    let DeckEvent::TurnFinished(mut turn) = finished(id, "own", true) else {
+        unreachable!()
+    };
+    turn.turn_id = None;
+    h.emit(vec![
+        in_state(id, SessionState::Working),
+        DeckEvent::TurnFinished(turn),
+        in_state(id, SessionState::Idle),
+    ]);
+    look(h);
+}
+
 /// 回すのを待つ会話を利用者が中断したら、次のアカウントでも、枠が戻っても続けない（#1720）。プロセスがもうない
 /// 会話でも、中断は成功として返る。
 #[tokio::test]
@@ -1005,6 +1030,9 @@ async fn an_interrupt_cancels_the_move() {
         assert!(!h.service.limit_moved(&first), "{case}");
         h.emit(vec![in_state(&first, SessionState::Idle)]);
         look(&h);
+        // 残った裏のコマンドが終わり、CLI が自分で始めたターンも、枠切れで終わる。
+        own_turn_hits_the_limit(&h, &first);
+        assert!(!h.service.limit_moved(&first), "{case}");
         for _ in 0..3 {
             h.advance(3_660);
             look(&h);

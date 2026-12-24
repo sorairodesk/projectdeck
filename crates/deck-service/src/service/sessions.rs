@@ -1067,6 +1067,11 @@ impl Service {
         if !self.drop_continuation(runtime.as_mut(), id) && !limited {
             interrupted.map_err(agent_error)?;
         }
+        if limited {
+            // 残った裏のコマンドの知らせで CLI が自分で始めたターンが、また枠切れで終わっても、だれかが進めるまで
+            // 続けない（#1720）。
+            self.decline_continuation(runtime.as_ref(), id, true);
+        }
         // 起こす順番を待っているあいだの中断は、ためた発言も取り消す（起動の発言と同じ扱い）。
         if state == SessionState::Queued {
             self.drop_queue(&deck_store::QueueTarget::Session(id.clone()))?;
