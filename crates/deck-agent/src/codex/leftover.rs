@@ -16,6 +16,8 @@ pub(super) struct Leftover {
     /// 動いている `commandExecution` の item の ID と、始めたターン。
     running: HashMap<String, Option<String>>,
     rpc: Rpc,
+    /// 今の `list` を出した時に知っていたコマンド。
+    known: HashSet<String>,
     /// `list` に、始まりを見ていない端末があった。
     unknown: bool,
 }
@@ -87,10 +89,18 @@ impl CodexSession {
         }
     }
 
-    /// 動いているターンがないときの、利用者の「止める」。
+    /// 利用者の「止める」。もう止めている途中のものも、利用者が頼んだことにする。動いているターンがなければ、残った
+    /// コマンドを止める。
     pub(super) fn stop_commands(&mut self, now: Timestamp, out: &mut SessionOutput) {
+        for stop in &mut self.stops {
+            // Deck の `clean` が失敗していたら、もう1回だけ出す。
+            stop.sent &= stop.user || stop.what != StopOf::Commands || self.left.rpc != Rpc::Failed;
+            stop.user = true;
+        }
         if self.stops.is_empty() && !self.closing && self.left_commands() > 0 {
             self.mark_stop(StopOf::Commands, true, out);
+        }
+        if self.cleaning() {
             self.clean_up(now, out);
             self.settle_state();
         }
@@ -101,7 +111,7 @@ impl CodexSession {
     }
 
     /// 残ったコマンドが終わっていれば印を消し、待っていた発言を始める。まだなら、`clean` を1回出す。応答を待つ間は
-    /// 終わりにしない（遅れて効いた `clean` が、次の発言のコマンドを止めないように）。
+    /// 終わりにしない（応答は受付だけのこともあるが、その後の要求は `clean` の後ろに並ぶ）。
     pub(super) fn clean_up(&mut self, now: Timestamp, out: &mut SessionOutput) {
         let commands = |stop: &Stop| stop.what == StopOf::Commands;
         let Some(at) = self.stops.iter().position(commands) else {
@@ -128,6 +138,7 @@ impl CodexSession {
     pub(super) fn recheck_commands(&mut self, serial: u64, out: &mut SessionOutput) {
         let sent = |stop: &Stop| stop.what == StopOf::Commands && stop.serial == serial;
         if !self.fatal && self.left.rpc == Rpc::Answered && self.stops.iter().any(sent) {
+            self.left.known = self.left.running.keys().cloned().collect();
             self.ask_terminals(Call::Terminals, "thread/backgroundTerminals/list", out);
         }
     }
@@ -166,9 +177,15 @@ impl CodexSession {
         let whole =
             result.is_some_and(|result| result.get("nextCursor").is_none_or(Value::is_null));
         if let Some(ids) = ids.filter(|_| whole) {
-            self.left.unknown = ids.iter().any(|id| !self.left.running.contains_key(*id));
+            let known = std::mem::take(&mut self.left.known);
             let mut running = std::mem::take(&mut self.left.running);
-            running.retain(|id, turn| ids.contains(id.as_str()) || !self.is_left(turn.as_deref()));
+            self.left.unknown = ids
+                .iter()
+                .any(|id| !known.contains(*id) && !running.contains_key(*id));
+            // `list` を出した後に始まったものは、載っていなくても分からない。
+            running.retain(|id, turn| {
+                ids.contains(id.as_str()) || !known.contains(id) || !self.is_left(turn.as_deref())
+            });
             self.left.running = running;
         }
         self.clean_up(now, out);
