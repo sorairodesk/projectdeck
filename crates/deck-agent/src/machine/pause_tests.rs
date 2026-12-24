@@ -1013,3 +1013,40 @@ fn closing_after_telling_now_leaves_one_note() {
     }
     assert!(said.len() <= 1, "{said:?}");
 }
+
+/// 本物の CLI は、受け取りのあとに、止めたターンの書きかけの返事を ID 付きで出す。そこで印を下ろさない。
+#[test]
+fn telling_now_in_the_middle_of_a_reply_still_cuts_that_turn() {
+    let mut machine = with_a_tool();
+    feed(&mut machine, tool_result("a"));
+    send_now(&mut machine, "t2");
+    feed(&mut machine, received("now"));
+    feed(&mut machine, says(Some("t1"), text()));
+    let out = feed(&mut machine, aborted_for("t1"));
+    assert_eq!(
+        finished(&out)[0].stop_reason.as_deref(),
+        Some(crate::OVERTAKEN)
+    );
+    let said = notes(&out);
+    assert!(
+        said.len() == 1 && said[0].contains("返事の途中"),
+        "{said:?}"
+    );
+}
+
+/// 前の発言が CLI の中で待っていて、中断がそちらに当たっても、失敗と数えない。
+#[test]
+fn telling_now_may_cut_a_message_that_waited_in_the_cli() {
+    let mut machine = with_a_tool();
+    send(&mut machine, "x");
+    send_now(&mut machine, "t2");
+    feed(&mut machine, result(&["t1"], 0.1));
+    feed(&mut machine, received("now"));
+    feed(&mut machine, says(Some("x"), text()));
+    let out = feed(&mut machine, aborted_for("x"));
+    assert!(!finished(&out)[0].is_error);
+    assert_eq!(
+        finished(&out)[0].stop_reason.as_deref(),
+        Some(crate::OVERTAKEN)
+    );
+}

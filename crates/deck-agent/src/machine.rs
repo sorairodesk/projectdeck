@@ -95,6 +95,8 @@ pub(crate) struct Machine {
     next_seq: u32,
     /// 中断を送って、結果を待っている。
     interrupting: Option<Interrupting>,
+    /// 最後に「今すぐ伝える」で割り込んで渡した発言。
+    overtaker: Option<TurnId>,
     /// 「今すぐ伝える」で中断を送った時に動いていた、裏のサブエージェント。
     overtaken_agents: Vec<BackgroundTask>,
     /// CLI が文脈をまとめている。
@@ -207,6 +209,7 @@ impl Machine {
             },
             next_seq: spec.first_seq,
             interrupting: None,
+            overtaker: None,
             overtaken_agents: Vec::new(),
             compacting: false,
             idle_seen: true,
@@ -423,6 +426,7 @@ impl Machine {
             let agents = self.background.iter().filter(|task| task.is_agent());
             self.overtaken_agents = agents.cloned().collect();
             self.send_interrupt(StoppedBy::Overtaken, request_id, now, &mut out);
+            self.overtaker = Some(turn.clone());
         }
         let (_, sent) = self.send(text, images, turn, now)?;
         out.events.extend(sent.events);
@@ -926,7 +930,14 @@ impl Machine {
     fn note_owner(&mut self, value: &Value) {
         if !pause::answered(value).is_empty() {
             self.echoes_ids = true;
-            pause::replied(&mut self.interrupting);
+            let ids = pause::answered(value);
+            if self
+                .overtaker
+                .as_ref()
+                .is_some_and(|turn| ids.contains(&turn.0.as_str()))
+            {
+                pause::replied(&mut self.interrupting);
+            }
             self.owner = Some(self.answered_turn(value).map_or(Owner::Cli, Owner::Deck));
         } else if self.owner.is_none() {
             self.owner = Some(match self.turns.front() {

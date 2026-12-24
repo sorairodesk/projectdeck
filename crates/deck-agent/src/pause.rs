@@ -218,7 +218,7 @@ pub(crate) fn received(slot: &mut Option<Interrupting>, value: &Value) {
     }
 }
 
-/// Deck の発言への返事が来た。「今すぐ伝える」の中断が、相手のターンの普通の終わりとすれ違い、受け取りも済んで
+/// 「今すぐ伝える」で渡した発言への返事が来た。その中断が、相手のターンの普通の終わりとすれ違い、受け取りも済んで
 /// いれば、何も止めずに使い終わっている。残すと、返事のターンの失敗を割り込みと取り違える。
 pub(crate) fn replied(slot: &mut Option<Interrupting>) {
     if slot
