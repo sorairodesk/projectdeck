@@ -170,7 +170,7 @@ impl Service {
                     Tracked::Held => {
                         memory.tried.remove(&(key, number, head));
                     }
-                    Tracked::NotSent(why) => {
+                    Tracked::NotSent(why) | Tracked::Unreached(why) => {
                         if why.contains("HTTP 403") || why.contains("HTTP 429") {
                             memory.limited.insert(key.clone(), now);
                         }

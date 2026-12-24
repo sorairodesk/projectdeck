@@ -150,14 +150,15 @@ impl Service {
     }
 
     /// [`CONFLICT_LABEL`] の付いた PR のうち、衝突が解けたものの自動マージを付け直し、ラベルを外す。
-    /// `unfinished` は、この回に引き戻しか入れ直しを終えられなかった PR。GitHub の失敗はログに出すだけにする。
+    /// `unfinished` は、この回に引き戻しか入れ直しを終えられなかった PR。まだ入れてはいけない PR
+    /// （[`super::withdraw::not_yet`]）は、衝突が解けても付け直さない。GitHub の失敗はログに出すだけにする。
     pub(super) fn restore_resolved(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &[QueuePr],
         unfinished: &[u32],
-    ) {
+    ) -> Result<(), StoreError> {
         let key = repo_name(config);
         let labelled: Vec<&QueuePr> = open
             .iter()
@@ -168,7 +169,7 @@ impl Service {
             Ok(going) => going,
             Err(error) => {
                 eprintln!("deck-service: 外部発行台帳を読めない: {}", error.message);
-                return;
+                return Ok(());
             }
         };
         {
@@ -195,7 +196,11 @@ impl Service {
                 self.bot_follow_up_done(&config.repo, number, FollowUp::LetGo);
             }
         }
+        if labelled.is_empty() {
+            return Ok(());
+        }
         let now = self.clock.now();
+        let state = lock(&self.inner).store.state()?;
         for pr in labelled {
             if pr.from_fork || pr.state != PrState::Open || declared_hold(pr).is_some() {
                 continue;
@@ -217,23 +222,26 @@ impl Service {
                     continue;
                 }
             }
-            if let Err(error) = self.restore_one(queue, config, pr, &id, now) {
+            let not_yet = super::withdraw::not_yet(&state, config, pr, open);
+            if let Err(error) = self.restore_one(queue, config, pr, &id, not_yet, now) {
                 eprintln!(
                     "deck-service: 衝突の解けた {}#{} の自動マージを戻せない: {error}",
                     key, pr.number
                 );
             }
         }
+        Ok(())
     }
 
     /// 1つの PR を [`Self::restore_resolved`] のとおりに進める。今の head が、この回に読んだ一覧の head と
-    /// 違えば、何もしない（次の回に、その head で決める）。
+    /// 違えば、何もしない（次の回に、その head で決める）。`not_yet` なら、まだ衝突しているかだけを見る。
     fn restore_one(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         pr: &QueuePr,
         id: &(String, u32),
+        not_yet: bool,
         now: Timestamp,
     ) -> Result<(), SourceError> {
         let branch = queue.github.branch(&config.repo, pr.number)?;
@@ -245,6 +253,15 @@ impl Service {
             .get(id)
             .filter(|(head, _)| head == &branch.head_sha)
             .map(|(_, retry)| *retry);
+        let conflicted = matches!(branch.state, BranchState::Conflicted | BranchState::Unknown);
+        if not_yet && !conflicted {
+            // もう衝突していないので、知らせる衝突から外す。また衝突したら、知らせ直す。
+            let again = (branch.head_sha, Retry::read(before, now));
+            let mut memory = lock(&queue.conflicts);
+            memory.checked.insert(id.clone(), again);
+            memory.found.remove(id);
+            return Ok(());
+        }
         match branch.state {
             BranchState::Conflicted | BranchState::Unknown if pr.auto_merge => {}
             // 外れていたか、衝突が解けて外す理由がなくなった。

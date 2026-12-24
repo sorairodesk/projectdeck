@@ -65,7 +65,7 @@ pub(super) fn queued() -> Harness {
     queued_with(false)
 }
 
-fn queued_with(drafts: bool) -> Harness {
+pub(super) fn queued_with(drafts: bool) -> Harness {
     let h = reviewing(drafts);
     h.open_pr(1);
     h.tick();
@@ -97,7 +97,7 @@ pub(super) fn has(h: &Harness, name: &str) -> bool {
 }
 
 /// PR 1 のラベル `name` だけを外す。
-fn unlabel(h: &Harness, name: &str) {
+pub(super) fn unlabel(h: &Harness, name: &str) {
     set_pr(h, 1, |pr| pr.labels.retain(|l| l != name));
 }
 
@@ -1188,7 +1188,9 @@ fn push_after_the_list(h: &Harness, sha: &str) {
     h.service
         .release_returned(queue, config, &mut open, &[])
         .unwrap();
-    h.service.restore_resolved(queue, config, &open, &[]);
+    h.service
+        .restore_resolved(queue, config, &open, &[])
+        .unwrap();
 }
 
 #[test]

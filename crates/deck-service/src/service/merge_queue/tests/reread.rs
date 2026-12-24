@@ -34,7 +34,7 @@ fn undeclared(drafts: bool) -> Harness {
 }
 
 /// [`undeclared`] の PR が、差し戻されたところ。
-fn declined_without_results(drafts: bool) -> Harness {
+pub(super) fn declined_without_results(drafts: bool) -> Harness {
     let h = undeclared(drafts);
     if drafts {
         set_pr(&h, 1, |pr| pr.state = PrState::Draft);
@@ -47,7 +47,7 @@ fn declined_without_results(drafts: bool) -> Harness {
 }
 
 /// PR 1 の Track に、作業セッションを1つつなぐ（もうあれば、状態だけ変える）。
-fn writer(h: &Harness, state: deck_api::SessionState) {
+pub(super) fn writer(h: &Harness, state: deck_api::SessionState) {
     let id = deck_api::SessionId("w".into());
     let session = deck_api::AgentSession {
         id: id.clone(),

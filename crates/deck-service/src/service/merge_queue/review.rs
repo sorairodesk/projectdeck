@@ -381,6 +381,19 @@ fn legacy_declined(entry: &MergeQueueEntry) -> bool {
             .is_some_and(|m| m.starts_with("bot がレビューで通さなかった"))
 }
 
+/// 利用者（か dot）が今の head で入れた PR が、キューから外れているか。外したのは利用者か、Draft に戻した
+/// 書き手か、Actions のキューなので、待つ理由がなくなっても Deck は入れ直さない。
+fn taken_off(state: &StoredState, config: &QueueRepo, pr: &QueuePr) -> Option<String> {
+    super::withdraw::last_entry(state, config, pr)
+        .filter(|e| e.head_sha == pr.head_sha && e.state != MergeQueueState::Waiting)
+        .filter(|e| super::withdraw::entered_by(state, e).is_none() && !legacy_declined(e))
+        .map(|_| {
+            "利用者が入れたあとにキューから外れたので、自動では入れ直さない。カードから入れ直すか、新しい\
+             変更を push すれば入れる"
+                .into()
+        })
+}
+
 /// 独立レビューをして判断を返す。差分が大きすぎて読めない PR は読ませずに通さない。決まった検査に
 /// 当たれば AI を呼ばずに差し戻し、変更が前に通した head（`passed`）と同じなら前の判断を引き継ぐ。
 fn run_review(
@@ -893,9 +906,17 @@ impl Service {
                 continue;
             }
             let reviews = self.review_records()?;
-            // 引き戻したあとに push があり、また前の head に戻った PR は、入れたことがあるとみなさない。
-            let came_back = reviews.iter().any(|r| {
-                r.pr == item && r.head_sha == pr.head_sha && super::withdraw::withdrawn(r)
+            // 引き戻したあとに push があり、また前の head に戻った PR は、入れたことがあるとみなさない。そのあと
+            // 利用者が入れて外していれば、入れ直さない。
+            let last_here = entries
+                .iter()
+                .filter(|e| e.pr == item && e.head_sha == pr.head_sha)
+                .max_by_key(|e| e.enqueued_at);
+            let came_back = last_here.is_some_and(|e| {
+                let mut entered = reviews.iter().rev();
+                entered
+                    .find(|r| r.entry.as_ref() == Some(&e.id))
+                    .is_some_and(super::withdraw::withdrawn)
             });
             let queued_before = !came_back
                 && entries
@@ -939,6 +960,10 @@ impl Service {
                         false => None,
                     };
                     if draft && !queue.draft_is_quiet(&config.repo, pr, now, writers_idle) {
+                        continue;
+                    }
+                    // 本文だけの直しは push がないので、上の待ちでは、書いている途中かが分からない。
+                    if reread && writers_idle == Some(false) {
                         continue;
                     }
                     let issues = self.pr_issues(config, pr)?;
@@ -1169,7 +1194,8 @@ impl Service {
             .collect();
         waiting.sort_by_key(|e| e.position);
         let waiting: Vec<GitHubItem> = waiting.iter().map(|e| e.pr.clone()).collect();
-        let reason = super::withdraw::returned_to_draft(&state, config, pr)
+        let reason = taken_off(&state, config, pr)
+            .or_else(|| super::withdraw::returned_to_draft(&state, config, pr))
             .or_else(|| super::rules::hold_reason(&state, &config.repo, pr, open, &waiting));
         if let Some(reason) = reason {
             // 理由が変わったときだけ記録を書く（決まりは毎回見直すので、同じ理由では書かない）。
