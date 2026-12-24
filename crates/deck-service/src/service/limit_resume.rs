@@ -86,6 +86,10 @@ struct Asked {
     /// 送り終えた。`false` のままサービスが落ちたら、届いたか分からない。
     #[serde(default)]
     sent: bool,
+    /// 頼む前の、会話の最後の発言の番号。これより後に返事があれば、続きは進んだ（この記録を知らない前の版に戻した
+    /// 間に進んだことも、これで分かる）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seq: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -422,6 +426,16 @@ impl Service {
 
     /// 会話の `seq` 番よりあとに、だれかが進めた発言があるか。
     pub(super) fn moved_on_after(&self, id: &SessionId, seq: u32) -> Result<bool, ApiError> {
+        self.said_after(id, seq, moves_on)
+    }
+
+    /// 会話の `seq` 番よりあとに、`wanted` の発言があるか。
+    fn said_after(
+        &self,
+        id: &SessionId,
+        seq: u32,
+        wanted: impl Fn(&ConversationMessage) -> bool,
+    ) -> Result<bool, ApiError> {
         let mut after = seq;
         loop {
             let query = MessagePageQuery {
@@ -431,7 +445,7 @@ impl Service {
                 detail: Detail::Summary,
             };
             let page = lock(&self.inner).store.messages(id, &query)?;
-            if page.messages.iter().any(moves_on) {
+            if page.messages.iter().any(&wanted) {
                 return Ok(true);
             }
             match page.messages.last() {
@@ -475,14 +489,16 @@ impl Service {
     }
 
     /// 続けないと決めた会話の記録を外す。更新のあとの続き（`update_pause.rs`）も頼まない（#1698）。あれば `true`。
+    /// `known` は、利用者が自分でやめたか、続けないことを bot に知らせるか。
     pub(super) fn give_up_limit_stop(
         &self,
         runtime: &dyn AgentRuntime,
         session: &SessionId,
+        known: bool,
     ) -> bool {
         let dropped = self.drop_limit_stop(session);
         if dropped {
-            self.decline_continuation(runtime, session);
+            self.decline_continuation(runtime, session, known);
         }
         dropped
     }
@@ -493,6 +509,20 @@ impl Service {
             || lock(&self.limit_resumes)
                 .get(session)
                 .is_some_and(|stop| stop.asked.is_none())
+    }
+
+    /// 枠が戻ったので続きを頼み、返事を待っている会話か。
+    pub(super) fn limit_asked(&self, session: &SessionId) -> bool {
+        let resumes = lock(&self.limit_resumes);
+        resumes
+            .get(session)
+            .is_some_and(|stop| stop.asked.is_some())
+    }
+
+    /// 自動では続けないと決めて、もう知らせた会話か。
+    pub(super) fn limit_left(&self, session: &SessionId) -> bool {
+        let resumes = lock(&self.limit_resumes);
+        resumes.get(session).is_some_and(|stop| stop.left.is_some())
     }
 
     /// 枠切れで止まり、枠が戻ったら同じ会話で続けるのを待っているか。bot には失敗と知らせない。
@@ -564,7 +594,8 @@ impl Service {
                     self.drop_limit_stop(id);
                 }
                 Ok(Verdict::Drop) => {
-                    self.give_up_limit_stop(runtime, id);
+                    // まだ知らせていなければ、bot は続くと聞いたままなので、更新で閉じたら知らせる。
+                    self.give_up_limit_stop(runtime, id, stop.left.is_some());
                 }
                 Ok(Verdict::Tell(left, why)) => {
                     self.tell_limit_left(runtime, &stop, why, Some(left));
@@ -595,6 +626,15 @@ impl Service {
     ) -> Result<Verdict, ApiError> {
         let id = &stop.session;
         let now = self.clock.now();
+        // 頼んだあとの返事が、前の実行（記録を知らない前の版も）のうちに残っていれば、もう進んでいる。
+        if stop.reopened
+            && let Some(seq) = stop.asked.as_ref().and_then(|asked| asked.seq)
+        {
+            let answer = |m: &ConversationMessage| m.role == MessageRole::Assistant && moves_on(m);
+            if self.said_after(id, seq, answer)? {
+                return Ok(Verdict::Drop);
+            }
+        }
         match &stop.asked {
             Some(asked) if !asked.sent => return Ok(Verdict::Abandon(WHY_UNKNOWN)),
             Some(_) if stop.reopened => {
@@ -871,9 +911,15 @@ impl Service {
     /// 頼むことを、送る前に残す。残せなければ `false`（送ると、再起動のあとに二重に送り得る）。
     fn mark_limit_asked(&self, id: &SessionId) -> bool {
         let at = self.clock.now();
+        // 読めなければ、番号なしで残す（返事で見分けられないだけ）。
+        let seq = self.last_seq(id).ok().map(|seq| seq.unwrap_or(0));
         let mut resumes = lock(&self.limit_resumes);
         let kept = resumes.change(id, |stop| {
-            stop.asked = Some(Asked { at, sent: false });
+            stop.asked = Some(Asked {
+                at,
+                sent: false,
+                seq,
+            });
             // 頼んだのは、今の実行。
             stop.reopened = false;
         });
@@ -904,7 +950,7 @@ impl Service {
             }
             None => {
                 lock(&self.limit_resumes).take(id);
-                self.decline_continuation(runtime, id);
+                self.decline_continuation(runtime, id, true);
             }
         }
         if stop.left.is_some() {
@@ -1007,7 +1053,7 @@ impl Service {
             let waiting = lock(&self.limit_resumes)
                 .get(&request.session)
                 .is_some_and(|stop| stop.asked.is_none());
-            if !waiting || !self.give_up_limit_stop(runtime.as_ref(), &request.session) {
+            if !waiting || !self.give_up_limit_stop(runtime.as_ref(), &request.session, true) {
                 return Err(not_found(
                     "枠が戻るのを待っている会話ではない（もう続いたか、だれかが進めた）",
                 ));
