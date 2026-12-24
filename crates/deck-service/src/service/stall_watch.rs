@@ -814,6 +814,13 @@ impl StallWatch {
         let mut waiting: HashSet<&TrackId> = HashSet::new();
         for (project, list) in inputs.todo {
             waiting.extend(list.iter().map(|t| &t.id));
+            let startable = (inputs.has_dot)(project) && (inputs.startable)(project);
+            // 待つ間に Todo の知らせが送り直されても質問を見落とさないよう、待つ企画でも先に見る。
+            let mut asking: HashSet<&TrackId> = HashSet::new();
+            if startable {
+                let asks = |t: &&Track| self.asks_before_start(t, state, now, inputs);
+                asking.extend(list.iter().copied().filter(asks).map(|t| &t.id));
+            }
             let limited = (inputs.limited)(project);
             if limited {
                 // 知らせ直しは届いていないかもしれないので、枠が戻ったら送り直して、そこから数える。
@@ -829,9 +836,8 @@ impl StallWatch {
                 );
                 continue;
             }
-            let startable = (inputs.has_dot)(project) && (inputs.startable)(project);
             for track in list {
-                if startable && self.asks_before_start(track, state, now, inputs) {
+                if asking.contains(&track.id) {
                     self.keep_reported(track, StallKind::Todo, todo_key(track), plan);
                     continue;
                 }
@@ -868,7 +874,9 @@ impl StallWatch {
     ) -> bool {
         let known = self.file.asked.get(&track.id).map(|a| &a.question);
         let still = |id: &&AttentionId| state.open_attention.iter().any(|a| &a.id == *id);
-        let noticed = inputs.noticed.get(&track.id);
+        // 知らせ直しを決めてから、送られるまでの間は、決めた時刻から見る。
+        let nudged = self.file.nudged.get(&track.id);
+        let noticed = inputs.noticed.get(&track.id).or(nudged);
         let question = known.filter(still).cloned().or_else(|| {
             dot_question_since(&track.project, *noticed?, state).map(|asked| asked.id.clone())
         });
@@ -1241,8 +1249,8 @@ impl StallWatch {
                 asking.insert(track.id.clone());
             }
             let limited = (inputs.limited)(&track.project);
-            if limited {
-                // 枠が戻ったら知らせ直して、そこから数える。
+            if limited && !dot_asks {
+                // 枠が戻ったら知らせ直して、そこから数える（利用者に聞いてあれば、その答えを待つ）。
                 told.remove(&track.id);
             }
             if limited || (inputs.busy)(&track.project) {
@@ -1812,9 +1820,8 @@ impl Service {
         // 状態より先に読む。あとで読むと、間に始まった作業が、待ちにもなく動いてもいないように見える。
         let queued = lock(&self.start_queue).tracks();
         let mut state = lock(&self.inner).store.state()?;
-        // 枠の戻りや更新の続きを待つ会話は、dot の動いている作業には数えない（Todo の知らせと同じ。#1705）。
-        let busy = self.busy_workers(&state);
         self.show_paused_as_moving(&mut state);
+        let busy = self.busy_workers(&state);
         let todo = self.waiting_todo(&state);
         let go_ahead = self.devices.go_ahead();
         let dots: HashSet<_> = lock(&self.dots).keys().cloned().collect();
@@ -4512,6 +4519,84 @@ mod tests {
             .insert(TrackId("todo".into()), at(5 * 3600 + 360));
         let plan = world.plan(&mut watch, &state, at(6 * 3600));
         assert_eq!(plan.stalls.len(), 3, "{plan:?}");
+    }
+
+    /// 取り残しについて dot が利用者に聞いている間に枠が切れても、戻ったあと、その答えを待つ（#1705）。
+    #[test]
+    fn a_limit_does_not_forget_what_the_dot_asked() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(30 * 60));
+        assert_eq!(plan.dot_notices.len(), 1);
+        state.open_attention = vec![attention("dot-ask:project-p:1", at(40 * 60))];
+        for (minutes, limited) in [(45, true), (300, true), (305, false), (400, false)] {
+            world.limited = limited;
+            let plan = world.plan(&mut watch, &state, at(minutes * 60));
+            assert!(plan.dot_notices.is_empty(), "{minutes}: {plan:?}");
+            assert!(plan.stalls.is_empty(), "{minutes}: {plan:?}");
+        }
+    }
+
+    /// dot の作業が多くて待つ間に Todo の知らせが送り直されても、知らせ直しが送られる前に聞かれても、質問を
+    /// 見落とさない（#1705）。
+    #[test]
+    fn a_question_asked_between_todo_notices_is_seen() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::Todo, 1)],
+            ..StoredState::default()
+        };
+        let todo = TrackId("a".into());
+        for busy in [true, false] {
+            let mut world = World::new();
+            let mut watch = StallWatch::default();
+            state.open_attention.clear();
+            world.noticed.insert(todo.clone(), at(0));
+            let ask = attention("dot-ask:project-p:1", at(32 * 60));
+            if busy {
+                world.busy = true;
+                state.open_attention = vec![ask];
+                world.plan(&mut watch, &state, at(35 * 60));
+            } else {
+                let plan = world.plan(&mut watch, &state, at(30 * 60));
+                assert_eq!(plan.renotice.len(), 1);
+                // 知らせ直すと決めると、送るまで知らせた時刻がない。
+                world.noticed.clear();
+                state.open_attention = vec![ask];
+                world.plan(&mut watch, &state, at(35 * 60));
+            }
+            world.busy = false;
+            world.noticed.insert(todo.clone(), at(361 * 60));
+            for minutes in [365, 400, 500] {
+                let plan = world.plan(&mut watch, &state, at(minutes * 60));
+                assert_eq!(plan, Plan::default(), "{busy} {minutes}");
+            }
+        }
+    }
+
+    /// 版の切り替えのあと、続きを待つ作業も、dot の動いている作業に数える（数えないと、切り替えのたびに、手いっぱいで
+    /// 待たせている Track を知らせ直す）。
+    #[test]
+    fn work_waiting_to_continue_after_an_update_counts_as_busy() {
+        use super::super::pause_record::{Paused, PausedKind};
+        let h = super::super::board_sync::tests::harness();
+        let dot = coordinator_id(&project());
+        let mut state = StoredState {
+            sessions: vec![session("s1", SessionState::Idle)],
+            ..StoredState::default()
+        };
+        {
+            let mut workers = lock(&h.service.dot_workers);
+            workers.assign(&SessionId("s1".into()), &dot);
+            let paused = Paused::new(SessionId("s1".into()), at(0), 0, PausedKind::Turn);
+            workers.add_paused(paused);
+        }
+        h.service.show_paused_as_moving(&mut state);
+        assert_eq!(h.service.busy_workers(&state).get(&dot), Some(&1));
     }
 
     /// CI の直しを止めた PR だけなら待つが、直しを止めていない、CI の落ちた PR がほかにあれば知らせる（#1704）。
