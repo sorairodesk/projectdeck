@@ -306,3 +306,119 @@ async fn the_first_readme_found_is_cut_and_every_repository_is_named() {
         ]
     );
 }
+
+/// 本物の deck-service を偽の `claude` で動かし、答えを待っている間に止める（#837）。打ち切らないと、答えの
+/// 時間の上限（90 秒）まで終わらない。
+#[cfg(unix)]
+#[test]
+fn a_running_suggestion_does_not_hold_up_the_stop() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// 試験が途中で落ちても、サービスを残さない。
+    struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+        let limit = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(found) = ready() {
+                return found;
+            }
+            assert!(Instant::now() < limit, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    for folder in ["bin", "data", "web", "worktrees", "home"] {
+        std::fs::create_dir(at(folder)).unwrap();
+    }
+    // 会話の形で起動されたら、印を残して答えないまま眠る。ほかの呼び方と `gh` には空の一覧を返す。
+    let started = at("started");
+    let script = |name: &str, text: String| {
+        let path = at("bin").join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script("gh", "#!/bin/sh\necho '[]'\n".into());
+    script(
+        "claude",
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n*stream-json*) : > '{}'; exec sleep 300 ;;\nesac\necho '[]'\n",
+            started.display()
+        ),
+    );
+    // 空いている番号を取って放す。
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+        .port();
+    let config = serde_json::json!({
+        "bind": [format!("127.0.0.1:{port}")],
+        "data_dir": at("data"),
+        "web_dir": at("web"),
+        "host_names": [],
+        "host_id": "test",
+        "worktree_root": at("worktrees"),
+        "repos": {},
+        "projects": [{ "id": "p", "name": "P", "column": "todo", "repos": [] }],
+    });
+    std::fs::write(at("config.json"), config.to_string()).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(at("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_deck-service"))
+        .arg(at("config.json"))
+        .env("HOME", at("home"))
+        .env("PATH", path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut service = Running(child);
+
+    // 企画を読み終えるまでは「見つからない」が返るので、`claude` が起動するまで頼み直す。
+    let body = serde_json::to_string(&request("p")).unwrap();
+    let ask = format!(
+        "POST {ICON_SUGGESTIONS_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    // 答えを待つ間、つないだままにする。
+    let mut waiting = Vec::new();
+    wait_for("claude が起動しない", || {
+        if !started.exists()
+            && let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port))
+        {
+            let _ = stream.write_all(ask.as_bytes());
+            waiting.push(stream);
+        }
+        started.exists().then_some(())
+    });
+
+    let asked = Instant::now();
+    let pid = service.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = wait_for("止まらない", || service.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        asked.elapsed()
+    );
+}

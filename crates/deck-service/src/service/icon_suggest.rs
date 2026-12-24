@@ -160,7 +160,7 @@ impl Service {
             .map_err(|_| "アイコンの提案はもう設定してある".to_string())
     }
 
-    /// 止まる途中と版の切り替えの途中は断る（始めると、終わるまでサービスが止まるのを待たせる）。
+    /// 止まる途中と版の切り替えの途中は断る（始めても、止めるときに打ち切ることになる）。
     fn refuse_icons_while_stopping(&self) -> Result<(), ApiError> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(draining_refusal());
