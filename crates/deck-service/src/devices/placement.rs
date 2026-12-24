@@ -5,9 +5,9 @@
 //!
 //! - 作業フォルダを置くディスクの空きが [`MIN_FREE_DISK_MIB`] を割るホストには置かない。
 //! - 枠を使っている作業用のセッションが、設定の `max_work_sessions` に届いたホストには置かない。書いて
-//!   いないホストは、件数では止めない。枠を使うのは動いているものだけ（`service/work_slots.rs`）。
+//!   いないホストは、メモリを読めるなら件数では止めない。枠を使うのは動いているものだけ（`service/work_slots.rs`）。
 //! - 機械が重いホストには、軽くなるまで置かない（[`Refusal::LowMemory`]・[`Refusal::Load`]・
-//!   [`Refusal::Starting`]）。測れたのにメモリだけ読めないホスト（macOS）は、件数の既定
+//!   [`Refusal::Starting`]）。測れたのにメモリだけ読めないホスト（SSH で測る macOS）は、件数の既定
 //!   （[`UNKNOWN_MEMORY_SESSIONS`]）で代わりに見る（[`Refusal::UnknownMemory`]）。GNU make の `-l` と同じく、止めるのは新しい開始だけで、枠を使っている
 //!   作業が1つもなければ、重さでは断らない（いつまでも始まらないのを避ける）。
 //! - SSH でつながらなかった端末には置かない。
@@ -62,7 +62,8 @@ pub struct Candidate<'a> {
     pub service: bool,
     /// 測った空き。まだなければ `None`。
     pub capacity: Option<&'a HostCapacity>,
-    /// 同時に動かす作業用のセッションの上限（設定の `max_work_sessions`）。`None` は件数では止めない。
+    /// 同時に動かす作業用のセッションの上限（設定の `max_work_sessions`）。`None` なら、メモリを読めないときだけ
+    /// [`UNKNOWN_MEMORY_SESSIONS`] で待たせる。
     pub limit: Option<u32>,
     /// すぐ使えるメモリ（MiB）。測れていなければ `None`。
     pub free_memory_mib: Option<u32>,
@@ -386,7 +387,7 @@ mod tests {
         assert_eq!(choose(&[unknown], &[]).unwrap().0, "new");
     }
 
-    /// メモリを読めないホスト（macOS）は、上限を書いていなければ4件まで。
+    /// メモリを読めないホスト（SSH で測る macOS）は、上限を書いていなければ4件まで。
     #[test]
     fn a_host_whose_memory_cannot_be_read_holds_new_work_by_count() {
         let mac = |sessions| HostCapacity {

@@ -199,7 +199,7 @@ pub struct DeviceConfig {
     /// `ssh` がある端末だけ。
     #[serde(default)]
     pub known_hosts: Option<PathBuf>,
-    /// この端末で同時に動かす作業用のセッションの上限。省くと件数では止めず（メモリを読めない macOS は4件まで）、
+    /// この端末で同時に動かす作業用のセッションの上限。省くと件数では止めず（メモリを読めなければ4件まで）、
     /// 空きメモリと load average で待たせる。1以上。`ssh` がある端末だけ。
     #[serde(default)]
     pub max_work_sessions: Option<u32>,
@@ -754,7 +754,7 @@ pub struct FileConfig {
     #[serde(default)]
     pub reports_limit_gib: Option<u32>,
     /// サービスの PC で同時に動かす作業用のセッションの上限。数えるのは枠を使っているもの（ターンの途中・
-    /// 権限の待ち・裏の作業）だけで、待機中は数えない。省くと件数では止めず、空きメモリと load average で
+    /// 権限の待ち・裏の作業）だけで、待機中は数えない。省くと件数では止めず（メモリを読めなければ4件まで）、空きメモリと load average で
     /// 待たせる（`devices/placement.rs`、#807）。1以上。端末の上限は devices の `max_work_sessions`。企画の作業の PC とデータの PC をどちらも決めていない作業は、
     /// 上限に届いたホストを避けて起こす。
     #[serde(default)]

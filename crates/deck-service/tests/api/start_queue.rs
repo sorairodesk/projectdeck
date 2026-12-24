@@ -161,6 +161,9 @@ async fn waiting_work_is_dropped_when_the_track_is_no_longer_wanted() {
     h.service.start_ready_tracks().unwrap();
     assert!(starts(&h, "#2 を実装する").is_empty());
     assert_eq!(badge(&h, 2).await, None, "待ちをやめている");
+    let lines = dropped_lines(&h).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].summary.contains("採用の列"), "{lines:?}");
 }
 
 /// 前の Track を待つ自動の開始は、混んでいても失敗にならず、空いたら始まる。
@@ -442,6 +445,7 @@ async fn waiting_work_moves_to_the_lane_wait_and_tells_the_dot() {
         text.is_some_and(|t| t.contains("区画の待ちに移りました") && t.contains("モデル"))
     });
     assert!(told);
+    assert!(dropped_lines(&h).await.is_empty(), "待ちは続いている");
 }
 
 /// 選んだ端末につながらない間も、待っている作業は消えず、つながったら始まる。
@@ -1782,4 +1786,28 @@ async fn a_wait_that_cannot_start_is_told_in_the_project_activity() {
     let lines = dropped_lines(&h).await;
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].summary.contains("端末に作業フォルダ"), "{lines:?}");
+}
+
+/// 待っている作業を dot が頼み直して、待っても解けないわけで断られたときも、待ちをやめたことを出す。
+/// 待っていなかった頼みの失敗では出さない。
+#[tokio::test]
+async fn a_wait_dropped_by_asking_again_is_told() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    put_state(&h, &first, SessionState::Idle);
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let again = async || {
+        let track = track_id(&h, 2).await;
+        let args = serde_json::json!({ "track": track, "prompt": "もう一度" });
+        tool(&app, "project-p", "start_track_session", args).await
+    };
+    let (failed, text) = again().await;
+    assert!(failed, "{text}");
+    assert!(badge(&h, 2).await.is_none());
+    assert_eq!(dropped_lines(&h).await.len(), 1);
+    let (failed, _) = again().await;
+    assert!(failed);
+    assert_eq!(dropped_lines(&h).await.len(), 1, "待っていなかった");
 }
