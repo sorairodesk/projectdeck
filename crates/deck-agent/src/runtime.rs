@@ -33,6 +33,8 @@ const POLL: Duration = Duration::from_millis(20);
 const DEFAULT_REAP_LIMIT: Duration = Duration::from_secs(5);
 /// 「回収待ち」の子を確かめ直す間隔。
 const RECHECK: Duration = Duration::from_secs(1);
+/// まとめて終わらせるときに、全部合わせて待つ上限。サービスは 60 秒で落とされるので、記録と後片付けの分を残す（#90）。
+const CLOSE_ALL_LIMIT: Duration = Duration::from_secs(20);
 /// 残った子孫に終了を送れないときに、空になるのを待つ長さ。
 const SETTLE_WAIT: Duration = Duration::from_secs(1);
 /// 子の起動と initialize 全体の期限（#90 設計 v2.9 §6.1）。
@@ -171,6 +173,7 @@ pub struct CliRuntime<L: CliLauncher = ProcessCliLauncher> {
     host: HostId,
     close_grace: Duration,
     reap_limit: Duration,
+    close_all_limit: Duration,
     sessions: HashMap<SessionId, Handle<L::Writer>>,
     /// 終わりを確かめるまで持ち続ける子（[`AgentRuntime::unreaped`]）。
     unreaped: HashMap<SessionId, Unreaped<L::Writer>>,
@@ -230,6 +233,7 @@ where
             host,
             close_grace: DEFAULT_CLOSE_GRACE,
             reap_limit: DEFAULT_REAP_LIMIT,
+            close_all_limit: CLOSE_ALL_LIMIT,
             sessions: HashMap::new(),
             unreaped: HashMap::new(),
             events,
@@ -322,6 +326,13 @@ where
         + 'static,
     ) -> Self {
         self.pre_recovery_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// まとめて終わらせるときの、全部の上限。試験専用。
+    #[doc(hidden)]
+    pub fn with_close_all_limit(mut self, limit: Duration) -> Self {
+        self.close_all_limit = limit;
         self
     }
 
@@ -445,8 +456,8 @@ where
         }
     }
 
-    /// 子に終わりを頼む。待たない。
-    fn begin_shutdown(&self, handle: &Handle<L::Writer>) {
+    /// 子に終わりを頼む。終わりは待たない。`wait` なら、中断の行を書き終えるのは待つ。
+    fn begin_shutdown(&self, handle: &Handle<L::Writer>, wait: bool) {
         let busy = {
             let mut machine = lock(&handle.machine);
             machine.set_closing();
@@ -459,9 +470,13 @@ where
                 let out = machine.interrupt_to_close(&id, now())?;
                 Ok(handle.sup.emit(out))
             });
-            if let Ok(replies) = replies {
-                // 書けなくても、このあと閉じるか止める。
-                let _ = write_lines(&handle.child, &handle.input, replies, WRITE_LIMIT);
+            // 書けなくても、このあと閉じるか止める。
+            match replies {
+                Ok(replies) if wait => {
+                    let _ = write_lines(&handle.child, &handle.input, replies, WRITE_LIMIT);
+                }
+                Ok(replies) => handle.input.write_last(replies),
+                Err(_) => {}
             }
         }
         // ここから先は、だれが直接の子を回収しても、その前に残りの子孫が止まる。
@@ -470,40 +485,55 @@ where
         handle.input.close();
     }
 
-    /// 終わりを `until` まで待ち、過ぎたら止めて回収する。確かめられなければ終わりの出来事を出さず、セッションを
-    /// 「回収待ち」として持ち続ける。
+    /// 頼んであるセッションの終わりを、順に見て回って待つ（消えない子の数だけ延びない）。猶予を過ぎたら、残り全部を止める。
+    /// 確かめられなければ終わりの出来事を出さず、「回収待ち」として持ち続ける。`end` を過ぎたら、それ以上は待たない。
     fn finish_close(
         &mut self,
-        session: &SessionId,
-        handle: Handle<L::Writer>,
-        until: Instant,
-    ) -> Result<(), AgentError> {
-        let start = Instant::now();
-        let grace = until.saturating_duration_since(start);
-        // まとめて閉じるときに、消えない子の数だけ延びないよう、諦める時刻も分け合う。
-        let limit = (until + self.reap_limit)
-            .saturating_duration_since(start + grace)
-            .max(self.reap_limit.min(SETTLE_WAIT));
-        let exit = match reap_within(&handle.sup, grace, limit) {
-            Ok(exit) => exit,
-            Err(error) => {
-                let child = Arc::clone(&handle.child);
-                let kept = Unreaped::new(child, handle.sup.descendants, handle.generation);
-                self.unreaped.insert(session.clone(), kept);
-                self.sessions.insert(session.clone(), handle);
-                return Err(error);
-            }
+        handles: Vec<(SessionId, Handle<L::Writer>)>,
+        end: Option<Instant>,
+    ) -> Vec<Result<(), AgentError>> {
+        let kill_at = Instant::now() + self.close_grace;
+        let waits = Waits {
+            grace: self.close_grace,
+            kill_at,
+            give_up: kill_at + self.reap_limit,
+            end,
         };
-        // 子が残した子孫も止めて、グループが空になるまで確かめる。
-        let proof = settle_group(&handle.child, self.close_grace);
-        // 残りの出力を読み終えるのを少し待つ。子プロセスの子が stdout を開いたままのことがあるので、
-        // 無期限には待たない。
-        let deadline = Instant::now() + self.close_grace;
-        while !handle.reader.is_finished() && Instant::now() < deadline {
+        let mut left = handles.len();
+        let mut closing: Vec<_> = handles
+            .into_iter()
+            .map(|(session, handle)| (session, handle, Closing::Exit, None))
+            .collect();
+        loop {
+            for (_, handle, step, ended) in &mut closing {
+                if ended.is_none() {
+                    *ended = step.poll(handle, &waits);
+                    left -= usize::from(ended.is_some());
+                }
+            }
+            if left == 0 {
+                break;
+            }
             thread::sleep(POLL);
         }
-        self.ended(session, &handle, exit, proof);
-        Ok(())
+        closing
+            .into_iter()
+            .map(
+                |(session, handle, _, ended)| match ended.expect("全部が済んだ") {
+                    Ok((exit, proof)) => {
+                        self.ended(&session, &handle, exit, proof);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let child = Arc::clone(&handle.child);
+                        let kept = Unreaped::new(child, handle.sup.descendants, handle.generation);
+                        self.unreaped.insert(session.clone(), kept);
+                        self.sessions.insert(session, handle);
+                        Err(error)
+                    }
+                },
+            )
+            .collect()
     }
 
     /// 回収を確かめたセッションの終わりを出す。`proof` は、プロセスグループの全員が消えたことまで確かめられたとき
@@ -1033,32 +1063,32 @@ where
             .sessions
             .remove(session)
             .ok_or_else(|| AgentError::NotOwned(session.clone()))?;
-        self.begin_shutdown(&handle);
-        let until = Instant::now() + self.close_grace;
-        self.finish_close(session, handle, until)
+        self.begin_shutdown(&handle, true);
+        let mut closed = self.finish_close(vec![(session.clone(), handle)], None);
+        closed.remove(0)
     }
 
     /// 全部に先に終わりを頼み、待つ時間を分け合う。
     fn close_all(&mut self, sessions: &[SessionId]) -> Vec<Result<(), AgentError>> {
-        let handles: Vec<_> = sessions
-            .iter()
-            .map(|session| {
-                let kept = self.unreaped.contains_key(session);
-                let handle = (!kept).then(|| self.sessions.remove(session)).flatten();
-                (session, handle)
-            })
-            .collect();
-        for (_, handle) in &handles {
-            if let Some(handle) = handle {
-                self.begin_shutdown(handle);
+        let end = Instant::now() + self.close_all_limit;
+        let mut handles = Vec::new();
+        for session in sessions {
+            if !self.unreaped.contains_key(session)
+                && let Some(handle) = self.sessions.remove(session)
+            {
+                self.begin_shutdown(&handle, false);
+                handles.push((session.clone(), handle));
             }
         }
-        let until = Instant::now() + self.close_grace;
-        handles
-            .into_iter()
-            .map(|(session, handle)| match handle {
-                Some(handle) => self.finish_close(session, handle, until),
-                None => self.close(session),
+        let asked: Vec<_> = handles.iter().map(|(session, _)| session.clone()).collect();
+        let closed = self.finish_close(handles, Some(end));
+        let mut closed: HashMap<_, _> = asked.into_iter().zip(closed).collect();
+        sessions
+            .iter()
+            .map(|session| {
+                closed
+                    .remove(session)
+                    .unwrap_or_else(|| self.close(session))
             })
             .collect()
     }
@@ -1490,29 +1520,105 @@ impl CliInput for NoInput {
 /// プロセスグループの全員（子孫を含む）を止め、空になるまで `grace` 待つ。空と確かめられたときだけ証明を返す
 /// （グループを持たない子や、確かめられない子は `None`）。直接の子の回収のあとに呼ぶ。待つ間はロックを持たない。
 fn settle_group<W: CliWriter>(child: &Mutex<W>, grace: Duration) -> Option<ExitProof> {
-    let process_group = lock(child).process_group()?;
-    let started = Instant::now();
-    let deadline = started + grace;
+    let since = Instant::now();
     loop {
-        match lock(child).group_empty() {
-            Some(true) => {
-                return Some(ExitProof {
-                    process_group,
-                    descendants_gone: true,
-                    never_launched: false,
-                });
-            }
-            None => return None,
-            Some(false) => {}
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        // 残りに送る手段がなければ、先に送った終了が効くのを少し待つだけにする。
-        if lock(child).kill_group().is_err() && started.elapsed() >= SETTLE_WAIT {
-            return None;
+        let over = since.elapsed() >= grace;
+        if let Some(settled) = poll_group(&mut *lock(child), since, over) {
+            return settled;
         }
         thread::sleep(POLL);
+    }
+}
+
+/// [`settle_group`] の1回分。まだ待つなら `None`。`over` なら、空でなければ諦める。
+fn poll_group<W: CliWriter>(
+    child: &mut W,
+    since: Instant,
+    over: bool,
+) -> Option<Option<ExitProof>> {
+    let Some(process_group) = child.process_group() else {
+        return Some(None);
+    };
+    match child.group_empty() {
+        Some(true) => {
+            return Some(Some(ExitProof {
+                process_group,
+                descendants_gone: true,
+                never_launched: false,
+            }));
+        }
+        None => return Some(None),
+        Some(false) => {}
+    }
+    // 残りに送る手段がなければ、先に送った終了が効くのを少し待つだけにする。諦めるときも、一度は送る。
+    let cannot = child.kill_group().is_err() && since.elapsed() >= SETTLE_WAIT;
+    (over || cannot).then_some(None)
+}
+
+/// 終わらせている途中の段。
+#[derive(Clone, Copy)]
+enum Closing {
+    /// 直接の子の終わりを待つ。
+    Exit,
+    /// 子孫の終わりを待つ（[`crate::Executor::supervise_descendants`]）。
+    Descendants(ProcessExit, Instant),
+    /// 子が残した子孫も止めて、グループが空になるのを待つ。
+    Group(ProcessExit, Instant),
+    /// 残りの出力を読み終えるのを待つ。子プロセスの子が stdout を開いたままのことがあるので、無期限には待たない。
+    Output(ProcessExit, Option<ExitProof>, Instant),
+}
+
+/// 終わらせるときに待つ時間。
+struct Waits {
+    /// 直接の子が終わったあとの、段ごとの上限。
+    grace: Duration,
+    kill_at: Instant,
+    give_up: Instant,
+    end: Option<Instant>,
+}
+
+impl Closing {
+    /// 待たずに、進めるだけ進める。まだ終わらなければ `None`。
+    fn poll<W: CliWriter>(
+        &mut self,
+        handle: &Handle<W>,
+        waits: &Waits,
+    ) -> Option<Result<(ProcessExit, Option<ExitProof>), AgentError>> {
+        loop {
+            let now = Instant::now();
+            let end = waits.end.is_some_and(|end| now >= end);
+            let over = |since: Instant| end || now >= since + waits.grace;
+            let mut child = lock(&handle.child);
+            *self = match *self {
+                Closing::Exit => match child.try_wait() {
+                    Ok(Some(exit)) if handle.sup.descendants => Closing::Descendants(exit, now),
+                    Ok(Some(exit)) => Closing::Group(exit, now),
+                    // 確かめるのに失敗したのは「まだ分からない」なので、期限まで見直す。
+                    Ok(None) | Err(_) => {
+                        if end || now >= waits.kill_at {
+                            let _ = child.kill_group();
+                        }
+                        let give_up = end || now >= waits.give_up;
+                        return give_up.then_some(Err(AgentError::NotReaped));
+                    }
+                },
+                Closing::Descendants(exit, since) => {
+                    if !child.descendants_gone() {
+                        // 直接の子を回収する前に、もう送ってある（`begin_stop`）。cgroup があれば、ここでも送れる。
+                        let _ = child.kill_group();
+                        return over(since).then_some(Err(AgentError::DescendantsRunning));
+                    }
+                    Closing::Group(exit, now)
+                }
+                Closing::Group(exit, since) => {
+                    Closing::Output(exit, poll_group(&mut *child, since, over(since))?, now)
+                }
+                Closing::Output(exit, proof, since) => {
+                    let read = handle.reader.is_finished() || over(since);
+                    return read.then_some(Ok((exit, proof)));
+                }
+            };
+        }
     }
 }
 
@@ -1601,15 +1707,7 @@ fn reap_whole<W: CliWriter>(
     sup: &Supervised<W>,
     grace: Duration,
 ) -> Result<ProcessExit, AgentError> {
-    reap_within(sup, grace, sup.reap_limit)
-}
-
-fn reap_within<W: CliWriter>(
-    sup: &Supervised<W>,
-    grace: Duration,
-    limit: Duration,
-) -> Result<ProcessExit, AgentError> {
-    let exit = reap(&sup.child, grace, limit)?;
+    let exit = reap(&sup.child, grace, sup.reap_limit)?;
     if sup.descendants {
         confirm_descendants_gone(&sup.child, sup.close_grace)?;
     }
