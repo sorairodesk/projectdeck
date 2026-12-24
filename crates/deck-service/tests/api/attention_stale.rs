@@ -448,3 +448,32 @@ async fn a_pr_of_a_project_removed_from_the_settings_is_not_a_stall() {
     assert!(state.projects.iter().any(|p| p.id.0 == "p"), "保存には残る");
     assert!(state.attention.is_empty(), "{:?}", state.attention);
 }
+
+/// 企画の ID を変えるか、リポジトリを新しい企画へ移しても、外れたことにしない（#894）。起動した直後は、取得が
+/// 終わるまで、保存に新しい企画がない。
+#[tokio::test]
+async fn a_repository_moved_to_a_new_project_keeps_the_stall() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    h.works.lock().unwrap().works[0].pr = Some(PrRef {
+        head_sha: Some("aaaaaaaaa".into()),
+        ci: Some(CiState::Passed),
+        ..pr(PrState::Open)
+    });
+    h.service.poll_works().unwrap();
+    h.service.watch_stalls().unwrap();
+    h.advance(60 * 60);
+    h.service.watch_stalls().unwrap();
+    let before = h.state().await.attention;
+    assert_eq!(before.len(), 1);
+    {
+        let mut works = h.works.lock().unwrap();
+        let repo = works.works[0].work.repo.clone();
+        works.projects[0].id = ProjectId("other".into());
+        works.projects[0].repos = vec![repo];
+    }
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    let state = h.state().await;
+    assert!(state.projects.iter().all(|p| p.id.0 == "p"), "取得の前");
+    assert_eq!(state.attention, before);
+}

@@ -90,8 +90,8 @@ use std::path::{Path, PathBuf};
 use deck_api::{
     AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
     AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, GitHubItem,
-    IssueNumber, Ownership, PrRef, PrState, ProjectId, SessionId, SessionRole, SessionState,
-    TimeoutDefault, Timestamp, Track, TrackId, TrackItem, WorkRef,
+    IssueNumber, Ownership, PrRef, PrState, ProjectId, ProjectSummary, SessionId, SessionRole,
+    SessionState, TimeoutDefault, Timestamp, Track, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 
@@ -134,6 +134,8 @@ pub(crate) const LEFT_STALL_SECS: i64 = 30 * 60;
 pub(crate) const LEFT_FORGET_SECS: i64 = 3 * 60 * 60;
 /// 1つの判断待ちに並べる止まりの数の上限。
 const MAX_LINES: usize = 10;
+/// 上限を超えて並べなかった止まりの行の頭（このあとに「N 件」が続く）。
+const MORE: &str = "ほか ";
 
 /// 止まりの見張りの判断待ちの ID の頭。
 pub(crate) const STALL_PREFIX: &str = "stall:";
@@ -218,8 +220,9 @@ pub(crate) struct Inputs<'a> {
     pub(crate) moved_at: &'a dyn Fn(&SessionId) -> Option<Timestamp>,
     /// クラウドで作業する印のある Track か（Deck のセッションでは動かない）。
     pub(crate) cloud: &'a dyn Fn(&TrackId) -> bool,
-    /// 今の設定にある企画。分からなければ `None`（保存の企画には、設定から外したものも残る）。
-    pub(crate) configured: Option<&'a HashSet<ProjectId>>,
+    /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
+    /// 設定を変えて起動した直後は、取得が終わるまで新しいものがない）。
+    pub(crate) configured: Option<&'a [ProjectSummary]>,
 }
 
 /// 1回の見張りで決めたこと。
@@ -383,7 +386,8 @@ impl StallWatch {
 
     /// 失った覚えを、開いている判断待ちに並べた行から戻す。並べた止まりは、開いたときにもう利用者に知らせる
     /// 長さだけ続いていたので、時計もそこから続ける。題などが変わっていて行と合わないものは戻さない（閉じて
-    /// 出し直す）。サブエージェントの分は、開いている間は閉じも増やしもしないので戻さない。
+    /// 出し直す）。サブエージェントの分は、開いている間は閉じも増やしもしないので戻さない。「ほか N 件」に入って
+    /// 行のないものも戻せない（利用者がその知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。
     fn recall(&mut self, state: &StoredState, inputs: &Inputs<'_>) {
         let before = |at: Timestamp, secs: i64| {
             Timestamp::from_unix_secs(at.unix_secs() - secs).unwrap_or(at)
@@ -404,9 +408,11 @@ impl StallWatch {
                             continue;
                         }
                         self.file.reported.insert(todo_key(track));
-                        if let Some(at) = inputs.noticed.get(&track.id) {
-                            self.file.nudged.insert(track.id.clone(), *at);
-                        }
+                        // Todo の知らせの時刻も一緒に失っていれば、送り直されてから数える。
+                        let opened = before(open.created_at, TODO_STALL_SECS);
+                        let told = inputs.noticed.get(&track.id).copied();
+                        let nudged = told.map_or(opened, |at| at.min(opened));
+                        self.file.nudged.insert(track.id.clone(), nudged);
                     }
                 }
                 StallKind::Session => {
@@ -477,31 +483,10 @@ impl StallWatch {
             }
             let startable = (inputs.has_dot)(project) && (inputs.startable)(project);
             for track in list {
-                let noticed = inputs.noticed.get(&track.id);
-                let reason = if startable {
-                    match self.file.nudged.get(&track.id) {
-                        // 知らせ直しが実際に送られて（知らせた時刻が進んで）から数える。
-                        Some(nudged) => match noticed {
-                            Some(at) if at >= nudged && at.secs_until(now) >= TODO_STALL_SECS => {
-                                "dot に知らせ直しても始まらない"
-                            }
-                            _ => continue,
-                        },
-                        None => {
-                            if noticed.is_some_and(|at| at.secs_until(now) >= TODO_NUDGE_SECS) {
-                                self.file.nudged.insert(track.id.clone(), now);
-                                plan.renotice.push(track.id.clone());
-                            }
-                            continue;
-                        }
-                    }
-                } else if track.updated_at.secs_until(now) >= UNSTARTABLE_SECS {
-                    if (inputs.has_dot)(project) {
-                        "作業の開始に承認が要り、「使っていいよ」も OFF なので、dot が始められない"
-                    } else {
-                        "企画に dot がいないので、始める人がいない"
-                    }
-                } else {
+                let Some(reason) = self.todo_reason(track, startable, now, inputs, plan) else {
+                    // 利用者に知らせた Track は、始まるまで解けたことにしない（Todo の知らせが6時間ごとに
+                    // 送り直されて時刻が進むたびに、閉じて鳴らし直さないため）。
+                    self.keep_reported(track, StallKind::Todo, todo_key(track), plan);
                     continue;
                 };
                 plan.stalls.push(Stall {
@@ -516,6 +501,39 @@ impl StallWatch {
         }
         // 始まったか Todo から出た Track は、また止まれば知らせ直す。
         self.file.nudged.retain(|id, _| waiting.contains(id));
+    }
+
+    /// 始まらない Todo の Track の、利用者に知らせる理由。まだ知らせる長さでなければ `None`（dot への知らせ
+    /// 直しは、ここで決める）。
+    fn todo_reason(
+        &mut self,
+        track: &Track,
+        startable: bool,
+        now: Timestamp,
+        inputs: &Inputs<'_>,
+        plan: &mut Plan,
+    ) -> Option<&'static str> {
+        if !startable {
+            return (track.updated_at.secs_until(now) >= UNSTARTABLE_SECS).then(|| {
+                if (inputs.has_dot)(&track.project) {
+                    "作業の開始に承認が要り、「使っていいよ」も OFF なので、dot が始められない"
+                } else {
+                    "企画に dot がいないので、始める人がいない"
+                }
+            });
+        }
+        let noticed = inputs.noticed.get(&track.id);
+        if let Some(nudged) = self.file.nudged.get(&track.id) {
+            // 知らせ直しが実際に送られて（知らせた時刻が進んで）から数える。
+            return noticed
+                .is_some_and(|at| at >= nudged && at.secs_until(now) >= TODO_STALL_SECS)
+                .then_some("dot に知らせ直しても始まらない");
+        }
+        if noticed.is_some_and(|at| at.secs_until(now) >= TODO_NUDGE_SECS) {
+            self.file.nudged.insert(track.id.clone(), now);
+            plan.renotice.push(track.id.clone());
+        }
+        None
     }
 
     /// 失敗で終わったセッションの止まり。見た Track（取り残しでは見ない）を返す。
@@ -810,11 +828,11 @@ impl StallWatch {
                         Some("dot に知らせても動かない")
                     }
                     Some(_) => {
-                        self.keep_reported(track, plan);
+                        self.keep_reported(track, StallKind::Left, left_key(track), plan);
                         None
                     }
                     None => {
-                        self.keep_reported(track, plan);
+                        self.keep_reported(track, StallKind::Left, left_key(track), plan);
                         self.file.left_told.insert(track.id.clone(), now);
                         plan.dot_notices.push((
                             track.project.clone(),
@@ -842,13 +860,11 @@ impl StallWatch {
 }
 
 impl StallWatch {
-    /// 利用者に知らせた取り残しを、起動のあとで bot に知らせ直して待つ間は、解けたことにしない
-    /// （再起動しただけで知らせを閉じて、また出すのを防ぐ）。
-    fn keep_reported(&self, track: &Track, plan: &mut Plan) {
-        let key = left_key(track);
+    /// 利用者に知らせた止まりを、dot に知らせ直して待つ間は、解けたことにしない（再起動や知らせ直しだけで
+    /// 知らせを閉じて、また出すのを防ぐ）。
+    fn keep_reported(&self, track: &Track, kind: StallKind, key: String, plan: &mut Plan) {
         if self.file.reported.contains(&key) {
-            plan.held
-                .push((track.project.clone(), StallKind::Left, key));
+            plan.held.push((track.project.clone(), kind, key));
         }
     }
 }
@@ -938,26 +954,25 @@ fn linked_works<'s>(track: &Track, state: &'s StoredState) -> Vec<&'s WorkSummar
 }
 
 /// リポジトリが企画から外れているか。外れたリポジトリの Issue と PR はもう取得しないので、保存に残る状態は
-/// 古いまま変わらない。別の企画へ移したリポジトリは、そちらの取得で新しくなるので外れたことにしない。企画か
-/// リポジトリの一覧が分からなければ `false`。企画ごと設定から外しても、保存の企画には古い一覧が残るので、
-/// `configured`（今の設定にある企画。分からなければ `None`）にない企画は、もう取得しないものとして見る。
+/// 古いまま変わらない。別の企画へ移したリポジトリは、そちらの取得で新しくなるので外れたことにしない。
+///
+/// `configured`（今の設定）が分かれば、それだけで決める。保存の企画には、企画ごと設定から外したものの古い
+/// 一覧が残り、設定を変えて起動した直後は、取得が終わるまで新しいものがないため。分からなければ保存の企画で
+/// 決め、企画かリポジトリの一覧がなければ `false`。
 fn repo_left(
     state: &StoredState,
-    configured: Option<&HashSet<ProjectId>>,
+    configured: Option<&[ProjectSummary]>,
     project: &ProjectId,
     repo: &deck_api::RepoRef,
 ) -> bool {
-    let in_settings = |id: &ProjectId| configured.is_none_or(|known| known.contains(id));
-    let known = state
-        .projects
+    let projects = configured.unwrap_or(&state.projects);
+    let known = projects
         .iter()
         .find(|p| &p.id == project)
-        .is_some_and(|p| !p.repos.is_empty());
-    (known || !in_settings(project))
-        && !state
-            .projects
+        .map_or(configured.is_some(), |p| !p.repos.is_empty());
+    known
+        && !projects
             .iter()
-            .filter(|p| in_settings(&p.id))
             .flat_map(|p| &p.repos)
             .any(|own| same_repo(own, repo))
 }
@@ -1216,7 +1231,14 @@ fn closed_reason(ask: &str, solved: &str, uncounted: &[&str]) -> String {
         }
     }
     let whys = whys.join("と");
-    let listed = ask.lines().filter(|line| line.starts_with("- ")).count();
+    let listed: usize = ask
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .map(|line| {
+            let more = line.strip_prefix(MORE).and_then(|l| l.strip_suffix(" 件"));
+            more.and_then(|n| n.parse().ok()).unwrap_or(1)
+        })
+        .sum();
     if uncounted.len() < listed {
         format!("{solved}か、{whys}なので止まりに数えなくなった")
     } else {
@@ -1231,7 +1253,7 @@ fn ask_text(kind: StallKind, stalls: &[&Stall]) -> String {
         lines.push(format!("- {}", stall.line));
     }
     if stalls.len() > MAX_LINES {
-        lines.push(format!("- ほか {} 件", stalls.len() - MAX_LINES));
+        lines.push(format!("- {MORE}{} 件", stalls.len() - MAX_LINES));
     }
     lines.join("\n")
 }
@@ -1309,7 +1331,7 @@ impl Service {
             held: &held,
             moved_at: &moved_at,
             cloud: &cloud,
-            configured: configured.as_ref(),
+            configured: configured.as_deref(),
         };
         let (mut plan, left) = {
             let mut watch = lock(&self.stall_watch);
@@ -1344,10 +1366,9 @@ impl Service {
     }
 
     /// 今の設定にある企画（取得元が設定から作る。GitHub は読まない）。読めないか空なら、分からないとする。
-    fn configured_projects(&self) -> Option<HashSet<ProjectId>> {
+    fn configured_projects(&self) -> Option<Vec<ProjectSummary>> {
         let fetched = self.work_source.fetch_projects().ok()?;
-        let known: HashSet<ProjectId> = fetched.items.into_iter().map(|p| p.id).collect();
-        (fetched.problem.is_none() && !known.is_empty()).then_some(known)
+        (fetched.problem.is_none() && !fetched.items.is_empty()).then_some(fetched.items)
     }
 
     /// サブエージェントの詰まり・無活動・使いすぎ（`subagent_watch.rs`）を、止まりに足す（#98）。
@@ -1522,11 +1543,24 @@ impl Service {
         }
         let held: HashSet<(&ProjectId, StallKind)> =
             plan.held.iter().map(|(p, kind, _)| (p, *kind)).collect();
+        let opened: HashSet<(StallKind, ProjectId)> = state
+            .open_attention
+            .iter()
+            .filter_map(|a| parse_id(&a.id))
+            .collect();
         let current: HashSet<&str> = plan
             .stalls
             .iter()
             .map(|s| s.key.as_str())
             .chain(plan.held.iter().map(|(_, _, key)| key.as_str()))
+            // 数えなくなっただけのものは、知らせが開いている間は残す（並べたほかの止まりがあとの回に解けて
+            // 閉じるとき、理由に書くため）。
+            .chain(
+                plan.uncounted
+                    .keys()
+                    .filter(|(project, kind, _)| opened.contains(&(*kind, project.clone())))
+                    .map(|(_, _, key)| key.as_str()),
+            )
             .collect();
         let mut watch = lock(&self.stall_watch);
         let before = watch.file.reported.len();
@@ -1967,6 +2001,122 @@ mod tests {
         assert!(open().is_empty());
     }
 
+    /// 利用者に知らせた Todo の Track は、始まるまで知らせを閉じない（#894）。Todo の知らせの時刻は、6時間
+    /// ごとの送り直しで進み、覚えのフォルダごと失えばなくなる。
+    #[test]
+    fn a_reported_todo_track_stays_open_until_it_starts() {
+        let id = || TrackId("a".into());
+        let todo = StoredState {
+            tracks: vec![track("a", Column::Todo, 1)],
+            ..StoredState::default()
+        };
+        for lost in [false, true] {
+            for noticed in [None, Some(125 * 60)] {
+                let h = super::super::board_sync::tests::harness();
+                let open = || lock(&h.service.inner).store.state().unwrap().open_attention;
+                let home = tempfile::tempdir().unwrap();
+                let mut world = World::new();
+                let round = |world: &World, state: &StoredState, minutes: i64| {
+                    let state = StoredState {
+                        open_attention: open(),
+                        ..state.clone()
+                    };
+                    let now = at(minutes * 60);
+                    let plan = world.plan(&mut lock(&h.service.stall_watch), &state, now);
+                    h.service.report_stalls(&state, &plan, now);
+                    plan
+                };
+                *lock(&h.service.stall_watch) = StallWatch::open(home.path());
+                world.noticed.insert(id(), at(0));
+                round(&world, &todo, 30);
+                world.noticed.insert(id(), at(35 * 60));
+                round(&world, &todo, 65);
+                let before = open();
+                assert_eq!(before.len(), 1);
+                if lost {
+                    fs::remove_file(home.path().join("stall_watch.json")).unwrap();
+                    *lock(&h.service.stall_watch) = StallWatch::open(home.path());
+                }
+                world.noticed.clear();
+                if let Some(secs) = noticed {
+                    world.noticed.insert(id(), at(secs));
+                }
+                for minutes in (125..=200).step_by(5) {
+                    if minutes == 135 {
+                        world.noticed.entry(id()).or_insert(at(135 * 60));
+                    }
+                    let plan = round(&world, &todo, minutes);
+                    assert!(plan.renotice.is_empty(), "{plan:?}");
+                    assert_eq!(open(), before, "{lost} {noticed:?} {minutes}分");
+                }
+                // 始まれば閉じる。
+                round(&world, &StoredState::default(), 205);
+                assert!(open().is_empty());
+            }
+        }
+    }
+
+    /// 並べた止まりが別々の回に数えられなくなっても、閉じる理由に書く（#894）。
+    #[test]
+    fn uncounted_stalls_are_remembered_until_the_notice_closes() {
+        let h = super::super::board_sync::tests::harness();
+        let state = || lock(&h.service.inner).store.state().unwrap();
+        let stall = |key: &str| Stall {
+            key: key.into(),
+            project: project(),
+            kind: StallKind::Session,
+            line: format!("{key}: x"),
+            work: None,
+            session: None,
+        };
+        let why = "失敗から3日たった作業セッション";
+        // 見張りと同じく、知らせた印の残るものだけを、数えなくなったものにする。
+        let round = |stalls: &[&str], uncounted: &[&str], secs: i64| {
+            let mut plan = Plan {
+                stalls: stalls.iter().map(|key| stall(key)).collect(),
+                ..Plan::default()
+            };
+            for key in uncounted {
+                let watch = lock(&h.service.stall_watch);
+                watch.uncount(
+                    &mut plan,
+                    &project(),
+                    StallKind::Session,
+                    (*key).into(),
+                    why,
+                );
+            }
+            h.service.report_stalls(&state(), &plan, at(secs));
+        };
+        let reason = |id: &AttentionId| {
+            let item = lock(&h.service.inner).store.attention(id).unwrap();
+            format!("{:?}", item.answer)
+        };
+        let id = |state: StoredState| state.open_attention[0].id.clone();
+        round(&["a", "b"], &[], 0);
+        let first = id(state());
+        round(&["b"], &["a"], 300);
+        assert_eq!(id(state()), first);
+        round(&[], &["a", "b"], 600);
+        assert!(state().open_attention.is_empty());
+        let text = reason(&first);
+        assert!(
+            text.contains(&format!("{why}なので、止まりに数えなくなった")),
+            "{text}"
+        );
+        assert!(!text.contains("解けた"), "{text}");
+        // 片方があとから解けたときは、どちらもあったと書く。
+        round(&["c", "d"], &[], 900);
+        let second = id(state());
+        round(&["d"], &["c"], 1200);
+        round(&[], &["c"], 1500);
+        let text = reason(&second);
+        assert!(text.contains(&format!("止まりが解けたか、{why}")), "{text}");
+        // 閉じたあとは残さない。
+        round(&[], &["c"], 1800);
+        assert!(lock(&h.service.stall_watch).file.reported.is_empty());
+    }
+
     /// 昔になった失敗は、解けたのではなく数えなくなっただけと分かるようにする（#894）。
     #[test]
     fn an_old_failure_is_uncounted_not_solved() {
@@ -1996,6 +2146,10 @@ mod tests {
             closed_reason(ask, "止まりが解けた", &[whys[0], whys[0]]),
             "失敗から3日たった作業セッションなので、止まりに数えなくなった"
         );
+        // 並べきれなかった分も数える。
+        let ask = "見出し\n- 一つ目: x\n- ほか 2 件";
+        assert!(closed_reason(ask, "止まりが解けた", &[whys[0], whys[0]]).contains("解けたか"));
+        assert!(!closed_reason(ask, "止まりが解けた", &[whys[0]; 3]).contains("解けたか"));
     }
 
     fn keys(plan: &Plan) -> Vec<&str> {
@@ -2042,15 +2196,18 @@ mod tests {
         // 企画かリポジトリの一覧が分からなければ決めない。
         assert!(!left(vec![summary("p", &[])]));
         assert!(!left(vec![]));
-        // 企画ごと設定から外すと、保存の企画には古い一覧が残る（#894）。別の企画が今持っていれば外れていない。
-        let known = |ids: &[&str]| ids.iter().map(|id| ProjectId((*id).into())).collect();
+        // 今の設定が分かれば、それで決める（#894）。保存の企画には、企画ごと設定から外したものの古い一覧が
+        // 残り、設定を変えて起動した直後は、新しい企画がまだない。
         let state = StoredState {
-            projects: vec![summary("p", &["old"]), summary("q", &["OLD"])],
+            projects: vec![summary("p", &["old"])],
             ..StoredState::default()
         };
-        let left = |known: HashSet<ProjectId>| repo_left(&state, Some(&known), &project(), &old);
-        assert!(!left(known(&["p"])) && !left(known(&["q"])));
-        assert!(left(known(&["other"])));
+        let left =
+            |known: &[deck_api::ProjectSummary]| repo_left(&state, Some(known), &project(), &old);
+        assert!(left(&[summary("other", &["new"])]));
+        assert!(left(&[summary("p", &["new"])]));
+        assert!(!left(&[summary("p", &["OLD"])]) && !left(&[summary("p", &[])]));
+        assert!(!left(&[summary("q", &["OLD"])]), "企画の ID を変えた");
     }
 
     #[test]
