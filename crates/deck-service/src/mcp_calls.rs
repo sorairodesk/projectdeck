@@ -425,9 +425,13 @@ mod tests {
             "ask_user",
             Some(&error),
         );
+        // 道具の名前は呼ぶ側が書いた文字（#920）。
+        let tool = format!("tool {secret}");
+        record(&calls, McpCallServer::CloudAgent, None, &tool, None);
         let text = std::fs::read_to_string(dir.path().join(MCP_CALLS_FILE)).unwrap();
         assert!(!text.contains("ghp_"), "{text}");
         assert!(text.contains("という選択肢はない"), "{text}");
+        assert!(text.contains("tool [伏字: GitHub のトークン]"), "{text}");
     }
 
     #[test]
