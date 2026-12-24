@@ -4,20 +4,18 @@
 //! 状態は全体の状態（`StateSnapshot`）にも出来事にも入らないので、間をおいてサービスへ聞く。画面が隠れて
 //! いる間は聞かない。
 
-use deck_api::{
-    BotConfirm, BotControlStatus, BotOperation, BotPhase, BotUnresolvedView, Timestamp,
-};
+use deck_api::{BotConfirm, BotOperation};
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
 
 use super::{BotControl, Part, pause_icon};
 use crate::base::Connection;
-use crate::bot_control::{Band, Control, Message, Step};
+use crate::bot_control::{self, Band, Control, Message, Row, Section, Step};
 use crate::browser;
 use crate::client;
 use crate::view::palette::focus_when_shown;
-use crate::view::small::{Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{Show, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 欄に続けて並べる項目の数。残りは畳む。
@@ -245,7 +243,7 @@ fn Panel(state: BotControl) -> impl IntoView {
     // 段が変わったときと、確かめの文が描き直されて焦点が消えたときに、焦点を見出しへ移す。
     effect(move |before: Option<u8>| {
         let now = stage.get();
-        asking.track();
+        follow(asking);
         let heading = heading.get();
         if before != Some(now) || (now == 1 && !has_focus()) {
             let title = "[data-ui=\"bot-control-confirm-title\"]";
@@ -260,11 +258,12 @@ fn Panel(state: BotControl) -> impl IntoView {
     let press = memo(move |_| control.with(|c| c.can_press()));
     let refused =
         memo(move |_| control.with(|c| c.status.as_ref().and_then(|s| s.read_only.clone())));
-    // 確かめの文を出している間は、文に集中できるように中身を畳む。
+    // 確かめの文を出している間は、文に集中できるように中身を畳む。中身が変わったときだけ描き直す（読み直すたびに、
+    // 開いた一覧と焦点が消えないように）。
     let details = memo(move |_| {
-        control.with(|c| match &c.step {
-            Step::Idle => c.status.clone().map(quiet),
-            _ => None,
+        control.with(|c| match (&c.step, &c.status) {
+            (Step::Idle, Some(status)) => bot_control::sections(status, local_time),
+            _ => Vec::new(),
         })
     });
     view! {
@@ -302,7 +301,9 @@ fn Panel(state: BotControl) -> impl IntoView {
             {move || asking.get().map(|(op, confirm)| view! {
                 <Confirm state=state op=op confirm=confirm />
             })}
-            {move || details.get().map(details_view)}
+            <div class="bot-control-details" data-ui="bot-control-details">
+                {move || details.get().into_iter().map(section_view).collect::<Vec<_>>()}
+            </div>
             <Show when=move || asking.with(Option::is_none)>
                 <div class="actions">
                     {move || press.get().map(|op| {
@@ -337,15 +338,6 @@ fn Panel(state: BotControl) -> impl IntoView {
             </Show>
         </section>
     }
-}
-
-/// 時刻と版だけが変わった読み直しで、中身を描き直さない（開いた一覧と焦点が消えないように）。
-fn quiet(mut status: BotControlStatus) -> BotControlStatus {
-    if let Some(still) = Timestamp::from_unix_secs(0) {
-        status.checked_at = still;
-    }
-    status.revision = 0;
-    status
 }
 
 /// 送る前の確かめの文。
@@ -413,107 +405,42 @@ fn Confirm(state: BotControl, op: BotOperation, confirm: BotConfirm) -> impl Int
     }
 }
 
-/// だれがいつ止めたか、妨げているもの、残っている保護、外した PR。
-fn details_view(status: BotControlStatus) -> impl IntoView {
-    let pausing = status.phase == BotPhase::Pausing;
-    let stopped = status.phase != BotPhase::Running;
-    let who = status.stopped_by().map(|who| match status.since {
-        Some(at) => format!("{} に、{who} から止めました。", local_time(at)),
-        None => format!("{who} から止めました。"),
-    });
-    let note = status.note.clone().filter(|_| stopped);
-    let blocking: Vec<_> = status.blocking().cloned().collect();
-    let remaining: Vec<_> = status.remaining().cloned().collect();
-    let checking = pausing && blocking.is_empty();
-    let handoffs = status.open_handoffs();
-    let handoffs = (stopped && !handoffs.is_empty()).then(|| {
-        let names: Vec<String> = handoffs.iter().map(|s| s.label()).collect();
-        format!(
-            "{} を外に引き渡しています。解放するまで再開できません（解放は API から）。",
-            names.join("、")
-        )
-    });
-    let mut texts = status.condition_texts();
-    texts.extend(handoffs);
-    texts.extend(status.unknown_boots_text());
-    if status.overlong {
-        texts.insert(0, "24時間を超えて止まっています。".into());
-    }
-    let prs = |title: &'static str, rows: Vec<(String, u32, String)>| {
-        (!rows.is_empty()).then(|| {
-            let rows = rows.into_iter().map(|(repo, pr, detail)| {
-                view! {
-                    <li>
-                        <a href=format!("https://github.com/{repo}/pull/{pr}") target="_blank" rel="noopener noreferrer">
-                            {format!("{repo}#{pr}")}
-                        </a>
-                        <span class="weak">{detail}</span>
-                    </li>
-                }
-            });
-            view! {
-                <h3 class="bot-control-part">{title}</h3>
-                <ul class="bot-control-items">{rows.collect_view()}</ul>
-            }
-        })
+/// 欄の中身の1まとまり。
+fn section_view(section: Section) -> AnyView {
+    let Section { title, rows } = section;
+    let Some(title) = title else {
+        let lines = rows.into_iter().map(|row| view! { <p>{row.text}</p> });
+        return lines.collect_view().into_any();
     };
-    let withdrawn = status.withdrawn.iter();
-    let withdrawn = withdrawn.map(|w| (w.repo.clone(), w.pr, w.detail.clone()));
-    let late = status.late_auto_merge.iter();
-    let late = late.map(|l| (l.repo.clone(), l.pr, l.detail.clone()));
+    let more = rows.len().saturating_sub(SHOWN_ITEMS);
+    let mut rows: Vec<AnyView> = rows.into_iter().map(row_view).collect();
+    let rest = rows.split_off(rows.len() - more);
     view! {
-        <div class="bot-control-details" data-ui="bot-control-details">
-            {who.map(|who| view! { <p class="weak">{who}</p> })}
-            {note.map(|note| view! { <p class="bot-control-memo">{format!("メモ：{note}")}</p> })}
-            {checking.then(|| view! { <p class="weak">"動いているものが残っていないか、確かめています…"</p> })}
-            {pausing.then(|| view! {
-                <p class="weak">"停止済みになるのを待ってから再開すると、新しい保護が残りません。"</p>
-            })}
-            {items_view("停止済みになるのを妨げているもの", blocking, false)}
-            {items_view("残っている保護", remaining, true)}
-            {prs("停止中に外した PR", withdrawn.collect())}
-            {prs("遅れて自動マージが入り得る PR", late.collect())}
-            {texts.into_iter().map(|text| view! { <p class="bot-control-text">{text}</p> }).collect_view()}
-        </div>
-    }
-}
-
-fn items_view(
-    title: &'static str,
-    items: Vec<BotUnresolvedView>,
-    with_remedy: bool,
-) -> Option<impl IntoView> {
-    if items.is_empty() {
-        return None;
-    }
-    let count = items.len();
-    let row = move |item: BotUnresolvedView| {
-        let name = format!("{}（{}）", item.title(), item.scope.label());
-        let remedy = item.remedy().filter(|_| with_remedy);
-        view! {
-            <li>
-                <span>{name}</span>
-                <span class="weak">{item.detail}</span>
-                {remedy.map(|text| view! { <span class="weak">{text}</span> })}
-            </li>
-        }
-    };
-    let mut items = items.into_iter();
-    let first = items.by_ref().take(SHOWN_ITEMS).map(row).collect_view();
-    let rest: Vec<_> = items.map(row).collect();
-    let rest = (!rest.is_empty()).then(|| {
-        view! {
+        <h3 class="bot-control-part">{title}</h3>
+        <ul class="bot-control-items">{rows}</ul>
+        {(more > 0).then(|| view! {
             <details>
-                <summary>{format!("残りの {} 件も見る", rest.len())}</summary>
+                <summary>{format!("残りの {more} 件も見る")}</summary>
                 <ul class="bot-control-items">{rest}</ul>
             </details>
+        })}
+    }
+    .into_any()
+}
+
+fn row_view(row: Row) -> AnyView {
+    let text = match row.href {
+        Some(href) => {
+            view! { <a href=href target="_blank" rel="noopener noreferrer">{row.text}</a> }
+                .into_any()
         }
-    });
-    Some(view! {
-        <h3 class="bot-control-part">{format!("{title}（{count} 件）")}</h3>
-        <ul class="bot-control-items">{first}</ul>
-        {rest}
-    })
+        None => view! { <span>{row.text}</span> }.into_any(),
+    };
+    let notes = row.notes.into_iter();
+    let notes: Vec<AnyView> = notes
+        .map(|note| view! { <span class="weak">{note}</span> }.into_any())
+        .collect();
+    view! { <li>{text}{notes}</li> }.into_any()
 }
 
 /// 帯の中身。

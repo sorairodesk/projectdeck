@@ -5,7 +5,7 @@
 
 use deck_api::{
     ApiErrorKind, BOT_PAUSE_FENCED, BotAfterConflict, BotControlCommand, BotControlStatus,
-    BotOperation, BotPhase, Timestamp,
+    BotOperation, BotPhase, BotUnresolvedView, Timestamp,
 };
 
 use crate::base::ClientError;
@@ -46,6 +46,21 @@ pub enum Band {
     Unconfirmed { at: Timestamp, then: String },
     /// 送った操作が届いたか分からない。
     Unsure(String),
+}
+
+/// 欄の中身の1まとまり。題がなければ、段落として並べる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub title: Option<String>,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Row {
+    pub text: String,
+    pub href: Option<String>,
+    /// 弱い字で下に添える文。
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -377,9 +392,89 @@ impl Control {
     }
 }
 
+/// 欄に出す中身：だれがいつ止めたか、妨げているもの、残っている保護、外した PR、注意。`time` は時刻の書き方。
+pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -> Vec<Section> {
+    let mut texts = Vec::new();
+    if status.phase != BotPhase::Running {
+        if let Some(who) = status.stopped_by() {
+            texts.push(match status.since {
+                Some(at) => format!("{} に、{who} から止めました。", time(at)),
+                None => format!("{who} から止めました。"),
+            });
+        }
+        texts.extend(status.note.as_ref().map(|note| format!("メモ：{note}")));
+        if status.overlong {
+            texts.push("24時間を超えて止まっています。".into());
+        }
+        let handoffs = status.open_handoffs();
+        if !handoffs.is_empty() {
+            let names: Vec<String> = handoffs.iter().map(|s| s.label()).collect();
+            texts.push(format!(
+                "{} を外に引き渡しています。解放するまで再開できません（解放は API から）。",
+                names.join("、")
+            ));
+        }
+    }
+    if status.phase == BotPhase::Pausing {
+        if status.blocking().next().is_none() {
+            texts.push("動いているものが残っていないか、確かめています…".into());
+        }
+        texts.push("停止済みになるのを待ってから再開すると、新しい保護が残りません。".into());
+    }
+    texts.extend(status.condition_texts());
+    texts.extend(status.unknown_boots_text());
+    let texts = texts.into_iter().map(|text| Row {
+        text,
+        ..Row::default()
+    });
+
+    let items = |items: &mut dyn Iterator<Item = &BotUnresolvedView>, with_remedy: bool| {
+        let rows = items.map(|item| Row {
+            text: format!("{}（{}）", item.title(), item.scope.label()),
+            href: None,
+            notes: std::iter::once(item.detail.clone())
+                .chain(item.remedy().filter(|_| with_remedy))
+                .collect(),
+        });
+        rows.collect::<Vec<_>>()
+    };
+    let pr = |repo: &str, pr: u32, detail: &str| Row {
+        text: format!("{repo}#{pr}"),
+        href: Some(format!("https://github.com/{repo}/pull/{pr}")),
+        notes: vec![detail.to_owned()],
+    };
+    let withdrawn = status.withdrawn.iter();
+    let late = status.late_auto_merge.iter();
+    let listed = [
+        (
+            "停止済みになるのを妨げているもの",
+            items(&mut status.blocking(), false),
+        ),
+        ("残っている保護", items(&mut status.remaining(), true)),
+        (
+            "停止中に外した PR",
+            withdrawn.map(|w| pr(&w.repo, w.pr, &w.detail)).collect(),
+        ),
+        (
+            "遅れて自動マージが入り得る PR",
+            late.map(|l| pr(&l.repo, l.pr, &l.detail)).collect(),
+        ),
+    ];
+    let listed = listed.map(|(title, rows)| Section {
+        title: Some(format!("{title}（{} 件）", rows.len())),
+        rows,
+    });
+    let head = Section {
+        title: None,
+        rows: texts.collect(),
+    };
+    let all = std::iter::once(head).chain(listed);
+    all.filter(|section| !section.rows.is_empty()).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use deck_api::{ApiError, BotExclusionView, BotScope, BotScopeKind, BotUnresolvedView};
+    use deck_api::{ApiError, BotExclusionView, BotScope, BotScopeKind, BotWithdrawnView};
 
     use super::*;
 
@@ -741,6 +836,66 @@ mod tests {
         assert_eq!(control.wait_ms(false, 1_000.0), 10_000);
         control.see(status(BotPhase::Paused, 7));
         assert_eq!(control.wait_ms(false, 200_000.0), 30_000);
+    }
+
+    #[test]
+    fn the_panel_lists_what_keeps_the_stop_open_and_what_was_taken_off() {
+        let time = |at: Timestamp| format!("T{}", at.unix_secs() - T0);
+        let titles = |status: &BotControlStatus| -> Vec<Option<String>> {
+            sections(status, time)
+                .into_iter()
+                .map(|s| s.title)
+                .collect()
+        };
+        assert_eq!(sections(&status(BotPhase::Running, 1), time), []);
+
+        let mut now = with_item(status(BotPhase::Pausing, 2));
+        now.note = Some("手で直す".into());
+        let shown = sections(&now, time);
+        let words: Vec<&str> = shown[0].rows.iter().map(|r| &*r.text).collect();
+        assert_eq!(
+            words[..2],
+            ["T0 に、画面 から止めました。", "メモ：手で直す"]
+        );
+        assert_eq!(
+            shown[1].title.as_deref(),
+            Some("停止済みになるのを妨げているもの（1 件）")
+        );
+        assert!(!words.iter().any(|w| w.contains("確かめています")));
+        now.unresolved.clear();
+        let shown = sections(&now, time);
+        assert!(
+            shown[0]
+                .rows
+                .iter()
+                .any(|r| r.text.contains("確かめています"))
+        );
+
+        let mut paused = status(BotPhase::Paused, 3);
+        paused.withdrawn = vec![BotWithdrawnView {
+            repo: "example/a".into(),
+            pr: 7,
+            detail: "キューのラベルを外した".into(),
+            at: at(1),
+        }];
+        assert_eq!(
+            titles(&paused),
+            [None, Some("停止中に外した PR（1 件）".into())]
+        );
+        let row = &sections(&paused, time)[1].rows[0];
+        assert_eq!(row.text, "example/a#7");
+        assert_eq!(
+            row.href.as_deref(),
+            Some("https://github.com/example/a/pull/7")
+        );
+
+        // 動いている間に残っている保護には、解き方を添える。
+        let mut held = with_item(status(BotPhase::Running, 4));
+        held.unresolved[0].code = "bot_pause_manual_hold_required".into();
+        held.unresolved[0].blocks_pause = None;
+        let shown = sections(&held, time);
+        assert_eq!(shown[0].title.as_deref(), Some("残っている保護（1 件）"));
+        assert!(shown[0].rows[0].notes[1].contains("release item-1"));
     }
 
     #[test]
