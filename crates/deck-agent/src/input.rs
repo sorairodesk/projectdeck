@@ -159,8 +159,29 @@ impl InputThread {
         if lines.is_empty() {
             return Ok(());
         }
+        self.submit(limit, self.writing(lines))?
+    }
+
+    /// 行を頼むだけで、書けたかは待たない。すぐ閉じるときに使う（閉じても、頼んだ分は書く）。前の書き込みが詰まって
+    /// いれば書かない。
+    pub(crate) fn post(&self, lines: Vec<String>) {
+        let jobs = self.jobs().clone();
+        let Some(jobs) = jobs.filter(|_| !lines.is_empty() && !self.unknown()) else {
+            return;
+        };
+        let write = self.writing(lines);
+        let _ = jobs.try_send(Job {
+            progress: Arc::new(AtomicU8::new(WAITING)),
+            run: Box::new(move |input| drop(write(input))),
+        });
+    }
+
+    fn writing(
+        &self,
+        lines: Vec<String>,
+    ) -> impl FnOnce(&mut dyn CliInput) -> Result<(), AgentError> + Send + 'static {
         let stuck = Arc::clone(&self.unknown);
-        self.submit(limit, move |input| {
+        move |input| {
             lines.iter().try_for_each(|line| {
                 // 前の行で時間切れになっていれば、遅れて空いても続きは書かない。
                 if stuck.load(Ordering::SeqCst) {
@@ -168,7 +189,7 @@ impl InputThread {
                 }
                 input.write_line(line)
             })
-        })?
+        }
     }
 
     /// `work` を書き込みのスレッドで行い、結果を受け取る。`work` の間に、ほかの書き込みは入らない。`limit` を
