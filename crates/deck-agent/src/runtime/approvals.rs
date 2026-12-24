@@ -438,6 +438,10 @@ fn start_recovery<W: CliWriter + 'static>(
         // 後始末が要るかと、中断を積むのを、同じロックの中で決める（間にターンが終わると、回収へ落ちる）。
         let needed = new_uuid().ok().and_then(|id| {
             sup.change(|machine| {
+                // もう止めている途中なら、二重には送らない。要求が取り下げられていても、終わりは待つ。
+                if sup.can_write() && machine.stopping(target) {
+                    return Ok((Some(true), SessionOutput::default()));
+                }
                 if sup.can_write() && machine.nothing_to_recover(request_id, target, stopping) {
                     return Ok((None, SessionOutput::default()));
                 }

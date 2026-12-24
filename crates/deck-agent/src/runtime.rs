@@ -1347,10 +1347,12 @@ impl<W: CliWriter + 'static> ChildSupervisor<W> {
             return Err(refused);
         }
         // 起動の途中と、回収を始めたあとは、届かせられない。
-        let sup = self.sup.get().filter(|sup| sup.can_write());
-        let sup = sup.ok_or(AgentError::InputStuck)?;
+        let sup = self.sup.get().ok_or(AgentError::InputStuck)?;
         let request_id = new_uuid()?;
         let mut machine = lock(&sup.machine);
+        if !sup.can_write() {
+            return Err(AgentError::InputStuck);
+        }
         let out = machine.interrupt(&request_id, now())?;
         sup.emit(out);
         Ok(())

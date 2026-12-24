@@ -467,6 +467,8 @@ struct Attempt {
     ended: Vec<(String, String)>,
     /// 応答より先に来た、`threadId` のない開始。どのターンかは、応答の ID で分かる。
     unnamed: Vec<String>,
+    /// 応答を待つ間に届いた、承認の要求のターン。
+    asked: Vec<String>,
 }
 
 impl Attempt {
@@ -974,6 +976,9 @@ impl CodexSession {
                         attempt
                             .ended
                             .push((completed.to_string(), status.to_string()));
+                        if attempt.over() {
+                            self.stops.retain(|stop| stop.what != StopOf::Attempt);
+                        }
                     }
                 }
                 // 今のターン以外（古い・別のターン）の完了では、今のターンの状態を動かさない。
@@ -1086,28 +1091,24 @@ impl CodexSession {
         now: Timestamp,
         out: &mut SessionOutput,
     ) {
-        if attempt
-            .started
-            .as_deref()
-            .is_some_and(|first| first != turn)
-        {
-            return self.reject(now, out);
-        }
+        let first = attempt.started.as_deref();
         if let Some((_, status)) = attempt.ended.iter().find(|(id, _)| id == turn) {
             // 応答より先に終わった。受け付けられたことだけが分かる。
             self.stops.retain(|stop| stop.what != StopOf::Attempt);
-            if attempt.started.is_none() && self.current_turn.is_none() {
+            if first.is_none() && self.current_turn.is_none() {
                 return self.end_turn(status, now, out);
             }
             // 終わりを見た時に、もう閉じている。待たせていた次の発言を始める。
             self.start_next_queued(out);
-        } else if self.completed_turns.iter().any(|done| done == turn)
+        } else if first.is_some_and(|first| first != turn)
+            || self.completed_turns.iter().any(|done| done == turn)
             || self.current_turn.as_ref().is_some_and(|now| now.0 != turn)
         {
             return self.reject(now, out);
         } else {
             self.begin_turn(turn);
-            self.turn_started |= attempt.unnamed.iter().any(|seen| seen == turn);
+            self.turn_started |=
+                first == Some(turn) || attempt.unnamed.iter().any(|seen| seen == turn);
             self.name_stop(turn);
             self.send_stops(out);
         }
@@ -1305,6 +1306,11 @@ impl CodexSession {
                 out.replies.push(rpc_error(&rpc, "conflicting request id"));
             }
             return;
+        }
+        if let Some(attempt) = &mut self.starting
+            && let Some(turn) = params.get("turnId").and_then(Value::as_str)
+        {
+            attempt.asked.push(turn.to_string());
         }
         let binding = PendingBinding {
             rpc_id: rpc,
@@ -1612,14 +1618,18 @@ impl CodexSession {
     }
 
     /// 対象が、応答を待っている `turn/start` のターンか。応答の前に届いた要求は、ターンの ID を知っているが、今の
-    /// ターンはまだ決まっていない。応答待ちは1つだけなので、終わっていないターンならこの発言のもの。
+    /// ターンはまだ決まっていない。前の発言のカードが残っていることもあるので、応答を待つ間に届いた要求のターンだけを、
+    /// この発言のものとみなす。
     fn is_starting(&self, target: &RecoveryTarget) -> bool {
-        let done = |turn: &ProviderTurnId| self.completed_turns.contains(&turn.0);
+        let (Some(start), Some(turn)) = (&self.starting, &target.turn_id) else {
+            return false;
+        };
         self.current_turn.is_none()
-            && self.starting.as_ref().is_some_and(|start| !start.over())
+            && !start.over()
+            && start.asked.contains(&turn.0)
+            && !self.completed_turns.contains(&turn.0)
             && target.generation == self.bindings.generation()
             && target.session_id == self.session.id
-            && !target.turn_id.as_ref().is_some_and(done)
     }
 
     fn target(&self, turn: Option<ProviderTurnId>) -> RecoveryTarget {

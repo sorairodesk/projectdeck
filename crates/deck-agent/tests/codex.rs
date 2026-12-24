@@ -886,19 +886,22 @@ fn unsupported_and_unknown_requests_get_no_card_no_accept_and_interrupt_the_turn
         world
             .push_json(json!({ "id": 100 + n, "method": method, "params": { "threadId": "th1" } }));
     }
-    world.read_all();
+    let errors = || {
+        let sent = world.sent();
+        let errors = sent.iter().filter(|f| f["error"]["code"] == -32601);
+        errors.count()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while errors() < 4 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // 止めるのは、4件に対して1回だけ。
-    world.settle("turn/interrupt");
     assert_eq!(world.count_method("turn/interrupt"), 1);
     h.drain();
     assert_eq!(h.cards().len(), 1, "未対応の要求はカードにしない");
     assert!(world.decisions().is_empty(), "許可を一件も返さない");
-    let errors = world
-        .sent()
-        .iter()
-        .filter(|f| f["error"]["code"] == -32601)
-        .count();
-    assert_eq!(errors, 4);
+    assert_eq!(errors(), 4);
 }
 
 #[test]

@@ -172,7 +172,11 @@ fn an_answer_the_peer_does_not_read_is_unknown() {
 /// 溜まりすぎたら、待たずに諦めて回収する。溜めた行は1行も書かない。
 #[test]
 fn too_many_waiting_lines_break_the_channel_at_once() {
-    let h = Harness::try_new(Opts::default()).unwrap();
+    let h = Harness::try_new(Opts {
+        interrupt_timeout: Duration::from_secs(30),
+        ..Opts::default()
+    })
+    .unwrap();
     let world = h.world();
     *world.unread.lock().unwrap() = Some("unsupported request");
     let ask = |n: usize| {
