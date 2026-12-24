@@ -78,6 +78,8 @@ for broken in link folder; do
     else
         mkdir "$DECK_HOME/work-autonomy.json"
     fi
+    # 版の設定にも、まだ手を付けていない。
+    sed -i 's/^{/{"host_id": "changed", /' "$DECK_HOME/config.json"
     : >"$FAKE/log"
     before="$(state)"
     run preflight new && fail "preflight が通った"

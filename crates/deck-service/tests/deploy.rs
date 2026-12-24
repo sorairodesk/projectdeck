@@ -114,6 +114,12 @@ fn deckctl_knows_every_file_beside_the_config() {
                 found.push(rest.split(')').next().unwrap().to_owned());
             }
         }
+        // 設定のファイルのフォルダを変数に取ると、上の式では拾えない。
+        let folder = code.matches("config_path.parent()").count();
+        let joined = code
+            .matches("config_path.parent().unwrap_or(Path::new(\"\")).join(")
+            .count();
+        assert_eq!(folder, joined, "設定の隣は、上のどちらかの式で作る");
     });
     let config = std::fs::read_to_string(root.join("src/config.rs")).unwrap();
     let list = config.split_once("CONFIG_SIDE_FILES: ").unwrap().1;
