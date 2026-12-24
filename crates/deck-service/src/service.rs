@@ -152,6 +152,7 @@ mod run_outcomes;
 mod said;
 mod schedules;
 mod screen;
+pub use screen::check_screen_settings;
 pub(crate) use screen::{SCREEN_MCP_PATH, ScreenReply};
 mod search_log;
 pub(crate) mod send_queue;
@@ -1798,6 +1799,8 @@ impl Service {
         // メモリにためた dot への知らせを、保護中のリポジトリの分も含めて残す（#773）。次の版が、1通にまとめて
         // 渡す。
         self.keep_dot_results();
+        // ブラウザは dev server を開いているので、先に止める。
+        self.stop_screens();
         self.stop_previews();
         self.stop_terminals();
     }

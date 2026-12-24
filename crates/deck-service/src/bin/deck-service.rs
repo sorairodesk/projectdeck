@@ -190,6 +190,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("deck-service: {line}");
         }
     }
+    // bot が作っているアプリの画面を開く道具（data_dir の screen.json、#1225）。起動するときに読めなければ、
+    // 使わずに続ける（下の `enable_screen`）。
+    if check {
+        deck_service::check_screen_settings(&config.service().data_dir)?;
+    }
     // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
     let findings = examine_config(&config, Path::new(path));
     if check {
@@ -624,6 +629,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // 作業場所で開くターミナル（#170）。使うかは画面のスイッチで決め、既定は切れている。
     if !standby {
         service.enable_terminals(&settings.data_dir, config.exclusions(Path::new(&home)))?;
+        match service.enable_screen(&settings.data_dir, &mcp_base) {
+            Ok(true) => eprintln!("deck-service: 作業のセッションに、画面を開く道具を渡す"),
+            Ok(false) => {}
+            Err(error) => eprintln!("deck-service: {error}（画面を開く道具は渡さない）"),
+        }
     }
     let mut background = Vec::new();
     if !standby {
@@ -770,6 +780,7 @@ fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
                 service.cost_watch_tick();
                 service.perf_watch_tick();
                 service.gh_gate_tick();
+                service.sweep_screens();
             })
             .await
             {

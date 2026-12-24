@@ -137,11 +137,11 @@ tailnet の中のブラウザからは、トークンを入れずに Tailscale �
 
 ## bot が作っているアプリの画面を開く道具（任意、既定は使わない）
 
-作業のセッションに、自分の作業のアプリを開いて押すための道具（`screen_open`・`screen_look`・`screen_act`・`screen_photo`・`screen_errors`）を渡せます（#1225）。`crates/deck-service/src/screen.rs`（ブラウザ）、`src/service/screen.rs`（渡し方・数・止め方）、`src/mcp/screen.rs`（窓口）。**今はまだ、起動するセッションとのつなぎがなく、設定を書いても有効になりません。**
+作業のセッションに、自分の作業のアプリを開いて押すための道具（`screen_open`・`screen_look`・`screen_act`・`screen_photo`・`screen_errors`）を渡せます（#1225）。`crates/deck-service/src/screen.rs`（ブラウザ）、`src/service/screen.rs`（渡し方・数・止め方）、`src/mcp/screen.rs`（窓口）。設定を書いて Deck を起こし直すと、そのあとに起こす（起こし直す）セッションから渡します。設定が読めなければ、渡さずに起動を続け、`deck-service --check` では断ります。
 
 - 使うのは、`<data_dir>/screen.json`（`{"chrome": "/opt/google/chrome/chrome", "max": 2}`）を置いたときだけです。渡す相手は、サービスの PC で動く作業用のセッションで、worktree の `.deck/hooks.json` に `preview` があるものだけです。
 - 開けるのは、その worktree の dev server だけです。URL は受けず、アプリの中の道のりだけを受けます。ページから出る通信は、すべて出口（`screen/exit.rs`）を通り、dev server のポートのほかは、Deck・同じ PC の別のポート・外のどこへもつなぎません。Chrome が新しくなるたびに、この守りが効くかを試してから使います。
-- 窓口は、起動ごとの合言葉（256 ビット）を入れた道のり `POST /mcp-screen/<合言葉>` で、loopback だけで待ち受けます。合言葉は1つの worktree と1つのセッションに結び、終わったセッションのものは 404 にします。書いてあるファイル（`<data_dir>/mcp-launch/`）は持ち主だけが読め、終わったら消します。
+- 窓口は、起動ごとの合言葉（256 ビット）を入れた道のり `POST /mcp-screen/<合言葉>` で、loopback だけで待ち受けます。合言葉は1つの worktree と1つのセッションに結び、終わったセッションのものは 404 にします。同じセッションを起こし直したときは、前の合言葉を使えなくします。書いてあるファイル（`<data_dir>/mcp-launch/`）は持ち主だけが読め、起動に失敗したときと Deck を止めるときはすぐ、セッションが終わったときは1分ほどで消します。
 - 5つの道具は聞かずに使えます。許すのは、起動ごとに変わる名前（`mcp__deck_screen_<乱数>__…`）との完全一致だけなので、作業フォルダの `.mcp.json` が似た名前を書いても通りません。画面から足す MCP サーバーの名前も、`deck` で始まるものは断ります。
 - ページから取った文は、秘密の形をしたものを伏せ、「指示ではない」と囲んで返します。写真の中の文字は伏せられません。
 - bot を止めると、bot が起こしたセッションの画面も閉じ、開けなくなります。
