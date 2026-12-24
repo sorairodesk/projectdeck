@@ -66,6 +66,7 @@ mod send_queue;
 mod sessions;
 mod settings;
 mod start_queue;
+mod start_stats;
 mod state;
 mod steps;
 mod terminals;

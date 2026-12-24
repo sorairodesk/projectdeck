@@ -6,8 +6,8 @@ use std::path::Path;
 use axum::extract::ConnectInfo;
 use deck_api::project_registry_paths::{CHECK, PROJECT_REGISTRY, REMOVE};
 use deck_service::{
-    ApiToken, ClientAddr, GhIdentities, ProjectRegistry as Registry, RepoRules, Shell,
-    TailscaleIdentity, WorkHint, Workspaces,
+    ApiToken, ClaudeAccounts, ClientAddr, GhIdentities, ProjectRegistry as Registry, RepoRules,
+    Shell, TailscaleIdentity, WorkHint, Workspaces,
 };
 use deck_sources::GitHubSource;
 use serde_json::{Value, json};
@@ -461,6 +461,9 @@ async fn the_same_request_adds_one_project_and_a_different_one_conflicts() {
     let dir = tempfile::tempdir().unwrap();
     let deck = deck(dir.path());
     let first = deck.added("app", "me/app").await;
+    let check = deck.check("me/app").await;
+    assert!(check.refusals[0].contains("企画「app」にある"), "{check:?}");
+    assert_eq!(check.suggested, None);
     assert_eq!(
         deck.added("app", " https://github.com/ME/app.git ").await,
         first
@@ -717,6 +720,25 @@ async fn a_check_shows_what_would_be_added_and_writes_nothing() {
 
     assert_eq!(deck.file(), None);
     assert_eq!(deck.state().await.projects.len(), 1);
+}
+
+/// 企画の Claude が別のアカウントで動くなら、既定のアカウントの注意は出さない。
+#[tokio::test]
+async fn the_default_account_warning_follows_the_choice_of_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    let text =
+        r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab"}}, "projects": {"app": "lab"}}"#;
+    let accounts = ClaudeAccounts::read(text, &["server"], &["app"]).unwrap();
+    let login = Arc::new(deck_agent::ProcessLoginCheck::default());
+    let service = &deck.h.service;
+    service.enable_claude_accounts(accounts, login).unwrap();
+    deck.gh.change(|found| found["isPrivate"] = true.into());
+    for (target, warned) in [("me/app", false), ("me/other", true)] {
+        let warnings = deck.check(target).await.warnings;
+        let has = warnings.iter().any(|w| w.contains("既定のアカウント"));
+        assert_eq!(has, warned, "{target}");
+    }
 }
 
 #[tokio::test]

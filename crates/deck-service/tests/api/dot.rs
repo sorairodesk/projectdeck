@@ -5381,6 +5381,81 @@ async fn a_merge_after_a_close_told_in_a_round_cut_short_is_told_once() {
     assert_eq!(told, (1, 1, 1), "{:?}", h.runtime.calls());
 }
 
+/// 開き直した Deck の時計（いつも初めの時刻）でも経った長さが同じになるよう、記録の時刻を戻して、`now` の Deck として
+/// 開き直す。GitHub の作業は `works` のまま。
+fn reopened(dir: &std::path::Path, now: i64, works: [WorkSummary; 2]) -> Harness {
+    let file = dir.join("pr-notices.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let age = now - saved["saved_at"].as_i64().unwrap();
+    let probe = tempfile::tempdir().unwrap();
+    let start = harness_in_data_dir(probe.path()).clock.now().unix_secs();
+    saved["saved_at"] = (start - age).into();
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let h = harness_in_data_dir(dir);
+    h.clock.0.store(now, Ordering::SeqCst);
+    for (n, work) in works.into_iter().enumerate() {
+        h.works.lock().unwrap().works[n] = work;
+    }
+    h.service.poll_works().unwrap();
+    h
+}
+
+/// #1703：bot を1時間より長く止めている間に、merge があり、版を2回切り替えても、再開すると merge が1回届く。止める
+/// 前に知らせた CI の失敗は、もう届かない。
+#[tokio::test]
+async fn a_merge_while_paused_for_hours_is_told_once_after_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_in_data_dir(dir.path());
+    let app = set_up_dot(&h, "").await;
+    let mut sessions = Vec::new();
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        let started = written(&app, "start_track_session", start).await;
+        let id = SessionId(started["session"].as_str().unwrap().into());
+        h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+        sessions.push(id);
+    }
+    notice_round(&h);
+    // #2 の作業は終わっているので、CI の失敗は dot に届く（作業セッションへの知らせは、再送の鍵でも防げる）。
+    h.owned_state(&sessions[1], SessionState::Done, SessionRole::Work);
+    let failing = || issue_with_pr(2, PrState::Open, true);
+    h.works.lock().unwrap().works[1] = failing();
+    refetched(&h, issue_with_pr(1, PrState::Open, false)).await;
+    notice_rounds_with_idle_dots(&h);
+    let failure = "PR #8（head aaaaaaa）の CI が落ちました";
+    assert_eq!(times_sent(&h, failure), 1);
+
+    pause_bot(&h);
+    let paused = |h: &Harness| {
+        for _ in 0..18 {
+            h.advance(5 * 60);
+            notice_round(h);
+        }
+        h.clock.now().unix_secs()
+    };
+    let now = paused(&h);
+    h.service.shutdown();
+    drop((app, h));
+    let merged = || [issue_with_pr(1, PrState::Merged, false), failing()];
+    let h = reopened(dir.path(), now + 60, merged());
+    assert!(!h.service.bot_running());
+    let now = paused(&h);
+    h.service.shutdown();
+    drop(h);
+    let h = reopened(dir.path(), now + 60, merged());
+    resume_bot(&h);
+    notice_rounds_with_idle_dots(&h);
+    let told = [
+        "PR #7 が merge されました。この作業で次に",
+        failure,
+        "の CI が落ちました",
+    ];
+    let told = told.map(|text| times_sent(&h, text));
+    assert_eq!(told, [1, 0, 0], "{:?}", h.runtime.calls());
+}
+
 /// #1565：作業中のセッションの順番待ちに足す知らせは、再送の鍵と一緒に残すか、どちらも残さない。残せなければ
 /// 次の回に送り直し、1行だけになる。
 #[tokio::test]
@@ -6268,12 +6343,8 @@ async fn a_proceed_held_at_night_is_in_the_morning_summary() {
     assert!(!waiting.iter().any(|a| a.id == hold), "{waiting:?}");
 }
 
-/// 失敗が続いて止めている Track の PR の CI が落ちても、渡せない知らせのために検査を読み直し続けない（#1052）。
-#[tokio::test]
-async fn failed_checks_are_not_read_while_the_track_is_stopped() {
-    let checks = ToggleChecks::default();
-    let (h, session, mut work) =
-        fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
+/// 作業が3回続けて失敗した（Track を止める）。
+fn stop_by_failures(h: &Harness, session: &SessionId) {
     for _ in 0..3 {
         h.emit(vec![DeckEvent::TurnFinished(TurnFinished {
             session: session.clone(),
@@ -6289,13 +6360,10 @@ async fn failed_checks_are_not_read_while_the_track_is_stopped() {
             },
         })]);
     }
-    for _ in 0..3 {
-        ci_round(&h, &mut work, "aaaaaaa111", CiState::Failed);
-    }
-    assert_eq!(checks.reads.load(Ordering::SeqCst), 0);
-    assert!(ci_texts(&h, &session, "CI").is_empty());
+}
 
-    // 再開したら、1回だけ知らせる。
+/// 止めた Track を、利用者が再開した。
+async fn resume_stopped_track(h: &Harness) {
     h.service.start_ready_tracks().unwrap();
     let asks = h.state().await.attention;
     let ask = asks.iter().find(|a| a.id.0.starts_with("track-attempts:"));
@@ -6303,8 +6371,146 @@ async fn failed_checks_are_not_read_while_the_track_is_stopped() {
     let answered = h.post(&path, &choose(0, "resume")).await;
     assert_eq!(answered.status(), StatusCode::OK);
     h.service.start_ready_tracks().unwrap();
+}
+
+/// 失敗が続いて止めている Track の PR の CI が落ちても、渡せない知らせのために検査を読み直し続けない（#1052）。
+#[tokio::test]
+async fn failed_checks_are_not_read_while_the_track_is_stopped() {
+    let checks = ToggleChecks::default();
+    let (h, session, mut work) =
+        fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
+    stop_by_failures(&h, &session);
+    for _ in 0..3 {
+        ci_round(&h, &mut work, "aaaaaaa111", CiState::Failed);
+    }
+    assert_eq!(checks.reads.load(Ordering::SeqCst), 0);
+    assert!(ci_texts(&h, &session, "CI").is_empty());
+
+    // 再開したら、1回だけ知らせる。
+    resume_stopped_track(&h).await;
     for _ in 0..2 {
         ci_round(&h, &mut work, "aaaaaaa111", CiState::Failed);
     }
     assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 1);
+}
+
+/// 止めている Track の PR でも、CI が通ったら、直しを止めた判断待ちは閉じる。通ったことは再開したあとに知らせ、
+/// 間にまた落ちたら1回目から数える（#1593）。
+#[tokio::test]
+async fn a_fix_stop_closes_when_ci_passes_while_the_track_is_stopped() {
+    for fails_again in [false, true] {
+        let settings = deck_service::FixLoopSettings {
+            max_rounds: 1,
+            max_minutes: 120,
+        };
+        let (h, session, mut work) = fix_loop_harness(settings, None).await;
+        ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+        assert_eq!(fix_stops(&h.state().await).len(), 1);
+        stop_by_failures(&h, &session);
+        for _ in 0..2 {
+            ci_round(&h, &mut work, "3333333aaa", CiState::Passed);
+        }
+        assert!(fix_stops(&h.state().await).is_empty());
+        assert!(ci_texts(&h, &session, "CI が通りました").is_empty());
+        if fails_again {
+            ci_round(&h, &mut work, "4444444aaa", CiState::Failed);
+        }
+        let failed = ci_texts(&h, &session, "CI が落ちました").len();
+        resume_stopped_track(&h).await;
+        for _ in 0..2 {
+            h.service.advance_merge_queue().unwrap();
+        }
+        let passed = ci_texts(&h, &session, "CI が通りました").len();
+        assert_eq!(passed, usize::from(!fails_again));
+        let told = ci_texts(&h, &session, "CI が落ちました").len() - failed;
+        assert_eq!(told, usize::from(fails_again));
+        assert!(fix_stops(&h.state().await).is_empty());
+    }
+}
+
+/// 止めている Track の作業のセッションが終わっていても、PR の節目で bot に「頼んで」と回さない。再開したら回す
+/// （#1593）。
+#[tokio::test]
+async fn a_pr_of_a_stopped_track_without_a_writer_waits_for_the_user() {
+    let (h, session, mut work) = fix_loop_harness(Default::default(), None).await;
+    stop_by_failures(&h, &session);
+    h.owned_state(&session, SessionState::Failed, SessionRole::Work);
+    let asked = |h: &Harness| -> usize {
+        let texts = worker_notices(h);
+        let asks = |text: &String| text.matches("直しが要るなら").count();
+        texts.iter().map(asks).sum()
+    };
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    notice_rounds_with_idle_dots(&h);
+    assert_eq!(asked(&h), 0);
+    resume_stopped_track(&h).await;
+    notice_rounds_with_idle_dots(&h);
+    assert_eq!(asked(&h), 1);
+}
+
+/// 差し戻したレビュー。
+fn declined_review(head: &str, started: i64) -> DeckEvent {
+    DeckEvent::PrReviewUpdated(PrReview {
+        id: PrReviewId(format!("review-{head}")),
+        project: ProjectId("p".into()),
+        pr: item(7),
+        title: "PR".into(),
+        url: String::new(),
+        base: "develop".into(),
+        head_sha: head.into(),
+        state: PrReviewState::Declined,
+        review: Some(format!("{head} の直す点")),
+        basis: None,
+        judgment: None,
+        entry: None,
+        message: None,
+        text_print: None,
+        started_at: at(started),
+        updated_at: at(started),
+    })
+}
+
+/// 止めている間に待たせた差し戻しは、再開したら最後のレビューの分だけ届く（作業の head の取得が遅れていても）。
+/// その前に merge されたら、次の PR が出たあとも、もう届かない。
+#[tokio::test]
+async fn held_reviews_are_told_only_while_they_still_matter() {
+    for (merged, late) in [(false, false), (false, true), (true, false)] {
+        let (h, session, mut work) = fix_loop_harness(Default::default(), None).await;
+        stop_by_failures(&h, &session);
+        h.owned_state(&session, SessionState::Failed, SessionRole::Work);
+        for (n, head) in ["1111111aaa", "2222222aaa"].into_iter().enumerate() {
+            if n == 0 || !late {
+                work.pr.as_mut().unwrap().head_sha = Some(head.into());
+            }
+            h.emit(vec![
+                DeckEvent::WorkUpdated(work.clone()),
+                declined_review(head, T0 + n as i64),
+            ]);
+            notice_rounds_with_idle_dots(&h);
+        }
+        if merged {
+            work.pr.as_mut().unwrap().state = PrState::Merged;
+            h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+            h.service.start_ready_tracks().unwrap();
+            assert!(h.state().await.attention.is_empty(), "merge で止めが解ける");
+        } else {
+            resume_stopped_track(&h).await;
+        }
+        notice_rounds_with_idle_dots(&h);
+        if merged {
+            let next = work.pr.as_mut().unwrap();
+            (next.number, next.state) = (8, PrState::Draft);
+            h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+            notice_rounds_with_idle_dots(&h);
+        }
+        let texts: Vec<String> = h.sent().into_iter().map(|(_, text)| text).collect();
+        let count = |what: &str| -> usize { texts.iter().map(|t| t.matches(what).count()).sum() };
+        assert_eq!(count("1111111aaa の直す点"), 0, "{merged}: {texts:?}");
+        assert_eq!(
+            count("2222222aaa の直す点"),
+            usize::from(!merged),
+            "{texts:?}"
+        );
+    }
 }

@@ -570,6 +570,7 @@ impl Service {
         // 自動レビューの実行と結果の保存、テストの案の行の照合（Deck の中の保存だけ）と、2つの外す操作
         // （[`take_off`]）だけ。
         if !self.bot_running() {
+            self.keep_notices_fresh();
             let Some(queue) = self.merge_queue.get() else {
                 return Ok(());
             };

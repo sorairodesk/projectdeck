@@ -556,6 +556,11 @@ fn a_renamed_repository_is_still_held_under_its_old_name() {
             .1
             .contains("企画「p」にある")
     );
+    // 続けられない ID は、案内もおすすめもしない。
+    let refusal = both.place("new", "me/new").unwrap_err();
+    assert!(refusal.message.contains("企画「p」にある"), "{refusal:?}");
+    let refusal = suggest(&repo("me/new"), &both.around()).unwrap_err();
+    assert!(refusal.message.contains("企画「p」にある"), "{refusal:?}");
     // 今の名前で残っている記録があれば、そちらの続きにする。
     let moved = World {
         stored: vec![stored("former", &["me/old", "me/new"])],
@@ -563,6 +568,31 @@ fn a_renamed_repository_is_still_held_under_its_old_name() {
         ..both
     };
     assert_eq!(moved.place("former", "me/new"), resumes("me/new"));
+    // 2つの名前の Track が別々の企画に残っていれば、どちらの ID も案内しない。
+    let split = World {
+        stored: vec![stored("a", &["me/old"]), stored("b", &["me/new"])],
+        renamed: renamed(vec![id("a")]),
+        with_tracks: vec![id("b")],
+        ..World::default()
+    };
+    for name in ["a", "b", "c"] {
+        let refusal = split.place(name, "me/new").unwrap_err();
+        assert_eq!(refusal.former, None, "{name}");
+        assert!(
+            refusal.message.contains("別々の企画「a」「b」"),
+            "{refusal:?}"
+        );
+    }
+    assert!(suggest(&repo("me/new"), &split.around()).is_err());
+    // 両方を持つ企画があれば、それだけを案内する。
+    let shared = World {
+        stored: vec![stored("a", &["me/old"]), stored("b", &["me/new", "me/old"])],
+        renamed: renamed(vec![id("a"), id("b")]),
+        ..split
+    };
+    let refusal = shared.place("a", "me/new").unwrap_err();
+    assert_eq!(refusal.former, Some(id("b")));
+    assert_eq!(shared.place("b", "me/new"), resumes("me/new"));
 }
 
 #[test]
@@ -618,11 +648,9 @@ fn the_suggestion_can_be_added_as_it_is() {
     assert_eq!(named("\n"), "app");
 
     // ほかの企画が持つリポジトリは、どの ID でも足せない。
-    assert!(
-        suggested(&busy, "me/z")
-            .unwrap_err()
-            .contains("企画「app」にある")
-    );
+    for target in ["me/z", "me/w"] {
+        assert!(suggested(&busy, target).unwrap_err().contains("にある"));
+    }
 }
 
 #[test]

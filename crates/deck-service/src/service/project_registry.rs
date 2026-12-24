@@ -91,14 +91,7 @@ impl ProjectRegistry {
 
     /// 確かめる `gh` を呼ぶ。ロックを持って呼ばない。
     fn look_up(&self, repo: &RepoRef) -> Result<RepoLookup, ApiError> {
-        look_up_repo(self.rules.runner.as_ref(), &self.rules.accounts, repo).map_err(|error| {
-            // アカウントのフォルダの道のりは、画面に出さない。
-            let dir = self.rules.accounts.config_dir(&repo.owner);
-            upstream(match dir.and_then(Path::to_str) {
-                Some(dir) => error.map_message(|text| text.replace(dir, "（gh の設定のフォルダ）")),
-                None => error,
-            })
-        })
+        look_up_repo(self.rules.runner.as_ref(), &self.rules.accounts, repo).map_err(upstream)
     }
 
     fn has_clone(&self, repos: impl IntoIterator<Item = RepoRef>) -> bool {

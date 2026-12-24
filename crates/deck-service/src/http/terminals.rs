@@ -12,10 +12,11 @@ use futures_util::stream::{SplitSink, SplitStream};
 use tokio::sync::watch;
 use tokio::time::{interval_at, timeout_at};
 
+use super::person::who;
 use super::*;
 use crate::ClientAddr;
 use crate::service::{Caller, OpenTerminal, TerminalConnection, no_terminals};
-use crate::terminal::access::{Ask, Facts, Origin, Refusal, actor};
+use crate::terminal::access::{Ask, Refusal};
 use crate::terminal::pty::{Next as Output, View};
 use crate::terminal::ring::Replay;
 
@@ -55,19 +56,9 @@ pub(super) fn routes() -> Router<Arc<Service>> {
 /// 要求がだれのものか。
 fn caller(service: &Service, request: &Request, ask: Ask) -> Result<Caller, Refusal> {
     let headers = request.headers();
-    let token = service.api_token();
     let tailscale = auth::tailscale_allows(service, request);
-    let facts = Facts {
-        token_configured: token.is_some(),
-        bearer: token.is_some_and(|token| token.allows_bearer(headers)),
-        cookie: token.is_some_and(|token| token.allows_cookie(headers)),
-        tailscale,
-        screen: from_screen(headers),
-        origin: origin(headers),
-        ask,
-    };
     Ok(Caller {
-        actor: actor(&facts)?,
+        actor: who(service, headers, tailscale, TERMINAL_SCREEN, ask)?,
         // 信じてよい見出しは1つだけで、通してよい利用者のもの（`tailscale_allows`）。
         login: tailscale
             .then(|| headers.get(crate::auth::TAILSCALE_USER_LOGIN))
@@ -76,20 +67,6 @@ fn caller(service: &Service, request: &Request, ask: Ask) -> Result<Caller, Refu
             .map(|login| login.trim().to_owned()),
         from: address(request),
     })
-}
-
-fn from_screen(headers: &HeaderMap) -> bool {
-    let mut values = headers.get_all(TERMINAL_SCREEN_HEADER).iter();
-    matches!((values.next(), values.next()), (Some(value), None) if value == TERMINAL_SCREEN)
-}
-
-fn origin(headers: &HeaderMap) -> Origin {
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    match (origins.next(), origins.next()) {
-        (None, _) => Origin::Absent,
-        (Some(_), None) if origin_allowed(headers) => Origin::Same,
-        _ => Origin::Other,
-    }
 }
 
 fn address(request: &Request) -> Option<String> {

@@ -463,35 +463,56 @@ pub(crate) fn place(
     repo: &RepoRef,
     around: &Around,
 ) -> Result<Place, Refusal> {
-    let now = place_as(id, name, repo, around);
     let Some(Renamed { from, with_tracks }) = around.renamed else {
-        return now;
+        return place_as(id, name, repo, around);
     };
-    let then = Around {
-        with_tracks,
+    // 両方の名前に Track が残っていれば、両方を持つ企画だけが続きになる。
+    let both = shared_tracks(with_tracks, around.with_tracks);
+    let split = !with_tracks.is_empty() && !around.with_tracks.is_empty();
+    let side = |tracks| Around {
+        with_tracks: if split { &both } else { tracks },
         renamed: None,
         ..*around
     };
+    let (then, today) = (side(with_tracks), side(around.with_tracks));
     let before = place_as(id, name, from, &then);
+    let now = place_as(id, name, repo, &today);
     if before == Ok(Place::Already) {
         return before;
     }
     let resolved = around.saved.resolve(around.config);
-    check_unheld(id, from, &then, &resolved).map_err(|refusal| Refusal {
+    let moved = |refusal: Refusal| Refusal {
         message: format!(
             "{}（GitHub では {}/{} に名前が変わっている）",
             refusal.message, repo.owner, repo.name
         ),
         ..refusal
-    })?;
-    if matches!(now, Ok(Place::Resume(_) | Place::Already))
-        || !matches!(before, Ok(Place::Resume(_)))
-    {
+    };
+    check_unheld(from, around, &resolved).map_err(moved)?;
+    if now == Ok(Place::Already) {
         return now;
     }
-    // 前の名前で残っている記録の続き。前の名前のまま使わないと、もうある Track とつながらない。
-    check_unheld(id, repo, around, &resolved)?;
-    before
+    check_unheld(repo, around, &resolved)?;
+    if split && both.is_empty() {
+        return Err(moved(Refusal::conflict(format!(
+            "{}/{} の Track が、前の名前と今の名前で、別々の企画「{}」「{}」に残っている。続けるには、設定の\
+             ファイルにどちらかの ID で、使うリポジトリを全部書く",
+            from.owner, from.name, with_tracks[0], around.with_tracks[0]
+        ))));
+    }
+    check_tracks(id, from, &then, &resolved).map_err(moved)?;
+    // 前の名前で残っている記録の続きは、前の名前のまま使わないと、もうある Track とつながらない。
+    match (&now, &before) {
+        (Err(_) | Ok(Place::New), Ok(Place::Resume(_))) => {
+            check_tracks(id, repo, &today, &resolved)?;
+            before
+        }
+        _ => now,
+    }
+}
+
+fn shared_tracks(a: &[ProjectId], b: &[ProjectId]) -> Vec<ProjectId> {
+    a.iter().filter(|id| b.contains(id)).cloned().collect()
 }
 
 /// 名前が変わったことを考えずに、`repo` の名前だけで見る。
@@ -517,7 +538,8 @@ fn place_as(id: &ProjectId, name: &str, repo: &RepoRef, around: &Around) -> Resu
             own.id
         )));
     }
-    check_unheld(id, repo, around, &resolved)?;
+    check_unheld(repo, around, &resolved)?;
+    check_tracks(id, repo, around, &resolved)?;
     if let Some(former) = resume(id, repo, around, &resolved)? {
         return Ok(Place::Resume(former));
     }
@@ -527,13 +549,8 @@ fn place_as(id: &ProjectId, name: &str, repo: &RepoRef, around: &Around) -> Resu
     Ok(Place::New)
 }
 
-/// `repo` をほかの企画が持っていれば断る。
-fn check_unheld(
-    id: &ProjectId,
-    repo: &RepoRef,
-    around: &Around,
-    resolved: &Resolved,
-) -> Result<(), Refusal> {
+/// 使っている企画が `repo` を持っていれば断る。
+fn check_unheld(repo: &RepoRef, around: &Around, resolved: &Resolved) -> Result<(), Refusal> {
     let shown = format!("{}/{}", repo.owner, repo.name);
     let holds = |repos: &[RepoRef]| repos.iter().any(|own| same_repo(own, repo));
     if let Some(own) = around.config.iter().find(|p| holds(&p.repos)) {
@@ -548,11 +565,22 @@ fn check_unheld(
             own.id
         )));
     }
-    // Track は前の ID に残るので、別の ID で足すと、もうある Issue の Track が新しい企画に出ない。
-    if !around.with_tracks.is_empty() && !around.with_tracks.contains(id) {
-        return Err(former_id_refusal(&shown, repo, around, resolved));
-    }
     Ok(())
+}
+
+/// `repo` の Track が `id` でない企画に残っていれば断る。Track は前の ID に残るので、別の ID で足すと、もうある
+/// Issue の Track が新しい企画に出ない。
+fn check_tracks(
+    id: &ProjectId,
+    repo: &RepoRef,
+    around: &Around,
+    resolved: &Resolved,
+) -> Result<(), Refusal> {
+    if around.with_tracks.is_empty() || around.with_tracks.contains(id) {
+        return Ok(());
+    }
+    let shown = format!("{}/{}", repo.owner, repo.name);
+    Err(former_id_refusal(&shown, repo, around, resolved))
 }
 
 /// 前にあった企画 `id` の続きなら、前の記録の書き方の `repo`。前の記録がなければ `None`。
@@ -647,6 +675,11 @@ pub(crate) fn suggest(repo: &RepoRef, around: &Around) -> Result<(ProjectId, boo
     let from = around.renamed.map(|renamed| renamed.from);
     let is_it = |own: &RepoRef| same_repo(own, repo) || from.is_some_and(|r| same_repo(own, r));
     let resolved = around.saved.resolve(around.config);
+    // ほかの企画が持っていれば、どの ID でも足せない。
+    if let Some(from) = from {
+        check_unheld(from, around, &resolved)?;
+    }
+    check_unheld(repo, around, &resolved)?;
     let removed = resolved
         .removed
         .iter()
@@ -664,11 +697,14 @@ pub(crate) fn suggest(repo: &RepoRef, around: &Around) -> Result<(ProjectId, boo
     for id in [own.clone(), with_owner].into_iter().chain(numbered) {
         match fits(&id) {
             Ok(place) => return Ok((id, matches!(place, Place::Resume(_)))),
-            Err(Refusal {
-                former: Some(former),
-                ..
-            }) => return Ok((former, true)),
-            Err(refusal) => first.get_or_insert(refusal),
+            Err(refusal) => {
+                if let Some(former) = &refusal.former
+                    && matches!(fits(former), Ok(Place::Resume(_)))
+                {
+                    return Ok((former.clone(), true));
+                }
+                first.get_or_insert(refusal)
+            }
         };
     }
     Err(first.expect("候補は1つ以上ある"))

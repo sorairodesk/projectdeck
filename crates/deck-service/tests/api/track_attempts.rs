@@ -751,3 +751,76 @@ async fn a_start_from_the_screen_cancels_the_continuation_after_a_restart() {
         assert_eq!(old.restart_handling.unwrap().action, RestartAction::Left);
     }
 }
+
+/// 企画の bot に届いた文。待っている分も渡してから読む。
+fn to_dot(h: &Harness) -> Vec<String> {
+    let coordinators = h.service.coordinators().unwrap().coordinators;
+    let dot = coordinators.into_iter().find(|d| d.id.0 == DOT).unwrap();
+    let Some(session) = dot.session else {
+        return Vec::new();
+    };
+    h.owned_state(&session, SessionState::Idle, SessionRole::Coordinator);
+    h.service.tick_coordinators();
+    h.sent_to(&session)
+}
+
+/// 作業 #1 の PR を取得する。Issue は開いたまま。
+fn fetch_pr(h: &Harness, number: u32, state: PrState) {
+    let mut found = pr(state);
+    found.number = number;
+    h.works.lock().unwrap().works[0].pr = Some(found);
+    h.service.poll_works().unwrap();
+}
+
+async fn put_in(h: &Harness, column: Column, k: &str) {
+    let change = UpdateTrackRequest {
+        column: Some(column),
+        ..track_change(k)
+    };
+    let path = format!("/v2/tracks/{}", track_id(h, 1).await);
+    let _: Track = read(h.post(&path, &change).await).await;
+}
+
+/// 前の段の PR が merge 済みの Track で、次の段の失敗が続いて止めた。利用者に再開するかを聞いている間は、
+/// 「merge されたまま残っている」と bot に頼まない（Done に動かすと、答えの前に問いが閉じる。#1704）。
+/// 再開したあとは、また30分から数えて知らせる。
+#[tokio::test]
+async fn a_stopped_track_is_not_told_as_left_after_a_merge() {
+    const LEFT: &str = "merge されたまま残っている";
+    for column in [Column::Todo, Column::Preview, Column::InProgress] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        fetch_pr(&h, 7, PrState::Merged);
+        if column == Column::InProgress {
+            // 状態の分からない前の PR があると、止まりの見張りではなく、残った Track の知らせが受け持つ。
+            fetch_pr(&h, 8, PrState::Merged);
+        }
+        let worker = start(&h, &app).await;
+        for _ in 0..3 {
+            fail(&h, &worker);
+        }
+        if column == Column::Todo {
+            h.owned_state(&worker, SessionState::Failed, SessionRole::Work);
+        }
+        put_in(&h, column, "column").await;
+        let rounds = || {
+            for _ in 0..5 {
+                h.service.start_ready_tracks().unwrap();
+                h.service.watch_leftover_tracks().unwrap();
+                h.service.watch_stalls().unwrap();
+                to_dot(&h);
+                h.advance(20 * 60);
+            }
+        };
+        rounds();
+        let told = |part: &str| to_dot(&h).iter().filter(|t| t.contains(part)).count();
+        assert_eq!(told(LEFT), 0, "{column:?}");
+        let ask = stops(&h).await.remove(0).id;
+        let answered = answer(&h, &ask, choice(0), "resume").await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        // Todo の Track は、Todo の知らせが受け持つか、bot が始められなければここで知らせる。
+        if column != Column::Todo {
+            rounds();
+            assert_eq!(told(LEFT), 1, "{column:?}");
+        }
+    }
+}

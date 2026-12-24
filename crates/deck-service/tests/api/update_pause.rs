@@ -346,6 +346,12 @@ async fn parked_work_says_that_the_bot_is_stopped() {
     assert_eq!(h.asked(&id).len(), 1);
 }
 
+/// 企画の、今動いている作業の数（`GET /v2/start-stats`）。
+async fn running(h: &Harness) -> u32 {
+    let stats: StartStats = read(h.get(START_STATS_PATH).await).await;
+    stats.projects.iter().map(|project| project.running).sum()
+}
+
 /// リポジトリの保護中は、bot の作業に続きを頼まず、そのわけを画面に出す。手動の作業には頼む。
 #[tokio::test]
 async fn bot_work_in_a_protected_repository_waits_and_says_why() {
@@ -354,6 +360,12 @@ async fn bot_work_in_a_protected_repository_waits_and_says_why() {
     let id = bot_work(&h).await;
     h.drain();
     h.halt(stop(&id), &[]);
+    h.advance(120);
+    assert_eq!(
+        running(&h).await,
+        1,
+        "すぐ続きを頼むものは、動いているものに数える"
+    );
     register_sessions(&h, Some(&id));
     pause_bot(&h);
     cancel_bot_pause(&h);
@@ -362,6 +374,7 @@ async fn bot_work_in_a_protected_repository_waits_and_says_why() {
     assert!(h.asked(&id).is_empty());
     let hold = h.shown(&id).await.paused_hold;
     assert_eq!(hold, Some(PausedHold::RepoProtected));
+    assert_eq!(running(&h).await, 0, "頼めないものは、長く残るので数えない");
     // 開いている画面にも、わけが届く。
     let mut seen = Vec::new();
     while let Ok(envelope) = live.try_recv() {
