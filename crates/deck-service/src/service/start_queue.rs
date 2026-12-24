@@ -16,6 +16,7 @@
 //! - 待つ間に区画がふさがったら、区画の待ち（`lane_lock.rs`）に移り、頼んだ dot に知らせる。予算と
 //!   アカウントの決まりで断られたとき、選んだ端末につながらないときは待ち続ける。ほかのわけで始められ
 //!   なければ、待ちをやめて、頼んだ dot にわけを知らせる。
+//! - 待ちをやめたら、わけを企画の動きに1行出す。
 //! - `<data_dir>/coordinators/start_queue.json` に残し、サービスを再起動しても続ける。Track には何も
 //!   書かないので、このファイルを知らない前の版に戻すと、ふつうの Todo の Track に戻る。dot にまた知らせが
 //!   届くのは、前の知らせから `todo_notice` の間隔（6時間）が過ぎてから。
@@ -27,8 +28,9 @@ use std::path::{Path, PathBuf};
 
 use deck_agent::AgentRuntime;
 use deck_api::{
-    AgentSession, ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, ProjectId,
-    SessionId, SessionRole, SessionState, Timestamp, Track, TrackCard, TrackId, WorkHostChoice,
+    AgentSession, ApiError, CardBadge, CardOrder, CardTone, Column, CoordinatorId, DeckEvent,
+    ProjectId, Rev, SessionId, SessionRole, SessionState, TimelineEntry, TimelineKind, Timestamp,
+    Track, TrackCard, TrackId, WorkHostChoice,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -400,6 +402,7 @@ impl Service {
             if let Some(reason) = no_longer_wanted(&state, &waiting) {
                 eprintln!("deck-service: {id} の空き待ちをやめる: {reason}");
                 lock(&self.start_queue).remove(&id);
+                self.tell_dropped(&state, &waiting, reason);
                 continue;
             }
             if let Some(at) = waiting.folder_failed
@@ -473,6 +476,7 @@ impl Service {
                         "deck-service: 空きを待っていた {id} を始められない: {}",
                         error.message
                     );
+                    self.tell_dropped(&state, &waiting, &error.message);
                     if let Some(dot) = dot {
                         let title = track_of(&state, &id).map_or("", |t| t.title.as_str());
                         self.queue_dot_result(
@@ -489,6 +493,29 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// 待ちをやめたことを、企画の動き（全体の流れ）に1行出す。`inner` を持たずに呼ぶ。
+    fn tell_dropped(&self, state: &StoredState, waiting: &Waiting, reason: &str) {
+        let DotWrite::StartSession { work, .. } = &waiting.write else {
+            return;
+        };
+        let title = track_of(state, &waiting.track).map_or(waiting.track.0.as_str(), |t| &t.title);
+        let now = self.clock.now();
+        let entry = DeckEvent::TimelineAppended(TimelineEntry {
+            rev: Rev(0),
+            at: now,
+            kind: TimelineKind::MessageSummary,
+            summary: format!("Track「{title}」のホストの空き待ちをやめた：{reason}"),
+            work: Some(work.clone()),
+            session: None,
+        });
+        if let Err(error) = self.record(&mut lock(&self.inner), now, entry) {
+            eprintln!(
+                "deck-service: {} の空き待ちをやめたことを記録できない: {error}",
+                waiting.track
+            );
+        }
     }
 }
 

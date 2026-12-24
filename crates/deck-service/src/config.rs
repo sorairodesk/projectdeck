@@ -199,7 +199,7 @@ pub struct DeviceConfig {
     /// `ssh` がある端末だけ。
     #[serde(default)]
     pub known_hosts: Option<PathBuf>,
-    /// この端末で同時に動かす作業用のセッションの上限。省くと件数では止めず、
+    /// この端末で同時に動かす作業用のセッションの上限。省くと件数では止めず（メモリを読めない macOS は4件まで）、
     /// 空きメモリと load average で待たせる。1以上。`ssh` がある端末だけ。
     #[serde(default)]
     pub max_work_sessions: Option<u32>,

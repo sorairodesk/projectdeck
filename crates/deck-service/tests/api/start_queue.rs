@@ -1721,3 +1721,65 @@ async fn a_manual_session_with_bot_work_is_still_ended_by_the_pause() {
     assert!(h.post(&path, &body).await.status().is_success());
     assert_eq!(closed(), before + 1, "無操作で止まり、起こし直していない");
 }
+
+/// 全体の流れに出た、空き待ちをやめた行。
+async fn dropped_lines(h: &Harness) -> Vec<TimelineEntry> {
+    let page: TimelinePage = read(h.get("/v2/timeline?limit=100").await).await;
+    let mut lines = page.entries;
+    lines.retain(|e| e.summary.contains("空き待ちをやめた"));
+    lines
+}
+
+/// 待ちが消えたら、わけを企画の動きに1行だけ出す。始まったときは出さない。
+#[tokio::test]
+async fn a_dropped_wait_is_told_once_in_the_project_activity() {
+    let (h, app) = one_slot(None).await;
+    add_issue(&h, 3).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    for issue in [2, 3] {
+        assert_eq!(start(&h, &app, issue).await["status"], "waiting");
+    }
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(2)),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    h.advance(1);
+    put_state(&h, &first, SessionState::Idle);
+    let mine: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    put_state(&h, &mine.session.id.0, SessionState::Working);
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 2).await.is_none());
+    let lines = dropped_lines(&h).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].work, Some(work_ref(2)));
+    assert!(lines[0].summary.contains("もう始まっている"), "{lines:?}");
+
+    put_state(&h, &mine.session.id.0, SessionState::Idle);
+    // 始めたばかりの作業の数（重さの決まり）で待たないようにする。
+    h.advance(300);
+    h.service.start_ready_tracks().unwrap();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "#3 を実装する").len(), 1);
+    assert_eq!(dropped_lines(&h).await.len(), 1, "始まったものは出さない");
+}
+
+/// 始められないわけで待ちをやめたときも、企画の動きに出す。
+#[tokio::test]
+async fn a_wait_that_cannot_start_is_told_in_the_project_activity() {
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, app) = open_queue(failing_mac(away.clone(), Some(1))).await;
+    choose_mac(&h).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_on_mac(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    away.store(true, Ordering::SeqCst);
+    put_on_mac(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert!(dropped_lines(&h).await.is_empty(), "1回目はやり直す");
+    h.advance(120);
+    h.service.start_ready_tracks().unwrap();
+    let lines = dropped_lines(&h).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].summary.contains("端末に作業フォルダ"), "{lines:?}");
+}

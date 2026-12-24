@@ -7,7 +7,8 @@
 //! - 枠を使っている作業用のセッションが、設定の `max_work_sessions` に届いたホストには置かない。書いて
 //!   いないホストは、件数では止めない。枠を使うのは動いているものだけ（`service/work_slots.rs`）。
 //! - 機械が重いホストには、軽くなるまで置かない（[`Refusal::LowMemory`]・[`Refusal::Load`]・
-//!   [`Refusal::Starting`]）。GNU make の `-l` と同じく、止めるのは新しい開始だけで、枠を使っている
+//!   [`Refusal::Starting`]）。測れたのにメモリだけ読めないホスト（macOS）は、件数の既定
+//!   （[`UNKNOWN_MEMORY_SESSIONS`]）で代わりに見る（[`Refusal::UnknownMemory`]）。GNU make の `-l` と同じく、止めるのは新しい開始だけで、枠を使っている
 //!   作業が1つもなければ、重さでは断らない（いつまでも始まらないのを避ける）。
 //! - SSH でつながらなかった端末には置かない。
 //! - 設定の `placement` が `explicit` の端末は、候補に入れない（`host` で選んだときだけ置く）。
@@ -36,6 +37,9 @@ pub const MAX_LOAD_CENTI_PER_CORE: u32 = 200;
 
 /// コアの数が少ないか分からないホストで、直前の2分に続けて始めてよい件数。
 const MIN_STARTING: u32 = 2;
+
+/// メモリを読めないホストで、`max_work_sessions` を書いていないときに同時に動かす件数。
+pub const UNKNOWN_MEMORY_SESSIONS: u32 = 4;
 
 /// 混み具合を比べるときの、上限もコアの数も分からないホストの件数。
 const UNKNOWN_ROOM: u32 = 4;
@@ -79,6 +83,8 @@ pub enum Refusal {
     Full { sessions: u32, limit: u32 },
     /// すぐ使えるメモリが足りない。
     LowMemory { free_mib: u32, need_mib: u32 },
+    /// メモリを読めないホストで、作業用のセッションが件数の既定に届いている。
+    UnknownMemory { sessions: u32 },
     /// load average が高い。
     Load { load_centi: u32, cores: u32 },
     /// 作業を続けて始めたところで、重さがまだ測った値に出ていない。
@@ -94,6 +100,7 @@ impl Refusal {
             self,
             Refusal::Full { .. }
                 | Refusal::LowMemory { .. }
+                | Refusal::UnknownMemory { .. }
                 | Refusal::Load { .. }
                 | Refusal::Starting { .. }
         )
@@ -113,6 +120,10 @@ impl Refusal {
                 "空きメモリが {:.1} GiB で、始めるのに要る {:.1} GiB に足りない",
                 f64::from(*free_mib) / 1024.0,
                 f64::from(*need_mib) / 1024.0
+            ),
+            Refusal::UnknownMemory { sessions } => format!(
+                "空きメモリを読めないホストなので、作業用のセッションは {UNKNOWN_MEMORY_SESSIONS} 件までにする\
+                 （動いているのは {sessions} 件。変えるときは max_work_sessions を書く）"
             ),
             Refusal::Load { load_centi, cores } => format!(
                 "load average が {:.1} で高い（{cores} コア）",
@@ -171,8 +182,20 @@ pub fn busy(candidate: &Candidate) -> Option<Refusal> {
     too_heavy(candidate)
 }
 
+/// 件数の上限を書いていないホストで、メモリの代わりに見る件数。まだ一度も測れていないホストは、メモリを
+/// 読めないとは限らないので見ない。
+fn memory_substitute(candidate: &Candidate) -> Option<u32> {
+    let measured = candidate.capacity.is_some_and(|c| c.measured_at.is_some());
+    (measured && candidate.free_memory_mib.is_none() && candidate.limit.is_none())
+        .then_some(UNKNOWN_MEMORY_SESSIONS)
+}
+
 /// 機械が重くて、新しい作業を待たせるわけ。
 fn too_heavy(candidate: &Candidate) -> Option<Refusal> {
+    let sessions = candidate.capacity.map_or(0, |c| c.work_sessions);
+    if memory_substitute(candidate).is_some_and(|limit| sessions >= limit) {
+        return Some(Refusal::UnknownMemory { sessions });
+    }
     let starting = candidate.starting;
     // 始めたばかりの作業の分は、まだ空きメモリから減っていないと見る。
     let need_mib = WORK_MEMORY_MIB
@@ -217,6 +240,7 @@ pub fn choose(
         let cores = candidate.capacity.and_then(|c| c.cpu.as_ref());
         let room = candidate
             .limit
+            .or_else(|| memory_substitute(candidate))
             .or(cores.map(|cpu| cpu.cores))
             .unwrap_or(UNKNOWN_ROOM);
         let key = (
@@ -360,6 +384,46 @@ mod tests {
             ignore_weight: false,
         };
         assert_eq!(choose(&[unknown], &[]).unwrap().0, "new");
+    }
+
+    /// メモリを読めないホスト（macOS）は、上限を書いていなければ4件まで。
+    #[test]
+    fn a_host_whose_memory_cannot_be_read_holds_new_work_by_count() {
+        let mac = |sessions| HostCapacity {
+            measured_at: deck_api::Timestamp::from_unix_secs(1_796_117_400),
+            ..measured("mac", sessions, 100, 0)
+        };
+        let open = |capacity: &HostCapacity, limit, ignore_weight| {
+            refusal(&Candidate {
+                limit,
+                ignore_weight,
+                ..candidate(capacity)
+            })
+        };
+        assert_eq!(open(&mac(3), None, false), None);
+        let why = open(&mac(4), None, false).unwrap();
+        assert_eq!(why, Refusal::UnknownMemory { sessions: 4 });
+        assert!(why.passes() && why.describe().contains("4 件まで"));
+        // 上限を書いていれば、それだけを見る。利用者が始めるときは断らない。
+        assert_eq!(open(&mac(4), Some(6), false), None);
+        assert_eq!(open(&mac(4), None, true), None);
+        // まだ測れていないホストには当てない。
+        let unmeasured = measured("mac", 4, 100, 0);
+        assert_eq!(open(&unmeasured, None, false), None);
+        // 混み具合も4件に対して比べる：8コアの Mac の2件より、8コアの PC の3件が空いている。
+        let pc = measured("pc", 3, 100, 0);
+        let (mac, list) = (mac(2), |mac, pc| {
+            [
+                Candidate { limit: None, ..mac },
+                Candidate {
+                    limit: None,
+                    free_memory_mib: Some(64 * 1024),
+                    ..pc
+                },
+            ]
+        });
+        let chosen = choose(&list(candidate(&mac), candidate(&pc)), &[]);
+        assert_eq!(chosen.unwrap().0, "pc");
     }
 
     #[test]
