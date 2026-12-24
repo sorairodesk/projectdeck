@@ -92,6 +92,7 @@ mod track;
 mod track_places;
 mod ui_pick;
 mod vault;
+mod waiting;
 mod weekly_review;
 
 pub use activity::*;
@@ -167,4 +168,5 @@ pub use track::*;
 pub use track_places::*;
 pub use ui_pick::*;
 pub use vault::*;
+pub use waiting::*;
 pub use weekly_review::*;

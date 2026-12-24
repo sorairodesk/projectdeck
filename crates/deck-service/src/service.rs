@@ -186,6 +186,7 @@ mod tracks;
 mod ui_pick;
 mod update_pause;
 mod vault;
+mod waiting;
 mod weekly_review;
 mod work_autonomy;
 mod work_column;
@@ -491,6 +492,8 @@ pub struct Service {
     drain_until: std::sync::atomic::AtomicI64,
     /// 版の切り替えの前の一時停止（`service/update_pause.rs`、#1237）。ほかのロックを持ったまま取ってよい。
     update_pause: Mutex<update_pause::UpdatePause>,
+    /// 前に配った、待っている会話とそのわけ（`waiting.rs`）。
+    shown_waits: Mutex<waiting::ShownWaits>,
     /// ドレインの間にためた発言の数（順番待ちの ID を分ける）。
     drain_held: std::sync::atomic::AtomicU64,
     /// `shutdown` の最中。止める途中の出来事は dot に知らせない（再起動後に失敗として知らせる）。
@@ -1097,6 +1100,7 @@ impl Service {
             queue_retry: Mutex::default(),
             drain_until: std::sync::atomic::AtomicI64::new(0),
             update_pause: Default::default(),
+            shown_waits: Default::default(),
             drain_held: std::sync::atomic::AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             mcp_usage: crate::mcp_usage::McpUsage::new(started),

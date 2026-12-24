@@ -271,10 +271,12 @@ impl Service {
     fn queue_of(&self, target: &QueueTarget) -> Result<QueuedMessageList, ApiError> {
         let delivery = self.delivery();
         let _delivery = lock(&delivery);
-        let inner = lock(&self.inner);
-        Ok(QueuedMessageList {
-            messages: list_in(inner.store.as_ref(), target)?,
-        })
+        let messages = list_in(lock(&self.inner).store.as_ref(), target)?;
+        let hold = match messages.is_empty() {
+            true => None,
+            false => self.queue_hold(target)?,
+        };
+        Ok(QueuedMessageList { messages, hold })
     }
 
     /// `PUT /v2/queued-messages/{queued}`。
@@ -472,7 +474,7 @@ impl Service {
     }
 
     /// 渡していない発言のある送り先。
-    fn waiting_targets(&self) -> Result<Vec<QueueTarget>, StoreError> {
+    pub(super) fn waiting_targets(&self) -> Result<Vec<QueueTarget>, StoreError> {
         let inner = lock(&self.inner);
         let mut targets = inner.store.queue_targets()?;
         for bot in waiting(inner.store.bot_messages()?) {

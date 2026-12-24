@@ -8,6 +8,7 @@ use std::future::Future;
 
 use deck_api::{
     CoordinatorId, PausedHold, QueuedMessage, QueuedMessageId, QueuedMessageList, SessionId,
+    WaitHold,
 };
 use leptos::prelude::*;
 
@@ -60,6 +61,8 @@ pub fn QueuedMessages(
             any.try_set(!items.with(Vec::is_empty));
         });
     }
+    // 相手の手が空いても渡せないわけ。
+    let hold = RwSignal::new(None::<WaitHold>);
     // 書き直しと取り消しができなかった理由。一覧の取り直しでは消さない（読む前に消えるため）。
     let error = RwSignal::new(None::<String>);
     // 一覧を取れなかった理由。
@@ -99,6 +102,7 @@ pub fn QueuedMessages(
                     items.try_update(|shown| {
                         *shown = keep_editing(shown, list.messages, editing.as_ref());
                     });
+                    hold.try_set(list.hold);
                     unread.try_set(None);
                     if late && let Some(again) = ask_again.try_get_value().flatten() {
                         again.try_run(());
@@ -295,14 +299,10 @@ pub fn QueuedMessages(
                     <For each=move || items.get() key=|m| (m.id.clone(), m.text.clone()) children=item />
                 </ol>
                 {move || {
-                    let note = if stuck.get() {
-                        "相手がもう受け取れないので、この文は渡せません。取り消してください。".to_owned()
-                    } else if let Some(hold) = paused.and_then(|paused| paused.get()) {
-                        chat::paused_queue_note(hold, items.with(Vec::len))
-                    } else {
-                        "相手のターンが終わったら、古い順に1つずつ渡します。".to_owned()
-                    };
-                    (!items.with(Vec::is_empty)).then(|| view! { <p class="hint">{note}</p> })
+                    let waiting = items.with(Vec::len);
+                    let paused = paused.and_then(|paused| paused.get());
+                    let note = chat::queue_note(hold.get(), paused, stuck.get(), waiting);
+                    (waiting > 0).then(|| view! { <p class="hint" data-ui="queue-note">{note}</p> })
                 }}
                 {[error, unread].map(|said| {
                     move || said.get().map(|m| view! {

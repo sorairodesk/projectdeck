@@ -78,6 +78,7 @@ mod tracks;
 mod ui_pick;
 mod update_pause;
 mod vault;
+mod waiting;
 mod weekly_review;
 mod work_autonomy;
 mod work_column;

@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
     AgentSession, AttentionItem, BindingRequest, BindingTarget, BlockId, ChannelRef, ContentBlock,
-    ConversationMessage, Detail, IdempotencyKey, MessageRef, MessageRole, OmitReason, ProjectId,
-    SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp, Truncation,
-    WorkBinding, WorkRef,
+    ConversationMessage, Detail, Freshness, IdempotencyKey, MessageRef, MessageRole, OmitReason,
+    ProjectId, SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp,
+    Truncation, WaitHold, WorkBinding, WorkRef,
 };
 use leptos::prelude::*;
 
@@ -232,12 +232,16 @@ struct Info {
     generated_at: Timestamp,
     /// サービスとつながっているか。
     online: bool,
+    /// 利用枠が切れて止まり、枠が戻るのを待っているなら、枠が戻っても続けられないわけ（なければ中は `None`）。
+    limited: Option<Option<WaitHold>>,
 }
 
 impl Info {
     /// 古い値の状態は、事実として出さない。
     fn state_label(&self) -> &'static str {
-        if self.paused_since().is_some() {
+        if self.limited().is_some() {
+            chat::LIMIT_LABEL
+        } else if self.paused_since().is_some() {
             chat::PAUSED_LABEL
         } else if self
             .session
@@ -249,6 +253,16 @@ impl Info {
         } else {
             "未確認"
         }
+    }
+
+    /// 枠が戻るのを待っているか。サービスとつながっていない間は、応答が古くなったら出さない（一時停止と同じ決まり）。
+    fn limited(&self) -> Option<Option<WaitHold>> {
+        self.limited.filter(|_| {
+            self.online
+                || Freshness::Fresh
+                    .for_display(self.generated_at, now())
+                    .is_fresh()
+        })
     }
 
     /// Deck の更新のために一時停止した時刻（[`chat::paused_shown`]）。
@@ -298,6 +312,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 session: session.clone(),
                 generated_at: s.generated_at,
                 online,
+                limited: chat::limit_wait(s, session).map(|waiting| waiting.hold),
             })
         });
         listed.or_else(|| fetched.get().map(|info| Info { online, ..info }))
@@ -441,6 +456,8 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     generated_at: response.generated_at,
                     // 出すときに、今の値で置き換える。
                     online: true,
+                    // 一覧にまだない、起動した直後の会話。
+                    limited: None,
                 }));
             }
             Err(error) => {
@@ -859,7 +876,12 @@ fn SessionHead(
                 .restart_handling
                 .as_ref()
                 .map(|h| agent_list::restart_label(h, now(), utc_offset_secs()));
-            let paused = info.paused_since().map(|since| chat::paused_note(since, info.session.paused_hold, now()));
+            // 更新のあとも、続きは枠が戻ってから頼むので、枠のほうを先に言う。
+            let limited = info.limited().map(chat::limit_note);
+            let paused = info
+                .paused_since()
+                .filter(|_| limited.is_none())
+                .map(|since| chat::paused_note(since, info.session.paused_hold, now()));
             view! {
                 <div class="reading-row">
                     <h2>{name}</h2>
@@ -867,6 +889,9 @@ fn SessionHead(
                     <Chip>{info.state_label()}</Chip>
                 </div>
                 <p class="meta session-facts" data-ui="session-facts">{facts}</p>
+                {limited.map(|text| view! {
+                    <p class="meta session-facts" data-ui="session-limited">{text}</p>
+                })}
                 {paused.map(|text| view! {
                     <p class="meta session-facts" data-ui="session-paused">{text}</p>
                 })}
@@ -1696,7 +1721,8 @@ fn SessionComposer(
                 </div>
             </div>
         </Show>
-        {move || told_late.get().then(|| view! { <p class="hint" role="status">{chat::TELL_NOW_QUEUED}</p> })}
+        // 更新のために止めた会話では、順番待ちの側の文が、いつ渡るかを言う。
+        {move || (told_late.get() && paused.get().is_none()).then(|| view! { <p class="hint" role="status">{chat::TELL_NOW_QUEUED}</p> })}
         {move || ended().then(|| view! { <p class="hint">"このセッションは終わっているので、送れません。続けるときは fork してください。"</p> })}
         {move || {
             let when = if state.get() == Some(SessionState::Queued) {
@@ -1724,6 +1750,7 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
                         session: session.clone(),
                         generated_at: s.generated_at,
                         online,
+                        limited: chat::limit_wait(s, session).map(|waiting| waiting.hold),
                     })
                     .collect::<Vec<_>>()
             })
