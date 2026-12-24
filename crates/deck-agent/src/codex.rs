@@ -33,6 +33,11 @@ use crate::{
     ResumeBinding, SandboxMode, SessionOutput, StartFrom,
 };
 
+#[allow(dead_code)] // 起動へのつなぎ込みは次の段（#90 N6）。それまでは試験だけが呼ぶ。
+mod binary;
+#[allow(dead_code)] // 同上。
+mod launch_inputs;
+
 /// 初版の最低の検証候補（これ未満は不可。新しい版も自動では可にしない）。
 pub const MIN_CODEX_VERSION: (u32, u32, u32) = (0, 177, 4);
 
