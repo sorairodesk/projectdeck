@@ -235,6 +235,17 @@ impl NoticeTarget {
     }
 }
 
+impl PrNotice {
+    /// 知らせの企画か、届け先の Track の企画が、`projects` にあるか。
+    fn concerns(&self, state: &StoredState, projects: &HashSet<ProjectId>) -> bool {
+        let track = match &self.target {
+            NoticeTarget::Pr(pr) => track_of(state, pr),
+            NoticeTarget::Track(id) => state.tracks.iter().find(|t| &t.id == id),
+        };
+        projects.contains(&self.project) || track.is_some_and(|t| projects.contains(&t.project))
+    }
+}
+
 /// 作業の PR の head の CI が通った節目の鍵。
 pub(crate) fn ci_passed_key(item: &GitHubItem, head: &str) -> String {
     format!("ci-passed:{}:{head}", repo_key(item))
@@ -1040,11 +1051,18 @@ impl Service {
             memory.take_new(current)
         };
         self.send_late_checks(&state, now);
+        let removed = self.removed_projects();
         for mut notice in fresh {
             // 落ちた検査を読む（数秒かかる）間に Deck が止まったら、残りの節目は知らせ済みにせず、次の起動の
             // 最初の回に任せる（#875）。
             if self.stopping.load(Ordering::SeqCst) {
                 break;
+            }
+            // 外した企画の分は、知らせ済みにして捨てる（#419）。初めから数えないと、前に知らせた印も消えて、足し直した
+            // ときに昔の知らせがまとめて届く。
+            if notice.concerns(&state, &removed) {
+                lock(&self.pr_notices).mark_seen(&notice.key);
+                continue;
             }
             // 保護中のリポジトリの分は、覚えも回数も変えずに飛ばし、解けたあとの回に知らせる（#773）。
             let repos = notice.target.repos(&state);

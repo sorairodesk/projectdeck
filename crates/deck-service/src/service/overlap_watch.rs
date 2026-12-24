@@ -891,7 +891,7 @@ impl Service {
 
     /// 比べる作業と、比べなかった作業の Track（チェックポイントを戻している、数の上限を超えた）。
     /// 変更を読む場所が設定されていなければ、ない。
-    /// 見張る Track（作業中と Preview の列の、クラウドで動かさないもの）も返す。比べる作業のない Track
+    /// 見張る Track（作業中と Preview の列の、クラウドで動かさず、企画を外していないもの）も返す。比べる作業のない Track
     /// （作業のセッションを閉じた、終わったなど）も、ぶつかりがなくなったとは見なさず、比べなかった
     /// Track に入れる。
     fn overlap_workers(
@@ -907,8 +907,9 @@ impl Service {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let sessions: HashMap<&SessionId, &AgentSession> =
             state.sessions.iter().map(|s| (&s.id, s)).collect();
+        let removed = self.removed_projects();
         for track in state.tracks.iter().filter(|t| watched(t)) {
-            if self.cloud_thread(&track.id).is_some() {
+            if self.cloud_thread(&track.id).is_some() || removed.contains(&track.project) {
                 continue;
             }
             watching.insert(track.id.clone());

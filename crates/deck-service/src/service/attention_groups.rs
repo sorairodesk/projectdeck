@@ -1144,7 +1144,7 @@ impl Service {
             };
             for (dot, asked, text) in notices {
                 let repos = self.repos_of_attention(&asked);
-                self.queue_dot_result(runtime, &dot, repos, text);
+                self.queue_dot_answer(runtime, &dot, repos, text);
             }
             lock(&self.attention_groups).change(|file| {
                 for record in &mut file.conflicts {

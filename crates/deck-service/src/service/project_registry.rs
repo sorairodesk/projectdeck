@@ -1,28 +1,38 @@
-//! 画面から企画を足す（#419）。決まりとファイルの形は [`crate::project_registry`]、ここでは順番とロックを持つ。
+//! 画面から企画を足す・外す（#419）。決まりとファイルの形は [`crate::project_registry`]、ここでは順番とロックを持つ。
 //!
 //! 足す順：GitHub で確かめる → 登録のロックを取り、重なりをもう一度見る → `projects.json` → DB の企画と承認の
 //! 既定 → 共有の一覧 → 取り直しの印。ファイルが正で、書いたあとで落ちても、次の起動の最初の取得が残りを
 //! そろえる。同じ中身をもう一度送っても、残りだけが進む。
 //!
-//! - ロックの順は「登録 → `inner`」。`inner` を持ったまま登録のロックを取らない。
+//! 外す順：動いている作業がないことを見る → `projects.json` → 共有の一覧と、外した企画の一覧 → 待っていた開始と
+//! 承認待ち → DB の「使わない」。「使わない」を最後に書くので、途中で落ちたことが次の起動で分かる
+//! （[`Service::settle_removed_projects`]）。
+//!
+//! 外した企画の Track と作業は DB に残るので、DB を見て動く処理は [`Service::removed_projects`] で飛ばす。飛ばすのは
+//! 出口（bot への知らせ、GitHub の読み取り、会話への知らせ、利用者への判断待ち、作業の開始）で、読む状態からは除かない
+//! （除くと、その Track を待つ別の企画の Track が始まり、知らせ済みの印も消える）。
+//!
+//! - ロックの順は「登録 → `runtime` → `inner`」。`runtime` や `inner` を持ったまま登録のロックを取らない。
 //! - `gh` を呼ぶ間は、どのロックも持たない。
 //! - ファイルは使うたびに読む。手で直せば、起動し直さなくても足せるようになる。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use deck_api::{
     AddProjectRequest, CheckProjectRequest, CheckedRepo, ProjectCheck, RegisteredProject,
-    SuggestedProject, UnusedProject,
+    RemoveProjectRequest, SuggestedProject, UnusedProject,
 };
 use deck_sources::{
     CommandRunner, GhAccounts, GitHubSource, ProjectCatalog, ProjectConfig, RepoLookup,
     look_up_repo,
 };
 
+use super::dot_writes::{DotWrite, dot_requester, is_dot_write};
 use super::*;
 use crate::GhIdentities;
+use crate::coordinator::coordinator_id;
 use crate::project_registry::{
     Around, PROJECTS_FILE, Place, Refusal, RefusalKind, Renamed, Saved, UnusedKind, clean_name,
     missing_repo, parse_repo, place, read, review, same_repo, suggest, suggest_name, write,
@@ -46,6 +56,8 @@ pub struct ProjectRegistry {
     cloned: BTreeSet<String>,
     rules: RepoRules,
     catalog: ProjectCatalog,
+    /// 外した企画。同じ ID が設定のファイルにあれば入らない。ほかのロックを持ったまま、短く取ってよい。
+    removed: RwLock<HashSet<ProjectId>>,
     /// 登録のロック。`projects.json` を読んでから、一覧を入れ替え終わるまで持つ。
     adding: Mutex<()>,
 }
@@ -73,6 +85,7 @@ impl ProjectRegistry {
         }
         Self {
             catalog: ProjectCatalog::new(saved.catalog(&config)),
+            removed: RwLock::new(saved.removed_ids(&config)),
             path,
             config,
             cloned: cloned
@@ -111,6 +124,33 @@ impl ProjectRegistry {
             .filter(|project| !self.has_clone(project.repos.iter().cloned()))
             .map(|project| project.id.clone())
             .collect()
+    }
+
+    fn removed(&self) -> HashSet<ProjectId> {
+        let removed = self.removed.read();
+        removed.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 共有の一覧と外した企画の一覧を、`saved` に合わせる。一覧が変われば `true`。
+    fn show(&self, saved: &Saved) -> bool {
+        *self.removed.write().unwrap_or_else(|e| e.into_inner()) = saved.removed_ids(&self.config);
+        let snapshot = saved.catalog(&self.config);
+        let changed = *self.catalog.snapshot() != snapshot;
+        if changed {
+            self.catalog.replace(snapshot);
+        }
+        changed
+    }
+
+    fn save(&self, saved: &Saved) -> Result<(), ApiError> {
+        if let Err(error) = write(&self.path, saved) {
+            // 名前を変えたあとの同期の失敗でも返るので、中身が新しくなっていれば続ける。
+            if read(&self.path).as_ref() != Ok(saved) {
+                return Err(internal(error));
+            }
+            eprintln!("deck-service: {error}（中身は新しくなっているので続ける）");
+        }
+        Ok(())
     }
 
     fn view(&self, saved: Result<Saved, String>, read_only: Option<String>) -> ProjectRegistryView {
@@ -311,16 +351,10 @@ impl Service {
         // 前の企画の続きは、先に「使う」に戻す。ファイルを先に書くと、間で落ちたときに残った「使わない」が、
         // 利用者が自分で決めたものと見分けられない。
         if in_db.projects.iter().any(|p| p.id == request.id) {
-            self.set_project_active(&request.id, true)?;
+            self.record_project_active(&request.id, true)?;
         }
         saved.put(&request.id, &name, &repo, self.clock.now());
-        if let Err(error) = write(&registry.path, &saved) {
-            // 名前を変えたあとの同期の失敗でも返るので、中身が新しくなっていれば続ける。
-            if read(&registry.path).as_ref() != Ok(&saved) {
-                return Err(internal(error));
-            }
-            eprintln!("deck-service: {error}（中身は新しくなっているので続ける）");
-        }
+        registry.save(&saved)?;
         eprintln!(
             "deck-service: 画面から企画「{}」（{}/{}）を足した",
             request.id, repo.owner, repo.name
@@ -328,9 +362,171 @@ impl Service {
         self.finish_adding(registry, saved)
     }
 
-    /// 企画を外す。外した企画の知らせと取得を止める仕組み（#419 の 1-B2）が入るまでは断る。
-    pub fn remove_project(&self) -> Result<ProjectRegistryView, ApiError> {
-        Err(conflict("企画を外すのは、まだ使えない"))
+    /// 企画を外す。応答は、外したあとの一覧。もう外してあれば、残りだけを進める。
+    ///
+    /// 企画・Track・書類・手元の clone は消さない。使っていない件（設定のファイルに負けた件など）も外せる。
+    pub fn remove_project(
+        &self,
+        request: RemoveProjectRequest,
+    ) -> Result<ProjectRegistryView, ApiError> {
+        let registry = self.registry()?;
+        let id = &request.id;
+        let _adding = lock(&registry.adding);
+        // 作業の開始も `runtime` を持って行うので、動いている作業を見てから外し終わるまでの間に始まらない。
+        let mut runtime = lock(&self.runtime);
+        let mut saved = read(&registry.path).map_err(conflict)?;
+        // 外したことになるか、もう外してあるか。同じ ID が設定のファイルにあれば、その企画は動かし続ける。
+        let was_removed = registry.removed().contains(id);
+        let before = saved.clone();
+        saved
+            .remove(id, &registry.config, self.clock.now())
+            .map_err(ApiError::from)?;
+        let removes = saved.removed_ids(&registry.config).contains(id);
+        if removes && !was_removed {
+            self.check_no_running_work(runtime.as_mut(), id)?;
+        }
+        if saved != before {
+            registry.save(&saved)?;
+            eprintln!("deck-service: 企画「{id}」を外した");
+        }
+        registry.show(&saved);
+        if removes {
+            self.stop_removed_project(runtime.as_mut(), id, !was_removed)
+                .map_err(|error| {
+                    internal(format!(
+                        "外したが、残りを片付けられない。もう一度外すと続きをする: {}",
+                        error.message
+                    ))
+                })?;
+        }
+        Ok(registry.view(Ok(saved), None))
+    }
+
+    /// 外す途中で落ちて残った分を片付ける。`--standby` でない起動のとき、定期の処理より先に呼ぶ。
+    pub fn settle_removed_projects(&self) {
+        let removed = self.removed_projects();
+        if removed.is_empty() {
+            return;
+        }
+        let mut runtime = lock(&self.runtime);
+        for id in removed {
+            if let Err(error) = self.stop_removed_project(runtime.as_mut(), &id, false) {
+                eprintln!(
+                    "deck-service: 外した企画「{id}」の残りを片付けられない: {}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    /// 企画 `id` の作業が動いていれば、会話の名前を並べて断る。待機中の会話は数えない。
+    fn check_no_running_work(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &ProjectId,
+    ) -> Result<(), ApiError> {
+        self.pump_locked(runtime);
+        let state = lock(&self.inner).store.state()?;
+        let running = self.running_sessions(&state);
+        let names: Vec<String> = running
+            .into_iter()
+            .filter(|(_, projects)| projects.contains(id))
+            .map(|(session, _)| match &session.name {
+                Some(name) => format!("「{name}」"),
+                None => format!("ID {}", session.id),
+            })
+            .collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        Err(conflict(format!(
+            "作業の会話が動いているか、答えか順番を待っているので外せない。終わるのを待つか、止めてから外す: {}",
+            names.join("、")
+        )))
+    }
+
+    /// 外した企画の、待っていた開始・続き・承認待ちをやめ、DB の企画を「使わない」にする。外したばかり（`fresh`）で
+    /// なければ、「使わない」になっているのは前に終えたしるしなので、何もしない。`runtime` のロックを持って呼ぶ。
+    fn stop_removed_project(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &ProjectId,
+        fresh: bool,
+    ) -> Result<(), ApiError> {
+        let state = lock(&self.inner).store.state()?;
+        let Some(stored) = state.projects.iter().find(|p| &p.id == id) else {
+            return Ok(());
+        };
+        if !stored.active && !fresh {
+            return Ok(());
+        }
+        self.drop_project_waits(runtime, &state, id);
+        // 枠が戻るのや更新が済むのを待つ会話も、Deck からは続けない。
+        for session in &state.sessions {
+            let mut targets = state.bindings.iter().filter(|b| b.session == session.id);
+            let own = targets.any(|b| project_of(&b.target, &state.tracks) == Some(id));
+            if own && session.role == Some(SessionRole::Work) && !is_ended(session.state) {
+                self.give_up_limit_stop(runtime, &session.id, true);
+            }
+        }
+        self.withdraw_project_asks(&state, id)?;
+        self.record_project_active(id, false)?;
+        Ok(())
+    }
+
+    /// 企画 `id` の bot が開いた開始と送信の承認待ちと、ほかの bot が開いた、この企画の作業の開始の承認待ちを取り下げる。
+    /// 残すと、許可しても断られて閉じられない。
+    fn withdraw_project_asks(&self, state: &StoredState, id: &ProjectId) -> Result<(), ApiError> {
+        let own = coordinator_id(id);
+        let mut inner = lock(&self.inner);
+        let mut asks = Vec::new();
+        for item in state.open_attention.iter().filter(|a| is_dot_write(&a.id)) {
+            let Some(permission) = &item.permission else {
+                continue;
+            };
+            let starts_here = match serde_json::from_str(&permission.input_preview) {
+                Ok(DotWrite::StartSession { track, work, .. }) => {
+                    &work.project == id
+                        || project_of(&BindingTarget::Track(track), &state.tracks) == Some(id)
+                }
+                Ok(DotWrite::SendMessage { .. }) => false,
+                _ => continue,
+            };
+            if starts_here || dot_requester(&mut inner, item)?.as_ref() == Some(&own) {
+                asks.push(item.id.clone());
+            }
+        }
+        self.supersede_owned(&mut inner, |_| true, None, &asks)?;
+        Ok(())
+    }
+
+    /// 外した企画。同じ ID が設定のファイルにあれば入らない。
+    pub(crate) fn removed_projects(&self) -> HashSet<ProjectId> {
+        let registry = self.project_registry.get();
+        registry.map(ProjectRegistry::removed).unwrap_or_default()
+    }
+
+    /// 企画 `id` を外してあるか。ほかのロックを持ったまま呼んでよい。
+    pub(crate) fn is_project_removed(&self, id: &ProjectId) -> bool {
+        self.project_registry.get().is_some_and(|registry| {
+            let removed = registry.removed.read();
+            removed.unwrap_or_else(|e| e.into_inner()).contains(id)
+        })
+    }
+
+    /// `targets` のどれかが外した企画のものなら、新しい会話を断る。
+    pub(super) fn check_not_removed(
+        &self,
+        targets: &[BindingTarget],
+        tracks: &[Track],
+    ) -> Result<(), ApiError> {
+        let mut projects = targets.iter().filter_map(|t| project_of(t, tracks));
+        match projects.find(|id| self.is_project_removed(id)) {
+            Some(id) => Err(conflict(format!(
+                "企画「{id}」は外してあるので、新しく始められない。続けるには、同じ ID とリポジトリで足し直す"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// `saved` の企画を DB と共有の一覧に入れる。もう入っていれば何もしない。登録のロックを持って呼ぶ。
@@ -348,8 +544,7 @@ impl Service {
                 "登録は済んでいるが、まだ画面に出せない。同じ内容でもう一度送ると続きをする: {error}"
             ))
         })?;
-        if *registry.catalog.snapshot() != snapshot {
-            registry.catalog.replace(snapshot);
+        if registry.show(&saved) {
             // 定期の処理が、前の取得から間を置いて取り直す。
             self.works_changed.store(true, Ordering::SeqCst);
         }
@@ -387,12 +582,14 @@ impl Service {
             .any(|choice| choice.project == *id && choice.account.is_some()))
     }
 
-    /// 看板だけの企画（画面から足して、手元の clone がないもの）。
-    pub(super) fn board_only_projects(&self) -> HashSet<ProjectId> {
-        self.project_registry
-            .get()
-            .map(ProjectRegistry::board_only)
-            .unwrap_or_default()
+    /// 作業を始めない企画：外した企画と、看板だけの企画（画面から足して、手元の clone がないもの）。
+    pub(super) fn unstartable_projects(&self) -> HashSet<ProjectId> {
+        let Some(registry) = self.project_registry.get() else {
+            return HashSet::new();
+        };
+        let mut projects = registry.board_only();
+        projects.extend(registry.removed());
+        projects
     }
 }
 
@@ -418,4 +615,31 @@ fn projects_with_tracks(state: &StoredState, repo: &RepoRef) -> Vec<ProjectId> {
     projects.sort();
     projects.dedup();
     projects
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use deck_sources::SystemRunner;
+
+    use super::*;
+
+    /// 企画 `id` を外してある Deck にする。設定のファイルには企画がない。
+    pub(in crate::service) fn remove(service: &Service, id: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = serde_json::json!({"projects": [{
+            "id": id, "name": id, "repos": [{"owner": "o", "name": "r"}],
+            "added_at": "2026-12-22T07:00:00Z", "removed_at": "2026-12-23T07:00:00Z",
+        }]});
+        std::fs::write(dir.path().join(PROJECTS_FILE), entry.to_string()).unwrap();
+        let rules = RepoRules {
+            runner: Arc::new(SystemRunner::reads()),
+            accounts: GhAccounts::default(),
+            identities: GhIdentities::default(),
+            exclude_names: Vec::new(),
+            exclude_dirs: Vec::new(),
+        };
+        let registry = ProjectRegistry::open(dir.path(), Vec::new(), [], rules);
+        service.enable_project_registry(registry).unwrap();
+        assert!(service.is_project_removed(&ProjectId(id.into())));
+    }
 }

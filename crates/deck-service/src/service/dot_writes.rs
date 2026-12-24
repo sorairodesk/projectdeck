@@ -1044,6 +1044,8 @@ impl Service {
                 let args: StartSessionArgs = arguments(input)?;
                 let track = open_track(&state, &args.track)?;
                 check_scope(scope, &track.project)?;
+                // 利用者に承認を聞く前に断る。
+                self.check_not_removed(&[BindingTarget::Track(track.id.clone())], &state.tracks)?;
                 if args.prompt.trim().is_empty() {
                     return Err(invalid("prompt が空"));
                 }
@@ -1508,7 +1510,7 @@ impl Service {
                 &self.via_note(&item.id),
             );
             let repos = self.repos_of_attention(&item);
-            self.queue_dot_result(runtime, &coordinator, repos, report);
+            self.queue_dot_answer(runtime, &coordinator, repos, report);
         }
         closed.map(|(item, _)| item)
     }

@@ -658,6 +658,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut background = Vec::new();
     if !standby {
+        service.settle_removed_projects();
         background = spawn_background(service.clone(), config.intervals());
         background.push(spawn_board_tick(service.clone()));
         if let Some(workspaces) = cleaner {

@@ -1219,3 +1219,30 @@ fn a_failed_check_does_not_bring_back_what_ended_meanwhile() {
     let watch = entry(service, &id).watch.unwrap();
     assert!(watch.pending.is_empty() && watch.retry_at.is_some());
 }
+
+/// 今の設定の企画が分からず、保存の企画を使うときも、外した企画の予定は動かさない（#419）。
+#[test]
+fn a_removed_project_has_no_schedules() {
+    let h = deck();
+    let project = |id: &str| ProjectSummary {
+        id: ProjectId(id.into()),
+        name: id.into(),
+        column: Column::InProgress,
+        active: true,
+        icon_version: None,
+        priority: None,
+        tags: Vec::new(),
+        kinds: Vec::new(),
+        tone: None,
+        hue: None,
+        repos: Vec::new(),
+        updated_at: None,
+    };
+    let state = StoredState {
+        projects: vec![project("deck"), project("other")],
+        ..StoredState::default()
+    };
+    assert_eq!(h.service.schedule_projects(&state), state.projects);
+    super::super::project_registry::tests::remove(&h.service, "deck");
+    assert_eq!(h.service.schedule_projects(&state), state.projects[1..]);
+}

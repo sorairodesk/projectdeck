@@ -301,7 +301,11 @@ impl Service {
                 // 企画の取得（`project_owners`）と同じく、GitHub Projects の owner も数える。
                 let owners = projects
                     .iter()
-                    .filter(|p| project.is_none_or(|id| &p.id == id))
+                    .filter(|p| match project {
+                        Some(id) => &p.id == id,
+                        // 外した企画の owner は、もう読み書きしない（#419）。
+                        None => !self.is_project_removed(&p.id),
+                    })
                     .flat_map(|p| {
                         let repos = p.repos.iter().map(|r| r.owner.as_str());
                         repos.chain(self.boards.get(&p.id).map(|board| board.owner()))
@@ -577,8 +581,28 @@ impl Service {
         self.send_dot_results(runtime, id);
     }
 
-    /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。
+    /// 利用者の答えを dot に知らせる。外した企画の dot にも届ける（[`Self::queue_dot_result`] は捨てる）。
+    pub(crate) fn queue_dot_answer(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &CoordinatorId,
+        repos: Vec<RepoRef>,
+        text: String,
+    ) {
+        self.push_dot_notice(id, repos, text);
+        self.send_dot_results(runtime, id);
+    }
+
+    /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。外した企画の
+    /// dot への知らせは捨てる（#419）。
     pub(crate) fn push_dot_result(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String) {
+        let mut removed = self.removed_projects().into_iter();
+        if !removed.any(|project| &coordinator_id(&project) == id) {
+            self.push_dot_notice(id, repos, text);
+        }
+    }
+
+    fn push_dot_notice(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String) {
         if let Some(entry) = lock(&self.dots).get_mut(id) {
             entry.results.push_back(DotNotice {
                 id: self.next_dot_notice.fetch_add(1, Ordering::SeqCst),

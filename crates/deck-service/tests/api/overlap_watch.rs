@@ -30,7 +30,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// `places` の下に、`shared.rs` を両方で変えた2つの worktree を作る（`one` と `two`）。
-fn worktrees(places: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn worktrees(places: &Path) -> (PathBuf, PathBuf) {
     let one = places.join("one");
     let two = places.join("two");
     std::fs::create_dir(&one).unwrap();

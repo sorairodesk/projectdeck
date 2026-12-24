@@ -423,11 +423,13 @@ impl Service {
     /// Issue・PR・CI が変わったかを条件付きリクエストで調べ、変わっていれば作業を取り直す。
     /// 取り直しは `REFRESH_MIN_SECS` より詰めない。
     pub fn poll_github_changes(&self) -> Result<(), StoreError> {
+        let removed = self.removed_projects();
         let heads: Vec<_> = lock(&self.inner)
             .store
             .state()?
             .works
             .into_iter()
+            .filter(|work| !removed.contains(&work.work.project))
             .filter_map(|work| {
                 let pr = work.pr?;
                 let open = matches!(pr.state, PrState::Draft | PrState::Open);

@@ -8,6 +8,7 @@
 //! - 外した企画は `removed_at` を書いて残す。同じ ID で足すと、前の記録の続きになる。
 //! - 前の版はこのファイルを読まないので、版を戻しても壊れない。
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -209,7 +210,12 @@ impl Saved {
             }
             seen.push(&entry.id);
             if let Some(winner) = config.iter().find(|p| same_id(&p.id, &entry.id)) {
-                let reason = format!("設定のファイルに同じ ID の企画「{}」がある", winner.id);
+                let mut reason = format!("設定のファイルに同じ ID の企画「{}」がある", winner.id);
+                if entry.removed_at.is_some() {
+                    reason.push_str(
+                        "（外したあとに設定のファイルへ書いた企画は、企画の設定で「使う」に戻す）",
+                    );
+                }
                 unused(id, UnusedKind::ConfigWins, reason);
                 continue;
             }
@@ -241,6 +247,12 @@ impl Saved {
             out.active.push(entry);
         }
         out
+    }
+
+    /// 外した企画。
+    pub(crate) fn removed_ids(&self, config: &[ProjectConfig]) -> HashSet<ProjectId> {
+        let removed = self.resolve(config).removed;
+        removed.into_iter().map(|entry| entry.id.clone()).collect()
     }
 
     /// 設定のファイルの企画に、使う件を足した一覧。
@@ -281,17 +293,29 @@ impl Saved {
         entry.repos = vec![own];
     }
 
-    /// 企画を外す。もう外してあれば、前の時刻のまま。足した企画になければ `false`。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "外す API（#419 の1段目の残り）で使う")
-    )]
-    pub(crate) fn remove(&mut self, id: &ProjectId, now: Timestamp) -> bool {
-        let Some(entry) = self.entry_mut(id) else {
-            return false;
-        };
-        entry.removed_at.get_or_insert(now);
-        true
+    /// 企画を外す。もう外してあれば、前の時刻のまま。使わずに残している件も、読めれば外せる。
+    pub(crate) fn remove(
+        &mut self,
+        id: &ProjectId,
+        config: &[ProjectConfig],
+        now: Timestamp,
+    ) -> Result<(), Refusal> {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.removed_at.get_or_insert(now);
+            return Ok(());
+        }
+        let mut unused = self.resolve(config).unused.into_iter();
+        Err(if config.iter().any(|p| same_id(&p.id, id)) {
+            Refusal::conflict(format!(
+                "企画「{id}」は設定のファイルにあるので、画面からは外せない。ファイルから消して Deck を起動し直す"
+            ))
+        } else if unused.any(|item| item.id == id.0) {
+            Refusal::conflict(format!(
+                "企画「{id}」は {PROJECTS_FILE} で使えない件になっている。ファイルを直してから外す"
+            ))
+        } else {
+            Refusal::invalid(format!("画面から足した企画に「{id}」はない"))
+        })
     }
 
     /// `id` の、形の合う最初の件（大文字と小文字は区別しない）。[`Saved::resolve`] は、同じ ID ではこれだけを見る。

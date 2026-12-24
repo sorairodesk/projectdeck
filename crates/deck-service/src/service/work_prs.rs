@@ -206,13 +206,15 @@ fn claim(
 }
 
 /// 書いている作業セッション（知らせの届け先と同じ）がいる、保存で開いている PR。1つの PR が複数の
-/// 作業に対応していても1つにする。
+/// 作業に対応していても1つにする。`removed` は外した企画で、その作業は見ない（#419）。
 fn watched_prs(
     state: &StoredState,
+    removed: &HashSet<ProjectId>,
     rev: impl Fn(&SessionId) -> Result<Option<Rev>, StoreError>,
 ) -> Result<Vec<Watched>, StoreError> {
     let mut watched: Vec<Watched> = Vec::new();
-    for work in &state.works {
+    let works = state.works.iter();
+    for work in works.filter(|work| !removed.contains(&work.work.project)) {
         let Some(pr) = work.pr.as_ref().filter(|pr| is_open(pr.state)) else {
             continue;
         };
@@ -248,7 +250,9 @@ impl Service {
         let watched = {
             let inner = lock(&self.inner);
             let state = inner.store.state()?;
-            watched_prs(&state, |id| inner.store.session_rev(id))?
+            watched_prs(&state, &self.removed_projects(), |id| {
+                inner.store.session_rev(id)
+            })?
         };
         let due: Vec<Watched> = {
             let mut watch = lock(&self.work_prs);

@@ -15,8 +15,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use deck_api::{
-    ApiError, ApiErrorHint, BindingTarget, ProjectId, SessionId, StartWait, Timestamp, Track,
-    is_plain_id,
+    AgentSession, ApiError, ApiErrorHint, BindingTarget, ProjectId, SessionId, StartWait,
+    Timestamp, Track, is_plain_id,
 };
 use deck_store::StoredState;
 use serde_json::{Map, Value};
@@ -254,16 +254,27 @@ impl StartPolicy {
     }
 }
 
-/// 企画ごとの、動いている作業の会話の数。だれが始めたかは問わない。
+/// 企画ごとの、動いている作業の会話の数。だれが始めたかは問わない。Issue と Track の両方に紐づいていても1件。
+pub(super) fn count_by_project(
+    running: &[(&AgentSession, HashSet<&ProjectId>)],
+) -> BTreeMap<ProjectId, u32> {
+    let mut counts = BTreeMap::new();
+    for project in running.iter().flat_map(|(_, projects)| projects) {
+        *counts.entry((*project).clone()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// 動いている作業の会話と、その企画。
 ///
 /// 数えるのは、枠を使っているもの（[`work_slots::takes_slot`]）、紐づけてから [`STARTING_SECS`] 秒の間で
 /// 終わっていないもの（状態がまだ届いていないことがある）、版の切り替えで止まって、すぐ続きを頼むもの（`to_continue`）。
-pub(super) fn running_by_project(
-    state: &StoredState,
+pub(super) fn running<'a>(
+    state: &'a StoredState,
     background: &HashSet<SessionId>,
     to_continue: &HashSet<SessionId>,
     now: Timestamp,
-) -> BTreeMap<ProjectId, u32> {
+) -> Vec<(&'a AgentSession, HashSet<&'a ProjectId>)> {
     let mut starting = HashSet::new();
     let mut projects: BTreeMap<&SessionId, HashSet<&ProjectId>> = BTreeMap::new();
     for binding in &state.bindings {
@@ -278,21 +289,16 @@ pub(super) fn running_by_project(
                 .insert(project);
         }
     }
-    let mut running = BTreeMap::new();
-    for session in &state.sessions {
+    let counted = |session: &&AgentSession| {
         let id = &session.id;
         let work = session.role == Some(deck_api::SessionRole::Work) && !is_ended(session.state);
-        let counted = work_slots::takes_slot(session, background)
-            || (work && (starting.contains(id) || to_continue.contains(id)));
-        if !counted {
-            continue;
-        }
-        // Issue と Track の両方に紐づいていても1件。
-        for project in projects.get(id).into_iter().flatten() {
-            *running.entry((*project).clone()).or_insert(0) += 1;
-        }
-    }
+        work_slots::takes_slot(session, background)
+            || (work && (starting.contains(id) || to_continue.contains(id)))
+    };
+    let running = state.sessions.iter().filter(counted);
     running
+        .map(|session| (session, projects.remove(&session.id).unwrap_or_default()))
+        .collect()
 }
 
 /// 始める順に並べる値。優先度（ないものは後ろ）、作った時刻、ID。保存してある値だけで決まるので、再起動しても
@@ -366,9 +372,8 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use deck_api::{
-        AgentSession, BindingTarget, Column, Freshness, HostId, IssueNumber, OwnedProcess,
-        Ownership, Priority, Provider, RepoRef, SessionRole, SessionState, TrackId, WorkBinding,
-        WorkRef,
+        BindingTarget, Column, Freshness, HostId, IssueNumber, OwnedProcess, Ownership, Priority,
+        Provider, RepoRef, SessionRole, SessionState, TrackId, WorkBinding, WorkRef,
     };
 
     use super::super::bot_control::fenced;
@@ -624,7 +629,7 @@ mod tests {
             ],
         );
         let background = HashSet::from([SessionId("dev-server".into())]);
-        let running = running_by_project(&state, &background, &HashSet::new(), at(1_000));
+        let running = count_by_project(&running(&state, &background, &HashSet::new(), at(1_000)));
         assert_eq!(
             running,
             BTreeMap::from([(project("p"), 3), (project("q"), 1)])
@@ -650,7 +655,7 @@ mod tests {
         );
         let none = HashSet::new();
         let count = |to_continue: &HashSet<SessionId>, secs| {
-            let running = running_by_project(&state, &none, to_continue, at(secs));
+            let running = count_by_project(&running(&state, &none, to_continue, at(secs)));
             running.get(&project("p")).copied().unwrap_or(0)
         };
         assert_eq!(count(&none, 100 + STARTING_SECS - 1), 1);

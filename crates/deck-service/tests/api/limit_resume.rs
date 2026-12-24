@@ -32,7 +32,7 @@ async fn alone() -> (Harness, Router) {
     (h, app)
 }
 
-fn asked(h: &Harness, id: &SessionId) -> usize {
+pub(crate) fn asked(h: &Harness, id: &SessionId) -> usize {
     sent_to(h, id, TEXT)
 }
 
@@ -65,7 +65,7 @@ pub(crate) async fn cancel(h: &Harness, id: &SessionId) -> Response {
 }
 
 /// dot が始めた作業が、1時間後に戻る枠切れで止まっている。
-async fn stopped() -> (Harness, Router, SessionId) {
+pub(crate) async fn stopped() -> (Harness, Router, SessionId) {
     let (h, app) = alone().await;
     let id = started(&h, &app, 1, "opus").await;
     stop_by_limit(&h, &id, "t1");

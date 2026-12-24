@@ -1,4 +1,4 @@
-//! 画面から企画を足すところ（#419）。
+//! 画面から企画を足す・外すところ（#419）。
 //!
 //! 足した企画は `<data_dir>/projects.json` に残り、起動し直さずに看板へ出る。設定のファイル（`config.json`）の
 //! 企画は変えられず、同じ ID か同じリポジトリがあれば設定のファイルが勝つ。
@@ -11,14 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ProjectId, RepoRef, Timestamp};
 
-/// パス。足したときの応答は、足したあとの [`ProjectRegistry`]。
+/// パス。足す・外すの応答は、そのあとの [`ProjectRegistry`]。
 pub mod project_registry_paths {
     /// 足した企画の一覧（`GET`）と、足す（`POST`、本文は [`super::AddProjectRequest`]）。
     pub const PROJECT_REGISTRY: &str = "/v2/project-registry";
     /// 足す前に確かめる（`POST`、本文は [`super::CheckProjectRequest`]、応答は [`super::ProjectCheck`]）。
     /// 何も書かない。
     pub const CHECK: &str = "/v2/project-registry/check";
-    /// 外す（`POST`）。まだ使えず、いつも断る。
+    /// 外す（`POST`、本文は [`super::RemoveProjectRequest`]）。
     pub const REMOVE: &str = "/v2/project-registry/remove";
 }
 
@@ -124,4 +124,12 @@ pub struct AddProjectRequest {
     pub repo: String,
     /// 確かめたときの名義（[`ProjectCheck::login`]）。今の名義と違えば断る。
     pub expected_login: String,
+}
+
+/// 企画を外す。企画・Track・書類・手元の clone は残り、同じ ID とリポジトリで足すと続きになる。もう外してあれば、
+/// 足りない所だけを進めて、同じ応答を返す。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveProjectRequest {
+    pub id: ProjectId,
 }

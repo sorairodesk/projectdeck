@@ -464,6 +464,22 @@ fn open_work_prs(state: &StoredState) -> HashMap<String, OpenPr> {
         .collect()
 }
 
+/// 外した企画（`removed`）の作業だけが持つ PR（[`repo_key`]）。
+fn prs_of_removed(state: &StoredState, removed: &HashSet<ProjectId>) -> HashSet<String> {
+    let (gone, live): (Vec<_>, Vec<_>) = state
+        .works
+        .iter()
+        .partition(|w| removed.contains(&w.work.project));
+    let key = |w: &WorkSummary| {
+        let pr = w.pr.as_ref()?;
+        let item = GitHubItem::new(w.work.repo.clone(), IssueNumber(pr.number));
+        Some(repo_key(&item))
+    };
+    let live: HashSet<String> = live.into_iter().filter_map(key).collect();
+    let gone = gone.into_iter().filter_map(key);
+    gone.filter(|key| !live.contains(key)).collect()
+}
+
 /// 直しの知らせをどうするか。
 pub(crate) enum FixGo {
     /// 送る。本文に足す文と、何回目の知らせか（送信の再送の鍵に入れる）。
@@ -526,10 +542,12 @@ impl Service {
     ///   知らせるようにする。判断待ちを開けなかった止めは、開き直す。
     /// - 検査が出そろわないうちに知らせた head は、検査を読み直し、出そろったら前の head と比べる。
     /// - どの記録からも指されていない、開いている止めの判断待ちは失効させる。
+    /// - 外した企画の PR は、足し直すまで記録も判断待ちもそのままにして、検査も読まない（#419）。
     ///
     /// ロックを持たずに呼ぶ。
     pub(super) fn sweep_fix_loops(&self, state: &StoredState, now: Timestamp) {
         let prs = open_work_prs(state);
+        let paused = prs_of_removed(state, &self.removed_projects());
         let reads_checks = self.reads_checks();
         let secs = now.unix_secs();
         let mut close: Vec<String> = Vec::new();
@@ -539,7 +557,7 @@ impl Service {
         {
             let mut memory = lock(&self.pr_notices);
             let keys: Vec<String> = memory.loops().keys().cloned().collect();
-            for key in keys {
+            for key in keys.into_iter().filter(|key| !paused.contains(key)) {
                 let pr = prs.get(&key);
                 let reset = match pr {
                     None => true,

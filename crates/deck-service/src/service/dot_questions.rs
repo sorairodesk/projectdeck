@@ -800,7 +800,7 @@ impl Service {
     pub(super) fn deliver_dot_answer(&self, runtime: &mut dyn AgentRuntime, item: &AttentionItem) {
         if let Some((coordinator, text)) = self.dot_answer_notice(item) {
             let repos = self.repos_of_attention(item);
-            self.queue_dot_result(runtime, &coordinator, repos, text);
+            self.queue_dot_answer(runtime, &coordinator, repos, text);
         }
     }
 
