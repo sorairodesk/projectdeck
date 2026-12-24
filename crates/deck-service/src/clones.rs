@@ -47,6 +47,15 @@ const SHORT_LIMIT: Duration = Duration::from_secs(60);
 const NO_HELPER: &str = "credential.https://github.com.helper=";
 const GH_HELPER: &str = "credential.https://github.com.helper=!gh auth git-credential";
 
+/// どの git にも付ける。clone の設定とフックは、作業のセッションが入れた道具（lefthook など）が書き足すことがある。
+/// サービスから動かさない（`gh` のアカウントを渡しているのと、フックの作ったファイルで更新が止まるため）。
+const QUIET_GIT: [&str; 4] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+];
+
 /// 失敗の文に入れる、コマンドの出力の長さ。
 const REASON_CHARS: usize = 300;
 
@@ -285,9 +294,14 @@ impl Clones {
 
     /// 用意できている `targets` を、`origin` の今の中身まで進める。bot が読むのはこの中身なので、定期的に呼ぶ。
     /// 進められないものは触らず、ログに出す。前の回がまだ終わっていなければ、何もしない。
-    pub(crate) fn refresh(&self, targets: &[CloneTarget]) {
-        if !self.lock().begun {
-            return;
+    pub(crate) fn refresh(self: &Arc<Self>, targets: &[CloneTarget]) {
+        {
+            let mut state = self.lock();
+            if !state.begun {
+                return;
+            }
+            // 前にスレッドを起こせなかった分が残っていれば、ここで始める。
+            self.wake(&mut state);
         }
         let _turn = match self.refreshing.try_lock() {
             Ok(turn) => turn,
@@ -353,7 +367,7 @@ impl Clones {
             .spawn(move || clones.work())
         {
             Ok(_) => state.working = true,
-            // 次に頼まれたときに、また起こす。
+            // 次に頼まれたときか、更新のときに、また起こす。
             Err(error) => eprintln!("deck-service: clone を作るスレッドを起こせない: {error}"),
         }
     }
@@ -459,13 +473,16 @@ impl Clones {
         }
         args.extend(["-c", NO_HELPER, "-c", GH_HELPER, "--", &url, clone_text]);
         self.run(repo, "git", &args, CLONE_LIMIT, true)?;
-        self.git(repo, &clone, &["rev-parse", "--verify", "--quiet", "HEAD"])
-            .map_err(|_| "まだコミットがない。最初のコミットを入れてから、もう一度用意する")?;
-        if let Some(base) = base
-            && self.branch(repo, &clone).ok().as_ref() != Some(base)
-        {
-            // 同じ名前のタグしかないと、`--branch` はタグを取り出す。
-            return Err(format!("枝 {base} がない"));
+        let list = ["for-each-ref", "--format=%(refname)"];
+        if self.git(repo, &clone, &list)?.is_empty() {
+            return Err("まだコミットがない。最初のコミットを入れてから、もう一度用意する".into());
+        }
+        if let Some(base) = base {
+            // 同じ名前のタグしかないと、`--branch` はタグを取り出し、手元の枝はできない。
+            let made = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
+            if self.git(repo, &clone, &made)?.trim() != format!("refs/heads/{base}") {
+                return Err(format!("枝 {base} がない"));
+            }
         }
         // clone だけできて、作業の開始が毎回時間切れになるのを、先に見つける。
         let add = [
@@ -478,26 +495,28 @@ impl Clones {
         self.git(repo, &clone, &["worktree", "remove", "--force", trial_text])?;
         let parent = place.parent().ok_or("clone の置き場所の親がない")?;
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        sync(&clone);
         fs::rename(&clone, place).map_err(|error| format!("{}: {error}", place.display()))
     }
 
     fn refresh_one(&self, target: &CloneTarget) -> Result<(), String> {
         let repo = &target.repo;
         let clone = self.path(repo)?;
-        let fetch = ["-C", text(&clone)?, "fetch", "--quiet", "origin"];
-        self.run(repo, "git", &fetch, FETCH_LIMIT, true)?;
+        // `--prune` がないと、枝 `a` が消えて `a/b` ができたときに、失敗し続ける。
+        let fetch = ["-C", text(&clone)?, "fetch", "--quiet", "--prune", "origin"];
+        let fetched = self.run(repo, "git", &fetch, FETCH_LIMIT, true);
         let base = match &target.base {
             Some(base) => base.clone(),
             None => {
                 // 手元の origin/HEAD は clone したときのままなので、聞き直す。
                 self.git(repo, &clone, &["remote", "set-head", "origin", "--auto"])?;
-                let head = ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"];
+                let head = ["symbolic-ref", "refs/remotes/origin/HEAD"];
                 let head = self.git(repo, &clone, &head)?;
-                let name = head.trim().strip_prefix("origin/").unwrap_or_default();
-                if !valid_branch(name) {
-                    return Err(format!("既定のブランチの名前 {name:?} は使えない"));
-                }
-                name.to_string()
+                let name = head.trim().strip_prefix("refs/remotes/origin/");
+                // 名前だけを引数に渡す所があるので、オプションに読める名前は使わない。
+                name.filter(|name| !name.is_empty() && !name.starts_with('-'))
+                    .ok_or_else(|| format!("既定のブランチの名前 {head:?} は使えない"))?
+                    .to_string()
             }
         };
         if !self
@@ -506,9 +525,12 @@ impl Clones {
         {
             return Err("clone の中に変更があるので、触らない".into());
         }
-        if self.branch(repo, &clone).ok().as_ref() != Some(&base) {
-            let local = format!("refs/heads/{base}");
-            let remote = format!("origin/{base}");
+        let local = format!("refs/heads/{base}");
+        let remote = format!("refs/remotes/origin/{base}");
+        // 枝の上にいなければ、ここで失敗にして触らない（どの枝にもないコミットを見失わないため）。`--short` は、
+        // 同じ名前のタグがあると違う形を返すので使わない。
+        let now = self.git(repo, &clone, &["symbolic-ref", "HEAD"])?;
+        if now.trim() != local {
             let known = ["rev-parse", "--verify", "--quiet", &local];
             if self.git(repo, &clone, &known).is_ok() {
                 self.git(repo, &clone, &["switch", "--quiet", &base])?;
@@ -517,15 +539,9 @@ impl Clones {
                 self.git(repo, &clone, &new)?;
             }
         }
-        let latest = format!("refs/remotes/origin/{base}");
-        self.git(repo, &clone, &["merge", "--quiet", "--ff-only", &latest])
-            .map(|_| ())
-    }
-
-    /// 今の枝。枝の上にいなければ `Err`。
-    fn branch(&self, repo: &RepoRef, clone: &Path) -> Result<String, String> {
-        self.git(repo, clone, &["symbolic-ref", "--short", "HEAD"])
-            .map(|name| name.trim().to_string())
+        self.git(repo, &clone, &["merge", "--quiet", "--ff-only", &remote])?;
+        // 一部の枝を取れなくても、起点の枝は進める。
+        fetched.map(|_| ())
     }
 
     /// `clone` の中で、すぐ終わる git を動かす。途中で止めると半端な状態が残るので、サービスを止めるときも待つ。
@@ -551,9 +567,14 @@ impl Clones {
             ("GIT_ASKPASS", OsStr::new("")),
         ];
         env.extend(account.map(|dir| (GH_CONFIG_DIR, dir.as_os_str())));
+        let mut full = Vec::new();
+        if program == "git" {
+            full.extend(QUIET_GIT);
+        }
+        full.extend_from_slice(args);
         let output = self
             .host
-            .run(program, args, &env, limit, stop)
+            .run(program, &full, &env, limit, stop)
             .map_err(|error| error.to_string())?;
         if output.code == Some(0) {
             return Ok(output.stdout);
@@ -581,6 +602,16 @@ fn worktree_git_dir(worktree: &Path) -> Option<PathBuf> {
     let link = fs::read_to_string(worktree.join(".git")).ok()?;
     let dir = link.strip_prefix("gitdir:")?.trim();
     fs::canonicalize(worktree.join(dir)).ok()
+}
+
+/// 中身をディスクに書き切る。名前を変えたあとに電源が落ちて、欠けた clone が用意できたものに見えないように。
+fn sync(dir: &Path) {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = fs::File::open(dir).and_then(|dir| Ok(rustix::fs::syncfs(dir)?)) {
+        eprintln!("deck-service: {} を書き切れない: {error}", dir.display());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
 }
 
 /// 作りかけを消す。時間切れで止めた git の子が、まだ少し書いていることがあるので、何回か試す。残ったら、次の

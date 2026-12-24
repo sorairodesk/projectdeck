@@ -9,7 +9,12 @@ use super::*;
 /// 本物の git の代わりに答えるか、本物に任せる（`None`）か。
 type Hook = Box<dyn Fn(&[&str]) -> Option<Result<CommandOutput, SourceError>> + Send + Sync>;
 
-type Call = (String, Vec<(String, String)>);
+struct Call {
+    line: String,
+    env: Vec<(String, String)>,
+    limit: Duration,
+    stop: bool,
+}
 
 /// `https://github.com/` を手元のフォルダに読み替えて、本物の git を動かす。`gh` は大きさだけを答える。
 struct FakeHost {
@@ -17,7 +22,6 @@ struct FakeHost {
     size_kib: AtomicU64,
     free_mib: AtomicU64,
     hook: Mutex<Option<Hook>>,
-    /// 動かしたコマンドと、渡した環境。
     calls: Mutex<Vec<Call>>,
 }
 
@@ -28,14 +32,19 @@ impl Host for Arc<FakeHost> {
         args: &[&str],
         env: &[(&str, &OsStr)],
         limit: Duration,
-        _stop: bool,
+        stop: bool,
     ) -> Result<CommandOutput, SourceError> {
         let shown = env
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
             .collect();
         let line = format!("{program} {}", args.join(" "));
-        self.calls.lock().unwrap().push((line, shown));
+        self.calls.lock().unwrap().push(Call {
+            line,
+            env: shown,
+            limit,
+            stop,
+        });
         if program == "gh" {
             return Ok(CommandOutput {
                 code: Some(0),
@@ -82,7 +91,7 @@ impl FakeHost {
 
     fn count(&self, word: &str) -> usize {
         let calls = self.calls.lock().unwrap();
-        calls.iter().filter(|(line, _)| line.contains(word)).count()
+        calls.iter().filter(|call| call.line.contains(word)).count()
     }
 }
 
@@ -206,7 +215,7 @@ fn makes_a_clone_that_keeps_using_gh_for_its_login() {
     // 試しに作った作業の場所と、作りかけは残らない。
     assert_eq!(sh(&clone, "git worktree list | wc -l").trim(), "1");
     assert!(f.temps().is_empty());
-    for (line, env) in &*f.host.calls.lock().unwrap() {
+    for Call { line, env, .. } in &*f.host.calls.lock().unwrap() {
         for (name, value) in [
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_ASKPASS", ""),
@@ -221,7 +230,7 @@ fn makes_a_clone_that_keeps_using_gh_for_its_login() {
     // もうあるものは、作り直さない。
     let state = f.clones.request(target("own/App", None));
     assert_eq!(state, CloneState::Ready);
-    assert_eq!(f.host.count("git clone"), 1);
+    assert_eq!(f.host.count(" clone --quiet"), 1);
 }
 
 #[test]
@@ -236,7 +245,7 @@ fn runs_commands_and_measures_the_disk_of_this_pc() {
 #[test]
 fn a_failure_leaves_nothing_and_can_be_tried_again() {
     /// どこで失敗するか。
-    const STEPS: [&str; 3] = ["clone", "worktree add", "rev-parse"];
+    const STEPS: [&str; 3] = [" clone --quiet", "worktree add", "for-each-ref"];
     for step in STEPS {
         let f = Fixture::new();
         f.origin("o/r");
@@ -244,7 +253,7 @@ fn a_failure_leaves_nothing_and_can_be_tried_again() {
             if !args.join(" ").contains(step) {
                 return None;
             }
-            if step == "clone" {
+            if step.contains("clone") {
                 // 途中まで書いたところで、時間切れになった。
                 let half = Path::new(args.last().unwrap());
                 fs::create_dir_all(half.join(".git/objects")).unwrap();
@@ -305,7 +314,7 @@ fn does_nothing_until_begun_and_then_cleans_up_and_makes_what_is_missing() {
     f.clones.begin(both.to_vec());
     assert_eq!(f.settled(&repo("o/a")), CloneState::Ready);
     assert!(f.temps().is_empty());
-    assert_eq!(f.host.count("git clone"), 1, "ある方は作らない");
+    assert_eq!(f.host.count(" clone --quiet"), 1, "ある方は作らない");
 }
 
 #[test]
@@ -316,7 +325,7 @@ fn makes_one_at_a_time() {
     let most = Arc::new(AtomicUsize::new(0));
     let (now, max) = (Arc::clone(&running), Arc::clone(&most));
     f.host.hook(move |args| {
-        if args[0] != "clone" {
+        if !args.contains(&"clone") {
             return None;
         }
         max.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
@@ -332,7 +341,7 @@ fn makes_one_at_a_time() {
         failed(f.settled(&repo(name)));
     }
     assert_eq!(most.load(SeqCst), 1);
-    assert_eq!(f.host.count("git clone"), 3);
+    assert_eq!(f.host.count(" clone --quiet"), 3);
 }
 
 #[test]
@@ -347,7 +356,7 @@ fn a_waiting_one_can_be_changed_or_cancelled() {
     assert_eq!(f.clones.state(&repo("o/b")), CloneState::Missing);
     f.clones.begin(Vec::new());
     assert_eq!(f.settled(&repo("o/b")), CloneState::Missing);
-    assert_eq!(f.host.count("git clone"), 1);
+    assert_eq!(f.host.count(" clone --quiet"), 1);
     assert_eq!(f.host.count("--branch develop"), 1);
 }
 
@@ -371,7 +380,7 @@ fn says_why_it_cannot_make_one() {
     assert!(f.temps().is_empty());
 
     // 10 GiB と、リポジトリの大きさの2倍。
-    let clones = f.host.count("git clone");
+    let clones = f.host.count(" clone --quiet");
     f.host.size_kib.store(1024 * 1024, SeqCst);
     f.host.free_mib.store(12 * 1024 - 1, SeqCst);
     let low = why(target("o/r", None));
@@ -379,7 +388,7 @@ fn says_why_it_cannot_make_one() {
         low.contains("空きが足りない") && low.contains("12.0 GiB"),
         "{low}"
     );
-    assert_eq!(f.host.count("git clone"), clones, "始めない");
+    assert_eq!(f.host.count(" clone --quiet"), clones, "始めない");
     f.host.free_mib.store(12 * 1024, SeqCst);
     f.clones.request(target("o/r", None));
     assert_eq!(f.settled(&repo("o/r")), CloneState::Ready);
@@ -451,6 +460,10 @@ fn follows_the_origin_but_leaves_changes_alone() {
         assert_eq!((read(), sh(&clone, "git rev-parse HEAD")), before);
         sh(&clone, back);
     }
+    // 枝の上にいないときも、触らない。
+    sh(&clone, "git checkout -q --detach");
+    f.clones.refresh(std::slice::from_ref(&target));
+    assert_eq!(read(), "dev");
     // 早送りできないコミットがあるときも、触らない。
     sh(
         &clone,
@@ -530,4 +543,125 @@ fn only_added_projects_in_use_get_a_clone() {
         targets(&saved, &config, &configured),
         [target("O/plain", None), target("O/based", Some("develop"))]
     );
+}
+
+#[test]
+fn a_tag_with_the_same_name_does_not_hide_the_branch() {
+    let f = Fixture::new();
+    let origin = f.origin("o/r");
+    sh(&origin, "git tag develop && git tag main");
+    let mut target = target("o/r", Some("develop"));
+    let clone = f.made(&target);
+    sh(
+        &origin,
+        "git checkout -q refs/heads/main && git switch -q main && echo 2 > a",
+    );
+    commit(&origin, "second");
+    target.base = None;
+    f.clones.refresh(std::slice::from_ref(&target));
+    assert_eq!(sh(&clone, "git symbolic-ref HEAD"), "refs/heads/main");
+    assert_eq!(fs::read_to_string(clone.join("a")).unwrap(), "2\n");
+}
+
+#[test]
+fn other_branches_do_not_stop_the_refresh() {
+    let f = Fixture::new();
+    let origin = f.origin("o/r");
+    sh(&origin, "git branch release");
+    let target = target("o/r", Some("main"));
+    let clone = f.made(&target);
+    let next = |text: &str| {
+        sh(&origin, &format!("echo {text} > a"));
+        commit(&origin, text);
+        f.clones.refresh(std::slice::from_ref(&target));
+        fs::read_to_string(clone.join("a"))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    sh(&origin, "git branch -D release && git branch release/1.0");
+    assert_eq!(next("2"), "2");
+    // 取れない枝があっても、取れた分までは進める。
+    f.host.hook(|args| {
+        args.contains(&"fetch")
+            .then(|| Err(SourceError::Failed("一部を取れない".into())))
+    });
+    sh(&origin, "echo 3 > a");
+    commit(&origin, "3");
+    sh(
+        &clone,
+        &format!(
+            "git fetch -q '{}' main:refs/remotes/origin/main",
+            origin.display()
+        ),
+    );
+    let why = f.clones.refresh_one(&target).unwrap_err();
+    assert!(why.contains("一部を取れない"), "{why}");
+    assert_eq!(fs::read_to_string(clone.join("a")).unwrap(), "3\n");
+    // 起点の枝がなくなったら、知らせる。
+    f.host.no_hook();
+    sh(&origin, "git checkout -q develop && git branch -D main");
+    assert!(f.clones.refresh_one(&target).is_err());
+}
+
+#[test]
+fn hooks_in_the_clone_do_not_run() {
+    let f = Fixture::new();
+    let origin = f.origin("o/r");
+    let target = target("o/r", Some("main"));
+    let clone = f.made(&target);
+    for hook in ["post-merge", "post-checkout", "reference-transaction"] {
+        sh(
+            &clone,
+            &format!(
+                "echo '#!/bin/sh\necho ran > ../hooked' > .git/hooks/{hook}; chmod +x .git/hooks/{hook}"
+            ),
+        );
+    }
+    sh(&clone, "git config core.fsmonitor 'touch ../hooked; false'");
+    sh(&origin, "echo 2 > a");
+    commit(&origin, "second");
+    f.clones.refresh_one(&target).unwrap();
+    assert_eq!(fs::read_to_string(clone.join("a")).unwrap(), "2\n");
+    let hooked = clone.parent().unwrap().join("hooked");
+    assert!(!hooked.exists());
+    // 偽物でないことを確かめる。
+    sh(
+        &clone,
+        "git config --unset core.fsmonitor; git checkout -q --detach",
+    );
+    assert!(hooked.exists());
+}
+
+#[test]
+fn long_reads_stop_with_the_service_and_local_writes_do_not() {
+    let f = Fixture::new();
+    f.origin("o/r");
+    let target = target("o/r", None);
+    f.made(&target);
+    f.clones.refresh_one(&target).unwrap();
+    for (word, limit, stop) in [
+        (" clone --quiet", CLONE_LIMIT, true),
+        ("worktree add", WORKTREE_LIMIT, true),
+        (" fetch ", FETCH_LIMIT, true),
+        (" merge ", SHORT_LIMIT, false),
+    ] {
+        let calls = f.host.calls.lock().unwrap();
+        let call = calls.iter().find(|call| call.line.contains(word)).unwrap();
+        assert_eq!((call.limit, call.stop), (limit, stop), "{word}");
+    }
+}
+
+#[test]
+fn a_refresh_does_not_overlap_the_one_before() {
+    let f = Fixture::new();
+    f.origin("o/r");
+    let target = target("o/r", None);
+    f.made(&target);
+    let turn = f.clones.refreshing.lock().unwrap();
+    f.clones.refresh(std::slice::from_ref(&target));
+    assert_eq!(f.host.count(" fetch "), 0);
+    drop(turn);
+    f.clones.refresh(std::slice::from_ref(&target));
+    assert_eq!(f.host.count(" fetch "), 1);
 }
