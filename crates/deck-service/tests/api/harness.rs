@@ -445,6 +445,8 @@ async fn waiting_track(h: &Harness) {
         idempotency_key: key("after"),
     };
     let _: Track = read(h.post(&format!("/v2/tracks/{second}/after"), &after).await).await;
+    // 始めるのは、利用者が採用した Track だけ（#845）。
+    adopt(h, &second.0, "adopt-2").await;
     let link = link_request(TrackItem::Pr(item(7)), "link");
     let _: Track = read(h.post(&format!("/v2/tracks/{first}/links"), &link).await).await;
     let mut work = work_summary(1, Column::Todo);
@@ -699,6 +701,7 @@ async fn two_waiting_tracks_share_one_ask_and_choosing_again_closes_it() {
             .await,
     )
     .await;
+    adopt(&h, &third.id.0, "adopt-3").await;
 
     let before = starts(&h);
     h.service.start_ready_tracks().unwrap();

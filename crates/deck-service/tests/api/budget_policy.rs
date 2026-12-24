@@ -344,6 +344,8 @@ async fn an_auto_started_track_waits_and_starts_after_the_answer() {
         idempotency_key: key("a1"),
     };
     let _: Track = read(h.post(&format!("/v2/tracks/{second}/after"), &after).await).await;
+    // 始めるのは、利用者が採用した Track だけ（#845）。
+    adopt(&h, &second.0, "adopt-2").await;
     let link = link_request(TrackItem::Pr(item(7)), "l1");
     let _: Track = read(h.post(&format!("/v2/tracks/{first}/links"), &link).await).await;
     let mut merged = work_summary(1, Column::Todo);

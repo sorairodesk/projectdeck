@@ -859,7 +859,7 @@ fn SessionHead(
                 .restart_handling
                 .as_ref()
                 .map(|h| agent_list::restart_label(h, now(), utc_offset_secs()));
-            let paused = info.paused_since().map(|since| chat::paused_note(since, now()));
+            let paused = info.paused_since().map(|since| chat::paused_note(since, info.session.paused_hold, now()));
             view! {
                 <div class="reading-row">
                     <h2>{name}</h2>
@@ -1599,8 +1599,8 @@ fn SessionComposer(
 
     let paused = Signal::derive(move || {
         info.with(|i| {
-            i.as_ref()
-                .is_some_and(|i| chat::paused_since(&i.session).is_some())
+            let session = &i.as_ref()?.session;
+            chat::paused_since(session).map(|_| session.paused_hold)
         })
     });
     view! {
@@ -1610,7 +1610,7 @@ fn SessionComposer(
             reload=reload
             // 更新のために止めた会話へは、更新が済んだら続きと一緒に渡す。
             stuck=Signal::derive(move || {
-                !paused.get() && (ended() || state.get() == Some(SessionState::Unknown))
+                paused.get().is_none() && (ended() || state.get() == Some(SessionState::Unknown))
             })
             paused=paused
             any=any_queued

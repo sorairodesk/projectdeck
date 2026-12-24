@@ -10,6 +10,9 @@
 //! - 区画はどれも同時に1つの Track だけが持てる。共有の区画（`api`、`store.schema`、`docs`、`ci`）も同じ。
 //!   同じ区画を2つの Track が持っているとき（区画を書く前に両方を始めた、など）は、先に作った Track を
 //!   持ち主とする。
+//! - リファクタの Track（`refactor` のラベル）は、始める前から区画を取っておく（予約）。取っておくのは、
+//!   採用されていて自動の開始を待っている間と、作業中・Preview の列にある間（Deck の外で進めている）だけ
+//!   （#845）。始めた Track があれば、予約より先に持ち主になる。
 //! - dot が作業を始めるとき、区画がほかの Track に持たれていれば始めない。持ち主の Track を前の Track
 //!   （[`Track::after`]）にして、自動で始める設定（[`Track::auto_start`]）にする（[`Service::claim_lanes`]）。
 //! - 自動で始めるときも、区画が空いているかを確かめる（`track_order.rs` の `ready_to_start`）。区画を
@@ -75,7 +78,7 @@ fn started(track: &Track, state: &StoredState) -> bool {
     })
 }
 
-/// リファクタの Issue に付けるラベル。このラベルの Track は、始める前から区画を取っておく。
+/// リファクタの Issue に付けるラベル。このラベルの Track は、採用されると、始める前から区画を取っておく。
 pub(super) const REFACTOR_TAG: &str = "refactor";
 
 /// Issue のラベルで区画を書くときの前置き（`lane:dot` なら区画 `dot`）。
@@ -86,7 +89,7 @@ pub(super) const REFACTOR_PROMPT: &str = "この Track の Issue に書いた区
      決まり：動きを変えない。リポジトリの検査（CI と同じもの）が通る。区画の外のファイルは触らない。\
      区画のファイルを分けたり動かしたりしたときは、リポジトリの区画の表（`docs/lanes.md`）の、この区画の行も直してください（この行は区画の外でも直してよい）。";
 
-/// リファクタの Track か。区画を取っておくので、ほかの Track はその区画で待つ。
+/// リファクタの Track か。採用されている間は区画を取っておくので、ほかの Track はその区画で待つ。
 fn refactor(track: &Track) -> bool {
     track.tags.iter().any(|tag| tag.0 == REFACTOR_TAG)
 }
@@ -105,7 +108,7 @@ pub(super) fn lanes_from_tags(tags: &[Tag]) -> Vec<String> {
 }
 
 /// 取り込んだ Issue から作る Track の区画と自動の開始。リファクタの Issue（`refactor` と `lane:…` の
-/// ラベル）なら、区画が空きしだい自動で始める。
+/// ラベル）なら、採用されたあと、区画が空きしだい自動で始める。
 pub(super) fn from_labels(tags: &[Tag]) -> (Vec<String>, Option<AutoStart>) {
     let lanes = lanes_from_tags(tags);
     let auto_start =
@@ -116,18 +119,53 @@ pub(super) fn from_labels(tags: &[Tag]) -> (Vec<String>, Option<AutoStart>) {
     (lanes, auto_start)
 }
 
-/// Track が今、自分の区画を持っているか。作業を始めた Track と、リファクタの Track（始める前から）。
+/// Deck がまだ始めていないリファクタの Track が、区画を取っておくか（#845）。
+///
+/// - 採用されていて、自動の開始を待っている間。始まらない Track が区画をふさがないように、始める条件
+///   （`track_order.rs` の `ready_to_start`）と同じ採用の判定で見る。
+/// - 作業中か Preview の列にある間。Deck の外で進めているので、同じ区画の作業を重ねない。開いた PR では
+///   見ない（公開のリポジトリでは、だれの PR でも Issue につながる）。
+fn reserving(track: &Track, state: &StoredState) -> bool {
+    refactor(track)
+        && (outside(track)
+            || (track_order::pending_auto(track) && track_order::adopted(track, state)))
+}
+
+/// Deck が始めていないリファクタの Track（[`reserving`]）を、外で進めているか。
+fn outside(track: &Track) -> bool {
+    matches!(track.column, Column::InProgress | Column::Preview)
+}
+
+/// `before` が `track` と同じ区画のまだ始めていないリファクタで、`track` の前の Track になっていても待たなくて
+/// よいか（#845）。
+///
+/// - 予約していない（[`reserving`]）もの。予約している間に前の Track にされ、そのあと Idea に戻ったものを
+///   待つと、始まらない Track を待ち続ける。
+/// - `track` がもう作業を始めているとき。`before` は `track` が区画を手放すまで始まらないので、待つと両方が
+///   止まる。外で進めている `before`（[`outside`]）は `track` を待たずに終わるので、待つ。
+pub(super) fn passes_reservation(track: &Track, before: &Track, state: &StoredState) -> bool {
+    refactor(before)
+        && !released(before)
+        && before.lanes.iter().any(|lane| track.lanes.contains(lane))
+        && !started(before, state)
+        && (!reserving(before, state) || (started(track, state) && !outside(before)))
+}
+
+/// Track が今、自分の区画を持っているか。作業を始めた Track と、予約しているリファクタの Track。
 fn holding(track: &Track, state: &StoredState) -> bool {
-    !track.lanes.is_empty() && (started(track, state) || refactor(track)) && !released(track)
+    !track.lanes.is_empty()
+        && !released(track)
+        && (started(track, state) || reserving(track, state))
 }
 
 /// 企画と区画ごとの、今の持ち主。
 pub(super) type Holders<'a> = HashMap<(&'a ProjectId, &'a str), &'a Track>;
 
-/// 今の持ち主を求める。同じ区画を2つの Track が持っていれば、先に作った Track を持ち主とする。
+/// 今の持ち主を求める。同じ区画を2つの Track が持っていれば、作業を始めた Track、先に作った Track の順に
+/// 持ち主とする。古いリファクタをあとから採用しても、もう動いている作業から区画を取らない（#845）。
 pub(super) fn holders(state: &StoredState) -> Holders<'_> {
     let mut holding: Vec<&Track> = state.tracks.iter().filter(|t| holding(t, state)).collect();
-    holding.sort_by(|a, b| (a.created_at, &a.id.0).cmp(&(b.created_at, &b.id.0)));
+    holding.sort_by_cached_key(|t| (!started(t, state), t.created_at, t.id.0.clone()));
     let mut map: Holders<'_> = HashMap::new();
     for track in holding {
         for lane in &track.lanes {
@@ -232,6 +270,14 @@ impl Service {
         if blockers.is_empty() {
             return Ok(None);
         }
+        // 承認を受けて始める、採用していない Track も、自動の開始は採用されてからになる（#845）。
+        let start = match track_order::not_startable(&track, &state) {
+            None => "この指示で自動で始める".to_owned(),
+            Some(held) => format!(
+                "この指示を残して待つが、空いただけでは始まらない。{}",
+                held.alone()
+            ),
+        };
         let busy: Vec<String> = blockers
             .iter()
             .map(|b| format!("{}（「{}」）", b.lane, b.title))
@@ -242,7 +288,7 @@ impl Service {
             "lanes": track.lanes,
             "holders": blockers,
             "message": format!(
-                "区画 {} がほかの Track で使われているので、まだ始めていない。持っている Track が Done の列に入るかしまわれたら、この指示で自動で始める（モデル・推論の強さ・ホストは企画の設定か既定になる）",
+                "区画 {} がほかの Track で使われているので、まだ始めていない。持っている Track が Done の列に入るかしまわれたら、{start}（モデル・推論の強さ・ホストは企画の設定か既定になる）",
                 busy.join("、")
             ),
         })))
@@ -457,6 +503,7 @@ mod tests {
             started_at: None,
             restart_handling: None,
             paused_for_update: None,
+            paused_hold: None,
         });
         assert!(holders(&chat).is_empty());
     }
@@ -491,16 +538,17 @@ mod tests {
         let a = track("a", 1, &["dot"], 0);
         let mut r = track("r", 2, &["dot"], 1);
         r.tags = tags(&["refactor", "lane:dot"]);
+        (r.lanes, r.auto_start) = from_labels(&r.tags);
         let b = track("b", 3, &["dot"], 2);
         let tracks = vec![a.clone(), r.clone(), b.clone()];
-        let s = state(tracks.clone(), vec![], vec![bound("a", "s1")]);
+        let s = state(tracks.clone(), vec![work(2, None)], vec![bound("a", "s1")]);
         let h = holders(&s);
         assert_eq!(blockers(&r, &h)[0].track, a.id);
         assert_eq!(blockers(&b, &h)[0].track, a.id);
         // a の PR が merge されただけでは、まだ a が持つ。Done に入ると r が持つ。
         let s = state(
             tracks.clone(),
-            vec![work(1, Some(PrState::Merged))],
+            vec![work(1, Some(PrState::Merged)), work(2, None)],
             vec![bound("a", "s1")],
         );
         assert_eq!(blockers(&r, &holders(&s))[0].track, a.id);
@@ -508,7 +556,7 @@ mod tests {
         a_done.column = Column::Done;
         let s = state(
             vec![a_done.clone(), r.clone(), b.clone()],
-            vec![work(1, Some(PrState::Merged))],
+            vec![work(1, Some(PrState::Merged)), work(2, None)],
             vec![bound("a", "s1")],
         );
         let h = holders(&s);
@@ -528,6 +576,28 @@ mod tests {
             vec![bound("a", "s1")],
         );
         assert!(holders(&s).is_empty());
+    }
+
+    /// 古いリファクタをあとから採用しても、もう動いている作業が Done に入るまで、区画の持ち主は変わらない（#845）。
+    #[test]
+    fn an_older_refactor_adopted_later_waits_for_the_work_that_already_started() {
+        let mut r = track("r", 1, &["dot"], 0);
+        r.tags = vec![Tag("refactor".into()), Tag("lane:dot".into())];
+        (r.lanes, r.auto_start) = from_labels(&r.tags);
+        r.column = Column::Idea;
+        let mut a = track("a", 2, &["dot"], 1);
+        let owner = |r: &Track, a: &Track, bindings: Vec<WorkBinding>| {
+            let works = vec![work(1, None), work(2, None)];
+            let s = state(vec![r.clone(), a.clone()], works, bindings);
+            holders(&s).values().next().map(|t| t.id.0.clone())
+        };
+        let begun = || vec![bound("a", "s1")];
+        assert_eq!(owner(&r, &a, vec![]), None, "Idea の間は取っておかない");
+        assert_eq!(owner(&r, &a, begun()).as_deref(), Some("a"));
+        r.column = Column::Todo;
+        assert_eq!(owner(&r, &a, begun()).as_deref(), Some("a"));
+        a.column = Column::Done;
+        assert_eq!(owner(&r, &a, begun()).as_deref(), Some("r"));
     }
 
     /// 停止のあとに届いた開始は、区画も待ちの設定も書かずに断る（#877）。

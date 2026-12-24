@@ -7,7 +7,7 @@
 use deck_api::{
     AgentSession, AttentionItem, BindingTarget, BranchPush, CardTone, Column, Coordinator,
     FetchState, Freshness, GitHubItem, IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId,
-    MergeQueueState, PrReview, PrReviewId, PrReviewState, PrState, Priority, ProjectId,
+    MergeQueueState, PausedHold, PrReview, PrReviewId, PrReviewState, PrState, Priority, ProjectId,
     ProjectRoute, ProjectSummary, RepoRef, RestartHandling, SessionId, SessionRole, SessionState,
     SourceKind, StateSnapshot, Tag, Timestamp, TrackActor, TrackCard, TrackItem, TrackPlaces,
     TrackProvenance, TrackWorktree, WeeklyTimeUse, WorkRef, WorktreeState, percent_encode,
@@ -437,6 +437,8 @@ pub struct CardSessions {
     pub app: Option<String>,
     /// 作業のセッションを、Deck の更新のために一時停止した時刻（[`chat::paused_since`]）。
     pub paused: Option<Timestamp>,
+    /// その続きを、更新が済んでもまだ頼めないわけ。
+    pub paused_hold: Option<PausedHold>,
     /// `work` の画面を「ターミナル」（#170）で開く。その画面にターミナルの欄が出るとき（Deck が持つ作業用の
     /// セッション）だけ。
     pub terminal: Option<String>,
@@ -1213,6 +1215,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
                 .any(|session| crate::agent_list::just_failed(snapshot, session, now))
     });
     let work = paused.or(work);
+    let paused_hold = paused.and_then(|(_, _, session)| session.paused_hold);
     let paused = paused.and_then(|(_, _, session)| chat::paused_since(session));
     let restart = work.and_then(|(_, _, session)| {
         crate::agent_list::shown_restart(session, &snapshot.said, now).cloned()
@@ -1237,6 +1240,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         chat: href(chat),
         app,
         paused,
+        paused_hold,
         terminal,
         restart,
         steps,
@@ -1315,10 +1319,13 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
     let as_of = if live { now } else { snapshot.generated_at };
     let agent = card.agent_badge(as_of, now);
     let sessions = card_sessions(snapshot, card, now);
-    // 作業のセッションを更新のために止めているなら、「中断」や「未確認」のかわりにそう出す。人を待っていれば、そちらを出す。
-    let paused = sessions.paused.filter(|_| {
-        card.open_attention == 0 && Freshness::Fresh.for_display(as_of, now).is_fresh()
-    });
+    // 作業のセッションを更新のために止めているなら、「中断」や「未確認」のかわりにそう出す。人を待っていれば、そちらを出す
+    // （計測の結果の問いは、答えなくても作業が進むので、待ちに入れない。サービスが札の色で分けている。状態の色に
+    // 隠れないよう、観測が古いときの札で見る）。
+    let asks = card.open_attention > 0 && card.display.stale_agent.tone == CardTone::Waiting;
+    let paused = sessions
+        .paused
+        .filter(|_| !asks && Freshness::Fresh.for_display(as_of, now).is_fresh());
     BoardCard {
         id: card.track.id.0.clone(),
         title: card.track.title.clone(),
@@ -1359,6 +1366,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
             observed_at: card.observed_at,
             moved_at: card.moved_at,
             paused_at: paused,
+            paused_hold: sessions.paused_hold,
         }),
         waiting: card.open_attention > 0,
         sessions,
@@ -2400,6 +2408,7 @@ mod tests {
                 observed_at: Some(at()),
                 moved_at: None,
                 paused_at: None,
+                paused_hold: None,
             })
         );
         assert!(card.waiting);
@@ -3165,6 +3174,7 @@ mod tests {
                 chat: Some(route::session_href(&SessionId("chat".into()))),
                 app: None,
                 paused: None,
+                paused_hold: None,
                 terminal: None,
                 restart: None,
                 steps: None,
@@ -3183,6 +3193,7 @@ mod tests {
                 chat: None,
                 app: None,
                 paused: None,
+                paused_hold: None,
                 terminal: None,
                 restart: None,
                 steps: None,
@@ -3340,12 +3351,24 @@ mod tests {
         let shown = |state: &StateSnapshot| shown_at(state, at(), true);
         let href = |id: &str| route::session_href(&SessionId(id.into()));
         assert_eq!(shown(&state), (true, href("w")));
+        // 続きをまだ頼めないわけは、カードの説明にも出す。
+        let mut held = state.clone();
+        held.sessions[0].paused_hold = Some(PausedHold::BotStopped);
+        let card = board_cards(&held, "p", Column::InProgress, at(), true).remove(0);
+        assert_eq!(
+            card.pulse.unwrap().paused_hold,
+            Some(PausedHold::BotStopped)
+        );
         // つながっていなければ、応答が古くなったところで未確認に戻す。
         let later = Timestamp::from_unix_secs(at().unix_secs() + 3600).unwrap();
         assert!(shown_at(&state, later, true).0);
         assert!(!shown_at(&state, later, false).0);
         state.tracks[0].open_attention = 1;
+        state.tracks[0].display.stale_agent.tone = CardTone::Waiting;
         assert!(!shown(&state).0);
+        // 計測の結果の問いだけなら、サービスは待ちの色にしない。
+        state.tracks[0].display.stale_agent.tone = CardTone::Unknown;
+        assert!(shown(&state).0);
         state.tracks[0].open_attention = 0;
 
         // 更新のあとは観測の時刻がない。前に終わった作業が同じ Track にあっても、止めた作業のほうを出す。
@@ -3385,6 +3408,10 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "kind": "owned", "data": { "pid": 1 } }))
                 .unwrap();
         assert_eq!(shown(&state), (false, href("old")));
+        // 失敗した相談の会話は、作業の失敗に数えない。
+        state.sessions[1].role = Some(SessionRole::Chat);
+        assert_eq!(shown(&state), (true, href("w")));
+        state.sessions[1].role = Some(SessionRole::Work);
         // 失敗のあとに始めた作業なら、引き継いでいる。
         state.sessions[0].started_at =
             Some(Timestamp::from_unix_secs(at().unix_secs() + 60).unwrap());

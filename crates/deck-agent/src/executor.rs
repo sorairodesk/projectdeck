@@ -353,11 +353,21 @@ pub trait ExecutorSession: Send {
     ) -> Result<ExpiryPlan, ExpireApprovalErrorKind> {
         Err(ExpireApprovalErrorKind::WrongRoute)
     }
-    /// 書込み直前の検査用：この要求の許可を、まだ出してよい範囲か（世代・束縛・範囲）。既に消費された
-    /// 束縛を引く。Claude は常に `false`。
-    fn writer_scope_ok(&self, _request_id: &str, _allow: bool) -> bool {
-        false
+    /// 承認の返信を書き始めてよいか。よければ「送信中」にして [`BeginSend::Go`] を返す。検査と状態の変更を、同じ
+    /// ロックの中のこの1回の呼び出しで行うので、あとから届いた取り下げは、もう書き始めた返信を止めたことにならない
+    /// （#90 設計 v2.9l 2.3）。呼ぶのは書き込みのスレッドだけ。`deadline` は人の答えにだけ渡す。
+    fn begin_send(
+        &mut self,
+        _request_id: &str,
+        _deadline: Option<Timestamp>,
+        _now: Timestamp,
+    ) -> BeginSend {
+        BeginSend::Revoked
     }
+    /// 承認の返信を書き終えた（届いたか分からないときも）。
+    fn finish_send(&mut self, _request_id: &str) {}
+    /// まだ書き始めていない承認の返信を、書かないことにする。
+    fn revoke_send(&mut self, _request_id: &str) {}
     /// 世代をまたぐ回収の対象（元世代で確認できたターンを持つ）。
     fn recovery_target(&self) -> Option<RecoveryTarget> {
         None
@@ -383,9 +393,16 @@ pub trait ExecutorSession: Send {
     fn fatal(&self) -> bool {
         false
     }
-    /// 試験用：消費済みの許可の範囲を、検査後に取り消す（writer 直前の範囲検査の注入）。
-    #[doc(hidden)]
-    fn revoke_scope(&mut self, _request_id: &str) {}
+}
+
+/// [`ExecutorSession::begin_send`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginSend {
+    Go,
+    /// 失効した（取り下げ・差分の更新・ターンの終わり・契約違反など）。
+    Revoked,
+    /// 人の答えの期限を過ぎた。
+    Deadline,
 }
 
 /// 状態を変えた結果。`replies` のほかは deck-service に渡し、`replies` は CLI の stdin に書く。
