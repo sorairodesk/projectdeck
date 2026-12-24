@@ -1433,6 +1433,10 @@ impl Service {
                 display: None,
             };
             let mut inner = lock(&self.inner);
+            // 頭で確かめてからここまでの間に停止していれば、開かずに次の回へ残す（#773）。
+            if !self.bot_running() {
+                break;
+            }
             match self.record(&mut inner, now, DeckEvent::AttentionOpened(item)) {
                 Ok(()) => {
                     eprintln!(

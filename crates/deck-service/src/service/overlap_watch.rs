@@ -997,6 +997,12 @@ impl Service {
         );
         let opened = {
             let mut inner = lock(&self.inner);
+            // 頭で確かめてからここまでの間に停止していれば、開かずに次の回へ残す（#773）。
+            if !self.bot_running() {
+                drop(inner);
+                lock(&self.overlap_watch).forget_asked(&ask.key, &id);
+                return;
+            }
             self.record(&mut inner, now, DeckEvent::AttentionOpened(item))
         };
         match opened {
@@ -1318,6 +1324,34 @@ mod tests {
         has_dot: &dyn Fn(&ProjectId) -> bool,
     ) -> Plan {
         watch.plan(found, now, has_dot, &BTreeSet::new())
+    }
+
+    /// 調べているあいだに停止したら、組の判断待ちを開かず、聞いたとも覚えない（#773）。
+    #[test]
+    fn a_pause_while_looking_opens_no_pair_and_forgets_it() {
+        let h = super::super::board_sync::tests::harness();
+        let clash = clash("a", "b", "p");
+        let [earlier, later] = clash.sides;
+        let ask = PairAsk {
+            key: clash.key,
+            earlier,
+            later,
+            files: clash.files,
+            dot: None,
+            failed: None,
+        };
+        let open = || {
+            let state = lock(&h.service.inner).store.state().unwrap();
+            state.open_attention.len()
+        };
+        h.service.bot_test_pause_now();
+        h.service.open_pair(&ask, at(0));
+        assert_eq!(open(), 0);
+        assert!(lock(&h.service.overlap_watch).file.asked.is_empty());
+        assert_eq!(h.service.bot_drive().unwrap(), BotPhase::Paused);
+        h.service.bot_test_command(BotOperation::Resume);
+        h.service.open_pair(&ask, at(60));
+        assert_eq!(open(), 1);
     }
 
     #[test]

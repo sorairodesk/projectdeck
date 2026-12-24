@@ -79,6 +79,10 @@ impl Service {
         }
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
+        // bot 一時停止（#773）：停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let session = inner
             .store
             .coordinators()?

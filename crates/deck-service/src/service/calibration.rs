@@ -554,6 +554,10 @@ impl Service {
             return Ok(());
         };
         let mut inner = lock(&self.inner);
+        // 頭で確かめてからここまでの間に停止していれば、開かずに次の回へ残す（#773）。
+        if !self.bot_running() {
+            return Ok(());
+        }
         let state = inner.store.state()?;
         if state.open_attention.iter().any(|a| is_calibration(&a.id)) {
             // 前の答え合わせが閉じるまで待つ（期限で取り下げられる）。見た時刻は進めない。

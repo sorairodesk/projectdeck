@@ -654,6 +654,10 @@ impl Service {
         let ask = parse_ask(input, now, &self.dot_asker(coordinator))?;
         let note = ask_note(&ask);
         let mut inner = lock(&self.inner);
+        // bot 一時停止（#773）：停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let mine = |id: &AttentionId| asker(id).as_ref() == Some(coordinator);
         let Prepared {
             waiting,

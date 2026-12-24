@@ -807,6 +807,10 @@ impl Service {
             // 取得も Track を書くので、読んでから記録するまで `inner` を持つ。
             let now = self.clock.now();
             let mut inner = lock(&self.inner);
+            // 入口で確かめてから `runtime` を待つ間に、停止していることがある。
+            if !self.bot_running() {
+                return Err(super::bot_control::fenced());
+            }
             let (value, events, moves, records) =
                 self.track_dot_write(&inner, &write, Some(coordinator), now)?;
             let events = batch(&inner, now, events)?;
@@ -1398,6 +1402,10 @@ impl Service {
         let now = self.clock.now();
         let preview = serde_json::to_string_pretty(write).map_err(internal)?;
         let mut inner = lock(&self.inner);
+        // bot 一時停止（#773）：停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let session = inner
             .store
             .coordinators()?

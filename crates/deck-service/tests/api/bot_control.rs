@@ -1655,3 +1655,83 @@ async fn an_approval_reaches_a_displaced_generation_and_no_other() {
     let reached: Vec<u32> = supervisors.iter().map(|s| s.terminations()).collect();
     assert_eq!(reached, [0, 1, 0]);
 }
+
+// ---- 停止中の bot の質問 ----
+
+/// 停止の前から続いているターンの中の dot は、停止中に新しい判断待ちを開けない。自分の質問を取り下げることは
+/// できる。停止を取り消せば、また聞ける。
+#[tokio::test]
+async fn a_dot_in_a_running_turn_opens_no_ask_while_pausing() {
+    let (h, app) = executions_harness().await;
+    let session = started_by_the_dot(&h, &app).await;
+    let ask = |question: &str| {
+        serde_json::json!({ "question": question, "options": ["A", "B"], "recommended": 0,
+            "premise": "pr/1=abc" })
+    };
+    let (failed, text) = tool(&app, "project-p", "ask_user", ask("前の問い")).await;
+    assert!(!failed, "{text}");
+    let first: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+    let port = deck_agent::StopPort::new(0);
+    let _supervisor = supervise(&h, &port, &session);
+    h.service.set_bot_stop_port(port);
+    let revision = h.service.bot_status().unwrap().revision;
+    let status = run(&h, pause_none("p1", revision)).unwrap().status;
+    h.service.bot_drive().unwrap();
+    assert_eq!(h.service.bot_status().unwrap().phase, BotPhase::Pausing);
+
+    let before = attention_ids(&h);
+    let refused = [
+        ("ask_user", ask("停止中の問い")),
+        // 前の質問を出し直す形でも断り、前の質問は失効させない。
+        (
+            "ask_user",
+            serde_json::json!({ "question": "出し直し", "options": ["A", "B"], "recommended": 0,
+                "replaces": first["attention"] }),
+        ),
+        (
+            "create_track",
+            serde_json::json!({ "title": "停止中の Track" }),
+        ),
+    ];
+    for (name, arguments) in refused {
+        let (failed, text) = tool(&app, "project-p", name, arguments).await;
+        assert!(failed && text.contains("停止中"), "{name}: {text}");
+    }
+    assert_eq!(attention_ids(&h), before);
+
+    let withdraw = serde_json::json!({ "attention": [first["attention"]] });
+    let (failed, text) = tool(&app, "project-p", "supersede_asks", withdraw).await;
+    assert!(!failed, "{text}");
+    assert_eq!(attention_ids(&h).len(), before.len() - 1);
+
+    let cancel = BotControlCommand {
+        confirm: true,
+        stop_generation: Some(status.generation),
+        ..command(
+            BotOperation::CancelPause,
+            "c1",
+            h.service.bot_status().unwrap().revision,
+        )
+    };
+    run(&h, cancel).unwrap();
+    let (failed, text) = tool(&app, "project-p", "ask_user", ask("取り消しのあとの問い")).await;
+    assert!(!failed, "{text}");
+}
+
+/// 「使っていいよ」の頼みも、停止中は開けない。
+#[tokio::test]
+async fn a_dot_cannot_ask_for_the_go_ahead_while_paused() {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    let app = mcp_router(h.service.clone());
+    pause_to_paused(&h);
+    let reason = serde_json::json!({ "reason": "夜のうちに進めたい" });
+    let (failed, text) = tool(&app, "project-p", "request_go_ahead", reason).await;
+    assert!(failed && text.contains("停止中"), "{text}");
+    assert!(attention_ids(&h).is_empty());
+}
