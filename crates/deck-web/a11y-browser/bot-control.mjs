@@ -299,6 +299,7 @@ async function main() {
       await at.show();
       await at.press(button(panel, "bot を止める…"));
       const card = await page.locator('[data-ui="work-card"]:visible').first().boundingBox();
+      await reading();
       await page.mouse.click(card.x + 10, card.y + card.height / 2);
       await panel.waitFor({ state: "detached" });
       assert.equal(new URL(page.url()).hash, "#/projects/shop");

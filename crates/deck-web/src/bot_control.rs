@@ -79,8 +79,11 @@ pub struct Control {
     unsure: Option<BotControlCommand>,
     /// 届いたか分からない要求について、読み直しを始めた時刻（ミリ秒）。
     unsure_from: Option<f64>,
-    /// 待ったあとに、行われていないと分かった操作。欄を閉じていても気づけるよう、欄で読み終えるまで帯に出す。
+    /// 待ったあとに、行われていないと分かった操作の知らせ。動いている間は帯がなく、欄を閉じていると気づけない
+    /// ので、欄で読み終えるか、段階か世代が変わるまで帯に出す。
     missed: Option<String>,
+    /// 欄の知らせが、要求は通ったのに状態を読めないというものか。読めたら消す。
+    unread: bool,
     /// 途中の段階（か、届いたか分からない間）を初めて見た時刻（ミリ秒）。
     busy_from: Option<f64>,
 }
@@ -119,6 +122,15 @@ impl Control {
                 if self.accepts(mark, &status) {
                     self.lost = None;
                     self.received = self.received.wrapping_add(1);
+                    if std::mem::take(&mut self.unread) {
+                        self.message = None;
+                    }
+                    let same = |now: &BotControlStatus| {
+                        now.phase == status.phase && now.generation == status.generation
+                    };
+                    if !self.status.as_ref().is_some_and(same) {
+                        self.missed = None;
+                    }
                     self.status = Some(status);
                     self.settle();
                     self.give_up_waiting(now_ms);
@@ -142,8 +154,11 @@ impl Control {
         })
     }
 
-    /// 届いたか分からない要求を待つのをやめる。
+    /// 届いたか分からない要求を待つのをやめる。押し直している間は、その結果を待つ。
     fn give_up_waiting(&mut self, now_ms: f64) {
+        if matches!(self.step, Step::Sending(..)) {
+            return;
+        }
         let Some(sent) = &self.unsure else {
             self.unsure_from = None;
             return;
@@ -224,6 +239,7 @@ impl Control {
         }
         self.step = Step::Idle;
         self.missed = None;
+        self.unread = false;
         if self.unsure.is_none() {
             self.message = None;
         }
@@ -257,12 +273,14 @@ impl Control {
         self.step = Step::Sending(op, seen);
         self.message = None;
         self.missed = None;
+        self.unread = false;
         Some(command)
     }
 
     /// 要求は通り、読み直しも終えた。読み直せていなければ、前の状態だけを見て「行われていない」と取られないように知らせる。
     pub fn landed(&mut self, op: BotOperation) {
         if self.lost.is_some() {
+            self.unread = true;
             self.message = Some(Message::Warn(format!(
                 "{}は届きましたが、今の状態を読めません。",
                 op_name(op)
@@ -394,11 +412,8 @@ impl Control {
                 op_name(sent.op)
             )));
         }
-        if let Some(missed) = &self.missed {
-            return Some(Band::Unsure(missed.clone()));
-        }
         if status.phase == BotPhase::Running && status.held_scopes().is_empty() {
-            return None;
+            return self.missed.clone().map(Band::Unsure);
         }
         Some(match self.confirmed() {
             true => Band::Now {
@@ -784,23 +799,57 @@ mod tests {
         assert!(
             matches!(control.band(), Some(Band::Unsure(t)) if t.contains("届いていないようです"))
         );
+        let mut elsewhere = control.clone();
         control.decline();
         assert_eq!(control.band(), None);
+        // ほかの端末から止まったら、今の状態を出す。動き出したあとに、古い知らせへ戻らない。
+        elsewhere.see(status(BotPhase::Paused, 6));
+        assert!(matches!(elsewhere.band(), Some(Band::Now { .. })));
+        elsewhere.see(status(BotPhase::Running, 7));
+        assert_eq!(elsewhere.band(), None);
         assert_ne!(press(&mut control, "b").unwrap(), sent);
     }
 
     #[test]
     fn a_request_that_lost_to_another_stays_on_the_band_until_it_is_read() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.finish();
+        control.see(status(BotPhase::Running, 6));
+        assert!(
+            matches!(control.band(), Some(Band::Unsure(t)) if t.contains("行われませんでした"))
+        );
+        control.decline();
+        assert_eq!(control.band(), None);
+
+        // 止まっている間は、今の状態のほうを出す。
         let mut control = seeing(status(BotPhase::Paused, 5));
         let sent = press(&mut control, "a").unwrap();
         control.failed(&sent, &offline());
         control.finish();
         control.see(status(BotPhase::Paused, 6));
-        assert!(
-            matches!(control.band(), Some(Band::Unsure(t)) if t.contains("行われませんでした"))
-        );
-        control.decline();
         assert!(matches!(control.band(), Some(Band::Now { .. })));
+        assert!(text(&control).contains("行われませんでした"));
+    }
+
+    #[test]
+    fn pressing_again_is_not_given_up_while_it_is_on_its_way() {
+        let mut control = seeing(status(BotPhase::Running, 5));
+        let sent = press(&mut control, "a").unwrap();
+        control.failed(&sent, &offline());
+        control.finish();
+        let mark = control.mark();
+        control.read(mark, Ok(status(BotPhase::Running, 5)), 0.0);
+        control.ask();
+        assert_eq!(control.start("", || "b".into()).unwrap(), sent);
+        // 押し直す前に送っていた読み取りが、待つ長さを過ぎて返る。
+        control.read(mark + 1, Ok(status(BotPhase::Running, 5)), 130_000.0);
+        assert_eq!(control.message, None);
+        control.see(status(BotPhase::Pausing, 6));
+        control.landed(sent.op);
+        control.finish();
+        assert!(text(&control).contains("届いていました"));
     }
 
     #[test]
@@ -813,6 +862,9 @@ mod tests {
         control.finish();
         assert!(text(&control).contains("届きましたが"));
         assert!(control.needs_a_look());
+        // 読めるようになったら消える。
+        control.see(status(BotPhase::Pausing, 6));
+        assert_eq!(control.message, None);
 
         let mut control = seeing(status(BotPhase::Running, 5));
         let sent = press(&mut control, "a").unwrap();

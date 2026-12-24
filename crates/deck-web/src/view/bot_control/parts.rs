@@ -165,7 +165,8 @@ impl BotControl {
     /// 確かめの文を出すボタンか、送るボタンを押した直後か。二度押しの2回目が、描き直したあとの別のボタンに当たっても、
     /// 何もしないために見る。
     fn just_pressed(self) -> bool {
-        browser::now_ms() - self.pressed_at.get_untracked() < TWICE_MS
+        // 端末の時計が戻ったら、直後とみなさない。
+        (0.0..TWICE_MS).contains(&(browser::now_ms() - self.pressed_at.get_untracked()))
     }
 
     /// 欄を閉じて、開いたボタンへ焦点を戻す。
