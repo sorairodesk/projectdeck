@@ -677,10 +677,17 @@ async function forwardTargets({ fresh }, base, gaps) {
     // 次の答えを、サービスの中の失敗（500）にする。
     let failNext = false;
     let failed = false;
+    // サービスにつながらないことにする。
+    let offline = false;
+    let cut = false;
     await context.route("**/v2/attention/*/answer", async (route) => {
       const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-2));
       const item = items.find((a) => a.id === id);
       const opened = gate;
+      if (offline) {
+        cut = true;
+        return route.abort();
+      }
       if (failNext) {
         [failNext, failed] = [false, true];
         await opened;
@@ -689,6 +696,27 @@ async function forwardTargets({ fresh }, base, gaps) {
       sent.push(id);
       await opened;
       await route.fulfill({ json: { ...item, status: "answered", answer: route.request().postDataJSON().answer, resolved_at: item.created_at } });
+    });
+    // 提示版（正式パック）。送った案を、見本の選択肢の番号に直して返す。
+    await context.route("**/v2/attention/*/presentation", (route) => {
+      const item = items.find((a) => a.id === PAIR.from);
+      const options = item.options.map((label, index) => ({ key: `opt-${index}`, label }));
+      return route.fulfill({
+        json: {
+          presentation_id: "presentation-1",
+          judgment_id: item.id,
+          project_id: BOARD_PROJECT,
+          scope: "ordinary_answer_attention",
+          presented_at: item.created_at,
+          snapshot: { model_version: 1, ask: item.ask, options, multi_select: false },
+          redaction: { ruleset_id: "sample", ruleset_version: 1 },
+        },
+      });
+    });
+    await context.route("**/v2/attention/*/explained-answer", (route) => {
+      const item = items.find((a) => a.id === PAIR.from);
+      sent.push(item.id);
+      return route.fulfill({ json: { ...item, status: "answered", answer: { kind: "choice", data: { indexes: [item.options.indexOf(PAIR.option)] } }, resolved_at: item.created_at } });
     });
     await context.route("**/v2/attention/groups", (route) => (route.request().method() === "POST" ? route.fulfill({ json: {} }) : route.continue()));
     const { page, cdp, errors } = await open(context, base, "#/attention", rowOf(PAIR.from));
@@ -722,6 +750,7 @@ async function forwardTargets({ fresh }, base, gaps) {
       return release;
     };
     const fail = () => (failNext = true);
+    const setOffline = (next) => (offline = next);
     /// 会話の画面へ移る。右の欄に、同じ判断待ちが出る。
     const leave = async () => {
       await page.evaluate((session) => (location.hash = `#/sessions/${session}`), SESSION);
@@ -730,14 +759,14 @@ async function forwardTargets({ fresh }, base, gaps) {
     const openInRail = () => page.click(`[data-ui="side-rail-ask"][data-ui-key="${PAIR.from}"]`);
     await page.click(rowOf(PAIR.from));
     await page.check(forward);
-    if (say("切り替えを入れて答えるまで進む", await steps({ page, say, answer, change, addLate, holdAnswers, fail, leave, openInRail }))) {
+    if (say("切り替えを入れて答えるまで進む", await steps({ page, say, answer, change, addLate, holdAnswers, fail, setOffline, leave, openInRail }))) {
       await until(8_000, async () => sent.length > 0);
       // 似た判断待ちへは、1件目が届いたあとに送る。
       await page.waitForTimeout(1_500);
       say(want.length > 1 ? "見えていた似た判断待ちにも送る" : "答えた1件にだけ送る", [...sent].sort().join() === want.join(), `送った先: ${sent.join(", ") || "なし"}`);
     }
-    // わざと断った答えは、ブラウザもエラーに数える。
-    const real = errors.filter((error) => !(failed && error.includes("status of 500")));
+    // わざと断った答えと、つながらないことにした答えは、ブラウザもエラーに数える。
+    const real = errors.filter((error) => !(failed && error.includes("status of 500")) && !(cut && error.includes("net::ERR_FAILED")));
     if (real.length) flow.step("ページのエラーがない", false, real.join(" / "));
     await context.close();
   };
@@ -787,8 +816,78 @@ async function forwardTargets({ fresh }, base, gaps) {
     release();
     return came;
   });
+  // 戻せない判断の2度押し・複数選択・提示版でも、切り替えを入れれば送る。
+  const both = (change) => (all) => all.map((item) => ([PAIR.from, PAIR.to].includes(item.id) ? { ...item, ...change(item) } : item));
+  await run(
+    "戻せない判断を2度押しで答えた",
+    [PAIR.from, PAIR.to],
+    async ({ page, say }) => {
+      await page.locator(".attention-detail .answer .choice", { hasText: PAIR.option }).click();
+      const confirm = page.locator('.attention-detail [data-ui="answer-second-press"] button.primary');
+      await confirm.waitFor();
+      say("1度押しただけでは送る待ちに入らない", (await page.$(".attention-detail .answer-hold")) === null);
+      await confirm.click();
+      return !!(await page.waitForSelector(".attention-detail .answer-hold", { timeout: 5_000 }).catch(() => null));
+    },
+    both(() => ({ risk: "irreversible", reversal: { reversibility: "irreversible", how: "送り直しの知らせを出す" } })),
+  );
+  await run(
+    "複数選択で答えた",
+    [PAIR.from, PAIR.to],
+    async ({ page }) => {
+      for (const option of await page.locator('.attention-detail .answer .option[role="checkbox"]').all()) {
+        const want = (await option.innerText()).includes(PAIR.option);
+        if ((await option.getAttribute("aria-checked")) !== String(want)) await option.click();
+      }
+      await page.locator(".attention-detail .answer").getByRole("button", { name: "回答する", exact: true }).click();
+      return true;
+    },
+    both(() => ({ multi_select: true })),
+  );
+  await run(
+    "提示版で答えた",
+    [PAIR.from, PAIR.to],
+    async ({ page }) => {
+      await page.locator(".attention-detail .answer-explained .choice", { hasText: PAIR.option }).click();
+      await page.locator(".attention-detail .answer-explained").getByRole("button", { name: "この案で回答する" }).click();
+      return true;
+    },
+    (all) => all.map((item) => (item.id === PAIR.from ? { ...item, display: { ...item.display, explained: true } } : item)),
+  );
+  // コマンドパレットは後ろの切り替えを覆うので、その1件にだけ送る。届くまで、切り替えは切に見せる（#1443）。
+  await run("コマンドパレットで答えた", [PAIR.from], async ({ page, say, holdAnswers }) => {
+    const release = holdAnswers();
+    await page.keyboard.press("Control+k");
+    await page.waitForSelector(".palette input");
+    await page.keyboard.type("注文の確認メール");
+    await page.waitForTimeout(500);
+    await page.keyboard.press("ArrowRight");
+    await page.waitForTimeout(300);
+    await page.keyboard.press("2");
+    await page.waitForTimeout(300);
+    await page.keyboard.press("Control+k");
+    await page.waitForSelector(".palette", { state: "detached" });
+    const held = !!(await page.$(".attention-detail .answer-hold"));
+    const label = await page.innerText('[data-ui="merge-forward"]');
+    say("届くまで、切り替えは切に見え、0件とは出ない", !(await page.isChecked(forward)) && label.includes("似た 1 件"), label);
+    release();
+    return held;
+  });
+  await run("つながらない間に開き直し、入れ直した", [PAIR.from, PAIR.to], async ({ page, say, answer, setOffline }) => {
+    setOffline(true);
+    if (!(await answer(".attention-detail"))) return false;
+    await page.waitForSelector('.attention-detail [data-ui="answer-queued"]', { timeout: 10_000 });
+    await page.reload({ waitUntil: "load" });
+    await page.click(rowOf(PAIR.from));
+    await page.waitForSelector('.attention-detail [data-ui="answer-queued"]', { timeout: 10_000 });
+    say("開き直すと、切り替えは切から始まる", !(await page.isChecked(forward)));
+    await page.check(forward);
+    setOffline(false);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    return true;
+  });
   // 権限の確認は、取り消せる間がなく、すぐ送る。
-  const permissions = (all) => all.map((item) => ([PAIR.from, PAIR.to].includes(item.id) ? asPermission(item) : item));
+  const permissions = both(asPermission);
   await run(
     "権限の確認を送っている間に、別の似たものが来た",
     [PAIR.from, PAIR.to],
@@ -1313,6 +1412,12 @@ async function pickPanel({ fresh }, base, gaps) {
     await page.click(".works-name");
     const shown = await page.waitForSelector("html.up-with-panel", { timeout: 5_000 }).catch(() => null);
     if (say("UI pick の欄を開く", !!shown && (await page.isVisible(".up-panel")))) {
+      // 欄の見た目の決まりが shadow DOM の中で読まれていないと、欄がページの下に崩れて出て、その分ページが長くなる（#1443）。
+      const fixed = await page.waitForFunction(() => {
+        const panel = document.querySelector(".up-host")?.shadowRoot?.querySelector(".up-panel");
+        return panel && getComputedStyle(panel).position === "fixed";
+      }, null, { timeout: 5_000 }).catch(() => null);
+      say("UI pick の欄が、画面の右に固定される", !!fixed);
       const covered = await toolsOverlap(page);
       say("道具が、ほかのボタンや文字に重ならない", covered.length === 0, covered.join(" / "));
       const shape = await boardLayout(page);
@@ -1327,6 +1432,7 @@ async function pickPanel({ fresh }, base, gaps) {
       if (bot) {
         await hideNotice();
         await page.waitForTimeout(500);
+        if (few) say("UI pick の欄を開いても、ページが長くならない", (await tall()) <= 900, `${await tall()}px`);
         await refits("UI pick の欄を開いている間も、知らせが出て消えたあと、bot の欄が画面の下まである");
         await page.click('.up-panel [data-act="close"]');
         await page.waitForSelector("html:not(.up-with-panel)");
