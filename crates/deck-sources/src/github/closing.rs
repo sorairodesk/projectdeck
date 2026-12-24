@@ -85,7 +85,12 @@ fn prose(body: &str) -> String {
         };
         comment = false;
         kept.push('\n');
-        let text = after_list_mark(line);
+        // 囲みの中の `- ` は、箇条書きの印ではない。
+        let text = if fence.is_some() {
+            line.trim_start()
+        } else {
+            after_list_mark(line)
+        };
         let mark = text.chars().next().filter(|c| matches!(c, '`' | '~'));
         let long = mark.map_or(0, |mark| text.chars().take_while(|c| *c == mark).count());
         if let Some((open, length)) = fence {

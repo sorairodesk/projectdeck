@@ -2137,7 +2137,7 @@ public struct GitHubItem: Codable, Sendable, Equatable, Hashable {
 public struct CardOrderTrack: Codable, Sendable, Equatable, Hashable {
 	public let track: TrackId
 	public let title: String
-	/// 終わったか（PR が merge された、PR がなく Done の列にある）。
+	/// 終わったか（Done の列にある、または PR が merge された）。同じ区画を持つ前の Track は、区画を手放したとき。
 	public let done: Bool
 
 	public init(track: TrackId, title: String, done: Bool) {

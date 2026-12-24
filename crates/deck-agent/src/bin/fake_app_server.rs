@@ -5,6 +5,7 @@
 //! - `FAKE_APP_SERVER_LOG`：受け取ったフレームを1行ずつ追記するファイル。
 //! - `FAKE_APP_SERVER_MODE`：`ok`（既定）／`bad_policy`（thread の応答に承認方針を入れない）／
 //!   `crash_after_request`（承認要求を出した直後に異常終了する）。
+//! - `FAKE_APP_SERVER_REPLIES`：呼び方ごとの、そのまま返す応答（JSON のオブジェクト。設定の読み返し）。
 //! - `FAKE_APP_SERVER_REQUEST_ID`：`turn/start` のあとに出す承認要求の ID（JSON。既定は `7`）。
 
 use std::fs::OpenOptions;
@@ -22,6 +23,10 @@ fn main() {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_else(|| json!(7));
+    let replies: Value = std::env::var("FAKE_APP_SERVER_REPLIES")
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
     let mut log = std::env::var("FAKE_APP_SERVER_LOG")
         .ok()
         .and_then(|path| OpenOptions::new().create(true).append(true).open(path).ok());
@@ -39,6 +44,9 @@ fn main() {
         let frame: Value = serde_json::from_str(&line).unwrap();
         let id = frame.get("id").cloned();
         match frame.get("method").and_then(Value::as_str) {
+            Some(method) if replies.get(method).is_some() => {
+                send(json!({ "id": id, "result": replies[method] }));
+            }
             Some("initialize") => {
                 send(json!({ "id": id, "result": { "userAgent": "codex/0.177.4" } }))
             }

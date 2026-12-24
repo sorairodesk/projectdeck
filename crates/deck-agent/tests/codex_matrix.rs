@@ -40,7 +40,7 @@ fn expiry_outcome(p: XP, d: D, c: XC, r: R) -> ApprovalExpiryOutcome {
 /// 要求を1件開く（availableDecisions を指定できる）。
 fn card_with(opts: Opts, decisions: Option<Value>) -> (Harness, String, String) {
     let mut h = Harness::try_new(opts).expect("起動できる");
-    h.command_request(json!(7), "ls", "/work", decisions);
+    h.command_request(json!(7), "ls", work(), decisions);
     let (id, fp) = h.card(0);
     (h, id, fp)
 }
@@ -711,14 +711,7 @@ fn direct_session(faults: CodexFaults) -> (Box<dyn ExecutorSession>, String, Str
     );
     session.set_generation(LaunchGeneration(1));
     let now = ts(T0);
-    session.started(now);
-    session.line(r#"{"id":1,"result":{"userAgent":"codex/0.177.4"}}"#, now);
-    session.line(r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#, now);
-    session.line(
-        r#"{"id":3,"result":{"thread":{"id":"th1"},"cwd":"/work","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"approvalsReviewer":"user"}}"#,
-        now,
-    );
-    assert_eq!(session.readiness(), deck_agent::Readiness::Ready);
+    make_ready(session.as_mut(), "/work");
     let out = session.line(
         &json!({"id": 5, "method": "item/commandExecution/requestApproval",
             "params": {"threadId":"th1","turnId":"tu1","itemId":"i","command":"ls","cwd":"/work"}})
@@ -739,7 +732,7 @@ fn direct_session(faults: CodexFaults) -> (Box<dyn ExecutorSession>, String, Str
     (session, id, fp)
 }
 
-fn ans(id: &str, fp: &str, gen_: u64) -> ApprovalAnswer {
+fn ans(id: &str, fp: &str, gen_: u128) -> ApprovalAnswer {
     ApprovalAnswer {
         route: ExecutorRoute::CodexAppServer,
         session: SessionId("s".into()),
@@ -753,7 +746,7 @@ fn ans(id: &str, fp: &str, gen_: u64) -> ApprovalAnswer {
     }
 }
 
-fn exp(id: &str, fp: &str, gen_: u64) -> ApprovalExpiry {
+fn exp(id: &str, fp: &str, gen_: u128) -> ApprovalExpiry {
     ApprovalExpiry {
         route: ExecutorRoute::CodexAppServer,
         session: SessionId("s".into()),
@@ -984,7 +977,7 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
     let world = launcher.worlds.lock().unwrap()[0].clone();
     world.push_json(
         json!({"id": 7, "method": "item/commandExecution/requestApproval",
-        "params": {"threadId":"th1","turnId":"tu1","itemId":"i","command":"ls","cwd":"/work"}}),
+        "params": {"threadId":"th1","turnId":"tu1","itemId":"i","command":"ls","cwd":work()}}),
     );
     let mut events = Vec::new();
     wait("カード", || {

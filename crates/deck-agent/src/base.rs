@@ -106,6 +106,9 @@ pub struct LaunchSpec {
     /// Deck が決めて `--session-id` で渡す。呼ぶ側は `None` にし、[`AgentRuntime::start`] が埋める。
     /// [`crate::ProcessPool`] だけは、順番待ちの前に決めた ID を入れて中の runtime に渡す。
     pub session_id: Option<SessionId>,
+    /// この起動の世代（[`LaunchGeneration`] の UUID）。起動の前に保存できるように、呼ぶ側が起動ごとに作る。Codex は
+    /// これがなければ起動を断る。Claude は使わない。
+    pub generation: Option<String>,
     /// このセッションで次に出す発言の `seq`。新しいセッションと fork は 1。`Resume` では、
     /// 呼ぶ側が保存済みの最後の `seq` の次を入れる（同じ `seq` は保存で断られる）。
     pub first_seq: u32,
@@ -648,6 +651,16 @@ pub trait CliLauncher: Send + Sync {
     /// 起動役は、最初から動いている子を返す（既定は [`CliLauncher::launch`] と同じ）。
     fn launch_held(&self, spec: &LaunchSpec) -> HeldChild<Self::Writer, Self::Reader> {
         Ok(self.launch(spec)?)
+    }
+    /// 検査を通った内容（[`crate::PreparedLaunch`]）だけから、[`CliLauncher::launch_held`] と同じく止めたまま起こす。
+    /// 引数も環境も `spec` と親からは取らない。`spec` から組み立てる道に黙って戻らないよう、できない起動役は断る（既定）。
+    fn launch_prepared(
+        &self,
+        _spec: &LaunchSpec,
+        _prepared: &crate::PreparedLaunch,
+    ) -> HeldChild<Self::Writer, Self::Reader> {
+        let error = "この起動役は、検査を通った内容だけからは起こせない";
+        Err(AgentError::Spawn(error.into()).into())
     }
     /// `spec` の子を、開始を許可するまで動かさずに OS の監督下へ置けるか。置けない起動役（別の端末の ssh、
     /// unix でない環境）は `false`。その起動は、停止のフェンスが開いていると確かめる区間の中で行い、停止の証拠は

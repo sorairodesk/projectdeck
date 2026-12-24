@@ -351,6 +351,7 @@ fn closing_words_in_examples_and_quotes_are_not_read() {
         "```\nCloses #1",
         "```\n``` まだ中\nCloses #1\n```",
         "- ```\n  Closes #1\n  ```",
+        "```\n- ```\nCloses #1\n```",
         "1. ~~~\n   Closes #1\n   ~~~",
         "> Closes #1",
         "<!-- 閉じる Issue は Closes #1 -->",

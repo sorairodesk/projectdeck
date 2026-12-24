@@ -482,6 +482,12 @@ impl Service {
         lock(&self.update_pause).wants_room = true;
     }
 
+    /// 枠を待った長さを数え直す。ドレインに入る（[`UpdatePause::begin`]）のと入れ違いで終わった回が、始まりを
+    /// 書き直すことがあるので、ドレインの間の回ごとに呼ぶ（#1550）。
+    pub(super) fn forget_room_wait(&self) {
+        lock(&self.update_pause).no_room_since = None;
+    }
+
     /// 枠待ちが長く続いていれば、置き忘れの裏の作業を持つプロセスを1つ止める。渡す回の終わりに呼ぶ。
     pub(super) fn free_room(&self, runtime: &mut dyn AgentRuntime) {
         let now = self.clock.now();
