@@ -40,8 +40,8 @@ use deck_service::{
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
-    GitHubRelease, GitHubSource, ProjectConfig, SlackReader, SlackWeb, SystemRunner,
-    TranscriptReader,
+    GitHubRelease, GitHubSource, ProjectCatalog, ProjectConfig, SlackReader, SlackWeb,
+    SystemRunner, TranscriptReader,
 };
 use deck_store::{BoardRef, IconStore, IdeaStore, SUPPORTED_SCHEMA, SqliteStore, StoreLocation};
 use tokio::net::TcpListener;
@@ -388,13 +388,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ))
         })
         .collect();
-    let board_io = Arc::new(GitHubBoards::new(projects.clone()).with_accounts(gh_accounts.clone()));
+    // GitHub を読み書きする部品は、同じ一覧を見る（動いたまま企画を足せるように。#419）。
+    let catalog = ProjectCatalog::from(projects);
+    let board_io = Arc::new(GitHubBoards::new(catalog.clone()).with_accounts(gh_accounts.clone()));
     // #773：すべての実行を開始時に登録する停止ポート。起動世代は Service が決めてから合わせる。
     let stop_port = deck_agent::StopPort::new(0);
     stop_port.set_first_run_record(|| Err("起動の途中".into()));
     let bot_host = Arc::new(LocalLinuxHost::new(config.host_id.clone(), exec));
     let idea_judge_dir = draft_dir.join("idea-judge");
-    let idea_materials = GitHubSource::new(projects.clone()).with_accounts(gh_accounts.clone());
+    let idea_materials = GitHubSource::new(catalog.clone()).with_accounts(gh_accounts.clone());
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
@@ -403,7 +405,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             host.clone(),
         )),
         work_source: Arc::new(
-            GitHubSource::new(projects.clone()).with_accounts(gh_accounts.clone()),
+            GitHubSource::new(catalog.clone()).with_accounts(gh_accounts.clone()),
         ),
         agent_source: Arc::new(ClaudeSessions::new(
             host.clone(),
@@ -416,7 +418,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         models: config.default_models(),
         host_names: config.host_names.clone(),
         ideas: IdeaStore::new(settings.data_dir.join("ideas")),
-        issues: GitHubIssueWriter::new(projects).with_accounts(gh_accounts.clone()),
+        issues: GitHubIssueWriter::new(catalog).with_accounts(gh_accounts.clone()),
         // 来週の材料を選ぶ使い捨ての `claude` の作業フォルダ。下書きと同じ置き場の中なので、セッションの
         // 一覧に出ない。
         picker: Arc::new(deck_agent::ClaudeWeeklyPicker::new(

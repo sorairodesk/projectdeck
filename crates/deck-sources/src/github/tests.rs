@@ -1244,3 +1244,63 @@ fn the_work_detail_carries_the_triage_read_by_the_list() {
         Some("dot")
     );
 }
+
+/// 決めた行が呼ばれたとき、企画の一覧を入れ替える偽の `gh`。
+struct Swapping {
+    inner: FakeRunner,
+    on: String,
+    catalog: ProjectCatalog,
+    next: Vec<ProjectConfig>,
+}
+
+impl CommandRunner for Swapping {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        if format!("{program} {}", args.join(" ")) == self.on {
+            self.catalog
+                .replace(crate::CatalogSnapshot::new(self.next.clone(), []));
+        }
+        self.inner.run(program, args)
+    }
+}
+
+#[test]
+fn a_catalog_replaced_during_a_fetch_takes_effect_from_the_next_one() {
+    let plain = |id: &str, name: &str| ProjectConfig {
+        id: ProjectId(id.into()),
+        repos: vec![RepoRef {
+            owner: "o".into(),
+            name: name.into(),
+        }],
+        board: None,
+        ..config()
+    };
+    let other = |line: &str| line.replace("o/r", "o/s");
+    let one = json(vec![issue(1, "OPEN", &[])]);
+    let inner = runner()
+        .ok(ISSUES, &one)
+        .ok(PRS, "[]")
+        .ok(&other(ISSUES), &one)
+        .ok(&other(PRS), "[]");
+    // 最初の企画（o/r）を取っている途中で、それを外して別の企画（o/s）を足す。
+    let catalog = ProjectCatalog::from(vec![plain("deck", "r")]);
+    let swapping = Swapping {
+        inner,
+        on: ISSUES.into(),
+        catalog: catalog.clone(),
+        next: vec![plain("later", "s")],
+    };
+    let source = GitHubSource::with_runner(catalog, swapping);
+    let fetched = |source: &GitHubSource<Swapping>| -> Vec<String> {
+        let works = source.fetch_works().unwrap();
+        assert_eq!(works.problem, None);
+        let ids = works.items.into_iter().map(|work| work.work.project.0);
+        ids.collect()
+    };
+    assert_eq!(fetched(&source), ["deck"]);
+    assert_eq!(
+        *source.runner.inner.calls.lock().unwrap(),
+        [rate_line(), ISSUES.into(), PRS.into()]
+    );
+    assert_eq!(fetched(&source), ["later"]);
+    assert_eq!(source.fetch_projects().unwrap().items[0].id.0, "later");
+}

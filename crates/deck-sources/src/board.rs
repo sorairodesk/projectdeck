@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::command::{SystemRunner, stderr_excerpt};
 use crate::github::{GraphQl, check_rate_limits, column_from_status, gh_json, gh_write_json};
 use crate::{
-    BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubBoard, ProjectConfig, ProjectItem,
+    BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubBoard, ProjectCatalog, ProjectItem,
     SourceError,
 };
 
@@ -202,7 +202,7 @@ fn option_for(options: &[StatusOption], column: Column) -> Option<&StatusOption>
 
 /// `gh` を使う [`BoardWriter`] と [`BoardReader`]。
 pub struct GitHubBoards<R = SystemRunner> {
-    projects: Vec<ProjectConfig>,
+    catalog: ProjectCatalog,
     runner: R,
     /// owner ごとの `gh` のアカウント。
     accounts: GhAccounts,
@@ -211,15 +211,15 @@ pub struct GitHubBoards<R = SystemRunner> {
 }
 
 impl GitHubBoards {
-    pub fn new(projects: Vec<ProjectConfig>) -> Self {
-        Self::with_runner(projects, SystemRunner::default())
+    pub fn new(catalog: impl Into<ProjectCatalog>) -> Self {
+        Self::with_runner(catalog, SystemRunner::default())
     }
 }
 
 impl<R: CommandRunner> GitHubBoards<R> {
-    pub fn with_runner(projects: Vec<ProjectConfig>, runner: R) -> Self {
+    pub fn with_runner(catalog: impl Into<ProjectCatalog>, runner: R) -> Self {
         Self {
-            projects,
+            catalog: catalog.into(),
             runner,
             accounts: GhAccounts::default(),
             etags: Mutex::default(),
@@ -464,7 +464,11 @@ impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
 
 impl<R: CommandRunner> BoardReader for GitHubBoards<R> {
     fn check_quota(&self) -> Result<(), SourceError> {
-        check_rate_limits(&self.runner, &self.accounts, &self.projects)
+        check_rate_limits(
+            &self.runner,
+            &self.accounts,
+            self.catalog.snapshot().projects(),
+        )
     }
 
     fn fetch_items(&self, board: &GitHubBoard) -> Result<Vec<ProjectItem>, SourceError> {
@@ -524,7 +528,8 @@ impl<R: CommandRunner> BoardReader for GitHubBoards<R> {
     fn poll_changes(&self, heads: &[(RepoRef, String)]) -> Result<bool, SourceError> {
         let mut etags = self.etags.lock().unwrap_or_else(|e| e.into_inner());
         let initial = etags.is_empty();
-        let repos = self.projects.iter().flat_map(|project| &project.repos);
+        let catalog = self.catalog.snapshot();
+        let repos = catalog.projects().iter().flat_map(|project| &project.repos);
         // いちばん新しく更新された1件が変われば、ETag が変わる。PR も Issue の一覧に出る。
         // 読むアカウントを選べるよう、URL とリポジトリの持ち主を組にする。
         let mut paths: Vec<(String, &str)> = repos
