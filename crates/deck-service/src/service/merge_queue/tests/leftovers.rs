@@ -119,22 +119,42 @@ fn a_held_label_left_halfway_stays_while_the_pr_waits() {
         assert_eq!(live(&h), STOPPED);
         assert!(has(&h, "merge:held"));
     }
-    // 待つ理由がなくなれば、前と同じく外す（差し戻しでは、利用者が有効にした自動マージを止めない）。
+    // 待つ理由がなくなっても、差し戻しのうちは外さない。直して通れば入れ、ラベルも片付ける。
     stop_waiting(&h, false);
     h.wait(120);
     tick_with_workflow(&h);
+    assert_eq!(live(&h), STOPPED);
+    h.reviewer.accept(1);
+    diff(&h, "+fixed again");
+    h.push(1, "h1c");
+    for _ in 0..3 {
+        h.wait(120);
+        tick_with_workflow(&h);
+    }
+    assert_eq!(live(&h), (true, true));
     assert!(!has(&h, "merge:held") && !has(&h, "merge:conflict"));
-    assert!(live(&h).1);
 }
 
+/// 差し戻しのうちに衝突だけが直っても、自動マージを付け直さない。
 #[test]
-fn a_declined_pr_that_does_not_wait_gets_its_auto_merge_back() {
+fn a_declined_pr_stays_out_when_its_conflict_is_fixed() {
     for state in RESOLVED {
         let h = conflicted_before_the_queue();
         h.reviewer.reject(1, "まだ違う");
         fix_the_conflict(&h, state);
-        tick_with_workflow(&h);
-        assert_eq!(live(&h), (false, true), "{state:?}");
+        for _ in 0..3 {
+            h.wait(120);
+            tick_with_workflow(&h);
+            assert_eq!(live(&h), STOPPED, "{state:?}");
+        }
+        h.reviewer.accept(1);
+        diff(&h, "+fixed again");
+        h.push(1, "h1c");
+        for _ in 0..3 {
+            h.wait(120);
+            tick_with_workflow(&h);
+        }
+        assert_eq!(live(&h), (true, true), "{state:?}");
         assert!(!has(&h, "merge:conflict"));
     }
 }
@@ -481,12 +501,15 @@ enum Read {
     /// 読む順番が来ていない（同時に読む数が埋まっている）。
     NotYet,
     Reading,
+    /// 読めなかった（時間切れ、利用の上限など）。
+    Failed,
     Declined,
 }
 
-const READS: [Read; 3] = [Read::NotYet, Read::Reading, Read::Declined];
+const READS: [Read; 4] = [Read::NotYet, Read::Reading, Read::Failed, Read::Declined];
 
-/// `auto-merge.yml` が開いたときに自動マージを有効にした、入れたことのない PR 1。検査を待っている。
+/// `auto-merge.yml` が開いたときに自動マージを有効にした、入れたことのない PR 1。検査を待っている。レビューは、次の
+/// 回に `read` の様子になる。
 fn opened_with_auto_merge(read: Read) -> Harness {
     let h = harness_opts(read != Read::Reading, |c| {
         c.auto_enqueue = true;
@@ -501,52 +524,62 @@ fn opened_with_auto_merge(read: Read) -> Harness {
     match read {
         Read::NotYet => h.review_slot_taken(true),
         Read::Reading => {}
-        Read::Declined => {
-            h.reviewer.reject(1, "直す");
-            h.tick();
-            assert_eq!(h.review(1).state, PrReviewState::Declined);
-            assert_eq!(live(&h), (false, true), "待たせていなければ手を出さない");
-        }
+        Read::Failed => h.reviewer.fail(Some("時間切れ")),
+        Read::Declined => h.reviewer.reject(1, "直す"),
     }
     h
 }
 
-/// レビューの記録が「見送り」になる前でも、待たせた PR の自動マージは外す。待つ理由がなくなれば、レビューを
-/// 通ったときに入れる。
+/// [`opened_with_auto_merge`] の PR が、レビューを通るようにする。
+fn let_the_review_pass(h: &Harness, read: Read) {
+    match read {
+        Read::NotYet => h.review_slot_taken(false),
+        Read::Reading => {}
+        Read::Failed => {
+            h.reviewer.fail(None);
+            h.wait(600);
+        }
+        Read::Declined => {
+            h.reviewer.accept(1);
+            diff(h, "+fixed");
+            h.push(1, "h1b");
+        }
+    }
+}
+
+/// 入れたことのない PR も、今の head がレビューを通るまで、検査だけで入ることがない。待たせていても同じ。
 #[test]
-fn a_pr_never_queued_waits_whatever_its_review_says() {
-    for by_body in [false, true] {
+fn a_ready_pr_does_not_merge_before_its_review_passes() {
+    for wait in [None, Some(false), Some(true)] {
         for read in READS {
-            let case = format!("by_body={by_body} {read:?}");
+            let case = format!("by_body={wait:?} {read:?}");
             let h = opened_with_auto_merge(read);
-            wait_for_another(&h, by_body);
+            if let Some(by_body) = wait {
+                wait_for_another(&h, by_body);
+            }
             tick_with_workflow(&h);
             assert_eq!(live(&h), STOPPED, "{case}");
             assert!(has(&h, "merge:held"), "{case}");
             match read {
-                // 別のスレッドの結果は待たない。このあとは「見送り」になり、前からある試験の道を通る。
-                Read::Reading => {
-                    assert_eq!(h.review(1).state, PrReviewState::Reviewing, "{case}");
-                    continue;
-                }
                 Read::NotYet => assert!(h.reviews(1).is_empty(), "{case}"),
                 Read::Declined => assert_eq!(h.review(1).state, PrReviewState::Declined, "{case}"),
+                Read::Reading | Read::Failed => {
+                    assert_eq!(h.review(1).state, PrReviewState::Reviewing, "{case}");
+                }
             }
-            stop_waiting(&h, by_body);
+            // 別のスレッドの結果は、いつ届くか決まらない。
+            if read == Read::Reading {
+                continue;
+            }
+            if let Some(by_body) = wait {
+                stop_waiting(&h, by_body);
+            }
             for _ in 0..3 {
                 h.wait(120);
                 tick_with_workflow(&h);
-                // 印を付けた PR は、レビューを通るまで入れない（差し戻しのままでも）。
                 assert_eq!(live(&h), STOPPED, "{case}");
             }
-            match read {
-                Read::NotYet => h.review_slot_taken(false),
-                _ => {
-                    h.reviewer.accept(1);
-                    diff(&h, "+fixed");
-                    h.push(1, "h1b");
-                }
-            }
+            let_the_review_pass(&h, read);
             settle(&h);
             assert_eq!(live(&h), (true, true), "{case}");
             assert!(!has(&h, "merge:held"), "{case}");
@@ -554,34 +587,47 @@ fn a_pr_never_queued_waits_whatever_its_review_says() {
     }
 }
 
-/// 停止中も外す。再開したあとは、待つ理由がなくなり、レビューを通れば入れる。
+/// 停止中も外す。再開したあとも、レビューを通るまで入れない。
 #[test]
-fn a_pr_never_queued_that_waits_loses_auto_merge_while_paused() {
-    for read in [Read::NotYet, Read::Declined] {
+fn a_ready_pr_not_read_yet_loses_auto_merge_while_paused() {
+    for read in [Read::NotYet, Read::Failed, Read::Declined] {
         let h = opened_with_auto_merge(read);
-        h.tick();
         pause(&h);
-        wait_for_another(&h, false);
         h.tick();
         assert_eq!(live(&h), STOPPED, "{read:?}");
         assert!(!has(&h, "merge:held"), "{read:?}");
-        restart(&h);
+        if read == Read::NotYet {
+            restart(&h);
+            h.review_slot_taken(true);
+        }
         resume(&h);
         settle(&h);
         assert_eq!(live(&h), STOPPED, "{read:?}");
-        stop_waiting(&h, false);
-        h.reviewer.accept(1);
-        diff(&h, "+fixed");
-        h.push(1, "h1b");
+        let_the_review_pass(&h, read);
         settle(&h);
         assert_eq!(live(&h), (true, true), "{read:?}");
     }
 }
 
-/// Deck が読まない PR に印を付けると、だれも外さない。外部 PR と、自動で入れないリポジトリの
-/// PR には、待つ決まりがあっても手を出さない。
+/// 停止中に読み終えて通った PR は、停止中は入れず、再開したら入れる。
 #[test]
-fn a_waiting_pr_deck_never_reads_keeps_its_auto_merge() {
+fn a_ready_pr_that_passed_while_paused_goes_in_after_the_resume() {
+    let h = opened_with_auto_merge(Read::Failed);
+    h.reviewer.fail(None);
+    pause(&h);
+    h.tick();
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Judging);
+    assert_eq!(live(&h), STOPPED);
+    resume(&h);
+    settle(&h);
+    assert_eq!(live(&h), (true, true));
+}
+
+/// Deck が読まない PR に印を付けると、だれも外さない。外部 PR と、自動で入れないリポジトリの
+/// PR には、待つ決まりがあっても、読んでいなくても、手を出さない。
+#[test]
+fn a_pr_deck_never_reads_keeps_its_auto_merge() {
     for external in [true, false] {
         let h = harness_with(|c| {
             c.auto_enqueue = external;
@@ -592,6 +638,7 @@ fn a_waiting_pr_deck_never_reads_keeps_its_auto_merge() {
             h.external.lock().unwrap().insert(1);
         }
         set_pr(&h, 1, |pr| pr.auto_merge = true);
+        h.tick();
         wait_for_another(&h, false);
         h.tick();
         assert_eq!(live(&h), (false, true), "external={external}");
@@ -599,7 +646,7 @@ fn a_waiting_pr_deck_never_reads_keeps_its_auto_merge() {
     }
 }
 
-/// 利用者がカードから外した PR は、Deck が付け直さないので、そのあとの衝突を知らせない。
+/// 利用者が入れて外した PR は、レビューを通ってまた入るまで、そのあとの衝突を知らせない。
 #[test]
 fn a_pr_the_user_removed_is_not_told_about_a_new_conflict() {
     let h = conflicted_before_the_queue();
@@ -627,4 +674,201 @@ fn letting_a_held_pr_go_keeps_the_refusals() {
     let wait = refused_wait(2);
     assert!(!refused.may_ask(at(wait - 1)));
     assert!(refused.may_ask(at(wait)));
+}
+
+/// 定期の処理と止まりの見張りを、5分おきに `minutes` 分回す。最後に開いている、独立レビューの止まりの判断待ちの文を
+/// 返す。
+fn watch(h: &Harness, minutes: i64) -> Option<String> {
+    for _ in 0..minutes / 5 {
+        // `tick` が30秒進める。
+        h.wait(270);
+        tick_with_workflow(h);
+        h.service.watch_stalls().unwrap();
+    }
+    let state = h.service.inner.lock().unwrap().store.state().unwrap();
+    let mut open = state.open_attention.iter();
+    let found = open.find(|a| a.id.0.starts_with("stall:review:"));
+    found.map(|a| a.ask.clone())
+}
+
+/// レビューが終わらないままの PR は、黙って止めず、1時間で利用者に知らせる。順番待ちのままでも、push があっても
+/// 同じ。
+#[test]
+fn a_pr_whose_review_never_ends_is_told_to_the_user() {
+    for (read, why) in [
+        (Read::Failed, "時間切れ"),
+        (Read::NotYet, "順番を待っている"),
+    ] {
+        let h = opened_with_auto_merge(read);
+        assert_eq!(watch(&h, 30), None, "{read:?}");
+        diff(&h, "+another change");
+        h.push(1, "h1b");
+        assert_eq!(watch(&h, 30), None, "{read:?}");
+        let told = watch(&h, 10).unwrap();
+        assert!(
+            told.contains("project-deck#1（") && told.contains(why),
+            "{told}"
+        );
+        // 読めれば入り、知らせも閉じる。
+        let_the_review_pass(&h, read);
+        assert_eq!(watch(&h, 20), None, "{read:?}");
+        assert_eq!(live(&h), (true, true), "{read:?}");
+    }
+}
+
+/// 前の知らせが開いたままでも、並べていない PR が増えたら出し直す。続けて増えても、1時間はあける。
+#[test]
+fn a_new_stuck_pr_is_added_to_the_open_notice() {
+    let h = opened_with_auto_merge(Read::Failed);
+    watch(&h, 30);
+    h.open_pr(2);
+    let told = watch(&h, 40).unwrap();
+    assert!(!told.contains("project-deck#2（"), "{told}");
+    // 2件目の1時間は過ぎたが、前の知らせから1時間たっていない。
+    assert_eq!(watch(&h, 30), Some(told));
+    let told = watch(&h, 40).unwrap();
+    for name in ["project-deck#1（", "project-deck#2（"] {
+        assert!(told.contains(name), "{told}");
+    }
+}
+
+/// 再起動しても、停止して再開しても、続いている止まりを「解けた」にしない。長さも数え直さない。
+#[test]
+fn a_stuck_review_is_still_counted_after_a_restart() {
+    let h = opened_with_auto_merge(Read::Failed);
+    assert_eq!(watch(&h, 50), None);
+    restart(&h);
+    let told = watch(&h, 15);
+    assert!(told.is_some());
+    for paused in [false, true] {
+        if paused {
+            pause(&h);
+            h.tick();
+            assert!(!h.service.stuck_prs().unseen.is_empty());
+            resume(&h);
+        } else {
+            restart(&h);
+        }
+        // 定期の処理より先に見張る。
+        h.wait(300);
+        h.service.watch_stalls().unwrap();
+        assert_eq!(watch(&h, 0), told, "paused={paused}");
+        assert_eq!(watch(&h, 10), told, "paused={paused}");
+    }
+}
+
+/// 止めたあとで Deck が読まない PR に変わっても、読んでいない head は入れず、利用者に知らせる。
+#[test]
+fn a_stopped_pr_deck_no_longer_reads_is_told_to_the_user() {
+    for read in [Read::Declined, Read::NotYet] {
+        let h = opened_with_auto_merge(read);
+        tick_with_workflow(&h);
+        h.external.lock().unwrap().insert(1);
+        if read == Read::Declined {
+            set_pr(&h, 1, |pr| pr.auto_merge = true);
+        }
+        assert_eq!(watch(&h, 60), None, "{read:?}");
+        assert_eq!(live(&h), STOPPED, "{read:?}");
+        let told = watch(&h, 10).unwrap();
+        assert!(told.contains("読まない PR"), "{told}");
+        // 利用者がカードから入れれば解ける。
+        h.enqueue(1);
+        assert_eq!(watch(&h, 10), None, "{read:?}");
+        assert!(live(&h).0 && !has(&h, "merge:held"), "{read:?}");
+    }
+}
+
+/// ほかの、進まないまま止まる道。
+#[test]
+fn other_ways_a_pr_stays_stopped_are_told_to_the_user() {
+    // レビューは通ったが、キューのラベルを付けられない。
+    let h = opened_with_auto_merge(Read::Failed);
+    h.reviewer.fail(None);
+    h.github.repo.lock().unwrap().fail_label = Some("queue".into());
+    let told = watch(&h, 70).unwrap();
+    assert!(told.contains("次の回に入れ直す"), "{told}");
+    // 差し戻しのあと本文だけを直したが、順番が来ない。
+    let h = opened_with_auto_merge(Read::Declined);
+    h.tick();
+    h.review_slot_taken(true);
+    h.body(1, "直した");
+    let told = watch(&h, 70).unwrap();
+    assert!(told.contains("順番を待っている"), "{told}");
+    // キューに入れたすぐあとに、merge 先を変えて戻した。利用者がカードから外したときは知らせない。
+    for by_user in [false, true] {
+        let h = opened_with_auto_merge(Read::NotYet);
+        h.tick();
+        h.review_slot_taken(false);
+        h.tick();
+        assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+        match by_user {
+            true => remove(&h),
+            false => {
+                set_pr(&h, 1, |pr| pr.base = "main".into());
+                h.tick();
+                set_pr(&h, 1, |pr| pr.base = "develop".into());
+            }
+        }
+        let told = watch(&h, 70);
+        assert_eq!(told.is_none(), by_user, "{told:?}");
+    }
+    // 自動で入れない設定に変わったあとに、印だけが残った。
+    let h = harness_with(|c| c.agent_review = true);
+    h.open_pr(1);
+    h.label(1, &["merge:held"]);
+    let told = watch(&h, 70).unwrap();
+    assert!(told.contains("設定に変わった"), "{told}");
+}
+
+/// 差し戻し・見送り・Draft と、Deck が止めていない PR は、独立レビューの止まりに入れない。
+#[test]
+fn only_a_pr_that_cannot_move_on_is_told_to_the_user() {
+    let h = opened_with_auto_merge(Read::Declined);
+    h.open_pr(2);
+    h.label(2, &["hold"]);
+    h.open_pr(3);
+    h.external.lock().unwrap().insert(3);
+    assert_eq!(watch(&h, 120), None);
+    // 読めないまま、カードから入れるか Draft に戻す。
+    for draft in [false, true] {
+        let h = opened_with_auto_merge(Read::Failed);
+        watch(&h, 30);
+        match draft {
+            true => set_pr(&h, 1, |pr| pr.state = PrState::Draft),
+            false => {
+                h.enqueue(1);
+            }
+        }
+        assert_eq!(watch(&h, 120), None, "draft={draft}");
+    }
+}
+
+/// Deck が読まない PR でも、待たせているあいだは、衝突が直っただけで自動マージを付け直さない。
+#[test]
+fn a_waiting_external_pr_is_not_restored_after_its_conflict() {
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.agent_review = true;
+        c.catch_up = true;
+    });
+    h.open_pr(1);
+    h.external.lock().unwrap().insert(1);
+    set_pr(&h, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Conflicted;
+    });
+    h.tick();
+    assert!(has(&h, "merge:conflict") && !live(&h).1);
+    wait_for_another(&h, false);
+    fix_the_conflict(&h, BranchState::Blocked);
+    for waiting in [true, false] {
+        for _ in 0..3 {
+            h.wait(120);
+            tick_with_workflow(&h);
+        }
+        assert_eq!(live(&h), (false, !waiting));
+        if waiting {
+            stop_waiting(&h, false);
+        }
+    }
 }

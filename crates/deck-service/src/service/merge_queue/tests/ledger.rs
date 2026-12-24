@@ -69,6 +69,7 @@ pub(super) fn restart(h: &Harness) {
     *lock(&queue.take_offs) = Default::default();
     lock(&queue.taken_over).clear();
     lock(&queue.released).clear();
+    lock(&queue.stuck).clear();
     *lock(&queue.jobs) = Default::default();
     *lock(&queue.test_ideas) = Default::default();
     h.service.bot_test_restart();
