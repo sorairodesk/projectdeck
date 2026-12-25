@@ -9,10 +9,12 @@ use deck_agent::{
     BackgroundTask, LimitSignal, LoginState, PauseKind, PauseStop, PauseView, RateLimitKind,
     WaitingMessages,
 };
+use deck_store::{MarkState, MessageQueue, MessageRef};
 use serde_json::json;
 
 use crate::common::*;
 use crate::dot::{declined_review, written};
+use crate::executor_guards::Place;
 use crate::limit_move::{
     HERE, ask_start, deck, enable, fail, finished, in_state, limit, look, said, say_to, sent_to,
     signal, started, starts, stop_by_limit, told, track_id,
@@ -21,6 +23,7 @@ use crate::limit_resume::{
     BACK, by_user, cancel, lines, move_to, open, sent, show_pr, start_issue, states, stop_again,
     stop_in, switch, two_issues,
 };
+use crate::send_queue::marks::mark;
 
 /// Deck が送る文の全部にある言葉。
 const DECK: &str = "Deck";
@@ -872,6 +875,50 @@ async fn a_pr_notice_not_delivered_before_the_end_is_told_again() {
         );
         // 直しの回数は、二重に数えない。
         assert_eq!(told(&h, "2回目です"), 0, "{case}");
+    }
+}
+
+/// 渡したかもしれない CI の失敗の知らせは、会話が終わっても残し、知らせ直さない。印のない知らせは、行を消す保存に失敗しても、
+/// 知らせ済みのまま失わない（#90）。
+#[tokio::test]
+async fn a_pr_notice_that_may_have_been_handed_is_kept_and_not_told_again() {
+    let to_bot = "この PR を書いている作業セッションが見つからないか";
+    let marks = [MarkState::Sending, MarkState::Rejected, MarkState::Unknown];
+    for state in marks.map(Some).into_iter().chain([None]) {
+        let place = Place::new();
+        let h = open(place.0.path(), None);
+        let id = bot_work(&h).await;
+        show_ci(&h, "aaaaaaa111", CiState::Pending);
+        show_ci(&h, "bbbbbbb222", CiState::Failed);
+        let queue = queue_paths::session(&id);
+        let waiting = h.queue(&queue).await.messages;
+        assert_eq!(waiting.len(), 1);
+        let notice = MessageRef {
+            queue: MessageQueue::Bot,
+            id: waiting[0].id.clone(),
+        };
+        match state {
+            Some(state) => mark(&place, &notice, "g", state),
+            None => place.raw(&format!(
+                "CREATE TRIGGER broken BEFORE DELETE ON bot_outbox WHEN OLD.id = '{}'
+                 BEGIN SELECT RAISE(ABORT, '試験'); END",
+                notice.id
+            )),
+        }
+        let path = format!("/v2/sessions/{id}/close");
+        assert!(h.post(&path, &json!({})).await.status().is_success());
+        for _ in 0..3 {
+            rounds(&h);
+            h.service.advance_merge_queue().unwrap();
+            h.service.tick_coordinators();
+        }
+        assert_eq!(h.queue(&queue).await.messages.len(), 1, "{state:?}");
+        assert_eq!(told(&h, to_bot) > 0, state.is_none(), "{state:?}");
+        if state.is_none() {
+            place.raw("DROP TRIGGER broken");
+            h.service.tick_coordinators();
+            assert!(h.queue(&queue).await.messages.is_empty());
+        }
     }
 }
 

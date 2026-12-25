@@ -13,10 +13,14 @@ use deck_agent::{
 };
 use deck_api::approval_kinds as kinds;
 use deck_service::{CodexGate, CodexPort};
-use deck_store::{ExecutorBinding, ExecutorGuard, ExecutorStore};
+use deck_store::{
+    BotOutboxStore, ExecutorBinding, ExecutorGuard, ExecutorStore, MarkState, MessageQueue,
+    MessageRef, MessageStore, NewBotMessage, QueueTarget, SendQueueStore,
+};
 
 use crate::bot_control::pause;
 use crate::common::*;
+use crate::send_queue::marks::mark_in;
 use crate::start_queue::{OpenCli, choose_mac, open_queue};
 
 /// 無操作の会話を止めるまでの秒数。
@@ -81,6 +85,8 @@ struct Disk {
     files: Place,
     /// サービスを止めるとき、Codex が消えるのを待つ長さ。
     reap: Duration,
+    /// 閉じるとき、自分で終わるのを待つ長さ。
+    grace: Duration,
 }
 
 struct Deck {
@@ -101,6 +107,7 @@ impl Disk {
             data: tempfile::tempdir().unwrap(),
             files: Place::new(name),
             reap: Duration::from_millis(200),
+            grace: Duration::from_millis(100),
         }
     }
 
@@ -145,6 +152,7 @@ impl Disk {
             Box::new(
                 runtime_for(&codex, &time, &Arc::default(), &opts)
                     .with_stop_port(port.clone())
+                    .with_close_grace(self.grace)
                     .with_reap_limit(reap)
                     .with_close_all_limit(reap),
             ),
@@ -799,4 +807,83 @@ async fn a_codex_of_the_user_outlives_a_bot_pause() {
     let error = d.h.service.fork_session(&codex, fork, true).unwrap_err();
     assert_eq!(error.kind, ApiErrorKind::Forbidden, "{error:?}");
     assert_eq!(d.claude_starts(), 0);
+}
+
+/// 終わると決まった Codex と、版の切り替えを待っている間の Codex には、「もう一度送る」も書き直しも断り、印を残す。閉じた
+/// 直後は、会話がまだ「作業中」に見える。
+#[tokio::test]
+async fn a_marked_message_stays_marked_while_codex_is_going_away() {
+    let cases = [(false, 0), (false, 1), (true, 0), (true, 1)];
+    for (draining, at_row) in cases {
+        let mut disk = Disk::new(&format!("svc-marks-{draining}-{at_row}"));
+        disk.grace = Duration::from_secs(30);
+        let d = disk.open();
+        let (id, world) = d.codex("k").await;
+        world.push_json(serde_json::json!({
+            "method": "turn/started",
+            "params": { "threadId": "th1", "turn": { "id": "tu1" } },
+        }));
+        d.until(&id, SessionState::Working).await;
+        let target = QueueTarget::Session(id.clone());
+        let bot = QueuedMessageId("bot".into());
+        let mut store = disk.store();
+        store
+            .put_bot_messages(&[NewBotMessage {
+                id: bot.clone(),
+                target: target.clone(),
+                repos: Vec::new(),
+                text: "bot の文".into(),
+                queued_at: at(T0),
+            }])
+            .unwrap();
+        let user = store.queued_messages(&target).unwrap().remove(0).id;
+        let rows = [(MessageQueue::User, user), (MessageQueue::Bot, bot)];
+        let (queue, message) = rows[at_row].clone();
+        let row = MessageRef { queue, id: message };
+        mark_in(&mut store, &row, "g", MarkState::Rejected);
+        let marks = store.message_marks(&target).unwrap();
+        assert_eq!(marks.len(), 1);
+
+        if draining {
+            d.h.service.start_drain(600, false).unwrap();
+        } else {
+            // 閉じるように言われても、すぐには終わらない。
+            world.stuck.store(true, Ordering::SeqCst);
+            let _ = d.h.service.close_session(&id);
+            assert_eq!(d.session(&id).await.state, SessionState::Working);
+        }
+        let again = || {
+            let request = ResendQueuedMessageRequest {
+                idempotency_key: key("again"),
+            };
+            d.h.service.resend_queued_message(&row.id, &request)
+        };
+        let request = UpdateQueuedMessageRequest {
+            text: "直した".into(),
+        };
+        let edited = d.h.service.update_queued_message(&row.id, request, true);
+        let hint = if draining {
+            ApiErrorHint::RetryLater
+        } else {
+            ApiErrorHint::NewSession
+        };
+        for refused in [again(), edited] {
+            let error = refused.unwrap_err();
+            assert_eq!(error.kind, ApiErrorKind::Conflict, "{row:?}");
+            assert_eq!(error.hint, Some(hint), "{row:?}");
+        }
+        assert_eq!(store.message_marks(&target).unwrap(), marks);
+        if draining {
+            d.h.service.stop_drain().unwrap();
+            again().unwrap();
+            assert!(store.message_marks(&target).unwrap().is_empty());
+        } else {
+            // 終わった後も残る。
+            world.stuck.store(false, Ordering::SeqCst);
+            world.crash();
+            d.until(&id, SessionState::Done).await;
+            d.h.service.tick_coordinators();
+            assert_eq!(store.message_marks(&target).unwrap(), marks);
+        }
+    }
 }

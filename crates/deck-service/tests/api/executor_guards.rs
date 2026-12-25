@@ -26,7 +26,7 @@ impl Place {
         Self(tempfile::tempdir().unwrap())
     }
 
-    fn store(&self) -> SqliteStore {
+    pub(crate) fn store(&self) -> SqliteStore {
         SqliteStore::open(StoreLocation {
             database: self.0.path().join("deck.sqlite3"),
             backup_dir: self.0.path().join("backups"),
@@ -34,7 +34,7 @@ impl Place {
         .unwrap()
     }
 
-    fn raw(&self, sql: &str) {
+    pub(crate) fn raw(&self, sql: &str) {
         let c = rusqlite::Connection::open(self.0.path().join("deck.sqlite3")).unwrap();
         c.execute_batch(sql).unwrap();
     }
@@ -44,7 +44,7 @@ impl Place {
         self.start_as(host, false)
     }
 
-    fn start_as(&self, host: &Arc<Host>, standby: bool) -> (Harness, StopPort) {
+    pub(crate) fn start_as(&self, host: &Arc<Host>, standby: bool) -> (Harness, StopPort) {
         let host: Arc<dyn HostObserver> = host.clone();
         let h = harness_in_data_dir_as(self.0.path(), host, standby);
         let port = StopPort::new(0);

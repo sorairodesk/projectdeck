@@ -17,6 +17,7 @@ use deck_store::{
 use super::bot_send::session_repos;
 use super::dot_workers::{WORKER_NOTICE, clip, tracks_of};
 use super::merge_queue::adopted_column;
+use super::send_queue::drop_unmarked_bots;
 use super::settle::tracks_finished;
 use super::tracks::declined;
 use super::{Service, lock};
@@ -172,14 +173,13 @@ impl Service {
         };
         let columns = self.columns_since(oldest)?;
         for (id, holding, bots) in held {
-            let gone = |bot: &&BotMessage| holding.withdrawn(&columns, bot.message.queued_at);
-            let Some(track) = bots.iter().find_map(|bot| gone(&bot)) else {
-                continue;
-            };
-            let bots: Vec<&BotMessage> = bots.iter().filter(|bot| gone(bot).is_some()).collect();
-            let ids: Vec<QueuedMessageId> = bots.iter().map(|b| b.message.id.clone()).collect();
-            lock(&self.inner).store.remove_bot_messages(&ids)?;
-            self.tell_withdrawn(&state, &id, track, &bots);
+            let gone = |bot: &BotMessage| holding.withdrawn(&columns, bot.message.queued_at);
+            let bots = bots.into_iter().filter(|bot| gone(bot).is_some()).collect();
+            let dropped = drop_unmarked_bots(lock(&self.inner).store.as_mut(), bots)?;
+            // 渡したかもしれない発言（#90）だけなら、「渡さずに取り消した」とは伝えない。
+            if let Some(track) = dropped.iter().find_map(gone) {
+                self.tell_withdrawn(&state, &id, track, &dropped);
+            }
         }
         Ok(())
     }
@@ -189,7 +189,7 @@ impl Service {
         state: &StoredState,
         id: &SessionId,
         track: &TrackColumnAt,
-        bots: &[&BotMessage],
+        bots: &[BotMessage],
     ) {
         let count = bots.len();
         let why = match track.column {
