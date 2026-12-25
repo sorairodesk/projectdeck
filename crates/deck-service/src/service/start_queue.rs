@@ -715,7 +715,9 @@ fn wait_label(reason: StartWait, cap: Option<u32>) -> String {
         StartWait::Update => "更新で止めた作業の続きが先（済んだら自動で開始）",
         StartWait::Failures => "失敗が続いたので停止中（再開は利用者）",
         StartWait::Attention => "判断待ちが多いので待っている（減ったら自動で開始）",
-        StartWait::SessionBusy => "前の会話の手が空くのを待っている（空いたら自動で開始）",
+        StartWait::SessionBusy => {
+            "前の会話の手が空くか、終わるのを待っている（そのあと自動で開始）"
+        }
         StartWait::Harness => "ハーネスを読めないので待っている（判断待ちで答えられる）",
         StartWait::Unreachable => "端末につながらない（つながったら自動で開始）",
         StartWait::Folder => "まだ作業フォルダを用意できない（できしだい自動で開始）",

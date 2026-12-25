@@ -23,12 +23,15 @@ use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::charter::Verdict;
 use super::decision_packs::DecidedBy;
-use super::executor_guard::ensure_takes_messages;
+use super::executor_guard::{ensure_takes_messages, takes_no_messages};
 use super::start_queue::AllowedBy;
+use super::track_order::live_work;
 use super::*;
 
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
 pub(super) const DOT_WRITE_PREFIX: &str = "dot-write:";
+/// Codex の会話が残っている作業を、bot が重ねて始めようとしたとき。
+const CODEX_AT_WORK: &str = "この作業は、まだ終わっていない Codex の会話が持っている。発言を送れないので、重ねて始めない。続けるか終わらせるかを ask_user で利用者に聞く";
 
 pub(crate) fn is_dot_write(id: &AttentionId) -> bool {
     id.0.starts_with(DOT_WRITE_PREFIX)
@@ -1765,6 +1768,10 @@ impl Service {
                     .find(|item| item.number() == work.issue && same_repo(item.repo(), &work.repo))
                     .ok_or_else(|| conflict("Track からその Issue が外れている"))?;
                 let work = work_of(&state, track, item)?.work.clone();
+                // 送れない会話の横で始めると、同じ作業が2つ動く（自動の開始は、終わるのを待つ。#90）。
+                if live_work(runtime, &state, track, &work).is_some_and(takes_no_messages) {
+                    return Err(conflict(CODEX_AT_WORK));
+                }
                 let targets = vec![
                     BindingTarget::Work(work.clone()),
                     BindingTarget::Track(track.id.clone()),

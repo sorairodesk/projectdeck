@@ -225,3 +225,36 @@ async fn a_session_on_the_issue_counts_and_an_open_pr_is_not_adopted() {
     assert_eq!(runs[0]["merged_prs"], 0);
     assert_eq!(runs[0]["cost_micro_usd"], 100_000);
 }
+
+/// 再起動で終わった Codex は、作業の失敗と数えない。ほかの失敗は数える（#90）。
+#[tokio::test]
+async fn codex_ended_by_a_restart_is_not_a_failed_run() {
+    for (why, outcome) in [
+        (
+            "Deck の再起動で終わった。Codex の会話は起こし直せない",
+            "adopted",
+        ),
+        ("ほかのわけ", "failed"),
+    ] {
+        let h = harness();
+        let track = card_of(&h.state().await, 1).track.id;
+        let mut work = h.start(SessionRole::Work, "w1").await.session;
+        work.provider = Provider::Codex;
+        work.state = SessionState::Failed;
+        work.restart_handling = Some(RestartHandling {
+            at: Timestamp::from_unix_secs(1).unwrap(),
+            action: RestartAction::Left,
+            reason: why.into(),
+        });
+        h.emit(vec![
+            DeckEvent::BindingAdded(WorkBinding {
+                session: work.id.clone(),
+                target: BindingTarget::Track(track.clone()),
+            }),
+            DeckEvent::SessionUpdated(work),
+        ]);
+        move_to(&h, &track, Column::Done, "m1").await;
+        let all = lines(&h);
+        assert_eq!(of_type(&all, "run")[0]["outcome"], outcome, "{all:?}");
+    }
+}

@@ -67,6 +67,15 @@ pub(super) fn handled(
     });
 }
 
+/// Deck の再起動で終わった、起こし直せない会話か（Codex）。作業そのものの失敗と分けるため。
+pub(super) fn ended_by_restart(session: &AgentSession) -> bool {
+    let handling = session.restart_handling.as_ref();
+    is_ended(session.state)
+        && handling.is_some_and(|handling| {
+            [reason::EXECUTOR_GONE, reason::EXECUTOR_ELSEWHERE].contains(&handling.reason.as_str())
+        })
+}
+
 /// `session` に、開いている「作業を再開するか」の判断待ちがあるか。
 pub(super) fn asked_to_restart(state: &StoredState, session: &SessionId) -> bool {
     state.open_attention.iter().any(|a| {

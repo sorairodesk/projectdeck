@@ -136,6 +136,42 @@ impl Service {
         }
     }
 
+    /// まだ終わっていない Codex の会話と、その状態。サービスを止めるとき、閉じる前に読む。
+    pub(super) fn live_codex(&self) -> Vec<(SessionId, SessionState)> {
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return Vec::new();
+        };
+        let live = |s: &AgentSession| s.provider == Provider::Codex && !is_ended(s.state);
+        let sessions = state.sessions.into_iter().filter(live);
+        sessions.map(|s| (s.id, s.state)).collect()
+    }
+
+    /// サービスを止めて終わった Codex の会話に、わけを残す。`before` は [`Self::live_codex`]。
+    ///
+    /// ターンの途中で切ったものは、落ちたときと同じ終わりにする。作業が止まったことを、見張りが bot に知らせる。
+    pub(super) fn explain_stopped_codex(&self, before: &[(SessionId, SessionState)]) {
+        let now = self.clock.now();
+        let why = restart_record::reason::EXECUTOR_GONE;
+        let mut inner = lock(&self.inner);
+        let Ok(state) = inner.store.state() else {
+            return;
+        };
+        for mut session in state.sessions {
+            let id = session.id.clone();
+            let was = before.iter().find(|(before, _)| *before == id);
+            match was.filter(|_| is_ended(session.state)) {
+                None => continue,
+                Some((_, SessionState::Idle | SessionState::Queued)) => {
+                    restart_record::handled(&mut session, now, RestartAction::Left, why);
+                }
+                Some(_) => fail_on_restart(&mut session, now, why),
+            }
+            if let Err(error) = self.record(&mut inner, now, DeckEvent::SessionUpdated(session)) {
+                eprintln!("deck-service: {id} が終わったわけを残せない: {error}");
+            }
+        }
+    }
+
     /// 守りの終わりとセッションの終わりを、1つにまとめて記録する。
     fn reclaim_guarded(
         &self,

@@ -194,11 +194,14 @@ fn row_text(row: &RunTallyRow) -> String {
     if !outcomes.is_empty() {
         text.push_str(&format!("：{}", outcomes.join("・")));
     }
-    text.push_str(&format!(
-        "（費用の中央値 {}・所要の中央値 {}）",
-        usd(row.median_cost_micro_usd),
-        span(row.median_active_ms / 1000)
-    ));
+    text.push_str(&match row.measured() {
+        true => format!(
+            "（費用の中央値 {}・所要の中央値 {}）",
+            usd(row.median_cost_micro_usd),
+            span(row.median_active_ms / 1000)
+        ),
+        false => "（費用と所要は不明）".to_owned(),
+    });
     if row.thin {
         text.push_str(" ※件数が少ない");
     }
@@ -315,6 +318,7 @@ mod tests {
                 row("review", Some("reviewer"), 2),
                 row("implement", Some("implementer"), 12),
                 row("implement", None, 1),
+                row("implement", Some("codex_app_server"), 1),
             ],
         };
         assert_eq!(
@@ -323,9 +327,10 @@ mod tests {
                 "実績表（直近 30 日・企画 deck）",
                 "件数は Track とセッションの組の数。5 件より少ない行は「件数が少ない」で、振り分けの根拠にしない。",
                 "",
-                "■ implement・計 13 件（2）",
+                "■ implement・計 14 件（3）",
                 "  12 件 implementer・sonnet・high：採用 11・差し戻し 1（費用の中央値 $1.23・所要の中央値 12分）",
                 "  1 件 起動の記録なし：差し戻し 1（費用の中央値 $1.23・所要の中央値 12分） ※件数が少ない",
+                "  1 件 codex_app_server・sonnet・high：差し戻し 1（費用と所要は不明） ※件数が少ない",
                 "",
                 "■ review・計 2 件（1）",
                 "  2 件 reviewer・sonnet・high：採用 1・差し戻し 1（費用の中央値 $1.23・所要の中央値 12分） ※件数が少ない",

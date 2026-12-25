@@ -116,6 +116,35 @@ async fn the_user_is_not_asked_to_allow_a_message_to_codex() {
     assert!(open.iter().all(|a| !a.id.0.starts_with("dot-write:")));
 }
 
+/// 終わっていない Codex の会話が持つ作業を、bot に重ねて始めさせない。一覧でも、Codex の会話と分かるようにする。
+#[tokio::test]
+async fn the_bot_does_not_start_a_second_session_beside_codex() {
+    for (state, refused) in [
+        (SessionState::Working, true),
+        (SessionState::Idle, true),
+        (SessionState::Done, false),
+    ] {
+        let (h, app, id) = working().await;
+        h.emit(vec![as_codex(&id, state)]);
+        let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
+        let listed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut sessions = listed["sessions"].as_array().unwrap().iter();
+        if let Some(found) = sessions.find(|s| s["id"] == id.0.as_str()) {
+            assert_eq!(found["provider"], "codex");
+            assert_eq!(found.get("note").is_some(), refused, "{state:?} {found}");
+        } else {
+            assert!(!refused, "{text}");
+        }
+        let launched = h.launched().len();
+        let track = card_of(&h.state().await, 1).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "続きをして" });
+        let (failed, text) = tool(&app, "project-p", "start_track_session", start).await;
+        assert_eq!(failed, refused, "{state:?} {text}");
+        assert_eq!(text.contains("重ねて始めない"), refused, "{text}");
+        assert_eq!(h.launched().len() > launched, !refused, "{state:?}");
+    }
+}
+
 /// 守られたフォルダで止めてある会話には、利用者のためた発言も bot の発言も、守りが解けてから渡す。起こせない間は、
 /// ほかの会話の裏の作業を止めて場所を空けさせない。
 #[tokio::test]

@@ -1915,6 +1915,7 @@ impl Service {
                     .collect()
             })
             .unwrap_or_default();
+        let codex = self.live_codex();
         // 裏の作業があると自分では終わらないので、まとめて頼んでから待つ。
         for (id, closed) in held.iter().zip(runtime.close_all(&held)) {
             if let Err(error) = closed {
@@ -1927,6 +1928,7 @@ impl Service {
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();
         self.keep_resumable(&resumable);
+        self.explain_stopped_codex(&codex);
         // メモリにためた dot への知らせを、保護中のリポジトリの分も含めて残す（#773）。次の版が、1通にまとめて
         // 渡す。
         self.keep_dot_results();

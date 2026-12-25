@@ -905,6 +905,8 @@ fn read_dot(service: &Arc<Service>, dot: &CoordinatorId, limit: u32) -> Result<V
 }
 
 /// 振り分けの提案の説明に足す文。
+/// `deck_state` の、まだ終わっていない Codex の会話に添える文。
+const CODEX_NOTE: &str = "Codex の会話。まだ send_to_session で送れない。終わるまで、同じ作業は start_track_session で始められない";
 const SUGGESTION_NOTE: &str = "提案は根拠つきの目安で、Track・企画の設定のモデルが優先（Deck は提案でモデルを変えない）。件数の足りない種類は提案なし。";
 
 /// 書くツールの説明に足す文。
@@ -1346,6 +1348,13 @@ fn state_summary(
             });
             if resumable {
                 value["resumable"] = json!(true);
+            }
+            // Codex の会話には、まだ発言を送れない（#90）。
+            if s.provider == Provider::Codex {
+                value["provider"] = json!(s.provider);
+                if !matches!(s.state, SessionState::Done | SessionState::Failed) {
+                    value["note"] = json!(CODEX_NOTE);
+                }
             }
             // 再起動のあと、Deck がどう扱ったか（#491）。
             if let Some(handling) = &s.restart_handling {
