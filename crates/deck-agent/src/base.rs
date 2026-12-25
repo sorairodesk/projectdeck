@@ -256,7 +256,7 @@ pub enum PermissionDecision {
     },
 }
 
-/// bot の停止のフェンスが断った理由（#1455）。画面と CLI に出す。
+/// 今は起こせない理由。bot の停止のフェンス（#1455）か、終わる途中の Codex（#90）。画面と CLI に出す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FencedWhy {
     /// bot か Deck の起動。
@@ -267,6 +267,8 @@ pub enum FencedWhy {
     BotSession,
     /// 停止の状態を、まだ復元していない。
     Restoring,
+    /// 作業フォルダを、まだ消えたと確かめていない Codex が使っている。
+    Reclaiming,
 }
 
 impl fmt::Display for FencedWhy {
@@ -283,6 +285,9 @@ impl fmt::Display for FencedWhy {
             }
             Self::Restoring => {
                 "Deck が起動したばかりで、bot の停止の状態をまだ読み込んでいない。少し待ってから、もう一度始める"
+            }
+            Self::Reclaiming => {
+                "この作業フォルダを使っていた Codex を終わらせている途中なので、まだ始められない。少し待つと始められる"
             }
         })
     }
@@ -370,6 +375,7 @@ impl fmt::Display for AgentError {
             AgentError::LaunchedThenFailed { reason, .. } => {
                 write!(f, "claude を起こしたあとの準備に失敗した: {reason}")
             }
+            AgentError::Fenced(why @ FencedWhy::Reclaiming) => why.fmt(f),
             AgentError::Fenced(why) => write!(f, "bot_pause_fenced: {why}"),
             AgentError::BotWorkUnrecorded(reason) => {
                 write!(f, "bot の仕事を頼んだことを記録できないので、渡さなかった: {reason}")
@@ -534,6 +540,11 @@ pub trait AgentRuntime: Send {
     ///
     /// [`crate::ProcessPool`] の Codex では、`Ok` は「終わりを頼んだ」（[`Self::begin_close`]）。
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError>;
+    /// `spec` の Codex を、今起こせるか。起こさずに、[`Self::start`] が子を起こす前に見ることを全部見て、枠を空ける。
+    /// 作業フォルダは、まだ決まっていなくてよい。
+    fn codex_room(&mut self, _spec: &LaunchSpec) -> Result<(), AgentError> {
+        Err(AgentError::CodexDisabled)
+    }
     /// 終わりを頼むだけで、待たない。終わったことは、出来事（`Done`・`Failed`）で知らせる。待たない終わらせ方を持たない
     /// 実装（Claude）は、[`Self::close`] と同じ。
     fn begin_close(&mut self, session: &SessionId) -> Result<(), AgentError> {

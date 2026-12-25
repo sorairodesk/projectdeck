@@ -36,10 +36,7 @@ impl RoutedRuntime {
     }
 
     fn side(&self, session: &SessionId) -> usize {
-        match self.routes.get(session) {
-            Some(ExecutorRoute::CodexAppServer) => CODEX,
-            Some(ExecutorRoute::ClaudeCode) | None => CLAUDE,
-        }
+        self.routes.get(session).copied().map_or(CLAUDE, side_of)
     }
 
     fn of(&self, session: &SessionId) -> &dyn AgentRuntime {
@@ -66,6 +63,13 @@ impl RoutedRuntime {
     }
 }
 
+fn side_of(route: ExecutorRoute) -> usize {
+    match route {
+        ExecutorRoute::ClaudeCode => CLAUDE,
+        ExecutorRoute::CodexAppServer => CODEX,
+    }
+}
+
 /// 終わりを待つ時間が2つ分にならないように、同時に捨てる。
 impl Drop for RoutedRuntime {
     fn drop(&mut self) {
@@ -81,10 +85,7 @@ impl AgentRuntime for RoutedRuntime {
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
         let refused = |why: &str| Err(AgentError::Spawn(why.into()));
         let route = spec.route;
-        let side = match route {
-            ExecutorRoute::ClaudeCode => CLAUDE,
-            ExecutorRoute::CodexAppServer => CODEX,
-        };
+        let side = side_of(route);
         let id = match (&spec.start, &spec.session_id) {
             (StartFrom::Fork(from), _) if side == CODEX || self.side(from) == CODEX => {
                 return refused("Codex の会話は fork できない");
@@ -197,6 +198,10 @@ impl AgentRuntime for RoutedRuntime {
 
     fn interrupt(&mut self, session: &SessionId) -> Result<(), AgentError> {
         self.of_mut(session).interrupt(session)
+    }
+
+    fn codex_room(&mut self, spec: &LaunchSpec) -> Result<(), AgentError> {
+        self.sides[side_of(spec.route)].codex_room(spec)
     }
 
     fn begin_close(&mut self, session: &SessionId) -> Result<(), AgentError> {

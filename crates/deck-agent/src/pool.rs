@@ -22,6 +22,7 @@
 //! 順番待ちの発言は失われる。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,7 @@ use crate::{
     AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, ClaudeCodeExecutor,
     CodexAppServerExecutor, Executor, ExecutorRoute, Fence, FencedWhy, ImageInput,
     LaunchGeneration, LaunchSpec, PauseStop, PauseView, PermissionDecision, Permit, StartFrom,
-    StartPermit, StartedBy, StartedSession, WaitingMessages,
+    StartPermit, StartedBy, StartedSession, WaitingMessages, both_paths, overlaps,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -617,8 +618,11 @@ impl<R: AgentRuntime> ProcessPool<R> {
         })
     }
 
-    /// `spec` の会話を起こすのを、今のフェンスが断るなら、その理由。`person` は、画面の人の要求か（#1455）。
+    /// `spec` の会話を起こすのを、今のフェンスか、終わる途中の Codex が断るなら、その理由。`person` は、画面の人の要求か（#1455）。
     fn refusal(&self, id: &SessionId, spec: &LaunchSpec, person: bool) -> Option<FencedWhy> {
+        if self.is_reclaiming(spec) {
+            return Some(FencedWhy::Reclaiming);
+        }
         match self.inner.fence() {
             Fence::Open => None,
             Fence::Unknown => Some(FencedWhy::Restoring),
@@ -630,6 +634,21 @@ impl<R: AgentRuntime> ProcessPool<R> {
             Fence::Paused if self.permit.user_may_run(id) => None,
             Fence::Paused => Some(FencedWhy::BotSession),
         }
+    }
+
+    /// Claude の `spec` の作業フォルダを、まだ消えたと確かめていない Codex が使っているか。動いている Codex とは、Claude
+    /// どうしと同じく、同じフォルダを使える。
+    fn is_reclaiming(&self, spec: &LaunchSpec) -> bool {
+        if spec.route == ExecutorRoute::CodexAppServer || spec.remote.is_some() {
+            return false;
+        }
+        let leaving = self.sessions.values().filter(|tracked| {
+            tracked.is_codex() && matches!(tracked.slot, Slot::Ending | Slot::Stopping { .. })
+        });
+        let dirs: Vec<PathBuf> = leaving
+            .flat_map(|tracked| both_paths(&tracked.spec.cwd))
+            .collect();
+        overlaps(&dirs, &spec.cwd)
     }
 
     /// 中の runtime でプロセスを起こす。起こすのは、ここからだけにする。
@@ -644,6 +663,10 @@ impl<R: AgentRuntime> ProcessPool<R> {
     ) -> Result<StartedSession, AgentError> {
         let users = spec.is_users();
         spec.by_person = person && users && self.permit.user_may_run(id);
+        // 枠を空けるのを待つ間に、Codex が落ちることがある。
+        if self.is_reclaiming(&spec) {
+            return Err(AgentError::Fenced(FencedWhy::Reclaiming));
+        }
         let passes = spec.by_person;
         // 中の runtime が分かるのは、断ったことだけ。利用者の会話に「bot の作業は始められない」と言わない。
         self.inner.start(spec).map_err(|error| match error {
@@ -899,6 +922,26 @@ impl<R: AgentRuntime> ProcessPool<R> {
         }
     }
 
+    /// 新しく起こす前に見ること。Codex なら、枠も空ける。
+    fn admit(&mut self, id: &SessionId, spec: &LaunchSpec) -> Result<(), AgentError> {
+        let codex = spec.route == ExecutorRoute::CodexAppServer;
+        if let Some(why) = self.refusal(id, spec, spec.by_person) {
+            return Err(AgentError::Fenced(why));
+        }
+        match self.sessions.get(id) {
+            Some(Tracked {
+                slot: Slot::Stopping { .. } | Slot::Ending,
+                ..
+            }) => Err(AgentError::NotReaped),
+            // 枠を入れ替えると、動いている Codex が数から漏れる。
+            Some(held) if codex || held.is_codex() => {
+                Err(AgentError::Spawn(format!("{id} はもう持っている")))
+            }
+            _ if codex => self.make_codex_room(),
+            _ => Ok(()),
+        }
+    }
+
     fn order(&mut self) -> u64 {
         self.next_order += 1;
         self.next_order
@@ -1009,7 +1052,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
                 Ok(()) => {}
                 // 確かめたあとにフェンスが閉じた。起こしていないので、発言を元の並びで戻して待たせておく
                 // （枠は順番待ちのままなので、順番の値は変わっていない）。
-                Err(AgentError::Fenced(_)) => {
+                Err(AgentError::Fenced(why)) => {
                     if let Some(Tracked {
                         slot: Slot::Queued { messages: held, .. },
                         ..
@@ -1017,8 +1060,8 @@ impl<R: AgentRuntime> ProcessPool<R> {
                     {
                         *held = messages;
                     }
-                    // 停止中なら、後ろで待つ利用者の会話は起こせる。
-                    if self.inner.fence() == Fence::Open {
+                    // 停止中なら、後ろで待つ利用者の会話は起こせる。フォルダのせいなら、後ろは別のフォルダ。
+                    if self.inner.fence() == Fence::Open && why != FencedWhy::Reclaiming {
                         break;
                     }
                     continue;
@@ -1247,23 +1290,8 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             spec.session_id = Some(id.clone());
         }
         let person = spec.by_person;
-        if let Some(why) = self.refusal(&id, &spec, person) {
-            return Err(AgentError::Fenced(why));
-        }
-        match self.sessions.get(&id) {
-            Some(Tracked {
-                slot: Slot::Stopping { .. } | Slot::Ending,
-                ..
-            }) => return Err(AgentError::NotReaped),
-            // 枠を入れ替えると、動いている Codex が数から漏れる。
-            Some(held) if codex || held.is_codex() => {
-                return Err(AgentError::Spawn(format!("{id} はもう持っている")));
-            }
-            _ => {}
-        }
-        if codex {
-            self.make_codex_room()?;
-        } else if self.next_runnable().is_some() || self.make_room() != Room::Free {
+        self.admit(&id, &spec)?;
+        if !codex && (self.next_runnable().is_some() || self.make_room() != Room::Free) {
             // 先に待っているものがあれば、追い越さない。
             return self.enqueue(id, spec);
         }
@@ -1370,6 +1398,14 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         }
     }
 
+    fn codex_room(&mut self, spec: &LaunchSpec) -> Result<(), AgentError> {
+        self.sync();
+        match &spec.session_id {
+            Some(id) if spec.route == ExecutorRoute::CodexAppServer => self.admit(id, spec),
+            _ => Err(AgentError::Spawn("Codex のセッションの ID がない".into())),
+        }
+    }
+
     fn stop_if_idle(
         &mut self,
         session: &SessionId,
@@ -1382,7 +1418,9 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
                 && tracked.last_activity.secs_until(now) >= i64::from(min_idle_secs)
         }) && !self.inner.write_unknown(session);
         if self.runs_codex(session) {
-            if idle {
+            // Codex は続きから起こせないので、終わらせてよいのは bot が始めたものだけ。
+            let users = |tracked: &Tracked| tracked.spec.started_by == StartedBy::Manual;
+            if idle && !self.sessions.get(session).is_some_and(users) {
                 self.begin_end(session)?;
             }
             return Ok(false);

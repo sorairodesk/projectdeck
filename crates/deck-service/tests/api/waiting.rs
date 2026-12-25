@@ -14,7 +14,7 @@ async fn queue(h: &Harness, id: &SessionId) -> QueuedMessageList {
 }
 
 /// bot が始めた作業中の会話。
-async fn working() -> (Harness, Router, SessionId) {
+pub(crate) async fn working() -> (Harness, Router, SessionId) {
     let (h, app) = deck(ALONE).await;
     set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "send").await;
     let id = started(&h, &app, 1, "opus").await;

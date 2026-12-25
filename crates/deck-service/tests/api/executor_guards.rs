@@ -543,6 +543,24 @@ async fn a_guarded_session_takes_no_messages() {
     assert!(h.launched().is_empty());
 }
 
+/// 終わる途中の Codex のフォルダで起こせなかったときは、待てば直る断りにし、同じ鍵で送り直せる。
+#[tokio::test]
+async fn a_folder_being_cleared_is_said_to_be_ready_soon() {
+    let (h, _app, id) = crate::waiting::working().await;
+    h.emit(vec![crate::limit_move::in_state(&id, SessionState::Idle)]);
+    let send = || h.service.send_message(&id, say("続き", "k"), false);
+    let reclaiming = deck_agent::FencedWhy::Reclaiming;
+    h.runtime.0.lock().unwrap().fail_send = Some(deck_agent::AgentError::Fenced(reclaiming));
+    let error = send().unwrap_err();
+    assert_eq!(error.message, reclaiming.to_string());
+    assert_eq!(error.hint, Some(ApiErrorHint::RetryLater));
+    let kind = approval_kinds::RECLAIMING;
+    assert_eq!(error.approval_kind.as_deref(), Some(kind));
+    let sent = h.sent().len();
+    assert!(!send().unwrap().duplicate);
+    assert_eq!(h.sent().len(), sent + 1);
+}
+
 /// bot の発言も、前の Codex には断り、守っているフォルダの Claude には、待っている分も含めて守りが解けてから渡す。
 #[tokio::test]
 async fn bot_messages_wait_for_a_guarded_folder() {

@@ -58,6 +58,7 @@ mod stop_port;
 mod testing;
 mod trace;
 mod weekly_pick;
+mod workdir;
 
 pub use account::*;
 pub use approval::*;
@@ -93,3 +94,4 @@ pub use spec::*;
 pub use stamp::*;
 pub use stop_port::*;
 pub use weekly_pick::*;
+pub use workdir::{both_paths, overlaps};
