@@ -2,7 +2,10 @@
 
 use deck_service::BotActor;
 
+use crate::bot_boots::run_outside;
+use crate::codex_messages::as_codex;
 use crate::common::*;
+use crate::limit_move::in_state;
 
 const PATH: &str = "/v2/bot-control";
 
@@ -1570,6 +1573,100 @@ async fn a_manual_run_that_received_bot_work_holds_the_pause_until_it_ends() {
     supervisor.set_observation(Observation::ExitedAndReaped(FAKE_PROOF));
     h.service.bot_drive().unwrap();
     assert_eq!(pausing_on(&h), (BotPhase::Paused, vec![]));
+}
+
+/// 利用者の Codex の会話は、bot に割り当てただけでは停止を待たせない（まだ何も渡っていない）。bot の仕事を受けていれば
+/// 待たせ、どの会話を終わらせるかを伝える。確かめられない形と Claude は、割り当てだけでも、前と同じ項目で待つ（#90）。
+#[tokio::test]
+async fn a_codex_of_the_user_holds_the_pause_once_it_has_bot_work() {
+    use deck_agent::{FakeSupervisor, StartedBy, StopPort};
+    const ALIVE: Option<&str> = Some("bot_pause_stop_evidence_timeout");
+    const NO_RUN: Option<&str> = Some("bot_pause_stop_registration_missing");
+    let (idle, done) = (SessionState::Idle, SessionState::Done);
+    let (user, worked) = ((StartedBy::Manual, false), (StartedBy::Manual, true));
+    let (codex, claude): (fn(&SessionId, SessionState) -> DeckEvent, _) = (as_codex, in_state);
+    for (what, session, state, runs, expected) in [
+        ("割り当てだけ", codex, idle, &[user][..], None),
+        (
+            "bot の仕事",
+            codex,
+            idle,
+            &[worked],
+            Some(BOT_PAUSE_CODEX_OPEN),
+        ),
+        ("Claude", claude, idle, &[user], ALIVE),
+        ("Claude に bot の仕事", claude, idle, &[worked], ALIVE),
+        (
+            "bot が始めた",
+            codex,
+            idle,
+            &[(StartedBy::Bot, false)],
+            ALIVE,
+        ),
+        ("前の世代に bot の仕事", codex, idle, &[worked, user], ALIVE),
+        ("後の世代に bot の仕事", codex, idle, &[user, worked], ALIVE),
+        ("登録がない", codex, idle, &[], NO_RUN),
+        ("会話だけ終わった", codex, done, &[worked], ALIVE),
+    ] {
+        let (h, app) = executions_harness().await;
+        let id = started_by_hand(&h, 1, "hand").await;
+        let send = serde_json::json!({ "session": id, "text": "続けて" });
+        let (failed, text) = tool(&app, "project-p", "send_to_session", send).await;
+        assert!(!failed, "{text}");
+        h.emit(vec![session(&id, state)]);
+        let port = StopPort::new(0);
+        for (by, bot_work) in runs {
+            port.register(deck_agent::Registration {
+                bot_work: *bot_work,
+                ..execution(&id.0, *by, FakeSupervisor::alive())
+            })
+            .unwrap();
+        }
+        h.service.set_bot_stop_port(port);
+        pause(&h.service);
+        h.service.bot_drive().unwrap();
+        let status = h.service.bot_status().unwrap();
+        let codes: Vec<&str> = status.unresolved.iter().map(|u| u.code.as_str()).collect();
+        assert_eq!(codes, Vec::from_iter(expected), "{what}");
+        let phase = expected.map_or(BotPhase::Paused, |_| BotPhase::Pausing);
+        assert_eq!(status.phase, phase, "{what}");
+        if expected == Some(BOT_PAUSE_CODEX_OPEN) {
+            let shown = &status.unresolved[0];
+            assert_eq!(shown.sessions, std::slice::from_ref(&id));
+            assert!(shown.detail.contains(&id.0), "{}", shown.detail);
+            // 見せ方だけなので、取り消した後の保護は前と同じ。
+            carry_on(&h.service);
+            let held = h.service.bot_status().unwrap().unresolved;
+            assert!(held.len() == 1 && held[0].is_hold(), "{held:?}");
+        }
+    }
+}
+
+/// 停止ポートがつながっていなければ、割り当てただけの Codex も待つ。別の端末で動かした分は、前と同じ項目で待つ。
+#[tokio::test]
+async fn a_codex_that_cannot_be_checked_holds_the_pause_as_before() {
+    for far in [false, true] {
+        let (h, app) = executions_harness().await;
+        let id = started_by_hand(&h, 1, "hand").await;
+        let send = serde_json::json!({ "session": id, "text": "続けて" });
+        assert!(!tool(&app, "project-p", "send_to_session", send).await.0);
+        h.emit(vec![as_codex(&id, SessionState::Idle)]);
+        if far {
+            let port = deck_agent::StopPort::new(0);
+            run_outside(&port, &id.0, deck_agent::StartedBy::Manual);
+            assert!(port.mark_bot_work(&id.0, 1));
+            h.service.set_bot_stop_port(port);
+        }
+        pause(&h.service);
+        h.service.bot_drive().unwrap();
+        let status = h.service.bot_status().unwrap();
+        let expected = match far {
+            true => "bot_pause_supervision_unsupported",
+            false => "bot_pause_stop_registration_missing",
+        };
+        assert_eq!(status.phase, BotPhase::Pausing);
+        assert_eq!(status.unresolved[0].code, expected);
+    }
 }
 
 /// 予約中に停止の確認が走っても、フェンスで登録を断れば、次の確認で項目が解消する。

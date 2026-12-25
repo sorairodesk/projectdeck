@@ -578,7 +578,7 @@ fn run_ssh(port: &StopPort, id: &str, by: StartedBy, ended: bool) -> Arc<Far> {
 }
 
 /// 手元の ssh がもう終わった、別の端末の実行。
-fn run_outside(port: &StopPort, id: &str, by: StartedBy) {
+pub(crate) fn run_outside(port: &StopPort, id: &str, by: StartedBy) {
     run_ssh(port, id, by, true);
 }
 

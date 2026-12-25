@@ -17,6 +17,10 @@ const RETIRED: &str = "bot_pause_retired_read_only";
 /// 版か世代が古いという断りの理由コード。`ApiError::message` の先頭に付く。
 pub const BOT_PAUSE_FENCED: &str = "bot_pause_fenced";
 
+/// bot の頼みを受けた、利用者の Codex の会話が残っている（#90）。見せる項目だけに付け、断りには使わないので、
+/// [`crate::BOT_PAUSE_REASONS`] には入れない。
+pub const BOT_PAUSE_CODEX_OPEN: &str = "bot_pause_codex_open";
+
 /// bot の停止の断り（#773）は、文の先頭に理由コード（`bot_pause_fenced: `）が付くので、落として見せる。
 pub fn without_code(message: &str) -> &str {
     match message.split_once(": ") {
@@ -99,6 +103,7 @@ impl BotUnresolvedView {
                 "終わったかを確かめられない作業がある"
             }
             "bot_pause_stop_evidence_timeout" => "まだ動いている作業がある",
+            BOT_PAUSE_CODEX_OPEN => "bot の頼みを受けた、利用者の Codex の会話が開いている",
             UNSUPERVISED => "終わっても、Deck から確かめられない作業がある",
             "bot_pause_prior_boot_alive" => "Deck の再起動の前に始めた作業が、まだ動いている",
             "bot_pause_prior_boot_unverified" => {
@@ -950,5 +955,9 @@ mod tests {
             item.detail = "PR #7 のラベル".into();
             assert_eq!(item.explain(), "PR #7 のラベル");
         }
+        // 利用者の Codex は、どの会話を終わらせるかを、サービスが書いた文のまま出す。
+        let codex = item(None, BOT_PAUSE_CODEX_OPEN, None);
+        assert!(codex.title().contains("Codex の会話が開いている"));
+        assert_eq!(codex.explain(), codex.detail);
     }
 }
