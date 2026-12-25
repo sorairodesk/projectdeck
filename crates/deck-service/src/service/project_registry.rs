@@ -16,13 +16,12 @@
 //! - `gh` を呼ぶ間は、どのロックも持たない。
 //! - ファイルは使うたびに読む。手で直せば、起動し直さなくても足せるようになる。
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 use deck_api::{
-    AddProjectRequest, CheckProjectRequest, CheckedRepo, ProjectCheck, RegisteredProject,
-    RemoveProjectRequest, SuggestedProject, UnusedProject,
+    AddProjectRequest, CheckProjectRequest, CheckedRepo, ProjectCheck, ProjectClone,
+    RegisteredProject, RemoveProjectRequest, SuggestedProject, UnusedProject,
 };
 use deck_sources::{
     CommandRunner, GhAccounts, GitHubSource, ProjectCatalog, ProjectConfig, RepoLookup,
@@ -33,13 +32,15 @@ use super::attention_stale::cloud_asker;
 use super::cloud::is_cloud_ask;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{DotWrite, dot_requester, is_dot_write};
+use super::project_clones::{CloneSettings, DeckClones};
 use super::restart_record::reason::PROJECT_REMOVED;
 use super::*;
 use crate::GhIdentities;
 use crate::coordinator::coordinator_id;
 use crate::project_registry::{
-    Around, PROJECTS_FILE, Place, Refusal, RefusalKind, Renamed, Saved, UnusedKind, clean_name,
-    missing_repo, parse_repo, place, read, review, same_repo, suggest, suggest_name, write,
+    Around, Entry, PROJECTS_FILE, Place, Refusal, RefusalKind, Renamed, Saved, UnusedKind,
+    clean_name, missing_repo, parse_repo, place, read, review, same_repo, suggest, suggest_name,
+    write,
 };
 
 /// 足す前の確かめに使う、設定の値。
@@ -56,8 +57,7 @@ pub struct RepoRules {
 pub struct ProjectRegistry {
     path: PathBuf,
     config: Vec<ProjectConfig>,
-    /// サービスの PC の手元の clone が設定にあるリポジトリ（[`clone_key`]）。
-    cloned: BTreeSet<String>,
+    clones: DeckClones,
     rules: RepoRules,
     catalog: ProjectCatalog,
     /// 外した企画。同じ ID が設定のファイルにあれば入らない。ほかのロックを持ったまま、短く取ってよい。
@@ -67,15 +67,17 @@ pub struct ProjectRegistry {
 }
 
 impl ProjectRegistry {
-    /// `config` は設定のファイルの企画、`cloned` は手元の clone が設定にあるリポジトリ（`owner/name`）。
+    /// `config` は設定のファイルの企画。`data_dir` を作り、同じ保存先のほかの Deck がいないことを確かめてから呼ぶ
+    /// （作りかけの clone の持ち主を、このフォルダで見分ける）。
     ///
     /// ファイルを読めなければ、設定のファイルの企画だけで始める。
     pub fn open(
         data_dir: &Path,
         config: Vec<ProjectConfig>,
-        cloned: impl IntoIterator<Item = String>,
+        clones: CloneSettings,
         rules: RepoRules,
     ) -> Self {
+        let clones = DeckClones::new(clones, data_dir, rules.accounts.clone());
         let path = data_dir.join(PROJECTS_FILE);
         let saved = read(&path).unwrap_or_else(|error| {
             eprintln!("deck-service: {error}（設定のファイルの企画だけで動く）");
@@ -87,15 +89,13 @@ impl ProjectRegistry {
                 item.id, item.reason
             );
         }
+        clones.follow(&saved, &config);
         Self {
             catalog: ProjectCatalog::new(saved.catalog(&config)),
             removed: RwLock::new(saved.removed_ids(&config)),
             path,
             config,
-            cloned: cloned
-                .into_iter()
-                .map(|key| key.to_ascii_lowercase())
-                .collect(),
+            clones,
             rules,
             adding: Mutex::default(),
         }
@@ -106,15 +106,37 @@ impl ProjectRegistry {
         self.catalog.clone()
     }
 
+    /// 作業フォルダを用意する部品に渡す、Deck が用意した clone。
+    pub fn clones(&self) -> DeckClones {
+        self.clones.clone()
+    }
+
+    pub(super) fn clones_ref(&self) -> &DeckClones {
+        &self.clones
+    }
+
+    /// 画面から足して、使っている企画か。
+    pub(super) fn is_added(&self, id: &ProjectId) -> bool {
+        let snapshot = self.catalog.snapshot();
+        let known = snapshot.projects().iter().any(|project| project.id == *id);
+        known && self.config.iter().all(|own| own.id != *id)
+    }
+
+    /// `repo` を持つ、使っている企画。
+    pub(super) fn owner_of(&self, repo: &RepoRef) -> Option<ProjectId> {
+        let snapshot = self.catalog.snapshot();
+        let holds = |project: &&ProjectConfig| project.repos.iter().any(|own| same_repo(own, repo));
+        let owner = snapshot.projects().iter().find(holds);
+        owner.map(|project| project.id.clone())
+    }
+
     /// 確かめる `gh` を呼ぶ。ロックを持って呼ばない。
     fn look_up(&self, repo: &RepoRef) -> Result<RepoLookup, ApiError> {
         look_up_repo(self.rules.runner.as_ref(), &self.rules.accounts, repo).map_err(upstream)
     }
 
     fn has_clone(&self, repos: impl IntoIterator<Item = RepoRef>) -> bool {
-        repos
-            .into_iter()
-            .any(|repo| self.cloned.contains(&clone_key(&repo)))
+        repos.into_iter().any(|repo| self.clones.has(&repo))
     }
 
     /// 画面から足した企画のうち、手元の clone がなく、作業を始められないもの（看板だけの企画）。
@@ -139,6 +161,7 @@ impl ProjectRegistry {
     fn show(&self, saved: &Saved) -> bool {
         *self.removed.write().unwrap_or_else(|e| e.into_inner()) = saved.removed_ids(&self.config);
         let snapshot = saved.catalog(&self.config);
+        self.clones.follow(saved, &self.config);
         let changed = *self.catalog.snapshot() != snapshot;
         if changed {
             self.catalog.replace(snapshot);
@@ -175,6 +198,7 @@ impl ProjectRegistry {
                     added_at: entry.added_at,
                     removed_at: entry.removed_at,
                     startable: entry.removed_at.is_none() && self.has_clone(entry.repos()),
+                    clone: self.shown_clone(entry),
                 })
                 .collect(),
             config_projects: self.config.iter().map(|p| p.id.clone()).collect(),
@@ -182,6 +206,9 @@ impl ProjectRegistry {
                 .unused
                 .into_iter()
                 .map(|item| UnusedProject {
+                    clone_path: (item.kind == UnusedKind::ConfigWins)
+                        .then(|| self.former_clone(&saved, &item.id))
+                        .flatten(),
                     id: item.id,
                     reason: item.reason,
                     config_wins: item.kind == UnusedKind::ConfigWins,
@@ -191,11 +218,62 @@ impl ProjectRegistry {
             read_only,
         }
     }
-}
 
-/// 作業フォルダを用意するとき（`workspace.rs`）と同じく、大文字と小文字を区別しない。
-fn clone_key(repo: &RepoRef) -> String {
-    format!("{}/{}", repo.owner, repo.name).to_ascii_lowercase()
+    /// 応答に出す、企画の clone の様子。
+    fn shown_clone(&self, entry: &Entry) -> Option<ProjectClone> {
+        let repo = entry.repos().next().filter(|_| entry.clone)?;
+        (!self.clones.is_configured(&repo)).then(|| self.clones.shown(&repo))
+    }
+
+    /// 設定のファイルの企画が勝った件の、前に Deck が用意した clone。設定のファイルに場所があれば出さない。
+    fn former_clone(&self, saved: &Saved, id: &str) -> Option<String> {
+        let entry = saved.first(&ProjectId(id.into()))?;
+        let repos = entry
+            .repos()
+            .filter(|repo| !self.clones.is_configured(repo));
+        let mut made = repos.filter_map(|repo| self.clones.made(&repo));
+        made.next().map(|path| path.display().to_string())
+    }
+
+    /// 足してある企画 `id` の clone の用意を始める。もう始めていれば、今の様子を返すだけ。
+    pub(super) fn prepare_clone(&self, id: &ProjectId) -> Result<ProjectRegistryView, ApiError> {
+        let _adding = lock(&self.adding);
+        let mut saved = read(&self.path).map_err(conflict)?;
+        let Some(entry) = saved.active(id, &self.config) else {
+            return Err(invalid(format!(
+                "画面から足して使っている企画に「{id}」はない（設定のファイルの企画は、repos に clone の場所を書く）"
+            )));
+        };
+        let repos: Vec<RepoRef> = entry.repos().collect();
+        self.check_can_clone(&repos)?;
+        let first = !entry.clone;
+        if first {
+            saved.want_clone(id);
+            self.save(&saved)?;
+            eprintln!("deck-service: 企画「{id}」の手元の clone を、Deck が用意する");
+        }
+        self.show(&saved);
+        repos.iter().for_each(|repo| self.clones.prepare(repo));
+        if first {
+            self.reread_ready(id, &repos);
+        }
+        Ok(self.view(Ok(saved), None))
+    }
+
+    fn check_can_clone(&self, repos: &[RepoRef]) -> Result<(), ApiError> {
+        let mut own = repos.iter().filter(|repo| !self.clones.is_configured(repo));
+        match own.find_map(|repo| self.clones.refusal(repo)) {
+            Some(why) => Err(invalid(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// 前に用意した clone を使い始めたら、起きている bot にも読ませる。これから作るものは、できたときに読ませる。
+    fn reread_ready(&self, id: &ProjectId, repos: &[RepoRef]) {
+        if repos.iter().any(|repo| self.clones.has(repo)) {
+            self.clones.reread(id);
+        }
+    }
 }
 
 type ProjectRegistryView = deck_api::ProjectRegistry;
@@ -248,7 +326,7 @@ impl Service {
             .map_err(|_| "企画の登録はもう設定してある".to_string())
     }
 
-    fn registry(&self) -> Result<&ProjectRegistry, ApiError> {
+    pub(super) fn registry(&self) -> Result<&ProjectRegistry, ApiError> {
         self.project_registry
             .get()
             .ok_or_else(|| conflict("この Deck では、画面から企画を足せない"))
@@ -292,7 +370,13 @@ impl Service {
         if let Some((id, _)) = &suggested {
             around.default_claude = self.on_default_claude(id)?;
         }
-        let (refusals, warnings) = review(&facts, None, &around);
+        let (refusals, mut warnings) = review(&facts, None, &around);
+        warnings.extend(
+            registry
+                .clones
+                .refusal(&facts.repo)
+                .map(|why| format!("{why}。看板だけなら足せる")),
+        );
         let suggested = suggested.map(|(id, resumes)| SuggestedProject {
             name: {
                 let former = in_db.projects.iter().find(|p| resumes && p.id == id);
@@ -331,7 +415,7 @@ impl Service {
             let in_db = self.projects_in_db(&asked, &asked)?;
             let around = in_db.around(registry, &saved);
             if place(&request.id, &name, &asked, &around) == Ok(Place::Already) {
-                return self.finish_adding(registry, saved);
+                return self.finish_again(registry, saved, &request);
             }
         }
         let facts = match registry.look_up(&asked)? {
@@ -344,10 +428,13 @@ impl Service {
         let in_db = self.projects_in_db(&asked, &facts.repo)?;
         let around = in_db.around(registry, &saved);
         let repo = match place(&request.id, &name, &facts.repo, &around)? {
-            Place::Already => return self.finish_adding(registry, saved),
+            Place::Already => return self.finish_again(registry, saved, &request),
             Place::New => facts.repo.clone(),
             Place::Resume(former) => former,
         };
+        if request.clone {
+            registry.check_can_clone(std::slice::from_ref(&repo))?;
+        }
         let (refusals, _) = review(&facts, Some(&request.expected_login), &around);
         if let Some(refusal) = refusals.into_iter().next() {
             return Err(refusal.into());
@@ -357,13 +444,39 @@ impl Service {
         if in_db.projects.iter().any(|p| p.id == request.id) {
             self.record_project_active(&request.id, true)?;
         }
-        saved.put(&request.id, &name, &repo, self.clock.now());
+        saved.put(&request.id, &name, &repo, request.clone, self.clock.now());
         registry.save(&saved)?;
         eprintln!(
             "deck-service: 画面から企画「{}」（{}/{}）を足した",
             request.id, repo.owner, repo.name
         );
-        self.finish_adding(registry, saved)
+        self.finish_adding(registry, &saved)?;
+        registry.clones.prepare(&repo);
+        registry.reread_ready(&request.id, &[repo]);
+        Ok(registry.view(Ok(saved), None))
+    }
+
+    /// 同じ企画がもう足してある。clone を用意するかも同じなら、残りだけを進める。登録のロックを持って呼ぶ。
+    fn finish_again(
+        &self,
+        registry: &ProjectRegistry,
+        saved: Saved,
+        request: &AddProjectRequest,
+    ) -> Result<ProjectRegistryView, ApiError> {
+        let entry = saved.active(&request.id, &registry.config);
+        let entry = entry.filter(|entry| entry.clone == request.clone);
+        let Some(repos) = entry.map(|entry| entry.repos().collect::<Vec<_>>()) else {
+            return Err(conflict(format!(
+                "企画「{}」はもう足してあり、手元の clone を用意するかだけが違う。あとから用意するときは、企画の clone を\
+                 用意する口を使う",
+                request.id
+            )));
+        };
+        self.finish_adding(registry, &saved)?;
+        for repo in &repos {
+            registry.clones.prepare(repo);
+        }
+        Ok(registry.view(Ok(saved), None))
     }
 
     /// 企画を外す。応答は、外したあとの一覧。もう外してあれば、残りだけを進める。
@@ -394,6 +507,11 @@ impl Service {
             eprintln!("deck-service: 企画「{id}」を外した");
         }
         registry.show(&saved);
+        // 取っている途中の clone は、終わりまで取って残す（足し直したときに使う）。同じリポジトリを別の企画で足して
+        // あれば、そちらの分はやめない。
+        for repo in saved.first(id).into_iter().flat_map(|entry| entry.repos()) {
+            registry.clones.cancel(&repo);
+        }
         if removes {
             self.stop_removed_project(runtime.as_mut(), id, !was_removed)
                 .map_err(|error| {
@@ -625,11 +743,7 @@ impl Service {
     /// `saved` の企画を DB と共有の一覧に入れる。もう入っていれば何もしない。登録のロックを持って呼ぶ。
     ///
     /// 作業の取得は企画の取得のあとに行うので、DB を先にする（企画のない作業が来ないように）。
-    fn finish_adding(
-        &self,
-        registry: &ProjectRegistry,
-        saved: Saved,
-    ) -> Result<ProjectRegistryView, ApiError> {
+    fn finish_adding(&self, registry: &ProjectRegistry, saved: &Saved) -> Result<(), ApiError> {
         let snapshot = saved.catalog(&registry.config);
         let added = &snapshot.projects()[registry.config.len()..];
         self.record_added(added).map_err(|error| {
@@ -637,11 +751,11 @@ impl Service {
                 "登録は済んでいるが、まだ画面に出せない。同じ内容でもう一度送ると続きをする: {error}"
             ))
         })?;
-        if registry.show(&saved) {
+        if registry.show(saved) {
             // 定期の処理が、前の取得から間を置いて取り直す。
             self.works_changed.store(true, Ordering::SeqCst);
         }
-        Ok(registry.view(Ok(saved), None))
+        Ok(())
     }
 
     /// 足した企画と承認の既定を、定期の取得と同じ形で DB に書く。
@@ -731,7 +845,12 @@ pub(super) mod tests {
             exclude_names: Vec::new(),
             exclude_dirs: Vec::new(),
         };
-        let registry = ProjectRegistry::open(dir.path(), Vec::new(), [], rules);
+        let clones = CloneSettings {
+            repos: Default::default(),
+            worktree_root: dir.path().join("worktrees"),
+            exclusions: deck_sources::Exclusions::for_home(dir.path()),
+        };
+        let registry = ProjectRegistry::open(dir.path(), Vec::new(), clones, rules);
         service.enable_project_registry(registry).unwrap();
         assert!(service.is_project_removed(&ProjectId(id.into())));
     }

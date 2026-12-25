@@ -41,7 +41,7 @@ pub use board::GitHubBoards;
 pub use branch_ci::{BranchCi, BranchRun, GitHubBranchCi, RunEnd, RunJobs};
 pub use catalog::{CatalogSnapshot, ProjectCatalog};
 pub use claude::{CLAUDE_CONFIG_DIR, CLAUDE_TOKEN_VARS, ClaudeAgentsSource};
-pub use command::{SystemRunner, stop_commands};
+pub use command::{SystemRunner, stop_commands, stopping_commands};
 pub use github::{GitHubBoard, GitHubSource, ProjectConfig};
 pub use issue_writer::{GitHubIssueWriter, PostedComment, write_mark};
 pub use merge_queue::{

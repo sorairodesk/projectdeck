@@ -1,19 +1,20 @@
-//! 画面から企画を足す（#419）。
+//! 画面から企画を足す・外す・手元の clone を用意する（#419）。
 
 use std::fs;
 use std::path::Path;
 
 use axum::extract::ConnectInfo;
-use deck_api::project_registry_paths::{CHECK, PROJECT_REGISTRY, REMOVE};
+use deck_api::project_registry_paths::{CHECK, CLONE, PROJECT_REGISTRY, REMOVE};
 use deck_service::{
-    ApiToken, ClaudeAccounts, ClientAddr, GhIdentities, ProjectRegistry as Registry, RepoRules,
-    Shell, TailscaleIdentity, WorkHint, Workspaces,
+    ApiToken, ClaudeAccounts, ClientAddr, CloneSettings, GhIdentities, ProjectRegistry as Registry,
+    RepoRules, Shell, TailscaleIdentity, WorkHint, Workspaces,
 };
 use deck_sources::GitHubSource;
 use serde_json::{Value, json};
 
 use crate::common::*;
 
+mod clones;
 mod removal;
 
 const HOST: &str = "deck-server";
@@ -177,6 +178,16 @@ impl Default for Setup {
     }
 }
 
+/// `cloned` の clone が設定のファイルにあるもの。`company` の名前のフォルダは、bot に読ませない。
+fn clone_settings(dir: &Path, cloned: &[&str]) -> CloneSettings {
+    let place = |name: &&str| (name.to_string(), dir.join("configured").join(name));
+    CloneSettings {
+        repos: cloned.iter().map(place).collect(),
+        worktree_root: dir.join("worktrees"),
+        exclusions: Exclusions::for_home(dir).with_names(["company".to_string()]),
+    }
+}
+
 fn deck(dir: &Path) -> Deck {
     deck_with(dir, Setup::default())
 }
@@ -200,7 +211,7 @@ fn deck_with(dir: &Path, setup: Setup) -> Deck {
     let registry = Registry::open(
         dir,
         config.collect(),
-        setup.cloned.into_iter().map(String::from),
+        clone_settings(dir, &setup.cloned),
         RepoRules {
             runner: Arc::new(gh.clone()),
             accounts: GhAccounts::default(),
@@ -539,7 +550,6 @@ async fn refusals_leave_everything_as_it_was() {
         with("repo", "https://example.com/me/app".into()),
         // この版が使わない欄は、受け取って効かない間をつくらないように断る。
         with("base", "develop".into()),
-        with("clone", true.into()),
     ] {
         deck.refused(&body, Invalid).await;
     }
@@ -752,7 +762,7 @@ async fn only_a_person_at_the_screen_can_change_the_list() {
     let asked = deck.gh.calls();
     let body = wanted("app", "me/app");
     for who in [Who::Bearer, Who::TailscaleCurl, Who::Cookie] {
-        for path in [PROJECT_REGISTRY, CHECK, REMOVE] {
+        for path in [PROJECT_REGISTRY, CHECK, CLONE, REMOVE] {
             error(deck.send(who, path, &body).await, ApiErrorKind::Forbidden).await;
         }
         let list: ProjectRegistry = read(

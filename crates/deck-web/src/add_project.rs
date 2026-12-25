@@ -104,6 +104,8 @@ impl AddForm {
             // GitHub で名前が変わったかは、入れた名前のほうで見る。
             repo: self.repo.trim().into(),
             expected_login: check.login.clone(),
+            // 手元の clone を用意する欄は、まだ画面にない（#419）。
+            clone: false,
         })
     }
 }
@@ -416,6 +418,7 @@ mod tests {
             added_at: at(1_000),
             removed_at,
             startable,
+            clone: None,
         };
         ProjectRegistry {
             projects: vec![project("added", None), project("gone", Some(at(2_000)))],
@@ -424,6 +427,7 @@ mod tests {
                 id: "config".into(),
                 reason: "設定のファイルが勝つ".into(),
                 config_wins: true,
+                clone_path: None,
             }],
             unreadable: None,
             read_only: None,

@@ -31,7 +31,7 @@ impl Deck {
         self.project(name).await.unwrap().active
     }
 
-    async fn track(&self, name: &str, issue: u32) -> Track {
+    pub(super) async fn track(&self, name: &str, issue: u32) -> Track {
         let state = self.state().await;
         let mut cards = state.tracks.into_iter().map(|card| card.track);
         cards
@@ -59,7 +59,7 @@ impl Deck {
         let _: Track = read(self.post(&path, &body).await).await;
     }
 
-    async fn bot(&self, name: &str) {
+    pub(super) async fn bot(&self, name: &str) {
         let auto = json!({
             "project": name, "kind": "start_session", "mode": "auto",
             "idempotency_key": format!("auto-{name}"),
@@ -73,7 +73,7 @@ impl Deck {
     }
 
     /// 自動の開始を待つ Track を、企画 `app` の #1 として Todo に置く。
-    async fn refactor_in_todo(&self) {
+    pub(super) async fn refactor_in_todo(&self) {
         let mut refactor = work("app", "me/app", 1);
         refactor.tags = vec![Tag("refactor".into()), Tag("lane:api".into())];
         self.load(vec![refactor]);
@@ -710,14 +710,19 @@ fn register_p(h: &Harness, dir: &Path) {
 
 /// [`register_p`] の、`removed_at` に外してあるもの。
 fn register_p_as(h: &Harness, dir: &Path, removed_at: Option<&str>) {
-    let mut entry = json!({"projects": [{
+    register_p_with(h, dir, &["o/r"], &json!({"removed_at": removed_at}));
+}
+
+/// 企画 `p` を、`fields` の欄を足した件にする。`cloned` は、設定のファイルに clone の場所があるリポジトリ。
+pub(super) fn register_p_with(h: &Harness, dir: &Path, cloned: &[&str], fields: &Value) {
+    let mut entry = json!({
         "id": "p", "name": "P", "added_at": "2026-12-22T07:00:00Z",
         "repos": [{"owner": "o", "name": "r"}],
-    }]});
-    if let Some(at) = removed_at {
-        entry["projects"][0]["removed_at"] = json!(at);
-    }
-    fs::write(dir.join(FILE), entry.to_string()).unwrap();
+    });
+    let fields = fields.as_object().unwrap().clone();
+    entry.as_object_mut().unwrap().extend(fields);
+    let saved = json!({"projects": [entry]});
+    fs::write(dir.join(FILE), saved.to_string()).unwrap();
     let rules = RepoRules {
         runner: Arc::new(Gh::default()),
         accounts: GhAccounts::default(),
@@ -725,7 +730,7 @@ fn register_p_as(h: &Harness, dir: &Path, removed_at: Option<&str>) {
         exclude_names: Vec::new(),
         exclude_dirs: Vec::new(),
     };
-    let registry = Registry::open(dir, Vec::new(), ["o/r".to_string()], rules);
+    let registry = Registry::open(dir, Vec::new(), clone_settings(dir, cloned), rules);
     h.service.enable_project_registry(registry).unwrap();
 }
 

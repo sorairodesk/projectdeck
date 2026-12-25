@@ -176,7 +176,7 @@ fn unknown_fields_and_unreadable_items_survive_a_write() {
     fs::write(path.with_extension("json.tmp"), "{").unwrap();
     let mut saved = read(&path).unwrap();
     assert_eq!(ids(&saved.resolve(&[]).active), ["a"]);
-    saved.put(&id("d"), "D", &repo("me/d"), now());
+    saved.put(&id("d"), "D", &repo("me/d"), false, now());
     saved.remove(&id("a"), &[], now()).unwrap();
     write(&path, &saved).unwrap();
 
@@ -284,7 +284,7 @@ fn a_removed_project_comes_back_with_its_own_record() {
     let Ok(Place::Resume(former)) = world.place("a", "Me/A") else {
         panic!("続きになる");
     };
-    saved.put(&id("a"), "新しい名前", &former, now());
+    saved.put(&id("a"), "新しい名前", &former, false, now());
     let resolved = saved.resolve(&[]);
     let [entry] = resolved.active[..] else {
         panic!("{resolved:?}");
@@ -465,7 +465,7 @@ fn the_suggested_id_is_always_accepted() {
     assert_eq!(changed.place("a", "me/x"), resumes("me/x"));
     // 続けた件は、選んだリポジトリだけになる。
     let mut saved = widened.saved.clone();
-    saved.put(&id("a"), "a", &repo("me/y"), now());
+    saved.put(&id("a"), "a", &repo("me/y"), false, now());
     assert_eq!(saved.catalog(&[]).projects()[0].repos, [repo("me/y")]);
     // 書き方は、外した件より DB のものを先に見る。
     let respelled = world(item("a", "me/x", removed()), &["Me/X"]);

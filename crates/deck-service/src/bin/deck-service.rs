@@ -31,12 +31,12 @@ use deck_agent::{
 };
 use deck_api::HostId;
 use deck_service::{
-    ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
-    DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, LocalLinuxHost, MergeQueue,
-    PREVIEW_FEATURE, PROXY_V1_FEATURE, ProjectRegistry, RepoRules, SecondReview, Service, Shell,
-    SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity, Workspaces, check_harnesses,
-    cloud_router, examine_config, has_refusal, hold_service_lock, mcp_router, router_with_web,
-    spawn_background, spawn_preview_proxy,
+    ApiToken, ClientAddr, ClientAddressListener, CloneSettings, CloudAccess, CommandLauncher,
+    DeckClones, Deps, Devices, DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor,
+    LocalLinuxHost, MergeQueue, PREVIEW_FEATURE, PROXY_V1_FEATURE, ProjectRegistry, RepoRules,
+    SecondReview, Service, Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity,
+    Workspaces, check_harnesses, cloud_router, examine_config, has_refusal, hold_service_lock,
+    mcp_router, router_with_web, spawn_background, spawn_preview_proxy,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubBranchCi, GitHubIssueWriter,
@@ -393,7 +393,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let registry = ProjectRegistry::open(
         &settings.data_dir,
         projects,
-        config.repos.keys().cloned(),
+        CloneSettings {
+            repos: config.repos.clone(),
+            worktree_root: config.worktree_root.clone(),
+            exclusions: config.exclusions(Path::new(&home)),
+        },
         RepoRules {
             runner: Arc::new(SystemRunner::reads()),
             accounts: gh_accounts.clone(),
@@ -403,6 +407,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         },
     );
     let catalog = registry.catalog();
+    let clones = registry.clones();
+    let cleaner = cleaner.map(|workspaces| (workspaces, clones.clone()));
     let board_io = Arc::new(GitHubBoards::new(catalog.clone()).with_accounts(gh_accounts.clone()));
     // #773：すべての実行を開始時に登録する停止ポート。起動世代は Service が決めてから合わせる。
     let stop_port = deck_agent::StopPort::new(0);
@@ -427,7 +433,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )),
         transcripts,
         clock: Arc::new(SystemClock),
-        workspaces: Arc::new(move |role, target, hint| workspaces.resolve(role, target, hint)),
+        // 画面から足した企画の clone は動いたまま増えるので、呼ばれるたびに足す（#419）。
+        workspaces: Arc::new(move |role, target, hint| {
+            clones.workspaces(&workspaces).resolve(role, target, hint)
+        }),
         models: config.default_models(),
         host_names: config.host_names.clone(),
         ideas: IdeaStore::new(settings.data_dir.join("ideas")),
@@ -659,11 +668,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut background = Vec::new();
     if !standby {
         service.settle_removed_projects();
+        service.begin_clones();
         background = spawn_background(service.clone(), config.intervals());
         background.push(spawn_board_tick(service.clone()));
-        if let Some(workspaces) = cleaner {
-            background.push(spawn_cleanup(service.clone(), workspaces));
+        if let Some((workspaces, clones)) = cleaner {
+            background.push(spawn_cleanup(service.clone(), workspaces, clones));
         }
+        background.push(spawn_clone_refresh(service.clone()));
         background.push(deck_service::spawn_push(service.clone(), notifications));
         background.push(spawn_overnight_tick(service.clone()));
         background.push(spawn_release_tick(service.clone()));
@@ -847,18 +858,41 @@ fn spawn_slack_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Deck が用意した clone を新しくする間隔（#419）。
+const CLONE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// 画面から足した企画の clone を、定期的に `origin` の今の中身へ進める。bot が読むのはこの中身なので。
+fn spawn_clone_refresh(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(CLONE_REFRESH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let service = service.clone();
+            let done = tokio::task::spawn_blocking(move || service.refresh_clones()).await;
+            if let Err(error) = done {
+                eprintln!("deck-service: clone の更新が止まった: {error}");
+            }
+        }
+    })
+}
+
 /// PR がマージされたか閉じられた作業の worktree を片付ける間隔。
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 
 /// 設定の `cleanup_merged_worktrees` で頼まれたときだけ、PR が終わった worktree を定期的に片付ける。
 /// 片付けたものはログ（journal）に1件1行で残す。
-fn spawn_cleanup(service: Arc<Service>, workspaces: Workspaces) -> tokio::task::JoinHandle<()> {
+fn spawn_cleanup(
+    service: Arc<Service>,
+    workspaces: Workspaces,
+    clones: DeckClones,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(CLEANUP_INTERVAL);
         loop {
             tick.tick().await;
             let service = service.clone();
-            let workspaces = workspaces.clone();
+            let workspaces = clones.workspaces(&workspaces);
             let swept = tokio::task::spawn_blocking(move || {
                 let state = service.snapshot().map_err(|error| error.message)?;
                 // セッションの様子は、片付ける worktree ごとに読み直す。

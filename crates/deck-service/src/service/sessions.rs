@@ -728,6 +728,9 @@ impl Service {
             }
             self.check_not_removed(&targets, &inner.store.state()?.tracks)?;
         }
+        if role == SessionRole::Work {
+            self.check_clone_ready(primary)?;
+        }
         // 企画ごとの上限（#484）。利用者が画面から始めるものは止めない。
         if role == SessionRole::Work && matches!(asked, AskedBy::Bot(_)) {
             self.check_project_cap(&targets)?;
@@ -853,8 +856,13 @@ impl Service {
                     conflict(format!("{DEVICE_FOLDER}（{}）: {reason}", device.name))
                 })?
             }
-            None => (self.workspaces)(role, primary, hint)
-                .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?,
+            None => {
+                if role == SessionRole::Work {
+                    self.check_has_clone(primary)?;
+                }
+                (self.workspaces)(role, primary, hint)
+                    .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?
+            }
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
         // 起動の記録の `Manual` は、停止しても止めない起動。利用者が画面から始めたものだけ。

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Instant;
 
 use deck_api::{Column, ProjectId};
@@ -23,6 +23,7 @@ struct FakeHost {
     free_mib: AtomicU64,
     hook: Mutex<Option<Hook>>,
     calls: Mutex<Vec<Call>>,
+    stopping: AtomicBool,
 }
 
 impl Host for Arc<FakeHost> {
@@ -75,6 +76,10 @@ impl Host for Arc<FakeHost> {
     fn free_mib(&self, _: &Path) -> Result<u64, String> {
         Ok(self.free_mib.load(SeqCst))
     }
+
+    fn stopping(&self) -> bool {
+        self.stopping.load(SeqCst)
+    }
 }
 
 impl FakeHost {
@@ -110,6 +115,7 @@ impl Fixture {
             free_mib: AtomicU64::new(1024 * 1024),
             hook: Mutex::default(),
             calls: Mutex::default(),
+            stopping: AtomicBool::new(false),
         });
         let accounts = GhAccounts::new([("Own".to_string(), PathBuf::from("/secret/gh-own"))]);
         let root = dir.path().join("worktrees");
@@ -278,6 +284,26 @@ fn a_failure_leaves_nothing_and_can_be_tried_again() {
     }
 }
 
+/// サービスを止めるときに打ち切ったものは、失敗にしない。次の起動でやり直す。
+#[test]
+fn a_clone_cut_off_by_the_shutdown_is_not_a_failure() {
+    let f = Fixture::new();
+    f.origin("o/a");
+    let host = Arc::downgrade(&f.host);
+    f.host.hook(move |_| {
+        host.upgrade().unwrap().stopping.store(true, SeqCst);
+        Some(Err(SourceError::Failed("打ち切った".into())))
+    });
+    f.clones.begin(vec![target("o/a", None)]);
+    let started = Instant::now();
+    while f.host.count("clone") == 0 || Arc::strong_count(&f.clones) > 1 {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(f.clones.state(&repo("o/a")), CloneState::Cloning);
+    assert!(f.temps().is_empty());
+}
+
 #[test]
 fn a_panic_does_not_stop_the_next_one() {
     let f = Fixture::new();
@@ -315,6 +341,8 @@ fn does_nothing_until_begun_and_then_cleans_up_and_makes_what_is_missing() {
     assert_eq!(f.settled(&repo("o/a")), CloneState::Ready);
     assert!(f.temps().is_empty());
     assert_eq!(f.host.count(" clone --quiet"), 1, "ある方は作らない");
+    assert_eq!(f.clones.take_made(), [repo("o/a")]);
+    assert!(f.clones.take_made().is_empty(), "渡すのは1回だけ");
 }
 
 /// `worktree_root` が同じ別の Deck（本番と試しの Deck など）の作りかけは、起動しても、作っても、消さない。

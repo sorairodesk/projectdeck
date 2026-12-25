@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 use super::bot_control::{held, is_pause_refusal};
 use super::claude_account::{is_account_refusal, limit_refusal_until};
 use super::drain::is_drain_refusal;
+use super::project_clones::is_preparing_refusal;
 use super::sessions::DEVICE_FOLDER;
 use super::{Service, budget_policy, conflict, devices, is_ended, lock, project_of, work_slots};
 
@@ -66,7 +67,10 @@ pub(super) fn wait_of_refusal(message: &str) -> Option<StartWait> {
             devices::is_unreachable_refusal(message),
             StartWait::Unreachable,
         ),
-        (message.starts_with(DEVICE_FOLDER), StartWait::Folder),
+        (
+            message.starts_with(DEVICE_FOLDER) || is_preparing_refusal(message),
+            StartWait::Folder,
+        ),
         (limit_refusal_until(message).is_some(), StartWait::Usage),
         (is_account_refusal(message), StartWait::Account),
         (budget_policy::is_budget_refusal(message), StartWait::Budget),

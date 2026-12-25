@@ -1,0 +1,635 @@
+//! 足した企画の手元の clone（#419）。clone を作る git の動きは `src/clones/tests.rs` で見るので、ここでは
+//! フォルダを手で置いて、できたことにする。
+
+use super::removal::register_p_with;
+use super::*;
+use crate::limit_move::finished;
+use crate::start_queue::{
+    ROOMY, badge, monitor, one_slot, open_queue, put_state, start, started_session, starts,
+};
+
+/// `target` の clone が、できたことにする。
+fn put_clone(dir: &Path, target: &str) -> PathBuf {
+    let path = dir.join("worktrees/.clones").join(target);
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn with_clone(name: &str, target: &str) -> Value {
+    let mut body = wanted(name, target);
+    body["clone"] = json!(true);
+    body
+}
+
+fn state_of(list: &ProjectRegistry, name: &str) -> Option<ProjectCloneState> {
+    let own = list.projects.iter().find(|project| project.id == id(name));
+    own.unwrap().clone.as_ref().map(|clone| clone.state)
+}
+
+impl Deck {
+    async fn add_with_clone(&self, name: &str, target: &str) -> ProjectRegistry {
+        let body = with_clone(name, target);
+        read(self.post(PROJECT_REGISTRY, &body).await).await
+    }
+
+    async fn prepare(&self, name: &str) -> Response {
+        self.post(CLONE, &json!({"id": name})).await
+    }
+
+    /// 企画 `name` の #1 の作業を、画面から始める。
+    async fn start_first(&self, name: &str, key: &str) -> Response {
+        let works = self.state().await.works.into_iter().map(|w| w.work);
+        let work = works.into_iter().find(|work| work.project == id(name));
+        let target = BindingTarget::Work(work.unwrap());
+        let body = json!({"role": "work", "target": target, "idempotency_key": key});
+        self.post("/v2/sessions", &body).await
+    }
+}
+
+/// clone ができるまでは「途中」と断り、できたら起動し直さずに始められる。
+#[tokio::test]
+async fn work_starts_once_the_clone_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    let list = deck.add_with_clone("app", "Me/app").await;
+    assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Queued));
+    assert!(!list.projects[0].startable);
+    assert_eq!(deck.file().unwrap()["projects"][0]["clone"], true);
+    deck.fetch();
+    let refusal = error(deck.start_first("app", "1").await, ApiErrorKind::Conflict).await;
+    assert!(refusal.message.contains("用意している途中"), "{refusal:?}");
+    assert_eq!(deck.h.launched().len(), 0);
+
+    let place = put_clone(dir.path(), "me/app");
+    let list = deck.list().await;
+    let clone = list.projects[0].clone.clone().unwrap();
+    assert_eq!(clone.state, ProjectCloneState::Ready);
+    assert_eq!(clone.path.as_deref(), place.to_str());
+    assert!(list.projects[0].startable);
+    let _: SessionResponse = read(deck.start_first("app", "2").await).await;
+    assert_eq!(deck.h.launched().len(), 1);
+}
+
+/// 看板だけの企画も、あとから用意できる。何度頼んでもよい。
+#[tokio::test]
+async fn a_board_only_project_can_get_a_clone_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    let list = deck.added("app", "me/app").await;
+    assert_eq!(state_of(&list, "app"), None);
+    deck.fetch();
+    let refusal = error(deck.start_first("app", "1").await, ApiErrorKind::Conflict).await;
+    assert!(
+        refusal.message.contains("clone を用意していない"),
+        "{refusal:?}"
+    );
+
+    for _ in 0..2 {
+        let list: ProjectRegistry = read(deck.prepare("app").await).await;
+        assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Queued));
+    }
+    put_clone(dir.path(), "me/app");
+    let list: ProjectRegistry = read(deck.prepare("app").await).await;
+    assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Ready));
+    // 設定のファイルの企画と、知らない企画には用意しない。
+    for name in ["p", "nope"] {
+        error(deck.prepare(name).await, ApiErrorKind::Invalid).await;
+    }
+    // 起動し直しても、印は残る。設定のファイルの企画は、clone の場所がなくても、この確かめでは断らない。
+    drop(deck);
+    let setup = Setup {
+        cloned: vec![],
+        ..Setup::default()
+    };
+    let again = deck_with(dir.path(), setup);
+    let _: SessionResponse = read(again.start_first("p", "p").await).await;
+    let state = state_of(&again.list().await, "app");
+    assert_eq!(state, Some(ProjectCloneState::Ready));
+}
+
+/// 同じ中身なら何度送ってもよく、clone の印だけが違えば断る。
+#[tokio::test]
+async fn the_clone_choice_is_part_of_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    for _ in 0..2 {
+        let list = deck.add_with_clone("app", "me/app").await;
+        assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Queued));
+    }
+    let without = wanted("app", "me/app");
+    let refusal = deck.refused(&without, ApiErrorKind::Conflict).await;
+    assert!(refusal.contains("用意する口"));
+    deck.added("board", "me/board").await;
+    let with = with_clone("board", "me/board");
+    let refusal = deck.refused(&with, ApiErrorKind::Conflict).await;
+    assert!(refusal.contains("用意する口"));
+}
+
+/// フォルダの名前にできないリポジトリは、看板だけなら足せる。
+#[tokio::test]
+async fn a_repository_that_cannot_be_a_folder_is_board_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    let check = deck.check("me/.github").await;
+    assert_eq!(check.refusals, Vec::<String>::new());
+    assert!(check.warnings.iter().any(|w| w.contains("看板だけ")));
+    let body = with_clone("dots", "me/.github");
+    deck.refused(&body, ApiErrorKind::Invalid).await;
+    assert_eq!(
+        state_of(&deck.added("dots", "me/.github").await, "dots"),
+        None
+    );
+    error(deck.prepare("dots").await, ApiErrorKind::Invalid).await;
+    assert_eq!(deck.file().unwrap()["projects"][0].get("clone"), None);
+}
+
+/// 設定のファイルに clone の場所があれば、それを使う。同じ企画を設定のファイルに書くと、Deck の clone の場所を示す。
+#[tokio::test]
+async fn a_configured_clone_is_used_instead() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup {
+        cloned: vec!["o/r", "Me/App"],
+        ..Setup::default()
+    };
+    let deck = deck_with(dir.path(), setup);
+    let list = deck.add_with_clone("app", "me/app").await;
+    assert_eq!(state_of(&list, "app"), None);
+    assert!(list.projects[0].startable);
+    drop(deck);
+
+    let place = put_clone(dir.path(), "me/app");
+    for (cloned, shown) in [(vec![], place.to_str()), (vec!["me/app"], None)] {
+        let setup = Setup {
+            config: vec![("app", "me/app")],
+            cloned,
+            ..Setup::default()
+        };
+        let list = deck_with(dir.path(), setup).list().await;
+        assert!(list.unused[0].config_wins);
+        assert_eq!(list.unused[0].clone_path.as_deref(), shown);
+    }
+}
+
+/// 外すと、まだ始めていない用意をやめる。できた clone は残り、足し直すと使う。
+#[tokio::test]
+async fn removing_keeps_a_finished_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    deck.add_with_clone("app", "me/app").await;
+    let remove = json!({"id": "app"});
+    let list: ProjectRegistry = read(deck.post(REMOVE, &remove).await).await;
+    assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Missing));
+    let place = put_clone(dir.path(), "me/app");
+    let removed = &deck.list().await.projects[0];
+    assert_eq!(
+        removed.clone.as_ref().unwrap().path.as_deref(),
+        place.to_str()
+    );
+    assert!(!removed.startable);
+    let list = deck.add_with_clone("app", "me/app").await;
+    assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Ready));
+    // 足し直すときに用意しないことにすれば、残っていても使わない。
+    let _: ProjectRegistry = read(deck.post(REMOVE, &remove).await).await;
+    assert!(!deck.added("app", "me/app").await.projects[0].startable);
+}
+
+/// 作業フォルダの部品には、ある clone だけを足す。外した企画の分も入れ、設定のファイルの場所は変えない。
+#[tokio::test]
+async fn work_folders_are_made_from_the_current_clones() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = json!({"projects": [
+        {"id": "used", "name": "u", "clone": true, "repos": [{"owner": "Me", "name": "used"}],
+         "added_at": "2026-12-22T07:00:00Z"},
+        {"id": "board", "name": "b", "repos": [{"owner": "me", "name": "board"}],
+         "added_at": "2026-12-22T07:00:00Z"},
+        {"id": "gone", "name": "g", "clone": true, "repos": [{"owner": "me", "name": "gone"}],
+         "added_at": "2026-12-22T07:00:00Z", "removed_at": "2026-12-23T07:00:00Z"},
+    ]});
+    fs::write(dir.path().join(FILE), saved.to_string()).unwrap();
+    let project = |name: &str, target: &str| ProjectConfig {
+        id: id(name),
+        name: name.into(),
+        column: Column::Todo,
+        priority: None,
+        tags: vec![],
+        repos: vec![repo(target)],
+        board: None,
+    };
+    let config = vec![project("p", "o/r"), project("q", "o/forgot")];
+    let rules = RepoRules {
+        runner: Arc::new(Gh::default()),
+        accounts: GhAccounts::default(),
+        identities: GhIdentities::default(),
+        exclude_names: Vec::new(),
+        exclude_dirs: Vec::new(),
+    };
+    let registry = Registry::open(
+        dir.path(),
+        config,
+        clone_settings(dir.path(), &["o/r"]),
+        rules,
+    );
+    let clones = registry.clones();
+    let root = dir.path().join("worktrees");
+    let configured = dir.path().join("configured/o/r");
+    let base = Workspaces {
+        worktree_root: root.clone(),
+        repos: [("o/r".to_string(), configured.clone())].into(),
+        chat_root: dir.path().join("chat"),
+        shell: Shell::Local,
+        gh_accounts: GhAccounts::default(),
+        bases: Default::default(),
+    };
+    let repos = || clones.workspaces(&base).repos;
+    assert_eq!(repos(), base.repos);
+    for target in ["me/board", "me/gone", "o/forgot", "o/r"] {
+        put_clone(dir.path(), target);
+    }
+    // 本物の git で、`origin` の既定の枝から作業の枝ができるまでを見る。
+    let origin = dir.path().join("origin");
+    let place = root.join(".clones/me/used");
+    let script = "set -e; git init -q -b main \"$1\"; cd \"$1\"; \
+        git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m first; \
+        git clone -q \"$1\" \"$2\"";
+    let made = std::process::Command::new("sh")
+        .args(["-c", script, "sh"])
+        .args([&origin, &place])
+        .status();
+    assert!(made.unwrap().success());
+    let expected = [
+        ("Me/used", place),
+        ("me/gone", root.join(".clones/me/gone")),
+        ("o/forgot", root.join(".clones/o/forgot")),
+        ("o/r", configured),
+    ];
+    let expected = expected.map(|(name, path)| (name.to_string(), path));
+    assert_eq!(repos(), expected.into());
+    let target = BindingTarget::Work(WorkRef {
+        project: id("used"),
+        repo: repo("Me/used"),
+        issue: IssueNumber(1),
+    });
+    let hint = WorkHint {
+        title: Some("First task"),
+        pr: None,
+    };
+    let workspaces = clones.workspaces(&base);
+    let folder = workspaces
+        .resolve(SessionRole::Work, &target, hint)
+        .unwrap();
+    assert_eq!(folder, root.join("me/used/issue-1"));
+    let head = fs::read_to_string(root.join(".clones/me/used/.git/worktrees/issue-1/HEAD"));
+    assert_eq!(head.unwrap().trim(), "ref: refs/heads/feature/first-task");
+}
+
+/// 端末に「開発に使える」の印が立っていても、作業はサービスの PC に置く。別の端末を選んでいれば断る。
+#[tokio::test]
+async fn work_stays_on_the_pc_that_has_the_clone() {
+    for cloned in [vec!["o/r"], vec![]] {
+        let deck_clone = cloned.is_empty();
+        let h = harness_full(MemoryStore::default(), None, true, None, devices());
+        h.service.poll_works().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        register_p_with(&h, dir.path(), &cloned, &json!({"clone": true}));
+        put_clone(dir.path(), "o/r");
+        let on = SetDeviceAvailableRequest { available: true };
+        let _: Device = read(h.post("/v2/devices/macbook/available", &on).await).await;
+        let mut work = start_request(SessionRole::Work, "w1");
+        work.target = BindingTarget::Work(work_ref(1));
+        let _: SessionResponse = read(h.post("/v2/sessions", &work).await).await;
+        assert_eq!(h.launched()[0].remote.is_none(), deck_clone);
+        if !deck_clone {
+            continue;
+        }
+        let mac = HostId("macbook".into());
+        for (n, hosts) in [
+            json!({"work": {"kind": "device", "data": mac}}),
+            json!({"work": {"kind": "auto"}, "data": {"kind": "device", "data": mac}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let hosts: SetProjectHostsRequest = serde_json::from_value(hosts).unwrap();
+            h.service.set_project_hosts(&id("p"), hosts).unwrap();
+            work.idempotency_key = key(&format!("chosen-{n}"));
+            work.target = BindingTarget::Work(work_ref(2));
+            let refusal = error(h.post("/v2/sessions", &work).await, ApiErrorKind::Conflict).await;
+            assert!(
+                refusal.message.contains("サービスの PC を選ぶ"),
+                "{refusal:?}"
+            );
+        }
+        assert_eq!(h.launched().len(), 1);
+    }
+}
+
+/// サービスの PC が埋まっていれば、空いている端末があっても待つ。
+#[tokio::test]
+async fn work_waits_for_the_pc_that_has_the_clone() {
+    let list = devices().limiting([(HostId("server".into()), 1)].into());
+    let (h, bot) = open_queue(list).await;
+    monitor(&h, ROOMY);
+    let dir = tempfile::tempdir().unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
+    put_clone(dir.path(), "o/r");
+    let first = started_session(&start(&h, &bot, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    let on = SetDeviceAvailableRequest { available: true };
+    let _: Device = read(h.post("/v2/devices/macbook/available", &on).await).await;
+    assert_eq!(start(&h, &bot, 2).await["status"], "waiting");
+    h.service.start_ready_tracks().unwrap();
+    assert!(starts(&h, "#2 を実装する").is_empty());
+}
+
+/// 順番待ちは、clone を用意している間は続き、できたら始まる。用意しない企画では待ちをやめる。
+#[tokio::test]
+async fn a_waiting_start_outlives_the_preparation() {
+    for clone in [true, false] {
+        let (h, bot) = one_slot(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let first = started_session(&start(&h, &bot, 1).await);
+        put_state(&h, &first, SessionState::Working);
+        assert_eq!(start(&h, &bot, 2).await["status"], "waiting");
+        register_p_with(&h, dir.path(), &[], &json!({"clone": clone}));
+        put_state(&h, &first, SessionState::Idle);
+        // 端末のフォルダと違い、何度断られてもやめない。
+        for _ in 0..8 {
+            h.service.start_ready_tracks().unwrap();
+            h.advance(130);
+        }
+        let label = badge(&h, 2).await;
+        assert_eq!(
+            label.is_some_and(|label| label.contains("作業フォルダ")),
+            clone
+        );
+        put_clone(dir.path(), "o/r");
+        h.service.start_ready_tracks().unwrap();
+        assert_eq!(starts(&h, "#2 を実装する").len(), usize::from(clone));
+    }
+}
+
+/// clone がないまま順番を待つ頼みも、許しがなくなれば利用者に聞く。
+#[tokio::test]
+async fn a_waiting_start_without_a_clone_is_still_asked_about() {
+    let (h, bot) = one_slot(None).await;
+    let first = started_session(&start(&h, &bot, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &bot, 2).await["status"], "waiting");
+    let dir = tempfile::tempdir().unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({}));
+    let manual = ApprovalMode::Manual;
+    set_mode(&h, DotWriteKind::StartSession, manual, "manual").await;
+    h.service.start_ready_tracks().unwrap();
+    let open = h.state().await.attention.into_iter();
+    let asks = open.filter(|item| item.id.0.starts_with("start-wait:"));
+    assert_eq!(asks.count(), 1);
+}
+
+/// 自動の開始は、clone ができるまで失敗を残さずに待ち、できた次の回に始まる。
+#[tokio::test]
+async fn an_automatic_start_waits_for_the_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    deck.add_with_clone("app", "me/app").await;
+    deck.bot("app").await;
+    deck.refactor_in_todo().await;
+    for ready in [false, true] {
+        if ready {
+            put_clone(dir.path(), "me/app");
+        }
+        deck.h.service.start_ready_tracks().unwrap();
+        let auto = deck.track("app", 1).await.auto_start.unwrap();
+        assert_eq!(auto.started.is_some(), ready);
+        assert_eq!(deck.h.launched().len(), usize::from(ready));
+    }
+}
+
+/// 用意に失敗したら、わけを添えて断り、順番待ちもやめて頼んだ bot に知らせる。
+#[tokio::test]
+async fn a_failed_preparation_ends_the_wait() {
+    let (h, bot) = one_slot(None).await;
+    let first = started_session(&start(&h, &bot, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &bot, 2).await["status"], "waiting");
+    let dir = tempfile::tempdir().unwrap();
+    // 置き場所にファイルがあるので、`git` も `gh` も呼ばずに失敗する。
+    fs::create_dir_all(dir.path().join("worktrees")).unwrap();
+    fs::write(dir.path().join("worktrees/.clones"), "").unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
+    h.service.begin_clones();
+    let clone = settled(&h).await;
+    assert_eq!(clone.state, ProjectCloneState::Failed);
+    assert!(clone.reason.is_some());
+    put_state(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(badge(&h, 2).await, None);
+    fs::remove_file(dir.path().join("worktrees/.clones")).unwrap();
+    put_clone(dir.path(), "o/r");
+    h.service.start_ready_tracks().unwrap();
+    assert!(starts(&h, "#2 を実装する").is_empty());
+}
+
+/// 企画 `p` の clone の用意が終わるまで待つ。
+async fn settled(h: &Harness) -> ProjectClone {
+    for _ in 0..500 {
+        let list = h.service.project_registry(None).unwrap();
+        let clone = list.projects[0].clone.clone().unwrap();
+        use ProjectCloneState::{Cloning, Queued};
+        if !matches!(clone.state, Queued | Cloning) {
+            return clone;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("用意が終わらない");
+}
+
+/// 動いている間になくなった clone は、次の更新で用意し直す。
+#[tokio::test]
+async fn a_lost_clone_is_prepared_again() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
+    put_clone(dir.path(), "o/r");
+    h.service.begin_clones();
+    assert_eq!(settled(&h).await.state, ProjectCloneState::Ready);
+    fs::remove_dir_all(dir.path().join("worktrees/.clones")).unwrap();
+    assert_eq!(settled(&h).await.state, ProjectCloneState::Missing);
+    // `git` と `gh` を呼ぶ前に失敗させて、始めたことを見る。
+    fs::write(dir.path().join("worktrees/.clones"), "").unwrap();
+    h.service.refresh_clones();
+    assert_eq!(settled(&h).await.state, ProjectCloneState::Failed);
+}
+
+/// 用意が抜けていれば（ファイルを書いたあとで落ちたなど）、同じ要求で始まる。外した企画をもう一度外しても、同じ
+/// リポジトリを使う別の企画の用意はやめない。
+#[tokio::test]
+async fn repeated_requests_leave_the_right_clone_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = |name: &str, removed_at: Value| {
+        json!({"id": name, "name": name, "clone": true, "removed_at": removed_at,
+            "added_at": "2026-12-22T07:00:00Z", "repos": [{"owner": "me", "name": "app"}]})
+    };
+    let saved = [
+        entry("old", json!("2026-12-23T07:00:00Z")),
+        entry("app", Value::Null),
+    ];
+    fs::write(
+        dir.path().join(FILE),
+        json!({"projects": saved}).to_string(),
+    )
+    .unwrap();
+    let deck = deck(dir.path());
+    let missing = Some(ProjectCloneState::Missing);
+    assert_eq!(state_of(&deck.list().await, "app"), missing);
+    let list = deck.add_with_clone("app", "me/app").await;
+    assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Queued));
+    let list: ProjectRegistry = read(deck.post(REMOVE, &json!({"id": "old"})).await).await;
+    assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Queued));
+}
+
+const MESSAGES: &str = "/v2/coordinators/project-p/messages";
+
+/// 企画 `p`（`o/<name>`）の bot が起きていて、返事を終えた Deck。
+async fn with_bot(name: &str) -> (Harness, SessionId) {
+    let (h, _) = one_slot(Some(100_000)).await;
+    h.works.lock().unwrap().projects[0].repos = vec![repo(&format!("o/{name}"))];
+    h.service.poll_works().unwrap();
+    let sent = h.say(MESSAGES, "はじめ", "1").await;
+    h.emit(vec![finished(&sent.session, "1", false)]);
+    h.owned_state(&sent.session, SessionState::Idle, SessionRole::Coordinator);
+    assert_eq!(read_dirs(&h), [Vec::<PathBuf>::new()]);
+    (h, sent.session)
+}
+
+/// bot を起こすたびに渡した、読むフォルダ。
+fn read_dirs(h: &Harness) -> Vec<Vec<PathBuf>> {
+    let specs = h.launched().into_iter();
+    let bots = specs.filter(|spec| spec.role == SessionRole::Coordinator);
+    bots.map(|spec| spec.add_dirs).collect()
+}
+
+/// bot のプロセスを止めた回数。
+fn closed(h: &Harness, bot: &SessionId) -> usize {
+    let calls = h.runtime.calls().into_iter();
+    let own = |call: &RuntimeCall| matches!(call, RuntimeCall::Close(id) if id == bot);
+    calls.filter(own).count()
+}
+
+/// 企画の bot は、できた clone を読める。前から起きていれば、プロセスを1回だけ止め、次に送るときに渡し直す。
+#[tokio::test]
+async fn the_bot_reads_the_clone_from_its_next_turn() {
+    // 出さないと決めた名前のものは渡さない。
+    for name in ["R", "company"] {
+        let (h, bot) = with_bot(name).await;
+        let dir = tempfile::tempdir().unwrap();
+        let fields = json!({"clone": true, "repos": [{"owner": "O", "name": name}]});
+        register_p_with(&h, dir.path(), &[], &fields);
+        let prepare = || {
+            let request = CloneProjectRequest { id: id("p") };
+            h.service.prepare_project_clone(request).unwrap()
+        };
+        prepare();
+        let place = put_clone(dir.path(), &format!("o/{name}"));
+        h.service.begin_clones();
+        assert_eq!(settled(&h).await.state, ProjectCloneState::Ready);
+        // 返事の直後は止めず、次の回にする。用意の口をもう一度呼んでも、止めるのは1回だけ。
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            h.service.tick_coordinators();
+            seen.push(closed(&h, &bot));
+            prepare();
+            h.advance(60);
+            if seen.len() > 3 && seen[seen.len() - 3] == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!((seen[0], seen.last()), (0, Some(&1)), "{seen:?}");
+        h.say(MESSAGES, "つぎ", "2").await;
+        let shown = (name != "company").then_some(place).into_iter().collect();
+        assert_eq!(read_dirs(&h), [vec![], shown], "{name}");
+    }
+}
+
+/// 看板だけの企画で、前に用意した clone を使い始めたときも読ませる。ほかの企画の clone は、企画の bot には渡さず、
+/// 企画をまたぐ bot にだけ渡す。
+#[tokio::test]
+async fn a_project_bot_reads_only_its_own_clone() {
+    let (h, bot) = with_bot("r").await;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = |name: &str, target: &str, clone: bool| {
+        let target = repo(target);
+        json!({"id": name, "name": name, "clone": clone, "added_at": "2026-12-22T07:00:00Z",
+            "repos": [{"owner": target.owner, "name": target.name}]})
+    };
+    let saved = [entry("p", "o/r", false), entry("other", "me/secret", true)];
+    fs::write(
+        dir.path().join(FILE),
+        json!({"projects": saved}).to_string(),
+    )
+    .unwrap();
+    let rules = RepoRules {
+        runner: Arc::new(Gh::default()),
+        accounts: GhAccounts::default(),
+        identities: GhIdentities::default(),
+        exclude_names: Vec::new(),
+        exclude_dirs: Vec::new(),
+    };
+    let clones = clone_settings(dir.path(), &[]);
+    let registry = Registry::open(dir.path(), Vec::new(), clones, rules);
+    h.service.enable_project_registry(registry).unwrap();
+    let (own, other) = (
+        put_clone(dir.path(), "o/r"),
+        put_clone(dir.path(), "me/secret"),
+    );
+    let request = CloneProjectRequest { id: id("p") };
+    h.service.prepare_project_clone(request).unwrap();
+    h.advance(60);
+    h.service.tick_coordinators();
+    assert_eq!(closed(&h, &bot), 1);
+    h.say(MESSAGES, "つぎ", "2").await;
+    assert_eq!(read_dirs(&h), [vec![], vec![own.clone()]]);
+    h.say("/v2/coordinators/global/messages", "全体", "3").await;
+    assert_eq!(read_dirs(&h).pop(), Some(vec![own, other]));
+}
+
+/// 用意できている企画に用意の口を何度呼んでも、起きている bot は止めない。
+#[tokio::test]
+async fn asking_again_does_not_stop_the_bot() {
+    let (h, bot) = with_bot("r").await;
+    let dir = tempfile::tempdir().unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
+    put_clone(dir.path(), "o/r");
+    for _ in 0..3 {
+        let request = CloneProjectRequest { id: id("p") };
+        h.service.prepare_project_clone(request).unwrap();
+        h.advance(60);
+        h.service.tick_coordinators();
+    }
+    assert_eq!(closed(&h, &bot), 0);
+}
+
+/// 手で2つのリポジトリを書いた企画で、片方の clone だけができていても、もう片方の自動の開始は失敗にせずに待つ。
+#[tokio::test]
+async fn an_automatic_start_waits_for_its_own_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    deck.add_with_clone("app", "me/app").await;
+    let mut file = deck.file().unwrap();
+    let repos = file["projects"][0]["repos"].as_array_mut().unwrap();
+    repos.push(json!({"owner": "me", "name": "lib"}));
+    fs::write(dir.path().join(FILE), file.to_string()).unwrap();
+    let _: ProjectRegistry = read(deck.prepare("app").await).await;
+    put_clone(dir.path(), "me/lib");
+    deck.bot("app").await;
+    deck.refactor_in_todo().await;
+    for _ in 0..6 {
+        deck.h.service.start_ready_tracks().unwrap();
+        deck.h.advance(130);
+    }
+    let auto = deck.track("app", 1).await.auto_start.unwrap();
+    assert!(auto.started.is_none(), "{auto:?}");
+    put_clone(dir.path(), "me/app");
+    deck.h.service.start_ready_tracks().unwrap();
+    assert_eq!(deck.h.launched().len(), 1);
+}

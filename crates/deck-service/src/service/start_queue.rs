@@ -46,6 +46,7 @@ use super::claude_account::limit_refusal_until;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
 use super::drain::is_drain_refusal;
+use super::project_clones::is_preparing_refusal;
 use super::start_gate::wait_of_refusal;
 use super::start_log::StartVia;
 use super::start_round::{Round, waits_auto};
@@ -718,7 +719,7 @@ fn wait_label(reason: StartWait, cap: Option<u32>) -> String {
         StartWait::SessionBusy => "前の会話の手が空くのを待っている（空いたら自動で開始）",
         StartWait::Harness => "ハーネスを読めないので待っている（判断待ちで答えられる）",
         StartWait::Unreachable => "端末につながらない（つながったら自動で開始）",
-        StartWait::Folder => "端末に作業フォルダを用意できない（少し待ってやり直す）",
+        StartWait::Folder => "まだ作業フォルダを用意できない（できしだい自動で開始）",
         StartWait::Account => "企画の Claude アカウントを使えない（使えたら自動で開始）",
         StartWait::Usage => "Claude の利用枠の戻り待ち（戻ったら自動で開始）",
         StartWait::Budget => "予算の決まりで待っている（判断待ちで答えられる）",
@@ -1141,8 +1142,9 @@ impl Service {
             (Err(error), Some(reason)) if !no_next => {
                 // 端末のわけなら、同じ端末の残りは次の回に見る（1件ごとに SSH の時間切れを待たない）。
                 round.refused(place, reason);
-                // 続けて作業フォルダを用意できなければ、待ちをやめる。
+                // 続けて作業フォルダを用意できなければ、待ちをやめる。clone を用意している間は待ち続ける（#419）。
                 if reason != StartWait::Folder
+                    || is_preparing_refusal(&error.message)
                     || lock(&self.start_queue).retry_folder(id, self.clock.now())
                 {
                     round.wait(id, project, reason);

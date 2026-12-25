@@ -53,6 +53,11 @@ pub fn stop_commands() {
     STOPPING.store(true, Ordering::SeqCst);
 }
 
+/// [`stop_commands`] を呼んだか。打ち切られたための失敗を、コマンドの失敗と見分けるのに使う。
+pub fn stopping_commands() -> bool {
+    STOPPING.load(Ordering::SeqCst)
+}
+
 /// パイプを別スレッドで読み切る。読まないと、出力が多いコマンドはパイプが詰まって終わらない。
 fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
     let (sender, receiver) = mpsc::channel();
