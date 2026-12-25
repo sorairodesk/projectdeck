@@ -47,6 +47,20 @@ pub(crate) fn has_executor_tables(connection: &Connection) -> Result<bool, Store
     Ok(version >= EXECUTOR_VERSION)
 }
 
+/// Codex のための表に書く口は、表のない保存先では動かない（書いたことにすると、二度渡したり、守りが抜けたりする）。
+pub(crate) fn require_executor_tables(connection: &Connection) -> Result<(), StoreError> {
+    match has_executor_tables(connection)? {
+        true => Ok(()),
+        false => Err(StoreError::Conflict(
+            "この版の保存先には、Codex のための記録を書けない".into(),
+        )),
+    }
+}
+
+/// 作業フォルダの守り（`executor_bindings`）を知る最初の版（#90）。守りの行が残っている間は、これより古い版に保存先を
+/// 開かせない（`bot_control::update_min_reader`）。守りを使い始める移行を足すときに決める。
+pub(crate) const EXECUTOR_GUARD_VERSION: Option<u32> = None;
+
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
 const COMPAT_TABLE: &str = "

@@ -5,14 +5,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::SqliteStore;
 use super::read::many;
-use super::schema;
+use super::{executors, schema};
 use crate::{
     BotControlCommit, BotControlRow, BotControlStore, BotReaderRows, BotReaderRule, BotTable,
     StoreError, boot_id,
 };
 
 /// 起動の記録の、いちばん新しい番号。
-fn newest_boot(c: &Connection) -> Result<u64, StoreError> {
+pub(super) fn newest_boot(c: &Connection) -> Result<u64, StoreError> {
     let ids: Vec<String> = many(c, "SELECT id FROM bot_service_boots", [], |row| {
         Ok(row.get(0)?)
     })?;
@@ -23,17 +23,23 @@ fn newest_boot(c: &Connection) -> Result<u64, StoreError> {
         .unwrap_or(0))
 }
 
-/// `min_reader` を、理由ごとに要る版の最大にする。移行の下限より下げない。決まり（`rule`）がなければ触らない。
+/// `min_reader` を、理由ごとに要る版の最大にする。移行の下限より下げない。決まり（`rule`）がなければ、`rule` の理由が
+/// 分からないので下げず、守りの行（`guard` はそれを知る最初の版）の分を上げるだけにする。
 ///
 /// 自分より新しい版が作った保存先では、知らない理由があり得るので下げない。
-fn update_min_reader(
+pub(super) fn update_min_reader(
     tx: &Connection,
     rule: Option<BotReaderRule>,
+    guard: Option<u32>,
     at: Timestamp,
 ) -> Result<u32, StoreError> {
     let current = schema::min_reader(tx)?.unwrap_or(schema::MIN_READER);
+    let guard = match guard {
+        Some(version) if executors::any_live(tx)? => version,
+        _ => schema::MIN_READER,
+    };
     let Some(rule) = rule else {
-        return Ok(current);
+        return write_min_reader(tx, current, current.max(guard));
     };
     let bodies = |table: BotTable| -> Result<Vec<String>, StoreError> {
         let sql = format!("SELECT body FROM {} ORDER BY id", table.table_name());
@@ -54,7 +60,7 @@ fn update_min_reader(
         [],
         |row| row.get(0),
     )?;
-    let mut floor = schema::MIN_READER;
+    let mut floor = guard;
     if explained {
         floor = floor.max(schema::DECISION_EXPLANATION_VERSION);
     }
@@ -65,6 +71,10 @@ fn update_min_reader(
     if version > schema::SUPPORTED.0 {
         floor = floor.max(current);
     }
+    write_min_reader(tx, current, floor)
+}
+
+fn write_min_reader(tx: &Connection, current: u32, floor: u32) -> Result<u32, StoreError> {
     if floor != current
         && tx.execute(
             "UPDATE deck_compat SET min_reader = ?1 WHERE id = 1",
@@ -96,7 +106,7 @@ impl BotControlStore for SqliteStore {
     }
 
     fn bot_control_commit(&mut self, commit: &BotControlCommit) -> Result<i64, StoreError> {
-        let rule = self.bot_reader_rule;
+        let (rule, guard) = (self.bot_reader_rule, self.guard_version);
         let tx = self.write_transaction()?;
         let current: Option<i64> = tx
             .query_row("SELECT revision FROM bot_control WHERE id = 1", [], |row| {
@@ -173,7 +183,7 @@ impl BotControlStore for SqliteStore {
                 [id],
             )?;
         }
-        update_min_reader(&tx, rule, commit.at)?;
+        update_min_reader(&tx, rule, guard, commit.at)?;
         tx.commit()?;
         Ok(next)
     }
@@ -198,9 +208,9 @@ impl BotControlStore for SqliteStore {
     }
 
     fn refresh_min_reader(&mut self, at: Timestamp) -> Result<u32, StoreError> {
-        let rule = self.bot_reader_rule;
+        let (rule, guard) = (self.bot_reader_rule, self.guard_version);
         let tx = self.write_transaction()?;
-        let floor = update_min_reader(&tx, rule, at)?;
+        let floor = update_min_reader(&tx, rule, guard, at)?;
         tx.commit()?;
         Ok(floor)
     }
