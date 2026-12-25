@@ -18,8 +18,7 @@ pub(super) fn record(
     c: &Connection,
     attention: &AttentionId,
 ) -> Result<Option<ApprovalRecord>, StoreError> {
-    let version: u32 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < schema::APPROVALS_VERSION {
+    if !schema::has_executor_tables(c)? {
         return Ok(None);
     }
     let rows = read::many(

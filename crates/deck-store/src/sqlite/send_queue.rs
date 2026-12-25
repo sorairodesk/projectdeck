@@ -3,10 +3,10 @@
 use deck_api::{CoordinatorId, QueuedMessageId, SessionId};
 use rusqlite::{Row, Transaction, params};
 
-use super::SqliteStore;
 use super::read::many;
 use super::value::time;
-use crate::{QueueRow, QueueTarget, QueuedRecord, SendQueueStore, StoreError};
+use super::{SqliteStore, messages};
+use crate::{MessageQueue, QueueRow, QueueTarget, QueuedRecord, SendQueueStore, StoreError};
 
 /// `origin` の値。足した側が利用者の発言と知っている（#773）。前の版は欄を書かないので空になる。
 pub(super) const USER: &str = "user";
@@ -26,7 +26,7 @@ pub(super) fn target_of(kind: &str, id: String) -> Result<QueueTarget, StoreErro
     }
 }
 
-fn record(row: &Row<'_>) -> Result<QueuedRecord, StoreError> {
+pub(super) fn record(row: &Row<'_>) -> Result<QueuedRecord, StoreError> {
     let kind: String = row.get("target_kind")?;
     Ok(QueuedRecord {
         id: QueuedMessageId(row.get("id")?),
@@ -40,6 +40,7 @@ fn record(row: &Row<'_>) -> Result<QueuedRecord, StoreError> {
 pub(super) fn append(tx: &Transaction<'_>, records: &[QueuedRecord]) -> Result<(), StoreError> {
     for record in records {
         let (kind, target) = columns(&record.target);
+        messages::begin(tx, MessageQueue::User, &record.id)?;
         tx.execute(
             "INSERT INTO send_queue(id, target_kind, target, text, queued_at, origin)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -106,7 +107,9 @@ impl SendQueueStore for SqliteStore {
 
     fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError> {
         let (kind, target) = columns(&record.target);
-        self.connection.execute(
+        let tx = self.write_transaction()?;
+        messages::edit(&tx, MessageQueue::User, &record.id)?;
+        tx.execute(
             "INSERT INTO send_queue(id, target_kind, target, text, queued_at, origin)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET text = excluded.text",
@@ -119,14 +122,15 @@ impl SendQueueStore for SqliteStore {
                 USER
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError> {
-        let removed = self
-            .connection
-            .execute("DELETE FROM send_queue WHERE id = ?1", [&id.0])?;
-        Ok(removed > 0)
+        let tx = self.write_transaction()?;
+        let removed = messages::remove(&tx, MessageQueue::User, id)?;
+        tx.commit()?;
+        Ok(removed)
     }
 }
 

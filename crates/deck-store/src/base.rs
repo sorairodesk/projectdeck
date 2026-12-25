@@ -963,6 +963,7 @@ pub trait DeckStore:
     + AttentionPressureStore
     + crate::DecisionExplanationStore
     + crate::ApprovalStore
+    + crate::MessageStore
     + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、発言を順番待ちに

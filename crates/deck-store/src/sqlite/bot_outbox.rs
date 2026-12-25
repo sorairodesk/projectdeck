@@ -3,11 +3,14 @@
 use deck_api::{QueuedMessageId, RepoRef, Timestamp};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use super::SqliteStore;
 use super::read::many;
 use super::send_queue::{columns, target_of};
 use super::value::time;
-use crate::{BotMessage, BotMessageState, BotOutboxStore, NewBotMessage, QueueTarget, StoreError};
+use super::{SqliteStore, messages};
+use crate::{
+    BotMessage, BotMessageState, BotOutboxStore, MessageQueue, NewBotMessage, QueueTarget,
+    StoreError,
+};
 
 fn state_name(state: BotMessageState) -> &'static str {
     match state {
@@ -51,7 +54,7 @@ fn repos_of(text: &str) -> Result<Vec<RepoRef>, StoreError> {
         .collect()
 }
 
-fn message(row: &Row<'_>) -> Result<BotMessage, StoreError> {
+pub(super) fn message(row: &Row<'_>) -> Result<BotMessage, StoreError> {
     let kind: String = row.get("target_kind")?;
     let state: String = row.get("state")?;
     let repos: String = row.get("repos")?;
@@ -85,6 +88,7 @@ pub(super) fn append(tx: &Transaction<'_>, messages: &[NewBotMessage]) -> Result
         .unwrap_or(0);
     for new in messages {
         let (kind, target) = columns(&new.target);
+        super::messages::begin(tx, MessageQueue::Bot, &new.id)?;
         tx.execute(
             "INSERT INTO bot_outbox
                  (id, target_kind, target, repos, text, queued_at, state, after_seq)
@@ -155,10 +159,15 @@ impl BotOutboxStore for SqliteStore {
     }
 
     fn edit_bot_message(&mut self, id: &QueuedMessageId, text: &str) -> Result<bool, StoreError> {
-        let changed = self.connection.execute(
+        let tx = self.write_transaction()?;
+        messages::edit(&tx, MessageQueue::Bot, id)?;
+        let changed = tx.execute(
             "UPDATE bot_outbox SET text = ?2 WHERE id = ?1 AND state = ?3",
             params![id.0, text, state_name(BotMessageState::Waiting)],
         )?;
+        if changed > 0 {
+            tx.commit()?;
+        }
         Ok(changed > 0)
     }
 
@@ -167,7 +176,7 @@ impl BotOutboxStore for SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for id in ids {
-            tx.execute("DELETE FROM bot_outbox WHERE id = ?1", [&id.0])?;
+            messages::remove(&tx, MessageQueue::Bot, id)?;
         }
         tx.commit()?;
         Ok(())
