@@ -34,11 +34,7 @@ use crate::Clock;
 
 /// 係が、結果を言わずに終わった。
 const SENDER_LOST: &str = "sender_lost";
-/// 人の答えを保存できたか読めなかったので、渡さずに断った。
-const STORE_ERROR: &str = "store_error";
 const CLOSED: &str = "この判断待ちはもう閉じている";
-/// 取消を返信で表せないので、作業を止めて断った。
-const CANCEL_UNREPRESENTABLE: &str = "cancel_unrepresentable";
 
 /// 保存先に書けるまで、または Codex に断るまでの覚え。
 #[derive(Default)]
@@ -137,7 +133,7 @@ impl Drop for Report {
         });
         if self.withheld {
             end.state = ApprovalEndState::NotSent;
-            end.reason = Some(STORE_ERROR.into());
+            end.reason = Some(delivery_reasons::STORE_ERROR.into());
         }
         lock(&self.ended).push(Ended {
             attention,
@@ -784,7 +780,9 @@ fn undelivered(inner: &Inner, id: &AttentionId, now: Timestamp) -> Option<DeckEv
     let row = inner.store.approval(id).ok()??;
     let allowed = row.choice.as_deref()? == ApprovalChoice::AllowOnce.name();
     let summary = match (row.delivery.as_deref()?, allowed) {
-        (delivery_states::NOT_SENT, _) if row.reason.as_deref() == Some(CANCEL_UNREPRESENTABLE) => {
+        (delivery_states::NOT_SENT, _)
+            if row.reason.as_deref() == Some(delivery_reasons::CANCEL_UNREPRESENTABLE) =>
+        {
             return None;
         }
         (delivery_states::NOT_SENT, true) => {
@@ -865,10 +863,10 @@ fn end_of_answer(sent: Result<ApprovalAnswerOutcome, ApprovalAnswerError>) -> Ap
     };
     let cause = match outcome.cause {
         AnswerCause::None => None,
-        AnswerCause::DeadlineAtAssembly => Some("deadline_at_assembly"),
-        AnswerCause::DeadlineAtWriter => Some("deadline_at_writer"),
+        AnswerCause::DeadlineAtAssembly => Some(delivery_reasons::DEADLINE_AT_ASSEMBLY),
+        AnswerCause::DeadlineAtWriter => Some(delivery_reasons::DEADLINE_AT_WRITER),
         AnswerCause::WriterRejected => Some("writer_rejected"),
-        AnswerCause::CancelUnrepresentable => Some(CANCEL_UNREPRESENTABLE),
+        AnswerCause::CancelUnrepresentable => Some(delivery_reasons::CANCEL_UNREPRESENTABLE),
         AnswerCause::DeliveryUncertain => Some("delivery_uncertain"),
         AnswerCause::ScopeRevokedAtAssembly => Some("scope_revoked_at_assembly"),
     };
@@ -886,7 +884,9 @@ fn end_of(sent: Result<ApprovalExpiryOutcome, ExpireApprovalError>) -> ApprovalE
         ExpiryDeliveryCause::WriterRejected => Some("writer_rejected"),
         ExpiryDeliveryCause::ZeroByteWriteFailure => Some("zero_byte_write_failure"),
         ExpiryDeliveryCause::DeliveryUncertain => Some("delivery_uncertain"),
-        ExpiryDeliveryCause::DeclineUnrepresentable => Some("decline_unrepresentable"),
+        ExpiryDeliveryCause::DeclineUnrepresentable => {
+            Some(delivery_reasons::DECLINE_UNREPRESENTABLE)
+        }
     };
     ended(outcome.approval_delivery, cause, outcome.recovery)
 }
@@ -1415,7 +1415,7 @@ mod tests {
         refused(&heard, 1);
         assert!(lock(&runtime.answered_approvals).is_empty());
         let row = lock(&service.inner).store.approval(&item.id).unwrap();
-        assert_eq!(row.unwrap().reason.as_deref(), Some(STORE_ERROR));
+        assert_eq!(row.unwrap().reason.as_deref(), Some("store_error"));
         assert_eq!(packs(home.path()), 1);
         let told = undelivered(&lock(&service.inner), &item.id, SystemClock.now());
         assert!(told.is_some());

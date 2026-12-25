@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::base::{ClientError, RetryKey};
 use crate::sort::SmallSort;
 
+pub mod delivery;
 pub mod limits;
 pub mod renotified;
 
@@ -155,6 +156,8 @@ pub struct PermissionButtons {
     pub deny: Option<&'static str>,
     /// 断る理由の欄。版を確かめる確認では、理由はエージェントに渡らないので出さない。
     pub reason: bool,
+    /// 押せない答えがあるわけ。
+    pub note: Option<&'static str>,
 }
 
 /// 版を確かめる確認（#90）では、サービスが選べると言った答えだけを出す。知らない名前の答えは出さない。
@@ -165,15 +168,27 @@ pub fn permission_buttons(request: &PermissionRequest) -> PermissionButtons {
             allow: true,
             deny: Some("拒否"),
             reason: true,
+            note: None,
         };
     };
+    let allow = offer.offers(ApprovalChoice::AllowOnce);
+    let deny = offer.refusal().map(|choice| match choice {
+        ApprovalChoice::Cancel => "拒否して作業を止める",
+        _ => "拒否",
+    });
     PermissionButtons {
-        allow: offer.offers(ApprovalChoice::AllowOnce),
-        deny: offer.refusal().map(|choice| match choice {
-            ApprovalChoice::Cancel => "拒否して作業を止める",
-            _ => "拒否",
-        }),
+        allow,
+        deny,
         reason: false,
+        note: match (allow, deny) {
+            (true, _) => None,
+            (false, Some(_)) => {
+                Some("この確認は、Deck からは許可できません。断ることだけできます。")
+            }
+            (false, None) => {
+                Some("この確認には、この画面では答えられません。画面を新しくしてください。")
+            }
+        },
     }
 }
 
@@ -1287,14 +1302,15 @@ pub fn receipt_failed_text(ask: &str, message: &str) -> String {
     format!("「{ask}」への答えは届いていません：{message}")
 }
 
-/// 閉じた判断待ちの札。済んだことを、暗くする代わりに言葉で出す。`ok` は利用者（か設定）が答えたもの。
+/// 閉じた判断待ちの札。済んだことを、暗くする代わりに言葉で出す。`ok` は利用者（か設定）が答えたもの。Codex に届いて
+/// いないか、分からない答え（#90）は、答えていても済んだ色にしない。
 pub fn resolved_label(item: &AttentionItem) -> (&'static str, bool) {
     match (item.resolution, item.status) {
         (Some(AttentionResolution::Superseded), _) => ("失効", false),
         (Some(AttentionResolution::Expired), _) => ("期限切れ", false),
         _ if item.is_by_policy() => ("自動で回答", true),
         (None, AttentionStatus::Dismissed) => ("取り下げ", false),
-        _ => ("回答済み", true),
+        _ => ("回答済み", delivery::sent(item) == delivery::Sent::Done),
     }
 }
 
@@ -1544,6 +1560,23 @@ mod tests {
         assert_eq!(resolved_label(&closed), ("失効", false));
         closed.resolution = None;
         assert_eq!(resolved_label(&closed), ("取り下げ", false));
+
+        // Codex に渡ったと分かるまで、済んだ色にしない。
+        closed.status = AttentionStatus::Answered;
+        for (state, ok) in [
+            ("pending", false),
+            ("written", true),
+            ("not_sent", false),
+            ("unknown", false),
+        ] {
+            closed.permission = serde_json::from_value(serde_json::json!({
+                "request_id": "r", "tool_name": "commandExecution", "input_preview": "ls",
+                "approval": { "generation": "g", "fingerprint": "f", "choices": ["deny"],
+                    "delivery": { "state": state } },
+            }))
+            .unwrap();
+            assert_eq!(resolved_label(&closed), ("回答済み", ok), "{state}");
+        }
     }
 
     #[test]
@@ -1680,14 +1713,23 @@ mod tests {
                 blocked_path: None,
                 approval,
             });
-            (shown.allow, shown.deny, shown.reason)
+            (shown.allow, shown.deny, shown.reason, shown.note)
         };
-        assert_eq!(buttons(None), (true, Some("拒否"), true));
+        assert_eq!(buttons(None), (true, Some("拒否"), true, None));
         let all = ["allow_once", "deny", "cancel"];
-        assert_eq!(buttons(Some(&all)), (true, Some("拒否"), false));
+        assert_eq!(buttons(Some(&all)), (true, Some("拒否"), false, None));
+        assert_eq!(buttons(Some(&all[..1])), (true, None, false, None));
+        // 許可できないカードでは、わけを言う。
+        let refuse = Some("この確認は、Deck からは許可できません。断ることだけできます。");
+        let deny = Some("拒否");
+        assert_eq!(buttons(Some(&all[1..])), (false, deny, false, refuse));
         let stops = Some("拒否して作業を止める");
-        assert_eq!(buttons(Some(&["cancel"])), (false, stops, false));
-        assert_eq!(buttons(Some(&["something_new"])), (false, None, false));
+        assert_eq!(buttons(Some(&["cancel"])), (false, stops, false, refuse));
+        let renew = Some("この確認には、この画面では答えられません。画面を新しくしてください。");
+        assert_eq!(
+            buttons(Some(&["something_new"])),
+            (false, None, false, renew)
+        );
     }
 
     #[test]

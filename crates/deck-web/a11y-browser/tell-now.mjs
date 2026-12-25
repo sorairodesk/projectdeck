@@ -6,7 +6,8 @@
 //
 // 見ること：1回押しただけでは送らず確かめを出すこと、送る要求に割り込みの印が付くこと、ふつうの送信には
 // 付かないこと、割り込めなかったときと届いたか分からないときの見せ方、キーボードの焦点、狭い画面、axe の
-// 違反がないこと。断られた文と、届いたか分からない文を、もう一度送れること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
+// 違反がないこと。断られた文と、届いたか分からない文を、もう一度送れること（#90）。Codex に渡らなかった
+// 確認の答えの知らせが、閉じるまで残ること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -53,7 +54,8 @@ async function main() {
     const resent = [];
     // 途中で変えられる、セッションの今の状態。`hold` は順番待ちを渡せないわけ、`limit` は枠が戻るのを待つ会話の印、
     // `paused` は更新のために止めた時刻、`stops` は「稼働状況」の一覧、`mark` は順番待ちの文に付いた印、`resends` は
-    // 「もう一度送る」への答えを順に並べたもの（省くと、受け付けて印を外す。関数なら、それが答える）。
+    // 「もう一度送る」への答えを順に並べたもの（省くと、受け付けて印を外す。関数なら、それが答える）、`cards` は開いている
+    // 判断待ち（省くと、見本のまま）。
     const now = { state, provider: undefined, mark: {}, resends: [], hold: undefined, limit: undefined, paused: undefined, stops: [], ...waits };
     page.on("pageerror", (error) => errors.push(String(error)));
     const own = (session) => {
@@ -67,6 +69,7 @@ async function main() {
       const response = await route.fetch();
       const snapshot = await response.json();
       snapshot.sessions.filter(({ id }) => id === SESSION).forEach(own);
+      if (now.cards) snapshot.attention = now.cards;
       snapshot.limit_waits = now.limit ? [{ session: SESSION, ...now.limit }] : [];
       await route.fulfill({ response, json: snapshot });
     });
@@ -286,6 +289,69 @@ async function main() {
         await photo(at, `queued-${name}`);
         assert.deepEqual(at.errors, []);
       }
+    },
+    async "Codex に渡ったか分からない答えの知らせは、渡し終わりを待って出し、閉じるまで残す"() {
+      const card = (choices, delivery, answer_summary) => ({
+        id: "permission:s:1",
+        kind: "permission",
+        status: delivery ? "answered" : "open",
+        ask: "x",
+        options: [],
+        multi_select: false,
+        session: SESSION,
+        permission: {
+          request_id: "1",
+          tool_name: "commandExecution",
+          input_preview: "ls",
+          approval: { generation: "g", fingerprint: "f", choices, ...(delivery && { delivery: { state: delivery } }) },
+        },
+        created_at: "2026-12-24T00:00:00Z",
+        on_timeout: "cancel",
+        ...(delivery && { answer: { kind: "allow", data: { remember: false } }, resolved_at: "2026-12-24T00:01:00Z" }),
+        display: {
+          kind_label: "権限の確認",
+          title: "コマンドを実行してよいですか",
+          permission_input: "ls",
+          can_remember: false,
+          ...(answer_summary && { answer_summary }),
+        },
+      });
+      const detail = (page, ui) => page.locator(`.attention-detail [data-ui="${ui}"]`);
+
+      const cannot = await open({ at: "#/attention", waits: { cards: [card(["deny"])] } });
+      await cannot.page.locator(".attention-detail").getByText(/Deck からは許可できません/).waitFor();
+      assert.equal(await button(cannot.page.locator(".attention-detail"), "許可").count(), 0);
+      await photo(cannot, "approval-cannot-allow");
+      assert.deepEqual(cannot.errors, []);
+
+      const all = ["allow_once", "deny"];
+      const at = await open({ at: "#/attention", waits: { cards: [card(all)] } });
+      const { page, now } = at;
+      let end;
+      const ended = new Promise((done) => (end = done));
+      await page.route(/\/v2\/attention\/resolved$/, async (route) => {
+        await ended;
+        await route.fulfill({ json: { items: [card(all, "unknown", "許可（渡ったか分からない）")] } });
+      });
+      await page.route(/\/v2\/attention\/[^/]+\/answer$/, (route) =>
+        route.fulfill({ json: card(all, "pending", "許可（Codex に渡している途中）") }),
+      );
+      await button(page.locator(".attention-detail"), "許可").click();
+      now.cards = [];
+      await refresh(at);
+      await detail(page, "answer-receipt").getByText(/渡している途中/).waitFor();
+      await photo(at, "approval-going");
+      end();
+      const lost = detail(page, "answer-undelivered");
+      await lost.getByText(/渡ったか分からない/).waitFor();
+      assert.equal(await lost.getAttribute("role"), "alert");
+      assert.equal(await detail(page, "answer-receipt").count(), 0, "渡したように見える");
+      await photo(at, "approval-unknown");
+      // ふつうの知らせが消える間（15秒）より長く待つ。
+      await page.waitForTimeout(17_000);
+      await button(lost, "閉じる").click();
+      await lost.waitFor({ state: "detached" });
+      assert.deepEqual(at.errors, []);
     },
     async "枠が戻るのを待つ会話は、そう言い、bot の停止中は続けるとは言わない"() {
       const at = await open({ state: "idle" });

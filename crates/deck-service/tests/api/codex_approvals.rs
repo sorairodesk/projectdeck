@@ -71,6 +71,15 @@ impl Deck {
     }
 }
 
+impl Deck {
+    /// 「回答済み」の一覧に出る、答えの要約。
+    fn summary(&self, card: &AttentionItem) -> String {
+        let list = self.h.service.resolved_attention().unwrap().items;
+        let item = list.into_iter().find(|item| item.id == card.id).unwrap();
+        item.display.unwrap().answer_summary.unwrap()
+    }
+}
+
 fn offer(item: &AttentionItem) -> &ApprovalOffer {
     let permission = item.permission.as_ref().unwrap();
     permission.approval.as_ref().unwrap()
@@ -85,6 +94,8 @@ async fn a_codex_card_opens_with_its_version() {
     let token = format!("ghp_{}", "a1B2".repeat(9));
     world.ask(1, &format!("push {token}"), &ALL);
     let card = d.card().await;
+    let title = &card.display.as_ref().unwrap().title;
+    assert_eq!(title, "コマンドを実行してよいですか");
     let offer = offer(&card);
     assert_eq!(offer.generation, disk.generation(&id));
     assert_eq!(offer.fingerprint.len(), 64);
@@ -411,6 +422,8 @@ async fn a_request_that_cannot_be_declined_stops_the_turn() {
     assert_eq!(offer(&card).choices, ["cancel"]);
     let stopped = "not_sent decline_unrepresentable interrupt_requested";
     d.expire(&disk, &card, 600, stopped);
+    let summary = "拒否（期限切れで既定。作業を止めることで断った）";
+    assert_eq!(d.summary(&card), summary);
     d.until(&id, SessionState::Idle).await;
     d.assert_refused(&world, &[]);
     assert_eq!(world.count_method("turn/interrupt"), 1);
@@ -739,15 +752,28 @@ async fn the_answer_that_was_pressed_is_the_one_that_arrives() {
         halted.wait();
         assert_eq!(closed.status, AttentionStatus::Answered);
         assert_eq!((&closed.answer, closed.resolution), (&Some(pressed), None));
-        assert!(closed.display.is_some());
+        let (going, gone) = match choice {
+            ApprovalChoice::AllowOnce => (
+                "許可（Codex に渡している途中）",
+                "許可（Codex に渡した。実行したかは別）",
+            ),
+            _ => ("拒否（Codex に伝えている途中）", "拒否（Codex に伝えた）"),
+        };
+        let summary = closed.display.as_ref().unwrap().answer_summary.as_deref();
+        assert_eq!(summary, Some(going));
+        assert_eq!(d.summary(&card), going);
         assert_eq!(offer(&closed).delivery.as_ref().unwrap().state, "pending");
         let row = disk.store().approval(&card.id).unwrap().unwrap();
         assert_eq!(row.choice.as_deref(), Some(choice.name()));
         assert!(world.decisions().is_empty());
+        let rev = d.h.state().await.rev;
         drop(halted);
         d.settle(&disk, &card, WRITTEN);
         d.until(&id, SessionState::Working).await;
         d.assert_heard(&world, &[(1, word)]);
+        // 全体の版が進むので、画面は取り直せる。
+        assert_eq!(d.summary(&card), gone);
+        assert!(d.h.state().await.rev > rev);
         assert_eq!(disk.packs(), ["user"]);
         assert_eq!(disk.lines(TimelineKind::AttentionAnswered).len(), 1);
         assert!(disk.undelivered(&id, "ls").is_empty());
@@ -1269,6 +1295,8 @@ async fn an_answer_being_sent_when_deck_stops_is_told_after_the_restart() {
             panic!("1行残る");
         };
         assert!(line.contains(word), "{line}");
+        // つなぎ直した画面にも、今の送達が出る。
+        assert!(d.summary(&card).contains(word));
         drop(d);
         let _d = disk.open();
         assert_eq!(disk.undelivered(&id, "secret-name").len(), 1);

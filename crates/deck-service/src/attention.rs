@@ -4,7 +4,7 @@
 use deck_api::{
     ActionImpact, AttentionAnswer, AttentionDisplay, AttentionId, AttentionItem, AttentionKind,
     AttentionResolution, AttentionStatus, DiffPreview, DismissAnswer, PacketGap, PermissionRequest,
-    RiskTier,
+    RiskTier, delivery_reasons, delivery_states,
 };
 use serde_json::{Map, Value};
 
@@ -469,11 +469,26 @@ fn kind_label(kind: AttentionKind) -> &'static str {
 
 fn title(item: &AttentionItem) -> String {
     match (item.kind, &item.permission) {
+        (AttentionKind::Permission, Some(permission))
+            if permission.approval.is_some()
+                && let Some(title) = codex_title(&permission.tool_name) =>
+        {
+            title.into()
+        }
         // dot の書き込みの承認は、何をするかを `ask` が述べる。
         (AttentionKind::Permission, Some(permission)) if !is_dot_write(&item.id) => {
             format!("{} の実行を許可しますか", permission.tool_name)
         }
         _ => item.ask.clone(),
+    }
+}
+
+/// Codex の確認の題。知らない種類は、ツールの名前で聞く。
+fn codex_title(tool: &str) -> Option<&'static str> {
+    match tool {
+        "commandExecution" => Some("コマンドを実行してよいですか"),
+        "fileChange" => Some("ファイルを変更してよいですか"),
+        _ => None,
     }
 }
 
@@ -523,11 +538,62 @@ fn answer_summary(item: &AttentionItem) -> String {
             None => format!("{verb}（自動）"),
         };
     }
-    match item.resolution {
-        Some(AttentionResolution::Superseded) => superseded_summary(item),
-        Some(AttentionResolution::Expired) => format!("{}（期限切れで既定）", answered(item)),
-        None => answered(item),
+    let sent = delivery_note(item);
+    match (item.resolution, sent) {
+        (Some(AttentionResolution::Superseded), _) => superseded_summary(item),
+        (Some(AttentionResolution::Expired), None) => {
+            format!("{}（期限切れで既定）", answered(item))
+        }
+        (Some(AttentionResolution::Expired), Some(sent)) => {
+            format!("{}（期限切れで既定。{sent}）", answered(item))
+        }
+        (None, None) => answered(item),
+        (None, Some(sent)) => format!("{}（{sent}）", answered(item)),
     }
+}
+
+/// 確定した答えが、Codex に届いたか（#90）。送達のない判断待ち（Claude の確認など）は `None`。
+///
+/// 許可のときだけ、実行したかもしれないことを言う。`unknown` と知らない値は、届いたとも届いていないとも言わない。
+fn delivery_note(item: &AttentionItem) -> Option<&'static str> {
+    use delivery_reasons as why;
+    let approval = item.permission.as_ref()?.approval.as_ref()?;
+    let delivery = approval.delivery.as_ref()?;
+    let allowed = matches!(item.answer, Some(AttentionAnswer::Allow(_)));
+    let by_allow = |yes, no| if allowed { yes } else { no };
+    Some(
+        match (delivery.state.as_str(), delivery.reason.as_deref()) {
+            (delivery_states::PENDING, _) => {
+                by_allow("Codex に渡している途中", "Codex に伝えている途中")
+            }
+            (delivery_states::WRITTEN, _) => {
+                by_allow("Codex に渡した。実行したかは別", "Codex に伝えた")
+            }
+            (
+                delivery_states::NOT_SENT,
+                Some(why::DEADLINE_AT_ASSEMBLY | why::DEADLINE_AT_WRITER),
+            ) => by_allow(
+                "渡す前に期限が過ぎたので、渡していない",
+                "伝える前に期限が過ぎた",
+            ),
+            (
+                delivery_states::NOT_SENT,
+                Some(why::CANCEL_UNREPRESENTABLE | why::DECLINE_UNREPRESENTABLE),
+            ) if !allowed => "作業を止めることで断った",
+            (delivery_states::NOT_SENT, Some(why::STORE_ERROR)) => by_allow(
+                "Deck の記録に失敗したので、渡さずに断った",
+                "Deck の記録に失敗したので、伝えていない",
+            ),
+            (delivery_states::NOT_SENT, _) => by_allow(
+                "渡す前に確認が終わったか作業が止まったので、渡していない",
+                "伝える前に確認が終わったか作業が止まった",
+            ),
+            _ => by_allow(
+                "渡ったか分からない。操作が途中まで行われた可能性がある",
+                "伝わったか分からない（許可は送っていない）",
+            ),
+        },
+    )
 }
 
 /// 失効させた判断待ちの要約。Deck が理由を残して閉じたもの（#798）は、その理由を出す。
@@ -654,6 +720,135 @@ mod tests {
     fn display(mut item: AttentionItem) -> AttentionDisplay {
         decorate(&mut item);
         item.display.unwrap()
+    }
+
+    /// Codex の確認。
+    fn versioned(tool: &str) -> AttentionItem {
+        let mut item = permission("ls", None);
+        let permission = item.permission.as_mut().unwrap();
+        permission.tool_name = tool.into();
+        permission.approval = Some(deck_api::ApprovalOffer {
+            generation: "g".into(),
+            fingerprint: "f".into(),
+            choices: vec!["allow_once".into(), "deny".into()],
+            delivery: None,
+        });
+        item
+    }
+
+    fn allow() -> AttentionAnswer {
+        AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: None,
+            edited_risk: None,
+        })
+    }
+
+    fn deny() -> AttentionAnswer {
+        AttentionAnswer::Deny(DenyAnswer {
+            message: String::new(),
+        })
+    }
+
+    #[test]
+    fn a_codex_confirmation_asks_in_plain_words() {
+        let title = |tool| display(versioned(tool)).title;
+        assert_eq!(title("commandExecution"), "コマンドを実行してよいですか");
+        assert_eq!(title("fileChange"), "ファイルを変更してよいですか");
+        assert_eq!(title("newKind"), "newKind の実行を許可しますか");
+        // 版のない確認の題は、同じ名前のツールでも変えない。
+        let mut plain = versioned("fileChange");
+        plain.permission.as_mut().unwrap().approval = None;
+        assert_eq!(display(plain).title, "fileChange の実行を許可しますか");
+    }
+
+    /// 答えの要約に、Codex に届いたかを添える。許可と、ほかの答えと、期限切れで文を分ける。
+    #[test]
+    fn the_summary_says_whether_codex_got_the_answer() {
+        let summary = |answer: AttentionAnswer, resolution, delivery: Option<(&str, &str)>| {
+            let mut item = versioned("commandExecution");
+            item.status = AttentionStatus::Answered;
+            item.answer = Some(answer);
+            item.resolution = resolution;
+            let offer = item.permission.as_mut().unwrap().approval.as_mut().unwrap();
+            offer.delivery = delivery.map(|(state, reason)| deck_api::ApprovalDelivery {
+                state: state.into(),
+                reason: (!reason.is_empty()).then(|| reason.into()),
+            });
+            display(item).answer_summary.unwrap()
+        };
+        let stopped = (
+            "渡す前に確認が終わったか作業が止まったので、渡していない",
+            "伝える前に確認が終わったか作業が止まった",
+        );
+        let late = (
+            "渡す前に期限が過ぎたので、渡していない",
+            "伝える前に期限が過ぎた",
+        );
+        let lost = (
+            "渡ったか分からない。操作が途中まで行われた可能性がある",
+            "伝わったか分からない（許可は送っていない）",
+        );
+        for (state, reason, (allowed, refused)) in [
+            (
+                "pending",
+                "",
+                ("Codex に渡している途中", "Codex に伝えている途中"),
+            ),
+            (
+                "written",
+                "",
+                ("Codex に渡した。実行したかは別", "Codex に伝えた"),
+            ),
+            ("not_sent", "deadline_at_assembly", late),
+            ("not_sent", "deadline_at_writer", late),
+            (
+                "not_sent",
+                "cancel_unrepresentable",
+                (stopped.0, "作業を止めることで断った"),
+            ),
+            (
+                "not_sent",
+                "decline_unrepresentable",
+                (stopped.0, "作業を止めることで断った"),
+            ),
+            (
+                "not_sent",
+                "store_error",
+                (
+                    "Deck の記録に失敗したので、渡さずに断った",
+                    "Deck の記録に失敗したので、伝えていない",
+                ),
+            ),
+            ("not_sent", "writer_rejected", stopped),
+            ("not_sent", "entry_error:stale_generation", stopped),
+            ("not_sent", "", stopped),
+            ("unknown", "delivery_uncertain", lost),
+            ("unknown", "service_stopped", lost),
+            ("something_new", "deadline_at_writer", lost),
+        ] {
+            let of = |answer, resolution| summary(answer, resolution, Some((state, reason)));
+            assert_eq!(of(allow(), None), format!("許可（{allowed}）"), "{reason}");
+            assert_eq!(of(deny(), None), format!("拒否（{refused}）"), "{reason}");
+            assert_eq!(
+                of(deny(), Some(AttentionResolution::Expired)),
+                format!("拒否（期限切れで既定。{refused}）")
+            );
+        }
+        // 送達のない確認（Claude）と、答える前に閉じた確認は、今までどおり。
+        let superseded = Some(AttentionResolution::Superseded);
+        for (answer, resolution, want) in [
+            (allow(), None, "許可"),
+            (deny(), None, "拒否"),
+            (
+                deny(),
+                Some(AttentionResolution::Expired),
+                "拒否（期限切れで既定）",
+            ),
+            (deny(), superseded, "失効（前提が変わった）"),
+        ] {
+            assert_eq!(summary(answer, resolution, None), want);
+        }
     }
 
     #[test]
