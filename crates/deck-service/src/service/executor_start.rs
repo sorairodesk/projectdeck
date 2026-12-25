@@ -171,7 +171,7 @@ impl Service {
         let workdir = shown(&spec.cwd)?;
         let binding = NewExecutorBinding {
             session: id.clone(),
-            route: "codex".into(),
+            route: spec.route.name().into(),
             host_id: host.0.clone(),
             service_boot: self.bot_boot_generation(),
             generation: spec.generation.clone().unwrap_or_default(),

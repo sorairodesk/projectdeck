@@ -18,6 +18,7 @@ mod budget_policy;
 mod calibration;
 mod claude_account;
 mod cloud;
+mod codex_approvals;
 mod codex_messages;
 mod codex_send;
 mod codex_start;

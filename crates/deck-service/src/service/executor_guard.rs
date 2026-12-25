@@ -304,6 +304,14 @@ impl Service {
         ready.then(|| held.binding.generation.clone())
     }
 
+    /// 今の起動が起こした、この世代の Codex の経路。
+    pub(super) fn held_route(&self, id: &SessionId, generation: &str) -> Option<String> {
+        let executors = lock(&self.executors);
+        let mut held = executors.iter().map(|held| &held.binding);
+        held.find(|binding| binding.session == *id && binding.generation == generation)
+            .map(|binding| binding.route.clone())
+    }
+
     /// `id` が、終わる途中の Codex か。
     pub(super) fn is_ending(&self, id: &SessionId) -> bool {
         let executors = lock(&self.executors);

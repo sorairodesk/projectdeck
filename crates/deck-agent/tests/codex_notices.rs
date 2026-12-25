@@ -11,8 +11,8 @@ use deck_agent::{
     LaunchSpec, SessionOutput,
 };
 use deck_api::{
-    AttentionStatus, ConversationMessage, DeckEvent, HostId, MessageRole, SessionId, SessionState,
-    TurnFinished, TurnId,
+    ApprovalOffer, AttentionStatus, ConversationMessage, DeckEvent, HostId, MessageRole, SessionId,
+    SessionState, TurnFinished, TurnId,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -805,19 +805,31 @@ fn checking_an_answer_before_saving_changes_nothing() {
     for (decisions, cwd, choices) in [
         (json!(["accept", "decline", "cancel"]), "/work", &all[..]),
         (json!(["accept"]), "/work", &[AllowOnce, Cancel]),
-        (json!(["decline"]), "/work", &[Deny, Cancel]),
-        (json!(["cancel"]), "/work", &[Deny, Cancel]),
-        (json!(["accept", "decline"]), "/else", &[Deny, Cancel]),
+        (json!(["accept", "cancel"]), "/work", &[AllowOnce, Cancel]),
+        (json!(["decline"]), "/work", &[Deny]),
+        (json!(["cancel"]), "/work", &[Cancel]),
+        (json!(["accept", "decline"]), "/else", &[Deny]),
         (json!([]), "/work", &[Cancel]),
     ] {
         let mut s = working();
-        s.feed(json!({
+        let out = s.feed(json!({
             "id": 1, "method": "item/commandExecution/requestApproval",
             "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": "ls",
                         "cwd": cwd, "availableDecisions": decisions },
         }));
-        let id = s.0.open_approvals().pop().unwrap();
-        let fingerprint = s.0.approval_fingerprint(&id).unwrap();
+        let (id, fingerprint) = s.card(&out);
+        // カードには、検査と同じ版と、選べる答えを付ける。
+        let offer = out.events.iter().find_map(|event| match event {
+            DeckEvent::AttentionOpened(item) => item.permission.as_ref()?.approval.clone(),
+            _ => None,
+        });
+        let offered = ApprovalOffer {
+            generation: LaunchGeneration(1).to_string(),
+            fingerprint: fingerprint.clone(),
+            choices: choices.iter().map(|choice| choice.name().into()).collect(),
+            delivery: None,
+        };
+        assert_eq!(offer, Some(offered), "{decisions}");
         assert_eq!(s.0.approval_choices(&id), choices, "{decisions}");
         for choice in all {
             let mut asked = answer(&id, &fingerprint);
@@ -856,7 +868,7 @@ fn checking_an_answer_before_saving_changes_nothing() {
         );
         assert_eq!(s.0.consumed_stamps(), 0);
         assert_eq!(s.0.open_approvals(), std::slice::from_ref(&id));
-        // 取消は、返信で表せなくてもいつでも選べる。答え終えたら、もう選べない。
+        // 答え終えたら、もう選べない。
         let mut cancel = ok;
         cancel.choice = Cancel;
         s.0.answer_approval(&cancel, ts(T0)).unwrap();

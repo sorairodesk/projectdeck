@@ -121,6 +121,7 @@ use deck_store::ClosureCause;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::approvals::is_versioned;
 use super::{Inner, Service, calibration, invalid, is_dot_write, lock, merge_queue};
 
 /// `ask_user` で期限を指定しないときの期限（秒）。
@@ -772,6 +773,10 @@ impl Service {
             match action {
                 // 閉じずに待つ。期限切れは API の `deadline` から分かる（画面はまだ出さない）。
                 TimeoutDefault::Hold => {}
+                // 版を確かめる確認（Codex）は、閉じたと確定してから断る。
+                TimeoutDefault::Cancel if is_versioned(&item) => {
+                    self.expire_approval(runtime, &item);
+                }
                 TimeoutDefault::Cancel if item.kind == AttentionKind::Permission => {
                     answered |= self.expire_permission(runtime, &item, now);
                 }

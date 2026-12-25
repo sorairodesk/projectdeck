@@ -1,7 +1,7 @@
 //! 版を確かめて答える権限の確認（#90）の、確定と送達。型と、SQLite と試験用の保存先が同じに使う判定。
 //!
 //! 確定は [`ApprovalStore::resolve_approval`] だけを通す。人の答えと期限のどちらが勝つかを、1つの書き込みの中で決め、
-//! 判断待ちの終わり・再送の鍵・送達の始まりを一緒に書く。サービスからは、まだだれも呼ばない。
+//! 判断待ちの終わり・再送の鍵・送達の始まりを一緒に書く。
 
 use deck_api::{
     ApprovalChoice, ApprovalDelivery, ApprovalOffer, ApprovalRef, AttentionAnswer, AttentionId,

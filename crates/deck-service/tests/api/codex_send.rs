@@ -74,7 +74,7 @@ impl Deck {
     }
 
     /// 定期の取り出しだけで、`done` になるまで待つ（10秒ごとの整理は動かさない）。
-    fn wait(&self, what: &str, done: impl Fn() -> bool) {
+    pub(crate) fn wait(&self, what: &str, done: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
             assert!(Instant::now() < deadline, "{what} にならない");
