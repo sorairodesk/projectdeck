@@ -344,7 +344,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 
 | コマンド | 出す型 | 中身のおもな欄 |
 |---|---|---|
-| `attention list` | `AttentionItem` の配列（`schema/api/AttentionItem.schema.json`） | `id`・`kind`・`status`・`ask`・`options`・`recommended`・`created_at`・`deadline`・`risk` |
+| `attention list` | `AttentionItem` の配列（`schema/api/AttentionItem.schema.json`） | `id`・`kind`・`status`・`ask`・`options`・`recommended`・`created_at`・`deadline`・`risk`。中身の版を確かめて答える確認だけ、CLI が `seen`（`--seen` に渡す印）を足す |
 | `attention answer` | 答えたあとの `AttentionItem` | 同上（`answer`・`resolved_at` が入る） |
 | `attention stats` | `AttentionStats`（`schema/api/AttentionStats.schema.json`） | `budget`・`tiers`・`kinds`・`packets`・`material`・`closed_counted`・`generated_at` |
 | `attention limits`・`attention limits set` | `AttentionLimits` | `default_hold_limit`・`limits`（`project`・`hold_limit`・`daily_target`・`updated_at`）・`held`（`project`・`open`・`limit`・`since`） |

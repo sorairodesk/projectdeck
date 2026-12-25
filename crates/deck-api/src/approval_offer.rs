@@ -262,5 +262,11 @@ mod tests {
         assert_eq!(chosen(&["allow_once", "new"], &deny), None);
         assert_eq!(chosen(&all, &allow(true, None)), None);
         assert_eq!(chosen(&all, &allow(false, Some("{}".into()))), None);
+
+        // 権限の確認でないものには、断る答えがない。
+        let mut other = item(None);
+        assert_eq!(other.refusal(), Some(ApprovalChoice::Deny));
+        other.kind = AttentionKind::Decision;
+        assert_eq!(other.refusal(), None);
     }
 }

@@ -381,7 +381,7 @@ impl AnswerArgs {
         }
         if matches!(self.action, AnswerAction::Choose | AnswerAction::Allow) && !text.is_empty() {
             return Err(invalid(
-                "text は action が text・deny・dismiss のときだけ使う（選ぶときに直してほしいことは edits に書く。入力を直して許可することは窓口からはできないので、deny で理由を添えて出し直してもらう）",
+                "text は action が text・deny・dismiss のときだけ使う（選ぶときに直してほしいことは edits に書く。入力を直して許可することは窓口からはできないので、deny で断って出し直してもらう）",
             ));
         }
         let action = match self.action {

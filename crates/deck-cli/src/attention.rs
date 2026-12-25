@@ -8,8 +8,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use deck_api::{
     AllowAnswer, ApprovalChoice, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
     AttentionRoute, BindingTarget, ChoiceAnswer, DenyAnswer, DismissAnswer, IdempotencyKey,
-    ProjectId, SessionId, StateSnapshot, TextAnswer, percent_encode,
+    PermissionRequest, ProjectId, SessionId, StateSnapshot, TextAnswer, percent_encode,
 };
+use serde::Serialize;
 
 use crate::board::endpoint;
 use crate::http::post_json;
@@ -34,7 +35,8 @@ deck-cli attention answer --id <判断待ちの ID> <答え> [--seen <印>] [--k
     --text <答え>                文で答える
     --allow once|always          権限の確認を許可する（always は、このセッションでは以後も許可）
     --deny <理由>                権限の確認を拒否する
-        --seen は、中身の版を確かめて答える確認だけに要る。一覧の「答える」に出る印をそのまま付ける
+        --seen は、中身の版を確かめて答える確認だけに要る。一覧の「答える」に出る印（--json では seen）を
+        そのまま付ける
     --dismiss <理由>             答えずに閉じる（権限の確認には使えない。理由は \"\" でもよい）
     --json は、一覧なら判断待ちの JSON の配列を、答えなら答えたあとの判断待ちの JSON を出す。
 
@@ -268,6 +270,25 @@ fn attention_project<'a>(
         .or_else(|| item.session.as_ref().and_then(|s| sessions.get(s).copied()))
 }
 
+/// `attention list --json` の1件。サービスの判断待ちに、`attention answer --seen` に渡す印を足す。
+#[derive(Debug, Serialize)]
+pub struct ListedAttention<'a> {
+    #[serde(flatten)]
+    pub item: &'a AttentionItem,
+    /// 版を確かめて答える確認だけにある。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
+}
+
+/// 判断待ちの一覧を、`--json` で出す形にする。
+pub fn listed_attention<'a>(items: &[&'a AttentionItem]) -> Vec<ListedAttention<'a>> {
+    let listed = |item: &&'a AttentionItem| ListedAttention {
+        item,
+        seen: seen_mark(item),
+    };
+    items.iter().map(listed).collect()
+}
+
 /// 判断待ちの一覧を、人が読む行にする。判断待ちごとに、答えるコマンドの例を添える。
 pub fn attention_lines(items: &[&AttentionItem]) -> Vec<String> {
     let mut lines = Vec::new();
@@ -294,6 +315,10 @@ pub fn attention_lines(items: &[&AttentionItem]) -> Vec<String> {
         }
         if let Some(input) = display.and_then(|d| d.permission_input.as_deref()) {
             lines.push(format!("  入力: {input}"));
+        }
+        let cut = |permission: &PermissionRequest| permission.truncation.is_some();
+        if item.permission.as_ref().is_some_and(cut) {
+            lines.push("  （入力は省略されている。全部は Deck の画面で読む）".into());
         }
         for (index, option) in item.options.iter().enumerate() {
             let mark = if item.recommended == Some(index as u32) {
@@ -617,12 +642,17 @@ mod tests {
 
     #[test]
     fn list_shows_each_item_with_how_to_answer() {
-        let state = state();
+        let mut state = state();
         let lines = attention_lines(&open_attention(&state, None));
         assert_eq!(lines[0], "att-1 ［権限の確認］Edit の実行を許可しますか");
         assert_eq!(lines[1], "  Edit を Cargo.toml に使ってよいか");
         assert!(lines[2].starts_with("  project-deck（example/project-deck#44）  期限 "));
         assert!(lines[3].starts_with("  入力: {"));
+        // 入力が省略されていれば、許可の案内より前に言う。
+        assert!(lines[4].contains("省略されている"), "{lines:?}");
+        let permission = state.attention[0].permission.as_mut().unwrap();
+        assert!(permission.truncation.take().is_some());
+        let lines = attention_lines(&open_attention(&state, None));
         assert_eq!(
             lines[4],
             "  答える: deck-cli attention answer --id att-1 --allow once（以後も許可は --allow always）　拒否は --deny <理由>"
@@ -636,6 +666,30 @@ mod tests {
                 .is_some_and(|l| l.contains("--choice recommended"))
         );
         assert_eq!(attention_lines(&[]), vec!["開いている判断待ちはない"]);
+    }
+
+    /// `--json` でも、版を確かめる確認に付ける印が分かる。ほかの判断待ちの JSON は、サービスのまま。
+    #[test]
+    fn the_json_list_has_the_mark_to_answer_with() {
+        let mut state = state();
+        let json = |state: &StateSnapshot| {
+            let listed = listed_attention(&open_attention(state, None));
+            serde_json::to_value(listed).unwrap()
+        };
+        assert_eq!(
+            json(&state),
+            serde_json::to_value(&state.attention).unwrap()
+        );
+        let permission = state.attention[0].permission.as_mut().unwrap();
+        permission.approval = Some(deck_api::ApprovalOffer {
+            generation: "g1".into(),
+            fingerprint: "f1".into(),
+            choices: vec!["deny".into()],
+            delivery: None,
+        });
+        let first = json(&state)[0].clone();
+        assert_eq!(first["id"], "att-1");
+        assert_eq!(first["seen"], *seen_mark(&state.attention[0]).unwrap());
     }
 
     #[test]
@@ -811,7 +865,16 @@ mod tests {
         let mut newer = offer(&["deny"]);
         let permission = newer.attention[0].permission.as_mut().unwrap();
         permission.approval.as_mut().unwrap().fingerprint = "f2".into();
+        let mut restarted = offer(&["deny"]);
+        let permission = restarted.attention[0].permission.as_mut().unwrap();
+        permission.approval.as_mut().unwrap().generation = "g2".into();
         for (state, seen, given, why) in [
+            (
+                &restarted,
+                Some(mark(&["deny"])),
+                ["--deny", ""],
+                "変わった",
+            ),
             (
                 &deny,
                 Some(mark(&["deny"])),
