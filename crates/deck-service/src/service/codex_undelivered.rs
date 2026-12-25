@@ -45,7 +45,7 @@ impl Service {
             } else {
                 "の Codex は、Deck を起動し直す前のもので、終わったかをまだ確かめられません。続きの発言は渡せません。続けるかは、利用者に確かめてから決めてください。"
             };
-            self.settle_undelivered(&state, &session.id, what, own.cloned().collect(), true)?;
+            self.settle_undelivered(&state, &session.id, what, own.cloned().collect())?;
         }
         Ok(())
     }
@@ -59,18 +59,17 @@ impl Service {
             (bots, inner.store.state()?)
         };
         let what = "の Codex を、準備の途中で利用者が中断しました。続けるかは、利用者に確かめてから決めてください。";
-        self.settle_undelivered(&state, id, what, bots, false)
+        self.settle_undelivered(&state, id, what, bots)
     }
 
     /// `bots` を、企画の bot に知らせて消す。知らせる bot がいなければ、届いたか分からないものは残し（利用者が
-    /// 取り消す）、ほかは消す。`over` は、この会話へもう何も渡さないか。
+    /// 取り消す）、ほかは消す。
     fn settle_undelivered(
         &self,
         state: &StoredState,
         id: &SessionId,
         what: &str,
         bots: Vec<BotMessage>,
-        over: bool,
     ) -> Result<(), StoreError> {
         if bots.is_empty() {
             return Ok(());
@@ -102,8 +101,8 @@ impl Service {
             let text = undelivered_text(id, what, &unsent, &lost);
             let target = QueueTarget::Coordinator(dot);
             notice.push(self.new_bot_message(target, session_repos(state, id), text));
-        } else if over {
-            // ほかに書いている会話があれば、PR の知らせは次の回がそちらへ渡す。続く会話の分は、また同じ会話へ出さない。
+        } else {
+            // ほかに書いている会話があれば、PR の知らせは次の回がそちらへ渡す。続いている会話へは、再送の鍵が2回目を止める。
             self.forget_undelivered_notices(state, unsent.iter().map(|bot| &bot.message));
         }
         let gone = unsent.into_iter().chain(lost);

@@ -129,12 +129,12 @@ async fn the_user_is_not_asked_to_allow_a_message_codex_cannot_take() {
 /// 作業の知らせは、続きを頼める Codex では送り方を、終わった Codex では、続けられないことを伝える。
 #[tokio::test]
 async fn a_notice_about_an_ended_codex_does_not_offer_to_go_on() {
-    for ended in [false, true] {
+    for (state, ended) in [
+        (SessionState::Idle, false),
+        (SessionState::Interrupted, true),
+        (SessionState::Done, true),
+    ] {
         let (h, _app, id) = working().await;
-        let state = match ended {
-            true => SessionState::Done,
-            false => SessionState::Idle,
-        };
         h.emit(vec![as_codex(&id, state), finished(&id, "t1", false)]);
         h.service.tick_coordinators();
         assert_eq!(

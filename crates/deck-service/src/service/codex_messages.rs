@@ -158,7 +158,13 @@ impl Service {
         if let Err(error) = self.user_moved(id) {
             eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
         }
-        self.deliver_next(runtime, &QueueTarget::Session(id.clone()));
+        // 待つ間に採用を外した作業への bot の発言を、先に外す（#1709）。
+        match self.drop_withdrawn_messages() {
+            Ok(()) => self.deliver_next(runtime, &QueueTarget::Session(id.clone())),
+            Err(error) => eprintln!(
+                "deck-service: 採用を外した作業への発言を外せないので、今は渡さない: {error}"
+            ),
+        }
         // 渡した会話を、すぐ「作業中」と見せる。
         self.pump_locked(runtime);
     }

@@ -6,6 +6,7 @@ use deck_store::{ExecutorGuard, MessageQueue, StoreWrite};
 use serde_json::{Value, json};
 
 use crate::attachments::{upload, with_images};
+use crate::attention_stale::move_to;
 use crate::bot_control::pause;
 use crate::codex_start::codex_support::World;
 use crate::codex_start::{Deck, Disk, idle_codex, on_codex};
@@ -909,6 +910,28 @@ async fn a_pr_notice_dropped_by_an_interrupt_does_not_come_back() {
     d.idle_for_minutes();
     assert!(d.rows(&id).is_empty());
     assert!(d.world().turns().is_empty());
+}
+
+/// 採用を外した作業に並んでいた bot の発言は、次の整理より先に利用者が送っても、渡さない。
+#[tokio::test]
+async fn a_message_from_the_user_does_not_push_out_a_withdrawn_one() {
+    let disk = Disk::new("send-withdrawn");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    let track = card_of(&d.h.state().await, 1).track.id;
+    move_to(&d.h, &track, Column::InProgress, "adopt").await;
+    world.note("turn/started", json!({ "id": "tu0" }));
+    d.until(&id, SessionState::Working).await;
+    put(&mut disk.store(), &id, MessageQueue::Bot, "b");
+    d.h.service.start_drain(600, false).unwrap();
+    let ended = json!({ "id": "tu0", "status": "completed" });
+    world.note("turn/completed", ended);
+    d.until(&id, SessionState::Idle).await;
+    d.h.advance(5);
+    move_to(&d.h, &track, Column::Idea, "withdraw").await;
+    d.h.service.stop_drain().unwrap();
+    d.say(&id, "u").unwrap();
+    d.wait_turns(&["u"]);
 }
 
 /// 版の切り替えの準備中、終わる途中、前の実行のもの、終わったものには、利用者にも bot にも、ためずに断り、鍵も残さない。
