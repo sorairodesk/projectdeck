@@ -502,8 +502,7 @@ impl Service {
             Ok(Some(_)) => Ok(ApprovalWinner::Deadline),
             Ok(None) => Err(failed),
             Err(_) => {
-                let unsure = (id.clone(), expiry.clone());
-                lock(&self.approvals.desk).unsure.push(unsure);
+                self.approvals.doubt(id.clone(), expiry.clone());
                 Err(failed)
             }
         }
@@ -618,8 +617,7 @@ impl Service {
                         Ok(Some(_)) => {}
                         Ok(None) => return,
                         Err(_) => {
-                            let unsure = &mut lock(&self.approvals.desk).unsure;
-                            return unsure.push((item.id.clone(), expiry));
+                            return self.approvals.doubt(item.id.clone(), expiry);
                         }
                     }
                 }
@@ -659,7 +657,7 @@ impl Service {
                     self.approvals.refuse_by(runtime, courier, report);
                 }
                 Ok(Some((_, Err(_)))) | Err(_) => {
-                    lock(&self.approvals.desk).unsure.push((id, expiry));
+                    self.approvals.doubt(id, expiry);
                 }
             }
         }
@@ -673,6 +671,12 @@ impl Service {
                 }
                 Err(_) => self.approvals.refuse(Some(expiry), again),
             }
+        }
+        // 書けない物がなくなったら、次に同じわけで書けなかったときに、また知らせる。
+        let all_written = lock(&self.approvals.ended).is_empty();
+        let desk = &mut lock(&self.approvals.desk);
+        if all_written && desk.unopened.is_empty() && desk.unwritten.is_empty() {
+            desk.complained = None;
         }
     }
 
@@ -746,6 +750,13 @@ impl Approvals {
     fn refuse(&self, expiry: Option<ApprovalExpiry>, again: bool) {
         let expiry = expiry.map(|expiry| (expiry, again));
         lock(&self.desk).refusals.extend(expiry);
+    }
+
+    /// 閉じたか読めなかった確認を覚える。同じ確認を2つ覚えると、見直しが断りを2回送る。
+    fn doubt(&self, id: AttentionId, expiry: ApprovalExpiry) {
+        let unsure = &mut lock(&self.desk).unsure;
+        unsure.retain(|(known, _)| *known != id);
+        unsure.push((id, expiry));
     }
 
     /// 書けない確認が2件以上あっても、見直しのたびに出さないように、わけだけを比べる。出したら `true`。
@@ -1275,6 +1286,25 @@ mod tests {
         assert!(approvals.complain("a", &StoreError::Io("別".into())));
     }
 
+    /// 書けない物が残っていなければ、次の失敗は、同じわけでもまた知らせる。
+    #[test]
+    fn the_same_failure_is_said_again_after_it_was_over() {
+        let home = tempfile::tempdir().unwrap();
+        let (service, fail) = failing(home.path(), |store| &store.fail_approval_reads);
+        let id = started(&service, home.path());
+        let mut runtime = FakeAgentRuntime::default();
+        let said = || lock(&service.approvals.desk).complained.is_some();
+        for _ in 0..2 {
+            fail.store(true, Ordering::SeqCst);
+            open(&service, &asked(&id, 7, None));
+            service.review_approvals(&mut runtime);
+            assert!(said());
+            fail.store(false, Ordering::SeqCst);
+            service.review_approvals(&mut runtime);
+            assert!(!said());
+        }
+    }
+
     /// 保存先と、そこで起こす失敗。
     fn failing(
         home: &Path,
@@ -1354,8 +1384,9 @@ mod tests {
                 store.resolve_approval(&item.id, None, hooks).unwrap();
             }
             let expiry = expiry_of(&item, "codex", SystemClock.now()).unwrap();
-            let unsure = (item.id.clone(), expiry);
-            lock(&service.approvals.desk).unsure.push(unsure);
+            // 2回続けて読めなくても、断りは1回。
+            service.approvals.doubt(item.id.clone(), expiry.clone());
+            service.approvals.doubt(item.id.clone(), expiry);
             fail.store(true, Ordering::SeqCst);
             service.review_approvals(&mut runtime);
             assert_eq!(lock(&service.approvals.desk).unsure.len(), 1);
