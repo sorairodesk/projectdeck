@@ -80,6 +80,7 @@ pub use dot_slack::SlackAccess;
 pub(crate) mod dot_workers;
 mod dot_writes;
 mod drain;
+pub(crate) mod executor_guard;
 pub use bot_control::ports::{
     HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost, RunObservation,
     RunSetup, UnwiredHandoffPort, UnwiredHostObserver,
@@ -273,6 +274,9 @@ pub struct Deps {
     pub gh_accounts: GhAccounts,
     /// ホストの観測口（#773）。起動の記録に使うので、組み立てのときに渡す。
     pub host: Arc<dyn HostObserver>,
+    /// 待機の起動（`--standby`）か。保存先の写しの上で動くので、本番が持つ作業フォルダの守り（#90）を確かめも解きも
+    /// しない。
+    pub standby: bool,
 }
 
 pub(crate) struct Inner {
@@ -539,6 +543,11 @@ pub struct Service {
     screens: screen::Screens,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
+    /// 待機の起動か（[`Deps::standby`]）。
+    standby: bool,
+    /// 前の起動が残した、まだいないと確かめていない Codex（`executor_guard.rs`、#90）。いちばん内側のロック。持った
+    /// まま、ほかのロックを取らず、ファイルも見ない。
+    executor_guards: Mutex<Vec<deck_store::NewExecutorBinding>>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
     diff_reads: Arc<tokio::sync::Semaphore>,
 }
@@ -1155,6 +1164,8 @@ impl Service {
             screens: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             bot: Default::default(),
+            standby: deps.standby,
+            executor_guards: Mutex::default(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
             )),
@@ -1164,6 +1175,7 @@ impl Service {
         service.bot_open()?;
         lock(&service.runtime).set_start_permit(service.bot.gate.clone());
         service.settle_old_lane_waits()?;
+        service.open_executor_guards()?;
         service.forget_owned_processes()?;
         service.open_bot_outbox()?;
         service.open_coordinators()?;
@@ -1198,6 +1210,7 @@ impl Service {
                 state.sessions.iter().any(|s| {
                     &s.id == id
                         && !is_ended(s.state)
+                        && s.provider != Provider::Codex
                         && (may_ask || !restart_permission::is_bot_owned(s, &bot_origins))
                 })
             });
@@ -1208,6 +1221,13 @@ impl Service {
         }
         for mut session in state.sessions {
             let owned = matches!(session.ownership, Ownership::Owned(_));
+            if owned && session.provider == Provider::Codex {
+                let guarded = self.guards_session(&session.id);
+                if let Some(session) = executor_guard::left_codex(session, guarded, now) {
+                    self.record(&mut inner, now, DeckEvent::SessionUpdated(session))?;
+                }
+                continue;
+            }
             if owned && !is_ended(session.state) && session.state != SessionState::Unknown {
                 // ふつうの停止なら止めるときに「不明」にしてあるので、ここに来るのは落ちたとき。止める
                 // ときの記録がないので、作業セッションの再起動のあとの扱いはここで決める（#491）。

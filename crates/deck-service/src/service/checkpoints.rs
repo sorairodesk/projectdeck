@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use deck_api::*;
 
 use super::send_queue::session_busy;
-use super::{MAX_PAGE, Service, api_error, conflict, invalid, lock};
+use super::{MAX_PAGE, Service, api_error, conflict, invalid, is_ended, lock};
 use crate::worktree_checkpoint::{
     self, CheckpointError, ErrorKind, Meta, Restored, UserExcludes, clean_label, parse_number,
 };
@@ -204,9 +204,15 @@ impl Service {
         }
     }
 
-    /// 作業フォルダ `cwd` が、戻している途中の worktree か、その中なら断る。プロセスを起こす前に、
-    /// `runtime` を持ったまま呼ぶ。
-    pub(super) fn ensure_dir_not_restoring(&self, cwd: &str) -> Result<(), ApiError> {
+    /// 作業フォルダ `cwd` で新しくプロセスを起こしてよいか。チェックポイントへ戻している途中か、前の Codex が残って
+    /// いるかもしれなければ断る（`executor_guard.rs`）。起こす前に、`runtime` を持ったまま呼ぶ。
+    pub(super) fn ensure_dir_free(&self, cwd: &str) -> Result<(), ApiError> {
+        self.ensure_dir_not_restoring(cwd)?;
+        self.ensure_reclaimed(Path::new(cwd))
+    }
+
+    /// 作業フォルダ `cwd` が、戻している途中の worktree か、その中なら断る。
+    fn ensure_dir_not_restoring(&self, cwd: &str) -> Result<(), ApiError> {
         let restoring: Vec<PathBuf> = lock(&self.restoring).iter().cloned().collect();
         if restoring.iter().any(|dir| uses_dir(cwd, dir)) {
             return Err(conflict(RESTORING).with_hint(ApiErrorHint::RetryLater));
@@ -227,6 +233,7 @@ impl Service {
         // 今の状態で決める。
         self.pump_locked(runtime.as_mut());
         self.owned_session(id)?;
+        self.ensure_reclaimed(dir)?;
         let live = runtime.live_sessions();
         // 止めている途中の会話は `Idle` に見えるが、プロセスがまだ書けるし、消えたら待っている発言で起き直す。
         let unreaped = runtime.unreaped();
@@ -250,6 +257,10 @@ impl Service {
             }
             if unreaped.contains(&session.id) {
                 return Err(conflict(STILL_STOPPING).with_hint(ApiErrorHint::RetryLater));
+            }
+            // 終わった Codex に残った発言は、もう渡らない。
+            if session.provider == Provider::Codex && is_ended(session.state) {
+                continue;
             }
             if unstarted.contains(&session.id)
                 || self.has_queued(&deck_store::QueueTarget::Session(session.id.clone()))?
@@ -362,6 +373,7 @@ pub(super) mod tests {
             vault_exclude_names: Vec::new(),
             gh_accounts: Default::default(),
             host: Arc::new(crate::UnwiredHostObserver),
+            standby: false,
         })
         .unwrap()
     }

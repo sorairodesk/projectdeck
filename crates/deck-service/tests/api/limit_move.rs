@@ -45,10 +45,20 @@ pub(crate) async fn deck_with(
     slots: u32,
     dots: Option<std::path::PathBuf>,
 ) -> (Harness, Router) {
+    deck_over(MemoryStore::default(), order, slots, dots).await
+}
+
+/// [`deck_with`] を、`store` の上で。
+pub(crate) async fn deck_over(
+    store: MemoryStore,
+    order: &str,
+    slots: u32,
+    dots: Option<std::path::PathBuf>,
+) -> (Harness, Router) {
     let devices = Devices::in_memory(Vec::new())
         .serving(HostId(HERE.into()), Vec::new())
         .limiting([(HostId(HERE.into()), slots)].into());
-    let h = harness_full(MemoryStore::default(), dots, true, None, devices);
+    let h = harness_full(store, dots, true, None, devices);
     h.service.poll_works().unwrap();
     let create = CreateCoordinatorRequest {
         project: ProjectId("p".into()),

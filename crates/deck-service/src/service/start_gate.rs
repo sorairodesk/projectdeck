@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 use super::bot_control::{held, is_pause_refusal};
 use super::claude_account::{is_account_refusal, limit_refusal_until};
 use super::drain::is_drain_refusal;
+use super::executor_guard::is_guard_refusal;
 use super::project_clones::is_preparing_refusal;
 use super::sessions::DEVICE_FOLDER;
 use super::{Service, budget_policy, conflict, devices, is_ended, lock, project_of, work_slots};
@@ -44,6 +45,12 @@ const CAPPED: &str =
 /// 企画の上限で断られただけか。
 pub(super) fn is_cap_refusal(message: &str) -> bool {
     message.starts_with(CAPPED)
+}
+
+/// 作業フォルダを使えないわけが、待てば自然になくなるものか（clone を用意している、前の Codex が残っているかを
+/// 確かめている）。何回断られても、待つのをやめない。
+pub(super) fn is_passing_folder_refusal(message: &str) -> bool {
+    is_preparing_refusal(message) || is_guard_refusal(message)
 }
 
 /// 作業を始めようとして返った断り（`start_new_on`）が、待てば始められるものなら、そのわけ。待っても始められない
@@ -68,7 +75,7 @@ pub(super) fn wait_of_refusal(message: &str) -> Option<StartWait> {
             StartWait::Unreachable,
         ),
         (
-            message.starts_with(DEVICE_FOLDER) || is_preparing_refusal(message),
+            message.starts_with(DEVICE_FOLDER) || is_passing_folder_refusal(message),
             StartWait::Folder,
         ),
         (limit_refusal_until(message).is_some(), StartWait::Usage),
@@ -395,6 +402,7 @@ mod tests {
 
     use super::super::bot_control::fenced;
     use super::super::drain::DRAINING;
+    use super::super::executor_guard::refuse_guarded;
     use super::*;
 
     fn at(secs: i64) -> Timestamp {
@@ -412,6 +420,13 @@ mod tests {
         let folder = format!("{DEVICE_FOLDER}（ノート）: つながらない");
         assert_eq!(wait_of_refusal(&folder), Some(StartWait::Folder));
         assert_eq!(wait_of_refusal("作業フォルダを用意できない: だめ"), None);
+        // 前の Codex が残っているかもしれないフォルダは、確かめられるまで待つ。
+        let guarded = refuse_guarded(&["/w".into()], Path::new("/w")).unwrap_err();
+        assert_eq!(wait_of_refusal(&guarded), Some(StartWait::Folder));
+        assert!(is_passing_folder_refusal(&guarded));
+        assert!(!is_passing_folder_refusal(
+            "作業フォルダを用意できない: だめ"
+        ));
         assert_eq!(wait_of_refusal(DRAINING), Some(StartWait::Update));
         for (message, wait) in [
             (

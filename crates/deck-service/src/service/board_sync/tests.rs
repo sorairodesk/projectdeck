@@ -120,6 +120,7 @@ fn build(works: Vec<WorkSummary>, github_projects_write: bool) -> Harness {
         devices: crate::Devices::none(),
         gh_accounts: Default::default(),
         host: Arc::new(crate::UnwiredHostObserver),
+        standby: false,
     })
     .unwrap();
     Harness {

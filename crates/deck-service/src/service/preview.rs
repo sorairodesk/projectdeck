@@ -190,6 +190,7 @@ impl Service {
         started: &mut BTreeSet<PathBuf>,
         dir: &Path,
     ) -> Result<preview::Status, ApiError> {
+        self.ensure_reclaimed(dir)?;
         match preview::readiness(dir) {
             Readiness::Approved => {}
             Readiness::Missing => {

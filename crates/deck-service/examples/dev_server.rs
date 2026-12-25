@@ -119,6 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         devices: deck_service::Devices::none(),
         gh_accounts: Default::default(),
         host: Arc::new(deck_service::UnwiredHostObserver),
+        standby: false,
     })?);
     // ターミナルは、トークンのある Deck でしか開けない。
     let token = token.or(web.is_some().then(|| terminal::TOKEN.into()));

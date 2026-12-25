@@ -872,6 +872,7 @@ fn work_without_a_clone_is_refused_with_the_reason() {
     let hint = WorkHint {
         title: None,
         pr: None,
+        guarded: &[],
     };
     let refusal = workspaces.resolve(SessionRole::Work, &target, hint);
     assert_eq!(refusal.unwrap_err(), "me/app の手元の clone が設定にない");

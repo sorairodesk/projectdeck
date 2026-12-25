@@ -27,7 +27,7 @@ pub(crate) const RESUME_TEXT: &str = "［Deck からの自動の知らせ］Deck
 pub(crate) enum Resumption {
     /// 頼んだ。
     Asked,
-    /// bot の停止中か、リポジトリの保護中。頼んでいないので、解けたあとに頼み直す（#773）。
+    /// bot の停止中か、リポジトリの保護中か、作業フォルダの守りの間。頼んでいないので、解けたあとに頼み直す（#773）。
     Held,
     /// 書いたが、届いたか分からない。頼み直すと2回届き得るので、会話を見て確かめる。
     Unconfirmed,
@@ -62,6 +62,12 @@ pub(super) fn ended_session() -> ApiError {
     .with_hint(ApiErrorHint::NewSession)
 }
 
+/// Claude でない、前の実行のセッションへの送信を断る誤り。
+pub(super) fn unresumable_session() -> ApiError {
+    conflict("このセッションは再開できない。続けるときは新しいセッションで始める")
+        .with_hint(ApiErrorHint::NewSession)
+}
+
 impl Service {
     /// `id` が前の実行のもの（`Unknown`）で、この実行のプロセスが持っていなければ、`--resume` で
     /// 起こし直す。それ以外のときは何もしない。`runtime` のロックを持ったまま呼ぶ。
@@ -84,6 +90,9 @@ impl Service {
         if is_ended(session.state) {
             return Err(ended_session());
         }
+        if session.provider != Provider::ClaudeCode {
+            return Err(unresumable_session());
+        }
         if session.state != SessionState::Unknown {
             return Ok(());
         }
@@ -92,12 +101,6 @@ impl Service {
         }
         // 起こすと、前の起動の裏の作業のことが分からなくなるので、先に見る（#1237）。
         self.settle_lost(runtime, id);
-        if session.provider != Provider::ClaudeCode {
-            return Err(
-                conflict("このセッションは再開できない。続けるときは fork する")
-                    .with_hint(ApiErrorHint::NewSession),
-            );
-        }
         let role = session.role.unwrap_or(SessionRole::Chat);
         if role == SessionRole::Coordinator {
             return Err(api_error(
@@ -121,7 +124,7 @@ impl Service {
         }
         // チェックポイントへ戻している worktree では起こさない。
         if remote.is_none() {
-            self.ensure_dir_not_restoring(&cwd)?;
+            self.ensure_dir_free(&cwd)?;
         }
         // 前の実行のプロセスが残っていると（`KillMode=mixed` で、止めた直後に SIGKILL が届くまでの間）、
         // 同じ会話に2つのプロセスが書き込む。ロックを持ったまま待たず、生きていれば起こさずに断る。
@@ -231,6 +234,10 @@ impl Service {
             if !owned || !held.contains(&session.id) || session.state == SessionState::Unknown {
                 continue;
             }
+            // Codex の会話は起こし直せないので、終わったものは終わったままにする。
+            if session.provider == Provider::Codex && is_ended(session.state) {
+                continue;
+            }
             let id = session.id.clone();
             session.state = SessionState::Unknown;
             session.observed = None;
@@ -265,6 +272,10 @@ impl Service {
             Ok(BotSent::Unconfirmed) => {
                 self.tell_unconfirmed_resume(id);
                 Resumption::Unconfirmed
+            }
+            // 前の Codex がいないと確かめられたら、頼み直す（#90）。
+            Err(error) if super::executor_guard::is_guard_refusal(&error.message) => {
+                Resumption::Held
             }
             Err(error) => {
                 eprintln!(

@@ -263,6 +263,7 @@ fn harness_full(
         vault_exclude_names: Vec::new(),
         gh_accounts: Default::default(),
         host: Arc::new(crate::UnwiredHostObserver),
+        standby: false,
     })
     .unwrap();
     let github = Arc::new(FakeMergeQueueGitHub::default());

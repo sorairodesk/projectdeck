@@ -55,8 +55,10 @@ pub(crate) struct Place {
 
 impl Place {
     pub(crate) async fn new() -> Self {
-        let h = harness();
-        let places = tempfile::tempdir().unwrap();
+        Self::on(harness(), tempfile::tempdir().unwrap()).await
+    }
+
+    async fn on(h: Harness, places: tempfile::TempDir) -> Self {
         h.service
             .enable_session_diff(deck_service::DiffPlaces {
                 roots: vec![places.path().to_path_buf()],
@@ -586,4 +588,23 @@ async fn a_file_in_conflict_is_still_one_file() {
     let found: PreviewSourceMatches =
         read(place.h.post(PREVIEW_SOURCE_RESOLVE_PATH, &request).await).await;
     assert_eq!(found.files[0].paths, ["a.ts"]);
+}
+
+/// 前の Codex が残っているかもしれないフォルダでは、終わったと確かめるまで始めない（#90）。
+#[tokio::test]
+async fn a_guarded_worktree_starts_no_preview() {
+    use crate::executor_guards::{Guarded, assert_guarded};
+    let places = tempfile::tempdir().unwrap();
+    let dir = places.path().join("one");
+    let (guard, h) = Guarded::on(&dir.to_string_lossy());
+    h.service.poll_works().unwrap();
+    let place = Place::on(h, places).await;
+    place.declare(&place.dir, SERVER);
+    place.approve(&place.dir);
+    assert_guarded(place.h.post(PREVIEW_START_PATH, &place.request()).await).await;
+    assert!(!place.dir.join(".git/deck-preview.pid").exists());
+    guard.lift(&place.h);
+    let started = place.write(PREVIEW_START_PATH).await;
+    assert_eq!(started.state, PreviewState::Starting);
+    place.write(PREVIEW_STOP_PATH).await;
 }

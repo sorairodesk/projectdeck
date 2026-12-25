@@ -469,6 +469,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         devices,
         gh_accounts: gh_accounts.clone(),
         host: bot_host,
+        standby,
     })?);
     service.set_bot_stop_port(stop_port);
     service.enable_project_registry(registry)?;
@@ -903,7 +904,8 @@ fn spawn_cleanup(
                         .map(|state| service.hold_for_terminals(state.sessions))
                         .map_err(|error| error.message)
                 };
-                Ok::<_, String>(workspaces.clean_merged(&state.works, sessions))
+                let guarded = |dir: &Path| service.is_guarded(dir);
+                Ok::<_, String>(workspaces.clean_merged(&state.works, sessions, guarded))
             })
             .await;
             match swept {

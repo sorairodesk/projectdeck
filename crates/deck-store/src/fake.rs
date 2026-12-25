@@ -2104,6 +2104,9 @@ impl ExecutorStore for MemoryStore {
                 next.put_queued_message(record)?;
             }
             Some(NewMessage::Bot(message)) => {
+                if next.bot_outbox.iter().any(|m| m.message.id == message.id) {
+                    return Err(StoreError::Io("同じ ID の発言がある".into()));
+                }
                 next.put_bot_messages(std::slice::from_ref(message))?;
             }
             None => {}

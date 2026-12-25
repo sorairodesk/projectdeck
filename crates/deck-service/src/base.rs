@@ -211,6 +211,8 @@ pub struct WorkHint<'a> {
     pub title: Option<&'a str>,
     /// Issue に対応する開いた PR の番号。あれば、その PR のブランチで worktree を作る。
     pub pr: Option<u32>,
+    /// 前の Codex が残っているかもしれないフォルダ（#90）。重なる所には用意しない。別の端末では使わない。
+    pub guarded: &'a [PathBuf],
 }
 
 #[cfg(test)]

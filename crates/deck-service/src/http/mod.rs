@@ -296,6 +296,9 @@ const HOST_CAPACITY_EVERY: Duration = Duration::from_secs(60);
 /// 保存先を古い版で開けない理由と、過去の起動を見直す間隔。
 const BOT_REVIEW_EVERY: Duration = Duration::from_secs(60 * 60);
 
+/// 前の起動の Codex が残っているかを確かめ直す間隔（#90）。
+const EXECUTOR_REVIEW_EVERY: Duration = Duration::from_secs(60);
+
 /// 出来事の取り出し、`freshness` の判定、取得元の定期取得を始める。
 /// 取得が遅くてもほかが止まらないように、別々の task にする。
 pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHandle<()>> {
@@ -332,6 +335,11 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         }),
         // 過去の起動の観測と、時間がたつとなくなる理由での `min_reader` の計算し直し（#773）。
         repeat(service.clone(), BOT_REVIEW_EVERY, Service::bot_hourly),
+        // 前の起動の Codex が残っているかの確かめ直し（#90）。守りがなければ何もしない。
+        repeat(service.clone(), EXECUTOR_REVIEW_EVERY, |s| {
+            s.review_executor_guards();
+            Ok(())
+        }),
         repeat(service.clone(), every.freshness, Service::refresh_freshness),
         repeat(service.clone(), every.agents, Service::poll_agents),
         repeat(service.clone(), every.owned, Service::observe_owned),

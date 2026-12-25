@@ -440,6 +440,10 @@ impl Service {
             if session.role != Some(SessionRole::Work) || !held.contains(id) {
                 continue;
             }
+            // Codex の会話は起こし直せないので、続きを頼まない（#90）。
+            if session.provider == Provider::Codex {
+                continue;
+            }
             let view = runtime.pause_view(id);
             let known = view.is_some();
             let view = view.unwrap_or_default();
@@ -921,6 +925,10 @@ impl Service {
             return Outcome::Later(Some(Blocked::Held));
         }
         if self.ensure_not_restoring(id).is_err() {
+            return Outcome::Later(Some(Blocked::Held));
+        }
+        // 前の Codex が残っているかもしれないフォルダでは起こせない（#90）。起こす数に入れると、ほかの作業まで待つ。
+        if !live && self.held_by_guard(session) {
             return Outcome::Later(Some(Blocked::Held));
         }
         if !live && !self.is_remote(id) && previous_process_running(session) {

@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use super::super::bot_control::gate::BotTarget;
 use super::super::bot_send::{BotSent, track_repos};
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
+use super::super::executor_guard::{cannot_resume, is_guard_refusal};
 use super::super::fix_loop::{FixGo, PrLoop};
 use super::super::{Service, is_ended, lock};
 use crate::coordinator::coordinator_id;
@@ -656,12 +657,11 @@ fn bound_sessions<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<&'a 
     sessions
 }
 
-/// 知らせを送る1つのセッション。動いている（`Unknown` でない）ものを先に、その中で新しいもの。
+/// 知らせを送る1つのセッション。動いている（`Unknown` でない）もの、起こし直せるものの順に選び、同じなら新しいもの。
 pub(crate) fn pick_writer<'a>(writers: &[&'a AgentSession]) -> Option<&'a AgentSession> {
-    writers
-        .iter()
-        .rev()
-        .find(|s| s.state != SessionState::Unknown)
+    let newest = |fits: &dyn Fn(&AgentSession) -> bool| writers.iter().rev().find(|s| fits(s));
+    newest(&|s| s.state != SessionState::Unknown)
+        .or_else(|| newest(&|s| !cannot_resume(s)))
         .or_else(|| writers.last())
         .copied()
 }
@@ -1081,7 +1081,11 @@ impl Service {
             }
             // 失敗が続いて止めている Track の作業への知らせも、再開するまで同じ扱いにする。落ちた検査を読む前に
             // 見ないと、渡せないまま回のたびに読み直す（#1052）。CI が通ったら、直しを止めた判断待ちだけは閉じる。
-            if !notice.to_worker_dot && self.target_stopped(&state, &notice.target) {
+            // 作業フォルダの守りで起こせない作業も同じ（#90）。
+            if !notice.to_worker_dot
+                && (self.target_stopped(&state, &notice.target)
+                    || self.target_guarded(&state, &notice.target))
+            {
                 if let Some(FixMark::Passed { pr, .. }) = &notice.fix {
                     self.fix_passed_unsaid(pr, now);
                 }
@@ -1322,6 +1326,16 @@ impl Service {
         }
     }
 
+    /// 知らせを渡す会話が、作業フォルダの守りで起こし直せないか。起こし直せない Codex の会話は、待っても渡せないので
+    /// 数えない。
+    fn target_guarded(&self, state: &StoredState, target: &NoticeTarget) -> bool {
+        pick_writer(&writers(state, target)).is_some_and(|session| {
+            session.state == SessionState::Unknown
+                && !cannot_resume(session)
+                && self.held_by_guard(session)
+        })
+    }
+
     /// 節目1つ分の知らせを dot に積み、積んだことを覚えるまでを `tell` で行い、記録をその場で残す（回が終わる
     /// 前に Deck が止まっても、次の起動で同じ節目を知らせ直さないため）。Deck がもう止まり始めていれば、何もせず
     /// `false` を返す。[`Service::shutdown`] は、この鍵を持って止める印を付けてから、積んだ知らせを移して残す。
@@ -1373,7 +1387,7 @@ impl Service {
     }
 
     /// PR の知らせを作業セッションに渡す（同じ鍵では1度だけ）。順番待ちに足すときは、行と鍵を一緒に残す（#1565）。
-    /// Deck が止まったか、bot の停止か保護で渡さなかったか、順番待ちに残せなかったら `false` で、鍵も覚えない。
+    /// Deck が止まったか、bot の停止か保護か作業フォルダの守りで渡さなかったか、順番待ちに残せなかったら `false` で、鍵も覚えない。
     pub(in crate::service) fn send_pr_notice(
         &self,
         id: &SessionId,
@@ -1397,6 +1411,8 @@ impl Service {
         });
         match sent {
             Err(_) if held => Ok(false),
+            // 前の Codex がもういないと確かめられたら渡せる（#90）。ふだんは、渡す前に見て待たせている。
+            Err(error) if is_guard_refusal(&error.message) => Ok(false),
             // 行も鍵も残っていないので、次の回に送り直せる。
             Err(error) if queued => {
                 eprintln!(
@@ -1425,6 +1441,28 @@ mod tests {
             tell_dot: false,
             to_worker_dot: false,
             fix: None,
+        }
+    }
+
+    /// 知らせは、動いているもの、起こし直せるもの（Claude）、どちらもなければ前の Codex の順に送る（#90）。
+    #[test]
+    fn a_notice_prefers_a_writer_that_can_still_answer() {
+        let writer = |id: &str, provider, state| {
+            let value = serde_json::json!({
+                "id": id, "provider": provider, "state": state, "freshness": "fresh", "host": "h",
+                "ownership": { "kind": "owned", "data": { "pid": 1 } },
+            });
+            serde_json::from_value::<AgentSession>(value).unwrap()
+        };
+        let live = writer("live", "codex", "working");
+        let claude = writer("claude", "claude_code", "unknown");
+        let codex = writer("codex", "codex", "unknown");
+        for (writers, expected) in [
+            (vec![&live, &claude, &codex], "live"),
+            (vec![&claude, &codex], "claude"),
+            (vec![&codex], "codex"),
+        ] {
+            assert_eq!(pick_writer(&writers).unwrap().id.0, expected);
         }
     }
 

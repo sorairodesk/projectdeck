@@ -1528,6 +1528,123 @@ async fn a_drain_in_the_middle_of_an_automatic_start_is_not_a_failure() {
     }
 }
 
+/// 前の Codex が作業フォルダに残っているかもしれない間も、失敗と記録せずに待ち、解けたら始める（#90）。
+#[tokio::test]
+async fn an_automatic_start_waits_for_a_guarded_folder() {
+    let (guard, h) = crate::executor_guards::Guarded::on("/tmp/ws-work");
+    h.service.poll_works().unwrap();
+    adopt(&h, &track_id(&h, 1).await, "adopt-1").await;
+    wait_after_done(&h, 1).await;
+    for _ in 0..8 {
+        h.advance(60);
+        h.service.start_ready_tracks().unwrap();
+    }
+    assert!(starts(&h, "続きの作業").is_empty());
+    let auto = card_of(&h.state().await, 1).track.auto_start.unwrap();
+    assert_eq!(auto.started, None, "失敗と記録した");
+    guard.lift(&h);
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "続きの作業").len(), 1);
+}
+
+/// Issue の Track を、待つ順の先頭にする。
+async fn put_first(h: &Harness, issue: u32) {
+    let first = UpdateTrackRequest {
+        priority: Some(Priority::P1),
+        ..track_change("first")
+    };
+    let path = format!("/v2/tracks/{}", track_id(h, issue).await);
+    let _: Track = read(h.post(&path, &first).await).await;
+}
+
+/// 守っている作業フォルダの作業が先に並んでいても、別のフォルダの作業は待たせずに始める（#90）。
+#[tokio::test]
+async fn a_guarded_folder_holds_only_its_own_work() {
+    let (_guard, h) = crate::executor_guards::Guarded::on("/tmp/ws-work");
+    let before = done_track(&h).await;
+    for issue in [1, 2] {
+        let id = track_id(&h, issue).await;
+        adopt(&h, &id, &format!("adopt-{issue}")).await;
+        wait_after(&h, issue, &before).await;
+    }
+    put_first(&h, 1).await;
+    h.service.start_ready_tracks().unwrap();
+    let state = h.state().await;
+    let started = [1, 2].map(|issue| card_of(&state, issue).track.auto_start.unwrap().started);
+    assert_eq!(started[0], None);
+    assert!(started[1].is_some());
+    assert_eq!(starts(&h, "続きの作業").len(), 1);
+}
+
+/// bot が頼んで待っている作業も、守りの間は、何回断られても待ちをやめない。別のフォルダの作業は始まる（#90）。
+#[tokio::test]
+async fn waiting_work_outlasts_a_guarded_folder() {
+    let mut store = MemoryStore::default();
+    crate::executor_guards::leave_codex_in(&mut store, "/tmp/ws-work");
+    let devices = Devices::in_memory(Vec::new())
+        .serving(HostId("server".into()), Vec::new())
+        .limiting([(HostId("server".into()), 1)].into());
+    let h = harness_full(store, None, true, None, devices);
+    let app = crate::dot::set_up_dot(&h, "1").await;
+    monitor(&h, ROOMY);
+    put_first(&h, 1).await;
+    put_state(&h, "busy", SessionState::Working);
+    for issue in [1, 2] {
+        assert_eq!(start(&h, &app, issue).await["status"], "waiting");
+    }
+    put_state(&h, "busy", SessionState::Idle);
+    for _ in 0..8 {
+        h.advance(130);
+        h.service.start_ready_tracks().unwrap();
+    }
+    assert!(starts(&h, "#1 を実装する").is_empty());
+    let left = badge(&h, 1).await.expect("待ちをやめた");
+    assert!(left.contains("作業フォルダ"), "{left}");
+    assert_eq!(starts(&h, "#2 を実装する").len(), 1);
+}
+
+/// 版の切り替えで止めた作業のうち、守っているフォルダのものが何件あっても、ほかの作業の続きと、新しい作業の開始は
+/// 進む（#90）。
+#[tokio::test]
+async fn paused_work_in_a_guarded_folder_does_not_hold_the_rest() {
+    use crate::bot_boots::host;
+    use crate::executor_guards::{Place, seeing};
+    use deck_agent::{ExecMode, ProcessState, TreeState};
+    let (guarded, free) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let folder = |dir: &tempfile::TempDir| dir.path().to_string_lossy().into_owned();
+    let place = Place::new();
+    place.crash_with("c", &folder(&guarded));
+    let mut stopped = Vec::new();
+    {
+        let (h, _port) = place.start(&host("b1", ExecMode::Ready, "/b.service", 20));
+        h.service.poll_works().unwrap();
+        for (k, dir) in [("a", &guarded), ("b", &guarded), ("c", &free)] {
+            let id = h.start(SessionRole::Work, k).await.session.id;
+            let mut busy = session(&id.0, SessionState::Working);
+            busy.role = Some(SessionRole::Work);
+            busy.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+            busy.cwd = Some(folder(dir));
+            h.emit(vec![DeckEvent::SessionUpdated(busy)]);
+            stopped.push(id);
+        }
+        h.runtime.0.lock().unwrap().silent_start = true;
+        h.service.shutdown();
+    }
+    let (h, _port) = place.start(&seeing(ProcessState::Ended, TreeState::Populated));
+    h.service.poll_works().unwrap();
+    adopt(&h, &track_id(&h, 1).await, "adopt-1").await;
+    wait_after_done(&h, 1).await;
+    for _ in 0..10 {
+        h.advance(60);
+        h.service.tick_coordinators();
+        h.service.start_ready_tracks().unwrap();
+    }
+    let asked = stopped.iter().map(|id| h.sent_to(id).len());
+    assert_eq!(asked.collect::<Vec<_>>(), [0, 0, 1], "{:?}", h.sent());
+    assert_eq!(starts(&h, "続きの作業").len(), 1);
+}
+
 /// 待っている Track に、前に作業を終えた Issue をつないでも（2つの Track をまとめるなど）、待ちは残る。
 #[tokio::test]
 async fn linking_an_issue_with_finished_work_keeps_the_wait() {

@@ -2903,7 +2903,16 @@ async fn fix_loop_harness(
     settings: deck_service::FixLoopSettings,
     checks: Option<Arc<dyn deck_service::FailedChecks>>,
 ) -> (Harness, SessionId, WorkSummary) {
-    let (h, app) = dot_harness(MemoryStore::default()).await;
+    fix_loop_over(MemoryStore::default(), settings, checks).await
+}
+
+/// [`fix_loop_harness`] を、`store` の上で。
+async fn fix_loop_over(
+    store: MemoryStore,
+    settings: deck_service::FixLoopSettings,
+    checks: Option<Arc<dyn deck_service::FailedChecks>>,
+) -> (Harness, SessionId, WorkSummary) {
+    let (h, app) = dot_harness(store).await;
     h.service
         .enable_fix_loop(deck_service::FixLoop { settings, checks })
         .unwrap();
@@ -3121,6 +3130,58 @@ async fn ci_fix_notices_stop_at_the_round_limit_and_green_resets_them() {
     let told = ci_texts(&h, &session, "CI が落ちました");
     assert_eq!(told.len(), 3, "{told:?}");
     assert!(told[2].contains("2回中1回目"), "{}", told[2]);
+}
+
+/// 作業フォルダの守りの間に CI が通ったら、直しの回数を数え直す。そのあとの失敗は、守りが解けたら1回目として届く。
+/// 守りの間は、落ちた検査を回のたびに読まない（#90）。
+#[tokio::test]
+async fn ci_fix_counts_start_over_when_green_during_a_guard() {
+    const FOLDER: &str = "/tmp/deck-guarded";
+    for max_rounds in [1, 5] {
+        let settings = deck_service::FixLoopSettings {
+            max_rounds,
+            max_minutes: 120,
+        };
+        let mut store = MemoryStore::default();
+        crate::executor_guards::leave_codex_in(&mut store, FOLDER);
+        let checks = ToggleChecks::default();
+        let (h, session, mut work) =
+            fix_loop_over(store, settings, Some(Arc::new(checks.clone()))).await;
+        let failed = |h: &Harness| ci_texts(h, &session, "CI が落ちました");
+        ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        assert_eq!(failed(&h).len(), 1);
+        ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+        assert_eq!(fix_stops(&h.state().await).len(), 1, "{max_rounds}");
+
+        let lost_in = |folder: &str| {
+            let mut lost = self::session(&session.0, SessionState::Unknown);
+            lost.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+            lost.role = Some(SessionRole::Work);
+            lost.cwd = Some(folder.into());
+            h.emit(vec![DeckEvent::SessionUpdated(lost)]);
+        };
+        h.runtime.0.lock().unwrap().silent_start = true;
+        h.service.close_session(&session).unwrap();
+        lost_in(FOLDER);
+        ci_round(&h, &mut work, "3333333aaa", CiState::Passed);
+        assert!(fix_stops(&h.state().await).is_empty(), "{max_rounds}");
+        let reads = checks.reads.load(Ordering::SeqCst);
+        ci_round(&h, &mut work, "4444444aaa", CiState::Failed);
+        for _ in 0..5 {
+            h.service.advance_merge_queue().unwrap();
+        }
+        assert_eq!(checks.reads.load(Ordering::SeqCst), reads, "{max_rounds}");
+        assert_eq!(failed(&h).len(), 1);
+        // 守りの外のフォルダになった（守りが解けたのと同じ）。
+        lost_in("/tmp/deck-test-x");
+        h.service.advance_merge_queue().unwrap();
+        h.service.advance_merge_queue().unwrap();
+        let told = failed(&h);
+        assert_eq!(told.len(), 2, "{max_rounds} {told:?}");
+        assert!(told[1].contains("PR #7（head 4444444）"), "{}", told[1]);
+        let first = format!("{max_rounds}回中1回目");
+        assert!(told[1].contains(&first), "{}", told[1]);
+    }
 }
 
 /// 続けて2つの head で同じ検査が落ちたら止める。利用者が「続けさせる」を選んだら数え直し、今の失敗を
@@ -5488,6 +5549,57 @@ async fn a_pr_notice_for_a_busy_session_is_queued_with_its_key_or_not_at_all() {
     // 直しの回数は数え直さず、bot にも回さない。
     assert!(queued[0].contains("5回中1回目"), "{}", queued[0]);
     assert_eq!(times_sent(&h, "の CI が落ちました"), 0);
+}
+
+/// #90：作業フォルダの守りで起こせない作業への PR の知らせは、守りが解けるまで取っておき、1回だけ渡す。「送れなかった」と
+/// して bot に回さない。
+#[tokio::test]
+async fn a_pr_notice_waits_for_a_guarded_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let (guard, h) = crate::executor_guards::Guarded::on(&cwd);
+    let app = set_up_dot(&h, "1").await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let started = written(&app, "start_track_session", start).await;
+    let worker = SessionId(started["session"].as_str().unwrap().into());
+    refetched(&h, issue_with_pr(1, PrState::Open, false)).await;
+    let mut left = session(&worker.0, SessionState::Unknown);
+    left.role = Some(SessionRole::Work);
+    left.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    left.cwd = Some(cwd);
+    h.runtime.0.lock().unwrap().silent_start = true;
+    h.service.close_session(&worker).unwrap();
+    h.emit(vec![DeckEvent::SessionUpdated(left)]);
+    refetched(&h, issue_with_pr(1, PrState::Open, true)).await;
+    let failed = "PR #7（head aaaaaaa）の CI が落ちました";
+    let told = |h: &Harness| h.sent_to(&worker).join("\n").matches(failed).count();
+    for _ in 0..3 {
+        notice_rounds_with_idle_dots(&h);
+    }
+    assert_eq!((told(&h), times_sent(&h, failed)), (0, 0));
+    guard.lift(&h);
+    notice_rounds_with_idle_dots(&h);
+    // 渡した先は、作業の会話だけ。
+    assert_eq!((told(&h), times_sent(&h, failed)), (1, 1));
+    assert!(h.sent_to(&worker).concat().contains("5回中1回目"));
+}
+
+/// #90：起こし直せない Codex の会話しか送り先がなければ、守りの間でも待たせず、すぐ bot に回す。
+#[tokio::test]
+async fn a_pr_notice_for_a_guarded_codex_goes_to_the_dot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_guard, h) = crate::executor_guards::Guarded::on(&dir.path().to_string_lossy());
+    let _app = set_up_dot(&h, "1").await;
+    h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+        target: BindingTarget::Track(card_of(&h.state().await, 1).track.id),
+        session: SessionId("c".into()),
+    })]);
+    refetched(&h, issue_with_pr(1, PrState::Open, false)).await;
+    refetched(&h, issue_with_pr(1, PrState::Open, true)).await;
+    notice_rounds_with_idle_dots(&h);
+    assert_eq!(times_sent(&h, "PR #7（head aaaaaaa）の CI が落ちました"), 1);
+    assert!(h.sent_to(&SessionId("c".into())).is_empty());
 }
 
 /// #875：1つの PR が閉じた2つの Issue のうち、片方が古い「閉じた」の値のままでも、merge は1回だけ知らせ、

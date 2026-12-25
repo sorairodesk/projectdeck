@@ -90,6 +90,8 @@ pub struct RuntimeState {
     pub stuck: Vec<SessionId>,
     /// 閉じている間に、一時停止で止まったと知らせるもの。
     pub stops_on_close: Vec<PauseStop>,
+    /// 置き忘れの裏の作業を止めるよう頼まれた回数。
+    pub leftover_asks: usize,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -145,6 +147,11 @@ impl AgentRuntime for TestRuntime {
 
     fn left_nothing(&self, id: &SessionId) -> bool {
         self.0.lock().unwrap().fake.left_nothing(id)
+    }
+
+    fn stop_leftover(&mut self) -> bool {
+        self.0.lock().unwrap().leftover_asks += 1;
+        false
     }
 
     fn background_sessions(&self) -> Vec<SessionId> {
@@ -854,6 +861,7 @@ pub fn harness_with_limits(
             gh_accounts,
             models,
             host: Arc::new(deck_service::UnwiredHostObserver),
+            standby: false,
             process: None,
             repos: vec![work_ref(1).repo],
         },
@@ -876,6 +884,7 @@ pub fn harness_on_host(
             gh_accounts: GhAccounts::default(),
             models: DefaultModels::default(),
             host,
+            standby: false,
             process: None,
             repos: vec![work_ref(1).repo],
         },
@@ -891,6 +900,15 @@ pub fn harness_in_data_dir(data_dir: &std::path::Path) -> Harness {
 pub fn harness_in_data_dir_on(
     data_dir: &std::path::Path,
     host: Arc<dyn deck_service::HostObserver>,
+) -> Harness {
+    harness_in_data_dir_as(data_dir, host, false)
+}
+
+/// [`harness_in_data_dir_on`]。`standby` なら、待機の起動（`--standby`）にする。
+pub fn harness_in_data_dir_as(
+    data_dir: &std::path::Path,
+    host: Arc<dyn deck_service::HostObserver>,
+    standby: bool,
 ) -> Harness {
     let location = StoreLocation {
         database: data_dir.join("deck.sqlite3"),
@@ -910,6 +928,7 @@ pub fn harness_in_data_dir_on(
                 ..DefaultModels::default()
             },
             host,
+            standby,
             process: None,
             repos: vec![work_ref(1).repo],
         },
@@ -926,6 +945,7 @@ struct Setup {
     gh_accounts: GhAccounts,
     models: DefaultModels,
     host: Arc<dyn deck_service::HostObserver>,
+    standby: bool,
     /// `Some` なら、`TestRuntime` の代わりにこの実行環境で動かす（偽の `claude` を本当に起動する試験）。
     process: Option<Box<dyn AgentRuntime>>,
     /// Issue を作れるリポジトリ（企画 `p`）。
@@ -950,6 +970,7 @@ pub fn harness_with_two_repos(store: impl DeckStore + 'static) -> Harness {
             gh_accounts: GhAccounts::default(),
             models: DefaultModels::default(),
             host: Arc::new(deck_service::UnwiredHostObserver),
+            standby: false,
             process: None,
             repos: vec![first, second],
         },
@@ -966,6 +987,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
         gh_accounts,
         models,
         host,
+        standby,
         process,
         repos,
     } = setup;
@@ -1024,8 +1046,14 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
                 Exclusions::for_home(home.path()).with_names(["company".to_string()]),
             )),
             clock: clock.clone(),
-            workspaces: Arc::new(move |_, target, _| match target {
+            workspaces: Arc::new(move |_, target, hint| match target {
                 BindingTarget::Project(_) | BindingTarget::Track(_) => Ok(PathBuf::from("/tmp/ws")),
+                // 守りの試験（#90）では、#1 と、ほかの作業のフォルダを分ける。
+                BindingTarget::Work(work)
+                    if work_folders && work.issue.0 != 1 && !hint.guarded.is_empty() =>
+                {
+                    Ok(PathBuf::from("/tmp/ws-work-other"))
+                }
                 BindingTarget::Work(_) if work_folders => Ok(PathBuf::from("/tmp/ws-work")),
                 BindingTarget::Work(_) => Err("見本の作業にはフォルダがない".into()),
             }),
@@ -1057,6 +1085,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
             devices,
             gh_accounts,
             host,
+            standby,
         })
         .unwrap(),
     );
@@ -1096,6 +1125,7 @@ pub fn harness_on_with_folders(process: Box<dyn AgentRuntime>, work_folders: boo
             gh_accounts: GhAccounts::default(),
             models: DefaultModels::default(),
             host: Arc::new(deck_service::UnwiredHostObserver),
+            standby: false,
             process: Some(process),
             repos: vec![work_ref(1).repo],
         },
@@ -1121,6 +1151,7 @@ pub fn harness_kept_on(
             gh_accounts: GhAccounts::default(),
             models: DefaultModels::default(),
             host: Arc::new(deck_service::UnwiredHostObserver),
+            standby: false,
             process: Some(process),
             repos: vec![work_ref(1).repo],
         },

@@ -188,6 +188,7 @@ impl Service {
             let live = state.sessions.iter().any(|s| {
                 item.session.as_ref() == Some(&s.id)
                     && !is_ended(s.state)
+                    && s.provider != Provider::Codex
                     && (may_ask || !is_bot_owned(s, &bot_origins))
             });
             if let Err(error) = self.supersede_lost_permission(&mut inner, now, &item, live) {

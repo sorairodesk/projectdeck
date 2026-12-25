@@ -8,6 +8,7 @@ use deck_api::*;
 use super::bot_control::gate::BotTarget;
 use super::bot_send::queued;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
+use super::executor_guard::{cannot_resume, guard_refusal, is_guard_refusal};
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -571,7 +572,7 @@ impl Service {
         add_slot_env(&mut spec);
         // チェックポイントへ戻している worktree では起こさない（fork は元と同じフォルダで動く）。
         if spec.remote.is_none() {
-            self.ensure_dir_not_restoring(&spec.cwd.to_string_lossy())?;
+            self.ensure_dir_free(&spec.cwd.to_string_lossy())?;
         }
         // worktree のフックの setup を動かす（#94、`worktree_hooks.rs`）。起動できたあとで見る。
         let setup_dir =
@@ -744,7 +745,9 @@ impl Service {
                 .find(|w| &w.work == work),
             BindingTarget::Project(_) | BindingTarget::Track(_) => None,
         };
+        let guarded = self.guarded_dirs();
         let hint = WorkHint {
+            guarded: &guarded,
             title: summary.as_ref().map(|w| w.title.as_str()),
             // 閉じた PR とマージ済みの PR のブランチは使わず、新しいブランチで始める。
             pr: summary
@@ -852,6 +855,10 @@ impl Service {
         };
         let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
             Some((remote, device)) => {
+                let hint = WorkHint {
+                    guarded: &[],
+                    ..hint
+                };
                 (remote.workspaces)(role, primary, hint).map_err(|reason| {
                     conflict(format!("{DEVICE_FOLDER}（{}）: {reason}", device.name))
                 })?
@@ -860,8 +867,12 @@ impl Service {
                 if role == SessionRole::Work {
                     self.check_has_clone(primary)?;
                 }
-                (self.workspaces)(role, primary, hint)
-                    .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?
+                (self.workspaces)(role, primary, hint).map_err(|reason| {
+                    match is_guard_refusal(&reason) {
+                        true => guard_refusal(reason),
+                        false => conflict(format!("作業フォルダを用意できない: {reason}")),
+                    }
+                })?
             }
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
@@ -1036,7 +1047,11 @@ impl Service {
             let text = prepared.text(&request.text);
             // 今の状態で決める。作業中・判断待ちか、ためた発言が残っていれば、後ろに並べる。
             self.pump_locked(runtime.as_mut());
-            let state = self.owned_session(id)?.state;
+            let session = self.owned_session(id)?;
+            let state = session.state;
+            if cannot_resume(&session) {
+                return Err(super::revive::unresumable_session());
+            }
             if is_ended(state) {
                 return Err(conflict(
                     "このセッションは終わっているので送れない。続けるときは fork するか、新しいセッションで始める",

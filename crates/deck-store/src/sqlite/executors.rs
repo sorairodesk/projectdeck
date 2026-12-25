@@ -77,7 +77,7 @@ impl ExecutorStore for SqliteStore {
         key: Option<&IdempotencyKey>,
         response: &mut dyn FnMut(&AgentSession) -> Result<String, StoreError>,
     ) -> Result<Reserved, StoreError> {
-        let (rule, guard) = (self.bot_reader_rule, self.guard_version);
+        let rule = self.bot_reader_rule;
         let tx = self.write_transaction()?;
         schema::require_executor_tables(&tx)?;
         if let Some(key) = key
@@ -142,7 +142,7 @@ impl ExecutorStore for SqliteStore {
             session.started_at = Some(at);
             remember_response(&tx, key, &response(&session)?)?;
         }
-        bot_control::update_min_reader(&tx, rule, guard, at)?;
+        bot_control::update_min_reader(&tx, rule, at)?;
         tx.commit()?;
         self.remember_started(id, at);
         let count = reservation.events.len();
@@ -200,7 +200,7 @@ impl ExecutorStore for SqliteStore {
         reason: &str,
         events: &[DeckEvent],
     ) -> Result<Option<(Rev, usize)>, StoreError> {
-        let (rule, guard) = (self.bot_reader_rule, self.guard_version);
+        let rule = self.bot_reader_rule;
         let tx = self.write_transaction()?;
         if live(&tx, session, generation)?.is_none() {
             return Ok(None);
@@ -212,7 +212,7 @@ impl ExecutorStore for SqliteStore {
         )?;
         messages::lose(&tx, at, generation, reason)?;
         let rev = apply_events(&tx, at, events)?;
-        bot_control::update_min_reader(&tx, rule, guard, at)?;
+        bot_control::update_min_reader(&tx, rule, at)?;
         tx.commit()?;
         Ok(Some((rev, events.len())))
     }
@@ -225,7 +225,7 @@ mod tests {
     use super::*;
     use crate::{BotControlCommit, BotControlStore, BotReaderRows, DeckStore, StoreLocation};
 
-    const GUARD: u32 = schema::SUPPORTED.0 + 1;
+    const GUARD: u32 = schema::EXECUTOR_GUARD_VERSION;
 
     fn at() -> Timestamp {
         Timestamp::from_unix_secs(1_796_117_400).unwrap()
@@ -240,13 +240,11 @@ mod tests {
     }
 
     fn opened(dir: &std::path::Path) -> SqliteStore {
-        let mut store = SqliteStore::open(StoreLocation {
+        SqliteStore::open(StoreLocation {
             database: dir.join("deck.sqlite3"),
             backup_dir: dir.join("backups"),
         })
-        .unwrap();
-        store.guard_version = Some(GUARD);
-        store
+        .unwrap()
     }
 
     fn reserve(store: &mut SqliteStore, name: &str) -> Result<Reserved, StoreError> {
@@ -364,24 +362,6 @@ mod tests {
         assert_eq!(store.live_executors().unwrap().len(), 1);
     }
 
-    /// 番号を決めるまでは、守りの行があっても今までの値のまま。
-    #[test]
-    fn without_a_guard_version_min_reader_does_not_move() {
-        let dir = tempfile::tempdir().unwrap();
-        for with_rule in [false, true] {
-            let mut store = opened(dir.path());
-            store.guard_version = schema::EXECUTOR_GUARD_VERSION;
-            assert_eq!(store.guard_version, None);
-            store.bot_boot_open(at(), &|n| n.to_string()).unwrap();
-            if with_rule {
-                store.set_bot_reader_rule(rule);
-            }
-            reserve(&mut store, if with_rule { "b" } else { "a" }).unwrap();
-            assert_eq!(floor(&store), schema::MIN_READER);
-            assert_eq!(store.refresh_min_reader(at()).unwrap(), schema::MIN_READER);
-        }
-    }
-
     /// 表を足す前の版の形の保存先でも、計算は失敗しない。
     #[test]
     fn a_store_before_the_table_has_no_guard() {
@@ -391,7 +371,6 @@ mod tests {
             backup_dir: dir.path().join("backups"),
         };
         let mut store = SqliteStore::create_up_to_version(location, 45).unwrap();
-        store.guard_version = Some(GUARD);
         store.set_bot_reader_rule(rule);
         assert_eq!(store.refresh_min_reader(at()).unwrap(), schema::MIN_READER);
         store.bot_control_commit(&control(0, "run")).unwrap();

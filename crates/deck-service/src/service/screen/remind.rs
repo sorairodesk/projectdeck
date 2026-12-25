@@ -34,8 +34,9 @@ impl Service {
                 idempotency_key: IdempotencyKey(format!("screen-photos:{track}:{session}")),
             };
             self.send_pr_notice(&session, &request, &[])
-                .map(drop)
-                .map_err(|error| error.message)
+                .map_err(|error| error.message)?
+                .then_some(())
+                .ok_or_else(|| "bot か作業を止めているか、作業フォルダを使えない".into())
         });
         if let Err(why) = asked {
             eprintln!("deck-service: Track {track} の画面の写真を頼めない: {why}");

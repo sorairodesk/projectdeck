@@ -462,6 +462,64 @@ async fn a_stop_in_the_middle_of_a_turn_counts_only_when_it_cannot_be_resumed() 
     }
 }
 
+/// 前の Codex が同じフォルダに残っているかもしれない間は、続きを頼まずに待ち、失敗と数えない。解けたら頼む（#90）。
+#[tokio::test]
+async fn an_interrupted_worker_waits_for_a_guarded_folder() {
+    // ターンの途中と、質問の答え待ち。止まった後に続きを頼む経路が違う。
+    for state in [SessionState::Working, SessionState::WaitingInput] {
+        interrupted_over_a_guard(state).await;
+    }
+}
+
+async fn interrupted_over_a_guard(stopped: SessionState) {
+    use crate::bot_boots::host;
+    use crate::executor_guards::{Place, seeing};
+    use deck_agent::{ExecMode, ProcessState, TreeState};
+    let work = tempfile::tempdir().unwrap();
+    let folder = work.path().to_string_lossy().into_owned();
+    let place = Place::new();
+    // 落ちた Service が残した Codex と、その次の Service が止まったときにターンの途中だった Claude。
+    place.crash_with("c", &folder);
+    let worker = {
+        let (h, _port) = place.start(&host("b1", ExecMode::Ready, "/b.service", 20));
+        let app = set_up_dot(&h, "1").await;
+        let worker = start(&h, &app).await;
+        let state = h.service.snapshot().unwrap();
+        let mut session = state.sessions.into_iter().find(|s| s.id == worker).unwrap();
+        session.state = stopped;
+        session.role = Some(SessionRole::Work);
+        session.cwd = Some(folder);
+        h.emit(vec![DeckEvent::SessionUpdated(session)]);
+        h.runtime.0.lock().unwrap().silent_start = true;
+        h.service.shutdown();
+        worker
+    };
+    let now = seeing(ProcessState::Ended, TreeState::Populated);
+    let (h, _port) = place.start(&now);
+    let _ = set_up_dot(&h, "2").await;
+    let asked = |h: &Harness| {
+        let texts = h.sent_to(&worker);
+        texts
+            .iter()
+            .filter(|t| t.contains("続きを進めてください"))
+            .count()
+    };
+    for _ in 0..3 {
+        h.service.tick_coordinators();
+    }
+    assert_eq!(asked(&h), 0, "{stopped:?}");
+    let file = std::fs::read_to_string(place.0.path().join("track-attempts.json"));
+    assert!(!file.is_ok_and(|text| text.contains("再開できなかった")));
+    now.show(
+        ProcessState::Ended,
+        &crate::bot_boots::root("/a.service", 10),
+        TreeState::Gone,
+    );
+    h.service.review_executor_guards();
+    h.service.tick_coordinators();
+    assert_eq!(asked(&h), 1, "{stopped:?} {:?}", h.sent());
+}
+
 /// 止めている間は、Todo の知らせにも、失敗で終わったセッションの止まりの知らせにも載せない。
 #[tokio::test]
 async fn a_stopped_track_is_not_offered_to_the_bot_again() {

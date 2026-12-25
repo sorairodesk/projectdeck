@@ -24,19 +24,18 @@ pub(super) fn newest_boot(c: &Connection) -> Result<u64, StoreError> {
 }
 
 /// `min_reader` を、理由ごとに要る版の最大にする。移行の下限より下げない。決まり（`rule`）がなければ、`rule` の理由が
-/// 分からないので下げず、守りの行（`guard` はそれを知る最初の版）の分を上げるだけにする。
+/// 分からないので下げず、守りの行の分を上げるだけにする。
 ///
 /// 自分より新しい版が作った保存先では、知らない理由があり得るので下げない。
 pub(super) fn update_min_reader(
     tx: &Connection,
     rule: Option<BotReaderRule>,
-    guard: Option<u32>,
     at: Timestamp,
 ) -> Result<u32, StoreError> {
     let current = schema::min_reader(tx)?.unwrap_or(schema::MIN_READER);
-    let guard = match guard {
-        Some(version) if executors::any_live(tx)? => version,
-        _ => schema::MIN_READER,
+    let guard = match executors::any_live(tx)? {
+        true => schema::EXECUTOR_GUARD_VERSION,
+        false => schema::MIN_READER,
     };
     let Some(rule) = rule else {
         return write_min_reader(tx, current, current.max(guard));
@@ -106,7 +105,7 @@ impl BotControlStore for SqliteStore {
     }
 
     fn bot_control_commit(&mut self, commit: &BotControlCommit) -> Result<i64, StoreError> {
-        let (rule, guard) = (self.bot_reader_rule, self.guard_version);
+        let rule = self.bot_reader_rule;
         let tx = self.write_transaction()?;
         let current: Option<i64> = tx
             .query_row("SELECT revision FROM bot_control WHERE id = 1", [], |row| {
@@ -183,7 +182,7 @@ impl BotControlStore for SqliteStore {
                 [id],
             )?;
         }
-        update_min_reader(&tx, rule, guard, commit.at)?;
+        update_min_reader(&tx, rule, commit.at)?;
         tx.commit()?;
         Ok(next)
     }
@@ -208,9 +207,9 @@ impl BotControlStore for SqliteStore {
     }
 
     fn refresh_min_reader(&mut self, at: Timestamp) -> Result<u32, StoreError> {
-        let (rule, guard) = (self.bot_reader_rule, self.guard_version);
+        let rule = self.bot_reader_rule;
         let tx = self.write_transaction()?;
-        let floor = update_min_reader(&tx, rule, guard, at)?;
+        let floor = update_min_reader(&tx, rule, at)?;
         tx.commit()?;
         Ok(floor)
     }
