@@ -53,17 +53,18 @@ pub(super) struct Approvals {
 struct Desk {
     /// 保存できず、まだカードを出せていない確認。
     unopened: Vec<AttentionItem>,
-    /// 断るだけで、結果を記録しない要求。
-    refusals: Vec<ApprovalExpiry>,
+    /// 断るだけで、結果を記録しない要求と、係が何も言わずに終わったら断り直すか。
+    refusals: Vec<(ApprovalExpiry, bool)>,
     /// 答えか期限で閉じたか、読めなかった確認。
     unsure: Vec<(AttentionId, ApprovalExpiry)>,
-    /// 書けなかったことを、前に知らせた文。同じ文は、もう出さない。
+    /// 書けなかったわけの、前に知らせたもの。同じわけは、もう出さない。
     complained: Option<String>,
 }
 
 /// 送り終わった確認。
 struct Ended {
-    attention: AttentionId,
+    /// 結果を記録する確認。
+    attention: Option<AttentionId>,
     end: ApprovalEnd,
     /// 結果を言わずに終わったときの、送り直す断り。
     lost: Option<ApprovalExpiry>,
@@ -110,6 +111,8 @@ struct Report {
     expiry: ApprovalExpiry,
     /// 人の答えの代わりに断る。断りがどう終わっても、その答えは渡していない。
     withheld: bool,
+    /// 何も言わずに終わったら、断り直す。
+    again: bool,
     end: Option<ApprovalEnd>,
 }
 
@@ -121,11 +124,12 @@ impl Report {
 
 impl Drop for Report {
     fn drop(&mut self) {
-        let Some(attention) = self.attention.take() else {
-            return;
-        };
         // 何も言わずに終わった。要求が残っていれば Codex が待ち続けるので、断り直す（もう送っていれば、何も起きない）。
-        let lost = self.end.is_none().then(|| self.expiry.clone());
+        let lost = (self.end.is_none() && self.again).then(|| self.expiry.clone());
+        let attention = self.attention.take();
+        if attention.is_none() && lost.is_none() {
+            return;
+        }
         let mut end = self.end.take().unwrap_or_else(|| ApprovalEnd {
             state: ApprovalEndState::Unknown,
             reason: Some(SENDER_LOST.into()),
@@ -232,12 +236,12 @@ impl Service {
     fn open_approval(&self, inner: &mut Inner, now: Timestamp, item: AttentionItem) {
         let id = item.id.clone();
         let route = ExecutorRoute::CodexAppServer.name();
-        let refuse = || self.approvals.refuse(expiry_of(&item, route, now));
+        let refuse = || self.approvals.refuse(expiry_of(&item, route, now), true);
         match self.save_approval(inner, now, &item) {
             Opening::Opened => {}
             Opening::Later(error) if item.deadline.is_some_and(|deadline| now < deadline) => {
                 self.approvals
-                    .complain(format!("確認 {id} を開けない: {error}"));
+                    .complain(&format!("確認 {id} を開けない"), &error);
                 lock(&self.approvals.desk).unopened.push(item);
             }
             Opening::Later(error) => {
@@ -602,13 +606,14 @@ impl Service {
             }
         }
         let refusals = std::mem::take(&mut lock(&self.approvals.desk).refusals);
-        for expiry in refusals {
+        for (expiry, again) in refusals {
             match Courier::start() {
                 Ok(courier) => {
-                    let report = self.approvals.report(None, expiry);
+                    let mut report = self.approvals.report(None, expiry);
+                    report.again = again;
                     self.approvals.refuse_by(runtime, courier, report);
                 }
-                Err(_) => self.approvals.refuse(Some(expiry)),
+                Err(_) => self.approvals.refuse(Some(expiry), again),
             }
         }
     }
@@ -617,8 +622,11 @@ impl Service {
     fn write_approval_ends(&self) {
         let ended = std::mem::take(&mut *lock(&self.approvals.ended));
         for mut done in ended {
-            self.approvals.refuse(done.lost.take());
-            let id = &done.attention;
+            // 断り直すのは1回だけ。
+            self.approvals.refuse(done.lost.take(), false);
+            let Some(id) = &done.attention else {
+                continue;
+            };
             let mut inner = lock(&self.inner);
             let now = self.clock.now();
             match inner.store.finish_approval(now, id, &done.end) {
@@ -634,8 +642,8 @@ impl Service {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let why = format!("確認 {id} への答えを渡した結果を書けない: {error}");
-                    self.approvals.complain(why);
+                    let what = format!("確認 {id} への答えを渡した結果を書けない");
+                    self.approvals.complain(&what, &error);
                     lock(&self.approvals.ended).push(done);
                 }
             }
@@ -676,17 +684,22 @@ impl Service {
 }
 
 impl Approvals {
-    /// 記録せずに断る。
-    fn refuse(&self, expiry: Option<ApprovalExpiry>) {
+    /// 記録せずに断る。`again` なら、係が何も言わずに終わったときに断り直す。
+    fn refuse(&self, expiry: Option<ApprovalExpiry>, again: bool) {
+        let expiry = expiry.map(|expiry| (expiry, again));
         lock(&self.desk).refusals.extend(expiry);
     }
 
-    fn complain(&self, why: String) {
+    /// 書けない確認が2件以上あっても、見直しのたびに出さないように、わけだけを比べる。出したら `true`。
+    fn complain(&self, what: &str, error: &StoreError) -> bool {
+        let why = error.to_string();
         let told = &mut lock(&self.desk).complained;
-        if told.as_ref() != Some(&why) {
-            eprintln!("deck-service: {why}");
+        let new = told.as_ref() != Some(&why);
+        if new {
+            eprintln!("deck-service: {what}: {why}");
             *told = Some(why);
         }
+        new
     }
 
     /// `attention` があれば、結果を記録する。
@@ -699,6 +712,7 @@ impl Approvals {
             attention,
             expiry,
             withheld: false,
+            again: true,
             end: None,
         }
     }
@@ -1064,6 +1078,46 @@ mod tests {
         }
         service.review_approvals(&mut runtime);
         assert_eq!(lock(&service.approvals.desk).refusals.len(), 0);
+    }
+
+    /// カードを出せなかった確認でも、断る係が何も言わずに終わったら、1回だけ断り直す。
+    #[test]
+    fn a_refusal_that_was_lost_is_sent_once_more() {
+        let home = tempfile::tempdir().unwrap();
+        let service = service(home.path());
+        let id = started(&service, home.path());
+        let expiry = expiry_of(
+            &asked(&id, 7, Some(SystemClock.now())),
+            ExecutorRoute::CodexAppServer.name(),
+            SystemClock.now(),
+        );
+        let expiry = expiry.unwrap();
+        let (mut runtime, heard) = listening();
+        for again in [true, false] {
+            let mut report = service.approvals.report(None, expiry.clone());
+            report.again = again;
+            drop(report);
+            service.write_approval_ends();
+            // 断り直す分は、もう断り直さない。
+            let left: Vec<bool> = {
+                let desk = lock(&service.approvals.desk);
+                desk.refusals.iter().map(|(_, again)| *again).collect()
+            };
+            assert_eq!(left, if again { vec![false] } else { vec![] });
+            service.review_approvals(&mut runtime);
+            refused(&heard, 1);
+        }
+    }
+
+    /// 書けない確認が2件あっても、同じわけは繰り返さない。
+    #[test]
+    fn the_same_failure_is_not_said_again_for_another_card() {
+        let approvals = Approvals::default();
+        let error = StoreError::Io("いっぱい".into());
+        assert!(approvals.complain("a", &error));
+        assert!(!approvals.complain("b", &error));
+        assert!(!approvals.complain("a", &error));
+        assert!(approvals.complain("a", &StoreError::Io("別".into())));
     }
 
     /// 保存先と、そこで起こす失敗。
