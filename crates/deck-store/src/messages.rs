@@ -110,7 +110,8 @@ pub enum MarkState {
 }
 
 impl MarkState {
-    pub(crate) fn name(self) -> &'static str {
+    /// 契約（[`queued_states`]）の名前。
+    pub fn name(self) -> &'static str {
         match self {
             MarkState::Sending => queued_states::SENDING,
             MarkState::Rejected => queued_states::REJECTED,

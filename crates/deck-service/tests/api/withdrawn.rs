@@ -1,11 +1,16 @@
 //! 採用を外したか終えた作業に、その前に頼んでいたことを渡さない（`service/withdrawn.rs`、#1709）。
 
+use deck_store::{MarkState, MessageQueue, MessageRef};
+
 use crate::attention_stale::move_to;
+use crate::codex_messages::as_codex;
 use crate::common::*;
 use crate::dot::{dot_harness, written};
+use crate::executor_guards::Place;
 use crate::gateway::{agent_token, bind_work, enable_cloud, gateway_tool};
 use crate::limit_move::told;
 use crate::limit_resume::show_pr;
+use crate::send_queue::marks::mark;
 
 async fn first_track(h: &Harness) -> TrackId {
     card_of(&h.state().await, 1).track.id
@@ -64,6 +69,37 @@ async fn a_bot_message_waiting_when_the_track_is_withdrawn_is_dropped() {
             "{column:?}"
         );
         assert!(h.session_queue(&id).await.is_empty(), "{column:?}");
+    }
+}
+
+/// 渡したかもしれない発言（#90）は残し、取り消したと数えない。残っている間、同じ知らせを繰り返さない。
+#[tokio::test]
+async fn a_message_that_may_have_been_handed_is_not_called_withdrawn() {
+    for state in [MarkState::Sending, MarkState::Rejected, MarkState::Unknown] {
+        for others in [0, 2] {
+            let place = Place::new();
+            let (h, app) = dot_harness(place.store()).await;
+            let id = working(&h, &app).await;
+            for n in 0..=others {
+                bot_says(&app, &id, &format!("bot の頼み{n}")).await;
+            }
+            let path = queue_paths::session(&id);
+            let first = h.queue(&path).await.messages.remove(0).id;
+            let queue = MessageQueue::Bot;
+            mark(&place, &MessageRef { queue, id: first }, "g", state);
+            h.advance(5);
+            move_to(&h, &first_track(&h).await, Column::Idea, "move").await;
+            for _ in 0..4 {
+                h.emit(vec![as_codex(&id, SessionState::Idle)]);
+                h.advance(10);
+                h.service.tick_coordinators();
+            }
+            assert_eq!(h.session_queue(&id).await, ["bot の頼み0"], "{state:?}");
+            let notices = told(&h, "渡さずに取り消しました");
+            assert_eq!(notices, usize::from(others > 0), "{state:?} {others}");
+            assert_eq!(told(&h, "発言 2 件は"), notices, "{state:?} {others}");
+            assert_eq!(told(&h, "- bot の頼み0"), 0, "{state:?} {others}");
+        }
     }
 }
 

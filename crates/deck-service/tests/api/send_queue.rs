@@ -8,6 +8,8 @@ use crate::dot::{MESSAGES, dot_harness, written};
 use crate::duet::duet_tool;
 use crate::limit_move::{deck, in_state, last_start, look, sent_to, started, stop_by_limit};
 
+pub(crate) mod marks;
+
 // ---- 送る欄の順番待ち ----
 
 impl Harness {

@@ -25,12 +25,16 @@ use std::sync::{Arc, Mutex};
 
 use deck_agent::{AgentError, AgentRuntime, StartedBy};
 use deck_api::*;
-use deck_store::{BotMessage, BotMessageState, QueueRow, QueueTarget, QueuedRecord, StoreError};
+use deck_store::{
+    BotMessage, BotMessageState, DeckStore, IdempotentResponse, MessageMark, MessageQueue,
+    MessageRef, QueueRow, QueueTarget, QueuedRecord, StoreError,
+};
 
 use super::attachments::Prepared;
 use super::bot_control::gate::BotTarget;
-use super::executor_guard::takes_no_messages;
-use super::{Service, invalid, is_ended, lock, new_id, not_found};
+use super::executor_guard::{cannot_resume, takes_no_messages};
+use super::revive::unresumable_session;
+use super::{Service, internal, invalid, is_ended, lock, new_id, not_found};
 
 /// 渡せなかった相手に、次に渡そうとするまでの秒数。
 const RETRY_SECS: i64 = 30;
@@ -64,6 +68,7 @@ pub(crate) struct QueueRetry {
     pub(super) by_person: HashSet<QueuedMessageId>,
 }
 
+/// まだ渡していない発言として見せる。
 fn view(record: QueuedRecord) -> QueuedMessage {
     QueuedMessage {
         id: record.id,
@@ -72,6 +77,58 @@ fn view(record: QueuedRecord) -> QueuedMessage {
         state: None,
         reason: None,
     }
+}
+
+/// 発言に付いた印（#90）。ふつうは空。
+type Marks = HashMap<MessageRef, MessageMark>;
+
+fn marks_of<'a>(
+    store: &dyn DeckStore,
+    targets: impl Iterator<Item = &'a QueueTarget>,
+) -> Result<Marks, StoreError> {
+    let mut marks = Marks::new();
+    for target in targets.collect::<HashSet<_>>() {
+        marks.extend(store.message_marks(target)?);
+    }
+    Ok(marks)
+}
+
+fn user_ref(record: &QueuedRecord) -> MessageRef {
+    MessageRef {
+        queue: MessageQueue::User,
+        id: record.id.clone(),
+    }
+}
+
+fn bot_ref(bot: &BotMessage) -> MessageRef {
+    MessageRef {
+        queue: MessageQueue::Bot,
+        id: bot.message.id.clone(),
+    }
+}
+
+/// 渡そうとした発言なら、その状態とわけを添える。
+fn with_mark(mut shown: QueuedMessage, mark: Option<&MessageMark>) -> QueuedMessage {
+    if let Some(mark) = mark {
+        shown.state = Some(mark.state.name().into());
+        shown.reason = mark.reason.clone();
+    }
+    shown
+}
+
+/// 自動の片付けで bot の発言を消し、消したものを返す。印のあるもの（渡したかもしれない発言）は残し、どうするかを利用者が
+/// 決める（#90）。
+pub(super) fn drop_unmarked_bots(
+    store: &mut dyn DeckStore,
+    mut bots: Vec<BotMessage>,
+) -> Result<Vec<BotMessage>, StoreError> {
+    if bots.is_empty() {
+        return Ok(bots);
+    }
+    let refs: Vec<MessageRef> = bots.iter().map(bot_ref).collect();
+    let dropped: HashSet<MessageRef> = store.drop_unmarked(&refs)?.into_iter().collect();
+    bots.retain(|bot| dropped.contains(&bot_ref(bot)));
+    Ok(bots)
 }
 
 /// 次に渡すもの。
@@ -333,6 +390,49 @@ impl Service {
         Ok(view(record))
     }
 
+    /// `POST /v2/queued-messages/{queued}/resend`。受け付けられなかった発言と、届いたか分からない発言の印を外し、順番が
+    /// 来れば渡るようにする（#90）。印がなければ、鍵だけを残す。
+    pub fn resend_queued_message(
+        &self,
+        id: &QueuedMessageId,
+        request: &ResendQueuedMessageRequest,
+    ) -> Result<QueuedMessage, ApiError> {
+        let key = &request.idempotency_key;
+        let print = format!("resend_queued_message {id}");
+        let mut runtime = lock(&self.runtime);
+        // 終わったことをまだ取り出していない会話にも、印を外さないように。
+        self.pump_locked(runtime.as_mut());
+        let mut inner = lock(&self.inner);
+        if let Some(response) = Self::replay(&inner, key, &print)? {
+            return Ok(response);
+        }
+        let (message, target, shown) = match inner.store.queued_message(id)? {
+            Some(record) => (user_ref(&record), record.target.clone(), view(record)),
+            None => {
+                let bot = waiting_bot(inner.store.as_ref(), id)?.ok_or_else(|| gone(id))?;
+                (bot_ref(&bot), bot.message.target.clone(), bot_view(bot))
+            }
+        };
+        if let QueueTarget::Session(id) = &target {
+            let session = self.find_session(&inner, id)?;
+            // 渡る前に会話がなくなるので、印を外すと、届いたか分からないことだけが消える。
+            if session.provider == Provider::Codex
+                && (is_ended(session.state)
+                    || session.state == SessionState::Interrupted
+                    || cannot_resume(&session))
+            {
+                return Err(unresumable_session());
+            }
+        }
+        let response = Self::remembered(print, &shown).map_err(internal)?;
+        let key = key.clone();
+        inner
+            .store
+            .resend_message(&message, &IdempotentResponse { key, response })?;
+        self.queue_dirty.store(true, Ordering::SeqCst);
+        Ok(shown)
+    }
+
     /// 送り先にためた発言を、すべて取り消す。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn drop_queue(&self, target: &QueueTarget) -> Result<(), ApiError> {
         self.empty_queue(target, false)
@@ -343,30 +443,38 @@ impl Service {
         self.empty_queue(target, true)
     }
 
-    /// 送り先にためた発言を、すべて消す。添えた画像の印は、`delivered` なら消す前に付け、取り消しなら消したあとに
-    /// 外す。途中で失敗しても、消した発言の分は済ませておく。
+    /// 送り先にためた発言を、印のあるもの（渡したかもしれない発言。#90）を残して、すべて消す。添えた画像の印は、
+    /// `delivered` なら消す前に付け、取り消しなら消したあとに外す。
     fn empty_queue(&self, target: &QueueTarget, delivered: bool) -> Result<(), ApiError> {
         let mut inner = lock(&self.inner);
+        // 印を付けるのも `runtime` のロックの中なので、消すまでに変わらない。
+        let marks = marks_of(inner.store.as_ref(), std::iter::once(target))?;
         for record in inner.store.queued_messages(target)? {
+            let message = user_ref(&record);
+            if marks.contains_key(&message) {
+                continue;
+            }
             if delivered {
                 self.mark_delivered_attachments(&record.text);
             }
-            inner.store.remove_queued_message(&record.id)?;
+            // 途中で失敗しても、消した発言の分は済ませておくように、1つずつ消す。
+            if inner.store.drop_unmarked(&[message])?.is_empty() {
+                continue;
+            }
             lock(&self.queue_retry).by_person.remove(&record.id);
             if !delivered {
                 self.release_attachments(&record.text);
             }
         }
-        let bots: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(target)?)
-            .map(|bot| bot.message.id)
-            .collect();
-        inner.store.remove_bot_messages(&bots)?;
+        let bots = waiting(inner.store.bot_messages_for(target)?).collect();
+        drop_unmarked_bots(inner.store.as_mut(), bots)?;
         Ok(())
     }
 
     /// 終わったセッションに、渡すのを待っている bot の発言を消す（もう渡す相手がいない）。PR の知らせは、節目が残って
-    /// いれば次の回に知らせ直す（#1706）。起動時と、配送のたびに見る。止めている途中は呼ばない（閉じただけの
-    /// セッションが、終わった記録になっている間があるため）。
+    /// いれば次の回に知らせ直す（#1706）。利用者の発言と、印のある発言（渡したかもしれない発言。#90）は残す。Codex の会話でも
+    /// 同じ。起動時と、配送のたびに見る。止めている途中は呼ばない（閉じただけのセッションが、終わった記録になっている間が
+    /// あるため）。
     pub(super) fn drop_bot_messages_to_ended(&self) -> Result<(), StoreError> {
         if self.stopping.load(Ordering::SeqCst) {
             return Ok(());
@@ -391,15 +499,24 @@ impl Service {
                 QueueTarget::Coordinator(_) => false,
             })
             .collect();
-        if !ended.is_empty() {
+        if ended.is_empty() {
+            return Ok(());
+        }
+        let targets = ended.iter().map(|bot| &bot.message.target);
+        let marks = marks_of(lock(&self.inner).store.as_ref(), targets)?;
+        let ended: Vec<BotMessage> = ended
+            .into_iter()
+            .filter(|bot| !marks.contains_key(&bot_ref(bot)))
+            .collect();
+        // 途中で落ちても失わないよう、消す前に、知らせ済みから外す。印のあるものは外さない（外すと、残っている間、同じ
+        // 知らせを送り続ける）。
+        self.forget_undelivered_notices(&state, ended.iter().map(|bot| &bot.message));
+        let dropped = drop_unmarked_bots(lock(&self.inner).store.as_mut(), ended)?;
+        if !dropped.is_empty() {
             eprintln!(
-                "deck-service: 終わったセッションに渡すのを待っていた bot の発言 {} 件を消す",
-                ended.len()
+                "deck-service: 終わったセッションに渡すのを待っていた bot の発言 {} 件を消した",
+                dropped.len()
             );
-            // 途中で落ちても失わないよう、消す前に、知らせ済みから外す。
-            self.forget_undelivered_notices(&state, ended.iter().map(|bot| &bot.message));
-            let ids: Vec<QueuedMessageId> = ended.into_iter().map(|bot| bot.message.id).collect();
-            lock(&self.inner).store.remove_bot_messages(&ids)?;
         }
         Ok(())
     }
@@ -408,36 +525,36 @@ impl Service {
     pub(super) fn drop_waiting_resume(&self, session: &SessionId) -> Result<(), StoreError> {
         let mut inner = lock(&self.inner);
         let target = QueueTarget::Session(session.clone());
-        let resumes: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(&target)?)
+        let resumes = waiting(inner.store.bot_messages_for(&target)?)
             .filter(|bot| bot.message.text == super::revive::RESUME_TEXT)
-            .map(|bot| bot.message.id)
             .collect();
-        if resumes.is_empty() {
-            return Ok(());
-        }
-        inner.store.remove_bot_messages(&resumes)
+        drop_unmarked_bots(inner.store.as_mut(), resumes).map(|_| ())
     }
 
-    /// `session` に渡すのを待っている bot の発言を消し、消した数を返す。利用者の発言は残す。
+    /// `session` に渡すのを待っている bot の発言を消し、消した数を返す。利用者の発言と、印のある発言（#90）は残す。
     pub(super) fn drop_waiting_bot_messages(
         &self,
         session: &SessionId,
     ) -> Result<usize, StoreError> {
         let mut inner = lock(&self.inner);
         let target = QueueTarget::Session(session.clone());
-        let bots: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(&target)?)
-            .map(|bot| bot.message.id)
-            .collect();
-        if !bots.is_empty() {
-            inner.store.remove_bot_messages(&bots)?;
-        }
-        Ok(bots.len())
+        let bots = waiting(inner.store.bot_messages_for(&target)?).collect();
+        drop_unmarked_bots(inner.store.as_mut(), bots).map(|dropped| dropped.len())
     }
 
-    /// 起動時に、前の実行が渡している途中だった bot の発言を「渡したか分からない」にし、古い記録と、終わった
-    /// セッション宛てのものを消す。
+    /// 起動時に、前の実行が渡している途中だった発言を「届いたか分からない」にし、bot の発言の古い記録と、終わった
+    /// セッション宛てのものを消す。作業フォルダの守りを見た後に呼ぶ（分かっているわけを先に残すため）。
     pub(super) fn open_bot_outbox(&self) -> Result<(), StoreError> {
         let now = self.clock.now();
+        // 待機の起動は写しの上で動くので、前の実行の印に触らない。
+        if !self.standby {
+            let lost = lock(&self.inner).store.forget_message_sends(now)?;
+            if lost > 0 {
+                eprintln!(
+                    "deck-service: 返事を待っていた発言 {lost} 件は、届いたか分からないので渡し直さない"
+                );
+            }
+        }
         let before = Timestamp::from_unix_secs(now.unix_secs() - UNKNOWN_KEPT_SECS).unwrap_or(now);
         lock(&self.inner).store.settle_bot_messages(before)?;
         let unknown = lock(&self.inner)
@@ -891,20 +1008,25 @@ pub(super) fn queued_in(
         || waiting(store.bot_messages_for(target)?).next().is_some())
 }
 
-/// 送り先にためた発言を、渡す順（`next_in`）に並べる。bot の発言は、その `after_seq` までの利用者の発言のあと。
+/// 送り先にためた発言を、渡す順（`next_in`）に並べる。bot の発言は、その `after_seq` までの利用者の発言のあと。渡そうと
+/// した発言には、その状態を添える（#90）。
 pub(super) fn list_in(
     store: &dyn deck_store::DeckStore,
     target: &QueueTarget,
 ) -> Result<Vec<QueuedMessage>, StoreError> {
+    let marks = marks_of(store, std::iter::once(target))?;
     let mut listed: Vec<((i64, i64), QueuedMessage)> = store
         .queue_rows(target)?
         .into_iter()
-        .map(|row| ((row.seq, 0), view(row.record)))
+        .map(|row| {
+            let mark = marks.get(&user_ref(&row.record));
+            ((row.seq, 0), with_mark(view(row.record), mark))
+        })
         .collect();
-    listed.extend(
-        waiting(store.bot_messages_for(target)?)
-            .map(|bot| ((bot.after_seq, bot.seq), bot_view(bot))),
-    );
+    listed.extend(waiting(store.bot_messages_for(target)?).map(|bot| {
+        let mark = marks.get(&bot_ref(&bot));
+        ((bot.after_seq, bot.seq), with_mark(bot_view(bot), mark))
+    }));
     listed.sort_by_key(|(order, _)| *order);
     Ok(listed.into_iter().map(|(_, message)| message).collect())
 }
@@ -1042,5 +1164,156 @@ mod tests {
         assert!(lock(&service.queue_retry).next.is_empty());
         let left = lock(&service.inner).store.queued_messages(&target);
         assert_eq!(left.unwrap(), [waiting]);
+    }
+
+    fn png() -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(8, 8)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    /// 画像を1枚添えた、`id` への発言。画像の ID も返す。
+    fn with_image(service: &Service, id: &str, target: &QueueTarget) -> (QueuedRecord, String) {
+        let query = AttachmentUploadQuery {
+            idempotency_key: IdempotencyKey(format!("up-{id}")),
+        };
+        let image = service.upload_attachment(query, "image/png", &png());
+        let image = image.unwrap().id;
+        let request = SendRequest {
+            text: "見て".into(),
+            attachments: vec![image.clone()],
+            interrupt: false,
+            idempotency_key: IdempotencyKey(format!("send-{id}")),
+        };
+        let record = QueuedRecord {
+            id: QueuedMessageId(id.into()),
+            target: target.clone(),
+            text: service
+                .prepare_attachments(&request)
+                .unwrap()
+                .text(&request.text),
+            queued_at: service.clock.now(),
+        };
+        (record, image.0)
+    }
+
+    /// 自動の片付けは、渡したかもしれない発言（#90）を残す。返す数・画像の印・画面の人の印は、消えた分だけ変わる。
+    #[test]
+    fn cleanups_leave_a_message_that_may_have_been_handed() {
+        use super::super::checkpoints::tests;
+        type Cleanup = fn(&Service, &SessionId) -> Option<usize>;
+        // 利用者の発言も消すものには、消した発言の画像に「添えた」印が残るかを書く。
+        let cleanups: [(Cleanup, Option<bool>); 5] = [
+            (
+                |s, id| {
+                    s.drop_queue(&QueueTarget::Session(id.clone()))
+                        .map(|()| None)
+                        .unwrap()
+                },
+                Some(false),
+            ),
+            (
+                |s, id| {
+                    s.clear_queue(&QueueTarget::Session(id.clone()))
+                        .map(|()| None)
+                        .unwrap()
+                },
+                Some(true),
+            ),
+            (
+                |s, _| s.drop_bot_messages_to_ended().map(|()| None).unwrap(),
+                None,
+            ),
+            (
+                |s, id| s.drop_waiting_resume(id).map(|()| None).unwrap(),
+                None,
+            ),
+            (
+                |s, id| s.drop_waiting_bot_messages(id).map(Some).unwrap(),
+                None,
+            ),
+        ];
+        for (at, (cleanup, users)) in cleanups.into_iter().enumerate() {
+            for marked in ["u1", "u2", "b1", "b2", ""] {
+                for end in [None, Some(false), Some(true)] {
+                    let what = format!("{at} {marked} {end:?}");
+                    let home = tempfile::tempdir().unwrap();
+                    let service = tests::service(home.path());
+                    let id = tests::work_session(&service, home.path());
+                    let target = QueueTarget::Session(id.clone());
+                    let mut session = service.owned_session(&id).unwrap();
+                    session.state = SessionState::Done;
+                    let rows = ["u1", "u2"].map(|name| with_image(&service, name, &target));
+                    let bots = ["b1", "b2"].map(|name| NewBotMessage {
+                        id: QueuedMessageId(name.into()),
+                        text: super::super::revive::RESUME_TEXT.into(),
+                        target: target.clone(),
+                        ..bot(1, 1, BotMessageState::Waiting).message
+                    });
+                    let now = service.clock.now();
+                    let mut inner = lock(&service.inner);
+                    let event = DeckEvent::SessionUpdated(session);
+                    service.record(&mut inner, now, event).unwrap();
+                    for (row, image) in &rows {
+                        inner.store.put_queued_message(row).unwrap();
+                        lock(&service.queue_retry).by_person.insert(row.id.clone());
+                        // 渡したものは印を付けるか、取り消したものは印を外すかを見る。
+                        if users == Some(false) {
+                            service.attachments.mark_sent(image).unwrap();
+                        }
+                    }
+                    inner.store.put_bot_messages(&bots).unwrap();
+                    if !marked.is_empty() {
+                        let queue = match marked.starts_with('u') {
+                            true => MessageQueue::User,
+                            false => MessageQueue::Bot,
+                        };
+                        let id = QueuedMessageId(marked.into());
+                        let message = MessageRef { queue, id };
+                        let attempt = deck_store::Attempt {
+                            generation: "g".into(),
+                            attempt: "a".into(),
+                        };
+                        let store = &mut inner.store;
+                        let started = store.start_message(now, &message, &attempt).unwrap();
+                        assert!(started.is_some());
+                        let why = String::new();
+                        let end = end.map(|refused| match refused {
+                            true => deck_store::MessageEnd::Rejected(why),
+                            false => deck_store::MessageEnd::Unknown(why),
+                        });
+                        if let Some(end) = end {
+                            let ended = store.finish_message(now, &message, &attempt, &end);
+                            assert!(ended.unwrap());
+                        }
+                    }
+                    drop(inner);
+
+                    let count = cleanup(&service, &id);
+                    let listed = list_in(lock(&service.inner).store.as_ref(), &target).unwrap();
+                    let left: Vec<String> = listed.into_iter().map(|m| m.id.0).collect();
+                    let stays =
+                        |name: &&str| *name == marked || (name.starts_with('u') && users.is_none());
+                    let expected: Vec<&str> =
+                        ["u1", "u2", "b1", "b2"].into_iter().filter(stays).collect();
+                    assert_eq!(left, expected, "{what}");
+                    let bots_left = left.iter().filter(|name| name.starts_with('b')).count();
+                    assert!(count.is_none_or(|count| count == 2 - bots_left), "{what}");
+                    for (row, image) in &rows {
+                        let kept = left.contains(&row.id.0);
+                        let person = lock(&service.queue_retry).by_person.contains(&row.id);
+                        assert_eq!(person, kept, "{what}");
+                        let sent = match (users, kept) {
+                            (None, _) => false,
+                            (Some(delivered), false) => delivered,
+                            (Some(delivered), true) => !delivered,
+                        };
+                        assert_eq!(service.attachments.is_sent(image), sent, "{what}");
+                    }
+                }
+            }
+        }
     }
 }

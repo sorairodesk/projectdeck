@@ -90,7 +90,7 @@ pub struct ResendQueuedMessageRequest {
 /// - `PUT` [`queue_paths::message`]（[`UpdateQueuedMessageRequest`]）→ [`QueuedMessage`]。書き直す。
 /// - `DELETE` [`queue_paths::message`] → [`QueuedMessage`]（取り消した発言）。
 /// - `POST` [`queue_paths::resend`]（[`ResendQueuedMessageRequest`]）→ [`QueuedMessage`]。`rejected` か `unknown` の発言を、
-///   もう一度送る（#90）。今のサービスにはまだない。
+///   もう一度送る（#90）。返事を待っている発言と、もう続きを送れない会話への発言は `conflict`。
 ///
 /// 書き直しと取り消しは、もう渡したか取り消した発言には `not_found` を返す。送るのは今までどおり
 /// `POST /v2/sessions/{session}/messages` と `POST /v2/coordinators/{coordinator}/messages` で、

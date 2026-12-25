@@ -845,6 +845,26 @@ fn send_queue_routes() -> Router<Arc<Service>> {
         })
         .await
     }
+    async fn resend(
+        State(service): State<Arc<Service>>,
+        UrlPath(id): UrlPath<String>,
+        headers: HeaderMap,
+        payload: Body,
+    ) -> Response {
+        let payload = match read_limited(payload, &headers, JSON_BODY_MAX).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(JSON_BODY_MAX))
+                });
+            }
+        };
+        blocking(service, move |s| {
+            let request = body(&headers, &payload)?;
+            json(s.resend_queued_message(&QueuedMessageId(id), &request)?)
+        })
+        .await
+    }
 
     Router::new()
         .route(queue_paths::SESSION_TEMPLATE, get(list_session))
@@ -853,6 +873,7 @@ fn send_queue_routes() -> Router<Arc<Service>> {
             queue_paths::MESSAGE_TEMPLATE,
             axum::routing::put(update).delete(cancel),
         )
+        .route(queue_paths::RESEND_TEMPLATE, axum::routing::post(resend))
 }
 
 /// エージェントの実行の記録（[`deck_api::trace_paths`]、#160）。読み取りだけ。今は Web 版だけが使い、
