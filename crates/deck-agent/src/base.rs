@@ -336,6 +336,13 @@ pub enum AgentError {
     DeliveryUnknown,
     /// 前の書き込みが届いたか分からないままなので、書かなかった。この発言は届いていない（#773）。
     InputStuck,
+    /// Codex の起動の枠が空いていない。順番待ちにはしない（#90）。
+    NoSlot,
+    /// Codex の枠を、手の空いているセッションか、本人の答えを待つセッションだけが持っている。Deck は止めないので、待っても空くとは
+    /// 限らない。
+    SlotHeldIdle(Vec<SessionId>),
+    /// Codex の枠が1つもない設定。待っても起こせない。
+    CodexDisabled,
 }
 
 impl fmt::Display for AgentError {
@@ -373,6 +380,18 @@ impl fmt::Display for AgentError {
             AgentError::InputStuck => f.write_str(
                 "前の入力が claude に届いたか分からないままなので、送らなかった。続けるなら、このセッションを止める",
             ),
+            AgentError::NoSlot => {
+                f.write_str("Codex の実行枠が空いていない。ほかの作業が終わってからやり直す")
+            }
+            AgentError::SlotHeldIdle(held) => {
+                let held: Vec<&str> = held.iter().map(|id| id.0.as_str()).collect();
+                write!(
+                    f,
+                    "Codex の実行枠を、発言か答えを待っているセッションが持っている（{}）。続けるか、終わらせてからやり直す",
+                    held.join("、")
+                )
+            }
+            AgentError::CodexDisabled => f.write_str("Codex の実行枠がない設定になっている"),
         }
     }
 }
@@ -488,6 +507,8 @@ pub trait AgentRuntime: Send {
     /// 待機中で、最後の動きから `min_idle_secs` たっていれば、プロセスだけを終わらせる（#773）。終わらせたら
     /// `true`。セッションは残り、次の送信で続きから起きる。処理中・確認待ち・答え待ち・届いたか分からない
     /// 書き込みのある実行は終わらせない。結果は停止の証拠にしない（証拠は停止ポートから取る）。
+    ///
+    /// Codex はプロセスだけを止められないので、会話に終わりを頼み、待たずに `false` を返す（#90）。
     fn stop_if_idle(
         &mut self,
         _session: &SessionId,
@@ -510,6 +531,8 @@ pub trait AgentRuntime: Send {
     /// 権限の確認の `AttentionResolved` は deck-agent が出す（答えたとき、中断やプロセスの終了で
     /// 取り下げたとき）。deck-service は自分で `AttentionResolved` を作らず、この出来事を記録する。
     /// [`ApprovalSender`] で答えた分と期限にした分は出ない（答えを保存した側が記録する）。
+    ///
+    /// [`crate::ProcessPool`] の Codex では、`Ok` は「終わりを頼んだ」（[`Self::begin_close`]）。
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError>;
     /// 終わりを頼むだけで、待たない。終わったことは、出来事（`Done`・`Failed`）で知らせる。待たない終わらせ方を持たない
     /// 実装（Claude）は、[`Self::close`] と同じ。
