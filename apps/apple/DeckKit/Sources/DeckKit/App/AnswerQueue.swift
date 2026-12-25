@@ -6,11 +6,13 @@ import Foundation
 /// - つながったとき・アプリを前に戻したとき・15秒おきに、待った順に1件ずつ送る。前の答えが送れなければ、
 ///   後ろの答えは追い越さない。
 /// - 送り直しは同じ冪等キーで送るので、前に届いていても二重には届かない。
-/// - 待っている間に判断待ちが閉じていたら、その答えは「届かなかった」として知らせる。
+/// - 待っている間に判断待ちが閉じていたら、その答えは「使われなかった」として知らせる。
 public struct QueuedAnswer: Codable, Sendable, Equatable, Identifiable {
     /// 答える判断待ち。
     public let attention: AttentionId
     public var answer: AttentionAnswer
+    /// 答えたときに見ていた版と選んだ答え。版を確かめる確認のときだけ持つ（#90）。前の版のアプリが残した列にはない。
+    public var approval: ApprovalRef?
     /// 送るときの冪等キー。答えを変えたら新しくする。
     public var key: IdempotencyKey
     /// 待ち始めた時刻。
@@ -23,11 +25,12 @@ public struct QueuedAnswer: Codable, Sendable, Equatable, Identifiable {
     public var id: AttentionId { attention }
 
     public init(
-        attention: AttentionId, answer: AttentionAnswer, key: IdempotencyKey, queuedAt: Date, title: String,
-        label: String
+        attention: AttentionId, answer: AttentionAnswer, approval: ApprovalRef?, key: IdempotencyKey, queuedAt: Date,
+        title: String, label: String
     ) {
         self.attention = attention
         self.answer = answer
+        self.approval = approval
         self.key = key
         self.queuedAt = queuedAt
         self.title = title
@@ -35,12 +38,12 @@ public struct QueuedAnswer: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// 待ち行列から送ったが、受け付けられなかった答え。画面で知らせ、利用者が消すまで残す。
+/// 待ち行列から送ったが、使われなかった答え。画面で知らせ、利用者が消すまで残す。
 public struct UndeliveredAnswer: Sendable, Equatable, Identifiable {
     public let attention: AttentionId
     public let title: String
     public let label: String
-    /// 届かなかった理由。
+    /// 使われなかった理由。
     public let reason: String
 
     public var id: AttentionId { attention }
@@ -72,14 +75,16 @@ public struct AnswerQueue: Codable, Sendable, Equatable {
     }
 
     /// 待ち行列に入れる。同じ判断待ちの答えがもう待っていれば、並びはそのままで答えを差し替える。
-    /// 答えが変わったときは、渡した新しい鍵にする（前の答えと同じ鍵で別の答えを送らない）。
+    /// 答えか見ていた版が変わったときは、渡した新しい鍵にする（前の答えと同じ鍵で別の答えを送らない）。
     public mutating func enqueue(
-        _ item: AttentionItem, answer: AttentionAnswer, key: IdempotencyKey, now: Date
+        _ item: AttentionItem, answer: AttentionAnswer, approval: ApprovalRef?, key: IdempotencyKey, now: Date
     ) {
-        let label = Presentation.answerLabel(answer, options: item.options)
+        let label = approval?.choice == .cancel
+            ? PermissionButtons.denyAndStop : Presentation.answerLabel(answer, options: item.options)
         if let index = items.firstIndex(where: { $0.attention == item.id }) {
-            if items[index].answer != answer {
+            if items[index].answer != answer || items[index].approval != approval {
                 items[index].answer = answer
+                items[index].approval = approval
                 items[index].key = key
                 items[index].label = label
             }
@@ -87,7 +92,7 @@ public struct AnswerQueue: Codable, Sendable, Equatable {
         }
         items.append(
             QueuedAnswer(
-                attention: item.id, answer: answer, key: key, queuedAt: now,
+                attention: item.id, answer: answer, approval: approval, key: key, queuedAt: now,
                 title: Presentation.attentionTitle(item), label: label))
     }
 
@@ -106,7 +111,7 @@ public enum QueuedAnswerOutcome: Sendable, Equatable {
     /// 受け付けられなかった（判断待ちが閉じていた、ないなど）。外して、理由を知らせる。
     case rejected(reason: String)
     /// 戻し方がないので選んで進められないと断られた（`rollback_needed`、#668）。外して、判断待ちの欄で
-    /// 選べない理由と取り下げて聞き直す道を出す。判断待ちは開いたままなので、届かなかったとは知らせない。
+    /// 選べない理由と取り下げて聞き直す道を出す。判断待ちは開いたままなので、使われなかったとは知らせない。
     case rollbackNeeded
 
     /// 送ったときの失敗を、待ち行列の扱いに分ける。

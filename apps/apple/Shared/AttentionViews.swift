@@ -50,8 +50,10 @@ struct AttentionListView: View {
                     summary(item)
                 }
                 .swipeActions {
-                    Button("取り下げ", role: .destructive) {
-                        Task { await model.answer(item, with: .dismiss(DismissAnswer(reason: nil))) }
+                    if item.canDismiss {
+                        Button("取り下げ", role: .destructive) {
+                            Task { await model.answer(item, with: .dismiss(DismissAnswer(reason: nil))) }
+                        }
                     }
                 }
                 if item.kind == .permission, let request = item.permission {
@@ -64,7 +66,11 @@ struct AttentionListView: View {
         }
         Section {
         } footer: {
-            Text(open.isEmpty ? "判断待ちはありません。" : "左にスワイプすると「取り下げ」。")
+            if open.isEmpty {
+                Text("判断待ちはありません。")
+            } else if open.contains(where: \.canDismiss) {
+                Text("左にスワイプすると「取り下げ」。")
+            }
         }
     }
 
