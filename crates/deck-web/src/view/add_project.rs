@@ -187,6 +187,8 @@ pub fn AddProjectPage(shared: Shared) -> impl IntoView {
                     on:input=change_fn(move |ev| {
                         let value = event_target_value(&ev);
                         form.update(|f| f.repo = value);
+                        // 前の文の「足せます」を、違うリポジトリの横に残さない。
+                        adding.said.set(String::new());
                     })
                 />
             </label>
@@ -352,9 +354,19 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
     }
 }
 
-/// 描き直したあとで、焦点を移す。
+/// 描き直したあとで、「この企画を外す」の中の焦点を移す。返事を待つ間にほかの欄へ移っていたら、奪わない。
 fn focus(selector: &'static str) {
     request_animation_frame(move || {
+        let away = document().active_element().is_some_and(|at| {
+            let inside = at.closest("body, [data-ui=remove-project-panel]");
+            inside
+                .ok()
+                .flatten()
+                .is_none_or(|own| own.tag_name() == "BODY" && at.tag_name() != "BODY")
+        });
+        if away {
+            return;
+        }
         let found = document().query_selector(selector).ok().flatten();
         if let Some(element) = found.and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
             let _ = element.focus();
@@ -433,7 +445,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
             <p class="hint">
                 "この企画は外してあります。同じリポジトリを"
                 <a href=route::NEW_PROJECT_HREF>"企画を足す画面"</a>
-                "で足し直すと、続きになります。"
+                "で足し直すと、続きになります。設定のファイルの企画が同じリポジトリを使っている間は、足し直せません。"
             </p>
         }
         .into_any(),
@@ -468,7 +480,8 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
                         type="button"
                         class="danger"
                         data-ui="remove-project-confirm"
-                        // ダブルクリックの2つ目は、確かめを読んでいないので数えない。
+                        // ダブルクリックの2つ目と、Enter の押し続けは、確かめを読んでいないので数えない。
+                        on:keydown=move |ev| if ev.repeat() { ev.prevent_default() }
                         on:click=click_fn(move |ev| if ev.detail() <= 1 { remove() })
                     >
                         {move || if busy.get() { "外しています…" } else { "もう一度押すと外します" }}

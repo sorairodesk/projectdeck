@@ -186,6 +186,7 @@ pub fn added_band(
     let project = registered(registry, id)?;
     let listed = snapshot.works.iter().any(|w| &w.work.project == id);
     let waited = project.added_at.secs_until(now);
+    // 取得の時刻は、画面が全体を取り直したときに届く（成功が続く間は出来事にならない）。
     // 足したあとに取得が済んでいれば、開いた Issue のないリポジトリ。
     let fetched = snapshot.sources.iter().any(|source| {
         source.source == SourceKind::GitHub
@@ -204,7 +205,7 @@ pub fn added_band(
 pub enum Removal {
     /// 押せる。
     Open,
-    /// 画面から足したが、設定のファイルの企画に負けて使っていない。わけを添えて、押せる。
+    /// 画面から足したが、設定のファイルの企画に負けるなどで使っていない。わけを添えて、押せる。
     Unused(String),
     /// 画面から足した企画だが、いまは外せないわけがある。
     Closed(String),
@@ -219,10 +220,10 @@ pub enum Removal {
 pub fn removal(registry: &ProjectRegistry, id: &ProjectId) -> Removal {
     let same = |other: &str| other.eq_ignore_ascii_case(&id.0);
     let mut unused = registry.unused.iter();
-    let unused = unused.find(|item| item.config_wins && same(&item.id));
+    let unused = unused.find(|item| same(&item.id));
     if registry.config_projects.iter().any(|own| same(&own.0)) {
         return Removal::Config {
-            also_added: unused.is_some(),
+            also_added: unused.is_some_and(|item| item.config_wins),
         };
     }
     // 記録を読めなければ、足した企画かも分からない。
@@ -546,7 +547,7 @@ mod tests {
             of(&registry),
             Removal::Unused("設定のファイルが勝つ".into())
         );
-        registry.unused[0].config_wins = false;
+        registry.unused.clear();
         assert_eq!(of(&registry), Removal::Neither);
     }
 

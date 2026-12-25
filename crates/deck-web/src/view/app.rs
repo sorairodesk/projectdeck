@@ -26,6 +26,14 @@ pub fn App(shared: Shared) -> impl IntoView {
 
     view! {
         <DecisionBand shared=shared />
+        <Show when=move || board.with(Option::is_some)>
+            <div class="page-head deck-head" data-ui="deck-head">
+                <h1 class="crumb">"Deck"</h1>
+                <span class="weak">{move || format!("企画 {} · Active", active.with(Vec::len))}</span>
+                <AttentionBudgetLine shared=shared />
+                <a class="button deck-add" href=route::NEW_PROJECT_HREF data-ui="deck-add-project">"企画を足す"</a>
+            </div>
+        </Show>
         {move || match board.get() {
             None => view! { <Loading /> }.into_any(),
             Some(Board { active, inactive }) if active.is_empty() && inactive.is_empty() => {
@@ -42,14 +50,6 @@ pub fn App(shared: Shared) -> impl IntoView {
             }
             Some(_) => ().into_any(),
         }}
-        <Show when=move || board.with(Option::is_some)>
-            <div class="page-head deck-head" data-ui="deck-head">
-                <h1 class="crumb">"Deck"</h1>
-                <span class="weak">{move || format!("企画 {} · Active", active.with(Vec::len))}</span>
-                <AttentionBudgetLine shared=shared />
-                <a class="button deck-add" href=route::NEW_PROJECT_HREF data-ui="deck-add-project">"企画を足す"</a>
-            </div>
-        </Show>
         // ピンの付け外しの読み上げ。プレートの一覧の外に置き、並びが変わっても消えないようにする。
         <PinStatus />
         <ul class="plates" aria-label="企画">

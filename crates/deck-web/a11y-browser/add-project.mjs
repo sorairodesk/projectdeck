@@ -242,6 +242,7 @@ async function main() {
       await page.getByText("リポジトリを変えたので、もう一度確かめてください。").waitFor();
       assert.ok(await addButton(page).isDisabled());
       assert.equal(await page.locator('[data-ui="add-project-result"]').count(), 0);
+      assert.equal(await page.locator('[data-ui="add-project-said"]').textContent(), "");
       await button(page, "確かめる").click();
       await page.getByText(refused).waitFor();
       await said(page, "確かめました。このリポジトリは足せません。");
@@ -281,6 +282,10 @@ async function main() {
         const { page, errors } = await open("#/", { ...look, none: true });
         await page.getByRole("link", { name: "最初の企画を足す" }).waitFor();
         await sound(page, `企画がないとき ${look.name}`);
+        // 右上の道具は本文に重ねて置いてあるので、案内の文と重ならないことを見る。
+        const box = (at) => page.locator(at).boundingBox();
+        const [tools, hint] = [await box(".top-end"), await box('[data-ui="deck-empty-hint"]')];
+        assert.ok(hint.y >= tools.y + tools.height || hint.x + hint.width <= tools.x, `案内と右上の道具が重なる ${look.name}`);
         await shot(page, `empty-${look.name}`);
         const link = look.mobile ? page.locator('[data-ui="deck-add-project"]') : page.locator('[data-ui="nav-add-project"]');
         await link.click();
@@ -351,8 +356,12 @@ async function main() {
       await first.waitFor();
       await page.keyboard.press("Tab");
       await onFocus(first);
-      await page.keyboard.press("Enter");
+      // Enter を押し続けても、確かめを読む前には外さない。
+      await page.keyboard.down("Enter");
       await onFocus(again);
+      for (let n = 0; n < 5; n += 1) await page.keyboard.down("Enter");
+      await page.keyboard.up("Enter");
+      assert.deepEqual(sent, []);
       await page.keyboard.press("Tab");
       await onFocus(button(panel, "やめる"));
       await page.keyboard.press("Enter");
