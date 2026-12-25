@@ -45,11 +45,6 @@ pub(super) fn is_leaving(session: &AgentSession) -> bool {
         )
 }
 
-/// 指示メモは、Codex の会話へはまだ送らない（#90）。
-pub(super) fn takes_no_bot_messages(session: &AgentSession) -> bool {
-    session.provider == Provider::Codex
-}
-
 /// `guarded` のどれかと重なれば、先に当たったものの文で断る。
 pub(crate) fn refuse_guarded(guarded: &[GuardedDirs], dir: &Path) -> Result<(), String> {
     match guarded.iter().find(|guard| overlaps(&guard.dirs, dir)) {

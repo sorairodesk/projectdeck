@@ -128,14 +128,39 @@ impl Service {
         if person {
             self.note_person_row(runtime, id, added);
         }
-        // 発言はもう受けたので、ここの失敗では断らない。
+        self.took_from_user(runtime, id);
+        Ok(outcome)
+    }
+
+    /// 画面の指示メモを、利用者の発言として、Codex の会話の順番待ちに入れる。再送の鍵は、呼ぶ側が見ている。
+    pub(super) fn send_note_to_codex(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        text: &str,
+    ) -> Result<SendOutcome, ApiError> {
+        self.ensure_codex_listens(&self.owned_session(id)?)?;
+        self.ensure_not_restoring(id)?;
+        let key = IdempotencyKey(text.to_owned());
+        let row = self.queue_row(QueueTarget::Session(id.clone()), text, &key);
+        let accepted = lock(&self.inner)
+            .store
+            .accept_message(&NewMessage::User(row), None)?;
+        if accepted == Accepted::Ended {
+            return Err(unresumable_session());
+        }
+        self.took_from_user(runtime, id);
+        Ok(queued())
+    }
+
+    /// 利用者の発言を受けた後、渡せれば渡す。発言はもう受けたので、ここの失敗では断らない。
+    fn took_from_user(&self, runtime: &mut dyn AgentRuntime, id: &SessionId) {
         if let Err(error) = self.user_moved(id) {
             eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
         }
-        self.deliver_next(runtime, &target);
+        self.deliver_next(runtime, &QueueTarget::Session(id.clone()));
         // 渡した会話を、すぐ「作業中」と見せる。
         self.pump_locked(runtime);
-        Ok(outcome)
     }
 
     /// 手が空いていて、今渡せば受け取れる Codex の世代。
@@ -973,6 +998,9 @@ mod tests {
         lock(&desk.service.restoring).insert(dir.clone());
         let refused = desk.try_say("b").unwrap_err();
         assert_eq!(refused.hint, Some(ApiErrorHint::RetryLater));
+        let (service, id) = (&desk.service, desk.id.clone());
+        let refused = service.send_note_to_codex(&mut desk.runtime, &id, "n");
+        assert_eq!(refused.unwrap_err().hint, Some(ApiErrorHint::RetryLater));
         desk.deliver();
         assert_eq!(desk.rows(), [unsent("a")]);
         lock(&desk.service.restoring).remove(&dir);

@@ -14,6 +14,7 @@ use crate::dot::set_up_dot;
 use crate::limit_update::CI_FAILED;
 use crate::send_queue::marks::put;
 use crate::start_queue::wait_after_done;
+use crate::ui_pick::{pick_in_deck, to_track};
 
 type Rows = Vec<(String, Option<String>)>;
 
@@ -503,6 +504,34 @@ async fn an_automatic_start_never_waits_inside_codex() {
         assert!(started.session.is_some_and(|new| new != id), "{case}");
         assert_eq!((d.codex_starts(), d.claude_starts()), (1, 1), "{case}");
     }
+}
+
+/// 画面の指示メモは、利用者の発言として1回だけ渡る。bot の停止中でも渡り、「bot の仕事を受けた」とは残さない。
+#[tokio::test]
+async fn a_ui_note_goes_as_a_message_of_the_user() {
+    let disk = Disk::new("send-note");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    pick_in_deck(&d.h).await;
+    pause(&d.h.service);
+    d.h.service.bot_drive().unwrap();
+    let request = to_track("note", &card_of(&d.h.state().await, 1).track.id);
+    for _ in 0..2 {
+        let note: UiNote = read(d.h.post("/v2/projects/p/ui-notes", &request).await).await;
+        let NoteDelivery::Sent(sent) = note.delivery else {
+            panic!("{note:?}")
+        };
+        assert_eq!((sent.session, sent.queued), (id.clone(), true));
+    }
+    // 手が空いていれば、次の取り出しを待たずに渡し、すぐ「作業中」と見せる。
+    assert_eq!(d.session(&id).await.state, SessionState::Working);
+    d.wait("受け付け", || d.rows(&id).is_empty());
+    world.finish(1);
+    d.until(&id, SessionState::Idle).await;
+    d.idle_for_minutes();
+    assert_eq!(world.turns().len(), 1);
+    assert_eq!(d.said(&id).await, world.turns());
+    assert!(world.turns()[0].contains("余白を詰める") && !d.took_bot_work());
 }
 
 /// 「bot の仕事を受けた」か、渡す印を書けなければ、印を残さずに待ち、30秒たってからやり直す。

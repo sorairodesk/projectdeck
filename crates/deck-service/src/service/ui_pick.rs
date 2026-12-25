@@ -13,7 +13,7 @@ use deck_agent::{AgentRuntime, ImageInput};
 use deck_api::*;
 use deck_store::{PickImage, StoredState};
 
-use super::executor_guard::takes_no_bot_messages;
+use super::executor_guard::is_leaving;
 use super::tracks::track_session_ids;
 use super::{Service, agent_error, conflict, held_sessions, stored_project, upstream};
 use crate::coordinator::{coordinator_id, dot_name};
@@ -27,9 +27,11 @@ const UNRECORDED: &str = "送信の結果が記録されていない（サービ
 const NO_WORK_SESSION: &str = "この Track で動いている作業セッションがない";
 /// 送り先の Track を送る前に失ったときの理由。
 const TRACK_GONE: &str = "送り先の Track がしまわれたか、なくなった";
+/// 送り先が Codex で、画像を添えてあるときの理由。
+const NO_IMAGES: &str = "Codex の会話には画像を渡せない。画像を外して送り直す";
 /// 送れなかった理由のうち、トークンなしで通した要求（mod の画面）にもそのまま見せる、決まった文。
 /// ほかの理由（エージェントの起動や入出力の失敗の文）は、パスなどを含みうるので伏せる（#108）。
-const SHOWN_DELIVERY_ERRORS: [&str; 3] = [UNRECORDED, NO_WORK_SESSION, TRACK_GONE];
+const SHOWN_DELIVERY_ERRORS: [&str; 4] = [UNRECORDED, NO_WORK_SESSION, TRACK_GONE, NO_IMAGES];
 /// トークンなしで通した要求に、伏せた理由の代わりに見せる文。
 const HIDDEN_DELIVERY_ERROR: &str = "送れなかった（理由は Deck の画面で確かめる）";
 /// 指示メモの Issue の作る先が決まらないときの文の始め。トークンなしで通した要求には、ここまでを
@@ -212,7 +214,7 @@ fn image_ref(id: PickImageId, image: &PickImage) -> Result<PickImageRef, ApiErro
 
 /// Track の作業セッションのうち、指示メモを送る相手。Deck が持っている（プロセスが動いているか、
 /// 止めてあって次の送信で起こせる）作業用のセッションのうち、最後の観測が新しいものを選ぶ。
-/// なければ `None` で、新しいセッションは起動しない。発言を渡せない Codex の会話は選ばない。
+/// なければ `None` で、新しいセッションは起動しない。もう終わる Codex の会話は選ばない。
 fn track_work_session(
     state: &StoredState,
     track: &Track,
@@ -224,7 +226,7 @@ fn track_work_session(
         .iter()
         .filter(|s| bound.contains(&s.id) && held.contains(&s.id))
         .filter(|s| s.role == Some(SessionRole::Work) && s.ownership.accepts_send())
-        .filter(|s| !takes_no_bot_messages(s))
+        .filter(|s| !is_leaving(s))
         .max_by(|a, b| {
             let seen = |s: &AgentSession| s.observed.as_ref().map(|o| o.at);
             seen(a).cmp(&seen(b)).then_with(|| a.id.cmp(&b.id))
@@ -695,6 +697,18 @@ impl Service {
                     track_work_session(&state, track, &held)
                         .ok_or_else(|| conflict(NO_WORK_SESSION))?
                 };
+                if self.owned_session(&session)?.provider == Provider::Codex {
+                    if !images.is_empty() {
+                        return Err(conflict(NO_IMAGES));
+                    }
+                    let text = message(note);
+                    let outcome = self.send_note_to_codex(runtime, &session, &text)?;
+                    return Ok(NoteSent {
+                        session,
+                        turn_id: outcome.turn_id,
+                        queued: outcome.queued,
+                    });
+                }
                 // 作業フォルダの worktree をチェックポイントへ戻している間は送らない。
                 self.ensure_not_restoring(&session)?;
                 // ドレインの間は渡さずにためる。画像は順番待ちに入らないので断る。

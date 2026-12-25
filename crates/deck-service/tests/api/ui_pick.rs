@@ -50,9 +50,14 @@ impl Harness {
 /// 企画 p の画面を、Deck の Web にした状態。
 async fn pick_harness() -> Harness {
     let h = harness();
+    pick_in_deck(&h).await;
+    h
+}
+
+/// Deck の Web で指示メモを書けるようにする。
+pub(crate) async fn pick_in_deck(h: &Harness) {
     let request = pick_mod(true, vec![PageMatch::DeckWeb]);
     let _: ProjectMod = read(h.set_pick_mod("p", &request).await).await;
-    h
 }
 
 /// 企画 p と q を持つ状態。p は Deck の Web。
@@ -682,7 +687,7 @@ fn session_on_track(role: SessionRole, track: &TrackId, k: &str) -> StartSession
     }
 }
 
-fn to_track(k: &str, track: &TrackId) -> CreateUiNoteRequest {
+pub(crate) fn to_track(k: &str, track: &TrackId) -> CreateUiNoteRequest {
     CreateUiNoteRequest {
         destination: ChannelRef::Track(track.clone()),
         ..note_request(k)
@@ -805,10 +810,14 @@ async fn ui_note_goes_to_the_latest_work_session_of_the_track() {
     );
 }
 
-/// 指示メモは、観測が新しくても Codex へは送らない。Claude がいなければ送れないと示し、版の切り替えの間もためない（#90）。
+/// 指示メモは、作業しているのが Codex でも、その順番待ちに入れる。渡せない画像は、わけを言って断る。版の切り替えの準備中は
+/// 断り、もう終わる Codex は選ばない。どれも、行を残さない（#90）。
 #[tokio::test]
-async fn ui_note_never_goes_to_codex() {
+async fn ui_note_reaches_a_codex_that_goes_on() {
     let h = pick_harness().await;
+    let app = "http://app.example:3000";
+    let pages = pick_mod(true, vec![PageMatch::DeckWeb, url_page(app, "/works")]);
+    let _: ProjectMod = read(h.set_pick_mod("p", &pages).await).await;
     let track: Track = read(h.post("/v2/tracks", &new_track("余白", vec![], "t1")).await).await;
     let mut ids = Vec::new();
     for k in ["claude", "codex"] {
@@ -817,31 +826,56 @@ async fn ui_note_never_goes_to_codex() {
         let started: SessionResponse = read(h.post("/v2/sessions", &start).await).await;
         ids.push(started.session.id);
     }
-    let codex = crate::codex_messages::as_codex(&ids[1], SessionState::Idle);
-    h.emit(vec![codex]);
-    let place = ChannelRef::Track(track.id.clone());
-    for with_claude in [true, false] {
-        if !with_claude {
-            h.service.close_session(&ids[0]).unwrap();
-        }
-        let context = h.pick_context(DECK_PAGE).await;
-        let shown = context.destinations.iter().find(|d| d.channel == place);
-        assert_eq!(shown.unwrap().unavailable.is_none(), with_claude);
-        for draining in [false, true] {
-            if draining {
-                h.service.start_drain(600, false).unwrap();
-            }
-            let request = to_track(&format!("n-{with_claude}-{draining}"), &track.id);
-            let note: UiNote = read(h.post("/v2/projects/p/ui-notes", &request).await).await;
-            match &note.delivery {
-                NoteDelivery::Sent(sent) => assert!(with_claude && sent.session == ids[0]),
-                NoteDelivery::Failed(_) => assert!(!with_claude),
-            }
-        }
-        read::<serde_json::Value>(h.delete(deck_service::DRAIN_PATH).await).await;
-    }
-    assert!(h.sent_to(&ids[1]).is_empty());
+    let become_codex = |state| h.emit(vec![crate::codex_messages::as_codex(&ids[1], state)]);
+    become_codex(SessionState::Idle);
+    let post = async |k: &str, image: Option<&PickImageRef>| {
+        let mut request = to_track(k, &track.id);
+        request.pick.page.url = format!("{app}/works/1");
+        request.pick.image = image.cloned();
+        let note: UiNote = read(h.post("/v2/projects/p/ui-notes", &request).await).await;
+        note
+    };
+    let why = |note: &UiNote| match &note.delivery {
+        NoteDelivery::Failed(failed) => failed.error.clone(),
+        NoteDelivery::Sent(sent) => panic!("{sent:?}"),
+    };
+    let sent_to = |note: UiNote| match note.delivery {
+        NoteDelivery::Sent(sent) => sent.session,
+        NoteDelivery::Failed(failed) => panic!("{failed:?}"),
+    };
+
+    let upload = image_upload("i1", "image/png", small_png(7));
+    let image: PickImageRef = read(h.raw(upload).await).await;
+    let refused = post("image", Some(&image)).await;
+    assert!(why(&refused).contains("画像を外して送り直す"));
+    h.service.start_drain(600, false).unwrap();
+    let error = why(&post("drain", None).await);
+    assert!(error.contains("版の切り替え"), "{error}");
+    read::<serde_json::Value>(h.delete(deck_service::DRAIN_PATH).await).await;
     assert!(h.session_queue(&ids[1]).await.is_empty());
+
+    assert_eq!(sent_to(post("text", None).await), ids[1]);
+    let queued = h.session_queue(&ids[1]).await;
+    assert!(queued.len() == 1 && queued[0].contains("余白を詰める"));
+
+    become_codex(SessionState::Interrupted);
+    assert_eq!(sent_to(post("other", None).await), ids[0]);
+    h.service.close_session(&ids[0]).unwrap();
+    let place = ChannelRef::Track(track.id.clone());
+    let context = h.pick_context(DECK_PAGE).await;
+    let mut shown = context.destinations.iter();
+    let shown = shown.find(|d| d.channel == place).unwrap();
+    assert!(shown.unavailable.is_some());
+    assert_eq!(h.session_queue(&ids[1]).await.len(), 1);
+
+    // 画像のわけは、トークンのない画面にも見せる。
+    become_codex(SessionState::Idle);
+    let token = deck_service::ApiToken::new(&api_token()).unwrap();
+    h.service.enable_api_token(token).unwrap();
+    let calls = PickCalls { app: app.into() };
+    let again = calls.resend(&refused.id.0, "again", app);
+    let again: UiNote = read(h.raw(again).await).await;
+    assert_eq!(why(&again), why(&refused));
 }
 
 #[tokio::test]
