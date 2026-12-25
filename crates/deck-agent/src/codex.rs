@@ -1009,7 +1009,7 @@ impl CodexSession {
             }
             Call::TurnStart => {
                 let attempt = self.starting.take().unwrap_or_default();
-                // 断られたと言えるのは、相手がわけを返したときだけ。ほかの壊れた応答は、下で契約違反にする。
+                // 断られたと言えるのは、相手がエラーを返したときだけ。ほかの壊れた応答は、下で契約違反にする。
                 if frame.get("error").is_some_and(Value::is_object) {
                     // 動いたかもしれない発言を「断られた」とは言えない。どのターンの終わりを待てばよいかも分からない。
                     if attempt.moved() || self.current_turn.is_some() {
@@ -1227,10 +1227,9 @@ impl CodexSession {
         out: &mut SessionOutput,
     ) {
         let turn = params.get("turnId").and_then(Value::as_str);
-        let old = match turn {
-            Some(turn) => self.completed_turns.iter().any(|done| done == turn),
-            None => self.command_runs(params.pointer("/item/id").or(params.get("itemId"))),
-        };
+        // 終わったターンの記録は古いものから捨てるので、長く動くコマンドは、動いているものの記録でも見る。
+        let old = self.command_runs(params.pointer("/item/id").or(params.get("itemId")))
+            || turn.is_some_and(|turn| self.completed_turns.iter().any(|done| done == turn));
         let Some(attempt) = self.starting.as_mut().filter(|_| !old) else {
             return;
         };

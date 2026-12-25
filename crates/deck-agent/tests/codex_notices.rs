@@ -497,7 +497,17 @@ fn a_failure_after_any_movement_is_not_a_rejection() {
     let params = json!({ "threadId": "child", "turnId": "tu9", "item": item });
     s.note("item/completed", params);
     assert_eq!(told(&s.fail(call)), ["rejected a: no"]);
-    // 前のターンが裏に残したコマンドの終わりも。
+    // 前のターンが裏に残したコマンドの終わりも。古くて、終わったターンの記録から消えていても同じ。
+    let mut s = S::with_leftover();
+    for n in 0..70 {
+        let call = s.say("x");
+        s.accept(call, &format!("more{n}"));
+        s.completed("th1", &format!("more{n}"));
+    }
+    let call = s.say("b");
+    let output = json!({ "threadId": "th1", "turnId": "tu1", "itemId": "dev", "delta": "." });
+    s.note("item/commandExecution/outputDelta", output);
+    assert_eq!(told(&s.fail(call)), ["rejected b: no"]);
     for named in [false, true] {
         let mut s = S::with_leftover();
         let call = s.say("b");
@@ -512,7 +522,7 @@ fn a_failure_after_any_movement_is_not_a_rejection() {
     }
 }
 
-/// 断られたと言えるのは、相手がわけを返したときだけ。
+/// 断られたと言えるのは、相手がエラーを返したときだけ。
 #[test]
 fn a_broken_response_is_not_a_rejection() {
     for broken in [

@@ -277,7 +277,7 @@ pub trait ExecutorSession: Send {
     fn note_cli_version(&mut self, _version: String) {}
     /// 起動した直後に1回呼ぶ。
     fn started(&mut self, now: Timestamp) -> SessionOutput;
-    /// 発言を送る。返す値は (作業中だったので後で処理される, 出力)。
+    /// 発言を送る。返す値は (作業中だったので後で処理される, 出力)。Codex は、作業中なら断る。
     fn send(
         &mut self,
         text: &str,
