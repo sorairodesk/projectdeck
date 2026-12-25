@@ -1548,12 +1548,14 @@ async fn an_automatic_start_waits_for_a_guarded_folder() {
     assert_eq!(starts(&h, "続きの作業").len(), 1);
 }
 
-/// 利用者が Codex で作業している Issue は、送りもせず、2つ目も始めずに待ち、終わったら始める。Claude の会話も動いて
-/// いれば、そちらに送る（#90）。
+/// 利用者が Codex で作業している Issue は、送りもせず、2つ目も始めずに待ち、終わったら始める。手の空いた Claude の
+/// 会話が残っていても起こさない。Claude も動いていれば、そちらに送る（#90）。
 #[tokio::test]
 async fn an_automatic_start_waits_for_work_on_codex() {
-    use crate::codex_messages::as_codex;
-    for with_claude in [false, true] {
+    use crate::{codex_messages::as_codex, limit_move::in_state};
+    let claude = [None, Some(SessionState::Idle), Some(SessionState::Working)];
+    for claude in claude {
+        let with_claude = claude == Some(SessionState::Working);
         let h = harness_built(MemoryStore::default(), None, true, None);
         h.service.poll_works().unwrap();
         adopt(&h, &track_id(&h, 1).await, "adopt-1").await;
@@ -1569,8 +1571,9 @@ async fn an_automatic_start_waits_for_work_on_codex() {
         }
         // Codex の方を新しくして、動かしておく。
         h.emit(vec![as_codex(&open[1], SessionState::Working)]);
-        if !with_claude {
-            h.service.close_session(&open[0]).unwrap();
+        match claude {
+            Some(state) => h.emit(vec![in_state(&open[0], state)]),
+            None => h.service.close_session(&open[0]).map(drop).unwrap(),
         }
         wait_after_done(&h, 1).await;
         for _ in 0..3 {
@@ -1581,9 +1584,13 @@ async fn an_automatic_start_waits_for_work_on_codex() {
         assert_eq!(of(&open[1]), 0);
         assert!(starts(&h, "続きの作業").is_empty());
         let auto = card_of(&h.state().await, 1).track.auto_start.unwrap();
+        // 作業中の会話への分は、手が空くまで並んで待つ。
+        let waiting = h.session_queue(&open[0]).await.join("\n");
+        let told = of(&open[0]) + waiting.matches("続きの作業").count();
         assert_eq!(
-            (of(&open[0]) == 1, auto.started.is_some()),
-            (with_claude, with_claude)
+            (told == 1, auto.started.is_some()),
+            (with_claude, with_claude),
+            "{claude:?}"
         );
         if with_claude {
             continue;
@@ -1591,7 +1598,10 @@ async fn an_automatic_start_waits_for_work_on_codex() {
         h.emit(vec![as_codex(&open[1], SessionState::Done)]);
         h.advance(60);
         h.service.start_ready_tracks().unwrap();
-        assert_eq!(starts(&h, "続きの作業").len(), 1);
+        // 手の空いた Claude が残っていれば、続きはそこへ送る。
+        let resumed = usize::from(claude.is_some());
+        assert_eq!(of(&open[0]), resumed, "{claude:?}");
+        assert_eq!(starts(&h, "続きの作業").len(), 1 - resumed, "{claude:?}");
     }
 }
 

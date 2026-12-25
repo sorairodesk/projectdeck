@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use super::super::bot_control::gate::BotTarget;
 use super::super::bot_send::{BotSent, track_repos};
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
-use super::super::executor_guard::{is_guard_refusal, takes_no_messages};
+use super::super::executor_guard::{cannot_resume, is_guard_refusal, takes_no_messages};
 use super::super::fix_loop::{FixGo, PrLoop};
 use super::super::{Service, is_ended, lock};
 use crate::coordinator::coordinator_id;
@@ -668,6 +668,26 @@ pub(crate) fn pick_writer<'a>(writers: &[&'a AgentSession]) -> Option<&'a AgentS
         .copied()
 }
 
+/// 記録に残す、書いているセッション。発言を渡せなくても、そこから会話をたどれるように残す。
+pub(crate) fn recorded_writer<'a>(writers: &[&'a AgentSession]) -> Option<&'a AgentSession> {
+    pick_writer(writers).or(writers.last().copied())
+}
+
+/// 作業セッションに渡せなかった知らせに付ける、bot への説明。
+fn note_for_dot(writers: &[&AgentSession]) -> &'static str {
+    let on_codex = |s: &&AgentSession| takes_no_messages(s) && !cannot_resume(s);
+    match pick_writer(writers).is_none() && writers.iter().any(on_codex) {
+        true => {
+            "この PR は Codex の会話が書いていて、まだ発言を送れません。\
+             同じ作業を重ねて始めず、利用者に知らせてください。"
+        }
+        false => {
+            "この PR を書いている作業セッションが見つからないか、送れませんでした。\
+             直しが要るなら start_track_session か send_to_session で頼んでください。"
+        }
+    }
+}
+
 /// Draft の PR を書いているセッションがいて、どれも手を止めているか。いなければ `None`。
 pub(crate) fn writers_idle(state: &StoredState, pr: &GitHubItem) -> Option<bool> {
     let writers = writers(state, &NoticeTarget::Pr(pr.clone()));
@@ -1257,11 +1277,7 @@ impl Service {
                 continue;
             }
             let dot = coordinator_id(&notice.project);
-            let text = format!(
-                "{}\n（この PR を書いている作業セッションが見つからないか、送れませんでした。\
-                 直しが要るなら start_track_session か send_to_session で頼んでください。）",
-                notice.text
-            );
+            let text = format!("{}\n（{}）", notice.text, note_for_dot(&writers));
             let told = self.tell_dots(&state, now, |memory| {
                 self.push_dot_result(&dot, repos.clone(), text.clone());
                 memory.mark_seen(&notice.key);
@@ -1491,6 +1507,15 @@ mod tests {
             (vec![&codex], None),
         ] {
             assert_eq!(pick_writer(&writers).map(|s| s.id.0.as_str()), expected);
+            // 記録には、発言を渡せない会話でも残す。
+            let recorded = recorded_writer(&writers).map(|s| s.id.0.as_str());
+            assert_eq!(recorded, expected.or(Some("codex")));
+            assert_eq!(note_for_dot(&writers).contains("Codex"), expected.is_none());
+        }
+        // 書いている会話がないか、もう続けられないなら、新しく始めてよい。
+        let lost = writer("lost", "codex", "unknown");
+        for writers in [vec![], vec![&lost]] {
+            assert!(note_for_dot(&writers).contains("start_track_session"));
         }
     }
 

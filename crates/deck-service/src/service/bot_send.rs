@@ -374,6 +374,7 @@ impl Service {
     }
 
     /// 発言を渡せない会話なら断る。ふつうは、渡す相手を選ぶ所で外れている。ここは、渡す直前の最後の守り。
+    /// スレッドと版の切り替えの続きは、ここを通らない（Codex は会話用にならず、一時停止もしない）。
     pub(super) fn refuse_unsendable(&self, id: &SessionId) -> Result<(), AgentError> {
         let session = self.owned_session(id);
         match session.is_ok_and(|session| takes_no_messages(&session)) {

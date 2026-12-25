@@ -104,6 +104,18 @@ async fn a_refused_message_leaves_the_session_to_the_user() {
     assert!(waits.iter().all(|w| !w.target.contains(&id.0)), "{waits:?}");
 }
 
+/// Codex へ送れないことは、利用者に許可を頼む前に bot へ返す。必ず断られる許可を、利用者に選ばせない。
+#[tokio::test]
+async fn the_user_is_not_asked_to_allow_a_message_to_codex() {
+    let (h, app, id) = working().await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Manual, "ask").await;
+    h.emit(vec![as_codex(&id, SessionState::Idle)]);
+    let (failed, text) = from_bot(&app, &id).await;
+    assert!(failed && text.contains(NOT_YET), "{text}");
+    let open = h.state().await.attention;
+    assert!(open.iter().all(|a| !a.id.0.starts_with("dot-write:")));
+}
+
 /// 守られたフォルダで止めてある会話には、利用者のためた発言も bot の発言も、守りが解けてから渡す。起こせない間は、
 /// ほかの会話の裏の作業を止めて場所を空けさせない。
 #[tokio::test]

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::{Service, lock};
 use super::notices::{
-    NoticeTarget, clip, declined_reviews, pick_writer, repo_key, works_of_pr, writers,
+    NoticeTarget, clip, declined_reviews, recorded_writer, repo_key, works_of_pr, writers,
 };
 
 /// 失敗の記録のファイル（`<data_dir>` の下）。
@@ -219,7 +219,7 @@ fn incident(
         reason: None,
         failed_checks: Vec::new(),
         base: None,
-        session: pick_writer(&writers).map(|s| s.id.0.clone()),
+        session: recorded_writer(&writers).map(|s| s.id.0.clone()),
         issues,
         before_start: false,
     }

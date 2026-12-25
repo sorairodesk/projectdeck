@@ -384,6 +384,13 @@ pub(super) mod tests {
         let permit = service.bot.gate.permit(&target).unwrap();
         let sent = service.bot_deliver(&permit, runtime.as_mut(), &id, "x");
         assert_eq!(sent, refused);
+        // 渡さない会話に「bot の仕事」の印を付けない。
+        let state = lock(&service.inner).store.state().unwrap();
+        assert!(!service.is_bot_work(&state, &id).unwrap());
+        // ドレイン中も、ためない。
+        let target = deck_store::QueueTarget::Session(id.clone());
+        let held = service.hold_while_draining(target, "x");
+        assert!(held.unwrap_err().message.contains("まだ発言を送れない"));
     }
 
     /// 別の端末の会話のフォルダは、パスが同じでも守りの外。
