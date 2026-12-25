@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use super::super::bot_control::gate::BotTarget;
 use super::super::bot_send::{BotSent, track_repos};
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
-use super::super::executor_guard::cannot_resume;
+use super::super::executor_guard::{cannot_resume, is_guard_refusal};
 use super::super::fix_loop::{FixGo, PrLoop};
 use super::super::{Service, is_ended, lock};
 use crate::coordinator::coordinator_id;
@@ -1373,7 +1373,7 @@ impl Service {
     }
 
     /// PR の知らせを作業セッションに渡す（同じ鍵では1度だけ）。順番待ちに足すときは、行と鍵を一緒に残す（#1565）。
-    /// Deck が止まったか、bot の停止か保護で渡さなかったか、順番待ちに残せなかったら `false` で、鍵も覚えない。
+    /// Deck が止まったか、bot の停止か保護か作業フォルダの守りで渡さなかったか、順番待ちに残せなかったら `false` で、鍵も覚えない。
     pub(in crate::service) fn send_pr_notice(
         &self,
         id: &SessionId,
@@ -1397,6 +1397,8 @@ impl Service {
         });
         match sent {
             Err(_) if held => Ok(false),
+            // 前の Codex がもういないと確かめられたら渡せる（#90）。
+            Err(error) if is_guard_refusal(&error.message) => Ok(false),
             // 行も鍵も残っていないので、次の回に送り直せる。
             Err(error) if queued => {
                 eprintln!(

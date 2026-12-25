@@ -5490,6 +5490,40 @@ async fn a_pr_notice_for_a_busy_session_is_queued_with_its_key_or_not_at_all() {
     assert_eq!(times_sent(&h, "の CI が落ちました"), 0);
 }
 
+/// #90：作業フォルダの守りで起こせない作業への PR の知らせは、守りが解けるまで取っておき、1回だけ渡す。「送れなかった」と
+/// して bot に回さない。
+#[tokio::test]
+async fn a_pr_notice_waits_for_a_guarded_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let (guard, h) = crate::executor_guards::Guarded::on(&cwd);
+    let app = set_up_dot(&h, "1").await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let started = written(&app, "start_track_session", start).await;
+    let worker = SessionId(started["session"].as_str().unwrap().into());
+    refetched(&h, issue_with_pr(1, PrState::Open, false)).await;
+    let mut left = session(&worker.0, SessionState::Unknown);
+    left.role = Some(SessionRole::Work);
+    left.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    left.cwd = Some(cwd);
+    h.runtime.0.lock().unwrap().silent_start = true;
+    h.service.close_session(&worker).unwrap();
+    h.emit(vec![DeckEvent::SessionUpdated(left)]);
+    refetched(&h, issue_with_pr(1, PrState::Open, true)).await;
+    let failed = "PR #7（head aaaaaaa）の CI が落ちました";
+    let told = |h: &Harness| h.sent_to(&worker).join("\n").matches(failed).count();
+    for _ in 0..3 {
+        notice_rounds_with_idle_dots(&h);
+    }
+    assert_eq!((told(&h), times_sent(&h, failed)), (0, 0));
+    guard.lift(&h);
+    notice_rounds_with_idle_dots(&h);
+    // 渡した先は、作業の会話だけ。
+    assert_eq!((told(&h), times_sent(&h, failed)), (1, 1));
+    assert!(h.sent_to(&worker).concat().contains("5回中1回目"));
+}
+
 /// #875：1つの PR が閉じた2つの Issue のうち、片方が古い「閉じた」の値のままでも、merge は1回だけ知らせ、
 /// 「閉じられました」を足さない。古い値の側の確かめは、値が追いついた回に1回届く。
 #[tokio::test]

@@ -1039,8 +1039,14 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
                 Exclusions::for_home(home.path()).with_names(["company".to_string()]),
             )),
             clock: clock.clone(),
-            workspaces: Arc::new(move |_, target, _| match target {
+            workspaces: Arc::new(move |_, target, hint| match target {
                 BindingTarget::Project(_) | BindingTarget::Track(_) => Ok(PathBuf::from("/tmp/ws")),
+                // 守りの試験（#90）では、#1 と、ほかの作業のフォルダを分ける。
+                BindingTarget::Work(work)
+                    if work_folders && work.issue.0 != 1 && !hint.guarded.is_empty() =>
+                {
+                    Ok(PathBuf::from("/tmp/ws-work-other"))
+                }
                 BindingTarget::Work(_) if work_folders => Ok(PathBuf::from("/tmp/ws-work")),
                 BindingTarget::Work(_) => Err("見本の作業にはフォルダがない".into()),
             }),

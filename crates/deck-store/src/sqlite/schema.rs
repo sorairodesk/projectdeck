@@ -1499,6 +1499,13 @@ pub(crate) fn migrate(connection: &mut Connection, migrations: &[&str]) -> Resul
 mod tests {
     use super::*;
 
+    /// 守りの版の番号は、何もしない移行を指す。別の移行に当てると、守りを知らない版を見分けられない。
+    #[test]
+    fn the_guard_version_points_to_the_empty_migration() {
+        let index = EXECUTOR_GUARD_VERSION as usize - 1;
+        assert_eq!(MIGRATIONS[index], "SELECT 1;");
+    }
+
     fn names(c: &Connection, sql: &str) -> Vec<String> {
         let mut statement = c.prepare(sql).unwrap();
         let rows = statement.query_map([], |row| row.get(0)).unwrap();

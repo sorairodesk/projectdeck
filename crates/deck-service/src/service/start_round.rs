@@ -18,6 +18,7 @@ use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
 use super::bot_control::gate::BotTarget;
+use super::executor_guard::is_guard_refusal;
 use super::start_gate::start_order;
 use super::start_log::{StartEvent, StartVia};
 use super::start_queue::START_AT_ONCE;
@@ -43,8 +44,12 @@ impl Round {
         self.waits.push((track.clone(), project.clone(), reason));
     }
 
-    /// `reason` で断られた。端末のわけなら、同じ組の残りも待たせる。
-    pub(super) fn refused(&mut self, place: Place, reason: StartWait) {
+    /// `reason`（断りの文は `message`）で断られた。端末のわけなら、同じ組の残りも待たせる。守っている作業フォルダ（#90）は
+    /// その作業だけのことなので、ほかの作業は待たせない。
+    pub(super) fn refused(&mut self, place: Place, reason: StartWait, message: &str) {
+        if is_guard_refusal(message) {
+            return;
+        }
         if matches!(
             reason,
             StartWait::Host | StartWait::Unreachable | StartWait::Folder

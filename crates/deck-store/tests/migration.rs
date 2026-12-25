@@ -17,6 +17,8 @@ const BEFORE_BOT_CONTROL: usize = 44;
 const BEFORE_EXECUTOR_TABLES: usize = 45;
 /// 作業フォルダの守りの版（V47）の直前の版。
 const BEFORE_EXECUTOR_GUARD: usize = 46;
+/// 守りの行が残っている間の「読める最も古い版」。移行を足しても変わらない。
+const GUARD_READER: u32 = 47;
 /// 区分を ON にしていない保存先が書く「読める最も古い版」。
 const OLDEST_READER: u32 = 22;
 
@@ -1399,7 +1401,7 @@ fn older_versions_stay_out_only_while_a_folder_is_guarded() {
         let mut store = SqliteStore::open(location.clone()).unwrap();
         assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
         assert_eq!(store.live_executors().unwrap().len(), 1);
-        assert_eq!(store.refresh_min_reader(at()).unwrap(), LATEST);
+        assert_eq!(store.refresh_min_reader(at()).unwrap(), GUARD_READER);
     }
     assert_eq!(work_in(&location), before);
     for version in [BEFORE_EXECUTOR_GUARD, BEFORE_EXECUTOR_TABLES, 36] {

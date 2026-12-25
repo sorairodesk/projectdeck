@@ -1140,7 +1140,7 @@ impl Service {
             }
             (Err(error), Some(reason)) if !no_next => {
                 // 端末のわけなら、同じ端末の残りは次の回に見る（1件ごとに SSH の時間切れを待たない）。
-                round.refused(place, reason);
+                round.refused(place, reason, &error.message);
                 // 続けて作業フォルダを用意できなければ、待ちをやめる。clone を用意している間（#419）などは待ち続ける。
                 if reason != StartWait::Folder
                     || is_passing_folder_refusal(&error.message)

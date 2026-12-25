@@ -543,6 +543,47 @@ async fn a_guarded_session_takes_no_messages() {
     assert!(h.launched().is_empty());
 }
 
+/// bot の発言も、前の Codex には断り、守っているフォルダの Claude には、待っている分も含めて守りが解けてから渡す。
+#[tokio::test]
+async fn bot_messages_wait_for_a_guarded_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let (guard, h) = Guarded::on(&cwd);
+    let app = crate::dot::set_up_dot(&h, "1").await;
+    let track = card_of(&h.state().await, 1).track.id;
+    let mut claude = codex("claude", &cwd, SessionState::Unknown);
+    claude.provider = Provider::ClaudeCode;
+    h.emit(vec![DeckEvent::SessionUpdated(claude)]);
+    let bound = ["c", "claude"].map(|id| {
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(track.clone()),
+            session: SessionId(id.into()),
+        })
+    });
+    h.emit(bound.to_vec());
+    for (id, why) in [("c", "再開できない"), ("claude", "前の Codex")] {
+        let message = serde_json::json!({ "session": id, "text": "bot から" });
+        let (failed, text) = tool(&app, "project-p", "send_to_session", message).await;
+        assert!(failed && text.contains(why), "{id} {text}");
+    }
+    let claude = SessionId("claude".into());
+    let waiting = deck_store::QueuedRecord {
+        id: QueuedMessageId("q".into()),
+        target: deck_store::QueueTarget::Session(claude.clone()),
+        text: "待っていた".into(),
+        queued_at: at(T0),
+    };
+    guard.place.store().put_queued_message(&waiting).unwrap();
+    let round = || {
+        h.advance(600);
+        h.service.tick_coordinators();
+        h.sent_to(&claude).len()
+    };
+    assert_eq!((round(), round()), (0, 0));
+    guard.lift(&h);
+    assert_eq!((round(), round()), (1, 1), "{:?}", h.sent());
+}
+
 /// 守りの行がない Codex のセッションは、動いていたものだけを終わりにする。
 #[tokio::test]
 async fn a_codex_session_without_a_guard_is_ended_unless_already_lost() {

@@ -698,10 +698,10 @@ impl Service {
         let back = error.and_then(super::claude_account::limit_refusal_until);
         lock(&self.start_queue).note_limit(&track.id, back);
         // 予算の決まり・アカウント・ホストの混雑など、待てば始められる断りなら、結果を残さずに待つ。
-        if let Some(wait) = error.and_then(wait_of_refusal) {
-            round.refused((track.project.clone(), None), wait);
+        if let Some((message, wait)) = error.and_then(|e| Some((e, wait_of_refusal(e)?))) {
+            round.refused((track.project.clone(), None), wait, message);
             let retry = wait != StartWait::Folder
-                || error.is_some_and(is_passing_folder_refusal)
+                || is_passing_folder_refusal(message)
                 || lock(&self.start_queue).retry_auto_folder(&track.id, now);
             return Ok(match retry {
                 true => Attempt::Wait(wait),
