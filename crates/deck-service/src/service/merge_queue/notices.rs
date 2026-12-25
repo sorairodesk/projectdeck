@@ -1089,7 +1089,7 @@ impl Service {
                 }
                 // 待たせている間に新しい head のレビューが始まれば、前の head の差し戻しはもう要らない。
                 if past_review(&state, &notice)
-                    || (guarded && self.guarded_failure_over(&state, &notice))
+                    || (guarded && self.guarded_queue_failure_over(&state, &notice))
                 {
                     lock(&self.pr_notices).mark_seen(&notice.key);
                 }
@@ -1336,20 +1336,33 @@ impl Service {
         })
     }
 
-    /// 守りで待たせる失敗の知らせを、もう捨ててよいか。片付いたマージキューの失敗と、直しを止めた PR のマージキューの
-    /// 失敗は、守りが解けても送らない。CI の失敗は残し、直しの時間の上限を、渡すときから測り直す（待たせた時間を
-    /// 作業のせいにしない）。`pr_notices` を持たずに呼ぶ。
-    fn guarded_failure_over(&self, state: &StoredState, notice: &PrNotice) -> bool {
-        match &notice.fix {
-            Some(FixMark::QueueFailed { pr }) => self.fix_stopped(pr) || superseded(state, notice),
-            Some(FixMark::Failed { pr, .. }) => {
-                if let Some(record) = lock(&self.pr_notices).loops_mut().get_mut(&repo_key(pr)) {
-                    record.first_at = None;
-                }
-                false
-            }
-            _ => false,
+    /// `prs` のうち、書く作業が作業フォルダの守りで起こせないもの（[`Service::target_guarded`]）の鍵。
+    pub(in crate::service) fn guarded_prs<'a>(
+        &self,
+        state: &StoredState,
+        prs: impl Iterator<Item = &'a GitHubItem>,
+    ) -> HashSet<String> {
+        if lock(&self.executor_guards).is_empty() {
+            return HashSet::new();
         }
+        prs.filter(|pr| self.target_guarded(state, &NoticeTarget::Pr((*pr).clone())))
+            .map(repo_key)
+            .collect()
+    }
+
+    /// 守りで待たせるマージキューの失敗を、もう捨ててよいか：同じ PR があとからキューに入ったか、直しを止めてある。
+    /// 作業の PR の head とは比べない（取得が遅れるので、今の失敗まで捨てることがある）。
+    fn guarded_queue_failure_over(&self, state: &StoredState, notice: &PrNotice) -> bool {
+        let Some(FixMark::QueueFailed { pr }) = &notice.fix else {
+            return false;
+        };
+        let mut queue = state.merge_queue.iter();
+        let failed = queue.find(|entry| queue_failed_key(entry) == notice.key);
+        let again = |old: &MergeQueueEntry| {
+            let mut queue = state.merge_queue.iter();
+            queue.any(|new| new.pr == old.pr && new.enqueued_at > old.enqueued_at)
+        };
+        self.fix_stopped(pr) || failed.is_some_and(again)
     }
 
     /// 節目1つ分の知らせを dot に積み、積んだことを覚えるまでを `tell` で行い、記録をその場で残す（回が終わる

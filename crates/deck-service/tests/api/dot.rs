@@ -3151,8 +3151,12 @@ async fn failures_that_waited_for_a_guard_are_fair_to_the_work() {
     let queue_failed = "マージキューで止まりました";
     let enter = |h: &Harness, entry| h.emit(vec![DeckEvent::MergeQueueUpdated(entry)]);
     // 守りの間に起きたことと、解けたあとに届くマージキューの失敗の数。
-    for (case, queue_told) in [("片付かない", 1), ("入れ直した", 0), ("直しを止めた", 0)]
-    {
+    for (case, queue_told) in [
+        ("片付かない", 1),
+        ("入れ直した", 0),
+        ("直しを止めた", 0),
+        ("何も起きない", 0),
+    ] {
         let settings = deck_service::FixLoopSettings {
             max_rounds: if case == "直しを止めた" { 1 } else { 5 },
             max_minutes: 120,
@@ -3168,8 +3172,11 @@ async fn failures_that_waited_for_a_guard_are_fair_to_the_work() {
         h.runtime.0.lock().unwrap().silent_start = true;
         h.service.close_session(&session).unwrap();
         lost_in(&h, &session, GUARDED_FOLDER);
-        ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
-        enter(&h, failed_entry("q1", "3333333aaa"));
+        if case != "何も起きない" {
+            ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
+            // 作業の PR の head は、キューの件より遅れて届くことがある。
+            enter(&h, failed_entry("q1", "3333333bbb"));
+        }
         h.service.advance_merge_queue().unwrap();
         h.advance(3 * 60 * 60);
         h.service.advance_merge_queue().unwrap();
@@ -3188,6 +3195,9 @@ async fn failures_that_waited_for_a_guard_are_fair_to_the_work() {
         }
         h.service.advance_merge_queue().unwrap();
         lost_in(&h, &session, "/tmp/deck-test-x");
+        if case == "何も起きない" {
+            ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
+        }
         for _ in 0..3 {
             h.service.advance_merge_queue().unwrap();
         }
@@ -6573,6 +6583,45 @@ async fn failed_checks_are_not_read_while_the_track_is_stopped() {
         ci_round(&h, &mut work, "aaaaaaa111", CiState::Failed);
     }
     assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 1);
+}
+
+/// 止めている Track では、待った時間も直しの時間の上限に数え、マージキューの失敗は入れ直したあとも届く。作業フォルダの
+/// 守り（#90）だけが、どちらもしない。
+#[tokio::test]
+async fn a_stopped_track_keeps_its_fix_clock_and_queue_failures() {
+    for ci_fails in [true, false] {
+        let (h, session, mut work) = fix_loop_harness(Default::default(), None).await;
+        if ci_fails {
+            ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        }
+        stop_by_failures(&h, &session);
+        if ci_fails {
+            ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+        } else {
+            let again = MergeQueueEntry {
+                state: MergeQueueState::Waiting,
+                enqueued_at: at(T0 + 60),
+                ..failed_entry("q2", "2222222aaa")
+            };
+            let entries = [failed_entry("q1", "2222222aaa"), again];
+            h.emit(entries.map(DeckEvent::MergeQueueUpdated).to_vec());
+        }
+        h.service.advance_merge_queue().unwrap();
+        h.advance(3 * 60 * 60);
+        h.service.advance_merge_queue().unwrap();
+        resume_stopped_track(&h).await;
+        for _ in 0..3 {
+            h.service.advance_merge_queue().unwrap();
+        }
+        let told = |what| ci_texts(&h, &session, what).len();
+        let stops = fix_stops(&h.state().await).len();
+        let told = (
+            told("CI が落ちました"),
+            told("マージキューで止まりました"),
+            stops,
+        );
+        assert_eq!(told, if ci_fails { (1, 0, 1) } else { (0, 1, 0) });
+    }
 }
 
 /// 止めている Track の PR でも、CI が通ったら、直しを止めた判断待ちは閉じる。通ったことは再開したあとに知らせ、

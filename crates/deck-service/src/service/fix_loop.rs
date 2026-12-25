@@ -541,6 +541,8 @@ impl Service {
     /// - 止めた PR の判断待ちで利用者が「続けさせる」を選んでいれば、数え直して今の失敗をもう一度
     ///   知らせるようにする。判断待ちを開けなかった止めは、開き直す。
     /// - 検査が出そろわないうちに知らせた head は、検査を読み直し、出そろったら前の head と比べる。
+    /// - 作業フォルダの守りで作業を起こせない間（#90）は、直しの時間の上限を数えない。解けたあとに失敗を知らせるとき
+    ///   から測り直す。
     /// - どの記録からも指されていない、開いている止めの判断待ちは失効させる。
     /// - 外した企画の PR は、足し直すまで記録も判断待ちもそのままにして、検査も読まない（#419）。
     ///
@@ -554,6 +556,7 @@ impl Service {
         let mut reopen: Vec<GitHubItem> = Vec::new();
         let mut answered: Vec<(String, String)> = Vec::new();
         let mut reread: Vec<(GitHubItem, String)> = Vec::new();
+        let guarded = self.guarded_prs(state, prs.values().map(|pr| &pr.item));
         {
             let mut memory = lock(&self.pr_notices);
             let keys: Vec<String> = memory.loops().keys().cloned().collect();
@@ -578,6 +581,9 @@ impl Service {
                 let (Some(pr), Some(record)) = (pr, memory.loops_mut().get_mut(&key)) else {
                     continue;
                 };
+                if guarded.contains(&key) {
+                    record.first_at = None;
+                }
                 match &record.stop {
                     Some(stop) => match &stop.attention {
                         None => reopen.push(pr.item.clone()),
