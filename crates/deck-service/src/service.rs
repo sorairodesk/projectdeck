@@ -556,8 +556,6 @@ pub struct Service {
     executors: Mutex<Vec<executor_guard::Held>>,
     /// Codex へ渡して、結果をまだ書いていない発言（`codex_messages.rs`）。いちばん内側のロック。
     codex_turns: Mutex<codex_messages::Turns>,
-    /// bot に知らせたが、まだ消せていない発言（`codex_undelivered.rs`）。いちばん内側のロック。
-    undelivered_told: Mutex<HashSet<QueuedMessageId>>,
     /// Codex を始める口（`executor_start.rs`）。入れるまでは、設定がないのと同じ。
     codex: std::sync::OnceLock<crate::CodexPort>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -1185,7 +1183,6 @@ impl Service {
             executor_guards: Mutex::default(),
             executors: Mutex::default(),
             codex_turns: Mutex::default(),
-            undelivered_told: Mutex::default(),
             codex: std::sync::OnceLock::new(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,

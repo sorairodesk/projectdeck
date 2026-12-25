@@ -1,7 +1,7 @@
 //! Codex の会話に渡らなかった bot の発言を、bot に知らせて片付ける（#90）。
 //!
 //! Codex の会話は起こし直せず、版の切り替えでも必ず終わるので、残った行はもうだれにも渡らない。黙って消さないように、
-//! 知らせを保存してから消す。間で落ちると、同じ知らせがもう1回行く。利用者の発言は残す。
+//! 知らせを足すのと消すのを、1つの書き込みにする。利用者の発言は残す。
 //!
 //! どれも `runtime` のロックを持ったまま、ほかのロックは持たずに呼ぶ。印が付くのも `runtime` のロックの中なので、読んでから
 //! 消すまでに変わらない。
@@ -40,8 +40,12 @@ impl Service {
         for session in state.sessions.iter().filter(gone) {
             let target = QueueTarget::Session(session.id.clone());
             let own = bots.iter().filter(|bot| bot.message.target == target);
-            let what = "の Codex は終わりました。同じ会話の続きはできないので、続けるなら新しく始めてください。";
-            self.settle_undelivered(&state, &session.id, what, own.cloned().collect())?;
+            let what = if is_ended(session.state) {
+                "の Codex は終わりました。同じ会話の続きはできないので、続けるなら新しく始めてください。"
+            } else {
+                "の Codex は、Deck を起動し直す前のもので、終わったかをまだ確かめられません。続きの発言は渡せません。続けるかは、利用者に確かめてから決めてください。"
+            };
+            self.settle_undelivered(&state, &session.id, what, own.cloned().collect(), true)?;
         }
         Ok(())
     }
@@ -55,17 +59,18 @@ impl Service {
             (bots, inner.store.state()?)
         };
         let what = "の Codex を、準備の途中で利用者が中断しました。続けるかは、利用者に確かめてから決めてください。";
-        self.settle_undelivered(&state, id, what, bots)
+        self.settle_undelivered(&state, id, what, bots, false)
     }
 
-    /// `bots` を、企画の bot に知らせてから消す。知らせる bot がいなければ、届いたか分からないものは残し（利用者が
-    /// 取り消す）、ほかは消す。
+    /// `bots` を、企画の bot に知らせて消す。知らせる bot がいなければ、届いたか分からないものは残し（利用者が
+    /// 取り消す）、ほかは消す。`over` は、この会話へもう何も渡さないか。
     fn settle_undelivered(
         &self,
         state: &StoredState,
         id: &SessionId,
         what: &str,
         bots: Vec<BotMessage>,
+        over: bool,
     ) -> Result<(), StoreError> {
         if bots.is_empty() {
             return Ok(());
@@ -83,36 +88,27 @@ impl Service {
                 Some(MarkState::Rejected) | None => unsent.push(bot),
             }
         }
-        match self.dot_to_tell(state, id) {
-            Some(dot) => {
-                // 消せずに残ったものは、知らせてある。
-                let told = lock(&self.undelivered_told).clone();
-                let fresh = |bots: &[BotMessage]| -> Vec<BotMessage> {
-                    let bots = bots.iter().filter(|bot| !told.contains(&bot.message.id));
-                    bots.cloned().collect()
-                };
-                let (unsent_now, lost_now) = (fresh(&unsent), fresh(&lost));
-                if !(unsent_now.is_empty() && lost_now.is_empty()) {
-                    let text = undelivered_text(id, what, &unsent_now, &lost_now);
-                    let repos = session_repos(state, id);
-                    self.put_bot_message(QueueTarget::Coordinator(dot), repos, &text)?;
-                    let now = unsent_now.into_iter().chain(lost_now);
-                    lock(&self.undelivered_told).extend(now.map(|bot| bot.message.id));
-                }
-            }
-            None => {
-                lost.clear();
-                // ほかに書いている会話があれば、PR の知らせは次の回がそちらへ渡す。
-                self.forget_undelivered_notices(state, unsent.iter().map(|bot| &bot.message));
-            }
+        let dot = self.dot_to_tell(state, id);
+        if dot.is_none() {
+            lost.clear();
+        }
+        if unsent.is_empty() && lost.is_empty() {
+            return Ok(());
+        }
+        let mut notice = Vec::new();
+        if let Some(dot) = dot {
+            // 「断られて、まだ並んでいる」という前の知らせが、後から届かないように、先に並べておく。
+            self.keep_dot_results();
+            let text = undelivered_text(id, what, &unsent, &lost);
+            let target = QueueTarget::Coordinator(dot);
+            notice.push(self.new_bot_message(target, session_repos(state, id), text));
+        } else if over {
+            // ほかに書いている会話があれば、PR の知らせは次の回がそちらへ渡す。続く会話の分は、また同じ会話へ出さない。
+            self.forget_undelivered_notices(state, unsent.iter().map(|bot| &bot.message));
         }
         let gone = unsent.into_iter().chain(lost);
         let gone: Vec<QueuedMessageId> = gone.map(|bot| bot.message.id).collect();
-        if gone.is_empty() {
-            return Ok(());
-        }
-        lock(&self.inner).store.remove_bot_messages(&gone)?;
-        lock(&self.undelivered_told).retain(|id| !gone.contains(id));
+        lock(&self.inner).store.swap_bot_messages(&gone, &notice)?;
         eprintln!(
             "deck-service: Codex の会話 {id} に渡らなかった bot の発言 {} 件を消した",
             gone.len()

@@ -103,6 +103,11 @@ async fn what_an_ended_codex_never_got_is_told_once() {
                     (HEAD, tells),
                     (UNSENT, tells && !lost),
                     (LOST, lost && tells),
+                    ("終わりました", tells && end == SessionState::Done),
+                    (
+                        "まだ確かめられません",
+                        tells && end == SessionState::Unknown,
+                    ),
                 ] {
                     assert_eq!(
                         notices(&h, text).await,
@@ -115,10 +120,10 @@ async fn what_an_ended_codex_never_got_is_told_once() {
     }
 }
 
-/// 知らせを保存できなければ、行を消さない。行を消せなければ、同じ知らせを繰り返さない。どちらも、書けるようになると済む。
+/// 知らせを保存できないか、行を消せなければ、どちらもしない。書けるようになると、1回だけ知らせて消す。
 #[tokio::test]
 async fn a_failed_write_loses_nothing_and_repeats_nothing() {
-    for (on, told_before) in [("INSERT", 0), ("DELETE", 1)] {
+    for on in ["INSERT", "DELETE"] {
         for reopens in [false, true] {
             let what = format!("{on} {reopens}");
             let place = Place::new();
@@ -135,7 +140,7 @@ async fn a_failed_write_loses_nothing_and_repeats_nothing() {
             h.emit(vec![as_codex(&id, SessionState::Done)]);
             rounds(&h);
             assert_eq!(rows(&h, &id).await, ["u", "b"], "{what}");
-            assert_eq!(notices(&h, HEAD).await, told_before, "{what}");
+            assert_eq!(notices(&h, HEAD).await, 0, "{what}");
             place.raw("DROP TRIGGER broken");
             if reopens {
                 h.service.shutdown();
@@ -146,7 +151,6 @@ async fn a_failed_write_loses_nothing_and_repeats_nothing() {
             }
             rounds(&h);
             assert_eq!(rows(&h, &id).await, ["u"], "{what}");
-            // 知らせた覚えは、起動し直すと消える（開き直した Deck で、もう1回だけ知らせる）。
             assert_eq!(notices(&h, HEAD).await, 1, "{what}");
         }
     }

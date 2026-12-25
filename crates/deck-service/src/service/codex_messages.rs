@@ -711,6 +711,20 @@ mod tests {
         }
     }
 
+    /// 断られて残った発言を片付けたら、「まだ並んでいる」の後に「取り消した」が届く。
+    #[test]
+    fn the_last_word_on_a_rejected_message_is_that_it_is_gone() {
+        let mut desk = Desk::ready();
+        let attempt = desk.hand_bot("続けて", true);
+        desk.reject(&attempt, "だめ");
+        desk.turn_to(SessionState::Done);
+        desk.service.settle_ended_codex().unwrap();
+        let told = desk.told();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("順番待ちに残っていて"), "{told:?}");
+        assert!(told[1].contains("渡さずに取り消しました"), "{told:?}");
+    }
+
     /// 終わる途中に断られた bot の発言は、終わってから1回だけ知らせる。
     #[test]
     fn a_rejection_while_ending_is_told_after_the_end() {

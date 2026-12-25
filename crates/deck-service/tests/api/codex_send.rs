@@ -492,11 +492,12 @@ async fn an_interrupt_during_the_preparation_drops_the_messages() {
     d.wait_turns(&["b"]);
 }
 
-/// 準備の途中の中断で取り消す bot の発言は、1通で bot に知らせる。知らせを保存できなければ、どの行も消さずに失敗を返す。
+/// 準備の途中の中断で取り消す bot の発言は、1通で bot に知らせる。知らせを保存できないか、行を消せなければ、どちらもせずに失敗を
+/// 返す。
 #[tokio::test]
 async fn an_interrupt_during_the_preparation_tells_the_bot_what_it_drops() {
-    for broken in [false, true] {
-        let disk = Disk::new(&format!("send-interrupt-bot-{broken}"));
+    for broken in [None, Some("INSERT"), Some("DELETE")] {
+        let disk = Disk::new(&format!("send-interrupt-bot-{broken:?}"));
         let (d, id) = preparing(&disk, idle_codex("k"));
         let project = ProjectId("p".into());
         let create = CreateCoordinatorRequest { project };
@@ -505,14 +506,15 @@ async fn an_interrupt_during_the_preparation_tells_the_bot_what_it_drops() {
             put(&mut disk.store(), &id, MessageQueue::Bot, name);
         }
         d.say(&id, "u").unwrap();
-        if broken {
-            disk.raw(
-                "CREATE TRIGGER full BEFORE INSERT ON bot_outbox
+        if let Some(on) = broken {
+            disk.raw(&format!(
+                "CREATE TRIGGER full BEFORE {on} ON bot_outbox
                  BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;",
-            );
+            ));
             let error = d.h.service.interrupt_session(&id).unwrap_err();
             assert_eq!(error.kind, ApiErrorKind::Internal);
             assert_eq!(d.rows(&id).len(), 3);
+            assert!(d.h.coordinator_queue("project-p").await.is_empty());
             disk.raw("DROP TRIGGER full;");
         }
         d.h.service.interrupt_session(&id).unwrap();
