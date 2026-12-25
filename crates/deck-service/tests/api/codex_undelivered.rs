@@ -4,7 +4,7 @@ use deck_store::{MarkState, MessageQueue, MessageRef};
 
 use crate::codex_messages::as_codex;
 use crate::common::*;
-use crate::dot::dot_harness;
+use crate::dot::{dot_harness, set_up_dot};
 use crate::executor_guards::Place;
 use crate::limit_move::{in_state, told};
 use crate::limit_update::{CI_FAILED, show_ci};
@@ -184,14 +184,56 @@ async fn the_next_version_tells_what_was_left() {
     assert!(lost.contains(HEAD) && lost.contains(NOT_AGAIN), "{text}");
 }
 
+/// 版の切り替えの準備中に落ちた CI は、終わる Codex には渡さない。次の版が、ほかに書いている会話か bot に、1回だけ知らせる。
+#[tokio::test]
+async fn a_notice_held_by_a_drain_is_told_by_the_next_version() {
+    for with_other in [false, true] {
+        let place = Place::new();
+        let h = harness_in_data_dir(place.0.path());
+        let _ = set_up_dot(&h, "1").await;
+        let id = SessionId("codex-1".into());
+        let on_work = |id: &SessionId| {
+            DeckEvent::BindingAdded(WorkBinding {
+                target: BindingTarget::Work(work_ref(1)),
+                session: id.clone(),
+            })
+        };
+        h.emit(vec![as_codex(&id, SessionState::Working), on_work(&id)]);
+        show_ci(&h, "aaaaaaa111", CiState::Pending);
+        h.service.start_drain(600, false).unwrap();
+        show_ci(&h, "bbbbbbb222", CiState::Failed);
+        assert!(rows(&h, &id).await.is_empty());
+        h.service.shutdown();
+        drop(h);
+
+        let h = harness_in_data_dir(place.0.path());
+        let _ = set_up_dot(&h, "2").await;
+        let other = with_other.then(|| SessionId("other".into()));
+        if let Some(other) = &other {
+            h.emit(vec![in_state(other, SessionState::Working), on_work(other)]);
+        }
+        // 偽の GitHub は、起動し直すと PR を忘れる。
+        show_ci(&h, "bbbbbbb222", CiState::Failed);
+        for _ in 0..2 {
+            rounds(&h);
+            h.service.advance_merge_queue().unwrap();
+        }
+        assert!(rows(&h, &id).await.is_empty());
+        assert_eq!(notices(&h, CI_FAILED).await, usize::from(!with_other));
+        if let Some(other) = &other {
+            let queued = h.session_queue(other).await;
+            let told = queued.iter().filter(|text| text.contains(CI_FAILED));
+            assert_eq!(told.count(), 1, "{queued:?}");
+        }
+    }
+}
+
 /// 終わった Codex に並んでいた PR の知らせは、bot がいれば bot に、いなければ、ほかに書いている会話に渡る。
 #[tokio::test]
 async fn a_pr_notice_left_on_a_codex_reaches_someone() {
     for bot in [Bot::Here, Bot::Nowhere] {
         let place = Place::new();
         let (h, id, _) = deck(&place, bot).await;
-        // 並ぶまでは、発言を渡せる会話にしておく。
-        h.emit(vec![in_state(&id, SessionState::Working)]);
         show_ci(&h, "aaaaaaa111", CiState::Pending);
         show_ci(&h, "bbbbbbb222", CiState::Failed);
         assert_eq!(rows(&h, &id).await.len(), 3, "{bot:?}");

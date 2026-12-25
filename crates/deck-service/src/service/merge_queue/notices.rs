@@ -46,8 +46,9 @@ use serde::{Deserialize, Serialize};
 
 use super::super::bot_control::gate::BotTarget;
 use super::super::bot_send::{BotSent, track_repos};
+use super::super::codex_messages::is_codex_drain_refusal;
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
-use super::super::executor_guard::{cannot_resume, is_guard_refusal, takes_no_messages};
+use super::super::executor_guard::{is_guard_refusal, is_leaving};
 use super::super::fix_loop::{FixGo, PrLoop};
 use super::super::{Service, is_ended, lock};
 use crate::coordinator::coordinator_id;
@@ -657,10 +658,10 @@ fn bound_sessions<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<&'a 
     sessions
 }
 
-/// 知らせを送る1つのセッション。動いている（`Unknown` でない）ものを先に選び、同じなら新しいもの。発言を渡せない
-/// Codex は選ばない（ほかにいなければ、書いているセッションがないときと同じに扱う）。
+/// 知らせを送る1つのセッション。動いている（`Unknown` でない）ものを先に選び、同じなら新しいもの。もう発言を
+/// 受けない Codex は選ばない（ほかにいなければ、書いているセッションがないときと同じに扱う）。
 pub(crate) fn pick_writer<'a>(writers: &[&'a AgentSession]) -> Option<&'a AgentSession> {
-    let mut newest = writers.iter().rev().filter(|s| !takes_no_messages(s));
+    let mut newest = writers.iter().rev().filter(|s| !is_leaving(s));
     let first = newest.clone().next();
     newest
         .find(|s| s.state != SessionState::Unknown)
@@ -674,19 +675,8 @@ pub(crate) fn recorded_writer<'a>(writers: &[&'a AgentSession]) -> Option<&'a Ag
 }
 
 /// 作業セッションに渡せなかった知らせに付ける、bot への説明。
-fn note_for_dot(writers: &[&AgentSession]) -> &'static str {
-    let on_codex = |s: &&AgentSession| takes_no_messages(s) && !cannot_resume(s);
-    match pick_writer(writers).is_none() && writers.iter().any(on_codex) {
-        true => {
-            "この PR は Codex の会話が書いていて、まだ発言を送れません。\
-             同じ作業を重ねて始めず、利用者に知らせてください。"
-        }
-        false => {
-            "この PR を書いている作業セッションが見つからないか、送れませんでした。\
-             直しが要るなら start_track_session か send_to_session で頼んでください。"
-        }
-    }
-}
+const NOTE_FOR_DOT: &str = "この PR を書いている作業セッションが見つからないか、送れませんでした。\
+     直しが要るなら start_track_session か send_to_session で頼んでください。";
 
 /// Draft の PR を書いているセッションがいて、どれも手を止めているか。いなければ `None`。
 pub(crate) fn writers_idle(state: &StoredState, pr: &GitHubItem) -> Option<bool> {
@@ -1103,8 +1093,10 @@ impl Service {
             }
             // 失敗が続いて止めている Track の作業への知らせも、再開するまで同じ扱いにする。落ちた検査を読む前に
             // 見ないと、渡せないまま回のたびに読み直す（#1052）。CI が通ったら、直しを止めた判断待ちだけは閉じる。
-            // 作業フォルダの守りで起こせない作業も同じ（#90）。
-            let guarded = !notice.to_worker_dot && self.target_guarded(&state, &notice.target);
+            // 作業フォルダの守りで起こせない作業と、版の切り替えで終わる Codex の作業も同じ（#90）。
+            let guarded = !notice.to_worker_dot
+                && (self.target_guarded(&state, &notice.target)
+                    || self.target_drains(&state, &notice.target));
             if !notice.to_worker_dot && (guarded || self.target_stopped(&state, &notice.target)) {
                 if let Some(FixMark::Passed { pr, .. }) = &notice.fix {
                     self.fix_passed_unsaid(pr, now);
@@ -1277,7 +1269,7 @@ impl Service {
                 continue;
             }
             let dot = coordinator_id(&notice.project);
-            let text = format!("{}\n（{}）", notice.text, note_for_dot(&writers));
+            let text = format!("{}\n（{}）", notice.text, NOTE_FOR_DOT);
             let told = self.tell_dots(&state, now, |memory| {
                 self.push_dot_result(&dot, repos.clone(), text.clone());
                 memory.mark_seen(&notice.key);
@@ -1349,6 +1341,12 @@ impl Service {
         !self.guarded_dirs().is_empty()
             && pick_writer(&writers(state, target))
                 .is_some_and(|session| self.waits_for_folder(&**lock(&self.runtime), session))
+    }
+
+    /// 知らせを渡す会話が Codex で、版の切り替えの準備中か。切り替えると終わるので、次の版が、別の会話か bot に知らせる。
+    fn target_drains(&self, state: &StoredState, target: &NoticeTarget) -> bool {
+        self.draining()
+            && pick_writer(&writers(state, target)).is_some_and(|s| s.provider == Provider::Codex)
     }
 
     /// `prs` のうち、書く作業が作業フォルダの守りで起こせないもの（[`Service::target_guarded`]）の鍵。
@@ -1431,7 +1429,8 @@ impl Service {
     }
 
     /// PR の知らせを作業セッションに渡す（同じ鍵では1度だけ）。順番待ちに足すときは、行と鍵を一緒に残す（#1565）。
-    /// Deck が止まったか、bot の停止か保護か作業フォルダの守りで渡さなかったか、順番待ちに残せなかったら `false` で、鍵も覚えない。
+    /// Deck が止まったか、bot の停止か保護か作業フォルダの守りか Codex の版の切り替えの準備で渡さなかったか、順番待ちに
+    /// 残せなかったら `false` で、鍵も覚えない。
     pub(in crate::service) fn send_pr_notice(
         &self,
         id: &SessionId,
@@ -1456,7 +1455,11 @@ impl Service {
         match sent {
             Err(_) if held => Ok(false),
             // 前の Codex がもういないと確かめられたら渡せる（#90）。ふだんは、渡す前に見て待たせている。
-            Err(error) if is_guard_refusal(&error.message) => Ok(false),
+            Err(error)
+                if is_guard_refusal(&error.message) || is_codex_drain_refusal(&error.message) =>
+            {
+                Ok(false)
+            }
             // 行も鍵も残っていないので、次の回に送り直せる。
             Err(error) if queued => {
                 eprintln!(
@@ -1488,7 +1491,7 @@ mod tests {
         }
     }
 
-    /// 知らせは、動いているもの、起こし直せるものの順に送る。Codex には送らない（#90）。
+    /// 知らせは、動いているもの、起こし直せるものの順に送る。もう受けない Codex には送らない（#90）。
     #[test]
     fn a_notice_prefers_a_writer_that_can_still_answer() {
         let writer = |id: &str, provider, state| {
@@ -1501,21 +1504,23 @@ mod tests {
         let live = writer("live", "claude_code", "idle");
         let claude = writer("claude", "claude_code", "unknown");
         let codex = writer("codex", "codex", "working");
-        for (writers, expected) in [
-            (vec![&live, &claude, &codex], Some("live")),
-            (vec![&claude, &codex], Some("claude")),
-            (vec![&codex], None),
-        ] {
-            assert_eq!(pick_writer(&writers).map(|s| s.id.0.as_str()), expected);
-            // 記録には、発言を渡せない会話でも残す。
-            let recorded = recorded_writer(&writers).map(|s| s.id.0.as_str());
-            assert_eq!(recorded, expected.or(Some("codex")));
-            assert_eq!(note_for_dot(&writers).contains("Codex"), expected.is_none());
-        }
-        // 書いている会話がないか、もう続けられないなら、新しく始めてよい。
+        let ending = writer("ending", "codex", "interrupted");
         let lost = writer("lost", "codex", "unknown");
-        for writers in [vec![], vec![&lost]] {
-            assert!(note_for_dot(&writers).contains("start_track_session"));
+        for (writers, expected) in [
+            (vec![&live, &claude, &codex], "codex"),
+            (vec![&codex, &live, &claude], "live"),
+            (vec![&codex, &claude], "codex"),
+            (vec![&live, &ending, &lost], "live"),
+            (vec![&claude, &ending, &lost], "claude"),
+        ] {
+            for found in [pick_writer(&writers), recorded_writer(&writers)] {
+                assert_eq!(found.map(|s| s.id.0.as_str()), Some(expected));
+            }
+        }
+        for gone in [&ending, &lost] {
+            assert_eq!(pick_writer(&[gone]), None);
+            // 記録には、発言を渡せない会話でも残す。
+            assert_eq!(recorded_writer(&[gone]), Some(gone));
         }
     }
 

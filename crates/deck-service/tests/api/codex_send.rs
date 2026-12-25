@@ -11,6 +11,7 @@ use crate::codex_start::codex_support::World;
 use crate::codex_start::{Deck, Disk, idle_codex, on_codex};
 use crate::common::*;
 use crate::dot::set_up_dot;
+use crate::limit_update::CI_FAILED;
 use crate::send_queue::marks::put;
 
 type Rows = Vec<(String, Option<String>)>;
@@ -77,6 +78,17 @@ impl Deck {
     async fn bot_says(&self, app: &Router, id: &SessionId, text: &str) -> (bool, String) {
         let arguments = json!({ "session": id.0, "text": text });
         tool(app, "project-p", "send_to_session", arguments).await
+    }
+
+    /// GitHub の、作業 #1 の PR の head と CI を変えて、マージキューの回を1回回す。
+    fn show_ci(&self, head: &str, ci: CiState) {
+        self.h.works.lock().unwrap().works[0].pr = Some(PrRef {
+            head_sha: Some(head.into()),
+            ci: Some(ci),
+            ..pr(PrState::Draft)
+        });
+        self.h.service.poll_works().unwrap();
+        self.h.service.advance_merge_queue().unwrap();
     }
 
     /// 「bot の仕事を受けた」と、停止ポートに残っているか。
@@ -297,6 +309,43 @@ async fn a_codex_that_took_a_bot_message_still_listens_to_the_user_during_a_paus
     assert_eq!(hold, Some(WaitHold::BotStopped));
     let (refused, _) = d.bot_says(&app, &id, "b3").await;
     assert!(refused && drive());
+}
+
+/// CI の失敗と、直して通ったことは、手の空いた Codex にも作業中の Codex にも、1回だけ渡る。
+#[tokio::test]
+async fn pr_notices_go_to_codex_once() {
+    for working in [false, true] {
+        let disk = Disk::new(&format!("send-pr-{working}"));
+        let d = disk.open();
+        let (id, world) = d.codex("k").await;
+        let _ = set_up_dot(&d.h, "1").await;
+        d.show_ci("aaaaaaa111", CiState::Pending);
+        if working {
+            world.note("turn/started", json!({ "id": "tu0" }));
+            d.until(&id, SessionState::Working).await;
+        }
+        let turn = |n: usize, what: &str| {
+            d.wait(what, || world.turns().len() == n);
+            assert!(world.turns()[n - 1].contains(what));
+            d.wait("受け付け", || d.rows(&id).is_empty());
+            for _ in 0..3 {
+                d.h.service.advance_merge_queue().unwrap();
+            }
+            d.idle_for_minutes();
+            assert!(d.rows(&id).is_empty());
+            world.finish(n);
+        };
+        d.show_ci("bbbbbbb222", CiState::Failed);
+        if working {
+            assert_eq!(d.rows(&id).len(), 1);
+            let ended = json!({ "id": "tu0", "status": "completed" });
+            world.note("turn/completed", ended);
+        }
+        turn(1, CI_FAILED);
+        d.show_ci("ccccccc333", CiState::Passed);
+        turn(2, "の CI が通りました");
+        assert!(d.took_bot_work());
+    }
 }
 
 /// 「bot の仕事を受けた」か、渡す印を書けなければ、印を残さずに待ち、30秒たってからやり直す。
@@ -657,6 +706,23 @@ async fn an_interrupt_during_the_preparation_tells_the_bot_what_it_drops() {
             assert!(text.contains(part), "{text}");
         }
     }
+}
+
+/// 知らせる bot がいないときに、準備の途中の中断で消した PR の知らせは、続く会話へ、また出さない。
+#[tokio::test]
+async fn a_pr_notice_dropped_by_an_interrupt_does_not_come_back() {
+    let disk = Disk::new("send-interrupt-pr");
+    let (d, id) = preparing(&disk, idle_codex("k"));
+    d.show_ci("aaaaaaa111", CiState::Pending);
+    d.show_ci("bbbbbbb222", CiState::Failed);
+    assert_eq!(d.rows(&id).len(), 1);
+    d.h.service.interrupt_session(&id).unwrap();
+    d.world().prepare();
+    d.until(&id, SessionState::Idle).await;
+    d.show_ci("bbbbbbb222", CiState::Failed);
+    d.idle_for_minutes();
+    assert!(d.rows(&id).is_empty());
+    assert!(d.world().turns().is_empty());
 }
 
 /// 版の切り替えの準備中、終わる途中、前の実行のもの、終わったものには、利用者にも bot にも、ためずに断り、鍵も残さない。

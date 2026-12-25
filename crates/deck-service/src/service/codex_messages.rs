@@ -29,6 +29,14 @@ use super::{Service, conflict, internal, is_ended, lock};
 /// 断られたわけを残す長さ（文字数）。
 const REASON_CHARS: usize = 200;
 
+/// 版の切り替えの準備中に、Codex の会話への発言を断る文。
+const DRAINING_CODEX: &str = "版の切り替えの準備中なので、Codex の会話には今は送れない";
+
+/// 版の切り替えの準備中なので断られただけか。何も残していないので、切り替えたあとに、別の相手へ送り直せる。
+pub(super) fn is_codex_drain_refusal(message: &str) -> bool {
+    message == DRAINING_CODEX
+}
+
 /// 渡した発言。結果を書けるまで覚えておく。
 #[derive(Debug, Clone)]
 struct Turn {
@@ -65,10 +73,7 @@ impl Service {
             return Err(unresumable_session());
         }
         match self.draining() {
-            true => Err(
-                conflict("版の切り替えの準備中なので、Codex の会話には今は送れない")
-                    .with_hint(ApiErrorHint::RetryLater),
-            ),
+            true => Err(conflict(DRAINING_CODEX).with_hint(ApiErrorHint::RetryLater)),
             false => Ok(()),
         }
     }
