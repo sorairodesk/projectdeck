@@ -138,6 +138,18 @@ impl Service {
         Ok(outcome)
     }
 
+    /// 手が空いていて、今渡せば受け取れる Codex の世代。
+    fn free_generation(&self, runtime: &dyn AgentRuntime, id: &SessionId) -> Option<String> {
+        let free = self.session_ready(runtime, id) && runtime.can_run_now(id);
+        free.then(|| self.ready_generation(id))?
+    }
+
+    /// 今ためれば、すぐに渡る Codex の会話か。読めなければ、渡らないとする。
+    pub(super) fn codex_is_free(&self, runtime: &dyn AgentRuntime, id: &SessionId) -> bool {
+        let waiting = self.has_queued(&QueueTarget::Session(id.clone()));
+        self.free_generation(runtime, id).is_some() && waiting.is_ok_and(|waiting| !waiting)
+    }
+
     /// 手の空いた Codex に、先頭の発言を渡す。渡す前に印を保存し、渡せたかは [`Self::turn_ended`] で聞く。出来事は
     /// 取り出さない（`send_to_codex` からも呼ぶ）。許可を取れないか、記録を残せない bot の発言は、印を付けずに残す。
     pub(super) fn hand_to_codex(
@@ -152,10 +164,7 @@ impl Service {
             Next::Bot(bot) => (bot_ref(bot), bot.message.text.clone()),
             Next::Old(_) => return,
         };
-        if !self.session_ready(runtime, id) || !runtime.can_run_now(id) {
-            return;
-        }
-        let Some(generation) = self.ready_generation(id) else {
+        let Some(generation) = self.free_generation(runtime, id) else {
             return;
         };
         let attempt = match new_session_id() {
@@ -444,6 +453,67 @@ mod tests {
             };
             let (service, id) = (&self.service, self.id.clone());
             service.send_to_codex(&mut self.runtime, &id, &request, true, text.into())
+        }
+
+        /// 会話の作業を、自動で始める番の来た Track にする。
+        fn start_automatically(&self) -> TrackId {
+            let repo = RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            };
+            let work = WorkRef {
+                project: ProjectId("p".into()),
+                repo: repo.clone(),
+                issue: IssueNumber(1),
+            };
+            let now = self.service.clock.now();
+            let track = Track {
+                id: TrackId("t".into()),
+                project: work.project.clone(),
+                title: "T".into(),
+                column: Column::Todo,
+                priority: None,
+                tags: Vec::new(),
+                links: vec![TrackLink {
+                    item: TrackItem::Issue(GitHubItem::new(repo, work.issue)),
+                    origin: LinkOrigin::Auto,
+                }],
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                after: Vec::new(),
+                auto_start: Some(AutoStart {
+                    prompt: None,
+                    started: None,
+                }),
+                lanes: Vec::new(),
+                model: None,
+            };
+            let id = track.id.clone();
+            let summary = WorkSummary {
+                outside_author: None,
+                triage: None,
+                work: work.clone(),
+                title: "W".into(),
+                column: Column::Todo,
+                priority: None,
+                tags: Vec::new(),
+                pr: None,
+                updated_at: None,
+            };
+            let on_work = WorkBinding {
+                target: BindingTarget::Work(work),
+                session: self.id.clone(),
+            };
+            for event in [
+                DeckEvent::WorkUpdated(summary),
+                DeckEvent::TrackUpdated(track),
+                DeckEvent::BindingAdded(on_work),
+            ] {
+                let inner = &mut lock(&self.service.inner);
+                self.service.record(inner, now, event).unwrap();
+            }
+            id
         }
 
         /// bot が `text` を送る。渡さずにためる。
@@ -908,6 +978,33 @@ mod tests {
         lock(&desk.service.restoring).remove(&dir);
         desk.deliver();
         assert_eq!(desk.handed().len(), 1);
+    }
+
+    /// 自動の開始は、チェックポイントへ戻している間の断りを失敗と残さずに待ち、戻し終わったら、同じ会話で1回だけ始める。
+    #[test]
+    fn an_automatic_start_waits_while_the_folder_is_restored() {
+        let mut desk = Desk::ready();
+        let track = desk.start_automatically();
+        *lock(&desk.service.runtime) = Box::new(std::mem::take(&mut desk.runtime));
+        let dir = desk.home.path().to_path_buf();
+        lock(&desk.service.restoring).insert(dir.clone());
+        let started = || {
+            desk.service.start_ready_tracks().unwrap();
+            let state = lock(&desk.service.inner).store.state().unwrap();
+            let mut tracks = state.tracks.into_iter();
+            let auto = tracks.find(|t| t.id == track).unwrap().auto_start;
+            auto.unwrap().started
+        };
+        assert_eq!(started(), None);
+        assert!(desk.rows().is_empty());
+        lock(&desk.service.restoring).remove(&dir);
+        let begun = started().unwrap();
+        assert_eq!(
+            (begun.session.as_ref(), begun.error),
+            (Some(&desk.id), None)
+        );
+        assert_eq!(started().unwrap().session, begun.session);
+        assert_eq!(desk.rows().len(), 1);
     }
 
     /// 準備が済んでいても、まだ聞いていないうちの中断は、準備の途中の中断として、ためた発言を取り消す。

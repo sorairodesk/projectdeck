@@ -260,7 +260,7 @@ impl Deck {
         self.codex.launches.load(Ordering::SeqCst)
     }
 
-    fn claude_starts(&self) -> usize {
+    pub(crate) fn claude_starts(&self) -> usize {
         self.claude.opened.lock().unwrap().len()
     }
 

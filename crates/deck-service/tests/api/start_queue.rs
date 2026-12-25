@@ -1556,13 +1556,13 @@ async fn an_automatic_start_waits_for_a_guarded_folder() {
     assert_eq!(starts(&h, "続きの作業").len(), 1);
 }
 
-/// 利用者が Codex で作業している Issue は、送りもせず、2つ目も始めずに待ち、終わったら始める。手の空いた Claude の
-/// 会話が残っていても起こさない。Claude も動いていれば、そちらに送る（#90）。
+/// 利用者が Codex で作業している Issue は、すぐ渡せるまで、送りもせず、2つ目も始めずに待ち、終わったら始める。先に始めた
+/// Claude の会話が残っていても送らない。Codex がもう終わるところなら、Claude に送る（#90）。
 #[tokio::test]
 async fn an_automatic_start_waits_for_work_on_codex() {
     use crate::{codex_messages::as_codex, limit_move::in_state};
-    use SessionState::{Idle, WaitingPermission, Working};
-    // Claude の会話（なければ `None`）と、それより新しい Codex の会話。
+    use SessionState::{Idle, Interrupted, WaitingPermission, Working};
+    // Claude の会話（なければ `None`）と、それより新しい Codex の会話。偽の Codex は、準備ができたと言わない。
     let cases = [
         (None, Working),
         (None, Idle),
@@ -1570,10 +1570,11 @@ async fn an_automatic_start_waits_for_work_on_codex() {
         (Some(Idle), WaitingPermission),
         (Some(Idle), Idle),
         (Some(Working), Working),
+        (Some(Idle), Interrupted),
     ];
     for (claude, codex) in cases {
         let case = format!("{claude:?} {codex:?}");
-        let with_claude = claude == Some(SessionState::Working);
+        let with_claude = codex == Interrupted;
         let h = harness_built(MemoryStore::default(), None, true, None);
         h.service.poll_works().unwrap();
         adopt(&h, &track_id(&h, 1).await, "adopt-1").await;
@@ -1602,11 +1603,8 @@ async fn an_automatic_start_waits_for_work_on_codex() {
         assert_eq!(of(&open[1]), 0);
         assert!(starts(&h, "続きの作業").is_empty());
         let auto = card_of(&h.state().await, 1).track.auto_start.unwrap();
-        // 作業中の会話への分は、手が空くまで並んで待つ。
-        let waiting = h.session_queue(&open[0]).await.join("\n");
-        let told = of(&open[0]) + waiting.matches("続きの作業").count();
         assert_eq!(
-            (told == 1, auto.started.is_some()),
+            (of(&open[0]) == 1, auto.started.is_some()),
             (with_claude, with_claude),
             "{case}"
         );
@@ -1616,9 +1614,11 @@ async fn an_automatic_start_waits_for_work_on_codex() {
         h.emit(vec![as_codex(&open[1], SessionState::Done)]);
         h.advance(60);
         h.service.start_ready_tracks().unwrap();
-        // 手の空いた Claude が残っていれば、続きはそこへ送る。
+        // Claude が残っていれば、続きはそこへ送る。作業中なら、手が空くまで並んで待つ。
         let resumed = usize::from(claude.is_some());
-        assert_eq!(of(&open[0]), resumed, "{case}");
+        let waiting = h.session_queue(&open[0]).await.join("\n");
+        let told = of(&open[0]) + waiting.matches("続きの作業").count();
+        assert_eq!(told, resumed, "{case}");
         assert_eq!(starts(&h, "続きの作業").len(), 1 - resumed, "{case}");
     }
 }

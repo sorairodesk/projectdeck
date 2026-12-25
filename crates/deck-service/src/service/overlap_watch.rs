@@ -51,9 +51,10 @@ use deck_store::{QueueTarget, StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::bot_send::BotSent;
+use super::codex_messages::is_codex_drain_refusal;
 use super::diff::session_repos;
 use super::dot_workers::WORKER_NOTICE;
-use super::executor_guard::ensure_takes_messages;
+use super::executor_guard::cannot_resume;
 use super::{Service, is_ended, lock, tracks};
 use crate::coordinator::coordinator_id;
 use crate::worktree_overlap::{self, Look, Scratch};
@@ -890,7 +891,7 @@ impl Service {
         Ok(())
     }
 
-    /// 比べる作業と、比べなかった作業の Track（チェックポイントを戻している、数の上限を超えた）。
+    /// 比べる作業と、比べなかった作業の Track（チェックポイントを戻している、続きを送れない Codex、数の上限を超えた）。
     /// 変更を読む場所が設定されていなければ、ない。
     /// 見張る Track（作業中と Preview の列の、クラウドで動かさないもの）も返す。比べる作業のない Track
     /// （作業のセッションを閉じた、終わった、企画を外したなど）も、ぶつかりがなくなったとは見なさず、比べなかった
@@ -941,9 +942,15 @@ impl Service {
                     skipped.insert(track.id.clone());
                     continue;
                 };
-                if !seen.insert(dir.clone()) {
+                if seen.contains(&dir) {
                     continue;
                 }
+                // 伝える相手がいないので組に入れない。変更は残っているので、ぶつかりがなくなったとは見なさない。
+                if cannot_resume(session) {
+                    skipped.insert(track.id.clone());
+                    continue;
+                }
+                seen.insert(dir.clone());
                 workers.push(Worker {
                     project: track.project.clone(),
                     track: track.id.clone(),
@@ -1132,9 +1139,15 @@ impl Service {
         {
             return Ok(());
         }
-        ensure_takes_messages(&session)?;
+        // もう終わる Codex には伝えない。止めるものがなくなる。
+        if let Err(refused) = self.ensure_codex_listens(&session)
+            && !is_codex_drain_refusal(&refused.message)
+        {
+            return Err(refused);
+        }
         // チェックポイントへ戻している間と、bot の停止中・リポジトリの保護中は、ためるだけにする（渡すときに確かめ
-        // 直す）。答えを受けて1度だけ知らせるので、ここで捨てると、待たせたことがセッションに伝わらない。
+        // 直す）。答えを受けて1度だけ知らせるので、ここで捨てると、待たせたことがセッションに伝わらない。Codex では、
+        // 版の切り替えの準備中も同じ（切り替えを見送れば、会話は続く）。
         if self.ensure_not_restoring(id).is_ok() {
             match self.bot_send_to_session(runtime, id, text, &[]) {
                 Ok(BotSent::Sent(_) | BotSent::Queued(_)) => return Ok(()),

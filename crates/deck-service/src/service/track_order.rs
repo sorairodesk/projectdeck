@@ -25,7 +25,7 @@ use deck_store::{StoreError, StoredState};
 
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
-use super::executor_guard::takes_no_bot_messages;
+use super::executor_guard::is_leaving;
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
@@ -501,8 +501,7 @@ pub(super) fn work_of(track: &Track, state: &StoredState) -> Option<WorkRef> {
 ///
 /// 待つ間に利用者が画面から始めて、いくつもあるときに前の会話を起こすと、同じ作業が2つ動く。別の Issue の作業で
 /// ないもの、動いているもの、新しいものの順に選ぶ（#1721）。許可や回答を待って止まったままのものは、動いているものに
-/// 数えない。どちらも動いているなら、発言を渡せない Codex の会話を後にする。手の空いた
-/// Codex が新しければ、それを選ぶ（待つ）。利用者が、そこで続けているため。
+/// 数えない。もう終わる Codex は選ばない。
 fn live_work<'a>(
     runtime: &dyn AgentRuntime,
     state: &'a StoredState,
@@ -533,15 +532,11 @@ fn live_work<'a>(
             && live.contains(&s.id)
             && s.role == Some(SessionRole::Work)
             && !is_ended(s.state)
+            && !is_leaving(s)
     });
     candidates.max_by_key(|s| {
         let moving = matches!(s.state, SessionState::Queued | SessionState::Working);
-        (
-            !other_issue(s),
-            moving,
-            !(moving && takes_no_bot_messages(s)),
-            s.started_at,
-        )
+        (!other_issue(s), moving, s.started_at)
     })
 }
 
@@ -673,8 +668,11 @@ impl Service {
             }
         };
         let live = live_work(runtime, state, track, &work);
-        // 利用者が Codex で作業している。送れないが、もう1つ始めると同じ作業が2つ動くので、終わるのを待つ（#90）。
-        if live.is_some_and(takes_no_bot_messages) {
+        // Codex の会話は、終わると続きができない。並べただけで始めたと残すと、渡る前に終わったとき、もう始まらない
+        // ので、すぐ渡せるまで待つ（#90）。
+        if live
+            .is_some_and(|s| s.provider == Provider::Codex && !self.codex_is_free(runtime, &s.id))
+        {
             return Ok(Attempt::Wait(StartWait::SessionBusy));
         }
         // 上限は、時間のかかる確かめの前に見る。もうある会話へ送るものは止めない（#484）。
@@ -793,6 +791,10 @@ impl Service {
                     failed(
                         "作業のセッションに頼んだが、届いたか分からない。会話を見て確かめる".into(),
                     )
+                }
+                // 終わり始めたか、戻している間。失敗と残すと、もう始まらない。
+                Err(_) if session.provider == Provider::Codex => {
+                    Attempt::Wait(StartWait::SessionBusy)
                 }
                 Err(error) => failed(format!("セッションに送れない: {}", error.message)),
             };

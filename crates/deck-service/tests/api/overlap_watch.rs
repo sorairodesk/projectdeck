@@ -16,6 +16,16 @@ struct Pair {
     sessions: Vec<(SessionId, PathBuf)>,
 }
 
+impl Pair {
+    /// 後の作業を、`state` の Codex にする。
+    fn later_codex(&self, state: SessionState) -> DeckEvent {
+        let (id, dir) = &self.sessions[1];
+        let mut codex = work_session(id, dir, state);
+        codex.provider = Provider::Codex;
+        DeckEvent::SessionUpdated(codex)
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
@@ -375,21 +385,72 @@ async fn holding_the_later_track_waits_for_the_earlier_one_then_resumes_it() {
     assert_eq!(later.column, Column::InProgress);
 }
 
-/// 後の作業が Codex なら、知らせは渡せない。ためると、送れるようになった後に古い知らせが届くので、残さない（#90）。
+/// Codex の作業を待たせると、止まるようにという知らせを、手が空くまで並べる。もう終わる Codex には、残さない（#90）。
 #[tokio::test]
-async fn a_codex_worker_is_not_left_an_old_notice() {
+async fn only_a_codex_that_goes_on_is_told_to_stop() {
+    for (state, told) in [
+        (SessionState::Working, 1),
+        (SessionState::Idle, 1),
+        (SessionState::Interrupted, 0),
+    ] {
+        let places = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let pair = conflicting_pair(store, None, places.path(), false, state).await;
+        let h = &pair.h;
+        h.emit(vec![pair.later_codex(state)]);
+        h.service.watch_overlaps().unwrap();
+        let asks = pair_asks(h).await;
+        let _: AttentionItem = read(answer(h, &asks[0].id, choose(0), "a1").await).await;
+        assert_eq!(track(&h.state().await, &pair.later).column, Column::Todo);
+        let queued = h.session_queue(&pair.later_session).await;
+        assert_eq!(queued.len(), told, "{state:?} {queued:?}");
+        assert!(queued.iter().all(|text| text.contains("そこで止まって")));
+    }
+}
+
+/// 前の実行の Codex には何も伝えられないので、bot に「伝えて」と頼まず、利用者にも聞かない。変更は残っているので、聞いて
+/// ある組は閉じない。同じフォルダを引き継いだ会話があれば、そちらで比べる（#90）。
+#[tokio::test]
+async fn a_codex_of_the_previous_run_is_neither_reported_nor_forgotten() {
     let places = tempfile::tempdir().unwrap();
-    let (store, working) = (MemoryStore::default(), SessionState::Working);
-    let pair = conflicting_pair(store, None, places.path(), false, working).await;
+    let (store, unknown) = (MemoryStore::default(), SessionState::Unknown);
+    let pair = conflicting_pair(store, None, places.path(), false, unknown).await;
     let h = &pair.h;
-    let mut codex = work_session(&pair.later_session, &places.path().join("one"), working);
-    codex.provider = Provider::Codex;
-    h.emit(vec![DeckEvent::SessionUpdated(codex)]);
-    h.service.watch_overlaps().unwrap();
-    let asks = pair_asks(h).await;
-    let _: AttentionItem = read(answer(h, &asks[0].id, choose(0), "a1").await).await;
-    assert_eq!(track(&h.state().await, &pair.later).column, Column::Todo);
-    assert!(h.session_queue(&pair.later_session).await.is_empty());
+    let look = || {
+        h.advance(15 * 60);
+        h.service.watch_overlaps().unwrap();
+    };
+    h.emit(vec![pair.later_codex(unknown)]);
+    look();
+    assert!(pair_asks(h).await.is_empty());
+
+    h.emit(vec![pair.later_codex(SessionState::Working)]);
+    look();
+    let asked = pair_asks(h).await;
+    assert_eq!(asked.len(), 1);
+    // 同じ Track の Claude が、ぶつからない別のフォルダで動いている。
+    let three = places.path().join("three");
+    let add = ["worktree", "add", "-q", "--detach"];
+    let args = [&add[..], &[three.to_str().unwrap(), "origin/develop"]].concat();
+    git(&pair.two, &args);
+    let claude = h.start(SessionRole::Work, "w3").await.session.id;
+    let on = |dir: &Path| DeckEvent::SessionUpdated(work_session(&claude, dir, SessionState::Idle));
+    h.emit(vec![
+        pair.later_codex(unknown),
+        on(&three),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(pair.later.clone()),
+            session: claude.clone(),
+        }),
+    ]);
+    look();
+    assert_eq!(pair_asks(h).await, asked);
+
+    let one = places.path().join("one");
+    std::fs::write(one.join("shared.rs"), "fn a() {}\n").unwrap();
+    h.emit(vec![on(&one)]);
+    look();
+    assert!(pair_asks(h).await.is_empty());
 }
 
 /// dot に分けさせると、dot に組とファイルを1回知らせる。Track は変えない。
