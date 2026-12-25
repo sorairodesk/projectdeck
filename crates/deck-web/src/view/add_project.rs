@@ -1,11 +1,11 @@
-//! 画面から企画を足す・外す（#419）。足す画面（`#/new-project`）、企画の画面の上の帯、企画の設定の外すところ。
+//! 画面から企画を足す・外す（#419）。足す画面（`#/new-project`）、企画の画面の上の帯、企画の設定の
+//! 起点の枝と clone の場所と、外すところ。
 
 use deck_api::{ProjectCheck, ProjectId, ProjectRegistry};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::add_project::{self as rules, AddForm, Removal};
-use crate::client;
+use crate::add_project::{self as rules, AddForm, CloneBand, Removal};
 use crate::route;
 use crate::sync::Shared;
 use crate::view::load::load;
@@ -14,12 +14,16 @@ use crate::view::parts::{
     BackLink, Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle,
 };
 use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
+use crate::{browser, client};
 
 /// 足した企画が画面のスナップショットに届くのを待つ、1回の長さと回数。届かなくても移る。
 const ARRIVE_STEP_MS: i32 = 200;
 const ARRIVE_STEPS: u32 = 25;
 /// 「足しました」を見せて、読み上げが読み始めるまで待つ長さ。
 const SAY_MS: i32 = 1_500;
+
+/// 手元の clone を用意している間に、様子を取り直す間隔。後ろは「通信量を抑える」のとき。
+const CLONE_POLL_MS: (i32, i32) = (10_000, 60_000);
 
 /// 送っているもの。終わるまで次を送らない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,12 +55,13 @@ impl Adding {
     }
 
     fn check(self) {
-        let asked = self.form.with_untracked(|f| f.repo.trim().to_owned());
+        let (asked, base) =
+            (self.form).with_untracked(|f| (f.repo.trim().to_owned(), f.base.trim().to_owned()));
         if asked.is_empty() || !self.begin(Doing::Checking) {
             return;
         }
         spawn_local(async move {
-            let result = client::check_project(asked.clone()).await;
+            let result = client::check_project(asked.clone(), typed(&base)).await;
             // 待っている間に画面を離れたら終わる。
             if self.doing.try_set(None).is_some() {
                 return;
@@ -64,8 +69,8 @@ impl Adding {
             match result {
                 Ok(result) => {
                     let said = rules::check_said(&result);
-                    self.form.update(|f| f.put_check(asked, result));
-                    // 待っている間にリポジトリを書き換えていたら、出す結果がない。
+                    self.form.update(|f| f.put_check(asked, base, result));
+                    // 待っている間にリポジトリか枝を書き換えていたら、出す結果がない。
                     if self.form.with_untracked(|f| f.current().is_some()) {
                         self.said.set(said);
                     }
@@ -111,6 +116,12 @@ impl Adding {
     }
 }
 
+/// 利用者が入れた枝。空なら送らない。
+fn typed(base: &str) -> Option<String> {
+    let base = base.trim();
+    (!base.is_empty()).then(|| base.to_owned())
+}
+
 fn go(href: &str) {
     let _ = web_sys::window().map(|w| w.location().set_hash(href));
 }
@@ -144,6 +155,14 @@ pub fn AddProjectPage(shared: Shared) -> impl IntoView {
         })
     });
     let locked = memo(move |_| form.with(AddForm::id_locked));
+    // 枝を書き換えている間も、確かめたリポジトリの既定の枝を見せておく。
+    let default_branch = memo(move |_| {
+        form.with(|f| {
+            let checked = f.checked.as_ref().filter(|c| c.asked == f.repo.trim());
+            checked.and_then(|c| c.result.found.as_ref()?.default_branch.clone())
+        })
+    });
+    let size = memo(move |_| current.with(|c| c.as_ref().and_then(|c| c.found.as_ref()?.size_kib)));
     let doing = adding.doing;
     view! {
         <PageHead>
@@ -192,6 +211,14 @@ pub fn AddProjectPage(shared: Shared) -> impl IntoView {
                     })
                 />
             </label>
+            {base_field(
+                move || form.with(|f| f.base.clone()),
+                move |value| {
+                    form.update(|f| f.base = value);
+                    adding.said.set(String::new());
+                },
+                move || default_branch.get(),
+            )}
             <div class="actions">
                 <button type="submit" disabled=move || !usable.get() || no_repo.get()>
                     {move || match doing.get() {
@@ -256,11 +283,29 @@ pub fn AddProjectPage(shared: Shared) -> impl IntoView {
                         }}
                     </span>
                 </label>
+                <label class="check">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || form.with(|f| f.clone)
+                        on:change=change_fn(move |ev| {
+                            let on = event_target_checked(&ev);
+                            form.update(|f| f.clone = on);
+                        })
+                    />
+                    "作業もできるようにする（サービスの PC に手元の clone を用意する）"
+                </label>
+                <p class="hint">
+                    {move || if form.with(|f| f.clone) {
+                        let size = size.get().map(|kib| format!("大きさの目安は{}です。", rules::size_text(kib)));
+                        format!("{}用意が終わると、作業を始められます。", size.unwrap_or_default())
+                    } else {
+                        "看板・Idea・会話だけの企画になります。手元の clone は、あとから企画の画面で用意できます。".into()
+                    }}
+                </p>
             </Show>
             <p class="notice">
                 "このリポジトリの中身を、作業の会話が動かします。中身を信頼できるリポジトリだけを足してください。"
             </p>
-            <p class="hint">"手元の clone がないうちは、看板・Idea・会話だけを使えます。"</p>
             {move || adding.add_error.get().map(|why| view! {
                 <Notice kind=NoticeKind::Error>{why}</Notice>
             })}
@@ -279,6 +324,35 @@ pub fn AddProjectPage(shared: Shared) -> impl IntoView {
             </div>
             <p id="add-project-blocked" class="hint">{move || blocked.get()}</p>
         </form>
+    }
+}
+
+/// 折りたたみの「起点の枝を変える」。
+fn base_field(
+    value: impl Fn() -> String + Send + Sync + 'static,
+    put: impl Fn(String) + 'static,
+    default_branch: impl Fn() -> Option<String> + Send + Sync + 'static,
+) -> impl IntoView {
+    view! {
+        <details class="fold add-project-base" data-ui="add-project-base">
+            <summary>"起点の枝を変える"</summary>
+            <label class="add-project-field">
+                <span>"起点の枝（空なら GitHub の既定の枝）"</span>
+                <input
+                    type="text"
+                    class="draft-text"
+                    autocomplete="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    placeholder=default_branch
+                    prop:value=value
+                    on:input=change_fn(move |ev| put(event_target_value(&ev)))
+                />
+                <span class="hint">
+                    "作業をこの枝から始め、PR もこの枝に向けます。決めたあとに変えるには、企画を外して足し直します。"
+                </span>
+            </label>
+        </details>
     }
 }
 
@@ -306,6 +380,7 @@ fn check_view(check: &ProjectCheck) -> AnyView {
             <dl class="add-project-facts">
                 {row("読む名義", check.login.clone())}
                 {found}
+                {check.base.clone().map(|base| row("起点の枝", base))}
             </dl>
             {(!refusals.is_empty() || unknown.is_some()).then(|| view! {
                 <div class="notice notice-error" data-ui="add-project-refusals">
@@ -327,38 +402,126 @@ fn check_view(check: &ProjectCheck) -> AnyView {
     .into_any()
 }
 
-/// 企画の画面の上に出す帯：足したばかりの読み込み中と、作業を始められない企画の説明。
+/// 企画の画面の上に出す帯：足したばかりの読み込み中と、手元の clone の様子。
 #[component]
 pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
-    let registry = load(client::fetch_project_registry);
+    let again = RwSignal::new(0_u32);
+    let registry = load(move || {
+        again.track();
+        client::fetch_project_registry()
+    });
     let minute = minute::current(shared.clock_skew);
+    let project = StoredValue::new(project);
     let band = memo(move |_| {
         let now = minute.get();
         registry.data.with(|registry| {
             shared.snapshot.with(|snapshot| {
-                rules::added_band(registry.as_ref()?, snapshot.as_ref()?, &project, now)
+                project.with_value(|id| {
+                    rules::added_band(registry.as_ref()?, snapshot.as_ref()?, id, now)
+                })
             })
         })
     });
-    let loading = memo(move |_| band.with(|b| b.is_some_and(|b| b.loading)));
-    let board_only = memo(move |_| band.with(|b| b.is_some_and(|b| b.board_only)));
+    let loading = memo(move |_| band.with(|b| b.as_ref().is_some_and(|b| b.loading)));
+    let clone = memo(move |_| band.with(|b| b.as_ref().and_then(|b| b.clone.clone())));
+    let stuck =
+        memo(move |_| band.with(|b| b.as_ref().map(|b| b.stuck.clone()).unwrap_or_default()));
+    let closed = memo(move |_| registry.data.with(|r| r.as_ref().and_then(rules::closed)));
+    // 用意の様子は出来事で届かないので、終わるまで取り直す。画面が隠れている間は取らない。
+    spawn_local(async move {
+        loop {
+            let saver = (shared.mode).with_untracked(|mode| mode.mode.is_saver());
+            client::sleep(if saver {
+                CLONE_POLL_MS.1
+            } else {
+                CLONE_POLL_MS.0
+            })
+            .await;
+            let Some(now) = clone.try_get_untracked() else {
+                return;
+            };
+            if now == Some(CloneBand::Preparing) && browser::is_visible() {
+                again.try_update(|n| *n = n.wrapping_add(1));
+            }
+        }
+    });
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let base = RwSignal::new(String::new());
+    let prepare = move |base: Option<String>| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            let result = client::prepare_project_clone(project.get_value(), base).await;
+            // 待っている間に画面を離れたら終わる。
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            match result {
+                Ok(list) => {
+                    registry.data.set(Some(list));
+                    // 押す前に始まっていた取得が、あとから古い様子で上書きしないようにする。
+                    again.update(|n| *n = n.wrapping_add(1));
+                    focus("project-clone", "[data-ui=project-clone-state]");
+                }
+                Err(failure) => error.set(Some(rules::failed(&failure))),
+            }
+        });
+    };
+    let button = move |name: &'static str, asked: Option<RwSignal<String>>| {
+        view! {
+            <div class="actions">
+                <button
+                    type="button"
+                    disabled=move || closed.with(Option::is_some)
+                    on:click=click_fn(move |_| prepare(asked.and_then(|base| typed(&base.get_untracked()))))
+                >
+                    {move || if busy.get() { "頼んでいます…" } else { name }}
+                </button>
+            </div>
+        }
+    };
     view! {
         <Show when=move || loading.get()>
             <p class="notice" role="status" data-ui="project-loading-issues">
                 "Issue を読み込んでいます（長くて約3分）"
             </p>
         </Show>
-        <Show when=move || board_only.get()>
-            <p class="notice" data-ui="project-board-only">{rules::BOARD_ONLY}</p>
+        <Show when=move || clone.with(Option::is_some)>
+            <section class="notice add-project" aria-label="手元の clone" data-ui="project-clone">
+                <p role="status" tabindex="-1" data-ui="project-clone-state">
+                    {move || clone.with(|c| c.as_ref().map(CloneBand::text))}
+                </p>
+                {move || match clone.get()? {
+                    CloneBand::Preparing => None,
+                    CloneBand::Failed(_) => Some(button("やり直す", None).into_any()),
+                    CloneBand::BoardOnly { base: Some(now) } => Some(view! {
+                        <p class="hint">{format!("起点の枝は {now} に決めてあります。")}</p>
+                        {button("作業もできるようにする", None)}
+                    }.into_any()),
+                    CloneBand::BoardOnly { base: None } => Some(view! {
+                        {base_field(move || base.get(), move |value| base.set(value), || None)}
+                        {button("作業もできるようにする", Some(base))}
+                    }.into_any()),
+                }}
+                {move || closed.get().map(|why| view! { <p class="hint">{format!("いまは用意を頼めません：{why}")}</p> })}
+                {move || error.get().map(|why| view! { <Notice kind=NoticeKind::Error>{why}</Notice> })}
+            </section>
+        </Show>
+        <Show when=move || stuck.with(|s| !s.is_empty())>
+            <p class="notice notice-amber" data-ui="project-stuck-issues">{move || stuck.with(|s| rules::stuck_text(s))}</p>
         </Show>
     }
 }
 
-/// 描き直したあとで、「この企画を外す」の中の焦点を移す。返事を待つ間にほかの欄へ移っていたら、奪わない。
-fn focus(selector: &'static str) {
+/// 描き直したあとで、欄 `panel`（`data-ui`）の中の焦点を移す。返事を待つ間にほかの欄へ移っていたら、奪わない。
+fn focus(panel: &'static str, selector: &'static str) {
     request_animation_frame(move || {
         let away = document().active_element().is_some_and(|at| {
-            let inside = at.closest("body, [data-ui=remove-project-panel]");
+            let inside = at.closest(&format!("body, [data-ui={panel}]"));
             inside
                 .ok()
                 .flatten()
@@ -374,7 +537,9 @@ fn focus(selector: &'static str) {
     });
 }
 
-/// 企画の設定の一番下の「この企画を外す」。
+const REMOVE_PANEL: &str = "remove-project-panel";
+
+/// 企画の設定の一番下の、画面から足した企画の起点の枝と clone の場所と、「この企画を外す」。
 #[component]
 pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
     let registry = load(client::fetch_project_registry);
@@ -386,11 +551,11 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
     // 押したボタンは消えるので、次に押すものへ焦点を移す。
     let ask = move |asking: bool| {
         confirming.set(asking);
-        focus(if asking {
-            "[data-ui=remove-project-confirm]"
-        } else {
-            "[data-ui=remove-project]"
-        });
+        let next = match asking {
+            true => "[data-ui=remove-project-confirm]",
+            false => "[data-ui=remove-project]",
+        };
+        focus(REMOVE_PANEL, next);
     };
     let removal = memo(move |_| {
         let of = |r: &ProjectRegistry| project.with_value(|id| rules::removal(r, id));
@@ -412,7 +577,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
                     done.set(true);
                     confirming.set(false);
                     registry.data.set(Some(list));
-                    focus("[data-ui=remove-project-panel] > summary");
+                    focus(REMOVE_PANEL, "[data-ui=remove-project-panel] > summary");
                 }
                 Err(failure) => {
                     error.set(Some(rules::failed(&failure)));
@@ -493,8 +658,21 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
         .into_any(),
     }
     };
+    let place = memo(move |_| {
+        let of = |r: &ProjectRegistry| project.with_value(|id| rules::place(r, id));
+        registry.data.with(|r| r.as_ref().and_then(of))
+    });
     view! {
-        <details class="fold remove-project" data-ui="remove-project-panel">
+        {move || place.get().map(|place| view! {
+            <section class="add-project" aria-label="作業の起点" data-ui="project-place">
+                <dl class="add-project-facts">
+                    {place.base.map(|base| view! { <div><dt>"起点の枝"</dt><dd>{base}</dd></div> })}
+                    {place.path.map(|path| view! { <div><dt>"手元の clone"</dt><dd>{path}</dd></div> })}
+                </dl>
+                <p class="hint">"起点の枝を変えるには、この企画を外して足し直します。clone の場所は変えられません。"</p>
+            </section>
+        })}
+        <details class="fold remove-project" data-ui=REMOVE_PANEL>
             <summary>"この企画を外す"</summary>
             <div class="add-project">
                 <p class="add-project-said" role="status">{move || done.get().then_some("外しました。")}</p>

@@ -3,13 +3,13 @@
 //! 足してよいかを決めるのはサービスで、ここは、確かめる前に押せないようにすることと、言葉を持つ。
 
 use deck_api::{
-    AddProjectRequest, CheckedRepo, ProjectCheck, ProjectId, ProjectRegistry, RegisteredProject,
-    SourceKind, StateSnapshot, SuggestedProject, Timestamp,
+    AddProjectRequest, CheckedRepo, IssueNumber, ProjectCheck, ProjectCloneState, ProjectId,
+    ProjectRegistry, RegisteredProject, SourceKind, StateSnapshot, SuggestedProject, Timestamp,
 };
 
 use crate::base::ClientError;
 
-/// 足す画面の、手元の clone についての注意。`startable` が `false` の企画にも同じ文を出す。
+/// 手元の clone を用意しない企画に出す文。
 pub const BOARD_ONLY: &str =
     "看板・Idea・会話だけを使えます。作業を始めるには、手元の clone が要ります。";
 
@@ -23,17 +23,22 @@ const FIRST_FETCH_SECS: i64 = 60;
 const MAX_ID_LEN: usize = 63;
 const MAX_NAME_CHARS: usize = 80;
 
-/// 確かめた結果と、そのとき入れてあったリポジトリの文。
+/// 確かめた結果と、そのとき入れてあったリポジトリと起点の枝の文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
     pub asked: String,
+    pub base: String,
     pub result: ProjectCheck,
 }
 
 /// 足す画面に入れた値。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddForm {
     pub repo: String,
+    /// 作業を始める起点の枝。空なら GitHub の既定の枝。
+    pub base: String,
+    /// 作業もできるよう、手元の clone を用意する。
+    pub clone: bool,
     pub id: String,
     pub name: String,
     pub checked: Option<Checked>,
@@ -41,10 +46,24 @@ pub struct AddForm {
     pub offered: Option<SuggestedProject>,
 }
 
+impl Default for AddForm {
+    fn default() -> Self {
+        Self {
+            repo: String::new(),
+            base: String::new(),
+            clone: true,
+            id: String::new(),
+            name: String::new(),
+            checked: None,
+            offered: None,
+        }
+    }
+}
+
 impl AddForm {
-    /// 確かめた結果を入れる。おすすめの ID と名前は、利用者が書き換えていなければ入れ替える。前の企画の続きなら、
+    /// リポジトリ `asked` と起点の枝 `base` を確かめた結果を入れる。おすすめの ID と名前は、利用者が書き換えていなければ入れ替える。前の企画の続きなら、
     /// ID はいつもその企画のものにする。
-    pub fn put_check(&mut self, asked: String, result: ProjectCheck) {
+    pub fn put_check(&mut self, asked: String, base: String, result: ProjectCheck) {
         if let Some(new) = &result.suggested {
             let before = self.offered.replace(new.clone());
             let untouched = |text: &str, old: Option<&str>| {
@@ -60,14 +79,18 @@ impl AddForm {
                 self.name = new.name.clone();
             }
         }
-        self.checked = Some(Checked { asked, result });
+        self.checked = Some(Checked {
+            asked,
+            base,
+            result,
+        });
     }
 
-    /// 今のリポジトリを確かめた結果。リポジトリを変えたら、確かめ直すまで `None`。
+    /// 今のリポジトリと起点の枝を確かめた結果。どちらかを変えたら、確かめ直すまで `None`。
     pub fn current(&self) -> Option<&ProjectCheck> {
         self.checked
             .as_ref()
-            .filter(|checked| checked.asked == self.repo.trim())
+            .filter(|c| c.asked == self.repo.trim() && c.base == self.base.trim())
             .map(|checked| &checked.result)
     }
 
@@ -80,7 +103,10 @@ impl AddForm {
     /// 足す要求。まだ足せなければ、そのわけ。
     pub fn request(&self) -> Result<AddProjectRequest, &'static str> {
         let Some(check) = self.current() else {
-            return Err(match self.checked {
+            return Err(match &self.checked {
+                Some(checked) if checked.asked == self.repo.trim() => {
+                    "起点の枝を変えたので、もう一度確かめてください。"
+                }
                 Some(_) => "リポジトリを変えたので、もう一度確かめてください。",
                 None => "先にリポジトリを確かめてください。",
             });
@@ -104,9 +130,9 @@ impl AddForm {
             // GitHub で名前が変わったかは、入れた名前のほうで見る。
             repo: self.repo.trim().into(),
             expected_login: check.login.clone(),
-            // 手元の clone を用意する欄と、起点の枝の欄は、まだ画面にない（#419）。
-            clone: false,
-            base: None,
+            clone: self.clone,
+            // 確かめた枝だけを送る。既定の枝と同じなら、サービスは応答に入れない。
+            base: check.base.clone(),
         })
     }
 }
@@ -171,12 +197,83 @@ fn registered<'a>(registry: &'a ProjectRegistry, id: &ProjectId) -> Option<&'a R
 }
 
 /// 企画の画面の上に出す帯。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddedBand {
     /// 足したばかりで、最初の Issue がまだ並んでいない。
     pub loading: bool,
-    /// 手元の clone がなく、作業を始められない。
-    pub board_only: bool,
+    /// 手元の clone がまだない企画の様子。作業を始められるなら `None`。
+    pub clone: Option<CloneBand>,
+    /// 前の作業フォルダが残っていて、始められない Issue。
+    pub stuck: Vec<IssueNumber>,
+}
+
+/// 手元の clone がまだない企画の様子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloneBand {
+    /// 用意していない。`base` は、もう決めてある起点の枝。
+    BoardOnly { base: Option<String> },
+    /// 用意している（順番待ちも）。
+    Preparing,
+    /// 用意できなかったわけ。
+    Failed(String),
+}
+
+impl CloneBand {
+    pub fn text(&self) -> String {
+        match self {
+            Self::BoardOnly { .. } => BOARD_ONLY.into(),
+            Self::Preparing => {
+                "手元の clone を用意しています。できると、作業を始められます。".into()
+            }
+            Self::Failed(why) => format!("手元の clone を用意できませんでした：{why}"),
+        }
+    }
+}
+
+fn clone_band(project: &RegisteredProject) -> Option<CloneBand> {
+    let Some(clone) = &project.clone else {
+        // 設定のファイルに clone の場所があれば、Deck は用意しないが始められる。
+        let base = project.base.clone();
+        return (!project.startable).then_some(CloneBand::BoardOnly { base });
+    };
+    match clone.state {
+        ProjectCloneState::Missing | ProjectCloneState::Queued | ProjectCloneState::Cloning => {
+            Some(CloneBand::Preparing)
+        }
+        ProjectCloneState::Ready => None,
+        ProjectCloneState::Failed => {
+            let why = clone.reason.clone();
+            Some(CloneBand::Failed(
+                why.unwrap_or_else(|| "わけが分からない".into()),
+            ))
+        }
+    }
+}
+
+/// 「始められない Issue」の番号の並び。
+pub fn stuck_text(issues: &[IssueNumber]) -> String {
+    let numbers: Vec<_> = issues.iter().map(|n| format!("#{}", n.0)).collect();
+    format!(
+        "前の作業フォルダが残っているので始められない Issue：{}",
+        numbers.join("、")
+    )
+}
+
+/// 「企画の設定」に出す、起点の枝と clone の場所。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub base: Option<String>,
+    pub path: Option<String>,
+}
+
+/// `id` が画面から足した企画で、決めた枝か clone があれば、その場所。
+pub fn place(registry: &ProjectRegistry, id: &ProjectId) -> Option<Place> {
+    let project = registered(registry, id)?;
+    let place = Place {
+        base: project.base.clone(),
+        path: project.clone.as_ref().and_then(|clone| clone.path.clone()),
+    };
+    (place.base.is_some() || place.path.is_some()).then_some(place)
 }
 
 /// `id` が画面から足した企画なら、出すもの。何もなければ `None`。
@@ -198,9 +295,10 @@ pub fn added_band(
     });
     let band = AddedBand {
         loading: !listed && !fetched && waited < FIRST_ISSUES_SECS,
-        board_only: !project.startable,
+        clone: clone_band(project),
+        stuck: (project.clone.as_ref()).map_or_else(Vec::new, |clone| clone.stuck_issues.clone()),
     };
-    (band.loading || band.board_only).then_some(band)
+    (band.loading || band.clone.is_some() || !band.stuck.is_empty()).then_some(band)
 }
 
 /// 「企画の設定」の、外すところに出すもの。
@@ -247,7 +345,8 @@ pub fn removal(registry: &ProjectRegistry, id: &ProjectId) -> Removal {
 #[cfg(test)]
 mod tests {
     use deck_api::{
-        FetchState, RepoRef, Rev, SourceStatus, SuggestedProject, UnusedProject, WorkSummary,
+        FetchState, ProjectClone, RepoRef, Rev, SourceStatus, SuggestedProject, UnusedProject,
+        WorkSummary,
     };
 
     use super::*;
@@ -288,7 +387,7 @@ mod tests {
             repo: asked.into(),
             ..AddForm::default()
         };
-        form.put_check(asked.trim().into(), result);
+        form.put_check(asked.trim().into(), String::new(), result);
         form
     }
 
@@ -301,7 +400,11 @@ mod tests {
             ..AddForm::default()
         };
         assert!(fresh.request().unwrap_err().contains("先にリポジトリ"));
-        fresh.put_check("owner/example".into(), check("example", false));
+        fresh.put_check(
+            "owner/example".into(),
+            String::new(),
+            check("example", false),
+        );
         let request = fresh.request().unwrap();
         assert_eq!(request.id.0, "example");
         assert_eq!(request.repo, "owner/example");
@@ -341,18 +444,60 @@ mod tests {
         );
         form.name = "手引き".into();
         form.repo = "owner/other".into();
-        form.put_check("owner/other".into(), check("other", false));
+        form.put_check("owner/other".into(), String::new(), check("other", false));
         assert_eq!((form.id.as_str(), form.name.as_str()), ("other", "手引き"));
         form.id = "mine".into();
-        form.put_check("owner/other".into(), check("other", false));
+        form.put_check("owner/other".into(), String::new(), check("other", false));
         assert_eq!(form.id, "mine");
         // 前の企画の続きは、前の ID でだけ足せる。小文字でない ID もある。
-        form.put_check("owner/other".into(), check("Old_One", true));
+        form.put_check("owner/other".into(), String::new(), check("Old_One", true));
         assert!(form.id_locked());
         assert_eq!(form.request().unwrap().id.0, "Old_One");
         // 続きでないリポジトリに替えたら、その ID は残さない。
-        form.put_check("owner/other".into(), check("other", false));
+        form.put_check("owner/other".into(), String::new(), check("other", false));
         assert_eq!(form.id, "other");
+    }
+
+    #[test]
+    fn the_branch_that_was_checked_is_the_one_sent() {
+        // 初めの形のままなら、clone を用意し、枝は送らない。
+        let mut form = form("owner/example", check("example", false));
+        let request = form.request().unwrap();
+        assert!(request.clone);
+        assert_eq!(request.base, None);
+        let sent = serde_json::to_value(&request).unwrap();
+        assert_eq!((&sent["clone"], sent.get("base")), (&true.into(), None));
+        form.clone = false;
+        let sent = serde_json::to_value(form.request().unwrap()).unwrap();
+        assert_eq!(sent.get("clone"), None);
+        // 枝を変えたら、確かめ直すまで足せない。元に戻せば足せる。
+        form.base = "develop".into();
+        assert!(form.request().unwrap_err().starts_with("起点の枝を変えた"));
+        form.base = "  ".into();
+        assert!(form.request().is_ok());
+        form.base = " develop ".into();
+        let on = |base: Option<&str>| ProjectCheck {
+            base: base.map(String::from),
+            ..check("example", false)
+        };
+        form.put_check(
+            "owner/example".into(),
+            "develop".into(),
+            on(Some("develop")),
+        );
+        assert_eq!(form.request().unwrap().base.as_deref(), Some("develop"));
+        // 既定の枝を書いたときは、応答に枝がない。既定に従う。
+        form.base = "main".into();
+        assert!(form.request().is_err());
+        form.put_check("owner/example".into(), "main".into(), on(None));
+        assert_eq!(form.request().unwrap().base, None);
+        // リポジトリも変えたら、そちらを言う。
+        form.repo = "owner/other".into();
+        assert!(
+            form.request()
+                .unwrap_err()
+                .starts_with("リポジトリを変えた")
+        );
     }
 
     /// 後から変えられない ID なので、間に打ち間違いを挟んでも、前のリポジトリの ID を残さない。
@@ -364,15 +509,15 @@ mod tests {
             ..check("none", false)
         };
         let mut form = form("owner/a", check("a", false));
-        form.put_check("owner/none".into(), refused());
+        form.put_check("owner/none".into(), String::new(), refused());
         form.repo = "owner/c".into();
-        form.put_check("owner/c".into(), check("c", false));
+        form.put_check("owner/c".into(), String::new(), check("c", false));
         assert_eq!(form.request().unwrap().id.0, "c");
         // 続きの企画の ID も残さない。書き換えた名前は残す。
-        form.put_check("owner/c".into(), check("Old_One", true));
+        form.put_check("owner/c".into(), String::new(), check("Old_One", true));
         form.name = "手引き".into();
-        form.put_check("owner/none".into(), refused());
-        form.put_check("owner/c".into(), check("c", false));
+        form.put_check("owner/none".into(), String::new(), refused());
+        form.put_check("owner/c".into(), String::new(), check("c", false));
         let request = form.request().unwrap();
         assert_eq!(
             (request.id.0.as_str(), request.name.as_str()),
@@ -468,10 +613,11 @@ mod tests {
         };
         let loading = AddedBand {
             loading: true,
-            board_only: false,
+            clone: None,
+            stuck: vec![],
         };
-        assert_eq!(band(&state, true, 0), Some(loading));
-        assert_eq!(band(&state, true, 209), Some(loading));
+        assert_eq!(band(&state, true, 0), Some(loading.clone()));
+        assert_eq!(band(&state, true, 209), Some(loading.clone()));
         assert_eq!(band(&state, true, 210), None);
         let source = |last| SourceStatus {
             source: SourceKind::GitHub,
@@ -481,15 +627,16 @@ mod tests {
             held_writes: None,
         };
         state.sources = vec![source(900)];
-        assert_eq!(band(&state, true, 0), Some(loading));
+        assert_eq!(band(&state, true, 0), Some(loading.clone()));
         state.sources = vec![source(1_059)];
-        assert_eq!(band(&state, true, 70), Some(loading));
+        assert_eq!(band(&state, true, 70), Some(loading.clone()));
         state.sources = vec![source(1_060)];
         assert_eq!(band(&state, true, 70), None);
         // 作業を始められないことは、いつまでも言う。
         let only = AddedBand {
             loading: false,
-            board_only: true,
+            clone: Some(CloneBand::BoardOnly { base: None }),
+            stuck: vec![],
         };
         assert_eq!(band(&state, false, 90_000), Some(only));
         state.sources = vec![];
@@ -502,6 +649,63 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn the_band_follows_the_clone_until_it_is_ready() {
+        let id = ProjectId("added".into());
+        let of = |state, startable| {
+            let mut registry = registry(startable);
+            registry.projects[0].base = Some("develop".into());
+            registry.projects[0].clone = state;
+            added_band(&registry, &snapshot(), &id, at(90_000))
+        };
+        let clone = |state, reason: Option<&str>, stuck: &[u32]| {
+            let path = (state == ProjectCloneState::Ready).then(|| "/work/.clones/a".into());
+            Some(ProjectClone {
+                state,
+                reason: reason.map(String::from),
+                path,
+                stuck_issues: stuck.iter().map(|n| IssueNumber(*n)).collect(),
+            })
+        };
+        let shown = |band: Option<AddedBand>| band.and_then(|band| band.clone);
+        for state in [
+            ProjectCloneState::Missing,
+            ProjectCloneState::Queued,
+            ProjectCloneState::Cloning,
+        ] {
+            let band = shown(of(clone(state, None, &[]), false));
+            assert_eq!(band, Some(CloneBand::Preparing));
+        }
+        assert_eq!(of(clone(ProjectCloneState::Ready, None, &[]), true), None);
+        let failed = shown(of(
+            clone(ProjectCloneState::Failed, Some("空きがない"), &[]),
+            false,
+        ));
+        assert!(failed.unwrap().text().ends_with("：空きがない"));
+        // 看板だけの企画は、決めてある枝を言う。設定のファイルに clone の場所があれば、何も出さない。
+        let base = Some("develop".into());
+        assert_eq!(shown(of(None, false)), Some(CloneBand::BoardOnly { base }));
+        assert_eq!(of(None, true), None);
+        // できていても、始められない Issue は言う。
+        let stuck = of(clone(ProjectCloneState::Ready, None, &[3, 12]), true).unwrap();
+        assert_eq!(stuck.clone, None);
+        assert!(stuck_text(&stuck.stuck).ends_with("：#3、#12"));
+    }
+
+    #[test]
+    fn the_settings_show_the_branch_and_the_place_of_the_clone() {
+        let mut registry = registry(true);
+        let of = |registry: &ProjectRegistry, id: &str| place(registry, &ProjectId(id.into()));
+        assert_eq!(of(&registry, "added"), None);
+        registry.projects[0].base = Some("develop".into());
+        registry.projects[1].base = Some("develop".into());
+        let place = of(&registry, "added").unwrap();
+        assert_eq!((place.base.as_deref(), place.path), (Some("develop"), None));
+        // 外した企画と、設定のファイルの企画には出さない。
+        assert_eq!(of(&registry, "gone"), None);
+        assert_eq!(of(&registry, "config"), None);
     }
 
     fn work(project: &ProjectId) -> WorkSummary {

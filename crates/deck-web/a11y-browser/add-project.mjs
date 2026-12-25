@@ -7,7 +7,7 @@
 // 見ること：企画が1つもない Deck から、キーボードだけで足せること、確かめるまでと、リポジトリを変えたあとは
 // 押せないこと、名義・公開か・注意が押す前に見えること、失敗の文がそのまま出て入れた値が残り、同じ中身で
 // 押し直せること、前の企画の続きは ID を変えられないこと、足せない相手ではわけが出て押せないこと、足した企画の
-// 上の帯、企画の設定から外せること、狭い画面、axe の違反がないこと。写真を add-project/ に残す。
+// 上の帯、手元の clone の用意と起点の枝、企画の設定から外せること、狭い画面、axe の違反がないこと。写真を add-project/ に残す。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -56,9 +56,9 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
   /// 画面を開く。`none` は企画のない Deck、`added` は初めから足してある企画。`early` は、足す答えより先に
-  /// 企画が画面に届いたことにする（本物のサービスはこの順で返す）。`checks`・`adds`・`removes` は
+  /// 企画が画面に届いたことにする（本物のサービスはこの順で返す）。`checks`・`adds`・`removes`・`clones` は
   /// 口の答えを順に並べたもの（省くと、うまくいく）。
-  async function open(at, { theme = "dark", mobile = false, none = false, added = [], early = false, change = {}, checks = [], adds = [], removes = [] } = {}) {
+  async function open(at, { theme = "dark", mobile = false, none = false, added = [], early = false, change = {}, checks = [], adds = [], removes = [], clones = [] } = {}) {
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
       isMobile: mobile,
@@ -72,12 +72,14 @@ async function main() {
     const errors = [];
     const sent = [];
     const registry = { projects: added, config_projects: ["shop"], unused: [], ...change };
-    const entry = ({ id, name }, startable = false) => ({
+    const entry = ({ id, name, clone, base }, startable = false) => ({
       id,
       name,
       repos: [{ owner: "sorairodesk", name: "example-guide" }],
       added_at: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
       startable,
+      base,
+      clone: clone === true ? { state: "queued" } : clone || undefined,
     });
     if (added.length > 0) registry.projects = added.map((project) => ({ ...entry(project, project.startable), ...project }));
     page.on("pageerror", (error) => errors.push(String(error)));
@@ -97,7 +99,7 @@ async function main() {
       await route.fulfill({ response, json: snapshot });
     });
     const failure = (message) => ({ status: 409, json: { kind: "conflict", message } });
-    await page.route(/\/v2\/project-registry(\/check|\/remove)?$/, async (route) => {
+    await page.route(/\/v2\/project-registry(\/check|\/clone|\/remove)?$/, async (route) => {
       const request = route.request();
       // 画面の印のない要求は、サービスが人のものとみなさない。
       assert.equal(await request.headerValue("x-deck-screen"), "project-registry");
@@ -106,10 +108,13 @@ async function main() {
       const kind = new URL(request.url()).pathname.split("/").at(-1);
       sent.push([kind, body]);
       if (kind === "check") return route.fulfill({ json: checks.shift() ?? checked() });
-      const refused = (kind === "remove" ? removes : adds).shift();
+      const refused = { remove: removes, clone: clones }[kind]?.shift() ?? (kind === "project-registry" ? adds.shift() : undefined);
       if (refused) return route.fulfill(failure(refused));
       if (kind === "remove") registry.projects.find(({ id }) => id === body.id).removed_at = "2026-12-25T00:00:00Z";
-      else registry.projects.push(entry(body));
+      else if (kind === "clone") {
+        const own = registry.projects.find(({ id }) => id === body.id);
+        Object.assign(own, { base: body.base ?? own.base, clone: { state: "queued" } });
+      } else registry.projects.push(entry(body));
       return route.fulfill({ json: registry });
     });
     await page.goto(`${base}/web/?theme=${theme}${at}`);
@@ -180,7 +185,8 @@ async function main() {
       await page.waitForFunction((id) => location.hash === `#/projects/${id}`, ID);
       assert.deepEqual(sent, [
         ["check", { repo: REPO }],
-        ["project-registry", { id: ID, name: "使い方の見本", repo: REPO, expected_login: "sorairodesk" }],
+        // 初めの形のままなら、clone を用意し、枝は送らない。
+        ["project-registry", { id: ID, name: "使い方の見本", repo: REPO, expected_login: "sorairodesk", clone: true }],
       ]);
       assert.deepEqual(errors, []);
     },
@@ -204,7 +210,7 @@ async function main() {
       await page.locator('[data-ui="add-project-result"]').getByText("other", { exact: true }).waitFor();
       await addButton(page).click();
       await page.waitForFunction((id) => location.hash === `#/projects/${id}`, ID);
-      assert.deepEqual(sent.at(-1), ["project-registry", { id: ID, name: "見本", repo: REPO, expected_login: "other" }]);
+      assert.deepEqual(sent.at(-1), ["project-registry", { id: ID, name: "見本", repo: REPO, expected_login: "other", clone: true }]);
       assert.deepEqual(errors, []);
     },
     async "失敗の文がそのまま出て、入れた値は消えず、同じ中身で押し直せる"() {
@@ -317,6 +323,127 @@ async function main() {
       await page.locator('[data-ui="works-board"]').waitFor();
       await page.waitForTimeout(500);
       assert.equal(await page.locator('[data-ui="project-loading-issues"], [data-ui="project-board-only"]').count(), 0);
+    },
+    async "起点の枝を変えたら、確かめ直すまで足せず、確かめた枝を送る"() {
+      const missing = "sorairodesk/example-guide に、枝 develp がない";
+      const notice = "起点の枝 develop は既定の枝でないので、PR を merge しても Issue は自動で閉じない";
+      const { page, errors, sent } = await open("#/new-project", {
+        checks: [checked(), checked({ refusals: [missing] }), checked({ base: "develop", warnings: [notice] })],
+      });
+      await check(page);
+      await addButton(page).waitFor();
+      assert.ok(await addButton(page).isEnabled());
+      const fold = page.locator('[data-ui="add-project-base"]');
+      await fold.locator("summary").click();
+      const base = page.getByLabel(/^起点の枝（/);
+      assert.equal(await base.getAttribute("placeholder"), "main");
+      // 打ち間違いは、サービスのわけがそのまま出る。枝の欄は消えず、その場で Enter を押して確かめ直せる。
+      await base.fill("develp");
+      await page.getByText("起点の枝を変えたので、もう一度確かめてください。").waitFor();
+      assert.ok(await addButton(page).isDisabled());
+      await base.press("Enter");
+      await page.getByText(missing).waitFor();
+      assert.ok(await addButton(page).isDisabled());
+      await base.fill("develop");
+      await base.press("Enter");
+      await page.getByText(notice).waitFor();
+      await sound(page, "起点の枝");
+      await shot(page, "base-desktop-dark");
+      const clone = page.getByLabel(/^作業もできるようにする/);
+      assert.ok(await clone.isChecked());
+      await clone.uncheck();
+      await page.getByText(/^看板・Idea・会話だけの企画になります/).waitFor();
+      await addButton(page).click();
+      await page.waitForFunction((id) => location.hash === `#/projects/${id}`, ID);
+      assert.deepEqual(sent, [
+        ["check", { repo: REPO }],
+        ["check", { repo: REPO, base: "develp" }],
+        ["check", { repo: REPO, base: "develop" }],
+        // チェックを外したら、clone は送らない。
+        ["project-registry", { id: ID, name: "example-guide", repo: REPO, expected_login: "sorairodesk", base: "develop" }],
+      ]);
+      assert.deepEqual(errors, []);
+    },
+    async "clone を用意できないリポジトリは、断りの文がそのまま出て、看板だけなら足せる"() {
+      const why = "リポジトリ sorairodesk/.github の名前はフォルダ名にできないので、clone を用意できない";
+      const { page, errors, sent } = await open("#/new-project", { checks: [checked({ warnings: [`${why}。看板だけなら足せる`] })], adds: [why] });
+      await check(page);
+      await page.getByText(`${why}。看板だけなら足せる`).waitFor();
+      await addButton(page).click();
+      await page.getByRole("alert").getByText(why, { exact: true }).waitFor();
+      await page.getByLabel(/^作業もできるようにする/).uncheck();
+      await addButton(page).click();
+      await page.waitForFunction((id) => location.hash === `#/projects/${id}`, ID);
+      assert.deepEqual(sent.slice(1).map(([, body]) => body.clone), [true, undefined]);
+      assert.deepEqual(errors, []);
+    },
+    async "clone の用意の途中・失敗・やり直し・できたを、企画の画面で見る"() {
+      const reason = "ディスクの空きが足りない";
+      const { page, errors, sent, registry } = await open(`#/projects/${ID}`, { added: [{ id: ID, name: "使い方の見本", clone: { state: "cloning" } }] });
+      const band = page.locator('[data-ui="project-clone"]');
+      await band.getByText(/^手元の clone を用意しています/).waitFor();
+      assert.equal(await band.getByRole("button").count(), 0);
+      await sound(page, "clone を用意している");
+      await shot(page, "clone-preparing-desktop-dark");
+      // 様子は出来事で届かないので、画面が取り直す。
+      registry.projects[0].clone = { state: "failed", reason };
+      await band.getByText(`手元の clone を用意できませんでした：${reason}`).waitFor();
+      await sound(page, "clone を用意できなかった");
+      await shot(page, "clone-failed-desktop-dark");
+      await button(band, "やり直す").focus();
+      await page.keyboard.press("Enter");
+      await band.getByText(/^手元の clone を用意しています/).waitFor();
+      await page.waitForFunction(() => document.activeElement?.dataset.ui === "project-clone-state");
+      assert.deepEqual(sent, [["clone", { id: ID }]]);
+      Object.assign(registry.projects[0], { startable: true, clone: { state: "ready", path: "/work/.clones/sorairodesk/example-guide", stuck_issues: [3, 12] } });
+      await band.waitFor({ state: "detached" });
+      await page.getByText("前の作業フォルダが残っているので始められない Issue：#3、#12").waitFor();
+      // できたあとは、もう取り直さない。
+      let reads = 0;
+      page.on("request", (request) => (reads += request.url().endsWith("/v2/project-registry") ? 1 : 0));
+      await page.waitForTimeout(12_000);
+      assert.equal(reads, 0);
+      assert.deepEqual(errors, []);
+    },
+    async "看板だけの企画に、あとから枝を選んで clone を用意できる"() {
+      for (const look of LOOKS) {
+        const why = "sorairodesk/example-guide に、枝 develop がない";
+        const { page, errors, sent } = await open(`#/projects/${ID}`, { ...look, added: [{ id: ID, name: "使い方の見本" }], clones: [why] });
+        const band = page.locator('[data-ui="project-clone"]');
+        await band.locator("summary").click();
+        await band.getByLabel(/^起点の枝（/).fill("develop");
+        await sound(page, `看板だけの企画 ${look.name}`);
+        await shot(page, `clone-board-only-${look.name}`);
+        await button(band, "作業もできるようにする").click();
+        await band.getByRole("alert").getByText(why).waitFor();
+        assert.equal(await band.getByLabel(/^起点の枝（/).inputValue(), "develop");
+        await button(band, "作業もできるようにする").click();
+        await band.getByText(/^手元の clone を用意しています/).waitFor();
+        assert.deepEqual(sent, [["clone", { id: ID, base: "develop" }], ["clone", { id: ID, base: "develop" }]]);
+        assert.deepEqual(errors, []);
+      }
+      const closed = "この画面からは企画を変えられない";
+      const { page } = await open(`#/projects/${ID}`, { added: [{ id: ID, name: "使い方の見本", base: "develop" }], change: { read_only: closed } });
+      const band = page.locator('[data-ui="project-clone"]');
+      await band.getByText(`いまは用意を頼めません：${closed}`).waitFor();
+      await band.getByText("起点の枝は develop に決めてあります。").waitFor();
+      assert.equal(await band.locator("summary").count(), 0);
+      assert.ok(await button(band, "作業もできるようにする").isDisabled());
+      await sound(page, "clone を頼めない相手");
+    },
+    async "企画の設定に、起点の枝と clone の場所を出す"() {
+      const path_ = "/home/deck/worktrees/.clones/sorairodesk/example-guide";
+      for (const look of LOOKS) {
+        const { page, errors } = await open(`#/projects/${ID}/settings`, { ...look, added: [{ id: ID, name: "使い方の見本", base: "develop", startable: true, clone: { state: "ready", path: path_ } }] });
+        const place = page.locator('[data-ui="project-place"]');
+        await place.getByText("develop", { exact: true }).waitFor();
+        await place.getByText(path_, { exact: true }).waitFor();
+        await place.getByText(/外して足し直します/).waitFor();
+        await sound(page, `起点の枝と clone の場所 ${look.name}`);
+        await place.scrollIntoViewIfNeeded();
+        await place.screenshot({ path: path.join(SHOTS, `place-${look.name}.png`) });
+        assert.deepEqual(errors, []);
+      }
     },
     async "企画の設定から外せる。断られたら、わけをそのまま出す"() {
       for (const look of LOOKS) {
