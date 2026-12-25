@@ -3,11 +3,12 @@
 //! `POST /v2/attention/{attention}/answer`。今ある API だけを使う。
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use deck_api::{
-    AllowAnswer, AnswerRequest, ApprovalChoice, AttentionAnswer, AttentionId, AttentionItem,
-    AttentionKind, AttentionRoute, BindingTarget, ChoiceAnswer, DenyAnswer, DismissAnswer,
-    IdempotencyKey, ProjectId, SessionId, StateSnapshot, TextAnswer, percent_encode,
+    AllowAnswer, ApprovalChoice, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
+    AttentionRoute, BindingTarget, ChoiceAnswer, DenyAnswer, DismissAnswer, IdempotencyKey,
+    ProjectId, SessionId, StateSnapshot, TextAnswer, percent_encode,
 };
 
 use crate::board::endpoint;
@@ -25,7 +26,7 @@ deck-cli attention calibration [--weeks <週の数>] [--project <企画のID>] [
     判断の答え合わせ（採用・見送りが当たっていたか）を、直近の週ごと（既定は4週、1〜104）と企画ごとに数える。
     的中率は採用して答えたうちの当たり、取りこぼし率は見送って答えたうちの外れ。--json は API の型をそのまま出す。
 
-deck-cli attention answer --id <判断待ちの ID> <答え> [--key <再送の鍵>] [--json] [--server <URL>]
+deck-cli attention answer --id <判断待ちの ID> <答え> [--seen <印>] [--key <再送の鍵>] [--json] [--server <URL>]
     答えは次のどれか1つ。
     --choice <番号>[,<番号>...]  選択肢を選ぶ（番号は一覧の 1 から。複数は選べる判断待ちだけ）
     --choice recommended         推す選択肢を選ぶ
@@ -33,6 +34,7 @@ deck-cli attention answer --id <判断待ちの ID> <答え> [--key <再送の�
     --text <答え>                文で答える
     --allow once|always          権限の確認を許可する（always は、このセッションでは以後も許可）
     --deny <理由>                権限の確認を拒否する
+        --seen は、中身の版を確かめて答える確認だけに要る。一覧の「答える」に出る印をそのまま付ける
     --dismiss <理由>             答えずに閉じる（権限の確認には使えない。理由は \"\" でもよい）
     --json は、一覧なら判断待ちの JSON の配列を、答えなら答えたあとの判断待ちの JSON を出す。
 
@@ -58,6 +60,8 @@ pub struct AnswerCommand {
     pub server: Endpoint,
     pub id: AttentionId,
     pub answer: AnswerSpec,
+    /// 一覧で見た版の印（[`seen_mark`]）。
+    pub seen: Option<String>,
     pub key: String,
     pub json: bool,
 }
@@ -149,7 +153,7 @@ pub fn parse_attention(
             crate::attention_calibration::parse_calibration(&rest, json, server, &usage)
         }
         "answer" => {
-            let (mut id, mut key, mut edits) = (None, None, None);
+            let (mut id, mut key, mut edits, mut seen) = (None, None, None, None);
             let mut answers: Vec<(String, String)> = Vec::new();
             args::split(&rest, false, &usage, |name, value| {
                 match name {
@@ -157,6 +161,7 @@ pub fn parse_attention(
                     "--key" => key = Some(value),
                     "--server" => server = Some(value),
                     "--edits" => edits = Some(value),
+                    "--seen" => seen = Some(value),
                     "--choice" | "--text" | "--allow" | "--deny" | "--dismiss" => {
                         answers.push((name.to_owned(), value));
                     }
@@ -195,6 +200,7 @@ pub fn parse_attention(
                 server: endpoint(server),
                 id: AttentionId(id),
                 answer,
+                seen,
                 key: key.unwrap_or_else(now_key),
                 json,
             }))
@@ -308,19 +314,26 @@ pub fn attention_lines(items: &[&AttentionItem]) -> Vec<String> {
 fn answer_hint(item: &AttentionItem) -> String {
     let base = format!("deck-cli attention answer --id {}", item.id.0);
     if item.kind == AttentionKind::Permission {
-        let always = if item.display.as_ref().is_some_and(|d| d.can_remember) {
+        // 版を確かめる確認（#90）では、選べる答えだけを、見た版の印を付けて案内する。
+        let offer = item.permission.as_ref().and_then(|p| p.approval.as_ref());
+        let can_remember = item.display.as_ref().is_some_and(|d| d.can_remember);
+        let always = if can_remember && offer.is_none() {
             "（以後も許可は --allow always）"
         } else {
             ""
         };
-        // 版を確かめる確認（#90）では、選べる答えだけを案内する。
-        let offer = item.permission.as_ref().and_then(|p| p.approval.as_ref());
+        let base = match seen_mark(item) {
+            Some(mark) => format!("{base} --seen {mark}"),
+            None => base,
+        };
         let allow = offer.is_none_or(|offer| offer.offers(ApprovalChoice::AllowOnce));
         let allow = allow.then(|| format!("{base} --allow once{always}"));
-        let refusal = offer.map_or(Some(ApprovalChoice::Deny), |offer| offer.refusal());
-        let deny = refusal.map(|choice| match choice {
-            ApprovalChoice::Cancel => "--deny <理由>（エージェントの今の作業も止まる）",
-            _ => "--deny <理由>",
+        let deny = item.refusal().map(|choice| match (choice, offer) {
+            (_, None) => "--deny <理由>",
+            (ApprovalChoice::Cancel, _) => {
+                "--deny \"\"（エージェントの今の作業も止まる。理由は渡らない）"
+            }
+            _ => "--deny \"\"（理由は渡らない）",
         });
         return match (allow, deny) {
             (Some(allow), Some(deny)) => format!("{allow}　拒否は {deny}"),
@@ -342,6 +355,14 @@ fn answer_hint(item: &AttentionItem) -> String {
         ""
     };
     format!("{base} --choice {pick}{multi}　文で答えるなら --text <答え>")
+}
+
+/// 版を確かめて答える確認（#90）の、一覧で見た版の印。版か選べる答えが変わると変わる。版のない判断待ちは `None`。
+fn seen_mark(item: &AttentionItem) -> Option<String> {
+    let offer = item.permission.as_ref()?.approval.as_ref()?;
+    let mut hasher = DefaultHasher::new();
+    (&offer.generation, &offer.fingerprint, &offer.choices).hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
 }
 
 fn kind_name(kind: AttentionKind) -> String {
@@ -422,15 +443,19 @@ pub fn run_answer(command: &AnswerCommand) -> Result<AttentionItem, CliError> {
                 command.id.0
             ))
         })?;
+    let reject = |reason: &str| CliError::Rejected(format!("{}: {reason}", item.id.0));
+    // いま取り直した版を黙って添えると、見ていない中身に答えてしまう。
+    if command.seen != seen_mark(item) {
+        return Err(reject(if command.seen.is_some() {
+            "一覧で見たあとに中身が変わった。attention list で見直してから答える"
+        } else {
+            "中身の版を確かめて答える確認。attention list の「答える」に出る --seen を付ける"
+        }));
+    }
     let answer = build_answer(item, &command.answer)?;
-    let approval = item
-        .approval_ref(&answer)
-        .map_err(|reason| CliError::Rejected(format!("{}: {reason}", item.id.0)))?;
-    let request = AnswerRequest {
-        answer,
-        idempotency_key: IdempotencyKey(command.key.clone()),
-        approval,
-    };
+    let request = item
+        .answer_request(answer, IdempotencyKey(command.key.clone()))
+        .map_err(reject)?;
     let path = AttentionRoute::AnswerAttention
         .path()
         .replace("{attention}", &percent_encode(&command.id.0));
@@ -442,6 +467,8 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    use deck_api::AnswerRequest;
 
     use super::*;
 
@@ -748,25 +775,66 @@ mod tests {
             state
         };
         let hint = |choices: &[&str]| answer_hint(&offer(choices).attention[0]);
-        assert!(hint(&["allow_once", "deny"]).ends_with("拒否は --deny <理由>"));
+        let mark = |choices: &[&str]| seen_mark(&offer(choices).attention[0]).unwrap();
+        let both = hint(&["allow_once", "deny"]);
+        let seen = mark(&["allow_once", "deny"]);
+        assert!(both.contains(&format!("--seen {seen} --allow once　拒否は --deny")));
         assert!(!hint(&["deny"]).contains("--allow"));
         assert!(hint(&["cancel"]).contains("今の作業も止まる"));
         assert!(!hint(&["new"]).contains("--id"));
-        let only_deny = serde_json::to_string(&offer(&["deny"])).unwrap();
-        let answered = serde_json::to_string(&state.attention[0]).unwrap();
-        let (endpoint, server) = serve(vec![only_deny.clone(), answered]);
-        let mut cmd = answer(&["attention", "answer", "--id", "att-1", "--deny", "だめ"]).unwrap();
-        cmd.server = endpoint;
-        run_answer(&cmd).unwrap();
-        let sent: AnswerRequest = serde_json::from_str(&server.join().unwrap()[1].1).unwrap();
+        let run = |state: &StateSnapshot, seen: Option<String>, given: [&str; 2]| {
+            let answered = serde_json::to_string(&state.attention[0]).unwrap();
+            let (endpoint, server) = serve(vec![serde_json::to_string(state).unwrap(), answered]);
+            let mut text = vec!["attention", "answer", "--id", "att-1", given[0], given[1]];
+            text.extend(seen.iter().flat_map(|seen| ["--seen", seen]));
+            let mut cmd = answer(&text).unwrap();
+            cmd.server = endpoint.clone();
+            let result = run_answer(&cmd);
+            if result.is_err() {
+                // 送っていないので、偽のサービスの残りの1回をここで使う。
+                let mut rest =
+                    std::net::TcpStream::connect(&endpoint.base_url["http://".len()..]).unwrap();
+                rest.write_all(b"GET /unused HTTP/1.1\r\n\r\n").unwrap();
+                let _ = rest.read_to_end(&mut Vec::new());
+            }
+            (result, server.join().unwrap().remove(1))
+        };
+        let deny = offer(&["deny"]);
+        let (result, (_, sent)) = run(&deny, Some(mark(&["deny"])), ["--deny", "だめ"]);
+        result.unwrap();
+        let sent: AnswerRequest = serde_json::from_str(&sent).unwrap();
         let sent = sent.approval.unwrap();
         assert_eq!((&*sent.generation, &*sent.fingerprint), ("g1", "f1"));
         assert_eq!(sent.choice, ApprovalChoice::Deny);
-        let (endpoint, server) = serve(vec![only_deny]);
-        let mut cmd = answer(&["attention", "answer", "--id", "att-1", "--allow", "once"]).unwrap();
-        cmd.server = endpoint;
-        assert!(matches!(run_answer(&cmd), Err(CliError::Rejected(_))));
-        assert_eq!(server.join().unwrap().len(), 1);
+
+        // 選べない答え、印のない答え、見たあとに版か選べる答えが変わった答え、版のない確認への印は、送らない。
+        let mut newer = offer(&["deny"]);
+        let permission = newer.attention[0].permission.as_mut().unwrap();
+        permission.approval.as_mut().unwrap().fingerprint = "f2".into();
+        for (state, seen, given, why) in [
+            (
+                &deny,
+                Some(mark(&["deny"])),
+                ["--allow", "once"],
+                "選べない",
+            ),
+            (&deny, None, ["--deny", ""], "--seen"),
+            (&newer, Some(mark(&["deny"])), ["--deny", ""], "変わった"),
+            (
+                &offer(&["cancel"]),
+                Some(mark(&["deny"])),
+                ["--deny", ""],
+                "変わった",
+            ),
+            (&state, Some(mark(&["deny"])), ["--deny", ""], "変わった"),
+        ] {
+            let (result, (first, _)) = run(state, seen, given);
+            let Err(CliError::Rejected(message)) = result else {
+                panic!("送ってしまった: {why}");
+            };
+            assert!(message.contains(why), "{message}");
+            assert!(first.starts_with("GET /unused"), "{first}");
+        }
 
         // 閉じた判断待ち（一覧にない ID）には送らない。
         let (endpoint, server) = serve(vec![STATE.to_owned()]);

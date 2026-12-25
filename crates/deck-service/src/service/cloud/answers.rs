@@ -701,12 +701,18 @@ impl Service {
             return row;
         }
         row["actions"] = json!(actions(item));
-        let refusal = item
+        if item
             .permission
             .as_ref()
-            .and_then(|p| p.approval.as_ref()?.refusal());
-        if refusal == Some(deck_api::ApprovalChoice::Cancel) {
-            row["caution"] = "deny で断ると、エージェントの今の作業も止まる。".into();
+            .is_some_and(|p| p.approval.is_some())
+        {
+            row["caution"] = match item.refusal() {
+                Some(deck_api::ApprovalChoice::Cancel) => {
+                    "deny で断ると、エージェントの今の作業も止まる。断る理由（text）は、エージェントに渡らない。"
+                }
+                _ => "断る理由（text）は、エージェントに渡らない。",
+            }
+            .into();
         }
         if is_notice(&item.id) {
             row["caution"] =
@@ -741,11 +747,8 @@ impl Service {
         let mut shown = item.clone();
         crate::attention::decorate(&mut shown);
         let answer = args.answer(&item, &shown)?;
-        let request = AnswerRequest {
-            idempotency_key: answer_key(agent, &args, &answer),
-            approval: item.approval_ref(&answer).map_err(invalid)?,
-            answer,
-        };
+        let key = answer_key(agent, &args, &answer);
+        let request = item.answer_request(answer, key).map_err(invalid)?;
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         let replayed: Option<AttentionItem> =
             Self::replay(&lock(&self.inner), &request.idempotency_key, &print)?;

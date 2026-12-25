@@ -319,8 +319,8 @@ pub fn needs_rollback(error: &ClientError) -> bool {
     matches!(error, ClientError::Api(error) if error.hint == Some(ApiErrorHint::RollbackNeeded))
 }
 
-/// 確認の中身が変わったので、答え直してもらう断りか（`approval_validation_conflict`、#90）。自動では
-/// 送り直さず、同じ答えをもう一度押しても新しい要求にする。
+/// 確認の中身が変わったので、答え直してもらう断りか（`approval_validation_conflict` と
+/// `fingerprint_mismatch`、#90）。自動では送り直さず、同じ答えをもう一度押しても新しい要求にする。
 pub fn asks_fresh_answer(error: &ClientError) -> bool {
     matches!(error, ClientError::Api(error) if error.asks_fresh_answer())
 }
@@ -1044,7 +1044,8 @@ type ApprovalVersion = (String, String, Vec<String>);
 
 /// 判断待ちの行を並べるときのキー。`<For>` は同じキーの行を作り直さず、行は作ったときの判断待ちを持ち続ける
 /// ので、ID だけでは正式パックの印や、版を確かめて答える確認（#90）の中身が変わっても前の表示が残る。古い中身を
-/// 見て答えさせないよう、その2つでだけ作り直す（選べる答えだけが減ることもあるので、それも見る）。書きかけの答えを消さないよう、行が変わる項目はほかに足さない。
+/// 見て答えさせないよう、その2つでだけ作り直す。版が同じまま選べる答えだけが減ることもあるので、それも見る。
+/// 書きかけの答えを消さないよう、行が変わる項目はほかに足さない。
 pub fn row_key(item: &AttentionItem) -> (AttentionId, bool, Option<ApprovalVersion>) {
     let version = item
         .permission
@@ -1704,6 +1705,7 @@ mod tests {
         assert!(!asks.replied(&id, second));
         assert!(asks.replied(&id, third));
         let fourth = asks.sending(&id);
+        asks.ask(&id);
         asks.answered(&id);
         assert!(!asks.replied(&id, fourth));
         assert!(!asks.asks(&id));

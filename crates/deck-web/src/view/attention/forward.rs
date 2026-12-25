@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 
 use deck_api::attention_groups::RecordGroupAnswerRequest;
-use deck_api::{AnswerRequest, AttentionId, AttentionItem};
+use deck_api::{AttentionId, AttentionItem};
 use leptos::prelude::*;
 
 use crate::attention_merge::{self, Forwards};
@@ -125,37 +125,27 @@ pub(crate) fn answered(item: &AttentionItem) {
         for target in plan.targets {
             let ago = format!("・{}", crate::cards::ago(target.created_at, now()));
             let ask = answer::row_label(&target, &ago, ASK_CHARS);
-            let forwarded = attention_merge::forwarded(&item, &given, &target).and_then(|answer| {
-                target
-                    .approval_ref(&answer)
-                    .map(|approval| (answer, approval))
-            });
-            match forwarded {
+            let request = attention_merge::forwarded(&item, &given, &target)
+                .and_then(|answer| target.answer_request(answer, client::new_key()));
+            match request {
                 Err(reason) => {
                     record.skipped.push(target.id);
                     done.skipped.push((ask, reason));
                 }
-                Ok((answer, approval)) => {
-                    let request = AnswerRequest {
-                        answer,
-                        idempotency_key: client::new_key(),
-                        approval,
-                    };
-                    match client::answer_attention(&target.id, &request).await {
-                        Ok(_) => {
-                            record.sent.push(target.id);
-                            done.sent += 1;
-                        }
-                        Err(failure) => {
-                            record.failed.push(target.id);
-                            let why = match answer::asks_fresh_answer(&failure) {
-                                true => answer::FRESH_ANSWER_TEXT.to_owned(),
-                                false => failure.to_string(),
-                            };
-                            done.failed.push((ask, why));
-                        }
+                Ok(request) => match client::answer_attention(&target.id, &request).await {
+                    Ok(_) => {
+                        record.sent.push(target.id);
+                        done.sent += 1;
                     }
-                }
+                    Err(failure) => {
+                        record.failed.push(target.id);
+                        let why = match answer::asks_fresh_answer(&failure) {
+                            true => answer::FRESH_ANSWER_TEXT.to_owned(),
+                            false => failure.to_string(),
+                        };
+                        done.failed.push((ask, why));
+                    }
+                },
             }
         }
         report().try_set(Some(done));

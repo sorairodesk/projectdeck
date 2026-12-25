@@ -34,8 +34,8 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use deck_api::{
-    AllowAnswer, AnswerRequest, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
-    ChoiceAnswer, DenyAnswer, DismissAnswer, PermissionRequest, StateSnapshot, TextAnswer,
+    AllowAnswer, AttentionAnswer, AttentionId, AttentionItem, AttentionKind, ChoiceAnswer,
+    DenyAnswer, DismissAnswer, PermissionRequest, StateSnapshot, TextAnswer,
 };
 use leptos::prelude::*;
 
@@ -537,24 +537,22 @@ impl Sending {
     }
 
     fn send(self, answer: AttentionAnswer) {
-        let approval = match self.item.try_with_value(|item| item.approval_ref(&answer)) {
-            Some(Ok(approval)) => approval,
-            Some(Err(reason)) => {
-                self.error.set(Some(reason.into()));
-                return;
-            }
-            None => return,
-        };
         let Some(idempotency_key) = self
             .sent
             .try_update_value(|sent| sent.key_for(&answer, client::new_key))
         else {
             return;
         };
-        let request = AnswerRequest {
-            answer,
-            idempotency_key,
-            approval,
+        let request = match self
+            .item
+            .try_with_value(|item| item.answer_request(answer, idempotency_key))
+        {
+            Some(Ok(request)) => request,
+            Some(Err(reason)) => {
+                self.error.set(Some(reason.into()));
+                return;
+            }
+            None => return,
         };
         let id = self.id.get_value();
         let ask = self.ask.get_value();
@@ -826,10 +824,16 @@ fn PermissionAnswer(
         {blocked.map(|text| view! { <p class="weak">{text}</p> })}
         {impact}
         {move || {
-            (buttons.allow && !allowed.get()).then(|| {
+            (!allowed.get()).then(|| {
                 if source.with_value(Option::is_some) {
                     view! {
-                        <p class="notice notice-amber">"内容が省略されています。全文を読み込むと許可できます。"</p>
+                        <p class="notice notice-amber">
+                            {if buttons.allow {
+                                "内容が省略されています。全文を読み込むと許可できます。"
+                            } else {
+                                "内容が省略されています。全文を読み込めます。"
+                            }}
+                        </p>
                         <div class="actions">
                             <button type="button" disabled=move || loading.get() on:click=click_fn(load)>
                                 "全文を読み込む"
@@ -840,7 +844,11 @@ fn PermissionAnswer(
                 } else {
                     view! {
                         <p class="notice notice-amber">
-                            "内容が省略されていて全文を取れないため、ここでは許可できません。"
+                            {if buttons.allow {
+                                "内容が省略されていて全文を取れないため、ここでは許可できません。"
+                            } else {
+                                "内容が省略されていて、全文は取れません。"
+                            }}
                         </p>
                     }
                     .into_any()

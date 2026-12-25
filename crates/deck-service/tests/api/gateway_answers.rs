@@ -359,7 +359,8 @@ async fn an_approval_with_a_version_takes_only_the_offered_answers() {
     ask("stop", &["cancel"]);
     let both = g.read("a-both").await;
     assert_eq!(both["actions"], json!(["allow", "deny"]));
-    assert!(both.get("caution").is_none());
+    let caution = both["caution"].as_str().unwrap();
+    assert!(caution.contains("渡らない") && !caution.contains("止まる"));
     let stop = g.read("a-stop").await;
     assert_eq!(stop["actions"], json!(["deny"]));
     assert!(

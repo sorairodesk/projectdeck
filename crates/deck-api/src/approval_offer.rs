@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::{AttentionAnswer, AttentionItem};
+use crate::{AnswerRequest, AttentionAnswer, AttentionItem, AttentionKind, IdempotencyKey};
 
 /// 権限の確認で選べる答え。
 ///
@@ -67,12 +67,33 @@ impl ApprovalOffer {
 }
 
 impl AttentionItem {
+    /// 見せているこの判断待ちへ `answer` を送る要求。版を確かめる確認では、その版を添える。選べない答えでは
+    /// 作らずに、断る文を返す。
+    pub fn answer_request(
+        &self,
+        answer: AttentionAnswer,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<AnswerRequest, &'static str> {
+        Ok(AnswerRequest {
+            approval: self.approval_ref(&answer)?,
+            answer,
+            idempotency_key,
+        })
+    }
+
+    /// 「拒否」で送られる答え。権限の確認でないか、断れなければ `None`。版のない確認は、いつも `deny`。
+    pub fn refusal(&self) -> Option<ApprovalChoice> {
+        let permission = self.permission.as_ref()?;
+        match &permission.approval {
+            Some(offer) => offer.refusal(),
+            None => Some(ApprovalChoice::Deny),
+        }
+        .filter(|_| self.kind == AttentionKind::Permission)
+    }
+
     /// `answer` に添える、見ていた版と選んだ答え（[`crate::AnswerRequest::approval`]）。版を確かめる確認でなければ
     /// `None`。選べない答えは送らずに、断る文を返す。
-    pub fn approval_ref(
-        &self,
-        answer: &AttentionAnswer,
-    ) -> Result<Option<ApprovalRef>, &'static str> {
+    fn approval_ref(&self, answer: &AttentionAnswer) -> Result<Option<ApprovalRef>, &'static str> {
         let offer = self.permission.as_ref().and_then(|p| p.approval.as_ref());
         let Some(offer) = offer else {
             return Ok(None);

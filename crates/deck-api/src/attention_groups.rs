@@ -257,18 +257,22 @@ pub fn groups(items: &[&AttentionItem]) -> Vec<MergeGroup> {
 }
 
 /// `from` への答えを、`to` にも同じ答えとして送れるか。送れないときは、その理由。
-/// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツールと対象が同じ権限の確認だけ。
+/// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツールと対象と断ったときの動きが
+/// 同じ権限の確認だけ。
 pub fn can_send_together(from: &AttentionItem, to: &AttentionItem) -> Result<(), &'static str> {
     if from.kind != to.kind {
         return Err("種類が違う");
     }
     let (a, b) = (Prepared::of(from), Prepared::of(to));
     if from.kind == AttentionKind::Permission {
-        return if a.operation.is_some() && a.operation == b.operation {
-            Ok(())
-        } else {
-            Err("ツールか対象が違う")
-        };
+        if a.operation.is_none() || a.operation != b.operation {
+            return Err("ツールか対象が違う");
+        }
+        // 片方だけ、断ると作業も止まることがある（#90）。知らせずに止めないよう、一緒には送らない。
+        if from.refusal() != to.refusal() {
+            return Err("断ったときの動きが違う");
+        }
+        return Ok(());
     }
     if from.options.is_empty() {
         return Err("選択肢のない問い");
@@ -602,5 +606,31 @@ mod tests {
         assert!(is_answer_conflict(&a.id) && !is_answer_conflict(&b.id));
         assert!(groups(&[&a, &b]).is_empty());
         assert_eq!(similar(&a, &b), None);
+    }
+
+    #[test]
+    fn approvals_that_refuse_differently_are_not_answered_together() {
+        let with = |id: &str, choices: Option<&[&str]>| {
+            let mut item = permission(id, 1, "command", "ls");
+            item.permission.as_mut().unwrap().approval =
+                choices.map(|choices| crate::ApprovalOffer {
+                    generation: id.into(),
+                    fingerprint: "f".into(),
+                    choices: choices.iter().map(|c| (*c).into()).collect(),
+                    delivery: None,
+                });
+            item
+        };
+        let plain = with("plain", None);
+        let deny = with("deny", Some(&["allow_once", "deny"]));
+        let both = with("both", Some(&["allow_once", "deny", "cancel"]));
+        let stops = with("stops", Some(&["allow_once", "cancel"]));
+        for (from, to) in [(&plain, &deny), (&deny, &plain), (&deny, &both)] {
+            assert_eq!(can_send_together(from, to), Ok(()));
+        }
+        // 「拒否」で、片方だけ作業が止まる組。
+        for (from, to) in [(&deny, &stops), (&stops, &deny), (&plain, &stops)] {
+            assert_eq!(can_send_together(from, to), Err("断ったときの動きが違う"));
+        }
     }
 }
