@@ -257,8 +257,8 @@ pub fn groups(items: &[&AttentionItem]) -> Vec<MergeGroup> {
 }
 
 /// `from` への答えを、`to` にも同じ答えとして送れるか。送れないときは、その理由。
-/// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツールと対象と断ったときの動きが
-/// 同じ権限の確認だけ。
+/// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツールと対象が同じ権限の確認だけ。
+/// 版を確かめる確認（#90）は、いつも1件ずつ答える。
 pub fn can_send_together(from: &AttentionItem, to: &AttentionItem) -> Result<(), &'static str> {
     if from.kind != to.kind {
         return Err("種類が違う");
@@ -268,9 +268,13 @@ pub fn can_send_together(from: &AttentionItem, to: &AttentionItem) -> Result<(),
         if a.operation.is_none() || a.operation != b.operation {
             return Err("ツールか対象が違う");
         }
-        // 片方だけ、断ると作業も止まることがある（#90）。知らせずに止めないよう、一緒には送らない。
-        if from.refusal() != to.refusal() {
-            return Err("断ったときの動きが違う");
+        // 見えるのは伏せた後の文なので、伏せた所だけが違う操作が、同じに見える（#90）。
+        let versioned = |item: &AttentionItem| {
+            let permission = item.permission.as_ref();
+            permission.is_some_and(|permission| permission.approval.is_some())
+        };
+        if versioned(from) || versioned(to) {
+            return Err("1件ずつ答える確認");
         }
         return Ok(());
     }
@@ -608,29 +612,24 @@ mod tests {
         assert_eq!(similar(&a, &b), None);
     }
 
+    /// 伏せた所だけが違う操作は、同じに見える。1件への許可を、もう1件へは送らない。
     #[test]
-    fn approvals_that_refuse_differently_are_not_answered_together() {
-        let with = |id: &str, choices: Option<&[&str]>| {
-            let mut item = permission(id, 1, "command", "ls");
-            item.permission.as_mut().unwrap().approval =
-                choices.map(|choices| crate::ApprovalOffer {
-                    generation: id.into(),
-                    fingerprint: "f".into(),
-                    choices: choices.iter().map(|c| (*c).into()).collect(),
-                    delivery: None,
-                });
+    fn approvals_that_check_the_version_are_answered_one_by_one() {
+        let with = |id: &str, versioned: bool| {
+            let mut item = permission(id, 1, "command", "curl -H [伏字]");
+            item.permission.as_mut().unwrap().approval = versioned.then(|| crate::ApprovalOffer {
+                generation: "g".into(),
+                fingerprint: id.into(),
+                choices: vec!["allow_once".into(), "deny".into()],
+                delivery: None,
+            });
             item
         };
-        let plain = with("plain", None);
-        let deny = with("deny", Some(&["allow_once", "deny"]));
-        let both = with("both", Some(&["allow_once", "deny", "cancel"]));
-        let stops = with("stops", Some(&["allow_once", "cancel"]));
-        for (from, to) in [(&plain, &deny), (&deny, &plain), (&deny, &both)] {
-            assert_eq!(can_send_together(from, to), Ok(()));
-        }
-        // 「拒否」で、片方だけ作業が止まる組。
-        for (from, to) in [(&deny, &stops), (&stops, &deny), (&plain, &stops)] {
-            assert_eq!(can_send_together(from, to), Err("断ったときの動きが違う"));
+        let (plain, other) = (with("plain", false), with("other", false));
+        let (a, b) = (with("a", true), with("b", true));
+        assert_eq!(can_send_together(&plain, &other), Ok(()));
+        for (from, to) in [(&a, &b), (&plain, &a), (&a, &plain)] {
+            assert_eq!(can_send_together(from, to), Err("1件ずつ答える確認"));
         }
     }
 }

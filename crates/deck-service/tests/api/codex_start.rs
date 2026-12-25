@@ -99,7 +99,7 @@ pub(crate) struct Deck {
     pub(crate) codex: Launcher,
     pub(crate) claude: OpenCli,
     /// プールの時計。
-    time: Arc<AtomicI64>,
+    pub(crate) time: Arc<AtomicI64>,
     port: StopPort,
 }
 

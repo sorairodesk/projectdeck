@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use deck_api::{DeckEvent, IssueText, SendOutcome, SessionId, TurnId};
 
 use crate::{
-    AgentError, AgentRuntime, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
+    AgentError, AgentRuntime, AnswerCause, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
     ApprovalAnswerErrorKind, ApprovalAnswerOutcome, ApprovalChoice, ApprovalExpiry,
     ApprovalExpiryOutcome, ApprovalRecovery, ApprovalSender, ApprovalStamp,
     ApprovalValidationError, CliChild, CliInput, CliLauncher, CliReader, CliWriter, ExecutorRoute,
@@ -233,6 +233,8 @@ pub struct FakeAgentRuntime {
     pub emptied: Vec<SessionId>,
     /// 入れると、[`AgentRuntime::approval_sender`] が、断りをここに足して「書けた」と返す送り口を返す。
     pub refused_approvals: Option<Arc<Mutex<Vec<ApprovalExpiry>>>>,
+    /// その送り口が受け取って「書けた」と返した、人の答え。
+    pub answered_approvals: Arc<Mutex<Vec<ApprovalAnswer>>>,
     /// 起動のたびに読めたことにする CLI の版（[`StartedSession::cli_version`]、#671）。
     pub cli_version: Option<String>,
 }
@@ -463,29 +465,37 @@ impl AgentRuntime for FakeAgentRuntime {
     ) -> Result<Box<dyn ApprovalSender>, ApprovalAnswerErrorKind> {
         let refused = self.refused_approvals.clone();
         let refused = refused.ok_or(ApprovalAnswerErrorKind::WrongRoute)?;
-        Ok(Box::new(FakeApprovalSender(refused)))
+        let answered = self.answered_approvals.clone();
+        Ok(Box::new(FakeApprovalSender { refused, answered }))
     }
 }
 
-/// 断りだけを受け取る送り口。
-struct FakeApprovalSender(Arc<Mutex<Vec<ApprovalExpiry>>>);
+/// 答えと断りを、いつも受け取る送り口。
+struct FakeApprovalSender {
+    refused: Arc<Mutex<Vec<ApprovalExpiry>>>,
+    answered: Arc<Mutex<Vec<ApprovalAnswer>>>,
+}
 
 impl ApprovalSender for FakeApprovalSender {
     fn validate(&self, _: &ApprovalAnswer) -> Result<ApprovalStamp, ApprovalValidationError> {
-        Err(ApprovalValidationError::ResponseNotAllowed)
+        Ok(ApprovalStamp(0))
     }
 
     fn choices(&self, _: &str) -> Result<Vec<ApprovalChoice>, ApprovalValidationError> {
         Ok(Vec::new())
     }
 
-    fn answer(&self, _: ApprovalAnswer) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
-        let kind = ApprovalAnswerErrorKind::AdapterFailure;
-        Err(ApprovalAnswerError::not_needed(kind))
+    fn answer(&self, answer: ApprovalAnswer) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
+        self.answered.lock().unwrap().push(answer);
+        Ok(ApprovalAnswerOutcome {
+            delivery: AnswerDelivery::Written,
+            cause: AnswerCause::None,
+            recovery: ApprovalRecovery::NotNeeded,
+        })
     }
 
     fn expire(&self, expiry: ApprovalExpiry) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
-        self.0.lock().unwrap().push(expiry);
+        self.refused.lock().unwrap().push(expiry);
         Ok(ApprovalExpiryOutcome {
             plan: ExpiryPlanKind::Decline,
             approval_delivery: AnswerDelivery::Written,

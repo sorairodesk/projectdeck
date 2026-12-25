@@ -96,6 +96,11 @@ final class ApprovalAnswerTests: XCTestCase {
         return AnswerQueueStore(directory: directory, server: URL(string: "http://deck.example:1")!)
     }
 
+    /// 答えを送った判断待ち。
+    private func answered(_ transport: FakeTransport) -> [String?] {
+        transport.requests.filter { $0.httpMethod == "POST" }.map { $0.url?.pathComponents.dropLast().last }
+    }
+
     /// 送った答え。
     private func answers(_ transport: FakeTransport) throws -> [AnswerRequest] {
         try transport.requests.filter { $0.httpMethod == "POST" }.map {
@@ -395,21 +400,28 @@ final class ApprovalAnswerTests: XCTestCase {
 
     // MARK: まとめて送る
 
-    func testTheSameAnswerIsNotSentWhereDenyingWouldAlsoStopTheWork() throws {
-        let plain = try item("plain", choices: nil)
-        let denies = try item("deny", choices: ["allow_once", "deny"])
-        let both = try item("both", choices: ["allow_once", "deny", "cancel"])
-        let stops = try item("stops", choices: ["allow_once", "cancel"])
-        for (from, to) in [(plain, denies), (denies, plain), (denies, both)] {
-            XCTAssertNil(AttentionMerge.canSendTogether(from, to))
+    /// 伏せた所だけが違う操作は、同じに見える。1件への許可を、もう1件へは送らない。
+    func testCardsThatCheckTheVersionAreAnsweredOneByOne() async throws {
+        let (plain, other) = (try item("plain", choices: nil), try item("other", choices: nil))
+        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
+        XCTAssertNil(AttentionMerge.canSendTogether(plain, other))
+        for (from, to) in [(first, second), (plain, first), (first, plain)] {
+            XCTAssertEqual(AttentionMerge.canSendTogether(from, to), "1件ずつ答える確認")
         }
-        for (from, to) in [(denies, stops), (stops, denies), (plain, stops)] {
-            XCTAssertEqual(AttentionMerge.canSendTogether(from, to), "断ったときの動きが違う")
-        }
+
+        let transport = FakeTransport([try snapshot([first, second]), try reply(first)])
+        let model = model(transport)
+        await model.refresh(full: true)
+        XCTAssertEqual(model.mergeNote(for: first)?.refused.map(\.reason), ["1件ずつ答える確認"])
+        model.setMergeForward("att-a", on: true)
+        let sent = await model.answer(first, with: allow)
+        XCTAssertTrue(sent)
+        XCTAssertEqual(answered(transport), ["att-a"])
+        XCTAssertNil(model.forwardReport)
     }
 
     func testAnAnswerThatWasChangedWhileWaitingIsNotForwarded() async throws {
-        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
+        let (first, second) = (try item("att-a", choices: nil), try item("att-b", choices: nil))
         let closed = ApiError(kind: .conflict, message: "閉じた", hint: nil, approval_kind: nil)
         // 「許可」の返事を待つ間に「拒否」と答え直したが、「許可」が先に通っていた。
         let base = FakeTransport([
@@ -420,9 +432,9 @@ final class ApprovalAnswerTests: XCTestCase {
         await model.refresh(full: true)
         model.setMergeForward("att-a", on: true)
         transport.hooks = [("POST", { _ = await model.answer(first, with: self.deny) })]
-        let answered = await model.answer(first, with: allow)
-        XCTAssertTrue(answered)
-        XCTAssertEqual(try answers(base).map { $0.approval?.fingerprint }, ["fa", "fa"])
+        let sent = await model.answer(first, with: allow)
+        XCTAssertTrue(sent)
+        XCTAssertEqual(answered(base), ["att-a", "att-a"])
         XCTAssertNil(model.forwardReport)
     }
 
@@ -441,50 +453,48 @@ final class ApprovalAnswerTests: XCTestCase {
     }
 
     func testAQueuedAnswerIsForwardedOnceItArrives() async throws {
-        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
+        let (first, second) = (try item("att-a", choices: nil), try item("att-b", choices: nil))
         let (transport, model) = try await queuedForward(
             [try reply(first), try reply(second)], first: first, others: [second])
         await model.sendQueuedAnswers()
-        XCTAssertEqual(try answers(transport.base).map { $0.approval?.fingerprint }, ["fa", "fa", "fb"])
+        XCTAssertEqual(answered(transport.base), ["att-a", "att-a", "att-b"])
         XCTAssertEqual(model.forwardReport?.sent, 1)
     }
 
     func testAnswersAreNotForwardedAfterAnsweringAgainWithoutTheSwitch() async throws {
-        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
-        let changed = try item("att-a", fingerprint: "fa2")
+        let (first, second) = (try item("att-a", choices: nil), try item("att-b", choices: nil))
         // 前の答えを送っている間に、切り替えを入れずに「拒否」と答え直す。前の答えは断られ、次は通る。
         let (transport, model) = try await queuedForward(
-            [try mismatch(), try snapshot([changed, second]), try reply(changed)], first: first, others: [second])
-        transport.hooks = [("POST", { _ = await model.answer(changed, with: self.deny) })]
+            [try mismatch(), try snapshot([first, second]), try reply(first)], first: first, others: [second])
+        transport.hooks = [("POST", { _ = await model.answer(first, with: self.deny) })]
         await model.sendQueuedAnswers()
-        XCTAssertEqual(try answers(transport.base).map { $0.approval?.fingerprint }, ["fa", "fa", "fa2"])
+        XCTAssertEqual(answered(transport.base), ["att-a", "att-a", "att-a"])
+        XCTAssertEqual(try answers(transport.base).last?.answer, deny)
         XCTAssertEqual(model.state?.attention.map(\.id), ["att-b"])
         XCTAssertNil(model.forwardReport)
     }
 
     func testTheForwardsOfANewAnswerSurviveTheRefusalOfTheOldOne() async throws {
-        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
-        let changed = try item("att-a", fingerprint: "fa2")
+        let (first, second) = (try item("att-a", choices: nil), try item("att-b", choices: nil))
         let (transport, model) = try await queuedForward(
-            [try mismatch(), try snapshot([changed, second]), try reply(changed), try reply(second)],
+            [try mismatch(), try snapshot([first, second]), try reply(first), try reply(second)],
             first: first, others: [second])
         transport.hooks = [
             (
                 "POST",
                 {
                     model.setMergeForward("att-a", on: true)
-                    _ = await model.answer(changed, with: self.deny)
+                    _ = await model.answer(first, with: self.deny)
                 }
             )
         ]
         await model.sendQueuedAnswers()
-        let sent = try answers(transport.base)
-        XCTAssertEqual(sent.map { $0.approval?.fingerprint }, ["fa", "fa", "fa2", "fb"])
-        XCTAssertEqual(sent.last?.approval?.choice, .deny)
+        XCTAssertEqual(answered(transport.base), ["att-a", "att-a", "att-a", "att-b"])
+        XCTAssertEqual(try answers(transport.base).last?.answer, deny)
     }
 
     func testAnOldAnswerThatArrivesIsNotForwardedToTheTargetsOfTheNewOne() async throws {
-        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
+        let (first, second) = (try item("att-a", choices: nil), try item("att-b", choices: nil))
         let closed = ApiError(kind: .conflict, message: "閉じた", hint: nil, approval_kind: nil)
         // 前の「許可」を送っている間に「拒否」と答え直したが、「許可」が先に通った。
         let (transport, model) = try await queuedForward(
@@ -499,27 +509,24 @@ final class ApprovalAnswerTests: XCTestCase {
             )
         ]
         await model.sendQueuedAnswers()
-        XCTAssertEqual(try answers(transport.base).map { $0.approval?.fingerprint }, ["fa", "fa", "fa"])
+        XCTAssertEqual(answered(transport.base), ["att-a", "att-a", "att-a"])
         XCTAssertNil(model.forwardReport)
         XCTAssertEqual(model.undeliveredAnswers.map(\.reason), ["送る前に判断待ちが閉じていました"])
     }
 
-    func testForwardingAddsTheVersionOfEachCard() async throws {
-        let first = try item("att-a", fingerprint: "fa")
-        let second = try item("att-b", fingerprint: "fb")
-        let onlyDeny = try item("att-c", choices: ["deny"], fingerprint: "fc")
-        let changed = try item("att-d", fingerprint: "fd")
+    func testARefusedForwardLeavesTheOthersAlone() async throws {
+        let first = try item("att-a", choices: nil)
+        let (second, third) = (try item("att-b", choices: nil), try item("att-c", choices: nil))
         let transport = FakeTransport([
-            try snapshot([first, second, onlyDeny, changed]), try reply(first), try reply(second), try mismatch(),
+            try snapshot([first, second, third]), try reply(first), try mismatch(), try reply(third),
         ])
         let model = model(transport)
         await model.refresh(full: true)
         model.setMergeForward("att-a", on: true)
-        let answered = await model.answer(first, with: allow)
-        XCTAssertTrue(answered)
-        XCTAssertEqual(try answers(transport).map { $0.approval?.fingerprint }, ["fa", "fb", "fd"])
+        let sent = await model.answer(first, with: allow)
+        XCTAssertTrue(sent)
+        XCTAssertEqual(answered(transport), ["att-a", "att-b", "att-c"])
         XCTAssertEqual(model.forwardReport?.sent, 1)
-        XCTAssertEqual(model.forwardReport?.skipped.map(\.reason), ["この確認では選べない答え"])
         XCTAssertEqual(model.forwardReport?.failed.map(\.reason), [ApprovalRefusal.freshAnswerText])
     }
 }

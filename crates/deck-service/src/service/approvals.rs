@@ -5,7 +5,8 @@
 //!
 //! - **送る係。** 確認1つに1本のスレッド（[`Courier`]）。サービスのロックを持たずに待つので、詰まった Codex が、ほかの会話を
 //!   待たせない。結果は [`Report`] が必ず1つ置き、次の取り出し（[`Service::review_approvals`]）で保存する。
-//! - **許可は送らない。** 期限と後始末が送るのは断りだけ（[`ApprovalExpiry`] には、許可の形がない）。
+//! - **許可になるのは、確定した人の答えだけ**（[`Service::answer_approval`]）。期限と後始末が送るのは断りだけ
+//!   （[`ApprovalExpiry`] には、許可の形がない）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -13,22 +14,31 @@ use std::sync::{Arc, Mutex};
 use std::{io, thread};
 
 use deck_agent::{
-    AgentRuntime, AnswerDelivery, ApprovalAnswerErrorKind, ApprovalExpiry, ApprovalExpiryOutcome,
-    ApprovalRecovery, ExecutorRoute, ExpireApprovalError, ExpireApprovalErrorKind,
-    ExpiryDeliveryCause, LaunchGeneration,
+    AgentRuntime, AnswerCause, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
+    ApprovalAnswerErrorKind, ApprovalAnswerOutcome, ApprovalExpiry, ApprovalExpiryOutcome,
+    ApprovalRecovery, ApprovalSender, ApprovalValidationError, ExecutorRoute, ExpireApprovalError,
+    ExpireApprovalErrorKind, ExpiryDeliveryCause, LaunchGeneration,
 };
 use deck_api::*;
 use deck_store::{
-    ApprovalEnd, ApprovalEndState, ApprovalHooks, ApprovalOpening, ApprovalRecord,
-    ApprovalResolution, ApprovalWinner, StoreError, StoreWrite,
+    ApprovalEnd, ApprovalEndState, ApprovalHooks, ApprovalMismatch, ApprovalOpening,
+    ApprovalRecord, ApprovalResolution, ApprovalWinner, HumanApproval, StoreError, StoreWrite,
 };
 
 use super::attention_timeout::after;
-use super::{Inner, MAX_PAGE, Service, batch, invalid, lock};
+use super::decision_packs::DecidedBy;
+use super::{
+    Inner, MAX_PAGE, Service, api_error, batch, check_answer, conflict, internal, invalid, lock,
+};
 use crate::Clock;
 
 /// 係が、結果を言わずに終わった。
 const SENDER_LOST: &str = "sender_lost";
+/// 人の答えを保存できたか読めなかったので、渡さずに断った。
+const STORE_ERROR: &str = "store_error";
+const CLOSED: &str = "この判断待ちはもう閉じている";
+/// 取消を返信で表せないので、作業を止めて断った。
+const CANCEL_UNREPRESENTABLE: &str = "cancel_unrepresentable";
 
 /// 保存先に書けるまで、または Codex に断るまでの覚え。
 #[derive(Default)]
@@ -45,7 +55,7 @@ struct Desk {
     unopened: Vec<AttentionItem>,
     /// 断るだけで、結果を記録しない要求。
     refusals: Vec<ApprovalExpiry>,
-    /// 期限で閉じたか、読めなかった確認。
+    /// 答えか期限で閉じたか、読めなかった確認。
     unsure: Vec<(AttentionId, ApprovalExpiry)>,
     /// 書けなかったことを、前に知らせた文。同じ文は、もう出さない。
     complained: Option<String>,
@@ -64,6 +74,10 @@ struct Courier(SyncSender<Box<dyn FnOnce() + Send>>);
 
 impl Courier {
     fn start() -> io::Result<Self> {
+        #[cfg(test)]
+        if tests::NO_COURIER.get() {
+            return Err(io::Error::other("係を起こせない（試験）"));
+        }
         let (send, jobs) = sync_channel::<Box<dyn FnOnce() + Send>>(1);
         thread::Builder::new()
             .name("approval".into())
@@ -74,6 +88,18 @@ impl Courier {
             })?;
         Ok(Self(send))
     }
+
+    /// `answer` を送る。なければ断る。待たない。
+    fn send(self, sender: Box<dyn ApprovalSender>, report: Report, answer: Option<ApprovalAnswer>) {
+        // 係がもういなければ、`report` がここで捨てられて、結果を置く。
+        drop(self.0.send(Box::new(move || {
+            let end = match answer {
+                Some(answer) => end_of_answer(sender.answer(answer)),
+                None => end_of(sender.expire(report.expiry.clone())),
+            };
+            report.done(end);
+        })));
+    }
 }
 
 /// 送り終わりの報告。捨てられるときに、必ず1つ結果を置く。
@@ -82,6 +108,8 @@ struct Report {
     /// 結果を記録する確認。
     attention: Option<AttentionId>,
     expiry: ApprovalExpiry,
+    /// 人の答えの代わりに断る。断りがどう終わっても、その答えは渡していない。
+    withheld: bool,
     end: Option<ApprovalEnd>,
 }
 
@@ -98,11 +126,15 @@ impl Drop for Report {
         };
         // 何も言わずに終わった。要求が残っていれば Codex が待ち続けるので、断り直す（もう送っていれば、何も起きない）。
         let lost = self.end.is_none().then(|| self.expiry.clone());
-        let end = self.end.take().unwrap_or_else(|| ApprovalEnd {
+        let mut end = self.end.take().unwrap_or_else(|| ApprovalEnd {
             state: ApprovalEndState::Unknown,
             reason: Some(SENDER_LOST.into()),
             recovery: recovery_name(ApprovalRecovery::NotNeeded).into(),
         });
+        if self.withheld {
+            end.state = ApprovalEndState::NotSent;
+            end.reason = Some(STORE_ERROR.into());
+        }
         lock(&self.ended).push(Ended {
             attention,
             end,
@@ -111,12 +143,16 @@ impl Drop for Report {
     }
 }
 
-/// 期限の確定の中で、保存先に渡すもの。
-struct Deadline<'a>(&'a dyn Clock);
+/// 確定の中で、保存先に渡すもの。
+struct Settling<'a> {
+    clock: &'a dyn Clock,
+    /// 人の答えなら、再送の鍵と一緒に残す要求の指紋。
+    print: Option<String>,
+}
 
-impl ApprovalHooks for Deadline<'_> {
+impl ApprovalHooks for Settling<'_> {
     fn now(&mut self) -> Timestamp {
-        self.0.now()
+        self.clock.now()
     }
 
     fn events(&mut self, item: &AttentionItem, _: ApprovalWinner, at: Timestamp) -> Vec<DeckEvent> {
@@ -130,8 +166,11 @@ impl ApprovalHooks for Deadline<'_> {
         })]
     }
 
-    fn response(&mut self, _: &AttentionItem) -> Result<String, StoreError> {
-        Err(StoreError::Conflict("期限の処理に、返す応答はない".into()))
+    fn response(&mut self, item: &AttentionItem) -> Result<String, StoreError> {
+        let print = self.print.take();
+        let print =
+            print.ok_or_else(|| StoreError::Conflict("期限の処理に、返す応答はない".into()))?;
+        Service::remembered(print, item).map_err(|error| StoreError::Io(error.to_string()))
     }
 }
 
@@ -215,8 +254,8 @@ impl Service {
     fn save_approval(&self, inner: &mut Inner, now: Timestamp, item: &AttentionItem) -> Opening {
         // 失敗と返っても、保存は済んでいることがある。
         match self.saved(inner, &item.id, |_| true) {
-            Ok(true) => return Opening::Opened,
-            Ok(false) => {}
+            Ok(Some(_)) => return Opening::Opened,
+            Ok(None) => {}
             Err(error) => return Opening::Later(error),
         }
         // 経路は、予約のときに保存した値を使う（相手の言うことではない）。
@@ -243,23 +282,23 @@ impl Service {
             // 保存できていれば、配れなくても開いている。
             Ok((rev, count)) => self.show_saved(inner, &item.id, rev, count),
             Err(StoreError::Conflict(why)) => return Opening::Never(why),
-            Err(error) if self.saved(inner, &item.id, |_| true) != Ok(true) => {
-                return Opening::Later(error);
-            }
-            Err(_) => {}
+            Err(error) => match self.saved(inner, &item.id, |_| true) {
+                Ok(Some(_)) => {}
+                _ => return Opening::Later(error),
+            },
         }
         Opening::Opened
     }
 
-    /// 確認の行があって、`done` か。失敗と返った書き込みが済んでいれば、まだ配っていない分も配る。
+    /// 確認の行。`done` でなければ `None`。失敗と返った書き込みが済んでいれば、まだ配っていない分も配る。
     fn saved(
         &self,
         inner: &Inner,
         id: &AttentionId,
         done: impl FnOnce(&ApprovalRecord) -> bool,
-    ) -> Result<bool, StoreError> {
-        let saved = inner.store.approval(id)?.is_some_and(|row| done(&row));
-        if saved {
+    ) -> Result<Option<ApprovalRecord>, StoreError> {
+        let saved = inner.store.approval(id)?.filter(done);
+        if saved.is_some() {
             let rev = inner.store.state()?.rev;
             let unseen = usize::try_from(rev.0 - self.rev().0).unwrap_or(0);
             self.show_saved(inner, id, rev, unseen);
@@ -270,6 +309,213 @@ impl Service {
     fn show_saved(&self, inner: &Inner, id: &AttentionId, rev: Rev, count: usize) {
         if let Err(error) = self.publish(inner, rev, count) {
             eprintln!("deck-service: 確認 {id} の変化を配れない: {error}");
+        }
+    }
+
+    // ---- 人の答え ----
+
+    /// 利用者の答え。確定してから係に渡し、送り終わりを待たずに返す。確定しなければ、Codex には何も送らない。
+    pub(super) fn answer_approval(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &AttentionId,
+        row: ApprovalRecord,
+        request: AnswerRequest,
+    ) -> Result<AttentionItem, ApiError> {
+        let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
+        // 再送は、閉じているかより先に見分ける。送り直さずに、今の送達を返す。
+        let known: Option<serde_json::Value> =
+            Self::replay(&lock(&self.inner), &request.idempotency_key, &print).map_err(
+                |error| match error.kind {
+                    // 409 は「もう閉じた」と読まれ、端末が答えを捨てる。
+                    ApiErrorKind::Conflict => invalid(error.message),
+                    _ => error,
+                },
+            )?;
+        if known.is_none() {
+            self.decide_approval(runtime, id, row, request, print)
+                .map_err(|refused| self.check_closed(runtime, id, refused))?;
+        }
+        let mut item = lock(&self.inner).store.attention(id)?;
+        crate::attention::decorate(&mut item);
+        self.mark_explained(std::slice::from_mut(&mut item))?;
+        Ok(item)
+    }
+
+    fn decide_approval(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &AttentionId,
+        row: ApprovalRecord,
+        request: AnswerRequest,
+        print: String,
+    ) -> Result<(), ApiError> {
+        let item = lock(&self.inner).store.attention(id).map_err(internal)?;
+        if item.status != AttentionStatus::Open {
+            return Err(closed(item.status, item.resolution));
+        }
+        let Some(seen) = request.approval else {
+            return Err(not_allowed(
+                "この確認は、見ていた内容を添えて答える。アプリを新しくするか、Web の画面で答える。答えなければ、10分で断る",
+            ));
+        };
+        check_answer(&item, &request.answer).map_err(|error| not_allowed(error.message))?;
+        if seen.generation != row.generation {
+            return Err(mismatched(ApprovalMismatch::Generation));
+        }
+        if seen.fingerprint != row.fingerprint {
+            return Err(mismatched(ApprovalMismatch::Fingerprint));
+        }
+        let now = self.clock.now();
+        let expiry = expiry_of(&item, &row.route, now);
+        let expiry = expiry.ok_or_else(|| internal("確認に、会話か期限がない"))?;
+        let sender = runtime
+            .approval_sender(expiry.route, &expiry.session, expiry.generation)
+            .map_err(|kind| match kind {
+                ApprovalAnswerErrorKind::WrongRoute => mismatched(ApprovalMismatch::Route),
+                _ => later(approval_kinds::STALE_GENERATION),
+            })?;
+        // 確定した後では、係を起こせないと、答えが届かない。
+        let courier = Courier::start().map_err(|error| {
+            eprintln!("deck-service: 確認 {id} への答えを送るスレッドを起こせない: {error}");
+            later(approval_kinds::VALIDATION_UNAVAILABLE)
+        })?;
+        let human = HumanApproval {
+            route: row.route,
+            seen,
+            answer: request.answer,
+            key: request.idempotency_key,
+        };
+        let mut answer = answer_of(&human, &expiry, now);
+        // この後に「止める」を受けていれば、証票が合わず、許可は出ない。
+        let stamp = sender
+            .validate(&answer)
+            .map_err(|why| self.refused_by_check(runtime, &item, why))?;
+        answer.stamp = Some(stamp);
+        let by = self.confirm_approval(id, &human, &expiry, print)?;
+        let won = by == ApprovalWinner::Human;
+        let report = self.approvals.report(Some(id.clone()), expiry);
+        courier.send(sender, report, won.then_some(answer));
+        match won {
+            true => Ok(()),
+            false => Err(closed(
+                AttentionStatus::Answered,
+                Some(AttentionResolution::Expired),
+            )),
+        }
+    }
+
+    /// 答えを確定する。期限のほうが先なら、期限で閉じる。
+    fn confirm_approval(
+        &self,
+        id: &AttentionId,
+        human: &HumanApproval,
+        expiry: &ApprovalExpiry,
+        print: String,
+    ) -> Result<ApprovalWinner, ApiError> {
+        // 印は、ここで閉じる間だけ。断った後の取り込みまで持つと、Codex の取り下げが、利用者の決めた判断になる。
+        let _deciding = self.deciding(id, DecidedBy::User);
+        let mut inner = lock(&self.inner);
+        let hooks = &mut Settling {
+            clock: self.clock.as_ref(),
+            print: Some(print),
+        };
+        let failed = match inner.store.resolve_approval(id, Some(human), hooks) {
+            Ok(ApprovalResolution::Decided { by, rev, count, .. }) => {
+                self.show_saved(&inner, id, rev, count);
+                return Ok(by);
+            }
+            Ok(ApprovalResolution::Closed { status, resolution }) => {
+                return Err(closed(status, resolution));
+            }
+            Ok(ApprovalResolution::Mismatch(what)) => return Err(mismatched(what)),
+            Ok(ApprovalResolution::NotOffered) => return Err(not_offered()),
+            Ok(ApprovalResolution::KeyKnown(_)) => {
+                return Err(invalid("この idempotency_key は別の要求で使われている"));
+            }
+            Ok(ApprovalResolution::NotVersioned | ApprovalResolution::TooEarly) => {
+                return Err(later(approval_kinds::VALIDATION_UNAVAILABLE));
+            }
+            Err(error) => internal(error),
+        };
+        // 失敗と返っても、確定していることがある。放っておくと、だれも送らない。
+        match self.saved(&inner, id, is_sending) {
+            Ok(Some(row)) if row.choice.is_some() => Ok(ApprovalWinner::Human),
+            Ok(Some(_)) => Ok(ApprovalWinner::Deadline),
+            Ok(None) => Err(failed),
+            Err(_) => {
+                let unsure = (id.clone(), expiry.clone());
+                lock(&self.approvals.desk).unsure.push(unsure);
+                Err(failed)
+            }
+        }
+    }
+
+    /// 保存する前の検査で断られた。待っても通らないものは、ここで閉じる。
+    fn refused_by_check(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        item: &AttentionItem,
+        why: ApprovalValidationError,
+    ) -> ApiError {
+        use ApprovalValidationError as V;
+        let gone = match why {
+            V::WrongRoute => return mismatched(ApprovalMismatch::Route),
+            V::FingerprintMismatch => return mismatched(ApprovalMismatch::Fingerprint),
+            V::ResponseNotAllowed => return not_offered(),
+            V::StaleGeneration => return later(approval_kinds::STALE_GENERATION),
+            V::Unavailable => return later(approval_kinds::VALIDATION_UNAVAILABLE),
+            V::DeadlineElapsed => {
+                self.expire_approval(runtime, item);
+                return later(approval_kinds::VALIDATION_UNAVAILABLE);
+            }
+            V::RpcBindingMissing => approval_kinds::RPC_BINDING_MISSING,
+            V::AlreadyConsumed => approval_kinds::ALREADY_CONSUMED,
+        };
+        // Codex は、もう待っていない。取り下げの記録を待たずに閉じる。
+        let now = self.clock.now();
+        let withdrawn = DeckEvent::AttentionResolved(AttentionResolved {
+            id: item.id.clone(),
+            status: AttentionStatus::Dismissed,
+            answer: None,
+            resolved_at: now,
+            resolution: None,
+        });
+        let mut inner = lock(&self.inner);
+        if let Err(error) = self.record(&mut inner, now, withdrawn) {
+            eprintln!(
+                "deck-service: 終わった確認 {} を閉じられない: {error}",
+                item.id
+            );
+        }
+        match inner.store.attention(&item.id) {
+            Ok(item) if item.status != AttentionStatus::Open => {
+                conflict(CLOSED).with_approval_kind(gone)
+            }
+            _ => later(gone),
+        }
+    }
+
+    /// 断る前に、もう閉じていないかを読み直す。閉じていれば、もう一度答えても通らない。
+    fn check_closed(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &AttentionId,
+        refused: ApiError,
+    ) -> ApiError {
+        // 409 は、閉じたと確かめてある。保存先の失敗は、同じ鍵でやり直せば、今の形が返る。
+        if matches!(
+            refused.kind,
+            ApiErrorKind::Conflict | ApiErrorKind::Internal
+        ) {
+            return refused;
+        }
+        self.pump_locked(runtime);
+        match lock(&self.inner).store.attention(id) {
+            Ok(item) if item.status != AttentionStatus::Open => {
+                closed(item.status, item.resolution)
+            }
+            _ => refused,
         }
     }
 
@@ -298,7 +544,10 @@ impl Service {
             let Some(expiry) = expiry_of(item, &row.route, self.clock.now()) else {
                 return failed(&"会話か期限がない");
             };
-            let hooks = &mut Deadline(self.clock.as_ref());
+            let hooks = &mut Settling {
+                clock: self.clock.as_ref(),
+                print: None,
+            };
             match inner.store.resolve_approval(&item.id, None, hooks) {
                 Ok(ApprovalResolution::Decided { rev, count, .. }) => {
                     self.show_saved(&inner, &item.id, rev, count);
@@ -308,8 +557,8 @@ impl Service {
                 Err(error) => {
                     failed(&error);
                     match self.saved(&inner, &item.id, is_sending) {
-                        Ok(true) => {}
-                        Ok(false) => return,
+                        Ok(Some(_)) => {}
+                        Ok(None) => return,
                         Err(_) => {
                             let unsure = &mut lock(&self.approvals.desk).unsure;
                             return unsure.push((item.id.clone(), expiry));
@@ -319,8 +568,8 @@ impl Service {
             }
             expiry
         };
-        self.approvals
-            .send(runtime, courier, Some(item.id.clone()), expiry);
+        let report = self.approvals.report(Some(item.id.clone()), expiry);
+        self.approvals.refuse_by(runtime, courier, report);
     }
 
     // ---- 定期の取り出し ----
@@ -335,11 +584,19 @@ impl Service {
         }
         let unsure = std::mem::take(&mut lock(&self.approvals.desk).unsure);
         for (id, expiry) in unsure {
-            let closed = self.saved(&lock(&self.inner), &id, is_sending);
-            match closed.map(|closed| closed.then(Courier::start)) {
+            let closed = {
+                // まだ配っていない分に、利用者の答えがあることがある。
+                let _deciding = self.deciding(&id, DecidedBy::User);
+                self.saved(&lock(&self.inner), &id, is_sending)
+            };
+            match closed.map(|row| row.map(|row| (row.choice, Courier::start()))) {
                 Ok(None) => {}
-                Ok(Some(Ok(courier))) => self.approvals.send(runtime, courier, Some(id), expiry),
-                Ok(Some(Err(_))) | Err(_) => {
+                Ok(Some((choice, Ok(courier)))) => {
+                    let mut report = self.approvals.report(Some(id), expiry);
+                    report.withheld = choice.is_some();
+                    self.approvals.refuse_by(runtime, courier, report);
+                }
+                Ok(Some((_, Err(_)))) | Err(_) => {
                     lock(&self.approvals.desk).unsure.push((id, expiry));
                 }
             }
@@ -347,7 +604,10 @@ impl Service {
         let refusals = std::mem::take(&mut lock(&self.approvals.desk).refusals);
         for expiry in refusals {
             match Courier::start() {
-                Ok(courier) => self.approvals.send(runtime, courier, None, expiry),
+                Ok(courier) => {
+                    let report = self.approvals.report(None, expiry);
+                    self.approvals.refuse_by(runtime, courier, report);
+                }
                 Err(_) => self.approvals.refuse(Some(expiry)),
             }
         }
@@ -362,7 +622,16 @@ impl Service {
             let mut inner = lock(&self.inner);
             let now = self.clock.now();
             match inner.store.finish_approval(now, id, &done.end) {
-                Ok(Some((rev, count))) => self.show_saved(&inner, id, rev, count),
+                Ok(Some((rev, count))) => {
+                    self.show_saved(&inner, id, rev, count);
+                    if let Some(line) = undelivered(&inner, id, now)
+                        && let Err(error) = self.record(&mut inner, now, line)
+                    {
+                        eprintln!(
+                            "deck-service: 確認 {id} の答えが届かなかったと残せない: {error}"
+                        );
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => {
                     let why = format!("確認 {id} への答えを渡した結果を書けない: {error}");
@@ -389,15 +658,20 @@ impl Service {
             let delivery = offer.and_then(|offer| offer.delivery.as_ref());
             delivery.is_some_and(|delivery| delivery.state == delivery_states::PENDING)
         });
-        let sessions: HashSet<_> = sending.filter_map(|item| item.session.clone()).collect();
+        let sending: Vec<_> = sending.collect();
+        let sessions: HashSet<_> = sending.iter().filter_map(|a| a.session.clone()).collect();
         if inner.store.forget_approval_sends(now)? == 0 {
             return Ok(());
         }
         // つなぎ直した画面が取り直すように、版を進める。
         let shown = inner.store.state()?.sessions.into_iter();
         let shown = shown.filter(|session| sessions.contains(&session.id));
-        let shown = shown.map(DeckEvent::SessionUpdated).collect();
-        self.record_all(&mut inner, now, shown)
+        let shown = shown.map(DeckEvent::SessionUpdated);
+        let lines = sending
+            .iter()
+            .filter_map(|item| undelivered(&inner, &item.id, now));
+        let events = shown.chain(lines).collect();
+        self.record_all(&mut inner, now, events)
     }
 }
 
@@ -415,33 +689,26 @@ impl Approvals {
         }
     }
 
-    /// 断りを係に渡す。待たない。`attention` があれば、結果を記録する。
-    fn send(
-        &self,
-        runtime: &mut dyn AgentRuntime,
-        courier: Courier,
-        attention: Option<AttentionId>,
-        expiry: ApprovalExpiry,
-    ) {
-        let report = Report {
+    /// `attention` があれば、結果を記録する。
+    fn report(&self, attention: Option<AttentionId>, expiry: ApprovalExpiry) -> Report {
+        // 前に閉じたか読めなかった確認でも、送るのはこの1回。見直しがもう1回送ると、結果が2つになる。
+        let sent = |id: &AttentionId| attention.as_ref() == Some(id);
+        lock(&self.desk).unsure.retain(|(id, _)| !sent(id));
+        Report {
             ended: self.ended.clone(),
             attention,
             expiry,
+            withheld: false,
             end: None,
-        };
-        let expiry = report.expiry.clone();
+        }
+    }
+
+    /// 断りを係に渡す。待たない。
+    fn refuse_by(&self, runtime: &mut dyn AgentRuntime, courier: Courier, report: Report) {
+        let expiry = &report.expiry;
         match runtime.approval_sender(expiry.route, &expiry.session, expiry.generation) {
-            // 係がもういなければ、`report` がここで捨てられて、結果を置く。
-            Ok(sender) => drop(courier.0.send(Box::new(move || {
-                report.done(end_of(sender.expire(expiry)));
-            }))),
-            Err(kind) => {
-                let kind = match kind {
-                    ApprovalAnswerErrorKind::WrongRoute => ExpireApprovalErrorKind::WrongRoute,
-                    _ => ExpireApprovalErrorKind::StaleGeneration,
-                };
-                report.done(end_of(Err(ExpireApprovalError::not_needed(kind))));
-            }
+            Ok(sender) => courier.send(sender, report, None),
+            Err(kind) => report.done(refused_end(same_kind(kind), ApprovalRecovery::NotNeeded)),
         }
     }
 }
@@ -481,46 +748,177 @@ fn expiry_of(item: &AttentionItem, route: &str, now: Timestamp) -> Option<Approv
     })
 }
 
+/// `human` を送る形。証票は、検査してから入れる。
+fn answer_of(human: &HumanApproval, expiry: &ApprovalExpiry, now: Timestamp) -> ApprovalAnswer {
+    ApprovalAnswer {
+        route: expiry.route,
+        session: expiry.session.clone(),
+        generation: expiry.generation,
+        request_id: expiry.request_id.clone(),
+        fingerprint: human.seen.fingerprint.clone(),
+        decided_by: "user".into(),
+        decided_at: now,
+        choice: human.seen.choice,
+        deadline: expiry.deadline,
+        stamp: None,
+    }
+}
+
+/// 届かなかった人の答えを知らせる、全体の流れの1行。届いた答えと、期限で閉じたものは `None`。応答はもう返しているので、
+/// 画面を閉じた利用者にも残す。コマンドや相手の文は入れない。
+fn undelivered(inner: &Inner, id: &AttentionId, now: Timestamp) -> Option<DeckEvent> {
+    let row = inner.store.approval(id).ok()??;
+    let allowed = row.choice.as_deref()? == ApprovalChoice::AllowOnce.name();
+    let summary = match (row.delivery.as_deref()?, allowed) {
+        (delivery_states::NOT_SENT, _) if row.reason.as_deref() == Some(CANCEL_UNREPRESENTABLE) => {
+            return None;
+        }
+        (delivery_states::NOT_SENT, true) => {
+            "Codex の確認に「許可」と答えたが、渡せなかった。この答えでは、何も実行していない"
+        }
+        (delivery_states::NOT_SENT, false) => {
+            "Codex の確認に「拒否」と答えたが、伝えられなかった。許可は送っていない"
+        }
+        (delivery_states::UNKNOWN, true) => {
+            "Codex の確認に「許可」と答えたが、渡ったか分からない。操作が途中まで行われた可能性がある"
+        }
+        (delivery_states::UNKNOWN, false) => {
+            "Codex の確認に「拒否」と答えたが、伝わったか分からない。許可は送っていない"
+        }
+        _ => return None,
+    };
+    Some(DeckEvent::TimelineAppended(TimelineEntry {
+        rev: Rev(0),
+        at: now,
+        kind: TimelineKind::MessageSummary,
+        summary: summary.into(),
+        work: None,
+        session: Some(row.session),
+    }))
+}
+
+// ---- 断り ----
+
+/// もう閉じている。どう閉じたかで、名前を変える。
+fn closed(status: AttentionStatus, resolution: Option<AttentionResolution>) -> ApiError {
+    let kind = match (status, resolution) {
+        (_, Some(AttentionResolution::Expired)) => approval_kinds::DEADLINE_ELAPSED,
+        (_, Some(AttentionResolution::Superseded)) => approval_kinds::STALE_GENERATION,
+        (AttentionStatus::Answered, None) => approval_kinds::ALREADY_CONSUMED,
+        _ => approval_kinds::RPC_BINDING_MISSING,
+    };
+    conflict(CLOSED).with_approval_kind(kind)
+}
+
+/// 今は受けられないが、開いたまま。
+fn later(kind: &str) -> ApiError {
+    let why = "今は Codex に答えを渡せない。少し待ってから、もう一度答える";
+    api_error(ApiErrorKind::NotFetched, why)
+        .with_hint(ApiErrorHint::RetryLater)
+        .with_approval_kind(kind)
+}
+
+fn not_allowed(why: impl Into<String>) -> ApiError {
+    invalid(why).with_approval_kind(approval_kinds::RESPONSE_NOT_ALLOWED)
+}
+
+fn not_offered() -> ApiError {
+    not_allowed("この確認では選べない答え")
+}
+
+fn mismatched(what: ApprovalMismatch) -> ApiError {
+    let (why, kind) = match what {
+        ApprovalMismatch::Route => ("この確認には答えられない", approval_kinds::WRONG_ROUTE),
+        ApprovalMismatch::Generation => (
+            "見ていた確認を出した Codex は、もう動いていない",
+            approval_kinds::STALE_GENERATION,
+        ),
+        ApprovalMismatch::Fingerprint => (
+            "見ていた内容が、今の確認と違う。読み直してから答える",
+            approval_kinds::FINGERPRINT_MISMATCH,
+        ),
+    };
+    invalid(why).with_approval_kind(kind)
+}
+
+// ---- 送った結果 ----
+
+/// 人の答えの結果を、保存する形にする。
+fn end_of_answer(sent: Result<ApprovalAnswerOutcome, ApprovalAnswerError>) -> ApprovalEnd {
+    let outcome = match sent {
+        Ok(outcome) => outcome,
+        Err(error) => return refused_end(same_kind(error.kind), error.recovery),
+    };
+    let cause = match outcome.cause {
+        AnswerCause::None => None,
+        AnswerCause::DeadlineAtAssembly => Some("deadline_at_assembly"),
+        AnswerCause::DeadlineAtWriter => Some("deadline_at_writer"),
+        AnswerCause::WriterRejected => Some("writer_rejected"),
+        AnswerCause::CancelUnrepresentable => Some(CANCEL_UNREPRESENTABLE),
+        AnswerCause::DeliveryUncertain => Some("delivery_uncertain"),
+        AnswerCause::ScopeRevokedAtAssembly => Some("scope_revoked_at_assembly"),
+    };
+    ended(outcome.delivery, cause, outcome.recovery)
+}
+
 /// 断りの結果を、保存する形にする。
 fn end_of(sent: Result<ApprovalExpiryOutcome, ExpireApprovalError>) -> ApprovalEnd {
-    let (state, reason, recovery) = match sent {
-        Ok(outcome) => {
-            let state = match outcome.approval_delivery {
-                AnswerDelivery::Written => ApprovalEndState::Written,
-                AnswerDelivery::NotSent => ApprovalEndState::NotSent,
-                AnswerDelivery::Unknown => ApprovalEndState::Unknown,
-            };
-            let cause = match outcome.cause {
-                ExpiryDeliveryCause::None => None,
-                ExpiryDeliveryCause::WriterRejected => Some("writer_rejected"),
-                ExpiryDeliveryCause::ZeroByteWriteFailure => Some("zero_byte_write_failure"),
-                ExpiryDeliveryCause::DeliveryUncertain => Some("delivery_uncertain"),
-                ExpiryDeliveryCause::DeclineUnrepresentable => Some("decline_unrepresentable"),
-            };
-            (state, cause.map(String::from), outcome.recovery)
-        }
-        Err(error) => {
-            use ExpireApprovalErrorKind as K;
-            // 送るのは確定1つに1回なので、ふつうは起きない。だれが何を送ったか分からない。
-            let state = match error.kind {
-                K::AlreadyConsumed => ApprovalEndState::Unknown,
-                _ => ApprovalEndState::NotSent,
-            };
-            let name = match error.kind {
-                K::RpcBindingMissing => approval_kinds::RPC_BINDING_MISSING,
-                K::StaleGeneration => approval_kinds::STALE_GENERATION,
-                K::FingerprintMismatch => approval_kinds::FINGERPRINT_MISMATCH,
-                K::WrongRoute => approval_kinds::WRONG_ROUTE,
-                K::AlreadyConsumed => approval_kinds::ALREADY_CONSUMED,
-                K::AdapterFailure => "adapter_failure",
-            };
-            (state, Some(format!("entry_error:{name}")), error.recovery)
-        }
+    let outcome = match sent {
+        Ok(outcome) => outcome,
+        Err(error) => return refused_end(error.kind, error.recovery),
     };
+    let cause = match outcome.cause {
+        ExpiryDeliveryCause::None => None,
+        ExpiryDeliveryCause::WriterRejected => Some("writer_rejected"),
+        ExpiryDeliveryCause::ZeroByteWriteFailure => Some("zero_byte_write_failure"),
+        ExpiryDeliveryCause::DeliveryUncertain => Some("delivery_uncertain"),
+        ExpiryDeliveryCause::DeclineUnrepresentable => Some("decline_unrepresentable"),
+    };
+    ended(outcome.approval_delivery, cause, outcome.recovery)
+}
+
+fn ended(delivery: AnswerDelivery, cause: Option<&str>, recovery: ApprovalRecovery) -> ApprovalEnd {
     ApprovalEnd {
-        state,
-        reason,
+        state: match delivery {
+            AnswerDelivery::Written => ApprovalEndState::Written,
+            AnswerDelivery::NotSent => ApprovalEndState::NotSent,
+            AnswerDelivery::Unknown => ApprovalEndState::Unknown,
+        },
+        reason: cause.map(String::from),
         recovery: recovery_name(recovery).into(),
+    }
+}
+
+/// 送る前に断られた。
+fn refused_end(kind: ExpireApprovalErrorKind, recovery: ApprovalRecovery) -> ApprovalEnd {
+    use ExpireApprovalErrorKind as K;
+    let name = match kind {
+        K::RpcBindingMissing => approval_kinds::RPC_BINDING_MISSING,
+        K::StaleGeneration => approval_kinds::STALE_GENERATION,
+        K::FingerprintMismatch => approval_kinds::FINGERPRINT_MISMATCH,
+        K::WrongRoute => approval_kinds::WRONG_ROUTE,
+        K::AlreadyConsumed => approval_kinds::ALREADY_CONSUMED,
+        K::AdapterFailure => "adapter_failure",
+    };
+    // 送るのは確定1つに1回なので、ふつうは起きない。だれが何を送ったか分からない。
+    let delivery = match kind {
+        K::AlreadyConsumed => AnswerDelivery::Unknown,
+        _ => AnswerDelivery::NotSent,
+    };
+    ended(delivery, Some(&format!("entry_error:{name}")), recovery)
+}
+
+/// 人の答えと期限の断りは、入口で同じ理由で断られる。
+fn same_kind(kind: ApprovalAnswerErrorKind) -> ExpireApprovalErrorKind {
+    use ApprovalAnswerErrorKind as A;
+    use ExpireApprovalErrorKind as K;
+    match kind {
+        A::RpcBindingMissing => K::RpcBindingMissing,
+        A::StaleGeneration => K::StaleGeneration,
+        A::FingerprintMismatch => K::FingerprintMismatch,
+        A::WrongRoute => K::WrongRoute,
+        A::AlreadyConsumed => K::AlreadyConsumed,
+        A::AdapterFailure => K::AdapterFailure,
     }
 }
 
@@ -535,6 +933,7 @@ fn recovery_name(recovery: ApprovalRecovery) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -545,6 +944,11 @@ mod tests {
     use super::super::executor_guard::tests::started;
     use super::*;
     use crate::SystemClock;
+
+    thread_local! {
+        /// 立てている間、このスレッドからは係を起こせない。
+        pub(super) static NO_COURIER: Cell<bool> = const { Cell::new(false) };
+    }
 
     /// `session` の `generation` が、`deadline` までに答えてほしいという確認。
     fn asked(session: &SessionId, generation: u128, deadline: Option<Timestamp>) -> AttentionItem {
@@ -733,7 +1137,10 @@ mod tests {
             let (mut runtime, heard) = listening();
             open(&service, &item);
             if closed {
-                let hooks = &mut Deadline(&SystemClock);
+                let hooks = &mut Settling {
+                    clock: &SystemClock,
+                    print: None,
+                };
                 let store = &mut lock(&service.inner).store;
                 store.resolve_approval(&item.id, None, hooks).unwrap();
             }
@@ -777,5 +1184,261 @@ mod tests {
         assert!(!heard(&service), "開いている間は、記録する");
         service.expire_attention(&mut runtime);
         assert!(heard(&service));
+    }
+
+    // ---- 利用者の答え ----
+
+    fn allowed(item: &AttentionItem) -> AnswerRequest {
+        let answer = AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: None,
+            edited_risk: None,
+        });
+        item.answer_request(answer, IdempotencyKey("k".into()))
+            .unwrap()
+    }
+
+    fn answer(
+        service: &Service,
+        runtime: &mut FakeAgentRuntime,
+        item: &AttentionItem,
+    ) -> Result<AttentionItem, ApiError> {
+        let row = lock(&service.inner).store.approval(&item.id).unwrap();
+        service.answer_approval(runtime, &item.id, row.unwrap(), allowed(item))
+    }
+
+    fn packs(home: &Path) -> usize {
+        let text = std::fs::read_to_string(home.join("decision-packs.jsonl"));
+        let text = text.unwrap_or_default();
+        let by_user = text
+            .lines()
+            .filter(|line| line.contains(r#""decided_by":"user""#));
+        by_user.count()
+    }
+
+    /// 係を起こせないか、確定を保存できなければ、何も残さず、何も送らない。同じ鍵でやり直せる。
+    #[test]
+    fn an_answer_that_could_not_be_settled_leaves_nothing() {
+        for no_courier in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let (service, full) = failing(home.path(), |store| &store.fail_keyed_writes);
+            let id = started(&service, home.path());
+            let item = asked(&id, 7, None);
+            let (mut runtime, heard) = listening();
+            open(&service, &item);
+            NO_COURIER.set(no_courier);
+            full.store(!no_courier, Ordering::SeqCst);
+            let error = answer(&service, &mut runtime, &item).unwrap_err();
+            NO_COURIER.set(false);
+            full.store(false, Ordering::SeqCst);
+            match no_courier {
+                true => {
+                    assert_eq!(error.kind, ApiErrorKind::NotFetched);
+                    assert_eq!(error.hint, Some(ApiErrorHint::RetryLater));
+                    let kind = error.approval_kind.as_deref();
+                    assert_eq!(kind, Some(approval_kinds::VALIDATION_UNAVAILABLE));
+                }
+                false => assert_eq!(error.kind, ApiErrorKind::Internal),
+            }
+            assert_eq!(status(&service, &item), Some(AttentionStatus::Open));
+            service.review_approvals(&mut runtime);
+            assert!(lock(&runtime.answered_approvals).is_empty());
+            assert_eq!(packs(home.path()), 0);
+            answer(&service, &mut runtime, &item).unwrap();
+            assert_eq!(settled(&service, &mut runtime, &item.id), "written");
+            assert_eq!(lock(&runtime.answered_approvals).len(), 1);
+            assert_eq!(packs(home.path()), 1);
+            refused(&heard, 0);
+        }
+    }
+
+    /// 確定していれば、失敗と返っても、配れなくても、1回だけ送る。
+    #[test]
+    fn a_settled_answer_is_sent_even_when_something_else_failed() {
+        for flag in [
+            (|store| &store.fail_after_approval) as fn(&MemoryStore) -> &Arc<AtomicBool>,
+            |store| &store.fail_event_reads,
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let (service, fail) = failing(home.path(), flag);
+            let id = started(&service, home.path());
+            let item = asked(&id, 7, None);
+            let (mut runtime, heard) = listening();
+            open(&service, &item);
+            fail.store(true, Ordering::SeqCst);
+            let closed = answer(&service, &mut runtime, &item).unwrap();
+            fail.store(false, Ordering::SeqCst);
+            assert_eq!(closed.status, AttentionStatus::Answered);
+            assert_eq!(settled(&service, &mut runtime, &item.id), "written");
+            let sent = lock(&runtime.answered_approvals).clone();
+            let [sent] = &sent[..] else {
+                panic!("{sent:?}")
+            };
+            assert_eq!(sent.choice, ApprovalChoice::AllowOnce);
+            assert_eq!(Some(sent.deadline), closed.deadline);
+            assert!(sent.stamp.is_some());
+            refused(&heard, 0);
+        }
+    }
+
+    /// 前の答えを保存できたか読めないまま、答え直しが確定したら、見直しは何も送らない。
+    #[test]
+    fn an_answer_given_again_is_sent_only_once() {
+        let home = tempfile::tempdir().unwrap();
+        let service = service(home.path());
+        let id = started(&service, home.path());
+        let item = asked(&id, 7, None);
+        let (mut runtime, heard) = listening();
+        open(&service, &item);
+        let item = lock(&service.inner).store.attention(&item.id).unwrap();
+        let expiry = expiry_of(&item, "codex", SystemClock.now()).unwrap();
+        let unsure = (item.id.clone(), expiry);
+        lock(&service.approvals.desk).unsure.push(unsure);
+        answer(&service, &mut runtime, &item).unwrap();
+        assert_eq!(settled(&service, &mut runtime, &item.id), "written");
+        assert_eq!(lock(&runtime.answered_approvals).len(), 1);
+        refused(&heard, 0);
+    }
+
+    /// 期限で閉じたのに失敗と返っても、許可は送らずに断る。
+    #[test]
+    fn an_allow_that_lost_to_the_deadline_is_refused_even_when_saving_failed() {
+        let home = tempfile::tempdir().unwrap();
+        let (service, fail) = failing(home.path(), |store| &store.fail_after_approval);
+        let id = started(&service, home.path());
+        let item = asked(&id, 7, Some(SystemClock.now()));
+        let (mut runtime, heard) = listening();
+        open(&service, &item);
+        fail.store(true, Ordering::SeqCst);
+        let error = answer(&service, &mut runtime, &item).unwrap_err();
+        fail.store(false, Ordering::SeqCst);
+        let kind = error.approval_kind.as_deref();
+        assert_eq!(kind, Some(approval_kinds::DEADLINE_ELAPSED));
+        assert_eq!(settled(&service, &mut runtime, &item.id), "written");
+        refused(&heard, 1);
+        assert!(lock(&runtime.answered_approvals).is_empty());
+        assert_eq!(packs(home.path()), 0);
+    }
+
+    /// 確定したかを読めなければ、許可は送らず、読めたときに断って、渡していないと残す。
+    #[test]
+    fn an_unreadable_answer_is_refused_later() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let fails = [
+            store.fail_after_approval.clone(),
+            store.fail_approval_reads.clone(),
+        ];
+        let set = |on| {
+            fails
+                .iter()
+                .for_each(|fail| fail.store(on, Ordering::SeqCst))
+        };
+        let service = service_over(home.path(), Box::new(store));
+        let id = started(&service, home.path());
+        let item = asked(&id, 7, None);
+        let (mut runtime, heard) = listening();
+        open(&service, &item);
+        let item = lock(&service.inner).store.attention(&item.id).unwrap();
+        let expiry = expiry_of(&item, "codex", SystemClock.now()).unwrap();
+        let AnswerRequest {
+            answer,
+            idempotency_key,
+            approval,
+        } = allowed(&item);
+        let human = HumanApproval {
+            route: "codex".into(),
+            seen: approval.unwrap(),
+            answer,
+            key: idempotency_key,
+        };
+        set(true);
+        let confirmed = service.confirm_approval(&item.id, &human, &expiry, "p".into());
+        assert_eq!(confirmed.unwrap_err().kind, ApiErrorKind::Internal);
+        service.review_approvals(&mut runtime);
+        set(false);
+        assert_eq!(settled(&service, &mut runtime, &item.id), "not_sent");
+        refused(&heard, 1);
+        assert!(lock(&runtime.answered_approvals).is_empty());
+        let row = lock(&service.inner).store.approval(&item.id).unwrap();
+        assert_eq!(row.unwrap().reason.as_deref(), Some(STORE_ERROR));
+        assert_eq!(packs(home.path()), 1);
+        let told = undelivered(&lock(&service.inner), &item.id, SystemClock.now());
+        assert!(told.is_some());
+        // 閉じたと分かっても、保存先の失敗のまま返す。同じ鍵の再送で、今の形が返る。
+        let failed = service.check_closed(&mut runtime, &item.id, internal("x"));
+        assert_eq!(failed.kind, ApiErrorKind::Internal);
+    }
+
+    /// 送った結果は、決まった名前で残す。
+    #[test]
+    fn every_result_of_an_answer_has_a_name() {
+        use AnswerCause as C;
+        use AnswerDelivery as D;
+        use ApprovalEndState as S;
+        let recovery = ApprovalRecovery::Reaping;
+        for (delivery, cause, state, name) in [
+            (D::Written, C::None, S::Written, None),
+            (
+                D::NotSent,
+                C::DeadlineAtAssembly,
+                S::NotSent,
+                Some("deadline_at_assembly"),
+            ),
+            (
+                D::NotSent,
+                C::DeadlineAtWriter,
+                S::NotSent,
+                Some("deadline_at_writer"),
+            ),
+            (
+                D::NotSent,
+                C::WriterRejected,
+                S::NotSent,
+                Some("writer_rejected"),
+            ),
+            (
+                D::NotSent,
+                C::CancelUnrepresentable,
+                S::NotSent,
+                Some("cancel_unrepresentable"),
+            ),
+            (
+                D::NotSent,
+                C::ScopeRevokedAtAssembly,
+                S::NotSent,
+                Some("scope_revoked_at_assembly"),
+            ),
+            (
+                D::Unknown,
+                C::DeliveryUncertain,
+                S::Unknown,
+                Some("delivery_uncertain"),
+            ),
+        ] {
+            let outcome = ApprovalAnswerOutcome {
+                delivery,
+                cause,
+                recovery,
+            };
+            let end = end_of_answer(Ok(outcome));
+            assert_eq!((end.state, end.reason.as_deref()), (state, name));
+            assert_eq!(end.recovery, "reaping");
+        }
+        for (kind, state, name) in [
+            (
+                ApprovalAnswerErrorKind::AlreadyConsumed,
+                S::Unknown,
+                "entry_error:already_consumed",
+            ),
+            (
+                ApprovalAnswerErrorKind::AdapterFailure,
+                S::NotSent,
+                "entry_error:adapter_failure",
+            ),
+        ] {
+            let end = end_of_answer(Err(ApprovalAnswerError { kind, recovery }));
+            assert_eq!((end.state, end.reason.as_deref()), (state, Some(name)));
+        }
     }
 }

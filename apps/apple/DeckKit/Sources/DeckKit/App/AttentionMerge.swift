@@ -171,8 +171,8 @@ public enum AttentionMerge {
     }
 
     /// `from` への答えを、`to` にも同じ答えとして送れるか。送れないときは、その理由。
-    /// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツールと対象と断ったときの動きが同じ
-    /// 権限の確認だけ。
+    /// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツールと対象が同じ権限の確認だけ。
+    /// 版を確かめる確認（#90）は、いつも1件ずつ答える。
     public static func canSendTogether(_ from: AttentionItem, _ to: AttentionItem) -> String? {
         if from.kind != to.kind {
             return "種類が違う"
@@ -182,8 +182,11 @@ public enum AttentionMerge {
             if a.operation == nil || a.operation != b.operation {
                 return "ツールか対象が違う"
             }
-            // 同じ「拒否」で、片方だけ作業まで止めない（#90）。
-            return from.refusal == to.refusal ? nil : "断ったときの動きが違う"
+            // 見えるのは伏せた後の文なので、伏せた所だけが違う操作が、同じに見える（#90）。
+            if from.permission?.approval != nil || to.permission?.approval != nil {
+                return "1件ずつ答える確認"
+            }
+            return nil
         }
         let fromOptions = from.options ?? []
         if fromOptions.isEmpty {
