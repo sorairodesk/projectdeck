@@ -1629,6 +1629,9 @@ fn SessionComposer(
             chat::paused_since(session).map(|_| session.paused_hold)
         })
     });
+    let over = Signal::derive(move || {
+        info.with(|i| i.as_ref().is_some_and(|i| chat::codex_over(&i.session)))
+    });
     view! {
         <QueuedMessages
             shared=shared
@@ -1636,10 +1639,19 @@ fn SessionComposer(
             reload=reload
             // 更新のために止めた会話へは、更新が済んだら続きと一緒に渡す。
             stuck=Signal::derive(move || {
-                paused.get().is_none() && (ended() || state.get() == Some(SessionState::Unknown))
+                over.get()
+                    || paused.get().is_none()
+                        && (ended() || state.get() == Some(SessionState::Unknown))
             })
             paused=paused
             any=any_queued
+            over=over
+            // 押したボタンは消えるので、焦点を書く欄へ戻す（指で触る端末では、キーボードを勝手に出さない）。
+            on_resent=Callback::new(move |()| {
+                if !is_touch() {
+                    draft.refocus();
+                }
+            })
         />
         <ReviewPending
             review=review

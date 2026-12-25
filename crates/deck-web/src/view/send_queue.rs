@@ -3,6 +3,9 @@
 //! 相手が作業中などで、サービスがまだ渡していない発言を「順番待ち」の印つきで並べる。渡す前なら、
 //! 書き直しと取り消しができる。一覧はサービスから取り、送ったとき（`reload`）と、残りがあるあいだに
 //! 全体の版（`rev`）が進んだとき（ターンの終わりで渡ったかもしれない）に取り直す。
+//!
+//! 渡そうとして断られた発言と、届いたか分からない発言には、わけと「もう一度送る」を出す（#90。
+//! [`crate::outbox::marked`]）。
 
 use std::future::Future;
 
@@ -10,11 +13,13 @@ use deck_api::{
     CoordinatorId, PausedHold, QueuedMessage, QueuedMessageId, QueuedMessageList, SessionId,
     WaitHold,
 };
+use leptos::html::{Button, Div, Li};
 use leptos::prelude::*;
 
 use crate::base::{ClientError, Connection};
 use crate::chat;
 use crate::client;
+use crate::outbox::marked::{self, Look, Resend, ResendKeys};
 use crate::outbox::{Fetches, Outbox, Pending, Settled, keep_editing};
 use crate::sync::Shared;
 use crate::view::load::paced;
@@ -54,6 +59,12 @@ pub fn QueuedMessages(
     /// 順番待ちの文が1つ以上あるかを、ここへ書く。
     #[prop(optional)]
     any: Option<RwSignal<bool>>,
+    /// もう続きを送れない Codex の会話か（[`chat::codex_over`]）。
+    #[prop(into, default = Signal::stored(false))]
+    over: Signal<bool>,
+    /// 「もう一度送る」が受け付けられたら呼ぶ（消えるボタンにあった焦点を移すのに使う）。
+    #[prop(optional)]
+    on_resent: Option<Callback<()>>,
 ) -> impl IntoView {
     let items = RwSignal::new(Vec::<QueuedMessage>::new());
     if let Some(any) = any {
@@ -69,6 +80,9 @@ pub fn QueuedMessages(
     let unread = RwSignal::new(None::<String>);
     // 書き直している発言と、その下書き。
     let editing = RwSignal::new(None::<(QueuedMessageId, String)>);
+    // 「もう一度送る」の確かめを出している発言と、送り直しの鍵。
+    let asking = RwSignal::new(None::<QueuedMessageId>);
+    let keys = StoredValue::new(ResendKeys::default());
     // 古い応答で新しい一覧を上書きしないようにする。
     let fetches = StoredValue::new(Fetches::default());
     // 一覧が空の間に、文が渡されたかもしれない出来事があった。最初の応答を待つ間のものは、応答の中身より新しい。
@@ -99,6 +113,18 @@ pub fn QueuedMessages(
                     let editing = editing
                         .try_with_untracked(|e| e.as_ref().map(|(id, _)| id.clone()))
                         .flatten();
+                    keys.try_update_value(|keys| keys.forget_sent(&list.messages));
+                    // もう確かめの要らない文なら、確かめを閉じる（次に同じ文が不明になったとき、開いたまま出さない）。
+                    let still_asks = |id: &QueuedMessageId| {
+                        list.messages.iter().any(|m| {
+                            m.id == *id && Look::of(m, false).resend == Some(Resend::AfterAsking)
+                        })
+                    };
+                    if asking.try_with_untracked(|a| a.as_ref().is_some_and(|a| !still_asks(a)))
+                        == Some(true)
+                    {
+                        asking.try_set(None);
+                    }
                     items.try_update(|shown| {
                         *shown = keep_editing(shown, list.messages, editing.as_ref());
                     });
@@ -223,19 +249,64 @@ pub fn QueuedMessages(
             refetch();
         });
     };
+    let resend = move |id: QueuedMessageId, row: NodeRef<Li>, button: NodeRef<Button>| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(key) = keys.try_update_value(|keys| keys.key_for(&id, client::new_key)) else {
+            return;
+        };
+        busy.set(true);
+        spawn_local(async move {
+            let result = client::resend_queued_message(&id, key).await;
+            let failed = keys
+                .try_update_value(|keys| keys.settle(&id, &result))
+                .flatten();
+            error.try_set(failed);
+            asking.try_set(None);
+            busy.try_set(false);
+            // ボタンが押せるように戻ってから、焦点を戻す。待つ間にほかへ移していれば動かさない。
+            request_animation_frame(move || {
+                if !focus_free(row) {
+                    return;
+                }
+                if result.is_ok() {
+                    if let Some(done) = on_resent {
+                        done.try_run(());
+                    }
+                } else if let Some(button) = button.try_get_untracked().flatten() {
+                    let _ = button.focus();
+                }
+            });
+            refetch();
+        });
+    };
 
     let item = move |message: QueuedMessage| {
         let id = StoredValue::new(message.id.clone());
+        let look = memo({
+            let message = message.clone();
+            move |_| Look::of(&message, over.get())
+        });
+        // 渡そうとした発言のわけの `id`（「もう一度送る」の説明として読み上げる）。
+        let said_id = StoredValue::new(format!("queued-said-{}", message.id));
+        let row = NodeRef::<Li>::new();
+        let resend_button = NodeRef::<Button>::new();
+        let ask_panel = NodeRef::<Div>::new();
+        let asks = move || look.with(|l| l.resend == Some(Resend::AfterAsking));
+        let is_asking = move || {
+            asks() && asking.with(|a| a.as_ref().is_some_and(|a| id.with_value(|id| a == id)))
+        };
         let is_editing =
             move || editing.with(|e| e.as_ref().is_some_and(|(e, _)| id.with_value(|id| e == id)));
-        let text = message.text.clone();
+        let text = StoredValue::new(message.text.clone());
         let start = move |_| {
-            editing.set(Some((id.get_value(), text.clone())));
+            editing.set(Some((id.get_value(), text.get_value())));
         };
         view! {
-            <li class="card post queued-post" data-ui="queued-message">
+            <li class="card post queued-post" node_ref=row data-ui="queued-message">
                 <p class="meta">
-                    <span class="chip chip-warn">"順番待ち"</span>
+                    <span class="chip chip-warn">{move || look.with(|l| l.chip)}</span>
                     {format!("　{}", local_time(message.queued_at))}
                 </p>
                 <Show
@@ -262,32 +333,92 @@ pub fn QueuedMessages(
                         }
                     ></textarea>
                 </Show>
-                <div class="actions">
-                    <Show
-                        when=is_editing
-                        fallback=move || view! {
-                            <button type="button" disabled=move || busy.get() on:click=click_fn(start.clone())>"書き直す"</button>
-                        }
-                    >
-                        <button
-                            type="button"
-                            class="primary"
-                            disabled=move || busy.get() || editing.with(|e| e.as_ref().is_none_or(|(_, t)| t.trim().is_empty()))
-                            on:click=click_fn(move |_| save())
+                {move || look.with(|l| l.said.clone()).map(|said| view! {
+                    <p class="hint queued-text" id=said_id.get_value() role="status" data-ui="queued-said">{said}</p>
+                })}
+                <Show when=move || is_editing() || look.with(Look::has_actions)>
+                    <div class="actions">
+                        <Show when=move || !is_editing() && look.with(|l| l.resend.is_some())>
+                            <button
+                                type="button"
+                                node_ref=resend_button
+                                data-ui="queued-resend"
+                                aria-describedby=said_id.get_value()
+                                aria-expanded=move || asks().then(|| is_asking().to_string())
+                                disabled=move || busy.get()
+                                // 続けて押した2つ目（ダブルクリック）は、確かめの文を読んでいないので数えない。
+                                on:click=click_fn(move |ev| {
+                                    if ev.detail() > 1 {
+                                        return;
+                                    }
+                                    if !untrack(asks) {
+                                        resend(id.get_value(), row, resend_button);
+                                    } else if untrack(is_asking) {
+                                        asking.set(None);
+                                    } else {
+                                        asking.set(Some(id.get_value()));
+                                        reveal(ask_panel);
+                                    }
+                                })
+                            >
+                                "もう一度送る"
+                            </button>
+                        </Show>
+                        <Show
+                            when=is_editing
+                            fallback=move || view! {
+                                <Show when=move || look.with(|l| l.edit)>
+                                    <button type="button" disabled=move || busy.get() on:click=click_fn(start)>"書き直す"</button>
+                                </Show>
+                            }
                         >
-                            "保存"
-                        </button>
-                        <button type="button" on:click=click_fn(move |_| {
-                            editing.set(None);
-                            error.set(None);
-                            // 書き直している間に渡されていれば、残していた行を外す。
-                            refetch();
-                        })>"やめる"</button>
-                    </Show>
-                    <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| cancel(id.get_value()))>
-                        "取り消す"
-                    </button>
-                </div>
+                            <button
+                                type="button"
+                                class="primary"
+                                disabled=move || busy.get() || editing.with(|e| e.as_ref().is_none_or(|(_, t)| t.trim().is_empty()))
+                                on:click=click_fn(move |_| save())
+                            >
+                                "保存"
+                            </button>
+                            <button type="button" on:click=click_fn(move |_| {
+                                editing.set(None);
+                                error.set(None);
+                                // 書き直している間に渡されていれば、残していた行を外す。
+                                refetch();
+                            })>"やめる"</button>
+                        </Show>
+                        <Show when=move || look.with(|l| l.cancel)>
+                            <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| cancel(id.get_value()))>
+                                "取り消す"
+                            </button>
+                        </Show>
+                    </div>
+                </Show>
+                <Show when=is_asking>
+                    <div class="tell-now" node_ref=ask_panel role="group" aria-label="もう一度送るの確かめ" data-ui="queued-resend-confirm">
+                        <p role="status">{marked::RESEND_NOTE}</p>
+                        <div class="actions">
+                            <button
+                                type="button"
+                                class="primary"
+                                disabled=move || busy.get()
+                                on:click=click_fn(move |ev| {
+                                    if ev.detail() <= 1 {
+                                        resend(id.get_value(), row, resend_button);
+                                    }
+                                })
+                            >
+                                "確かめたので送る"
+                            </button>
+                            <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| {
+                                asking.set(None);
+                                if let Some(button) = resend_button.get_untracked() {
+                                    let _ = button.focus();
+                                }
+                            })>"やめる"</button>
+                        </div>
+                    </div>
+                </Show>
             </li>
         }
     };
@@ -296,12 +427,15 @@ pub fn QueuedMessages(
         <Show when=move || !items.with(Vec::is_empty) || error.with(Option::is_some) || unread.with(Option::is_some)>
             <section class="queued" aria-label="順番待ちの文">
                 <ol class="posts">
-                    <For each=move || items.get() key=|m| (m.id.clone(), m.text.clone()) children=item />
+                    <For each=move || items.get() key=|m| (m.id.clone(), m.text.clone(), m.state.clone(), m.reason.clone()) children=item />
                 </ol>
                 {move || {
                     let waiting = items.with(Vec::len);
                     let paused = paused.and_then(|paused| paused.get());
-                    let note = chat::queue_note(hold.get(), paused, stuck.get(), waiting);
+                    let note = items.with(|items| marked::note(items, over.get())).map_or_else(
+                        || chat::queue_note(hold.get(), paused, stuck.get(), waiting),
+                        str::to_owned,
+                    );
                     (waiting > 0).then(|| view! { <p class="hint" data-ui="queue-note">{note}</p> })
                 }}
                 {[error, unread].map(|said| {
@@ -315,6 +449,27 @@ pub fn QueuedMessages(
             </section>
         </Show>
     }
+}
+
+/// 焦点が落ちているか、`row` の中に残っているか（ほかへ移していれば偽）。
+fn focus_free(row: NodeRef<Li>) -> bool {
+    let document = document();
+    document.active_element().is_none_or(|active| {
+        document.body().is_some_and(|body| *body == active)
+            || !active.is_connected()
+            || (row.try_get_untracked().flatten()).is_some_and(|row| row.contains(Some(&active)))
+    })
+}
+
+/// 出した確かめの欄を、順番待ちの中で見える所へ送る（順番待ちは、長いと中で送る）。
+fn reveal(panel: NodeRef<Div>) {
+    request_animation_frame(move || {
+        if let Some(panel) = panel.try_get_untracked().flatten() {
+            let nearest = web_sys::ScrollIntoViewOptions::new();
+            nearest.set_block(web_sys::ScrollLogicalPosition::Nearest);
+            panel.scroll_into_view_with_scroll_into_view_options(&nearest);
+        }
+    });
 }
 
 /// つながるのを待っている文を、ひとりでに送り直すまでの間（[`crate::view::answer`] の判断待ちの答えと同じ）。

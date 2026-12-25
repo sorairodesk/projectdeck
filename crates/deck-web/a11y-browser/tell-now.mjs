@@ -6,7 +6,7 @@
 //
 // 見ること：1回押しただけでは送らず確かめを出すこと、送る要求に割り込みの印が付くこと、ふつうの送信には
 // 付かないこと、割り込めなかったときと届いたか分からないときの見せ方、キーボードの焦点、狭い画面、axe の
-// 違反がないこと。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
+// 違反がないこと。断られた文と、届いたか分からない文を、もう一度送れること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -50,13 +50,16 @@ async function main() {
     page.setDefaultTimeout(30_000);
     const errors = [];
     const sent = [];
+    const resent = [];
     // 途中で変えられる、セッションの今の状態。`hold` は順番待ちを渡せないわけ、`limit` は枠が戻るのを待つ会話の印、
-    // `paused` は更新のために止めた時刻、`stops` は「稼働状況」の一覧。
-    const now = { state, hold: undefined, limit: undefined, paused: undefined, stops: [], ...waits };
+    // `paused` は更新のために止めた時刻、`stops` は「稼働状況」の一覧、`mark` は順番待ちの文に付いた印、`resends` は
+    // 「もう一度送る」への答えを順に並べたもの（省くと、受け付けて印を外す）。
+    const now = { state, provider: undefined, mark: {}, resends: [], hold: undefined, limit: undefined, paused: undefined, stops: [], ...waits };
     page.on("pageerror", (error) => errors.push(String(error)));
     const own = (session) => {
       session.ownership = { kind: "owned", data: { pid: 1 } };
       session.state = now.state;
+      if (now.provider) session.provider = now.provider;
       if (now.paused) session.paused_for_update = now.paused;
       return session;
     };
@@ -68,8 +71,16 @@ async function main() {
       await route.fulfill({ response, json: snapshot });
     });
     await page.route(new RegExp(`/v2/sessions/${SESSION}/queue`), (route) =>
-      route.fulfill({ json: { messages: [{ id: "q1", text: WAITING, queued_at: "2026-12-24T00:00:00Z" }], hold: now.hold } }),
+      route.fulfill({ json: { messages: [{ id: "q1", text: WAITING, queued_at: "2026-12-24T00:00:00Z", ...now.mark }], hold: now.hold } }),
     );
+    await page.route(/\/v2\/queued-messages\/q1\/resend$/, (route) => {
+      resent.push(route.request().postDataJSON());
+      const answer = now.resends.shift();
+      if (answer === "offline") return route.abort("internetdisconnected");
+      if (answer) return route.fulfill(answer);
+      now.mark = {};
+      return route.fulfill({ json: { id: "q1", text: WAITING, queued_at: "2026-12-24T00:00:00Z" } });
+    });
     await page.route(/\/v2\/limit-resume$/, (route) => route.fulfill({ json: { enabled: true, stops: now.stops } }));
     await page.route(new RegExp(`/v2/sessions/${SESSION}/messages$`), (route) => {
       if (route.request().method() !== "POST") return route.fallback();
@@ -78,11 +89,11 @@ async function main() {
       return answer === "offline" ? route.abort("internetdisconnected") : route.fulfill(answer);
     });
     await page.goto(`${base}/web/?theme=${theme}${at ?? `#/sessions/${SESSION}`}`);
-    if (at) return { page, errors, sent, now };
+    if (at) return { page, errors, sent, resent, now };
     const field = page.getByRole("textbox", { name: "Claude に送る文" });
     await field.waitFor();
     await page.getByText(WAITING).waitFor();
-    return { page, field, errors, sent, now };
+    return { page, field, errors, sent, resent, now };
   }
 
   const tell = ({ page }) => page.locator('[data-ui="tell-now"]');
@@ -104,7 +115,7 @@ async function main() {
     await page.addScriptTag({ content: axeSource });
     const violations = await page.evaluate(
       async (tags) =>
-        (await window.axe.run({ include: [[".composer-field"], [".tell-now"]] }, { runOnly: { type: "tag", values: tags } }))
+        (await window.axe.run({ include: [[".composer-field"], [".tell-now"], [".queued"]] }, { runOnly: { type: "tag", values: tags } }))
           .violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join("、")}`),
       TAGS,
     );
@@ -123,6 +134,10 @@ async function main() {
   }
   const shows = (at, ui, text) => at.page.locator(`[data-ui="${ui}"]`).getByText(text).waitFor();
   const photo = (at, name) => at.page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+  const row = ({ page }) => page.locator('[data-ui="queued-message"]');
+  const asked = ({ page }) => page.locator('[data-ui="queued-resend-confirm"]');
+  const rowButtons = (at) => row(at).getByRole("button").allInnerTexts();
+  const codex = (mark, more = {}) => ({ state: "idle", waits: { provider: "codex", mark, ...more } });
   const chip = (at, text) => at.page.locator(".reading-row .chip", { hasText: text }).waitFor();
 
   const checks = {
@@ -144,6 +159,70 @@ async function main() {
         await photo(at, `wait-queue-${hold}`);
       }
       assert.deepEqual(at.errors, []);
+    },
+    async "渡そうとしていない文は、今までどおりの欄になる"() {
+      const at = await open();
+      assert.deepEqual(await rowButtons(at), ["書き直す", "取り消す"]);
+      await row(at).getByText("順番待ち", { exact: true }).waitFor();
+      assert.equal(await at.page.locator('[data-ui="queued-said"]').count(), 0);
+      assert.deepEqual(at.errors, []);
+    },
+    async "断られた文は、相手の文を文字のまま見せ、押したらすぐ送り直す"() {
+      const at = await open(codex({ state: "rejected", reason: "上限です <b>x</b>" }));
+      await shows(at, "queued-said", "相手に断られました：上限です <b>x</b>");
+      assert.deepEqual(await rowButtons(at), ["もう一度送る", "書き直す", "取り消す"]);
+      await sound(at, "断られた文");
+      await photo(at, "queued-rejected");
+      await button(row(at), "もう一度送る").focus();
+      await at.page.keyboard.press("Enter");
+      await row(at).getByText("順番待ち", { exact: true }).waitFor();
+      assert.equal(at.resent.length, 1);
+      await settled(() => focused(at.field), "焦点が書く欄にある状態");
+      assert.deepEqual(at.errors, []);
+    },
+    async "届いたか分からない文は、確かめてから送り直し、結果が分からなければ同じ鍵で送る"() {
+      const refused = { status: 409, json: { kind: "conflict", message: "準備中です", hint: "retry_later" } };
+      const at = await open(codex({ state: "unknown", reason: "service_stopped" }, { resends: ["offline", refused] }));
+      await shows(at, "queued-said", /サービスが止まったので、届いたか分かりません/);
+      assert.deepEqual(await rowButtons(at), ["もう一度送る", "取り消す"]);
+      const again = button(row(at), "もう一度送る");
+      await again.dblclick();
+      await asked(at).getByText(/2回届くことがあります/).waitFor();
+      assert.equal(await again.getAttribute("aria-expanded"), "true");
+      assert.deepEqual(at.resent, [], "確かめる前に送った");
+      await sound(at, "届いたか分からない文");
+      await photo(at, "queued-unknown");
+      // やめると送らず、焦点は押したボタンに戻る。
+      await button(asked(at), "やめる").click();
+      await asked(at).waitFor({ state: "detached" });
+      assert.ok(await focused(again), "焦点が押したボタンに戻らない");
+      for (const said of [/もう一度送れたか分かりません/, "もう一度送れませんでした：準備中です"]) {
+        await again.click();
+        await button(asked(at), "確かめたので送る").click();
+        await at.page.locator(".queued").getByRole("alert").getByText(said).waitFor();
+        await asked(at).waitFor({ state: "detached" });
+      }
+      await again.click();
+      await button(asked(at), "確かめたので送る").click();
+      await row(at).getByText("順番待ち", { exact: true }).waitFor();
+      assert.equal(at.resent.length, 3);
+      assert.ok(at.resent[0].idempotency_key);
+      assert.equal(new Set(at.resent.map((sent) => sent.idempotency_key)).size, 1, "送り直しの鍵が違う");
+      assert.deepEqual(at.errors, []);
+    },
+    async "返事待ちと、もう続きを送れない会話と、知らない状態では、できないことを出さない"() {
+      for (const [name, state, mark, buttons, text] of [
+        ["sending", "working", { state: "sending" }, [], /返事を待っています/],
+        ["newer", "idle", { state: "paused_by_peer", reason: "peer_busy" }, ["取り消す"], /この画面では分からない状態/],
+        ["over-unknown", "interrupted", { state: "unknown", reason: "peer_busy" }, ["取り消す"], /^届いたか分かりません。会話に出ていれば/],
+        ["over-rejected", "unknown", { state: "rejected" }, ["取り消す"], /^相手に断られました。$/],
+      ]) {
+        const at = await open({ state, waits: { provider: "codex", mark } });
+        await shows(at, "queued-said", text);
+        assert.deepEqual(await rowButtons(at), buttons, name);
+        await photo(at, `queued-${name}`);
+        assert.deepEqual(at.errors, []);
+      }
     },
     async "枠が戻るのを待つ会話は、そう言い、bot の停止中は続けるとは言わない"() {
       const at = await open({ state: "idle" });

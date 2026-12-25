@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use deck_api::{
     AgentConfigUse, AgentSession, AttentionItem, BindingTarget, ContentBlock, ConversationMessage,
-    DeckEvent, Freshness, LaunchStamp, LimitWaiting, MessagePage, PausedHold, SessionId,
+    DeckEvent, Freshness, LaunchStamp, LimitWaiting, MessagePage, PausedHold, Provider, SessionId,
     SessionRole, SessionState, StateSnapshot, Timestamp, WaitHold, WorkBinding, WorkRef,
 };
 
@@ -198,6 +198,17 @@ pub const TELL_NOW_QUEUED: &str = "今は割り込めない状態だったので
 /// プロセスが終わっていて、続きを送れない状態か。
 pub fn is_ended(state: SessionState) -> bool {
     matches!(state, SessionState::Done | SessionState::Failed)
+}
+
+/// もう続きを送れない Codex の会話か（終わった・中断した・前の実行のもの。#90）。サービスは、ここへの送り直しと
+/// 断られた文の書き直しを断る。Claude の会話は、ためた文で起こし直せるので、いつも偽。
+pub fn codex_over(session: &AgentSession) -> bool {
+    session.provider == Provider::Codex
+        && (is_ended(session.state)
+            || matches!(
+                session.state,
+                SessionState::Interrupted | SessionState::Unknown
+            ))
 }
 
 /// 再開できないセッションの代わりに始める新しいセッション（#342）。
@@ -662,6 +673,30 @@ mod tests {
         assert_eq!(paused, "bot を再開したら、続きと一緒に渡します。");
         for text in [track, both, limit_note(Some(WaitHold::TrackStopped))] {
             assert!(!text.contains("  "), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_codex_conversation_can_be_over_for_its_queue() {
+        let with = |provider: &str, state| -> AgentSession {
+            serde_json::from_value(serde_json::json!({
+                "id": "s", "provider": provider, "state": state, "freshness": "fresh",
+                "ownership": {"kind": "owned", "data": {"pid": 1}}, "host": "h",
+            }))
+            .unwrap()
+        };
+        for state in ["done", "failed", "interrupted", "unknown"] {
+            assert!(codex_over(&with("codex", state)), "{state}");
+            assert!(!codex_over(&with("claude_code", state)), "{state}");
+        }
+        for state in [
+            "queued",
+            "working",
+            "waiting_permission",
+            "waiting_input",
+            "idle",
+        ] {
+            assert!(!codex_over(&with("codex", state)), "{state}");
         }
     }
 

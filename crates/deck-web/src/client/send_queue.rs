@@ -1,8 +1,9 @@
 //! 送る欄の順番待ち（`deck_api::Route` の外。`deck_api::queue_paths`）。
 
 use deck_api::{
-    CoordinatorId, QueuedMessage, QueuedMessageId, QueuedMessageList, SESSIONS_SCREEN, SessionId,
-    UpdateQueuedMessageRequest, queue_paths,
+    CoordinatorId, IdempotencyKey, QueuedMessage, QueuedMessageId, QueuedMessageList,
+    ResendQueuedMessageRequest, SESSIONS_SCREEN, SessionId, UpdateQueuedMessageRequest,
+    queue_paths,
 };
 
 use super::{ClientError, REQUEST_TIMEOUT_MS, json_call, json_text, screen_send};
@@ -38,4 +39,13 @@ pub async fn update_queued_message(
 /// まだ渡していない発言を取り消す（`DELETE /v2/queued-messages/{queued}`）。
 pub async fn cancel_queued_message(id: &QueuedMessageId) -> Result<QueuedMessage, ClientError> {
     json_call("DELETE", &queue_paths::message(id), None).await
+}
+
+/// 断られた発言か、届いたか分からない発言を、もう一度送る（`POST /v2/queued-messages/{queued}/resend`）。
+pub async fn resend_queued_message(
+    id: &QueuedMessageId,
+    idempotency_key: IdempotencyKey,
+) -> Result<QueuedMessage, ClientError> {
+    let body = json_text(&ResendQueuedMessageRequest { idempotency_key })?;
+    json_call("POST", &queue_paths::resend(id), Some(body)).await
 }
