@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use deck_api::{
     AgentSession, AttentionItem, BindingRequest, BindingTarget, BlockId, ChannelRef, ContentBlock,
     ConversationMessage, Detail, Freshness, IdempotencyKey, MessageRef, MessageRole, OmitReason,
-    ProjectId, SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp,
-    Truncation, WaitHold, WorkBinding, WorkRef,
+    ProjectId, Provider, SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor,
+    Timestamp, Truncation, WaitHold, WorkBinding, WorkRef,
 };
 use leptos::prelude::*;
 
@@ -1646,6 +1646,9 @@ fn SessionComposer(
             paused=paused
             any=any_queued
             over=over
+            codex=Signal::derive(move || {
+                info.with(|i| i.as_ref().is_some_and(|i| i.session.provider == Provider::Codex))
+            })
             // 押したボタンは消えるので、焦点を書く欄へ戻す（指で触る端末では、キーボードを勝手に出さない）。
             on_resent=Callback::new(move |()| {
                 if !is_touch() {

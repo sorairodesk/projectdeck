@@ -53,7 +53,7 @@ async function main() {
     const resent = [];
     // 途中で変えられる、セッションの今の状態。`hold` は順番待ちを渡せないわけ、`limit` は枠が戻るのを待つ会話の印、
     // `paused` は更新のために止めた時刻、`stops` は「稼働状況」の一覧、`mark` は順番待ちの文に付いた印、`resends` は
-    // 「もう一度送る」への答えを順に並べたもの（省くと、受け付けて印を外す）。
+    // 「もう一度送る」への答えを順に並べたもの（省くと、受け付けて印を外す。関数なら、それが答える）。
     const now = { state, provider: undefined, mark: {}, resends: [], hold: undefined, limit: undefined, paused: undefined, stops: [], ...waits };
     page.on("pageerror", (error) => errors.push(String(error)));
     const own = (session) => {
@@ -77,6 +77,7 @@ async function main() {
       resent.push(route.request().postDataJSON());
       const answer = now.resends.shift();
       if (answer === "offline") return route.abort("internetdisconnected");
+      if (typeof answer === "function") return answer(route);
       if (answer) return route.fulfill(answer);
       now.mark = {};
       return route.fulfill({ json: { id: "q1", text: WAITING, queued_at: "2026-12-24T00:00:00Z" } });
@@ -209,6 +210,68 @@ async function main() {
       assert.ok(at.resent[0].idempotency_key);
       assert.equal(new Set(at.resent.map((sent) => sent.idempotency_key)).size, 1, "送り直しの鍵が違う");
       assert.deepEqual(at.errors, []);
+    },
+    async "確かめの要らなくなった文は確かめを閉じ、また分からなくなっても、開いたまま出さない"() {
+      const mark = { state: "unknown", reason: "service_stopped" };
+      const at = await open(codex(mark));
+      const again = button(row(at), "もう一度送る");
+      await again.click();
+      await asked(at).waitFor();
+      // 状態の取り直しだけでは版が進まないので、次の文を送って、一覧を取り直させる。
+      const reread = async (next, chip) => {
+        at.now.mark = next;
+        await at.field.fill(TEXT);
+        await at.page.keyboard.press("Control+Enter");
+        await row(at).getByText(chip, { exact: true }).waitFor();
+      };
+      await reread({}, "順番待ち");
+      await asked(at).waitFor({ state: "detached" });
+      await reread(mark, "届いたか不明");
+      await again.waitFor();
+      assert.equal(await asked(at).count(), 0, "確かめが開いたまま出た");
+      assert.equal(await again.getAttribute("aria-expanded"), "false");
+      assert.deepEqual(at.resent, []);
+      assert.deepEqual(at.errors, []);
+    },
+    async "送り直しの答えを待つ間に焦点を移したら、断られても動かさない"() {
+      let refuse;
+      const held = new Promise((done) => (refuse = done));
+      const slow = async (route) => {
+        await held;
+        await route.fulfill({ status: 409, json: { kind: "conflict", message: "準備中です", hint: "retry_later" } });
+      };
+      const at = await open(codex({ state: "rejected", reason: "上限です" }, { resends: [slow] }));
+      await button(row(at), "もう一度送る").click();
+      await settled(() => at.resent.length === 1, "送り直した状態");
+      await at.field.focus();
+      refuse();
+      await at.page.locator(".queued").getByRole("alert").getByText("もう一度送れませんでした：準備中です").waitFor();
+      // 焦点を戻すのは、次の描画のとき。
+      await at.page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.ok(await focused(at.field), "書く欄から焦点が動いた");
+      assert.deepEqual(at.errors, []);
+    },
+    async "断られた文と届いたか分からない文は、スマホの幅でもはみ出さない"() {
+      const long = `上限です https://example.com/${"a".repeat(120)}`;
+      for (const [name, mark] of [
+        ["rejected", { state: "rejected", reason: long }],
+        ["unknown", { state: "unknown", reason: "service_stopped" }],
+      ]) {
+        const at = await open({ mobile: true, theme: "light", ...codex(mark) });
+        const again = button(row(at), "もう一度送る");
+        await again.waitFor();
+        if (name === "unknown") {
+          await again.tap();
+          await asked(at).waitFor();
+        }
+        await sound(at, `狭い画面の ${name}`);
+        // 順番待ちは中で送るので、中のはみ出しは画面の幅には出ない。
+        const wide = await at.page.locator(".queued").first().evaluate((el) => el.scrollWidth - el.clientWidth);
+        assert.ok(wide <= 1, `${name}：順番待ちの中で横に ${wide}px はみ出す`);
+        await photo(at, `queued-${name}-mobile-light`);
+        assert.deepEqual(at.resent, []);
+        assert.deepEqual(at.errors, []);
+      }
     },
     async "返事待ちと、もう続きを送れない会話と、知らない状態では、できないことを出さない"() {
       for (const [name, state, mark, buttons, text] of [

@@ -90,10 +90,79 @@ impl Look {
         look
     }
 
+    /// 書き直している間に一覧から消えた、Codex の会話の文（[`left_behind`]）。`last` は最後に見た行。返事を待っていた
+    /// 文なら渡し終わっている。そうでなければ、間に渡ったのか、ほかの画面で取り消したのかは分からない。
+    fn left(last: &QueuedMessage) -> Self {
+        let (chip, said) = match last.state.as_deref() {
+            Some(queued_states::SENDING) => (
+                "渡しました",
+                "もう渡しました。この書き直しは保存できません。",
+            ),
+            _ => (
+                "順番待ちにない",
+                "もう渡したか、ほかの画面で取り消しました。この書き直しは保存できません。",
+            ),
+        };
+        Self {
+            chip,
+            said: Some(said.into()),
+            edit: false,
+            cancel: false,
+            resend: None,
+        }
+    }
+
+    /// 出している行 `id` の、今の見せ方。`left` は [`left_behind`] の答え。一覧になければ `None`（行はもうすぐ消える）。
+    pub fn now(
+        shown: &[QueuedMessage],
+        id: &QueuedMessageId,
+        over: bool,
+        left: Option<&QueuedMessageId>,
+    ) -> Option<Self> {
+        let message = shown.iter().find(|m| m.id == *id)?;
+        Some(if left == Some(id) {
+            Self::left(message)
+        } else {
+            Self::of(message, over)
+        })
+    }
+
     /// 押せるものがあるか。
     pub fn has_actions(&self) -> bool {
         self.edit || self.cancel || self.resend.is_some()
     }
+}
+
+/// 行が同じかを決めるキー。印とわけは入れない。入れると、書き直している間に渡ったときに欄が作り直され、焦点と
+/// 変換中の文字が落ちる。印の見せ方は、[`Look::now`] が行の中で変える。
+pub fn row_key(message: &QueuedMessage) -> (QueuedMessageId, String) {
+    (message.id.clone(), message.text.clone())
+}
+
+/// 書き直している間に、取り直した一覧から消えた文（画面には [`crate::outbox::keep_editing`] が残す）。Claude の会話では、
+/// 残した行を今までどおりに見せるので、いつも `None`。
+pub fn left_behind(
+    fresh: &[QueuedMessage],
+    editing: Option<&QueuedMessageId>,
+    codex: bool,
+) -> Option<QueuedMessageId> {
+    editing
+        .filter(|id| codex && !fresh.iter().any(|m| m.id == **id))
+        .cloned()
+}
+
+/// 出している行のうち、まだ順番待ちにある文。
+pub fn waiting<'a>(
+    shown: &'a [QueuedMessage],
+    left: Option<&'a QueuedMessageId>,
+) -> impl Iterator<Item = &'a QueuedMessage> {
+    shown.iter().filter(move |m| left != Some(&m.id))
+}
+
+/// 全体の版が進んだときに、一覧を取り直すか。空の一覧は、続きを送れる Codex の会話でだけ取り直す。ほかの画面から
+/// 送って断られた文は、利用者が決めるまで残って後ろを止めるので、見せないと気づけない。
+pub fn rereads(empty: bool, codex: bool, over: bool) -> bool {
+    !empty || (codex && !over)
 }
 
 /// 届いたか分からないわけ。知らない名前は、そのまま出さない。
@@ -114,9 +183,12 @@ fn lost(reason: Option<&str>) -> &'static str {
 
 /// 印のある文が残っているときと、もう続きを送れない Codex の会話で、順番待ちの下に出す文。どちらでもなければ `None`
 /// （いつ渡るかを言う [`crate::chat::queue_note`] を使う）。
-pub fn note(messages: &[QueuedMessage], over: bool) -> Option<&'static str> {
+pub fn note<'a>(
+    messages: impl IntoIterator<Item = &'a QueuedMessage>,
+    over: bool,
+) -> Option<&'static str> {
     // 1つの送り先に印は1つまで（印のある間は、後ろも前も渡さない）。
-    let state = messages.iter().find_map(|m| m.state.as_deref());
+    let state = messages.into_iter().find_map(|m| m.state.as_deref());
     match state {
         Some(queued_states::SENDING) if over => Some(
             "この会話には、もう続きを送れません。返事を待っている文は、届いたかどうかが決まるまで残ります。",
@@ -169,13 +241,45 @@ impl ResendKeys {
     }
 
     /// 取り直した一覧で印が外れた行の鍵を忘れる。応答が届かなくても、送り直しは済んでいる。同じ鍵のままだと、
-    /// 次にまた断られたときの送り直しが、前の要求の再送と見なされて何も起きない。
+    /// 次にまた断られたときの送り直しが、前の要求の再送と見なされて何も起きない。印が外れた間を見られなければ、二重に
+    /// 送らないよう鍵を残し、何も起きなかったことは [`Resent`] が知らせる。
     pub fn forget_sent(&mut self, fresh: &[QueuedMessage]) {
         self.0.retain(|id, _| {
             fresh
                 .iter()
                 .any(|m| m.id == *id && Look::of(m, false).resend.is_some())
         });
+    }
+}
+
+/// 「もう一度送る」が受け付けられた後の確かめ。後に頼んだ一覧でも同じ印のままなら、また断られたか、前の要求の再送と
+/// 見なされて何も起きていないので、うまくいったように見せない。
+#[derive(Debug, Default)]
+pub struct Resent(Option<(QueuedMessage, u64)>);
+
+impl Resent {
+    /// 受け付けられた。`before` は押したときの行、`from` はこれから頼む一覧の番号（[`crate::outbox::Fetches::upcoming`]）。
+    pub fn accepted(&mut self, before: Option<QueuedMessage>, from: u64) {
+        self.0 = before.map(|before| (before, from));
+    }
+
+    /// 番号 `ticket` の一覧を当てるときに呼ぶ。同じ印のままなら、知らせる文を返す。受け付けられる前に頼んだ一覧では
+    /// 決めない。
+    pub fn check(&mut self, ticket: u64, fresh: &[QueuedMessage]) -> Option<&'static str> {
+        let (before, _) = self.0.take_if(|(_, from)| ticket >= *from)?;
+        let now = fresh.iter().find(|m| m.id == before.id)?;
+        if now.state != before.state {
+            return None;
+        }
+        match now.state.as_deref()? {
+            queued_states::REJECTED => Some(
+                "もう一度送りましたが、まだ断られたままです。送るなら、もう一度押してください。",
+            ),
+            queued_states::UNKNOWN => Some(
+                "もう一度送りましたが、まだ届いたか分からないままです。会話を見てから決めてください。",
+            ),
+            _ => None,
+        }
     }
 }
 
@@ -302,6 +406,112 @@ mod tests {
         let unknown = with(queued_states::UNKNOWN).unwrap();
         assert!(!unknown.contains("書き直"), "{unknown}");
         assert!(with("paused_by_peer").is_some());
+    }
+
+    #[test]
+    fn a_row_stays_the_same_while_its_mark_changes() {
+        let plain = message(None, None);
+        let now = |shown: &[QueuedMessage]| Look::now(shown, &plain.id, false, None);
+        assert_eq!(
+            now(std::slice::from_ref(&plain)),
+            Some(Look::of(&plain, false))
+        );
+        for (state, reason) in [
+            (queued_states::SENDING, None),
+            (queued_states::REJECTED, Some("上限です")),
+            (
+                queued_states::UNKNOWN,
+                Some(queued_reasons::SERVICE_STOPPED),
+            ),
+        ] {
+            let marked = message(Some(state), reason);
+            assert_eq!(row_key(&marked), row_key(&plain), "{state}");
+            // 行は同じまま、見せ方だけが今の印になる。
+            assert_eq!(now(&[marked]), Some(look(state, reason, false)), "{state}");
+        }
+        assert_eq!(now(&[]), None);
+        let mut rewritten = plain.clone();
+        rewritten.text = "直した".into();
+        assert_ne!(row_key(&rewritten), row_key(&plain));
+    }
+
+    #[test]
+    fn a_message_handed_over_while_rewritten_is_not_shown_as_waiting() {
+        let id = QueuedMessageId("q1".into());
+        let left = left_behind(&[], Some(&id), true);
+        assert_eq!(left.as_ref(), Some(&id));
+        for state in [
+            None,
+            Some(queued_states::SENDING),
+            Some(queued_states::REJECTED),
+        ] {
+            let kept = crate::outbox::keep_editing(&[message(state, None)], vec![], Some(&id));
+            for over in [false, true] {
+                let look = Look::now(&kept, &id, over, left.as_ref()).unwrap();
+                assert_eq!(buttons(&look), (false, false, None));
+                let said = look.said.unwrap();
+                assert!(said.starts_with("もう渡し"), "{said}");
+                assert!(!said.contains("返事を待って"), "{said}");
+                // 取り消されたのかもしれないときは、渡したと言い切らない。
+                let sure = state == Some(queued_states::SENDING);
+                assert_eq!(said.starts_with("もう渡しました。"), sure, "{said}");
+            }
+            // 残した行を数えず、「返事が来るまで」とも言わない。
+            assert_eq!(waiting(&kept, left.as_ref()).count(), 0);
+            assert_eq!(note(waiting(&kept, left.as_ref()), false), None);
+        }
+        // 一覧にまだある文と、書き直していない文。
+        let shown = [message(Some(queued_states::SENDING), None)];
+        assert_eq!(left_behind(&shown, Some(&id), true), None);
+        assert_eq!(left_behind(&[], None, true), None);
+        assert_eq!(waiting(&shown, None).count(), 1);
+        // Claude の会話では、残した行を今までどおりに見せる。
+        assert_eq!(left_behind(&[], Some(&id), false), None);
+    }
+
+    #[test]
+    fn an_empty_list_is_read_again_only_for_a_live_codex() {
+        let read: Vec<_> = [(false, false), (true, false), (true, true), (false, true)]
+            .map(|(codex, over)| rereads(true, codex, over))
+            .into();
+        assert_eq!(read, [false, true, false, false]);
+        for (codex, over) in [(false, false), (true, false), (true, true)] {
+            assert!(rereads(false, codex, over));
+        }
+    }
+
+    #[test]
+    fn a_resend_that_changed_nothing_is_told() {
+        let rejected = || message(Some(queued_states::REJECTED), Some("上限です"));
+        let unknown = || message(Some(queued_states::UNKNOWN), None);
+        let after = |before: QueuedMessage, fresh: &[QueuedMessage]| {
+            let mut resent = Resent::default();
+            resent.accepted(Some(before), 4);
+            // 受け付けられる前に頼んだ一覧には、印がまだ付いている。
+            assert_eq!(resent.check(3, &[rejected()]), None);
+            let said = resent.check(5, fresh);
+            assert_eq!(resent.check(6, fresh), None, "1度だけ言う");
+            said
+        };
+        let said = after(rejected(), &[rejected()]).unwrap();
+        assert!(said.contains("断られたまま"), "{said}");
+        let said = after(unknown(), &[unknown()]).unwrap();
+        assert!(said.contains("届いたか分からないまま"), "{said}");
+        for moved in [
+            &[][..],
+            &[message(None, None)],
+            &[message(Some(queued_states::SENDING), None)],
+            &[unknown()],
+        ] {
+            assert_eq!(after(rejected(), moved), None);
+        }
+        assert_eq!(Resent::default().check(1, &[rejected()]), None);
+        // これから頼む一覧から見る。
+        let mut fetches = crate::outbox::Fetches::default();
+        let before = fetches.ask();
+        let from = fetches.upcoming();
+        assert!(before < from);
+        assert_eq!(fetches.ask(), from);
     }
 
     fn counted() -> impl FnMut() -> IdempotencyKey {

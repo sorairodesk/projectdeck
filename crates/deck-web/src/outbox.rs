@@ -47,6 +47,11 @@ impl Fetches {
         self.asked
     }
 
+    /// 次に出す要求の番号。今より後に頼んだ応答かを見分けるのに使う。
+    pub fn upcoming(&self) -> u64 {
+        self.asked + 1
+    }
+
     /// 応答を当ててよいか。当てた応答より古い要求のものは当てない。
     pub fn accept(&mut self, ticket: u64) -> bool {
         let newer = ticket > self.applied;

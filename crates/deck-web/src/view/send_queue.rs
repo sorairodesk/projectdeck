@@ -2,7 +2,8 @@
 //!
 //! 相手が作業中などで、サービスがまだ渡していない発言を「順番待ち」の印つきで並べる。渡す前なら、
 //! 書き直しと取り消しができる。一覧はサービスから取り、送ったとき（`reload`）と、残りがあるあいだに
-//! 全体の版（`rev`）が進んだとき（ターンの終わりで渡ったかもしれない）に取り直す。
+//! 全体の版（`rev`）が進んだとき（ターンの終わりで渡ったかもしれない）に取り直す。続きを送れる Codex の会話では、
+//! 残りがなくても、版が進んだら取り直す（[`marked::rereads`]）。
 //!
 //! 渡そうとして断られた発言と、届いたか分からない発言には、わけと「もう一度送る」を出す（#90。
 //! [`crate::outbox::marked`]）。
@@ -19,7 +20,7 @@ use leptos::prelude::*;
 use crate::base::{ClientError, Connection};
 use crate::chat;
 use crate::client;
-use crate::outbox::marked::{self, Look, Resend, ResendKeys};
+use crate::outbox::marked::{self, Look, Resend, ResendKeys, Resent};
 use crate::outbox::{Fetches, Outbox, Pending, Settled, keep_editing};
 use crate::sync::Shared;
 use crate::view::load::paced;
@@ -62,6 +63,9 @@ pub fn QueuedMessages(
     /// もう続きを送れない Codex の会話か（[`chat::codex_over`]）。
     #[prop(into, default = Signal::stored(false))]
     over: Signal<bool>,
+    /// Codex の会話か。空の一覧も取り直し（[`marked::rereads`]）、書き直している間に渡った行をそう見せる。
+    #[prop(into, default = Signal::stored(false))]
+    codex: Signal<bool>,
     /// 「もう一度送る」が受け付けられたら呼ぶ（消えるボタンにあった焦点を移すのに使う）。
     #[prop(optional)]
     on_resent: Option<Callback<()>>,
@@ -80,9 +84,12 @@ pub fn QueuedMessages(
     let unread = RwSignal::new(None::<String>);
     // 書き直している発言と、その下書き。
     let editing = RwSignal::new(None::<(QueuedMessageId, String)>);
-    // 「もう一度送る」の確かめを出している発言と、送り直しの鍵。
+    // 書き直している間に一覧から消え、欄だけを残している発言。
+    let left = RwSignal::new(None::<QueuedMessageId>);
+    // 「もう一度送る」の確かめを出している発言と、送り直しの鍵、受け付けられた後の確かめ。
     let asking = RwSignal::new(None::<QueuedMessageId>);
     let keys = StoredValue::new(ResendKeys::default());
+    let resent = StoredValue::new(Resent::default());
     // 古い応答で新しい一覧を上書きしないようにする。
     let fetches = StoredValue::new(Fetches::default());
     // 一覧が空の間に、文が渡されたかもしれない出来事があった。最初の応答を待つ間のものは、応答の中身より新しい。
@@ -114,6 +121,11 @@ pub fn QueuedMessages(
                         .try_with_untracked(|e| e.as_ref().map(|(id, _)| id.clone()))
                         .flatten();
                     keys.try_update_value(|keys| keys.forget_sent(&list.messages));
+                    if let Some(Some(said)) =
+                        resent.try_update_value(|r| r.check(ticket, &list.messages))
+                    {
+                        error.try_set(Some(said.into()));
+                    }
                     // もう確かめの要らない文なら、確かめを閉じる（次に同じ文が不明になったとき、開いたまま出さない）。
                     let still_asks = |id: &QueuedMessageId| {
                         list.messages.iter().any(|m| {
@@ -125,6 +137,11 @@ pub fn QueuedMessages(
                     {
                         asking.try_set(None);
                     }
+                    left.try_set(marked::left_behind(
+                        &list.messages,
+                        editing.as_ref(),
+                        codex.try_get_untracked().unwrap_or_default(),
+                    ));
                     items.try_update(|shown| {
                         *shown = keep_editing(shown, list.messages, editing.as_ref());
                     });
@@ -141,10 +158,14 @@ pub fn QueuedMessages(
         });
     };
     ask_again.set_value(Some(Callback::new(move |()| refetch())));
-    // 順番待ちが渡されたかもしれないとき。
-    let maybe_passed = move || match items.try_with_untracked(Vec::is_empty) {
-        Some(true) => drop(passed.try_set_value(true)),
-        Some(false) => refetch(),
+    // 順番待ちが渡されたかもしれないとき。`codex` は、空の一覧も取り直す会話か。
+    let maybe_passed = move |codex: bool| match items.try_with_untracked(Vec::is_empty) {
+        Some(empty)
+            if marked::rereads(empty, codex, over.try_get_untracked().unwrap_or_default()) =>
+        {
+            refetch()
+        }
+        Some(_) => drop(passed.try_set_value(true)),
         // 画面を移った。
         None => {}
     };
@@ -154,6 +175,7 @@ pub fn QueuedMessages(
         // 持ち主が替わったら、前の持ち主の一覧と、返ってきていない応答を捨てる。
         if previous.is_some_and(|before| before != now) {
             fetches.update_value(Fetches::forget);
+            resent.set_value(Resent::default());
             items.set(Vec::new());
             unread.set(None);
         }
@@ -169,7 +191,7 @@ pub fn QueuedMessages(
     effect(move |seen: Option<()>| {
         advanced.track();
         if seen.is_some() {
-            maybe_passed();
+            maybe_passed(codex.get_untracked());
         }
     });
 
@@ -184,14 +206,14 @@ pub fn QueuedMessages(
             }
             spawn_local(async move {
                 client::sleep(LEFT_MS).await;
-                maybe_passed();
+                maybe_passed(false);
             });
         }
         now
     });
 
     // 順番待ちの文が渡されると、会話に新しい発言が増える。版（`rev`）が進まない渡し方でも欄から消えるよう、
-    // 会話の最後の発言が変わったときも取り直す。
+    // 会話の最後の発言が変わったときも取り直す。まとめていないので、空の一覧はここでは取り直さない。
     let last_seq = memo(move |_| {
         shared
             .chat
@@ -200,7 +222,7 @@ pub fn QueuedMessages(
     effect(move |seen: Option<()>| {
         follow(last_seq);
         if seen.is_some() {
-            maybe_passed();
+            maybe_passed(false);
         }
     });
 
@@ -256,12 +278,18 @@ pub fn QueuedMessages(
         let Some(key) = keys.try_update_value(|keys| keys.key_for(&id, client::new_key)) else {
             return;
         };
+        let before = items.with_untracked(|i| i.iter().find(|m| m.id == id).cloned());
         busy.set(true);
         spawn_local(async move {
             let result = client::resend_queued_message(&id, key).await;
             let failed = keys
                 .try_update_value(|keys| keys.settle(&id, &result))
                 .flatten();
+            if failed.is_none()
+                && let Some(from) = fetches.try_with_value(Fetches::upcoming)
+            {
+                resent.try_update_value(|r| r.accepted(before, from));
+            }
             error.try_set(failed);
             asking.try_set(None);
             busy.try_set(false);
@@ -286,8 +314,17 @@ pub fn QueuedMessages(
         let id = StoredValue::new(message.id.clone());
         let look = memo({
             let message = message.clone();
-            move |_| Look::of(&message, over.get())
+            // 印が変わっても行は作り直さないので（[`marked::row_key`]）、今の一覧から決め直す。
+            move |before: Option<&Look>| {
+                items
+                    .with(|items| {
+                        left.with(|l| Look::now(items, &message.id, over.get(), l.as_ref()))
+                    })
+                    .or_else(|| before.cloned())
+                    .unwrap_or_else(|| Look::of(&message, over.get()))
+            }
         });
+        let can_save = move || look.with(|l| l.edit);
         // 渡そうとした発言のわけの `id`（「もう一度送る」の説明として読み上げる）。
         let said_id = StoredValue::new(format!("queued-said-{}", message.id));
         let row = NodeRef::<Li>::new();
@@ -328,7 +365,9 @@ pub fn QueuedMessages(
                         on:keydown=move |ev| {
                             if ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key()) && !ev.is_composing() {
                                 ev.prevent_default();
-                                save();
+                                if untrack(can_save) {
+                                    save();
+                                }
                             }
                         }
                     ></textarea>
@@ -375,7 +414,7 @@ pub fn QueuedMessages(
                             <button
                                 type="button"
                                 class="primary"
-                                disabled=move || busy.get() || editing.with(|e| e.as_ref().is_none_or(|(_, t)| t.trim().is_empty()))
+                                disabled=move || busy.get() || !can_save() || editing.with(|e| e.as_ref().is_none_or(|(_, t)| t.trim().is_empty()))
                                 on:click=click_fn(move |_| save())
                             >
                                 "保存"
@@ -427,12 +466,16 @@ pub fn QueuedMessages(
         <Show when=move || !items.with(Vec::is_empty) || error.with(Option::is_some) || unread.with(Option::is_some)>
             <section class="queued" aria-label="順番待ちの文">
                 <ol class="posts">
-                    <For each=move || items.get() key=|m| (m.id.clone(), m.text.clone(), m.state.clone(), m.reason.clone()) children=item />
+                    <For each=move || items.get() key=marked::row_key children=item />
                 </ol>
                 {move || {
-                    let waiting = items.with(Vec::len);
+                    // 欄だけを残している行は数えない。
+                    let (waiting, held) = items.with(|items| left.with(|left| {
+                        let rest = || marked::waiting(items, left.as_ref());
+                        (rest().count(), marked::note(rest(), over.get()))
+                    }));
                     let paused = paused.and_then(|paused| paused.get());
-                    let note = items.with(|items| marked::note(items, over.get())).map_or_else(
+                    let note = held.map_or_else(
                         || chat::queue_note(hold.get(), paused, stuck.get(), waiting),
                         str::to_owned,
                     );
