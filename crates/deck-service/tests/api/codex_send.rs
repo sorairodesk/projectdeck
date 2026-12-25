@@ -549,8 +549,11 @@ async fn an_image_is_marked_when_its_message_is_accepted() {
     d.h.service
         .send_message(&id, request.clone(), true)
         .unwrap();
-    let mark = format!("data/attachments/{}.sent", image.id.0);
-    let mark = disk.data.path().join(mark);
+    let mark_of = |image: &AttachmentRef| {
+        let name = format!("data/attachments/{}.sent", image.id.0);
+        disk.data.path().join(name)
+    };
+    let mark = mark_of(&image);
     std::fs::remove_file(&mark).unwrap();
     d.wait("渡す", || world.turns().len() == 1);
     assert!(world.turns()[0].contains(&image.id.0));
@@ -566,4 +569,19 @@ async fn an_image_is_marked_when_its_message_is_accepted() {
     world.accept("tu1");
     d.wait_rows(&id, &[]);
     assert!(mark.exists());
+
+    // 届いたか分からない発言は、会話に出ているかもしれない。取り消しても、画像は片付けない。
+    world.finish(1);
+    d.until(&id, SessionState::Idle).await;
+    let up = upload("up2", "image/png", small_png(2));
+    let image: AttachmentRef = read(d.h.raw(up).await).await;
+    let request = with_images("もう1枚", &[&image], "b");
+    d.h.service.send_message(&id, request, true).unwrap();
+    d.wait("渡す", || world.turns().len() == 2);
+    world.crash();
+    d.until(&id, SessionState::Failed).await;
+    let lost = d.first_row(&id);
+    assert_eq!(lost.state.as_deref(), Some("unknown"));
+    d.h.service.cancel_queued_message(&lost.id).unwrap();
+    assert!(d.rows(&id).is_empty() && mark_of(&image).exists());
 }

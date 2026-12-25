@@ -378,10 +378,9 @@ impl Service {
         // 渡す処理と重ならないように、`runtime` のロックを持つ。
         let mut runtime = lock(&self.runtime);
         // 断られた発言は、書き直すと印も外れる。もう一度送るのと同じ確かめをする。
-        let rejected = self.was_rejected(id)?;
+        let rejected = self.mark_of(id)? == Some(MarkState::Rejected);
         if rejected {
             self.pump_locked(runtime.as_mut());
-            self.queue_dirty.store(true, Ordering::SeqCst);
         }
         let mut inner = lock(&self.inner);
         let Some(mut record) = inner.store.queued_message(id)? else {
@@ -391,6 +390,9 @@ impl Service {
             }
             if !inner.store.edit_bot_message(id, &request.text)? {
                 return Err(gone(id));
+            }
+            if rejected {
+                self.mark_lifted(&bot.message.target);
             }
             return Ok(QueuedMessage {
                 text: request.text,
@@ -403,6 +405,9 @@ impl Service {
         record.text = request.text;
         inner.store.put_queued_message(&record)?;
         drop(inner);
+        if rejected {
+            self.mark_lifted(&record.target);
+        }
         if !person {
             self.drop_person_row(runtime.as_mut(), &record.target, id);
         }
@@ -412,19 +417,25 @@ impl Service {
     /// `DELETE /v2/queued-messages/{queued}`。
     pub fn cancel_queued_message(&self, id: &QueuedMessageId) -> Result<QueuedMessage, ApiError> {
         let mut runtime = lock(&self.runtime);
-        // 断られた発言がなくなれば、後ろの発言を渡せる（#90）。
-        if self.was_rejected(id)? {
-            self.queue_dirty.store(true, Ordering::SeqCst);
-        }
+        let mark = self.mark_of(id)?;
         let mut inner = lock(&self.inner);
         let Some(record) = inner.store.queued_message(id)? else {
             let bot = waiting_bot(inner.store.as_ref(), id)?.ok_or_else(|| gone(id))?;
             inner.store.remove_bot_messages(std::slice::from_ref(id))?;
+            if mark.is_some() {
+                self.mark_lifted(&bot.message.target);
+            }
             return Ok(bot_view(bot));
         };
         inner.store.remove_queued_message(id)?;
-        self.release_attachments(&record.text);
+        // 届いたか分からない発言は、会話に出ていることがある。添えた画像は残す。
+        if mark != Some(MarkState::Unknown) {
+            self.release_attachments(&record.text);
+        }
         drop(inner);
+        if mark.is_some() {
+            self.mark_lifted(&record.target);
+        }
         self.drop_person_row(runtime.as_mut(), &record.target, id);
         Ok(view(record))
     }
@@ -459,25 +470,29 @@ impl Service {
             .store
             .resend_message(&message, &IdempotentResponse { key, response })?;
         if resent == Resent::Ready {
-            lock(&self.queue_retry).next.remove(&target);
+            self.mark_lifted(&target);
         }
-        self.queue_dirty.store(true, Ordering::SeqCst);
         Ok(shown)
     }
 
-    /// 相手に断られた発言か。
-    fn was_rejected(&self, id: &QueuedMessageId) -> Result<bool, ApiError> {
+    /// `target` を止めていた印がなくなった。次の取り出しで先へ進める（#90）。
+    fn mark_lifted(&self, target: &QueueTarget) {
+        lock(&self.queue_retry).next.remove(target);
+        self.queue_dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// 発言に付いた印。発言か印がなければ `None`。
+    fn mark_of(&self, id: &QueuedMessageId) -> Result<Option<MarkState>, ApiError> {
         let inner = lock(&self.inner);
         let (message, target) = match inner.store.queued_message(id)? {
             Some(record) => (user_ref(&record), record.target),
             None => match waiting_bot(inner.store.as_ref(), id)? {
                 Some(bot) => (bot_ref(&bot), bot.message.target),
-                None => return Ok(false),
+                None => return Ok(None),
             },
         };
         let marks = marks_of(inner.store.as_ref(), std::iter::once(&target))?;
-        let mark = marks.get(&message);
-        Ok(mark.is_some_and(|mark| mark.state == MarkState::Rejected))
+        Ok(marks.get(&message).map(|mark| mark.state))
     }
 
     /// 渡す前に終わる Codex の会話への発言は、印を外させない。外すと、届かなかったかもしれないことが消え、bot の発言は

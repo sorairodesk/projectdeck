@@ -124,6 +124,8 @@ impl Service {
             eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
         }
         self.deliver_next(runtime, &target);
+        // 渡した会話を、すぐ「作業中」と見せる。
+        self.pump_locked(runtime);
         Ok(outcome)
     }
 
@@ -543,6 +545,55 @@ mod tests {
         desk.service.interrupt_session(&desk.id).unwrap();
         assert!(desk.service.ready_generation(&desk.id).is_some());
         assert!(desk.rows().is_empty());
+    }
+
+    /// 印を書けたか分からずに断った発言を、書き直すか取り消せば、待たずに先へ進む。
+    #[test]
+    fn a_rejected_message_out_of_the_way_lets_the_next_one_go() {
+        for cancels in [false, true] {
+            let mut desk = Desk::ready();
+            desk.fail_after_start.store(true, Ordering::SeqCst);
+            desk.say("a");
+            desk.fail_after_start.store(false, Ordering::SeqCst);
+            desk.say("b");
+            let first = desk.service.session_queue(&desk.id).unwrap().messages[0]
+                .id
+                .clone();
+            let runtime = Box::new(std::mem::take(&mut desk.runtime));
+            *lock(&desk.service.runtime) = runtime;
+            desk.service.queue_dirty.store(false, Ordering::SeqCst);
+            if cancels {
+                desk.service.cancel_queued_message(&first).unwrap();
+            } else {
+                let request = UpdateQueuedMessageRequest { text: "a2".into() };
+                let edited = desk.service.update_queued_message(&first, request, true);
+                edited.unwrap();
+            }
+            assert!(desk.service.queue_dirty.load(Ordering::SeqCst));
+            let mut runtime = lock(&desk.service.runtime);
+            desk.service.deliver_queued(runtime.as_mut());
+            drop(runtime);
+            let expected = if cancels { "b" } else { "a2" };
+            let rows = desk.rows();
+            assert_eq!(rows[0].0, expected);
+            assert_eq!(rows[0].1.as_deref(), Some("sending"), "{rows:?}");
+        }
+    }
+
+    /// いなくなった相手の返事は待たない。もう分かっていて、書けていない結果は残す。
+    #[test]
+    fn a_known_answer_outlives_codex() {
+        for known in [false, true] {
+            let mut desk = Desk::ready();
+            desk.say("a");
+            let attempt = desk.handed()[0].1.clone();
+            if known {
+                desk.service.turn_ended(&attempt, MessageEnd::Accepted);
+            }
+            desk.service.forget_turn(&desk.id);
+            let left = lock(&desk.service.codex_turns).turns.len();
+            assert_eq!(left, usize::from(known));
+        }
     }
 
     /// 断りの文は、伏せてから切る。切る所にまたがった秘密の前半も残さない。

@@ -1152,7 +1152,8 @@ impl Service {
 
     pub fn interrupt_session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
         let mut runtime = lock(&self.runtime);
-        // 下の取り出しで準備ができたと分かっても、頼んだときは準備の途中だった。
+        // 下の取り出しで準備ができたと分かっても、頼んだときは準備の途中だった。もっと前に分かっていれば、まだ渡して
+        // いなくても、ためた発言は残す。
         let preparing = self.codex_prepares(id);
         // 版の切り替えの準備で止まったばかりなら、先に記録してから取り消す（#1237）。
         self.pump_locked(runtime.as_mut());
