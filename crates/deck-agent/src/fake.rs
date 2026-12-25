@@ -11,9 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use deck_api::{DeckEvent, IssueText, SendOutcome, SessionId, TurnId};
 
 use crate::{
-    AgentError, AgentRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter, IdeaDrafter,
-    ImageInput, LaunchSpec, PermissionDecision, PrReviewRequest, PrReviewer, PrVerdict,
-    ProcessExit, StartFrom, StartedSession,
+    AgentError, AgentRuntime, CliChild, CliInput, CliLauncher, CliReader, CliWriter,
+    ExecutorSignal, IdeaDrafter, ImageInput, LaunchSpec, PermissionDecision, PrReviewRequest,
+    PrReviewer, PrVerdict, ProcessExit, StartFrom, StartedSession,
 };
 
 /// 起動ごとに、決めた行を stdout に返す子プロセスを作る。起動の設定と、stdin に書かれた行を記録する。
@@ -176,6 +176,12 @@ pub enum RuntimeCall {
         session: SessionId,
         text: String,
     },
+    /// Codex のターンの開始（[`AgentRuntime::start_turn`]）。
+    StartTurn {
+        session: SessionId,
+        text: String,
+        attempt: String,
+    },
     AnswerPermission {
         session: SessionId,
         request_id: String,
@@ -191,6 +197,12 @@ pub enum RuntimeCall {
 pub struct FakeAgentRuntime {
     pub calls: Vec<RuntimeCall>,
     pub pending_events: VecDeque<DeckEvent>,
+    /// `drain_signals` で返す、Codex の合図。
+    pub pending_signals: Vec<ExecutorSignal>,
+    /// 手の空いていないセッション。[`AgentRuntime::can_run_now`] も [`AgentRuntime::can_start_turn`] も `false`。
+    pub busy: BTreeSet<SessionId>,
+    /// 次の [`AgentRuntime::start_turn`] を、何も渡さずに失敗にする。
+    pub fail_turn: Option<AgentError>,
     /// `drain_spans` で返す実行の記録。
     pub pending_spans: Vec<deck_api::TraceSpan>,
     /// `drain_limits` で返す利用枠の知らせ。
@@ -295,6 +307,36 @@ impl AgentRuntime for FakeAgentRuntime {
             queued: false,
             duplicate: false,
         })
+    }
+
+    fn start_turn(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        attempt: &str,
+    ) -> Result<(), AgentError> {
+        self.check_owned(session)?;
+        if let Some(error) = self.fail_turn.take() {
+            return Err(error);
+        }
+        self.calls.push(RuntimeCall::StartTurn {
+            session: session.clone(),
+            text: text.to_string(),
+            attempt: attempt.to_string(),
+        });
+        Ok(())
+    }
+
+    fn can_start_turn(&self, session: &SessionId) -> bool {
+        self.owned.contains(session) && !self.busy.contains(session)
+    }
+
+    fn can_run_now(&self, session: &SessionId) -> bool {
+        !self.busy.contains(session)
+    }
+
+    fn drain_signals(&mut self) -> Vec<ExecutorSignal> {
+        std::mem::take(&mut self.pending_signals)
     }
 
     fn can_send_now(&self, _session: &SessionId) -> bool {
