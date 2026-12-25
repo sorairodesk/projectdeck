@@ -282,10 +282,7 @@ fn answer(
                 (None, Caller::Dot(coordinator)) => call(service, coordinator, name, arguments),
                 (None, Caller::Duet) => duet_call(service, name, arguments, None),
             };
-            let (text, is_error) = match result {
-                Ok(value) => (value.to_string(), false),
-                Err(error) => (error.text(), true),
-            };
+            let (text, is_error) = reply_text(result);
             // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
             service.mcp_calls.record(
                 service.clock.now(),
@@ -1457,4 +1454,39 @@ pub(crate) fn work_summary_of(detail: WorkDetail) -> Value {
         "body": body,
         "pr": pr,
     })
+}
+
+/// 道具の結果を、返す文と、失敗かどうかにする。失敗の文には `approval_kind` も添える
+/// （読む側が、同じ答えを送り直さずに読み直せるようにするため。#90）。
+pub(crate) fn reply_text(result: Result<Value, ApiError>) -> (String, bool) {
+    match result {
+        Ok(value) => (value.to_string(), false),
+        Err(error) => (error.text(), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_call_tells_the_approval_kind() {
+        let changed = ApiError {
+            hint: None,
+            kind: ApiErrorKind::Conflict,
+            message: "変わった".into(),
+            approval_kind: Some("approval_validation_conflict".into()),
+        };
+        assert_eq!(
+            reply_text(Err(changed)),
+            (
+                "変わった（approval_kind: approval_validation_conflict）".into(),
+                true
+            )
+        );
+        assert_eq!(
+            reply_text(Ok(json!({ "a": 1 }))),
+            (r#"{"a":1}"#.into(), false)
+        );
+    }
 }

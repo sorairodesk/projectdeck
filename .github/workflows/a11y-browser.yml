@@ -203,10 +203,23 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/role-models.mjs target/a11y-web http://127.0.0.1:18774 "$token"
+      # 画面から企画を足す・外す（#419）。足した企画の記録の口は、検査の中で受けて答える（add-project.mjs）。
+      - name: 企画を足して外す
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18775 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18775/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/add-project.mjs target/a11y-web http://127.0.0.1:18775
       - name: 画面の写真を記録に書き出す
         if: ${{ !cancelled() && inputs.print }}
         run: |
-          for file in crates/deck-web/a11y-browser/{schedules,bot-control,tell-now,role-models}/*.png; do
+          for file in crates/deck-web/a11y-browser/{schedules,bot-control,tell-now,role-models,add-project}/*.png; do
             echo "BEGIN $(basename "$file")"
             base64 -w 0 "$file"
             echo
@@ -224,6 +237,7 @@ jobs:
             crates/deck-web/a11y-browser/bot-control/
             crates/deck-web/a11y-browser/tell-now/
             crates/deck-web/a11y-browser/role-models/
+            crates/deck-web/a11y-browser/add-project/
           if-no-files-found: ignore
 
   startup:

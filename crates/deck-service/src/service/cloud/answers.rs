@@ -453,7 +453,20 @@ fn chosen(choices: &[String], options: &[String]) -> Result<Vec<u32>, ApiError> 
 /// 窓口から使える答え方。
 fn actions(item: &AttentionItem) -> Vec<&'static str> {
     if item.kind == AttentionKind::Permission {
-        return vec!["allow", "deny"];
+        let offer = item.permission.as_ref().and_then(|p| p.approval.as_ref());
+        // 版を確かめる確認（#90）では、選べる答えだけ。
+        return match offer {
+            Some(offer) => [
+                offer
+                    .offers(deck_api::ApprovalChoice::AllowOnce)
+                    .then_some("allow"),
+                offer.refusal().map(|_| "deny"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            None => vec!["allow", "deny"],
+        };
     }
     let mut actions = Vec::new();
     if !item.options.is_empty() {
@@ -688,6 +701,19 @@ impl Service {
             return row;
         }
         row["actions"] = json!(actions(item));
+        if item
+            .permission
+            .as_ref()
+            .is_some_and(|p| p.approval.is_some())
+        {
+            row["caution"] = match item.refusal() {
+                Some(deck_api::ApprovalChoice::Cancel) => {
+                    "deny で断ると、エージェントの今の作業も止まる。断る理由（text）は、エージェントに渡らない。"
+                }
+                _ => "断る理由（text）は、エージェントに渡らない。",
+            }
+            .into();
+        }
         if is_notice(&item.id) {
             row["caution"] =
                 "知らせるだけの判断待ち。dismiss で閉じても、ほかには何も起きない。".into();
@@ -721,11 +747,8 @@ impl Service {
         let mut shown = item.clone();
         crate::attention::decorate(&mut shown);
         let answer = args.answer(&item, &shown)?;
-        let request = AnswerRequest {
-            idempotency_key: answer_key(agent, &args, &answer),
-            answer,
-            approval: None,
-        };
+        let key = answer_key(agent, &args, &answer);
+        let request = item.answer_request(answer, key).map_err(invalid)?;
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         let replayed: Option<AttentionItem> =
             Self::replay(&lock(&self.inner), &request.idempotency_key, &print)?;

@@ -7,6 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
+use crate::{AnswerRequest, AttentionAnswer, AttentionItem, AttentionKind, IdempotencyKey};
+
 /// 権限の確認で選べる答え。
 ///
 /// 答えの側（[`ApprovalRef`]）だけがこの enum を使う。応答の側（[`ApprovalOffer::choices`]）は文字列にして、
@@ -54,6 +56,62 @@ impl ApprovalOffer {
     /// この答えを選べるか。
     pub fn offers(&self, choice: ApprovalChoice) -> bool {
         self.choices.iter().any(|name| name == choice.name())
+    }
+
+    /// 断るときの答え。`deny` があれば、`cancel` は出さない。
+    pub fn refusal(&self) -> Option<ApprovalChoice> {
+        [ApprovalChoice::Deny, ApprovalChoice::Cancel]
+            .into_iter()
+            .find(|choice| self.offers(*choice))
+    }
+}
+
+impl AttentionItem {
+    /// 見せているこの判断待ちへ `answer` を送る要求。版を確かめる確認では、その版を添える。選べない答えでは
+    /// 作らずに、断る文を返す。
+    pub fn answer_request(
+        &self,
+        answer: AttentionAnswer,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<AnswerRequest, &'static str> {
+        Ok(AnswerRequest {
+            approval: self.approval_ref(&answer)?,
+            answer,
+            idempotency_key,
+        })
+    }
+
+    /// 「拒否」で送られる答え。権限の確認でないか、断れなければ `None`。版のない確認は、いつも `deny`。
+    pub fn refusal(&self) -> Option<ApprovalChoice> {
+        let permission = self.permission.as_ref()?;
+        match &permission.approval {
+            Some(offer) => offer.refusal(),
+            None => Some(ApprovalChoice::Deny),
+        }
+        .filter(|_| self.kind == AttentionKind::Permission)
+    }
+
+    /// `answer` に添える、見ていた版と選んだ答え（[`crate::AnswerRequest::approval`]）。版を確かめる確認でなければ
+    /// `None`。選べない答えは送らずに、断る文を返す。
+    fn approval_ref(&self, answer: &AttentionAnswer) -> Result<Option<ApprovalRef>, &'static str> {
+        let offer = self.permission.as_ref().and_then(|p| p.approval.as_ref());
+        let Some(offer) = offer else {
+            return Ok(None);
+        };
+        let choice = match answer {
+            // 「以後も許可」と、入力を直した許可は、受け付けない。
+            AttentionAnswer::Allow(allow) if !allow.remember && allow.edited_input.is_none() => {
+                Some(ApprovalChoice::AllowOnce).filter(|choice| offer.offers(*choice))
+            }
+            AttentionAnswer::Deny(_) => offer.refusal(),
+            _ => None,
+        };
+        let choice = choice.ok_or("この確認では選べない答え")?;
+        Ok(Some(ApprovalRef {
+            generation: offer.generation.clone(),
+            fingerprint: offer.fingerprint.clone(),
+            choice,
+        }))
     }
 }
 
@@ -159,5 +217,50 @@ mod tests {
         .unwrap();
         assert!(offer.offers(ApprovalChoice::Deny));
         assert!(!offer.offers(ApprovalChoice::AllowOnce));
+    }
+
+    #[test]
+    fn an_answer_carries_the_version_it_saw_and_only_an_offered_choice() {
+        let item = |approval: Option<&[&str]>| -> AttentionItem {
+            let mut item = serde_json::json!({
+                "id": "a", "kind": "permission", "ask": "x", "options": [], "multi_select": false,
+                "status": "open", "created_at": "2026-12-24T00:00:00Z",
+                "permission": { "request_id": "r", "tool_name": "command", "input_preview": "ls" },
+            });
+            if let Some(choices) = approval {
+                item["permission"]["approval"] = serde_json::json!({
+                    "generation": "g", "fingerprint": "f", "choices": choices,
+                });
+            }
+            serde_json::from_value(item).unwrap()
+        };
+        let allow = |remember, edited_input| {
+            AttentionAnswer::Allow(crate::AllowAnswer {
+                remember,
+                edited_input,
+                edited_risk: None,
+            })
+        };
+        let once = allow(false, None);
+        let deny = AttentionAnswer::Deny(crate::DenyAnswer {
+            message: String::new(),
+        });
+        // 版のない確認（Claude）は、今までどおり何も添えない。
+        for answer in [&once, &allow(true, None), &deny] {
+            assert_eq!(item(None).approval_ref(answer), Ok(None));
+        }
+        let chosen = |choices: &[&str], answer: &AttentionAnswer| {
+            let chosen = item(Some(choices)).approval_ref(answer).ok()?.unwrap();
+            assert_eq!((&*chosen.generation, &*chosen.fingerprint), ("g", "f"));
+            Some(chosen.choice)
+        };
+        let all = ["allow_once", "deny", "cancel"];
+        assert_eq!(chosen(&all, &once), Some(ApprovalChoice::AllowOnce));
+        assert_eq!(chosen(&all, &deny), Some(ApprovalChoice::Deny));
+        assert_eq!(chosen(&["cancel"], &deny), Some(ApprovalChoice::Cancel));
+        assert_eq!(chosen(&["deny", "cancel"], &once), None);
+        assert_eq!(chosen(&["allow_once", "new"], &deny), None);
+        assert_eq!(chosen(&all, &allow(true, None)), None);
+        assert_eq!(chosen(&all, &allow(false, Some("{}".into()))), None);
     }
 }

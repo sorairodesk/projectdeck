@@ -3,6 +3,7 @@
 use leptos::prelude::*;
 
 use crate::cards::Board;
+use crate::route;
 use crate::sync::Shared;
 use crate::view::attention::{AttentionBudgetLine, DecisionBand};
 use crate::view::parts::Loading;
@@ -25,27 +26,30 @@ pub fn App(shared: Shared) -> impl IntoView {
 
     view! {
         <DecisionBand shared=shared />
-        {move || match board.get() {
-            None => view! { <Loading /> }.into_any(),
-            Some(Board { active, inactive }) if active.is_empty() && inactive.is_empty() => {
-                // 企画が無いと企画の設定にもたどり着けないので、足し方をここで一言添える。
-                view! {
-                    <p class="weak">"企画がありません"</p>
-                    <p class="hint" data-ui="deck-empty-hint">
-                        "企画は、サービスの設定ファイル（config.json）の projects に1件足して、サービスを起動し直すと、ここに出ます。"
-                    </p>
-                }
-                .into_any()
-            }
-            Some(_) => ().into_any(),
-        }}
         <Show when=move || board.with(Option::is_some)>
             <div class="page-head deck-head" data-ui="deck-head">
                 <h1 class="crumb">"Deck"</h1>
                 <span class="weak">{move || format!("企画 {} · Active", active.with(Vec::len))}</span>
                 <AttentionBudgetLine shared=shared />
+                <a class="button deck-add" href=route::NEW_PROJECT_HREF data-ui="deck-add-project">"企画を足す"</a>
             </div>
         </Show>
+        {move || match board.get() {
+            None => view! { <Loading /> }.into_any(),
+            Some(Board { active, inactive }) if active.is_empty() && inactive.is_empty() => {
+                view! {
+                    <p class="weak">"企画がありません"</p>
+                    <p class="hint" data-ui="deck-empty-hint">
+                        "GitHub のリポジトリを足すと、ここに企画が並びます。"
+                    </p>
+                    <div class="actions">
+                        <a class="button" href=route::NEW_PROJECT_HREF>"最初の企画を足す"</a>
+                    </div>
+                }
+                .into_any()
+            }
+            Some(_) => ().into_any(),
+        }}
         // ピンの付け外しの読み上げ。プレートの一覧の外に置き、並びが変わっても消えないようにする。
         <PinStatus />
         <ul class="plates" aria-label="企画">

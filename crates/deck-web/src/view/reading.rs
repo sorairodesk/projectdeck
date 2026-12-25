@@ -123,7 +123,7 @@ fn DetailFailed(work: WorkRef, error: String, retry: Callback<()>) -> impl IntoV
     let github = cards::issue_url(&work);
     view! {
         <div class="notice notice-error notice-stack" role="alert" data-ui="work-detail-failed">
-            <p>"この作業の詳細を GitHub から取得できませんでした。少し待って取り直すか、サービスの設定ファイル（config.json）のこの企画の repos にこのリポジトリが入っているかを確かめてください（企画の設定の「企画を増やすには」に書き方があります）。GitHub で直接開くこともできます。"</p>
+            <p>"この作業の詳細を GitHub から取得できませんでした。少し待って取り直してください。外した企画と、この企画で使わなくなったリポジトリの作業は取得できません。手元の clone がなく作業を始められない企画でも、詳細は読めます。GitHub で直接開くこともできます。"</p>
             <details>
                 <summary>"詳しく"</summary>
                 <p>{error}</p>
