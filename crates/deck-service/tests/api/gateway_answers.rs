@@ -1,6 +1,7 @@
 //! 窓口（Duet・Muse）から判断待ちに答える `read_attention` と `answer_attention`（#791）。
 
 use deck_agent::{ClaudeRuntime, ProcessCliLauncher};
+use deck_store::{ApprovalOpening, StoreWrite};
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -343,17 +344,37 @@ async fn permissions_are_allowed_once_or_denied_with_the_reason() {
 /// 版を確かめる確認（#90）では、選べる答えだけを案内し、ほかの答えは届けない。
 #[tokio::test]
 async fn an_approval_with_a_version_takes_only_the_offered_answers() {
-    let g = Gateway::new().await;
+    // 経路つきで開くのは、いまは保存先だけができる。サービスを起こした後に、別の接続から書く。
+    let place = tempfile::tempdir().unwrap();
+    let open_store = || {
+        SqliteStore::open(StoreLocation {
+            database: place.path().join("deck.sqlite3"),
+            backup_dir: place.path().join("backups"),
+        })
+        .unwrap()
+    };
+    let h = harness_with(open_store());
+    h.service.poll_works().unwrap();
+    let g = Gateway::over(h).await;
     let session = g.h.start(SessionRole::Work, "k").await.session.id;
     let ask = |id: &str, choices: &[&str]| {
         let mut item = risky(id, &session, Some(RiskTier::ReversibleWrite));
+        item.deadline = Some(Timestamp::from_unix_secs(4_000_000_000).unwrap());
         item.permission.as_mut().unwrap().approval = Some(deck_api::ApprovalOffer {
             generation: "g".into(),
             fingerprint: "f".into(),
             choices: choices.iter().map(|c| (*c).into()).collect(),
             delivery: None,
         });
-        g.open(item);
+        let write = StoreWrite {
+            approvals: vec![ApprovalOpening {
+                attention: item.id.clone(),
+                route: "codex".into(),
+            }],
+            events: vec![DeckEvent::AttentionOpened(item)],
+            ..StoreWrite::default()
+        };
+        open_store().write(at(0), write).unwrap();
     };
     ask("both", &["allow_once", "deny", "cancel"]);
     ask("stop", &["cancel"]);

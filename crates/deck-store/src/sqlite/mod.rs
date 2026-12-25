@@ -1,6 +1,7 @@
 //! SQLite の [`DeckStore`]。
 
 mod agent_config;
+mod approvals;
 mod attention_limits;
 mod attention_pressure;
 mod board;
@@ -266,6 +267,8 @@ impl DeckStore for SqliteStore {
         }
         // 判断の説明パック（#246）：イベント適用の前に、厳格範囲の閉鎖のタグ・パック・登録を検査する。
         let plan = decision_explanation::plan(&tx, &write, decision_pack.as_ref())?;
+        // 版を確かめて答える確認（#90）：経路のない確認や、もう答えの入った確認を開く書き込みは、ここで断る。
+        approvals::open(&tx, at, &write.events, &write.approvals)?;
         let (rev, revs) = apply_events_revs(&tx, at, &write.events)?;
         decision_explanation::finish(&tx, at, &write, &plan, &revs)?;
         board::enqueue(&tx, at, &write.moves)?;

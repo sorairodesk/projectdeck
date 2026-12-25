@@ -118,8 +118,13 @@ pub fn plan_repair(state: &StoredState, checks: &[&str], at: Timestamp) -> Repai
         let Some(by) = by else {
             continue;
         };
-        // 権限の確認は断って閉じる（許可したことにしない）。ほかは取り下げる。
-        let (status, answer) = if item.kind == AttentionKind::Permission {
+        // 権限の確認は断って閉じる（許可したことにしない）。ほかは取り下げる。版を確かめて答える確認（#90）は、答えた
+        // ことにすると保存先が書き込みの全体を断るので、取り下げる。
+        let versioned = item
+            .permission
+            .as_ref()
+            .is_some_and(|p| p.approval.is_some());
+        let (status, answer) = if item.kind == AttentionKind::Permission && !versioned {
             (
                 AttentionStatus::Answered,
                 AttentionAnswer::Deny(DenyAnswer {

@@ -37,6 +37,8 @@ pub(crate) const DECISION_EXPLANATION_VERSION: u32 = 43;
 /// bot の一時停止の移行（#773）の版。停止中など、この表を知らない版に開かせてはいけない間だけ、`min_reader` を
 /// この版にする（`bot_control::update_min_reader`）。
 pub(crate) const BOT_CONTROL_VERSION: u32 = 45;
+/// 版を確かめて答える確認の表（`approvals`）を足した版（#90）。
+pub(crate) const APPROVALS_VERSION: u32 = 46;
 
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
