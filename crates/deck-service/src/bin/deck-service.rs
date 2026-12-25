@@ -435,7 +435,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         clock: Arc::new(SystemClock),
         // 画面から足した企画の clone は動いたまま増えるので、呼ばれるたびに足す（#419）。
         workspaces: Arc::new(move |role, target, hint| {
-            clones.workspaces(&workspaces).resolve(role, target, hint)
+            clones.resolve(&workspaces, role, target, hint)
         }),
         models: config.default_models(),
         host_names: config.host_names.clone(),

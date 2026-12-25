@@ -51,6 +51,9 @@ pub struct RegisteredProject {
     pub id: ProjectId,
     pub name: String,
     pub repos: Vec<RepoRef>,
+    /// 作業を始める起点で、PR の向き先になる枝。GitHub の既定の枝なら省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     pub added_at: Timestamp,
     /// 外した時刻。使っていれば省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,6 +112,9 @@ pub struct UnusedProject {
 pub struct CheckProjectRequest {
     /// `owner/name` か GitHub の URL。
     pub repo: String,
+    /// 作業を始める起点の枝。省くか空なら、GitHub の既定の枝。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// 確かめた結果。`refusals` が空なら、`suggested` の値で足せる。
@@ -122,6 +128,9 @@ pub struct ProjectCheck {
     /// おすすめの ID と名前。ほかの企画が持っているなど、足しようがなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested: Option<SuggestedProject>,
+    /// 既定の枝と違う起点の枝（[`CheckProjectRequest::base`]）。既定の枝なら省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     /// 足せないわけ。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refusals: Vec<String>,
@@ -165,6 +174,9 @@ pub struct AddProjectRequest {
     /// [`project_registry_paths::CLONE`] で用意できる。設定のファイルに clone の場所があれば、それを使う。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clone: bool,
+    /// 作業を始める起点の枝。省くか空なら、GitHub の既定の枝。あとから変えるには、外して足し直す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// 足してある企画の、手元の clone を用意する。用意してあるか、している途中なら、今の様子を返すだけ。
@@ -172,6 +184,9 @@ pub struct AddProjectRequest {
 #[serde(deny_unknown_fields)]
 pub struct CloneProjectRequest {
     pub id: ProjectId,
+    /// まだ決めていない、作業を始める起点の枝。省けば今のまま。もう決めてあれば、違う枝は断る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// 企画を外す。企画・Track・書類・手元の clone は残り、同じ ID とリポジトリで足すと続きになる。もう外してあれば、

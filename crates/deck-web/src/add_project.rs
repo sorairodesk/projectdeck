@@ -104,8 +104,9 @@ impl AddForm {
             // GitHub で名前が変わったかは、入れた名前のほうで見る。
             repo: self.repo.trim().into(),
             expected_login: check.login.clone(),
-            // 手元の clone を用意する欄は、まだ画面にない（#419）。
+            // 手元の clone を用意する欄と、起点の枝の欄は、まだ画面にない（#419）。
             clone: false,
+            base: None,
         })
     }
 }
@@ -276,6 +277,7 @@ mod tests {
                 name: "Example".into(),
                 resumes,
             }),
+            base: None,
             refusals: vec![],
             warnings: vec![],
         }
@@ -415,6 +417,7 @@ mod tests {
             id: ProjectId(id.into()),
             name: id.into(),
             repos: vec![repo()],
+            base: None,
             added_at: at(1_000),
             removed_at,
             startable,

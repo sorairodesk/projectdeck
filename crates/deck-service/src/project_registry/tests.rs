@@ -149,6 +149,7 @@ fn facts() -> RepoFacts {
         can_push: true,
         size_kib: Some(1),
         default_branch: Some("main".into()),
+        has_base: false,
         issues: 999,
         pull_requests: 999,
         starts_by_itself: Vec::new(),
@@ -176,7 +177,7 @@ fn unknown_fields_and_unreadable_items_survive_a_write() {
     fs::write(path.with_extension("json.tmp"), "{").unwrap();
     let mut saved = read(&path).unwrap();
     assert_eq!(ids(&saved.resolve(&[]).active), ["a"]);
-    saved.put(&id("d"), "D", &repo("me/d"), false, now());
+    saved.put(&id("d"), "D", &repo("me/d"), false, None, now());
     saved.remove(&id("a"), &[], now()).unwrap();
     write(&path, &saved).unwrap();
 
@@ -284,7 +285,7 @@ fn a_removed_project_comes_back_with_its_own_record() {
     let Ok(Place::Resume(former)) = world.place("a", "Me/A") else {
         panic!("続きになる");
     };
-    saved.put(&id("a"), "新しい名前", &former, false, now());
+    saved.put(&id("a"), "新しい名前", &former, false, None, now());
     let resolved = saved.resolve(&[]);
     let [entry] = resolved.active[..] else {
         panic!("{resolved:?}");
@@ -465,7 +466,7 @@ fn the_suggested_id_is_always_accepted() {
     assert_eq!(changed.place("a", "me/x"), resumes("me/x"));
     // 続けた件は、選んだリポジトリだけになる。
     let mut saved = widened.saved.clone();
-    saved.put(&id("a"), "a", &repo("me/y"), false, now());
+    saved.put(&id("a"), "a", &repo("me/y"), false, None, now());
     assert_eq!(saved.catalog(&[]).projects()[0].repos, [repo("me/y")]);
     // 書き方は、外した件より DB のものを先に見る。
     let respelled = world(item("a", "me/x", removed()), &["Me/X"]);
@@ -671,6 +672,35 @@ fn the_suggestion_can_be_added_as_it_is() {
     for target in ["me/z", "me/w"] {
         assert!(suggested(&busy, target).unwrap_err().contains("にある"));
     }
+}
+
+#[test]
+fn a_branch_is_kept_only_when_it_differs_from_the_default() {
+    for (text, kept) in [
+        (None, None),
+        (Some("  "), None),
+        (Some(" rel/1.0 "), Some("rel/1.0")),
+    ] {
+        assert_eq!(clean_base(text).unwrap().as_deref(), kept);
+    }
+    for text in ["a b", "--upload-pack=x", "/a", "a/", "a..b", "a:b", "枝"] {
+        clean_base(Some(text)).unwrap_err();
+    }
+    let settle = |base: &str, there| {
+        let mut facts = facts();
+        facts.has_base = there;
+        settle_base(Some(base.into()), &facts)
+    };
+    assert_eq!(settle("main", true), Ok(None));
+    assert_eq!(settle("next", true), Ok(Some("next".into())));
+    assert_eq!(
+        settle("next", false).unwrap_err().kind,
+        RefusalKind::Invalid
+    );
+    // 手で書いた使えない枝は、渡さずに、使わない件にする。
+    let saved = saved(vec![item("a", "me/a", json!({"base": "--upload-pack=x"}))]);
+    let unused = saved.resolve(&[]).unused;
+    assert!(unused[0].reason.contains("起点の枝"));
 }
 
 #[test]

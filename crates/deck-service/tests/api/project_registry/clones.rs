@@ -525,7 +525,10 @@ async fn the_bot_reads_the_clone_from_its_next_turn() {
         let fields = json!({"clone": true, "repos": [{"owner": "O", "name": name}]});
         register_p_with(&h, dir.path(), &[], &fields);
         let prepare = || {
-            let request = CloneProjectRequest { id: id("p") };
+            let request = CloneProjectRequest {
+                id: id("p"),
+                base: None,
+            };
             h.service.prepare_project_clone(request).unwrap()
         };
         prepare();
@@ -582,7 +585,10 @@ async fn a_project_bot_reads_only_its_own_clone() {
         put_clone(dir.path(), "o/r"),
         put_clone(dir.path(), "me/secret"),
     );
-    let request = CloneProjectRequest { id: id("p") };
+    let request = CloneProjectRequest {
+        id: id("p"),
+        base: None,
+    };
     h.service.prepare_project_clone(request).unwrap();
     h.advance(60);
     h.service.tick_coordinators();
@@ -601,7 +607,10 @@ async fn asking_again_does_not_stop_the_bot() {
     register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
     put_clone(dir.path(), "o/r");
     for _ in 0..3 {
-        let request = CloneProjectRequest { id: id("p") };
+        let request = CloneProjectRequest {
+            id: id("p"),
+            base: None,
+        };
         h.service.prepare_project_clone(request).unwrap();
         h.advance(60);
         h.service.tick_coordinators();
