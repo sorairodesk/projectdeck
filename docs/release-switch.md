@@ -96,8 +96,6 @@ bot が送る発言を別の表（`bot_outbox`、#773）にためる前の版へ
 
 保存先の形が、前の版では読めない形に進んでいた場合（[data-compat.md](data-compat.md) の `MIN_READER` を上げた版）は、前の版が起動確認を通らず、今の版に戻ります。そのときは保存先を写しから戻します。
 
-新しい版が移行の途中で落ちて（電源が切れた、強制終了したなど）起動し直せていないときは、保存先に書きかけの記録（`deck.sqlite3-journal`）が残り、`deckctl` は読める版を確かめられずに `rollback` を断ります。移行は1つずつ確定するので、新しい版をもう一度起動すれば、書きかけを巻き戻して続きから進みます。新しい版がどうしても起動しなければ、下の手順で、移行の直前の写しから戻します（`-journal` も一緒に動かします）。
-
 写しは2か所にあります。
 
 - `<data_dir>/backups/deck-v<n>-<時刻>.sqlite3`: 新しい版が移行する直前に自動で取る（`<n>` は移行の前の版）
@@ -105,12 +103,28 @@ bot が送る発言を別の表（`bot_outbox`、#773）にためる前の版へ
 
 ```bash
 systemctl --user stop deck-service@<今の版>
-mv <data_dir>/deck.sqlite3 <data_dir>/deck.sqlite3.broken    # -wal・-shm・-journal も一緒に
+mv <data_dir>/deck.sqlite3 <data_dir>/deck.sqlite3.broken    # -wal・-shm も一緒に
 releases/<前の版>/bin/deck-store-admin restore <data_dir>/backups/deck-v<n>-<時刻>.sqlite3 <data_dir>/deck.sqlite3
 deploy/deckctl rollback
 ```
 
 写しから戻すと、写しのあとの書き込みは失われます。定期のバックアップ（`DECK_BACKUP_DIR`、既定 `DECK_HOME/backups/daily/`）の `deck-<時刻>.sqlite3` からも同じ手順で戻せます。
+
+### 新しい版が移行の途中で落ちたとき
+
+切り替えで初めて起きた新しい版が、保存先の移行の途中で落ちると（電源が切れた、強制終了したなど）、保存先に書きかけの記録（`deck.sqlite3-journal`）が残ることがあります。この間、`deckctl` は保存先を確かめられないので、`switch` も `rollback` も断り、前の版も起こしません。入口はまだ切り替える前の版を向いているので、`deckctl status` の「今の版」も切り替える前の版のままです。
+
+**`deckctl rollback` は使いません**（読めるようになった後に使うと、切り替える前の版ではなく、さらに1つ前の版へ戻ります）。上から順に試します。
+
+1. 新しい版を起こす：`systemctl --user start deck-service@<新しい版>`。書きかけを巻き戻し、残りの移行を続きから当てます。起きたら `systemctl --user stop deck-service@<新しい版>` で止め、2 で切り替える前の版を起こしてから、`deckctl switch <新しい版>` をやり直します。
+2. 新しい版が起きなければ止めて（`systemctl --user stop deck-service@<新しい版>`）、切り替える前の版を起こす：`systemctl --user start deck-service@<切り替える前の版>`。前の版も書きかけを巻き戻して開けます。ただし、その移行が `MIN_READER` を上げるものなら、前の版は開けません。
+3. それも起きなければ、どちらの版も止めたまま、移行の直前の写しから戻して、切り替える前の版を起こす。
+
+```bash
+mv <data_dir>/deck.sqlite3 <data_dir>/deck.sqlite3.broken    # -journal・-wal・-shm も一緒に
+releases/<切り替える前の版>/bin/deck-store-admin restore <data_dir>/backups/deck-v<n>-<時刻>.sqlite3 <data_dir>/deck.sqlite3
+systemctl --user start deck-service@<切り替える前の版>
+```
 
 ### 前の版が保存先を読めないとき
 
