@@ -8,19 +8,26 @@ use deck_store::{
     MessageStore, NewBotMessage, QueueTarget, QueuedRecord, SendQueueStore,
 };
 
-use crate::bot_boots::host;
+use crate::bot_boots::{host, host_as};
 use crate::codex_messages::as_codex;
 use crate::common::*;
 use crate::executor_guards::{Place, seeing};
 
 const REFUSED: &str = "相手が断った文";
 const LOST: &str = "executor_gone";
-/// 版の切り替えで消えた Codex のわけにある言葉。
-const RESTARTED: &str = "Deck の再起動で終わった";
 const MARKS: [MarkState; 3] = [MarkState::Sending, MarkState::Rejected, MarkState::Unknown];
 
 /// `message` を世代 `generation` に渡そうとして、`state` になったことにする。
 pub(crate) fn mark(place: &Place, message: &MessageRef, generation: &str, state: MarkState) {
+    mark_in(&mut place.store(), message, generation, state);
+}
+
+pub(crate) fn mark_in(
+    store: &mut impl MessageStore,
+    message: &MessageRef,
+    generation: &str,
+    state: MarkState,
+) {
     let attempt = Attempt {
         generation: generation.into(),
         attempt: "a1".into(),
@@ -30,7 +37,6 @@ pub(crate) fn mark(place: &Place, message: &MessageRef, generation: &str, state:
         MarkState::Rejected => Some(MessageEnd::Rejected(REFUSED.into())),
         MarkState::Unknown => Some(MessageEnd::Unknown(LOST.into())),
     };
-    let mut store = place.store();
     let started = store.start_message(at(T0), message, &attempt).unwrap();
     assert!(started.is_some(), "{message:?}");
     if let Some(end) = end {
@@ -189,6 +195,22 @@ async fn a_message_to_a_codex_that_is_going_away_is_not_sent_again() {
             h.emit(vec![as_codex(&id, SessionState::Idle)]);
             read::<QueuedMessage>(resend(&h, &message, "k").await).await;
             assert!(marks(&place, &id).is_empty());
+
+            // 断られた発言を書き直しても、印が外れるので同じ。印がなければ、今までどおり書き直せる。
+            let edit = UpdateQueuedMessageRequest {
+                text: "直した".into(),
+            };
+            let path = queue_paths::message(&message.id);
+            mark(&place, &message, "g", MarkState::Rejected);
+            h.runtime.push(as_codex(&id, state));
+            let refused = error(h.put(&path, &edit).await, ApiErrorKind::Conflict).await;
+            assert_eq!(refused.hint, Some(ApiErrorHint::NewSession), "{state:?}");
+            let kept = [shown("m", "rejected", Some(REFUSED))];
+            assert_eq!(listed(&h, &id).await, kept, "{queue:?} {state:?}");
+            h.emit(vec![as_codex(&id, SessionState::Idle)]);
+            read::<QueuedMessage>(resend(&h, &message, "k4").await).await;
+            h.emit(vec![as_codex(&id, SessionState::Interrupted)]);
+            read::<QueuedMessage>(h.put(&path, &edit).await).await;
         }
     }
 }
@@ -227,7 +249,13 @@ async fn messages_waiting_for_an_answer_are_unknown_after_a_restart() {
     place.raw("DROP TRIGGER broken");
 
     let h = start().unwrap_or_else(|_| panic!("起動しない"));
-    let lost = |name| [shown(name, "unknown", Some("service_stopped"))];
+    let lost = |name| {
+        [shown(
+            name,
+            "unknown",
+            Some(queued_reasons::SERVICE_STOPPED),
+        )]
+    };
     assert_eq!(listed(&h, &id).await, lost("u"));
     assert_eq!(listed(&h, &ended).await, lost("b"));
     let rejected = [shown("r", "rejected", Some(REFUSED))];
@@ -237,20 +265,21 @@ async fn messages_waiting_for_an_answer_are_unknown_after_a_restart() {
 /// 前の Codex が消えたと分かるときは、「サービスが止まった」より詳しいわけが残る。
 #[tokio::test]
 async fn the_known_reason_is_kept_at_the_start() {
-    for (tree, why) in [
-        (TreeState::Gone, RESTARTED),
-        (TreeState::Populated, "service_stopped"),
+    let on = |tree| seeing(ProcessState::Ended, tree);
+    let ready = deck_agent::ExecMode::Ready;
+    let elsewhere = host_as("host-2", "cgroup:[1]", "b2", ready, "/a.service", 20);
+    for (now, why) in [
+        (on(TreeState::Gone), queued_reasons::EXECUTOR_GONE),
+        (elsewhere, queued_reasons::EXECUTOR_ELSEWHERE),
+        (on(TreeState::Populated), queued_reasons::SERVICE_STOPPED),
     ] {
         let place = Place::new();
         place.crash_with("c", "/tmp/ws-work");
         let id = SessionId("c".into());
         let message = put(&place, &id, MessageQueue::Bot, "b");
         mark(&place, &message, "g-c", MarkState::Sending);
-        let (h, _port) = place.start(&seeing(ProcessState::Ended, tree));
+        let (h, _port) = place.start(&now);
         let list = listed(&h, &id).await;
-        assert_eq!(list.len(), 1, "{tree:?}");
-        assert_eq!(list[0].1.as_deref(), Some("unknown"), "{tree:?}");
-        let reason = list[0].2.as_deref().unwrap();
-        assert!(reason.contains(why), "{tree:?} {reason}");
+        assert_eq!(list, [shown("b", "unknown", Some(why))]);
     }
 }

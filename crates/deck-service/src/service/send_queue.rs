@@ -26,15 +26,15 @@ use std::sync::{Arc, Mutex};
 use deck_agent::{AgentError, AgentRuntime, StartedBy};
 use deck_api::*;
 use deck_store::{
-    BotMessage, BotMessageState, DeckStore, IdempotentResponse, MessageMark, MessageQueue,
-    MessageRef, QueueRow, QueueTarget, QueuedRecord, StoreError,
+    BotMessage, BotMessageState, DeckStore, IdempotentResponse, MarkState, MessageMark,
+    MessageQueue, MessageRef, QueueRow, QueueTarget, QueuedRecord, StoreError,
 };
 
 use super::attachments::Prepared;
 use super::bot_control::gate::BotTarget;
 use super::executor_guard::{cannot_resume, takes_no_messages};
 use super::revive::unresumable_session;
-use super::{Service, internal, invalid, is_ended, lock, new_id, not_found};
+use super::{Inner, Service, conflict, internal, invalid, is_ended, lock, new_id, not_found};
 
 /// 渡せなかった相手に、次に渡そうとするまでの秒数。
 const RETRY_SECS: i64 = 30;
@@ -125,7 +125,13 @@ pub(super) fn drop_unmarked_bots(
     if bots.is_empty() {
         return Ok(bots);
     }
-    let refs: Vec<MessageRef> = bots.iter().map(bot_ref).collect();
+    // 消すものがなければ、書き込みを始めない（残した発言があると、配送のたびに呼ばれる）。
+    let marks = marks_of(store, bots.iter().map(|bot| &bot.message.target))?;
+    let refs = bots.iter().map(bot_ref);
+    let refs: Vec<MessageRef> = refs.filter(|id| !marks.contains_key(id)).collect();
+    if refs.is_empty() {
+        return Ok(Vec::new());
+    }
     let dropped: HashSet<MessageRef> = store.drop_unmarked(&refs)?.into_iter().collect();
     bots.retain(|bot| dropped.contains(&bot_ref(bot)));
     Ok(bots)
@@ -354,9 +360,17 @@ impl Service {
         }
         // 渡す処理と重ならないように、`runtime` のロックを持つ。
         let mut runtime = lock(&self.runtime);
+        // 断られた発言は、書き直すと印も外れる。もう一度送るのと同じ確かめをする。
+        let rejected = self.was_rejected(id)?;
+        if rejected {
+            self.pump_locked(runtime.as_mut());
+        }
         let mut inner = lock(&self.inner);
         let Some(mut record) = inner.store.queued_message(id)? else {
             let bot = waiting_bot(inner.store.as_ref(), id)?.ok_or_else(|| gone(id))?;
+            if rejected {
+                self.ensure_mark_may_go(&inner, &bot.message.target)?;
+            }
             if !inner.store.edit_bot_message(id, &request.text)? {
                 return Err(gone(id));
             }
@@ -365,6 +379,9 @@ impl Service {
                 ..bot_view(bot)
             });
         };
+        if rejected {
+            self.ensure_mark_may_go(&inner, &record.target)?;
+        }
         record.text = request.text;
         inner.store.put_queued_message(&record)?;
         drop(inner);
@@ -413,17 +430,7 @@ impl Service {
                 (bot_ref(&bot), bot.message.target.clone(), bot_view(bot))
             }
         };
-        if let QueueTarget::Session(id) = &target {
-            let session = self.find_session(&inner, id)?;
-            // 渡る前に会話がなくなるので、印を外すと、届いたか分からないことだけが消える。
-            if session.provider == Provider::Codex
-                && (is_ended(session.state)
-                    || session.state == SessionState::Interrupted
-                    || cannot_resume(&session))
-            {
-                return Err(unresumable_session());
-            }
-        }
+        self.ensure_mark_may_go(&inner, &target)?;
         let response = Self::remembered(print, &shown).map_err(internal)?;
         let key = key.clone();
         inner
@@ -431,6 +438,48 @@ impl Service {
             .resend_message(&message, &IdempotentResponse { key, response })?;
         self.queue_dirty.store(true, Ordering::SeqCst);
         Ok(shown)
+    }
+
+    /// 相手に断られた発言か。
+    fn was_rejected(&self, id: &QueuedMessageId) -> Result<bool, ApiError> {
+        let inner = lock(&self.inner);
+        let (message, target) = match inner.store.queued_message(id)? {
+            Some(record) => (user_ref(&record), record.target),
+            None => match waiting_bot(inner.store.as_ref(), id)? {
+                Some(bot) => (bot_ref(&bot), bot.message.target),
+                None => return Ok(false),
+            },
+        };
+        let marks = marks_of(inner.store.as_ref(), std::iter::once(&target))?;
+        let mark = marks.get(&message);
+        Ok(mark.is_some_and(|mark| mark.state == MarkState::Rejected))
+    }
+
+    /// 渡す前に終わる Codex の会話への発言は、印を外させない。外すと、届かなかったかもしれないことが消え、bot の発言は
+    /// 行ごと片付く。
+    fn ensure_mark_may_go(&self, inner: &Inner, target: &QueueTarget) -> Result<(), ApiError> {
+        let QueueTarget::Session(id) = target else {
+            return Ok(());
+        };
+        let session = self.find_session(inner, id)?;
+        if session.provider != Provider::Codex {
+            return Ok(());
+        }
+        // 閉じている途中は、状態が「作業中」のまま残ることがある。
+        if is_ended(session.state)
+            || session.state == SessionState::Interrupted
+            || cannot_resume(&session)
+            || self.is_ending(id)
+        {
+            return Err(unresumable_session());
+        }
+        if self.draining() {
+            return Err(ApiError {
+                hint: Some(ApiErrorHint::RetryLater),
+                ..conflict("版の切り替えの準備中なので、今は送り直せない")
+            });
+        }
+        Ok(())
     }
 
     /// 送り先にためた発言を、すべて取り消す。`runtime` のロックを持ったまま呼ぶ。

@@ -40,7 +40,7 @@ pub struct QueuedMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     /// `state` のわけ。`rejected` なら相手が断った文（秘密を伏せ、短く切ったもの）、`unknown` なら理由の名前
-    /// （`service_stopped` など）。画面は、知らない名前を「届いたか分からない」とだけ見せる。わけがなければ省く。
+    /// （[`queued_reasons`]）。画面は、知らない名前を「届いたか分からない」とだけ見せる。わけがなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -53,6 +53,16 @@ pub mod queued_states {
     pub const REJECTED: &str = "rejected";
     /// 届いたか分からない。もう一度送ると二重に届くことがある。
     pub const UNKNOWN: &str = "unknown";
+}
+
+/// `unknown` の [`QueuedMessage::reason`] の値。
+pub mod queued_reasons {
+    /// 返事を待っている間に、Deck のサービスが止まった。
+    pub const SERVICE_STOPPED: &str = "service_stopped";
+    /// 返事を待っている間に、相手のプロセスがいなくなった。
+    pub const EXECUTOR_GONE: &str = "executor_gone";
+    /// 別の PC で動いていた相手に渡していた。
+    pub const EXECUTOR_ELSEWHERE: &str = "executor_elsewhere";
 }
 
 /// ためている発言の一覧。
@@ -90,7 +100,8 @@ pub struct ResendQueuedMessageRequest {
 /// - `PUT` [`queue_paths::message`]（[`UpdateQueuedMessageRequest`]）→ [`QueuedMessage`]。書き直す。
 /// - `DELETE` [`queue_paths::message`] → [`QueuedMessage`]（取り消した発言）。
 /// - `POST` [`queue_paths::resend`]（[`ResendQueuedMessageRequest`]）→ [`QueuedMessage`]。`rejected` か `unknown` の発言を、
-///   もう一度送る（#90）。返事を待っている発言と、もう続きを送れない会話への発言は `conflict`。
+///   もう一度送る（#90）。返事を待っている発言と、もう続きを送れない会話への発言は `conflict`。版の
+///   切り替えの準備中も、しばらく `conflict`。`rejected` の書き直しも同じ。
 ///
 /// 書き直しと取り消しは、もう渡したか取り消した発言には `not_found` を返す。送るのは今までどおり
 /// `POST /v2/sessions/{session}/messages` と `POST /v2/coordinators/{coordinator}/messages` で、
@@ -135,12 +146,12 @@ mod tests {
 
         let unknown = QueuedMessage {
             state: Some(queued_states::UNKNOWN.into()),
-            reason: Some("service_stopped".into()),
+            reason: Some(queued_reasons::SERVICE_STOPPED.into()),
             ..waiting
         };
         let shown = serde_json::to_value(&unknown).unwrap();
         assert_eq!(shown["state"], queued_states::UNKNOWN);
-        assert_eq!(shown["reason"], "service_stopped");
+        assert_eq!(shown["reason"], queued_reasons::SERVICE_STOPPED);
         let id = QueuedMessageId("a/b".into());
         assert_eq!(
             queue_paths::resend(&id),

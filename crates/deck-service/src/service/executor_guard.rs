@@ -21,9 +21,6 @@ use crate::GuardedDirs;
 /// 守っている作業フォルダを使おうとしたときの断り。
 pub(super) const GUARDED: &str = "この作業フォルダを使っていた前の Codex が、まだ終わったと確かめられないので始められない。確かめられたら始められる（PC を再起動すると確かめられる）";
 
-/// 守りを解いたわけ（保存先の行に残す）。
-const GONE: &str = "プロセスが残っていないと確かめた";
-
 /// 守りの断りか。待てば始められるので、順番待ちはやめない（`start_gate.rs`）。終わる途中の Codex のフォルダも入る。
 pub(super) fn is_guard_refusal(message: &str) -> bool {
     message == GUARDED || is_reclaiming(message)
@@ -120,13 +117,14 @@ impl Service {
             }
         };
         for guard in guards {
-            let why = match prior.left_behind(guard.service_boot) {
+            use restart_record::reason::{EXECUTOR_ELSEWHERE, EXECUTOR_GONE};
+            let (lost, why) = match prior.left_behind(guard.service_boot) {
                 LeftBehind::Maybe => continue,
-                LeftBehind::Nothing => restart_record::reason::EXECUTOR_GONE,
-                LeftBehind::Elsewhere => restart_record::reason::EXECUTOR_ELSEWHERE,
+                LeftBehind::Nothing => (queued_reasons::EXECUTOR_GONE, EXECUTOR_GONE),
+                LeftBehind::Elsewhere => (queued_reasons::EXECUTOR_ELSEWHERE, EXECUTOR_ELSEWHERE),
             };
             let end = |session: &mut AgentSession, now| fail_on_restart(session, now, why);
-            match self.reclaim_guarded(&guard, why, None, end) {
+            match self.reclaim_guarded(&guard, lost, None, end) {
                 Ok(()) => lock(&self.executor_guards).retain(|kept| *kept != guard),
                 Err(error) => eprintln!(
                     "deck-service: {} の作業フォルダの守りを解けない: {error}",
@@ -175,11 +173,12 @@ impl Service {
         }
     }
 
-    /// 守りの終わりとセッションの終わりを、1つにまとめて記録する。
+    /// 守りの終わりとセッションの終わりを、1つにまとめて記録する。`lost` は、返事を待っていた発言に残すわけ
+    /// （[`queued_reasons`]）。
     fn reclaim_guarded(
         &self,
         guard: &NewExecutorBinding,
-        why: &str,
+        lost: &str,
         told: Option<&str>,
         end: impl FnOnce(&mut AgentSession, Timestamp),
     ) -> Result<(), StoreError> {
@@ -200,7 +199,7 @@ impl Service {
         let written =
             inner
                 .store
-                .reclaim_executor(now, &guard.session, &guard.generation, why, &events)?;
+                .reclaim_executor(now, &guard.session, &guard.generation, lost, &events)?;
         // 書けているので、配れなくても守りは解く。
         if let Some((rev, count)) = written
             && let Err(error) = self.publish(&inner, rev, count)
@@ -279,7 +278,7 @@ impl Service {
     }
 
     /// `id` が、終わる途中の Codex か。
-    fn is_ending(&self, id: &SessionId) -> bool {
+    pub(super) fn is_ending(&self, id: &SessionId) -> bool {
         let executors = lock(&self.executors);
         let mut held = executors.iter().filter(|held| held.binding.session == *id);
         held.any(|held| held.phase != Phase::Running)
@@ -368,7 +367,8 @@ impl Service {
                         session.state = state;
                         session.observed = None;
                     };
-                    self.reclaim_guarded(&held.binding, GONE, held.told.as_deref(), end)
+                    let lost = queued_reasons::EXECUTOR_GONE;
+                    self.reclaim_guarded(&held.binding, lost, held.told.as_deref(), end)
                 }
                 _ => self.tell_executor(&held),
             };
