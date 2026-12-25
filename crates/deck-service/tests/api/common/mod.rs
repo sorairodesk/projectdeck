@@ -1823,7 +1823,7 @@ pub fn cancel_bot_pause_on(service: &Service) {
     assert!(service.bot_running());
 }
 
-fn run_bot_command(service: &Service, command: BotControlCommand) {
+pub fn run_bot_command(service: &Service, command: BotControlCommand) {
     try_bot_command(service, command).unwrap();
 }
 

@@ -205,7 +205,7 @@ impl Service {
 
     /// 次に渡すもの。停止と保護は写しで見るだけなので、渡すときに許可を取り直す。
     pub(super) fn next_waiting(&self, target: &QueueTarget) -> Result<Option<Next>, StoreError> {
-        let (rows, mut bots, codex) = {
+        let (rows, bots, codex) = {
             let inner = lock(&self.inner);
             let rows = inner.store.queue_rows(target)?;
             let bots = inner.store.bot_messages_for(target)?;
@@ -221,10 +221,6 @@ impl Service {
             }
             (rows, bots, codex)
         };
-        if codex {
-            // Codex へは、まだ利用者の発言だけを渡す。
-            bots.clear();
-        }
         // 失敗が続いて止めている Track の作業には、bot の発言を解けるまで渡さない（#1052）。
         let stopped = !bots.is_empty()
             && matches!(target, QueueTarget::Session(id) if self.session_stopped(id));
@@ -234,7 +230,7 @@ impl Service {
                 allowed.push(bot.seq);
             }
         }
-        // 前の版の行の対象は、送り先から決める。
+        // 前の版の行の対象は、送り先から決める。Codex の会話には、前の版の行はない。
         let old = !codex
             && rows.iter().any(|row| !row.user)
             && self.bot.gate.allows(&self.old_row_target(target)?);
@@ -502,10 +498,7 @@ impl Service {
             return Ok(());
         };
         let session = self.find_session(inner, id)?;
-        match session.provider {
-            Provider::Codex => self.ensure_codex_listens(&session),
-            _ => Ok(()),
-        }
+        self.ensure_codex_listens(&session)
     }
 
     /// 送り先にためた発言を、すべて取り消す。`runtime` のロックを持ったまま呼ぶ。

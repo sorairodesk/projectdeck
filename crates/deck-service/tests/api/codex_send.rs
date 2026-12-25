@@ -1,4 +1,4 @@
-//! 画面の利用者の発言を、動いている Codex へ渡す（#90）。本物の [`deck_agent::ProcessPool`] と偽の app-server で動かす。
+//! 利用者と bot の発言を、動いている Codex へ渡す（#90）。本物の [`deck_agent::ProcessPool`] と偽の app-server で動かす。
 
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use crate::bot_control::pause;
 use crate::codex_start::codex_support::World;
 use crate::codex_start::{Deck, Disk, idle_codex, on_codex};
 use crate::common::*;
+use crate::dot::set_up_dot;
 use crate::send_queue::marks::put;
 
 type Rows = Vec<(String, Option<String>)>;
@@ -71,6 +72,16 @@ impl World {
 impl Deck {
     fn say(&self, id: &SessionId, text: &str) -> Result<SendOutcome, ApiError> {
         self.h.service.send_message(id, say(text, text), true)
+    }
+
+    async fn bot_says(&self, app: &Router, id: &SessionId, text: &str) -> (bool, String) {
+        let arguments = json!({ "session": id.0, "text": text });
+        tool(app, "project-p", "send_to_session", arguments).await
+    }
+
+    /// 「bot の仕事を受けた」と、停止ポートに残っているか。
+    fn took_bot_work(&self) -> bool {
+        self.port.unproven().iter().any(|run| run.bot_work)
     }
 
     /// 定期の取り出しだけで、`done` になるまで待つ（10秒ごとの整理は動かさない）。
@@ -161,12 +172,11 @@ async fn the_first_message_goes_once_after_the_preparation() {
 }
 
 /// 準備の前と作業中に送った発言を、入れた順に、1ターンに1つずつ渡す。「今すぐ伝える」も、後ろに並べる。bot の停止中も渡す。
-/// bot の行は残し、利用者の発言を待たせない。
+/// 停止の前から並んでいた bot の行は残し、利用者の発言を待たせない。再開したら渡る。
 #[tokio::test]
 async fn messages_go_in_order_one_per_turn() {
     let disk = Disk::new("send-order");
     let (d, id) = preparing(&disk, idle_codex("k"));
-    put(&mut disk.store(), &id, MessageQueue::Bot, "bot");
     let all = ["a", "b", "c", "d", "e"];
     for text in &all[..3] {
         assert!(d.say(&id, text).unwrap().queued);
@@ -178,6 +188,7 @@ async fn messages_go_in_order_one_per_turn() {
             !d.rows(&id).iter().any(|(_, state)| state.is_some())
         });
         if n == 1 {
+            put(&mut disk.store(), &id, MessageQueue::Bot, "bot");
             pause(&d.h.service);
             d.h.service.bot_drive().unwrap();
             assert!(d.say(&id, "d").unwrap().queued);
@@ -196,7 +207,126 @@ async fn messages_go_in_order_one_per_turn() {
     assert_eq!(d.said(&id).await, all);
     assert_eq!(d.rows(&id), [row("bot の文", None)]);
     let hold = d.h.service.session_queue(&id).unwrap().hold;
-    assert_eq!(hold, None);
+    assert_eq!(hold, Some(WaitHold::BotStopped));
+    assert!(!d.took_bot_work());
+    let mut resume = bot_command(&d.h.service, BotOperation::Resume);
+    resume.confirm = true;
+    run_bot_command(&d.h.service, resume);
+    d.h.service.tick_coordinators();
+    d.wait_turns(&["a", "b", "c", "d", "e", "bot の文"]);
+    assert!(d.took_bot_work());
+}
+
+/// bot の発言も、準備中・作業中・手空きのどれでも、10秒ごとの整理を待たずに、入れた順に、1ターンに1つずつ、1回だけ渡る。
+/// 利用者の発言と混ざっても、順は変わらない。渡した会話には「bot の仕事を受けた」と残る。
+#[tokio::test]
+async fn bot_messages_go_in_order_one_per_turn() {
+    for (n, at) in ["準備中", "作業中", "手空き"].into_iter().enumerate() {
+        let disk = Disk::new(&format!("send-bot-{n}"));
+        let (d, id) = preparing(&disk, idle_codex("k"));
+        let app = set_up_dot(&d.h, "").await;
+        if at != "準備中" {
+            d.world().prepare();
+            d.until(&id, SessionState::Idle).await;
+        }
+        if at == "作業中" {
+            d.world().note("turn/started", json!({ "id": "tu0" }));
+            d.until(&id, SessionState::Working).await;
+        }
+        let (failed, text) = d.bot_says(&app, &id, "b1").await;
+        assert!(!failed && text.contains("queued"), "{at} {text}");
+        assert!(!d.took_bot_work(), "{at}");
+        if at == "手空き" {
+            d.wait_turns(&["b1"]);
+        }
+        d.say(&id, "u").unwrap();
+        assert!(!d.bot_says(&app, &id, "b2").await.0);
+        match at {
+            "準備中" => d.world().prepare(),
+            "作業中" => {
+                let turn = json!({ "id": "tu0", "status": "completed" });
+                d.world().note("turn/completed", turn);
+            }
+            _ => {}
+        }
+        let all = ["b1", "u", "b2"];
+        for n in 1..=all.len() {
+            d.wait_turns(&all[..n]);
+            d.wait("受け付け", || {
+                !d.rows(&id).iter().any(|(_, state)| state.is_some())
+            });
+            d.idle_for_minutes();
+            assert_eq!(d.world().turns(), all[..n], "{at}");
+            d.world().finish(n);
+        }
+        d.until(&id, SessionState::Idle).await;
+        d.idle_for_minutes();
+        assert_eq!(d.world().turns(), all, "{at}");
+        assert_eq!(d.said(&id).await, all, "{at}");
+        assert!(d.rows(&id).is_empty() && d.took_bot_work(), "{at}");
+    }
+}
+
+/// bot の発言を受けた会話は、停止の確認に残る。停止中も、利用者の発言は渡り、bot の発言は待つ。
+#[tokio::test]
+async fn a_codex_that_took_a_bot_message_still_listens_to_the_user_during_a_pause() {
+    let disk = Disk::new("send-bot-pause");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    let app = set_up_dot(&d.h, "").await;
+    assert!(!d.bot_says(&app, &id, "b1").await.0);
+    d.wait_turns(&["b1"]);
+    assert!(!d.bot_says(&app, &id, "b2").await.0);
+    pause(&d.h.service);
+    let drive = || {
+        assert_eq!(d.h.service.bot_drive().unwrap(), BotPhase::Pausing);
+        let status = d.h.service.bot_status().unwrap();
+        let mut items = status.unresolved.iter();
+        items.any(|item| item.code == BOT_PAUSE_CODEX_OPEN && item.sessions == [id.clone()])
+    };
+    assert!(drive());
+    d.say(&id, "u").unwrap();
+    world.finish(1);
+    d.wait_turns(&["b1", "u"]);
+    world.finish(2);
+    d.until(&id, SessionState::Idle).await;
+    d.idle_for_minutes();
+    assert_eq!(world.turns(), ["b1", "u"]);
+    assert_eq!(d.rows(&id), [row("b2", None)]);
+    let hold = d.h.service.session_queue(&id).unwrap().hold;
+    assert_eq!(hold, Some(WaitHold::BotStopped));
+    let (refused, _) = d.bot_says(&app, &id, "b3").await;
+    assert!(refused && drive());
+}
+
+/// 「bot の仕事を受けた」か、渡す印を書けなければ、印を残さずに待ち、30秒たってからやり直す。
+#[tokio::test]
+async fn a_bot_message_waits_until_its_record_can_be_saved() {
+    for table in ["bot_session_origins", "send_queue_marks"] {
+        let disk = Disk::new(&format!("send-bot-{table}"));
+        let d = disk.open();
+        let (id, world) = d.codex("k").await;
+        let app = set_up_dot(&d.h, "").await;
+        disk.raw(&format!(
+            "CREATE TRIGGER full BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;"
+        ));
+        assert!(!d.bot_says(&app, &id, "b").await.0, "{table}");
+        d.h.service.pump_runtime();
+        assert_eq!(d.rows(&id), [row("b", None)], "{table}");
+        assert_eq!(d.took_bot_work(), table == "send_queue_marks");
+        disk.raw("DROP TRIGGER full;");
+        d.h.service.tick_coordinators();
+        assert_eq!(d.rows(&id), [row("b", None)], "すぐにはやり直さない");
+        d.h.advance(31);
+        d.h.service.tick_coordinators();
+        d.wait_turns(&["b"]);
+        assert!(d.took_bot_work());
+        world.finish(1);
+        d.until(&id, SessionState::Idle).await;
+        d.idle_for_minutes();
+        assert_eq!(world.turns(), ["b"], "{table}");
+    }
 }
 
 /// 受ける途中か、渡す印を書く所で失敗しても、同じ鍵の再送で、行も届く発言も1つになる。印を書けなければ渡さず、
@@ -529,7 +659,7 @@ async fn an_interrupt_during_the_preparation_tells_the_bot_what_it_drops() {
     }
 }
 
-/// 版の切り替えの準備中、終わる途中、前の実行のもの、終わったものには、ためずに断り、鍵も残さない。
+/// 版の切り替えの準備中、終わる途中、前の実行のもの、終わったものには、利用者にも bot にも、ためずに断り、鍵も残さない。
 #[tokio::test]
 async fn a_codex_that_is_going_away_takes_no_messages() {
     let cases = ["切り替え", "閉じる途中", "中断", "前の実行", "終わり"];
@@ -563,6 +693,9 @@ async fn a_codex_that_is_going_away_takes_no_messages() {
                 d.until(&id, SessionState::Done).await;
             }
         }
+        let app = set_up_dot(&d.h, "").await;
+        let (refused, text) = d.bot_says(&app, &id, "b").await;
+        assert!(refused, "{case} {text}");
         let error = d.say(&id, "a").unwrap_err();
         let hint = match case {
             "切り替え" => ApiErrorHint::RetryLater,

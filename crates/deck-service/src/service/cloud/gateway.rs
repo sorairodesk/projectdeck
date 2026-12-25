@@ -431,7 +431,7 @@ impl Service {
         let session = session_argument(arguments)?;
         let text = gateway_text(arguments)?;
         let mut runtime = lock(&self.runtime);
-        self.dot_message_target(&session)?;
+        let on_codex = self.dot_message_target(&session)?.provider == Provider::Codex;
         // 送ってよいのは、利用者が採用した Track の Issue の作業セッションだけ。ほかのセッションへ
         // 窓口から仕事を足させない（拾う Issue の決まりを、送るだけで越えないように）。
         let state = lock(&self.inner).store.state()?;
@@ -452,7 +452,9 @@ impl Service {
             .bot_send_to_session(runtime.as_mut(), &session, &text, &[])?
             .accepted(self.bot_running())?;
         if sent.queued {
-            let note = if draining {
+            let note = if on_codex {
+                "順番待ちに入れた。手が空いていればすぐ、作業中なら今のターンのあとに渡る。少し待ってから read_session で読む。"
+            } else if draining {
                 "版の切り替えの準備中なので、順番待ちにためた。切り替えのあとに渡る。少し待ってから read_session で読む。"
             } else {
                 "作業中なので、順番待ちにためた。今のターンのあとに渡る。少し待ってから read_session で読む。"

@@ -1,24 +1,29 @@
-//! 画面の利用者の発言を、動いている Codex の会話へ渡す（#90）。
+//! 利用者と bot の発言を、動いている Codex の会話へ渡す（#90）。
 //!
-//! 発言はどれも、いったん順番待ち（`send_queue`）に入れる。渡す前に「渡している」の印を保存し、[`AgentRuntime::start_turn`]
-//! で渡す。`Ok` は積んだだけなので、受け付けられたという合図が来てから、行を消す。断られたか、届いたか分からない発言は、
-//! 印を残す。残っている間は後ろの発言も渡さず、どうするかを利用者が決める。ひとりでに渡し直すことはない。
+//! 発言はどれも、いったん順番待ち（`send_queue`・`bot_outbox`）に入れる。渡す前に「渡している」の印を保存し、
+//! [`AgentRuntime::start_turn`] で渡す。`Ok` は積んだだけなので、受け付けられたという合図が来てから、行を消す。断られたか、
+//! 届いたか分からない発言は、印を残す。残っている間は後ろの発言も渡さず、どうするかを利用者が決める。ひとりでに渡し直す
+//! ことはない。
+//!
+//! bot の発言は、停止と保護の許可を持ったまま渡す。許可 → 「bot の仕事を受けた」の記録 → 印 → 渡す、の順にする。
+//! 記録を印より後にすると、記録を残せないときに印だけが残り、後ろの発言まで止まる。
 //!
 //! どれも `runtime` のロックを持ったまま呼ぶ。
 
 use std::sync::atomic::Ordering;
 
-use deck_agent::{AgentRuntime, new_session_id};
+use deck_agent::{AgentError, AgentRuntime, new_session_id};
 use deck_api::*;
 use deck_store::{
-    Accepted, Attempt, IdempotentResponse, MessageEnd, MessageQueue, MessageRef,
-    NewExecutorBinding, NewMessage, QueueTarget, StoreError,
+    Accepted, Attempt, IdempotentResponse, MessageEnd, MessageQueue, MessageRef, NewBotMessage,
+    NewExecutorBinding, NewMessage, QueueTarget, QueuedRecord, StoreError,
 };
 
+use super::bot_control::gate::BotPermit;
 use super::bot_send::queued;
-use super::executor_guard::cannot_resume;
+use super::executor_guard::is_leaving;
 use super::revive::unresumable_session;
-use super::send_queue::{Next, user_ref};
+use super::send_queue::{Next, bot_ref, user_ref};
 use super::{Service, conflict, internal, is_ended, lock};
 
 /// 断られたわけを残す長さ（文字数）。
@@ -50,14 +55,13 @@ pub(super) fn rejected(reason: &str) -> MessageEnd {
 }
 
 impl Service {
-    /// 発言を渡しても、会話が受け取れるか。もう終わる会話と、版の切り替えで終わる会話なら断る。
+    /// Codex の会話なら、発言を渡しても受け取れるか。もう終わる会話と、版の切り替えで終わる会話なら断る。
     pub(super) fn ensure_codex_listens(&self, session: &AgentSession) -> Result<(), ApiError> {
+        if session.provider != Provider::Codex {
+            return Ok(());
+        }
         // 閉じている途中は、状態が「作業中」のまま残ることがある。
-        if is_ended(session.state)
-            || session.state == SessionState::Interrupted
-            || cannot_resume(session)
-            || self.is_ending(&session.id)
-        {
+        if is_ended(session.state) || is_leaving(session) || self.is_ending(&session.id) {
             return Err(unresumable_session());
         }
         match self.draining() {
@@ -130,7 +134,7 @@ impl Service {
     }
 
     /// 手の空いた Codex に、先頭の発言を渡す。渡す前に印を保存し、渡せたかは [`Self::turn_ended`] で聞く。出来事は
-    /// 取り出さない（`send_to_codex` からも呼ぶ）。
+    /// 取り出さない（`send_to_codex` からも呼ぶ）。許可を取れないか、記録を残せない bot の発言は、印を付けずに残す。
     pub(super) fn hand_to_codex(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -138,8 +142,10 @@ impl Service {
         next: Next,
         now: Timestamp,
     ) {
-        let Next::User(record) = next else {
-            return;
+        let (message, text) = match &next {
+            Next::User(record) => (user_ref(record), record.text.clone()),
+            Next::Bot(bot) => (bot_ref(bot), bot.message.text.clone()),
+            Next::Old(_) => return,
         };
         if !self.session_ready(runtime, id) || !runtime.can_run_now(id) {
             return;
@@ -154,14 +160,22 @@ impl Service {
                 return;
             }
         };
+        let target = QueueTarget::Session(id.clone());
+        let permit = match &next {
+            Next::Bot(bot) => match self.permit_for_codex(runtime, id, &bot.message.repos, now) {
+                Some(permit) => Some(permit),
+                None => return,
+            },
+            _ => None,
+        };
         let turn = Turn {
             session: id.clone(),
-            message: user_ref(&record),
+            message,
             attempt: Attempt {
                 generation,
                 attempt,
             },
-            text: record.text,
+            text,
             end: None,
         };
         let started = lock(&self.inner)
@@ -169,15 +183,16 @@ impl Service {
             .start_message(now, &turn.message, &turn.attempt);
         let turn = match started {
             // 渡してよいのは、印を付けたときに読んだ本文だけ。
-            Ok(Some(NewMessage::User(found))) => Turn {
-                text: found.text,
-                ..turn
-            },
-            Ok(_) => return,
+            Ok(Some(
+                NewMessage::User(QueuedRecord { text, .. })
+                | NewMessage::Bot(NewBotMessage { text, .. }),
+            )) => Turn { text, ..turn },
+            Ok(None) => return,
             Err(error) => {
+                drop(permit);
                 // 印だけは付いていることがある。付いていれば「渡していない」と書き、いなければ、しばらくしてやり直す。
                 let why = format!("発言を渡す印を書けないので渡さない: {error}");
-                self.retry_later(&record.target, now, &why);
+                self.retry_later(&target, now, &why);
                 lock(&self.codex_turns).turns.push(Turn {
                     end: Some(rejected(&why)),
                     ..turn
@@ -187,11 +202,41 @@ impl Service {
         };
         let attempt = turn.attempt.attempt.clone();
         let sent = runtime.start_turn(id, &turn.text, &attempt);
+        // 後始末は bot への知らせを積むので、その前に放す。
+        drop(permit);
         lock(&self.codex_turns).turns.push(turn);
         // 失敗は、何も渡していないと言えるときだけ返る。
         if let Err(error) = sent {
             self.turn_ended(&attempt, rejected(&error.to_string()));
             self.write_turn_ends();
+        }
+    }
+
+    /// bot の発言を渡す許可を取り、「bot の仕事を受けた」と停止ポートに残す。停止はフェンスを閉じる前に許可が空くのを待つ
+    /// ので、渡し終えるまで許可を持てば、閉じた後に記録なしで渡ることはない。
+    fn permit_for_codex(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        repos: &[RepoRef],
+        now: Timestamp,
+    ) -> Option<BotPermit<'_>> {
+        let retry = |error: &dyn std::fmt::Display| {
+            let why = format!("bot の発言を {id} に渡せない: {error}");
+            self.retry_later(&QueueTarget::Session(id.clone()), now, &why);
+        };
+        let target = self.bot_target_of(id, repos);
+        let target = target.inspect_err(|error| retry(error)).ok()?;
+        self.bot_boundary("bot_deliver");
+        let permit = self.bot.gate.permit(&target)?;
+        match self.mark_for_bot(runtime, id) {
+            Ok(()) => Some(permit),
+            // 終わる途中。会話が終わってから片付ける（`codex_undelivered.rs`）。
+            Err(AgentError::NotReaped) => None,
+            Err(error) => {
+                retry(&error);
+                None
+            }
         }
     }
 
@@ -290,12 +335,21 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use deck_agent::fake::{FakeAgentRuntime, RuntimeCall};
-    use deck_agent::{AgentError, ExecutorSignal, LaunchGeneration};
+    use deck_agent::{
+        ExecutorSignal, ImageInput, LaunchGeneration, LaunchSpec, PermissionDecision,
+        StartedSession,
+    };
     use deck_store::MarkState;
     use deck_store::fake::MemoryStore;
 
+    use super::super::bot_control::scope;
+    use super::super::bot_send::BotSent;
     use super::super::checkpoints::tests::{service_over, work_session};
+    use super::super::dot_writes::DotWrite;
     use super::super::executor_guard::tests::started;
     use super::*;
     use crate::coordinator::GLOBAL_COORDINATOR;
@@ -387,6 +441,21 @@ mod tests {
             service.send_to_codex(&mut self.runtime, &id, &request, true, text.into())
         }
 
+        /// bot が `text` を送る。渡さずにためる。
+        fn post(&mut self, text: &str) {
+            let id = self.id.clone();
+            let sent = self
+                .service
+                .bot_send_to_session(&mut self.runtime, &id, text, &[]);
+            assert_eq!(sent.unwrap(), BotSent::Queued(queued()));
+        }
+
+        /// 会話に、全体の bot を担当として付ける。
+        fn assign(&self) {
+            let global = CoordinatorId(GLOBAL_COORDINATOR.into());
+            self.service.assign_worker(&self.id, &global);
+        }
+
         fn deliver(&mut self) {
             let target = QueueTarget::Session(self.id.clone());
             self.service.deliver_next(&mut self.runtime, &target);
@@ -431,8 +500,7 @@ mod tests {
 
         /// bot の発言をためて、渡したことにする。印は `marks` のときだけ付ける。会話の担当は、全体の bot にする。
         fn hand_bot(&mut self, text: &str, marks: bool) -> String {
-            let global = CoordinatorId(GLOBAL_COORDINATOR.into());
-            self.service.assign_worker(&self.id, &global);
+            self.assign();
             let target = QueueTarget::Session(self.id.clone());
             let row = self
                 .service
@@ -482,6 +550,64 @@ mod tests {
                 idempotency_key: IdempotencyKey("again".into()),
             };
             self.service.resend_queued_message(&id, &request).unwrap();
+        }
+    }
+
+    /// 「bot の仕事を受けた」の記録と、ターンの開始に、試験の仕掛けを挟んだ実行役。
+    struct Probe<'a> {
+        fake: &'a mut FakeAgentRuntime,
+        /// 次の記録を、この失敗にする。
+        mark: Option<AgentError>,
+        on_turn: &'a mut (dyn FnMut() + Send),
+    }
+
+    impl AgentRuntime for Probe<'_> {
+        fn executor_name(&self) -> &'static str {
+            self.fake.executor_name()
+        }
+        fn live_sessions(&self) -> Vec<SessionId> {
+            self.fake.live_sessions()
+        }
+        fn can_run_now(&self, id: &SessionId) -> bool {
+            self.fake.can_run_now(id)
+        }
+        fn mark_bot_work(&mut self, _: &SessionId) -> Result<(), AgentError> {
+            self.mark.take().map_or(Ok(()), Err)
+        }
+        fn start_turn(&mut self, id: &SessionId, text: &str, at: &str) -> Result<(), AgentError> {
+            (self.on_turn)();
+            self.fake.start_turn(id, text, at)
+        }
+        fn drain_events(&mut self) -> Vec<DeckEvent> {
+            self.fake.drain_events()
+        }
+        fn start(&mut self, _: LaunchSpec) -> Result<StartedSession, AgentError> {
+            unreachable!()
+        }
+        fn send(&mut self, _: &SessionId, _: &str) -> Result<SendOutcome, AgentError> {
+            unreachable!()
+        }
+        fn send_with_images(
+            &mut self,
+            _: &SessionId,
+            _: &str,
+            _: &[ImageInput],
+        ) -> Result<SendOutcome, AgentError> {
+            unreachable!()
+        }
+        fn answer_permission(
+            &mut self,
+            _: &SessionId,
+            _: &str,
+            _: PermissionDecision,
+        ) -> Result<(), AgentError> {
+            unreachable!()
+        }
+        fn interrupt(&mut self, _: &SessionId) -> Result<(), AgentError> {
+            unreachable!()
+        }
+        fn close(&mut self, _: &SessionId) -> Result<(), AgentError> {
+            unreachable!()
         }
     }
 
@@ -574,6 +700,192 @@ mod tests {
         assert!(desk.handed().is_empty());
         let target = QueueTarget::Session(desk.id.clone());
         assert!(!desk.service.has_deliverable(&target).unwrap());
+    }
+
+    /// 許可を取る前に bot が止まれば、印も記録も残さずに待つ。渡している間に頼まれた停止は、渡し終えるまで待つ。
+    #[test]
+    fn a_pause_never_overtakes_a_bot_message_being_handed_over() {
+        let mut desk = Desk::ready();
+        desk.post("a");
+        desk.service.bot_test_pause_at("bot_deliver");
+        desk.deliver();
+        assert!(!desk.service.bot_running(), "境界に当たっていない");
+        assert_eq!(desk.rows(), [unsent("a")]);
+        assert!(desk.handed().is_empty() && desk.service.user_may_run(&desk.id));
+
+        let mut desk = Desk::ready();
+        desk.post("a");
+        let (service, target) = (&desk.service, QueueTarget::Session(desk.id.clone()));
+        let (ask, asked) = mpsc::channel();
+        let (stopped, seen) = mpsc::channel();
+        let mut overtaken = None;
+        let (id, found) = (desk.id.clone(), &mut overtaken);
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                asked.recv().unwrap();
+                service.bot_test_pause_now();
+                let _ = stopped.send(());
+            });
+            let mut probe = Probe {
+                fake: &mut desk.runtime,
+                mark: None,
+                on_turn: &mut move || {
+                    assert!(!service.user_may_run(&id));
+                    ask.send(()).unwrap();
+                    *found = Some(seen.recv_timeout(Duration::from_millis(300)).is_ok());
+                },
+            };
+            service.deliver_next(&mut probe, &target);
+        });
+        assert_eq!(overtaken, Some(false));
+        assert!(!desk.service.bot_running());
+        assert_eq!(desk.handed().len(), 1);
+    }
+
+    /// 「bot の仕事を受けた」と残せなければ、印を付けずに、しばらくしてやり直す。終わる途中なら、やり直しもしない。
+    #[test]
+    fn a_bot_message_without_its_record_is_left_unmarked() {
+        for ending in [false, true] {
+            let mut desk = Desk::ready();
+            desk.post("a");
+            let error = match ending {
+                true => AgentError::NotReaped,
+                false => AgentError::BotWorkUnrecorded("いっぱい".into()),
+            };
+            let target = QueueTarget::Session(desk.id.clone());
+            let mut probe = Probe {
+                fake: &mut desk.runtime,
+                mark: Some(error),
+                on_turn: &mut || unreachable!(),
+            };
+            desk.service.deliver_next(&mut probe, &target);
+            assert_eq!(desk.rows(), [unsent("a")]);
+            // やり直すまで待つ相手は、もう一度呼んでも渡さない。
+            desk.deliver();
+            assert_eq!(desk.handed().is_empty(), !ending);
+        }
+    }
+
+    /// 渡す本文は、印を付けたときに読んだもの。
+    #[test]
+    fn a_bot_message_is_handed_as_it_was_marked() {
+        let mut desk = Desk::ready();
+        desk.post("a");
+        desk.service.bot_test_run_at("bot_deliver", |service| {
+            let store = &mut lock(&service.inner).store;
+            let id = store.bot_messages().unwrap()[0].message.id.clone();
+            assert!(store.edit_bot_message(&id, "直した").unwrap());
+        });
+        desk.deliver();
+        assert_eq!(desk.handed()[0].0, "直した");
+    }
+
+    /// 印を書けたか分からないか、実行役が断った bot の発言も、渡さずに残し、bot に1回知らせる。
+    #[test]
+    fn a_bot_message_that_was_not_handed_over_is_told() {
+        for marked in [true, false] {
+            let mut desk = Desk::ready();
+            desk.assign();
+            match marked {
+                true => desk.runtime.fail_turn = Some(AgentError::NotReaped),
+                false => desk.fail_after_start.store(true, Ordering::SeqCst),
+            }
+            desk.post("a");
+            desk.deliver();
+            desk.fail_after_start.store(false, Ordering::SeqCst);
+            assert_eq!(desk.rows()[0].1.as_deref(), Some("rejected"));
+            assert!(desk.handed().is_empty());
+            assert_eq!(desk.told().len(), 1, "{marked}");
+        }
+    }
+
+    /// 保護中のリポジトリの間は、bot の発言だけが待ち、後ろの利用者の発言は先に渡る。わけも出す。解けたら渡る。
+    #[test]
+    fn a_protected_repository_holds_only_the_bot() {
+        let mut desk = Desk::ready();
+        desk.post("a");
+        desk.service.bot_test_exclusion(scope::instance_all(), true);
+        let id = desk.id.clone();
+        let sent = desk
+            .service
+            .bot_send_to_session(&mut desk.runtime, &id, "b", &[]);
+        assert_eq!(sent.unwrap(), BotSent::Held);
+        desk.deliver();
+        let hold = |desk: &Desk| desk.service.session_queue(&desk.id).unwrap().hold;
+        assert_eq!(hold(&desk), Some(WaitHold::RepoProtected));
+        desk.say("u");
+        assert_eq!(desk.handed()[0].0, "u");
+        assert_eq!(hold(&desk), None);
+        let attempt = desk.handed()[0].1.clone();
+        desk.accept(&attempt);
+        assert_eq!(desk.rows(), [unsent("a")]);
+        assert!(desk.service.user_may_run(&desk.id));
+        desk.service.bot_test_clear_exclusions();
+        desk.deliver();
+        assert_eq!(desk.handed()[1].0, "a");
+    }
+
+    /// 受け取れない Codex へ bot が送ろうとしても、行は残さず、担当も元に戻す。取り出していない終わりは、送る所で分かる。
+    #[test]
+    fn a_refused_bot_message_leaves_neither_a_row_nor_a_worker() {
+        let cases = [
+            "戻す",
+            "ドレイン",
+            "閉じる",
+            "前の実行",
+            "中断",
+            "終わり",
+            "まだ聞いていない終わり",
+        ];
+        for (case, before) in cases
+            .iter()
+            .flat_map(|c| [(*c, None), (*c, Some("project-x"))])
+        {
+            let mut desk = Desk::ready();
+            let before = before.map(|dot| CoordinatorId(dot.into()));
+            if let Some(dot) = &before {
+                desk.service.assign_worker(&desk.id, dot);
+            }
+            let dir = desk.home.path().to_path_buf();
+            match case {
+                "戻す" => {
+                    lock(&desk.service.restoring).insert(dir);
+                }
+                "ドレイン" => {
+                    desk.service.start_drain(600, false).unwrap();
+                }
+                "閉じる" => desk.service.executor_closing(&desk.id),
+                "前の実行" => desk.turn_to(SessionState::Unknown),
+                "中断" => desk.turn_to(SessionState::Interrupted),
+                "終わり" => desk.turn_to(SessionState::Done),
+                _ => {
+                    let mut session = desk.service.owned_session(&desk.id).unwrap();
+                    session.state = SessionState::Done;
+                    let event = DeckEvent::SessionUpdated(session);
+                    desk.runtime.pending_events.push_back(event);
+                }
+            }
+            let write = DotWrite::SendMessage {
+                session: desk.id.clone(),
+                text: "a".into(),
+            };
+            let global = CoordinatorId(GLOBAL_COORDINATOR.into());
+            let sent =
+                desk.service
+                    .process_dot_write(&mut desk.runtime, &write, Some(&global), None);
+            let error = sent.unwrap_err();
+            let hint = match case {
+                "戻す" | "ドレイン" => ApiErrorHint::RetryLater,
+                _ => ApiErrorHint::NewSession,
+            };
+            assert_eq!(error.hint, Some(hint), "{case} {error:?}");
+            assert!(desk.rows().is_empty(), "{case}");
+            assert_eq!(
+                lock(&desk.service.dot_workers).dot_of(&desk.id),
+                before,
+                "{case}"
+            );
+        }
     }
 
     /// チェックポイントへ戻している間は、受けず、並んでいた発言も渡さない。
@@ -691,8 +1003,7 @@ mod tests {
 
         let mut desk = Desk::ready();
         desk.say("a");
-        let global = CoordinatorId(GLOBAL_COORDINATOR.into());
-        desk.service.assign_worker(&desk.id, &global);
+        desk.assign();
         let attempt = desk.handed()[0].1.clone();
         desk.reject(&attempt, "だめ");
         assert_eq!(desk.rows()[0].1.as_deref(), Some("rejected"));

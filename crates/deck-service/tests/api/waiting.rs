@@ -1,10 +1,14 @@
 //! 待っている会話が、待っていても進まないわけを画面に渡す（#1699）。
 
 use deck_agent::{LimitSignal, RateLimitKind};
+use deck_store::{MarkState, MessageQueue, MessageRef};
 use serde_json::json;
 
+use crate::codex_messages::as_codex;
 use crate::common::*;
+use crate::executor_guards::Place;
 use crate::limit_move::{badge, deck, fail, finished, in_state, look, started, stop_by_limit};
+use crate::send_queue::marks::mark;
 
 /// 順番に次のアカウントがない。
 const ALONE: &str = r#"["team"]"#;
@@ -175,6 +179,47 @@ async fn a_queue_held_by_the_bot_pause_says_so_until_it_resumes() {
     ]);
     look(&h);
     assert!(queue(&h, &id).await.messages.is_empty());
+}
+
+/// Codex の会話でも、同じわけを返す。渡そうとした発言が残っているか、終わる途中なら、わけは付けない（行と会話の状態が
+/// 言う。#90）。
+#[tokio::test]
+async fn a_queue_of_codex_says_why_it_waits() {
+    let place = Place::new();
+    let (h, app) = crate::dot::dot_harness(place.store()).await;
+    let id = started(&h, &app, 1, "opus").await;
+    let codex = |state| h.emit(vec![as_codex(&id, state)]);
+    codex(SessionState::Idle);
+    from_bot(&app, &id).await;
+    assert_eq!(queue(&h, &id).await.hold, None);
+    for turn in ["f1", "f2", "f3"] {
+        h.emit(vec![finished(&id, turn, true)]);
+        codex(SessionState::Idle);
+    }
+    assert_eq!(queue(&h, &id).await.hold, Some(WaitHold::TrackStopped));
+    let arguments = json!({ "session": id.0, "text": "もう1つ" });
+    assert!(
+        tool(&app, "project-p", "send_to_session", arguments)
+            .await
+            .0
+    );
+    pause_bot(&h);
+    let both = Some(WaitHold::TrackAndBotStopped);
+    let list = queue(&h, &id).await;
+    assert_eq!((list.messages.len(), list.hold), (1, both));
+    for (state, hold) in [
+        (SessionState::Interrupted, None),
+        (SessionState::Idle, both),
+    ] {
+        codex(state);
+        assert_eq!(queue(&h, &id).await.hold, hold, "{state:?}");
+    }
+    let row = MessageRef {
+        queue: MessageQueue::Bot,
+        id: list.messages[0].id.clone(),
+    };
+    mark(&place, &row, "g", MarkState::Rejected);
+    assert_eq!(queue(&h, &id).await.hold, None);
 }
 
 /// 利用者の発言は、bot の発言が止まっていても先に渡るので、わけは付けない。

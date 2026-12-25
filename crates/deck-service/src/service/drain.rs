@@ -25,7 +25,6 @@ use deck_store::{QueueTarget, QueuedRecord};
 use serde_json::{Value, json};
 
 use super::bot_send::queued;
-use super::executor_guard::ensure_takes_messages;
 use super::{Service, conflict, invalid, lock};
 
 /// ドレインの API。`POST`（本文 `{"secs": 秒}`）で入れ、`DELETE` で解き、`GET` で今の様子を返す。
@@ -61,7 +60,8 @@ impl Service {
         Ok(())
     }
 
-    /// ドレインの間に、相手へ渡さずに順番待ちへためる。ためた知らせの形で返す。発言を渡せない会話の分は、ためずに断る。
+    /// ドレインの間に、相手へ渡さずに順番待ちへためる。ためた知らせの形で返す。Codex の会話は切り替えで終わる
+    /// ので、ためずに断る。
     pub(crate) fn hold_while_draining(
         &self,
         target: QueueTarget,
@@ -70,7 +70,7 @@ impl Service {
         if let QueueTarget::Session(id) = &target
             && let Ok(session) = self.owned_session(id)
         {
-            ensure_takes_messages(&session)?;
+            self.ensure_codex_listens(&session)?;
         }
         let row = self.draining_row(target, text);
         lock(&self.inner).store.put_queued_message(&row)?;

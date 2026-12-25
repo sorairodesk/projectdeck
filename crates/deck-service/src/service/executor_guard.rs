@@ -37,8 +37,16 @@ pub(super) fn cannot_resume(session: &AgentSession) -> bool {
     session.state == SessionState::Unknown && session.provider == Provider::Codex
 }
 
-/// bot と Deck は、Codex の会話へはまだ送れない（#90）。ためると、送れるようになった版で古い発言が届くので、ためずに断る。
-/// 利用者は送れる（`codex_messages.rs`）。
+/// もう発言を受けない Codex の会話か。Codex の `Interrupted` は、終わる途中だけ（ターンの中断では `Idle` に戻る）。
+pub(super) fn is_leaving(session: &AgentSession) -> bool {
+    session.provider == Provider::Codex
+        && matches!(
+            session.state,
+            SessionState::Unknown | SessionState::Interrupted
+        )
+}
+
+/// ぶつかりの知らせ・自動の開始・PR の知らせ・指示メモは、Codex の会話へはまだ送らない（#90）。
 pub(super) fn takes_no_bot_messages(session: &AgentSession) -> bool {
     session.provider == Provider::Codex
 }
@@ -756,19 +764,18 @@ pub(super) mod tests {
         let refused = Err(deck_agent::AgentError::NotOwned(id.clone()));
         let sent = service.send_noting(runtime.as_mut(), &id, "x", &[]);
         assert_eq!(sent, refused);
-        // 作業中でも、ためない。
-        let sent = service.bot_send_to_session(runtime.as_mut(), &id, "x", &[]);
-        assert!(sent.unwrap_err().message.contains("まだ発言を送れない"));
         let target = service.bot_target_of(&id, &[]).unwrap();
         let permit = service.bot.gate.permit(&target).unwrap();
         let sent = service.bot_deliver(&permit, runtime.as_mut(), &id, "x");
         assert_eq!(sent, refused);
         // 渡さない会話に「bot の仕事」の印を付けない。
         assert!(service.user_may_run(&id));
-        // ドレイン中も、ためない。
+        // 切り替えで終わるので、ドレイン中は、ためない。
+        service.start_drain(600, false).unwrap();
         let target = deck_store::QueueTarget::Session(id.clone());
-        let held = service.hold_while_draining(target, "x");
-        assert!(held.unwrap_err().message.contains("まだ発言を送れない"));
+        let held = service.hold_while_draining(target.clone(), "x");
+        assert_eq!(held.unwrap_err().hint, Some(ApiErrorHint::RetryLater));
+        assert!(!service.has_queued(&target).unwrap());
     }
 
     /// 今の起動が `folder` で起こした Codex。
