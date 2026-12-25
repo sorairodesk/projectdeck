@@ -643,9 +643,7 @@ impl Workspaces {
                     // 重い削除は鍵を外してから行う（起動を長く待たせないため）。
                     let mut handed_out = handed_out();
                     handed_out.retain(|_, at| at.elapsed() < HANDED_OUT_GRACE.max(grace));
-                    if handed_out.get(&path).is_some_and(|at| at.elapsed() < grace)
-                        || guarded(&path)
-                    {
+                    if handed_out.get(&path).is_some_and(|at| at.elapsed() < grace) {
                         continue;
                     }
                     let sessions = match sessions() {
@@ -657,8 +655,9 @@ impl Workspaces {
                             break 'works;
                         }
                     };
+                    // セッションを読んだ後に見る。Codex は、終わった記録になる前に守りに入る。
                     let used = usage(&sessions, &path);
-                    if used == Use::Active {
+                    if used == Use::Active || guarded(&path) {
                         continue;
                     }
                     // PR が終わった作業の dev server（[`preview`]）は止める。動いたままだと、その
@@ -1388,6 +1387,13 @@ mod tests {
         assert!(exists(&Shell::Local, repo, "refs/heads/feature/deck-work"));
     }
 
+    fn guard_of(dir: &Path) -> crate::GuardedDirs {
+        crate::GuardedDirs {
+            dirs: vec![dir.to_path_buf()],
+            refusal: "使っている".into(),
+        }
+    }
+
     /// 前の Codex が残っているかもしれない worktree は、作業が終わっていても外さず、`target/` も消さない。使わせも
     /// しない（#90）。
     #[test]
@@ -1405,19 +1411,19 @@ mod tests {
         assert_eq!(sweep.removed, vec![paths[1].clone()]);
         assert!(paths[0].join("target/debug/big").exists());
 
-        let ask = |issue, guarded: &[PathBuf]| {
+        let ask = |issue, held: &PathBuf| {
             let hint = WorkHint {
-                guarded,
+                guarded: &[guard_of(held)],
                 ..WorkHint::default()
             };
             workspaces.resolve(SessionRole::Work, &work(issue), hint)
         };
-        ask(1, &paths[..1]).unwrap_err();
+        ask(1, &paths[0]).unwrap_err();
         // まだない worktree も、断るなら作らない。
-        ask(2, &paths[1..]).unwrap_err();
+        ask(2, &paths[1]).unwrap_err();
         assert!(!paths[1].exists());
-        assert_eq!(ask(1, &paths[1..]).unwrap(), paths[0]);
-        assert_eq!(ask(2, &paths[..1]).unwrap(), paths[1]);
+        assert_eq!(ask(1, &paths[1]).unwrap(), paths[0]);
+        assert_eq!(ask(2, &paths[0]).unwrap(), paths[1]);
     }
 
     #[test]
@@ -1974,7 +1980,7 @@ mod tests {
         assert_eq!(path, legacy);
         // 前の Codex が残っているかもしれなければ、この場所も使わせない（#90）。
         let guarded = WorkHint {
-            guarded: std::slice::from_ref(&legacy),
+            guarded: &[guard_of(&legacy)],
             ..WorkHint::default()
         };
         workspaces

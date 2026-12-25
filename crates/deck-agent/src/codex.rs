@@ -44,7 +44,7 @@ use leftover::Leftover;
 use readback::SettingsRead;
 
 pub use binary::{BinaryIdentity, BinaryRefusal, VerifiedBinary, inspect_binary};
-pub use desk::{CodexDesk, CodexRefusal, CodexSetup};
+pub use desk::{CodexDenial, CodexDesk, CodexRefusal, CodexSetup};
 pub use launch_inputs::{
     HomeItem, InputContent, InputDirs, InputLayer, InputName, InputRefusal, InputRefusalReason,
     KNOWN_VERSIONS, KnownVersion, LaunchInputs, Setting, inspect_launch_inputs, render_config,

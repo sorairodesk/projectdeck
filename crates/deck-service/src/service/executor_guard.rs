@@ -4,24 +4,33 @@
 //! （`deck_store::ExecutorStore`）。前の起動が残したものがもういないと確かめるまで、そのフォルダを新しく使わせない。
 //! 確かめるだけで、残りを止めることはしない（止めるのはユニットの停止、`bot_control/boots.rs`）。
 //!
-//! 守りを足すのは、今は起動のときだけ。守りがなければ、どの操作も、OS もファイルも見ない。
+//! 今の起動が起こした Codex（[`Held`]）は、動いている間は守らない。今の Claude どうしと同じく、同じフォルダで別の会話を
+//! 始められる。終わり始めたら、消えたと確かめるまで守る。守りがなければ、どの操作も、OS もファイルも見ない。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use deck_agent::{AgentRuntime, FencedWhy, both_paths, overlaps};
+use deck_agent::{AgentRuntime, ExecutorSignal, FencedWhy, both_paths, overlaps};
 use deck_api::*;
 use deck_store::{NewExecutorBinding, StoreError};
 
 use super::bot_control::LeftBehind;
 use super::revive::unresumable_session;
 use super::{Inner, Service, batch, conflict, is_ended, lock, restart_record};
+use crate::GuardedDirs;
 
 /// 守っている作業フォルダを使おうとしたときの断り。
-const GUARDED: &str = "この作業フォルダを使っていた前の Codex が、まだ終わったと確かめられないので始められない。確かめられたら始められる（PC を再起動すると確かめられる）";
+pub(super) const GUARDED: &str = "この作業フォルダを使っていた前の Codex が、まだ終わったと確かめられないので始められない。確かめられたら始められる（PC を再起動すると確かめられる）";
+
+/// 守りを解いたわけ（保存先の行に残す）。
+const GONE: &str = "プロセスが残っていないと確かめた";
 
 /// 守りの断りか。待てば始められるので、順番待ちはやめない（`start_gate.rs`）。終わる途中の Codex のフォルダも入る。
 pub(super) fn is_guard_refusal(message: &str) -> bool {
-    message == GUARDED || message == FencedWhy::Reclaiming.to_string()
+    message == GUARDED || is_reclaiming(message)
+}
+
+fn is_reclaiming(message: &str) -> bool {
+    message == FencedWhy::Reclaiming.to_string()
 }
 
 /// 前の実行が残した、もう続きを送れない会話か。Codex の会話は起こし直せない。
@@ -45,11 +54,45 @@ pub(super) fn ensure_takes_messages(session: &AgentSession) -> Result<(), ApiErr
     })
 }
 
-/// 守っているフォルダ `guarded`（書いてあるパスと実体のパス）のどれかと重なれば断る。
-pub(crate) fn refuse_guarded(guarded: &[PathBuf], dir: &Path) -> Result<(), String> {
-    match overlaps(guarded, dir) {
-        true => Err(GUARDED.into()),
-        false => Ok(()),
+/// `guarded` のどれかと重なれば、先に当たったものの文で断る。
+pub(crate) fn refuse_guarded(guarded: &[GuardedDirs], dir: &Path) -> Result<(), String> {
+    match guarded.iter().find(|guard| overlaps(&guard.dirs, dir)) {
+        Some(guard) => Err(guard.refusal.clone()),
+        None => Ok(()),
+    }
+}
+
+/// 今の起動が起こした Codex。守りを解くまで覚えておく。
+#[derive(Debug, Clone)]
+pub(super) struct Held {
+    pub(super) binding: NewExecutorBinding,
+    phase: Phase,
+    /// 会話の中で知らせる、始められなかった理由。書けたら空にする。
+    told: Option<String>,
+    /// 書けなかったことを、前に知らせた文。同じ文は、もう出さない。
+    complained: Option<String>,
+}
+
+/// 前にしか進まない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Running,
+    /// 終わるように頼んだか、`Interrupted` を見た。`Done`・`Failed` を待つ。
+    Ending,
+    /// 起こすのに失敗したが、子が残っている。この子の終わりは出来事にならないので、`AgentRuntime::unreaped` で見る。
+    Left,
+    /// いないと分かった。この状態で終わりにして、守りを解くだけ。
+    Gone(SessionState),
+}
+
+impl Held {
+    pub(super) fn starting(binding: NewExecutorBinding) -> Self {
+        Self {
+            binding,
+            phase: Phase::Running,
+            told: None,
+            complained: None,
+        }
     }
 }
 
@@ -82,7 +125,8 @@ impl Service {
                 LeftBehind::Nothing => restart_record::reason::EXECUTOR_GONE,
                 LeftBehind::Elsewhere => restart_record::reason::EXECUTOR_ELSEWHERE,
             };
-            match self.reclaim_guarded(&guard, why) {
+            let end = |session: &mut AgentSession, now| fail_on_restart(session, now, why);
+            match self.reclaim_guarded(&guard, why, None, end) {
                 Ok(()) => lock(&self.executor_guards).retain(|kept| *kept != guard),
                 Err(error) => eprintln!(
                     "deck-service: {} の作業フォルダの守りを解けない: {error}",
@@ -93,10 +137,27 @@ impl Service {
     }
 
     /// 守りの終わりとセッションの終わりを、1つにまとめて記録する。
-    fn reclaim_guarded(&self, guard: &NewExecutorBinding, why: &str) -> Result<(), StoreError> {
+    fn reclaim_guarded(
+        &self,
+        guard: &NewExecutorBinding,
+        why: &str,
+        told: Option<&str>,
+        end: impl FnOnce(&mut AgentSession, Timestamp),
+    ) -> Result<(), StoreError> {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
-        let events = ended_by_restart(&inner, now, &guard.session, why)?;
+        let mut events = Vec::new();
+        if let Some(text) = told {
+            events.push(system_message(&inner, now, &guard.session, text)?);
+        }
+        let sessions = inner.store.state()?.sessions;
+        let found = sessions.into_iter().find(|s| s.id == guard.session);
+        // もう終わっていれば、終わり方は変えない。
+        if let Some(mut session) = found.filter(|session| !is_ended(session.state)) {
+            end(&mut session, now);
+            events.push(DeckEvent::SessionUpdated(session));
+        }
+        let events = batch(&inner, now, events)?;
         let written =
             inner
                 .store
@@ -113,20 +174,179 @@ impl Service {
         Ok(())
     }
 
-    /// 守っている作業フォルダ（リンクをたどったパスも）。
-    pub(super) fn guarded_dirs(&self) -> Vec<PathBuf> {
-        let guards = lock(&self.executor_guards).clone();
-        guards
+    /// 予約の前に覚える。
+    pub(super) fn hold_executor(&self, held: Held) {
+        lock(&self.executors).push(held);
+    }
+
+    /// 予約しなかった。
+    pub(super) fn forget_executor(&self, id: &SessionId) {
+        lock(&self.executors).retain(|held| held.binding.session != *id);
+    }
+
+    /// 始められなかった。`left` は、子が残っているか。`told` は、会話の中で知らせる理由。
+    pub(super) fn executor_failed(&self, id: &SessionId, left: bool, told: Option<String>) {
+        self.change_executor(id, |held| {
+            held.told = told;
+            held.phase = match left {
+                true => Phase::Left,
+                false => Phase::Gone(SessionState::Failed),
+            };
+        });
+    }
+
+    /// 終わるように頼んだ。
+    pub(super) fn executor_closing(&self, id: &SessionId) {
+        self.change_executor(id, |held| {
+            if held.phase == Phase::Running {
+                held.phase = Phase::Ending;
+            }
+        });
+    }
+
+    fn change_executor(&self, id: &SessionId, change: impl FnOnce(&mut Held)) {
+        let mut executors = lock(&self.executors);
+        if let Some(held) = executors.iter_mut().find(|h| h.binding.session == *id) {
+            change(held);
+        }
+    }
+
+    /// 終わる途中の Codex があるか。
+    pub(super) fn executor_is_ending(&self) -> bool {
+        lock(&self.executors)
             .iter()
-            .flat_map(|guard| [Some(&guard.workdir), guard.worktree.as_ref()])
-            .flatten()
-            .flat_map(|dir| both_paths(Path::new(dir)))
-            .collect()
+            .any(|held| held.phase != Phase::Running)
+    }
+
+    /// 取り出した出来事で、段階を進める。出来事を保存する前に呼ぶ。保存が先だと、「中断した会話」に見える間に、
+    /// worktree の片付けがそのフォルダに触れる。
+    pub(super) fn follow_executors(&self, events: &[DeckEvent]) {
+        if lock(&self.executors).is_empty() {
+            return;
+        }
+        for event in events {
+            let DeckEvent::SessionUpdated(session) = event else {
+                continue;
+            };
+            match session.state {
+                SessionState::Interrupted => self.executor_closing(&session.id),
+                // 消えたと証明した後に出る。起こすのに失敗した子だけは、残っていても出ることがある。
+                SessionState::Done | SessionState::Failed => {
+                    self.change_executor(&session.id, |held| {
+                        if held.phase != Phase::Left {
+                            held.phase = Phase::Gone(session.state);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 準備の結果を残す。古い世代のものは使わない。
+    pub(super) fn hear_executors(&self, signals: Vec<ExecutorSignal>) {
+        for signal in signals {
+            match signal {
+                ExecutorSignal::Ready {
+                    session,
+                    generation,
+                    thread_id,
+                    ..
+                } => {
+                    let now = self.clock.now();
+                    let kept = lock(&self.inner).store.keep_thread(
+                        now,
+                        &session,
+                        &generation.to_string(),
+                        &thread_id,
+                    );
+                    if let Err(error) = kept {
+                        eprintln!("deck-service: {session} の会話の ID を残せない: {error}");
+                    }
+                }
+                ExecutorSignal::Refused {
+                    session,
+                    generation,
+                    reason,
+                } => self.change_executor(&session, |held| {
+                    if held.binding.generation == generation.to_string() {
+                        held.told = Some(not_ready(&reason));
+                    }
+                }),
+            }
+        }
+    }
+
+    /// いないと分かった Codex の守りを解き、まだ書けていない理由を会話に残す。書けなければ、次の回にやり直す。
+    pub(super) fn review_executors(&self, runtime: &dyn AgentRuntime) {
+        let moving = |held: &Held| held.told.is_some() || held.phase != Phase::Running;
+        let list = lock(&self.executors).clone();
+        for mut held in list.into_iter().filter(moving) {
+            let id = held.binding.session.clone();
+            if held.phase == Phase::Left && !runtime.unreaped().contains(&id) {
+                held.phase = Phase::Gone(SessionState::Failed);
+            }
+            let written = match held.phase {
+                Phase::Gone(state) => {
+                    let end = |session: &mut AgentSession, _| {
+                        session.state = state;
+                        session.observed = None;
+                    };
+                    self.reclaim_guarded(&held.binding, GONE, held.told.as_deref(), end)
+                }
+                _ => self.tell_executor(&held),
+            };
+            match written {
+                Ok(()) if matches!(held.phase, Phase::Gone(_)) => {
+                    self.forget_executor(&id);
+                    continue;
+                }
+                Ok(()) => held.told = None,
+                Err(error) => {
+                    let complaint = error.to_string();
+                    if held.complained.as_ref() != Some(&complaint) {
+                        eprintln!("deck-service: {id} の終わりを書けない: {complaint}");
+                        held.complained = Some(complaint);
+                    }
+                }
+            }
+            self.change_executor(&id, |now| *now = held);
+        }
+    }
+
+    fn tell_executor(&self, held: &Held) -> Result<(), StoreError> {
+        let Some(text) = &held.told else {
+            return Ok(());
+        };
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let event = system_message(&inner, now, &held.binding.session, text)?;
+        self.record(&mut inner, now, event)
+    }
+
+    /// 守っている作業フォルダ。前の起動の残りを先に置く。
+    pub(super) fn guarded_dirs(&self) -> Vec<GuardedDirs> {
+        let guards = lock(&self.executor_guards).clone();
+        let ending = lock(&self.executors).clone();
+        let ending = ending
+            .into_iter()
+            .filter(|held| held.phase != Phase::Running);
+        let of = |binding: &NewExecutorBinding, refusal: String| {
+            let dirs = [Some(&binding.workdir), binding.worktree.as_ref()];
+            let dirs = dirs.into_iter().flatten();
+            GuardedDirs {
+                dirs: dirs.flat_map(|dir| both_paths(Path::new(dir))).collect(),
+                refusal,
+            }
+        };
+        let prior = guards.iter().map(|guard| of(guard, GUARDED.into()));
+        let ending = ending.map(|held| of(&held.binding, FencedWhy::Reclaiming.to_string()));
+        prior.chain(ending).collect()
     }
 
     /// `dir` を、残っているかもしれない Codex が使っているか。
     pub fn is_guarded(&self, dir: &Path) -> bool {
-        overlaps(&self.guarded_dirs(), dir)
+        refuse_guarded(&self.guarded_dirs(), dir).is_err()
     }
 
     /// `dir` を使い始めてよいか。残っているかもしれない Codex が使っていれば断る。
@@ -150,31 +370,59 @@ impl Service {
         runtime.pause_view(&session.id).is_none() && self.held_by_guard(session)
     }
 
-    /// このセッションの作業フォルダを守っているか。
+    /// 守りの行がある（消えたとまだ確かめていない）セッションか。
     pub(super) fn guards_session(&self, id: &SessionId) -> bool {
         lock(&self.executor_guards).iter().any(|g| g.session == *id)
+            || lock(&self.executors)
+                .iter()
+                .any(|h| h.binding.session == *id)
     }
 }
 
 /// 守りの断り `message` を、API の誤りにする。
 pub(super) fn guard_refusal(message: String) -> ApiError {
-    conflict(message).with_hint(ApiErrorHint::RetryLater)
+    let reclaiming = is_reclaiming(&message);
+    let refused = conflict(message).with_hint(ApiErrorHint::RetryLater);
+    match reclaiming {
+        true => refused.with_approval_kind(approval_kinds::RECLAIMING),
+        false => refused,
+    }
 }
 
-/// セッション `id` が、再起動で終わったことを記録する出来事。もう終わっていれば空。
-fn ended_by_restart(
+/// 準備ができなかったことの、会話の中の知らせ。
+fn not_ready(reason: &str) -> String {
+    format!("Codex を始められなかった: {reason}")
+}
+
+/// 会話の最後に足す、Deck からの知らせ。
+fn system_message(
     inner: &Inner,
-    now: Timestamp,
-    id: &SessionId,
-    why: &str,
-) -> Result<Vec<DeckEvent>, StoreError> {
-    let sessions = inner.store.state()?.sessions;
-    let found = sessions.into_iter().find(|session| session.id == *id);
-    let Some(mut session) = found.filter(|session| !is_ended(session.state)) else {
-        return Ok(Vec::new());
+    at: Timestamp,
+    session: &SessionId,
+    text: &str,
+) -> Result<DeckEvent, StoreError> {
+    let last = MessagePageQuery {
+        before: None,
+        after: None,
+        limit: 1,
+        detail: Detail::Summary,
     };
-    fail_on_restart(&mut session, now, why);
-    batch(inner, now, vec![DeckEvent::SessionUpdated(session)])
+    let last = inner.store.messages(session, &last)?;
+    let last = last.messages.last().map_or(0, |message| message.seq);
+    Ok(DeckEvent::MessageAppended(ConversationMessage {
+        session: session.clone(),
+        seq: last + 1,
+        role: MessageRole::System,
+        blocks: vec![ContentBlock::Text(TextBlock {
+            text: crate::redact::redacted(text),
+        })],
+        at,
+        turn_id: None,
+        uuid: None,
+        parent_uuid: None,
+        parent_tool_use_id: None,
+        attachments: Vec::new(),
+    }))
 }
 
 /// 再起動で終わったものにする。
@@ -215,6 +463,7 @@ pub(super) fn left_codex(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use deck_agent::LaunchGeneration;
 
     /// `dir` を、前の Codex が残っているかもしれないことにする。
     pub(in crate::service) fn guard(service: &Service, dir: &Path) {
@@ -385,12 +634,99 @@ pub(super) mod tests {
         let sent = service.bot_deliver(&permit, runtime.as_mut(), &id, "x");
         assert_eq!(sent, refused);
         // 渡さない会話に「bot の仕事」の印を付けない。
-        let state = lock(&service.inner).store.state().unwrap();
-        assert!(!service.is_bot_work(&state, &id).unwrap());
+        assert!(service.user_may_run(&id));
         // ドレイン中も、ためない。
         let target = deck_store::QueueTarget::Session(id.clone());
         let held = service.hold_while_draining(target, "x");
         assert!(held.unwrap_err().message.contains("まだ発言を送れない"));
+    }
+
+    /// 今の起動が `folder` で起こした Codex。
+    fn started(service: &Service, folder: &Path) -> SessionId {
+        let id = SessionId("codex".into());
+        let mut binding = binding(folder, None);
+        binding.session = id.clone();
+        binding.generation = LaunchGeneration(7).to_string();
+        service.hold_executor(Held::starting(binding));
+        id
+    }
+
+    fn held(service: &Service) -> Option<(Phase, Option<String>)> {
+        let executors = lock(&service.executors);
+        executors
+            .first()
+            .map(|held| (held.phase, held.told.clone()))
+    }
+
+    /// 前の世代の「始められなかった」を、今の会話に書かない。
+    #[test]
+    fn a_refusal_of_another_generation_is_not_told() {
+        let home = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let session = started(&service, home.path());
+        let refused = |generation| ExecutorSignal::Refused {
+            session: session.clone(),
+            generation: LaunchGeneration(generation),
+            reason: "だめ".into(),
+        };
+        service.hear_executors(vec![refused(8)]);
+        assert_eq!(held(&service), Some((Phase::Running, None)));
+        service.hear_executors(vec![refused(7)]);
+        let told = held(&service).unwrap().1;
+        assert!(told.unwrap().contains("だめ"));
+    }
+
+    /// 予約を書けたか分からないときは、確かめるまでフォルダを守る。行がなければ、守りを忘れる。
+    #[test]
+    fn an_unknown_reservation_is_guarded_until_it_is_read() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let id = started(&service, folder.path());
+        // 動いている間は守らない。
+        assert!(!service.is_guarded(folder.path()));
+        service.executor_failed(&id, false, None);
+        assert!(service.is_guarded(folder.path()) && service.executor_is_ending());
+        // 終わらせるように頼んでも、先へ進んだ段階は戻らない。
+        service.executor_closing(&id);
+        let gone = Phase::Gone(SessionState::Failed);
+        assert_eq!(held(&service), Some((gone, None)));
+        service.review_executors(lock(&service.runtime).as_ref());
+        assert_eq!(held(&service), None);
+        assert!(!service.is_guarded(folder.path()));
+    }
+
+    /// 起こすのに失敗した子が残っていれば、先に終わりの出来事が来ても、守りを続ける。
+    #[test]
+    fn a_failure_event_does_not_free_a_folder_with_a_process_left() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let work = super::super::checkpoints::tests::work_session(&service, folder.path());
+        let id = started(&service, folder.path());
+        service.executor_failed(&id, true, None);
+        let mut failed = service.owned_session(&work).unwrap();
+        failed.id = id;
+        failed.state = SessionState::Failed;
+        service.follow_executors(&[DeckEvent::SessionUpdated(failed)]);
+        assert_eq!(held(&service), Some((Phase::Left, None)));
+    }
+
+    /// 前の起動の残りと、終わる途中のものの両方に当たれば、長く待つ方のわけを返す。
+    #[test]
+    fn a_guard_of_the_previous_start_is_told_first() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let id = started(&service, folder.path());
+        service.executor_closing(&id);
+        let refusal = |service: &Service| {
+            let refused = service.ensure_dir_free(&folder.path().to_string_lossy());
+            refused.unwrap_err().message
+        };
+        assert_eq!(refusal(&service), FencedWhy::Reclaiming.to_string());
+        guard(&service, folder.path());
+        assert_eq!(refusal(&service), GUARDED);
     }
 
     /// 別の端末の会話のフォルダは、パスが同じでも守りの外。

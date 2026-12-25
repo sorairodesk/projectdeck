@@ -84,7 +84,9 @@ pub use config::{
     load_second_review,
 };
 // Codex を使う設定（設定の隣の codex.json、#90）。
-pub use codex_setup::{CODEX_FILE, CodexPort, CodexSettings, load_codex, pooled_runtime};
+pub use codex_setup::{
+    CODEX_FILE, CodexGate, CodexPort, CodexSettings, load_codex, pooled_runtime,
+};
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
 pub use harness::{

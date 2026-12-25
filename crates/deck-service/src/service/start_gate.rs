@@ -402,7 +402,7 @@ mod tests {
 
     use super::super::bot_control::fenced;
     use super::super::drain::DRAINING;
-    use super::super::executor_guard::refuse_guarded;
+    use super::super::executor_guard::{GUARDED, refuse_guarded};
     use super::*;
 
     fn at(secs: i64) -> Timestamp {
@@ -421,7 +421,11 @@ mod tests {
         assert_eq!(wait_of_refusal(&folder), Some(StartWait::Folder));
         assert_eq!(wait_of_refusal("作業フォルダを用意できない: だめ"), None);
         // 前の Codex が残っているかもしれないフォルダは、確かめられるまで待つ。
-        let guarded = refuse_guarded(&["/w".into()], Path::new("/w")).unwrap_err();
+        let guards = [crate::GuardedDirs {
+            dirs: vec!["/w".into()],
+            refusal: GUARDED.into(),
+        }];
+        let guarded = refuse_guarded(&guards, Path::new("/w")).unwrap_err();
         assert_eq!(wait_of_refusal(&guarded), Some(StartWait::Folder));
         assert!(is_passing_folder_refusal(&guarded));
         assert!(!is_passing_folder_refusal(

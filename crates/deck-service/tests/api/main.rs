@@ -19,6 +19,7 @@ mod calibration;
 mod claude_account;
 mod cloud;
 mod codex_messages;
+mod codex_start;
 mod common;
 mod decision_explanation;
 mod decision_packs;

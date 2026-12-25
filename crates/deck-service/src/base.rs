@@ -204,6 +204,13 @@ impl Default for Intervals {
 pub type WorkspaceResolver =
     Arc<dyn Fn(SessionRole, &BindingTarget, WorkHint<'_>) -> Result<PathBuf, String> + Send + Sync>;
 
+/// まだ Codex が使っているかもしれないフォルダ（#90、書いてあるパスと実体のパス）と、使おうとしたときの断り。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedDirs {
+    pub dirs: Vec<PathBuf>,
+    pub refusal: String,
+}
+
 /// 作業用の worktree を初めて作るときの手がかり。会話用では使わない。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorkHint<'a> {
@@ -211,8 +218,8 @@ pub struct WorkHint<'a> {
     pub title: Option<&'a str>,
     /// Issue に対応する開いた PR の番号。あれば、その PR のブランチで worktree を作る。
     pub pr: Option<u32>,
-    /// 前の Codex が残っているかもしれないフォルダ（#90）。重なる所には用意しない。別の端末では使わない。
-    pub guarded: &'a [PathBuf],
+    /// 重なる所には用意しない。別の端末では使わない。
+    pub guarded: &'a [GuardedDirs],
 }
 
 #[cfg(test)]

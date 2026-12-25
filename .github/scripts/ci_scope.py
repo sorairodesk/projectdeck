@@ -39,6 +39,8 @@ READERS: dict[str, tuple[str, ...]] = {
     "docs/lanes.md": ("deck-service",),
     # deck-service の tests/deploy.rs が deploy/tests/agent-sync.sh を動かし、その中で deploy/deckctl を使う。
     "deploy/": ("deck-service",),
+    # deck-service の tests/api/codex_start.rs も使う。
+    "crates/deck-agent/tests/codex_support/": ("deck-agent", "deck-service"),
     "evals/": ("deck-eval",),
     # deck-sources が組み込んで動かす（src/release.rs）。
     ".github/scripts/release_material.py": ("deck-sources",),

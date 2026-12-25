@@ -1,5 +1,5 @@
 //! Codex app-server の偽の子プロセス（外部通信なし）。`CliRuntime`・`ExecutorSession` を通して動かす。
-//! 試験用の時計・書込みの故障・writer 直前の仕掛けを持つ。
+//! 試験用の時計・書込みの故障・writer 直前の仕掛けを持つ。`deck-service` の `tests/api/codex_start.rs` も使う。
 
 #![allow(dead_code)]
 

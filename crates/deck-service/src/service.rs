@@ -82,6 +82,7 @@ pub(crate) mod dot_workers;
 mod dot_writes;
 mod drain;
 pub(crate) mod executor_guard;
+mod executor_start;
 pub use bot_control::ports::{
     HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost, RunObservation,
     RunSetup, UnwiredHandoffPort, UnwiredHostObserver,
@@ -549,6 +550,10 @@ pub struct Service {
     /// 前の起動が残した、まだいないと確かめていない Codex（`executor_guard.rs`、#90）。いちばん内側のロック。持った
     /// まま、ほかのロックを取らず、ファイルも見ない。
     executor_guards: Mutex<Vec<deck_store::NewExecutorBinding>>,
+    /// 今の起動が起こした Codex（`executor_guard.rs`）。いちばん内側のロック。持ったまま、ほかを呼ばない。
+    executors: Mutex<Vec<executor_guard::Held>>,
+    /// Codex を始める口（`executor_start.rs`）。入れるまでは、設定がないのと同じ。
+    codex: std::sync::OnceLock<crate::CodexPort>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
     diff_reads: Arc<tokio::sync::Semaphore>,
 }
@@ -711,7 +716,9 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         AgentError::DeliveryUnknown => {
             failed.with_approval_kind(deck_api::approval_kinds::DELIVERY_UNKNOWN)
         }
-        AgentError::NoSlot => failed.with_approval_kind(deck_api::approval_kinds::NO_SLOT),
+        AgentError::NoSlot => failed
+            .with_hint(ApiErrorHint::RetryLater)
+            .with_approval_kind(deck_api::approval_kinds::NO_SLOT),
         AgentError::SlotHeldIdle(_) => {
             failed.with_approval_kind(deck_api::approval_kinds::SLOT_HELD_IDLE)
         }
@@ -1170,6 +1177,8 @@ impl Service {
             bot: Default::default(),
             standby: deps.standby,
             executor_guards: Mutex::default(),
+            executors: Mutex::default(),
+            codex: std::sync::OnceLock::new(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
             )),
@@ -1547,7 +1556,10 @@ impl Service {
         // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
+        self.follow_executors(&events);
         self.record_events(&events);
+        self.hear_executors(runtime.drain_signals());
+        self.review_executors(runtime);
         let limits = runtime.drain_limits();
         lock(&self.track_attempts).hear_limits(&limits);
         self.note_limits(&limits);

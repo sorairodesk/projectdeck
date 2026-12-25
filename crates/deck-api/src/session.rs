@@ -15,7 +15,7 @@ use crate::{
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     ClaudeCode,
-    /// 過去に保存した Codex の紐づけを読むためだけに残す。新しくは起動しない。
+    /// 設定で入れたときだけ、利用者が始められる。始めた後の会話は、起こし直せない。
     Codex,
 }
 

@@ -324,7 +324,20 @@ pub fn cases() -> Vec<Case> {
                 prompt: Some("段1の分担を相談したい".into()),
                 model: Some("sonnet".into()),
                 effort: Some(Effort::Medium),
+                provider: None,
                 idempotency_key: IdempotencyKey("9b2d6c1e-start-0001".into()),
+            },
+        ),
+        case(
+            "start_session_request_codex",
+            StartSessionRequest {
+                role: SessionRole::Work,
+                target: BindingTarget::Project(ProjectId("project-deck".into())),
+                prompt: Some("README を直す".into()),
+                model: None,
+                effort: None,
+                provider: Some(Provider::Codex),
+                idempotency_key: IdempotencyKey("9b2d6c1e-start-0002".into()),
             },
         ),
         case(

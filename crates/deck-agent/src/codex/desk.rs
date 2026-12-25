@@ -12,8 +12,9 @@ use std::sync::Arc;
 use deck_api::{AgentSession, HostId, SessionId};
 
 use super::{
-    BinaryRefusal, CodexAppServerExecutor, CodexProfile, HostIsolationCheck, InputDirs,
-    KnownVersion, LaunchInputs, REQUIRED_CAPABILITIES, inspect_binary, render_config,
+    BinaryRefusal, CodexAppServerExecutor, CodexProfile, HostIsolationCheck, InputDirs, InputLayer,
+    InputRefusal, InputRefusalReason, KnownVersion, LaunchInputs, REQUIRED_CAPABILITIES,
+    inspect_binary, render_config,
 };
 use crate::{
     Executor, LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec, Supervision,
@@ -58,6 +59,50 @@ impl fmt::Display for CodexRefusal {
                 "{} を、本人だけが使えるフォルダとして用意できない",
                 path.display()
             ),
+        }
+    }
+}
+
+/// 起こす前の検査で断った理由。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexDenial {
+    pub why: LaunchPreparationError,
+    /// 断った入力の置き場所と名前。
+    pub inputs: Vec<InputRefusal>,
+}
+
+/// [`CodexDenial`] の文に名前を出す、断った入力の数。
+const SHOWN_INPUTS: usize = 5;
+
+impl fmt::Display for CodexDenial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.why.as_str())?;
+        if self.why == LaunchPreparationError::BinaryUnverified {
+            f.write_str(
+                "（実行ファイルが、Deck の起動のときから変わった。Deck を起動し直すと確かめ直す）",
+            )?;
+        }
+        for input in self.inputs.iter().take(SHOWN_INPUTS) {
+            let layer = match input.layer {
+                InputLayer::CodexHome => "CODEX_HOME",
+                InputLayer::Home => "HOME",
+                InputLayer::Project => "作業フォルダ",
+                InputLayer::MainWorktree => "作業フォルダの clone",
+                InputLayer::EtcCodex => ETC_CODEX,
+            };
+            let why = match input.reason {
+                InputRefusalReason::NotAllowed => "置いてよいと分かっていない",
+                InputRefusalReason::Symlink => "リンク",
+                InputRefusalReason::WrongKind => "ファイルかフォルダでない",
+                InputRefusalReason::Unreadable => "ないか、読めない",
+                InputRefusalReason::TooLarge => "数か大きさが上限を超えた",
+                InputRefusalReason::Mismatch => "中身が決めたものと違う",
+            };
+            write!(f, "、{layer} の {:?}（{why}）", input.name)?;
+        }
+        match self.inputs.len().saturating_sub(SHOWN_INPUTS) {
+            0 => Ok(()),
+            rest => write!(f, "、ほか {rest} 件"),
         }
     }
 }
@@ -131,23 +176,42 @@ impl CodexDesk {
         self.executor.clone()
     }
 
+    pub fn codex_home(&self) -> &Path {
+        &self.dirs.codex_home
+    }
+
+    pub fn version(&self) -> &'static str {
+        self.known.version
+    }
+
     /// `spec` を起こしてよいか。`config.toml` は [`Self::configure`] で書くので、違っていても断らない。起こすときに、
     /// もう一度全部を見る。
-    pub fn examine(&self, spec: &LaunchSpec) -> Result<LaunchInputs, LaunchPreparationError> {
+    pub fn examine(&self, spec: &LaunchSpec) -> Result<LaunchInputs, CodexDenial> {
+        let inputs = self.executor.inspect_launch(spec);
+        let refusals = inputs.iter().flat_map(|inputs| inputs.refusals.clone());
+        let refusals: Vec<_> = refusals.collect();
         let binary = self.executor.profile.binary.as_ref();
-        if !binary.is_some_and(|binary| binary.is_unchanged()) {
-            return Err(LaunchPreparationError::BinaryUnverified);
-        }
-        let prepared = self.executor.admit(&LaunchPreparationRequest {
-            spec,
-            kind: LaunchKind::Start,
-            supervision: self.supervision,
-            inputs: self.executor.inspect_launch(spec),
-            resume: None,
-        })?;
-        prepared
-            .inputs
-            .ok_or(LaunchPreparationError::ApprovalPolicyRejected)
+        let admitted = match binary.is_some_and(|binary| binary.is_unchanged()) {
+            false => Err(LaunchPreparationError::BinaryUnverified),
+            true => self.executor.admit(&LaunchPreparationRequest {
+                spec,
+                kind: LaunchKind::Start,
+                supervision: self.supervision,
+                inputs,
+                resume: None,
+            }),
+        };
+        let admitted = admitted.and_then(|prepared| {
+            let inputs = prepared.inputs;
+            inputs.ok_or(LaunchPreparationError::ApprovalPolicyRejected)
+        });
+        admitted.map_err(|why| CodexDenial {
+            why,
+            inputs: match why {
+                LaunchPreparationError::ApprovalPolicyRejected => refusals,
+                _ => Vec::new(),
+            },
+        })
     }
 
     /// `config.toml` を `spec` のものに書き直す。同時に動かす Codex は1つなので、前の会話の分は残さない。

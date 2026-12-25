@@ -394,6 +394,7 @@ pub fn chat_request(idea: &Idea, project: &ProjectId) -> StartSessionRequest {
         prompt: Some(prompt),
         model: None,
         effort: None,
+        provider: None,
         idempotency_key: IdempotencyKey(key),
     }
 }

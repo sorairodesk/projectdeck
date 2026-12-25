@@ -19,7 +19,10 @@ pub(crate) async fn open_queue(devices: Devices) -> (Harness, Router) {
 }
 
 /// 作業を承認なしに始められる dot と、Todo の Track（#1・#2）がある Harness。
-async fn open_queue_with(devices: Devices, idle_stop_secs: Option<u32>) -> (Harness, Router) {
+pub(crate) async fn open_queue_with(
+    devices: Devices,
+    idle_stop_secs: Option<u32>,
+) -> (Harness, Router) {
     let h = harness_full(MemoryStore::default(), None, true, idle_stop_secs, devices);
     h.service.poll_works().unwrap();
     let create = CreateCoordinatorRequest {
@@ -1553,8 +1556,18 @@ async fn an_automatic_start_waits_for_a_guarded_folder() {
 #[tokio::test]
 async fn an_automatic_start_waits_for_work_on_codex() {
     use crate::{codex_messages::as_codex, limit_move::in_state};
-    let claude = [None, Some(SessionState::Idle), Some(SessionState::Working)];
-    for claude in claude {
+    use SessionState::{Idle, WaitingPermission, Working};
+    // Claude の会話（なければ `None`）と、それより新しい Codex の会話。
+    let cases = [
+        (None, Working),
+        (None, Idle),
+        (Some(Idle), Working),
+        (Some(Idle), WaitingPermission),
+        (Some(Idle), Idle),
+        (Some(Working), Working),
+    ];
+    for (claude, codex) in cases {
+        let case = format!("{claude:?} {codex:?}");
         let with_claude = claude == Some(SessionState::Working);
         let h = harness_built(MemoryStore::default(), None, true, None);
         h.service.poll_works().unwrap();
@@ -1562,6 +1575,7 @@ async fn an_automatic_start_waits_for_work_on_codex() {
         let track = card_of(&h.state().await, 1).track.id;
         let mut open = Vec::new();
         for k in ["claude", "codex"] {
+            h.advance(1);
             let id = h.start(SessionRole::Work, k).await.session.id;
             h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
                 target: BindingTarget::Track(track.clone()),
@@ -1569,8 +1583,7 @@ async fn an_automatic_start_waits_for_work_on_codex() {
             })]);
             open.push(id);
         }
-        // Codex の方を新しくして、動かしておく。
-        h.emit(vec![as_codex(&open[1], SessionState::Working)]);
+        h.emit(vec![as_codex(&open[1], codex)]);
         match claude {
             Some(state) => h.emit(vec![in_state(&open[0], state)]),
             None => h.service.close_session(&open[0]).map(drop).unwrap(),
@@ -1590,7 +1603,7 @@ async fn an_automatic_start_waits_for_work_on_codex() {
         assert_eq!(
             (told == 1, auto.started.is_some()),
             (with_claude, with_claude),
-            "{claude:?}"
+            "{case}"
         );
         if with_claude {
             continue;
@@ -1600,8 +1613,8 @@ async fn an_automatic_start_waits_for_work_on_codex() {
         h.service.start_ready_tracks().unwrap();
         // 手の空いた Claude が残っていれば、続きはそこへ送る。
         let resumed = usize::from(claude.is_some());
-        assert_eq!(of(&open[0]), resumed, "{claude:?}");
-        assert_eq!(starts(&h, "続きの作業").len(), 1 - resumed, "{claude:?}");
+        assert_eq!(of(&open[0]), resumed, "{case}");
+        assert_eq!(starts(&h, "続きの作業").len(), 1 - resumed, "{case}");
     }
 }
 

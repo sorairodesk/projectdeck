@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use deck_agent::{
-    AgentRuntime, CliLauncher, CliRuntime, CodexDesk, CodexSetup, KNOWN_VERSIONS, PoolLimits,
-    ProcessPool, RoutedRuntime, Supervision, inspect_binary,
+    AgentRuntime, CliLauncher, CliRuntime, CodexDenial, CodexDesk, CodexRefusal, CodexSetup,
+    KNOWN_VERSIONS, LaunchSpec, PoolLimits, ProcessPool, RoutedRuntime, Supervision,
+    inspect_binary,
 };
-use deck_api::HostId;
+use deck_api::{AgentSession, HostId, SessionId, approval_kinds};
 use serde::Deserialize;
 
 /// Codex の実行ファイルを書くファイル。設定のファイルと同じフォルダに置く。
@@ -117,17 +118,75 @@ pub fn load_codex(config_path: &Path) -> Result<Option<CodexSettings>, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Codex を使えるか。
-#[derive(Debug, Clone)]
-pub enum CodexPort {
-    /// 設定がない。
-    Off,
-    /// 設定はあるが、使えない。
-    Refused(String),
-    Ready(Arc<CodexDesk>),
+/// 会話を始めるときに使う、[`CodexDesk`] の口。
+pub trait CodexGate: Send + Sync {
+    /// `spec` を起こしてよいか。返すのは、確かめた入力のハッシュ。
+    fn examine(&self, spec: &LaunchSpec) -> Result<String, CodexDenial>;
+    /// Codex の設定を `spec` のものに書き直す。
+    fn configure(&self, spec: &LaunchSpec) -> std::io::Result<()>;
+    /// 起こす前に残す、セッションの記録。
+    fn record(&self, spec: &LaunchSpec, id: SessionId, host: HostId) -> AgentSession;
+    fn codex_home(&self) -> &Path;
+    fn version(&self) -> &str;
 }
 
-impl CodexPort {
+impl CodexGate for CodexDesk {
+    fn examine(&self, spec: &LaunchSpec) -> Result<String, CodexDenial> {
+        CodexDesk::examine(self, spec).map(|inputs| inputs.sha256)
+    }
+
+    fn configure(&self, spec: &LaunchSpec) -> std::io::Result<()> {
+        CodexDesk::configure(self, spec)
+    }
+
+    fn record(&self, spec: &LaunchSpec, id: SessionId, host: HostId) -> AgentSession {
+        CodexDesk::record(self, spec, id, host)
+    }
+
+    fn codex_home(&self) -> &Path {
+        CodexDesk::codex_home(self)
+    }
+
+    fn version(&self) -> &str {
+        CodexDesk::version(self)
+    }
+}
+
+/// Codex を使えるか。
+#[derive(Debug)]
+pub enum CodexPort<G: ?Sized = dyn CodexGate> {
+    /// 設定がない。
+    Off,
+    /// 設定はあるが、使えない。`kind` は [`approval_kinds`] の名前。
+    Refused {
+        why: String,
+        kind: &'static str,
+    },
+    Ready(Arc<G>),
+}
+
+impl<G: ?Sized> CodexPort<G> {
+    fn refused(why: impl Into<String>) -> Self {
+        Self::Refused {
+            why: why.into(),
+            kind: approval_kinds::APPROVAL_POLICY_REJECTED,
+        }
+    }
+}
+
+impl CodexPort<CodexDesk> {
+    /// [`crate::Service::enable_codex`] に渡す形。
+    pub fn gate(&self) -> CodexPort {
+        match self {
+            Self::Off => CodexPort::Off,
+            Self::Refused { why, kind } => CodexPort::Refused {
+                why: why.clone(),
+                kind,
+            },
+            Self::Ready(desk) => CodexPort::Ready(desk.clone()),
+        }
+    }
+
     /// 起動のときに1回、`data_dir` を1つのサービスだけが使うと決まってから呼ぶ。
     pub fn open(
         settings: &Result<Option<CodexSettings>, String>,
@@ -139,13 +198,13 @@ impl CodexPort {
         let settings = match settings {
             Ok(None) => return Self::Off,
             Ok(Some(settings)) => settings,
-            Err(error) => return Self::Refused(error.clone()),
+            Err(error) => return Self::refused(error.clone()),
         };
         if standby {
-            return Self::Refused("待機の起動".into());
+            return Self::refused("待機の起動");
         }
         if limits.max_live_processes.is_some_and(|max| max <= MAX_LIVE) {
-            return Self::Refused("max_live_processes が、Claude の枠を残せない数".into());
+            return Self::refused("max_live_processes が、Claude の枠を残せない数");
         }
         let desk = CodexDesk::open(CodexSetup {
             program: settings.program.clone(),
@@ -158,7 +217,11 @@ impl CodexPort {
         });
         match desk {
             Ok(desk) => Self::Ready(Arc::new(desk)),
-            Err(why) => Self::Refused(why.to_string()),
+            Err(why @ CodexRefusal::Binary(_)) => Self::Refused {
+                why: why.to_string(),
+                kind: approval_kinds::BINARY_UNVERIFIED,
+            },
+            Err(why) => Self::refused(why.to_string()),
         }
     }
 }
@@ -267,7 +330,7 @@ mod tests {
         };
         assert!(matches!(open(&Ok(None), false, None), CodexPort::Off));
         let broken = open(&Err("読めない".into()), false, None);
-        assert!(matches!(broken, CodexPort::Refused(why) if why == "読めない"));
+        assert!(matches!(broken, CodexPort::Refused { why, .. } if why == "読めない"));
         for (standby, max, why) in [
             (false, None, "隔離"),
             (true, None, "待機"),
@@ -276,7 +339,7 @@ mod tests {
         ] {
             let port = open(&Ok(Some(settings.clone())), standby, max);
             assert!(
-                matches!(&port, CodexPort::Refused(found) if found.contains(why)),
+                matches!(&port, CodexPort::Refused { why: found, .. } if found.contains(why)),
                 "{port:?}"
             );
         }
