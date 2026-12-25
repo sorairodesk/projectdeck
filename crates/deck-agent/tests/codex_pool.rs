@@ -2,18 +2,20 @@
 
 mod codex_support;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codex_support::*;
 use deck_agent::fake::FakeCliLauncher;
 use deck_agent::{
-    AgentError, AgentRuntime, CliRuntime, LaunchSpec, PoolLimits, ProcessPool, RoutedRuntime,
-    StartFrom,
+    AgentError, AgentRuntime, CliRuntime, FencedWhy, LaunchSpec, PoolLimits, ProcessPool,
+    RemoteHost, RoutedRuntime, SshKeys, StartFrom, StartedBy,
 };
 use deck_api::{DeckEvent, HostId, SessionId, SessionState};
 use serde_json::json;
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -21,6 +23,8 @@ struct Bench {
     pool: ProcessPool<RoutedRuntime>,
     launcher: Launcher,
     clock: Arc<AtomicI64>,
+    /// 次に時刻を見るときに、1回だけ呼ぶ。
+    on_clock: Arc<Mutex<Option<Hook>>>,
     events: Vec<DeckEvent>,
 }
 
@@ -45,21 +49,33 @@ impl Bench {
             idle_stop_secs: Some(100),
         };
         let time = Arc::clone(&clock);
+        let on_clock = Arc::new(Mutex::new(None::<Hook>));
+        let hook = Arc::clone(&on_clock);
         let routed = RoutedRuntime::new(Box::new(claude), Box::new(codex));
         let pool = ProcessPool::new(routed, limits, host())
-            .with_clock(move || ts(time.load(SeqCst)))
+            .with_clock(move || {
+                if let Some(hook) = hook.lock().unwrap().take() {
+                    hook();
+                }
+                ts(time.load(SeqCst))
+            })
             .with_codex_max_live(codex_max);
         Self {
             pool,
             launcher,
             clock,
+            on_clock,
             events: Vec::new(),
         }
     }
 
     /// 作業中の Claude（`busy`）か、手の空いた Claude。順番待ちになったら `false`。
     fn claude(&mut self, busy: bool) -> (SessionId, bool) {
-        let mut spec = LaunchSpec::work("/work");
+        self.claude_in("/work", busy)
+    }
+
+    fn claude_in(&mut self, cwd: &str, busy: bool) -> (SessionId, bool) {
+        let mut spec = LaunchSpec::work(cwd);
         spec.prompt = busy.then(|| "go".into());
         let started = self.pool.start(spec).unwrap();
         (started.id, started.pid != 0)
@@ -308,7 +324,158 @@ fn an_idle_codex_is_never_stopped_by_deck() {
     assert!(b.pool.can_run_now(&codex));
 }
 
-/// p4：bot の停止は、手の空いた Codex に終わりを頼むだけで、「止めた」とは答えない。
+/// 終わる途中の Codex のフォルダでは、止めてあった Claude も、枠を待っていた Claude も、新しい Claude も起きない。消えたら
+/// 起きる。別のフォルダの Claude は、待たせも追い越されもしない。
+#[test]
+fn no_claude_wakes_in_the_folder_of_a_codex_that_is_ending() {
+    let mut b = Bench::new(Some(4), 1);
+    let inside = format!("{}/sub", work());
+    let (stopped, _) = b.claude_in(&inside, false);
+    b.clock.fetch_add(60, SeqCst);
+    assert!(b.pool.park(&stopped));
+    let (codex, world) = b.codex(None);
+    // 動いている間は、同じフォルダで一緒に動ける。
+    b.pool.send(&stopped, "先に").unwrap();
+    b.claude(true);
+    b.claude(true);
+    let (waiting, runs) = b.claude_in(work(), true);
+    assert!(!runs);
+    let (elsewhere, runs) = b.claude(true);
+    assert!(!runs);
+
+    world.descendants_alive.store(true, SeqCst);
+    world.crash();
+    b.wait(&codex, SessionState::Interrupted);
+    let mut fresh = LaunchSpec::work(work());
+    fresh.prompt = Some("go".into());
+    let refused = AgentError::Fenced(FencedWhy::Reclaiming);
+    assert_eq!(b.pool.start(fresh.clone()).unwrap_err(), refused);
+    // 場所が空くと、順番が後でも、別のフォルダのものが起きる。
+    b.pool.close(&stopped).unwrap();
+    b.wait(&elsewhere, SessionState::Working);
+    assert_eq!(b.states(&waiting), [SessionState::Queued]);
+
+    world.descendants_alive.store(false, SeqCst);
+    b.wait(&codex, SessionState::Failed);
+    b.wait(&waiting, SessionState::Working);
+}
+
+/// 止めてあった会話への発言は、断ってから、消えた後にもう一度送れば届く。
+#[test]
+fn a_message_to_a_stopped_claude_is_refused_until_the_codex_is_gone() {
+    let mut b = Bench::new(None, 1);
+    let (stopped, _) = b.claude_in(work(), false);
+    b.clock.fetch_add(60, SeqCst);
+    assert!(b.pool.park(&stopped));
+    let (codex, world) = b.crashed();
+    let refused = AgentError::Fenced(FencedWhy::Reclaiming);
+    assert_eq!(b.pool.send(&stopped, "x").unwrap_err(), refused);
+    assert_eq!(b.pool.send_now(&stopped, "x", &[]).unwrap_err(), refused);
+    assert_eq!(b.pool.parked_sessions(), std::slice::from_ref(&stopped));
+    assert!(!refused.to_string().contains("bot_pause"), "{refused}");
+    // 別の端末の同じパスは、別のフォルダ。
+    let mut far = LaunchSpec::work(work());
+    far.remote = Some(RemoteHost {
+        host: HostId("far".into()),
+        ssh: "far".into(),
+        program: "/claude".into(),
+        keys: SshKeys::default(),
+    });
+    b.pool.start(far).unwrap();
+    world.descendants_alive.store(false, SeqCst);
+    b.wait(&codex, SessionState::Failed);
+    assert!(!b.pool.send(&stopped, "x").unwrap().queued);
+}
+
+/// Claude の枠を空けている間に Codex が落ちても、そのフォルダでは起こさない。
+#[test]
+fn a_codex_that_crashes_while_room_is_made_keeps_its_folder() {
+    for queued in [false, true] {
+        let mut b = Bench::new(Some(2), 1);
+        let (stopped, _) = b.claude_in(work(), false);
+        b.clock.fetch_add(60, SeqCst);
+        assert!(b.pool.park(&stopped));
+        let (codex, world) = b.codex(None);
+        let (idle, _) = b.claude(false);
+        // 手が空いたばかりの会話は止めないので、順番待ちになる。
+        let behind = queued.then(|| {
+            assert!(b.pool.send(&stopped, "x").unwrap().queued);
+            b.claude(true).0
+        });
+        b.clock.fetch_add(10, SeqCst);
+        *b.on_clock.lock().unwrap() = Some(Box::new(move || {
+            world.descendants_alive.store(true, SeqCst);
+            world.crash();
+            std::thread::sleep(100 * MS);
+        }));
+        match &behind {
+            Some(behind) => {
+                b.drain();
+                // 空けた枠は、同じ回に、後ろの別のフォルダのものが使う。
+                assert_eq!(b.states(behind).last(), Some(&SessionState::Working));
+            }
+            None => {
+                let refused = AgentError::Fenced(FencedWhy::Reclaiming);
+                assert_eq!(b.pool.send(&stopped, "x").unwrap_err(), refused);
+            }
+        }
+        b.wait(&codex, SessionState::Interrupted);
+        // 枠は空けたが、使っていない。
+        assert!(b.pool.parked_sessions().contains(&idle), "{queued}");
+        let mut live = b.pool.live_sessions();
+        live.retain(|id| *id != codex);
+        if let Some(behind) = behind {
+            // 順番を待っているものも、続けられる会話に入る。
+            live.retain(|id| *id != behind);
+            assert_eq!(live, std::slice::from_ref(&stopped));
+            assert_eq!(b.states(&stopped).last(), Some(&SessionState::Queued));
+        } else {
+            assert_eq!(live, []);
+        }
+    }
+}
+
+/// 予約の前に見る口は、起こすときと同じ理由で断り、枠を空け、起こさない。
+#[test]
+fn asking_for_room_does_all_but_the_start() {
+    let mut b = Bench::new(Some(2), 1);
+    b.claude(true);
+    let (idle, _) = b.claude(false);
+    let mut ask = spec(None);
+    ask.cwd = Default::default();
+    assert_eq!(b.pool.codex_room(&ask).unwrap_err(), AgentError::NoSlot);
+    b.clock.fetch_add(10, SeqCst);
+    assert_eq!(b.pool.codex_room(&ask), Ok(()));
+    assert_eq!(b.pool.parked_sessions(), [idle]);
+    assert_eq!(b.launcher.launches.load(SeqCst), 0);
+    let (codex, _) = b.codex(None);
+    let held = AgentError::SlotHeldIdle(vec![codex.clone()]);
+    assert_eq!(b.pool.codex_room(&ask).unwrap_err(), held);
+    ask.session_id = Some(codex);
+    let refused = b.pool.codex_room(&ask).unwrap_err().to_string();
+    assert!(refused.contains("もう持っている"), "{refused}");
+    let mut b = Bench::new(None, 0);
+    let refused = b.pool.codex_room(&spec(None)).unwrap_err();
+    assert_eq!(refused, AgentError::CodexDisabled);
+}
+
+/// bot の停止は、利用者が始めた Codex を終わらせない（続きから起こせないため）。
+#[test]
+fn stopping_the_bot_leaves_the_users_codex() {
+    let mut b = Bench::new(None, 1);
+    let mut users = spec(None);
+    users.started_by = StartedBy::Manual;
+    let (started, events) = start_ready(&mut b.pool, users).unwrap();
+    b.events.extend(events);
+    b.wait(&started.id, SessionState::Idle);
+    b.clock.fetch_add(60 * 60, SeqCst);
+    assert_eq!(b.pool.stop_if_idle(&started.id, 60), Ok(false));
+    std::thread::sleep(50 * MS);
+    b.drain();
+    assert_eq!(b.states(&started.id).last(), Some(&SessionState::Idle));
+}
+
+/// p4：bot の停止は、bot が始めた、手の空いた Codex に終わりを頼むだけで、「止めた」とは答えない。
 #[test]
 fn stopping_an_idle_codex_ends_it_later() {
     let mut b = Bench::new(None, 1);

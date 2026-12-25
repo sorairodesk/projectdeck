@@ -139,6 +139,11 @@ impl AgentRuntime for Side {
         self.log("interrupt");
         Ok(())
     }
+    fn codex_room(&mut self, _: &LaunchSpec) -> Result<(), AgentError> {
+        self.log("codex_room");
+        Ok(())
+    }
+
     fn begin_close(&mut self, _: &SessionId) -> Result<(), AgentError> {
         self.log("begin_close");
         Ok(())
@@ -444,6 +449,11 @@ fn every_call_reaches_the_side_of_its_session() {
         seen.push(name);
         call(&mut runtime);
         assert_eq!(taken(), [("claude", name)]);
+    }
+    seen.push("codex_room");
+    for (route, side) in [(CLAUDE, "claude"), (CODEX, "codex")] {
+        runtime.codex_room(&spec("y", route)).unwrap();
+        assert_eq!(taken(), [(side, "codex_room")]);
     }
     // 足した関数を振り分け忘れると、既定の実装（何もしない）になる。
     let source = include_str!("../src/base.rs");

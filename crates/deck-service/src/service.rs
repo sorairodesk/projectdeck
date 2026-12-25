@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use deck_agent::{
-    AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom, StartedBy, WeeklyPicker,
+    AgentError, AgentRuntime, FencedWhy, IdeaDrafter, LaunchSpec, StartFrom, StartedBy,
+    WeeklyPicker,
 };
 use deck_api::*;
 use deck_sources::{
@@ -704,6 +705,9 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
     };
     let failed = api_error(kind, error.to_string());
     match error {
+        AgentError::Fenced(FencedWhy::Reclaiming) => failed
+            .with_hint(ApiErrorHint::RetryLater)
+            .with_approval_kind(deck_api::approval_kinds::RECLAIMING),
         AgentError::DeliveryUnknown => {
             failed.with_approval_kind(deck_api::approval_kinds::DELIVERY_UNKNOWN)
         }

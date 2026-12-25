@@ -51,6 +51,11 @@ pub struct CodexSettings {
     pub ignored: Vec<String>,
 }
 
+/// 欄の名前。`名前=値` とまとめて書き間違えたときに、値を出さない。
+fn shown(name: &str) -> &str {
+    name.split('=').next().unwrap_or_default()
+}
+
 impl CodexSettings {
     fn read(text: &str) -> Result<Self, String> {
         // 誤りの文には、書いた値が入ることがある。
@@ -62,20 +67,21 @@ impl CodexSettings {
             return Err("program は絶対パスで書く".into());
         }
         for (name, value) in &file.env {
+            let shown = shown(name);
             if !ENV_NAMES.contains(&name.as_str()) {
                 return Err(format!(
-                    "env に書けるのは {} だけ: {name:?}",
+                    "env に書けるのは {} だけ: {shown:?}",
                     ENV_NAMES.join("・")
                 ));
             }
             if value.chars().any(char::is_control) {
-                return Err(format!("env の {name} に制御文字がある"));
+                return Err(format!("env の {shown} に制御文字がある"));
             }
         }
         Ok(Self {
             program: file.program,
             env: file.env.into_iter().collect(),
-            ignored: file.unknown.into_keys().collect(),
+            ignored: file.unknown.keys().map(|name| shown(name).into()).collect(),
         })
     }
 
@@ -195,8 +201,15 @@ mod tests {
         let env = [("LANG", "C.UTF-8"), ("PATH", "/bin")];
         assert_eq!(read.env, env.map(|(k, v)| (k.to_string(), v.to_string())));
         assert_eq!(read.ignored, ["later"]);
-        let secret = r#"{"program": "/c", "env": "KEY=secret"}"#;
-        assert!(!CodexSettings::read(secret).unwrap_err().contains("secret"));
+        for text in [
+            r#"{"program": "/c", "env": "KEY=secret"}"#,
+            r#"{"program": "/c", "env": {"KEY=secret": ""}}"#,
+        ] {
+            let error = CodexSettings::read(text).unwrap_err();
+            assert!(!error.contains("secret"), "{error}");
+        }
+        let read = CodexSettings::read(r#"{"program": "/c", "KEY=secret": ""}"#).unwrap();
+        assert_eq!(read.ignored, ["KEY"]);
         for (text, why) in [
             (r#"{}"#, "program"),
             (r#"{"program": "codex"}"#, "絶対パス"),

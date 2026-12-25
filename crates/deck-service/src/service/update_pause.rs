@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 
 use deck_agent::{
-    AgentError, AgentRuntime, ImageInput, PauseKind, PauseStop, PauseView, StartedBy,
+    AgentError, AgentRuntime, FencedWhy, ImageInput, PauseKind, PauseStop, PauseView, StartedBy,
 };
 use deck_api::*;
 use deck_store::{QueueTarget, StoredState};
@@ -1033,7 +1033,7 @@ impl Service {
         self.pump_locked(runtime);
         match sent {
             Ok(_) => Outcome::Asked,
-            Err(AgentError::Fenced(_)) if !self.bot_running() => {
+            Err(AgentError::Fenced(why)) if why != FencedWhy::Reclaiming && !self.bot_running() => {
                 Outcome::Later(Some(Blocked::BotStopped))
             }
             Err(AgentError::Fenced(_) | AgentError::BotWorkUnrecorded(_)) => {

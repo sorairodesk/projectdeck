@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use deck_agent::{FencedWhy, both_paths, overlaps};
 use deck_api::*;
 use deck_store::{NewExecutorBinding, StoreError};
 
@@ -17,9 +18,9 @@ use super::{Inner, Service, batch, conflict, is_ended, lock, restart_record};
 /// 守っている作業フォルダを使おうとしたときの断り。
 const GUARDED: &str = "この作業フォルダを使っていた前の Codex が、まだ終わったと確かめられないので始められない。確かめられたら始められる（PC を再起動すると確かめられる）";
 
-/// 守りの断りか。待てば始められるので、順番待ちはやめない（`start_gate.rs`）。
+/// 守りの断りか。待てば始められるので、順番待ちはやめない（`start_gate.rs`）。終わる途中の Codex のフォルダも入る。
 pub(super) fn is_guard_refusal(message: &str) -> bool {
-    message == GUARDED
+    message == GUARDED || message == FencedWhy::Reclaiming.to_string()
 }
 
 /// 前の実行が残した、もう続きを送れない会話か。Codex の会話は起こし直せない。
@@ -33,31 +34,6 @@ pub(crate) fn refuse_guarded(guarded: &[PathBuf], dir: &Path) -> Result<(), Stri
         true => Err(GUARDED.into()),
         false => Ok(()),
     }
-}
-
-/// `dir` が、`dirs` のどれかと同じか、その中か、その外側か。
-fn overlaps(dirs: &[PathBuf], dir: &Path) -> bool {
-    if dirs.is_empty() {
-        return false;
-    }
-    let ours = both_paths(dir);
-    dirs.iter().any(|theirs| {
-        ours.iter()
-            .any(|ours| ours.starts_with(theirs) || theirs.starts_with(ours))
-    })
-}
-
-/// 書いてあるパスと、リンクをたどったパス。まだないフォルダは、ある親までたどる。
-fn both_paths(dir: &Path) -> [PathBuf; 2] {
-    let real = dir.ancestors().find_map(|found| {
-        let real = std::fs::canonicalize(found).ok()?;
-        let rest = dir.strip_prefix(found).ok()?;
-        Some(match rest.as_os_str().is_empty() {
-            true => real,
-            false => real.join(rest),
-        })
-    });
-    [dir.to_path_buf(), real.unwrap_or_else(|| dir.to_path_buf())]
 }
 
 impl Service {
@@ -270,6 +246,16 @@ pub(super) mod tests {
         lock(&service.executor_guards).push(binding(&real.join("sub"), Some(&root.join("tree"))));
         assert!(service.is_guarded(&root.join("tree/x")));
         assert!(!service.is_guarded(&root.join("other")));
+    }
+
+    /// 終わる途中の Codex のフォルダも、待てば始められる断りにする。
+    #[test]
+    fn a_folder_of_an_ending_codex_waits_like_a_guard() {
+        let refused =
+            super::super::agent_error(deck_agent::AgentError::Fenced(FencedWhy::Reclaiming));
+        assert!(is_guard_refusal(&refused.message));
+        let wait = super::super::start_gate::wait_of_refusal(&refused.message);
+        assert_eq!(wait, Some(StartWait::Folder));
     }
 
     /// 作業フォルダを用意する部品には、守っているフォルダを渡す。そこで断られたら、待てば始められる断りにする。
