@@ -39,6 +39,10 @@ pub struct QueuedMessage {
     /// 知らない値は、書き直しも送り直しもできないものとして扱う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// `state` のわけ。`rejected` なら相手が断った文（秘密を伏せ、短く切ったもの）、`unknown` なら理由の名前
+    /// （`service_stopped` など）。画面は、知らない名前を「届いたか分からない」とだけ見せる。わけがなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// [`QueuedMessage::state`] の値。
@@ -126,17 +130,17 @@ mod tests {
     fn a_waiting_message_keeps_the_shape_older_clients_read() {
         let old = r#"{"id":"q1","text":"続けて","queued_at":"2026-12-01T09:30:00Z"}"#;
         let waiting: QueuedMessage = serde_json::from_str(old).unwrap();
-        assert_eq!(waiting.state, None);
+        assert_eq!((&waiting.state, &waiting.reason), (&None, &None));
         assert_eq!(serde_json::to_string(&waiting).unwrap(), old);
 
         let unknown = QueuedMessage {
             state: Some(queued_states::UNKNOWN.into()),
+            reason: Some("service_stopped".into()),
             ..waiting
         };
-        assert_eq!(
-            serde_json::to_value(&unknown).unwrap()["state"],
-            queued_states::UNKNOWN
-        );
+        let shown = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(shown["state"], queued_states::UNKNOWN);
+        assert_eq!(shown["reason"], "service_stopped");
         let id = QueuedMessageId("a/b".into());
         assert_eq!(
             queue_paths::resend(&id),

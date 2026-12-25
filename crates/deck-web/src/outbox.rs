@@ -365,6 +365,7 @@ mod tests {
             text: format!("{id} の文"),
             queued_at: deck_api::Timestamp::from_unix_secs(1_764_000_000).unwrap(),
             state: None,
+            reason: None,
         };
         let ids = |list: Vec<QueuedMessage>| list.into_iter().map(|m| m.id.0).collect::<Vec<_>>();
         let shown = [message("a"), message("b")];

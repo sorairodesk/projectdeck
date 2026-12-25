@@ -70,6 +70,7 @@ fn view(record: QueuedRecord) -> QueuedMessage {
         text: record.text,
         queued_at: record.queued_at,
         state: None,
+        reason: None,
     }
 }
 
@@ -121,6 +122,7 @@ fn bot_view(bot: BotMessage) -> QueuedMessage {
         text: bot.message.text,
         queued_at: bot.message.queued_at,
         state: None,
+        reason: None,
     }
 }
 
