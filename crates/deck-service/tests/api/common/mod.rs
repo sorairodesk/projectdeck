@@ -90,6 +90,8 @@ pub struct RuntimeState {
     pub stuck: Vec<SessionId>,
     /// 閉じている間に、一時停止で止まったと知らせるもの。
     pub stops_on_close: Vec<PauseStop>,
+    /// 置き忘れの裏の作業を止めるよう頼まれた回数。
+    pub leftover_asks: usize,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -145,6 +147,11 @@ impl AgentRuntime for TestRuntime {
 
     fn left_nothing(&self, id: &SessionId) -> bool {
         self.0.lock().unwrap().fake.left_nothing(id)
+    }
+
+    fn stop_leftover(&mut self) -> bool {
+        self.0.lock().unwrap().leftover_asks += 1;
+        false
     }
 
     fn background_sessions(&self) -> Vec<SessionId> {

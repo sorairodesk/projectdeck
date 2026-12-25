@@ -389,6 +389,42 @@ async fn a_message_waiting_for_room_replaces_the_continuation() {
     assert_eq!((sent_to(&h, &id, "先にこれ"), asked(&h, &id)), (1, 0));
 }
 
+/// 作業フォルダの守りで起こせない作業は待たせ、起こせないのに、ほかの会話の裏の作業を止めて場所を空けさせない（#90）。
+#[tokio::test]
+async fn work_in_a_guarded_folder_asks_for_no_room() {
+    const FOLDER: &str = "/tmp/deck-guarded";
+    for (folder, waits) in [(FOLDER, true), ("/tmp/deck-test-x", false)] {
+        let mut store = MemoryStore::default();
+        crate::executor_guards::leave_codex_in(&mut store, FOLDER);
+        let (h, app) = crate::limit_move::deck_over(store, ALONE, 4, None).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let id = started(&h, &app, 1, "opus").await;
+        stop_by_limit(&h, &id, "t1");
+        look(&h);
+        // 前の実行のものになった会話。
+        let closed = h.runtime.0.lock().unwrap().fake.close(&id);
+        closed.unwrap();
+        let DeckEvent::SessionUpdated(mut left) = in_state(&id, SessionState::Unknown) else {
+            unreachable!()
+        };
+        left.cwd = Some(folder.into());
+        h.emit(vec![DeckEvent::SessionUpdated(left)]);
+        h.runtime.0.lock().unwrap().no_room = true;
+        h.advance(BACK);
+        for _ in 0..3 {
+            h.advance(600);
+            look(&h);
+        }
+        let asks = h.runtime.0.lock().unwrap().leftover_asks;
+        assert_eq!(asks == 0, waits, "{folder}");
+        assert_eq!(states(&h).await, [LimitStopState::Waiting], "{folder}");
+        h.runtime.0.lock().unwrap().no_room = false;
+        h.advance(600);
+        look(&h);
+        assert_eq!(asked(&h, &id), usize::from(!waits), "{folder}");
+    }
+}
+
 /// 戻るのが24時間より先の枠切れは、その場で続けないと決め、今までどおり失敗と知らせる。カードにも `deck_state` にも、
 /// 続けるとは出さない。
 #[tokio::test]

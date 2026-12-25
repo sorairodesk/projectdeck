@@ -141,6 +141,12 @@ impl Service {
         refuse_guarded(&self.guarded_dirs(), dir).map_err(guard_refusal)
     }
 
+    /// この会話を起こし直そうとすると、作業フォルダの守りで断られるか。別の端末のフォルダは守りの外。
+    pub(super) fn held_by_guard(&self, session: &AgentSession) -> bool {
+        let guarded = |cwd: &String| self.is_guarded(Path::new(cwd));
+        session.cwd.as_ref().is_some_and(guarded) && !self.is_remote(&session.id)
+    }
+
     /// このセッションの作業フォルダを守っているか。
     pub(super) fn guards_session(&self, id: &SessionId) -> bool {
         lock(&self.executor_guards).iter().any(|g| g.session == *id)
@@ -307,5 +313,56 @@ pub(super) mod tests {
         let refused = start("k2");
         assert_eq!(refused.message, GUARDED);
         assert_eq!(refused.hint, Some(ApiErrorHint::RetryLater));
+    }
+
+    /// 渡す前に見たあとで守りに入っても、PR の知らせは「まだ渡していない」と返し、鍵も残さない。
+    #[test]
+    fn a_notice_refused_by_a_guard_is_not_sent() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let id = super::super::checkpoints::tests::work_session(&service, folder.path());
+        lock(&service.runtime).close(&id).unwrap();
+        let mut left = service.owned_session(&id).unwrap();
+        left.state = SessionState::Unknown;
+        let now = service.clock.now();
+        service
+            .record(
+                &mut lock(&service.inner),
+                now,
+                DeckEvent::SessionUpdated(left),
+            )
+            .unwrap();
+        let request = SendRequest {
+            text: "知らせ".into(),
+            attachments: Vec::new(),
+            interrupt: false,
+            idempotency_key: IdempotencyKey("n".into()),
+        };
+        guard(&service, folder.path());
+        assert!(!service.send_pr_notice(&id, &request, &[]).unwrap());
+        lock(&service.executor_guards).clear();
+        assert!(service.send_pr_notice(&id, &request, &[]).unwrap());
+    }
+
+    /// 別の端末の会話のフォルダは、パスが同じでも守りの外。
+    #[test]
+    fn a_folder_on_another_device_is_not_held() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let mut service = super::super::checkpoints::tests::service(home.path());
+        let id = super::super::checkpoints::tests::work_session(&service, folder.path());
+        let session = service.owned_session(&id).unwrap();
+        assert!(!service.held_by_guard(&session));
+        guard(&service, folder.path());
+        assert!(service.held_by_guard(&session));
+        service.devices = crate::Devices::in_memory(vec![crate::DeviceSettings {
+            id: session.host.clone(),
+            name: "ノート".into(),
+            kind: DeviceKind::Mac,
+            remote: None,
+            mounts: Vec::new(),
+        }]);
+        assert!(!service.held_by_guard(&session));
     }
 }

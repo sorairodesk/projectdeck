@@ -1548,6 +1548,16 @@ async fn an_automatic_start_waits_for_a_guarded_folder() {
     assert_eq!(starts(&h, "続きの作業").len(), 1);
 }
 
+/// Issue の Track を、待つ順の先頭にする。
+async fn put_first(h: &Harness, issue: u32) {
+    let first = UpdateTrackRequest {
+        priority: Some(Priority::P1),
+        ..track_change("first")
+    };
+    let path = format!("/v2/tracks/{}", track_id(h, issue).await);
+    let _: Track = read(h.post(&path, &first).await).await;
+}
+
 /// 守っている作業フォルダの作業が先に並んでいても、別のフォルダの作業は待たせずに始める（#90）。
 #[tokio::test]
 async fn a_guarded_folder_holds_only_its_own_work() {
@@ -1558,6 +1568,7 @@ async fn a_guarded_folder_holds_only_its_own_work() {
         adopt(&h, &id, &format!("adopt-{issue}")).await;
         wait_after(&h, issue, &before).await;
     }
+    put_first(&h, 1).await;
     h.service.start_ready_tracks().unwrap();
     let state = h.state().await;
     let started = [1, 2].map(|issue| card_of(&state, issue).track.auto_start.unwrap().started);
@@ -1577,6 +1588,7 @@ async fn waiting_work_outlasts_a_guarded_folder() {
     let h = harness_full(store, None, true, None, devices);
     let app = crate::dot::set_up_dot(&h, "1").await;
     monitor(&h, ROOMY);
+    put_first(&h, 1).await;
     put_state(&h, "busy", SessionState::Working);
     for issue in [1, 2] {
         assert_eq!(start(&h, &app, issue).await["status"], "waiting");

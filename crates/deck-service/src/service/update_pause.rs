@@ -928,8 +928,7 @@ impl Service {
             return Outcome::Later(Some(Blocked::Held));
         }
         // 前の Codex が残っているかもしれないフォルダでは起こせない（#90）。起こす数に入れると、ほかの作業まで待つ。
-        let cwd = session.cwd.as_deref();
-        if !live && !self.is_remote(id) && cwd.is_some_and(|cwd| self.is_guarded(cwd.as_ref())) {
+        if !live && self.held_by_guard(session) {
             return Outcome::Later(Some(Blocked::Held));
         }
         if !live && !self.is_remote(id) && previous_process_running(session) {

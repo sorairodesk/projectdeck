@@ -840,6 +840,11 @@ impl Service {
         if !live && !self.is_remote(id) && previous_process_running(session) {
             return Ok(false);
         }
+        // 前の Codex が残っているかもしれないフォルダでは起こせない（#90）。場所を頼むと、ほかの会話の裏の作業を無駄に
+        // 止める。
+        if !live && self.held_by_guard(session) {
+            return Ok(false);
+        }
         // 裏のサブエージェントだけが動く会話は「作業中」に見えるが、渡せる。
         let busy = match runtime.pause_view(id) {
             Some(view) => {
