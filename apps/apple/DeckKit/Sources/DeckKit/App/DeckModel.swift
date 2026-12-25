@@ -627,12 +627,15 @@ public final class DeckModel {
             remember(updated)
             pendingKeys[operation] = nil
             mergeForwardOn.remove(item.id)
-            await forward(from: item, answer: answer, to: targets)
+            // 待つ間に答え直していたら、前の答えはほかへ送らない。
+            if answerPresses[item.id, default: 0] == press {
+                await forward(from: item, answer: answer, to: targets)
+            }
             return true
         } catch is CancellationError {
             return false
         } catch DeckClientError.offline(_) {
-            // 待つ間に答え直していたら、前の答えは送り直さない（新しい答えはもう送ったか、列にある）。
+            // 待つ間に答え直していたら、前の答えは送り直さない（新しい答えの返事が、今の答えの返事になる）。
             guard answerPresses[item.id, default: 0] == press else { return false }
             // 届いたかもしれないので、同じ鍵で送り直す。
             pendingKeys[operation] = nil
@@ -726,9 +729,9 @@ public final class DeckModel {
     /// 中身が変わったと断られたあと、カードを取り直して、知らせる理由を決める（#90）。もう閉じていれば、
     /// 答え直しは頼まない。
     private func freshAnswerReason(for id: AttentionId) async -> String {
-        let open = await refresh() ? state?.attention : nil
         // 取り直せなくても、待つ間に閉じたと届いていれば分かる。
-        guard let open = open ?? state?.attention else { return ApprovalRefusal.freshAnswerText }
+        await refresh()
+        guard let open = state?.attention else { return ApprovalRefusal.freshAnswerText }
         return open.contains { $0.id == id } ? ApprovalRefusal.freshAnswerText : ApprovalRefusal.changedThenClosedText
     }
 

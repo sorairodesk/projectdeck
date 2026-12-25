@@ -381,7 +381,6 @@ final class ApprovalAnswerTests: XCTestCase {
         let answered = await model.answer(shown, with: allow)
         XCTAssertTrue(answered)
         XCTAssertNil(model.notice)
-
     }
 
     func testAnotherNoticeStaysWhenTheCardCloses() async throws {
@@ -407,6 +406,24 @@ final class ApprovalAnswerTests: XCTestCase {
         for (from, to) in [(denies, stops), (stops, denies), (plain, stops)] {
             XCTAssertEqual(AttentionMerge.canSendTogether(from, to), "断ったときの動きが違う")
         }
+    }
+
+    func testAnAnswerThatWasChangedWhileWaitingIsNotForwarded() async throws {
+        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
+        let closed = ApiError(kind: .conflict, message: "閉じた", hint: nil, approval_kind: nil)
+        // 「許可」の返事を待つ間に「拒否」と答え直したが、「許可」が先に通っていた。
+        let base = FakeTransport([
+            try snapshot([first, second]), .status(409, try DeckJSON.encoder().encode(closed)), try reply(first),
+        ])
+        let transport = HookTransport(base)
+        let model = model(transport)
+        await model.refresh(full: true)
+        model.setMergeForward("att-a", on: true)
+        transport.hooks = [("POST", { _ = await model.answer(first, with: self.deny) })]
+        let answered = await model.answer(first, with: allow)
+        XCTAssertTrue(answered)
+        XCTAssertEqual(try answers(base).map { $0.approval?.fingerprint }, ["fa", "fa"])
+        XCTAssertNil(model.forwardReport)
     }
 
     /// `first` に「似た確認にも送る」を入れて答え、つながらずに列に入れたところまで。
