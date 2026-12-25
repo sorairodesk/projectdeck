@@ -25,7 +25,7 @@ use super::bot_control::gate::{BotPermit, BotTarget};
 use super::cloud::is_cloud_ask;
 use super::dot_questions;
 use super::dot_writes::{DotWrite, is_dot_write};
-use super::executor_guard::{ensure_takes_messages, takes_no_messages};
+use super::executor_guard::ensure_takes_messages;
 use super::revive::ended_session;
 use super::send_queue::session_busy;
 use super::{Service, agent_error, bot_control, conflict, is_ended, lock, new_id};
@@ -373,11 +373,12 @@ impl Service {
         self.send_noting(runtime, id, &text, &[])
     }
 
-    /// 発言を渡せない会話なら断る。ふつうは、渡す相手を選ぶ所で外れている。ここは、渡す直前の最後の守り。
+    /// Codex の会話なら断る。Codex へは `start_turn` だけで渡し、返事を待つ（`codex_messages.rs`）。ふつうは、渡す相手を
+    /// 選ぶ所で外れている。ここは、渡す直前の最後の守り。
     /// スレッドと版の切り替えの続きは、ここを通らない（Codex は会話用にならず、一時停止もしない）。
     pub(super) fn refuse_unsendable(&self, id: &SessionId) -> Result<(), AgentError> {
         let session = self.owned_session(id);
-        match session.is_ok_and(|session| takes_no_messages(&session)) {
+        match session.is_ok_and(|session| session.provider == Provider::Codex) {
             true => Err(AgentError::NotOwned(id.clone())),
             false => Ok(()),
         }

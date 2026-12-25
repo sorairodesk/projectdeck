@@ -8,7 +8,7 @@ use deck_api::*;
 use super::bot_control::gate::BotTarget;
 use super::bot_send::queued;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
-use super::executor_guard::{ensure_takes_messages, guard_refusal, is_guard_refusal};
+use super::executor_guard::{guard_refusal, is_guard_refusal};
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -1044,6 +1044,10 @@ impl Service {
     ) -> Result<SendOutcome, ApiError> {
         let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(SessionRoute::SendMessage, &id.0, &request);
+        let on_codex = |session: AgentSession| session.provider == Provider::Codex;
+        if self.owned_session(id).is_ok_and(on_codex) {
+            return self.send_to_codex(runtime.as_mut(), id, &request, person, print);
+        }
         let target = deck_store::QueueTarget::Session(id.clone());
         // 順番待ちに足した発言の画像。印は、鍵と一緒に保存できたあとに置く（#804）。
         let mut kept = None;
@@ -1061,15 +1065,13 @@ impl Service {
             let text = prepared.text(&request.text);
             // 今の状態で決める。作業中・判断待ちか、ためた発言が残っていれば、後ろに並べる。
             self.pump_locked(runtime.as_mut());
-            let session = self.owned_session(id)?;
-            let state = session.state;
+            let state = self.owned_session(id)?.state;
             if is_ended(state) {
                 return Err(conflict(
                     "このセッションは終わっているので送れない。続けるときは fork するか、新しいセッションで始める",
                 )
                 .with_hint(ApiErrorHint::NewSession));
             }
-            ensure_takes_messages(&session)?;
             // 作業フォルダの worktree をチェックポイントへ戻している間は、送らず並べもしない。
             self.ensure_not_restoring(id)?;
             let mut row = || {
@@ -1150,6 +1152,9 @@ impl Service {
 
     pub fn interrupt_session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
         let mut runtime = lock(&self.runtime);
+        // 下の取り出しで準備ができたと分かっても、頼んだときは準備の途中だった。もっと前に分かっていれば、まだ渡して
+        // いなくても、ためた発言は残す。
+        let preparing = self.codex_prepares(id);
         // 版の切り替えの準備で止まったばかりなら、先に記録してから取り消す（#1237）。
         self.pump_locked(runtime.as_mut());
         let state = self.owned_session(id)?.state;
@@ -1165,8 +1170,8 @@ impl Service {
             // 続けない（#1720）。
             self.decline_continuation(runtime.as_ref(), id, true);
         }
-        // 起こす順番を待っているあいだの中断は、ためた発言も取り消す（起動の発言と同じ扱い）。
-        if state == SessionState::Queued {
+        // 起こす順番を待っているあいだと、Codex の準備の途中の中断は、ためた発言も取り消す（起動の発言と同じ扱い）。
+        if state == SessionState::Queued || preparing {
             self.drop_queue(&deck_store::QueueTarget::Session(id.clone()))?;
         }
         self.pump_locked(runtime.as_mut());

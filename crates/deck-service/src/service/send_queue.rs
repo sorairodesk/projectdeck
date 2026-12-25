@@ -12,6 +12,9 @@
 //! 渡すと、発言の出来事を配信したあとで保存先から消す。出来事を見てすぐ取り直した画面に渡し終えた発言を
 //! 返さないように、一覧の取得は、渡し始めから消し終わりまで持つ [`QueueRetry::delivery`] を待つ。
 //! `runtime` のロックは起動の処理（`git fetch` など）のあいだも持たれるので、一覧の取得には使わない。
+//!
+//! Codex へは、渡す前に印を付け、受け付けの返事が来てから消す（[`super::codex_messages`]、#90）。
+//!
 //! ロックは `runtime` → `delivery` → 起動の門（#773）→ (`dots`) → `inner` の順に取る。
 //!
 //! bot の発言は別の表（`bot_outbox`。[`super::bot_send`]）にためる。ここでは2つの表を1つの列として見て
@@ -27,14 +30,12 @@ use deck_agent::{AgentError, AgentRuntime, StartedBy};
 use deck_api::*;
 use deck_store::{
     BotMessage, BotMessageState, DeckStore, IdempotentResponse, MarkState, MessageMark,
-    MessageQueue, MessageRef, QueueRow, QueueTarget, QueuedRecord, StoreError,
+    MessageQueue, MessageRef, QueueRow, QueueTarget, QueuedRecord, Resent, StoreError,
 };
 
 use super::attachments::Prepared;
 use super::bot_control::gate::BotTarget;
-use super::executor_guard::{cannot_resume, takes_no_messages};
-use super::revive::unresumable_session;
-use super::{Inner, Service, conflict, internal, invalid, is_ended, lock, new_id, not_found};
+use super::{Inner, Service, internal, invalid, is_ended, lock, new_id, not_found};
 
 /// 渡せなかった相手に、次に渡そうとするまでの秒数。
 const RETRY_SECS: i64 = 30;
@@ -93,7 +94,7 @@ fn marks_of<'a>(
     Ok(marks)
 }
 
-fn user_ref(record: &QueuedRecord) -> MessageRef {
+pub(super) fn user_ref(record: &QueuedRecord) -> MessageRef {
     MessageRef {
         queue: MessageQueue::User,
         id: record.id.clone(),
@@ -204,11 +205,26 @@ impl Service {
 
     /// 次に渡すもの。停止と保護は写しで見るだけなので、渡すときに許可を取り直す。
     pub(super) fn next_waiting(&self, target: &QueueTarget) -> Result<Option<Next>, StoreError> {
-        let (rows, bots) = {
+        let (rows, mut bots, codex) = {
             let inner = lock(&self.inner);
             let rows = inner.store.queue_rows(target)?;
-            (rows, inner.store.bot_messages_for(target)?)
+            let bots = inner.store.bot_messages_for(target)?;
+            let on_codex = |id| {
+                let session = self.find_session(&inner, id);
+                session.is_ok_and(|session| session.provider == Provider::Codex)
+            };
+            let waits = !(rows.is_empty() && bots.is_empty());
+            let codex = waits && matches!(target, QueueTarget::Session(id) if on_codex(id));
+            // 渡そうとした発言がどうなったか決まるまで、後ろのものも渡さない（#90）。
+            if codex && !inner.store.message_marks(target)?.is_empty() {
+                return Ok(None);
+            }
+            (rows, bots, codex)
         };
+        if codex {
+            // Codex へは、まだ利用者の発言だけを渡す。
+            bots.clear();
+        }
         // 失敗が続いて止めている Track の作業には、bot の発言を解けるまで渡さない（#1052）。
         let stopped = !bots.is_empty()
             && matches!(target, QueueTarget::Session(id) if self.session_stopped(id));
@@ -219,8 +235,9 @@ impl Service {
             }
         }
         // 前の版の行の対象は、送り先から決める。
-        let old =
-            rows.iter().any(|row| !row.user) && self.bot.gate.allows(&self.old_row_target(target)?);
+        let old = !codex
+            && rows.iter().any(|row| !row.user)
+            && self.bot.gate.allows(&self.old_row_target(target)?);
         Ok(next_in(&rows, &bots, old, &|bot| {
             allowed.contains(&bot.seq)
         }))
@@ -361,7 +378,7 @@ impl Service {
         // 渡す処理と重ならないように、`runtime` のロックを持つ。
         let mut runtime = lock(&self.runtime);
         // 断られた発言は、書き直すと印も外れる。もう一度送るのと同じ確かめをする。
-        let rejected = self.was_rejected(id)?;
+        let rejected = self.mark_of(id)? == Some(MarkState::Rejected);
         if rejected {
             self.pump_locked(runtime.as_mut());
         }
@@ -374,6 +391,9 @@ impl Service {
             if !inner.store.edit_bot_message(id, &request.text)? {
                 return Err(gone(id));
             }
+            if rejected {
+                self.mark_lifted(&bot.message.target);
+            }
             return Ok(QueuedMessage {
                 text: request.text,
                 ..bot_view(bot)
@@ -385,6 +405,9 @@ impl Service {
         record.text = request.text;
         inner.store.put_queued_message(&record)?;
         drop(inner);
+        if rejected {
+            self.mark_lifted(&record.target);
+        }
         if !person {
             self.drop_person_row(runtime.as_mut(), &record.target, id);
         }
@@ -394,15 +417,25 @@ impl Service {
     /// `DELETE /v2/queued-messages/{queued}`。
     pub fn cancel_queued_message(&self, id: &QueuedMessageId) -> Result<QueuedMessage, ApiError> {
         let mut runtime = lock(&self.runtime);
+        let mark = self.mark_of(id)?;
         let mut inner = lock(&self.inner);
         let Some(record) = inner.store.queued_message(id)? else {
             let bot = waiting_bot(inner.store.as_ref(), id)?.ok_or_else(|| gone(id))?;
             inner.store.remove_bot_messages(std::slice::from_ref(id))?;
+            if mark.is_some() {
+                self.mark_lifted(&bot.message.target);
+            }
             return Ok(bot_view(bot));
         };
         inner.store.remove_queued_message(id)?;
-        self.release_attachments(&record.text);
+        // 届いたか分からない発言は、会話に出ていることがある。添えた画像は残す。
+        if mark != Some(MarkState::Unknown) {
+            self.release_attachments(&record.text);
+        }
         drop(inner);
+        if mark.is_some() {
+            self.mark_lifted(&record.target);
+        }
         self.drop_person_row(runtime.as_mut(), &record.target, id);
         Ok(view(record))
     }
@@ -433,26 +466,33 @@ impl Service {
         self.ensure_mark_may_go(&inner, &target)?;
         let response = Self::remembered(print, &shown).map_err(internal)?;
         let key = key.clone();
-        inner
+        let resent = inner
             .store
             .resend_message(&message, &IdempotentResponse { key, response })?;
-        self.queue_dirty.store(true, Ordering::SeqCst);
+        if resent == Resent::Ready {
+            self.mark_lifted(&target);
+        }
         Ok(shown)
     }
 
-    /// 相手に断られた発言か。
-    fn was_rejected(&self, id: &QueuedMessageId) -> Result<bool, ApiError> {
+    /// `target` を止めていた印がなくなった。次の取り出しで先へ進める（#90）。
+    fn mark_lifted(&self, target: &QueueTarget) {
+        lock(&self.queue_retry).next.remove(target);
+        self.queue_dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// 発言に付いた印。発言か印がなければ `None`。
+    fn mark_of(&self, id: &QueuedMessageId) -> Result<Option<MarkState>, ApiError> {
         let inner = lock(&self.inner);
         let (message, target) = match inner.store.queued_message(id)? {
             Some(record) => (user_ref(&record), record.target),
             None => match waiting_bot(inner.store.as_ref(), id)? {
                 Some(bot) => (bot_ref(&bot), bot.message.target),
-                None => return Ok(false),
+                None => return Ok(None),
             },
         };
         let marks = marks_of(inner.store.as_ref(), std::iter::once(&target))?;
-        let mark = marks.get(&message);
-        Ok(mark.is_some_and(|mark| mark.state == MarkState::Rejected))
+        Ok(marks.get(&message).map(|mark| mark.state))
     }
 
     /// 渡す前に終わる Codex の会話への発言は、印を外させない。外すと、届かなかったかもしれないことが消え、bot の発言は
@@ -462,24 +502,10 @@ impl Service {
             return Ok(());
         };
         let session = self.find_session(inner, id)?;
-        if session.provider != Provider::Codex {
-            return Ok(());
+        match session.provider {
+            Provider::Codex => self.ensure_codex_listens(&session),
+            _ => Ok(()),
         }
-        // 閉じている途中は、状態が「作業中」のまま残ることがある。
-        if is_ended(session.state)
-            || session.state == SessionState::Interrupted
-            || cannot_resume(&session)
-            || self.is_ending(id)
-        {
-            return Err(unresumable_session());
-        }
-        if self.draining() {
-            return Err(ApiError {
-                hint: Some(ApiErrorHint::RetryLater),
-                ..conflict("版の切り替えの準備中なので、今は送り直せない")
-            });
-        }
-        Ok(())
     }
 
     /// 送り先にためた発言を、すべて取り消す。`runtime` のロックを持ったまま呼ぶ。
@@ -678,7 +704,8 @@ impl Service {
         Ok(targets)
     }
 
-    fn deliver_next(&self, runtime: &mut dyn AgentRuntime, target: &QueueTarget) {
+    /// `target` に、今渡せる先頭の発言を1つ渡す。
+    pub(super) fn deliver_next(&self, runtime: &mut dyn AgentRuntime, target: &QueueTarget) {
         let now = self.clock.now();
         if lock(&self.queue_retry)
             .next
@@ -706,13 +733,16 @@ impl Service {
                 return;
             }
         };
-        // 渡せない Codex と、守られたフォルダのために起こせない会話には、起こす準備も、場所を頼むこともしない（#90）。
         if let QueueTarget::Session(id) = target
-            && self.owned_session(id).is_ok_and(|session| {
-                takes_no_messages(&session) || self.waits_for_folder(runtime, &session)
-            })
+            && let Ok(session) = self.owned_session(id)
         {
-            return;
+            if session.provider == Provider::Codex {
+                return self.hand_to_codex(runtime, id, next, now);
+            }
+            // 守られたフォルダのために起こせない会話には、起こす準備も、場所を頼むこともしない（#90）。
+            if self.waits_for_folder(runtime, &session) {
+                return;
+            }
         }
         // 画面の人の発言が列に残っていれば、停止中も起こして、列の順に渡す（#1455）。
         let person = matches!(next, Next::User(_)) && self.person_row_waits(target);
@@ -1005,7 +1035,7 @@ impl Service {
         }
     }
 
-    fn retry_later(&self, target: &QueueTarget, now: Timestamp, why: &str) {
+    pub(super) fn retry_later(&self, target: &QueueTarget, now: Timestamp, why: &str) {
         eprintln!("deck-service: {why}（{RETRY_SECS}秒後にやり直す）");
         if let Some(at) = Timestamp::from_unix_secs(now.unix_secs() + RETRY_SECS) {
             lock(&self.queue_retry).next.insert(target.clone(), at);
@@ -1014,7 +1044,7 @@ impl Service {
 
     /// ターンが終わっていて、この実行のプロセス（止めたものを含む）が持っているセッション。
     /// 持っていないセッション（終わったもの、前の実行のもの）は、保存先を読む前に外す。
-    fn session_ready(&self, runtime: &dyn AgentRuntime, id: &SessionId) -> bool {
+    pub(super) fn session_ready(&self, runtime: &dyn AgentRuntime, id: &SessionId) -> bool {
         if !(runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id)) {
             return false;
         }

@@ -25,7 +25,7 @@ use deck_store::{StoreError, StoredState};
 
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
-use super::executor_guard::takes_no_messages;
+use super::executor_guard::takes_no_bot_messages;
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
@@ -539,7 +539,7 @@ fn live_work<'a>(
         (
             !other_issue(s),
             moving,
-            !(moving && takes_no_messages(s)),
+            !(moving && takes_no_bot_messages(s)),
             s.started_at,
         )
     })
@@ -674,7 +674,7 @@ impl Service {
         };
         let live = live_work(runtime, state, track, &work);
         // 利用者が Codex で作業している。送れないが、もう1つ始めると同じ作業が2つ動くので、終わるのを待つ（#90）。
-        if live.is_some_and(takes_no_messages) {
+        if live.is_some_and(takes_no_bot_messages) {
             return Ok(Attempt::Wait(StartWait::SessionBusy));
         }
         // 上限は、時間のかかる確かめの前に見る。もうある会話へ送るものは止めない（#484）。

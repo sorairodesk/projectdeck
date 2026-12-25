@@ -1,4 +1,4 @@
-//! 動いている Codex の会話へは、まだ発言を渡さない。守られたフォルダで止めてある会話は、起こさずに待たせる（#90）。
+//! 動いている Codex の会話へは、bot の発言をまだ渡さない。守られたフォルダで止めてある会話は、起こさずに待たせる（#90）。
 
 use crate::common::*;
 use crate::executor_guards::Guarded;
@@ -33,24 +33,16 @@ fn bot_marks(h: &Harness) -> usize {
     h.runtime.0.lock().unwrap().bot_work.len()
 }
 
-/// 利用者と bot のどちらの発言も、手が空いていても作業中でも、ためずに断る。もう並んでいた分は、渡さずに残す。
+/// bot の発言は、手が空いていても作業中でも、ためずに断る。もう並んでいた分は、渡さずに残す。利用者の発言はためる（渡すのは
+/// `codex_send.rs`）。
 #[tokio::test]
-async fn a_running_codex_takes_no_messages() {
+async fn a_running_codex_takes_no_messages_from_the_bot() {
     let (h, app, id) = working().await;
-    h.service
-        .send_message(&id, say("先に並んだ", "k0"), false)
-        .unwrap();
     assert!(!from_bot(&app, &id).await.0);
     let (queued, sent, marks) = (h.session_queue(&id).await, h.sent_to(&id), bot_marks(&h));
-    assert_eq!(queued.len(), 2);
+    assert_eq!(queued.len(), 1);
     for state in [SessionState::Working, SessionState::Idle] {
         h.emit(vec![as_codex(&id, state)]);
-        let error = h
-            .service
-            .send_message(&id, say("続き", "k1"), true)
-            .unwrap_err();
-        assert_eq!(error.kind, ApiErrorKind::Conflict);
-        assert!(error.message.contains(NOT_YET), "{}", error.message);
         let (failed, text) = from_bot(&app, &id).await;
         assert!(failed && text.contains(NOT_YET), "{text}");
     }
@@ -62,13 +54,9 @@ async fn a_running_codex_takes_no_messages() {
     assert_eq!(h.sent_to(&id), sent);
     assert_eq!(bot_marks(&h), marks);
     assert_eq!(h.runtime.0.lock().unwrap().leftover_asks, 0);
-    // 断った鍵は残らない。渡せる会話なら、同じ鍵で送れる。
-    h.emit(vec![in_state(&id, SessionState::Working)]);
-    let again = h
-        .service
-        .send_message(&id, say("続き", "k1"), true)
-        .unwrap();
-    assert!(again.queued && !again.duplicate);
+    let mine = h.service.send_message(&id, say("続き", "k1"), true);
+    assert!(mine.unwrap().queued);
+    assert_eq!(h.session_queue(&id).await.len(), 2);
 }
 
 /// bot が送ろうとした利用者の Codex は、bot の担当にならない。担当にすると、bot の停止が、その会話の終わりを待ち続ける。

@@ -13,7 +13,7 @@ use deck_agent::{AgentRuntime, ImageInput};
 use deck_api::*;
 use deck_store::{PickImage, StoredState};
 
-use super::executor_guard::takes_no_messages;
+use super::executor_guard::takes_no_bot_messages;
 use super::tracks::track_session_ids;
 use super::{Service, agent_error, conflict, held_sessions, stored_project, upstream};
 use crate::coordinator::{coordinator_id, dot_name};
@@ -224,7 +224,7 @@ fn track_work_session(
         .iter()
         .filter(|s| bound.contains(&s.id) && held.contains(&s.id))
         .filter(|s| s.role == Some(SessionRole::Work) && s.ownership.accepts_send())
-        .filter(|s| !takes_no_messages(s))
+        .filter(|s| !takes_no_bot_messages(s))
         .max_by(|a, b| {
             let seen = |s: &AgentSession| s.observed.as_ref().map(|o| o.at);
             seen(a).cmp(&seen(b)).then_with(|| a.id.cmp(&b.id))

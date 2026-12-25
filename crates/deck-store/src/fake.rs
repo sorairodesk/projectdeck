@@ -70,6 +70,8 @@ pub struct MemoryStore {
     pub fail_attention_opens: Arc<AtomicBool>,
     /// 再送の鍵を含む書き込みだけを失敗させる（鍵を保存する前に落ちたのと同じ形を作る試験用、#804）。複製とも共有する。
     pub fail_keyed_writes: Arc<AtomicBool>,
+    /// 発言の印を付けた後で、付けられたか分からないと返す（確定だけは済んだ失敗の試験用、#90）。複製とも共有する。
+    pub fail_after_start: Arc<AtomicBool>,
     /// 鍵のない順番待ちの行の書き込みを失敗させる（保存の失敗の試験用、#1566）。複製とも共有する。
     pub fail_queue_writes: Arc<AtomicBool>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
@@ -1971,6 +1973,9 @@ impl MessageStore for MemoryStore {
             at,
         };
         self.marks.insert(message.clone(), mark);
+        if self.fail_after_start.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("印を付けられたか分からない（試験）".into()));
+        }
         Ok(Some(found))
     }
 

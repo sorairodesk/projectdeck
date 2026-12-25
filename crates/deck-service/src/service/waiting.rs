@@ -83,6 +83,13 @@ impl Service {
         if empty {
             return Ok(None);
         }
+        // Codex へ渡すのは利用者の発言だけで（#90）、bot の停止や保護では待たない。印で止まっているわけは、行の状態が言う。
+        if let QueueTarget::Session(id) = target
+            && let Some(session) = state.sessions.iter().find(|s| s.id == *id)
+            && session.provider == Provider::Codex
+        {
+            return Ok(None);
+        }
         let stopped = !self.bot_running();
         match target {
             // 統括 dot は、利用者の発言でも、止まっている間は動かない。
