@@ -465,7 +465,8 @@ async fn codex_does_not_ignore_the_chosen_device() {
     choose_mac(&h).await;
     let refused = |k: &str| h.service.start_session(on_codex(k), true).unwrap_err();
     let error = refused("k1");
-    assert!(error.message.contains("MacBook"), "{}", error.message);
+    let told = error.message.contains("MacBook") && error.message.contains("サービスの PC でだけ");
+    assert!(told, "{}", error.message);
     let here = SetProjectHostsRequest {
         work: Some(WorkHostChoice::Service),
         data: None,
@@ -669,6 +670,22 @@ async fn an_ending_codex_holds_only_its_folder() {
     assert_eq!(d.claude_starts(), before + 1);
     d.start(request("c2", 1, None)).unwrap();
     d.start(on_codex("k2")).unwrap();
+}
+
+/// Codex が自分で落ちて、起こした子が残っている間も、フォルダを守る。
+#[tokio::test]
+async fn a_crashed_codex_holds_its_folder_until_its_children_are_gone() {
+    let disk = Disk::new("svc-crash");
+    let d = disk.open();
+    let (codex, world) = d.codex("k").await;
+    world.descendants_alive.store(true, Ordering::SeqCst);
+    world.crash();
+    d.until(&codex, SessionState::Interrupted).await;
+    assert_eq!(disk.guard(&codex), ExecutorGuard::Live);
+    assert_reclaiming(d.start(request("c", 1, None)));
+    world.descendants_alive.store(false, Ordering::SeqCst);
+    d.until_free(&disk, &codex);
+    d.start(request("c", 1, None)).unwrap();
 }
 
 /// 終わりか、守りの終わりを書けない間は、フォルダを守ったままにする。書けたときには、セッションは終わっている。

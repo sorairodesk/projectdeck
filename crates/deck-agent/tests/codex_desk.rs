@@ -76,10 +76,19 @@ fn an_unsafe_start_is_refused_before_the_reservation() {
         let shown = denied.to_string();
         assert!(!denied.inputs.is_empty(), "{name}: {shown}");
         assert!(
-            shown.contains("approval_policy_rejected、"),
+            shown.contains("approval_policy_rejected、") && shown.contains("置いてよいと"),
             "{name}: {shown}"
         );
     }
+    let b = Bench::new("desk-many");
+    for n in 0..900 {
+        b.place.put(&format!("root/default/x{n}"), "x");
+    }
+    let shown = b.desk.examine(&b.place.spec()).unwrap_err().to_string();
+    assert!(
+        shown.contains("ほか 895 件") && shown.len() < 1000,
+        "{shown}"
+    );
     let b = Bench::new("desk-swapped");
     b.place.put("codex", "別の中身");
     let denied = b.desk.examine(&b.place.spec()).unwrap_err();

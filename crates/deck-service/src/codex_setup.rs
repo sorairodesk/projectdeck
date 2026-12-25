@@ -175,7 +175,7 @@ impl<G: ?Sized> CodexPort<G> {
 }
 
 impl CodexPort<CodexDesk> {
-    /// [`crate::Deps::codex`] に渡す形。
+    /// [`crate::Service::enable_codex`] に渡す形。
     pub fn gate(&self) -> CodexPort {
         match self {
             Self::Off => CodexPort::Off,

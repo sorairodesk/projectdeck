@@ -1,0 +1,10 @@
+{
+  "idempotency_key": "9b2d6c1e-start-0002",
+  "prompt": "README を直す",
+  "provider": "codex",
+  "role": "work",
+  "target": {
+    "data": "project-deck",
+    "kind": "project"
+  }
+}

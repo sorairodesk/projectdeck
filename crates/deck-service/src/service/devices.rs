@@ -214,7 +214,7 @@ impl Service {
         }
     }
 
-    /// 利用者の新しい作業を、サービスの PC で始められるか。
+    /// 利用者の新しい Codex の作業を、サービスの PC で始められるか。
     pub(super) fn ensure_place_here(
         &self,
         state: &StoredState,
@@ -226,9 +226,13 @@ impl Service {
         let placed = self
             .devices
             .place_on_service(project, AskedBy::User, &capacity);
-        placed
-            .map(|_| ())
-            .map_err(|error| self.place_refusal(error))
+        placed.map(|_| ()).map_err(|error| match error {
+            PlaceError::NoClone(chosen) => conflict(format!(
+                "Codex はサービスの PC でだけ動く。この企画は {} で動かすと決めているので、サービスの PC を選ぶ",
+                self.host_name(&chosen)
+            )),
+            error => self.place_refusal(error),
+        })
     }
 
     /// dot が `start_track_session` の `host` に書いたホスト。サービスの PC の ID（または `service`）か、

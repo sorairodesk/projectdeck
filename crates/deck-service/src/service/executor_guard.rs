@@ -230,10 +230,12 @@ impl Service {
             };
             match session.state {
                 SessionState::Interrupted => self.executor_closing(&session.id),
-                // 消えたと証明した後にだけ出る。
+                // 消えたと証明した後に出る。起こすのに失敗した子だけは、残っていても出ることがある。
                 SessionState::Done | SessionState::Failed => {
                     self.change_executor(&session.id, |held| {
-                        held.phase = Phase::Gone(session.state);
+                        if held.phase != Phase::Left {
+                            held.phase = Phase::Gone(session.state);
+                        }
                     });
                 }
                 _ => {}
@@ -692,6 +694,22 @@ pub(super) mod tests {
         service.review_executors(lock(&service.runtime).as_ref());
         assert_eq!(held(&service), None);
         assert!(!service.is_guarded(folder.path()));
+    }
+
+    /// 起こすのに失敗した子が残っていれば、先に終わりの出来事が来ても、守りを続ける。
+    #[test]
+    fn a_failure_event_does_not_free_a_folder_with_a_process_left() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let work = super::super::checkpoints::tests::work_session(&service, folder.path());
+        let id = started(&service, folder.path());
+        service.executor_failed(&id, true, None);
+        let mut failed = service.owned_session(&work).unwrap();
+        failed.id = id;
+        failed.state = SessionState::Failed;
+        service.follow_executors(&[DeckEvent::SessionUpdated(failed)]);
+        assert_eq!(held(&service), Some((Phase::Left, None)));
     }
 
     /// 前の起動の残りと、終わる途中のものの両方に当たれば、長く待つ方のわけを返す。

@@ -13,7 +13,8 @@ use deck_api::{AgentSession, HostId, SessionId};
 
 use super::{
     BinaryRefusal, CodexAppServerExecutor, CodexProfile, HostIsolationCheck, InputDirs, InputLayer,
-    InputRefusal, KnownVersion, LaunchInputs, REQUIRED_CAPABILITIES, inspect_binary, render_config,
+    InputRefusal, InputRefusalReason, KnownVersion, LaunchInputs, REQUIRED_CAPABILITIES,
+    inspect_binary, render_config,
 };
 use crate::{
     Executor, LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec, Supervision,
@@ -70,10 +71,18 @@ pub struct CodexDenial {
     pub inputs: Vec<InputRefusal>,
 }
 
+/// [`CodexDenial`] の文に名前を出す、断った入力の数。
+const SHOWN_INPUTS: usize = 5;
+
 impl fmt::Display for CodexDenial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.why.as_str())?;
-        for input in &self.inputs {
+        if self.why == LaunchPreparationError::BinaryUnverified {
+            f.write_str(
+                "（実行ファイルが、Deck の起動のときから変わった。Deck を起動し直すと確かめ直す）",
+            )?;
+        }
+        for input in self.inputs.iter().take(SHOWN_INPUTS) {
             let layer = match input.layer {
                 InputLayer::CodexHome => "CODEX_HOME",
                 InputLayer::Home => "HOME",
@@ -81,9 +90,20 @@ impl fmt::Display for CodexDenial {
                 InputLayer::MainWorktree => "作業フォルダの clone",
                 InputLayer::EtcCodex => ETC_CODEX,
             };
-            write!(f, "、{layer} の {:?}", input.name)?;
+            let why = match input.reason {
+                InputRefusalReason::NotAllowed => "置いてよいと分かっていない",
+                InputRefusalReason::Symlink => "リンク",
+                InputRefusalReason::WrongKind => "ファイルかフォルダでない",
+                InputRefusalReason::Unreadable => "ないか、読めない",
+                InputRefusalReason::TooLarge => "数か大きさが上限を超えた",
+                InputRefusalReason::Mismatch => "中身が決めたものと違う",
+            };
+            write!(f, "、{layer} の {:?}（{why}）", input.name)?;
         }
-        Ok(())
+        match self.inputs.len().saturating_sub(SHOWN_INPUTS) {
+            0 => Ok(()),
+            rest => write!(f, "、ほか {rest} 件"),
+        }
     }
 }
 
