@@ -622,6 +622,8 @@ pub struct Opts {
     pub faults: CodexFaults,
     pub prompt: Option<&'static str>,
     pub interrupt_timeout: Duration,
+    /// 準備の1段と、`turn/start` の応答を待つ長さ。
+    pub rpc_timeout: Duration,
     pub write_limit: Duration,
 }
 
@@ -633,6 +635,7 @@ impl Default for Opts {
             faults: CodexFaults::default(),
             prompt: Some("go"),
             interrupt_timeout: Duration::from_millis(150),
+            rpc_timeout: Duration::from_millis(400),
             write_limit: deck_agent::WRITE_LIMIT,
         }
     }
@@ -681,7 +684,7 @@ pub fn runtime_for(
     CliRuntime::new(launcher.clone(), HostId("host".into()))
         .with_stop_port(StopPort::new(1))
         .with_close_grace(Duration::from_millis(100))
-        .with_init_timeouts(Duration::from_millis(400), Duration::from_millis(400))
+        .with_init_timeouts(Duration::from_millis(400), opts.rpc_timeout)
         .with_interrupt_timeout(opts.interrupt_timeout)
         .with_write_limit(opts.write_limit)
         .with_clock(move || ts(clock_for_runtime.load(Ordering::SeqCst)))
@@ -750,6 +753,16 @@ pub fn start_ready(
         assert!(Instant::now() < deadline, "準備が終わらない");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// 手が空くのを待って、次のターンを始める。試行の ID は `attempt`。
+pub fn start_turn(runtime: &mut dyn AgentRuntime, id: &SessionId, attempt: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !runtime.can_start_turn(id) {
+        assert!(Instant::now() < deadline, "手が空かない");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    runtime.start_turn(id, attempt, attempt).unwrap();
 }
 
 impl Harness {

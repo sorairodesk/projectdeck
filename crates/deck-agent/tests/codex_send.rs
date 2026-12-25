@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswerErrorKind as K,
-    ApprovalAnswerOutcome, ApprovalChoice, ApprovalRecovery as R, BotStopRequest,
+    ApprovalAnswerOutcome, ApprovalChoice, ApprovalRecovery as R, BotStopRequest, ExecutorSignal,
     ExpiryDeliveryCause, StopOp, StopPort, StopResult,
 };
+use deck_api::{DeckEvent, SessionState};
 use serde_json::{Value, json};
 
 /// 書き込みの上限を短くした一式。
@@ -22,6 +23,74 @@ fn short() -> Opts {
         write_limit: Duration::from_millis(300),
         ..Opts::default()
     }
+}
+
+/// ほかの期限で回収されない一式。
+fn patient() -> Opts {
+    Opts {
+        interrupt_timeout: Duration::from_secs(30),
+        rpc_timeout: Duration::from_secs(30),
+        ..Opts::default()
+    }
+}
+
+/// `turn/start` に答えない相手。応答は試験が流す。
+fn silent(opts: Opts) -> Harness {
+    let mut opts = Opts {
+        prompt: None,
+        ..opts
+    };
+    opts.script.silent_start = true;
+    Harness::try_new(opts).unwrap()
+}
+
+/// 試行の ID と結果。`Err` は断りの文。
+type Signals = Vec<(String, Result<(), String>)>;
+
+/// もう取り出した出来事と一緒に届いた、試行の合図。
+fn signals(h: &mut Harness) -> Signals {
+    let signals = h.runtime.drain_signals().into_iter();
+    let signals = signals.map(|signal| {
+        let (session, generation, attempt, result) = match signal {
+            ExecutorSignal::TurnAccepted {
+                session,
+                generation,
+                attempt,
+            } => (session, generation, attempt, Ok(())),
+            ExecutorSignal::TurnRejected {
+                session,
+                generation,
+                attempt,
+                reason,
+            } => (session, generation, attempt, Err(reason)),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((&session, generation), (&h.session, h.generation));
+        (attempt, result)
+    });
+    signals.collect()
+}
+
+/// 会話に出た発言の数と、新しい合図。
+fn results(h: &mut Harness) -> (usize, Signals) {
+    let said = |event: &&DeckEvent| matches!(event, DeckEvent::MessageAppended(_));
+    let said = h.drain().iter().filter(said).count();
+    (said, signals(h))
+}
+
+fn turn_ends(h: &Harness) -> usize {
+    let over = |event: &&DeckEvent| matches!(event, DeckEvent::TurnFinished(_));
+    h.events.iter().filter(over).count()
+}
+
+/// 最後の `turn/start` に答える。`turn` が `None` なら断る。
+fn respond(world: &World, turn: Option<&str>) {
+    let starts = |frame: &&Value| frame["method"] == "turn/start";
+    let id = world.sent().iter().rfind(starts).unwrap()["id"].clone();
+    world.push_json(match turn {
+        Some(turn) => json!({ "id": id, "result": { "turn": { "id": turn } } }),
+        None => json!({ "id": id, "error": { "code": 1, "message": "no" } }),
+    });
 }
 
 fn card(opts: Opts, rpc: Value) -> (Harness, String, String) {
@@ -117,14 +186,16 @@ fn what_arrives_during_the_write_changes_nothing() {
 fn a_peer_that_stops_reading_is_collected_without_blocking_anyone() {
     let opts = Opts {
         prompt: None,
+        // 応答の期限より、書き込みの上限が先に来るようにする。
+        rpc_timeout: Duration::from_secs(30),
         ..short()
     };
     let mut h = Harness::try_new(opts).unwrap();
     let world = h.world();
     *world.unread.lock().unwrap() = Some("turn/start");
     let started = Instant::now();
-    h.runtime.send(&h.session, "first").unwrap();
-    h.runtime.send(&h.session, "second").unwrap();
+    h.runtime.start_turn(&h.session, "first", "a").unwrap();
+    h.runtime.start_turn(&h.session, "second", "b").unwrap_err();
     assert!(started.elapsed() < Duration::from_millis(200), "待たない");
     wait("止まる", || world.blocked.load(Ordering::SeqCst));
     // 書き込みが止まっている間に届いた要求も、カードになる。
@@ -138,7 +209,8 @@ fn a_peer_that_stops_reading_is_collected_without_blocking_anyone() {
     wait("回収", || world.closes.load(Ordering::SeqCst) == 1);
     assert!(world.decisions().is_empty());
     assert_eq!(world.count_method("turn/interrupt"), 0);
-    assert!(h.runtime.send(&h.session, "third").is_err());
+    h.runtime.start_turn(&h.session, "third", "c").unwrap_err();
+    assert_eq!(results(&mut h), (0, vec![]), "届いたか分からない");
 }
 
 /// 相手が答えの行を読まない。届いたか分からないので「不明」。その間も、届いた行は読む。
@@ -199,42 +271,46 @@ fn too_many_waiting_lines_break_the_channel_at_once() {
     assert_eq!(world.total_frames(), before);
 }
 
-/// 届いた行への返信と、利用者の発言が同時に走っても、状態を変えた順に書く。1行への返信の間に、ほかの行は入らない。
+/// 届いた行への返信と、利用者の操作が同時に走っても、状態を変えた順に書く。1行への返信の間に、ほかの行は入らない。
 #[test]
 fn lines_are_written_in_the_order_the_state_changed() {
-    let mut h = Harness::try_new(Opts {
-        interrupt_timeout: Duration::from_secs(30),
-        ..Opts::default()
-    })
-    .unwrap();
+    let mut h = Harness::try_new(patient()).unwrap();
     let world = h.world();
     for round in 0..300 {
         let turns = world.count_method("turn/start");
-        h.runtime.send(&h.session, "next").unwrap();
         // 断りと中断を返す行。
         let ask = json!({ "id": 1000 + round, "method": "unknown/ask", "params": {} });
-        // ターンの終わり（次の発言が始まる）と、利用者の「止める」が、同時に届く。どちらが先でも、中断は1件出る。
-        let turn = json!({ "id": format!("tu{turns}"), "status": "completed" });
-        let params = json!({ "threadId": "th1", "turn": turn });
+        let turn = format!("tu{turns}");
         if round % 3 == 0 {
             world.push_json(ask);
             world.settle("turn/interrupt");
         }
-        let end = json!({ "method": "turn/completed", "params": params });
+        let stops = round % 3 != 2;
+        if stops {
+            let item = json!({ "type": "commandExecution", "id": format!("c{round}") });
+            let params = json!({ "threadId": "th1", "turnId": turn, "item": item });
+            world.push(note("item/started", params));
+            world.read_all();
+        }
+        // ターンの終わりと、利用者の「止める」が、同時に届く。どちらが先でも、残ったコマンドを止める `clean` が、
+        // 読む側か頼んだ側から1件出る。
+        let turn = json!({ "id": turn, "status": "completed" });
+        let end = note("turn/completed", json!({ "threadId": "th1", "turn": turn }));
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 std::thread::sleep(Duration::from_micros(round * 7 % 90));
-                world.push_json(end);
+                world.push(end);
             });
-            if round % 3 != 2 {
-                // 次は、まだ止めていないターンで断る。
+            if stops {
                 h.runtime.interrupt(&h.session).unwrap();
             }
         });
+        // 片づくまでは断られ、片づけば渡る。
+        start_turn(&mut h.runtime, &h.session, "next");
         wait("次のターン", || {
             world.count_method("turn/start") > turns
         });
-        world.read_all();
+        world.settle("turn/start");
     }
     let frames = world.sent();
     let calls: Vec<i64> = frames
@@ -244,6 +320,9 @@ fn lines_are_written_in_the_order_the_state_changed() {
         .collect();
     assert!(calls.is_sorted_by(|a, b| a < b), "番号を付けた順に書く");
     // 中断は、断りの返信と同じ1行への返信なので、必ずすぐ後ろに続く。
+    assert_eq!(world.count_method("turn/start"), 301);
+    let clean = "thread/backgroundTerminals/clean";
+    assert_eq!(world.count_method(clean), 200);
     let interrupts = |at: &usize| frames[*at]["method"] == "turn/interrupt";
     let interrupts: Vec<usize> = (0..frames.len()).filter(interrupts).collect();
     assert!(interrupts.len() >= 100);
@@ -264,6 +343,8 @@ fn a_message_to_a_dead_child_is_refused_before_it_is_queued() {
         let before = world.count_method("turn/start");
         for _ in 0..2 {
             let refused = h.runtime.send(&h.session, "after").unwrap_err();
+            assert!(matches!(refused, AgentError::Exited { .. }), "{refused:?}");
+            let refused = h.runtime.start_turn(&h.session, "after", "a").unwrap_err();
             assert!(matches!(refused, AgentError::Exited { .. }), "{refused:?}");
         }
         assert_eq!(world.count_method("turn/start"), before);
@@ -359,4 +440,162 @@ fn the_input_closes_when_the_child_ends_by_itself() {
     world.crash();
     wait("閉じる", || world.closes.load(Ordering::SeqCst) == 1);
     drop(h);
+}
+
+/// 渡した試行ごとに、結果の合図が1つ返る。断られた後は、すぐ次を渡せる。
+#[test]
+fn each_attempt_gets_one_result() {
+    let mut h = silent(patient());
+    let world = h.world();
+    for (n, turn) in [(1, None), (2, Some("tu1")), (3, None), (4, Some("tu2"))] {
+        let attempt = format!("a{n}");
+        let said = results(&mut h).0;
+        h.runtime.start_turn(&h.session, "go", &attempt).unwrap();
+        wait("渡る", || world.count_method("turn/start") == n);
+        h.runtime.start_turn(&h.session, "x", "x").unwrap_err();
+        assert_eq!(results(&mut h), (said, vec![]), "応答の前");
+        respond(&world, turn);
+        world.read_all();
+        let result = turn.map(|_| ()).ok_or("no".to_string());
+        let said = said + usize::from(turn.is_some());
+        assert_eq!(results(&mut h), (said, vec![(attempt, result)]));
+        if let Some(turn) = turn {
+            let turn = json!({ "id": turn, "status": "completed" });
+            let params = json!({ "threadId": "th1", "turn": turn });
+            world.push(note("turn/completed", params));
+            world.read_all();
+        }
+    }
+    assert_eq!(world.count_method("turn/start"), 4);
+    assert_eq!(world.closes.load(Ordering::SeqCst), 0);
+    h.drain();
+    assert_eq!(turn_ends(&h), 2);
+}
+
+/// 応答が期限までに来なければ回収する。届いたか分からないので、結果の合図は出さない。始まったと分かっていても、合図を
+/// 待つ者がいない試行でも同じ。
+#[test]
+fn an_attempt_without_a_response_is_collected_at_the_limit() {
+    for (started, with_id) in [(false, true), (true, true), (false, false)] {
+        let mut h = silent(Opts::default());
+        let world = h.world();
+        let began = Instant::now();
+        if with_id {
+            h.runtime.start_turn(&h.session, "go", "a").unwrap();
+        } else {
+            h.runtime.send(&h.session, "go").unwrap();
+        }
+        world.settle("turn/start");
+        if started {
+            let turn = json!({ "id": "tu1" });
+            let params = json!({ "threadId": "th1", "turn": turn });
+            world.push(note("turn/started", params));
+        }
+        wait("回収", || world.closes.load(Ordering::SeqCst) == 1);
+        assert!(began.elapsed() >= Duration::from_millis(400), "早すぎる");
+        h.wait_until("終わり", |h| {
+            h.last_state() == Some(SessionState::Failed)
+        });
+        assert_eq!(results(&mut h), (usize::from(started), vec![]));
+        assert_eq!(turn_ends(&h), usize::from(started));
+        h.runtime.start_turn(&h.session, "x", "x").unwrap_err();
+        assert_eq!(world.count_method("turn/start"), 1);
+    }
+}
+
+/// 期限は試行ごとに計る。前の試行の期限が来ても、応答を待っている次の試行を回収しない。
+#[test]
+fn the_limit_of_an_answered_attempt_does_not_end_the_next_one() {
+    let mut h = silent(Opts {
+        rpc_timeout: Duration::from_millis(1000),
+        ..Opts::default()
+    });
+    let world = h.world();
+    h.runtime.start_turn(&h.session, "go", "a").unwrap();
+    world.settle("turn/start");
+    std::thread::sleep(Duration::from_millis(600));
+    // 断られてすぐ次を渡すので、見張りから見ると、ずっと応答を待っている。
+    respond(&world, None);
+    start_turn(&mut h.runtime, &h.session, "b");
+    // 1つ目の期限は過ぎたが、2つ目の期限はまだ。
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(world.closes.load(Ordering::SeqCst), 0);
+    assert_eq!(world.kills.load(Ordering::SeqCst), 0);
+    respond(&world, Some("tu1"));
+    world.read_all();
+    let want = [("a", Err("no".to_string())), ("b", Ok(()))];
+    let want = want.map(|(attempt, result)| (attempt.to_string(), result));
+    assert_eq!(results(&mut h), (1, want.to_vec()));
+}
+
+/// 期限ちょうどに応答が来た。回収が始まっていても、合図は多くて1つで、出たら発言も出ている。合図がなければ回収する。
+#[test]
+fn a_response_at_the_limit_gives_at_most_one_result() {
+    for (at, turn) in [
+        (380, Some("tu1")),
+        (395, None),
+        (400, Some("tu1")),
+        (405, None),
+    ] {
+        let mut h = silent(Opts::default());
+        let world = h.world();
+        let began = Instant::now();
+        h.runtime.start_turn(&h.session, "go", "a").unwrap();
+        world.settle("turn/start");
+        let limit = Duration::from_millis(at);
+        std::thread::sleep(limit.saturating_sub(began.elapsed()));
+        respond(&world, turn);
+        std::thread::sleep(Duration::from_millis(200));
+        let collected = world.closes.load(Ordering::SeqCst) == 1;
+        let (said, signals) = results(&mut h);
+        match &signals[..] {
+            [] => assert!(collected && said == 0, "{at}"),
+            [(_, result)] => {
+                assert_eq!(result.is_ok(), turn.is_some(), "{at}");
+                assert_eq!(said, usize::from(turn.is_some()), "{at}");
+            }
+            _ => panic!("{at}: {signals:?}"),
+        }
+    }
+}
+
+/// 応答を待つ間に止めた。断られれば中断を出さず、受け付けられれば、合図の後に中断が1件出る。
+#[test]
+fn a_stop_before_the_response_keeps_the_result() {
+    for turn in [None, Some("tu1")] {
+        let mut h = silent(patient());
+        let world = h.world();
+        h.runtime.start_turn(&h.session, "go", "a").unwrap();
+        world.settle("turn/start");
+        h.runtime.interrupt(&h.session).unwrap();
+        respond(&world, turn);
+        world.read_all();
+        let result = turn.map(|_| ()).ok_or("no".to_string());
+        let said = usize::from(turn.is_some());
+        assert_eq!(results(&mut h), (said, vec![("a".into(), result)]));
+        assert_eq!(world.count_method("turn/interrupt"), 0);
+        if turn.is_none() {
+            start_turn(&mut h.runtime, &h.session, "b");
+            continue;
+        }
+        h.runtime.start_turn(&h.session, "b", "b").unwrap_err();
+        let params = json!({ "threadId": "th1", "turn": { "id": "tu1" } });
+        world.push(note("turn/started", params));
+        world.settle("turn/interrupt");
+        assert_eq!(world.count_method("turn/interrupt"), 1);
+    }
+}
+
+/// 画像は渡せないので断る。黙って捨てて、本文だけを渡さない。
+#[test]
+fn a_message_with_images_is_not_sent_without_them() {
+    let mut h = silent(patient());
+    let image = deck_agent::ImageInput {
+        media_type: "image/png".into(),
+        bytes: vec![0],
+    };
+    let sent = h.runtime.send_with_images(&h.session, "go", &[image]);
+    sent.unwrap_err();
+    assert_eq!(h.world().count_method("turn/start"), 0);
+    start_turn(&mut h.runtime, &h.session, "go");
 }

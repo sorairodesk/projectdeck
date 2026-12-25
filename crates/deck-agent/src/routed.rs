@@ -139,6 +139,19 @@ impl AgentRuntime for RoutedRuntime {
         self.of_mut(session).send_now(session, text, images)
     }
 
+    fn start_turn(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        attempt: &str,
+    ) -> Result<(), AgentError> {
+        self.of_mut(session).start_turn(session, text, attempt)
+    }
+
+    fn can_start_turn(&self, session: &SessionId) -> bool {
+        self.of(session).can_start_turn(session)
+    }
+
     fn can_send_now(&self, session: &SessionId) -> bool {
         self.of(session).can_send_now(session)
     }

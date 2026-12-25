@@ -68,6 +68,8 @@ struct Supervised<W> {
     close_grace: Duration,
     reap_limit: Duration,
     interrupt_timeout: Duration,
+    /// `turn/start` の応答を待つ長さ。
+    turn_timeout: Duration,
     /// 子孫が消えるまで、終了も実行枠の解放も待つ（[`crate::Executor::supervise_descendants`]）。
     descendants: bool,
     /// Codex の回収の進み。Claude は `None`。
@@ -88,6 +90,7 @@ impl<W> Clone for Supervised<W> {
             close_grace: self.close_grace,
             reap_limit: self.reap_limit,
             interrupt_timeout: self.interrupt_timeout,
+            turn_timeout: self.turn_timeout,
             descendants: self.descendants,
             reclaim: self.reclaim.clone(),
         }
@@ -101,6 +104,9 @@ impl<W: CliWriter + 'static> Supervised<W> {
         track_events(&self.open, &out);
         if let Some(serial) = out.stop_started {
             approvals::watch_stop(self.clone(), serial);
+        }
+        if let Some(serial) = out.turn_asked {
+            approvals::watch_turn(self.clone(), serial);
         }
         let replies = emit(&self.events, out);
         if self.input.is_queued() && !self.can_write() {
@@ -1002,6 +1008,7 @@ where
             close_grace: self.close_grace,
             reap_limit: self.reap_limit,
             interrupt_timeout: self.interrupt_timeout,
+            turn_timeout: self.rpc_timeout,
             descendants,
             reclaim: execution
                 .as_ref()
@@ -1108,6 +1115,27 @@ where
             turn_id: Some(turn),
             queued,
             duplicate: false,
+        })
+    }
+
+    fn start_turn(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        attempt: &str,
+    ) -> Result<(), AgentError> {
+        self.refuse_while_reaping(session)?;
+        let turn = TurnId(new_uuid()?);
+        self.apply_within(session, WRITE_LIMIT, |machine| {
+            Ok(((), machine.start_turn(text, attempt, turn, now())?))
+        })
+    }
+
+    fn can_start_turn(&self, session: &SessionId) -> bool {
+        self.sessions.get(session).is_some_and(|handle| {
+            handle.sup.can_write()
+                && handle.input.refusal().is_none()
+                && lock(&handle.machine).can_start_turn()
         })
     }
 
@@ -1642,6 +1670,9 @@ fn emit(sinks: &Sinks, out: SessionOutput) -> Vec<String> {
     }
     for event in out.events {
         let _ = sinks.events.send(Sent::Event(Box::new(event)));
+    }
+    for signal in out.signals {
+        sinks.signal(signal);
     }
     for span in out.spans {
         let _ = sinks.spans.send(span);
@@ -2365,5 +2396,41 @@ mod gate_tests {
             ];
             assert_eq!(*lock(&seen), expected, "{how}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 合図は、同じ回の出来事より後に取り出される。
+    #[test]
+    fn signals_follow_the_events_of_the_same_output() {
+        let (events, received) = mpsc::channel();
+        let sinks = Sinks {
+            events,
+            spans: mpsc::channel().0,
+            limits: mpsc::channel().0,
+        };
+        let event = DeckEvent::MessageDelta(deck_api::MessageDelta {
+            session: SessionId("s".into()),
+            turn_id: None,
+            text: "a".into(),
+        });
+        let accepted = ExecutorSignal::TurnAccepted {
+            session: SessionId("s".into()),
+            generation: LaunchGeneration(1),
+            attempt: "a".into(),
+        };
+        emit(
+            &sinks,
+            SessionOutput {
+                events: vec![event],
+                signals: vec![accepted],
+                ..SessionOutput::default()
+            },
+        );
+        let order: Vec<Sent> = received.try_iter().collect();
+        assert!(matches!(order[..], [Sent::Event(_), Sent::Signal(_)]));
     }
 }

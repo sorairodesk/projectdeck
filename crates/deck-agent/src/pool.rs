@@ -1175,6 +1175,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         person: Person,
     ) -> Result<SendOutcome, AgentError> {
         self.sync();
+        self.refuse_codex(session)?;
         // 統括 dot のターンは、利用者の発言で始まるものも bot のターンなので、止まっている間は渡さない（#773）。
         let dot = self
             .sessions
@@ -1243,6 +1244,14 @@ impl<R: AgentRuntime> ProcessPool<R> {
         self.deliver(session, text, images, limit)
     }
 
+    /// Codex へは [`AgentRuntime::start_turn`] だけで渡す。`Ok` で「渡した」と読む道に入れると、断られた発言が消える。
+    fn refuse_codex(&self, session: &SessionId) -> Result<(), AgentError> {
+        match self.sessions.get(session).is_some_and(Tracked::is_codex) {
+            true => Err(AgentError::NotOwned(session.clone())),
+            false => Ok(()),
+        }
+    }
+
     /// [`AgentRuntime::send_now`] の中身。
     fn send_now_from(
         &mut self,
@@ -1252,6 +1261,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
         person: Person,
     ) -> Result<SendOutcome, AgentError> {
         self.sync();
+        self.refuse_codex(session)?;
         match self.sessions.get(session).map(|tracked| &tracked.slot) {
             Some(Slot::Queued { .. } | Slot::Stopping { .. } | Slot::Stopped | Slot::Ending) => {
                 self.send_from(session, text, images, WRITE_LIMIT, person)
@@ -1286,6 +1296,12 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             }
             (_, None) => SessionId(new_uuid()?),
         };
+        // 最初の発言も、準備ができてから [`AgentRuntime::start_turn`] で渡す。
+        if codex && spec.prompt.is_some() {
+            return Err(AgentError::Spawn(
+                "Codex は、最初の発言を付けて起こせない".into(),
+            ));
+        }
         if !matches!(spec.start, StartFrom::Resume(_)) {
             spec.session_id = Some(id.clone());
         }
@@ -1327,6 +1343,36 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
         self.send_within(session, text, images, WRITE_LIMIT)
+    }
+
+    fn start_turn(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        attempt: &str,
+    ) -> Result<(), AgentError> {
+        self.sync();
+        let tracked = self.sessions.get(session).filter(|t| t.is_codex());
+        match tracked.map(|tracked| &tracked.slot) {
+            Some(Slot::Running { .. }) => {}
+            Some(_) => return Err(AgentError::NotReaped),
+            None => return Err(AgentError::NotOwned(session.clone())),
+        }
+        self.inner.start_turn(session, text, attempt)?;
+        let now = (self.clock)();
+        if let Some(tracked) = self.sessions.get_mut(session) {
+            tracked.has_input = true;
+            tracked.unused = false;
+            tracked.last_activity = now;
+            tracked.slot = Slot::Running { busy: true };
+        }
+        self.sync();
+        Ok(())
+    }
+
+    fn can_start_turn(&self, session: &SessionId) -> bool {
+        let running = |tracked: &Tracked| matches!(tracked.slot, Slot::Running { .. });
+        self.sessions.get(session).is_some_and(running) && self.inner.can_start_turn(session)
     }
 
     /// 順番待ちにしたときは、`turn_id` がなく `queued` になる。画像は発言と一緒にためる。
@@ -1783,8 +1829,7 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             Some(Slot::Running { .. }) => {
                 !self.inner.write_unknown(session)
                     && tracked.is_some_and(|t| {
-                        t.held.is_empty()
-                            && (!t.is_codex() || self.inner.generation(session).is_some())
+                        t.held.is_empty() && (!t.is_codex() || self.inner.can_start_turn(session))
                     })
                     && !self.gives_way(session)
             }

@@ -92,6 +92,7 @@ impl Bench {
                     generation,
                     reason,
                 } => (session, generation, Seen::Refused(reason)),
+                other => panic!("試行の合図は頼んでいない: {other:?}"),
             };
             if session == self.h.session {
                 assert_eq!(generation, self.h.generation);
@@ -206,6 +207,8 @@ fn a_session_that_is_not_ready_is_working_and_takes_nothing() {
     let session = b.h.session.clone();
     assert!(!b.h.runtime.can_send_now(&session));
     b.h.runtime.send(&session, "まだ").unwrap_err();
+    b.h.runtime.start_turn(&session, "まだ", "a").unwrap_err();
+    assert!(!b.h.runtime.can_start_turn(&session));
     assert_eq!(b.h.runtime.generation(&session), None);
     // 版の切り替えは、作業中のターンと同じに待つ。
     assert!(b.h.runtime.pause_view(&session).unwrap().in_turn);
@@ -308,15 +311,16 @@ fn the_first_prompt_is_sent_once_when_it_is_ready() {
         });
         b.wait("準備", |b| !b.signals().is_empty());
         let first = usize::from(prompt.is_some());
-        // 合図が見えた回には、それより前の出来事（渡した発言か、手が空いたこと）も見えている。
-        let said = |event: &&DeckEvent| matches!(event, DeckEvent::MessageAppended(_));
-        assert_eq!(b.h.events.iter().filter(said).count(), first);
+        // 合図が見えた回には、それより前の出来事（手が空いたこと）も見えている。
         assert_eq!(b.count(SessionState::Idle), 1 - first);
         if prompt.is_some() {
             b.h.world().settle("turn/start");
         }
         std::thread::sleep(50 * MS);
         b.look();
+        // 発言は、受け付けられてから会話に出る。`Ready` は、渡し始めたことだけを言う。
+        let said = |event: &&DeckEvent| matches!(event, DeckEvent::MessageAppended(_));
+        assert_eq!(b.h.events.iter().filter(said).count(), first);
         assert_eq!(b.signals(), [&Seen::Ready("th1".into(), prompt.is_some())]);
         assert_eq!(b.prompts(), first);
         assert_eq!(b.count(SessionState::Idle), 1 - first);

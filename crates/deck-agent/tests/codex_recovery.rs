@@ -45,7 +45,7 @@ fn later(hook: Hook) -> Hook {
     Hook::AtRecovery(Box::new(hook))
 }
 
-/// 何も止めず、会話が続いている。`over`：ターンが終わったので、次の発言がすぐ渡る。
+/// 何も止めず、会話が続いている。`over`：ターンが終わったので、次の発言が渡る。終わっていなければ、終わってから渡る。
 fn assert_alive(h: &mut Harness, over: bool) {
     std::thread::sleep(Duration::from_millis(30));
     let world = h.world();
@@ -54,12 +54,17 @@ fn assert_alive(h: &mut Harness, over: bool) {
     assert_eq!(world.closes.load(Ordering::SeqCst), 0);
     assert_eq!(world.kills.load(Ordering::SeqCst), 0);
     let before = world.count_method("turn/start");
-    h.runtime.send(&h.session, "next").unwrap();
-    if over {
-        wait("次の発言", || {
-            world.count_method("turn/start") == before + 1
-        });
+    if !over {
+        h.runtime.send(&h.session, "next").unwrap_err();
+        assert_eq!(world.count_method("turn/start"), before);
+        let turn = json!({ "id": "tu1", "status": "completed" });
+        let params = json!({ "threadId": "th1", "turn": turn });
+        world.push_json(json!({ "method": "turn/completed", "params": params }));
     }
+    start_turn(&mut h.runtime, &h.session, "next");
+    wait("次の発言", || {
+        world.count_method("turn/start") == before + 1
+    });
 }
 
 fn answered(d: D, c: C, r: R) -> ApprovalAnswerOutcome {

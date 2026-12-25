@@ -512,7 +512,6 @@ fn how_it_ended_is_decided_once() {
 fn a_closing_session_is_read_but_asks_nothing_new() {
     let mut b = Bench::new(Opts::default());
     let world = b.h.world();
-    b.h.runtime.send(&b.h.session, "次の発言").unwrap();
     b.h.drain();
     b.h.events.clear();
     *world.unread.lock().unwrap() = Some("turn/interrupt");
@@ -533,7 +532,10 @@ fn a_closing_session_is_read_but_asks_nothing_new() {
     pushed.join().unwrap();
     b.h.drain();
     assert_eq!((b.h.cards().len(), b.turns()), (0, vec![false]));
-    // ためた発言は始めず、終わるのを待つ間を「手が空いた」とも言わない。
+    // ターンが終わっても、終わるのを待つ間を「手が空いた」とは言わず、発言も受けない。
+    let next = b.h.runtime.start_turn(&b.h.session, "次の発言", "a");
+    next.unwrap_err();
+    assert_eq!(b.h.world().count_method("turn/start"), 1);
     let idle = |event: &DeckEvent| matches!(event, DeckEvent::SessionUpdated(s) if s.state == SessionState::Idle);
     assert!(!b.h.events.iter().any(idle));
     assert_eq!(ends(&b.h.events), [SessionState::Done]);

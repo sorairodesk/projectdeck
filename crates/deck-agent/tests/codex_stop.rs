@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use deck_agent::{
-    AgentRuntime, AnswerCause as C, ApprovalChoice, ApprovalRecovery as R, BotStopRequest, StopOp,
-    StopPort, StopResult,
+    AgentRuntime, AnswerCause as C, ApprovalChoice, ApprovalRecovery as R, BotStopRequest,
+    ExecutorSignal, StopOp, StopPort, StopResult,
 };
 use serde_json::json;
 
@@ -33,6 +33,8 @@ fn a_stop_without_an_end_is_collected_from_the_first_request() {
     for silent in [false, true] {
         let mut opts = Opts {
             interrupt_timeout: Duration::from_millis(1000),
+            // 応答の期限より、「止める」の期限が先に来るようにする。
+            rpc_timeout: Duration::from_secs(30),
             prompt: (!silent).then_some("go"),
             ..Opts::default()
         };
@@ -57,7 +59,7 @@ fn a_stop_without_an_end_is_collected_from_the_first_request() {
     }
 }
 
-/// 止まったと分かれば、会話は残り、次の発言が進む。期限が過ぎても回収しない。
+/// 止まったと分かれば、会話は残り、次の発言が渡る。期限が過ぎても回収しない。
 #[test]
 fn a_stop_that_ends_keeps_the_conversation() {
     let mut opts = Opts::default();
@@ -65,7 +67,7 @@ fn a_stop_that_ends_keeps_the_conversation() {
     let mut h = Harness::try_new(opts).unwrap();
     let world = h.world();
     h.runtime.interrupt(&h.session).unwrap();
-    h.runtime.send(&h.session, "next").unwrap();
+    start_turn(&mut h.runtime, &h.session, "next");
     wait("次の発言", || world.count_method("turn/start") == 2);
     std::thread::sleep(Duration::from_millis(250));
     assert!(!collected(&world));
@@ -139,31 +141,44 @@ fn the_first_of_two_stops_keeps_its_own_limit() {
     assert_eq!(world.count_method("turn/interrupt"), 2);
 }
 
-/// 前の発言のカードに答えても、後から始まった別の発言に中断を向けない。止めたことを確かめられないので、世代を回収する。
+/// 持ち主の分からないカードが残る間は、次の発言を始めない。答えても、止めたことを確かめられないので、中断を向けずに回収する。
+/// 応答を待つ間に要求が来ていたのに断られたときも、どのターンのものか分からないので回収する。
 #[test]
 fn a_leftover_card_never_interrupts_the_next_message() {
-    let mut opts = Opts {
-        prompt: None,
-        ..Opts::default()
-    };
-    opts.script.silent_start = true;
-    let mut h = Harness::try_new(opts).unwrap();
-    let world = h.world();
-    h.runtime.send(&h.session, "a").unwrap();
-    world.settle("turn/start");
-    h.command_request(json!(7), "ls", work(), None);
-    let (id, fp) = h.card(0);
-    h.runtime.send(&h.session, "b").unwrap();
-    let calls = |frame: &&serde_json::Value| frame["method"] == "turn/start";
-    let call = world.sent().iter().find(calls).unwrap()["id"].clone();
-    world.push_json(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
-    wait("次の発言", || world.count_method("turn/start") == 2);
-    let answer = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
-    let out = h.runtime.answer_approval(answer).unwrap();
-    assert_eq!(out.cause, C::ScopeRevokedAtAssembly);
-    assert_eq!(out.recovery, R::Reaping);
-    wait("回収", || collected(&world));
-    assert_eq!(world.count_method("turn/interrupt"), 0);
+    for asked_while_starting in [false, true] {
+        let mut opts = Opts {
+            prompt: None,
+            rpc_timeout: Duration::from_secs(30),
+            ..Opts::default()
+        };
+        opts.script.silent_start = true;
+        let mut h = Harness::try_new(opts).unwrap();
+        let world = h.world();
+        if asked_while_starting {
+            h.runtime.start_turn(&h.session, "a", "a").unwrap();
+            world.settle("turn/start");
+        }
+        h.command_request(json!(7), "ls", work(), None);
+        let (id, fp) = h.card(0);
+        h.runtime.start_turn(&h.session, "b", "b").unwrap_err();
+        if asked_while_starting {
+            let calls = |frame: &&serde_json::Value| frame["method"] == "turn/start";
+            let call = world.sent().iter().find(calls).unwrap()["id"].clone();
+            world.push_json(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
+        } else {
+            let answer = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
+            let out = h.runtime.answer_approval(answer).unwrap();
+            assert_eq!(out.cause, C::ScopeRevokedAtAssembly);
+            assert_eq!(out.recovery, R::Reaping);
+        }
+        wait("回収", || collected(&world));
+        assert_eq!(world.count_method("turn/interrupt"), 0);
+        let starts = world.count_method("turn/start");
+        assert_eq!(starts, usize::from(asked_while_starting));
+        let told = |signal: &ExecutorSignal| !matches!(signal, ExecutorSignal::Ready { .. });
+        h.drain();
+        assert!(!h.runtime.drain_signals().iter().any(told));
+    }
 }
 
 /// 止めたターンが裏にコマンドを残した。確かめ直しても消えなければ回収し、消えれば会話を残す。
@@ -187,12 +202,14 @@ fn a_leftover_command_is_cleaned_or_collected() {
         world.read_all();
         let started = Instant::now();
         h.runtime.interrupt(&h.session).unwrap();
-        h.runtime.send(&h.session, "next").unwrap();
+        world.settle("turn/interrupt");
         let list = "thread/backgroundTerminals/list";
         wait("確かめ直す", || world.count_method(list) >= 3);
+        h.runtime.start_turn(&h.session, "x", "x").unwrap_err();
         assert_eq!(world.count_method("turn/start"), 1);
         if gone {
             world.script.lock().unwrap().terminals.clear();
+            start_turn(&mut h.runtime, &h.session, "next");
             wait("次の発言", || world.count_method("turn/start") == 2);
             std::thread::sleep(Duration::from_millis(1100));
             assert!(!collected(&world));
