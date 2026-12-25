@@ -8,7 +8,8 @@ use deck_store::fake::MemoryStore;
 use deck_store::{
     Accepted, Attempt, BotMessageState, BotOutboxStore, DeckStore, IdempotentResponse, MarkState,
     MessageEnd, MessageMark, MessageQueue, MessageRef, MessageStore, NewBotMessage, NewMessage,
-    QueueTarget, QueuedRecord, Resent, SqliteStore, StoreError, StoreLocation, StoreWrite,
+    QueueTarget, QueuedRecord, Resent, SendQueueStore, SqliteStore, StoreError, StoreLocation,
+    StoreWrite,
 };
 
 fn at(secs: i64) -> Timestamp {
@@ -328,6 +329,30 @@ fn a_target_has_one_mark_at_a_time() {
                 assert_eq!((mark.state, mark.attempt), (state, attempt("a")));
             }
         }
+        // 同じ名前の統括への発言は、別の送り先。
+        let dot = QueueTarget::Coordinator(CoordinatorId("same".into()));
+        for which in [user("dot"), bot("dot")] {
+            let mut write = StoreWrite::default();
+            match message(&which, "same") {
+                NewMessage::User(record) => write.queue.push(QueuedRecord {
+                    target: dot.clone(),
+                    ..record
+                }),
+                NewMessage::Bot(message) => write.bot_queue.push(NewBotMessage {
+                    target: dot.clone(),
+                    ..message
+                }),
+            }
+            store.write(at(0), write).unwrap();
+            assert!(store.message_marks(&dot).unwrap().is_empty());
+            let sent = store.start_message(at(3), &which, &attempt("a")).unwrap();
+            assert!(sent.is_some());
+            assert!(store.message_marks(&to("same")).unwrap().is_empty());
+            let end = MessageEnd::Accepted;
+            store
+                .finish_message(at(4), &which, &attempt("a"), &end)
+                .unwrap();
+        }
         // Claude の道で渡したか分からない bot の発言は、渡し始めない。
         for state in [BotMessageState::Sending, BotMessageState::Unknown] {
             let which = bot(&format!("{state:?}"));
@@ -509,11 +534,19 @@ fn only_a_settled_message_can_be_sent_again() {
                 };
                 assert_eq!(state_of(store, "s", &which), left);
                 let kept = store.idempotent_response(&key.key).unwrap();
-                let ready = matches!(state, Some(MarkState::Rejected | MarkState::Unknown));
-                assert_eq!(kept.is_some(), ready);
+                assert_eq!(kept.is_some(), state != Some(MarkState::Sending));
                 if left.is_none() {
                     let sent = store.start_message(at(5), &which, &attempt("a"));
                     assert!(sent.unwrap().is_some());
+                }
+                // 印がないときの要求が後でもう一度届いても、それまでに付いた印は外れない。
+                if state.is_none() {
+                    let end = MessageEnd::Unknown("x".into());
+                    let wrote = store.finish_message(at(5), &which, &attempt("a"), &end);
+                    assert!(wrote.unwrap());
+                    let again = store.resend_message(&which, &key).unwrap();
+                    assert_eq!(again, Resent::KeyKnown(key.response.clone()));
+                    assert_eq!(state_of(store, "s", &which), Some(MarkState::Unknown));
                 }
                 let end = store.finish_message(at(6), &which, &attempt("a"), &MessageEnd::Accepted);
                 assert!(end.unwrap());
@@ -564,6 +597,24 @@ fn the_old_ways_to_change_a_message_respect_its_mark() {
                 remove(store, &which).unwrap();
             }
         }
+        // Claude の道で渡したか分からない bot の発言は書き直せず、印も外れない。
+        let which = bot("claude");
+        put_marked(store, "s", &which, Some(MarkState::Rejected));
+        let ids = std::slice::from_ref(&which.id);
+        store
+            .mark_bot_messages(ids, BotMessageState::Unknown)
+            .unwrap();
+        assert!(!edit(store, &which, "直した").unwrap());
+        assert_eq!(state_of(store, "s", &which), Some(MarkState::Rejected));
+        // 古い記録の掃除で発言が消えた後は、返事が届いても何も起きない。
+        put_marked(store, "t", &bot("old"), Some(MarkState::Unknown));
+        store
+            .mark_bot_messages(&[bot("old").id], BotMessageState::Unknown)
+            .unwrap();
+        store.settle_bot_messages(at(100)).unwrap();
+        let late = store.finish_message(at(5), &bot("old"), &attempt("a"), &MessageEnd::Accepted);
+        assert!(!late.unwrap());
+
         // まとめて消すときに、返事を待っているものが混ざれば、どれも消さない。
         put(store, "s", &[&bot("a")]);
         put_marked(store, "s", &bot("b"), Some(MarkState::Sending));
@@ -654,11 +705,50 @@ fn a_mark_without_its_message_is_ignored() {
     assert!(!late.unwrap());
     let sent = store.start_message(at(5), &bot("b"), &attempt("b"));
     assert!(sent.unwrap().is_some());
+    // 新しい発言は、残った印を引き継がない。足す口はどれも同じ。
+    session(&mut store, "s", SessionState::Idle);
+    for add in ["write", "put", "accept"] {
+        for which in [user("again"), bot("again")] {
+            if (add, which.queue) == ("put", MessageQueue::Bot) {
+                continue;
+            }
+            raw(
+                dir.path(),
+                "INSERT INTO send_queue_marks VALUES
+                     ('send_queue', 'again', 'sending', 'g', 'a', NULL, 1),
+                     ('bot_outbox', 'again', 'sending', 'g', 'a', NULL, 1);",
+            );
+            match (add, message(&which, "s")) {
+                ("write", _) => put(&mut store, "s", &[&which]),
+                ("put", NewMessage::User(record)) => store.put_queued_message(&record).unwrap(),
+                (_, sent) => {
+                    let accepted = store.accept_message(&sent, None).unwrap();
+                    assert_eq!(accepted, Accepted::Queued);
+                }
+            }
+            assert_eq!(state_of(&store, "s", &which), None, "{add}");
+            remove(&mut store, &which).unwrap();
+            raw(
+                dir.path(),
+                "DELETE FROM send_queue_marks WHERE message = 'again';",
+            );
+        }
+    }
     // 起動の整理で、発言のない印だけが消える。
+    raw(
+        dir.path(),
+        "INSERT INTO send_queue_marks VALUES
+             ('bot_outbox', 'gone', 'sending', 'g', 'a', NULL, 1);",
+    );
     assert_eq!(store.forget_message_sends(at(6)).unwrap(), 1);
     assert_eq!(state_of(&store, "s", &bot("b")), Some(MarkState::Unknown));
-    put(&mut store, "s", &[&user("m")]);
-    assert_eq!(state_of(&store, "s", &user("m")), None);
+    let left: u32 = rusqlite::Connection::open(dir.path().join("deck.sqlite3"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM send_queue_marks", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(left, 1);
 }
 
 /// 行と印は、必ず一緒に変わる。どちらかの文が失敗したら、両方とも前のまま。
@@ -678,7 +768,11 @@ fn a_message_and_its_mark_change_together() {
                 continue;
             }
             for change in ["accept", "edit", "remove", "drop"] {
-                put(&mut store, "s", &[plain]);
+                let first = MessageRef {
+                    queue: which.queue,
+                    id: QueuedMessageId("first".into()),
+                };
+                put(&mut store, "s", &[&first, plain]);
                 put_marked(&mut store, "s", which, Some(MarkState::Unknown));
                 if change == "edit" {
                     let end = MessageEnd::Rejected("busy".into());
@@ -697,11 +791,13 @@ fn a_message_and_its_mark_change_together() {
                     "remove" => remove(store, which),
                     _ => {
                         // 自動の片付けは印に触らないので、2件目の行で失敗させる。
-                        store.drop_unmarked(std::slice::from_ref(plain)).map(|_| ())
+                        let both = [first.clone(), (*plain).clone()];
+                        store.drop_unmarked(&both).map(|_| ())
                     }
                 };
                 let look = |store: &SqliteStore| {
                     (
+                        text_of(store, &first),
                         text_of(store, plain),
                         text_of(store, which),
                         mark_of(store, "s", which),
@@ -819,6 +915,11 @@ fn a_store_without_its_table_is_refused() {
         drop(store);
         is_conflict(SqliteStore::open(location(dir.path())).map(|_| ()));
     }
+    // 表を足す前の版なのに、表がある（開発中の別の形の移行で作った保存先）。
+    let dir = tempfile::tempdir().unwrap();
+    drop(SqliteStore::create_up_to_version(location(dir.path()), 45).unwrap());
+    raw(dir.path(), "CREATE TABLE approvals (attention TEXT);");
+    is_conflict(SqliteStore::open(location(dir.path())).map(|_| ()));
 }
 
 #[test]

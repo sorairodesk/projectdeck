@@ -46,7 +46,7 @@ pub trait MessageStore {
         generation: &str,
         reason: &str,
     ) -> Result<usize, StoreError>;
-    /// 利用者が、もう一度送ると決めた。印を外すのと、再送の鍵を残すのを、1つの書き込みにする。
+    /// 利用者が、もう一度送ると決めた。印を外すのと、再送の鍵を残すのを、1つの書き込みにする。印がなくても鍵は残す。
     fn resend_message(
         &mut self,
         message: &MessageRef,
@@ -160,7 +160,7 @@ pub enum Accepted {
 pub enum Resent {
     /// この鍵で前に残した応答。
     KeyKnown(String),
-    /// 印がないので、何もしない（そのまま順番を待っている）。
+    /// 印がないので、鍵だけを残す（発言は、そのまま順番を待っている）。
     NotMarked,
     /// 印を外した。順番が来れば渡る。
     Ready,

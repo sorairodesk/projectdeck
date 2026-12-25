@@ -170,7 +170,12 @@ impl MemoryStore {
     fn edit_marked(&mut self, queue: MessageQueue, id: &QueuedMessageId) -> Result<(), StoreError> {
         let id = id.clone();
         let message = MessageRef { queue, id };
-        check_edit(&message.id, self.marks.get(&message))?;
+        if let Some((_, waiting)) = self.message(&message) {
+            check_edit(&message.id, self.marks.get(&message))?;
+            if !waiting {
+                return Ok(());
+            }
+        }
         self.marks.remove(&message);
         Ok(())
     }
@@ -844,6 +849,10 @@ impl BotOutboxStore for MemoryStore {
             return Err(StoreError::Conflict("同じ ID の発言がある".into()));
         }
         for new in messages {
+            self.marks.remove(&MessageRef {
+                queue: MessageQueue::Bot,
+                id: new.id.clone(),
+            });
             self.bot_outbox_seq += 1;
             self.bot_outbox.push(BotMessage {
                 seq: self.bot_outbox_seq,
@@ -1968,7 +1977,9 @@ impl MessageStore for MemoryStore {
         attempt: &Attempt,
         end: &MessageEnd,
     ) -> Result<bool, StoreError> {
-        match finish(self.marks.get(message), attempt, end) {
+        let mark = self.marks.get(message);
+        let mark = mark.filter(|_| self.message(message).is_some());
+        match finish(mark, attempt, end) {
             Finish::Nothing => return Ok(false),
             Finish::Remove => {
                 self.delete_message(message);
@@ -2005,15 +2016,14 @@ impl MessageStore for MemoryStore {
             return Err(StoreError::NotFound);
         }
         check_settled(&message.id, self.marks.get(message))?;
-        if !self.marks.contains_key(message) {
-            return Ok(Resent::NotMarked);
-        }
         if self.fail_keyed_writes.load(Ordering::SeqCst) {
             return Err(StoreError::Io("再送の鍵の保存に失敗（試験）".into()));
         }
-        self.marks.remove(message);
         self.responses.insert(key.key.clone(), key.response.clone());
-        Ok(Resent::Ready)
+        Ok(match self.marks.remove(message) {
+            Some(_) => Resent::Ready,
+            None => Resent::NotMarked,
+        })
     }
 
     fn drop_unmarked(&mut self, messages: &[MessageRef]) -> Result<Vec<MessageRef>, StoreError> {
@@ -2027,6 +2037,11 @@ impl MessageStore for MemoryStore {
     }
 
     fn forget_message_sends(&mut self, at: Timestamp) -> Result<usize, StoreError> {
+        let kept: Vec<MessageRef> = (self.marks.keys())
+            .filter(|message| self.message(message).is_some())
+            .cloned()
+            .collect();
+        self.marks.retain(|message, _| kept.contains(message));
         Ok(self.lose(at, SERVICE_STOPPED, |_| true))
     }
 }

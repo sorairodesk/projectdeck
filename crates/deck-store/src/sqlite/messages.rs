@@ -69,6 +69,18 @@ fn unmark(c: &Connection, queue: MessageQueue, id: &QueuedMessageId) -> Result<(
     Ok(())
 }
 
+/// 発言を足す前に呼ぶ。前の版が発言だけを消して残った印を、新しい発言が引き継がないように。
+pub(super) fn begin(
+    tx: &Transaction<'_>,
+    queue: MessageQueue,
+    id: &QueuedMessageId,
+) -> Result<(), StoreError> {
+    match schema::has_executor_tables(tx)? {
+        true => unmark(tx, queue, id),
+        false => Ok(()),
+    }
+}
+
 /// 書き直してよいかを見て、受け付けられなかった印を外す。書き直しと同じトランザクションで呼ぶ。
 pub(super) fn edit(
     tx: &Transaction<'_>,
@@ -76,8 +88,12 @@ pub(super) fn edit(
     id: &QueuedMessageId,
 ) -> Result<(), StoreError> {
     if let Some(mark) = mark(tx, queue, id)? {
-        check_edit(id, Some(&mark))?;
-        unmark(tx, queue, id)?;
+        let id = id.clone();
+        let message = MessageRef { queue, id };
+        if exists(tx, &message)? {
+            check_edit(&message.id, Some(&mark))?;
+        }
+        unmark(tx, queue, &message.id)?;
     }
     Ok(())
 }
@@ -320,13 +336,17 @@ impl MessageStore for SqliteStore {
         }
         let mark = mark(&tx, message.queue, &message.id)?;
         check_settled(&message.id, mark.as_ref())?;
-        if mark.is_none() {
-            return Ok(Resent::NotMarked);
-        }
-        unmark(&tx, message.queue, &message.id)?;
+        // 印がなくても鍵を残す。残さないと、同じ要求の再送が、後で付いた印を外してもう一度渡す。
         remember(&tx, key)?;
+        let resent = match mark {
+            Some(_) => {
+                unmark(&tx, message.queue, &message.id)?;
+                Resent::Ready
+            }
+            None => Resent::NotMarked,
+        };
         tx.commit()?;
-        Ok(Resent::Ready)
+        Ok(resent)
     }
 
     fn drop_unmarked(&mut self, messages: &[MessageRef]) -> Result<Vec<MessageRef>, StoreError> {

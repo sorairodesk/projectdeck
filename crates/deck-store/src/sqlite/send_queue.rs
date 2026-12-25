@@ -40,6 +40,7 @@ pub(super) fn record(row: &Row<'_>) -> Result<QueuedRecord, StoreError> {
 pub(super) fn append(tx: &Transaction<'_>, records: &[QueuedRecord]) -> Result<(), StoreError> {
     for record in records {
         let (kind, target) = columns(&record.target);
+        messages::begin(tx, MessageQueue::User, &record.id)?;
         tx.execute(
             "INSERT INTO send_queue(id, target_kind, target, text, queued_at, origin)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",

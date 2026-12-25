@@ -88,6 +88,7 @@ pub(super) fn append(tx: &Transaction<'_>, messages: &[NewBotMessage]) -> Result
         .unwrap_or(0);
     for new in messages {
         let (kind, target) = columns(&new.target);
+        super::messages::begin(tx, MessageQueue::Bot, &new.id)?;
         tx.execute(
             "INSERT INTO bot_outbox
                  (id, target_kind, target, repos, text, queued_at, state, after_seq)
