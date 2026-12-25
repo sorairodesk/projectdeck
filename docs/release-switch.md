@@ -114,13 +114,17 @@ deploy/deckctl rollback
 
 切り替えで初めて起きた新しい版が、保存先の移行の途中で落ちると（電源が切れた、強制終了したなど）、保存先に書きかけの記録（`deck.sqlite3-journal`）が残ることがあります。この間、`deckctl` は保存先を確かめられないので、`switch` も `rollback` も断り、前の版も起こしません。入口はまだ切り替える前の版を向いているので、`deckctl status` の「今の版」も切り替える前の版のままです。
 
-**`deckctl rollback` は使いません**（読めるようになった後に使うと、切り替える前の版ではなく、さらに1つ前の版へ戻ります）。上から順に試します。
+**`deckctl rollback` は使いません**（読めるようになった後に使うと、切り替える前の版ではなく、さらに1つ前の版へ戻ります）。
 
-1. 新しい版を起こす：`systemctl --user start deck-service@<新しい版>`。書きかけを巻き戻し、残りの移行を続きから当てます。起きたら `systemctl --user stop deck-service@<新しい版>` で止め、2 で切り替える前の版を起こしてから、`deckctl switch <新しい版>` をやり直します。
+先に `deckctl status` を見ます。切り替える前の版が動いていて画面も開けるなら（電源が切れて PC を起こし直したときなど）、書きかけはもう巻き戻っているので、`deckctl switch <新しい版>` をやり直すだけです。そうでなければ、上から順に試します。起動は失敗しても3秒おきにやり直され、`systemctl start` はすぐ戻るので、起きたかは `deckctl health 127.0.0.1:<ポート>` で確かめます（ポートは `releases/<版>/config.json` の `bind`）。
+
+1. 新しい版を起こす：`systemctl --user start deck-service@<新しい版>`。書きかけを巻き戻し、残りの移行を続きから当てます。起きたら `systemctl --user stop deck-service@<新しい版>` で止め、そのまま `deckctl switch <新しい版>` をやり直します。
 2. 新しい版が起きなければ止めて（`systemctl --user stop deck-service@<新しい版>`）、切り替える前の版を起こす：`systemctl --user start deck-service@<切り替える前の版>`。前の版も書きかけを巻き戻して開けます。ただし、その移行が `MIN_READER` を上げるものなら、前の版は開けません。
-3. それも起きなければ、どちらの版も止めたまま、移行の直前の写しから戻して、切り替える前の版を起こす。
+3. それも起きなければ、**両方の版を止めてから**、移行の前の写しから戻して、切り替える前の版を起こす。前の版を止めずに保存先をどけると、起こし直された前の版が、空の保存先を作って動き出します。写しは、落ちるたびに途中の版の分もできるので、`<n>` がいちばん小さいもの（切り替える前の版の番号）を使います。写しのあとの書き込みは失われます。
 
 ```bash
+systemctl --user stop deck-service@<新しい版>
+systemctl --user stop deck-service@<切り替える前の版>
 mv <data_dir>/deck.sqlite3 <data_dir>/deck.sqlite3.broken    # -journal・-wal・-shm も一緒に
 releases/<切り替える前の版>/bin/deck-store-admin restore <data_dir>/backups/deck-v<n>-<時刻>.sqlite3 <data_dir>/deck.sqlite3
 systemctl --user start deck-service@<切り替える前の版>

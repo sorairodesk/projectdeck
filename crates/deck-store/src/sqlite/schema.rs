@@ -1159,7 +1159,7 @@ ALTER TABLE send_queue ADD COLUMN origin TEXT;
 /// - `approvals`：版を確かめて答える確認（`deck_api::ApprovalOffer`）の、確定と送達。判断待ち1件に1行。`route` は
 ///   開いたときの経路、`choices` は選べる答えの名前の JSON の配列。`choice` は人が選んだ答えで、答える前と、
 ///   期限切れなど人が答えずに閉じたときは NULL。`delivery` は送達の段階、`reason` は渡していない・分からない理由の
-///   名前、`recovery` は送った後の後始末で、送るものがある間に入る（期限切れの断りも送る）。
+///   名前、`recovery` は送った後か、送らずに終わった後の後始末。
 /// - `send_queue_marks`：渡している途中か、受け付けられなかったか、届いたか分からない発言の印。`queue` は発言の
 ///   ある表（`send_queue` か `bot_outbox`）、`message` はその `id`、`attempt` は試行の ID。前の版が発言の行だけを
 ///   消すことがあるので、行のない印は無視する。
