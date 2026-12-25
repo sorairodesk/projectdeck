@@ -118,7 +118,7 @@ use serde::{Deserialize, Serialize};
 use super::attention_stale::{is_open, unneeded};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
-use super::executor_guard::{cannot_resume, takes_no_messages};
+use super::executor_guard::{cannot_resume, takes_no_bot_messages};
 use super::merge_queue::notices::repo_key;
 use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
@@ -1741,7 +1741,7 @@ fn left_hint(resumable: Option<&AgentSession>, pr: &LeftPr) -> String {
             .to_owned();
     }
     match resumable {
-        Some(s) if takes_no_messages(s) => format!(
+        Some(s) if takes_no_bot_messages(s) => format!(
             "セッション「{}」は Codex の会話で、まだ発言を送れません。同じ作業を重ねて始めず、続けるか\
              終わらせるかを ask_user で利用者に聞いてください。",
             s.name.as_deref().unwrap_or("作業")

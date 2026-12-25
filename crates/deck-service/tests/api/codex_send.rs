@@ -1,0 +1,569 @@
+//! 画面の利用者の発言を、動いている Codex へ渡す（#90）。本物の [`deck_agent::ProcessPool`] と偽の app-server で動かす。
+
+use std::time::{Duration, Instant};
+
+use deck_store::{ExecutorGuard, MessageQueue};
+use serde_json::{Value, json};
+
+use crate::attachments::{upload, with_images};
+use crate::bot_control::pause;
+use crate::codex_start::codex_support::World;
+use crate::codex_start::{Deck, Disk, idle_codex, on_codex};
+use crate::common::*;
+use crate::send_queue::marks::put;
+
+type Rows = Vec<(String, Option<String>)>;
+
+fn row(text: &str, state: Option<&str>) -> (String, Option<String>) {
+    (text.into(), state.map(Into::into))
+}
+
+impl World {
+    /// `turn/start` で渡った本文。
+    fn turns(&self) -> Vec<String> {
+        let frames = self.sent();
+        let turns = frames.iter().filter(|f| f["method"] == "turn/start");
+        turns
+            .map(|f| f["params"]["input"][0]["text"].as_str().unwrap().into())
+            .collect()
+    }
+
+    /// 最後の `method` に答える。
+    fn answer(&self, method: &str, mut body: Value) {
+        let frames = self.sent();
+        let asked = frames.iter().rfind(|f| f["method"] == method).unwrap();
+        body["id"] = asked["id"].clone();
+        self.push_json(body);
+    }
+
+    fn accept(&self, turn: &str) {
+        self.answer(
+            "turn/start",
+            json!({ "result": { "turn": { "id": turn } } }),
+        );
+        self.note("turn/started", json!({ "id": turn }));
+    }
+
+    fn note(&self, method: &str, turn: Value) {
+        let params = json!({ "threadId": "th1", "turn": turn });
+        self.push_json(json!({ "method": method, "params": params }));
+    }
+
+    /// `n` 番目に始めたターンを終える。
+    fn finish(&self, n: usize) {
+        let turn = json!({ "id": format!("tu{n}"), "status": "completed" });
+        self.note("turn/completed", turn);
+    }
+
+    fn silent(&self, silent: bool) {
+        self.script.lock().unwrap().silent_start = silent;
+    }
+
+    /// 止めておいた準備を進める。
+    fn prepare(&self) {
+        self.answer(
+            "initialize",
+            json!({ "result": { "userAgent": "codex/0.177.4" } }),
+        );
+    }
+}
+
+impl Deck {
+    fn say(&self, id: &SessionId, text: &str) -> Result<SendOutcome, ApiError> {
+        self.h.service.send_message(id, say(text, text), true)
+    }
+
+    /// 定期の取り出しだけで、`done` になるまで待つ（10秒ごとの整理は動かさない）。
+    fn wait(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} にならない");
+            self.h.service.pump_runtime();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 時間がたっても、何も起きないことを確かめる前に回す。
+    fn idle_for_minutes(&self) {
+        for _ in 0..4 {
+            self.h.advance(60);
+            self.h.service.pump_runtime();
+        }
+        self.world().read_all();
+        self.h.service.pump_runtime();
+    }
+
+    fn rows(&self, id: &SessionId) -> Rows {
+        let rows = self.h.service.session_queue(id).unwrap().messages;
+        rows.into_iter().map(|row| (row.text, row.state)).collect()
+    }
+
+    fn wait_rows(&self, id: &SessionId, rows: &[(String, Option<String>)]) {
+        self.wait(&format!("{rows:?}"), || self.rows(id) == rows);
+    }
+
+    fn wait_turns(&self, texts: &[&str]) {
+        let world = self.world();
+        // 偽の相手が応答と開始を流し終えるまで待つ。先に終わりを流すと、順が入れ替わる。
+        let reacted = || world.reacted.load(Ordering::SeqCst) == world.total_frames();
+        self.wait(&format!("{texts:?}"), || {
+            world.turns() == texts && reacted()
+        });
+    }
+
+    fn first_row(&self, id: &SessionId) -> QueuedMessage {
+        let mut list = self.h.service.session_queue(id).unwrap().messages;
+        list.remove(0)
+    }
+
+    /// 会話に出た、利用者の発言。
+    async fn said(&self, id: &SessionId) -> Vec<String> {
+        let path = format!("/v2/sessions/{id}/messages?limit=50");
+        let page: MessagePage = read(self.h.get(&path).await).await;
+        let mine = page.messages.into_iter();
+        let mine = mine.filter(|message| message.role == MessageRole::User);
+        mine.flat_map(|message| message.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// 準備を止めたまま始める。[`World::prepare`] で進む。
+fn preparing(disk: &Disk, request: StartSessionRequest) -> (Deck, SessionId) {
+    let d = disk.open_with(None, |codex| {
+        codex.script.lock().unwrap().no_init_reply = true;
+    });
+    let id = d.start(request).unwrap().id;
+    let asked = || d.world().count_method("initialize") == 1;
+    d.wait("準備の始まり", asked);
+    (d, id)
+}
+
+/// 最初の発言は、準備の後に1回だけ渡る。受け付けられたら行が消え、会話に1つだけ出る。
+#[tokio::test]
+async fn the_first_message_goes_once_after_the_preparation() {
+    let disk = Disk::new("send-first");
+    let (d, id) = preparing(&disk, on_codex("k"));
+    d.idle_for_minutes();
+    assert_eq!(d.rows(&id), [row("実装して", None)]);
+    assert!(d.world().turns().is_empty());
+    d.world().prepare();
+    d.wait_turns(&["実装して"]);
+    d.wait_rows(&id, &[]);
+    assert_eq!(d.said(&id).await, ["実装して"]);
+    d.world().finish(1);
+    d.until(&id, SessionState::Idle).await;
+    d.idle_for_minutes();
+    assert_eq!(d.world().turns(), ["実装して"]);
+}
+
+/// 準備の前と作業中に送った発言を、入れた順に、1ターンに1つずつ渡す。「今すぐ伝える」も、後ろに並べる。bot の停止中も渡す。
+/// bot の行は残し、利用者の発言を待たせない。
+#[tokio::test]
+async fn messages_go_in_order_one_per_turn() {
+    let disk = Disk::new("send-order");
+    let (d, id) = preparing(&disk, idle_codex("k"));
+    put(&mut disk.store(), &id, MessageQueue::Bot, "bot");
+    let all = ["a", "b", "c", "d", "e"];
+    for text in &all[..3] {
+        assert!(d.say(&id, text).unwrap().queued);
+    }
+    d.world().prepare();
+    for n in 1..=all.len() {
+        d.wait_turns(&all[..n]);
+        d.wait("受け付け", || {
+            !d.rows(&id).iter().any(|(_, state)| state.is_some())
+        });
+        if n == 1 {
+            pause(&d.h.service);
+            d.h.service.bot_drive().unwrap();
+            assert!(d.say(&id, "d").unwrap().queued);
+            let now = SendRequest {
+                interrupt: true,
+                ..say("e", "e")
+            };
+            assert!(d.h.service.send_message(&id, now, true).unwrap().queued);
+        }
+        // ターンが終わるまで、次を渡さない。
+        d.idle_for_minutes();
+        assert_eq!(d.world().turns(), all[..n]);
+        d.world().finish(n);
+    }
+    d.until(&id, SessionState::Idle).await;
+    assert_eq!(d.said(&id).await, all);
+    assert_eq!(d.rows(&id), [row("bot の文", None)]);
+    let hold = d.h.service.session_queue(&id).unwrap().hold;
+    assert_eq!(hold, None);
+}
+
+/// 受ける途中か、渡す印を書く所で失敗しても、同じ鍵の再送で、行も届く発言も1つになる。印を書けなければ渡さず、
+/// しばらくしてからやり直す。
+#[tokio::test]
+async fn a_failure_while_receiving_never_doubles_a_message() {
+    for table in ["send_queue", "send_queue_marks"] {
+        for (n, at) in ["準備中", "作業中", "手空き"].into_iter().enumerate() {
+            let what = format!("{table} {at}");
+            let disk = Disk::new(&format!("send-fail-{table}-{n}"));
+            let (d, id) = preparing(&disk, idle_codex("k"));
+            if at != "準備中" {
+                d.world().prepare();
+                d.until(&id, SessionState::Idle).await;
+            }
+            if at == "作業中" {
+                d.world().note("turn/started", json!({ "id": "tu0" }));
+                d.until(&id, SessionState::Working).await;
+            }
+            disk.raw(&format!(
+                "CREATE TRIGGER full BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;"
+            ));
+            let first = d.say(&id, "a");
+            match table {
+                "send_queue" => {
+                    assert_eq!(first.unwrap_err().kind, ApiErrorKind::Internal, "{what}");
+                    assert!(d.rows(&id).is_empty(), "{what}");
+                }
+                _ => assert!(!first.unwrap().duplicate, "{what}"),
+            }
+            d.h.service.pump_runtime();
+            assert!(d.world().turns().is_empty(), "{what}");
+            disk.raw("DROP TRIGGER full;");
+            let again = d.say(&id, "a").unwrap();
+            assert!(
+                again.queued && again.duplicate == (table != "send_queue"),
+                "{what}"
+            );
+            assert!(d.say(&id, "a").unwrap().duplicate, "{what}");
+            match at {
+                "準備中" => d.world().prepare(),
+                "作業中" => {
+                    let turn = json!({ "id": "tu0", "status": "completed" });
+                    d.world().note("turn/completed", turn);
+                }
+                _ if table == "send_queue_marks" => {
+                    d.h.service.pump_runtime();
+                    assert_eq!(d.rows(&id), [row("a", None)], "すぐにはやり直さない");
+                    d.h.advance(31);
+                }
+                _ => {}
+            }
+            d.wait_turns(&["a"]);
+            d.wait_rows(&id, &[]);
+            d.world().finish(1);
+            d.until(&id, SessionState::Idle).await;
+            d.idle_for_minutes();
+            assert_eq!(d.world().turns(), ["a"], "{what}");
+            assert_eq!(d.said(&id).await, ["a"], "{what}");
+        }
+    }
+}
+
+/// 返事を待っている間は、書き直しも取り消しもできない。受け付けられた後は、もうない。
+#[tokio::test]
+async fn a_message_being_handed_over_cannot_be_changed() {
+    let disk = Disk::new("send-sending");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    world.silent(true);
+    d.say(&id, "a").unwrap();
+    d.wait_turns(&["a"]);
+    assert_eq!(d.rows(&id), [row("a", Some("sending"))]);
+    assert!(d.said(&id).await.is_empty());
+    let queued = d.first_row(&id).id;
+    let edit = || {
+        let request = UpdateQueuedMessageRequest {
+            text: "直した".into(),
+        };
+        d.h.service.update_queued_message(&queued, request, true)
+    };
+    let cancel = || d.h.service.cancel_queued_message(&queued);
+    for refused in [edit(), cancel()] {
+        assert_eq!(refused.unwrap_err().kind, ApiErrorKind::Conflict);
+    }
+    world.accept("tu1");
+    d.wait_rows(&id, &[]);
+    for refused in [edit(), cancel()] {
+        assert_eq!(refused.unwrap_err().kind, ApiErrorKind::NotFound);
+    }
+    assert_eq!(d.said(&id).await, ["a"]);
+}
+
+/// 断られた発言は、わけと一緒に残り、時間がたってもやり直さず、後ろも待たせる。書き直す・もう一度送る・取り消すの
+/// どれかで、次の取り出しから先へ進む。
+#[tokio::test]
+async fn a_refused_message_waits_for_the_user() {
+    for (n, texts) in [&["a", "a2", "b"][..], &["a", "a", "b"], &["a", "b"]]
+        .into_iter()
+        .enumerate()
+    {
+        let disk = Disk::new(&format!("send-refused-{n}"));
+        let d = disk.open();
+        let (id, world) = d.codex("k").await;
+        world.silent(true);
+        d.say(&id, "a").unwrap();
+        d.say(&id, "b").unwrap();
+        d.wait_turns(&["a"]);
+        world.answer(
+            "turn/start",
+            json!({ "error": { "code": -1, "message": "いっぱい" } }),
+        );
+        d.wait_rows(&id, &[row("a", Some("rejected")), row("b", None)]);
+        world.silent(false);
+        let refused = d.first_row(&id);
+        assert!(refused.reason.unwrap().contains("いっぱい"));
+        // 止まっているわけは、行の状態で分かる。「保護中」とは言わない。
+        assert_eq!(d.h.service.session_queue(&id).unwrap().hold, None);
+        d.idle_for_minutes();
+        assert_eq!(world.turns(), ["a"]);
+        assert_eq!(d.session(&id).await.state, SessionState::Idle);
+        assert!(d.said(&id).await.is_empty());
+        match n {
+            0 => {
+                let request = UpdateQueuedMessageRequest { text: "a2".into() };
+                let service = &d.h.service;
+                service
+                    .update_queued_message(&refused.id, request, true)
+                    .unwrap();
+            }
+            1 => {
+                let request = ResendQueuedMessageRequest {
+                    idempotency_key: key("again"),
+                };
+                d.h.service
+                    .resend_queued_message(&refused.id, &request)
+                    .unwrap();
+            }
+            _ => {
+                d.h.service.cancel_queued_message(&refused.id).unwrap();
+            }
+        }
+        for n in 2..=texts.len() {
+            d.wait_turns(&texts[..n]);
+            world.finish(n);
+        }
+        d.wait_rows(&id, &[]);
+        assert_eq!(d.said(&id).await, texts[1..]);
+    }
+}
+
+/// 返事が期限までに来なければ、会話を終わらせて「届いたか分からない」にする。取り消せて、後ろの発言は未送信のまま残る。
+#[tokio::test]
+async fn a_message_without_an_answer_is_unknown() {
+    let mut disk = Disk::new("send-silent");
+    disk.rpc = Duration::from_secs(2);
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    world.silent(true);
+    d.say(&id, "a").unwrap();
+    d.say(&id, "b").unwrap();
+    d.wait_rows(&id, &[row("a", Some("unknown")), row("b", None)]);
+    let lost = d.first_row(&id);
+    assert_eq!(lost.reason.as_deref(), Some(queued_reasons::EXECUTOR_GONE));
+    d.until(&id, SessionState::Failed).await;
+    d.idle_for_minutes();
+    assert_eq!(world.turns(), ["a"]);
+    assert_eq!(d.rows(&id), [row("a", Some("unknown")), row("b", None)]);
+    d.h.service.cancel_queued_message(&lost.id).unwrap();
+    assert_eq!(d.rows(&id), [row("b", None)]);
+}
+
+/// 渡した後、返事の前か、受け付けを書く前に Deck が落ちれば、次の起動で「届いたか分からない」になり、ひとりでに渡し直さない。
+#[tokio::test]
+async fn a_message_handed_over_before_a_crash_is_unknown() {
+    for accepted in [false, true] {
+        let disk = Disk::new(&format!("send-crash-{accepted}"));
+        let d = disk.open();
+        let (id, world) = d.codex("k").await;
+        world.silent(true);
+        d.say(&id, "a").unwrap();
+        d.wait_turns(&["a"]);
+        disk.raw(
+            "CREATE TRIGGER full BEFORE DELETE ON send_queue_marks
+             BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;",
+        );
+        if accepted {
+            world.accept("tu1");
+            d.until(&id, SessionState::Working).await;
+            world.read_all();
+            d.h.service.pump_runtime();
+            assert_eq!(d.said(&id).await, ["a"]);
+        }
+        assert_eq!(d.rows(&id), [row("a", Some("sending"))]);
+        drop(d);
+        disk.raw("DROP TRIGGER full;");
+        let d = disk.open();
+        for _ in 0..4 {
+            d.h.advance(60);
+            d.h.service.pump_runtime();
+        }
+        assert_eq!(d.rows(&id), [row("a", Some("unknown"))], "{accepted}");
+        let why = d.first_row(&id).reason;
+        assert_eq!(why.as_deref(), Some(queued_reasons::SERVICE_STOPPED));
+        assert_eq!(d.codex_starts(), 0);
+    }
+}
+
+/// 受け付けられたことを書けない間は、次の発言を渡さない。書けたら、渡し直さずに行を消し、すぐ次を渡す。
+#[tokio::test]
+async fn an_unsaved_answer_is_written_again() {
+    let disk = Disk::new("send-unsaved");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    disk.raw(
+        "CREATE TRIGGER full BEFORE DELETE ON send_queue_marks
+         BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;",
+    );
+    d.say(&id, "a").unwrap();
+    d.say(&id, "b").unwrap();
+    d.wait_turns(&["a"]);
+    d.until(&id, SessionState::Working).await;
+    world.finish(1);
+    d.until(&id, SessionState::Idle).await;
+    d.idle_for_minutes();
+    assert_eq!(world.turns(), ["a"]);
+    assert_eq!(d.rows(&id), [row("a", Some("sending")), row("b", None)]);
+    disk.raw("DROP TRIGGER full;");
+    d.wait_turns(&["a", "b"]);
+    d.wait_rows(&id, &[]);
+    assert_eq!(d.said(&id).await, ["a", "b"]);
+}
+
+/// 会話が終わり始めたら、子が消えるのを待たずに「届いたか分からない」にする。閉じる途中に返事が来れば、直る。
+#[tokio::test]
+async fn a_message_is_unknown_as_soon_as_codex_starts_to_end() {
+    for closes in [false, true] {
+        let mut disk = Disk::new(&format!("send-ending-{closes}"));
+        disk.grace = Duration::from_secs(30);
+        let d = disk.open();
+        let (id, world) = d.codex("k").await;
+        world.silent(true);
+        d.say(&id, "a").unwrap();
+        d.say(&id, "b").unwrap();
+        d.wait_turns(&["a"]);
+        world.descendants_alive.store(true, Ordering::SeqCst);
+        if closes {
+            world.stuck.store(true, Ordering::SeqCst);
+            let _ = d.h.service.close_session(&id);
+        } else {
+            world.crash();
+        }
+        d.wait_rows(&id, &[row("a", Some("unknown")), row("b", None)]);
+        assert_eq!(disk.guard(&id), ExecutorGuard::Live);
+        if closes {
+            world.accept("tu1");
+            d.wait_rows(&id, &[row("b", None)]);
+            world.stuck.store(false, Ordering::SeqCst);
+            world.crash();
+        }
+        world.descendants_alive.store(false, Ordering::SeqCst);
+        d.until_free(&disk, &id);
+        assert_eq!(world.turns(), ["a"]);
+    }
+}
+
+/// 準備の途中の中断は、ためた発言を全部取り消す。会話は残り、後から送った発言は渡る。
+#[tokio::test]
+async fn an_interrupt_during_the_preparation_drops_the_messages() {
+    let disk = Disk::new("send-interrupt");
+    let (d, id) = preparing(&disk, on_codex("k"));
+    d.say(&id, "a").unwrap();
+    d.h.service.interrupt_session(&id).unwrap();
+    assert!(d.rows(&id).is_empty());
+    d.world().prepare();
+    d.until(&id, SessionState::Idle).await;
+    d.idle_for_minutes();
+    assert!(d.world().turns().is_empty());
+    d.say(&id, "b").unwrap();
+    d.wait_turns(&["b"]);
+}
+
+/// 版の切り替えの準備中、終わる途中、前の実行のもの、終わったものには、ためずに断り、鍵も残さない。
+#[tokio::test]
+async fn a_codex_that_is_going_away_takes_no_messages() {
+    let cases = ["切り替え", "閉じる途中", "中断", "前の実行", "終わり"];
+    for (n, case) in cases.into_iter().enumerate() {
+        let mut disk = Disk::new(&format!("send-away-{n}"));
+        disk.grace = Duration::from_secs(30);
+        let mut d = disk.open();
+        let (id, world) = d.codex("k").await;
+        world.descendants_alive.store(true, Ordering::SeqCst);
+        match case {
+            "切り替え" => {
+                d.h.service.start_drain(600, false).unwrap();
+            }
+            "閉じる途中" => {
+                world.stuck.store(true, Ordering::SeqCst);
+                let _ = d.h.service.close_session(&id);
+            }
+            "中断" => {
+                world.crash();
+                d.until(&id, SessionState::Interrupted).await;
+            }
+            "前の実行" => {
+                d.h.service.shutdown();
+                drop(d);
+                d = disk.open();
+                assert_eq!(d.session(&id).await.state, SessionState::Unknown);
+            }
+            _ => {
+                world.descendants_alive.store(false, Ordering::SeqCst);
+                let _ = d.h.service.close_session(&id);
+                d.until(&id, SessionState::Done).await;
+            }
+        }
+        let error = d.say(&id, "a").unwrap_err();
+        let hint = match case {
+            "切り替え" => ApiErrorHint::RetryLater,
+            _ => ApiErrorHint::NewSession,
+        };
+        assert_eq!(
+            (error.kind, error.hint),
+            (ApiErrorKind::Conflict, Some(hint)),
+            "{case}"
+        );
+        assert!(d.rows(&id).is_empty(), "{case}");
+        if case == "切り替え" {
+            d.h.service.stop_drain().unwrap();
+            assert!(!d.say(&id, "a").unwrap().duplicate);
+            d.wait_turns(&["a"]);
+        }
+        world.stuck.store(false, Ordering::SeqCst);
+        world.descendants_alive.store(false, Ordering::SeqCst);
+        world.crash();
+    }
+}
+
+/// 添えた画像は、本文に書いた場所で渡す。受けたときの印がなくなっていても、受け付けられたら付け直す。
+#[tokio::test]
+async fn an_image_is_marked_when_its_message_is_accepted() {
+    let disk = Disk::new("send-image");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    world.silent(true);
+    let up = upload("up", "image/png", small_png(1));
+    let image: AttachmentRef = read(d.h.raw(up).await).await;
+    let request = with_images("見て", &[&image], "a");
+    d.h.service
+        .send_message(&id, request.clone(), true)
+        .unwrap();
+    let mark = format!("data/attachments/{}.sent", image.id.0);
+    let mark = disk.data.path().join(mark);
+    std::fs::remove_file(&mark).unwrap();
+    d.wait("渡す", || world.turns().len() == 1);
+    assert!(world.turns()[0].contains(&image.id.0));
+    // 応答が届かずに送り直すと、列に残っている間は、印も戻す。
+    assert!(
+        d.h.service
+            .send_message(&id, request, true)
+            .unwrap()
+            .duplicate
+    );
+    assert!(mark.exists());
+    std::fs::remove_file(&mark).unwrap();
+    world.accept("tu1");
+    d.wait_rows(&id, &[]);
+    assert!(mark.exists());
+}

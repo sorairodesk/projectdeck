@@ -1,4 +1,4 @@
-//! 渡そうとした発言の印（#90）を、サービスがどう扱うか。印を付ける側はまだないので、保存先に直に入れる。
+//! 渡そうとした発言の印（#90）を、サービスがどう扱うか。印は、保存先に直に入れる。渡して付けるのは `codex_send.rs`。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -51,14 +51,18 @@ fn marks(place: &Place, id: &SessionId) -> Vec<(MessageRef, MessageMark)> {
 }
 
 /// `id` への発言を保存先に足す。
-fn put(place: &Place, id: &SessionId, queue: MessageQueue, name: &str) -> MessageRef {
+pub(crate) fn put(
+    store: &mut (impl SendQueueStore + BotOutboxStore),
+    id: &SessionId,
+    queue: MessageQueue,
+    name: &str,
+) -> MessageRef {
     let message = MessageRef {
         queue,
         id: QueuedMessageId(name.into()),
     };
     let (id, target) = (message.id.clone(), QueueTarget::Session(id.clone()));
     let (text, queued_at) = (format!("{name} の文"), at(T0));
-    let mut store = place.store();
     match queue {
         MessageQueue::User => store.put_queued_message(&QueuedRecord {
             id,
@@ -111,8 +115,8 @@ async fn the_list_shows_what_became_of_a_message() {
     for queue in [MessageQueue::User, MessageQueue::Bot] {
         for state in MARKS {
             let (place, h, id) = deck().await;
-            let message = put(&place, &id, queue, "m");
-            put(&place, &id, MessageQueue::Bot, "z");
+            let message = put(&mut place.store(), &id, queue, "m");
+            put(&mut place.store(), &id, MessageQueue::Bot, "z");
             mark(&place, &message, "g", state);
             let expected = match state {
                 MarkState::Sending => shown("m", "sending", None),
@@ -134,7 +138,7 @@ async fn the_list_shows_what_became_of_a_message() {
 async fn a_message_is_sent_again_once_per_request() {
     for queue in [MessageQueue::User, MessageQueue::Bot] {
         let (place, h, id) = deck().await;
-        let message = put(&place, &id, queue, "m");
+        let message = put(&mut place.store(), &id, queue, "m");
         mark(&place, &message, "g", MarkState::Sending);
         error(resend(&h, &message, "k").await, ApiErrorKind::Conflict).await;
         assert_eq!(listed(&h, &id).await, [shown("m", "sending", None)]);
@@ -161,7 +165,7 @@ async fn a_message_is_sent_again_once_per_request() {
         read::<QueuedMessage>(resend(&h, &message, "plain").await).await;
         assert_eq!(marks(&place, &id).len(), 1);
 
-        let other = put(&place, &id, queue, "other");
+        let other = put(&mut place.store(), &id, queue, "other");
         error(resend(&h, &other, "k").await, ApiErrorKind::Conflict).await;
         read::<QueuedMessage>(h.delete(&queue_paths::message(&message.id)).await).await;
         let again: QueuedMessage = read(resend(&h, &message, "k").await).await;
@@ -182,7 +186,7 @@ async fn a_message_to_a_codex_that_is_going_away_is_not_sent_again() {
             SessionState::Unknown,
         ] {
             let (place, h, id) = deck().await;
-            let message = put(&place, &id, queue, "m");
+            let message = put(&mut place.store(), &id, queue, "m");
             mark(&place, &message, "g", MarkState::Unknown);
             let before = marks(&place, &id);
             h.runtime.push(as_codex(&id, state));
@@ -221,11 +225,11 @@ async fn messages_waiting_for_an_answer_are_unknown_after_a_restart() {
     let (place, h, id) = deck().await;
     let ended = h.start(SessionRole::Work, "k2").await.session.id;
     let refused = h.start(SessionRole::Work, "k3").await.session.id;
-    let user = put(&place, &id, MessageQueue::User, "u");
+    let user = put(&mut place.store(), &id, MessageQueue::User, "u");
     mark(&place, &user, "g", MarkState::Sending);
-    let bot = put(&place, &ended, MessageQueue::Bot, "b");
+    let bot = put(&mut place.store(), &ended, MessageQueue::Bot, "b");
     mark(&place, &bot, "g", MarkState::Sending);
-    let told = put(&place, &refused, MessageQueue::User, "r");
+    let told = put(&mut place.store(), &refused, MessageQueue::User, "r");
     mark(&place, &told, "g", MarkState::Rejected);
     h.emit(vec![
         as_codex(&ended, SessionState::Done),
@@ -276,7 +280,7 @@ async fn the_known_reason_is_kept_at_the_start() {
         let place = Place::new();
         place.crash_with("c", "/tmp/ws-work");
         let id = SessionId("c".into());
-        let message = put(&place, &id, MessageQueue::Bot, "b");
+        let message = put(&mut place.store(), &id, MessageQueue::Bot, "b");
         mark(&place, &message, "g-c", MarkState::Sending);
         let (h, _port) = place.start(&now);
         let list = listed(&h, &id).await;

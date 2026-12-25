@@ -1,7 +1,7 @@
 //! 利用者が Codex で作業を始める（#90）。本物の検査と [`ProcessPool`] をつなぎ、子プロセスだけを偽物にする。
 
 #[path = "../../../deck-agent/tests/codex_support/mod.rs"]
-mod codex_support;
+pub(crate) mod codex_support;
 
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
@@ -14,13 +14,13 @@ use deck_agent::{
 use deck_api::approval_kinds as kinds;
 use deck_service::{CodexGate, CodexPort};
 use deck_store::{
-    BotOutboxStore, ExecutorBinding, ExecutorGuard, ExecutorStore, MarkState, MessageQueue,
-    MessageRef, MessageStore, NewBotMessage, QueueTarget, SendQueueStore,
+    ExecutorBinding, ExecutorGuard, ExecutorStore, MarkState, MessageQueue, MessageStore,
+    QueueTarget,
 };
 
 use crate::bot_control::pause;
 use crate::common::*;
-use crate::send_queue::marks::mark_in;
+use crate::send_queue::marks::{mark_in, put};
 use crate::start_queue::{OpenCli, choose_mac, open_queue};
 
 /// 無操作の会話を止めるまでの秒数。
@@ -29,7 +29,7 @@ const IDLE: i64 = 900;
 type Step = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
 
 /// 本物の検査に、試験の仕掛けを足したもの。
-struct Gate {
+pub(crate) struct Gate {
     desk: CodexDesk,
     deny: Mutex<Option<LaunchPreparationError>>,
     /// 設定を書く直前（予約の後）に、1回だけ行う。
@@ -80,26 +80,28 @@ impl CodexGate for Gate {
 }
 
 /// 保存先と、Codex の置き場所。開き直すと、サービスを起動し直した形になる。
-struct Disk {
-    data: tempfile::TempDir,
+pub(crate) struct Disk {
+    pub(crate) data: tempfile::TempDir,
     files: Place,
     /// サービスを止めるとき、Codex が消えるのを待つ長さ。
     reap: Duration,
     /// 閉じるとき、自分で終わるのを待つ長さ。
-    grace: Duration,
+    pub(crate) grace: Duration,
+    /// 準備の1段と、`turn/start` の応答を待つ長さ。
+    pub(crate) rpc: Duration,
 }
 
-struct Deck {
-    h: Harness,
+pub(crate) struct Deck {
+    pub(crate) h: Harness,
     gate: Arc<Gate>,
-    codex: Launcher,
+    pub(crate) codex: Launcher,
     claude: OpenCli,
     /// プールの時計。
     time: Arc<AtomicI64>,
 }
 
 impl Disk {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         for folder in ["/tmp/ws", "/tmp/ws-work", "/tmp/ws-work-other"] {
             std::fs::create_dir_all(folder).unwrap();
         }
@@ -108,15 +110,16 @@ impl Disk {
             files: Place::new(name),
             reap: Duration::from_millis(200),
             grace: Duration::from_millis(100),
+            rpc: Duration::from_secs(30),
         }
     }
 
-    fn store(&self) -> SqliteStore {
+    pub(crate) fn store(&self) -> SqliteStore {
         store_in(self.data.path())
     }
 
     /// 保存先を直に書き換える（書けない場合を作る）。
-    fn raw(&self, sql: &str) {
+    pub(crate) fn raw(&self, sql: &str) {
         let c = rusqlite::Connection::open(self.data.path().join("deck.sqlite3")).unwrap();
         c.execute_batch(sql).unwrap();
     }
@@ -125,17 +128,24 @@ impl Disk {
         self.store().executor_binding(id).unwrap()
     }
 
-    fn guard(&self, id: &SessionId) -> ExecutorGuard {
+    pub(crate) fn guard(&self, id: &SessionId) -> ExecutorGuard {
         self.row(id).unwrap().guard
     }
 
-    fn open(&self) -> Deck {
+    pub(crate) fn open(&self) -> Deck {
         self.open_with(None, |_| {})
     }
 
-    fn open_with(&self, max_live_processes: Option<u32>, set: impl Fn(&mut Launcher)) -> Deck {
+    pub(crate) fn open_with(
+        &self,
+        max_live_processes: Option<u32>,
+        set: impl Fn(&mut Launcher),
+    ) -> Deck {
         let gate = Arc::new(Gate::new(&self.files));
-        let opts = Opts::default();
+        let opts = Opts {
+            rpc_timeout: self.rpc,
+            ..Opts::default()
+        };
         let mut codex = launcher(&opts);
         codex.executor = Arc::new(gate.desk.executor());
         set(&mut codex);
@@ -152,6 +162,7 @@ impl Disk {
             Box::new(
                 runtime_for(&codex, &time, &Arc::default(), &opts)
                     .with_stop_port(port.clone())
+                    .with_init_timeouts(self.rpc, self.rpc)
                     .with_close_grace(self.grace)
                     .with_reap_limit(reap)
                     .with_close_all_limit(reap),
@@ -196,28 +207,36 @@ fn request(k: &str, issue: u32, provider: Option<Provider>) -> StartSessionReque
     }
 }
 
-fn on_codex(k: &str) -> StartSessionRequest {
+pub(crate) fn on_codex(k: &str) -> StartSessionRequest {
     request(k, 1, Some(Provider::Codex))
 }
 
+/// 最初の発言なしで始める。準備が済むと、手が空く。
+pub(crate) fn idle_codex(k: &str) -> StartSessionRequest {
+    StartSessionRequest {
+        prompt: None,
+        ..on_codex(k)
+    }
+}
+
 impl Deck {
-    fn start(&self, request: StartSessionRequest) -> Result<AgentSession, ApiError> {
+    pub(crate) fn start(&self, request: StartSessionRequest) -> Result<AgentSession, ApiError> {
         let started = self.h.service.start_session(request, false);
         started.map(|response| response.session)
     }
 
-    /// 準備が済むまで待った Codex と、その子。
-    async fn codex(&self, k: &str) -> (SessionId, World) {
-        let id = self.start(on_codex(k)).unwrap().id;
+    /// 準備が済んで、手の空いた Codex と、その子。
+    pub(crate) async fn codex(&self, k: &str) -> (SessionId, World) {
+        let id = self.start(idle_codex(k)).unwrap().id;
         self.until(&id, SessionState::Idle).await;
         (id, self.world())
     }
 
-    fn world(&self) -> World {
+    pub(crate) fn world(&self) -> World {
         self.codex.worlds.lock().unwrap().last().unwrap().clone()
     }
 
-    fn codex_starts(&self) -> usize {
+    pub(crate) fn codex_starts(&self) -> usize {
         self.codex.launches.load(Ordering::SeqCst)
     }
 
@@ -225,12 +244,12 @@ impl Deck {
         self.claude.opened.lock().unwrap().len()
     }
 
-    async fn session(&self, id: &SessionId) -> AgentSession {
+    pub(crate) async fn session(&self, id: &SessionId) -> AgentSession {
         let sessions = self.h.state().await.sessions;
         sessions.into_iter().find(|s| s.id == *id).unwrap()
     }
 
-    async fn until(&self, id: &SessionId, state: SessionState) {
+    pub(crate) async fn until(&self, id: &SessionId, state: SessionState) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             self.h.service.pump_runtime();
@@ -248,7 +267,7 @@ impl Deck {
     }
 
     /// 守りが解けるまで待つ。
-    fn until_free(&self, disk: &Disk, id: &SessionId) {
+    pub(crate) fn until_free(&self, disk: &Disk, id: &SessionId) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while disk.guard(id) == ExecutorGuard::Live {
             assert!(Instant::now() < deadline, "守りが解けない");
@@ -324,6 +343,9 @@ async fn a_start_is_reserved_before_the_process() {
     assert_eq!(row.binding.workdir, "/tmp/ws-work");
     assert_eq!(row.thread, None);
 
+    // 最初の発言は、準備が済むまで渡さずに見せる。
+    assert_eq!(d.h.session_queue(&started.id).await, ["実装して"]);
+    assert_eq!(d.world().count_method("turn/start"), 0);
     d.until(&started.id, SessionState::Idle).await;
     assert_eq!(d.codex_starts(), 1);
     // 世代が違えば、会話の ID は残らない。
@@ -331,9 +353,6 @@ async fn a_start_is_reserved_before_the_process() {
         disk.row(&started.id).unwrap().thread.as_deref(),
         Some("th1")
     );
-    // 最初の発言は、まだ渡さずに見せる。
-    assert_eq!(d.h.session_queue(&started.id).await, ["実装して"]);
-    assert_eq!(d.world().count_method("turn/start"), 0);
     let path = format!("/v2/sessions/{}", started.id);
     let shown: SessionResponse = read(d.h.get(&path).await).await;
     let [stamp] = &shown.launches[..] else {
@@ -520,8 +539,7 @@ async fn a_second_codex_is_told_what_holds_the_slot() {
 
     let disk = Disk::new("svc-slot");
     let d = disk.open();
-    let first = d.start(on_codex("k1")).unwrap().id;
-    d.until(&first, SessionState::Idle).await;
+    let (first, _) = d.codex("k1").await;
     let error = d.start(on_codex("k2")).unwrap_err();
     assert_eq!(error.approval_kind.as_deref(), Some(kinds::SLOT_HELD_IDLE));
     assert_eq!(error.hint, None);
@@ -737,6 +755,7 @@ async fn the_next_service_takes_over_what_is_left() {
         let disk = Disk::new(&format!("svc-shutdown-{left}"));
         let d = disk.open();
         let (codex, world) = d.codex("k").await;
+        put(&mut disk.store(), &codex, MessageQueue::User, "残り");
         world.descendants_alive.store(left, Ordering::SeqCst);
         d.h.service.shutdown();
         let guard = match left {
@@ -747,7 +766,7 @@ async fn the_next_service_takes_over_what_is_left() {
         drop(d);
         let d = disk.open();
         assert_eq!(disk.guard(&codex), guard);
-        assert_eq!(d.h.session_queue(&codex).await, ["実装して"]);
+        assert_eq!(d.h.session_queue(&codex).await, ["残り の文"]);
         let next = d.start(on_codex("k2"));
         if left {
             let error = next.unwrap_err();
@@ -825,21 +844,10 @@ async fn a_marked_message_stays_marked_while_codex_is_going_away() {
         }));
         d.until(&id, SessionState::Working).await;
         let target = QueueTarget::Session(id.clone());
-        let bot = QueuedMessageId("bot".into());
         let mut store = disk.store();
-        store
-            .put_bot_messages(&[NewBotMessage {
-                id: bot.clone(),
-                target: target.clone(),
-                repos: Vec::new(),
-                text: "bot の文".into(),
-                queued_at: at(T0),
-            }])
-            .unwrap();
-        let user = store.queued_messages(&target).unwrap().remove(0).id;
-        let rows = [(MessageQueue::User, user), (MessageQueue::Bot, bot)];
-        let (queue, message) = rows[at_row].clone();
-        let row = MessageRef { queue, id: message };
+        let user = put(&mut store, &id, MessageQueue::User, "user");
+        let bot = put(&mut store, &id, MessageQueue::Bot, "bot");
+        let row = [user, bot][at_row].clone();
         mark_in(&mut store, &row, "g", MarkState::Rejected);
         let marks = store.message_marks(&target).unwrap();
         assert_eq!(marks.len(), 1);

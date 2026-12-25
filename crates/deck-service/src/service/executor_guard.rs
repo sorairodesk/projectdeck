@@ -8,12 +8,14 @@
 //! 始められる。終わり始めたら、消えたと確かめるまで守る。守りがなければ、どの操作も、OS もファイルも見ない。
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use deck_agent::{AgentRuntime, ExecutorSignal, FencedWhy, both_paths, overlaps};
 use deck_api::*;
-use deck_store::{NewExecutorBinding, StoreError, StoredState};
+use deck_store::{MessageEnd, NewExecutorBinding, StoreError, StoredState};
 
 use super::bot_control::LeftBehind;
+use super::codex_messages::rejected;
 use super::revive::unresumable_session;
 use super::{Inner, Service, batch, conflict, is_ended, lock, restart_record};
 use crate::GuardedDirs;
@@ -35,14 +37,18 @@ pub(super) fn cannot_resume(session: &AgentSession) -> bool {
     session.state == SessionState::Unknown && session.provider == Provider::Codex
 }
 
-/// Codex の会話には、まだ発言を渡せない（#90）。ためると、渡せるようになった版で古い発言が届くので、ためずに断る。
-pub(super) fn takes_no_messages(session: &AgentSession) -> bool {
+/// bot と Deck は、Codex の会話へはまだ送れない（#90）。ためると、送れるようになった版で古い発言が届くので、ためずに断る。
+/// 利用者は送れる（`codex_messages.rs`）。
+pub(super) fn takes_no_bot_messages(session: &AgentSession) -> bool {
     session.provider == Provider::Codex
 }
 
-/// [`takes_no_messages`] の会話なら断る。終わった会話は、呼ぶ側の、終わっているという断りに任せる。
+/// `merge_queue/notices.rs` が、前の名前で使う。
+pub(super) use takes_no_bot_messages as takes_no_messages;
+
+/// [`takes_no_bot_messages`] の会話なら断る。終わった会話は、呼ぶ側の、終わっているという断りに任せる。
 pub(super) fn ensure_takes_messages(session: &AgentSession) -> Result<(), ApiError> {
-    if !takes_no_messages(session) || is_ended(session.state) {
+    if !takes_no_bot_messages(session) || is_ended(session.state) {
         return Ok(());
     }
     Err(match cannot_resume(session) {
@@ -64,6 +70,10 @@ pub(crate) fn refuse_guarded(guarded: &[GuardedDirs], dir: &Path) -> Result<(), 
 pub(super) struct Held {
     pub(super) binding: NewExecutorBinding,
     phase: Phase,
+    /// 準備ができた。発言は、ここから渡す。
+    ready: bool,
+    /// 終わり始めたときに、返事を待っていた発言を「届いたか分からない」にした。
+    lost: bool,
     /// 会話の中で知らせる、始められなかった理由。書けたら空にする。
     told: Option<String>,
     /// 書けなかったことを、前に知らせた文。同じ文は、もう出さない。
@@ -87,6 +97,8 @@ impl Held {
         Self {
             binding,
             phase: Phase::Running,
+            ready: false,
+            lost: false,
             told: None,
             complained: None,
         }
@@ -268,13 +280,28 @@ impl Service {
                 || (targets.iter().any(on_track) && !targets.iter().any(works))
         };
         state.sessions.iter().any(|s| {
-            takes_no_messages(s)
+            s.provider == Provider::Codex
                 && s.role == Some(SessionRole::Work)
                 && !is_ended(s.state)
                 && s.state != SessionState::Unknown
                 && holds(s)
                 && !self.is_ending(&s.id)
         })
+    }
+
+    /// `id` が、まだ準備している Codex か。
+    pub(super) fn codex_prepares(&self, id: &SessionId) -> bool {
+        let executors = lock(&self.executors);
+        let mut held = executors.iter().filter(|held| held.binding.session == *id);
+        held.any(|held| held.phase == Phase::Running && !held.ready)
+    }
+
+    /// 準備ができて、終わり始めていない Codex の世代。
+    pub(super) fn ready_generation(&self, id: &SessionId) -> Option<String> {
+        let executors = lock(&self.executors);
+        let held = executors.iter().find(|held| held.binding.session == *id)?;
+        let ready = held.phase == Phase::Running && held.ready;
+        ready.then(|| held.binding.generation.clone())
     }
 
     /// `id` が、終わる途中の Codex か。
@@ -316,7 +343,7 @@ impl Service {
         }
     }
 
-    /// 準備の結果を残す。古い世代のものは使わない。
+    /// 準備と、渡した発言の結果を残す。古い世代のものは使わない。
     pub(super) fn hear_executors(&self, signals: Vec<ExecutorSignal>) {
         for signal in signals {
             match signal {
@@ -336,6 +363,11 @@ impl Service {
                     if let Err(error) = kept {
                         eprintln!("deck-service: {session} の会話の ID を残せない: {error}");
                     }
+                    self.change_executor(&session, |held| {
+                        held.ready |= held.binding.generation == generation.to_string();
+                    });
+                    // 「手が空いた」が先に取り出されていれば、もう出来事は来ない。
+                    self.queue_dirty.store(true, Ordering::SeqCst);
                 }
                 ExecutorSignal::Refused {
                     session,
@@ -346,13 +378,20 @@ impl Service {
                         held.told = Some(not_ready(&reason));
                     }
                 }),
-                // まだ `start_turn` で渡していない。
-                ExecutorSignal::TurnAccepted { .. } | ExecutorSignal::TurnRejected { .. } => {}
+                ExecutorSignal::TurnAccepted { attempt, .. } => {
+                    self.turn_ended(&attempt, MessageEnd::Accepted);
+                }
+                ExecutorSignal::TurnRejected {
+                    attempt, reason, ..
+                } => self.turn_ended(&attempt, rejected(&reason)),
             }
         }
+        // 前に書けなかった分も、毎回書き直す。
+        self.write_turn_ends();
     }
 
-    /// いないと分かった Codex の守りを解き、まだ書けていない理由を会話に残す。書けなければ、次の回にやり直す。
+    /// 終わり始めた Codex の返事を待っていた発言を「届いたか分からない」にし、いないと分かったものの守りを解き、まだ
+    /// 書けていない理由を会話に残す。書けなければ、次の回にやり直す。
     pub(super) fn review_executors(&self, runtime: &dyn AgentRuntime) {
         let moving = |held: &Held| held.told.is_some() || held.phase != Phase::Running;
         let list = lock(&self.executors).clone();
@@ -361,7 +400,13 @@ impl Service {
             if held.phase == Phase::Left && !runtime.unreaped().contains(&id) {
                 held.phase = Phase::Gone(SessionState::Failed);
             }
-            let written = match held.phase {
+            let ends = held.phase != Phase::Running;
+            let lost = match ends && !held.lost {
+                true => self.lose_turn(&held.binding),
+                false => Ok(()),
+            };
+            held.lost |= ends && lost.is_ok();
+            let written = lost.and_then(|()| match held.phase {
                 Phase::Gone(state) => {
                     let end = |session: &mut AgentSession, _| {
                         session.state = state;
@@ -371,10 +416,11 @@ impl Service {
                     self.reclaim_guarded(&held.binding, lost, held.told.as_deref(), end)
                 }
                 _ => self.tell_executor(&held),
-            };
+            });
             match written {
                 Ok(()) if matches!(held.phase, Phase::Gone(_)) => {
                     self.forget_executor(&id);
+                    self.forget_turn(&id);
                     continue;
                 }
                 Ok(()) => held.told = None,
@@ -718,7 +764,7 @@ pub(super) mod tests {
     }
 
     /// 今の起動が `folder` で起こした Codex。
-    fn started(service: &Service, folder: &Path) -> SessionId {
+    pub(in crate::service) fn started(service: &Service, folder: &Path) -> SessionId {
         let id = SessionId("codex".into());
         let mut binding = binding(folder, None);
         binding.session = id.clone();
