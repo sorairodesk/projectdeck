@@ -95,9 +95,14 @@ async fn a_board_only_project_can_get_a_clone_later() {
     for name in ["p", "nope"] {
         error(deck.prepare(name).await, ApiErrorKind::Invalid).await;
     }
-    // 起動し直しても、印は残る。
+    // 起動し直しても、印は残る。設定のファイルの企画は、clone の場所がなくても、この確かめでは断らない。
     drop(deck);
-    let again = super::deck(dir.path());
+    let setup = Setup {
+        cloned: vec![],
+        ..Setup::default()
+    };
+    let again = deck_with(dir.path(), setup);
+    let _: SessionResponse = read(again.start_first("p", "p").await).await;
     let state = state_of(&again.list().await, "app");
     assert_eq!(state, Some(ProjectCloneState::Ready));
 }
@@ -350,7 +355,7 @@ async fn a_waiting_start_outlives_the_preparation() {
         // 端末のフォルダと違い、何度断られてもやめない。
         for _ in 0..8 {
             h.service.start_ready_tracks().unwrap();
-            h.advance(600);
+            h.advance(130);
         }
         let label = badge(&h, 2).await;
         assert_eq!(
@@ -399,47 +404,191 @@ async fn an_automatic_start_waits_for_the_clone() {
     }
 }
 
+/// 用意に失敗したら、わけを添えて断り、順番待ちもやめて頼んだ bot に知らせる。
+#[tokio::test]
+async fn a_failed_preparation_ends_the_wait() {
+    let (h, bot) = one_slot(None).await;
+    let first = started_session(&start(&h, &bot, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &bot, 2).await["status"], "waiting");
+    let dir = tempfile::tempdir().unwrap();
+    // 置き場所にファイルがあるので、`git` も `gh` も呼ばずに失敗する。
+    fs::create_dir_all(dir.path().join("worktrees")).unwrap();
+    fs::write(dir.path().join("worktrees/.clones"), "").unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
+    h.service.begin_clones();
+    let clone = settled(&h).await;
+    assert_eq!(clone.state, ProjectCloneState::Failed);
+    assert!(clone.reason.is_some());
+    put_state(&h, &first, SessionState::Idle);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(badge(&h, 2).await, None);
+    fs::remove_file(dir.path().join("worktrees/.clones")).unwrap();
+    put_clone(dir.path(), "o/r");
+    h.service.start_ready_tracks().unwrap();
+    assert!(starts(&h, "#2 を実装する").is_empty());
+}
+
+/// 企画 `p` の clone の用意が終わるまで待つ。
+async fn settled(h: &Harness) -> ProjectClone {
+    for _ in 0..500 {
+        let list = h.service.project_registry(None).unwrap();
+        let clone = list.projects[0].clone.clone().unwrap();
+        use ProjectCloneState::{Cloning, Queued};
+        if !matches!(clone.state, Queued | Cloning) {
+            return clone;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("用意が終わらない");
+}
+
+/// 動いている間になくなった clone は、次の更新で用意し直す。
+#[tokio::test]
+async fn a_lost_clone_is_prepared_again() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
+    put_clone(dir.path(), "o/r");
+    h.service.begin_clones();
+    assert_eq!(settled(&h).await.state, ProjectCloneState::Ready);
+    fs::remove_dir_all(dir.path().join("worktrees/.clones")).unwrap();
+    assert_eq!(settled(&h).await.state, ProjectCloneState::Missing);
+    // `git` と `gh` を呼ぶ前に失敗させて、始めたことを見る。
+    fs::write(dir.path().join("worktrees/.clones"), "").unwrap();
+    h.service.refresh_clones();
+    assert_eq!(settled(&h).await.state, ProjectCloneState::Failed);
+}
+
+/// 用意が抜けていれば（ファイルを書いたあとで落ちたなど）、同じ要求で始まる。外した企画をもう一度外しても、同じ
+/// リポジトリを使う別の企画の用意はやめない。
+#[tokio::test]
+async fn repeated_requests_leave_the_right_clone_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = |name: &str, removed_at: Value| {
+        json!({"id": name, "name": name, "clone": true, "removed_at": removed_at,
+            "added_at": "2026-12-22T07:00:00Z", "repos": [{"owner": "me", "name": "app"}]})
+    };
+    let saved = [
+        entry("old", json!("2026-12-23T07:00:00Z")),
+        entry("app", Value::Null),
+    ];
+    fs::write(
+        dir.path().join(FILE),
+        json!({"projects": saved}).to_string(),
+    )
+    .unwrap();
+    let deck = deck(dir.path());
+    let missing = Some(ProjectCloneState::Missing);
+    assert_eq!(state_of(&deck.list().await, "app"), missing);
+    let list = deck.add_with_clone("app", "me/app").await;
+    assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Queued));
+    let list: ProjectRegistry = read(deck.post(REMOVE, &json!({"id": "old"})).await).await;
+    assert_eq!(state_of(&list, "app"), Some(ProjectCloneState::Queued));
+}
+
+const MESSAGES: &str = "/v2/coordinators/project-p/messages";
+
+/// 企画 `p`（`o/<name>`）の bot が起きていて、返事を終えた Deck。
+async fn with_bot(name: &str) -> (Harness, SessionId) {
+    let (h, _) = one_slot(Some(100_000)).await;
+    h.works.lock().unwrap().projects[0].repos = vec![repo(&format!("o/{name}"))];
+    h.service.poll_works().unwrap();
+    let sent = h.say(MESSAGES, "はじめ", "1").await;
+    h.emit(vec![finished(&sent.session, "1", false)]);
+    h.owned_state(&sent.session, SessionState::Idle, SessionRole::Coordinator);
+    assert_eq!(read_dirs(&h), [Vec::<PathBuf>::new()]);
+    (h, sent.session)
+}
+
+/// bot を起こすたびに渡した、読むフォルダ。
+fn read_dirs(h: &Harness) -> Vec<Vec<PathBuf>> {
+    let specs = h.launched().into_iter();
+    let bots = specs.filter(|spec| spec.role == SessionRole::Coordinator);
+    bots.map(|spec| spec.add_dirs).collect()
+}
+
+/// bot のプロセスを止めた回数。
+fn closed(h: &Harness, bot: &SessionId) -> usize {
+    let calls = h.runtime.calls().into_iter();
+    let own = |call: &RuntimeCall| matches!(call, RuntimeCall::Close(id) if id == bot);
+    calls.filter(own).count()
+}
+
 /// 企画の bot は、できた clone を読める。前から起きていれば、プロセスを1回だけ止め、次に送るときに渡し直す。
 #[tokio::test]
 async fn the_bot_reads_the_clone_from_its_next_turn() {
+    // 出さないと決めた名前のものは渡さない。
     for name in ["R", "company"] {
-        let (h, _) = one_slot(Some(100_000)).await;
+        let (h, bot) = with_bot(name).await;
         let dir = tempfile::tempdir().unwrap();
-        h.works.lock().unwrap().projects[0].repos = vec![repo(&format!("o/{name}"))];
-        h.service.poll_works().unwrap();
-        let fields = json!({"repos": [{"owner": "O", "name": name}]});
+        let fields = json!({"clone": true, "repos": [{"owner": "O", "name": name}]});
         register_p_with(&h, dir.path(), &[], &fields);
-        let messages = "/v2/coordinators/project-p/messages";
-        let read_dirs = || {
-            let specs = h.launched().into_iter();
-            let bots = specs.filter(|spec| spec.role == SessionRole::Coordinator);
-            bots.map(|spec| spec.add_dirs).collect::<Vec<_>>()
+        let prepare = || {
+            let request = CloneProjectRequest { id: id("p") };
+            h.service.prepare_project_clone(request).unwrap()
         };
-        let sent = h.say(messages, "はじめ", "1").await;
-        h.emit(vec![finished(&sent.session, "1", false)]);
-        h.owned_state(&sent.session, SessionState::Idle, SessionRole::Coordinator);
-        assert_eq!(read_dirs(), [Vec::<PathBuf>::new()]);
-
+        prepare();
         let place = put_clone(dir.path(), &format!("o/{name}"));
-        let request = CloneProjectRequest { id: id("p") };
-        h.service.prepare_project_clone(request).unwrap();
-        let closed = || {
-            let calls = h.runtime.calls();
-            let closes = calls.iter().filter(|c| matches!(c, RuntimeCall::Close(_)));
-            closes.count()
-        };
-        // 返事の直後は止めず、次の回にする。
-        h.service.tick_coordinators();
-        assert_eq!(closed(), 0);
-        h.advance(60);
-        for _ in 0..3 {
+        h.service.begin_clones();
+        assert_eq!(settled(&h).await.state, ProjectCloneState::Ready);
+        // 返事の直後は止めず、次の回にする。用意の口をもう一度呼んでも、止めるのは1回だけ。
+        let mut seen = Vec::new();
+        for _ in 0..200 {
             h.service.tick_coordinators();
+            seen.push(closed(&h, &bot));
+            prepare();
             h.advance(60);
+            if seen.len() > 3 && seen[seen.len() - 3] == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(closed(), 1);
-        h.say(messages, "つぎ", "2").await;
-        // 出さないと決めた名前のものは渡さない。
+        assert_eq!((seen[0], seen.last()), (0, Some(&1)), "{seen:?}");
+        h.say(MESSAGES, "つぎ", "2").await;
         let shown = (name != "company").then_some(place).into_iter().collect();
-        assert_eq!(read_dirs(), [vec![], shown], "{name}");
+        assert_eq!(read_dirs(&h), [vec![], shown], "{name}");
     }
+}
+
+/// 看板だけの企画で、前に用意した clone を使い始めたときも読ませる。ほかの企画の clone は、企画の bot には渡さず、
+/// 企画をまたぐ bot にだけ渡す。
+#[tokio::test]
+async fn a_project_bot_reads_only_its_own_clone() {
+    let (h, bot) = with_bot("r").await;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = |name: &str, target: &str, clone: bool| {
+        let target = repo(target);
+        json!({"id": name, "name": name, "clone": clone, "added_at": "2026-12-22T07:00:00Z",
+            "repos": [{"owner": target.owner, "name": target.name}]})
+    };
+    let saved = [entry("p", "o/r", false), entry("other", "me/secret", true)];
+    fs::write(
+        dir.path().join(FILE),
+        json!({"projects": saved}).to_string(),
+    )
+    .unwrap();
+    let rules = RepoRules {
+        runner: Arc::new(Gh::default()),
+        accounts: GhAccounts::default(),
+        identities: GhIdentities::default(),
+        exclude_names: Vec::new(),
+        exclude_dirs: Vec::new(),
+    };
+    let clones = clone_settings(dir.path(), &[]);
+    let registry = Registry::open(dir.path(), Vec::new(), clones, rules);
+    h.service.enable_project_registry(registry).unwrap();
+    let (own, other) = (
+        put_clone(dir.path(), "o/r"),
+        put_clone(dir.path(), "me/secret"),
+    );
+    let request = CloneProjectRequest { id: id("p") };
+    h.service.prepare_project_clone(request).unwrap();
+    h.advance(60);
+    h.service.tick_coordinators();
+    assert_eq!(closed(&h, &bot), 1);
+    h.say(MESSAGES, "つぎ", "2").await;
+    assert_eq!(read_dirs(&h), [vec![], vec![own.clone()]]);
+    h.say("/v2/coordinators/global/messages", "全体", "3").await;
+    assert_eq!(read_dirs(&h).pop(), Some(vec![own, other]));
 }

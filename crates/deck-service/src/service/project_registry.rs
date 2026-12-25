@@ -246,13 +246,17 @@ impl ProjectRegistry {
         };
         let repos: Vec<RepoRef> = entry.repos().collect();
         self.check_can_clone(&repos)?;
-        if !entry.clone {
+        let first = !entry.clone;
+        if first {
             saved.want_clone(id);
             self.save(&saved)?;
             eprintln!("deck-service: 企画「{id}」の手元の clone を、Deck が用意する");
         }
         self.show(&saved);
-        self.start_clone(id, &repos);
+        repos.iter().for_each(|repo| self.clones.prepare(repo));
+        if first {
+            self.reread_ready(id, &repos);
+        }
         Ok(self.view(Ok(saved), None))
     }
 
@@ -264,13 +268,10 @@ impl ProjectRegistry {
         }
     }
 
-    /// 企画 `id` の clone を用意する。前に用意したものがあれば、それを使う。
-    fn start_clone(&self, id: &ProjectId, repos: &[RepoRef]) {
-        for repo in repos {
-            self.clones.prepare(repo);
-            if self.clones.has(repo) {
-                self.clones.reread(id);
-            }
+    /// 前に用意した clone を使い始めたら、起きている bot にも読ませる。これから作るものは、できたときに読ませる。
+    fn reread_ready(&self, id: &ProjectId, repos: &[RepoRef]) {
+        if repos.iter().any(|repo| self.clones.has(repo)) {
+            self.clones.reread(id);
         }
     }
 }
@@ -450,7 +451,8 @@ impl Service {
             request.id, repo.owner, repo.name
         );
         self.finish_adding(registry, &saved)?;
-        registry.start_clone(&request.id, &[repo]);
+        registry.clones.prepare(&repo);
+        registry.reread_ready(&request.id, &[repo]);
         Ok(registry.view(Ok(saved), None))
     }
 
@@ -505,7 +507,8 @@ impl Service {
             eprintln!("deck-service: 企画「{id}」を外した");
         }
         registry.show(&saved);
-        // 取っている途中の clone は、終わりまで取って残す（足し直したときに使う）。
+        // 取っている途中の clone は、終わりまで取って残す（足し直したときに使う）。同じリポジトリを別の企画で足して
+        // あれば、そちらの分はやめない。
         for repo in saved.first(id).into_iter().flat_map(|entry| entry.repos()) {
             registry.clones.cancel(&repo);
         }

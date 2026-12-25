@@ -23,7 +23,7 @@ use std::time::Duration;
 use deck_api::{RepoRef, is_plain_id};
 use deck_sources::{
     CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, ProjectConfig, SourceError,
-    SystemRunner,
+    SystemRunner, stopping_commands,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -153,6 +153,9 @@ trait Host: Send + Sync {
 
     /// `path` のあるディスクの空き（MiB）。
     fn free_mib(&self, path: &Path) -> Result<u64, String>;
+
+    /// サービスを止めている途中か。
+    fn stopping(&self) -> bool;
 }
 
 struct ThisPc;
@@ -176,6 +179,10 @@ impl Host for ThisPc {
     fn free_mib(&self, path: &Path) -> Result<u64, String> {
         let stat = rustix::fs::statvfs(path).map_err(|error| error.to_string())?;
         Ok(stat.f_bavail.saturating_mul(stat.f_frsize) / (1024 * 1024))
+    }
+
+    fn stopping(&self) -> bool {
+        stopping_commands()
     }
 }
 
@@ -425,6 +432,9 @@ impl Clones {
                     state.made.push(target.repo);
                     state.progress.remove(&key)
                 }
+                // 打ち切られただけなので、途中のままにする（次の起動でやり直す）。失敗にすると、clone を待つ作業の頼みが
+                // 消える。
+                Err(_) if self.host.stopping() => return,
                 Err(why) => {
                     eprintln!("deck-service: {key} の clone を用意できない: {why}");
                     state.progress.insert(key, Progress::Failed(why))

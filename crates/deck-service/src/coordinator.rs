@@ -284,10 +284,7 @@ impl Service {
             })
             .map(|(_, dir)| dir.clone())
             // 画面から足した企画の、Deck が用意した clone（#419）。
-            .chain(match (project, summary) {
-                (Some(_), None) => Vec::new(),
-                _ => self.clones_for_bot(summary),
-            })
+            .chain(self.clones_for_bot(project))
             .collect();
         let mcp_config = self.dot_settings.mcp_url.as_ref().map(|base| {
             let url = format!("{base}/{}", dot_dir_name(id));

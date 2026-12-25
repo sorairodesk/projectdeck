@@ -169,9 +169,11 @@ impl DeckClones {
         }
     }
 
-    /// `repo` の企画を外した。まだ取り始めていなければやめる。
+    /// 企画を外した。`repo` を使う企画がもうなければ、まだ取り始めていない用意をやめる。
     pub(super) fn cancel(&self, repo: &RepoRef) {
-        self.0.clones.cancel_queued(repo);
+        if self.state(repo).is_none() {
+            self.0.clones.cancel_queued(repo);
+        }
     }
 
     /// 企画 `id` の bot に、次に送るときから今の clone を読ませる。
@@ -261,14 +263,13 @@ impl Service {
         }
     }
 
-    /// bot に読ませる、画面から足した企画の clone。`project` が `None` なら、すべての企画の分。
-    pub(crate) fn clones_for_bot(&self, project: Option<&ProjectSummary>) -> Vec<PathBuf> {
-        let Some(clones) = self.deck_clones() else {
+    /// bot に読ませる、画面から足した企画の clone。企画の bot には、その企画の分だけ。
+    pub(crate) fn clones_for_bot(&self, project: Option<&ProjectId>) -> Vec<PathBuf> {
+        let Some(registry) = self.project_registry.get() else {
             return Vec::new();
         };
-        let own = |repo: &RepoRef| {
-            project.is_none_or(|project| project.repos.iter().any(|own| same_repo(own, repo)))
-        };
+        let clones = registry.clones_ref();
+        let own = |repo: &RepoRef| project.is_none() || registry.owner_of(repo).as_ref() == project;
         let shown = |path: &PathBuf| !clones.0.settings.exclusions.excludes(path);
         let ready = clones.ready().filter(|(repo, _)| own(repo));
         ready.map(|(_, path)| path).filter(shown).collect()
