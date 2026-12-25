@@ -632,8 +632,10 @@ fn a_failure_on_the_way_leaves_nothing() {
     };
     both(|store| {
         open(store, "a");
+        let events = vec![DeckEvent::AttentionOpened(ask("claude", None))];
+        store.commit(at(0), events).unwrap();
         for event in [
-            resolved("a", AttentionStatus::Dismissed),
+            resolved("claude", AttentionStatus::Dismissed),
             DeckEvent::AttentionOpened(ask("b", None)),
         ] {
             let mut broken = hooks(1);
@@ -875,6 +877,8 @@ fn a_store_without_its_table_is_an_error_and_unreadable_values_are_not() {
     };
     assert!(offer(0).choices.is_empty());
     assert_eq!(offer(1).delivery.unwrap().state, "new");
+    // 知らない送達が入っていても、確かめずに答えたことにはできない。
+    is_conflict(store.commit(at(1), vec![resolved("b", AttentionStatus::Answered)]));
 
     raw(dir.path())
         .execute_batch("DROP TABLE approvals;")

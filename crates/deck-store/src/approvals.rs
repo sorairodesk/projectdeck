@@ -347,14 +347,15 @@ pub(crate) fn openings(
     }
 }
 
-/// 確かめずに答えた（[`AttentionStatus::Answered`]）ことにして閉じるのを断る。確定の途中（送達が始まった記録）だけ通す。
+/// 確かめずに答えた（[`AttentionStatus::Answered`]）ことにして閉じるのを断る。確定の途中（送達を始めた記録）だけ通す。
 pub(crate) fn check_resolved(
     resolved: &AttentionResolved,
     record: Option<&ApprovalRecord>,
 ) -> Result<(), StoreError> {
     match record {
         Some(record)
-            if resolved.status == AttentionStatus::Answered && record.delivery.is_none() =>
+            if resolved.status == AttentionStatus::Answered
+                && record.delivery.as_deref() != Some(delivery_states::PENDING) =>
         {
             Err(StoreError::Conflict(format!(
                 "{} は版を確かめて答える確認",
