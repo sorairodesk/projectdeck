@@ -37,8 +37,15 @@ pub(crate) const DECISION_EXPLANATION_VERSION: u32 = 43;
 /// bot の一時停止の移行（#773）の版。停止中など、この表を知らない版に開かせてはいけない間だけ、`min_reader` を
 /// この版にする（`bot_control::update_min_reader`）。
 pub(crate) const BOT_CONTROL_VERSION: u32 = 45;
-/// 版を確かめて答える確認の表（`approvals`）を足した版（#90）。
-pub(crate) const APPROVALS_VERSION: u32 = 46;
+/// Codex のための表（`approvals`・`send_queue_marks`・`executor_bindings`）を足した版（#90）。
+const EXECUTOR_VERSION: u32 = 46;
+
+/// Codex のための表がある版か。表を足す前の版の形の保存先（前の版の挙動を確かめる試験）でだけ偽。移行済みなのに表が
+/// ないことは、開くときに [`check_added_tables`] が断る。
+pub(crate) fn has_executor_tables(connection: &Connection) -> Result<bool, StoreError> {
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(version >= EXECUTOR_VERSION)
+}
 
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
@@ -1214,7 +1221,61 @@ CREATE TABLE executor_bindings (
 );
 ";
 
-/// V45 が足す表と欄。V45 へ表や欄を足すときは、ここにも足す（[`check_bot_control`] が起動時に照らす）。
+/// V46 が足す表と欄（[`check_added_tables`] が起動時に照らす）。
+const EXECUTOR_SCHEMA: &[(&str, &[&str])] = &[
+    (
+        "approvals",
+        &[
+            "attention",
+            "route",
+            "session",
+            "generation",
+            "fingerprint",
+            "choices",
+            "choice",
+            "delivery",
+            "reason",
+            "recovery",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "send_queue_marks",
+        &[
+            "queue",
+            "message",
+            "state",
+            "generation",
+            "attempt",
+            "reason",
+            "updated_at",
+        ],
+    ),
+    (
+        "executor_bindings",
+        &[
+            "session",
+            "route",
+            "host_id",
+            "service_boot",
+            "generation",
+            "guard",
+            "workdir",
+            "worktree",
+            "codex_home",
+            "codex_home_hash",
+            "profile",
+            "profile_version",
+            "permission_limit",
+            "thread",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+];
+
+/// V45 が足す表と欄。V45 へ表や欄を足すときは、ここにも足す（[`check_added_tables`] が起動時に照らす）。
 const BOT_CONTROL_SCHEMA: &[(&str, &[&str])] = &[
     ("bot_control", &["id", "revision", "body", "updated_at"]),
     ("bot_control_audit", &["seq", "at", "body"]),
@@ -1248,13 +1309,14 @@ const BOT_CONTROL_SCHEMA: &[(&str, &[&str])] = &[
 /// V45 が前からある表に足す欄。
 const BOT_CONTROL_COLUMN: (&str, &str) = ("send_queue", "origin");
 
-/// V45 の表と欄が、保存先の版と合っているかを確かめる。
+/// V45 と V46 の表と欄が、保存先の版と合っているかを確かめる。
 ///
 /// V45 の表は、開発中に別の版の番号（42 と 44）で作られたことがあり、中身もあとから増えた。移行は版の
 /// 番号だけを見るので、そのまま開くと表が重なるか、足した表がないまま動く。そこで、V45 より前の版
-/// なのに表がある保存先と、V45 以降なのに表か欄が欠けている保存先を、どちらも断る。
+/// なのに表がある保存先と、V45 以降なのに表か欄が欠けている保存先を、どちらも断る。V46 の表も同じに見る
+/// （発言の印の表が欠けたまま動くと、渡した発言を消せずに、ターンのたびに渡し続ける）。
 /// 移行と写しの前と、移行のあとに呼ぶ。
-pub(crate) fn check_bot_control(connection: &Connection) -> Result<(), StoreError> {
+pub(crate) fn check_added_tables(connection: &Connection) -> Result<(), StoreError> {
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let version = version as usize;
     let refuse = |detail: String| {
@@ -1262,12 +1324,19 @@ pub(crate) fn check_bot_control(connection: &Connection) -> Result<(), StoreErro
             "開発中の版で作った保存先なので開かない。作り直す（{detail}）"
         )))
     };
-    for (table, columns) in BOT_CONTROL_SCHEMA {
+    let added = [
+        (BOT_CONTROL_VERSION, BOT_CONTROL_SCHEMA),
+        (EXECUTOR_VERSION, EXECUTOR_SCHEMA),
+    ];
+    let added = added
+        .iter()
+        .flat_map(|(since, tables)| tables.iter().map(move |table| (*since as usize, table)));
+    for (since, (table, columns)) in added {
         let mut statement = connection.prepare("SELECT name FROM pragma_table_info(?1)")?;
         let found = statement
             .query_map([table], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        if version < BOT_CONTROL_VERSION as usize {
+        if version < since {
             if !found.is_empty() {
                 return refuse(format!("版 {version} なのに表 {table} がある"));
             }
@@ -1412,14 +1481,38 @@ pub(crate) fn migrate(connection: &mut Connection, migrations: &[&str]) -> Resul
 mod tests {
     use super::*;
 
+    fn names(c: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = c.prepare(sql).unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    /// `without` のほかの表と欄が、一覧と一致する。
+    fn matches_the_list(c: &Connection, without: &str, list: &[(&str, &[&str])]) {
+        let mut made = names(
+            c,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        );
+        made.retain(|name| name != without);
+        let listed: Vec<&str> = list.iter().map(|(table, _)| *table).collect();
+        assert_eq!(made, listed);
+        for (table, columns) in list {
+            let made = names(c, &format!("SELECT name FROM pragma_table_info('{table}')"));
+            assert_eq!(made, *columns, "{table}");
+        }
+    }
+
+    /// 起動時に照らす一覧が、V46 の SQL が作る表と欄に一致する。
+    #[test]
+    fn the_executor_list_matches_the_migration() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(V46).unwrap();
+        matches_the_list(&c, "", EXECUTOR_SCHEMA);
+    }
+
     /// 起動時に照らす一覧が、V45 の SQL が作る表と欄に一致する（足し忘れを見つける）。
     #[test]
     fn the_bot_control_list_matches_the_migration() {
-        let names = |c: &Connection, sql: &str| -> Vec<String> {
-            let mut statement = c.prepare(sql).unwrap();
-            let rows = statement.query_map([], |row| row.get(0)).unwrap();
-            rows.collect::<Result<_, _>>().unwrap()
-        };
         let c = Connection::open_in_memory().unwrap();
         // 欄を足す先の表は、前の版が作る。
         c.execute_batch(V21).unwrap();
@@ -1431,19 +1524,6 @@ mod tests {
             names(&c, &columns),
             [before, vec![column.to_owned()]].concat()
         );
-        let mut made = names(
-            &c,
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-        );
-        made.retain(|name| name != table);
-        let listed: Vec<&str> = BOT_CONTROL_SCHEMA.iter().map(|(table, _)| *table).collect();
-        assert_eq!(made, listed);
-        for (table, columns) in BOT_CONTROL_SCHEMA {
-            let made = names(
-                &c,
-                &format!("SELECT name FROM pragma_table_info('{table}')"),
-            );
-            assert_eq!(made, *columns, "{table}");
-        }
+        matches_the_list(&c, table, BOT_CONTROL_SCHEMA);
     }
 }

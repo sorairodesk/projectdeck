@@ -9,21 +9,24 @@ use deck_api::{
     ApprovalMode, AttentionId, AttentionItem, AttentionStatus, ContentBlock, CoordinatorId,
     DeckEvent, EventEnvelope, GitHubItem, IdempotencyKey, MessagePage, MessagePageQuery,
     ProgressReport, ProjectId, ProjectMod, QueuedMessageId, ReportId, Rev, SessionId,
-    SessionObservation, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId,
-    TimelineEntry, TimelinePage, TimelineQuery, Timestamp, UiNote, UiNoteId, delivery_states,
+    SessionObservation, SessionState, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
+    ThreadPostId, TimelineEntry, TimelinePage, TimelineQuery, Timestamp, UiNote, UiNoteId,
+    delivery_states,
 };
 
 use crate::approvals::{Verdict, check_extra, check_resolved, close, judge, openings};
+use crate::messages::{Finish, check_edit, check_settled, finish};
 use crate::{
-    AgentConfigStore, ApprovalEnd, ApprovalHooks, ApprovalRecord, ApprovalResolution,
-    ApprovalStore, ApprovalWinner, AttentionLimitStore, AttentionPressureStore, BoardItem,
+    Accepted, AgentConfigStore, ApprovalEnd, ApprovalHooks, ApprovalRecord, ApprovalResolution,
+    ApprovalStore, ApprovalWinner, Attempt, AttentionLimitStore, AttentionPressureStore, BoardItem,
     BoardMove, BoardSyncStore, BotControlCommit, BotControlRow, BotControlStore, BotMessage,
     BotMessageState, BotOutboxStore, BotTable, CoordinatorRecord, CoordinatorSessionRecord,
     CoordinatorStore, DeckStore, EventsSince, HarnessStore, HumanApproval, IdempotentResponse,
-    NewBotMessage, OUTBOX_MAX_ATTEMPTS, OutboxEntry, PressureAudit, PressureCommit, QueueRow,
-    QueueTarget, QueuedRecord, SERVICE_STOPPED, SendQueueStore, SpanDetailRecord, SpanFilter,
-    StoreError, StoreWrite, StoredSettingsResponse, StoredState, TimelineScope, TraceStore,
-    TrackRecord, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
+    MarkState, MessageEnd, MessageMark, MessageQueue, MessageRef, MessageStore, NewBotMessage,
+    NewMessage, OUTBOX_MAX_ATTEMPTS, OutboxEntry, PressureAudit, PressureCommit, QueueRow,
+    QueueTarget, QueuedRecord, Resent, SERVICE_STOPPED, SendQueueStore, SpanDetailRecord,
+    SpanFilter, StoreError, StoreWrite, StoredSettingsResponse, StoredState, TimelineScope,
+    TraceStore, TrackRecord, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
     span_replaces,
 };
 
@@ -98,6 +101,8 @@ pub struct MemoryStore {
     track_adoptions: Vec<(deck_api::TrackId, deck_api::TrackAdoption)>,
     /// 版を確かめて答える確認（#90）。
     approvals: HashMap<AttentionId, ApprovalRecord>,
+    /// 渡そうとした発言の印（#90）。発言を消すときは、一緒に消す。
+    marks: HashMap<MessageRef, MessageMark>,
 }
 
 impl MemoryStore {
@@ -159,6 +164,64 @@ impl MemoryStore {
             });
         }
         Ok(())
+    }
+
+    /// 書き直してよいかを見て、受け付けられなかった印を外す。
+    fn edit_marked(&mut self, queue: MessageQueue, id: &QueuedMessageId) -> Result<(), StoreError> {
+        let id = id.clone();
+        let message = MessageRef { queue, id };
+        check_edit(&message.id, self.marks.get(&message))?;
+        self.marks.remove(&message);
+        Ok(())
+    }
+
+    /// 発言を、印と一緒に消す。
+    fn delete_message(&mut self, message: &MessageRef) -> bool {
+        self.marks.remove(message);
+        let count = |store: &Self| store.send_queue.len() + store.bot_outbox.len();
+        let before = count(self);
+        match message.queue {
+            MessageQueue::User => self.send_queue.retain(|r| r.record.id != message.id),
+            MessageQueue::Bot => self.bot_outbox.retain(|m| m.message.id != message.id),
+        }
+        count(self) != before
+    }
+
+    /// 残っている発言と、渡せる形か（bot の発言は、待っているものだけ）。
+    fn message(&self, message: &MessageRef) -> Option<(NewMessage, bool)> {
+        match message.queue {
+            MessageQueue::User => {
+                let row = self.send_queue.iter().find(|r| r.record.id == message.id)?;
+                Some((NewMessage::User(row.record.clone()), true))
+            }
+            MessageQueue::Bot => {
+                let bot = self
+                    .bot_outbox
+                    .iter()
+                    .find(|m| m.message.id == message.id)?;
+                let waiting = bot.state == BotMessageState::Waiting;
+                Some((NewMessage::Bot(bot.message.clone()), waiting))
+            }
+        }
+    }
+
+    /// 返事を待っている印のうち、`matches` のものを「分からない」にする。
+    fn lose(
+        &mut self,
+        at: Timestamp,
+        reason: &str,
+        matches: impl Fn(&MessageMark) -> bool,
+    ) -> usize {
+        let mut changed = 0;
+        for mark in self.marks.values_mut() {
+            if mark.state == MarkState::Sending && matches(mark) {
+                mark.state = MarkState::Unknown;
+                mark.reason = Some(reason.into());
+                mark.at = at;
+                changed += 1;
+            }
+        }
+        changed
     }
 
     /// 版を確かめる確認の、画面に出す送達を記録に合わせる。
@@ -730,6 +793,7 @@ impl SendQueueStore for MemoryStore {
         if self.fail_queue_writes.load(Ordering::SeqCst) {
             return Err(StoreError::Io("順番待ちの保存に失敗（試験）".into()));
         }
+        self.edit_marked(MessageQueue::User, &record.id)?;
         match self
             .send_queue
             .iter_mut()
@@ -749,9 +813,12 @@ impl SendQueueStore for MemoryStore {
     }
 
     fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError> {
-        let before = self.send_queue.len();
-        self.send_queue.retain(|r| &r.record.id != id);
-        Ok(self.send_queue.len() != before)
+        let message = MessageRef {
+            queue: MessageQueue::User,
+            id: id.clone(),
+        };
+        check_settled(id, self.marks.get(&message))?;
+        Ok(self.delete_message(&message))
     }
 }
 
@@ -811,6 +878,7 @@ impl BotOutboxStore for MemoryStore {
     }
 
     fn edit_bot_message(&mut self, id: &QueuedMessageId, text: &str) -> Result<bool, StoreError> {
+        self.edit_marked(MessageQueue::Bot, id)?;
         let found = self
             .bot_outbox
             .iter_mut()
@@ -826,7 +894,19 @@ impl BotOutboxStore for MemoryStore {
         if self.fail_bot_outbox_removes.load(Ordering::SeqCst) {
             return Err(StoreError::Io("台本の失敗".into()));
         }
-        self.bot_outbox.retain(|m| !ids.contains(&m.message.id));
+        let messages: Vec<MessageRef> = ids
+            .iter()
+            .map(|id| MessageRef {
+                queue: MessageQueue::Bot,
+                id: id.clone(),
+            })
+            .collect();
+        for message in &messages {
+            check_settled(&message.id, self.marks.get(message))?;
+        }
+        for message in &messages {
+            self.delete_message(message);
+        }
         Ok(())
     }
 
@@ -1795,6 +1875,159 @@ impl ApprovalStore for MemoryStore {
             self.show_delivery(id);
         }
         Ok(left.len())
+    }
+}
+
+impl MessageStore for MemoryStore {
+    fn accept_message(
+        &mut self,
+        message: &NewMessage,
+        key: Option<&IdempotentResponse>,
+    ) -> Result<Accepted, StoreError> {
+        if let Some(response) = key.and_then(|key| self.responses.get(&key.key)) {
+            return Ok(Accepted::KeyKnown(response.clone()));
+        }
+        let QueueTarget::Session(id) = message.target() else {
+            return Err(StoreError::Conflict(
+                "セッションへの発言だけを受ける".into(),
+            ));
+        };
+        let mut sessions = self.state.sessions.iter();
+        let session = sessions.find(|s| s.id == *id).ok_or(StoreError::NotFound)?;
+        if matches!(session.state, SessionState::Done | SessionState::Failed) {
+            return Ok(Accepted::Ended);
+        }
+        let mut write = StoreWrite {
+            response: key.cloned(),
+            ..StoreWrite::default()
+        };
+        match message {
+            NewMessage::User(record) => write.queue.push(record.clone()),
+            NewMessage::Bot(message) => write.bot_queue.push(message.clone()),
+        }
+        // 出来事がないので、時刻は使われない。
+        let at = match message {
+            NewMessage::User(record) => record.queued_at,
+            NewMessage::Bot(message) => message.queued_at,
+        };
+        self.write(at, write)?;
+        Ok(Accepted::Queued)
+    }
+
+    fn message_marks(
+        &self,
+        target: &QueueTarget,
+    ) -> Result<Vec<(MessageRef, MessageMark)>, StoreError> {
+        let users = self.send_queue.iter().map(|r| MessageRef {
+            queue: MessageQueue::User,
+            id: r.record.id.clone(),
+        });
+        let bots = self.bot_outbox.iter().map(|m| MessageRef {
+            queue: MessageQueue::Bot,
+            id: m.message.id.clone(),
+        });
+        Ok(users
+            .chain(bots)
+            .filter(|message| {
+                self.message(message)
+                    .is_some_and(|(found, _)| found.target() == target)
+            })
+            .filter_map(|message| {
+                let mark = self.marks.get(&message)?.clone();
+                Some((message, mark))
+            })
+            .collect())
+    }
+
+    fn start_message(
+        &mut self,
+        at: Timestamp,
+        message: &MessageRef,
+        attempt: &Attempt,
+    ) -> Result<Option<NewMessage>, StoreError> {
+        let Some((found, true)) = self.message(message) else {
+            return Ok(None);
+        };
+        if !self.message_marks(found.target())?.is_empty() {
+            return Ok(None);
+        }
+        let mark = MessageMark {
+            state: MarkState::Sending,
+            attempt: attempt.clone(),
+            reason: None,
+            at,
+        };
+        self.marks.insert(message.clone(), mark);
+        Ok(Some(found))
+    }
+
+    fn finish_message(
+        &mut self,
+        at: Timestamp,
+        message: &MessageRef,
+        attempt: &Attempt,
+        end: &MessageEnd,
+    ) -> Result<bool, StoreError> {
+        match finish(self.marks.get(message), attempt, end) {
+            Finish::Nothing => return Ok(false),
+            Finish::Remove => {
+                self.delete_message(message);
+            }
+            Finish::Mark(state, reason) => {
+                if let Some(mark) = self.marks.get_mut(message) {
+                    mark.state = state;
+                    mark.reason = Some(reason);
+                    mark.at = at;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn lose_messages(
+        &mut self,
+        at: Timestamp,
+        generation: &str,
+        reason: &str,
+    ) -> Result<usize, StoreError> {
+        Ok(self.lose(at, reason, |mark| mark.attempt.generation == generation))
+    }
+
+    fn resend_message(
+        &mut self,
+        message: &MessageRef,
+        key: &IdempotentResponse,
+    ) -> Result<Resent, StoreError> {
+        if let Some(response) = self.responses.get(&key.key) {
+            return Ok(Resent::KeyKnown(response.clone()));
+        }
+        if self.message(message).is_none() {
+            return Err(StoreError::NotFound);
+        }
+        check_settled(&message.id, self.marks.get(message))?;
+        if !self.marks.contains_key(message) {
+            return Ok(Resent::NotMarked);
+        }
+        if self.fail_keyed_writes.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("再送の鍵の保存に失敗（試験）".into()));
+        }
+        self.marks.remove(message);
+        self.responses.insert(key.key.clone(), key.response.clone());
+        Ok(Resent::Ready)
+    }
+
+    fn drop_unmarked(&mut self, messages: &[MessageRef]) -> Result<Vec<MessageRef>, StoreError> {
+        let mut dropped = Vec::new();
+        for message in messages {
+            if !self.marks.contains_key(message) && self.delete_message(message) {
+                dropped.push(message.clone());
+            }
+        }
+        Ok(dropped)
+    }
+
+    fn forget_message_sends(&mut self, at: Timestamp) -> Result<usize, StoreError> {
+        Ok(self.lose(at, SERVICE_STOPPED, |_| true))
     }
 }
 

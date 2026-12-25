@@ -10,6 +10,7 @@ mod bot_outbox;
 mod coordinator;
 mod decision_explanation;
 mod harness;
+mod messages;
 mod provenance;
 mod read;
 mod schema;
@@ -94,7 +95,7 @@ impl SqliteStore {
         let mut connection = Connection::open(&location.database)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let found = inspect(&connection, migrations.len())?;
-        schema::check_bot_control(&connection)?;
+        schema::check_added_tables(&connection)?;
         if let Found::Deck(version) = found
             && (version.0 as usize) < migrations.len()
         {
@@ -107,7 +108,7 @@ impl SqliteStore {
         }
         connection.pragma_update(None, "foreign_keys", false)?;
         schema::migrate(&mut connection, migrations)?;
-        schema::check_bot_control(&connection)?;
+        schema::check_added_tables(&connection)?;
         schema::raise_min_reader(&mut connection, migrations.len())?;
         connection.pragma_update(None, "foreign_keys", true)?;
         Ok(Self {
