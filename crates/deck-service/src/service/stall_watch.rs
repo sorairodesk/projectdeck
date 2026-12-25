@@ -118,7 +118,7 @@ use serde::{Deserialize, Serialize};
 use super::attention_stale::{is_open, unneeded};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
-use super::executor_guard::cannot_resume;
+use super::executor_guard::{cannot_resume, takes_no_messages};
 use super::merge_queue::notices::repo_key;
 use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
@@ -1736,6 +1736,11 @@ fn left_hint(resumable: Option<&AgentSession>, pr: &LeftPr) -> String {
             .to_owned();
     }
     match resumable {
+        Some(s) if takes_no_messages(s) => format!(
+            "セッション「{}」は Codex の会話で、まだ発言を送れません。同じ作業を重ねて始めず、続けるか\
+             終わらせるかを ask_user で利用者に聞いてください。",
+            s.name.as_deref().unwrap_or("作業")
+        ),
         Some(s) => format!(
             "セッション「{}」（ID {}）は send_to_session で送れば同じ会話を再開できます。\
              再開できなければ start_track_session でこの Track の作業を始め直してください。",
@@ -4281,6 +4286,11 @@ mod tests {
         assert!(told(&state).contains("ID claude"), "{}", told(&state));
         state.sessions.remove(0);
         assert!(!told(&state).contains("ID codex"), "{}", told(&state));
+        // まだ続いている Codex なら、重ねて始めさせない。
+        state.sessions[0].state = SessionState::Idle;
+        let text = told(&state);
+        assert!(text.contains("重ねて始めず"), "{text}");
+        assert!(!text.contains("start_track_session"), "{text}");
     }
 
     #[test]

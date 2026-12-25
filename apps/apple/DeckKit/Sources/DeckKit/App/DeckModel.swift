@@ -1118,7 +1118,7 @@ public final class DeckModel {
             let response = try await self.client.startSession(
                 StartSessionRequest(
                     role: .chat, target: .project(project), prompt: nil, model: nil,
-                    effort: nil, idempotency_key: self.key(for: operation)))
+                    effort: nil, provider: nil, idempotency_key: self.key(for: operation)))
             started = response.session.id
         }
         if started != nil {
@@ -1136,7 +1136,7 @@ public final class DeckModel {
             let response = try await self.client.startSession(
                 StartSessionRequest(
                     role: role, target: .work(work), prompt: nil, model: nil,
-                    effort: nil, idempotency_key: self.key(for: operation)))
+                    effort: nil, provider: nil, idempotency_key: self.key(for: operation)))
             started = response.session.id
         }
         if started != nil {

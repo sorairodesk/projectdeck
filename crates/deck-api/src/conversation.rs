@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-    AttachmentId, AttachmentRef, BindingTarget, BlockId, Effort, IdempotencyKey, SessionId,
-    SessionRole, Timestamp, TurnId,
+    AttachmentId, AttachmentRef, BindingTarget, BlockId, Effort, IdempotencyKey, Provider,
+    SessionId, SessionRole, Timestamp, TurnId,
 };
 
 /// 応答の詳細度。
@@ -316,6 +316,9 @@ pub struct StartSessionRequest {
     /// 起動したセッションの設定として保存する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// 動かす実行役。省くと Claude。`codex` は、Deck に設定があり、`role` が `work` のときだけ始められる。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
     pub idempotency_key: IdempotencyKey,
 }
 

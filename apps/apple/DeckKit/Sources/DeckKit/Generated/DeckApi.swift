@@ -454,7 +454,7 @@ public struct AgentList: Codable, Sendable, Equatable, Hashable {
 /// セッションの提供元。
 public enum Provider: String, Codable, Sendable, Equatable, Hashable {
 	case claudeCode = "claude_code"
-	/// 過去に保存した Codex の紐づけを読むためだけに残す。新しくは起動しない。
+	/// 設定で入れたときだけ、利用者が始められる。始めた後の会話は、起こし直せない。
 	case codex
 }
 
@@ -7408,14 +7408,17 @@ public struct StartSessionRequest: Codable, Sendable, Equatable, Hashable {
 	/// 推論の強さ。省くと企画の設定を使い、それもなければ `claude` の既定のままにする。指定した値は
 	/// 起動したセッションの設定として保存する。
 	public let effort: Effort?
+	/// 動かす実行役。省くと Claude。`codex` は、Deck に設定があり、`role` が `work` のときだけ始められる。
+	public let provider: Provider?
 	public let idempotency_key: IdempotencyKey
 
-	public init(role: SessionRole, target: BindingTarget, prompt: String?, model: String?, effort: Effort?, idempotency_key: IdempotencyKey) {
+	public init(role: SessionRole, target: BindingTarget, prompt: String?, model: String?, effort: Effort?, provider: Provider?, idempotency_key: IdempotencyKey) {
 		self.role = role
 		self.target = target
 		self.prompt = prompt
 		self.model = model
 		self.effort = effort
+		self.provider = provider
 		self.idempotency_key = idempotency_key
 	}
 }

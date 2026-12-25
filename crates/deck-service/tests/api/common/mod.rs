@@ -1231,6 +1231,7 @@ pub fn start_request(role: SessionRole, k: &str) -> StartSessionRequest {
         prompt: None,
         model: None,
         effort: None,
+        provider: None,
         idempotency_key: key(k),
     }
 }

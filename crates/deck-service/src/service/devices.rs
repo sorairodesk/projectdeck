@@ -201,15 +201,34 @@ impl Service {
             true => self.devices.place_on_service(project, asked, &capacity),
             false => self.devices.place(project, asked, &capacity, &prefer),
         };
-        placed.map_err(|error| {
-            let waits = matches!(&error, PlaceError::Refused(refused)
-                    if refused.iter().any(|(_, why)| why.passes()));
-            let refused = conflict(self.place_error(error));
-            match waits {
-                true => refused.with_hint(ApiErrorHint::RetryLater),
-                false => refused,
-            }
-        })
+        placed.map_err(|error| self.place_refusal(error))
+    }
+
+    fn place_refusal(&self, error: PlaceError) -> ApiError {
+        let waits = matches!(&error, PlaceError::Refused(refused)
+                if refused.iter().any(|(_, why)| why.passes()));
+        let refused = conflict(self.place_error(error));
+        match waits {
+            true => refused.with_hint(ApiErrorHint::RetryLater),
+            false => refused,
+        }
+    }
+
+    /// 利用者の新しい作業を、サービスの PC で始められるか。
+    pub(super) fn ensure_place_here(
+        &self,
+        state: &StoredState,
+        project: Option<&ProjectId>,
+    ) -> Result<(), ApiError> {
+        let capacity = self
+            .devices
+            .capacity_list(self.clock.now(), &self.work_sessions_by_host(state));
+        let placed = self
+            .devices
+            .place_on_service(project, AskedBy::User, &capacity);
+        placed
+            .map(|_| ())
+            .map_err(|error| self.place_refusal(error))
     }
 
     /// dot が `start_track_session` の `host` に書いたホスト。サービスの PC の ID（または `service`）か、

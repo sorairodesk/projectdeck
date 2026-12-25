@@ -501,7 +501,8 @@ pub(super) fn work_of(track: &Track, state: &StoredState) -> Option<WorkRef> {
 ///
 /// 待つ間に利用者が画面から始めて、いくつもあるときに前の会話を起こすと、同じ作業が2つ動く。別の Issue の作業で
 /// ないもの、動いているもの、新しいものの順に選ぶ（#1721）。許可や回答を待って止まったままのものは、動いているものに
-/// 数えない。そこまで同じなら、発言を渡せない Codex の会話を後にする。
+/// 数えない。どちらも動いているなら、発言を渡せない Codex の会話を後にする。手の空いた
+/// Codex が新しければ、それを選ぶ（待つ）。利用者が、そこで続けているため。
 fn live_work<'a>(
     runtime: &dyn AgentRuntime,
     state: &'a StoredState,
@@ -535,7 +536,12 @@ fn live_work<'a>(
     });
     candidates.max_by_key(|s| {
         let moving = matches!(s.state, SessionState::Queued | SessionState::Working);
-        (!other_issue(s), moving, !takes_no_messages(s), s.started_at)
+        (
+            !other_issue(s),
+            moving,
+            !(moving && takes_no_messages(s)),
+            s.started_at,
+        )
     })
 }
 

@@ -443,16 +443,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         },
         &settings.data_dir,
     );
-    if let CodexPort::Refused(why) = &codex {
+    if let CodexPort::Refused { why, .. } = &codex {
         eprintln!("deck-service: Codex は使えない: {why}");
     }
+    let codex_gate = codex.gate();
     let codex = match &codex {
         CodexPort::Ready(desk) => {
             let launcher = ProcessCliLauncher::with_executor(Arc::new(desk.executor()))
                 .with_exec_cgroup(&exec);
             Some(ClaudeRuntime::new(launcher, host.clone()).with_stop_port(stop_port.clone()))
         }
-        CodexPort::Off | CodexPort::Refused(_) => None,
+        CodexPort::Off | CodexPort::Refused { .. } => None,
     };
     let bot_host = Arc::new(LocalLinuxHost::new(config.host_id.clone(), exec));
     let idea_judge_dir = draft_dir.join("idea-judge");
@@ -584,6 +585,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             // 5時間の枠はアカウントごとに別なので、分けて数える（#646）。
             .with_claude_accounts(account_dirs),
     )?;
+    // Codex で作業を始める口（#90）。設定で入れ、起動のときの検査に通ったときだけ始められる。
+    service.enable_codex(codex_gate);
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;
     // 企画ごとの Claude のアカウント（docs/claude-accounts.md）。作業セッションだけに使う。画面で選んだ

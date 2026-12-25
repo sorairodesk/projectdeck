@@ -324,6 +324,7 @@ pub fn cases() -> Vec<Case> {
                 prompt: Some("段1の分担を相談したい".into()),
                 model: Some("sonnet".into()),
                 effort: Some(Effort::Medium),
+                provider: None,
                 idempotency_key: IdempotencyKey("9b2d6c1e-start-0001".into()),
             },
         ),

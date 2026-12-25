@@ -3149,6 +3149,31 @@ fn stopped_in(h: &Harness, id: &SessionId, folder: &str, state: SessionState) {
     h.emit(vec![DeckEvent::SessionUpdated(lost)]);
 }
 
+/// Codex だけが書いている PR の知らせは、作業を重ねて始めないよう bot に伝える。失敗の記録と、CI の直しを止めた判断待ち
+/// からは、その会話をたどれる（#90）。
+#[tokio::test]
+async fn a_pr_written_only_by_codex_is_left_to_the_user() {
+    let settings = deck_service::FixLoopSettings {
+        max_rounds: 1,
+        max_minutes: 120,
+    };
+    let (h, session, mut work) = fix_loop_over(MemoryStore::default(), settings, None).await;
+    let codex = crate::codex_messages::as_codex(&session, SessionState::Working);
+    h.emit(vec![codex]);
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    notice_rounds_with_idle_dots(&h);
+    assert_eq!(times_sent(&h, "同じ作業を重ねて始めず"), 1);
+    assert!(ci_texts(&h, &session, "CI が落ちました").is_empty());
+    let file = h.home.path().join("incidents.jsonl");
+    let incidents = std::fs::read_to_string(file).unwrap();
+    let kept = format!("\"session\":\"{session}\"");
+    assert!(incidents.contains(&kept), "{incidents}");
+    ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+    let stops = fix_stops(&h.state().await);
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].session.as_ref(), Some(&session));
+}
+
 /// 守りで待たせた時間は、直しの時間の上限に数えない。守りの間に片付いたか、直しを止めたマージキューの失敗は、解けた
 /// あとも送らない（#90）。
 #[tokio::test]

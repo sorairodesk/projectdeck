@@ -1568,6 +1568,7 @@ fn SessionComposer(
             prompt: (!text.trim().is_empty()).then_some(text),
             model: None,
             effort: None,
+            provider: None,
             idempotency_key: key,
         };
         let from = id.get_value();
@@ -1776,6 +1777,7 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
             prompt: None,
             model: None,
             effort: None,
+            provider: None,
             idempotency_key: key,
         };
         starting.set(true);

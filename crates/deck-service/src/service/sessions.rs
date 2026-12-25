@@ -14,8 +14,9 @@ use super::{
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
 };
 use crate::devices::placement::AskedBy;
-use crate::{DeviceSettings, WorkHint, check_model, view};
+use crate::{DeviceSettings, GuardedDirs, WorkHint, check_model, view};
 use deck_sources::TranscriptBlock;
+use std::path::PathBuf;
 
 /// `owners` がすべて同じ設定のアカウントなら、そのフォルダを `GH_CONFIG_DIR` で渡す環境変数。
 /// そうでなければ渡さない（サービスの環境の `gh` のまま）。アカウントが分かれて渡さないときは、設定した
@@ -651,6 +652,9 @@ impl Service {
         person: bool,
     ) -> Result<SessionResponse, ApiError> {
         let mut runtime = lock(&self.runtime);
+        if request.provider == Some(Provider::Codex) {
+            return self.start_codex(runtime.as_mut(), request, person);
+        }
         let print = Self::fingerprint(SessionRoute::StartSession, "", &request);
         let key = request.idempotency_key.clone();
         let (response, _) = self.once(&key, print, || {
@@ -701,6 +705,53 @@ impl Service {
         }
     }
 
+    /// 紐づけ先で始められるかを見て、作業フォルダを決める紐づけ先（最初のもの）を返す。
+    pub(super) fn check_start_targets<'a>(
+        &self,
+        role: SessionRole,
+        targets: &'a [BindingTarget],
+    ) -> Result<&'a BindingTarget, ApiError> {
+        let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
+        {
+            let inner = lock(&self.inner);
+            for target in targets {
+                check_target(&inner, target)?;
+            }
+            self.check_not_removed(targets, &inner.store.state()?.tracks)?;
+        }
+        if role == SessionRole::Work {
+            self.check_clone_ready(primary)?;
+        }
+        Ok(primary)
+    }
+
+    pub(super) fn work_summary(
+        &self,
+        target: &BindingTarget,
+    ) -> Result<Option<WorkSummary>, ApiError> {
+        let BindingTarget::Work(work) = target else {
+            return Ok(None);
+        };
+        let works = lock(&self.inner).store.state()?.works;
+        Ok(works.into_iter().find(|w| &w.work == work))
+    }
+
+    /// サービスの PC に作業フォルダを用意する。
+    pub(super) fn folder_here(
+        &self,
+        role: SessionRole,
+        primary: &BindingTarget,
+        hint: WorkHint<'_>,
+    ) -> Result<PathBuf, ApiError> {
+        if role == SessionRole::Work {
+            self.check_has_clone(primary)?;
+        }
+        (self.workspaces)(role, primary, hint).map_err(|reason| match is_guard_refusal(&reason) {
+            true => guard_refusal(reason),
+            false => conflict(format!("作業フォルダを用意できない: {reason}")),
+        })
+    }
+
     /// 新しいセッションを起動して `targets` に紐づける。作業フォルダと企画の設定は、最初の紐づけ先から
     /// 決める。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn start_new_on(
@@ -721,41 +772,14 @@ impl Service {
             AskedBy::User => StartedBy::Manual,
             AskedBy::Bot(_) => StartedBy::Bot,
         };
-        let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
-        {
-            let inner = lock(&self.inner);
-            for target in &targets {
-                check_target(&inner, target)?;
-            }
-            self.check_not_removed(&targets, &inner.store.state()?.tracks)?;
-        }
-        if role == SessionRole::Work {
-            self.check_clone_ready(primary)?;
-        }
+        let primary = self.check_start_targets(role, &targets)?;
         // 企画ごとの上限（#484）。利用者が画面から始めるものは止めない。
         if role == SessionRole::Work && matches!(asked, AskedBy::Bot(_)) {
             self.check_project_cap(&targets)?;
         }
-        let summary = match primary {
-            BindingTarget::Work(work) => lock(&self.inner)
-                .store
-                .state()?
-                .works
-                .into_iter()
-                .find(|w| &w.work == work),
-            BindingTarget::Project(_) | BindingTarget::Track(_) => None,
-        };
+        let summary = self.work_summary(primary)?;
         let guarded = self.guarded_dirs();
-        let hint = WorkHint {
-            guarded: &guarded,
-            title: summary.as_ref().map(|w| w.title.as_str()),
-            // 閉じた PR とマージ済みの PR のブランチは使わず、新しいブランチで始める。
-            pr: summary
-                .as_ref()
-                .and_then(|w| w.pr.as_ref())
-                .filter(|pr| matches!(pr.state, PrState::Open | PrState::Draft))
-                .map(|pr| pr.number),
-        };
+        let hint = work_hint(summary.as_ref(), &guarded);
         // 作業用のセッションは、企画で決めた PC（決めていなければ、空きを見て選んだホスト）で動かし、
         // 作業フォルダは企画で決めたデータの PC に置く。
         let (run, data) = match role {
@@ -863,17 +887,7 @@ impl Service {
                     conflict(format!("{DEVICE_FOLDER}（{}）: {reason}", device.name))
                 })?
             }
-            None => {
-                if role == SessionRole::Work {
-                    self.check_has_clone(primary)?;
-                }
-                (self.workspaces)(role, primary, hint).map_err(|reason| {
-                    match is_guard_refusal(&reason) {
-                        true => guard_refusal(reason),
-                        false => conflict(format!("作業フォルダを用意できない: {reason}")),
-                    }
-                })?
-            }
+            None => self.folder_here(role, primary, hint)?,
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
         // 起動の記録の `Manual` は、停止しても止めない起動。利用者が画面から始めたものだけ。
@@ -1201,6 +1215,9 @@ impl Service {
         self.drop_limit_stop(id);
         self.closing(id);
         let closed = runtime.close(id);
+        if matches!(closed, Ok(()) | Err(AgentError::NotReaped)) {
+            self.executor_closing(id);
+        }
         self.pump_locked(runtime.as_mut());
         // 消えるのを待つものは、消えた記録が出るまで覚えておく。
         if !matches!(closed, Err(AgentError::NotReaped)) {
@@ -1258,6 +1275,21 @@ impl Service {
             Ok((binding, vec![event]))
         })?;
         Ok(binding)
+    }
+}
+
+pub(super) fn work_hint<'a>(
+    summary: Option<&'a WorkSummary>,
+    guarded: &'a [GuardedDirs],
+) -> WorkHint<'a> {
+    WorkHint {
+        guarded,
+        title: summary.map(|w| w.title.as_str()),
+        // 閉じた PR とマージ済みの PR のブランチは使わず、新しいブランチで始める。
+        pr: summary
+            .and_then(|w| w.pr.as_ref())
+            .filter(|pr| matches!(pr.state, PrState::Open | PrState::Draft))
+            .map(|pr| pr.number),
     }
 }
 

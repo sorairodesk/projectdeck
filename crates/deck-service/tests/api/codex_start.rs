@@ -1,0 +1,754 @@
+//! 利用者が Codex で作業を始める（#90）。本物の検査と [`ProcessPool`] をつなぎ、子プロセスだけを偽物にする。
+
+#[path = "../../../deck-agent/tests/codex_support/mod.rs"]
+mod codex_support;
+
+use std::sync::atomic::AtomicI64;
+use std::time::{Duration, Instant};
+
+use codex_support::{Launcher, Opts, Place, World, launcher, runtime_for};
+use deck_agent::{
+    ClaudeRuntime, CodexDenial, CodexDesk, LaunchPreparationError, PoolLimits, ProcessPool,
+    RoutedRuntime, StopPort, Supervision,
+};
+use deck_api::approval_kinds as kinds;
+use deck_service::{CodexGate, CodexPort};
+use deck_store::{ExecutorBinding, ExecutorGuard, ExecutorStore};
+
+use crate::bot_control::pause;
+use crate::common::*;
+use crate::start_queue::{OpenCli, choose_mac, open_queue};
+
+/// 無操作の会話を止めるまでの秒数。
+const IDLE: i64 = 900;
+
+type Step = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+
+/// 本物の検査に、試験の仕掛けを足したもの。
+struct Gate {
+    desk: CodexDesk,
+    deny: Mutex<Option<LaunchPreparationError>>,
+    /// 設定を書く直前（予約の後）に、1回だけ行う。
+    before_configure: Mutex<Option<Step>>,
+}
+
+impl Gate {
+    fn new(files: &Place) -> Self {
+        let root = files.0.join("root");
+        let desk = CodexDesk::with_profile(files.profile(), &root, Supervision::ExecutionUnit);
+        Self {
+            desk: desk.unwrap(),
+            deny: Mutex::default(),
+            before_configure: Mutex::default(),
+        }
+    }
+}
+
+impl CodexGate for Gate {
+    fn examine(&self, spec: &LaunchSpec) -> Result<String, CodexDenial> {
+        match *self.deny.lock().unwrap() {
+            Some(why) => Err(CodexDenial {
+                why,
+                inputs: Vec::new(),
+            }),
+            None => CodexGate::examine(&self.desk, spec),
+        }
+    }
+
+    fn configure(&self, spec: &LaunchSpec) -> std::io::Result<()> {
+        if let Some(step) = self.before_configure.lock().unwrap().take() {
+            step()?;
+        }
+        self.desk.configure(spec)
+    }
+
+    fn record(&self, spec: &LaunchSpec, id: SessionId, host: HostId) -> AgentSession {
+        self.desk.record(spec, id, host)
+    }
+
+    fn codex_home(&self) -> &std::path::Path {
+        self.desk.codex_home()
+    }
+
+    fn version(&self) -> &str {
+        self.desk.version()
+    }
+}
+
+/// 保存先と、Codex の置き場所。開き直すと、サービスを起動し直した形になる。
+struct Disk {
+    data: tempfile::TempDir,
+    files: Place,
+}
+
+struct Deck {
+    h: Harness,
+    gate: Arc<Gate>,
+    codex: Launcher,
+    claude: OpenCli,
+    /// プールの時計。
+    time: Arc<AtomicI64>,
+}
+
+impl Disk {
+    fn new(name: &str) -> Self {
+        for folder in ["/tmp/ws", "/tmp/ws-work", "/tmp/ws-work-other"] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        Self {
+            data: tempfile::tempdir().unwrap(),
+            files: Place::new(name),
+        }
+    }
+
+    fn store(&self) -> SqliteStore {
+        store_in(self.data.path())
+    }
+
+    /// 保存先を直に書き換える（書けない場合を作る）。
+    fn raw(&self, sql: &str) {
+        let c = rusqlite::Connection::open(self.data.path().join("deck.sqlite3")).unwrap();
+        c.execute_batch(sql).unwrap();
+    }
+
+    fn row(&self, id: &SessionId) -> Option<ExecutorBinding> {
+        self.store().executor_binding(id).unwrap()
+    }
+
+    fn guard(&self, id: &SessionId) -> ExecutorGuard {
+        self.row(id).unwrap().guard
+    }
+
+    fn open(&self) -> Deck {
+        self.open_with(None, |_| {})
+    }
+
+    fn open_with(&self, max_live_processes: Option<u32>, set: impl Fn(&mut Launcher)) -> Deck {
+        let gate = Arc::new(Gate::new(&self.files));
+        let opts = Opts::default();
+        let mut codex = launcher(&opts);
+        codex.executor = Arc::new(gate.desk.executor());
+        set(&mut codex);
+        let (time, port) = (Arc::new(AtomicI64::new(T0)), StopPort::new(0));
+        let reap = Duration::from_millis(200);
+        let host = || HostId("deck-server".into());
+        let claude = OpenCli::default();
+        let both = RoutedRuntime::new(
+            Box::new(
+                ClaudeRuntime::new(claude.clone(), host())
+                    .with_stop_port(port.clone())
+                    .with_close_grace(Duration::from_millis(10)),
+            ),
+            Box::new(
+                runtime_for(&codex, &time, &Arc::default(), &opts)
+                    .with_stop_port(port.clone())
+                    .with_reap_limit(reap)
+                    .with_close_all_limit(reap),
+            ),
+        );
+        let limits = PoolLimits {
+            max_live_processes,
+            idle_stop_secs: Some(IDLE as u32),
+        };
+        let clock = time.clone();
+        let pool = ProcessPool::new(both, limits, host())
+            .with_clock(move || at(clock.load(Ordering::SeqCst)))
+            .with_codex_max_live(1);
+        let h = harness_kept_on(self.store(), self.data.path().join("data"), Box::new(pool));
+        h.service.set_bot_stop_port(port);
+        h.service.poll_works().unwrap();
+        h.service.enable_codex(CodexPort::Ready(gate.clone()));
+        Deck {
+            h,
+            gate,
+            codex,
+            claude,
+            time,
+        }
+    }
+}
+
+fn store_in(data: &std::path::Path) -> SqliteStore {
+    SqliteStore::open(StoreLocation {
+        database: data.join("deck.sqlite3"),
+        backup_dir: data.join("backups"),
+    })
+    .unwrap()
+}
+
+fn request(k: &str, issue: u32, provider: Option<Provider>) -> StartSessionRequest {
+    StartSessionRequest {
+        target: BindingTarget::Work(work_ref(issue)),
+        prompt: Some("実装して".into()),
+        provider,
+        ..start_request(SessionRole::Work, k)
+    }
+}
+
+fn on_codex(k: &str) -> StartSessionRequest {
+    request(k, 1, Some(Provider::Codex))
+}
+
+impl Deck {
+    fn start(&self, request: StartSessionRequest) -> Result<AgentSession, ApiError> {
+        let started = self.h.service.start_session(request, false);
+        started.map(|response| response.session)
+    }
+
+    /// 準備が済むまで待った Codex と、その子。
+    async fn codex(&self, k: &str) -> (SessionId, World) {
+        let id = self.start(on_codex(k)).unwrap().id;
+        self.until(&id, SessionState::Idle).await;
+        (id, self.world())
+    }
+
+    fn world(&self) -> World {
+        self.codex.worlds.lock().unwrap().last().unwrap().clone()
+    }
+
+    fn codex_starts(&self) -> usize {
+        self.codex.launches.load(Ordering::SeqCst)
+    }
+
+    fn claude_starts(&self) -> usize {
+        self.claude.opened.lock().unwrap().len()
+    }
+
+    async fn session(&self, id: &SessionId) -> AgentSession {
+        let sessions = self.h.state().await.sessions;
+        sessions.into_iter().find(|s| s.id == *id).unwrap()
+    }
+
+    async fn until(&self, id: &SessionId, state: SessionState) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.h.service.pump_runtime();
+            let now = self.session(id).await.state;
+            if now == state {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{state:?} にならない（{now:?}）: {:?}",
+                self.notes(id).await
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 守りが解けるまで待つ。
+    fn until_free(&self, disk: &Disk, id: &SessionId) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while disk.guard(id) == ExecutorGuard::Live {
+            assert!(Instant::now() < deadline, "守りが解けない");
+            self.time.fetch_add(1, Ordering::SeqCst);
+            self.h.service.pump_runtime();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(disk.guard(id), ExecutorGuard::Reclaimed);
+    }
+
+    /// 会話に残った、Deck からの知らせ。
+    async fn notes(&self, id: &SessionId) -> Vec<String> {
+        let path = format!("/v2/sessions/{id}/messages?limit=50");
+        let page: MessagePage = read(self.h.get(&path).await).await;
+        let notes = page.messages.into_iter();
+        let notes = notes.filter(|message| message.role == MessageRole::System);
+        notes
+            .flat_map(|message| message.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 始めなかった：何も起こさず、何も残さない。
+    async fn assert_untouched(&self, what: &str) {
+        assert_eq!(self.codex_starts(), 0, "{what}");
+        let state = self.h.state().await;
+        assert!(state.sessions.is_empty(), "{what}");
+        assert!(state.bindings.is_empty(), "{what}");
+    }
+}
+
+/// 終わらせている途中の断りか。
+fn assert_reclaiming(refused: Result<AgentSession, ApiError>) {
+    let error = refused.unwrap_err();
+    assert_eq!(error.kind, ApiErrorKind::Conflict);
+    assert_eq!(error.hint, Some(ApiErrorHint::RetryLater), "{error:?}");
+    assert_eq!(error.approval_kind.as_deref(), Some(kinds::RECLAIMING));
+}
+
+/// 起こす前に、セッション・紐づけ・守り・最初の発言・鍵がそろって残る。準備が済むと会話の ID も残り、終わらせると守りが
+/// 解ける。
+#[tokio::test]
+async fn a_start_is_reserved_before_the_process() {
+    let disk = Disk::new("svc-start");
+    let d = disk.open();
+    let seen = Arc::new(Mutex::new(None));
+    let (put, data) = (seen.clone(), disk.data.path().to_path_buf());
+    *d.gate.before_configure.lock().unwrap() = Some(Box::new(move || {
+        let store = store_in(&data);
+        let state = store.state().unwrap();
+        *put.lock().unwrap() = Some((state, store.live_executors().unwrap()));
+        Ok(())
+    }));
+    let started = d.start(on_codex("k")).unwrap();
+    let (state, rows) = seen.lock().unwrap().take().unwrap();
+    let [reserved] = &state.sessions[..] else {
+        panic!("{:?}", state.sessions)
+    };
+    assert_eq!(reserved.id, started.id);
+    assert_eq!(
+        (reserved.provider, reserved.state),
+        (Provider::Codex, SessionState::Working)
+    );
+    assert_eq!(state.bindings.len(), 1);
+    let [row] = &rows[..] else { panic!("{rows:?}") };
+    assert_eq!(
+        (&row.binding.session, row.guard),
+        (&started.id, ExecutorGuard::Live)
+    );
+    assert_eq!(row.binding.workdir, "/tmp/ws-work");
+    assert_eq!(row.thread, None);
+
+    d.until(&started.id, SessionState::Idle).await;
+    assert_eq!(d.codex_starts(), 1);
+    // 世代が違えば、会話の ID は残らない。
+    assert_eq!(
+        disk.row(&started.id).unwrap().thread.as_deref(),
+        Some("th1")
+    );
+    // 最初の発言は、まだ渡さずに見せる。
+    assert_eq!(d.h.session_queue(&started.id).await, ["実装して"]);
+    assert_eq!(d.world().count_method("turn/start"), 0);
+    let path = format!("/v2/sessions/{}", started.id);
+    let shown: SessionResponse = read(d.h.get(&path).await).await;
+    let [stamp] = &shown.launches[..] else {
+        panic!("{:?}", shown.launches)
+    };
+    assert_eq!(
+        (stamp.executor.as_str(), &stamp.model),
+        ("codex_app_server", &None)
+    );
+
+    d.h.service.close_session(&started.id).unwrap();
+    d.until(&started.id, SessionState::Done).await;
+    assert_eq!(disk.guard(&started.id), ExecutorGuard::Reclaimed);
+    assert!(d.notes(&started.id).await.is_empty());
+}
+
+/// 設定がないか、検査に通らなければ始められない。
+#[tokio::test]
+async fn codex_starts_only_where_it_is_enabled() {
+    let refused = CodexPort::Refused {
+        why: "隔離の確認がない".into(),
+        kind: kinds::APPROVAL_POLICY_REJECTED,
+    };
+    for (port, kind, approval) in [
+        (None, ApiErrorKind::Invalid, None),
+        (Some(CodexPort::Off), ApiErrorKind::Invalid, None),
+        (
+            Some(refused),
+            ApiErrorKind::Conflict,
+            Some(kinds::APPROVAL_POLICY_REJECTED),
+        ),
+    ] {
+        let h = harness_built(MemoryStore::default(), None, true, None);
+        h.service.poll_works().unwrap();
+        if let Some(port) = port {
+            h.service.enable_codex(port);
+        }
+        let error = h.service.start_session(on_codex("k"), true).unwrap_err();
+        assert_eq!(
+            (error.kind, error.approval_kind.as_deref()),
+            (kind, approval)
+        );
+        assert!(h.launched().is_empty());
+        assert!(h.state().await.sessions.is_empty());
+        // Claude は今までどおり始められる。
+        let claude = request("c", 1, Some(Provider::ClaudeCode));
+        h.service.start_session(claude, true).unwrap();
+    }
+}
+
+/// 予約の前の断りは、何も残さず、わけに合う名前を付ける。直したら、同じ鍵で始められる。
+#[tokio::test]
+async fn a_refused_start_leaves_nothing() {
+    use LaunchPreparationError as E;
+    let disk = Disk::new("svc-refused");
+    let d = disk.open();
+    let refuse = |request: StartSessionRequest| d.start(request).unwrap_err();
+    for (what, wrong) in [
+        (
+            "会話",
+            StartSessionRequest {
+                role: SessionRole::Chat,
+                ..on_codex("k")
+            },
+        ),
+        (
+            "モデル",
+            StartSessionRequest {
+                model: Some("opus".into()),
+                ..on_codex("k")
+            },
+        ),
+        (
+            "推論の強さ",
+            StartSessionRequest {
+                effort: Some(Effort::High),
+                ..on_codex("k")
+            },
+        ),
+    ] {
+        assert_eq!(refuse(wrong).kind, ApiErrorKind::Invalid, "{what}");
+        d.assert_untouched(what).await;
+    }
+    refuse(request("k", 99, Some(Provider::Codex)));
+    d.assert_untouched("知らない作業").await;
+    for (why, kind, approval) in [
+        (
+            E::BinaryUnverified,
+            ApiErrorKind::Conflict,
+            Some(kinds::BINARY_UNVERIFIED),
+        ),
+        (
+            E::UnsupportedVersion,
+            ApiErrorKind::Conflict,
+            Some(kinds::BINARY_UNVERIFIED),
+        ),
+        (
+            E::ApprovalPolicyRejected,
+            ApiErrorKind::Conflict,
+            Some(kinds::APPROVAL_POLICY_REJECTED),
+        ),
+        (
+            E::HostIsolationUnverified,
+            ApiErrorKind::Conflict,
+            Some(kinds::APPROVAL_POLICY_REJECTED),
+        ),
+        (E::InvalidLaunchSpec, ApiErrorKind::Internal, None),
+    ] {
+        *d.gate.deny.lock().unwrap() = Some(why);
+        let error = refuse(on_codex("k"));
+        assert_eq!(
+            (error.kind, error.approval_kind.as_deref()),
+            (kind, approval),
+            "{why:?}"
+        );
+        assert_eq!(error.hint, None, "{why:?}");
+        d.assert_untouched("検査").await;
+    }
+    *d.gate.deny.lock().unwrap() = None;
+    d.h.service.start_drain(600, false).unwrap();
+    assert_eq!(refuse(on_codex("k")).kind, ApiErrorKind::Conflict);
+    d.assert_untouched("ドレイン").await;
+    read::<serde_json::Value>(d.h.delete(deck_service::DRAIN_PATH).await).await;
+    pause(&d.h.service);
+    d.h.service.bot_drive().unwrap();
+    assert_eq!(refuse(on_codex("k")).kind, ApiErrorKind::Conflict);
+    d.assert_untouched("bot の停止中").await;
+    // 画面の人なら、bot の停止中でも始められる。
+    let by_person = d.h.service.start_session(on_codex("k"), true).unwrap();
+    d.until(&by_person.session.id, SessionState::Idle).await;
+}
+
+/// 企画の作業を別の端末で動かすと決めていれば、サービスの PC で勝手に始めない。
+#[tokio::test]
+async fn codex_does_not_ignore_the_chosen_device() {
+    let (h, _app) = open_queue(devices()).await;
+    let files = Place::new("svc-device");
+    let gate = Arc::new(Gate::new(&files));
+    h.service.enable_codex(CodexPort::Ready(gate));
+    choose_mac(&h).await;
+    let refused = |k: &str| h.service.start_session(on_codex(k), true).unwrap_err();
+    let error = refused("k1");
+    assert!(error.message.contains("MacBook"), "{}", error.message);
+    let here = SetProjectHostsRequest {
+        work: Some(WorkHostChoice::Service),
+        data: None,
+    };
+    let _: ProjectHosts = read(h.post("/v2/projects/p/hosts", &here).await).await;
+    // ここまで進めば、偽の runtime が Codex を持たないので断る。
+    let error = refused("k2");
+    assert!(!error.message.contains("MacBook"), "{}", error.message);
+    assert!(h.launched().is_empty());
+}
+
+/// 応答が届かずに同じ鍵で送り直しても、起こすのは1回。同じ鍵で違う中身は断る。
+#[tokio::test]
+async fn a_repeated_request_starts_one_process() {
+    let disk = Disk::new("svc-repeat");
+    let d = disk.open();
+    let first = d.start(on_codex("k")).unwrap();
+    assert_eq!(d.start(on_codex("k")).unwrap().id, first.id);
+    let other = StartSessionRequest {
+        prompt: Some("違うこと".into()),
+        ..on_codex("k")
+    };
+    assert_eq!(d.start(other).unwrap_err().kind, ApiErrorKind::Conflict);
+    assert_eq!(d.codex_starts(), 1);
+    assert_eq!(d.h.state().await.sessions.len(), 1);
+}
+
+/// 枠が空いていなければ、待てばよいのか、どの会話を終わらせればよいのかを返す。
+#[tokio::test]
+async fn a_second_codex_is_told_what_holds_the_slot() {
+    let disk = Disk::new("svc-busy");
+    let d = disk.open_with(None, |codex| {
+        codex.script.lock().unwrap().no_init_reply = true;
+    });
+    // まだ準備している。
+    d.start(on_codex("k1")).unwrap();
+    let error = d.start(on_codex("k2")).unwrap_err();
+    assert_eq!(error.approval_kind.as_deref(), Some(kinds::NO_SLOT));
+    assert_eq!(error.hint, Some(ApiErrorHint::RetryLater));
+
+    let disk = Disk::new("svc-slot");
+    let d = disk.open();
+    let first = d.start(on_codex("k1")).unwrap().id;
+    d.until(&first, SessionState::Idle).await;
+    let error = d.start(on_codex("k2")).unwrap_err();
+    assert_eq!(error.approval_kind.as_deref(), Some(kinds::SLOT_HELD_IDLE));
+    assert_eq!(error.hint, None);
+    assert_eq!(d.h.state().await.sessions.len(), 1);
+    d.h.service.close_session(&first).unwrap();
+    d.until(&first, SessionState::Done).await;
+    d.start(on_codex("k2")).unwrap();
+    assert_eq!(d.codex_starts(), 2);
+}
+
+/// 予約を書けなければ、起こさず、何も残さない。書けるようになれば、同じ鍵で始められる。
+#[tokio::test]
+async fn nothing_starts_when_the_reservation_cannot_be_saved() {
+    let disk = Disk::new("svc-unsaved");
+    let d = disk.open();
+    disk.raw(
+        "CREATE TRIGGER full BEFORE INSERT ON executor_bindings
+         BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;",
+    );
+    assert_eq!(
+        d.start(on_codex("k")).unwrap_err().kind,
+        ApiErrorKind::Internal
+    );
+    d.assert_untouched("保存の失敗").await;
+    disk.raw("DROP TRIGGER full;");
+    d.h.service.pump_runtime();
+    let id = d.start(on_codex("k")).unwrap().id;
+    d.until(&id, SessionState::Idle).await;
+}
+
+/// 予約の後に子を起こせなければ、わけを会話に残して終わりにする。フォルダはすぐ使える。
+#[tokio::test]
+async fn a_start_that_fails_without_a_process_ends_at_once() {
+    let disk = Disk::new("svc-failed");
+    let d = disk.open();
+    let rules = disk.files.clone();
+    let steps: [(&str, Step); 2] = [
+        (
+            "設定を書けない",
+            Box::new(|| Err(std::io::Error::other("いっぱい"))),
+        ),
+        // 検査の後に、許していないものが増えた。
+        (
+            "approval_policy_rejected",
+            Box::new(move || {
+                rules.put("root/default/rules/x", "x");
+                Ok(())
+            }),
+        ),
+    ];
+    for (n, (why, step)) in steps.into_iter().enumerate() {
+        *d.gate.before_configure.lock().unwrap() = Some(step);
+        let session = d.start(on_codex(&format!("k{n}"))).unwrap();
+        assert_eq!(session.state, SessionState::Failed, "{why}");
+        assert_eq!(disk.guard(&session.id), ExecutorGuard::Reclaimed);
+        let notes = d.notes(&session.id).await;
+        assert!(notes.len() == 1 && notes[0].contains(why), "{notes:?}");
+        assert_eq!(d.h.session_queue(&session.id).await, ["実装して"]);
+        d.start(request(&format!("c{n}"), 1, None)).unwrap();
+    }
+    assert_eq!(d.codex_starts(), 0);
+}
+
+/// 起こすのに失敗した子が残っている間は、フォルダを使わせない。消えたら終わりになる。
+#[tokio::test]
+async fn a_failed_start_holds_the_folder_until_the_process_is_gone() {
+    for closes in [false, true] {
+        let disk = Disk::new(&format!("svc-left-{closes}"));
+        let d = disk.open_with(None, |codex| {
+            codex.fails_after_launch = true;
+            codex.script.lock().unwrap().leaves = true;
+        });
+        let id = d.start(on_codex("k")).unwrap().id;
+        for _ in 0..3 {
+            d.time.fetch_add(60, Ordering::SeqCst);
+            d.h.service.pump_runtime();
+        }
+        if closes {
+            let _ = d.h.service.close_session(&id);
+        }
+        assert_eq!(disk.guard(&id), ExecutorGuard::Live);
+        assert_reclaiming(d.start(request("c1", 1, None)));
+        assert_reclaiming(d.start(on_codex("k2")));
+        assert_eq!(d.claude_starts(), 0);
+        d.world().descendants_alive.store(false, Ordering::SeqCst);
+        d.until_free(&disk, &id);
+        assert_eq!(d.session(&id).await.state, SessionState::Failed);
+        let notes = d.notes(&id).await;
+        assert!(
+            notes.len() == 1 && notes[0].contains("準備の失敗"),
+            "{notes:?}"
+        );
+        d.start(request("c1", 1, None)).unwrap();
+    }
+}
+
+/// 準備で断られたら、わけを会話に残して終わる。
+#[tokio::test]
+async fn a_refused_preparation_is_told_in_the_conversation() {
+    let disk = Disk::new("svc-unready");
+    let d = disk.open_with(None, |codex| {
+        codex.script.lock().unwrap().policy = Some("never".into());
+    });
+    let id = d.start(on_codex("k")).unwrap().id;
+    d.until(&id, SessionState::Failed).await;
+    d.until_free(&disk, &id);
+    let notes = d.notes(&id).await;
+    assert!(
+        notes.len() == 1 && notes[0].contains("Codex を始められなかった"),
+        "{notes:?}"
+    );
+    assert_eq!(disk.row(&id).unwrap().thread, None);
+}
+
+/// 終わらせている途中は、そのフォルダの作業も、次の Codex も始めず、止めてある会話も起こさない。消えたらどれも始まる。
+/// 別のフォルダの作業は待たせない。
+#[tokio::test]
+async fn an_ending_codex_holds_only_its_folder() {
+    let disk = Disk::new("svc-ending");
+    let d = disk.open();
+    let parked = d.start(StartSessionRequest {
+        prompt: None,
+        ..request("c0", 1, None)
+    });
+    let parked = parked.unwrap().id;
+    d.time.fetch_add(IDLE + 1, Ordering::SeqCst);
+    d.h.service.pump_runtime();
+    // 動いている間は、同じフォルダで別の会話を始められる。
+    let (codex, world) = d.codex("k").await;
+    d.start(StartSessionRequest {
+        prompt: None,
+        ..request("c1", 1, None)
+    })
+    .unwrap();
+    let before = d.claude_starts();
+
+    world.descendants_alive.store(true, Ordering::SeqCst);
+    let _ = d.h.service.close_session(&codex);
+    assert_reclaiming(d.start(request("c2", 1, None)));
+    assert_reclaiming(d.start(on_codex("k2")));
+    let resume = || d.h.service.send_message(&parked, say("続けて", "m"), true);
+    let error = resume().unwrap_err();
+    assert_eq!(error.approval_kind.as_deref(), Some(kinds::RECLAIMING));
+    assert_eq!(error.hint, Some(ApiErrorHint::RetryLater));
+    for _ in 0..5 {
+        d.h.service.pump_runtime();
+        d.h.advance(60);
+    }
+    assert_eq!(d.claude_starts(), before);
+    d.start(request("c3", 2, None)).unwrap();
+    assert_eq!(d.claude_starts(), before + 1);
+
+    world.descendants_alive.store(false, Ordering::SeqCst);
+    d.until_free(&disk, &codex);
+    let before = d.claude_starts();
+    resume().unwrap();
+    assert_eq!(d.claude_starts(), before + 1);
+    d.start(request("c2", 1, None)).unwrap();
+    d.start(on_codex("k2")).unwrap();
+}
+
+/// 終わりか、守りの終わりを書けない間は、フォルダを守ったままにする。書けたときには、セッションは終わっている。
+#[tokio::test]
+async fn an_unsaved_end_keeps_the_folder_guarded() {
+    for (n, table) in ["UPDATE ON executor_bindings", "INSERT ON session_versions"]
+        .into_iter()
+        .enumerate()
+    {
+        let disk = Disk::new(&format!("svc-unended-{n}"));
+        let d = disk.open();
+        let (codex, _) = d.codex("k").await;
+        disk.raw(&format!(
+            "CREATE TRIGGER full BEFORE {table} BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;"
+        ));
+        let _ = d.h.service.close_session(&codex);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            d.h.service.pump_runtime();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(disk.guard(&codex), ExecutorGuard::Live, "{table}");
+        assert_reclaiming(d.start(request("c", 1, None)));
+        disk.raw("DROP TRIGGER full;");
+        d.until_free(&disk, &codex);
+        assert_eq!(d.session(&codex).await.state, SessionState::Done, "{table}");
+        d.start(request("c", 1, None)).unwrap();
+    }
+}
+
+/// サービスを止めるとき、消えたと確かめられた Codex の守りは解く。確かめられなければ、次の起動まで守る。次の起動は、
+/// Codex を起こし直さず、残っているうちは次の Codex を始めない。
+#[tokio::test]
+async fn the_next_service_takes_over_what_is_left() {
+    for left in [false, true] {
+        let disk = Disk::new(&format!("svc-shutdown-{left}"));
+        let d = disk.open();
+        let (codex, world) = d.codex("k").await;
+        world.descendants_alive.store(left, Ordering::SeqCst);
+        d.h.service.shutdown();
+        let guard = match left {
+            true => ExecutorGuard::Live,
+            false => ExecutorGuard::Reclaimed,
+        };
+        assert_eq!(disk.guard(&codex), guard);
+        drop(d);
+        let d = disk.open();
+        assert_eq!(disk.guard(&codex), guard);
+        assert_eq!(d.h.session_queue(&codex).await, ["実装して"]);
+        let next = d.start(on_codex("k2"));
+        if left {
+            let error = next.unwrap_err();
+            assert_eq!(error.approval_kind.as_deref(), Some(kinds::UNRECLAIMED));
+            assert_eq!(error.hint, None, "{error:?}");
+            assert_eq!(d.codex_starts(), 0);
+            d.start(request("c", 2, None)).unwrap();
+        } else {
+            next.unwrap();
+            assert_eq!(d.codex_starts(), 1);
+        }
+    }
+}
+
+/// 手の空いた利用者の Codex は、bot を止めても残り、停止を待たせない。分けて続けることはできない。
+#[tokio::test]
+async fn a_codex_of_the_user_outlives_a_bot_pause() {
+    let disk = Disk::new("svc-pause");
+    let d = disk.open();
+    let (codex, _) = d.codex("k").await;
+    pause(&d.h.service);
+    d.h.service.bot_drive().unwrap();
+    let status = d.h.service.bot_status().unwrap();
+    assert!(status.unresolved.is_empty(), "{:?}", status.unresolved);
+    d.h.service.pump_runtime();
+    assert_eq!(d.session(&codex).await.state, SessionState::Idle);
+    let fork = ForkSessionRequest {
+        prompt: None,
+        idempotency_key: key("f"),
+    };
+    let error = d.h.service.fork_session(&codex, fork, true).unwrap_err();
+    assert_eq!(error.kind, ApiErrorKind::Forbidden, "{error:?}");
+    assert_eq!(d.claude_starts(), 0);
+}

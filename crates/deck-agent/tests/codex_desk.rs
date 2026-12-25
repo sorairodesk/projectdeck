@@ -70,15 +70,23 @@ fn an_unsafe_start_is_refused_before_the_reservation() {
     ] {
         let b = Bench::new("desk-unsafe");
         b.place.put(name, "x");
-        assert_eq!(
-            b.desk.examine(&b.place.spec()),
-            Err(E::ApprovalPolicyRejected),
-            "{name}"
+        let denied = b.desk.examine(&b.place.spec()).unwrap_err();
+        assert_eq!(denied.why, E::ApprovalPolicyRejected, "{name}");
+        // 直すものが分かるように、置き場所と名前を出す。
+        let shown = denied.to_string();
+        assert!(!denied.inputs.is_empty(), "{name}: {shown}");
+        assert!(
+            shown.contains("approval_policy_rejected、"),
+            "{name}: {shown}"
         );
     }
     let b = Bench::new("desk-swapped");
     b.place.put("codex", "別の中身");
-    assert_eq!(b.desk.examine(&b.place.spec()), Err(E::BinaryUnverified));
+    let denied = b.desk.examine(&b.place.spec()).unwrap_err();
+    assert_eq!(
+        (denied.why, denied.inputs),
+        (E::BinaryUnverified, Vec::new())
+    );
 
     let place = Place::new("desk-unisolated");
     let profile = CodexProfile {
@@ -87,7 +95,8 @@ fn an_unsafe_start_is_refused_before_the_reservation() {
     };
     let root = place.0.join("root");
     let desk = CodexDesk::with_profile(profile, &root, Supervision::ExecutionUnit).unwrap();
-    assert_eq!(desk.examine(&place.spec()), Err(E::HostIsolationUnverified));
+    let denied = desk.examine(&place.spec()).unwrap_err();
+    assert_eq!(denied.why, E::HostIsolationUnverified);
 }
 
 /// 検査の後に増えたものは、起こすときに断る。
