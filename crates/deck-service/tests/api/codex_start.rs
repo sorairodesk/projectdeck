@@ -79,6 +79,8 @@ impl CodexGate for Gate {
 struct Disk {
     data: tempfile::TempDir,
     files: Place,
+    /// サービスを止めるとき、Codex が消えるのを待つ長さ。
+    reap: Duration,
 }
 
 struct Deck {
@@ -98,6 +100,7 @@ impl Disk {
         Self {
             data: tempfile::tempdir().unwrap(),
             files: Place::new(name),
+            reap: Duration::from_millis(200),
         }
     }
 
@@ -130,7 +133,7 @@ impl Disk {
         codex.executor = Arc::new(gate.desk.executor());
         set(&mut codex);
         let (time, port) = (Arc::new(AtomicI64::new(T0)), StopPort::new(0));
-        let reap = Duration::from_millis(200);
+        let reap = self.reap;
         let host = || HostId("deck-server".into());
         let claude = OpenCli::default();
         let both = RoutedRuntime::new(
@@ -756,7 +759,8 @@ async fn the_next_service_takes_over_what_is_left() {
 #[tokio::test]
 async fn an_ending_codex_keeps_its_own_ending_at_shutdown() {
     for closed in [true, false] {
-        let disk = Disk::new(&format!("svc-end-{closed}"));
+        let mut disk = Disk::new(&format!("svc-end-{closed}"));
+        disk.reap = Duration::from_secs(10);
         let d = disk.open();
         let (codex, world) = d.codex("k").await;
         world.descendants_alive.store(true, Ordering::SeqCst);
@@ -765,7 +769,7 @@ async fn an_ending_codex_keeps_its_own_ending_at_shutdown() {
         }
         let left = world.descendants_alive.clone();
         let reaper = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(100));
             left.store(false, Ordering::SeqCst);
         });
         d.h.service.shutdown();

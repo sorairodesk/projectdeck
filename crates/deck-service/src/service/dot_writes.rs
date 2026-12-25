@@ -23,7 +23,7 @@ use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::charter::Verdict;
 use super::decision_packs::DecidedBy;
-use super::executor_guard::{codex_at_work, ensure_takes_messages};
+use super::executor_guard::ensure_takes_messages;
 use super::start_queue::AllowedBy;
 use super::*;
 
@@ -1082,7 +1082,7 @@ impl Service {
                 };
                 let work = work_of(&state, track, item)?.work.clone();
                 // 必ず断られる開始を、利用者に許可させない。
-                if codex_at_work(&state, &track.id, &work) {
+                if self.codex_at_work(&state, &track.id, &work) {
                     return Err(conflict(CODEX_AT_WORK));
                 }
                 let clarified = args
@@ -1773,7 +1773,7 @@ impl Service {
                 let work = work_of(&state, track, item)?.work.clone();
                 // 送れない会話の横で始めると、同じ作業が2つ動く（自動の開始は、終わるのを待つ。#90）。
                 // 承認を待つ間に始まっていることもあるので、頼まれたときに続けて、もう一度見る。
-                if codex_at_work(&state, &track.id, &work) {
+                if self.codex_at_work(&state, &track.id, &work) {
                     return Err(conflict(CODEX_AT_WORK));
                 }
                 let targets = vec![

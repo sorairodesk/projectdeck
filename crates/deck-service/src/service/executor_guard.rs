@@ -54,25 +54,6 @@ pub(super) fn ensure_takes_messages(session: &AgentSession) -> Result<(), ApiErr
     })
 }
 
-/// `track` の `work` を、今の起動の、まだ終わっていない Codex の会話が持っているか。別の Issue の会話は数えない。
-pub(super) fn codex_at_work(state: &StoredState, track: &TrackId, work: &WorkRef) -> bool {
-    let holds = |session: &AgentSession| {
-        let own = state.bindings.iter().filter(|b| b.session == session.id);
-        let targets: Vec<_> = own.map(|b| &b.target).collect();
-        let on_work = |t: &&BindingTarget| matches!(t, BindingTarget::Work(w) if w == work);
-        let works = |t: &&BindingTarget| matches!(t, BindingTarget::Work(_));
-        let on_track = |t: &&BindingTarget| matches!(t, BindingTarget::Track(id) if id == track);
-        targets.iter().any(on_work) || (targets.iter().any(on_track) && !targets.iter().any(works))
-    };
-    state.sessions.iter().any(|s| {
-        takes_no_messages(s)
-            && s.role == Some(SessionRole::Work)
-            && !is_ended(s.state)
-            && s.state != SessionState::Unknown
-            && holds(s)
-    })
-}
-
 /// `guarded` のどれかと重なれば、先に当たったものの文で断る。
 pub(crate) fn refuse_guarded(guarded: &[GuardedDirs], dir: &Path) -> Result<(), String> {
     match guarded.iter().find(|guard| overlaps(&guard.dirs, dir)) {
@@ -161,13 +142,8 @@ impl Service {
         let Ok(state) = lock(&self.inner).store.state() else {
             return Vec::new();
         };
-        let executors = lock(&self.executors).clone();
-        let ending = |id: &SessionId| {
-            let mut held = executors.iter().filter(|held| held.binding.session == *id);
-            held.any(|held| held.phase != Phase::Running)
-        };
         let live = |s: &AgentSession| {
-            s.provider == Provider::Codex && !is_ended(s.state) && !ending(&s.id)
+            s.provider == Provider::Codex && !is_ended(s.state) && !self.is_ending(&s.id)
         };
         let sessions = state.sessions.into_iter().filter(live);
         sessions.map(|s| (s.id, s.state)).collect()
@@ -272,6 +248,41 @@ impl Service {
         if let Some(held) = executors.iter_mut().find(|h| h.binding.session == *id) {
             change(held);
         }
+    }
+
+    /// `track` の `work` を、今の起動の、まだ終わっていない Codex の会話が持っているか。別の Issue の会話は数えない。
+    /// 終わる途中のものも数えない。消えるまでは、作業フォルダの守りが待たせる。
+    pub(super) fn codex_at_work(
+        &self,
+        state: &StoredState,
+        track: &TrackId,
+        work: &WorkRef,
+    ) -> bool {
+        let holds = |session: &AgentSession| {
+            let own = state.bindings.iter().filter(|b| b.session == session.id);
+            let targets: Vec<_> = own.map(|b| &b.target).collect();
+            let on_work = |t: &&BindingTarget| matches!(t, BindingTarget::Work(w) if w == work);
+            let works = |t: &&BindingTarget| matches!(t, BindingTarget::Work(_));
+            let on_track =
+                |t: &&BindingTarget| matches!(t, BindingTarget::Track(id) if id == track);
+            targets.iter().any(on_work)
+                || (targets.iter().any(on_track) && !targets.iter().any(works))
+        };
+        state.sessions.iter().any(|s| {
+            takes_no_messages(s)
+                && s.role == Some(SessionRole::Work)
+                && !is_ended(s.state)
+                && s.state != SessionState::Unknown
+                && holds(s)
+                && !self.is_ending(&s.id)
+        })
+    }
+
+    /// `id` が、終わる途中の Codex か。
+    fn is_ending(&self, id: &SessionId) -> bool {
+        let executors = lock(&self.executors);
+        let mut held = executors.iter().filter(|held| held.binding.session == *id);
+        held.any(|held| held.phase != Phase::Running)
     }
 
     /// 終わる途中の Codex があるか。
@@ -790,6 +801,53 @@ pub(super) mod tests {
         assert_eq!(refusal(&service), FencedWhy::Reclaiming.to_string());
         guard(&service, folder.path());
         assert_eq!(refusal(&service), GUARDED);
+    }
+
+    /// 作業を持つのは、同じ Track か作業の、終わる途中でない Codex だけ。別の Issue の会話は数えない。
+    #[test]
+    fn an_ending_codex_no_longer_holds_its_work() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let base = super::super::checkpoints::tests::work_session(&service, folder.path());
+        let id = started(&service, folder.path());
+        let mut codex = service.owned_session(&base).unwrap();
+        codex.id = id.clone();
+        codex.provider = Provider::Codex;
+        codex.state = SessionState::Working;
+        let work = |issue| WorkRef {
+            project: ProjectId("p".into()),
+            repo: RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: IssueNumber(issue),
+        };
+        let track = TrackId("t".into());
+        let bound = |targets: &[BindingTarget]| StoredState {
+            sessions: vec![codex.clone()],
+            bindings: targets
+                .iter()
+                .map(|target| WorkBinding {
+                    session: id.clone(),
+                    target: target.clone(),
+                })
+                .collect(),
+            ..StoredState::default()
+        };
+        let on_track = BindingTarget::Track(track.clone());
+        let cases = [
+            (vec![on_track.clone()], true),
+            (vec![BindingTarget::Work(work(1))], true),
+            (vec![on_track.clone(), BindingTarget::Work(work(2))], false),
+            (vec![BindingTarget::Track(TrackId("u".into()))], false),
+        ];
+        for (targets, holds) in &cases {
+            let held = service.codex_at_work(&bound(targets), &track, &work(1));
+            assert_eq!(held, *holds, "{targets:?}");
+        }
+        service.executor_closing(&id);
+        assert!(!service.codex_at_work(&bound(&[on_track]), &track, &work(1)));
     }
 
     /// 別の端末の会話のフォルダは、パスが同じでも守りの外。
