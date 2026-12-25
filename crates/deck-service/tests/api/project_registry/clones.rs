@@ -592,3 +592,44 @@ async fn a_project_bot_reads_only_its_own_clone() {
     h.say("/v2/coordinators/global/messages", "全体", "3").await;
     assert_eq!(read_dirs(&h).pop(), Some(vec![own, other]));
 }
+
+/// 用意できている企画に用意の口を何度呼んでも、起きている bot は止めない。
+#[tokio::test]
+async fn asking_again_does_not_stop_the_bot() {
+    let (h, bot) = with_bot("r").await;
+    let dir = tempfile::tempdir().unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
+    put_clone(dir.path(), "o/r");
+    for _ in 0..3 {
+        let request = CloneProjectRequest { id: id("p") };
+        h.service.prepare_project_clone(request).unwrap();
+        h.advance(60);
+        h.service.tick_coordinators();
+    }
+    assert_eq!(closed(&h, &bot), 0);
+}
+
+/// 手で2つのリポジトリを書いた企画で、片方の clone だけができていても、もう片方の自動の開始は失敗にせずに待つ。
+#[tokio::test]
+async fn an_automatic_start_waits_for_its_own_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    deck.add_with_clone("app", "me/app").await;
+    let mut file = deck.file().unwrap();
+    let repos = file["projects"][0]["repos"].as_array_mut().unwrap();
+    repos.push(json!({"owner": "me", "name": "lib"}));
+    fs::write(dir.path().join(FILE), file.to_string()).unwrap();
+    let _: ProjectRegistry = read(deck.prepare("app").await).await;
+    put_clone(dir.path(), "me/lib");
+    deck.bot("app").await;
+    deck.refactor_in_todo().await;
+    for _ in 0..6 {
+        deck.h.service.start_ready_tracks().unwrap();
+        deck.h.advance(130);
+    }
+    let auto = deck.track("app", 1).await.auto_start.unwrap();
+    assert!(auto.started.is_none(), "{auto:?}");
+    put_clone(dir.path(), "me/app");
+    deck.h.service.start_ready_tracks().unwrap();
+    assert_eq!(deck.h.launched().len(), 1);
+}
