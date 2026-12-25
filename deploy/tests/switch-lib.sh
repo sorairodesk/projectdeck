@@ -50,10 +50,14 @@ if args == ["--features"]:
     sys.exit()
 config = json.load(open(args[0]))
 standby = "--standby" in sys.argv
-beside = sorted(p.name for p in pathlib.Path(args[0]).parent.glob("*-*") if p.is_file())
+folder = pathlib.Path(args[0]).parent
+beside = sorted(p.name for p in [*folder.glob("*-*"), folder / "codex.json"] if p.is_file())
 if beside:
     with open(fake / "log", "a") as log:
         log.write(f"隣 {version}{' 待機' if standby else ''}: {' '.join(beside)}\n")
+if standby and (pathlib.Path(config["data_dir"]) / "codex-home").exists():
+    with open(fake / "log", "a") as log:
+        log.write("写し codex-home\n")
 starts = how / "starts"
 first = not starts.exists()
 if not standby:

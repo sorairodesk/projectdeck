@@ -53,7 +53,11 @@ pub struct CodexSettings {
 
 impl CodexSettings {
     fn read(text: &str) -> Result<Self, String> {
-        let file: CodexFile = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        // 誤りの文には、書いた値が入ることがある。
+        let file: CodexFile = serde_json::from_str(text).map_err(|error| {
+            let (line, column) = (error.line(), error.column());
+            format!("{line}行{column}文字目が、決まった形でない（program は文字列、env は名前と文字列の表）")
+        })?;
         if !file.program.is_absolute() {
             return Err("program は絶対パスで書く".into());
         }
@@ -191,6 +195,8 @@ mod tests {
         let env = [("LANG", "C.UTF-8"), ("PATH", "/bin")];
         assert_eq!(read.env, env.map(|(k, v)| (k.to_string(), v.to_string())));
         assert_eq!(read.ignored, ["later"]);
+        let secret = r#"{"program": "/c", "env": "KEY=secret"}"#;
+        assert!(!CodexSettings::read(secret).unwrap_err().contains("secret"));
         for (text, why) in [
             (r#"{}"#, "program"),
             (r#"{"program": "codex"}"#, "絶対パス"),
