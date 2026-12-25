@@ -240,6 +240,9 @@ final class ApprovalAnswerTests: XCTestCase {
         XCTAssertEqual(
             QueuedAnswerOutcome.of(DeckClientError.api(mismatchError)),
             .rejected(reason: ApprovalRefusal.freshAnswerText))
+        // 409 は閉じている
+        let closed = ApiError(kind: .conflict, message: "閉じた", hint: nil, approval_kind: "fingerprint_mismatch")
+        XCTAssertFalse(ApprovalRefusal.asksFreshAnswer(DeckClientError.api(closed)))
     }
 
     func testAnAnswerPressedWhileTheCardIsFetchedAgainSurvives() async throws {
@@ -305,6 +308,32 @@ final class ApprovalAnswerTests: XCTestCase {
         XCTAssertEqual(model.undeliveredAnswers.map(\.reason), [ApprovalRefusal.freshAnswerText])
     }
 
+    func testTheSamePressAfterReopeningTheAppStillReportsTheRefusal() async throws {
+        let store = try temporaryStore()
+        let shown = try item()
+        let offline = model(FakeTransport([.failure(.notConnectedToInternet)]), store: store)
+        _ = await offline.answer(shown, with: allow)
+
+        let transport = HookTransport(FakeTransport([try mismatch(), try snapshot([shown])]))
+        let reopened = model(transport, store: store)
+        transport.hooks = [("POST", { _ = await reopened.answer(shown, with: self.allow) })]
+        await reopened.sendQueuedAnswers()
+        XCTAssertTrue(reopened.answerQueue.isEmpty)
+        XCTAssertEqual(reopened.undeliveredAnswers.map(\.reason), [ApprovalRefusal.freshAnswerText])
+    }
+
+    func testALateFailureDoesNotReplaceANewerQueuedAnswer() async throws {
+        let shown = try item()
+        // 「許可」の返事を待つ間に「拒否」と答え直す。どちらも届かず、「拒否」のほうが先に分かる。
+        let transport = HookTransport(
+            FakeTransport([.failure(.notConnectedToInternet), .failure(.timedOut)]))
+        let model = model(transport)
+        transport.hooks = [("POST", { _ = await model.answer(shown, with: self.deny) })]
+        _ = await model.answer(shown, with: allow)
+        XCTAssertEqual(model.answerQueue.items.map(\.answer), [deny])
+        XCTAssertEqual(model.answerQueue.first?.approval?.choice, .deny)
+    }
+
     func testTheRequestToAnswerAgainGoesAwayWhenTheCardCloses() async throws {
         let (a, b, c) = (try item("att-a"), try item("att-b"), try item("att-c"))
         let transport = FakeTransport([
@@ -353,9 +382,15 @@ final class ApprovalAnswerTests: XCTestCase {
         XCTAssertTrue(answered)
         XCTAssertNil(model.notice)
 
-        // ほかの知らせは消さない
+    }
+
+    func testAnotherNoticeStaysWhenTheCardCloses() async throws {
+        let shown = try item()
+        let model = model(FakeTransport([try mismatch(), try snapshot([shown])]))
+        _ = await model.answer(shown, with: allow)
+        XCTAssertEqual(model.notice, ApprovalRefusal.freshAnswerText)
         model.notice = "別の知らせ"
-        close(model, "att-1", rev: 9_001)
+        close(model, "att-1", rev: 9_000)
         XCTAssertEqual(model.notice, "別の知らせ")
     }
 
@@ -372,6 +407,84 @@ final class ApprovalAnswerTests: XCTestCase {
         for (from, to) in [(denies, stops), (stops, denies), (plain, stops)] {
             XCTAssertEqual(AttentionMerge.canSendTogether(from, to), "断ったときの動きが違う")
         }
+    }
+
+    /// `first` に「似た確認にも送る」を入れて答え、つながらずに列に入れたところまで。
+    private func queuedForward(
+        _ replies: [FakeTransport.Reply], first: AttentionItem, others: [AttentionItem]
+    ) async throws -> (HookTransport, DeckModel) {
+        let transport = HookTransport(
+            FakeTransport([try snapshot([first] + others), .failure(.notConnectedToInternet)] + replies))
+        let model = model(transport)
+        await model.refresh(full: true)
+        model.setMergeForward(first.id, on: true)
+        _ = await model.answer(first, with: allow)
+        XCTAssertEqual(model.answerQueue.count, 1)
+        return (transport, model)
+    }
+
+    func testAQueuedAnswerIsForwardedOnceItArrives() async throws {
+        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
+        let (transport, model) = try await queuedForward(
+            [try reply(first), try reply(second)], first: first, others: [second])
+        await model.sendQueuedAnswers()
+        XCTAssertEqual(try answers(transport.base).map { $0.approval?.fingerprint }, ["fa", "fa", "fb"])
+        XCTAssertEqual(model.forwardReport?.sent, 1)
+    }
+
+    func testAnswersAreNotForwardedAfterAnsweringAgainWithoutTheSwitch() async throws {
+        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
+        let changed = try item("att-a", fingerprint: "fa2")
+        // 前の答えを送っている間に、切り替えを入れずに「拒否」と答え直す。前の答えは断られ、次は通る。
+        let (transport, model) = try await queuedForward(
+            [try mismatch(), try snapshot([changed, second]), try reply(changed)], first: first, others: [second])
+        transport.hooks = [("POST", { _ = await model.answer(changed, with: self.deny) })]
+        await model.sendQueuedAnswers()
+        XCTAssertEqual(try answers(transport.base).map { $0.approval?.fingerprint }, ["fa", "fa", "fa2"])
+        XCTAssertEqual(model.state?.attention.map(\.id), ["att-b"])
+        XCTAssertNil(model.forwardReport)
+    }
+
+    func testTheForwardsOfANewAnswerSurviveTheRefusalOfTheOldOne() async throws {
+        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
+        let changed = try item("att-a", fingerprint: "fa2")
+        let (transport, model) = try await queuedForward(
+            [try mismatch(), try snapshot([changed, second]), try reply(changed), try reply(second)],
+            first: first, others: [second])
+        transport.hooks = [
+            (
+                "POST",
+                {
+                    model.setMergeForward("att-a", on: true)
+                    _ = await model.answer(changed, with: self.deny)
+                }
+            )
+        ]
+        await model.sendQueuedAnswers()
+        let sent = try answers(transport.base)
+        XCTAssertEqual(sent.map { $0.approval?.fingerprint }, ["fa", "fa", "fa2", "fb"])
+        XCTAssertEqual(sent.last?.approval?.choice, .deny)
+    }
+
+    func testAnOldAnswerThatArrivesIsNotForwardedToTheTargetsOfTheNewOne() async throws {
+        let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))
+        let closed = ApiError(kind: .conflict, message: "閉じた", hint: nil, approval_kind: nil)
+        // 前の「許可」を送っている間に「拒否」と答え直したが、「許可」が先に通った。
+        let (transport, model) = try await queuedForward(
+            [try reply(first), .status(409, try DeckJSON.encoder().encode(closed))], first: first, others: [second])
+        transport.hooks = [
+            (
+                "POST",
+                {
+                    model.setMergeForward("att-a", on: true)
+                    _ = await model.answer(first, with: self.deny)
+                }
+            )
+        ]
+        await model.sendQueuedAnswers()
+        XCTAssertEqual(try answers(transport.base).map { $0.approval?.fingerprint }, ["fa", "fa", "fa"])
+        XCTAssertNil(model.forwardReport)
+        XCTAssertEqual(model.undeliveredAnswers.map(\.reason), ["送る前に判断待ちが閉じていました"])
     }
 
     func testForwardingAddsTheVersionOfEachCard() async throws {

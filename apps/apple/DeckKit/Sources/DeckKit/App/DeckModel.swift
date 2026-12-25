@@ -600,14 +600,14 @@ public final class DeckModel {
         }
         // 前の答えの「答え直してください」は消し、その断りがこれから着いても受け取らない。
         clearFreshAsk(item.id)
-        let press: Int
-        if let queued = answerQueue.queued(item.id), queued.answer == answer, queued.approval == approval {
-            // 待っている答えと同じ。送っている途中なら、その返事がこの答えの返事になる。
-            press = answerPresses[item.id] ?? 0
-        } else {
-            press = (answerPresses[item.id] ?? 0) + 1
+        let queued = answerQueue.queued(item.id)
+        if queued == nil || queued?.answer != answer || queued?.approval != approval {
+            // 前の答えと一緒に送る相手は、この答えには引き継がない。
+            pendingForwards[item.id] = nil
+            answerPresses[item.id, default: 0] += 1
         }
-        answerPresses[item.id] = press
+        // 待っている答えと同じなら番号を進めない。送っている途中なら、その返事がこの答えの返事になる。
+        let press = answerPresses[item.id, default: 0]
         let operation = "answer \(item.id) \(String(describing: answer)) \(String(describing: approval))"
         let key = self.key(for: operation)
         // 似た判断待ちへも送る相手は、答える前の顔ぶれで決める（答えると組から消えるため、#711）。
@@ -632,6 +632,8 @@ public final class DeckModel {
         } catch is CancellationError {
             return false
         } catch DeckClientError.offline(_) {
+            // 待つ間に答え直していたら、前の答えは送り直さない（新しい答えはもう送ったか、列にある）。
+            guard answerPresses[item.id, default: 0] == press else { return false }
             // 届いたかもしれないので、同じ鍵で送り直す。
             pendingKeys[operation] = nil
             queueAnswer(item, answer: answer, approval: approval, key: key)
@@ -646,7 +648,7 @@ public final class DeckModel {
             // 前の中身に答えた鍵は使い回さない。カードを取り直して、答え直してもらう。
             pendingKeys[operation] = nil
             let reason = await freshAnswerReason(for: item.id)
-            if answerPresses[item.id] == press {
+            if answerPresses[item.id, default: 0] == press {
                 notice = reason
                 freshNotice = reason == ApprovalRefusal.freshAnswerText ? item.id : nil
             }
@@ -665,7 +667,7 @@ public final class DeckModel {
         sendingQueuedAnswers = true
         defer { sendingQueuedAnswers = false }
         while let next = answerQueue.first {
-            let press = answerPresses[next.attention]
+            let press = answerPresses[next.attention, default: 0]
             let outcome: QueuedAnswerOutcome
             var asksFreshAnswer = false
             do {
@@ -686,7 +688,10 @@ public final class DeckModel {
             case .delivered:
                 answerQueue.remove(next.attention, key: next.key)
                 mergeForwardOn.remove(next.attention)
-                if let pending = pendingForwards.removeValue(forKey: next.attention) {
+                // 送っている間に答え直していたら、残っている相手は新しい答えのもの。前の答えは送らない。
+                if answerPresses[next.attention, default: 0] == press,
+                    let pending = pendingForwards.removeValue(forKey: next.attention)
+                {
                     await forward(from: pending.item, answer: next.answer, to: pending.targets)
                 }
             case .retryLater:
@@ -699,14 +704,14 @@ public final class DeckModel {
             case .rejected(var reason):
                 answerQueue.remove(next.attention, key: next.key)
                 // 送っている間に答え直していたら、その答えと一緒に送る相手は残す。
-                if answerPresses[next.attention] == press { pendingForwards[next.attention] = nil }
+                if answerPresses[next.attention, default: 0] == press { pendingForwards[next.attention] = nil }
                 if asksFreshAnswer {
                     // 取り直しを待つ間に押した答えを一緒に外したり、アプリが終わって断られた答えを送り直したりしないよう、
                     // 先に外して保存する。
                     answerQueueStore?.save(answerQueue)
                     reason = await freshAnswerReason(for: next.attention)
                     // 待つ間に答え直していたら、前の答えの断りは知らせない。
-                    guard answerPresses[next.attention] == press else { continue }
+                    guard answerPresses[next.attention, default: 0] == press else { continue }
                 }
                 undeliveredAnswers.removeAll { $0.attention == next.attention }
                 undeliveredAnswers.insert(
@@ -721,7 +726,9 @@ public final class DeckModel {
     /// 中身が変わったと断られたあと、カードを取り直して、知らせる理由を決める（#90）。もう閉じていれば、
     /// 答え直しは頼まない。
     private func freshAnswerReason(for id: AttentionId) async -> String {
-        guard await refresh(), let open = state?.attention else { return ApprovalRefusal.freshAnswerText }
+        let open = await refresh() ? state?.attention : nil
+        // 取り直せなくても、待つ間に閉じたと届いていれば分かる。
+        guard let open = open ?? state?.attention else { return ApprovalRefusal.freshAnswerText }
         return open.contains { $0.id == id } ? ApprovalRefusal.freshAnswerText : ApprovalRefusal.changedThenClosedText
     }
 
@@ -814,6 +821,7 @@ public final class DeckModel {
                         AnswerRequest(
                             answer: forwarded, idempotency_key: DeckAPIClient.newIdempotencyKey(), approval: approval))
                     state?.removeAttention(target.id)
+                    clearFreshAsk(target.id)
                     remember(updated)
                     report.sent += 1
                 } catch {

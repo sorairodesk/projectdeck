@@ -66,7 +66,11 @@ struct AttentionListView: View {
         }
         Section {
         } footer: {
-            Text(open.isEmpty ? "判断待ちはありません。" : "左にスワイプすると「取り下げ」。")
+            if open.isEmpty {
+                Text("判断待ちはありません。")
+            } else if open.contains(where: \.canDismiss) {
+                Text("左にスワイプすると「取り下げ」。")
+            }
         }
     }
 
