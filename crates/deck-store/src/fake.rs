@@ -10,18 +10,21 @@ use deck_api::{
     DeckEvent, EventEnvelope, GitHubItem, IdempotencyKey, MessagePage, MessagePageQuery,
     ProgressReport, ProjectId, ProjectMod, QueuedMessageId, ReportId, Rev, SessionId,
     SessionObservation, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId,
-    TimelineEntry, TimelinePage, TimelineQuery, Timestamp, UiNote, UiNoteId,
+    TimelineEntry, TimelinePage, TimelineQuery, Timestamp, UiNote, UiNoteId, delivery_states,
 };
 
+use crate::approvals::{Verdict, check_extra, check_resolved, close, judge, openings};
 use crate::{
-    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardItem, BoardMove,
-    BoardSyncStore, BotControlCommit, BotControlRow, BotControlStore, BotMessage, BotMessageState,
-    BotOutboxStore, BotTable, CoordinatorRecord, CoordinatorSessionRecord, CoordinatorStore,
-    DeckStore, EventsSince, HarnessStore, IdempotentResponse, NewBotMessage, OUTBOX_MAX_ATTEMPTS,
-    OutboxEntry, PressureAudit, PressureCommit, QueueRow, QueueTarget, QueuedRecord,
-    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredSettingsResponse,
-    StoredState, TimelineScope, TraceStore, TrackRecord, UiPickStore, attach_span_detail,
-    merge_span_detail, span_elapsed_ms, span_replaces,
+    AgentConfigStore, ApprovalEnd, ApprovalHooks, ApprovalRecord, ApprovalResolution,
+    ApprovalStore, ApprovalWinner, AttentionLimitStore, AttentionPressureStore, BoardItem,
+    BoardMove, BoardSyncStore, BotControlCommit, BotControlRow, BotControlStore, BotMessage,
+    BotMessageState, BotOutboxStore, BotTable, CoordinatorRecord, CoordinatorSessionRecord,
+    CoordinatorStore, DeckStore, EventsSince, HarnessStore, HumanApproval, IdempotentResponse,
+    NewBotMessage, OUTBOX_MAX_ATTEMPTS, OutboxEntry, PressureAudit, PressureCommit, QueueRow,
+    QueueTarget, QueuedRecord, SERVICE_STOPPED, SendQueueStore, SpanDetailRecord, SpanFilter,
+    StoreError, StoreWrite, StoredSettingsResponse, StoredState, TimelineScope, TraceStore,
+    TrackRecord, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
+    span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -93,6 +96,8 @@ pub struct MemoryStore {
     track_creators: HashMap<deck_api::TrackId, (deck_api::TrackActor, Timestamp)>,
     /// 足した順。
     track_adoptions: Vec<(deck_api::TrackId, deck_api::TrackAdoption)>,
+    /// 版を確かめて答える確認（#90）。
+    approvals: HashMap<AttentionId, ApprovalRecord>,
 }
 
 impl MemoryStore {
@@ -104,6 +109,69 @@ impl MemoryStore {
     /// 次の `n` 回の新ポリシーの確定の直前に、別の書き手が世代を進めたことにする（読んだあとの競合）。
     pub fn pressure_race(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         Arc::clone(&self.pressure_race)
+    }
+
+    /// 出来事を順に当てはめて、`rev` を付けて残す。途中で失敗したら、呼ぶ側が写しを捨てる。
+    fn record(&mut self, at: Timestamp, events: Vec<DeckEvent>) -> Result<(), StoreError> {
+        for mut event in events {
+            let rev = Rev(self.state.rev.0 + 1);
+            if let DeckEvent::TimelineAppended(entry) = &mut event {
+                entry.rev = rev;
+                entry.at = at;
+            }
+            // 判断待ちの表示の文面はサービスが作るので、本物と同じく保存しない。
+            if let DeckEvent::AttentionOpened(item) = &mut event {
+                item.display = None;
+            }
+            // 開始時刻は、本物と同じく最初の版の時刻。
+            if let DeckEvent::SessionUpdated(session) = &mut event {
+                session.started_at = Some(*self.started.entry(session.id.clone()).or_insert(at));
+                // 再起動のあとの扱いも、本物と同じく渡したときだけ変わり、ほかの版は前の扱いを持つ。
+                if let Some(handling) = &session.restart_handling
+                    && self
+                        .restart_handlings
+                        .get(&session.id)
+                        .is_none_or(|latest| handling.at >= latest.at)
+                {
+                    self.restart_handlings
+                        .insert(session.id.clone(), handling.clone());
+                }
+                session.restart_handling = self.restart_handlings.get(&session.id).cloned();
+                // 更新のための一時停止はサービスが返すときに埋めるので、本物と同じく保存しない。
+                session.paused_for_update = None;
+            }
+            self.apply(&event)?;
+            // 紐づけの時刻は、本物と同じく最初に足したときのまま。外したら消す。
+            match &event {
+                DeckEvent::BindingAdded(binding) => {
+                    self.state.bound_at.entry(binding.clone()).or_insert(at);
+                }
+                DeckEvent::BindingRemoved(binding) => {
+                    self.state.bound_at.remove(binding);
+                }
+                _ => {}
+            }
+            self.state.rev = rev;
+            self.events.push(EventEnvelope {
+                rev: self.state.rev,
+                at,
+                event,
+            });
+        }
+        Ok(())
+    }
+
+    /// 版を確かめる確認の、画面に出す送達を記録に合わせる。
+    fn show_delivery(&mut self, id: &AttentionId) {
+        let delivery = self.approvals.get(id).and_then(ApprovalRecord::delivery);
+        let offer = self
+            .attention
+            .iter_mut()
+            .find(|item| item.id == *id)
+            .and_then(|item| item.permission.as_mut()?.approval.as_mut());
+        if let Some(offer) = offer {
+            offer.delivery = delivery;
+        }
     }
 
     fn apply(&mut self, event: &DeckEvent) -> Result<(), StoreError> {
@@ -164,6 +232,7 @@ impl MemoryStore {
                         item.id
                     )));
                 }
+                check_resolved(resolved, self.approvals.get(&resolved.id))?;
                 item.status = resolved.status;
                 item.answer = resolved.answer.clone();
                 item.resolved_at = Some(resolved.resolved_at);
@@ -1050,51 +1119,12 @@ impl DeckStore for MemoryStore {
         }
         // 途中で失敗したら何も記録しないように、写しに当てはめてから入れ替える。
         let mut next = self.clone();
-        for mut event in write.events {
-            let rev = Rev(next.state.rev.0 + 1);
-            if let DeckEvent::TimelineAppended(entry) = &mut event {
-                entry.rev = rev;
-                entry.at = at;
+        for (id, record) in openings(&write.events, &write.approvals)? {
+            if next.approvals.insert(id.clone(), record).is_some() {
+                return Err(StoreError::Conflict(format!("{id} はもうある")));
             }
-            // 判断待ちの表示の文面はサービスが作るので、本物と同じく保存しない。
-            if let DeckEvent::AttentionOpened(item) = &mut event {
-                item.display = None;
-            }
-            // 開始時刻は、本物と同じく最初の版の時刻。
-            if let DeckEvent::SessionUpdated(session) = &mut event {
-                session.started_at = Some(*next.started.entry(session.id.clone()).or_insert(at));
-                // 再起動のあとの扱いも、本物と同じく渡したときだけ変わり、ほかの版は前の扱いを持つ。
-                if let Some(handling) = &session.restart_handling
-                    && next
-                        .restart_handlings
-                        .get(&session.id)
-                        .is_none_or(|latest| handling.at >= latest.at)
-                {
-                    next.restart_handlings
-                        .insert(session.id.clone(), handling.clone());
-                }
-                session.restart_handling = next.restart_handlings.get(&session.id).cloned();
-                // 更新のための一時停止はサービスが返すときに埋めるので、本物と同じく保存しない。
-                session.paused_for_update = None;
-            }
-            next.apply(&event)?;
-            // 紐づけの時刻は、本物と同じく最初に足したときのまま。外したら消す。
-            match &event {
-                DeckEvent::BindingAdded(binding) => {
-                    next.state.bound_at.entry(binding.clone()).or_insert(at);
-                }
-                DeckEvent::BindingRemoved(binding) => {
-                    next.state.bound_at.remove(binding);
-                }
-                _ => {}
-            }
-            next.state.rev = rev;
-            next.events.push(EventEnvelope {
-                rev: next.state.rev,
-                at,
-                event,
-            });
         }
+        next.record(at, write.events)?;
         for BoardMove {
             board,
             item,
@@ -1664,6 +1694,110 @@ impl BotControlStore for MemoryStore {
         Ok(self.bot_audit.iter().rev().take(limit).cloned().collect())
     }
 }
+
+impl ApprovalStore for MemoryStore {
+    fn approval(&self, attention: &AttentionId) -> Result<Option<ApprovalRecord>, StoreError> {
+        Ok(self.approvals.get(attention).cloned())
+    }
+
+    fn resolve_approval(
+        &mut self,
+        attention: &AttentionId,
+        human: Option<&HumanApproval>,
+        hooks: &mut dyn ApprovalHooks,
+    ) -> Result<ApprovalResolution, StoreError> {
+        if let Some(response) = human.and_then(|human| self.responses.get(&human.key)) {
+            return Ok(ApprovalResolution::KeyKnown(response.clone()));
+        }
+        let mut item = self.attention(attention)?;
+        // 途中で失敗したら何も残さないように、写しに書いてから入れ替える。
+        let mut next = self.clone();
+        let Some(record) = next.approvals.get_mut(attention) else {
+            return Ok(ApprovalResolution::NotVersioned);
+        };
+        let (by, at) = match judge(&item, record, human, hooks)? {
+            Verdict::Stop(resolution) => return Ok(resolution),
+            Verdict::Decide(by, at) => (by, at),
+        };
+        let human = human.filter(|_| by == ApprovalWinner::Human);
+        record.choice = human.map(|human| human.seen.choice.name().into());
+        record.delivery = Some(delivery_states::PENDING.into());
+        let mut events = vec![close(&mut item, human, by, at)];
+        let extra = hooks.events(&item, by, at);
+        check_extra(&extra)?;
+        events.extend(extra);
+        let count = events.len();
+        next.record(at, events)?;
+        if let Some(human) = human {
+            if self.fail_keyed_writes.load(Ordering::SeqCst) {
+                return Err(StoreError::Io("再送の鍵の保存に失敗（試験）".into()));
+            }
+            let response = hooks.response(&item)?;
+            next.responses.insert(human.key.clone(), response);
+        }
+        next.show_delivery(attention);
+        *self = next;
+        Ok(ApprovalResolution::Decided {
+            by,
+            at,
+            rev: self.state.rev,
+            count,
+            item: Box::new(item),
+        })
+    }
+
+    fn finish_approval(
+        &mut self,
+        at: Timestamp,
+        attention: &AttentionId,
+        end: &ApprovalEnd,
+    ) -> Result<Option<(Rev, usize)>, StoreError> {
+        let mut next = self.clone();
+        let Some(record) = next
+            .approvals
+            .get_mut(attention)
+            .filter(|record| record.delivery.as_deref() == Some(delivery_states::PENDING))
+        else {
+            return Ok(None);
+        };
+        record.delivery = Some(end.state.name().into());
+        record.reason = end.reason.clone();
+        record.recovery = Some(end.recovery.clone());
+        let session = record.session.clone();
+        let events: Vec<DeckEvent> = next
+            .state
+            .sessions
+            .iter()
+            .find(|stored| stored.id == session)
+            .cloned()
+            .map(DeckEvent::SessionUpdated)
+            .into_iter()
+            .collect();
+        let count = events.len();
+        next.record(at, events)?;
+        next.show_delivery(attention);
+        *self = next;
+        Ok(Some((self.state.rev, count)))
+    }
+
+    fn forget_approval_sends(&mut self, _at: Timestamp) -> Result<usize, StoreError> {
+        let left: Vec<AttentionId> = self
+            .approvals
+            .iter()
+            .filter(|(_, record)| record.delivery.as_deref() == Some(delivery_states::PENDING))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &left {
+            if let Some(record) = self.approvals.get_mut(id) {
+                record.delivery = Some(delivery_states::UNKNOWN.into());
+                record.reason = Some(SERVICE_STOPPED.into());
+            }
+            self.show_delivery(id);
+        }
+        Ok(left.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use deck_api::{

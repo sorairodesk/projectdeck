@@ -452,6 +452,29 @@ pub(super) fn current_sessions(c: &Connection) -> Result<Vec<AgentSession>, Stor
         .collect()
 }
 
+/// セッションの今の行（[`current_sessions`] の1件分）。知らないセッションなら `None`。
+pub(super) fn current_session(
+    c: &Connection,
+    id: &SessionId,
+) -> Result<Option<AgentSession>, StoreError> {
+    let current = many(
+        c,
+        "SELECT rev, observed_at, observed_source FROM sessions WHERE id = ?1",
+        [&id.0],
+        |row| Ok((Rev(row.get("rev")?), observation(row)?)),
+    )?;
+    current
+        .into_iter()
+        .next()
+        .map(|(rev, observed)| {
+            Ok(AgentSession {
+                observed,
+                ..session(c, rev)?
+            })
+        })
+        .transpose()
+}
+
 pub(super) fn binding(row: &Row<'_>) -> Result<WorkBinding, StoreError> {
     let kind: String = row.get("target_kind")?;
     let project = ProjectId(row.get("project")?);
@@ -943,8 +966,17 @@ fn answer(c: &Connection, rev: Rev) -> Result<Option<AttentionAnswer>, StoreErro
     }))
 }
 
-/// 開いた出来事の時点の判断待ち。
+/// 開いた出来事の時点の判断待ち。版を確かめる確認（#90）には版と選べる答えを入れ、送達は入れない。
 fn opened_attention(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreError> {
+    let mut item = attention_row(c, rev)?;
+    if let Some(permission) = &mut item.permission {
+        permission.approval = super::approvals::record(c, &item.id)?.map(|record| record.offer());
+    }
+    Ok(item)
+}
+
+/// 開いたときの行。
+fn attention_row(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreError> {
     let options = many(
         c,
         "SELECT label FROM attention_options WHERE rev = ?1 ORDER BY pos",
@@ -1047,7 +1079,15 @@ pub(super) fn attention(c: &Connection, id: &AttentionId) -> Result<AttentionIte
         [&id.0],
         |row| Ok((Rev(row.get(0)?), row.get::<_, Option<i64>>(1)?.map(Rev))),
     )?;
-    let mut item = opened_attention(c, rev)?;
+    let mut item = attention_row(c, rev)?;
+    if let Some(permission) = &mut item.permission
+        && let Some(record) = super::approvals::record(c, id)?
+    {
+        permission.approval = Some(deck_api::ApprovalOffer {
+            delivery: record.delivery(),
+            ..record.offer()
+        });
+    }
     if let Some(resolution_rev) = resolution_rev {
         let resolved = resolution(c, resolution_rev)?;
         item.status = resolved.status;

@@ -12,6 +12,7 @@
 //! - UI pick の指示メモに添える画像も同じで、[`PickImageStore`] がフォルダのファイルに置く。
 //! - 会話に添える画像も同じで、[`AttachmentStore`] がフォルダのファイルに置く。
 
+mod approvals;
 mod attachment;
 mod audit;
 mod backup;
@@ -27,6 +28,7 @@ mod repair;
 mod sqlite;
 mod vault_index;
 
+pub use approvals::*;
 pub use attachment::{
     AttachmentError, AttachmentFormat, AttachmentImage, AttachmentStore, is_heic,
 };

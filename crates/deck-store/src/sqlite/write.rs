@@ -841,6 +841,10 @@ fn resolve_attention(
             resolved.id
         )));
     }
+    if resolved.status == AttentionStatus::Answered {
+        let record = super::approvals::record(c, &resolved.id)?;
+        crate::approvals::check_resolved(resolved, record.as_ref())?;
+    }
     c.execute(
         "INSERT INTO attention_resolutions(rev, id, status, resolved_at, resolution)
          VALUES (?1, ?2, ?3, ?4, ?5)",

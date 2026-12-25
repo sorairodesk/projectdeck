@@ -909,6 +909,9 @@ pub struct StoreWrite {
     pub attention_closures: Vec<crate::AttentionClosureTag>,
     /// 判断の説明パックの新規 Open の登録（`dot_ask` の新規質問だけ）。
     pub attention_enrollments: Vec<crate::AttentionEnrollment>,
+    /// 開く確認のうち、版を確かめて答えるもの（`permission.approval` があるもの）の経路（#90）。過不足があれば、何も
+    /// 記録せずに失敗する。
+    pub approvals: Vec<crate::ApprovalOpening>,
 }
 
 /// Track の出所の記録1つ（[`DeckStore::write_with_records`]、#319）。
@@ -959,6 +962,7 @@ pub trait DeckStore:
     + BotControlStore
     + AttentionPressureStore
     + crate::DecisionExplanationStore
+    + crate::ApprovalStore
     + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、発言を順番待ちに
