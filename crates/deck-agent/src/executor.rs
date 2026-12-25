@@ -155,12 +155,12 @@ pub enum SandboxMode {
     DangerFullAccess,
 }
 
-/// 検査を通った起動の内容。`env` にはプロファイルの値がそのまま入るので、記録や画面に出さない。
+/// 検査を通った起動の内容。`env` にはプロファイルの値がそのまま入るので、記録や画面に出さない（`Debug` も名前だけ）。
 ///
 /// `program` があれば、起動はこの値だけから組み立てる（[`crate::CliLauncher::launch_prepared`]）。検査をしない
 /// 実行役（Claude）では `program` は `None`、`argv` は空で、「決めていない」の意味。起動は今までどおり
 /// [`LaunchSpec`] から組み立てる。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PreparedLaunch {
     /// 検証済みの実行先（絶対パス）。`None` は既存どおり launcher の `program`。
     pub program: Option<std::path::PathBuf>,
@@ -175,6 +175,23 @@ pub struct PreparedLaunch {
     pub required_capabilities: Vec<String>,
     /// 検査した起動の入力。
     pub inputs: Option<LaunchInputs>,
+}
+
+impl fmt::Debug for PreparedLaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env: Vec<&String> = self.env.iter().map(|(key, _)| key).collect();
+        f.debug_struct("PreparedLaunch")
+            .field("program", &self.program)
+            .field("version", &self.version)
+            .field("cwd", &self.cwd)
+            .field("argv", &self.argv)
+            .field("env", &env)
+            .field("approval_policy", &self.approval_policy)
+            .field("sandbox", &self.sandbox)
+            .field("required_capabilities", &self.required_capabilities)
+            .field("inputs", &self.inputs)
+            .finish()
+    }
 }
 
 /// 起動の前の検査で断った理由。

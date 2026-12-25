@@ -42,9 +42,9 @@
 
 サービスは、設定の欄にしていない決まりを、読んだ `config.json` と同じフォルダのファイルから読みます。本番では `DECK_HOME/config.json` の隣に置きます。`releases/<版>/` に直に置くと、次の版では使われません。
 
-`claude-accounts.json`・`claude-prices.json`・`second-review.json`・`github-identities.json`・`work-autonomy.json`・`agent-traces-off`（空のファイル）
+`claude-accounts.json`・`claude-prices.json`・`second-review.json`・`github-identities.json`・`work-autonomy.json`・`codex.json`・`agent-traces-off`（空のファイル）
 
-- **進めるとき**（`switch`・`auto`）と **`preflight`**：この6つだけを、版の設定の隣へ写します。`DECK_HOME` から消したものは、版のフォルダからも消します。置いたり書き換えたりした中身が効くのは、次に版を切り替えたときです。
+- **進めるとき**（`switch`・`auto`）と **`preflight`**：この7つだけを、版の設定の隣へ写します。`DECK_HOME` から消したものは、版のフォルダからも消します。置いたり書き換えたりした中身が効くのは、次に版を切り替えたときです。
 - **戻すとき**（`rollback`）：戻す版のフォルダにあるファイルをそのまま使い、写しも消しもしません（`config.json` と同じ。新しい書き方を古い版が読めず、起動しないのを避けるため）。今の `DECK_HOME` と違うものは、名前だけを注意に出します（`auto` が戻したときは、知らせにも書きます）。
 - **すぐ効かせる・すぐ止める**：起動し直しただけでは、版のフォルダの写しが読まれます。`DECK_HOME` のファイルを変える（消す）のと同じことを、`releases/<今の版>/` の中でもします。次に `releases/<今の版>/bin/deck-service --check releases/<今の版>/config.json` が 0 で終わるのを見てから（書き間違いがあると、起動を断って本番が止まったままになる）、`systemctl --user restart deck-service@<今の版>` で起動し直します。切り替えと違って待たないので、動いている作業は割り込まれ、起動のあとに続きを頼みます（bot の停止中とリポジトリの保護中の作業は、解けたあと）。まだ始まっていない会話の最初の指示は消えます。
 - 前の版へ `rollback` でなく `switch` で移ると、その版が前に使ったファイルは、今の `DECK_HOME` の中身に替わります。

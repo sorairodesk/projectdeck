@@ -15,7 +15,7 @@ used() { # <版> <ファイル> <中身>
 }
 unused() { [ ! -e "$DECK_HOME/releases/$1/$2" ] || fail "$1 に $2 がある"; }
 mode() { [ "$(stat -c %a "$DECK_HOME/releases/new/$1")" = "$2" ] || fail "$1 の権限が $(stat -c %a "$DECK_HOME/releases/new/$1")"; }
-all="agent-traces-off claude-accounts.json claude-prices.json github-identities.json second-review.json work-autonomy.json"
+all="agent-traces-off claude-accounts.json claude-prices.json codex.json github-identities.json second-review.json work-autonomy.json"
 
 # 1つもなければ、何も写さず、何も言わない。
 scene none

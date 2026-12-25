@@ -64,7 +64,7 @@ SLOT_A="${DECK_SLOT_A:-18781,18782}"
 SLOT_B="${DECK_SLOT_B:-18791,18792}"
 CHECK="${DECK_CHECK:-18771,18772}"
 HEALTH_SECS="${DECK_HEALTH_SECS:-60}"
-PREFLIGHT_SKIP="${DECK_PREFLIGHT_SKIP:-backups reports attachments ui-picks chat drafts reviews judges docs}"
+PREFLIGHT_SKIP="${DECK_PREFLIGHT_SKIP:-backups reports attachments ui-picks chat drafts reviews judges docs codex-home}"
 
 # ロック（fd 9）を、起こすプロセスに持たせない。
 ctl() { "${SYSTEMCTL[@]}" "$@" 9>&-; }
@@ -154,7 +154,7 @@ PY
 
 # サービスが設定のファイルの隣から読むファイル。これだけを、版の設定の隣へ写す（隣にあるほかのものは写さない）。
 # deck-service の CONFIG_SIDE_FILES と同じにする（ずれると crates/deck-service/tests/deploy.rs が落ちる）。
-SIDE_FILES="claude-accounts.json claude-prices.json second-review.json github-identities.json work-autonomy.json agent-traces-off"
+SIDE_FILES="claude-accounts.json claude-prices.json second-review.json github-identities.json work-autonomy.json agent-traces-off codex.json"
 
 # SIDE_FILES を、元の設定の隣から作る設定の隣へ写す。元にないものは、作る設定の隣からも消す（外した設定が、
 # 前に写したファイルで効き続けないように）。書き込む前に全部を読むので、読めないものがあれば何も変えない。

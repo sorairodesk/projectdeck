@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod binary;
+mod desk;
 mod launch_inputs;
 mod leftover;
 mod readback;
@@ -43,6 +44,7 @@ use leftover::Leftover;
 use readback::SettingsRead;
 
 pub use binary::{BinaryIdentity, BinaryRefusal, VerifiedBinary, inspect_binary};
+pub use desk::{CodexDesk, CodexRefusal, CodexSetup};
 pub use launch_inputs::{
     HomeItem, InputContent, InputDirs, InputLayer, InputName, InputRefusal, InputRefusalReason,
     KNOWN_VERSIONS, KnownVersion, LaunchInputs, Setting, inspect_launch_inputs, render_config,
@@ -176,6 +178,101 @@ impl CodexAppServerExecutor {
     pub fn with_faults(mut self, faults: CodexFaults) -> Self {
         self.faults = faults;
         self
+    }
+
+    /// 起動の前の検査のうち、`config.toml` の中身の比べを除いた全部。
+    fn admit(
+        &self,
+        request: &LaunchPreparationRequest<'_>,
+    ) -> Result<PreparedLaunch, LaunchPreparationError> {
+        use LaunchPreparationError as E;
+        let spec = request.spec;
+        // 別の端末（SSH）では動かさない。作業フォルダは絶対パス。
+        if spec.remote.is_some() || !spec.cwd.is_absolute() {
+            return Err(E::InvalidLaunchSpec);
+        }
+        let generation = spec.generation.as_deref();
+        if generation.and_then(LaunchGeneration::parse).is_none() {
+            return Err(E::InvalidLaunchSpec);
+        }
+        // 子孫まで終わったと確かめられない所では、作業フォルダを放せない。
+        if request.supervision != Supervision::ExecutionUnit {
+            return Err(E::SupervisionUnavailable);
+        }
+        let (Some(binary), Some(known)) = (&self.profile.binary, self.profile.known()) else {
+            return Err(E::BinaryUnverified);
+        };
+        if parse_version(known.version).is_none_or(|version| version < MIN_CODEX_VERSION) {
+            return Err(E::UnsupportedVersion);
+        }
+        // on-failure は旧互換で選べない。on-request 以外は初版の有効設定にしない（never・untrusted も）。
+        if self.profile.approval_policy != ApprovalPolicy::OnRequest {
+            return Err(E::ApprovalPolicyRejected);
+        }
+        match self.profile.sandbox {
+            SandboxMode::ReadOnly => {}
+            SandboxMode::WorkspaceWrite if self.profile.workspace_write_approved => {}
+            SandboxMode::WorkspaceWrite | SandboxMode::DangerFullAccess => {
+                return Err(E::SandboxRejected);
+            }
+        }
+        if !self.profile.review_by_user {
+            return Err(E::ReviewTargetMissing);
+        }
+        // 隔離を独立に確認できないホストでは起動しない。
+        if !self
+            .profile
+            .host_isolation
+            .as_ref()
+            .is_some_and(|check| check.verified(&spec.cwd))
+        {
+            return Err(E::HostIsolationUnverified);
+        }
+        if !REQUIRED_CAPABILITIES
+            .iter()
+            .all(|cap| self.profile.verified_capabilities.iter().any(|c| c == cap))
+        {
+            return Err(E::CapabilityUnavailable);
+        }
+        let dirs = self.profile.dirs.as_ref();
+        let dirs = dirs.ok_or(E::ApprovalPolicyRejected)?;
+        let env = self.profile.child_env(dirs).ok_or(E::InvalidLaunchSpec)?;
+        spec.cwd.to_str().ok_or(E::InvalidLaunchSpec)?;
+        let inputs = request.inputs.as_ref();
+        let inputs = inputs.ok_or(E::ApprovalPolicyRejected)?;
+        if !inputs.refusals.is_empty() {
+            eprintln!(
+                "deck-agent: Codex の起動の入力を断った: {:?}",
+                inputs.refusals
+            );
+            return Err(E::ApprovalPolicyRejected);
+        }
+        if request.kind == LaunchKind::Resume {
+            let ok = match (&request.resume, &self.resume) {
+                (Some(asked), Some(bound)) => {
+                    asked == bound
+                        && asked.cwd == spec.cwd
+                        && asked.profile_revision == self.profile.profile_revision
+                        && matches!(spec.start, StartFrom::Resume(_))
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(E::ResumeBindingMismatch);
+            }
+        }
+        Ok(PreparedLaunch {
+            program: Some(binary.path.clone()),
+            version: Some(known.version.to_string()),
+            cwd: spec.cwd.clone(),
+            // 承認方針と sandbox は argv でなく thread 要求で明示する（応答で照合する）。
+            argv: vec!["app-server".to_string()],
+            env,
+            approval_policy: Some(self.profile.approval_policy),
+            sandbox: Some(self.profile.sandbox),
+            required_capabilities: REQUIRED_CAPABILITIES.map(String::from).to_vec(),
+            inputs: Some(inputs.clone()),
+        })
     }
 }
 
@@ -352,96 +449,15 @@ impl Executor for CodexAppServerExecutor {
         &self,
         request: &LaunchPreparationRequest<'_>,
     ) -> Result<PreparedLaunch, LaunchPreparationError> {
-        use LaunchPreparationError as E;
-        let spec = request.spec;
-        // 別の端末（SSH）では動かさない。作業フォルダは絶対パス。
-        if spec.remote.is_some() || !spec.cwd.is_absolute() {
-            return Err(E::InvalidLaunchSpec);
+        let prepared = self.admit(request)?;
+        let config = self.profile.known().zip(prepared.cwd.to_str());
+        let config = config.map(|(known, cwd)| render_config(known, &[cwd]));
+        let inputs = prepared.inputs.as_ref();
+        if !config.is_some_and(|config| inputs.is_some_and(|inputs| inputs.has_config(&config))) {
+            eprintln!("deck-agent: Codex の config.toml が、この起動のものでない");
+            return Err(LaunchPreparationError::ApprovalPolicyRejected);
         }
-        let generation = spec.generation.as_deref();
-        if generation.and_then(LaunchGeneration::parse).is_none() {
-            return Err(E::InvalidLaunchSpec);
-        }
-        // 子孫まで終わったと確かめられない所では、作業フォルダを放せない。
-        if request.supervision != Supervision::ExecutionUnit {
-            return Err(E::SupervisionUnavailable);
-        }
-        let (Some(binary), Some(known)) = (&self.profile.binary, self.profile.known()) else {
-            return Err(E::BinaryUnverified);
-        };
-        if parse_version(known.version).is_none_or(|version| version < MIN_CODEX_VERSION) {
-            return Err(E::UnsupportedVersion);
-        }
-        // on-failure は旧互換で選べない。on-request 以外は初版の有効設定にしない（never・untrusted も）。
-        if self.profile.approval_policy != ApprovalPolicy::OnRequest {
-            return Err(E::ApprovalPolicyRejected);
-        }
-        match self.profile.sandbox {
-            SandboxMode::ReadOnly => {}
-            SandboxMode::WorkspaceWrite if self.profile.workspace_write_approved => {}
-            SandboxMode::WorkspaceWrite | SandboxMode::DangerFullAccess => {
-                return Err(E::SandboxRejected);
-            }
-        }
-        if !self.profile.review_by_user {
-            return Err(E::ReviewTargetMissing);
-        }
-        // 隔離を独立に確認できないホストでは起動しない。
-        if !self
-            .profile
-            .host_isolation
-            .as_ref()
-            .is_some_and(|check| check.verified(&spec.cwd))
-        {
-            return Err(E::HostIsolationUnverified);
-        }
-        if !REQUIRED_CAPABILITIES
-            .iter()
-            .all(|cap| self.profile.verified_capabilities.iter().any(|c| c == cap))
-        {
-            return Err(E::CapabilityUnavailable);
-        }
-        let dirs = self.profile.dirs.as_ref();
-        let dirs = dirs.ok_or(E::ApprovalPolicyRejected)?;
-        let env = self.profile.child_env(dirs).ok_or(E::InvalidLaunchSpec)?;
-        let cwd = spec.cwd.to_str().ok_or(E::InvalidLaunchSpec)?;
-        let inputs = request.inputs.as_ref();
-        let inputs = inputs.ok_or(E::ApprovalPolicyRejected)?;
-        // 書き直しは、保存先の予約と守りが入る段で足す。それまでは、違えば断るだけ。
-        let configured = inputs.has_config(&render_config(known, &[cwd]));
-        if !configured || !inputs.refusals.is_empty() {
-            let refusals = &inputs.refusals;
-            eprintln!(
-                "deck-agent: Codex の起動の入力を断った: config.toml が予定どおり={configured} {refusals:?}"
-            );
-            return Err(E::ApprovalPolicyRejected);
-        }
-        if request.kind == LaunchKind::Resume {
-            let ok = match (&request.resume, &self.resume) {
-                (Some(asked), Some(bound)) => {
-                    asked == bound
-                        && asked.cwd == spec.cwd
-                        && asked.profile_revision == self.profile.profile_revision
-                        && matches!(spec.start, StartFrom::Resume(_))
-                }
-                _ => false,
-            };
-            if !ok {
-                return Err(E::ResumeBindingMismatch);
-            }
-        }
-        Ok(PreparedLaunch {
-            program: Some(binary.path.clone()),
-            version: Some(known.version.to_string()),
-            cwd: spec.cwd.clone(),
-            // 承認方針と sandbox は argv でなく thread 要求で明示する（応答で照合する）。
-            argv: vec!["app-server".to_string()],
-            env,
-            approval_policy: Some(self.profile.approval_policy),
-            sandbox: Some(self.profile.sandbox),
-            required_capabilities: REQUIRED_CAPABILITIES.map(String::from).to_vec(),
-            inputs: Some(inputs.clone()),
-        })
+        Ok(prepared)
     }
 }
 

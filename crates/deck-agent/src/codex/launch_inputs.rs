@@ -43,7 +43,8 @@ pub struct KnownVersion {
     pub ignored: &'static [&'static str],
 }
 
-/// 使ってよい版。固定した版での確認（段3）が済むまで空で、どの実行ファイルも通らない。
+/// 使ってよい版。固定した版での確認（段3）が済むまで空で、どの実行ファイルも通らない。足すのは、その版で
+/// [`super::REQUIRED_CAPABILITIES`] の全部を確かめた後だけ。
 pub const KNOWN_VERSIONS: &[KnownVersion] = &[];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
