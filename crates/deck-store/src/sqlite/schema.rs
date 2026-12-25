@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45,
+    V41, V42, V43, V44, V45, V46,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -1151,6 +1151,65 @@ CREATE TABLE bot_outbox (
     after_seq INTEGER NOT NULL
 );
 ALTER TABLE send_queue ADD COLUMN origin TEXT;
+";
+
+/// #90: Codex のための表3つ。表を足すだけなので、前の版でも読める。前の版の削除が失敗しないよう、既存の表への
+/// 外部キーは張らない。値が増えても前の版が困らないよう、値は `CHECK` で縛らない。
+///
+/// - `approvals`：版を確かめて答える確認（`deck_api::ApprovalOffer`）の、確定と送達。判断待ち1件に1行。`route` は
+///   開いたときの経路、`choices` は選べる答えの名前の JSON の配列。`choice` は選んだ答え、`delivery` は送達の段階、
+///   `reason` は渡していない・分からない理由の名前、`recovery` は送った後の後始末。答える前と、答えずに閉じた
+///   ときは NULL。
+/// - `send_queue_marks`：渡している途中か、受け付けられなかったか、届いたか分からない発言の印。`queue` は発言の
+///   ある表（`send_queue` か `bot_outbox`）、`message` はその `id`、`attempt` は試行の ID。前の版が発言の行だけを
+///   消すことがあるので、行のない印は無視する。
+/// - `executor_bindings`：Codex のセッションの、起こす前の予約と、作業フォルダの守り。`service_boot` は起こした
+///   サービスの起動の世代（`bot_service_boots` の `boot_generation`）、`generation` は会話の世代、`guard` は `live` か
+///   `reclaimed`、`permission_limit` は権限の上限の JSON。`thread` は準備が終わるまで NULL で、2つの行に同じものは
+///   入らない。
+const V46: &str = "
+CREATE TABLE approvals (
+    attention TEXT NOT NULL PRIMARY KEY,
+    route TEXT NOT NULL,
+    session TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    choices TEXT NOT NULL,
+    choice TEXT,
+    delivery TEXT,
+    reason TEXT,
+    recovery TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE send_queue_marks (
+    queue TEXT NOT NULL,
+    message TEXT NOT NULL,
+    state TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    attempt TEXT NOT NULL,
+    reason TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (queue, message)
+);
+CREATE TABLE executor_bindings (
+    session TEXT NOT NULL PRIMARY KEY,
+    route TEXT NOT NULL,
+    host_id TEXT NOT NULL,
+    service_boot INTEGER NOT NULL,
+    generation TEXT NOT NULL,
+    guard TEXT NOT NULL,
+    workdir TEXT NOT NULL,
+    worktree TEXT,
+    codex_home TEXT NOT NULL,
+    codex_home_hash TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    profile_version TEXT NOT NULL,
+    permission_limit TEXT NOT NULL,
+    thread TEXT UNIQUE,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 ";
 
 /// V45 が足す表と欄。V45 へ表や欄を足すときは、ここにも足す（[`check_bot_control`] が起動時に照らす）。

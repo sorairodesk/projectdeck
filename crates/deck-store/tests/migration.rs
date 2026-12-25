@@ -7,12 +7,14 @@ use deck_store::{
     StoreLocation, StoreWrite, TrackRecord,
 };
 
-/// いまの最新の版（bot の一時停止の表の移行）。移行を足すときはここだけ直す。
-const LATEST: u32 = 45;
+/// いまの最新の版（Codex のための表の移行）。移行を足すときはここだけ直す。
+const LATEST: u32 = 46;
 /// 影響の印の移行（V44）の直前の版。
 const BEFORE_IMPACT_MARK: usize = 43;
 /// bot の一時停止の表の移行（V45）の直前の版。
 const BEFORE_BOT_CONTROL: usize = 44;
+/// Codex のための表の移行（V46）の直前の版。
+const BEFORE_EXECUTOR_TABLES: usize = 45;
 /// 区分を ON にしていない保存先が書く「読める最も古い版」。
 const OLDEST_READER: u32 = 22;
 
@@ -1270,4 +1272,284 @@ fn a_v43_store_gains_the_impact_mark_and_stays_open_to_v43() {
         ("yes", Some(true)),
     ];
     assert_eq!(read, expect.map(|(id, mark)| (id.to_string(), mark)));
+}
+
+/// V46（#90）が足す表。
+const EXECUTOR_TABLES: [&str; 3] = ["approvals", "send_queue_marks", "executor_bindings"];
+
+fn raw(location: &StoreLocation) -> rusqlite::Connection {
+    rusqlite::Connection::open(&location.database).unwrap()
+}
+
+fn number(c: &rusqlite::Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn backups_in(location: &StoreLocation) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<_> = std::fs::read_dir(&location.backup_dir)
+        .map(|dir| dir.map(|entry| entry.unwrap().path()).collect())
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
+/// 利用者の発言1つを、`origin` を知らない版（V44 まで）と同じ形で足す。
+fn queue_like_an_old_version(c: &rusqlite::Connection, id: &str) {
+    c.execute(
+        "INSERT INTO send_queue(id, target_kind, target, text, queued_at)
+         VALUES (?1, 'session', 's', '続けて', 0)",
+        [id],
+    )
+    .unwrap();
+}
+
+fn queued(c: &rusqlite::Connection) -> Vec<String> {
+    let mut statement = c.prepare("SELECT id FROM send_queue ORDER BY seq").unwrap();
+    let rows = statement.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+/// 途中の版 `version` までの保存先に、企画と順番待ちの発言を入れる（V44 からは、開いている判断待ちも。今の
+/// コードは、それより前の版の判断待ちを書けない）。
+fn store_with_work(location: &StoreLocation, version: usize) {
+    let mut store = SqliteStore::create_up_to_version(location.clone(), version).unwrap();
+    let mut events = vec![project()];
+    if version >= BEFORE_BOT_CONTROL {
+        events.push(DeckEvent::AttentionOpened(open_decision("a1")));
+    }
+    store.commit(at(), events).unwrap();
+    queue_like_an_old_version(&raw(location), "m1");
+}
+
+/// 出来事・企画・開いている判断待ち・順番待ちの発言。今のコードが読めない古い版でも比べられるよう、表から読む。
+fn work_in(location: &StoreLocation) -> Vec<String> {
+    let c = raw(location);
+    let mut statement = c
+        .prepare(
+            "SELECT 'event ' || rev || ' ' || at || ' ' || kind FROM events
+             UNION ALL SELECT 'project ' || p.id || ' ' || v.name
+                 FROM projects p JOIN project_versions v ON v.rev = p.rev
+             UNION ALL SELECT 'attention ' || id || ' ' || status || ' ' || ask FROM attention
+             UNION ALL SELECT 'queued ' || seq || ' ' || id || ' ' || text FROM send_queue
+             ORDER BY 1",
+        )
+        .unwrap();
+    let rows = statement.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+/// #90: 前の版（直前の V45 と、もっと古い V36）の保存先を開くと、Codex のための表が空で足され、既存のデータは
+/// 残る。読める最も古い版は上げない。移行の前の写しが1つでき、前の版のまま開ける。
+#[test]
+fn older_stores_gain_the_executor_tables_and_keep_existing_data() {
+    for version in [BEFORE_EXECUTOR_TABLES, 36] {
+        let dir = tempfile::tempdir().unwrap();
+        let location = temp_location(&dir);
+        store_with_work(&location, version);
+        let before = work_in(&location);
+
+        let store = SqliteStore::open(location.clone()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+        assert_eq!(store.state().unwrap().projects.len(), 1);
+        drop(store);
+        assert_eq!(work_in(&location), before);
+        let c = raw(&location);
+        for table in EXECUTOR_TABLES {
+            assert_eq!(number(&c, &format!("SELECT count(*) FROM {table}")), 0);
+            // 前の版の削除が、知らない表の制約で失敗しない。
+            let keys = format!("SELECT count(*) FROM pragma_foreign_key_list('{table}')");
+            assert_eq!(number(&c, &keys), 0, "{table}");
+        }
+        let floor = number(&c, "SELECT min_reader FROM deck_compat");
+        assert_eq!(floor, i64::from(OLDEST_READER));
+
+        let copies = backups_in(&location);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        let name = copies[0].file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("deck-v{version}-")), "{name}");
+        let copy = StoreLocation {
+            database: copies[0].clone(),
+            backup_dir: dir.path().join("unused"),
+        };
+        let old = SqliteStore::create_up_to_version(copy.clone(), version).unwrap();
+        assert_eq!(old.schema_version().unwrap(), SchemaVersion(version as u32));
+        assert_eq!(work_in(&copy), before);
+    }
+}
+
+/// #90: Codex のための表に行がある保存先を、前の版（V45 までと V36 まで）で開いて読み書きできる。前の版は印の
+/// 付いた発言も消せる。新しい版に戻すと、前の版の書き込みも、足した表の行も残っている。
+#[test]
+fn a_store_with_executor_rows_stays_open_to_older_versions() {
+    for version in [BEFORE_EXECUTOR_TABLES, 36] {
+        let dir = tempfile::tempdir().unwrap();
+        let location = temp_location(&dir);
+        store_with_work(&location, version);
+        drop(SqliteStore::open(location.clone()).unwrap());
+        raw(&location)
+            .execute_batch(
+                "INSERT INTO bot_outbox
+                     (id, target_kind, target, repos, text, queued_at, state, after_seq)
+                     VALUES ('b1', 'session', 's', '', '続けて', 0, 'waiting', 0);
+                 INSERT INTO approvals VALUES
+                     ('a1', 'codex', 's', 'g', 'f', '[\"deny\"]', NULL, NULL, NULL, NULL, 0, 0);
+                 INSERT INTO send_queue_marks VALUES
+                     ('send_queue', 'm1', 'unknown', 'g', 't1', NULL, 0),
+                     ('bot_outbox', 'b1', 'rejected', 'g', 't2', NULL, 0);
+                 INSERT INTO executor_bindings VALUES
+                     ('s', 'codex', 'h', 1, 'g', 'live', '/w', NULL, '/c', 'x', 'p', '1', '{}',
+                      NULL, 0, 0);",
+            )
+            .unwrap();
+
+        let after = {
+            let mut old = SqliteStore::create_up_to_version(location.clone(), version).unwrap();
+            assert_eq!(old.schema_version().unwrap(), SchemaVersion(LATEST));
+            assert_eq!(old.state().unwrap().projects.len(), 1);
+            old.commit(at2(), vec![DeckEvent::AttentionOpened(open_decision("a2"))])
+                .unwrap();
+            old.state().unwrap()
+        };
+        let c = raw(&location);
+        c.pragma_update(None, "foreign_keys", true).unwrap();
+        c.execute_batch("DELETE FROM send_queue WHERE id = 'm1'; DELETE FROM bot_outbox;")
+            .unwrap();
+        queue_like_an_old_version(&c, "m2");
+        drop(c);
+
+        let store = SqliteStore::open(location.clone()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+        assert_eq!(store.state().unwrap(), after);
+        let c = raw(&location);
+        assert_eq!(queued(&c), ["m2"]);
+        assert_eq!(number(&c, "SELECT count(*) FROM approvals"), 1);
+        assert_eq!(number(&c, "SELECT count(*) FROM send_queue_marks"), 2);
+        assert_eq!(number(&c, "SELECT count(*) FROM executor_bindings"), 1);
+    }
+}
+
+/// #90: 移行の途中（表を1つ・2つ・3つ作った所）で落ちた保存先を開くと、巻き戻ってから移行し直す。落ちた時点の
+/// ファイルは、確定する前の本体と `-journal` を写し取って作る。
+#[test]
+fn a_store_that_stopped_in_the_middle_of_the_migration_is_migrated_on_the_next_open() {
+    // 移行の SQL は、できあがった保存先に残っている定義から取る。
+    let made = tempfile::tempdir().unwrap();
+    let made = temp_location(&made);
+    drop(SqliteStore::open(made.clone()).unwrap());
+    let statements: Vec<String> = EXECUTOR_TABLES
+        .iter()
+        .map(|table| {
+            let sql = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1";
+            raw(&made).query_row(sql, [table], |r| r.get(0)).unwrap()
+        })
+        .collect();
+
+    for done in 1..=statements.len() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = temp_location(&dir);
+        store_with_work(&location, BEFORE_EXECUTOR_TABLES);
+        let before = work_in(&location);
+        let whole = std::fs::read(&location.database).unwrap();
+
+        let stopped_dir = tempfile::tempdir().unwrap();
+        let stopped = temp_location(&stopped_dir);
+        let journal = |location: &StoreLocation| {
+            let mut name = location.database.clone().into_os_string();
+            name.push("-journal");
+            std::path::PathBuf::from(name)
+        };
+        {
+            let mut c = raw(&location);
+            // 確定の前に、変えたページを本体へ書かせる。
+            c.pragma_update(None, "cache_size", 1).unwrap();
+            let tx = c.transaction().unwrap();
+            for sql in &statements[..done] {
+                tx.execute_batch(sql).unwrap();
+            }
+            std::fs::copy(&location.database, &stopped.database).unwrap();
+            std::fs::copy(journal(&location), journal(&stopped)).unwrap();
+        }
+        let torn = std::fs::read(&stopped.database).unwrap();
+        assert_ne!(torn[..whole.len()], whole[..], "本体が途中まで変わっている");
+        let head = std::fs::read(journal(&stopped)).unwrap();
+        assert_ne!(head[..8], [0; 8], "巻き戻しの記録がある");
+
+        let store = SqliteStore::open(stopped.clone()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+        assert_eq!(store.state().unwrap().open_attention.len(), 1);
+        assert_eq!(work_in(&stopped), before);
+        // 移行の前の写しは、落ちる前の中身。
+        let copies = backups_in(&stopped);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        let copy = StoreLocation {
+            database: copies[0].clone(),
+            backup_dir: stopped_dir.path().join("unused"),
+        };
+        for table in EXECUTOR_TABLES {
+            assert_eq!(tables_starting_with(&copy, table), 0, "{table}");
+        }
+        assert_eq!(work_in(&copy), before);
+    }
+}
+
+/// #90: いくつもの移行を続けて当てる途中（V41 まで確定した所）で落ちた保存先を開くと、残りだけを当てる。
+#[test]
+fn a_store_that_stopped_between_migrations_goes_on_from_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = temp_location(&dir);
+    store_with_work(&location, 36);
+    let before = work_in(&location);
+    drop(SqliteStore::create_up_to_version(location.clone(), 41).unwrap());
+    let store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+    assert_eq!(work_in(&location), before);
+    let names: Vec<String> = backups_in(&location)
+        .iter()
+        .map(|path| path.file_name().unwrap().to_str().unwrap()[..9].to_owned())
+        .collect();
+    assert_eq!(names, ["deck-v36-", "deck-v41-"]);
+}
+
+/// #90: 入ったあとは直せない制約。同じ thread を2つのセッションに結べない（準備の前は空でよい）。発言の印は、
+/// 表が違えば同じ ID を持てる。鍵は空にできない。
+#[test]
+fn the_executor_tables_keep_their_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = temp_location(&dir);
+    drop(SqliteStore::open(location.clone()).unwrap());
+    let c = raw(&location);
+    let bind = |session: Option<&str>, thread: Option<&str>| {
+        c.execute(
+            "INSERT INTO executor_bindings VALUES
+                 (?1, 'codex', 'h', 1, 'g', 'live', '/w', NULL, '/c', 'x', 'p', '1', '{}', ?2, 0, 0)",
+            rusqlite::params![session, thread],
+        )
+    };
+    bind(Some("s1"), None).unwrap();
+    bind(Some("s2"), None).unwrap();
+    bind(Some("s3"), Some("t")).unwrap();
+    assert!(bind(Some("s4"), Some("t")).is_err(), "同じ thread");
+    assert!(bind(Some("s1"), Some("t1")).is_err(), "同じセッション");
+    assert!(bind(None, None).is_err(), "空のセッション");
+
+    let mark = |queue: &str, message: &str| {
+        c.execute(
+            "INSERT INTO send_queue_marks VALUES (?1, ?2, 'sending', 'g', 't', NULL, 0)",
+            [queue, message],
+        )
+    };
+    mark("send_queue", "m").unwrap();
+    mark("bot_outbox", "m").unwrap();
+    assert!(mark("send_queue", "m").is_err(), "同じ発言");
+
+    let approve = |attention: Option<&str>| {
+        c.execute(
+            "INSERT INTO approvals VALUES
+                 (?1, 'codex', 's', 'g', 'f', '[]', NULL, NULL, NULL, NULL, 0, 0)",
+            [attention],
+        )
+    };
+    approve(Some("a")).unwrap();
+    assert!(approve(Some("a")).is_err(), "同じ判断待ち");
+    assert!(approve(None).is_err(), "空の判断待ち");
 }

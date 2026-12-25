@@ -96,6 +96,8 @@ bot が送る発言を別の表（`bot_outbox`、#773）にためる前の版へ
 
 保存先の形が、前の版では読めない形に進んでいた場合（[data-compat.md](data-compat.md) の `MIN_READER` を上げた版）は、前の版が起動確認を通らず、今の版に戻ります。そのときは保存先を写しから戻します。
 
+新しい版が移行の途中で落ちて（電源が切れた、強制終了したなど）起動し直せていないときは、保存先に書きかけの記録（`deck.sqlite3-journal`）が残り、`deckctl` は読める版を確かめられずに `rollback` を断ります。移行は1つずつ確定するので、新しい版をもう一度起動すれば、書きかけを巻き戻して続きから進みます。新しい版がどうしても起動しなければ、下の手順で、移行の直前の写しから戻します（`-journal` も一緒に動かします）。
+
 写しは2か所にあります。
 
 - `<data_dir>/backups/deck-v<n>-<時刻>.sqlite3`: 新しい版が移行する直前に自動で取る（`<n>` は移行の前の版）
@@ -103,7 +105,7 @@ bot が送る発言を別の表（`bot_outbox`、#773）にためる前の版へ
 
 ```bash
 systemctl --user stop deck-service@<今の版>
-mv <data_dir>/deck.sqlite3 <data_dir>/deck.sqlite3.broken    # -wal・-shm も一緒に
+mv <data_dir>/deck.sqlite3 <data_dir>/deck.sqlite3.broken    # -wal・-shm・-journal も一緒に
 releases/<前の版>/bin/deck-store-admin restore <data_dir>/backups/deck-v<n>-<時刻>.sqlite3 <data_dir>/deck.sqlite3
 deploy/deckctl rollback
 ```
