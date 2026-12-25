@@ -107,10 +107,19 @@ impl S {
     }
 
     fn ask_in(&mut self, turn: &str, rpc: Value) -> (String, String) {
-        let out = self.feed(json!({
+        let out = self.request_in(turn, rpc);
+        self.card(&out)
+    }
+
+    fn request_in(&mut self, turn: &str, rpc: Value) -> SessionOutput {
+        self.feed(json!({
             "id": rpc, "method": "item/commandExecution/requestApproval",
             "params": { "threadId": "th1", "turnId": turn, "itemId": "i", "command": "ls", "cwd": "/work" },
-        }));
+        }))
+    }
+
+    /// `out` で開いたカードの ID と指紋。
+    fn card(&self, out: &SessionOutput) -> (String, String) {
         let id = out
             .events
             .iter()
@@ -417,11 +426,38 @@ fn the_reason_of_a_rejection_is_one_bounded_line() {
 #[test]
 fn a_failure_after_any_movement_is_not_a_rejection() {
     type Move = fn(&mut S);
-    let moves: [(&str, Move, bool); 6] = [
+    let moves: [(&str, Move, bool); 11] = [
+        (
+            "コマンドの始まりだけ",
+            |s| drop(s.command("tu1", "c")),
+            true,
+        ),
+        (
+            "コマンドの始まりと終わり",
+            |s| {
+                s.command("tu1", "c");
+                s.command_over(Some("th1"), "c");
+            },
+            true,
+        ),
+        (
+            "ターンの分からない item",
+            |s| drop(s.message(Some("th1"), "m")),
+            true,
+        ),
+        ("thread のない item", |s| drop(s.message(None, "m")), false),
+        (
+            "ターンの分からない、答えられない要求",
+            |s| {
+                let params = json!({ "threadId": "th1" });
+                s.feed(json!({ "id": 7, "method": "item/permissions/requestApproval", "params": params }));
+            },
+            true,
+        ),
         ("開始", |s| drop(s.started(Some("th1"), "tu1")), true),
         ("thread のない開始", |s| drop(s.started(None, "tu1")), false),
         ("終わりだけ", |s| drop(s.completed("th1", "tu1")), false),
-        ("承認の要求", |s| drop(s.ask(json!(1))), false),
+        ("承認の要求", |s| drop(s.ask(json!(1))), true),
         (
             "どちらの開始か分からない",
             |s| {
@@ -457,7 +493,66 @@ fn a_failure_after_any_movement_is_not_a_rejection() {
     let call = s.say("a");
     s.started(Some("child"), "tu9");
     s.completed("child", "tu9");
+    let item = json!({ "type": "agentMessage", "id": "m", "text": "ok" });
+    let params = json!({ "threadId": "child", "turnId": "tu9", "item": item });
+    s.note("item/completed", params);
     assert_eq!(told(&s.fail(call)), ["rejected a: no"]);
+    // 前のターンが裏に残したコマンドの終わりも。
+    for named in [false, true] {
+        let mut s = S::with_leftover();
+        let call = s.say("b");
+        if named {
+            let item = json!({ "type": "commandExecution", "id": "dev", "status": "completed" });
+            let params = json!({ "threadId": "th1", "turnId": "tu1", "item": item });
+            s.note("item/completed", params);
+        } else {
+            s.command_over(Some("th1"), "dev");
+        }
+        assert_eq!(told(&s.fail(call)), ["rejected b: no"], "{named}");
+    }
+}
+
+/// 断られたと言えるのは、相手がわけを返したときだけ。
+#[test]
+fn a_broken_response_is_not_a_rejection() {
+    for broken in [
+        json!({}),
+        json!({ "error": null }),
+        json!({ "error": "no" }),
+        json!({ "result": { "turn": {} } }),
+    ] {
+        let mut s = S::new();
+        let mut frame = broken.clone();
+        frame["id"] = json!(s.say("a"));
+        assert_eq!(told(&s.feed(frame)), [] as [&str; 0], "{broken}");
+        assert!(s.0.fatal(), "{broken}");
+    }
+    let mut s = S::new();
+    let id = s.say("a");
+    let out = s.feed(json!({ "id": id, "error": null, "result": { "turn": { "id": "tu1" } } }));
+    assert_eq!(told(&out), ["said a", "accepted a"]);
+}
+
+/// 開始も応答もまだのうちに返事が届いたら、発言を先に会話に出す。
+#[test]
+fn a_reply_before_the_start_comes_after_the_message() {
+    let mut s = S::new();
+    let call = s.say("a");
+    let out = s.message(Some("th1"), "m");
+    let roles = out.events.iter().filter_map(|event| match event {
+        DeckEvent::MessageAppended(message) => Some(message.role),
+        _ => None,
+    });
+    let roles: Vec<MessageRole> = roles.collect();
+    assert_eq!(roles, [MessageRole::User, MessageRole::Assistant]);
+    assert_eq!(told(&s.accept(call, "tu1")), ["accepted a"]);
+    assert_eq!(told(&s.completed("th1", "tu1")), ["over a"]);
+    // どちらのターンのものか分からない間は、応答まで待つ。
+    let mut s = S::new();
+    let call = s.say("a");
+    s.started(None, "tu0");
+    assert_eq!(told(&s.command("tu1", "c")), [] as [&str; 0]);
+    assert_eq!(told(&s.accept(call, "tu0")), ["said a", "accepted a"]);
 }
 
 /// 応答を待つ間に終わった会話では、結果の合図を出さない。会話に出していない発言は、ターンの終わりも出さない。
@@ -1268,7 +1363,8 @@ fn a_card_opened_before_the_response_belongs_to_the_stopped_turn() {
     let mut s = S::new();
     let call = s.say("a");
     s.ask(json!(1));
-    assert!(told(&s.fail(call)).is_empty() && s.0.fatal());
+    assert_eq!(told(&s.fail(call)), ["over a"]);
+    assert!(s.0.fatal());
     let late = s.0.interrupt_target("r", &target("tu1"), ts(T0));
     assert!(late.is_err());
 
@@ -1450,7 +1546,7 @@ fn a_stop_is_kept_in_any_order() {
         let mut quiet = false;
         for step in 0..32 {
             let pick = roll(turns.len().max(1));
-            let what = roll(14);
+            let what = roll(15);
             let live = |t: &Turn| !t.over;
             // 応答を待つ間に始まったターンは、応答が来るまで、その発言のものとみなす。
             let waiting = |t: &Turn| t.call.is_some() && t.held;
@@ -1460,9 +1556,18 @@ fn a_stop_is_kept_in_any_order() {
                 (10, Some(turn)) if live(turn) && turn.id == current => {
                     let item = format!("c{step}");
                     log.push(format!("command {} {item}", turn.id));
-                    s.command(&turn.id, &item);
+                    let out = s.command(&turn.id, &item);
                     commands.push((item, turn.id.clone()));
-                    continue;
+                    out
+                }
+                (14, Some(turn)) if live(turn) && turn.call.is_some() && !ordinary => {
+                    // 開始より先に、コマンドが届く。
+                    let item = format!("c{step}");
+                    log.push(format!("early command {} {item}", turn.id));
+                    quiet = false;
+                    let out = s.command(&turn.id, &item);
+                    commands.push((item, turn.id.clone()));
+                    out
                 }
                 (11, _) if !commands.is_empty() => {
                     let (item, _) = commands.swap_remove(roll(commands.len()));
@@ -1594,7 +1699,9 @@ fn a_stop_is_kept_in_any_order() {
                     }
                     let rpc = json!(step * 100 + at);
                     quiet = false;
-                    let (card, _) = s.ask_in(&turn.id, rpc.clone());
+                    let out = s.request_in(&turn.id, rpc.clone());
+                    seen.hear(&out, &log);
+                    let (card, _) = s.card(&out);
                     let allow = s.0.approval_choices(&card);
                     let allow = allow.contains(&ApprovalChoice::AllowOnce);
                     assert!(!allow, "{}: {log:?}", turn.id);
@@ -1666,12 +1773,12 @@ fn terminals(out: &SessionOutput) -> Vec<(String, i64)> {
 }
 
 impl S {
-    fn command(&mut self, turn: &str, item: &str) {
+    fn command(&mut self, turn: &str, item: &str) -> SessionOutput {
         let item = json!({ "type": "commandExecution", "id": item, "status": "inProgress" });
         self.note(
             "item/started",
             json!({ "threadId": "th1", "turnId": turn, "item": item }),
-        );
+        )
     }
 
     fn command_over(&mut self, thread: Option<&str>, item: &str) -> SessionOutput {

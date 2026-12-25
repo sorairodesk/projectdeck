@@ -499,6 +499,8 @@ struct Attempt {
     serial: u64,
     /// まだ会話に出していない発言。受け付けられたと分かった時に出す。
     message: Option<(TurnId, String)>,
+    /// 開始より先に、前のターンのものではない item か要求が届いた。
+    active: bool,
     /// 応答より先に始まったターン。この発言のターンとみなす。
     started: Option<String>,
     /// 応答を待つ間に終わったターンと、その status。
@@ -518,8 +520,7 @@ impl Attempt {
 
     /// 応答を待つ間に、この発言のものかもしれない動きを見た。
     fn moved(&self) -> bool {
-        self.started.is_some()
-            || !(self.ended.is_empty() && self.seen.is_empty() && self.asked.is_empty())
+        self.active || self.started.is_some() || !(self.ended.is_empty() && self.seen.is_empty())
     }
 }
 
@@ -1008,7 +1009,8 @@ impl CodexSession {
             }
             Call::TurnStart => {
                 let attempt = self.starting.take().unwrap_or_default();
-                if failed {
+                // 断られたと言えるのは、相手がわけを返したときだけ。ほかの壊れた応答は、下で契約違反にする。
+                if frame.get("error").is_some_and(Value::is_object) {
                     // 動いたかもしれない発言を「断られた」とは言えない。どのターンの終わりを待てばよいかも分からない。
                     if attempt.moved() || self.current_turn.is_some() {
                         return self.reject_attempt(attempt, now, out);
@@ -1051,6 +1053,9 @@ impl CodexSession {
         out: &mut SessionOutput,
     ) {
         let origin = self.origin(params);
+        if method.starts_with("item/") {
+            self.note_activity(origin, params, now, out);
+        }
         match method {
             "turn/started" => {
                 let turn = params.pointer("/turn/id").and_then(Value::as_str);
@@ -1209,6 +1214,36 @@ impl CodexSession {
             "serverRequest/resolved" => self.request_resolved(origin, params, now, out),
             // 表示の delta・reasoning・usage・未知の通知：確定 item が正本。未知の任意通知は成功や承認に解釈しない。
             _ => {}
+        }
+    }
+
+    /// 応答を待つ間に届いた item と要求が、待っている発言のものかもしれなければ、残す。もう終わったターンのもの（裏で
+    /// 動き続けたコマンドの終わりなど）は除く。返事より後に並ばないよう、発言は先に会話に出す。
+    fn note_activity(
+        &mut self,
+        origin: Origin,
+        params: &Value,
+        now: Timestamp,
+        out: &mut SessionOutput,
+    ) {
+        let turn = params.get("turnId").and_then(Value::as_str);
+        let old = match turn {
+            Some(turn) => self.completed_turns.iter().any(|done| done == turn),
+            None => self.command_runs(params.pointer("/item/id").or(params.get("itemId"))),
+        };
+        let Some(attempt) = self.starting.as_mut().filter(|_| !old) else {
+            return;
+        };
+        if origin == Origin::Other {
+            return;
+        }
+        attempt.active = true;
+        // どのターンがこの発言のものか決まらない間は、応答まで出さない。
+        let sure =
+            attempt.ended.is_empty() && attempt.seen.iter().all(|seen| Some(seen.as_str()) == turn);
+        if origin == Origin::Mine && sure {
+            let message = attempt.message.take();
+            self.tell_message(message, now, out);
         }
     }
 
@@ -1449,6 +1484,7 @@ impl CodexSession {
         let Some(rpc) = RpcId::from_value(id) else {
             return; // ID の型が不明なものには応答できない。
         };
+        self.note_activity(self.origin(params), params, now, out);
         let kind = match method {
             "item/commandExecution/requestApproval" => Some(ApprovalMethod::CommandExecution),
             "item/fileChange/requestApproval" => Some(ApprovalMethod::FileChange),

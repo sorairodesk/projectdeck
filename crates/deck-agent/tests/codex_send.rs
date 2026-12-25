@@ -210,7 +210,8 @@ fn a_peer_that_stops_reading_is_collected_without_blocking_anyone() {
     assert!(world.decisions().is_empty());
     assert_eq!(world.count_method("turn/interrupt"), 0);
     h.runtime.start_turn(&h.session, "third", "c").unwrap_err();
-    assert_eq!(results(&mut h), (0, vec![]), "届いたか分からない");
+    // 要求が届いているので、発言は会話に出ている。受け付けられたとは言わない。
+    assert_eq!(results(&mut h), (1, vec![]));
 }
 
 /// 相手が答えの行を読まない。届いたか分からないので「不明」。その間も、届いた行は読む。

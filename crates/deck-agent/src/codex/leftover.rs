@@ -42,6 +42,11 @@ impl CodexSession {
         self.left.running.insert(id.to_string(), turn);
     }
 
+    pub(super) fn command_runs(&self, id: Option<&Value>) -> bool {
+        let id = id.and_then(Value::as_str);
+        id.is_some_and(|id| self.left.running.contains_key(id))
+    }
+
     /// 動いていると分かっていたコマンドなら `true`。
     pub(super) fn command_ended(&mut self, id: Option<&Value>) -> bool {
         let id = id.and_then(Value::as_str);
