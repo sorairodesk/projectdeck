@@ -375,6 +375,23 @@ async fn holding_the_later_track_waits_for_the_earlier_one_then_resumes_it() {
     assert_eq!(later.column, Column::InProgress);
 }
 
+/// 後の作業が Codex なら、知らせは渡せない。ためると、送れるようになった後に古い知らせが届くので、残さない（#90）。
+#[tokio::test]
+async fn a_codex_worker_is_not_left_an_old_notice() {
+    let places = tempfile::tempdir().unwrap();
+    let (store, working) = (MemoryStore::default(), SessionState::Working);
+    let pair = conflicting_pair(store, None, places.path(), false, working).await;
+    let h = &pair.h;
+    let mut codex = work_session(&pair.later_session, &places.path().join("one"), working);
+    codex.provider = Provider::Codex;
+    h.emit(vec![DeckEvent::SessionUpdated(codex)]);
+    h.service.watch_overlaps().unwrap();
+    let asks = pair_asks(h).await;
+    let _: AttentionItem = read(answer(h, &asks[0].id, choose(0), "a1").await).await;
+    assert_eq!(track(&h.state().await, &pair.later).column, Column::Todo);
+    assert!(h.session_queue(&pair.later_session).await.is_empty());
+}
+
 /// dot に分けさせると、dot に組とファイルを1回知らせる。Track は変えない。
 #[tokio::test]
 async fn splitting_asks_the_dot_to_rethink_the_tracks() {

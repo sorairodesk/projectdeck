@@ -13,6 +13,7 @@ use deck_agent::{AgentRuntime, ImageInput};
 use deck_api::*;
 use deck_store::{PickImage, StoredState};
 
+use super::executor_guard::takes_no_messages;
 use super::tracks::track_session_ids;
 use super::{Service, agent_error, conflict, held_sessions, stored_project, upstream};
 use crate::coordinator::{coordinator_id, dot_name};
@@ -211,7 +212,7 @@ fn image_ref(id: PickImageId, image: &PickImage) -> Result<PickImageRef, ApiErro
 
 /// Track の作業セッションのうち、指示メモを送る相手。Deck が持っている（プロセスが動いているか、
 /// 止めてあって次の送信で起こせる）作業用のセッションのうち、最後の観測が新しいものを選ぶ。
-/// なければ `None` で、新しいセッションは起動しない。
+/// なければ `None` で、新しいセッションは起動しない。発言を渡せない Codex の会話は選ばない。
 fn track_work_session(
     state: &StoredState,
     track: &Track,
@@ -223,6 +224,7 @@ fn track_work_session(
         .iter()
         .filter(|s| bound.contains(&s.id) && held.contains(&s.id))
         .filter(|s| s.role == Some(SessionRole::Work) && s.ownership.accepts_send())
+        .filter(|s| !takes_no_messages(s))
         .max_by(|a, b| {
             let seen = |s: &AgentSession| s.observed.as_ref().map(|o| o.at);
             seen(a).cmp(&seen(b)).then_with(|| a.id.cmp(&b.id))

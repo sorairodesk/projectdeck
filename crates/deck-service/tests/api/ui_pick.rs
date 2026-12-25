@@ -805,6 +805,45 @@ async fn ui_note_goes_to_the_latest_work_session_of_the_track() {
     );
 }
 
+/// 指示メモは、観測が新しくても Codex へは送らない。Claude がいなければ送れないと示し、版の切り替えの間もためない（#90）。
+#[tokio::test]
+async fn ui_note_never_goes_to_codex() {
+    let h = pick_harness().await;
+    let track: Track = read(h.post("/v2/tracks", &new_track("余白", vec![], "t1")).await).await;
+    let mut ids = Vec::new();
+    for k in ["claude", "codex"] {
+        h.advance(10);
+        let start = session_on_track(SessionRole::Work, &track.id, k);
+        let started: SessionResponse = read(h.post("/v2/sessions", &start).await).await;
+        ids.push(started.session.id);
+    }
+    let codex = crate::codex_messages::as_codex(&ids[1], SessionState::Idle);
+    h.emit(vec![codex]);
+    let place = ChannelRef::Track(track.id.clone());
+    for with_claude in [true, false] {
+        if !with_claude {
+            h.service.close_session(&ids[0]).unwrap();
+        }
+        let context = h.pick_context(DECK_PAGE).await;
+        let shown = context.destinations.iter().find(|d| d.channel == place);
+        assert_eq!(shown.unwrap().unavailable.is_none(), with_claude);
+        for draining in [false, true] {
+            if draining {
+                h.service.start_drain(600, false).unwrap();
+            }
+            let request = to_track(&format!("n-{with_claude}-{draining}"), &track.id);
+            let note: UiNote = read(h.post("/v2/projects/p/ui-notes", &request).await).await;
+            match &note.delivery {
+                NoteDelivery::Sent(sent) => assert!(with_claude && sent.session == ids[0]),
+                NoteDelivery::Failed(_) => assert!(!with_claude),
+            }
+        }
+        read::<serde_json::Value>(h.delete(deck_service::DRAIN_PATH).await).await;
+    }
+    assert!(h.sent_to(&ids[1]).is_empty());
+    assert!(h.session_queue(&ids[1]).await.is_empty());
+}
+
 #[tokio::test]
 async fn ui_note_to_a_track_must_be_an_open_track_of_the_owner() {
     let h = two_project_harness().await;

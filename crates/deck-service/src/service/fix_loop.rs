@@ -43,7 +43,7 @@ use deck_sources::SystemRunner;
 
 use super::bot_control::Opening;
 use super::merge_queue::notices::{
-    self, NoticeTarget, ci_passed_key, pick_writer, repo_key, works_of_pr, writers,
+    self, NoticeTarget, ci_passed_key, recorded_writer, repo_key, works_of_pr, writers,
 };
 use super::*;
 
@@ -807,7 +807,7 @@ impl Service {
     ) -> Result<Option<AttentionId>, StoreError> {
         let target = NoticeTarget::Pr(pr.clone());
         let writers = writers(state, &target);
-        let session = pick_writer(&writers).map(|s| s.id.clone());
+        let session = recorded_writer(&writers).map(|s| s.id.clone());
         let work = works_of_pr(state, pr).next().cloned();
         let base = fix_stop_id(pr, head);
         let known = lock(&self.inner).store.attention(&base);

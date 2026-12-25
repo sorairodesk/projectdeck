@@ -25,6 +25,7 @@ use super::bot_control::gate::{BotPermit, BotTarget};
 use super::cloud::is_cloud_ask;
 use super::dot_questions;
 use super::dot_writes::{DotWrite, is_dot_write};
+use super::executor_guard::{ensure_takes_messages, takes_no_messages};
 use super::revive::ended_session;
 use super::send_queue::session_busy;
 use super::{Service, agent_error, bot_control, conflict, is_ended, lock, new_id};
@@ -302,9 +303,11 @@ impl Service {
         repos: &[RepoRef],
     ) -> Result<(BotSent, Option<NewBotMessage>), ApiError> {
         self.pump_locked(runtime);
-        if is_ended(self.owned_session(id)?.state) {
+        let session = self.owned_session(id)?;
+        if is_ended(session.state) {
             return Err(ended_session());
         }
+        ensure_takes_messages(&session)?;
         self.ensure_not_restoring(id)?;
         let target = self.bot_target_of(id, repos)?;
         // 渡せない相手のプロセスを、わざわざ起こし直さない。渡してよいかは、下の許可で決める。
@@ -332,8 +335,10 @@ impl Service {
             return Ok((BotSent::Held, None));
         };
         let queue = QueueTarget::Session(id.clone());
+        let session = self.owned_session(id)?;
         let ready = !later
-            && !session_busy(self.owned_session(id)?.state)
+            && !session_busy(session.state)
+            && !self.waits_for_folder(runtime, &session)
             && !self.has_deliverable(&queue)?
             && runtime.can_run_now(id);
         if !ready {
@@ -362,9 +367,20 @@ impl Service {
         id: &SessionId,
         text: &str,
     ) -> Result<SendOutcome, AgentError> {
+        self.refuse_unsendable(id)?;
         self.mark_for_bot(runtime, id)?;
         let text = self.with_limit_note(id, false, text);
         self.send_noting(runtime, id, &text, &[])
+    }
+
+    /// 発言を渡せない会話なら断る。ふつうは、渡す相手を選ぶ所で外れている。ここは、渡す直前の最後の守り。
+    /// スレッドと版の切り替えの続きは、ここを通らない（Codex は会話用にならず、一時停止もしない）。
+    pub(super) fn refuse_unsendable(&self, id: &SessionId) -> Result<(), AgentError> {
+        let session = self.owned_session(id);
+        match session.is_ok_and(|session| takes_no_messages(&session)) {
+            true => Err(AgentError::NotOwned(id.clone())),
+            false => Ok(()),
+        }
     }
 
     /// bot の文を `bot_outbox` に足す。保存だけで、渡すときに停止と保護を確かめる。

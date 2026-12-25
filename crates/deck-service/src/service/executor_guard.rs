@@ -8,11 +8,12 @@
 
 use std::path::{Path, PathBuf};
 
-use deck_agent::{FencedWhy, both_paths, overlaps};
+use deck_agent::{AgentRuntime, FencedWhy, both_paths, overlaps};
 use deck_api::*;
 use deck_store::{NewExecutorBinding, StoreError};
 
 use super::bot_control::LeftBehind;
+use super::revive::unresumable_session;
 use super::{Inner, Service, batch, conflict, is_ended, lock, restart_record};
 
 /// 守っている作業フォルダを使おうとしたときの断り。
@@ -26,6 +27,22 @@ pub(super) fn is_guard_refusal(message: &str) -> bool {
 /// 前の実行が残した、もう続きを送れない会話か。Codex の会話は起こし直せない。
 pub(super) fn cannot_resume(session: &AgentSession) -> bool {
     session.state == SessionState::Unknown && session.provider == Provider::Codex
+}
+
+/// Codex の会話には、まだ発言を渡せない（#90）。ためると、渡せるようになった版で古い発言が届くので、ためずに断る。
+pub(super) fn takes_no_messages(session: &AgentSession) -> bool {
+    session.provider == Provider::Codex
+}
+
+/// [`takes_no_messages`] の会話なら断る。終わった会話は、呼ぶ側の、終わっているという断りに任せる。
+pub(super) fn ensure_takes_messages(session: &AgentSession) -> Result<(), ApiError> {
+    if !takes_no_messages(session) || is_ended(session.state) {
+        return Ok(());
+    }
+    Err(match cannot_resume(session) {
+        true => unresumable_session(),
+        false => conflict("Codex の会話には、まだ発言を送れない"),
+    })
 }
 
 /// 守っているフォルダ `guarded`（書いてあるパスと実体のパス）のどれかと重なれば断る。
@@ -121,6 +138,16 @@ impl Service {
     pub(super) fn held_by_guard(&self, session: &AgentSession) -> bool {
         let guarded = |cwd: &String| self.is_guarded(Path::new(cwd));
         session.cwd.as_ref().is_some_and(guarded) && !self.is_remote(&session.id)
+    }
+
+    /// 起こさないと発言を渡せないのに、作業フォルダの守りで起こせない会話か。止めてある会話と、枠を待つ会話も入る。
+    /// こういう会話のために場所を頼むと、ほかの会話の裏の作業を無駄に止める。
+    pub(super) fn waits_for_folder(
+        &self,
+        runtime: &dyn AgentRuntime,
+        session: &AgentSession,
+    ) -> bool {
+        runtime.pause_view(&session.id).is_none() && self.held_by_guard(session)
     }
 
     /// このセッションの作業フォルダを守っているか。
@@ -329,6 +356,41 @@ pub(super) mod tests {
         assert!(!service.send_pr_notice(&id, &request, &[]).unwrap());
         lock(&service.executor_guards).clear();
         assert!(service.send_pr_notice(&id, &request, &[]).unwrap());
+    }
+
+    /// 送る相手を選ぶ所をすり抜けても、渡す直前で止まる。
+    #[test]
+    fn nothing_reaches_codex_even_past_the_earlier_checks() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let id = super::super::checkpoints::tests::work_session(&service, folder.path());
+        let mut session = service.owned_session(&id).unwrap();
+        session.provider = Provider::Codex;
+        session.state = SessionState::Working;
+        let now = service.clock.now();
+        let codex = DeckEvent::SessionUpdated(session);
+        service
+            .record(&mut lock(&service.inner), now, codex)
+            .unwrap();
+        let mut runtime = lock(&service.runtime);
+        let refused = Err(deck_agent::AgentError::NotOwned(id.clone()));
+        let sent = service.send_noting(runtime.as_mut(), &id, "x", &[]);
+        assert_eq!(sent, refused);
+        // 作業中でも、ためない。
+        let sent = service.bot_send_to_session(runtime.as_mut(), &id, "x", &[]);
+        assert!(sent.unwrap_err().message.contains("まだ発言を送れない"));
+        let target = service.bot_target_of(&id, &[]).unwrap();
+        let permit = service.bot.gate.permit(&target).unwrap();
+        let sent = service.bot_deliver(&permit, runtime.as_mut(), &id, "x");
+        assert_eq!(sent, refused);
+        // 渡さない会話に「bot の仕事」の印を付けない。
+        let state = lock(&service.inner).store.state().unwrap();
+        assert!(!service.is_bot_work(&state, &id).unwrap());
+        // ドレイン中も、ためない。
+        let target = deck_store::QueueTarget::Session(id.clone());
+        let held = service.hold_while_draining(target, "x");
+        assert!(held.unwrap_err().message.contains("まだ発言を送れない"));
     }
 
     /// 別の端末の会話のフォルダは、パスが同じでも守りの外。

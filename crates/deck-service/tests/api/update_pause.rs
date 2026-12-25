@@ -348,6 +348,40 @@ async fn parked_work_says_that_the_bot_is_stopped() {
     assert_eq!(h.asked(&id).len(), 1);
 }
 
+/// 守られたフォルダで止めてある作業は、守りが解けてから続ける。起こせない間は、ほかの会話の裏の作業を止めて場所を空け
+/// させない（#90）。
+#[tokio::test]
+async fn parked_work_waits_for_a_guarded_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_string_lossy().into_owned();
+    let (guard, h) = crate::executor_guards::Guarded::on(&folder);
+    let id = h.working("w").await;
+    h.drain();
+    h.halt(stop(&id), &[]);
+    let mut at_folder = h.shown(&id).await;
+    at_folder.cwd = Some(folder);
+    h.emit(vec![DeckEvent::SessionUpdated(at_folder)]);
+    {
+        let mut runtime = h.runtime.0.lock().unwrap();
+        runtime.fake.owned.clear();
+        runtime.fake.views.clear();
+        runtime.fake.parked = vec![id.clone()];
+    }
+    h.service.stop_drain().unwrap();
+    for room in [false, true] {
+        h.set_room(room);
+        for _ in 0..4 {
+            h.advance(600);
+            h.round();
+        }
+    }
+    assert!(h.asked(&id).is_empty());
+    assert_eq!(h.runtime.0.lock().unwrap().leftover_asks, 0);
+    guard.lift(&h);
+    h.round();
+    assert_eq!(h.asked(&id).len(), 1);
+}
+
 /// 版の切り替えで止めた会話は、bot の停止中も、画面の人の発言が待っていれば、知らせと1つにまとめて続ける。ほかの
 /// 発言だけなら、再開を待つ（#1455）。
 #[tokio::test]

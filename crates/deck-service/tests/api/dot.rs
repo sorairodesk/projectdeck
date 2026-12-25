@@ -3137,7 +3137,12 @@ const GUARDED_FOLDER: &str = "/tmp/deck-guarded";
 
 /// 作業の会話が、前の Service のものとして `folder` に残っている。守りの外のフォルダにすると、守りが解けたのと同じ。
 fn lost_in(h: &Harness, id: &SessionId, folder: &str) {
-    let mut lost = session(&id.0, SessionState::Unknown);
+    stopped_in(h, id, folder, SessionState::Unknown);
+}
+
+/// 作業の会話が、`folder` を作業フォルダにして `state` で残っている。
+fn stopped_in(h: &Harness, id: &SessionId, folder: &str, state: SessionState) {
+    let mut lost = session(&id.0, state);
     lost.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
     lost.role = Some(SessionRole::Work);
     lost.cwd = Some(folder.into());
@@ -3151,12 +3156,14 @@ async fn failures_that_waited_for_a_guard_are_fair_to_the_work() {
     let queue_failed = "マージキューで止まりました";
     let enter = |h: &Harness, entry| h.emit(vec![DeckEvent::MergeQueueUpdated(entry)]);
     // 守りの間に起きたことと、解けたあとに届くマージキューの失敗の数。
-    for (case, queue_told) in [
+    let cases = [
         ("片付かない", 1),
         ("入れ直した", 0),
         ("直しを止めた", 0),
         ("何も起きない", 0),
-    ] {
+    ];
+    let cases = cases.map(|(case, told)| [(case, told, false), (case, told, true)]);
+    for (case, queue_told, parked) in cases.into_iter().flatten() {
         let settings = deck_service::FixLoopSettings {
             max_rounds: if case == "直しを止めた" { 1 } else { 5 },
             max_minutes: 120,
@@ -3169,8 +3176,22 @@ async fn failures_that_waited_for_a_guard_are_fair_to_the_work() {
             ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
             assert_eq!(fix_stops(&h.state().await).len(), 1);
         }
-        h.runtime.0.lock().unwrap().silent_start = true;
-        h.service.close_session(&session).unwrap();
+        if parked {
+            h.runtime
+                .0
+                .lock()
+                .unwrap()
+                .fake
+                .parked
+                .push(session.clone());
+        } else {
+            h.runtime.0.lock().unwrap().silent_start = true;
+            h.service.close_session(&session).unwrap();
+        }
+        let lost_in = |h: &Harness, id: &SessionId, folder: &str| match parked {
+            true => stopped_in(h, id, folder, SessionState::Idle),
+            false => lost_in(h, id, folder),
+        };
         lost_in(&h, &session, GUARDED_FOLDER);
         if case != "何も起きない" {
             ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
@@ -3204,7 +3225,7 @@ async fn failures_that_waited_for_a_guard_are_fair_to_the_work() {
         assert_eq!(
             ci_texts(&h, &session, queue_failed).len(),
             queue_told,
-            "{case}"
+            "{case} {parked}"
         );
         if case != "直しを止めた" {
             let told = ci_texts(&h, &session, "CI が落ちました");

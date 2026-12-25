@@ -842,7 +842,7 @@ impl Service {
         }
         // 前の Codex が残っているかもしれないフォルダでは起こせない（#90）。場所を頼むと、ほかの会話の裏の作業を無駄に
         // 止める。
-        if !live && self.held_by_guard(session) {
+        if self.waits_for_folder(runtime, session) {
             return Ok(false);
         }
         // 裏のサブエージェントだけが動く会話は「作業中」に見えるが、渡せる。

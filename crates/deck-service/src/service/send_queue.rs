@@ -29,6 +29,7 @@ use deck_store::{BotMessage, BotMessageState, QueueRow, QueueTarget, QueuedRecor
 
 use super::attachments::Prepared;
 use super::bot_control::gate::BotTarget;
+use super::executor_guard::takes_no_messages;
 use super::{Service, invalid, is_ended, lock, new_id, not_found};
 
 /// 渡せなかった相手に、次に渡そうとするまでの秒数。
@@ -537,6 +538,14 @@ impl Service {
                 return;
             }
         };
+        // 渡せない Codex と、守られたフォルダのために起こせない会話には、起こす準備も、場所を頼むこともしない（#90）。
+        if let QueueTarget::Session(id) = target
+            && self.owned_session(id).is_ok_and(|session| {
+                takes_no_messages(&session) || self.waits_for_folder(runtime, &session)
+            })
+        {
+            return;
+        }
         // 画面の人の発言が列に残っていれば、停止中も起こして、列の順に渡す（#1455）。
         let person = matches!(next, Next::User(_)) && self.person_row_waits(target);
         // 前の実行のものになったセッションにためた発言は、同じ会話を起こし直してから渡す。
@@ -1004,5 +1013,32 @@ mod tests {
             order(mixed(), vec![bot(1, 1, Waiting)], false, &[]),
             "b1 u2"
         );
+    }
+
+    /// 渡せない Codex の会話にためた発言は、渡そうともしない。渡そうとしてあきらめると、30秒ごとに同じ失敗を記録する。
+    #[test]
+    fn messages_kept_for_codex_are_left_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let id = super::super::checkpoints::tests::work_session(&service, folder.path());
+        let mut session = service.owned_session(&id).unwrap();
+        session.provider = Provider::Codex;
+        let now = service.clock.now();
+        let target = QueueTarget::Session(id);
+        let waiting = QueuedRecord {
+            target: target.clone(),
+            ..row(1, true).record
+        };
+        {
+            let mut inner = lock(&service.inner);
+            let event = DeckEvent::SessionUpdated(session);
+            service.record(&mut inner, now, event).unwrap();
+            inner.store.put_queued_message(&waiting).unwrap();
+        }
+        service.deliver_queued(lock(&service.runtime).as_mut());
+        assert!(lock(&service.queue_retry).next.is_empty());
+        let left = lock(&service.inner).store.queued_messages(&target);
+        assert_eq!(left.unwrap(), [waiting]);
     }
 }

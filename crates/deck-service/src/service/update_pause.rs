@@ -601,6 +601,7 @@ impl Service {
         text: &str,
         send: impl FnOnce(&mut dyn AgentRuntime, &str) -> Result<SendOutcome, AgentError>,
     ) -> Result<SendOutcome, AgentError> {
+        self.refuse_unsendable(id)?;
         self.settle_lost(runtime, id);
         // コマンドに知らせを足すと、コマンドの引数になる。
         let noted = !text.starts_with('/') && {
@@ -928,7 +929,7 @@ impl Service {
             return Outcome::Later(Some(Blocked::Held));
         }
         // 前の Codex が残っているかもしれないフォルダでは起こせない（#90）。起こす数に入れると、ほかの作業まで待つ。
-        if !live && self.held_by_guard(session) {
+        if self.waits_for_folder(runtime, session) {
             return Outcome::Later(Some(Blocked::Held));
         }
         if !live && !self.is_remote(id) && previous_process_running(session) {

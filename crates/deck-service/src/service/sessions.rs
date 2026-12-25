@@ -8,7 +8,7 @@ use deck_api::*;
 use super::bot_control::gate::BotTarget;
 use super::bot_send::queued;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
-use super::executor_guard::{cannot_resume, guard_refusal, is_guard_refusal};
+use super::executor_guard::{ensure_takes_messages, guard_refusal, is_guard_refusal};
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -1049,15 +1049,13 @@ impl Service {
             self.pump_locked(runtime.as_mut());
             let session = self.owned_session(id)?;
             let state = session.state;
-            if cannot_resume(&session) {
-                return Err(super::revive::unresumable_session());
-            }
             if is_ended(state) {
                 return Err(conflict(
                     "このセッションは終わっているので送れない。続けるときは fork するか、新しいセッションで始める",
                 )
                 .with_hint(ApiErrorHint::NewSession));
             }
+            ensure_takes_messages(&session)?;
             // 作業フォルダの worktree をチェックポイントへ戻している間は、送らず並べもしない。
             self.ensure_not_restoring(id)?;
             let mut row = || {

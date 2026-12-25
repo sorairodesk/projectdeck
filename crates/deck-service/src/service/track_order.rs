@@ -25,6 +25,7 @@ use deck_store::{StoreError, StoredState};
 
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
+use super::executor_guard::takes_no_messages;
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
@@ -500,7 +501,7 @@ pub(super) fn work_of(track: &Track, state: &StoredState) -> Option<WorkRef> {
 ///
 /// 待つ間に利用者が画面から始めて、いくつもあるときに前の会話を起こすと、同じ作業が2つ動く。別の Issue の作業で
 /// ないもの、動いているもの、新しいものの順に選ぶ（#1721）。許可や回答を待って止まったままのものは、動いているものに
-/// 数えない。
+/// 数えない。そこまで同じなら、発言を渡せない Codex の会話を後にする。
 fn live_work<'a>(
     runtime: &dyn AgentRuntime,
     state: &'a StoredState,
@@ -534,7 +535,7 @@ fn live_work<'a>(
     });
     candidates.max_by_key(|s| {
         let moving = matches!(s.state, SessionState::Queued | SessionState::Working);
-        (!other_issue(s), moving, s.started_at)
+        (!other_issue(s), moving, !takes_no_messages(s), s.started_at)
     })
 }
 
@@ -666,6 +667,10 @@ impl Service {
             }
         };
         let live = live_work(runtime, state, track, &work);
+        // 利用者が Codex で作業している。送れないが、もう1つ始めると同じ作業が2つ動くので、終わるのを待つ（#90）。
+        if live.is_some_and(takes_no_messages) {
+            return Ok(Attempt::Wait(StartWait::SessionBusy));
+        }
         // 上限は、時間のかかる確かめの前に見る。もうある会話へ送るものは止めない（#484）。
         if live.is_none() && self.over_cap(state, track) {
             lock(&self.start_queue).note_limit(&track.id, None);
