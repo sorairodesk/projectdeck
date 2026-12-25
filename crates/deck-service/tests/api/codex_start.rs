@@ -751,6 +751,31 @@ async fn the_next_service_takes_over_what_is_left() {
     }
 }
 
+/// サービスを止める前に利用者が閉じた Codex は、止めている間に消えても、再起動で終わったことにしない。手が空いて
+/// いたものには、わけを残す（#90）。
+#[tokio::test]
+async fn an_ending_codex_keeps_its_own_ending_at_shutdown() {
+    for closed in [true, false] {
+        let disk = Disk::new(&format!("svc-end-{closed}"));
+        let d = disk.open();
+        let (codex, world) = d.codex("k").await;
+        world.descendants_alive.store(true, Ordering::SeqCst);
+        if closed {
+            let _ = d.h.service.close_session(&codex);
+        }
+        let left = world.descendants_alive.clone();
+        let reaper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            left.store(false, Ordering::SeqCst);
+        });
+        d.h.service.shutdown();
+        reaper.join().unwrap();
+        let ended = d.session(&codex).await;
+        assert_eq!(ended.state, SessionState::Done, "{closed}");
+        assert_eq!(ended.restart_handling.is_none(), closed);
+    }
+}
+
 /// 手の空いた利用者の Codex は、bot を止めても残り、停止を待たせない。分けて続けることはできない。
 #[tokio::test]
 async fn a_codex_of_the_user_outlives_a_bot_pause() {

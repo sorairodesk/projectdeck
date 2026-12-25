@@ -23,9 +23,8 @@ use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::charter::Verdict;
 use super::decision_packs::DecidedBy;
-use super::executor_guard::{ensure_takes_messages, takes_no_messages};
+use super::executor_guard::{codex_at_work, ensure_takes_messages};
 use super::start_queue::AllowedBy;
-use super::track_order::live_work;
 use super::*;
 
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
@@ -1082,6 +1081,10 @@ impl Service {
                     _ => return Err(invalid("Issue が複数あるので、repo と issue を指定する")),
                 };
                 let work = work_of(&state, track, item)?.work.clone();
+                // 必ず断られる開始を、利用者に許可させない。
+                if codex_at_work(&state, &track.id, &work) {
+                    return Err(conflict(CODEX_AT_WORK));
+                }
                 let clarified = args
                     .clarify
                     .map(|clarify| {
@@ -1769,7 +1772,8 @@ impl Service {
                     .ok_or_else(|| conflict("Track からその Issue が外れている"))?;
                 let work = work_of(&state, track, item)?.work.clone();
                 // 送れない会話の横で始めると、同じ作業が2つ動く（自動の開始は、終わるのを待つ。#90）。
-                if live_work(runtime, &state, track, &work).is_some_and(takes_no_messages) {
+                // 承認を待つ間に始まっていることもあるので、頼まれたときに続けて、もう一度見る。
+                if codex_at_work(&state, &track.id, &work) {
                     return Err(conflict(CODEX_AT_WORK));
                 }
                 let targets = vec![

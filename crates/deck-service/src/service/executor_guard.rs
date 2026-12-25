@@ -11,7 +11,7 @@ use std::path::Path;
 
 use deck_agent::{AgentRuntime, ExecutorSignal, FencedWhy, both_paths, overlaps};
 use deck_api::*;
-use deck_store::{NewExecutorBinding, StoreError};
+use deck_store::{NewExecutorBinding, StoreError, StoredState};
 
 use super::bot_control::LeftBehind;
 use super::revive::unresumable_session;
@@ -51,6 +51,25 @@ pub(super) fn ensure_takes_messages(session: &AgentSession) -> Result<(), ApiErr
     Err(match cannot_resume(session) {
         true => unresumable_session(),
         false => conflict("Codex の会話には、まだ発言を送れない"),
+    })
+}
+
+/// `track` の `work` を、今の起動の、まだ終わっていない Codex の会話が持っているか。別の Issue の会話は数えない。
+pub(super) fn codex_at_work(state: &StoredState, track: &TrackId, work: &WorkRef) -> bool {
+    let holds = |session: &AgentSession| {
+        let own = state.bindings.iter().filter(|b| b.session == session.id);
+        let targets: Vec<_> = own.map(|b| &b.target).collect();
+        let on_work = |t: &&BindingTarget| matches!(t, BindingTarget::Work(w) if w == work);
+        let works = |t: &&BindingTarget| matches!(t, BindingTarget::Work(_));
+        let on_track = |t: &&BindingTarget| matches!(t, BindingTarget::Track(id) if id == track);
+        targets.iter().any(on_work) || (targets.iter().any(on_track) && !targets.iter().any(works))
+    };
+    state.sessions.iter().any(|s| {
+        takes_no_messages(s)
+            && s.role == Some(SessionRole::Work)
+            && !is_ended(s.state)
+            && s.state != SessionState::Unknown
+            && holds(s)
     })
 }
 
@@ -136,12 +155,20 @@ impl Service {
         }
     }
 
-    /// まだ終わっていない Codex の会話と、その状態。サービスを止めるとき、閉じる前に読む。
+    /// サービスを止めると終わる Codex の会話と、その状態。閉じる前に読む。もう終わる途中のもの（利用者が閉じた、
+    /// 自分で落ちた）は、再起動で終わるのではないので入れない。
     pub(super) fn live_codex(&self) -> Vec<(SessionId, SessionState)> {
         let Ok(state) = lock(&self.inner).store.state() else {
             return Vec::new();
         };
-        let live = |s: &AgentSession| s.provider == Provider::Codex && !is_ended(s.state);
+        let executors = lock(&self.executors).clone();
+        let ending = |id: &SessionId| {
+            let mut held = executors.iter().filter(|held| held.binding.session == *id);
+            held.any(|held| held.phase != Phase::Running)
+        };
+        let live = |s: &AgentSession| {
+            s.provider == Provider::Codex && !is_ended(s.state) && !ending(&s.id)
+        };
         let sessions = state.sessions.into_iter().filter(live);
         sessions.map(|s| (s.id, s.state)).collect()
     }

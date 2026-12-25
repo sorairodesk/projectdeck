@@ -2,7 +2,7 @@
 
 use crate::common::*;
 use crate::executor_guards::Guarded;
-use crate::limit_move::in_state;
+use crate::limit_move::{in_state, starts};
 use crate::waiting::working;
 
 const NOT_YET: &str = "まだ発言を送れない";
@@ -143,6 +143,45 @@ async fn the_bot_does_not_start_a_second_session_beside_codex() {
         assert_eq!(text.contains("重ねて始めない"), refused, "{text}");
         assert_eq!(h.launched().len() > launched, !refused, "{state:?}");
     }
+}
+
+/// 同じ Track で Claude の会話が続いていても、Codex の横では始めない。承認が要る企画では、必ず断られる開始を、利用者に
+/// 許可させない。
+#[tokio::test]
+async fn codex_blocks_a_start_before_the_user_is_asked() {
+    let (h, app, id) = working().await;
+    let track = card_of(&h.state().await, 1).track.id;
+    let claude = h.start(SessionRole::Work, "claude").await.session.id;
+    h.emit(vec![
+        DeckEvent::BindingAdded(WorkBinding {
+            session: claude.clone(),
+            target: BindingTarget::Track(track.clone()),
+        }),
+        in_state(&claude, SessionState::Working),
+        as_codex(&id, SessionState::Working),
+    ]);
+    let start = serde_json::json!({ "track": track.0, "prompt": "続きをして" });
+    let ask = || tool(&app, "project-p", "start_track_session", start.clone());
+    let (failed, text) = ask().await;
+    assert!(failed && text.contains("重ねて始めない"), "{text}");
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "ask").await;
+    let (failed, text) = ask().await;
+    assert!(failed && text.contains("重ねて始めない"), "{text}");
+    let open = h.state().await.attention;
+    assert!(open.iter().all(|a| !a.id.0.starts_with("dot-write:")));
+
+    // 頼んだあとで Codex の会話になっても、始めない。
+    h.emit(vec![in_state(&id, SessionState::Idle)]);
+    let (failed, text) = ask().await;
+    assert!(!failed && text.contains("awaiting_approval"), "{text}");
+    h.emit(vec![as_codex(&id, SessionState::Idle)]);
+    let open = h.state().await.attention;
+    let asked = open.iter().find(|a| a.id.0.starts_with("dot-write:"));
+    let launched = starts(&h).len();
+    let refused = answer(&h, &asked.unwrap().id, allow(), "yes").await;
+    let error = error(refused, ApiErrorKind::Conflict).await;
+    assert!(error.message.contains("重ねて始めない"), "{error:?}");
+    assert_eq!(starts(&h).len(), launched);
 }
 
 /// 守られたフォルダで止めてある会話には、利用者のためた発言も bot の発言も、守りが解けてから渡す。起こせない間は、
