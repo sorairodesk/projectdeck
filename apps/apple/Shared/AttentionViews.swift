@@ -50,8 +50,10 @@ struct AttentionListView: View {
                     summary(item)
                 }
                 .swipeActions {
-                    Button("取り下げ", role: .destructive) {
-                        Task { await model.answer(item, with: .dismiss(DismissAnswer(reason: nil))) }
+                    if item.canDismiss {
+                        Button("取り下げ", role: .destructive) {
+                            Task { await model.answer(item, with: .dismiss(DismissAnswer(reason: nil))) }
+                        }
                     }
                 }
                 if item.kind == .permission, let request = item.permission {

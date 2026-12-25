@@ -1,7 +1,7 @@
 import DeckKit
 import SwiftUI
 
-/// 未送信の答えの件数と「今送ってみる」、届かなかった答えの知らせ（#219②）。判断待ちの一覧の上に出す。
+/// 未送信の答えの件数と「今送ってみる」、使われなかった答えの知らせ（#219②）。判断待ちの一覧の上に出す。
 struct AnswerQueueNotice: View {
     @Environment(DeckModel.self) var model
     @State private var sending = false
@@ -27,7 +27,7 @@ struct AnswerQueueNotice: View {
         ForwardReportNotice()
         ForEach(model.undeliveredAnswers) { undelivered in
             VStack(alignment: .leading, spacing: 4) {
-                Text("「\(undelivered.label)」は届きませんでした").font(.subheadline.weight(.semibold))
+                Text("「\(undelivered.label)」は使われませんでした").font(.subheadline.weight(.semibold))
                 Text("\(undelivered.title)：\(undelivered.reason)").font(.caption).foregroundStyle(Theme.ink2)
                 Button("消す") { model.dismissUndelivered(undelivered.attention) }
                     .buttonStyle(DeckButtonStyle())

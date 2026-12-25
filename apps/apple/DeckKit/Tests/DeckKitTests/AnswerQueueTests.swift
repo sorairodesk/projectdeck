@@ -134,14 +134,14 @@ final class AnswerQueueTests: XCTestCase {
         let a = try item("att-a")
         let b = try item("att-b")
         var queue = AnswerQueue()
-        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [0], edits: nil)), key: "k1", now: now)
-        queue.enqueue(b, answer: .dismiss(DismissAnswer(reason: nil)), key: "k2", now: now)
-        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), key: "k3", now: now)
+        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [0], edits: nil)), approval: nil, key: "k1", now: now)
+        queue.enqueue(b, answer: .dismiss(DismissAnswer(reason: nil)), approval: nil, key: "k2", now: now)
+        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), approval: nil, key: "k3", now: now)
         XCTAssertEqual(queue.items.map(\.attention), ["att-a", "att-b"])
         XCTAssertEqual(queue.queued("att-a")?.key, "k3")
         XCTAssertEqual(queue.queued("att-a")?.label, "Deck が別に振る")
         // 同じ答えをもう一度押しても、鍵は変えない。
-        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), key: "k4", now: now)
+        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), approval: nil, key: "k4", now: now)
         XCTAssertEqual(queue.queued("att-a")?.key, "k3")
 
         // 送っている間に答えを変えた（鍵が違う）ら、送り終えても変えた答えを残す。
@@ -287,8 +287,8 @@ final class AnswerQueueTests: XCTestCase {
     func testLines() {
         XCTAssertEqual(Presentation.queuedAnswersLine(2), "未送信の答えが 2 件あります。つながったら順に送ります。")
         let queued = QueuedAnswer(
-            attention: "att-a", answer: .dismiss(DismissAnswer(reason: nil)), key: "k", queuedAt: now, title: "問い",
-            label: "取り下げ")
+            attention: "att-a", answer: .dismiss(DismissAnswer(reason: nil)), approval: nil, key: "k", queuedAt: now,
+            title: "問い", label: "取り下げ")
         XCTAssertEqual(
             Presentation.queuedAnswerLine(queued), "つながっていないため、「取り下げ」はまだ送っていません。つながったら自動で送ります。")
     }

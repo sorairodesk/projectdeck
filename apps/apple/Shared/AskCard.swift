@@ -51,6 +51,8 @@ struct PermissionBody: View {
 
     private var preview: PermissionPreview { PermissionPreview(request) }
 
+    private var buttons: PermissionButtons { PermissionButtons(request) }
+
     private var canAllow: Bool { preview.isComplete || fullText != nil }
 
     var body: some View {
@@ -65,18 +67,22 @@ struct PermissionBody: View {
             if let path = preview.blockedPath {
                 Text("作業フォルダの外：\(path)").font(.caption).foregroundStyle(Theme.ink2)
             }
-            if !canAllow {
+            if buttons.isEmpty {
+                Text(PermissionButtons.emptyText).font(.caption).foregroundStyle(Theme.red)
+            } else if buttons.allow, !canAllow {
                 Text("内容の一部が省かれています。全体を表示できるまで許可できません。")
                     .font(.caption)
                     .foregroundStyle(Theme.red)
             }
-            if !compact {
+            if !compact, buttons.extras {
                 Toggle("このセッションでは以後も許可", isOn: $remember).font(.subheadline).tint(Theme.select)
             }
             HStack(spacing: 8) {
-                Button("拒否…") { denying = true }
-                    .buttonStyle(DeckButtonStyle(kind: .danger))
-                if canAllow {
+                if let deny = buttons.deny {
+                    Button("\(deny)…") { denying = true }
+                        .buttonStyle(DeckButtonStyle(kind: .danger))
+                }
+                if buttons.allow, canAllow {
                     Button("許可") { reply(.allow(AllowAnswer(remember: remember, edited_input: nil, edited_risk: nil))) }
                         .buttonStyle(DeckButtonStyle(kind: .primary))
                 }
@@ -89,9 +95,11 @@ struct PermissionBody: View {
             guard model.isOnline, !preview.isComplete, fullText == nil else { return }
             fullText = await model.fullInput(of: item)
         }
-        .alert("拒否する", isPresented: $denying) {
-            TextField("Agent に伝える理由（任意）", text: $reason)
-            Button("拒否", role: .destructive) { reply(.deny(DenyAnswer(message: reason))) }
+        .alert(buttons.deny == PermissionButtons.denyAndStop ? "拒否して、作業を止める" : "拒否する", isPresented: $denying) {
+            if buttons.extras {
+                TextField("Agent に伝える理由（任意）", text: $reason)
+            }
+            Button(buttons.deny ?? "拒否", role: .destructive) { reply(.deny(DenyAnswer(message: reason))) }
             Button("やめる", role: .cancel) {}
         }
     }

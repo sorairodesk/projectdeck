@@ -87,6 +87,10 @@ public final class DeckModel {
     @ObservationIgnored private var resolvedLoadedAt: Date?
     /// 同じ操作のやり直しで同じ鍵を使い、二重に処理されないようにする。
     @ObservationIgnored private var pendingKeys: [String: IdempotencyKey] = [:]
+    /// 判断待ちごとの、答えを押した回数。遅れて着いた前の答えの断りを、新しい答えの断りと取り違えない（#90）。
+    @ObservationIgnored private var answerPresses: [AttentionId: Int] = [:]
+    /// `notice` に出している「答え直してください」の判断待ち。
+    @ObservationIgnored private var freshNotice: AttentionId?
     /// 保存のデバウンス用 Task。最後の変更から2秒後に1回だけ書き込む。
     @ObservationIgnored private var saveTask: Task<Void, Never>?
 
@@ -186,6 +190,7 @@ public final class DeckModel {
             case .notModified:
                 state?.confirm(at: now)
             }
+            dropClosedFreshAsks()
             lastFetched = now
             connection = .online
             return true
@@ -246,6 +251,7 @@ public final class DeckModel {
                     created_at: item.created_at, resolved_at: closed.resolved_at, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: item.display))
         }
         state?.apply(envelope)
+        dropClosedFreshAsks()
         lastFetched = Date()
 
         switch event {
@@ -585,19 +591,36 @@ public final class DeckModel {
     /// 判断待ちに答える。サービスに届かなければ失敗にせず、未送信として待ち行列に入れて `true` を返す
     /// （つながったら待った順に送る）。前に待っている答えがあれば、追い越さないように後ろに並べる。
     public func answer(_ item: AttentionItem, with answer: AttentionAnswer) async -> Bool {
-        let operation = "answer \(item.id) \(String(describing: answer))"
+        let approval: ApprovalRef?
+        do {
+            approval = try item.approvalRef(for: answer)
+        } catch {
+            notice = "\(ApprovalNotOffered().reason)です。"
+            return false
+        }
+        // 前の答えの「答え直してください」は消し、その断りがこれから着いても受け取らない。
+        clearFreshAsk(item.id)
+        let press: Int
+        if let queued = answerQueue.queued(item.id), queued.answer == answer, queued.approval == approval {
+            // 待っている答えと同じ。送っている途中なら、その返事がこの答えの返事になる。
+            press = answerPresses[item.id] ?? 0
+        } else {
+            press = (answerPresses[item.id] ?? 0) + 1
+        }
+        answerPresses[item.id] = press
+        let operation = "answer \(item.id) \(String(describing: answer)) \(String(describing: approval))"
         let key = self.key(for: operation)
         // 似た判断待ちへも送る相手は、答える前の顔ぶれで決める（答えると組から消えるため、#711）。
         let targets = mergeForwardOn.contains(item.id) ? mergeNote(for: item)?.sendable ?? [] : []
         if !answerQueue.isEmpty {
             pendingKeys[operation] = nil
-            queueAnswer(item, answer: answer, key: key)
+            queueAnswer(item, answer: answer, approval: approval, key: key)
             holdForward(item, targets: targets)
             await sendQueuedAnswers()
             return true
         }
         do {
-            let updated = try await client.answer(item.id, AnswerRequest(answer: answer, idempotency_key: key, approval: nil))
+            let updated = try await client.answer(item.id, AnswerRequest(answer: answer, idempotency_key: key, approval: approval))
             state?.removeAttention(item.id)
             rollbackRefused.remove(item.id)
             undeliveredAnswers.removeAll { $0.attention == item.id }
@@ -611,7 +634,7 @@ public final class DeckModel {
         } catch DeckClientError.offline(_) {
             // 届いたかもしれないので、同じ鍵で送り直す。
             pendingKeys[operation] = nil
-            queueAnswer(item, answer: answer, key: key)
+            queueAnswer(item, answer: answer, approval: approval, key: key)
             holdForward(item, targets: targets)
             return true
         } catch let error where RollbackGate.needsRollback(error) {
@@ -622,7 +645,11 @@ public final class DeckModel {
         } catch let error where ApprovalRefusal.asksFreshAnswer(error) {
             // 前の中身に答えた鍵は使い回さない。カードを取り直して、答え直してもらう。
             pendingKeys[operation] = nil
-            notice = await freshAnswerReason(for: item.id)
+            let reason = await freshAnswerReason(for: item.id)
+            if answerPresses[item.id] == press {
+                notice = reason
+                freshNotice = reason == ApprovalRefusal.freshAnswerText ? item.id : nil
+            }
             return false
         } catch {
             notice = Self.describe(error)
@@ -638,10 +665,12 @@ public final class DeckModel {
         sendingQueuedAnswers = true
         defer { sendingQueuedAnswers = false }
         while let next = answerQueue.first {
-            var outcome: QueuedAnswerOutcome
+            let press = answerPresses[next.attention]
+            let outcome: QueuedAnswerOutcome
+            var asksFreshAnswer = false
             do {
                 let updated = try await client.answer(
-                    next.attention, AnswerRequest(answer: next.answer, idempotency_key: next.key, approval: nil))
+                    next.attention, AnswerRequest(answer: next.answer, idempotency_key: next.key, approval: next.approval))
                 state?.removeAttention(next.attention)
                 rollbackRefused.remove(next.attention)
                 undeliveredAnswers.removeAll { $0.attention == next.attention }
@@ -651,9 +680,7 @@ public final class DeckModel {
                 return false
             } catch {
                 outcome = QueuedAnswerOutcome.of(error)
-                if ApprovalRefusal.asksFreshAnswer(error) {
-                    outcome = .rejected(reason: await freshAnswerReason(for: next.attention))
-                }
+                asksFreshAnswer = ApprovalRefusal.asksFreshAnswer(error)
             }
             switch outcome {
             case .delivered:
@@ -669,9 +696,18 @@ public final class DeckModel {
                 answerQueue.remove(next.attention, key: next.key)
                 rollbackRefused.insert(next.attention)
                 pendingForwards[next.attention] = nil
-            case .rejected(let reason):
+            case .rejected(var reason):
                 answerQueue.remove(next.attention, key: next.key)
-                pendingForwards[next.attention] = nil
+                // 送っている間に答え直していたら、その答えと一緒に送る相手は残す。
+                if answerPresses[next.attention] == press { pendingForwards[next.attention] = nil }
+                if asksFreshAnswer {
+                    // 取り直しを待つ間に押した答えを一緒に外したり、アプリが終わって断られた答えを送り直したりしないよう、
+                    // 先に外して保存する。
+                    answerQueueStore?.save(answerQueue)
+                    reason = await freshAnswerReason(for: next.attention)
+                    // 待つ間に答え直していたら、前の答えの断りは知らせない。
+                    guard answerPresses[next.attention] == press else { continue }
+                }
                 undeliveredAnswers.removeAll { $0.attention == next.attention }
                 undeliveredAnswers.insert(
                     UndeliveredAnswer(attention: next.attention, title: next.title, label: next.label, reason: reason),
@@ -764,28 +800,59 @@ public final class DeckModel {
             case .failure(let refusal):
                 report.skipped.append(.init(title: title, reason: refusal.reason))
             case .success(let forwarded):
+                // 見ていた版を添える。待っている間に中身が変わっていれば、サービスが断る。
+                let approval: ApprovalRef?
+                do {
+                    approval = try target.approvalRef(for: forwarded)
+                } catch {
+                    report.skipped.append(.init(title: title, reason: ApprovalNotOffered().reason))
+                    continue
+                }
                 do {
                     let updated = try await client.answer(
                         target.id,
-                        AnswerRequest(answer: forwarded, idempotency_key: DeckAPIClient.newIdempotencyKey(), approval: nil))
+                        AnswerRequest(
+                            answer: forwarded, idempotency_key: DeckAPIClient.newIdempotencyKey(), approval: approval))
                     state?.removeAttention(target.id)
                     remember(updated)
                     report.sent += 1
                 } catch {
-                    report.failed.append(.init(title: title, reason: Self.describe(error)))
+                    let reason = ApprovalRefusal.asksFreshAnswer(error)
+                        ? ApprovalRefusal.freshAnswerText : Self.describe(error)
+                    report.failed.append(.init(title: title, reason: reason))
                 }
             }
         }
         forwardReport = report
     }
 
-    /// 届かなかった答えの知らせを消す。
+    /// 判断待ち `id` の「答え直してください」を消す（答え直した、閉じた）。閉じていたなどの、ほかの知らせは残す。
+    private func clearFreshAsk(_ id: AttentionId) {
+        undeliveredAnswers.removeAll { $0.attention == id && $0.reason == ApprovalRefusal.freshAnswerText }
+        if freshNotice == id {
+            if notice == ApprovalRefusal.freshAnswerText { notice = nil }
+            freshNotice = nil
+        }
+    }
+
+    /// ほかで答えた・期限が切れたなどで閉じた判断待ちの「答え直してください」を消す。
+    private func dropClosedFreshAsks() {
+        guard let open = state?.attention else { return }
+        for id in undeliveredAnswers.map(\.attention) + [freshNotice].compactMap({ $0 })
+        where !open.contains(where: { $0.id == id }) {
+            clearFreshAsk(id)
+        }
+    }
+
+    /// 使われなかった答えの知らせを消す。
     public func dismissUndelivered(_ attention: AttentionId) {
         undeliveredAnswers.removeAll { $0.attention == attention }
     }
 
-    private func queueAnswer(_ item: AttentionItem, answer: AttentionAnswer, key: IdempotencyKey) {
-        answerQueue.enqueue(item, answer: answer, key: key, now: Date())
+    private func queueAnswer(
+        _ item: AttentionItem, answer: AttentionAnswer, approval: ApprovalRef?, key: IdempotencyKey
+    ) {
+        answerQueue.enqueue(item, answer: answer, approval: approval, key: key, now: Date())
         answerQueueStore?.save(answerQueue)
     }
 
