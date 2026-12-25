@@ -26,17 +26,18 @@ use std::time::Duration;
 use deck_agent::otel::TraceExport;
 use deck_agent::{
     AgentCheck, AntigravityPrReviewer, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime,
-    DEFAULT_AGENT_CHECK_TIMEOUT, ExecCgroup, PrReviewer, ProcessCliLauncher, ProcessPool,
+    DEFAULT_AGENT_CHECK_TIMEOUT, ExecCgroup, PrReviewer, ProcessCliLauncher, Supervision,
     run_agent_check,
 };
 use deck_api::HostId;
 use deck_service::{
-    ApiToken, ClientAddr, ClientAddressListener, CloneSettings, CloudAccess, CommandLauncher,
-    DeckClones, Deps, Devices, DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor,
-    LocalLinuxHost, MergeQueue, PREVIEW_FEATURE, PROXY_V1_FEATURE, ProjectRegistry, RepoRules,
-    SecondReview, Service, Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity,
-    Workspaces, check_harnesses, cloud_router, examine_config, has_refusal, hold_service_lock,
-    mcp_router, router_with_web, spawn_background, spawn_preview_proxy,
+    ApiToken, ClientAddr, ClientAddressListener, CloneSettings, CloudAccess, CodexPort,
+    CommandLauncher, DeckClones, Deps, Devices, DiffPlaces, DuetGateway, FileConfig,
+    HARNESS_FEATURE, HostMonitor, LocalLinuxHost, MergeQueue, PREVIEW_FEATURE, PROXY_V1_FEATURE,
+    ProjectRegistry, RepoRules, SecondReview, Service, Shell, SlackAccess, SystemClock,
+    SystemDeployer, TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config,
+    has_refusal, hold_service_lock, mcp_router, pooled_runtime, router_with_web, spawn_background,
+    spawn_preview_proxy,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubBranchCi, GitHubIssueWriter,
@@ -189,6 +190,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else {
             eprintln!("deck-service: {line}");
         }
+    }
+    // Codex を使う設定（設定の隣の codex.json、#90）。読めなければ、確かめるときは断り、起動するときは Codex を
+    // 使わずに続ける（下の `CodexPort::open`）。
+    let codex_settings = deck_service::load_codex(Path::new(path));
+    match &codex_settings {
+        Err(error) if check => return Err(error.clone().into()),
+        Ok(Some(settings)) => {
+            if !settings.ignored.is_empty() {
+                eprintln!(
+                    "deck-service: {} の知らない欄を読み飛ばした: {}",
+                    deck_service::CODEX_FILE,
+                    settings.ignored.join("、")
+                );
+            }
+            if check {
+                println!("{}", settings.describe_binary());
+            }
+        }
+        Ok(None) | Err(_) => {}
     }
     // bot が作っているアプリの画面を開く道具（data_dir の screen.json、#1225）。起動するときに読めなければ、
     // 使わずに続ける（下の `enable_screen`）。
@@ -413,16 +433,38 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // #773：すべての実行を開始時に登録する停止ポート。起動世代は Service が決めてから合わせる。
     let stop_port = deck_agent::StopPort::new(0);
     stop_port.set_first_run_record(|| Err("起動の途中".into()));
+    let codex = CodexPort::open(
+        &codex_settings,
+        standby,
+        config.pool_limits(),
+        match exec.exec_root() {
+            Some(_) => Supervision::ExecutionUnit,
+            None => Supervision::ProcessWide,
+        },
+        &settings.data_dir,
+    );
+    if let CodexPort::Refused(why) = &codex {
+        eprintln!("deck-service: Codex は使えない: {why}");
+    }
+    let codex = match &codex {
+        CodexPort::Ready(desk) => {
+            let launcher = ProcessCliLauncher::with_executor(Arc::new(desk.executor()))
+                .with_exec_cgroup(&exec);
+            Some(ClaudeRuntime::new(launcher, host.clone()).with_stop_port(stop_port.clone()))
+        }
+        CodexPort::Off | CodexPort::Refused(_) => None,
+    };
     let bot_host = Arc::new(LocalLinuxHost::new(config.host_id.clone(), exec));
     let idea_judge_dir = draft_dir.join("idea-judge");
     let idea_materials = GitHubSource::new(catalog.clone()).with_accounts(gh_accounts.clone());
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
-        runtime: Box::new(ProcessPool::new(
+        runtime: pooled_runtime(
             ClaudeRuntime::new(launcher, host.clone()).with_stop_port(stop_port.clone()),
+            codex,
             config.pool_limits(),
             host.clone(),
-        )),
+        ),
         work_source: Arc::new(
             GitHubSource::new(catalog.clone()).with_accounts(gh_accounts.clone()),
         ),

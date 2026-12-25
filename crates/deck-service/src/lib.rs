@@ -32,6 +32,7 @@ mod base;
 mod client_addr;
 mod clones;
 mod cloud;
+mod codex_setup;
 mod config;
 mod coordinator;
 mod devices;
@@ -82,6 +83,8 @@ pub use config::{
     SECOND_REVIEW_FILE, SecondReviewSettings, load_claude_accounts, load_claude_prices,
     load_second_review,
 };
+// Codex を使う設定（設定の隣の codex.json、#90）。
+pub use codex_setup::{CODEX_FILE, CodexPort, CodexSettings, load_codex, pooled_runtime};
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
 pub use harness::{

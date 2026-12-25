@@ -15,7 +15,7 @@ used() { # <版> <ファイル> <中身>
 }
 unused() { [ ! -e "$DECK_HOME/releases/$1/$2" ] || fail "$1 に $2 がある"; }
 mode() { [ "$(stat -c %a "$DECK_HOME/releases/new/$1")" = "$2" ] || fail "$1 の権限が $(stat -c %a "$DECK_HOME/releases/new/$1")"; }
-all="agent-traces-off claude-accounts.json claude-prices.json github-identities.json second-review.json work-autonomy.json"
+all="agent-traces-off claude-accounts.json claude-prices.json codex.json github-identities.json second-review.json work-autonomy.json"
 
 # 1つもなければ、何も写さず、何も言わない。
 scene none
@@ -34,8 +34,11 @@ chmod 644 "$DECK_HOME/claude-accounts.json"
 chmod 400 "$DECK_HOME/claude-prices.json"
 mv "$DECK_HOME/second-review.json" "$DECK_HOME/data/elsewhere"
 ln -s "$DECK_HOME/data/elsewhere" "$DECK_HOME/second-review.json"
+mkdir -p "$DECK_HOME/data/codex-home/default"
+echo secret >"$DECK_HOME/data/codex-home/default/auth.json"
 : >"$FAKE/log"
 run preflight new || fail "preflight が通らない"
+! grep -q "^写し codex-home" "$FAKE/log" || fail "Codex の認証を写した"
 grep -qx "隣 new 待機: $all" "$FAKE/log" || fail "preflight で読めない"
 unused new claude-accounts.json
 run switch new || fail "切り替えられない"

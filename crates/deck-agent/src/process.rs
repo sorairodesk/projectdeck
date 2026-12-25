@@ -2703,6 +2703,8 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
                 required_capabilities: Vec::new(),
                 inputs: None,
             };
+            let shown = format!("{prepared:?}");
+            assert!(shown.contains("CODEX_HOME") && !shown.contains("/ch"));
             let mut child = launcher.launch_prepared(&spec, &prepared).unwrap().stdin;
             child.release().unwrap();
             let (args, mut received, cwd) = received(dir.path(), child);

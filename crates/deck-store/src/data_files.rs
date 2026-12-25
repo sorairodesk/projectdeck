@@ -144,6 +144,8 @@ pub const NOT_COPIED: &[&str] = &[
     // 端末に入る SSH の鍵（devices の identity_file・known_hosts の置き場所）。鍵は写しに入れない。
     // なくしたら鍵を作り直して端末に登録し直す。
     "ssh",
+    // Codex のフォルダ（#90）。認証が入るので写しに入れない。設定は起動のたびに書き直す。
+    "codex-home",
     // `deck-service --agent-check` の使い捨ての作業フォルダ。
     "agent-check",
     // Claude のアカウントの枠切れの記録（#683）。なくしても、全部使えるものとして始め、次の枠切れで

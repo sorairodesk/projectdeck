@@ -42,9 +42,9 @@
 
 サービスは、設定の欄にしていない決まりを、読んだ `config.json` と同じフォルダのファイルから読みます。本番では `DECK_HOME/config.json` の隣に置きます。`releases/<版>/` に直に置くと、次の版では使われません。
 
-`claude-accounts.json`・`claude-prices.json`・`second-review.json`・`github-identities.json`・`work-autonomy.json`・`agent-traces-off`（空のファイル）
+`claude-accounts.json`・`claude-prices.json`・`second-review.json`・`github-identities.json`・`work-autonomy.json`・`codex.json`・`agent-traces-off`（空のファイル）
 
-- **進めるとき**（`switch`・`auto`）と **`preflight`**：この6つだけを、版の設定の隣へ写します。`DECK_HOME` から消したものは、版のフォルダからも消します。置いたり書き換えたりした中身が効くのは、次に版を切り替えたときです。
+- **進めるとき**（`switch`・`auto`）と **`preflight`**：この7つだけを、版の設定の隣へ写します。`DECK_HOME` から消したものは、版のフォルダからも消します。置いたり書き換えたりした中身が効くのは、次に版を切り替えたときです。
 - **戻すとき**（`rollback`）：戻す版のフォルダにあるファイルをそのまま使い、写しも消しもしません（`config.json` と同じ。新しい書き方を古い版が読めず、起動しないのを避けるため）。今の `DECK_HOME` と違うものは、名前だけを注意に出します（`auto` が戻したときは、知らせにも書きます）。
 - **すぐ効かせる・すぐ止める**：起動し直しただけでは、版のフォルダの写しが読まれます。`DECK_HOME` のファイルを変える（消す）のと同じことを、`releases/<今の版>/` の中でもします。次に `releases/<今の版>/bin/deck-service --check releases/<今の版>/config.json` が 0 で終わるのを見てから（書き間違いがあると、起動を断って本番が止まったままになる）、`systemctl --user restart deck-service@<今の版>` で起動し直します。切り替えと違って待たないので、動いている作業は割り込まれ、起動のあとに続きを頼みます（bot の停止中とリポジトリの保護中の作業は、解けたあと）。まだ始まっていない会話の最初の指示は消えます。
 - 前の版へ `rollback` でなく `switch` で移ると、その版が前に使ったファイルは、今の `DECK_HOME` の中身に替わります。
@@ -207,6 +207,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `chat/`・`drafts/`・`reviews/`・`judges/` | 写さない | 使い捨ての claude の作業フォルダ。会話の記録と保存先に残る |
 | `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
+| `codex-home/` | 写さない | Codex の認証と設定（まだ作らない。[Codex を使う設定](settings.md#codex-を使う設定まだ使えない)）。認証は写しに入れない。なくしたらログインし直す |
 | `ssh/` | 写さない | 端末に入る SSH の鍵。鍵は写しに入れない。なくしたら作り直して端末に登録し直す |
 | `backups/` | 写さない | 移行の前の写しの置き場所 |
 | `screen.json`・`mcp-launch/`・`screen-browsers/`・`screen-photos/` | 写さない | [bot が作っているアプリの画面を開く道具](security.md#bot-が作っているアプリの画面を開く道具任意既定は使わない)の設定、起動ごとの MCP の設定、ブラウザの使い捨てのフォルダ、残した写真。写しから作った Deck で、知らないうちにブラウザを動かさない。写真は撮り直せて、秘密が写ることがある |

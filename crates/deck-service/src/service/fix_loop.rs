@@ -279,6 +279,8 @@ impl PrLoop {
         }
         // 同じ head をもう一度（送れずに送り直すときなど）。数えずに同じ回として知らせる。
         if self.last_head.as_deref() == Some(head) && self.rounds > 0 {
+            // 守りの間に空にした時刻（`sweep_fix_loops`）は、知らせ直すときから測る。
+            self.first_at.get_or_insert(now);
             return Step::Tell(self.rounds);
         }
         let failed = failed.map(normalize);
@@ -906,6 +908,23 @@ mod tests {
             Step::Quiet
         );
         assert!(record.counted("e5"));
+    }
+
+    /// 守りの間に時計を空にした後は、同じ head を知らせ直すときから測る。
+    #[test]
+    fn telling_the_same_head_again_restarts_an_emptied_clock() {
+        let mut record = PrLoop::default();
+        record.on_failure("a1", names(&["a1"]), T, &settings());
+        record.first_at = None;
+        let later = T + 86_400;
+        for (after, step) in [(0, Step::Tell(1)), (3_000, Step::Tell(1))] {
+            let again = record.on_failure("a1", names(&["a1"]), later + after, &settings());
+            assert_eq!(again, step);
+        }
+        assert_eq!(
+            record.on_failure("b2", names(&["b2"]), later + 3_601, &settings()),
+            Step::Stop(vec![StopReason::Time])
+        );
     }
 
     #[test]
