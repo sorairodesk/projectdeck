@@ -122,6 +122,7 @@ use super::executor_guard::{cannot_resume, takes_no_messages};
 use super::merge_queue::notices::repo_key;
 use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
+use super::restart_record::ended_by_restart;
 use super::todo_notice::BUSY_LIMIT;
 use super::{
     Service, dot_questions, is_ended, lock, measurement, subagent_watch, track_order, tracks,
@@ -1058,11 +1059,15 @@ impl StallWatch {
                 None if idle.waited(failed_at, now) >= FAILED_NOTICE_SECS => {
                     self.keep_reported(track, StallKind::Session, key, plan);
                     self.file.failed.insert(session.id.clone(), now);
+                    let (ended, kind) = match ended_by_restart(session) {
+                        true => ("Deck の再起動で終わったまま", "Codex の"),
+                        false => ("失敗で終わったまま", "失敗で終わった"),
+                    };
                     plan.dot_notices.push((
                         track.project.clone(),
                         format!(
-                            "{WORKER_NOTICE}作業セッション「{name}」（ID {}）が失敗で終わったまま、\
-                             Track「{}」（Track {}）の作業が止まっています。失敗で終わったセッションは\
+                            "{WORKER_NOTICE}作業セッション「{name}」（ID {}）が{ended}、\
+                             Track「{}」（Track {}）の作業が止まっています。{kind}セッションは\
                              続きから再開できないので、続けるなら start_track_session でこの Track の作業を\
                              始め直してください。始め直せない理由があれば、ask_user で利用者に伝えてください。",
                             session.id, track.title, track.id
@@ -3898,6 +3903,33 @@ mod tests {
             "{:?}",
             plan.stalls
         );
+    }
+
+    /// 再起動で終わった Codex は、失敗と呼ばずに、始め直すよう知らせる（#90）。
+    #[test]
+    fn codex_ended_by_a_restart_is_not_called_a_failure() {
+        let mut ended = session("s1", SessionState::Failed);
+        super::super::restart_record::handled(
+            &mut ended,
+            at(0),
+            deck_api::RestartAction::Left,
+            super::super::restart_record::reason::EXECUTOR_GONE,
+        );
+        let state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![ended],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.moved.insert(SessionId("s1".into()), at(0));
+        let plan = world.plan(&mut StallWatch::default(), &state, at(3600));
+        let text = &plan.dot_notices[0].1;
+        assert!(
+            text.contains("Deck の再起動で終わったまま") && text.contains("start_track_session"),
+            "{text}"
+        );
+        assert!(!text.contains("失敗"), "{text}");
     }
 
     #[test]

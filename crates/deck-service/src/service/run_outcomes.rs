@@ -57,6 +57,7 @@ use deck_store::{DeckStore, StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::costs::micro_usd;
+use super::restart_record::ended_by_restart;
 use super::tracks::track_session_ids;
 use super::{Service, lock};
 
@@ -671,7 +672,8 @@ fn settle_lines(
                 session: session.id.clone(),
                 kind: kind.clone(),
                 outcome: match session.state {
-                    SessionState::Failed => RunOutcome::Failed,
+                    // 再起動で終わった Codex は、作業の失敗ではない（#90）。
+                    SessionState::Failed if !ended_by_restart(session) => RunOutcome::Failed,
                     _ => outcome,
                 },
                 track_outcome: outcome,

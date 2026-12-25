@@ -135,6 +135,14 @@ pub fn share(part: u32, whole: u32) -> String {
     format!("{percent}%（{part}）")
 }
 
+/// 測れない実行役の値は「不明」にする。
+fn measured(row: &RunTallyRow, text: String) -> String {
+    match row.measured() {
+        true => text,
+        false => "不明".to_owned(),
+    }
+}
+
 /// 表の行。種類の順、同じ種類の中は件数の多い順。
 pub fn rows(table: &RunTallyTable) -> Vec<TallyRow> {
     let mut rows: Vec<&RunTallyRow> = table.rows.iter().collect();
@@ -172,8 +180,8 @@ pub fn rows(table: &RunTallyTable) -> Vec<TallyRow> {
                 reverted: share(row.reverted, row.runs),
                 abandoned: share(row.abandoned, row.runs),
                 failed: share(row.failed, row.runs),
-                cost: usd(row.median_cost_micro_usd),
-                time: duration_text(row.median_active_ms),
+                cost: measured(row, usd(row.median_cost_micro_usd)),
+                time: measured(row, duration_text(row.median_active_ms)),
                 thin: row.thin,
             }
         })
@@ -313,6 +321,19 @@ mod tests {
         assert!(rows[2].thin);
         assert_eq!(status_line(&table, TallyPeriod::All), None);
         assert_eq!(status_line(&table, TallyPeriod::Week), None);
+    }
+
+    #[test]
+    fn an_unmeasured_executor_shows_no_cost_or_time() {
+        let table = RunTallyTable {
+            recording: true,
+            rows: vec![row("implement", Some("codex_app_server"), 6)],
+        };
+        let rows = rows(&table);
+        assert_eq!(
+            (rows[0].cost.as_str(), rows[0].time.as_str()),
+            ("不明", "不明")
+        );
     }
 
     #[test]

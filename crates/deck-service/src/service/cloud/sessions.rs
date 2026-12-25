@@ -363,7 +363,10 @@ impl Service {
             .iter()
             .find_map(|project| seen.chosen.get(project).cloned().flatten());
         let owned = matches!(session.ownership, Ownership::Owned(_));
-        let account = if owned {
+        let account = if session.provider == Provider::Codex {
+            // Codex は Claude のアカウントを使わない。
+            None
+        } else if owned {
             match self.recorded_account(&session.id) {
                 Ok(RecordedAccount::Named(name)) => Some(name),
                 Ok(RecordedAccount::DefaultLogin) => None,

@@ -81,6 +81,16 @@ pub struct RunTallyRow {
     pub thin: bool,
 }
 
+/// 費用と所要時間をまだ測れない実行役の名前（Codex、#90）。
+const UNMEASURED_EXECUTOR: &str = "codex_app_server";
+
+impl RunTallyRow {
+    /// 費用と所要時間の中央値が、測ったものか。測れない実行役の 0 を、ただで一瞬と読ませないため。
+    pub fn measured(&self) -> bool {
+        self.executor.as_deref() != Some(UNMEASURED_EXECUTOR)
+    }
+}
+
 /// 振り分けの提案のパス（#247 の④）。読み取りだけ。
 pub const MODEL_SUGGESTION_PATH: &str = "/v2/model-suggestion";
 

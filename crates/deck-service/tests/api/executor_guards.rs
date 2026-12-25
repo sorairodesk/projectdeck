@@ -679,7 +679,8 @@ async fn the_dot_is_not_told_that_a_guarded_session_can_be_resumed() {
     assert!(resumable("claude"));
 }
 
-/// サービスを止めても、Codex に続きを頼む記録は残さない。終わったものは終わったまま。
+/// サービスを止めても、Codex に続きを頼む記録は残さない。途中で切ったものは、落ちたときと同じ終わりにして、どれにも
+/// 終わったわけを残す。先に終わっていたものは変えない。
 #[tokio::test]
 async fn a_shutdown_never_asks_codex_to_continue() {
     for state in [
@@ -690,16 +691,17 @@ async fn a_shutdown_never_asks_codex_to_continue() {
         SessionState::Failed,
     ] {
         let place = Place::new();
-        let id = {
+        let (id, why) = {
             let (h, _port) = place.start(&host("b1", ExecMode::Ready, A, 10));
             let id = start_in_work_dir(&h, "k").await.unwrap().session.id;
             h.emit(vec![
                 DeckEvent::SessionUpdated(codex(&id.0, WORK_DIR, state)),
                 DeckEvent::AttentionOpened(permission("p", &id.0)),
             ]);
-            let closed = match state {
-                SessionState::Failed => state,
-                _ => SessionState::Done,
+            let (closed, expected, told) = match state {
+                SessionState::Failed => (state, state, false),
+                SessionState::Idle => (SessionState::Done, SessionState::Done, true),
+                _ => (SessionState::Done, SessionState::Failed, true),
             };
             {
                 let mut runtime = h.runtime.0.lock().unwrap();
@@ -708,9 +710,12 @@ async fn a_shutdown_never_asks_codex_to_continue() {
                 runtime.on_close.insert(id.clone(), vec![ended]);
             }
             h.service.shutdown();
-            let kept = saved(&h, &id.0).await.state;
-            assert_eq!(kept, closed, "{state:?}");
-            id
+            let kept = saved(&h, &id.0).await;
+            assert_eq!(kept.state, expected, "{state:?}");
+            let why = kept.restart_handling.map(|handled| handled.reason);
+            let gone = why.as_deref().is_some_and(|why| why.contains("終わった"));
+            assert_eq!(gone, told, "{state:?} {why:?}");
+            (id, why)
         };
         let (h, _port) = place.start(&seeing(ProcessState::Ended, TreeState::Gone));
         let paused = saved(&h, &id.0).await.paused_for_update;
@@ -722,7 +727,7 @@ async fn a_shutdown_never_asks_codex_to_continue() {
         assert!(h.launched().is_empty(), "{state:?}");
         assert!(h.sent().is_empty(), "{state:?}");
         let handled = saved(&h, &id.0).await.restart_handling;
-        assert_eq!(handled, None, "{state:?}");
+        assert_eq!(handled.map(|handled| handled.reason), why, "{state:?}");
     }
 }
 

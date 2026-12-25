@@ -29,6 +29,8 @@ use super::*;
 
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
 pub(super) const DOT_WRITE_PREFIX: &str = "dot-write:";
+/// Codex の会話が残っている作業を、bot が重ねて始めようとしたとき。
+const CODEX_AT_WORK: &str = "この作業は、まだ終わっていない Codex の会話が持っている。発言を送れないので、重ねて始めない。続けるか終わらせるかを ask_user で利用者に聞く";
 
 pub(crate) fn is_dot_write(id: &AttentionId) -> bool {
     id.0.starts_with(DOT_WRITE_PREFIX)
@@ -1079,6 +1081,10 @@ impl Service {
                     _ => return Err(invalid("Issue が複数あるので、repo と issue を指定する")),
                 };
                 let work = work_of(&state, track, item)?.work.clone();
+                // 必ず断られる開始を、利用者に許可させない。
+                if self.codex_at_work(&state, &track.id, &work) {
+                    return Err(conflict(CODEX_AT_WORK));
+                }
                 let clarified = args
                     .clarify
                     .map(|clarify| {
@@ -1765,6 +1771,11 @@ impl Service {
                     .find(|item| item.number() == work.issue && same_repo(item.repo(), &work.repo))
                     .ok_or_else(|| conflict("Track からその Issue が外れている"))?;
                 let work = work_of(&state, track, item)?.work.clone();
+                // 送れない会話の横で始めると、同じ作業が2つ動く（自動の開始は、終わるのを待つ。#90）。
+                // 承認を待つ間に始まっていることもあるので、頼まれたときに続けて、もう一度見る。
+                if self.codex_at_work(&state, &track.id, &work) {
+                    return Err(conflict(CODEX_AT_WORK));
+                }
                 let targets = vec![
                     BindingTarget::Work(work.clone()),
                     BindingTarget::Track(track.id.clone()),

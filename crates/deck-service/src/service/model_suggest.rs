@@ -36,6 +36,8 @@ pub(crate) fn suggest(
     let mut candidates: Vec<Candidate<'_>> = rows
         .iter()
         .filter(|row| row.kind == kind && row.runs >= RUN_TALLY_THIN_RUNS)
+        // 費用を測れない実行役を、安いとして勧めない（bot が選べる実行役でもない。#90）。
+        .filter(|row| row.measured())
         .filter_map(|row| {
             let model = row.model.as_deref()?;
             Some(Candidate {
@@ -386,6 +388,17 @@ mod tests {
         assert!(answer.note.contains("件数が足りない"), "{}", answer.note);
         let quiet = suggest(&[], "implement", None, false);
         assert!(quiet.note.contains("記録していない"), "{}", quiet.note);
+    }
+
+    /// 費用を測れない Codex を、ただで済むものとして勧めない。
+    #[test]
+    fn an_unmeasured_executor_is_not_suggested() {
+        let mut codex = row("codex-model", 20, 20, 0);
+        codex.executor = Some("codex_app_server".into());
+        assert_eq!(pick(&[codex.clone()]).pick, None);
+        let answer = pick(&[codex, row("opus", 12, 9, 2)]);
+        assert_eq!(answer.pick.unwrap().model, "opus");
+        assert_eq!(answer.explore, None);
     }
 
     #[test]

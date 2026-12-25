@@ -47,6 +47,7 @@ pub(super) mod reason {
     pub(crate) const ASKED_DOT: &str = "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。dot には止まったことだけ知らせた";
     pub(crate) const CRASHED_ASKED: &str = "前のサービスが落ちた。権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした";
     pub(crate) const EXECUTOR_GUARDED: &str = "Deck の再起動で止まった。前の Codex がまだ終わったと確かめられないので、作業フォルダは使わせない。確かめられたら終わりにする（PC を再起動すると確かめられる）";
+    // 次の2つは、保存した文で見分ける（[`super::ended_by_restart`]）。変えるなら、前の文も残す。
     pub(crate) const EXECUTOR_GONE: &str = "Deck の再起動で終わった。Codex の会話は起こし直せない";
     pub(crate) const EXECUTOR_ELSEWHERE: &str =
         "別の PC で動いていたので、終わりにした。Codex の会話は起こし直せない";
@@ -65,6 +66,15 @@ pub(super) fn handled(
         action,
         reason: reason.into(),
     });
+}
+
+/// Deck の再起動で終わった、起こし直せない会話か（Codex）。作業そのものの失敗と分けるため。
+pub(super) fn ended_by_restart(session: &AgentSession) -> bool {
+    let handling = session.restart_handling.as_ref();
+    is_ended(session.state)
+        && handling.is_some_and(|handling| {
+            [reason::EXECUTOR_GONE, reason::EXECUTOR_ELSEWHERE].contains(&handling.reason.as_str())
+        })
 }
 
 /// `session` に、開いている「作業を再開するか」の判断待ちがあるか。
