@@ -261,6 +261,18 @@ async fn a_failure_while_receiving_never_doubles_a_message() {
     }
 }
 
+/// 手の空いた Codex へ送ったら、定期の取り出しを待たずに、会話が「作業中」と見える。
+#[tokio::test]
+async fn a_conversation_is_working_as_soon_as_a_message_is_handed_over() {
+    let disk = Disk::new("send-working");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    world.silent(true);
+    d.say(&id, "a").unwrap();
+    assert_eq!(d.session(&id).await.state, SessionState::Working);
+    assert_eq!(d.rows(&id), [row("a", Some("sending"))]);
+}
+
 /// 返事を待っている間は、書き直しも取り消しもできない。受け付けられた後は、もうない。
 #[tokio::test]
 async fn a_message_being_handed_over_cannot_be_changed() {

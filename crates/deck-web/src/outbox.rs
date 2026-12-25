@@ -8,6 +8,8 @@
 //! 押した順に同じ鍵で送り直す（#219）。つながったあとに断られたものは失敗として欄に残し、理由を出す。
 //! 待っている文は手元（ページ）にだけ置き、端末には保存しない。ページを閉じると消える。
 
+pub mod marked;
+
 use std::collections::VecDeque;
 
 use deck_api::{AttachmentId, IdempotencyKey, QueuedMessage, QueuedMessageId};
@@ -43,6 +45,11 @@ impl Fetches {
     pub fn ask(&mut self) -> u64 {
         self.asked += 1;
         self.asked
+    }
+
+    /// 次に出す要求の番号。今より後に頼んだ応答かを見分けるのに使う。
+    pub fn upcoming(&self) -> u64 {
+        self.asked + 1
     }
 
     /// 応答を当ててよいか。当てた応答より古い要求のものは当てない。
