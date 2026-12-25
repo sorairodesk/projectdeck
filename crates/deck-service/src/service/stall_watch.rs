@@ -118,6 +118,7 @@ use serde::{Deserialize, Serialize};
 use super::attention_stale::{is_open, unneeded};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
+use super::executor_guard::cannot_resume;
 use super::merge_queue::notices::repo_key;
 use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
@@ -1305,7 +1306,11 @@ impl StallWatch {
             let resumable = work
                 .iter()
                 .rev()
-                .find(|s| !is_ended(s.state) && matches!(s.ownership, Ownership::Owned(_)))
+                .find(|s| {
+                    !is_ended(s.state)
+                        && !cannot_resume(s)
+                        && matches!(s.ownership, Ownership::Owned(_))
+                })
                 .copied();
             let last = resumable.or_else(|| work.last().copied());
             let detail = left_detail(last, resumable.is_some(), &pr);
@@ -4251,6 +4256,31 @@ mod tests {
             Plan::default()
         );
         assert!(watch.file.left.is_empty() && watch.file.left_told.is_empty());
+    }
+
+    /// 起こし直せない Codex の会話には、送るように案内しない（#90）。
+    #[test]
+    fn a_left_track_is_not_sent_to_a_conversation_that_cannot_resume() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![
+                session("claude", SessionState::Unknown),
+                session("codex", SessionState::Unknown),
+            ],
+            bindings: vec![bind("claude", "a"), bind("codex", "a")],
+            ..StoredState::default()
+        };
+        state.sessions[1].provider = Provider::Codex;
+        let told = |state: &StoredState| {
+            let world = World::new();
+            let mut watch = StallWatch::default();
+            world.plan(&mut watch, state, at(0));
+            let mut plan = world.plan(&mut watch, state, at(30 * 60));
+            plan.dot_notices.remove(0).1
+        };
+        assert!(told(&state).contains("ID claude"), "{}", told(&state));
+        state.sessions.remove(0);
+        assert!(!told(&state).contains("ID codex"), "{}", told(&state));
     }
 
     #[test]

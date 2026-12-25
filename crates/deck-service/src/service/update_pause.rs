@@ -440,6 +440,10 @@ impl Service {
             if session.role != Some(SessionRole::Work) || !held.contains(id) {
                 continue;
             }
+            // Codex の会話は起こし直せないので、続きを頼まない（#90）。
+            if session.provider == Provider::Codex {
+                continue;
+            }
             let view = runtime.pause_view(id);
             let known = view.is_some();
             let view = view.unwrap_or_default();

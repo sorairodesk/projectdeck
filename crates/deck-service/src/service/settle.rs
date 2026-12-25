@@ -139,6 +139,7 @@ impl Service {
                 || pending(&session.id)
                 || queued(&session.id)
                 || previous_process_running(session)
+                || self.guards_session(&session.id)
         });
         for id in done {
             let Some(mut session) = state.sessions.iter().find(|s| s.id == id).cloned() else {

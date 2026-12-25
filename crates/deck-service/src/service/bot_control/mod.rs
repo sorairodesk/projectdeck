@@ -34,6 +34,7 @@ pub(crate) mod state;
 mod tools;
 mod writes;
 
+pub(in crate::service) use boots::LeftBehind;
 pub(crate) use issuance::{IssueResult, IssueTarget, IssueTicket};
 pub use ops::BotActor;
 pub(crate) use ops::{BotRuntime, Opening};

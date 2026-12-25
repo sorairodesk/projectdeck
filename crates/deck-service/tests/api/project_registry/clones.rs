@@ -272,6 +272,7 @@ async fn work_folders_are_made_from_the_current_clones() {
     let hint = WorkHint {
         title: Some("First task"),
         pr: None,
+        guarded: &[],
     };
     let workspaces = clones.workspaces(&base);
     let folder = workspaces

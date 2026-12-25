@@ -261,6 +261,10 @@ impl Service {
                     eprintln!("deck-service: フックの承認を記録できない: {error}");
                     return;
                 }
+                // 前の Codex が残っているかもしれなければ触らない。次にこのフォルダで起こすときに用意する（#90）。
+                if self.is_guarded(&worktree) {
+                    return;
+                }
                 if let Err(error) = hooks::sync_commit_shims(&worktree) {
                     eprintln!(
                         "deck-service: {} のコミットのフックを用意できない: {error}",
@@ -413,6 +417,36 @@ mod tests {
         );
         let digest = hooks::declared(&repo).unwrap().unwrap().digest;
         assert!(!hooks::is_approved(&repo, &digest));
+    }
+
+    /// 前の Codex が残っているかもしれないフォルダでは、承認だけを残して何も動かさない。守りが解けた後に起こすと、
+    /// 動かす（#90）。
+    #[test]
+    fn an_approval_over_a_guarded_folder_waits_for_the_next_start() {
+        let home = tempfile::tempdir().unwrap();
+        let places = tempfile::tempdir().unwrap();
+        let repo = places.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::create_dir_all(repo.join(".deck")).unwrap();
+        let json = r#"{"setup": ["echo one >> marks"], "pre-commit": ["true"]}"#;
+        std::fs::write(repo.join(hooks::HOOKS_FILE), json).unwrap();
+        let service = service(home.path());
+        let session = work_session(&service, &repo);
+        service.start_worktree_setup(&session, &repo);
+        let asks = hook_asks(&service);
+        super::super::executor_guard::tests::guard(&service, &repo);
+        approve_answer(&service, &asks[0].id, "k1");
+        let digest = hooks::declared(&repo).unwrap().unwrap().digest;
+        assert!(hooks::is_approved(&repo, &digest));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!repo.join("marks").exists());
+        assert!(!repo.join(".git").join(hooks::SHIM_DIR).exists());
+
+        lock(&service.executor_guards).clear();
+        service.start_worktree_setup(&session, &repo);
+        assert!(wait_for(&repo.join("marks")));
+        assert!(repo.join(".git").join(hooks::SHIM_DIR).exists());
     }
 
     /// コミットのフックだけの中身も承認を聞き、承認したら shim を書く。中身が変わったら聞き直し、

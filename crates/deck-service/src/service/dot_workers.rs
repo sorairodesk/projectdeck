@@ -960,9 +960,16 @@ impl Service {
         let Ok(state) = lock(&self.inner).store.state() else {
             return;
         };
+        // Codex の会話は起こし直せないので、続きを頼まない（#90）。
+        let wanted_of = |s: &AgentSession, wanted: &dyn Fn(&AgentSession) -> bool| {
+            s.provider != Provider::Codex && wanted(s)
+        };
         let pick = |wanted: &dyn Fn(&AgentSession) -> bool| -> Vec<SessionId> {
             held.iter()
-                .filter(|id| state.sessions.iter().any(|s| &s.id == *id && wanted(s)))
+                .filter(|id| {
+                    let mut sessions = state.sessions.iter();
+                    sessions.any(|s| &s.id == *id && wanted_of(s, wanted))
+                })
                 .cloned()
                 .collect()
         };

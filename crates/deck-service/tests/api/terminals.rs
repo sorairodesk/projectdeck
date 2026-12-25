@@ -39,7 +39,10 @@ async fn deck_off() -> Deck {
 }
 
 async fn deck_in(h: Harness) -> Deck {
-    let worktree = tempfile::tempdir().unwrap();
+    deck_at(h, tempfile::tempdir().unwrap()).await
+}
+
+async fn deck_at(h: Harness, worktree: tempfile::TempDir) -> Deck {
     let data = tempfile::tempdir().unwrap();
     h.service
         .enable_session_diff(deck_service::DiffPlaces {
@@ -1454,4 +1457,17 @@ async fn stopping_the_bot_leaves_the_terminals_open() {
     let mut again = Screen::attach(addr, &terminal.id, By::Bearer, None, None).await;
     again.type_in("echo sa''me-$kept\n").await;
     again.until("same-before").await;
+}
+
+/// 前の Codex が残っているかもしれないフォルダでは、終わったと確かめるまで開けない（#90）。
+#[tokio::test]
+async fn a_guarded_folder_opens_no_terminal() {
+    use crate::executor_guards::{Guarded, assert_guarded};
+    let worktree = tempfile::tempdir().unwrap();
+    let (guard, h) = Guarded::on(&worktree.path().to_string_lossy());
+    let deck = turned_on(deck_at(h, worktree).await).await;
+    assert_guarded(deck.open(By::Bearer).await).await;
+    guard.lift(&deck.h);
+    let id = deck.opened(By::Bearer).await.id;
+    deck.close(By::Bearer, &id).await;
 }

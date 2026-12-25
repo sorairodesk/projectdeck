@@ -136,7 +136,7 @@ impl Service {
             let state = lock(&self.inner).store.state()?;
             Chosen::saved(&state.agent_settings, &SettingsTarget::Session(id.clone()))
         };
-        self.ensure_dir_not_restoring(&cwd)?;
+        self.ensure_dir_free(&cwd)?;
         let start = StartFrom::Resume(id.clone());
         let mut spec = launch_spec(SessionRole::Chat, cwd.into(), start, None);
         // スレッドの会話は、利用者の発言で起こす。

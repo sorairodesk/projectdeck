@@ -566,7 +566,7 @@ impl Service {
                 why: RefuseReason::Place,
                 error,
             })?;
-        self.ensure_dir_not_restoring(&place.dir.to_string_lossy())
+        self.ensure_dir_free(&place.dir.to_string_lossy())
             .map_err(not_now)?;
 
         let mut open = lock(&terminals.open);

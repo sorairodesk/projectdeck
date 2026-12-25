@@ -38,6 +38,7 @@ use deck_api::{
 use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, SystemRunner};
 
 use crate::WorkHint;
+use crate::service::executor_guard::refuse_guarded;
 
 pub(crate) mod hooks;
 pub(crate) mod preview;
@@ -319,6 +320,7 @@ impl Workspaces {
             return Err(format!("owner {} はフォルダ名にできない", work.repo.owner));
         }
         let path = self.work_path(work);
+        refuse_guarded(hint.guarded, &path)?;
         let shell = &self.shell;
         if shell.exists(&path)? {
             let ours = common_dir(shell, repo)?;
@@ -334,6 +336,7 @@ impl Workspaces {
         if shell.exists(&legacy)?
             && common_dir(shell, &legacy).ok() == Some(common_dir(shell, repo)?)
         {
+            refuse_guarded(hint.guarded, &legacy)?;
             return Ok(legacy);
         }
         let gh_dir = self.gh_accounts.config_dir(&work.repo.owner);
@@ -592,6 +595,7 @@ impl Workspaces {
     ///   裏で動いている `cargo` など。サービスの PC でだけ確かめられる）
     /// - 作業用のセッションのために渡してから [`HANDED_OUT_GRACE`] が過ぎていない
     /// - この clone の worktree でない
+    /// - `guarded`（前の Codex が残っているかもしれないフォルダ、#90）
     ///
     /// 残りのうち、次のすべてに当たるものは `git worktree remove`（`--force` なし）で外し、
     /// `git worktree prune` する。
@@ -607,14 +611,16 @@ impl Workspaces {
         &self,
         works: &[WorkSummary],
         sessions: impl Fn() -> Result<Vec<AgentSession>, String>,
+        guarded: impl Fn(&Path) -> bool,
     ) -> Sweep {
-        self.clean(works, sessions, HANDED_OUT_GRACE)
+        self.sweep(works, sessions, guarded, HANDED_OUT_GRACE)
     }
 
-    fn clean(
+    fn sweep(
         &self,
         works: &[WorkSummary],
         sessions: impl Fn() -> Result<Vec<AgentSession>, String>,
+        guarded: impl Fn(&Path) -> bool,
         grace: Duration,
     ) -> Sweep {
         // 前の回で消し終わらなかった（サービスが止まったなど）退避の残りを先に消す。
@@ -637,7 +643,9 @@ impl Workspaces {
                     // 重い削除は鍵を外してから行う（起動を長く待たせないため）。
                     let mut handed_out = handed_out();
                     handed_out.retain(|_, at| at.elapsed() < HANDED_OUT_GRACE.max(grace));
-                    if handed_out.get(&path).is_some_and(|at| at.elapsed() < grace) {
+                    if handed_out.get(&path).is_some_and(|at| at.elapsed() < grace)
+                        || guarded(&path)
+                    {
                         continue;
                     }
                     let sessions = match sessions() {
@@ -1070,6 +1078,17 @@ mod tests {
 
     use super::*;
 
+    impl Workspaces {
+        fn clean(
+            &self,
+            works: &[WorkSummary],
+            sessions: impl Fn() -> Result<Vec<AgentSession>, String>,
+            grace: Duration,
+        ) -> Sweep {
+            self.sweep(works, sessions, |_| false, grace)
+        }
+    }
+
     fn work(issue: u32) -> BindingTarget {
         BindingTarget::Work(WorkRef {
             project: ProjectId("P1".into()),
@@ -1182,6 +1201,7 @@ mod tests {
         let title = WorkHint {
             title: Some("段1の結線: wire up the service #65"),
             pr: None,
+            guarded: &[],
         };
         let path = workspaces
             .resolve(SessionRole::Work, &work(65), title)
@@ -1366,6 +1386,38 @@ mod tests {
         assert!(!listed.contains("issue-1"), "{listed}");
         // ブランチは残る。
         assert!(exists(&Shell::Local, repo, "refs/heads/feature/deck-work"));
+    }
+
+    /// 前の Codex が残っているかもしれない worktree は、作業が終わっていても外さず、`target/` も消さない。使わせも
+    /// しない（#90）。
+    #[test]
+    fn a_guarded_worktree_is_neither_removed_nor_handed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, head) = built_worktrees(dir.path(), &[1, 2]);
+        let works = vec![merged(1, &head), merged(2, &head)];
+        let done = paths.iter().map(|p| session(p, SessionState::Done));
+        let sweep = workspaces.sweep(
+            &works,
+            now(done.collect()),
+            |path| path == paths[0],
+            Duration::ZERO,
+        );
+        assert_eq!(sweep.removed, vec![paths[1].clone()]);
+        assert!(paths[0].join("target/debug/big").exists());
+
+        let ask = |issue, guarded: &[PathBuf]| {
+            let hint = WorkHint {
+                guarded,
+                ..WorkHint::default()
+            };
+            workspaces.resolve(SessionRole::Work, &work(issue), hint)
+        };
+        ask(1, &paths[..1]).unwrap_err();
+        // まだない worktree も、断るなら作らない。
+        ask(2, &paths[1..]).unwrap_err();
+        assert!(!paths[1].exists());
+        assert_eq!(ask(1, &paths[1..]).unwrap(), paths[0]);
+        assert_eq!(ask(2, &paths[..1]).unwrap(), paths[1]);
     }
 
     #[test]
@@ -1652,6 +1704,7 @@ mod tests {
         let hint = |title| WorkHint {
             title: Some(title),
             pr: None,
+            guarded: &[],
         };
         let a = workspaces
             .resolve(SessionRole::Work, &work(1), hint("port slots"))
@@ -1727,6 +1780,7 @@ mod tests {
         let hint = WorkHint {
             title: Some("Fix the thing"),
             pr: Some(7),
+            guarded: &[],
         };
         let path = workspaces
             .resolve(SessionRole::Work, &work(5), hint)
@@ -1748,6 +1802,7 @@ mod tests {
         let missing = WorkHint {
             title: Some("Fix the thing"),
             pr: Some(8),
+            guarded: &[],
         };
         let other = workspaces
             .resolve(SessionRole::Work, &work(6), missing)
@@ -1798,6 +1853,7 @@ mod tests {
             let hint = WorkHint {
                 title: Some("Ship it"),
                 pr: Some(pr),
+                guarded: &[],
             };
             let path = workspaces
                 .resolve(SessionRole::Work, &work(issue), hint)
@@ -1837,6 +1893,7 @@ mod tests {
         let hint = WorkHint {
             title: Some("Fix the thing"),
             pr: Some(9),
+            guarded: &[],
         };
         let path = workspaces
             .resolve(SessionRole::Work, &work(5), hint)
@@ -1915,6 +1972,14 @@ mod tests {
             .resolve(SessionRole::Work, &work(4), WorkHint::default())
             .unwrap();
         assert_eq!(path, legacy);
+        // 前の Codex が残っているかもしれなければ、この場所も使わせない（#90）。
+        let guarded = WorkHint {
+            guarded: std::slice::from_ref(&legacy),
+            ..WorkHint::default()
+        };
+        workspaces
+            .resolve(SessionRole::Work, &work(4), guarded)
+            .unwrap_err();
         let head = git(&legacy, &["rev-parse", "HEAD"]).unwrap();
         let sweep = workspaces.clean(&[merged(4, &head)], now(vec![]), Duration::ZERO);
         assert_eq!(sweep.removed, vec![legacy.clone()]);
@@ -2105,6 +2170,7 @@ mod tests {
                 WorkHint {
                     title: Some("Mac で動かす"),
                     pr: None,
+                    guarded: &[],
                 },
             )
             .unwrap();

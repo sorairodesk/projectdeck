@@ -3,7 +3,7 @@
 //! 停止の証拠は、今の Service が起こした実行にしか出せない。前の Service の実行については、起動の記録と、
 //! プロセス・cgroup の観測から、終わったと言えるかを起動ごとに決める。前の Service の子孫を止めることはしない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use deck_agent::{ExecMode, OutsideNote, ProcessState, TreeState};
 use deck_api::{SessionId, Timestamp};
@@ -89,6 +89,12 @@ impl BootRecord {
             outside_runs: BTreeMap::new(),
             rest: Map::from_iter([("started_at".to_string(), json!(now.unix_secs()))]),
         }
+    }
+
+    /// ホストの名前も起動の番号も、分かっていて、`now` と違うか。
+    fn runs_elsewhere(&self, now: &Self) -> bool {
+        let differs = |a: &Option<String>, b: &Option<String>| a.is_some() && b.is_some() && a != b;
+        differs(&self.host_id, &now.host_id) && differs(&self.boot_id, &now.boot_id)
     }
 
     fn body(&self) -> String {
@@ -212,14 +218,27 @@ fn observe(prior: &BootRecord, now: &BootRecord, host: &dyn HostObserver) -> Ver
     }
 }
 
+/// 前の起動の、サービスの PC の実行が残っているか。別の端末の実行は数えない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::service) enum LeftBehind {
+    Nothing,
+    /// 別の PC で動いていた。この PC には残っていない。
+    Elsewhere,
+    /// 残っているか、残っていないと言えない。
+    Maybe,
+}
+
 /// 今より前の起動の全部の判定。
 #[derive(Debug, Default)]
-pub(super) struct PriorBoots {
+pub(in crate::service) struct PriorBoots {
     /// 起動の番号と判定。前に確かめたもの（`exec_cleared`）は `None`。
-    pub verdicts: BTreeMap<u64, Option<Verdict>>,
+    pub(super) verdicts: BTreeMap<u64, Option<Verdict>>,
+    /// ホストの名前も起動の番号（`boot_id`）も、今と違うと分かっている起動。別の PC で動いていたか、この PC の OS が
+    /// 起こし直されている。
+    elsewhere: BTreeSet<u64>,
     /// 今回「終わった」と分かった起動に付ける印と、その監査。
-    pub cleared: Vec<BootRewrite>,
-    pub audits: Vec<Audit>,
+    pub(super) cleared: Vec<BootRewrite>,
+    pub(super) audits: Vec<Audit>,
 }
 
 fn has(runs: &[String], run: &str) -> bool {
@@ -227,6 +246,17 @@ fn has(runs: &[String], run: &str) -> bool {
 }
 
 impl PriorBoots {
+    pub(in crate::service) fn left_behind(&self, boot: u64) -> LeftBehind {
+        match self.verdicts.get(&boot) {
+            Some(Some(Verdict::Outside {
+                local_ended: true, ..
+            })) => LeftBehind::Nothing,
+            _ if self.ended(boot) => LeftBehind::Nothing,
+            _ if self.elsewhere.contains(&boot) => LeftBehind::Elsewhere,
+            _ => LeftBehind::Maybe,
+        }
+    }
+
     /// 実行 `run` が、`from` から今の1つ前までのどの起動にも残っていないか。記録が全部あることも要る。
     pub(super) fn run_ended(&self, run: &str, from: u64, current: u64) -> bool {
         (from..current).all(|boot| match self.verdicts.get(&boot) {
@@ -452,7 +482,7 @@ impl Service {
     }
 
     /// 今より前の起動を全部判定する。保存はしない。OS の観測をするので、制御のロックを持たずに呼ぶ。
-    pub(super) fn bot_judge_prior_boots(&self) -> Result<PriorBoots, StoreError> {
+    pub(in crate::service) fn bot_judge_prior_boots(&self) -> Result<PriorBoots, StoreError> {
         let host = lock(&self.bot.host).clone();
         let Some((current, body)) = lock(&self.bot.record).clone() else {
             return Ok(PriorBoots::default());
@@ -475,6 +505,9 @@ impl Service {
                 continue;
             }
             let mut verdict = judge(&record, &now, host.as_ref());
+            if record.runs_elsewhere(&now) {
+                found.elsewhere.insert(boot);
+            }
             // 出所が分からない起動でも、接続先の実行は、この PC の名前や起動とは関係なく残り得る。
             if matches!(verdict, Verdict::Ended(_) | Verdict::Unknown) {
                 let outside = self.bot_outside_runs(&record);

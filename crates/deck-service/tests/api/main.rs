@@ -27,6 +27,7 @@ mod devices;
 mod dot;
 mod drain;
 mod duet;
+mod executor_guards;
 mod export;
 mod external_prs;
 mod gateway;

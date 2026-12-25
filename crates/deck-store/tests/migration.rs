@@ -7,14 +7,16 @@ use deck_store::{
     StoreLocation, StoreWrite, TrackRecord,
 };
 
-/// いまの最新の版（Codex のための表の移行）。移行を足すときはここだけ直す。
-const LATEST: u32 = 46;
+/// いまの最新の版（作業フォルダの守りの版。表も欄も変えない移行）。移行を足すときはここだけ直す。
+const LATEST: u32 = 47;
 /// 影響の印の移行（V44）の直前の版。
 const BEFORE_IMPACT_MARK: usize = 43;
 /// bot の一時停止の表の移行（V45）の直前の版。
 const BEFORE_BOT_CONTROL: usize = 44;
 /// Codex のための表の移行（V46）の直前の版。
 const BEFORE_EXECUTOR_TABLES: usize = 45;
+/// 作業フォルダの守りの版（V47）の直前の版。
+const BEFORE_EXECUTOR_GUARD: usize = 46;
 /// 区分を ON にしていない保存先が書く「読める最も古い版」。
 const OLDEST_READER: u32 = 22;
 
@@ -1374,6 +1376,44 @@ fn older_stores_gain_the_executor_tables_and_keep_existing_data() {
         let old = SqliteStore::create_up_to_version(copy.clone(), version).unwrap();
         assert_eq!(old.schema_version().unwrap(), SchemaVersion(version as u32));
         assert_eq!(work_in(&copy), before);
+    }
+}
+
+/// #90: 守りを知らない版は、前の Codex が残っているかもしれない間だけ保存先を開けない。移行は、行を変えない。
+#[test]
+fn older_versions_stay_out_only_while_a_folder_is_guarded() {
+    use deck_store::ExecutorStore;
+    let dir = tempfile::tempdir().unwrap();
+    let location = temp_location(&dir);
+    store_with_work(&location, BEFORE_EXECUTOR_GUARD);
+    raw(&location)
+        .execute_batch(
+            "INSERT INTO executor_bindings VALUES
+                 ('s', 'codex', 'h', 1, 'g', 'live', '/w', NULL, '/c', 'x', 'p', '1', '{}',
+                  NULL, 0, 0);",
+        )
+        .unwrap();
+    let before = work_in(&location);
+    let old = |version| SqliteStore::create_up_to_version(location.clone(), version);
+    {
+        let mut store = SqliteStore::open(location.clone()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+        assert_eq!(store.live_executors().unwrap().len(), 1);
+        assert_eq!(store.refresh_min_reader(at()).unwrap(), LATEST);
+    }
+    assert_eq!(work_in(&location), before);
+    for version in [BEFORE_EXECUTOR_GUARD, BEFORE_EXECUTOR_TABLES, 36] {
+        assert!(old(version).is_err(), "V{version} が開いた");
+    }
+    {
+        let mut store = SqliteStore::open(location.clone()).unwrap();
+        store.set_bot_reader_rule(|_, _| false);
+        let id = SessionId("s".into());
+        store.reclaim_executor(at2(), &id, "g", "x", &[]).unwrap();
+    }
+    for version in [BEFORE_EXECUTOR_GUARD, BEFORE_EXECUTOR_TABLES, 36] {
+        let store = old(version).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
     }
 }
 

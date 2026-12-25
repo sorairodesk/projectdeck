@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46,
+    V41, V42, V43, V44, V45, V46, V47,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -58,8 +58,8 @@ pub(crate) fn require_executor_tables(connection: &Connection) -> Result<(), Sto
 }
 
 /// 作業フォルダの守り（`executor_bindings`）を知る最初の版（#90）。守りの行が残っている間は、これより古い版に保存先を
-/// 開かせない（`bot_control::update_min_reader`）。守りを使い始める移行を足すときに決める。
-pub(crate) const EXECUTOR_GUARD_VERSION: Option<u32> = None;
+/// 開かせない（`bot_control::update_min_reader`）。
+pub(crate) const EXECUTOR_GUARD_VERSION: u32 = 47;
 
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
@@ -1234,6 +1234,10 @@ CREATE TABLE executor_bindings (
     updated_at INTEGER NOT NULL
 );
 ";
+
+/// 作業フォルダの守りを知る版の印（#90）。表は変えない。番号が要るのは、守りの行が残っている間、守りを知らない版に
+/// 開かせないため（[`EXECUTOR_GUARD_VERSION`]）。
+const V47: &str = "SELECT 1;";
 
 /// V46 が足す表と欄（[`check_added_tables`] が起動時に照らす）。
 const EXECUTOR_SCHEMA: &[(&str, &[&str])] = &[

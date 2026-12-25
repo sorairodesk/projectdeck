@@ -68,8 +68,6 @@ pub struct SqliteStore {
     started: Mutex<Started>,
     /// #773 の表を知らない版に開かせてはいけない間かの決まり。
     bot_reader_rule: Option<crate::BotReaderRule>,
-    /// 守りの行が残っている間、保存先を開いてよい最も古い版。`None` なら守りの行では上げない。
-    guard_version: Option<u32>,
 }
 
 /// [`SqliteStore::started`] の中身。
@@ -119,7 +117,6 @@ impl SqliteStore {
             location,
             started: Mutex::default(),
             bot_reader_rule: None,
-            guard_version: schema::EXECUTOR_GUARD_VERSION,
         })
     }
 

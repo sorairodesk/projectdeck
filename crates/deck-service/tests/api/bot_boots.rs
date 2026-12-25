@@ -17,6 +17,8 @@ const BOT_TABLES: u32 = 45;
 
 /// 起動ごとに作る偽のホスト。前の Service のプロセスと cgroup の見え方を、試験の途中で変えられる。
 pub(crate) struct Host {
+    name: &'static str,
+    namespace: &'static str,
     boot: &'static str,
     mode: ExecMode,
     unit: &'static str,
@@ -26,7 +28,7 @@ pub(crate) struct Host {
 
 impl HostObserver for Host {
     fn host_id(&self) -> String {
-        "host-1".into()
+        self.name.into()
     }
     fn current_boot_id(&self) -> Result<String, String> {
         match self.boot {
@@ -52,7 +54,7 @@ impl HostObserver for Host {
             process: Some(ServiceProcess {
                 pid: self.pid,
                 start_time: 1,
-                cgroup_namespace: "cgroup:[1]".into(),
+                cgroup_namespace: self.namespace.into(),
                 pid_namespace: "pid:[1]".into(),
             }),
         }
@@ -80,7 +82,21 @@ pub(crate) fn root(unit: &str, pid: u32) -> String {
 
 /// ホストの起動 `boot` の、ユニット `unit` の Service。初めは、前の Service のことは何も読めない。
 pub(crate) fn host(boot: &'static str, mode: ExecMode, unit: &'static str, pid: u32) -> Arc<Host> {
+    host_as("host-1", "cgroup:[1]", boot, mode, unit, pid)
+}
+
+/// ホストの名前と cgroup の名前空間も選ぶ [`host`]。
+pub(crate) fn host_as(
+    name: &'static str,
+    namespace: &'static str,
+    boot: &'static str,
+    mode: ExecMode,
+    unit: &'static str,
+    pid: u32,
+) -> Arc<Host> {
     Arc::new(Host {
+        name,
+        namespace,
         boot,
         mode,
         unit,
@@ -128,7 +144,11 @@ impl Place {
     }
 }
 
-fn run_of(id: &str, started_by: StartedBy, supervisor: Arc<FakeSupervisor>) -> Registration {
+pub(crate) fn run_of(
+    id: &str,
+    started_by: StartedBy,
+    supervisor: Arc<FakeSupervisor>,
+) -> Registration {
     Registration {
         execution_id: id.into(),
         role: "work".into(),

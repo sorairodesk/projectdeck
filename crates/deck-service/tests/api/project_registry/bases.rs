@@ -200,6 +200,7 @@ async fn work_starts_from_the_chosen_branch() {
         let hint = WorkHint {
             title: Some(title),
             pr: None,
+            guarded: &[],
         };
         let target = BindingTarget::Work(work_ref(issue));
         let folder = clones.resolve(&base, SessionRole::Work, &target, hint);

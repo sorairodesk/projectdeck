@@ -25,8 +25,7 @@ use deck_store::{StoreError, StoredState};
 
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
-use super::project_clones::is_preparing_refusal;
-use super::start_gate::{start_order, wait_of_refusal};
+use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
 use super::start_round::{Round, waits_auto};
@@ -702,7 +701,7 @@ impl Service {
         if let Some(wait) = error.and_then(wait_of_refusal) {
             round.refused((track.project.clone(), None), wait);
             let retry = wait != StartWait::Folder
-                || error.is_some_and(is_preparing_refusal)
+                || error.is_some_and(is_passing_folder_refusal)
                 || lock(&self.start_queue).retry_auto_folder(&track.id, now);
             return Ok(match retry {
                 true => Attempt::Wait(wait),

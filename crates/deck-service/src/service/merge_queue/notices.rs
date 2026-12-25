@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use super::super::bot_control::gate::BotTarget;
 use super::super::bot_send::{BotSent, track_repos};
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
+use super::super::executor_guard::cannot_resume;
 use super::super::fix_loop::{FixGo, PrLoop};
 use super::super::{Service, is_ended, lock};
 use crate::coordinator::coordinator_id;
@@ -656,12 +657,11 @@ fn bound_sessions<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<&'a 
     sessions
 }
 
-/// 知らせを送る1つのセッション。動いている（`Unknown` でない）ものを先に、その中で新しいもの。
+/// 知らせを送る1つのセッション。動いている（`Unknown` でない）もの、起こし直せるものの順に選び、同じなら新しいもの。
 pub(crate) fn pick_writer<'a>(writers: &[&'a AgentSession]) -> Option<&'a AgentSession> {
-    writers
-        .iter()
-        .rev()
-        .find(|s| s.state != SessionState::Unknown)
+    let newest = |fits: &dyn Fn(&AgentSession) -> bool| writers.iter().rev().find(|s| fits(s));
+    newest(&|s| s.state != SessionState::Unknown)
+        .or_else(|| newest(&|s| !cannot_resume(s)))
         .or_else(|| writers.last())
         .copied()
 }
@@ -1425,6 +1425,28 @@ mod tests {
             tell_dot: false,
             to_worker_dot: false,
             fix: None,
+        }
+    }
+
+    /// 知らせは、動いているもの、起こし直せるもの（Claude）、どちらもなければ前の Codex の順に送る（#90）。
+    #[test]
+    fn a_notice_prefers_a_writer_that_can_still_answer() {
+        let writer = |id: &str, provider, state| {
+            let value = serde_json::json!({
+                "id": id, "provider": provider, "state": state, "freshness": "fresh", "host": "h",
+                "ownership": { "kind": "owned", "data": { "pid": 1 } },
+            });
+            serde_json::from_value::<AgentSession>(value).unwrap()
+        };
+        let live = writer("live", "codex", "working");
+        let claude = writer("claude", "claude_code", "unknown");
+        let codex = writer("codex", "codex", "unknown");
+        for (writers, expected) in [
+            (vec![&live, &claude, &codex], "live"),
+            (vec![&claude, &codex], "claude"),
+            (vec![&codex], "codex"),
+        ] {
+            assert_eq!(pick_writer(&writers).unwrap().id.0, expected);
         }
     }
 

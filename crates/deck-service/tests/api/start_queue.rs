@@ -1528,6 +1528,49 @@ async fn a_drain_in_the_middle_of_an_automatic_start_is_not_a_failure() {
     }
 }
 
+/// 前の Codex が作業フォルダに残っているかもしれない間も、失敗と記録せずに待ち、解けたら始める（#90）。
+#[tokio::test]
+async fn an_automatic_start_waits_for_a_guarded_folder() {
+    let (guard, h) = crate::executor_guards::Guarded::on("/tmp/ws-work");
+    h.service.poll_works().unwrap();
+    adopt(&h, &track_id(&h, 1).await, "adopt-1").await;
+    wait_after_done(&h, 1).await;
+    for _ in 0..8 {
+        h.advance(60);
+        h.service.start_ready_tracks().unwrap();
+    }
+    assert!(starts(&h, "続きの作業").is_empty());
+    let auto = card_of(&h.state().await, 1).track.auto_start.unwrap();
+    assert_eq!(auto.started, None, "失敗と記録した");
+    guard.lift(&h);
+    h.advance(60);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h, "続きの作業").len(), 1);
+}
+
+/// bot が頼んで待っている作業も、守りの間は、何回断られても待ちをやめない（#90）。
+#[tokio::test]
+async fn waiting_work_outlasts_a_guarded_folder() {
+    let mut store = MemoryStore::default();
+    crate::executor_guards::leave_codex_in(&mut store, "/tmp/ws-work");
+    let devices = Devices::in_memory(Vec::new())
+        .serving(HostId("server".into()), Vec::new())
+        .limiting([(HostId("server".into()), 1)].into());
+    let h = harness_full(store, None, true, None, devices);
+    let app = crate::dot::set_up_dot(&h, "1").await;
+    monitor(&h, ROOMY);
+    put_state(&h, "busy", SessionState::Working);
+    assert_eq!(start(&h, &app, 1).await["status"], "waiting");
+    put_state(&h, "busy", SessionState::Idle);
+    for _ in 0..8 {
+        h.advance(130);
+        h.service.start_ready_tracks().unwrap();
+    }
+    assert!(starts(&h, "#1 を実装する").is_empty());
+    let left = badge(&h, 1).await.expect("待ちをやめた");
+    assert!(left.contains("作業フォルダ"), "{left}");
+}
+
 /// 待っている Track に、前に作業を終えた Issue をつないでも（2つの Track をまとめるなど）、待ちは残る。
 #[tokio::test]
 async fn linking_an_issue_with_finished_work_keeps_the_wait() {

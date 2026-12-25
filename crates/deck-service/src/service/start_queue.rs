@@ -46,8 +46,7 @@ use super::claude_account::limit_refusal_until;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
 use super::drain::is_drain_refusal;
-use super::project_clones::is_preparing_refusal;
-use super::start_gate::wait_of_refusal;
+use super::start_gate::{is_passing_folder_refusal, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_round::{Round, waits_auto};
 use super::start_waits::{MarkedBy, StartWaits, Unasked, known as known_or_none};
@@ -1142,9 +1141,9 @@ impl Service {
             (Err(error), Some(reason)) if !no_next => {
                 // 端末のわけなら、同じ端末の残りは次の回に見る（1件ごとに SSH の時間切れを待たない）。
                 round.refused(place, reason);
-                // 続けて作業フォルダを用意できなければ、待ちをやめる。clone を用意している間は待ち続ける（#419）。
+                // 続けて作業フォルダを用意できなければ、待ちをやめる。clone を用意している間（#419）などは待ち続ける。
                 if reason != StartWait::Folder
-                    || is_preparing_refusal(&error.message)
+                    || is_passing_folder_refusal(&error.message)
                     || lock(&self.start_queue).retry_folder(id, self.clock.now())
                 {
                     round.wait(id, project, reason);

@@ -1330,6 +1330,7 @@ fn state_summary(
         .take(MAX_SESSIONS)
         .map(|s| {
             let resumable = s.state == SessionState::Unknown
+                && s.provider != Provider::Codex
                 && matches!(s.ownership, Ownership::Owned(_))
                 && s.role != Some(SessionRole::Coordinator);
             let mut value = json!({
