@@ -1157,7 +1157,9 @@ impl Service {
         let preparing = self.codex_prepares(id);
         // 版の切り替えの準備で止まったばかりなら、先に記録してから取り消す（#1237）。
         self.pump_locked(runtime.as_mut());
-        let state = self.owned_session(id)?.state;
+        let AgentSession {
+            state, provider, ..
+        } = self.owned_session(id)?;
         let interrupted = runtime.interrupt(id);
         // 続きを待つだけの会話は、プロセスがなくても止められる。次のアカウントの新しい会話で続けるのもやめる。
         let moved = self.cancel_limit_move(id);
@@ -1172,6 +1174,9 @@ impl Service {
         }
         // 起こす順番を待っているあいだと、Codex の準備の途中の中断は、ためた発言も取り消す（起動の発言と同じ扱い）。
         if state == SessionState::Queued || preparing {
+            if provider == Provider::Codex {
+                self.settle_interrupted_codex(id)?;
+            }
             self.drop_queue(&deck_store::QueueTarget::Session(id.clone()))?;
         }
         self.pump_locked(runtime.as_mut());

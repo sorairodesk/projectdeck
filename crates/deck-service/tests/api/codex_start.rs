@@ -922,12 +922,13 @@ async fn a_marked_message_stays_marked_while_codex_is_going_away() {
             again().unwrap();
             assert!(store.message_marks(&target).unwrap().is_empty());
         } else {
-            // 終わった後も残る。
+            // 終わった後は、利用者の発言だけが残る。断られた bot の発言は片付ける（`codex_undelivered.rs`）。
             world.stuck.store(false, Ordering::SeqCst);
             world.crash();
             d.until(&id, SessionState::Done).await;
             d.h.service.tick_coordinators();
-            assert_eq!(store.message_marks(&target).unwrap(), marks);
+            let left = if at_row == 0 { marks } else { Vec::new() };
+            assert_eq!(store.message_marks(&target).unwrap(), left);
         }
     }
 }
