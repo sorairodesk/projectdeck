@@ -13,14 +13,14 @@ use deck_cli::{
     drift_lines, export_lines, fetch_attention_stats, fetch_cost, fetch_drift, fetch_export,
     fetch_idea, fetch_ideas, fetch_measurements, fetch_perf, fetch_review_scores,
     fetch_search_stats, fetch_state, fetch_weekly, find_track, idea_detail, idea_lines,
-    listed_ideas, listed_tracks, local_utc_offset, measurement_lines, measurement_list_lines,
-    new_key, open_attention, parse, parse_attention, parse_board, parse_cost, parse_export,
-    parse_idea, parse_measurement, parse_perf, parse_review_scores, parse_search,
-    parse_search_stats, parse_thread, parse_track, parse_weekly, perf_lines, post, read_export,
-    record_search, remove_measurement, review_score_lines, run_answer, run_idea_add, run_take,
-    run_thread_draft, run_thread_new, run_thread_post, search, search_lines, search_stats_lines,
-    set_measurement, target_text, terminal_search_event, track_detail, track_lines, weekly_lines,
-    write_export, zsh_script,
+    listed_attention, listed_ideas, listed_tracks, local_utc_offset, measurement_lines,
+    measurement_list_lines, new_key, open_attention, parse, parse_attention, parse_board,
+    parse_cost, parse_export, parse_idea, parse_measurement, parse_perf, parse_review_scores,
+    parse_search, parse_search_stats, parse_thread, parse_track, parse_weekly, perf_lines, post,
+    read_export, record_search, remove_measurement, review_score_lines, run_answer, run_idea_add,
+    run_take, run_thread_draft, run_thread_new, run_thread_post, search, search_lines,
+    search_stats_lines, set_measurement, target_text, terminal_search_event, track_detail,
+    track_lines, weekly_lines, write_export, zsh_script,
 };
 use deck_cli::{
     BOT_USAGE, BotAction, bot_lines, bot_release_command, change_bot, fetch_bot, parse_bot,
@@ -242,7 +242,7 @@ fn run_attention(args: &[String], server: Option<String>) -> Result<(), CliError
             let state = fetch_state(&cmd.server)?;
             let items = open_attention(&state, cmd.project.as_deref());
             if cmd.json {
-                print_json(&items)
+                print_json(&listed_attention(&items))
             } else {
                 print_lines(attention_lines(&items));
                 Ok(())

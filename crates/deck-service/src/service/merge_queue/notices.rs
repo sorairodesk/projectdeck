@@ -1082,15 +1082,15 @@ impl Service {
             // 失敗が続いて止めている Track の作業への知らせも、再開するまで同じ扱いにする。落ちた検査を読む前に
             // 見ないと、渡せないまま回のたびに読み直す（#1052）。CI が通ったら、直しを止めた判断待ちだけは閉じる。
             // 作業フォルダの守りで起こせない作業も同じ（#90）。
-            if !notice.to_worker_dot
-                && (self.target_stopped(&state, &notice.target)
-                    || self.target_guarded(&state, &notice.target))
-            {
+            let guarded = !notice.to_worker_dot && self.target_guarded(&state, &notice.target);
+            if !notice.to_worker_dot && (guarded || self.target_stopped(&state, &notice.target)) {
                 if let Some(FixMark::Passed { pr, .. }) = &notice.fix {
                     self.fix_passed_unsaid(pr, now);
                 }
                 // 待たせている間に新しい head のレビューが始まれば、前の head の差し戻しはもう要らない。
-                if past_review(&state, &notice) {
+                if past_review(&state, &notice)
+                    || (guarded && self.guarded_failure_over(&state, &notice))
+                {
                     lock(&self.pr_notices).mark_seen(&notice.key);
                 }
                 continue;
@@ -1334,6 +1334,22 @@ impl Service {
                 && !cannot_resume(session)
                 && self.held_by_guard(session)
         })
+    }
+
+    /// 守りで待たせる失敗の知らせを、もう捨ててよいか。片付いたマージキューの失敗と、直しを止めた PR のマージキューの
+    /// 失敗は、守りが解けても送らない。CI の失敗は残し、直しの時間の上限を、渡すときから測り直す（待たせた時間を
+    /// 作業のせいにしない）。`pr_notices` を持たずに呼ぶ。
+    fn guarded_failure_over(&self, state: &StoredState, notice: &PrNotice) -> bool {
+        match &notice.fix {
+            Some(FixMark::QueueFailed { pr }) => self.fix_stopped(pr) || superseded(state, notice),
+            Some(FixMark::Failed { pr, .. }) => {
+                if let Some(record) = lock(&self.pr_notices).loops_mut().get_mut(&repo_key(pr)) {
+                    record.first_at = None;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// 節目1つ分の知らせを dot に積み、積んだことを覚えるまでを `tell` で行い、記録をその場で残す（回が終わる

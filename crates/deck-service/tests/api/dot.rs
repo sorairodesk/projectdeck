@@ -3132,18 +3132,90 @@ async fn ci_fix_notices_stop_at_the_round_limit_and_green_resets_them() {
     assert!(told[2].contains("2回中1回目"), "{}", told[2]);
 }
 
+/// 前の Service の Codex が残っているかもしれないフォルダ（[`crate::executor_guards::leave_codex_in`]）。
+const GUARDED_FOLDER: &str = "/tmp/deck-guarded";
+
+/// 作業の会話が、前の Service のものとして `folder` に残っている。守りの外のフォルダにすると、守りが解けたのと同じ。
+fn lost_in(h: &Harness, id: &SessionId, folder: &str) {
+    let mut lost = session(&id.0, SessionState::Unknown);
+    lost.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    lost.role = Some(SessionRole::Work);
+    lost.cwd = Some(folder.into());
+    h.emit(vec![DeckEvent::SessionUpdated(lost)]);
+}
+
+/// 守りで待たせた時間は、直しの時間の上限に数えない。守りの間に片付いたか、直しを止めたマージキューの失敗は、解けた
+/// あとも送らない（#90）。
+#[tokio::test]
+async fn failures_that_waited_for_a_guard_are_fair_to_the_work() {
+    let queue_failed = "マージキューで止まりました";
+    let enter = |h: &Harness, entry| h.emit(vec![DeckEvent::MergeQueueUpdated(entry)]);
+    // 守りの間に起きたことと、解けたあとに届くマージキューの失敗の数。
+    for (case, queue_told) in [("片付かない", 1), ("入れ直した", 0), ("直しを止めた", 0)]
+    {
+        let settings = deck_service::FixLoopSettings {
+            max_rounds: if case == "直しを止めた" { 1 } else { 5 },
+            max_minutes: 120,
+        };
+        let mut store = MemoryStore::default();
+        crate::executor_guards::leave_codex_in(&mut store, GUARDED_FOLDER);
+        let (h, session, mut work) = fix_loop_over(store, settings, None).await;
+        ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        if case == "直しを止めた" {
+            ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+            assert_eq!(fix_stops(&h.state().await).len(), 1);
+        }
+        h.runtime.0.lock().unwrap().silent_start = true;
+        h.service.close_session(&session).unwrap();
+        lost_in(&h, &session, GUARDED_FOLDER);
+        ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
+        enter(&h, failed_entry("q1", "3333333aaa"));
+        h.service.advance_merge_queue().unwrap();
+        h.advance(3 * 60 * 60);
+        h.service.advance_merge_queue().unwrap();
+        match case {
+            "入れ直した" => {
+                let mut again = failed_entry("q2", "3333333aaa");
+                again.state = MergeQueueState::Waiting;
+                again.enqueued_at = at(T0 + 60 * 60);
+                enter(&h, again);
+            }
+            "直しを止めた" => {
+                ci_round(&h, &mut work, "3333333aaa", CiState::Passed);
+                assert!(fix_stops(&h.state().await).is_empty());
+            }
+            _ => {}
+        }
+        h.service.advance_merge_queue().unwrap();
+        lost_in(&h, &session, "/tmp/deck-test-x");
+        for _ in 0..3 {
+            h.service.advance_merge_queue().unwrap();
+        }
+        assert_eq!(
+            ci_texts(&h, &session, queue_failed).len(),
+            queue_told,
+            "{case}"
+        );
+        if case != "直しを止めた" {
+            let told = ci_texts(&h, &session, "CI が落ちました");
+            assert_eq!(told.len(), 2, "{case} {told:?}");
+            assert!(told[1].contains("5回中2回目"), "{}", told[1]);
+            assert!(fix_stops(&h.state().await).is_empty(), "{case}");
+        }
+    }
+}
+
 /// 作業フォルダの守りの間に CI が通ったら、直しの回数を数え直す。そのあとの失敗は、守りが解けたら1回目として届く。
 /// 守りの間は、落ちた検査を回のたびに読まない（#90）。
 #[tokio::test]
 async fn ci_fix_counts_start_over_when_green_during_a_guard() {
-    const FOLDER: &str = "/tmp/deck-guarded";
     for max_rounds in [1, 5] {
         let settings = deck_service::FixLoopSettings {
             max_rounds,
             max_minutes: 120,
         };
         let mut store = MemoryStore::default();
-        crate::executor_guards::leave_codex_in(&mut store, FOLDER);
+        crate::executor_guards::leave_codex_in(&mut store, GUARDED_FOLDER);
         let checks = ToggleChecks::default();
         let (h, session, mut work) =
             fix_loop_over(store, settings, Some(Arc::new(checks.clone()))).await;
@@ -3153,16 +3225,9 @@ async fn ci_fix_counts_start_over_when_green_during_a_guard() {
         ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
         assert_eq!(fix_stops(&h.state().await).len(), 1, "{max_rounds}");
 
-        let lost_in = |folder: &str| {
-            let mut lost = self::session(&session.0, SessionState::Unknown);
-            lost.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
-            lost.role = Some(SessionRole::Work);
-            lost.cwd = Some(folder.into());
-            h.emit(vec![DeckEvent::SessionUpdated(lost)]);
-        };
         h.runtime.0.lock().unwrap().silent_start = true;
         h.service.close_session(&session).unwrap();
-        lost_in(FOLDER);
+        lost_in(&h, &session, GUARDED_FOLDER);
         ci_round(&h, &mut work, "3333333aaa", CiState::Passed);
         assert!(fix_stops(&h.state().await).is_empty(), "{max_rounds}");
         let reads = checks.reads.load(Ordering::SeqCst);
@@ -3173,7 +3238,7 @@ async fn ci_fix_counts_start_over_when_green_during_a_guard() {
         assert_eq!(checks.reads.load(Ordering::SeqCst), reads, "{max_rounds}");
         assert_eq!(failed(&h).len(), 1);
         // 守りの外のフォルダになった（守りが解けたのと同じ）。
-        lost_in("/tmp/deck-test-x");
+        lost_in(&h, &session, "/tmp/deck-test-x");
         h.service.advance_merge_queue().unwrap();
         h.service.advance_merge_queue().unwrap();
         let told = failed(&h);
@@ -3420,15 +3485,9 @@ async fn a_fix_stop_that_could_not_be_opened_is_opened_on_the_next_round() {
     assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 1);
 }
 
-/// 直しを止めた PR には、マージキューの失敗も知らせない。
-#[tokio::test]
-async fn queue_failures_are_not_sent_after_a_fix_stop() {
-    let settings = deck_service::FixLoopSettings {
-        max_rounds: 1,
-        max_minutes: 120,
-    };
-    let (h, session, mut work) = fix_loop_harness(settings, None).await;
-    let failed_entry = |id: &str, head: &str| MergeQueueEntry {
+/// PR #7 のマージキューの失敗。
+fn failed_entry(id: &str, head: &str) -> MergeQueueEntry {
+    MergeQueueEntry {
         id: MergeQueueEntryId(id.into()),
         project: ProjectId("p".into()),
         pr: GitHubItem::new(work_ref(1).repo, IssueNumber(7)),
@@ -3444,7 +3503,17 @@ async fn queue_failures_are_not_sent_after_a_fix_stop() {
         updating_from: None,
         merge_sha: None,
         message: Some("CI が落ちた".into()),
+    }
+}
+
+/// 直しを止めた PR には、マージキューの失敗も知らせない。
+#[tokio::test]
+async fn queue_failures_are_not_sent_after_a_fix_stop() {
+    let settings = deck_service::FixLoopSettings {
+        max_rounds: 1,
+        max_minutes: 120,
     };
+    let (h, session, mut work) = fix_loop_harness(settings, None).await;
     // 止める前は届く。
     h.emit(vec![DeckEvent::MergeQueueUpdated(failed_entry(
         "q1",
