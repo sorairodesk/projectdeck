@@ -103,12 +103,34 @@ bot が送る発言を別の表（`bot_outbox`、#773）にためる前の版へ
 
 ```bash
 systemctl --user stop deck-service@<今の版>
-mv <data_dir>/deck.sqlite3 <data_dir>/deck.sqlite3.broken    # -wal・-shm も一緒に
-releases/<前の版>/bin/deck-store-admin restore <data_dir>/backups/deck-v<n>-<時刻>.sqlite3 <data_dir>/deck.sqlite3
-deploy/deckctl rollback
+db=<data_dir>/deck.sqlite3
+for s in "" -journal -wal -shm; do [ ! -e "$db$s" ] || mv "$db$s" "$db.broken$s"; done
+releases/<前の版>/bin/deck-store-admin restore <data_dir>/backups/deck-v<n>-<時刻>.sqlite3 "$db" &&
+    deploy/deckctl rollback    # restore が失敗したら戻さない（空の保存先で動き出す）
 ```
 
 写しから戻すと、写しのあとの書き込みは失われます。定期のバックアップ（`DECK_BACKUP_DIR`、既定 `DECK_HOME/backups/daily/`）の `deck-<時刻>.sqlite3` からも同じ手順で戻せます。
+
+### 新しい版が移行の途中で落ちたとき
+
+切り替えで初めて起きた新しい版が、保存先の移行の途中で落ちると（電源が切れた、強制終了したなど）、保存先に書きかけの記録（`deck.sqlite3-journal`）が残ることがあります。この間、`deckctl` は保存先を確かめられないので、`switch` も `rollback` も断り、前の版も起こしません。入口はまだ切り替える前の版を向いているので、`deckctl status` の「今の版」も切り替える前の版のままです。
+
+**`deckctl rollback` は使いません**（読めるようになった後に使うと、切り替える前の版ではなく、さらに1つ前の版へ戻ります）。
+
+先に `deckctl status` を見ます。切り替える前の版が動いていて画面も開けるなら（電源が切れて PC を起こし直したときなど）、書きかけはもう巻き戻っているので、`deckctl switch <新しい版>` をやり直すだけです。そうでなければ、上から順に試します。起動は失敗しても3秒おきにやり直され、`systemctl start` はすぐ戻るので、起きたかは `deckctl health 127.0.0.1:<ポート>` で確かめます（ポートは `releases/<版>/config.json` の `bind`）。60秒で「答えない」と出ても、`journalctl --user -u deck-service@<版>` に失敗が出ていなければ、移行に時間がかかっているので、もう1度打ちます。
+
+1. 新しい版を起こす：`systemctl --user start deck-service@<新しい版>`。書きかけを巻き戻し、残りの移行を続きから当てます。起きたら `systemctl --user stop deck-service@<新しい版>` で止め、そのまま `deckctl switch <新しい版>` をやり直します。
+2. 新しい版が起きなければ止めて（`systemctl --user stop deck-service@<新しい版>`）、切り替える前の版を起こす：`systemctl --user start deck-service@<切り替える前の版>`。起きれば、本番は前の版で戻っているので、ここで終わりです（新しい版は、直してから入れ直します）。前の版も書きかけを巻き戻して開けます。ただし、その移行が `MIN_READER` を上げるものなら、前の版は開けません。
+3. それも起きなければ、**両方の版を止めてから**、移行の前の写しから戻して、切り替える前の版を起こす。前の版を止めずに保存先をどけると、起こし直された前の版が、空の保存先を作って動き出します。写しは、名前の時刻（UTC）が、**今回の `deckctl switch` を打ったあとのもののうち、いちばん古いもの**を使います。落ちるたびに途中の版の分もでき、前の移行の写しも残っているので、`<n>` の大小や、いちばん新しいかどうかでは選びません。見つからなければ、`switch` が切り替えの直前に取った `DECK_HOME/backups/deck-<時刻>.sqlite3` を使います。写しのあとの書き込みは失われます。
+
+```bash
+systemctl --user stop deck-service@<新しい版>
+systemctl --user stop deck-service@<切り替える前の版>
+db=<data_dir>/deck.sqlite3
+for s in "" -journal -wal -shm; do [ ! -e "$db$s" ] || mv "$db$s" "$db.broken$s"; done
+releases/<切り替える前の版>/bin/deck-store-admin restore <data_dir>/backups/deck-v<n>-<時刻>.sqlite3 "$db" &&
+    systemctl --user start deck-service@<切り替える前の版>    # restore が失敗したら起こさない（空の保存先で動き出す）
+```
 
 ### 前の版が保存先を読めないとき
 
