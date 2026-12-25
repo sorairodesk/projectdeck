@@ -89,13 +89,15 @@ pub(crate) struct Disk {
     pub(crate) grace: Duration,
     /// 準備の1段と、`turn/start` の応答を待つ長さ。
     pub(crate) rpc: Duration,
+    /// 確認への返信を書き終えるのを待つ長さ。
+    pub(crate) write: Duration,
 }
 
 pub(crate) struct Deck {
     pub(crate) h: Harness,
     gate: Arc<Gate>,
     pub(crate) codex: Launcher,
-    claude: OpenCli,
+    pub(crate) claude: OpenCli,
     /// プールの時計。
     time: Arc<AtomicI64>,
     port: StopPort,
@@ -112,6 +114,7 @@ impl Disk {
             reap: Duration::from_millis(200),
             grace: Duration::from_millis(100),
             rpc: Duration::from_secs(30),
+            write: deck_agent::WRITE_LIMIT,
         }
     }
 
@@ -146,9 +149,20 @@ impl Disk {
         max_live_processes: Option<u32>,
         set: impl Fn(&mut Launcher),
     ) -> Deck {
+        self.open_through(max_live_processes, set, |pool| Box::new(pool))
+    }
+
+    /// プールを `wrap` で包んで動かす。
+    pub(crate) fn open_through(
+        &self,
+        max_live_processes: Option<u32>,
+        set: impl Fn(&mut Launcher),
+        wrap: impl FnOnce(ProcessPool<RoutedRuntime>) -> Box<dyn AgentRuntime>,
+    ) -> Deck {
         let gate = Arc::new(Gate::new(&self.files));
         let opts = Opts {
             rpc_timeout: self.rpc,
+            write_limit: self.write,
             ..Opts::default()
         };
         let mut codex = launcher(&opts);
@@ -181,7 +195,7 @@ impl Disk {
         let pool = ProcessPool::new(both, limits, host())
             .with_clock(move || at(clock.load(Ordering::SeqCst)))
             .with_codex_max_live(1);
-        let h = harness_kept_on(self.store(), self.data.path().join("data"), Box::new(pool));
+        let h = harness_kept_on(self.store(), self.data.path().join("data"), wrap(pool));
         h.service.set_bot_stop_port(port.clone());
         h.service.poll_works().unwrap();
         h.service.enable_codex(CodexPort::Ready(gate.clone()));

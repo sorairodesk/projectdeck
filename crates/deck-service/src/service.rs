@@ -557,6 +557,8 @@ pub struct Service {
     executors: Mutex<Vec<executor_guard::Held>>,
     /// Codex へ渡して、結果をまだ書いていない発言（`codex_messages.rs`）。いちばん内側のロック。
     codex_turns: Mutex<codex_messages::Turns>,
+    /// 開く途中と送る途中の、Codex の確認（`approvals.rs`）。
+    approvals: approvals::Approvals,
     /// Codex を始める口（`executor_start.rs`）。入れるまでは、設定がないのと同じ。
     codex: std::sync::OnceLock<crate::CodexPort>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -1184,6 +1186,7 @@ impl Service {
             executor_guards: Mutex::default(),
             executors: Mutex::default(),
             codex_turns: Mutex::default(),
+            approvals: Default::default(),
             codex: std::sync::OnceLock::new(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
@@ -1196,6 +1199,7 @@ impl Service {
         service.settle_old_lane_waits()?;
         service.open_executor_guards()?;
         service.forget_owned_processes()?;
+        service.forget_approval_sends()?;
         service.open_bot_outbox()?;
         service.open_coordinators()?;
         service.fail_interrupted_drafts();
@@ -1565,6 +1569,7 @@ impl Service {
         self.follow_executors(&events);
         self.record_events(&events);
         self.hear_executors(runtime.drain_signals());
+        self.review_approvals(runtime);
         self.review_executors(runtime);
         let limits = runtime.drain_limits();
         lock(&self.track_attempts).hear_limits(&limits);
@@ -1614,7 +1619,7 @@ impl Service {
             {
                 continue;
             }
-            if self.open_approval(&mut inner, now, &event) {
+            if self.hear_approval(&mut inner, now, &event) {
                 continue;
             }
             let audited = match &event {

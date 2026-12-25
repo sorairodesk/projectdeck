@@ -72,6 +72,12 @@ pub struct MemoryStore {
     pub fail_keyed_writes: Arc<AtomicBool>,
     /// 発言の印を付けた後で、付けられたか分からないと返す（確定だけは済んだ失敗の試験用、#90）。複製とも共有する。
     pub fail_after_start: Arc<AtomicBool>,
+    /// 版を確かめる確認を開いた後と確定した後で、書けたか分からないと返す（#90）。複製とも共有する。
+    pub fail_after_approval: Arc<AtomicBool>,
+    /// 版を確かめる確認の記録を読めない（#90）。複製とも共有する。
+    pub fail_approval_reads: Arc<AtomicBool>,
+    /// 記録した出来事を読み返せない（保存はできて、配れない。#90）。複製とも共有する。
+    pub fail_event_reads: Arc<AtomicBool>,
     /// 鍵のない順番待ちの行の書き込みを失敗させる（保存の失敗の試験用、#1566）。複製とも共有する。
     pub fail_queue_writes: Arc<AtomicBool>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
@@ -112,6 +118,14 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// [`Self::fail_after_approval`] なら、もう書いた後で失敗を返す。
+    fn fails_after_approval(&self) -> Result<(), StoreError> {
+        match self.fail_after_approval.load(Ordering::SeqCst) {
+            true => Err(StoreError::Io("書けたか分からない（試験）".into())),
+            false => Ok(()),
+        }
+    }
+
     /// 新ポリシーの確定を失敗させる印。立てている間、`commit_pressure` は何も書かずに失敗する。
     pub fn pressure_fault(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.pressure_fault)
@@ -1228,6 +1242,7 @@ impl DeckStore for MemoryStore {
         }
         // 途中で失敗したら何も記録しないように、写しに当てはめてから入れ替える。
         let mut next = self.clone();
+        let opens = !write.approvals.is_empty();
         for (id, record) in openings(&write.events, &write.approvals)? {
             if next.approvals.insert(id.clone(), record).is_some() {
                 return Err(StoreError::Conflict(format!("{id} はもうある")));
@@ -1287,6 +1302,9 @@ impl DeckStore for MemoryStore {
             }
         }
         *self = next;
+        if opens {
+            self.fails_after_approval()?;
+        }
         Ok(self.state.rev)
     }
 
@@ -1364,6 +1382,9 @@ impl DeckStore for MemoryStore {
     }
 
     fn events_since(&self, since: Rev, limit: u32) -> Result<EventsSince, StoreError> {
+        if self.fail_event_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("出来事の読み返しに失敗（試験）".into()));
+        }
         if since > self.state.rev || since.0.saturating_add(1) < self.oldest_kept.0 {
             return Ok(EventsSince::Gap {
                 oldest_kept: self.oldest_kept,
@@ -1806,6 +1827,9 @@ impl BotControlStore for MemoryStore {
 
 impl ApprovalStore for MemoryStore {
     fn approval(&self, attention: &AttentionId) -> Result<Option<ApprovalRecord>, StoreError> {
+        if self.fail_approval_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("確認の記録の読み込みに失敗（試験）".into()));
+        }
         Ok(self.approvals.get(attention).cloned())
     }
 
@@ -1846,6 +1870,7 @@ impl ApprovalStore for MemoryStore {
         }
         next.show_delivery(attention);
         *self = next;
+        self.fails_after_approval()?;
         Ok(ApprovalResolution::Decided {
             by,
             at,

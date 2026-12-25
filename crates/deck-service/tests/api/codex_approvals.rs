@@ -1,6 +1,15 @@
-//! Codex の確認（コマンドの実行やファイルの変更の許可の求め）を、版つきで開く（#90）。本物の
-//! [`deck_agent::ProcessPool`] と偽の app-server で動かす。
+//! Codex の確認（コマンドの実行やファイルの変更の許可の求め）を、版つきで開き、期限が来たら断る（#90）。本物の
+//! [`ProcessPool`] と偽の app-server で動かす。
 
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+use deck_agent::{
+    ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerErrorKind, ApprovalAnswerOutcome,
+    ApprovalChoice, ApprovalExpiry, ApprovalExpiryOutcome, ApprovalSender, ApprovalStamp,
+    ApprovalValidationError, ExecutorRoute, ExecutorSignal, ExpireApprovalError, Fence,
+    LaunchGeneration, LimitSeen, RoutedRuntime, StartPermit,
+};
 use deck_store::{ApprovalStore, EventsSince};
 use serde_json::{Value, json};
 
@@ -122,4 +131,477 @@ async fn a_changed_patch_opens_another_card() {
     assert_eq!(offer(&second).choices, ["deny", "cancel"]);
     let old = disk.store().attention(&first.id).unwrap();
     assert_eq!(old.status, AttentionStatus::Dismissed);
+}
+
+// ---- 期限・取り下げ・後始末 --------------------------------------------------------------------
+
+type Step = Box<dyn FnOnce() + Send>;
+
+/// 送り口を通る所に挟む仕掛け。
+#[derive(Clone, Default)]
+struct Door {
+    /// 断りを送る直前に、係のスレッドで1回だけ行う。
+    before: Arc<Mutex<Option<Step>>>,
+    /// 送り口を渡さない。
+    shut: Arc<Mutex<Option<ApprovalAnswerErrorKind>>>,
+}
+
+/// 係を、断りを送る直前で止めたもの。捨てると進む。
+struct Halted {
+    arrived: Receiver<()>,
+    _go: Sender<()>,
+}
+
+impl Door {
+    fn halt(&self) -> Halted {
+        let ((arrive, arrived), (go, went)) = (channel(), channel::<()>());
+        *self.before.lock().unwrap() = Some(Box::new(move || {
+            arrive.send(()).unwrap();
+            let _ = went.recv();
+        }));
+        Halted { arrived, _go: go }
+    }
+}
+
+impl Halted {
+    fn wait(&self) {
+        let limit = Duration::from_secs(10);
+        self.arrived.recv_timeout(limit).expect("係が送り始めない");
+    }
+}
+
+struct Doored(Box<dyn ApprovalSender>, Door);
+
+impl ApprovalSender for Doored {
+    fn validate(&self, answer: &ApprovalAnswer) -> Result<ApprovalStamp, ApprovalValidationError> {
+        self.0.validate(answer)
+    }
+
+    fn choices(&self, request_id: &str) -> Result<Vec<ApprovalChoice>, ApprovalValidationError> {
+        self.0.choices(request_id)
+    }
+
+    fn answer(&self, answer: ApprovalAnswer) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
+        self.0.answer(answer)
+    }
+
+    fn expire(&self, expiry: ApprovalExpiry) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
+        let before = self.1.before.lock().unwrap().take();
+        if let Some(before) = before {
+            before();
+        }
+        self.0.expire(expiry)
+    }
+}
+
+/// 送り口に [`Door`] を付けた [`AgentRuntime`]。ほかは、そのまま中へ渡す。
+struct WithDoor(ProcessPool<RoutedRuntime>, Door);
+
+macro_rules! pass_on {
+    (ref { $($read:ident($me:ident $(, $arg:ident: $ty:ty)*) $(-> $out:ty)?;)* }
+     mut { $($act:ident($me2:ident $(, $arg2:ident: $ty2:ty)*) $(-> $out2:ty)?;)* }) => {
+        $(fn $read(&$me $(, $arg: $ty)*) $(-> $out)? { $me.0.$read($($arg),*) })*
+        $(fn $act(&mut $me2 $(, $arg2: $ty2)*) $(-> $out2)? { $me2.0.$act($($arg2),*) })*
+    };
+}
+
+type Done<T = ()> = Result<T, AgentError>;
+
+impl AgentRuntime for WithDoor {
+    pass_on! {
+        ref {
+        can_start_turn(self, id: &SessionId) -> bool;
+        can_send_now(self, id: &SessionId) -> bool;
+        write_unknown(self, id: &SessionId) -> bool;
+        pause_view(self, id: &SessionId) -> Option<PauseView>;
+        unstarted_sessions(self) -> Vec<SessionId>;
+        left_nothing(self, id: &SessionId) -> bool;
+        live_sessions(self) -> Vec<SessionId>;
+        parked_sessions(self) -> Vec<SessionId>;
+        background_sessions(self) -> Vec<SessionId>;
+        unreaped(self) -> Vec<SessionId>;
+        executor_name(self) -> &'static str;
+        fence(self) -> Fence;
+        can_run_now(self, id: &SessionId) -> bool;
+        approval_fingerprint(self, id: &SessionId, request: &str) -> Option<String>;
+        generation(self, id: &SessionId) -> Option<LaunchGeneration>;
+        }
+        mut {
+        start(self, spec: LaunchSpec) -> Done<StartedSession>;
+        send(self, id: &SessionId, text: &str) -> Done<SendOutcome>;
+        start_turn(self, id: &SessionId, text: &str, attempt: &str) -> Done;
+        send_with_images(self, id: &SessionId, text: &str, images: &[ImageInput]) -> Done<SendOutcome>;
+        send_within(self, id: &SessionId, text: &str, images: &[ImageInput], limit: Duration) -> Done<SendOutcome>;
+        send_now(self, id: &SessionId, text: &str, images: &[ImageInput]) -> Done<SendOutcome>;
+        send_by_person(self, id: &SessionId, text: &str, now: bool) -> Done<SendOutcome>;
+        send_before_person(self, id: &SessionId, text: &str) -> Done<SendOutcome>;
+        note_person_waits(self, id: &SessionId, waits: bool);
+        mark_bot_work(self, id: &SessionId) -> Done;
+        stop_if_idle(self, id: &SessionId, secs: u32) -> Done<bool>;
+        set_start_permit(self, permit: Arc<dyn StartPermit>);
+        answer_permission(self, id: &SessionId, request: &str, decision: PermissionDecision) -> Done;
+        interrupt(self, id: &SessionId) -> Done;
+        close(self, id: &SessionId) -> Done;
+        codex_room(self, spec: &LaunchSpec) -> Done;
+        begin_close(self, id: &SessionId) -> Done;
+        close_all(self, ids: &[SessionId]) -> Vec<Done>;
+        set_pausing(self, id: &SessionId, pausing: bool) -> Done;
+        take_stops(self) -> Vec<PauseStop>;
+        take_waiting(self) -> Vec<WaitingMessages>;
+        finish_closing(self);
+        stop_leftover(self) -> bool;
+        drain_events(self) -> Vec<DeckEvent>;
+        drain_spans(self) -> Vec<TraceSpan>;
+        drain_limits(self) -> Vec<LimitSeen>;
+        drain_signals(self) -> Vec<ExecutorSignal>;
+        park(self, id: &SessionId) -> bool;
+        }
+    }
+
+    fn approval_sender(
+        &mut self,
+        route: ExecutorRoute,
+        id: &SessionId,
+        generation: LaunchGeneration,
+    ) -> Result<Box<dyn ApprovalSender>, ApprovalAnswerErrorKind> {
+        if let Some(kind) = *self.1.shut.lock().unwrap() {
+            return Err(kind);
+        }
+        let sender = self.0.approval_sender(route, id, generation)?;
+        Ok(Box::new(Doored(sender, self.1.clone())))
+    }
+}
+
+impl Disk {
+    fn with_door(&self) -> (Deck, Door) {
+        let door = Door::default();
+        let of = door.clone();
+        let d = self.open_through(None, |_| {}, |pool| Box::new(WithDoor(pool, of)));
+        (d, door)
+    }
+
+    /// 送達の段階・わけ・後始末。ないものは `-`。
+    fn delivery(&self, card: &AttentionItem) -> String {
+        let row = self.store().approval(&card.id).unwrap().unwrap();
+        let shown = [row.delivery, row.reason, row.recovery];
+        shown.map(|part| part.unwrap_or("-".into())).join(" ")
+    }
+}
+
+const PENDING: &str = "pending - -";
+const WRITTEN: &str = "written - not_needed";
+
+/// 送り終わりを書けないようにする。`DROP TRIGGER full;` で戻す。
+const NO_ENDS: &str = "CREATE TRIGGER full BEFORE UPDATE OF delivery ON approvals
+     WHEN NEW.delivery <> 'pending' BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;";
+/// 確認を開けないようにする。
+const NO_CARDS: &str = "CREATE TRIGGER full BEFORE INSERT ON approvals
+     BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;";
+const WRITABLE: &str = "DROP TRIGGER full;";
+
+impl Deck {
+    /// 期限が来た確認を閉じ、送り終わりが残るまで待って、それを確かめる。
+    fn expire(&self, disk: &Disk, card: &AttentionItem, secs: i64, want: &str) {
+        self.h.advance(secs);
+        self.assert_expired(disk, card);
+        self.settle(disk, card, want);
+    }
+
+    fn assert_expired(&self, disk: &Disk, card: &AttentionItem) {
+        let closed = disk.store().attention(&card.id).unwrap();
+        assert_eq!(closed.status, AttentionStatus::Answered);
+        assert!(matches!(closed.answer, Some(AttentionAnswer::Deny(_))));
+        assert_eq!(closed.resolution, Some(AttentionResolution::Expired));
+        let row = disk.store().approval(&card.id).unwrap().unwrap();
+        assert_eq!(row.choice, None);
+    }
+
+    fn settle(&self, disk: &Disk, card: &AttentionItem, want: &str) {
+        self.wait("送り終わり", || disk.delivery(card) != PENDING);
+        assert_eq!(disk.delivery(card), want);
+    }
+
+    /// 何回か整理しても、相手に届いた断りは `rpcs` だけ。
+    fn assert_refused(&self, world: &World, rpcs: &[i64]) {
+        self.h.advance(20);
+        world.settle("turn/start");
+        self.h.service.pump_runtime();
+        let want = rpcs.iter().map(|rpc| (json!(rpc), "decline".into()));
+        assert_eq!(world.decisions(), want.collect::<Vec<_>>());
+    }
+}
+
+/// 期限が来るまでは何もせず、来たら閉じて、断りを1回だけ送る。会話は続く。
+#[tokio::test]
+async fn an_unanswered_card_is_refused_once_at_its_deadline() {
+    let disk = Disk::new("approve-expire");
+    let d = disk.open();
+    let (id, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    assert_eq!(d.session(&id).await.state, SessionState::WaitingPermission);
+    d.h.advance(599);
+    assert_eq!(d.card().await.id, card.id);
+    assert!(world.decisions().is_empty());
+    d.expire(&disk, &card, 1, WRITTEN);
+    assert_eq!(d.session(&id).await.state, SessionState::Working);
+    d.assert_refused(&world, &[1]);
+    let closed = d.h.service.resolved_attention().unwrap().items.remove(0);
+    let delivery = offer(&closed).delivery.clone().unwrap();
+    assert_eq!(delivery.state, "written");
+}
+
+/// 断りを返せない要求では、選べるのは「拒否して作業を止める」だけ。期限が来たら、作業を止める。
+#[tokio::test]
+async fn a_request_that_cannot_be_declined_stops_the_turn() {
+    let disk = Disk::new("approve-stop");
+    let d = disk.open();
+    let (id, world) = d.working().await;
+    world.script.lock().unwrap().ack_interrupt = true;
+    world.ask(1, "ls", &["cancel"]);
+    let card = d.card().await;
+    assert_eq!(offer(&card).choices, ["cancel"]);
+    let stopped = "not_sent decline_unrepresentable interrupt_requested";
+    d.expire(&disk, &card, 600, stopped);
+    d.until(&id, SessionState::Idle).await;
+    d.assert_refused(&world, &[]);
+    assert_eq!(world.count_method("turn/interrupt"), 1);
+}
+
+/// 1件が期限で閉じても、もう1件が開いている間は、会話は答えを待っている。
+#[tokio::test]
+async fn one_of_two_cards_can_expire() {
+    let disk = Disk::new("approve-two");
+    let d = disk.open();
+    let (id, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let first = d.card().await;
+    d.h.advance(100);
+    world.ask(2, "ls", &ALL);
+    let second = d.cards().await.remove(1);
+    assert_ne!(first.id, second.id);
+    d.expire(&disk, &first, 500, WRITTEN);
+    assert_eq!(d.card().await.id, second.id);
+    assert_eq!(d.session(&id).await.state, SessionState::WaitingPermission);
+    d.expire(&disk, &second, 100, WRITTEN);
+    assert_eq!(d.session(&id).await.state, SessionState::Working);
+    d.assert_refused(&world, &[1, 2]);
+}
+
+/// 相手が断りを読まない間も、ほかの会話の開始・発言・答え・期限は待たされない。
+#[tokio::test]
+async fn a_stuck_refusal_holds_up_nobody_else() {
+    let mut disk = Disk::new("approve-stuck");
+    disk.write = Duration::from_secs(30);
+    let d = disk.open();
+    let (id, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    *world.unread.lock().unwrap() = Some("decision");
+    d.h.advance(600);
+    d.wait("書き始め", || world.blocked.load(Ordering::SeqCst));
+
+    let claude = d.h.start(SessionRole::Work, "c").await.session.id;
+    let service = &d.h.service;
+    service.send_message(&claude, say("b", "b"), true).unwrap();
+    let ask = |request: &str| {
+        let input =
+            json!({ "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } });
+        let line = json!({ "type": "control_request", "request_id": request, "request": input });
+        d.claude.tell(d.claude.last(), [line]);
+    };
+    ask("r1");
+    let first = d.card().await;
+    assert_eq!(first.session.as_ref(), Some(&claude));
+    let allowed = answer(&d.h, &first.id, allow(), "k1").await;
+    let _: AttentionItem = read(allowed).await;
+    ask("r2");
+    let second = d.card().await;
+    d.h.advance(d.h.clock.now().secs_until(second.deadline.unwrap()));
+    assert!(d.cards().await.is_empty());
+
+    // ここまで、断りは書きかけのまま。
+    assert!(world.blocked.load(Ordering::SeqCst));
+    assert_eq!(disk.delivery(&card), PENDING);
+    world.crash();
+    d.wait("送り終わり", || disk.delivery(&card) != PENDING);
+    let end = disk.delivery(&card);
+    assert!(end.starts_with("unknown delivery_uncertain "), "{end}");
+    d.until_free(&disk, &id);
+}
+
+/// 期限が来たときに送り口がなくても、確認は閉じる。
+#[tokio::test]
+async fn a_card_expires_even_when_codex_cannot_be_reached() {
+    let disk = Disk::new("approve-gone");
+    let (d, door) = disk.with_door();
+    let (_, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    *door.shut.lock().unwrap() = Some(ApprovalAnswerErrorKind::StaleGeneration);
+    let unsent = "not_sent entry_error:stale_generation not_needed";
+    d.expire(&disk, &card, 600, unsent);
+    d.assert_refused(&world, &[]);
+}
+
+/// 閉じた後、断りを送る前に、Codex が要求を取り下げる。閉じ方は変わらず、会話も残る。
+#[tokio::test]
+async fn a_request_withdrawn_before_the_refusal_is_sent() {
+    let disk = Disk::new("approve-withdrawn");
+    let (d, door) = disk.with_door();
+    let (id, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    let halted = door.halt();
+    d.h.advance(600);
+    halted.wait();
+    world.notice("serverRequest/resolved", json!({ "requestId": 1 }));
+    d.h.service.pump_runtime();
+    drop(halted);
+    let missing = "not_sent entry_error:rpc_binding_missing not_needed";
+    d.settle(&disk, &card, missing);
+    d.assert_expired(&disk, &card);
+    assert_eq!(d.session(&id).await.state, SessionState::Working);
+    d.assert_refused(&world, &[]);
+}
+
+/// 結果を書けない間は残しておき、書けるようになったら書く。断りは送り直さない。
+#[tokio::test]
+async fn a_result_is_written_later_when_the_store_is_full() {
+    let disk = Disk::new("approve-full");
+    let d = disk.open();
+    let (_, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    disk.raw(NO_ENDS);
+    d.h.advance(600);
+    d.wait("断り", || world.decisions().len() == 1);
+    d.assert_refused(&world, &[1]);
+    assert_eq!(disk.delivery(&card), PENDING);
+    disk.raw(WRITABLE);
+    d.settle(&disk, &card, WRITTEN);
+    d.assert_refused(&world, &[1]);
+}
+
+/// 係が何も言わずに終わったら「分からない」と残し、Codex を待たせないように断り直す。
+#[tokio::test]
+async fn a_lost_sender_is_told_and_codex_is_refused_again() {
+    let disk = Disk::new("approve-lost");
+    let (d, door) = disk.with_door();
+    let (id, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    *door.before.lock().unwrap() = Some(Box::new(|| panic!("係が落ちる（試験）")));
+    let lost = "unknown sender_lost not_needed";
+    d.expire(&disk, &card, 600, lost);
+    d.wait("断り", || world.decisions().len() == 1);
+    d.until(&id, SessionState::Working).await;
+    d.assert_refused(&world, &[1]);
+    assert_eq!(disk.delivery(&card), lost);
+}
+
+/// 確認を保存できなければ、書けるようになってから開く。期限は、初めに開こうとした時から数える。
+#[tokio::test]
+async fn a_card_that_could_not_be_saved_opens_later() {
+    let disk = Disk::new("approve-unsaved");
+    let d = disk.open();
+    let (_, world) = d.working().await;
+    disk.raw(NO_CARDS);
+    world.ask(1, "ls", &ALL);
+    assert!(d.cards().await.is_empty());
+    d.h.advance(60);
+    assert!(d.cards().await.is_empty());
+    disk.raw(WRITABLE);
+    let card = d.card().await;
+    assert_eq!(card.deadline, Some(at(T0 + 600)));
+    d.expire(&disk, &card, 540, WRITTEN);
+    d.assert_refused(&world, &[1]);
+}
+
+/// 期限まで保存できなければ、カードを出さずに断る。その前に取り下げられたら、何も送らず、後で開きもしない。
+#[tokio::test]
+async fn a_card_that_is_never_saved_is_refused() {
+    for withdrawn in [false, true] {
+        let disk = Disk::new(&format!("approve-never-{withdrawn}"));
+        let d = disk.open();
+        let (id, world) = d.working().await;
+        disk.raw(NO_CARDS);
+        world.ask(1, "ls", &ALL);
+        assert!(d.cards().await.is_empty());
+        if withdrawn {
+            world.notice("serverRequest/resolved", json!({ "requestId": 1 }));
+            assert!(d.cards().await.is_empty());
+            disk.raw(WRITABLE);
+        }
+        d.h.advance(600);
+        d.h.service.pump_runtime();
+        if !withdrawn {
+            d.wait("断り", || world.decisions().len() == 1);
+            disk.raw(WRITABLE);
+        }
+        d.until(&id, SessionState::Working).await;
+        assert!(d.cards().await.is_empty());
+        d.assert_refused(&world, if withdrawn { &[] } else { &[1] });
+        assert!(d.h.service.resolved_attention().unwrap().items.is_empty());
+    }
+}
+
+/// 送っている途中で Deck が止まったら、次の起動で「分からない」にする。送り直さない。待機の起動は書かない。
+#[tokio::test]
+async fn a_refusal_being_sent_when_deck_stops_is_unknown_after_the_restart() {
+    for crashed in [true, false] {
+        let disk = Disk::new(&format!("approve-restart-{crashed}"));
+        let (d, door) = disk.with_door();
+        let (id, world) = d.working().await;
+        world.ask(1, "ls", &ALL);
+        let card = d.card().await;
+        let halted = door.halt();
+        d.h.advance(600);
+        halted.wait();
+        if !crashed {
+            d.h.service.shutdown();
+        }
+        drop(d);
+        assert_eq!(disk.delivery(&card), PENDING);
+        let host = Arc::new(deck_service::UnwiredHostObserver);
+        let standby = harness_in_data_dir_as(disk.data.path(), host, true);
+        drop(standby);
+        assert_eq!(disk.delivery(&card), PENDING);
+
+        let rev = disk.store().state().unwrap().rev;
+        let d = disk.open();
+        assert_eq!(disk.delivery(&card), "unknown service_stopped -");
+        d.assert_expired(&disk, &card);
+        let EventsSince::Events(events) = disk.store().events_since(rev, 100).unwrap() else {
+            panic!("出来事が残っていない");
+        };
+        let shown = events.iter().any(
+            |event| matches!(&event.event, DeckEvent::SessionUpdated(session) if session.id == id),
+        );
+        assert!(shown, "つなぎ直した画面が取り直せない");
+        assert_eq!(d.codex_starts(), 0);
+        drop(halted);
+        assert!(world.decisions().is_empty());
+    }
+}
+
+/// 相手が断りを読まないまま Deck を止めても、すぐ終わり、送っている途中のまま残らない。
+#[tokio::test]
+async fn deck_stops_while_a_refusal_is_stuck() {
+    let mut disk = Disk::new("approve-shutdown");
+    disk.write = Duration::from_secs(60);
+    let d = disk.open();
+    let (_, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    *world.unread.lock().unwrap() = Some("decision");
+    d.h.advance(600);
+    d.wait("書き始め", || world.blocked.load(Ordering::SeqCst));
+    let started = Instant::now();
+    d.h.service.shutdown();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    drop(d);
+    let _d = disk.open();
+    let end = disk.delivery(&card);
+    assert!(end.starts_with("unknown "), "{end}");
 }

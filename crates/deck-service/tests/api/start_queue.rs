@@ -1325,12 +1325,17 @@ impl OpenCli {
     /// `index` の `claude` のターンを終える。読む側が行を受け取り終えるまで待つので、あとで時計を進めても
     /// 遅れて届く行はない。
     pub(crate) fn finish_turn(&self, index: usize) {
-        let mut opened = self.opened.lock().unwrap();
-        let cli = &mut opened[index];
-        for line in [
+        self.tell(index, [
             serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }),
             serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
-        ] {
+        ]);
+    }
+
+    /// `index` の `claude` が出力した行を、読む側が受け取り終えるまで待つ。
+    pub(crate) fn tell<const N: usize>(&self, index: usize, lines: [serde_json::Value; N]) {
+        let mut opened = self.opened.lock().unwrap();
+        let cli = &mut opened[index];
+        for line in lines {
             cli.sender.send(line.to_string()).unwrap();
             cli.sent += 1;
         }
