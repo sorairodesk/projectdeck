@@ -524,6 +524,26 @@ pub(super) fn watch_stop<W: CliWriter + 'static>(sup: Supervised<W>, serial: u64
     });
 }
 
+/// `turn/start` の応答の見張り。期限までに来なければ、届いたか分からないので、世代を回収する。
+pub(super) fn watch_turn<W: CliWriter + 'static>(sup: Supervised<W>, serial: u64) {
+    let deadline = Instant::now() + sup.turn_timeout;
+    thread::spawn(move || {
+        loop {
+            let late = Instant::now() >= deadline;
+            let machine = lock(&sup.machine);
+            if machine.exit_code().is_some() || !machine.turn_unanswered(serial) {
+                return;
+            }
+            if late {
+                begin_reap(&sup);
+                return;
+            }
+            drop(machine);
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
 /// stdin を閉じて回収を頼む。待たない。状態のロックの中からも呼べる。
 pub(super) fn begin_reap<W>(sup: &Supervised<W>) {
     sup.comm_ok.store(false, Ordering::SeqCst);

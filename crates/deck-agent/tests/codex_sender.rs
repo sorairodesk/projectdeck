@@ -82,7 +82,13 @@ fn a_stuck_answer_does_not_hold_up_other_sessions() {
         assert_eq!(h.sender().answer(answer).unwrap().delivery, D::Written);
     });
     quick("発言", &mut || {
-        h.runtime.send(&h.session, "next").unwrap();
+        // ターンの途中なので断る。断るのも待たない。
+        h.runtime.send(&h.session, "next").unwrap_err();
+        let turn = json!({ "id": "tu1", "status": "completed" });
+        let params = json!({ "threadId": "th1", "turn": turn });
+        h.world()
+            .push_json(json!({ "method": "turn/completed", "params": params }));
+        start_turn(&mut h.runtime, &h.session, "next");
     });
     quick("中断", &mut || h.runtime.interrupt(&h.session).unwrap());
     quick("終了", &mut || h.runtime.close(&h.session).unwrap());

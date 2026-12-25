@@ -14,12 +14,12 @@ use deck_agent::{
     ApprovalAnswerError, ApprovalAnswerErrorKind as K, ApprovalAnswerOutcome, ApprovalAnswerPlan,
     ApprovalAnswerSessionError as SE, ApprovalChoice, ApprovalExpiry, ApprovalExpiryOutcome,
     ApprovalRecovery as R, ApprovalSender, CliRuntime, CodexAppServerExecutor, CodexFaults,
-    ExecutorRoute, ExecutorSession, ExpireApprovalError, ExpireApprovalErrorKind as XK,
-    ExpiryDeliveryCause as XC, ExpiryPlan, ExpiryPlanKind as XP, ImageInput, LaunchGeneration,
-    LaunchSpec, PermissionDecision, PoolLimits, ProcessPool, RoutedRuntime, StartedSession,
-    fake::FakeCliLauncher,
+    ExecutorRoute, ExecutorSession, ExecutorSignal as Signal, ExpireApprovalError,
+    ExpireApprovalErrorKind as XK, ExpiryDeliveryCause as XC, ExpiryPlan, ExpiryPlanKind as XP,
+    ImageInput, LaunchGeneration, LaunchSpec, PermissionDecision, PoolLimits, ProcessPool,
+    RoutedRuntime, StartedSession, fake::FakeCliLauncher,
 };
-use deck_api::{DeckEvent, HostId, SendOutcome, SessionId};
+use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, SessionState};
 use serde_json::{Value, json};
 
 fn wait(what: &str, mut cond: impl FnMut() -> bool) {
@@ -909,6 +909,17 @@ impl<R: AgentRuntime> AgentRuntime for Counting<R> {
     ) -> Result<SendOutcome, AgentError> {
         self.inner.send_with_images(session, text, images)
     }
+    fn start_turn(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        attempt: &str,
+    ) -> Result<(), AgentError> {
+        self.inner.start_turn(session, text, attempt)
+    }
+    fn can_start_turn(&self, session: &SessionId) -> bool {
+        self.inner.can_start_turn(session)
+    }
     fn answer_permission(
         &mut self,
         session: &SessionId,
@@ -955,24 +966,37 @@ impl<R: AgentRuntime> AgentRuntime for Counting<R> {
 /// Pool がほかの操作の中で取り込んだ合図も、それより前の出来事を渡すまで見せない。
 #[test]
 fn pool_shows_a_signal_only_after_the_events_before_it() {
-    let opts = Opts::default();
+    let mut opts = Opts::default();
+    opts.script.silent_start = true;
     let launcher = launcher(&opts);
     let runtime = runtime_for(&launcher, &Arc::default(), &Arc::default(), &opts);
     let mut pool = ProcessPool::new(runtime, PoolLimits::default(), HostId("host".into()))
         .with_codex_max_live(1);
-    let id = pool.start(spec(Some("go"))).unwrap().id;
-    launcher.worlds.lock().unwrap()[0].settle("turn/start");
-    std::thread::sleep(Duration::from_millis(50));
+    let id = pool.start(spec(None)).unwrap().id;
     // 発言を渡すと、中の出来事も取り込む。
-    pool.send(&id, "next").unwrap();
+    start_turn(&mut pool, &id, "a1");
     assert_eq!(pool.drain_signals(), []);
-    let events = pool.drain_events();
-    let said = |event: &&DeckEvent| matches!(event, DeckEvent::MessageAppended(_));
-    assert_eq!(events.iter().filter(said).count(), 2);
+    pool.drain_events();
     let signals = pool.drain_signals();
     assert!(
-        matches!(&signals[..], [deck_agent::ExecutorSignal::Ready { session, .. }] if *session == id)
+        matches!(&signals[..], [Signal::Ready { session, prompted: false, .. }] if *session == id)
     );
+
+    // 受け付けられた合図も、その発言の出来事より後。
+    let world = launcher.worlds.lock().unwrap()[0].clone();
+    world.settle("turn/start");
+    let call = world.sent().last().unwrap()["id"].clone();
+    world.push_json(json!({ "id": call, "result": { "turn": { "id": "tu1" } } }));
+    world.read_all();
+    pool.start_turn(&id, "b", "a2").unwrap_err();
+    assert_eq!(pool.drain_signals(), []);
+    let said = |event: &&DeckEvent| matches!(event, DeckEvent::MessageAppended(_));
+    assert_eq!(pool.drain_events().iter().filter(said).count(), 1);
+    let signals = pool.drain_signals();
+    assert!(
+        matches!(&signals[..], [Signal::TurnAccepted { session, attempt, .. }] if *session == id && attempt == "a1")
+    );
+    assert_eq!(world.count_method("turn/start"), 1);
 }
 
 #[test]
@@ -989,7 +1013,8 @@ fn pool_rejects_before_delegating_and_passes_results_through_unchanged() {
     let limits = PoolLimits::default();
     let host = HostId("host".into());
     let mut pool = ProcessPool::new(counting, limits, host).with_codex_max_live(1);
-    let (started, mut events) = start_ready(&mut pool, spec(Some("go"))).unwrap();
+    let (started, mut events) = start_ready(&mut pool, spec(None)).unwrap();
+    start_turn(&mut pool, &started.id, "go");
     let world = launcher.worlds.lock().unwrap()[0].clone();
     world.settle("turn/start");
     world.push_json(
@@ -1127,7 +1152,7 @@ fn a_mixed_pool_checks_the_route_of_each_session() {
     let routed = RoutedRuntime::new(Box::new(claude), Box::new(codex));
     let mut pool = ProcessPool::new(routed, PoolLimits::default(), host()).with_codex_max_live(1);
     let claude = pool.start(LaunchSpec::work("/work")).unwrap().id;
-    let codex = start_ready(&mut pool, spec(Some("go"))).unwrap().0.id;
+    let codex = start_ready(&mut pool, spec(None)).unwrap().0.id;
     let generation = pool.generation(&codex).unwrap();
     let mut ask = |route, id| pool.approval_sender(route, id, generation).err();
     let (to_claude, to_codex) = (ExecutorRoute::ClaudeCode, ExecutorRoute::CodexAppServer);
@@ -1260,38 +1285,43 @@ fn interrupt_and_settle_are_scoped_to_the_original_turn_and_generation() {
     );
 }
 
+/// 次の発言を、何も変えずに断る。
+fn refuses_next(s: &mut dyn ExecutorSession, why: &str) {
+    let before = s.snapshot();
+    let turn = || deck_api::TurnId("d2".into());
+    s.start_turn("next", "a", turn(), ts(T0)).unwrap_err();
+    s.send("next", &[], turn(), ts(T0)).unwrap_err();
+    assert!(!s.can_start_turn() && s.busy(), "{why}");
+    assert_eq!(s.snapshot(), before, "{why}");
+}
+
+/// 次の発言が渡り、`turn/start` が1件出る。
+fn takes_next(s: &mut dyn ExecutorSession) {
+    let turn = deck_api::TurnId("d2".into());
+    let out = s.start_turn("next", "a", turn, ts(T0)).unwrap();
+    let starts = |reply: &&String| reply.contains("\"turn/start\"");
+    assert_eq!(out.replies.iter().filter(starts).count(), 1);
+}
+
 #[test]
-fn recovery_holds_new_input_and_queued_turn_until_the_original_turn_ends() {
+fn recovery_refuses_new_input_until_the_original_turn_ends() {
     let now = ts(T0);
     let (mut s, _id, _fp) = direct_session(CodexFaults::default());
     s.line(&started("tu1"), now);
     let out = s.interrupt_target("r", &target(Some("tu1")), now).unwrap();
     assert_eq!(out.replies.len(), 1, "元ターンへ中断を送る");
 
-    // 元ターンの終了確認まで、新規入力は積むだけで turn/start を送らない。
-    let (queued, out) = s
-        .send("next", &[], deck_api::TurnId("d2".into()), now)
-        .unwrap();
-    assert!(queued, "回収中の入力はキューへ");
-    assert!(
-        out.replies.is_empty(),
-        "元ターンの終了前に turn/start を送らない"
-    );
-    assert!(s.busy());
+    // 元ターンの終了確認まで、新規入力は断る。
+    refuses_next(s.as_mut(), "回収中");
     assert!(s.stopping(&target(Some("tu1"))));
 
-    // 別ターンの通知では解けない（元ターンはまだ今のターン）。
-    // 元ターンの終了で初めてキュー済みターンが一度だけ起動する。
+    // 元ターンの終了で初めて、次の発言が渡る。
     let out = s.line(
         &json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1","status":"interrupted"}}}).to_string(),
         now,
     );
-    let starts = out
-        .replies
-        .iter()
-        .filter(|r| r.contains("\"turn/start\""))
-        .count();
-    assert_eq!(starts, 1, "終了確認の後にだけ、キューを一度起動する");
+    assert!(out.replies.is_empty(), "断った発言は残らない");
+    takes_next(s.as_mut());
     assert!(!s.stopping(&target(Some("tu1"))));
 }
 
@@ -1332,35 +1362,24 @@ fn approval_recovery_is_already_gone_only_when_the_whole_supervision_unit_is_gon
 }
 
 #[test]
-fn completion_of_another_thread_or_turn_neither_settles_the_target_nor_starts_the_queue() {
+fn completion_of_another_thread_or_turn_neither_settles_the_target_nor_frees_the_session() {
     let now = ts(T0);
     let (mut s, _id, _fp) = direct_session(CodexFaults::default());
     s.line(&started("tu1"), now);
     s.interrupt_target("r", &target(Some("tu1")), now).unwrap();
-    s.send("next", &[], deck_api::TurnId("d2".into()), now)
-        .unwrap();
     let completed = |thread: &str, turn: &str| {
         json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}}).to_string()
     };
-    // 別スレッド・別ターンの完了：元ターンの終了の証拠にならず、キューも起動しない。
+    // 別スレッド・別ターンの完了：元ターンの終了の証拠にならず、次の発言も渡らない。
     for line in [completed("other", "tu1"), completed("th1", "stale")] {
-        let out = s.line(&line, now);
-        assert!(
-            !out.replies.iter().any(|r| r.contains("turn/start")),
-            "{line}"
-        );
+        s.line(&line, now);
+        refuses_next(s.as_mut(), &line);
         assert!(s.stopping(&target(Some("tu1"))), "{line}");
     }
-    // 一致する終端で初めて確認済みになり、キューが一度だけ起動する。
-    let out = s.line(&completed("th1", "tu1"), now);
+    // 一致する終端で初めて確認済みになり、次の発言が渡る。
+    s.line(&completed("th1", "tu1"), now);
     assert!(!s.stopping(&target(Some("tu1"))));
-    assert_eq!(
-        out.replies
-            .iter()
-            .filter(|r| r.contains("turn/start"))
-            .count(),
-        1
-    );
+    takes_next(s.as_mut());
 }
 
 #[test]
@@ -1382,6 +1401,8 @@ fn reaping_rejects_new_input_and_sends_no_turn_start() {
         h.runtime.send(&h.session, "after").is_err(),
         "回収中の通常入力は拒否"
     );
+    h.runtime.start_turn(&h.session, "after", "a").unwrap_err();
+    assert!(!h.runtime.can_start_turn(&h.session));
     assert_eq!(
         w.count_method("turn/start"),
         before,
@@ -1428,34 +1449,24 @@ fn switching_to_another_turn_does_not_lift_the_recovery_hold_without_the_origina
     let (mut s, _id, _fp) = direct_session(CodexFaults::default());
     s.line(&started("tu1"), now);
     s.interrupt_target("r", &target(Some("tu1")), now).unwrap();
-    s.send("next", &[], deck_api::TurnId("d2".into()), now)
-        .unwrap();
     // 元のターンの終端なしに、別のターンへ切り替わる。そのターンが終わっても、元の終端証拠にはならない。
     s.line(&started("tu2"), now);
-    assert!(s.busy(), "回収中は、別のターンへ切り替わっても止めたまま");
-    let out = s.line(
+    refuses_next(s.as_mut(), "回収中は、別のターンへ切り替わっても止めたまま");
+    s.line(
         &json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu2","status":"completed"}}}).to_string(),
         now,
     );
     assert!(s.stopping(&target(Some("tu1"))));
-    assert!(s.busy(), "元のターンの終端が無い間は、新規入力を通さない");
-    assert!(!out.replies.iter().any(|r| r.contains("turn/start")));
-    let out = s
-        .send("later", &[], deck_api::TurnId("d3".into()), now)
-        .unwrap();
-    assert!(out.0, "回収中の入力はキューへ（起動しない）");
-    assert!(!out.1.replies.iter().any(|r| r.contains("turn/start")));
+    refuses_next(s.as_mut(), "元のターンの終端が無い間は、新規入力を通さない");
+    // 渡せないのに「手が空いた」と見せると、渡した発言が断られたままになる。
+    assert_eq!(s.snapshot().state, SessionState::Working);
     // 元のターンの終端（thread・ターン ID・終端 status）で初めて解ける。
     let out = s.line(
         &json!({"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"tu1","status":"interrupted"}}}).to_string(),
         now,
     );
     assert!(!s.stopping(&target(Some("tu1"))));
-    assert_eq!(
-        out.replies
-            .iter()
-            .filter(|r| r.contains("turn/start"))
-            .count(),
-        1
-    );
+    let idle = |event: &DeckEvent| matches!(event, DeckEvent::SessionUpdated(s) if s.state == SessionState::Idle);
+    assert!(out.events.iter().any(idle));
+    takes_next(s.as_mut());
 }

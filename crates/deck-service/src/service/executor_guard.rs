@@ -347,6 +347,8 @@ impl Service {
                         held.told = Some(not_ready(&reason));
                     }
                 }),
+                // まだ `start_turn` で渡していない。
+                ExecutorSignal::TurnAccepted { .. } | ExecutorSignal::TurnRejected { .. } => {}
             }
         }
     }

@@ -18,9 +18,9 @@ use crate::machine::Machine;
 use crate::otel::TraceExport;
 use crate::{
     AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice,
-    ApprovalExpiry, ApprovalValidationError, ExecutorRoute, ExpireApprovalErrorKind, ExpiryPlan,
-    ImageInput, LaunchGeneration, LaunchInputs, LaunchSpec, LimitSeen, PauseStop, PauseView,
-    PermissionDecision, Reclaimed, RecoveryTarget, Supervision,
+    ApprovalExpiry, ApprovalValidationError, ExecutorRoute, ExecutorSignal,
+    ExpireApprovalErrorKind, ExpiryPlan, ImageInput, LaunchGeneration, LaunchInputs, LaunchSpec,
+    LimitSeen, PauseStop, PauseView, PermissionDecision, Reclaimed, RecoveryTarget, Supervision,
 };
 
 /// 起動の入力が、検査の後に変わっていないかをもう一度見る（[`Executor::launch_recheck`]）。
@@ -277,7 +277,7 @@ pub trait ExecutorSession: Send {
     fn note_cli_version(&mut self, _version: String) {}
     /// 起動した直後に1回呼ぶ。
     fn started(&mut self, now: Timestamp) -> SessionOutput;
-    /// 発言を送る。返す値は (作業中だったので後で処理される, 出力)。
+    /// 発言を送る。返す値は (作業中だったので後で処理される, 出力)。Codex は、作業中なら断る。
     fn send(
         &mut self,
         text: &str,
@@ -285,6 +285,26 @@ pub trait ExecutorSession: Send {
         turn: TurnId,
         now: Timestamp,
     ) -> Result<(bool, SessionOutput), AgentError>;
+    /// [`crate::AgentRuntime::start_turn`] の中身。始められなければ、何も変えずに断る。
+    fn start_turn(
+        &mut self,
+        _text: &str,
+        _attempt: &str,
+        _turn: TurnId,
+        _now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        Err(AgentError::Protocol(
+            "この実行役は、試行を分けて渡せない".into(),
+        ))
+    }
+    /// 今 [`ExecutorSession::start_turn`] で始められるか。
+    fn can_start_turn(&self) -> bool {
+        false
+    }
+    /// `serial` の `turn/start` の応答を、まだ待っているか。
+    fn turn_unanswered(&self, _serial: u64) -> bool {
+        false
+    }
     /// 今 [`ExecutorSession::send_now`] で割り込めるか。割り込む渡し方のない実行役は `false`。
     fn can_send_now(&self) -> bool {
         false
@@ -498,6 +518,11 @@ pub struct SessionOutput {
     pub limits: Vec<LimitSeen>,
     /// ターンを止め始めた（#90 設計 v2.9l 2.6）。ランタイムが期限を計り、終わらなければ回収する。Claude は `None`。
     pub stop_started: Option<u64>,
+    /// ターンを頼んだ（[`ExecutorSession::turn_unanswered`] の番号）。ランタイムが期限を計り、応答がなければ回収する。
+    /// Claude は `None`。
+    pub turn_asked: Option<u64>,
+    /// 呼ぶ側への合図。`events` の後に渡す。Claude は空。
+    pub signals: Vec<ExecutorSignal>,
     /// 答えたか期限になって閉じた承認の要求（[`ExecutorSession::close_request`]）。Claude は空。
     pub closed_requests: Vec<String>,
 }

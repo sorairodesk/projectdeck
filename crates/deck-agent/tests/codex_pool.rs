@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use codex_support::*;
 use deck_agent::fake::FakeCliLauncher;
 use deck_agent::{
-    AgentError, AgentRuntime, CliRuntime, FencedWhy, LaunchSpec, PoolLimits, ProcessPool,
-    RemoteHost, RoutedRuntime, SshKeys, StartFrom, StartedBy,
+    AgentError, AgentRuntime, CliRuntime, FencedWhy, ImageInput, LaunchSpec, PoolLimits,
+    ProcessPool, RemoteHost, RoutedRuntime, SshKeys, StartFrom, StartedBy,
 };
 use deck_api::{DeckEvent, HostId, SessionId, SessionState};
 use serde_json::json;
@@ -81,12 +81,13 @@ impl Bench {
         (started.id, started.pid != 0)
     }
 
-    /// 準備の済んだ Codex と、その偽の子。
+    /// 準備の済んだ Codex と、その偽の子。`prompt` があれば、それでターンを始める。
     fn codex(&mut self, prompt: Option<&str>) -> (SessionId, World) {
-        let (started, events) = start_ready(&mut self.pool, spec(prompt)).unwrap();
+        let (started, events) = start_ready(&mut self.pool, spec(None)).unwrap();
         self.events.extend(events);
         let world = self.launcher.worlds.lock().unwrap().last().unwrap().clone();
-        if prompt.is_some() {
+        if let Some(prompt) = prompt {
+            start_turn(&mut self.pool, &started.id, prompt);
             world.settle("turn/start");
         }
         self.drain();
@@ -159,8 +160,9 @@ impl Bench {
         assert_eq!(self.pool.unstarted_sessions(), []);
         assert!(!self.pool.can_run_now(id));
         let gone = AgentError::NotReaped;
-        assert_eq!(self.pool.send(id, "x").unwrap_err(), gone);
-        assert_eq!(self.pool.send_now(id, "x", &[]).unwrap_err(), gone);
+        assert_eq!(self.pool.start_turn(id, "x", "a").unwrap_err(), gone);
+        assert!(!self.pool.can_start_turn(id));
+        assert_sends_refused(&mut self.pool, id);
         assert_eq!(self.pool.mark_bot_work(id).unwrap_err(), gone);
         let mut again = spec(None);
         again.start = StartFrom::Resume(id.clone());
@@ -174,6 +176,87 @@ impl Bench {
         assert_eq!(self.ends(id), []);
         assert_eq!(self.refused(), AgentError::NoSlot);
     }
+}
+
+/// 結果を見られない送り方は、どれも断る。
+fn assert_sends_refused(pool: &mut ProcessPool<RoutedRuntime>, id: &SessionId) {
+    let image = ImageInput {
+        media_type: "image/png".into(),
+        bytes: vec![0],
+    };
+    let refused = [
+        pool.send(id, "x"),
+        pool.send_with_images(id, "x", &[]),
+        pool.send_with_images(id, "x", &[image]),
+        pool.send_within(id, "x", &[], MS),
+        pool.send_now(id, "x", &[]),
+        pool.send_by_person(id, "x", false),
+        pool.send_by_person(id, "x", true),
+        pool.send_before_person(id, "x"),
+    ];
+    for sent in refused {
+        assert_eq!(sent.unwrap_err(), AgentError::NotOwned(id.clone()));
+    }
+}
+
+/// `Ok` を「渡した」と読む送り方は、手が空いていても作業中でも、何も書かず、何も変えずに断る。最初の発言つきでも起こさない。
+#[test]
+fn a_codex_takes_messages_only_as_attempts() {
+    let mut b = Bench::new(None, 1);
+    let with_prompt = b.pool.start(spec(Some("go"))).unwrap_err();
+    assert!(with_prompt.to_string().contains("最初の発言"));
+    assert_eq!(b.launcher.launches.load(SeqCst), 0);
+    // Claude は、今までどおり。
+    let (claude, _) = b.claude(true);
+    b.pool.send_within(&claude, "x", &[], MS * 1000).unwrap();
+    b.pool.start_turn(&claude, "x", "a").unwrap_err();
+
+    let (id, world) = b.codex(None);
+    for busy in [false, true] {
+        if busy {
+            start_turn(&mut b.pool, &id, "go");
+            world.settle("turn/start");
+            b.wait(&id, SessionState::Working);
+        }
+        let (frames, events) = (world.total_frames(), b.events.len());
+        assert_sends_refused(&mut b.pool, &id);
+        std::thread::sleep(30 * MS);
+        b.drain();
+        assert_eq!((world.total_frames(), b.events.len()), (frames, events));
+        assert_eq!(b.pool.take_waiting(), []);
+    }
+}
+
+/// 渡せるかを先に見られる。ターンの間は渡せず、断っても何も書かない。終われば渡せる。手すきの時計は、渡した時に直す。
+#[test]
+fn a_codex_takes_the_next_turn_only_when_it_can_run() {
+    let mut b = Bench::new(None, 1);
+    let (id, world) = b.codex(None);
+    b.clock.fetch_add(60, SeqCst);
+    for (n, turn) in [(1, "tu1"), (2, "tu2")] {
+        assert!(b.pool.can_run_now(&id) && b.pool.can_start_turn(&id));
+        start_turn(&mut b.pool, &id, turn);
+        assert!(!b.pool.can_run_now(&id) && !b.pool.can_start_turn(&id));
+        while world.count_method("turn/start") < n {
+            std::thread::sleep(MS);
+        }
+        world.settle("turn/start");
+        let frames = world.total_frames();
+        b.pool.start_turn(&id, "x", "x").unwrap_err();
+        assert_eq!(b.refused(), AgentError::NoSlot, "作業中");
+        assert_eq!(world.total_frames(), frames);
+        let turn = json!({ "id": turn, "status": "completed" });
+        world.push_json(
+            json!({ "method": "turn/completed", "params": { "threadId": "th1", "turn": turn } }),
+        );
+        b.wait(&id, SessionState::Idle);
+    }
+    assert_eq!(world.count_method("turn/start"), 2);
+    // 60秒は、最後の発言から数える。
+    assert_eq!(b.pool.stop_if_idle(&id, 60), Ok(false));
+    std::thread::sleep(30 * MS);
+    assert_eq!(b.pool.unreaped(), []);
+    assert!(b.pool.can_run_now(&id));
 }
 
 /// X16・X19・p6：自分で落ちた Codex は、消えるまで Codex の枠だけを持つ。Claude は待たない。
@@ -204,7 +287,7 @@ fn a_crashed_codex_frees_its_slot_when_it_is_gone() {
     b.pool.close(&id).unwrap();
     b.assert_frees(&id, &world, SessionState::Failed);
     // 閉じてあるので、中の runtime にも残らない。
-    let gone = b.pool.send(&id, "x").unwrap_err();
+    let gone = b.pool.start_turn(&id, "x", "a").unwrap_err();
     assert_eq!(gone, AgentError::NotOwned(id));
 }
 
@@ -537,7 +620,8 @@ fn a_codex_left_by_close_all_is_not_told_as_done() {
     b.pool.finish_closing();
     b.drain();
     assert_eq!((b.ends(&idle), b.ends(&crashed)), (vec![], vec![]));
-    assert_eq!(b.pool.send(&idle, "x").unwrap_err(), AgentError::NotReaped);
+    let refused = b.pool.start_turn(&idle, "x", "a").unwrap_err();
+    assert_eq!(refused, AgentError::NotReaped);
     assert_eq!(b.refused(), AgentError::NoSlot);
     left.descendants_alive.store(false, SeqCst);
     b.wait(&crashed, SessionState::Failed);

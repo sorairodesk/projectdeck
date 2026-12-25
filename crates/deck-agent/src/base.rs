@@ -413,7 +413,7 @@ pub enum ExecutorSignal {
         generation: LaunchGeneration,
         /// 提供元の会話の ID。再開に使う。
         thread_id: String,
-        /// 最初の発言を渡した。`false` は、なかったか、準備の途中の中断で取り消した。
+        /// 最初の発言を渡し始めた。`false` は、なかったか、準備の途中の中断で取り消した。
         prompted: bool,
     },
     /// 準備ができなかった。最初の発言は渡していない。このあと、消えたと確かめてから `Failed` になる。Deck が
@@ -421,6 +421,20 @@ pub enum ExecutorSignal {
     Refused {
         session: SessionId,
         generation: LaunchGeneration,
+        reason: String,
+    },
+    /// [`AgentRuntime::start_turn`] の発言が受け付けられた。発言の出来事は、もう出している。
+    TurnAccepted {
+        session: SessionId,
+        generation: LaunchGeneration,
+        attempt: String,
+    },
+    /// [`AgentRuntime::start_turn`] の発言が断られた。始まっていないと言えるときだけ出す。会話は続けられる。
+    TurnRejected {
+        session: SessionId,
+        generation: LaunchGeneration,
+        attempt: String,
+        /// 相手の文。秘密を伏せていないので、残す前に伏せる。
         reason: String,
     },
 }
@@ -436,8 +450,26 @@ pub trait AgentRuntime: Send {
     /// Deck が決めて `--session-id` で渡す。`Resume` では元の ID をそのまま使う。Codex は、準備ができるのを待たずに
     /// 戻る。できたか、断られたかは [`AgentRuntime::drain_signals`] で知らせる。
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError>;
-    /// 作業中に送ると、今のターンのあとに処理する（`SendOutcome::queued`）。
+    /// 作業中に送ると、今のターンのあとに処理する（`SendOutcome::queued`）。Codex は、作業中なら断る。
     fn send(&mut self, session: &SessionId, text: &str) -> Result<SendOutcome, AgentError>;
+    /// 手の空いた Codex の会話で、次のターンを始める。`attempt` は、呼ぶ側が決めたこの試行の ID。
+    ///
+    /// `Err` は、何も渡していないと言えるときだけ返す（準備の前、手が空いていない、終わる途中）。`Ok` の後の結果は
+    /// [`ExecutorSignal::TurnAccepted`] か [`ExecutorSignal::TurnRejected`] で返る。どちらも出ないまま会話が
+    /// `Interrupted` になれば、届いたか分からない（閉じる途中だけは、その後に届くことがある）。応答が期限までに
+    /// 来なければ、会話を終わらせる。
+    fn start_turn(
+        &mut self,
+        session: &SessionId,
+        _text: &str,
+        _attempt: &str,
+    ) -> Result<(), AgentError> {
+        Err(AgentError::NotOwned(session.clone()))
+    }
+    /// [`AgentRuntime::start_turn`] を今呼べるか。子が終わったばかりのときは、`true` でも `Err` になることがある。
+    fn can_start_turn(&self, _session: &SessionId) -> bool {
+        false
+    }
     /// 画像を添えて送る。ほかは [`AgentRuntime::send`] と同じ。
     fn send_with_images(
         &mut self,

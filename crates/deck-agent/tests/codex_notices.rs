@@ -7,11 +7,15 @@ use codex_support::*;
 
 use deck_agent::{
     ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice, ApprovalValidationError,
-    BeginSend, CodexAppServerExecutor, Executor, ExecutorSession, LaunchGeneration, LaunchSpec,
-    SessionOutput,
+    BeginSend, CodexAppServerExecutor, Executor, ExecutorSession, ExecutorSignal, LaunchGeneration,
+    LaunchSpec, SessionOutput,
 };
-use deck_api::{AttentionStatus, DeckEvent, HostId, SessionId, SessionState, TurnFinished, TurnId};
+use deck_api::{
+    AttentionStatus, ConversationMessage, DeckEvent, HostId, MessageRole, SessionId, SessionState,
+    TurnFinished, TurnId,
+};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 struct S(Box<dyn ExecutorSession>);
 
@@ -36,10 +40,37 @@ impl S {
         self.feed(json!({ "method": method, "params": params }))
     }
 
-    /// 発言を送り、`turn/start` を出したなら、その RPC の ID を返す。
-    fn say(&mut self, text: &str) -> Option<i64> {
-        let (_, out) = self.0.send(text, &[], TurnId(text.into()), ts(T0)).unwrap();
-        start_of(&out).map(|(id, _)| id)
+    /// 発言を渡し、出した `turn/start` の RPC の ID を返す。試行とターンの ID は、本文と同じ。
+    fn say(&mut self, text: &str) -> i64 {
+        assert!(self.0.can_start_turn());
+        let turn = TurnId(text.into());
+        let out = self.0.start_turn(text, text, turn, ts(T0)).unwrap();
+        assert_eq!(told(&out), [] as [&str; 0], "受け付けられるまで出さない");
+        assert!(out.turn_asked.is_some());
+        let (id, sent) = start_of(&out).unwrap();
+        assert_eq!(sent, text);
+        id
+    }
+
+    /// 手が空いていないので、何も変えずに断る。
+    fn refuses(&mut self) {
+        let before = self.0.snapshot();
+        let turn = || TurnId("x".into());
+        assert!(!self.0.can_start_turn());
+        self.0.start_turn("x", "x", turn(), ts(T0)).unwrap_err();
+        self.0.send("x", &[], turn(), ts(T0)).unwrap_err();
+        assert_eq!(self.0.snapshot(), before);
+        assert_ne!(self.state(), SessionState::Idle);
+    }
+
+    /// 手が空いている。
+    fn idle(&self) -> bool {
+        assert_eq!(self.0.busy(), self.state() != SessionState::Idle);
+        self.0.can_start_turn()
+    }
+
+    fn fail(&mut self, call: i64) -> SessionOutput {
+        self.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }))
     }
 
     fn started(&mut self, thread: Option<&str>, turn: &str) -> SessionOutput {
@@ -76,10 +107,19 @@ impl S {
     }
 
     fn ask_in(&mut self, turn: &str, rpc: Value) -> (String, String) {
-        let out = self.feed(json!({
+        let out = self.request_in(turn, rpc);
+        self.card(&out)
+    }
+
+    fn request_in(&mut self, turn: &str, rpc: Value) -> SessionOutput {
+        self.feed(json!({
             "id": rpc, "method": "item/commandExecution/requestApproval",
             "params": { "threadId": "th1", "turnId": turn, "itemId": "i", "command": "ls", "cwd": "/work" },
-        }));
+        }))
+    }
+
+    /// `out` で開いたカードの ID と指紋。
+    fn card(&self, out: &SessionOutput) -> (String, String) {
         let id = out
             .events
             .iter()
@@ -147,18 +187,31 @@ fn finished(out: &SessionOutput) -> Vec<&TurnFinished> {
         .collect()
 }
 
-fn turns(out: &SessionOutput) -> Vec<String> {
-    finished(out)
-        .iter()
-        .map(|done| done.turn_id.clone().unwrap().0)
-        .collect()
-}
-
 fn messages(out: &SessionOutput) -> usize {
     out.events
         .iter()
         .filter(|event| matches!(event, DeckEvent::MessageAppended(_)))
         .count()
+}
+
+/// 発言とターンの終わりと合図を、出した順に並べる。
+fn told(out: &SessionOutput) -> Vec<String> {
+    let turn = |id: &Option<TurnId>| id.as_ref().map_or("-", |id| id.0.as_str()).to_string();
+    let events = out.events.iter().filter_map(|event| match event {
+        DeckEvent::MessageAppended(said) if said.role == MessageRole::User => {
+            Some(format!("said {}", turn(&said.turn_id)))
+        }
+        DeckEvent::TurnFinished(done) => Some(format!("over {}", turn(&done.turn_id))),
+        _ => None,
+    });
+    let signals = out.signals.iter().map(|signal| match signal {
+        ExecutorSignal::TurnAccepted { attempt, .. } => format!("accepted {attempt}"),
+        ExecutorSignal::TurnRejected {
+            attempt, reason, ..
+        } => format!("rejected {attempt}: {reason}"),
+        other => panic!("{other:?}"),
+    });
+    events.chain(signals).collect()
 }
 
 fn dismissed(out: &SessionOutput) -> usize {
@@ -174,7 +227,7 @@ fn dismissed(out: &SessionOutput) -> usize {
 /// 発言 `a` のターン tu1 が動いている。
 fn working() -> S {
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.accept(call, "tu1");
     s.started(Some("th1"), "tu1");
     assert_eq!(s.state(), SessionState::Working);
@@ -234,7 +287,7 @@ fn a_notice_without_a_thread_is_read_only_for_items_of_this_turn() {
     );
 
     s.completed("th1", "tu1");
-    let call = s.say("b").unwrap();
+    let call = s.say("b");
     s.accept(call, "tu2");
     s.started(Some("th1"), "tu2");
     assert_eq!(messages(&s.message(None, "m1")), 0, "前のターンの item");
@@ -244,7 +297,7 @@ fn a_notice_without_a_thread_is_read_only_for_items_of_this_turn() {
 fn a_late_response_does_not_revive_a_finished_turn() {
     // 応答の前に、開始と終わりが届いた。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(Some("th1"), "tu1");
     assert_eq!(finished(&s.completed("th1", "tu1")).len(), 1);
     assert!(
@@ -256,7 +309,7 @@ fn a_late_response_does_not_revive_a_finished_turn() {
     // 遅れて届いた開始でも、生き返らない。
     s.started(Some("th1"), "tu1");
     assert_eq!(s.state(), SessionState::Idle);
-    assert!(s.say("b").is_some(), "次の発言がすぐ渡る");
+    s.say("b");
 }
 
 /// 開始と終わりが応答より先に届いても、応答が来るまで次の発言を始めない。遅れた応答が、次の発言に当たらない。
@@ -264,49 +317,308 @@ fn a_late_response_does_not_revive_a_finished_turn() {
 fn the_next_message_waits_for_the_response_of_the_one_before() {
     let ended_early = || {
         let mut s = S::new();
-        let call = s.say("a").unwrap();
-        assert_eq!(s.say("b"), None);
-        s.started(Some("th1"), "tu1");
-        let out = s.completed("th1", "tu1");
-        assert_eq!(turns(&out), ["a"]);
-        assert!(start_of(&out).is_none(), "応答待ちは1つまで");
+        let call = s.say("a");
+        s.refuses();
+        assert_eq!(told(&s.started(Some("th1"), "tu1")), ["said a"]);
+        assert_eq!(told(&s.completed("th1", "tu1")), ["over a"]);
         assert_eq!(s.state(), SessionState::Working);
+        s.refuses();
         (s, call)
     };
     let (mut s, call) = ended_early();
-    let out = s.accept(call, "tu1");
-    assert!(finished(&out).is_empty());
-    let (next, text) = start_of(&out).unwrap();
-    assert_eq!(text, "b");
+    assert_eq!(told(&s.accept(call, "tu1")), ["accepted a"]);
+    assert!(s.idle());
+    let next = s.say("b");
+    assert_eq!(told(&s.accept(call, "tu1")), [] as [&str; 0], "2回目の応答");
     s.accept(next, "tu2");
-    assert_eq!(turns(&s.completed("th1", "tu2")), ["b"]);
-    assert_eq!(s.state(), SessionState::Idle);
+    assert_eq!(told(&s.completed("th1", "tu2")), ["over b"]);
+    assert!(s.idle());
 
-    // 応答がエラーでも、もう閉じた発言は閉じ直さず、次の発言にも当てない。
+    // 動いたのに断られた。もう閉じた発言は閉じ直さず、断られたとも言わない。
     let (mut s, call) = ended_early();
-    let out = s.feed(json!({ "id": call, "error": { "code": -1, "message": "no" } }));
-    assert!(finished(&out).is_empty());
-    assert_eq!(start_of(&out).unwrap().1, "b");
+    assert_eq!(told(&s.fail(call)), [] as [&str; 0]);
+    assert!(s.0.fatal());
 
     // 応答の ID が、先に終わったターンと違う。
     let (mut s, call) = ended_early();
-    assert!(start_of(&s.accept(call, "tu3")).is_none());
+    assert_eq!(told(&s.accept(call, "tu3")), [] as [&str; 0]);
     assert!(s.0.fatal());
+}
+
+/// 発言は、受け付けられたと分かった時に1回だけ出す。成功の合図は、先に始まっていても、応答を待つ。
+#[test]
+fn a_message_is_told_once_when_it_is_accepted() {
+    // 応答が先。
+    let mut s = S::new();
+    let call = s.say("a");
+    assert_eq!(told(&s.accept(call, "tu1")), ["said a", "accepted a"]);
+    assert_eq!(told(&s.started(Some("th1"), "tu1")), [] as [&str; 0]);
+    assert_eq!(told(&s.completed("th1", "tu1")), ["over a"]);
+    // 開始が先。
+    let call = s.say("b");
+    assert_eq!(told(&s.started(Some("th1"), "tu2")), ["said b"]);
+    assert_eq!(told(&s.accept(call, "tu2")), ["accepted b"]);
+    assert_eq!(told(&s.completed("th1", "tu2")), ["over b"]);
+
+    // 合図を待つ者がいない試行でも、発言は同じ時に出る。
+    let turn = TurnId("c".into());
+    let (queued, out) = s.0.send("c", &[], turn, ts(T0)).unwrap();
+    assert!(!queued && out.turn_asked.is_some() && told(&out).is_empty());
+    let (call, _) = start_of(&out).unwrap();
+    assert_eq!(told(&s.accept(call, "tu3")), ["said c"]);
+    s.completed("th1", "tu3");
+    let (_, out) = s.0.send("d", &[], TurnId("d".into()), ts(T0)).unwrap();
+    let (call, _) = start_of(&out).unwrap();
+    assert_eq!(told(&s.fail(call)), [] as [&str; 0]);
+    assert!(s.idle());
+}
+
+/// 断られた発言は、会話に出さず、番号も使わない。すぐ次を渡せる。
+#[test]
+fn a_rejected_message_leaves_nothing_and_the_next_one_starts() {
+    let seq = |out: &SessionOutput| {
+        let said: Vec<&ConversationMessage> = out
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                DeckEvent::MessageAppended(said) => Some(said),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said.len(), 1);
+        said[0].seq
+    };
+    let mut s = working();
+    let last = seq(&s.message(Some("th1"), "m1"));
+    s.completed("th1", "tu1");
+    for text in ["b", "c"] {
+        let call = s.say(text);
+        s.refuses();
+        assert_eq!(told(&s.fail(call)), [format!("rejected {text}: no")]);
+        assert!(s.idle() && !s.0.fatal());
+        let preview = s.0.snapshot().last_message_preview;
+        assert_eq!(preview.as_deref(), Some("m1"));
+    }
+    let call = s.say("d");
+    assert_eq!(seq(&s.accept(call, "tu2")), last + 1);
+    let preview = s.0.snapshot().last_message_preview;
+    assert_eq!(preview.as_deref(), Some("d"));
+}
+
+/// 断りの文は1行にして、長すぎれば切る。文がなくても断りは伝える。
+#[test]
+fn the_reason_of_a_rejection_is_one_bounded_line() {
+    let long = "あ".repeat(5000);
+    for (error, want) in [
+        (json!({ "message": "a\n  b\tc " }), "a b c"),
+        (json!({ "message": long }), &long[..4096 * 3]),
+        (json!({ "message": 3 }), ""),
+        (json!({}), ""),
+    ] {
+        let mut s = S::new();
+        let call = s.say("a");
+        let out = s.feed(json!({ "id": call, "error": error }));
+        assert_eq!(told(&out), [format!("rejected a: {want}")]);
+    }
+}
+
+/// 応答を待つ間に、この発言のものかもしれない動きを見たら、失敗の応答でも「断られた」とは言わない。会話を終わらせる。
+#[test]
+fn a_failure_after_any_movement_is_not_a_rejection() {
+    type Move = fn(&mut S);
+    let moves: [(&str, Move, bool); 11] = [
+        (
+            "コマンドの始まりだけ",
+            |s| drop(s.command("tu1", "c")),
+            true,
+        ),
+        (
+            "コマンドの始まりと終わり",
+            |s| {
+                s.command("tu1", "c");
+                s.command_over(Some("th1"), "c");
+            },
+            true,
+        ),
+        (
+            "ターンの分からない item",
+            |s| drop(s.message(Some("th1"), "m")),
+            true,
+        ),
+        ("thread のない item", |s| drop(s.message(None, "m")), false),
+        (
+            "ターンの分からない、答えられない要求",
+            |s| {
+                let params = json!({ "threadId": "th1" });
+                s.feed(json!({ "id": 7, "method": "item/permissions/requestApproval", "params": params }));
+            },
+            true,
+        ),
+        ("開始", |s| drop(s.started(Some("th1"), "tu1")), true),
+        ("thread のない開始", |s| drop(s.started(None, "tu1")), false),
+        ("終わりだけ", |s| drop(s.completed("th1", "tu1")), false),
+        ("承認の要求", |s| drop(s.ask(json!(1))), true),
+        (
+            "どちらの開始か分からない",
+            |s| {
+                s.started(None, "tu0");
+                assert_eq!(told(&s.started(Some("th1"), "tu1")), [] as [&str; 0]);
+            },
+            false,
+        ),
+        (
+            "分からないまま終わった",
+            |s| {
+                s.started(None, "tu0");
+                s.started(Some("th1"), "tu1");
+                assert_eq!(told(&s.completed("th1", "tu1")), [] as [&str; 0]);
+                assert_eq!(s.state(), SessionState::Working);
+            },
+            false,
+        ),
+    ];
+    for (name, happen, said) in moves {
+        let mut s = S::new();
+        let call = s.say("a");
+        happen(&mut s);
+        let out = s.fail(call);
+        // 会話に出した発言だけ、ターンの終わりを出す。
+        let want: &[&str] = if said { &["over a"] } else { &[] };
+        assert_eq!(told(&out), want, "{name}");
+        assert!(s.0.fatal(), "{name}");
+        assert_eq!(s.state(), SessionState::Interrupted, "{name}");
+    }
+    // 別の thread の動きは、この発言のものではない。
+    let mut s = S::new();
+    let call = s.say("a");
+    s.started(Some("child"), "tu9");
+    s.completed("child", "tu9");
+    let item = json!({ "type": "agentMessage", "id": "m", "text": "ok" });
+    let params = json!({ "threadId": "child", "turnId": "tu9", "item": item });
+    s.note("item/completed", params);
+    assert_eq!(told(&s.fail(call)), ["rejected a: no"]);
+    // 前のターンが裏に残したコマンドの終わりも。古くて、終わったターンの記録から消えていても同じ。
+    let mut s = S::with_leftover();
+    for n in 0..70 {
+        let call = s.say("x");
+        s.accept(call, &format!("more{n}"));
+        s.completed("th1", &format!("more{n}"));
+    }
+    let call = s.say("b");
+    let output = json!({ "threadId": "th1", "turnId": "tu1", "itemId": "dev", "delta": "." });
+    s.note("item/commandExecution/outputDelta", output);
+    assert_eq!(told(&s.fail(call)), ["rejected b: no"]);
+    for named in [false, true] {
+        let mut s = S::with_leftover();
+        let call = s.say("b");
+        if named {
+            let item = json!({ "type": "commandExecution", "id": "dev", "status": "completed" });
+            let params = json!({ "threadId": "th1", "turnId": "tu1", "item": item });
+            s.note("item/completed", params);
+        } else {
+            s.command_over(Some("th1"), "dev");
+        }
+        assert_eq!(told(&s.fail(call)), ["rejected b: no"], "{named}");
+    }
+}
+
+/// 断られたと言えるのは、相手がエラーを返したときだけ。
+#[test]
+fn a_broken_response_is_not_a_rejection() {
+    for broken in [
+        json!({}),
+        json!({ "error": null }),
+        json!({ "error": "no" }),
+        json!({ "result": { "turn": {} } }),
+    ] {
+        let mut s = S::new();
+        let mut frame = broken.clone();
+        frame["id"] = json!(s.say("a"));
+        assert_eq!(told(&s.feed(frame)), [] as [&str; 0], "{broken}");
+        assert!(s.0.fatal(), "{broken}");
+    }
+    let mut s = S::new();
+    let id = s.say("a");
+    let out = s.feed(json!({ "id": id, "error": null, "result": { "turn": { "id": "tu1" } } }));
+    assert_eq!(told(&out), ["said a", "accepted a"]);
+}
+
+/// 開始も応答もまだのうちに返事が届いたら、発言を先に会話に出す。
+#[test]
+fn a_reply_before_the_start_comes_after_the_message() {
+    let mut s = S::new();
+    let call = s.say("a");
+    let out = s.message(Some("th1"), "m");
+    let roles = out.events.iter().filter_map(|event| match event {
+        DeckEvent::MessageAppended(message) => Some(message.role),
+        _ => None,
+    });
+    let roles: Vec<MessageRole> = roles.collect();
+    assert_eq!(roles, [MessageRole::User, MessageRole::Assistant]);
+    assert_eq!(told(&s.accept(call, "tu1")), ["accepted a"]);
+    assert_eq!(told(&s.completed("th1", "tu1")), ["over a"]);
+    // どちらのターンのものか分からない間は、応答まで待つ。
+    let mut s = S::new();
+    let call = s.say("a");
+    s.started(None, "tu0");
+    assert_eq!(told(&s.command("tu1", "c")), [] as [&str; 0]);
+    assert_eq!(told(&s.accept(call, "tu0")), ["said a", "accepted a"]);
+}
+
+/// 応答を待つ間に終わった会話では、結果の合図を出さない。会話に出していない発言は、ターンの終わりも出さない。
+#[test]
+fn an_exit_before_the_response_tells_no_result() {
+    for (started, want) in [(false, &[][..]), (true, &["over a"][..])] {
+        let mut s = S::new();
+        let call = s.say("a");
+        if started {
+            s.started(Some("th1"), "tu1");
+        }
+        assert_eq!(told(&s.0.exit(None, ts(T0))), want);
+        assert_eq!(told(&s.accept(call, "tu1")), [] as [&str; 0]);
+        s.refuses();
+    }
+}
+
+/// 期限の見張りは、応答が来るまで、その試行だけを「待っている」と見る。
+#[test]
+fn only_the_attempt_that_was_asked_is_unanswered() {
+    let mut s = S::new();
+    let mut ask = |text: &str| {
+        let turn = TurnId(text.into());
+        let out = s.0.start_turn(text, text, turn, ts(T0)).unwrap();
+        let (call, serial) = (start_of(&out).unwrap().0, out.turn_asked.unwrap());
+        assert!(s.0.turn_unanswered(serial));
+        s.started(Some("th1"), text);
+        assert!(s.0.turn_unanswered(serial), "始まっても、応答を待つ");
+        s.accept(call, text);
+        assert!(!s.0.turn_unanswered(serial));
+        s.completed("th1", text);
+        serial
+    };
+    let (first, second) = (ask("a"), ask("b"));
+    assert_ne!(first, second);
+    s.say("c");
+    assert!(!s.0.turn_unanswered(first) && !s.0.turn_unanswered(second));
 }
 
 /// 終わりを確かめられない応答では、待ち続けない。
 #[test]
 fn a_response_that_names_no_new_turn_is_a_violation() {
     let mut s = S::new();
-    let call = s.say("a").unwrap();
-    s.feed(json!({ "id": call, "result": { "turn": {} } }));
+    let call = s.say("a");
+    let out = s.feed(json!({ "id": call, "result": { "turn": {} } }));
     assert!(s.0.fatal(), "ターンの ID がない");
+    assert!(
+        told(&out).is_empty(),
+        "会話に出していない発言は、終わりも出さない"
+    );
 
     let mut s = working();
     s.completed("th1", "tu1");
-    let call = s.say("b").unwrap();
+    let call = s.say("b");
     s.completed("th1", "tu1");
-    s.accept(call, "tu1");
+    assert!(told(&s.accept(call, "tu1")).is_empty());
     assert!(s.0.fatal(), "前の発言で終わったターン");
 }
 
@@ -314,29 +626,23 @@ fn a_response_that_names_no_new_turn_is_a_violation() {
 #[test]
 fn an_end_before_the_response_closes_the_turn_when_the_response_names_it() {
     let mut s = S::new();
-    let call = s.say("a").unwrap();
-    assert_eq!(s.say("b"), None, "応答を待つ間は、ためる");
+    let call = s.say("a");
     s.started(None, "tu1");
-    let out = s.completed("th1", "tu1");
-    assert!(finished(&out).is_empty());
-    assert!(start_of(&out).is_none(), "応答の前に次を始めない");
-    assert_eq!(s.state(), SessionState::Working);
+    assert_eq!(told(&s.completed("th1", "tu1")), [] as [&str; 0]);
+    s.refuses();
 
+    // 発言が先、終わりが後。
     let out = s.accept(call, "tu1");
-    let done = finished(&out);
-    assert_eq!(done.len(), 1);
-    assert_eq!(
-        (done[0].turn_id.clone(), done[0].is_error),
-        (Some(TurnId("a".into())), false)
-    );
-    assert_eq!(start_of(&out).unwrap().1, "b");
+    assert_eq!(told(&out), ["said a", "over a", "accepted a"]);
+    assert!(!finished(&out)[0].is_error && s.idle());
+    s.say("b");
 }
 
 /// 開始を読めなくても、応答より先に始まった item は、このターンのもの。
 #[test]
 fn an_item_started_before_the_response_belongs_to_the_turn() {
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(None, "tu1");
     s.note(
         "item/started",
@@ -351,7 +657,7 @@ fn an_item_started_before_the_response_belongs_to_the_turn() {
 fn a_repeated_end_of_an_older_turn_does_not_close_the_new_one() {
     let mut s = working();
     s.completed("th1", "tu1");
-    let call = s.say("b").unwrap();
+    let call = s.say("b");
     assert!(finished(&s.completed("th1", "tu1")).is_empty());
     assert!(finished(&s.accept(call, "tu2")).is_empty());
     s.started(Some("th1"), "tu2");
@@ -363,28 +669,10 @@ fn a_repeated_end_of_an_older_turn_does_not_close_the_new_one() {
 #[test]
 fn a_response_that_names_another_turn_is_a_violation() {
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(Some("th1"), "tu1");
     s.accept(call, "tu2");
     assert!(s.0.fatal());
-}
-
-#[test]
-fn queued_messages_go_on_in_order_after_a_turn_fails_to_start() {
-    let mut s = S::new();
-    let first = s.say("a").unwrap();
-    for text in ["b", "c"] {
-        assert_eq!(s.say(text), None);
-    }
-    let failed = |call: i64| json!({ "id": call, "error": { "code": -1, "message": "no" } });
-    let out = s.feed(failed(first));
-    assert!(finished(&out)[0].is_error);
-    let (second, text) = start_of(&out).unwrap();
-    assert_eq!(text, "b");
-    assert_eq!(s.say("d"), None, "後から来た発言は追い越さない");
-    let out = s.feed(failed(second));
-    assert_eq!(start_of(&out).unwrap().1, "c");
-    assert_eq!(s.state(), SessionState::Working);
 }
 
 #[test]
@@ -793,7 +1081,7 @@ fn a_stop_and_an_allow_are_ordered() {
 fn a_stop_waits_for_the_turn_to_start() {
     // 応答が先。応答の前と後に、2回ずつ止める。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     let out = s.0.interrupt("r", ts(T0)).unwrap();
     let serial = out.stop_started.expect("期限を計り始める");
     assert!(interrupted(&out).is_empty() && s.0.stop_open(serial));
@@ -809,14 +1097,14 @@ fn a_stop_waits_for_the_turn_to_start() {
 
     // 開始が先。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     stop(&mut s);
     assert_eq!(interrupted(&s.started(Some("th1"), "tu1")), ["tu1"]);
     assert!(interrupted(&s.accept(call, "tu1")).is_empty());
 
     // 開始が先なら、応答の前でも許可できる。
     let mut s = S::new();
-    s.say("a").unwrap();
+    s.say("a");
     s.started(Some("th1"), "tu1");
     let (id, _) = s.ask(json!(1));
     assert!(
@@ -826,36 +1114,39 @@ fn a_stop_waits_for_the_turn_to_start() {
 
     // 応答のあとに止める。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.accept(call, "tu1");
     assert!(stop(&mut s).is_empty() && stop(&mut s).is_empty());
     assert_eq!(interrupted(&s.started(Some("th1"), "tu1")), ["tu1"]);
 
     // `threadId` のない開始は、応答の ID で分かる。応答のあとなら、今のターンの ID で分かる。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     assert!(interrupted(&s.started(None, "tu1")).is_empty());
     stop(&mut s);
-    assert_eq!(interrupted(&s.accept(call, "tu1")), ["tu1"]);
+    let out = s.accept(call, "tu1");
+    assert_eq!(interrupted(&out), ["tu1"]);
+    assert_eq!(told(&out), ["said a", "accepted a"]);
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.accept(call, "tu1");
     stop(&mut s);
     assert!(interrupted(&s.started(None, "other")).is_empty());
     assert_eq!(interrupted(&s.started(None, "tu1")), ["tu1"]);
 }
 
-/// 始まらなかったか、もう終わっている発言には、印を残さない。待っていた発言は進む。
+/// 始まらなかったか、もう終わっている発言には、印を残さない。次の発言を渡せる。
 #[test]
 fn a_stop_does_not_outlive_its_turn() {
     // 断られた。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     stop(&mut s);
-    assert!(s.say("b").is_none());
-    let out = s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
+    s.refuses();
+    let out = s.fail(call);
     assert!(interrupted(&out).is_empty());
-    let (next, _) = start_of(&out).expect("次の発言が始まる");
+    assert_eq!(told(&out), ["rejected a: no"]);
+    let next = s.say("b");
     s.accept(next, "tu2");
     s.started(Some("th1"), "tu2");
     assert!(!s.0.stopping(&target("tu2")));
@@ -868,7 +1159,7 @@ fn a_stop_does_not_outlive_its_turn() {
     // 開始に `threadId` がなく、応答より先に終わった。止めたのが、終わる前でも後でも。
     for stop_first in [true, false] {
         let mut s = S::new();
-        let call = s.say("a").unwrap();
+        let call = s.say("a");
         s.started(None, "tu1");
         if stop_first {
             stop(&mut s);
@@ -877,40 +1168,42 @@ fn a_stop_does_not_outlive_its_turn() {
         if !stop_first {
             assert!(stop(&mut s).is_empty());
         }
-        s.say("b");
+        s.refuses();
         let out = s.accept(call, "tu1");
         assert!(interrupted(&out).is_empty());
-        assert_eq!(start_of(&out).unwrap().1, "b", "{stop_first}");
+        assert_eq!(told(&out), ["said a", "over a", "accepted a"]);
+        s.say("b");
     }
 
-    // 始まってから止め、応答がエラーだった。ターンは動いているので、止めたままにする。
+    // 始まってから止め、応答がエラーだった。ターンが動いていたかもしれないので、続けない。許可もできない。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(Some("th1"), "tu1");
     assert_eq!(stop(&mut s), ["tu1"]);
-    s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
     let (id, _) = s.ask(json!(1));
     assert!(
         !s.0.approval_choices(&id)
             .contains(&ApprovalChoice::AllowOnce)
     );
+    let out = s.fail(call);
+    assert_eq!((told(&out), dismissed(&out)), (vec!["over a".into()], 1));
+    assert!(s.0.fatal() && s.0.approval_choices(&id).is_empty());
 
     // 開始を見ないまま終わったターンの応答で、印を消す。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     let serial = s.0.interrupt("r", ts(T0)).unwrap().stop_started.unwrap();
     s.completed("th1", "tu1");
     s.accept(call, "tu1");
     assert!(!s.0.stop_open(serial));
-    assert!(s.say("b").is_some());
+    s.say("b");
 
     // 前の発言のターンが後から見えて終わっても、「止める」は消えない。止めたのが、終わる前でも後でも。
     for stop_first in [true, false] {
         let mut s = S::new();
-        let call = s.say("a").unwrap();
-        s.say("b");
-        let out = s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
-        let (call, _) = start_of(&out).unwrap();
+        let call = s.say("a");
+        s.fail(call);
+        let call = s.say("b");
         s.started(None, "tu0");
         if stop_first {
             stop(&mut s);
@@ -936,7 +1229,7 @@ fn a_stop_does_not_outlive_its_turn() {
 
     // 始まって終わったあと、応答の前に止めた。後から始まる別のターンは止めない。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(Some("th1"), "tu1");
     s.completed("th1", "tu1");
     let out = s.0.interrupt("r", ts(T0)).unwrap();
@@ -949,7 +1242,7 @@ fn a_stop_does_not_outlive_its_turn() {
 
     // 止めた発言が、開始の `threadId` がないまま終わった。印は、後から始まる別のターンに移らない。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(None, "tu1");
     stop(&mut s);
     s.completed("th1", "tu1");
@@ -961,7 +1254,7 @@ fn a_stop_does_not_outlive_its_turn() {
 
     // 開始を見たターンに戻ったら、「止める」ですぐ中断を出す。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(Some("th1"), "tu1");
     s.started(Some("th1"), "tu2");
     s.completed("th1", "tu2");
@@ -970,7 +1263,7 @@ fn a_stop_does_not_outlive_its_turn() {
 
     // 応答の前に2回止めても、1つにまとめる。中断は1回で、期限は先に頼んだほうのまま。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(Some("th1"), "tu1");
     let out = s.0.interrupt("r", ts(T0)).unwrap();
     assert_eq!(interrupted(&out), ["tu1"]);
@@ -981,29 +1274,31 @@ fn a_stop_does_not_outlive_its_turn() {
     assert!(s.0.stop_open(out.stop_started.unwrap()));
     assert!(!s.0.stop_open(again.unwrap()));
     s.completed("th1", "tu1");
-    assert!(s.say("b").is_some());
+    s.say("b");
 
-    // 応答がエラーでも、動いているターンがあれば、「止める」はそちらに付く。
+    // どちらの開始か分からないまま応答がエラーなら、動いているターンに中断を向けず、会話ごと終わらせる。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     stop(&mut s);
     s.started(None, "tu0");
     assert!(interrupted(&s.started(Some("th1"), "tu1")).is_empty());
-    let out = s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
-    assert_eq!(interrupted(&out), ["tu1"]);
+    let out = s.fail(call);
+    assert!(interrupted(&out).is_empty() && told(&out).is_empty());
+    assert!(s.0.fatal());
 
     // 頼んでいないターンも混ざって、応答の前に両方終わった。発言の終わりは1回だけ知らせる。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(None, "tu1");
     s.started(Some("th1"), "tu2");
     s.completed("th1", "tu1");
-    let outs = [s.completed("th1", "tu2"), s.accept(call, "tu1")];
-    assert_eq!(outs.iter().map(|out| finished(out).len()).sum::<usize>(), 1);
+    assert!(told(&s.completed("th1", "tu2")).is_empty());
+    let out = s.accept(call, "tu1");
+    assert_eq!(told(&out), ["said a", "over a", "accepted a"]);
 
     // 今のターンが別のものになっていても、応答待ちの発言も止める。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(Some("th1"), "tu1");
     s.started(Some("th1"), "tu2");
     assert_eq!(stop(&mut s), ["tu2"]);
@@ -1012,7 +1307,7 @@ fn a_stop_does_not_outlive_its_turn() {
 
     // `threadId` のない開始が先なら、後から始まったターンを、この発言のものと決めない。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(None, "tu1");
     s.started(Some("th1"), "tu2");
     s.completed("th1", "tu1");
@@ -1021,7 +1316,7 @@ fn a_stop_does_not_outlive_its_turn() {
 
     // 先に始まったターンが動いているのに、別のターンの応答が来た。どれを待てばよいか分からない。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.started(Some("th1"), "tu1");
     s.started(Some("th1"), "tu2");
     s.completed("th1", "tu2");
@@ -1033,7 +1328,7 @@ fn a_stop_does_not_outlive_its_turn() {
 #[test]
 fn a_card_opened_before_the_response_belongs_to_the_stopped_turn() {
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     stop(&mut s);
     let (id, _) = s.ask(json!(1));
     assert!(s.0.stopping(&target("tu1")));
@@ -1043,7 +1338,7 @@ fn a_card_opened_before_the_response_belongs_to_the_stopped_turn() {
     assert_eq!(choices, [ApprovalChoice::Deny, ApprovalChoice::Cancel]);
     // 「止める」がまだなくても、回収の中断は、応答待ちの発言に向く。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.ask(json!(1));
     let out = s.0.interrupt_target("r", &target("tu1"), ts(T0)).unwrap();
     assert!(out.stop_started.is_some() && s.0.stopping(&target("tu1")));
@@ -1052,7 +1347,7 @@ fn a_card_opened_before_the_response_belongs_to_the_stopped_turn() {
 
     // 別の世代・別のセッション・終わったターン・前の発言のカードは、応答待ちの発言のものではない。
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     s.ask(json!(1));
     let mut other = target("tu1");
     other.generation = LaunchGeneration(2);
@@ -1069,9 +1364,19 @@ fn a_card_opened_before_the_response_belongs_to_the_stopped_turn() {
     stop(&mut s);
     assert!(s.0.stopping(&target("tu1")));
     assert!(!others.iter().any(|other| s.0.stopping(other)));
+    // この発言のターンが終わった後の発言にも、前のカードの中断は向かない。
+    s.completed("th1", "tu1");
+    s.accept(call, "tu1");
     s.say("b");
-    s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
-    assert!(none(&mut s, &target("tu1")));
+    assert!(none(&mut s, &target("tu1")) && !s.0.stopping(&target("tu1")));
+    // 応答を待つ間に要求が来ていたのに断られたら、続けない。
+    let mut s = S::new();
+    let call = s.say("a");
+    s.ask(json!(1));
+    assert_eq!(told(&s.fail(call)), ["over a"]);
+    assert!(s.0.fatal());
+    let late = s.0.interrupt_target("r", &target("tu1"), ts(T0));
+    assert!(late.is_err());
 
     // 今のターンのものではない要求は、許可できない。
     let mut s = working();
@@ -1086,7 +1391,7 @@ fn a_card_opened_before_the_response_belongs_to_the_stopped_turn() {
     );
 }
 
-/// 前のターンの終わりを見ないうちに、別のターンも止めた。両方が終わるまで、次の発言を始めない。
+/// 前のターンの終わりを見ないうちに、別のターンも止めた。両方が終わるまで、手が空いたと言わず、次の発言を始めない。
 #[test]
 fn two_stopped_turns_are_both_awaited() {
     let mut s = working();
@@ -1094,9 +1399,15 @@ fn two_stopped_turns_are_both_awaited() {
     s.started(Some("th1"), "tu2");
     assert!(s.0.stopping(&target("tu1")) && !s.0.stopping(&target("tu2")));
     assert_eq!(stop(&mut s), ["tu2"]);
-    assert!(s.say("next").is_none());
-    assert!(start_of(&s.completed("th1", "tu2")).is_none());
-    assert_eq!(start_of(&s.completed("th1", "tu1")).unwrap().1, "next");
+    s.refuses();
+    s.completed("th1", "tu2");
+    assert_eq!(s.state(), SessionState::Working);
+    s.refuses();
+    // 手が空いたことは、出来事で分かる。
+    let out = s.completed("th1", "tu1");
+    let idle = |event: &DeckEvent| matches!(event, DeckEvent::SessionUpdated(s) if s.state == SessionState::Idle);
+    assert!(out.events.iter().any(idle) && s.idle());
+    s.say("next");
 }
 
 /// 動いているものがなければ、「止める」は何もせずに成功する。準備の前に始まったターンは、頼んでいないので断る。
@@ -1105,7 +1416,7 @@ fn nothing_to_stop_and_nothing_asked_for() {
     let mut s = S::new();
     let out = s.0.interrupt("r", ts(T0)).unwrap();
     assert!(out.replies.is_empty() && out.stop_started.is_none());
-    assert!(s.say("a").is_some());
+    s.say("a");
 
     let mut session = CodexAppServerExecutor::new(test_profile()).session(
         &LaunchSpec::work("/work"),
@@ -1155,7 +1466,7 @@ fn a_session_that_is_ending_is_not_admitted() {
 
 /// 提供元が、頼んでいないターンを混ぜ、通知と応答をどの順で送っても：「止める」を受け付けた発言は、終わるまで許可
 /// できず、中断は1回まで。止めていない発言は中断しない。止めた発言のコマンドが残る間は、止まったとしない。全部終われば、次の
-/// 発言が進む。
+/// 発言を渡せる。発言は1回だけ、そのターンの終わりより前に出る。断った発言は、会話に何も出さない。手が空いたと言う間は、いつも渡せる。
 #[test]
 fn a_stop_is_kept_in_any_order() {
     #[derive(Default)]
@@ -1191,7 +1502,35 @@ fn a_stop_is_kept_in_any_order() {
             });
         }
     }
+    /// 試行ごとに見たもの。
+    #[derive(Default)]
+    struct Told {
+        said: HashSet<String>,
+        over: HashSet<String>,
+        accepted: HashSet<String>,
+        rejected: HashSet<String>,
+    }
+    impl Told {
+        fn hear(&mut self, out: &SessionOutput, log: &[String]) {
+            for line in told(out) {
+                let (what, id) = line.split_once(' ').unwrap();
+                let id = id.split(':').next().unwrap().to_string();
+                let said = self.said.contains(&id);
+                let new = match what {
+                    // 頼んでいないターンの終わり。
+                    "over" if id == "-" => true,
+                    "said" => !self.rejected.contains(&id) && self.said.insert(id),
+                    "over" => said && self.over.insert(id),
+                    "accepted" => said && self.accepted.insert(id),
+                    "rejected" => !said && self.rejected.insert(id),
+                    _ => false,
+                };
+                assert!(new, "{line}: {log:?}");
+            }
+        }
+    }
     let (mut kept, mut finished) = (0, 0);
+    let (mut accepted, mut rejected, mut unsure) = (0, 0, 0);
     for seed in 0..3000_u64 {
         // 3回に1回は、頼んだターンだけで、失敗もしない。
         let ordinary = seed % 3 == 0;
@@ -1212,9 +1551,12 @@ fn a_stop_is_kept_in_any_order() {
         let mut asked: Vec<(String, i64)> = Vec::new();
         // 口が失敗した。終わりの知らせが来なければ、期限で回収する。
         let mut doomed = false;
+        let mut seen = Told::default();
+        // 今の発言を渡してから、何も届いていない。
+        let mut quiet = false;
         for step in 0..32 {
             let pick = roll(turns.len().max(1));
-            let what = roll(14);
+            let what = roll(15);
             let live = |t: &Turn| !t.over;
             // 応答を待つ間に始まったターンは、応答が来るまで、その発言のものとみなす。
             let waiting = |t: &Turn| t.call.is_some() && t.held;
@@ -1224,9 +1566,18 @@ fn a_stop_is_kept_in_any_order() {
                 (10, Some(turn)) if live(turn) && turn.id == current => {
                     let item = format!("c{step}");
                     log.push(format!("command {} {item}", turn.id));
-                    s.command(&turn.id, &item);
+                    let out = s.command(&turn.id, &item);
                     commands.push((item, turn.id.clone()));
-                    continue;
+                    out
+                }
+                (14, Some(turn)) if live(turn) && turn.call.is_some() && !ordinary => {
+                    // 開始より先に、コマンドが届く。
+                    let item = format!("c{step}");
+                    log.push(format!("early command {} {item}", turn.id));
+                    quiet = false;
+                    let out = s.command(&turn.id, &item);
+                    commands.push((item, turn.id.clone()));
+                    out
                 }
                 (11, _) if !commands.is_empty() => {
                     let (item, _) = commands.swap_remove(roll(commands.len()));
@@ -1254,12 +1605,21 @@ fn a_stop_is_kept_in_any_order() {
                     let outs = serials.map(|serial| s.0.recheck_stop(*serial));
                     outs.fold(SessionOutput::default(), |mut all, out| {
                         all.replies.extend(out.replies);
+                        all.events.extend(out.events);
+                        all.signals.extend(out.signals);
                         all
                     })
                 }
                 (0, _) if step < 26 => {
+                    if s.0.busy() {
+                        s.refuses();
+                        continue;
+                    }
                     log.push("say".into());
-                    s.0.send("x", &[], TurnId("x".into()), ts(T0)).unwrap().1
+                    quiet = true;
+                    let id = format!("x{step}");
+                    let turn = TurnId(id.clone());
+                    s.0.start_turn("x", &id, turn, ts(T0)).unwrap()
                 }
                 (1, _) if extra < 2 && !ordinary => {
                     let id = format!("u{}", turns.len());
@@ -1282,6 +1642,7 @@ fn a_stop_is_kept_in_any_order() {
                     let thread = (what == 3).then_some("th1");
                     log.push(format!("started {thread:?} {}", turn.id));
                     turn.seen = true;
+                    quiet = false;
                     turn.mistaken |= waiting;
                     let id = turn.id.clone();
                     if thread.is_some() {
@@ -1292,6 +1653,7 @@ fn a_stop_is_kept_in_any_order() {
                 (5, Some(turn)) if live(turn) && (turn.seen || turn.mine) => {
                     log.push(format!("completed {}", turn.id));
                     turn.over = true;
+                    quiet = false;
                     let id = turn.id.clone();
                     s.completed("th1", &id)
                 }
@@ -1306,17 +1668,21 @@ fn a_stop_is_kept_in_any_order() {
                 (9, Some(turn)) if turn.call.is_some() && !ordinary && roll(3) == 0 => {
                     log.push(format!("error {}", turn.id));
                     turn.failed = true;
-                    let held = turn.held;
                     let call = turn.call.take().unwrap();
-                    // 動いているターンがあれば、「止める」はそちらに移る。
-                    for turn in turns.iter_mut().filter(|t| t.id == current) {
-                        turn.mistaken |= held;
-                    }
-                    s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }))
+                    let out = s.fail(call);
+                    // 何も見ていないときだけ、断られたと言う。
+                    assert_eq!((out.signals.len(), s.0.fatal()), (quiet.into(), !quiet));
+                    rejected += usize::from(quiet);
+                    unsure += usize::from(!quiet);
+                    out
                 }
                 _ => continue,
             };
             watch(&mut turns, &out, &log);
+            seen.hear(&out, &log);
+            if s.state() == SessionState::Idle {
+                assert!(s.idle(), "{log:?}");
+            }
             serials.extend(out.stop_started);
             asked.extend(terminals(&out));
             assert!(asked.len() <= 1, "同時に1つまで: {log:?}");
@@ -1325,7 +1691,6 @@ fn a_stop_is_kept_in_any_order() {
                 // 止めたターンのコマンドが動いている間は、止まったとしない。
                 let left = commands.iter().any(|command| command.1 == turn.id);
                 assert!(!left || s.0.busy(), "{}: {log:?}", turn.id);
-                assert!(!left || start_of(&out).is_none(), "{}: {log:?}", turn.id);
             }
             let strange = turns.iter().any(|t| !t.mine || t.failed);
             if s.0.fatal() {
@@ -1343,7 +1708,10 @@ fn a_stop_is_kept_in_any_order() {
                         assert_eq!(turn.interrupts, 1, "{}: {log:?}", turn.id);
                     }
                     let rpc = json!(step * 100 + at);
-                    let (card, _) = s.ask_in(&turn.id, rpc.clone());
+                    quiet = false;
+                    let out = s.request_in(&turn.id, rpc.clone());
+                    seen.hear(&out, &log);
+                    let (card, _) = s.card(&out);
                     let allow = s.0.approval_choices(&card);
                     let allow = allow.contains(&ApprovalChoice::AllowOnce);
                     assert!(!allow, "{}: {log:?}", turn.id);
@@ -1352,7 +1720,7 @@ fn a_stop_is_kept_in_any_order() {
                 }
             }
         }
-        // 残りを全部終わらせると、次の発言が始まる。
+        // 残りを全部終わらせると、次の発言を渡せる。
         while !s.0.fatal() {
             let open = turns.iter_mut().find(|t| t.call.is_some() || !t.over);
             let out = if let Some((method, id)) = asked.pop() {
@@ -1377,17 +1745,25 @@ fn a_stop_is_kept_in_any_order() {
                 break;
             };
             watch(&mut turns, &out, &log);
+            seen.hear(&out, &log);
             asked.extend(terminals(&out));
             for serial in &serials {
                 asked.extend(terminals(&s.0.recheck_stop(*serial)));
             }
         }
+        accepted += seen.accepted.len();
         if !s.0.fatal() && !doomed {
             finished += 1;
-            assert!(s.say("last").is_some(), "{log:?}");
+            // 受け付けられた発言は、どれも会話に出て、終わった。
+            assert_eq!(seen.said, seen.accepted, "{log:?}");
+            assert_eq!(seen.over, seen.accepted, "{log:?}");
+            assert!(s.idle(), "{log:?}");
+            s.say("last");
         }
     }
     assert!(kept > 1000 && finished > 1000, "{kept} {finished}");
+    let results = [accepted, rejected, unsure];
+    assert!(results.iter().all(|n| *n > 50), "{results:?}");
 }
 
 // ---- 止めた後に残ったコマンド（#90 設計 v2.9l 2.6） ---------------------------------------------
@@ -1407,12 +1783,12 @@ fn terminals(out: &SessionOutput) -> Vec<(String, i64)> {
 }
 
 impl S {
-    fn command(&mut self, turn: &str, item: &str) {
+    fn command(&mut self, turn: &str, item: &str) -> SessionOutput {
         let item = json!({ "type": "commandExecution", "id": item, "status": "inProgress" });
         self.note(
             "item/started",
             json!({ "threadId": "th1", "turnId": turn, "item": item }),
-        );
+        )
     }
 
     fn command_over(&mut self, thread: Option<&str>, item: &str) -> SessionOutput {
@@ -1450,7 +1826,7 @@ impl S {
 
     /// 次の発言を tu2 として始める。
     fn next_turn(&mut self) {
-        let call = self.say("b").unwrap();
+        let call = self.say("b");
         self.accept(call, "tu2");
         self.started(Some("th1"), "tu2");
     }
@@ -1463,10 +1839,10 @@ fn a_stop_also_stops_the_commands_left_behind() {
     s.command("tu1", "a");
     assert_eq!(s.0.background_tasks(), 0, "今のターンのコマンド");
     let serial = s.0.interrupt("r", ts(T0)).unwrap().stop_started.unwrap();
-    s.say("next");
     let out = s.completed("th1", "tu1");
     assert_eq!(finished(&out).len(), 1);
-    assert!(start_of(&out).is_none() && s.0.busy() && s.0.stop_open(serial));
+    s.refuses();
+    assert!(s.0.stop_open(serial));
     assert_eq!(
         (s.state(), s.0.background_tasks()),
         (SessionState::Working, 1)
@@ -1485,8 +1861,10 @@ fn a_stop_also_stops_the_commands_left_behind() {
     let [(_, list)] = &terminals(&s.0.recheck_stop(serial))[..] else {
         panic!("list を出し直す");
     };
-    let out = s.listed(*list, &[]);
-    assert_eq!(start_of(&out).unwrap().1, "next");
+    s.refuses();
+    s.listed(*list, &[]);
+    assert!(s.idle());
+    s.say("next");
     assert!(!s.0.stop_open(serial) && s.0.recheck_stop(serial).replies.is_empty());
     assert_eq!(s.0.background_tasks(), 0);
 
@@ -1506,15 +1884,17 @@ fn a_command_that_ends_by_itself_also_ends_the_stop() {
         let mut s = working();
         s.command("tu1", "a");
         let serial = s.0.interrupt("r", ts(T0)).unwrap().stop_started.unwrap();
-        s.say("next");
         let out = s.completed("th1", "tu1");
+        s.refuses();
         (s, serial, out)
     };
     let (mut s, _, out) = leaving();
     let clean = terminals(&out)[0].1;
-    assert!(start_of(&s.command_over(None, "a")).is_none());
+    s.command_over(None, "a");
+    s.refuses();
     let out = s.feed(json!({ "id": clean, "result": {} }));
-    assert!(terminals(&out).is_empty() && start_of(&out).is_some());
+    assert!(terminals(&out).is_empty() && s.idle());
+    s.say("next");
 
     let no = |id: i64| json!({ "id": id, "error": { "code": 1, "message": "no" } });
     for case in 0..4 {
@@ -1528,8 +1908,10 @@ fn a_command_that_ends_by_itself_also_ends_the_stop() {
         assert!(s.feed(failed).replies.is_empty());
         assert!(s.0.recheck_stop(serial).replies.is_empty(), "{case}");
         assert!(s.0.stop_open(serial) && !s.0.fatal());
-        let out = s.command_over(Some("th1"), "a");
-        assert!(start_of(&out).is_some() && !s.0.stop_open(serial));
+        s.refuses();
+        s.command_over(Some("th1"), "a");
+        assert!(s.idle() && !s.0.stop_open(serial));
+        s.say("next");
     }
 }
 
@@ -1570,8 +1952,10 @@ fn a_stop_without_a_turn_stops_the_leftover_commands() {
     let list = s.cleaned(&out);
     let again = s.0.interrupt("r", ts(T0)).unwrap();
     assert!(again.replies.is_empty() && again.stop_started.is_none());
-    assert!(s.say("next").is_none());
-    assert!(start_of(&s.listed(list, &[])).is_some() && !s.0.stop_open(serial));
+    s.refuses();
+    s.listed(list, &[]);
+    assert!(s.idle() && !s.0.stop_open(serial));
+    s.say("next");
 
     // 終わらせる途中は、待っても仕方がないので付けない。
     let mut s = S::with_leftover();
@@ -1626,7 +2010,7 @@ fn an_interrupt_by_the_deck_leaves_earlier_commands_alone() {
     }
     // 応答待ちの発言を利用者が止め、そのターンを Deck も止めた。1つにまとめても、利用者が頼んだことは残る。
     let mut s = S::with_leftover();
-    let call = s.say("b").unwrap();
+    let call = s.say("b");
     s.started(None, "tu9");
     stop(&mut s);
     s.started(Some("th1"), "tu2");
@@ -1640,12 +2024,15 @@ fn an_interrupt_by_the_deck_leaves_earlier_commands_alone() {
 #[test]
 fn a_stop_that_found_no_turn_still_stops_the_commands() {
     let mut s = S::with_leftover();
-    let call = s.say("b").unwrap();
+    let call = s.say("b");
     assert!(stop(&mut s).is_empty());
-    let out = s.feed(json!({ "id": call, "error": { "code": 1, "message": "no" } }));
+    let out = s.fail(call);
+    // 断られた発言は、片づけを待たずに、結果が決まる。
+    assert_eq!(told(&out), ["rejected b: no"]);
     let list = s.cleaned(&out);
+    s.refuses();
     s.listed(list, &[]);
-    assert!(!s.0.busy());
+    assert!(s.idle());
 }
 
 /// 動いているほかのターンのコマンドは、残ったものに数えない。後から増えた分のために、`clean` はもう1回出す。
@@ -1734,7 +2121,7 @@ fn a_list_only_settles_what_it_was_asked_about() {
 fn commands_before_the_response_belong_to_the_message() {
     let ask = json!({ "id": 9, "method": "unknown/ask", "params": {} });
     let mut s = S::new();
-    let call = s.say("a").unwrap();
+    let call = s.say("a");
     assert!(s.feed(ask).stop_started.is_some());
     s.command("tu1", "a");
     assert_eq!(s.0.background_tasks(), 0);

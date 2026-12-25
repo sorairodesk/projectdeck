@@ -42,6 +42,11 @@ impl CodexSession {
         self.left.running.insert(id.to_string(), turn);
     }
 
+    pub(super) fn command_runs(&self, id: Option<&Value>) -> bool {
+        let id = id.and_then(Value::as_str);
+        id.is_some_and(|id| self.left.running.contains_key(id))
+    }
+
     /// 動いていると分かっていたコマンドなら `true`。
     pub(super) fn command_ended(&mut self, id: Option<&Value>) -> bool {
         let id = id.and_then(Value::as_str);
@@ -110,7 +115,7 @@ impl CodexSession {
         self.stops.iter().any(|stop| stop.what == StopOf::Commands)
     }
 
-    /// 残ったコマンドが終わっていれば印を消し、待っていた発言を始める。まだなら、`clean` を1回出す。応答を待つ間は
+    /// 残ったコマンドが終わっていれば印を消す。まだなら、`clean` を1回出す。応答を待つ間は
     /// 終わりにしない（応答は受付だけのこともあるが、その後の要求は `clean` の後ろに並ぶ）。
     pub(super) fn clean_up(&mut self, now: Timestamp, out: &mut SessionOutput) {
         let commands = |stop: &Stop| stop.what == StopOf::Commands;
@@ -124,7 +129,6 @@ impl CodexSession {
             self.stops.remove(at);
             self.left.rpc = Rpc::None;
             self.left.unknown = false;
-            self.start_next_queued(out);
             self.settle_state();
             self.refresh(now, out);
         } else if !self.stops[at].sent {

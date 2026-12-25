@@ -97,6 +97,14 @@ impl AgentRuntime for Side {
         self.log("can_send_now");
         true
     }
+    fn start_turn(&mut self, _: &SessionId, _: &str, _: &str) -> Result<(), AgentError> {
+        self.log("start_turn");
+        Ok(())
+    }
+    fn can_start_turn(&self, _: &SessionId) -> bool {
+        self.log("can_start_turn");
+        true
+    }
     fn send_by_person(
         &mut self,
         _: &SessionId,
@@ -344,7 +352,7 @@ impl StartPermit for Yes {
 fn every_call_reaches_the_side_of_its_session() {
     type Call = fn(&mut RoutedRuntime, &SessionId);
     type Whole = fn(&mut RoutedRuntime);
-    let own: [(&str, Call); 24] = [
+    let own: [(&str, Call); 26] = [
         ("send", |r, s| drop(r.send(s, "x"))),
         ("send_with_images", |r, s| {
             drop(r.send_with_images(s, "x", &[]))
@@ -352,6 +360,8 @@ fn every_call_reaches_the_side_of_its_session() {
         ("send_within", |r, s| drop(r.send_within(s, "x", &[], SLOW))),
         ("send_now", |r, s| drop(r.send_now(s, "x", &[]))),
         ("can_send_now", |r, s| assert!(r.can_send_now(s))),
+        ("start_turn", |r, s| r.start_turn(s, "x", "a").unwrap()),
+        ("can_start_turn", |r, s| assert!(r.can_start_turn(s))),
         ("send_by_person", |r, s| {
             drop(r.send_by_person(s, "x", false))
         }),
