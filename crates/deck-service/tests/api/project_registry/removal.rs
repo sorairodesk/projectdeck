@@ -709,7 +709,7 @@ fn register_p(h: &Harness, dir: &Path) {
 }
 
 /// [`register_p`] の、`removed_at` に外してあるもの。
-fn register_p_as(h: &Harness, dir: &Path, removed_at: Option<&str>) {
+pub(crate) fn register_p_as(h: &Harness, dir: &Path, removed_at: Option<&str>) {
     register_p_with(h, dir, &["o/r"], &json!({"removed_at": removed_at}));
 }
 

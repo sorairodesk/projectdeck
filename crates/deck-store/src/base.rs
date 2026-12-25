@@ -605,6 +605,12 @@ pub trait BotOutboxStore {
     fn edit_bot_message(&mut self, id: &QueuedMessageId, text: &str) -> Result<bool, StoreError>;
     /// 消す。
     fn remove_bot_messages(&mut self, ids: &[QueuedMessageId]) -> Result<(), StoreError>;
+    /// `gone` を消し、`new` を後ろに足す。どちらかが書けなければ、何も変えない。
+    fn swap_bot_messages(
+        &mut self,
+        gone: &[QueuedMessageId],
+        new: &[NewBotMessage],
+    ) -> Result<(), StoreError>;
     /// 起動時に、渡している途中で終わったものを「分からない」にし、`before` より前の「分からない」を消す。
     fn settle_bot_messages(&mut self, before: Timestamp) -> Result<(), StoreError>;
 }

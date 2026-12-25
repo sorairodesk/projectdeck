@@ -662,7 +662,7 @@ async fn the_bot_is_told_when_the_kept_message_cannot_be_handed() {
 // ---- Deck の知らせとの重なり（#1706） ----
 
 /// 作業 #1 の PR #7 の CI が `ci` になる。
-fn show_ci(h: &Harness, head: &str, ci: CiState) {
+pub(crate) fn show_ci(h: &Harness, head: &str, ci: CiState) {
     let mut work = work_summary(1, Column::InProgress);
     work.pr = Some(PrRef {
         head_sha: Some(head.into()),
@@ -673,7 +673,7 @@ fn show_ci(h: &Harness, head: &str, ci: CiState) {
     h.service.advance_merge_queue().unwrap();
 }
 
-const CI_FAILED: &str = "の CI が落ちました";
+pub(crate) const CI_FAILED: &str = "の CI が落ちました";
 /// Deck の知らせに添える、続きも頼む文だけにある言葉。
 const GO_ON_TOO: &str = "途中までの作業を確かめて、続きも進めて";
 

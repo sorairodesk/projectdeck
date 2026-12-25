@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{BotStopRequest, STOP_DEADLINE, StartedBy, StopError, StopOp, StopPort};
 use deck_api::{
-    ApiError, ApiErrorKind, AttentionItem, BotApprovalKind, BotControlCommand, BotControlResponse,
-    BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope, DeckEvent, Ownership,
-    SessionId, SessionRole, SessionState, Timestamp, without_code,
+    AgentSession, ApiError, ApiErrorKind, AttentionItem, BOT_PAUSE_CODEX_OPEN, BotApprovalKind,
+    BotControlCommand, BotControlResponse, BotControlStatus, BotHandoffMode, BotOperation,
+    BotPhase, BotScope, DeckEvent, Ownership, Provider, SessionId, SessionRole, SessionState,
+    Timestamp, without_code,
 };
 use deck_store::{BootRewrite, BotControlCommit, BotTable, StoreError};
 use serde::{Deserialize, Serialize};
@@ -796,7 +797,7 @@ impl Service {
     }
 
     /// 実行の項目に、どの会話か、別の端末で動かして残っている実行を足す。見せるためだけで、保護を外してよいかは
-    /// [`Item::outside`] と判定で決める。OS は見ない。
+    /// [`Item::outside`] と判定で決める。OS は見ない。利用者が終わらせないと進まない Codex の会話なら、そう伝える（#90）。
     fn bot_show_runs(&self, status: &mut BotControlStatus, state: &BotState) {
         let runs: HashMap<&str, &Item> = state
             .items
@@ -813,10 +814,13 @@ impl Service {
         let port = self.bot_port();
         let earlier = self.bot_outside_by_boot();
         // 読めなければ、会話へのリンクを出さないだけにする。
-        let sessions: HashSet<String> = lock(&self.inner)
+        let sessions: HashMap<String, AgentSession> = lock(&self.inner)
             .store
             .state()
-            .map(|state| state.sessions.into_iter().map(|s| s.id.0).collect())
+            .map(|state| {
+                let sessions = state.sessions.into_iter();
+                sessions.map(|s| (s.id.0.clone(), s)).collect()
+            })
             .unwrap_or_default();
         for view in &mut status.unresolved {
             let Some(item) = view.item_id.as_deref().and_then(|id| runs.get(id)) else {
@@ -842,10 +846,37 @@ impl Service {
             view.sessions = std::iter::once(run)
                 .filter(|run| !view.outside.contains(run))
                 .chain(&view.outside)
-                .filter(|id| sessions.contains(*id))
+                .filter(|id| sessions.contains_key(*id))
                 .map(|id| SessionId(id.clone()))
                 .collect();
+            if view.code == EVIDENCE_TIMEOUT
+                && let Some(session) = sessions.get(run)
+                && self.left_to_the_user(port.as_ref(), session)
+            {
+                let name = match &session.name {
+                    Some(name) => format!("会話「{name}」"),
+                    None => format!("会話（ID {}）", session.id),
+                };
+                view.code = BOT_PAUSE_CODEX_OPEN.into();
+                view.detail = format!(
+                    "{name}が終わるまで、停止中になりません。Codex は終わると続きができないので、Deck からは終わらせません。この会話を終わらせると、停止が進みます。"
+                );
+            }
         }
+    }
+
+    /// 利用者が始めて、まだ終わり始めていない Codex か。停止の間も、Deck からは終わらせない。
+    fn left_to_the_user(&self, port: Option<&StopPort>, session: &AgentSession) -> bool {
+        if session.provider != Provider::Codex
+            || super::super::is_ended(session.state)
+            || self.is_ending(&session.id)
+        {
+            return false;
+        }
+        let mut left = port.map_or_else(Vec::new, StopPort::unproven);
+        left.retain(|run| run.execution_id == session.id.0);
+        // 世代が2つ残っていれば、この会話を終わらせても進むとは言えない。
+        matches!(&left[..], [only] if only.started_by == StartedBy::Manual)
     }
 
     /// 制御状態を復元したか（起動の途中と、読めなかったときは偽）。
@@ -1545,6 +1576,9 @@ impl Service {
     /// 保存する前に失敗して残った登録を取りこぼすため。対象は、起動元が bot のもの、統括 dot の役割のもの、
     /// dot に割り当てられているもの（手動で始めて、あとから割り当てたものを含む）。利用者が直接始めただけの
     /// 作業は入れない。保存済みのセッションからも選び、監督に登録のない実行を見落とさない。
+    ///
+    /// Codex の会話は、停止ポートに未証明の世代があれば、割り当てを見ない（#90）。bot の発言は、並んでから渡るまでに
+    /// 時間があり、渡る直前に `bot_work` が付く。割り当てで選ぶと、まだ何も渡っていない利用者の会話の終わりまで待つ。
     pub(super) fn bot_executions(&self) -> Result<Vec<(String, BotScope)>, ApiError> {
         let unproven = self.bot_port().map(|port| port.unproven());
         let (sessions, bindings) = {
@@ -1553,14 +1587,18 @@ impl Service {
             (state.sessions, state.bindings)
         };
         let workers = lock(&self.dot_workers);
+        let assigned = |id: &SessionId| {
+            let codex = |s: &AgentSession| s.id == *id && s.provider == Provider::Codex;
+            let mut runs = unproven.iter().flatten();
+            workers.dot_of(id).is_some()
+                && !(sessions.iter().any(codex) && runs.any(|run| run.execution_id == id.0))
+        };
         let mut found: BTreeSet<String> = BTreeSet::new();
         for execution in unproven.iter().flatten() {
             if execution.started_by == StartedBy::Bot
                 || execution.bot_work
                 || execution.role.as_deref() == Some("coordinator")
-                || workers
-                    .dot_of(&SessionId(execution.execution_id.clone()))
-                    .is_some()
+                || assigned(&SessionId(execution.execution_id.clone()))
             {
                 found.insert(execution.execution_id.clone());
             }
@@ -1569,8 +1607,7 @@ impl Service {
             let live = !super::super::is_ended(session.state)
                 && session.state != SessionState::Unknown
                 && matches!(session.ownership, Ownership::Owned(_));
-            let bot_owned = session.role == Some(SessionRole::Coordinator)
-                || workers.dot_of(&session.id).is_some();
+            let bot_owned = session.role == Some(SessionRole::Coordinator) || assigned(&session.id);
             if !live || !bot_owned {
                 continue;
             }
@@ -1961,13 +1998,13 @@ impl Service {
                 ),
             },
             Ok(evidence) => Probe::Unproven {
-                code: "bot_pause_stop_evidence_timeout",
+                code: EVIDENCE_TIMEOUT,
                 detail: evidence
                     .unknown_reason
                     .unwrap_or_else(|| "書込み能力の失効を確認できない".into()),
             },
             Err(StopError::Timeout) => Probe::Unproven {
-                code: "bot_pause_stop_evidence_timeout",
+                code: EVIDENCE_TIMEOUT,
                 detail: "30 秒の総期限内に停止証拠が届かない".into(),
             },
             Err(StopError::NotRegistered(_)) | Err(StopError::Closed) | Err(StopError::Fenced) => {
@@ -1977,7 +2014,7 @@ impl Service {
                 }
             }
             Err(StopError::Mismatch(why)) => Probe::Unproven {
-                code: "bot_pause_stop_evidence_timeout",
+                code: EVIDENCE_TIMEOUT,
                 detail: format!("証拠の照合が一致しない: {why}"),
             },
         }
@@ -2119,7 +2156,7 @@ impl Service {
             ),
             Ok(evidence) => (
                 if terminate {
-                    "bot_pause_stop_evidence_timeout"
+                    EVIDENCE_TIMEOUT
                 } else {
                     "bot_pause_force_interrupt"
                 },
@@ -2130,12 +2167,12 @@ impl Service {
                 false,
             ),
             Err(StopError::Timeout) => (
-                "bot_pause_stop_evidence_timeout",
+                EVIDENCE_TIMEOUT,
                 "30 秒の総期限内に証拠が届かない（再送・自動昇格はしない）".to_string(),
                 false,
             ),
             Err(other) => (
-                "bot_pause_stop_evidence_timeout",
+                EVIDENCE_TIMEOUT,
                 format!("停止要求が通らない: {other:?}"),
                 false,
             ),
@@ -2466,6 +2503,8 @@ struct CurrentRuns {
     generations: Vec<u64>,
 }
 
+/// 動いているか、終わったと確かめられない。
+const EVIDENCE_TIMEOUT: &str = "bot_pause_stop_evidence_timeout";
 const OUTSIDE_CODE: &str = "bot_pause_supervision_unsupported";
 const OUTSIDE_RUN: &str = "別の端末（ssh）で動かした実行は、接続先で終わったかを確かめられない";
 

@@ -110,7 +110,7 @@ impl Holding {
 }
 
 /// 知らせに載せる発言の頭。1行にし、秘密の形を伏せてから切る。
-fn head(text: &str) -> String {
+pub(super) fn head(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     clip(&crate::redact::redacted(&words.join(" ")), HEAD_CHARS)
 }

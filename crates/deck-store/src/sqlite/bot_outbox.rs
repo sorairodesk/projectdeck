@@ -172,12 +172,21 @@ impl BotOutboxStore for SqliteStore {
     }
 
     fn remove_bot_messages(&mut self, ids: &[QueuedMessageId]) -> Result<(), StoreError> {
+        self.swap_bot_messages(ids, &[])
+    }
+
+    fn swap_bot_messages(
+        &mut self,
+        gone: &[QueuedMessageId],
+        new: &[NewBotMessage],
+    ) -> Result<(), StoreError> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for id in ids {
+        for id in gone {
             messages::remove(&tx, MessageQueue::Bot, id)?;
         }
+        append(&tx, new)?;
         tx.commit()?;
         Ok(())
     }
@@ -307,6 +316,15 @@ mod tests {
                 (id("b3"), BotMessageState::Unknown)
             ]
         );
+        // 消すのと足すのは、どちらかが書けなければ、どちらもしない。
+        let swapped = store.swap_bot_messages(&[id("b3")], &[new("b2", &dot, &[], 5)]);
+        assert!(swapped.is_err());
+        assert_eq!(texts(store), ["直した"]);
+        store
+            .swap_bot_messages(&[id("b3")], &[new("b4", &dot, &[], 5)])
+            .unwrap();
+        let ids = store.bot_messages().unwrap().into_iter();
+        assert!(ids.map(|m| m.message.id).eq([id("b2"), id("b4")]));
         store.remove_bot_messages(&[id("b2"), id("none")]).unwrap();
         assert_eq!(store.bot_messages().unwrap().len(), 1);
     }

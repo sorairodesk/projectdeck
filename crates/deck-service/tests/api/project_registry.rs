@@ -16,7 +16,7 @@ use crate::common::*;
 
 mod bases;
 mod clones;
-mod removal;
+pub(crate) mod removal;
 
 const HOST: &str = "deck-server";
 const ALICE: &str = "alice@example.com";

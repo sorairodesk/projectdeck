@@ -98,6 +98,7 @@ pub(crate) struct Deck {
     claude: OpenCli,
     /// プールの時計。
     time: Arc<AtomicI64>,
+    port: StopPort,
 }
 
 impl Disk {
@@ -177,7 +178,7 @@ impl Disk {
             .with_clock(move || at(clock.load(Ordering::SeqCst)))
             .with_codex_max_live(1);
         let h = harness_kept_on(self.store(), self.data.path().join("data"), Box::new(pool));
-        h.service.set_bot_stop_port(port);
+        h.service.set_bot_stop_port(port.clone());
         h.service.poll_works().unwrap();
         h.service.enable_codex(CodexPort::Ready(gate.clone()));
         Deck {
@@ -186,6 +187,7 @@ impl Disk {
             codex,
             claude,
             time,
+            port,
         }
     }
 }
@@ -828,6 +830,40 @@ async fn a_codex_of_the_user_outlives_a_bot_pause() {
     assert_eq!(d.claude_starts(), 0);
 }
 
+/// bot の仕事を受けた利用者の Codex は、停止の間も Deck からは終わらせず、終わらせると進むことを伝える。終わる途中は前と
+/// 同じ項目に戻り、消えると、ひとりでに停止中になる。
+#[tokio::test]
+async fn a_codex_with_bot_work_is_left_to_the_user_during_a_pause() {
+    let disk = Disk::new("svc-pause-work");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    let run = &d.port.registered()[0].0;
+    assert!(d.port.mark_bot_work(&id.0, run.execution_generation));
+    pause(&d.h.service);
+    let code = || {
+        assert_eq!(d.h.service.bot_drive().unwrap(), BotPhase::Pausing);
+        let status = d.h.service.bot_status().unwrap();
+        let [item] = &status.unresolved[..] else {
+            panic!("{:?}", status.unresolved)
+        };
+        assert_eq!(item.sessions, std::slice::from_ref(&id));
+        item.code.clone()
+    };
+    for _ in 0..3 {
+        assert_eq!(code(), BOT_PAUSE_CODEX_OPEN);
+        d.time.fetch_add(IDLE + 1, Ordering::SeqCst);
+        d.h.service.tick_coordinators();
+        d.h.service.pump_runtime();
+        assert_eq!(d.session(&id).await.state, SessionState::Idle);
+    }
+    world.descendants_alive.store(true, Ordering::SeqCst);
+    let _ = d.h.service.close_session(&id);
+    assert_eq!(code(), "bot_pause_stop_evidence_timeout");
+    world.descendants_alive.store(false, Ordering::SeqCst);
+    d.until_free(&disk, &id);
+    assert_eq!(d.h.service.bot_drive().unwrap(), BotPhase::Paused);
+}
+
 /// 終わると決まった Codex と、版の切り替えを待っている間の Codex には、「もう一度送る」も書き直しも断り、印を残す。閉じた
 /// 直後は、会話がまだ「作業中」に見える。
 #[tokio::test]
@@ -886,12 +922,13 @@ async fn a_marked_message_stays_marked_while_codex_is_going_away() {
             again().unwrap();
             assert!(store.message_marks(&target).unwrap().is_empty());
         } else {
-            // 終わった後も残る。
+            // 終わった後は、利用者の発言だけが残る。断られた bot の発言は片付ける（`codex_undelivered.rs`）。
             world.stuck.store(false, Ordering::SeqCst);
             world.crash();
             d.until(&id, SessionState::Done).await;
             d.h.service.tick_coordinators();
-            assert_eq!(store.message_marks(&target).unwrap(), marks);
+            let left = if at_row == 0 { marks } else { Vec::new() };
+            assert_eq!(store.message_marks(&target).unwrap(), left);
         }
     }
 }

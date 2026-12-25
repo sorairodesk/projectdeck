@@ -905,6 +905,20 @@ impl BotOutboxStore for MemoryStore {
         Ok(edited)
     }
 
+    fn swap_bot_messages(
+        &mut self,
+        gone: &[QueuedMessageId],
+        new: &[NewBotMessage],
+    ) -> Result<(), StoreError> {
+        let before = (self.bot_outbox.clone(), self.marks.clone());
+        self.remove_bot_messages(gone)?;
+        let put = self.put_bot_messages(new);
+        if put.is_err() {
+            (self.bot_outbox, self.marks) = before;
+        }
+        put
+    }
+
     fn remove_bot_messages(&mut self, ids: &[QueuedMessageId]) -> Result<(), StoreError> {
         if self.fail_bot_outbox_removes.load(Ordering::SeqCst) {
             return Err(StoreError::Io("台本の失敗".into()));

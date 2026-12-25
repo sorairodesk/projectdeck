@@ -83,7 +83,7 @@ fn view(record: QueuedRecord) -> QueuedMessage {
 /// 発言に付いた印（#90）。ふつうは空。
 type Marks = HashMap<MessageRef, MessageMark>;
 
-fn marks_of<'a>(
+pub(super) fn marks_of<'a>(
     store: &dyn DeckStore,
     targets: impl Iterator<Item = &'a QueueTarget>,
 ) -> Result<Marks, StoreError> {
@@ -101,7 +101,7 @@ pub(super) fn user_ref(record: &QueuedRecord) -> MessageRef {
     }
 }
 
-fn bot_ref(bot: &BotMessage) -> MessageRef {
+pub(super) fn bot_ref(bot: &BotMessage) -> MessageRef {
     MessageRef {
         queue: MessageQueue::Bot,
         id: bot.message.id.clone(),
@@ -175,7 +175,7 @@ fn next_in(
     }
 }
 
-fn waiting(bots: Vec<BotMessage>) -> impl Iterator<Item = BotMessage> {
+pub(super) fn waiting(bots: Vec<BotMessage>) -> impl Iterator<Item = BotMessage> {
     bots.into_iter()
         .filter(|bot| bot.state == BotMessageState::Waiting)
 }
@@ -547,9 +547,9 @@ impl Service {
     }
 
     /// 終わったセッションに、渡すのを待っている bot の発言を消す（もう渡す相手がいない）。PR の知らせは、節目が残って
-    /// いれば次の回に知らせ直す（#1706）。利用者の発言と、印のある発言（渡したかもしれない発言。#90）は残す。Codex の会話でも
-    /// 同じ。起動時と、配送のたびに見る。止めている途中は呼ばない（閉じただけのセッションが、終わった記録になっている間が
-    /// あるため）。
+    /// いれば次の回に知らせ直す（#1706）。利用者の発言と、印のある発言（渡したかもしれない発言。#90）は残す。Codex の会話の
+    /// 分は [`Self::settle_ended_codex`] が片付ける。起動時と、配送のたびに見る。止めている途中は呼ばない（閉じただけの
+    /// セッションが、終わった記録になっている間があるため）。
     pub(super) fn drop_bot_messages_to_ended(&self) -> Result<(), StoreError> {
         if self.stopping.load(Ordering::SeqCst) {
             return Ok(());
@@ -568,8 +568,10 @@ impl Service {
                 QueueTarget::Session(id) => {
                     // 次のアカウントの会話に回すのを待っていれば、残った発言もそこへ渡す（`limit_move.rs`）。
                     let mut sessions = state.sessions.iter();
-                    sessions.any(|s| &s.id == id && is_ended(s.state))
-                        && !lock(&self.start_queue).moving(id)
+                    let ended = |s: &AgentSession| {
+                        &s.id == id && is_ended(s.state) && s.provider != Provider::Codex
+                    };
+                    sessions.any(ended) && !lock(&self.start_queue).moving(id)
                 }
                 QueueTarget::Coordinator(_) => false,
             })
@@ -677,6 +679,9 @@ impl Service {
         self.continue_paused(runtime);
         if let Err(error) = self.drop_bot_messages_to_ended() {
             eprintln!("deck-service: bot の順番待ちを片付けられない: {error}");
+        }
+        if let Err(error) = self.settle_ended_codex() {
+            eprintln!("deck-service: Codex に渡らなかった bot の発言を片付けられない: {error}");
         }
         let targets = self.waiting_targets();
         match targets {
