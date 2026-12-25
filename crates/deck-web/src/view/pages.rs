@@ -10,6 +10,7 @@ use leptos::prelude::*;
 use crate::route::Page;
 use crate::sync::Shared;
 use crate::view::activity::ActivityPage;
+use crate::view::add_project::AddProjectPage;
 use crate::view::agents::AgentsPage;
 use crate::view::host_load::LoadPage;
 use crate::view::ideas::{IdeasPage, IdeasState};
@@ -61,6 +62,7 @@ pub(super) async fn page_view(page: Page, state: PageState) -> AnyView {
         Page::QuickReplies => quick_replies().await,
         Page::Perf => perf().await,
         Page::SearchStats => search_stats().await,
+        Page::NewProject => new_project(shared).await,
         Page::Search => search(shared, search_query).await,
         Page::Threads(project) => threads(shared, project).await,
         Page::Thread(thread) => thread_page(shared, thread).await,
@@ -137,6 +139,11 @@ async fn perf() -> AnyView {
 #[cfg_attr(feature = "split", lazy)]
 async fn search_stats() -> AnyView {
     view! { <SearchStatsPage /> }.into_any()
+}
+
+#[cfg_attr(feature = "split", lazy)]
+async fn new_project(shared: Shared) -> AnyView {
+    view! { <AddProjectPage shared=shared /> }.into_any()
 }
 
 #[cfg_attr(feature = "split", lazy)]

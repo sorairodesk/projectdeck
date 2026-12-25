@@ -15,6 +15,7 @@ use crate::markdown::safe_external;
 use crate::pulse::{PulseKind, PulseLine};
 use crate::route;
 use crate::sync::Shared;
+use crate::view::add_project::AddedProjectBand;
 use crate::view::bot_pane::BotPane;
 use crate::view::external_prs::ExternalPrBand;
 use crate::view::gestures;
@@ -218,6 +219,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     }}
                 </span>
             </div>
+            <AddedProjectBand shared=shared project=dot_project.clone() />
             <PrReviewBand shared=shared project=dot_project.clone() />
             <MergeQueueBand shared=shared project=dot_project.clone() />
             <OutsideIssueBand shared=shared project=dot_project.clone() />
