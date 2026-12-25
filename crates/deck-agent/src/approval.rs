@@ -56,6 +56,23 @@ pub enum ExecutorRoute {
     CodexAppServer,
 }
 
+impl ExecutorRoute {
+    /// 保存する名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude_code",
+            Self::CodexAppServer => "codex",
+        }
+    }
+
+    /// 知らない名前は `None`。
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::ClaudeCode, Self::CodexAppServer]
+            .into_iter()
+            .find(|route| route.name() == name)
+    }
+}
+
 /// 人が選べる決定（単発のみ）。編集付き許可・継続許可は Claude だけの能力で、ここには無い。画面から届く答えの型と
 /// 同じもの。
 pub use deck_api::ApprovalChoice;

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::common::*;
 use crate::gateway::{AlwaysReady, agent_token, enable_cloud, gateway_request, gateway_tool};
+use crate::overnight::night_until;
 
 const APPROVAL: &str = "Duet のチャット 2026-12-22 14:30 JST、利用者が 1 つ目と答えた";
 
@@ -359,6 +360,9 @@ async fn an_approval_with_a_version_takes_only_the_offered_answers() {
     let session = g.h.start(SessionRole::Work, "k").await.session.id;
     let ask = |id: &str, choices: &[&str]| {
         let mut item = risky(id, &session, Some(RiskTier::ReversibleWrite));
+        if id.starts_with("permission:") {
+            item.id = AttentionId(id.into());
+        }
         item.deadline = Some(Timestamp::from_unix_secs(4_000_000_000).unwrap());
         item.permission.as_mut().unwrap().approval = Some(deck_api::ApprovalOffer {
             generation: "g".into(),
@@ -393,6 +397,21 @@ async fn an_approval_with_a_version_takes_only_the_offered_answers() {
     let (is_error, refused) = g.answer("a-stop", json!({ "action": "allow" })).await;
     assert!(is_error, "{refused}");
     assert!(g.is_open("a-stop").await);
+    assert!(g.permission_answers().is_empty());
+
+    // 段階が「元に戻せる」でも、窓口・おやすみモード・版を添えない画面の答えは、どれも通らない。
+    ask("permission:s:1", &["allow_once", "deny", "cancel"]);
+    let (is_error, refused) = g.answer("a-both", json!({ "action": "allow" })).await;
+    assert!(is_error, "{refused}");
+    night_until(&g.h, T0 + 8 * 3600);
+    g.h.advance(1);
+    for id in ["a-both", "permission:s:1"] {
+        let by_hand = answer(&g.h, &AttentionId(id.into()), allow(), id).await;
+        let refused = error(by_hand, ApiErrorKind::Invalid).await;
+        let kind = refused.approval_kind.as_deref();
+        assert_eq!(kind, Some(deck_api::approval_kinds::RESPONSE_NOT_ALLOWED));
+        assert!(g.is_open(id).await, "{id}");
+    }
     assert!(g.permission_answers().is_empty());
 }
 

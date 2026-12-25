@@ -35,7 +35,7 @@ impl Service {
 
     /// 判断待ちに答える。`runtime` のロックを持ったまま呼ぶ。利用者の答えと、期限が来たときの Deck の
     /// 答え（`resolution` が `expired`、`attention_timeout.rs`）が同じ道を通るので、どちらかが先に閉じれば、
-    /// 後のほうは「もう閉じている」になる。
+    /// 後のほうは「もう閉じている」になる。版を確かめる確認は、ここからは答えられない（`approvals.rs`）。
     pub(super) fn answer_attention_locked(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -43,6 +43,7 @@ impl Service {
         request: AnswerRequest,
         resolution: Option<AttentionResolution>,
     ) -> Result<AttentionItem, ApiError> {
+        self.refuse_unchecked_answer(id)?;
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         if is_dot_write(id) {
             let mut item = self.answer_dot_write(runtime, id, &request, print)?;

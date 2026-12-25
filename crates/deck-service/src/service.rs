@@ -36,6 +36,7 @@ use crate::media::{MediaError, Prepared, ReportFiles, ThreadPostFiles};
 use crate::{Clock, DefaultModels, Devices, DotSettings, WorkspaceResolver};
 
 mod activity;
+mod approvals;
 mod attachments;
 mod attention;
 mod attention_digest;
@@ -1611,6 +1612,9 @@ impl Service {
                     .attention(&resolved.id)
                     .is_ok_and(|a| a.status != AttentionStatus::Open)
             {
+                continue;
+            }
+            if self.open_approval(&mut inner, now, &event) {
                 continue;
             }
             let audited = match &event {

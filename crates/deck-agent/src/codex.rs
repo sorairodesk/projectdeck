@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use deck_api::{
-    AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolved, AttentionStatus,
-    ContentBlock, ConversationMessage, DeckEvent, Freshness, HostId, MessageRole,
+    AgentSession, ApprovalOffer, AttentionId, AttentionItem, AttentionKind, AttentionResolved,
+    AttentionStatus, ContentBlock, ConversationMessage, DeckEvent, Freshness, HostId, MessageRole,
     ObservationSource, OwnedProcess, Ownership, PERMISSION_WAIT_SECS, PermissionRequest, Provider,
     SessionId, SessionObservation, SessionState, TextBlock, TimeoutDefault, Timestamp,
     TurnFinished, TurnId, Usage,
@@ -1413,7 +1413,8 @@ impl CodexSession {
         self.tickets.insert(request_id.to_string(), ticket);
     }
 
-    /// いま選べる答え。取消は、返信で表せなければ、ターンを止めることで表す。
+    /// いま選べる答え。「断る」は、作業を止めずに断れるときだけ出す。取消しか返せない要求では、押した言葉と起きることが
+    /// 違わないように、「断って止める」だけにする。どちらも返せなければ、ターンを止めることで断る。
     fn choices(&self, binding: &PendingBinding) -> Vec<ApprovalChoice> {
         // 差分の中身が届いていない（版がない）変更は許可できない。
         let reflected = binding
@@ -1435,11 +1436,14 @@ impl CodexSession {
             .is_none_or(|start| start.started.as_ref() == of)
             && !self.stops.iter().any(|stop| stop.what == StopOf::Attempt);
         let allow = binding.allow_in_scope && reflected && going && settled;
-        let deny = binding.decline_representable || binding.cancel_representable;
+        let deny = binding.decline_representable;
         [
             (allow, ApprovalChoice::AllowOnce),
             (deny, ApprovalChoice::Deny),
-            (true, ApprovalChoice::Cancel),
+            (
+                binding.cancel_representable || !deny,
+                ApprovalChoice::Cancel,
+            ),
         ]
         .into_iter()
         .filter_map(|(open, choice)| open.then_some(choice))
@@ -1570,6 +1574,17 @@ impl CodexSession {
             return;
         }
         let rpc = binding.rpc_id.clone();
+        // 答えに添えてもらう版と、選べる答え。開くのと同じロックの中で決める。
+        let approval = ApprovalOffer {
+            generation: self.bindings.generation().to_string(),
+            fingerprint: binding.fingerprint.clone(),
+            choices: self
+                .choices(&binding)
+                .into_iter()
+                .map(|choice| choice.name().to_string())
+                .collect(),
+            delivery: None,
+        };
         self.next_deck_request += 1;
         let request_id = format!(
             "cx-{}-{}",
@@ -1602,7 +1617,7 @@ impl CodexSession {
                 input_preview: summary,
                 truncation: None,
                 blocked_path: None,
-                approval: None,
+                approval: Some(approval),
             }),
             answer: None,
             created_at: now,

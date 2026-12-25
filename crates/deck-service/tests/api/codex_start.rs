@@ -129,6 +129,10 @@ impl Disk {
         self.store().executor_binding(id).unwrap()
     }
 
+    pub(crate) fn generation(&self, id: &SessionId) -> String {
+        self.row(id).unwrap().binding.generation
+    }
+
     pub(crate) fn guard(&self, id: &SessionId) -> ExecutorGuard {
         self.row(id).unwrap().guard
     }
