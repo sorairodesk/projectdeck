@@ -53,6 +53,7 @@ use serde::{Deserialize, Serialize};
 use super::bot_send::BotSent;
 use super::diff::session_repos;
 use super::dot_workers::WORKER_NOTICE;
+use super::executor_guard::ensure_takes_messages;
 use super::{Service, is_ended, lock, tracks};
 use crate::coordinator::coordinator_id;
 use crate::worktree_overlap::{self, Look, Scratch};
@@ -1131,6 +1132,7 @@ impl Service {
         {
             return Ok(());
         }
+        ensure_takes_messages(&session)?;
         // チェックポイントへ戻している間と、bot の停止中・リポジトリの保護中は、ためるだけにする（渡すときに確かめ
         // 直す）。答えを受けて1度だけ知らせるので、ここで捨てると、待たせたことがセッションに伝わらない。
         if self.ensure_not_restoring(id).is_ok() {

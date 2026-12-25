@@ -1548,6 +1548,53 @@ async fn an_automatic_start_waits_for_a_guarded_folder() {
     assert_eq!(starts(&h, "続きの作業").len(), 1);
 }
 
+/// 利用者が Codex で作業している Issue は、送りもせず、2つ目も始めずに待ち、終わったら始める。Claude の会話も動いて
+/// いれば、そちらに送る（#90）。
+#[tokio::test]
+async fn an_automatic_start_waits_for_work_on_codex() {
+    use crate::codex_messages::as_codex;
+    for with_claude in [false, true] {
+        let h = harness_built(MemoryStore::default(), None, true, None);
+        h.service.poll_works().unwrap();
+        adopt(&h, &track_id(&h, 1).await, "adopt-1").await;
+        let track = card_of(&h.state().await, 1).track.id;
+        let mut open = Vec::new();
+        for k in ["claude", "codex"] {
+            let id = h.start(SessionRole::Work, k).await.session.id;
+            h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+                target: BindingTarget::Track(track.clone()),
+                session: id.clone(),
+            })]);
+            open.push(id);
+        }
+        // Codex の方を新しくして、動かしておく。
+        h.emit(vec![as_codex(&open[1], SessionState::Working)]);
+        if !with_claude {
+            h.service.close_session(&open[0]).unwrap();
+        }
+        wait_after_done(&h, 1).await;
+        for _ in 0..3 {
+            h.advance(60);
+            h.service.start_ready_tracks().unwrap();
+        }
+        let of = |id: &SessionId| h.sent_to(id).join("\n").matches("続きの作業").count();
+        assert_eq!(of(&open[1]), 0);
+        assert!(starts(&h, "続きの作業").is_empty());
+        let auto = card_of(&h.state().await, 1).track.auto_start.unwrap();
+        assert_eq!(
+            (of(&open[0]) == 1, auto.started.is_some()),
+            (with_claude, with_claude)
+        );
+        if with_claude {
+            continue;
+        }
+        h.emit(vec![as_codex(&open[1], SessionState::Done)]);
+        h.advance(60);
+        h.service.start_ready_tracks().unwrap();
+        assert_eq!(starts(&h, "続きの作業").len(), 1);
+    }
+}
+
 /// Issue の Track を、待つ順の先頭にする。
 async fn put_first(h: &Harness, issue: u32) {
     let first = UpdateTrackRequest {

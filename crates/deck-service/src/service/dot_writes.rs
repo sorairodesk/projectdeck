@@ -23,6 +23,7 @@ use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::charter::Verdict;
 use super::decision_packs::DecidedBy;
+use super::executor_guard::ensure_takes_messages;
 use super::start_queue::AllowedBy;
 use super::*;
 
@@ -1163,7 +1164,7 @@ impl Service {
                 if args.text.trim().is_empty() {
                     return Err(invalid("本文が空"));
                 }
-                let session = self.dot_send_target(&args.session)?;
+                let session = self.dot_message_target(&args.session)?;
                 // 終わったセッションには、許可されても送れない。承認を頼む前に断る。
                 if super::is_ended(session.state) {
                     return Err(super::revive::ended_session());
@@ -1360,7 +1361,14 @@ impl Service {
         }
     }
 
-    /// dot が送れるセッション。Deck が持つ、統括 dot でないもの。
+    /// dot が発言を送れるセッション。担当に決める前に見る（送る所で断ると、担当だけが残る）。
+    pub(super) fn dot_message_target(&self, id: &SessionId) -> Result<AgentSession, ApiError> {
+        let session = self.dot_send_target(id)?;
+        ensure_takes_messages(&session)?;
+        Ok(session)
+    }
+
+    /// dot が扱えるセッション。Deck が持つ、統括 dot でないもの。
     pub(super) fn dot_send_target(&self, id: &SessionId) -> Result<AgentSession, ApiError> {
         // bot 一時停止（#773）：統括 bot から作業セッションへの新規の指示は、停止中は送らない。
         if !self.bot_running() {
@@ -1788,7 +1796,7 @@ impl Service {
                 Ok(done(json!({ "session": response.session.id })))
             }
             DotWrite::SendMessage { session, text } => {
-                self.dot_send_target(session)?;
+                self.dot_message_target(session)?;
                 // 送ったあとの出来事で知らせられるように、先に覚える。
                 let before = lock(&self.dot_workers).dot_of(session);
                 if let Some(dot) = requester {

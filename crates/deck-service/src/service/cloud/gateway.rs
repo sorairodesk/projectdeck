@@ -431,7 +431,7 @@ impl Service {
         let session = session_argument(arguments)?;
         let text = gateway_text(arguments)?;
         let mut runtime = lock(&self.runtime);
-        self.dot_send_target(&session)?;
+        self.dot_message_target(&session)?;
         // 送ってよいのは、利用者が採用した Track の Issue の作業セッションだけ。ほかのセッションへ
         // 窓口から仕事を足させない（拾う Issue の決まりを、送るだけで越えないように）。
         let state = lock(&self.inner).store.state()?;

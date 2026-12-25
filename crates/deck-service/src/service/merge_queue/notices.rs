@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use super::super::bot_control::gate::BotTarget;
 use super::super::bot_send::{BotSent, track_repos};
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
-use super::super::executor_guard::{cannot_resume, is_guard_refusal};
+use super::super::executor_guard::{is_guard_refusal, takes_no_messages};
 use super::super::fix_loop::{FixGo, PrLoop};
 use super::super::{Service, is_ended, lock};
 use crate::coordinator::coordinator_id;
@@ -657,12 +657,14 @@ fn bound_sessions<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<&'a 
     sessions
 }
 
-/// 知らせを送る1つのセッション。動いている（`Unknown` でない）もの、起こし直せるものの順に選び、同じなら新しいもの。
+/// 知らせを送る1つのセッション。動いている（`Unknown` でない）ものを先に選び、同じなら新しいもの。発言を渡せない
+/// Codex は選ばない（ほかにいなければ、書いているセッションがないときと同じに扱う）。
 pub(crate) fn pick_writer<'a>(writers: &[&'a AgentSession]) -> Option<&'a AgentSession> {
-    let newest = |fits: &dyn Fn(&AgentSession) -> bool| writers.iter().rev().find(|s| fits(s));
-    newest(&|s| s.state != SessionState::Unknown)
-        .or_else(|| newest(&|s| !cannot_resume(s)))
-        .or_else(|| writers.last())
+    let mut newest = writers.iter().rev().filter(|s| !takes_no_messages(s));
+    let first = newest.clone().next();
+    newest
+        .find(|s| s.state != SessionState::Unknown)
+        .or(first)
         .copied()
 }
 
@@ -1326,14 +1328,11 @@ impl Service {
         }
     }
 
-    /// 知らせを渡す会話が、作業フォルダの守りで起こし直せないか。起こし直せない Codex の会話は、待っても渡せないので
-    /// 数えない。
+    /// 知らせを渡す会話が、作業フォルダの守りで起こせないか。`runtime`・`pr_notices` を持たずに呼ぶ。
     fn target_guarded(&self, state: &StoredState, target: &NoticeTarget) -> bool {
-        pick_writer(&writers(state, target)).is_some_and(|session| {
-            session.state == SessionState::Unknown
-                && !cannot_resume(session)
-                && self.held_by_guard(session)
-        })
+        !self.guarded_dirs().is_empty()
+            && pick_writer(&writers(state, target))
+                .is_some_and(|session| self.waits_for_folder(&**lock(&self.runtime), session))
     }
 
     /// `prs` のうち、書く作業が作業フォルダの守りで起こせないもの（[`Service::target_guarded`]）の鍵。
@@ -1342,7 +1341,7 @@ impl Service {
         state: &StoredState,
         prs: impl Iterator<Item = &'a GitHubItem>,
     ) -> HashSet<String> {
-        if lock(&self.executor_guards).is_empty() {
+        if self.guarded_dirs().is_empty() {
             return HashSet::new();
         }
         prs.filter(|pr| self.target_guarded(state, &NoticeTarget::Pr((*pr).clone())))
@@ -1473,7 +1472,7 @@ mod tests {
         }
     }
 
-    /// 知らせは、動いているもの、起こし直せるもの（Claude）、どちらもなければ前の Codex の順に送る（#90）。
+    /// 知らせは、動いているもの、起こし直せるものの順に送る。Codex には送らない（#90）。
     #[test]
     fn a_notice_prefers_a_writer_that_can_still_answer() {
         let writer = |id: &str, provider, state| {
@@ -1483,15 +1482,15 @@ mod tests {
             });
             serde_json::from_value::<AgentSession>(value).unwrap()
         };
-        let live = writer("live", "codex", "working");
+        let live = writer("live", "claude_code", "idle");
         let claude = writer("claude", "claude_code", "unknown");
-        let codex = writer("codex", "codex", "unknown");
+        let codex = writer("codex", "codex", "working");
         for (writers, expected) in [
-            (vec![&live, &claude, &codex], "live"),
-            (vec![&claude, &codex], "claude"),
-            (vec![&codex], "codex"),
+            (vec![&live, &claude, &codex], Some("live")),
+            (vec![&claude, &codex], Some("claude")),
+            (vec![&codex], None),
         ] {
-            assert_eq!(pick_writer(&writers).unwrap().id.0, expected);
+            assert_eq!(pick_writer(&writers).map(|s| s.id.0.as_str()), expected);
         }
     }
 

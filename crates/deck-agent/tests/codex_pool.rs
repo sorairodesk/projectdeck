@@ -599,6 +599,12 @@ fn a_child_left_by_a_failed_launch_holds_the_slot() {
     b.pool.close(&id).unwrap_err();
     assert!(b.pool.close_all(std::slice::from_ref(&id))[0].is_err());
     assert_eq!(b.refused(), AgentError::NoSlot);
+    // 残った子のフォルダでは、Claude も起こさない。
+    let reclaiming = AgentError::Fenced(FencedWhy::Reclaiming);
+    assert_eq!(
+        b.pool.start(LaunchSpec::work(work())).unwrap_err(),
+        reclaiming
+    );
     let world = b.launcher.worlds.lock().unwrap()[0].clone();
     world.crash();
     world.descendants_alive.store(false, SeqCst);
@@ -610,4 +616,12 @@ fn a_child_left_by_a_failed_launch_holds_the_slot() {
     assert_eq!(b.states(&id), []);
     // 枠を通って、次の子を起こした。
     assert!(matches!(b.refused(), AgentError::LaunchedThenFailed { .. }));
+    let other = b.launcher.worlds.lock().unwrap().last().unwrap().clone();
+    other.crash();
+    other.descendants_alive.store(false, SeqCst);
+    while !b.pool.unreaped().is_empty() {
+        assert!(Instant::now() < until);
+        b.drain();
+    }
+    b.pool.start(LaunchSpec::work(work())).unwrap();
 }

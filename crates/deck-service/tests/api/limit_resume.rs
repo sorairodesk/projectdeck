@@ -393,7 +393,13 @@ async fn a_message_waiting_for_room_replaces_the_continuation() {
 #[tokio::test]
 async fn work_in_a_guarded_folder_asks_for_no_room() {
     const FOLDER: &str = "/tmp/deck-guarded";
-    for (folder, waits) in [(FOLDER, true), ("/tmp/deck-test-x", false)] {
+    let free = "/tmp/deck-test-x";
+    for (folder, waits, parked) in [
+        (FOLDER, true, false),
+        (free, false, false),
+        (FOLDER, true, true),
+        (free, false, true),
+    ] {
         let mut store = MemoryStore::default();
         crate::executor_guards::leave_codex_in(&mut store, FOLDER);
         let (h, app) = crate::limit_move::deck_over(store, ALONE, 4, None).await;
@@ -401,10 +407,16 @@ async fn work_in_a_guarded_folder_asks_for_no_room() {
         let id = started(&h, &app, 1, "opus").await;
         stop_by_limit(&h, &id, "t1");
         look(&h);
-        // 前の実行のものになった会話。
-        let closed = h.runtime.0.lock().unwrap().fake.close(&id);
-        closed.unwrap();
-        let DeckEvent::SessionUpdated(mut left) = in_state(&id, SessionState::Unknown) else {
+        // プロセスだけを止めてある会話か、前の実行のものになった会話。
+        let state = if parked {
+            h.runtime.0.lock().unwrap().fake.parked.push(id.clone());
+            SessionState::Idle
+        } else {
+            let closed = h.runtime.0.lock().unwrap().fake.close(&id);
+            closed.unwrap();
+            SessionState::Unknown
+        };
+        let DeckEvent::SessionUpdated(mut left) = in_state(&id, state) else {
             unreachable!()
         };
         left.cwd = Some(folder.into());
@@ -416,7 +428,7 @@ async fn work_in_a_guarded_folder_asks_for_no_room() {
             look(&h);
         }
         let asks = h.runtime.0.lock().unwrap().leftover_asks;
-        assert_eq!(asks == 0, waits, "{folder}");
+        assert_eq!(asks == 0, waits, "{folder} {parked}");
         assert_eq!(states(&h).await, [LimitStopState::Waiting], "{folder}");
         h.runtime.0.lock().unwrap().no_room = false;
         h.advance(600);
