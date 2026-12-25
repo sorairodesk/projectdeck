@@ -3,7 +3,7 @@
 //! 1つ選択の判断待ちは、肢を押すとすぐには送らず、端末の中で [`UNDO_MS`] だけ持つ（[`Hold`]）。
 //! そのあいだだけ取り消せる。送ったあとはエージェントがすぐ動き出すので取り消せない。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deck_api::{
     AnswerRequest, ApiErrorHint, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem,
@@ -145,6 +145,36 @@ pub fn toggle(selected: &mut Vec<u32>, index: u32, multi: bool) {
 /// 内容がすべて画面に出ているか。省略されていれば、取った全文が揃うまで許可できない。
 pub fn can_allow(request: &PermissionRequest, full: Option<&str>) -> bool {
     request.truncation.is_none() || full.is_some_and(|full| request.is_full_input(full))
+}
+
+/// 権限の確認で出すボタン。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionButtons {
+    pub allow: bool,
+    /// 断るボタンの文。
+    pub deny: Option<&'static str>,
+    /// 断る理由の欄。版を確かめる確認では、理由はエージェントに渡らないので出さない。
+    pub reason: bool,
+}
+
+/// 版を確かめる確認（#90）では、サービスが選べると言った答えだけを出す。知らない名前の答えは出さない。
+pub fn permission_buttons(request: &PermissionRequest) -> PermissionButtons {
+    use deck_api::ApprovalChoice;
+    let Some(offer) = &request.approval else {
+        return PermissionButtons {
+            allow: true,
+            deny: Some("拒否"),
+            reason: true,
+        };
+    };
+    PermissionButtons {
+        allow: offer.offers(ApprovalChoice::AllowOnce),
+        deny: offer.refusal().map(|choice| match choice {
+            ApprovalChoice::Cancel => "拒否して作業を止める",
+            _ => "拒否",
+        }),
+        reason: false,
+    }
 }
 
 /// 修正して許可するときに、直し始める入力。JSON なら読みやすく整え、そうでなければそのまま。
@@ -300,6 +330,50 @@ pub const FRESH_ANSWER_TEXT: &str =
     "確認の中身が変わったので、この答えは使っていません。新しい内容を見て、答え直してください。";
 /// [`asks_fresh_answer`] で断られ、判断待ちがもう閉じていたときの文。
 pub const CHANGED_THEN_CLOSED_TEXT: &str = "確認の中身が変わり、そのあと閉じました";
+
+/// 答え直してもらう判断待ち（[`asks_fresh_answer`]）。遅れて着いた前の答えの断りで、新しい答えの欄に「答え直してください」を
+/// 出さないよう、最後に送った答えの分だけを受け取る。
+#[derive(Debug, Default)]
+pub struct FreshAsks {
+    asked: HashSet<AttentionId>,
+    /// 返事を待っている、最後に送った答えの番号。
+    last: HashMap<AttentionId, u64>,
+    serial: u64,
+}
+
+impl FreshAsks {
+    /// 答えを送り始めた。返事が来たら、返す番号を渡す。
+    pub fn sending(&mut self, id: &AttentionId) -> u64 {
+        self.asked.remove(id);
+        self.serial += 1;
+        self.last.insert(id.clone(), self.serial);
+        self.serial
+    }
+
+    /// `serial` の返事が来た。その後に別の答えを送っているか、もう答え終えていれば `false`（この返事は古い）。
+    pub fn replied(&mut self, id: &AttentionId, serial: u64) -> bool {
+        let latest = self.last.get(id) == Some(&serial);
+        if latest {
+            self.last.remove(id);
+        }
+        latest
+    }
+
+    /// 答え直してもらう。
+    pub fn ask(&mut self, id: &AttentionId) {
+        self.asked.insert(id.clone());
+    }
+
+    /// 答えが通った。前に送った答えの返事は、もう待たない。
+    pub fn answered(&mut self, id: &AttentionId) {
+        self.asked.remove(id);
+        self.last.remove(id);
+    }
+
+    pub fn asks(&self, id: &AttentionId) -> bool {
+        self.asked.contains(id)
+    }
+}
 
 /// 差分の見本の見出し。長くて切ったもの、一致をすべて置き換えるものはそう添える。
 pub fn diff_head(diff: &deck_api::DiffPreview) -> String {
@@ -965,15 +1039,24 @@ pub fn shows_live_question(item: &AttentionItem) -> bool {
         .is_some_and(|display| display.explained == Some(true))
 }
 
+/// 版を確かめて答える確認の、世代・指紋・選べる答え。
+type ApprovalVersion = (String, String, Vec<String>);
+
 /// 判断待ちの行を並べるときのキー。`<For>` は同じキーの行を作り直さず、行は作ったときの判断待ちを持ち続ける
 /// ので、ID だけでは正式パックの印や、版を確かめて答える確認（#90）の中身が変わっても前の表示が残る。古い中身を
-/// 見て答えさせないよう、その2つでだけ作り直す。書きかけの答えを消さないよう、行が変わる項目はほかに足さない。
-pub fn row_key(item: &AttentionItem) -> (AttentionId, bool, Option<(String, String)>) {
+/// 見て答えさせないよう、その2つでだけ作り直す（選べる答えだけが減ることもあるので、それも見る）。書きかけの答えを消さないよう、行が変わる項目はほかに足さない。
+pub fn row_key(item: &AttentionItem) -> (AttentionId, bool, Option<ApprovalVersion>) {
     let version = item
         .permission
         .as_ref()
         .and_then(|request| request.approval.as_ref())
-        .map(|offer| (offer.generation.clone(), offer.fingerprint.clone()));
+        .map(|offer| {
+            (
+                offer.generation.clone(),
+                offer.fingerprint.clone(),
+                offer.choices.clone(),
+            )
+        });
     (item.id.clone(), shows_live_question(item), version)
 }
 
@@ -1573,6 +1656,57 @@ mod tests {
         assert_eq!(first, versioned("g1", "f1", &["allow_once", "deny"]));
         assert_ne!(first, versioned("g1", "f2", &["allow_once", "deny"]));
         assert_ne!(first, versioned("g2", "f1", &["allow_once", "deny"]));
+        // 同じ版のまま、許可だけが外れることがある。
+        assert_ne!(first, versioned("g1", "f1", &["deny"]));
+    }
+
+    #[test]
+    fn only_the_offered_answers_get_a_button() {
+        let buttons = |choices: Option<&[&str]>| {
+            let approval = choices.map(|choices| deck_api::ApprovalOffer {
+                generation: "g".into(),
+                fingerprint: "f".into(),
+                choices: choices.iter().map(|c| (*c).into()).collect(),
+                delivery: None,
+            });
+            let shown = permission_buttons(&PermissionRequest {
+                request_id: "r".into(),
+                tool_name: "command".into(),
+                tool_use_id: None,
+                block_id: None,
+                input_preview: "ls".into(),
+                truncation: None,
+                blocked_path: None,
+                approval,
+            });
+            (shown.allow, shown.deny, shown.reason)
+        };
+        assert_eq!(buttons(None), (true, Some("拒否"), true));
+        let all = ["allow_once", "deny", "cancel"];
+        assert_eq!(buttons(Some(&all)), (true, Some("拒否"), false));
+        let stops = Some("拒否して作業を止める");
+        assert_eq!(buttons(Some(&["cancel"])), (false, stops, false));
+        assert_eq!(buttons(Some(&["something_new"])), (false, None, false));
+    }
+
+    #[test]
+    fn a_late_refusal_does_not_ask_again_over_a_newer_answer() {
+        let id = AttentionId("a".into());
+        let mut asks = FreshAsks::default();
+        let first = asks.sending(&id);
+        assert!(asks.replied(&id, first));
+        asks.ask(&id);
+        assert!(asks.asks(&id));
+        // 答え直すと消える。前の答えの返事が後から来ても、受け取らない。
+        let second = asks.sending(&id);
+        assert!(!asks.asks(&id));
+        let third = asks.sending(&id);
+        assert!(!asks.replied(&id, second));
+        assert!(asks.replied(&id, third));
+        let fourth = asks.sending(&id);
+        asks.answered(&id);
+        assert!(!asks.replied(&id, fourth));
+        assert!(!asks.asks(&id));
     }
 
     #[test]

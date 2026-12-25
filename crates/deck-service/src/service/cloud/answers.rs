@@ -453,7 +453,20 @@ fn chosen(choices: &[String], options: &[String]) -> Result<Vec<u32>, ApiError> 
 /// 窓口から使える答え方。
 fn actions(item: &AttentionItem) -> Vec<&'static str> {
     if item.kind == AttentionKind::Permission {
-        return vec!["allow", "deny"];
+        let offer = item.permission.as_ref().and_then(|p| p.approval.as_ref());
+        // 版を確かめる確認（#90）では、選べる答えだけ。
+        return match offer {
+            Some(offer) => [
+                offer
+                    .offers(deck_api::ApprovalChoice::AllowOnce)
+                    .then_some("allow"),
+                offer.refusal().map(|_| "deny"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            None => vec!["allow", "deny"],
+        };
     }
     let mut actions = Vec::new();
     if !item.options.is_empty() {
@@ -688,6 +701,13 @@ impl Service {
             return row;
         }
         row["actions"] = json!(actions(item));
+        let refusal = item
+            .permission
+            .as_ref()
+            .and_then(|p| p.approval.as_ref()?.refusal());
+        if refusal == Some(deck_api::ApprovalChoice::Cancel) {
+            row["caution"] = "deny で断ると、エージェントの今の作業も止まる。".into();
+        }
         if is_notice(&item.id) {
             row["caution"] =
                 "知らせるだけの判断待ち。dismiss で閉じても、ほかには何も起きない。".into();
@@ -723,8 +743,8 @@ impl Service {
         let answer = args.answer(&item, &shown)?;
         let request = AnswerRequest {
             idempotency_key: answer_key(agent, &args, &answer),
+            approval: item.approval_ref(&answer).map_err(invalid)?,
             answer,
-            approval: None,
         };
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         let replayed: Option<AttentionItem> =

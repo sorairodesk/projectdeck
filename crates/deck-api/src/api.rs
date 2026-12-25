@@ -310,9 +310,12 @@ impl ApiError {
     /// 確認の中身が変わったので、新しいカードを見て答え直してもらう断りか。`hint` が `retry_later` でも、
     /// 同じ答えを自動で送り直さない。409 は判断待ちが閉じているので含めない。
     pub fn asks_fresh_answer(&self) -> bool {
+        use crate::approval_kinds::{APPROVAL_VALIDATION_CONFLICT, FINGERPRINT_MISMATCH};
         self.kind != ApiErrorKind::Conflict
-            && self.approval_kind.as_deref()
-                == Some(crate::approval_kinds::APPROVAL_VALIDATION_CONFLICT)
+            && matches!(
+                self.approval_kind.as_deref(),
+                Some(APPROVAL_VALIDATION_CONFLICT | FINGERPRINT_MISMATCH)
+            )
     }
 
     /// 文字だけを返す口（CLI・MCP）の文。`approval_kind` があれば、読む側が見分けられるよう後ろに添える。
@@ -332,7 +335,9 @@ mod tests {
 
     #[test]
     fn only_a_changed_open_approval_asks_for_a_fresh_answer() {
-        use crate::approval_kinds::{APPROVAL_VALIDATION_CONFLICT, VALIDATION_UNAVAILABLE};
+        use crate::approval_kinds::{
+            APPROVAL_VALIDATION_CONFLICT, FINGERPRINT_MISMATCH, VALIDATION_UNAVAILABLE,
+        };
         let error = |kind| ApiError::new(kind, "だめ");
         let changed =
             error(ApiErrorKind::NotFetched).with_approval_kind(APPROVAL_VALIDATION_CONFLICT);
@@ -341,6 +346,8 @@ mod tests {
             changed.text(),
             "だめ（approval_kind: approval_validation_conflict）"
         );
+        let mismatch = error(ApiErrorKind::Invalid).with_approval_kind(FINGERPRINT_MISMATCH);
+        assert!(mismatch.asks_fresh_answer());
         // 閉じた判断待ち（409）と、待てば通る断りは含めない
         assert!(
             !error(ApiErrorKind::Conflict)

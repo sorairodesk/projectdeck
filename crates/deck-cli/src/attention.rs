@@ -5,9 +5,9 @@
 use std::collections::{HashMap, HashSet};
 
 use deck_api::{
-    AllowAnswer, AnswerRequest, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
-    AttentionRoute, BindingTarget, ChoiceAnswer, DenyAnswer, DismissAnswer, IdempotencyKey,
-    ProjectId, SessionId, StateSnapshot, TextAnswer, percent_encode,
+    AllowAnswer, AnswerRequest, ApprovalChoice, AttentionAnswer, AttentionId, AttentionItem,
+    AttentionKind, AttentionRoute, BindingTarget, ChoiceAnswer, DenyAnswer, DismissAnswer,
+    IdempotencyKey, ProjectId, SessionId, StateSnapshot, TextAnswer, percent_encode,
 };
 
 use crate::board::endpoint;
@@ -313,7 +313,21 @@ fn answer_hint(item: &AttentionItem) -> String {
         } else {
             ""
         };
-        return format!("{base} --allow once{always}　拒否は --deny <理由>");
+        // 版を確かめる確認（#90）では、選べる答えだけを案内する。
+        let offer = item.permission.as_ref().and_then(|p| p.approval.as_ref());
+        let allow = offer.is_none_or(|offer| offer.offers(ApprovalChoice::AllowOnce));
+        let allow = allow.then(|| format!("{base} --allow once{always}"));
+        let refusal = offer.map_or(Some(ApprovalChoice::Deny), |offer| offer.refusal());
+        let deny = refusal.map(|choice| match choice {
+            ApprovalChoice::Cancel => "--deny <理由>（エージェントの今の作業も止まる）",
+            _ => "--deny <理由>",
+        });
+        return match (allow, deny) {
+            (Some(allow), Some(deny)) => format!("{allow}　拒否は {deny}"),
+            (Some(allow), None) => allow,
+            (None, Some(deny)) => format!("{base} {deny}　（許可はできない）"),
+            (None, None) => "この版の deck-cli では答えられない".into(),
+        };
     }
     if item.options.is_empty() {
         return format!("{base} --text <答え>");
@@ -408,10 +422,14 @@ pub fn run_answer(command: &AnswerCommand) -> Result<AttentionItem, CliError> {
                 command.id.0
             ))
         })?;
+    let answer = build_answer(item, &command.answer)?;
+    let approval = item
+        .approval_ref(&answer)
+        .map_err(|reason| CliError::Rejected(format!("{}: {reason}", item.id.0)))?;
     let request = AnswerRequest {
-        answer: build_answer(item, &command.answer)?,
+        answer,
         idempotency_key: IdempotencyKey(command.key.clone()),
-        approval: None,
+        approval,
     };
     let path = AttentionRoute::AnswerAttention
         .path()
@@ -716,6 +734,39 @@ mod tests {
                 approval: None,
             }
         );
+
+        // 版を確かめる確認（#90）には、見た版を添える。選べない答えは送らない。
+        let offer = |choices: &[&str]| {
+            let mut state = self::state();
+            let permission = state.attention[0].permission.as_mut().unwrap();
+            permission.approval = Some(deck_api::ApprovalOffer {
+                generation: "g1".into(),
+                fingerprint: "f1".into(),
+                choices: choices.iter().map(|c| (*c).into()).collect(),
+                delivery: None,
+            });
+            state
+        };
+        let hint = |choices: &[&str]| answer_hint(&offer(choices).attention[0]);
+        assert!(hint(&["allow_once", "deny"]).ends_with("拒否は --deny <理由>"));
+        assert!(!hint(&["deny"]).contains("--allow"));
+        assert!(hint(&["cancel"]).contains("今の作業も止まる"));
+        assert!(!hint(&["new"]).contains("--id"));
+        let only_deny = serde_json::to_string(&offer(&["deny"])).unwrap();
+        let answered = serde_json::to_string(&state.attention[0]).unwrap();
+        let (endpoint, server) = serve(vec![only_deny.clone(), answered]);
+        let mut cmd = answer(&["attention", "answer", "--id", "att-1", "--deny", "だめ"]).unwrap();
+        cmd.server = endpoint;
+        run_answer(&cmd).unwrap();
+        let sent: AnswerRequest = serde_json::from_str(&server.join().unwrap()[1].1).unwrap();
+        let sent = sent.approval.unwrap();
+        assert_eq!((&*sent.generation, &*sent.fingerprint), ("g1", "f1"));
+        assert_eq!(sent.choice, ApprovalChoice::Deny);
+        let (endpoint, server) = serve(vec![only_deny]);
+        let mut cmd = answer(&["attention", "answer", "--id", "att-1", "--allow", "once"]).unwrap();
+        cmd.server = endpoint;
+        assert!(matches!(run_answer(&cmd), Err(CliError::Rejected(_))));
+        assert_eq!(server.join().unwrap().len(), 1);
 
         // 閉じた判断待ち（一覧にない ID）には送らない。
         let (endpoint, server) = serve(vec![STATE.to_owned()]);

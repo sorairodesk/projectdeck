@@ -125,16 +125,21 @@ pub(crate) fn answered(item: &AttentionItem) {
         for target in plan.targets {
             let ago = format!("・{}", crate::cards::ago(target.created_at, now()));
             let ask = answer::row_label(&target, &ago, ASK_CHARS);
-            match attention_merge::forwarded(&item, &given, &target) {
+            let forwarded = attention_merge::forwarded(&item, &given, &target).and_then(|answer| {
+                target
+                    .approval_ref(&answer)
+                    .map(|approval| (answer, approval))
+            });
+            match forwarded {
                 Err(reason) => {
                     record.skipped.push(target.id);
                     done.skipped.push((ask, reason));
                 }
-                Ok(answer) => {
+                Ok((answer, approval)) => {
                     let request = AnswerRequest {
                         answer,
                         idempotency_key: client::new_key(),
-                        approval: None,
+                        approval,
                     };
                     match client::answer_attention(&target.id, &request).await {
                         Ok(_) => {
@@ -143,7 +148,11 @@ pub(crate) fn answered(item: &AttentionItem) {
                         }
                         Err(failure) => {
                             record.failed.push(target.id);
-                            done.failed.push((ask, failure.to_string()));
+                            let why = match answer::asks_fresh_answer(&failure) {
+                                true => answer::FRESH_ANSWER_TEXT.to_owned(),
+                                false => failure.to_string(),
+                            };
+                            done.failed.push((ask, why));
                         }
                     }
                 }
