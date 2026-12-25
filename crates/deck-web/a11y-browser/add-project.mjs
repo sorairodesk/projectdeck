@@ -56,9 +56,10 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
   /// 画面を開く。`none` は企画のない Deck、`added` は初めから足してある企画。`early` は、足す答えより先に
-  /// 企画が画面に届いたことにする（本物のサービスはこの順で返す）。`checks`・`adds`・`removes`・`clones` は
+  /// 企画が画面に届いたことにする（本物のサービスはこの順で返す）。`made` は、前に作った clone が残って
+  /// いる。`checks`・`adds`・`removes`・`clones` は
   /// 口の答えを順に並べたもの（省くと、うまくいく）。
-  async function open(at, { theme = "dark", mobile = false, none = false, added = [], early = false, change = {}, checks = [], adds = [], removes = [], clones = [] } = {}) {
+  async function open(at, { theme = "dark", mobile = false, none = false, added = [], early = false, change = {}, checks = [], adds = [], removes = [], clones = [], made = false } = {}) {
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
       isMobile: mobile,
@@ -113,7 +114,7 @@ async function main() {
       if (kind === "remove") registry.projects.find(({ id }) => id === body.id).removed_at = "2026-12-25T00:00:00Z";
       else if (kind === "clone") {
         const own = registry.projects.find(({ id }) => id === body.id);
-        Object.assign(own, { base: body.base ?? own.base, clone: { state: "queued" } });
+        Object.assign(own, { base: body.base ?? own.base, ...(made ? { startable: true, clone: { state: "ready", path: "/work/a" } } : { clone: { state: "queued" } }) });
       } else registry.projects.push(entry(body));
       return route.fulfill({ json: registry });
     });
@@ -322,7 +323,7 @@ async function main() {
       const { page } = await open("#/projects/shop", { added: [{ id: ID, name: "使い方の見本" }] });
       await page.locator('[data-ui="works-board"]').waitFor();
       await page.waitForTimeout(500);
-      assert.equal(await page.locator('[data-ui="project-loading-issues"], [data-ui="project-board-only"]').count(), 0);
+      assert.equal(await page.locator('[data-ui="project-loading-issues"], [data-ui="project-clone"], [data-ui="project-stuck-issues"]').count(), 0);
     },
     async "起点の枝を変えたら、確かめ直すまで足せず、確かめた枝を送る"() {
       const missing = "sorairodesk/example-guide に、枝 develp がない";
@@ -331,7 +332,7 @@ async function main() {
         checks: [checked(), checked({ refusals: [missing] }), checked({ base: "develop", warnings: [notice] })],
       });
       await check(page);
-      await addButton(page).waitFor();
+      await said(page, "確かめました。足せます。");
       assert.ok(await addButton(page).isEnabled());
       const fold = page.locator('[data-ui="add-project-base"]');
       await fold.locator("summary").click();
@@ -397,6 +398,9 @@ async function main() {
       assert.deepEqual(sent, [["clone", { id: ID }]]);
       Object.assign(registry.projects[0], { startable: true, clone: { state: "ready", path: "/work/.clones/sorairodesk/example-guide", stuck_issues: [3, 12] } });
       await band.waitFor({ state: "detached" });
+      await page.getByRole("status").getByText("手元の clone を用意できました。作業を始められます。").waitFor();
+      await sound(page, "clone を用意できた");
+      await shot(page, "clone-ready-desktop-dark");
       await page.getByText("前の作業フォルダが残っているので始められない Issue：#3、#12").waitFor();
       // できたあとは、もう取り直さない。
       let reads = 0;
@@ -405,6 +409,36 @@ async function main() {
       assert.equal(reads, 0);
       assert.deepEqual(errors, []);
     },
+    async "前に作った clone があれば、頼むとすぐできたと言い、焦点を失わない"() {
+      const { page, errors } = await open(`#/projects/${ID}`, { added: [{ id: ID, name: "使い方の見本" }], made: true });
+      const band = page.locator('[data-ui="project-clone"]');
+      await button(band, "作業もできるようにする").focus();
+      await page.keyboard.press("Enter");
+      await band.waitFor({ state: "detached" });
+      await page.getByText("手元の clone を用意できました。作業を始められます。").waitFor();
+      await page.waitForFunction(() => document.activeElement?.dataset.ui === "project-clone-made");
+      assert.deepEqual(errors, []);
+      // 開いたときにもうできている企画には、出さない。
+      const ready = await open(`#/projects/${ID}`, { added: [{ id: ID, name: "使い方の見本", startable: true, clone: { state: "ready", path: "/work/a" } }] });
+      await ready.page.locator('[data-ui="works-board"]').waitFor();
+      await ready.page.waitForTimeout(500);
+      assert.equal(await ready.page.locator('[data-ui="project-clone-made"]').textContent(), "");
+      assert.equal(await ready.page.locator('[data-ui="project-clone"]').count(), 0);
+    },
+    async "用意の途中と失敗が、スマホの幅と明るい画面でも崩れない"() {
+      const closed = "この画面からは企画を変えられない";
+      for (const look of [LOOKS[1], LOOKS[2], LOOKS[3]]) {
+        for (const [name, clone] of [["preparing", { state: "queued" }], ["failed", { state: "failed", reason: "ディスクの空きが足りない" }]]) {
+          const { page, errors } = await open(`#/projects/${ID}`, { ...look, added: [{ id: ID, name: "使い方の見本", clone }], change: { read_only: closed } });
+          await page.locator('[data-ui="project-clone"]').waitFor();
+          // 待つだけの間は、頼めないとは言わない。
+          assert.equal(await page.getByText(/^いまは用意を頼めません/).count(), name === "failed" ? 1 : 0);
+          await sound(page, `clone の様子 ${name} ${look.name}`);
+          await shot(page, `clone-${name}-${look.name}`);
+          assert.deepEqual(errors, []);
+        }
+      }
+    },
     async "看板だけの企画に、あとから枝を選んで clone を用意できる"() {
       for (const look of LOOKS) {
         const why = "sorairodesk/example-guide に、枝 develop がない";
@@ -412,6 +446,7 @@ async function main() {
         const band = page.locator('[data-ui="project-clone"]');
         await band.locator("summary").click();
         await band.getByLabel(/^起点の枝（/).fill("develop");
+        await band.getByText(/既定の枝でない枝に向けた PR は、merge しても Issue が自動で閉じません/).waitFor();
         await sound(page, `看板だけの企画 ${look.name}`);
         await shot(page, `clone-board-only-${look.name}`);
         await button(band, "作業もできるようにする").click();
@@ -426,7 +461,7 @@ async function main() {
       const { page } = await open(`#/projects/${ID}`, { added: [{ id: ID, name: "使い方の見本", base: "develop" }], change: { read_only: closed } });
       const band = page.locator('[data-ui="project-clone"]');
       await band.getByText(`いまは用意を頼めません：${closed}`).waitFor();
-      await band.getByText("起点の枝は develop に決めてあります。").waitFor();
+      await band.getByText(/^起点の枝は develop に決めてあります。/).waitFor();
       assert.equal(await band.locator("summary").count(), 0);
       assert.ok(await button(band, "作業もできるようにする").isDisabled());
       await sound(page, "clone を頼めない相手");

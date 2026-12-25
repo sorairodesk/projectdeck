@@ -13,7 +13,7 @@ use crate::view::minute;
 use crate::view::parts::{
     BackLink, Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle,
 };
-use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
+use crate::view::small::{Show, change_fn, click_fn, effect, memo, spawn_local};
 use crate::{browser, client};
 
 /// 足した企画が画面のスナップショットに届くのを待つ、1回の長さと回数。届かなくても移る。
@@ -350,6 +350,7 @@ fn base_field(
                 />
                 <span class="hint">
                     "作業をこの枝から始め、PR もこの枝に向けます。決めたあとに変えるには、企画を外して足し直します。"
+                    {rules::OFF_DEFAULT}
                 </span>
             </label>
         </details>
@@ -445,6 +446,24 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
             }
         }
     });
+    // この画面で用意の途中を見ていたか頼んだときだけ、できたことを言う。帯は消えるので、その外に出す。
+    let waiting = StoredValue::new(false);
+    let made = RwSignal::new(false);
+    effect(move |_| {
+        if clone.with(|c| *c == Some(CloneBand::Preparing)) {
+            waiting.set_value(true);
+            made.set(false);
+            return;
+        }
+        let startable = registry.data.with(|r| {
+            r.as_ref()
+                .is_some_and(|r| project.with_value(|id| rules::startable(r, id)))
+        });
+        if startable && waiting.get_value() {
+            waiting.set_value(false);
+            made.set(true);
+        }
+    });
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let base = RwSignal::new(String::new());
@@ -462,10 +481,15 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
             }
             match result {
                 Ok(list) => {
+                    waiting.set_value(true);
                     registry.data.set(Some(list));
                     // 押す前に始まっていた取得が、あとから古い様子で上書きしないようにする。
                     again.update(|n| *n = n.wrapping_add(1));
-                    focus("project-clone", "[data-ui=project-clone-state]");
+                    // 前に作った clone があれば、すぐできて帯が消える。
+                    focus(
+                        "project-clone",
+                        "[data-ui=project-clone-state], [data-ui=project-clone-made]",
+                    );
                 }
                 Err(failure) => error.set(Some(rules::failed(&failure))),
             }
@@ -499,7 +523,7 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
                     CloneBand::Preparing => None,
                     CloneBand::Failed(_) => Some(button("やり直す", None).into_any()),
                     CloneBand::BoardOnly { base: Some(now) } => Some(view! {
-                        <p class="hint">{format!("起点の枝は {now} に決めてあります。")}</p>
+                        <p class="hint">{format!("起点の枝は {now} に決めてあります。{}", rules::OFF_DEFAULT)}</p>
                         {button("作業もできるようにする", None)}
                     }.into_any()),
                     CloneBand::BoardOnly { base: None } => Some(view! {
@@ -507,10 +531,13 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
                         {button("作業もできるようにする", Some(base))}
                     }.into_any()),
                 }}
-                {move || closed.get().map(|why| view! { <p class="hint">{format!("いまは用意を頼めません：{why}")}</p> })}
+                {move || closed.get().filter(|_| clone.with(|c| *c != Some(CloneBand::Preparing))).map(|why| view! { <p class="hint">{format!("いまは用意を頼めません：{why}")}</p> })}
                 {move || error.get().map(|why| view! { <Notice kind=NoticeKind::Error>{why}</Notice> })}
             </section>
         </Show>
+        <p class="project-clone-made" class:notice=move || made.get() role="status" tabindex="-1" data-ui="project-clone-made">
+            {move || made.get().then_some("手元の clone を用意できました。作業を始められます。")}
+        </p>
         <Show when=move || stuck.with(|s| !s.is_empty())>
             <p class="notice notice-amber" data-ui="project-stuck-issues">{move || stuck.with(|s| rules::stuck_text(s))}</p>
         </Show>
@@ -663,15 +690,19 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
         registry.data.with(|r| r.as_ref().and_then(of))
     });
     view! {
-        {move || place.get().map(|place| view! {
+        {move || place.get().map(|place| { let (off_default, fixed) = (place.base.is_some(), place.path.is_some()); view! {
             <section class="add-project" aria-label="作業の起点" data-ui="project-place">
                 <dl class="add-project-facts">
                     {place.base.map(|base| view! { <div><dt>"起点の枝"</dt><dd>{base}</dd></div> })}
                     {place.path.map(|path| view! { <div><dt>"手元の clone"</dt><dd>{path}</dd></div> })}
                 </dl>
-                <p class="hint">"起点の枝を変えるには、この企画を外して足し直します。clone の場所は変えられません。"</p>
+                <p class="hint">
+                    "起点の枝を変えるには、この企画を外して足し直します。"
+                    {off_default.then_some(rules::OFF_DEFAULT)}
+                    {fixed.then_some("clone の場所は変えられません。")}
+                </p>
             </section>
-        })}
+        }})}
         <details class="fold remove-project" data-ui=REMOVE_PANEL>
             <summary>"この企画を外す"</summary>
             <div class="add-project">

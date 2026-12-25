@@ -13,6 +13,10 @@ use crate::base::ClientError;
 pub const BOARD_ONLY: &str =
     "看板・Idea・会話だけを使えます。作業を始めるには、手元の clone が要ります。";
 
+/// 既定と違う起点の枝の注意。
+pub const OFF_DEFAULT: &str =
+    "既定の枝でない枝に向けた PR は、merge しても Issue が自動で閉じません。";
+
 /// 足したあと、最初の取得を待つ長さ。サービスの定期の処理は90秒ごとで、前の取得から60秒空ける。
 const FIRST_ISSUES_SECS: i64 = 210;
 
@@ -248,6 +252,11 @@ fn clone_band(project: &RegisteredProject) -> Option<CloneBand> {
             ))
         }
     }
+}
+
+/// `id` が画面から足した企画で、作業を始められるか。
+pub fn startable(registry: &ProjectRegistry, id: &ProjectId) -> bool {
+    registered(registry, id).is_some_and(|project| project.startable)
 }
 
 /// 「始められない Issue」の番号の並び。
@@ -703,6 +712,8 @@ mod tests {
         registry.projects[1].base = Some("develop".into());
         let place = of(&registry, "added").unwrap();
         assert_eq!((place.base.as_deref(), place.path), (Some("develop"), None));
+        assert!(startable(&registry, &ProjectId("added".into())));
+        assert!(!startable(&registry, &ProjectId("gone".into())));
         // 外した企画と、設定のファイルの企画には出さない。
         assert_eq!(of(&registry, "gone"), None);
         assert_eq!(of(&registry, "config"), None);
