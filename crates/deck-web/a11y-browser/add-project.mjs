@@ -397,8 +397,8 @@ async function main() {
       await page.waitForFunction(() => document.activeElement?.dataset.ui === "project-clone-state");
       assert.deepEqual(sent, [["clone", { id: ID }]]);
       Object.assign(registry.projects[0], { startable: true, clone: { state: "ready", path: "/work/.clones/sorairodesk/example-guide", stuck_issues: [3, 12] } });
-      await band.waitFor({ state: "detached" });
-      await page.getByRole("status").getByText("手元の clone を用意できました。作業を始められます。").waitFor();
+      await band.getByRole("status").getByText("手元の clone を用意できました。作業を始められます。").waitFor();
+      assert.equal(await page.evaluate(() => document.activeElement?.dataset.ui), "project-clone-state");
       await sound(page, "clone を用意できた");
       await shot(page, "clone-ready-desktop-dark");
       await page.getByText("前の作業フォルダが残っているので始められない Issue：#3、#12").waitFor();
@@ -414,15 +414,13 @@ async function main() {
       const band = page.locator('[data-ui="project-clone"]');
       await button(band, "作業もできるようにする").focus();
       await page.keyboard.press("Enter");
-      await band.waitFor({ state: "detached" });
-      await page.getByText("手元の clone を用意できました。作業を始められます。").waitFor();
-      await page.waitForFunction(() => document.activeElement?.dataset.ui === "project-clone-made");
+      await band.getByText("手元の clone を用意できました。作業を始められます。").waitFor();
+      await page.waitForFunction(() => document.activeElement?.dataset.ui === "project-clone-state");
       assert.deepEqual(errors, []);
       // 開いたときにもうできている企画には、出さない。
       const ready = await open(`#/projects/${ID}`, { added: [{ id: ID, name: "使い方の見本", startable: true, clone: { state: "ready", path: "/work/a" } }] });
       await ready.page.locator('[data-ui="works-board"]').waitFor();
       await ready.page.waitForTimeout(500);
-      assert.equal(await ready.page.locator('[data-ui="project-clone-made"]').textContent(), "");
       assert.equal(await ready.page.locator('[data-ui="project-clone"]').count(), 0);
     },
     async "用意の途中と失敗が、スマホの幅と明るい画面でも崩れない"() {

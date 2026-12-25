@@ -13,7 +13,7 @@ use crate::view::minute;
 use crate::view::parts::{
     BackLink, Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle,
 };
-use crate::view::small::{Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 use crate::{browser, client};
 
 /// 足した企画が画面のスナップショットに届くのを待つ、1回の長さと回数。届かなくても移る。
@@ -296,7 +296,7 @@ pub fn AddProjectPage(shared: Shared) -> impl IntoView {
                 </label>
                 <p class="hint">
                     {move || if form.with(|f| f.clone) {
-                        let size = size.get().map(|kib| format!("大きさの目安は{}です。", rules::size_text(kib)));
+                        let size = size.get().map(|kib| format!("大きさの目安は{} です。", rules::size_text(kib)));
                         format!("{}用意が終わると、作業を始められます。", size.unwrap_or_default())
                     } else {
                         "看板・Idea・会話だけの企画になります。手元の clone は、あとから企画の画面で用意できます。".into()
@@ -407,9 +407,16 @@ fn check_view(check: &ProjectCheck) -> AnyView {
 #[component]
 pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
     let again = RwSignal::new(0_u32);
+    // 前の取得が終わるまで、次の取り直しを始めない（遅い回線で、答えがいつも捨てられないように）。
+    let reading = StoredValue::new(false);
     let registry = load(move || {
         again.track();
-        client::fetch_project_registry()
+        reading.set_value(true);
+        async move {
+            let result = client::fetch_project_registry().await;
+            reading.try_set_value(false);
+            result
+        }
     });
     let minute = minute::current(shared.clock_skew);
     let project = StoredValue::new(project);
@@ -424,7 +431,16 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
         })
     });
     let loading = memo(move |_| band.with(|b| b.as_ref().is_some_and(|b| b.loading)));
-    let clone = memo(move |_| band.with(|b| b.as_ref().and_then(|b| b.clone.clone())));
+    let startable = memo(move |_| {
+        let of = |r: &ProjectRegistry| project.with_value(|id| rules::startable(r, id));
+        registry.data.with(|r| r.as_ref().is_some_and(of))
+    });
+    let asked = StoredValue::new(false);
+    let clone = memo(move |before: Option<&Option<CloneBand>>| {
+        let now = band.with(|b| b.as_ref().and_then(|b| b.clone.clone()));
+        let before = before.and_then(Option::as_ref);
+        CloneBand::follow(now, startable.get(), before, asked.get_value())
+    });
     let stuck =
         memo(move |_| band.with(|b| b.as_ref().map(|b| b.stuck.clone()).unwrap_or_default()));
     let closed = memo(move |_| registry.data.with(|r| r.as_ref().and_then(rules::closed)));
@@ -441,27 +457,10 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
             let Some(now) = clone.try_get_untracked() else {
                 return;
             };
-            if now == Some(CloneBand::Preparing) && browser::is_visible() {
+            let idle = reading.try_get_value() == Some(false);
+            if now == Some(CloneBand::Preparing) && idle && browser::is_visible() {
                 again.try_update(|n| *n = n.wrapping_add(1));
             }
-        }
-    });
-    // この画面で用意の途中を見ていたか頼んだときだけ、できたことを言う。帯は消えるので、その外に出す。
-    let waiting = StoredValue::new(false);
-    let made = RwSignal::new(false);
-    effect(move |_| {
-        if clone.with(|c| *c == Some(CloneBand::Preparing)) {
-            waiting.set_value(true);
-            made.set(false);
-            return;
-        }
-        let startable = registry.data.with(|r| {
-            r.as_ref()
-                .is_some_and(|r| project.with_value(|id| rules::startable(r, id)))
-        });
-        if startable && waiting.get_value() {
-            waiting.set_value(false);
-            made.set(true);
         }
     });
     let busy = RwSignal::new(false);
@@ -481,15 +480,11 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
             }
             match result {
                 Ok(list) => {
-                    waiting.set_value(true);
+                    asked.set_value(true);
                     registry.data.set(Some(list));
                     // 押す前に始まっていた取得が、あとから古い様子で上書きしないようにする。
                     again.update(|n| *n = n.wrapping_add(1));
-                    // 前に作った clone があれば、すぐできて帯が消える。
-                    focus(
-                        "project-clone",
-                        "[data-ui=project-clone-state], [data-ui=project-clone-made]",
-                    );
+                    focus("project-clone", "[data-ui=project-clone-state]");
                 }
                 Err(failure) => error.set(Some(rules::failed(&failure))),
             }
@@ -520,7 +515,7 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
                     {move || clone.with(|c| c.as_ref().map(CloneBand::text))}
                 </p>
                 {move || match clone.get()? {
-                    CloneBand::Preparing => None,
+                    CloneBand::Preparing | CloneBand::Made => None,
                     CloneBand::Failed(_) => Some(button("やり直す", None).into_any()),
                     CloneBand::BoardOnly { base: Some(now) } => Some(view! {
                         <p class="hint">{format!("起点の枝は {now} に決めてあります。{}", rules::OFF_DEFAULT)}</p>
@@ -531,13 +526,10 @@ pub fn AddedProjectBand(shared: Shared, project: ProjectId) -> impl IntoView {
                         {button("作業もできるようにする", Some(base))}
                     }.into_any()),
                 }}
-                {move || closed.get().filter(|_| clone.with(|c| *c != Some(CloneBand::Preparing))).map(|why| view! { <p class="hint">{format!("いまは用意を頼めません：{why}")}</p> })}
+                {move || closed.get().filter(|_| clone.with(|c| !matches!(c, Some(CloneBand::Preparing | CloneBand::Made)))).map(|why| view! { <p class="hint">{format!("いまは用意を頼めません：{why}")}</p> })}
                 {move || error.get().map(|why| view! { <Notice kind=NoticeKind::Error>{why}</Notice> })}
             </section>
         </Show>
-        <p class="project-clone-made" class:notice=move || made.get() role="status" tabindex="-1" data-ui="project-clone-made">
-            {move || made.get().then_some("手元の clone を用意できました。作業を始められます。")}
-        </p>
         <Show when=move || stuck.with(|s| !s.is_empty())>
             <p class="notice notice-amber" data-ui="project-stuck-issues">{move || stuck.with(|s| rules::stuck_text(s))}</p>
         </Show>

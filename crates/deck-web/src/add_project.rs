@@ -220,6 +220,8 @@ pub enum CloneBand {
     Preparing,
     /// 用意できなかったわけ。
     Failed(String),
+    /// 開いている間にできた。初めからできていた企画では出さない（[`CloneBand::follow`]）。
+    Made,
 }
 
 impl CloneBand {
@@ -230,7 +232,20 @@ impl CloneBand {
                 "手元の clone を用意しています。できると、作業を始められます。".into()
             }
             Self::Failed(why) => format!("手元の clone を用意できませんでした：{why}"),
+            Self::Made => "手元の clone を用意できました。作業を始められます。".into(),
         }
+    }
+
+    /// 今の様子 `now` から出すもの。`before` は前に出していたもの、`asked` はこの画面で用意を頼んだか。待っていたものが
+    /// できたら、欄を消さずに「できた」に替える（消すと、欄の中の焦点が失われる）。
+    pub fn follow(
+        now: Option<Self>,
+        startable: bool,
+        before: Option<&Self>,
+        asked: bool,
+    ) -> Option<Self> {
+        let waited = asked || matches!(before, Some(Self::Preparing | Self::Made));
+        now.or_else(|| (startable && waited).then_some(Self::Made))
     }
 }
 
@@ -701,6 +716,22 @@ mod tests {
         let stuck = of(clone(ProjectCloneState::Ready, None, &[3, 12]), true).unwrap();
         assert_eq!(stuck.clone, None);
         assert!(stuck_text(&stuck.stuck).ends_with("：#3、#12"));
+    }
+
+    #[test]
+    fn a_clone_made_while_waiting_is_told_in_the_same_place() {
+        let follow = CloneBand::follow;
+        let (made, preparing) = (Some(CloneBand::Made), Some(CloneBand::Preparing));
+        // 初めからできていた企画では、何も出さない。
+        assert_eq!(follow(None, true, None, false), None);
+        assert_eq!(follow(preparing.clone(), false, None, false), preparing);
+        assert_eq!(follow(None, true, preparing.as_ref(), false), made);
+        assert_eq!(follow(None, true, made.as_ref(), false), made);
+        // 前に作った clone があれば、頼んだ応答でもうできている。
+        let board = Some(CloneBand::BoardOnly { base: None });
+        assert_eq!(follow(None, true, board.as_ref(), true), made);
+        // 待っている間に、ほかの画面で外した。
+        assert_eq!(follow(None, false, preparing.as_ref(), true), None);
     }
 
     #[test]

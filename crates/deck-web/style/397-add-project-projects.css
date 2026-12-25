@@ -14,12 +14,9 @@
 .add-project-field input[readonly] { color: var(--ink-muted); background: var(--surface-panel); }
 .add-project-facts { display: grid; gap: var(--space-2); margin: 0; }
 .add-project-facts > div { display: flex; gap: var(--space-4); }
-.add-project-facts dt { flex: none; width: 6em; color: var(--ink-muted); }
+.add-project-facts dt { flex: none; width: 7em; color: var(--ink-muted); }
 .add-project-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .add-project .notice ul, .add-project-notes { margin: 0; padding-left: 1.4em; display: grid; gap: var(--space-2); }
-/* できたことの読み上げの欄は、空の間も消さない。並びの間隔も取らない */
-.project-clone-made { margin: 0; }
-.project-clone-made:empty { position: absolute; }
 .remove-project button.danger { color: var(--danger); border-color: var(--danger); }
 /* 左の欄の「企画」の見出しの ＋。リンクなので、指で触る端末の広げる規則（350-touch.css）が中身を付けない */
 .nav-add { position: relative; }
