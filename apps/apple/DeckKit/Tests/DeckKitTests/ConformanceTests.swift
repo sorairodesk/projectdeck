@@ -24,7 +24,7 @@ final class ConformanceTests: XCTestCase {
         case "block_body": try roundTrip(BlockBody.self, name)
         case "send_request": try roundTrip(SendRequest.self, name)
         case "send_outcome": try roundTrip(SendOutcome.self, name)
-        case "start_session_request": try roundTrip(StartSessionRequest.self, name)
+        case "start_session_request", "start_session_request_codex": try roundTrip(StartSessionRequest.self, name)
         case "set_agent_settings_request": try roundTrip(SetAgentSettingsRequest.self, name)
         case "agent_settings": try roundTrip(AgentSettings.self, name)
         case "agent_defaults": try roundTrip(AgentDefaults.self, name)

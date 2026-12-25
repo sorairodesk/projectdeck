@@ -228,7 +228,7 @@ impl Service {
             .place_on_service(project, AskedBy::User, &capacity);
         placed.map(|_| ()).map_err(|error| match error {
             PlaceError::NoClone(chosen) => conflict(format!(
-                "Codex はサービスの PC でだけ動く。この企画は {} で動かすと決めているので、サービスの PC を選ぶ",
+                "Codex はサービスの PC でだけ動く。この企画は、動かす PC かデータの置き場所に {} を選んでいるので、どちらもサービスの PC にする",
                 self.host_name(&chosen)
             )),
             error => self.place_refusal(error),

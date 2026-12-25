@@ -682,6 +682,8 @@ async fn a_crashed_codex_holds_its_folder_until_its_children_are_gone() {
     world.crash();
     d.until(&codex, SessionState::Interrupted).await;
     assert_eq!(disk.guard(&codex), ExecutorGuard::Live);
+    // プールも同じ文で断るので、サービスの守りを先に見る。
+    assert!(d.h.service.is_guarded(std::path::Path::new("/tmp/ws-work")));
     assert_reclaiming(d.start(request("c", 1, None)));
     world.descendants_alive.store(false, Ordering::SeqCst);
     d.until_free(&disk, &codex);
