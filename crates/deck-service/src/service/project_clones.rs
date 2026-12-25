@@ -255,13 +255,14 @@ impl Service {
             .prepare_clone(&request.id, request.base.as_deref())
     }
 
-    /// 作業 `work` を、Deck が用意する clone で行うか（clone はサービスの PC にしかない）。
-    pub(super) fn uses_deck_clone(&self, target: &BindingTarget) -> bool {
+    /// 作業 `target` をサービスの PC で行うか。Deck が用意する clone はサービスの PC にしかなく、画面で選んだ起点の枝も
+    /// ほかの端末には渡していない。
+    pub(super) fn stays_on_service(&self, target: &BindingTarget) -> bool {
         let BindingTarget::Work(work) = target else {
             return false;
         };
-        let state = self.deck_clones().and_then(|c| c.state(&work.repo));
-        state.is_some()
+        self.deck_clones()
+            .is_some_and(|c| c.state(&work.repo).is_some() || c.base_of(&work.repo).is_some())
     }
 
     /// Deck が clone を用意する企画の作業なら、用意できたかを見る。

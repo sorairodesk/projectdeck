@@ -298,10 +298,11 @@ impl ProjectRegistry {
     ) -> Result<Option<String>, ApiError> {
         let mut settled = None;
         for repo in repos {
-            settled = match self.look_up(&repo, Some(&asked))? {
+            let found = match self.look_up(&repo, Some(&asked))? {
                 RepoLookup::Found(facts) => settle_base(Some(asked.clone()), &facts)?,
                 RepoLookup::Missing { login } => return Err(missing_repo(&login, &repo).into()),
             };
+            settled = settled.or(found);
         }
         Ok(settled)
     }

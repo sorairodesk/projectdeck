@@ -1,5 +1,6 @@
 //! 足す企画の、作業を始める起点の枝（#419）。
 
+use super::removal::register_p_with;
 use super::*;
 
 fn with_base(name: &str, target: &str, base: &str) -> Value {
@@ -132,18 +133,20 @@ fn git(place: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-/// 選んだ枝から作業の枝を切り、PR の向き先と、変更の比べ先もその枝にする。その枝への push は許さない。
+/// 選んだ枝から作業の枝を切り、PR の向き先と、変更の比べ先もその枝にする。
 #[tokio::test]
 async fn work_starts_from_the_chosen_branch() {
-    let h = harness();
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
     let dir = tempfile::tempdir().unwrap();
     let origin = dir.path().join("origin");
     fs::create_dir(&origin).unwrap();
     git(&origin, &["init", "-q", "-b", "main"]);
-    for branch in ["main", "develop"] {
+    for branch in ["main", "develop", "next"] {
         git(&origin, &["switch", "-q", "-C", branch]);
         git(&origin, &["commit", "-q", "--allow-empty", "-m", branch]);
     }
+    // 作業の枝と同じ名前のタグがあっても、向き先は決まる。
+    git(&origin, &["tag", "feature/first-task"]);
     git(&origin, &["switch", "-q", "main"]);
     let root = dir.path().join("worktrees");
     let place = root.join(".clones/o/r");
@@ -152,7 +155,7 @@ async fn work_starts_from_the_chosen_branch() {
 
     let saved = json!({"projects": [{
         "id": "p", "name": "P", "added_at": "2026-12-22T07:00:00Z", "clone": true,
-        "base": "develop", "repos": [{"owner": "O", "name": "r"}],
+        "base": "next", "repos": [{"owner": "O", "name": "r"}],
     }]});
     fs::write(dir.path().join(FILE), saved.to_string()).unwrap();
     let rules = RepoRules {
@@ -174,21 +177,22 @@ async fn work_starts_from_the_chosen_branch() {
         gh_accounts: GhAccounts::default(),
         bases: Default::default(),
     };
-    let target = BindingTarget::Work(work_ref(1));
-    let resolve = || {
+    let resolve = |issue: u32, title: &str| {
         let hint = WorkHint {
-            title: Some("First task"),
+            title: Some(title),
             pr: None,
         };
-        clones.resolve(&base, SessionRole::Work, &target, hint)
+        let target = BindingTarget::Work(work_ref(issue));
+        let folder = clones.resolve(&base, SessionRole::Work, &target, hint);
+        folder.unwrap()
     };
-    let folder = resolve().unwrap();
-    assert_eq!(git(&folder, &["log", "-1", "--format=%s"]), "develop");
+    let folder = resolve(1, "First task");
+    assert_eq!(git(&folder, &["log", "-1", "--format=%s"]), "next");
     let aim = "branch.feature/first-task.gh-merge-base";
-    assert_eq!(git(&folder, &["config", aim]), "develop");
+    assert_eq!(git(&folder, &["config", aim]), "next");
     // 利用者が変えた向き先は、続きを始めても戻さない。
     git(&folder, &["config", aim, "main"]);
-    resolve().unwrap();
+    resolve(1, "First task");
     assert_eq!(git(&folder, &["config", aim]), "main");
 
     let places = deck_service::DiffPlaces {
@@ -196,12 +200,41 @@ async fn work_starts_from_the_chosen_branch() {
         bases: Default::default(),
     };
     h.service.enable_session_diff(places).unwrap();
-    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let mut work = start_request(SessionRole::Work, "k");
+    work.target = BindingTarget::Work(work_ref(1));
+    h.service.poll_works().unwrap();
+    let started: SessionResponse = read(h.post("/v2/sessions", &work).await).await;
+    let id = started.session.id;
     let mut idle = session(&id.0, SessionState::Idle);
     idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
     idle.role = Some(SessionRole::Work);
     idle.cwd = Some(folder.display().to_string());
     h.emit(vec![DeckEvent::SessionUpdated(idle)]);
     let diff: SessionDiff = read(h.get(&format!("/v2/sessions/{id}/diff")).await).await;
-    assert_eq!(diff.base.as_deref(), Some("origin/develop"));
+    assert_eq!(diff.base.as_deref(), Some("origin/next"));
+
+    // 選んだ枝がなくなっていれば、既定の枝から切り、向き先も決めない。
+    git(&origin, &["branch", "-q", "-D", "next"]);
+    git(&place, &["fetch", "-q", "--prune"]);
+    let folder = resolve(2, "Second task");
+    assert_eq!(git(&folder, &["log", "-1", "--format=%s"]), "main");
+    let set = git(&folder, &["config", "--list", "--name-only"]);
+    assert!(!set.contains("branch.feature/second-task"), "{set}");
+}
+
+/// 選んだ枝はほかの端末に渡していないので、設定のファイルに clone があっても、サービスの PC で始める。
+#[tokio::test]
+async fn work_with_a_chosen_branch_stays_on_the_service_pc() {
+    for (fields, stays) in [(json!({}), false), (json!({"base": "next"}), true)] {
+        let h = harness_full(MemoryStore::default(), None, true, None, devices());
+        h.service.poll_works().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        register_p_with(&h, dir.path(), &["o/r"], &fields);
+        let on = SetDeviceAvailableRequest { available: true };
+        let _: Device = read(h.post("/v2/devices/macbook/available", &on).await).await;
+        let mut work = start_request(SessionRole::Work, "w1");
+        work.target = BindingTarget::Work(work_ref(1));
+        let _: SessionResponse = read(h.post("/v2/sessions", &work).await).await;
+        assert_eq!(h.launched()[0].remote.is_none(), stays);
+    }
 }

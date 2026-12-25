@@ -1356,7 +1356,7 @@ impl CommandRunner for Swapping {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
         if format!("{program} {}", args.join(" ")) == self.on {
             self.catalog
-                .replace(crate::CatalogSnapshot::new(self.next.clone(), []));
+                .replace(crate::CatalogSnapshot::new(self.next.clone()));
         }
         self.inner.run(program, args)
     }

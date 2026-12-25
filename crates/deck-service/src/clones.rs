@@ -109,7 +109,8 @@ pub(crate) fn targets(
 }
 
 /// 作業フォルダ `folder` で今の枝から作る PR の向き先を `base` にする。`gh pr create` は、`--base` がなければこの値を
-/// 使う（知らない版の `gh` は無視する）。もう決めてあれば変えない。書けなくても作業は始められる。
+/// 使う（知らない版の `gh` は無視する）。もう決めてあれば変えない。`origin` に `base` がなければ、作業の枝も別の枝から
+/// 切ってあるので、決めない。書けなくても作業は始められる。
 pub(crate) fn aim_prs(folder: &Path, base: &str) {
     let git = |args: &[&str]| -> Result<String, String> {
         let mut full = vec!["-C", text(folder)?];
@@ -125,8 +126,17 @@ pub(crate) fn aim_prs(folder: &Path, base: &str) {
             _ => Err(output.stderr.trim().to_string()),
         }
     };
-    // 枝の上にいなければ（detached HEAD）、決めようがない。
-    let Ok(branch) = git(&["symbolic-ref", "--short", "-q", "HEAD"]) else {
+    let remote = format!("refs/remotes/origin/{base}");
+    if git(&["show-ref", "--verify", "-q", &remote]).is_err() {
+        return;
+    }
+    // 枝の上にいなければ（detached HEAD）、決めようがない。`--short` は、同じ名前のタグがあると違う形を返す。
+    let head = git(&["symbolic-ref", "-q", "HEAD"]);
+    let Some(branch) = head
+        .as_ref()
+        .ok()
+        .and_then(|h| h.strip_prefix("refs/heads/"))
+    else {
         return;
     };
     let key = format!("branch.{branch}.gh-merge-base");

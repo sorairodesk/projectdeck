@@ -665,10 +665,11 @@ mod tests {
         );
         assert!(writer.target(&id("two"), None).is_err());
         assert!(writer.check_repo(&repo("b")).is_err());
-        catalog.replace(crate::CatalogSnapshot::new(
-            vec![config("two", &["b"], false)],
-            [],
-        ));
+        catalog.replace(crate::CatalogSnapshot::new(vec![config(
+            "two",
+            &["b"],
+            false,
+        )]));
         assert_eq!(writer.target(&id("two"), None).unwrap().repo, repo("b"));
         assert!(writer.check_repo(&repo("b")).is_ok());
         assert!(!writer.has_board(&id("two")));

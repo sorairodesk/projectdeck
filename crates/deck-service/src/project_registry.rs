@@ -273,10 +273,9 @@ impl Saved {
 
     /// 設定のファイルの企画に、使う件を足した一覧。
     pub(crate) fn catalog(&self, config: &[ProjectConfig]) -> CatalogSnapshot {
-        let active = self.resolve(config).active;
-        let added = active.iter().map(|entry| entry.config());
-        let projects = config.iter().cloned().chain(added).collect();
-        CatalogSnapshot::new(projects, active.iter().flat_map(|entry| entry.bases()))
+        let added = self.resolve(config);
+        let added = added.active.iter().map(|entry| entry.config());
+        CatalogSnapshot::new(config.iter().cloned().chain(added).collect())
     }
 
     /// 企画を足す。同じ ID の外した件があれば、それを新しい名前で使う件に戻し、リポジトリは `repo` だけにする。
