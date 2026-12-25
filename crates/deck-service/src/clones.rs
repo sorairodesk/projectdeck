@@ -128,6 +128,10 @@ pub(crate) fn aim_prs(folder: &Path, base: &str) {
     };
     let remote = format!("refs/remotes/origin/{base}");
     if git(&["show-ref", "--verify", "-q", &remote]).is_err() {
+        eprintln!(
+            "deck-service: origin に枝 {base} がないので、{} の PR の向き先を決めない",
+            folder.display()
+        );
         return;
     }
     // 枝の上にいなければ（detached HEAD）、決めようがない。`--short` は、同じ名前のタグがあると違う形を返す。

@@ -121,6 +121,25 @@ async fn a_branch_can_be_chosen_with_the_clone() {
     assert_eq!(deck.gh.calls(), calls);
 }
 
+/// 手で2つのリポジトリを書いた企画では、どちらかの既定と違えば残す。
+#[tokio::test]
+async fn a_branch_is_kept_when_one_of_the_repositories_needs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = deck(dir.path());
+    deck.added("app", "me/app").await;
+    let mut file = deck.file().unwrap();
+    let repos = file["projects"][0]["repos"].as_array_mut().unwrap();
+    repos.push(json!({"owner": "me", "name": "lib"}));
+    fs::write(dir.path().join(FILE), file.to_string()).unwrap();
+    deck.gh.change(|found| {
+        if found["name"] == "lib" {
+            found["defaultBranchRef"] = json!({"name": "develop"});
+        }
+    });
+    let _: ProjectRegistry = read(deck.prepare_with("app", "develop").await).await;
+    assert_eq!(deck.saved_base(), Some(json!("develop")));
+}
+
 fn git(place: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .arg("-C")

@@ -182,7 +182,7 @@ pub enum PlaceError {
     NoSessions(HostId),
     /// 「開発に使える」の印が立っていない端末を選んだ。
     NotAvailable(HostId),
-    /// 手元の clone がサービスの PC にしかない作業で、別の端末を選んだ。
+    /// 手元の clone か、選んだ起点の枝がサービスの PC にしかない作業で、別の端末を選んだ。
     NoClone(HostId),
     /// 選んだホスト、または候補のどれにも、新しい作業を置けない。
     Refused(Vec<(HostId, Refusal)>),
