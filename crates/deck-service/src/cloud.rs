@@ -283,10 +283,7 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
                 .and_then(|value| value["issue"]["number"].as_u64())
                 .map(|n| format!(" #{n}"))
                 .unwrap_or_default();
-            let (text, is_error) = match result {
-                Ok(value) => (value.to_string(), false),
-                Err(error) => (error.text(), true),
-            };
+            let (text, is_error) = crate::mcp::reply_text(result);
             // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
             service.mcp_calls.record(
                 service.clock.now(),

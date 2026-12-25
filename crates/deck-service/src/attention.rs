@@ -32,8 +32,10 @@ pub(crate) fn decorate(item: &mut AttentionItem) {
             .as_ref()
             .map(|p| permission_input(&item.id, p)),
         answer_summary: (item.status != AttentionStatus::Open).then(|| answer_summary(item)),
-        // dot の書き込みの承認は、「以後も許可」を受け付けない。
-        can_remember: item.kind == AttentionKind::Permission && !is_dot_write(&item.id),
+        // dot の書き込みの承認と、版を確かめる確認（#90）は、「以後も許可」を受け付けない。
+        can_remember: item.kind == AttentionKind::Permission
+            && !is_dot_write(&item.id)
+            && !checks_version(item),
         one_tap: one_tap(item),
         // 直して答える・起きることを見て決めるのは、まだ開いている判断待ちだけ。
         can_edit: item.status == AttentionStatus::Open && can_edit(item),
@@ -110,6 +112,7 @@ pub(crate) fn can_edit(item: &AttentionItem) -> bool {
         }
         (AttentionKind::Permission, Some(permission)) => {
             item.session.is_some()
+                && !checks_version(item)
                 && !item.is_by_policy()
                 && permission.truncation.is_none()
                 && matches!(
@@ -122,6 +125,13 @@ pub(crate) fn can_edit(item: &AttentionItem) -> bool {
         }
         _ => false,
     }
+}
+
+/// 見ていた版を添えて答える確認か（#90）。選べる答えは、確認が持つものだけ。
+fn checks_version(item: &AttentionItem) -> bool {
+    item.permission
+        .as_ref()
+        .is_some_and(|permission| permission.approval.is_some())
 }
 
 /// 許可すると起きること。権限の確認の入力から読み取れた分だけ。読み取れなければ `None`。
@@ -622,6 +632,23 @@ mod tests {
             approval: None,
         });
         item
+    }
+
+    /// 版を確かめる確認（#90）は、「以後も許可」も、入力を直した許可も受け付けない。
+    #[test]
+    fn an_approval_with_a_version_offers_neither_remember_nor_edit() {
+        let mut ask = permission(r#"{"command":"ls"}"#, None);
+        ask.session = Some(deck_api::SessionId("s".into()));
+        let shown = display(ask.clone());
+        assert!(shown.can_remember && shown.can_edit);
+        ask.permission.as_mut().unwrap().approval = Some(deck_api::ApprovalOffer {
+            generation: "g".into(),
+            fingerprint: "f".into(),
+            choices: vec!["allow_once".into(), "deny".into()],
+            delivery: None,
+        });
+        let shown = display(ask);
+        assert!(!shown.can_remember && !shown.can_edit);
     }
 
     fn display(mut item: AttentionItem) -> AttentionDisplay {

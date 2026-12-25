@@ -340,6 +340,41 @@ async fn permissions_are_allowed_once_or_denied_with_the_reason() {
     assert_eq!(g.permission_answers().len(), 2);
 }
 
+/// 版を確かめる確認（#90）では、選べる答えだけを案内し、ほかの答えは届けない。
+#[tokio::test]
+async fn an_approval_with_a_version_takes_only_the_offered_answers() {
+    let g = Gateway::new().await;
+    let session = g.h.start(SessionRole::Work, "k").await.session.id;
+    let ask = |id: &str, choices: &[&str]| {
+        let mut item = risky(id, &session, Some(RiskTier::ReversibleWrite));
+        item.permission.as_mut().unwrap().approval = Some(deck_api::ApprovalOffer {
+            generation: "g".into(),
+            fingerprint: "f".into(),
+            choices: choices.iter().map(|c| (*c).into()).collect(),
+            delivery: None,
+        });
+        g.open(item);
+    };
+    ask("both", &["allow_once", "deny", "cancel"]);
+    ask("stop", &["cancel"]);
+    let both = g.read("a-both").await;
+    assert_eq!(both["actions"], json!(["allow", "deny"]));
+    let caution = both["caution"].as_str().unwrap();
+    assert!(caution.contains("渡らない") && !caution.contains("止まる"));
+    let stop = g.read("a-stop").await;
+    assert_eq!(stop["actions"], json!(["deny"]));
+    assert!(
+        stop["caution"]
+            .as_str()
+            .unwrap()
+            .contains("今の作業も止まる")
+    );
+    let (is_error, refused) = g.answer("a-stop", json!({ "action": "allow" })).await;
+    assert!(is_error, "{refused}");
+    assert!(g.is_open("a-stop").await);
+    assert!(g.permission_answers().is_empty());
+}
+
 /// 本当に起動した偽の `claude` が許可を求め、窓口から届いた答えが標準入力に返る。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_started_claude_gets_the_answer_brought_through_the_gateway() {
