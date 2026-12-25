@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::GhIdentities;
+use crate::config::valid_branch;
 
 /// ファイルの名前（データのフォルダの中）。
 pub(crate) const PROJECTS_FILE: &str = "projects.json";
@@ -53,7 +54,10 @@ pub(crate) struct Entry {
     /// 作業を始められるよう、Deck が手元の clone を用意する。できたかは、フォルダを見て決める（`clones.rs`）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) clone: bool,
-    /// 新しい版の欄は残す。起点の枝（`base`）は、clone を作るときだけ読む（`clones.rs` の `targets`）。
+    /// 作業を始める起点の枝。`None` は、GitHub の既定の枝に従う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base: Option<String>,
+    /// 新しい版の欄は残す。
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -64,6 +68,12 @@ impl Entry {
             owner: repo.owner.clone(),
             name: repo.name.clone(),
         })
+    }
+
+    /// リポジトリごとの、既定の枝と違う起点の枝。
+    pub(crate) fn bases(&self) -> impl Iterator<Item = (RepoRef, String)> + '_ {
+        let base = self.base.iter();
+        base.flat_map(|base| self.repos().map(|repo| (repo, base.clone())))
     }
 
     fn has_repo(&self, repo: &RepoRef) -> bool {
@@ -81,6 +91,9 @@ impl Entry {
         }
         if self.repos.is_empty() {
             return Some("リポジトリがない".into());
+        }
+        if self.base.as_deref().is_some_and(|base| !valid_branch(base)) {
+            return Some(BAD_BASE.into());
         }
         self.repos().find_map(|repo| check_repo_form(&repo).err())
     }
@@ -262,17 +275,19 @@ impl Saved {
     pub(crate) fn catalog(&self, config: &[ProjectConfig]) -> CatalogSnapshot {
         let added = self.resolve(config);
         let added = added.active.iter().map(|entry| entry.config());
-        CatalogSnapshot::new(config.iter().cloned().chain(added).collect(), [])
+        CatalogSnapshot::new(config.iter().cloned().chain(added).collect())
     }
 
     /// 企画を足す。同じ ID の外した件があれば、それを新しい名前で使う件に戻し、リポジトリは `repo` だけにする。
-    /// 先に [`place`] で確かめ、続きなら [`Place::Resume`] のリポジトリを渡す。`clone` は、手元の clone を用意するか。
+    /// 先に [`place`] で確かめ、続きなら [`Place::Resume`] のリポジトリを渡す。`clone` は手元の clone を用意するか、`base` は
+    /// 既定の枝と違う起点の枝。
     pub(crate) fn put(
         &mut self,
         id: &ProjectId,
         name: &str,
         repo: &RepoRef,
         clone: bool,
+        base: Option<String>,
         now: Timestamp,
     ) {
         let mut own = SavedRepo {
@@ -288,12 +303,14 @@ impl Saved {
                 added_at: now,
                 removed_at: None,
                 clone,
+                base,
                 extra: Map::new(),
             })));
             return;
         };
         entry.name = name.into();
         entry.clone = clone;
+        entry.base = base;
         entry.removed_at = None;
         let former = entry.repos.iter_mut().find(|former| {
             former.owner.eq_ignore_ascii_case(&repo.owner)
@@ -311,10 +328,11 @@ impl Saved {
         active.into_iter().find(|entry| entry.id == *id)
     }
 
-    /// 使っている企画 `id` の手元の clone を、これから用意する。
-    pub(crate) fn want_clone(&mut self, id: &ProjectId) {
+    /// 使っている企画 `id` の手元の clone を、これから用意する。`base` は起点の枝。
+    pub(crate) fn want_clone(&mut self, id: &ProjectId, base: Option<String>) {
         if let Some(entry) = self.entry_mut(id) {
             entry.clone = true;
+            entry.base = base;
         }
     }
 
@@ -383,6 +401,35 @@ pub(crate) fn clean_name(name: &str) -> Result<String, String> {
         ));
     }
     Ok(name.to_string())
+}
+
+const BAD_BASE: &str =
+    "起点の枝の名前は、英数字と - _ . / だけで、先頭を - と / 以外、終わりを . と / 以外にして書く";
+
+/// 利用者が入れた起点の枝。空なら既定の枝。
+pub(crate) fn clean_base(base: Option<&str>) -> Result<Option<String>, String> {
+    let base = base.map(str::trim).filter(|base| !base.is_empty());
+    match base {
+        Some(base) if !valid_branch(base) => Err(BAD_BASE.into()),
+        base => Ok(base.map(String::from)),
+    }
+}
+
+/// `facts` を読むときに聞いた起点の枝 `base` のうち、保存するもの。既定の枝なら保存せず、既定に従う。
+pub(crate) fn settle_base(
+    base: Option<String>,
+    facts: &RepoFacts,
+) -> Result<Option<String>, Refusal> {
+    let Some(base) = base.filter(|base| facts.default_branch.as_ref() != Some(base)) else {
+        return Ok(None);
+    };
+    match facts.has_base {
+        true => Ok(Some(base)),
+        false => Err(Refusal::invalid(format!(
+            "{}/{} に、枝 {base} がない",
+            facts.repo.owner, facts.repo.name
+        ))),
+    }
 }
 
 /// `owner/name` か GitHub の URL を読む。

@@ -27,7 +27,6 @@ use deck_sources::{
 };
 use sha2::{Digest as _, Sha256};
 
-use crate::config::valid_branch;
 use crate::devices::placement::MIN_FREE_DISK_MIB;
 use crate::project_registry::Saved;
 use crate::redact::redacted;
@@ -93,23 +92,6 @@ pub(crate) fn targets(
         if !entry.clone {
             continue;
         }
-        // `base` は、読み書きする側（`project_registry.rs`）がまだ欄として持たない。
-        let Ok(fields) = serde_json::to_value(entry) else {
-            continue;
-        };
-        let base = match &fields["base"] {
-            serde_json::Value::Null => None,
-            value => match value.as_str().filter(|base| valid_branch(base)) {
-                Some(base) => Some(base.to_string()),
-                None => {
-                    eprintln!(
-                        "deck-service: 企画 {} の起点の枝 {value} は使えないので、clone を用意しない",
-                        entry.id
-                    );
-                    continue;
-                }
-            },
-        };
         found.extend(
             entry
                 .repos()
@@ -119,11 +101,57 @@ pub(crate) fn targets(
                 })
                 .map(|repo| CloneTarget {
                     repo,
-                    base: base.clone(),
+                    base: entry.base.clone(),
                 }),
         );
     }
     found
+}
+
+/// 作業フォルダ `folder` で今の枝から作る PR の向き先を `base` にする。`gh pr create` は、`--base` がなければこの値を
+/// 使う（知らない版の `gh` は無視する）。もう決めてあれば変えない。`origin` に `base` がなければ、作業の枝も別の枝から
+/// 切ってあるので、決めない。書けなくても作業は始められる。
+pub(crate) fn aim_prs(folder: &Path, base: &str) {
+    let git = |args: &[&str]| -> Result<String, String> {
+        let mut full = vec!["-C", text(folder)?];
+        full.extend_from_slice(args);
+        let output = SystemRunner {
+            timeout: SHORT_LIMIT,
+            stop_running: false,
+        }
+        .run("git", &full)
+        .map_err(|error| error.to_string())?;
+        match output.code {
+            Some(0) => Ok(output.stdout.trim().to_string()),
+            _ => Err(output.stderr.trim().to_string()),
+        }
+    };
+    let remote = format!("refs/remotes/origin/{base}");
+    if git(&["show-ref", "--verify", "-q", &remote]).is_err() {
+        eprintln!(
+            "deck-service: origin に枝 {base} がないので、{} の PR の向き先を決めない",
+            folder.display()
+        );
+        return;
+    }
+    // 枝の上にいなければ（detached HEAD）、決めようがない。`--short` は、同じ名前のタグがあると違う形を返す。
+    let head = git(&["symbolic-ref", "-q", "HEAD"]);
+    let Some(branch) = head
+        .as_ref()
+        .ok()
+        .and_then(|h| h.strip_prefix("refs/heads/"))
+    else {
+        return;
+    };
+    let key = format!("branch.{branch}.gh-merge-base");
+    if git(&["config", "--get", &key]).is_err()
+        && let Err(why) = git(&["config", &key, base])
+    {
+        eprintln!(
+            "deck-service: {} の PR の向き先を決められない: {why}",
+            folder.display()
+        );
+    }
 }
 
 /// `owner/name`。GitHub は大文字と小文字を区別しない。

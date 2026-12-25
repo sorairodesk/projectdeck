@@ -15,7 +15,8 @@ use deck_api::{CloneProjectRequest, ProjectClone, ProjectCloneState};
 use deck_sources::{Exclusions, GhAccounts, ProjectConfig};
 
 use super::*;
-use crate::clones::{CloneState, CloneTarget, Clones, targets};
+use crate::WorkHint;
+use crate::clones::{CloneState, CloneTarget, Clones, aim_prs, targets};
 use crate::coordinator::coordinator_id;
 use crate::project_registry::{Saved, same_repo};
 use crate::workspace::Workspaces;
@@ -44,6 +45,8 @@ struct Held {
     used: Vec<CloneTarget>,
     /// 前に用意したものがあれば、作業フォルダの部品にだけ渡す分（外した企画と、設定のファイルの企画）。
     kept: Vec<RepoRef>,
+    /// 使っている企画の、既定の枝と違う起点の枝。
+    bases: Vec<(RepoRef, String)>,
 }
 
 struct Inner {
@@ -77,7 +80,9 @@ impl DeckClones {
         let kept = removed.chain(configured);
         let kept = kept.filter(|repo| self.configured(repo).is_none());
         let kept = kept.collect();
-        *self.0.held.write().unwrap_or_else(|e| e.into_inner()) = Held { used, kept };
+        let active = resolved.active.iter();
+        let bases = active.flat_map(|entry| entry.bases()).collect();
+        *self.0.held.write().unwrap_or_else(|e| e.into_inner()) = Held { used, kept, bases };
     }
 
     /// 設定のファイルにある、`repo` の clone の場所。
@@ -120,14 +125,45 @@ impl DeckClones {
         path.is_dir().then_some(path)
     }
 
-    /// `base` に、今ある Deck の clone を足したもの。
+    /// 使っている企画の、既定の枝と違う起点の枝。
+    pub(super) fn base_of(&self, repo: &RepoRef) -> Option<String> {
+        let held = self.0.held.read().unwrap_or_else(|e| e.into_inner());
+        let mut bases = held.bases.iter();
+        let found = bases.find(|(own, _)| same_repo(own, repo));
+        found.map(|(_, base)| base.clone())
+    }
+
+    /// 作業フォルダを用意する。画面から足した企画で起点の枝を選んであれば、PR の向き先もその枝にする。
+    pub fn resolve(
+        &self,
+        base: &Workspaces,
+        role: SessionRole,
+        target: &BindingTarget,
+        hint: WorkHint<'_>,
+    ) -> Result<PathBuf, String> {
+        let folder = self.workspaces(base).resolve(role, target, hint)?;
+        if role == SessionRole::Work
+            && let BindingTarget::Work(work) = target
+            && let Some(base) = self.base_of(&work.repo)
+        {
+            aim_prs(&folder, &base);
+        }
+        Ok(folder)
+    }
+
+    /// `base` に、今ある Deck の clone と起点の枝を足したもの。
     pub fn workspaces(&self, base: &Workspaces) -> Workspaces {
         let mut found = base.clone();
-        let repos: Vec<RepoRef> = {
+        let (repos, bases): (Vec<RepoRef>, _) = {
             let held = self.0.held.read().unwrap_or_else(|e| e.into_inner());
             let used = held.used.iter().map(|target| target.repo.clone());
-            used.chain(held.kept.iter().cloned()).collect()
+            let repos = used.chain(held.kept.iter().cloned()).collect();
+            (repos, held.bases.clone())
         };
+        // 設定のファイルの merge 先は、設定のファイルの企画のリポジトリにしか書けないので、重ならない。
+        let bases = bases.into_iter();
+        let bases = bases.map(|(repo, base)| (format!("{}/{}", repo.owner, repo.name), base));
+        found.bases.extend(bases);
         for repo in repos {
             if let Some(path) = self.made(&repo) {
                 let name = format!("{}/{}", repo.owner, repo.name);
@@ -215,16 +251,18 @@ impl Service {
         &self,
         request: CloneProjectRequest,
     ) -> Result<deck_api::ProjectRegistry, ApiError> {
-        self.registry()?.prepare_clone(&request.id)
+        self.registry()?
+            .prepare_clone(&request.id, request.base.as_deref())
     }
 
-    /// 作業 `work` を、Deck が用意する clone で行うか（clone はサービスの PC にしかない）。
-    pub(super) fn uses_deck_clone(&self, target: &BindingTarget) -> bool {
+    /// 作業 `target` をサービスの PC で行うか。Deck が用意する clone はサービスの PC にしかなく、画面で選んだ起点の枝も
+    /// ほかの端末には渡していない。
+    pub(super) fn stays_on_service(&self, target: &BindingTarget) -> bool {
         let BindingTarget::Work(work) = target else {
             return false;
         };
-        let state = self.deck_clones().and_then(|c| c.state(&work.repo));
-        state.is_some()
+        self.deck_clones()
+            .is_some_and(|c| c.state(&work.repo).is_some() || c.base_of(&work.repo).is_some())
     }
 
     /// Deck が clone を用意する企画の作業なら、用意できたかを見る。

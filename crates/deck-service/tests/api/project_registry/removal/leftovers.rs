@@ -40,6 +40,7 @@ fn add_back(h: &Harness) {
         repo: "o/r".into(),
         expected_login: "Deck".into(),
         clone: false,
+        base: None,
     };
     h.service.add_project(request).unwrap();
 }

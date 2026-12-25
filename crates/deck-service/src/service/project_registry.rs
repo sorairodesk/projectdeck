@@ -39,8 +39,8 @@ use crate::GhIdentities;
 use crate::coordinator::coordinator_id;
 use crate::project_registry::{
     Around, Entry, PROJECTS_FILE, Place, Refusal, RefusalKind, Renamed, Saved, UnusedKind,
-    clean_name, missing_repo, parse_repo, place, read, review, same_repo, suggest, suggest_name,
-    write,
+    clean_base, clean_name, missing_repo, parse_repo, place, read, review, same_repo, settle_base,
+    suggest, suggest_name, write,
 };
 
 /// 足す前の確かめに使う、設定の値。
@@ -131,8 +131,8 @@ impl ProjectRegistry {
     }
 
     /// 確かめる `gh` を呼ぶ。ロックを持って呼ばない。
-    fn look_up(&self, repo: &RepoRef) -> Result<RepoLookup, ApiError> {
-        look_up_repo(self.rules.runner.as_ref(), &self.rules.accounts, repo).map_err(upstream)
+    fn look_up(&self, repo: &RepoRef, base: Option<&str>) -> Result<RepoLookup, ApiError> {
+        look_up_repo(self.rules.runner.as_ref(), &self.rules.accounts, repo, base).map_err(upstream)
     }
 
     fn has_clone(&self, repos: impl IntoIterator<Item = RepoRef>) -> bool {
@@ -195,6 +195,7 @@ impl ProjectRegistry {
                     id: entry.id.clone(),
                     name: entry.name.trim().into(),
                     repos: entry.repos().collect(),
+                    base: entry.base.clone(),
                     added_at: entry.added_at,
                     removed_at: entry.removed_at,
                     startable: entry.removed_at.is_none() && self.has_clone(entry.repos()),
@@ -235,20 +236,40 @@ impl ProjectRegistry {
         made.next().map(|path| path.display().to_string())
     }
 
-    /// 足してある企画 `id` の clone の用意を始める。もう始めていれば、今の様子を返すだけ。
-    pub(super) fn prepare_clone(&self, id: &ProjectId) -> Result<ProjectRegistryView, ApiError> {
+    /// 足してある企画 `id` の clone の用意を始める。もう始めていれば、今の様子を返すだけ。`base` は、まだ決めて
+    /// いない起点の枝。
+    pub(super) fn prepare_clone(
+        &self,
+        id: &ProjectId,
+        base: Option<&str>,
+    ) -> Result<ProjectRegistryView, ApiError> {
+        let asked = clean_base(base).map_err(invalid)?;
+        // `gh` を呼ぶ間は、登録のロックを持たない。
+        let settled = match asked {
+            Some(asked) => {
+                let entry = self.added(&read(&self.path).map_err(conflict)?, id)?;
+                Some(if entry.base.as_ref() == Some(&asked) {
+                    entry.base
+                } else {
+                    self.look_up_base(entry.repos(), asked)?
+                })
+            }
+            None => None,
+        };
         let _adding = lock(&self.adding);
         let mut saved = read(&self.path).map_err(conflict)?;
-        let Some(entry) = saved.active(id, &self.config) else {
-            return Err(invalid(format!(
-                "画面から足して使っている企画に「{id}」はない（設定のファイルの企画は、repos に clone の場所を書く）"
+        let entry = self.added(&saved, id)?;
+        let base = settled.unwrap_or_else(|| entry.base.clone());
+        if let Some(now) = entry.base.as_ref().filter(|now| base.as_ref() != Some(now)) {
+            return Err(conflict(format!(
+                "企画「{id}」の起点の枝は {now} に決めてある。変えるには、外して足し直す"
             )));
-        };
+        }
         let repos: Vec<RepoRef> = entry.repos().collect();
         self.check_can_clone(&repos)?;
         let first = !entry.clone;
-        if first {
-            saved.want_clone(id);
+        if first || entry.base != base {
+            saved.want_clone(id, base);
             self.save(&saved)?;
             eprintln!("deck-service: 企画「{id}」の手元の clone を、Deck が用意する");
         }
@@ -258,6 +279,32 @@ impl ProjectRegistry {
             self.reread_ready(id, &repos);
         }
         Ok(self.view(Ok(saved), None))
+    }
+
+    /// `saved` にある、画面から足して使っている企画。
+    fn added(&self, saved: &Saved, id: &ProjectId) -> Result<Entry, ApiError> {
+        saved.active(id, &self.config).cloned().ok_or_else(|| {
+            invalid(format!(
+                "画面から足して使っている企画に「{id}」はない（設定のファイルの企画は、repos に clone の場所を書く）"
+            ))
+        })
+    }
+
+    /// 起点の枝 `asked` が `repos` にあるかを確かめ、保存する値を返す。`gh` を呼ぶ。
+    fn look_up_base(
+        &self,
+        repos: impl Iterator<Item = RepoRef>,
+        asked: String,
+    ) -> Result<Option<String>, ApiError> {
+        let mut settled = None;
+        for repo in repos {
+            let found = match self.look_up(&repo, Some(&asked))? {
+                RepoLookup::Found(facts) => settle_base(Some(asked.clone()), &facts)?,
+                RepoLookup::Missing { login } => return Err(missing_repo(&login, &repo).into()),
+            };
+            settled = settled.or(found);
+        }
+        Ok(settled)
     }
 
     fn check_can_clone(&self, repos: &[RepoRef]) -> Result<(), ApiError> {
@@ -348,8 +395,9 @@ impl Service {
     ) -> Result<ProjectCheck, ApiError> {
         let registry = self.registry()?;
         let repo = parse_repo(&request.repo).map_err(invalid)?;
+        let base = clean_base(request.base.as_deref()).map_err(invalid)?;
         let saved = read(&registry.path).map_err(conflict)?;
-        let facts = match registry.look_up(&repo)? {
+        let facts = match registry.look_up(&repo, base.as_deref())? {
             RepoLookup::Found(facts) => facts,
             RepoLookup::Missing { login } => {
                 return Ok(ProjectCheck {
@@ -357,6 +405,7 @@ impl Service {
                     login,
                     found: None,
                     suggested: None,
+                    base: None,
                     warnings: Vec::new(),
                 });
             }
@@ -377,6 +426,15 @@ impl Service {
                 .refusal(&facts.repo)
                 .map(|why| format!("{why}。看板だけなら足せる")),
         );
+        let (base, no_base) = match settle_base(base, &facts) {
+            Ok(base) => (base, None),
+            Err(refusal) => (None, Some(refusal)),
+        };
+        if let Some(base) = &base {
+            warnings.push(format!(
+                "起点の枝 {base} は既定の枝でないので、PR を merge しても Issue は自動で閉じない"
+            ));
+        }
         let suggested = suggested.map(|(id, resumes)| SuggestedProject {
             name: {
                 let former = in_db.projects.iter().find(|p| resumes && p.id == id);
@@ -387,9 +445,11 @@ impl Service {
         });
         Ok(ProjectCheck {
             suggested,
+            base,
             refusals: taken
                 .into_iter()
                 .chain(refusals)
+                .chain(no_base)
                 .map(|refusal| refusal.message)
                 .collect(),
             warnings,
@@ -408,27 +468,35 @@ impl Service {
         let registry = self.registry()?;
         let name = clean_name(&request.name).map_err(invalid)?;
         let asked = parse_repo(&request.repo).map_err(invalid)?;
+        let asked_base = clean_base(request.base.as_deref()).map_err(invalid)?;
         {
             // 同じ要求の再送なら、`gh` を呼ばずに残りだけを進める。
             let _adding = lock(&registry.adding);
             let saved = read(&registry.path).map_err(conflict)?;
             let in_db = self.projects_in_db(&asked, &asked)?;
             let around = in_db.around(registry, &saved);
-            if place(&request.id, &name, &asked, &around) == Ok(Place::Already) {
-                return self.finish_again(registry, saved, &request);
+            // 今と違う枝を選んだ要求は、それが既定の枝のことかもしれないので、下で確かめてから比べる。
+            let same_base = |entry: &Entry| asked_base.is_none() || entry.base == asked_base;
+            if place(&request.id, &name, &asked, &around) == Ok(Place::Already)
+                && saved
+                    .active(&request.id, &registry.config)
+                    .is_some_and(same_base)
+            {
+                return self.finish_again(registry, saved, &request, asked_base);
             }
         }
-        let facts = match registry.look_up(&asked)? {
+        let facts = match registry.look_up(&asked, asked_base.as_deref())? {
             RepoLookup::Found(facts) => facts,
             RepoLookup::Missing { login } => return Err(missing_repo(&login, &asked).into()),
         };
+        let base = settle_base(asked_base, &facts)?;
         // 確かめている間に、ほかの要求が足しているかもしれない。
         let _adding = lock(&registry.adding);
         let mut saved = read(&registry.path).map_err(conflict)?;
         let in_db = self.projects_in_db(&asked, &facts.repo)?;
         let around = in_db.around(registry, &saved);
         let repo = match place(&request.id, &name, &facts.repo, &around)? {
-            Place::Already => return self.finish_again(registry, saved, &request),
+            Place::Already => return self.finish_again(registry, saved, &request, base),
             Place::New => facts.repo.clone(),
             Place::Resume(former) => former,
         };
@@ -444,7 +512,8 @@ impl Service {
         if in_db.projects.iter().any(|p| p.id == request.id) {
             self.record_project_active(&request.id, true)?;
         }
-        saved.put(&request.id, &name, &repo, request.clone, self.clock.now());
+        let now = self.clock.now();
+        saved.put(&request.id, &name, &repo, request.clone, base, now);
         registry.save(&saved)?;
         eprintln!(
             "deck-service: 画面から企画「{}」（{}/{}）を足した",
@@ -456,14 +525,23 @@ impl Service {
         Ok(registry.view(Ok(saved), None))
     }
 
-    /// 同じ企画がもう足してある。clone を用意するかも同じなら、残りだけを進める。登録のロックを持って呼ぶ。
+    /// 同じ企画がもう足してある。clone を用意するかと起点の枝 `base` も同じなら、残りだけを進める。登録のロックを
+    /// 持って呼ぶ。
     fn finish_again(
         &self,
         registry: &ProjectRegistry,
         saved: Saved,
         request: &AddProjectRequest,
+        base: Option<String>,
     ) -> Result<ProjectRegistryView, ApiError> {
         let entry = saved.active(&request.id, &registry.config);
+        if let Some(entry) = entry.filter(|entry| entry.base != base) {
+            let now = entry.base.as_deref().unwrap_or("GitHub の既定の枝");
+            return Err(conflict(format!(
+                "企画「{}」はもう足してあり、起点の枝が違う（今は {now}）。変えるには、外して足し直す",
+                request.id
+            )));
+        }
         let entry = entry.filter(|entry| entry.clone == request.clone);
         let Some(repos) = entry.map(|entry| entry.repos().collect::<Vec<_>>()) else {
             return Err(conflict(format!(

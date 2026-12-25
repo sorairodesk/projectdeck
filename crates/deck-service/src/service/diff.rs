@@ -169,6 +169,15 @@ impl Service {
                 push(format!("origin/{base}"));
             }
         }
+        // 画面から足した企画で選んだ、起点の枝。
+        if let Some(registry) = self.project_registry.get() {
+            for base in repos
+                .iter()
+                .filter_map(|repo| registry.clones_ref().base_of(repo))
+            {
+                push(format!("origin/{base}"));
+            }
+        }
         for base in FALLBACK_BASES {
             push(base.to_string());
         }

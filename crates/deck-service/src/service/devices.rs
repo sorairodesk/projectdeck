@@ -196,8 +196,8 @@ impl Service {
                 prefer.push(host);
             }
         }
-        // Deck が用意する clone はサービスの PC にしかないので、空きを見て選ばない（#419）。
-        let placed = match self.uses_deck_clone(primary) {
+        // サービスの PC でしか始められない作業は、空きを見て選ばない（#419）。
+        let placed = match self.stays_on_service(primary) {
             true => self.devices.place_on_service(project, asked, &capacity),
             false => self.devices.place(project, asked, &capacity, &prefer),
         };
@@ -256,7 +256,7 @@ impl Service {
         match error {
             PlaceError::Plan(error) => self.plan_error(error),
             PlaceError::NoClone(host) => format!(
-                "この企画の手元の clone は、Deck がサービスの PC に用意したものだけで、{} にはない。サービスの PC を選ぶ",
+                "この企画の作業は、手元の clone か、選んだ起点の枝がサービスの PC にしかないので、{} では始められない。サービスの PC を選ぶ",
                 self.host_name(&host)
             ),
             PlaceError::Unknown(host) => format!("{} という端末は設定にない", host.0),

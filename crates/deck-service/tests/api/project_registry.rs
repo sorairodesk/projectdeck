@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::common::*;
 
+mod bases;
 mod clones;
 mod removal;
 
@@ -127,6 +128,14 @@ impl CommandRunner for Gh {
                 "issues": {"totalCount": 1}, "pullRequests": {"totalCount": 0},
                 "refactors": {"nodes": []},
             });
+            if let Some(base) = field("base=refs/heads/") {
+                let known = ["main", "develop", "next"].contains(&base);
+                found["base"] = if known {
+                    json!({"name": base})
+                } else {
+                    Value::Null
+                };
+            }
             if let Some(change) = &state.change {
                 change(&mut found);
             }
@@ -548,8 +557,10 @@ async fn refusals_leave_everything_as_it_was() {
         with("repo", "app".into()),
         with("repo", "me/--app".into()),
         with("repo", "https://example.com/me/app".into()),
-        // この版が使わない欄は、受け取って効かない間をつくらないように断る。
-        with("base", "develop".into()),
+        with("base", "a b".into()),
+        with("base", "no-such-branch".into()),
+        // 知らない欄は、受け取って効かない間をつくらないように断る。
+        with("branch", "develop".into()),
     ] {
         deck.refused(&body, Invalid).await;
     }

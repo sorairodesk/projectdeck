@@ -15,7 +15,7 @@ pub async fn fetch_project_registry() -> Result<ProjectRegistry, ClientError> {
 
 /// 足す前に、リポジトリを確かめる。何も書かない。
 pub async fn check_project(repo: String) -> Result<ProjectCheck, ClientError> {
-    let body = json_text(&CheckProjectRequest { repo })?;
+    let body = json_text(&CheckProjectRequest { repo, base: None })?;
     gh_call(paths::CHECK, body).await
 }
 
