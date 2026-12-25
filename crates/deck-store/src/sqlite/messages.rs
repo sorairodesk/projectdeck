@@ -1,10 +1,10 @@
 //! 渡そうとした発言の印の表 `send_queue_marks`（V46、#90）。
 
 use deck_api::{QueuedMessageId, SessionState, Timestamp};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, Row, Transaction, params};
 
 use super::value::time;
-use super::{SqliteStore, bot_outbox, read, schema, send_queue};
+use super::{SqliteStore, bot_outbox, known_response, read, remember_response, schema, send_queue};
 use crate::messages::{Finish, check_edit, check_settled, finish};
 use crate::{
     Accepted, Attempt, BotMessageState, IdempotentResponse, MarkState, MessageEnd, MessageMark,
@@ -49,16 +49,6 @@ fn mark(
         mark_row,
     )?;
     Ok(rows.into_iter().next())
-}
-
-/// 印を付ける・外す口は、表のない保存先では動かない（付けたことにすると、二度渡る）。
-fn require_marks(c: &Connection) -> Result<(), StoreError> {
-    match schema::has_executor_tables(c)? {
-        true => Ok(()),
-        false => Err(StoreError::Conflict(
-            "この版の保存先には、発言の印を書けない".into(),
-        )),
-    }
 }
 
 fn unmark(c: &Connection, queue: MessageQueue, id: &QueuedMessageId) -> Result<(), StoreError> {
@@ -179,21 +169,24 @@ fn marks(
     Ok(found)
 }
 
-fn known(c: &Connection, key: &IdempotentResponse) -> Result<Option<String>, StoreError> {
-    Ok(c.query_row(
-        "SELECT response FROM idempotency WHERE key = ?1",
-        [&key.key.0],
-        |row| row.get(0),
-    )
-    .optional()?)
-}
-
-fn remember(c: &Connection, key: &IdempotentResponse) -> Result<(), StoreError> {
-    c.execute(
-        "INSERT INTO idempotency(key, response) VALUES (?1, ?2)",
-        params![key.key.0, key.response],
-    )?;
-    Ok(())
+/// 世代の、返事を待っている発言を「分からない」にする。変えた数を返す。
+pub(super) fn lose(
+    c: &Connection,
+    at: Timestamp,
+    generation: &str,
+    reason: &str,
+) -> Result<usize, StoreError> {
+    Ok(c.execute(
+        "UPDATE send_queue_marks SET state = ?1, reason = ?2, updated_at = ?3
+         WHERE state = ?4 AND generation = ?5",
+        params![
+            MarkState::Unknown.name(),
+            reason,
+            at.unix_secs(),
+            MarkState::Sending.name(),
+            generation
+        ],
+    )?)
 }
 
 impl MessageStore for SqliteStore {
@@ -204,7 +197,7 @@ impl MessageStore for SqliteStore {
     ) -> Result<Accepted, StoreError> {
         let tx = self.write_transaction()?;
         if let Some(key) = key
-            && let Some(response) = known(&tx, key)?
+            && let Some(response) = known_response(&tx, &key.key)?
         {
             return Ok(Accepted::KeyKnown(response));
         }
@@ -222,7 +215,7 @@ impl MessageStore for SqliteStore {
             NewMessage::Bot(message) => bot_outbox::append(&tx, std::slice::from_ref(message))?,
         }
         if let Some(key) = key {
-            remember(&tx, key)?;
+            remember_response(&tx, &key.key, &key.response)?;
         }
         tx.commit()?;
         Ok(Accepted::Queued)
@@ -242,7 +235,7 @@ impl MessageStore for SqliteStore {
         attempt: &Attempt,
     ) -> Result<Option<NewMessage>, StoreError> {
         let tx = self.write_transaction()?;
-        require_marks(&tx)?;
+        schema::require_executor_tables(&tx)?;
         let Some(found) = waiting(&tx, message)? else {
             return Ok(None);
         };
@@ -273,7 +266,7 @@ impl MessageStore for SqliteStore {
         end: &MessageEnd,
     ) -> Result<bool, StoreError> {
         let tx = self.write_transaction()?;
-        require_marks(&tx)?;
+        schema::require_executor_tables(&tx)?;
         let mark = match exists(&tx, message)? {
             true => mark(&tx, message.queue, &message.id)?,
             false => None,
@@ -307,18 +300,8 @@ impl MessageStore for SqliteStore {
         generation: &str,
         reason: &str,
     ) -> Result<usize, StoreError> {
-        require_marks(&self.connection)?;
-        Ok(self.connection.execute(
-            "UPDATE send_queue_marks SET state = ?1, reason = ?2, updated_at = ?3
-             WHERE state = ?4 AND generation = ?5",
-            params![
-                MarkState::Unknown.name(),
-                reason,
-                at.unix_secs(),
-                MarkState::Sending.name(),
-                generation
-            ],
-        )?)
+        schema::require_executor_tables(&self.connection)?;
+        lose(&self.connection, at, generation, reason)
     }
 
     fn resend_message(
@@ -327,8 +310,8 @@ impl MessageStore for SqliteStore {
         key: &IdempotentResponse,
     ) -> Result<Resent, StoreError> {
         let tx = self.write_transaction()?;
-        require_marks(&tx)?;
-        if let Some(response) = known(&tx, key)? {
+        schema::require_executor_tables(&tx)?;
+        if let Some(response) = known_response(&tx, &key.key)? {
             return Ok(Resent::KeyKnown(response));
         }
         if !exists(&tx, message)? {
@@ -337,7 +320,7 @@ impl MessageStore for SqliteStore {
         let mark = mark(&tx, message.queue, &message.id)?;
         check_settled(&message.id, mark.as_ref())?;
         // 印がなくても鍵を残す。残さないと、同じ要求の再送が、後で付いた印を外してもう一度渡す。
-        remember(&tx, key)?;
+        remember_response(&tx, &key.key, &key.response)?;
         let resent = match mark {
             Some(_) => {
                 unmark(&tx, message.queue, &message.id)?;
@@ -365,7 +348,7 @@ impl MessageStore for SqliteStore {
 
     fn forget_message_sends(&mut self, at: Timestamp) -> Result<usize, StoreError> {
         let tx = self.write_transaction()?;
-        require_marks(&tx)?;
+        schema::require_executor_tables(&tx)?;
         tx.execute(
             "DELETE FROM send_queue_marks
              WHERE NOT (queue = 'send_queue' AND message IN (SELECT id FROM send_queue))

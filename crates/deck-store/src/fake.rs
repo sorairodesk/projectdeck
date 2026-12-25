@@ -6,27 +6,29 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
-    ApprovalMode, AttentionId, AttentionItem, AttentionStatus, ContentBlock, CoordinatorId,
-    DeckEvent, EventEnvelope, GitHubItem, IdempotencyKey, MessagePage, MessagePageQuery,
-    ProgressReport, ProjectId, ProjectMod, QueuedMessageId, ReportId, Rev, SessionId,
-    SessionObservation, SessionState, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
+    AgentSession, ApprovalMode, AttentionId, AttentionItem, AttentionStatus, ContentBlock,
+    CoordinatorId, DeckEvent, EventEnvelope, GitHubItem, IdempotencyKey, MessagePage,
+    MessagePageQuery, ProgressReport, ProjectId, ProjectMod, QueuedMessageId, ReportId, Rev,
+    SessionId, SessionObservation, SessionState, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
     ThreadPostId, TimelineEntry, TimelinePage, TimelineQuery, Timestamp, UiNote, UiNoteId,
     delivery_states,
 };
 
 use crate::approvals::{Verdict, check_extra, check_resolved, close, judge, openings};
+use crate::executors::{already, check_events, check_reservation, thread_taken};
 use crate::messages::{Finish, check_edit, check_settled, finish};
 use crate::{
     Accepted, AgentConfigStore, ApprovalEnd, ApprovalHooks, ApprovalRecord, ApprovalResolution,
     ApprovalStore, ApprovalWinner, Attempt, AttentionLimitStore, AttentionPressureStore, BoardItem,
     BoardMove, BoardSyncStore, BotControlCommit, BotControlRow, BotControlStore, BotMessage,
     BotMessageState, BotOutboxStore, BotTable, CoordinatorRecord, CoordinatorSessionRecord,
-    CoordinatorStore, DeckStore, EventsSince, HarnessStore, HumanApproval, IdempotentResponse,
-    MarkState, MessageEnd, MessageMark, MessageQueue, MessageRef, MessageStore, NewBotMessage,
-    NewMessage, OUTBOX_MAX_ATTEMPTS, OutboxEntry, PressureAudit, PressureCommit, QueueRow,
-    QueueTarget, QueuedRecord, Resent, SERVICE_STOPPED, SendQueueStore, SpanDetailRecord,
-    SpanFilter, StoreError, StoreWrite, StoredSettingsResponse, StoredState, TimelineScope,
-    TraceStore, TrackRecord, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
+    CoordinatorStore, DeckStore, EventsSince, ExecutorBinding, ExecutorGuard, ExecutorStore,
+    HarnessStore, HumanApproval, IdempotentResponse, MarkState, MessageEnd, MessageMark,
+    MessageQueue, MessageRef, MessageStore, NewBotMessage, NewMessage, OUTBOX_MAX_ATTEMPTS,
+    OutboxEntry, PressureAudit, PressureCommit, QueueRow, QueueTarget, QueuedRecord, Resent,
+    Reserved, SERVICE_STOPPED, SendQueueStore, SessionReservation, SpanDetailRecord, SpanFilter,
+    StoreError, StoreWrite, StoredSettingsResponse, StoredState, TimelineScope, TraceStore,
+    TrackRecord, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
     span_replaces,
 };
 
@@ -103,6 +105,8 @@ pub struct MemoryStore {
     approvals: HashMap<AttentionId, ApprovalRecord>,
     /// 渡そうとした発言の印（#90）。発言を消すときは、一緒に消す。
     marks: HashMap<MessageRef, MessageMark>,
+    /// 守りの行（#90）。予約した順。
+    executors: Vec<ExecutorBinding>,
 }
 
 impl MemoryStore {
@@ -2043,6 +2047,135 @@ impl MessageStore for MemoryStore {
             .collect();
         self.marks.retain(|message, _| kept.contains(message));
         Ok(self.lose(at, SERVICE_STOPPED, |_| true))
+    }
+}
+
+impl MemoryStore {
+    /// 守りの続いている、この世代の行。
+    fn live_executor(
+        &mut self,
+        session: &SessionId,
+        generation: &str,
+    ) -> Option<&mut ExecutorBinding> {
+        self.executors.iter_mut().find(|e| {
+            e.binding.session == *session
+                && e.guard == ExecutorGuard::Live
+                && e.binding.generation == generation
+        })
+    }
+}
+
+impl ExecutorStore for MemoryStore {
+    fn reserve_session(
+        &mut self,
+        at: Timestamp,
+        reservation: &SessionReservation,
+        key: Option<&IdempotencyKey>,
+        response: &mut dyn FnMut(&AgentSession) -> Result<String, StoreError>,
+    ) -> Result<Reserved, StoreError> {
+        if let Some(response) = key.and_then(|key| self.responses.get(key)) {
+            return Ok(Reserved::KeyKnown(response.clone()));
+        }
+        check_reservation(reservation, self.newest_boot())?;
+        let id = &reservation.binding.session;
+        let origin = (bot_table_key(BotTable::SessionOrigins), id.0.clone());
+        if self.state.sessions.iter().any(|s| s.id == *id) || self.bot_docs.contains_key(&origin) {
+            return Err(already(id));
+        }
+        // 途中で失敗したら何も残さないように、写しに書いてから入れ替える。
+        let mut next = self.clone();
+        next.record(at, reservation.events.clone())?;
+        next.executors.push(ExecutorBinding {
+            binding: reservation.binding.clone(),
+            guard: ExecutorGuard::Live,
+            thread: None,
+        });
+        if let Some(body) = &reservation.origin {
+            if self.fail_session_origin_writes {
+                return Err(StoreError::Io("起動元の保存に失敗（試験）".into()));
+            }
+            next.bot_docs.insert(origin, body.clone());
+        }
+        match &reservation.first {
+            Some(NewMessage::User(record)) => {
+                if next.queued_message(&record.id)?.is_some() {
+                    return Err(StoreError::Io("同じ ID の発言がある".into()));
+                }
+                next.put_queued_message(record)?;
+            }
+            Some(NewMessage::Bot(message)) => {
+                next.put_bot_messages(std::slice::from_ref(message))?;
+            }
+            None => {}
+        }
+        if let Some(key) = key {
+            let mut sessions = next.state.sessions.iter();
+            let session = sessions.find(|s| s.id == *id).ok_or(StoreError::NotFound)?;
+            let response = response(session)?;
+            if self.fail_keyed_writes.load(Ordering::SeqCst) {
+                return Err(StoreError::Io("再送の鍵の保存に失敗（試験）".into()));
+            }
+            next.responses.insert(key.clone(), response);
+        }
+        *self = next;
+        Ok(Reserved::Reserved {
+            rev: self.state.rev,
+            count: reservation.events.len(),
+        })
+    }
+
+    fn executor_binding(&self, session: &SessionId) -> Result<Option<ExecutorBinding>, StoreError> {
+        let mut all = self.executors.iter();
+        Ok(all.find(|e| e.binding.session == *session).cloned())
+    }
+
+    fn live_executors(&self) -> Result<Vec<ExecutorBinding>, StoreError> {
+        let live = |e: &&ExecutorBinding| e.guard == ExecutorGuard::Live;
+        Ok(self.executors.iter().filter(live).cloned().collect())
+    }
+
+    fn keep_thread(
+        &mut self,
+        _at: Timestamp,
+        session: &SessionId,
+        generation: &str,
+        thread: &str,
+    ) -> Result<bool, StoreError> {
+        let taken = self
+            .executors
+            .iter()
+            .any(|e| e.binding.session != *session && e.thread.as_deref() == Some(thread));
+        let Some(found) = self.live_executor(session, generation) else {
+            return Ok(false);
+        };
+        if let Some(kept) = &found.thread {
+            return Ok(kept == thread);
+        }
+        if taken {
+            return Err(thread_taken(session));
+        }
+        found.thread = Some(thread.into());
+        Ok(true)
+    }
+
+    fn reclaim_executor(
+        &mut self,
+        at: Timestamp,
+        session: &SessionId,
+        generation: &str,
+        reason: &str,
+        events: &[DeckEvent],
+    ) -> Result<Option<(Rev, usize)>, StoreError> {
+        let mut next = self.clone();
+        let Some(found) = next.live_executor(session, generation) else {
+            return Ok(None);
+        };
+        found.guard = ExecutorGuard::Reclaimed;
+        check_events(events, session)?;
+        next.lose(at, reason, |mark| mark.attempt.generation == generation);
+        next.record(at, events.to_vec())?;
+        *self = next;
+        Ok(Some((self.state.rev, events.len())))
     }
 }
 

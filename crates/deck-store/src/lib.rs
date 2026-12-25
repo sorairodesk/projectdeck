@@ -19,6 +19,7 @@ mod backup;
 mod base;
 mod data_files;
 mod decision_explanation;
+mod executors;
 pub mod fake;
 mod icon;
 mod ideas;
@@ -41,6 +42,7 @@ pub use backup::{
 pub use base::*;
 pub use data_files::{DATA_FILES, DataFilesReport, NOT_COPIED, backup_data_files};
 pub use decision_explanation::*;
+pub use executors::*;
 pub use icon::{IconError, IconFormat, IconImage, IconStore};
 pub use ideas::{IdeaRecord, IdeaStore};
 pub use legacy::{ImportReport, LegacyClaudeLink, LegacyCodexLink, LegacyTarget, import_legacy};

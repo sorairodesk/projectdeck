@@ -9,6 +9,7 @@ mod bot_control;
 mod bot_outbox;
 mod coordinator;
 mod decision_explanation;
+mod executors;
 mod harness;
 mod messages;
 mod provenance;
@@ -67,6 +68,8 @@ pub struct SqliteStore {
     started: Mutex<Started>,
     /// #773 の表を知らない版に開かせてはいけない間かの決まり。
     bot_reader_rule: Option<crate::BotReaderRule>,
+    /// 守りの行が残っている間、保存先を開いてよい最も古い版。`None` なら守りの行では上げない。
+    guard_version: Option<u32>,
 }
 
 /// [`SqliteStore::started`] の中身。
@@ -116,6 +119,7 @@ impl SqliteStore {
             location,
             started: Mutex::default(),
             bot_reader_rule: None,
+            guard_version: schema::EXECUTOR_GUARD_VERSION,
         })
     }
 
@@ -168,6 +172,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 初めて記録したセッションの時刻を覚える。確定した後に呼ぶ（戻った書き込みの時刻を残さない）。
+    fn remember_started(&self, id: &SessionId, at: Timestamp) {
+        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        started.at.entry(id.clone()).or_insert(at);
+    }
+
     pub fn schema_version(&self) -> Result<SchemaVersion, StoreError> {
         Ok(SchemaVersion(self.connection.pragma_query_value(
             None,
@@ -197,6 +207,28 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
+}
+
+/// この鍵で前に残した応答。
+pub(crate) fn known_response(
+    c: &Connection,
+    key: &IdempotencyKey,
+) -> Result<Option<String>, StoreError> {
+    let sql = "SELECT response FROM idempotency WHERE key = ?1";
+    Ok(c.query_row(sql, [&key.0], |row| row.get(0)).optional()?)
+}
+
+/// 再送の鍵と応答を残す。
+pub(crate) fn remember_response(
+    c: &Connection,
+    key: &IdempotencyKey,
+    response: &str,
+) -> Result<(), StoreError> {
+    c.execute(
+        "INSERT INTO idempotency(key, response) VALUES (?1, ?2)",
+        params![key.0, response],
+    )?;
+    Ok(())
 }
 
 /// 出来事を順に当てはめて、最後の `rev` を返す。確定は呼ぶ側がする。
@@ -283,9 +315,8 @@ impl DeckStore for SqliteStore {
         }
         provenance::record(&tx, at.unix_secs(), records)?;
         tx.commit()?;
-        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
-        for id in new_sessions {
-            started.at.entry(id).or_insert(at);
+        for id in &new_sessions {
+            self.remember_started(id, at);
         }
         Ok(rev)
     }

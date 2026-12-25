@@ -3,7 +3,7 @@
 use deck_api::{AttentionId, DeckEvent, Rev, SessionId, Timestamp, delivery_states};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{SqliteStore, apply_events, read, schema};
+use super::{SqliteStore, apply_events, known_response, read, remember_response, schema};
 use crate::approvals::{Verdict, check_extra, close, judge, openings};
 use crate::{
     ApprovalEnd, ApprovalHooks, ApprovalOpening, ApprovalRecord, ApprovalResolution, ApprovalStore,
@@ -87,17 +87,10 @@ impl ApprovalStore for SqliteStore {
         hooks: &mut dyn ApprovalHooks,
     ) -> Result<ApprovalResolution, StoreError> {
         let tx = self.write_transaction()?;
-        if let Some(human) = human {
-            let known: Option<String> = tx
-                .query_row(
-                    "SELECT response FROM idempotency WHERE key = ?1",
-                    [&human.key.0],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(response) = known {
-                return Ok(ApprovalResolution::KeyKnown(response));
-            }
+        if let Some(human) = human
+            && let Some(response) = known_response(&tx, &human.key)?
+        {
+            return Ok(ApprovalResolution::KeyKnown(response));
         }
         let mut item = read::attention(&tx, attention)?;
         let Some(record) = record(&tx, attention)? else {
@@ -125,10 +118,7 @@ impl ApprovalStore for SqliteStore {
         events.extend(extra);
         let rev = apply_events(&tx, at, &events)?;
         if let Some(human) = human.filter(|_| by == ApprovalWinner::Human) {
-            tx.execute(
-                "INSERT INTO idempotency(key, response) VALUES (?1, ?2)",
-                params![human.key.0, hooks.response(&item)?],
-            )?;
+            remember_response(&tx, &human.key, &hooks.response(&item)?)?;
         }
         tx.commit()?;
         Ok(ApprovalResolution::Decided {
