@@ -33,6 +33,15 @@ pub trait ApprovalStore {
         attention: &AttentionId,
         end: &ApprovalEnd,
     ) -> Result<Option<(Rev, usize)>, StoreError>;
+    /// 選べる答えを書き直し、`finish_approval` と同じく `rev` を進める。開いていて、世代が同じで、違うときだけ書く。
+    /// 書かなければ `None`。版（世代と指紋）と期限は変えない。
+    fn update_approval_choices(
+        &mut self,
+        at: Timestamp,
+        attention: &AttentionId,
+        generation: &str,
+        choices: &[String],
+    ) -> Result<Option<(Rev, usize)>, StoreError>;
     /// サービスの起動で、送っている途中のまま残ったものを「分からない」にする。送り直さない。`rev` は進まない。
     /// 変えた件数を返す。
     fn forget_approval_sends(&mut self, at: Timestamp) -> Result<usize, StoreError>;
@@ -62,7 +71,7 @@ pub struct ApprovalRecord {
 }
 
 impl ApprovalRecord {
-    /// 開いた時点の版と選べる答え。
+    /// 開いた時点の版と、今の選べる答え。
     pub(crate) fn offer(&self) -> ApprovalOffer {
         ApprovalOffer {
             generation: self.generation.clone(),

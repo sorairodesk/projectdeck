@@ -795,6 +795,62 @@ fn the_end_of_a_send_without_its_session_is_still_written() {
     });
 }
 
+/// 選べる答えの書き直しは、開いている今の世代の確認だけ。版と期限は変えず、同じ値では `rev` も進めない。
+#[test]
+fn the_choices_of_an_open_confirmation_are_rewritten() {
+    let names = |choices: &[&str]| -> Vec<String> { choices.iter().map(|c| (*c).into()).collect() };
+    both(|store| {
+        let item = open(store, "a");
+        let offer = item.permission.unwrap().approval.unwrap();
+        let generation = offer.generation.as_str();
+        let less = names(&["deny"]);
+        let update = |store: &mut dyn DeckStore, name: &str, generation: &str, to: &[String]| {
+            store
+                .update_approval_choices(at(1), &id(name), generation, to)
+                .unwrap()
+        };
+        unchanged(store, "a", |store| {
+            assert_eq!(update(store, "a", generation, &offer.choices), None);
+            assert_eq!(update(store, "a", "other", &less), None);
+            assert_eq!(update(store, "missing", generation, &less), None);
+        });
+        let before = store.state().unwrap();
+        let old = store.attention(&id("a")).unwrap();
+        for choices in [&less, &offer.choices, &less] {
+            let rev = store.state().unwrap().rev;
+            let wrote = update(store, "a", generation, choices);
+            assert_eq!(wrote, Some((Rev(rev.0 + 1), 1)));
+            let events = events_of(store, rev);
+            assert!(matches!(&events[..], [DeckEvent::SessionUpdated(_)]));
+            // 変わるのは、選べる答えだけ。
+            let mut want = old.clone();
+            let permission = want.permission.as_mut().unwrap();
+            permission.approval.as_mut().unwrap().choices = choices.clone();
+            assert_eq!(store.attention(&id("a")).unwrap(), want);
+            let state = store.state().unwrap();
+            assert!(state.open_attention.contains(&want));
+            assert_eq!(state.sessions, before.sessions);
+            assert_eq!(&store.approval(&id("a")).unwrap().unwrap().choices, choices);
+        }
+        // 書き直した後の答えだけを選べる。
+        assert_eq!(
+            answer(store, "a", &human("k", ApprovalChoice::AllowOnce), 2),
+            ApprovalResolution::NotOffered
+        );
+
+        // 答えた確認と、取り下げた確認は変えない。
+        answer(store, "a", &human("k2", ApprovalChoice::Deny), 2);
+        open(store, "b");
+        let withdrawn = vec![resolved("b", AttentionStatus::Dismissed)];
+        store.commit(at(2), withdrawn).unwrap();
+        for name in ["a", "b"] {
+            unchanged(store, name, |store| {
+                assert_eq!(update(store, name, generation, &names(&["cancel"])), None);
+            });
+        }
+    });
+}
+
 #[test]
 fn a_restart_turns_only_unfinished_sends_into_unknown() {
     both(|store| {

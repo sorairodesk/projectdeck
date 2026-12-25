@@ -204,11 +204,13 @@ fn told(out: &SessionOutput) -> Vec<String> {
         DeckEvent::TurnFinished(done) => Some(format!("over {}", turn(&done.turn_id))),
         _ => None,
     });
-    let signals = out.signals.iter().map(|signal| match signal {
-        ExecutorSignal::TurnAccepted { attempt, .. } => format!("accepted {attempt}"),
+    let signals = out.signals.iter().filter_map(|signal| match signal {
+        ExecutorSignal::TurnAccepted { attempt, .. } => Some(format!("accepted {attempt}")),
         ExecutorSignal::TurnRejected {
             attempt, reason, ..
-        } => format!("rejected {attempt}: {reason}"),
+        } => Some(format!("rejected {attempt}: {reason}")),
+        // [`offered`] で見る。
+        ExecutorSignal::ApprovalChoices { .. } => None,
         other => panic!("{other:?}"),
     });
     events.chain(signals).collect()
@@ -1011,6 +1013,70 @@ fn answer(id: &str, fingerprint: &str) -> deck_agent::ApprovalAnswer {
         deadline: ts(DEADLINE),
         stamp: None,
     }
+}
+
+// ---- 選べる答えの変化 --------------------------------------------------------------------------
+
+/// `out` で知らせた、選べる答え。どれもカード `id` のもの。
+fn offered(out: &SessionOutput, id: &str) -> Vec<Vec<ApprovalChoice>> {
+    let told = out.signals.iter().filter_map(|signal| match signal {
+        ExecutorSignal::ApprovalChoices {
+            attention,
+            generation,
+            choices,
+        } => {
+            assert_eq!(attention.0, format!("permission:s:{id}"));
+            assert_eq!(*generation, LaunchGeneration(1));
+            Some(choices.clone())
+        }
+        _ => None,
+    });
+    told.collect()
+}
+
+const ALLOWING: [ApprovalChoice; 3] = [
+    ApprovalChoice::AllowOnce,
+    ApprovalChoice::Deny,
+    ApprovalChoice::Cancel,
+];
+
+/// 選べる答えが変わったときだけ、1回知らせる。閉じたカードのことは知らせない。
+#[test]
+fn a_change_of_the_choices_is_told_once() {
+    let mut s = working();
+    let out = s.request_in("tu1", json!(1));
+    let (id, _) = s.card(&out);
+    assert_eq!(s.0.approval_choices(&id), ALLOWING);
+    let none: [Vec<ApprovalChoice>; 0] = [];
+    assert_eq!(
+        offered(&out, &id),
+        none,
+        "開いたときの値は、カードに付いている"
+    );
+    assert_eq!(offered(&s.message(Some("th1"), "m1"), &id), none);
+    // 「止める」で、許可だけが外れる。
+    let out = s.0.interrupt("r", ts(T0)).unwrap();
+    assert_eq!(offered(&out, &id), [ALLOWING[1..].to_vec()]);
+    assert_eq!(offered(&s.message(Some("th1"), "m2"), &id), none);
+    assert_eq!(offered(&s.0.interrupt("r", ts(T0)).unwrap(), &id), none);
+    // ターンが終わると、カードごと閉じる。
+    let out = s.completed("th1", "tu1");
+    assert_eq!((dismissed(&out), offered(&out, &id)), (1, none.to_vec()));
+}
+
+/// 応答より先に来た要求は、応答が来てから許可できる。
+#[test]
+fn a_request_before_the_response_can_be_allowed_after_it() {
+    let mut s = S::new();
+    let call = s.say("a");
+    let (id, _) = s.ask(json!(1));
+    assert_eq!(s.0.approval_choices(&id), ALLOWING[1..]);
+    let mut out = s.accept(call, "tu1");
+    let mut told = offered(&out, &id);
+    out = s.started(Some("th1"), "tu1");
+    told.extend(offered(&out, &id));
+    assert_eq!(told, [ALLOWING.to_vec()]);
+    assert_eq!(s.0.approval_choices(&id), ALLOWING);
 }
 
 // ---- 「止める」（#90 設計 v2.9l 2.6） ----------------------------------------------------------

@@ -380,6 +380,11 @@ impl Service {
                 ExecutorSignal::TurnRejected {
                     attempt, reason, ..
                 } => self.turn_ended(&attempt, rejected(&reason)),
+                ExecutorSignal::ApprovalChoices {
+                    attention,
+                    generation,
+                    choices,
+                } => self.hear_choices(attention, generation, &choices),
             }
         }
         // 前に書けなかった分も、毎回書き直す。

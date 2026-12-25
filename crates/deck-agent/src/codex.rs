@@ -549,6 +549,8 @@ enum StopOf {
 #[derive(Debug)]
 struct PendingCard {
     attention: AttentionId,
+    /// 最後に知らせた、選べる答え。
+    choices: Vec<ApprovalChoice>,
 }
 
 #[derive(Debug)]
@@ -1450,6 +1452,25 @@ impl CodexSession {
         .collect()
     }
 
+    /// 開いているカードの、選べる答えが変わっていれば知らせる。
+    fn tell_choices(&mut self, out: &mut SessionOutput) {
+        let now = self.cards.iter().filter_map(|(id, card)| {
+            let choices = self.choices(self.bindings.pending(id)?);
+            (choices != card.choices).then(|| (id.clone(), choices))
+        });
+        for (id, choices) in now.collect::<Vec<_>>() {
+            let Some(card) = self.cards.get_mut(&id) else {
+                continue;
+            };
+            card.choices.clone_from(&choices);
+            out.signals.push(ExecutorSignal::ApprovalChoices {
+                attention: card.attention.clone(),
+                generation: self.bindings.generation(),
+                choices,
+            });
+        }
+    }
+
     /// 許可を消費したときの束縛（世代・thread・turn・item・差分版）が、今も同じか。
     fn still_in_scope(&self, stamp: &ScopeStamp) -> bool {
         stamp.generation == self.bindings.generation()
@@ -1575,14 +1596,11 @@ impl CodexSession {
         }
         let rpc = binding.rpc_id.clone();
         // 答えに添えてもらう版と、選べる答え。開くのと同じロックの中で決める。
+        let choices = self.choices(&binding);
         let approval = ApprovalOffer {
             generation: self.bindings.generation().to_string(),
             fingerprint: binding.fingerprint.clone(),
-            choices: self
-                .choices(&binding)
-                .into_iter()
-                .map(|choice| choice.name().to_string())
-                .collect(),
+            choices: choices.iter().map(|c| c.name().to_string()).collect(),
             delivery: None,
         };
         self.next_deck_request += 1;
@@ -1633,7 +1651,8 @@ impl CodexSession {
             reversal: None,
             display: None,
         }));
-        self.cards.insert(request_id, PendingCard { attention });
+        let card = PendingCard { attention, choices };
+        self.cards.insert(request_id, card);
         self.session.state = SessionState::WaitingPermission;
         self.refresh(now, out);
     }
@@ -2211,6 +2230,7 @@ impl ExecutorSession for CodexSession {
             self.mark_stop(StopOf::Attempt, true, &mut out);
         }
         self.stop_commands(now, &mut out);
+        self.tell_choices(&mut out);
         self.refresh(now, &mut out);
         Ok(out)
     }
@@ -2298,6 +2318,7 @@ impl ExecutorSession for CodexSession {
             }
             (None, None) => {}
         }
+        self.tell_choices(&mut out);
         out
     }
 

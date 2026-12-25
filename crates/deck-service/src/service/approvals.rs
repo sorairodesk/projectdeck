@@ -53,8 +53,17 @@ struct Desk {
     refusals: Vec<(ApprovalExpiry, bool)>,
     /// 答えか期限で閉じたか、読めなかった確認。
     unsure: Vec<(AttentionId, ApprovalExpiry)>,
+    /// 書けていない、選べる答えの変化。
+    unwritten: Vec<NewChoices>,
     /// 書けなかったわけの、前に知らせたもの。同じわけは、もう出さない。
     complained: Option<String>,
+}
+
+/// 選べる答えの変化。
+struct NewChoices {
+    attention: AttentionId,
+    generation: String,
+    choices: Vec<String>,
 }
 
 /// 送り終わった確認。
@@ -309,6 +318,55 @@ impl Service {
     fn show_saved(&self, inner: &Inner, id: &AttentionId, rev: Rev, count: usize) {
         if let Err(error) = self.publish(inner, rev, count) {
             eprintln!("deck-service: 確認 {id} の変化を配れない: {error}");
+        }
+    }
+
+    /// 選べる答えが変わった。まだ保存できていない確認なら、覚えている方を直す。
+    pub(super) fn hear_choices(
+        &self,
+        attention: AttentionId,
+        generation: LaunchGeneration,
+        choices: &[ApprovalChoice],
+    ) {
+        let new = NewChoices {
+            attention,
+            generation: generation.to_string(),
+            choices: choices.iter().map(|c| c.name().to_string()).collect(),
+        };
+        {
+            let desk = &mut *lock(&self.approvals.desk);
+            // 前の変化は、もう古い。
+            desk.unwritten.retain(|old| old.attention != new.attention);
+            let kept = desk.unopened.iter_mut().find(|a| a.id == new.attention);
+            let offer = kept.and_then(|item| item.permission.as_mut()?.approval.as_mut());
+            if let Some(offer) = offer {
+                offer.choices.clone_from(&new.choices);
+            }
+        }
+        self.write_choices(new);
+    }
+
+    /// 開いている確認の、選べる答えを書き直す。書けなければ残し、次の回に書き直す（変化は1回しか知らされない）。
+    fn write_choices(&self, new: NewChoices) {
+        let NewChoices {
+            attention: id,
+            generation,
+            choices,
+        } = &new;
+        let mut inner = lock(&self.inner);
+        let now = self.clock.now();
+        let written = inner
+            .store
+            .update_approval_choices(now, id, generation, choices);
+        match written {
+            Ok(Some((rev, count))) => self.show_saved(&inner, id, rev, count),
+            // もう閉じたか、前の世代か、変わっていない。
+            Ok(None) => {}
+            Err(error) => {
+                let what = format!("確認 {id} の、選べる答えの変化を書けない");
+                self.approvals.complain(&what, &error);
+                lock(&self.approvals.desk).unwritten.push(new);
+            }
         }
     }
 
@@ -577,6 +635,10 @@ impl Service {
     /// 送り終わった結果を保存し、開けなかった確認と、確定したか分からない確認を見直し、断るものを断る。
     pub(super) fn review_approvals(&self, runtime: &mut dyn AgentRuntime) {
         self.write_approval_ends();
+        let unwritten = std::mem::take(&mut lock(&self.approvals.desk).unwritten);
+        for new in unwritten {
+            self.write_choices(new);
+        }
         let now = self.clock.now();
         let unopened = std::mem::take(&mut lock(&self.approvals.desk).unopened);
         for item in unopened {
@@ -1078,6 +1140,99 @@ mod tests {
         }
         service.review_approvals(&mut runtime);
         assert_eq!(lock(&service.approvals.desk).refusals.len(), 0);
+    }
+
+    const LESS: [ApprovalChoice; 1] = [ApprovalChoice::Deny];
+
+    /// 今、選べる答え。
+    fn offered(service: &Service, item: &AttentionItem) -> Vec<String> {
+        let row = lock(&service.inner).store.approval(&item.id).unwrap();
+        row.unwrap().choices
+    }
+
+    /// 選べる答えの変化は、開いている今の世代の確認にだけ効く。書けなければ、次の回に書き直す。
+    #[test]
+    fn the_choices_of_an_open_card_follow_codex() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let broken = store.fail_choices.clone();
+        let service = service_over(home.path(), Box::new(store));
+        let id = started(&service, home.path());
+        let item = asked(&id, 7, None);
+        open(&service, &item);
+        let all = offered(&service, &item);
+        // `rev` を進めるのは、会話の行。
+        let session = serde_json::from_value(serde_json::json!({
+            "id": id, "provider": "codex", "ownership": { "kind": "owned", "data": { "pid": 1 } },
+            "state": "working", "freshness": "fresh", "host": "h",
+        }));
+        service.record_events(&[DeckEvent::SessionUpdated(session.unwrap())]);
+        let hear = |generation, choices: &[ApprovalChoice]| {
+            service.hear_choices(item.id.clone(), LaunchGeneration(generation), choices);
+        };
+        let rev = service.rev();
+        hear(8, &LESS);
+        assert_eq!(
+            (offered(&service, &item), service.rev()),
+            (all.clone(), rev)
+        );
+        hear(7, &LESS);
+        assert_eq!(offered(&service, &item), ["deny"]);
+        assert!(service.rev() > rev, "画面が取り直せない");
+        let rev = service.rev();
+        hear(7, &LESS);
+        assert_eq!(service.rev(), rev);
+
+        // 書けなければ、書けるまで残す。
+        broken.store(true, Ordering::SeqCst);
+        hear(7, &[ApprovalChoice::AllowOnce, ApprovalChoice::Deny]);
+        let mut runtime = FakeAgentRuntime::default();
+        service.review_approvals(&mut runtime);
+        assert_eq!(offered(&service, &item), ["deny"]);
+        broken.store(false, Ordering::SeqCst);
+        service.review_approvals(&mut runtime);
+        assert_eq!(offered(&service, &item), ["allow_once", "deny"]);
+        // 書けなかった前の変化で、後の変化を消さない。
+        broken.store(true, Ordering::SeqCst);
+        hear(7, &[ApprovalChoice::Cancel]);
+        broken.store(false, Ordering::SeqCst);
+        hear(7, &[ApprovalChoice::Deny, ApprovalChoice::Cancel]);
+        service.review_approvals(&mut runtime);
+        let last = ["deny", "cancel"];
+        assert_eq!(offered(&service, &item), last);
+
+        // 閉じた後の変化は、使わない。
+        let closed = AttentionResolved {
+            id: item.id.clone(),
+            status: AttentionStatus::Dismissed,
+            answer: None,
+            resolved_at: SystemClock.now(),
+            resolution: None,
+        };
+        service.record_events(&[DeckEvent::AttentionResolved(closed)]);
+        let rev = service.rev();
+        hear(7, &LESS);
+        assert_eq!(offered(&service, &item), last);
+        assert_eq!(service.rev(), rev);
+    }
+
+    /// まだ保存できていない確認は、変わった後の選べる答えで開く。
+    #[test]
+    fn a_card_opens_with_the_choices_it_has_by_then() {
+        let home = tempfile::tempdir().unwrap();
+        let store = MemoryStore::default();
+        let broken = store.fail_attention_opens.clone();
+        let service = service_over(home.path(), Box::new(store));
+        let id = started(&service, home.path());
+        let item = asked(&id, 7, None);
+        broken.store(true, Ordering::SeqCst);
+        open(&service, &item);
+        assert_eq!(status(&service, &item), None);
+        service.hear_choices(item.id.clone(), LaunchGeneration(7), &LESS);
+        broken.store(false, Ordering::SeqCst);
+        service.review_approvals(&mut FakeAgentRuntime::default());
+        assert_eq!(status(&service, &item), Some(AttentionStatus::Open));
+        assert_eq!(offered(&service, &item), ["deny"]);
     }
 
     /// カードを出せなかった確認でも、断る係が何も言わずに終わったら、1回だけ断り直す。

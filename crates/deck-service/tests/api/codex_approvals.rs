@@ -122,6 +122,55 @@ async fn a_codex_card_opens_with_its_version() {
     assert_eq!(d.card().await.id, card.id);
 }
 
+/// 「止める」を受けたら、開いているカードから許可が消える。
+#[tokio::test]
+async fn a_stop_takes_allow_off_the_open_card() {
+    let disk = Disk::new("approve-choices-stop");
+    let d = disk.open();
+    let (id, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    let rev = d.h.state().await.rev;
+    d.h.service.interrupt_session(&id).unwrap();
+    let left = d.card().await;
+    assert!(d.h.state().await.rev > rev);
+    assert_eq!(offer(&left).choices, ["deny", "cancel"]);
+    // 版と期限は、開いたときのまま。
+    let mut same = left.clone();
+    same.permission.as_mut().unwrap().approval = card.permission.as_ref().unwrap().approval.clone();
+    assert_eq!(same, card);
+    // 前の画面からの許可は通らず、断ることはできる。
+    let refused = d.answer(&card, reply(&card, allow(), "k1")).unwrap_err();
+    assert_eq!(refused.kind, ApiErrorKind::Invalid);
+    d.answer(&left, reply(&left, deny(), "k2")).unwrap();
+    d.settle(&disk, &card, WRITTEN);
+    d.assert_heard(&world, &[(1, "decline")]);
+}
+
+/// 発言の応答より先に来た要求は、応答の後に許可できるようになり、許可が届く。
+#[tokio::test]
+async fn a_request_before_the_response_can_be_allowed_later() {
+    let disk = Disk::new("approve-choices-early");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    world.script.lock().unwrap().silent_start = true;
+    d.h.service.send_message(&id, say("a", "a"), true).unwrap();
+    world.settle("turn/start");
+    world.ask(1, "ls", &ALL);
+    let early = d.card().await;
+    assert_eq!(offer(&early).choices, ["deny", "cancel"]);
+    let mut sent = world.sent().into_iter();
+    let call = sent.rfind(|frame| frame["method"] == "turn/start").unwrap()["id"].clone();
+    world.push_json(json!({ "id": call, "result": { "turn": { "id": "tu1" } } }));
+    world.notice("turn/started", json!({ "turn": { "id": "tu1" } }));
+    let card = d.card().await;
+    assert_eq!(card.id, early.id);
+    assert_eq!(offer(&card).choices, ["allow_once", "deny", "cancel"]);
+    d.answer(&card, reply(&card, allow(), "ok")).unwrap();
+    d.settle(&disk, &card, WRITTEN);
+    d.assert_heard(&world, &[(1, "accept")]);
+}
+
 /// 見せた後で差分が変わったら、古い確認を取り下げ、別の ID と版で開き直す。
 #[tokio::test]
 async fn a_changed_patch_opens_another_card() {

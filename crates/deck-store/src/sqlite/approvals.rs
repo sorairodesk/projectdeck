@@ -55,8 +55,7 @@ pub(super) fn open(
         if record(tx, &id)?.is_some() {
             return Err(StoreError::Conflict(format!("{id} はもうある")));
         }
-        let choices = serde_json::to_string(&opened.choices)
-            .map_err(|error| StoreError::Io(error.to_string()))?;
+        let choices = choices_json(&opened.choices)?;
         tx.execute(
             "INSERT INTO approvals(attention, route, session, generation, fingerprint, choices,
                  created_at, updated_at)
@@ -73,6 +72,20 @@ pub(super) fn open(
         )?;
     }
     Ok(())
+}
+
+fn choices_json(choices: &[String]) -> Result<String, StoreError> {
+    serde_json::to_string(choices).map_err(|error| StoreError::Io(error.to_string()))
+}
+
+/// 確認の行だけを変えた書き込みで、`rev` を進める。セッションの今の行を、変えずに書き直す。
+fn show(tx: &Transaction<'_>, at: Timestamp, session: String) -> Result<(Rev, usize), StoreError> {
+    // 観測の時刻は、版を作らずに書かれた新しい方を使う（版の行から写すと巻き戻る）。
+    let events: Vec<DeckEvent> = read::current_session(tx, &SessionId(session))?
+        .map(DeckEvent::SessionUpdated)
+        .into_iter()
+        .collect();
+    Ok((apply_events(tx, at, &events)?, events.len()))
 }
 
 impl ApprovalStore for SqliteStore {
@@ -155,14 +168,41 @@ impl ApprovalStore for SqliteStore {
         let Some(session) = session else {
             return Ok(None);
         };
-        // 観測の時刻は、版を作らずに書かれた新しい方を使う（版の行から写すと巻き戻る）。
-        let events: Vec<DeckEvent> = read::current_session(&tx, &SessionId(session))?
-            .map(DeckEvent::SessionUpdated)
-            .into_iter()
-            .collect();
-        let rev = apply_events(&tx, at, &events)?;
+        let shown = show(&tx, at, session)?;
         tx.commit()?;
-        Ok(Some((rev, events.len())))
+        Ok(Some(shown))
+    }
+
+    fn update_approval_choices(
+        &mut self,
+        at: Timestamp,
+        attention: &AttentionId,
+        generation: &str,
+        choices: &[String],
+    ) -> Result<Option<(Rev, usize)>, StoreError> {
+        let tx = self.write_transaction()?;
+        let session: Option<String> = tx
+            .query_row(
+                "UPDATE approvals SET choices = ?3, updated_at = ?4
+                 WHERE attention = ?1 AND generation = ?2 AND choices <> ?3
+                     AND EXISTS (SELECT 1 FROM attention
+                         WHERE id = ?1 AND resolution_rev IS NULL)
+                 RETURNING session",
+                params![
+                    attention.0,
+                    generation,
+                    choices_json(choices)?,
+                    at.unix_secs()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        let shown = show(&tx, at, session)?;
+        tx.commit()?;
+        Ok(Some(shown))
     }
 
     fn forget_approval_sends(&mut self, at: Timestamp) -> Result<usize, StoreError> {
