@@ -701,6 +701,7 @@ async fn lost_accounts_are_refused_without_folder_paths() {
                 at: at(T0),
                 model_source: None,
                 role_model_saved: false,
+                budget_downgraded_from: None,
                 cli_version: None,
                 claude_account: Some("gone".into()),
                 claude_default_login: false,

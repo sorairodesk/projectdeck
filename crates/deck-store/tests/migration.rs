@@ -833,6 +833,7 @@ fn v40_to_v41_reads_old_launches_without_an_account_and_keeps_new_names() {
         at: at(),
         model_source: None,
         role_model_saved: false,
+        budget_downgraded_from: None,
         cli_version: None,
         claude_account: account.map(Into::into),
         claude_default_login: false,

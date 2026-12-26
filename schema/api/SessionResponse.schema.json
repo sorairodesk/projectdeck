@@ -264,6 +264,13 @@
           "$ref": "#/$defs/Timestamp",
           "description": "この設定で起動した時刻。"
         },
+        "budget_downgraded_from": {
+          "description": "予算の決まり（#223）でモデルを下げたときの、下げる前のモデル（#721）。`model_source` は元の層のままで、\n`model` が下げたあとのモデル。下げていない起動と、この欄を足す前の版の記録は持たない。層の名前を\n増やすと、前に配ったアプリが応答ごと読めなくなるので、欄を分ける。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "claude_account": {
           "description": "作業セッションを起こした Claude のアカウントの名前（#646、docs/claude-accounts.md）。フォルダの\n道のりは持たない。その端末の既定のログインで起こしたときと、この欄を足す前の版の記録は持たない。\n再開と fork は、最後の記録のこの名前で起こす。",
           "type": [

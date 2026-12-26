@@ -21,11 +21,12 @@
     },
     {
       "at": "2026-12-01T10:00:00Z",
+      "budget_downgraded_from": "opus",
       "claude_default_login": true,
       "cli_version": "2.1.33",
       "effort": "high",
       "executor": "claude_code",
-      "model": "opus",
+      "model": "sonnet",
       "model_source": "track",
       "permission_mode": "acceptEdits",
       "settings_hash": "fedcba9876543210"
