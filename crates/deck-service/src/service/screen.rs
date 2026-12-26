@@ -653,8 +653,8 @@ impl Service {
         }
     }
 
-    /// 全部のブラウザを止めて、合言葉を使えなくする（[`Service::shutdown`]）。途中だったものも、閉じ終わるまで
-    /// 待つ。
+    /// 全部のブラウザを同時に止めて、合言葉を使えなくする（[`Service::shutdown`]）。途中だったものも、閉じ終わるまで
+    /// 待つ。閉じないものがあると10秒ほどかかるので、次の起動に残すものを保存してから呼ぶ。
     pub(super) fn stop_screens(&self) {
         let tokens: Vec<String> = lock(&self.screens.shared.state)
             .grants

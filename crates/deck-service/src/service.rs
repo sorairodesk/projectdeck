@@ -1966,7 +1966,7 @@ impl Service {
         // 入れ替えで閉じただけのセッションは、終わりではなく、次の起動で再開できるものとして残す。
         let resumable: Vec<SessionId> =
             held.into_iter().filter(|id| !queued.contains(id)).collect();
-        self.keep_resumable(&resumable);
+        self.save_resumable(&resumable);
         self.explain_stopped_codex(&codex);
         // メモリにためた dot への知らせを、保護中のリポジトリの分も含めて残す（#773）。次の版が、1通にまとめて
         // 渡す。
