@@ -48,13 +48,15 @@ impl Service {
         let round = RefCell::new(inner.moved.round());
         let left = lock(&self.left_tracks).clone();
         let from_body = self.planned_from_body();
+        // 順番待ちは、始められるようになれば Deck が始めるので、作業が止まっているとは言わない。
+        let queued = lock(&self.start_queue).tracks();
         let mut tracks = tracks::track_cards(
             &state,
             now,
             &queueable,
-            &|id| self.cloud_thread(id).is_some(),
+            &|id| queued.contains(id) || self.cloud_thread(id).is_some(),
             &|id| round.borrow_mut().get(&*inner.store, id),
-            &|id| left.contains(id),
+            &|id| left.contains(id) && !queued.contains(id),
             &from_body,
         );
         start_queue::fill_cards(
