@@ -255,11 +255,7 @@ fn answer(
             };
             // 停止の状態読取は、道具スコープの判定（範囲外の起票を伴う）を通さず、委任トークンで認可する。
             if matches!(caller, Caller::Duet) && name == BOT_CONTROL_STATUS_TOOL {
-                let result = bot_control_status_call(service, bearer);
-                let (text, is_error) = match result {
-                    Ok(value) => (value.to_string(), false),
-                    Err(error) => (error.message, true),
-                };
+                let (text, is_error) = reply_text(bot_control_status_call(service, bearer));
                 return Ok(
                     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
                 );
@@ -1725,12 +1721,18 @@ pub(crate) fn work_summary_of(detail: WorkDetail) -> Value {
     })
 }
 
-/// 道具の結果を、返す文と、失敗かどうかにする。失敗の文には `approval_kind` も添える
-/// （読む側が、同じ答えを送り直さずに読み直せるようにするため。#90）。
+/// 道具の結果を、返す文と、失敗かどうかにする。失敗の文には、種類（`kind`。一覧は docs/bot-gateway.md、#2075）と
+/// `approval_kind` を添える（読む側が、やり直せるものかを文の中身によらず見分け、同じ答えを送り直さずに読み直せる
+/// ようにするため。#90）。
 pub(crate) fn reply_text(result: Result<Value, ApiError>) -> (String, bool) {
     match result {
         Ok(value) => (value.to_string(), false),
-        Err(error) => (error.text(), true),
+        Err(mut error) => {
+            if let Ok(Value::String(kind)) = serde_json::to_value(error.kind) {
+                error.message = format!("{}（kind: {kind}）", error.message);
+            }
+            (error.text(), true)
+        }
     }
 }
 
@@ -1844,7 +1846,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_call_tells_the_approval_kind() {
+    fn a_failed_call_tells_its_kind_and_the_approval_kind() {
         let changed = ApiError {
             hint: None,
             kind: ApiErrorKind::Conflict,
@@ -1854,9 +1856,14 @@ mod tests {
         assert_eq!(
             reply_text(Err(changed)),
             (
-                "変わった（approval_kind: approval_validation_conflict）".into(),
+                "変わった（kind: conflict）（approval_kind: approval_validation_conflict）".into(),
                 true
             )
+        );
+        let missing = ApiError::new(ApiErrorKind::NotFetched, "まだ取れていない");
+        assert_eq!(
+            reply_text(Err(missing)),
+            ("まだ取れていない（kind: not_fetched）".into(), true)
         );
         assert_eq!(
             reply_text(Ok(json!({ "a": 1 }))),

@@ -52,6 +52,23 @@ Deck の bot（統括 dot と、それが起こす作業のセッション）へ
 
 bot 側には `post_to_gateway`（`kind` は `question` か `report`、`text`、任意で `issue`）があり、窓口の受け箱に残します。受け箱は新しい 200 件まで残し、古いものから消えます。クラウドの MCP を設定していない Deck では、`post_to_gateway` は「窓口がない」と返し、bot は自分で決めて進めます。
 
+## 失敗の種類（`kind`）
+
+道具が失敗すると（`isError` が `true`）、文の後ろに `（kind: not_found）` のように種類が付きます（#2075）。窓口の道具も、bot の道具も同じです（作業のセッションが使う画面の道具には付きません）。文は変わることがあるので、やり直すかは `kind` で決めます。名前は `deck-cli` の[終わりの値](cli.md#終わりの値)の表と同じです。
+
+| `kind` | 起きること | 次にすること |
+|---|---|---|
+| `not_found` | 指したものか道具がない | ID と名前を確かめる |
+| `not_fetched` | Deck がまだ一度も取得できていない | 少し待って呼び直す |
+| `invalid` | 引数や値が正しくない | 文のとおりに直して呼び直す |
+| `forbidden` | 許されていないか、範囲の外なので判断待ちに回した | 同じ呼び出しを繰り返さない |
+| `conflict` | 今の状態と食い違う（もう閉じた、bot が停止中 など） | 読み直してから決める |
+| `upstream` | GitHub か Claude Code が失敗した | 少し待って呼び直す。書き込みは、できていないか先に確かめる |
+| `storage_full` | 保存先がいっぱい | 利用者に知らせる |
+| `internal` | Deck の中の失敗 | 続くなら利用者に知らせる |
+
+判断待ちの答えでは、さらに細かい `approval_kind` がその後ろに付くことがあります（[判断待ちに答える](#判断待ちに答えるread_attentionanswer_attention)）。
+
 ## セッションを追う（`list_sessions`・`read_events`）
 
 Duet などが、Deck のセッションを端末（サービスの PC・Mac など）と Claude のアカウント（既定のログイン・研究室など、[claude-accounts.md](claude-accounts.md)）をまたいで見るための道具です（#646）。どちらも読むだけで、会話の中身は返しません。セッションを起こす道具（`start_session`）はまだありません。
