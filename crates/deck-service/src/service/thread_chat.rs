@@ -176,6 +176,10 @@ impl Service {
             ChannelRef::Project(id) => BindingTarget::Project(id.clone()),
             ChannelRef::Track(id) => BindingTarget::Track(id.clone()),
         };
+        {
+            let tracks = lock(&self.inner).store.state()?.tracks;
+            self.check_not_removed(std::slice::from_ref(&target), &tracks)?;
+        }
         // 起点のセッションが見つからないか fork できなければ、新しいセッションにする。
         let parent = page.anchor.message.as_ref().and_then(|at| {
             let inner = lock(&self.inner);
