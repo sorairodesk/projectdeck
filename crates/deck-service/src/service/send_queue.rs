@@ -433,8 +433,9 @@ impl Service {
         };
         inner.store.remove_queued_message(id)?;
         // 届いたか分からない発言は、会話に出ていることがある。添えた画像は残す。
-        if mark != Some(MarkState::Unknown) {
-            self.release_attachments(&record.text);
+        match mark {
+            Some(MarkState::Unknown) => self.mark_delivered_attachments(&record.text),
+            _ => self.release_attachments(inner.store.as_ref(), &record.text),
         }
         drop(inner);
         if mark.is_some() {
@@ -539,7 +540,7 @@ impl Service {
             }
             lock(&self.queue_retry).by_person.remove(&record.id);
             if !delivered {
-                self.release_attachments(&record.text);
+                self.release_attachments(inner.store.as_ref(), &record.text);
             }
         }
         let bots = waiting(inner.store.bot_messages_for(target)?).collect();

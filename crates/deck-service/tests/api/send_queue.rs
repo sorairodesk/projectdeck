@@ -680,6 +680,128 @@ async fn a_message_moved_to_the_next_account_marks_its_images() {
     assert!(mark.exists());
 }
 
+// ---- 画像の「添えた」印（#1723） ----
+
+async fn uploaded(h: &Harness, k: &str, shade: u8) -> AttachmentRef {
+    read(h.raw(upload(k, "image/png", small_png(shade))).await).await
+}
+
+fn is_marked(h: &Harness, image: &AttachmentRef) -> bool {
+    let mark = format!("attachments/{}.sent", image.id.0);
+    h.home.path().join(mark).exists()
+}
+
+/// 直接渡した発言が届いたか分からないときも、画像に印が付く。渡していなければ付かない。
+async fn image_marked_when_unconfirmed(h: &Harness, path: &str) {
+    let image = uploaded(h, "up-direct", 1).await;
+    for (failure, kind, marked) in [
+        (AgentError::Io("試験".into()), ApiErrorKind::Upstream, false),
+        (AgentError::DeliveryUnknown, ApiErrorKind::Internal, true),
+    ] {
+        let key = format!("direct-{marked}");
+        h.runtime.0.lock().unwrap().fail_send = Some(failure);
+        let sent = h.post(path, &with_images("見て", &[&image], &key)).await;
+        error(sent, kind).await;
+        assert_eq!(is_marked(h, &image), marked, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_direct_message_marks_its_images() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    image_marked_when_unconfirmed(&h, &format!("/v2/sessions/{id}/messages")).await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_direct_message_to_a_dot_marks_its_images() {
+    let h = harness();
+    h.service.poll_works().unwrap();
+    let first = h.say(MESSAGES, "相談", "w1").await;
+    h.dot_turn(&first, 10, "はい", 100);
+    image_marked_when_unconfirmed(&h, MESSAGES).await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_direct_message_to_a_thread_marks_its_images() {
+    let h = harness();
+    h.service.poll_works().unwrap();
+    let create = CreateTextThreadRequest {
+        idempotency_key: key("t1"),
+        title: "相談".into(),
+        body: "本文".into(),
+        author: None,
+        anchor: None,
+    };
+    let created: NewThread = read(h.post("/v2/projects/p/threads", &create).await).await;
+    let path = format!("/v2/threads/{}/messages", created.thread.0);
+    image_marked_when_unconfirmed(&h, &path).await;
+}
+
+/// 印が失われている間に、同じ画像を2つの発言に添えて、順番待ちに並べる。
+async fn queued_with_one_image(h: &Harness, id: &SessionId, k: &str, shade: u8) -> AttachmentRef {
+    h.owned_state(id, SessionState::Working, SessionRole::Work);
+    let image = uploaded(h, &format!("up-{k}"), shade).await;
+    let path = format!("/v2/sessions/{id}/messages");
+    for n in [1, 2] {
+        if n == 2 {
+            forget_mark(h, &image);
+        }
+        let request = with_images(&format!("{n}つ目"), &[&image], &format!("{k}-{n}"));
+        assert!(
+            read::<SendOutcome>(h.post(&path, &request).await)
+                .await
+                .queued
+        );
+    }
+    image
+}
+
+/// 取り消した発言の画像を、渡した発言か、列に残るほかの発言も使っていれば、印を外さない。
+#[tokio::test]
+async fn cancelling_a_message_keeps_the_mark_of_an_image_another_message_uses() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let queue = queue_paths::session(&id);
+    let cancel_first = async || {
+        let first = h.queue(&queue).await.messages.remove(0);
+        read::<QueuedMessage>(h.delete(&queue_paths::message(&first.id)).await).await;
+    };
+
+    // 片方を渡したあとに、もう片方を取り消す。
+    let image = queued_with_one_image(&h, &id, "sent", 1).await;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    assert_eq!(h.sent_to(&id).len(), 1);
+    cancel_first().await;
+    assert!(is_marked(&h, &image), "渡した画像の印が外れた");
+
+    // どちらも渡していなければ、最後の1つを取り消したときに外れる。
+    let image = queued_with_one_image(&h, &id, "none", 2).await;
+    cancel_first().await;
+    assert!(is_marked(&h, &image), "列に残る発言の画像の印が外れた");
+    cancel_first().await;
+    assert!(!is_marked(&h, &image));
+}
+
+/// 起こす順番を待つ会話の中断は、ためた発言をまとめて取り消す。渡した発言の画像の印は残す。
+#[tokio::test]
+async fn dropping_a_queue_keeps_the_mark_of_a_delivered_image() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let sent = queued_with_one_image(&h, &id, "sent", 1).await;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    let waiting = queued_with_one_image(&h, &id, "none", 2).await;
+    assert_eq!(h.session_queue(&id).await.len(), 3);
+    h.owned_state(&id, SessionState::Queued, SessionRole::Work);
+    let interrupt = format!("/v2/sessions/{id}/interrupt");
+    let request = Request::post(interrupt).body(Body::empty()).unwrap();
+    assert!(h.raw(request).await.status().is_success());
+    assert!(h.session_queue(&id).await.is_empty());
+    assert!(is_marked(&h, &sent), "渡した画像の印が外れた");
+    assert!(!is_marked(&h, &waiting));
+}
+
 // ---- 今すぐ伝える（#487） ----
 
 fn at_once(text: &str, k: &str) -> SendRequest {

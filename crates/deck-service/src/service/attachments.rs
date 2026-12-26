@@ -10,7 +10,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use deck_api::*;
-use deck_store::{AttachmentImage, is_heic};
+use deck_store::{AttachmentImage, DeckStore, StoreError, is_heic};
 
 use super::Service;
 use crate::media::MAX_PIXELS;
@@ -134,40 +134,67 @@ impl Service {
         })
     }
 
-    /// 送れた画像に、発言に添えた印を置く。
+    /// 順番待ちに足した発言の画像に、添えた印を置く。
     pub(crate) fn mark_attachments_sent(&self, prepared: &Prepared) {
         self.mark_attachment_ids(&prepared.ids);
     }
 
     pub(crate) fn mark_attachment_ids(&self, ids: &[AttachmentId]) {
         for id in ids {
-            if let Err(error) = self.attachments.mark_sent(&id.0) {
-                eprintln!("添付 {} の印を置けない: {error}", id.0);
+            told(&id.0, self.attachments.mark_sent(&id.0));
+        }
+    }
+
+    /// 相手に直接渡した発言の画像に、渡した印を置く。届いたか分からないときも置く（会話に出ていれば、掃除で消えると
+    /// 戻せない。#1723）。渡していなければ、置かない。
+    pub(crate) fn mark_handed_attachments<T>(
+        &self,
+        prepared: &Prepared,
+        handed: &Result<T, ApiError>,
+    ) {
+        let unknown = |error: &ApiError| {
+            error.approval_kind.as_deref() == Some(approval_kinds::DELIVERY_UNKNOWN)
+        };
+        if handed.as_ref().err().is_none_or(unknown) {
+            for id in &prepared.ids {
+                told(&id.0, self.attachments.mark_delivered(&id.0));
             }
         }
     }
 
-    /// 渡した順番待ちの発言を消す前に、その文に添えた画像の印を置く。ためたときに置く前に落ちていれば、ここで付く
-    /// （#1566）。画像のない ID は、文に書かれているだけなので飛ばす。
+    /// 渡した（届いたか分からないものを含む）順番待ちの発言を消す前に、その文に添えた画像に、渡した印を置く。ためたとき
+    /// に置く前に落ちていれば、ここで付く（#1566）。画像のない ID は、文に書かれているだけなので飛ばす。
     pub(crate) fn mark_delivered_attachments(&self, text: &str) {
-        let Some((_, paths, _)) = split_suffix(text) else {
-            return;
-        };
-        let ids: Vec<AttachmentId> = ids_in(paths)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| self.attachments.locate(id).is_some())
-            .map(|id| AttachmentId(id.to_owned()))
-            .collect();
-        self.mark_attachment_ids(&ids);
+        for id in attached_ids(text) {
+            if self.attachments.locate(id).is_some() {
+                told(id, self.attachments.mark_delivered(id));
+            }
+        }
     }
 
-    /// 渡さずに消す順番待ちの発言に添えていた画像の「添えた」印を外す（掃除の対象に戻す）。
-    pub(crate) fn release_attachments(&self, text: &str) {
-        let Some((_, paths, _)) = split_suffix(text) else {
+    /// 渡さずに消した順番待ちの発言に添えていた画像の「添えた」印を外す（掃除の対象に戻す）。渡した発言か、列に残る
+    /// ほかの発言（`store`）が使う画像の印は、外さない（#1723）。
+    pub(crate) fn release_attachments(&self, store: &dyn DeckStore, text: &str) {
+        let ids = attached_ids(text);
+        if ids.is_empty() {
             return;
+        }
+        let waiting = || -> Result<Vec<String>, StoreError> {
+            let mut texts = Vec::new();
+            for target in store.queue_targets()? {
+                texts.extend(store.queued_messages(&target)?.into_iter().map(|r| r.text));
+            }
+            Ok(texts)
         };
-        for id in ids_in(paths).unwrap_or_default() {
+        let waiting = match waiting() {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                eprintln!("deck-service: 順番待ちを読めないので、画像の印を残す: {error}");
+                return;
+            }
+        };
+        let used: HashSet<&str> = waiting.iter().flat_map(|text| attached_ids(text)).collect();
+        for id in ids.into_iter().filter(|id| !used.contains(id)) {
             self.attachments.unmark_sent(id);
         }
     }
@@ -230,6 +257,19 @@ fn ids_in(paths: &str) -> Option<Vec<&str>> {
         .lines()
         .map(|line| line.rsplit('/').next()?.split('.').next())
         .collect()
+}
+
+/// 発言の文に添えた画像の ID。
+fn attached_ids(text: &str) -> Vec<&str> {
+    let paths = split_suffix(text).map(|(_, paths, _)| paths);
+    paths.and_then(ids_in).unwrap_or_default()
+}
+
+/// 印を置けなければ、記録に残す。
+fn told(id: &str, marked: std::io::Result<()>) {
+    if let Err(error) = marked {
+        eprintln!("添付 {id} の印を置けない: {error}");
+    }
 }
 
 fn attachment_ref(id: AttachmentId, image: &AttachmentImage) -> Result<AttachmentRef, ApiError> {
