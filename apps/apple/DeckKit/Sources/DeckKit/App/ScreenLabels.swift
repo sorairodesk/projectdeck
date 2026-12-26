@@ -62,10 +62,7 @@ extension Presentation {
     /// 「使っていいよ」が立っている間、いつ自動で切れるか（#1653）。切れる時刻がないか、もう過ぎていれば `nil`。
     public static func deviceOffLine(_ device: Device, now: Date, timeZone: TimeZone = .current) -> String? {
         guard let at = device.off_at, device.isOn(at: now) else { return nil }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        let part = calendar.dateComponents([.month, .day, .hour, .minute], from: at)
-        let time = String(format: "%d/%d %d:%02d", part.month ?? 0, part.day ?? 0, part.hour ?? 0, part.minute ?? 0)
+        let time = "\(CostPresentation.monthDay(at, timeZone: timeZone)) \(clock(at, timeZone: timeZone))"
         return "\(time) に自動で OFF になります。続けるときは、いちど OFF にしてから ON にすると、そこからまた7日です。"
     }
 
