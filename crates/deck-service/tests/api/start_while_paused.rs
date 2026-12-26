@@ -689,6 +689,45 @@ async fn an_earlier_message_from_elsewhere_wakes_the_session_only_with_the_perso
     }
 }
 
+/// 画面の人の発言がたまったあとに、画面の外の発言で起きる順番に並んだ会話も、画面の人の発言のために停止中に起こす。
+/// 並ぶときの印には画面の人の分が入っていないので、渡す回が知らせ直す（#1809）。
+#[tokio::test]
+async fn a_row_older_than_the_place_in_line_still_wakes_the_session() {
+    for by_person in [true, false] {
+        let place = Place::new();
+        let d = place.open(Some(1));
+        let id = d.asleep("一").await;
+        let busy = d.started(person(), "二").await;
+        drop(d);
+        // 前の起動の会話にして、起こす順番だけを待たせる。
+        let d = place.open(Some(1));
+        assert!(d.say(person(), &busy, "動かす").await.status().is_success());
+        // 版の切り替えの準備の間は、起こさずに列へ入れる。
+        d.h.service.start_drain(60, false).unwrap();
+        let first = if by_person { person() } else { bearer() };
+        assert!(d.say(first, &id, "先").await.status().is_success());
+        d.h.service.stop_drain().unwrap();
+        assert!(d.say(bearer(), &id, "外").await.status().is_success());
+        let state = d.h.service.session(&id).unwrap().session.state;
+        assert_eq!(state, SessionState::Queued);
+        d.paused_with_queue();
+        d.pump(5);
+        assert_eq!(d.launched(), 1);
+        d.finish(0);
+        for _ in 0..3 {
+            d.pump(5);
+        }
+        assert_eq!(d.launched(), 1 + usize::from(by_person));
+        if by_person {
+            assert_eq!(d.said(1), ["先"]);
+            d.finish(1);
+            d.pump(5);
+            assert_eq!(d.said(1), ["先", "外"]);
+        }
+        d.stays_paused();
+    }
+}
+
 /// 停止と、画面の人・トークン・bot の開始が同時に来ても、停止を受け付けたあとに bot の実行は1つも始まらない。画面の
 /// 人の作業は必ず始まる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

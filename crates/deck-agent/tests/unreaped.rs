@@ -811,6 +811,40 @@ fn a_persons_message_wakes_a_chat_being_stopped_even_while_paused() {
     }
 }
 
+/// 止めた子が消えるのを待っている会話に、画面の人の発言のあとから画面の外の発言が加わっても、bot の停止中に起きる
+/// （#1809）。
+#[test]
+fn a_later_message_from_elsewhere_keeps_the_mark_of_a_chat_being_stopped() {
+    // `held` は、画面の人の発言を呼ぶ側が持っていて、その前の発言をプールに渡した形。
+    for held in [false, true] {
+        let launcher = Launcher::default();
+        let port = StopPort::new(1);
+        let (mut pool, clock) =
+            pool_on(runtime(&launcher).with_stop_port(port.clone()), 1, Some(60));
+        launcher.plan(STUCK);
+        let mut users = chat("最初");
+        users.started_by = StartedBy::Manual;
+        let id = pool.start(users).unwrap().id;
+        finish_turn(&mut pool, &id, &launcher.child(0));
+        launcher.plan(Plan::default());
+        clock.fetch_add(60, SeqCst);
+        pool.drain_events();
+        assert_eq!(pool.unreaped(), std::slice::from_ref(&id));
+        let first = match held {
+            true => pool.send_before_person(&id, "先"),
+            false => pool.send_by_person(&id, "先", false),
+        };
+        assert!(first.unwrap().queued);
+        assert!(pool.send(&id, "画面の外").unwrap().queued);
+        port.set_fence(Fence::Paused);
+        launcher.child(0).vanish();
+        drain_until(&mut pool, |pool| pool.unreaped().is_empty());
+        drain_for(&mut pool, Duration::from_millis(100));
+        assert_eq!(launcher.launched(), 2, "held: {held}");
+        assert_eq!(launcher.said()[1], ["先", "画面の外"]);
+    }
+}
+
 /// 続きから起こすのに失敗して子が残っている間は、同じ会話を、中の runtime に頼まずに断る。
 #[test]
 fn a_resume_that_left_a_child_is_refused_until_it_is_gone() {
