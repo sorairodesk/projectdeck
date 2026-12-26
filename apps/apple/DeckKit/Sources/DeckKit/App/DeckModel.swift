@@ -1059,11 +1059,12 @@ public final class DeckModel {
         let ok = await perform {
             let updated = try await self.client.setDeviceAvailable(id, available: available)
             if let list = self.devices {
+                let now = Date()
                 let devices = list.devices.map { $0.id == updated.id ? updated : $0 }
                 self.devices = DeviceList(
                     generated_at: list.generated_at, devices: devices,
                     work_host: devices.first { $0.available && $0.runs_sessions }?.id,
-                    go_ahead: devices.contains { $0.kind == .phone && $0.available },
+                    go_ahead: devices.contains { $0.kind == .phone && $0.isOn(at: now) },
                     project_hosts: list.project_hosts, service_host: list.service_host,
                     service_mounts: list.service_mounts)
             }
