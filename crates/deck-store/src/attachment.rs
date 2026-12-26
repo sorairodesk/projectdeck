@@ -3,7 +3,8 @@
 //!
 //! 画像は SQLite に入れず、1つのフォルダに `{添付の ID}.{png|jpg|webp}` の名前で置く（Claude が
 //! ファイルとして読めるように、拡張子を付ける）。ファイル名は ID の形の文字列だけから作る。
-//! 発言に添えた画像には `{添付の ID}.sent` の印を置き、同じ画像を別の発言に添えるのを断る。
+//! 発言に添えた画像には `{添付の ID}.sent` の印を置き、同じ画像を別の発言に添えるのを断る。発言を相手に渡した
+//! あと（届いたか分からないときも）は印に [`DELIVERED`] と書き、もう外さない（#1723）。前の版は、印があるかだけを見る。
 //! 上げただけで送らなかった画像は、[`AttachmentStore::sweep`] で古いものから消す。SQLite のバック
 //! アップには含まれない。
 
@@ -20,6 +21,8 @@ use image::{ImageFormat, ImageReader, Limits};
 const MAX_PIXELS: u64 = 40_000_000;
 /// 画像を展開するときに確保してよいメモリ。小さいファイルが大きな画像に展開されるのを止める。
 const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+/// 相手に渡した発言に添えた画像の、印の中身。順番を待っているだけの発言の印は、空にする。
+const DELIVERED: &[u8] = b"delivered";
 const FORMATS: [AttachmentFormat; 3] = [
     AttachmentFormat::Png,
     AttachmentFormat::Jpeg,
@@ -288,18 +291,32 @@ impl AttachmentStore {
         self.sent_mark(id).is_some_and(|path| path.exists())
     }
 
-    /// 発言に添えた印を置く。
-    pub fn mark_sent(&self, id: &str) -> io::Result<()> {
+    /// 印を置くパス。フォルダがなければ作る。
+    fn mark_path(&self, id: &str) -> io::Result<PathBuf> {
         let path = self
             .sent_mark(id)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         fs::create_dir_all(&self.dir)?;
-        fs::write(path, b"")
+        Ok(path)
     }
 
-    /// 「添えた」印を外す。渡さずに消した発言の画像を、掃除の対象に戻すときに使う。
+    /// 発言に添えた印を置く。もうあれば、その中身を変えない。
+    pub fn mark_sent(&self, id: &str) -> io::Result<()> {
+        let path = self.mark_path(id)?;
+        let mut open = fs::OpenOptions::new();
+        open.append(true).create(true).open(path).map(|_| ())
+    }
+
+    /// 添えた発言を相手に渡した印にする。この印は、[`Self::unmark_sent`] でも外れない。
+    pub fn mark_delivered(&self, id: &str) -> io::Result<()> {
+        fs::write(self.mark_path(id)?, DELIVERED)
+    }
+
+    /// 「添えた」印を外す。渡さずに消した発言の画像を、掃除の対象に戻すときに使う。渡した印と、読めない印は残す。
     pub fn unmark_sent(&self, id: &str) {
-        if let Some(path) = self.sent_mark(id) {
+        if let Some(path) = self.sent_mark(id)
+            && fs::read(&path).is_ok_and(|mark| mark != DELIVERED)
+        {
             let _ = fs::remove_file(path);
         }
     }
@@ -427,5 +444,23 @@ mod tests {
         store.sweep(Duration::from_millis(1));
         assert!(store.get("at1-a").unwrap().is_none());
         assert!(store.get("at1-b").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_delivered_mark_is_never_taken_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttachmentStore::new(dir.path().join("attachments"));
+        store.mark_sent("at1-a").unwrap();
+        assert!(store.is_sent("at1-a"));
+        store.unmark_sent("at1-a");
+        assert!(!store.is_sent("at1-a"));
+
+        store.mark_sent("at1-a").unwrap();
+        store.mark_delivered("at1-a").unwrap();
+        // あとから順番待ちの印を重ねても、渡したことは消えない。
+        store.mark_sent("at1-a").unwrap();
+        store.unmark_sent("at1-a");
+        assert!(store.is_sent("at1-a"));
+        assert!(store.mark_delivered("../secret").is_err());
     }
 }

@@ -105,12 +105,13 @@ impl Service {
                     (session, text)
                 }
             };
-            let outcome = match person {
+            let sent = match person {
                 true => runtime.send_by_person(&session, &text, false),
                 false => runtime.send(&session, &text),
             }
-            .map_err(agent_error)?;
-            self.mark_attachments_sent(&prepared);
+            .map_err(agent_error);
+            self.mark_handed_attachments(&prepared, &sent);
+            let outcome = sent?;
             self.pump_locked(runtime.as_mut());
             Ok((ThreadSendOutcome { session, outcome }, Vec::new()))
         })?;
