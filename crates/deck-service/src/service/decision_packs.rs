@@ -297,6 +297,10 @@ fn pack(
     if let Some(answer) = &mut item.answer {
         redact_answer(answer, &mut found);
     }
+    // 届いたかは決めた後に決まり、控えは書き直さないので、入れない（#90）。
+    if let Some(offer) = item.permission.as_mut().and_then(|p| p.approval.as_mut()) {
+        offer.delivery = None;
+    }
     crate::attention::decorate(&mut item);
     DecisionPack {
         v: VERSION,
@@ -466,6 +470,41 @@ mod tests {
         assert_eq!(pack.item.premise.as_deref(), Some("pr/1=abc"));
         let display = pack.item.display.as_ref().expect("画面の文言を残す");
         assert!(display.answer_summary.is_some());
+    }
+
+    #[test]
+    fn a_pack_does_not_say_that_an_answer_is_still_on_its_way() {
+        for (answer, resolution, want) in [
+            (
+                r#"{"kind":"allow","data":{"remember":false}}"#,
+                None,
+                "許可",
+            ),
+            (
+                r#"{"kind":"deny","data":{"message":""}}"#,
+                Some(AttentionResolution::Expired),
+                "拒否（期限切れで既定）",
+            ),
+        ] {
+            let mut item = closed("p");
+            item.kind = AttentionKind::Permission;
+            item.answer = Some(serde_json::from_str(answer).unwrap());
+            item.resolution = resolution;
+            let request = serde_json::json!({
+                "request_id": "r", "tool_name": "commandExecution", "input_preview": "ls",
+                "approval": {
+                    "generation": "g", "fingerprint": "f", "choices": ["allow_once", "deny"],
+                    "delivery": { "state": delivery_states::PENDING },
+                },
+            });
+            item.permission = Some(serde_json::from_value(request).unwrap());
+            let pack = pack(&StoredState::default(), item, 1, DecidedBy::User);
+            let shown = pack.item.display.unwrap().answer_summary;
+            assert_eq!(shown.as_deref(), Some(want));
+            let offer = pack.item.permission.unwrap().approval.unwrap();
+            assert_eq!(offer.delivery, None);
+            assert_eq!(offer.fingerprint, "f", "見ていた版は残す");
+        }
     }
 
     #[test]

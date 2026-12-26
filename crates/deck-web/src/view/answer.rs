@@ -30,7 +30,7 @@
 //!   送り直しは同じ鍵で送り、二重に答えない。要求を受け付けなかったとき（400 など）は送り直しても同じなので、
 //!   理由だけ出す。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use deck_api::{
@@ -39,10 +39,15 @@ use deck_api::{
 };
 use leptos::prelude::*;
 
-use crate::answer::{self, Dropped, FreshAsks, Hold, Holds, Notice, Outcome, SentAnswer};
+use crate::answer::delivery::{self, Sends, Sent};
+use crate::answer::{
+    self, Dropped, FreshAsks, Hold, Holds, LateAllows, Notice, Outcome, SentAnswer,
+};
+use crate::sync::Shared;
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
 use crate::view::explained::{self, ExplainedGate};
-use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::load::paced;
+use crate::view::small::{For, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{browser, client};
 
@@ -67,13 +72,21 @@ thread_local! {
     static RECEIPT_SERIAL: Cell<u64> = const { Cell::new(0) };
     /// 中身が変わったので答え直してもらう判断待ち（#90）。中身が替わると回答の欄は作り直されるので、欄の外に持つ。
     static ASK_AGAIN: ArcRwSignal<FreshAsks> = ArcRwSignal::new(FreshAsks::default());
+    /// 答えた Codex の確認の、届いたか（#90）。
+    static SENDS: ArcRwSignal<Sends> = ArcRwSignal::new(Sends::default());
+    /// 後から許可できるようになった確認（#90）。選べる答えが変わると回答の欄は作り直されるので、欄の外に持つ。
+    static LATE_ALLOWS: RefCell<LateAllows> = RefCell::new(LateAllows::default());
+}
+
+fn sends() -> ArcRwSignal<Sends> {
+    SENDS.with(Clone::clone)
 }
 
 fn ask_again() -> ArcRwSignal<FreshAsks> {
     ASK_AGAIN.with(Clone::clone)
 }
 
-/// 答え終えた知らせを出しておく時間（ミリ秒）。「閉じる」でも消せる。
+/// 答え終えた知らせを出しておく時間（ミリ秒）。「閉じる」でも消せる。渡している途中の知らせは、送り終わりまで出しておく。
 const RECEIPT_MS: i32 = 15_000;
 
 /// 答え終えた（または届かなかった）知らせ。
@@ -81,7 +94,8 @@ const RECEIPT_MS: i32 = 15_000;
 struct Receipt {
     id: AttentionId,
     text: String,
-    ok: bool,
+    /// 答えが届いたか。
+    sent: Sent,
     /// 「材料が足りなかった」の印（#226）を付けられる判断待ちの、答え終えた知らせ。
     material: bool,
     serial: u64,
@@ -92,16 +106,19 @@ fn receipt() -> ArcRwSignal<Option<Receipt>> {
 }
 
 /// 知らせを出し、[`RECEIPT_MS`] たったら消す（そのあいだに次の知らせが出ていれば、そちらは残す）。
-fn show_receipt(id: AttentionId, text: String, ok: bool, material: bool) {
+fn show_receipt(id: AttentionId, text: String, sent: Sent, material: bool) {
     let serial = RECEIPT_SERIAL.get() + 1;
     RECEIPT_SERIAL.set(serial);
     receipt().set(Some(Receipt {
         id,
         text,
-        ok,
+        sent,
         material,
         serial,
     }));
+    if sent == Sent::Going {
+        return;
+    }
     spawn_local(async move {
         client::sleep(RECEIPT_MS).await;
         receipt().maybe_update(|r| {
@@ -125,16 +142,68 @@ pub(crate) fn receipt_for(item: &AttentionItem) {
         shown
     });
     super::attention::answered(item);
-    let summary = item
-        .display
-        .as_ref()
-        .and_then(|d| d.answer_summary.as_deref());
+    let ask = short_ask(item);
+    sends().update(|sends| sends.note(item, &ask));
+    show_answered(item, &ask);
+}
+
+/// 答えの知らせ。届かなかったものは [`Sends`] が利用者の閉じるまで持つので、ここでは出さない。
+fn show_answered(item: &AttentionItem, ask: &str) {
+    if sends().with_untracked(|sends| sends.tells(&item.id)) {
+        receipt().maybe_update(|r| r.take_if(|r| r.id == item.id).is_some());
+        return;
+    }
     show_receipt(
         item.id.clone(),
-        answer::receipt_text(&short_ask(item), summary),
-        true,
+        delivery::receipt_text(ask, item),
+        delivery::sent(item),
         deck_api::takes_material_mark(item),
     );
+}
+
+/// 渡している途中の答えを、送り終わりまで追う。ほかの答えの知らせに替わっているか、閉じてあれば、届いたことは出さない。
+fn watch_sends(shared: Shared) {
+    let sends = sends();
+    let going = {
+        let sends = sends.clone();
+        memo(move |_| {
+            shared.snapshot.with(|s| {
+                let open = |id: &AttentionId| {
+                    s.as_ref()
+                        .is_some_and(|s| s.attention.iter().any(|a| a.id == *id))
+                };
+                sends.with(|sends| sends.any_going(open))
+            })
+        })
+    };
+    let rev = memo(move |_| {
+        let rev = shared.snapshot.with(|s| s.as_ref().map(|s| s.rev));
+        delivery::awaited(going.get(), rev)
+    });
+    let changed = paced(shared, move || follow(rev));
+    effect(move |_| {
+        changed.track();
+        let sends = sends.clone();
+        spawn_local(async move {
+            while going.get_untracked() {
+                let Ok(list) = client::fetch_resolved_attention().await else {
+                    // もう状態が変わらないこともあるので、取れるまで試す。
+                    client::sleep(RETRY_MS).await;
+                    continue;
+                };
+                let ended = sends.try_maybe_update(|sends| {
+                    let ended = sends.settle(&list.items);
+                    (!ended.is_empty(), ended)
+                });
+                for (item, ask) in ended.unwrap_or_default() {
+                    if receipt().with_untracked(|r| r.as_ref().is_some_and(|r| r.id == item.id)) {
+                        show_answered(&item, &ask);
+                    }
+                }
+                return;
+            }
+        });
+    });
 }
 
 /// 送る待ちの答え。
@@ -147,10 +216,13 @@ fn holds() -> ArcRwSignal<Holds> {
 /// - 一覧から消えた判断待ちの答えを片付ける（送らなかったことを知らせる）。
 /// - 送る途中の答えをタブの間の保存に書き、画面が隠れたら持っている答えをすぐ送る。
 /// - 前に開いていたページで送る途中だった答えを、同じ鍵で送り直す。
-pub fn install(snapshot: RwSignal<Option<StateSnapshot>>) {
+/// - 答えた Codex の確認が届いたかを、送り終わりまで追う（応答を受け取れなかった答えも）。
+pub fn install(shared: Shared) {
     if INSTALLED.replace(true) {
         return;
     }
+    let snapshot = shared.snapshot;
+    watch_sends(shared);
     SNAPSHOT.set(Some(snapshot));
     let all = holds();
     let open = memo(move |_| {
@@ -424,8 +496,8 @@ fn notice_text(notice: &Notice) -> String {
     }
 }
 
-/// 答えの知らせ：答え終えたこと（[`Receipt`]）と、送る前に判断待ちが閉じて送らなかった答え（と、
-/// 届いたか分からない答え）。判断待ちの画面、一番上の帯、右の欄に置く。片付けの見張りは [`install`] が
+/// 答えの知らせ：答え終えたこと（[`Receipt`]）と、Codex に届かなかった答え（[`Sends`]）、送る前に判断待ちが閉じて
+/// 送らなかった答え（と、届いたか分からない答え）。判断待ちの画面、一番上の帯、右の欄に置く。片付けの見張りは [`install`] が
 /// 持ち、ここは描くだけ。開いたままの判断待ちの分は、その回答の欄が出すので、ここでは出さない。
 #[component]
 pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
@@ -443,28 +515,44 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                 .unwrap_or_default()
         })
     });
-    let receipt_view = move || {
-        let shown = last.get()?;
-        if open.with(|open| open.contains(&shown.id)) {
-            return None;
-        }
+    // 渡している途中から届いたに変わっても、同じ知らせのまま文だけ替える（「閉じる」の焦点を落とさない）。
+    let shown = {
         let last = last.clone();
-        let (class, role) = if shown.ok {
-            ("notice answer-receipt answer-receipt-ok", "status")
-        } else {
-            ("notice notice-error answer-receipt", "alert")
+        memo(move |_| {
+            let shown = last.with(|r| {
+                let r = r.as_ref()?;
+                Some((r.id.clone(), r.sent == Sent::Trouble, r.material))
+            })?;
+            (!open.with(|open| open.contains(&shown.0))).then_some(shown)
+        })
+    };
+    let receipt_view = move || {
+        let (id, failed, material) = shown.get()?;
+        let (text, look, last) = (last.clone(), last.clone(), last.clone());
+        let class = move || {
+            look.with(|r| match r.as_ref().map(|r| r.sent) {
+                Some(Sent::Done) => "notice answer-receipt answer-receipt-ok",
+                Some(Sent::Trouble) => "notice notice-error answer-receipt",
+                Some(Sent::Going) | None => "notice answer-receipt",
+            })
         };
+        let role = if failed { "alert" } else { "status" };
         Some(view! {
             <div class=class role=role data-ui="answer-receipt">
-                <span>{shown.text}</span>
-                {shown.material.then(|| view! {
-                    <super::attention::MaterialMarkButton id=shown.id />
+                <span>{move || text.with(|r| r.as_ref().map(|r| r.text.clone()))}</span>
+                {material.then(|| view! {
+                    <super::attention::MaterialMarkButton id=id />
                 })}
                 <button type="button" class="notice-action" on:click=click_fn(move |_| last.set(None))>
                     "閉じる"
                 </button>
             </div>
         })
+    };
+    let sends = sends();
+    let undelivered = {
+        let sends = sends.clone();
+        memo(move |_| sends.with(|sends| sends.undelivered().to_vec()))
     };
     let queued = holds.clone();
     let held_view = move || {
@@ -509,6 +597,26 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
     };
     view! {
         {receipt_view}
+        // 1つ増えたり閉じたりしても、ほかの知らせは作り直さない（読み上げ直さない）。
+        <For
+            each=move || undelivered.get()
+            key=|told| (told.id.clone(), told.text.clone())
+            children=move |told| {
+                let (sends, id) = (sends.clone(), told.id);
+                view! {
+                    <div class="notice notice-error answer-receipt" role="alert" data-ui="answer-undelivered">
+                        <span>{told.text}</span>
+                        <button
+                            type="button"
+                            class="notice-action"
+                            on:click=click_fn(move |_| sends.update(|sends| sends.dismiss(&id)))
+                        >
+                            "閉じる"
+                        </button>
+                    </div>
+                }
+            }
+        />
         {queued_view}
         {held_view}
     }
@@ -591,7 +699,7 @@ impl Sending {
                         show_receipt(
                             id.clone(),
                             answer::receipt_failed_text(&ask, why),
-                            false,
+                            Sent::Trouble,
                             false,
                         );
                     } else {
@@ -600,12 +708,17 @@ impl Sending {
                 }
                 Err(failure) => {
                     // 送っている間に判断待ちが閉じて回答の欄が消えていると、欄の中の理由は見えない。
-                    // そのときは欄の外の知らせで、届かなかったことを伝える。
-                    if is_open(&id) == Some(false) {
+                    // そのときは欄の外の知らせで、届かなかったこと（分からなければ、確かめていること）を伝える。
+                    if delivery::reply_lost(&request, &failure) {
+                        // 知らせは、確認が閉じるまで見えない（[`HeldNotices`]）。
+                        sends().update(|sends| sends.lose(&id, &ask, request.answer));
+                        let text = delivery::checking_text(&ask);
+                        show_receipt(id.clone(), text, Sent::Going, false);
+                    } else if is_open(&id) == Some(false) {
                         show_receipt(
                             id.clone(),
                             answer::receipt_failed_text(&ask, &failure.to_string()),
-                            false,
+                            Sent::Trouble,
                             false,
                         );
                     }
@@ -702,6 +815,15 @@ fn PermissionAnswer(
     let edit_error = RwSignal::new(None::<&'static str>);
     let bot_write = answer::is_bot_write(&item.id);
     let buttons = answer::permission_buttons(&request);
+    let wait =
+        LATE_ALLOWS.with_borrow_mut(|late| late.show(&item.id, buttons.allow, browser::now_ms()));
+    let too_early = RwSignal::new(wait > 0.0);
+    if wait > 0.0 {
+        spawn_local(async move {
+            client::sleep(wait.ceil() as i32).await;
+            too_early.try_set(false);
+        });
+    }
     let impact = impact_view(&item);
     let shown = item
         .display
@@ -882,16 +1004,16 @@ fn PermissionAnswer(
                 })
             ></textarea>
         })}
-        {(!buttons.allow && buttons.deny.is_none()).then(|| view! {
-            <p class="notice notice-amber">"この確認には、この画面では答えられません。画面を新しくしてください。"</p>
-        })}
+        {buttons.note.map(|text| view! { <p class="notice notice-amber">{text}</p> })}
         <div class="actions">
             // 直しているあいだは、見せた入力のままの「許可」は押せない（直した入力は「この内容で許可」で送る）。
             {buttons.allow.then(|| view! {
                 <button
                     type="button"
                     class="primary"
-                    disabled=move || sending.locked() || !allowed.get() || is_editing.get()
+                    disabled=move || {
+                        sending.locked() || too_early.get() || !allowed.get() || is_editing.get()
+                    }
                     on:click=click_fn(move |_| {
                         if is_editing.try_get_untracked() != Some(false) {
                             return;

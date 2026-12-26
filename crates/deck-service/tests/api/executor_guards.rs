@@ -5,13 +5,13 @@ use deck_agent::{
 };
 use deck_service::HostObserver;
 use deck_store::{
-    BotControlStore, ExecutorGuard, ExecutorStore, MarkState, MessageQueue, NewExecutorBinding,
-    SendQueueStore, SessionReservation,
+    Attempt, BotControlStore, ExecutorGuard, ExecutorStore, MarkState, MessageEnd, MessageQueue,
+    MessageStore, NewExecutorBinding, SendQueueStore, SessionReservation,
 };
 
 use crate::bot_boots::{Host, host, host_as, root, run_of};
 use crate::common::*;
-use crate::send_queue::marks::{mark_in, put};
+use crate::send_queue::marks::put;
 
 /// 守りを知る最初の版（移行 V47）。
 const GUARD_VERSION: u32 = 47;
@@ -868,12 +868,28 @@ async fn a_checkpoint_is_not_restored_over_a_guarded_folder() {
             SessionState::Idle,
         ))]);
         let message = put(&mut store, &on, MessageQueue::User, "r");
-        for (rejected, what) in [
-            (false, "送る順番を待っている発言"),
-            (true, "受け付けられなかった発言"),
-        ] {
-            if rejected {
-                mark_in(&mut store, &message, "g", MarkState::Rejected);
+        let attempt = Attempt {
+            generation: "g".into(),
+            attempt: "a1".into(),
+        };
+        for state in [None, Some(MarkState::Sending), Some(MarkState::Rejected)] {
+            // 渡している途中の発言は、待てば片付く。
+            let rejected = state == Some(MarkState::Rejected);
+            let what = match rejected {
+                false => "送る順番を待っている発言",
+                true => "受け付けられなかった発言",
+            };
+            match state {
+                None => {}
+                Some(MarkState::Rejected) => {
+                    let no = MessageEnd::Rejected("だめ".into());
+                    let ended = store.finish_message(at(T0), &message, &attempt, &no);
+                    assert!(ended.unwrap());
+                }
+                Some(_) => {
+                    let started = store.start_message(at(T0), &message, &attempt);
+                    assert!(started.unwrap().is_some());
+                }
             }
             let refused = error(h.post(&path, &restore).await, ApiErrorKind::Conflict).await;
             assert!(refused.message.contains(what), "{refused:?}");

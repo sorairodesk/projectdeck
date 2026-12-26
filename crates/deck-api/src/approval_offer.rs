@@ -148,6 +148,20 @@ pub mod delivery_states {
     pub const UNKNOWN: &str = "unknown";
 }
 
+/// [`ApprovalDelivery::reason`] の値のうち、画面の文か見せ方を変えるもの。ほかの名前も入る。
+pub mod delivery_reasons {
+    /// 渡す前に期限が過ぎた。
+    pub const DEADLINE_AT_ASSEMBLY: &str = "deadline_at_assembly";
+    /// 書く直前に期限が過ぎた。
+    pub const DEADLINE_AT_WRITER: &str = "deadline_at_writer";
+    /// 取消を返信で表せないので、作業を止めて断った。
+    pub const CANCEL_UNREPRESENTABLE: &str = "cancel_unrepresentable";
+    /// 期限の断りを返信で表せないので、作業を止めて断った。
+    pub const DECLINE_UNREPRESENTABLE: &str = "decline_unrepresentable";
+    /// 答えを保存できたか読めなかったので、渡さずに断った。
+    pub const STORE_ERROR: &str = "store_error";
+}
+
 /// [`crate::ApiError::approval_kind`] の値。
 ///
 /// enum にしないのは、値が増えても前の版のクライアントが失敗の応答を読めるようにするため。知らない値は、

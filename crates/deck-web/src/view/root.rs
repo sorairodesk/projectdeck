@@ -61,7 +61,7 @@ pub fn Root(shared: Shared) -> impl IntoView {
     let ideas = IdeasState::new();
     let rail = RailState::new();
     // 1タップの答えの送る待ちの見張り。画面ごとの Owner の外（ここ）に付け、どの画面でも動かす。
-    answer::install(shared.snapshot);
+    answer::install(shared);
     // 相対時刻のための、1分ごとに進む今。画面の外に1つだけ置き、どの画面からも読む。
     minute::install();
     // おやすみモードの状態。上のバーのボタンと本文の上の帯が読む。

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::base::{ClientError, RetryKey};
 use crate::sort::SmallSort;
 
+pub mod delivery;
 pub mod limits;
 pub mod renotified;
 
@@ -155,6 +156,8 @@ pub struct PermissionButtons {
     pub deny: Option<&'static str>,
     /// 断る理由の欄。版を確かめる確認では、理由はエージェントに渡らないので出さない。
     pub reason: bool,
+    /// 押せない答えがあるわけ。
+    pub note: Option<&'static str>,
 }
 
 /// 版を確かめる確認（#90）では、サービスが選べると言った答えだけを出す。知らない名前の答えは出さない。
@@ -165,15 +168,50 @@ pub fn permission_buttons(request: &PermissionRequest) -> PermissionButtons {
             allow: true,
             deny: Some("拒否"),
             reason: true,
+            note: None,
         };
     };
+    let allow = offer.offers(ApprovalChoice::AllowOnce);
+    let deny = offer.refusal().map(|choice| match choice {
+        ApprovalChoice::Cancel => "拒否して作業を止める",
+        _ => "拒否",
+    });
     PermissionButtons {
-        allow: offer.offers(ApprovalChoice::AllowOnce),
-        deny: offer.refusal().map(|choice| match choice {
-            ApprovalChoice::Cancel => "拒否して作業を止める",
-            _ => "拒否",
-        }),
+        allow,
+        deny,
         reason: false,
+        note: match (allow, deny) {
+            (true, _) => None,
+            (false, Some(_)) => {
+                Some("この確認は、Deck からは許可できません。断ることだけできます。")
+            }
+            (false, None) => {
+                Some("この確認には、この画面では答えられません。画面を新しくしてください。")
+            }
+        },
+    }
+}
+
+/// 許可が後から選べるようになったカードで、「許可」を押せないままにする時間（ミリ秒）。
+pub const LATE_ALLOW_MS: f64 = 1_000.0;
+
+/// 許可できないと見せた確認と、その後に初めて許可できると見せた時刻（#90）。「拒否」のあった所に「許可」が来るので、
+/// 「拒否」を押そうとしていた指やキーで許可しないよう、少しの間だけ押せなくする。
+#[derive(Debug, Default)]
+pub struct LateAllows(HashMap<AttentionId, Option<f64>>);
+
+impl LateAllows {
+    /// 確認を見せる。「許可」を押せるようになるまでの残り（ミリ秒）を返す。
+    pub fn show(&mut self, id: &AttentionId, allow: bool, now_ms: f64) -> f64 {
+        if !allow {
+            self.0.insert(id.clone(), None);
+            return 0.0;
+        }
+        let Some(since) = self.0.get_mut(id) else {
+            return 0.0;
+        };
+        let since = *since.get_or_insert(now_ms);
+        (since + LATE_ALLOW_MS - now_ms).clamp(0.0, LATE_ALLOW_MS)
     }
 }
 
@@ -1287,14 +1325,15 @@ pub fn receipt_failed_text(ask: &str, message: &str) -> String {
     format!("「{ask}」への答えは届いていません：{message}")
 }
 
-/// 閉じた判断待ちの札。済んだことを、暗くする代わりに言葉で出す。`ok` は利用者（か設定）が答えたもの。
+/// 閉じた判断待ちの札。済んだことを、暗くする代わりに言葉で出す。`ok` は利用者（か設定）が答えたもの。Codex に届いて
+/// いないか、分からない答え（#90）は、答えていても済んだ色にしない。
 pub fn resolved_label(item: &AttentionItem) -> (&'static str, bool) {
     match (item.resolution, item.status) {
         (Some(AttentionResolution::Superseded), _) => ("失効", false),
         (Some(AttentionResolution::Expired), _) => ("期限切れ", false),
         _ if item.is_by_policy() => ("自動で回答", true),
         (None, AttentionStatus::Dismissed) => ("取り下げ", false),
-        _ => ("回答済み", true),
+        _ => ("回答済み", delivery::sent(item) == delivery::Sent::Done),
     }
 }
 
@@ -1544,6 +1583,23 @@ mod tests {
         assert_eq!(resolved_label(&closed), ("失効", false));
         closed.resolution = None;
         assert_eq!(resolved_label(&closed), ("取り下げ", false));
+
+        // Codex に渡ったと分かるまで、済んだ色にしない。
+        closed.status = AttentionStatus::Answered;
+        for (state, ok) in [
+            ("pending", false),
+            ("written", true),
+            ("not_sent", false),
+            ("unknown", false),
+        ] {
+            closed.permission = serde_json::from_value(serde_json::json!({
+                "request_id": "r", "tool_name": "commandExecution", "input_preview": "ls",
+                "approval": { "generation": "g", "fingerprint": "f", "choices": ["deny"],
+                    "delivery": { "state": state } },
+            }))
+            .unwrap();
+            assert_eq!(resolved_label(&closed), ("回答済み", ok), "{state}");
+        }
     }
 
     #[test]
@@ -1680,14 +1736,43 @@ mod tests {
                 blocked_path: None,
                 approval,
             });
-            (shown.allow, shown.deny, shown.reason)
+            (shown.allow, shown.deny, shown.reason, shown.note)
         };
-        assert_eq!(buttons(None), (true, Some("拒否"), true));
+        assert_eq!(buttons(None), (true, Some("拒否"), true, None));
         let all = ["allow_once", "deny", "cancel"];
-        assert_eq!(buttons(Some(&all)), (true, Some("拒否"), false));
+        assert_eq!(buttons(Some(&all)), (true, Some("拒否"), false, None));
+        assert_eq!(buttons(Some(&all[..1])), (true, None, false, None));
+        // 許可できないカードでは、わけを言う。
+        let refuse = Some("この確認は、Deck からは許可できません。断ることだけできます。");
+        let deny = Some("拒否");
+        assert_eq!(buttons(Some(&all[1..])), (false, deny, false, refuse));
         let stops = Some("拒否して作業を止める");
-        assert_eq!(buttons(Some(&["cancel"])), (false, stops, false));
-        assert_eq!(buttons(Some(&["something_new"])), (false, None, false));
+        assert_eq!(buttons(Some(&["cancel"])), (false, stops, false, refuse));
+        let renew = Some("この確認には、この画面では答えられません。画面を新しくしてください。");
+        assert_eq!(
+            buttons(Some(&["something_new"])),
+            (false, None, false, renew)
+        );
+    }
+
+    #[test]
+    fn allow_that_came_later_cannot_be_pressed_at_once() {
+        let id = AttentionId("a".into());
+        let mut late = LateAllows::default();
+        // 初めから許可できる確認（Claude の確認も）は、待たせない。
+        assert_eq!(late.show(&id, true, 0.0), 0.0);
+        assert_eq!(late.show(&id, false, 100.0), 0.0);
+        assert_eq!(late.show(&id, true, 5_000.0), LATE_ALLOW_MS);
+        // 同じ確認を別の欄でも見せたり、作り直したりしても、数え直さない。
+        assert_eq!(late.show(&id, true, 5_400.0), LATE_ALLOW_MS - 400.0);
+        assert_eq!(late.show(&id, true, 5_000.0 + LATE_ALLOW_MS), 0.0);
+        assert_eq!(late.show(&id, true, 60_000.0), 0.0);
+        // 時計が戻っても、長く待たせない。
+        assert_eq!(late.show(&id, true, 0.0), LATE_ALLOW_MS);
+        // また許可できなくなってから増えたら、もう一度待つ。
+        late.show(&id, false, 70_000.0);
+        assert_eq!(late.show(&id, true, 80_000.0), LATE_ALLOW_MS);
+        assert_eq!(late.show(&AttentionId("b".into()), true, 80_000.0), 0.0);
     }
 
     #[test]

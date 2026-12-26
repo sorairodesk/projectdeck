@@ -26,6 +26,7 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use web_sys::ResizeObserver;
 
+use crate::answer::delivery;
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::attention_merge::{self, MergeGroup, Plan};
 use crate::attention_seen::{DWELL_MS, SeenGate, SeenSent};
@@ -1197,8 +1198,18 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
                 .map(|s| s.attention.iter().map(|a| a.id.clone()).collect::<Vec<_>>())
         })
     });
+    // Codex に渡している途中の答え（#90）がある間は、状態が変わるたびに取り直す。
+    let going =
+        memo(move |_| fetched.with(|f| delivery::any_going(f.as_deref().unwrap_or_default())));
+    let awaited = memo(move |_| {
+        let rev = shared.snapshot.with(|s| s.as_ref().map(|s| s.rev));
+        delivery::awaited(going.get(), rev)
+    });
     // 一度に何件も片付くことがあるので、まとめる。
-    let changed = paced(shared, move || follow(open_ids));
+    let changed = paced(shared, move || {
+        follow(open_ids);
+        follow(awaited);
+    });
     let fetches = StoredValue::new(Fetches::default());
     effect(move |_| {
         changed.track();
@@ -1234,7 +1245,7 @@ fn ResolvedList(shared: Shared) -> impl IntoView {
                 // 上に1件増えても、ほかの行は作り直さない（ボタンに置いた焦点が別の行へ移らないように）。
                 <For
                     each=move || fetched.get().unwrap_or_default()
-                    key=|item| (item.id.clone(), item.resolved_at)
+                    key=delivery::resolved_key
                     children=move |item| {
                         let entry = shared.snapshot.with_untracked(|s| Entry::new(s.as_ref(), item));
                         view! { <ResolvedRow shared=shared entry=entry /> }

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use deck_api::{
-    DeckEvent, Effort, HostId, Rev, SendOutcome, SessionId, SessionRole, TimelineEntry,
-    TimelineKind, Timestamp, UsageTotal,
+    AttentionId, DeckEvent, Effort, HostId, Rev, SendOutcome, SessionId, SessionRole,
+    TimelineEntry, TimelineKind, Timestamp, UsageTotal,
 };
 
 /// 順番待ちから渡した発言が届いたか分からない（[`AgentError::DeliveryUnknown`]）ことを、利用者に知らせる
@@ -436,6 +436,13 @@ pub enum ExecutorSignal {
         attempt: String,
         /// 相手の文。秘密を伏せていないので、残す前に伏せる。
         reason: String,
+    },
+    /// 開いている承認の、選べる答えが変わった。安全な側に遅れることがある（減ったことを知らせる前でも、選べない答えは
+    /// 送らない）。
+    ApprovalChoices {
+        attention: AttentionId,
+        generation: LaunchGeneration,
+        choices: Vec<ApprovalChoice>,
     },
 }
 

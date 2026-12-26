@@ -76,6 +76,8 @@ pub struct MemoryStore {
     pub fail_after_approval: Arc<AtomicBool>,
     /// 版を確かめる確認の記録を読めない（#90）。複製とも共有する。
     pub fail_approval_reads: Arc<AtomicBool>,
+    /// 立てている間、選べる答えの書き直しが失敗する。
+    pub fail_choices: Arc<AtomicBool>,
     /// 記録した出来事を読み返せない（保存はできて、配れない。#90）。複製とも共有する。
     pub fail_event_reads: Arc<AtomicBool>,
     /// 鍵のない順番待ちの行の書き込みを失敗させる（保存の失敗の試験用、#1566）。複製とも共有する。
@@ -247,6 +249,16 @@ impl MemoryStore {
             }
         }
         changed
+    }
+
+    /// セッションの今の行を変えずに書き直して、`rev` を進める。足した出来事の数を返す。
+    fn show_session(&mut self, at: Timestamp, id: &SessionId) -> Result<usize, StoreError> {
+        let mut sessions = self.state.sessions.iter();
+        let session = sessions.find(|stored| stored.id == *id).cloned();
+        let events: Vec<DeckEvent> = session.map(DeckEvent::SessionUpdated).into_iter().collect();
+        let count = events.len();
+        self.record(at, events)?;
+        Ok(count)
     }
 
     /// 版を確かめる確認の、画面に出す送達を記録に合わせる。
@@ -1898,18 +1910,35 @@ impl ApprovalStore for MemoryStore {
         record.reason = end.reason.clone();
         record.recovery = Some(end.recovery.clone());
         let session = record.session.clone();
-        let events: Vec<DeckEvent> = next
-            .state
-            .sessions
-            .iter()
-            .find(|stored| stored.id == session)
-            .cloned()
-            .map(DeckEvent::SessionUpdated)
-            .into_iter()
-            .collect();
-        let count = events.len();
-        next.record(at, events)?;
+        let count = next.show_session(at, &session)?;
         next.show_delivery(attention);
+        *self = next;
+        Ok(Some((self.state.rev, count)))
+    }
+
+    fn update_approval_choices(
+        &mut self,
+        at: Timestamp,
+        attention: &AttentionId,
+        generation: &str,
+        choices: &[String],
+    ) -> Result<Option<(Rev, usize)>, StoreError> {
+        if self.fail_choices.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("選べる答えの保存に失敗（試験）".into()));
+        }
+        let mut next = self.clone();
+        let item = next.attention.iter_mut().find(|item| item.id == *attention);
+        let open = item.filter(|item| item.status == AttentionStatus::Open);
+        let offer = open.and_then(|item| item.permission.as_mut()?.approval.as_mut());
+        let record = next.approvals.get_mut(attention);
+        let record = record.filter(|r| r.generation == generation && r.choices != choices);
+        let (Some(offer), Some(record)) = (offer, record) else {
+            return Ok(None);
+        };
+        offer.choices = choices.into();
+        record.choices = choices.into();
+        let session = record.session.clone();
+        let count = next.show_session(at, &session)?;
         *self = next;
         Ok(Some((self.state.rev, count)))
     }

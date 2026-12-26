@@ -912,10 +912,16 @@ async fn a_pr_notice_dropped_by_an_interrupt_does_not_come_back() {
     assert!(d.world().turns().is_empty());
 }
 
-/// 採用を外した作業に並んでいた bot の発言は、次の整理より先に利用者が送っても、渡さない。
+/// 採用を外した作業に並んでいた bot の発言は、次の整理より先に利用者が送っても、渡さない。外せない間は、何も渡さない。
 #[tokio::test]
 async fn a_message_from_the_user_does_not_push_out_a_withdrawn_one() {
-    let disk = Disk::new("send-withdrawn");
+    for broken in [false, true] {
+        withdrawn_before_the_user_speaks(broken).await;
+    }
+}
+
+async fn withdrawn_before_the_user_speaks(broken: bool) {
+    let disk = Disk::new(&format!("send-withdrawn-{broken}"));
     let d = disk.open();
     let (id, world) = d.codex("k").await;
     let track = card_of(&d.h.state().await, 1).track.id;
@@ -930,7 +936,20 @@ async fn a_message_from_the_user_does_not_push_out_a_withdrawn_one() {
     d.h.advance(5);
     move_to(&d.h, &track, Column::Idea, "withdraw").await;
     d.h.service.stop_drain().unwrap();
+    if broken {
+        disk.raw(
+            "CREATE TRIGGER full BEFORE DELETE ON bot_outbox
+             BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;",
+        );
+    }
     d.say(&id, "u").unwrap();
+    if broken {
+        d.idle_for_minutes();
+        assert!(d.world().turns().is_empty());
+        assert_eq!(d.rows(&id).len(), 2);
+        disk.raw("DROP TRIGGER full;");
+        d.h.service.tick_coordinators();
+    }
     d.wait_turns(&["u"]);
 }
 
