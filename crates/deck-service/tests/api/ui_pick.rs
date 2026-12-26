@@ -1,5 +1,5 @@
 use crate::common::*;
-use crate::project_registry::removal::register_p_as;
+use crate::project_registry::removal::{register, register_p_as};
 
 const DECK_PAGE: &str = "http://127.0.0.1:18765/web/p";
 
@@ -1453,6 +1453,25 @@ async fn a_page_of_a_removed_project_is_a_stranger_until_the_project_is_back() {
     assert_eq!(owner().await, Some(p));
     let sent: UiNote = read(h.raw(calls.resend(&note.id.0, "r2", app)).await).await;
     assert!(matches!(sent.delivery, NoteDelivery::Sent(_)));
+}
+
+/// 設定のファイルから消した企画の mod も、DB に残っていても効かない（#2166）。
+#[tokio::test]
+async fn a_page_of_a_project_gone_from_the_config_is_a_stranger() {
+    let h = pick_harness().await;
+    let app = "http://app.example:3000";
+    let pages = pick_mod(true, vec![url_page(app, "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("p", &pages).await).await;
+    let dir = tempfile::tempdir().unwrap();
+    register(&h, dir.path(), &[]);
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&api_token()).unwrap())
+        .unwrap();
+    let calls = PickCalls { app: app.into() };
+    let response = h.raw(calls.create_on_app("a")).await;
+    assert_eq!(allowed_origin(&response), None);
+    assert_unauthorized(response);
+    assert_eq!(h.launched().len(), 0);
 }
 
 /// トークンなしで通すのは、4つのルートを書いたとおりのパスに POST したときだけ。HEAD、末尾の `/`、
