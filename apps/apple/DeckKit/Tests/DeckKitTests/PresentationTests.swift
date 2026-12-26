@@ -40,6 +40,32 @@ final class PresentationTests: XCTestCase {
         XCTAssertFalse(preview(#"{"comma"#, truncated: true).isComplete)
     }
 
+    /// サービスが読む形にした入力があれば、それを出す（#906）。省かれた入力では使わず、許可もさせない。
+    func testPermissionPreviewShowsTheTextTheServiceMadeReadable() throws {
+        func preview(_ input: String, shown: String?, truncated: Bool = false) -> PermissionPreview {
+            PermissionPreview(
+                PermissionRequest(
+                    request_id: "r", tool_name: "report_deck_issue", tool_use_id: nil, block_id: nil,
+                    input_preview: input,
+                    truncation: truncated ? Truncation(shown_chars: 5, total_bytes: 900) : nil, blocked_path: nil,
+                    approval: nil),
+                display: AttentionDisplay(
+                    kind_label: "権限の確認", title: "題", recommendation: nil, permission_input: shown,
+                    answer_summary: nil, can_remember: false, one_tap: nil, can_edit: nil, impact: nil, missing: nil,
+                    explained: nil))
+        }
+        let report = #"{"op":"report_deck_issue","title":"止まる","body":"1行目\n2行目"}"#
+        XCTAssertEqual(preview(report, shown: "題：止まる\n\n1行目\n2行目").text, "題：止まる\n\n1行目\n2行目")
+        XCTAssertTrue(preview(report, shown: "題：止まる").isComplete)
+        // 前の版のサービスは渡さない。今までどおり、受け取った入力から作る。
+        XCTAssertEqual(preview(report, shown: nil).text, report)
+        XCTAssertEqual(preview(#"{"command":"ls -l"}"#, shown: nil).text, "ls -l")
+
+        let cut = preview(#"{"comma"#, shown: "全部のように見える文", truncated: true)
+        XCTAssertEqual(cut.text, #"{"comma"#)
+        XCTAssertFalse(cut.isComplete)
+    }
+
     func testFullTextMustMatchTheRequest() {
         let full = #"{"command":"echo 1234567890 && rm x"}"#
         func request(_ preview: String, bytes: Int) -> PermissionRequest {

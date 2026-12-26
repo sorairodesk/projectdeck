@@ -8,11 +8,14 @@ public struct PermissionPreview: Sendable, Equatable {
     public let isComplete: Bool
     public let blockedPath: String?
 
-    public init(_ request: PermissionRequest) {
+    /// `display` はサービスが作った画面の文。入力が省かれていなければ、サービスが読む形にした入力（改行した
+    /// 本文など。Web と CLI と同じ）を出す。省かれているときは使わず、受け取った入力のまま出して許可させない。
+    public init(_ request: PermissionRequest, display: AttentionDisplay? = nil) {
         toolName = request.tool_name
         isComplete = request.truncation == nil
         blockedPath = request.blocked_path
-        text = Self.readable(request.input_preview)
+        let shown = isComplete ? display?.permission_input : nil
+        text = shown ?? Self.readable(request.input_preview)
     }
 
     /// 取り直した全文が、この確認で省かれた入力と同じものなら、表示する文字を返す。
