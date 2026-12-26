@@ -93,25 +93,32 @@ pub fn answer_only(item: &AttentionItem) -> Option<String> {
     })
 }
 
-/// 版を確かめる確認への答えの応答を受け取れず、確定したか分からないか。わけの名前がある断りは、確定する前のもの。
-pub fn reply_lost(request: &AnswerRequest, failure: &ClientError) -> bool {
+/// 版を確かめる確認への答えが、使われたか分からないか。応答を受け取れなかったときと、もう閉じていたとき（409）。閉じたのが、
+/// 応答の切れた前の同じ答えのことがある。ほかの、わけの名前がある断りは、確定する前のもの。
+pub fn needs_check(request: &AnswerRequest, failure: &ClientError) -> bool {
     request.approval.is_some()
         && match failure {
             ClientError::Offline(_) | ClientError::Decode(_) => true,
             ClientError::Api(error) => {
-                error.kind == ApiErrorKind::Internal && error.approval_kind.is_none()
+                error.kind == ApiErrorKind::Conflict
+                    || (error.kind == ApiErrorKind::Internal && error.approval_kind.is_none())
             }
         }
 }
 
-/// 応答を受け取れなかった答えが使われず、確認がほかの答えか期限で閉じていたときの知らせの文。
+/// 確かめた答えが使われず、確認がほかの答えか期限で閉じていたときの知らせの文。閉じた答えが届いていないか分からなければ、
+/// それも言う（先に送ったのも、この画面のことがある）。
 fn unused_text(ask: &str, item: &AttentionItem) -> String {
-    let closed = answer_only(item).map(|answer| format!("確認は「{answer}」で閉じています。"));
+    let closed = match sent(item) {
+        Sent::Trouble => item.display.as_ref().and_then(|d| d.answer_summary.clone()),
+        Sent::Going | Sent::Done => answer_only(item),
+    };
+    let closed = closed.map(|answer| format!("確認は「{answer}」で閉じています。"));
     let closed = closed.unwrap_or_default();
     format!("「{ask}」への答えは届いていません。{closed}")
 }
 
-/// 応答を受け取れなかった答えの、確かめている間の知らせの文。
+/// 使われたか分からない答えの、確かめている間の知らせの文。
 pub fn checking_text(ask: &str) -> String {
     format!("「{ask}」への答えが届いたか、確かめています。")
 }
@@ -135,7 +142,7 @@ pub struct Sends {
 struct Going {
     id: AttentionId,
     ask: String,
-    /// 応答を受け取れなかった答え。確認が閉じたら、この答えで閉じたかを比べる。
+    /// 使われたか分からない答え。確認が閉じたら、この答えで閉じたかを比べる。
     unheard: Option<AttentionAnswer>,
 }
 
@@ -164,7 +171,7 @@ impl Sends {
         }
     }
 
-    /// 答えの応答を受け取れなかった（[`reply_lost`]）。確認が閉じるのを待って、届いたかを確かめる。
+    /// 答えが使われたか分からない（[`needs_check`]）。確認が閉じるのを待って、届いたかを確かめる。
     pub fn lose(&mut self, id: &AttentionId, ask: &str, answer: AttentionAnswer) {
         self.forget(id);
         self.going.push(Going {
@@ -184,19 +191,22 @@ impl Sends {
         self.undelivered.push(Undelivered { id, text });
     }
 
-    /// 一覧を取り直して確かめるものがあるか。応答を受け取れなかった答えは、確認が開いている間は一覧に出ない。
+    /// 一覧を取り直して確かめるものがあるか。使われたか分からない答えの確認は、開いている間は一覧に出ない。
     pub fn any_going(&self, is_open: impl Fn(&AttentionId) -> bool) -> bool {
         self.going
             .iter()
             .any(|going| going.unheard.is_none() || !is_open(&going.id))
     }
 
-    /// 取り直した「回答済み」の一覧を当てる。送り終わったものと、応答の代わりに一覧で分かったものを、その問いと返す。
+    /// 取り直した「回答済み」の一覧を当てる。送り終わったものと、使われたと一覧で分かったものを、その問いと返す。使われて
+    /// いなければ、閉じた答えが送り終わるまで待つ（届かなかったら、それも知らせるため）。
     pub fn settle(&mut self, resolved: &[AttentionItem]) -> Vec<(AttentionItem, String)> {
         let mut moved = Vec::new();
         for going in std::mem::take(&mut self.going) {
             let found = resolved.iter().find(|item| item.id == going.id);
-            let found = found.filter(|i| going.unheard.is_some() || sent(i) != Sent::Going);
+            // 使われたと分かれば、途中でも、ふつうの答えに戻して追う。
+            let used = |i: &AttentionItem| going.unheard.is_some() && going.closed(i);
+            let found = found.filter(|i| sent(i) != Sent::Going || used(i));
             let Some(item) = found else {
                 self.going.push(going);
                 continue;
@@ -403,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_versioned_answer_without_a_clear_reply_is_followed() {
+    fn only_a_versioned_answer_that_may_have_been_used_is_followed() {
         use deck_api::{ApiError, IdempotencyKey, approval_kinds};
         let request = |state| {
             let item = answered("a", state, None);
@@ -415,13 +425,17 @@ mod tests {
             ClientError::Offline("切れた".into()),
             ClientError::Decode("途中まで".into()),
             api(ApiErrorKind::Internal),
+            // もう閉じている。
+            ClientError::Api(
+                ApiError::new(ApiErrorKind::Conflict, "閉じた")
+                    .with_approval_kind(approval_kinds::ALREADY_CONSUMED),
+            ),
         ];
         for failure in &lost {
-            assert!(reply_lost(&request(GOING), failure), "{failure:?}");
-            assert!(!reply_lost(&request(None), failure), "Claude の確認");
+            assert!(needs_check(&request(GOING), failure), "{failure:?}");
+            assert!(!needs_check(&request(None), failure), "Claude の確認");
         }
         for clear in [
-            api(ApiErrorKind::Conflict),
             api(ApiErrorKind::Invalid),
             api(ApiErrorKind::Forbidden),
             api(ApiErrorKind::NotFetched),
@@ -430,7 +444,7 @@ mod tests {
                     .with_approval_kind(approval_kinds::VALIDATION_UNAVAILABLE),
             ),
         ] {
-            assert!(!reply_lost(&request(GOING), &clear), "{clear:?}");
+            assert!(!needs_check(&request(GOING), &clear), "{clear:?}");
         }
     }
 
@@ -474,7 +488,6 @@ mod tests {
         withdrawn.status = AttentionStatus::Dismissed;
         for (closed, how) in [
             (denied("a", WRITTEN), "拒否"),
-            (denied("a", GOING), "拒否"),
             (expired, "許可（期限切れで既定）"),
             (withdrawn, "許可（渡ったか）"),
         ] {
@@ -482,6 +495,26 @@ mod tests {
             assert_eq!(sends.settle(&[closed]).len(), 1);
             assert!(sends.tells(&id) && !sends.any_going(|_| false));
             let want = format!("「問い」への答えは届いていません。確認は「{how}」で閉じています。");
+            assert_eq!(sends.undelivered()[0].text, want);
+        }
+
+        // 閉じた答えが送り終わるまで待ち、届いていないか分からなければ、それも言う。
+        for (state, how) in [
+            (WRITTEN, "拒否"),
+            (NOT_SENT, "許可（渡ったか）"),
+            (UNKNOWN, "許可（渡ったか）"),
+        ] {
+            let mut sends = lost();
+            // 先の答えの知らせは、後の答えを確かめる間だけ消える。
+            sends.note(&denied("a", UNKNOWN), "問い");
+            sends.lose(&id, "問い", allow.clone());
+            assert!(!sends.tells(&id));
+            assert_eq!(sends.settle(&[denied("a", GOING)]), []);
+            assert!(sends.any_going(|_| false) && !sends.tells(&id));
+            assert_eq!(sends.settle(&[denied("a", state)]).len(), 1);
+            assert!(!sends.any_going(|_| false));
+            let want = format!("「問い」への答えは届いていません。確認は「{how}」で閉じています。");
+            assert_eq!(sends.undelivered().len(), 1, "{state:?}");
             assert_eq!(sends.undelivered()[0].text, want);
         }
 
