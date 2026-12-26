@@ -1,0 +1,10 @@
+[package]
+name = "deck-box"
+description = "プログラムを閉じ込める箱（Linux の bubblewrap）の引数を組む部品。ほかの crate に頼らない"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
