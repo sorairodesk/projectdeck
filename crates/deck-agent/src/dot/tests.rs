@@ -275,6 +275,33 @@ fn hands_off_when_context_exceeds_threshold_then_starts_fresh_with_memory() {
     }
 }
 
+/// 見送った案とわけ（#987）は省ける。書けば引き継ぎに残り、次のセッションの最初の指示に出る。
+#[test]
+fn rejected_ideas_reach_the_next_session() {
+    assert!(HANDOFF_PROMPT.contains(r#""rejected":["#), "書き方を頼む");
+    let with = HANDOFF_REPLY.replace(
+        r#""unknowns":["CI"],"#,
+        r#""unknowns":["CI"],"rejected":["列を足す：前の版が読めなくなる"],"#,
+    );
+    for (reply, shown) in [(with.as_str(), true), (HANDOFF_REPLY, false)] {
+        let mut h = harness();
+        h.talk(101, 0);
+        h.tick(1);
+        h.reply("fake-turn-2", reply, 2);
+        h.finish("fake-turn-2", false, 2);
+        h.tick(3);
+        assert_eq!(h.dot.state().last_error, None);
+        h.send(4).unwrap();
+        let spec = *h.started().last().unwrap();
+        let prompt = std::fs::read_to_string(&spec.system_prompt_files[0]).unwrap();
+        assert!(prompt.contains("段1を作る"), "{prompt}");
+        for part in ["## 見送った案とわけ", "- 列を足す：前の版が読めなくなる"]
+        {
+            assert_eq!(prompt.contains(part), shown, "{prompt}");
+        }
+    }
+}
+
 #[test]
 fn hands_off_once_a_day_only_when_used_and_wakes_a_stopped_dot() {
     let mut h = harness();

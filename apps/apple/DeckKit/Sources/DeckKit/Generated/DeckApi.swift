@@ -2920,8 +2920,11 @@ public struct Handoff: Codable, Sendable, Equatable, Hashable {
 	public let policies: [String]
 	/// 未確認のこと。
 	public let unknowns: [String]
+	/// 検討したが選ばなかった案と、そのわけ（#987。1項目が「案：わけ」）。試さずに見送った案も入る。
+	/// なければ省く。この欄を足す前の版の引き継ぎも持たない。
+	public let rejected: [String]?
 
-	public init(at: Date, purpose: [String], decided: [String], done: [String], open: [String], changes: [String], verification: [String], policies: [String], unknowns: [String]) {
+	public init(at: Date, purpose: [String], decided: [String], done: [String], open: [String], changes: [String], verification: [String], policies: [String], unknowns: [String], rejected: [String]?) {
 		self.at = at
 		self.purpose = purpose
 		self.decided = decided
@@ -2931,6 +2934,7 @@ public struct Handoff: Codable, Sendable, Equatable, Hashable {
 		self.verification = verification
 		self.policies = policies
 		self.unknowns = unknowns
+		self.rejected = rejected
 	}
 }
 

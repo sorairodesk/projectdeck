@@ -35,6 +35,7 @@ fn handoff() -> Handoff {
         verification: vec!["cargo test は通った".into()],
         policies: vec!["develop へは squash merge".into()],
         unknowns: vec!["swift test を CI で回せるか".into()],
+        rejected: vec!["型を画面ごとに書く：直すたびに食い違う".into()],
     }
 }
 

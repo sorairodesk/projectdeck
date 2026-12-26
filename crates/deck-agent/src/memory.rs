@@ -31,7 +31,7 @@ const KINDS: [(MemoryKind, &str); 4] = [
 ];
 
 /// 引き継ぎの見出しと欄。
-const SECTIONS: [&str; 8] = [
+const SECTIONS: [&str; 9] = [
     "目的",
     "決定事項",
     "終わったこと",
@@ -40,9 +40,13 @@ const SECTIONS: [&str; 8] = [
     "検証",
     "方針",
     "未確認",
+    REJECTED,
 ];
+/// 省ける欄（#987）の見出し。中身がなければ見出しごと書かない。最後に置くのは、長い引き継ぎを
+/// プロンプトで切るときに、ほかの欄を先に残すため。前の版は、知らない見出しとして読み飛ばす。
+const REJECTED: &str = "見送った案とわけ";
 
-fn fields(handoff: &Handoff) -> [&Vec<String>; 8] {
+fn fields(handoff: &Handoff) -> [&Vec<String>; 9] {
     [
         &handoff.purpose,
         &handoff.decided,
@@ -52,10 +56,11 @@ fn fields(handoff: &Handoff) -> [&Vec<String>; 8] {
         &handoff.verification,
         &handoff.policies,
         &handoff.unknowns,
+        &handoff.rejected,
     ]
 }
 
-fn fields_mut(handoff: &mut Handoff) -> [&mut Vec<String>; 8] {
+fn fields_mut(handoff: &mut Handoff) -> [&mut Vec<String>; 9] {
     [
         &mut handoff.purpose,
         &mut handoff.decided,
@@ -65,6 +70,7 @@ fn fields_mut(handoff: &mut Handoff) -> [&mut Vec<String>; 8] {
         &mut handoff.verification,
         &mut handoff.policies,
         &mut handoff.unknowns,
+        &mut handoff.rejected,
     ]
 }
 
@@ -80,6 +86,7 @@ pub(crate) fn empty_handoff(at: Timestamp) -> Handoff {
         verification: Vec::new(),
         policies: Vec::new(),
         unknowns: Vec::new(),
+        rejected: Vec::new(),
     }
 }
 
@@ -201,6 +208,9 @@ impl DotFiles {
             handoff.at
         );
         for (title, items) in SECTIONS.iter().zip(fields(handoff)) {
+            if *title == REJECTED && items.is_empty() {
+                continue;
+            }
             text.push_str(&format!("\n## {title}\n\n"));
             for item in items {
                 text.push_str(&format!("- {}\n", one_line(item)));
@@ -338,8 +348,12 @@ fn parse_handoff(text: &str) -> Option<Handoff> {
     Some(handoff)
 }
 
+/// 見送った案だけの引き継ぎでは続きができないので、中身に数えない。
 pub(crate) fn handoff_has_content(handoff: &Handoff) -> bool {
-    fields(handoff).iter().any(|items| !items.is_empty())
+    SECTIONS
+        .iter()
+        .zip(fields(handoff))
+        .any(|(title, items)| *title != REJECTED && !items.is_empty())
 }
 
 #[cfg(test)]
@@ -416,6 +430,64 @@ mod tests {
         for part in ["指示", "覚えること", "cargo test は通った"] {
             assert!(prompt.contains(part), "{prompt}");
         }
+    }
+
+    /// 前の版（#987 より前）の [`parse_handoff`] の写し。知っている見出しは8つ。
+    fn sections_read_by_the_previous_version(text: &str) -> Vec<(&str, Vec<&str>)> {
+        const KNOWN: [&str; 8] = [
+            "目的",
+            "決定事項",
+            "終わったこと",
+            "残り",
+            "変更",
+            "検証",
+            "方針",
+            "未確認",
+        ];
+        let mut read: Vec<_> = KNOWN.map(|title| (title, Vec::new())).into();
+        let mut section = None;
+        for line in text.lines() {
+            if let Some(title) = line.strip_prefix("## ") {
+                section = KNOWN.iter().position(|known| *known == title.trim());
+            } else if let (Some(index), Some(item)) = (section, line.strip_prefix("- ")) {
+                read[index].1.push(item);
+            }
+        }
+        read
+    }
+
+    /// 見送った案（#987）は省ける。省けば前の版と同じ中身を書き、書いても前の版はほかの欄を読める。
+    #[test]
+    fn rejected_ideas_are_optional_and_the_previous_version_still_reads_the_rest() {
+        let dir = TempDir::new();
+        let files = DotFiles::new(dir.path());
+        let mut handoff = empty_handoff(at("2026-12-02T01:02:03Z"));
+        for (index, items) in fields_mut(&mut handoff).into_iter().take(8).enumerate() {
+            items.push(format!("項目{index}"));
+        }
+        // 前の版が書くもの。見送った案がなければ、この版も同じものを書く。
+        let old = "# 引き継ぎ（第1世代の終わり）\n\n日時: 2026-12-02T01:02:03Z\n\n\
+                   ## 目的\n\n- 項目0\n\n## 決定事項\n\n- 項目1\n\n## 終わったこと\n\n- 項目2\n\n\
+                   ## 残り\n\n- 項目3\n\n## 変更\n\n- 項目4\n\n## 検証\n\n- 項目5\n\n\
+                   ## 方針\n\n- 項目6\n\n## 未確認\n\n- 項目7\n";
+        assert_eq!(parse_handoff(old), Some(handoff.clone()));
+        let name = files.write_handoff(1, &handoff).unwrap();
+        let read = |name: &str| fs::read_to_string(files.handoff_dir().join(name)).unwrap();
+        assert_eq!(read(&name), old);
+
+        handoff.rejected = vec!["列を足す：前の版が\n読めない".into()];
+        let name = files.write_handoff(2, &handoff).unwrap();
+        handoff.rejected = vec!["列を足す：前の版が 読めない".into()];
+        assert_eq!(files.read_handoff(&name).unwrap(), Some(handoff));
+        assert_eq!(
+            sections_read_by_the_previous_version(&read(&name)),
+            sections_read_by_the_previous_version(old)
+        );
+
+        // 見送った案だけでは、続きができる引き継ぎにならない。
+        let mut only = empty_handoff(at("2026-12-02T01:02:03Z"));
+        only.rejected.push("案：わけ".into());
+        assert!(!handoff_has_content(&only));
     }
 
     #[test]

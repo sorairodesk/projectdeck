@@ -193,6 +193,13 @@
           },
           "type": "array"
         },
+        "rejected": {
+          "description": "検討したが選ばなかった案と、そのわけ（#987。1項目が「案：わけ」）。試さずに見送った案も入る。\nなければ省く。この欄を足す前の版の引き継ぎも持たない。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "unknowns": {
           "description": "未確認のこと。",
           "items": {

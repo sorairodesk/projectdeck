@@ -94,6 +94,10 @@ pub struct Handoff {
     pub policies: Vec<String>,
     /// 未確認のこと。
     pub unknowns: Vec<String>,
+    /// 検討したが選ばなかった案と、そのわけ（#987。1項目が「案：わけ」）。試さずに見送った案も入る。
+    /// なければ省く。この欄を足す前の版の引き継ぎも持たない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<String>,
 }
 
 /// 引き継いだ理由。
