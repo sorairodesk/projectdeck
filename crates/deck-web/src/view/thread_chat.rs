@@ -10,11 +10,11 @@ use crate::base::ClientError;
 use crate::client;
 use crate::composer::DraftKey;
 use crate::day_break::{Dated, keyed, with_day_breaks};
-use crate::outbox::{Outbox, Pending};
+use crate::outbox::{Outbox, Pending, Unsent};
 use crate::sync::Shared;
 use crate::threads;
 use crate::unread::{self, Before};
-use crate::view::composer::{Composer, ComposerSlot, Draft};
+use crate::view::composer::{Composer, ComposerSlot, Draft, maybe_sent_note};
 use crate::view::day_break::DayBreak;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
@@ -439,7 +439,7 @@ fn ThreadReply(
                     lane.outbox.update(Outbox::retry);
                     drain.run(());
                 })
-                on_discard=Callback::new(move |back: String| {
+                on_discard=Callback::new(move |back: Unsent| {
                     if !back.is_empty() {
                         draft.put_back(&back);
                     }
@@ -457,6 +457,7 @@ fn ThreadReply(
                 prop:value=move || text.get()
                 on:input=change_fn(move |ev| text.set(event_target_value(&ev)))
             ></textarea>
+            {maybe_sent_note(draft)}
             <div class="actions">
                 <button
                     type="submit"
@@ -490,7 +491,7 @@ fn ThreadComposer(draft: Draft, lane: Lane, drain: Callback<()>) -> impl IntoVie
                     lane.outbox.update(Outbox::retry);
                     drain.run(());
                 })
-                on_discard=Callback::new(move |back: String| {
+                on_discard=Callback::new(move |back: Unsent| {
                     if !back.is_empty() {
                         draft.put_back(&back);
                     }

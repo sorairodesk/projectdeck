@@ -5,9 +5,9 @@
 //! 文字列との行き来、大きさの上限、書くのを待つ間（debounce）の表（[`Pending`]）、古いものを
 //! 捨てる決め方を持つ。
 //!
-//! 残すのは文だけで、添える写真は残さない。localStorage は端末ごとなので、同じ会話を別の端末で
-//! 開いても下書きは分かれる。iOS の Safari はしばらく開かないサイトの保存を消すことがあるので、
-//! 長く残すためのものではない。
+//! 残すのは文と、先に届いているかもしれないという印（#1639）だけで、添える写真は残さない。
+//! localStorage は端末ごとなので、同じ会話を別の端末で開いても下書きは分かれる。iOS の Safari は
+//! しばらく開かないサイトの保存を消すことがあるので、長く残すためのものではない。
 
 use crate::sort::SmallSort;
 use std::collections::BTreeMap;
@@ -60,6 +60,9 @@ struct Stored {
     /// 長すぎたので、頭の部分（[`MAX_BYTES`] まで）だけを残したか。
     #[serde(default, skip_serializing_if = "is_false")]
     cut: bool,
+    /// 先に届いているかもしれない文が入っているか（#1639）。印のない前の形の保存は、ないものとして読む。
+    #[serde(default, skip_serializing_if = "is_false")]
+    maybe_sent: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -72,6 +75,8 @@ pub struct Restored {
     pub text: String,
     /// 長すぎたので、頭の部分だけを残していた。戻したときに知らせる。
     pub cut: bool,
+    /// 先に届いているかもしれない文が入っている。戻したときに知らせる。
+    pub maybe_sent: bool,
 }
 
 /// 上限（[`MAX_BYTES`]）までの頭の部分。文字の途中では切らない。
@@ -87,7 +92,7 @@ pub fn cap(text: &str) -> &str {
 }
 
 /// 保存する文字列。空白だけの文は残さない（`None`：保存先から消す）。
-pub fn encode(text: &str, now_ms: f64) -> Option<String> {
+pub fn encode(text: &str, maybe_sent: bool, now_ms: f64) -> Option<String> {
     if text.trim().is_empty() {
         return None;
     }
@@ -96,6 +101,7 @@ pub fn encode(text: &str, now_ms: f64) -> Option<String> {
         text: kept.to_owned(),
         at: now_ms,
         cut: kept.len() < text.len(),
+        maybe_sent,
     };
     serde_json::to_string(&stored).ok()
 }
@@ -108,6 +114,7 @@ pub fn decode(raw: &str, now_ms: f64) -> Option<Restored> {
     (fresh && !stored.text.trim().is_empty()).then_some(Restored {
         text: stored.text,
         cut: stored.cut,
+        maybe_sent: stored.maybe_sent,
     })
 }
 
@@ -222,8 +229,8 @@ pub fn evict(store: &impl Store, now_ms: f64, keep: Option<(&str, usize)>, free:
 ///
 /// 書けないとき（容量切れ）は、ほかの下書きを古いものから、書く分だけ空けてもう一度書く。
 /// それでも書けなければ、古い文を残さないよう消す（`false`）。
-pub fn write(store: &impl Store, name: &str, text: &str, now_ms: f64) -> bool {
-    let Some(raw) = encode(text, now_ms) else {
+pub fn write(store: &impl Store, name: &str, text: &str, maybe_sent: bool, now_ms: f64) -> bool {
+    let Some(raw) = encode(text, maybe_sent, now_ms) else {
         store.remove(name);
         return true;
     };
@@ -241,16 +248,17 @@ pub fn write(store: &impl Store, name: &str, text: &str, now_ms: f64) -> bool {
     true
 }
 
-/// 書くのを待っている下書き（保存先の名前 → 文）。打つのが止まってから、まとめて書く。
+/// 書くのを待っている下書き（保存先の名前 → 文と、先に届いているかもしれないか）。
+/// 打つのが止まってから、まとめて書く。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pending {
-    texts: BTreeMap<String, String>,
+    texts: BTreeMap<String, (String, bool)>,
 }
 
 impl Pending {
     /// 書くのを待つ。同じ名前で待っていたものは置き換える。
-    pub fn insert(&mut self, name: String, text: String) {
-        self.texts.insert(name, text);
+    pub fn insert(&mut self, name: String, text: String, maybe_sent: bool) {
+        self.texts.insert(name, (text, maybe_sent));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -260,10 +268,11 @@ impl Pending {
     /// 残した下書き。書くのを待っているものがあれば、そちらを返す。
     /// 読めないもの、古すぎるものは保存先から消して、無いものとして扱う。
     pub fn read(&self, store: &impl Store, name: &str, now_ms: f64) -> Option<Restored> {
-        if let Some(text) = self.texts.get(name) {
+        if let Some((text, maybe_sent)) = self.texts.get(name) {
             return (!text.trim().is_empty()).then(|| Restored {
                 text: text.clone(),
                 cut: false,
+                maybe_sent: *maybe_sent,
             });
         }
         let raw = store.get(name)?;
@@ -282,8 +291,8 @@ impl Pending {
 
     /// 書くのを待っているものを、いますぐ全部書く。
     pub fn flush(&mut self, store: &impl Store, now_ms: f64) {
-        for (name, text) in std::mem::take(&mut self.texts) {
-            write(store, &name, &text, now_ms);
+        for (name, (text, maybe_sent)) in std::mem::take(&mut self.texts) {
+            write(store, &name, &text, maybe_sent, now_ms);
         }
     }
 }
@@ -370,12 +379,13 @@ mod tests {
 
     #[test]
     fn round_trips_text() {
-        let raw = encode("書きかけ\n2行目", NOW).expect("残す");
+        let raw = encode("書きかけ\n2行目", false, NOW).expect("残す");
         assert_eq!(
             decode(&raw, NOW + 1000.0),
             Some(Restored {
                 text: "書きかけ\n2行目".into(),
-                cut: false
+                cut: false,
+                maybe_sent: false,
             })
         );
         assert_eq!(saved_at(&raw), Some(NOW));
@@ -385,8 +395,8 @@ mod tests {
 
     #[test]
     fn blank_text_is_not_kept() {
-        assert_eq!(encode("", NOW), None);
-        assert_eq!(encode(" \n\t", NOW), None);
+        assert_eq!(encode("", false, NOW), None);
+        assert_eq!(encode(" \n\t", false, NOW), None);
     }
 
     #[test]
@@ -395,7 +405,7 @@ mod tests {
         assert_eq!(decode("not json", NOW), None);
         assert_eq!(decode("{\"text\":\"a\"}", NOW), None);
         assert_eq!(saved_at("not json"), None);
-        let raw = encode("古い", NOW).unwrap();
+        let raw = encode("古い", false, NOW).unwrap();
         assert_eq!(
             text(decode(&raw, NOW + MAX_AGE_MS - 1.0)).as_deref(),
             Some("古い")
@@ -405,7 +415,7 @@ mod tests {
 
     #[test]
     fn a_draft_from_the_future_is_restored() {
-        let raw = encode("先の時刻", NOW + MAX_AGE_MS * 3.0).unwrap();
+        let raw = encode("先の時刻", false, NOW + MAX_AGE_MS * 3.0).unwrap();
         assert_eq!(text(decode(&raw, NOW)).as_deref(), Some("先の時刻"));
     }
 
@@ -419,7 +429,7 @@ mod tests {
         assert!(capped.len() <= MAX_BYTES);
         assert!(capped.len() > MAX_BYTES - 3);
         assert!(capped.chars().all(|c| c == 'あ'));
-        let raw = encode(&long, NOW).unwrap();
+        let raw = encode(&long, false, NOW).unwrap();
         let restored = decode(&raw, NOW).unwrap();
         assert_eq!(restored.text.len(), capped.len());
         assert!(restored.cut);
@@ -429,11 +439,11 @@ mod tests {
     fn text_of_exactly_the_limit_is_kept_whole() {
         let exact = "a".repeat(MAX_BYTES);
         assert_eq!(cap(&exact), exact);
-        let restored = decode(&encode(&exact, NOW).unwrap(), NOW).unwrap();
+        let restored = decode(&encode(&exact, false, NOW).unwrap(), NOW).unwrap();
         assert_eq!(restored.text, exact);
         assert!(!restored.cut);
         let over = "a".repeat(MAX_BYTES + 1);
-        let restored = decode(&encode(&over, NOW).unwrap(), NOW).unwrap();
+        let restored = decode(&encode(&over, false, NOW).unwrap(), NOW).unwrap();
         assert_eq!(restored.text, exact);
         assert!(restored.cut);
     }
@@ -551,19 +561,19 @@ mod tests {
     #[test]
     fn a_pending_draft_is_read_before_the_stored_one() {
         let store = Memory::default();
-        write(&store, "deck-web.draft:x", "保存した文", NOW);
+        write(&store, "deck-web.draft:x", "保存した文", false, NOW);
         let mut pending = Pending::default();
         assert_eq!(
             text(pending.read(&store, "deck-web.draft:x", NOW)).as_deref(),
             Some("保存した文")
         );
-        pending.insert("deck-web.draft:x".into(), "待っている文".into());
+        pending.insert("deck-web.draft:x".into(), "待っている文".into(), false);
         assert_eq!(
             text(pending.read(&store, "deck-web.draft:x", NOW)).as_deref(),
             Some("待っている文")
         );
         // 空にして待っているあいだは、保存した文も戻さない。
-        pending.insert("deck-web.draft:x".into(), String::new());
+        pending.insert("deck-web.draft:x".into(), String::new(), false);
         assert_eq!(pending.read(&store, "deck-web.draft:x", NOW), None);
     }
 
@@ -571,7 +581,7 @@ mod tests {
     fn a_forgotten_draft_is_not_written_back_by_a_flush() {
         let store = Memory::default();
         let mut pending = Pending::default();
-        pending.insert("deck-web.draft:x".into(), "送る文".into());
+        pending.insert("deck-web.draft:x".into(), "送る文".into(), false);
         pending.forget(&store, "deck-web.draft:x");
         pending.flush(&store, NOW);
         assert!(!store.has("deck-web.draft:x"));
@@ -582,13 +592,13 @@ mod tests {
     fn a_flush_writes_and_removes() {
         let store = Memory::default();
         let mut pending = Pending::default();
-        pending.insert("deck-web.draft:a".into(), "残す".into());
+        pending.insert("deck-web.draft:a".into(), "残す".into(), false);
         pending.flush(&store, NOW);
         assert_eq!(
             text(pending.read(&store, "deck-web.draft:a", NOW)).as_deref(),
             Some("残す")
         );
-        pending.insert("deck-web.draft:a".into(), "  ".into());
+        pending.insert("deck-web.draft:a".into(), "  ".into(), false);
         pending.flush(&store, NOW);
         assert!(!store.has("deck-web.draft:a"));
     }
@@ -606,7 +616,7 @@ mod tests {
 
     #[test]
     fn a_full_store_evicts_older_drafts_and_writes_again() {
-        let one = encode(&"a".repeat(100), NOW).unwrap();
+        let one = encode(&"a".repeat(100), false, NOW).unwrap();
         let size = units("deck-web.draft:old") + units(&one);
         // 状態の保存がほとんどを使い、下書き2つ分しか空いていない。
         let store = Memory::with_quota(10_000 + size * 2);
@@ -618,15 +628,23 @@ mod tests {
             &store,
             "deck-web.draft:old",
             &"a".repeat(100),
+            false,
             NOW - 2000.0
         ));
         assert!(write(
             &store,
             "deck-web.draft:mid",
             &"b".repeat(100),
+            false,
             NOW - 1000.0
         ));
-        assert!(write(&store, "deck-web.draft:new", &"c".repeat(100), NOW));
+        assert!(write(
+            &store,
+            "deck-web.draft:new",
+            &"c".repeat(100),
+            false,
+            NOW
+        ));
         // 一番古い下書きを捨てて書いた。状態の保存には触らない。
         assert!(!store.has("deck-web.draft:old"));
         assert!(store.has("deck-web.draft:mid"));
@@ -637,8 +655,14 @@ mod tests {
     #[test]
     fn a_draft_that_cannot_be_written_leaves_no_old_text() {
         let store = Memory::with_quota(200);
-        assert!(write(&store, "deck-web.draft:x", "短い", NOW));
-        assert!(!write(&store, "deck-web.draft:x", &"長い".repeat(500), NOW));
+        assert!(write(&store, "deck-web.draft:x", "短い", false, NOW));
+        assert!(!write(
+            &store,
+            "deck-web.draft:x",
+            &"長い".repeat(500),
+            false,
+            NOW
+        ));
         assert!(!store.has("deck-web.draft:x"));
     }
 
@@ -646,12 +670,47 @@ mod tests {
     fn evicting_for_room_spares_other_items() {
         let store = Memory::default();
         store.put("deck-web.snapshot.v1", "{}");
-        write(&store, "deck-web.draft:a", "a", NOW - 1000.0);
-        write(&store, "deck-web.draft:b", "b", NOW);
+        write(&store, "deck-web.draft:a", "a", false, NOW - 1000.0);
+        write(&store, "deck-web.draft:b", "b", false, NOW);
         assert!(evict(&store, NOW, None, 1));
         assert!(!store.has("deck-web.draft:a"));
         assert!(store.has("deck-web.draft:b"));
         assert!(store.has("deck-web.snapshot.v1"));
         assert!(!evict(&store, NOW, None, 0));
+    }
+
+    #[test]
+    fn a_draft_that_may_have_been_sent_keeps_the_mark() {
+        let store = Memory::default();
+        let mut pending = Pending::default();
+        let marked = |pending: &Pending, name: &str| {
+            pending
+                .read(&store, name, NOW)
+                .map(|draft| draft.maybe_sent)
+        };
+        pending.insert("deck-web.draft:a".into(), "届いたかも".into(), true);
+        pending.insert("deck-web.draft:b".into(), "別の会話".into(), false);
+        // 書くのを待っている間も、書いたあと（読み直し、ほかのタブ）も同じ。
+        for _ in 0..2 {
+            assert_eq!(marked(&pending, "deck-web.draft:a"), Some(true));
+            assert_eq!(marked(&pending, "deck-web.draft:b"), Some(false));
+            pending.flush(&store, NOW);
+        }
+        // 印は文と一緒に置き換わり、消える。
+        pending.insert("deck-web.draft:a".into(), "書き直した".into(), false);
+        assert_eq!(marked(&pending, "deck-web.draft:a"), Some(false));
+        pending.insert("deck-web.draft:a".into(), " ".into(), true);
+        pending.flush(&store, NOW);
+        assert!(!store.has("deck-web.draft:a"));
+    }
+
+    #[test]
+    fn drafts_saved_before_the_mark_are_still_read() {
+        let old = format!("{{\"text\":\"前の版の下書き\",\"at\":{NOW}}}");
+        let restored = decode(&old, NOW).expect("読める");
+        assert_eq!(restored.text, "前の版の下書き");
+        assert!(!restored.maybe_sent);
+        // 印のない下書きは、前の版と同じ形で書く。
+        assert!(!encode("文", false, NOW).unwrap().contains("maybe_sent"));
     }
 }
