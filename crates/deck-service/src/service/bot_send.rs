@@ -380,8 +380,8 @@ impl Service {
         let noted = self.with_limit_note(id, false, text);
         let aside = matches!(noted, Cow::Borrowed(_)) && self.begin_aside(id, text);
         let sent = self.send_noting(runtime, id, &noted, &[]);
-        if aside && sent.is_err() {
-            self.cancel_aside(id);
+        if aside {
+            self.note_aside_sent(id, &sent);
         }
         sent
     }

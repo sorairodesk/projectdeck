@@ -1007,82 +1007,132 @@ async fn only_the_last_unsettled_review_or_queue_failure_is_told_again() {
     }
 }
 
-/// 同じ Track のほかの会話 `other` が先に進んでいる間に、枠が戻るのを待つ会話へ写真の頼みが渡っている。
-async fn photos_asked_while_another_goes_on(h: &Harness) -> (SessionId, SessionId) {
+/// 同じ Track のほかの会話が先に進んでいる間に、枠が戻るのを待つ会話。
+async fn waiting_while_another_goes_on(h: &Harness) -> (SessionId, SessionId) {
     let id = bot_work(h).await;
+    // 偽の会話の ID は起動ごとに1から振る。入れ直したあとの bot の会話と、ほかの会話がぶつからないようにする。
+    h.say("/v2/coordinators/project-p/messages", "進めて", "s1")
+        .await;
     let other = by_user(h, 1).await;
     h.advance(10);
     h.emit(vec![in_state(&other, SessionState::Idle)]);
     stop_again(h, &id, "t1");
     look(h);
     h.emit(vec![in_state(&other, SessionState::Working)]);
-    h.advance(BACK);
     set_mode(h, DotWriteKind::SendMessage, ApprovalMode::Auto, "say").await;
-    let say = json!({ "session": id, "text": PHOTOS });
-    written(&mcp_router(h.service.clone()), "send_to_session", say).await;
-    assert_eq!(sent_to(h, &id, PHOTOS), 1);
     (id, other)
 }
 
+/// 写真の頼みを渡す。答えるターンを返す。
+async fn ask_photos(h: &Harness, id: &SessionId) -> String {
+    let say = json!({ "session": id, "text": PHOTOS });
+    written(&mcp_router(h.service.clone()), "send_to_session", say).await;
+    assert_eq!(sent_to(h, id, PHOTOS), 1);
+    format!("fake-turn-{}", h.sent().len())
+}
+
+/// 止めたターンの終わりにする。
+fn interrupt(end: &mut DeckEvent) {
+    let DeckEvent::TurnFinished(turn) = end else {
+        unreachable!()
+    };
+    turn.stop_reason = Some("interrupted".into());
+}
+
 /// 続きの頼みを添えずに Deck の知らせを渡した会話は、その返事のあとも待ち、ほかの会話が終わったら続きを1回頼む（#1793）。
-/// 返事がまた枠切れになっても、返事の途中でサービスが入れ直っても同じ。利用者が発言したか止めたか、返事が失敗したときは、
-/// 今までどおり頼まない。
+/// 返事がまた枠切れになっても、待つ間か返事の途中でサービスが入れ直っても（更新の準備で返事を止めたときも）、CLI が自分で始めたターンが先に終わっても、
+/// 返事の終わりを取り逃しても同じ。利用者が発言したか止めたか、返事が失敗したときは、今までどおり頼まない。
 #[tokio::test]
 async fn a_notice_without_the_continuation_leaves_it_waiting() {
     for (case, asks) in [
         ("返事", 1),
+        ("待つ間に入れ直し", 1),
+        ("CLI のターンが先", 1),
+        ("終わりを取り逃す", 1),
         ("また枠切れ", 1),
-        ("入れ直し", 1),
+        ("返事の途中で入れ直し", 1),
+        ("更新の準備で止めて入れ直し", 1),
         ("利用者の発言", 0),
         ("中断", 0),
         ("失敗", 0),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut h = open(dir.path(), None);
-        let (id, other) = photos_asked_while_another_goes_on(&h).await;
+        let (id, other) = waiting_while_another_goes_on(&h).await;
+        let reopen = |h: Harness| {
+            h.service.shutdown();
+            drop(h);
+            let h = open(dir.path(), None);
+            h.emit(vec![in_state(&other, SessionState::Working)]);
+            h
+        };
+        if case == "待つ間に入れ直し" {
+            h = reopen(h);
+            h.advance(10);
+        }
+        h.advance(BACK);
+        let turn = ask_photos(&h, &id).await;
         // 答えている間は、ほかの会話が終わっても、割り込まない。会話の様子がまだ「待機中」に見えるときも同じ。
         h.emit(vec![in_state(&other, SessionState::Idle)]);
-        h.advance(600);
+        h.advance(60);
         h.owned_state(&id, SessionState::Working, SessionRole::Work);
+        if case == "CLI のターンが先" {
+            let mut own = finished(&id, "own", false);
+            let DeckEvent::TurnFinished(ended) = &mut own else {
+                unreachable!()
+            };
+            ended.turn_id = None;
+            h.emit(vec![own]);
+        }
         h.emit(vec![said(&id, 700, MessageRole::Assistant, "撮りました")]);
         h.advance(600);
         assert_eq!(sent(&h, &id), 0, "{case}");
         h.emit(vec![in_state(&other, SessionState::Working)]);
-        let mut end = finished(&id, "t2", case == "失敗");
+        let mut end = finished(&id, &turn, case == "失敗");
         match case {
-            "また枠切れ" => stop_again(&h, &id, "t2"),
-            "入れ直し" => {
-                h.service.shutdown();
-                drop(h);
-                h = open(dir.path(), None);
-                h.emit(vec![in_state(&other, SessionState::Working)]);
+            "また枠切れ" => stop_again(&h, &id, &turn),
+            "返事の途中で入れ直し" => h = reopen(h),
+            "更新の準備で止めて入れ直し" => {
+                h.service.start_drain(600, true).unwrap();
+                let stop = PauseStop {
+                    session: id.clone(),
+                    at: h.clock.now(),
+                    kind: PauseKind::Turn,
+                    tools: Vec::new(),
+                    agents: Vec::new(),
+                    own_turn: false,
+                    stopped_by_other: false,
+                };
+                let runtime = &h.runtime;
+                runtime.0.lock().unwrap().fake.pending_stops.push(stop);
+                interrupt(&mut end);
+                h.emit(vec![end.clone()]);
+                h.owned_state(&id, SessionState::Interrupted, SessionRole::Work);
+                h = reopen(h);
+                h.advance(600);
+                assert_eq!(sent_to(&h, &id, "Deck"), 0, "更新の続きは頼まない");
             }
             "利用者の発言" => h.emit(vec![said(&id, 701, MessageRole::User, "ここも直して")]),
-            "中断" => {
-                let DeckEvent::TurnFinished(turn) = &mut end else {
-                    unreachable!()
-                };
-                turn.stop_reason = Some("interrupted".into());
-            }
+            "中断" => interrupt(&mut end),
             _ => {}
         }
-        if !matches!(case, "また枠切れ" | "入れ直し") {
-            h.emit(vec![end]);
+        if case != "また枠切れ" && !case.contains("入れ直し") || case == "待つ間に入れ直し"
+        {
+            if case != "終わりを取り逃す" {
+                h.emit(vec![end]);
+            }
             h.owned_state(&id, SessionState::Idle, SessionRole::Work);
         }
         h.advance(BACK);
         h.advance(600);
         assert_eq!(sent(&h, &id), 0, "{case}");
-        let waiting = states(&h).await.len();
-        assert_eq!(waiting, asks, "{case}");
+        assert_eq!(states(&h).await.len(), asks, "{case}");
         h.emit(vec![in_state(&other, SessionState::Idle)]);
-        h.advance(600);
-        h.advance(600);
+        for _ in 0..4 {
+            h.advance(600);
+        }
         assert_eq!(sent(&h, &id), asks, "{case}");
-        assert_eq!(
-            told(&h, "失敗しました"),
-            usize::from(case == "失敗"),
-            "{case}"
-        );
+        let failed = usize::from(case == "失敗");
+        assert_eq!(told(&h, "失敗しました"), failed, "{case}");
     }
 }

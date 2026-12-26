@@ -107,6 +107,16 @@ struct Asked {
     seq: Option<u32>,
 }
 
+/// 続きの頼みを添えずに渡した Deck の知らせ（[`Service::begin_aside`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Aside {
+    text: String,
+    at: Timestamp,
+    /// 知らせに答えるターン。渡し終えるまでと、分からないときは `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<TurnId>,
+}
+
 fn yes() -> bool {
     true
 }
@@ -141,10 +151,9 @@ struct Stop {
     left: Option<LimitStopState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<Asked>,
-    /// 続きの頼みを添えずに渡した Deck の知らせ（[`Service::begin_aside`]）。会話は今、それに答えている。その知らせと返事
-    /// では、だれかが先に進めたとみなさない。
+    /// 会話が今答えている、続きの頼みを添えずに渡した知らせ。その知らせと返事では、だれかが先に進めたとみなさない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    aside: Option<String>,
+    aside: Option<Aside>,
     /// 前の実行が残した記録か。
     #[serde(skip)]
     reopened: bool,
@@ -168,7 +177,7 @@ impl Stop {
     /// 続きの頼みを添えずに渡した知らせか、その返事か。
     fn answers_aside(&self, message: &ConversationMessage) -> bool {
         self.aside.as_ref().is_some_and(|aside| match message.role {
-            MessageRole::User => message.text().contains(aside.as_str()),
+            MessageRole::User => message.text().contains(&aside.text),
             _ => true,
         })
     }
@@ -370,8 +379,23 @@ impl Service {
         let id = &turn.session;
         // 利用者か bot が止めたターンは、枠切れの知らせがあっても続けない。
         let interrupted = turn.stop_reason.as_deref() == Some("interrupted");
-        if !stopped && !interrupted && !turn.is_error && self.end_aside(id) {
-            return;
+        let aside = lock(&self.limit_resumes)
+            .get(id)
+            .and_then(|stop| stop.aside.clone());
+        if let Some(aside) = aside
+            && !stopped
+        {
+            let own = aside.turn.is_none() || aside.turn == turn.turn_id;
+            // 版の切り替えの一時停止で止めたなら、更新のあとも、枠が戻るのを待つ。
+            let paused = interrupted && lock(&self.dot_workers).asks(id);
+            if paused || (own && !interrupted && !turn.is_error) {
+                self.end_aside(id);
+                return;
+            }
+            // 裏の作業のあとに CLI が自分で始めたターン。
+            if !own && !interrupted && !turn.is_error {
+                return;
+            }
         }
         if !stopped || interrupted {
             self.drop_limit_stop(id);
@@ -525,7 +549,7 @@ impl Service {
 
     /// 枠が戻るのを待つ会話に、続きの頼みを添えずに Deck の知らせ `text` を渡す。添えないわけが、続きを別の会話が先に進めて
     /// いるなど、今は頼まないだけ（[`Self::limited_elsewhere`]）なら、知らせのあとも待たせる（#1793）。待たせるなら
-    /// `true`。渡せなければ [`Self::cancel_aside`]。
+    /// `true`。渡した結果は [`Self::note_aside_sent`] に伝える。
     pub(super) fn begin_aside(&self, session: &SessionId, text: &str) -> bool {
         if !leaves_the_work_going(text)
             || !self.limit_waits(session)
@@ -539,15 +563,32 @@ impl Service {
         let later = open_tracks(&state, session).is_some_and(|tracks| {
             adopted(&tracks) && self.limited_elsewhere(&state, &tracks, session)
         });
+        let aside = Aside {
+            text: text.trim().to_string(),
+            at: self.clock.now(),
+            turn: None,
+        };
         later
             && lock(&self.limit_resumes).change(session, |stop| {
-                stop.aside = Some(text.trim().to_string());
+                stop.aside = Some(aside);
+                stop.reopened = false;
             })
     }
 
-    /// 知らせを渡せなかった。
-    pub(super) fn cancel_aside(&self, session: &SessionId) {
-        lock(&self.limit_resumes).change(session, |stop| stop.aside = None);
+    /// [`Self::begin_aside`] の知らせを渡した結果。渡せなければ、印を外す。
+    pub(super) fn note_aside_sent(
+        &self,
+        session: &SessionId,
+        sent: &Result<SendOutcome, AgentError>,
+    ) {
+        lock(&self.limit_resumes).change(session, |stop| match sent {
+            Ok(outcome) => {
+                if let Some(aside) = &mut stop.aside {
+                    aside.turn = outcome.turn_id.clone();
+                }
+            }
+            Err(_) => stop.aside = None,
+        });
     }
 
     /// 続きの頼みを添えずに渡した知らせへの返事が終わった。枠が戻るのを待つほうへ戻す。知らせに答えていたのでなければ
@@ -560,7 +601,7 @@ impl Service {
             return false;
         };
         let others = |m: &ConversationMessage| {
-            m.role == MessageRole::User && moves_on(m) && !m.text().contains(aside.as_str())
+            m.role == MessageRole::User && moves_on(m) && !m.text().contains(&aside.text)
         };
         let read = self
             .said_after(id, stop.seq.unwrap_or(0), others)
@@ -908,11 +949,7 @@ impl Service {
         tracks: &[&Track],
     ) -> Result<bool, ApiError> {
         let id = &session.id;
-        let answering = {
-            let resumes = lock(&self.limit_resumes);
-            resumes.get(id).is_some_and(|stop| stop.aside.is_some())
-        };
-        if answering || self.limited_elsewhere(state, tracks, id) {
+        if self.limited_elsewhere(state, tracks, id) {
             return Ok(false);
         }
         // 版の切り替えの続きを、もう頼んであるか、止まったことを見る回がまだ来ていない。
@@ -948,6 +985,17 @@ impl Service {
             None => session_busy(session.state),
         };
         if busy {
+            return Ok(false);
+        }
+        let answering = lock(&self.limit_resumes)
+            .get(id)
+            .and_then(|stop| stop.aside.as_ref().map(|aside| aside.at));
+        if let Some(at) = answering {
+            // 渡した直後は、まだ待機中に見えることがある。返事の終わりを取り逃していたら、ここで待つほうへ戻す。
+            let missed = at.secs_until(self.clock.now()) >= TRY_EVERY_SECS;
+            if missed && !session_busy(session.state) {
+                self.end_aside(id);
+            }
             return Ok(false);
         }
         if !runtime.can_run_now(id) {
