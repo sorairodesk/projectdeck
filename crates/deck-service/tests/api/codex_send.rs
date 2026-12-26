@@ -25,7 +25,7 @@ fn row(text: &str, state: Option<&str>) -> (String, Option<String>) {
 
 impl World {
     /// `turn/start` で渡った本文。
-    fn turns(&self) -> Vec<String> {
+    pub(crate) fn turns(&self) -> Vec<String> {
         let frames = self.sent();
         let turns = frames.iter().filter(|f| f["method"] == "turn/start");
         turns
@@ -110,7 +110,7 @@ impl Deck {
     }
 
     /// 時間がたっても、何も起きないことを確かめる前に回す。
-    fn idle_for_minutes(&self) {
+    pub(crate) fn idle_for_minutes(&self) {
         for _ in 0..4 {
             self.h.advance(60);
             self.h.service.pump_runtime();
@@ -119,7 +119,7 @@ impl Deck {
         self.h.service.pump_runtime();
     }
 
-    fn rows(&self, id: &SessionId) -> Rows {
+    pub(crate) fn rows(&self, id: &SessionId) -> Rows {
         let rows = self.h.service.session_queue(id).unwrap().messages;
         rows.into_iter().map(|row| (row.text, row.state)).collect()
     }

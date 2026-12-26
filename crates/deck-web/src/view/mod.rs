@@ -14,6 +14,7 @@ mod bot_pane;
 mod checkpoint;
 mod choices;
 mod cloud;
+mod codex;
 mod composer;
 mod day_break;
 mod devices;

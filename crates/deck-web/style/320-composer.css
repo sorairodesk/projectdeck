@@ -35,6 +35,7 @@
 /* 「今すぐ伝える」（#487）の確かめ。今の手を止めるので、押したあとにもう一度聞く */
 .tell-now { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5); color: var(--ink); background: var(--danger-fill); border: var(--border-plate) solid var(--danger); border-radius: var(--radius-control); }
 .tell-now p { margin: 0; }
+.tell-now ul { display: grid; gap: var(--space-2); padding-inline-start: 1.2em; list-style: disc; }
 /* スレッドの送る欄。送れなかった知らせを入力欄の下に出す */
 .composer-stack { display: grid; gap: var(--space-4); max-width: var(--width-read); }
 /* スマホ幅では、キーボードが出ても会話が見えるよう、伸ばす上限を低くする */

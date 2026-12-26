@@ -150,6 +150,16 @@ pub async fn interrupt_session(session: &SessionId) -> Result<SessionResponse, C
     .await
 }
 
+/// 会話を終わらせる（`POST /v2/sessions/{session}/close`）。もう一度頼んでも、終わった会話はそのまま返る。
+pub async fn close_session(session: &SessionId) -> Result<SessionResponse, ClientError> {
+    json_call(
+        "POST",
+        &route::api_path(SessionRoute::CloseSession, &[&session.0]),
+        None,
+    )
+    .await
+}
+
 /// worktree の変更は git を何度か動かすので、ふつうの要求より長く待つ。
 const DIFF_TIMEOUT_MS: u32 = 60_000;
 

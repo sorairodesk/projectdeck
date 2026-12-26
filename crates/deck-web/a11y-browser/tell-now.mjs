@@ -8,7 +8,7 @@
 // 付かないこと、割り込めなかったときと届いたか分からないときの見せ方、キーボードの焦点、狭い画面、axe の
 // 違反がないこと。断られた文と、届いたか分からない文を、もう一度送れること（#90）。Codex に渡らなかった
 // 確認の答えの知らせが、閉じるまで残ること。応答を受け取れなかった答えは、届いたかを確かめて言うこと。後から増えた「許可」は、
-// すぐには押せないこと（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
+// すぐには押せないこと（#90）。Codex の会話を、確かめてから1回だけ終わらせること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -53,11 +53,13 @@ async function main() {
     const errors = [];
     const sent = [];
     const resent = [];
+    const closed = [];
     // 途中で変えられる、セッションの今の状態。`hold` は順番待ちを渡せないわけ、`limit` は枠が戻るのを待つ会話の印、
     // `paused` は更新のために止めた時刻、`stops` は「稼働状況」の一覧、`mark` は順番待ちの文に付いた印、`resends` は
     // 「もう一度送る」への答えを順に並べたもの（省くと、受け付けて印を外す。関数なら、それが答える）、`cards` は開いている
-    // 判断待ち（省くと、見本のまま）。
-    const now = { state, provider: undefined, mark: {}, resends: [], hold: undefined, limit: undefined, paused: undefined, stops: [], ...waits };
+    // 判断待ち（省くと、見本のまま）、`codex` は状態の全体に付く Codex の欄、`closes` は「終わらせる」への答えを順に並べた
+    // もの（省くと、終わる途中に入る。関数なら、それが答える）。
+    const now = { state, provider: undefined, mark: {}, resends: [], hold: undefined, limit: undefined, paused: undefined, stops: [], codex: undefined, closes: [], ...waits };
     page.on("pageerror", (error) => errors.push(String(error)));
     const own = (session) => {
       session.ownership = { kind: "owned", data: { pid: 1 } };
@@ -71,8 +73,24 @@ async function main() {
       const snapshot = await response.json();
       snapshot.sessions.filter(({ id }) => id === SESSION).forEach(own);
       if (now.cards) snapshot.attention = now.cards;
+      if (now.codex) snapshot.codex = now.codex;
       snapshot.limit_waits = now.limit ? [{ session: SESSION, ...now.limit }] : [];
       await route.fulfill({ response, json: snapshot });
+    });
+    const one = async (route) => {
+      const response = await route.fetch({ url: `${base}/v2/sessions/${SESSION}`, method: "GET" });
+      const body = await response.json();
+      own(body.session);
+      await route.fulfill({ response, json: body });
+    };
+    await page.route(new RegExp(`/v2/sessions/${SESSION}$`), one);
+    await page.route(new RegExp(`/v2/sessions/${SESSION}/close$`), async (route) => {
+      closed.push(route.request().method());
+      const answer = now.closes.shift();
+      if (typeof answer === "function") return answer(route);
+      if (answer) return route.fulfill(answer);
+      now.state = "interrupted";
+      return one(route);
     });
     await page.route(new RegExp(`/v2/sessions/${SESSION}/queue`), (route) =>
       route.fulfill({ json: { messages: [{ id: "q1", text: WAITING, queued_at: "2026-12-24T00:00:00Z", ...now.mark }], hold: now.hold } }),
@@ -94,17 +112,25 @@ async function main() {
       return answer === "offline" ? route.abort("internetdisconnected") : route.fulfill(answer);
     });
     await page.goto(`${base}/web/?theme=${theme}${at ?? `#/sessions/${SESSION}`}`);
-    if (at) return { page, errors, sent, resent, now };
-    const field = page.getByRole("textbox", { name: "Claude に送る文" });
+    if (at) return { page, errors, sent, resent, closed, now };
+    const field = page.getByRole("textbox", { name: now.provider === "codex" ? "Codex に送る文" : "Claude に送る文" });
     await field.waitFor();
     await page.getByText(WAITING).waitFor();
-    return { page, field, errors, sent, resent, now };
+    return { page, field, errors, sent, resent, closed, now };
   }
 
   const tell = ({ page }) => page.locator('[data-ui="tell-now"]');
   const confirm = ({ page }) => page.locator('[data-ui="tell-now-confirm"]');
+  const end = ({ page }) => page.locator('[data-ui="codex-close"]');
+  const ending = ({ page }) => page.locator('[data-ui="codex-close-confirm"]');
   const button = (at, name) => at.getByRole("button", { name, exact: true });
   const focused = (at) => at.evaluate((el) => el === document.activeElement);
+  /// 上に何も重ならず、そのまま押せる所にあるか。
+  const clear = (at) =>
+    at.evaluate((el) => {
+      const { left, top, width, height } = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+    });
   const settled = async (check, what) => {
     for (let n = 0; n < 100; n += 1) {
       if (await check()) return;
@@ -557,6 +583,95 @@ async function main() {
       assert.deepEqual(at.sent, []);
       assert.deepEqual(at.errors, []);
     },
+    async "Codex の会話は、確かめてから1回だけ終わらせ、終わる途中は送れないと言う"() {
+      let release;
+      const held = new Promise((done) => (release = done));
+      // 前のプロセスが残っていると断られても、終わる途中に入っていれば、失敗と言わない。
+      const slow = async (route) => {
+        await held;
+        await route.fulfill({ status: 409, json: { kind: "conflict", message: "前のプロセスがまだ残っている" } });
+      };
+      const at = await open(codex({}, { closes: [slow] }));
+      at.now.state = "working";
+      await refresh(at);
+      await shows(at, "session-codex", /^Codex の会話です。/);
+      await at.page.locator('[data-ui="session-facts"]').getByText(/^Codex・/).waitFor();
+      await button(at.page, "中断").waitFor();
+      assert.equal(await tell(at).count(), 0, "割り込めないのに「今すぐ伝える」が出た");
+      // 続けて2度押しても、確かめを出すだけにする。
+      await end(at).dblclick();
+      await ending(at).getByText(/^今の作業は途中で止まり/).waitFor();
+      assert.equal(await end(at).getAttribute("aria-expanded"), "true");
+      assert.deepEqual(at.closed, [], "確かめる前に終わらせた");
+      await sound(at, "終わらせる確かめ");
+      await photo(at, "codex-close-dark");
+      const go = button(ending(at), "終わらせる");
+      await go.dblclick();
+      await settled(() => go.isDisabled(), "頼んでいる間、押せない状態");
+      assert.ok(await end(at).isDisabled(), "頼んでいる間に、もう一度押せる");
+      at.now.state = "interrupted";
+      release();
+      await refresh(at);
+      await chip(at, "終わらせている途中");
+      const why = at.page.getByText("この会話は、終わらせている途中なので、送れません。");
+      await why.waitFor();
+      await ending(at).waitFor({ state: "detached" });
+      await settled(() => focused(why), "焦点が、わけの行にある状態");
+      assert.equal(await at.page.getByText(/終わらせられませんでした/).count(), 0);
+      assert.equal(await end(at).count(), 0);
+      assert.equal(await at.page.locator('[data-ui="session-codex"]').count(), 0);
+      assert.ok(await at.field.isDisabled(), "終わる途中なのに書ける");
+      assert.deepEqual(at.closed, ["POST"]);
+      await photo(at, "codex-ending");
+      assert.deepEqual(at.errors, []);
+    },
+    async "終わらせるのをやめても、断られても、会話はそのまま"() {
+      const refused = { status: 500, json: { kind: "internal", message: "保存できない <b>x</b>" } };
+      const at = await open(codex({}, { closes: [refused] }));
+      await end(at).focus();
+      await at.page.keyboard.press("Enter");
+      await ending(at).waitFor();
+      assert.equal(await ending(at).getByText(/途中で止まり/).count(), 0, "手が空いているのに、作業が止まると言った");
+      await button(ending(at), "やめる").focus();
+      await at.page.keyboard.press("Enter");
+      await ending(at).waitFor({ state: "detached" });
+      assert.ok(await focused(end(at)), "焦点が押したボタンに戻らない");
+      assert.deepEqual(at.closed, []);
+      await at.page.keyboard.press("Enter");
+      const go = button(ending(at), "終わらせる");
+      await go.focus();
+      await at.page.keyboard.press("Enter");
+      await ending(at).getByRole("alert").getByText("終わらせられませんでした：保存できない <b>x</b>").waitFor();
+      await settled(() => focused(go), "焦点が「終わらせる」に戻った状態");
+      await go.click();
+      await settled(() => at.closed.length === 2, "もう一度頼んだ状態");
+      await refresh(at);
+      await ending(at).waitFor({ state: "detached" });
+      assert.deepEqual(at.errors, []);
+    },
+    async "終わらせる確かめは、スマホの幅でもはみ出さずに押せる"() {
+      const at = await open({ mobile: true, theme: "light", state: "waiting_permission", waits: { provider: "codex" } });
+      await end(at).tap();
+      const go = button(ending(at), "終わらせる");
+      await go.waitFor();
+      await sound(at, "狭い画面の終わらせる確かめ");
+      await settled(() => clear(go), "「終わらせる」が見えている状態");
+      await photo(at, "codex-close-mobile-light");
+      await go.tap();
+      await settled(() => at.closed.length === 1, "終わらせた状態");
+      assert.deepEqual(at.errors, []);
+    },
+    async "前の Codex が残っていて続けられない Claude の会話は、そのわけを言う"() {
+      const at = await open({ state: "idle", waits: { codex: { guards: [{ session: "gone", ending: false }], held: [SESSION] } } });
+      await shows(at, "session-held", /^この会話の作業フォルダを使っていた Codex が/);
+      assert.equal(await end(at).count(), 0, "Claude に「この会話を終わらせる」が出た");
+      assert.equal(await at.page.locator('[data-ui="session-codex"]').count(), 0);
+      await photo(at, "codex-held");
+      at.now.codex = { guards: [] };
+      await refresh(at);
+      await at.page.locator('[data-ui="session-held"]').waitFor({ state: "detached" });
+      assert.deepEqual(at.errors, []);
+    },
     async "許可を待っている間は出さない"() {
       const at = await open({ state: "waiting_permission" });
       await at.field.fill(TEXT);
@@ -572,12 +687,7 @@ async function main() {
       await sound(at, "狭い画面");
       // 下のタブに隠れず、そのまま押せる。
       const go = button(confirm(at), "今の手を止めて伝える");
-      const clear = () =>
-        go.evaluate((el) => {
-          const { left, top, width, height } = el.getBoundingClientRect();
-          return el.contains(document.elementFromPoint(left + width / 2, top + height / 2));
-        });
-      await settled(clear, "確かめのボタンが見えている状態");
+      await settled(() => clear(go), "確かめのボタンが見えている状態");
       await at.page.screenshot({ path: path.join(SHOTS, "confirm-mobile-light.png") });
       await button(confirm(at), "今の手を止めて伝える").tap();
       await settled(() => at.sent.length === 1, "送った状態");
