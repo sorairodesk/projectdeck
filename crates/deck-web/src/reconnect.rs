@@ -63,7 +63,7 @@ pub const SETTLE_MS: f64 = 500.0;
 /// 1回だけ頼む。
 #[derive(Debug, Default)]
 pub struct CatchUp {
-    /// 1度でも全体を取れたか。滞りなく取れた最初の1回は、画面もこれから読むので数えない。
+    /// 1度でも全体を取れたか。滞りなく取れた最初の1回は、画面もほぼ同時に読むので数えない。
     started: bool,
     lost: bool,
     threads: bool,
@@ -110,7 +110,8 @@ impl CatchUp {
 
     /// つながってからも、前に頼んでからも [`SETTLE_MS`] たっていて、頼むものがあれば返す。返したものは消える。
     pub fn take(&mut self, now_ms: f64) -> Option<Reread> {
-        let calm = |since: f64| now_ms - since >= SETTLE_MS;
+        // 端末の時計が戻ったときは、待ち続けない。
+        let calm = |since: f64| now_ms < since || now_ms - since >= SETTLE_MS;
         let settled = self.online_since.is_some_and(calm) && self.asked_at.is_none_or(calm);
         if !settled || !(self.lost || self.threads) {
             return None;
@@ -213,6 +214,15 @@ mod tests {
         assert_eq!(catch_up.take(20_100.0), None);
         assert_eq!(catch_up.take(20_500.0), THREADS);
         assert_eq!(catch_up.take(30_000.0), None);
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_hold_the_reread() {
+        let mut catch_up = running();
+        catch_up.thread_event();
+        assert_eq!(catch_up.take(3_600_000.0), THREADS);
+        catch_up.thread_event();
+        assert_eq!(catch_up.take(1_000.0), THREADS);
     }
 
     #[test]

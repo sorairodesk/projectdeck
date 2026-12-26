@@ -996,8 +996,8 @@ async function forwardTargets({ fresh }, base, gaps) {
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     return true;
   });
-  // 権限の確認は、取り消せる間がなく、すぐ送る。
-  const permissions = both(asPermission);
+  // 権限の確認は、取り消せる間がなく、すぐ送る。まとめて答えられるのは、中身も問いの文も同じものだけ（#1894）。
+  const permissions = both((item) => ({ ...asPermission(item), ask: "Bash の実行を許可しますか", risk: undefined }));
   await run(
     "権限の確認を送っている間に、別の似たものが来た",
     [PAIR.from, PAIR.to],

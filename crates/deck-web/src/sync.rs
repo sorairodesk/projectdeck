@@ -322,11 +322,15 @@ async fn run(
                 *stream.borrow_mut() = Some(opened);
                 // 取り直しの合図、モードの変更、開き直しのきっかけ、黙って死んだ接続のどれかを待つ。
                 wait_for(|| {
-                    liveness.reread(shared);
-                    resync.get()
+                    let reopen = resync.get()
                         || shared.mode.get_untracked().mode != opened_with
                         || liveness.woken()
-                        || liveness.stale()
+                        || liveness.stale();
+                    // 開き直すなら、読み直しは、つながったあとの1回にまとめる。
+                    if !reopen {
+                        liveness.reread(shared);
+                    }
+                    reopen
                 })
                 .await;
                 need_state = resync.get();
@@ -392,7 +396,9 @@ fn on_notice(
                     | DeckEvent::ThreadSessionStarted(_)
             ) {
                 liveness.catch_up.borrow_mut().thread_event();
-                liveness.reread(shared);
+                if !resync.get() {
+                    liveness.reread(shared);
+                }
             }
             // 途中経過の文字は版を進めずに届くので、版を見る前に渡す。
             shared.chat.maybe_update(|chat| chat.apply(&event.event));

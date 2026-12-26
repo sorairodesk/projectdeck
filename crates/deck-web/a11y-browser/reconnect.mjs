@@ -218,6 +218,7 @@ async function main() {
       await at.page.waitForTimeout(CALM_MS);
       assert.equal(await at.page.locator("main .notice-error").count(), 0, "失敗の知らせが残った");
       assert.equal(count(at, path), 1, "1回のつながり直しで、スレッドを1度だけ取り直す");
+      assert.equal(count(at, "/v2/coordinators"), 1, "bot の一覧も1度だけ読む");
       await finish(at);
     },
     async "切れている間に開いた一覧は、つながり直すと出る"() {
