@@ -1255,6 +1255,50 @@
       ],
       "type": "string"
     },
+    "CodexGuard": {
+      "description": "まだ終わったと確かめられない Codex。",
+      "properties": {
+        "ending": {
+          "description": "今の起動の、終わらせている途中（少し待てば消える）。偽なら前の起動の残り（PC を再起動すると確かめられる）。",
+          "type": "boolean"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session",
+        "ending"
+      ],
+      "type": "object"
+    },
+    "CodexView": {
+      "description": "設定で Codex を入れたか、前の Codex が残っているかもしれない Deck だけが返す。",
+      "properties": {
+        "guards": {
+          "description": "まだ終わったと確かめられない Codex の会話。",
+          "items": {
+            "$ref": "#/$defs/CodexGuard"
+          },
+          "type": "array"
+        },
+        "held": {
+          "description": "続きか発言が待っているのに、その作業フォルダを使うので起こせない Claude の会話。",
+          "items": {
+            "$ref": "#/$defs/SessionId"
+          },
+          "type": "array"
+        },
+        "refused": {
+          "description": "この Deck で Codex を使えないわけ（画面に出せる文）。なければ使える。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Column": {
       "description": "カンバンの列。",
       "oneOf": [
@@ -3390,6 +3434,17 @@
         "$ref": "#/$defs/WorkBinding"
       },
       "type": "array"
+    },
+    "codex": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CodexView"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Codex を使えるかと、まだ残っているかもしれない Codex（#90）。設定も残りもなければ省く。出来事では届かないので、\n`said` と同じく全体を取り直したときに変わる。Swift の型には書き出さない（アプリはまだ使わない）。"
     },
     "dot_approvals": {
       "description": "dot の書き込みを「手動」にした企画の設定。すべて「自動」の企画は入らない。",

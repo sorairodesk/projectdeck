@@ -104,6 +104,7 @@ impl Service {
             said,
             steps,
             limit_waits,
+            codex: None,
         })
     }
 

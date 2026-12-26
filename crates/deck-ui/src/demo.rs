@@ -247,6 +247,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         said: vec![],
         steps: vec![],
         limit_waits: vec![],
+        codex: None,
     }
 }
 
