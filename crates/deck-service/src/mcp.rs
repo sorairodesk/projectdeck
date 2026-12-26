@@ -60,6 +60,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use deck_api::*;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 
@@ -763,6 +765,103 @@ fn invalid_argument(message: &str) -> ApiError {
     }
 }
 
+/// `deck_state` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateArgs {
+    include_done: Option<bool>,
+    sections: Option<Vec<String>>,
+    project: Option<String>,
+}
+
+/// `deck_work` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkArgs {
+    project: String,
+    repo: String,
+    issue: u32,
+}
+
+/// `read_session` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadSessionArgs {
+    session: String,
+    limit: Option<u32>,
+    before: Option<u32>,
+}
+
+/// `read_dot` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadDotArgs {
+    dot: String,
+    limit: Option<u32>,
+}
+
+/// `send_to_dot` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendToDotArgs {
+    dot: Option<String>,
+    project: Option<String>,
+    text: String,
+}
+
+/// 道具 `tool` の引数を読む。引数なし（null）は `{}` と同じ。形が違えば、違うところと正しい形を返す
+/// （黙って捨てると、呼び手は絞り込みが効いたと思い込み、直せない。#1816）。
+fn read_args<T: DeserializeOwned>(tool: &str, arguments: &Value) -> Result<T, ApiError> {
+    let read = match arguments {
+        Value::Null => T::deserialize(&json!({})),
+        // 配列は並びの順に読めてしまうので、名前の付いた引数だけを受ける。
+        Value::Object(_) => T::deserialize(arguments),
+        _ => Err(serde::de::Error::custom("引数は名前の付いた object にする")),
+    };
+    read.map_err(|error| {
+        let shape = shape(tool);
+        invalid_argument(&format!("引数が正しくない: {error}。使える引数：{shape}"))
+    })
+}
+
+/// 道具の定義（`inputSchema`）から作る、引数の名前と形の一覧。
+fn shape(tool: &str) -> String {
+    let (dot, duet) = (tools(), duet_tools());
+    let mut all = [&dot, &duet]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten();
+    let Some(schema) = all.find(|t| t["name"] == tool).map(|t| &t["inputSchema"]) else {
+        return "なし".into();
+    };
+    let required = schema["required"].as_array();
+    let argument = |(name, property): (&String, &Value)| {
+        let kind = |of: &Value| match of["type"].as_str() {
+            Some("string") => "文字列",
+            Some("integer") => "整数",
+            Some("boolean") => "true か false",
+            Some("array") => "配列",
+            _ => "値",
+        };
+        let mut form = kind(property).to_string();
+        let items = &property["items"];
+        if items.is_object() {
+            form = format!("{}の配列", kind(items));
+        }
+        let choices = items["enum"].as_array().into_iter().flatten();
+        let choices: Vec<&str> = choices.filter_map(Value::as_str).collect();
+        if !choices.is_empty() {
+            form = format!("{form}で {} のどれか", choices.join("・"));
+        }
+        if required.is_some_and(|list| list.iter().any(|n| n == name)) {
+            form.push_str("、必ず要る");
+        }
+        format!("{name}（{form}）")
+    };
+    let properties = schema["properties"].as_object().into_iter().flatten();
+    properties.map(argument).collect::<Vec<_>>().join("、")
+}
+
 /// 窓口のツールを呼ぶ。`from` は Deck の MCP 窓口の送り手の名前（手元の窓口なら `None`）。
 pub(crate) fn duet_call(
     service: &Arc<Service>,
@@ -788,25 +887,23 @@ pub(crate) fn duet_call(
         "deck_work" => work_tool(service, &all, arguments),
         "list_dots" => list_dots(service),
         "read_dot" => {
-            let dot = arguments["dot"]
-                .as_str()
-                .ok_or_else(|| invalid_argument("dot を指定する"))?;
-            let limit = arguments["limit"].as_u64().map_or(READ_DOT_DEFAULT, |n| {
-                n.clamp(1, u64::from(READ_DOT_MAX)) as u32
-            });
-            read_dot(service, &CoordinatorId(dot.into()), limit)
+            let args: ReadDotArgs = read_args(name, arguments)?;
+            let limit = args
+                .limit
+                .map_or(READ_DOT_DEFAULT, |n| n.clamp(1, READ_DOT_MAX));
+            read_dot(service, &CoordinatorId(args.dot), limit)
         }
         "send_to_dot" => {
-            let text = arguments["text"].as_str().unwrap_or_default();
-            if text.trim().is_empty() {
+            let args: SendToDotArgs = read_args(name, arguments)?;
+            if args.text.trim().is_empty() {
                 return Err(invalid_argument("text が空"));
             }
-            let target = match (arguments["dot"].as_str(), arguments["project"].as_str()) {
-                (Some(dot), None) => DuetTarget::Dot(CoordinatorId(dot.into())),
-                (None, Some(project)) => DuetTarget::Project(ProjectId(project.into())),
+            let target = match (args.dot, args.project) {
+                (Some(dot), None) => DuetTarget::Dot(CoordinatorId(dot)),
+                (None, Some(project)) => DuetTarget::Project(ProjectId(project)),
                 _ => return Err(invalid_argument("dot か project のどちらか1つを指定する")),
             };
-            let sent = service.send_from_duet(&target, text, from)?;
+            let sent = service.send_from_duet(&target, &args.text, from)?;
             Ok(json!({
                 "dot": sent.dot,
                 "session": sent.outcome.session,
@@ -958,21 +1055,15 @@ fn call(
         }
         "deck_work" => work_tool(service, &in_scope, arguments),
         "read_session" => {
-            let session = arguments["session"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ApiError {
-                    hint: None,
-                    kind: ApiErrorKind::Invalid,
-                    message: "session を指定する".into(),
-                    approval_kind: None,
-                })?;
-            let number = |key: &str| arguments[key].as_u64().and_then(|n| u32::try_from(n).ok());
+            let args: ReadSessionArgs = read_args(name, arguments)?;
+            if args.session.is_empty() {
+                return Err(invalid_argument("session を指定する"));
+            }
             service.dot_read_session(
                 coordinator,
-                &SessionId(session.into()),
-                number("limit"),
-                number("before"),
+                &SessionId(args.session),
+                args.limit,
+                args.before,
             )
         }
         "read_slack" => service.dot_read_slack(coordinator, arguments),
@@ -1053,21 +1144,12 @@ fn work_tool(
     in_scope: &dyn Fn(&ProjectId) -> bool,
     arguments: &Value,
 ) -> Result<Value, ApiError> {
-    let invalid = || ApiError {
-        hint: None,
-        kind: ApiErrorKind::Invalid,
-        message: "project、repo（owner/name）、issue を指定する".into(),
-        approval_kind: None,
-    };
-    let project = ProjectId(arguments["project"].as_str().ok_or_else(invalid)?.into());
-    let (owner, repo) = arguments["repo"]
-        .as_str()
-        .and_then(|repo| repo.split_once('/'))
-        .ok_or_else(invalid)?;
-    let issue = arguments["issue"]
-        .as_u64()
-        .and_then(|issue| u32::try_from(issue).ok())
-        .ok_or_else(invalid)?;
+    let args: WorkArgs = read_args("deck_work", arguments)?;
+    let project = ProjectId(args.project);
+    let (owner, repo) = args
+        .repo
+        .split_once('/')
+        .ok_or_else(|| invalid_argument("repo は owner/name の形で指定する"))?;
     if !in_scope(&project) {
         return Err(ApiError {
             hint: None,
@@ -1082,7 +1164,7 @@ fn work_tool(
             owner: owner.into(),
             name: repo.into(),
         },
-        issue: IssueNumber(issue),
+        issue: IssueNumber(args.issue),
     };
     let snapshot = service.snapshot()?;
     if let Some(stored) = snapshot.works.iter().find(|w| w.work == work)
@@ -1157,34 +1239,18 @@ struct StateOptions {
 
 impl StateOptions {
     fn from_arguments(arguments: &Value) -> Result<Self, ApiError> {
-        let sections = match &arguments["sections"] {
-            Value::Null => None,
-            Value::Array(items) => {
-                let mut sections = Vec::new();
-                for item in items {
-                    let name = item
-                        .as_str()
-                        .filter(|name| STATE_SECTIONS.contains(name))
-                        .ok_or_else(|| {
-                            invalid_argument(&format!(
-                                "sections に使えるのは {} のどれか",
-                                STATE_SECTIONS.join("、")
-                            ))
-                        })?;
-                    sections.push(name.to_string());
-                }
-                Some(sections)
-            }
-            _ => return Err(invalid_argument("sections は文字列の配列にする")),
-        };
-        let project = arguments["project"]
-            .as_str()
-            .filter(|p| !p.is_empty())
-            .map(|p| ProjectId(p.into()));
+        let args: StateArgs = read_args("deck_state", arguments)?;
+        let known = |name: &String| STATE_SECTIONS.contains(&name.as_str());
+        if !args.sections.iter().flatten().all(known) {
+            return Err(invalid_argument(&format!(
+                "sections に使えるのは {} のどれか",
+                STATE_SECTIONS.join("、")
+            )));
+        }
         Ok(Self {
-            include_done: arguments["include_done"].as_bool().unwrap_or(false),
-            sections,
-            project,
+            include_done: args.include_done.unwrap_or(false),
+            sections: args.sections,
+            project: args.project.filter(|p| !p.is_empty()).map(ProjectId),
         })
     }
 

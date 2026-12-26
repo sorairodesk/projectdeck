@@ -1,11 +1,12 @@
 //! 統括 bot の道具の GitHub への書き込みと、bot の一時停止（#1186）。どれも停止の台帳に残り、結果の分からない
-//! ものがある間は停止済みにならない。
+//! ものがある間は停止済みにならない。終わりの2つは、道具の引数の確かめ（#1816）。
 
 use serde_json::{Value, json};
 
 use crate::bot_control::pause;
 use crate::common::*;
 use crate::dot::{new_project_dot_harness, written};
+use crate::duet::{duet_mcp, duet_tool};
 
 /// 企画の dot。Issue を作るのも精査を書くのも、承認を挟まない。
 async fn auto_harness() -> (Harness, Router) {
@@ -437,4 +438,162 @@ async fn the_hourly_run_settles_the_ledger_without_a_merge_queue() {
     h.service.bot_hourly().unwrap();
     let status = h.service.bot_status().unwrap();
     assert!(status.unresolved.is_empty(), "{status:?}");
+}
+
+/// 道具の定義の引数（名前と形）。
+fn properties(tool: &Value) -> serde_json::Map<String, Value> {
+    let properties = tool["inputSchema"]["properties"].as_object();
+    properties.cloned().unwrap_or_default()
+}
+
+/// bot と Duet の窓口の道具を、名前で呼ぶ。
+async fn call(app: &Router, duet: bool, name: &str, arguments: Value) -> (bool, String) {
+    match duet {
+        true => duet_tool(app, name, arguments).await,
+        false => tool(app, "project-p", name, arguments).await,
+    }
+}
+
+/// bot と Duet の窓口の、引数を受ける道具の定義。
+async fn tools_with_arguments(app: &Router) -> Vec<(bool, Value)> {
+    let dot = mcp(app, "project-p", "tools/list", json!({})).await;
+    let duet = duet_mcp(app, "tools/list", json!({})).await;
+    let list = |reply: &Value| reply["result"]["tools"].as_array().unwrap().clone();
+    let dot = list(&dot).into_iter().map(|tool| (false, tool));
+    let duet = list(&duet).into_iter().map(|tool| (true, tool));
+    dot.chain(duet)
+        .filter(|(_, tool)| !properties(tool).is_empty())
+        .collect()
+}
+
+/// 間違った引数を黙って捨てず、違うところと正しい形を返す。引数なしは今までどおり通る（#1816）。
+#[tokio::test]
+async fn a_wrong_argument_comes_back_with_the_right_form() {
+    let (h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    for (duet, name, arguments, words) in [
+        (
+            false,
+            "deck_state",
+            json!({ "section": ["tracks"] }),
+            ["`section`", "sections（文字列の配列で sources・"],
+        ),
+        (
+            true,
+            "deck_state",
+            json!({ "include_done": "true" }),
+            ["expected a boolean", "include_done（true か false）"],
+        ),
+        (
+            false,
+            "deck_state",
+            json!(["tracks"]),
+            ["object にする", "project（文字列）"],
+        ),
+        (
+            false,
+            "deck_work",
+            json!({ "project": "p", "repo": "o/r", "number": 1 }),
+            ["`number`", "issue（整数、必ず要る）"],
+        ),
+        (
+            true,
+            "deck_work",
+            json!({ "project": "p", "repo": "r", "issue": 1 }),
+            ["owner/name", "repo"],
+        ),
+        (
+            false,
+            "read_session",
+            json!({ "limit": 5 }),
+            ["missing field `session`", "session（文字列、必ず要る）"],
+        ),
+        (
+            false,
+            "read_session",
+            json!({ "session": "s", "after": 5 }),
+            ["`after`", "before（整数）"],
+        ),
+        (
+            true,
+            "read_dot",
+            json!({ "dot": "global", "limit": "5" }),
+            ["expected u32", "limit（整数）"],
+        ),
+        (
+            true,
+            "send_to_dot",
+            json!({ "bot": "global", "text": "進めて" }),
+            ["`bot`", "dot（文字列）"],
+        ),
+    ] {
+        let (is_error, text) = call(&app, duet, name, arguments).await;
+        assert!(is_error, "{name}: {text}");
+        for word in words {
+            assert!(text.contains(word), "{name} に {word} がない: {text}");
+        }
+    }
+    assert!(h.sent().is_empty(), "間違った引数では送らない");
+    let (is_error, text) = call(&app, false, "deck_state", Value::Null).await;
+    assert!(!is_error, "{text}");
+    let empty = json!({ "sections": null, "project": "", "include_done": null });
+    let (is_error, text) = call(&app, true, "deck_state", empty).await;
+    assert!(!is_error, "{text}");
+}
+
+/// 定義に書いた引数と、受け取る引数が、名前も形も同じ。定義どおりに渡した bot を断らない（#1816）。
+#[tokio::test]
+async fn the_tools_take_exactly_the_arguments_they_describe() {
+    let (_h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    let mut read = Vec::new();
+    for (duet, tool) in tools_with_arguments(&app).await {
+        let name = tool["name"].as_str().unwrap();
+        let properties = properties(&tool);
+        let (is_error, text) = call(&app, duet, name, json!({ "no_such": 1 })).await;
+        assert!(is_error, "{name}: {text}");
+        let mut taken: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
+        assert_eq!(taken.remove(0), "no_such", "{name}: {text}");
+        taken.sort_unstable();
+        let mut described: Vec<&str> = properties.keys().map(String::as_str).collect();
+        described.sort_unstable();
+        assert_eq!(taken, described, "{name}");
+
+        // 読む道具は、引数を1つずつ、定義どおりの値と違う形の値で呼んでみる。
+        if tool["annotations"]["readOnlyHint"] != true {
+            continue;
+        }
+        read.push(name.to_string());
+        let value = |property: &Value| match property["type"].as_str().unwrap() {
+            "string" => json!("o/r"),
+            "integer" => json!(1),
+            "boolean" => json!(true),
+            "array" => json!([property["items"]["enum"][0]]),
+            other => panic!("{name}: {other}"),
+        };
+        let required = tool["inputSchema"]["required"].as_array();
+        let base: serde_json::Map<String, Value> = required
+            .into_iter()
+            .flatten()
+            .map(|key| key.as_str().unwrap().to_string())
+            .map(|key| (key.clone(), value(&properties[&key])))
+            .collect();
+        for (key, property) in &properties {
+            let mut arguments = base.clone();
+            arguments.insert(key.clone(), value(property));
+            let (_, text) = call(&app, duet, name, arguments.clone().into()).await;
+            assert!(!text.contains("引数が正しくない"), "{name} {key}: {text}");
+            arguments.insert(key.clone(), json!({ "wrong": 1 }));
+            let (is_error, text) = call(&app, duet, name, arguments.into()).await;
+            assert!(is_error, "{name} {key}: {text}");
+            assert!(text.contains("引数が正しくない"), "{name} {key}: {text}");
+        }
+    }
+    let expected = [
+        "deck_state",
+        "deck_work",
+        "read_session",
+        "deck_state",
+        "deck_work",
+        "read_dot",
+    ];
+    assert_eq!(read, expected);
 }

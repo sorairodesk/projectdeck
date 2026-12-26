@@ -244,11 +244,12 @@ async fn mcp_calls_keep_who_called_what_without_the_result() {
         &app,
         "global",
         "deck_state",
-        serde_json::json!({ "sections": ["projects"], "api_token": "s3cret-value" }),
+        serde_json::json!({ "sections": ["projects"] }),
     )
     .await;
     assert!(!is_error, "{state}");
-    let (is_error, _) = tool(&app, "global", "no_such_tool", serde_json::json!({})).await;
+    let secret = serde_json::json!({ "api_token": "s3cret-value" });
+    let (is_error, _) = tool(&app, "global", "no_such_tool", secret).await;
     assert!(is_error);
 
     let dir = tempfile::tempdir().unwrap();
@@ -277,7 +278,9 @@ async fn mcp_calls_keep_who_called_what_without_the_result() {
     let first = &page.calls[2];
     assert_eq!(first.result_chars as usize, state.chars().count());
     assert!(first.arguments.contains("projects"), "{}", first.arguments);
-    assert!(!first.arguments.contains("s3cret"), "{}", first.arguments);
+    let unknown = &page.calls[1].arguments;
+    assert!(unknown.contains("api_token"), "{unknown}");
+    assert!(!unknown.contains("s3cret"), "{unknown}");
     assert!(page.calls[1].error.is_some());
     // 返却の中身は残さない。
     let text = serde_json::to_string(&page).unwrap();
