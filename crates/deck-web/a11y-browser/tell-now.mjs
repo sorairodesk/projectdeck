@@ -152,6 +152,17 @@ async function main() {
     throw new Error(`${what}にならない`);
   };
 
+  /// 前に押した所の近くを続けて押すと、ブラウザは2度押しの2つ目と数え、画面はそれを受けない。読んでから押す人と同じに
+  /// 間を空ける。返すのは、この後に押した回の数え方を読む関数。
+  async function apart({ page }) {
+    await page.waitForTimeout(1_000);
+    await page.evaluate(() => {
+      window.presses = [];
+      document.addEventListener("click", (event) => window.presses.push(event.detail), true);
+    });
+    return () => page.evaluate(() => window.presses.join("、"));
+  }
+
   /// 確かめの欄の axe の違反と、画面の横のはみ出しがないことを見る。
   async function sound({ page }, what) {
     const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
@@ -675,8 +686,11 @@ async function main() {
       await sound(at, "狭い画面の終わらせる確かめ");
       await settled(() => clear(go), "「終わらせる」が見えている状態");
       await photo(at, "codex-close-mobile-light");
+      const presses = await apart(at);
       await go.tap();
-      await settled(() => at.closed.length === 1, "終わらせた状態");
+      await settled(() => at.closed.length === 1, "終わらせた状態").catch(async (error) => {
+        throw new Error(`${error.message}（押した回の数え：${await presses()}）`);
+      });
       assert.deepEqual(at.errors, []);
     },
     async "前の Codex が残っていて続けられない Claude の会話は、そのわけを言う"() {
@@ -797,6 +811,7 @@ async function main() {
       await again.waitFor();
       assert.equal(await guide(at).count(), 0, "押していないのに、説明が開き直した");
       await again.tap();
+      await apart(at);
       await go.tap();
       await settled(() => at.started.length === 1, "始めた状態");
       assert.equal(at.started[0].provider, "codex");
