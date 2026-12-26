@@ -831,6 +831,7 @@ pub(super) fn track_session_ids<'a>(
 
 /// 看板のカードを作る。`state` は出さないセッションを除いたもの。
 /// `queueable` は、企画のその PR をマージキューに入れられる（キューを設定してある）か。
+/// `elsewhere` は、動いているセッションがなくてもよい Track か（クラウドで動かしている、始めるのが順番待ちにある）。
 /// `moved` は、セッションが最後に動いた時刻（[`deck_store::DeckStore::session_moved_at`] を今の版で引いたもの）。
 /// `left` は、止まりの見張り（`stall_watch.rs`）が取り残しと見た Track か。
 /// `from_body` は、Issue の本文から出した区画の見込み（[`lane_plan`]、#309）。
@@ -838,7 +839,7 @@ pub(super) fn track_cards(
     state: &StoredState,
     now: Timestamp,
     queueable: &dyn Fn(&ProjectId, &GitHubItem) -> bool,
-    cloud: &dyn Fn(&TrackId) -> bool,
+    elsewhere: &dyn Fn(&TrackId) -> bool,
     moved: &dyn Fn(&SessionId) -> Option<Timestamp>,
     left: &dyn Fn(&TrackId) -> bool,
     from_body: &HashMap<GitHubItem, Vec<String>>,
@@ -848,7 +849,7 @@ pub(super) fn track_cards(
         .tracks
         .iter()
         .map(|track| {
-            let card = track_card(track, state, &holders, now, queueable, cloud, moved);
+            let card = track_card(track, state, &holders, now, queueable, elsewhere, moved);
             // 一覧は見張りの回ごとにしか変わらないので、その後に動いたセッションがあれば赤くしない。
             let moved_lately = track_session_ids(track, &state.bindings)
                 .into_iter()
@@ -888,7 +889,7 @@ fn track_card(
     holders: &lane_lock::Holders<'_>,
     now: Timestamp,
     queueable: &dyn Fn(&ProjectId, &GitHubItem) -> bool,
-    cloud: &dyn Fn(&TrackId) -> bool,
+    elsewhere: &dyn Fn(&TrackId) -> bool,
     moved: &dyn Fn(&SessionId) -> Option<Timestamp>,
 ) -> TrackCard {
     let linked = |wanted: &GitHubItem| {
@@ -947,13 +948,14 @@ fn track_card(
         .iter()
         .any(|item| !measurement::is_measurement_ask(&item.id));
     // 作業中の列なのに、動いているセッションがない（紐づくセッションがない、またはすべて終わった・失敗した）。
-    // クラウドで動かす Track（Deck のセッションを持たない）と、PR が merge・close で済んだ Track は除く。
+    // クラウドで動かす Track（Deck のセッションを持たない）、始めるのが順番待ちにある Track、PR が merge・close で済んだ
+    // Track は除く。
     let work_done = pr
         .as_ref()
         .is_some_and(|pr| matches!(pr.state, PrState::Merged | PrState::Closed));
     let stalled = track.column == Column::InProgress
         && !work_done
-        && !cloud(&track.id)
+        && !elsewhere(&track.id)
         && sessions
             .iter()
             .all(|s| matches!(s.state, SessionState::Done | SessionState::Failed));
