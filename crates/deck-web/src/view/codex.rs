@@ -77,13 +77,7 @@ impl Closing {
                 return;
             }
             this.asking.set(false);
-            request_animation_frame(move || {
-                if let Some(note) = this.note.try_get_untracked().flatten()
-                    && focus_lost()
-                {
-                    let _ = note.focus();
-                }
-            });
+            this.focus_note();
         });
         // 指で触る端末では、下のタブに確かめのボタンが隠れるので、下まで送る。
         effect(move |_| {
@@ -92,6 +86,17 @@ impl Closing {
             }
         });
         this
+    }
+
+    /// 開いていた欄が消えて焦点がなくなったら、終わったわけの行へ移す。
+    pub fn focus_note(self) {
+        request_animation_frame(move || {
+            if let Some(note) = self.note.try_get_untracked().flatten()
+                && focus_lost()
+            {
+                let _ = note.focus();
+            }
+        });
     }
 }
 
@@ -150,7 +155,7 @@ pub fn CloseConfirm(
                 return;
             };
             let now = look_again(&id).await;
-            let lost = matches!(failure, ClientError::Offline(_));
+            let lost = matches!(failure, ClientError::Offline(_) | ClientError::Decode(_));
             let Some(failure) = codex::close_failure(&failure, lost, now.as_ref()) else {
                 return;
             };

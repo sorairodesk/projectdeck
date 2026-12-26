@@ -1662,10 +1662,14 @@ fn SessionComposer(
         Provider::Codex => Callback::new(move |()| explaining.set(true)),
     };
     // 説明を読んでいる間に使えなくなったら、説明も閉じる。
-    let offered = memo(move |_| {
-        shared
+    effect(move |_| {
+        let offered = shared
             .snapshot
-            .with(|s| codex::offer(s.as_ref().and_then(|s| s.codex.as_ref())) == Offer::Button)
+            .with(|s| codex::offer(s.as_ref().and_then(|s| s.codex.as_ref())) == Offer::Button);
+        if !offered && explaining.get_untracked() {
+            explaining.set(false);
+            closing.focus_note();
+        }
     });
     let stop_explaining = Callback::new(move |()| {
         explaining.set(false);
@@ -1742,7 +1746,7 @@ fn SessionComposer(
             on_restart=on_restart
             can_restart=can_restart
         />
-        <Show when=move || explaining.get() && outbox.with(Outbox::refused) && offered.get()>
+        <Show when=move || explaining.get() && outbox.with(Outbox::refused)>
             <StartGuide shared=shared starting=restarting pinned=true on_start=restart on_cancel=stop_explaining />
         </Show>
         <Composer

@@ -794,6 +794,9 @@ async function main() {
       await guide(at).waitFor({ state: "detached" });
       at.now.codex = {};
       await refresh(at);
+      await again.waitFor();
+      assert.equal(await guide(at).count(), 0, "押していないのに、説明が開き直した");
+      await again.tap();
       await go.tap();
       await settled(() => at.started.length === 1, "始めた状態");
       assert.equal(at.started[0].provider, "codex");
