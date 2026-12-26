@@ -48,6 +48,7 @@
 //! どちらの入口も、`tools/list` の回数と、`tools/call` の返却の大きさの見積もりを数える
 //! （`crate::mcp_usage`、`GET /v2/mcp-usage`）。
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) mod scopes;
@@ -323,7 +324,7 @@ fn tools() -> Value {
         {
             "name": "deck_state",
             "annotations": scopes::hints(true, false),
-            "description": format!("Deck の今の企画・Track・作業・判断待ち・セッションの状態と、ホストごとの空き（hosts：CPU、作業フォルダのディスクの空き、作業用のセッションの数、runner）を返す。読み取りだけ。大きいので、要る部分だけを sections と project で絞って読む。sections を省くと全部を返すが、レビューの本文などの長い文は先頭だけにする。model_suggestions（仕事の種類ごとの振り分けの提案。種類 × 実行役の実績から、採用の割合の見込みと根拠の件数を返す）は sections で名指ししたときだけ返す。{SUGGESTION_NOTE}"),
+            "description": format!("Deck の今の企画・Track・作業・判断待ち・セッションの状態と、ホストごとの空き（hosts：CPU、作業フォルダのディスクの空き、作業用のセッションの数、runner）を返す。読み取りだけ。大きいので、要る部分だけを sections と project で絞って読む。sections を省くと全部を返すが、レビューの本文などの長い文は先頭だけにする。model_suggestions（仕事の種類ごとの振り分けの提案。種類 × 実行役の実績から、採用の割合の見込みと根拠の件数を返す）は sections で名指ししたときだけ返す。{SUGGESTION_NOTE}進み具合をざっと見るだけなら sections を overview だけにする（列ごとの件数、詰まっている Track とわけ、すぐ始められる Track だけの短い要約。これも名指ししたときだけ返す）。"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -875,6 +876,7 @@ pub(crate) fn duet_call(
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &all, &options);
             service.mark_waiting_tracks(&mut summary);
+            add_overview(service, &mut summary, &all, &options)?;
             if options.wants("hosts") {
                 summary["hosts"] = hosts_summary(service, &options)?;
             }
@@ -1033,6 +1035,7 @@ fn call(
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &in_scope, &options);
             service.mark_waiting_tracks(&mut summary);
+            add_overview(service, &mut summary, &in_scope, &options)?;
             if options.wants("ideas") {
                 let in_scope = |p: &ProjectId| in_scope(p) && options.project_matches(p);
                 summary["ideas"] = ideas_summary(service, &in_scope, scope.is_none());
@@ -1208,7 +1211,7 @@ fn issue_url(work: &WorkRef) -> String {
 }
 
 /// `deck_state` で選べる部分。`ideas` は dot だけが返す。
-const STATE_SECTIONS: [&str; 11] = [
+const STATE_SECTIONS: [&str; 12] = [
     "sources",
     "projects",
     "tracks",
@@ -1220,10 +1223,27 @@ const STATE_SECTIONS: [&str; 11] = [
     "ideas",
     "hosts",
     "model_suggestions",
+    "overview",
 ];
 
-/// `sections` で名指ししたときだけ返す部分（実績の台帳を読むので、省いたときの全部には入れない）。
-const NAMED_ONLY_SECTIONS: [&str; 1] = ["model_suggestions"];
+/// `sections` で名指ししたときだけ返す部分。`model_suggestions` は実績の台帳を読むので、`overview` は全部の
+/// 中に同じ中身があるので、省いたときの全部には入れない。
+const NAMED_ONLY_SECTIONS: [&str; 2] = ["model_suggestions", "overview"];
+
+/// `overview` の `blocked` と `ready` に並べる Track の数の上限（優先度の高い順）。
+const OVERVIEW_TRACKS: usize = 20;
+
+/// `overview` の `blocked` に写す、始められないわけの印（`tracks` に付くものと同じ名前）。
+const BLOCK_MARKS: [&str; 5] = [
+    "stopped_after_failures",
+    "start_wait",
+    "waiting_for_host",
+    "waiting_for_usage_limit",
+    "waiting_for_limit_until",
+];
+
+/// `overview` だけを頼まれたときの `note`。
+const OVERVIEW_NOTE: &str = "要約。columns は Track の列ごとの件数、open_attention は開いている判断待ちの数、blocked は採用した Track のうち今は始められないものとそのわけ、ready は始められる Todo の Track（どちらも優先度の高い順。企画の設定によっては、始めるときに承認を挟む）。bots_paused が true の間は bot が停止中で、ready も始められない。Todo でどちらにもないものは、作業がもう動いているか、自動で始まるのを待っているか、受け持ちの外の Track のあとに始めるか、クラウドで進めるか、企画を外したか手元の clone がないか、始める Issue がない。auto_start_failed は自動の開始に失敗して止まったもので、わけ（tracks の auto_start）を確かめてから start_track_session で始め直す。詳しくは sections の tracks・attention・sessions で読む。";
 
 /// `sections` を省いたときに、長い文（レビューの本文、判断、キューの説明）を切る文字数。
 const BRIEF_CHARS: usize = 200;
@@ -1504,6 +1524,166 @@ fn state_summary(
         summary["codex"] = json!(CODEX_START_NOTE);
     }
     summary
+}
+
+/// `deck_state` の `overview`：列ごとの件数と、詰まり・始められるものだけの短い要約（#1815）。
+///
+/// 同じ絞り（受け持ちの範囲・企画）で作った `tracks` と `attention` から数えるので、そこで見えないものは出ない。
+/// 判断待ちは数だけにする。Track と結び付けると、クラウドの窓口で伏せる企画（`withhold_attention`）の分が分かる。
+fn overview(
+    service: &Service,
+    state: StateSnapshot,
+    in_scope: &dyn Fn(&ProjectId) -> bool,
+    options: &StateOptions,
+) -> Result<Value, ApiError> {
+    // 前の Track のうち、終わっていないもの。
+    let mut waited: HashMap<String, Vec<String>> = HashMap::new();
+    for card in &state.tracks {
+        let after = card.display.order.iter().flat_map(|order| &order.after);
+        let open = after.filter(|before| !before.done);
+        waited.insert(
+            card.track.id.0.clone(),
+            open.map(|before| before.track.0.clone()).collect(),
+        );
+    }
+    let parts = StateOptions {
+        include_done: true,
+        sections: Some(vec!["tracks".into(), "attention".into()]),
+        project: options.project.clone(),
+    };
+    let mut seen = state_summary(state, in_scope, &parts);
+    service.mark_waiting_tracks(&mut seen);
+    let open_attention = seen["attention"].as_array().map_or(0, Vec::len);
+    let mut tracks: Vec<&Value> = seen["tracks"].as_array().into_iter().flatten().collect();
+    // 優先度のない Track は後ろ。
+    tracks.sort_by_key(|track| track["priority"].as_str().unwrap_or("p9"));
+    let mut stored = crate::service::lock(&service.inner).store.state()?;
+    // 受け持ちの範囲の Track。企画の絞りで外れたものと、しまったもの（今の状態には入らない）も含む。
+    let own = stored.tracks.iter().filter(|t| in_scope(&t.project));
+    let mut own: HashSet<TrackId> = own.map(|t| t.id.clone()).collect();
+    let known: HashSet<&TrackId> = stored.tracks.iter().map(|t| &t.id).collect();
+    let mut before = stored.tracks.iter().flat_map(|t| &t.after);
+    if before.any(|before| !known.contains(before)) {
+        let soon = Timestamp::from_unix_secs(service.clock.now().unix_secs() + 1);
+        let soon = soon.ok_or_else(|| ApiError::new(ApiErrorKind::Internal, "時刻を読めない"))?;
+        let last = crate::service::lock(&service.inner)
+            .store
+            .track_columns(soon, soon)?;
+        let last = last.into_iter().filter(|t| in_scope(&t.project));
+        own.extend(last.map(|t| t.track));
+    }
+    let mut protected: HashSet<String> = HashSet::new();
+    let mut failed: HashSet<String> = HashSet::new();
+    for track in &mut stored.tracks {
+        // 前の Track がすべて終わったものは、順番のないものと同じに始められる。受け持ちの外の Track が終わったかは
+        // 出さないので、外の Track のあとに始めるものは入れない。
+        let done = waited.get(&track.id.0).is_some_and(Vec::is_empty);
+        if done && track.after.iter().all(|before| own.contains(before)) {
+            track.after.clear();
+        }
+        // 自動の開始は1回だけなので、試したあとは、bot か利用者が始めるまで動かない。
+        let tried = track.auto_start.take_if(|auto| auto.started.is_some());
+        if tried.is_some_and(|auto| auto.started.is_some_and(|started| started.error.is_some())) {
+            failed.insert(track.id.0.clone());
+        }
+        let held = |link: &TrackLink| match &link.item {
+            TrackItem::Issue(issue) => {
+                service.gate_wait(issue.repo()) == Some(StartWait::Protected)
+            }
+            TrackItem::Pr(_) | TrackItem::Doc(_) => false,
+        };
+        if track.links.iter().any(held) {
+            protected.insert(track.id.0.clone());
+        }
+    }
+    let startable: HashSet<&str> = service
+        .waiting_todo(&stored)
+        .into_values()
+        .flatten()
+        .map(|track| track.id.0.as_str())
+        .collect();
+
+    let mut columns = json!({ "idea": 0, "todo": 0, "in_progress": 0, "preview": 0, "done": 0 });
+    let (mut blocked, mut ready) = (Vec::new(), Vec::new());
+    for track in tracks {
+        let (id, column) = (
+            track["id"].as_str().unwrap_or_default(),
+            track["column"].as_str().unwrap_or_default(),
+        );
+        columns[column] = json!(columns[column].as_u64().unwrap_or(0) + 1);
+        // 採用していないものと終わったものは、数だけにする。
+        if matches!(column, "idea" | "done") {
+            continue;
+        }
+        let mut row = json!({ "id": id, "title": track["title"], "column": column });
+        if !track["priority"].is_null() {
+            row["priority"] = track["priority"].clone();
+        }
+        let mut why = serde_json::Map::new();
+        for mark in BLOCK_MARKS {
+            if !track[mark].is_null() {
+                why.insert(mark.into(), track[mark].clone());
+            }
+        }
+        let lanes = track["lane_lock"]["waiting"].as_array();
+        if let Some(lanes) = lanes.filter(|lanes| !lanes.is_empty()) {
+            let holders = lanes.iter();
+            let holders = holders.map(|h| json!({ "lane": h["lane"], "track": h["track"] }));
+            why.insert("waiting_lanes".into(), holders.collect());
+        }
+        // 前の Track を待つのは、始める前だけ。受け持ちの外の Track が終わったかは出さない。
+        let before = waited.get(id).filter(|_| column == "todo").into_iter();
+        let before: Vec<_> = before
+            .flatten()
+            .filter(|before| own.contains(&TrackId(before.to_string())))
+            .collect();
+        if !before.is_empty() {
+            why.insert("waiting_after".into(), json!(before));
+        }
+        let startable = startable.contains(id);
+        if startable && failed.contains(id) {
+            why.insert("auto_start_failed".into(), json!(true));
+        }
+        if why.is_empty() && startable && protected.contains(id) {
+            why.insert("start_wait".into(), json!(StartWait::Protected));
+        }
+        if !why.is_empty() {
+            row["why"] = why.into();
+            blocked.push(row);
+        } else if startable {
+            ready.push(row);
+        }
+    }
+    let mut value = json!({ "columns": columns, "open_attention": open_attention });
+    if !service.bot_running() {
+        value["bots_paused"] = json!(true);
+    }
+    for (name, mut rows) in [("blocked", blocked), ("ready", ready)] {
+        let omitted = rows.len().saturating_sub(OVERVIEW_TRACKS);
+        rows.truncate(OVERVIEW_TRACKS);
+        value[name] = rows.into();
+        if omitted > 0 {
+            value[format!("{name}_omitted")] = json!(omitted);
+        }
+    }
+    Ok(value)
+}
+
+/// 要約に `overview` を足す。ほかの部分を頼まれていなければ、説明も短くする。
+fn add_overview(
+    service: &Service,
+    summary: &mut Value,
+    in_scope: &dyn Fn(&ProjectId) -> bool,
+    options: &StateOptions,
+) -> Result<(), ApiError> {
+    if !options.wants("overview") {
+        return Ok(());
+    }
+    summary["overview"] = overview(service, service.snapshot()?, in_scope, options)?;
+    if options.sections.iter().flatten().all(|s| s == "overview") {
+        summary["note"] = json!(OVERVIEW_NOTE);
+    }
+    Ok(())
 }
 
 fn cut(text: &str, left: &mut usize) -> String {

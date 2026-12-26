@@ -544,7 +544,7 @@ async fn dot_provenance(h: &Harness, track: &str) -> TrackProvenance {
 }
 
 /// ID で選んだ Track のカード。
-fn card_by_id(state: &StateSnapshot, id: &str) -> TrackCard {
+pub(crate) fn card_by_id(state: &StateSnapshot, id: &str) -> TrackCard {
     state
         .tracks
         .iter()

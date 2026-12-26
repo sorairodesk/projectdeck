@@ -632,7 +632,7 @@ impl Service {
     }
 
     /// 企画ごとの、作業の始まっていない Todo の Track（知らせる順）。
-    pub(super) fn waiting_todo<'s>(
+    pub(crate) fn waiting_todo<'s>(
         &self,
         state: &'s StoredState,
     ) -> BTreeMap<&'s ProjectId, Vec<&'s Track>> {

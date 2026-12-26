@@ -1,12 +1,14 @@
 //! 統括 bot の道具の GitHub への書き込みと、bot の一時停止（#1186）。どれも停止の台帳に残り、結果の分からない
-//! ものがある間は停止済みにならない。終わりの2つは、道具の引数の確かめ（#1816）。
+//! ものがある間は停止済みにならない。後ろのほうは、道具の引数の確かめ（#1816）と、
+//! `deck_state` の短い要約（#1815）。
 
 use serde_json::{Value, json};
 
 use crate::bot_control::pause;
 use crate::common::*;
-use crate::dot::{new_project_dot_harness, written};
+use crate::dot::{card_by_id, dot_harness, new_project_dot_harness, written};
 use crate::duet::{duet_mcp, duet_tool};
+use crate::gateway::{agent_token, enable_cloud, gateway_tool};
 
 /// 企画の dot。Issue を作るのも精査を書くのも、承認を挟まない。
 async fn auto_harness() -> (Harness, Router) {
@@ -596,4 +598,237 @@ async fn the_tools_take_exactly_the_arguments_they_describe() {
         "read_dot",
     ];
     assert_eq!(read, expected);
+}
+
+/// `deck_state` を呼んだ結果。
+async fn state_of(app: &Router, dot: &str, arguments: Value) -> Value {
+    let (is_error, text) = tool(app, dot, "deck_state", arguments).await;
+    assert!(!is_error, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// `overview` の並び（`ready` か `blocked`）の Track の ID。
+fn ids(overview: &Value, list: &str) -> Vec<String> {
+    let rows = overview[list].as_array().unwrap().iter();
+    rows.map(|row| row["id"].as_str().unwrap().into()).collect()
+}
+
+/// 名指ししたときだけ、列ごとの件数と、詰まり・始められるものだけを返す（#1815）。
+#[tokio::test]
+async fn the_overview_counts_the_columns_and_names_only_what_is_blocked_or_ready() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let state = h.state().await;
+    let [first, second] = [1, 2].map(|issue| card_of(&state, issue).track.id.0);
+    // 名指ししなければ、今までの応答のまま。
+    for arguments in [Value::Null, json!({}), json!({ "sections": ["tracks"] })] {
+        let state = state_of(&app, "project-p", arguments).await;
+        assert!(state.get("overview").is_none(), "{state}");
+        assert!(state["tracks"].is_array());
+        assert!(state["note"].as_str().unwrap().contains("sources"));
+    }
+
+    let ask = json!({ "sections": ["overview"] });
+    let state = state_of(&app, "project-p", ask.clone()).await;
+    let overview = &state["overview"];
+    assert_eq!(
+        overview["columns"],
+        json!({ "idea": 0, "todo": 2, "in_progress": 0, "preview": 0, "done": 0 })
+    );
+    let mut ready = ids(overview, "ready");
+    ready.sort_unstable();
+    let mut both = [first.clone(), second.clone()];
+    both.sort_unstable();
+    assert_eq!(ready, both);
+    assert!(ids(overview, "blocked").is_empty(), "{overview}");
+    assert!(state.get("tracks").is_none() && state.get("works").is_none());
+    assert!(state["note"].as_str().unwrap().contains("columns"));
+    let full = state_of(&app, "project-p", json!({ "sections": ["tracks"] })).await;
+    assert!(state["overview"].to_string().len() < full["tracks"].to_string().len());
+
+    // 前の Track を待つものは、わけを添えて詰まりに入れる。
+    let after = SetTrackAfterRequest {
+        after: vec![TrackId(first.clone())],
+        auto_start: false,
+        prompt: None,
+        idempotency_key: key("after"),
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{second}/after"), &after).await).await;
+    let state = state_of(&app, "project-p", ask.clone()).await;
+    assert_eq!(ids(&state["overview"], "ready"), [first.as_str()]);
+    assert_eq!(ids(&state["overview"], "blocked"), [second.as_str()]);
+    let why = &state["overview"]["blocked"][0]["why"];
+    assert_eq!(why, &json!({ "waiting_after": [first] }));
+
+    // 前の Track が終われば、順番のある Track も始められるものに出る。
+    let mut ended = card_by_id(&h.state().await, &first).track.clone();
+    let before = ended.clone();
+    ended.column = Column::Done;
+    h.emit(vec![DeckEvent::TrackUpdated(ended)]);
+    let state = state_of(&app, "project-p", ask.clone()).await;
+    assert_eq!(ids(&state["overview"], "ready"), [second.as_str()]);
+    assert!(ids(&state["overview"], "blocked").is_empty(), "{state}");
+    h.emit(vec![DeckEvent::TrackUpdated(before)]);
+
+    // 区画を待つものも。作業の動いている Track は、どちらにも出さない。
+    let clear = SetTrackAfterRequest {
+        after: Vec::new(),
+        idempotency_key: key("clear"),
+        ..after
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{second}/after"), &clear).await).await;
+    for (track, status) in [(&first, "done"), (&second, "waiting")] {
+        let start = json!({ "track": track, "prompt": "進める", "lanes": ["tracks"] });
+        let started = written(&app, "start_track_session", start).await;
+        assert_eq!(started["status"], status, "{started}");
+    }
+    let state = state_of(&app, "project-p", ask).await;
+    let overview = &state["overview"];
+    assert!(ids(overview, "ready").is_empty(), "{overview}");
+    assert_eq!(ids(overview, "blocked"), [second]);
+    let lane = &overview["blocked"][0]["why"]["waiting_lanes"][0];
+    assert_eq!(lane, &json!({ "lane": "tracks", "track": first }));
+}
+
+/// 自動の開始に失敗して止まったものは、わけを付けて詰まりに出す。始めたあと会話の終わったものと、前の Track をしまった
+/// ものは、始められる（#1815）。
+#[tokio::test]
+async fn the_overview_names_what_no_longer_starts_by_itself() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let state = h.state().await;
+    let [first, second] = [1, 2].map(|issue| card_of(&state, issue).track);
+    let ask = json!({ "sections": ["overview"] });
+    let started = |error: Option<&str>| AutoStart {
+        prompt: None,
+        started: Some(AutoStarted {
+            at: at(T0),
+            session: None,
+            error: error.map(Into::into),
+        }),
+    };
+    for (error, blocked) in [(Some("作業フォルダを用意できない"), true), (None, false)]
+    {
+        let mut track = second.clone();
+        track.auto_start = Some(started(error));
+        h.emit(vec![DeckEvent::TrackUpdated(track)]);
+        let state = state_of(&app, "project-p", ask.clone()).await;
+        let overview = &state["overview"];
+        let list = if blocked { "blocked" } else { "ready" };
+        assert!(ids(overview, list).contains(&second.id.0), "{overview}");
+        if blocked {
+            let why = &overview["blocked"][0]["why"];
+            assert_eq!(why, &json!({ "auto_start_failed": true }));
+        }
+    }
+    let mut waiting = second.clone();
+    waiting.after = vec![first.id.clone()];
+    let mut archived = first;
+    archived.archived_at = Some(at(T0));
+    h.emit(vec![
+        DeckEvent::TrackUpdated(waiting),
+        DeckEvent::TrackUpdated(archived),
+    ]);
+    let state = state_of(&app, "project-p", ask).await;
+    assert_eq!(ids(&state["overview"], "ready"), [second.id.0], "{state}");
+}
+
+/// bot の停止中と、リポジトリの保護中は、始められないことが要約だけで分かる（#1815）。
+#[tokio::test]
+async fn the_overview_tells_when_nothing_can_start() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let ask = json!({ "sections": ["overview"] });
+    let state = h.state().await;
+    let [first, second] = [1, 2].map(|issue| card_of(&state, issue).track.id.0);
+    let start = json!({ "track": first, "prompt": "進める" });
+    let started = written(&app, "start_track_session", start).await;
+    assert_eq!(started["status"], "done", "{started}");
+    let session = SessionId(started["session"].as_str().unwrap().into());
+    let running = state_of(&app, "global", ask.clone()).await;
+    assert!(running["overview"].get("bots_paused").is_none());
+    assert_eq!(ids(&running["overview"], "ready"), [second.as_str()]);
+    // 動いている作業が終わったと確かめられないまま停止を取り消すと、そのリポジトリは保護される。
+    register_sessions(&h, Some(&session));
+    pause_bot(&h);
+    let paused = state_of(&app, "global", ask.clone()).await;
+    assert_eq!(paused["overview"]["bots_paused"], true, "{paused}");
+    assert_eq!(ids(&paused["overview"], "ready"), [second.as_str()]);
+
+    cancel_bot_pause(&h);
+    let held = state_of(&app, "global", ask).await;
+    let overview = &held["overview"];
+    assert!(overview.get("bots_paused").is_none(), "{held}");
+    assert!(ids(overview, "ready").is_empty(), "{held}");
+    assert_eq!(ids(overview, "blocked"), [second]);
+    let why = &overview["blocked"][0]["why"];
+    assert_eq!(why, &json!({ "start_wait": "protected" }));
+}
+
+/// 要約にも、受け持ちの範囲と企画の絞りが効く。判断待ちは数だけで、中身も、どの Track のものかも出さない（#1815）。
+#[tokio::test]
+async fn the_overview_shows_nothing_the_other_sections_hide() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mut other = project();
+    other.id = ProjectId("q".into());
+    let mut work = work_summary(9, Column::Todo);
+    work.work.project = other.id.clone();
+    let mut track = card_of(&h.state().await, 1).track;
+    track.id = TrackId("other-track".into());
+    track.project = other.id.clone();
+    track.title = "ほかの企画の作業".into();
+    track.links = Vec::new();
+    // 企画 p の Track が、ほかの企画の Track を待つ。
+    let mut waiting = card_of(&h.state().await, 2).track;
+    waiting.after = vec![track.id.clone()];
+    let mut ask = attention("secret-ask", AttentionKind::Question);
+    ask.ask = "ほかの企画の問い".into();
+    ask.work = Some(work.work.clone());
+    h.emit(vec![
+        DeckEvent::ProjectUpdated(other),
+        DeckEvent::WorkUpdated(work),
+        DeckEvent::TrackUpdated(track.clone()),
+        DeckEvent::TrackUpdated(waiting.clone()),
+        DeckEvent::AttentionOpened(ask),
+    ]);
+
+    let overview = json!({ "sections": ["overview"] });
+    let own = state_of(&app, "project-p", overview.clone()).await;
+    assert_eq!(own["overview"]["columns"]["todo"], 2, "{own}");
+    assert_eq!(own["overview"]["open_attention"], 0);
+    // ほかの企画の Track が終わったかは、企画の bot に見せない。
+    assert!(ids(&own["overview"], "blocked").is_empty(), "{own}");
+    assert!(!own.to_string().contains("other-track"), "{own}");
+    let outside = json!({ "sections": ["overview"], "project": "q" });
+    let outside = state_of(&app, "project-p", outside).await;
+    assert_eq!(outside["overview"]["columns"]["todo"], 0, "{outside}");
+
+    let all = state_of(&app, "global", overview.clone()).await;
+    assert_eq!(all["overview"]["columns"]["todo"], 3, "{all}");
+    assert_eq!(all["overview"]["open_attention"], 1);
+    assert_eq!(ids(&all["overview"], "blocked"), [waiting.id.0]);
+    let only = json!({ "sections": ["overview"], "project": "q" });
+    let only = state_of(&app, "global", only).await;
+    assert_eq!(only["overview"]["columns"]["todo"], 1, "{only}");
+    let only = json!({ "sections": ["overview"], "project": "p" });
+    let only = state_of(&app, "global", only).await;
+    let why = &only["overview"]["blocked"][0]["why"];
+    assert_eq!(why, &json!({ "waiting_after": ["other-track"] }), "{only}");
+
+    // クラウドの窓口でも、同じ要約を返す。
+    let _dir = enable_cloud(&h);
+    let duet = agent_token(&h, "duet").await;
+    let cloud = cloud_router(h.service.clone());
+    let (is_error, seen) = gateway_tool(&cloud, &duet, "deck_state", overview).await;
+    assert!(!is_error, "{seen}");
+    assert_eq!(seen["overview"], all["overview"]);
+    for hidden in ["secret-ask", "ほかの企画の問い"] {
+        assert!(!seen.to_string().contains(hidden), "{seen}");
+    }
+
+    // ほかの企画の Track がしまわれても、企画の bot には分からない。全体の bot には、始められるものに出る。
+    track.archived_at = Some(at(T0));
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    let ask = json!({ "sections": ["overview"] });
+    let still = state_of(&app, "project-p", ask.clone()).await;
+    assert_eq!(still["overview"], own["overview"]);
+    let all = state_of(&app, "global", ask).await;
+    assert_eq!(ids(&all["overview"], "ready").len(), 2, "{all}");
 }

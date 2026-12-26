@@ -19,7 +19,7 @@ Deck の bot（統括 dot と、それが起こす作業のセッション）へ
 
 | 道具 | すること |
 |---|---|
-| `deck_state` | 企画と Track の一覧、判断待ちの数 |
+| `deck_state` | 企画と Track の一覧、判断待ちの数。様子をざっと見るだけなら `sections: ["overview"]`（下の「短い要約」） |
 | `deck_work` | 作業の状態 |
 | `list_dots` | bot（統括 dot）とその状態 |
 | `read_dot` | bot の会話を読む |
@@ -35,6 +35,18 @@ Deck の bot（統括 dot と、それが起こす作業のセッション）へ
 | `read_mailbox` | bot が窓口に残した質問と報告を読む（既定でないアカウントの企画の便りは、利用者が許すまで本文を伏せる。下の「セッションを追う」）。送り手ごとに、まだ読んでいないものを返す。`after` を渡すとそこから読み直し、読んだ位置は動かさない。`missed` が `true` なら、読む前に古いものが消えている |
 
 送る文は 16000 文字までです。窓口から bot へ届く文は頭に「【ほかのエージェントの窓口から】」と送り手の名前が付き、画面ではほかのエージェントからの知らせとして見えます。作業のセッションへ届く文は頭に「［Deck の窓口から：送り手］」が付きます。
+
+**短い要約（`deck_state` の `overview`、#1815）。** `sections` で名指ししたときだけ返します（省いたときの応答には入りません）。bot 側の `deck_state` も同じです。`project` で企画を絞れます。
+
+| 欄 | 中身 |
+|---|---|
+| `columns` | Track の列ごとの件数（`idea`・`todo`・`in_progress`・`preview`・`done`） |
+| `open_attention` | 開いている判断待ちの数。中身は `attention` の部分で読む |
+| `blocked` | 採用した Track のうち、今は始められないもの。`why` にわけが入る：`waiting_after`（終わっていない前の Track）、`waiting_lanes`（ほかの Track が使っている区画）、`start_wait`・`waiting_for_host`（ホストの空き・企画の上限・リポジトリの保護など）、`waiting_for_usage_limit`・`waiting_for_limit_until`（Claude の利用枠）、`stopped_after_failures`（失敗が続いて止めた）、`auto_start_failed`（自動の開始に失敗した。もう自動では始まらない） |
+| `ready` | 始められる Todo の Track。企画の設定によっては、始めるときに承認を挟む |
+| `bots_paused` | bot の停止中だけ `true`。`ready` のものも、再開するまで始められない |
+
+`blocked` と `ready` は優先度の高い順に 20 件までで、残りは `blocked_omitted`・`ready_omitted` に数だけ出ます。Todo でどちらにもない Track は、作業がもう動いているか、自動で始まるのを待っているか、bot の受け持ちの外の Track のあとに始めるか、クラウドで進めるか、企画を外したか手元の clone がないか、始める Issue がつながっていないものです。
 
 `deck_state`・`deck_work`・`read_dot`・`send_to_dot` に、知らない名前や違う形の引数を渡すと、実行せずに断り、違うところと、使える引数の名前と形を返します（#1816）。返ったとおりに直して呼び直します。bot 側の `deck_state`・`deck_work`・`read_session` も同じです。引数なしと `null` は、省いたのと同じに扱います。
 
