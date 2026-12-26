@@ -51,6 +51,54 @@ final class MessageOutboxTests: XCTestCase {
         XCTAssertEqual(MessageSendOutcome.of(DeckClientError.http(status: 404)), .refused(reason: "送れませんでした：サービスが失敗を返しました（HTTP 404）"))
     }
 
+    /// 相手へ書いたが届いたか分からない文は、断られた文と分けて覚える（#1639）。
+    func testAnUnconfirmedMessageIsToldApartUntilItIsTakenOut() {
+        let unknown = ApiError(kind: .internal, message: "届いたかは分からない", hint: nil, approval_kind: "delivery_unknown")
+        XCTAssertEqual(MessageSendOutcome.of(DeckClientError.api(unknown)), .unconfirmed(reason: "届いたかは分からない"))
+
+        var outbox = MessageOutbox()
+        outbox.enqueue(.session("s1"), text: "一つ目", key: "k1", now: now)
+        outbox.enqueue(.session("s1"), text: "二つ目", key: "k2", now: now)
+        outbox.fail("k1", reason: "届いたかは分からない", unconfirmed: true)
+        XCTAssertEqual(outbox.unconfirmed(.session("s1")), "k1")
+        XCTAssertNil(outbox.unconfirmed(.session("s2")))
+        XCTAssertNil(outbox.next)
+
+        // 届いていたと見て外せば、残りを送る。次に断られた文は、届いたか分からない文ではない。
+        outbox.sent("k1")
+        XCTAssertNil(outbox.unconfirmed(.session("s1")))
+        XCTAssertEqual(outbox.next?.key, "k2")
+        outbox.fail("k2", reason: "断られた")
+        XCTAssertNil(outbox.unconfirmed(.session("s1")))
+
+        outbox.fail("k2", reason: "届いたかは分からない", unconfirmed: true)
+        XCTAssertEqual(outbox.discard(.session("s1")), "二つ目")
+        XCTAssertNil(outbox.unconfirmed(.session("s1")))
+
+        XCTAssertEqual(MessageOutbox.countLine(1, unconfirmed: true), "届いたか不明 1 件")
+        XCTAssertEqual(MessageOutbox.countLine(3, unconfirmed: true), "届いたか不明 1 件・未送信 2 件")
+    }
+
+    /// 前の版が保存したファイルには、後から足した欄がない。それでも未送信の文を失わない（#1639）。
+    func testMessagesSavedByAnOlderVersionAreStillRead() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MessageOutboxStore(file: directory.appendingPathComponent("outbox.json"))
+        let old = #"{"items":[{"target":{"session":{"_0":"s1"}},"text":"一つ目","key":"k1","queuedAt":"2026-12-14T10:00:00Z"}],"failures":{"session:s1":"断られた"}}"#
+        try Data(old.utf8).write(to: store.file)
+
+        var outbox = store.load()
+        XCTAssertEqual(outbox.pending(.session("s1")).map(\.text), ["一つ目"])
+        XCTAssertEqual(outbox.failure(.session("s1")), "断られた")
+        XCTAssertNil(outbox.unconfirmed(.session("s1")))
+
+        outbox.fail("k1", reason: "届いたかは分からない", unconfirmed: true)
+        store.save(outbox)
+        XCTAssertEqual(store.load(), outbox)
+        XCTAssertEqual(store.load().unconfirmed(.session("s1")), "k1")
+    }
+
     func testTheStoreKeepsMessagesUntilTheyAreSent() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -129,6 +177,34 @@ final class MessageOutboxModelTests: XCTestCase {
 
         XCTAssertEqual(model.discardOutbox(.session("s1")), "続きをお願い\n\nもう一つ")
         XCTAssertTrue(model.outbox.isEmpty)
+    }
+
+    /// 届いたか分からない文は、つながっても勝手に送り直さない。外せば残りを、書き戻せば全部を欄へ返す（#1639）。
+    func testAnUnconfirmedMessageIsTakenOutOrWrittenBack() async throws {
+        let unknown = try DeckJSON.encoder().encode(
+            ApiError(kind: .internal, message: "届いたかは分からない", hint: nil, approval_kind: "delivery_unknown"))
+        let transport = FakeTransport([.status(500, unknown), .status(200, try fixture("send_outcome")), .status(500, unknown)])
+        let model = model(transport)
+
+        let first = await model.submit("一つ目", to: .session("s1"))
+        XCTAssertEqual(first, .refused)
+        XCTAssertEqual(model.outbox.failure(.session("s1")), "届いたかは分からない")
+        let second = await model.submit("二つ目", to: .session("s1"))
+        XCTAssertEqual(second, .refused)
+        XCTAssertEqual(transport.requests.count, 1)
+        let keys = model.outbox.items.map(\.key)
+        XCTAssertEqual(model.outbox.unconfirmed(.session("s1")), keys[0])
+
+        await model.takeUnconfirmed(.session("s1"))
+        XCTAssertTrue(model.outbox.isEmpty)
+        XCTAssertEqual(try sent(transport).map(\.1), keys)
+        // もう一度押しても、何も起きない。
+        await model.takeUnconfirmed(.session("s1"))
+        XCTAssertEqual(transport.requests.count, 2)
+
+        await model.submit("三つ目", to: .session("s1"))
+        XCTAssertEqual(model.discardOutbox(.session("s1")), "三つ目")
+        XCTAssertNil(model.outbox.unconfirmed(.session("s1")))
     }
 
     func testABotSessionIsReachedThroughItsCoordinator() async throws {
