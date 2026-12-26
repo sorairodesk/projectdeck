@@ -69,6 +69,7 @@ pub mod reconnect;
 pub mod releases;
 pub mod reports;
 pub mod review;
+pub mod review_head;
 pub mod review_scores;
 pub mod route;
 pub mod row_key;

@@ -35,6 +35,7 @@ use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
 use crate::view::preview::PreviewView;
 use crate::view::quote_reply::quote_button;
+use crate::view::review_head::ReviewHead;
 use crate::view::saver::saver_signal;
 use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
@@ -420,6 +421,16 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         Some(pane) => pane.away.get(),
         None => page_away.get(),
     });
+    // 「変更」の頭の要約と PR の結果（#483）。つながらない間は、手元の値が古くなるのを1分ごとに見る。
+    let minute = crate::view::minute::local();
+    let review_now = memo(move |_| {
+        minute.get();
+        info.with(|i| {
+            i.as_ref()
+                .map(|i| (i.session.state.in_turn(), i.is_current()))
+        })
+        .unwrap_or_default()
+    });
     let to_latest = move || match pane {
         Some(pane) => pane.jump_to_latest(),
         None => scroll_to_bottom(),
@@ -750,6 +761,13 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         }}
         <Show when=move || diff_mounted.get() && can_diff.get()>
             <div class="session-pane" hidden=move || !showing_diff.get()>
+                <ReviewHead
+                    shared=shared
+                    session=id
+                    now=review_now
+                    failed=Signal::derive(move || error.with(Option::is_some))
+                    on_chat=Callback::new(move |()| switch_tab(SessionTab::Chat))
+                />
                 <SessionDiffView session=id review=review />
             </div>
         </Show>

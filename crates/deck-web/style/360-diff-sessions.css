@@ -9,6 +9,17 @@
 .session-pane { display: contents; }
 .session-pane[hidden] { display: none; }
 
+/* 変更の上の、作業の要約と PR の結果（#483） */
+.review-head { display: grid; gap: var(--space-5); max-width: var(--width-read); min-width: 0; margin-bottom: var(--space-5); padding: var(--space-4) var(--space-5); background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+.review-head > section { display: grid; gap: var(--space-3); justify-items: start; min-width: 0; }
+.review-head h3, .review-head p { margin: 0; }
+.review-head h3 { font-size: var(--text-md); }
+.review-head-rows { display: grid; gap: var(--space-1); margin: 0; min-width: 0; }
+.review-head-rows dt { font-size: var(--text-note); color: var(--ink-muted); }
+.review-head-rows dd { margin: 0 0 var(--space-3); white-space: pre-line; overflow-wrap: anywhere; }
+.review-head-text { width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.review-head-pr { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+
 .diff-view { display: grid; gap: var(--space-4); max-width: var(--width-read); min-width: 0; }
 .diff-view > .hint { margin: 0; }
 /* 押したときに iOS のキーボードを出すための、見えない入力欄（16px 未満だと iOS が拡大する） */
@@ -67,5 +78,6 @@
   .diff-row { min-height: var(--size-control); align-items: center; }
   .diff-gutter { align-self: stretch; align-items: center; }
   .diff-file-head { min-height: var(--size-touch); }
-  .session-tabs button { min-height: var(--size-touch); }
+  .session-tabs button, .review-head button { min-height: var(--size-touch); }
+  .review-head-pr a { display: inline-flex; align-items: center; min-height: var(--size-touch); }
 }
