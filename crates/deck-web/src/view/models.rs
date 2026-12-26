@@ -11,7 +11,7 @@ use leptos::prelude::*;
 
 use crate::chat::role_label;
 use crate::client;
-use crate::models::{self, Choice};
+use crate::models::{self, Choice, RoleCheck, RoleEdit};
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
@@ -268,44 +268,63 @@ fn RoleRow(
     });
     let saved =
         memo(move |_| found.with(|r| r.as_ref().map(models::role_saved).unwrap_or_default()));
-    let edit = RwSignal::new(None::<Choice>);
-    let shown = memo(move |_| edit.get().unwrap_or_else(|| saved.get()));
-    let busy = RwSignal::new(false);
+    let edit = RwSignal::new(None::<RoleEdit>);
     let error = RwSignal::new(None::<String>);
+    // 別の役割の保存で届いた値が、選んでいる値と同じなら、もう保存してある。前の失敗の文も残さない。
+    effect(move |_| {
+        let saved = saved.get();
+        if edit.with_untracked(|e| e.as_ref().is_some_and(|e| e.choice == saved)) {
+            edit.set(None);
+            error.set(None);
+        }
+    });
+    let shown = memo(move |_| edit.get().map_or_else(|| saved.get(), |e| e.choice));
+    let busy = RwSignal::new(false);
     let saved_note = RwSignal::new(false);
     let save = move |_| {
-        let sent = shown.get_untracked();
-        let seen = saved.get_untracked();
+        let Some(sent) = edit.get_untracked() else {
+            return;
+        };
         busy.set(true);
         error.set(None);
         saved_note.set(false);
         spawn_local(async move {
-            let Choice { model, effort } = sent.clone();
-            // 開いている間にほかの画面で変わっていたら、上書きせずに知らせる。
+            // 選び始めたあとにほかの画面で変わっていたら、上書きせずに知らせる。
             let result = match client::fetch_role_models().await {
-                Ok(now) if models::role_choice(&now, role) != seen => {
-                    roles.data.try_set(Some(now));
-                    error.try_set(Some(models::ROLE_MOVED.into()));
-                    busy.try_set(false);
-                    return;
-                }
-                Ok(_) => {
-                    let request = SetRoleModelRequest {
-                        role,
-                        model,
-                        effort,
-                    };
-                    client::set_role_model(request).await
-                }
+                Ok(now) => match sent.check(&models::role_choice(&now, role)) {
+                    RoleCheck::Write => {
+                        let Choice { model, effort } = sent.choice.clone();
+                        let request = SetRoleModelRequest {
+                            role,
+                            model,
+                            effort,
+                        };
+                        client::set_role_model(request).await.map(|r| (r, true))
+                    }
+                    check => Ok((now, check == RoleCheck::Saved)),
+                },
                 Err(e) => Err(e),
             };
             match result {
-                Ok(response) => {
+                Ok((response, done)) => {
+                    let now = models::role_choice(&response, role);
                     roles.data.try_set(Some(response));
-                    // 保存している間に選び直した値は、消さずに残す。
-                    if edit.try_with_untracked(|e| e.as_ref() == Some(&sent)) == Some(true) {
+                    // 別の役割の保存が先に届いて、上の effect が外していることもある。
+                    let same =
+                        |e: &Option<RoleEdit>| e.as_ref().is_none_or(|e| e.choice == sent.choice);
+                    if done && edit.try_with_untracked(same) == Some(true) {
                         edit.try_set(None);
                         saved_note.try_set(true);
+                    } else {
+                        // 保存している間に選び直した値は、消さずに残す。次は、今受けた値と比べる。
+                        edit.try_update(|e| {
+                            if let Some(e) = e {
+                                e.base = now;
+                            }
+                        });
+                    }
+                    if !done {
+                        error.try_set(Some(models::ROLE_MOVED.into()));
                     }
                 }
                 Err(e) => {
@@ -333,7 +352,8 @@ fn RoleRow(
                             shown=shown
                             unset=(unset, models::EFFORT_UNSET)
                             pick=move |next| {
-                                edit.set(Some(next));
+                                let now = edit.get_untracked();
+                                edit.set(Some(RoleEdit::pick(now, saved.get_untracked(), next)));
                                 saved_note.set(false);
                             }
                         />

@@ -5,7 +5,8 @@
 // 開いている人だけなので、ログインしたのと同じ Cookie で開く。
 //
 // 見ること：選んで保存すると今の値とその出どころが変わる、読み直しても残る、外すと元に戻る、画面の印のない要求は
-// 断られる、変えられない相手には選ぶ欄を出さない、狭い画面ではみ出さない、axe の違反がない。
+// 断られる、ほかの画面での変更を上書きしない、もう選んだ値になっていれば保存できたと言う、変えられない相手には
+// 選ぶ欄を出さない、狭い画面ではみ出さない、axe の違反がない。
 // 画面の写真を role-models/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
@@ -143,6 +144,77 @@ async function main() {
       await effort.selectOption("");
       await save.click();
       await row.getByText("今は モデル sonnet（組み込みの既定）・推論の強さ Claude Code の既定").waitFor();
+      assert.deepEqual([...at.errors, ...other.errors], []);
+    },
+    async "選んだ値にもうなっていれば、ほかの画面で選ばれていても、応答だけ落ちて押し直しても、保存できたと言う（#1686）"() {
+      const at = await open();
+      const { row, model, save } = at.role("会話用");
+      const moved = row.getByText(/ほかの画面で変わっていた/);
+      await model.selectOption("haiku");
+      const other = await open();
+      const there = other.role("会話用");
+      await there.model.selectOption("haiku");
+      await there.save.click();
+      await there.row.getByText("保存しました").waitFor();
+      await save.click();
+      await row.getByText("保存しました").waitFor();
+      assert.equal(await moved.count(), 0);
+      await row.getByText(/^今は モデル haiku（画面で保存した値）/).waitFor();
+      assert.ok(await save.isDisabled());
+
+      // 保存は届き、応答だけが落ちる。
+      let writes = 0;
+      const cut = async (route) => {
+        if (route.request().method() !== "POST") return route.fallback();
+        writes += 1;
+        await route.fetch();
+        await route.abort("connectionreset");
+      };
+      await at.page.route(`**${PATH}`, cut);
+      await model.selectOption("");
+      await save.click();
+      await row.getByText(/^保存できません：/).waitFor();
+      assert.equal(await row.getByText("保存しました").count(), 0);
+      await save.click();
+      await row.getByText("保存しました").waitFor();
+      assert.equal(await row.getByText(/^保存できません：/).count(), 0);
+      await row.getByText(/^今は モデル sonnet（組み込みの既定）/).waitFor();
+      assert.ok(await save.isDisabled());
+      assert.equal(writes, 1, "もう届いている値は、送り直さない");
+      assert.deepEqual([...at.errors, ...other.errors], []);
+    },
+    async "選んでいる間に別の役割を保存しても、ほかの画面での変更を上書きしない（#1686）"() {
+      const at = await open();
+      const chat = at.role("会話用");
+      const work = at.role("作業用");
+      await chat.model.selectOption("haiku");
+      const other = await open();
+      const there = other.role("会話用");
+      await there.effort.selectOption("high");
+      await there.save.click();
+      await there.row.getByText("保存しました").waitFor();
+
+      // 作業用の保存で、会話用の「今は…」も新しくなる。
+      await work.model.selectOption("opus");
+      await work.save.click();
+      await work.row.getByText("保存しました").waitFor();
+      const changed = chat.row.getByText("今は モデル sonnet（組み込みの既定）・推論の強さ high");
+      await changed.waitFor();
+      await chat.save.click();
+      await chat.row.getByText(/ほかの画面で変わっていたので、まだ保存していません/).waitFor();
+      await changed.waitFor();
+      await other.page.reload();
+      await there.row.getByText("今は モデル sonnet（組み込みの既定）・推論の強さ high").waitFor();
+      assert.equal(await chat.model.inputValue(), "haiku", "選んだ値は残る");
+
+      // 知らせたあとは、もう一度押すと保存できる。
+      await chat.save.click();
+      await chat.row.getByText("今は モデル haiku（画面で保存した値）・推論の強さ Claude Code の既定").waitFor();
+      for (const { row, model, save } of [chat, work]) {
+        await model.selectOption("");
+        await save.click();
+        await row.getByText("今は モデル sonnet（組み込みの既定）・推論の強さ Claude Code の既定").waitFor();
+      }
       assert.deepEqual([...at.errors, ...other.errors], []);
     },
     async "保存できなかったら、わけを出して、選んだ値を残す"() {
