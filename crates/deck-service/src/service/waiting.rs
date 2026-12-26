@@ -6,13 +6,14 @@
 //! どれも会話の状態を変えずに出入りするので、[`Service::show_waits_again`] が変わったものを見つけて配り直す。
 //! 配り直すと版が進み、画面は状態と順番待ちを取り直す。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use deck_api::*;
 use deck_store::{BotMessage, BotMessageState, QueueTarget, StoreError, StoredState};
 
 use super::bot_control::gate::BotTarget;
 use super::bot_send::{repos_or_unknown, session_repos};
+use super::codex_view::ShownGuards;
 use super::dot_workers::tracks_of;
 use super::executor_guard::is_leaving;
 use super::{Service, lock, merge_queue};
@@ -25,6 +26,8 @@ pub(crate) struct ShownWaits {
     /// 「枠が戻ったら自動で続ける」が切。状態の一覧は `inner` を持ったまま作り、設定を持つ側はそれを取るので、
     /// 見回りで読んでおく。
     limit_off: bool,
+    /// 残っているかもしれない Codex と、そのせいで起こせない会話（#90）。
+    pub(super) guards: ShownGuards,
 }
 
 impl Service {
@@ -118,7 +121,8 @@ impl Service {
         }
     }
 
-    /// 待っている会話か、そのわけが変わっていれば、会話を配り直す。
+    /// 待っている会話か、そのわけが変わっていれば、会話を配り直す。残っているかもしれない Codex と、そのせいで起こせない
+    /// 会話も同じ。
     pub fn show_waits_again(&self) -> Result<(), StoreError> {
         let state = lock(&self.inner).store.state()?;
         let limited = state.sessions.iter().any(|s| self.limit_waits(&s.id));
@@ -135,6 +139,7 @@ impl Service {
             .into_iter()
             .map(|waiting| (waiting.session, waiting.hold))
             .collect();
+        let mut waiting: BTreeSet<SessionId> = now.keys().cloned().collect();
         for target in self.waiting_targets()? {
             let hold = self.queue_hold(&target)?;
             let session = match target {
@@ -143,19 +148,22 @@ impl Service {
                     lock(&self.dots).get(&dot).and_then(|d| d.session())
                 }
             };
-            if let Some(id) = session.filter(|_| hold.is_some()) {
+            let Some(id) = session else { continue };
+            waiting.insert(id.clone());
+            if hold.is_some() {
                 now.entry(id).or_insert(hold);
             }
         }
-        // 起動して最初の回は、まだだれにも配っていないので、覚えるだけにする。
-        let Some(before) = lock(&self.shown_waits).waits.replace(now.clone()) else {
-            return Ok(());
-        };
-        let ids = before.keys().chain(now.keys());
-        let mut changed: Vec<&SessionId> = ids.filter(|id| before.get(id) != now.get(id)).collect();
+        // 守りのせいで起こせない会話は、この見回りでしか作らないので、最初の回でも配る。
+        let mut changed = self.guards_changed(&state, &waiting);
+        // 起動して最初の回は、待つわけはまだだれにも配っていないので、覚えるだけにする。
+        if let Some(before) = lock(&self.shown_waits).waits.replace(now.clone()) {
+            let ids = before.keys().chain(now.keys());
+            changed.extend(ids.filter(|id| before.get(id) != now.get(id)).cloned());
+        }
         changed.sort();
         changed.dedup();
-        for id in changed {
+        for id in &changed {
             self.show_again(id);
         }
         Ok(())

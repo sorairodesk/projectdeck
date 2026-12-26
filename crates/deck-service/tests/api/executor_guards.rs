@@ -142,7 +142,7 @@ fn gone(host: &Host) {
 
 /// 前の Codex が `dir` に残っているかもしれない Deck。
 pub(crate) struct Guarded {
-    place: Place,
+    pub(crate) place: Place,
     host: Arc<Host>,
     port: StopPort,
 }

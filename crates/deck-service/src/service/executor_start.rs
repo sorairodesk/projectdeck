@@ -20,13 +20,20 @@ use serde_json::json;
 use super::executor_guard::{Held, guard_refusal};
 use super::sessions::work_hint;
 use super::{
-    Remembered, Service, agent_error, batch, conflict, internal, invalid, launch_spec, lock,
-    project_of,
+    Remembered, Service, agent_error, api_error, batch, conflict, internal, invalid, launch_spec,
+    lock, project_of,
 };
 use crate::{CodexGate, CodexPort};
 
 /// 保存先に残す、プロファイルの名前。今は1つだけ。
 const PROFILE: &str = "default";
+
+/// Codex の設定がない。画面にも、このまま出す（`codex_view.rs`）。
+pub(super) const NO_SETTING: &str = "この Deck には Codex の設定がない";
+
+/// API のトークンがない Deck には、だれでも届くので、始めるのが画面の人かを決められない。画面にも、このまま出す。
+pub(super) const NO_TOKEN: &str =
+    "この Deck には API のトークンがないので、Codex は使えない（設定の api_token_file）";
 
 /// 前の起動の Codex が残っているかもしれない間の断り。作業フォルダが違っても、認証のフォルダを共有するので始めない。
 const UNRECLAIMED: &str = "前の Codex が、まだ終わったと確かめられないので、次の Codex を始められない。PC を再起動すると確かめられる";
@@ -39,9 +46,9 @@ impl Service {
 
     fn codex_gate(&self) -> Result<Arc<dyn CodexGate>, ApiError> {
         match self.codex.get() {
-            None | Some(CodexPort::Off) => Err(invalid(
-                "この Deck には Codex の設定がないので、Codex では始められない",
-            )),
+            None | Some(CodexPort::Off) => {
+                Err(invalid(format!("{NO_SETTING}ので、Codex では始められない")))
+            }
             Some(CodexPort::Refused { why, kind }) => {
                 let refused = conflict(format!("この Deck では、まだ Codex を使えない: {why}"));
                 Err(refused.with_approval_kind(kind))
@@ -57,6 +64,16 @@ impl Service {
         request: StartSessionRequest,
         person: bool,
     ) -> Result<SessionResponse, ApiError> {
+        if self.api_token().is_none() {
+            return Err(api_error(ApiErrorKind::Forbidden, NO_TOKEN));
+        }
+        // bot の道は、どれもここへ来ない。同じ PC のほかのプロセスが、API を直に呼んで始められないようにする。
+        if !person {
+            return Err(api_error(
+                ApiErrorKind::Forbidden,
+                "Codex で作業を始められるのは、Deck の画面を開いている人だけ",
+            ));
+        }
         let print = Self::fingerprint(SessionRoute::StartSession, "", &request);
         let key = &request.idempotency_key;
         if let Some(response) = Self::replay(&lock(&self.inner), key, &print)? {

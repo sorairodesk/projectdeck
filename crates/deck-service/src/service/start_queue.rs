@@ -720,7 +720,7 @@ fn wait_label(reason: StartWait, cap: Option<u32>) -> String {
         }
         StartWait::Harness => "ハーネスを読めないので待っている（判断待ちで答えられる）",
         StartWait::Unreachable => "端末につながらない（つながったら自動で開始）",
-        StartWait::Folder => "まだ作業フォルダを用意できない（できしだい自動で開始）",
+        StartWait::Folder => FOLDER_WAIT,
         StartWait::Account => "企画の Claude アカウントを使えない（使えたら自動で開始）",
         StartWait::Usage => "Claude の利用枠の戻り待ち（戻ったら自動で開始）",
         StartWait::Budget => "予算の決まりで待っている（判断待ちで答えられる）",
@@ -732,6 +732,9 @@ fn wait_label(reason: StartWait, cap: Option<u32>) -> String {
     };
     label.to_owned()
 }
+
+/// 作業フォルダを用意できない Track の札。残っている Codex のせいなら、`codex_view.rs` が書き換える。
+pub(super) const FOLDER_WAIT: &str = "まだ作業フォルダを用意できない（できしだい自動で開始）";
 
 /// 始めるのを待っている Track のカードに、わけを出す。前の Track や区画を待っていれば、そのバッジを残す（控えは最後の
 /// 見回りのものなので、今の様子から作ったバッジのほうが新しい）。

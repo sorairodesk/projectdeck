@@ -59,6 +59,7 @@ mod claude_account;
 mod cloud;
 mod codex_messages;
 mod codex_undelivered;
+mod codex_view;
 mod cost_watch;
 mod costs;
 mod model_suggest;

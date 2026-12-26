@@ -7,8 +7,8 @@ use typeshare::typeshare;
 use crate::{
     AgentSession, AgentSettings, AttentionItem, Column, Detail, DotApproval, IdeaIssueSetting,
     IdeaTriage, LimitWaiting, MergeQueueEntry, PrReview, Priority, ProjectId, ProjectKind,
-    ProjectTone, RepoRef, Rev, SessionSaid, SessionSteps, Tag, Timestamp, TrackCard, Truncation,
-    WorkBinding, WorkRef,
+    ProjectTone, RepoRef, Rev, SessionId, SessionSaid, SessionSteps, Tag, Timestamp, TrackCard,
+    Truncation, WorkBinding, WorkRef,
 };
 
 /// 企画（上の層のカード）。
@@ -243,6 +243,33 @@ pub struct StateSnapshot {
     #[typeshare(skip)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limit_waits: Vec<LimitWaiting>,
+    /// Codex を使えるかと、まだ残っているかもしれない Codex（#90）。設定も残りもなければ省く。出来事では届かないので、
+    /// `said` と同じく全体を取り直したときに変わる。Swift の型には書き出さない（アプリはまだ使わない）。
+    #[typeshare(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexView>,
+}
+
+/// 設定で Codex を入れたか、前の Codex が残っているかもしれない Deck だけが返す。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodexView {
+    /// この Deck で Codex を使えないわけ（画面に出せる文）。なければ使える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// まだ終わったと確かめられない Codex の会話。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<CodexGuard>,
+    /// 続きか発言が待っているのに、その作業フォルダを使うので起こせない Claude の会話。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<SessionId>,
+}
+
+/// まだ終わったと確かめられない Codex。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CodexGuard {
+    pub session: SessionId,
+    /// 今の起動の、終わらせている途中（少し待てば消える）。偽なら前の起動の残り（PC を再起動すると確かめられる）。
+    pub ending: bool,
 }
 
 /// [`StateSnapshot::merge_queue`] に入れる、終わった件の数。
@@ -290,4 +317,32 @@ pub struct WorkDetail {
 pub struct WorkDetailQuery {
     #[serde(default)]
     pub detail: Detail,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 使えて、何も残っていなければ、空の形になる。知らない欄は読み飛ばす。
+    #[test]
+    fn codex_view_json_shape() {
+        let shape = |view: &CodexView| serde_json::to_value(view).unwrap();
+        assert_eq!(shape(&CodexView::default()), serde_json::json!({}));
+        let view = CodexView {
+            refused: Some("まだ使えない".into()),
+            guards: vec![CodexGuard {
+                session: SessionId("c".into()),
+                ending: true,
+            }],
+            held: vec![SessionId("s".into())],
+        };
+        let mut json = serde_json::json!({
+            "refused": "まだ使えない",
+            "guards": [{ "session": "c", "ending": true }],
+            "held": ["s"],
+        });
+        assert_eq!(shape(&view), json);
+        json["later"] = 1.into();
+        assert_eq!(serde_json::from_value::<CodexView>(json).unwrap(), view);
+    }
 }

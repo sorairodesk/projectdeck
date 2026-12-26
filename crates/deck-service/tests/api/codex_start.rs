@@ -22,6 +22,7 @@ use crate::bot_control::pause;
 use crate::common::*;
 use crate::send_queue::marks::{mark_in, put};
 use crate::start_queue::{OpenCli, choose_mac, open_queue};
+use crate::start_while_paused::{asked, bearer, cookie, lock_api, screen, tailscale, token};
 
 /// 無操作の会話を止めるまでの秒数。
 const IDLE: i64 = 900;
@@ -196,6 +197,7 @@ impl Disk {
             .with_clock(move || at(clock.load(Ordering::SeqCst)))
             .with_codex_max_live(1);
         let h = harness_kept_on(self.store(), self.data.path().join("data"), wrap(pool));
+        let h = with_token(h);
         h.service.set_bot_stop_port(port.clone());
         h.service.poll_works().unwrap();
         h.service.enable_codex(CodexPort::Ready(gate.clone()));
@@ -208,6 +210,22 @@ impl Disk {
             port,
         }
     }
+}
+
+/// API のトークンを求める Deck にする。だれとも名乗らない要求は、トークンを持つものとして送る。
+fn with_token(mut h: Harness) -> Harness {
+    lock_api(&h.service);
+    let name = async |mut request: Request<Body>| {
+        let headers = request.headers_mut();
+        let named = ["authorization", "cookie", "tailscale-user-login"];
+        if !named.iter().any(|name| headers.contains_key(*name)) {
+            let value = format!("Bearer {}", token()).parse().unwrap();
+            headers.insert(header::AUTHORIZATION, value);
+        }
+        request
+    };
+    h.app = h.app.layer(axum::middleware::map_request(name));
+    h
 }
 
 fn store_in(data: &std::path::Path) -> SqliteStore {
@@ -241,7 +259,7 @@ pub(crate) fn idle_codex(k: &str) -> StartSessionRequest {
 
 impl Deck {
     pub(crate) fn start(&self, request: StartSessionRequest) -> Result<AgentSession, ApiError> {
-        let started = self.h.service.start_session(request, false);
+        let started = self.h.service.start_session(request, true);
         started.map(|response| response.session)
     }
 
@@ -405,7 +423,7 @@ async fn codex_starts_only_where_it_is_enabled() {
             Some(kinds::APPROVAL_POLICY_REJECTED),
         ),
     ] {
-        let h = harness_built(MemoryStore::default(), None, true, None);
+        let h = with_token(harness_built(MemoryStore::default(), None, true, None));
         h.service.poll_works().unwrap();
         if let Some(port) = port {
             h.service.enable_codex(port);
@@ -421,6 +439,60 @@ async fn codex_starts_only_where_it_is_enabled() {
         let claude = request("c", 1, Some(Provider::ClaudeCode));
         h.service.start_session(claude, true).unwrap();
     }
+}
+
+/// 画面の前の人の要求でなければ、API のトークンがあっても始めない。Claude は今までどおり始められる。
+#[tokio::test]
+async fn only_a_person_at_the_screen_starts_codex() {
+    for who in [cookie(), tailscale()] {
+        let disk = Disk::new("svc-person");
+        let d = disk.open();
+        let post = async |headers, request| {
+            let request = asked("POST", "/v2/sessions", headers, &request);
+            d.h.raw(request).await
+        };
+        for (what, headers) in [
+            ("トークン", bearer()),
+            ("トークンで画面を名乗る", [bearer(), screen()].concat()),
+            ("画面の印がない", who.clone()),
+        ] {
+            let told = error(post(headers, on_codex("k")).await, ApiErrorKind::Forbidden).await;
+            assert!(told.message.contains("画面を開いている人だけ"), "{told:?}");
+            d.assert_untouched(what).await;
+        }
+        read::<SessionResponse>(post(bearer(), request("c", 1, None)).await).await;
+        assert_eq!(d.codex_starts(), 0);
+        // 断った後に、画面から同じ鍵で始められる。
+        let person = [who, screen()].concat();
+        let started: SessionResponse = read(post(person, on_codex("k")).await).await;
+        assert_eq!(started.session.provider, Provider::Codex);
+        assert_eq!(d.codex_starts(), 1);
+    }
+}
+
+/// API のトークンがなければ、画面を開いていても始められない。画面にも同じわけを出す。
+#[tokio::test]
+async fn codex_needs_an_api_token() {
+    let files = Place::new("svc-no-token");
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    h.service.poll_works().unwrap();
+    h.service
+        .enable_codex(CodexPort::Ready(Arc::new(Gate::new(&files))));
+    let why = "この Deck には API のトークンがないので、Codex は使えない（設定の api_token_file）";
+    let refused = h.state().await.codex.unwrap().refused;
+    assert_eq!(refused.as_deref(), Some(why));
+    for who in [cookie(), tailscale()] {
+        let person = [who, screen()].concat();
+        let request = asked("POST", "/v2/sessions", person, &on_codex("k"));
+        let told = error(h.raw(request).await, ApiErrorKind::Forbidden).await;
+        assert_eq!(told.message, why);
+    }
+    let told = h.service.start_session(on_codex("k"), true).unwrap_err();
+    assert_eq!((told.kind, &*told.message), (ApiErrorKind::Forbidden, why));
+    assert!(h.launched().is_empty());
+    assert!(h.state().await.sessions.is_empty());
+    let h = with_token(h);
+    assert_eq!(h.state().await.codex, Some(CodexView::default()));
 }
 
 /// 予約の前の断りは、何も残さず、わけに合う名前を付ける。直したら、同じ鍵で始められる。
@@ -496,19 +568,18 @@ async fn a_refused_start_leaves_nothing() {
     assert_eq!(refuse(on_codex("k")).kind, ApiErrorKind::Conflict);
     d.assert_untouched("ドレイン").await;
     read::<serde_json::Value>(d.h.delete(deck_service::DRAIN_PATH).await).await;
+    // 画面の人が始めるので、bot の停止中でも始められる。
     pause(&d.h.service);
     d.h.service.bot_drive().unwrap();
-    assert_eq!(refuse(on_codex("k")).kind, ApiErrorKind::Conflict);
-    d.assert_untouched("bot の停止中").await;
-    // 画面の人なら、bot の停止中でも始められる。
-    let by_person = d.h.service.start_session(on_codex("k"), true).unwrap();
-    d.until(&by_person.session.id, SessionState::Idle).await;
+    let id = d.start(on_codex("k")).unwrap().id;
+    d.until(&id, SessionState::Idle).await;
 }
 
 /// 企画の作業を別の端末で動かすと決めていれば、サービスの PC で勝手に始めない。
 #[tokio::test]
 async fn codex_does_not_ignore_the_chosen_device() {
     let (h, _app) = open_queue(devices()).await;
+    let h = with_token(h);
     let files = Place::new("svc-device");
     let gate = Arc::new(Gate::new(&files));
     h.service.enable_codex(CodexPort::Ready(gate));

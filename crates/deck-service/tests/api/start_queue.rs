@@ -1536,7 +1536,8 @@ async fn a_drain_in_the_middle_of_an_automatic_start_is_not_a_failure() {
     }
 }
 
-/// 前の Codex が作業フォルダに残っているかもしれない間も、失敗と記録せずに待ち、解けたら始める（#90）。
+/// 前の Codex が作業フォルダに残っているかもしれない間も、失敗と記録せずに待ち、解けたら始める。その Codex がこの作業の
+/// ものなら、札にわけを出す（#90）。
 #[tokio::test]
 async fn an_automatic_start_waits_for_a_guarded_folder() {
     let (guard, h) = crate::executor_guards::Guarded::on("/tmp/ws-work");
@@ -1550,6 +1551,14 @@ async fn an_automatic_start_waits_for_a_guarded_folder() {
     assert!(starts(&h, "続きの作業").is_empty());
     let auto = card_of(&h.state().await, 1).track.auto_start.unwrap();
     assert_eq!(auto.started, None, "失敗と記録した");
+    let label = badge(&h, 1).await.unwrap();
+    assert!(label.contains("まだ作業フォルダを用意できない"), "{label}");
+    h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+        target: BindingTarget::Work(work_ref(1)),
+        session: SessionId("c".into()),
+    })]);
+    let label = badge(&h, 1).await.unwrap();
+    assert!(label.contains("前の Codex が残っていないと"), "{label}");
     guard.lift(&h);
     h.advance(60);
     h.service.start_ready_tracks().unwrap();
@@ -1664,10 +1673,17 @@ async fn waiting_work_outlasts_a_guarded_folder() {
     let app = crate::dot::set_up_dot(&h, "1").await;
     monitor(&h, ROOMY);
     put_first(&h, 1).await;
+    h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+        target: BindingTarget::Work(work_ref(1)),
+        session: SessionId("c".into()),
+    })]);
     put_state(&h, "busy", SessionState::Working);
     for issue in [1, 2] {
         assert_eq!(start(&h, &app, issue).await["status"], "waiting");
     }
+    // フォルダのほかのわけで待っている間は、そのわけのまま。
+    let host = badge(&h, 1).await.unwrap();
+    assert!(host.contains("ホストの空き待ち"), "{host}");
     put_state(&h, "busy", SessionState::Idle);
     for _ in 0..8 {
         h.advance(130);
@@ -1675,7 +1691,7 @@ async fn waiting_work_outlasts_a_guarded_folder() {
     }
     assert!(starts(&h, "#1 を実装する").is_empty());
     let left = badge(&h, 1).await.expect("待ちをやめた");
-    assert!(left.contains("作業フォルダ"), "{left}");
+    assert!(left.contains("前の Codex が残っていないと"), "{left}");
     assert_eq!(starts(&h, "#2 を実装する").len(), 1);
 }
 

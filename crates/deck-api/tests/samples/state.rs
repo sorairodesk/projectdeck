@@ -105,9 +105,11 @@ pub fn cases() -> Vec<Case> {
                     seq: 41,
                     at: at("2026-12-01T09:27:00Z"),
                 }],
-                // Swift の型には書き出さないので、両方で読む見本には入れない（形は `src/steps.rs` の試験が見る）。
+                // Swift の型には書き出さないので、両方で読む見本には入れない（形は `src/steps.rs` と `src/deck.rs` の試験が
+                // 見る）。値を入れると、読んで書き戻す Swift の試験が落ちる。
                 steps: Vec::new(),
                 limit_waits: Vec::new(),
+                codex: None,
             },
         ),
         case(

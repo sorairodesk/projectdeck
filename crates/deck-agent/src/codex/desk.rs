@@ -48,17 +48,20 @@ pub enum CodexRefusal {
     Folder(PathBuf),
 }
 
+/// 画面にも出すので、パスは入れない（起動の記録に出す）。
 impl fmt::Display for CodexRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Isolation => f.write_str("この PC の隔離を、まだ確かめていない"),
             Self::Supervision => f.write_str("実行ごとの cgroup で動かせない"),
-            Self::Binary(why) => write!(f, "実行ファイルを確かめられない（{why:?}）"),
-            Self::Folder(path) => write!(
-                f,
-                "{} を、本人だけが使えるフォルダとして用意できない",
-                path.display()
-            ),
+            Self::Binary(why) => {
+                let why = format!("{why:?}");
+                let name = why.split('(').next().unwrap_or_default();
+                write!(f, "実行ファイルを確かめられない（{name}）")
+            }
+            Self::Folder(_) => {
+                f.write_str("Codex 用のフォルダを、本人だけが使えるフォルダとして用意できない")
+            }
         }
     }
 }
@@ -127,8 +130,10 @@ impl CodexDesk {
         if setup.supervision != Supervision::ExecutionUnit {
             return Err(CodexRefusal::Supervision);
         }
-        let binary =
-            inspect_binary(&setup.program, setup.known_versions).map_err(CodexRefusal::Binary)?;
+        let binary = inspect_binary(&setup.program, setup.known_versions).map_err(|why| {
+            eprintln!("deck-agent: {}: {why:?}", setup.program.display());
+            CodexRefusal::Binary(why)
+        })?;
         let profile = CodexProfile {
             known_versions: setup.known_versions,
             binary: Some(binary),
