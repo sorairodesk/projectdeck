@@ -2302,6 +2302,92 @@ fn a_second_commit_with_the_same_settings_reply_key_fails_whole_in_both_stores()
     assert_eq!(from_memory[4], r#"Some("body1")"#);
 }
 
+/// 注意予算の控えと監査の片付け（#783）：境の時刻より前のものだけを全企画から消し、設定・旧設定・従来の表は残す。
+#[test]
+fn pruning_removes_only_the_old_settings_replies_and_audits_in_both_stores() {
+    use deck_store::{IdempotentResponse, PressureAudit, PressureCommit, SettingsIdempotency};
+
+    fn scenario(store: &mut dyn DeckStore) -> Vec<String> {
+        let projects = ["p", "q"].map(|id| ProjectId(id.into()));
+        for project in &projects {
+            for (generation, secs) in [(1, 99), (2, 100), (3, 101)] {
+                store
+                    .commit_pressure(PressureCommit {
+                        project: project.clone(),
+                        record: PressureRecord {
+                            generation,
+                            ..Default::default()
+                        },
+                        legacy: Some(Some((6, None))),
+                        idempotency: Some(SettingsIdempotency {
+                            principal: "u".into(),
+                            route: "PUT".into(),
+                            project: project.clone(),
+                            key: IdempotencyKey(format!("k{secs}")),
+                            fingerprint: "fp".into(),
+                            status: 200,
+                            headers: "{}".into(),
+                            body: format!("body{secs}"),
+                        }),
+                        older_version_reply: Some(IdempotentResponse {
+                            key: IdempotencyKey(format!("{}{secs}", project.0)),
+                            response: "{}".into(),
+                        }),
+                        audit: vec![PressureAudit {
+                            at: at(secs),
+                            project: project.clone(),
+                            operation: format!("op{secs}"),
+                            principal: "u".into(),
+                            generation,
+                            detail: String::new(),
+                        }],
+                        at: at(secs),
+                        expect: None,
+                    })
+                    .unwrap();
+            }
+        }
+        let mut log = vec![
+            format!("{}", store.prune_pressure(at(100)).unwrap()),
+            format!("{}", store.prune_pressure(at(100)).unwrap()),
+        ];
+        for project in &projects {
+            let replies: Vec<_> = [99, 100, 101]
+                .iter()
+                .filter_map(|secs| {
+                    let key = IdempotencyKey(format!("k{secs}"));
+                    store
+                        .settings_idempotency("u", "PUT", project, &key)
+                        .unwrap()
+                })
+                .map(|saved| saved.body)
+                .collect();
+            let audits: Vec<_> = store
+                .pressure_audit(project)
+                .unwrap()
+                .into_iter()
+                .map(|audit| audit.operation)
+                .collect();
+            let record = store.pressure_record(project).unwrap().unwrap();
+            let older = store
+                .idempotent_response(&IdempotencyKey(format!("{}99", project.0)))
+                .unwrap();
+            log.push(format!(
+                "{replies:?} {audits:?} {} {older:?}",
+                record.generation
+            ));
+        }
+        log.push(format!("{}", store.state().unwrap().attention_limits.len()));
+        log
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let from_sqlite = scenario(&mut SqliteStore::open(location(dir.path())).unwrap());
+    assert_eq!(from_sqlite, scenario(&mut MemoryStore::default()));
+    let kept = r#"["body100", "body101"] ["op100", "op101"] 3 Some("{}")"#;
+    assert_eq!(from_sqlite, ["4", "0", kept, kept, "2"]);
+}
+
 /// 前の版が読む従来の表の行（#272）：同じ鍵の行がもうあれば、上書きせず、確定も失敗させない。
 #[test]
 fn an_older_version_reply_never_replaces_a_row_with_the_same_key_in_both_stores() {
