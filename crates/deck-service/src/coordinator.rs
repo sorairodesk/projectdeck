@@ -115,6 +115,13 @@ pub(crate) fn coordinator_id(project: &ProjectId) -> CoordinatorId {
     CoordinatorId(format!("project-{project}"))
 }
 
+/// [`coordinator_id`] の逆。企画の bot でなければ `None`。
+pub(crate) fn project_of_dot(dot: &CoordinatorId) -> Option<ProjectId> {
+    dot.0
+        .strip_prefix("project-")
+        .map(|id| ProjectId(id.into()))
+}
+
 fn state_of(record: &CoordinatorRecord) -> DotState {
     DotState {
         generation: record.generation,

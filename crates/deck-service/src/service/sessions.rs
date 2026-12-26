@@ -720,6 +720,7 @@ impl Service {
             self.check_not_removed(targets, &inner.store.state()?.tracks)?;
         }
         if role == SessionRole::Work {
+            self.check_in_use(targets, &lock(&self.inner).store.state()?.tracks)?;
             self.check_clone_ready(primary)?;
         }
         Ok(primary)

@@ -15,8 +15,11 @@
 //! - ロックの順は「登録 → `runtime` → `inner`」。`runtime` や `inner` を持ったまま登録のロックを取らない。
 //! - `gh` を呼ぶ間は、どのロックも持たない。
 //! - ファイルは使うたびに読む。手で直せば、起動し直さなくても足せるようになる。
+//! - 起動のときに読めなければ、画面から足した企画は、外したかどうかも分からない。直るまで、どれも使っていないものとして
+//!   作業を始めず（[`Service::check_in_use`]）、直ったら次の取得の前に一覧へ戻す（[`Service::follow_fixed_file`]）。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use deck_api::{
@@ -36,12 +39,20 @@ use super::project_clones::{CloneSettings, DeckClones};
 use super::restart_record::reason::PROJECT_REMOVED;
 use super::*;
 use crate::GhIdentities;
-use crate::coordinator::coordinator_id;
+use crate::coordinator::{coordinator_id, project_of_dot};
 use crate::project_registry::{
     Around, Entry, PROJECTS_FILE, Place, Refusal, RefusalKind, Renamed, Saved, UnusedKind,
     clean_base, clean_name, missing_repo, parse_repo, place, read, review, same_repo, settle_base,
     suggest, suggest_name, write,
 };
+
+/// `projects.json` を読めず、使っている企画か分からないときの断りの頭。
+const UNKNOWN: &str = "projects.json を読めないので、画面から足した企画の作業はまだ始められない";
+
+/// `message` は、ファイルを直せば始められる断りか。
+pub(super) fn is_unknown_refusal(message: &str) -> bool {
+    message.starts_with(UNKNOWN)
+}
 
 /// 足す前の確かめに使う、設定の値。
 pub struct RepoRules {
@@ -62,6 +73,8 @@ pub struct ProjectRegistry {
     catalog: ProjectCatalog,
     /// 外した企画。同じ ID が設定のファイルにあれば入らない。ほかのロックを持ったまま、短く取ってよい。
     removed: RwLock<HashSet<ProjectId>>,
+    /// 起動のときにファイルを読めず、まだ一覧に合わせていない。
+    unreadable: AtomicBool,
     /// 登録のロック。`projects.json` を読んでから、一覧を入れ替え終わるまで持つ。
     adding: Mutex<()>,
 }
@@ -79,8 +92,10 @@ impl ProjectRegistry {
     ) -> Self {
         let clones = DeckClones::new(clones, data_dir, rules.accounts.clone());
         let path = data_dir.join(PROJECTS_FILE);
+        let mut unreadable = false;
         let saved = read(&path).unwrap_or_else(|error| {
             eprintln!("deck-service: {error}（設定のファイルの企画だけで動く）");
+            unreadable = true;
             Saved::default()
         });
         for item in saved.resolve(&config).unused {
@@ -93,6 +108,7 @@ impl ProjectRegistry {
         Self {
             catalog: ProjectCatalog::new(saved.catalog(&config)),
             removed: RwLock::new(saved.removed_ids(&config)),
+            unreadable: unreadable.into(),
             path,
             config,
             clones,
@@ -754,7 +770,8 @@ impl Service {
         registry.map(ProjectRegistry::removed).unwrap_or_default()
     }
 
-    /// 外した企画の判断待ちなので、Deck からは答えも閉じもせず、利用者の答えを待つか。`inner` を持たずに呼ぶ。
+    /// 使っていない企画（外したものなど）の判断待ちなので、Deck からは答えも閉じもせず、利用者の答えを待つか。
+    /// `inner` を持たずに呼ぶ。
     pub(super) fn waits_with_removed_project(&self, item: &AttentionItem) -> bool {
         self.concerns_removed(item).unwrap_or_else(|error| {
             eprintln!(
@@ -765,10 +782,10 @@ impl Service {
         })
     }
 
-    /// `item` が外した企画のものか：外した企画の bot が聞いたか、書き込み・作業・会話・Track のどれかがその企画のもの。
+    /// `item` が今使っていない企画のものか：その企画の bot が聞いたか、書き込み・作業・会話・Track のどれかがその
+    /// 企画のもの。
     fn concerns_removed(&self, item: &AttentionItem) -> Result<bool, StoreError> {
-        let removed = self.removed_projects();
-        if removed.is_empty() {
+        if self.project_registry.get().is_none() {
             return Ok(false);
         }
         let mut inner = lock(&self.inner);
@@ -776,13 +793,11 @@ impl Service {
             true => dot_requester(&mut inner, item)?,
             false => dot_questions::asker(&item.id),
         };
-        if asker.is_some_and(|dot| removed.iter().any(|id| coordinator_id(id) == dot)) {
-            return Ok(true);
-        }
         let state = inner.store.state()?;
         let write = item.permission.as_ref().filter(|_| is_dot_write(&item.id));
         let write = write.and_then(|p| serde_json::from_str::<DotWrite>(&p.input_preview).ok());
-        let mut projects: Vec<&ProjectId> = Vec::new();
+        let asker = asker.as_ref().and_then(project_of_dot);
+        let mut projects: Vec<&ProjectId> = Vec::from_iter(&asker);
         projects.extend(item.work.as_ref().map(|work| &work.project));
         projects.extend(write.as_ref().and_then(DotWrite::project));
         if is_cloud_ask(&item.id) {
@@ -796,7 +811,7 @@ impl Service {
         };
         let bound = state.bindings.iter().filter(|b| Some(&b.session) == to);
         projects.extend(bound.filter_map(|b| project_of(&b.target, &state.tracks)));
-        Ok(projects.into_iter().any(|id| removed.contains(id)))
+        Ok(projects.into_iter().any(|id| !self.is_project_in_use(id)))
     }
 
     /// 企画 `id` を外してあるか。ほかのロックを持ったまま呼んでよい。
@@ -808,11 +823,61 @@ impl Service {
     }
 
     /// 企画 `id` を今使っているか。DB には、外した企画、設定のファイルに負けた企画、設定のファイルから消した企画も残る。
-    /// `projects.json` を読めない間は、画面から足した企画も使っていないと答える（外したものと見分けられないため）。
+    /// 起動のときに `projects.json` を読めなければ、直して一覧に合わせるまで、画面から足した企画も使っていないと答える
+    /// （外したものと見分けられないため）。
     /// ほかのロックを持ったまま呼んでよい。
     pub(super) fn is_project_in_use(&self, id: &ProjectId) -> bool {
         let registry = self.project_registry.get();
         registry.is_none_or(|registry| registry.is_in_use(id))
+    }
+
+    /// 起動のときに読めなかった `projects.json` が直っていれば、一覧に合わせ、外す途中だった分と clone の用意を進める。
+    /// 企画と作業の取得の前に、ほかのロックを持たずに呼ぶ。
+    pub(super) fn follow_fixed_file(&self) {
+        let Some(registry) = self.project_registry.get() else {
+            return;
+        };
+        if !registry.unreadable.load(Ordering::SeqCst) {
+            return;
+        }
+        {
+            let _adding = lock(&registry.adding);
+            let Ok(saved) = read(&registry.path) else {
+                return;
+            };
+            registry.show(&saved);
+            registry.unreadable.store(false, Ordering::SeqCst);
+            eprintln!(
+                "deck-service: {PROJECTS_FILE} を読めるようになったので、足した企画を一覧に戻した"
+            );
+            let resolved = saved.resolve(&registry.config);
+            for repo in resolved.active.iter().flat_map(|entry| entry.repos()) {
+                registry.clones.prepare(&repo);
+            }
+        }
+        self.settle_removed_projects();
+    }
+
+    /// `targets` のどれかが、今使っていない企画のものなら、作業の開始を断る。`projects.json` を読めないだけなら、直るまで
+    /// 順番待ちに残る断りにする（[`is_unknown_refusal`]）。外した企画は、先に [`Self::check_not_removed`] が断る。
+    pub(super) fn check_in_use(
+        &self,
+        targets: &[BindingTarget],
+        tracks: &[Track],
+    ) -> Result<(), ApiError> {
+        let mut projects = targets.iter().filter_map(|t| project_of(t, tracks));
+        let Some(id) = projects.find(|id| !self.is_project_in_use(id)) else {
+            return Ok(());
+        };
+        let registry = self.registry()?;
+        Err(conflict(match registry.unreadable.load(Ordering::SeqCst) {
+            true => {
+                format!("{UNKNOWN}。ファイルを直すと、起動し直さなくても始められる（企画「{id}」）")
+            }
+            false => format!(
+                "企画「{id}」は、設定のファイルにも、画面から足して使っている企画にもないので、作業を始められない。同じリポジトリの企画が設定のファイルにあれば、そちらを使う"
+            ),
+        }))
     }
 
     /// `targets` のどれかが外した企画のものなら、新しい会話を断る。
@@ -879,13 +944,15 @@ impl Service {
             .any(|choice| choice.project == *id && choice.account.is_some()))
     }
 
-    /// 作業を始めない企画：外した企画と、看板だけの企画（画面から足して、手元の clone がないもの）。
-    pub(super) fn unstartable_projects(&self) -> HashSet<ProjectId> {
+    /// `state` の Track の企画のうち、作業を始めないもの：今使っていない企画（外した企画を含む）と、看板だけの企画
+    /// （画面から足して、手元の clone がないもの）。
+    pub(super) fn unstartable_projects(&self, state: &StoredState) -> HashSet<ProjectId> {
         let Some(registry) = self.project_registry.get() else {
             return HashSet::new();
         };
         let mut projects = registry.board_only();
-        projects.extend(registry.removed());
+        let idle = state.tracks.iter().map(|track| &track.project);
+        projects.extend(idle.filter(|id| !registry.is_in_use(id)).cloned());
         projects
     }
 }

@@ -1702,6 +1702,7 @@ impl Service {
 
     /// 企画と作業を取得して、変わったものを記録する。取得中は保存のロックを持たない。
     pub fn poll_works(&self) -> Result<(), StoreError> {
+        self.follow_fixed_file();
         self.fetch_works_locked(&mut lock(&self.works_fetched_at))
     }
 
@@ -1709,6 +1710,7 @@ impl Service {
     /// 直近 `REFRESH_MIN_SECS` 秒以内に取得していれば取り直さず、そのことを返す値の `message` に
     /// 書く。保存している取得元の状態は変えない。
     pub fn refresh_works(&self) -> Result<SourceStatus, StoreError> {
+        self.follow_fixed_file();
         let mut fetched_at = lock(&self.works_fetched_at);
         let fetch = fetched_at.is_none_or(|at| at.secs_until(self.clock.now()) >= REFRESH_MIN_SECS);
         if fetch {

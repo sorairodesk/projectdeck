@@ -10,6 +10,7 @@ use crate::overlap_watch::worktrees;
 use crate::start_queue::{badge, one_slot, put_state, start, started_session};
 
 mod leftovers;
+mod not_in_use;
 
 impl Deck {
     async fn remove(&self, name: &str) -> Response {
