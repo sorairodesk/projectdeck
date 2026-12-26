@@ -1502,6 +1502,107 @@ async fn a_dropped_move_returns_the_undelivered_message() {
     assert_eq!(told(&h, "止まった会話は残っています"), 0);
 }
 
+/// 回すのを待つ会話が、渡せない頼みを残したまま終わっている。
+async fn ended_with_a_message(app: &Router, h: &Harness) -> SessionId {
+    set_mode(h, DotWriteKind::SendMessage, ApprovalMode::Auto, "send").await;
+    let first = started(h, app, 1, "opus").await;
+    stop_by_limit(h, &first, "t1");
+    h.runtime.0.lock().unwrap().no_room = true;
+    let arguments = serde_json::json!({ "session": first.0, "text": "表も直して" });
+    let (is_error, text) = tool(app, "project-p", "send_to_session", arguments).await;
+    assert!(!is_error && text.contains("queued"), "{text}");
+    h.emit(vec![in_state(&first, SessionState::Failed)]);
+    h.runtime.0.lock().unwrap().no_room = false;
+    first
+}
+
+/// 終わった会話に残った頼みは、どの道で待ちをやめても、頼んだ dot に1回だけ返す（#1581 の3・4）。
+#[tokio::test]
+async fn a_message_left_in_the_ended_conversation_is_returned_whatever_ends_the_wait() {
+    for case in [
+        "利用者が自動の開始に替えた",
+        "利用者が別に始めた",
+        "Track から外した",
+        "頼み直しが断られた",
+        "頼み直したあと、別の会話がつながった",
+        "頼み直したあと、利用者がやめた",
+    ] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        let track = TrackId(track_id(&h, 1).await);
+        let first = ended_with_a_message(&app, &h).await;
+        if case.starts_with("頼み直したあと") {
+            let session = limit(&h, RateLimitKind::Session, 3_600);
+            h.service
+                .note_claude_account_limit(None, &HostId(HERE.into()), session);
+            let held = ask_start(&h, &app, 1, "opus").await;
+            assert_eq!(held["status"], "waiting", "{case}: {held}");
+        }
+        match case {
+            "利用者が自動の開始に替えた" => {
+                let after = SetTrackAfterRequest {
+                    after: vec![TrackId(track_id(&h, 2).await)],
+                    auto_start: true,
+                    prompt: Some("2 のあとで".into()),
+                    idempotency_key: key("after"),
+                };
+                let path = format!("/v2/tracks/{track}/after");
+                let _: Track = read(h.post(&path, &after).await).await;
+            }
+            "利用者が別に始めた" => {
+                let request = StartSessionRequest {
+                    target: BindingTarget::Track(track.clone()),
+                    ..start_request(SessionRole::Work, "by-user")
+                };
+                let _: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+            }
+            "Track から外した" => {
+                h.emit(vec![DeckEvent::BindingRemoved(WorkBinding {
+                    target: BindingTarget::Track(track.clone()),
+                    session: first.clone(),
+                })]);
+            }
+            "頼み直しが断られた" => {
+                h.runtime.0.lock().unwrap().fake.fail_start = true;
+                let arguments = serde_json::json!({ "track": track, "prompt": "始め直す" });
+                let (is_error, text) =
+                    tool(&app, "project-p", "start_track_session", arguments).await;
+                assert!(is_error, "{case}: {text}");
+                h.runtime.0.lock().unwrap().fake.fail_start = false;
+            }
+            "頼み直したあと、別の会話がつながった" => {
+                let other = SessionId("other".into());
+                h.emit(vec![
+                    in_state(&other, SessionState::Idle),
+                    DeckEvent::BindingAdded(WorkBinding {
+                        target: BindingTarget::Track(track.clone()),
+                        session: other,
+                    }),
+                ]);
+            }
+            _ => {
+                set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "ask").await;
+                look(&h);
+                let open = h.state().await.attention;
+                let ask = open.iter().find(|a| a.id.0.starts_with("start-wait:"));
+                let no = AttentionAnswer::Choice(ChoiceAnswer {
+                    indexes: vec![1],
+                    edits: None,
+                });
+                let answered = answer(&h, &ask.unwrap().id, no, "no").await;
+                assert!(answered.status().is_success(), "{case}");
+            }
+        }
+        let before = starts(&h).len();
+        for _ in 0..3 {
+            look(&h);
+            h.advance(60);
+        }
+        assert_eq!(starts(&h).len(), before, "{case}: 始めない");
+        let returned = told(&h, "渡せなかった頼み:\n表も直して");
+        assert_eq!(returned, 1, "{case}: {:?}", h.sent());
+    }
+}
+
 /// 記録が長くて最初まで読まなかったときも、省いたことを書く。
 #[tokio::test]
 async fn a_long_record_says_that_older_asks_may_be_missing() {
