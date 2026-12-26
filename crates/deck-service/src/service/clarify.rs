@@ -321,14 +321,19 @@ pub(super) enum Alignment {
     Asking,
 }
 
-/// `clarify` を確かめて、作業の前に決めたことにする。`attention` は ID から、判断待ちと [`Alignment`] を
-/// 引く（判断待ちがないときは `None`）。
+/// `clarify.asked` に渡された問い。
+#[derive(Debug, Clone)]
+pub(super) struct AskedItem {
+    pub(super) item: AttentionItem,
+    pub(super) alignment: Option<Alignment>,
+}
+
+/// `clarify` を確かめて、作業の前に決めたことにする。`attention` は ID から問いを引く（ないときは
+/// `None`）。
 pub(super) fn clarify(
     args: ClarifyArgs,
     coordinator: &CoordinatorId,
-    attention: &dyn Fn(
-        &AttentionId,
-    ) -> Result<Option<(AttentionItem, Option<Alignment>)>, ApiError>,
+    attention: &dyn Fn(&AttentionId) -> Result<Option<AskedItem>, ApiError>,
     overnight: &dyn Fn(&AttentionId) -> bool,
 ) -> Result<Clarified, ApiError> {
     if !args.asked.is_empty() && args.none.is_some() {
@@ -370,7 +375,7 @@ pub(super) fn clarify(
                         id.0
                     )));
                 }
-                let (item, alignment) =
+                let AskedItem { item, alignment } =
                     attention(id)?.ok_or_else(|| invalid(format!("{} という問いはない", id.0)))?;
                 lines.push(decided_line(&item, alignment, overnight(id))?);
             }
@@ -527,6 +532,14 @@ mod tests {
         item
     }
 
+    /// 似た質問との食い違いのない問い。
+    fn plain(item: AttentionItem) -> AskedItem {
+        AskedItem {
+            item,
+            alignment: None,
+        }
+    }
+
     fn mine(n: u32) -> AttentionId {
         AttentionId(format!("{}{n}", ask_id_head(&coordinator())))
     }
@@ -550,13 +563,7 @@ mod tests {
         clarify(
             args,
             &coordinator(),
-            &|id| {
-                Ok(items
-                    .iter()
-                    .find(|i| &i.id == id)
-                    .cloned()
-                    .map(|i| (i, None)))
-            },
+            &|id| Ok(items.iter().find(|i| &i.id == id).cloned().map(plain)),
             &|_| false,
         )
     }
@@ -605,7 +612,7 @@ mod tests {
         let decided = clarify(
             args,
             &coordinator(),
-            &|_| Ok(Some((night.clone(), None))),
+            &|_| Ok(Some(plain(night.clone()))),
             &|_| true,
         )
         .unwrap();

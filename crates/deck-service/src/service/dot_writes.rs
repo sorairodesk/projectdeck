@@ -1105,7 +1105,10 @@ impl Service {
                             &|id| {
                                 let inner = lock(&self.inner);
                                 match inner.store.attention(id) {
-                                    Ok(item) => Ok(Some((item, self.alignment(&inner, id)))),
+                                    Ok(item) => Ok(Some(super::clarify::AskedItem {
+                                        alignment: self.alignment(&inner, id),
+                                        item,
+                                    })),
                                     Err(StoreError::NotFound) => Ok(None),
                                     Err(error) => Err(error.into()),
                                 }
