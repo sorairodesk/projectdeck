@@ -939,7 +939,7 @@ impl Service {
             self.close_stale_reviews(config, &open, now)?;
             self.close_findings(config, &open, now);
             let state = lock(&self.inner).store.state()?;
-            self.close_text_asks(config, &state, &open, now)?;
+            self.close_text_asks(queue, config, &state, &open, now)?;
             self.collect_reviews(queue, config, &open, now)?;
         }
         // 外部 PR（Deck の作業セッションのブランチから出ていない PR。[`super::gate`]）はレビュー担当に

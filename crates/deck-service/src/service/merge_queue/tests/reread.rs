@@ -257,7 +257,11 @@ fn text_asks(h: &Harness) -> Vec<AttentionItem> {
 
 /// PR 1 の同じ head を、AI が3回差し戻したあと、また本文だけを直したところ。
 fn argued() -> Harness {
-    let h = reviewing(false);
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.agent_review = true;
+        c.review_parallel = 1;
+    });
     h.reviewer.reject(1, "境目を1つ数え落とす");
     h.open_pr(1);
     h.tick();
@@ -321,7 +325,10 @@ fn text_fixes_alone_stop_calling_the_reviewer_after_three_declines() {
 #[test]
 fn a_text_ask_closes_when_its_answer_is_no_longer_needed() {
     type Ending = fn(&Harness);
-    let endings: [(&str, Ending); 3] = [
+    let endings: [(&str, Ending); 4] = [
+        ("読まない PR", |h| {
+            h.external.lock().unwrap().insert(1);
+        }),
         ("push", |h| h.push(1, "h1b")),
         ("閉じた", |h| {
             set_pr(h, 1, |pr| pr.state = PrState::Closed)
@@ -354,6 +361,95 @@ fn a_text_ask_waits_for_a_paused_bot() {
     h.tick();
     assert!(text_asks(&h).is_empty());
     assert_eq!(h.reviewer.requests().len(), 3);
+}
+
+/// 止まりの見張りに渡す、進まないわけ。
+fn stuck(h: &Harness) -> Vec<String> {
+    let found = h.service.stuck_prs().prs.into_iter();
+    found.map(|stuck| stuck.why).collect()
+}
+
+/// 答えの前に push があって閉じた判断待ちは、答えではない。前の head に戻して本文を直せば、1回読む。
+#[test]
+fn going_back_to_the_argued_head_is_read_once_and_asked_again() {
+    for read_between in [false, true] {
+        let h = argued();
+        h.tick();
+        let first = text_asks(&h).pop().unwrap().id;
+        h.review_slot_taken(!read_between);
+        h.push(1, "h1b");
+        h.tick();
+        h.tick();
+        let read = 3 + usize::from(read_between);
+        assert_eq!(h.reviewer.requests().len(), read);
+        assert!(text_asks(&h).is_empty());
+        h.review_slot_taken(false);
+        h.push(1, "h1");
+        for turn in 5..8 {
+            h.body(1, &format!("言い分 {turn}"));
+            h.tick();
+        }
+        assert_eq!(h.reviewer.requests().len(), read + 1, "{read_between}");
+        let again = text_asks(&h);
+        assert_eq!(again.len(), 1, "{read_between}");
+        assert_ne!(again[0].id, first);
+    }
+}
+
+/// 「もう1度」のあとに検査が差し戻しても、許しは残る。本文を直せば、聞き直さずに AI が読む。
+#[test]
+fn a_check_decline_does_not_use_up_the_permission_to_read_again() {
+    let h = argued();
+    h.tick();
+    choose(&h, &text_asks(&h)[0].id, 0);
+    set_pr(&h, 1, |pr| pr.title = "WIP: 直す".into());
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    assert_eq!(
+        h.reviewer.requests().len(),
+        3,
+        "書きかけの印は AI を呼ばない"
+    );
+    let last = declined_notices(&h).pop().unwrap();
+    assert!(last.text.contains("push は要りません（Deck が"));
+    set_pr(&h, 1, |pr| pr.title = "直す".into());
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 4);
+    assert!(text_asks(&h).is_empty());
+    h.body(1, "言い分 9");
+    h.tick();
+    assert_eq!((text_asks(&h).len(), h.reviewer.requests().len()), (1, 4));
+}
+
+/// 聞いている間と、読まないと決めたあとは知らせない。許したのに順番が来なければ知らせる。
+#[test]
+fn a_permitted_read_that_does_not_start_is_told_as_stuck() {
+    let h = argued();
+    h.tick();
+    assert!(stuck(&h).is_empty(), "{:?}", stuck(&h));
+    h.review_slot_taken(true);
+    choose(&h, &text_asks(&h)[0].id, 0);
+    h.tick();
+    assert_eq!(stuck(&h), ["レビューの順番を待っている"]);
+    h.review_slot_taken(false);
+    h.tick();
+    h.body(1, "言い分 9");
+    h.tick();
+    choose(&h, &text_asks(&h)[0].id, 1);
+    h.tick();
+    assert!(stuck(&h).is_empty(), "{:?}", stuck(&h));
+}
+
+/// 出どころを残す前の版の差し戻しも、AI のものなら数える。
+#[test]
+fn declines_recorded_without_a_source_count_too() {
+    let h = argued();
+    for mut old in h.reviews(1) {
+        old.basis = None;
+        h.service.save_review(&old).unwrap();
+    }
+    h.tick();
+    assert_eq!((text_asks(&h).len(), h.reviewer.requests().len()), (1, 3));
 }
 
 /// AI を呼ばない検査の差し戻しは、費用がかからないので数えない。

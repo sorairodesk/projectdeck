@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 
 use super::super::attention_stale::unneeded;
 use super::super::{Service, lock};
-use super::QueueRepo;
 use super::test_ideas::{attention_of, chose_first, question};
+use super::{MergeQueue, QueueRepo};
 
 /// 題か本文だけの直しで読み直すのは、同じ head を AI が差し戻した回数がこれより少ない間だけ。
 pub(super) const AI_READS: usize = 3;
@@ -63,13 +63,20 @@ pub(super) fn wanted(review: &PrReview, pr: &QueuePr) -> bool {
     }
 }
 
-/// 差し戻しの `review` と同じ head を、AI が差し戻した回数。AI を呼ばない検査の差し戻しは数えない。
-fn ai_declines(reviews: &[PrReview], review: &PrReview) -> usize {
-    let by_ai = |r: &PrReview| match &r.basis {
+/// AI の判断か（決まった検査の差し戻しではないか）。
+fn by_ai(review: &PrReview) -> bool {
+    match &review.basis {
         Some(basis) => basis.source == ReviewSource::Ai,
         // 出どころを残す前の版の記録。
-        None => r.review.as_deref().is_some_and(|r| !r.contains(NO_AI)),
-    };
+        None => {
+            let reason = review.review.as_deref();
+            reason.is_some_and(|reason| !reason.contains(NO_AI))
+        }
+    }
+}
+
+/// 差し戻しの `review` と同じ head を、AI が差し戻した回数。AI を呼ばない検査の差し戻しは数えない。
+fn ai_declines(reviews: &[PrReview], review: &PrReview) -> usize {
     let count = reviews.iter().filter(|r| {
         // 記録は全部残るので、ほとんどが外れる head から比べる。
         r.head_sha == review.head_sha
@@ -81,9 +88,25 @@ fn ai_declines(reviews: &[PrReview], review: &PrReview) -> usize {
     count.count()
 }
 
-/// 差し戻しの `review` のあと、題か本文だけの直しでは読み直さないか（利用者に聞く）。
+/// 差し戻しの `review` のあと、題か本文だけの直しでは読み直さないか（利用者に聞く）。`review` が検査の
+/// 差し戻しなら、直せば読む。上限のあとにそうなるのは利用者が許した回だけで、まだ AI が読んでいないため。
 pub(super) fn text_is_not_enough(reviews: &[PrReview], review: &PrReview) -> bool {
-    review.state == PrReviewState::Declined && ai_declines(reviews, review) >= AI_READS
+    review.state == PrReviewState::Declined
+        && by_ai(review)
+        && ai_declines(reviews, review) >= AI_READS
+}
+
+/// 読み直すかを聞いた様子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextAsk {
+    /// まだ聞いていない。
+    New,
+    /// 答えを待っている。
+    Waiting,
+    /// 1回読んでよい：「もう1度」と答えたか、答えの前に Deck が閉じた（push のあと前の head に戻した、など）。
+    Again,
+    /// 読まない：「読み直さない」と答えたか、利用者が答えずに閉じた。
+    Stop,
 }
 
 /// 差し戻しの知らせに書く、題か本文だけの直しの扱い。
@@ -132,8 +155,24 @@ fn ask(reviews: &[PrReview], review: &PrReview, title: &str) -> String {
 }
 
 impl Service {
-    /// [`text_is_not_enough`] の件を、利用者が「もう1度」と答えたので読み直してよいか。まだ聞いていなければ
-    /// 聞く。停止中と保護中は聞かない（再開後の回が聞く）。
+    /// `review` のあと読み直すかを、利用者に聞いたか。
+    pub(super) fn text_ask(&self, review: &PrReview) -> Result<TextAsk, StoreError> {
+        let known = attention_of(lock(&self.inner).store.as_ref(), &ask_id(review).0)?;
+        Ok(match known {
+            None => TextAsk::New,
+            Some(item) if item.status == AttentionStatus::Open => TextAsk::Waiting,
+            Some(item)
+                if chose_first(&item)
+                    || item.resolution == Some(AttentionResolution::Superseded) =>
+            {
+                TextAsk::Again
+            }
+            Some(_) => TextAsk::Stop,
+        })
+    }
+
+    /// [`text_is_not_enough`] の件を、読み直してよいか。まだ聞いていなければ聞く。停止中と保護中は聞かない
+    /// （再開後の回が聞く）。
     pub(super) fn may_read_text_again(
         &self,
         config: &QueueRepo,
@@ -141,31 +180,28 @@ impl Service {
         pr: &QueuePr,
         now: Timestamp,
     ) -> Result<bool, StoreError> {
-        let id = ask_id(review);
-        let (known, state) = {
-            let inner = lock(&self.inner);
-            (
-                attention_of(inner.store.as_ref(), &id.0)?,
-                inner.store.state()?,
-            )
-        };
-        if let Some(item) = known {
-            return Ok(chose_first(&item));
+        match self.text_ask(review)? {
+            TextAsk::New => {}
+            asked => return Ok(asked == TextAsk::Again),
         }
+        let state = lock(&self.inner).store.state()?;
         let work = super::notices::works_of_pr(&state, &review.pr)
             .next()
             .cloned();
         let text = ask(&state.pr_reviews, review, &pr.title);
-        self.bot_open_attention(&config.repo, question(id, text, OPTIONS, work, now), |_| {
-            Ok(true)
-        })?;
+        self.bot_open_attention(
+            &config.repo,
+            question(ask_id(review), text, OPTIONS, work, now),
+            |_| Ok(true),
+        )?;
         Ok(false)
     }
 
     /// 読み直すかを聞いているうちに、答えの要らなくなった判断待ちを閉じる：新しい push があった、PR が閉じた、
-    /// 利用者がキューに入れた。
+    /// Deck が読まない PR になった、利用者がキューに入れた。
     pub(super) fn close_text_asks(
         &self,
+        queue: &MergeQueue,
         config: &QueueRepo,
         state: &StoredState,
         open: &[QueuePr],
@@ -180,6 +216,9 @@ impl Service {
             let reason = match (review, pr) {
                 (Some(review), Some(pr)) if pr.head_sha != review.head_sha => {
                     "新しい push があったので、新しい変更を読む"
+                }
+                (Some(_), Some(pr)) if (queue.pr_gate)(state, &config.repo, pr).is_err() => {
+                    "Deck が読まない PR になった"
                 }
                 (Some(review), Some(_)) => {
                     let queued = |e: &MergeQueueEntry| e.pr == review.pr && self.queue_active(e);
