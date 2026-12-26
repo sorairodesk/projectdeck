@@ -723,6 +723,11 @@ pub(super) fn register_p_with(h: &Harness, dir: &Path, cloned: &[&str], fields: 
     entry.as_object_mut().unwrap().extend(fields);
     let saved = json!({"projects": [entry]});
     fs::write(dir.join(FILE), saved.to_string()).unwrap();
+    register(h, dir, cloned);
+}
+
+/// `dir` の `projects.json` だけで動く Deck にする。ファイルがなければ、企画 `p` は設定から消したものになる。
+pub(crate) fn register(h: &Harness, dir: &Path, cloned: &[&str]) {
     let rules = RepoRules {
         runner: Arc::new(Gh::default()),
         accounts: GhAccounts::default(),

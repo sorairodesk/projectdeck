@@ -1,4 +1,5 @@
 use crate::common::*;
+use crate::project_registry::removal::{register, register_p_as};
 
 const DECK_PAGE: &str = "http://127.0.0.1:18765/web/p";
 
@@ -1387,6 +1388,90 @@ async fn ui_pick_without_a_token_needs_the_creating_origin_in_an_enabled_mod() {
     let sent: UiNote = read(h.raw(calls.resend(&on_two.id.0, "r6", two)).await).await;
     assert!(matches!(sent.delivery, NoteDelivery::Sent(_)));
     let _: PickImageRef = read(h.raw(calls.upload("p", "u3", two)).await).await;
+}
+
+/// 外した企画の mod の画面からは、トークンなしでは何もできず、企画の名前も Track の題も返さない。足し直すと、前の設定で
+/// そのまま使える（#2166）。
+#[tokio::test]
+async fn a_page_of_a_removed_project_is_a_stranger_until_the_project_is_back() {
+    let h = pick_harness().await;
+    let app = "http://app.example:3000";
+    let calls = PickCalls { app: app.into() };
+    let pages = pick_mod(true, vec![url_page(app, "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("p", &pages).await).await;
+    // 始まったばかりの会話は、動いているものとして数えられる。
+    h.advance(120);
+    let dir = tempfile::tempdir().unwrap();
+    register_p_as(&h, dir.path(), None);
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&api_token()).unwrap())
+        .unwrap();
+    let context = || {
+        let path = format!("/v2/ui-pick/context?url={app}/works/1");
+        cross("GET", &path, app).body(Body::empty()).unwrap()
+    };
+    let owner = async || {
+        let response = h.raw(context()).await;
+        assert_eq!(allowed_origin(&response), Some(app));
+        read::<PickContext>(response).await.project
+    };
+    let p = ProjectId("p".into());
+    assert_eq!(owner().await.as_ref(), Some(&p));
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let note: UiNote = read(h.raw(calls.create_on_app("a")).await).await;
+    h.runtime.0.lock().unwrap().fake.fail_start = false;
+
+    let request = RemoveProjectRequest { id: p.clone() };
+    h.service.remove_project(request).unwrap();
+    let launched = h.launched().len();
+    for request in [
+        context(),
+        calls.upload("p", "u1", app),
+        calls.create_on_app("b"),
+        calls.resend(&note.id.0, "r1", app),
+        calls.issue(&note.id.0, "i1", app),
+    ] {
+        let response = h.raw(request).await;
+        assert_eq!(allowed_origin(&response), None);
+        assert_unauthorized(response);
+    }
+    assert_eq!((h.launched().len(), h.delivered().len()), (launched, 0));
+    assert_eq!(h.github.state().issues.len(), 0);
+    // トークンのある画面から見ても、持ち主はいない。
+    let seen: PickContext = read(h.raw(with_token(context())).await).await;
+    assert_eq!((seen.project, seen.project_name), (None, None));
+
+    let request = AddProjectRequest {
+        id: p.clone(),
+        name: "P".into(),
+        repo: "o/r".into(),
+        expected_login: "Deck".into(),
+        clone: false,
+        base: None,
+    };
+    h.service.add_project(request).unwrap();
+    assert_eq!(owner().await, Some(p));
+    let sent: UiNote = read(h.raw(calls.resend(&note.id.0, "r2", app)).await).await;
+    assert!(matches!(sent.delivery, NoteDelivery::Sent(_)));
+}
+
+/// 設定のファイルから消した企画の mod も、DB に残っていても効かない（#2166）。
+#[tokio::test]
+async fn a_page_of_a_project_gone_from_the_config_is_a_stranger() {
+    let h = pick_harness().await;
+    let app = "http://app.example:3000";
+    let pages = pick_mod(true, vec![url_page(app, "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("p", &pages).await).await;
+    let dir = tempfile::tempdir().unwrap();
+    register(&h, dir.path(), &[]);
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&api_token()).unwrap())
+        .unwrap();
+    let calls = PickCalls { app: app.into() };
+    let response = h.raw(calls.create_on_app("a")).await;
+    assert_eq!(allowed_origin(&response), None);
+    assert_unauthorized(response);
+    assert_eq!(h.launched().len(), 0);
 }
 
 /// トークンなしで通すのは、4つのルートを書いたとおりのパスに POST したときだけ。HEAD、末尾の `/`、
