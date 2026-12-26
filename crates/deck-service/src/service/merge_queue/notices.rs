@@ -118,6 +118,8 @@ pub(crate) struct NoticeMemory {
     seen: HashSet<String>,
     /// 送り直している知らせの、続けて送れなかった回数。
     failures: HashMap<String, u32>,
+    /// 作業セッションに届いたか分からず、dot への分もまだ残せていない知らせ。次の回は dot にだけ回す。
+    doubtful: HashSet<String>,
     /// PR（`owner/repo#番号`、小文字）ごとの CI の直しの繰り返し。
     loops: BTreeMap<String, PrLoop>,
     /// 直前の回に今の状態にあった節目の鍵。ファイルにはこの中の知らせ済みだけを残す。
@@ -830,6 +832,8 @@ impl NoticeMemory {
         // 節目がなくなった知らせの、送れなかった回数は捨てる。
         self.failures
             .retain(|key, _| notices.iter().any(|n| &n.key == key));
+        self.doubtful
+            .retain(|key| notices.iter().any(|n| &n.key == key));
         self.current = notices.iter().map(|n| n.key.clone()).collect();
         if seeding {
             self.seen.extend(notices.into_iter().map(|n| n.key));
@@ -955,19 +959,19 @@ impl NoticeMemory {
         self.failures.remove(key);
     }
 
-    /// 送れなかった（送っていないと分かっている）知らせを数える。続けて [`NOTICE_RETRIES`] 回に
-    /// 達するまでは知らせ済みにせず、次の回に、まだ節目が残っていればもう一度送る。達したら知らせ済みに
-    /// して `true`（送り直しをやめる）を返す。
+    /// 送れなかった（送っていないと分かっている）知らせを数える。知らせ済みにはしないので、次の回に、まだ節目が
+    /// 残っていればもう一度送る。続けて [`NOTICE_RETRIES`] 回に達したら `true`（[`Self::give_up`] で、送り直しを
+    /// やめる）を返す。
     pub(crate) fn failed(&mut self, key: &str) -> bool {
         let count = self.failures.entry(key.to_string()).or_default();
         *count += 1;
-        if *count >= NOTICE_RETRIES {
-            self.failures.remove(key);
-            self.mark_seen(key);
-            true
-        } else {
-            false
-        }
+        *count >= NOTICE_RETRIES
+    }
+
+    /// 送り直しをやめて、知らせ済みにする。
+    pub(crate) fn give_up(&mut self, key: &str) {
+        self.failures.remove(key);
+        self.mark_seen(key);
     }
 }
 
@@ -980,6 +984,16 @@ fn work_pr_state(state: &StoredState, late: &LateWork) -> Option<PrState> {
 
 fn is_merged(state: Option<PrState>) -> bool {
     state == Some(PrState::Merged)
+}
+
+/// dot に残す知らせ1つ：宛先、対象のリポジトリ、文。
+type DotMessage = (CoordinatorId, Vec<RepoRef>, String);
+
+/// 作業セッションに渡せなかった知らせ。
+struct NotSent {
+    error: ApiError,
+    /// CLI に書き始めていたので、届いたかもしれない。
+    unconfirmed: bool,
 }
 
 /// 作業セッションに続けて送れなかった知らせを、企画の dot に回すときの本文。
@@ -1111,7 +1125,7 @@ impl Service {
             }
             let seen = |key: &str| lock(&self.pr_notices).mark_seen(key);
             // 作業セッションに届いたか分からない。
-            let mut unconfirmed = false;
+            let mut unconfirmed = lock(&self.pr_notices).doubtful.contains(&notice.key);
             // CI の直しの知らせは、何回目かを送信の再送の鍵に入れる（同じ head を数え直したあとにもう一度
             // 知らせるとき、前の知らせの再送として捨てられないように）。
             let mut round = None;
@@ -1155,32 +1169,43 @@ impl Service {
                 }
                 _ => {}
             }
+            // 落ちた検査を読んでいる間に止まり始めたら、この節目も次の起動に任せる。知らせを残したあと、知らせ済みの
+            // 記録を残す前にプロセスが終わると、もう一度知らせることになる。
+            if self.stopping.load(Ordering::SeqCst) {
+                restore();
+                break;
+            }
             if notice.to_worker_dot {
-                self.tell_dots(&state, now, |memory| {
-                    if let NoticeTarget::Pr(pr) = &notice.target {
-                        for (dot, text) in self.converge_notices(&state, pr) {
-                            self.push_dot_result(&dot, repos.clone(), text);
-                        }
-                        if works_merged(&state, pr) {
-                            memory.remember_late(&state, pr);
-                        }
+                let mut messages: Vec<DotMessage> = Vec::new();
+                let mut checked = Vec::new();
+                let mut merged = None;
+                if let NoticeTarget::Pr(pr) = &notice.target {
+                    checked = self.converge_notices(&state, pr);
+                    let checks = checked.iter();
+                    messages.extend(checks.map(|c| (c.dot.clone(), repos.clone(), c.text.clone())));
+                    merged = works_merged(&state, pr).then_some(pr);
+                }
+                let mut told: Vec<CoordinatorId> = Vec::new();
+                for session in bound_sessions(&state, &notice.target) {
+                    let Some(dot) = lock(&self.dot_workers).dot_of(session) else {
+                        continue;
+                    };
+                    if !told.contains(&dot) {
+                        messages.push((dot.clone(), repos.clone(), notice.text.clone()));
+                        told.push(dot);
                     }
-                    let mut told: Vec<CoordinatorId> = Vec::new();
-                    for session in bound_sessions(&state, &notice.target) {
-                        let Some(dot) = lock(&self.dot_workers).dot_of(session) else {
-                            continue;
-                        };
-                        if !told.contains(&dot) {
-                            self.push_dot_result(&dot, repos.clone(), notice.text.clone());
-                            told.push(dot);
-                        }
+                }
+                self.tell_dots(&state, now, messages, |memory| {
+                    self.mark_converged(&checked);
+                    if let Some(pr) = merged {
+                        memory.remember_late(&state, pr);
                     }
                     memory.mark_seen(&notice.key);
                 });
                 continue;
             }
             let writers = writers(&state, &notice.target);
-            if let Some(session) = pick_writer(&writers) {
+            if let Some(session) = pick_writer(&writers).filter(|_| !unconfirmed) {
                 let request = SendRequest {
                     text: format!("{}\n\n{WORK_GUIDE}", notice.text),
                     attachments: Vec::new(),
@@ -1191,7 +1216,7 @@ impl Service {
                         None => format!("pr-notice:{}:{}", notice.key, session.id),
                     }),
                 };
-                match self.send_pr_notice(&session.id, &request, &repos) {
+                match self.post_pr_notice(&session.id, &request, &repos) {
                     Ok(true) => {
                         let mut memory = lock(&self.pr_notices);
                         memory.sent(&notice.key);
@@ -1207,53 +1232,50 @@ impl Service {
                         restore();
                         continue;
                     }
-                    // 内部の失敗は、送ったあとの記録（再送の鍵など）で起きたかもしれない。送り直すと
-                    // 同じ知らせが2通になるので、送り直さない。dot に回す知らせは、回せたときに知らせ済みにする
-                    // （先に付けると、間で Deck が止まったときに、どこにも届かない。#1490）。
-                    Err(error) if error.kind == ApiErrorKind::Internal => {
+                    // 書き始めたあとの失敗。送り直すと同じ知らせが2通になるので、送り直さない。dot に回す知らせは、
+                    // 回せたときに知らせ済みにする（先に付けると、間で Deck が止まったときに、どこにも届かない。
+                    // #1490）。
+                    Err(NotSent {
+                        error,
+                        unconfirmed: true,
+                    }) => {
                         eprintln!(
                             "deck-service: PR の知らせを {} に送れたか分からない（送り直さない）: {}",
                             session.id, error.message
                         );
                         unconfirmed = true;
                     }
-                    Err(error) => {
+                    Err(NotSent { error, .. }) => {
                         eprintln!(
                             "deck-service: PR の知らせを {} に送れない: {}",
                             session.id, error.message
                         );
-                        // CI が通った知らせは、届かなくても送り直さない（記録はもう捨ててある）。
-                        if matches!(notice.fix, Some(FixMark::Passed { .. })) {
+                        // 渡す前の、保存先の読み書きの失敗。相手は受け取れるので、どの知らせも送り直す（#1624）。
+                        let again = error.kind == ApiErrorKind::Internal;
+                        // CI が通った知らせは、相手が受け取れないなら送り直さない（記録はもう捨ててある）。
+                        if !again && matches!(notice.fix, Some(FixMark::Passed { .. })) {
                             seen(&notice.key);
                             continue;
                         }
                         // dot にも回さない知らせは、どこにも届かない。知らせ済みにせず、次の回に送り直す。
                         // 続けて送れないときは、送り直しをやめて企画の dot に回す（dot がいなければ捨てる）。
-                        if !notice.tell_dot {
-                            let dot = coordinator_id(&notice.project);
-                            self.tell_dots(&state, now, |memory| {
-                                if !memory.failed(&notice.key) {
-                                    return;
-                                }
-                                let has_dot = lock(&self.dots).contains_key(&dot);
-                                eprintln!(
-                                    "deck-service: PR の知らせ {} を {NOTICE_RETRIES} 回続けて送れなかったので、\
-                                     送り直しをやめる{}",
-                                    notice.key,
-                                    if has_dot {
-                                        "（企画の dot に回す）"
-                                    } else {
-                                        ""
-                                    }
-                                );
-                                if has_dot {
-                                    self.push_dot_result(
-                                        &dot,
-                                        repos.clone(),
-                                        gave_up_text(&notice.text),
+                        if again || !notice.tell_dot {
+                            let given_up = lock(&self.pr_notices).failed(&notice.key)
+                                && {
+                                    eprintln!(
+                                        "deck-service: PR の知らせ {} を {NOTICE_RETRIES} 回続けて送れなかったので、\
+                                         送り直しをやめる（企画の dot がいれば回す）",
+                                        notice.key
                                     );
-                                }
-                            });
+                                    let dot = coordinator_id(&notice.project);
+                                    let message = (dot, repos.clone(), gave_up_text(&notice.text));
+                                    self.tell_dots(&state, now, vec![message], |memory| {
+                                        memory.give_up(&notice.key);
+                                    })
+                                };
+                            if !given_up {
+                                restore();
+                            }
                             continue;
                         }
                     }
@@ -1270,22 +1292,16 @@ impl Service {
             }
             let dot = coordinator_id(&notice.project);
             let text = format!("{}\n（{}）", notice.text, NOTE_FOR_DOT);
-            let told = self.tell_dots(&state, now, |memory| {
-                self.push_dot_result(&dot, repos.clone(), text.clone());
+            let told = self.tell_dots(&state, now, vec![(dot, repos, text)], |memory| {
+                memory.doubtful.remove(&notice.key);
                 memory.mark_seen(&notice.key);
             });
-            if told {
-                continue;
-            }
-            // Deck が止まり始めた。作業セッションに何も渡していなければ、次の起動に任せる。届いたか分からない
-            // ものは、次の起動で送り直すと2通になりうるので、dot への分をデータベースに直接残す。
-            if !unconfirmed || !self.keep_for_dot(&dot, repos, &text) {
+            if !told {
+                if unconfirmed {
+                    lock(&self.pr_notices).doubtful.insert(notice.key.clone());
+                }
                 restore();
-                continue;
             }
-            let mut memory = lock(&self.pr_notices);
-            memory.mark_seen(&notice.key);
-            memory.keep(&state, now);
         }
         lock(&self.pr_notices).keep(&state, now);
         // 失敗の節目は、知らせたかにかかわらず失敗の記録に残す（#150）。
@@ -1378,36 +1394,43 @@ impl Service {
         self.fix_stopped(pr) || failed.is_some_and(again)
     }
 
-    /// 節目1つ分の知らせを dot に積み、積んだことを覚えるまでを `tell` で行い、記録をその場で残す（回が終わる
-    /// 前に Deck が止まっても、次の起動で同じ節目を知らせ直さないため）。Deck がもう止まり始めていれば、何もせず
-    /// `false` を返す。[`Service::shutdown`] は、この鍵を持って止める印を付けてから、積んだ知らせを移して残す。
-    /// だから、ここで積んだものは必ず移される。`dots`・`dot_workers` を持たずに呼ぶ。
+    /// 節目1つ分の知らせ（宛先の dot、対象のリポジトリ、文）を dot の順番待ちに残し、残せたら `told` で知らせ済みに
+    /// して、その記録も残す。先に記録すると、dot のターンの間に Deck が落ちたときに、どこにも届かない（#1624）。残せ
+    /// なければ何も覚えずに `false` を返す（次の回にやり直す）。残したものは、Deck が止まっても次の起動で渡る。
+    ///
+    /// 残してから記録する前に落ちたときだけは、次の起動で同じ知らせをもう一度残す。外した企画の dot（#419）と、いない
+    /// dot の分は捨てる。`inner`・`dots`・`dot_workers`・`pr_notices` を持たずに呼ぶ。
     fn tell_dots(
         &self,
         state: &StoredState,
         now: Timestamp,
-        tell: impl FnOnce(&mut NoticeMemory),
+        messages: Vec<DotMessage>,
+        told: impl FnOnce(&mut NoticeMemory),
     ) -> bool {
-        let mut memory = lock(&self.pr_notices);
-        if self.stopping.load(Ordering::SeqCst) {
-            return false;
+        let removed: HashSet<CoordinatorId> =
+            self.removed_projects().iter().map(coordinator_id).collect();
+        let listens =
+            |dot: &CoordinatorId| !removed.contains(dot) && lock(&self.dots).contains_key(dot);
+        let rows: Vec<NewBotMessage> = messages
+            .into_iter()
+            .filter(|(dot, ..)| listens(dot))
+            .map(|(dot, repos, text)| {
+                self.new_bot_message(QueueTarget::Coordinator(dot), repos, text)
+            })
+            .collect();
+        if !rows.is_empty() {
+            let kept = lock(&self.inner).store.put_bot_messages(&rows);
+            if let Err(error) = kept {
+                eprintln!(
+                    "deck-service: PR の知らせを dot の順番待ちに残せない（次の回にやり直す）: {error}"
+                );
+                return false;
+            }
         }
-        tell(&mut memory);
+        let mut memory = lock(&self.pr_notices);
+        told(&mut memory);
         memory.keep(state, now);
         true
-    }
-
-    /// Deck が止まり始めたあとで、dot への知らせをデータベースに直接残す（メモリに積むと、もう移されない）。次の
-    /// 起動で渡る。残せなければ `false`。dot がいなければ、積むときと同じく捨てる。
-    fn keep_for_dot(&self, dot: &CoordinatorId, repos: Vec<RepoRef>, text: &str) -> bool {
-        if !lock(&self.dots).contains_key(dot) {
-            return true;
-        }
-        let kept = self.put_bot_message(QueueTarget::Coordinator(dot.clone()), repos, text);
-        if let Err(error) = &kept {
-            eprintln!("deck-service: {dot} への知らせを順番待ちに残せない: {error}");
-        }
-        kept.is_ok()
     }
 
     /// merge を知らせた回に取得が遅れていた作業の、作業の終わりの確かめを送る（#875）。同じ PR のほかの作業の
@@ -1419,10 +1442,11 @@ impl Service {
             if !self.bot.gate.allows(&BotTarget::of(&repos)) {
                 continue;
             }
-            self.tell_dots(state, now, |memory| {
-                for (dot, text) in self.converge_notices(state, &pr) {
-                    self.push_dot_result(&dot, repos.clone(), text);
-                }
+            let checked = self.converge_notices(state, &pr);
+            let checks = checked.iter();
+            let messages = checks.map(|c| (c.dot.clone(), repos.clone(), c.text.clone()));
+            self.tell_dots(state, now, messages.collect(), |memory| {
+                self.mark_converged(&checked);
                 memory.forget_late(state, &pr);
             });
         }
@@ -1437,6 +1461,17 @@ impl Service {
         request: &SendRequest,
         repos: &[RepoRef],
     ) -> Result<bool, ApiError> {
+        self.post_pr_notice(id, request, repos)
+            .map_err(|failed| failed.error)
+    }
+
+    /// [`Self::send_pr_notice`] の、渡せなかったときに、書き始めていたかも返す形。
+    fn post_pr_notice(
+        &self,
+        id: &SessionId,
+        request: &SendRequest,
+        repos: &[RepoRef],
+    ) -> Result<bool, NotSent> {
         let mut runtime = lock(&self.runtime);
         // `shutdown` は `runtime` を持ったまま全部閉じる。その後ろで待っていたら、閉じた相手を起こし直さない。
         if self.stopping.load(Ordering::SeqCst) {
@@ -1445,11 +1480,13 @@ impl Service {
         let print = Self::fingerprint(SessionRoute::SendMessage, &id.0, request);
         let mut held = false;
         let mut queued = false;
+        let mut unconfirmed = false;
         let sent = self.once_bot_sending(&request.idempotency_key, print, || {
             let text = &request.text;
             let (sent, row) = self.bot_post_to_session(runtime.as_mut(), id, text, repos)?;
             held = sent == BotSent::Held;
             queued = row.is_some();
+            unconfirmed = matches!(sent, BotSent::Sent(_) | BotSent::Unconfirmed);
             sent.accepted(true).map(|outcome| (outcome, row))
         });
         match sent {
@@ -1468,7 +1505,8 @@ impl Service {
                 );
                 Ok(false)
             }
-            sent => sent.map(|_| true),
+            Err(error) => Err(NotSent { error, unconfirmed }),
+            Ok(_) => Ok(true),
         }
     }
 }
@@ -1566,6 +1604,7 @@ mod tests {
         }
         // 続けて NOTICE_RETRIES 回送れなかったら、知らせ済みのままにして送り直さない。
         assert!(memory.failed("a"));
+        memory.give_up("a");
         assert!(memory.take_new(vec![notice("a")]).is_empty());
         assert!(memory.failures.is_empty());
     }
