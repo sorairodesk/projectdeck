@@ -11,7 +11,7 @@ use crate::WorkHostError;
 use crate::devices::PlaceError;
 use crate::devices::placement::{AskedBy, Refusal};
 use crate::host_status::{AccountUsage, ClaudeBlockLeft, HostMonitor, SessionInfo};
-use deck_store::StoredState;
+use deck_store::{StoreError, StoredState};
 
 /// ホストが混んでいて、待てば始められる断りの文の頭。
 const HOSTS_BUSY: &str = "ホストが混んでいるので、新しい作業はまだ始められない";
@@ -44,6 +44,11 @@ impl Service {
             .store
             .attention(id)
             .is_ok_and(|item| item.status == AttentionStatus::Open)
+    }
+
+    /// 開いている判断待ちの全部（ntfy の知らせの見回りが読む、#1850）。
+    pub(crate) fn open_attention(&self) -> Result<Vec<AttentionItem>, StoreError> {
+        Ok(lock(&self.inner).store.state()?.open_attention)
     }
 
     /// 開発に使う端末と、その印。

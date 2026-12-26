@@ -110,10 +110,11 @@ fn deckctl_knows_every_file_beside_the_config() {
 
     // 「あるファイルの隣」を作る式（`….with_file_name(名前)` と `….parent().unwrap_or(Path::new("")).join(名前)`）の
     // 名前を全部拾う。設定の隣のものは一覧の定数に、ほかのファイルの隣のものは `ELSEWHERE` に入っている。
-    const ELSEWHERE: [&str; 8] = [
+    const ELSEWHERE: [&str; 9] = [
         "MCP_LAUNCH_FILE",
         "results::MEASUREMENT_RESULTS_FILE",
         "\"claude-account-limits.json\"",
+        "\"attention-pushes.json\"",
         "\"interrupted.json\"",
         "\"gateway.json\"",
         "\"gateway-events.json\"",
