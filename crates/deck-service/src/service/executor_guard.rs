@@ -447,6 +447,26 @@ impl Service {
         self.record(&mut inner, now, event)
     }
 
+    /// まだ終わったと確かめられない Codex の会話。前の起動の残りを先に置く。
+    ///
+    /// いないと分かって、記録を書くだけのものは入れない。入れると、会話が終わったと配った直後に取り直した画面に、
+    /// 「終わらせている途中」が残る。
+    pub(super) fn codex_guards(&self) -> Vec<CodexGuard> {
+        let of = |binding: &NewExecutorBinding, ending| CodexGuard {
+            session: binding.session.clone(),
+            ending,
+        };
+        let prior = lock(&self.executor_guards).clone();
+        let executors = lock(&self.executors);
+        let ending = executors
+            .iter()
+            .filter(|held| matches!(held.phase, Phase::Ending | Phase::Left));
+        let prior = prior.iter().map(|guard| of(guard, false));
+        prior
+            .chain(ending.map(|held| of(&held.binding, true)))
+            .collect()
+    }
+
     /// 守っている作業フォルダ。前の起動の残りを先に置く。
     pub(super) fn guarded_dirs(&self) -> Vec<GuardedDirs> {
         let guards = lock(&self.executor_guards).clone();
@@ -645,6 +665,24 @@ pub(super) mod tests {
         lock(&service.executor_guards).push(binding(&real.join("sub"), Some(&root.join("tree"))));
         assert!(service.is_guarded(&root.join("tree/x")));
         assert!(!service.is_guarded(&root.join("other")));
+    }
+
+    /// 画面には、残っているかもしれない間だけ出す。いないと分かったら、記録を書けるまでフォルダを守っていても出さない。
+    #[test]
+    fn an_executor_known_to_be_gone_is_not_shown() {
+        let home = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let id = SessionId("c".into());
+        let shown = || -> Vec<bool> { service.codex_guards().iter().map(|g| g.ending).collect() };
+        service.hold_executor(Held::starting(binding(home.path(), None)));
+        assert!(shown().is_empty());
+        service.executor_closing(&id);
+        assert_eq!(shown(), [true]);
+        service.executor_failed(&id, true, None);
+        assert_eq!(shown(), [true]);
+        service.executor_failed(&id, false, None);
+        assert!(shown().is_empty());
+        assert!(service.is_guarded(home.path()));
     }
 
     /// 終わる途中の Codex のフォルダも、待てば始められる断りにする。

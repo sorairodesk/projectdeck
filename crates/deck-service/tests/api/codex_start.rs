@@ -241,7 +241,7 @@ pub(crate) fn idle_codex(k: &str) -> StartSessionRequest {
 
 impl Deck {
     pub(crate) fn start(&self, request: StartSessionRequest) -> Result<AgentSession, ApiError> {
-        let started = self.h.service.start_session(request, false);
+        let started = self.h.service.start_session(request, true);
         started.map(|response| response.session)
     }
 
@@ -423,6 +423,20 @@ async fn codex_starts_only_where_it_is_enabled() {
     }
 }
 
+/// 画面の前の人の要求でなければ、API のトークンがあっても始めない。Claude は今までどおり始められる。
+#[tokio::test]
+async fn only_a_person_at_the_screen_starts_codex() {
+    let disk = Disk::new("svc-person");
+    let d = disk.open();
+    let response = d.h.post("/v2/sessions", &on_codex("k")).await;
+    error(response, ApiErrorKind::Forbidden).await;
+    d.assert_untouched("画面の人でない").await;
+    let response = d.h.post("/v2/sessions", &request("c", 1, None)).await;
+    read::<SessionResponse>(response).await;
+    // 断った後に、画面から同じ鍵で始められる。
+    d.start(on_codex("k")).unwrap();
+}
+
 /// 予約の前の断りは、何も残さず、わけに合う名前を付ける。直したら、同じ鍵で始められる。
 #[tokio::test]
 async fn a_refused_start_leaves_nothing() {
@@ -496,13 +510,11 @@ async fn a_refused_start_leaves_nothing() {
     assert_eq!(refuse(on_codex("k")).kind, ApiErrorKind::Conflict);
     d.assert_untouched("ドレイン").await;
     read::<serde_json::Value>(d.h.delete(deck_service::DRAIN_PATH).await).await;
+    // 画面の人が始めるので、bot の停止中でも始められる。
     pause(&d.h.service);
     d.h.service.bot_drive().unwrap();
-    assert_eq!(refuse(on_codex("k")).kind, ApiErrorKind::Conflict);
-    d.assert_untouched("bot の停止中").await;
-    // 画面の人なら、bot の停止中でも始められる。
-    let by_person = d.h.service.start_session(on_codex("k"), true).unwrap();
-    d.until(&by_person.session.id, SessionState::Idle).await;
+    let id = d.start(on_codex("k")).unwrap().id;
+    d.until(&id, SessionState::Idle).await;
 }
 
 /// 企画の作業を別の端末で動かすと決めていれば、サービスの PC で勝手に始めない。

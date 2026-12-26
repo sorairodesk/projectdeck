@@ -63,6 +63,10 @@ impl Service {
             &state,
             &mut tracks,
         );
+        let codex = self.codex_view();
+        if let Some(codex) = &codex {
+            super::codex_view::fill_cards(&state, &codex.guards, &mut tracks);
+        }
         {
             let queue = lock(&self.start_queue);
             super::limit_resume::fill_cards(&queue, &lock(&self.limit_resumes), &mut tracks);
@@ -104,7 +108,7 @@ impl Service {
             said,
             steps,
             limit_waits,
-            codex: None,
+            codex,
         })
     }
 

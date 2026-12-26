@@ -430,6 +430,9 @@ async fn work_in_a_guarded_folder_asks_for_no_room() {
         let asks = h.runtime.0.lock().unwrap().leftover_asks;
         assert_eq!(asks == 0, waits, "{folder} {parked}");
         assert_eq!(states(&h).await, [LimitStopState::Waiting], "{folder}");
+        h.service.show_waits_again().unwrap();
+        let held = h.state().await.codex.unwrap().held;
+        assert_eq!(held.contains(&id), waits, "{folder} {parked}");
         h.runtime.0.lock().unwrap().no_room = false;
         h.advance(600);
         look(&h);

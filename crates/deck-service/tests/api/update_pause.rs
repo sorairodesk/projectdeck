@@ -377,6 +377,9 @@ async fn parked_work_waits_for_a_guarded_folder() {
     }
     assert!(h.asked(&id).is_empty());
     assert_eq!(h.runtime.0.lock().unwrap().leftover_asks, 0);
+    h.service.show_waits_again().unwrap();
+    let held = h.state().await.codex.unwrap().held;
+    assert_eq!(held, std::slice::from_ref(&id));
     guard.lift(&h);
     h.round();
     assert_eq!(h.asked(&id).len(), 1);
