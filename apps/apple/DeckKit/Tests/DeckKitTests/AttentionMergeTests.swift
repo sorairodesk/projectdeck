@@ -77,6 +77,16 @@ final class AttentionMergeTests: XCTestCase {
         XCTAssertTrue(AttentionMerge.groups([a, b]).isEmpty)
     }
 
+    /// 答えのないまま保留にした確認（#841）は、同じ操作でも1件ずつ答え、題は問いの文をそのまま出す。
+    func testHeldPermissionsAreAnsweredOneByOne() {
+        let a = permission("permission:s:1", 1, "Bash", "npm install x")
+        let b = permission("held-permission:permission:s:0", 2, "Bash", "npm install x")
+        XCTAssertTrue(AttentionMerge.groups([a, b]).isEmpty)
+        XCTAssertEqual(AttentionMerge.canSendTogether(a, b), "1件ずつ答える確認")
+        XCTAssertEqual(Presentation.attentionTitle(a), "Bash の実行を許可しますか")
+        XCTAssertEqual(Presentation.attentionTitle(b), b.ask)
+    }
+
     func testDifferentKindsNeverMerge() {
         let a = item("a", 1, .question, "API のベース URL は何にしますか？", [])
         let b = item("b", 2, .decision, "API のベース URL は何にしますか？", [])

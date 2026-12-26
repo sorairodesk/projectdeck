@@ -41,6 +41,7 @@ mod gateway;
 mod gateway_answers;
 mod gh_gate;
 mod harness;
+mod held_permission;
 mod icon_suggest;
 mod idea_judgments;
 mod ideas;

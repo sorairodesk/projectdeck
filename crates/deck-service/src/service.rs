@@ -115,6 +115,7 @@ mod overnight_decide;
 mod pause_record;
 mod perf_watch;
 mod release_candidate;
+pub(crate) use held_permission::answered_by_held;
 pub(crate) use merge_queue::is_promote;
 pub use release_candidate::ReleaseDesk;
 pub(crate) use release_candidate::{collect_release_tool, is_release_ask};
@@ -130,6 +131,8 @@ pub use merge_queue::{
 pub use project_clones::{CloneSettings, DeckClones};
 pub use project_registry::{ProjectRegistry, RepoRules};
 mod harness;
+/// 答えのない許可の保留（#841）。
+mod held_permission;
 pub use harness::apply_work_harness;
 pub use work_autonomy::{WORK_AUTONOMY_FILE, WorkAutonomySettings, load_work_autonomy};
 mod decision_explanation;
@@ -368,6 +371,8 @@ pub struct Service {
     attention_feedback: Mutex<attention_feedback::AttentionFeedback>,
     /// まとめて送った答えと、答えの食い違いの記録（#270、`attention_groups.rs`）。持ったままほかのロックは取らない。
     attention_groups: Mutex<attention_groups::AttentionGroups>,
+    /// 許可した保留のうち、まだ使っていないもの（#841）。持ったままほかのロックは取らない。
+    held_permissions: Mutex<held_permission::HeldPermissions>,
     /// 期限の前の知らせを送った判断待ち（#268）。
     deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
@@ -959,6 +964,12 @@ fn policy_summary(item: &AttentionItem, answer: Option<&AttentionAnswer>) -> Str
         .permission
         .as_ref()
         .map_or("?", |permission| permission.tool_name.as_str());
+    if held_permission::answered_by_held(item) {
+        return match answer {
+            Some(AttentionAnswer::Deny(_)) => format!("保留中なので断った: {tool}"),
+            _ => format!("保留のときの答えで許可した: {tool}"),
+        };
+    }
     let tier = item.risk.map_or("段階なし", RiskTier::label);
     format!("{verb}: {tool}（{tier}、risk_policy）")
 }
@@ -1033,6 +1044,7 @@ impl Service {
             pressure_enforcement_connected: AtomicBool::new(false),
             attention_seen: Mutex::new(attention_seen::AttentionSeenLog::open(&deps.dots.dir)),
             attention_groups: Mutex::new(attention_groups::AttentionGroups::open(&deps.dots.dir)),
+            held_permissions: Mutex::new(held_permission::HeldPermissions::open(&deps.dots.dir)),
             deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
                 &deps.dots.dir,
             )),
@@ -1568,7 +1580,10 @@ impl Service {
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
         self.follow_executors(&events);
+        // 許可した保留と同じ操作は、記録する前に通す（#841）。
+        let settled = self.settle_held_asks(runtime, &mut events);
         self.record_events(&events);
+        self.end_held_grants(&events);
         self.hear_executors(runtime.drain_signals());
         self.review_approvals(runtime);
         self.review_executors(runtime);
@@ -1586,6 +1601,10 @@ impl Service {
         self.note_limit_stops(&limits, &events);
         // dot が始めた作業の節目を、その dot に知らせる。
         self.notify_dot_workers(runtime, &events, counted);
+        // 上で CLI に答えたので、閉じる出来事を取り出す。
+        if settled {
+            self.pump_locked(runtime);
+        }
     }
 
     fn record_events(&self, events: &[DeckEvent]) {
@@ -2136,6 +2155,9 @@ fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), Ap
     }
     let permission = item.kind == AttentionKind::Permission;
     match answer {
+        AttentionAnswer::Allow(allow) if allow.remember && is_held_permission(&item.id) => {
+            Err(invalid("保留の確認で許可できるのは1回だけ"))
+        }
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) if permission => Ok(()),
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) => {
             Err(invalid("allow と deny は権限の確認にだけ使える"))

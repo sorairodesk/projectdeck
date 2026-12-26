@@ -8,7 +8,7 @@ use deck_api::{
     AgentList, AgentRow, AgentSectionKind, AgentSession, BindingTarget, Effort, ExternalSource,
     GitHubItem, ProjectId, RestartAction, RestartHandling, SessionId, SessionRole, SessionSaid,
     SessionState, StateSnapshot, Timestamp, Track, TrackCard, TrackItem, UsageTotal, WorkRef,
-    WorkSummary,
+    WorkSummary, is_held_permission,
 };
 
 use crate::cards::{ago, card_tone_class, clock, session_class};
@@ -233,12 +233,12 @@ fn newest_first(
     b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0))
 }
 
-/// 開いた判断待ちがあるか。
+/// 答えるまで進まない、開いた判断待ちがあるか。保留の確認（#841）では、会話は止まらない。
 fn is_asking(state: &StateSnapshot, session: &SessionId) -> bool {
     state
         .attention
         .iter()
-        .any(|item| item.session.as_ref() == Some(session))
+        .any(|item| item.session.as_ref() == Some(session) && !is_held_permission(&item.id))
 }
 
 /// 失敗したセッションを判断待ちに出しておく長さ（秒）。失敗したプロセスは観測が途切れ、サービスの区分では5分で

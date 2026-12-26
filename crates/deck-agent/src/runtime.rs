@@ -1179,6 +1179,11 @@ where
         })
     }
 
+    fn may_hold(&self, session: &SessionId, request_id: &str) -> bool {
+        self.handle(session)
+            .is_ok_and(|handle| lock(&handle.machine).may_hold(request_id))
+    }
+
     fn interrupt(&mut self, session: &SessionId) -> Result<(), AgentError> {
         let request_id = new_uuid()?;
         self.apply(session, |machine| {

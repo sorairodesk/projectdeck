@@ -569,6 +569,11 @@ pub trait AgentRuntime: Send {
         request_id: &str,
         decision: PermissionDecision,
     ) -> Result<(), AgentError>;
+    /// 答えを待っている権限の確認を、答えがなければ保留にして、あとから通してよいか（#841）。コマンドの動く
+    /// フォルダが分かり、Deck が中身を読めたものだけ。
+    fn may_hold(&self, _session: &SessionId, _request_id: &str) -> bool {
+        false
+    }
     /// 今のターンを止める。セッションは続けて使える。
     fn interrupt(&mut self, session: &SessionId) -> Result<(), AgentError>;
     /// プロセスを終わらせ、終わりを回収する。

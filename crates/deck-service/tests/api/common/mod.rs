@@ -69,6 +69,11 @@ pub struct RuntimeState {
     pub sends_as_user: bool,
     /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
+    /// 権限の確認を保留にしてよいことにする（本物は `work-autonomy` の会話だけ、#841）。閉じる出来事に、本物と
+    /// 同じく答えを付ける。
+    pub holdable: bool,
+    /// 次の権限の確認への答えを、この失敗にする（CLI に何も渡していない）。
+    pub fail_permission: Option<AgentError>,
     /// 権限の確認に答えたときに、続けて出す出来事（答えの途中でほかの状態が変わる場合の代わり）。
     pub on_permission: Vec<DeckEvent>,
     /// 次の取り出しで渡す実行の記録（#160）。
@@ -255,19 +260,34 @@ impl AgentRuntime for TestRuntime {
         // deck-agent と同じく、期限で断ったものは期限切れとして閉じる。
         let resolution = matches!(decision, PermissionDecision::Expire { .. })
             .then_some(AttentionResolution::Expired);
+        if let Some(error) = state.fail_permission.take() {
+            return Err(error);
+        }
+        let answer = state.holdable.then(|| match &decision {
+            PermissionDecision::Allow { .. } => allow(),
+            PermissionDecision::Deny { message } | PermissionDecision::Expire { message } => {
+                AttentionAnswer::Deny(DenyAnswer {
+                    message: message.clone(),
+                })
+            }
+        });
         state.fake.answer_permission(id, request_id, decision)?;
         state
             .pending
             .push_back(DeckEvent::AttentionResolved(AttentionResolved {
                 id: AttentionId(format!("a-{request_id}")),
                 status: AttentionStatus::Answered,
-                answer: None,
+                answer,
                 resolved_at: at(T0),
                 resolution,
             }));
         let changes = std::mem::take(&mut state.on_permission);
         state.pending.extend(changes);
         Ok(())
+    }
+
+    fn may_hold(&self, _: &SessionId, _: &str) -> bool {
+        self.0.lock().unwrap().holdable
     }
 
     fn interrupt(&mut self, id: &SessionId) -> Result<(), AgentError> {

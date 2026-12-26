@@ -274,8 +274,9 @@ pub(super) fn superseded(id: &AttentionId, now: Timestamp) -> DeckEvent {
 /// - 作業セッションの権限の確認は、入っている期限と既定にかかわらず、開いてから10分
 ///   （[`PERMISSION_WAIT_SECS`]）か、それより早い期限で、いつも断る（`cancel`）。期限の欄がない前の版
 ///   のものも、`hold` が入っているものも同じ。権限の確認で CLI を何時間も止めず、期限で許可もしない。
+/// - 保留の確認（#841）は、答えるまで待つ。
 fn due(item: &AttentionItem) -> Option<(Timestamp, TimeoutDefault)> {
-    if is_dot_write(&item.id) || merge_queue::is_promote(&item.id) {
+    if is_dot_write(&item.id) || merge_queue::is_promote(&item.id) || is_held_permission(&item.id) {
         return None;
     }
     if item.kind == AttentionKind::Permission {
@@ -877,8 +878,10 @@ impl Service {
         let (Some(session), Some(permission)) = (&item.session, &item.permission) else {
             return false;
         };
+        // 保留にできるものは、あとから許可できるように残してから断る（#841）。
+        let held = self.hold_on_timeout(runtime, item);
         let decision = PermissionDecision::Expire {
-            message: PERMISSION_TIMEOUT_MESSAGE.into(),
+            message: held.unwrap_or(PERMISSION_TIMEOUT_MESSAGE).into(),
         };
         // プロセスがもうなければ答えられないので、判断待ちだけを閉じる（次の整理でまた断ろうとしない
         // ように）。
@@ -889,6 +892,7 @@ impl Service {
                     "deck-service: 期限を過ぎた権限の確認 {} を断れないので閉じる: {error}",
                     item.id
                 );
+                self.drop_held_of(item);
                 let resolved = AttentionResolved {
                     id: item.id.clone(),
                     status: AttentionStatus::Dismissed,
@@ -1073,6 +1077,11 @@ mod tests {
         assert_eq!(
             due(&old),
             Some((at(PERMISSION_WAIT_SECS), TimeoutDefault::Cancel))
+        );
+        // 保留にしたもの（#841）は、答えるまで待つ。
+        assert_eq!(
+            due(&item("held-permission:p", AttentionKind::Permission)),
+            None
         );
         // 期限のない質問は閉じない。
         let mut open = item("q", AttentionKind::Question);

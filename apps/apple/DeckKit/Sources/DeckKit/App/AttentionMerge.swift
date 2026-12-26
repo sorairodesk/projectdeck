@@ -180,6 +180,9 @@ public enum AttentionMerge {
         if from.kind != to.kind {
             return "種類が違う"
         }
+        if Presentation.isHeldPermission(from.id) || Presentation.isHeldPermission(to.id) {
+            return "1件ずつ答える確認"
+        }
         let (a, b) = (Prepared(from), Prepared(to))
         if from.kind == .permission {
             if a.operation == nil || a.operation != b.operation {
@@ -372,6 +375,10 @@ public enum AttentionMerge {
         }
         // 食い違いの判断待ち（#270）は1件ずつ別のことを聞いているので、文が似ていても組にしない。
         if a.id.hasPrefix(answerConflictPrefix) || b.id.hasPrefix(answerConflictPrefix) {
+            return nil
+        }
+        // 保留の確認（#841）は、許可すると別の時に別の会話で動くので、1件ずつ答える。
+        if Presentation.isHeldPermission(a.id) || Presentation.isHeldPermission(b.id) {
             return nil
         }
         if a.kind == .permission {

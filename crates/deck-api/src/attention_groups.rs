@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AttentionAnswer, AttentionId, AttentionItem, AttentionKind, IdempotencyKey, ProjectId,
-    Timestamp,
+    Timestamp, is_held_permission,
 };
 
 /// 食い違いの判断待ちの ID の頭。続きは、後から答えた判断待ちの ID。
@@ -158,6 +158,10 @@ fn alike(a: &Prepared, b: &Prepared) -> Option<&'static str> {
     if is_answer_conflict(a.id) || is_answer_conflict(b.id) {
         return None;
     }
+    // 保留の確認（#841）は、許可すると別の時に別の会話で動くので、1件ずつ答える。
+    if is_held_permission(a.id) || is_held_permission(b.id) {
+        return None;
+    }
     if a.kind == AttentionKind::Permission {
         return (a.operation.is_some() && a.operation == b.operation)
             .then_some("似た操作の権限の確認");
@@ -266,6 +270,9 @@ pub fn groups(items: &[&AttentionItem]) -> Vec<MergeGroup> {
 pub fn can_send_together(from: &AttentionItem, to: &AttentionItem) -> Result<(), &'static str> {
     if from.kind != to.kind {
         return Err("種類が違う");
+    }
+    if is_held_permission(&from.id) || is_held_permission(&to.id) {
+        return Err("1件ずつ答える確認");
     }
     let (a, b) = (Prepared::of(from), Prepared::of(to));
     if from.kind == AttentionKind::Permission {
@@ -628,6 +635,18 @@ mod tests {
         assert!(is_answer_conflict(&a.id) && !is_answer_conflict(&b.id));
         assert!(groups(&[&a, &b]).is_empty());
         assert_eq!(similar(&a, &b), None);
+    }
+
+    /// 保留の確認（#841）は、同じ操作でも1件ずつ答える。
+    #[test]
+    fn held_permissions_are_answered_one_by_one() {
+        let a = permission("permission:s:1", 1, "Bash", "npm install x");
+        let mut b = permission("permission:s:2", 2, "Bash", "npm install x");
+        assert_eq!(can_send_together(&a, &b), Ok(()));
+        b.id = AttentionId(format!("{}permission:s:0", crate::HELD_PERMISSION_PREFIX));
+        assert!(groups(&[&a, &b]).is_empty());
+        assert_eq!(can_send_together(&a, &b), Err("1件ずつ答える確認"));
+        assert_eq!(can_send_together(&b, &a), Err("1件ずつ答える確認"));
     }
 
     /// 権限の確認は、カードに出る中身が全部同じで、全文が見えているときだけ、まとめて答えられる（#1894）。

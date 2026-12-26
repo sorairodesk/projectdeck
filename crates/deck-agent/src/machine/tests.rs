@@ -1049,6 +1049,49 @@ fn an_autonomous_session_goes_on_and_asks_only_what_it_cannot_undo() {
     assert!(response.get("updatedPermissions").is_none(), "{response}");
 }
 
+/// 答えがないとき保留にしてよいのは、`work-autonomy` の会話で Deck が中身を読めた確認だけ（#841）。
+#[test]
+fn only_a_question_the_deck_could_read_may_be_held() {
+    let dir = crate::testing::TempDir::new();
+    let mut machine = autonomous_machine(&dir, crate::RiskPolicy::default());
+    send(&mut machine, "work", "t1");
+    feed(&mut machine, bash("r1", "npm install x"));
+    assert!(machine.may_hold("r1"));
+    assert!(!machine.may_hold("other"));
+    machine
+        .answer_permission(
+            "r1",
+            PermissionDecision::Expire {
+                message: "x".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    assert!(!machine.may_hold("r1"), "もう答えた");
+    // 言い直しが続いて聞いたもの。
+    let mut asked = None;
+    for n in 0..10 {
+        let id = format!("again-{n}");
+        feed(
+            &mut machine,
+            json!({ "type": "assistant", "message": { "id": id, "role": "assistant", "content": [] } }),
+        );
+        if feed(&mut machine, bash(&id, "npm install $X"))
+            .replies
+            .is_empty()
+        {
+            asked = Some(id);
+            break;
+        }
+    }
+    assert!(!machine.may_hold(&asked.unwrap()));
+
+    let mut plain = machine_with_policy(&dir, crate::RiskPolicy::default());
+    send(&mut plain, "work", "t1");
+    feed(&mut plain, bash("r1", "npm install x"));
+    assert!(plain.permissions.contains_key("r1") && !plain.may_hold("r1"));
+}
+
 #[test]
 fn an_autonomous_session_that_changed_its_mode_asks_again() {
     let dir = crate::testing::TempDir::new();
