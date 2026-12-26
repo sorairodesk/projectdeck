@@ -60,7 +60,10 @@ extension Presentation {
         }
     }
 
+    /// 判断待ちの題。サービスが付けた題があれば、それを使う。bot の書き込みの承認では、道具の名前ではなく、
+    /// どこへ何を書くかの問いになる（Web と同じ、#906）。
     public static func attentionTitle(_ item: AttentionItem) -> String {
+        if let title = item.display?.title { return title }
         if item.kind == .permission, let permission = item.permission {
             return "\(permission.tool_name) の実行を許可しますか"
         }

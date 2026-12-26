@@ -301,7 +301,7 @@ public enum AttentionMerge {
 
     /// 一覧や知らせに出す判断待ちの題。サービスが付けた題があればそれを使う。
     public static func title(_ item: AttentionItem) -> String {
-        item.display?.title ?? Presentation.attentionTitle(item)
+        Presentation.attentionTitle(item)
     }
 
     /// 閉じた判断待ちの答えの要約。サービスが付けた要約があればそれを使う。

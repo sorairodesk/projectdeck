@@ -66,6 +66,27 @@ final class PresentationTests: XCTestCase {
         XCTAssertFalse(cut.isComplete)
     }
 
+    /// 一覧の行にも「許可」が出るので、題で出す先が分かるようにする（#906）。
+    func testTheTitleIsTheOneTheServiceMade() throws {
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: fixture("attention_item_editable_permission")) as? [String: Any])
+        var (permission, display) = (
+            try XCTUnwrap(object["permission"] as? [String: Any]), try XCTUnwrap(object["display"] as? [String: Any])
+        )
+        permission["tool_name"] = "mcp__deck__report_deck_issue"
+        display["title"] = "だれでも読める Issue を作ってよいか"
+        object["permission"] = permission
+        object["display"] = display
+        func title() throws -> String {
+            let data = try JSONSerialization.data(withJSONObject: object)
+            return Presentation.attentionTitle(try DeckJSON.decoder().decode(AttentionItem.self, from: data))
+        }
+        XCTAssertEqual(try title(), "だれでも読める Issue を作ってよいか")
+        // 題を付けない前の版のサービスでは、今までどおり道具の名前で聞く。
+        object["display"] = nil
+        XCTAssertEqual(try title(), "mcp__deck__report_deck_issue の実行を許可しますか")
+    }
+
     func testFullTextMustMatchTheRequest() {
         let full = #"{"command":"echo 1234567890 && rm x"}"#
         func request(_ preview: String, bytes: Int) -> PermissionRequest {
