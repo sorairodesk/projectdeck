@@ -199,7 +199,7 @@ async function main() {
     async "順番待ちは、待っていても進まないわけを言う"() {
       // わけのない応答では、直す前（#1699）と同じ文になる。写真はその比べに使う。
       const at = await open({ state: "idle" });
-      await shows(at, "queue-note", "相手のターンが終わったら、古い順に1つずつ渡します。");
+      await shows(at, "queue-note", "相手のターンが終わったら、渡せるものから順に、1つずつ渡します。");
       await photo(at, "wait-queue-before");
       for (const [hold, text] of [
         ["bot_stopped", /^bot を再開したら/],

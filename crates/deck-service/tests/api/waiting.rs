@@ -7,7 +7,10 @@ use serde_json::json;
 use crate::codex_messages::as_codex;
 use crate::common::*;
 use crate::executor_guards::Place;
-use crate::limit_move::{badge, deck, fail, finished, in_state, look, started, stop_by_limit};
+use crate::limit_move::{
+    HERE, badge, deck, fail, finished, in_state, look, started, stop_by_limit, told,
+};
+use crate::limit_resume::BACK;
 use crate::send_queue::marks::mark;
 
 /// 順番に次のアカウントがない。
@@ -259,6 +262,133 @@ async fn a_message_to_the_bot_waits_until_it_resumes() {
     let list = queue().await;
     let held = Some(WaitHold::BotStopped);
     assert_eq!((list.messages.len(), list.hold), (1, held));
+}
+
+const DOT: &str = "/v2/coordinators/project-p/messages";
+
+pub(crate) async fn dot_queue(h: &Harness) -> QueuedMessageList {
+    read(h.get("/v2/coordinators/project-p/queue").await).await
+}
+
+/// 手の空いた bot と、作業中の会話。どちらも同じ PC の別のログインで動く。
+async fn idle_bot() -> (Harness, SessionId, CoordinatorSendOutcome) {
+    let (h, _app, work) = working().await;
+    let sent = h.say(DOT, "進めて", "s1").await;
+    h.dot_turn_on(HERE, &sent, 10, "進めます", 2);
+    look(&h);
+    (h, work, sent)
+}
+
+fn bot_in(id: &SessionId, state: SessionState) -> DeckEvent {
+    let mut own = session(&id.0, state);
+    own.role = Some(SessionRole::Coordinator);
+    own.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    own.host = HostId(HERE.into());
+    DeckEvent::SessionUpdated(own)
+}
+
+/// 既定のログイン（bot が使う）の、1時間後に戻る枠切れ。
+fn bot_limit(h: &Harness, kind: RateLimitKind, known: bool) {
+    let mut hit = crate::limit_move::limit(h, kind, 3_600);
+    hit.until = hit.until.filter(|_| known);
+    let here = HostId(HERE.into());
+    h.service.note_claude_account_limit(None, &here, hit);
+}
+
+/// 作業のターンが終わる（bot に知らせが出る）。
+fn work_ends(h: &Harness, id: &SessionId, turn: &str) {
+    h.emit(vec![
+        in_state(id, SessionState::Working),
+        finished(id, turn, false),
+        in_state(id, SessionState::Idle),
+    ]);
+    look(h);
+}
+
+fn notices(h: &Harness) -> usize {
+    told(h, "Deck からの作業の知らせ")
+}
+
+/// bot の枠が切れている間は、bot への知らせをためて待ち、戻ったら1回だけ渡す。利用者の発言は待たせない（#1603）。
+#[tokio::test]
+async fn notices_wait_until_the_limit_of_the_bot_is_back() {
+    for known in [true, false] {
+        let (h, work, sent) = idle_bot().await;
+        waits_again(&h);
+        bot_limit(&h, RateLimitKind::Session, known);
+        work_ends(&h, &work, "t1");
+        assert_eq!(notices(&h), 0, "{:?}", h.sent());
+        let list = dot_queue(&h).await;
+        let held = Some(WaitHold::UsageLimit);
+        assert_eq!((list.messages.len(), list.hold), (1, held));
+        // 版が進むので、画面が取り直す。
+        let rev = h.state().await.rev;
+        waits_again(&h);
+        assert!(h.state().await.rev > rev);
+
+        // 利用者の発言は、先にためた知らせを追い越して、すぐ渡る。
+        let said = h.say(DOT, "急ぎ", "s2").await;
+        assert!(!said.outcome.queued);
+        assert_eq!(said.session, sent.session);
+        // bot の手がふさがっていても、空いたら先に渡る。
+        h.emit(vec![bot_in(&said.session, SessionState::Working)]);
+        assert!(h.say(DOT, "次に急ぎ", "s3").await.outcome.queued);
+        let list = dot_queue(&h).await;
+        assert_eq!((list.messages.len(), list.hold), (2, None));
+        h.dot_turn_on(HERE, &said, 10, "はい", 4);
+        look(&h);
+        assert_eq!((told(&h, "次に急ぎ"), notices(&h)), (1, 0));
+        assert_eq!(dot_queue(&h).await.hold, held);
+
+        let turn = format!("fake-turn-{}", h.sent().len());
+        h.emit(vec![
+            bot_in(&said.session, SessionState::Working),
+            finished(&said.session, &turn, false),
+            bot_in(&said.session, SessionState::Idle),
+        ]);
+        look(&h);
+        assert_eq!(notices(&h), 0);
+
+        // 時刻が分からなければ、30分後に試す。
+        let back = if known { BACK } else { 30 * 60 + 60 };
+        h.advance(back - 1);
+        look(&h);
+        assert_eq!(notices(&h), 0);
+        h.advance(1);
+        look(&h);
+        assert_eq!(notices(&h), 1, "{:?}", h.sent());
+        let list = dot_queue(&h).await;
+        assert!(list.messages.is_empty() && list.hold.is_none());
+        h.advance(BACK);
+        look(&h);
+        assert_eq!(notices(&h), 1);
+    }
+}
+
+/// bot の会話が使わないアカウントとモデルの枠では、待たない。
+#[tokio::test]
+async fn notices_do_not_wait_for_a_limit_the_bot_does_not_use() {
+    let (h, work, _sent) = idle_bot().await;
+    bot_limit(&h, RateLimitKind::Haiku, true);
+    let hit = crate::limit_move::limit(&h, RateLimitKind::Session, 3_600);
+    let here = HostId(HERE.into());
+    h.service
+        .note_claude_account_limit(Some("team"), &here, hit);
+    work_ends(&h, &work, "t1");
+    assert_eq!(notices(&h), 1, "{:?}", h.sent());
+}
+
+/// 保護も重なっていれば、利用者が解ける保護のほうを言う。
+#[tokio::test]
+async fn a_protected_notice_names_the_protection_even_while_the_limit_is_reached() {
+    let (h, work, _sent) = idle_bot().await;
+    bot_limit(&h, RateLimitKind::Session, true);
+    work_ends(&h, &work, "t1");
+    assert_eq!(dot_queue(&h).await.hold, Some(WaitHold::UsageLimit));
+    protect(&h, &work);
+    let list = dot_queue(&h).await;
+    let held = Some(WaitHold::RepoProtected);
+    assert_eq!((list.messages.len(), list.hold), (1, held), "{list:?}");
 }
 
 /// 採用を外した Track の会話は、枠が戻っても続けないので、待っているとは言わない。

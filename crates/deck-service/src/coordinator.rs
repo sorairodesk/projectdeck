@@ -638,7 +638,8 @@ impl Service {
     /// 送る。知らせを1件ずつ送ると、dot は1件ごとにターンを使い、そのあいだ利用者の依頼が後ろで待つ
     /// ため。送れなければ残して、次の定期整理でやり直す。
     ///
-    /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。
+    /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。bot の利用枠が切れて
+    /// いると分かっている間は、断られるので渡さず、枠が戻ってからまとめて渡す（#1603）。
     pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
         self.pump_locked(runtime);
         if self.draining() || !self.bot_running() {
@@ -651,6 +652,11 @@ impl Service {
             .is_some_and(DotEntry::ready_for_queue);
         // 送るものがなければ、起動の設定を作らない。
         if !ready || self.pick_dot_results(id, &target).is_none() {
+            return;
+        }
+        if self.dot_limited(id) {
+            // 何時間も待つことがあるので、落ちても残るようにする。順番待ちの一覧にも出る。
+            self.move_dot_results(id);
             return;
         }
         if let Err(error) = self.prepare_dot(id) {

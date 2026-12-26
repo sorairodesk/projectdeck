@@ -3,16 +3,19 @@
 //! 順番待ちの発言（`send_queue.rs`）と、枠切れで止まった会話の続き（`limit_resume.rs`）は、bot の停止・リポジトリの
 //! 保護・失敗が続いて止めた Track（#1052）の間は渡さない。渡すかを決めるのはそれぞれの側で、ここはわけを読むだけ。
 //!
+//! bot の利用枠が切れている間は、bot への知らせを渡さない（#1603）。切れているかは [`Service::dot_limited`] が決める。
+//!
 //! どれも会話の状態を変えずに出入りするので、[`Service::show_waits_again`] が変わったものを見つけて配り直す。
 //! 配り直すと版が進み、画面は状態と順番待ちを取り直す。
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use deck_api::*;
-use deck_store::{BotMessage, BotMessageState, QueueTarget, StoreError, StoredState};
+use deck_store::{BotMessageState, QueueTarget, StoreError, StoredState};
 
 use super::bot_control::gate::BotTarget;
 use super::bot_send::{repos_or_unknown, session_repos};
+use super::claude_account::limits::LimitPhase;
 use super::codex_view::ShownGuards;
 use super::dot_workers::tracks_of;
 use super::executor_guard::is_leaving;
@@ -75,18 +78,35 @@ impl Service {
         waiting
     }
 
+    /// bot の会話のログインの枠が、そのモデルで切れていると分かっているか。戻る時刻を過ぎれば、戻ったかがまだ分からなくても
+    /// `false`。まだ会話がなければ、どのログインで動くか決まらないので `false`。
+    pub(crate) fn dot_limited(&self, id: &CoordinatorId) -> bool {
+        let session = lock(&self.dots).get(id).and_then(|dot| dot.session());
+        let Some(session) = session else {
+            return false;
+        };
+        let session = self.find_session(&lock(&self.inner), &session);
+        match session.and_then(|session| self.limit_phase(&session)) {
+            Ok((_, phase)) => matches!(phase, LimitPhase::Open { .. }),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: {id} の利用枠が切れているか分からないので、知らせを待たせない: {}",
+                    error.message
+                );
+                false
+            }
+        }
+    }
+
     /// 順番待ちに、相手の手が空いても渡せる発言がなければ、そのわけ。空なら `None`。
     pub(super) fn queue_hold(&self, target: &QueueTarget) -> Result<Option<WaitHold>, StoreError> {
-        let (state, empty, marked) = {
+        let (state, bots, empty, marked) = {
             let store = &lock(&self.inner).store;
-            let bots = store.bot_messages_for(target)?;
-            let waits = |bot: &BotMessage| bot.state == BotMessageState::Waiting;
-            let empty = store.queue_rows(target)?.is_empty() && !bots.iter().any(waits);
-            (
-                store.state()?,
-                empty,
-                !store.message_marks(target)?.is_empty(),
-            )
+            let mut bots = store.bot_messages_for(target)?;
+            bots.retain(|bot| bot.state == BotMessageState::Waiting);
+            let empty = store.queue_rows(target)?.is_empty() && bots.is_empty();
+            let marked = !store.message_marks(target)?.is_empty();
+            (store.state()?, bots, empty, marked)
         };
         if empty {
             return Ok(None);
@@ -112,7 +132,17 @@ impl Service {
                 let asleep = matches!(target, QueueTarget::Session(id) if gone(id));
                 Ok((stopped && asleep).then_some(WaitHold::BotStopped))
             }
-            QueueTarget::Coordinator(_) => Ok(Some(WaitHold::RepoProtected)),
+            QueueTarget::Coordinator(id) => {
+                // 全部が保護で止まっていれば、利用者が解ける保護のほうを言う。
+                let mut open = false;
+                for bot in &bots {
+                    open |= self.bot.gate.allows(&self.bot_row_target(target, bot)?);
+                }
+                Ok(Some(match open && self.dot_limited(id) {
+                    true => WaitHold::UsageLimit,
+                    false => WaitHold::RepoProtected,
+                }))
+            }
             QueueTarget::Session(id) => {
                 // 発言ごとに送り先のリポジトリが違うことがあるので、会話の側に見つからなければ保護とする。
                 let hold = self.hold_of_session(&state, id);
@@ -150,9 +180,9 @@ impl Service {
             };
             let Some(id) = session else { continue };
             waiting.insert(id.clone());
-            if hold.is_some() {
-                now.entry(id).or_insert(hold);
-            }
+            // 枠が戻るのを待つ会話でも、順番待ちのわけが付いたり外れたりすれば配り直す。
+            let slot = now.entry(id).or_insert(None);
+            *slot = slot.or(hold);
         }
         // 守りのせいで起こせない会話は、この見回りでしか作らないので、最初の回でも配る。
         let mut changed = self.guards_changed(&state, &waiting);
@@ -190,7 +220,9 @@ pub(super) fn fill_cards(state: &StoredState, waits: &[LimitWaiting], cards: &mu
             Some(WaitHold::RepoProtected) => {
                 "Claude の利用枠の戻り待ち（リポジトリの保護を解いたら続ける）"
             }
-            Some(WaitHold::TrackStopped | WaitHold::TrackAndBotStopped) | None => continue,
+            // 枠が戻れば渡るものは、戻り待ちの札のままでよい。
+            Some(WaitHold::TrackStopped | WaitHold::TrackAndBotStopped | WaitHold::UsageLimit)
+            | None => continue,
         };
         let tracks = tracks_of(state, &waiting.session);
         for card in cards.iter_mut().filter(|c| tracks.contains(&c.track.id)) {
