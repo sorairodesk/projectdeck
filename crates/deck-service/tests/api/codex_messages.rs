@@ -1,11 +1,10 @@
-//! 動いている Codex の会話へは、bot の発言をまだ渡さない。守られたフォルダで止めてある会話は、起こさずに待たせる（#90）。
+//! Codex の会話へ bot が送るときの、受け方と断り方（渡すのは `codex_send.rs`）。守られたフォルダで止めてある会話は、
+//! 起こさずに待たせる（#90）。
 
 use crate::common::*;
 use crate::executor_guards::Guarded;
-use crate::limit_move::{in_state, starts};
+use crate::limit_move::{finished, in_state, starts, told};
 use crate::waiting::working;
-
-const NOT_YET: &str = "まだ発言を送れない";
 
 /// `id` を、動いている Codex の会話にする。
 pub(crate) fn as_codex(id: &SessionId, state: SessionState) -> DeckEvent {
@@ -33,19 +32,31 @@ fn bot_marks(h: &Harness) -> usize {
     h.runtime.0.lock().unwrap().bot_work.len()
 }
 
-/// bot の発言は、手が空いていても作業中でも、ためずに断る。もう並んでいた分は、渡さずに残す。利用者の発言はためる（渡すのは
-/// `codex_send.rs`）。
+/// もう受けない Codex の会話の状態と、断りの文。
+async fn go_away(h: &Harness, id: &SessionId, draining: bool) -> &'static str {
+    if draining {
+        h.emit(vec![as_codex(id, SessionState::Idle)]);
+        h.service.start_drain(600, false).unwrap();
+        "版の切り替えの準備中"
+    } else {
+        h.emit(vec![as_codex(id, SessionState::Interrupted)]);
+        "再開できない"
+    }
+}
+
+/// bot の発言は、手が空いていても作業中でも、ためる。準備ができたと聞くまでは、枠が空いても、Claude の渡し方でも渡さない。
+/// 利用者の発言も、後ろに並ぶ。
 #[tokio::test]
-async fn a_running_codex_takes_no_messages_from_the_bot() {
+async fn a_running_codex_queues_messages_from_the_bot() {
     let (h, app, id) = working().await;
-    assert!(!from_bot(&app, &id).await.0);
-    let (queued, sent, marks) = (h.session_queue(&id).await, h.sent_to(&id), bot_marks(&h));
-    assert_eq!(queued.len(), 1);
+    let (sent, marks) = (h.sent_to(&id), bot_marks(&h));
     for state in [SessionState::Working, SessionState::Idle] {
         h.emit(vec![as_codex(&id, state)]);
         let (failed, text) = from_bot(&app, &id).await;
-        assert!(failed && text.contains(NOT_YET), "{text}");
+        assert!(!failed && text.contains("queued"), "{text}");
     }
+    let queued = h.session_queue(&id).await;
+    assert_eq!(queued, ["bot から", "bot から"]);
     h.runtime.0.lock().unwrap().no_room = true;
     wait_long(&h);
     h.runtime.0.lock().unwrap().no_room = false;
@@ -56,12 +67,18 @@ async fn a_running_codex_takes_no_messages_from_the_bot() {
     assert_eq!(h.runtime.0.lock().unwrap().leftover_asks, 0);
     let mine = h.service.send_message(&id, say("続き", "k1"), true);
     assert!(mine.unwrap().queued);
-    assert_eq!(h.session_queue(&id).await.len(), 2);
+    assert_eq!(h.session_queue(&id).await.len(), 3);
 }
 
-/// bot が送ろうとした利用者の Codex は、bot の担当にならない。担当にすると、bot の停止が、その会話の終わりを待ち続ける。
+/// 断られた利用者の Codex は、bot の担当にならない。
 #[tokio::test]
 async fn a_refused_message_leaves_the_session_to_the_user() {
+    for draining in [false, true] {
+        refused_after_the_answer(draining).await;
+    }
+}
+
+async fn refused_after_the_answer(draining: bool) {
     let (h, app, of_bot) = working().await;
     set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Manual, "ask").await;
     let id = h.start(SessionRole::Work, "mine").await.session.id;
@@ -73,15 +90,18 @@ async fn a_refused_message_leaves_the_session_to_the_user() {
             session: id.clone(),
         }),
     ]);
-    // 許可を待つ間に、相手が Codex になったことにする（許可した後の見直しを確かめる）。
+    h.emit(vec![as_codex(&id, SessionState::Idle)]);
     let (failed, text) = from_bot(&app, &id).await;
     assert!(!failed, "{text}");
-    h.emit(vec![as_codex(&id, SessionState::Idle)]);
+    // 許可を待つ間に、受けられなくなる。
+    let why = go_away(&h, &id, draining).await;
     let open = h.state().await.attention;
     let ask = open.iter().find(|a| a.id.0.starts_with("dot-write:"));
     let answered = answer(&h, &ask.unwrap().id, allow(), "yes").await;
     let error = error(answered, ApiErrorKind::Conflict).await;
-    assert!(error.message.contains(NOT_YET), "{}", error.message);
+    assert!(error.message.contains(why), "{}", error.message);
+    assert!(h.session_queue(&id).await.is_empty());
+    h.service.stop_drain().unwrap();
     pause_bot(&h);
     h.service.bot_drive().unwrap();
     let waits = h.service.bot_status().unwrap().unresolved;
@@ -92,16 +112,37 @@ async fn a_refused_message_leaves_the_session_to_the_user() {
     assert!(waits.iter().all(|w| !w.target.contains(&id.0)), "{waits:?}");
 }
 
-/// Codex へ送れないことは、利用者に許可を頼む前に bot へ返す。必ず断られる許可を、利用者に選ばせない。
+/// もう受けない Codex には、利用者に許可を頼む前に断る。必ず断られる許可を、利用者に選ばせない。
 #[tokio::test]
-async fn the_user_is_not_asked_to_allow_a_message_to_codex() {
-    let (h, app, id) = working().await;
-    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Manual, "ask").await;
-    h.emit(vec![as_codex(&id, SessionState::Idle)]);
-    let (failed, text) = from_bot(&app, &id).await;
-    assert!(failed && text.contains(NOT_YET), "{text}");
-    let open = h.state().await.attention;
-    assert!(open.iter().all(|a| !a.id.0.starts_with("dot-write:")));
+async fn the_user_is_not_asked_to_allow_a_message_codex_cannot_take() {
+    for draining in [false, true] {
+        let (h, app, id) = working().await;
+        set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Manual, "ask").await;
+        let why = go_away(&h, &id, draining).await;
+        let (failed, text) = from_bot(&app, &id).await;
+        assert!(failed && text.contains(why), "{text}");
+        let open = h.state().await.attention;
+        assert!(open.iter().all(|a| !a.id.0.starts_with("dot-write:")));
+    }
+}
+
+/// 作業の知らせは、続きを頼める Codex では送り方を、終わった Codex では、続けられないことを伝える。
+#[tokio::test]
+async fn a_notice_about_an_ended_codex_does_not_offer_to_go_on() {
+    for ended in [false, true] {
+        let (h, _app, id) = working().await;
+        let state = match ended {
+            true => SessionState::Done,
+            false => SessionState::Idle,
+        };
+        h.emit(vec![as_codex(&id, state), finished(&id, "t1", false)]);
+        h.service.tick_coordinators();
+        assert_eq!(
+            told(&h, "続きを頼むときは send_to_session"),
+            usize::from(!ended)
+        );
+        assert_eq!(told(&h, "この会話の続きはできません"), usize::from(ended));
+    }
 }
 
 /// 終わっていない Codex の会話が持つ作業を、bot に重ねて始めさせない。一覧でも、Codex の会話と分かるようにする。
@@ -110,6 +151,7 @@ async fn the_bot_does_not_start_a_second_session_beside_codex() {
     for (state, refused) in [
         (SessionState::Working, true),
         (SessionState::Idle, true),
+        (SessionState::Interrupted, true),
         (SessionState::Done, false),
     ] {
         let (h, app, id) = working().await;
@@ -119,7 +161,9 @@ async fn the_bot_does_not_start_a_second_session_beside_codex() {
         let mut sessions = listed["sessions"].as_array().unwrap().iter();
         if let Some(found) = sessions.find(|s| s["id"] == id.0.as_str()) {
             assert_eq!(found["provider"], "codex");
-            assert_eq!(found.get("note").is_some(), refused, "{state:?} {found}");
+            // 終わる途中のものには、もう送れない。
+            let listens = refused && state != SessionState::Interrupted;
+            assert_eq!(found.get("note").is_some(), listens, "{state:?} {found}");
         } else {
             assert!(!refused, "{text}");
         }

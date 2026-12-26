@@ -14,6 +14,7 @@ use deck_store::{BotMessage, BotMessageState, QueueTarget, StoreError, StoredSta
 use super::bot_control::gate::BotTarget;
 use super::bot_send::{repos_or_unknown, session_repos};
 use super::dot_workers::tracks_of;
+use super::executor_guard::is_leaving;
 use super::{Service, lock, merge_queue};
 
 /// 前の見回りで見たこと。
@@ -73,20 +74,25 @@ impl Service {
 
     /// 順番待ちに、相手の手が空いても渡せる発言がなければ、そのわけ。空なら `None`。
     pub(super) fn queue_hold(&self, target: &QueueTarget) -> Result<Option<WaitHold>, StoreError> {
-        let (state, empty) = {
+        let (state, empty, marked) = {
             let store = &lock(&self.inner).store;
             let bots = store.bot_messages_for(target)?;
             let waits = |bot: &BotMessage| bot.state == BotMessageState::Waiting;
             let empty = store.queue_rows(target)?.is_empty() && !bots.iter().any(waits);
-            (store.state()?, empty)
+            (
+                store.state()?,
+                empty,
+                !store.message_marks(target)?.is_empty(),
+            )
         };
         if empty {
             return Ok(None);
         }
-        // Codex へ渡すのは利用者の発言だけで（#90）、bot の停止や保護では待たない。印で止まっているわけは、行の状態が言う。
+        // Codex で、渡そうとした発言が残っているか、終わる途中なら（#90）、わけは行か会話の状態が言う。
         if let QueueTarget::Session(id) = target
             && let Some(session) = state.sessions.iter().find(|s| s.id == *id)
             && session.provider == Provider::Codex
+            && (marked || is_leaving(session))
         {
             return Ok(None);
         }

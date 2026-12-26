@@ -905,7 +905,7 @@ fn read_dot(service: &Arc<Service>, dot: &CoordinatorId, limit: u32) -> Result<V
 }
 
 /// `deck_state` の、まだ終わっていない Codex の会話に添える文。
-const CODEX_NOTE: &str = "Codex の会話。まだ send_to_session で送れない。終わるまで、同じ作業は start_track_session で始められない";
+const CODEX_NOTE: &str = "Codex の会話。send_to_session で送ると順番待ちに入り、手が空いたら渡る。終わるまで、同じ作業は start_track_session で始められない。終わると、同じ会話の続きはできない";
 
 /// 振り分けの提案の説明に足す文。
 const SUGGESTION_NOTE: &str = "提案は根拠つきの目安で、Track・企画の設定のモデルが優先（Deck は提案でモデルを変えない）。件数の足りない種類は提案なし。";
@@ -1350,12 +1350,12 @@ fn state_summary(
             if resumable {
                 value["resumable"] = json!(true);
             }
-            // Codex の会話には、まだ発言を送れない（#90）。
+            // Codex の会話は、終わると続きを送れない（#90）。
             if s.provider == Provider::Codex {
                 value["provider"] = json!(s.provider);
-                // 前の起動の会話は、終わったと分かるのを待つだけ（わけは restart_handling にある）。
-                use SessionState::{Done, Failed, Unknown};
-                if !matches!(s.state, Done | Failed | Unknown) {
+                // 前の起動の会話は、終わったと分かるのを待つだけ（わけは restart_handling にある）。終わる途中のものにも送れない。
+                use SessionState::{Done, Failed, Interrupted, Unknown};
+                if !matches!(s.state, Done | Failed | Interrupted | Unknown) {
                     value["note"] = json!(CODEX_NOTE);
                 }
             }

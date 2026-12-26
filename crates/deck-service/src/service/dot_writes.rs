@@ -23,14 +23,13 @@ use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::charter::Verdict;
 use super::decision_packs::DecidedBy;
-use super::executor_guard::ensure_takes_messages;
 use super::start_queue::AllowedBy;
 use super::*;
 
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
 pub(super) const DOT_WRITE_PREFIX: &str = "dot-write:";
 /// Codex の会話が残っている作業を、bot が重ねて始めようとしたとき。
-const CODEX_AT_WORK: &str = "この作業は、まだ終わっていない Codex の会話が持っている。発言を送れないので、重ねて始めない。続けるか終わらせるかを ask_user で利用者に聞く";
+const CODEX_AT_WORK: &str = "この作業は、まだ終わっていない Codex の会話が持っているので、重ねて始めない。続きは send_to_session で頼む。終わらせるかは ask_user で利用者に聞く";
 
 pub(crate) fn is_dot_write(id: &AttentionId) -> bool {
     id.0.starts_with(DOT_WRITE_PREFIX)
@@ -1370,7 +1369,7 @@ impl Service {
     /// dot が発言を送れるセッション。担当に決める前に見る（送る所で断ると、担当だけが残る）。
     pub(super) fn dot_message_target(&self, id: &SessionId) -> Result<AgentSession, ApiError> {
         let session = self.dot_send_target(id)?;
-        ensure_takes_messages(&session)?;
+        self.ensure_codex_listens(&session)?;
         Ok(session)
     }
 
@@ -1771,7 +1770,7 @@ impl Service {
                     .find(|item| item.number() == work.issue && same_repo(item.repo(), &work.repo))
                     .ok_or_else(|| conflict("Track からその Issue が外れている"))?;
                 let work = work_of(&state, track, item)?.work.clone();
-                // 送れない会話の横で始めると、同じ作業が2つ動く（自動の開始は、終わるのを待つ。#90）。
+                // まだ終わっていない会話の横で始めると、同じ作業が2つ動く（自動の開始は、終わるのを待つ。#90）。
                 // 承認を待つ間に始まっていることもあるので、頼まれたときに続けて、もう一度見る。
                 if self.codex_at_work(&state, &track.id, &work) {
                     return Err(conflict(CODEX_AT_WORK));
@@ -1807,18 +1806,19 @@ impl Service {
                 Ok(done(json!({ "session": response.session.id })))
             }
             DotWrite::SendMessage { session, text } => {
-                self.dot_message_target(session)?;
+                let on_codex = self.dot_message_target(session)?.provider == Provider::Codex;
                 // 送ったあとの出来事で知らせられるように、先に覚える。
                 let before = lock(&self.dot_workers).dot_of(session);
                 if let Some(dot) = requester {
                     self.assign_worker(session, dot);
                 }
                 // 相手が作業中か、ドレインの間は、ためておいてあとで渡す。
-                let sent = self.bot_send_to_session(runtime, session, text, &[])?;
-                // 停止か保護で渡していないので、節目の知らせ先も変えない。
-                if sent == BotSent::Held {
+                let sent = self.bot_send_to_session(runtime, session, text, &[]);
+                // 停止か保護で渡していないので、節目の知らせ先も変えない。Codex の `Err` も、何も残していない（#90）。
+                if matches!(sent, Ok(BotSent::Held)) || (on_codex && sent.is_err()) {
                     self.restore_worker(session, before.as_ref());
                 }
+                let sent = sent?;
                 // 届いたか分からない送信は、もう送り直さない。失敗にすると判断待ちが開いたまま残り、もう一度の
                 // 許可で二重に送るので、行ったものとして閉じ、確かめ方を返す。
                 if matches!(sent, BotSent::Unconfirmed) {

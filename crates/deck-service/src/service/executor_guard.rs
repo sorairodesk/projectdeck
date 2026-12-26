@@ -37,14 +37,19 @@ pub(super) fn cannot_resume(session: &AgentSession) -> bool {
     session.state == SessionState::Unknown && session.provider == Provider::Codex
 }
 
-/// bot と Deck は、Codex の会話へはまだ送れない（#90）。ためると、送れるようになった版で古い発言が届くので、ためずに断る。
-/// 利用者は送れる（`codex_messages.rs`）。
+/// もう発言を受けない Codex の会話か。Codex の `Interrupted` は、終わる途中だけ（ターンの中断では `Idle` に戻る）。
+pub(super) fn is_leaving(session: &AgentSession) -> bool {
+    session.provider == Provider::Codex
+        && matches!(
+            session.state,
+            SessionState::Unknown | SessionState::Interrupted
+        )
+}
+
+/// ぶつかりの知らせ・自動の開始・指示メモは、Codex の会話へはまだ送らない（#90）。
 pub(super) fn takes_no_bot_messages(session: &AgentSession) -> bool {
     session.provider == Provider::Codex
 }
-
-/// `merge_queue/notices.rs` が、前の名前で使う。
-pub(super) use takes_no_bot_messages as takes_no_messages;
 
 /// [`takes_no_bot_messages`] の会話なら断る。終わった会話は、呼ぶ側の、終わっているという断りに任せる。
 pub(super) fn ensure_takes_messages(session: &AgentSession) -> Result<(), ApiError> {
@@ -737,6 +742,49 @@ pub(super) mod tests {
         assert!(service.send_pr_notice(&id, &request, &[]).unwrap());
     }
 
+    /// 渡す前に見たあとで版の切り替えの準備に入っても、Codex への PR の知らせは「まだ渡していない」と返し、鍵も残さない。
+    /// もう終わる会話なら、別の相手に回せるように、失敗を返す。
+    #[test]
+    fn a_notice_refused_by_a_drain_is_not_sent() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let id = super::super::checkpoints::tests::work_session(&service, folder.path());
+        let turn_to = |state| {
+            let mut session = service.owned_session(&id).unwrap();
+            session.provider = Provider::Codex;
+            session.state = state;
+            let event = DeckEvent::SessionUpdated(session);
+            let now = service.clock.now();
+            service
+                .record(&mut lock(&service.inner), now, event)
+                .unwrap();
+        };
+        let request = SendRequest {
+            text: "知らせ".into(),
+            attachments: Vec::new(),
+            interrupt: false,
+            idempotency_key: IdempotencyKey("n".into()),
+        };
+        turn_to(SessionState::Working);
+        service.start_drain(600, false).unwrap();
+        assert!(!service.send_pr_notice(&id, &request, &[]).unwrap());
+        let target = deck_store::QueueTarget::Session(id.clone());
+        assert!(!service.has_queued(&target).unwrap());
+        service.stop_drain().unwrap();
+        for _ in 0..2 {
+            assert!(service.send_pr_notice(&id, &request, &[]).unwrap());
+        }
+        let rows = service.session_queue(&id).unwrap().messages;
+        assert_eq!(rows.len(), 1);
+        turn_to(SessionState::Interrupted);
+        let other = SendRequest {
+            idempotency_key: IdempotencyKey("other".into()),
+            ..request
+        };
+        assert!(service.send_pr_notice(&id, &other, &[]).is_err());
+    }
+
     /// 送る相手を選ぶ所をすり抜けても、渡す直前で止まる。
     #[test]
     fn nothing_reaches_codex_even_past_the_earlier_checks() {
@@ -756,19 +804,18 @@ pub(super) mod tests {
         let refused = Err(deck_agent::AgentError::NotOwned(id.clone()));
         let sent = service.send_noting(runtime.as_mut(), &id, "x", &[]);
         assert_eq!(sent, refused);
-        // 作業中でも、ためない。
-        let sent = service.bot_send_to_session(runtime.as_mut(), &id, "x", &[]);
-        assert!(sent.unwrap_err().message.contains("まだ発言を送れない"));
         let target = service.bot_target_of(&id, &[]).unwrap();
         let permit = service.bot.gate.permit(&target).unwrap();
         let sent = service.bot_deliver(&permit, runtime.as_mut(), &id, "x");
         assert_eq!(sent, refused);
         // 渡さない会話に「bot の仕事」の印を付けない。
         assert!(service.user_may_run(&id));
-        // ドレイン中も、ためない。
+        // 切り替えで終わるので、ドレイン中は、ためない。
+        service.start_drain(600, false).unwrap();
         let target = deck_store::QueueTarget::Session(id.clone());
-        let held = service.hold_while_draining(target, "x");
-        assert!(held.unwrap_err().message.contains("まだ発言を送れない"));
+        let held = service.hold_while_draining(target.clone(), "x");
+        assert_eq!(held.unwrap_err().hint, Some(ApiErrorHint::RetryLater));
+        assert!(!service.has_queued(&target).unwrap());
     }
 
     /// 今の起動が `folder` で起こした Codex。

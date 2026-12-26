@@ -100,7 +100,7 @@ pub(crate) struct Deck {
     pub(crate) claude: OpenCli,
     /// プールの時計。
     pub(crate) time: Arc<AtomicI64>,
-    port: StopPort,
+    pub(crate) port: StopPort,
 }
 
 impl Disk {

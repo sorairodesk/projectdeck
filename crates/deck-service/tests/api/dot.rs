@@ -3149,21 +3149,44 @@ fn stopped_in(h: &Harness, id: &SessionId, folder: &str, state: SessionState) {
     h.emit(vec![DeckEvent::SessionUpdated(lost)]);
 }
 
-/// Codex だけが書いている PR の知らせは、作業を重ねて始めないよう bot に伝える。失敗の記録と、CI の直しを止めた判断待ち
-/// からは、その会話をたどれる（#90）。
+/// Codex だけが書いている PR の知らせは、その会話の順番待ちに1回だけ入れる。もう受けない会話なら、bot に回す。失敗の記録と、
+/// CI の直しを止めた判断待ちからは、どちらの会話もたどれる（#90）。
 #[tokio::test]
-async fn a_pr_written_only_by_codex_is_left_to_the_user() {
+async fn notices_of_a_pr_written_by_codex_go_to_it_while_it_listens() {
     let settings = deck_service::FixLoopSettings {
         max_rounds: 1,
         max_minutes: 120,
     };
+    for listens in [true, false] {
+        failing_codex(settings, listens).await;
+    }
+}
+
+async fn failing_codex(settings: deck_service::FixLoopSettings, listens: bool) {
     let (h, session, mut work) = fix_loop_over(MemoryStore::default(), settings, None).await;
-    let codex = crate::codex_messages::as_codex(&session, SessionState::Working);
-    h.emit(vec![codex]);
+    let state = match listens {
+        true => SessionState::Working,
+        false => SessionState::Interrupted,
+    };
+    h.emit(vec![crate::codex_messages::as_codex(&session, state)]);
     ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    let review = declined_review("1111111aaa", T0);
+    h.emit(vec![review]);
     notice_rounds_with_idle_dots(&h);
-    assert_eq!(times_sent(&h, "同じ作業を重ねて始めず"), 1);
-    assert!(ci_texts(&h, &session, "CI が落ちました").is_empty());
+    let queued = h.session_queue(&session).await.join("\n");
+    for what in ["の CI が落ちました", "1111111aaa の直す点"] {
+        let rows = queued.matches(what).count();
+        let told = (rows, times_sent(&h, what));
+        assert_eq!(
+            told,
+            if listens { (1, 0) } else { (0, 1) },
+            "{what} {listens}"
+        );
+    }
+    assert_eq!(
+        times_sent(&h, "見つからないか、送れませんでした"),
+        if listens { 0 } else { 2 }
+    );
     let file = h.home.path().join("incidents.jsonl");
     let incidents = std::fs::read_to_string(file).unwrap();
     let kept = format!("\"session\":\"{session}\"");
@@ -3172,6 +3195,39 @@ async fn a_pr_written_only_by_codex_is_left_to_the_user() {
     let stops = fix_stops(&h.state().await);
     assert_eq!(stops.len(), 1);
     assert_eq!(stops[0].session.as_ref(), Some(&session));
+}
+
+/// 版の切り替えの準備中は、Codex の作業への知らせを、捨てず、直しの回数も進めず、落ちた検査も読まずに待たせる。解けたら
+/// 1回だけ渡る。前に失敗を知らせた PR の CI が通ったことも、消えない（#90）。
+#[tokio::test]
+async fn notices_to_codex_wait_out_a_drain() {
+    let checks = ToggleChecks::default();
+    let reads = || checks.reads.load(Ordering::SeqCst);
+    // 待たせた回を数えると、解けたときには、もう直しを止めている。
+    let settings = deck_service::FixLoopSettings {
+        max_rounds: 1,
+        max_minutes: 120,
+    };
+    let (h, session, mut work) = fix_loop_harness(settings, Some(Arc::new(checks.clone()))).await;
+    let codex = crate::codex_messages::as_codex(&session, SessionState::Working);
+    h.emit(vec![codex]);
+    for (ci, what) in [
+        (CiState::Failed, "の CI が落ちました"),
+        (CiState::Passed, "の CI が通りました"),
+    ] {
+        h.service.start_drain(600, false).unwrap();
+        let (before, rows) = (reads(), h.session_queue(&session).await.len());
+        ci_round(&h, &mut work, "1111111aaa", ci);
+        notice_rounds_with_idle_dots(&h);
+        assert_eq!(reads(), before, "{what}");
+        assert_eq!(h.session_queue(&session).await.len(), rows, "{what}");
+        h.service.stop_drain().unwrap();
+        notice_rounds_with_idle_dots(&h);
+        let queued = h.session_queue(&session).await;
+        assert_eq!(queued.len(), rows + 1, "{queued:?}");
+        assert!(queued[rows].contains(what), "{queued:?}");
+        assert_eq!(times_sent(&h, what), 0);
+    }
 }
 
 /// 守りで待たせた時間は、直しの時間の上限に数えない。守りの間に片付いたか、直しを止めたマージキューの失敗は、解けた

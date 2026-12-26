@@ -9,12 +9,13 @@
 //!   停止は門の書き込みロックの中でフェンスを閉じるので、送信は「閉じる前に済んだ」か「行われない」のどちらかに
 //!   なる。
 //! - bot の文を CLI に渡すのは [`Service::bot_deliver`] と、版の切り替えで止めた作業の続き（`update_pause.rs`）だけ。
-//!   渡す前に、その実行を「bot の仕事を受けた」と停止ポートに記録するので、閉じる前に始まったターンは停止の確認対象に
+//!   Codex へは、いつも順番待ちに入れてから `codex_messages.rs` が渡す（#90）。どれも、渡す前に、その実行を「bot の仕事を受けた」と停止ポートに記録するので、閉じる前に始まったターンは停止の確認対象に
 //!   入る。
 //! - すぐに渡せない文は `ProcessPool` にためず、`bot_outbox`（[`deck_store::BotOutboxStore`]）に入れる。渡すのは
 //!   `send_queue.rs` の配送で、確認をやり直してから、同じ [`Service::bot_deliver`] で渡す。
 
 use std::hash::BuildHasher;
+use std::sync::atomic::Ordering;
 
 use deck_agent::{AgentError, AgentRuntime, StartedBy};
 use deck_api::*;
@@ -25,7 +26,6 @@ use super::bot_control::gate::{BotPermit, BotTarget};
 use super::cloud::is_cloud_ask;
 use super::dot_questions;
 use super::dot_writes::{DotWrite, is_dot_write};
-use super::executor_guard::ensure_takes_messages;
 use super::revive::ended_session;
 use super::send_queue::session_busy;
 use super::{Service, agent_error, bot_control, conflict, is_ended, lock, new_id};
@@ -307,7 +307,7 @@ impl Service {
         if is_ended(session.state) {
             return Err(ended_session());
         }
-        ensure_takes_messages(&session)?;
+        self.ensure_codex_listens(&session)?;
         self.ensure_not_restoring(id)?;
         let target = self.bot_target_of(id, repos)?;
         // 渡せない相手のプロセスを、わざわざ起こし直さない。渡してよいかは、下の許可で決める。
@@ -317,6 +317,13 @@ impl Service {
         // 失敗が続いて止めている Track の作業は、利用者が再開を選ぶまで進めない（#1052）。
         if self.session_stopped(id) {
             return Ok((BotSent::Held, None));
+        }
+        if session.provider == Provider::Codex {
+            // 手の空いた Codex からは出来事が来ない。次の取り出しで渡せるように印を立てる。
+            self.queue_dirty.store(true, Ordering::SeqCst);
+            let queue = QueueTarget::Session(id.clone());
+            let row = self.new_bot_message(queue, repos.to_vec(), text.to_owned());
+            return Ok((BotSent::Queued(queued()), Some(row)));
         }
         let draining = self.draining();
         // 版の切り替えで止めた会話は、枠が空くまで起こさない。空いたら、続きの知らせと一緒に渡す（#1237）。
@@ -373,8 +380,8 @@ impl Service {
         self.send_noting(runtime, id, &text, &[])
     }
 
-    /// Codex の会話なら断る。Codex へは `start_turn` だけで渡し、返事を待つ（`codex_messages.rs`）。ふつうは、渡す相手を
-    /// 選ぶ所で外れている。ここは、渡す直前の最後の守り。
+    /// Codex の会話なら断る。Codex へは `start_turn` だけで渡し、返事を待つ（`codex_messages.rs`）。ふつうは、その前に
+    /// 分かれている。ここは、渡す直前の最後の守り。
     /// スレッドと版の切り替えの続きは、ここを通らない（Codex は会話用にならず、一時停止もしない）。
     pub(super) fn refuse_unsendable(&self, id: &SessionId) -> Result<(), AgentError> {
         let session = self.owned_session(id);

@@ -249,6 +249,17 @@ async fn agents_reach_only_the_work_sessions_of_adopted_issues() {
     assert_eq!(h.sent().len(), before);
     assert_eq!(h.session_queue(&adopted).await.len(), 1);
     h.service.stop_drain().unwrap();
+    // Codex の会話では、いつも順番待ちに入る（#90）。
+    h.emit(vec![crate::codex_messages::as_codex(
+        &adopted,
+        SessionState::Idle,
+    )]);
+    let (is_error, held) =
+        gateway_tool(&app, &muse, "send_to_session", send(&adopted, "Codex へ")).await;
+    assert!(
+        !is_error && held.to_string().contains("手が空いていればすぐ"),
+        "{held}"
+    );
     let (is_error, refused) =
         gateway_tool(&app, &muse, "send_to_session", send(&plain, "#9 もやって")).await;
     assert!(
