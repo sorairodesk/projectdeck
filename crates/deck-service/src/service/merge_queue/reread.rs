@@ -7,10 +7,33 @@
 //!
 //! 指紋は開いている PR の一覧の題と本文から、読み始めるときに取る。レビュー担当が読むのはその少しあとの
 //! 本文なので、あいだに直されると1回多く読み直すことがある（直しを見落とすことはない）。
+//!
+//! 同じ head を AI が [`AI_READS`] 回差し戻したら、題か本文だけの直しではもう読み直さず、利用者に聞く（#892）。
+//! 差分を変えずに本文だけで言い返すたびに AI を呼び続けないため。聞くのは、差し戻しの記録ごとに1回。
+//! 「もう1度」で読むのも1回だけで、また差し戻されて本文が変われば、また聞く。新しい push は今までどおり読む。
+//! 覚えは持たず、判断待ちの ID を差し戻しの記録から決めるので、再起動をまたいでも2つ開かない。
 
-use deck_api::{PrReview, PrReviewState};
+use deck_api::*;
 use deck_sources::QueuePr;
+use deck_store::{StoreError, StoredState};
 use sha2::{Digest, Sha256};
+
+use super::super::attention_stale::unneeded;
+use super::super::{Service, lock};
+use super::QueueRepo;
+use super::test_ideas::{attention_of, chose_first, question};
+
+/// 題か本文だけの直しで読み直すのは、同じ head を AI が差し戻した回数がこれより少ない間だけ。
+pub(super) const AI_READS: usize = 3;
+
+/// 読み直すかを聞く判断待ちの ID の頭。後ろは `{owner}:{repo}:{番号}:{差し戻しの記録の ID}`。
+const ASK_PREFIX: &str = "review-text:";
+
+/// 選択肢。先頭が「読み直す」。
+const OPTIONS: [&str; 2] = ["もう1度だけ読み直す", "読み直さない（新しい push を待つ）"];
+
+/// 判断待ちに出す、差し戻しの理由の長さ（文字数）。
+const REASON_CHARS: usize = 600;
 
 /// AI を呼ばずに差し戻した理由に入れる断り。
 pub(super) const NO_AI: &str = "（AI のレビューは呼んでいない）";
@@ -28,7 +51,8 @@ pub(super) fn text_print(pr: &QueuePr) -> String {
 }
 
 /// 今の head の記録が差し戻しで、読んだあとに題か本文が変わったか。指紋のない記録（前の版のもの）は、
-/// 変わったか分からないので、AI を呼ばずに差し戻した件だけを1回読み直す。
+/// 変わったか分からないので、AI を呼ばずに差し戻した件だけを1回読み直す。AI が差し戻した件には、初めて
+/// 見た回に今の指紋を書き（`review.rs`）、そのあとの直しから読み直す。
 pub(super) fn wanted(review: &PrReview, pr: &QueuePr) -> bool {
     if review.state != PrReviewState::Declined {
         return false;
@@ -36,5 +60,143 @@ pub(super) fn wanted(review: &PrReview, pr: &QueuePr) -> bool {
     match &review.text_print {
         Some(print) => *print != text_print(pr),
         None => review.review.as_deref().is_some_and(|r| r.contains(NO_AI)),
+    }
+}
+
+/// 差し戻しの `review` と同じ head を、AI が差し戻した回数。AI を呼ばない検査の差し戻しは数えない。
+fn ai_declines(reviews: &[PrReview], review: &PrReview) -> usize {
+    let by_ai = |r: &PrReview| match &r.basis {
+        Some(basis) => basis.source == ReviewSource::Ai,
+        // 出どころを残す前の版の記録。
+        None => r.review.as_deref().is_some_and(|r| !r.contains(NO_AI)),
+    };
+    let count = reviews.iter().filter(|r| {
+        // 記録は全部残るので、ほとんどが外れる head から比べる。
+        r.head_sha == review.head_sha
+            && r.state == PrReviewState::Declined
+            && r.pr == review.pr
+            && r.base == review.base
+            && by_ai(r)
+    });
+    count.count()
+}
+
+/// 差し戻しの `review` のあと、題か本文だけの直しでは読み直さないか（利用者に聞く）。
+pub(super) fn text_is_not_enough(reviews: &[PrReview], review: &PrReview) -> bool {
+    review.state == PrReviewState::Declined && ai_declines(reviews, review) >= AI_READS
+}
+
+/// 差し戻しの知らせに書く、題か本文だけの直しの扱い。
+pub(super) fn text_note(reviews: &[PrReview], review: &PrReview) -> &'static str {
+    match text_is_not_enough(reviews, review) {
+        true => {
+            "同じ変更を何度も差し戻しているので、題か本文だけの直しでは、利用者が許すまで読み直しません"
+        }
+        false => {
+            "題か本文だけを直せばよいものなら、push は要りません（Deck が同じ head を読み直します）"
+        }
+    }
+}
+
+fn ask_prefix(repo: &RepoRef) -> String {
+    let clean = |text: &str| text.to_lowercase().replace([':', '/', '#'], "_");
+    format!("{ASK_PREFIX}{}:{}:", clean(&repo.owner), clean(&repo.name))
+}
+
+fn ask_id(review: &PrReview) -> AttentionId {
+    AttentionId(format!(
+        "{}{}:{}",
+        ask_prefix(review.pr.repo()),
+        review.pr.number().0,
+        review.id
+    ))
+}
+
+fn ask(reviews: &[PrReview], review: &PrReview, title: &str) -> String {
+    let title: String = title
+        .chars()
+        .take(120)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let reason = review.review.as_deref().unwrap_or_default();
+    let head = &review.head_sha;
+    format!(
+        "PR #{}「{title}」の同じ変更（head {}）を、独立レビューが {} 回差し戻しました。そのあと題か本文だけが\
+         直されましたが、変更は同じなので、読み直しを止めています。もう1度読み直しますか？\n\
+         新しい push があれば、答えなくても読みます。\n\n最後の差し戻しの理由:\n{}",
+        review.pr.number().0,
+        head.get(..7).unwrap_or(head),
+        ai_declines(reviews, review),
+        super::notices::clip(super::test_map::without_table(reason), REASON_CHARS),
+    )
+}
+
+impl Service {
+    /// [`text_is_not_enough`] の件を、利用者が「もう1度」と答えたので読み直してよいか。まだ聞いていなければ
+    /// 聞く。停止中と保護中は聞かない（再開後の回が聞く）。
+    pub(super) fn may_read_text_again(
+        &self,
+        config: &QueueRepo,
+        review: &PrReview,
+        pr: &QueuePr,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        let id = ask_id(review);
+        let (known, state) = {
+            let inner = lock(&self.inner);
+            (
+                attention_of(inner.store.as_ref(), &id.0)?,
+                inner.store.state()?,
+            )
+        };
+        if let Some(item) = known {
+            return Ok(chose_first(&item));
+        }
+        let work = super::notices::works_of_pr(&state, &review.pr)
+            .next()
+            .cloned();
+        let text = ask(&state.pr_reviews, review, &pr.title);
+        self.bot_open_attention(&config.repo, question(id, text, OPTIONS, work, now), |_| {
+            Ok(true)
+        })?;
+        Ok(false)
+    }
+
+    /// 読み直すかを聞いているうちに、答えの要らなくなった判断待ちを閉じる：新しい push があった、PR が閉じた、
+    /// 利用者がキューに入れた。
+    pub(super) fn close_text_asks(
+        &self,
+        config: &QueueRepo,
+        state: &StoredState,
+        open: &[QueuePr],
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let prefix = ask_prefix(&config.repo);
+        let asked =
+            |a: &&AttentionItem| a.status == AttentionStatus::Open && a.id.0.starts_with(&prefix);
+        for item in state.open_attention.iter().filter(asked) {
+            let review = state.pr_reviews.iter().find(|r| ask_id(r) == item.id);
+            let pr = review.and_then(|r| open.iter().find(|pr| pr.number == r.pr.number().0));
+            let reason = match (review, pr) {
+                (Some(review), Some(pr)) if pr.head_sha != review.head_sha => {
+                    "新しい push があったので、新しい変更を読む"
+                }
+                (Some(review), Some(_)) => {
+                    let queued = |e: &MergeQueueEntry| e.pr == review.pr && self.queue_active(e);
+                    if !state.merge_queue.iter().any(queued) {
+                        continue;
+                    }
+                    "PR がキューに入った"
+                }
+                _ => "PR が閉じた",
+            };
+            let mut inner = lock(&self.inner);
+            // 読んだあとに利用者が答えていれば、その答えを残す。
+            let still = attention_of(inner.store.as_ref(), &item.id.0)?;
+            if still.is_some_and(|item| item.status == AttentionStatus::Open) {
+                self.record(&mut inner, now, unneeded(&item.id, reason, now))?;
+            }
+        }
+        Ok(())
     }
 }

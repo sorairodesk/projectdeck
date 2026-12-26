@@ -85,7 +85,13 @@ fn why(
     let returned = latest_review(state, config, pr).is_some_and(|latest| latest.id != review.id);
     match review.state {
         PrReviewState::Reviewing | PrReviewState::Judging => Some(message()),
-        PrReviewState::Declined if super::reread::wanted(review, pr) => Some(WAITS.into()),
+        // 何度も差し戻した変更は、読み直すかを利用者に聞いている（[`super::reread`]）ので、ここでは知らせない。
+        PrReviewState::Declined
+            if super::reread::wanted(review, pr)
+                && !super::reread::text_is_not_enough(&state.pr_reviews, review) =>
+        {
+            Some(WAITS.into())
+        }
         PrReviewState::Declined if returned => {
             Some("前にレビューで差し戻した変更に戻っている".into())
         }
