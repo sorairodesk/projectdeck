@@ -636,6 +636,11 @@ async function main() {
       assert.ok(await at.field.isDisabled(), "終わる途中なのに書ける");
       assert.deepEqual(at.closed, ["POST"]);
       await photo(at, "codex-ending");
+      at.now.state = "done";
+      await refresh(at);
+      const done = at.page.getByText(/^このセッションは終わっているので、送れません。/);
+      await done.waitFor();
+      assert.ok(await focused(done), "終わったら焦点が外れた");
       assert.deepEqual(at.errors, []);
     },
     async "終わらせるのをやめても、断られても、会話はそのまま"() {
@@ -783,6 +788,12 @@ async function main() {
       await button(guide(at), "やめる").tap();
       await guide(at).waitFor({ state: "detached" });
       await again.tap();
+      await guide(at).waitFor();
+      at.now.codex = { refused: "x" };
+      await refresh(at);
+      await guide(at).waitFor({ state: "detached" });
+      at.now.codex = {};
+      await refresh(at);
       await go.tap();
       await settled(() => at.started.length === 1, "始めた状態");
       assert.equal(at.started[0].provider, "codex");

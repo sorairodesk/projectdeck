@@ -105,12 +105,19 @@ pub fn close_notes(state: SessionState) -> Vec<&'static str> {
 }
 
 /// 終わらせるよう頼んで失敗した時に出す文。`now` は、その後に取り直した会話。前のプロセスが残っていると断られても、
-/// 終わる途中に入っていれば、頼んだとおりになっている。
+/// 終わる途中に入っていれば、頼んだとおりになっている。応答を受け取れず（`lost`）、取り直せもしないなら、言い切らない。
 pub fn close_failure(
     failure: &impl std::fmt::Display,
+    lost: bool,
     now: Option<&AgentSession>,
 ) -> Option<String> {
-    (!now.is_some_and(chat::codex_over)).then(|| format!("終わらせられませんでした：{failure}"))
+    match now {
+        Some(now) if chat::codex_over(now) => None,
+        None if lost => Some(format!(
+            "終わらせられたか分かりません。つながると、この会話の状態で分かります：{failure}"
+        )),
+        _ => Some(format!("終わらせられませんでした：{failure}")),
+    }
 }
 
 /// 前の Codex が作業フォルダに残っているかもしれないので、起こせない Claude の会話に出す1行。
@@ -399,13 +406,18 @@ mod tests {
         let failed = "まだ残っている";
         for state in STATES {
             let now = codex(state);
-            let told = close_failure(&failed, Some(&now)).is_some();
-            assert_eq!(told, is_open(&now), "{state:?}");
+            for lost in [false, true] {
+                let told = close_failure(&failed, lost, Some(&now));
+                assert_eq!(told.is_some(), is_open(&now), "{state:?}");
+                assert!(told.is_none_or(|told| told.starts_with("終わらせられませんでした")));
+            }
         }
         assert_eq!(
-            close_failure(&failed, None).as_deref(),
+            close_failure(&failed, false, None).as_deref(),
             Some("終わらせられませんでした：まだ残っている")
         );
+        let unknown = close_failure(&failed, true, None).unwrap();
+        assert!(unknown.starts_with("終わらせられたか分かりません。"));
     }
 
     #[test]

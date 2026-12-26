@@ -1415,6 +1415,7 @@ fn SessionComposer(
     let provider = session.with_untracked(|s| s.as_ref().map(|s| s.provider));
     let provider = provider.unwrap_or(Provider::ClaudeCode);
     let closed = memo(move |_| session.with(|s| s.as_ref().and_then(codex::closed_note)));
+    let is_codex = provider == Provider::Codex;
     let closing = Closing::new(memo(move |_| {
         session.with(|s| s.as_ref().is_some_and(codex::is_open))
     }));
@@ -1660,6 +1661,12 @@ fn SessionComposer(
         Provider::ClaudeCode => restart,
         Provider::Codex => Callback::new(move |()| explaining.set(true)),
     };
+    // 説明を読んでいる間に使えなくなったら、説明も閉じる。
+    let offered = memo(move |_| {
+        shared
+            .snapshot
+            .with(|s| codex::offer(s.as_ref().and_then(|s| s.codex.as_ref())) == Offer::Button)
+    });
     let stop_explaining = Callback::new(move |()| {
         explaining.set(false);
         let button = document().query_selector(&format!("[data-ui={RESTART_UI}]"));
@@ -1735,7 +1742,7 @@ fn SessionComposer(
             on_restart=on_restart
             can_restart=can_restart
         />
-        <Show when=move || explaining.get() && outbox.with(Outbox::refused)>
+        <Show when=move || explaining.get() && outbox.with(Outbox::refused) && offered.get()>
             <StartGuide shared=shared starting=restarting pinned=true on_start=restart on_cancel=stop_explaining />
         </Show>
         <Composer
@@ -1799,13 +1806,10 @@ fn SessionComposer(
         <CloseConfirm closing=closing id=id session=session />
         // 更新のために止めた会話では、順番待ちの側の文が、いつ渡るかを言う。
         {move || (told_late.get() && paused.get().is_none()).then(|| view! { <p class="hint" role="status">{chat::TELL_NOW_QUEUED}</p> })}
-        {move || closed.get().map(|note| {
-            // 終わらせた後は、焦点をここへ移す。
-            let codex = provider == Provider::Codex;
-            view! {
-                <p class="hint" node_ref=closing.note tabindex=codex.then_some("-1") role=codex.then_some("status")>{note}</p>
-            }
-        })}
+        // 終わらせた後は、焦点をここへ移す。文が変わっても行は作り直さない（焦点が外れる）。
+        <Show when=move || closed.with(Option::is_some)>
+            <p class="hint" node_ref=closing.note tabindex=is_codex.then_some("-1") role=is_codex.then_some("status")>{move || closed.get()}</p>
+        </Show>
         {move || {
             let when = if state.get() == Some(SessionState::Queued) {
                 "起こす順番を待っています。送った文は順番待ちに入り、起きたら古い順に渡します。"

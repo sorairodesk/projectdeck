@@ -5,7 +5,7 @@ use leptos::html::{Button, Div, P};
 use leptos::prelude::*;
 
 use crate::chat;
-use crate::client;
+use crate::client::{self, ClientError};
 use crate::codex;
 use crate::route;
 use crate::sync::Shared;
@@ -149,8 +149,9 @@ pub fn CloseConfirm(
             let Err(failure) = client::close_session(&id).await else {
                 return;
             };
-            let Some(failure) = codex::close_failure(&failure, look_again(&id).await.as_ref())
-            else {
+            let now = look_again(&id).await;
+            let lost = matches!(failure, ClientError::Offline(_));
+            let Some(failure) = codex::close_failure(&failure, lost, now.as_ref()) else {
                 return;
             };
             error.try_set(Some(failure));
