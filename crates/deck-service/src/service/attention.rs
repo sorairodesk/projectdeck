@@ -27,6 +27,10 @@ impl Service {
             return Ok(item);
         }
         let mut runtime = lock(&self.runtime);
+        let versioned = lock(&self.inner).store.approval(id)?;
+        if let Some(row) = versioned {
+            return self.answer_approval(runtime.as_mut(), id, row, request);
+        }
         // この答えで閉じたら、利用者が決めた判断として控えを残す（#246）。印は判断待ちごとに1つなので、
         // `runtime` を取ってから入れる（画面・窓口・おやすみモードの答えが重なっても、互いの印を消さない）。
         let _deciding = self.deciding(id, user);
@@ -35,7 +39,7 @@ impl Service {
 
     /// 判断待ちに答える。`runtime` のロックを持ったまま呼ぶ。利用者の答えと、期限が来たときの Deck の
     /// 答え（`resolution` が `expired`、`attention_timeout.rs`）が同じ道を通るので、どちらかが先に閉じれば、
-    /// 後のほうは「もう閉じている」になる。版を確かめる確認は、ここからは答えられない（`approvals.rs`）。
+    /// 後のほうは「もう閉じている」になる。版を確かめる確認は、ここからは答えられない（[`Self::answer_approval`]）。
     pub(super) fn answer_attention_locked(
         &self,
         runtime: &mut dyn AgentRuntime,
