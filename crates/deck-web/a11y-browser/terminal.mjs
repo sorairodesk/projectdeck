@@ -10,7 +10,7 @@
 //
 // 見ること：開くまで部品を読まない・スイッチ・打つ・打つ行が隠れない・終わる・ほかの画面に取られる・切れて
 // つなぎ直す・離れたら切れる・流し直しの間に何も送らない・改行のある貼り付けとリンクの確かめ・出力の中の仕掛けが
-// 効かない・キーボードだけで入って出る・パレットの定型文が届かない・鍵の列・横にはみ出さない・axe。
+// 効かない・キーボードだけで入って出る・パレットで打った文字が届かない・鍵の列・横にはみ出さない・axe。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -23,6 +23,15 @@ const TOKEN = "sample-terminal-token-0123456789abcdef0123456789abcdef0123456789"
 const AXE = fs.readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
 const PHONE = { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 3 };
 const PC = { viewport: { width: 1280, height: 900 } };
+
+/// 端末の画面の文を、比べられる形にする。行の右の空きと、空の行は落とす。
+const plain = (text) =>
+  text
+    .replaceAll("\u00a0", " ")
+    .split("\n")
+    .map((row) => row.trimEnd())
+    .filter(Boolean)
+    .join("\n");
 
 /// 途中で切れる回線。`cut()` で、つながっているものを全部切る。
 async function line(upstream) {
@@ -117,6 +126,16 @@ async function main() {
   const state = (at, text) => at.panel.getByRole("status").filter({ hasText: text }).waitFor();
   const shows = (at, text) => at.screen.locator(".term-row", { hasText: text }).first().waitFor();
   const shown = (at) => at.screen.locator(".term-row").allInnerTexts().then((rows) => rows.join("\n"));
+  /// 端末の画面の文が `ok` に合うまで待って、返す。合わなければ、`why` と画面の文を出して落とす。
+  async function settled(at, ok, why) {
+    let text = "";
+    for (let n = 0; n < 100; n += 1) {
+      text = plain(await shown(at));
+      if (ok(text)) return text;
+      await at.page.waitForTimeout(100);
+    }
+    assert.fail(`${why}\n${text}`);
+  }
   const type = (at, text) => at.page.keyboard.type(text);
   const run = async (at, command) => {
     await type(at, command);
@@ -351,7 +370,7 @@ async function main() {
       },
     ],
     [
-      "Cmd+K のパレットから、定型文をシェルに打ち込まない",
+      "Cmd+K のパレットから、シェルに何も打ち込まない",
       async (device) => {
         const words = "ありがとう";
         const search = async (page) => {
@@ -360,6 +379,7 @@ async function main() {
         };
         const found = (page) => page.locator(".palette").getByRole("option", { name: words });
         const at = await open(device);
+        const before = await settled(at, (text) => text.endsWith("\n$"), "シェルが打つのを待っていない");
         await search(at.page);
         await found(at.page).or(at.page.locator(".palette-empty", { hasText: "見つかりません" })).first().waitFor();
         const offered = await found(at.page).count();
@@ -368,10 +388,13 @@ async function main() {
         await at.page.keyboard.press("Enter");
         if (offered === 0) await at.page.keyboard.press("Escape");
         await at.page.locator(".palette").waitFor({ state: "detached" });
+        // ここから打つ分だけが、前の画面に足される。定型文のほかの文字（開く鍵の k、Esc、Enter）が漏れても、
+        // 画面の文が変わる。行が改まるのを待たずに続けて打つと、打った文字が2度出ることがある。
+        const leaked = "パレットで打った文字がシェルに届いた";
         await at.page.keyboard.press("Enter");
+        await settled(at, (text) => text === `${before}\n$`, leaked);
         await run(at, "echo af''ter");
-        await shows(at, "after");
-        assert.ok(!(await shown(at)).includes(words), "定型文がシェルに届いた");
+        await settled(at, (text) => text === `${before}\n$ echo af''ter\nafter\n$`, leaked);
         assert.equal(offered, 0);
         // 会話の入力欄には、今までどおり差し込める。
         await at.page.getByRole("button", { name: "会話", exact: true }).click();

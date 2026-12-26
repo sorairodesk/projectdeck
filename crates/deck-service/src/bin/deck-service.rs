@@ -388,7 +388,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     match exec.reason() {
         Some(reason) => println!(
-            "deck-service: 実行ごとの cgroup を使わない（{}: {reason}）。bot を止めても「停止中」にならない",
+            "deck-service: 実行ごとの cgroup を使わない（{}: {reason}）。bot を止めても「停止中」にならないことがある",
             exec.mode().as_str()
         ),
         None => println!("deck-service: 実行ごとの cgroup を使う"),
