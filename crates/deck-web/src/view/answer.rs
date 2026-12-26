@@ -709,7 +709,7 @@ impl Sending {
                 Err(failure) => {
                     // 送っている間に判断待ちが閉じて回答の欄が消えていると、欄の中の理由は見えない。
                     // そのときは欄の外の知らせで、届かなかったこと（分からなければ、確かめていること）を伝える。
-                    if delivery::reply_lost(&request, &failure) {
+                    if delivery::needs_check(&request, &failure) {
                         // 知らせは、確認が閉じるまで見えない（[`HeldNotices`]）。
                         sends().update(|sends| sends.lose(&id, &ask, request.answer));
                         let text = delivery::checking_text(&ask);

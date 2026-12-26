@@ -907,6 +907,9 @@ fn read_dot(service: &Arc<Service>, dot: &CoordinatorId, limit: u32) -> Result<V
 /// `deck_state` の、まだ終わっていない Codex の会話に添える文。
 const CODEX_NOTE: &str = "Codex の会話。send_to_session で送ると順番待ちに入り、手が空いたら渡る。終わるまで、同じ作業は start_track_session で始められない。終わると、同じ会話の続きはできない";
 
+/// `deck_state` の、Codex を始められる Deck だけに添える文。道具の説明に書くと、設定のない Deck の bot も読む。
+const CODEX_START_NOTE: &str = "Codex で作業を始められるのは利用者だけ。Codex でと頼まれたら、Claude で代わりに始めずに、作業の画面の「Codex で始める」を案内する。start_track_session は、いつも Claude で始める";
+
 /// 振り分けの提案の説明に足す文。
 const SUGGESTION_NOTE: &str = "提案は根拠つきの目安で、Track・企画の設定のモデルが優先（Deck は提案でモデルを変えない）。件数の足りない種類は提案なし。";
 
@@ -1426,6 +1429,10 @@ fn state_summary(
     }
     if outside > 0 && options.wants("works") {
         summary["outside_issues_untaken"] = json!(outside);
+    }
+    let can_start_codex = state.codex.as_ref().is_some_and(|c| c.refused.is_none());
+    if can_start_codex && (options.wants("tracks") || options.wants("sessions")) {
+        summary["codex"] = json!(CODEX_START_NOTE);
     }
     summary
 }
