@@ -216,6 +216,19 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/add-project.mjs target/a11y-web http://127.0.0.1:18775
+      # 回線が切れてつながり直したあとの、スレッドの読み直し（#925）を、中継を切ったりつないだりして見る（reconnect.mjs）。
+      - name: 切れてつながり直す
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18776 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18776/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/reconnect.mjs target/a11y-web http://127.0.0.1:18776
       - name: 画面の写真を記録に書き出す
         if: ${{ !cancelled() && inputs.print }}
         run: |

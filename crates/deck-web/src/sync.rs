@@ -13,7 +13,7 @@ use crate::base::{Connection, DataMode, ModeState};
 use crate::chat::Chat;
 use crate::client::{self, Stream, StreamNotice};
 use crate::deck::{self, Applied};
-use crate::reconnect::{self, Wake};
+use crate::reconnect::{self, CatchUp, Wake};
 use crate::timeline;
 use crate::{browser, mode};
 /// 看板の取り直しをまとめる間隔。この間に届いた出来事は、1回の取り直しにまとめる。
@@ -39,8 +39,12 @@ pub struct Shared {
     pub connect_now: RwSignal<u32>,
     /// 通信量のモード。変えるのは [`choose_mode`] だけ（保存も一緒に行う）。
     pub mode: RwSignal<ModeState>,
-    /// スレッドの出来事が届くたびに増える。スレッドの画面が、取り直すきっかけに使う。
+    /// スレッドの出来事が届くたびに増える。出来事の続きを受けられず全体を取り直したときも、抜けた分があるので
+    /// 1回増える。スレッドの一覧と画面、会話の発言の下の「スレッド N件」が、取り直すきっかけに使う。
     pub thread_events: RwSignal<u32>,
+    /// 切れたあと、つながり直した回数。切れたときには増えない。失敗したままの取得をやり直すきっかけに使う
+    /// （`view::load::load_again`）。
+    pub recovered: RwSignal<u32>,
     /// 開いている会話。会話の画面が開き、ストリームの出来事で中身が増える。
     pub chat: RwSignal<Chat>,
     /// ストリームで届いた全体の流れの行。
@@ -63,6 +67,7 @@ impl Shared {
                 &browser::network_hint(),
             )),
             thread_events: RwSignal::new(0),
+            recovered: RwSignal::new(0),
             chat: RwSignal::new(Chat::default()),
             timeline: RwSignal::new(timeline::Live::default()),
         }
@@ -97,6 +102,8 @@ struct Liveness {
     /// 「今すぐつなぐ」を押した回数と、最後に受け止めた回数。
     connect_now: RwSignal<u32>,
     connect_now_seen: Rc<Cell<u32>>,
+    /// つながり直したあとに頼む読み直し。
+    catch_up: Rc<RefCell<CatchUp>>,
 }
 
 impl Liveness {
@@ -106,6 +113,7 @@ impl Liveness {
             wake: Rc::new(Cell::new(false)),
             connect_now,
             connect_now_seen: Rc::new(Cell::new(connect_now.get_untracked())),
+            catch_up: Rc::default(),
         }
     }
 
@@ -118,6 +126,32 @@ impl Liveness {
     fn settle(&self) {
         self.wake.set(false);
         self.connect_now_seen.set(self.connect_now.get_untracked());
+    }
+
+    /// つながった。
+    fn online(&self, shared: Shared) {
+        shared.connection.set(Connection::Online);
+        self.catch_up.borrow_mut().online(browser::now_ms());
+    }
+
+    /// 切れた。
+    fn offline(&self, shared: Shared, reason: String) {
+        shared.connection.set(Connection::Offline(reason));
+        self.catch_up.borrow_mut().lost();
+    }
+
+    /// つながって落ち着いたら、抜けた分と失敗したままの取得の読み直しを画面に頼む。2つの印は続けて進めるので、
+    /// 両方を見る画面も1回で済む。
+    fn reread(&self, shared: Shared) {
+        let Some(reread) = self.catch_up.borrow_mut().take(browser::now_ms()) else {
+            return;
+        };
+        if reread.lost {
+            shared.recovered.update(|n| *n = n.wrapping_add(1));
+        }
+        if reread.resynced {
+            shared.thread_events.update(|n| *n = n.wrapping_add(1));
+        }
     }
 
     fn seen(&self) {
@@ -246,6 +280,7 @@ async fn run(
         liveness.settle();
         // 古いストリームは先に閉じる。取り直す間の出来事は、取ったあとの `since` で受け直す。
         stream.borrow_mut().take();
+        liveness.catch_up.borrow_mut().reopening();
         if need_state {
             match client::fetch_state().await {
                 Ok(snapshot) => {
@@ -254,11 +289,10 @@ async fn run(
                     shared.cached.set(false);
                     shared.chat.update(Chat::mark_stale);
                     shared.timeline.update(timeline::Live::restart);
+                    liveness.catch_up.borrow_mut().fetched();
                 }
                 Err(error) => {
-                    shared
-                        .connection
-                        .set(Connection::Offline(error.to_string()));
+                    liveness.offline(shared, error.to_string());
                     failures = failures.saturating_add(1);
                     pause(shared, reconnect::retry_delay(failures), &liveness).await;
                     continue;
@@ -288,6 +322,7 @@ async fn run(
                 *stream.borrow_mut() = Some(opened);
                 // 取り直しの合図、モードの変更、開き直しのきっかけ、黙って死んだ接続のどれかを待つ。
                 wait_for(|| {
+                    liveness.reread(shared);
                     resync.get()
                         || shared.mode.get_untracked().mode != opened_with
                         || liveness.woken()
@@ -296,17 +331,13 @@ async fn run(
                 .await;
                 need_state = resync.get();
                 if !need_state && (liveness.woken() || liveness.stale()) {
-                    shared
-                        .connection
-                        .set(Connection::Offline("つなぎ直している".into()));
+                    liveness.offline(shared, "つなぎ直している".into());
                 }
                 // つながったまま開き直すときは、待たずにすぐ開く。
                 failures = 0;
             }
             Err(error) => {
-                shared
-                    .connection
-                    .set(Connection::Offline(error.to_string()));
+                liveness.offline(shared, error.to_string());
                 need_state = true;
                 failures = failures.saturating_add(1);
                 pause(shared, reconnect::retry_delay(failures), &liveness).await;
@@ -350,7 +381,7 @@ fn on_notice(
         liveness.seen();
     }
     match notice {
-        StreamNotice::Open => shared.connection.set(Connection::Online),
+        StreamNotice::Open => liveness.online(shared),
         StreamNotice::Alive => {}
         StreamNotice::Event(event) => {
             if matches!(
@@ -382,7 +413,7 @@ fn on_notice(
             });
             match applied {
                 Applied::Changed => {
-                    shared.connection.set(Connection::Online);
+                    liveness.online(shared);
                     if changes_cards {
                         outdated.set(true);
                     }
@@ -396,15 +427,11 @@ fn on_notice(
         }
         StreamNotice::Error { closed } => {
             if closed {
-                shared
-                    .connection
-                    .set(Connection::Offline("出来事のストリームが終わった".into()));
+                liveness.offline(shared, "出来事のストリームが終わった".into());
                 resync.set(true);
             } else {
                 // ブラウザが自分でつなぎ直す。つながるまでの間は前回の表示を残す。
-                shared
-                    .connection
-                    .set(Connection::Offline("つなぎ直している".into()));
+                liveness.offline(shared, "つなぎ直している".into());
             }
         }
     }
