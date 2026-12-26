@@ -450,7 +450,7 @@ fn tools() -> Value {
         {
             "name": "send_to_session",
             "annotations": scopes::hints(false, true),
-            "description": format!("Deck が起動した作業用・会話用のセッションに送る。{APPROVAL_NOTE}"),
+            "description": format!("Deck が起動した作業用・会話用のセッションに送る。始めたあとで利用者が採用を取り消した作業へは、設定が「自動」でも承認を待つ。{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {

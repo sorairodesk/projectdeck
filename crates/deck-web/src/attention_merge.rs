@@ -2,11 +2,11 @@
 //!
 //! 並列に走るエージェントが、同じことを別々に聞いてくることがある。ここでは開いている判断待ち同士を
 //! 比べ、同じ種類で、問いの文がよく似ているもの（選択肢が同じなら少し似ているだけでよい）と、
-//! 同じ操作の権限の確認を、組にして返す。自動では合流せず、画面に候補として並べるだけにする
+//! 似た操作の権限の確認を、組にして返す。自動では合流せず、画面に候補として並べるだけにする
 //! （似ていても別の問いのことがあるため）。
 //!
 //! 次の段（#270 の残り）として、利用者が切り替えを入れたときだけ、1件への答えを組のほかへも1件ずつ送る。
-//! 送れるのは選択肢が同じ問い（[`can_send_together`]）と、ツールと対象が同じ権限の確認だけで、答えは選択肢の
+//! 送れるのは選択肢が同じ問いと、カードに出る中身が全部同じ権限の確認だけで（[`can_send_together`]）、答えは選択肢の
 //! 文で突き合わせ直す（[`forwarded`]）。並びの違う選択肢でも同じ案を選ぶためである。修正を添えた答え・
 //! 文章・取り下げ・「以後も許可」は、相手ごとに意味が変わるので送らない。送る前には、直近に閉じた似た問いの
 //! 答え（[`earlier_answers`]）を見せ、食い違いに気づけるようにする（送るのは止めない）。
@@ -507,6 +507,27 @@ mod tests {
             message: "今はしない".into(),
         });
         assert_eq!(forwarded(&a, &deny, &b), Ok(deny.clone()));
+    }
+
+    /// 見ていない中身への許可は、送らない（#1894）。
+    #[test]
+    fn an_allow_does_not_reach_another_input_at_the_same_path() {
+        let write = |id: &str, input: &str| {
+            let mut item = permission(id, 1, "Write", input);
+            item.permission.as_mut().unwrap().blocked_path = Some("/outside/note.txt".into());
+            item
+        };
+        let allow = AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: None,
+            edited_risk: None,
+        });
+        let (a, b) = (
+            write("a", r#"{"content":"a"}"#),
+            write("b", r#"{"content":"b"}"#),
+        );
+        assert_eq!(groups(&[&a, &b]).len(), 1);
+        assert_eq!(forwarded(&a, &allow, &b), Err("入力が違う"));
     }
 
     fn closed(id: &str, ask: &str, answered: &str, resolved: i64) -> AttentionItem {

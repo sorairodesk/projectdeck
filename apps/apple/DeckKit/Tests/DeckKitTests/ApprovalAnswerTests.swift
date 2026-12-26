@@ -55,6 +55,8 @@ final class ApprovalAnswerTests: XCTestCase {
             permission["approval"] = ["generation": "g1", "fingerprint": fingerprint, "choices": choices] as [String: Any]
         } else {
             permission.removeValue(forKey: "approval")
+            // 省いた所のある確認は、まとめて答えられない（#1894）。
+            permission.removeValue(forKey: "truncation")
         }
         object["permission"] = permission
         let data = try JSONSerialization.data(withJSONObject: object)
@@ -400,7 +402,7 @@ final class ApprovalAnswerTests: XCTestCase {
 
     // MARK: まとめて送る
 
-    /// 伏せた所だけが違う操作は、同じに見える。1件への許可を、もう1件へは送らない。
+    /// 版を確かめる確認は、1件への許可を、もう1件へは送らない。
     func testCardsThatCheckTheVersionAreAnsweredOneByOne() async throws {
         let (plain, other) = (try item("plain", choices: nil), try item("other", choices: nil))
         let (first, second) = (try item("att-a", fingerprint: "fa"), try item("att-b", fingerprint: "fb"))

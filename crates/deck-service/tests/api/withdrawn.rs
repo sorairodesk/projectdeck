@@ -179,7 +179,10 @@ async fn a_message_asked_after_the_work_was_declined_is_handed() {
             let answered = answer(&h, ask, allow(), "allow").await;
             assert_eq!(answered.status(), StatusCode::OK);
         } else if handed == 1 {
-            bot_says(&app, &id, "片付けて").await;
+            // 見送ったあとに頼むと、「自動」でも聞く（#1636）。
+            let ask = ask_to_send(&app, &id, "片付けて").await;
+            let answered = answer(&h, &ask, allow(), "allow").await;
+            assert_eq!(answered.status(), StatusCode::OK);
         }
         rest(&h, &id);
         assert_eq!(h.sent_to(&id).len(), handed, "{case}: {:?}", h.sent_to(&id));
@@ -246,16 +249,119 @@ async fn a_message_from_the_gateway_is_dropped_too() {
     assert!(h.sent_to(&id).is_empty(), "{:?}", h.sent_to(&id));
 }
 
-/// 採用していない作業へ、あとから送ったものは、今までどおり渡す（承認が「自動」の企画の送信の決まりは変えない）。
+/// 始めたあとで採用を取り消した作業には、「自動」でも聞いてから送る。許可すれば、取り消したあとでも渡す。採用し直せば聞かない
+/// （#1636）。
 #[tokio::test]
-async fn a_message_asked_after_the_withdrawal_is_still_handed() {
+async fn a_message_asked_after_the_withdrawal_needs_the_users_yes() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
     let id = working(&h, &app).await;
-    move_to(&h, &first_track(&h).await, Column::Idea, "back").await;
+    let track = first_track(&h).await;
     h.advance(5);
-    bot_says(&app, &id, "片付けて終わって").await;
+    move_to(&h, &track, Column::Idea, "back").await;
+    h.advance(5);
+    let ask = ask_to_send(&app, &id, "片付けて終わって").await;
     rest(&h, &id);
-    assert_eq!(h.sent_to(&id).len(), 1, "{:?}", h.sent_to(&id));
+    assert!(h.sent_to(&id).is_empty());
+    let item = h.state().await.attention.remove(0);
+    assert_eq!(item.id, ask);
+    assert!(item.ask.contains("採用を取り消されている"), "{}", item.ask);
+    let allowed = answer(&h, &ask, allow(), "allow").await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(h.sent_to(&id).len(), 1);
+    rest(&h, &id);
+    assert_eq!(h.sent_to(&id).len(), 1);
+
+    move_to(&h, &track, Column::Todo, "again").await;
+    h.advance(5);
+    sent_unasked(&app, &id, "続けて").await;
+    // 終えただけの作業は、取り消したのではないので聞かない。
+    move_to(&h, &track, Column::Done, "done").await;
+    h.advance(5);
+    sent_unasked(&app, &id, "後片付けをして").await;
+}
+
+/// bot が送り、聞かずに通る。
+async fn sent_unasked(app: &Router, id: &SessionId, text: &str) {
+    let send = serde_json::json!({ "session": id, "text": text });
+    let sent = written(app, "send_to_session", send).await;
+    assert_eq!(sent["status"], "done", "{sent}");
+}
+
+/// bot が送ろうとして、判断待ちになる。
+async fn ask_to_send(app: &Router, id: &SessionId, text: &str) -> AttentionId {
+    let send = serde_json::json!({ "session": id, "text": text });
+    let asked = written(app, "send_to_session", send).await;
+    assert_eq!(asked["status"], "awaiting_approval", "{asked}");
+    AttentionId(asked["attention"].as_str().unwrap().into())
+}
+
+/// 採用しないまま利用者が画面から始めた作業は、取り消したものではないので聞かない。あとで採用して取り消したら聞く。
+#[tokio::test]
+async fn work_the_user_started_without_adopting_is_not_asked() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = first_track(&h).await;
+    move_to(&h, &track, Column::Idea, "idea").await;
+    h.advance(5);
+    let request = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(1)),
+        ..start_request(SessionRole::Work, "by-hand")
+    };
+    let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    let id = started.session.id;
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    h.advance(5);
+    bot_says(&app, &id, "続けて").await;
+    move_to(&h, &track, Column::Todo, "adopt").await;
+    h.advance(5);
+    move_to(&h, &track, Column::Idea, "back").await;
+    h.advance(5);
+    ask_to_send(&app, &id, "まだ続けて").await;
+}
+
+/// 夜の再開は、採用を取り消した作業なら朝まで待つ。採用したままなら再開する（#1636）。
+#[tokio::test]
+async fn at_night_withdrawn_work_is_not_resumed() {
+    for case in ["採用したまま", "Idea に戻す", "見送る"] {
+        let withdrawn = case != "採用したまま";
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = MemoryStore::default();
+        let mut owned = session("asked", SessionState::WaitingPermission);
+        owned.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+        owned.role = Some(SessionRole::Work);
+        owned.cwd = Some(dir.path().display().to_string());
+        let id = owned.id.clone();
+        let events = vec![
+            DeckEvent::SessionUpdated(owned),
+            DeckEvent::AttentionOpened(permission("p1", "asked")),
+            DeckEvent::BindingAdded(WorkBinding {
+                target: BindingTarget::Work(work_ref(1)),
+                session: id.clone(),
+            }),
+        ];
+        store.commit(at(T0), events).unwrap();
+        let h = harness_with(store);
+        h.service.poll_works().unwrap();
+        let track = first_track(&h).await;
+        move_to(&h, &track, Column::Todo, "adopt").await;
+        h.advance(5);
+        if withdrawn {
+            move_to(&h, &track, Column::Idea, "back").await;
+        }
+        if case == "見送る" {
+            decline(&h, &track).await;
+        }
+        crate::overnight::night_until(&h, T0 + 8 * 3_600);
+        h.advance(60);
+        h.advance(60);
+        assert_eq!(h.sent_to(&id).is_empty(), withdrawn, "{case}");
+        let left = h.state().await.attention;
+        assert_eq!(left.is_empty(), !withdrawn, "{case}");
+        if case == "Idea に戻す" {
+            move_to(&h, &track, Column::Todo, "again").await;
+            h.advance(60);
+            assert_eq!(h.sent_to(&id).len(), 1, "採用し直せば、同じ夜に再開する");
+        }
+    }
 }
 
 /// 保護で待たせている間に採用を外したら、保護を解いても渡さない。
