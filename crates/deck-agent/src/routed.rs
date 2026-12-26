@@ -209,6 +209,10 @@ impl AgentRuntime for RoutedRuntime {
             .answer_permission(session, request_id, decision)
     }
 
+    fn may_hold(&self, session: &SessionId, request_id: &str) -> bool {
+        self.of(session).may_hold(session, request_id)
+    }
+
     fn interrupt(&mut self, session: &SessionId) -> Result<(), AgentError> {
         self.of_mut(session).interrupt(session)
     }

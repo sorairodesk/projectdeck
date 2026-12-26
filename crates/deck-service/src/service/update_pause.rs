@@ -456,6 +456,10 @@ impl Service {
                     let mut open: Vec<String> = tools();
                     let asked = state.open_attention.iter().find_map(|a| {
                         let permission = a.permission.as_ref()?;
+                        // 保留の確認（#841）は、この会話が今待っている操作ではない。
+                        if is_held_permission(&a.id) {
+                            return None;
+                        }
                         (a.session.as_ref() == Some(id)).then_some(&permission.tool_name)
                     });
                     let asked = asked.and_then(|name| open.iter().position(|tool| tool == name));

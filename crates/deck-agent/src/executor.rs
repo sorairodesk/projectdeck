@@ -328,6 +328,10 @@ pub trait ExecutorSession: Send {
         decision: PermissionDecision,
         now: Timestamp,
     ) -> Result<SessionOutput, AgentError>;
+    /// 答えを待っている権限の確認を、保留にしてよいか（[`crate::AgentRuntime::may_hold`]）。
+    fn may_hold(&self, _request_id: &str) -> bool {
+        false
+    }
     /// 今のターンを止める。`request_id` は CLI への要求に付ける ID。
     fn interrupt(&mut self, request_id: &str, now: Timestamp) -> Result<SessionOutput, AgentError>;
     /// 回収の対象（元の世代・ターン）を止める。既定は「今のターンを止める」（Claude は1ターンずつなので同じ）。
@@ -648,6 +652,10 @@ impl ExecutorSession for Machine {
         now: Timestamp,
     ) -> Result<SessionOutput, AgentError> {
         Machine::answer_permission(self, request_id, decision, now)
+    }
+
+    fn may_hold(&self, request_id: &str) -> bool {
+        Machine::may_hold(self, request_id)
     }
 
     fn interrupt(&mut self, request_id: &str, now: Timestamp) -> Result<SessionOutput, AgentError> {

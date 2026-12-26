@@ -393,6 +393,10 @@ pub fn spawn_push(service: Arc<Service>, notifications: Arc<Notifications>) -> J
             if item.status != AttentionStatus::Open || item.is_by_policy() {
                 continue;
             }
+            // 保留の確認（#841）は、10分前に元の確認で知らせている。
+            if deck_api::is_held_permission(&item.id) {
+                continue;
+            }
             if notifications.sender().is_none() {
                 continue;
             }

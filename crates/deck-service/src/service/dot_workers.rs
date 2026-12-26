@@ -1556,6 +1556,15 @@ impl Service {
         if !works.is_empty() {
             text.push_str(&format!("\n作業: {}", works.join("、")));
         }
+        if matches!(milestone, Milestone::Turn { .. }) {
+            let held = self.open_held_count(session);
+            if held > 0 {
+                text.push_str(&format!(
+                    "\n利用者の許可を待って保留にした手順が{held}件あります。許可されたら Deck が同じ会話に続けさせるので、\
+                     代わりに行わせたり、新しく始め直したりしないでください。"
+                ));
+            }
+        }
         text.push_str(reply);
         if self.session_stopped(session) {
             text.push_str(super::track_attempts::STOPPED_LINE);

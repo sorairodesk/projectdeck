@@ -551,6 +551,7 @@ impl Service {
         self.bot_stop_idle_runs(runtime.as_mut());
         self.settle_stale_sessions(runtime.as_mut());
         self.close_stale_attention(runtime.as_mut());
+        self.tend_held_permissions();
         self.reread_clones(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
         // ドレインの間は、引き継ぎや起こし直しで新しいターンを始めない。

@@ -24,7 +24,8 @@ use crate::sort::SmallSort;
 use std::collections::{BTreeMap, HashSet};
 
 use deck_api::{
-    AttentionId, AttentionItem, AttentionKind, PERMISSION_WAIT_SECS, Rev, TimeoutDefault, Timestamp,
+    AttentionId, AttentionItem, AttentionKind, PERMISSION_WAIT_SECS, Rev, TimeoutDefault,
+    Timestamp, is_held_permission,
 };
 use serde::{Deserialize, Serialize};
 
@@ -252,7 +253,10 @@ impl Snoozes {
 /// 作業セッションの権限の確認は、入っている期限と既定にかかわらず、開いてから
 /// [`PERMISSION_WAIT_SECS`]（それより早い期限があればその期限）でいつも断る（`Cancel`）。
 pub fn timeout(item: &AttentionItem) -> Option<(Timestamp, TimeoutDefault)> {
-    if item.kind == AttentionKind::Permission && item.session.is_some() {
+    if item.kind == AttentionKind::Permission
+        && item.session.is_some()
+        && !is_held_permission(&item.id)
+    {
         let cap = Timestamp::from_unix_secs(
             item.created_at
                 .unix_secs()
@@ -356,8 +360,11 @@ pub fn snoozed<'a>(
 }
 
 /// スヌーズしても相手が止まったままの判断待ちか。権限の確認と「止まっている」、作業セッションが
-/// 聞いているもの（答えるまで先へ進まない）。
+/// 聞いているもの（答えるまで先へ進まない）。保留の確認（#841）は、相手がほかの手順を進めているので違う。
 pub fn holds_agent(item: &AttentionItem) -> bool {
+    if is_held_permission(&item.id) {
+        return false;
+    }
     matches!(
         item.kind,
         AttentionKind::Permission | AttentionKind::Blocked
@@ -802,6 +809,17 @@ mod tests {
             Some((ts(NOON_JST + 60), TimeoutDefault::Cancel))
         );
         assert_eq!(timeout(&item("d", NOON_JST)), None);
+    }
+
+    /// 保留の確認（#841）には期限がなく、作業はほかの手順を進めている。
+    #[test]
+    fn a_held_permission_stops_nobody() {
+        let mut held = item("held-permission:permission:s:1", NOON_JST);
+        held.kind = AttentionKind::Permission;
+        held.session = Some(SessionId("s".into()));
+        assert_eq!(timeout(&held), None);
+        assert!(!holds_agent(&held));
+        assert_eq!(picker_note(&held, ts(NOON_JST), JST), None);
     }
 
     #[test]

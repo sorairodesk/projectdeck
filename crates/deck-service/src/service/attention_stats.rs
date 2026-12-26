@@ -172,7 +172,9 @@ impl Tally {
             Outcome::AutoApproved => counts.auto_approved += 1,
             Outcome::AutoDenied => counts.auto_denied += 1,
         }
+        // 保留の確認（#841）の間は、だれも待っていない。
         if matches!(outcome, Outcome::Approved | Outcome::Denied)
+            && !is_held_permission(&item.id)
             && let Some(resolved_at) = item.resolved_at
         {
             let secs = (resolved_at.unix_secs() - item.created_at.unix_secs()).max(0);
@@ -287,6 +289,8 @@ impl Service {
         items.extend(human);
         items.extend(auto);
         items.retain(|a| a.session.as_ref().is_none_or(|id| !hidden.contains(id)));
+        // 保留の答えを当てただけのもの（#841）は、設定で Deck が答えたのではない。
+        items.retain(|a| !super::held_permission::answered_by_held(a));
         let in_tiers = |item: &AttentionItem| {
             item.kind == AttentionKind::Permission
                 && !dot_writes::is_dot_write(&item.id)

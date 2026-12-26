@@ -535,6 +535,7 @@ impl Service {
         to: Option<SessionId>,
     ) {
         let now = self.clock.now();
+        self.move_held(from, to.as_ref());
         match runtime.close(from) {
             Ok(()) => {}
             // 前の版が持っていた会話は、プロセスがない。

@@ -868,6 +868,10 @@ impl Service {
                     }
                 });
                 let sent = sent.map(|_| ());
+                // 許可の知らせなら、出来事を取り出す前に、渡したことを覚える（#841）。
+                if matches!(sent, Ok(()) | Err(AgentError::DeliveryUnknown)) {
+                    self.held_notice_handed(&record.id);
+                }
                 self.pump_locked(runtime);
                 self.finish_record(target, &record, Handed::of(sent), now);
             }

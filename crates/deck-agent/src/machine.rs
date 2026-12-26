@@ -48,6 +48,8 @@ struct PendingPermission {
     risk: RiskTier,
     /// 確認したツールの呼び出しの ID（待った長さを、そのツールのスパンに付ける）。
     tool_use_id: Option<String>,
+    /// 答えがなければ保留にしてよい（#841）。
+    may_hold: bool,
 }
 
 /// 今のターンは、だれの発言に答えているか。
@@ -464,6 +466,13 @@ impl Machine {
         let blocks = vec![ContentBlock::Text(TextBlock { text })];
         let message = self.message(MessageRole::System, blocks, None, None, turn, now);
         out.events.push(DeckEvent::MessageAppended(message));
+    }
+
+    /// 答えを待っている確認 `request_id` を、保留にしてよいか（#841）。
+    pub fn may_hold(&self, request_id: &str) -> bool {
+        self.permissions
+            .get(request_id)
+            .is_some_and(|pending| pending.may_hold)
     }
 
     pub fn answer_permission(
@@ -1339,6 +1348,7 @@ impl Machine {
             risk,
             message: refusal,
             why,
+            unread,
         } = self.decide(&tool_name, &input, blocked_path.as_deref());
         // この決まりで読むだけの操作は、記録を残さずに許す（すべてのコマンドが届くので、残すと1件の作業で
         // 何百件にもなる。何をしたかは会話の記録に残る）。
@@ -1453,6 +1463,8 @@ impl Machine {
                 blocked_path,
                 risk,
                 tool_use_id,
+                // `work-autonomy` の会話だけは、コマンドがいつも作業フォルダから動く。
+                may_hold: self.autonomy.is_some() && !unread,
             },
         );
     }
@@ -1478,6 +1490,7 @@ impl Machine {
             risk,
             message: None,
             why: None,
+            unread: false,
         }
     }
 
