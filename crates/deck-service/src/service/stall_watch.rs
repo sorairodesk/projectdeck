@@ -67,13 +67,18 @@
 //!    など（`merge_queue/stuck.rs`）を、利用者に知らせる。同じ PR を 3 では数えない。知らせが開いたままでも、
 //!    並べていない PR が増えたら、閉じて出し直す（気づかないまま止まるのを避けるため。前の知らせから1時間は
 //!    あける）。起動か再開のすぐあとで、定期の処理がまだ見ていない間は、解けたことにしない。
+//! 7. **始めるのを待ち続けている作業**（#1594）：始める番の来た作業が、動かす端末につながらないか、企画の Claude
+//!    アカウントを使えないまま、[`START_STALL_SECS`] 秒たっても始まらないもの。わけと時刻は、始めるのを待つ作業の
+//!    控え（`start_waits.rs`）から読む。どちらも利用者しか直せないので、dot には知らせず利用者に知らせる。版の
+//!    切り替えの準備と bot の停止で待つ間は、時計を止めず、解けたことにもしない。ほかのわけに変わったら（端末に
+//!    つながった、など）数え直す。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
 //!
 //! # 知らせ方と上限
 //!
-//! - 利用者への知らせは、企画と種類（上の 1〜6）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
+//! - 利用者への知らせは、企画と種類（上の 1〜7）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
 //!   まとめる。同じ種類の判断待ちが開いている間は、新しく開かない。
 //! - 1つの止まりを利用者に知らせるのは1回まで。止まりが解けて（始まった、merge された、など）また
 //!   止まれば、また知らせる。
@@ -85,8 +90,8 @@
 //! - 解けたのではなく、止まりに数えなくなっただけ（外したリポジトリの PR、昔になった失敗）で閉じるときは、
 //!   理由にそう書く。
 //! - 覚えのファイルを失って起動したら、最初の回に、開いている判断待ちに並べた行から覚えを戻す
-//!   （[`StallWatch::recall`]。同じ中身で閉じて鳴らし直さないため）。サブエージェントと独立レビューの分は
-//!   戻さないので、続いていれば出し直す。
+//!   （[`StallWatch::recall`]。同じ中身で閉じて鳴らし直さないため）。サブエージェント、独立レビュー、始めるのを待つ
+//!   作業の分は戻さないので、続いていれば出し直す。
 //! - 止まりがすべて解けたら、開いている判断待ちは失効させる（`superseded`）。dot の作業が多い間、
 //!   失敗の時刻が読めない間、同じ head の CI が走り直している間、知らせた PR を Draft に戻した間、Draft の PR の
 //!   作業が順番待ちにある間、失敗か取り残しを知らせたあとに dot が利用者へ質問を開いている間は、数えないが解けたことにもしない
@@ -110,8 +115,8 @@ use deck_api::{
     AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
     AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, GitHubItem,
     IssueNumber, Ownership, PrRef, PrReviewState, PrState, ProjectId, ProjectSummary, Provider,
-    SessionId, SessionRole, SessionState, TimeoutDefault, Timestamp, Track, TrackId, TrackItem,
-    WorkRef,
+    SessionId, SessionRole, SessionState, StartWait, TimeoutDefault, Timestamp, Track, TrackId,
+    TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 
@@ -126,6 +131,7 @@ use super::merge_queue::notices::repo_key;
 use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
 use super::restart_record::ended_by_restart;
+use super::start_round::waits_auto;
 use super::todo_notice::BUSY_LIMIT;
 use super::{
     Service, dot_questions, is_ended, lock, measurement, subagent_watch, track_order, tracks,
@@ -159,6 +165,8 @@ pub(crate) const LEFT_NOTICE_SECS: i64 = 30 * 60;
 pub(crate) const LEFT_STALL_SECS: i64 = 30 * 60;
 /// 取り残しを dot に知らせたあと動き出した Track の、知らせた印を消すまで（3時間）。
 pub(crate) const LEFT_FORGET_SECS: i64 = 3 * 60 * 60;
+/// 端末につながらないか、アカウントを使えないまま始まらない作業を、利用者に知らせるまで（24時間）。
+pub(crate) const START_STALL_SECS: i64 = 24 * 60 * 60;
 /// 見張れなかった間を覚えておく、そのあと見張った長さ（3日）。どの止まりも、これより短い時間で決まる。
 const IDLE_KEEP_SECS: i64 = 3 * 24 * 60 * 60;
 /// 覚えのファイルの版。2 で、PR の鍵に企画を入れ、`listed` には行の止まりが全部分かったものだけを残す
@@ -181,16 +189,18 @@ pub(crate) enum StallKind {
     Left,
     Subagent,
     Review,
+    Start,
 }
 
 impl StallKind {
-    const ALL: [StallKind; 6] = [
+    const ALL: [StallKind; 7] = [
         StallKind::Todo,
         StallKind::Session,
         StallKind::Pr,
         StallKind::Left,
         StallKind::Subagent,
         StallKind::Review,
+        StallKind::Start,
     ];
 
     fn name(self) -> &'static str {
@@ -201,6 +211,7 @@ impl StallKind {
             StallKind::Left => "left",
             StallKind::Subagent => "subagent",
             StallKind::Review => "review",
+            StallKind::Start => "start",
         }
     }
 
@@ -217,6 +228,9 @@ impl StallKind {
             }
             StallKind::Review => {
                 "Deck が止めたまま、独立レビューからキューへ進んでいない PR があります。レビューできていなければ、レビュー担当（claude）のログインと利用の上限を確かめてください。レビューを待たずに入れるときは、カードからキューに入れます。"
+            }
+            StallKind::Start => {
+                "始めるのを待ったまま、24時間たっても始まらない作業があります。直れば Deck が自動で始めます。"
             }
         }
     }
@@ -262,6 +276,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) cloud: &'a dyn Fn(&TrackId) -> bool,
     /// 作業が順番待ちにあり、始められるようになれば Deck が始める Track か（`start_queue.rs`）。
     pub(crate) queued: &'a dyn Fn(&TrackId) -> bool,
+    /// 始めるのを待っている Track の、今のわけと、そのわけになった時刻（`start_waits.rs`）。
+    pub(crate) waits: &'a BTreeMap<TrackId, Unstarted>,
     /// 作業の失敗が続いて、利用者の判断を待っている Track（#1052）。
     pub(crate) stopped: &'a dyn Fn(&TrackId) -> bool,
     /// CI の直しを止めて、続けるかを利用者に聞いたか、止めたままと決めた PR か（`fix_loop.rs`）。
@@ -300,6 +316,13 @@ struct Unread {
     repo: String,
     /// 最初に見た時刻。
     since: Timestamp,
+}
+
+/// 始めるのを待っている Track の、わけと、そのわけで待ち始めた時刻。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Unstarted {
+    pub(crate) reason: StartWait,
+    pub(crate) since: Timestamp,
 }
 
 /// Todo の知らせのあとに、dot が利用者に聞いた質問。
@@ -343,6 +366,9 @@ struct WatchFile {
     /// 閉じたら、ここから数える。
     #[serde(default)]
     asked_until: BTreeMap<String, Timestamp>,
+    /// 端末かアカウントのせいで、始めるのを待ち続けている Track。
+    #[serde(default)]
+    unstarted: BTreeMap<TrackId, Unstarted>,
     /// 開いている止まりの判断待ちごとの、並べた止まりの鍵（同じ種類の別の止まりと取り違えないため）。
     #[serde(default)]
     listed: BTreeMap<AttentionId, BTreeSet<String>>,
@@ -583,6 +609,7 @@ impl StallWatch {
         self.pr_stalls(state, now, inputs, &mut plan);
         self.left_stalls(state, now, inputs, &taken, &mut plan);
         self.forget_answers();
+        self.start_stalls(state, now, inputs, &mut plan);
         self.rounds = self.rounds.saturating_add(1);
         if self.file != before {
             self.save();
@@ -595,7 +622,7 @@ impl StallWatch {
     /// 利用者に知らせる長さだけ続いていたので、時計もそこから続ける。題などが変わっていて行と合わないものは
     /// 戻さない（閉じて出し直す）。同じ文の止まりが行より多ければ、どれを並べたのか分からないので、知らせた印は
     /// その知らせが開いている間だけにする（[`WatchFile::unsure`]）。1件だけの知らせは、付いているセッションからも
-    /// 見分ける。サブエージェントと独立レビューの分と、「ほか N 件」に入って行のないものは戻せない（利用者がその
+    /// 見分ける。サブエージェント、独立レビュー、始めるのを待つ作業の分と、「ほか N 件」に入って行のないものは戻せない（利用者がその
     /// 知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。
     ///
     /// `old`（前の版のファイル）なら、前の版が覚えを失って、並べたか分からないものにまで知らせた印を付けて
@@ -710,7 +737,7 @@ impl StallWatch {
                         });
                     }
                 }
-                StallKind::Subagent | StallKind::Review => {}
+                StallKind::Subagent | StallKind::Review | StallKind::Start => {}
             }
             // セッションが付くのは、1件だけの知らせ。その止まりが1つに決まれば、並べたのはそれで、同じ文の
             // ほかの止まりではない（同じ Issue をつないだ Track は、セッションも共有する）。
@@ -829,6 +856,7 @@ impl StallWatch {
             };
             uncount(StallKind::Todo, todo_key(track));
             uncount(StallKind::Left, left_key(&track.id));
+            uncount(StallKind::Start, start_key(track));
             for id in tracks::track_session_ids(track, &state.bindings) {
                 uncount(StallKind::Session, session_key(id));
             }
@@ -1014,8 +1042,13 @@ impl StallWatch {
             let Some((session, failed_at)) = failed
                 .iter()
                 .filter_map(|s| (inputs.moved_at)(&s.id).map(|at| (**s, at)))
-                // 昔の失敗かは、見張れなかった間も入れて数える（長く止めたあとに、古い失敗を掘り起こさない）。
-                .filter(|(_, at)| at.secs_until(now) < FAILED_LOOKBACK_SECS)
+                // 昔の失敗かは、見張れなかった間も入れて数える（長く止めたあとに、古い失敗を掘り起こさない）。dot に
+                // 知らせて、まだ利用者に知らせていないものは、昔になっても最後まで見る。
+                .filter(|(s, at)| {
+                    at.secs_until(now) < FAILED_LOOKBACK_SECS
+                        || (self.file.failed.contains_key(&s.id)
+                            && !self.file.reported.contains(&session_key(&s.id)))
+                })
                 .max_by_key(|(s, at)| (*at, s.id.clone()))
             else {
                 for s in failed {
@@ -1397,6 +1430,54 @@ impl StallWatch {
 }
 
 impl StallWatch {
+    /// 端末かアカウントのせいで、始めるのを待ち続けている作業。
+    fn start_stalls(
+        &mut self,
+        state: &StoredState,
+        now: Timestamp,
+        inputs: &Inputs<'_>,
+        plan: &mut Plan,
+    ) {
+        let mut before = std::mem::take(&mut self.file.unstarted);
+        for track in &state.tracks {
+            let Some(wait) = inputs.waits.get(&track.id) else {
+                continue;
+            };
+            if (inputs.removed)(&track.project) {
+                continue;
+            }
+            // 版の切り替えの準備と bot の停止は短く、端末やアカウントが直ったかも分からないので、時計を続ける。
+            let passing = matches!(wait.reason, StartWait::Update | StartWait::Paused);
+            let blocked = matches!(wait.reason, StartWait::Unreachable | StartWait::Account);
+            let goes_on = |old: &Unstarted| passing || old.reason == wait.reason;
+            let seen = match before.remove(&track.id).filter(goes_on) {
+                Some(old) => old,
+                None if blocked => wait.clone(),
+                None => continue,
+            };
+            let why = match seen.reason {
+                StartWait::Account => {
+                    "企画の Claude アカウントを使えない。アカウントのログインと設定を確かめてください"
+                }
+                _ => "動かす端末につながらない。端末の電源と接続を確かめてください",
+            };
+            let long = self.file.idle.waited(seen.since, now) >= START_STALL_SECS;
+            self.file.unstarted.insert(track.id.clone(), seen);
+            if passing || !long {
+                self.keep_reported(track, StallKind::Start, start_key(track), plan);
+                continue;
+            }
+            plan.stalls.push(Stall {
+                key: start_key(track),
+                project: track.project.clone(),
+                kind: StallKind::Start,
+                line: format!("{}: {why}", track_what(track)),
+                work: first_work(track, state),
+                session: None,
+            });
+        }
+    }
+
     /// 利用者に知らせた止まりを、dot に知らせ直して待つ間は、解けたことにしない（再起動や知らせ直しだけで
     /// 知らせを閉じて、また出すのを防ぐ）。
     fn keep_reported(&self, track: &Track, kind: StallKind, key: String, plan: &mut Plan) {
@@ -1438,6 +1519,10 @@ impl StallWatch {
 
 fn left_key(track: &TrackId) -> String {
     format!("left:{track}")
+}
+
+fn start_key(track: &Track) -> String {
+    format!("start:{}", track.id)
 }
 
 fn todo_key(track: &Track) -> String {
@@ -1916,6 +2001,7 @@ impl Service {
         }
         // 状態より先に読む。あとで読むと、間に始まった作業が、待ちにもなく動いてもいないように見える。
         let queued = lock(&self.start_queue).tracks();
+        let waits = self.unstarted_tracks();
         let mut state = lock(&self.inner).store.state()?;
         self.show_paused_as_moving(&mut state);
         let busy = self.busy_workers(&state);
@@ -1975,6 +2061,17 @@ impl Service {
             .map(|t| t.id.clone())
             .collect();
         let cloud = |id: &TrackId| cloud.contains(id);
+        // 待つのをやめたものが控えに残っていることがある。
+        let waits: BTreeMap<TrackId, Unstarted> = {
+            let mut waits = waits;
+            let tracks = state.tracks.iter();
+            let waiting: HashSet<&TrackId> = tracks
+                .filter(|t| queued.contains(&t.id) || waits_auto(t))
+                .map(|t| &t.id)
+                .collect();
+            waits.retain(|id, _| waiting.contains(id));
+            waits
+        };
         let queued = |id: &TrackId| queued.contains(id);
         let configured = self.configured_projects();
         let removed = self.removed_projects();
@@ -1991,6 +2088,7 @@ impl Service {
             moved_at: &moved_at,
             cloud: &cloud,
             queued: &queued,
+            waits: &waits,
             stopped: &|id| self.track_stopped(id),
             removed: &|id| removed.contains(id),
             fix_stopped: &|pr| fix_stopped.contains(&repo_key(pr)),
@@ -2027,6 +2125,16 @@ impl Service {
         }
         self.report_stalls(&state, &plan, now);
         Ok(())
+    }
+
+    /// 始めるのを待っている Track の、わけと時刻。
+    fn unstarted_tracks(&self) -> BTreeMap<TrackId, Unstarted> {
+        let waits = lock(&self.start_waits);
+        let unstarted = waits.waits().map(|(id, wait)| {
+            let (reason, since) = (wait.reason, wait.reason_since);
+            (id.clone(), Unstarted { reason, since })
+        });
+        unstarted.collect()
     }
 
     /// 今の設定にある企画（取得元が設定から作る。GitHub は読まない）。読めなければ、分からないとする。
@@ -2519,6 +2627,7 @@ mod tests {
         moved: HashMap<SessionId, Timestamp>,
         cloud: HashSet<TrackId>,
         queued: HashSet<TrackId>,
+        waits: BTreeMap<TrackId, Unstarted>,
         removed: bool,
         stuck: StuckPrs,
         /// 開いている知らせを、行の文でしか見分けられないものにする（2件以上を並べた知らせと同じ）。
@@ -2538,6 +2647,7 @@ mod tests {
                 moved: HashMap::new(),
                 cloud: HashSet::new(),
                 queued: HashSet::new(),
+                waits: BTreeMap::new(),
                 removed: false,
                 stuck: StuckPrs::default(),
                 by_text: false,
@@ -2571,6 +2681,7 @@ mod tests {
                     moved_at: &moved_at,
                     cloud: &cloud,
                     queued: &queued,
+                    waits: &self.waits,
                     removed: &|_| self.removed,
                     stopped: &|_| false,
                     fix_stopped: &|pr| self.fix_stopped.contains(pr),
@@ -4842,6 +4953,91 @@ mod tests {
         state.bindings.push(bind("s2", "a"));
         world.plan(&mut watch, &state, at(135 * 60));
         assert!(watch.file.asked_until.is_empty());
+    }
+
+    /// 失敗の知らせのあとの質問が3日より長く開いていても、閉じたあとまで見る。利用者に知らせたら、昔の失敗として
+    /// 数えなくなる（#1747）。
+    #[test]
+    fn a_failure_the_dot_asked_about_is_followed_past_three_days() {
+        const DAY: i64 = 24 * 3600;
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![session("s1", SessionState::Failed)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.moved.insert(SessionId("s1".into()), at(0));
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(600));
+        state.open_attention = vec![attention("dot-ask:project-p:1", at(700))];
+        for days in [1, 3, 4] {
+            let plan = world.plan(&mut watch, &state, at(days * DAY));
+            assert_eq!(plan, Plan::default(), "{days}");
+        }
+        state.open_attention.clear();
+        let plan = world.plan(&mut watch, &state, at(4 * DAY + 1800));
+        assert_eq!(keys(&plan), ["session:s1"]);
+        watch.file.reported.insert("session:s1".into());
+        let plan = world.plan(&mut watch, &state, at(4 * DAY + 2100));
+        assert_eq!(plan.uncounted.len(), 1, "{plan:?}");
+        assert!(plan.stalls.is_empty(), "{plan:?}");
+    }
+
+    /// 端末につながらないか、アカウントを使えないまま24時間始まらない作業を、1回だけ利用者に知らせる。版の切り替えでは
+    /// 数え直さず、つながったら数え直す（#1594）。
+    #[test]
+    fn work_that_cannot_start_for_a_day_is_reported() {
+        const HOUR: i64 = 3600;
+        let state = StoredState {
+            tracks: vec![track("a", Column::Todo, 1), track("b", Column::Todo, 2)],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        let mut watch = StallWatch::default();
+        let wait = |world: &mut World, id: &str, reason, hours: i64| {
+            let since = at(hours * HOUR);
+            let wait = Unstarted { reason, since };
+            world.waits.insert(TrackId(id.into()), wait);
+        };
+        wait(&mut world, "a", StartWait::Unreachable, 0);
+        wait(&mut world, "b", StartWait::Host, 0);
+        assert_eq!(
+            world.plan(&mut watch, &state, at(10 * HOUR)),
+            Plan::default()
+        );
+        // 版の切り替えでわけが変わって戻っても、続きから数える。
+        wait(&mut world, "a", StartWait::Update, 11);
+        assert_eq!(
+            world.plan(&mut watch, &state, at(11 * HOUR)),
+            Plan::default()
+        );
+        wait(&mut world, "a", StartWait::Unreachable, 12);
+        wait(&mut world, "b", StartWait::Account, 12);
+        let early = world.plan(&mut watch, &state, at(24 * HOUR - 1));
+        assert_eq!(early, Plan::default());
+        let plan = world.plan(&mut watch, &state, at(24 * HOUR));
+        assert_eq!(keys(&plan), ["start:a"]);
+        assert!(plan.stalls[0].line.contains("端末につながらない"));
+        watch.file.reported.insert("start:a".into());
+        // 知らせたあとの切り替えでは、解けたことにしない。
+        wait(&mut world, "a", StartWait::Update, 25);
+        let plan = world.plan(&mut watch, &state, at(25 * HOUR));
+        assert_eq!(
+            plan.held,
+            [(project(), StallKind::Start, "start:a".to_owned())]
+        );
+        // つながって、混んでいるだけになれば解ける。また切れたら、はじめから数える。
+        wait(&mut world, "a", StartWait::Host, 26);
+        let plan = world.plan(&mut watch, &state, at(26 * HOUR));
+        assert_eq!(plan, Plan::default());
+        wait(&mut world, "a", StartWait::Unreachable, 27);
+        let plan = world.plan(&mut watch, &state, at(36 * HOUR));
+        assert_eq!(keys(&plan), ["start:b"]);
+        assert!(plan.stalls[0].line.contains("アカウントを使えない"));
+        world.waits.clear();
+        world.plan(&mut watch, &state, at(37 * HOUR));
+        assert!(watch.file.unstarted.is_empty());
     }
 
     /// 作業の続きが順番待ちにある Track の Draft は、始まってから3時間を数える。知らせてあれば、待つ間も閉じない。

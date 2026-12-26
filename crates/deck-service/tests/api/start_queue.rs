@@ -504,10 +504,29 @@ async fn waiting_work_survives_an_unreachable_device() {
         Some("端末につながらない（つながったら自動で開始）")
     );
 
+    // 24時間つながらなければ、利用者に1回だけ知らせる（#1594）。
+    let stalls = async || {
+        let open = h.state().await.attention.into_iter();
+        let open = open.filter(|a| a.id.0.starts_with("stall:start:p:"));
+        open.map(|a| a.ask).collect::<Vec<_>>()
+    };
+    for (secs, told) in [(23 * 3600, 0), (3600, 1), (3600, 1)] {
+        h.advance(secs);
+        h.service.refresh_host_capacity();
+        h.service.start_ready_tracks().unwrap();
+        h.service.watch_stalls().unwrap();
+        assert_eq!(stalls().await.len(), told, "{secs}");
+    }
+    assert!(stalls().await[0].contains("（#2）: 動かす端末につながらない"));
+
     std::fs::remove_file(&away).unwrap();
     h.service.refresh_host_capacity();
     h.service.start_ready_tracks().unwrap();
     assert_eq!(starts(&h, "#2 を実装する").len(), 1);
+    // 始まったら閉じる。
+    h.advance(300);
+    h.service.watch_stalls().unwrap();
+    assert!(stalls().await.is_empty());
 }
 
 /// 5件待っているときに再起動しても、一度には始まらない。測る前の回でも2件まで、重いと測れていれば1件で
@@ -2076,4 +2095,24 @@ async fn a_queued_track_in_progress_is_not_shown_as_left() {
     put(Column::InProgress, "again").await;
     let left = "作業中だが、この作業に紐づいたセッションがない";
     assert_eq!(agent().await, left);
+}
+
+/// 見張りが取り残しと見たあとで順番待ちに入れば、次の見張りを待たずに、カードの赤い札を消す（#1594）。
+#[tokio::test]
+async fn a_left_track_that_is_queued_loses_its_red_badge_at_once() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    let change = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("wip")
+    };
+    let path = format!("/v2/tracks/{}", track_id(&h, 2).await);
+    read::<Track>(h.post(&path, &change).await).await;
+    h.service.watch_stalls().unwrap();
+    h.advance(1800);
+    h.service.watch_stalls().unwrap();
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    let agent = card_of(&h.state().await, 2).display.agent;
+    assert_eq!(agent.label, "Agent 未着手");
 }
