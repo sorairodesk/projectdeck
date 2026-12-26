@@ -11,6 +11,7 @@
 //!   始め直すため）。
 //! - **送らずに待つ：** bot の停止・保護、失敗が続いて止めた Track（#1052）、自動の開始を待つ Track、前のプロセスが
 //!   残っている、ほかの会話が同じ Track で動いている、起動の枠がない。版の切り替えの準備の間は、そもそも呼ばれない。
+//!   待つ間に、続きの頼みを添えずに PR の知らせか写真の頼みを渡したときは、その返事が終わるのも待つ（#1793）。
 //! - **自動では続けず、一覧に残す：** 止まってから24時間を過ぎた、続きが3回続けて枠切れで止まった、全体の設定が
 //!   切、採用していない Track。
 //!
@@ -140,6 +141,10 @@ struct Stop {
     left: Option<LimitStopState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<Asked>,
+    /// 続きの頼みを添えずに渡した Deck の知らせ（[`Service::begin_aside`]）。会話は今、それに答えている。その知らせと返事
+    /// では、だれかが先に進めたとみなさない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aside: Option<String>,
     /// 前の実行が残した記録か。
     #[serde(skip)]
     reopened: bool,
@@ -160,9 +165,18 @@ impl Stop {
         back || self.too_late(now)
     }
 
-    /// 枠が戻ったら続けるつもりで、bot に知らせずに待っているか。
+    /// 続きの頼みを添えずに渡した知らせか、その返事か。
+    fn answers_aside(&self, message: &ConversationMessage) -> bool {
+        self.aside.as_ref().is_some_and(|aside| match message.role {
+            MessageRole::User => message.text().contains(aside.as_str()),
+            _ => true,
+        })
+    }
+
+    /// 枠が戻ったら続けるつもりで、bot に知らせずに待っているか。知らせに答えている間は、ふつうに動いている会話とみなす。
     fn waits(&self) -> bool {
-        self.asked.is_none() && self.left.is_none()
+        let answering = self.aside.is_some() && !self.reopened;
+        self.asked.is_none() && self.left.is_none() && !answering
     }
 }
 
@@ -303,6 +317,11 @@ pub(super) fn fill_cards(queue: &StartQueue, resumes: &LimitResumes, cards: &mut
     }
 }
 
+/// 会話の作業を止めない Deck の知らせか（PR の知らせと写真の頼み）。止まるよう頼む知らせや、bot の発言は `false`。
+fn leaves_the_work_going(text: &str) -> bool {
+    text.starts_with(PR_NOTICE) || text == ASK_FOR_PHOTOS
+}
+
 /// 止まった会話を、この回にどうするか。
 enum Verdict {
     /// もう続けなくてよい。知らせずに外す。
@@ -350,7 +369,11 @@ impl Service {
     pub(super) fn note_limit_turn(&self, turn: &TurnFinished, stopped: bool) {
         let id = &turn.session;
         // 利用者か bot が止めたターンは、枠切れの知らせがあっても続けない。
-        if !stopped || turn.stop_reason.as_deref() == Some("interrupted") {
+        let interrupted = turn.stop_reason.as_deref() == Some("interrupted");
+        if !stopped && !interrupted && !turn.is_error && self.end_aside(id) {
+            return;
+        }
+        if !stopped || interrupted {
             self.drop_limit_stop(id);
             return;
         }
@@ -414,6 +437,7 @@ impl Service {
             ended: again.map_or_else(|| Some(ended_prs(&state, id)), |stop| stop.ended.clone()),
             left: None,
             asked: None,
+            aside: None,
             reopened: false,
             dot,
         };
@@ -483,19 +507,81 @@ impl Service {
         found.next().map(|(id, _)| id.clone())
     }
 
-    /// 止まった会話に、発言か返事が増えた。頼む前なら、だれかが先に進めている。頼んだあとの返事なら、続きが
-    /// 進み出した。
+    /// 止まった会話に、発言か返事が増えた。頼む前なら、だれかが先に進めている（続きの頼みを添えずに渡した Deck の知らせと、
+    /// その返事は除く）。頼んだあとの返事なら、続きが進み出した。
     pub(super) fn note_limit_message(&self, message: &ConversationMessage) {
         if !moves_on(message) {
             return;
         }
         let asked = match lock(&self.limit_resumes).get(&message.session) {
             None => return,
+            Some(stop) if stop.answers_aside(message) => return,
             Some(stop) => stop.asked.is_some(),
         };
         if !asked || message.role == MessageRole::Assistant {
             self.drop_limit_stop(&message.session);
         }
+    }
+
+    /// 枠が戻るのを待つ会話に、続きの頼みを添えずに Deck の知らせ `text` を渡す。添えないわけが、続きを別の会話が先に進めて
+    /// いるなど、今は頼まないだけ（[`Self::limited_elsewhere`]）なら、知らせのあとも待たせる（#1793）。待たせるなら
+    /// `true`。渡せなければ [`Self::cancel_aside`]。
+    pub(super) fn begin_aside(&self, session: &SessionId, text: &str) -> bool {
+        if !leaves_the_work_going(text)
+            || !self.limit_waits(session)
+            || !lock(&self.limit_resumes).enabled
+        {
+            return false;
+        }
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return false;
+        };
+        let later = open_tracks(&state, session).is_some_and(|tracks| {
+            adopted(&tracks) && self.limited_elsewhere(&state, &tracks, session)
+        });
+        later
+            && lock(&self.limit_resumes).change(session, |stop| {
+                stop.aside = Some(text.trim().to_string());
+            })
+    }
+
+    /// 知らせを渡せなかった。
+    pub(super) fn cancel_aside(&self, session: &SessionId) {
+        lock(&self.limit_resumes).change(session, |stop| stop.aside = None);
+    }
+
+    /// 続きの頼みを添えずに渡した知らせへの返事が終わった。枠が戻るのを待つほうへ戻す。知らせに答えていたのでなければ
+    /// `false`。待つ間にほかの発言が来ていれば（前の版に戻していた間など）、だれかが先に進めたので外す。
+    fn end_aside(&self, id: &SessionId) -> bool {
+        let Some(stop) = lock(&self.limit_resumes).get(id).cloned() else {
+            return false;
+        };
+        let Some(aside) = &stop.aside else {
+            return false;
+        };
+        let others = |m: &ConversationMessage| {
+            m.role == MessageRole::User && moves_on(m) && !m.text().contains(aside.as_str())
+        };
+        let read = self
+            .said_after(id, stop.seq.unwrap_or(0), others)
+            .and_then(|moved| Ok((moved, self.last_seq(id)?.unwrap_or(0))));
+        match read {
+            Ok((false, seq)) => {
+                lock(&self.limit_resumes).change(id, |stop| {
+                    stop.seq = Some(seq);
+                    stop.aside = None;
+                });
+                self.show_again(id);
+            }
+            Ok((true, _)) => {
+                self.drop_limit_stop(id);
+            }
+            Err(error) => {
+                eprintln!("deck-service: {id} の発言を読めない: {}", error.message);
+                self.drop_limit_stop(id);
+            }
+        }
+        true
     }
 
     /// 止まった会話の記録を、知らせずに外す。あれば `true`。
@@ -720,6 +806,10 @@ impl Service {
             }
             None => {}
         }
+        // 知らせに答えている途中で、サービスが止まった。
+        if stop.reopened && self.end_aside(id) {
+            return Ok(Verdict::Wait);
+        }
         let Some(tracks) = open_tracks(state, id) else {
             return Ok(Verdict::Drop);
         };
@@ -818,7 +908,11 @@ impl Service {
         tracks: &[&Track],
     ) -> Result<bool, ApiError> {
         let id = &session.id;
-        if self.limited_elsewhere(state, tracks, id) {
+        let answering = {
+            let resumes = lock(&self.limit_resumes);
+            resumes.get(id).is_some_and(|stop| stop.aside.is_some())
+        };
+        if answering || self.limited_elsewhere(state, tracks, id) {
             return Ok(false);
         }
         // 版の切り替えの続きを、もう頼んであるか、止まったことを見る回がまだ来ていない。
