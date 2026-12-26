@@ -34,8 +34,8 @@ public struct PendingMessage: Codable, Sendable, Equatable, Identifiable {
 /// - つながったうえで断られた文（セッションが終わったなど）は消さず、理由を付けて残す。その送り先の後ろの
 ///   文も止める（押した順を守る）。ほかの送り先は止めない。「今すぐ送る」で同じ鍵で送り直し、
 ///   「取りやめて書き戻す」で送り先の文を全部、押した順に空行でつないで送る欄へ返す。
-/// - サービスが相手へ書いたが、届いたか分からない文（#1639）は、同じ鍵で送り直しても渡らない。「今すぐ送る」の
-///   代わりに、「届いていたので外す」（残りは送る）と「欄に書き戻す」を出す。
+/// - サービスが相手へ書いたが、届いたか分からない文（#1639）は、ひとりでには送り直さない。作業の会話では、
+///   同じ鍵で送り直しても渡らないので、「今すぐ送る」の代わりに、「届いていたので外す」（残りは送る）と「欄に書き戻す」を出す。
 /// - Web はページを閉じると消えるが、アプリは答えの待ち行列（`AnswerQueue`）と同じく端末に残す。
 public struct MessageOutbox: Codable, Sendable, Equatable {
     public private(set) var items: [PendingMessage]
@@ -160,8 +160,8 @@ public enum MessageSendOutcome: Sendable, Equatable {
     case waiting
     /// つながったうえで断られた。理由を付けて残し、その送り先の後ろも止める。
     case refused(reason: String)
-    /// サービスが相手へ書いたが、届いたか分からない（`delivery_unknown`）。同じ鍵で送り直しても渡らないので、
-    /// 残して止め、外すか書き戻すかを利用者が決める（#1639）。
+    /// サービスが相手へ書いたが、届いたか分からない（`delivery_unknown`）。送り直さずに残して止め、
+    /// 外すか書き戻すかを利用者が決める（#1639）。
     case unconfirmed(reason: String)
 
     /// 送ったときの失敗を、待ち行列の扱いに分ける。

@@ -52,7 +52,7 @@ struct QueuedAnswerLine: View {
 
 /// 送る欄の上に出す、まだ送っていない文の行（#219③）。つながらないときに押した文は溜めておき、
 /// つながったら押した順に送る。断られた文は消さず理由を出し、取りやめると送る欄に書き戻す。
-/// 届いたか分からない文は、送り直しても渡らないので、外すか書き戻すかを選ぶ（Web と同じ、#1639）。
+/// 届いたか分からない文は、送り直さず、外すか書き戻すかを選ぶ（Web と同じ、#1639）。
 struct OutboxNotice: View {
     let target: OutboxTarget
     @Binding var draft: String
@@ -72,6 +72,10 @@ struct OutboxNotice: View {
                     .font(.caption)
                     .foregroundStyle(Theme.ink2)
                 if unconfirmed {
+                    // 会話と照らし合わせられるように、どの文かを見せる。止まるのは送り先の先頭の文。
+                    Text(pending[0].text)
+                        .font(.subheadline)
+                        .lineLimit(3)
                     Text(MessageOutbox.unconfirmedNote)
                         .font(.caption)
                         .foregroundStyle(Theme.ink2)
