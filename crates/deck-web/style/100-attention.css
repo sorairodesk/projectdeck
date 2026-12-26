@@ -184,6 +184,16 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 
 /* 答え終えた知らせ（view/answer.rs の HeldNotices）。答えた判断待ちは一覧から消えるので、何に何と答えたかを残す */
 .answer-receipt-ok { color: var(--ok); background: var(--ok-fill); }
+/* 右の欄のいちばん上に出た知らせは、右上の道具（010-base.css の .top）の下から始める。並べたままだと、「閉じる」などの
+   ボタンが道具の下に隠れて押せない。横に空けると、狭い画面では1行に数文字しか残らない */
+.attention-detail > .notice:first-child { margin-top: calc(var(--size-control) + var(--space-4)); }
+@media (pointer: coarse), (max-width: 759px) {
+  .attention-detail > .notice:first-child { margin-top: calc(var(--size-touch) + var(--space-4)); }
+}
+@media (max-width: 759px) {
+  /* 一覧の下に出るときは、道具と重ならない */
+  .attention:not(.focused) .attention-detail > .notice:first-child { margin-top: 0; }
+}
 .attention-next { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
 .attention-next > p { margin: 0; }
 
