@@ -435,7 +435,10 @@ pub struct CardSessions {
     /// `work` の画面を「アプリを見る」（作っているアプリ、#102）で開く。その画面にアプリの欄が出るとき
     /// （Deck が持つ作業用のセッションで、この Track のもの）だけ。
     pub app: Option<String>,
-    /// 作業のセッションを、Deck の更新のために一時停止した時刻（[`chat::paused_since`]）。
+    /// 作業のセッションが、利用枠が戻るのを待っているか（[`chat::limit_wait`]）。
+    pub limited: bool,
+    /// 作業のセッションを、Deck の更新のために一時停止した時刻（[`chat::paused_since`]）。`limited` のときは、続きは枠が
+    /// 戻ってから頼むので、枠のほうだけを言うよう `None`。
     pub paused: Option<Timestamp>,
     /// その続きを、更新が済んでもまだ頼めないわけ。
     pub paused_hold: Option<PausedHold>,
@@ -1166,7 +1169,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
     };
     let mut work = None;
     let mut chat = None;
-    let mut paused = None;
+    let mut stopped = None;
     let mut failed = Vec::new();
     for binding in &snapshot.bindings {
         let bound = match &binding.target {
@@ -1192,10 +1195,11 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         let observed = session.observed.as_ref().map(|o| o.at);
         if session.role != Some(SessionRole::Chat) {
             // 止めた作業がいくつもあれば、いちばん後に始めたもの。
-            if chat::paused_since(session).is_some()
-                && paused.is_none_or(|(_, _, other): Picked| other.started_at < session.started_at)
+            if (chat::paused_since(session).is_some()
+                || chat::limit_wait(snapshot, session).is_some())
+                && stopped.is_none_or(|(_, _, other): Picked| other.started_at < session.started_at)
             {
-                paused = Some((observed, &session.id, session));
+                stopped = Some((observed, &session.id, session));
             }
             if session.state == SessionState::Failed {
                 failed.push(session);
@@ -1205,16 +1209,19 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
             *latest = Some((observed, &session.id, session));
         }
     }
-    // 更新のために止めた作業は、Deck が続きを頼む相手なので、終わった作業や手すきの作業より先に選ぶ（止めたあとは
-    // 観測の時刻がなくなり、新しさでは選べない）。ほかの作業が動いているか、だれも続けていない失敗があれば、
-    // そちらを出す。失敗を調べるのは重いので、止めた作業があるときだけにする。
-    let paused = paused.filter(|_| {
+    // 更新のために止めた作業と枠が戻るのを待つ作業は、Deck が続きを頼む相手なので、終わった作業や手すきの作業より
+    // 先に選ぶ（止めたあとは観測の時刻がなくなり、新しさでは選べない）。ほかの作業が動いているか、だれも続けて
+    // いない失敗があれば、そちらを出す。失敗を調べるのは重いので、止めた作業があるときだけにする。
+    let stopped = stopped.filter(|_| {
         !card.activity.is_some_and(SessionState::in_turn)
             && !failed
                 .iter()
                 .any(|session| crate::agent_list::just_failed(snapshot, session, now))
     });
-    let work = paused.or(work);
+    let work = stopped.or(work);
+    let limited =
+        stopped.is_some_and(|(_, _, session)| chat::limit_wait(snapshot, session).is_some());
+    let paused = stopped.filter(|_| !limited);
     let paused_hold = paused.and_then(|(_, _, session)| session.paused_hold);
     let paused = paused.and_then(|(_, _, session)| chat::paused_since(session));
     let restart = work.and_then(|(_, _, session)| {
@@ -1239,6 +1246,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         work: href(work),
         chat: href(chat),
         app,
+        limited,
         paused,
         paused_hold,
         terminal,
@@ -1319,13 +1327,19 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
     let as_of = if live { now } else { snapshot.generated_at };
     let agent = card.agent_badge(as_of, now);
     let sessions = card_sessions(snapshot, card, now);
-    // 作業のセッションを更新のために止めているなら、「中断」や「未確認」のかわりにそう出す。人を待っていれば、そちらを出す
-    // （計測の結果の問いは、答えなくても作業が進むので、待ちに入れない。サービスが札の色で分けている。状態の色に
-    // 隠れないよう、観測が古いときの札で見る）。
+    // 作業のセッションが枠の戻りを待っているか、更新のために止めているなら、「次の送信待ち」や「未確認」のかわりにそう
+    // 出す（会話の画面と同じく、枠が先で、つながらずに応答が古くなったら出さない）。人を待っていれば、
+    // そちらを出す（計測の結果の問いは、答えなくても作業が進むので、待ちに入れない。サービスが札の色で分けている。
+    // 状態の色に隠れないよう、観測が古いときの札で見る）。
     let asks = card.open_attention > 0 && card.display.stale_agent.tone == CardTone::Waiting;
-    let paused = sessions
-        .paused
-        .filter(|_| !asks && Freshness::Fresh.for_display(as_of, now).is_fresh());
+    let says = !asks && Freshness::Fresh.for_display(as_of, now).is_fresh();
+    let limited = sessions.limited && says;
+    let paused = sessions.paused.filter(|_| says);
+    let stopped = match paused {
+        _ if limited => Some(chat::LIMIT_LABEL),
+        Some(_) => Some(chat::PAUSED_LABEL),
+        None => None,
+    };
     BoardCard {
         id: card.track.id.0.clone(),
         title: card.track.title.clone(),
@@ -1351,18 +1365,20 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
                 .as_ref()
                 .map(|ci| (ci.label.clone(), card_tone_class(ci.tone))),
         }),
-        agent: match paused {
-            Some(_) => chat::PAUSED_LABEL.to_owned(),
-            None => agent.label.clone(),
-        },
-        tone: card_tone_class(match paused {
+        agent: stopped.unwrap_or(&agent.label).to_owned(),
+        tone: card_tone_class(match stopped {
             Some(_) => CardTone::Idle,
             None => agent.tone,
         }),
         observed_at: card.activity.and(card.observed_at),
         pulse: card.activity.map(|activity| Pulse {
-            activity,
-            observing: card.freshness.for_display(as_of, now).is_fresh(),
+            // 枠の戻りを待つのは、起こす順番を待つのと同じ。止まったあとの観測は古くなるが、待っていることはサービスの
+            // 記録で分かっている。
+            activity: match limited {
+                true => SessionState::Queued,
+                false => activity,
+            },
+            observing: limited || card.freshness.for_display(as_of, now).is_fresh(),
             observed_at: card.observed_at,
             moved_at: card.moved_at,
             paused_at: paused,
@@ -1925,6 +1941,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::pulse::PulseKind;
 
     fn at() -> Timestamp {
         Timestamp::from_unix_secs(1_000).unwrap()
@@ -3175,6 +3192,7 @@ mod tests {
                 work: None,
                 chat: Some(route::session_href(&SessionId("chat".into()))),
                 app: None,
+                limited: false,
                 paused: None,
                 paused_hold: None,
                 terminal: None,
@@ -3194,6 +3212,7 @@ mod tests {
                 work: Some(route::session_href(&SessionId("imported".into()))),
                 chat: None,
                 app: None,
+                limited: false,
                 paused: None,
                 paused_hold: None,
                 terminal: None,
@@ -3418,6 +3437,95 @@ mod tests {
         state.sessions[0].started_at =
             Some(Timestamp::from_unix_secs(at().unix_secs() + 60).unwrap());
         assert_eq!(shown(&state), (true, href("w")));
+    }
+
+    /// 枠が戻るのを待つ作業（#1764）は、更新の一時停止と重なっても、会話の画面と同じく枠のほうだけを言う。出す・出さない
+    /// の決まりは一時停止と同じ。
+    #[test]
+    fn a_card_says_only_the_usage_limit_when_an_update_overlaps() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let later = |secs: i64| Timestamp::from_unix_secs(at().unix_secs() + secs).unwrap();
+        let mut card = track("t", "p", Column::InProgress, vec![]);
+        card.activity = Some(SessionState::Unknown);
+        card.moved_at = Some(at());
+        state.tracks = vec![card];
+        let mut work = session("w", Some(SessionRole::Work));
+        work.state = SessionState::Unknown;
+        work.paused_for_update = Some(at());
+        work.paused_hold = Some(PausedHold::BotStopped);
+        state.sessions = vec![work];
+        let bind = |id: &str| WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId(id.into()),
+        };
+        state.bindings = vec![bind("w")];
+        let wait = |id: &str| deck_api::LimitWaiting {
+            session: SessionId(id.into()),
+            hold: None,
+        };
+        state.limit_waits = vec![wait("w")];
+        let shown = |state: &StateSnapshot, now: Timestamp, live: bool| {
+            let card = board_cards(state, "p", Column::InProgress, now, live).remove(0);
+            let line = card.pulse.unwrap().line(card.column, card.waiting, now);
+            (card.agent, card.tone, line, card.sessions.work.unwrap())
+        };
+        let href = |id: &str| route::session_href(&SessionId(id.into()));
+
+        // 長く動かなくても止まったようには見せず、一時停止とも言わない。
+        let day = later(86_400);
+        let (agent, tone, line, _) = shown(&state, day, true);
+        assert_eq!((agent.as_str(), tone), (chat::LIMIT_LABEL, "ses-idle"));
+        assert_eq!((line.kind, line.warn), (PulseKind::Waiting, false));
+        assert_eq!(line.text, "最後の動き 1日前");
+        // 枠だけを待っているときも同じ。
+        let mut only = state.clone();
+        only.sessions[0].paused_for_update = None;
+        only.sessions[0].state = SessionState::Idle;
+        only.tracks[0].activity = Some(SessionState::Idle);
+        only.tracks[0].freshness = Freshness::Fresh;
+        let (agent, tone, line, _) = shown(&only, day, true);
+        assert_eq!((agent.as_str(), tone), (chat::LIMIT_LABEL, "ses-idle"));
+        assert_eq!((line.kind, line.warn), (PulseKind::Waiting, false));
+        // 待つ会話の一覧にいなければ、一時停止のほうを言う。
+        let mut paused = state.clone();
+        paused.limit_waits = vec![wait("other")];
+        assert_eq!(shown(&paused, at(), true).0, chat::PAUSED_LABEL);
+
+        // つながっていなければ、応答が古くなったところで、どちらも言わない。
+        let label = |state: &StateSnapshot, now, live| shown(state, now, live).0;
+        assert_eq!(label(&state, later(60), false), chat::LIMIT_LABEL);
+        for state in [&state, &only] {
+            let (agent, _, line, _) = shown(state, later(3600), false);
+            assert_eq!(agent, state.tracks[0].display.stale_agent.label);
+            assert_ne!(line.kind, PulseKind::Waiting);
+        }
+        // 人を待っていれば、そちらを出す。
+        let mut asked = state.clone();
+        asked.tracks[0].open_attention = 1;
+        asked.tracks[0].display.stale_agent.tone = CardTone::Waiting;
+        assert_ne!(label(&asked, at(), true), chat::LIMIT_LABEL);
+        assert_ne!(label(&asked, at(), true), chat::PAUSED_LABEL);
+        // 続きが動き出したら、そちらを出す。
+        let mut moving = state.clone();
+        moving.sessions[0].state = SessionState::Working;
+        moving.tracks[0].activity = Some(SessionState::Working);
+        assert_ne!(label(&moving, at(), true), chat::LIMIT_LABEL);
+
+        // 前に終わった作業が同じ Track にあっても、Deck が続きを頼む会話を開く。相談の会話の枠待ちは見ない。
+        let mut old = session("old", Some(SessionRole::Work));
+        old.state = SessionState::Done;
+        old.observed = Some(SessionObservation {
+            at: at(),
+            source: ObservationSource::StreamJson,
+        });
+        only.sessions.push(old);
+        only.bindings.push(bind("old"));
+        let (agent, _, _, open) = shown(&only, at(), true);
+        assert_eq!((agent.as_str(), open), (chat::LIMIT_LABEL, href("w")));
+        only.sessions[0].role = Some(SessionRole::Chat);
+        let (agent, _, _, open) = shown(&only, at(), true);
+        assert_ne!(agent, chat::LIMIT_LABEL);
+        assert_eq!(open, href("old"));
     }
 
     /// 再起動のあとの扱い（#491）は、カードが開く作業のセッションの分を、1日以内で、そのあと

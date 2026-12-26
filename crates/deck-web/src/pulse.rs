@@ -138,7 +138,7 @@ impl Pulse {
             PulseKind::Moving => (last_move(), "観測できていて、最近動いています"),
             PulseKind::Waiting => (
                 last_move(),
-                "観測できていて、回答・許可か起こす順番を待っています",
+                "回答・許可か、起こす順番か、利用枠の戻りを待っています",
             ),
             PulseKind::Idle => (
                 format!("{}から動きなし", ago(self.last_move().unwrap_or(now), now)),
