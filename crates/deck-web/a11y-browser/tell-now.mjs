@@ -7,7 +7,8 @@
 // 見ること：1回押しただけでは送らず確かめを出すこと、送る要求に割り込みの印が付くこと、ふつうの送信には
 // 付かないこと、割り込めなかったときと届いたか分からないときの見せ方、キーボードの焦点、狭い画面、axe の
 // 違反がないこと。断られた文と、届いたか分からない文を、もう一度送れること（#90）。Codex に渡らなかった
-// 確認の答えの知らせが、閉じるまで残ること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
+// 確認の答えの知らせが、閉じるまで残ること。応答を受け取れなかった答えは、届いたかを確かめて言うこと。後から増えた「許可」は、
+// すぐには押せないこと（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -322,9 +323,25 @@ async function main() {
       await cannot.page.locator(".attention-detail").getByText(/Deck からは許可できません/).waitFor();
       assert.equal(await button(cannot.page.locator(".attention-detail"), "許可").count(), 0);
       await photo(cannot, "approval-cannot-allow");
+
+      // 「許可」が増えた時に、押せるかを見ておく。
+      const all = ["allow_once", "deny"];
+      await cannot.page.evaluate(() => {
+        window.allowCame = undefined;
+        new MutationObserver(() => {
+          const buttons = [...document.querySelectorAll(".attention-detail button")];
+          const allow = buttons.find((el) => el.textContent.trim() === "許可");
+          if (allow) window.allowCame ??= allow.disabled ? "押せない" : "押せる";
+        }).observe(document.body, { childList: true, subtree: true });
+      });
+      cannot.now.cards = [card(all)];
+      await refresh(cannot);
+      const allow = button(cannot.page.locator(".attention-detail"), "許可");
+      await allow.waitFor();
+      assert.equal(await cannot.page.evaluate(() => window.allowCame), "押せない");
+      await settled(() => allow.isEnabled(), "後から増えた「許可」が押せる形");
       assert.deepEqual(cannot.errors, []);
 
-      const all = ["allow_once", "deny"];
       const at = await open({ at: "#/attention", waits: { cards: [card(all)] } });
       const { page, now } = at;
       let end;
@@ -352,6 +369,25 @@ async function main() {
       await button(lost, "閉じる").click();
       await lost.waitFor({ state: "detached" });
       assert.deepEqual(at.errors, []);
+
+      const cut = await open({ at: "#/attention", waits: { cards: [card(all)] } });
+      let tell;
+      const told = new Promise((done) => (tell = done));
+      await cut.page.route(/\/v2\/attention\/resolved$/, async (route) => {
+        await told;
+        await route.fulfill({ json: { items: [card(all, "written", "許可（Codex に渡した。実行したかは別）")] } });
+      });
+      await cut.page.route(/\/v2\/attention\/[^/]+\/answer$/, (route) => route.abort("internetdisconnected"));
+      await button(cut.page.locator(".attention-detail"), "許可").click();
+      await cut.page.locator(".attention-detail .answer .notice-error").waitFor();
+      cut.now.cards = [];
+      await refresh(cut);
+      await detail(cut.page, "answer-receipt").getByText(/確かめています/).waitFor();
+      await photo(cut, "approval-checking");
+      tell();
+      await detail(cut.page, "answer-receipt").getByText(/Codex に渡した/).waitFor();
+      assert.equal(await detail(cut.page, "answer-undelivered").count(), 0);
+      assert.deepEqual(cut.errors, []);
     },
     async "枠が戻るのを待つ会話は、そう言い、bot の停止中は続けるとは言わない"() {
       const at = await open({ state: "idle" });

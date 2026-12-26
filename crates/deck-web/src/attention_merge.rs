@@ -21,7 +21,7 @@ use deck_api::{
     Timestamp,
 };
 
-use crate::answer;
+use crate::answer::{self, delivery};
 use crate::sort::SmallSort;
 
 pub use deck_api::attention_groups::{MergeGroup, can_send_together, group_of, groups, similar};
@@ -186,7 +186,7 @@ fn in_both<'a>(
 pub struct EarlierAnswer {
     /// 似た問いの題（記号を外した1行）。
     pub title: String,
-    /// そのときの答え（サービスが付けた要約）。
+    /// そのときの答え（サービスが付けた要約。届いたかは除く）。
     pub answer: String,
 }
 
@@ -211,12 +211,8 @@ pub fn earlier_answers(
     closed.small_sort_by_key(|r| std::cmp::Reverse(r.resolved_at));
     let mut found: Vec<EarlierAnswer> = Vec::new();
     for r in closed {
-        let Some(answer) = r
-            .display
-            .as_ref()
-            .and_then(|d| d.answer_summary.clone())
-            .filter(|a| !a.trim().is_empty())
-        else {
+        // 届いたかは後から変わるので、ここでは出さない（#90）。
+        let Some(answer) = delivery::answer_only(r).filter(|a| !a.trim().is_empty()) else {
             continue;
         };
         if found.iter().any(|f| f.answer == answer) {
@@ -580,6 +576,39 @@ mod tests {
         assert!(found[0].title.starts_with("設定ファイルは"));
         assert!(earlier_answers(&open, &[], now).is_empty());
     }
+
+    /// Codex に届いたか（#90）は後から変わるので出さず、違うだけの答えは1つにまとめる。
+    #[test]
+    fn earlier_answers_do_not_say_whether_codex_got_them() {
+        let now = Timestamp::from_unix_secs(1_765_000_000 + 100_000).unwrap();
+        let resolved = ["pending", "written"].map(|state| {
+            let mut item = permission(state, 0, "commandExecution", "ls");
+            let shown = closed("x", "コマンドを実行してよいですか", "許可（途中）", 95_000);
+            item.status = shown.status;
+            item.resolved_at = shown.resolved_at;
+            item.display = shown.display;
+            item.answer = Some(AttentionAnswer::Allow(AllowAnswer {
+                remember: false,
+                edited_input: None,
+                edited_risk: None,
+            }));
+            item.permission.as_mut().unwrap().approval = Some(deck_api::ApprovalOffer {
+                generation: "g".into(),
+                fingerprint: "f".into(),
+                choices: Vec::new(),
+                delivery: Some(deck_api::ApprovalDelivery {
+                    state: state.into(),
+                    reason: None,
+                }),
+            });
+            item
+        });
+        let open = permission("o", 99_000, "commandExecution", "ls");
+        let found = earlier_answers(&open, &resolved, now);
+        let answers: Vec<&str> = found.iter().map(|f| f.answer.as_str()).collect();
+        assert_eq!(answers, ["許可"]);
+    }
+
     /// 見分けに使う1行の文（deck-api）が、画面の1行の文（[`answer::plain_line`]）とそろっている。ずれると、
     /// 画面の組と、サービスが見つける食い違いが合わなくなる。
     #[test]

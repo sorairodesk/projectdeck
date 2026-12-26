@@ -192,6 +192,29 @@ pub fn permission_buttons(request: &PermissionRequest) -> PermissionButtons {
     }
 }
 
+/// 許可が後から選べるようになったカードで、「許可」を押せないままにする時間（ミリ秒）。
+pub const LATE_ALLOW_MS: f64 = 1_000.0;
+
+/// 許可できないと見せた確認と、その後に初めて許可できると見せた時刻（#90）。「拒否」のあった所に「許可」が来るので、
+/// 「拒否」を押そうとしていた指やキーで許可しないよう、少しの間だけ押せなくする。
+#[derive(Debug, Default)]
+pub struct LateAllows(HashMap<AttentionId, Option<f64>>);
+
+impl LateAllows {
+    /// 確認を見せる。「許可」を押せるようになるまでの残り（ミリ秒）を返す。
+    pub fn show(&mut self, id: &AttentionId, allow: bool, now_ms: f64) -> f64 {
+        if !allow {
+            self.0.insert(id.clone(), None);
+            return 0.0;
+        }
+        let Some(since) = self.0.get_mut(id) else {
+            return 0.0;
+        };
+        let since = *since.get_or_insert(now_ms);
+        (since + LATE_ALLOW_MS - now_ms).clamp(0.0, LATE_ALLOW_MS)
+    }
+}
+
 /// 修正して許可するときに、直し始める入力。JSON なら読みやすく整え、そうでなければそのまま。
 pub fn editable_input(raw: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(raw) {
@@ -1730,6 +1753,26 @@ mod tests {
             buttons(Some(&["something_new"])),
             (false, None, false, renew)
         );
+    }
+
+    #[test]
+    fn allow_that_came_later_cannot_be_pressed_at_once() {
+        let id = AttentionId("a".into());
+        let mut late = LateAllows::default();
+        // 初めから許可できる確認（Claude の確認も）は、待たせない。
+        assert_eq!(late.show(&id, true, 0.0), 0.0);
+        assert_eq!(late.show(&id, false, 100.0), 0.0);
+        assert_eq!(late.show(&id, true, 5_000.0), LATE_ALLOW_MS);
+        // 同じ確認を別の欄でも見せたり、作り直したりしても、数え直さない。
+        assert_eq!(late.show(&id, true, 5_400.0), LATE_ALLOW_MS - 400.0);
+        assert_eq!(late.show(&id, true, 5_000.0 + LATE_ALLOW_MS), 0.0);
+        assert_eq!(late.show(&id, true, 60_000.0), 0.0);
+        // 時計が戻っても、長く待たせない。
+        assert_eq!(late.show(&id, true, 0.0), LATE_ALLOW_MS);
+        // また許可できなくなってから増えたら、もう一度待つ。
+        late.show(&id, false, 70_000.0);
+        assert_eq!(late.show(&id, true, 80_000.0), LATE_ALLOW_MS);
+        assert_eq!(late.show(&AttentionId("b".into()), true, 80_000.0), 0.0);
     }
 
     #[test]

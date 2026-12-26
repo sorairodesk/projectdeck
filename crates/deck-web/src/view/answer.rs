@@ -30,7 +30,7 @@
 //!   送り直しは同じ鍵で送り、二重に答えない。要求を受け付けなかったとき（400 など）は送り直しても同じなので、
 //!   理由だけ出す。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use deck_api::{
@@ -40,7 +40,9 @@ use deck_api::{
 use leptos::prelude::*;
 
 use crate::answer::delivery::{self, Sends, Sent};
-use crate::answer::{self, Dropped, FreshAsks, Hold, Holds, Notice, Outcome, SentAnswer};
+use crate::answer::{
+    self, Dropped, FreshAsks, Hold, Holds, LateAllows, Notice, Outcome, SentAnswer,
+};
 use crate::sync::Shared;
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
 use crate::view::explained::{self, ExplainedGate};
@@ -72,6 +74,8 @@ thread_local! {
     static ASK_AGAIN: ArcRwSignal<FreshAsks> = ArcRwSignal::new(FreshAsks::default());
     /// 答えた Codex の確認の、届いたか（#90）。
     static SENDS: ArcRwSignal<Sends> = ArcRwSignal::new(Sends::default());
+    /// 後から許可できるようになった確認（#90）。選べる答えが変わると回答の欄は作り直されるので、欄の外に持つ。
+    static LATE_ALLOWS: RefCell<LateAllows> = RefCell::new(LateAllows::default());
 }
 
 fn sends() -> ArcRwSignal<Sends> {
@@ -145,15 +149,14 @@ pub(crate) fn receipt_for(item: &AttentionItem) {
 
 /// 答えの知らせ。届かなかったものは [`Sends`] が利用者の閉じるまで持つので、ここでは出さない。
 fn show_answered(item: &AttentionItem, ask: &str) {
-    let sent = delivery::sent(item);
-    if sent == Sent::Trouble {
+    if sends().with_untracked(|sends| sends.tells(&item.id)) {
         receipt().maybe_update(|r| r.take_if(|r| r.id == item.id).is_some());
         return;
     }
     show_receipt(
         item.id.clone(),
         delivery::receipt_text(ask, item),
-        sent,
+        delivery::sent(item),
         deck_api::takes_material_mark(item),
     );
 }
@@ -163,7 +166,15 @@ fn watch_sends(shared: Shared) {
     let sends = sends();
     let going = {
         let sends = sends.clone();
-        memo(move |_| sends.with(Sends::any_going))
+        memo(move |_| {
+            shared.snapshot.with(|s| {
+                let open = |id: &AttentionId| {
+                    s.as_ref()
+                        .is_some_and(|s| s.attention.iter().any(|a| a.id == *id))
+                };
+                sends.with(|sends| sends.any_going(open))
+            })
+        })
     };
     let rev = memo(move |_| {
         let rev = shared.snapshot.with(|s| s.as_ref().map(|s| s.rev));
@@ -205,7 +216,7 @@ fn holds() -> ArcRwSignal<Holds> {
 /// - 一覧から消えた判断待ちの答えを片付ける（送らなかったことを知らせる）。
 /// - 送る途中の答えをタブの間の保存に書き、画面が隠れたら持っている答えをすぐ送る。
 /// - 前に開いていたページで送る途中だった答えを、同じ鍵で送り直す。
-/// - 答えた Codex の確認が届いたかを、送り終わりまで追う。
+/// - 答えた Codex の確認が届いたかを、送り終わりまで追う（応答を受け取れなかった答えも）。
 pub fn install(shared: Shared) {
     if INSTALLED.replace(true) {
         return;
@@ -697,8 +708,13 @@ impl Sending {
                 }
                 Err(failure) => {
                     // 送っている間に判断待ちが閉じて回答の欄が消えていると、欄の中の理由は見えない。
-                    // そのときは欄の外の知らせで、届かなかったことを伝える。
-                    if is_open(&id) == Some(false) {
+                    // そのときは欄の外の知らせで、届かなかったこと（分からなければ、確かめていること）を伝える。
+                    if delivery::reply_lost(&request, &failure) {
+                        // 知らせは、確認が閉じるまで見えない（[`HeldNotices`]）。
+                        sends().update(|sends| sends.lose(&id, &ask, request.answer));
+                        let text = delivery::checking_text(&ask);
+                        show_receipt(id.clone(), text, Sent::Going, false);
+                    } else if is_open(&id) == Some(false) {
                         show_receipt(
                             id.clone(),
                             answer::receipt_failed_text(&ask, &failure.to_string()),
@@ -799,6 +815,15 @@ fn PermissionAnswer(
     let edit_error = RwSignal::new(None::<&'static str>);
     let bot_write = answer::is_bot_write(&item.id);
     let buttons = answer::permission_buttons(&request);
+    let wait =
+        LATE_ALLOWS.with_borrow_mut(|late| late.show(&item.id, buttons.allow, browser::now_ms()));
+    let too_early = RwSignal::new(wait > 0.0);
+    if wait > 0.0 {
+        spawn_local(async move {
+            client::sleep(wait.ceil() as i32).await;
+            too_early.try_set(false);
+        });
+    }
     let impact = impact_view(&item);
     let shown = item
         .display
@@ -986,7 +1011,9 @@ fn PermissionAnswer(
                 <button
                     type="button"
                     class="primary"
-                    disabled=move || sending.locked() || !allowed.get() || is_editing.get()
+                    disabled=move || {
+                        sending.locked() || too_early.get() || !allowed.get() || is_editing.get()
+                    }
                     on:click=click_fn(move |_| {
                         if is_editing.try_get_untracked() != Some(false) {
                             return;

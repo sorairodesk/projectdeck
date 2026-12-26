@@ -4,8 +4,11 @@
 //! 取り直すか、いつまで残すかだけを決める。
 
 use deck_api::{
-    ApprovalDelivery, AttentionId, AttentionItem, Rev, Timestamp, delivery_reasons, delivery_states,
+    AnswerRequest, ApiErrorKind, ApprovalDelivery, AttentionAnswer, AttentionId, AttentionItem,
+    AttentionResolution, AttentionStatus, Rev, Timestamp, delivery_reasons, delivery_states,
 };
+
+use crate::base::ClientError;
 
 /// 確定した答えの行き先。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +80,42 @@ pub fn receipt_text(ask: &str, item: &AttentionItem) -> String {
     }
 }
 
+/// 答えの要約から、届いたかを除いたもの。送達のない判断待ちは、要約のまま。
+pub fn answer_only(item: &AttentionItem) -> Option<String> {
+    let verb = match (delivery(item), &item.answer) {
+        (Some(_), Some(AttentionAnswer::Allow(_))) => "許可",
+        (Some(_), Some(AttentionAnswer::Deny(_))) => "拒否",
+        _ => return item.display.as_ref()?.answer_summary.clone(),
+    };
+    Some(match item.resolution {
+        Some(AttentionResolution::Expired) => format!("{verb}（期限切れで既定）"),
+        _ => verb.into(),
+    })
+}
+
+/// 版を確かめる確認への答えの応答を受け取れず、確定したか分からないか。わけの名前がある断りは、確定する前のもの。
+pub fn reply_lost(request: &AnswerRequest, failure: &ClientError) -> bool {
+    request.approval.is_some()
+        && match failure {
+            ClientError::Offline(_) | ClientError::Decode(_) => true,
+            ClientError::Api(error) => {
+                error.kind == ApiErrorKind::Internal && error.approval_kind.is_none()
+            }
+        }
+}
+
+/// 応答を受け取れなかった答えが使われず、確認がほかの答えか期限で閉じていたときの知らせの文。
+fn unused_text(ask: &str, item: &AttentionItem) -> String {
+    let closed = answer_only(item).map(|answer| format!("確認は「{answer}」で閉じています。"));
+    let closed = closed.unwrap_or_default();
+    format!("「{ask}」への答えは届いていません。{closed}")
+}
+
+/// 応答を受け取れなかった答えの、確かめている間の知らせの文。
+pub fn checking_text(ask: &str) -> String {
+    format!("「{ask}」への答えが届いたか、確かめています。")
+}
+
 /// 届かなかったか、届いたか分からない答えの知らせ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Undelivered {
@@ -88,44 +127,93 @@ pub struct Undelivered {
 /// 利用者が閉じるまで残す。
 #[derive(Debug, Default)]
 pub struct Sends {
-    going: Vec<(AttentionId, String)>,
+    going: Vec<Going>,
     undelivered: Vec<Undelivered>,
+}
+
+#[derive(Debug)]
+struct Going {
+    id: AttentionId,
+    ask: String,
+    /// 応答を受け取れなかった答え。確認が閉じたら、この答えで閉じたかを比べる。
+    unheard: Option<AttentionAnswer>,
+}
+
+impl Going {
+    /// 閉じた確認が、この答えで閉じたものか。
+    fn closed(&self, item: &AttentionItem) -> bool {
+        self.unheard.is_none()
+            || (item.status == AttentionStatus::Answered
+                && item.resolution.is_none()
+                && item.answer == self.unheard)
+    }
 }
 
 impl Sends {
     /// 答えた応答か、取り直した一覧の中身を当てる。`ask` は知らせに出す問い。
     pub fn note(&mut self, item: &AttentionItem, ask: &str) {
-        self.going.retain(|(id, _)| *id != item.id);
-        self.undelivered.retain(|told| told.id != item.id);
+        self.forget(&item.id);
         match sent(item) {
-            Sent::Going => self.going.push((item.id.clone(), ask.into())),
-            Sent::Done => {}
-            Sent::Trouble => self.undelivered.push(Undelivered {
+            Sent::Going => self.going.push(Going {
                 id: item.id.clone(),
-                text: receipt_text(ask, item),
+                ask: ask.into(),
+                unheard: None,
             }),
+            Sent::Done => {}
+            Sent::Trouble => self.tell(&item.id, receipt_text(ask, item)),
         }
     }
 
-    /// 追っているものがあるか。
-    pub fn any_going(&self) -> bool {
-        !self.going.is_empty()
+    /// 答えの応答を受け取れなかった（[`reply_lost`]）。確認が閉じるのを待って、届いたかを確かめる。
+    pub fn lose(&mut self, id: &AttentionId, ask: &str, answer: AttentionAnswer) {
+        self.forget(id);
+        self.going.push(Going {
+            id: id.clone(),
+            ask: ask.into(),
+            unheard: Some(answer),
+        });
     }
 
-    /// 取り直した「回答済み」の一覧を当てる。送り終わったものと、その問いを返す。
-    pub fn settle(&mut self, resolved: &[AttentionItem]) -> Vec<(AttentionItem, String)> {
-        let ended: Vec<_> = self
-            .going
+    fn forget(&mut self, id: &AttentionId) {
+        self.going.retain(|going| going.id != *id);
+        self.dismiss(id);
+    }
+
+    fn tell(&mut self, id: &AttentionId, text: String) {
+        let id = id.clone();
+        self.undelivered.push(Undelivered { id, text });
+    }
+
+    /// 一覧を取り直して確かめるものがあるか。応答を受け取れなかった答えは、確認が開いている間は一覧に出ない。
+    pub fn any_going(&self, is_open: impl Fn(&AttentionId) -> bool) -> bool {
+        self.going
             .iter()
-            .filter_map(|(id, ask)| {
-                let item = resolved.iter().find(|item| item.id == *id)?;
-                (sent(item) != Sent::Going).then(|| (item.clone(), ask.clone()))
-            })
-            .collect();
-        for (item, ask) in &ended {
-            self.note(item, ask);
+            .any(|going| going.unheard.is_none() || !is_open(&going.id))
+    }
+
+    /// 取り直した「回答済み」の一覧を当てる。送り終わったものと、応答の代わりに一覧で分かったものを、その問いと返す。
+    pub fn settle(&mut self, resolved: &[AttentionItem]) -> Vec<(AttentionItem, String)> {
+        let mut moved = Vec::new();
+        for going in std::mem::take(&mut self.going) {
+            let found = resolved.iter().find(|item| item.id == going.id);
+            let found = found.filter(|i| going.unheard.is_some() || sent(i) != Sent::Going);
+            let Some(item) = found else {
+                self.going.push(going);
+                continue;
+            };
+            if going.closed(item) {
+                self.note(item, &going.ask);
+            } else {
+                self.tell(&item.id, unused_text(&going.ask, item));
+            }
+            moved.push((item.clone(), going.ask));
         }
-        ended
+        moved
+    }
+
+    /// 届かなかったか、届いたか分からないと知らせているか。
+    pub fn tells(&self, id: &AttentionId) -> bool {
+        self.undelivered.iter().any(|told| told.id == *id)
     }
 
     pub fn undelivered(&self) -> &[Undelivered] {
@@ -250,7 +338,7 @@ mod tests {
         for id in ["a", "b", "c"] {
             sends.note(&answered(id, GOING, None), &format!("問い{id}"));
         }
-        assert!(sends.any_going() && sends.undelivered().is_empty());
+        assert!(sends.any_going(|_| false) && sends.undelivered().is_empty());
         // まだ途中のものと、一覧にないものは、そのまま追う。
         assert_eq!(sends.settle(&[answered("a", GOING, None)]), []);
         let list = [
@@ -282,9 +370,124 @@ mod tests {
         assert_eq!(told(&sends), ["e", "b"]);
         sends.dismiss(&AttentionId("b".into()));
         assert_eq!(told(&sends), ["e"]);
-        assert!(sends.any_going(), "閉じても、ほかの答えは追い続ける");
+        assert!(
+            sends.any_going(|_| false),
+            "閉じても、ほかの答えは追い続ける"
+        );
         sends.settle(&[answered("c", NOT_SENT, None)]);
         assert_eq!(told(&sends), ["e", "c"]);
-        assert!(!sends.any_going());
+        assert!(!sends.any_going(|_| false));
+    }
+    fn answer_of(item: &AttentionItem) -> AttentionAnswer {
+        item.answer.clone().unwrap()
+    }
+
+    fn denied(id: &str, state: Option<&str>) -> AttentionItem {
+        let mut item = answered(id, state, None);
+        item.answer = serde_json::from_str(r#"{"kind":"deny","data":{"message":""}}"#).ok();
+        item
+    }
+
+    #[test]
+    fn the_answer_alone_does_not_say_whether_it_arrived() {
+        let only = |item: &AttentionItem| answer_only(item).unwrap();
+        for state in [GOING, WRITTEN, UNKNOWN] {
+            assert_eq!(only(&answered("a", state, None)), "許可");
+            assert_eq!(only(&denied("a", state)), "拒否");
+        }
+        let mut expired = denied("a", WRITTEN);
+        expired.resolution = Some(AttentionResolution::Expired);
+        assert_eq!(only(&expired), "拒否（期限切れで既定）");
+        // Codex の確認でなければ、要約のまま。
+        assert_eq!(only(&answered("a", None, None)), "許可（渡ったか）");
+    }
+
+    #[test]
+    fn only_a_versioned_answer_without_a_clear_reply_is_followed() {
+        use deck_api::{ApiError, IdempotencyKey, approval_kinds};
+        let request = |state| {
+            let item = answered("a", state, None);
+            item.answer_request(answer_of(&item), IdempotencyKey("k".into()))
+                .unwrap()
+        };
+        let api = |kind| ClientError::Api(ApiError::new(kind, "だめ"));
+        let lost = [
+            ClientError::Offline("切れた".into()),
+            ClientError::Decode("途中まで".into()),
+            api(ApiErrorKind::Internal),
+        ];
+        for failure in &lost {
+            assert!(reply_lost(&request(GOING), failure), "{failure:?}");
+            assert!(!reply_lost(&request(None), failure), "Claude の確認");
+        }
+        for clear in [
+            api(ApiErrorKind::Conflict),
+            api(ApiErrorKind::Invalid),
+            api(ApiErrorKind::Forbidden),
+            api(ApiErrorKind::NotFetched),
+            ClientError::Api(
+                ApiError::new(ApiErrorKind::Internal, "だめ")
+                    .with_approval_kind(approval_kinds::VALIDATION_UNAVAILABLE),
+            ),
+        ] {
+            assert!(!reply_lost(&request(GOING), &clear), "{clear:?}");
+        }
+    }
+
+    /// 応答を受け取れなかった答えは、確認が閉じてから、その答えで閉じたかを一覧で確かめる。
+    #[test]
+    fn a_lost_reply_is_settled_by_the_list() {
+        let id = AttentionId("a".into());
+        let allow = answer_of(&answered("a", None, None));
+        let lost = || {
+            let mut sends = Sends::default();
+            sends.lose(&id, "問い", allow.clone());
+            sends
+        };
+        // 開いている間は、取り直さない。
+        assert!(!lost().any_going(|open| *open == id) && lost().any_going(|_| false));
+
+        // 渡している途中と分かれば、ふつうの答えと同じに追う。
+        let mut sends = lost();
+        assert_eq!(sends.settle(&[]), []);
+        let going = answered("a", GOING, None);
+        assert_eq!(
+            sends.settle(std::slice::from_ref(&going)),
+            [(going.clone(), "問い".into())]
+        );
+        assert!(sends.any_going(|_| true) && !sends.tells(&id));
+        assert_eq!(sends.settle(&[going]), []);
+        assert_eq!(sends.settle(&[answered("a", WRITTEN, None)]).len(), 1);
+        assert!(!sends.any_going(|_| false) && !sends.tells(&id));
+
+        let mut sends = lost();
+        sends.settle(&[answered("a", UNKNOWN, None)]);
+        assert_eq!(
+            sends.undelivered()[0].text,
+            "「問い」への答え：許可（渡ったか）"
+        );
+
+        // ほかの答えか期限で閉じていれば、届いたとは言わない。
+        let mut expired = answered("a", WRITTEN, None);
+        expired.resolution = Some(AttentionResolution::Expired);
+        let mut withdrawn = answered("a", None, None);
+        withdrawn.status = AttentionStatus::Dismissed;
+        for (closed, how) in [
+            (denied("a", WRITTEN), "拒否"),
+            (denied("a", GOING), "拒否"),
+            (expired, "許可（期限切れで既定）"),
+            (withdrawn, "許可（渡ったか）"),
+        ] {
+            let mut sends = lost();
+            assert_eq!(sends.settle(&[closed]).len(), 1);
+            assert!(sends.tells(&id) && !sends.any_going(|_| false));
+            let want = format!("「問い」への答えは届いていません。確認は「{how}」で閉じています。");
+            assert_eq!(sends.undelivered()[0].text, want);
+        }
+
+        // 送り直して応答が来れば、もう確かめない。
+        let mut sends = lost();
+        sends.note(&answered("a", WRITTEN, None), "問い");
+        assert!(!sends.any_going(|_| false));
     }
 }
