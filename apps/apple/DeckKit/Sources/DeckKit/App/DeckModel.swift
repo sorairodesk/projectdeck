@@ -501,8 +501,10 @@ public final class DeckModel {
         await perform { self.agentDefaults = try await self.client.agentDefaults() }
     }
 
-    /// 企画またはセッションの設定を保存する。値が `nil` のときは継承に戻る。
-    public func setAgentSettings(_ target: SettingsTarget, model: String?, effort: Effort?) async {
+    /// 企画またはセッションの設定を保存する。値が `nil` のときは継承に戻る。成功したら `true`。
+    /// 保存した値は、出来事のストリームで `state` に届く。
+    @discardableResult
+    public func setAgentSettings(_ target: SettingsTarget, model: String?, effort: Effort?) async -> Bool {
         await perform {
             let req = SetAgentSettingsRequest(
                 target: target, model: model, effort: effort,

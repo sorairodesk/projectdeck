@@ -106,10 +106,12 @@ private struct ProjectSettingsRow: View {
     let roleDefault: RoleDefault?
 
     @Environment(DeckModel.self) var model
-    @State private var selectedModel: String? = nil
-    @State private var selectedEffort: Effort? = nil
+    /// 選び直している間だけの手元の選択。直していない間は、保存してある値を追いかける（#864）。
+    @State private var edit = AgentChoiceEdit()
     @State private var saving = false
-    @State private var initialized = false
+
+    private var saved: AgentChoice { AgentChoice(saved: current) }
+    private var shown: AgentChoice { edit.shown(saved: saved) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -118,35 +120,35 @@ private struct ProjectSettingsRow: View {
                 Spacer()
                 if saving { ProgressView().scaleEffect(0.7) }
             }
-            Picker("モデル", selection: $selectedModel) {
+            Picker("モデル", selection: modelSelection) {
                 Text(inheritedModelLabel).tag(String?.none)
-                ForEach(modelOptions, id: \.self) { m in
+                ForEach(shown.modelOptions(model.agentDefaults), id: \.self) { m in
                     Text(m).tag(String?.some(m))
                 }
             }
             .pickerStyle(.menu)
-            Picker("推論の強さ", selection: $selectedEffort) {
+            Picker("推論の強さ", selection: effortSelection) {
                 Text(inheritedEffortLabel).tag(Effort?.none)
-                ForEach(Effort.allCases, id: \.self) { e in
+                ForEach(shown.effortOptions(model.agentDefaults), id: \.self) { e in
                     Text(Presentation.effortLabel(e)).tag(Effort?.some(e))
                 }
             }
             .pickerStyle(.menu)
         }
         .padding(.vertical, 2)
-        .onChange(of: selectedModel) { _, _ in if initialized { save() } }
-        .onChange(of: selectedEffort) { _, _ in if initialized { save() } }
-        .onAppear {
-            selectedModel = current?.model
-            selectedEffort = current?.effort
-            initialized = true
-        }
+        // 選べる値を読めるまでと、保存している間は選び直せない。
+        .disabled(saving || model.agentDefaults == nil)
+        // 保存が届いたときも、ほかの端末で変わったときも、保存してある値に合わせる。
+        .onChange(of: saved) { _, _ in edit.reset() }
     }
 
-    /// 選べるモデル。保存済みのモデルが一覧になければ（前の版の名前など）、それも足して選んだまま見せる。
-    private var modelOptions: [String] {
-        guard let saved = current?.model, !knownModels.contains(saved) else { return knownModels }
-        return knownModels + [saved]
+    // 選んだときだけ保存する。画面を開いたときや、保存してある値が変わったときには送らない。
+    private var modelSelection: Binding<String?> {
+        Binding(get: { shown.model }, set: { save(shown.choosing(model: $0, model.agentDefaults)) })
+    }
+
+    private var effortSelection: Binding<Effort?> {
+        Binding(get: { shown.effort }, set: { save(AgentChoice(model: shown.model, effort: $0)) })
     }
 
     private var inheritedModelLabel: String {
@@ -158,10 +160,13 @@ private struct ProjectSettingsRow: View {
         return "継承 (既定)"
     }
 
-    private func save() {
+    private func save(_ next: AgentChoice) {
+        guard edit.pick(next, saved: saved) else { return }
         saving = true
         Task {
-            await model.setAgentSettings(target, model: selectedModel, effort: selectedEffort)
+            if await !model.setAgentSettings(target, model: next.model, effort: next.effort) {
+                edit.reset()
+            }
             saving = false
         }
     }
@@ -187,18 +192,4 @@ private struct SessionModelRow: View {
         }
         .padding(.vertical, 2)
     }
-}
-
-// MARK: - 共通
-
-/// 企画の設定で選べるモデル。`opus` は別名で、版は Claude Code が決める（いつも最新の Opus）。
-private let knownModels: [String] = [
-    "opus",
-    "claude-sonnet-4-6",
-    "claude-haiku-4-5-20251001",
-    "claude-fable-5",
-]
-
-extension Effort: CaseIterable {
-    public static var allCases: [Effort] { [.low, .medium, .high, .xhigh, .max] }
 }
