@@ -8,7 +8,8 @@
 // 付かないこと、割り込めなかったときと届いたか分からないときの見せ方、キーボードの焦点、狭い画面、axe の
 // 違反がないこと。断られた文と、届いたか分からない文を、もう一度送れること（#90）。Codex に渡らなかった
 // 確認の答えの知らせが、閉じるまで残ること。応答を受け取れなかった答えは、届いたかを確かめて言うこと。後から増えた「許可」は、
-// すぐには押せないこと（#90）。Codex で始める前に説明を出し、1回だけ始めること。Codex の会話を、確かめてから1回だけ終わらせること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
+// すぐには押せないこと（#90）。Codex で始める前に説明を出し、1回だけ始めること。Codex の会話を、確かめてから1回だけ終わらせること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。
+// 先に届いているかもしれない文を欄へ戻したら、空にするか送るまで、欄の下に注意が残ること（#1639）。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -170,7 +171,7 @@ async function main() {
     await page.addScriptTag({ content: axeSource });
     const violations = await page.evaluate(
       async (tags) =>
-        (await window.axe.run({ include: [[".composer-field"], [".tell-now"], [".queued"]] }, { runOnly: { type: "tag", values: tags } }))
+        (await window.axe.run({ include: [[".composer-field"], [".tell-now"], [".queued"], [".thread-reply"]] }, { runOnly: { type: "tag", values: tags } }))
           .violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join("、")}`),
       TAGS,
     );
@@ -194,6 +195,31 @@ async function main() {
   const rowButtons = (at) => row(at).getByRole("button").allInnerTexts();
   const codex = (mark, more = {}) => ({ state: "idle", waits: { provider: "codex", mark, ...more } });
   const chip = (at, text) => at.page.locator(".reading-row .chip", { hasText: text }).waitFor();
+
+  // 先に届いているかもしれない文（#1639）。
+  const UNKNOWN = { status: 500, json: { kind: "internal", message: "届いたかは分からない", approval_kind: "delivery_unknown" } };
+  const LOOKS = [false, true].flatMap((mobile) => ["dark", "light"].map((theme) => ({ mobile, theme })));
+  const doubt = ({ page }) => page.locator('[data-ui="maybe-sent"]');
+  const outbox = ({ page }) => page.locator(".outbox");
+  const visit = ({ page }, hash) => page.evaluate((to) => void (location.hash = to), hash);
+  const saved = ({ page }, key) => page.evaluate((name) => localStorage.getItem(`deck-web.draft:${name}`), key);
+  /// 画面を移って、戻る。
+  async function away(at) {
+    await visit(at, "#/attention");
+    await at.field.waitFor({ state: "detached" });
+    await visit(at, `#/sessions/${SESSION}`);
+    await at.field.waitFor();
+  }
+  /// 欄のすぐ下に、注意が1つだけ出ているか。
+  async function warned(at, field = at.field) {
+    await doubt(at).getByText(/2回届くことがあります/).waitFor();
+    assert.equal(await doubt(at).count(), 1);
+    const [above, below] = [await field.boundingBox(), await doubt(at).boundingBox()];
+    assert.ok(below.y >= above.y + above.height, "注意が欄の下にない");
+  }
+  async function snap(at, scene, { mobile, theme }) {
+    await photo(at, `1639-${scene}-${mobile ? "mobile" : "desktop"}-${theme}`);
+  }
 
   const checks = {
     async "順番待ちは、待っていても進まないわけを言う"() {
@@ -558,9 +584,172 @@ async function main() {
       assert.equal(await button(at.page, "送り直す").count(), 0);
       await button(box, "欄に書き戻す").click();
       await box.waitFor({ state: "detached" });
+      await warned(at);
       assert.equal(await at.field.inputValue(), TEXT);
       assert.equal(at.sent.length, 1, "ひとりでに送り直した");
       assert.deepEqual(at.errors, []);
+    },
+    async "届いたか分からないまま画面を移って戻ると、欄の下に注意が出る"() {
+      for (const look of LOOKS) {
+        const at = await open({ ...look, state: "idle", answers: [UNKNOWN] });
+        await at.field.fill(TEXT);
+        await at.page.keyboard.press("Control+Enter");
+        await outbox(at).getByText("届いたか不明", { exact: true }).waitFor();
+        assert.equal(await doubt(at).count(), 0, "空の欄に注意が出た");
+        await away(at);
+        assert.equal(await at.field.inputValue(), TEXT);
+        await warned(at);
+        await sound(at, "先に届いているかもしれない下書き");
+        await doubt(at).scrollIntoViewIfNeeded();
+        await snap(at, "draft", look);
+        assert.equal(at.sent.length, 1, "ひとりでに送り直した");
+        assert.deepEqual(at.errors, []);
+      }
+    },
+    async "先に届いているかもしれない注意は、読み直しても残り、空にするか送ると消える"() {
+      const at = await open({ state: "idle", answers: [UNKNOWN] });
+      const key = `session:${SESSION}`;
+      await at.field.fill(TEXT);
+      await at.page.keyboard.press("Control+Enter");
+      await outbox(at).getByText("届いたか不明", { exact: true }).waitFor();
+      await away(at);
+      await warned(at);
+      await at.field.fill(`${TEXT}。お願いします`);
+      await settled(async () => (await saved(at, key))?.includes("お願いします"), "書き足した下書きが残った状態");
+      await at.page.reload();
+      await at.field.waitFor();
+      assert.equal(await at.field.inputValue(), `${TEXT}。お願いします`);
+      await warned(at);
+      const kept = await saved(at, key);
+      // 送ると消え、次の文にも、戻ってきた欄にも付かない。
+      await at.field.focus();
+      await at.page.keyboard.press("Control+Enter");
+      await settled(() => at.sent.length === 2, "送った状態");
+      assert.notEqual(at.sent[1].idempotency_key, at.sent[0].idempotency_key);
+      await doubt(at).waitFor({ state: "detached" });
+      await at.field.fill("次の文");
+      await away(at);
+      assert.equal(await at.field.inputValue(), "次の文");
+      assert.equal(await doubt(at).count(), 0, "送ったあとの文に注意が付いた");
+      // 空にしても消える。
+      await at.page.evaluate(([name, raw]) => localStorage.setItem(`deck-web.draft:${name}`, raw), [key, kept]);
+      await at.page.reload();
+      await at.field.waitFor();
+      await warned(at);
+      await at.field.fill("");
+      await doubt(at).waitFor({ state: "detached" });
+      await settled(async () => (await saved(at, key)) === null, "下書きが消えた状態");
+      await at.field.fill("書き直した文");
+      await away(at);
+      assert.equal(await at.field.inputValue(), "書き直した文");
+      assert.equal(await doubt(at).count(), 0, "空にしたあとの文に注意が付いた");
+      assert.deepEqual(at.errors, []);
+    },
+    async "届いていたので外した文と、断られた文には、注意を付けない"() {
+      const at = await open({ state: "idle", answers: [UNKNOWN, { status: 409, json: { kind: "conflict", message: "今は送れない" } }] });
+      await at.field.fill(TEXT);
+      await at.page.keyboard.press("Control+Enter");
+      await button(outbox(at), "届いていたので外す").click();
+      await outbox(at).waitFor({ state: "detached" });
+      await away(at);
+      assert.equal(await at.field.inputValue(), "");
+      assert.equal(await doubt(at).count(), 0);
+      await at.field.fill(TEXT);
+      await at.page.keyboard.press("Control+Enter");
+      await outbox(at).getByText(/今は送れない/).waitFor();
+      await away(at);
+      assert.equal(await at.field.inputValue(), TEXT);
+      assert.equal(await doubt(at).count(), 0, "断られた文に注意が付いた");
+      assert.deepEqual(at.errors, []);
+    },
+    async "つながらずに待っている文も、先に届いているかもしれないと言い、書き戻すと注意が付く"() {
+      for (const look of LOOKS) {
+        const at = await open({ ...look, state: "idle", answers: Array(9).fill("offline") });
+        await at.field.fill(TEXT);
+        await at.page.keyboard.press("Control+Enter");
+        const said = at.page.locator('[data-ui="outbox-maybe-sent"]');
+        await said.getByText(/届いたか分かりません/).waitFor();
+        await sound(at, "つながらずに待っている文");
+        await said.scrollIntoViewIfNeeded();
+        await snap(at, "waiting", look);
+        await button(outbox(at), "取りやめて書き戻す").click();
+        await outbox(at).waitFor({ state: "detached" });
+        assert.equal(await at.field.inputValue(), TEXT);
+        await warned(at);
+        await away(at);
+        await warned(at);
+        assert.deepEqual(at.errors, []);
+      }
+    },
+    async "印のない前の下書きも読め、注意はほかの会話の下書きへ移らない"() {
+      const at = await open({ state: "idle" });
+      const put = (key, draft) =>
+        at.page.evaluate(([name, raw]) => localStorage.setItem(`deck-web.draft:${name}`, raw), [key, JSON.stringify({ at: Date.now(), ...draft })]);
+      await put(`session:${SESSION}`, { text: "前の版の下書き" });
+      await put("dot:shop", { text: "bot への下書き", maybe_sent: true });
+      await at.page.reload();
+      await at.field.waitFor();
+      assert.equal(await at.field.inputValue(), "前の版の下書き");
+      assert.equal(await doubt(at).count(), 0);
+      // ほかのタブで開いた bot の欄にも、残した注意が出る。
+      const other = { page: await at.page.context().newPage() };
+      await other.page.goto(`${base}/web/?theme=dark#/projects/shop/dot`);
+      const bot = other.page.getByRole("textbox", { name: "bot への本文" });
+      await bot.waitFor();
+      assert.equal(await bot.inputValue(), "bot への下書き");
+      await warned(other, bot);
+      // bot の欄でも、送って、つながらずに待っている文を書き戻すと、注意が付く。
+      await other.page.route(/\/v2\/coordinators\/[^/]+\/messages$/, (route) => route.abort("internetdisconnected"));
+      await settled(() => button(other.page.locator('[data-draft-key="dot:shop"]'), "送る").isEnabled(), "bot へ送れる状態");
+      await bot.focus();
+      await other.page.keyboard.press("Control+Enter");
+      await doubt(other).waitFor({ state: "detached" });
+      await button(outbox(other), "取りやめて書き戻す").click();
+      await warned(other, bot);
+      assert.equal(await bot.inputValue(), "bot への下書き");
+      assert.equal(await doubt(at).count(), 0);
+      assert.deepEqual(at.errors, []);
+    },
+    async "スレッドの返信の欄にも注意が出て、相談の欄へは移らない"() {
+      const made = await fetch(new URL("/v2/projects/shop/threads", api), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ idempotency_key: `tell-now-${Date.now()}`, title: "返信の確かめ", body: "確かめの投稿" }),
+      });
+      assert.ok(made.ok, `スレッドを作れない: ${made.status}`);
+      const { thread } = await made.json();
+      const here = `#/threads/${encodeURIComponent(thread)}`;
+      for (const look of LOOKS) {
+        const at = await open({ ...look, at: here });
+        const { page } = at;
+        await page.route(/\/v2\/threads\/[^/]+\/posts$/, (route) =>
+          route.request().method() === "POST" ? route.abort("internetdisconnected") : route.fallback(),
+        );
+        const reply = page.getByRole("textbox", { name: "スレッドへの返信" });
+        const mode = (name) => button(page.locator(".thread-modes"), name);
+        await mode("返信だけ残す").click();
+        await reply.fill(TEXT);
+        await button(page, "返信する").click();
+        await page.locator('[data-ui="outbox-maybe-sent"]').waitFor();
+        assert.equal(await doubt(at).count(), 0);
+        // つながらないまま画面を移って、戻る。
+        await visit(at, "#/attention");
+        await reply.waitFor({ state: "detached" });
+        await visit(at, here);
+        const ask = page.getByRole("textbox", { name: "スレッドへの本文" });
+        await ask.waitFor();
+        assert.equal(await ask.inputValue(), "");
+        assert.equal(await doubt(at).count(), 0, "相談の欄へ注意が移った");
+        await mode("返信だけ残す").click();
+        assert.equal(await reply.inputValue(), TEXT);
+        await warned(at, reply);
+        await sound(at, "先に届いているかもしれない返信");
+        await doubt(at).scrollIntoViewIfNeeded();
+        await snap(at, "reply", look);
+        await reply.fill("");
+        await doubt(at).waitFor({ state: "detached" });
+        assert.deepEqual(at.errors, []);
+      }
     },
     async "断られたら理由を出し、同じ鍵と印で送り直せる"() {
       const at = await open({ answers: [{ status: 409, json: { kind: "conflict", message: "今は送れない" } }] });

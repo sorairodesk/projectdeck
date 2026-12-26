@@ -21,7 +21,7 @@ use crate::base::{ClientError, Connection};
 use crate::chat;
 use crate::client;
 use crate::outbox::marked::{self, Look, Resend, ResendKeys, Resent};
-use crate::outbox::{Fetches, Outbox, Pending, Settled, keep_editing};
+use crate::outbox::{Fetches, Outbox, Pending, Settled, Unsent, WAITING_NOTE, keep_editing};
 use crate::sync::Shared;
 use crate::view::load::paced;
 use crate::view::small::{For, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
@@ -622,7 +622,7 @@ pub fn OutboxView(
     outbox: RwSignal<Outbox>,
     on_retry: Callback<()>,
     /// 取りやめた文（押した順に空行でつないだもの）を渡す。送る欄に書き戻す。
-    on_discard: Callback<String>,
+    on_discard: Callback<Unsent>,
     /// サービスに断られた文を、新しいセッションで送る（#342）。`can_restart` が真のときだけボタンを出す。
     /// 順番待ちから文を外すのは呼ばれた側（始められてから）。
     #[prop(optional)]
@@ -687,6 +687,7 @@ pub fn OutboxView(
                     }).collect_view()}
                 </ol>
                 {move || waiting().then(|| view! {
+                    <p class="hint" data-ui="outbox-maybe-sent">{WAITING_NOTE}</p>
                     <p class="hint">"ページを閉じると、送っていない文は消えます（端末には残しません）。"</p>
                     {photo_note()}
                     <div class="actions">

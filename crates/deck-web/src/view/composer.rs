@@ -33,7 +33,7 @@ use crate::composer::{
 };
 use crate::draft_store;
 use crate::insert_menu::{self, Markup};
-use crate::outbox::Outbox;
+use crate::outbox::{MAYBE_SENT_NOTE, Outbox, Unsent};
 use crate::quick_reply;
 use crate::view::attach::{AttachBar, Staged, on_dragover, on_drop, on_paste};
 use crate::view::icons::send_icon;
@@ -55,6 +55,9 @@ pub struct Draft {
     key: StoredValue<Option<String>>,
     /// 戻した下書きが長すぎて、頭の部分だけだった。欄の下に知らせる。
     cut: RwSignal<bool>,
+    /// 先に届いているかもしれない文が入っている（#1639）。欄を空にするか送るまで、欄の下に知らせる
+    /// （[`maybe_sent_note`]）。下書きと一緒に残す。
+    maybe_sent: RwSignal<bool>,
     /// 書く欄（`textarea`）。プレビューを出している間も、隠して残す（押した操作の中で焦点を移せる
     /// ように）。欄が片付いても、つないだ要素は外れない（tachys の `NodeRef` は消えない）ので、
     /// 読むときは [`Draft::area`] で、ページにあるかを確かめる。
@@ -69,6 +72,7 @@ impl Draft {
         let saved = key.as_deref().map(draft_store::storage_key);
         let restored = saved.as_deref().and_then(browser::stored_draft);
         let cut = RwSignal::new(restored.as_ref().is_some_and(|r| r.cut));
+        let maybe_sent = RwSignal::new(restored.as_ref().is_some_and(|r| r.maybe_sent));
         let restored = restored.map(|r| r.text).unwrap_or_default();
         let text = RwSignal::new(restored.clone());
         let draft = Self {
@@ -76,6 +80,7 @@ impl Draft {
             staged: Staged::new(),
             key: StoredValue::new(key),
             cut,
+            maybe_sent,
             input: NodeRef::new(),
             preview: StoredValue::new(None),
         };
@@ -85,8 +90,11 @@ impl Draft {
             let name = saved.clone();
             effect(move |first: Option<()>| {
                 let now = text.get();
+                if now.trim().is_empty() && maybe_sent.get_untracked() {
+                    maybe_sent.set(false);
+                }
                 if first.is_some() || now != restored {
-                    browser::save_draft(name.clone(), now);
+                    browser::save_draft(name.clone(), now, maybe_sent.get_untracked());
                 }
             });
             on_cleanup(move || {
@@ -250,14 +258,18 @@ impl Draft {
     pub fn clear(self) {
         self.text.try_set(String::new());
         self.cut.try_set(false);
+        self.maybe_sent.try_set(false);
         if let Some(saved) = self.saved() {
             browser::forget_draft(&saved);
         }
     }
 
     /// 送れなかった文を欄へ戻す。書きかけの文があれば、その前に置く。戻した文は下書きとして残る。
-    pub fn put_back(self, back: &str) {
-        self.text.try_update(|t| *t = put_back(t, back));
+    pub fn put_back(self, back: &Unsent) {
+        if back.maybe_sent {
+            self.maybe_sent.try_set(true);
+        }
+        self.text.try_update(|t| *t = put_back(t, &back.text));
     }
 
     /// 画面を移って欄が片付くときに、まだ送っていない文（`outbox` に残った文）を、書きかけの文の前に
@@ -268,13 +280,14 @@ impl Draft {
             return;
         };
         let now = self.text.try_get_untracked().unwrap_or_default();
+        let maybe_sent = self.maybe_sent.try_get_untracked().unwrap_or_default();
         let Some(kept) = outbox
-            .try_with_untracked(|o| kept_on_leave(&now, o, in_flight))
+            .try_with_untracked(|o| kept_on_leave(&now, maybe_sent, o, in_flight))
             .flatten()
         else {
             return;
         };
-        browser::save_draft(saved, kept);
+        browser::save_draft(saved, kept.text, kept.maybe_sent);
         browser::flush_drafts();
     }
 
@@ -403,6 +416,15 @@ pub fn is_touch() -> bool {
         .call1(&window, &"(pointer: coarse)".into())
         .and_then(|list| js_sys::Reflect::get(&list, &"matches".into()))
         .is_ok_and(|matches| matches.as_bool() == Some(true))
+}
+
+/// 先に届いているかもしれない文が入っている間、欄の下に出す注意（#1639）。[`Composer`] を使わない欄は自分で置く。
+pub fn maybe_sent_note(draft: Draft) -> impl IntoView {
+    move || {
+        draft.maybe_sent.get().then(|| {
+            view! { <p class="notice notice-amber" role="status" data-ui="maybe-sent">{MAYBE_SENT_NOTE}</p> }
+        })
+    }
 }
 
 /// 入力欄と丸い送るボタン、写真を添えるボタン。`children` は写真のボタンの横に並べる道具。
@@ -616,6 +638,7 @@ pub fn Composer(
                     {send_icon()}
                 </button>
             </div>
+            {maybe_sent_note(draft)}
             <div class="composer-tools">
                 <InsertMenu
                     draft=draft
