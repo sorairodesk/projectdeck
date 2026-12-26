@@ -8,7 +8,8 @@
 //! 今までどおり渡す。利用者の発言も渡す。
 //!
 //! 外れたあとで bot が新しく頼むときは、[`Service::adoption_withdrawn`] で見て、承認の設定が「自動」でも聞く。夜の
-//! 再開も選ばない（#1636）。
+//! 再開も選ばない（#1636）。再起動・更新で止まったターンの続きも、そのターンの間に取り消されていれば頼まない
+//! （[`Service::cancelled_in_turn`]、#2162）。
 
 use std::sync::atomic::Ordering;
 
@@ -23,7 +24,7 @@ use super::merge_queue::adopted_column;
 use super::send_queue::drop_unmarked_bots;
 use super::settle::tracks_finished;
 use super::tracks::declined;
-use super::{Service, lock};
+use super::{MAX_PAGE, Service, lock};
 
 /// 取り消したことの知らせに載せる、発言の数と、1つの長さ（文字）。
 const SHOWN: usize = 5;
@@ -188,6 +189,51 @@ impl Service {
                 eprintln!("deck-service: {session} の作業の採用の記録を読めない: {error}");
                 true
             })
+    }
+
+    /// 会話 `session` の今のターンを始めた頼みのあとで、利用者が作業の採用を取り消したか（Idea に戻したか見送った）。
+    /// 取り消したあとに届いた頼み（利用者の発言、許可した送信など）で進めていたものと、Done の作業は当たらない。
+    pub(super) fn cancelled_in_turn(
+        &self,
+        state: &StoredState,
+        session: &SessionId,
+    ) -> Result<bool, StoreError> {
+        let holding = Holding::of(state, session);
+        if holding.is_empty() {
+            return Ok(false);
+        }
+        // 頼みが残っていなければ、始めてから今までを見る。
+        let started = || {
+            let mut sessions = state.sessions.iter();
+            sessions.find(|s| &s.id == session)?.started_at
+        };
+        let since = self.last_prompt_at(session)?.or_else(started);
+        let Some(since) = since.or_else(|| Timestamp::from_unix_secs(0)) else {
+            return Ok(true);
+        };
+        Ok(holding.cancelled(&self.columns_since(since)?, since))
+    }
+
+    /// `session` に最後に届いた頼み（利用者・bot・Deck のどれでも）の時刻。
+    fn last_prompt_at(&self, session: &SessionId) -> Result<Option<Timestamp>, StoreError> {
+        let mut before = None;
+        loop {
+            let query = MessagePageQuery {
+                before,
+                after: None,
+                limit: MAX_PAGE,
+                detail: Detail::Summary,
+            };
+            let page = lock(&self.inner).store.messages(session, &query)?;
+            let mut newest = page.messages.iter().rev();
+            if let Some(prompt) = newest.find(|message| message.said_kind().is_boundary()) {
+                return Ok(Some(prompt.at));
+            }
+            before = page.messages.first().map(|message| message.seq);
+            if !page.has_more || before.is_none() {
+                return Ok(None);
+            }
+        }
     }
 
     /// 待っている間に採用を外したか終えた作業への、bot と窓口の発言を外し、企画の bot に知らせる。配送の前に呼ぶ。

@@ -388,3 +388,68 @@ async fn a_message_held_by_a_protection_is_dropped() {
         );
     }
 }
+
+/// 答えを待って止まった作業は、起こし直したあとに Deck が続きを頼む。止まる前に採用を取り消していれば頼まず、わけを残す
+/// （#2162）。取り消したあとに頼んだものと、採用したままのものには頼む。
+#[tokio::test]
+async fn withdrawn_work_is_not_continued_after_a_restart() {
+    for (case, continued) in [
+        ("採用したまま", true),
+        ("Idea に戻す", false),
+        ("見送る", false),
+        ("Idea に戻したあとに頼む", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().display().to_string();
+        let id = {
+            let h = harness_in_data_dir(dir.path());
+            let app = crate::dot::set_up_dot(&h, "").await;
+            let id = working(&h, &app).await;
+            h.advance(5);
+            let track = first_track(&h).await;
+            match case {
+                "採用したまま" => {}
+                _ => move_to(&h, &track, Column::Idea, "back").await,
+            }
+            if case == "見送る" {
+                decline(&h, &track).await;
+            }
+            if case == "Idea に戻したあとに頼む" {
+                h.advance(5);
+                h.emit(vec![DeckEvent::MessageAppended(ConversationMessage {
+                    role: MessageRole::User,
+                    at: h.clock.now(),
+                    ..message(&id.0, 900, vec![text_block("片付けて")])
+                })]);
+            }
+            let mut asks = h.service.snapshot().unwrap().sessions;
+            asks.retain(|s| s.id == id);
+            let mut asks = asks.remove(0);
+            asks.state = SessionState::WaitingInput;
+            asks.role = Some(SessionRole::Work);
+            asks.cwd = Some(cwd.clone());
+            h.emit(vec![DeckEvent::SessionUpdated(asks)]);
+            h.runtime.0.lock().unwrap().silent_start = true;
+            h.service.shutdown();
+            id
+        };
+        let h = harness_in_data_dir(dir.path());
+        h.service.tick_coordinators();
+        let asked = h.sent_to(&id).len();
+        assert_eq!(
+            asked,
+            usize::from(continued),
+            "{case}: {:?}",
+            h.sent_to(&id)
+        );
+        let sessions = h.state().await.sessions;
+        let found = sessions.into_iter().find(|s| s.id == id).unwrap();
+        let handling = found.restart_handling.expect(case);
+        let action = match continued {
+            true => RestartAction::Resumed,
+            false => RestartAction::Left,
+        };
+        assert_eq!(handling.action, action, "{case}: {}", handling.reason);
+        assert_eq!(handling.reason.contains("採用"), !continued, "{case}");
+    }
+}

@@ -1071,6 +1071,24 @@ impl Service {
                 lock(&self.dot_workers).record_interrupted(vec![], vec![session]);
                 continue;
             }
+            // 止まったターンの間に、利用者が採用を取り消していた（#2162）。読めなければ、次の回に見直す。
+            if !idle && let Some(state) = &state {
+                match self.cancelled_in_turn(state, &session) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let why = reason::WITHDRAWN;
+                        self.record_restart_handling(&session, RestartAction::Left, why);
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "deck-service: {session} の作業を今も採用しているか分からない: {error}"
+                        );
+                        lock(&self.dot_workers).record_interrupted(vec![session], vec![]);
+                        continue;
+                    }
+                }
+            }
             let Some(dot) = dot else {
                 // 知らせる先のない、Deck が自動で始めた作業は、ターンの途中だったときだけ黙って続きを頼む。
                 let (action, why) = if !idle && auto_started(&session) {
