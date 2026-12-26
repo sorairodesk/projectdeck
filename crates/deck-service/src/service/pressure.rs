@@ -1209,11 +1209,36 @@ impl Service {
         if let Err(error) = result {
             eprintln!("deck-service: 注意予算の段を更新できない: {error}");
         }
+        self.prune_pressure_history(now);
+    }
+
+    /// 保存してから [`HISTORY_RETENTION_DAYS`] 日を過ぎた応答の控えと監査を消す（#783）。書き込みを増やさないよう、
+    /// [`PRUNE_INTERVAL_SECS`] 秒に1回まで。消せなくても見回りは止めず、次の回でやり直す。
+    fn prune_pressure_history(&self, now: Timestamp) {
+        {
+            let mut last = lock(&self.pressure_pruned_at);
+            if last.is_some_and(|at| at.secs_until(now).abs() < PRUNE_INTERVAL_SECS) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let Some(before) =
+            Timestamp::from_unix_secs(now.unix_secs() - HISTORY_RETENTION_DAYS * 86_400)
+        else {
+            return;
+        };
+        if let Err(error) = lock(&self.inner).store.prune_pressure(before) {
+            eprintln!("deck-service: 注意予算の古い控えと監査を消せない: {error}");
+        }
     }
 }
 
 /// サービス自身（定期の処理）が監査に残す主体。
 pub(super) const SERVICE_PRINCIPAL: &str = "service";
+/// 設定の応答の控えと監査を残す日数（#783）。
+const HISTORY_RETENTION_DAYS: i64 = 30;
+/// 古い控えと監査を片付ける間隔（秒）。
+const PRUNE_INTERVAL_SECS: i64 = 3600;
 /// 旧 POST が競合したときの、読み直してやり直す回数。
 const LEGACY_RETRIES: usize = 3;
 

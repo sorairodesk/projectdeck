@@ -91,8 +91,9 @@ pub struct MemoryStore {
     bot_docs: BTreeMap<(u8, String), String>,
     bot_reader_rule: Option<crate::BotReaderRule>,
     pressure: BTreeMap<ProjectId, deck_api::PressureRecord>,
+    /// 応答の控えと、書いた時刻。
     settings_responses:
-        BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
+        BTreeMap<(String, String, ProjectId, IdempotencyKey), (StoredSettingsResponse, Timestamp)>,
     pressure_audit: Vec<PressureAudit>,
     /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
     /// （確定の障害のテスト用。複製とも共有する）。
@@ -1069,7 +1070,7 @@ impl AttentionPressureStore for MemoryStore {
                 project.clone(),
                 key.clone(),
             ))
-            .cloned())
+            .map(|(saved, _)| saved.clone()))
     }
 
     fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError> {
@@ -1141,12 +1142,15 @@ impl AttentionPressureStore for MemoryStore {
         if let Some(saved) = commit.idempotency {
             self.settings_responses.insert(
                 (saved.principal, saved.route, saved.project, saved.key),
-                StoredSettingsResponse {
-                    fingerprint: saved.fingerprint,
-                    status: saved.status,
-                    headers: saved.headers,
-                    body: saved.body,
-                },
+                (
+                    StoredSettingsResponse {
+                        fingerprint: saved.fingerprint,
+                        status: saved.status,
+                        headers: saved.headers,
+                        body: saved.body,
+                    },
+                    commit.at,
+                ),
             );
         }
         if let Some(IdempotentResponse { key, response }) = commit.older_version_reply {
@@ -1163,6 +1167,14 @@ impl AttentionPressureStore for MemoryStore {
             .filter(|a| &a.project == project)
             .cloned()
             .collect())
+    }
+
+    fn prune_pressure(&mut self, before: Timestamp) -> Result<usize, StoreError> {
+        let kept = |store: &Self| store.settings_responses.len() + store.pressure_audit.len();
+        let count = kept(self);
+        self.settings_responses.retain(|_, (_, at)| *at >= before);
+        self.pressure_audit.retain(|audit| audit.at >= before);
+        Ok(count - kept(self))
     }
 }
 
