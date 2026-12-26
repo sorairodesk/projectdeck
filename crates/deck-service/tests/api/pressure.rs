@@ -3047,6 +3047,36 @@ async fn a_star_inside_a_quoted_if_match_tag_is_not_a_wildcard() {
     assert!(!stored.2, "控えを残さない");
 }
 
+// ---- #783：引用符の中に使えない文字のある If-Match は、形の崩れたヘッダーとして断る ----
+
+#[tokio::test]
+async fn a_space_or_a_tab_inside_a_quoted_if_match_tag_is_412_even_next_to_the_current_tag() {
+    let h = harness();
+    let before = snapshot(&h).await;
+    let body = with(Mode::Observe, "space", |r| r.l1_trigger = Patch::Value(5));
+    for broken in ["\"o ld\"", "\"o\tld\"", "W/\"o ld\""] {
+        for header in [
+            format!("{broken}, {}", before.1),
+            format!("{}, {broken}", before.1),
+        ] {
+            refuse(
+                put(&h, Some(&header), &body).await,
+                PressureErrorCode::ConfigGenerationConflict,
+            )
+            .await;
+        }
+        // 別の行にあっても、1つのリストとして断る。
+        refuse(
+            put_with_if_match_lines(&h, &[&before.1, broken], &body).await,
+            PressureErrorCode::ConfigGenerationConflict,
+        )
+        .await;
+    }
+    assert_eq!(snapshot(&h).await, before, "何も変えない");
+    // 断った要求は控えに残らないので、同じ鍵のまま、今のタグだけで送り直せる。
+    assert_eq!(put(&h, Some(&before.1), &body).await.status().as_u16(), 200);
+}
+
 // ---- #272 修正（Codex 第4回 P2-1）：冪等の控えの指紋はダイジェストにする ----
 
 #[tokio::test]
