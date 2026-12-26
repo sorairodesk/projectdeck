@@ -4,8 +4,9 @@ use deck_api::{AgentSession, SessionId};
 use leptos::html::{Button, Div, P};
 use leptos::prelude::*;
 
+use crate::base::ClientError;
 use crate::chat;
-use crate::client::{self, ClientError};
+use crate::client;
 use crate::codex;
 use crate::route;
 use crate::sync::Shared;
