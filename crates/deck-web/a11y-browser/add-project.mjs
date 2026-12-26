@@ -111,7 +111,11 @@ async function main() {
       if (kind === "check") return route.fulfill({ json: checks.shift() ?? checked() });
       const refused = { remove: removes, clone: clones }[kind]?.shift() ?? (kind === "project-registry" ? adds.shift() : undefined);
       if (refused) return route.fulfill(failure(refused));
-      if (kind === "remove") registry.projects.find(({ id }) => id === body.id).removed_at = "2026-12-25T00:00:00Z";
+      if (kind === "remove") {
+        if (!registry.projects.some(({ id }) => id === body.id)) registry.projects.push(entry({ id: body.id, name: body.id }));
+        registry.projects.find(({ id }) => id === body.id).removed_at = "2026-12-25T00:00:00Z";
+        registry.unused = registry.unused.filter(({ id }) => id !== body.id);
+      }
       else if (kind === "clone") {
         const own = registry.projects.find(({ id }) => id === body.id);
         Object.assign(own, { base: body.base ?? own.base, ...(made ? { startable: true, clone: { state: "ready", path: "/work/a" } } : { clone: { state: "queued" } }) });
@@ -522,7 +526,13 @@ async function main() {
       for (let n = 0; n < 5; n += 1) await page.keyboard.down("Enter");
       await page.keyboard.up("Enter");
       assert.deepEqual(sent, []);
-      await page.keyboard.press("Tab");
+      // Tab は、押し続けて来ても止まらずに進む。
+      await page.keyboard.press("Shift+Tab");
+      await onFocus(panel.locator("summary"));
+      await page.keyboard.down("Tab");
+      await onFocus(again);
+      await page.keyboard.down("Tab");
+      await page.keyboard.up("Tab");
       await onFocus(button(panel, "やめる"));
       await page.keyboard.press("Enter");
       await onFocus(first);
@@ -541,18 +551,51 @@ async function main() {
       assert.equal(sent.length, 2);
       assert.deepEqual(errors, []);
     },
-    async "設定のファイルの企画に負けて使っていない企画も、わけを読んで外せる"() {
-      const reason = "設定のファイルの企画「shop」に同じリポジトリがある";
-      const { page, errors } = await open("#/projects/tools/settings", {
-        change: { unused: [{ id: "tools", reason, config_wins: true }] },
+    async "外す返事を待つ間にほかの欄へ移っていたら、焦点を奪わない"() {
+      const { page, errors } = await open(`#/projects/${ID}/settings`, { added: [{ id: ID, name: "使い方の見本" }] });
+      let answer;
+      const asked = new Promise((begin) => {
+        page.route(/\/v2\/project-registry\/remove$/, async (route) => {
+          await new Promise((done) => {
+            answer = done;
+            begin();
+          });
+          await route.fallback();
+        });
       });
       const panel = page.locator('[data-ui="remove-project-panel"]');
       await panel.locator("summary").click();
-      await panel.getByText(`画面から足した企画ですが、いまは使っていません：${reason}`).waitFor();
-      await sound(page, "使っていない企画");
       await button(panel, "この企画を外す").click();
-      await button(panel, "もう一度押すと外します").waitFor();
+      await button(panel, "もう一度押すと外します").click();
+      await asked;
+      const other = page.getByRole("link", { name: "企画を足す画面" }).first();
+      await other.focus();
+      answer();
+      await panel.getByRole("status").getByText("外しました。").waitFor();
+      // 焦点は描き直しのあとで移すので、2回描き終わるまで待ってから見る。
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.ok(await other.evaluate((el) => el === document.activeElement));
       assert.deepEqual(errors, []);
+    },
+    async "使っていない企画も、わけを読んで外せる"() {
+      for (const [reason, config_wins] of [
+        ["設定のファイルの企画「shop」に同じリポジトリがある", true],
+        ["前にある企画「example-guide」と同じリポジトリを持つ", false],
+      ]) {
+        const { page, errors, sent } = await open("#/projects/tools/settings", {
+          change: { unused: [{ id: "tools", reason, config_wins }] },
+        });
+        const panel = page.locator('[data-ui="remove-project-panel"]');
+        await panel.locator("summary").click();
+        await panel.getByText(`画面から足した企画ですが、いまは使っていません：${reason}`).waitFor();
+        await panel.getByText(/ほかの企画が同じリポジトリを使っている間は、足し直せません/).waitFor();
+        await sound(page, "使っていない企画");
+        await button(panel, "この企画を外す").click();
+        await button(panel, "もう一度押すと外します").click();
+        await panel.getByText(/^この企画は外してあります/).waitFor();
+        assert.deepEqual(sent, [["remove", { id: "tools" }]]);
+        assert.deepEqual(errors, []);
+      }
     },
     async "設定のファイルの企画は、外し方だけを書く"() {
       const { page, errors } = await open("#/projects/shop/settings");
