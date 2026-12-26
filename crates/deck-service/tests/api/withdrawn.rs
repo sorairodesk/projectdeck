@@ -253,30 +253,38 @@ async fn a_message_from_the_gateway_is_dropped_too() {
 /// （#1636）。
 #[tokio::test]
 async fn a_message_asked_after_the_withdrawal_needs_the_users_yes() {
-    for withdrawn in [Column::Idea, Column::Done] {
-        let (h, app) = dot_harness(MemoryStore::default()).await;
-        let id = working(&h, &app).await;
-        h.advance(5);
-        move_to(&h, &first_track(&h).await, withdrawn, "back").await;
-        h.advance(5);
-        let ask = ask_to_send(&app, &id, "片付けて終わって").await;
-        rest(&h, &id);
-        assert!(h.sent_to(&id).is_empty(), "{withdrawn:?}");
-        let item = h.state().await.attention.remove(0);
-        assert_eq!(item.id, ask);
-        assert!(item.ask.contains("採用"), "{}", item.ask);
-        let allowed = answer(&h, &ask, allow(), "allow").await;
-        assert_eq!(allowed.status(), StatusCode::OK);
-        assert_eq!(h.sent_to(&id).len(), 1, "{withdrawn:?}");
-        rest(&h, &id);
-        assert_eq!(h.sent_to(&id).len(), 1, "{withdrawn:?}");
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let id = working(&h, &app).await;
+    let track = first_track(&h).await;
+    h.advance(5);
+    move_to(&h, &track, Column::Idea, "back").await;
+    h.advance(5);
+    let ask = ask_to_send(&app, &id, "片付けて終わって").await;
+    rest(&h, &id);
+    assert!(h.sent_to(&id).is_empty());
+    let item = h.state().await.attention.remove(0);
+    assert_eq!(item.id, ask);
+    assert!(item.ask.contains("採用を取り消されている"), "{}", item.ask);
+    let allowed = answer(&h, &ask, allow(), "allow").await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(h.sent_to(&id).len(), 1);
+    rest(&h, &id);
+    assert_eq!(h.sent_to(&id).len(), 1);
 
-        move_to(&h, &first_track(&h).await, Column::Todo, "again").await;
-        h.advance(5);
-        let send = serde_json::json!({ "session": id, "text": "続けて" });
-        let sent = written(&app, "send_to_session", send).await;
-        assert_eq!(sent["status"], "done", "{sent}");
-    }
+    move_to(&h, &track, Column::Todo, "again").await;
+    h.advance(5);
+    sent_unasked(&app, &id, "続けて").await;
+    // 終えただけの作業は、取り消したのではないので聞かない。
+    move_to(&h, &track, Column::Done, "done").await;
+    h.advance(5);
+    sent_unasked(&app, &id, "後片付けをして").await;
+}
+
+/// bot が送り、聞かずに通る。
+async fn sent_unasked(app: &Router, id: &SessionId, text: &str) {
+    let send = serde_json::json!({ "session": id, "text": text });
+    let sent = written(app, "send_to_session", send).await;
+    assert_eq!(sent["status"], "done", "{sent}");
 }
 
 /// bot が送ろうとして、判断待ちになる。
@@ -313,7 +321,8 @@ async fn work_the_user_started_without_adopting_is_not_asked() {
 /// 夜の再開は、採用を取り消した作業なら朝まで待つ。採用したままなら再開する（#1636）。
 #[tokio::test]
 async fn at_night_withdrawn_work_is_not_resumed() {
-    for withdrawn in [false, true] {
+    for case in ["採用したまま", "Idea に戻す", "見送る"] {
+        let withdrawn = case != "採用したまま";
         let dir = tempfile::tempdir().unwrap();
         let mut store = MemoryStore::default();
         let mut owned = session("asked", SessionState::WaitingPermission);
@@ -338,12 +347,16 @@ async fn at_night_withdrawn_work_is_not_resumed() {
         if withdrawn {
             move_to(&h, &track, Column::Idea, "back").await;
         }
+        if case == "見送る" {
+            decline(&h, &track).await;
+        }
         crate::overnight::night_until(&h, T0 + 8 * 3_600);
         h.advance(60);
         h.advance(60);
-        assert_eq!(h.sent_to(&id).is_empty(), withdrawn);
-        assert_eq!(h.state().await.attention.is_empty(), !withdrawn);
-        if withdrawn {
+        assert_eq!(h.sent_to(&id).is_empty(), withdrawn, "{case}");
+        let left = h.state().await.attention;
+        assert_eq!(left.is_empty(), !withdrawn, "{case}");
+        if case == "Idea に戻す" {
             move_to(&h, &track, Column::Todo, "again").await;
             h.advance(60);
             assert_eq!(h.sent_to(&id).len(), 1, "採用し直せば、同じ夜に再開する");

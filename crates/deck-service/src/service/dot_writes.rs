@@ -594,9 +594,9 @@ pub(crate) const PICKUP_LABEL: &str = "採用";
 pub(crate) const NOT_ADOPTED: &str =
     "採用した Track（Todo・作業中・Preview）につないだ Issue ではない";
 
-/// 採用を取り消したか終えた作業のセッションに送るとき（`withdrawn.rs`）の、同じわけ。
+/// 採用を取り消した作業のセッションに送るとき（`withdrawn.rs`）の、同じわけ。
 const WITHDRAWN: &str =
-    "この作業は、始めたあとで採用（Todo・作業中・Preview）から外れたか、終わっている";
+    "この作業は、始めたあとで採用を取り消されている（Idea に戻したか、見送った）";
 
 /// 作業の Issue を、利用者が Deck で採用しているか（#299）。Deck が取り込んだ Issue で、同じ企画の
 /// しまっていない Track がその Issue をつなぎ、つなぐ Track がどれも採用の列（Todo・作業中・Preview）に

@@ -88,27 +88,47 @@ impl Holding {
         columns: &'a [TrackColumnAt],
         since: Timestamp,
     ) -> Option<&'a TrackColumnAt> {
-        let left = |id: &TrackId| {
+        let left = self.left(columns, since).next();
+        left.or_else(|| self.newly_declined(columns, since))
+    }
+
+    /// [`Holding::withdrawn`] のうち、利用者が取り消したもの（Idea に戻したか見送った）があるか。Done は、終わっただけなので
+    /// 数えない。
+    fn cancelled(&self, columns: &[TrackColumnAt], since: Timestamp) -> bool {
+        let mut left = self.left(columns, since);
+        left.any(|at| at.column != Column::Done) || self.newly_declined(columns, since).is_some()
+    }
+
+    fn left<'a>(
+        &self,
+        columns: &'a [TrackColumnAt],
+        since: Timestamp,
+    ) -> impl Iterator<Item = &'a TrackColumnAt> {
+        self.tracks.iter().filter_map(move |id| {
             let mine = || columns.iter().filter(|at| &at.track == id);
             // `since` のときの列は、その前の最後の版。
             let before = mine().rfind(|at| at.at < since);
             let mut during = mine().filter(|at| at.at >= since).chain(before);
             let adopted = during.any(|at| !at.archived && adopted_column(at.column));
             adopted.then(|| mine().next_back()).flatten()
-        };
-        let declined = |project: &ProjectId| {
-            columns.iter().enumerate().rev().find_map(|(index, at)| {
-                // 前からしまってあったものは、待つ間に見送ったのではない。
-                let before = || columns[..index].iter().rfind(|b| b.track == at.track);
-                (at.archived
-                    && &at.project == project
-                    && at.at >= since
-                    && before().is_some_and(|before| !before.archived))
-                .then_some(at)
-            })
-        };
-        let found = self.tracks.iter().find_map(left);
-        found.or_else(|| self.declined.as_ref().and_then(declined))
+        })
+    }
+
+    fn newly_declined<'a>(
+        &self,
+        columns: &'a [TrackColumnAt],
+        since: Timestamp,
+    ) -> Option<&'a TrackColumnAt> {
+        let project = self.declined.as_ref()?;
+        columns.iter().enumerate().rev().find_map(|(index, at)| {
+            // 前からしまってあったものは、待つ間に見送ったのではない。
+            let before = || columns[..index].iter().rfind(|b| b.track == at.track);
+            (at.archived
+                && &at.project == project
+                && at.at >= since
+                && before().is_some_and(|before| !before.archived))
+            .then_some(at)
+        })
     }
 }
 
@@ -141,8 +161,9 @@ impl Service {
         Ok(holding.withdrawn(&columns, since).is_some())
     }
 
-    /// 作業（Work）のセッション `session` を始めたあとで、その作業の採用を利用者が取り消したか、終えたか。採用しないまま
-    /// 利用者が始めたか許可した作業は、当たらない。記録を読めなければ、取り消したと見て利用者に聞く。
+    /// 作業（Work）のセッション `session` を始めたあとで、その作業の採用を利用者が取り消したか（Idea に戻したか見送った）。
+    /// Done にした作業と、採用しないまま利用者が始めたか許可した作業は、当たらない。記録を読めなければ、取り消したと
+    /// 見て利用者に聞く。
     pub(super) fn adoption_withdrawn(&self, state: &StoredState, session: &SessionId) -> bool {
         let mut sessions = state.sessions.iter();
         let Some(found) = sessions.find(|s| &s.id == session) else {
@@ -156,7 +177,13 @@ impl Service {
         let Some(since) = since else {
             return true;
         };
-        self.withdrawn_since(state, session, since)
+        let holding = Holding::of(state, session);
+        if holding.is_empty() {
+            return false;
+        }
+        let columns = self.columns_since(since);
+        columns
+            .map(|columns| holding.cancelled(&columns, since))
             .unwrap_or_else(|error| {
                 eprintln!("deck-service: {session} の作業の採用の記録を読めない: {error}");
                 true

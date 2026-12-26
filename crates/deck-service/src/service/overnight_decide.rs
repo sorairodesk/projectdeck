@@ -96,7 +96,7 @@ impl Service {
         }
     }
 
-    /// 採用を取り消したか終えた作業を、起こし直す問いか。朝まで待つ（#1636）。
+    /// 採用を取り消した作業を、起こし直す問いか。朝まで待つ（#1636）。
     fn resumes_withdrawn(&self, item: &AttentionItem, state: &StoredState) -> bool {
         let session = item.session.as_ref();
         restart_permission::is_restart_ask(&item.id)
