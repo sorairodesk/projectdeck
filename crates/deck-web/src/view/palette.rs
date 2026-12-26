@@ -24,6 +24,7 @@ use crate::search::{self, KeyAction};
 use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::answer::{hold_choice, is_pending, short_ask, undo_choice};
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::quick_reply as quick_replies;
 use crate::view::small::{Show, change_fn, click_fn, effect, follow, memo};
 use crate::view::snooze as snoozing;
@@ -140,23 +141,39 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
     let close = Callback::new(move |()| close());
     view! {
         <Show when=move || open.get()>
-            <Suspense fallback=move || view! { <PaletteLoading close=close /> }>
-                {Suspend::new(palette_body(
-                    shared,
-                    can_insert.get_untracked(),
-                    before,
-                    search_log,
-                    close,
-                ))}
-            </Suspense>
+            {Part::new("コマンドパレット")
+                .loading(move || palette_frame(close, true, loading_line()))
+                .close(close)
+                .frame(move |notice| palette_frame(close, false, notice))
+                .show(move || {
+                    palette_body(shared, can_insert.get_untracked(), before, search_log, close)
+                })}
         </Show>
     }
 }
 
-/// 中身の WASM を読んでいる間の枠。焦点をここへ移し、後ろの画面のキー（判断待ちの答えなど）を止める
-/// （後ろの画面は、出ている `role="dialog"` を見て止まる）。Esc と外の押下で閉じる。
-#[component]
-fn PaletteLoading(close: Callback<()>) -> impl IntoView {
+/// 中身の WASM を読んでいる間と、読めなかったときの枠。後ろを押しても閉じる。
+fn palette_frame(close: Callback<()>, busy: bool, content: AnyView) -> AnyView {
+    view! {
+        <div class="palette-backdrop" on:click=click_fn(move |_| close.run(()))></div>
+        {dialog_frame("palette", "コマンドパレット", busy, close, content)}
+    }
+    .into_any()
+}
+
+fn loading_line() -> AnyView {
+    view! { <p class="weak palette-empty" role="status">"読み込み中…"</p> }.into_any()
+}
+
+/// 分けた WASM の中身が出るまでの、前に出す欄の枠。焦点をここへ移し、後ろの画面のキー（判断待ちの答えなど）を
+/// 止める（後ろの画面は、出ている `role="dialog"` を見て止まる）。Esc で閉じる。
+pub(super) fn dialog_frame(
+    class: &'static str,
+    label: &'static str,
+    busy: bool,
+    close: Callback<()>,
+    content: AnyView,
+) -> AnyView {
     let frame = NodeRef::<leptos::html::Div>::new();
     effect(move |_| {
         if let Some(frame) = frame.get() {
@@ -164,13 +181,12 @@ fn PaletteLoading(close: Callback<()>) -> impl IntoView {
         }
     });
     view! {
-        <div class="palette-backdrop" on:click=click_fn(move |_| close.run(()))></div>
         <div
-            class="palette"
+            class=class
             role="dialog"
             aria-modal="true"
-            aria-label="コマンドパレット"
-            aria-busy="true"
+            aria-label=label
+            aria-busy=busy.then_some("true")
             tabindex="-1"
             node_ref=frame
             on:keydown=move |ev| {
@@ -179,11 +195,11 @@ fn PaletteLoading(close: Callback<()>) -> impl IntoView {
                     close.run(());
                 }
             }
-            data-ui="palette-loading"
         >
-            <p class="weak palette-empty" role="status">"読み込み中…"</p>
+            {content}
         </div>
     }
+    .into_any()
 }
 
 /// 焦点を移す。読み込みをまたぐと、要素が画面に付く前に呼ばれることがあり、そのときは付いてから移す。
@@ -197,24 +213,25 @@ pub(super) fn focus_when_shown(element: web_sys::HtmlElement) {
     }
 }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn palette_body(
-    shared: Shared,
-    can_insert: bool,
-    before: StoredValue<Option<web_sys::HtmlElement>, LocalStorage>,
-    search_log: StoredValue<SearchTracker>,
-    close: Callback<()>,
-) -> AnyView {
-    view! {
-        <PaletteBody
-            shared=shared
-            can_insert=can_insert
-            before=before
-            search_log=search_log
-            close=close
-        />
+split_fn! {
+    fn palette_body(
+        shared: Shared,
+        can_insert: bool,
+        before: StoredValue<Option<web_sys::HtmlElement>, LocalStorage>,
+        search_log: StoredValue<SearchTracker>,
+        close: Callback<()>,
+    ) -> AnyView {
+        view! {
+            <PaletteBody
+                shared=shared
+                can_insert=can_insert
+                before=before
+                search_log=search_log
+                close=close
+            />
+        }
+        .into_any()
     }
-    .into_any()
 }
 
 /// 開いているパレットの中身。開くたびに作り直すので、語や段は毎回空から始まる。

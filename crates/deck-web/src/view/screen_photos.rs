@@ -10,6 +10,7 @@ use crate::browser;
 use crate::cards;
 use crate::client;
 use crate::preview::{photo_lines, photo_name};
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::minute;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::small::{effect, spawn_local};
@@ -119,19 +120,18 @@ pub fn TrackPhotosPanel(track: String) -> impl IntoView {
     view! {
         <details class="fold" data-ui="track-photos" data-ui-key=key open=opened on:toggle=toggle>
             <summary>"画面の写真（bot が撮ったもの）"</summary>
-            {move || index.filter(|_| shown.get()).map(|index| view! {
-                <Suspense fallback=|| view! { <p class="weak">"読み込み中…"</p> }>
-                    {Suspend::new(panel_body(index, track.get_value()))}
-                </Suspense>
+            {move || index.filter(|_| shown.get()).map(|index| {
+                Part::new("画面の写真").show(move || panel_body(index, track.get_value()))
             })}
         </details>
     }
 }
 
-/// 欄の中身。看板を開くのに要らないので、WASM を分けるビルドでは別の WASM に置く（#520）。
-#[cfg_attr(feature = "split", lazy)]
-async fn panel_body(index: PhotosIndex, track: String) -> AnyView {
-    view! { <ScreenPhotos index=index track=TrackId(track) shown=true in_card=true /> }.into_any()
+split_fn! {
+    /// 欄の中身。看板を開くのに要らないので、WASM を分けるビルドでは別の WASM に置く（#520）。
+    fn panel_body(index: PhotosIndex, track: String) -> AnyView {
+        view! { <ScreenPhotos index=index track=TrackId(track) shown=true in_card=true /> }.into_any()
+    }
 }
 
 /// 写真を並べて、いつのどの画面のものかを添える。見えているあいだは、1分ごとに読み直す。

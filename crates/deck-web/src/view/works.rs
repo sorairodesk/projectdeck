@@ -24,6 +24,7 @@ use crate::view::idea_consult::{IdeaConsultButton, show_returned_card};
 use crate::view::idea_judge::IdeaJudgeEntry;
 use crate::view::idea_swipe::IdeaSwipeEntry;
 use crate::view::idea_triage::IdeaTriagePanel;
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::markdown::copy_text;
 use crate::view::measurement::{MeasurementChip, MeasurementIndex, MeasurementPanel};
 use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
@@ -1141,20 +1142,20 @@ fn TrackPlacesPanel(track: String) -> impl IntoView {
     view! {
         <details class="fold" data-ui="track-places" data-ui-key=key open=opened on:toggle=toggle>
             <summary>"場所（worktree・ブランチ・PR）"</summary>
-            {move || index.filter(|_| shown.get()).map(|index| view! {
-                <Suspense fallback=|| view! { <p class="weak">"読み込み中…"</p> }>
-                    {Suspend::new(places_body(index, track.get_value(), restored.get_value()))}
-                </Suspense>
+            {move || index.filter(|_| shown.get()).map(|index| {
+                Part::new("場所")
+                    .show(move || places_body(index, track.get_value(), restored.get_value()))
             })}
         </details>
     }
 }
 
-/// 「場所」の中身。看板を開くのに要らないので、WASM を分けるビルドでは別の WASM に置く（#520）。
-/// 一覧を読む所と行を作る所は、ここからだけ呼ぶ（ほかから呼ぶと、看板の WASM に戻る）。
-#[cfg_attr(feature = "split", lazy)]
-async fn places_body(index: PlacesIndex, track: String, restored: bool) -> AnyView {
-    view! { <PlacesBody index=index track=track restored=restored /> }.into_any()
+split_fn! {
+    /// 「場所」の中身。看板を開くのに要らないので、WASM を分けるビルドでは別の WASM に置く（#520）。
+    /// 一覧を読む所と行を作る所は、ここからだけ呼ぶ（ほかから呼ぶと、看板の WASM に戻る）。
+    fn places_body(index: PlacesIndex, track: String, restored: bool) -> AnyView {
+        view! { <PlacesBody index=index track=track restored=restored /> }.into_any()
+    }
 }
 
 /// 企画の場所を読む。読んでいる最中と、読んだばかりのとき（[`cards::places_due`]）は何もしない。

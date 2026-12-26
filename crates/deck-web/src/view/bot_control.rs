@@ -9,7 +9,8 @@ use leptos::prelude::*;
 
 use crate::bot_control::Control;
 use crate::sync::Shared;
-use crate::view::small::{Show, click_fn, spawn_local};
+use crate::view::lazy_part::Part as LazyPart;
+use crate::view::small::{Show, click_fn, effect, spawn_local};
 
 /// 画面で1つだけ持つ状態。`Root` で作る。
 #[derive(Clone, Copy)]
@@ -58,8 +59,14 @@ pub fn install(shared: Shared) {
         root: StoredValue::new(root),
     };
     provide_context(state);
-    spawn_local(async move {
-        parts::load(state, Part::Watch).await;
+    // 読めなかったら、つながり直したときにまた読む。
+    effect(move |_| {
+        shared.recovered.track();
+        if !state.watching.get_untracked() {
+            spawn_local(async move {
+                let _ = parts::load(state, Part::Watch).await;
+            });
+        }
     });
 }
 
@@ -89,13 +96,14 @@ pub fn BotControlButton() -> impl IntoView {
                 {pause_icon()}
             </button>
             <Show when=move || open.get()>
-                <Suspense fallback=|| view! {
-                    <div class="bot-control-panel" aria-busy="true">
-                        <p class="weak" role="status">"読み込み中…"</p>
-                    </div>
-                }>
-                    {Suspend::new(parts::load(state, Part::Panel))}
-                </Suspense>
+                {LazyPart::new("bot の一時停止の欄")
+                    .loading(|| view! {
+                        <div class="bot-control-panel" aria-busy="true">
+                            <p class="weak" role="status">"読み込み中…"</p>
+                        </div>
+                    })
+                    .frame(|notice| view! { <div class="bot-control-panel">{notice}</div> }.into_any())
+                    .show(move || parts::load(state, Part::Panel))}
             </Show>
         </div>
     }
@@ -110,7 +118,9 @@ pub fn BotControlBand() -> impl IntoView {
     };
     view! {
         <Show when=move || state.band.get()>
-            <Suspense fallback=|| ()>{Suspend::new(parts::load(state, Part::Band))}</Suspense>
+            {LazyPart::new("bot の一時停止の様子")
+                .loading(|| ())
+                .show(move || parts::load(state, Part::Band))}
         </Show>
     }
     .into_any()

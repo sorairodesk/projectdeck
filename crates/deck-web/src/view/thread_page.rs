@@ -9,7 +9,7 @@ use crate::sync::Shared;
 use crate::threads;
 use crate::unread;
 use crate::view::idea_consult::IdeaConsultHead;
-use crate::view::load::load;
+use crate::view::load::load_again;
 use crate::view::parts::{BackLink, Loading, Notice, NoticeKind, PageHead};
 use crate::view::post::PostView;
 use crate::view::small::{For, memo};
@@ -20,7 +20,7 @@ use crate::view::unread as reads;
 #[component]
 pub fn ThreadPageView(shared: Shared, thread: ThreadId) -> impl IntoView {
     let id = thread.clone();
-    let loaded = load(move || {
+    let loaded = load_again(shared, move || {
         shared.thread_events.track();
         let thread = thread.clone();
         async move { client::fetch_thread(&thread).await }

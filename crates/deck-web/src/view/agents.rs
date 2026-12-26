@@ -9,6 +9,7 @@ use crate::base::Connection;
 use crate::client;
 use crate::route;
 use crate::sync::Shared;
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::load::{load, paced};
 use crate::view::minute;
 use crate::view::parts::ColumnHeading;
@@ -134,24 +135,25 @@ fn Sections(
 /// あとから読む（#520）。最初に読む WASM を増やさず、判断待ちの一覧も待たせない。
 #[component]
 pub fn AttentionRest(shared: Shared) -> impl IntoView {
-    view! {
-        <Suspense fallback=|| ()>{Suspend::new(attention_rest(shared))}</Suspense>
-    }
+    Part::new("判断待ちの続き（動いている Agent など）")
+        .loading(|| ())
+        .show(move || attention_rest(shared))
 }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn attention_rest(shared: Shared) -> AnyView {
-    let snapshot = shared.snapshot;
-    let Queue { sections, error } = queue(shared, true);
-    let shown = memo(move |_| agent_list::after_questions(sections.get().unwrap_or_default()));
-    view! {
-        {move || error.get().map(|error| view! { <p class="notice notice-error">{error}</p> })}
-        <Sections snapshot=snapshot sections=shown />
-        <a class="weak" href=route::AGENTS_HREF data-ui="attention-agents">
-            "未確認と終了も含めて Agent の一覧で見る"
-        </a>
+split_fn! {
+    fn attention_rest(shared: Shared) -> AnyView {
+        let snapshot = shared.snapshot;
+        let Queue { sections, error } = queue(shared, true);
+        let shown = memo(move |_| agent_list::after_questions(sections.get().unwrap_or_default()));
+        view! {
+            {move || error.get().map(|error| view! { <p class="notice notice-error">{error}</p> })}
+            <Sections snapshot=snapshot sections=shown />
+            <a class="weak" href=route::AGENTS_HREF data-ui="attention-agents">
+                "未確認と終了も含めて Agent の一覧で見る"
+            </a>
+        }
+        .into_any()
     }
-    .into_any()
 }
 
 #[component]

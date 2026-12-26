@@ -27,6 +27,8 @@ use crate::idea_judgments::{
 use crate::markdown::safe_external;
 use crate::sync::Shared;
 use crate::view::idea_triage::IdeaTriagePanel;
+use crate::view::lazy_part::{Part, split_fn};
+use crate::view::palette::dialog_frame;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
 
@@ -61,19 +63,22 @@ pub fn IdeaJudgeEntry(shared: Shared, project: String) -> impl IntoView {
         // 看板の列（スマホでは列を左右のスワイプで切り替える）の外、body の直下に出す。
         <Show when=move || open.get()>
             <leptos::portal::Portal>
-                <Suspense fallback=|| view! { <p class="idea-judge weak">"読み込み中…"</p> }>
-                    {Suspend::new(judge_panel(shared, project.get_value(), close))}
-                </Suspense>
+                {Part::new("判定の画面")
+                    .loading(|| view! { <p class="idea-judge weak">"読み込み中…"</p> })
+                    .close(close)
+                    .frame(move |notice| dialog_frame("idea-judge", "Idea をまとめて判定する", false, close, notice))
+                    .show(move || judge_panel(shared, project.get_value(), close))}
             </leptos::portal::Portal>
         </Show>
     }
 }
 
-/// 中身は開くまで要らないので、WASM を分けるビルドでは別の WASM から読む（#520）。看板の WASM を
-/// 大きくしない。
-#[cfg_attr(feature = "split", lazy)]
-async fn judge_panel(shared: Shared, project: ProjectId, close: Callback<()>) -> AnyView {
-    view! { <IdeaJudge shared=shared project=project close=close /> }.into_any()
+split_fn! {
+    /// 中身は開くまで要らないので、WASM を分けるビルドでは別の WASM から読む（#520）。看板の WASM を
+    /// 大きくしない。
+    fn judge_panel(shared: Shared, project: ProjectId, close: Callback<()>) -> AnyView {
+        view! { <IdeaJudge shared=shared project=project close=close /> }.into_any()
+    }
 }
 
 /// 画面の中で使い回す値。

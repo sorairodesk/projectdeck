@@ -39,6 +39,8 @@ mod ideas;
 mod insert_menu;
 mod kind_panel;
 mod limit_resume;
+// 分けた WASM の入口の書き方は、`lib.rs` も使う。
+pub(crate) mod lazy_part;
 mod load;
 mod markdown;
 mod mcp_calls;

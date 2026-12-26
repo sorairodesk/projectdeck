@@ -135,3 +135,9 @@ a.plate:hover { text-decoration: none; border-color: var(--tone); }
 /* 節の見出し（部品は view/parts.rs の SectionTitle） */
 .board-title { font-size: var(--text-lg); line-height: var(--leading-tight); color: var(--ink); margin-bottom: var(--space-2); }
 
+
+/* 分けた部品を読めなかったときの、わけと「もう一度」（view/lazy_part.rs、#943） */
+.part-missing { display: flex; flex-direction: column; gap: var(--space-4); }
+.part-missing .notice { margin: 0; white-space: normal; overflow-wrap: anywhere; }
+main > .part-missing { margin-right: var(--tools-room, var(--width-tools)); }
+.up-missing > .part-missing { padding: var(--space-5) var(--space-6); }
