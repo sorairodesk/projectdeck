@@ -594,6 +594,10 @@ pub(crate) const PICKUP_LABEL: &str = "採用";
 pub(crate) const NOT_ADOPTED: &str =
     "採用した Track（Todo・作業中・Preview）につないだ Issue ではない";
 
+/// 採用を取り消したか終えた作業のセッションに送るとき（`withdrawn.rs`）の、同じわけ。
+const WITHDRAWN: &str =
+    "この作業は、始めたあとで採用（Todo・作業中・Preview）から外れたか、終わっている";
+
 /// 作業の Issue を、利用者が Deck で採用しているか（#299）。Deck が取り込んだ Issue で、同じ企画の
 /// しまっていない Track がその Issue をつなぎ、つなぐ Track がどれも採用の列（Todo・作業中・Preview）に
 /// あるとき。取り込む前の Issue は作業を始められない（`work_of`）ので、拾うものに数えない。
@@ -774,11 +778,18 @@ impl Service {
         self.refuse_stopped_write(&write)?;
         let state = lock(&self.inner).store.state()?;
         let go_ahead = || self.devices.go_ahead();
-        let basis = match charter::judge(&write, gate, projects.as_deref(), &state, go_ahead) {
+        let withdrawn = |session: &SessionId| self.adoption_withdrawn(&state, session);
+        let of = projects.as_deref();
+        let verdict = charter::judge(&write, gate, of, &state, go_ahead, withdrawn);
+        let basis = match verdict {
             Verdict::Pass(basis) => basis,
             Verdict::Ask => return self.ask_dot_write(coordinator, tool, &write, ask, work),
             Verdict::AskToAdopt => {
                 let ask = format!("{ask}（{NOT_ADOPTED}ので、承認を待ちます）");
+                return self.ask_dot_write(coordinator, tool, &write, ask, work);
+            }
+            Verdict::AskToGoOn => {
+                let ask = format!("{ask}（{WITHDRAWN}ので、承認を待ちます）");
                 return self.ask_dot_write(coordinator, tool, &write, ask, work);
             }
         };

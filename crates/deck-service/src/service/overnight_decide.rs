@@ -57,6 +57,7 @@ impl Service {
                 || self.tried_overnight(&item.id)
                 || first.answer_to(item).is_none()
                 || !self.deck_may_answer(item)
+                || self.resumes_withdrawn(item, &first.state)
             {
                 continue;
             }
@@ -73,6 +74,7 @@ impl Service {
             // 保護中の仕事の分は、答えずに開いたまま残す。試したとも数えないので、解けたら同じ夜に選べる（#773）。
             let Some(answer) = still
                 .filter(|item| self.deck_may_answer(item))
+                .filter(|item| !self.resumes_withdrawn(item, &look.state))
                 .and_then(|item| look.answer_to(item))
             else {
                 continue;
@@ -92,6 +94,13 @@ impl Service {
                 self.answer_failed(&item.id, now, &error);
             }
         }
+    }
+
+    /// 採用を取り消したか終えた作業を、起こし直す問いか。朝まで待つ（#1636）。
+    fn resumes_withdrawn(&self, item: &AttentionItem, state: &StoredState) -> bool {
+        let session = item.session.as_ref();
+        restart_permission::is_restart_ask(&item.id)
+            && session.is_some_and(|session| self.adoption_withdrawn(state, session))
     }
 
     /// 決めるのに要るものを、今の時刻で読む。夜でないか、読めなければ `None`。

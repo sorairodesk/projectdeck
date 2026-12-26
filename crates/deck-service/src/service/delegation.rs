@@ -37,7 +37,7 @@ fn still_asks(op: BotOp, enqueue: &Enqueue) -> Option<String> {
     let text = match op {
         BotOp::StartSession => "採用（Todo・作業中・Preview）していない Track の作業は聞く",
         BotOp::SendMessage => {
-            "企画の分からないセッションと、聞く設定の企画にもつないだセッションに送るときは聞く"
+            "始めたあとで採用から外れたか終わった作業、企画の分からないセッション、聞く設定の企画にもつないだセッションに送るときは聞く"
         }
         BotOp::CreateIssue => "採用（Todo・作業中・Preview）した Track に付ける Issue は聞く",
         BotOp::EnqueuePr => {

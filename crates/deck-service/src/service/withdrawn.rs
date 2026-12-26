@@ -6,6 +6,9 @@
 //!
 //! 見るのは、待っている間に外れたかどうか。採用していない作業へあとから頼んだもの（利用者が承認した送信など）は、
 //! 今までどおり渡す。利用者の発言も渡す。
+//!
+//! 外れたあとで bot が新しく頼むときは、[`Service::adoption_withdrawn`] で見て、承認の設定が「自動」でも聞く。夜の
+//! 再開も選ばない（#1636）。
 
 use std::sync::atomic::Ordering;
 
@@ -136,6 +139,28 @@ impl Service {
         }
         let columns = self.columns_since(since)?;
         Ok(holding.withdrawn(&columns, since).is_some())
+    }
+
+    /// 作業（Work）のセッション `session` を始めたあとで、その作業の採用を利用者が取り消したか、終えたか。採用しないまま
+    /// 利用者が始めたか許可した作業は、当たらない。記録を読めなければ、取り消したと見て利用者に聞く。
+    pub(super) fn adoption_withdrawn(&self, state: &StoredState, session: &SessionId) -> bool {
+        let mut sessions = state.sessions.iter();
+        let Some(found) = sessions.find(|s| &s.id == session) else {
+            return false;
+        };
+        if found.role != Some(SessionRole::Work) {
+            return false;
+        }
+        // 始めた時刻がなければ、残っている記録の全部を見る。
+        let since = found.started_at.or_else(|| Timestamp::from_unix_secs(0));
+        let Some(since) = since else {
+            return true;
+        };
+        self.withdrawn_since(state, session, since)
+            .unwrap_or_else(|error| {
+                eprintln!("deck-service: {session} の作業の採用の記録を読めない: {error}");
+                true
+            })
     }
 
     /// 待っている間に採用を外したか終えた作業への、bot と窓口の発言を外し、企画の bot に知らせる。配送の前に呼ぶ。
