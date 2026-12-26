@@ -48,7 +48,7 @@ final class EventStreamTests: XCTestCase {
         XCTAssertEqual(items[6], .resync(reason: "古い"))
     }
 
-    /// 黙って切れた接続に60秒以内に気づく。サービスのコメント行（30秒ごと）が1回遅れただけでは切らない（#61）。
+    /// 黙って切れた接続に60秒以内に気づく。サービスのコメント行（30秒ごと）が10秒遅れても切らない（#61）。
     func testASilentConnectionIsGivenUpWithinAMinute() async throws {
         let transport = FakeTransport(streams: [.init(status: 400)])
         _ = await collect(transport, since: 10)
