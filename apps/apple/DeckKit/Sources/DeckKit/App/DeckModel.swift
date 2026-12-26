@@ -749,7 +749,7 @@ public final class DeckModel {
     public func mergeNote(for item: AttentionItem) -> AttentionMerge.Note? {
         guard let group = AttentionMerge.group(of: item.id, in: mergeGroups) else { return nil }
         let others = group.others(item.id).compactMap { id in state?.attention.first { $0.id == id } }
-        return AttentionMerge.Note(item: item, reason: group.reason, others: others)
+        return AttentionMerge.Note(item: item, reason: group.reason, others: others) { state?.origin(of: $0) }
     }
 
     /// 似た判断待ちの候補から外す。この端末の、アプリを開いているあいだだけ覚える（サービスには送らない）。
