@@ -205,9 +205,13 @@ final class AttentionMergeTests: XCTestCase {
         func bind(_ kind: String, _ id: String, _ session: String) -> [String: Any] {
             ["target": ["kind": kind, "data": id], "session": session]
         }
-        object["bindings"] = try XCTUnwrap(object["bindings"] as? [[String: Any]]) + [
-            bind("track", "t-bike-6", "s-issue"), bind("project", "bike", "s-track"), bind("track", "t-plain", "s-track"),
+        // 作業を先に見ることを確かめるため、見本の紐づけ（作業）より前に並べる。
+        let added = [
+            bind("track", "t-plain", "s-distance"), bind("track", "t-bike-6", "s-issue"),
+            bind("project", "bike", "s-track"), bind("track", "t-plain", "s-track"),
+            bind("track", "t-archived", "s-archived"), bind("project", "bike", "s-archived"),
         ]
+        object["bindings"] = added + (try XCTUnwrap(object["bindings"] as? [[String: Any]]))
         let data = try JSONSerialization.data(withJSONObject: object)
         let state = DeckState(try DeckJSON.decoder().decode(StateSnapshot.self, from: data))
         let bike = try XCTUnwrap(state.project("bike")?.name)
@@ -218,6 +222,7 @@ final class AttentionMergeTests: XCTestCase {
         XCTAssertEqual(of("s-distance"), "\(bike) #8")
         XCTAssertEqual(of("s-issue"), "\(bike) #6")
         XCTAssertEqual(of("s-track"), "\(bike)「題だけの Track」")
+        XCTAssertEqual(of("s-archived"), bike)
         XCTAssertEqual(of("s-chat"), state.project("plant-log")?.name)
         XCTAssertNil(of("s-unknown"))
         XCTAssertNil(of(nil))

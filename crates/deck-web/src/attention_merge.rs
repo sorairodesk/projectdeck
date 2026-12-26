@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use deck_api::attention_groups::{EARLIER_ANSWER_SECS, normalize};
 use deck_api::{
     AllowAnswer, AttentionAnswer, AttentionId, AttentionItem, AttentionStatus, BindingTarget,
-    ChoiceAnswer, StateSnapshot, Timestamp,
+    ChoiceAnswer, ProjectId, StateSnapshot, Timestamp, WorkRef,
 };
 
 use crate::answer::{self, delivery};
@@ -32,36 +32,56 @@ const EARLIER_MAX: usize = 2;
 /// 食い違いの注意に出す、似た問いの題の長さの上限（文字）。
 const EARLIER_TITLE_CHARS: usize = 40;
 
-/// 判断待ちの出所（`・企画 #番号`）。同じ文の操作でも、作業が違えば触る場所が違うので、組の行に出す。
+/// 判断待ちの出所（`・企画 #番号`）。同じ文の操作でも、作業が違えば触る場所が違うので、行に出す。
 ///
-/// セッションの権限の確認は作業を持たないので、セッションの紐づけ先から探す。Issue のない Track は題を出す。
+/// セッションの権限の確認は作業を持たないので、セッションの紐づけ先から、作業・Track・企画の順に探す（アプリの
+/// `DeckState.origin(of:)` と同じ）。Issue のない Track は題を出す。分からなければ空。
 pub fn origin(state: &StateSnapshot, item: &AttentionItem) -> String {
     let own = cards::attention_origin(state, item);
     let Some(session) = item.session.as_ref().filter(|_| own.is_empty()) else {
         return own;
     };
-    let place = agent_list::place_of(state, session);
-    let Some((_, project)) = place.project else {
-        return String::new();
+    let targets = || {
+        let bindings = state.bindings.iter();
+        bindings
+            .filter(|binding| &binding.session == session)
+            .map(|binding| &binding.target)
     };
-    if let Some((work, _)) = place.work {
-        return format!("・{project} #{}", work.issue.0);
-    }
-    let track = state
-        .bindings
-        .iter()
-        .filter(|binding| &binding.session == session)
-        .find_map(|binding| match &binding.target {
-            BindingTarget::Track(id) => state.tracks.iter().find(|card| &card.track.id == id),
+    let name = |id: &ProjectId| {
+        let project = state.projects.iter().find(|project| &project.id == id);
+        project.map_or_else(|| id.0.clone(), |project| project.name.clone())
+    };
+    let numbered = |work: &WorkRef| format!("・{} #{}", name(&work.project), work.issue.0);
+    let of_work = targets().find_map(|target| match target {
+        BindingTarget::Work(work) => Some(numbered(work)),
+        _ => None,
+    });
+    // しまった Track は状態にないので、次の紐づけ先を見る。
+    let of_track = || {
+        targets().find_map(|target| {
+            let BindingTarget::Track(id) = target else {
+                return None;
+            };
+            let track = &state.tracks.iter().find(|card| &card.track.id == id)?.track;
+            Some(match agent_list::work_of_track(track, &state.works) {
+                Some((work, _)) => numbered(&work),
+                None => {
+                    let title = answer::plain_line(&track.title, EARLIER_TITLE_CHARS);
+                    format!("・{}「{title}」", name(&track.project))
+                }
+            })
+        })
+    };
+    let of_project = || {
+        targets().find_map(|target| match target {
+            BindingTarget::Project(id) => Some(format!("・{}", name(id))),
             _ => None,
-        });
-    match track {
-        Some(card) => {
-            let title = answer::plain_line(&card.track.title, EARLIER_TITLE_CHARS);
-            format!("・{project}「{title}」")
-        }
-        None => format!("・{project}"),
-    }
+        })
+    };
+    of_work
+        .or_else(of_track)
+        .or_else(of_project)
+        .unwrap_or_default()
 }
 
 /// `from` に送った `answer` を、`to` に送る答えに直す。選んだ案は選択肢の文で `to` の添字に直す。
@@ -568,7 +588,10 @@ mod tests {
             "works": [], "sessions": [], "attention": [], "sources": [],
             "tracks": [track("t1", "番号のある Track", issue), track("t2", "題だけの Track", serde_json::json!([]))],
             "bindings": [
+                bind("track", "t1".into(), "work"),
                 bind("work", work, "work"),
+                bind("track", "archived".into(), "archived"),
+                bind("project", "p".into(), "archived"),
                 bind("track", "t1".into(), "issue"),
                 bind("project", "p".into(), "track"),
                 bind("track", "t2".into(), "track"),
@@ -584,6 +607,7 @@ mod tests {
         assert_eq!(of(Some("work")), "・企画 #44");
         assert_eq!(of(Some("issue")), "・企画 #7");
         assert_eq!(of(Some("track")), "・企画「題だけの Track」");
+        assert_eq!(of(Some("archived")), "・企画");
         assert_eq!(of(Some("chat")), "・企画");
         assert_eq!(of(Some("unknown")), "");
         assert_eq!(of(None), "");

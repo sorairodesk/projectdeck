@@ -20,7 +20,7 @@ use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::now;
 use crate::view::timeline_page::TimelineRow;
-use crate::{browser, cards, client, route};
+use crate::{attention_merge, browser, cards, client, route};
 
 /// 欄に出す判断待ちの件数。残りは「判断待ち」のタブで読む。
 const RAIL_ASKS: usize = 5;
@@ -114,7 +114,7 @@ pub fn RailAttention(shared: Shared) -> impl IntoView {
             s.as_ref().map(|s| {
                 snoozing::shown(s)
                     .into_iter()
-                    .map(|item| (item.clone(), cards::attention_origin(s, item)))
+                    .map(|item| (item.clone(), attention_merge::origin(s, item)))
                     .collect::<Vec<(AttentionItem, String)>>()
             })
         })
