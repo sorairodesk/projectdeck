@@ -1,4 +1,4 @@
-//! 待っている会話を、利用者が何かするまで進められないわけ（#1699）。
+//! 待っている会話を、いまは進められないわけ（#1699）。
 //!
 //! 今は Web 版だけが使うので、Swift には書き出さない（typeshare なし）。
 
@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::SessionId;
 
-/// ためた発言や続きを、いまは渡さないわけ。待っていても解けず、利用者が解くものだけ。
+/// ためた発言や続きを、いまは渡さないわけ。[`WaitHold::UsageLimit`] のほかは、待っていても解けず、利用者が解く。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitHold {
@@ -19,6 +19,8 @@ pub enum WaitHold {
     TrackAndBotStopped,
     /// リポジトリの保護中（#773）。
     RepoProtected,
+    /// bot の利用枠が切れている（#1603）。枠が戻れば渡る。bot 宛ての知らせの順番待ちにだけ付く。
+    UsageLimit,
 }
 
 /// 知らない値は `None` にする。新しい版のサービスが値を足しても、応答の全体を読めなくしない。
@@ -54,6 +56,7 @@ mod tests {
             serde_json::from_str::<LimitWaiting>(&text).unwrap().hold
         };
         assert_eq!(read("bot_stopped"), Some(WaitHold::BotStopped));
+        assert_eq!(read("usage_limit"), Some(WaitHold::UsageLimit));
         assert_eq!(read("later_version"), None);
     }
 }

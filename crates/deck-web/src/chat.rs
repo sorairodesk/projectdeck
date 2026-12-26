@@ -324,18 +324,22 @@ pub fn limit_after(hold: WaitHold) -> &'static str {
             "枠が戻っても、続けるのはリポジトリの保護を解いたあとです。保護は「bot の一時停止」の欄で解けます。"
         }
         WaitHold::TrackStopped => LIMIT_TRACK_STOPPED,
+        WaitHold::UsageLimit => LIMIT_GOES_ON,
         WaitHold::TrackAndBotStopped => {
             "bot を止めていて、この Track も作業の失敗が続いて止めています。枠が戻っても続けません。先に bot を再開してください。判断待ちが開いていれば、そこで再開も選びます。"
         }
     }
 }
 
+/// 枠が戻れば続く会話。
+const LIMIT_GOES_ON: &str = "枠が戻ったら、同じ会話で続けます。";
+
 /// 失敗が続いて止めている Track の会話。判断待ちは、答えるか閉じるともう出ないので、どちらのときも言う。
 pub const LIMIT_TRACK_STOPPED: &str = "Track の作業の失敗が続いて止めているので、枠が戻っても続けません。判断待ちが開いていれば、そこで再開を選びます。閉じていれば、この会話に話しかけるか、画面からこの Track の作業を始めます。";
 
 /// 枠が戻るのを待っている会話の画面に出す1行。
 pub fn limit_note(hold: Option<WaitHold>) -> String {
-    let after = hold.map_or("枠が戻ったら、同じ会話で続けます。", limit_after);
+    let after = hold.map_or(LIMIT_GOES_ON, limit_after);
     format!("Claude の利用枠が切れて、途中で止まっています。{after}")
 }
 
@@ -358,6 +362,10 @@ pub fn queue_note(
             "bot を止めていて、この Track も作業の失敗が続いて止めています。このままでは、bot からの文は渡しません。先に bot を再開してください。判断待ちが開いていれば、そこで再開も選びます。"
                 .into()
         }
+        (Some(WaitHold::UsageLimit), _) => {
+            "bot の Claude の利用枠が切れているので、bot への知らせは、枠が戻ってからまとめて渡します。あなたが送る文は、待たせずに渡します。"
+                .into()
+        }
         // 一時停止した会話のわけは、続きを頼む回が来るまで付かない。先に分かっているほうで補う。
         (Some(WaitHold::BotStopped), Some(None)) => {
             paused_queue_note(Some(PausedHold::BotStopped), waiting)
@@ -373,7 +381,8 @@ pub fn queue_note(
         (None, None) if stuck => {
             "相手がもう受け取れないので、この文は渡せません。取り消してください。".into()
         }
-        (None, None) => "相手のターンが終わったら、古い順に1つずつ渡します。".into(),
+        // bot の文だけが止まっていると、後ろの利用者の文が先に渡る（#1764）。
+        (None, None) => "相手のターンが終わったら、渡せるものから順に、1つずつ渡します。".into(),
     }
 }
 
@@ -655,6 +664,14 @@ mod tests {
         assert!(note(bot, None, false).starts_with("bot を再開したら"));
         // 前の実行の会話は「未確認」だが、再開すれば起こし直して渡す。
         assert!(note(bot, None, true).starts_with("bot を再開したら"));
+        // 後ろの文が先に渡ることがあるので、「古い順」とは言わない。
+        let note_now = note(None, None, false);
+        assert!(note_now.contains("渡せるものから") && !note_now.contains("古い順"));
+        for paused in [None, Some(None)] {
+            let limited = note(Some(WaitHold::UsageLimit), paused, false);
+            assert!(limited.contains("枠が戻ってからまとめて"), "{limited}");
+            assert!(limited.contains("あなたが送る文は、待たせず"), "{limited}");
+        }
         let kept = note(Some(WaitHold::RepoProtected), None, false);
         assert!(kept.contains("保護を解いたら") && kept.contains("の欄で解けます"));
         // 更新のために止めた会話には続きと一緒に渡すが、止めた Track の作業には、更新が済んでも渡さない。

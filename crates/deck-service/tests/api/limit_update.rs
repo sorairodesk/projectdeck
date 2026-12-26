@@ -24,6 +24,7 @@ use crate::limit_resume::{
     stop_in, switch, two_issues,
 };
 use crate::send_queue::marks::mark;
+use crate::waiting::dot_queue;
 
 /// Deck が送る文の全部にある言葉。
 const DECK: &str = "Deck";
@@ -584,9 +585,11 @@ async fn the_bot_is_not_told_again_about_a_declined_conversation() {
             stop_again(&h, &id, "own");
         }
         rounds(&h);
-        // 続けないことをもう知らせたものは、そのあとの失敗も、今までどおり知らせる。
+        // 続けないことをもう知らせたものは、そのあとの失敗も、今までどおり知らせる。bot も同じ枠なので、戻るまで待つ（#1603）。
         let failed = usize::from(case == "24時間より先");
-        assert_eq!(told(&h, "失敗しました"), failed, "{case}");
+        let waits = dot_queue(&h).await.messages.into_iter();
+        let waits = waits.filter(|m| m.text.contains("失敗しました")).count();
+        assert_eq!((told(&h, "失敗しました"), waits), (0, failed), "{case}");
         let h = update(dir.path(), h);
         assert_eq!(told(&h, CLOSED), 0, "{case}");
         assert_eq!(sent_to(&h, &id, DECK), 0, "{case}");
@@ -750,6 +753,10 @@ async fn a_notice_to_the_limited_bot_also_asks_to_go_on() {
         sent.filter(|(to, text)| to == &id && text.contains("失敗しました") && text.contains(too))
             .count()
     };
+    // 枠が戻ったとみなすまでは渡さない（#1603）。
+    assert_eq!(told(&h, "失敗しました"), 0);
+    h.advance(BACK - 3_620);
+    look(&h);
     assert_eq!(both(&h), 1);
     h.emit(vec![
         said(&id, 900, MessageRole::Assistant, "見て、続けました"),
