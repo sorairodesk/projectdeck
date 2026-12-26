@@ -196,16 +196,16 @@ async fn work_starts_from_the_chosen_branch() {
         gh_accounts: GhAccounts::default(),
         bases: Default::default(),
     };
-    let resolve = |issue: u32, title: &str| {
+    let try_resolve = |issue: u32, title: &str| {
         let hint = WorkHint {
             title: Some(title),
             pr: None,
             guarded: &[],
         };
         let target = BindingTarget::Work(work_ref(issue));
-        let folder = clones.resolve(&base, SessionRole::Work, &target, hint);
-        folder.unwrap()
+        clones.resolve(&base, SessionRole::Work, &target, hint)
     };
+    let resolve = |issue: u32, title: &str| try_resolve(issue, title).unwrap();
     let folder = resolve(1, "First task");
     assert_eq!(git(&folder, &["log", "-1", "--format=%s"]), "next");
     let aim = "branch.feature/first-task.gh-merge-base";
@@ -233,13 +233,16 @@ async fn work_starts_from_the_chosen_branch() {
     let diff: SessionDiff = read(h.get(&format!("/v2/sessions/{id}/diff")).await).await;
     assert_eq!(diff.base.as_deref(), Some("origin/next"));
 
-    // 選んだ枝がなくなっていれば、既定の枝から切り、向き先も決めない。
+    // 選んだ枝がなくなっていれば、別の枝からは始めずに断る。もうある作業は続けられる（#1610）。
     git(&origin, &["branch", "-q", "-D", "next"]);
     git(&place, &["fetch", "-q", "--prune"]);
-    let folder = resolve(2, "Second task");
-    assert_eq!(git(&folder, &["log", "-1", "--format=%s"]), "main");
-    let set = git(&folder, &["config", "--list", "--name-only"]);
-    assert!(!set.contains("branch.feature/second-task"), "{set}");
+    let refusal = try_resolve(2, "Second task").unwrap_err();
+    assert!(refusal.contains("枝 next が GitHub にない"), "{refusal}");
+    assert_eq!(
+        git(&place, &["branch", "--list", "feature/second-task"]),
+        ""
+    );
+    assert_eq!(resolve(1, "First task"), folder);
 }
 
 /// 選んだ枝はほかの端末に渡していないので、設定のファイルに clone があっても、サービスの PC で始める。

@@ -4,8 +4,10 @@
 //!   （owner は小文字。owner が違う同じ名前のリポジトリでぶつからないように）。同じ Issue のフォルダが
 //!   あれば、そのまま使う。前の版の置き場所 `<worktree_root>/<リポジトリ名>/issue-<番号>` に、この clone
 //!   の worktree があれば、それも使い、片付けの対象にする。ブランチは `feature/<タイトルの英単語>`
-//!   （番号は入れない）。起点は、fetch のあと、設定の merge 先（`bases`）、origin の既定のブランチ
-//!   （`git ls-remote --symref origin HEAD` で聞く）、`origin/develop`、`origin/main` の順に、あるもの。
+//!   （番号は入れない）。起点は、fetch のあと、設定の merge 先（`bases`）があればそれだけ。origin に
+//!   なければ、別のブランチからは始めずに断る（#1610）。origin につながらないときは、手元に取ってある
+//!   ものから始める。設定がなければ、origin の既定のブランチ（`git ls-remote --symref origin HEAD` で
+//!   聞く）、`origin/develop`、`origin/main` の順に、あるもの。
 //!   どれもなければ断る（手元の HEAD は作業中の別のブランチのことがあるので使わない）。Issue に開いた
 //!   PR があれば、新しいブランチは作らず、その PR のブランチで作る（別の機械や、Orca などほかの道具で
 //!   始めた作業の続き）。
@@ -224,7 +226,8 @@ pub struct Workspaces {
     /// GitHub の owner ごとの `gh` のアカウント。`origin` と話す `git` に渡す（サービスの PC だけ）。
     pub gh_accounts: GhAccounts,
     /// `owner/name`（大文字と小文字は区別しない）ごとの、新しいブランチの起点にするブランチ（マージキューの
-    /// `base`）。書いていないリポジトリは origin の既定のブランチから始める。
+    /// `base` か、画面から足した企画で選んだ起点の枝）。書いていないリポジトリは origin の既定のブランチから
+    /// 始める。
     pub bases: BTreeMap<String, String>,
 }
 
@@ -394,22 +397,23 @@ impl Workspaces {
             .bases
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-            .map(|(_, base)| format!("origin/{base}"));
-        let default_name = default_branch(shell, repo, &env);
-        let default = default_name
-            .as_ref()
-            .map(|branch| format!("origin/{branch}"));
-        let base = configured
-            .into_iter()
-            .chain(default)
-            .chain(["origin/develop".to_string(), "origin/main".to_string()])
-            .find(|base| exists(shell, repo, base))
-            .ok_or_else(|| {
-                format!(
-                    "{name} の新しいブランチの起点が見つからない（設定の merge 先、origin の既定のブランチ、\
-                     origin/develop、origin/main のどれもない）。手元の HEAD からは始めない"
-                )
-            })?;
+            .map(|(_, base)| base.as_str());
+        let listed = list_origin(shell, repo, configured, &env);
+        let default_name = listed.as_deref().and_then(default_in);
+        let base = match configured {
+            Some(base) => configured_base(shell, repo, &name, base, listed.as_deref())?,
+            None => default_name
+                .iter()
+                .map(|branch| format!("origin/{branch}"))
+                .chain(["origin/develop".to_string(), "origin/main".to_string()])
+                .find(|base| exists(shell, repo, base))
+                .ok_or_else(|| {
+                    format!(
+                        "{name} の新しいブランチの起点が見つからない（origin の既定のブランチ、origin/develop、\
+                         origin/main のどれもない）。手元の HEAD からは始めない"
+                    )
+                })?,
+        };
         let slug = slug(hint.title.unwrap_or_default());
         let branch = (1..100)
             .map(|n| match n {
@@ -979,20 +983,71 @@ fn pr_branch(shell: &Shell, repo: &Path, number: u32, env: &[(&str, &OsStr)]) ->
 /// origin の既定のブランチ（origin の `HEAD` が指すブランチ）を `git ls-remote --symref` で聞く。
 /// 手元の `origin/HEAD` は clone したときのままのことがあるので読まない。聞けなければ `None`。
 fn default_branch(shell: &Shell, repo: &Path, env: &[(&str, &OsStr)]) -> Option<String> {
-    let listed = shell
-        .git_env(
-            repo,
-            &[
-                "ls-remote",
-                "--symref",
-                "--end-of-options",
-                "origin",
-                "HEAD",
-            ],
-            env,
-        )
-        .map_err(|error| eprintln!("deck-service: origin の既定のブランチを聞けない: {error}"))
-        .ok()?;
+    default_in(&list_origin(shell, repo, None, env)?)
+}
+
+/// origin の `HEAD` と、`base` があればそのブランチを、1回の `git ls-remote --symref` で聞いた答え。聞けなければ
+/// `None`（どちらもなければ、空の答えになる）。
+fn list_origin(
+    shell: &Shell,
+    repo: &Path,
+    base: Option<&str>,
+    env: &[(&str, &OsStr)],
+) -> Option<String> {
+    let base = base.map(|base| format!("refs/heads/{base}"));
+    let mut args = vec![
+        "ls-remote",
+        "--symref",
+        "--end-of-options",
+        "origin",
+        "HEAD",
+    ];
+    args.extend(base.as_deref());
+    shell
+        .git_env(repo, &args, env)
+        .map_err(|error| eprintln!("deck-service: origin のブランチを聞けない: {error}"))
+        .ok()
+}
+
+/// 設定の merge 先 `base` の、起点にする名前。origin になければ、手元に前の中身が残っていても断る。`listed` は
+/// [`list_origin`] の答えで、聞けなかった（`None`）ときは、ないとはみなさず、手元に取ってあるものを使う。
+fn configured_base(
+    shell: &Shell,
+    repo: &Path,
+    name: &str,
+    base: &str,
+    listed: Option<&str>,
+) -> Result<String, String> {
+    let head = format!("refs/heads/{base}");
+    let on_origin = listed.map(|listed| {
+        let mut names = listed.lines().filter_map(|line| line.split_once('\t'));
+        names.any(|(_, name)| name.trim() == head)
+    });
+    if on_origin == Some(false) {
+        return Err(format!(
+            "{name} の merge 先に決めてある枝 {base} が GitHub にない。別の枝からは始めない。GitHub に {base} を\
+             作るか、決めてある枝を直す（設定ファイルの企画なら `merge_queue` の `base`。省くと develop。画面で\
+             足した企画なら、外して、ある枝で足し直す）"
+        ));
+    }
+    let remote = format!("refs/remotes/origin/{base}");
+    if exists(shell, repo, &remote) {
+        return Ok(remote);
+    }
+    Err(match on_origin {
+        None => format!(
+            "GitHub につながらず、{name} の merge 先に決めてある枝 {base} があるかを確かめられない。手元にも\
+             取っていないので、始めない。つながるようになってから、もう一度始める"
+        ),
+        Some(_) => format!(
+            "{name} の merge 先に決めてある枝 {base} を手元の clone に取れていない。別の枝からは始めない。clone の\
+             `remote.origin.fetch` がこの枝を取る設定か、`git fetch origin` が通るかを確かめてから、もう一度始める"
+        ),
+    })
+}
+
+/// [`list_origin`] の答えの中の、origin の既定のブランチ。
+fn default_in(listed: &str) -> Option<String> {
     listed.lines().find_map(|line| {
         let (target, name) = line.strip_prefix("ref:")?.trim().split_once('\t')?;
         let branch = target.trim().strip_prefix("refs/heads/")?;
@@ -2038,6 +2093,117 @@ mod tests {
             .resolve(SessionRole::Work, &work(2), WorkHint::default())
             .unwrap();
         assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), next);
+    }
+
+    /// `repo` の今の枝の一覧（worktree のものも）。
+    fn heads(repo: &Path) -> String {
+        git(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        )
+        .unwrap()
+    }
+
+    /// merge 先に決めた枝が origin になければ、別の枝から始めずに断る。作業フォルダも枝も作らない（#1610）。
+    #[test]
+    fn a_configured_base_missing_from_origin_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspaces = fixture(dir.path());
+        let repo = workspaces.repos["O/R"].clone();
+        workspaces.bases.insert("o/r".into(), "next".into());
+        let start =
+            |issue| workspaces.resolve(SessionRole::Work, &work(issue), WorkHint::default());
+        let refused = |issue: u32| {
+            let before = heads(&repo);
+            let error = start(issue).unwrap_err();
+            assert!(error.contains("枝 next が GitHub にない"), "{error}");
+            assert!(error.contains("`merge_queue` の `base`"), "{error}");
+            let path = dir.path().join(format!("worktrees/o/r/issue-{issue}"));
+            assert!(!path.exists());
+            assert_eq!(heads(&repo), before);
+        };
+        refused(1);
+        // 枝ができれば始められる。
+        git(&repo, &["push", "--quiet", "origin", "develop:next"]).unwrap();
+        let path = start(1).unwrap();
+        // origin から消えたあとは、手元に前の中身が残っていても、新しくは始めない。
+        let origin = repo.with_extension("origin.git");
+        git(&origin, &["branch", "--quiet", "-D", "next"]).unwrap();
+        assert!(exists(&Shell::Local, &repo, "refs/remotes/origin/next"));
+        refused(2);
+        // もう作業フォルダのある作業は続けられる。
+        assert_eq!(start(1).unwrap(), path);
+        // 開いた PR の続きは、その PR の枝から始めるので、merge 先がなくても断らない。
+        commit(&repo, "work in progress");
+        git(&repo, &["push", "--quiet", "origin", "HEAD:fix/elsewhere"]).unwrap();
+        let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        git(&origin, &["update-ref", "refs/pull/7/head", &head]).unwrap();
+        let hint = |pr| WorkHint {
+            pr: Some(pr),
+            ..WorkHint::default()
+        };
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(3), hint(7))
+            .unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), head);
+        // PR の枝が見つからなければ新しい枝になるので、断る。
+        let error = workspaces
+            .resolve(SessionRole::Work, &work(4), hint(8))
+            .unwrap_err();
+        assert!(error.contains("枝 next が GitHub にない"), "{error}");
+    }
+
+    /// origin につながらないことを「枝がない」と取り違えない。手元にあれば今までどおり始め、なければ、
+    /// 確かめられないと伝えて断る（#1610）。
+    #[test]
+    fn an_unreachable_origin_is_not_a_missing_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspaces = fixture(dir.path());
+        let repo = workspaces.repos["O/R"].clone();
+        git(&repo, &["push", "--quiet", "origin", "develop:next"]).unwrap();
+        git(&repo, &["fetch", "--quiet", "origin"]).unwrap();
+        commit(&repo, "local work");
+        fs::remove_dir_all(repo.with_extension("origin.git")).unwrap();
+        workspaces.bases.insert("o/r".into(), "next".into());
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(1), WorkHint::default())
+            .unwrap();
+        let next = git(&repo, &["rev-parse", "refs/remotes/origin/next"]).unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), next);
+
+        workspaces.bases.insert("o/r".into(), "gone".into());
+        let before = heads(&repo);
+        let error = workspaces
+            .resolve(SessionRole::Work, &work(2), WorkHint::default())
+            .unwrap_err();
+        assert!(
+            error.contains("枝 gone があるかを確かめられない"),
+            "{error}"
+        );
+        assert!(!error.contains("GitHub にない"), "{error}");
+        assert!(!dir.path().join("worktrees/o/r/issue-2").exists());
+        assert_eq!(heads(&repo), before);
+    }
+
+    /// origin にはあるのに、手元の clone が1つの枝しか取らない設定なら、そう伝えて断る（#1610）。
+    #[test]
+    fn a_base_that_the_clone_does_not_fetch_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspaces = fixture(dir.path());
+        let repo = workspaces.repos["O/R"].clone();
+        let origin = repo.with_extension("origin.git");
+        git(&origin, &["branch", "--quiet", "next", "develop"]).unwrap();
+        let only = "+refs/heads/develop:refs/remotes/origin/develop";
+        git(&repo, &["config", "remote.origin.fetch", only]).unwrap();
+        workspaces.bases.insert("o/r".into(), "next".into());
+        let error = workspaces
+            .resolve(SessionRole::Work, &work(1), WorkHint::default())
+            .unwrap_err();
+        assert!(
+            error.contains("枝 next を手元の clone に取れていない"),
+            "{error}"
+        );
+        assert!(!dir.path().join("worktrees/o/r/issue-1").exists());
     }
 
     #[test]

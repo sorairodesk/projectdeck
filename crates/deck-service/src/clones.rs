@@ -109,8 +109,8 @@ pub(crate) fn targets(
 }
 
 /// 作業フォルダ `folder` で今の枝から作る PR の向き先を `base` にする。`gh pr create` は、`--base` がなければこの値を
-/// 使う（知らない版の `gh` は無視する）。もう決めてあれば変えない。`origin` に `base` がなければ、作業の枝も別の枝から
-/// 切ってあるので、決めない。書けなくても作業は始められる。
+/// 使う（知らない版の `gh` は無視する）。もう決めてあれば変えない。`origin` に `base` がなければ（始めた
+/// あとで消えたなど）、決めない。書けなくても作業は始められる。
 pub(crate) fn aim_prs(folder: &Path, base: &str) {
     let git = |args: &[&str]| -> Result<String, String> {
         let mut full = vec!["-C", text(folder)?];
