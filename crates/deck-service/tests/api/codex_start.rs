@@ -20,8 +20,16 @@ use deck_store::{
 
 use crate::bot_control::pause;
 use crate::common::*;
+use crate::dot::set_up_dot;
+use crate::duet::duet_tool;
+use crate::executor_guards::Guarded;
+use crate::gateway::{agent_token, enable_cloud, gateway_tool};
+use crate::limit_move::{FULL, Login, TEAM_FIRST};
+use crate::schedules::{add_waking, tick};
 use crate::send_queue::marks::{mark_in, put};
-use crate::start_queue::{OpenCli, choose_mac, open_queue};
+use crate::start_queue::{
+    OpenCli, choose_mac, open_queue, start, started_session, track_id, wait_after_done,
+};
 use crate::start_while_paused::{asked, bearer, cookie, lock_api, screen, tailscale, token};
 
 /// 無操作の会話を止めるまでの秒数。
@@ -1020,4 +1028,257 @@ async fn a_marked_message_stays_marked_while_codex_is_going_away() {
             assert_eq!(store.message_marks(&target).unwrap(), left);
         }
     }
+}
+
+// ---- bot が始める道 ----
+
+impl Deck {
+    /// これまでに起きたのが、`claude` だけの `starts` 個で、Codex の行もない。
+    fn assert_only_claude(&self, disk: &Disk, starts: usize, what: &str) {
+        assert_eq!(
+            (self.codex_starts(), self.claude_starts()),
+            (0, starts),
+            "{what}"
+        );
+        let store = rusqlite::Connection::open(disk.data.path().join("deck.sqlite3")).unwrap();
+        let count = "SELECT count(*) FROM executor_bindings";
+        let rows: u32 = store.query_row(count, [], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 0, "{what}");
+        let sessions = self.h.service.snapshot().unwrap().sessions;
+        assert!(
+            sessions.iter().all(|s| s.provider == Provider::ClaudeCode),
+            "{what}"
+        );
+    }
+
+    /// bot の道具で頼む。断られたら、その文。
+    async fn bot_asks(&self, app: &Router, extra: serde_json::Value) -> Result<String, String> {
+        let track = track_id(&self.h, 1).await;
+        let mut arguments = serde_json::json!({ "track": track, "prompt": "Codex で実装して" });
+        let extra = extra.as_object().unwrap().clone();
+        arguments.as_object_mut().unwrap().extend(extra);
+        let (failed, text) = tool(app, "project-p", "start_track_session", arguments).await;
+        if failed { Err(text) } else { Ok(text) }
+    }
+}
+
+/// bot の道具と、空きを待った後の開始は、いつも Claude。Codex を指す引数は、黙って Claude で始めずに断る。
+#[tokio::test]
+async fn work_the_bot_asks_for_runs_on_claude() {
+    let disk = Disk::new("bot-tool");
+    let d = disk.open();
+    let app = set_up_dot(&d.h, "").await;
+    let one = serde_json::json!({ "projects": [{ "project": "p", "max_running": 1 }] });
+    let policy = disk.data.path().join("data/start-policy.json");
+    std::fs::write(policy, one.to_string()).unwrap();
+
+    let refused = d.bot_asks(&app, serde_json::json!({ "provider": "codex" }));
+    let refused = refused.await.unwrap_err();
+    assert!(refused.contains("provider"), "{refused}");
+    d.assert_only_claude(&disk, 0, "provider");
+
+    d.bot_asks(&app, serde_json::json!({})).await.unwrap();
+    d.assert_only_claude(&disk, 1, "道具");
+    let held = start(&d.h, &app, 2).await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    d.claude.finish_turn(0);
+    d.h.service.pump_runtime();
+    d.h.service.start_ready_tracks().unwrap();
+    d.assert_only_claude(&disk, 2, "待ち行列");
+}
+
+/// 前の Track が終わった後の、自動の開始。
+#[tokio::test]
+async fn an_automatic_start_runs_on_claude() {
+    let disk = Disk::new("bot-auto");
+    let d = disk.open();
+    adopt(&d.h, &track_id(&d.h, 1).await, "adopt").await;
+    wait_after_done(&d.h, 1).await;
+    d.h.service.start_ready_tracks().unwrap();
+    let auto = card_of(&d.h.state().await, 1).track.auto_start.unwrap();
+    assert_eq!(auto.started.unwrap().error, None);
+    d.assert_only_claude(&disk, 1, "自動の開始");
+}
+
+/// 利用枠が切れて止まった作業の続きは、次のアカウントの Claude で始まる。
+#[tokio::test]
+async fn work_moved_by_a_limit_stays_on_claude() {
+    let disk = Disk::new("bot-limit");
+    let d = disk.open();
+    let app = set_up_dot(&d.h, "").await;
+    let team = disk.data.path().join("team");
+    std::fs::create_dir_all(&team).unwrap();
+    let accounts = format!(
+        r#"{{"accounts": {{"team": {{"config_dir": "{}"}}}}, "order": {TEAM_FIRST}}}"#,
+        team.display()
+    );
+    let accounts = deck_service::ClaudeAccounts::read(&accounts, &[], &["p"]).unwrap();
+    let login = Arc::new(Login(deck_agent::LoginState::Ready));
+    d.h.service.enable_claude_accounts(accounts, login).unwrap();
+    let first = started_session(&start(&d.h, &app, 1).await);
+    let limit = serde_json::json!({
+        "status": "rejected", "rateLimitType": "five_hour", "resetsAt": T0 + 3_600,
+    });
+    d.claude.tell(0, [
+        serde_json::json!({ "type": "system", "subtype": "init", "model": "claude-opus-x" }),
+        serde_json::json!({ "type": "rate_limit_event", "rate_limit_info": limit }),
+        serde_json::json!({ "type": "result", "subtype": "success", "is_error": true, "result": FULL }),
+        serde_json::json!({ "type": "system", "subtype": "session_state_changed", "state": "idle" }),
+    ]);
+    d.wait("引っ越し", || {
+        d.h.service.start_ready_tracks().unwrap();
+        d.claude_starts() + d.codex_starts() > 1
+    });
+    d.assert_only_claude(&disk, 2, "枠切れの引っ越し");
+    let moved = d.claude.script.launched.lock().unwrap()[1].clone();
+    assert_ne!(moved.session_id, Some(SessionId(first)));
+    assert!(
+        moved
+            .prompt
+            .unwrap()
+            .contains("利用枠が切れて途中で止まりました")
+    );
+}
+
+/// 予定は bot を起こすだけで、作業は始めない。起きる bot も Claude。
+#[tokio::test]
+async fn a_schedule_wakes_only_claude() {
+    let disk = Disk::new("bot-schedule");
+    let d = disk.open();
+    add_waking(&d.h, None).await;
+    d.h.advance(60);
+    assert!(tick(&d.h).await.runs[0].asked_bot);
+    d.h.service.tick_coordinators();
+    d.assert_only_claude(&disk, 1, "予定");
+    let woken = d.claude.script.launched.lock().unwrap()[0].role;
+    assert_eq!(woken, SessionRole::Coordinator);
+}
+
+/// 窓口には、作業を始める道具がない。bot への頼みで起きるのも Claude。
+#[tokio::test]
+async fn the_gateways_cannot_start_codex() {
+    let disk = Disk::new("bot-gateway");
+    let d = disk.open();
+    let app = set_up_dot(&d.h, "").await;
+    let _dir = enable_cloud(&d.h);
+    let cloud = cloud_router(d.h.service.clone());
+    let agent = agent_token(&d.h, "duet").await;
+    let start = serde_json::json!({
+        "track": track_id(&d.h, 1).await, "prompt": "実装して", "provider": "codex",
+    });
+    let (failed, text) = duet_tool(&app, "start_track_session", start.clone()).await;
+    assert!(failed, "{text}");
+    let (failed, text) = gateway_tool(&cloud, &agent, "start_track_session", start).await;
+    assert!(failed, "{text}");
+    d.assert_only_claude(&disk, 0, "窓口の道具");
+    let say = serde_json::json!({ "dot": "project-p", "text": "Codex で始めて" });
+    let (failed, text) = gateway_tool(&cloud, &agent, "send_to_dot", say).await;
+    assert!(!failed, "{text}");
+    d.h.service.tick_coordinators();
+    d.assert_only_claude(&disk, 1, "窓口からの頼み");
+}
+
+/// API を直に呼んで分けた会話は、Codex を指しても、元と同じ Claude。始める口は [`only_a_person_at_the_screen_starts_codex`]、
+/// 元が Codex のときは [`a_codex_of_the_user_outlives_a_bot_pause`]。
+#[tokio::test]
+async fn a_fork_stays_on_claude() {
+    let disk = Disk::new("bot-fork");
+    let d = disk.open();
+    let parent = d.start(request("c", 1, None)).unwrap().id;
+    let fork = serde_json::json!({
+        "prompt": "続けて", "idempotency_key": "f", "provider": "codex",
+    });
+    let path = format!("/v2/sessions/{parent}/fork");
+    let made: SessionResponse = read(d.h.post(&path, &fork).await).await;
+    assert_ne!(made.session.id, parent);
+    d.assert_only_claude(&disk, 2, "fork");
+}
+
+/// 利用者の Codex が枠を持っている間も、bot はほかの作業を Claude で始められる。
+#[tokio::test]
+async fn a_codex_of_the_user_does_not_hold_the_bot() {
+    let disk = Disk::new("bot-beside");
+    let d = disk.open();
+    let app = set_up_dot(&d.h, "").await;
+    d.codex("k").await;
+    started_session(&start(&d.h, &app, 2).await);
+    assert_eq!((d.codex_starts(), d.claude_starts()), (1, 1));
+}
+
+/// 始められる Deck でだけ、作業か会話を読んだ bot に、始められるのは利用者だけと伝える。
+#[tokio::test]
+async fn the_bot_is_told_that_only_the_user_starts_codex() {
+    let state = async |app: &Router, sections: Option<&[&str]>| {
+        let arguments = match sections {
+            Some(sections) => serde_json::json!({ "sections": sections }),
+            None => serde_json::json!({}),
+        };
+        let (failed, text) = tool(app, "project-p", "deck_state", arguments.clone()).await;
+        assert!(!failed, "{text}");
+        let (failed, duet) = duet_tool(app, "deck_state", arguments).await;
+        assert!(!failed, "{duet}");
+        [text, duet]
+    };
+    let told = |text: &String| {
+        let shown: serde_json::Value = serde_json::from_str(text).unwrap();
+        shown
+            .get("codex")
+            .map(|note| note.as_str().unwrap().to_owned())
+    };
+    let disk = Disk::new("bot-told");
+    let d = disk.open();
+    let app = set_up_dot(&d.h, "").await;
+    for sections in [
+        None,
+        Some(&["tracks"][..]),
+        Some(&["sessions"]),
+        Some(&["works", "tracks"]),
+    ] {
+        for text in state(&app, sections).await {
+            let note = told(&text).unwrap();
+            assert!(
+                note.contains("始められるのは利用者だけ"),
+                "{sections:?} {note}"
+            );
+        }
+    }
+    let others = [
+        "sources",
+        "projects",
+        "works",
+        "attention",
+        "merge_queue",
+        "pr_reviews",
+        "hosts",
+    ];
+    for text in state(&app, Some(&others)).await {
+        assert_eq!(told(&text), None);
+    }
+
+    // 使えない Deck では、設定のない Deck と1文字も変わらない。
+    for port in [
+        CodexPort::Off,
+        CodexPort::Refused {
+            why: "隔離の確認がない".into(),
+            kind: kinds::APPROVAL_POLICY_REJECTED,
+        },
+    ] {
+        let h = harness_built(MemoryStore::default(), None, true, None);
+        let app = set_up_dot(&h, "").await;
+        crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
+        let before = state(&app, None).await;
+        assert!(before.iter().all(|text| told(text).is_none()));
+        h.service.enable_codex(port);
+        assert_eq!(state(&app, None).await, before);
+    }
+    // 設定を外した後に残りだけがある Deck でも、始められない。
+    let (_guard, h) = Guarded::on("/tmp/ws-work");
+    let app = set_up_dot(&h, "").await;
+    assert!(h.state().await.codex.is_some());
+    assert!(
+        state(&app, None)
+            .await
+            .iter()
+            .all(|text| told(text).is_none())
+    );
 }

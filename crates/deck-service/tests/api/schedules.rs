@@ -157,7 +157,7 @@ async fn add(h: &Harness, command: Option<&str>) {
 const DAY: i64 = 24 * 60 * 60;
 
 /// 定期の処理を回し、動いている回が終わるまで待つ。
-async fn tick(h: &Harness) -> Schedule {
+pub(crate) async fn tick(h: &Harness) -> Schedule {
     h.service.tick_schedules().unwrap();
     settled(h).await
 }
@@ -263,7 +263,7 @@ fn bot_was_told(h: &Harness) -> Vec<String> {
 }
 
 /// 企画に bot を置き、1分後に bot へ頼む予定を作る。
-async fn add_waking(h: &Harness, command: Option<&str>) {
+pub(crate) async fn add_waking(h: &Harness, command: Option<&str>) {
     let project = p();
     let bot = CreateCoordinatorRequest { project };
     h.service.create_coordinator(bot).unwrap();
