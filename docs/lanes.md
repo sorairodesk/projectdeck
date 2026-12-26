@@ -111,7 +111,7 @@ python3 .github/scripts/squash_message.py <PR の番号> --repo sorairodesk/proj
 
 | 区画 | 範囲 |
 |---|---|
-| `agent` | `crates/deck-agent/**`（`dot` に入れたものを除く） |
+| `agent` | `crates/deck-agent/**`（`dot` に入れたものを除く）、`crates/deck-box/**` |
 | `sources` | `crates/deck-sources/**`（GitHub・Slack・Claude Code の会話の取得、Orca の引き継ぎの道具） |
 | `store` | `crates/deck-store/**`（`store.schema` に入れたものを除く）、`crates/deck-service/tests/data_files.rs`（data_dir の名前と写しの一覧の突き合わせ） |
 | `ui` | `crates/deck-ui/**` |

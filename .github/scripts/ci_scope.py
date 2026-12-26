@@ -53,6 +53,8 @@ QUIET_PREFIXES = ("docs/", "apps/", ".github/", "crates/deck-web/a11y-browser/")
 
 WASM = {"deck-api", "deck-pick", "deck-ui", "deck-web"}
 EXPLANATION = {"deck-store", "deck-service"}
+# 本物の `bwrap` で箱を作る試験（tests/real_box.rs）を持つ crate。
+SANDBOX = {"deck-box"}
 
 
 @dataclass
@@ -77,6 +79,7 @@ class Scope:
             "orca": flag("deck-sources" in crates),
             "explanation": flag(crates & EXPLANATION),
             "wasm": flag(crates & WASM),
+            "sandbox": flag(crates & SANDBOX),
             "audit": flag(self.audit),
             # ファイルの名前に改行などがあっても、GITHUB_OUTPUT のほかの値を書き換えないようにする。
             "reason": "".join(c if c.isprintable() else "?" for c in self.reason),

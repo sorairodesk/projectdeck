@@ -773,6 +773,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "deck-box"
+version = "0.1.0"
+
+[[package]]
 name = "deck-cli"
 version = "0.1.0"
 dependencies = [
