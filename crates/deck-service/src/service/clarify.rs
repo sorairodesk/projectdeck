@@ -15,6 +15,10 @@
 //! - `analyzed`：突き合わせた結果。見つけた食い違いの `found`（5行まで）か、食い違いがなかった理由の
 //!   `none`（1行）。`asked`・`none` のどちらとも、単独でも渡せる。
 //!
+//! 似た質問とそろえて、あとから答えが決まり直した問い（`attention_groups.rs`）は、決まった答えのほうを
+//! 入れる。どちらにそろえるかをまだ聞いているときは、待たせずに元の答えで始め、聞いているところだと
+//! 添える（[`Alignment`]）。
+//!
 //! 答えは「作業の前に決めたこと」、食い違いは「作業の前に確かめた食い違い」として、作業セッションへの
 //! 最初の指示の後ろに Deck が足す。dot が指示に写し忘れても、作業セッションには届く。区画の待ちで
 //! 後から始まるときも、足した指示のまま始まる。
@@ -305,12 +309,31 @@ impl Service {
     }
 }
 
-/// `clarify` を確かめて、作業の前に決めたことにする。`attention` は ID から判断待ちを引く
-/// （ないときは `None`）。
+/// 答えの出た問いについて、似た質問への違う答えとのあいだで決まったこと（#270）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Alignment {
+    /// 利用者が、あとからこの答えに決めた。
+    Settled {
+        answer: String,
+        edits: Option<String>,
+    },
+    /// どちらにそろえるかを、利用者に聞いているところ。
+    Asking,
+}
+
+/// `clarify.asked` に渡された問い。
+#[derive(Debug, Clone)]
+pub(super) struct AskedItem {
+    pub(super) item: AttentionItem,
+    pub(super) alignment: Option<Alignment>,
+}
+
+/// `clarify` を確かめて、作業の前に決めたことにする。`attention` は ID から問いを引く（ないときは
+/// `None`）。
 pub(super) fn clarify(
     args: ClarifyArgs,
     coordinator: &CoordinatorId,
-    attention: &dyn Fn(&AttentionId) -> Result<Option<AttentionItem>, ApiError>,
+    attention: &dyn Fn(&AttentionId) -> Result<Option<AskedItem>, ApiError>,
     overnight: &dyn Fn(&AttentionId) -> bool,
 ) -> Result<Clarified, ApiError> {
     if !args.asked.is_empty() && args.none.is_some() {
@@ -352,9 +375,9 @@ pub(super) fn clarify(
                         id.0
                     )));
                 }
-                let item =
+                let AskedItem { item, alignment } =
                     attention(id)?.ok_or_else(|| invalid(format!("{} という問いはない", id.0)))?;
-                lines.push(decided_line(&item, overnight(id))?);
+                lines.push(decided_line(&item, alignment, overnight(id))?);
             }
             Some(Asked::Decided(lines))
         }
@@ -409,8 +432,22 @@ fn question(item: &AttentionItem) -> String {
 /// `ask_user` が問いの後ろに足す、選択肢ごとの影響の一覧の見出し（`dot_questions.rs`）。
 pub(super) const IMPACTS_HEADING: &str = "\n\n選択肢ごとの影響:";
 
+/// 答えに、添えた直してほしいことを付ける。
+fn with_edits(answer: String, edits: Option<&str>) -> String {
+    let edits = edits.map(one_line).unwrap_or_default();
+    if edits.is_empty() {
+        answer
+    } else {
+        format!("{answer}（直してほしいこと：{edits}）")
+    }
+}
+
 /// 答えの出た問い1つを「問い → 答え（誰が決めたか）」の1行にする。
-fn decided_line(item: &AttentionItem, overnight: bool) -> Result<String, ApiError> {
+fn decided_line(
+    item: &AttentionItem,
+    alignment: Option<Alignment>,
+    overnight: bool,
+) -> Result<String, ApiError> {
     let ask = question(item);
     if item.status == AttentionStatus::Open {
         return Err(conflict(format!(
@@ -429,12 +466,7 @@ fn decided_line(item: &AttentionItem, overnight: bool) -> Result<String, ApiErro
             if picked.is_empty() || picked.len() != choice.indexes.len() {
                 return Err(conflict(format!("問い「{ask}」の答えが読めない")));
             }
-            let mut answer = picked.join("、");
-            let edits = choice.edits.as_deref().map(one_line).unwrap_or_default();
-            if !edits.is_empty() {
-                answer = format!("{answer}（直してほしいこと：{edits}）");
-            }
-            answer
+            with_edits(picked.join("、"), choice.edits.as_deref())
         }
         Some(AttentionAnswer::Text(text)) if !text.text.trim().is_empty() => one_line(&text.text),
         _ => {
@@ -444,13 +476,33 @@ fn decided_line(item: &AttentionItem, overnight: bool) -> Result<String, ApiErro
             )));
         }
     };
+    if let Some(Alignment::Settled {
+        answer: settled,
+        edits,
+    }) = &alignment
+    {
+        let settled = with_edits(one_line(settled), edits.as_deref());
+        let first = match settled == answer {
+            true => String::new(),
+            false => format!("。はじめの答えは {answer}"),
+        };
+        return Ok(format!(
+            "{ask} → {settled}（利用者が、似た質問とそろえて決めた{first}）"
+        ));
+    }
     let by = match (&item.resolution, &item.answer) {
         (Some(AttentionResolution::Expired), _) => "期限までに答えがなく、推す案",
         _ if overnight => "おやすみモードで、推す案",
         (_, Some(AttentionAnswer::Text(_))) => "利用者が答えた",
         _ => "利用者が選んだ",
     };
-    Ok(format!("{ask} → {answer}（{by}）"))
+    let asking = match alignment {
+        Some(Alignment::Asking) => {
+            "。似た質問に違う答えが出ていて、どちらにそろえるかを利用者に聞いているところ"
+        }
+        _ => "",
+    };
+    Ok(format!("{ask} → {answer}（{by}{asking}）"))
 }
 
 #[cfg(test)]
@@ -480,6 +532,14 @@ mod tests {
         item
     }
 
+    /// 似た質問との食い違いのない問い。
+    fn plain(item: AttentionItem) -> AskedItem {
+        AskedItem {
+            item,
+            alignment: None,
+        }
+    }
+
     fn mine(n: u32) -> AttentionId {
         AttentionId(format!("{}{n}", ask_id_head(&coordinator())))
     }
@@ -503,7 +563,7 @@ mod tests {
         clarify(
             args,
             &coordinator(),
-            &|id| Ok(items.iter().find(|i| &i.id == id).cloned()),
+            &|id| Ok(items.iter().find(|i| &i.id == id).cloned().map(plain)),
             &|_| false,
         )
     }
@@ -549,12 +609,37 @@ mod tests {
         let night = ask(&mine(2).0, AttentionStatus::Answered, Some(choice(0)));
         let args: ClarifyArgs =
             serde_json::from_value(serde_json::json!({"asked": [mine(2)]})).unwrap();
-        let decided = clarify(args, &coordinator(), &|_| Ok(Some(night.clone())), &|_| {
-            true
-        })
+        let decided = clarify(
+            args,
+            &coordinator(),
+            &|_| Ok(Some(plain(night.clone()))),
+            &|_| true,
+        )
         .unwrap();
         assert!(
             matches!(&decided.asked, Some(Asked::Decided(lines)) if lines[0].ends_with("（おやすみモードで、推す案）"))
+        );
+    }
+
+    #[test]
+    fn a_settled_answer_carries_its_edits_and_the_first_answer_once() {
+        let line = |first: u32, edits: Option<&str>| {
+            let item = ask(&mine(1).0, AttentionStatus::Answered, Some(choice(first)));
+            let settled = Alignment::Settled {
+                answer: "名前順".into(),
+                edits: edits.map(Into::into),
+            };
+            decided_line(&item, Some(settled), true).unwrap()
+        };
+        assert_eq!(
+            line(0, Some("大文字と\n小文字は分けない")),
+            "一覧の並びはどうする？ → 名前順（直してほしいこと：大文字と 小文字は分けない）\
+             （利用者が、似た質問とそろえて決めた。はじめの答えは 新しい順）"
+        );
+        // 同じ答えに決まったときは、はじめの答えをくり返さない。
+        assert_eq!(
+            line(1, None),
+            "一覧の並びはどうする？ → 名前順（利用者が、似た質問とそろえて決めた）"
         );
     }
 

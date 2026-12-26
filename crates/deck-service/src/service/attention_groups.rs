@@ -33,7 +33,8 @@
 //! ## 決まったあと
 //!
 //! Deck は閉じた答えを書き換えない。変わる側の質問をした bot には決まった答えを知らせ、クラウドの
-//! エージェントには `get_answers` の `settled` で返す。利用者が3つの案でなく文章で答えたら、その文を両方の
+//! エージェントには `get_answers` の `settled` で返す。閉じた質問から作業の指示を作るとき（`clarify.asked`）も、
+//! 決まった答えを入れる（[`Service::alignment`]）。利用者が3つの案でなく文章で答えたら、その文を両方の
 //! 相手に伝える（[`settled`]）。もう進んだ作業を戻すかは、頼んだ側が利用者に聞く。
 //!
 //! この判断待ちには期限を付けない（`hold`）。窓口とおやすみモードの線（`cloud/answer_line.rs`）には
@@ -1159,20 +1160,41 @@ impl Service {
     /// クラウドの質問 `id` の答えが、似た質問とそろえて変わっていれば、決まった答え（`get_answers` の
     /// `settled`）。
     pub(super) fn settled_answer(&self, inner: &Inner, id: &AttentionId) -> Option<Value> {
+        let settled = self.settled_for(inner, id)?;
+        Some(json!({
+            "answer": settled.answer,
+            "edits": settled.edits,
+            "decided_at": settled.decided_at,
+        }))
+    }
+
+    /// 質問 `id` の答えが、似た質問とそろえて変わっていれば、決まった答え。
+    fn settled_for(&self, inner: &Inner, id: &AttentionId) -> Option<Settled> {
         let groups = lock(&self.attention_groups);
         groups.file.conflicts.iter().rev().find_map(|conflict| {
             if !conflict.has(id) {
                 return None;
             }
-            let settled = settled(inner, conflict)?;
-            settled.changed.contains(id).then(|| {
-                json!({
-                    "answer": settled.answer,
-                    "edits": settled.edits,
-                    "decided_at": settled.decided_at,
-                })
-            })
+            settled(inner, conflict).filter(|settled| settled.changed.contains(id))
         })
+    }
+
+    /// 答えの出た質問 `id` を作業の指示に入れるときに、もとの答えのほかに見るもの（`clarify.rs`）。
+    pub(super) fn alignment(&self, inner: &Inner, id: &AttentionId) -> Option<clarify::Alignment> {
+        if let Some(settled) = self.settled_for(inner, id) {
+            return Some(clarify::Alignment::Settled {
+                answer: settled.answer,
+                edits: settled.edits,
+            });
+        }
+        let groups = lock(&self.attention_groups);
+        let asking = groups.file.conflicts.iter().any(|conflict| {
+            // `after` のものには、決まったことを伝えない。
+            conflict.has(id)
+                && !conflict.after.contains(id)
+                && state_of(inner, conflict) == Some(AnswerConflictState::Open)
+        });
+        asking.then_some(clarify::Alignment::Asking)
     }
 
     /// `POST /v2/attention/groups`：組にまとめて送った答えを、1件の記録に残す。
