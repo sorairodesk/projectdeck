@@ -629,7 +629,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
             <p class="hint">
                 "この企画は外してあります。同じリポジトリを"
                 <a href=route::NEW_PROJECT_HREF>"企画を足す画面"</a>
-                "で足し直すと、続きになります。設定のファイルの企画が同じリポジトリを使っている間は、足し直せません。"
+                "で足し直すと、続きになります。ほかの企画が同じリポジトリを使っている間は、足し直せません。"
             </p>
         }
         .into_any(),
@@ -638,7 +638,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
             <div class="actions"><button type="button" disabled=true>"この企画を外す"</button></div>
         }
         .into_any(),
-        Some(open @ (Removal::Open | Removal::Unused(_))) => view! {
+        Some(open @ (Removal::Open | Removal::Unused(_))) => { let unused = matches!(open, Removal::Unused(_)); view! {
             {match open {
                 Removal::Unused(why) => Some(view! { <p class="hint">{format!("画面から足した企画ですが、いまは使っていません：{why}")}</p> }),
                 _ => None,
@@ -646,7 +646,10 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
             <ul class="hint add-project-notes">
                 <li>"止まるもの：Issue と PR の取得、bot と会話への知らせ、新しい作業の開始。順番待ちの開始は取り下げます。"</li>
                 <li>"残るもの：Track、書類、会話、手元の clone、GitHub のリポジトリ。"</li>
-                <li>"同じリポジトリを足し直すと、続きになります。"</li>
+                <li>
+                    "同じリポジトリを足し直すと、続きになります。"
+                    {unused.then_some("ほかの企画が同じリポジトリを使っている間は、足し直せません。")}
+                </li>
             </ul>
             <div class="actions">
                 <Show
@@ -665,7 +668,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
                         class="danger"
                         data-ui="remove-project-confirm"
                         // ダブルクリックの2つ目と、Enter の押し続けは、確かめを読んでいないので数えない。
-                        on:keydown=move |ev| if ev.repeat() { ev.prevent_default() }
+                        on:keydown=move |ev| if ev.repeat() && ev.key() == "Enter" { ev.prevent_default() }
                         on:click=click_fn(move |ev| if ev.detail() <= 1 { remove() })
                     >
                         {move || if busy.get() { "外しています…" } else { "もう一度押すと外します" }}
@@ -674,7 +677,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
                 </Show>
             </div>
         }
-        .into_any(),
+        .into_any() }
     }
     };
     let place = memo(move |_| {
