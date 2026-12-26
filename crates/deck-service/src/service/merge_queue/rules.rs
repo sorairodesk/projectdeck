@@ -334,10 +334,11 @@ mod tests {
         );
     }
 
-    /// 待たずに始めたリファクタの予約は、merge の順番でも待たない。待つと、予約は区画を待つので両方が
-    /// 止まる（#845）。外で進めているリファクタと、ふつうの前の Track は待つ。
+    /// 同じ区画のまだ始めていない前の Track は、先に始めた作業の PR では待たない。待つと、前の Track は区画を待つので
+    /// 両方が止まる。リファクタの予約（#845）も、利用者が前に置いたふつうの Track も同じ（#1808。置いた順番より先に
+    /// merge される）。外で進めているもの、もう始めたもの、区画の違うものは待つ。
     #[test]
-    fn a_pr_does_not_wait_for_a_reservation_that_waits_for_it() {
+    fn a_pr_does_not_wait_for_an_unstarted_track_that_waits_for_its_lane() {
         let mut refactor = track("r", 1, &[], Column::Idea);
         refactor.tags = vec![Tag("refactor".into())];
         refactor.lanes = vec!["api".into()];
@@ -358,15 +359,29 @@ mod tests {
         };
         let own = pr(20, "", &[]);
         let wait = |s: &StoredState| wait_reason(s, &repo(), &own, std::slice::from_ref(&own));
-        for column in [Column::Idea, Column::Todo] {
-            state.tracks[0].column = column;
-            assert_eq!(wait(&state), None, "{column:?}");
+        let waits = |s: &StoredState| wait(s).is_some_and(|why| why.contains("Track r"));
+        for refactor in [true, false] {
+            if !refactor {
+                state.tracks[0].tags.clear();
+            }
+            for column in [Column::Idea, Column::Todo] {
+                state.tracks[0].column = column;
+                assert_eq!(wait(&state), None, "{refactor} {column:?}");
+            }
+            for column in [Column::InProgress, Column::Preview] {
+                state.tracks[0].column = column;
+                assert!(waits(&state), "外で進めている: {refactor} {column:?}");
+            }
         }
-        state.tracks[0].column = Column::InProgress;
-        assert!(wait(&state).unwrap().contains("Track r"));
         state.tracks[0].column = Column::Todo;
-        state.tracks[0].tags.clear();
-        assert!(wait(&state).unwrap().contains("Track r"));
+        state.tracks[0].lanes = vec!["web".into()];
+        assert!(waits(&state), "区画が違う");
+        state.tracks[0].lanes = vec!["api".into()];
+        state.bindings.push(WorkBinding {
+            target: BindingTarget::Track(TrackId("r".into())),
+            session: SessionId("r1".into()),
+        });
+        assert!(waits(&state), "もう始めた");
     }
 
     #[test]
