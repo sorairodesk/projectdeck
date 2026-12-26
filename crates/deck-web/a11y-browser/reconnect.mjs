@@ -80,15 +80,28 @@ async function main() {
     return (await res.json()).thread;
   }
 
+  /// 出来事のストリームがつながった回数。
+  const opened = (page) => page.evaluate(() => window.streamsOpened);
+
   /// `route` の画面を開いて、つながるまで待つ。`gets` に、届いた取得のパスを順に残す。
   async function open(route, { saver = false } = {}) {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce", locale: "ja-JP" });
     if (saver) await context.addInitScript(() => localStorage.setItem("deck-web.data-mode", "saver"));
+    // つながった（`open`）回数を数える。要求を出しただけでは、つながったとは限らない。
+    await context.addInitScript(() => {
+      window.streamsOpened = 0;
+      window.EventSource = class extends window.EventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener("open", () => (window.streamsOpened += 1));
+        }
+      };
+    });
     const page = await context.newPage();
     page.setDefaultTimeout(30_000);
     const errors = [];
     const gets = [];
-    const now = { refuse: 0, streams: 0, anchored: null };
+    const now = { refuse: 0, anchored: null };
     page.on("pageerror", (error) => errors.push(String(error)));
     page.on("request", (request) => {
       if (request.method() === "GET") gets.push(new URL(request.url()).pathname);
@@ -98,7 +111,6 @@ async function main() {
         now.refuse -= 1;
         return at.fulfill({ status: 503, body: "" });
       }
-      now.streams += 1;
       return at.continue();
     });
     // 見本の会話には発言がないので、起点にする発言を1つ置く。
@@ -124,7 +136,7 @@ async function main() {
     });
     await page.goto(`${base}/web/?theme=dark${route}`);
     await page.locator("[data-ui]").first().waitFor({ state: "attached" });
-    await until(() => now.streams > 0, "出来事のストリームが開いた");
+    await until(async () => (await opened(page)) > 0, "つながった");
     await page.waitForTimeout(CALM_MS);
     return { page, context, errors, gets, now };
   }
@@ -150,9 +162,9 @@ async function main() {
     await at.page.waitForTimeout(1_500);
     const during = at.gets.slice();
     at.gets.length = 0;
-    const streams = at.now.streams;
+    const before = await opened(at.page);
     line.join();
-    await until(() => at.now.streams > streams, "つながり直した");
+    await until(async () => (await opened(at.page)) > before, "つながり直した");
     return { during, result };
   }
 
@@ -218,6 +230,16 @@ async function main() {
       await at.page.locator('[data-ui="thread-list"]', { hasText: "一覧に出る相談" }).waitFor();
       await at.page.waitForTimeout(CALM_MS);
       assert.equal(await at.page.locator("main .notice-error").count(), 0, "失敗の知らせが残った");
+      assert.equal(count(at, list), 1, "1回のつながり直しで、一覧を1度だけ取り直す");
+      await finish(at);
+    },
+    async "続きの出来事を受け直せたら、何件届いても1度だけ取り直す"() {
+      const at = await open(`#/projects/${PROJECT}/threads`);
+      await drop(at, false, async () => {
+        for (const n of [1, 2, 3, 4]) await thread(`続けて作った相談 ${n}`);
+      });
+      await at.page.locator('[data-ui="thread-list"]', { hasText: "続けて作った相談 4" }).waitFor();
+      await at.page.waitForTimeout(CALM_MS);
       assert.equal(count(at, list), 1, "1回のつながり直しで、一覧を1度だけ取り直す");
       await finish(at);
     },

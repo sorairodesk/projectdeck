@@ -39,11 +39,12 @@ pub struct Shared {
     pub connect_now: RwSignal<u32>,
     /// 通信量のモード。変えるのは [`choose_mode`] だけ（保存も一緒に行う）。
     pub mode: RwSignal<ModeState>,
-    /// スレッドの出来事が届くたびに増える。出来事の続きを受けられず全体を取り直したときも、抜けた分があるので
-    /// 1回増える。スレッドの一覧と画面、会話の発言の下の「スレッド N件」が、取り直すきっかけに使う。
+    /// スレッドの出来事が届いたら増える（続けて届いた分は1回にまとめる）。全体を取り直したとき（切れたときのほか、
+    /// 全体を読み直す決まりの出来事が届いたとき）も、抜けた分があるかもしれないので1回増える。スレッドの一覧と画面、
+    /// 会話の発言の下の「スレッド N件」、進捗の画面が、取り直すきっかけに使う。
     pub thread_events: RwSignal<u32>,
-    /// 切れたあと、つながり直した回数。切れたときには増えない。失敗したままの取得をやり直すきっかけに使う
-    /// （`view::load::load_again`）。
+    /// 切れたあと、つながり直した回数。切れたときには増えない。失敗したままの取得（`view::load::load_again`）の
+    /// ほか、スレッドの会話と bot の一覧が、取り直すきっかけに使う。
     pub recovered: RwSignal<u32>,
     /// 開いている会話。会話の画面が開き、ストリームの出来事で中身が増える。
     pub chat: RwSignal<Chat>,
@@ -140,8 +141,7 @@ impl Liveness {
         self.catch_up.borrow_mut().lost();
     }
 
-    /// つながって落ち着いたら、抜けた分と失敗したままの取得の読み直しを画面に頼む。2つの印は続けて進めるので、
-    /// 両方を見る画面も1回で済む。
+    /// 頼む読み直しがあれば、画面に頼む。2つの印は続けて進めるので、両方を見る画面も1回で済む。
     fn reread(&self, shared: Shared) {
         let Some(reread) = self.catch_up.borrow_mut().take(browser::now_ms()) else {
             return;
@@ -149,7 +149,7 @@ impl Liveness {
         if reread.lost {
             shared.recovered.update(|n| *n = n.wrapping_add(1));
         }
-        if reread.resynced {
+        if reread.threads {
             shared.thread_events.update(|n| *n = n.wrapping_add(1));
         }
     }
@@ -391,7 +391,8 @@ fn on_notice(
                     | DeckEvent::ThreadPostDraftUpdated(_)
                     | DeckEvent::ThreadSessionStarted(_)
             ) {
-                shared.thread_events.update(|n| *n = n.wrapping_add(1));
+                liveness.catch_up.borrow_mut().thread_event();
+                liveness.reread(shared);
             }
             // 途中経過の文字は版を進めずに届くので、版を見る前に渡す。
             shared.chat.maybe_update(|chat| chat.apply(&event.event));
