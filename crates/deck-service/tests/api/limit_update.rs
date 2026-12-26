@@ -823,7 +823,15 @@ async fn only_notices_that_leave_the_work_going_ask_to_go_on() {
         // PR の知らせは、同じ Track で動いているほうへ行くので、写真の頼みで確かめる。
         set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "say").await;
         let say = json!({ "session": id, "text": PHOTOS });
-        written(&mcp_router(h.service.clone()), "send_to_session", say).await;
+        let said = written(&mcp_router(h.service.clone()), "send_to_session", say).await;
+        // 採用を取り消した作業には、「自動」でも利用者が許可してから届く（#1636）。
+        if case == "Idea" {
+            assert_eq!(said["status"], "awaiting_approval", "{said}");
+            assert_eq!(sent_to(&h, &id, PHOTOS), 0);
+            let ask = AttentionId(said["attention"].as_str().unwrap().into());
+            let allowed = answer(&h, &ask, allow(), "allow").await;
+            assert_eq!(allowed.status(), StatusCode::OK);
+        }
         assert_eq!(sent_to(&h, &id, PHOTOS), 1, "{case}");
         assert_eq!(told(&h, photos_too), 0, "{case}");
     }
