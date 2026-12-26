@@ -449,6 +449,14 @@ impl StartWaits {
         asked.or_else(|| Some(&self.mark_of(track)?.work))
     }
 
+    /// `track` の控えに残っている Issue。[`Self::own_work`] と違い、指示が変わっていても、今もつないであれば返す。
+    pub(super) fn kept_work(&self, track: &Track) -> Option<&WorkRef> {
+        let kept = self.tracks.get(&track.id)?;
+        let asked = kept.asked.as_ref().and_then(|asked| asked.work.as_ref());
+        let marked = kept.mark.as_ref().map(|mark| &mark.work);
+        asked.or(marked).filter(|work| linked(track, work))
+    }
+
     /// `track` の `work` を `prompt` で始める待ちに、効いている印。
     pub(super) fn marked(
         &self,
@@ -661,6 +669,44 @@ mod tests {
                 assert_eq!(waits.marked(&t, &work(1), None), left, "{to} {archived}");
             }
         }
+    }
+
+    /// bot の頼みは、別の Issue に付けた利用者の印を外す。指示が変わっても、つないでいる間は Issue を覚えている。前の版の
+    /// 名前（`unasked`）で残した頼みも読む（#1848）。
+    #[test]
+    fn an_ask_takes_over_the_mark_and_keeps_its_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(START_WAITS_FILE);
+        let mut waits = StartWaits::open(path.clone());
+        let auto = |prompt: &str, issues: &[u32]| -> Track {
+            let links = issues.iter().map(|n| {
+                let item = GitHubItem::new(work(0).repo, IssueNumber(*n));
+                serde_json::json!({ "item": TrackItem::Issue(item), "origin": "auto" })
+            });
+            serde_json::from_value(serde_json::json!({
+                "id": "t", "project": "p", "title": "t", "column": "todo", "tags": [],
+                "links": links.collect::<Vec<_>>(), "created_at": at(0), "updated_at": at(0),
+                "auto_start": { "prompt": prompt },
+            }))
+            .unwrap()
+        };
+        let t = track("t");
+        let asked = auto("頼み", &[1, 3]);
+        for (issue, left) in [(3, Some(MarkedBy::UserSet)), (1, None)] {
+            waits.mark(&t, MarkedBy::UserSet, &work(issue), Some("頼み"), true);
+            waits.set_asked(&asked, &work(3), None);
+            let marked = waits.marked(&t, &work(issue), Some("頼み"));
+            assert_eq!(marked, left, "#{issue}");
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"asked\""), "{text}");
+        fs::write(&path, text.replace("\"asked\"", "\"unasked\"")).unwrap();
+        let waits = StartWaits::open(path);
+        assert_eq!(waits.own_work(&asked), Some(&work(3)));
+        let edited = auto("直した頼み", &[1, 3]);
+        assert_eq!(waits.own_work(&edited), None);
+        assert_eq!(waits.kept_work(&edited), Some(&work(3)));
+        assert_eq!(waits.kept_work(&auto("直した頼み", &[1])), None);
     }
 
     /// 1回の見回りの変わり目は、まとめて1回書く。

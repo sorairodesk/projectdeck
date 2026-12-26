@@ -22,7 +22,7 @@ use super::executor_guard::is_guard_refusal;
 use super::start_gate::start_order;
 use super::start_log::{StartEvent, StartVia};
 use super::start_queue::START_AT_ONCE;
-use super::start_waits::MarkedBy;
+use super::start_waits::{MarkedBy, WaitedBy};
 use super::{Service, lane_lock, lock, merge_queue, track_order};
 
 /// 企画と、頼みで決めた端末。
@@ -309,7 +309,12 @@ impl Service {
             let mut tracks = tracks.unwrap_or_default().into_iter();
             tracks.any(|other| other.id == track.id && waits_auto(&other))
         };
-        let waited = lock(&self.start_waits).finish(&track.id, goes_on, self.clock.now());
+        // 同じ Track の別の Issue の作業がまだ順番を待っていれば、控えはその待ちのもの（#1848）。
+        let beside = via != StartVia::Auto && lock(&self.start_queue).contains(&track.id);
+        let waited = match beside {
+            true => WaitedBy::new(),
+            false => lock(&self.start_waits).finish(&track.id, goes_on, self.clock.now()),
+        };
         let what = StartEvent::Started {
             via: Some(via),
             session: session.clone(),
@@ -365,7 +370,8 @@ impl Service {
     }
 
     /// `track` に書いた自動の開始の設定に、利用者が決めた印を付ける。自動の開始を待たない設定なら印を外す。書いたあとに
-    /// 設定が変わっていれば（再送など）、何もしない。`work` を省くと、始める Issue（bot が頼んだもの、なければつないだ最初のもの）に結ぶ。
+    /// 設定が変わっていれば（再送など）、何もしない。`work` を省くと、始める Issue（待っていたもの、なければつないだ最初のもの）に結ぶ。
+    /// 指示を直しても、待っていた Issue は変えない（#1848）。
     pub(super) fn mark_start(&self, track: &Track, by: MarkedBy, work: Option<&WorkRef>) {
         let id = &track.id;
         let state = match lock(&self.inner).store.state() {
@@ -393,7 +399,7 @@ impl Service {
         }
         let work = work
             .cloned()
-            .or_else(|| waits.own_work(found).cloned())
+            .or_else(|| waits.kept_work(found).cloned())
             .or_else(|| track_order::work_of(found, &state));
         let prompt = found.auto_start.as_ref();
         let prompt = prompt.and_then(|auto| auto.prompt.as_deref());
