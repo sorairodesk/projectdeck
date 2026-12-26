@@ -161,8 +161,13 @@ fn if_match_holds(header: &str, current: &str) -> bool {
     header.trim() == "*" || strong_tags(header).is_some_and(|tags| tags.contains(&current))
 }
 
+/// entity-tag の引用符の中に使える文字か（RFC 9110 の `etagc`。空白・タブ・制御文字・`"` は使えない）。
+fn is_etag_char(c: char) -> bool {
+    matches!(c, '!' | '#'..='~') || !c.is_ascii()
+}
+
 /// entity-tag のリストから、強いタグ（引用符を含む）を取り出す。引用符の中のカンマは区切りにせず、空の要素は
-/// 読み飛ばす。形が崩れていれば `None`。
+/// 読み飛ばす。形が崩れていれば（引用符の中に使えない文字があるタグを含む）`None`。
 fn strong_tags(header: &str) -> Option<Vec<&str>> {
     let mut tags = Vec::new();
     let mut rest = header.trim();
@@ -173,9 +178,12 @@ fn strong_tags(header: &str) -> Option<Vec<&str>> {
         }
         let weak = rest.strip_prefix("W/");
         let quoted = weak.unwrap_or(rest);
-        let opaque_len = quoted.strip_prefix('"')?.find('"')?;
+        let (opaque, _) = quoted.strip_prefix('"')?.split_once('"')?;
+        if !opaque.chars().all(is_etag_char) {
+            return None;
+        }
         // 前後の引用符の2バイトを足す。
-        let (tag, after) = quoted.split_at(opaque_len + 2);
+        let (tag, after) = quoted.split_at(opaque.len() + 2);
         if weak.is_none() {
             tags.push(tag);
         }
@@ -310,16 +318,24 @@ impl Service {
             .store(connected, Ordering::SeqCst);
     }
 
+    /// 日次を数える日の境に使う、サービスの PC の時差。`date` コマンドを待つことがあるので、`runtime`・`inner` の
+    /// ロックを取る前に呼ぶ（#783）。
+    fn pressure_day_offset(&self) -> i32 {
+        let now = self.clock.now();
+        lock(&self.attention_digest).offset(now)
+    }
+
     /// 企画の実測。既存の開始ゲートと同じ企画帰属・除外規則で未解決を数え、日次は #764 のサービスの PC の
-    /// 固定オフセットの日で数える。旧日分の埋め戻しも、欠測の0扱いもしない。
+    /// 固定オフセットの日で数える。旧日分の埋め戻しも、欠測の0扱いもしない。`offset` は
+    /// [`Self::pressure_day_offset`] で先に読んだもの。
     pub(super) fn measure_pressure(
         &self,
         state: &StoredState,
         closed: &[AttentionItem],
         project: &ProjectId,
         now: Timestamp,
+        offset: i32,
     ) -> Measured {
-        let offset = lock(&self.attention_digest).offset(now);
         let today = day_start(now, offset);
         let end = Timestamp::from_unix_secs(today.unix_secs() + 86_400).unwrap_or(now);
         let complete = |value: u64, unit| MetricReading::complete(value, unit, now);
@@ -672,11 +688,12 @@ impl Service {
         project: &ProjectId,
     ) -> Result<AttentionPressureResponse, PressureFailure> {
         principal.require_view(project)?;
+        let offset = self.pressure_day_offset();
         let (state, closed, record) = self.read_pressure_view(project)?;
         Self::known_project(&state, project)?;
         let now = self.clock.now();
         let record = record.unwrap_or_default();
-        let measured = self.measure_pressure(&state, &closed, project, now);
+        let measured = self.measure_pressure(&state, &closed, project, now, offset);
         let hold_limit = effective_hold_limit(&state, project);
         let mut shown = detected_record(&record, hold_limit).unwrap_or(record);
         shown.since = next_since(&shown, hold_limit, measured.admission, now);
@@ -728,6 +745,7 @@ impl Service {
         request: SetPressurePolicyRequest,
     ) -> Result<PressureReply, PressureFailure> {
         principal.require_manage(project)?;
+        let offset = self.pressure_day_offset();
         let _writes = lock(&self.runtime);
         let mut inner = lock(&self.inner);
         let state = inner.store.state().map_err(store)?;
@@ -813,7 +831,7 @@ impl Service {
             .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)
             .map_err(store)?;
         let now = self.clock.now();
-        let measured = self.measure_pressure(&state, &closed, project, now);
+        let measured = self.measure_pressure(&state, &closed, project, now, offset);
         next.since = next_since(&next, hold_limit, measured.admission, now);
 
         let response = Self::pressure_response(
@@ -1319,6 +1337,10 @@ mod tests {
             ", ,\"old\",, \"pp-1\" ,",
             "\"old\"\t,\t\"pp-1\"",
             "W/\"old\",\"pp-1\"",
+            // 引用符の中で使える文字の両端（`!`・`#`・`~`）と、空のタグ、ASCII の外の文字。
+            "\"!#~\", \"pp-1\"",
+            "\"\", \"pp-1\"",
+            "\"é\", \"pp-1\"",
         ] {
             assert!(if_match_holds(header, current), "一致する: {header}");
         }
@@ -1342,8 +1364,45 @@ mod tests {
             "\"pp-1\" \"old\"",
             "\"pp-1\", W/",
             "w/\"old\", \"pp-1\"",
+            // 引用符の中に使えない文字（空白・タブ・制御文字）があるタグも、崩れた形として扱う。
+            "\"o ld\", \"pp-1\"",
+            "\"pp-1\", \"o ld\"",
+            "\" old\", \"pp-1\"",
+            "\"old \", \"pp-1\"",
+            "\"o\tld\", \"pp-1\"",
+            "\"o\u{7f}ld\", \"pp-1\"",
+            "W/\"o ld\", \"pp-1\"",
         ] {
             assert!(!if_match_holds(header, current), "一致しない: {header}");
         }
+    }
+    #[test]
+    fn a_policy_put_reads_the_utc_offset_before_it_takes_the_store_locks() {
+        let home = tempfile::tempdir().unwrap();
+        let service = crate::service::checkpoints::tests::service(home.path());
+        let offset_was_read = || lock(&service.attention_digest).read_offset_at().is_some();
+        assert!(!offset_was_read());
+        std::thread::scope(|threads| {
+            // 保存先のロックを持ったままにする。時差を調べるのがロックのあとなら、PUT は時差まで進めない。
+            let runtime = lock(&service.runtime);
+            let inner = lock(&service.inner);
+            let put = threads.spawn(|| {
+                service.set_pressure_policy(
+                    &Principal::human("local"),
+                    &ProjectId("p".into()),
+                    None,
+                    SetPressurePolicyRequest::new(Mode::Observe, "k"),
+                )
+            });
+            let start = std::time::Instant::now();
+            while !offset_was_read() && start.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let read = offset_was_read();
+            drop(inner);
+            drop(runtime);
+            assert!(put.join().unwrap().is_err(), "企画がないので断る");
+            assert!(read, "ロックを待つ前に時差を調べ終えている");
+        });
     }
 }
