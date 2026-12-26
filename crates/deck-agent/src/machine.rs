@@ -520,7 +520,7 @@ impl Machine {
                 )
             }
             PermissionDecision::Deny { message } | PermissionDecision::Expire { message } => (
-                json!({ "behavior": "deny", "message": message }),
+                deny_response(&message),
                 AttentionAnswer::Deny(DenyAnswer { message }),
             ),
         };
@@ -1325,10 +1325,8 @@ impl Machine {
             None
         };
         if let Some(message) = refusal {
-            out.replies.push(control_success(
-                request_id,
-                json!({ "behavior": "deny", "message": message }),
-            ));
+            out.replies
+                .push(control_success(request_id, deny_response(message)));
             return;
         }
 
@@ -1410,7 +1408,7 @@ impl Machine {
                     )
                 });
                 Some((
-                    json!({ "behavior": "deny", "message": message }),
+                    deny_response(&message),
                     AttentionAnswer::Deny(DenyAnswer { message }),
                 ))
             }
@@ -1642,6 +1640,20 @@ fn session_rules(suggestions: &[Value]) -> Vec<Value> {
             rule
         })
         .collect()
+}
+
+/// 理由を書かずに断ったときに、CLI へ返す文。
+const DENIED_WITHOUT_REASON: &str = "利用者がこの操作を断りました（理由は書かれていません）。同じ操作をそのまま繰り返さないでください。";
+
+/// 権限の確認を断る答え。CLI は `message` をそのまま失敗の `tool_result` の中身にして会話に残す。空だと、API が
+/// 「`is_error` の `tool_result` は空にできない」と断り、その会話は以後どの発言にも同じエラーしか返さない。
+/// 理由がなければ、ここで文を入れる（答えの記録は、利用者が送ったまま残す）。
+fn deny_response(message: &str) -> Value {
+    let message = match message.trim() {
+        "" => DENIED_WITHOUT_REASON,
+        _ => message,
+    };
+    json!({ "behavior": "deny", "message": message })
 }
 
 fn control_success(request_id: &str, response: Value) -> String {

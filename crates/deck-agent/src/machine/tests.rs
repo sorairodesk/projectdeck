@@ -491,6 +491,32 @@ fn permission_deny_and_cancel() {
         if r.status == AttentionStatus::Dismissed));
 }
 
+/// 空の `message` は、CLI が空の失敗の `tool_result` として会話に残し、その会話が以後ずっと API に断られる。
+#[test]
+fn denying_without_a_reason_never_sends_an_empty_message() {
+    let mut machine = machine();
+    send(&mut machine, "touch", "t1");
+    let decisions: [fn(String) -> PermissionDecision; 2] = [
+        |message| PermissionDecision::Deny { message },
+        |message| PermissionDecision::Expire { message },
+    ];
+    for (n, decision) in decisions.into_iter().enumerate() {
+        for (m, blank) in ["", " \n\t", "\u{3000}"].into_iter().enumerate() {
+            let id = format!("req-{n}-{m}");
+            feed(&mut machine, can_use_tool(&id, "Bash"));
+            let out = machine
+                .answer_permission(&id, decision(blank.into()), now())
+                .unwrap();
+            let response = reply(&out)["response"]["response"].clone();
+            assert_eq!(response["behavior"], "deny");
+            assert_eq!(response["message"], DENIED_WITHOUT_REASON);
+            // 答えの記録には、送られたままを残す（画面は「拒否」とだけ出す）。
+            assert!(matches!(&out.events[0], DeckEvent::AttentionResolved(r)
+                if matches!(&r.answer, Some(AttentionAnswer::Deny(d)) if d.message == blank)));
+        }
+    }
+}
+
 #[test]
 fn chat_session_and_questions_are_denied_without_asking() {
     for (mut machine, tool) in [
