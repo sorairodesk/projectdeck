@@ -116,6 +116,9 @@ pub struct AttentionGroupLog {
     pub conflicts: Vec<AnswerConflict>,
 }
 
+/// 画面に出す前に伏せた所の印の頭。後ろに種類が続く（deck-service の `redact`）。
+pub const REDACTED_HEAD: &str = "[伏字";
+
 /// 食い違いを見る、前の答えの古さの上限（秒）。
 pub const EARLIER_ANSWER_SECS: i64 = 24 * 60 * 60;
 
@@ -258,8 +261,8 @@ pub fn groups(items: &[&AttentionItem]) -> Vec<MergeGroup> {
 
 /// `from` への答えを、`to` にも同じ答えとして送れるか。送れないときは、その理由。
 /// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、カードに出る中身（ツール・止められたパス・
-/// 入力・危なさの段階）が全部同じ権限の確認だけ。1件を見て許可した中身と違うものへ、見ないままの許可を送らない
-/// （#1894）。版を確かめる確認（#90）は、いつも1件ずつ答える。
+/// 入力・問いの文・危なさの段階）が全部同じで、省いた所も伏せた所もない権限の確認だけ。1件を見て許可した中身と
+/// 違うものへ、見ないままの許可を送らない（#1894）。版を確かめる確認（#90）は、いつも1件ずつ答える。
 pub fn can_send_together(from: &AttentionItem, to: &AttentionItem) -> Result<(), &'static str> {
     if from.kind != to.kind {
         return Err("種類が違う");
@@ -272,7 +275,6 @@ pub fn can_send_together(from: &AttentionItem, to: &AttentionItem) -> Result<(),
         if a.operation != b.operation {
             return Err("ツールか対象が違う");
         }
-        // 見えるのは伏せた後の文なので、伏せた所だけが違う操作が、同じに見える（#90）。
         if seen.approval.is_some() || other.approval.is_some() {
             return Err("1件ずつ答える確認");
         }
@@ -281,6 +283,13 @@ pub fn can_send_together(from: &AttentionItem, to: &AttentionItem) -> Result<(),
         }
         if seen.input_preview.trim() != other.input_preview.trim() {
             return Err("入力が違う");
+        }
+        // 見えるのは伏せた後の文なので、伏せた所だけが違う操作が、同じに見える（#90）。
+        if seen.input_preview.contains(REDACTED_HEAD) {
+            return Err("伏せた所がある");
+        }
+        if from.ask != to.ask {
+            return Err("問いの文が違う");
         }
         if from.risk != to.risk {
             return Err("危なさの段階が違う");
@@ -642,12 +651,16 @@ mod tests {
                 total_bytes: 900,
             });
         });
+        let ask = edit("ask", &|item| {
+            item.ask.push_str("（作業フォルダの外に触る）");
+        });
         let risk = edit("risk", &|item| {
             item.risk = Some(crate::RiskTier::ReversibleWrite);
         });
         for (other, why) in [
             (&input, "入力が違う"),
             (&cut, "全文が見えていない"),
+            (&ask, "問いの文が違う"),
             (&risk, "危なさの段階が違う"),
         ] {
             assert_eq!(can_send_together(&shown, other), Err(why));
@@ -657,13 +670,19 @@ mod tests {
         }
         // どちらも省かれていれば、見えている所が同じでも送らない。
         assert_eq!(can_send_together(&cut, &cut), Err("全文が見えていない"));
+        // 伏せた所は、見えている文が同じでも、中身が違うことがある。
+        let hidden = edit("hidden", &|item| {
+            let input = format!(r#"{{"command":"curl -H {REDACTED_HEAD}: トークン]"}}"#);
+            item.permission.as_mut().unwrap().input_preview = input;
+        });
+        assert_eq!(can_send_together(&hidden, &hidden), Err("伏せた所がある"));
     }
 
-    /// 伏せた所だけが違う操作は、同じに見える。1件への許可を、もう1件へは送らない。
+    /// 版を確かめる確認は、1件への許可を、もう1件へは送らない。
     #[test]
     fn approvals_that_check_the_version_are_answered_one_by_one() {
         let with = |id: &str, versioned: bool| {
-            let mut item = permission(id, 1, "command", "curl -H [伏字]");
+            let mut item = permission(id, 1, "command", "ls");
             item.permission.as_mut().unwrap().approval = versioned.then(|| crate::ApprovalOffer {
                 generation: "g".into(),
                 fingerprint: id.into(),

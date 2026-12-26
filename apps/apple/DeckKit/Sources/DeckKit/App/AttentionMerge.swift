@@ -22,6 +22,8 @@ public enum AttentionMerge {
     static let askChars = 400
     /// 似た質問への答えの食い違いを知らせる判断待ちの ID の頭。
     static let answerConflictPrefix = "answer-conflict:"
+    /// 画面に出す前に伏せた所の印の頭（`deck-api` の `REDACTED_HEAD` と同じ）。
+    static let redactedHead = "[伏字"
     /// 食い違いを見る、閉じた判断待ちの古さの上限（秒）。
     public static let earlierSeconds: TimeInterval = 24 * 60 * 60
     /// 食い違いの注意に出す、前の答えの数の上限。
@@ -172,8 +174,8 @@ public enum AttentionMerge {
 
     /// `from` への答えを、`to` にも同じ答えとして送れるか。送れないときは、その理由。
     /// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、カードに出る中身（ツール・止められたパス・
-    /// 入力・危なさの段階）が全部同じ権限の確認だけ。1件を見て許可した中身と違うものへ、見ないままの許可を送らない
-    /// （#1894）。版を確かめる確認（#90）は、いつも1件ずつ答える。
+    /// 入力・問いの文・危なさの段階）が全部同じで、省いた所も伏せた所もない権限の確認だけ。1件を見て許可した中身と
+    /// 違うものへ、見ないままの許可を送らない（#1894）。版を確かめる確認（#90）は、いつも1件ずつ答える。
     public static func canSendTogether(_ from: AttentionItem, _ to: AttentionItem) -> String? {
         if from.kind != to.kind {
             return "種類が違う"
@@ -183,7 +185,6 @@ public enum AttentionMerge {
             if a.operation == nil || a.operation != b.operation {
                 return "ツールか対象が違う"
             }
-            // 見えるのは伏せた後の文なので、伏せた所だけが違う操作が、同じに見える（#90）。
             if from.permission?.approval != nil || to.permission?.approval != nil {
                 return "1件ずつ答える確認"
             }
@@ -191,10 +192,17 @@ public enum AttentionMerge {
                 return "全文が見えていない"
             }
             let input = { (item: AttentionItem) in
-                item.permission?.input_preview.trimmingCharacters(in: .whitespacesAndNewlines)
+                (item.permission?.input_preview ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if input(from) != input(to) {
+            if bytes(input(from)) != bytes(input(to)) {
                 return "入力が違う"
+            }
+            // 見えるのは伏せた後の文なので、伏せた所だけが違う操作が、同じに見える（#90）。
+            if input(from).contains(redactedHead) {
+                return "伏せた所がある"
+            }
+            if bytes(from.ask) != bytes(to.ask) {
+                return "問いの文が違う"
             }
             if from.risk != to.risk {
                 return "危なさの段階が違う"
@@ -329,6 +337,9 @@ public enum AttentionMerge {
         return joined.count > max ? String(joined.prefix(max)) + "…" : joined
     }
 
+    /// 操作の中身を比べるための形。`String` の `==` は、見た目が同じで中の符号が違う文字も「同じ」にする。
+    static func bytes(_ text: String) -> [UInt8] { Array(text.utf8) }
+
     /// 比べるために整えた判断待ち。
     struct Prepared {
         let id: AttentionId
@@ -336,7 +347,7 @@ public enum AttentionMerge {
         let grams: Set<String>
         let options: Set<String>
         /// 権限の確認の、ツールと対象（止められたパス、なければ入力）。
-        let operation: [String]?
+        let operation: [[UInt8]]?
 
         init(_ item: AttentionItem) {
             id = item.id
@@ -345,9 +356,10 @@ public enum AttentionMerge {
             options = Set((item.options ?? []).map(AttentionMerge.normalize).filter { !$0.isEmpty })
             operation = item.permission.map { permission in
                 [
-                    permission.tool_name,
-                    permission.blocked_path
-                        ?? permission.input_preview.trimmingCharacters(in: .whitespacesAndNewlines),
+                    AttentionMerge.bytes(permission.tool_name),
+                    AttentionMerge.bytes(
+                        permission.blocked_path
+                            ?? permission.input_preview.trimmingCharacters(in: .whitespacesAndNewlines)),
                 ]
             }
         }

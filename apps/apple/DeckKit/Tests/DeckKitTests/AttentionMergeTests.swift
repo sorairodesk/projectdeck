@@ -20,13 +20,13 @@ final class AttentionMergeTests: XCTestCase {
 
     private func permission(
         _ id: String, _ created: TimeInterval, _ tool: String, _ input: String, truncation: Truncation? = nil,
-        blockedPath: String? = nil, risk: RiskTier? = nil
+        blockedPath: String? = nil, risk: RiskTier? = nil, why: String = ""
     ) -> AttentionItem {
         let request = PermissionRequest(
             request_id: "r-\(id)", tool_name: tool, tool_use_id: nil, block_id: nil, input_preview: input,
             truncation: truncation, blocked_path: blockedPath, approval: nil)
         return AttentionItem(
-            id: id, kind: .permission, status: .open, ask: "\(tool) を使ってよいか", options: [], multi_select: false,
+            id: id, kind: .permission, status: .open, ask: "\(tool) を使ってよいか\(why)", options: [], multi_select: false,
             recommended: nil, work: nil, session: nil, permission: request, answer: nil,
             created_at: base.addingTimeInterval(created), resolved_at: nil, deadline: nil, on_timeout: nil,
             premise: nil, replaces: nil, resolution: nil, risk: risk, high_impact: nil, by_policy: nil, reversal: nil,
@@ -154,10 +154,10 @@ final class AttentionMergeTests: XCTestCase {
     func testAPermissionNotSeenInFullIsAnsweredOnItsOwn() {
         func write(
             _ id: String, input: String = #"{"content":"a"}"#, truncation: Truncation? = nil,
-            risk: RiskTier = .irreversible
+            risk: RiskTier = .irreversible, why: String = ""
         ) -> AttentionItem {
             permission(
-                id, 1, "Write", input, truncation: truncation, blockedPath: "/outside/note.txt", risk: risk)
+                id, 1, "Write", input, truncation: truncation, blockedPath: "/outside/note.txt", risk: risk, why: why)
         }
         let shown = write("shown")
         XCTAssertNil(AttentionMerge.canSendTogether(shown, write("same")))
@@ -165,6 +165,7 @@ final class AttentionMergeTests: XCTestCase {
         for (other, why) in [
             (write("input", input: #"{"content":"b"}"#), "入力が違う"),
             (cut, "全文が見えていない"),
+            (write("ask", why: "（作業フォルダの外に触る）"), "問いの文が違う"),
             (write("risk", risk: .reversibleWrite), "危なさの段階が違う"),
         ] {
             XCTAssertEqual(refusal(AttentionMerge.forwarded(from: shown, answer: allow(), to: other)), why)
@@ -174,6 +175,15 @@ final class AttentionMergeTests: XCTestCase {
         }
         // どちらも省かれていれば、見えている所が同じでも送らない。
         XCTAssertEqual(AttentionMerge.canSendTogether(cut, cut), "全文が見えていない")
+        // 伏せた所は、見えている文が同じでも、中身が違うことがある。
+        let hidden = write("hidden", input: #"{"command":"curl -H [伏字: トークン]"}"#)
+        XCTAssertEqual(AttentionMerge.canSendTogether(hidden, hidden), "伏せた所がある")
+        // 見た目が同じで、中の符号が違う文字は、違う入力にする。
+        let (composed, split) = (write("composed", input: "\u{304C}"), write("split", input: "\u{304B}\u{3099}"))
+        XCTAssertEqual(AttentionMerge.canSendTogether(composed, split), "入力が違う")
+        XCTAssertTrue(
+            AttentionMerge.groups([permission("c", 1, "Bash", "\u{304C}"), permission("s", 2, "Bash", "\u{304B}\u{3099}")])
+                .isEmpty)
     }
 
     private func closed(_ id: String, _ ask: String, _ answered: String, _ resolved: TimeInterval) -> AttentionItem {
