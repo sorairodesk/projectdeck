@@ -6,6 +6,7 @@ mod attention;
 mod attention_digest;
 mod attention_feedback;
 mod attention_groups;
+mod attention_push;
 mod attention_seen;
 mod attention_stale;
 mod auth;

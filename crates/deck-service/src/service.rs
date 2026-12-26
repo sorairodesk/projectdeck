@@ -445,6 +445,8 @@ pub struct Service {
     slack: std::sync::OnceLock<SlackAccess>,
     /// Deck 自身の不具合の出し先（`deck_reports.rs`、#796）。版のリポジトリが分からなければ空のまま。
     deck_reports: std::sync::OnceLock<DeckReports>,
+    /// この起動を始めた時刻。起動の途中で開いた判断待ちを、前からの分と分けるのに使う（#1850）。
+    pub(crate) started: Timestamp,
     /// 判断待ちの通知の設定（#355）。
     notifications: std::sync::OnceLock<Arc<crate::Notifications>>,
     /// おやすみモード（#412）の ON・OFF と終わる時刻。
@@ -1097,6 +1099,7 @@ impl Service {
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
             deck_reports: std::sync::OnceLock::new(),
+            started,
             notifications: std::sync::OnceLock::new(),
             overnight: Mutex::default(),
             host_monitor: std::sync::OnceLock::new(),
