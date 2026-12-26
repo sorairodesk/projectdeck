@@ -80,7 +80,7 @@ pub struct MemoryStore {
     pub fail_choices: Arc<AtomicBool>,
     /// 記録した出来事を読み返せない（保存はできて、配れない。#90）。複製とも共有する。
     pub fail_event_reads: Arc<AtomicBool>,
-    /// 鍵のない順番待ちの行の書き込みを失敗させる（保存の失敗の試験用、#1566）。複製とも共有する。
+    /// 鍵のない順番待ちの行（利用者の発言と bot の発言）の書き込みを失敗させる（保存の失敗の試験用、#1566、#1624）。複製とも共有する。
     pub fail_queue_writes: Arc<AtomicBool>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
@@ -874,6 +874,9 @@ impl BotOutboxStore for MemoryStore {
     }
 
     fn put_bot_messages(&mut self, messages: &[NewBotMessage]) -> Result<(), StoreError> {
+        if self.fail_queue_writes.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("順番待ちの保存に失敗（試験）".into()));
+        }
         if messages
             .iter()
             .any(|new| self.bot_outbox.iter().any(|m| m.message.id == new.id))

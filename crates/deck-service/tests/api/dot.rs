@@ -5698,6 +5698,56 @@ async fn a_merge_while_paused_for_hours_is_told_once_after_restarts() {
     assert_eq!(told, [1, 0, 0], "{:?}", h.runtime.calls());
 }
 
+/// #1624：dot がターンの途中で受け取れない間に知らせた merge は、`shutdown` を通らずに Deck が落ちても、次の起動で
+/// 1回だけ、確かめと「次にすることがあれば」が1通で届く。
+#[tokio::test]
+async fn a_merge_told_while_the_dot_is_busy_survives_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_in_data_dir(dir.path());
+    let app = set_up_dot(&h, "").await;
+    start_with_difference(&h, &app).await;
+    let open = || issue_with_pr(1, PrState::Open, false);
+    refetched(&h, open()).await;
+    let path = "/v2/coordinators/project-p/messages";
+    let dot = h.say(path, "相談", "k").await.session;
+    h.owned_state(&dot, SessionState::Working, SessionRole::Coordinator);
+    refetched(&h, issue_with_pr(1, PrState::Merged, false)).await;
+    let next = "PR #7 が merge されました。この作業で次に";
+    assert_eq!(times_sent(&h, next), 0);
+    drop((app, h));
+
+    let h = harness_in_data_dir(dir.path());
+    notice_rounds_with_idle_dots(&h);
+    let told = [times_sent(&h, next), converge_notices(&h).len()];
+    assert_eq!(told, [1, 1], "{:?}", h.runtime.calls());
+    let notice = &converge_notices(&h)[0];
+    let check = notice.find("作業の終わりの確かめ").unwrap();
+    assert!(notice.find(next).is_some_and(|at| check < at), "{notice}");
+}
+
+/// #1624：dot への知らせを残せなかった回は、merge の確かめも「次にすることがあれば」も知らせ済みにせず、次の回に
+/// 1回だけ届ける。
+#[tokio::test]
+async fn a_merge_that_cannot_be_kept_for_the_dot_is_told_in_the_next_round() {
+    let store = MemoryStore::default();
+    let failing = store.fail_queue_writes.clone();
+    let (h, app) = dot_harness(store).await;
+    start_with_difference(&h, &app).await;
+    refetched(&h, work_with_pr(7, PrState::Open)).await;
+    h.works.lock().unwrap().works[0] = work_with_pr(7, PrState::Merged);
+    h.advance(61);
+    h.service.poll_works().unwrap();
+    failing.store(true, Ordering::SeqCst);
+    notice_round(&h);
+    notice_round(&h);
+    failing.store(false, Ordering::SeqCst);
+    let told = |h: &Harness| [converge_notices(h).len(), next_notices(h).len()];
+    assert_eq!(told(&h), [0, 0]);
+    notice_round(&h);
+    notice_round(&h);
+    assert_eq!(told(&h), [1, 1], "{:?}", h.runtime.calls());
+}
+
 /// #1565：作業中のセッションの順番待ちに足す知らせは、再送の鍵と一緒に残すか、どちらも残さない。残せなければ
 /// 次の回に送り直し、1行だけになる。
 #[tokio::test]
@@ -6768,11 +6818,7 @@ async fn a_pr_of_a_stopped_track_without_a_writer_waits_for_the_user() {
     let (h, session, mut work) = fix_loop_harness(Default::default(), None).await;
     stop_by_failures(&h, &session);
     h.owned_state(&session, SessionState::Failed, SessionRole::Work);
-    let asked = |h: &Harness| -> usize {
-        let texts = worker_notices(h);
-        let asks = |text: &String| text.matches("直しが要るなら").count();
-        texts.iter().map(asks).sum()
-    };
+    let asked = |h: &Harness| times_sent(h, "直しが要るなら");
     ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
     notice_rounds_with_idle_dots(&h);
     assert_eq!(asked(&h), 0);

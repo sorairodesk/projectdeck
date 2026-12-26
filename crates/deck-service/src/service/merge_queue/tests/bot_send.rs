@@ -24,6 +24,8 @@ pub(super) struct Shared {
     pub(super) marks: Arc<Mutex<Vec<SessionId>>>,
     /// 次の送信を、この失敗にする。
     pub(super) fail_send: Arc<Mutex<Option<AgentError>>>,
+    /// 次の「bot の仕事」の記録を、この失敗にする。
+    fail_mark: Arc<Mutex<Option<AgentError>>>,
     /// 次の送信の中で、1回だけ行うこと。
     on_send: Arc<Mutex<Option<OnSend>>>,
 }
@@ -39,7 +41,9 @@ impl AgentRuntime for Shared {
         lock(&self.fake).start(spec)
     }
     fn send(&mut self, id: &SessionId, text: &str) -> Result<SendOutcome, AgentError> {
-        if let Some(run) = lock(&self.on_send).take() {
+        // 中で次の送信の分を入れられるように、鍵を放してから行う。
+        let run = lock(&self.on_send).take();
+        if let Some(run) = run {
             run();
         }
         if let Some(error) = lock(&self.fail_send).take() {
@@ -56,6 +60,9 @@ impl AgentRuntime for Shared {
         lock(&self.fake).send_with_images(id, text, images)
     }
     fn mark_bot_work(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        if let Some(error) = lock(&self.fail_mark).take() {
+            return Err(error);
+        }
         lock(&self.marks).push(id.clone());
         Ok(())
     }
@@ -303,6 +310,11 @@ fn a_pause_right_before_the_user_speaks_to_the_dot_refuses_the_message() {
 }
 
 fn failing_pr(h: &Harness, head: &str) {
+    pr_of_issue(h, 1, head, CiState::Failed);
+}
+
+/// 作業 #`issue` に、開いた PR（番号は 6＋`issue`）を付ける。
+fn pr_of_issue(h: &Harness, issue: u32, head: &str, ci: CiState) {
     record(
         h,
         DeckEvent::WorkUpdated(WorkSummary {
@@ -311,18 +323,18 @@ fn failing_pr(h: &Harness, head: &str) {
             work: WorkRef {
                 project: project(),
                 repo: repo(),
-                issue: IssueNumber(1),
+                issue: IssueNumber(issue),
             },
             title: "W".into(),
             column: Column::InProgress,
             priority: None,
             tags: vec![],
             pr: Some(PrRef {
-                number: 7,
-                url: "https://example.invalid/7".into(),
+                number: 6 + issue,
+                url: format!("https://example.invalid/{}", 6 + issue),
                 state: PrState::Open,
                 head_sha: Some(head.into()),
-                ci: Some(CiState::Failed),
+                ci: Some(ci),
                 origin: None,
             }),
             updated_at: None,
@@ -390,6 +402,100 @@ fn an_unconfirmed_pr_notice_leaves_its_copy_for_the_dot_when_deck_stops() {
     assert_eq!(outbox(&h, &dot), 1);
 
     h.service.stopping.store(false, Ordering::SeqCst);
+    h.service.send_pr_notices();
+    h.service.send_pr_notices();
+    assert_eq!((sent(&runtime).len(), outbox(&h, &dot)), (0, 1));
+    let memory = lock(&h.service.pr_notices);
+    assert_eq!(memory.loops().values().map(|r| r.rounds).sum::<u32>(), 1);
+}
+
+/// 作業セッションに書き始める前の失敗は「届いたか分からない」にせず、次の回に送り直す。dot にも回さず、直しの回数も
+/// 1回のまま（#1624）。
+#[test]
+fn a_pr_notice_that_was_never_written_is_sent_in_the_next_round() {
+    let (h, runtime) = sending();
+    let request = CreateCoordinatorRequest { project: project() };
+    let dot = h.service.create_coordinator(request).unwrap().id;
+    h.service.send_pr_notices();
+    failing_pr(&h, "h1");
+    *lock(&runtime.fail_mark) = Some(AgentError::BotWorkUnrecorded("試験".into()));
+    h.service.send_pr_notices();
+    assert!(lock(&runtime.fail_mark).is_none(), "境界に当たっていない");
+    assert!(sent(&runtime).is_empty());
+
+    h.service.send_pr_notices();
+    h.service.send_pr_notices();
+    let sent = sent(&runtime);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("CI が落ちました"), "{}", sent[0]);
+    assert_eq!(outbox(&h, &QueueTarget::Coordinator(dot)), 0);
+    let memory = lock(&h.service.pr_notices);
+    assert_eq!(memory.loops().values().map(|r| r.rounds).sum::<u32>(), 1);
+}
+
+/// 届いたか分からない知らせのうち dot に回さないもの（CI が通った知らせ）は、同じ回が終わる前にプロセスが終わっても、
+/// 次の起動で送り直さない（#1624）。
+#[test]
+fn an_unconfirmed_notice_kept_from_the_dot_is_not_sent_again_when_the_round_is_cut_short() {
+    let (h, runtime) = sending();
+    let dir = tempfile::tempdir().unwrap();
+    let (file, at_exit) = (dir.path().join("n.json"), dir.path().join("at-exit.json"));
+    let now = h.service.clock.now().unix_secs();
+    *lock(&h.service.pr_notices) = NoticeMemory::open(file.clone(), now);
+    let work = WorkRef {
+        project: project(),
+        repo: repo(),
+        issue: IssueNumber(2),
+    };
+    record(
+        &h,
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Work(work),
+            session: session(),
+        }),
+    );
+    h.service.send_pr_notices();
+    failing_pr(&h, "h1");
+    h.service.send_pr_notices();
+    assert_eq!(sent(&runtime).len(), 1);
+
+    state(&h, SessionState::Idle);
+    pr_of_issue(&h, 1, "h2", CiState::Passed);
+    pr_of_issue(&h, 2, "h3", CiState::Failed);
+    let (hooks, from, to) = (runtime.on_send.clone(), file.clone(), at_exit.clone());
+    *lock(&runtime.on_send) = Some(Box::new(move || {
+        *lock(&hooks) = Some(Box::new(move || {
+            std::fs::copy(from, to).unwrap();
+        }));
+    }));
+    *lock(&runtime.fail_send) = Some(AgentError::DeliveryUnknown);
+    h.service.send_pr_notices();
+    assert_eq!(sent(&runtime).len(), 2, "{:?}", sent(&runtime));
+
+    *lock(&h.service.pr_notices) = NoticeMemory::open(at_exit, now);
+    state(&h, SessionState::Idle);
+    h.service.send_pr_notices();
+    let passed = |text: &String| text.contains("CI が通りました");
+    assert!(!sent(&runtime).iter().any(passed), "{:?}", sent(&runtime));
+}
+
+/// 作業セッションに届いたか分からない知らせは、dot への控えを残せなかったら、残せるまで控えだけをやり直し、作業
+/// セッションには送り直さない（#1624）。
+#[test]
+fn an_unconfirmed_pr_notice_retries_only_its_copy_for_the_dot() {
+    let (h, runtime) = sending();
+    let request = CreateCoordinatorRequest { project: project() };
+    let dot = h.service.create_coordinator(request).unwrap().id;
+    let dot = QueueTarget::Coordinator(dot);
+    h.service.send_pr_notices();
+    failing_pr(&h, "h1");
+    *lock(&runtime.fail_send) = Some(AgentError::DeliveryUnknown);
+    h.fail_queue.store(true, Ordering::SeqCst);
+    h.service.send_pr_notices();
+    h.service.send_pr_notices();
+    h.fail_queue.store(false, Ordering::SeqCst);
+    assert_eq!((sent(&runtime).len(), outbox(&h, &dot)), (0, 0));
+
     h.service.send_pr_notices();
     h.service.send_pr_notices();
     assert_eq!((sent(&runtime).len(), outbox(&h, &dot)), (0, 1));

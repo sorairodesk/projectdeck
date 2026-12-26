@@ -1900,12 +1900,7 @@ impl Service {
         runtime.finish_closing();
         // 直前までの出来事を先に記録して、終わったターンを途中と数えない。
         self.pump_locked(runtime.as_mut());
-        {
-            // PR の節目を dot に積んでいる途中なら、積み終わるのを待つ（下の `keep_dot_results` で移すため）。
-            // `gh` を読んでいる間は持たない鍵なので、待つのは短い（#875）。
-            let _telling = lock(&self.pr_notices);
-            self.stopping.store(true, Ordering::SeqCst);
-        }
+        self.stopping.store(true, Ordering::SeqCst);
         // 閉じると終わった記録になるので、ターンの途中だったものを先に残す（次の起動で続きを頼むか、dot に知らせる）。
         let held = held_sessions(runtime.as_ref());
         self.record_paused_on_stop(runtime.as_ref(), &held);
