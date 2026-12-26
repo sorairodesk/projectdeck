@@ -29,9 +29,12 @@ public struct DeckState: Sendable, Equatable {
     public private(set) var confirmedAt: Date
     /// それより後に出来事で届いたセッションの、その出来事の時刻。
     private var sessionTimes: [SessionId: Date] = [:]
+    /// 元にしたスナップショットの版。
+    private let snapshotRev: Rev
 
     public init(_ snapshot: StateSnapshot) {
         rev = snapshot.rev
+        snapshotRev = snapshot.rev
         projects = snapshot.projects
         works = snapshot.works
         sessions = snapshot.sessions
@@ -107,6 +110,8 @@ public struct DeckState: Sendable, Equatable {
         case .sourceUpdated(let status):
             Self.upsert(status, in: &sources) { $0.source == status.source }
         case .agentSettingsUpdated(let settings):
+            // スナップショットにもう入っている変更が遅れて届いても、前の値に戻さない（#864）。
+            guard envelope.rev > snapshotRev else { break }
             agentSettings.removeAll { $0.target == settings.target }
             if settings.model != nil || settings.effort != nil {
                 agentSettings.append(settings)

@@ -513,6 +513,15 @@ public final class DeckModel {
         }
     }
 
+    /// 画面で選んだ設定を保存し、今の値を取り直してから返す（#864）。出来事が届くのを待つと、遅れているか切れている間に
+    /// 画面が古い値を出し続け、次の操作で書き戻すため。保存できなくても取り直す（届いていたかもしれない）。
+    @discardableResult
+    public func saveAgentChoice(_ target: SettingsTarget, _ choice: AgentChoice) async -> Bool {
+        let saved = await setAgentSettings(target, model: choice.model, effort: choice.effort)
+        await refresh()
+        return saved
+    }
+
     // MARK: Idea の操作
 
     /// 一言の Idea を保存する。成功したら保存した Idea を返す。

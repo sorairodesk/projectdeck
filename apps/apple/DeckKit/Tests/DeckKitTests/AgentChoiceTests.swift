@@ -37,44 +37,80 @@ final class AgentChoiceTests: XCTestCase {
         XCTAssertEqual(choice.choosing(model: nil, defaults), AgentChoice())
     }
 
-    func testTheShownValueFollowsTheSavedOneUntilItIsPicked() {
-        var edit = AgentChoiceEdit()
-        let (old, new) = (AgentChoice(model: "opus", effort: .high), AgentChoice(model: "haiku"))
-        XCTAssertEqual(edit.shown(saved: old), old)
-        // 開いている間にほかの端末で変わっても、直していなければ、その値になる。
-        XCTAssertEqual(edit.shown(saved: new), new)
-
-        // 出している値と同じなら送らない（開いただけ、同じものを選んだだけ）。
-        XCTAssertFalse(edit.pick(old, saved: old))
-        // 選んだら送り、保存が届くまでは選んだ値を出す。
-        XCTAssertTrue(edit.pick(new, saved: old))
-        XCTAssertEqual(edit.shown(saved: old), new)
-        XCTAssertFalse(edit.pick(new, saved: old))
-        // 保存が届く前に前の値へ戻すときも送る。
-        XCTAssertTrue(edit.pick(old, saved: old))
-
-        // 保存した値が届いたか、保存できなかったら、保存してある値に戻る。
-        edit.reset()
-        XCTAssertEqual(edit.shown(saved: new), new)
+    private func snapshot(rev: Rev, model: String) throws -> FakeTransport.Reply {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture("state_snapshot")) as? [String: Any])
+        object["rev"] = rev
+        object["agent_settings"] = [["target": ["kind": "project", "data": "p"], "model": model]]
+        return .status(200, try JSONSerialization.data(withJSONObject: object))
     }
 
-    /// 保存できたかを画面に返す（できなければ、選んだ値を元に戻す）。
+    private func changed(rev: Rev, model: String) -> IncomingEnvelope {
+        IncomingEnvelope(
+            rev: rev, at: date("2026-12-26T00:00:00Z"),
+            event: .known(.agentSettingsUpdated(AgentSettings(target: .project("p"), model: model, effort: nil))))
+    }
+
     @MainActor
-    func testTheModelSaysWhetherTheSettingsWereSaved() async throws {
-        let transport = FakeTransport([.status(200, try fixture("agent_settings"))])
+    private func shown(_ model: DeckModel) -> AgentChoice {
+        AgentChoice(saved: model.state?.agentSettings.first { $0.target == .project("p") })
+    }
+
+    /// 保存したら、出来事を待たずに今の値を取り直す。取り直したあとに遅れて届いた前の変更では、戻らない。
+    /// ほかの端末のあとからの変更は追いかける。
+    @MainActor
+    func testASavedChoiceIsReadBackAndLateEventsDoNotUndoIt() async throws {
+        let transport = FakeTransport([
+            try snapshot(rev: 100, model: "opus"), .status(200, try fixture("agent_settings")),
+            try snapshot(rev: 102, model: "haiku"),
+        ])
         let model = DeckModel(client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: transport))
-        let saved = await model.setAgentSettings(.project("p"), model: "opus", effort: .high)
+        await model.refresh(full: true)
+        XCTAssertEqual(shown(model), AgentChoice(model: "opus"))
+
+        let saved = await model.saveAgentChoice(.project("p"), AgentChoice(model: "haiku"))
         XCTAssertTrue(saved)
-        let refused = await model.setAgentSettings(.project("p"), model: "opus", effort: .high)
-        XCTAssertFalse(refused)
+        XCTAssertEqual(transport.requests.compactMap { $0.url?.path }, ["/v2/state", "/v2/agent-settings", "/v2/state"])
+        XCTAssertEqual(shown(model), AgentChoice(model: "haiku"))
+
+        model.apply(changed(rev: 101, model: "sonnet"))
+        model.apply(changed(rev: 102, model: "haiku"))
+        XCTAssertEqual(shown(model), AgentChoice(model: "haiku"))
+        model.apply(changed(rev: 103, model: "opus"))
+        XCTAssertEqual(shown(model), AgentChoice(model: "opus"))
+    }
+
+    /// 保存のすぐあとにほかの端末が元へ戻していれば、選んだ値ではなく今の値を出す。
+    @MainActor
+    func testTheCurrentValueWinsOverTheChoiceThatWasJustSaved() async throws {
+        let transport = FakeTransport([
+            try snapshot(rev: 100, model: "opus"), .status(200, try fixture("agent_settings")),
+            try snapshot(rev: 102, model: "opus"),
+        ])
+        let model = DeckModel(client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: transport))
+        await model.refresh(full: true)
+        await model.saveAgentChoice(.project("p"), AgentChoice(model: "sonnet"))
+        XCTAssertEqual(shown(model), AgentChoice(model: "opus"))
+        XCTAssertTrue(model.isOnline)
+    }
+
+    /// 保存も取り直しもできなければ、つながらない扱いになる（画面は選べなくする）。
+    @MainActor
+    func testAFailedSaveKeepsTheSavedValueAndGoesOffline() async throws {
+        let transport = FakeTransport([try snapshot(rev: 100, model: "opus")])
+        let model = DeckModel(client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: transport))
+        await model.refresh(full: true)
+        let saved = await model.saveAgentChoice(.project("p"), AgentChoice(model: "sonnet"))
+        XCTAssertFalse(saved)
         XCTAssertNotNil(model.notice)
+        XCTAssertFalse(model.isOnline)
+        XCTAssertEqual(shown(model), AgentChoice(model: "opus"))
     }
 
     @MainActor
     func testTheSampleHasModelsToChooseFrom() async {
         let model = DeckModel(client: SampleTransport.client(), isSample: true)
         await model.loadAgentDefaults()
-        XCTAssertEqual(AgentChoice().modelOptions(model.agentDefaults), ["opus", "sonnet", "haiku"])
+        XCTAssertEqual(AgentChoice().modelOptions(model.agentDefaults), ["fable", "opus", "sonnet", "haiku"])
         XCTAssertNil(model.notice)
     }
 }

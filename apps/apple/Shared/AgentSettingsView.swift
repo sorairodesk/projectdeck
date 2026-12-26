@@ -16,7 +16,10 @@ struct AgentSettingsView: View {
         .formStyle(.grouped)
         .deckScreen()
         .inlineTitle("モデルと推論")
-        .task { await model.loadAgentDefaults() }
+        // 開いたときに読めなければ、つながり直したときに読む。
+        .task(id: model.isOnline) {
+            if model.isOnline { await model.loadAgentDefaults() }
+        }
     }
 
     // MARK: - 役割の既定（読み取り専用）
@@ -106,19 +109,17 @@ private struct ProjectSettingsRow: View {
     let roleDefault: RoleDefault?
 
     @Environment(DeckModel.self) var model
-    /// 選び直している間だけの手元の選択。直していない間は、保存してある値を追いかける（#864）。
-    @State private var edit = AgentChoiceEdit()
-    @State private var saving = false
+    /// 保存している間だけの、選んだ値。ほかの間は、保存してある値をそのまま出す（#864）。
+    @State private var picked: AgentChoice?
 
-    private var saved: AgentChoice { AgentChoice(saved: current) }
-    private var shown: AgentChoice { edit.shown(saved: saved) }
+    private var shown: AgentChoice { picked ?? AgentChoice(saved: current) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(projectName).fontWeight(.medium)
                 Spacer()
-                if saving { ProgressView().scaleEffect(0.7) }
+                if picked != nil { ProgressView().scaleEffect(0.7) }
             }
             Picker("モデル", selection: modelSelection) {
                 Text(inheritedModelLabel).tag(String?.none)
@@ -136,10 +137,9 @@ private struct ProjectSettingsRow: View {
             .pickerStyle(.menu)
         }
         .padding(.vertical, 2)
-        // 選べる値を読めるまでと、保存している間は選び直せない。
-        .disabled(saving || model.agentDefaults == nil)
-        // 保存が届いたときも、ほかの端末で変わったときも、保存してある値に合わせる。
-        .onChange(of: saved) { _, _ in edit.reset() }
+        // 保存は両方の値を置き換えるので、今の値が分かっているときだけ選べる：選べる値を読めるまでと、保存している間と、
+        // つながらない間は選べない。
+        .disabled(picked != nil || model.agentDefaults == nil || !model.isOnline)
     }
 
     // 選んだときだけ保存する。画面を開いたときや、保存してある値が変わったときには送らない。
@@ -161,13 +161,11 @@ private struct ProjectSettingsRow: View {
     }
 
     private func save(_ next: AgentChoice) {
-        guard edit.pick(next, saved: saved) else { return }
-        saving = true
+        guard picked == nil, next != shown else { return }
+        picked = next
         Task {
-            if await !model.setAgentSettings(target, model: next.model, effort: next.effort) {
-                edit.reset()
-            }
-            saving = false
+            await model.saveAgentChoice(target, next)
+            picked = nil
         }
     }
 }

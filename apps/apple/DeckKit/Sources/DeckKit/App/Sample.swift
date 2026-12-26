@@ -424,7 +424,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
             return (200, try encoder.encode(AgentDefaults(
                 chat: RoleDefault(model: "sonnet", effort: nil), work: RoleDefault(model: "sonnet", effort: nil),
                 coordinator: RoleDefault(model: "opus", effort: .high),
-                models: ["opus", "sonnet", "haiku"].map { ModelChoice(model: $0, efforts: efforts) },
+                models: ["fable", "opus", "sonnet", "haiku"].map { ModelChoice(model: $0, efforts: efforts) },
                 efforts: efforts)))
         }
         // 企画の画面を開くと読む。見本には進み具合もスレッドもないので空で返す（403 だと開くたびに「失敗しました」が出る）。

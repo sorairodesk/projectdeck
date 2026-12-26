@@ -42,28 +42,3 @@ public struct AgentChoice: Sendable, Equatable {
         return defaults.models.first { $0.model == model }?.efforts ?? defaults.efforts
     }
 }
-
-/// 選び直してから、保存した値が届くまでの手元の選択（#864）。直していない間は、保存してある値を追いかける。
-public struct AgentChoiceEdit: Sendable, Equatable {
-    private var picked: AgentChoice?
-
-    public init() {}
-
-    /// 画面に出す値。
-    public func shown(saved: AgentChoice) -> AgentChoice {
-        picked ?? saved
-    }
-
-    /// 選び直した。今出している値と同じなら何もせず `false`。違えば覚えて `true`（保存を送る）。
-    public mutating func pick(_ next: AgentChoice, saved: AgentChoice) -> Bool {
-        guard next != shown(saved: saved) else { return false }
-        picked = next
-        return true
-    }
-
-    /// 保存してある値が変わった（この画面の保存が届いたか、ほかの端末で変わった）か、保存できなかった。
-    /// 保存してある値に戻す。
-    public mutating func reset() {
-        picked = nil
-    }
-}
