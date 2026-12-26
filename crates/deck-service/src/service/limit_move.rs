@@ -15,12 +15,14 @@
 //!
 //! 待つ間に、止まった会話へ続きが頼まれたら（発言がたまっているときも）、その結果を見てから決める。枠切れで
 //! なく終わったら、回すのをやめる。また枠切れなら、届いた頼みも新しい会話に渡す。利用者が止まった会話を中断するか
-//! 閉じたときも、回すのをやめる。dot が同じ Track を頼み直したら、その指示で始める。同じ Track の別の Issue の作業は
-//! 続きとみなさず、手が空くのを待つ（順番待ちか区画の待ちに入ったら、待ちは Track に1つなので、回すのをやめて枠の
-//! 戻りを待つ）。新しい会話が始まったら、前の会話は閉じる。同じ作業フォルダで
-//! 2つ動くことと、PR の知らせが前の会話へ届くことを防ぐため。
+//! 閉じたときも、回すのをやめる。dot が同じ Track を頼み直したら、その指示に、枠切れで進まなかったかもしれない頼みを
+//! 添えて始める。同じ Track の別の Issue の作業は続きとみなさず、手が空くのを待つ（順番待ちか区画の待ちに入ったら、
+//! 待ちは Track に1つなので、回すのをやめて枠の戻りを待つ）。新しい会話が始まったら、前の会話は閉じる。同じ作業
+//! フォルダで2つ動くことと、PR の知らせが前の会話へ届くことを防ぐため。
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use deck_agent::{AgentError, AgentRuntime, LimitSeen, LimitSignal, escape_data, is_limit_text};
 use deck_api::{
@@ -53,6 +55,25 @@ const UNSENT_SECS: i64 = 10 * 60;
 #[derive(Debug, Default)]
 pub(crate) struct LimitStops {
     hits: HashMap<SessionId, Vec<Option<TurnId>>>,
+    /// 回すのを待つ会話ごとの、前に読んだ「渡すもの」。始められずに待つ間、見回りのたびに長い記録を読み直さない
+    /// （#1581）。
+    kept: HashMap<SessionId, Kept>,
+}
+
+/// 前に読んだ「渡すもの」と、そのときの記録。`key` が同じなら、読み直しても同じものになる。
+#[derive(Debug)]
+struct Kept {
+    key: KeptKey,
+    before: Arc<Before>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct KeptKey {
+    /// 最後の発言の番号。発言は足すだけで、書き換えない。
+    last: u32,
+    /// 渡すのを待っている発言の本文。
+    unsent: Vec<String>,
+    since: Option<Timestamp>,
 }
 
 impl LimitStops {
@@ -150,7 +171,7 @@ pub(super) fn in_motion(session: &AgentSession) -> bool {
 }
 
 /// 前の会話から渡すもの。
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Before {
     first: Option<String>,
     /// 最初の指示のあとに届いた頼み。古い順。
@@ -347,8 +368,9 @@ impl Service {
         Some(prompt(state, track, &work, &self.before_of(from, None)))
     }
 
-    /// dot が頼み直した指示に、待つ間（`since` から）に `from` へ届いて枠切れで進まなかった頼みと、渡せなかった
-    /// 頼みを添える（待つ間に進んだなら、回すのをやめている）。
+    /// dot が頼み直した指示に、`from` が枠切れで止まったときの頼み（`since` より前の、いちばん新しい1件）と、そのあとに
+    /// 届いた頼み・渡せなかった頼みを添える（待つ間に進んだなら、回すのをやめている）。止まったときの頼みは、済んで
+    /// いるかもしれない（#1581）。
     pub(super) fn with_limit_undone(
         &self,
         prompt: &str,
@@ -360,7 +382,8 @@ impl Service {
             return prompt.to_owned();
         }
         let mut text = format!(
-            "{prompt}\n\n［前の会話が利用枠切れで止まっている間に届き、手が付いていない頼み（古い順）］"
+            "{prompt}\n\n［前の会話が利用枠切れで止まる前の最後の頼みと、止まっている間に届いた頼み（古い順）。\
+             済んでいるものもあります。1つずつ、済んだかを確かめてください］"
         );
         push_asks(&mut text, &undone);
         text
@@ -382,8 +405,54 @@ impl Service {
 
     /// 前の会話の、最初の指示・そのあとに届いた頼み（まだ渡していないものも）・最後の返答。どの頼みまで済んだかは
     /// 記録から分からないので、新しいものから入るだけ入れる。読めないものは省く。`since` があれば、頼みはそのあとに
-    /// 届いたものだけにする。
-    fn before_of(&self, id: &SessionId, since: Option<Timestamp>) -> Before {
+    /// 届いたものと、その前のいちばん新しい1件だけにする。
+    ///
+    /// 記録が前に読んだときから変わっていなければ、前に読んだものを返す。
+    fn before_of(&self, id: &SessionId, since: Option<Timestamp>) -> Arc<Before> {
+        let unsent = self.unsent(id);
+        // 番号は中身より先に読む。間に届いた発言は、次に番号の違いで気付く。
+        let latest = MessagePageQuery {
+            before: None,
+            after: None,
+            limit: 1,
+            detail: Detail::Summary,
+        };
+        let latest = self.messages(id, latest).ok();
+        let last = latest.and_then(|page| page.messages.last().map(|message| message.seq));
+        let key = last.map(|last| KeptKey {
+            last,
+            unsent: unsent.clone(),
+            since,
+        });
+        if let Some(key) = &key {
+            let stops = lock(&self.limit_stops);
+            if let Some(kept) = stops.kept.get(id).filter(|kept| &kept.key == key) {
+                return kept.before.clone();
+            }
+        }
+        let (before, whole) = self.read_before(id, since, unsent);
+        let before = Arc::new(before);
+        // 読めなかったところがあれば控えず、次にまた読む。
+        if let Some(key) = key.filter(|_| whole) {
+            let queue = lock(&self.start_queue);
+            let mut stops = lock(&self.limit_stops);
+            stops.kept.retain(|other, _| queue.moving(other));
+            if queue.moving(id) {
+                let before = before.clone();
+                stops.kept.insert(id.clone(), Kept { key, before });
+            }
+        }
+        before
+    }
+
+    /// [`Self::before_of`] の中身を記録から読む。読めなかったところがあれば、2つ目が `false`。
+    fn read_before(
+        &self,
+        id: &SessionId,
+        since: Option<Timestamp>,
+        unsent: Vec<String>,
+    ) -> (Before, bool) {
+        let whole = Cell::new(true);
         let page = |before, after, limit| {
             let query = MessagePageQuery {
                 before,
@@ -393,7 +462,10 @@ impl Service {
             };
             self.messages(id, query)
                 .map(|page| page.messages)
-                .unwrap_or_default()
+                .unwrap_or_else(|_| {
+                    whole.set(false);
+                    Vec::new()
+                })
         };
         // `after` はその番号を含まないので、0番だけは別に読む。
         let mut oldest = page(Some(1), None, 1);
@@ -432,8 +504,7 @@ impl Service {
             asks.push(text);
             true
         };
-        let mut open = self
-            .unsent(id)
+        let mut open = unsent
             .into_iter()
             .rev()
             .all(|text| take(text.replace(merge_queue::WORK_GUIDE, "").trim().to_owned()));
@@ -446,14 +517,15 @@ impl Service {
                 if reply.is_none() {
                     reply = said(message, MessageRole::Assistant).map(|(_, text)| text);
                 }
-                if since.is_some_and(|since| message.at < since) {
-                    open = false;
-                    break;
-                }
                 let ask = said(message, MessageRole::User)
                     .filter(|(seq, _)| first.as_ref().is_none_or(|(first, _)| first != seq));
                 if let Some((_, text)) = ask {
                     open = open && take(text);
+                    // 待ち始めより前の頼みは、枠切れを起こしたもの（いちばん新しい1件）だけにする。
+                    if since.is_some_and(|since| message.at < since) {
+                        open = false;
+                        break;
+                    }
                 }
             }
             if !open || before.is_none() {
@@ -464,12 +536,13 @@ impl Service {
         let start = first.as_ref().map_or(0, |(seq, _)| *seq);
         cut = cut || (open && before.is_some_and(|before| before > start));
         asks.reverse();
-        Before {
+        let before = Before {
             first: first.map(|(_, text)| text),
             asks,
             cut,
             reply,
-        }
+        };
+        (before, whole.get())
     }
 
     /// `session` が枠切れで止まり、次のアカウントの会話に回した（か、回すのを待っている）か。`true` なら、枠が
