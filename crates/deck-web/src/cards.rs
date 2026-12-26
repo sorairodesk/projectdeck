@@ -1009,7 +1009,7 @@ pub fn model_suggestion_lines(
     lines
 }
 
-/// #775 で決めた表示名（0 最優先〜4 保留）。
+/// #775 で決めた表示名（0 最優先〜4 いつか）。
 pub fn priority_label(priority: Priority) -> &'static str {
     priority.label()
 }
@@ -3796,7 +3796,7 @@ mod tests {
         assert_eq!(priority_label(Priority::P1), "急ぎ");
         assert_eq!(priority_label(Priority::P2), "普通");
         assert_eq!(priority_label(Priority::P3), "後でいい");
-        assert_eq!(priority_label(Priority::P4), "保留");
+        assert_eq!(priority_label(Priority::P4), "いつか");
     }
 
     #[test]

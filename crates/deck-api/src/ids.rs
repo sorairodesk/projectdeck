@@ -275,14 +275,14 @@ impl Priority {
         }
     }
 
-    /// #775 で決めた表示名。
+    /// #775 で決めた表示名。P4 は、Idea を期限まで寝かせる「保留」と分けて「いつか」にした（#868）。
     pub fn label(self) -> &'static str {
         match self {
             Priority::P0 => "最優先",
             Priority::P1 => "急ぎ",
             Priority::P2 => "普通",
             Priority::P3 => "後でいい",
-            Priority::P4 => "保留",
+            Priority::P4 => "いつか",
         }
     }
 
@@ -329,7 +329,7 @@ mod priority_tests {
         assert_eq!(Priority::P1.label(), "急ぎ");
         assert_eq!(Priority::P2.label(), "普通");
         assert_eq!(Priority::P3.label(), "後でいい");
-        assert_eq!(Priority::P4.label(), "保留");
+        assert_eq!(Priority::P4.label(), "いつか");
     }
 
     #[test]

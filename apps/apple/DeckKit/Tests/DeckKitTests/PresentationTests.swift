@@ -22,6 +22,7 @@ final class PresentationTests: XCTestCase {
         XCTAssertEqual(Presentation.byteSize(4300), "4.2 KB")
         XCTAssertEqual(Presentation.byteSize(11264), "11 KB")
         XCTAssertEqual(Presentation.contextSize(62000), "文脈 62k")
+        XCTAssertEqual(Presentation.priorityLabel(.p4), "いつか")
     }
 
     func testPermissionPreview() {
