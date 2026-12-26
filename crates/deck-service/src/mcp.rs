@@ -470,23 +470,26 @@ fn tools() -> Value {
     ])
 }
 
-/// dot のツール。Slack・Deck の不具合の報告・main へ入れる前の材料は、使えるときだけ出す。
+/// 使えるときだけ出す dot の道具（出すかの判定と、定義）。Slack・Deck の不具合の報告・main へ入れる前の材料。
+type OptionalTool = (fn(&Service) -> bool, fn() -> Value);
+const OPTIONAL_TOOLS: [OptionalTool; 3] = [
+    (Service::slack_enabled, read_slack_tool),
+    (
+        Service::deck_reports_enabled,
+        crate::service::report_deck_issue_tool,
+    ),
+    (
+        Service::releases_enabled,
+        crate::service::collect_release_tool,
+    ),
+];
+
+/// dot のツール。[`OPTIONAL_TOOLS`] は、使えるときだけ出す。
 pub(crate) fn dot_tools(service: &Service) -> Value {
     let mut list = tools();
-    if service.slack_enabled()
-        && let Some(items) = list.as_array_mut()
-    {
-        items.push(read_slack_tool());
-    }
-    if service.deck_reports_enabled()
-        && let Some(items) = list.as_array_mut()
-    {
-        items.push(crate::service::report_deck_issue_tool());
-    }
-    if service.releases_enabled()
-        && let Some(items) = list.as_array_mut()
-    {
-        items.push(crate::service::collect_release_tool());
+    if let Some(items) = list.as_array_mut() {
+        let usable = OPTIONAL_TOOLS.iter().filter(|(usable, _)| usable(service));
+        items.extend(usable.map(|(_, tool)| tool()));
     }
     list
 }
@@ -1487,7 +1490,112 @@ pub(crate) fn reply_text(result: Result<Value, ApiError>) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+
+    /// `left` にあって `right` にない名前。
+    fn missing(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Vec<String> {
+        left.difference(right).cloned().collect()
+    }
+
+    /// 道具の定義の名前。
+    fn names(tools: &Value) -> BTreeSet<String> {
+        let list = tools.as_array().unwrap().iter();
+        list.map(|tool| tool["name"].as_str().unwrap().into())
+            .collect()
+    }
+
+    /// dot の道具の定義の全部（条件つきのものも）。
+    fn every_dot_tool() -> Value {
+        let mut list = tools();
+        list.as_array_mut()
+            .unwrap()
+            .extend(OPTIONAL_TOOLS.iter().map(|(_, tool)| tool()));
+        list
+    }
+
+    /// 案内の文にある道具の名前。`mcp__deck__名前` の形は全部拾い、囲みだけの `名前` は引数や値と区別できない
+    /// ので、`known` にあるものだけ拾う。
+    fn taught(text: &str, known: &BTreeSet<String>) -> BTreeSet<String> {
+        let prefix = format!("mcp__{}__", deck_agent::DECK_MCP_SERVER);
+        let full = text.split(&prefix).skip(1).map(|rest| {
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            rest[..end.unwrap_or(rest.len())].to_string()
+        });
+        let bare = known
+            .iter()
+            .filter(|name| text.contains(&format!("`{name}`")));
+        full.chain(bare.cloned()).collect()
+    }
+
+    /// 許す一覧・実際の道具・案内の文の食い違い。なければ空。
+    fn mismatches(allowed: &BTreeSet<String>, real: &BTreeSet<String>, text: &str) -> Vec<String> {
+        let known: BTreeSet<String> = allowed.union(real).cloned().collect();
+        let taught = taught(text, &known);
+        [
+            ("許す一覧にあって、実際にはない", missing(allowed, real)),
+            ("実際にあって、許す一覧にない", missing(real, allowed)),
+            ("案内にあって、実際にはない", missing(&taught, real)),
+            ("実際にあって、案内にない", missing(real, &taught)),
+        ]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(label, names)| format!("{label}：{}", names.join("、")))
+        .collect()
+    }
+
+    /// 許す一覧から、サーバーの名前を外した道具の名前。
+    fn allowed_names<'a>(list: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+        let prefix = format!("mcp__{}__", deck_agent::DECK_MCP_SERVER);
+        list.into_iter()
+            .map(|tool| tool.strip_prefix(&prefix).expect(tool).to_string())
+            .collect()
+    }
+
+    /// bot に許す道具（deck-agent の `COORDINATOR_MCP_TOOLS`）、実際に出す道具、bot への案内（`dot.rs`）の
+    /// 3つがそろっている（#1694）。道具を足す・消す・改名するときは、3つとも直す。
+    #[test]
+    fn the_dot_is_allowed_and_taught_exactly_the_tools_that_exist() {
+        let allowed = allowed_names(deck_agent::COORDINATOR_MCP_TOOLS);
+        let real = names(&every_dot_tool());
+        let text = deck_agent::dot_instructions("d", "すべての企画", &[]);
+        assert_eq!(mismatches(&allowed, &real, &text), Vec::<String>::new());
+    }
+
+    /// 窓口に許す道具と、実際に出す道具がそろっている。
+    #[test]
+    fn the_duet_gateway_is_allowed_exactly_the_tools_that_exist() {
+        let allowed: BTreeSet<String> = DUET_TOOLS.map(String::from).into();
+        assert_eq!(allowed, names(&duet_tools()));
+    }
+
+    /// 上の突き合わせが、どの向きの食い違いも名前つきで見つける。
+    #[test]
+    fn a_tool_missing_from_any_of_the_three_lists_is_named() {
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        let (one, two): (BTreeSet<String>, BTreeSet<String>) = (set(&["a_b"]), set(&["a_b", "c"]));
+        let text = "`mcp__deck__a_b` と `c` と `limit`";
+        assert!(mismatches(&two, &two, text).is_empty());
+        for (allowed, real, text, found) in [
+            (&two, &one, "`a_b`", "許す一覧にあって、実際にはない：c"),
+            (&one, &two, text, "実際にあって、許す一覧にない：c"),
+            (
+                &one,
+                &one,
+                "`a_b` と mcp__deck__gone。",
+                "案内にあって、実際にはない：gone",
+            ),
+            (
+                &two,
+                &two,
+                "`mcp__deck__a_b`",
+                "実際にあって、案内にない：c",
+            ),
+        ] {
+            assert_eq!(mismatches(allowed, real, text), [found]);
+        }
+    }
 
     #[test]
     fn a_failed_call_tells_the_approval_kind() {
