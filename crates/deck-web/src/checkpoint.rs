@@ -101,10 +101,10 @@ pub fn restore_question(checkpoint: &Checkpoint) -> String {
     )
 }
 
-/// 戻したあとに出す文。
-pub fn restored_text(restored: &Checkpoint, kept: &Checkpoint) -> String {
+/// 戻したあとに出す文。`agent` は会話の相手の名前。
+pub fn restored_text(restored: &Checkpoint, kept: &Checkpoint, agent: &str) -> String {
     format!(
-        "「{}」の時点へファイルを戻しました。戻す前の状態は「{}」に残しています。会話は戻っていないので、続けるときは戻したことを Claude に伝えてください。",
+        "「{}」の時点へファイルを戻しました。戻す前の状態は「{}」に残しています。会話は戻っていないので、続けるときは戻したことを {agent} に伝えてください。",
         title(restored),
         title(kept)
     )
@@ -248,8 +248,10 @@ mod tests {
         assert!(question.contains("戻す前"));
         assert!(question.contains("会話とコミット（ブランチ）は戻りません"));
         let kept = checkpoint(4, None, CheckpointKind::BeforeRestore);
-        let done = restored_text(&named, &kept);
+        let done = restored_text(&named, &kept, "Claude");
         assert!(done.contains("「戻す前（#4）」"));
+        assert!(done.ends_with("続けるときは戻したことを Claude に伝えてください。"));
+        assert!(restored_text(&named, &kept, "Codex").ends_with("Codex に伝えてください。"));
     }
 
     #[test]

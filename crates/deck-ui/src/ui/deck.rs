@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use deck_api::{
-    AttentionItem, Column, PrState, ProjectSummary, SessionState, StateSnapshot, Timestamp,
-    WorkRef, WorkSummary,
+    AttentionItem, Column, PrState, ProjectSummary, Provider, SessionState, StateSnapshot,
+    Timestamp, WorkRef, WorkSummary,
 };
 use egui::{
     Align, CollapsingHeader, CursorIcon, Layout, RichText, ScrollArea, Sense, Ui, UiBuilder,
@@ -43,32 +43,30 @@ fn open_attention<'a>(
         .filter(move |a| a.work.as_ref().is_some_and(&matches))
 }
 
-/// 作業のカードに出す Claude の状態。古い観測は状態を事実として出さない。
-pub fn claude_label(
-    snapshot: &StateSnapshot,
-    work: &WorkRef,
-    now: Timestamp,
-) -> Option<&'static str> {
+/// 作業のカードに出す、会話の相手と状態。古い観測は状態を事実として出さない。
+pub fn claude_label(snapshot: &StateSnapshot, work: &WorkRef, now: Timestamp) -> Option<String> {
     let session = session_for(snapshot, work)?;
+    let codex = session.provider == Provider::Codex;
+    let name = if codex { "Codex" } else { "Claude" };
     let fresh = session
         .freshness
         .for_display(snapshot.generated_at, now)
         .is_fresh();
-    Some(if !fresh {
-        "Claude・未確認"
-    } else {
-        match session.state {
-            SessionState::Queued => "Claude・順番待ち",
-            SessionState::Working => "Claude・作業中",
-            SessionState::WaitingPermission => "Claude・許可待ち",
-            SessionState::WaitingInput => "Claude・回答待ち",
-            SessionState::Idle => "Claude・次の送信待ち",
-            SessionState::Interrupted => "Claude・中断",
-            SessionState::Done => "Claude・終了",
-            SessionState::Failed => "Claude・失敗",
-            SessionState::Unknown => "Claude・未確認",
-        }
-    })
+    let state = match session.state {
+        _ if !fresh => "未確認",
+        SessionState::Queued => "順番待ち",
+        SessionState::Working => "作業中",
+        SessionState::WaitingPermission => "許可待ち",
+        SessionState::WaitingInput => "回答待ち",
+        SessionState::Idle => "次の送信待ち",
+        // Codex では、ターンの中断ではなく、終わる途中。
+        SessionState::Interrupted if codex => "終わらせている途中",
+        SessionState::Interrupted => "中断",
+        SessionState::Done => "終了",
+        SessionState::Failed => "失敗",
+        SessionState::Unknown => "未確認",
+    };
+    Some(format!("{name}・{state}"))
 }
 
 pub fn pr_label(state: PrState, number: u32) -> String {
@@ -395,7 +393,11 @@ fn work_card(
                         );
                         priority_chip(ui, summary.priority);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            badge(ui, label.unwrap_or("Claude 未着手"), agent.accent);
+                            badge(
+                                ui,
+                                label.as_deref().unwrap_or("Claude 未着手"),
+                                agent.accent,
+                            );
                         });
                     });
                     if waiting {
@@ -448,5 +450,48 @@ fn work_card(
         .on_hover_cursor(CursorIcon::PointingHand);
     if response.clicked() {
         actions.push(Action::Open(work.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::BindingTarget;
+
+    use super::*;
+
+    #[test]
+    fn a_card_names_who_works_on_it() {
+        let now = Timestamp::parse_rfc3339("2026-12-01T09:30:00Z").unwrap();
+        let mut snapshot = crate::demo::snapshot(now);
+        let BindingTarget::Work(work) = snapshot.bindings[0].target.clone() else {
+            panic!("作業に紐づいていない");
+        };
+        let id = session_for(&snapshot, &work).unwrap().id.clone();
+        let mut label = |provider, state| {
+            for session in snapshot.sessions.iter_mut().filter(|s| s.id == id) {
+                (session.provider, session.state) = (provider, state);
+            }
+            claude_label(&snapshot, &work, now).unwrap()
+        };
+        for (provider, state, want) in [
+            (
+                Provider::ClaudeCode,
+                SessionState::Working,
+                "Claude・作業中",
+            ),
+            (
+                Provider::ClaudeCode,
+                SessionState::Interrupted,
+                "Claude・中断",
+            ),
+            (Provider::Codex, SessionState::Working, "Codex・作業中"),
+            (
+                Provider::Codex,
+                SessionState::Interrupted,
+                "Codex・終わらせている途中",
+            ),
+        ] {
+            assert_eq!(label(provider, state), want);
+        }
     }
 }

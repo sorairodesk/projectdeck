@@ -19,7 +19,7 @@ use crate::common::*;
 
 impl World {
     /// コマンドの許可を求める。
-    fn ask(&self, rpc: i64, command: &str, decisions: &[&str]) {
+    pub(crate) fn ask(&self, rpc: i64, command: &str, decisions: &[&str]) {
         self.request(
             rpc,
             "commandExecution",
@@ -43,11 +43,11 @@ impl World {
     }
 }
 
-const ALL: [&str; 3] = ["accept", "decline", "cancel"];
+pub(crate) const ALL: [&str; 3] = ["accept", "decline", "cancel"];
 
 impl Deck {
     /// ターンの途中の Codex。
-    async fn working(&self) -> (SessionId, World) {
+    pub(crate) async fn working(&self) -> (SessionId, World) {
         let (id, world) = self.codex("k").await;
         self.h
             .service
@@ -59,7 +59,7 @@ impl Deck {
     }
 
     /// 開いている確認。
-    async fn cards(&self) -> Vec<AttentionItem> {
+    pub(crate) async fn cards(&self) -> Vec<AttentionItem> {
         self.h.service.pump_runtime();
         self.h.state().await.attention
     }

@@ -13,6 +13,7 @@ use deck_api::{
 
 use crate::cards::{ago, card_tone_class, clock, session_class};
 use crate::chat::{LIMIT_LABEL, PAUSED_LABEL, limit_wait, paused_since, state_label};
+use crate::codex;
 use crate::route;
 use crate::sort::SmallSort;
 
@@ -595,7 +596,7 @@ pub fn work_of_track(track: &Track, works: &[WorkSummary]) -> Option<(WorkRef, S
     })
 }
 
-/// セッションの画面の見出しの下に並べる事柄：モデル、推論の強さ、端末、最後の観測、使用量。
+/// セッションの画面の見出しの下に並べる事柄：相手（Claude でないとき）、モデル、推論の強さ、端末、最後の観測、使用量。
 /// 分からないものは出さない。開始時刻はサービスが持っていないので出さない。
 pub fn session_facts(session: &AgentSession, now: Timestamp, offset: i64) -> Vec<String> {
     let observed = match &session.observed {
@@ -603,6 +604,7 @@ pub fn session_facts(session: &AgentSession, now: Timestamp, offset: i64) -> Vec
         None => "観測なし".to_owned(),
     };
     [
+        codex::tag(session.provider).map(str::to_owned),
         session.model.clone(),
         session.effort.map(|e| format!("推論 {}", e.as_str())),
         Some(format!("端末 {}", session.host.0)),
@@ -1477,6 +1479,14 @@ mod tests {
         assert_eq!(
             session_facts(&session, at(NOW), 0),
             ["端末 thinkpad", "観測なし"]
+        );
+        let codex = AgentSession {
+            provider: deck_api::Provider::Codex,
+            ..session.clone()
+        };
+        assert_eq!(
+            session_facts(&codex, at(NOW), 0),
+            ["Codex", "端末 thinkpad", "観測なし"]
         );
         session.model = Some("claude-opus-5-5".into());
         session.effort = Some(Effort::High);

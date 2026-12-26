@@ -7,16 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use deck_api::{
     AgentSession, AttentionItem, BindingRequest, BindingTarget, BlockId, ChannelRef, ContentBlock,
     ConversationMessage, Detail, Freshness, IdempotencyKey, MessageRef, MessageRole, OmitReason,
-    ProjectId, Provider, SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor,
-    Timestamp, Truncation, WaitHold, WorkBinding, WorkRef,
+    ProjectId, Provider, SessionId, SessionRole, SessionState, ThreadAnchor, Timestamp, Truncation,
+    WaitHold, WorkBinding, WorkRef,
 };
 use leptos::prelude::*;
+use wasm_bindgen::JsCast as _;
 
 use crate::agent_list;
 use crate::attach;
 use crate::base::{Connection, DataMode};
 use crate::chat::{self, PAGE_LIMIT};
 use crate::client;
+use crate::codex::{self, Offer};
 use crate::day_break::Dated;
 use crate::route;
 use crate::sync::Shared;
@@ -25,6 +27,7 @@ use crate::unread;
 use crate::view::attach::ConversationImage;
 use crate::view::checkpoint::SessionCheckpointsView;
 use crate::view::choices::chat_markdown_view;
+use crate::view::codex::{CloseButton, CloseConfirm, Closing, StartGuide};
 use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::diff::{ReviewDraft, ReviewPending, SessionDiffView};
 use crate::view::markdown::markdown_view;
@@ -234,6 +237,8 @@ struct Info {
     online: bool,
     /// 利用枠が切れて止まり、枠が戻るのを待っているなら、枠が戻っても続けられないわけ（なければ中は `None`）。
     limited: Option<Option<WaitHold>>,
+    /// 前の Codex が作業フォルダに残っているかもしれず、起こせないなら、そのわけ。
+    held: Option<&'static str>,
 }
 
 impl Info {
@@ -249,7 +254,7 @@ impl Info {
             .for_display(self.generated_at, now())
             .is_fresh()
         {
-            chat::state_label(self.session.state)
+            codex::state_label(&self.session)
         } else {
             "未確認"
         }
@@ -257,12 +262,12 @@ impl Info {
 
     /// 枠が戻るのを待っているか。サービスとつながっていない間は、応答が古くなったら出さない（一時停止と同じ決まり）。
     fn limited(&self) -> Option<Option<WaitHold>> {
-        self.limited.filter(|_| {
-            self.online
-                || Freshness::Fresh
-                    .for_display(self.generated_at, now())
-                    .is_fresh()
-        })
+        self.limited.filter(|_| self.is_current())
+    }
+
+    fn is_current(&self) -> bool {
+        let shown = Freshness::Fresh.for_display(self.generated_at, now());
+        self.online || shown.is_fresh()
     }
 
     /// Deck の更新のために一時停止した時刻（[`chat::paused_shown`]）。
@@ -313,6 +318,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 generated_at: s.generated_at,
                 online,
                 limited: chat::limit_wait(s, session).map(|waiting| waiting.hold),
+                held: codex::held_note(s.codex.as_ref(), &session.id),
             })
         });
         listed.or_else(|| fetched.get().map(|info| Info { online, ..info }))
@@ -458,6 +464,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     online: true,
                     // 一覧にまだない、起動した直後の会話。
                     limited: None,
+                    held: None,
                 }));
             }
             Err(error) => {
@@ -654,6 +661,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     let session_busy = Signal::derive(move || {
         info.with(|i| i.as_ref().is_some_and(|i| chat::is_busy(i.session.state)))
     });
+    // 会話の情報が後から届いても、先に描いた発言の名前が変わるように、信号で渡す。
+    let assistant = Signal::from(memo(move |_| {
+        let provider = info.with(|i| i.as_ref().map(|i| i.session.provider));
+        codex::agent_name(provider.unwrap_or(Provider::ClaudeCode))
+    }));
     // 途中経過は、省データの間は出さない。
     let partial = move || {
         (!saver.get())
@@ -747,6 +759,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     session=id
                     state=session_state
                     shown=Signal::derive(move || showing_checkpoints.get())
+                    agent=assistant
                     on_restored=on_restored
                 />
             </div>
@@ -809,20 +822,20 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                             let seq = message.seq;
                             view! {
                                 {reads::break_before(move || new_at.get(), seq)}
-                                <Message shared=shared session=StoredValue::new(session) channel=channel message=message />
+                                <Message shared=shared session=StoredValue::new(session) channel=channel message=message assistant=assistant />
                             }
                             .into_any()
                         }
                         Dated::Item(chat::Row::Quiet(list)) => {
                             let first = (list[0].0.clone(), list[0].1.seq);
-                            view! { <QuietGroup shared=shared channel=channel first=first rows=all_rows busy=session_busy /> }.into_any()
+                            view! { <QuietGroup shared=shared channel=channel first=first rows=all_rows busy=session_busy assistant=assistant /> }.into_any()
                         }
                     }
                 />
                 {move || {
                     partial().map(|text| view! {
                         <li class="card post">
-                            <p class="meta">"Claude・返答中"</p>
+                            <p class="meta">{move || format!("{}・返答中", assistant.get())}</p>
                             {markdown_view(&text)}
                         </li>
                     })
@@ -882,6 +895,8 @@ fn SessionHead(
                 .paused_since()
                 .filter(|_| limited.is_none())
                 .map(|since| chat::paused_note(since, info.session.paused_hold, now()));
+            let codex = codex::standing_note(&info.session);
+            let held = info.held.filter(|_| info.is_current());
             view! {
                 <div class="reading-row">
                     <h2>{name}</h2>
@@ -889,11 +904,17 @@ fn SessionHead(
                     <Chip>{info.state_label()}</Chip>
                 </div>
                 <p class="meta session-facts" data-ui="session-facts">{facts}</p>
+                {codex.map(|text| view! {
+                    <p class="meta session-facts" data-ui="session-codex">{text}</p>
+                })}
                 {limited.map(|text| view! {
                     <p class="meta session-facts" data-ui="session-limited">{text}</p>
                 })}
                 {paused.map(|text| view! {
                     <p class="meta session-facts" data-ui="session-paused">{text}</p>
+                })}
+                {held.map(|text| view! {
+                    <p class="meta session-facts" data-ui="session-held">{text}</p>
                 })}
                 {restart.map(|text| view! {
                     <p class="meta session-facts session-restart" data-ui="session-restart">{text}</p>
@@ -956,7 +977,7 @@ pub(super) fn QuietGroup(
     rows: Memo<Vec<chat::Row<RowItem>>>,
     /// 会話が処理の途中か。止まった会話のツールは、結果が来なくても実行中と見せない。
     busy: Signal<bool>,
-    #[prop(default = "Claude")] assistant: &'static str,
+    #[prop(into)] assistant: Signal<&'static str>,
 ) -> impl IntoView {
     let first = StoredValue::new(first);
     let items = memo(move |_| {
@@ -1038,12 +1059,14 @@ pub(super) fn Message(
     channel: Memo<Option<(ProjectId, ChannelRef)>>,
     message: Arc<ConversationMessage>,
     /// 返答の発言者の名前。
-    #[prop(default = "Claude")]
-    assistant: &'static str,
+    #[prop(into)]
+    assistant: Signal<&'static str>,
 ) -> AnyView {
-    let who = speaker(&message, assistant);
+    let who = {
+        let message = message.clone();
+        move || speaker(&message, assistant.get())
+    };
     let at = local_time(message.at);
-    let meta = format!("{who}・{at}");
     // 引用やスレッドの起点にできるのは、本文のある自分と返答の発言。サブエージェントの中の発言は除く。
     let text = message.text();
     let origin = (message.role != MessageRole::System
@@ -1073,11 +1096,15 @@ pub(super) fn Message(
     };
     view! {
         <li class=role>
-            <p class="meta">{meta}</p>
+            <p class="meta">{
+                let (who, at) = (who.clone(), at.clone());
+                move || format!("{}・{at}", who())
+            }</p>
             {blocks}
             <crate::view::attach::AttachmentThumbs attachments=message.attachments.clone() saver=saver_signal(shared) />
-            {origin.map(|seq| {
+            {origin.map(|seq| move || {
                 let mine = message.role == MessageRole::User;
+                let who = who();
                 view! {
                     <div class="actions post-actions">
                         {quote_button(&text, who, mine, &at)}
@@ -1364,7 +1391,7 @@ fn SessionComposer(
     use crate::outbox::{Outbox, Pending};
     use crate::view::composer::{Composer, Draft, is_touch};
     use crate::view::send_queue::{
-        OutboxView, QueueOwner, QueuedMessages, drain_outbox, resume_on_connect,
+        OutboxView, QueueOwner, QueuedMessages, RESTART_UI, drain_outbox, resume_on_connect,
     };
 
     let draft = Draft::new(Some(id.with_value(|id| DraftKey::Session(id).key())));
@@ -1383,7 +1410,15 @@ fn SessionComposer(
     let reload = RwSignal::new(0_u32);
     let state = memo(move |_| info.with(|i| i.as_ref().map(|i| i.session.state)));
     let busy = move || state.get().is_some_and(chat::is_busy);
-    let ended = move || state.get().is_some_and(chat::is_ended);
+    let session = memo(move |_| info.with(|i| i.as_ref().map(|i| i.session.clone())));
+    // 会話の相手は途中で変わらず、この欄は会話の情報が届いてから描く。
+    let provider = session.with_untracked(|s| s.as_ref().map(|s| s.provider));
+    let provider = provider.unwrap_or(Provider::ClaudeCode);
+    let closed = memo(move |_| session.with(|s| s.as_ref().and_then(codex::closed_note)));
+    let is_codex = provider == Provider::Codex;
+    let closing = Closing::new(memo(move |_| {
+        session.with(|s| s.as_ref().is_some_and(codex::is_open))
+    }));
 
     // 「今すぐ伝える」（#487）。押すと確かめを出し、もう一度押すと送る。
     let telling = RwSignal::new(false);
@@ -1466,7 +1501,7 @@ fn SessionComposer(
         told_late.set(false);
         drain();
     });
-    let can_tell_now = move || state.get().is_some_and(chat::can_tell_now);
+    let can_tell_now = memo(move |_| session.with(|s| s.as_ref().is_some_and(codex::can_tell_now)));
     // 前の文をまだ送り終えていなければ、その後ろに並んで「今すぐ」にならないので、押せなくする。
     let tell_ready = move || draft.ready(!outbox.with(Outbox::is_empty));
     let tell_now = move || {
@@ -1487,7 +1522,7 @@ fn SessionComposer(
     // 確かめの間に作業が終わったら、割り込むものがないので閉じる（ふつうに送れる）。中のボタンにあった焦点は、
     // 失わないよう書く欄へ移す。
     effect(move |_| {
-        if can_tell_now() || !telling.get_untracked() {
+        if can_tell_now.get() || !telling.get_untracked() {
             return;
         }
         let inside = tell_panel.get_untracked().is_some_and(|panel| {
@@ -1508,7 +1543,7 @@ fn SessionComposer(
     // 溜めたレビューを1つの発言にして、入力欄と同じ道（順番待ち）で送る。終わったセッションと、
     // 送っている途中（前の文の結果を待っている）には送らない。
     let review_blocked = move || {
-        state.try_get().flatten().is_some_and(chat::is_ended)
+        closed.try_get().flatten().is_some()
             || running.try_get().unwrap_or(true)
             || !outbox.try_with(Outbox::is_empty).unwrap_or(false)
     };
@@ -1529,8 +1564,9 @@ fn SessionComposer(
         scroll_to_bottom();
     });
     let review_note = Signal::derive(move || {
-        if ended() {
-            Some("このセッションは終わっているので送れません。")
+        let over = session.with(|s| s.as_ref().and_then(codex::review_closed_note));
+        if over.is_some() {
+            over
         } else if running.get() || !outbox.with(Outbox::is_empty) {
             Some("前の文を送っている途中です。終わったら送れます。")
         } else if busy() {
@@ -1553,6 +1589,9 @@ fn SessionComposer(
     // 断られた文を最初の文にして、同じ役割・同じ紐づけで新しいセッションを始め、その画面へ移る。
     // 文は始められてから順番待ちから外す（始める途中で画面を移っても、文は下書きとして残る）。
     let restart = Callback::new(move |()| {
+        if restarting.get_untracked() {
+            return;
+        }
         let Some(chat::Restart { role, target, also }) = restart_to.get_untracked() else {
             return;
         };
@@ -1562,15 +1601,8 @@ fn SessionComposer(
         let key = restart_key
             .try_update_value(|key| key.get_or_insert_with(client::new_key).clone())
             .unwrap_or_else(client::new_key);
-        let request = StartSessionRequest {
-            role,
-            target,
-            prompt: (!text.trim().is_empty()).then_some(text),
-            model: None,
-            effort: None,
-            provider: None,
-            idempotency_key: key,
-        };
+        let prompt = (!text.trim().is_empty()).then_some(text);
+        let request = codex::start_request(role, target, prompt, provider, key);
         let from = id.get_value();
         restarting.set(true);
         error.set(None);
@@ -1612,6 +1644,42 @@ fn SessionComposer(
             restarting.try_set(false);
         });
     });
+    let can_restart = memo(move |_| {
+        restart_to.with(Option::is_some)
+            && !restarting.get()
+            && outbox.with(Outbox::text_only)
+            && shared.snapshot.with(|s| {
+                let (codex, sessions) = s
+                    .as_ref()
+                    .map_or((None, &[][..]), |s| (s.codex.as_ref(), &s.sessions));
+                codex::can_restart(provider, codex, sessions)
+            })
+    });
+    // Codex では、先に説明を開く。
+    let explaining = RwSignal::new(false);
+    let on_restart = match provider {
+        Provider::ClaudeCode => restart,
+        Provider::Codex => Callback::new(move |()| explaining.set(true)),
+    };
+    // 説明を読んでいる間に使えなくなったら、説明も閉じる。
+    effect(move |_| {
+        let offered = shared
+            .snapshot
+            .with(|s| codex::offer(s.as_ref().and_then(|s| s.codex.as_ref())) == Offer::Button);
+        if !offered && explaining.get_untracked() {
+            explaining.set(false);
+            closing.focus_note();
+        }
+    });
+    let stop_explaining = Callback::new(move |()| {
+        explaining.set(false);
+        let button = document().query_selector(&format!("[data-ui={RESTART_UI}]"));
+        if let Some(button) = button.ok().flatten()
+            && let Ok(button) = button.dyn_into::<web_sys::HtmlElement>()
+        {
+            let _ = button.focus();
+        }
+    });
     let interrupt = move |_| {
         stopping.set(true);
         error.set(None);
@@ -1641,14 +1709,12 @@ fn SessionComposer(
             stuck=Signal::derive(move || {
                 over.get()
                     || paused.get().is_none()
-                        && (ended() || state.get() == Some(SessionState::Unknown))
+                        && (closed.get().is_some() || state.get() == Some(SessionState::Unknown))
             })
             paused=paused
             any=any_queued
             over=over
-            codex=Signal::derive(move || {
-                info.with(|i| i.as_ref().is_some_and(|i| i.session.provider == Provider::Codex))
-            })
+            codex=Signal::stored(provider == Provider::Codex)
             // 押したボタンは消えるので、焦点を書く欄へ戻す（指で触る端末では、キーボードを勝手に出さない）。
             on_resent=Callback::new(move |()| {
                 if !is_touch() {
@@ -1665,28 +1731,31 @@ fn SessionComposer(
         <OutboxView
             outbox=outbox
             on_retry=Callback::new(move |()| {
+                explaining.set(false);
                 outbox.update(Outbox::retry);
                 drain();
             })
             on_discard=Callback::new(move |back: String| {
+                explaining.set(false);
                 // 取りやめたレビューの文は、コメントとして一覧に残っている。
                 review_sent.try_set_value(None);
                 if !back.is_empty() {
                     draft.put_back(&back);
                 }
             })
-            on_restart=restart
-            can_restart=Signal::derive(move || {
-                restart_to.with(Option::is_some) && !restarting.get() && outbox.with(Outbox::text_only)
-            })
+            on_restart=on_restart
+            can_restart=can_restart
         />
+        <Show when=move || explaining.get() && outbox.with(Outbox::refused)>
+            <StartGuide shared=shared starting=restarting pinned=true on_start=restart on_cancel=stop_explaining />
+        </Show>
         <Composer
             draft=draft
             on_send=send
-            label="Claude に送る文"
+            label=codex::field_text(provider).0
             rows=4
-            placeholder="Claude に送る文（Markdown。Ctrl+Enter で送信）"
-            disabled=Signal::derive(ended)
+            placeholder=codex::field_text(provider).1
+            disabled=Signal::derive(move || closed.get().is_some())
             send_label=Signal::derive(move || if busy() { "順番待ちに入れる" } else { "送る" })
             preview=preview
         >
@@ -1698,7 +1767,8 @@ fn SessionComposer(
                     "中断"
                 </button>
             </Show>
-            <Show when=can_tell_now>
+            <CloseButton closing=closing />
+            <Show when=move || can_tell_now.get()>
                 <button
                     type="button"
                     node_ref=tell_button
@@ -1737,16 +1807,20 @@ fn SessionComposer(
                 </div>
             </div>
         </Show>
+        <CloseConfirm closing=closing id=id session=session />
         // 更新のために止めた会話では、順番待ちの側の文が、いつ渡るかを言う。
         {move || (told_late.get() && paused.get().is_none()).then(|| view! { <p class="hint" role="status">{chat::TELL_NOW_QUEUED}</p> })}
-        {move || ended().then(|| view! { <p class="hint">"このセッションは終わっているので、送れません。続けるときは fork してください。"</p> })}
+        // 終わらせた後は、焦点をここへ移す。文が変わっても行は作り直さない（焦点が外れる）。
+        <Show when=move || closed.with(Option::is_some)>
+            <p class="hint" node_ref=closing.note tabindex=is_codex.then_some("-1") role=is_codex.then_some("status")>{move || closed.get()}</p>
+        </Show>
         {move || {
             let when = if state.get() == Some(SessionState::Queued) {
                 "起こす順番を待っています。送った文は順番待ちに入り、起きたら古い順に渡します。"
             } else {
                 "作業中か判断待ちです。送った文は順番待ちに入り、今のターンのあとに古い順に渡します。"
             };
-            (busy() && !ended()).then(|| view! { <p class="hint">{when}</p> })
+            (busy() && closed.get().is_none()).then(|| view! { <p class="hint">{when}</p> })
         }}
         {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
     }
@@ -1767,6 +1841,7 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
                         generated_at: s.generated_at,
                         online,
                         limited: chat::limit_wait(s, session).map(|waiting| waiting.hold),
+                        held: None,
                     })
                     .collect::<Vec<_>>()
             })
@@ -1774,33 +1849,22 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
     });
     let starting = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    // 失敗や時間切れのあとに押し直しても2つ起動しないように、成功するまで役割ごとに同じ鍵を使う。
-    let keys = StoredValue::new(Vec::<(SessionRole, IdempotencyKey)>::new());
-    let start = move |role: SessionRole| {
+    let keys = StoredValue::new(codex::StartKeys::default());
+    let start = move |role: SessionRole, provider: Provider| {
         if starting.get_untracked() {
             return;
         }
-        let known = keys.with_value(|k| k.iter().find(|(r, _)| *r == role).map(|(_, k)| k.clone()));
-        let key = known.unwrap_or_else(|| {
-            let key = client::new_key();
-            keys.update_value(|k| k.push((role, key.clone())));
-            key
-        });
-        let request = StartSessionRequest {
-            role,
-            target: BindingTarget::Work(work.get_value()),
-            prompt: None,
-            model: None,
-            effort: None,
-            provider: None,
-            idempotency_key: key,
-        };
+        let key = keys
+            .try_update_value(|keys| keys.key_for(role, provider, client::new_key))
+            .unwrap_or_else(client::new_key);
+        let target = BindingTarget::Work(work.get_value());
+        let request = codex::start_request(role, target, None, provider, key);
         starting.set(true);
         error.set(None);
         spawn_local(async move {
             match client::start_session(&request).await {
                 Ok(response) => {
-                    keys.try_update_value(|k| k.retain(|(r, _)| *r != role));
+                    keys.try_update_value(|keys| keys.started(role, provider));
                     if let Some(window) = web_sys::window() {
                         let _ = window
                             .location()
@@ -1814,27 +1878,72 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
             starting.try_set(false);
         });
     };
+    // 「Codex で始める」（#90）。押すと説明を開き、もう一度押すと始める。
+    let offer = memo(move |_| {
+        shared
+            .snapshot
+            .with(|s| codex::offer(s.as_ref().and_then(|s| s.codex.as_ref())))
+    });
+    let offered = move || offer.with(|offer| *offer == Offer::Button);
+    let explaining = RwSignal::new(false);
+    let codex_button = NodeRef::<leptos::html::Button>::new();
+    let stop_explaining = Callback::new(move |()| {
+        explaining.set(false);
+        if let Some(button) = codex_button.get_untracked() {
+            let _ = button.focus();
+        }
+    });
     view! {
         <section class="card reading-card" aria-label="この作業の会話">
             <div class="reading-row">
                 <h2>"会話"</h2>
-                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Work))>
+                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Work, Provider::ClaudeCode))>
                     "作業用を始める"
                 </button>
-                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Chat))>
+                <Show when=offered>
+                    <button
+                        type="button"
+                        node_ref=codex_button
+                        data-ui="codex-start"
+                        aria-expanded=move || explaining.get().to_string()
+                        disabled=move || starting.get()
+                        // 続けて押した2つ目（ダブルクリック）で閉じない。
+                        on:click=click_fn(move |ev| {
+                            if ev.detail() <= 1 {
+                                explaining.update(|explaining| *explaining = !*explaining);
+                            }
+                        })
+                    >
+                        "Codex で始める"
+                    </button>
+                </Show>
+                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Chat, Provider::ClaudeCode))>
                     "会話用を始める"
                 </button>
                 {move || starting.get().then(|| view! { <span class="weak">"起動中…"</span> })}
             </div>
+            {move || match offer.get() {
+                Offer::Refused(why) => Some(view! { <p class="hint" data-ui="codex-refused">{why}</p> }),
+                Offer::Hidden | Offer::Button => None,
+            }}
+            <Show when=move || explaining.get() && offered()>
+                <StartGuide
+                    shared=shared
+                    starting=starting
+                    on_start=Callback::new(move |()| start(SessionRole::Work, Provider::Codex))
+                    on_cancel=stop_explaining
+                />
+            </Show>
             {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
             <ul class="files">
                 {move || sessions.get().into_iter().map(|info| {
                     let role = chat::role_label(info.session.role);
                     let name = info.session.name.clone().unwrap_or_else(|| format!("{role}の会話"));
+                    let tag = codex::tag(info.session.provider).map(|tag| format!("{tag}・"));
                     view! {
                         <li>
                             <a href=route::session_href(&info.session.id)>{name}</a>
-                            <span class="weak">{format!("　{role}・{}", info.state_label())}</span>
+                            <span class="weak">{format!("　{}{role}・{}", tag.unwrap_or_default(), info.state_label())}</span>
                         </li>
                     }
                 }).collect_view()}

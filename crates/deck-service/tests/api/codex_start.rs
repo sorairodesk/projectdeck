@@ -341,7 +341,7 @@ impl Deck {
 }
 
 /// 終わらせている途中の断りか。
-fn assert_reclaiming(refused: Result<AgentSession, ApiError>) {
+pub(crate) fn assert_reclaiming(refused: Result<AgentSession, ApiError>) {
     let error = refused.unwrap_err();
     assert_eq!(error.kind, ApiErrorKind::Conflict);
     assert_eq!(error.hint, Some(ApiErrorHint::RetryLater), "{error:?}");

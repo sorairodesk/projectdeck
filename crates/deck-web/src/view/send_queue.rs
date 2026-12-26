@@ -504,8 +504,8 @@ fn focus_free(row: NodeRef<Li>) -> bool {
     })
 }
 
-/// 出した確かめの欄を、順番待ちの中で見える所へ送る（順番待ちは、長いと中で送る）。
-fn reveal(panel: NodeRef<Div>) {
+/// 出した確かめの欄を、見える所へ送る（順番待ちは、長いと中で送る）。
+pub(super) fn reveal(panel: NodeRef<Div>) {
     request_animation_frame(move || {
         if let Some(panel) = panel.try_get_untracked().flatten() {
             let nearest = web_sys::ScrollIntoViewOptions::new();
@@ -611,6 +611,9 @@ pub fn resume_on_connect(shared: Shared, outbox: RwSignal<Outbox>, drain: impl F
     });
 }
 
+/// 「新しいセッションで始める」のボタンの目印。
+pub const RESTART_UI: &str = "outbox-restart";
+
 /// まだサービスが受け取っていない文。つながらずに待っていれば「未送信 N 件」と、つながったら押した順に
 /// 送ることを出す。送れなかったら、送り直すか取りやめるかを選ぶ。どちらでも、取りやめれば欄に書き戻す
 /// （レビューのコメントをまとめた文は書き戻さない）。
@@ -710,7 +713,7 @@ pub fn OutboxView(
                     })}
                     <div class="actions">
                         {restart().map(|on_restart| view! {
-                            <button type="button" class="primary" on:click=click_fn(move |_| on_restart.run(()))>
+                            <button type="button" class="primary" data-ui=RESTART_UI on:click=click_fn(move |_| on_restart.run(()))>
                                 "新しいセッションで始める"
                             </button>
                         })}

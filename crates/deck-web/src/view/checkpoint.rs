@@ -31,6 +31,8 @@ pub fn SessionCheckpointsView(
     /// 今見えているか。隠れていたあと見えたときに取り直す（隠れている間に増えたものを映すため）。
     #[prop(into)]
     shown: Signal<bool>,
+    /// 会話の相手の名前。
+    agent: Signal<&'static str>,
     /// 戻したあとに呼ぶ（変更の画面などを取り直させる）。
     on_restored: Callback<()>,
 ) -> impl IntoView {
@@ -161,7 +163,8 @@ pub fn SessionCheckpointsView(
             pending_at.try_set(crate::browser::now_ms());
             match sent {
                 Ok(outcome) => {
-                    done.try_set(Some(restored_text(&outcome.restored, &outcome.kept)));
+                    let agent = agent.try_get_untracked().unwrap_or_default();
+                    done.try_set(Some(restored_text(&outcome.restored, &outcome.kept, agent)));
                     working.try_set(false);
                     on_restored.run(());
                     load();
