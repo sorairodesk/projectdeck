@@ -68,12 +68,11 @@ final class ForwardPlanTests: XCTestCase {
 
         XCTAssertEqual(model.forwardReport?.sent, 1)
         let found = try records(transport)
-        XCTAssertEqual(found.count, 1)
-        XCTAssertEqual(found[0].first, "a")
-        XCTAssertEqual(found[0].sent, ["b"])
-        XCTAssertEqual(found[0].failed, ["c"])
-        XCTAssertEqual(found[0].skipped, ["d"])
-        XCTAssertEqual(found[0].excluded, ["e"])
+        XCTAssertEqual(found.map(\.first), ["a"])
+        XCTAssertEqual(found.map(\.sent), [["b"]])
+        XCTAssertEqual(found.map(\.failed), [["c"]])
+        XCTAssertEqual(found.map(\.skipped), [["d"]])
+        XCTAssertEqual(found.map(\.excluded), [["e"]])
     }
 
     /// 送り直しは同じ鍵で1度だけ。残せなくても、答えの結果の表示は変えない。
@@ -82,7 +81,7 @@ final class ForwardPlanTests: XCTestCase {
         let (transport, model) = try await answer(a, others: [b], replies: [try reply(a), try reply(b)])
         let found = try records(transport)
         XCTAssertEqual(found.count, 2)
-        XCTAssertEqual(found[0], found[1])
+        XCTAssertEqual(Set(found).count, 1)
         XCTAssertNil(model.notice)
         XCTAssertEqual(model.forwardReport?.sent, 1)
         XCTAssertEqual(model.forwardReport?.failed, [])
@@ -110,5 +109,39 @@ final class ForwardPlanTests: XCTestCase {
         let found = try records(transport)
         XCTAssertEqual(found.map(\.sent), [["b"]])
         XCTAssertEqual(found.map(\.skipped), [["d"]])
+    }
+
+    /// 答えが届くのを待つ間に組から外したものへは、送らない。記録には外したものとして残す。
+    func testATargetLeftOutWhileWaitingIsNotSentTo() async throws {
+        let (a, b, c) = (item("a", 1), item("b", 2), item("c", 3))
+        let (transport, model) = try await answer(
+            a, others: [b, c],
+            replies: [
+                .failure(.notConnectedToInternet), try reply(a), try reply(b), .status(200, try fixture("group_answer")),
+            ])
+        model.excludeFromMerge("c")
+        await model.sendQueuedAnswers()
+        await model.groupRecording?.value
+        XCTAssertFalse(transport.requests.contains { $0.url?.path == "/v2/attention/c/answer" })
+        XCTAssertEqual(model.forwardReport?.sent, 1)
+        let found = try records(transport)
+        XCTAssertEqual(found.map(\.sent), [["b"]])
+        XCTAssertEqual(found.map(\.excluded), [["c"]])
+    }
+
+    /// 送る前にほかで閉じたものは、送らなかったものとして残す。
+    func testATargetClosedElsewhereIsRecordedAsSkipped() async throws {
+        let (a, b, c) = (item("a", 1), item("b", 2), item("c", 3))
+        let (transport, model) = try await answer(
+            a, others: [b, c],
+            replies: [
+                .failure(.notConnectedToInternet), try snapshot([a, b]), try reply(a), try reply(b),
+                .status(200, try fixture("group_answer")),
+            ])
+        await model.refresh(full: true)
+        await model.sendQueuedAnswers()
+        await model.groupRecording?.value
+        XCTAssertEqual(try records(transport).map(\.skipped), [["c"]])
+        XCTAssertEqual(model.forwardReport?.skipped.map(\.reason), ["もう閉じている"])
     }
 }

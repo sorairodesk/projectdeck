@@ -754,7 +754,8 @@ public final class DeckModel {
         return AttentionMerge.Note(item: item, reason: group.reason, others: others) { state?.origin(of: $0) }
     }
 
-    /// 似た判断待ちの候補から外す。この端末の、アプリを開いているあいだだけ覚える（サービスには送らない）。
+    /// 似た判断待ちの候補から外す。この端末の、アプリを開いているあいだだけ覚える。サービスへは、まとめて送ったときの
+    /// 記録（#994）にだけ入れる。
     public func excludeFromMerge(_ id: AttentionId) {
         mergeExcluded.insert(id)
     }
@@ -806,10 +807,13 @@ public final class DeckModel {
     /// 何件送れて何件送れなかったかを `forwardReport` に出す（Web の `forward.rs` と同じ）。1件でも届いたら、
     /// 組の記録を残す（#994）。
     private func forward(from item: AttentionItem, answer: AttentionAnswer, plan: ForwardPlan) async {
-        guard !plan.targets.isEmpty else { return }
+        // 答えが届くのを待つ間に組から外したものへは送らない（Web と同じ）。
+        let left = plan.targets.map(\.id).filter(mergeExcluded.contains)
+        let targets = plan.targets.filter { !left.contains($0.id) }
+        guard !targets.isEmpty else { return }
         var report = AttentionMerge.ForwardReport()
         var (sent, failed, skipped) = ([AttentionId](), [AttentionId](), plan.skipped)
-        for target in plan.targets {
+        for target in targets {
             let title = AttentionMerge.plainLine(AttentionMerge.title(target), max: 40)
             // 送るまでにほかで答えられていれば、送らない。
             guard state?.attention.contains(where: { $0.id == target.id }) ?? false else {
@@ -854,7 +858,7 @@ public final class DeckModel {
             recordGroup(
                 RecordGroupAnswerRequest(
                     idempotency_key: DeckAPIClient.newIdempotencyKey(), first: item.id, sent: sent, failed: failed,
-                    skipped: skipped, excluded: plan.excluded))
+                    skipped: skipped, excluded: plan.excluded + left))
         }
     }
 
