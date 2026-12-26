@@ -1,22 +1,36 @@
 //! Codex の会話（#90）だけに出す部品。文と決まりは [`crate::codex`]。
 
 use deck_api::{AgentSession, SessionId};
-use leptos::html::{Button, P};
+use leptos::html::{Button, Div, P};
 use leptos::prelude::*;
 
 use crate::chat;
 use crate::client;
 use crate::codex;
+use crate::route;
+use crate::sync::Shared;
 use crate::view::composer::is_touch;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::send_queue::reveal;
 use crate::view::session::scroll_to_bottom;
-use crate::view::small::{Show, click_fn, effect, spawn_local};
+use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
 
 /// 焦点のあった所が消えたか押せなくなって、焦点がどこにもないか。
 fn focus_lost() -> bool {
     let document = document();
     let active = document.active_element();
     active.is_none_or(|active| document.body().is_some_and(|body| *body == active))
+}
+
+/// ボタンが押せるように戻ってから、焦点を戻す。待つ間にほかへ移していれば動かさない。
+fn focus_back(button: NodeRef<Button>) {
+    request_animation_frame(move || {
+        if let Some(button) = button.try_get_untracked().flatten()
+            && focus_lost()
+        {
+            let _ = button.focus();
+        }
+    });
 }
 
 /// 断られた後に、会話を取り直す回数と間。終わる途中に入ったことは、断りより少し遅れて見えることがある。
@@ -141,14 +155,7 @@ pub fn CloseConfirm(
             };
             error.try_set(Some(failure));
             busy.try_set(false);
-            // ボタンが押せるように戻ってから、焦点を戻す。待つ間にほかへ移していれば動かさない。
-            request_animation_frame(move || {
-                if let Some(go) = go.try_get_untracked().flatten()
-                    && focus_lost()
-                {
-                    let _ = go.focus();
-                }
-            });
+            focus_back(go);
         });
     };
     view! {
@@ -175,5 +182,75 @@ pub fn CloseConfirm(
                 </div>
             </div>
         </Show>
+    }
+}
+
+/// Codex で始める前の説明と、「始める」「やめる」。始められないと分かっていれば、押せなくして、わけと行き先を出す。
+#[component]
+pub fn StartGuide(
+    shared: Shared,
+    /// 始めている途中。
+    starting: RwSignal<bool>,
+    /// 画面の下に貼り付いた欄に置くか。長い説明を中で送るので、キーボードで送れるようにする。
+    #[prop(optional)]
+    pinned: bool,
+    on_start: Callback<()>,
+    on_cancel: Callback<()>,
+) -> impl IntoView {
+    let blocked = memo(move |_| {
+        // 始めた会話は、応答より先に一覧に出る。それを「開いている」とは言わない。
+        if starting.get() {
+            return None;
+        }
+        shared.snapshot.with(|s| {
+            let s = s.as_ref()?;
+            codex::blocked(s.codex.as_ref(), &s.sessions)
+        })
+    });
+    let go = NodeRef::<Button>::new();
+    // ここから始めて断られたら、焦点を戻す。
+    let pressed = StoredValue::new(false);
+    effect(move |_| {
+        if !starting.get() && pressed.get_value() {
+            pressed.set_value(false);
+            focus_back(go);
+        }
+    });
+    let panel = NodeRef::<Div>::new();
+    reveal(panel);
+    view! {
+        <div class="tell-now" node_ref=panel role="group" aria-label="Codex で始める前の説明" data-ui="codex-start-guide">
+            <div class="codex-notes" role="status" tabindex=pinned.then_some("0")>
+                <p>"Codex で始める前に"</p>
+                <ul>{codex::START_NOTES.map(|note| view! { <li>{note}</li> }).collect_view()}</ul>
+            </div>
+            {move || blocked.get().map(|why| view! {
+                <p role="status" data-ui="codex-start-blocked">
+                    {why.before}
+                    {why.to.map(|(id, name)| view! { <a href=route::session_href(&id)>{name}</a> })}
+                    {why.after}
+                </p>
+            })}
+            <div class="actions">
+                <button
+                    type="button"
+                    class="primary"
+                    node_ref=go
+                    disabled=move || starting.get() || blocked.with(Option::is_some)
+                    // 続けて押した2つ目（ダブルクリック）は、説明を読んでいないので数えない。
+                    on:click=click_fn(move |ev| {
+                        if ev.detail() <= 1 {
+                            on_start.run(());
+                            pressed.set_value(true);
+                        }
+                    })
+                >
+                    "始める"
+                </button>
+                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| on_cancel.run(()))>
+                    "やめる"
+                </button>
+            </div>
+        </div>
     }
 }

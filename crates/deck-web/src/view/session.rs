@@ -7,17 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use deck_api::{
     AgentSession, AttentionItem, BindingRequest, BindingTarget, BlockId, ChannelRef, ContentBlock,
     ConversationMessage, Detail, Freshness, IdempotencyKey, MessageRef, MessageRole, OmitReason,
-    ProjectId, Provider, SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor,
-    Timestamp, Truncation, WaitHold, WorkBinding, WorkRef,
+    ProjectId, Provider, SessionId, SessionRole, SessionState, ThreadAnchor, Timestamp, Truncation,
+    WaitHold, WorkBinding, WorkRef,
 };
 use leptos::prelude::*;
+use wasm_bindgen::JsCast as _;
 
 use crate::agent_list;
 use crate::attach;
 use crate::base::{Connection, DataMode};
 use crate::chat::{self, PAGE_LIMIT};
 use crate::client;
-use crate::codex;
+use crate::codex::{self, Offer};
 use crate::day_break::Dated;
 use crate::route;
 use crate::sync::Shared;
@@ -26,7 +27,7 @@ use crate::unread;
 use crate::view::attach::ConversationImage;
 use crate::view::checkpoint::SessionCheckpointsView;
 use crate::view::choices::chat_markdown_view;
-use crate::view::codex::{CloseButton, CloseConfirm, Closing};
+use crate::view::codex::{CloseButton, CloseConfirm, Closing, StartGuide};
 use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::diff::{ReviewDraft, ReviewPending, SessionDiffView};
 use crate::view::markdown::markdown_view;
@@ -1390,7 +1391,7 @@ fn SessionComposer(
     use crate::outbox::{Outbox, Pending};
     use crate::view::composer::{Composer, Draft, is_touch};
     use crate::view::send_queue::{
-        OutboxView, QueueOwner, QueuedMessages, drain_outbox, resume_on_connect,
+        OutboxView, QueueOwner, QueuedMessages, RESTART_UI, drain_outbox, resume_on_connect,
     };
 
     let draft = Draft::new(Some(id.with_value(|id| DraftKey::Session(id).key())));
@@ -1587,6 +1588,9 @@ fn SessionComposer(
     // 断られた文を最初の文にして、同じ役割・同じ紐づけで新しいセッションを始め、その画面へ移る。
     // 文は始められてから順番待ちから外す（始める途中で画面を移っても、文は下書きとして残る）。
     let restart = Callback::new(move |()| {
+        if restarting.get_untracked() {
+            return;
+        }
         let Some(chat::Restart { role, target, also }) = restart_to.get_untracked() else {
             return;
         };
@@ -1596,15 +1600,8 @@ fn SessionComposer(
         let key = restart_key
             .try_update_value(|key| key.get_or_insert_with(client::new_key).clone())
             .unwrap_or_else(client::new_key);
-        let request = StartSessionRequest {
-            role,
-            target,
-            prompt: (!text.trim().is_empty()).then_some(text),
-            model: None,
-            effort: None,
-            provider: None,
-            idempotency_key: key,
-        };
+        let prompt = (!text.trim().is_empty()).then_some(text);
+        let request = codex::start_request(role, target, prompt, provider, key);
         let from = id.get_value();
         restarting.set(true);
         error.set(None);
@@ -1645,6 +1642,32 @@ fn SessionComposer(
             }
             restarting.try_set(false);
         });
+    });
+    let can_restart = memo(move |_| {
+        restart_to.with(Option::is_some)
+            && !restarting.get()
+            && outbox.with(Outbox::text_only)
+            && shared.snapshot.with(|s| {
+                let (codex, sessions) = s
+                    .as_ref()
+                    .map_or((None, &[][..]), |s| (s.codex.as_ref(), &s.sessions));
+                codex::can_restart(provider, codex, sessions)
+            })
+    });
+    // Codex では、先に説明を開く。
+    let explaining = RwSignal::new(false);
+    let on_restart = match provider {
+        Provider::ClaudeCode => restart,
+        Provider::Codex => Callback::new(move |()| explaining.set(true)),
+    };
+    let stop_explaining = Callback::new(move |()| {
+        explaining.set(false);
+        let button = document().query_selector(&format!("[data-ui={RESTART_UI}]"));
+        if let Some(button) = button.ok().flatten()
+            && let Ok(button) = button.dyn_into::<web_sys::HtmlElement>()
+        {
+            let _ = button.focus();
+        }
     });
     let interrupt = move |_| {
         stopping.set(true);
@@ -1697,22 +1720,24 @@ fn SessionComposer(
         <OutboxView
             outbox=outbox
             on_retry=Callback::new(move |()| {
+                explaining.set(false);
                 outbox.update(Outbox::retry);
                 drain();
             })
             on_discard=Callback::new(move |back: String| {
+                explaining.set(false);
                 // 取りやめたレビューの文は、コメントとして一覧に残っている。
                 review_sent.try_set_value(None);
                 if !back.is_empty() {
                     draft.put_back(&back);
                 }
             })
-            on_restart=restart
-            can_restart=Signal::derive(move || {
-                // 元と違う相手で、黙って始めない。
-                provider != Provider::Codex && restart_to.with(Option::is_some) && !restarting.get() && outbox.with(Outbox::text_only)
-            })
+            on_restart=on_restart
+            can_restart=can_restart
         />
+        <Show when=move || explaining.get() && outbox.with(Outbox::refused)>
+            <StartGuide shared=shared starting=restarting pinned=true on_start=restart on_cancel=stop_explaining />
+        </Show>
         <Composer
             draft=draft
             on_send=send
@@ -1816,33 +1841,22 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
     });
     let starting = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    // 失敗や時間切れのあとに押し直しても2つ起動しないように、成功するまで役割ごとに同じ鍵を使う。
-    let keys = StoredValue::new(Vec::<(SessionRole, IdempotencyKey)>::new());
-    let start = move |role: SessionRole| {
+    let keys = StoredValue::new(codex::StartKeys::default());
+    let start = move |role: SessionRole, provider: Provider| {
         if starting.get_untracked() {
             return;
         }
-        let known = keys.with_value(|k| k.iter().find(|(r, _)| *r == role).map(|(_, k)| k.clone()));
-        let key = known.unwrap_or_else(|| {
-            let key = client::new_key();
-            keys.update_value(|k| k.push((role, key.clone())));
-            key
-        });
-        let request = StartSessionRequest {
-            role,
-            target: BindingTarget::Work(work.get_value()),
-            prompt: None,
-            model: None,
-            effort: None,
-            provider: None,
-            idempotency_key: key,
-        };
+        let key = keys
+            .try_update_value(|keys| keys.key_for(role, provider, client::new_key))
+            .unwrap_or_else(client::new_key);
+        let target = BindingTarget::Work(work.get_value());
+        let request = codex::start_request(role, target, None, provider, key);
         starting.set(true);
         error.set(None);
         spawn_local(async move {
             match client::start_session(&request).await {
                 Ok(response) => {
-                    keys.try_update_value(|k| k.retain(|(r, _)| *r != role));
+                    keys.try_update_value(|keys| keys.started(role, provider));
                     if let Some(window) = web_sys::window() {
                         let _ = window
                             .location()
@@ -1856,18 +1870,62 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
             starting.try_set(false);
         });
     };
+    // 「Codex で始める」（#90）。押すと説明を開き、もう一度押すと始める。
+    let offer = memo(move |_| {
+        shared
+            .snapshot
+            .with(|s| codex::offer(s.as_ref().and_then(|s| s.codex.as_ref())))
+    });
+    let offered = move || offer.with(|offer| *offer == Offer::Button);
+    let explaining = RwSignal::new(false);
+    let codex_button = NodeRef::<leptos::html::Button>::new();
+    let stop_explaining = Callback::new(move |()| {
+        explaining.set(false);
+        if let Some(button) = codex_button.get_untracked() {
+            let _ = button.focus();
+        }
+    });
     view! {
         <section class="card reading-card" aria-label="この作業の会話">
             <div class="reading-row">
                 <h2>"会話"</h2>
-                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Work))>
+                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Work, Provider::ClaudeCode))>
                     "作業用を始める"
                 </button>
-                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Chat))>
+                <Show when=offered>
+                    <button
+                        type="button"
+                        node_ref=codex_button
+                        data-ui="codex-start"
+                        aria-expanded=move || explaining.get().to_string()
+                        disabled=move || starting.get()
+                        // 続けて押した2つ目（ダブルクリック）で閉じない。
+                        on:click=click_fn(move |ev| {
+                            if ev.detail() <= 1 {
+                                explaining.update(|explaining| *explaining = !*explaining);
+                            }
+                        })
+                    >
+                        "Codex で始める"
+                    </button>
+                </Show>
+                <button type="button" disabled=move || starting.get() on:click=click_fn(move |_| start(SessionRole::Chat, Provider::ClaudeCode))>
                     "会話用を始める"
                 </button>
                 {move || starting.get().then(|| view! { <span class="weak">"起動中…"</span> })}
             </div>
+            {move || match offer.get() {
+                Offer::Refused(why) => Some(view! { <p class="hint" data-ui="codex-refused">{why}</p> }),
+                Offer::Hidden | Offer::Button => None,
+            }}
+            <Show when=move || explaining.get() && offered()>
+                <StartGuide
+                    shared=shared
+                    starting=starting
+                    on_start=Callback::new(move |()| start(SessionRole::Work, Provider::Codex))
+                    on_cancel=stop_explaining
+                />
+            </Show>
             {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
             <ul class="files">
                 {move || sessions.get().into_iter().map(|info| {

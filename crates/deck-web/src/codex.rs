@@ -3,7 +3,10 @@
 //! 文は長いので、後から読む会話と作業の画面からだけ使う（最初に読む分を増やさない）。断る・断らないは、いつもサービスが
 //! 決め直す。
 
-use deck_api::{AgentSession, CodexView, Provider, SessionId, SessionState};
+use deck_api::{
+    AgentSession, BindingTarget, CodexView, IdempotencyKey, Provider, SessionId, SessionRole,
+    SessionState, StartSessionRequest,
+};
 
 use crate::chat;
 
@@ -117,8 +120,133 @@ pub fn held_note(codex: Option<&CodexView>, session: &SessionId) -> Option<&'sta
     )
 }
 
+/// Codex で始める前に見せること。書ける sandbox にしたら、1つ目を同じ PR で直す（deck-service の `executor_start.rs` の
+/// `permission_limit` も）。
+pub const START_NOTES: [&str; 5] = [
+    "ファイルは読むだけです。ファイルの変更の確認には「断る」しか選べません。書き込みや通信が要るコマンドは、1つずつ確認が出ます。実装から PR までを任せる使い方には、まだ向きません。",
+    "確認に10分答えないと、Deck が断ります。bot は代わりに答えません。",
+    "同時に動かせる Codex の会話は1つだけです。使い終わったら「この会話を終わらせる」を押してください。",
+    "Deck の更新や再起動で、この会話は終わります。続きはできません。",
+    "モデルと推論の強さは選べません。企画のハーネスや MCP など、Claude 用の設定は使いません。",
+];
+
+/// 作業の画面に出す、Codex で始める口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Offer {
+    /// 何も出さない（設定で入れていない Deck）。
+    Hidden,
+    /// まだ使えないわけの1行だけ。
+    Refused(String),
+    /// 「Codex で始める」のボタン。
+    Button,
+}
+
+pub fn offer(codex: Option<&CodexView>) -> Offer {
+    match codex {
+        None => Offer::Hidden,
+        Some(view) => match &view.refused {
+            Some(why) => Offer::Refused(format!("Codex は、まだ使えません：{why}")),
+            None => Offer::Button,
+        },
+    }
+}
+
+/// 今は始められないわけ。会話への行き先を文の途中に置く。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocked {
+    pub before: &'static str,
+    /// 行き先の会話と、その名前。
+    pub to: Option<(SessionId, String)>,
+    pub after: &'static str,
+}
+
+/// 押せる口があっても、今は始められないなら、そのわけ。先に当たったもの1つ。
+pub fn blocked(codex: Option<&CodexView>, sessions: &[AgentSession]) -> Option<Blocked> {
+    let guards = codex.map_or(&[][..], |view| &view.guards);
+    if guards.iter().any(|guard| guard.ending) {
+        return Some(Blocked {
+            before: "前の Codex を終わらせている途中です。少し待つと始められます。",
+            to: None,
+            after: "",
+        });
+    }
+    let link = |id: &SessionId| {
+        let found = sessions.iter().find(|session| session.id == *id);
+        let name = found.and_then(|session| session.name.clone());
+        Some((id.clone(), name.unwrap_or_else(|| "作業用の会話".into())))
+    };
+    if let Some(guard) = guards.first() {
+        return Some(Blocked {
+            before: "前の Codex（",
+            to: link(&guard.session),
+            after: "）が、まだ終わったと確かめられません。Deck が1分ごとに確かめ直しています。長く続くときは、PC を再起動すると確かめられます。",
+        });
+    }
+    let open = sessions.iter().find(|session| is_open(session))?;
+    Some(Blocked {
+        before: "Codex の会話（",
+        to: link(&open.id),
+        after: "）が開いています。そこで続けるか、終わらせてください。",
+    })
+}
+
+/// 断られた文を、新しい会話で始める口を出すか。Codex の会話の文は、Codex で始められる時だけ。ほかの相手に黙って替えない。
+pub fn can_restart(from: Provider, codex: Option<&CodexView>, sessions: &[AgentSession]) -> bool {
+    match from {
+        Provider::ClaudeCode => true,
+        Provider::Codex => offer(codex) == Offer::Button && blocked(codex, sessions).is_none(),
+    }
+}
+
+/// 会話を始める要求。Claude で始める時は、相手を書かない。
+pub fn start_request(
+    role: SessionRole,
+    target: BindingTarget,
+    prompt: Option<String>,
+    provider: Provider,
+    key: IdempotencyKey,
+) -> StartSessionRequest {
+    StartSessionRequest {
+        role,
+        target,
+        prompt,
+        model: None,
+        effort: None,
+        provider: (provider != Provider::ClaudeCode).then_some(provider),
+        idempotency_key: key,
+    }
+}
+
+/// 失敗や時間切れのあとに押し直しても2つ起動しないように、始められるまで覚えておく鍵。相手が違えば要求の中身も違うので、
+/// 役割と相手の組で分ける。
+#[derive(Debug, Default)]
+pub struct StartKeys(Vec<(SessionRole, Provider, IdempotencyKey)>);
+
+impl StartKeys {
+    pub fn key_for(
+        &mut self,
+        role: SessionRole,
+        provider: Provider,
+        fresh: impl FnOnce() -> IdempotencyKey,
+    ) -> IdempotencyKey {
+        let known = self.0.iter().find(|(r, p, _)| (*r, *p) == (role, provider));
+        if let Some((_, _, key)) = known {
+            return key.clone();
+        }
+        let key = fresh();
+        self.0.push((role, provider, key.clone()));
+        key
+    }
+
+    pub fn started(&mut self, role: SessionRole, provider: Provider) {
+        self.0.retain(|(r, p, _)| (*r, *p) != (role, provider));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use deck_api::{CodexGuard, IssueNumber, ProjectId, RepoRef, WorkRef};
+
     use super::*;
 
     const STATES: [SessionState; 9] = [
@@ -291,5 +419,166 @@ mod tests {
         assert_eq!(held_note(Some(&view), &id("other")), None);
         assert_eq!(held_note(Some(&CodexView::default()), &id("s")), None);
         assert_eq!(held_note(None, &id("s")), None);
+    }
+
+    fn named(id: &str, session: AgentSession) -> AgentSession {
+        AgentSession {
+            id: SessionId(id.into()),
+            name: Some(format!("{id} の名前")),
+            ..session
+        }
+    }
+
+    fn guard(id: &str, ending: bool) -> CodexGuard {
+        CodexGuard {
+            session: SessionId(id.into()),
+            ending,
+        }
+    }
+
+    /// 文と、行き先。
+    fn told(view: &CodexView, sessions: &[AgentSession]) -> Option<(String, Option<String>)> {
+        let blocked = blocked(Some(view), sessions)?;
+        let (to, name) = blocked.to.unzip();
+        let text = [blocked.before, &name.unwrap_or_default(), blocked.after].concat();
+        Some((text, to.map(|id| id.0)))
+    }
+
+    #[test]
+    fn codex_is_offered_only_where_the_deck_has_it() {
+        assert_eq!(offer(None), Offer::Hidden);
+        assert_eq!(offer(Some(&CodexView::default())), Offer::Button);
+        let view = CodexView {
+            refused: Some("隔離の確認がない".into()),
+            guards: vec![guard("g", false)],
+            ..CodexView::default()
+        };
+        let why = "Codex は、まだ使えません：隔離の確認がない".to_owned();
+        assert_eq!(offer(Some(&view)), Offer::Refused(why));
+    }
+
+    #[test]
+    fn the_first_reason_that_applies_is_told() {
+        let open = named("open", codex(SessionState::Idle));
+        let left = named("left", codex(SessionState::Unknown));
+        let sessions = [left, open];
+        let view = |guards| CodexView {
+            guards,
+            ..CodexView::default()
+        };
+        let both = view(vec![guard("left", false), guard("x", true)]);
+        let (text, to) = told(&both, &sessions).unwrap();
+        assert!(
+            text.starts_with("前の Codex を終わらせている途中です"),
+            "{text}"
+        );
+        assert_eq!(to, None);
+
+        let (text, to) = told(&view(vec![guard("left", false)]), &sessions).unwrap();
+        assert!(text.starts_with("前の Codex（left の名前）が、まだ終わったと"));
+        assert_eq!(to.as_deref(), Some("left"));
+        // 一覧にない会話でも、行き先は出す。
+        let (text, to) = told(&view(vec![guard("gone", false)]), &[]).unwrap();
+        assert!(text.starts_with("前の Codex（作業用の会話）が"));
+        assert_eq!(to.as_deref(), Some("gone"));
+
+        let (text, to) = told(&view(Vec::new()), &sessions).unwrap();
+        assert!(text.starts_with("Codex の会話（open の名前）が開いています。"));
+        assert_eq!(to.as_deref(), Some("open"));
+    }
+
+    /// 枠を持っていない会話だけなら、始められる。サービスが枠のことで断っても、行き先は添えない。
+    #[test]
+    fn only_a_codex_that_goes_on_holds_the_slot() {
+        let ready = CodexView::default();
+        let mut idle = vec![observed(codex(SessionState::Working))];
+        idle.extend(STATES.map(claude));
+        let over = STATES.map(codex).into_iter();
+        idle.extend(over.filter(|session| !is_open(session)));
+        assert_eq!(blocked(Some(&ready), &idle), None);
+        for state in STATES {
+            let open = codex(state);
+            let sessions = [open.clone()];
+            assert_eq!(blocked(Some(&ready), &sessions).is_some(), is_open(&open));
+        }
+    }
+
+    #[test]
+    fn a_refused_text_starts_again_only_with_the_same_agent() {
+        let ready = CodexView::default();
+        let refused = CodexView {
+            refused: Some("x".into()),
+            ..CodexView::default()
+        };
+        let ending = CodexView {
+            guards: vec![guard("g", true)],
+            ..CodexView::default()
+        };
+        let open = [codex(SessionState::Working)];
+        for (view, sessions, can) in [
+            (None, &[][..], false),
+            (Some(&refused), &[], false),
+            (Some(&ending), &[], false),
+            (Some(&ready), &open, false),
+            (Some(&ready), &[], true),
+        ] {
+            assert_eq!(
+                can_restart(Provider::Codex, view, sessions),
+                can,
+                "{view:?}"
+            );
+            assert!(can_restart(Provider::ClaudeCode, view, sessions));
+        }
+    }
+
+    #[test]
+    fn only_codex_is_named_in_a_request() {
+        let target = BindingTarget::Work(WorkRef {
+            project: ProjectId("p".into()),
+            repo: RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: IssueNumber(1),
+        });
+        let json = |prompt: Option<&str>, provider| {
+            let key = IdempotencyKey("k".into());
+            let prompt = prompt.map(Into::into);
+            let request = start_request(SessionRole::Work, target.clone(), prompt, provider, key);
+            serde_json::to_string(&request).unwrap()
+        };
+        let work = r#""target":{"kind":"work","data":{"project":"p","repo":{"owner":"o","name":"r"},"issue":1}}"#;
+        // Codex を足す前と、1バイトも変えない。
+        assert_eq!(
+            json(None, Provider::ClaudeCode),
+            format!(r#"{{"role":"work",{work},"idempotency_key":"k"}}"#)
+        );
+        let codex = json(Some("続き"), Provider::Codex);
+        let codex: serde_json::Value = serde_json::from_str(&codex).unwrap();
+        assert_eq!(codex["provider"], "codex");
+        assert_eq!(codex["prompt"], "続き");
+        assert!(codex.get("model").is_none() && codex.get("effort").is_none());
+    }
+
+    #[test]
+    fn each_agent_keeps_its_own_key_until_it_starts() {
+        let mut keys = StartKeys::default();
+        let mut made = 0;
+        let mut key = |keys: &mut StartKeys, role, provider| {
+            keys.key_for(role, provider, || {
+                made += 1;
+                IdempotencyKey(format!("k{made}"))
+            })
+            .0
+        };
+        let (work, chat) = (SessionRole::Work, SessionRole::Chat);
+        let (claude, codex) = (Provider::ClaudeCode, Provider::Codex);
+        assert_eq!(key(&mut keys, work, claude), "k1");
+        assert_eq!(key(&mut keys, work, codex), "k2");
+        assert_eq!(key(&mut keys, chat, claude), "k3");
+        assert_eq!(key(&mut keys, work, codex), "k2");
+        keys.started(work, codex);
+        assert_eq!(key(&mut keys, work, claude), "k1");
+        assert_eq!(key(&mut keys, work, codex), "k4");
     }
 }

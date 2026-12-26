@@ -8,7 +8,7 @@
 // 付かないこと、割り込めなかったときと届いたか分からないときの見せ方、キーボードの焦点、狭い画面、axe の
 // 違反がないこと。断られた文と、届いたか分からない文を、もう一度送れること（#90）。Codex に渡らなかった
 // 確認の答えの知らせが、閉じるまで残ること。応答を受け取れなかった答えは、届いたかを確かめて言うこと。後から増えた「許可」は、
-// すぐには押せないこと（#90）。Codex の会話を、確かめてから1回だけ終わらせること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
+// すぐには押せないこと（#90）。Codex で始める前に説明を出し、1回だけ始めること。Codex の会話を、確かめてから1回だけ終わらせること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -54,12 +54,14 @@ async function main() {
     const sent = [];
     const resent = [];
     const closed = [];
+    const started = [];
     // 途中で変えられる、セッションの今の状態。`hold` は順番待ちを渡せないわけ、`limit` は枠が戻るのを待つ会話の印、
     // `paused` は更新のために止めた時刻、`stops` は「稼働状況」の一覧、`mark` は順番待ちの文に付いた印、`resends` は
     // 「もう一度送る」への答えを順に並べたもの（省くと、受け付けて印を外す。関数なら、それが答える）、`cards` は開いている
     // 判断待ち（省くと、見本のまま）、`codex` は状態の全体に付く Codex の欄、`closes` は「終わらせる」への答えを順に並べた
-    // もの（省くと、終わる途中に入る。関数なら、それが答える）。
-    const now = { state, provider: undefined, mark: {}, resends: [], hold: undefined, limit: undefined, paused: undefined, stops: [], codex: undefined, closes: [], ...waits };
+    // もの（省くと、終わる途中に入る。関数なら、それが答える）、`starts` は会話を始める要求への答えを順に並べたもの（省くと、
+    // この会話が始まったことにする）、`others` は一覧に足す会話。
+    const now = { state, provider: undefined, mark: {}, resends: [], hold: undefined, limit: undefined, paused: undefined, stops: [], codex: undefined, closes: [], starts: [], others: [], ...waits };
     page.on("pageerror", (error) => errors.push(String(error)));
     const own = (session) => {
       session.ownership = { kind: "owned", data: { pid: 1 } };
@@ -74,6 +76,8 @@ async function main() {
       snapshot.sessions.filter(({ id }) => id === SESSION).forEach(own);
       if (now.cards) snapshot.attention = now.cards;
       if (now.codex) snapshot.codex = now.codex;
+      const [like] = snapshot.sessions.filter(({ id }) => id === SESSION);
+      snapshot.sessions.push(...now.others.map((other) => ({ ...like, ...other })));
       snapshot.limit_waits = now.limit ? [{ session: SESSION, ...now.limit }] : [];
       await route.fulfill({ response, json: snapshot });
     });
@@ -84,6 +88,12 @@ async function main() {
       await route.fulfill({ response, json: body });
     };
     await page.route(new RegExp(`/v2/sessions/${SESSION}$`), one);
+    await page.route(/\/v2\/sessions$/, (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      started.push(route.request().postDataJSON());
+      const answer = now.starts.shift();
+      return answer ? route.fulfill(answer) : one(route);
+    });
     await page.route(new RegExp(`/v2/sessions/${SESSION}/close$`), async (route) => {
       closed.push(route.request().method());
       const answer = now.closes.shift();
@@ -112,17 +122,20 @@ async function main() {
       return answer === "offline" ? route.abort("internetdisconnected") : route.fulfill(answer);
     });
     await page.goto(`${base}/web/?theme=${theme}${at ?? `#/sessions/${SESSION}`}`);
-    if (at) return { page, errors, sent, resent, closed, now };
+    if (at) return { page, errors, sent, resent, closed, started, now };
     const field = page.getByRole("textbox", { name: now.provider === "codex" ? "Codex に送る文" : "Claude に送る文" });
     await field.waitFor();
     await page.getByText(WAITING).waitFor();
-    return { page, field, errors, sent, resent, closed, now };
+    return { page, field, errors, sent, resent, closed, started, now };
   }
 
   const tell = ({ page }) => page.locator('[data-ui="tell-now"]');
   const confirm = ({ page }) => page.locator('[data-ui="tell-now-confirm"]');
   const end = ({ page }) => page.locator('[data-ui="codex-close"]');
   const ending = ({ page }) => page.locator('[data-ui="codex-close-confirm"]');
+  const WORK = "#/reading/shop/example/shop/12";
+  const guide = ({ page }) => page.locator('[data-ui="codex-start-guide"]');
+  const why = ({ page }) => page.locator('[data-ui="codex-start-blocked"]');
   const button = (at, name) => at.getByRole("button", { name, exact: true });
   const focused = (at) => at.evaluate((el) => el === document.activeElement);
   /// 上に何も重ならず、そのまま押せる所にあるか。
@@ -671,6 +684,121 @@ async function main() {
       await refresh(at);
       await at.page.locator('[data-ui="session-held"]').waitFor({ state: "detached" });
       assert.deepEqual(at.errors, []);
+    },
+    async "Codex の設定がない Deck の作業の画面は、今までどおり"() {
+      const at = await open({ at: WORK });
+      await button(at.page, "作業用を始める").click();
+      await settled(() => at.started.length === 1, "始めた状態");
+      const { idempotency_key, ...asked } = at.started[0];
+      assert.ok(idempotency_key);
+      const work = { project: "shop", repo: { owner: "example", name: "shop" }, issue: 12 };
+      assert.deepEqual(asked, { role: "work", target: { kind: "work", data: work } });
+      assert.equal(await at.page.getByText(/Codex/).count(), 0);
+      assert.deepEqual(at.errors, []);
+    },
+    async "Codex をまだ使えない Deck は、わけだけを1行で言う"() {
+      const at = await open({ at: WORK, waits: { codex: { refused: "隔離を、まだ確かめていない <b>x</b>" } } });
+      await shows(at, "codex-refused", "Codex は、まだ使えません：隔離を、まだ確かめていない <b>x</b>");
+      assert.equal(await button(at.page, "Codex で始める").count(), 0);
+      await photo(at, "codex-refused");
+      assert.deepEqual(at.errors, []);
+    },
+    async "Codex は、説明を見せてから1回だけ始め、断られたら同じ鍵でやり直せる"() {
+      const message = "Codex の実行枠が空いていない <b>x</b>";
+      const refused = { status: 409, json: { kind: "conflict", message, hint: "retry_later", approval_kind: "no_slot" } };
+      const at = await open({ at: WORK, waits: { codex: {}, starts: [refused] } });
+      const start = button(at.page, "Codex で始める");
+      await start.dblclick();
+      await guide(at).getByText(/^ファイルは読むだけです/).waitFor();
+      assert.equal(await guide(at).getByRole("listitem").count(), 5);
+      assert.equal(await start.getAttribute("aria-expanded"), "true");
+      assert.deepEqual(at.started, [], "説明を見る前に始めた");
+      await sound(at, "始める前の説明");
+      await photo(at, "codex-guide-dark");
+      await button(guide(at), "やめる").click();
+      await guide(at).waitFor({ state: "detached" });
+      assert.ok(await focused(start), "焦点が押したボタンに戻らない");
+      await at.page.keyboard.press("Enter");
+      const go = button(guide(at), "始める");
+      await go.dblclick();
+      // 開いている会話がないので、行き先は添えない。
+      await at.page.getByRole("alert").getByText(`会話を始められません：${message}`).waitFor();
+      assert.equal(await why(at).count(), 0);
+      await settled(() => focused(go), "焦点が「始める」に戻った状態");
+      await at.page.keyboard.press("Enter");
+      await settled(() => at.page.evaluate((id) => location.hash === `#/sessions/${id}`, SESSION), "始めた会話の画面");
+      assert.equal(at.started.length, 2);
+      assert.equal(new Set(at.started.map((asked) => asked.idempotency_key)).size, 1, "やり直しの鍵が違う");
+      for (const asked of at.started) {
+        assert.equal(asked.provider, "codex");
+        assert.ok(!("model" in asked) && !("effort" in asked) && !("prompt" in asked));
+      }
+      assert.deepEqual(at.errors, []);
+    },
+    async "今は Codex を始められないなら、押せなくして、わけと行き先を言う"() {
+      const at = await open({ at: WORK, waits: { codex: { guards: [{ session: "gone", ending: true }] } } });
+      await button(at.page, "Codex で始める").click();
+      const go = button(guide(at), "始める");
+      await why(at).getByText(/^前の Codex を終わらせている途中です/).waitFor();
+      assert.ok(await go.isDisabled());
+      await photo(at, "codex-blocked-ending");
+      at.now.codex = { guards: [{ session: "gone", ending: false }] };
+      await refresh(at);
+      await why(at).getByText(/PC を再起動すると確かめられます/).waitFor();
+      assert.equal(await why(at).getByRole("link").getAttribute("href"), "#/sessions/gone");
+      at.now.codex = {};
+      const other = { id: "other", provider: "codex", state: "idle", name: "調べもの", ownership: { kind: "owned", data: { pid: 2 } } };
+      at.now.others = [other];
+      await refresh(at);
+      await why(at).getByText(/開いています。そこで続けるか、終わらせてください。/).waitFor();
+      const link = why(at).getByRole("link", { name: "調べもの", exact: true });
+      assert.equal(await link.getAttribute("href"), "#/sessions/other");
+      assert.ok(await go.isDisabled());
+      await sound(at, "始められないわけ");
+      await photo(at, "codex-blocked-open");
+      at.now.others = [{ ...other, state: "done" }];
+      await refresh(at);
+      await settled(() => go.isEnabled(), "「始める」を押せる状態");
+      assert.equal(await why(at).count(), 0);
+      assert.deepEqual(at.started, []);
+      assert.deepEqual(at.errors, []);
+    },
+    async "Codex に断られた文は、説明を見せてから、新しい Codex の会話で始める"() {
+      const over = { status: 409, json: { kind: "conflict", message: "もう続けられない", hint: "new_session" } };
+      const at = await open({ mobile: true, theme: "light", state: "idle", answers: [over], waits: { provider: "codex", codex: {} } });
+      await at.field.fill(TEXT);
+      await at.page.getByRole("button", { name: "送る", exact: true }).tap();
+      await at.page.locator(".outbox").getByText(/もう続けられない/).waitFor();
+      at.now.state = "done";
+      await refresh(at);
+      const again = button(at.page, "新しいセッションで始める");
+      await again.tap();
+      await guide(at).waitFor();
+      assert.deepEqual(at.started, [], "説明を見る前に始めた");
+      await at.page.locator(".outbox").getByText(TEXT).waitFor();
+      await sound(at, "狭い画面の、始める前の説明");
+      const go = button(guide(at), "始める");
+      await settled(() => clear(go), "「始める」が見えている状態");
+      await photo(at, "codex-guide-mobile-light");
+      await button(guide(at), "やめる").tap();
+      await guide(at).waitFor({ state: "detached" });
+      await again.tap();
+      await go.tap();
+      await settled(() => at.started.length === 1, "始めた状態");
+      assert.equal(at.started[0].provider, "codex");
+      assert.equal(at.started[0].prompt, TEXT);
+      assert.equal(at.started[0].role, "work");
+      assert.deepEqual(at.errors, []);
+      // 使えない Deck では、黙って Claude で始めない。
+      const cannot = await open({ state: "idle", answers: [over], waits: { provider: "codex", codex: { refused: "x" } } });
+      await cannot.field.fill(TEXT);
+      await cannot.page.keyboard.press("Control+Enter");
+      await cannot.page.locator(".outbox").getByText(/もう続けられない/).waitFor();
+      cannot.now.state = "done";
+      await refresh(cannot);
+      await chip(cannot, "終了");
+      assert.equal(await button(cannot.page, "新しいセッションで始める").count(), 0);
+      assert.deepEqual(cannot.errors, []);
     },
     async "許可を待っている間は出さない"() {
       const at = await open({ state: "waiting_permission" });

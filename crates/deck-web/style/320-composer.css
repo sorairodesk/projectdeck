@@ -35,6 +35,8 @@
 /* 「今すぐ伝える」（#487）の確かめ。今の手を止めるので、押したあとにもう一度聞く */
 .tell-now { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5); color: var(--ink); background: var(--danger-fill); border: var(--border-plate) solid var(--danger); border-radius: var(--radius-control); }
 .tell-now p { margin: 0; }
+/* 会話の下の欄は画面に貼り付くので、長い説明は中で送る（貼り付いた欄が画面より高いと、頭が読めない） */
+.session-foot .codex-notes { max-height: var(--size-scroll-max); overflow-y: auto; }
 .tell-now ul { display: grid; gap: var(--space-2); padding-inline-start: 1.2em; list-style: disc; }
 /* スレッドの送る欄。送れなかった知らせを入力欄の下に出す */
 .composer-stack { display: grid; gap: var(--space-4); max-width: var(--width-read); }
