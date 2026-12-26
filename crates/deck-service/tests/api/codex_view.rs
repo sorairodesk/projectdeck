@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use deck_agent::{CodexRefusal, PoolLimits, Supervision};
+use deck_agent::{BinaryRefusal, CodexRefusal, PoolLimits, Supervision};
 use deck_service::{CODEX_FILE, CodexPort, load_codex};
 use deck_store::{MessageQueue, SendQueueStore};
 
@@ -59,32 +59,47 @@ async fn a_deck_without_codex_says_nothing() {
     }
 }
 
-/// 起動のときのわけに入っているフォルダのパスと OS のエラーは、画面に出さない。
+/// 起動のときのわけは、ファイルは名前だけにし、フォルダのパスと OS のエラーを画面に出さない。パスに空白や日本語があっても
+/// 同じ。
 #[tokio::test]
 async fn the_reason_carries_no_path_or_os_error() {
-    let dir = tempfile::tempdir().unwrap();
-    // フォルダなので、ファイルとして読めない。
-    std::fs::create_dir(dir.path().join(CODEX_FILE)).unwrap();
-    let settings = load_codex(&dir.path().join("config.json"));
-    assert!(settings.as_ref().unwrap_err().contains("(os error"));
-    let unread = CodexPort::open(
-        &settings,
-        false,
-        PoolLimits::default(),
-        Supervision::ExecutionUnit,
-        dir.path(),
-    );
-    let folder = CodexRefusal::Folder(dir.path().join("codex-home/default"));
-    for (port, kept) in [
-        (unread.gate(), "（サービスの PC のフォルダ）"),
-        (refused(folder.to_string()), "本人だけが使えるフォルダ"),
-    ] {
-        let h = harness();
-        h.service.enable_codex(port);
-        let why = shown(&h).await.unwrap().refused.unwrap();
-        assert!(why.contains(kept), "{why}");
-        for hidden in ["os error", "/", "codex-home"] {
-            assert!(!why.contains(hidden), "{why}");
+    let home = tempfile::tempdir().unwrap();
+    for name in ["deck", "with space/deck", "日本語/deck"] {
+        let dir = home.path().join(name);
+        let file = dir.join(CODEX_FILE);
+        let open = || {
+            let settings = load_codex(&dir.join("config.json"));
+            assert!(settings.is_err());
+            let limits = PoolLimits::default();
+            CodexPort::open(&settings, false, limits, Supervision::ExecutionUnit, &dir).gate()
+        };
+        // フォルダなので、ファイルとして読めない。
+        std::fs::create_dir_all(&file).unwrap();
+        let unread = open();
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "{").unwrap();
+        let broken = open();
+        let folder = CodexRefusal::Folder(dir.join("codex-home/default"));
+        let binary = CodexRefusal::Binary(BinaryRefusal::Unreadable(dir.join("codex")));
+        for (port, told) in [
+            (unread, "codex.json: Is a directory"),
+            (
+                broken,
+                "codex.json: 1行1文字目が、決まった形でない（program は文字列、env は名前と文字列の表）",
+            ),
+            (
+                refused(folder.to_string()),
+                "Codex 用のフォルダを、本人だけが使えるフォルダとして用意できない",
+            ),
+            (
+                refused(binary.to_string()),
+                "実行ファイルを確かめられない（Unreadable）",
+            ),
+        ] {
+            let h = harness();
+            h.service.enable_codex(port);
+            let why = shown(&h).await.unwrap().refused;
+            assert_eq!(why.as_deref(), Some(told), "{name}");
         }
     }
 }

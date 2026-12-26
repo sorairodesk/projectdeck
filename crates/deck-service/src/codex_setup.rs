@@ -103,19 +103,22 @@ impl CodexSettings {
 }
 
 /// 設定のファイル（`config_path`）の隣の [`CODEX_FILE`] を読む。ファイルがなければ `None`（使わない）。
+/// 誤りの文は画面にも出るので、ファイルは名前だけにし、パスは起動の記録に出す。
 pub fn load_codex(config_path: &Path) -> Result<Option<CodexSettings>, String> {
     let path = config_path
         .parent()
         .unwrap_or(Path::new(""))
         .join(CODEX_FILE);
+    let failed = |error: String| {
+        eprintln!("deck-service: {}: {error}", path.display());
+        format!("{CODEX_FILE}: {error}")
+    };
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
+        Err(error) => return Err(failed(error.to_string())),
     };
-    CodexSettings::read(&text)
-        .map(Some)
-        .map_err(|error| format!("{}: {error}", path.display()))
+    CodexSettings::read(&text).map(Some).map_err(failed)
 }
 
 /// 会話を始めるときに使う、[`CodexDesk`] の口。

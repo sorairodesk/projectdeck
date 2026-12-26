@@ -21,27 +21,27 @@ const ALICE: &str = "alice@example.com";
 /// 無操作でプロセスを止めるまでの秒数。
 const IDLE: i64 = 900;
 
-type Headers = Vec<(&'static str, String)>;
+pub(crate) type Headers = Vec<(&'static str, String)>;
 
-fn token() -> String {
+pub(crate) fn token() -> String {
     "0123456789abcdef".repeat(4)
 }
 
-fn cookie() -> Headers {
+pub(crate) fn cookie() -> Headers {
     vec![("cookie", format!("{TOKEN_COOKIE}={}", token()))]
 }
 
-fn tailscale() -> Headers {
+pub(crate) fn tailscale() -> Headers {
     vec![("tailscale-user-login", ALICE.into())]
 }
 
 /// API のトークンの要求（`deck-cli`・アプリ・エージェント）。
-fn bearer() -> Headers {
+pub(crate) fn bearer() -> Headers {
     vec![("authorization", format!("Bearer {}", token()))]
 }
 
 /// 画面が付ける見出し。
-fn screen() -> Headers {
+pub(crate) fn screen() -> Headers {
     vec![
         (SCREEN_HEADER, SESSIONS_SCREEN.into()),
         ("origin", format!("http://{HOST}")),
@@ -51,6 +51,42 @@ fn screen() -> Headers {
 /// Deck の画面を開いている人。
 fn person() -> Headers {
     [cookie(), screen()].concat()
+}
+
+/// トークンと Tailscale の利用者を求める。
+pub(crate) fn lock_api(service: &Service) {
+    service
+        .enable_api_token(ApiToken::new(&token()).unwrap())
+        .unwrap();
+    service
+        .enable_tailscale_identity(TailscaleIdentity::new(&[ALICE.into()], false))
+        .unwrap();
+}
+
+/// 同じ PC から届いた要求。
+pub(crate) fn asked(
+    method: &str,
+    path: &str,
+    headers: Headers,
+    body: &impl Serialize,
+) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let body = Body::from(serde_json::to_vec(body).unwrap());
+    let mut request = request.body(body).unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(ClientAddr::relayed(
+            "127.0.0.1:40000".parse().unwrap(),
+            "127.0.0.1:50000".parse().unwrap(),
+        )));
+    request
 }
 
 struct Deck {
@@ -151,15 +187,8 @@ fn message(text: &str, k: &str) -> SendRequest {
 }
 
 impl Deck {
-    /// トークンと Tailscale の利用者を求める。
     fn lock(&self) {
-        let service = &self.h.service;
-        service
-            .enable_api_token(ApiToken::new(&token()).unwrap())
-            .unwrap();
-        service
-            .enable_tailscale_identity(TailscaleIdentity::new(&[ALICE.into()], false))
-            .unwrap();
+        lock_api(&self.h.service);
     }
 
     async fn request(
@@ -169,23 +198,7 @@ impl Deck {
         headers: Headers,
         body: &impl Serialize,
     ) -> Response {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, HOST)
-            .header(header::CONTENT_TYPE, "application/json");
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        let body = Body::from(serde_json::to_vec(body).unwrap());
-        let mut request = request.body(body).unwrap();
-        request
-            .extensions_mut()
-            .insert(ConnectInfo(ClientAddr::relayed(
-                "127.0.0.1:40000".parse().unwrap(),
-                "127.0.0.1:50000".parse().unwrap(),
-            )));
-        self.h.raw(request).await
+        self.h.raw(asked(method, path, headers, body)).await
     }
 
     async fn post(&self, path: &str, headers: Headers, body: &impl Serialize) -> Response {

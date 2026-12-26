@@ -31,6 +31,10 @@ const PROFILE: &str = "default";
 /// Codex の設定がない。画面にも、このまま出す（`codex_view.rs`）。
 pub(super) const NO_SETTING: &str = "この Deck には Codex の設定がない";
 
+/// API のトークンがない Deck には、だれでも届くので、始めるのが画面の人かを決められない。画面にも、このまま出す。
+pub(super) const NO_TOKEN: &str =
+    "この Deck には API のトークンがないので、Codex は使えない（設定の api_token_file）";
+
 /// 前の起動の Codex が残っているかもしれない間の断り。作業フォルダが違っても、認証のフォルダを共有するので始めない。
 const UNRECLAIMED: &str = "前の Codex が、まだ終わったと確かめられないので、次の Codex を始められない。PC を再起動すると確かめられる";
 
@@ -60,6 +64,9 @@ impl Service {
         request: StartSessionRequest,
         person: bool,
     ) -> Result<SessionResponse, ApiError> {
+        if self.api_token().is_none() {
+            return Err(api_error(ApiErrorKind::Forbidden, NO_TOKEN));
+        }
         // bot の道は、どれもここへ来ない。同じ PC のほかのプロセスが、API を直に呼んで始められないようにする。
         if !person {
             return Err(api_error(

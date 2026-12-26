@@ -9,7 +9,7 @@ use deck_api::*;
 use deck_store::StoredState;
 
 use super::dot_workers::tracks_of;
-use super::executor_start::NO_SETTING;
+use super::executor_start::{NO_SETTING, NO_TOKEN};
 use super::{Service, is_ended, lock, shown_message, start_queue};
 use crate::CodexPort;
 
@@ -31,8 +31,9 @@ impl Service {
         let refused = match self.codex.get() {
             None | Some(CodexPort::Off) if guards.is_empty() => return None,
             None | Some(CodexPort::Off) => Some(NO_SETTING.into()),
-            // 起動のときのわけは、フォルダのパスと OS のエラーを含むことがある。
+            // 起動のときのわけは、OS のエラーを含むことがある。
             Some(CodexPort::Refused { why, .. }) => Some(shown_message(why)),
+            Some(CodexPort::Ready(_)) if self.api_token().is_none() => Some(NO_TOKEN.into()),
             Some(CodexPort::Ready(_)) => None,
         };
         let held = lock(&self.shown_waits).guards.held.clone();
