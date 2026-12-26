@@ -18,15 +18,19 @@ final class AttentionMergeTests: XCTestCase {
             risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
     }
 
-    private func permission(_ id: String, _ created: TimeInterval, _ tool: String, _ input: String) -> AttentionItem {
+    private func permission(
+        _ id: String, _ created: TimeInterval, _ tool: String, _ input: String, truncation: Truncation? = nil,
+        blockedPath: String? = nil, risk: RiskTier? = nil
+    ) -> AttentionItem {
         let request = PermissionRequest(
             request_id: "r-\(id)", tool_name: tool, tool_use_id: nil, block_id: nil, input_preview: input,
-            truncation: nil, blocked_path: nil, approval: nil)
+            truncation: truncation, blocked_path: blockedPath, approval: nil)
         return AttentionItem(
             id: id, kind: .permission, status: .open, ask: "\(tool) を使ってよいか", options: [], multi_select: false,
             recommended: nil, work: nil, session: nil, permission: request, answer: nil,
             created_at: base.addingTimeInterval(created), resolved_at: nil, deadline: nil, on_timeout: nil,
-            premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
+            premise: nil, replaces: nil, resolution: nil, risk: risk, high_impact: nil, by_policy: nil, reversal: nil,
+            display: nil)
     }
 
     private func choice(_ indexes: [UInt32]) -> AttentionAnswer {
@@ -87,7 +91,7 @@ final class AttentionMergeTests: XCTestCase {
         let found = AttentionMerge.groups([a, b, c, d])
         XCTAssertEqual(found.count, 1)
         XCTAssertEqual(found[0].ids, ["a", "b"])
-        XCTAssertEqual(found[0].reason, "同じ操作の権限の確認")
+        XCTAssertEqual(found[0].reason, "似た操作の権限の確認")
     }
 
     func testChainsOfSimilarQuestionsBecomeOneGroup() {
@@ -144,6 +148,32 @@ final class AttentionMergeTests: XCTestCase {
             refusal(AttentionMerge.forwarded(from: a, answer: allow(edited: "{}"), to: b)), "入力を直した許可は1件ずつ")
         let deny = AttentionAnswer.deny(DenyAnswer(message: "今はしない"))
         XCTAssertEqual(try AttentionMerge.forwarded(from: a, answer: deny, to: b).get(), deny)
+    }
+
+    /// 権限の確認は、カードに出る中身が全部同じで、全文が見えているときだけ、まとめて答えられる（#1894）。
+    func testAPermissionNotSeenInFullIsAnsweredOnItsOwn() {
+        func write(
+            _ id: String, input: String = #"{"content":"a"}"#, truncation: Truncation? = nil,
+            risk: RiskTier = .irreversible
+        ) -> AttentionItem {
+            permission(
+                id, 1, "Write", input, truncation: truncation, blockedPath: "/outside/note.txt", risk: risk)
+        }
+        let shown = write("shown")
+        XCTAssertNil(AttentionMerge.canSendTogether(shown, write("same")))
+        let cut = write("cut", truncation: Truncation(shown_chars: 15, total_bytes: 900))
+        for (other, why) in [
+            (write("input", input: #"{"content":"b"}"#), "入力が違う"),
+            (cut, "全文が見えていない"),
+            (write("risk", risk: .reversibleWrite), "危なさの段階が違う"),
+        ] {
+            XCTAssertEqual(refusal(AttentionMerge.forwarded(from: shown, answer: allow(), to: other)), why)
+            XCTAssertEqual(refusal(AttentionMerge.forwarded(from: other, answer: allow(), to: shown)), why)
+            // 似ていることは、今までどおり見せる。
+            XCTAssertEqual(AttentionMerge.groups([shown, other]).first?.reason, "似た操作の権限の確認")
+        }
+        // どちらも省かれていれば、見えている所が同じでも送らない。
+        XCTAssertEqual(AttentionMerge.canSendTogether(cut, cut), "全文が見えていない")
     }
 
     private func closed(_ id: String, _ ask: String, _ answered: String, _ resolved: TimeInterval) -> AttentionItem {

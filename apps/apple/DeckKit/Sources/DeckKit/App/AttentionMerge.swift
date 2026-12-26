@@ -3,11 +3,11 @@ import Foundation
 /// 似た判断待ちを、合流の候補として見つける（#270・#711。Web の `attention_merge.rs` と同じ決まり）。
 ///
 /// 並列に走るエージェントが、同じことを別々に聞いてくることがある。開いている判断待ち同士を比べ、同じ種類で、
-/// 問いの文がよく似ているもの（選択肢が同じなら少し似ているだけでよい）と、同じ操作の権限の確認を組にする。
+/// 問いの文がよく似ているもの（選択肢が同じなら少し似ているだけでよい）と、似た操作の権限の確認を組にする。
 /// 自動では合流せず、画面に候補として並べるだけにする（似ていても別の問いのことがあるため）。
 ///
 /// 利用者が切り替えを入れたときだけ、1件への答えを組のほかへも1件ずつ送る。送れるのは選択肢が同じ問い
-/// （`canSendTogether`）と、ツールと対象が同じ権限の確認だけで、答えは選択肢の文で突き合わせ直す（`forwarded`）。
+/// と、カードに出る中身が全部同じ権限の確認だけで（`canSendTogether`）、答えは選択肢の文で突き合わせ直す（`forwarded`）。
 /// 修正を添えた答え・文章・取り下げ・「以後も許可」は、相手ごとに意味が変わるので送らない。送る前には、直近に
 /// 閉じた似た問いの答え（`earlierAnswers`）を見せ、食い違いに気づけるようにする（送るのは止めない）。
 ///
@@ -171,8 +171,9 @@ public enum AttentionMerge {
     }
 
     /// `from` への答えを、`to` にも同じ答えとして送れるか。送れないときは、その理由。
-    /// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツールと対象が同じ権限の確認だけ。
-    /// 版を確かめる確認（#90）は、いつも1件ずつ答える。
+    /// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、カードに出る中身（ツール・止められたパス・
+    /// 入力・危なさの段階）が全部同じ権限の確認だけ。1件を見て許可した中身と違うものへ、見ないままの許可を送らない
+    /// （#1894）。版を確かめる確認（#90）は、いつも1件ずつ答える。
     public static func canSendTogether(_ from: AttentionItem, _ to: AttentionItem) -> String? {
         if from.kind != to.kind {
             return "種類が違う"
@@ -185,6 +186,18 @@ public enum AttentionMerge {
             // 見えるのは伏せた後の文なので、伏せた所だけが違う操作が、同じに見える（#90）。
             if from.permission?.approval != nil || to.permission?.approval != nil {
                 return "1件ずつ答える確認"
+            }
+            if from.permission?.truncation != nil || to.permission?.truncation != nil {
+                return "全文が見えていない"
+            }
+            let input = { (item: AttentionItem) in
+                item.permission?.input_preview.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if input(from) != input(to) {
+                return "入力が違う"
+            }
+            if from.risk != to.risk {
+                return "危なさの段階が違う"
             }
             return nil
         }
@@ -350,7 +363,7 @@ public enum AttentionMerge {
             return nil
         }
         if a.kind == .permission {
-            return a.operation != nil && a.operation == b.operation ? "同じ操作の権限の確認" : nil
+            return a.operation != nil && a.operation == b.operation ? "似た操作の権限の確認" : nil
         }
         let ask = jaccard(a.grams, b.grams)
         let sameOptions = a.options.count >= 2 && a.options == b.options
