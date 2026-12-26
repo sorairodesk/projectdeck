@@ -46,7 +46,7 @@ jobs:
           version="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: wasm-bindgen-cli の導入
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
       # 画面ごとに分ける道具（#520）。版は build.sh の入れ方と揃える。毎回ソースから作ると時間がかかるので、
