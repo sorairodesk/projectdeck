@@ -998,3 +998,83 @@ async fn only_the_last_unsettled_review_or_queue_failure_is_told_again() {
         }
     }
 }
+
+/// 同じ Track のほかの会話 `other` が先に進んでいる間に、枠が戻るのを待つ会話へ写真の頼みが渡っている。
+async fn photos_asked_while_another_goes_on(h: &Harness) -> (SessionId, SessionId) {
+    let id = bot_work(h).await;
+    let other = by_user(h, 1).await;
+    h.advance(10);
+    h.emit(vec![in_state(&other, SessionState::Idle)]);
+    stop_again(h, &id, "t1");
+    look(h);
+    h.emit(vec![in_state(&other, SessionState::Working)]);
+    h.advance(BACK);
+    set_mode(h, DotWriteKind::SendMessage, ApprovalMode::Auto, "say").await;
+    let say = json!({ "session": id, "text": PHOTOS });
+    written(&mcp_router(h.service.clone()), "send_to_session", say).await;
+    assert_eq!(sent_to(h, &id, PHOTOS), 1);
+    (id, other)
+}
+
+/// 続きの頼みを添えずに Deck の知らせを渡した会話は、その返事のあとも待ち、ほかの会話が終わったら続きを1回頼む（#1793）。
+/// 返事がまた枠切れになっても、返事の途中でサービスが入れ直っても同じ。利用者が発言したか止めたか、返事が失敗したときは、
+/// 今までどおり頼まない。
+#[tokio::test]
+async fn a_notice_without_the_continuation_leaves_it_waiting() {
+    for (case, asks) in [
+        ("返事", 1),
+        ("また枠切れ", 1),
+        ("入れ直し", 1),
+        ("利用者の発言", 0),
+        ("中断", 0),
+        ("失敗", 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = open(dir.path(), None);
+        let (id, other) = photos_asked_while_another_goes_on(&h).await;
+        // 答えている間は、ほかの会話が終わっても、割り込まない。会話の様子がまだ「待機中」に見えるときも同じ。
+        h.emit(vec![in_state(&other, SessionState::Idle)]);
+        h.advance(600);
+        h.owned_state(&id, SessionState::Working, SessionRole::Work);
+        h.emit(vec![said(&id, 700, MessageRole::Assistant, "撮りました")]);
+        h.advance(600);
+        assert_eq!(sent(&h, &id), 0, "{case}");
+        h.emit(vec![in_state(&other, SessionState::Working)]);
+        let mut end = finished(&id, "t2", case == "失敗");
+        match case {
+            "また枠切れ" => stop_again(&h, &id, "t2"),
+            "入れ直し" => {
+                h.service.shutdown();
+                drop(h);
+                h = open(dir.path(), None);
+                h.emit(vec![in_state(&other, SessionState::Working)]);
+            }
+            "利用者の発言" => h.emit(vec![said(&id, 701, MessageRole::User, "ここも直して")]),
+            "中断" => {
+                let DeckEvent::TurnFinished(turn) = &mut end else {
+                    unreachable!()
+                };
+                turn.stop_reason = Some("interrupted".into());
+            }
+            _ => {}
+        }
+        if !matches!(case, "また枠切れ" | "入れ直し") {
+            h.emit(vec![end]);
+            h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+        }
+        h.advance(BACK);
+        h.advance(600);
+        assert_eq!(sent(&h, &id), 0, "{case}");
+        let waiting = states(&h).await.len();
+        assert_eq!(waiting, asks, "{case}");
+        h.emit(vec![in_state(&other, SessionState::Idle)]);
+        h.advance(600);
+        h.advance(600);
+        assert_eq!(sent(&h, &id), asks, "{case}");
+        assert_eq!(
+            told(&h, "失敗しました"),
+            usize::from(case == "失敗"),
+            "{case}"
+        );
+    }
+}

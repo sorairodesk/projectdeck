@@ -14,6 +14,7 @@
 //! - すぐに渡せない文は `ProcessPool` にためず、`bot_outbox`（[`deck_store::BotOutboxStore`]）に入れる。渡すのは
 //!   `send_queue.rs` の配送で、確認をやり直してから、同じ [`Service::bot_deliver`] で渡す。
 
+use std::borrow::Cow;
 use std::hash::BuildHasher;
 use std::sync::atomic::Ordering;
 
@@ -376,8 +377,13 @@ impl Service {
     ) -> Result<SendOutcome, AgentError> {
         self.refuse_unsendable(id)?;
         self.mark_for_bot(runtime, id)?;
-        let text = self.with_limit_note(id, false, text);
-        self.send_noting(runtime, id, &text, &[])
+        let noted = self.with_limit_note(id, false, text);
+        let aside = matches!(noted, Cow::Borrowed(_)) && self.begin_aside(id, text);
+        let sent = self.send_noting(runtime, id, &noted, &[]);
+        if aside && sent.is_err() {
+            self.cancel_aside(id);
+        }
+        sent
     }
 
     /// Codex の会話なら断る。Codex へは `start_turn` だけで渡し、返事を待つ（`codex_messages.rs`）。ふつうは、その前に
