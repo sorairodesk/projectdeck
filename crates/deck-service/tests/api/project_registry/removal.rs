@@ -1,5 +1,6 @@
 //! 画面から足した企画を外す（#419）。
 
+use deck_agent::StartFrom;
 use deck_service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings};
 
 use super::*;
@@ -322,6 +323,92 @@ async fn a_project_with_running_work_is_not_removed() {
         let refusal = error(refusal, ApiErrorKind::Conflict).await;
         assert!(refusal.message.contains("外してある"), "{refusal:?}");
     }
+}
+
+/// 外した企画のスレッドは、もう会話があれば続けられ、まだなければ始められない。足し直すと始められる。
+#[tokio::test]
+async fn a_thread_of_a_removed_project_starts_no_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = startable(dir.path());
+    deck.added("app", "me/app").await;
+    deck.fetch();
+    let channel = ChannelRef::Track(deck.track("app", 1).await.id);
+    let on_track = ThreadAnchor {
+        channel,
+        message: None,
+    };
+    let mut paths = Vec::new();
+    for (n, anchor) in [None, None, Some(on_track)].into_iter().enumerate() {
+        let body = json!({
+            "title": "相談", "anchor": anchor, "body": "起点", "author": "利用者",
+            "idempotency_key": format!("thread-{n}"),
+        });
+        let made: NewThread = read(deck.post("/v2/projects/app/threads", &body).await).await;
+        paths.push(format!("/v2/threads/{}/messages", made.thread));
+    }
+    let say = |n: usize, key: &str| {
+        let body = json!({"text": "どうする？", "idempotency_key": format!("{key}-{n}")});
+        let path = paths[n].clone();
+        let deck = &deck;
+        async move { deck.post(&path, &body).await }
+    };
+    let first: ThreadSendOutcome = read(say(0, "before").await).await;
+
+    deck.removed("app").await;
+    let next: ThreadSendOutcome = read(say(0, "after").await).await;
+    assert_eq!(next.session, first.session);
+    let said = deck.said();
+    for n in [1, 2] {
+        let refusal = error(say(n, "after").await, ApiErrorKind::Conflict).await;
+        assert!(refusal.message.contains("外してある"), "{refusal:?}");
+    }
+    assert_eq!(deck.said(), said);
+
+    // 断られた発言は、足し直したあとに同じ鍵で送り直せる。
+    deck.added("app", "me/app").await;
+    for n in [1, 2] {
+        let sent: ThreadSendOutcome = read(say(n, "after").await).await;
+        assert!(!sent.outcome.duplicate && sent.session != first.session);
+    }
+}
+
+/// 外した企画の会話の発言が起点なら、使っている企画のスレッドでも、その会話は分けずに新しく始める。
+#[tokio::test]
+async fn a_thread_never_forks_a_session_of_a_removed_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = startable(dir.path());
+    deck.added("app", "me/app").await;
+    deck.fetch();
+    let parent = deck.work("app", 1).await;
+    deck.h.advance(61);
+    deck.put(&parent, SessionState::Idle, None, Some(dir.path()));
+    deck.h.emit(vec![DeckEvent::MessageAppended(message(
+        &parent.0,
+        5,
+        vec![text_block("調べた結果")],
+    ))]);
+    let talk = async |n: u32| {
+        let channel = ChannelRef::Project(id("p"));
+        let message = Some(MessageRef {
+            session: parent.clone(),
+            seq: 5,
+        });
+        let body = json!({
+            "title": "相談", "body": "起点", "anchor": ThreadAnchor { channel, message },
+            "idempotency_key": format!("thread-{n}"),
+        });
+        let made: NewThread = read(deck.post("/v2/projects/p/threads", &body).await).await;
+        let body = json!({"text": "続きは？", "idempotency_key": format!("say-{n}")});
+        let path = format!("/v2/threads/{}/messages", made.thread);
+        let _: ThreadSendOutcome = read(deck.post(&path, &body).await).await;
+        deck.h.launched().pop().unwrap().start
+    };
+    let fork = StartFrom::Fork(parent.clone());
+    assert_eq!(talk(1).await, fork);
+    deck.removed("app").await;
+    assert_eq!(talk(2).await, StartFrom::New);
+    deck.added("app", "me/app").await;
+    assert_eq!(talk(3).await, fork);
 }
 
 /// 外すのと作業の開始を同時に送っても、どちらか片方だけが通る。
