@@ -16,6 +16,7 @@
 
 import assert from "node:assert/strict";
 import net from "node:net";
+import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import { serve } from "./run.mjs";
 
@@ -25,7 +26,7 @@ const SESSION = "5a3e1c20-0000-4000-8000-000000000012";
 const CALM_MS = 3_000;
 
 /// ブラウザと `port` の間の中継。`cut` で今のつながりを全部切り、`join` までは新しいつながりもすぐ切る。
-async function wire(port) {
+export async function wire(port) {
   let joined = true;
   const open = new Set();
   const server = net.createServer((near) => {
@@ -272,7 +273,9 @@ async function main() {
   process.exit(failed ? 1 : 0);
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}

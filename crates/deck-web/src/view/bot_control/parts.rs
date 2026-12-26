@@ -14,6 +14,7 @@ use crate::base::Connection;
 use crate::bot_control::{self, Ask, Band, Control, Message, Row, Section, Step};
 use crate::browser;
 use crate::client;
+use crate::view::lazy_part::split_fn;
 use crate::view::palette::focus_when_shown;
 use crate::view::small::{Show, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
@@ -24,18 +25,19 @@ const SHOWN_ITEMS: usize = 5;
 /// 二度押しとみなす間（ミリ秒）。
 const TWICE_MS: f64 = 700.0;
 
-/// 分けた WASM の入口。読み込みの表は入口ごとに要るので、1つにまとめる。
-#[cfg_attr(feature = "split", lazy)]
-pub(super) async fn load(state: BotControl, part: Part) -> AnyView {
-    // 起動のときに読めなかったら、欄を開いたときに始める。
-    if !state.watching.get_untracked() {
-        state.watching.set(true);
-        state.root.with_value(|root| root.with(|| watch(state)));
-    }
-    match part {
-        Part::Watch => ().into_any(),
-        Part::Panel => view! { <Panel state=state /> }.into_any(),
-        Part::Band => view! { <BandBody state=state /> }.into_any(),
+split_fn! {
+    /// 分けた WASM の入口。読み込みの表は入口ごとに要るので、1つにまとめる。
+    pub(super) fn load(state: BotControl, part: Part) -> AnyView {
+        // 起動のときに読めなかったら、欄を開いたときに始める。
+        if !state.watching.get_untracked() {
+            state.watching.set(true);
+            state.root.with_value(|root| root.with(|| watch(state)));
+        }
+        match part {
+            Part::Watch => ().into_any(),
+            Part::Panel => view! { <Panel state=state /> }.into_any(),
+            Part::Band => view! { <BandBody state=state /> }.into_any(),
+        }
     }
 }
 

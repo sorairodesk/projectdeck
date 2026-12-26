@@ -2,7 +2,7 @@
 //! wasm-split-cli のあるときに付ける）では、画面ごとに別の WASM に分け、初めて開いたときに読む（#520）。
 //! 最初に読む WASM が小さくなる。feature がなければ、ふつうの関数として同じ WASM に入る。
 //!
-//! `#[lazy]` の関数は、引数も戻り値も具体的な型にする（総称型と `impl Trait` は使えない）。
+//! 読めなかったときに出すものは `crate::view::lazy_part`。
 
 use deck_api::{ProjectId, SessionId, ThreadId, TrackId, WorkRef};
 use leptos::prelude::*;
@@ -14,6 +14,7 @@ use crate::view::add_project::AddProjectPage;
 use crate::view::agents::AgentsPage;
 use crate::view::host_load::LoadPage;
 use crate::view::ideas::{IdeasPage, IdeasState};
+use crate::view::lazy_part::{PartMissing, split_fn};
 use crate::view::models::ModelsPage;
 use crate::view::notifications::NotificationsPage;
 use crate::view::perf_budget::PerfPage;
@@ -41,7 +42,7 @@ pub(super) struct PageState {
 }
 
 /// `page` の画面を作る。ホームと判断待ちは `root` がその場で作るので、ここでは空を返す。
-pub(super) async fn page_view(page: Page, state: PageState) -> AnyView {
+pub(super) async fn page_view(page: Page, state: PageState) -> Result<AnyView, PartMissing> {
     let PageState {
         shared,
         ideas,
@@ -72,121 +73,101 @@ pub(super) async fn page_view(page: Page, state: PageState) -> AnyView {
         Page::Activity(project) => activity(shared, project).await,
         Page::History(project) => history(shared, project).await,
         Page::Docs(project, track) => docs(shared, project, track).await,
-        Page::Home | Page::Attention | Page::AttentionItem(_) => ().into_any(),
+        Page::Home | Page::Attention | Page::AttentionItem(_) => Ok(().into_any()),
     }
 }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn works(shared: Shared, project: ProjectId) -> AnyView {
-    view! { <WorksPage shared=shared project=project /> }.into_any()
-}
+split_fn! {
+    fn works(shared: Shared, project: ProjectId) -> AnyView {
+        view! { <WorksPage shared=shared project=project /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn reading(shared: Shared) -> AnyView {
-    view! { <ReadingPage shared=shared /> }.into_any()
-}
+    fn reading(shared: Shared) -> AnyView {
+        view! { <ReadingPage shared=shared /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn work_page(shared: Shared, work: WorkRef) -> AnyView {
-    view! { <WorkPage shared=shared work=work /> }.into_any()
-}
+    fn work_page(shared: Shared, work: WorkRef) -> AnyView {
+        view! { <WorkPage shared=shared work=work /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn agents(shared: Shared) -> AnyView {
-    view! { <AgentsPage shared=shared /> }.into_any()
-}
+    fn agents(shared: Shared) -> AnyView {
+        view! { <AgentsPage shared=shared /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn idea_list(
-    shared: Shared,
-    ideas: IdeasState,
-    project: Option<ProjectId>,
-    compose: bool,
-) -> AnyView {
-    view! { <IdeasPage shared=shared state=ideas project=project compose=compose /> }.into_any()
-}
+    fn idea_list(
+        shared: Shared,
+        ideas: IdeasState,
+        project: Option<ProjectId>,
+        compose: bool,
+    ) -> AnyView {
+        view! { <IdeasPage shared=shared state=ideas project=project compose=compose /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn timeline(shared: Shared) -> AnyView {
-    view! { <TimelinePageView shared=shared /> }.into_any()
-}
+    fn timeline(shared: Shared) -> AnyView {
+        view! { <TimelinePageView shared=shared /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn models(shared: Shared) -> AnyView {
-    view! { <ModelsPage shared=shared /> }.into_any()
-}
+    fn models(shared: Shared) -> AnyView {
+        view! { <ModelsPage shared=shared /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn host_load(shared: Shared) -> AnyView {
-    view! { <LoadPage shared=shared /> }.into_any()
-}
+    fn host_load(shared: Shared) -> AnyView {
+        view! { <LoadPage shared=shared /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn notifications() -> AnyView {
-    view! { <NotificationsPage /> }.into_any()
-}
+    fn notifications() -> AnyView {
+        view! { <NotificationsPage /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn quick_replies() -> AnyView {
-    view! { <QuickRepliesPage /> }.into_any()
-}
+    fn quick_replies() -> AnyView {
+        view! { <QuickRepliesPage /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn perf() -> AnyView {
-    view! { <PerfPage /> }.into_any()
-}
+    fn perf() -> AnyView {
+        view! { <PerfPage /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn search_stats() -> AnyView {
-    view! { <SearchStatsPage /> }.into_any()
-}
+    fn search_stats() -> AnyView {
+        view! { <SearchStatsPage /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn new_project(shared: Shared) -> AnyView {
-    view! { <AddProjectPage shared=shared /> }.into_any()
-}
+    fn new_project(shared: Shared) -> AnyView {
+        view! { <AddProjectPage shared=shared /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn search(shared: Shared, query: RwSignal<String>) -> AnyView {
-    view! { <SearchPage shared=shared query=query /> }.into_any()
-}
+    fn search(shared: Shared, query: RwSignal<String>) -> AnyView {
+        view! { <SearchPage shared=shared query=query /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn threads(shared: Shared, project: ProjectId) -> AnyView {
-    view! { <ThreadListPage shared=shared project=project /> }.into_any()
-}
+    fn threads(shared: Shared, project: ProjectId) -> AnyView {
+        view! { <ThreadListPage shared=shared project=project /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn thread_page(shared: Shared, thread: ThreadId) -> AnyView {
-    view! { <ThreadPageView shared=shared thread=thread /> }.into_any()
-}
+    fn thread_page(shared: Shared, thread: ThreadId) -> AnyView {
+        view! { <ThreadPageView shared=shared thread=thread /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn session_page(shared: Shared, session: SessionId) -> AnyView {
-    view! { <SessionPage shared=shared session=session /> }.into_any()
-}
+    fn session_page(shared: Shared, session: SessionId) -> AnyView {
+        view! { <SessionPage shared=shared session=session /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn settings(shared: Shared, project: ProjectId, pick: Pick) -> AnyView {
-    view! { <ProjectSettingsPage shared=shared project=project pick=pick /> }.into_any()
-}
+    fn settings(shared: Shared, project: ProjectId, pick: Pick) -> AnyView {
+        view! { <ProjectSettingsPage shared=shared project=project pick=pick /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn dot(shared: Shared, project: ProjectId, pick: Pick) -> AnyView {
-    view! { <crate::view::dot::DotPage shared=shared project=project pick=pick /> }.into_any()
-}
+    fn dot(shared: Shared, project: ProjectId, pick: Pick) -> AnyView {
+        view! { <crate::view::dot::DotPage shared=shared project=project pick=pick /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn activity(shared: Shared, project: ProjectId) -> AnyView {
-    view! { <ActivityPage shared=shared project=project /> }.into_any()
-}
+    fn activity(shared: Shared, project: ProjectId) -> AnyView {
+        view! { <ActivityPage shared=shared project=project /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn history(shared: Shared, project: ProjectId) -> AnyView {
-    view! { <HistoryPage shared=shared project=project /> }.into_any()
-}
+    fn history(shared: Shared, project: ProjectId) -> AnyView {
+        view! { <HistoryPage shared=shared project=project /> }.into_any()
+    }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn docs(shared: Shared, project: ProjectId, track: Option<TrackId>) -> AnyView {
-    view! { <DocsPage shared=shared project=project track=track /> }.into_any()
+    fn docs(shared: Shared, project: ProjectId, track: Option<TrackId>) -> AnyView {
+        view! { <DocsPage shared=shared project=project track=track /> }.into_any()
+    }
 }

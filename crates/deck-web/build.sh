@@ -11,7 +11,7 @@
 # crates/deck-web/build.sh --check-size は、WASM を本番と同じ設定で画面ごとに分けてビルドして大きさだけを測り、
 # 予算（下の wasm_budget_*）を超えたら失敗する（CI の wasm-size が使う。wasm-split-cli と wasm-bindgen-cli が要る）。
 # 画面ごとの WASM の分割（#520）: wasm-split-cli があれば、ホームと判断待ち以外の画面を別の WASM
-# （split_lazy_*.wasm と、画面どうしで共有する chunk_*.wasm、それを読み込む __wasm_split.js）に分け、
+# （split_*.wasm と、画面どうしで共有する chunk_*.wasm、それを読み込む __wasm_split.js）に分け、
 # 最初に読む deck_web_bg.wasm を小さくする。無ければ今までどおり1つの WASM を作る（動きは同じ）。
 # 入れ方: cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary
 # DECK_WASM_SPLIT にコマンドの場所を渡してもよく、DECK_WASM_SPLIT=off で分けない。

@@ -16,6 +16,7 @@ use wasm_bindgen::JsValue;
 
 use crate::route::{self, Page};
 use crate::sync::Shared;
+use crate::view::lazy_part::{self, PartMissing, split_fn};
 use crate::view::small::{Show, click_fn, effect};
 
 /// ボタンと取り付け先、bot の画面で共有する状態。
@@ -51,23 +52,39 @@ impl Pick {
 
     /// mod の設定を変えたあとに呼ぶ。画面を移らなくても、上の帯のボタンが出たり消えたりする。
     pub fn reload(self) {
-        spawn_local(picker_reload(self));
+        // まだ取り付けていなければ、取り付けるときに読む。
+        if self.picker.with_value(Option::is_none) {
+            return;
+        }
+        spawn_local(async move {
+            let _ = picker(PickerCall::Reload(self)).await;
+        });
     }
 }
 
-// 選ぶ部品を呼ぶ所は、どれも分けた WASM の中に置く（ここから呼ぶと、部品が最初の WASM に戻る）。
-#[cfg_attr(feature = "split", lazy)]
-async fn picker_mount(options: Options) -> Result<Picker, JsValue> {
-    deck_pick::mount(options)
+/// 分けた WASM の選ぶ部品に頼むもの。
+enum PickerCall {
+    Mount(Pick, Options),
+    Reload(Pick),
 }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn picker_reload(pick: Pick) {
-    pick.picker.with_value(|picker| {
-        if let Some(picker) = picker {
-            picker.reload();
+split_fn! {
+    /// 選ぶ部品を呼ぶ所は、どれも分けた WASM の中に置く（ここから呼ぶと、部品が最初の WASM に戻る）。取り付けた
+    /// あとの頼みごとが読み込みで失敗しないよう、入口も1つにする。
+    fn picker(call: PickerCall) -> Result<(), JsValue> {
+        match call {
+            PickerCall::Mount(pick, options) => {
+                let picker = deck_pick::mount(options)?;
+                pick.picker.set_value(Some(picker));
+            }
+            PickerCall::Reload(pick) => pick.picker.with_value(|picker| {
+                if let Some(picker) = picker {
+                    picker.reload();
+                }
+            }),
         }
-    });
+        Ok(())
+    }
 }
 
 /// 上の帯の照準のボタン。企画の画面にいるときだけ出す。
@@ -126,15 +143,15 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
         pick.project.set(project);
     });
     let host = NodeRef::<leptos::html::Div>::new();
+    // 取り付けは1度だけ（読むあいだに、もう一度呼ばれても付けない）。読めなかったときだけ戻す。
     let mounting = StoredValue::new(false);
-    effect(move |_| {
-        let Some(element) = host.get() else {
+    // 使おうとしたのに読めなかった。
+    let missing = RwSignal::new(false);
+    let mount = Callback::new(move |asked: bool| {
+        missing.set(false);
+        let Some(element) = host.get_untracked().filter(|_| !mounting.get_value()) else {
             return;
         };
-        // 取り付けは1度だけ（分けた WASM を読むあいだに、もう一度呼ばれても付けない）。
-        if mounting.get_value() {
-            return;
-        }
         mounting.set_value(true);
         let options = Options {
             host: element.into(),
@@ -149,13 +166,48 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
             on_status: Box::new(|_| ()),
         };
         spawn_local(async move {
-            match picker_mount(options).await {
-                Ok(picker) => pick.picker.set_value(Some(picker)),
-                Err(error) => web_sys::console::error_1(&error),
+            match picker(PickerCall::Mount(pick, options)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => web_sys::console::error_1(&error),
+                Err(PartMissing) => {
+                    mounting.set_value(false);
+                    missing.set(asked);
+                }
             }
         });
     });
-    view! { <div class="up-host" node_ref=host></div> }
+    // 最初に描いたときと、つながり直したときに試す。使わない人には、読めなかったことを出さない。
+    effect(move |_| {
+        shared.recovered.track();
+        if host.get().is_some() {
+            mount.run(false);
+        }
+    });
+    // 部品がまだないときのショートカットは、ここで受ける（あるときは部品が受ける）。
+    let keys = window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.alt_key()
+            && ev.shift_key()
+            && ev.code() == "KeyP"
+            && pick.picker.with_value(Option::is_none)
+        {
+            ev.prevent_default();
+            mount.run(true);
+        }
+    });
+    on_cleanup(move || keys.remove());
+    view! {
+        <div class="up-host" node_ref=host></div>
+        <div class="up-missing">
+            <Show when=move || missing.get()>
+                {lazy_part::missing(
+                    "要素を選ぶ部品",
+                    Callback::new(move |()| mount.run(true)),
+                    Some(Callback::new(move |()| missing.set(false))),
+                    None,
+                )}
+            </Show>
+        </div>
+    }
 }
 
 /// このページの CSS の URL。版の印（`?v=`）を含むので、ページの `<link>` から読む。色や大きさの変数だけの
