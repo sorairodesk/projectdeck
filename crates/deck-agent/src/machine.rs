@@ -1643,7 +1643,7 @@ fn session_rules(suggestions: &[Value]) -> Vec<Value> {
 }
 
 /// 理由を書かずに断ったときに、CLI へ返す文。
-const DENIED_WITHOUT_REASON: &str = "利用者がこの操作を断りました（理由は書かれていません）。同じ操作をそのまま繰り返さないでください。";
+const DENIED_WITHOUT_REASON: &str = "利用者がこの操作を断りました（理由は書かれていません）。書き方や道具を変えて同じことをするのも避けてください。この操作が要るときは、何のために要るかを書いて、ターンを終えてください。";
 
 /// 権限の確認を断る答え。CLI は `message` をそのまま失敗の `tool_result` の中身にして会話に残す。空だと、API が
 /// 「`is_error` の `tool_result` は空にできない」と断り、その会話は以後どの発言にも同じエラーしか返さない。
