@@ -197,6 +197,14 @@ impl Service {
         Ok(queued_in(inner.store.as_ref(), target)?)
     }
 
+    /// Codex が受け付けず、利用者が決めるまで残る発言があるか（#90）。
+    pub(super) fn has_rejected(&self, target: &QueueTarget) -> Result<bool, StoreError> {
+        let marks = lock(&self.inner).store.message_marks(target)?;
+        Ok(marks
+            .iter()
+            .any(|(_, mark)| mark.state == MarkState::Rejected))
+    }
+
     /// 送り先に、今渡せる発言が残っているか。すぐに送れるかはこれで見る（止められた発言だけが残っている、空いた
     /// 相手にはすぐ渡す。#773）。
     pub(crate) fn has_deliverable(&self, target: &QueueTarget) -> Result<bool, ApiError> {

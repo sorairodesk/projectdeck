@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use super::bot_send::{repos_or_unknown, session_repos};
 use super::clarify::BeforeWork;
 use super::dot_writes::is_dot_write;
-use super::executor_guard::cannot_resume;
+use super::executor_guard::is_leaving;
 use super::merge_queue::notices::works_of_pr;
 use super::pause_record::{Paused, PausedKind};
 use super::restart_record::reason;
@@ -1483,9 +1483,9 @@ impl Service {
         let found = state
             .as_ref()
             .and_then(|state| state.sessions.iter().find(|s| &s.id == session));
-        // 終わった Codex は起こし直せない（#90）。
+        // 終わった Codex は起こし直せない（#90）。ターンの途中で終わったときは、`Interrupted` のうちに知らせる。
         let over = |s: &AgentSession| {
-            s.provider == Provider::Codex && (super::is_ended(s.state) || cannot_resume(s))
+            s.provider == Provider::Codex && (super::is_ended(s.state) || is_leaving(s))
         };
         let go_on = match found.is_some_and(over) {
             true => {

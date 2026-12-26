@@ -5,12 +5,13 @@ use deck_agent::{
 };
 use deck_service::HostObserver;
 use deck_store::{
-    BotControlStore, ExecutorGuard, ExecutorStore, NewExecutorBinding, SendQueueStore,
-    SessionReservation,
+    BotControlStore, ExecutorGuard, ExecutorStore, MarkState, MessageQueue, NewExecutorBinding,
+    SendQueueStore, SessionReservation,
 };
 
 use crate::bot_boots::{Host, host, host_as, root, run_of};
 use crate::common::*;
+use crate::send_queue::marks::{mark_in, put};
 
 /// 守りを知る最初の版（移行 V47）。
 const GUARD_VERSION: u32 = 47;
@@ -857,6 +858,30 @@ async fn a_checkpoint_is_not_restored_over_a_guarded_folder() {
         .remove_queued_message(&QueuedMessageId("q-other".into()))
         .unwrap();
     store.put_queued_message(&waiting("c")).unwrap();
+    // 動いている Codex が受け付けなかった発言は、待っても渡らないので、どうするかを言う。
+    let dir = repo.to_string_lossy();
+    for who in ["other", &id.0] {
+        let on = SessionId(who.into());
+        h.emit(vec![DeckEvent::SessionUpdated(codex(
+            who,
+            &dir,
+            SessionState::Idle,
+        ))]);
+        let message = put(&mut store, &on, MessageQueue::User, "r");
+        for (rejected, what) in [
+            (false, "送る順番を待っている発言"),
+            (true, "受け付けられなかった発言"),
+        ] {
+            if rejected {
+                mark_in(&mut store, &message, "g", MarkState::Rejected);
+            }
+            let refused = error(h.post(&path, &restore).await, ApiErrorKind::Conflict).await;
+            assert!(refused.message.contains(what), "{refused:?}");
+            assert_eq!(refused.message.contains("もう一度送るか"), rejected);
+            assert_eq!(refused.message.contains("別のセッション"), who == "other");
+        }
+        store.remove_queued_message(&message.id).unwrap();
+    }
     read::<RestoreCheckpointOutcome>(h.post(&path, &restore).await).await;
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "前");
 }

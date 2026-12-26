@@ -2,10 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use deck_store::{ExecutorGuard, MessageQueue};
+use deck_store::{ExecutorGuard, MessageQueue, StoreWrite};
 use serde_json::{Value, json};
 
 use crate::attachments::{upload, with_images};
+use crate::attention_stale::move_to;
 use crate::bot_control::pause;
 use crate::codex_start::codex_support::World;
 use crate::codex_start::{Deck, Disk, idle_codex, on_codex};
@@ -13,6 +14,8 @@ use crate::common::*;
 use crate::dot::set_up_dot;
 use crate::limit_update::CI_FAILED;
 use crate::send_queue::marks::put;
+use crate::start_queue::wait_after_done;
+use crate::ui_pick::{pick_in_deck, to_track};
 
 type Rows = Vec<(String, Option<String>)>;
 
@@ -346,6 +349,190 @@ async fn pr_notices_go_to_codex_once() {
         turn(2, "の CI が通りました");
         assert!(d.took_bot_work());
     }
+}
+
+/// ぶつかりそうな作業 #1 を、#2 が終わるまで待たせるかを聞いているところで、開き直す。#1 と #2 の Track と、判断待ちを返す。
+async fn asked_to_hold(disk: &Disk) -> (Deck, [TrackId; 2], AttentionId) {
+    let d = disk.open();
+    let state = d.h.state().await;
+    let [later, earlier] = [1, 2].map(|issue| card_of(&state, issue).track);
+    for track in [&later, &earlier] {
+        let wip = UpdateTrackRequest {
+            column: Some(Column::InProgress),
+            ..track_change(&format!("wip-{}", track.id))
+        };
+        let path = format!("/v2/tracks/{}", track.id);
+        let _: Track = read(d.h.post(&path, &wip).await).await;
+    }
+    d.h.service.shutdown();
+    drop(d);
+    let mut ask = attention(
+        &format!("overlap-pair:{}:{}:1", earlier.id, later.id),
+        AttentionKind::Decision,
+    );
+    ask.options = vec!["後から始めた方を、先の Track が終わるまで待たせる".into()];
+    let side = |track: &Track| json!({ "project": "p", "track": track.id, "title": track.title, "session": "s", "started": at(T0) });
+    let pair = json!({
+        "id": ask.id, "earlier": side(&earlier), "later": side(&later), "files": ["shared.rs"],
+    });
+    let memory = json!({ "version": 1, "asked": { "pair": pair } });
+    let file = disk
+        .data
+        .path()
+        .join("data/coordinators/overlap_watch.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, memory.to_string()).unwrap();
+    let id = ask.id.clone();
+    let opened = StoreWrite {
+        events: vec![DeckEvent::AttentionOpened(ask)],
+        ..Default::default()
+    };
+    disk.store().write(at(T0), opened).unwrap();
+    (disk.open(), [later.id, earlier.id], id)
+}
+
+/// 待たせると決めた作業が Codex なら、止まるようにという知らせと、先の Track が終わった後の続きが、同じ会話に1回ずつ渡る。
+/// 版の切り替えの準備中に決めても、切り替えを見送れば伝わる。
+#[tokio::test]
+async fn a_codex_told_to_wait_goes_on_after_the_earlier_track() {
+    for draining in [false, true] {
+        let disk = Disk::new(&format!("send-hold-{draining}"));
+        let (d, [later, earlier], ask) = asked_to_hold(&disk).await;
+        let (id, world) = d.codex("k").await;
+        if draining {
+            d.h.service.start_drain(600, false).unwrap();
+        }
+        let hold = AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+        });
+        let _: AttentionItem = read(answer(&d.h, &ask, hold, "hold").await).await;
+        if draining {
+            d.idle_for_minutes();
+            assert!(world.turns().is_empty());
+            assert_eq!(d.rows(&id).len(), 1);
+            d.h.service.stop_drain().unwrap();
+        }
+        let turn = |n: usize, what: &str| {
+            d.wait(what, || world.turns().len() == n);
+            assert!(world.turns()[n - 1].contains(what));
+            d.wait("受け付け", || d.rows(&id).is_empty());
+        };
+        turn(1, "そこで止まってください");
+        world.finish(1);
+        d.until(&id, SessionState::Idle).await;
+        d.h.service.start_ready_tracks().unwrap();
+        d.idle_for_minutes();
+        assert_eq!(world.turns().len(), 1, "先の Track は、まだ終わっていない");
+
+        let done = UpdateTrackRequest {
+            column: Some(Column::Done),
+            ..track_change("done")
+        };
+        let _: Track = read(d.h.post(&format!("/v2/tracks/{earlier}"), &done).await).await;
+        d.h.service.start_ready_tracks().unwrap();
+        turn(2, "の作業を続けてください");
+        world.finish(2);
+        d.until(&id, SessionState::Idle).await;
+        d.h.service.start_ready_tracks().unwrap();
+        d.idle_for_minutes();
+        assert_eq!(world.turns().len(), 2);
+        let track = card_of(&d.h.state().await, 1).track;
+        assert_eq!(track.id, later);
+        let started = track.auto_start.unwrap().started.unwrap();
+        assert_eq!((started.session, started.error), (Some(id), None));
+        assert_eq!((d.codex_starts(), d.claude_starts()), (1, 0));
+    }
+}
+
+/// 自動の開始は、すぐ渡せない Codex には並べずに待つ。その会話が終わったら、新しい会話で1つだけ始める。
+#[tokio::test]
+async fn an_automatic_start_never_waits_inside_codex() {
+    for (n, case) in ["準備中", "作業中", "断られた発言", "閉じる途中"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut disk = Disk::new(&format!("send-auto-{n}"));
+        disk.grace = Duration::from_secs(30);
+        let (d, id) = preparing(&disk, idle_codex("k"));
+        let world = d.world();
+        let track = card_of(&d.h.state().await, 1).track.id.0;
+        adopt(&d.h, &track, "adopt").await;
+        wait_after_done(&d.h, 1).await;
+        if case != "準備中" {
+            world.prepare();
+            d.until(&id, SessionState::Idle).await;
+        }
+        match case {
+            "作業中" => {
+                world.note("turn/started", json!({ "id": "tu0" }));
+                d.until(&id, SessionState::Working).await;
+            }
+            "断られた発言" => {
+                world.silent(true);
+                d.say(&id, "a").unwrap();
+                d.wait_turns(&["a"]);
+                let error = json!({ "code": -1, "message": "いっぱい" });
+                world.answer("turn/start", json!({ "error": error }));
+                d.wait_rows(&id, &[row("a", Some("rejected"))]);
+            }
+            "閉じる途中" => {
+                world.stuck.store(true, Ordering::SeqCst);
+                let _ = d.h.service.close_session(&id);
+            }
+            _ => {}
+        }
+        let (turns, rows) = (world.turns(), d.rows(&id));
+        for _ in 0..3 {
+            d.h.advance(60);
+            d.h.service.start_ready_tracks().unwrap();
+        }
+        assert_eq!((world.turns(), d.rows(&id)), (turns, rows), "{case}");
+        let started = async || {
+            let auto = card_of(&d.h.state().await, 1).track.auto_start.unwrap();
+            auto.started
+        };
+        assert_eq!(started().await, None, "{case}");
+        assert_eq!(d.claude_starts(), 0, "{case}");
+
+        world.stuck.store(false, Ordering::SeqCst);
+        world.crash();
+        d.until_free(&disk, &id);
+        d.h.service.start_ready_tracks().unwrap();
+        d.h.service.start_ready_tracks().unwrap();
+        let started = started().await.unwrap();
+        assert_eq!(started.error, None, "{case}");
+        assert!(started.session.is_some_and(|new| new != id), "{case}");
+        assert_eq!((d.codex_starts(), d.claude_starts()), (1, 1), "{case}");
+    }
+}
+
+/// 画面の指示メモは、利用者の発言として1回だけ渡る。bot の停止中でも渡り、「bot の仕事を受けた」とは残さない。
+#[tokio::test]
+async fn a_ui_note_goes_as_a_message_of_the_user() {
+    let disk = Disk::new("send-note");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    pick_in_deck(&d.h).await;
+    pause(&d.h.service);
+    d.h.service.bot_drive().unwrap();
+    let request = to_track("note", &card_of(&d.h.state().await, 1).track.id);
+    for _ in 0..2 {
+        let note: UiNote = read(d.h.post("/v2/projects/p/ui-notes", &request).await).await;
+        let NoteDelivery::Sent(sent) = note.delivery else {
+            panic!("{note:?}")
+        };
+        assert_eq!((sent.session, sent.queued), (id.clone(), true));
+    }
+    // 手が空いていれば、次の取り出しを待たずに渡し、すぐ「作業中」と見せる。
+    assert_eq!(d.session(&id).await.state, SessionState::Working);
+    d.wait("受け付け", || d.rows(&id).is_empty());
+    world.finish(1);
+    d.until(&id, SessionState::Idle).await;
+    d.idle_for_minutes();
+    assert_eq!(world.turns().len(), 1);
+    assert_eq!(d.said(&id).await, world.turns());
+    assert!(world.turns()[0].contains("余白を詰める") && !d.took_bot_work());
 }
 
 /// 「bot の仕事を受けた」か、渡す印を書けなければ、印を残さずに待ち、30秒たってからやり直す。
@@ -723,6 +910,28 @@ async fn a_pr_notice_dropped_by_an_interrupt_does_not_come_back() {
     d.idle_for_minutes();
     assert!(d.rows(&id).is_empty());
     assert!(d.world().turns().is_empty());
+}
+
+/// 採用を外した作業に並んでいた bot の発言は、次の整理より先に利用者が送っても、渡さない。
+#[tokio::test]
+async fn a_message_from_the_user_does_not_push_out_a_withdrawn_one() {
+    let disk = Disk::new("send-withdrawn");
+    let d = disk.open();
+    let (id, world) = d.codex("k").await;
+    let track = card_of(&d.h.state().await, 1).track.id;
+    move_to(&d.h, &track, Column::InProgress, "adopt").await;
+    world.note("turn/started", json!({ "id": "tu0" }));
+    d.until(&id, SessionState::Working).await;
+    put(&mut disk.store(), &id, MessageQueue::Bot, "b");
+    d.h.service.start_drain(600, false).unwrap();
+    let ended = json!({ "id": "tu0", "status": "completed" });
+    world.note("turn/completed", ended);
+    d.until(&id, SessionState::Idle).await;
+    d.h.advance(5);
+    move_to(&d.h, &track, Column::Idea, "withdraw").await;
+    d.h.service.stop_drain().unwrap();
+    d.say(&id, "u").unwrap();
+    d.wait_turns(&["u"]);
 }
 
 /// 版の切り替えの準備中、終わる途中、前の実行のもの、終わったものには、利用者にも bot にも、ためずに断り、鍵も残さない。

@@ -262,9 +262,20 @@ impl Service {
             if session.provider == Provider::Codex && is_ended(session.state) {
                 continue;
             }
-            if unstarted.contains(&session.id)
-                || self.has_queued(&deck_store::QueueTarget::Session(session.id.clone()))?
-            {
+            let target = deck_store::QueueTarget::Session(session.id.clone());
+            // 待っても渡らないので、「送り終わるか」とは言わない。
+            if self.has_rejected(&target)? {
+                return Err(conflict(if other {
+                    format!(
+                        "同じ worktree を使う別のセッション（{}）に受け付けられなかった発言があるので戻せない。もう一度送るか取り消してから戻す",
+                        session.id.0
+                    )
+                } else {
+                    "受け付けられなかった発言があるので戻せない。もう一度送るか取り消してから戻す"
+                        .to_string()
+                }));
+            }
+            if unstarted.contains(&session.id) || self.has_queued(&target)? {
                 return Err(conflict(if other {
                     format!(
                         "同じ worktree を使う別のセッション（{}）に送る順番を待っている発言があるので戻せない。送り終わるか取りやめてから戻す",

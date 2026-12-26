@@ -16,7 +16,6 @@ use deck_store::{MessageEnd, NewExecutorBinding, StoreError, StoredState};
 
 use super::bot_control::LeftBehind;
 use super::codex_messages::rejected;
-use super::revive::unresumable_session;
 use super::{Inner, Service, batch, conflict, is_ended, lock, restart_record};
 use crate::GuardedDirs;
 
@@ -44,22 +43,6 @@ pub(super) fn is_leaving(session: &AgentSession) -> bool {
             session.state,
             SessionState::Unknown | SessionState::Interrupted
         )
-}
-
-/// ぶつかりの知らせ・自動の開始・指示メモは、Codex の会話へはまだ送らない（#90）。
-pub(super) fn takes_no_bot_messages(session: &AgentSession) -> bool {
-    session.provider == Provider::Codex
-}
-
-/// [`takes_no_bot_messages`] の会話なら断る。終わった会話は、呼ぶ側の、終わっているという断りに任せる。
-pub(super) fn ensure_takes_messages(session: &AgentSession) -> Result<(), ApiError> {
-    if !takes_no_bot_messages(session) || is_ended(session.state) {
-        return Ok(());
-    }
-    Err(match cannot_resume(session) {
-        true => unresumable_session(),
-        false => conflict("Codex の会話には、まだ発言を送れない"),
-    })
 }
 
 /// `guarded` のどれかと重なれば、先に当たったものの文で断る。
