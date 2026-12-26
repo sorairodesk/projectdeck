@@ -20,14 +20,14 @@ final class AttentionMergeTests: XCTestCase {
 
     private func permission(
         _ id: String, _ created: TimeInterval, _ tool: String, _ input: String, truncation: Truncation? = nil,
-        blockedPath: String? = nil, risk: RiskTier? = nil, why: String = ""
+        blockedPath: String? = nil, risk: RiskTier? = nil, why: String = "", session: SessionId? = nil
     ) -> AttentionItem {
         let request = PermissionRequest(
             request_id: "r-\(id)", tool_name: tool, tool_use_id: nil, block_id: nil, input_preview: input,
             truncation: truncation, blocked_path: blockedPath, approval: nil)
         return AttentionItem(
             id: id, kind: .permission, status: .open, ask: "\(tool) を使ってよいか\(why)", options: [], multi_select: false,
-            recommended: nil, work: nil, session: nil, permission: request, answer: nil,
+            recommended: nil, work: nil, session: session, permission: request, answer: nil,
             created_at: base.addingTimeInterval(created), resolved_at: nil, deadline: nil, on_timeout: nil,
             premise: nil, replaces: nil, resolution: nil, risk: risk, high_impact: nil, by_policy: nil, reversal: nil,
             display: nil)
@@ -150,7 +150,7 @@ final class AttentionMergeTests: XCTestCase {
         XCTAssertEqual(try AttentionMerge.forwarded(from: a, answer: deny, to: b).get(), deny)
     }
 
-    /// 権限の確認は、カードに出る中身が全部同じで、全文が見えているときだけ、まとめて答えられる（#1894）。
+    /// 権限の確認は、中身が全部同じで、全文が見えているときだけ、まとめて答えられる（#1894）。
     func testAPermissionNotSeenInFullIsAnsweredOnItsOwn() {
         func write(
             _ id: String, input: String = #"{"content":"a"}"#, truncation: Truncation? = nil,
@@ -178,12 +178,53 @@ final class AttentionMergeTests: XCTestCase {
         // 伏せた所は、見えている文が同じでも、中身が違うことがある。
         let hidden = write("hidden", input: #"{"command":"curl -H [伏字: トークン]"}"#)
         XCTAssertEqual(AttentionMerge.canSendTogether(hidden, hidden), "伏せた所がある")
+        // 前の文字が次の文字とくっつく文字（U+0600）でも、印を見落とさない。
+        let joined = write("joined", input: "\u{0600}[伏字: トークン]")
+        XCTAssertEqual(AttentionMerge.canSendTogether(joined, joined), "伏せた所がある")
         // 見た目が同じで、中の符号が違う文字は、違う入力にする。
         let (composed, split) = (write("composed", input: "\u{304C}"), write("split", input: "\u{304B}\u{3099}"))
         XCTAssertEqual(AttentionMerge.canSendTogether(composed, split), "入力が違う")
         XCTAssertTrue(
             AttentionMerge.groups([permission("c", 1, "Bash", "\u{304C}"), permission("s", 2, "Bash", "\u{304B}\u{3099}")])
                 .isEmpty)
+    }
+
+    /// 同じ文の操作でも、どの作業のものかが分かるように出す（#2161）。Web の attention_merge.rs と同じ場合を見る。
+    func testAPermissionIsNamedByTheWorkOfItsSession() throws {
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: DeckJSON.encoder().encode(Sample.snapshot(now: base))) as? [String: Any])
+        var tracks = try XCTUnwrap(object["tracks"] as? [[String: Any]])
+        var plain = tracks[0]
+        var track = try XCTUnwrap(plain["track"] as? [String: Any])
+        track["id"] = "t-plain"
+        track["title"] = "題だけの Track"
+        track.removeValue(forKey: "links")
+        plain["track"] = track
+        tracks.append(plain)
+        object["tracks"] = tracks
+        func bind(_ kind: String, _ id: String, _ session: String) -> [String: Any] {
+            ["target": ["kind": kind, "data": id], "session": session]
+        }
+        object["bindings"] = try XCTUnwrap(object["bindings"] as? [[String: Any]]) + [
+            bind("track", "t-bike-6", "s-issue"), bind("project", "bike", "s-track"), bind("track", "t-plain", "s-track"),
+        ]
+        let data = try JSONSerialization.data(withJSONObject: object)
+        let state = DeckState(try DeckJSON.decoder().decode(StateSnapshot.self, from: data))
+        let bike = try XCTUnwrap(state.project("bike")?.name)
+
+        func of(_ session: SessionId?) -> String? {
+            state.origin(of: permission("a", 1, "Bash", "git push", session: session))
+        }
+        XCTAssertEqual(of("s-distance"), "\(bike) #8")
+        XCTAssertEqual(of("s-issue"), "\(bike) #6")
+        XCTAssertEqual(of("s-track"), "\(bike)「題だけの Track」")
+        XCTAssertEqual(of("s-chat"), state.project("plant-log")?.name)
+        XCTAssertNil(of("s-unknown"))
+        XCTAssertNil(of(nil))
+
+        let (seen, other) = (permission("a", 1, "Bash", "git push"), permission("b", 2, "Bash", "git push", why: "（別）"))
+        let note = AttentionMerge.Note(item: seen, reason: "似た操作の権限の確認", others: [other]) { _ in "企画 #1" }
+        XCTAssertEqual(note.refused.map(\.title), ["\(AttentionMerge.title(other))・企画 #1"])
     }
 
     private func closed(_ id: String, _ ask: String, _ answered: String, _ resolved: TimeInterval) -> AttentionItem {

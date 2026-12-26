@@ -105,7 +105,7 @@ struct Entry {
 impl Entry {
     fn new(snapshot: Option<&StateSnapshot>, item: AttentionItem) -> Self {
         Self {
-            origin: snapshot.map_or_else(String::new, |s| cards::attention_origin(s, &item)),
+            origin: snapshot.map_or_else(String::new, |s| attention_merge::origin(s, &item)),
             item,
         }
     }
@@ -831,7 +831,7 @@ fn MergeCandidates(
 struct MergeSplit {
     others: Vec<AttentionId>,
     can: Vec<AttentionItem>,
-    cannot: Vec<(AttentionItem, &'static str)>,
+    cannot: Vec<(Entry, &'static str)>,
 }
 
 impl MergeSplit {
@@ -839,13 +839,10 @@ impl MergeSplit {
     fn of(item: &AttentionItem, groups: &[MergeGroup], entries: &[Entry]) -> Option<Self> {
         let others = attention_merge::group_of(groups, &item.id)?.others(&item.id);
         let (mut can, mut cannot) = (Vec::new(), Vec::new());
-        for other in entries.iter().map(|e| &e.item) {
-            if !others.contains(&other.id) {
-                continue;
-            }
-            match attention_merge::can_send_together(item, other) {
-                Ok(()) => can.push(other.clone()),
-                Err(reason) => cannot.push((other.clone(), reason)),
+        for entry in entries.iter().filter(|e| others.contains(&e.item.id)) {
+            match attention_merge::can_send_together(item, &entry.item) {
+                Ok(()) => can.push(entry.item.clone()),
+                Err(reason) => cannot.push((entry.clone(), reason)),
             }
         }
         Some(Self {
@@ -884,7 +881,10 @@ fn MergeNote(
             split.with(|s| {
                 if let Some(MergeSplit { can, cannot, .. }) = s {
                     plan.targets = can.clone();
-                    plan.skipped = cannot.iter().map(|(other, _)| other.id.clone()).collect();
+                    plan.skipped = cannot
+                        .iter()
+                        .map(|(other, _)| other.item.id.clone())
+                        .collect();
                 }
             });
             // 記録に残すのは、外さなければこの組に入っていたものだけ。
@@ -983,8 +983,9 @@ fn MergeNote(
             let lines = cannot
                 .into_iter()
                 .map(|(other, reason)| {
-                    let ask = answer::row_label(&other, "", ROW_ASK_CHARS);
-                    view! { <li>{format!("{ask}（{reason}）")}</li> }
+                    let Entry { item, origin } = other;
+                    let ask = answer::row_label(&item, "", ROW_ASK_CHARS);
+                    view! { <li>{format!("{ask}{origin}（{reason}）")}</li> }
                 })
                 .collect_view();
             view! {

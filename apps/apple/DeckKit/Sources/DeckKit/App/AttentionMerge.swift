@@ -7,7 +7,7 @@ import Foundation
 /// 自動では合流せず、画面に候補として並べるだけにする（似ていても別の問いのことがあるため）。
 ///
 /// 利用者が切り替えを入れたときだけ、1件への答えを組のほかへも1件ずつ送る。送れるのは選択肢が同じ問い
-/// と、カードに出る中身が全部同じ権限の確認だけで（`canSendTogether`）、答えは選択肢の文で突き合わせ直す（`forwarded`）。
+/// と、中身が全部同じ権限の確認だけで（`canSendTogether`）、答えは選択肢の文で突き合わせ直す（`forwarded`）。
 /// 修正を添えた答え・文章・取り下げ・「以後も許可」は、相手ごとに意味が変わるので送らない。送る前には、直近に
 /// 閉じた似た問いの答え（`earlierAnswers`）を見せ、食い違いに気づけるようにする（送るのは止めない）。
 ///
@@ -69,14 +69,18 @@ public enum AttentionMerge {
         /// 同じ答えを送らないものと、その理由。
         public let refused: [Line]
 
-        public init(item: AttentionItem, reason: String, others: [AttentionItem]) {
+        /// `origin` は判断待ちの出所（`DeckState.origin(of:)`）。
+        public init(
+            item: AttentionItem, reason: String, others: [AttentionItem], origin: (AttentionItem) -> String? = { _ in nil }
+        ) {
             self.reason = reason
             self.others = others
             var sendable: [AttentionItem] = []
             var refused: [Line] = []
             for other in others {
                 if let why = AttentionMerge.canSendTogether(item, other) {
-                    refused.append(Line(title: AttentionMerge.plainLine(AttentionMerge.title(other), max: 40), reason: why))
+                    refused.append(
+                        Line(title: AttentionMerge.rowTitle(other, origin: origin(other), max: 40), reason: why))
                 } else {
                     sendable.append(other)
                 }
@@ -173,8 +177,8 @@ public enum AttentionMerge {
     }
 
     /// `from` への答えを、`to` にも同じ答えとして送れるか。送れないときは、その理由。
-    /// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、カードに出る中身（ツール・止められたパス・
-    /// 入力・問いの文・危なさの段階）が全部同じで、省いた所も伏せた所もない権限の確認だけ。1件を見て許可した中身と
+    /// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツール・止められたパス・入力・
+    /// 問いの文・危なさの段階が全部同じで、省いた所も伏せた所もない権限の確認だけ。1件を見て許可した中身と
     /// 違うものへ、見ないままの許可を送らない（#1894）。版を確かめる確認（#90）は、いつも1件ずつ答える。
     public static func canSendTogether(_ from: AttentionItem, _ to: AttentionItem) -> String? {
         if from.kind != to.kind {
@@ -198,7 +202,7 @@ public enum AttentionMerge {
                 return "入力が違う"
             }
             // 見えるのは伏せた後の文なので、伏せた所だけが違う操作が、同じに見える（#90）。
-            if input(from).contains(redactedHead) {
+            if contains(bytes(input(from)), bytes(redactedHead)) {
                 return "伏せた所がある"
             }
             if bytes(from.ask) != bytes(to.ask) {
@@ -304,6 +308,12 @@ public enum AttentionMerge {
         item.display?.title ?? Presentation.attentionTitle(item)
     }
 
+    /// 組の行に出す題。同じ文の操作でも、作業が違えば触る場所が違うので、出所を添える。
+    public static func rowTitle(_ item: AttentionItem, origin: String?, max: Int) -> String {
+        let text = plainLine(title(item), max: max)
+        return origin.map { "\(text)・\($0)" } ?? text
+    }
+
     /// 閉じた判断待ちの答えの要約。サービスが付けた要約があればそれを使う。
     static func answerText(_ item: AttentionItem) -> String {
         if let summary = item.display?.answer_summary {
@@ -339,6 +349,11 @@ public enum AttentionMerge {
 
     /// 操作の中身を比べるための形。`String` の `==` は、見た目が同じで中の符号が違う文字も「同じ」にする。
     static func bytes(_ text: String) -> [UInt8] { Array(text.utf8) }
+
+    /// `text` の中に `mark` があるか。文字の単位で探すと、前の文字とくっつく文字のあとの印を見落とす。
+    static func contains(_ text: [UInt8], _ mark: [UInt8]) -> Bool {
+        text.indices.contains { text[$0...].starts(with: mark) }
+    }
 
     /// 比べるために整えた判断待ち。
     struct Prepared {
@@ -421,5 +436,35 @@ public enum AttentionMerge {
         }
         let shared = a.intersection(b).count
         return Double(shared) / Double(a.count + b.count - shared)
+    }
+}
+
+extension DeckState {
+    /// 判断待ちの出所（「在庫帳 #31」）。分からなければ `nil`。
+    ///
+    /// セッションの権限の確認は作業を持たないので、セッションの紐づけ先から、作業・Track・企画の順に探す
+    /// （Web の `attention_merge::origin` と同じ）。Issue のない Track は題を出す。
+    public func origin(of item: AttentionItem) -> String? {
+        if let work = item.work {
+            return label(work)
+        }
+        let targets = bindings.filter { $0.session == item.session }.map(\.target)
+        for case .work(let work) in targets {
+            return label(work)
+        }
+        for case .track(let id) in targets {
+            guard let found = track(id) else { continue }
+            let name = project(found.project)?.name ?? found.project
+            for link in found.links ?? [] {
+                if case .issue(let issue) = link.item {
+                    return "\(name) #\(issue.number)"
+                }
+            }
+            return "\(name)「\(AttentionMerge.plainLine(found.title, max: AttentionMerge.earlierTitleChars))」"
+        }
+        for case .project(let id) in targets {
+            return project(id)?.name ?? id
+        }
+        return nil
     }
 }
