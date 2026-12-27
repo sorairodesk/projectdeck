@@ -103,8 +103,10 @@ pub(super) enum TextAsk {
     New,
     /// 答えを待っている。
     Waiting,
-    /// 1回読んでよい：「もう1度」と答えたか、答えの前に Deck が閉じた（push のあと前の head に戻した、など）。
-    Again,
+    /// 「もう1度」と答えた。題と本文を元に戻していても、1回読む。
+    Allowed,
+    /// 答えの前に Deck が閉じた（push のあと前の head に戻した、など）。題か本文が変わっていれば、1回読む。
+    Closed,
     /// 読まない：「読み直さない」と答えたか、利用者が答えずに閉じた。
     Stop,
 }
@@ -161,11 +163,9 @@ impl Service {
         Ok(match known {
             None => TextAsk::New,
             Some(item) if item.status == AttentionStatus::Open => TextAsk::Waiting,
-            Some(item)
-                if chose_first(&item)
-                    || item.resolution == Some(AttentionResolution::Superseded) =>
-            {
-                TextAsk::Again
+            Some(item) if chose_first(&item) => TextAsk::Allowed,
+            Some(item) if item.resolution == Some(AttentionResolution::Superseded) => {
+                TextAsk::Closed
             }
             Some(_) => TextAsk::Stop,
         })
@@ -182,7 +182,7 @@ impl Service {
     ) -> Result<bool, StoreError> {
         match self.text_ask(review)? {
             TextAsk::New => {}
-            asked => return Ok(asked == TextAsk::Again),
+            asked => return Ok(matches!(asked, TextAsk::Allowed | TextAsk::Closed)),
         }
         let state = lock(&self.inner).store.state()?;
         let work = super::notices::works_of_pr(&state, &review.pr)

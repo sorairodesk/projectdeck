@@ -42,6 +42,7 @@ use deck_sources::{MergeQueueGitHub, QueuePr};
 
 use super::super::bot_control::Tracked;
 use super::prechecks::Prints;
+use super::reread::TextAsk;
 use super::*;
 
 /// レビューに失敗したら、この長さ待ってからやり直す。
@@ -1006,14 +1007,19 @@ impl Service {
                     && r.state != PrReviewState::Closed
             };
             let current = reviews.iter().rev().find(of_head).cloned();
-            // 差し戻したあとに題か本文だけを直した PR は、同じ head でも読み直す（#786）。
-            let reread = current
-                .as_ref()
-                .is_some_and(|r| super::reread::wanted(r, pr) || without_reason(r));
             // 同じ変更を AI が何度も差し戻していれば、題か本文だけの直しでは、利用者に聞いてから読む（#892）。
-            let asks_first = current
+            let limited = current
                 .clone()
-                .filter(|r| reread && super::reread::text_is_not_enough(&reviews, r));
+                .filter(|r| super::reread::text_is_not_enough(&reviews, r));
+            let allowed = match &limited {
+                Some(declined) => self.text_ask(declined)? == TextAsk::Allowed,
+                None => false,
+            };
+            // 差し戻したあとに題か本文だけを直した PR は、同じ head でも読み直す（#786）。
+            let reread = allowed
+                || current
+                    .as_ref()
+                    .is_some_and(|r| super::reread::wanted(r, pr) || without_reason(r));
             match current.filter(|_| !reread) {
                 None if queued_before => {}
                 None => {
@@ -1030,7 +1036,7 @@ impl Service {
                     if reread && writers_idle == Some(false) {
                         continue;
                     }
-                    if let Some(declined) = &asks_first
+                    if let Some(declined) = &limited
                         && !self.may_read_text_again(config, declined, pr, now)?
                     {
                         continue;

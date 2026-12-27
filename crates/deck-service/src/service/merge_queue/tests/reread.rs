@@ -440,6 +440,57 @@ fn a_permitted_read_that_does_not_start_is_told_as_stuck() {
     assert!(stuck(&h).is_empty(), "{:?}", stuck(&h));
 }
 
+/// 聞いている間に題と本文を元に戻しても、「もう1度」と答えたら1回読む。
+#[test]
+fn permission_reads_once_even_if_the_text_went_back() {
+    let h = argued();
+    h.tick();
+    let id = text_asks(&h).pop().unwrap().id;
+    h.body(1, "言い分 3");
+    h.tick();
+    assert_eq!((text_asks(&h).len(), h.reviewer.requests().len()), (1, 3));
+    choose(&h, &id, 0);
+    for _ in 0..3 {
+        h.tick();
+    }
+    assert_eq!(h.reviewer.requests().len(), 4, "1回だけ");
+    assert!(text_asks(&h).is_empty());
+}
+
+/// 「読み直さない」と答えた変更に戻しても読まず、止まりとして知らせる。
+#[test]
+fn going_back_to_a_head_the_user_stopped_is_told_but_not_read() {
+    let h = argued();
+    h.tick();
+    choose(&h, &text_asks(&h)[0].id, 1);
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 4);
+    h.push(1, "h1");
+    h.body(1, "言い分 9");
+    h.tick();
+    assert_eq!((text_asks(&h).len(), h.reviewer.requests().len()), (0, 4));
+    assert_eq!(stuck(&h), ["前にレビューで差し戻した変更に戻っている"]);
+}
+
+/// 閉じて開き直した PR をまた差し戻したら、前と違う節目として知らせる。
+#[test]
+fn a_decline_after_reopening_is_told_again() {
+    let h = reviewing(false);
+    h.reviewer.reject(1, "目的が違う");
+    h.open_pr(1);
+    h.tick();
+    let first = declined_notices(&h).pop().unwrap();
+    set_pr(&h, 1, |pr| pr.state = PrState::Closed);
+    h.tick();
+    assert!(declined_notices(&h).is_empty());
+    set_pr(&h, 1, |pr| pr.state = PrState::Open);
+    h.tick();
+    let again = declined_notices(&h);
+    assert_eq!((again.len(), h.reviewer.requests().len()), (1, 2));
+    assert_eq!(again[0].key, format!("{}:2", first.key));
+}
+
 /// 出どころを残す前の版の差し戻しも、AI のものなら数える。
 #[test]
 fn declines_recorded_without_a_source_count_too() {

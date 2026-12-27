@@ -80,7 +80,6 @@ fn why(
         return held(pr).then(|| format!("Deck が読まない PR になった（{why}）"));
     }
     const WAITS: &str = "レビューの順番を待っている";
-    const BACK_TO_DECLINED: &str = "前にレビューで差し戻した変更に戻っている";
     let Some(review) = here else {
         return Some(WAITS.into());
     };
@@ -89,17 +88,20 @@ fn why(
     let returned = latest_review(state, config, pr).is_some_and(|latest| latest.id != review.id);
     match review.state {
         PrReviewState::Reviewing | PrReviewState::Judging => Some(message()),
-        PrReviewState::Declined if super::reread::wanted(review, pr) => {
+        PrReviewState::Declined => {
             // 何度も差し戻した変更は、読み直すかを利用者に聞く（[`super::reread`]）。聞いている間は知らせない。
-            match super::reread::text_is_not_enough(&state.pr_reviews, review)
-                .then(|| text_ask(review))
-            {
-                Some(TextAsk::Waiting) => None,
-                Some(TextAsk::Stop) => returned.then(|| BACK_TO_DECLINED.into()),
-                Some(TextAsk::New | TextAsk::Again) | None => Some(WAITS.into()),
+            let limited = super::reread::text_is_not_enough(&state.pr_reviews, review);
+            let waits = match limited.then(|| text_ask(review)) {
+                Some(TextAsk::Waiting) => return None,
+                Some(TextAsk::Allowed) => true,
+                Some(TextAsk::Stop) => false,
+                Some(TextAsk::New | TextAsk::Closed) | None => super::reread::wanted(review, pr),
+            };
+            match waits {
+                true => Some(WAITS.into()),
+                false => returned.then(|| "前にレビューで差し戻した変更に戻っている".into()),
             }
         }
-        PrReviewState::Declined if returned => Some(BACK_TO_DECLINED.into()),
         PrReviewState::Held if returned => Some(review.judgment.clone().unwrap_or_else(message)),
         PrReviewState::Enqueued if returned && !pr.auto_merge => {
             Some("前にレビューを通した変更に戻ったが、キューに入れ直せていない".into())
