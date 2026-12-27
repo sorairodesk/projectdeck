@@ -224,6 +224,8 @@ pub(super) fn open_attention_items_by_project(
         // 待っていた作業を始めてよいか（#236）は、その作業がもう止まっている。数えると、夜の許しがあっても、答えるまで
         // 企画が止まったままになる。
         .filter(|item| !start_asks::is_start_wait_ask(&item.id))
+        // 保留の確認（#841）は、作業がほかの手順を進めている。
+        .filter(|item| !deck_api::is_held_permission(&item.id))
         // 端末かアカウントのせいで始まらない作業の知らせ（#1594）も同じ。数えると、この知らせで止めが掛かり、直っても
         // 始まらない。
         .filter(|item| !stall_watch::is_start_stall(&item.id))
@@ -932,6 +934,8 @@ mod tests {
                 // 企画のわからないものと、Deck が答えたものは数えない。
                 ask("loose", None, None),
                 by_policy,
+                // 保留の確認（#841）も数えない。
+                ask("held-permission:permission:s:1", None, Some("s")),
             ],
             ..StoredState::default()
         };

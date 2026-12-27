@@ -60,11 +60,15 @@ extension Presentation {
         }
     }
 
+    /// 答えのないまま期限が来た権限の確認を保留にしたものか（#841、`deck-api` の `is_held_permission` と同じ）。
+    /// 許可できるのは1回だけで、何をするかは `ask` が述べる。
+    public static func isHeldPermission(_ id: AttentionId) -> Bool { id.hasPrefix("held-permission:") }
+
     /// 判断待ちの題。サービスが付けた題があれば、それを使う。bot の書き込みの承認では、道具の名前ではなく、
     /// どこへ何を書くかの問いになる（Web と同じ、#906）。
     public static func attentionTitle(_ item: AttentionItem) -> String {
         if let title = item.display?.title { return title }
-        if item.kind == .permission, let permission = item.permission {
+        if item.kind == .permission, !isHeldPermission(item.id), let permission = item.permission {
             return "\(permission.tool_name) の実行を許可しますか"
         }
         return item.ask

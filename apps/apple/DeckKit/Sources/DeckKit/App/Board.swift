@@ -62,7 +62,11 @@ extension DeckState {
     }
 
     public func openAttention(session: SessionId) -> [AttentionItem] {
-        attention.filter { $0.session == session }.sorted { $0.created_at < $1.created_at }
+        // 会話を止めている確認が、保留の確認（#841）の陰に隠れないようにする。
+        attention.filter { $0.session == session }.sorted { a, b in
+            let held = (Presentation.isHeldPermission(a.id), Presentation.isHeldPermission(b.id))
+            return held.0 == held.1 ? a.created_at < b.created_at : !held.0
+        }
     }
 
     public func openAttention(project: ProjectId) -> [AttentionItem] {
@@ -160,7 +164,8 @@ extension DeckState {
     /// Deck の外のセッションは、最後の観測が7日より前のものを出さない（サービスは一覧から消さないため）。
     public func agentSections(offline: Bool) -> [SessionSection] {
         var grouped: [SessionSection.Kind: [AgentSession]] = [:]
-        let waiting = Set(attention.compactMap(\.session))
+        // 保留の確認（#841）では、会話は止まらない。
+        let waiting = Set(attention.filter { !Presentation.isHeldPermission($0.id) }.compactMap(\.session))
         let oldest = confirmedAt.addingTimeInterval(-7 * 24 * 60 * 60)
         for session in sessions where session.role != .coordinator {
             if case .external = session.ownership, !waiting.contains(session.id),

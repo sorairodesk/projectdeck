@@ -55,6 +55,9 @@ impl Service {
             self.mark_explained(std::slice::from_mut(&mut item))?;
             return Ok(item);
         }
+        if is_held_permission(id) {
+            return self.answer_held(runtime, id, &request, print);
+        }
         let (item, duplicate) = self.once(&request.idempotency_key, print, || {
             let mut item = lock(&self.inner).store.attention(id)?;
             if item.status != AttentionStatus::Open {
@@ -93,6 +96,9 @@ impl Service {
                 // `pump_locked` は順番待ちを起こすときに門を取るので、呼ぶ前に放す。
                 drop(permit);
                 answered?;
+                // 同じ操作の、前の許可が残っていれば、あとで通らないように終わらせる（#841）。
+                let allowed = matches!(request.answer, AttentionAnswer::Allow(_));
+                self.settle_same_held(&item, allowed);
                 // 閉じる出来事は deck-agent が出す。
                 self.pump_locked(runtime);
                 let closed = lock(&self.inner).store.attention(id)?;

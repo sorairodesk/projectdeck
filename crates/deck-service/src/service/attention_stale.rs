@@ -16,6 +16,7 @@
 //! | 判断待ち | 閉じるとき |
 //! |---|---|
 //! | 再起動のあとの「作業を再開するか」（`restart_permission.rs`） | セッションがないか終わった。作業が終わった。同じ作業を、あとから始めた別のセッションが続けている。作業中の Track がなくなってから（ずっとなければ、聞いてから）[`RESTART_ASK_KEEP_SECS`]（7日）答えがない |
+//! | 保留にした権限の確認（`held_permission.rs`、#841） | 再開の確認と同じ。ただし、別のセッションが続けているかは見ない（アカウントを移すときは、続きの会話に付け替えるため） |
 //! | worktree のフックの承認（`worktree_hooks.rs`） | セッションがないか終わった。作業が終わった |
 //! | CI の直しを止めた知らせ（`fix_loop.rs`） | 作業が終わった（CI が通った、PR が閉じたときは `fix_loop.rs` が閉じる） |
 //! | クラウドのエージェントの質問 | Track が Done かしまわれた（エージェントはもう答えを読めない） |
@@ -387,6 +388,13 @@ fn stale_reason(state: &Look<'_>, item: &AttentionItem, now: Timestamp) -> Optio
             .as_ref()
             .and_then(|work| work_over(state, work, item.created_at))
             .map(Over::reason)
+    } else if is_held_permission(id) {
+        let session = item.session.as_ref()?;
+        session_reason(state, item).or_else(|| {
+            (item.created_at.secs_until(now) >= RESTART_ASK_KEEP_SECS
+                && idle_for_long(state, session, now))
+            .then_some("7日答えがなく、作業中でもない")
+        })
     } else if restart_permission::is_restart_ask(id) {
         let session = item.session.as_ref()?;
         session_reason(state, item).or_else(|| {

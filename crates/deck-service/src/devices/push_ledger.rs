@@ -88,9 +88,11 @@ pub(super) struct PushLedger {
     file: LedgerFile,
 }
 
-/// 知らせる判断待ちか。リスクの段階の設定で Deck がその場で答えたものは知らせない。
+/// 知らせる判断待ちか。リスクの段階の設定で Deck がその場で答えたものは知らせない。保留の確認（#841）も、
+/// 元の確認で10分前に知らせているので、見回りでも送らない。
 pub(super) fn is_told(item: &AttentionItem) -> bool {
-    item.status == AttentionStatus::Open && !item.is_by_policy()
+    let is_open = item.status == AttentionStatus::Open && !item.is_by_policy();
+    is_open && !deck_api::is_held_permission(&item.id)
 }
 
 impl PushLedger {
@@ -280,6 +282,14 @@ mod tests {
     fn due(ledger: &mut PushLedger, open: &[AttentionItem], now: i64) -> Vec<String> {
         let due = ledger.sweep(open.to_vec(), at(now), DELAY, true);
         due.into_iter().map(|item| item.id.0).collect()
+    }
+
+    #[test]
+    fn a_held_permission_is_not_told_again() {
+        let mut ledger = PushLedger::open(None, 1, at(1_000));
+        let held = format!("{}permission:s:1", deck_api::HELD_PERMISSION_PREFIX);
+        let open = [item(&held, 1_001), item("a", 1_001)];
+        assert_eq!(due(&mut ledger, &open, 1_060), ["a"]);
     }
 
     #[test]
