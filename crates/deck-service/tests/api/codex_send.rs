@@ -445,10 +445,11 @@ async fn a_codex_told_to_wait_goes_on_after_the_earlier_track() {
     }
 }
 
-/// 自動の開始は、すぐ渡せない Codex には並べずに待つ。その会話が終わったら、新しい会話で1つだけ始める。
+/// 自動の開始は、読むだけの Codex には、手が空いていても渡さずに待ち、わけを札に出す（#2178）。その会話が終わったら、
+/// 新しい会話で1つだけ始める。
 #[tokio::test]
 async fn an_automatic_start_never_waits_inside_codex() {
-    for (n, case) in ["準備中", "作業中", "断られた発言", "閉じる途中"]
+    for (n, case) in ["準備中", "手すき", "作業中", "断られた発言", "閉じる途中"]
         .into_iter()
         .enumerate()
     {
@@ -494,6 +495,13 @@ async fn an_automatic_start_never_waits_inside_codex() {
         };
         assert_eq!(started().await, None, "{case}");
         assert_eq!(d.claude_starts(), 0, "{case}");
+        let badge = card_of(&d.h.state().await, 1).display.order.unwrap().badge;
+        let label = badge.unwrap().label;
+        assert_eq!(
+            label.contains("開いている Codex の会話が終わるのを"),
+            case != "閉じる途中",
+            "{case}: {label}"
+        );
 
         world.stuck.store(false, Ordering::SeqCst);
         world.crash();

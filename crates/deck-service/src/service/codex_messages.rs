@@ -513,8 +513,9 @@ mod tests {
                 updated_at: now,
                 archived_at: None,
                 after: Vec::new(),
+                // ぶつかりで待たせた作業の続きだけが、同じ Codex の会話に渡る（#2178）。
                 auto_start: Some(AutoStart {
-                    prompt: None,
+                    prompt: Some(super::super::overlap_watch::RESUME_MARK.into()),
                     started: None,
                 }),
                 lanes: Vec::new(),
@@ -1014,7 +1015,8 @@ mod tests {
         assert_eq!(desk.handed().len(), 1);
     }
 
-    /// 自動の開始は、チェックポイントへ戻している間の断りを失敗と残さずに待ち、戻し終わったら、同じ会話で1回だけ始める。
+    /// 自動の開始は、チェックポイントへ戻している間の断りを失敗と残さずに待ち、戻し終わったら、同じ会話で1回だけ
+    /// 始める（ぶつかりで待たせた作業の続き）。
     #[test]
     fn an_automatic_start_waits_while_the_folder_is_restored() {
         let mut desk = Desk::ready();

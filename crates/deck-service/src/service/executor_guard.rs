@@ -45,6 +45,11 @@ pub(super) fn is_leaving(session: &AgentSession) -> bool {
         )
 }
 
+/// 作業フォルダに書けない会話か。Codex は、ファイルを読むだけの囲いで動く（`executor_start.rs`）。
+pub(super) fn reads_only(session: &AgentSession) -> bool {
+    session.provider == Provider::Codex
+}
+
 /// `guarded` のどれかと重なれば、先に当たったものの文で断る。
 pub(crate) fn refuse_guarded(guarded: &[GuardedDirs], dir: &Path) -> Result<(), String> {
     match guarded.iter().find(|guard| overlaps(&guard.dirs, dir)) {

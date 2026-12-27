@@ -25,7 +25,8 @@ use deck_store::{StoreError, StoredState};
 
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
-use super::executor_guard::is_leaving;
+use super::executor_guard::{is_leaving, reads_only};
+use super::overlap_watch::is_resume_prompt;
 use super::stall_watch::track_prs;
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
@@ -831,10 +832,15 @@ impl Service {
             }
         };
         let live = live_work(runtime, state, track, &work);
-        // Codex の会話は、終わると続きができない。並べただけで始めたと残すと、渡る前に終わったとき、もう始まらない
-        // ので、すぐ渡せるまで待つ（#90）。
-        if live
-            .is_some_and(|s| s.provider == Provider::Codex && !self.codex_is_free(runtime, &s.id))
+        // Codex は読むだけで、実装から PR までは任せられないので、その会話が終わるまで待つ（#2178）。ぶつかりで待たせた
+        // 作業の続きだけは、止まるように頼んだその会話に渡す。並べただけで始めたと残すと、渡る前に終わったとき、もう
+        // 始まらないので、すぐ渡せるまで待つ（#90）。
+        let resumes = || {
+            let auto = track.auto_start.as_ref();
+            auto.and_then(|auto| auto.prompt.as_deref())
+                .is_some_and(is_resume_prompt)
+        };
+        if live.is_some_and(|s| reads_only(s) && !(resumes() && self.codex_is_free(runtime, &s.id)))
         {
             return Ok(Attempt::Wait(StartWait::SessionBusy));
         }

@@ -46,6 +46,7 @@ use super::claude_account::{UsageSeat, limit_refusal_until};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
 use super::drain::is_drain_refusal;
+use super::executor_guard::{is_leaving, reads_only};
 use super::start_gate::{is_passing_folder_refusal, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_round::{Round, StartBlock, StartBlocks, waits_auto};
@@ -806,6 +807,16 @@ fn wait_label(reason: StartWait, cap: Option<u32>) -> String {
     label.to_owned()
 }
 
+/// Codex の会話が開いているので、自動で始めずに待つ Track の札（#2178）。
+const CODEX_WAIT: &str = "開いている Codex の会話が終わるのを待っている（終わったら自動で開始）";
+
+/// `track` の作業を、まだ終わっていない Codex の会話が受け持つか。
+fn has_codex(state: &StoredState, track: &Track) -> bool {
+    let sessions = work_sessions(state, track).into_iter();
+    let mut open = sessions.filter(|s| !is_ended(s.state) && !is_leaving(s));
+    open.any(reads_only)
+}
+
 /// 作業フォルダを用意できない Track の札。残っている Codex のせいなら、`codex_view.rs` が書き換える。
 pub(super) const FOLDER_WAIT: &str = "まだ作業フォルダを用意できない（できしだい自動で開始）";
 
@@ -889,8 +900,13 @@ pub(super) fn fill_cards(
         // 自動の開始を待つ Track に「今始める」頼みが届いて並んでいれば、待っているのは前の Track ではない。
         let over = matches!(reason, StartWait::Usage | StartWait::Approval);
         if !waits_now || over || (queued && auto) {
+            let codex =
+                reason == StartWait::SessionBusy && !queued && has_codex(state, &card.track);
             order.badge = Some(CardBadge {
-                label: wait_label(reason, wait.and_then(|wait| wait.cap)),
+                label: match codex {
+                    true => CODEX_WAIT.into(),
+                    false => wait_label(reason, wait.and_then(|wait| wait.cap)),
+                },
                 tone: CardTone::Idle,
             });
         }

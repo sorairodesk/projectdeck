@@ -810,11 +810,19 @@ fn chosen(item: &AttentionItem) -> Option<&str> {
     }
 }
 
+/// [`resume_prompt`] にだけある言葉。
+pub(super) const RESUME_MARK: &str =
+    "ぶつかりそうだったので、先の Track が終わるまで止めていました。止める前に push した変更を";
+
+/// Track に書いてある自動の開始の指示が、待たせた作業の続きか。
+pub(super) fn is_resume_prompt(prompt: &str) -> bool {
+    prompt.contains(RESUME_MARK)
+}
+
 /// 待たせた Track を、先の Track が終わったあとに続けるときの指示。
 fn resume_prompt(asked: &Asked) -> String {
     format!(
-        "Track「{}」と同じファイル（{}）を変えていてぶつかりそうだったので、先の Track が終わるまで止めて\
-         いました。止める前に push した変更を土台に、ぶつかるファイルを取り込んだ最新に合わせて直してから、\
+        "Track「{}」と同じファイル（{}）を変えていて{RESUME_MARK}土台に、ぶつかるファイルを取り込んだ最新に合わせて直してから、\
          Track「{}」の作業を続けてください。",
         asked.earlier.title,
         files_text(&asked.files),
@@ -2084,7 +2092,8 @@ mod tests {
         let stop = stop_text(&asked);
         assert!(stop.starts_with(SESSION_NOTICE) && stop.contains("コミットして push"));
         assert!(split_text(&asked).starts_with(WORKER_NOTICE));
-        assert!(resume_prompt(&asked).contains("Track「t2」の作業を続けて"));
+        let resume = resume_prompt(&asked);
+        assert!(resume.contains("Track「t2」の作業を続けて") && is_resume_prompt(&resume));
     }
 
     #[test]
