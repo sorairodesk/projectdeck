@@ -21,6 +21,10 @@ pub const BOT_PAUSE_FENCED: &str = "bot_pause_fenced";
 /// [`crate::BOT_PAUSE_REASONS`] には入れない。
 pub const BOT_PAUSE_CODEX_OPEN: &str = "bot_pause_codex_open";
 
+/// 停止を取り消したあとに残った保護のうち、その会話（利用者の Codex）がまだ開いているもの（#2174）。
+/// [`BOT_PAUSE_CODEX_OPEN`] と同じで、見せる項目だけに付ける。
+pub const BOT_PAUSE_HOLD_CODEX_OPEN: &str = "bot_pause_hold_codex_open";
+
 /// bot の停止の断り（#773）は、文の先頭に理由コード（`bot_pause_fenced: `）が付くので、落として見せる。
 pub fn without_code(message: &str) -> &str {
     match message.split_once(": ") {
@@ -90,13 +94,15 @@ fn has_instance(scopes: &[BotScope]) -> bool {
 impl BotUnresolvedView {
     /// 取り消したあとに残った、作業の保護か（`resolve_local_hold` で解ける）。
     pub fn is_hold(&self) -> bool {
-        self.code == MANUAL_HOLD
+        matches!(self.code.as_str(), MANUAL_HOLD | BOT_PAUSE_HOLD_CODEX_OPEN)
     }
 
     /// 理由の短い名前。知らないコードはそのまま出す。
     pub fn title(&self) -> &str {
         match self.code.as_str() {
-            MANUAL_HOLD => "取り消した停止で残った、終わりを確かめていない実行",
+            MANUAL_HOLD | BOT_PAUSE_HOLD_CODEX_OPEN => {
+                "取り消した停止で残った、終わりを確かめていない実行"
+            }
             LEDGER => "GitHub への書き込みの結果が分からない",
             RETIRED => "解除できないと決めた保護",
             "bot_pause_stop_registration_missing" | "bot_pause_stop_registration_failed" => {
@@ -148,7 +154,9 @@ impl BotUnresolvedView {
                  （Deck を再起動する前に始めた作業など）。"
                     .into()
             }
-            MANUAL_HOLD => "停止を取り消したときに、まだ終わりを確かめていなかった作業です。".into(),
+            MANUAL_HOLD | BOT_PAUSE_HOLD_CODEX_OPEN => {
+                "停止を取り消したときに、まだ終わりを確かめていなかった作業です。".into()
+            }
             _ => self.detail.clone(),
         }
     }
@@ -166,6 +174,8 @@ impl BotUnresolvedView {
                  かかります。終わっているのに断られるときは、PC を再起動してから解いてください。"
                     .into(),
             ),
+            // どの会話を終わらせるかは、サービスが書く。
+            BOT_PAUSE_HOLD_CODEX_OPEN => Some(self.detail.clone()),
             LEDGER => Some(match self.closing {
                 Some(_) => "Deck が確かめ続けていて、終わったと分かれば自動で解けます。ラベル・看板の列・Ready 化は\
                      自動では解けないので、GitHub の今の状態を見て、確かめてから閉じます。"
@@ -374,7 +384,7 @@ impl BotControlStatus {
         let item = self
             .unresolved
             .iter()
-            .find(|u| u.code == MANUAL_HOLD && u.item_id.as_deref() == Some(item_id))?;
+            .find(|u| u.is_hold() && u.item_id.as_deref() == Some(item_id))?;
         let checks = match item.outside.as_slice() {
             [] => vec![
                 "その作業が終わっていることを、先に確かめてください。この PC に残っていれば、Deck は解きません。\
@@ -960,5 +970,11 @@ mod tests {
         let codex = item(None, BOT_PAUSE_CODEX_OPEN, None);
         assert!(codex.title().contains("Codex の会話が開いている"));
         assert_eq!(codex.explain(), codex.detail);
+        // 取り消したあとに残った分も、保護として解け、解き方はサービスの文になる。
+        let held = item(Some("h"), BOT_PAUSE_HOLD_CODEX_OPEN, None);
+        let claude = item(Some("h"), MANUAL_HOLD, None);
+        assert!(held.is_hold() && held.title() == claude.title());
+        assert_eq!(held.remedy().as_ref(), Some(&held.detail));
+        assert!(claude.remedy().unwrap().contains("15分ほど"));
     }
 }
