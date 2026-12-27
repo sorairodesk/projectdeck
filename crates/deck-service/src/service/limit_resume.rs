@@ -923,6 +923,8 @@ impl Service {
         let newer = |t: &&Track| {
             work_sessions(state, t).into_iter().any(|other| {
                 &other.id != id
+                    // 渡すものを受け取っていないので、続きではない（#2171）。動いている間は、`limited_elsewhere` で待つ。
+                    && other.provider != Provider::Codex
                     && other.started_at.is_some_and(|at| at >= stop.since)
                     && (!is_ended(other.state) || other.state == SessionState::Done)
                     && may_continue(state, id, &other.id)

@@ -32,7 +32,7 @@ use super::*;
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
 pub(super) const DOT_WRITE_PREFIX: &str = "dot-write:";
 /// Codex の会話が残っている作業を、bot が重ねて始めようとしたとき。
-const CODEX_AT_WORK: &str = "この作業は、まだ終わっていない Codex の会話が持っているので、重ねて始めない。続きは send_to_session で頼む。終わらせるかは ask_user で利用者に聞く";
+pub(super) const CODEX_AT_WORK: &str = "この作業は、まだ終わっていない Codex の会話が持っているので、重ねて始めない。続きは send_to_session で頼む。終わらせるかは ask_user で利用者に聞く";
 
 pub(crate) fn is_dot_write(id: &AttentionId) -> bool {
     id.0.starts_with(DOT_WRITE_PREFIX)

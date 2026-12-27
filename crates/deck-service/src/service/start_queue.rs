@@ -33,8 +33,8 @@ use deck_agent::AgentRuntime;
 use deck_api::{
     ActBasis, AgentSession, ApiError, AutoStarted, BindingTarget, CardBadge, CardOrder, CardTone,
     Column, CoordinatorId, DeckEvent, Detail, Effort, MessagePageQuery, MessageRole, ProjectId,
-    Rev, SessionId, SessionRole, SessionState, StartDrop, StartWait, TimelineEntry, TimelineKind,
-    Timestamp, Track, TrackCard, TrackId, WorkHostChoice, WorkRef,
+    Provider, Rev, SessionId, SessionRole, SessionState, StartDrop, StartWait, TimelineEntry,
+    TimelineKind, Timestamp, Track, TrackCard, TrackId, WorkHostChoice, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
@@ -44,7 +44,7 @@ use super::attention_stale::works_on;
 use super::bot_control::{fenced, held, is_pause_refusal};
 use super::claude_account::{UsageSeat, limit_refusal_until};
 use super::dot_workers::WORKER_NOTICE;
-use super::dot_writes::DotWrite;
+use super::dot_writes::{CODEX_AT_WORK, DotWrite};
 use super::drain::is_drain_refusal;
 use super::executor_guard::{is_leaving, reads_only};
 use super::quoted::quoted;
@@ -83,6 +83,9 @@ const PASS_AGAIN: &str =
 
 /// 止まった会話を次のアカウントへ回すのをやめるわけ。
 const OTHER_ISSUE_WAITS: &str = "同じ Track の別の Issue の作業が、先に待ちに入った";
+
+/// 同じく、[`Service::codex_at_work`] のとき。
+const CODEX_HOLDS: &str = "同じ作業を Codex の会話が持っている";
 
 /// 渡せない発言を続けて見ているとみなす、見回りの間の秒数（見回りは10秒ごと）。
 const UNSENT_GAP_SECS: i64 = 120;
@@ -759,9 +762,14 @@ fn begun(state: &StoredState, waiting: &Waiting) -> Option<SessionId> {
     let track = track_of(state, &waiting.track)?;
     work_sessions(state, track)
         .into_iter()
-        .filter(|s| waiting.is_for(state, &s.id))
+        .filter(|s| waiting.is_for(state, &s.id) && !beside_the_stopped(waiting, s))
         .find(|s| !waiting.known.contains(&s.id) && started_meanwhile(s, waiting.at))
         .map(|s| s.id.clone())
+}
+
+/// 枠切れで止まった Claude の会話の横で動く Codex の会話か。渡すものを受け取っていないので、続きとはみなさない（#2171）。
+fn beside_the_stopped(waiting: &Waiting, session: &AgentSession) -> bool {
+    waiting.moved_from.is_some() && session.provider == Provider::Codex
 }
 
 /// 枠切れで止まった会話の続きとして、もう始まった作業。待つ間につながった前からある会話と、同じ Track の別の Issue の
@@ -773,6 +781,7 @@ fn continued(state: &StoredState, waiting: &Waiting) -> Option<SessionId> {
             && started_meanwhile(s, waiting.at)
             && s.started_at.is_some_and(|at| at >= waiting.at)
             && waiting.is_for(state, &s.id)
+            && !beside_the_stopped(waiting, s)
     };
     let mut found = work_sessions(state, track).into_iter().filter(meanwhile);
     found.next().map(|s| s.id.clone())
@@ -1162,6 +1171,12 @@ impl Service {
             }
             // 待っている別の Issue の作業とは別なので、断られても、その待ちは消さない。
             Err(error) if lock(&self.start_queue).waits_other(track, work) => Err(error),
+            // 枠切れで止まった会話の待ちは、次の見回りが [`CODEX_HOLDS`] で扱う。
+            Err(error)
+                if error.message == CODEX_AT_WORK && lock(&self.start_queue).continues(track) =>
+            {
+                Err(error)
+            }
             // 前から待っていれば、待てば始められる断りでは消さない。端末に作業フォルダを用意できないときも、
             // 待ち行列がやり直すので残す。
             Err(mut error) if reason.is_some() && lock(&self.start_queue).contains(track) => {
@@ -1400,6 +1415,11 @@ impl Service {
                 }
             }
         }
+        // 始めても断られる。待ちを消すと、枠が戻ったら続ける予定もなくなるので、先に見てそちらへ渡す（#2171）。
+        if from.is_some() && self.codex_at_work(&state, id, work) {
+            self.yield_move(runtime, &state, id, CODEX_HOLDS);
+            return Ok(());
+        }
         // 上限は、時間のかかる確かめの前に見る。
         if track_of(&state, id).is_some_and(|track| self.over_cap(&state, track)) {
             lock(&self.start_queue).note_limit(id, None);
@@ -1537,9 +1557,9 @@ impl Service {
         goes_on
     }
 
-    /// 同じ Track の別の Issue の作業が、順番待ちか区画の待ちに入る（どちらも Track に1つ）ので、止まった会話を次の
-    /// アカウントへ回すのをやめる。続きを頼まれて進んでいるならその結果に任せ、そうでなければ枠が戻ったら同じ会話で
-    /// 続ける。続けないことと、dot が頼み直した指示を渡さないことは、dot に知らせる。
+    /// `reason` のわけ（同じ Track の別の Issue の作業が、Track に1つの待ちに入ったか、同じ作業を Codex の会話が持っている）で、
+    /// 止まった会話を次のアカウントへ回すのをやめる。続きを頼まれて進んでいるならその結果に任せ、そうでなければ枠が戻ったら
+    /// 同じ会話で続ける。続けないことと、dot が頼み直した指示を渡さないことは、dot に知らせる。
     fn yield_move(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -1572,8 +1592,12 @@ impl Service {
             return;
         };
         let title = track_of(state, track).map_or_else(String::new, |t| quoted(&t.title));
+        let why = match reason {
+            CODEX_HOLDS => CODEX_HOLDS,
+            _ => "同じ Track の別の Issue の作業が先に待ちに入った",
+        };
         let text = format!(
-            "{WORKER_NOTICE}\nTrack「{title}」（{track}）で頼み直した Issue #{} の作業は、同じ Track の別の Issue の作業が先に待ちに入ったので、新しくは始めません。利用枠が切れて止まった会話（ID {from}）は、{goes_on}。\n頼み直した指示は渡していません。要るなら send_to_session で渡してください。",
+            "{WORKER_NOTICE}\nTrack「{title}」（{track}）で頼み直した Issue #{} の作業は、{why}ので、新しくは始めません。利用枠が切れて止まった会話（ID {from}）は、{goes_on}。\n頼み直した指示は渡していません。要るなら send_to_session で渡してください。",
             work.issue.0
         );
         // 送ると出来事を取り出し、止まった会話の待ちが入り直すことがあるので、送るのは次の定期の処理に任せる。
