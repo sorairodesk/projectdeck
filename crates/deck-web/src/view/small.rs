@@ -82,7 +82,9 @@ impl<T: Clone + 'static> Memo<T> {
 impl<T: Clone + Send + Sync + 'static> From<Memo<T>> for Signal<T> {
     #[track_caller]
     fn from(memo: Memo<T>) -> Self {
-        Signal::derive(move || memo.get())
+        // 元の `Memo` が先に片付いても読めるように、中身を分けて持つ（Leptos のものと同じ）。
+        let memo = ArcMemo::from(memo.inner);
+        Signal::derive(move || memo.with(|value| value.get::<T>().clone()))
     }
 }
 
