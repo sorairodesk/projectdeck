@@ -357,3 +357,76 @@ fn works_of_other_tracks_are_not_mixed_in() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].track, TrackId("u".into()));
 }
+
+/// まだスレッドのない Track で、定期の処理の節目と、ほかの道の節目が同時に来ても、スレッドは1本になる（#1210）。
+/// 1つ目が「スレッドがない」と読んでから作るまでの間に、2つ目を必ず差し込む。
+#[test]
+fn two_milestones_at_once_make_one_thread() {
+    let (service, _home) = super::super::super::board_sync::tests::harness().shared();
+    let record = |event: DeckEvent| {
+        let mut inner = lock(&service.inner);
+        service.record(&mut inner, at(1), event).unwrap();
+    };
+    record(DeckEvent::ProjectUpdated(ProjectSummary {
+        active: true,
+        icon_version: None,
+        id: ProjectId("deck".into()),
+        name: "企画".into(),
+        column: Column::InProgress,
+        priority: None,
+        tags: vec![],
+        kinds: vec![],
+        tone: None,
+        hue: None,
+        repos: vec![],
+        updated_at: None,
+    }));
+    let mut started = Track {
+        project: ProjectId("deck".into()),
+        ..track("t", Column::Todo, 1)
+    };
+    record(DeckEvent::TrackUpdated(started.clone()));
+    service.advance_track_progress().unwrap();
+    started.auto_start = Some(AutoStart {
+        prompt: None,
+        started: Some(AutoStarted {
+            at: at(2),
+            session: Some(SessionId("s".into())),
+            error: None,
+        }),
+    });
+    record(DeckEvent::TrackUpdated(started.clone()));
+
+    let (second, other) = (service.clone(), started.clone());
+    let (joined, join) = std::sync::mpsc::channel();
+    service.bot_test_run_at("milestone_thread", move |_| {
+        let poster = std::thread::spawn({
+            let second = second.clone();
+            move || second.post_milestone(&other, "2つ目", "other")
+        });
+        // 1つ目が書く間のロックを持っていなければ、2つ目は必ず書き終わるので、それを待つ。持っていれば、
+        // 2つ目がそのロックの前まで進む間を置いてから、1つ目を先に進める。
+        let since = std::time::Instant::now();
+        let waits = || second.milestone_posting.try_lock().is_err();
+        while !(poster.is_finished() || waits() && since.elapsed().as_millis() > 500) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        joined.send(poster).unwrap();
+    });
+    service.advance_track_progress().unwrap();
+    join.recv().unwrap().join().unwrap().unwrap();
+
+    let state = lock(&service.inner).store.state().unwrap();
+    let [thread] = state.threads.as_slice() else {
+        panic!("スレッドは1本: {:?}", state.threads);
+    };
+    let page = service.get_thread(&thread.id).unwrap();
+    let posts: Vec<&str> = page.posts.iter().map(|p| p.body.as_str()).collect();
+    assert_eq!(
+        posts,
+        [
+            "前の Track が終わったので、作業を続けた\n列を「WIP」に動かした",
+            "2つ目"
+        ]
+    );
+}

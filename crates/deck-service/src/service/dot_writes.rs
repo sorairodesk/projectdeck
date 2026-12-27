@@ -862,39 +862,8 @@ impl Service {
     /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
     /// 動かしたことは取り消さない。`runtime` と `inner` のロックを持たずに呼ぶ。
     fn post_move_reason(&self, write: &DotWrite, rev: Rev) {
-        let DotWrite::MoveTrack {
-            track,
-            from,
-            to,
-            reason: Some(reason),
-            ..
-        } = write
-        else {
-            return;
-        };
-        let state = match lock(&self.inner).store.state() {
-            Ok(state) => state,
-            Err(error) => {
-                eprintln!("deck-service: Track {track} の理由を書けない: {error}");
-                return;
-            }
-        };
-        let Some(found) = state.tracks.iter().find(|t| &t.id == track) else {
-            return;
-        };
-        let text = format!(
-            "bot が列を「{}」から「{}」に動かした：{reason}",
-            tracks::column_name(*from),
-            tracks::column_name(*to)
-        );
-        // 時刻だと、同じ秒に2度動かしたときに鍵が重なり、2度目の理由が書けない。
-        let key = format!("move:{}", rev.0);
-        if let Err(error) = self.post_milestone(&state, found, &text, &key) {
-            eprintln!(
-                "deck-service: Track {track} の理由を書けない: {}",
-                error.message
-            );
-        }
+        self.keep_move_reason(write, rev);
+        self.write_move_reasons();
     }
 
     /// bot が Track に付ける PR が、企画のリポジトリのブランチから出たものかを確かめる。公開の
@@ -1672,6 +1641,10 @@ impl Service {
             &records,
             None,
         )?;
+        // 答える道はどれも `runtime` を持ったまま呼ぶので、ここでは書かず、控えに積むだけにする（#1210）。
+        if let Some(write) = write {
+            self.keep_move_reason(write, rev);
+        }
         self.publish(&inner, rev, count)?;
         Ok((item, result))
     }

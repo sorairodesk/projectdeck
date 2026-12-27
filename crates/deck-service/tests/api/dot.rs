@@ -2033,6 +2033,164 @@ fn a_reasoned_move_of_a_track_with_a_thread_does_not_stop_later_writes() {
     });
 }
 
+/// Track のスレッドの投稿の文。スレッドは1本までのことも見る。
+pub(crate) async fn track_posts(h: &Harness, track: &str) -> Vec<String> {
+    let list: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
+    let mut threads = list
+        .threads
+        .iter()
+        .filter(|t| t.anchor.channel == ChannelRef::Track(TrackId(track.into())));
+    let Some(thread) = threads.next() else {
+        return Vec::new();
+    };
+    assert_eq!(threads.next(), None, "Track のスレッドは1本");
+    let page: ThreadPage = read(h.get(&format!("/v2/threads/{}", thread.id.0)).await).await;
+    page.posts.into_iter().map(|post| post.body).collect()
+}
+
+/// 列の移動に承認が要る企画で、採用した #1 を `to` へ動かす承認を頼む。Track と承認待ちの ID を返す。
+async fn asked_move(h: &Harness, app: &Router, to: &str, reason: &str) -> (String, AttentionId) {
+    let manual = format!("manual:{reason}");
+    set_mode(h, DotWriteKind::MoveTrack, ApprovalMode::Manual, &manual).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let arguments = serde_json::json!({ "track": track, "column": to, "reason": reason });
+    let reply = written(app, "move_track", arguments).await;
+    assert_eq!(reply["status"], "awaiting_approval", "{reply}");
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    (track, id)
+}
+
+/// 利用者が画面で許可した移動の理由は、直した文で、Track のスレッドに1件だけ残る。同じ答えの再送や、次の回では
+/// 増えない。断った移動の理由は残さない（#1210）。
+#[test]
+fn the_reason_of_a_move_allowed_on_the_screen_is_left_once() {
+    must_return(async {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let progress = || h.service.advance_track_progress().unwrap();
+        progress();
+        let (track, id) = asked_move(&h, &app, "in_progress", "断られる").await;
+        let _: AttentionItem = read(answer(&h, &id, deny(), "deny").await).await;
+        progress();
+        assert_eq!(track_posts(&h, &track).await, [""; 0]);
+
+        // スレッドがないときと、もうあるときの両方を見る。
+        let mut left = Vec::new();
+        for (n, (from, to, to_name)) in [
+            ("Todo", "in_progress", "WIP"),
+            ("WIP", "preview", "Preview"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, id) = asked_move(&h, &app, to, "出した理由").await;
+            let shown = h.state().await.attention[0].permission.clone().unwrap();
+            let edited = shown.input_preview.replace("出した理由", "直した 理由");
+            let allow = AttentionAnswer::Allow(AllowAnswer {
+                remember: false,
+                edited_input: Some(edited),
+                edited_risk: None,
+            });
+            for _ in 0..2 {
+                let _: AttentionItem =
+                    read(answer(&h, &id, allow.clone(), &format!("allow{n}")).await).await;
+                progress();
+            }
+            left.push(format!(
+                "bot が列を「{from}」から「{to_name}」に動かした：直した 理由"
+            ));
+            assert_eq!(track_posts(&h, &track).await, left);
+        }
+
+        // 承認の要らない移動の理由も、今までどおり1件。
+        set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Auto, "auto").await;
+        let arguments = serde_json::json!({ "track": track, "column": "todo", "reason": "戻す" });
+        assert_eq!(
+            written(&app, "move_track", arguments).await["status"],
+            "done"
+        );
+        progress();
+        left.push("bot が列を「Preview」から「Todo」に動かした：戻す".into());
+        assert_eq!(track_posts(&h, &track).await, left);
+
+        // bot を止めている間に利用者が許可した移動の理由も残す。
+        let (_, id) = asked_move(&h, &app, "in_progress", "停止中").await;
+        crate::bot_control::pause(&h.service);
+        let _: AttentionItem = read(answer(&h, &id, allow(), "paused").await).await;
+        progress();
+        left.push("bot が列を「Todo」から「WIP」に動かした：停止中".into());
+        assert_eq!(track_posts(&h, &track).await, left);
+    });
+}
+
+/// 移動の承認待ちは期限では閉じない。おやすみモードで Deck が許可した移動の理由も、1件だけ残る（#1210）。
+#[test]
+fn the_reason_of_a_move_allowed_at_night_is_left_once() {
+    must_return(async {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        h.service.advance_track_progress().unwrap();
+        let (track, id) = asked_move(&h, &app, "in_progress", "夜の理由").await;
+        h.advance(30 * 24 * 3600);
+        h.service.advance_track_progress().unwrap();
+        assert_eq!(h.state().await.attention[0].id, id, "期限では答えない");
+        assert_eq!(track_posts(&h, &track).await, [""; 0]);
+
+        crate::overnight::night_until(&h, T0 + 30 * 24 * 3600 + 8 * 3600);
+        h.advance(60);
+        assert_eq!(
+            card_of(&h.state().await, 1).track.column,
+            Column::InProgress
+        );
+        for _ in 0..2 {
+            h.advance(60);
+            h.service.advance_track_progress().unwrap();
+        }
+        assert_eq!(
+            track_posts(&h, &track).await,
+            ["bot が列を「Todo」から「WIP」に動かした：夜の理由"]
+        );
+    });
+}
+
+/// 理由を書けなければ、書けるようになった回に1件だけ書く。書く前に Deck が終わるときは、終わる前に書く（#1210）。
+#[test]
+fn a_reason_not_written_yet_survives_a_failure_and_a_stop() {
+    must_return(async {
+        let dir = tempfile::tempdir().unwrap();
+        let location = StoreLocation {
+            database: dir.path().join("deck.sqlite3"),
+            backup_dir: dir.path().join("backups"),
+        };
+        let open = || SqliteStore::open(location.clone()).unwrap();
+        let raw = |sql: &str| {
+            let db = rusqlite::Connection::open(&location.database).unwrap();
+            db.execute_batch(sql).unwrap();
+        };
+        let (h, app) = dot_harness(open()).await;
+        h.service.advance_track_progress().unwrap();
+        let (track, id) = asked_move(&h, &app, "in_progress", "1回目").await;
+        raw("CREATE TRIGGER full BEFORE INSERT ON thread_posts
+             BEGIN SELECT RAISE(ABORT, 'いっぱい'); END;");
+        let _: AttentionItem = read(answer(&h, &id, allow(), "a1").await).await;
+        h.service.advance_track_progress().unwrap();
+        assert_eq!(track_posts(&h, &track).await, [""; 0]);
+        raw("DROP TRIGGER full;");
+        for _ in 0..2 {
+            h.service.advance_track_progress().unwrap();
+        }
+        let mut left = vec!["bot が列を「Todo」から「WIP」に動かした：1回目".to_owned()];
+        assert_eq!(track_posts(&h, &track).await, left);
+
+        let (_, id) = asked_move(&h, &app, "preview", "2回目").await;
+        let _: AttentionItem = read(answer(&h, &id, allow(), "a2").await).await;
+        h.service.shutdown();
+        drop(h);
+        let h = harness_with(open());
+        h.service.advance_track_progress().unwrap();
+        left.push("bot が列を「WIP」から「Preview」に動かした：2回目".into());
+        assert_eq!(track_posts(&h, &track).await, left);
+    });
+}
+
 #[tokio::test]
 async fn a_track_moved_while_waiting_is_not_moved_back_by_permission() {
     let (h, app) = dot_harness(MemoryStore::default()).await;

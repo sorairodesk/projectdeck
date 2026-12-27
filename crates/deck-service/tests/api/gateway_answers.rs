@@ -896,6 +896,30 @@ async fn moving_a_track_to_done_is_allowed_only_on_the_screen() {
     }
 }
 
+/// 窓口から届いた許可で動かした Track にも、bot の理由が1件だけ残る（#1210）。
+#[tokio::test]
+async fn the_reason_of_a_move_allowed_from_the_gateway_is_left_once() {
+    let g = Gateway::new().await;
+    let mcp = bot(&g.h).await;
+    set_mode(&g.h, DotWriteKind::MoveTrack, ApprovalMode::Manual, "m").await;
+    let track = card_of(&g.h.state().await, 1).track.id.0;
+    adopt(&g.h, &track, "adopt").await;
+    g.h.service.advance_track_progress().unwrap();
+    let arguments = json!({ "track": track, "column": "in_progress", "reason": "窓口の理由" });
+    let asked = crate::dot::written(&mcp, "move_track", arguments).await;
+    let id = asked["attention"].as_str().unwrap();
+    let arguments = g.arguments(id, json!({ "action": "allow" })).await;
+    for _ in 0..2 {
+        let (is_error, done) = g.call("answer_attention", arguments.clone()).await;
+        assert!(!is_error, "{done}");
+        g.h.service.advance_track_progress().unwrap();
+    }
+    assert_eq!(
+        crate::dot::track_posts(&g.h, &track).await,
+        ["bot が列を「Todo」から「WIP」に動かした：窓口の理由"]
+    );
+}
+
 /// 戻せると付いていても、main・費用・権限・公開にかかわらないと明示した質問だけに答えられる。
 #[tokio::test]
 async fn asks_about_main_money_or_access_are_answered_on_the_screen() {

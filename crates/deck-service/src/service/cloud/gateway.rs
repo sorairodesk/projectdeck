@@ -655,11 +655,7 @@ impl Service {
         let line = format!(
             "窓口（{agent}）が、利用者の承認を受けて列を「Idea」から「Todo」に上げた。承認：{approval}"
         );
-        // 状態は先に読んで錠を放す（`post_milestone` が `inner` を取る）。
-        let state = lock(&self.inner).store.state();
-        let thread = state.map_err(ApiError::from).and_then(|state| {
-            self.post_milestone(&state, &track, &line, &format!("adopt:{}", now.unix_secs()))
-        });
+        let thread = self.post_milestone(&track, &line, &format!("adopt:{}", now.unix_secs()));
         let body = adopt_comment(&track.title, agent, &approval, now);
         let mut written = Vec::new();
         let mut failed = Vec::new();

@@ -497,8 +497,10 @@ pub struct Service {
     fix_loop: std::sync::OnceLock<fix_loop::FixLoop>,
     /// 作業セッションに渡す AI の構成のプラグイン（`sessions.rs`）。設定しなければ渡さない。
     agent_plugins: std::sync::OnceLock<crate::AgentPlugins>,
-    /// 書いた作業の節目（`tracks/progress.rs`）。
+    /// 書いた作業の節目と、まだ書いていない移動の理由（`tracks/progress.rs`）。持ったままほかのロックは取らない。
     track_progress: Mutex<tracks::ProgressMemory>,
+    /// Track のスレッドに節目を書く間だけ持つ（`tracks/progress.rs`）。`runtime` と `inner` より先に取る。
+    milestone_posting: Mutex<()>,
     /// `false` なら GitHub Projects へ書かない。
     github_projects_write: bool,
     /// 「採用」ラベルを書くか（`board_sync.rs`、#775）。設定しなければ `github_projects_write` と同じ。
@@ -1169,6 +1171,7 @@ impl Service {
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
+            milestone_posting: Mutex::default(),
             github_projects_write: deps.github_projects_write,
             adopted_label_write: std::sync::OnceLock::new(),
             gh_accounts: gh_gate::SessionGh::new(deps.gh_accounts),
@@ -1924,6 +1927,8 @@ impl Service {
 
     /// 持っているセッションをすべて終わらせて、終わりを記録する。サービスを止める前に呼ぶ。
     pub fn shutdown(&self) {
+        // まだスレッドに書いていない移動の理由は、メモリにしかない（#1210）。
+        self.write_move_reasons();
         let mut runtime = lock(&self.runtime);
         // 利用者が終わらせた会話は、プロセスが消えていなくても終わったものにする。残すと、次の版が続きを頼む。
         runtime.finish_closing();
