@@ -206,7 +206,18 @@ impl Deck {
 
     /// 本物の TCP で待ち受ける。
     async fn listen(&self) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.serve(TcpListener::bind("127.0.0.1:0").await.unwrap())
+    }
+
+    /// 送る口を小さくして待ち受ける。画面が受け取らなければ、すぐに送る途中で止まる。
+    async fn listen_narrow(&self) -> SocketAddr {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        self.serve(socket.listen(16).unwrap())
+    }
+
+    fn serve(&self, listener: TcpListener) -> SocketAddr {
         let addr = listener.local_addr().unwrap();
         let app = self.h.app.clone();
         tokio::spawn(async move {
@@ -309,6 +320,20 @@ impl Screen {
         let (socket, _) = connect_async(socket_request(addr, id, by, origins))
             .await
             .unwrap();
+        Self::over(socket)
+    }
+
+    /// 受け取る口を小さくして、早く詰まるようにつなぐ。
+    async fn connect_narrow(addr: SocketAddr, id: &str) -> Self {
+        let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+        tcp.set_recv_buffer_size(4096).unwrap();
+        let tcp = tcp.connect(addr).await.unwrap();
+        // 打ったものを手元に溜めない。溜まったまま切ると、サービスに届く前に消える。
+        tcp.set_nodelay(true).unwrap();
+        let origin = format!("http://{addr}");
+        let request = socket_request(addr, id, By::Cookie, &[&origin]);
+        let tcp = MaybeTlsStream::Plain(tcp);
+        let (socket, _) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
         Self::over(socket)
     }
 
@@ -892,14 +917,7 @@ async fn a_cut_replay_makes_full_screen_programs_draw_again() {
 
 /// 出力を受け取らずに返事だけをして、サービスを送る途中で止める。
 async fn stuck_screen(addr: SocketAddr, id: &str) -> Screen {
-    // 受け取る口を小さくして、早く詰まらせる。
-    let tcp = tokio::net::TcpSocket::new_v4().unwrap();
-    tcp.set_recv_buffer_size(4096).unwrap();
-    let tcp = MaybeTlsStream::Plain(tcp.connect(addr).await.unwrap());
-    let origin = format!("http://{addr}");
-    let request = socket_request(addr, id, By::Cookie, &[&origin]);
-    let (socket, _) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
-    let mut stuck = Screen::over(socket);
+    let mut stuck = Screen::connect_narrow(addr, id).await;
     stuck
         .tell(&TerminalClientMessage::Attach {
             after: None,
@@ -1138,14 +1156,6 @@ async fn empty_messages_do_not_pile_up() {
     }
 }
 
-/// 書いたものを、手元に溜めずにすぐ送らせる。溜まったまま切ると、相手に届く前に消える。
-fn no_delay(socket: &Socket) {
-    let MaybeTlsStream::Plain(tcp) = socket.get_ref() else {
-        panic!("平文でつないでいる");
-    };
-    tcp.set_nodelay(true).unwrap();
-}
-
 /// 送れなくなった WebSocket からも、先に届いていた文は全部読める。[`output_does_not_lose_what_was_typed`] の
 /// 直しは、部品のこの動きに頼る。
 #[tokio::test]
@@ -1180,7 +1190,6 @@ async fn a_socket_that_cannot_send_can_still_be_read() {
     tokio::spawn(async move { axum::serve(listener, app).await });
 
     let (mut socket, _) = connect_async(format!("ws://{addr}/")).await.unwrap();
-    no_delay(&socket);
     // 1回にまとめて書く。小さく分けると、カーネルが後ろの分を手元に残し、切ったときに捨てる。
     for _ in 0..SAID {
         let said = Message::Binary(b"typed".to_vec().into());
@@ -1193,24 +1202,49 @@ async fn a_socket_that_cannot_send_can_still_be_read() {
     assert_eq!(read, SAID);
 }
 
-/// 画面が切れたと、サービスが気づいて片付けるまで待つ。
-async fn until_disconnected(deck: &Deck) {
-    let started = std::time::Instant::now();
-    while deck.list(By::Cookie).await.terminals[0].connected {
-        assert!(started.elapsed() < LONG, "切れた画面が片付かない");
-        tokio::time::sleep(Duration::from_millis(5)).await;
+/// 出力が流れ続ける端末に何度もつなぎ、サービスが送っている途中に `typed` を打ってすぐ切る。返すのは、切れた
+/// と片付くまでの時間。
+///
+/// 切れたことに、送る側と受ける側のどちらが先に気づくかは、選ぶ順の偶然で決まる。送る側をいつも書き込みの
+/// 途中で止めておき、打つのと切るのをサービスに一度に見せて（試験と同じスレッドで動く）、ほとんどの回を送る側
+/// からにする。
+async fn cut_while_flowing(
+    deck: &Deck,
+    addr: SocketAddr,
+    id: &str,
+    typed: impl IntoIterator<Item = Vec<String>>,
+) -> Vec<Duration> {
+    let mut waits = Vec::new();
+    for typed in typed {
+        let mut screen = Screen::connect_narrow(addr, id).await;
+        let attach = TerminalClientMessage::Attach {
+            after: None,
+            max_bytes: Some(0),
+        };
+        screen.tell(&attach).await;
+        screen.until_replayed().await;
+        // 受け取らずに待ち、送る側を止める。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for typed in typed {
+            screen.type_in(&typed).await;
+        }
+        drop(screen);
+        let cut = std::time::Instant::now();
+        while deck.list(By::Cookie).await.terminals[0].connected {
+            assert!(cut.elapsed() < LONG, "切れた画面が片付かない");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        waits.push(cut.elapsed());
     }
+    waits
 }
 
 /// 出力が流れている最中に、打ってすぐ切れても、届いていた分は全部シェルに渡る（#1725）。
-///
-/// 切れたことに、送る側と受ける側のどちらが先に気づくかは偶然で決まる（およそ半々）。くり返して、失われた
-/// 数を数える。
 #[tokio::test]
 async fn output_does_not_lose_what_was_typed() {
     const ROUNDS: usize = 40;
     let deck = deck().await;
-    let addr = deck.listen().await;
+    let addr = deck.listen_narrow().await;
     let id = deck.opened(By::Cookie).await.id;
     let mut screen = Screen::fresh(addr, &id, By::Cookie).await;
     // 打ったものをそのまま書くだけにして、シェルの行の編集の都合を入れない。
@@ -1218,25 +1252,13 @@ async fn output_does_not_lose_what_was_typed() {
         .type_in("stty -echo; yes & echo rea''dy; exec cat > typed\n")
         .await;
     screen.until("ready").await;
-    let mut typed = String::new();
-    for round in 0..ROUNDS {
-        // 出力が流れているのを見てから打つ。
-        let flowing = screen.seen.len() + 20_000;
-        while screen.seen.len() < flowing {
-            assert!(screen.step().await);
-        }
-        // 1行を2つの文に分けて打ち、間をあけずに切る。
-        no_delay(&screen.socket);
-        screen.type_in(&format!("{round}")).await;
-        screen.type_in(" end\n").await;
-        typed.push_str(&format!("{round} end\n"));
-        drop(screen);
-        until_disconnected(&deck).await;
-        screen = Screen::attach(addr, &id, By::Cookie, None, Some(0)).await;
-        screen.until_replayed().await;
-    }
+    drop(screen);
+    // 1行を2つの文に分けて打つ。
+    let rounds = (0..ROUNDS).map(|round| vec![format!("{round}"), " end\n".to_owned()]);
+    cut_while_flowing(&deck, addr, &id, rounds).await;
+    let mut screen = Screen::attach(addr, &id, By::Cookie, None, Some(0)).await;
+    screen.until_replayed().await;
     screen.type_in("last\n").await;
-    typed.push_str("last\n");
     let file = deck.worktree.path().join("typed");
     let started = std::time::Instant::now();
     let got = loop {
@@ -1248,38 +1270,30 @@ async fn output_does_not_lose_what_was_typed() {
         // 受け取り続けて、端末を止めない。
         assert!(screen.step().await);
     };
-    let lost = typed
-        .lines()
+    let lines: Vec<_> = (0..ROUNDS).map(|round| format!("{round} end")).collect();
+    let lost = lines
+        .iter()
         .filter(|line| !got.lines().any(|at| at == *line));
     let lost = lost.count();
-    assert_eq!(got, typed, "{ROUNDS}回のうち、{lost}回分が失われた");
+    let all = lines.join("\n") + "\nlast\n";
+    assert_eq!(got, all, "{ROUNDS}回のうち、{lost}回分が失われた");
 }
 
-/// 切れたあと、シェルが打ち込みを読まなくても、端末に打つ口を持ち続けない。待つのは1秒まで。
+/// 出力の最中に切れたあと、シェルが打ち込みを読まなくても、端末に打つ口を持ち続けない。待つのは1秒まで。
 #[tokio::test]
 async fn unread_input_does_not_hold_the_terminal_after_a_cut() {
+    const ROUNDS: usize = 12;
     let deck = deck().await;
-    let addr = deck.listen().await;
+    let addr = deck.listen_narrow().await;
     let id = deck.opened(By::Cookie).await.id;
     let mut screen = Screen::fresh(addr, &id, By::Cookie).await;
     screen
         .type_in("stty raw -echo; yes & echo rea''dy; exec sleep 60\n")
         .await;
     screen.until("ready").await;
-    let mut waits = Vec::new();
-    for _ in 0..6 {
-        let flowing = screen.seen.len() + 20_000;
-        while screen.seen.len() < flowing {
-            assert!(screen.step().await);
-        }
-        screen.type_in(&"x".repeat(30_000)).await;
-        drop(screen);
-        let cut = std::time::Instant::now();
-        until_disconnected(&deck).await;
-        waits.push(cut.elapsed());
-        screen = Screen::attach(addr, &id, By::Cookie, None, Some(0)).await;
-        screen.until_replayed().await;
-    }
+    drop(screen);
+    let rounds = (0..ROUNDS).map(|_| vec!["x".repeat(30_000)]);
+    let waits = cut_while_flowing(&deck, addr, &id, rounds).await;
     println!("切れてから片付くまで: {waits:?}");
     // 決めた時間は1秒。重い機械のための余裕を足す。
     let longest = waits.iter().max().unwrap();
