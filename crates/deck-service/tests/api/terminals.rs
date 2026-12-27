@@ -1333,7 +1333,8 @@ async fn output_does_not_lose_what_was_typed() {
 }
 
 /// 読みながら画面にも書くものに長く打って切れても、届いていた分は全部渡る（#1725）。出力がはけないと、
-/// 相手は書く途中で止まり、打ち込みも読めない。だから渡し終えるまで、切れた画面のために出力を止めない。
+/// 相手は書く途中で止まり、打ち込みも読めない。だから渡し終えるまで、切れた画面のために出力を止めない。1回の出力は
+/// 800KBで、見せ先に溜まる分（256KB）より多い。
 #[tokio::test]
 async fn output_does_not_hold_back_a_long_paste() {
     const ROUNDS: usize = 10;
@@ -1343,8 +1344,12 @@ async fn output_does_not_hold_back_a_long_paste() {
         let addr = deck.listen_narrow().await;
         let id = deck.opened(By::Cookie).await.id;
         let mut screen = Screen::fresh(addr, &id, By::Cookie).await;
+        // 1行読むごとに4KB書く。裏で流し続けると、重い機械では行を読む番が回らず、渡し終える前に1秒が過ぎる。
         screen
-            .type_in("stty -echo; yes & echo rea''dy; exec tee typed\n")
+            .type_in(
+                "stty -echo; p=$(printf %4096s); echo rea''dy; \
+                 while IFS= read -r l; do echo \"$l\" >&3; printf %s \"$p\"; done 3>typed\n",
+            )
             .await;
         screen.until("ready").await;
         drop(screen);
