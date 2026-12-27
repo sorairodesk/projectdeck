@@ -5,7 +5,10 @@
 
 use std::ops::Range;
 
-use crate::redact::{PRIVATE_KEY, mask_text, personal, redacted, shape_ranges, token_at_start};
+use crate::redact::{
+    PRIVATE_KEY, mask_text, number_at_start, personal, redacted, shape_ranges, starts_like_token,
+    terminal_middle, terminal_short, token_at_start,
+};
 
 /// 終わりの行のない秘密鍵を、終わりを決めて読み直す回数。これより多ければ、残りは全部伏せる。
 const OPEN_KEYS_MAX: usize = 20;
@@ -31,15 +34,81 @@ pub struct Hidden {
     pub secrets: Vec<String>,
 }
 
-/// 制御文字と幅のない文字を外し、空白の並びを1つにする。
+/// 端末の逃がし・制御文字・幅のない文字を外し、空白の並びを1つにする。
+/// 逃がしを挟んで並んだ数の間だけは、改行しない空白（U+00A0）にする。
 pub fn tidy(text: &str) -> String {
     let unseen = |c: &char| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    let text: String = text
-        .chars()
-        .filter(|c| !unseen(c))
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let text: String = text.chars().filter(|c| !unseen(c)).collect();
+    // 端末の逃がしは、いったん `\0`（元の文のものは空白にする）に替える。
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = &*text;
+    while let Some(at) = rest.find(char::is_control) {
+        let len = control_len(&rest[at..]);
+        let code = !rest[at..at + len].chars().all(char::is_control);
+        plain.push_str(&rest[..at]);
+        // 詰めずに間を置く。詰めると、前の語に続く鍵や番号が語の途中に見える。
+        plain.push(if code { '\0' } else { ' ' });
+        rest = &rest[at + len..];
+    }
+    plain.push_str(rest);
+    let mut out = String::with_capacity(plain.len());
+    // 前の文字との間に、空白か逃がしがあったか（逃がしなら `Some(true)`）。
+    let mut gap = None;
+    for c in plain.chars() {
+        if c == '\0' || c.is_whitespace() {
+            gap = Some(gap == Some(true) || c == '\0');
+            continue;
+        }
+        if let Some(code) = gap.take()
+            && !out.is_empty()
+        {
+            // 逃がしを挟んだ2つの数は、ふつうの空白でつなぐと1つの長い数に見えて、番号が伏せられない。
+            let numbers = out.ends_with(|c: char| c.is_ascii_digit()) && c.is_ascii_digit();
+            out.push(if code && numbers { '\u{a0}' } else { ' ' });
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `text` の頭の制御文字の長さ。端末の逃がし（`ESC[1;32m`・`ESC(B`・`ESC7` など）なら、その終わりまで。ESC だけを外すと、
+/// 残った `[m` の直後の鍵が語の途中に見えて伏せられない（#1637）。終わりの文字が鍵か番号の頭なら、それは残す（外すと
+/// 残りが鍵に見えない）。
+fn control_len(text: &str) -> usize {
+    let control = text.chars().next().map_or(0, char::len_utf8);
+    let bytes = text.as_bytes();
+    let byte = |at: usize| bytes.get(at).copied().unwrap_or(0);
+    // `at` の文字で終わる逃がしの終わり。
+    let to = |at: usize| at + usize::from(!starts_like_token(&text[at..]));
+    // `(03)…` と `(090-…)` の番号は残す。
+    let area_code = (3..=6)
+        .find(|at| !byte(*at).is_ascii_digit())
+        .is_some_and(|at| at > 3 && byte(at) == b')');
+    let number = || area_code || number_at_start(&text[2..]);
+    let params = match text.chars().next() {
+        Some('\u{9b}') => control,
+        Some('\u{1b}') if byte(1) == b'[' => 2,
+        Some('\u{1b}') => {
+            return match byte(1) {
+                b'(' | b')' if byte(2).is_ascii_alphabetic() => to(2),
+                b'(' | b')' if byte(2).is_ascii_digit() && !number() => 3,
+                b'=' | b'>' => 2,
+                b if terminal_short(b) => 2,
+                _ => control,
+            };
+        }
+        _ => return control,
+    };
+    let mut at = params;
+    while matches!(byte(at), b'0'..=b'?') {
+        at += 1;
+    }
+    at += usize::from(terminal_middle(byte(at)));
+    if byte(at).is_ascii_alphabetic() || byte(at) == b'~' {
+        to(at)
+    } else {
+        control
+    }
 }
 
 /// 伏せたあとの文を、見せる長さに切る。
@@ -538,6 +607,133 @@ mod tests {
         let long = "sk-ant-".repeat(40_000);
         assert!(hide(&[(Apart, &long)])[0].is_some());
         assert!(hide(&vec![(Joined, "sk-ant-"); 20_000])[0].is_some());
+        assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// 端末の逃がしは、まるごと落とす（ESC だけを空白にすると、残った `[m` のあとの鍵が語の途中に見える。#1637）。
+    #[test]
+    fn terminal_codes_are_dropped_whole() {
+        let key = key();
+        let mask = mask_text("GitHub のトークン");
+        for code in [
+            "\u{1b}[m",
+            "\u{1b}[K",
+            "\u{1b}[0K",
+            "\u{1b}[1;32m",
+            "\u{1b}[?25h",
+            "\u{1b}[2 q",
+            "\u{1b}[200~",
+            "\u{1b}(B",
+            "\u{1b}(0",
+            "\u{1b})A",
+            "\u{1b}7",
+            "\u{1b}c",
+            "\u{1b}=",
+            "\u{9b}m",
+            "\u{9b}1;32m",
+            "\u{1b}[31m\u{1b}[K",
+        ] {
+            assert_eq!(tidy(&format!("前{code}後")), "前 後", "{code:?}");
+            for before in ["", "word", "語"] {
+                let hidden = redacted(&tidy(&format!("{before}{code}{key} 後")));
+                let space = if before.is_empty() { "" } else { " " };
+                assert_eq!(hidden, format!("{before}{space}{mask} 後"), "{code:?}");
+            }
+            assert_eq!(
+                redacted(&tidy(&format!("1{code}090-1234-5678"))),
+                format!("1\u{a0}{}", mask_text("電話番号")),
+                "{code:?}"
+            );
+        }
+    }
+
+    /// 逃がしを挟んで並んだ番号は、別々に伏せる（1つの長い数と読まない）。
+    #[test]
+    fn numbers_between_terminal_codes_stay_apart() {
+        let (card, phone) = (mask_text("カード番号"), mask_text("電話番号"));
+        for code in [
+            "\u{1b}[32m",
+            " \u{1b}[m\u{1b}[K ",
+            "\n\u{1b}[1;32m",
+            "\u{1b}(B",
+        ] {
+            let text = tidy(&format!(
+                "090-1234-5678{code}4111 1111 1111 1111{code}4111 1111 1111 1111{code}後"
+            ));
+            let want = format!("{phone}\u{a0}{card}\u{a0}{card} 後");
+            assert_eq!(redacted(&text), want, "{code:?}");
+        }
+        assert_eq!(tidy("1\u{1b}[m2 3\u{0}4 a\u{1b}[m5"), "1\u{a0}2 3 4 a 5");
+    }
+
+    /// 逃がしの終わりに見える文字が鍵や番号の頭なら、落とさない（落とすと、残りが鍵に見えなくなる）。
+    #[test]
+    fn terminal_codes_do_not_eat_what_follows() {
+        let aws = ["AKIA", "ABCDEFGHIJ123456"].concat();
+        let slack = ["xoxb-", "123456789012-abcdefXYZ"].concat();
+        let claude = ["sk-ant-", "a1b2c3d4e5f6g7h8i9j0k1"].concat();
+        for secret in [&*key(), &aws, &slack, &claude] {
+            for before in [
+                "\u{1b}", "\u{1b}[", "\u{1b}[0", "\u{1b}[ ", "\u{1b}(", "\u{9b}", "\u{9b}1;",
+            ] {
+                let hidden = redacted(&tidy(&format!("a{before}{secret}")));
+                assert!(hidden.ends_with(']'), "{before:?}: {hidden}");
+            }
+        }
+        for number in ["090-1234-5678", "(03)1234-5678", "+81 90-1234-5678"] {
+            for before in ["\u{1b}", "\u{1b}[", "\u{9b}"] {
+                let hidden = redacted(&tidy(&format!("a{before}{number} 後")));
+                let end = format!("{} 後", mask_text("電話番号"));
+                assert!(hidden.ends_with(&end), "{before:?}: {hidden}");
+            }
+        }
+        // `ESC(0` は逃がしだが、`(` のあとが番号なら残す。
+        for (number, kind) in [
+            ("090-1234-5678", "電話番号"),
+            ("4111 1111 1111 1111", "カード番号"),
+        ] {
+            let hidden = redacted(&tidy(&format!("a\u{1b}({number}) 後")));
+            assert!(
+                hidden.ends_with(&format!("{}) 後", mask_text(kind))),
+                "{hidden}"
+            );
+        }
+        for before in ["\u{1b}", "\u{1b}[", "\u{1b}[1"] {
+            let begin = ["-----", "BEGIN PRIVATE KEY-----"].concat();
+            let text = tidy(&format!("{before}{begin}"));
+            assert!(text.ends_with(&begin), "{before:?}: {text}");
+        }
+        // 逃がしでないものは、制御文字だけを空白にする。
+        for (text, want) in [
+            ("a\u{1b}", "a"),
+            ("a\u{1b}[", "a ["),
+            ("a\u{1b}[31", "a [31"),
+            ("a\u{1b}[31。", "a [31。"),
+            ("a\u{1b}[1  q", "a [1 q"),
+            ("a\u{1b}(", "a ("),
+            ("a\u{1b}(03)1", "a (03)1"),
+            ("a\u{1b}(03", "a 3"),
+            ("a\u{1b}語", "a 語"),
+            ("a\u{1b}Error", "a rror"),
+            ("a\u{1b}Take", "a Take"),
+            ("[31m と (B と [0K", "[31m と (B と [0K"),
+            ("配列[m] 1\u{7}2", "配列[m] 1 2"),
+        ] {
+            assert_eq!(tidy(text), want, "{text:?}");
+        }
+        // 終わりのない逃がしが並んでも、手間取らない。
+        let began = std::time::Instant::now();
+        for part in [
+            "\u{1b}",
+            "\u{1b}[",
+            "\u{1b}[1;",
+            "\u{9b}1",
+            "1;",
+            "\u{1b}(0",
+        ] {
+            tidy(&part.repeat(60_000 / part.len()));
+            tidy(&format!("\u{1b}[{}", part.repeat(60_000 / part.len())));
+        }
         assert!(began.elapsed() < std::time::Duration::from_secs(20));
     }
 

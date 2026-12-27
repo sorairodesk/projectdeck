@@ -4,7 +4,7 @@
 //!   種類と長さで確かめる。正規表現は使わない。新しい形は [`SECRETS`] に足す。
 //! - 個人情報は、誤って伏せるほうを避け、形のはっきりしたものだけを見る（[`pii_ranges`]）。
 //!   - 電話番号：国内の 10〜11 桁（区切りはハイフン・空白・かっこ。3つのかたまりで最後が 4 桁）、
-//!     `+81` の形、区切りのない 10〜11 桁（0 で始まり、前後が数や英字の続きでないもの）。
+//!     `+81` の形（`+` を逃がした `%2B81` も）、区切りのない 10〜11 桁（0 で始まり、前後が数や英字の続きでないもの）。
 //!   - カード番号：13〜19 桁（4桁ずつの区切り可。区切りのないものは 14〜16 桁だけ）で、カード会社の
 //!     頭の数字と桁数に合い、Luhn に通るもの。
 //!   - マイナンバー：12 桁で検査用の数字が合い、直前の短い範囲に「マイナンバー」「個人番号」があるもの。
@@ -297,14 +297,22 @@ fn mid_word(before: &str) -> bool {
     before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !after_escape(before)
 }
 
-/// `before` の終わりが逃がしの書き方か。続く文字は、語の途中ではなく頭（#829・#920）。どれも終わりから決まった
+/// `text` の頭が、トークンの先頭の文字（`ghp_` など）か。続きの長さは見ない。
+pub(crate) fn starts_like_token(text: &str) -> bool {
+    SECRETS.iter().any(|secret| text.starts_with(secret.prefix))
+}
+
+/// `before` の終わりが逃がしの書き方か。続く文字は、語の途中ではなく頭（#829・#920・#1637）。どれも終わりから決まった
 /// 長さだけを見る（数字の並ぶ長い文で、1文字ずつ呼ばれるため）。
 fn after_escape(before: &str) -> bool {
     let before = before.as_bytes();
-    after_escaped_char(before) || after_percent(before) || after_terminal_code(before)
+    after_escaped_char(before)
+        || after_percent(before)
+        || after_mail_escape(before)
+        || after_terminal_code(before)
 }
 
-/// 文字で書いた改行など（`\n`・`\0`・`\u000a`・`\x0a`・`\012`）。JSON を文字にした値や、型の違う引数の失敗の文では、
+/// 文字で書いた改行など（`\n`・`\0`・`\u000a`・`\U0000000a`・`\x0a`・`\012`）。JSON を文字にした値や、型の違う引数の失敗の文では、
 /// 改行や日本語がこの形になる。
 fn after_escaped_char(before: &[u8]) -> bool {
     let hex = |mark: &[u8], digits: usize| {
@@ -312,9 +320,16 @@ fn after_escaped_char(before: &[u8]) -> bool {
             before[..at].ends_with(mark) && before[at..].iter().all(u8::is_ascii_hexdigit)
         })
     };
-    matches!(before, [.., b'\\', b'n' | b'r' | b't' | b'b' | b'f' | b'0'])
-        || matches!(before, [.., b'\\', b'0'..=b'3', b'0'..=b'7', b'0'..=b'7'])
+    matches!(
+        before,
+        [
+            ..,
+            b'\\',
+            b'n' | b'r' | b't' | b'b' | b'f' | b'a' | b'v' | b'0'
+        ]
+    ) || matches!(before, [.., b'\\', b'0'..=b'3', b'0'..=b'7', b'0'..=b'7'])
         || hex(b"\\u", 4)
+        || hex(b"\\U", 8)
         || hex(b"\\x", 2)
 }
 
@@ -336,12 +351,30 @@ fn after_percent(before: &[u8]) -> bool {
     rest.ends_with(b"%")
 }
 
-/// 端末の色などの逃がし：`ESC[` のあとに数字と `;` など、終わりに英字1文字（`ESC[1;32m`・`ESC[K`）。ESC は、そのままの
-/// 文字のほか、文字で書いた形（[`ends_with_esc`]）も見る。色（`[32m`）は、ESC が落ちていても見る。文字の集まりを選ぶ
-/// `ESC(B` など、ESC に続く短い形も見る。
+/// メールの逃がし（quoted-printable の `=3D` など）。`id=20` や `n=09` のような値の頭と紛れるので、`=`・`:`・改行の
+/// 決まった形と、日本語などの2文字以上続くもの（`=8F=B7`）の終わりだけを見る。
+fn after_mail_escape(before: &[u8]) -> bool {
+    matches!(
+        before,
+        [.., b'=', b'3', b'D' | b'A'] | [.., b'=', b'0', b'D' | b'A']
+    ) || matches!(
+        before,
+        [
+            ..,
+            b'=',
+            b'8'..=b'9' | b'A'..=b'F',
+            b'0'..=b'9' | b'A'..=b'F',
+            b'=',
+            b'8'..=b'9' | b'A' | b'B',
+            b'0'..=b'9' | b'A'..=b'F',
+        ]
+    )
+}
+
+/// 端末の色などの逃がし：`ESC[` のあとに数字と `;` など、終わりに英字1文字（`ESC[1;32m`・`ESC[K`・`ESC[2 q`）。ESC は、
+/// そのままの文字のほか、文字で書いた形（[`ends_with_esc`]）も見る。色（`[32m`）は、ESC が落ちていても見る。文字の
+/// 集まりを選ぶ `ESC(B` など、ESC に続く短い形も見る。
 fn after_terminal_code(before: &[u8]) -> bool {
-    /// 数字と `;` などの長さの上限。
-    const PARAMS_MAX: usize = 48;
     let Some((&last, head)) = before.split_last() else {
         return false;
     };
@@ -349,20 +382,24 @@ fn after_terminal_code(before: &[u8]) -> bool {
         return false;
     }
     // `ESC(B`・`ESC7`
-    let short = head.strip_suffix(b"(").or(head.strip_suffix(b")"));
-    if short.is_some_and(ends_with_esc) || head.ends_with(b"\x1b") {
+    let charset = [&b"("[..], b")", b"%28", b"%29"]
+        .iter()
+        .find_map(|open| head.strip_suffix(*open));
+    if charset.is_some_and(ends_with_esc)
+        || head.ends_with(b"\x1b")
+        || (terminal_short(last) && ends_with_esc(head))
+    {
         return true;
     }
     if !last.is_ascii_alphabetic() {
         return false;
     }
-    let params = head
-        .iter()
-        .rev()
-        .take(PARAMS_MAX)
-        .take_while(|b| matches!(b, b'0'..=b'?'))
-        .count();
-    let (open, params) = head.split_at(head.len() - params);
+    let middle = head.strip_suffix(b"%20").or_else(|| {
+        head.split_last()
+            .filter(|(b, _)| terminal_middle(**b))
+            .map(|(_, head)| head)
+    });
+    let (open, digits) = before_terminal_params(middle.unwrap_or(head));
     // ESC と `[` を1文字にしたもの（U+009B）。
     if open.ends_with("\u{9b}".as_bytes()) {
         return true;
@@ -374,7 +411,38 @@ fn after_terminal_code(before: &[u8]) -> bool {
     else {
         return false;
     };
-    ends_with_esc(esc) || (last == b'm' && params.iter().any(u8::is_ascii_digit))
+    ends_with_esc(esc) || (last == b'm' && middle.is_none() && digits)
+}
+
+/// 端末の逃がしの、数字と `;` など（URL の形に逃がした `%3B` なども）の手前までと、その中に数字があったか。
+fn before_terminal_params(text: &[u8]) -> (&[u8], bool) {
+    /// 数字と `;` などの長さの上限。
+    const PARAMS_MAX: usize = 48;
+    let (mut rest, mut digits) = (text, false);
+    while text.len() - rest.len() < PARAMS_MAX {
+        let (before, param) = match rest {
+            [before @ .., b'%', b'3', low] if low.is_ascii_hexdigit() => (before, low),
+            [before @ .., param @ b'0'..=b'?'] => (before, param),
+            _ => break,
+        };
+        digits |= param.is_ascii_digit();
+        rest = before;
+    }
+    (rest, digits)
+}
+
+/// 端末の逃がしの、終わりの英字の前に1つだけ入ることのある記号（`ESC[2 q`・`ESC[!p`）。鍵の頭の行や番号の頭になる
+/// `-` `(` `+` は入れない。
+pub(crate) fn terminal_middle(b: u8) -> bool {
+    matches!(b, b' ' | b'!' | b'"' | b'#' | b'$' | b'\'' | b'*')
+}
+
+/// ESC のすぐあとの1文字だけで終わる逃がし（`ESC7`・`ESCc` など）。
+pub(crate) fn terminal_short(b: u8) -> bool {
+    matches!(
+        b,
+        b'7' | b'8' | b'c' | b'D' | b'E' | b'H' | b'M' | b'N' | b'O' | b'Z'
+    )
 }
 
 /// `text` の終わりが ESC か。文字で書いた形（`\x1b`・`\u001b`・`\u{1b}`・`\033`・`\e`・`^[`・`%1B`・`␛`）も。
@@ -574,21 +642,51 @@ fn phone_from(
     })
 }
 
+/// `text` の頭が、国内の電話番号かカード番号か。
+pub(crate) fn number_at_start(text: &str) -> bool {
+    phone_from(text, 0, 0, "", true).is_some() || card_at(text, 0).is_some()
+}
+
 /// `at`（`(` か `（`）から始まる、市外局番をかっこに入れた電話番号の終わり。
 fn phone_paren_at(text: &str, at: usize) -> Option<usize> {
     let from = at + text[at..].chars().next()?.len_utf8();
     phone_from(text, at, from, "", false)
 }
 
-/// `at`（`+81` の `+`）から始まる国際の形の電話番号の終わり。頭の 0 をかっこに入れた `+81 (0)3-…` も見る。
+/// `text` の頭が `+81` なら、その長さと、`+` が逃がしてあるか（`%2B81`・`%252B81`・`\u002B81`・`\x2B81`）。
+fn country_code(text: &str) -> Option<(usize, bool)> {
+    let after_plus = if let Some(rest) = text.strip_prefix('+') {
+        rest
+    } else if let Some(mut rest) = text.strip_prefix('%') {
+        for _ in 0..4 {
+            rest = rest.strip_prefix("25").unwrap_or(rest);
+        }
+        rest.strip_prefix("2B").or(rest.strip_prefix("2b"))?
+    } else {
+        ["\\u002B", "\\u002b", "\\x2B", "\\x2b"]
+            .iter()
+            .find_map(|plus| text.strip_prefix(plus))?
+    };
+    let rest = after_plus.strip_prefix("81")?;
+    Some((text.len() - rest.len(), !text.starts_with('+')))
+}
+
+/// `at`（`+81` の `+` か、その逃がし）から始まる国際の形の電話番号の終わり。頭の 0 をかっこに入れた `+81 (0)3-…` も
+/// 見る。`+` が逃がしてあれば、`81` のあとの空白も逃がした形（`%20`・`+`）を見る。
 fn phone_abroad_at(text: &str, at: usize) -> Option<usize> {
-    let mut from = at + "+81".len();
+    let (len, escaped) = country_code(&text[at..])?;
+    let mut from = at + len;
     let skip = |text: &str, from: &mut usize, what: &[&str]| {
         if let Some(found) = what.iter().find(|w| text[*from..].starts_with(**w)) {
             *from += found.len();
         }
     };
-    skip(text, &mut from, &["-", " "]);
+    let spaces: &[&str] = if escaped {
+        &["-", " ", "%20", "+"]
+    } else {
+        &["-", " "]
+    };
+    skip(text, &mut from, spaces);
     skip(text, &mut from, &["(0)", "（0）"]);
     skip(text, &mut from, &["-", " "]);
     if !text[from..].starts_with(|c: char| c.is_ascii_digit() && c != '0') {
@@ -847,7 +945,10 @@ fn pii_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
             && !number_before(text, at, false)
         {
             phone_paren_at(text, at).map(|end| (end, PHONE))
-        } else if c == '+' && text[at..].starts_with("+81") && !number_before(text, at, false) {
+        } else if matches!(c, '+' | '%' | '\\')
+            && country_code(&text[at..]).is_some()
+            && !number_before(text, at, false)
+        {
             phone_abroad_at(text, at).map(|end| (end, PHONE))
         } else {
             None
@@ -859,22 +960,23 @@ fn pii_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     ranges
 }
 
-/// 範囲を頭の順に並べ、前の範囲に重なるものを除く。同じ頭なら長いほうを残す。
+/// 範囲を頭の順に並べ、重なるものを1つにまとめる。種類は前のもの（同じ頭なら長いほう）、終わりは遠いほう。前のもの
+/// だけを残すと、番号とメールが `%20` などを挟んでつながるとき、メールの後ろが残る（#1637）。
 fn without_overlaps(
     mut ranges: Vec<(Range<usize>, &'static str)>,
 ) -> Vec<(Range<usize>, &'static str)> {
     ranges.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
     let mut kept: Vec<(Range<usize>, &'static str)> = Vec::new();
     for (range, kind) in ranges {
-        if kept.last().is_some_and(|(last, _)| range.start < last.end) {
-            continue;
+        match kept.last_mut() {
+            Some((last, _)) if range.start < last.end => last.end = last.end.max(range.end),
+            _ => kept.push((range, kind)),
         }
-        kept.push((range, kind));
     }
     kept
 }
 
-/// 伏せる形の範囲と種類を、重なりを除いて頭の順に返す。秘密（秘密鍵とトークン）に重なる個人情報の形は
+/// 伏せる形の範囲と種類を、重なりをまとめて頭の順に返す。秘密（秘密鍵とトークン）に重なる個人情報の形は
 /// 除く（URL の `user:token@host` をメールアドレスと数えず、トークンとして数えるため）。
 pub(crate) fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut secrets: Vec<(Range<usize>, &'static str)> = key_ranges(text)
@@ -1763,7 +1865,7 @@ mod tests {
     }
 
     /// 鍵や番号の直前に来る、語の続きではない書き方：端末の色など、URL の逃がし、文字で書いた改行など。
-    const ESCAPES: [&str; 38] = [
+    const ESCAPES: [&str; 65] = [
         "\u{1b}[32m",
         "\u{1b}[1;38;2;255;100;0m",
         "\u{1b}[m",
@@ -1802,12 +1904,74 @@ mod tests {
         "\\x0a",
         "\\x3D",
         "\\012",
+        // `;` や `?` まで逃がした URL と、終わりの英字の前に空白の入る形（#1637）。
+        "%1B%5B1%3B32m",
+        "%1b%5b1%3b38%3b2%3b255%3b100%3b0m",
+        "%5B1%3B32m",
+        "%1B%5B%3F25h",
+        "%1B%5B2%20q",
+        "%1B%28B",
+        "\u{1b}[2 q",
+        "\u{1b}[!p",
+        "\u{9b}2 q",
+        "\\x1b[2 q",
+        // 文字で書いた1文字と、文字で書いた ESC に続く短い形。
+        "\\a",
+        "\\v",
+        "\\U0001f600",
+        "あ\\U0001F4DE",
+        "\\^[7",
+        "^[8",
+        "\\0337",
+        "\\x1b7",
+        "\\u001bc",
+        "\\e8",
+        "%1B7",
+        // メールの逃がし。
+        "=3D",
+        "token=3D",
+        "a=0A",
+        "=0D=0A",
+        "=3A",
+        "=E5=8F=B7",
     ];
 
     /// 語の途中の書き方。逃がしに似ていても、形がそろわなければ語の続き。
-    const WORDS: [&str; 14] = [
-        "m", "32m", "ESC32m", "[m", "[K", "[32K", "[;m", "3D", "%3", "%G1", "a%x3D", "x1b", "\\x3",
+    const WORDS: [&str; 34] = [
+        "m",
+        "32m",
+        "ESC32m",
+        "[m",
+        "[K",
+        "[32K",
+        "[;m",
+        "3D",
+        "%3",
+        "%G1",
+        "a%x3D",
+        "x1b",
+        "\\x3",
         "u000a",
+        "%5B%3Bm",
+        "%5B32K",
+        "1%3B32m",
+        "[2 q",
+        "[2 m",
+        "%5B2%20m",
+        "\u{1b}[2  q",
+        "\\c",
+        "\\V",
+        "\\U1f600",
+        "\\U0001f60",
+        "U0001f600",
+        "\\ex",
+        "\\0339",
+        "=3",
+        "=3d",
+        "=1A",
+        "=20",
+        "=B7",
+        "=3D=B7",
     ];
 
     #[test]
@@ -1854,6 +2018,122 @@ mod tests {
                 assert_eq!(kinds(&text), "", "{before:?} {number}");
             }
         }
+    }
+
+    /// `+` を逃がした国際の形の電話番号（#1637）。
+    #[test]
+    fn a_phone_number_with_an_escaped_plus_is_hidden() {
+        for text in [
+            "%2B81-90-1234-5678",
+            "%2b81-3-1234-5678",
+            "%2B819012345678",
+            "%252B81-90-1234-5678",
+            "%2B81%2090-1234-5678",
+            "%2B81+90-1234-5678",
+            "%2B81 (0)90-1234-5678",
+            "\\u002B81 90-1234-5678",
+            "\\u002b819012345678",
+            "\\x2B81-90-1234-5678",
+        ] {
+            for before in ["", "tel=", "番号", "a%3D", "\\n"] {
+                assert_eq!(
+                    redacted(&format!("{before}{text}&b=1")),
+                    format!("{before}[伏字: 電話番号]&b=1"),
+                    "{before:?} {text}"
+                );
+            }
+        }
+        for text in [
+            "2B81-90-1234-5678",
+            "%2C81-90-1234-5678",
+            "%2B82-90-1234-5678",
+            "a%2B81-90-1234-5678",
+            "%2B81-90-1234-56789",
+            "%2B81%2B90-1234-5678",
+            "u002B81-90-1234-5678",
+            "\\u002B1-90-1234-5678",
+            "+81+90-1234-5678",
+            "x=%2B8190",
+        ] {
+            assert_eq!(kinds(text), "", "{text}");
+        }
+    }
+
+    /// 番号とメールが重なったら、遠いほうの終わりまでを、前のものの種類で1つに伏せる（#1637）。
+    #[test]
+    fn overlapping_personal_information_is_hidden_to_its_end() {
+        for (text, hidden) in [
+            (
+                "電話(03)1234-5678%0Ataro@corp.co.jp です",
+                "電話[伏字: 電話番号] です",
+            ),
+            ("+81 90-1234-5678%20taro@corp.co.jp", "[伏字: 電話番号]"),
+            ("%2B81 90-1234-5678%20taro@corp.co.jp", "[伏字: 電話番号]"),
+            (
+                "4111 1111 1111 1111%2Ctaro@corp.co.jp 後",
+                "[伏字: カード番号] 後",
+            ),
+            // 重ならないものは、別々のまま。
+            (
+                "(03)1234-5678 taro@corp.co.jp",
+                "[伏字: 電話番号] [伏字: メールアドレス]",
+            ),
+            (
+                "(03)1234-5678\\ttaro@corp.co.jp",
+                "[伏字: 電話番号]\\[伏字: メールアドレス]",
+            ),
+            // 伏せない宛先は、番号とつながっていても残す。
+            (
+                "(03)1234-5678%0Ataro@example.com",
+                "[伏字: 電話番号]%0Ataro@example.com",
+            ),
+        ] {
+            assert_eq!(redacted(text), hidden, "{text}");
+            let (out, _, found) = stream(&[text]);
+            assert_eq!(out, hidden, "{text}");
+            assert_eq!(
+                found.kinds().map(|(_, count)| count).sum::<u32>() as usize,
+                hidden.matches("[伏字").count(),
+                "{text}"
+            );
+        }
+        let token = github_token();
+        assert_eq!(
+            redacted(&format!("https://{token}@github.com/o/r.git")),
+            "https://[伏字: GitHub のトークン]@github.com/o/r.git",
+            "秘密に重なる個人情報の形は、今までどおり秘密だけを伏せる"
+        );
+    }
+
+    /// 逃がしに似た形が並ぶ長い文でも、長さの2乗の時間はかからない。
+    #[test]
+    fn long_texts_of_escapes_are_quick() {
+        let began = std::time::Instant::now();
+        for part in [
+            "1",
+            "%25",
+            "25",
+            "%3B",
+            "%2B81",
+            "1;",
+            "\u{1b}[1;",
+            "\u{1b}[2 ",
+            "\\0337",
+            "\\U0001f600",
+            "=E5",
+            "=3D1",
+            "%1B%5B1%3B32m",
+            "%2525252B81-90-1234-5678",
+            "(03)1234-5678%20a@corp.jp",
+            "%1B%5B1%3B32mghp_",
+        ] {
+            let text = part.repeat(60_000 / part.len());
+            let _ = redact(&text);
+            // 終わりに英字が来るたびに、前を読み直す形。
+            let _ = redact(&format!("{text}mghp_").repeat(2));
+        }
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
     }
 
     #[test]
