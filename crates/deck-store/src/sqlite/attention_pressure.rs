@@ -296,6 +296,20 @@ impl AttentionPressureStore for SqliteStore {
             },
         )
     }
+
+    fn prune_pressure(&mut self, before: Timestamp) -> Result<usize, StoreError> {
+        let tx = self.write_transaction()?;
+        let replies = tx.execute(
+            "DELETE FROM attention_settings_idempotency WHERE created_at < ?1",
+            [before.unix_secs()],
+        )?;
+        let audits = tx.execute(
+            "DELETE FROM attention_pressure_audit WHERE at < ?1",
+            [before.unix_secs()],
+        )?;
+        tx.commit()?;
+        Ok(replies + audits)
+    }
 }
 
 #[cfg(test)]
@@ -453,6 +467,32 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "応答の控えも片側だけ残らない"
+        );
+    }
+
+    #[test]
+    fn a_failure_in_the_middle_of_pruning_keeps_both_the_replies_and_the_audits() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectId("p".into());
+        let mut store = open(dir.path());
+        store
+            .commit_pressure(commit(&project, sample(), "k"))
+            .unwrap();
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_prune BEFORE DELETE ON attention_pressure_audit
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        assert!(store.prune_pressure(at(11)).is_err());
+        assert_eq!(store.pressure_audit(&project).unwrap().len(), 1);
+        assert!(
+            store
+                .settings_idempotency("deck-api", "PUT", &project, &IdempotencyKey("k".into()))
+                .unwrap()
+                .is_some(),
+            "控えだけが消えて残らない"
         );
     }
 
