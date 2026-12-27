@@ -145,10 +145,14 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
     let host = NodeRef::<leptos::html::Div>::new();
     // 取り付けは1度だけ（読むあいだに、もう一度呼ばれても付けない）。読めなかったときだけ戻す。
     let mounting = StoredValue::new(false);
-    // 使おうとしたのに読めなかった。
+    // 使おうとしたか。取り付けられるまで覚えておき、読めなければわけを出す。
+    let wanted = StoredValue::new(false);
     let missing = RwSignal::new(false);
     let mount = Callback::new(move |asked: bool| {
-        missing.set(false);
+        if asked {
+            wanted.set_value(true);
+            missing.set(false);
+        }
         let Some(element) = host.get_untracked().filter(|_| !mounting.get_value()) else {
             return;
         };
@@ -167,11 +171,15 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
         };
         spawn_local(async move {
             match picker(PickerCall::Mount(pick, options)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => web_sys::console::error_1(&error),
+                Ok(mounted) => {
+                    missing.set(false);
+                    if let Err(error) = mounted {
+                        web_sys::console::error_1(&error);
+                    }
+                }
                 Err(PartMissing) => {
                     mounting.set_value(false);
-                    missing.set(asked);
+                    missing.set(wanted.get_value());
                 }
             }
         });
@@ -202,7 +210,10 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
                 {lazy_part::missing(
                     "要素を選ぶ部品",
                     Callback::new(move |()| mount.run(true)),
-                    Callback::new(move |()| missing.set(false)),
+                    Callback::new(move |()| {
+                        wanted.set_value(false);
+                        missing.set(false);
+                    }),
                 )}
             </Show>
         </div>

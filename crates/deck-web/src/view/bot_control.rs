@@ -6,6 +6,7 @@
 mod parts;
 
 use leptos::prelude::*;
+use wasm_bindgen::JsCast as _;
 
 use crate::bot_control::Control;
 use crate::sync::Shared;
@@ -33,6 +34,26 @@ pub(super) struct BotControl {
     watching: RwSignal<bool>,
     /// `Root` の Owner。状態を聞く所を、画面を移っても続ける。
     root: StoredValue<Owner>,
+}
+
+impl BotControl {
+    /// 欄を閉じて、開いたボタンへ焦点を戻す。
+    fn close(self) {
+        self.open.set(false);
+        let band = self.from_band.get_untracked();
+        if !(band && focus("[data-ui=\"bot-control-band-open\"]")) {
+            focus("[data-ui=\"bot-control-button\"]");
+        }
+    }
+}
+
+/// `selector` の要素へ焦点を移す。なければ偽。
+fn focus(selector: &str) -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector(selector).ok().flatten())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+        .is_some_and(|e| e.focus().is_ok())
 }
 
 /// 分けた WASM に頼むもの。
@@ -102,7 +123,22 @@ pub fn BotControlButton() -> impl IntoView {
                             <p class="weak" role="status">"読み込み中…"</p>
                         </div>
                     })
-                    .frame(|notice| view! { <div class="bot-control-panel">{notice}</div> }.into_any())
+                    // 欄は、狭い画面では開いたボタンを覆う。中身を読めなくても、閉じられるようにする。
+                    .close(Callback::new(move |()| state.close()))
+                    .frame(move |notice| view! {
+                        <div
+                            class="bot-control-panel"
+                            on:keydown=move |ev| {
+                                if ev.key() == "Escape" {
+                                    ev.prevent_default();
+                                    state.close();
+                                }
+                            }
+                        >
+                            {notice}
+                        </div>
+                    }
+                    .into_any())
                     .show(move || parts::load(state, Part::Panel))}
             </Show>
         </div>

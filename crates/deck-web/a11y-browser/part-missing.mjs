@@ -124,6 +124,20 @@ async function main() {
     assert.deepEqual(violations, [], what);
   }
 
+  /// 知らせが、右上の道具と重ならず、読める幅がある。
+  async function clear(at) {
+    const found = await at.page.evaluate(() => {
+      const box = document.querySelector('main [data-ui="part-missing"]').getBoundingClientRect();
+      const hit = [...document.querySelectorAll(".top button, .top a")]
+        .map((tool) => tool.getBoundingClientRect())
+        .filter((tool) => tool.width > 0)
+        .some((tool) => tool.left < box.right && tool.right > box.left && tool.top < box.bottom && tool.bottom > box.top);
+      return { hit, width: box.width };
+    });
+    assert.equal(found.hit, false, "右上の道具と重なった");
+    assert.ok(found.width > 250, `知らせの幅が ${found.width}px しかない`);
+  }
+
   async function finish(at) {
     assert.deepEqual(at.errors, [], "例外");
     await at.context.close();
@@ -224,6 +238,22 @@ async function main() {
   }
 
   Object.assign(checks, {
+    async "スマホの幅で、読めない bot の一時停止の欄を閉じられる"() {
+      const at = await open("#/", { block: "404", mobile: true });
+      const button = at.page.locator('[data-ui="bot-control-button"]');
+      const panel = missing(at, ".bot-control-panel");
+      await button.tap();
+      await told(panel);
+      await panel.getByRole("button", { name: "閉じる" }).tap();
+      await panel.waitFor({ state: "detached" });
+      assert.equal(await button.evaluate((element) => document.activeElement === element), true, "焦点がボタンに戻らない");
+      await button.tap();
+      await told(panel);
+      await again(panel).focus();
+      await at.page.keyboard.press("Escape");
+      await panel.waitFor({ state: "detached" });
+      await finish(at);
+    },
     async "切れている間に初めて開いた画面は、つながり直すと押さなくても出る"() {
       const res = await fetch(new URL(`/v2/projects/${PROJECT}/threads`, api), {
         method: "POST",
@@ -250,7 +280,13 @@ async function main() {
         at.now.block = "404";
         await go(at, `#/projects/${PROJECT}/threads`);
         await told(missing(at, "main"));
+        await clear(at);
         await shot(at, `missing-page-${name}`);
+        // 右の欄のある画面。
+        await go(at, `#/projects/${PROJECT}/dot`);
+        await told(missing(at, ".rail-main"));
+        await clear(at);
+        await shot(at, `missing-rail-${name}`);
         await go(at, "#/");
         await missing(at, "main").waitFor({ state: "detached" });
         await at.page.keyboard.press("Control+k");

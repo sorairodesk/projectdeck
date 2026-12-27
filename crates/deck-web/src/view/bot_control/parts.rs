@@ -9,7 +9,7 @@ use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
 
-use super::{BotControl, Part, pause_icon};
+use super::{BotControl, Part, focus, pause_icon};
 use crate::base::Connection;
 use crate::bot_control::{self, Ask, Band, Control, Message, Row, Section, Step};
 use crate::browser;
@@ -186,24 +186,6 @@ impl BotControl {
         // 端末の時計が戻ったら、直後とみなさない。
         (0.0..TWICE_MS).contains(&(browser::now_ms() - self.pressed_at.get_untracked()))
     }
-
-    /// 欄を閉じて、開いたボタンへ焦点を戻す。
-    fn close(self) {
-        self.open.set(false);
-        let band = self.from_band.get_untracked();
-        if !(band && focus("[data-ui=\"bot-control-band-open\"]")) {
-            focus("[data-ui=\"bot-control-button\"]");
-        }
-    }
-}
-
-/// `selector` の要素へ焦点を移す。なければ偽。
-fn focus(selector: &str) -> bool {
-    web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.query_selector(selector).ok().flatten())
-        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
-        .is_some_and(|e| e.focus().is_ok())
 }
 
 /// 欄や帯の中で押したキーか、焦点がどこにもないときに押したキーか。
