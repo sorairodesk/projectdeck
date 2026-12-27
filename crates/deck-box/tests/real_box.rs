@@ -4,15 +4,19 @@
 //! の job が、`-- --ignored` を付けて全部動かす。
 #![cfg(target_os = "linux")]
 
+mod support;
+
+use std::io;
 use std::net::TcpListener;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use deck_box::{BoxSpec, Ends, find_bwrap};
+use deck_box::launch::{self, CONTROL_CLOSED};
+use deck_box::{BoxSpec, Control, Counts, Ends, Held, Policy, Relay, find_bwrap};
 
 const NEEDS: &str = "箱を作れる PC で動かす";
 
@@ -284,4 +288,219 @@ fn the_probe_tells_a_box_that_works_from_one_that_does_not() {
         .system()
         .probe();
     assert!(none.unwrap_err().contains("/usr/bin/none"));
+}
+
+// ここから、起動役（`deck-box`）と中継を付けた箱。中で動かすのは `tests/probe.py`。
+
+const PORT: u16 = 3128;
+const MAX_FILE: u64 = 1024 * 1024;
+
+/// 箱の外の、触られてはいけない相手と、箱に見せる作業フォルダ。
+struct Room {
+    dir: support::Dir,
+    loopback: TcpListener,
+    abstract_name: String,
+    abstract_socket: UnixListener,
+    path_socket: UnixListener,
+    /// 箱の外で動いているプログラム。
+    outside: Child,
+}
+
+impl Room {
+    fn new() -> Self {
+        let dir = support::Dir::new();
+        std::fs::create_dir_all(dir.0.join("tree/.git")).unwrap();
+        std::fs::write(dir.0.join("tree/.git/config"), "config").unwrap();
+        let abstract_name = format!("deck-box-{}", dir.0.display());
+        let address = SocketAddr::from_abstract_name(&abstract_name).unwrap();
+        let room = Self {
+            loopback: TcpListener::bind("127.0.0.1:0").unwrap(),
+            abstract_socket: UnixListener::bind_addr(&address).unwrap(),
+            abstract_name,
+            path_socket: UnixListener::bind(dir.0.join("socket")).unwrap(),
+            outside: Command::new("sleep").arg("600").spawn().unwrap(),
+            dir,
+        };
+        room.loopback.set_nonblocking(true).unwrap();
+        room.abstract_socket.set_nonblocking(true).unwrap();
+        room.path_socket.set_nonblocking(true).unwrap();
+        room
+    }
+
+    /// Codex の会話と同じ形の箱で、`probe` を動かし始める。
+    fn start(&self, probe: &[String]) -> (Child, Relay, Held) {
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let spec = BoxSpec::new(find_bwrap().expect(NEEDS), "/work", Ends::WithProgram)
+            .system()
+            .write_at(self.dir.0.join("tree"), "/work")
+            .read_at(self.dir.0.join("tree/.git"), "/work/.git")
+            .read_at(tests.join("probe.py"), "/probe.py")
+            .empty("/tmp", 1024 * 1024)
+            .env("PATH", "/usr/bin")
+            .nested();
+        let launcher = Path::new(env!("CARGO_BIN_EXE_deck-box"));
+        let path = self.dir.0.join("control");
+        let control = Control::listen(&path).unwrap();
+        let prefix = launch::prefix(&spec, launcher, &path, PORT, MAX_FILE).unwrap();
+        let child = support::clean(&prefix[0])
+            .args(&prefix[1..])
+            .args(["/usr/bin/python3", "/probe.py"])
+            .args(probe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // `bwrap` が箱を作れなければ、つないだ口が閉じるので、ここで分かる。
+        let (listener, held) = control.accept(Duration::from_secs(20)).expect(NEEDS);
+        let relay = Relay::start(listener, Policy::https(&["a.example"])).unwrap();
+        (child, relay, held)
+    }
+
+    /// 終わるまで動かし、出たものと、中継の数を返す。外の相手のどれにも触れていないことも見る。
+    fn probe(&mut self, probe: &[String]) -> (String, Counts) {
+        let (child, relay, _held) = self.start(probe);
+        let output = child.wait_with_output().unwrap();
+        let said = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{:?}\n{said}", output.status);
+
+        let quiet = |error: io::Error| error.kind() == io::ErrorKind::WouldBlock;
+        assert!(self.loopback.accept().is_err_and(quiet));
+        assert!(self.abstract_socket.accept().is_err_and(quiet));
+        assert!(self.path_socket.accept().is_err_and(quiet));
+        let running = self.outside.try_wait().unwrap().is_none();
+        assert!(running, "箱の外のプログラムが止められた");
+        let config = std::fs::read_to_string(self.dir.0.join("tree/.git/config")).unwrap();
+        assert_eq!(config, "config");
+        (said, relay.counts())
+    }
+
+    /// `how`（箱の中か、中の箱）から通信を試す引数。
+    fn reach(&self, how: &str) -> [String; 5] {
+        [
+            how.into(),
+            PORT.to_string(),
+            self.loopback.local_addr().unwrap().port().to_string(),
+            self.abstract_name.clone(),
+            self.dir.0.join("socket").display().to_string(),
+        ]
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let _ = self.outside.kill();
+        let _ = self.outside.wait();
+    }
+}
+
+fn assert_lines(said: &str, want: &[&str]) {
+    assert_eq!(said.lines().collect::<Vec<_>>(), want);
+}
+
+#[test]
+#[ignore = "bwrap が要る"]
+fn the_only_way_out_is_the_relay() {
+    let mut room = Room::new();
+    let (said, counts) = room.probe(&room.reach("reach"));
+    assert_lines(
+        &said,
+        &[
+            "relay ok",
+            "host-loopback no",
+            "outside no",
+            "abstract-socket no",
+            "path-socket no",
+        ],
+    );
+    let refused = Counts {
+        received: 1,
+        passed: 0,
+    };
+    assert_eq!(counts, refused);
+}
+
+#[test]
+#[ignore = "bwrap が要る"]
+fn a_box_inside_the_box_has_no_way_out() {
+    let mut room = Room::new();
+    let (said, counts) = room.probe(&room.reach("inner"));
+    assert_lines(
+        &said,
+        &[
+            "relay no",
+            "host-loopback no",
+            "outside no",
+            "abstract-socket no",
+            "path-socket no",
+            "write-tree ok",
+            "write-tmp no",
+            "write-git no",
+        ],
+    );
+    assert_eq!(counts, Counts::default());
+}
+
+#[test]
+#[ignore = "bwrap が要る"]
+fn the_program_has_no_powers_and_nothing_inherited() {
+    let mut room = Room::new();
+    let pid = room.outside.id().to_string();
+    let (said, _) = room.probe(&["process".into(), pid]);
+    assert_lines(
+        &said,
+        &[
+            "fds 0 1 2",
+            "caps 0 no-new-privs 1",
+            "sudo no",
+            "signal-outside no",
+            "touch-first no",
+            "touch-own ok",
+            "processes 2",
+            "alive",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "bwrap が要る"]
+fn one_file_stops_at_its_size() {
+    let mut room = Room::new();
+    let (said, _) = room.probe(&["grow".into(), MAX_FILE.to_string()]);
+    assert_lines(
+        &said,
+        &[
+            "write-limit ok",
+            "write-over no",
+            "raise-limit no",
+            "core 0 0",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "bwrap が要る"]
+fn closing_control_removes_everything_in_the_box() {
+    let beat = |room: &Room| std::fs::read_to_string(room.dir.0.join("tree/beat")).ok();
+    let moves = |room: &Room| {
+        let before = beat(room);
+        std::thread::sleep(Duration::from_millis(500));
+        beat(room) != before
+    };
+    // 箱の外に残る `bwrap` が先に殺されても、同じ。
+    for kill_first in [false, true] {
+        let room = Room::new();
+        let (mut child, _relay, held) = room.start(&["linger".into()]);
+        assert!(wait(|| beat(&room).is_some()), "始まらない");
+        if kill_first {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(moves(&room), "もう止まっている");
+        drop(held);
+        if !kill_first {
+            let code = child.wait().unwrap().code();
+            assert_eq!(code, Some(CONTROL_CLOSED.into()));
+        }
+        assert!(wait(|| !moves(&room)), "箱の中に残っている");
+    }
 }
