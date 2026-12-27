@@ -2,8 +2,9 @@ name: Terminal
 
 # 作業場所で開くターミナル（#170）を、本物のシェルにつないでブラウザから使ってみる。PC と iPhone の大きさを、
 # Chrome と WebKit（Safari に近いもの）の両方で見る。台本は crates/deck-web/a11y-browser/terminal.mjs。
-# 画面の debug のビルドを作るので6分ほどかかる。ターミナルに触った PR でだけ回す。触る PR は少ないので、
-# Draft でも回す。必須のチェックではない。撮った写真は terminal-shots に残す。
+# 画面の debug のビルドを作るので6分ほどかかる。ターミナルに触った PR と、コマンドパレットに触った PR（パレットで
+# 打った文字がシェルに漏れないかを、ここで見る）でだけ回す。触る PR は少ないので、Draft でも回す。必須のチェック
+# ではない。撮った写真は terminal-shots に残す。
 on:
   workflow_dispatch:
   pull_request:
@@ -13,6 +14,8 @@ on:
       - crates/deck-web/src/terminal.rs
       - crates/deck-web/src/view/terminal.rs
       - crates/deck-web/src/view/session.rs
+      - crates/deck-web/src/palette.rs
+      - crates/deck-web/src/view/palette.rs
       - crates/deck-web/src/client/terminals.rs
       - crates/deck-web/style/400-terminal.css
       - crates/deck-web/build.sh
