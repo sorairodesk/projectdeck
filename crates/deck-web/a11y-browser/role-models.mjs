@@ -206,6 +206,13 @@ async function main() {
       await other.page.reload();
       await there.row.getByText("今は モデル sonnet（組み込みの既定）・推論の強さ high").waitFor();
       assert.equal(await chat.model.inputValue(), "haiku", "選んだ値は残る");
+      // 今の値を選ぶと保存は押せないので、「もう一度保存してください」を残さない。
+      await chat.model.selectOption("");
+      await chat.effort.selectOption("high");
+      await chat.row.getByText(/ほかの画面で変わっていた/).waitFor({ state: "detached" });
+      assert.ok(await chat.save.isDisabled());
+      await chat.model.selectOption("haiku");
+      await chat.effort.selectOption("");
 
       // 知らせたあとは、もう一度押すと保存できる。
       await chat.save.click();

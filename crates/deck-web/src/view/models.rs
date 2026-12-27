@@ -369,8 +369,9 @@ fn RoleRow(
                     </div>
                 })
             }}
+            // 選んでいる値がもう保存してある値なら、保存は押せない。「もう一度保存してください」も出さない。
             {move || {
-                error.get().map(|error| {
+                error.get().filter(|_| shown.get() != saved.get()).map(|error| {
                     view! { <Notice kind=NoticeKind::Error>{format!("保存できません：{error}")}</Notice> }
                 })
             }}
