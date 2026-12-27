@@ -50,10 +50,12 @@ async function main() {
   const base = `http://127.0.0.1:${web.address().port}`;
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
-  /// 看板を開き、#12 のカードの操作を出す。`queue` はキューの件（`null` ならなし）、`refuse` は外すのを断る回数、`slow` は外す
-  /// 返事までの間（ミリ秒）。
-  async function open({ mobile = false, theme = "dark", queue = ENTRY, refuse = 0, slow = 0 } = {}) {
+  /// 看板を開き、#12 のカードの操作を出す。`queue` はキューの件（`null` ならなし）、`refuse` は外すのを断る回数、`held`
+  /// なら、返事を `at.release()` まで待たせる。
+  async function open({ mobile = false, theme = "dark", queue = ENTRY, refuse = 0, held = false } = {}) {
     const now = { queue, refuse };
+    let release;
+    const free = held ? new Promise((done) => (release = done)) : undefined;
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
       isMobile: mobile,
@@ -80,7 +82,7 @@ async function main() {
     await page.route(/\/v2\/merge-queue(\/[^/]+\/remove)?$/, async (route) => {
       const { pathname } = new URL(route.request().url());
       sent.push(pathname);
-      await new Promise((done) => setTimeout(done, slow));
+      await free;
       if (pathname.endsWith("/remove") && now.refuse > 0) {
         now.refuse -= 1;
         return route.fulfill({ status: 409, json: { kind: "conflict", message: "GitHub が断った" } });
@@ -92,7 +94,7 @@ async function main() {
     const card = page.locator('[data-ui="work-card"]').filter({ has: page.locator(".issue", { hasText: /^#12$/ }) });
     await card.waitFor();
     await page.evaluate(() => document.fonts.ready);
-    const at = { page, errors, sent, now, card, mobile };
+    const at = { page, errors, sent, now, card, mobile, release };
     at.press = (locator) => (mobile ? locator.tap() : locator.click());
     at.show = () => (mobile ? card.getByRole("button", { name: "操作・詳細" }).tap() : card.hover());
     at.button = (name) => card.getByRole("button", { name, exact: true });
@@ -197,7 +199,7 @@ async function main() {
       assert.deepEqual(at.errors, []);
     },
     async "返事を待つ間に押しても、送るのは1回で、焦点も残る"() {
-      const at = await open({ slow: 1_000 });
+      const at = await open({ held: true });
       await at.show();
       await at.button("キューから外す").click();
       const go = at.button("外す");
@@ -207,6 +209,7 @@ async function main() {
       await go.dispatchEvent("click");
       await at.button("やめる").dispatchEvent("click");
       assert.ok(await go.evaluate((el) => el === document.activeElement || el.parentElement.contains(document.activeElement)), "送っている間に焦点が消えた");
+      at.release();
       await go.waitFor({ state: "detached" });
       assert.deepEqual(at.sent, ["/v2/merge-queue/mq1/remove"]);
       assert.deepEqual(at.errors, []);

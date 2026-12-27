@@ -362,14 +362,14 @@ pub fn QueueMoveButton(project: ProjectId, act: QueueMove) -> impl IntoView {
         }
     };
     let held = move || busy.get().then_some("true");
-    // 確かめの文は、焦点のある「やめる」の説明としても読み上げる。
+    // 確かめの文は、「やめる」（開いたときに焦点がある）と行うボタンの説明としても読み上げる。
     let ask = StoredValue::new(format!("{ui}-ask-{}", number));
     let described = move || asking.get().then(|| ask.get_value());
     view! {
         <span class="actions queue-move" data-ui=ui>
             {move || asking.get().then(|| view! {
                 <span class="weak queue-move-ask" id=ask.get_value()>{what.clone()}</span>
-                <button type="button" aria-disabled=held on:click=click_fn(confirm.clone())>{go}</button>
+                <button type="button" aria-disabled=held aria-describedby=ask.get_value() on:click=click_fn(confirm.clone())>{go}</button>
             })}
             <button type="button" aria-disabled=held aria-describedby=described on:click=click_fn(toggle)>
                 {move || if asking.get() { "やめる" } else { open }}
