@@ -69,8 +69,9 @@ struct PermissionBody: View {
             }
             if let note = buttons.note {
                 Text(note).font(.caption).foregroundStyle(Theme.red)
-            } else if !canAllow {
-                Text("内容の一部が省かれています。全体を表示できるまで許可できません。")
+            }
+            if !canAllow {
+                Text(buttons.allow ? "内容の一部が省かれています。全体を表示できるまで許可できません。" : "内容の一部が省かれています。")
                     .font(.caption)
                     .foregroundStyle(Theme.red)
             }

@@ -18,7 +18,7 @@ use deck_api::{
     AttentionStatus, ContentBlock, ConversationMessage, DeckEvent, Freshness, HostId, MessageRole,
     ObservationSource, OwnedProcess, Ownership, PERMISSION_WAIT_SECS, PermissionRequest, Provider,
     SessionId, SessionObservation, SessionState, TextBlock, TimeoutDefault, Timestamp, Truncation,
-    TurnFinished, TurnId, Usage,
+    TurnFinished, TurnId, Usage, attention_groups::REDACTED_HEAD, private_key_header, unseen_char,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -2020,6 +2020,9 @@ const CARD_BODY_CHARS: usize = 20_000;
 /// 本文の前に置く1行（場所・理由）の長さの上限（文字）。
 const CARD_LINE_CHARS: usize = 4_000;
 
+/// 理由の行の頭。Deck の説明と取り違えないよう、だれの言い分かを書く。
+const REASON_LABEL: &str = "Codex の説明";
+
 /// 確認のカードに出す文。
 struct CardText {
     text: String,
@@ -2035,26 +2038,32 @@ impl CardText {
         let mut text = String::new();
         let mut omitted = 0;
         let mut line = |label: &str, value: &str| {
-            let value: String = value.chars().map(visible).collect();
-            let kept = keep(&value, CARD_LINE_CHARS);
-            omitted += value.len() - kept.len();
-            let more = if kept.len() < value.len() { "…" } else { "" };
-            text += &format!("({label}: {kept}{more})\n");
+            let part = Part::new(value, CARD_LINE_CHARS, visible);
+            omitted += part.omitted;
+            let more = part.omitted_mark("…", "…");
+            text += &format!("({label}: {}{more})\n", part.text);
         };
         if let Some(cwd) = cwd {
             line("cwd", cwd);
         }
         let unreadable = reason.is_some_and(|reason| !reason.is_string());
         if unreadable {
-            line("理由", "Deck には読めない形で届いた");
+            line(REASON_LABEL, "Deck には読めない形で届いた");
         } else if let Some(reason) = reason.and_then(Value::as_str)
             && !reason.trim().is_empty()
         {
-            line("理由", reason);
+            line(REASON_LABEL, reason);
         }
-        let kept = keep(body, CARD_BODY_CHARS);
-        omitted += body.len() - kept.len();
-        text += kept;
+        let part = Part::new(body, CARD_BODY_CHARS, |c| match c {
+            '\n' | '\t' => c.to_string(),
+            c => visible(c),
+        });
+        omitted += part.omitted;
+        text += &part.text;
+        text += part.omitted_mark(
+            "\n（長いので、ここから先は省いた）",
+            "\n（秘密鍵の形があるので、ここから先は省いた）",
+        );
         let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let truncation = (omitted > 0).then(|| Truncation {
             shown_chars: number(text.chars().count()),
@@ -2073,21 +2082,62 @@ impl CardText {
     }
 }
 
-/// 改行などの制御文字を、見える形にする。
+/// カードの1つの欄。
+struct Part {
+    text: String,
+    /// 省いた大きさ（バイト）。
+    omitted: usize,
+    has_key: bool,
+}
+
+impl Part {
+    /// 秘密鍵の頭の行があれば、そこから先は出さずに省いた扱いにする。残すと、サービスの伏字が後ろの欄まで消し、
+    /// 答える人に見えないコマンドを許可できてしまう。
+    fn new(value: &str, max: usize, show: impl Fn(char) -> String) -> Self {
+        let kept = keep(value, max);
+        let mut text: String = kept.chars().map(show).collect();
+        let mut omitted = value.len() - kept.len();
+        let key = private_key_header(&text, 0);
+        if let Some(at) = key {
+            omitted += text.len() - at;
+            text.truncate(at);
+            text += &format!("{REDACTED_HEAD}: 秘密鍵]");
+        }
+        Self {
+            text,
+            omitted,
+            has_key: key.is_some(),
+        }
+    }
+
+    fn omitted_mark(&self, long: &'static str, key: &'static str) -> &'static str {
+        match self {
+            Part { has_key: true, .. } => key,
+            Part { omitted: 0, .. } => "",
+            _ => long,
+        }
+    }
+}
+
+/// 見えない文字を、見える形にする。
 fn visible(c: char) -> String {
-    if c.is_control() {
+    if unseen_char(c) {
         c.escape_default().to_string()
     } else {
         c.to_string()
     }
 }
 
-/// `max` 文字までの頭の部分。空白の所で切る（鍵の途中で切ると、残りが鍵の形でなくなり、伏せられない）。
+/// `max` 文字までの頭の部分。空白か ASCII でない文字の後ろで切る（鍵の途中で切ると、残りが鍵の形でなくなり、
+/// 伏せられない。鍵の形は ASCII だけ）。
 fn keep(text: &str, max: usize) -> &str {
-    match text.char_indices().nth(max) {
-        None => text,
-        Some((end, _)) => &text[..text[..end].rfind(char::is_whitespace).unwrap_or(0)],
-    }
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        return text;
+    };
+    let cut = text[..end]
+        .char_indices()
+        .rfind(|(_, c)| c.is_whitespace() || !c.is_ascii());
+    &text[..cut.map_or(0, |(at, c)| at + c.len_utf8())]
 }
 
 fn fingerprint(parts: &[&str]) -> String {

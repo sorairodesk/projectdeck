@@ -205,6 +205,39 @@ pub mod approval_kinds {
     pub const DELIVERY_UNKNOWN: &str = "delivery_unknown";
 }
 
+/// 秘密鍵の頭の行の部品。この表で自分を見つけないよう、分けて持つ。
+pub const KEY_DASHES: &str = "-----";
+/// 頭の行の、はじめのダッシュのあと。
+pub const KEY_BEGIN: &str = "BEGIN";
+/// 頭の行の、終わりのダッシュの前。
+pub const KEY_KIND: &str = "PRIVATE KEY";
+
+/// `from` 以降で最初の、秘密鍵の頭の行の位置。サービスは、ここから終わりの行（なければ文の終わり）までを伏せる。
+/// カードの文を組む側も同じものを見て、伏せて見えなくなる所のある確認を許可させない（#2177）。
+pub fn private_key_header(text: &str, from: usize) -> Option<usize> {
+    let begin = format!("{KEY_DASHES}{KEY_BEGIN}");
+    let mut search = from;
+    while let Some(found) = text[search..].find(&begin) {
+        let at = search + found;
+        let line_end = text[at..].find('\n').map_or(text.len(), |end| at + end);
+        if text[at..line_end].contains(&format!("{KEY_KIND}{KEY_DASHES}")) {
+            return Some(at);
+        }
+        // この行の後ろのほうにも、頭の行の終わりはない（1つずつ見直すと、長い行で時間がかかる）。
+        search = line_end;
+    }
+    None
+}
+
+/// 表示を書き換えられるか、画面で見えない文字（制御文字、行の区切り、文字の向きを変えるもの、幅のないもの）。
+/// カードの文と CLI は、逃がした形で見せる。
+pub fn unseen_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

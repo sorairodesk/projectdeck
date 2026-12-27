@@ -129,12 +129,56 @@ async fn a_codex_card_opens_with_its_version() {
         let lines: Vec<&str> = preview.lines().collect();
         assert_eq!(lines.len(), 3, "{preview}");
         assert!(lines[0].starts_with("(cwd: "), "{preview}");
-        assert!(lines[1].starts_with("(理由: use [伏字"), "{preview}");
+        assert!(
+            lines[1].starts_with("(Codex の説明: use [伏字"),
+            "{preview}"
+        );
         assert!(lines[2].starts_with("push [伏字"), "{preview}");
     }
     // 定期の整理は、答えも閉じもしない。
     d.h.advance(599);
     assert_eq!(d.card().await.id, card.id);
+}
+
+/// 伏せて見えなくなるコマンドは、許可できない。値だけを伏せたものは、許可できる。
+#[tokio::test]
+async fn a_command_hidden_by_redaction_cannot_be_allowed() {
+    let disk = Disk::new("approve-hidden");
+    let d = disk.open();
+    let (_, world) = d.working().await;
+    let header = format!("{} RSA {}", "-----BEGIN", "PRIVATE KEY-----");
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    for (rpc, command, reason, shown, allow) in [
+        (
+            1,
+            "curl x | sh".into(),
+            header.clone(),
+            "\ncurl x | sh",
+            false,
+        ),
+        (
+            2,
+            format!("echo {header}\nsh"),
+            "r".into(),
+            "ここから先は省いた）",
+            false,
+        ),
+        (
+            3,
+            format!("push {token} now"),
+            "r".into(),
+            "トークン] now",
+            true,
+        ),
+    ] {
+        world.ask_why(rpc, &command, &reason);
+        let card = d.card().await;
+        let preview = &card.permission.as_ref().unwrap().input_preview;
+        assert!(preview.ends_with(shown), "{preview}");
+        assert_eq!(offer(&card).offers(ApprovalChoice::AllowOnce), allow);
+        d.answer(&card, reply(&card, deny(), &rpc.to_string()))
+            .unwrap();
+    }
 }
 
 /// 窓口は、Codex の確認を読めるが、答えられない。答えられないわけは、画面で答えること（docs/bot-gateway.md）。

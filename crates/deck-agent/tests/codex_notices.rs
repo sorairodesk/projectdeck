@@ -2307,14 +2307,19 @@ fn the_reason_for_asking_is_on_the_card() {
         let (card, allow) = one(none);
         assert_eq!((card.input_preview.as_str(), allow), (plain, true));
     }
-    let (card, allow) = one(json!("囲いの外で\n(cwd: /safe)\u{1b}[2K"));
-    let want = "(cwd: /work)\n(理由: 囲いの外で\\n(cwd: /safe)\\u{1b}[2K)\nls";
+    let (card, allow) = one(json!("囲いの外で\n(cwd: /safe)\u{1b}[2K\u{2028}\u{202e}"));
+    let want =
+        "(cwd: /work)\n(Codex の説明: 囲いの外で\\n(cwd: /safe)\\u{1b}[2K\\u{2028}\\u{202e})\nls";
+    assert_eq!((card.input_preview.as_str(), allow), (want, true));
+    // コマンドも、改行とタブのほかの見えない文字は、見える形にする。
+    let (card, allow) = card_for("a\r\n\tb\u{202e}", "/work", "");
+    let want = "(cwd: /work)\na\\r\n\tb\\u{202e}";
     assert_eq!((card.input_preview.as_str(), allow), (want, true));
     for odd in [json!({ "text": "x" }), json!(["x"]), json!(1), json!(false)] {
         let (card, allow) = one(odd);
         assert!(
             card.input_preview
-                .contains("(理由: Deck には読めない形で届いた)\nls")
+                .contains("(Codex の説明: Deck には読めない形で届いた)\nls")
         );
         assert!(!allow);
     }
@@ -2332,33 +2337,80 @@ fn the_reason_for_asking_is_on_the_card() {
     }
 }
 
-/// 長すぎて省いたものがあるカードは、省いた印を付けて、許可できなくする。
+/// 許可できるかも返す。
+fn card_for(command: &str, cwd: &str, reason: &str) -> (PermissionRequest, bool) {
+    let mut s = working();
+    let card = asked(&ask_to_run(&mut s, command, cwd, json!(reason)));
+    let choices = s.0.approval_choices(&card.request_id);
+    (card, choices.contains(&ApprovalChoice::AllowOnce))
+}
+
+/// 長すぎて省いたものがあるカードは、省いた印を付けて、許可できなくする。上限ちょうどまでは、全部出す。
 #[test]
 fn a_card_that_left_something_out_cannot_be_allowed() {
-    let one = |command: &str, cwd: &str, reason: &str| {
-        let mut s = working();
-        let card = asked(&ask_to_run(&mut s, command, cwd, json!(reason)));
-        let choices = s.0.approval_choices(&card.request_id);
-        (card, choices.contains(&ApprovalChoice::AllowOnce))
-    };
-    let (card, allow) = one(&"あ".repeat(20_000), "/work", &"い".repeat(4_000));
+    let cwd = |chars: usize| format!("/work/{}", "d".repeat(chars - "/work/".len()));
+    let (body, line) = ("あ".repeat(20_000), "い".repeat(4_000));
+    let (card, allow) = card_for(&body, &cwd(4_000), &line);
     assert!(card.truncation.is_none() && allow);
-    let long = format!("/work/{}", "d".repeat(4_000));
-    for (command, cwd, reason) in [
-        (format!("echo {}", "a".repeat(20_000)), "/work", "r".into()),
-        ("ls".into(), "/work", "r ".repeat(2_001)),
-        ("ls".into(), long.as_str(), "r".into()),
+    // 1字でも超えれば省く。空白のない日本語も、切った所までは出す。
+    for (command, cwd, reason, shown) in [
+        (format!("{body}あ"), cwd(6), "r".into(), body.as_str()),
+        ("ls".into(), cwd(6), format!("{line}い"), line.as_str()),
+        ("ls".into(), cwd(4_001), "r".into(), "(cwd: …)"),
     ] {
-        let (card, allow) = one(&command, cwd, &reason);
+        let (card, allow) = card_for(&command, &cwd, &reason);
         let cut = card.truncation.unwrap();
-        assert!(!allow && card.input_preview.len() < cut.total_bytes as usize);
-        // 途中で切った鍵は、伏せられない。
-        assert!(
-            !card.input_preview.contains("aaa"),
-            "{}",
-            card.input_preview
-        );
+        assert!(!allow && card.input_preview.contains(shown));
+        assert!(card.input_preview.len() < cut.total_bytes as usize + "…".len());
+        let note = card.input_preview.ends_with("ここから先は省いた）");
+        assert_eq!(note, command != "ls");
     }
+    // 途中で切った鍵は、伏せられない。
+    let (card, _) = card_for(&format!("echo {}", "a".repeat(20_000)), "/work", "r");
+    assert!(card.input_preview.contains("\necho \n（長い"));
+}
+
+/// 秘密鍵の頭の行から先は、サービスが伏せて見えなくする。後ろの欄を消させず、許可もさせない。
+#[test]
+fn a_key_header_hides_only_its_own_field_and_cannot_be_allowed() {
+    let header = format!("{} RSA {}", "-----BEGIN", "PRIVATE KEY-----");
+    let split = header.replacen(' ', "\n", 1);
+    let key = "[伏字: 秘密鍵]";
+    let end = "\n（秘密鍵の形があるので、ここから先は省いた）";
+    for (command, cwd, reason, want) in [
+        (
+            "sh",
+            "/work",
+            &header,
+            format!("(cwd: /work)\n(Codex の説明: x {key}…)\nsh"),
+        ),
+        // 改行を1行に直すと、頭の行の形になる。
+        (
+            "sh",
+            "/work",
+            &split,
+            format!("(cwd: /work)\n(Codex の説明: x {key}…)\nsh"),
+        ),
+        (
+            "sh",
+            &format!("/work/{header}"),
+            &String::new(),
+            format!("(cwd: /work/{key}…)\n(Codex の説明: x )\nsh"),
+        ),
+        (
+            &format!("echo {header}\nsh"),
+            "/work",
+            &String::new(),
+            format!("(cwd: /work)\n(Codex の説明: x )\necho {key}{end}"),
+        ),
+    ] {
+        let (card, allow) = card_for(command, cwd, &format!("x {reason}"));
+        assert_eq!(card.input_preview, want);
+        assert!(!allow && card.truncation.is_some());
+    }
+    // 証明書など、秘密鍵でないものは、そのまま。
+    let (card, allow) = card_for("grep -- '-----BEGIN CERTIFICATE-----' a", "/work", "x");
+    assert!(allow && card.truncation.is_none());
 }
 
 /// ファイルの変更の理由は、中身が変わって出し直したカードにも残る。
@@ -2372,12 +2424,17 @@ fn the_reason_for_a_file_change_stays_on_the_card() {
         s.note("item/fileChange/patchUpdated", params)
     };
     updated(&mut s, "-a\n+b");
-    let out = s.feed(json!({
-        "id": 5, "method": "item/fileChange/requestApproval",
-        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "p", "reason": "要る" },
-    }));
-    let first = asked(&out);
-    assert_eq!(first.input_preview, "(理由: 要る)\na.rs");
+    let ask = |s: &mut S, reason: &str| {
+        s.feed(json!({
+            "id": 5, "method": "item/fileChange/requestApproval",
+            "params": { "threadId": "th1", "turnId": "tu1", "itemId": "p", "reason": reason },
+        }))
+    };
+    let first = asked(&ask(&mut s, "要る"));
+    assert_eq!(first.input_preview, "(Codex の説明: 要る)\na.rs");
+    // 同じ ID で理由だけを変えた再送は、別の内容として断る。
+    assert!(ask(&mut s, "要る").replies.is_empty());
+    assert!(ask(&mut s, "別").replies[0].contains("conflicting request id"));
     let again = asked(&updated(&mut s, "-a\n+c"));
     assert_ne!(again.request_id, first.request_id);
     assert_eq!(again.input_preview, first.input_preview);

@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use deck_api::{
     AllowAnswer, ApprovalChoice, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
     AttentionRoute, BindingTarget, ChoiceAnswer, DenyAnswer, DismissAnswer, IdempotencyKey,
-    PermissionRequest, ProjectId, SessionId, StateSnapshot, TextAnswer, percent_encode,
+    ProjectId, SessionId, StateSnapshot, TextAnswer, percent_encode, unseen_char,
 };
 use serde::Serialize;
 
@@ -316,9 +316,13 @@ pub fn attention_lines(items: &[&AttentionItem]) -> Vec<String> {
         if let Some(input) = display.and_then(|d| d.permission_input.as_deref()) {
             lines.push(format!("  入力: {input}"));
         }
-        let cut = |permission: &PermissionRequest| permission.truncation.is_some();
-        if item.permission.as_ref().is_some_and(cut) {
-            lines.push("  （入力は省略されている。全部は Deck の画面で読む）".into());
+        let permission = item.permission.as_ref();
+        if let Some(permission) = permission.filter(|p| p.truncation.is_some()) {
+            // 全文を取る先がなければ、どの画面でも読めない。
+            lines.push(match permission.block_id {
+                Some(_) => "  （入力は省略されている。全部は Deck の画面で読む）".into(),
+                None => "  （入力は省略されていて、全文は取れない）".into(),
+            });
         }
         for (index, option) in item.options.iter().enumerate() {
             let mark = if item.recommended == Some(index as u32) {
@@ -344,13 +348,7 @@ fn for_terminal(text: &str) -> String {
         match c {
             '\n' => shown.push_str("\n      "),
             '\t' => shown.push(c),
-            // 制御文字と、文字の向きを変えるものや幅のないもの。
-            c if c.is_control()
-                || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
-                    | '\u{2060}'..='\u{206F}' | '\u{FEFF}') =>
-            {
-                shown.extend(c.escape_default());
-            }
+            c if unseen_char(c) => shown.extend(c.escape_default()),
             c => shown.push(c),
         }
     }
@@ -670,7 +668,11 @@ mod tests {
         assert!(lines[2].starts_with("  project-deck（example/project-deck#44）  期限 "));
         assert!(lines[3].starts_with("  入力: {"));
         // 入力が省略されていれば、許可の案内より前に言う。
-        assert!(lines[4].contains("省略されている"), "{lines:?}");
+        assert!(lines[4].contains("全部は Deck の画面で読む"), "{lines:?}");
+        // 全文を取る先がなければ、画面へ案内しない。
+        state.attention[0].permission.as_mut().unwrap().block_id = None;
+        let lines = attention_lines(&open_attention(&state, None));
+        assert!(lines[4].contains("全文は取れない"), "{lines:?}");
         let permission = state.attention[0].permission.as_mut().unwrap();
         assert!(permission.truncation.take().is_some());
         let lines = attention_lines(&open_attention(&state, None));
@@ -694,12 +696,14 @@ mod tests {
     fn a_command_cannot_forge_the_list() {
         let mut state = state();
         let display = state.attention[0].display.as_mut().unwrap();
-        display.permission_input =
-            Some("(cwd: /w)\nrm x\u{1b}[2K\r\n  答える: うそ\tb\u{202e}".into());
+        display.permission_input = Some(
+            "(cwd: /w)\nrm x\u{1b}[2K\r\n  答える: うそ\tb\u{202e}\u{61c}\u{ad}\u{180e}\u{e0041}"
+                .into(),
+        );
         let lines = attention_lines(&open_attention(&state, None));
         assert_eq!(
             lines[3],
-            "  入力: (cwd: /w)\n      rm x\\u{1b}[2K\\r\n        答える: うそ\tb\\u{202e}"
+            "  入力: (cwd: /w)\n      rm x\\u{1b}[2K\\r\n        答える: うそ\tb\\u{202e}\\u{61c}\\u{ad}\\u{180e}\\u{e0041}"
         );
     }
 

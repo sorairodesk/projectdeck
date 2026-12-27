@@ -37,6 +37,7 @@ use deck_api::{
     AttentionItem, ContentBlock, ConversationMessage, DeckEvent, DiffFile, DiffLineKind, SessionId,
     SessionState, TraceSpan, TurnId,
 };
+use deck_api::{KEY_BEGIN, KEY_DASHES, KEY_KIND, private_key_header as key_header};
 
 /// 秘密の形の1つ。
 struct Secret {
@@ -131,11 +132,8 @@ const SECRETS: [Secret; 9] = [
     },
 ];
 
-/// 秘密鍵の頭と終わり。この表で自分を見つけないよう、分けて持つ。
-const KEY_DASHES: &str = "-----";
-const KEY_BEGIN: &str = "BEGIN";
+/// 秘密鍵の終わりの行の語。頭の行の部品は `deck-api` にある。
 const KEY_END_WORD: &str = "END";
-const KEY_KIND: &str = "PRIVATE KEY";
 pub(crate) const PRIVATE_KEY: &str = "秘密鍵";
 
 /// 伏せたものの種類ごとの件数。値は持たない。
@@ -183,21 +181,6 @@ fn mask(kind: &str) -> String {
 /// 伏字の表示マーカー（種類つき）。パックの置換箇所の記録に使う。
 pub(crate) fn mask_text(kind: &str) -> String {
     mask(kind)
-}
-
-fn key_header(text: &str, from: usize) -> Option<usize> {
-    let begin = format!("{KEY_DASHES}{KEY_BEGIN}");
-    let mut search = from;
-    while let Some(found) = text[search..].find(&begin) {
-        let at = search + found;
-        let line_end = text[at..].find('\n').map_or(text.len(), |end| at + end);
-        if text[at..line_end].contains(&format!("{KEY_KIND}{KEY_DASHES}")) {
-            return Some(at);
-        }
-        // この行の後ろのほうにも、頭の行の終わりはない（1つずつ見直すと、長い行で時間がかかる）。
-        search = line_end;
-    }
-    None
 }
 
 /// 秘密鍵の範囲。終わりの行がなければ文の終わりまで。
