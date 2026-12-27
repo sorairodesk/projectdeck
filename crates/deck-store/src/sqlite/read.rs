@@ -324,7 +324,7 @@ pub(super) fn session(c: &Connection, rev: Rev) -> Result<AgentSession, StoreErr
 }
 
 /// セッションの版 `rev` の列だけ（再起動のあとの扱いは埋めない）。
-fn session_version(c: &Connection, rev: Rev) -> Result<AgentSession, StoreError> {
+pub(super) fn session_version(c: &Connection, rev: Rev) -> Result<AgentSession, StoreError> {
     one(
         c,
         "SELECT * FROM session_versions WHERE rev = ?1",
@@ -432,23 +432,24 @@ fn latest_restart_handlings(
 }
 
 /// 今のセッション。観測の時刻は `observe` で書き換えた値にする。
-pub(super) fn current_sessions(c: &Connection) -> Result<Vec<AgentSession>, StoreError> {
+pub(super) fn current_sessions(
+    c: &Connection,
+    versions: impl FnOnce(Vec<Rev>) -> Result<Vec<AgentSession>, StoreError>,
+) -> Result<Vec<AgentSession>, StoreError> {
     let current = many(
         c,
         "SELECT rev, observed_at, observed_source FROM sessions ORDER BY rev",
         [],
         |row| Ok((Rev(row.get("rev")?), observation(row)?)),
     )?;
+    let (revs, observed): (Vec<_>, Vec<_>) = current.into_iter().unzip();
     let mut handlings = latest_restart_handlings(c)?;
-    current
-        .into_iter()
-        .map(|(rev, observed)| {
-            let mut session = session_version(c, rev)?;
-            session.observed = observed;
-            session.restart_handling = handlings.remove(&session.id);
-            Ok(session)
-        })
-        .collect()
+    let mut sessions = versions(revs)?;
+    for (session, observed) in sessions.iter_mut().zip(observed) {
+        session.observed = observed;
+        session.restart_handling = handlings.remove(&session.id);
+    }
+    Ok(sessions)
 }
 
 pub(super) fn binding(row: &Row<'_>) -> Result<WorkBinding, StoreError> {

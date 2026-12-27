@@ -678,6 +678,79 @@ fn assert_timed(store: &dyn DeckStore) {
     assert_eq!(reversal.until, Some(at(9)));
 }
 
+/// 読んだ版を覚えていても、いま開いた保存と同じ状態を、同じ並びで返す（#2451）。ほかの接続が書いた分も入る。
+#[test]
+fn remembered_versions_read_the_same_as_a_fresh_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SqliteStore::open(location(dir.path())).unwrap();
+    let (mut store, mut other) = (open(), open());
+    let work = |issue: u32, title: &str| {
+        DeckEvent::WorkUpdated(WorkSummary {
+            outside_author: None,
+            triage: None,
+            work: WorkRef {
+                issue: IssueNumber(issue),
+                ..work_ref()
+            },
+            title: title.into(),
+            column: Column::Idea,
+            priority: None,
+            tags: vec![Tag(title.into())],
+            pr: None,
+            updated_at: Some(at(1)),
+        })
+    };
+    let agent = |id: &str, state| {
+        let mut session = session(id, Ownership::Owned(OwnedProcess { pid: 1 }));
+        session.state = state;
+        DeckEvent::SessionUpdated(session)
+    };
+    let steps = [
+        vec![
+            work(1, "a"),
+            work(2, "b"),
+            track_with("t1", &[1]),
+            agent("s1", SessionState::Idle),
+        ],
+        vec![track_with("t2", &[2]), agent("s1", SessionState::Working)],
+        // 前に読んだものを変える。並びは、Track は最初に作った順、作業は変わった順。
+        vec![track_with("t1", &[1, 3]), work(1, "c")],
+        vec![archived_track("t1", &[1, 3])],
+        vec![track_with("t3", &[1]), agent("s2", SessionState::Working)],
+        // しまった Track を戻すと、元の場所に戻る。
+        vec![track_with("t1", &[3]), agent("s1", SessionState::Done)],
+        vec![],
+    ];
+    for (step, events) in steps.into_iter().enumerate() {
+        let writer = match step % 2 {
+            0 => &mut store,
+            _ => &mut other,
+        };
+        writer.commit(at(step as i64), events).unwrap();
+        writer
+            .observe(
+                &SessionId("s1".into()),
+                SessionObservation {
+                    at: at(step as i64),
+                    source: ObservationSource::AgentsCli,
+                },
+            )
+            .unwrap();
+        let newest = open();
+        let fresh = newest.state().unwrap();
+        for store in [&store, &other] {
+            assert_eq!(store.state().unwrap(), fresh, "{step}");
+            for session in &fresh.sessions {
+                let at = |store: &SqliteStore| store.session_moved_at(&session.id, fresh.rev);
+                assert_eq!(at(store), at(&newest), "{step}");
+            }
+        }
+    }
+    let state = store.state().unwrap();
+    let ids: Vec<&str> = state.tracks.iter().map(|t| t.id.0.as_str()).collect();
+    assert_eq!(ids, ["t1", "t2", "t3"]);
+}
+
 #[test]
 fn unknown_timeout_and_resolution_values_do_not_break_the_state() {
     let dir = tempfile::tempdir().unwrap();

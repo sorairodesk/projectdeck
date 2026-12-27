@@ -346,7 +346,8 @@ impl Service {
             if track.column != Column::Idea {
                 return Err(conflict("もう Idea の列にないので、答えは書かない"));
             }
-            let held = super::tracks::card_idea(track, &state.works, self.clock.now())
+            let works = super::tracks::WorkIndex::of(&state.works);
+            let held = super::tracks::card_idea(track, &works, self.clock.now())
                 .is_some_and(|idea| idea.held_until.is_some());
             if held {
                 return Err(conflict(
@@ -415,10 +416,11 @@ impl Service {
                 .iter()
                 .filter(|t| &t.project == project && t.archived_at.is_none())
         };
+        let works = super::tracks::WorkIndex::of(&state.works);
         let mut targets: Vec<Target> = tracks()
             .filter(|track| track.column == Column::Idea)
             .filter(|track| {
-                !super::tracks::card_idea(track, &state.works, now)
+                !super::tracks::card_idea(track, &works, now)
                     .is_some_and(|idea| idea.held_until.is_some())
             })
             .filter_map(|track| target(track, &state))
