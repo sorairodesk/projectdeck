@@ -27,7 +27,7 @@
 //! 不具合の Issue を作る。動いている版のリポジトリを持つ企画があるときだけ出す。
 //! `collect_release_material`（`service/release_candidate.rs`、#252）は、main へ入れる前の材料を集めて利用者に聞くよう
 //! 頼むだけで、答えることも PR を作ることもできない。マージキューを設定したリポジトリがあるときだけ出す。
-//! `enqueue_pr`（マージキューに入れる）は merge と本番投入の承認になるので、企画の設定は見ず、config.json の
+//! `enqueue_pr`（マージキューに入れる）は merge 先への merge の承認になるので、企画の設定は見ず、config.json の
 //! `merge_queue` の `dot_enqueue` が `auto` でなければ開く。承認の設定を
 //! 変えるツールと、判断待ちに答えるツールは出さない。
 //!

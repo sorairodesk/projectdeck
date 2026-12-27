@@ -86,7 +86,7 @@ pub(super) enum DotWrite {
         session: SessionId,
         text: String,
     },
-    /// マージキューに入れる。merge と本番投入の承認になるので、`merge_queue` の `dot_enqueue` が `auto`
+    /// マージキューに入れる。merge 先への merge の承認になるので、`merge_queue` の `dot_enqueue` が `auto`
     /// でなければ承認を挟む。
     EnqueuePr {
         project: ProjectId,
@@ -163,7 +163,7 @@ pub(super) enum Gate {
     /// Issue を作るのは、企画の「Idea から Issue を作るときの設定」を見る（保存していなければ手動）。
     /// 画面で Idea から Issue を作るときと同じ設定にそろえる。
     IdeaIssue,
-    /// マージキューに入れる（merge と本番投入の承認になる）。企画の承認の設定は見ず、`merge_queue` の
+    /// マージキューに入れる（merge 先への merge の承認になる）。企画の承認の設定は見ず、`merge_queue` の
     /// `dot_enqueue` が `auto` のときだけ承認を挟まない。
     Enqueue {
         auto: bool,
@@ -1376,10 +1376,11 @@ impl Service {
                 check_scope(scope, &project)?;
                 let pr = GitHubItem::new(parse_repo(&args.repo)?, IssueNumber(args.number));
                 // 設定にないリポジトリは、承認を頼む前に断る。
-                let auto = self.queue_config(&project, &pr)?.dot_enqueue_auto;
+                let config = self.queue_config(&project, &pr)?;
+                let (auto, base) = (config.dot_enqueue_auto, &config.base);
                 Ok(Resolved::Write {
                     ask: format!(
-                        "bot が {pr} をマージキューに入れようとしています。許可すると、順番が来て CI が通ったときに merge し、設定があれば本番にも入れます"
+                        "bot が {pr} をマージキューに入れようとしています。許可すると、検査が通ったときに {base} に merge します"
                     ),
                     gate: Gate::Enqueue { auto },
                     projects: None,
