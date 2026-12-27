@@ -1,5 +1,10 @@
 //! 名前を引いた結果のうち、つないでよいアドレスの見分け。
 
+//!
+//! 範囲で見分けるので、家や会社の機器が持つグローバルなアドレスは、IPv6 で、この PC と同じ /64 のものしか
+//! 断れない（[`is_near`]）。同じ家の別の区切りの機器と、グローバルな IPv4 を持つ機器は通る。届くのは、一覧の
+//! 名前の答えを偽れる相手がいるときだけ。
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// インターネットの普通の相手か。PC 自身・LAN・Tailscale・予約の範囲は、どれも偽。
@@ -9,6 +14,22 @@ pub fn is_public(address: IpAddr) -> bool {
         // v4 を写した v6 は、つなぐ先が中の v4 になる。
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(|| public_v6(v6), public_v4),
     }
+}
+
+/// この PC（`own`）自身か、同じ LAN の機器か。IPv6 の LAN は、ふつう /64 で区切る。
+pub fn is_near(address: IpAddr, own: &[Ipv6Addr]) -> bool {
+    let network = |v6: &Ipv6Addr| v6.to_bits() >> 64;
+    matches!(address, IpAddr::V6(v6) if own.iter().any(|own| network(own) == network(&v6)))
+}
+
+/// この PC の IPv6 のアドレス。IPv6 を使わない PC では空。
+pub fn own_v6() -> Vec<Ipv6Addr> {
+    // 1行に1つで、先頭がアドレス（区切りのない16進）。
+    let list = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+    list.lines()
+        .filter_map(|line| u128::from_str_radix(line.split(' ').next()?, 16).ok())
+        .map(Ipv6Addr::from_bits)
+        .collect()
 }
 
 /// 断る範囲（始まり、長さ）。
@@ -65,7 +86,7 @@ mod tests {
         all(
             "0.0.0.0 0.255.255.255 10.0.0.0 10.255.255.255 100.64.0.0 100.127.255.255 127.0.0.1 127.255.255.255 \
              169.254.0.0 169.254.169.254 172.16.0.0 172.31.255.255 192.168.0.0 192.168.255.255 224.0.0.1 \
-             239.255.255.255 240.0.0.1 255.255.255.255 192.0.0.1 192.0.2.1 198.18.0.1 198.19.255.255 \
+             239.255.255.255 240.0.0.1 255.255.255.255 192.0.0.1 192.0.2.1 192.88.99.1 198.18.0.1 198.19.255.255 \
              198.51.100.1 203.0.113.1",
             false,
         );
@@ -88,5 +109,23 @@ mod tests {
             "2606:4700::1111 2001:4860:4860::8888 2a00::1 ::ffff:1.1.1.1",
             true,
         );
+    }
+
+    #[test]
+    fn the_same_network_as_this_machine_is_near() {
+        let own = ["2400:1:2:3::5".parse().unwrap()];
+        let near = |a: &str| is_near(a.parse().unwrap(), &own);
+        assert!(near("2400:1:2:3::5"));
+        assert!(near("2400:1:2:3:ffff::1"));
+        assert!(!near("2400:1:2:4::5"));
+        assert!(!near("1.1.1.1"));
+    }
+
+    #[test]
+    fn the_addresses_of_this_machine_are_read() {
+        // IPv6 を使わない PC では試せない。
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            assert!(own_v6().contains(&Ipv6Addr::LOCALHOST));
+        }
     }
 }

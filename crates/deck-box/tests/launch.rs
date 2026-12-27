@@ -161,6 +161,27 @@ fn it_ends_as_soon_as_control_closes() {
 }
 
 #[test]
+fn the_program_cannot_touch_the_launcher() {
+    let bench = Bench::new();
+    // `exe` を読む許しは、`ptrace` と同じ決まり。親（`$PPID`）が起動役で、`$$` は動かす物の1つ。
+    let script =
+        r#"for p in $PPID $$; do readlink "/proc/$p/exe" >/dev/null && echo yes || echo no; done"#;
+    let inner = bench.init(script);
+    // 管理者として試すときは、何にでも触れる権限を先に外す。
+    let mut command = support::clean("/bin/sh");
+    command.args([
+        "-c",
+        r#"[ "$(id -u)" = 0 ] && exec setpriv --bounding-set -sys_ptrace "$@"; exec "$@""#,
+        "sh",
+    ]);
+    command.arg(inner.get_program()).args(inner.get_args());
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    let (child, _listener, _held) = bench.start(&mut command);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(text(&out.stdout), "no\nyes");
+}
+
+#[test]
 fn files_stop_at_the_size_and_no_core_is_left() {
     let bench = Bench::new();
     let file = bench.path("file");

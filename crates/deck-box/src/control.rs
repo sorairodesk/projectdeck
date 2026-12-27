@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::net::sockopt::socket_acceptconn;
+use rustix::process::geteuid;
 
 use crate::fds::receive;
 
@@ -31,9 +33,14 @@ pub struct Held {
 impl Control {
     /// `path` に作って待つ。箱を起こす前に呼ぶ。
     ///
-    /// 先につないだものを箱とみなすので、`path` は、本人だけが入れて、どの箱にも見せないフォルダに置く。
+    /// 先につないだものを箱とみなすので、置くフォルダは、本人の物で、ほかの人に何も許さない（0700）ものに限る。
+    /// どの箱にも見せないこと（これは確かめない）。
     pub fn listen(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
+        let folder = fs::metadata(path.parent().unwrap_or(&path))?;
+        if folder.uid() != geteuid().as_raw() || folder.mode() & 0o077 != 0 {
+            return Err(io::Error::other("本人だけが入れるフォルダではない"));
+        }
         let listener = UnixListener::bind(&path)?;
         Ok(Self { listener, path })
     }
@@ -88,6 +95,7 @@ mod tests {
     use std::io::Write;
     use std::net::{TcpStream, UdpSocket};
     use std::os::fd::BorrowedFd;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
@@ -95,16 +103,28 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(20);
 
-    fn control() -> Control {
+    /// 捨てると消える、本人だけが入れるフォルダ。
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn control() -> (Folder, Control) {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("deck-control-{}-{next}", std::process::id());
-        Control::listen(std::env::temp_dir().join(name)).unwrap()
+        let folder = Folder(std::env::temp_dir().join(name));
+        fs::DirBuilder::new().mode(0o700).create(&folder.0).unwrap();
+        let control = Control::listen(folder.0.join("control")).unwrap();
+        (folder, control)
     }
 
     /// `fds` を届けたときに、受け取れるか。
     fn taken(fds: &[BorrowedFd<'_>]) -> io::Result<TcpListener> {
-        let control = control();
+        let (_folder, control) = control();
         let theirs = UnixStream::connect(&control.path).unwrap();
         send(theirs.as_fd(), fds)?;
         control.accept(WAIT).map(|(listener, _)| listener)
@@ -137,9 +157,25 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_others_can_enter_is_refused() {
+        let (folder, control) = control();
+        drop(control);
+        let listen = |mode| {
+            fs::set_permissions(&folder.0, fs::Permissions::from_mode(mode)).unwrap();
+            Control::listen(folder.0.join("again"))
+        };
+        for mode in [0o710, 0o701, 0o770, 0o755] {
+            assert!(listen(mode).is_err(), "{mode:o}");
+        }
+        assert!(listen(0o700).is_ok());
+        // 持ち主が違う（管理者として試すときは、`/` も自分の物）。
+        assert!(Control::listen("/deck-control").is_err());
+    }
+
+    #[test]
     fn words_without_a_listener_are_refused() {
         for said in [&b"x"[..], b""] {
-            let control = control();
+            let (_folder, control) = control();
             let mut theirs = UnixStream::connect(&control.path).unwrap();
             theirs.write_all(said).unwrap();
             drop(theirs);
@@ -151,7 +187,7 @@ mod tests {
     fn one_deadline_covers_the_whole_wait() {
         let short = Duration::from_millis(200);
         // だれも来ない。
-        let nobody = control();
+        let (_folder, nobody) = control();
         let path = nobody.path.clone();
         assert_eq!(
             nobody.accept(short).unwrap_err().kind(),
@@ -159,7 +195,7 @@ mod tests {
         );
         assert!(!path.exists());
         // つないだまま、何も渡さない。
-        let silent = control();
+        let (_folder, silent) = control();
         let _theirs = UnixStream::connect(&silent.path).unwrap();
         assert_eq!(
             silent.accept(short).unwrap_err().kind(),
@@ -169,7 +205,7 @@ mod tests {
 
     #[test]
     fn the_second_visitor_is_turned_away() {
-        let control = control();
+        let (_folder, control) = control();
         let path = control.path.clone();
         let first = UnixStream::connect(&path).unwrap();
         let good = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

@@ -1,4 +1,4 @@
-//! 最初の TLS の記録（ClientHello）から、名乗っている名前（SNI）を読む。
+//! TLS の始まりの記録を読む。ClientHello が名乗る名前（SNI）と、相手が選び直しを求めたか。
 //!
 //! 相手のサーバーと読み方が食い違うと、見た名前と違う名前でつながる。少しでも普通でない形は、読めない扱いにする。
 
@@ -7,23 +7,62 @@ pub const RECORD_HEAD: usize = 5;
 /// 記録の中身の長さの上限。
 const MAX_RECORD: usize = 16 * 1024;
 
-const HANDSHAKE: u8 = 22;
+/// 記録の種類。
+pub const ALERT: u8 = 21;
+pub const HANDSHAKE: u8 = 22;
+const CHANGE_CIPHER_SPEC: u8 = 20;
+const APPLICATION_DATA: u8 = 23;
+/// 暗号化した中身に付く余り。
+const SEAL: usize = 256;
+
 const CLIENT_HELLO: u8 = 1;
+const SERVER_HELLO: u8 = 2;
+/// ServerHello の乱数がこの値なら、中身は選び直しの求め（HelloRetryRequest。RFC 8446 の 4.1.3）。
+const RETRY: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
 const SERVER_NAME: u16 = 0;
 /// 名前を暗号化して送る欄（ECH）。外から見える名前が、本当の名前ではなくなる。
 const ENCRYPTED_HELLO: u16 = 0xfe0d;
 
-/// 記録の頭から、記録の全体の長さ。TLS の始まりでなければ `None`。
+/// 記録の頭から、記録の全体の長さ。TLS の記録でなければ `None`。
 pub fn record_size(head: [u8; RECORD_HEAD]) -> Option<usize> {
     let [kind, major, _, high, low] = head;
     let length = usize::from(u16::from_be_bytes([high, low]));
-    (kind == HANDSHAKE && major == 3 && (1..=MAX_RECORD).contains(&length))
-        .then_some(RECORD_HEAD + length)
+    let most = match kind {
+        CHANGE_CIPHER_SPEC | ALERT | HANDSHAKE => MAX_RECORD,
+        APPLICATION_DATA => MAX_RECORD + SEAL,
+        _ => return None,
+    };
+    (major == 3 && (1..=most).contains(&length)).then_some(RECORD_HEAD + length)
+}
+
+/// 記録（頭を含む）の種類。
+pub fn kind(record: &[u8]) -> u8 {
+    record[0]
+}
+
+/// 相手の答えの記録1つ（頭を含む）が、選び直しを求めているか。ServerHello で始まらなければ `None`。
+pub fn asks_again(record: &[u8]) -> Option<bool> {
+    let mut message = handshake(record)?;
+    if message.number::<1>()? != usize::from(SERVER_HELLO) {
+        return None;
+    }
+    // 長さと版。
+    message.take(3 + 2)?;
+    Some(message.take(RETRY.len())? == RETRY)
+}
+
+/// やりとり（handshake）の記録の中身。
+fn handshake(record: &[u8]) -> Option<Reader<'_>> {
+    let (head, body) = record.split_at_checked(RECORD_HEAD)?;
+    (head[0] == HANDSHAKE).then_some(Reader(body))
 }
 
 /// 記録1つ（頭を含む）が名乗る名前。1つの記録に収まらない ClientHello も読まない。
 pub fn server_name(record: &[u8]) -> Option<&str> {
-    let mut message = Reader(record.get(RECORD_HEAD..)?);
+    let mut message = handshake(record)?;
     if message.number::<1>()? != usize::from(CLIENT_HELLO) {
         return None;
     }
@@ -122,6 +161,21 @@ pub mod sample {
         [vec![1], block(3, &hello)].concat()
     }
 
+    /// 相手の答え。
+    pub fn server_hello(random: [u8; 32]) -> Vec<u8> {
+        let mut hello = vec![3, 3];
+        hello.extend(random);
+        hello.extend(block(1, &[9; 32]));
+        hello.extend([0x13, 0x01, 0]);
+        hello.extend(block(2, &extension(43, &[3, 4])));
+        record(&[vec![2], block(3, &hello)].concat())
+    }
+
+    /// 選び直しの求め。
+    pub fn retry() -> Vec<u8> {
+        server_hello(super::RETRY)
+    }
+
     /// `name` を名乗る、ふつうの ClientHello。
     pub fn hello(name: &str) -> Vec<u8> {
         record(&message(
@@ -194,18 +248,45 @@ mod tests {
             bad[at] = bad[at].wrapping_add(1);
             let _ = server_name(&bad);
         }
-        let mut other = whole;
+        let mut other = whole.clone();
         other[0] = 2;
         assert_eq!(server_name(&record(&other)), None);
+        // 欄の並びの後ろに余り（長さは合っている）。
+        let mut long = [whole.as_slice(), &[0]].concat();
+        long[3] += 1;
+        assert_eq!(server_name(&record(&long)), None);
+        // 記録の種類が違う。
+        let mut sealed = good;
+        sealed[0] = APPLICATION_DATA;
+        assert_eq!(server_name(&sealed), None);
+    }
+
+    #[test]
+    fn only_the_special_random_asks_again() {
+        assert_eq!(asks_again(&sample::retry()), Some(true));
+        assert_eq!(asks_again(&sample::server_hello([7; 32])), Some(false));
+        assert_eq!(asks_again(&hello("a.example")), None);
+        // 乱数の途中で切れた記録も、種類の違う記録も読まない。
+        let whole = sample::retry();
+        for cut in 0..RECORD_HEAD + 38 {
+            assert_eq!(asks_again(&whole[..cut]), None, "{cut}");
+        }
+        let mut other = whole;
+        other[0] = ALERT;
+        assert_eq!(asks_again(&other), None);
     }
 
     #[test]
     fn only_a_tls_record_has_a_size() {
         assert_eq!(record_size([22, 3, 1, 0x40, 0]), Some(5 + 16384));
+        assert_eq!(record_size([20, 3, 3, 0, 1]), Some(6));
+        assert_eq!(record_size([23, 3, 3, 0x41, 0]), Some(5 + 16640));
         for head in [
             [22, 3, 1, 0x40, 1],
             [22, 3, 1, 0, 0],
-            [23, 3, 1, 0, 9],
+            [23, 3, 3, 0x41, 1],
+            [19, 3, 3, 0, 9],
+            [24, 3, 3, 0, 9],
             [22, 2, 0, 0, 9],
             *b"GET /",
         ] {

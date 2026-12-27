@@ -453,6 +453,8 @@ fn the_program_has_no_powers_and_nothing_inherited() {
             "caps 0 no-new-privs 1",
             "sudo no",
             "signal-outside no",
+            "touch-first no",
+            "touch-own ok",
             "processes 2",
             "alive",
         ],

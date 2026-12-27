@@ -26,15 +26,20 @@ use std::process::{Command, ExitCode};
 use std::thread;
 
 use rustix::process::{
-    Resource, Rlimit, WaitOptions, getpid, getrlimit, set_child_subreaper, setrlimit, wait,
+    DumpableBehavior, Resource, Rlimit, WaitOptions, getpid, getrlimit, set_child_subreaper,
+    set_dumpable_behavior, setrlimit, wait,
 };
 
 use crate::fds::{receive, send};
 use crate::{BoxSpec, Ends, Refusal};
 
 /// 動かす物を起こす前にやめた。
+///
+/// 終わりの値だけでは決められない：動かした物が自分で同じ値で終わることも、`bwrap` が箱を作れずに 1 で終わる
+/// こともある。起きたかは [`crate::Control::accept`] の成否で見る。
 pub const NOT_STARTED: u8 = 125;
-/// `control` が閉じたので終わった。
+/// `control` が閉じたので終わった。動かした物が自分で同じ値で終わることもあるので、使う側は、自分が
+/// [`crate::Held`] を捨てたかで見分ける。
 pub const CONTROL_CLOSED: u8 = 124;
 
 /// 起動役を、箱の中で見せる場所。
@@ -141,6 +146,10 @@ fn init(port: u16, max_file: u64, command: &mut Command) -> io::Result<u8> {
     rustix::stdio::dup2_stdin(&stdin)?;
     drop(stdin);
     refuse_strays()?;
+    // 動かす物は同じ利用者なので、1番を `ptrace` で止めれば、`control` が閉じても箱を残せる。それを断らせる
+    // （PC の Yama の設定に頼らない）。`exec` で元に戻るので、動かす物には効かない。`/proc/self` を読めなく
+    // なるので、上の確かめの後。
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
     // 箱の中では元から1番なので、何も変わらない。1番でないときも、孤児をここで回収する。
     set_child_subreaper(Some(getpid()))?;
 

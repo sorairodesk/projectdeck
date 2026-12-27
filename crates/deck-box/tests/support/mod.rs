@@ -1,10 +1,11 @@
 //! 起動役を起こす試験の、共通の部品。
 
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// 捨てると消える、リンクを通らない一時フォルダ。
+/// 捨てると消える、本人だけが入れる、リンクを通らない一時フォルダ。
 pub struct Dir(pub PathBuf);
 
 impl Dir {
@@ -13,7 +14,8 @@ impl Dir {
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("deck-launch-{}-{next}", std::process::id());
         let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
-        std::fs::create_dir(&dir).unwrap();
+        let mut private = std::fs::DirBuilder::new();
+        private.mode(0o700).create(&dir).unwrap();
         Self(dir)
     }
 }

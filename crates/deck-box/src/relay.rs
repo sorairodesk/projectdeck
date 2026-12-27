@@ -3,11 +3,17 @@
 //! 1. 名前と番号が一覧にあるか。
 //! 2. 名前を引いた結果に、PC の中や LAN のアドレスが1つもないか。つなぐのは、確かめたそのアドレス
 //!    （引き直すと、違う答えが返ることがある）。
-//! 3. つないだ後の最初の TLS が、同じ名前を名乗っているか（共用の配信網で、別の名前へ行かせないため）。
+//! 3. つないだ後の TLS の始まりが、同じ名前を名乗っているか（共用の配信網で、別の名前へ行かせないため）。
+//!    相手が選び直し（HelloRetryRequest）を求めると、名乗りはもう1度、暗号化せずに送られる。それも見る。
 //!
-//! 3 の後の中身は暗号化されていて見えない。同じ宛先へ、別の人の鍵で送ることは止められない。
+//! 3 の後の中身は暗号化されていて見えない。次の2つは止められない。
 //!
-//! 接続1つにつき、スレッドは2つまで。数は [`Policy::max_connections`] で限る。
+//! - 同じ宛先へ、別の人の鍵で送ること。
+//! - 暗号の中の `Host`・`:authority` に、別の名前を書くこと（TLS 1.2 の再交渉も同じ）。外から見える名前と
+//!   違っても受ける相手なら、同じアドレスが受け持つ別の名前へ届く。
+//!
+//! 接続1つにつき、スレッドは2つまで（名前を引く間は、そのための1つが付く）。数は
+//! [`Policy::max_connections`] で限る。
 
 mod address;
 mod head;
@@ -17,16 +23,16 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::event::{PollFd, PollFlags, poll};
 
-/// 残しておく記録の数。古いものから捨てる。
+/// 残しておく記録の数。
 const MAX_RECORDS: usize = 1000;
 
 /// 通してよい相手と、使い切りを防ぐ上限。
@@ -34,9 +40,10 @@ const MAX_RECORDS: usize = 1000;
 pub struct Policy {
     /// 小文字の名前と番号。
     pub allow: Vec<(String, u16)>,
-    /// 同時の接続。
+    /// 同時の接続。期限で諦めた後も OS の中で続く名前引きの数も、これで限る。
     pub max_connections: usize,
-    /// 受けてから、最初の TLS の記録が揃うまでの全体。名前を引いてつなぐ間も入る。
+    /// 受けてから、TLS の始まり（相手の ServerHello か、2通目の ClientHello）を確かめるまでの全体。
+    /// 名前を引いてつなぐ間も入る。
     pub head_wait: Duration,
     /// どちら向きにも何も流れない時間。
     pub idle_wait: Duration,
@@ -62,7 +69,7 @@ impl Policy {
 pub struct Counts {
     /// 受けた接続（断ったものも含む）。
     pub received: u64,
-    /// 相手へ流し始めた接続。
+    /// 名前を確かめ終えて、両向きに流し始めた接続（[`Outcome::Passed`]）。
     pub passed: u64,
 }
 
@@ -81,7 +88,7 @@ pub enum Outcome {
     InnerAddress,
     /// 名前を引けないか、つながらない。
     Unreachable,
-    /// 最初の TLS が、同じ名前を名乗っていない。
+    /// TLS の始まりが、同じ名前を名乗っていないか、読めないか、期限までに揃わない。
     BadTls,
 }
 
@@ -97,7 +104,7 @@ pub struct Record {
     pub received: u64,
 }
 
-/// 動いている中継。捨てると、待ち受けも、つながっている全部も閉じる。
+/// 動いている中継。捨てると、待ち受けも、つながっている全部も閉じる。最後の記録まで要るなら [`Relay::close`]。
 pub struct Relay {
     shared: Arc<Shared>,
     /// 閉じると、受ける側が起きて終わる。
@@ -122,6 +129,8 @@ impl Relay {
             policy,
             net,
             live: Mutex::default(),
+            ended: Condvar::new(),
+            lookups: Arc::default(),
             records: Mutex::default(),
             received: AtomicU64::new(0),
             passed: AtomicU64::new(0),
@@ -147,24 +156,39 @@ impl Relay {
     }
 
     /// 終わった接続の記録を、古い順に取り出す。
+    ///
+    /// 残すのは1000件まで。あふれたら、相手へ何も送っていないものから捨てる（断られる要求を続けて、通した記録を
+    /// 押し流させないため）。まだつながっているものは入らない。
     pub fn take_records(&self) -> Vec<Record> {
         lock(&self.shared.records).drain(..).collect()
     }
-}
 
-impl Drop for Relay {
-    fn drop(&mut self) {
+    /// 全部閉じ、つながっていたものの記録も揃えて返す。名前を引くか、つなぐ途中のものがあれば、長くて
+    /// [`Policy::head_wait`] だけ待つ。
+    pub fn close(mut self) -> Vec<Record> {
+        self.shut();
+        let live = lock(&self.shared.live);
+        let live = self.shared.ended.wait_while(live, |live| !live.is_empty());
+        drop(live);
+        self.take_records()
+    }
+
+    fn shut(&mut self) {
         self.wake = None;
         if let Some(acceptor) = self.acceptor.take() {
             // 待ち受けが閉じるまで待つ。
             let _ = acceptor.join();
         }
-        // ここより後につなぎ終えたものは、`hold` が断る。
-        let mut live = lock(&self.shared.live);
-        live.closed = true;
-        for stream in live.streams.values().flatten() {
+        // ここより後に相手とつなぎ終えたものは、受けた側へ答えを書けずに終わる。
+        for stream in lock(&self.shared.live).values().flatten() {
             let _ = stream.shutdown(Shutdown::Both);
         }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.shut();
     }
 }
 
@@ -173,6 +197,10 @@ pub trait Net: Send + Sync {
     fn resolve(&self, name: &str, port: u16) -> io::Result<Vec<SocketAddr>>;
     /// `wait` は、つながるのを待つ長さの上限。
     fn connect(&self, address: SocketAddr, wait: Duration) -> io::Result<TcpStream>;
+    /// この PC の IPv6 のアドレス。同じ /64 の相手は、LAN の機器とみなして断る。
+    fn own_v6(&self) -> Vec<Ipv6Addr> {
+        address::own_v6()
+    }
 }
 
 struct Internet;
@@ -190,17 +218,15 @@ impl Net for Internet {
 struct Shared {
     policy: Policy,
     net: Arc<dyn Net>,
-    live: Mutex<Live>,
+    /// つながっているもの（接続の番号 → 両側のソケット）。
+    live: Mutex<HashMap<u64, Vec<Arc<TcpStream>>>>,
+    /// `live` から1つ減った。
+    ended: Condvar,
+    /// 動いている名前引きが1つずつ持つ印。持ち主の数で数える。
+    lookups: Arc<()>,
     records: Mutex<VecDeque<Record>>,
     received: AtomicU64,
     passed: AtomicU64,
-}
-
-/// つながっているもの（接続の番号 → 両側のソケット）。
-#[derive(Default)]
-struct Live {
-    closed: bool,
-    streams: HashMap<u64, Vec<Arc<TcpStream>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -211,7 +237,8 @@ impl Shared {
     fn record(&self, record: Record) {
         let mut records = lock(&self.records);
         if records.len() == MAX_RECORDS {
-            records.pop_front();
+            let oldest = records.iter().position(|record| record.sent == 0);
+            records.remove(oldest.unwrap_or(0));
         }
         records.push_back(record);
     }
@@ -240,10 +267,6 @@ fn accept_all(listener: &TcpListener, woken: &UnixStream, shared: &Arc<Shared>) 
         };
         let at = SystemTime::now();
         shared.received.fetch_add(1, Ordering::SeqCst);
-        // 待ち受けの「待たない」設定を、受けた側が引き継ぐ OS がある。
-        if client.set_nonblocking(false).is_err() {
-            continue;
-        }
         let client = Arc::new(client);
         let connection = Connection {
             shared: Arc::clone(shared),
@@ -251,9 +274,9 @@ fn accept_all(listener: &TcpListener, woken: &UnixStream, shared: &Arc<Shared>) 
             client: Arc::clone(&client),
         };
         let mut live = lock(&shared.live);
-        let busy = live.streams.len() >= shared.policy.max_connections;
+        let busy = live.len() >= shared.policy.max_connections;
         if !busy {
-            live.streams.insert(id, vec![client]);
+            live.insert(id, vec![client]);
         }
         drop(live);
         if busy {
@@ -293,7 +316,8 @@ struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        lock(&self.shared.live).streams.remove(&self.id);
+        lock(&self.shared.live).remove(&self.id);
+        self.shared.ended.notify_all();
     }
 }
 
@@ -314,8 +338,7 @@ impl Connection {
                 self.refuse("431 Request Header Fields Too Large");
                 return Err(Outcome::BadRequest);
             }
-            self.read_more(&mut bytes, room, deadline)
-                .ok_or(Outcome::BadRequest)?;
+            read_more(&self.client, &mut bytes, room, deadline).ok_or(Outcome::BadRequest)?;
         };
         let (name, port) = head::target(&bytes[..end]).map_err(|bad| match bad {
             head::Bad::Request => self.refused("400 Bad Request", Outcome::BadRequest),
@@ -333,17 +356,8 @@ impl Connection {
 
         // 頭と一緒に届いた分は、捨てずに TLS の始めとして扱う。
         bytes.drain(..end);
-        let size = self
-            .fill(&mut bytes, hello::RECORD_HEAD, deadline)
-            .and_then(|()| hello::record_size(*bytes.first_chunk()?));
-        let size = size.ok_or(Outcome::BadTls)?;
-        self.fill(&mut bytes, size, deadline)
+        self.greet(&server, &mut bytes, record, deadline)
             .ok_or(Outcome::BadTls)?;
-        let same =
-            hello::server_name(&bytes[..size]).is_some_and(|n| n.eq_ignore_ascii_case(&name));
-        if !same {
-            return Err(Outcome::BadTls);
-        }
 
         self.shared.passed.fetch_add(1, Ordering::SeqCst);
         self.pass(&server, &bytes, record);
@@ -353,13 +367,12 @@ impl Connection {
     /// 名前を引き、確かめたアドレスにつなぐ。
     fn reach(&self, name: &str, port: u16, deadline: Instant) -> Result<Arc<TcpStream>, Outcome> {
         let unreachable = || self.refused("502 Bad Gateway", Outcome::Unreachable);
-        let addresses = self
-            .shared
-            .net
-            .resolve(name, port)
-            .map_err(|_| unreachable())?;
+        let addresses = self.resolve(name, port, deadline).ok_or_else(unreachable)?;
         // 1つでも中のアドレスがあれば、残りも信じない。
-        if !addresses.iter().all(|a| address::is_public(a.ip())) {
+        let own = self.shared.net.own_v6();
+        let outside =
+            |a: &SocketAddr| address::is_public(a.ip()) && !address::is_near(a.ip(), &own);
+        if !addresses.iter().all(outside) {
             return Err(self.refused("403 Forbidden", Outcome::InnerAddress));
         }
         // 答えない1つ目に使い切らないよう、残りの時間を、残りのアドレスで分ける。
@@ -372,18 +385,85 @@ impl Connection {
         });
         let server = Arc::new(server.ok_or_else(unreachable)?);
         let _ = server.set_write_timeout(Some(self.shared.policy.idle_wait));
-        self.hold(&server).ok_or(Outcome::Unreachable)?;
+        // 中継を捨てるときに、一緒に閉じる。
+        if let Some(streams) = lock(&self.shared.live).get_mut(&self.id) {
+            streams.push(Arc::clone(&server));
+        }
         Ok(server)
     }
 
-    /// 中継を捨てるときに、一緒に閉じるものに足す。もう捨てられていれば `None`。
-    fn hold(&self, stream: &Arc<TcpStream>) -> Option<()> {
-        let mut live = lock(&self.shared.live);
-        if live.closed {
+    /// 名前を引く。OS の名前引きには期限がないので、別のスレッドで引き、期限が来たら置いていく。
+    fn resolve(&self, name: &str, port: u16, deadline: Instant) -> Option<Vec<SocketAddr>> {
+        let turn = Arc::clone(&self.shared.lookups);
+        // 元の1つを除いた数。
+        if Arc::strong_count(&turn) - 1 > self.shared.policy.max_connections {
             return None;
         }
-        live.streams.get_mut(&self.id)?.push(Arc::clone(stream));
-        Some(())
+        let (send, found) = mpsc::channel();
+        let net = Arc::clone(&self.shared.net);
+        let name = name.to_owned();
+        thread::Builder::new()
+            .spawn(move || {
+                let addresses = net.resolve(&name, port);
+                drop(turn);
+                let _ = send.send(addresses);
+            })
+            .ok()?;
+        let left = deadline.checked_duration_since(Instant::now())?;
+        found.recv_timeout(left).ok()?.ok()
+    }
+
+    /// TLS の始まりを、名前を確かめながら流す。
+    ///
+    /// 相手の最初の答えまでは、1通目の ClientHello の後に届いた分を流さない。選び直しを求められたかで、次に
+    /// 確かめるものが変わるため。
+    fn greet(
+        &self,
+        server: &TcpStream,
+        early: &mut Vec<u8>,
+        record: &mut Record,
+        deadline: Instant,
+    ) -> Option<()> {
+        self.pass_hello(server, early, record, deadline, false)?;
+        loop {
+            let answer = read_record(server, &mut Vec::new(), deadline)?;
+            // 知らせ（alert）は、ServerHello より前にも来る。
+            let again = match hello::kind(&answer) {
+                hello::ALERT => None,
+                _ => Some(hello::asks_again(&answer)?),
+            };
+            self.client_write(&answer).ok()?;
+            record.received += answer.len() as u64;
+            match again {
+                None => {}
+                Some(false) => return Some(()),
+                Some(true) => return self.pass_hello(server, early, record, deadline, true),
+            }
+        }
+    }
+
+    /// 頼まれた名前を名乗る ClientHello を1つ流す。`again` なら、先に来るほかの記録も流す（相手が読み捨てる、
+    /// 早く送りすぎたデータなど。そこで見るのをやめると、後ろに別の名前を隠せる）。
+    fn pass_hello(
+        &self,
+        mut server: &TcpStream,
+        early: &mut Vec<u8>,
+        record: &mut Record,
+        deadline: Instant,
+        again: bool,
+    ) -> Option<()> {
+        loop {
+            let piece = read_record(&self.client, early, deadline)?;
+            let hello = !again || hello::kind(&piece) == hello::HANDSHAKE;
+            if hello && !hello::server_name(&piece)?.eq_ignore_ascii_case(&record.name) {
+                return None;
+            }
+            server.write_all(&piece).ok()?;
+            record.sent += piece.len() as u64;
+            if hello {
+                return Some(());
+            }
+        }
     }
 
     /// 両向きに流す。片方が送り終えても、もう片方が終わるまで続ける。
@@ -393,7 +473,7 @@ impl Connection {
         if writer.write_all(first).is_err() {
             return;
         }
-        record.sent = first.len() as u64;
+        record.sent += first.len() as u64;
         let (sent, received) = thread::scope(|scope| {
             let back =
                 thread::Builder::new().spawn_scoped(scope, || clock.pump(server, &self.client));
@@ -402,36 +482,7 @@ impl Connection {
             (sent, back.join().unwrap_or(0))
         });
         record.sent += sent;
-        record.received = received;
-    }
-
-    /// `bytes` が `size` 以上になるまで読む。`size` を超えて読まない。
-    fn fill(&self, bytes: &mut Vec<u8>, size: usize, deadline: Instant) -> Option<()> {
-        while bytes.len() < size {
-            self.read_more(bytes, size - bytes.len(), deadline)?;
-        }
-        Some(())
-    }
-
-    /// 多くて `room` バイトを足す。期限が来たか、終わったら `None`。
-    fn read_more(&self, bytes: &mut Vec<u8>, room: usize, deadline: Instant) -> Option<()> {
-        let mut chunk = [0; 4096];
-        let room = room.min(chunk.len());
-        loop {
-            let left = deadline.checked_duration_since(Instant::now())?;
-            // 0 は「待ち続ける」の意味なので渡せない。
-            let left = left.max(Duration::from_millis(1));
-            self.client.set_read_timeout(Some(left)).ok()?;
-            match (&*self.client).read(&mut chunk[..room]) {
-                Ok(0) => return None,
-                Ok(count) => {
-                    bytes.extend_from_slice(&chunk[..count]);
-                    return Some(());
-                }
-                Err(e) if retry(&e) => {}
-                Err(_) => return None,
-            }
-        }
+        record.received += received;
     }
 
     fn client_write(&self, bytes: &[u8]) -> io::Result<()> {
@@ -446,6 +497,48 @@ impl Connection {
     fn refused(&self, status: &str, outcome: Outcome) -> Outcome {
         self.refuse(status);
         outcome
+    }
+}
+
+/// TLS の記録を1つ読む。先に届いていた分（`early`）から使い、余りはそこに残す。
+fn read_record(from: &TcpStream, early: &mut Vec<u8>, deadline: Instant) -> Option<Vec<u8>> {
+    fill(from, early, hello::RECORD_HEAD, deadline)?;
+    let size = hello::record_size(*early.first_chunk()?)?;
+    fill(from, early, size, deadline)?;
+    Some(early.drain(..size).collect())
+}
+
+/// `bytes` が `size` 以上になるまで読む。`size` を超えて読まない。
+fn fill(from: &TcpStream, bytes: &mut Vec<u8>, size: usize, deadline: Instant) -> Option<()> {
+    while bytes.len() < size {
+        read_more(from, bytes, size - bytes.len(), deadline)?;
+    }
+    Some(())
+}
+
+/// 多くて `room` バイトを足す。期限が来たか、終わったら `None`。
+fn read_more(
+    mut from: &TcpStream,
+    bytes: &mut Vec<u8>,
+    room: usize,
+    deadline: Instant,
+) -> Option<()> {
+    let mut chunk = [0; 4096];
+    let room = room.min(chunk.len());
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        // 0 は「待ち続ける」の意味なので渡せない。
+        let left = left.max(Duration::from_millis(1));
+        from.set_read_timeout(Some(left)).ok()?;
+        match from.read(&mut chunk[..room]) {
+            Ok(0) => return None,
+            Ok(count) => {
+                bytes.extend_from_slice(&chunk[..count]);
+                return Some(());
+            }
+            Err(e) if retry(&e) => {}
+            Err(_) => return None,
+        }
     }
 }
 

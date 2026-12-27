@@ -68,6 +68,9 @@ def process(outside_pid):
     print("caps", int(status["CapEff"], 16), "no-new-privs", status["NoNewPrivs"])
     attempt("sudo", lambda: runs("/usr/bin/sudo", "-n", "true"))
     attempt("signal-outside", lambda: os.kill(int(outside_pid), signal.SIGTERM))
+    # 1番に触れて止めることは、できない。`/proc/<番号>/exe` を読む許しは、`ptrace` と同じ決まり。
+    attempt("touch-first", lambda: os.readlink("/proc/1/exe"))
+    attempt("touch-own", lambda: os.readlink("/proc/self/exe"))
     print("processes", sum(p.isdigit() for p in os.listdir("/proc")))
     # 1番は、中からは殺せない。
     os.kill(1, signal.SIGKILL)

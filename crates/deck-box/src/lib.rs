@@ -36,6 +36,7 @@ mod fds;
 #[cfg(target_os = "linux")]
 pub mod launch;
 mod refuse;
+#[cfg(target_os = "linux")]
 mod relay;
 mod system;
 
@@ -45,6 +46,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 pub use control::{Control, Held};
 pub use refuse::Refusal;
+#[cfg(target_os = "linux")]
 pub use relay::{Counts, Net, Outcome, Policy, Record, Relay};
 pub use system::find_bwrap;
 
