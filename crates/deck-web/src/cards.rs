@@ -3491,6 +3491,22 @@ mod tests {
         paused.limit_waits = vec![wait("other")];
         assert_eq!(shown(&paused, at(), true).0, chat::PAUSED_LABEL);
 
+        // 枠待ちと一時停止が別の作業なら、後に始めたほうを言い、その会話を開く。
+        let mut two = state.clone();
+        let mut newer = session("newer", Some(SessionRole::Work));
+        newer.state = SessionState::Unknown;
+        newer.paused_for_update = Some(at());
+        newer.started_at = Some(later(60));
+        two.sessions[0].paused_for_update = None;
+        two.sessions[0].started_at = Some(at());
+        two.sessions.push(newer);
+        two.bindings.push(bind("newer"));
+        let (agent, _, _, open) = shown(&two, later(60), true);
+        assert_eq!((agent.as_str(), open), (chat::PAUSED_LABEL, href("newer")));
+        two.sessions[0].started_at = Some(later(120));
+        let (agent, _, _, open) = shown(&two, later(120), true);
+        assert_eq!((agent.as_str(), open), (chat::LIMIT_LABEL, href("w")));
+
         // つながっていなければ、応答が古くなったところで、どちらも言わない。
         let label = |state: &StateSnapshot, now, live| shown(state, now, live).0;
         assert_eq!(label(&state, later(60), false), chat::LIMIT_LABEL);
