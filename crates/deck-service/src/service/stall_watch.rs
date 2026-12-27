@@ -73,7 +73,7 @@
 //!    アカウントを試す前に待たせるわけ（版の切り替えの準備、bot の停止、判断待ちが多い、企画の上限など）に変わって
 //!    いる間は、直ったかが分からないので、時計を続け、解けたことにもしない。つながったと分かるわけ（ホストの混雑、
 //!    利用枠など）か、まだ始める番でないわけに変わったら数え直す。アカウントを使えない判断待ち（#646）が開いて
-//!    いる間は、重ねて知らせない。
+//!    いる間は重ねて知らせず、閉じてから数える。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
@@ -1456,8 +1456,12 @@ impl StallWatch {
                     wait.reason,
                     StartWait::Host | StartWait::Usage | StartWait::Budget
                 );
-            let goes_on = |old: &Unstarted| passing || old.reason == wait.reason;
-            let seen = match before.remove(&track.id).filter(goes_on) {
+            // ホストの混雑は、アカウントより先に見る。
+            let unknown = |old: &Unstarted| {
+                old.reason == StartWait::Account && wait.reason == StartWait::Host
+            };
+            let goes_on = |old: &Unstarted| passing || old.reason == wait.reason || unknown(old);
+            let mut seen = match before.remove(&track.id).filter(goes_on) {
                 Some(old) => old,
                 None if blocked => wait.clone(),
                 None => continue,
@@ -1468,16 +1472,16 @@ impl StallWatch {
                 }
                 _ => "動かす端末につながらない。端末の電源と接続を確かめてください",
             };
+            // アカウントを使えないわけは、使えないと分かったときに、もう聞いている（`claude_account.rs`）。その判断待ちが
+            // 閉じてから数える。
+            let head = ask_head(&track.project);
+            let mut open = state.open_attention.iter();
+            if seen.reason == StartWait::Account && open.any(|a| a.id.0.starts_with(&head)) {
+                seen.since = now;
+            }
             let long = self.file.idle.waited(seen.since, now) >= START_STALL_SECS;
             self.file.unstarted.insert(track.id.clone(), seen);
-            // アカウントを使えないわけは、使えないと分かったときに、もう聞いている（`claude_account.rs`）。
-            let head = ask_head(&track.project);
-            let asked = wait.reason == StartWait::Account
-                && state
-                    .open_attention
-                    .iter()
-                    .any(|a| a.id.0.starts_with(&head));
-            if passing || asked || !long {
+            if !blocked || !long {
                 self.keep_reported(track, StallKind::Start, start_key(track), plan);
                 continue;
             }
@@ -5061,12 +5065,19 @@ mod tests {
         let plan = world.plan(&mut watch, &state, at(26 * HOUR));
         assert_eq!(plan, Plan::default());
         wait(&mut world, "a", StartWait::Unreachable, 27);
-        // アカウントを使えない判断待ちが開いている間は、重ねて知らせない。
+        // アカウントを使えない判断待ちが開いている間は重ねて知らせず、閉じてから数える。混んでいるだけに変わっても、
+        // アカウントが直ったかは分からないので続ける。
         let mut asked = state.clone();
         asked.open_attention = vec![attention("claude-account:p:main:h:0:1", at(12 * HOUR))];
         let plan = world.plan(&mut watch, &asked, at(36 * HOUR));
         assert!(plan.stalls.is_empty(), "{plan:?}");
-        let plan = world.plan(&mut watch, &state, at(36 * HOUR));
+        world.waits.remove(&TrackId("a".into()));
+        wait(&mut world, "b", StartWait::Host, 50);
+        world.plan(&mut watch, &state, at(50 * HOUR));
+        wait(&mut world, "b", StartWait::Account, 51);
+        let plan = world.plan(&mut watch, &state, at(60 * HOUR - 1));
+        assert_eq!(plan, Plan::default());
+        let plan = world.plan(&mut watch, &state, at(60 * HOUR));
         assert_eq!(keys(&plan), ["start:b"]);
         assert!(plan.stalls[0].line.contains("アカウントを使えない"));
         world.waits.clear();
