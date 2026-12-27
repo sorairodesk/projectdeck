@@ -1,9 +1,9 @@
 //! 注意予算と生成側の背圧（#272、設計 v2.7）の service。
 //!
-//! - 実測の未解決（`open_count`）・日次から段階を決める（予約はまだ作らないので、`admission_count` は
-//!   `open_count` と同じ）。合成の点数は持たず、保存もしない。
-//! - 新規制御は observe だけ。`enforce` は、生成を止める機能につながるまで選べず（422）、つながったあとは企画ごと
-//!   に利用者が選び、現在の実効旧上限を確認したときだけ使える。
+//! - 実測の未解決（`open_count`）・日次から段階を決める。段の判定には、`open_count` から始まらない Todo の知らせを
+//!   除いた `admission_count` を使う（予約はまだ作らない）。合成の点数は持たず、保存もしない。
+//! - 新規制御の既定は observe（計測と警告だけ）。`enforce` は、企画ごとに利用者が選び、現在の実効旧上限を確認した
+//!   ときだけ使える。
 //! - 設定の変更は `PUT`（`set_pressure_policy`）。旧 `POST /v2/attention-limits`（`set_attention_limit`）は旧欄だけを
 //!   書き、実効旧上限が変わったときだけ新ポリシーに互換処理（observe へ戻す・L3 再確認待ち・無効印）を掛ける。
 //!   どちらも同じストアの1つのトランザクションで、設定・世代・応答の控え・監査を確定する。
@@ -11,23 +11,25 @@
 //!   監査には主体の `id` を使い、再送では保存した応答の範囲を今の閲覧権限で確かめ直してから返す。
 //! - 競合：設定の世代と実効旧上限は、読んだ値をそのまま保存のトランザクションに渡し、そこで照合する
 //!   （`PressureCommit::expect`）。読んだあとに変わっていれば何も書かない。
-//! - 生成経路への接続：どの生成経路も、まだ新ポリシーで生成を止める機能につながっていない。`enforce` は
-//!   選べず（422）、応答も止める効果を返さない。計測（observe）だけが動く。`admission_count` は
-//!   `open_count` と同じで、`reserved_count` は常に 0。調査・探索（survey）、Track の自動開始、同時稼働数の
-//!   上限は未接続（`not_supported`）で、初回生成の件数と同時稼働数は欠測。
+//! - 生成経路への接続（#783）：`enforce` の企画では、Deck が自分で始める作業を、始める前に [`PressureHolds`] で止める。
+//!   つないだのは、待っている作業の見回り（`start_round.rs`）、bot の頼み（`start_queue.rs` の `run_dot_write`）、Todo の
+//!   知らせ（`todo_notice.rs`）、止まりの見張り（`stall_watch.rs`）。枠切れで止まった会話の続き、利用者が画面から始める
+//!   作業、利用者がその場で許可した頼みは止めない。既存の開始ゲートは、どちらの設定でも今までどおり別に効く。
+//!   予約はまだなく、`reserved_count` は常に 0。調査・探索（survey）と
+//!   同時稼働数の上限は未接続（`not_supported`）で、初回生成の件数と同時稼働数は欠測。
 
-use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashSet};
 
 use deck_api::{
     AttentionItem, AttentionLimits, AttentionPressurePolicySnapshot, AttentionPressureResponse,
     CompareOp, DEFAULT_ATTENTION_HOLD_LIMIT, GeneratorEffect, GeneratorKind, GeneratorStatus,
     LegacyHoldStatus, MetricDataIssue, MetricName, MetricQuality, MetricReading, MetricThreshold,
     MetricUnit, Mode, PressureErrorCode, PressureFailure, PressureMetrics, PressurePolicy,
-    PressureReason, PressureRecord, ProjectAttentionLimit, ProjectId, ReasonCode, ReasonEffect,
-    ReasonScope, ReleaseAction, ReleaseCondition, ReleaseKind, ResearchEffect, ResearchStatus,
-    SetAttentionLimitRequest, SetPressurePolicyRequest, SettingsRoute, Stage, StagePolicy,
-    Timestamp,
+    PressureReason, PressureRecord, Priority, ProjectAttentionLimit, ProjectId, ReasonCode,
+    ReasonEffect, ReasonScope, ReleaseAction, ReleaseCondition, ReleaseKind, ResearchEffect,
+    ResearchStatus, SetAttentionLimitRequest, SetPressurePolicyRequest, SettingsRoute, Stage,
+    StagePolicy, Timestamp, Track, TrackId,
 };
 use deck_store::{
     IdempotentResponse, PressureAudit, PressureBase, PressureCommit, SettingsIdempotency,
@@ -39,11 +41,12 @@ use sha2::{Digest, Sha256};
 use super::attention_stats::{STATS_CLOSED_LIMIT, budget, day_start};
 use super::pressure_access::Principal;
 use super::pressure_policy::{
-    Admission, PriorityState, apply_legacy_change, apply_put, decide, detect_foreign_limit_change,
-    highest, next_since, valid_stages,
+    Admission, AdmissionEffect, PriorityState, apply_legacy_change, apply_put, decide,
+    detect_foreign_limit_change, highest, next_since, valid_stages,
 };
+use super::stall_watch::is_todo_stall;
 use super::todo_notice::{self, open_attention_items_by_project};
-use super::{Service, lock};
+use super::{Service, lock, track_order};
 use crate::activity::attention_of_project;
 use crate::coordinator::coordinator_id;
 
@@ -304,18 +307,106 @@ pub(super) struct Measured {
     pub(super) admission: Option<u64>,
 }
 
-impl Service {
-    /// `enforce` が実際に生成を止める機能につながっているか。つながっていなければ、`enforce` は選べず、
-    /// 応答も止める効果（段・`hold`・`held`）を返さない。
-    pub(super) fn pressure_enforcement_connected(&self) -> bool {
-        self.pressure_enforcement_connected.load(Ordering::SeqCst)
+/// 段の判定に使う、企画ごとの未解決の件数。既存の開始ゲートの数（`open`）から、始まらない Todo の知らせだけを除く。
+/// 数えると、この知らせで段が上がったまま止め続け、始まらないので知らせも閉じない。
+pub(super) fn admission_counts(
+    open: &BTreeMap<ProjectId, Vec<&AttentionItem>>,
+) -> BTreeMap<ProjectId, u64> {
+    let count = |items: &Vec<&AttentionItem>| {
+        let counted = items.iter().filter(|item| !is_todo_stall(&item.id));
+        u64::try_from(counted.count()).unwrap_or(u64::MAX)
+    };
+    open.iter()
+        .map(|(project, items)| (project.clone(), count(items)))
+        .collect()
+}
+
+/// `enforce` を選んだ企画の、今の実効の段と、L3 を解く件数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pressed {
+    stage: Stage,
+    l3_release: Option<u32>,
+}
+
+/// `enforce` を選んだ企画と、その段（[`Service::pressure_holds`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct PressureHolds {
+    projects: BTreeMap<ProjectId, Pressed>,
+    /// 段で止めない作業が終わりを待っている Track（[`track_order::awaited`]）。L2 の企画があるときだけ求める。
+    awaited: HashSet<TrackId>,
+}
+
+impl PressureHolds {
+    /// 新しい作業 `track` を、Deck が自分で始めないわけ（bot に返す文）。始めてよければ `None`。優先度のない作業は、低い
+    /// 優先度とは扱わず、L3 だけで止める。
+    ///
+    /// L2 で止める作業でも、止めない作業がそのあとで待っていれば始める。区画を予約したリファクタ（`lane_lock.rs`）などを
+    /// 止めたままにすると、優先度の高い作業まで始まらない。
+    pub(super) fn held(&self, track: &Track) -> Option<&'static str> {
+        if !self.presses(track) {
+            return None;
+        }
+        if self.projects.get(&track.project)?.stage == Stage::L3 {
+            return Some("企画の判断待ちが多いので、減るまで新しい作業を始めない");
+        }
+        (!self.awaited.contains(&track.id)).then_some(
+            "企画の判断待ちが増えているので、減るまで優先度の低い作業（P3・P4）を始めない",
+        )
     }
 
-    /// 止める機能がつながっているかを決める。試験のためだけの口（`set_attention_digest_utc_offset` と同じ形）。
-    /// HTTP・設定ファイル・環境変数からは呼ばれない。
-    pub fn set_pressure_enforcement_connected(&self, connected: bool) {
-        self.pressure_enforcement_connected
-            .store(connected, Ordering::SeqCst);
+    /// 待っている作業を見ずに、`track` の優先度だけで決めると、段で止めるか。
+    fn presses(&self, track: &Track) -> bool {
+        let pressed = self.projects.get(&track.project);
+        pressed.is_some_and(|pressed| holds(pressed.stage, track.priority))
+    }
+
+    /// 企画が L3 で止まっていれば、何件以下で解けるか。
+    pub(super) fn l3_release(&self, project: &ProjectId) -> Option<u32> {
+        let pressed = self.projects.get(project)?;
+        pressed.l3_release.filter(|_| pressed.stage == Stage::L3)
+    }
+}
+
+/// 段 `stage` で、優先度 `priority` の新しい作業を止めるか。
+fn holds(stage: Stage, priority: Option<Priority>) -> bool {
+    let (kind, priority) = match priority {
+        Some(priority) => (GeneratorKind::LowPriority, PriorityState::Known(priority)),
+        None => (GeneratorKind::NewWork, PriorityState::Unknown),
+    };
+    let admission = decide(Mode::Enforce, stage, Some(stage), false, kind, priority);
+    admission.effect == AdmissionEffect::Held
+}
+
+impl Service {
+    /// `enforce` を選んだ企画の、今の実効の段。Deck が自分で作業を始める前に見る（#783）。計測の `GET` と同じ段になるが、
+    /// 閉じた判断待ちを読まない。件数は、`enforce` の企画があるときだけ数える。
+    pub(super) fn pressure_holds(&self, state: &StoredState) -> Result<PressureHolds, StoreError> {
+        let now = self.clock.now();
+        let counts = OnceCell::new();
+        let mut holds = PressureHolds::default();
+        for project in state.projects.iter().map(|p| &p.id) {
+            let Some(stored) = lock(&self.inner).store.pressure_record(project)? else {
+                continue;
+            };
+            let hold_limit = effective_hold_limit(state, project);
+            let record = detected_record(&stored, hold_limit).unwrap_or(stored);
+            if record.mode != Mode::Enforce {
+                continue;
+            }
+            let counts =
+                counts.get_or_init(|| admission_counts(&open_attention_items_by_project(state)));
+            let admission = counts.get(project).copied().unwrap_or(0);
+            let stage = highest(&next_since(&record, hold_limit, Some(admission), now));
+            let l3_release = valid_stages(&record, hold_limit)[2].map(|(_, release)| release);
+            let pressed = Pressed { stage, l3_release };
+            holds.projects.insert(project.clone(), pressed);
+        }
+        if holds.projects.values().any(|p| p.stage == Stage::L2) {
+            let waits = lock(&self.start_waits);
+            let approved = |track: &Track| waits.approved(track).is_some();
+            holds.awaited = track_order::awaited(state, &approved, &|track| !holds.presses(track));
+        }
+        Ok(holds)
     }
 
     /// 日次を数える日の境に使う、サービスの PC の時差。`date` コマンドを待つことがあるので、`runtime`・`inner` の
@@ -339,14 +430,15 @@ impl Service {
         let end = Timestamp::from_unix_secs(today.unix_secs() + 86_400).unwrap_or(now);
         let complete = |value: u64, unit| MetricReading::complete(value, unit, now);
 
-        let open_items = open_attention_items_by_project(state)
+        let mut by_project = open_attention_items_by_project(state);
+        let admission = admission_counts(&by_project)
             .remove(project)
             .unwrap_or_default();
+        let open_items = by_project.remove(project).unwrap_or_default();
         let open = u64::try_from(open_items.len()).unwrap_or(u64::MAX);
         let open_count = complete(open, MetricUnit::Count);
-        // 生成予約はまだ作らないので、常に 0。判定に使う件数は未解決だけ。
+        // 生成予約はまだ作らないので、常に 0。判定に使う件数は未解決だけ（[`admission_counts`]）。
         let reserved_count = complete(0, MetricUnit::Count);
-        let admission = open;
         let oldest = open_items.iter().map(|item| item.created_at).min();
         let oldest_open_age_s = match oldest {
             None => MetricReading {
@@ -453,10 +545,7 @@ impl Service {
     }
 
     /// 応答を組み立てる。`record.since` は呼ぶ側が決めた段の入った時刻（保存の有無は問わない）。
-    /// `connected` は止める機能につながっているか。つながっていなければ、保存が `enforce` でも止める効果
-    /// （実効の段・`hold`・`held`）は返さない。
     fn pressure_response(
-        connected: bool,
         project: &ProjectId,
         record: &PressureRecord,
         state: &StoredState,
@@ -465,7 +554,7 @@ impl Service {
     ) -> AttentionPressureResponse {
         let hold_limit = effective_hold_limit(state, project);
         let daily_target = daily_target_of(state, project);
-        let enforce = record.mode == Mode::Enforce && connected;
+        let enforce = record.mode == Mode::Enforce;
         let stages = valid_stages(record, hold_limit);
         let would = measured.admission.map(|_| highest(&record.since));
         let latched = highest(&record.since);
@@ -602,7 +691,7 @@ impl Service {
             GeneratorKind::NewWork => Stage::L3,
         };
         let would_hold = |kind: GeneratorKind| would.map(|stage| stage >= threshold_stage(kind));
-        // 接続した生成経路（Dot への Todo の Track の知らせ）は、新規作業（L3）と低優先度の新規 Track（L2）。
+        // 接続した生成経路（Deck が自分で始める作業）は、新規作業（L3）と低優先度の新規 Track（L2）。
         // 調査・探索は未接続のまま `not_supported`。
         let generators = [
             GeneratorKind::Survey,
@@ -697,12 +786,7 @@ impl Service {
         let mut shown = detected_record(&record, hold_limit).unwrap_or(record);
         shown.since = next_since(&shown, hold_limit, measured.admission, now);
         Ok(Self::pressure_response(
-            self.pressure_enforcement_connected(),
-            project,
-            &shown,
-            &state,
-            &measured,
-            now,
+            project, &shown, &state, &measured, now,
         ))
     }
 
@@ -812,13 +896,6 @@ impl Service {
             Some(_) => {}
         }
 
-        if request.mode == Mode::Enforce && !self.pressure_enforcement_connected() {
-            return Err(fail(
-                PressureErrorCode::InvalidPressurePolicy,
-                "まだ自動で止める機能につながっていないので、enforce は選べない。observe で計測できる",
-            ));
-        }
-
         let mut next = apply_put(&current, hold_limit, &request)
             .map_err(|message| fail(PressureErrorCode::InvalidPressurePolicy, message))?;
         if next.config() != current.config() {
@@ -833,14 +910,7 @@ impl Service {
         let measured = self.measure_pressure(&state, &closed, project, now, offset);
         next.since = next_since(&next, hold_limit, measured.admission, now);
 
-        let response = Self::pressure_response(
-            self.pressure_enforcement_connected(),
-            project,
-            &next,
-            &state,
-            &measured,
-            now,
-        );
+        let response = Self::pressure_response(project, &next, &state, &measured, now);
         let body = serde_json::to_string(&response)
             .map_err(|error| unavailable(format!("応答を作れない: {error}")))?;
         let headers = BTreeMap::from([(
@@ -1119,14 +1189,8 @@ impl Service {
     ) -> Result<Admission, PressureFailure> {
         let response = self.attention_pressure(&Principal::human("service"), project)?;
         let measurement_missing = response.would_stage.is_none();
-        // 止める機能につながっていなければ、保存が enforce でも observe（警告だけ）として判定する。
-        let mode = if self.pressure_enforcement_connected() {
-            response.policy.mode
-        } else {
-            Mode::Observe
-        };
         Ok(decide(
-            mode,
+            response.policy.mode,
             response.active_stage,
             response.would_stage,
             measurement_missing,
@@ -1136,13 +1200,13 @@ impl Service {
     }
 
     /// 定期の処理から、全企画の段の入った時刻を最新の実測に合わせて保存する（設定世代は進めない）。
-    /// `runtime` のロックを持ったまま呼ぶ。`open_counts` は同じ `state` から数えた企画ごとの未解決の件数
-    /// （`open_attention_by_project`。表にない企画は 0）で、計測の `admission_count` と同じ規則になる。
+    /// `runtime` のロックを持ったまま呼ぶ。`admissions` は同じ `state` から数えた [`admission_counts`]
+    /// （表にない企画は 0）で、計測の `admission_count` と同じ規則になる。
     /// 失敗は記録するだけで、既存の処理を止めない。
     pub(super) fn tick_pressure_locked(
         &self,
         state: &StoredState,
-        open_counts: &BTreeMap<ProjectId, usize>,
+        admissions: &BTreeMap<ProjectId, u64>,
         now: Timestamp,
     ) {
         let result = (|| -> Result<(), PressureFailure> {
@@ -1168,8 +1232,7 @@ impl Service {
                     }
                     Err(failure) => return Err(failure),
                 };
-                let open = open_counts.get(project).copied().unwrap_or(0);
-                let admission = Some(u64::try_from(open).unwrap_or(u64::MAX));
+                let admission = Some(admissions.get(project).copied().unwrap_or(0));
                 let hold_limit = effective_hold_limit(state, project);
                 let mut next = record.clone();
                 next.since = next_since(&record, hold_limit, admission, now);

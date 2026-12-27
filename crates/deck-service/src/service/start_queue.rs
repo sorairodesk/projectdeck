@@ -1011,7 +1011,17 @@ impl Service {
         // 区画がふさがっていれば、順番より先に、区画の待ちにする。
         let in_line = track_of(&state, track)
             .filter(|t| moved_from.is_none() && !lane_lock::busy(&state, t, lanes.as_deref()));
-        let ahead = in_line.and_then(|t| self.ahead_of(&state, t));
+        // 判断待ちの段階で止める企画（#783）。利用者がその場で許可した頼みは、画面から始めるのと同じに扱う。
+        let pressed = match in_line.filter(|_| allowed != Some(AllowedBy::User)) {
+            Some(t) => self.pressure_holds(&state)?.held(t),
+            None => None,
+        };
+        let ahead = match pressed {
+            Some(message) => Some((StartWait::Attention, message)),
+            None => in_line
+                .and_then(|t| self.ahead_of(&state, t))
+                .map(|reason| (reason, "同じ企画で、先に並んでいる作業が空きを待っている")),
+        };
         let usage_ahead = in_line.map_or_else(Vec::new, |t| self.usage_ahead(&state, t));
         let mut unsent = None;
         let mut asked = write.clone();
@@ -1028,10 +1038,7 @@ impl Service {
             unsent = Some(from).filter(|from| self.limit_move_unsent(from));
         }
         let (result, reason) = match ahead {
-            Some(reason) => {
-                let error = conflict("同じ企画で、先に並んでいる作業が空きを待っている");
-                (Err(error), Some(reason))
-            }
+            Some((reason, message)) => (Err(conflict(message)), Some(reason)),
             None => {
                 let result = self.process_dot_write_after(
                     runtime,
@@ -1049,9 +1056,20 @@ impl Service {
         match result {
             // 始めようとしている間に止まったか、保護されたか、版の切り替えの準備に入った。前からの待ちは残す。
             Err(error) if is_put_off(&error.message) => Err(error),
+            // 列は Track に1つなので、段階で止めた頼みを入れると、枠切れで止まった別の Issue の会話の続きが外れる。続きは
+            // 段階では止めないので、新しい頼みのほうを断る（#783）。
+            Err(mut error) if pressed.is_some() && beside() => {
+                error.message.push_str(
+                    "。この Track では、枠切れで止まった別の Issue の会話の続きが待っているので、順番待ちにも入れていない。続きが終わってから頼み直すこと",
+                );
+                Err(error)
+            }
             Err(error)
                 if let Some(
-                    reason @ (StartWait::Host | StartWait::ProjectCap | StartWait::Usage),
+                    reason @ (StartWait::Host
+                    | StartWait::ProjectCap
+                    | StartWait::Usage
+                    | StartWait::Attention),
                 ) = reason =>
             {
                 let state = lock(&self.inner).store.state()?;
@@ -1095,7 +1113,7 @@ impl Service {
                     queue.push(waiting);
                 }
                 self.note_waits(&state, vec![(track.clone(), work.project.clone(), reason)]);
-                let never = reason == StartWait::ProjectCap
+                let never = matches!(reason, StartWait::ProjectCap | StartWait::Attention)
                     && self.start_policy(&state).cap(&work.project) == Some(0);
                 let then = if never {
                     "順番待ちに入れたが、この企画は自動で始めない設定（上限0件）なので、待っても始まらない。利用者に、上限を上げるか、画面の「作業用を始める」で始めるかを伝えること。同じ Track を重ねて始めないこと"
@@ -1325,7 +1343,13 @@ impl Service {
             round.wait(id, project, StartWait::Failures);
             return Ok(());
         }
-        if attention_held(&state).contains_key(project) {
+        // 段階（#783）は新しい作業だけを止め、枠切れで止まった会話の続きは止めない。
+        let new_work = track_of(&state, id).filter(|_| from.is_none());
+        let pressed = match new_work {
+            Some(track) => self.held_by_pressure(round, &state, track)?,
+            None => false,
+        };
+        if pressed || attention_held(&state).contains_key(project) {
             round.wait(id, project, StartWait::Attention);
             return Ok(());
         }
