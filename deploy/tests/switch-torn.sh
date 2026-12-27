@@ -113,6 +113,16 @@ has "old が動いている"
 kill "$(cat "$FAKE/units/old.pid")"
 rm "$FAKE/units/old.pid"
 
+# 起動に失敗して、やり直しを待っている版があるときも（すぐ起きるので、動いているとみなす）。
+printf '#!/bin/sh\n[ "$1 $2" != "is-active deck-service@old.service" ] || { echo activating; exit 3; }\nexec "%s" "$@"\n' \
+    "$FAKE/systemctl" >"$work/waiting"
+chmod +x "$work/waiting"
+code=0
+out="$(DECK_SYSTEMCTL="$work/waiting" "$deckctl" switch next 2>&1)" || code=$?
+[ "$code" = 3 ] || fail "やり直しを待つ版があるのに進んだ（$code）"
+has "old が動いている（activating）"
+[ "$(stored)" = "$kept" ] || fail "やり直しを待つ版があるのに保存先を触った"
+
 # どの版のユニットでもないプロセスが保存先を開いているときも。
 sleep 60 <"$DECK_HOME/data/deck.sqlite3" &
 holder=$!
