@@ -698,6 +698,7 @@ async fn a_start_that_fails_without_a_process_ends_at_once() {
         assert_eq!(disk.guard(&session.id), ExecutorGuard::Reclaimed);
         let notes = d.notes(&session.id).await;
         assert!(notes.len() == 1 && notes[0].contains(why), "{notes:?}");
+        assert!(!notes[0].contains("claude"), "{notes:?}");
         assert_eq!(d.h.session_queue(&session.id).await, ["実装して"]);
         d.start(request(&format!("c{n}"), 1, None)).unwrap();
     }
@@ -905,6 +906,27 @@ async fn an_ending_codex_keeps_its_own_ending_at_shutdown() {
         let ended = d.session(&codex).await;
         assert_eq!(ended.state, SessionState::Done, "{closed}");
         assert_eq!(ended.restart_handling.is_none(), closed);
+    }
+}
+
+/// 頼まれていないのに会話が終わったら、わけが会話に残る。利用者が終わらせたときは残さない（#2173）。
+#[tokio::test]
+async fn a_conversation_that_breaks_says_why() {
+    for closed in [false, true] {
+        let disk = Disk::new(&format!("svc-broken-{closed}"));
+        let d = disk.open();
+        let (id, world) = d.working().await;
+        if closed {
+            let _ = d.h.service.close_session(&id);
+            d.until(&id, SessionState::Done).await;
+            assert!(d.notes(&id).await.is_empty());
+            continue;
+        }
+        world.crash();
+        d.until(&id, SessionState::Failed).await;
+        let notes = d.notes(&id).await;
+        let told = "Codex のプロセスが終わったので、この会話は終わりました。続きはできません。";
+        assert_eq!(notes, [told]);
     }
 }
 

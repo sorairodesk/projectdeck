@@ -1404,6 +1404,28 @@ async fn a_lost_allow_is_refused_and_told() {
     assert_eq!(disk.undelivered(&id, "ls").len(), 1);
 }
 
+/// 開いたまま再起動した確認は、前提が変わったのではなく、再起動で答えられなくなったと出す（#2173）。
+#[tokio::test]
+async fn a_card_lost_in_a_restart_says_so() {
+    for crash in [false, true] {
+        let disk = Disk::new(&format!("approve-lost-{crash}"));
+        let d = disk.open();
+        let (_, world) = d.working().await;
+        world.ask(1, "ls", &ALL);
+        let card = d.card().await;
+        if !crash {
+            d.h.service.shutdown();
+        }
+        drop(d);
+        let d = disk.open();
+        assert!(d.cards().await.is_empty());
+        assert_eq!(
+            d.summary(&card),
+            "失効（Deck の再起動で答えられなくなった）"
+        );
+    }
+}
+
 /// 答えを渡している途中で Deck が止まったら、次の起動で「分からない」にして、1行残す。送り直さない。
 #[tokio::test]
 async fn an_answer_being_sent_when_deck_stops_is_told_after_the_restart() {

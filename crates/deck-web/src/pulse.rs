@@ -17,6 +17,7 @@ use deck_api::{Column, PausedHold, SessionState, Timestamp};
 
 use crate::cards::ago;
 use crate::chat::state_label;
+use crate::codex::ENDING_LABEL;
 
 /// WIP のカードで、これだけ動きがなければ警告の色にする（3時間）。
 ///
@@ -28,6 +29,8 @@ pub const IDLE_WARN_SECS: i64 = 3 * 3600;
 pub struct Pulse {
     /// カードに出しているセッションの状態（[`deck_api::TrackCard::activity`]）。
     pub activity: SessionState,
+    /// `activity` の `Interrupted` が、終わる途中の Codex か（[`crate::cards::CardSessions::ending`]）。
+    pub ending: bool,
     /// 表示の時点で観測が新しいか。利用枠の戻りを待つカードは、待っていることをサービスの記録で知るので、いつも真。
     pub observing: bool,
     /// 最後に観測した時刻。
@@ -165,6 +168,10 @@ impl Pulse {
                     }
                 },
             ),
+            PulseKind::Ended if self.ending => (
+                ENDING_LABEL.to_owned(),
+                "Codex の会話を終わらせています。続きは送れません",
+            ),
             PulseKind::Ended => (
                 match self.last_move() {
                     Some(at) => format!("{} {}", state_label(self.activity), ago(at, now)),
@@ -193,6 +200,7 @@ mod tests {
     fn pulse(observing: bool, observed: Option<i64>, moved: Option<i64>) -> Pulse {
         Pulse {
             activity: SessionState::Working,
+            ending: false,
             observing,
             observed_at: observed.map(at),
             moved_at: moved.map(at),
@@ -351,6 +359,19 @@ mod tests {
             };
             assert_eq!(unknown.line(Column::InProgress, false, now).text, label);
         }
+    }
+
+    /// 終わる途中の Codex は、続きを送れる中断と言わない。
+    #[test]
+    fn an_ending_codex_is_not_called_interrupted() {
+        let ending = Pulse {
+            activity: SessionState::Interrupted,
+            ending: true,
+            ..pulse(true, Some(0), Some(0))
+        };
+        let line = ending.line(Column::InProgress, false, at(60));
+        assert_eq!(line.text, ENDING_LABEL);
+        assert!(!line.note.contains("中断") && !line.warn);
     }
 
     #[test]

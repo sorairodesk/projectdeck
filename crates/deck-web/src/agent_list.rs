@@ -6,9 +6,9 @@
 
 use deck_api::{
     AgentList, AgentRow, AgentSectionKind, AgentSession, BindingTarget, Effort, ExternalSource,
-    GitHubItem, ProjectId, RestartAction, RestartHandling, SessionId, SessionRole, SessionSaid,
-    SessionState, StateSnapshot, Timestamp, Track, TrackCard, TrackItem, UsageTotal, WorkRef,
-    WorkSummary, is_held_permission,
+    GitHubItem, ProjectId, Provider, RestartAction, RestartHandling, SessionId, SessionRole,
+    SessionSaid, SessionState, StateSnapshot, Timestamp, Track, TrackCard, TrackItem, UsageTotal,
+    WorkRef, WorkSummary, is_held_permission,
 };
 
 use crate::cards::{ago, card_tone_class, clock, session_class};
@@ -82,6 +82,8 @@ pub struct Side {
     pub paused: bool,
     /// 利用枠が切れて止まり、枠が戻るのを待っているか（[`limit_wait`]）。
     pub limited: bool,
+    /// 終わる途中の Codex か。続きを送れる Claude の中断と分ける。
+    pub ending: bool,
     /// セッションの開始。
     pub started_at: Option<Timestamp>,
     /// 出しておく再起動のあとの扱い（[`shown_restart`]）。
@@ -349,6 +351,7 @@ pub fn side_of(state: &StateSnapshot, id: &SessionId, unread: bool, now: Timesta
             .map(|ci| (ci.label.clone(), card_tone_class(ci.tone))),
         paused: paused_since(session).is_some(),
         limited: limit_wait(state, session).is_some(),
+        ending: session.provider == Provider::Codex && session.state == SessionState::Interrupted,
         started_at: session.started_at,
         restart: shown_restart(session, &state.said, now).cloned(),
     }
@@ -439,6 +442,7 @@ fn row_view(row: &AgentRow, side: &Side, offline: bool, now: Timestamp, offset: 
             // 更新のあとも、続きは枠が戻ってから頼む。
             Side { limited: true, .. } => LIMIT_LABEL,
             Side { paused: true, .. } => PAUSED_LABEL,
+            Side { ending: true, .. } if state == SessionState::Interrupted => codex::ENDING_LABEL,
             _ => state_label(state),
         },
         // つながらない間は、今の動きと検査を事実として出さない。
@@ -1509,6 +1513,23 @@ mod tests {
                 "使用量 $1.50（入力 1.2M・出力 4.3k）",
                 "コンテキスト 800",
             ]
+        );
+    }
+
+    /// 終わる途中の Codex を、会話の画面と同じ言葉で出す（#2173）。
+    #[test]
+    fn an_ending_codex_is_named_as_in_its_session() {
+        let mut state = snapshot();
+        let mut ending = session("x", "interrupted", "fresh");
+        ending.provider = Provider::Codex;
+        state.sessions = vec![ending.clone()];
+        let side = side_of(&state, &ending.id, false, at(NOW));
+        let badge = |shown| row_view(&row("x", shown, Some(NOW)), &side, false, at(NOW), 0).badge;
+        assert_eq!(badge(SessionState::Interrupted), codex::ENDING_LABEL);
+        // 観測が古ければ、終わる途中とも言い切らない。
+        assert_eq!(
+            badge(SessionState::Unknown),
+            state_label(SessionState::Unknown)
         );
     }
 }

@@ -8,10 +8,10 @@ use deck_api::{
     AgentSession, AttentionItem, BindingTarget, BranchPush, CardTone, Column, Coordinator,
     FetchState, Freshness, GitHubItem, IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId,
     MergeQueueState, PausedHold, PrReview, PrReviewId, PrReviewState, PrState, Priority, ProjectId,
-    ProjectRoute, ProjectSummary, RepoRef, RestartHandling, SessionId, SessionRole, SessionState,
-    SourceKind, StateSnapshot, Tag, Timestamp, TrackActor, TrackCard, TrackItem, TrackPlaces,
-    TrackProvenance, TrackWorktree, WeeklyTimeUse, WorkRef, WorktreeState, percent_encode,
-    project_hue,
+    ProjectRoute, ProjectSummary, Provider, RepoRef, RestartHandling, SessionId, SessionRole,
+    SessionState, SourceKind, StateSnapshot, Tag, Timestamp, TrackActor, TrackCard, TrackItem,
+    TrackPlaces, TrackProvenance, TrackWorktree, WeeklyTimeUse, WorkRef, WorktreeState,
+    percent_encode, project_hue,
 };
 
 use crate::chat;
@@ -467,6 +467,8 @@ pub struct CardSessions {
     pub app: Option<String>,
     /// 作業のセッションが、利用枠が戻るのを待っているか（[`chat::limit_wait`]）。
     pub limited: bool,
+    /// カードに出す `Interrupted` が、終わる途中の Codex か（サービスの札と同じ決め方）。
+    pub ending: bool,
     /// 作業のセッションを、Deck の更新のために一時停止した時刻（[`chat::paused_since`]）。`limited` のときは、続きは枠が
     /// 戻ってから頼むので、枠のほうだけを言うよう `None`。
     pub paused: Option<Timestamp>,
@@ -1201,6 +1203,8 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
     let mut chat = None;
     let mut stopped = None;
     let mut failed = Vec::new();
+    // 終わる途中の Codex だけか。続きを送れる Claude の中断もあれば、そちらを言う。
+    let (mut ending, mut interrupted) = (false, false);
     for binding in &snapshot.bindings {
         let bound = match &binding.target {
             BindingTarget::Track(id) => *id == card.track.id,
@@ -1217,6 +1221,12 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         else {
             continue;
         };
+        if session.state == SessionState::Interrupted {
+            match session.provider {
+                Provider::Codex => ending = true,
+                Provider::ClaudeCode => interrupted = true,
+            }
+        }
         let latest = match session.role {
             Some(SessionRole::Chat) => &mut chat,
             Some(SessionRole::Work) | None => &mut work,
@@ -1277,6 +1287,7 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> 
         chat: href(chat),
         app,
         limited,
+        ending: ending && !interrupted,
         paused,
         paused_hold,
         terminal,
@@ -1408,6 +1419,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
                 true => SessionState::Queued,
                 false => activity,
             },
+            ending: sessions.ending && activity == SessionState::Interrupted,
             observing: limited || card.freshness.for_display(as_of, now).is_fresh(),
             observed_at: card.observed_at,
             moved_at: card.moved_at,
@@ -2553,6 +2565,7 @@ mod tests {
             card.pulse,
             Some(Pulse {
                 activity: SessionState::WaitingInput,
+                ending: false,
                 observing: true,
                 observed_at: Some(at()),
                 moved_at: None,
@@ -3323,6 +3336,7 @@ mod tests {
                 chat: Some(route::session_href(&SessionId("chat".into()))),
                 app: None,
                 limited: false,
+                ending: false,
                 paused: None,
                 paused_hold: None,
                 terminal: None,
@@ -3343,6 +3357,7 @@ mod tests {
                 chat: None,
                 app: None,
                 limited: false,
+                ending: false,
                 paused: None,
                 paused_hold: None,
                 terminal: None,
@@ -3502,6 +3517,24 @@ mod tests {
         let shown = |state: &StateSnapshot| shown_at(state, at(), true);
         let href = |id: &str| route::session_href(&SessionId(id.into()));
         assert_eq!(shown(&state), (true, href("w")));
+        // 止めたのでなく、終わる途中の Codex なら、そう言う。中断した Claude もいれば、そちらを言う（#2173）。
+        let mut ending = state.clone();
+        ending.sessions[0].paused_for_update = None;
+        ending.sessions[0].provider = Provider::Codex;
+        let is_ending = |state: &StateSnapshot| {
+            let card = board_cards(state, "p", Column::InProgress, at(), true).remove(0);
+            card.pulse.unwrap().ending
+        };
+        assert!(is_ending(&ending));
+        let mut claude = ending.sessions[0].clone();
+        claude.id = SessionId("c".into());
+        claude.provider = Provider::ClaudeCode;
+        ending.sessions.push(claude);
+        ending.bindings.push(WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId("c".into()),
+        });
+        assert!(!is_ending(&ending));
         // 続きをまだ頼めないわけは、カードの説明にも出す。
         let mut held = state.clone();
         held.sessions[0].paused_hold = Some(PausedHold::BotStopped);

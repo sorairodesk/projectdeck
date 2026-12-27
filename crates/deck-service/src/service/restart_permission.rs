@@ -22,6 +22,7 @@
 //!
 //! 判断待ちの ID は `restart-perm:<前の確認の ID>` にする。
 
+use super::attention_stale::unneeded;
 use super::bot_send::BotSent;
 use super::*;
 
@@ -150,14 +151,23 @@ impl Service {
         item: &AttentionItem,
         reissue: bool,
     ) -> Result<(), StoreError> {
-        let resolved = AttentionResolved {
-            id: item.id.clone(),
-            status: AttentionStatus::Dismissed,
-            answer: None,
-            resolved_at: now,
-            resolution: Some(AttentionResolution::Superseded),
+        // Codex には再開の問いを出さないので、わけを残さないと、前提が変わったように読める。
+        let codex = item
+            .permission
+            .as_ref()
+            .is_some_and(|p| p.approval.is_some());
+        let closed = if codex {
+            unneeded(&item.id, "Deck の再起動で答えられなくなった", now)
+        } else {
+            DeckEvent::AttentionResolved(AttentionResolved {
+                id: item.id.clone(),
+                status: AttentionStatus::Dismissed,
+                answer: None,
+                resolved_at: now,
+                resolution: Some(AttentionResolution::Superseded),
+            })
         };
-        let mut events = vec![DeckEvent::AttentionResolved(resolved)];
+        let mut events = vec![closed];
         if reissue {
             events.push(DeckEvent::AttentionOpened(reissued(item, now)));
         }

@@ -1017,6 +1017,8 @@ fn track_card(
         && sessions
             .iter()
             .all(|s| matches!(s.state, SessionState::Done | SessionState::Failed));
+    // Codex の `Interrupted` は、終わる途中だけ。続きを送れる Claude の中断と分ける。
+    let ending = picked().all(|session| session.provider == Provider::Codex);
     let queue = super::merge_queue::card_badge(&state.merge_queue, linked);
     // 開いている（Draft でない）PR を、まだキューにないときだけ入れられる。
     let enqueue = pr
@@ -1038,8 +1040,8 @@ fn track_card(
         issue: issues.first().cloned(),
         issues,
         pr: card_pr(track, pr.as_ref()),
-        agent: agent_badge(activity, freshness.is_fresh(), waiting, stalled),
-        stale_agent: agent_badge(activity, false, waiting, stalled),
+        agent: agent_badge(activity, freshness.is_fresh(), waiting, stalled, ending),
+        stale_agent: agent_badge(activity, false, waiting, stalled, ending),
         queue,
         enqueue,
         order: track_order::card_order(track, state, holders),
@@ -1360,11 +1362,13 @@ fn ci_badge(state: CiState) -> CardBadge {
 ///
 /// `stalled` は、作業中の列なのに動いているセッションがないこと。セッションがない、または終わった・
 /// 失敗したと分かっているときは、作業が止まっていると文と色で示す（観測が古い `Done`・`Failed` は未確認のまま）。
+/// `ending` は、`Interrupted` が、終わる途中の Codex であること。
 fn agent_badge(
     activity: Option<SessionState>,
     fresh: bool,
     waiting: bool,
     stalled: bool,
+    ending: bool,
 ) -> CardBadge {
     use SessionState::*;
     if stalled && !waiting {
@@ -1392,6 +1396,7 @@ fn agent_badge(
         Some(WaitingPermission) => ("Agent・許可待ち", CardTone::Waiting),
         Some(WaitingInput) => ("Agent・回答待ち", CardTone::Waiting),
         Some(Idle) => ("Agent・次の送信待ち", CardTone::Idle),
+        Some(Interrupted) if ending => ("Agent・終わらせている途中", CardTone::Idle),
         Some(Interrupted) => ("Agent・中断", CardTone::Idle),
         Some(Done) => ("Agent・終了", CardTone::Done),
         Some(Failed) => ("Agent・失敗", CardTone::Failed),
@@ -1742,6 +1747,32 @@ mod tests {
         );
         assert_eq!(cards[0].moved_at, Some(at()));
 
+        // 終わる途中の Codex を、続きを送れる Claude の「中断」と言わない。どちらもいれば、続けられるほうを言う。
+        for (codex, label) in [
+            ([true, true], "Agent・終わらせている途中"),
+            ([true, false], "Agent・中断"),
+            ([false, false], "Agent・中断"),
+        ] {
+            for (session, codex) in state.sessions.iter_mut().zip(codex) {
+                session.state = SessionState::Interrupted;
+                session.provider = if codex {
+                    Provider::Codex
+                } else {
+                    Provider::ClaudeCode
+                };
+            }
+            let cards = track_cards(
+                &state,
+                now,
+                &|_, _| false,
+                &|_| false,
+                &moved_of,
+                &|_| false,
+                &HashMap::new(),
+            );
+            assert_eq!(cards[0].display.agent.label, label);
+        }
+
         state.bindings.clear();
         let cards = track_cards(
             &state,
@@ -2037,19 +2068,19 @@ mod tests {
     fn agent_badge_hides_stale_state_but_keeps_the_waiting_color() {
         let working = Some(SessionState::Working);
         assert_eq!(
-            agent_badge(working, true, false, false),
+            agent_badge(working, true, false, false, false),
             badge("Agent・作業中", CardTone::Working)
         );
         assert_eq!(
-            agent_badge(working, false, false, false),
+            agent_badge(working, false, false, false, false),
             badge("Agent・未確認", CardTone::Unknown)
         );
         assert_eq!(
-            agent_badge(working, false, true, false),
+            agent_badge(working, false, true, false, false),
             badge("Agent・未確認", CardTone::Waiting)
         );
         assert_eq!(
-            agent_badge(None, false, false, false),
+            agent_badge(None, false, false, false, false),
             badge("Agent 未着手", CardTone::Unknown)
         );
     }
@@ -2189,28 +2220,28 @@ mod tests {
         let warn = |label: &str| badge(label, CardTone::Failed);
         // セッションがない。
         assert_eq!(
-            agent_badge(None, false, false, true),
+            agent_badge(None, false, false, true, false),
             warn("作業中だが、この作業に紐づいたセッションがない")
         );
         // 終わった・失敗したセッションだけ（観測が新しいとき）。
         for ended in [SessionState::Done, SessionState::Failed] {
             assert_eq!(
-                agent_badge(Some(ended), true, false, true),
+                agent_badge(Some(ended), true, false, true, false),
                 warn("作業中だが、紐づいたセッションが終わっている")
             );
         }
         // 観測が古ければ、終わったと言い切らない。判断待ちがあれば待ちの色を優先する。
         assert_eq!(
-            agent_badge(Some(SessionState::Done), false, false, true),
+            agent_badge(Some(SessionState::Done), false, false, true, false),
             badge("Agent・未確認", CardTone::Unknown)
         );
         assert_eq!(
-            agent_badge(None, false, true, true),
+            agent_badge(None, false, true, true, false),
             badge("Agent 未着手", CardTone::Waiting)
         );
         // 作業中の列でなければ、これまでどおり。
         assert_eq!(
-            agent_badge(None, false, false, false),
+            agent_badge(None, false, false, false, false),
             badge("Agent 未着手", CardTone::Unknown)
         );
     }

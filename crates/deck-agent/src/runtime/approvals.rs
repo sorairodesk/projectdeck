@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use deck_api::{DeckEvent, Timestamp};
 
+use super::reclaim::why;
 use super::{PreWriterHook, Supervised, lock, new_uuid, now};
 use crate::{
     AgentError, AnswerCause, AnswerDelivery, ApprovalAnswer, ApprovalAnswerError,
@@ -483,7 +484,7 @@ fn start_recovery<W: CliWriter + 'static>(
     }
     // 回収を始めた（子が終わったのは、こちらが始めた回収の結果かもしれない）。始める前に終わっていた場合だけが
     // `AlreadyGone`（上で返した）なので、ここは常に `Reaping`。
-    begin_reap(sup);
+    begin_reap(sup, Some(why::UNRECOVERED));
     ApprovalRecovery::Reaping
 }
 
@@ -510,7 +511,7 @@ pub(super) fn watch_stop<W: CliWriter + 'static>(sup: Supervised<W>, serial: u64
                 return;
             }
             if late {
-                begin_reap(&sup);
+                begin_reap(&sup, Some(why::SLOW_STOP));
                 return;
             }
             if Instant::now() >= recheck {
@@ -535,7 +536,7 @@ pub(super) fn watch_turn<W: CliWriter + 'static>(sup: Supervised<W>, serial: u64
                 return;
             }
             if late {
-                begin_reap(&sup);
+                begin_reap(&sup, Some(why::NO_REPLY));
                 return;
             }
             drop(machine);
@@ -544,12 +545,12 @@ pub(super) fn watch_turn<W: CliWriter + 'static>(sup: Supervised<W>, serial: u64
     });
 }
 
-/// stdin を閉じて回収を頼む。待たない。状態のロックの中からも呼べる。
-pub(super) fn begin_reap<W>(sup: &Supervised<W>) {
+/// stdin を閉じて回収を頼む。待たない。状態のロックの中からも呼べる。`why` は [`super::reclaim::begin`]。
+pub(super) fn begin_reap<W>(sup: &Supervised<W>, why: Option<&'static str>) {
     sup.comm_ok.store(false, Ordering::SeqCst);
     // 積んだ行は捨てる。壊れた通信路や、もう信用しない世代に、続きを書かない。
     sup.input.abandon();
-    super::reclaim::begin(sup, false);
+    super::reclaim::begin(sup, false, why);
 }
 
 /// `rpc_binding_missing`／`adapter_failure` のとき、呼出し入力とは独立した監督記録で元の世代・要求が
@@ -568,7 +569,7 @@ fn recover_if_unresolved<W: CliWriter + 'static>(
     if child_gone(sup) {
         return ApprovalRecovery::AlreadyGone;
     }
-    begin_reap(sup);
+    begin_reap(sup, Some(why::UNRECOVERED));
     ApprovalRecovery::Reaping
 }
 

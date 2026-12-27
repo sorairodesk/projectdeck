@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use codex_support::*;
 use deck_agent::{
-    AgentError, AgentRuntime, ApprovalChoice, BotStopRequest, CliRuntime, ExecutorRoute, StopOp,
-    StopPort,
+    AgentError, AgentRuntime, ApprovalChoice, BotStopRequest, CliRuntime, ExecutorRoute,
+    ExecutorSignal, StopOp, StopPort,
 };
 use deck_api::{DeckEvent, HostId, SessionId, SessionState};
 use serde_json::json;
@@ -103,6 +103,24 @@ impl Bench {
         turns.collect()
     }
 
+    /// 今の世代の会話を片付けた、と知らされたわけ。
+    fn broken(&mut self) -> Vec<String> {
+        let mine = (self.h.session.clone(), self.h.generation);
+        let signals = self.h.runtime.drain_signals().into_iter();
+        let told = signals.filter_map(|signal| match signal {
+            ExecutorSignal::Broken {
+                session,
+                generation,
+                reason,
+            } => {
+                assert_eq!((session, generation), mine);
+                Some(reason)
+            }
+            _ => None,
+        });
+        told.collect()
+    }
+
     /// 同じ ID で起こす。
     fn again(&mut self) -> Result<(), AgentError> {
         let mut spec = spec(None);
@@ -125,31 +143,47 @@ impl Bench {
     }
 }
 
-/// 会話がこわれる道は、どれも同じ：ターンと判断待ちをすぐ閉じ、孫が消えるまで終わりを出さない。
+/// 会話がこわれる道は、どれも同じ：ターンと判断待ちをすぐ閉じ、孫が消えるまで終わりを出さない。わけは1回だけ知らせる。
 #[test]
 fn a_broken_session_is_ending_until_everything_is_gone() {
     type Break = fn(&mut Bench);
-    let ways: [(&str, Break); 6] = [
-        ("契約違反", |b| b.h.world().push("{")),
-        ("出力の終わり", |b| b.h.world().crash()),
-        ("孫が出力を持ったまま、親が終わる", |b| {
-            b.h.world().gone.store(true, SeqCst)
+    let ways: [(&str, &str, Break); 6] = [
+        ("契約違反", "正しく読めなかった", |b| {
+            b.h.world().push("{")
         }),
-        ("書こうとして、親の終わりを知る", |b| {
-            b.h.world().gone.store(true, SeqCst);
-            let refused = b.h.runtime.send(&b.h.session, "x").unwrap_err();
-            assert_eq!(refused, AgentError::Exited { code: Some(0) });
+        ("出力の終わり", "プロセスが終わった", |b| {
+            b.h.world().crash()
         }),
-        ("中断の期限", |b| {
-            b.h.runtime.interrupt(&b.h.session).unwrap()
-        }),
-        ("書き込みが詰まる", |b| {
-            *b.h.world().unread.lock().unwrap() = Some("turn/interrupt");
-            b.h.runtime.interrupt(&b.h.session).unwrap();
-        }),
+        (
+            "孫が出力を持ったまま、親が終わる",
+            "プロセスが終わった",
+            |b| b.h.world().gone.store(true, SeqCst),
+        ),
+        (
+            "書こうとして、親の終わりを知る",
+            "プロセスが終わった",
+            |b| {
+                b.h.world().gone.store(true, SeqCst);
+                let refused = b.h.runtime.send(&b.h.session, "x").unwrap_err();
+                assert_eq!(refused, AgentError::Exited { code: Some(0) });
+            },
+        ),
+        (
+            "中断の期限",
+            "中断が時間内に終わらなかった",
+            |b| b.h.runtime.interrupt(&b.h.session).unwrap(),
+        ),
+        (
+            "書き込みが詰まる",
+            "書き込めなくなった",
+            |b| {
+                *b.h.world().unread.lock().unwrap() = Some("turn/interrupt");
+                b.h.runtime.interrupt(&b.h.session).unwrap();
+            },
+        ),
     ];
     std::thread::scope(|scope| {
-        for (what, broken) in ways {
+        for (what, why, broken) in ways {
             scope.spawn(move || {
                 let mut b = Bench::asking(Opts {
                     write_limit: 100 * MS,
@@ -160,6 +194,8 @@ fn a_broken_session_is_ending_until_everything_is_gone() {
                 b.assert_ending(what);
                 b.assert_ends(SessionState::Failed, what);
                 assert_eq!(b.turns(), [true], "{what}");
+                let told = b.broken();
+                assert!(told.len() == 1 && told[0].contains(why), "{what}: {told:?}");
                 // 自分で終わった会話は、閉じるまで持つ。
                 let refused = b.h.runtime.send(&b.h.session, "x").unwrap_err();
                 assert_eq!(refused, AgentError::Exited { code: Some(0) }, "{what}");
@@ -504,6 +540,25 @@ fn how_it_ended_is_decided_once() {
         b.h.runtime.close(&b.h.session).unwrap();
         pushed.join().unwrap();
         b.assert_ends(want, line);
+    }
+}
+
+/// 閉じるのと、落ちるのが重なっても、わけを知らせるのは失敗で終わったときだけ（#2173）。
+#[test]
+fn a_crash_and_a_close_at_once_tell_one_story() {
+    for at in 0..200u32 {
+        let mut b = Bench::new(Opts::default());
+        let world = b.h.world();
+        let crash = std::thread::spawn(move || {
+            std::thread::sleep(MS / 1000 * (at % 50) * 4);
+            world.crash();
+        });
+        let _ = b.h.runtime.close(&b.h.session);
+        crash.join().unwrap();
+        let over = |h: &Harness| !ends(&h.events).is_empty();
+        b.h.wait_until("終わり", over);
+        let failed = ends(&b.h.events) == [SessionState::Failed];
+        assert_eq!(b.broken().len(), usize::from(failed), "{at}");
     }
 }
 

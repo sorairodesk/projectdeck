@@ -18,6 +18,17 @@ const READ_WAIT: Duration = Duration::from_secs(1);
 /// 停止ポートの1回の確認を待つ上限。
 const PROOF_WAIT: Duration = Duration::from_secs(2);
 
+/// 頼まれていないのに片付けるわけ（[`ExecutorSignal::Broken`]）。会話に出すので、画面の言葉で書く。
+pub(super) mod why {
+    pub const SLOW_STOP: &str = "中断が時間内に終わらなかった";
+    pub const NO_REPLY: &str = "発言への返事が時間内に来なかった";
+    pub const UNRECOVERED: &str = "確認の後始末で、作業を中断できなかった";
+    pub const UNREADABLE: &str = "Codex からの知らせを正しく読めなかった";
+    pub const UNWRITABLE: &str = "Codex に書き込めなくなった";
+    /// Deck が止めたときも、ここから見えるのは終わったことだけ。
+    pub const EXITED: &str = "Codex のプロセスが終わった";
+}
+
 /// 1つの世代の回収の進み。
 pub(super) struct Reclaim {
     execution: Registered,
@@ -31,10 +42,12 @@ struct Progress {
     begun: Option<Instant>,
     /// 頼んだのは `close`。直接の子が終わるか、待つのを諦めるまで、行を読み続ける。
     gentle: bool,
+    /// 頼まれていないのに片付けるわけ（[`why`]）。
+    why: Option<&'static str>,
     /// 標準出力を読み終えた。
     read: bool,
-    /// 準備の見張りが終わった。断った理由を出すなら、もう出した。
-    prepared: bool,
+    /// 準備の見張りが終わったら、準備ができていたか。断った理由を出すなら、もう出した。
+    prepared: Option<bool>,
     /// 終わりの出来事を渡し終えた。
     done: bool,
 }
@@ -67,6 +80,12 @@ impl Reclaim {
         lock(&self.progress).begun
     }
 
+    /// 片付けたわけ。準備の途中で終わったものは、断った理由のほうで分かる。
+    fn why(&self) -> Option<&'static str> {
+        let progress = lock(&self.progress);
+        progress.why.filter(|_| progress.prepared == Some(true))
+    }
+
     pub(super) fn done(&self) -> bool {
         lock(&self.progress).done
     }
@@ -75,8 +94,8 @@ impl Reclaim {
         self.wait(until, |progress| progress.done)
     }
 
-    pub(super) fn prepared(&self) {
-        self.update(|progress| progress.prepared = true);
+    pub(super) fn prepared(&self, ready: bool) {
+        self.update(|progress| progress.prepared = Some(ready));
     }
 
     pub(super) fn read_all(&self) {
@@ -84,14 +103,16 @@ impl Reclaim {
     }
 }
 
-/// 回収を頼む。待たない。最初の1回だけが効く。状態のロックの中からも呼べる。
-pub(super) fn begin<W>(sup: &Supervised<W>, gentle: bool) {
+/// 回収を頼む。待たない。最初の1回だけが効く。状態のロックの中からも呼べる。`why` は、頼まれて終わらせるのでない
+/// ときのわけ。
+pub(super) fn begin<W>(sup: &Supervised<W>, gentle: bool, why: Option<&'static str>) {
     if let Some(reclaim) = &sup.reclaim
         && !sup.reaping.swap(true, Ordering::SeqCst)
     {
         reclaim.update(|progress| {
             progress.begun = Some(Instant::now());
             progress.gentle = gentle;
+            progress.why = why;
         });
     }
 }
@@ -112,7 +133,7 @@ pub(super) fn run<W: CliWriter + 'static>(
         progress.begun.is_some()
     }) {
         if gone() {
-            begin(&sup, false);
+            begin(&sup, false, Some(why::EXITED));
         }
     }
     let gentle = lock(&reclaim.progress).gentle;
@@ -134,7 +155,8 @@ pub(super) fn run<W: CliWriter + 'static>(
     reclaim.wait(Instant::now() + READ_WAIT, |progress| progress.read);
     end(&sup, exit.code);
     // 断った理由は、終わりより前に出す。
-    reclaim.wait(Instant::now() + READ_WAIT, |progress| progress.prepared);
+    let prepared = |progress: &Progress| progress.prepared.is_some();
+    reclaim.wait(Instant::now() + READ_WAIT, prepared);
     loop {
         if confirm_descendants_gone(&sup.child, sup.close_grace).is_ok()
             && let Some(proof) = port.reclaimed(&reclaim.execution, &scope_digest, PROOF_WAIT)
@@ -165,8 +187,20 @@ fn finish<W: CliWriter + 'static>(
     if mine != Some(proof.execution()) {
         return false;
     }
+    let generation = *lock(&sup.generation);
     let mut machine = lock(&sup.machine);
     let out = machine.reclaimed(proof, code, now());
+    let failed = |event: &DeckEvent| matches!(event, DeckEvent::SessionUpdated(s) if s.state == deck_api::SessionState::Failed);
+    if out.events.iter().any(failed)
+        && let Some(generation) = generation
+        && let Some(reason) = sup.reclaim.as_ref().and_then(|reclaim| reclaim.why())
+    {
+        sup.events.signal(ExecutorSignal::Broken {
+            session: SessionId(proof.execution().execution_id.clone()),
+            generation,
+            reason: reason.into(),
+        });
+    }
     sup.emit(out);
     true
 }
