@@ -2858,7 +2858,8 @@ mod tests {
     #[test]
     fn a_leaving_codex_is_not_called_interrupted() {
         let mut work = session("w", SessionState::Interrupted);
-        let detail = |work: &AgentSession| left_detail(Some(work), true, &LeftPr::Nothing, str::to_owned);
+        let detail =
+            |work: &AgentSession| left_detail(Some(work), true, &LeftPr::Nothing, str::to_owned);
         assert!(detail(&work).contains("中断したまま"));
         work.provider = Provider::Codex;
         assert!(detail(&work).contains("終わらせている途中"));
