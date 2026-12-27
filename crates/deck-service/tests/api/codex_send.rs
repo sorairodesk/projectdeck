@@ -1106,3 +1106,68 @@ async fn an_image_another_message_carried_to_codex_keeps_its_mark() {
         }
     }
 }
+
+/// 断られた利用者の発言の後ろで止まっている会話だと、窓口と bot への返事と `deck_state` が言う。長く残れば、利用者に1回だけ
+/// 知らせ、片付けたら閉じる（#2175）。
+#[tokio::test]
+async fn a_conversation_stuck_behind_a_refused_message_says_so() {
+    let disk = Disk::new("send-stuck");
+    let d = disk.open();
+    let app = set_up_dot(&d.h, "").await;
+    let _dir = crate::gateway::enable_cloud(&d.h);
+    let cloud = deck_service::cloud_router(d.h.service.clone());
+    let agent = crate::gateway::agent_token(&d.h, "duet").await;
+    let (id, world) = d.codex("k").await;
+    let note = async || {
+        let only = json!({ "sections": ["sessions"] });
+        let (_, state) = tool(&app, "project-p", "deck_state", only).await;
+        let state: Value = serde_json::from_str(&state).unwrap();
+        state["sessions"][0]["note"].as_str().unwrap().to_owned()
+    };
+    let stuck = |text: &str| text.contains("Codex が断った") && !text.contains("手が空い");
+    assert!(!stuck(&note().await));
+    world.silent(true);
+    d.say(&id, "a").unwrap();
+    d.wait_turns(&["a"]);
+    world.answer(
+        "turn/start",
+        json!({ "error": { "code": -1, "message": "いっぱい" } }),
+    );
+    d.wait_rows(&id, &[row("a", Some("rejected"))]);
+    world.silent(false);
+
+    let arguments = json!({ "session": id.0, "text": "窓口から" });
+    let (failed, told) =
+        crate::gateway::gateway_tool(&cloud, &agent, "send_to_session", arguments).await;
+    assert!(!failed && stuck(&told.to_string()), "{told}");
+    let (failed, told) = d.bot_says(&app, &id, "bot から").await;
+    assert!(!failed && stuck(&told), "{told}");
+    assert!(stuck(&note().await), "{}", note().await);
+
+    let notices = async || {
+        let open = d.h.state().await.attention.into_iter();
+        let open = open.filter(|item| item.id.0.starts_with("stall:message:"));
+        open.collect::<Vec<_>>()
+    };
+    let watch = |secs| {
+        d.h.advance(secs);
+        d.h.service.watch_stalls().unwrap();
+    };
+    watch(50 * 60);
+    assert!(notices().await.is_empty());
+    watch(11 * 60);
+    let first = notices().await;
+    let [notice] = &first[..] else {
+        panic!("{first:?}")
+    };
+    assert!(stuck(&notice.ask), "{}", notice.ask);
+    assert_eq!(notice.session.as_ref(), Some(&id));
+    watch(60 * 60);
+    assert_eq!(notices().await.len(), 1);
+
+    let refused = d.first_row(&id);
+    d.h.service.cancel_queued_message(&refused.id).unwrap();
+    watch(5 * 60);
+    assert!(notices().await.is_empty());
+    assert!(!stuck(&note().await));
+}

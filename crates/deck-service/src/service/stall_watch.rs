@@ -74,13 +74,16 @@
 //!    いる間は、直ったかが分からないので、時計を続け、解けたことにもしない。つながったと分かるわけ（ホストの混雑、
 //!    利用枠など）か、まだ始める番でないわけに変わったら数え直す。アカウントを使えない判断待ち（#646）が開いて
 //!    いる間は重ねて知らせず、閉じてから数える。
+//! 8. **渡らずに残った発言の後ろで止まった Codex の会話**（#2175）：利用者の発言を Codex が断ったか、届いたか分からない
+//!    まま、[`MESSAGE_STALL_SECS`] 秒たっても残っているもの。後ろの発言（bot と窓口の分も）は、利用者が画面で直すまで
+//!    渡らないので、dot には知らせず利用者に知らせる。直すか取り消すか、会話が終われば解ける。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
 //!
 //! # 知らせ方と上限
 //!
-//! - 利用者への知らせは、企画と種類（上の 1〜7）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
+//! - 利用者への知らせは、企画と種類（上の 1〜8）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
 //!   まとめる。同じ種類の判断待ちが開いている間は、新しく開かない。
 //! - 1つの止まりを利用者に知らせるのは1回まで。止まりが解けて（始まった、merge された、など）また
 //!   止まれば、また知らせる。
@@ -93,7 +96,7 @@
 //!   理由にそう書く。
 //! - 覚えのファイルを失って起動したら、最初の回に、開いている判断待ちに並べた行から覚えを戻す
 //!   （[`StallWatch::recall`]。同じ中身で閉じて鳴らし直さないため）。サブエージェント、独立レビュー、始めるのを待つ
-//!   作業の分は戻さないので、続いていれば出し直す。
+//!   作業、渡らずに残った発言の分は戻さないので、続いていれば出し直す。
 //! - 止まりがすべて解けたら、開いている判断待ちは失効させる（`superseded`）。dot の作業が多い間、
 //!   失敗の時刻が読めない間、同じ head の CI が走り直している間、知らせた PR を Draft に戻した間、Draft の PR の
 //!   作業が順番待ちにある間、失敗か取り残しを知らせたあとに dot が利用者へ質問を開いている間は、数えないが解けたことにもしない
@@ -129,7 +132,7 @@ use super::attention_stale::{is_open, unneeded};
 use super::claude_account::ask_head;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
-use super::executor_guard::cannot_resume;
+use super::executor_guard::{cannot_resume, is_leaving};
 use super::merge_queue::notices::repo_key;
 use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
@@ -170,6 +173,8 @@ pub(crate) const LEFT_STALL_SECS: i64 = 30 * 60;
 pub(crate) const LEFT_FORGET_SECS: i64 = 3 * 60 * 60;
 /// 端末につながらないか、アカウントを使えないまま始まらない作業を、利用者に知らせるまで（24時間）。
 pub(crate) const START_STALL_SECS: i64 = 24 * 60 * 60;
+/// 渡らずに残った発言の後ろで止まった Codex の会話を、利用者に知らせるまで（1時間）。
+pub(crate) const MESSAGE_STALL_SECS: i64 = 60 * 60;
 /// 見張れなかった間を覚えておく、そのあと見張った長さ（3日）。どの止まりも、これより短い時間で決まる。
 const IDLE_KEEP_SECS: i64 = 3 * 24 * 60 * 60;
 /// 覚えのファイルの版。2 で、PR の鍵に企画を入れ、`listed` には行の止まりが全部分かったものだけを残す
@@ -193,10 +198,11 @@ pub(crate) enum StallKind {
     Subagent,
     Review,
     Start,
+    Message,
 }
 
 impl StallKind {
-    const ALL: [StallKind; 7] = [
+    const ALL: [StallKind; 8] = [
         StallKind::Todo,
         StallKind::Session,
         StallKind::Pr,
@@ -204,6 +210,7 @@ impl StallKind {
         StallKind::Subagent,
         StallKind::Review,
         StallKind::Start,
+        StallKind::Message,
     ];
 
     fn name(self) -> &'static str {
@@ -215,6 +222,7 @@ impl StallKind {
             StallKind::Subagent => "subagent",
             StallKind::Review => "review",
             StallKind::Start => "start",
+            StallKind::Message => "message",
         }
     }
 
@@ -234,6 +242,9 @@ impl StallKind {
             }
             StallKind::Start => {
                 "始めるのを待ったまま、24時間たっても始まらない作業があります。直れば Deck が自動で始めます。"
+            }
+            StallKind::Message => {
+                "Codex に渡らなかった発言が残っていて、後ろの発言も止まっている会話があります。"
             }
         }
     }
@@ -635,7 +646,7 @@ impl StallWatch {
     /// 利用者に知らせる長さだけ続いていたので、時計もそこから続ける。題などが変わっていて行と合わないものは
     /// 戻さない（閉じて出し直す）。同じ文の止まりが行より多ければ、どれを並べたのか分からないので、知らせた印は
     /// その知らせが開いている間だけにする（[`WatchFile::unsure`]）。1件だけの知らせは、付いているセッションからも
-    /// 見分ける。サブエージェント、独立レビュー、始めるのを待つ作業の分と、「ほか N 件」に入って行のないものは戻せない（利用者がその
+    /// 見分ける。サブエージェント、独立レビュー、始めるのを待つ作業、渡らずに残った発言の分と、「ほか N 件」に入って行のないものは戻せない（利用者がその
     /// 知らせを閉じたあとも止まっていれば、もう1回だけ知らせる）。
     ///
     /// `old`（前の版のファイル）なら、前の版が覚えを失って、並べたか分からないものにまで知らせた印を付けて
@@ -750,7 +761,8 @@ impl StallWatch {
                         });
                     }
                 }
-                StallKind::Subagent | StallKind::Review | StallKind::Start => {}
+                StallKind::Subagent | StallKind::Review | StallKind::Start | StallKind::Message => {
+                }
             }
             // セッションが付くのは、1件だけの知らせ。その止まりが1つに決まれば、並べたのはそれで、同じ文の
             // ほかの止まりではない（同じ Issue をつないだ Track は、セッションも共有する）。
@@ -2158,6 +2170,7 @@ impl Service {
             (plan, watch.left_behind(now))
         };
         self.add_subagent_stalls(&state, now, &mut plan);
+        self.add_message_stalls(&state, now, &mut plan);
         // 看板のカードが読む、取り残しの Track の一覧（見張りの覚えを直接読むとロックの順が逆になる）。
         *lock(&self.left_tracks) = left;
         *lock(&self.failed_left) = plan.failed_sessions();
@@ -2244,6 +2257,60 @@ impl Service {
                     }
                 }
             }
+        }
+    }
+
+    /// 渡らずに残った利用者の発言の後ろで、長く止まっている Codex の会話。
+    fn add_message_stalls(&self, state: &StoredState, now: Timestamp, plan: &mut Plan) {
+        let on_codex = |s: &&AgentSession| {
+            s.provider == Provider::Codex && !is_ended(s.state) && !is_leaving(s)
+        };
+        let mut open = state.sessions.iter().filter(on_codex).peekable();
+        if open.peek().is_none() {
+            return;
+        }
+        let projects = session_projects(state);
+        let titles = session_titles(state);
+        for session in open {
+            let id = &session.id;
+            let Some(project) = projects.get(id).filter(|p| self.is_project_in_use(p)) else {
+                continue;
+            };
+            let head = format!("message:{id}:");
+            let stuck = match self.codex_stuck(id) {
+                Ok(Some(stuck)) => stuck,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("deck-service: 止まりの見張り: {id} の発言を読めない: {error}");
+                    let watch = lock(&self.stall_watch);
+                    let told = watch.file.reported.iter().filter(|k| k.starts_with(&head));
+                    let kept = told.map(|k| (project.clone(), StallKind::Message, k.clone()));
+                    plan.held.extend(kept);
+                    continue;
+                }
+            };
+            let waited = lock(&self.stall_watch).file.idle.waited(stuck.since, now);
+            if waited < MESSAGE_STALL_SECS {
+                continue;
+            }
+            let who = titles.get(id).cloned().or_else(|| session.name.clone());
+            let bound = state.bindings.iter().filter(|b| b.session == *id);
+            let work = bound.into_iter().find_map(|b| match &b.target {
+                BindingTarget::Work(work) => Some(work.clone()),
+                _ => None,
+            });
+            plan.stalls.push(Stall {
+                key: format!("{head}{}", stuck.message),
+                project: project.clone(),
+                kind: StallKind::Message,
+                line: format!(
+                    "{}: {}",
+                    who.unwrap_or_else(|| format!("会話 {id}")),
+                    stuck.why
+                ),
+                work,
+                session: Some(id.clone()),
+            });
         }
     }
 

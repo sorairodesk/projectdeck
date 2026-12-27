@@ -1879,10 +1879,13 @@ impl Service {
                     }));
                 }
                 let sent = sent.accepted(self.bot_running())?;
-                Ok(done(if sent.queued {
-                    json!({ "session": session, "queued": true })
-                } else {
-                    json!({ "session": session })
+                let stuck = on_codex.then(|| self.codex_stuck_note(session)).flatten();
+                Ok(done(match stuck {
+                    Some(why) if sent.queued => {
+                        json!({ "session": session, "queued": true, "note": why })
+                    }
+                    _ if sent.queued => json!({ "session": session, "queued": true }),
+                    _ => json!({ "session": session }),
                 }))
             }
             DotWrite::EnqueuePr {

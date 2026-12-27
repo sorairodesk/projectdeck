@@ -452,7 +452,10 @@ impl Service {
             .bot_send_to_session(runtime.as_mut(), &session, &text, &[])?
             .accepted(self.bot_running())?;
         if sent.queued {
-            let note = if on_codex {
+            let stuck = on_codex.then(|| self.codex_stuck_note(&session)).flatten();
+            let note = if let Some(why) = stuck {
+                &format!("順番待ちに入れたが、{why}。")
+            } else if on_codex {
                 "順番待ちに入れた。手が空いていればすぐ、作業中なら今のターンのあとに渡る。少し待ってから read_session で読む。"
             } else if draining {
                 "版の切り替えの準備中なので、順番待ちにためた。切り替えのあとに渡る。少し待ってから read_session で読む。"
