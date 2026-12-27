@@ -27,6 +27,9 @@ pub struct Reply {
     message: Arc<ConversationMessage>,
     /// この返答のあとに、相手へ文を送っているか。
     followed: bool,
+    /// この返答と一緒か、このあとに、ツールを呼んでいるか。ターンの終わりの返答なら呼んでいない。止まり方に
+    /// よっては、途中で止まっても状態が「次の送信待ち」や「終わった」になるので、これで見分ける。
+    worked_on: bool,
 }
 
 /// 会話の中の最後の返答。サブエージェントの返答と、本文のない（ツールだけの）返答は数えない。
@@ -45,7 +48,12 @@ pub fn last_reply<'a>(
             .iter()
             .any(|b| matches!(b, ContentBlock::Text(b) if !b.text.trim().is_empty()));
         let said = text || user && !message.attachments.is_empty();
+        let tool = message
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse(_)));
         match &mut last {
+            Some(Reply { worked_on, .. }) if !said => *worked_on |= tool,
             _ if !said => {}
             Some(Reply { followed, .. }) if user => *followed = true,
             None if user => {}
@@ -53,6 +61,7 @@ pub fn last_reply<'a>(
                 *last = Some(Reply {
                     message: Arc::clone(message),
                     followed: false,
+                    worked_on: tool,
                 });
             }
         }
@@ -60,13 +69,14 @@ pub fn last_reply<'a>(
     last
 }
 
-/// 作業がどこまで進んだかの目印：相手（サブエージェントとツールも含む）の最後の発言の番号。変更を取ったあとに
+/// 作業がどこまで進んだかの目印：相手（サブエージェントとツールも含む）の最後の発言の番号（なければ 0）。変更を取ったあとに
 /// 進んでいたら、その変更は古い。自分が送った文では進まない。
-pub fn progress<'a>(messages: impl Iterator<Item = &'a Arc<ConversationMessage>>) -> Option<u32> {
+pub fn progress<'a>(messages: impl Iterator<Item = &'a Arc<ConversationMessage>>) -> u32 {
     messages
         .filter(|message| message.role == MessageRole::Assistant)
         .map(|message| message.seq)
         .max()
+        .unwrap_or(0)
 }
 
 /// 相手の今の様子。
@@ -146,7 +156,9 @@ impl Reply {
             (Turn::Unknown, false) => {
                 Some("作業の今の様子が分からないので、途中の返答かもしれません。")
             }
-            (Turn::Ended, false) => None,
+            (Turn::Ended, false) => self
+                .worked_on
+                .then_some("このあとも作業をしているので、終わりの返答ではないかもしれません。"),
         }
     }
 }
@@ -437,9 +449,7 @@ mod tests {
         let mut list = vec![
             said(1, "user", "直して"),
             said(2, "assistant", "直しました"),
-            tools(3, "assistant"),
             Arc::new(inner),
-            tools(5, "user"),
         ];
         let reply = last_reply(list.iter()).unwrap();
         assert_eq!(reply.message.seq, 2);
@@ -449,6 +459,22 @@ mod tests {
         assert!(note(Turn::Running).starts_with("作業の途中"));
         assert!(note(Turn::Halted).contains("止まる前"));
         assert!(note(Turn::Unknown).contains("かもしれません"));
+        // 返答のあとにツールを呼んだまま止まっていれば、状態が終わりでも、終わりの返答とは言わない。
+        list.push(tools(5, "assistant"));
+        list.push(tools(5, "user"));
+        let reply = last_reply(list.iter()).unwrap();
+        assert_eq!(reply.message.seq, 2);
+        assert!(
+            reply
+                .note(Turn::Ended)
+                .unwrap()
+                .contains("終わりの返答ではない")
+        );
+        let both = json!([{ "kind": "text", "data": { "text": "試します" } },
+            { "kind": "tool_use", "data": {
+                "block_id": "b", "tool_use_id": "u", "name": "Bash", "input_preview": "ls" } }]);
+        let both = last_reply([message(1, "assistant", both)].iter()).unwrap();
+        assert!(both.note(Turn::Ended).is_some());
         // 次の文を送ったら、前の返答だと言う。
         list.push(said(6, "user", "ここも直して"));
         let reply = last_reply(list.iter()).unwrap();
@@ -465,14 +491,14 @@ mod tests {
     #[test]
     fn progress_moves_only_with_the_worker() {
         let mut list = vec![said(1, "user", "直して")];
-        assert_eq!(progress(list.iter()), None);
+        assert_eq!(progress(list.iter()), 0);
         list.push(said(2, "assistant", "直しました"));
         list.push(said(3, "user", "ここも"));
-        assert_eq!(progress(list.iter()), Some(2));
+        assert_eq!(progress(list.iter()), 2);
         let tool = json!([{ "kind": "tool_use", "data": {
             "block_id": "b", "tool_use_id": "u", "name": "Edit", "input_preview": "x" } }]);
         list.push(message(4, "assistant", tool));
-        assert_eq!(progress(list.iter()), Some(4));
+        assert_eq!(progress(list.iter()), 4);
     }
 
     /// 終わったのは、次の送信待ちと正常な終わりだけ。

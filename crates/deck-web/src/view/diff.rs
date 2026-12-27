@@ -218,6 +218,8 @@ pub fn SessionDiffView(
                 .zip(progress.get())
                 .is_some_and(|(at, now)| now > at)
     });
+    let writing =
+        memo(move |_| open_at.get().is_some() && text.with(|text| !text.trim().is_empty()));
     let notes = memo(move |_| {
         let mut map: HashMap<NoteKey, Vec<Comment>> = HashMap::new();
         review.review.try_with(|review| {
@@ -260,6 +262,7 @@ pub fn SessionDiffView(
             {move || old.get().then(|| view! {
                 <Notice kind=NoticeKind::Warn>
                     "この変更を取ったあとに、作業が進んでいます。上の要約と合わないことがあるので、取り直してください。"
+                    {move || writing.get().then_some("書きかけのコメントは消えるので、先に足してください。")}
                 </Notice>
             })}
             {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("変更を取得できません：{m}")}</Notice> })}

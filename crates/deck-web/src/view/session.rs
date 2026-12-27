@@ -437,9 +437,8 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     // 出している変更が、作業の今の所まで追いついているかと、どのブランチのものか。
     let progress = memo(move |_| {
         shared.chat.with(|c| {
-            id.with_value(|id| c.is(id))
+            (c.loaded() && id.with_value(|id| c.is(id)))
                 .then(|| review_head::progress(c.messages()))
-                .flatten()
         })
     });
     let diff_branch = RwSignal::new(None::<String>);
