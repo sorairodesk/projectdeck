@@ -1241,6 +1241,68 @@ async fn a_stall_notice_is_not_shown_as_waiting_for_an_answer() {
     }
 }
 
+/// 失敗で終わったままなら、利用者が知らせを閉じても、別の Track の知らせが先に開いていても出し続ける。PR が開くか、始め直せば、
+/// その会話の手が空いても出さない。
+#[tokio::test]
+async fn a_failed_session_is_shown_until_the_work_goes_on() {
+    for other_first in [false, true] {
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        put_after(&h, 11, &[10]).await;
+        let watch = |minutes: i64| {
+            for _ in 0..minutes / 5 {
+                h.advance(5 * 60);
+                h.service.watch_stalls().unwrap();
+            }
+        };
+        let first = begin(&h, &app, 10).await;
+        move_to(&h, 10, Column::InProgress, "wip-10").await;
+        if other_first {
+            let other = begin(&h, &app, 12).await;
+            move_to(&h, 12, Column::InProgress, "wip-12").await;
+            put_state(&h, &other, SessionState::Failed);
+            watch(50);
+        }
+        put_state(&h, &first, SessionState::Failed);
+        watch(50);
+        let left = "（作業が動いていない）";
+        assert!(
+            badge(&h, 11).await.unwrap().ends_with(left),
+            "{other_first}"
+        );
+        let state = h.state().await;
+        let open = |a: &&AttentionItem| {
+            a.status == AttentionStatus::Open && a.id.0.starts_with("stall:session:")
+        };
+        let told: Vec<_> = state.attention.iter().filter(open).collect();
+        assert_eq!(told.len(), 1, "{other_first}");
+        let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+        let closed = answer(&h, &told[0].id, dismiss, "close").await;
+        assert!(closed.status().is_success());
+        watch(60);
+        assert!(
+            badge(&h, 11).await.unwrap().ends_with(left),
+            "{other_first}"
+        );
+
+        for (state, shown) in [(PrState::Open, false), (PrState::Closed, true)] {
+            {
+                let mut works = h.works.lock().unwrap();
+                let ten = works.works.iter_mut().find(|w| w.work.issue.0 == 10);
+                ten.unwrap().pr = Some(pr(state));
+            }
+            h.service.poll_works().unwrap();
+            let label = badge(&h, 11).await.unwrap();
+            assert_eq!(label.ends_with(left), shown, "{state:?}: {label}");
+        }
+
+        // 見張りが次に回る前に、始め直した会話の手が空いた。
+        let again = begin(&h, &app, 10).await;
+        put_state(&h, &again, SessionState::Idle);
+        let label = badge(&h, 11).await.unwrap();
+        assert!(!label.ends_with(left), "{label}");
+    }
+}
+
 /// 自動の開始に失敗しても、別の形で進んで PR が開いていれば、もう失敗とは言わない。
 #[tokio::test]
 async fn a_failed_start_is_not_shown_once_a_pr_is_open() {

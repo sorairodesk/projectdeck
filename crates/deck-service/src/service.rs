@@ -380,6 +380,8 @@ pub struct Service {
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
     /// 看板のカードが読む）。ほかのロックを持ったまま取ってよく、これを持ったまま別のロックは取らない。
     left_tracks: Mutex<BTreeSet<TrackId>>,
+    /// 失敗で終わったまま始め直されない作業の会話（#1450）。置く所とロックの決まりは `left_tracks` と同じ。
+    failed_left: Mutex<BTreeSet<SessionId>>,
     /// 並列の作業のぶつかりの見張りの覚え（`overlap_watch.rs`）。見張りだけが取る。
     overlap_watch: Mutex<overlap_watch::OverlapWatch>,
     /// 区画の外を触り始めた Track の見張りの覚え（`lane_drift.rs`、#248）。見張りだけが取る。
@@ -1056,6 +1058,7 @@ impl Service {
                 &deps.dots.dir,
             )),
             left_tracks: Mutex::new(BTreeSet::new()),
+            failed_left: Mutex::new(BTreeSet::new()),
             overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
             lane_drift: Mutex::new(lane_drift::LaneDrift::open(&deps.dots.dir)),
             lane_plan: Mutex::new(lane_plan::BodyPlans::default()),

@@ -336,7 +336,7 @@ impl Service {
             }
         }
         drop(writing);
-        let problems = self.before_problems(&state);
+        let problems = self.before_problems(&state, &self.hidden_ids(&state));
         let changed = {
             let mut queue = lock(&self.start_queue);
             let mut changed = queue.note_blocks(blocks);

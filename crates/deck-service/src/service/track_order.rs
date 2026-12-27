@@ -26,7 +26,6 @@ use deck_store::{StoreError, StoredState};
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
 use super::executor_guard::is_leaving;
-use super::stall_watch::{self, StallKind};
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
@@ -315,34 +314,6 @@ impl BeforeProblem {
             Self::Left => "作業が動いていない",
         }
     }
-}
-
-/// 失敗で終わったまま始め直されない作業の、止まりの見張りの開いている知らせ。
-fn failure_notices(state: &StoredState) -> Vec<(ProjectId, Option<&SessionId>)> {
-    let open = state.open_attention.iter();
-    open.filter_map(|item| match stall_watch::parse_id(&item.id)? {
-        (StallKind::Session, project) => Some((project, item.session.as_ref())),
-        _ => None,
-    })
-    .collect()
-}
-
-/// `track` の作業が失敗で終わったままなのを、止まりの見張りが利用者に知らせてあるか。いくつかの Track をまとめた知らせは
-/// どの会話かを持たないので、作業中の列で、いちばん新しい作業の会話が失敗で終わっているものを当てはめる。
-fn failed_and_told(
-    track: &Track,
-    sessions: &[&AgentSession],
-    notices: &[(ProjectId, Option<&SessionId>)],
-) -> bool {
-    let work = sessions
-        .iter()
-        .filter(|s| s.role == Some(SessionRole::Work));
-    let newest = work.max_by_key(|s| s.started_at);
-    let failed = newest.is_some_and(|s| s.state == SessionState::Failed);
-    notices.iter().any(|(project, told)| match told {
-        Some(told) => sessions.iter().any(|s| &s.id == *told),
-        None => project == &track.project && track.column == Column::InProgress && failed,
-    })
 }
 
 /// 前の Track を待つ Track ごとの、待っている前の Track のうち最初に見せるものと、その問題。
@@ -660,12 +631,15 @@ enum Attempt {
 }
 
 impl Service {
-    /// 前の Track を待つ Track ごとの、前の Track の問題。`inner` を持っていても呼べる。
-    pub(super) fn before_problems(&self, state: &StoredState) -> BeforeProblems {
+    /// 前の Track を待つ Track ごとの、前の Track の問題。`hidden` の会話は見ない。`inner` を持っていても呼べる。
+    pub(super) fn before_problems(
+        &self,
+        state: &StoredState,
+        hidden: &HashSet<SessionId>,
+    ) -> BeforeProblems {
         let queued = lock(&self.start_queue).tracks();
         let left = lock(&self.left_tracks).clone();
-        let hidden = self.hidden_ids(state);
-        let failures = failure_notices(state);
+        let failed_left = lock(&self.failed_left).clone();
         let problem = |before: &Track| {
             let ids = track_session_ids(before, &state.bindings);
             let shown = |s: &&AgentSession| ids.contains(&s.id) && !hidden.contains(&s.id);
@@ -675,16 +649,25 @@ impl Service {
                 .iter()
                 .any(|s| matches!(s.state, SessionState::Working | SessionState::Queued));
             let idle = !moving && !queued.contains(&before.id);
+            let open_pr = has_open_pr(before, state);
             let started = before.auto_start.as_ref().and_then(|a| a.started.as_ref());
             let failed = started.filter(|started| started.error.is_some());
             // 失敗のあとで、別に始めた会話があるか、PR が開いていれば、もう失敗ではない。
             let failed = failed.is_some_and(|failed| {
                 let later = |s: &&AgentSession| s.started_at.is_some_and(|at| at >= failed.at);
-                !sessions.iter().any(later) && !has_open_pr(before, state)
+                !sessions.iter().any(later) && !open_pr
             });
             let left = || {
                 let listed = left.contains(&before.id) && before.column == Column::InProgress;
-                listed || failed_and_told(before, &sessions, &failures)
+                // 失敗のあとに別の会話を始めていれば、手が空いていても、失敗のままではない。
+                let work = sessions
+                    .iter()
+                    .filter(|s| s.role == Some(SessionRole::Work));
+                let newest = work.max_by_key(|s| s.started_at);
+                let failed = newest.is_some_and(|s| {
+                    s.state == SessionState::Failed && failed_left.contains(&s.id)
+                });
+                listed || (failed && !open_pr)
             };
             if self.track_stopped(&before.id) {
                 Some(BeforeProblem::Stopped)
