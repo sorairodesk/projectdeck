@@ -69,9 +69,11 @@
 //!    あける）。起動か再開のすぐあとで、定期の処理がまだ見ていない間は、解けたことにしない。
 //! 7. **始めるのを待ち続けている作業**（#1594）：始める番の来た作業が、動かす端末につながらないか、企画の Claude
 //!    アカウントを使えないまま、[`START_STALL_SECS`] 秒たっても始まらないもの。わけと時刻は、始めるのを待つ作業の
-//!    控え（`start_waits.rs`）から読む。どちらも利用者しか直せないので、dot には知らせず利用者に知らせる。版の
-//!    切り替えの準備と bot の停止で待つ間は、時計を止めず、解けたことにもしない。ほかのわけに変わったら（端末に
-//!    つながった、など）数え直す。
+//!    控え（`start_waits.rs`）から読む。どちらも利用者しか直せないので、dot には知らせず利用者に知らせる。端末や
+//!    アカウントを試す前に待たせるわけ（版の切り替えの準備、bot の停止、判断待ちが多い、企画の上限など）に変わって
+//!    いる間は、直ったかが分からないので、時計を続け、解けたことにもしない。つながったと分かるわけ（ホストの混雑、
+//!    利用枠など）か、まだ始める番でないわけに変わったら数え直す。アカウントを使えない判断待ち（#646）が開いて
+//!    いる間は、重ねて知らせない。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
@@ -124,6 +126,7 @@ use deck_api::WorkSummary;
 use serde::{Deserialize, Serialize};
 
 use super::attention_stale::{is_open, unneeded};
+use super::claude_account::ask_head;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::executor_guard::cannot_resume;
@@ -1042,12 +1045,11 @@ impl StallWatch {
             let Some((session, failed_at)) = failed
                 .iter()
                 .filter_map(|s| (inputs.moved_at)(&s.id).map(|at| (**s, at)))
-                // 昔の失敗かは、見張れなかった間も入れて数える（長く止めたあとに、古い失敗を掘り起こさない）。dot に
-                // 知らせて、まだ利用者に知らせていないものは、昔になっても最後まで見る。
+                // 昔の失敗かは、見張れなかった間も入れて数える（長く止めたあとに、古い失敗を掘り起こさない）。dot が
+                // 利用者に聞いていたものは、答えのあとから数える。
                 .filter(|(s, at)| {
-                    at.secs_until(now) < FAILED_LOOKBACK_SECS
-                        || (self.file.failed.contains_key(&s.id)
-                            && !self.file.reported.contains(&session_key(&s.id)))
+                    let from = self.count_from(&session_key(&s.id), Some(*at));
+                    from.is_some_and(|at| at.secs_until(now) < FAILED_LOOKBACK_SECS)
                 })
                 .max_by_key(|(s, at)| (*at, s.id.clone()))
             else {
@@ -1446,9 +1448,14 @@ impl StallWatch {
             if (inputs.removed)(&track.project) {
                 continue;
             }
-            // 版の切り替えの準備と bot の停止は短く、端末やアカウントが直ったかも分からないので、時計を続ける。
-            let passing = matches!(wait.reason, StartWait::Update | StartWait::Paused);
             let blocked = matches!(wait.reason, StartWait::Unreachable | StartWait::Account);
+            // 端末やアカウントを試す前に待たせるわけでは、直ったかが分からないので、時計を続ける。
+            let passing = !blocked
+                && !wait.reason.preparing()
+                && !matches!(
+                    wait.reason,
+                    StartWait::Host | StartWait::Usage | StartWait::Budget
+                );
             let goes_on = |old: &Unstarted| passing || old.reason == wait.reason;
             let seen = match before.remove(&track.id).filter(goes_on) {
                 Some(old) => old,
@@ -1463,7 +1470,14 @@ impl StallWatch {
             };
             let long = self.file.idle.waited(seen.since, now) >= START_STALL_SECS;
             self.file.unstarted.insert(track.id.clone(), seen);
-            if passing || !long {
+            // アカウントを使えないわけは、使えないと分かったときに、もう聞いている（`claude_account.rs`）。
+            let head = ask_head(&track.project);
+            let asked = wait.reason == StartWait::Account
+                && state
+                    .open_attention
+                    .iter()
+                    .any(|a| a.id.0.starts_with(&head));
+            if passing || asked || !long {
                 self.keep_reported(track, StallKind::Start, start_key(track), plan);
                 continue;
             }
@@ -1898,6 +1912,11 @@ pub(super) fn parse_id(id: &AttentionId) -> Option<(StallKind, ProjectId)> {
     let (project, _) = rest.rsplit_once(':')?;
     let kind = StallKind::ALL.into_iter().find(|k| k.name() == kind)?;
     Some((kind, ProjectId(project.to_owned())))
+}
+
+/// 端末かアカウントのせいで始まらない作業の知らせか。
+pub(super) fn is_start_stall(id: &AttentionId) -> bool {
+    parse_id(id).is_some_and(|(kind, _)| kind == StallKind::Start)
 }
 
 /// セッションが紐づいている企画（最初に見つかった紐づけ）。
@@ -4955,8 +4974,8 @@ mod tests {
         assert!(watch.file.asked_until.is_empty());
     }
 
-    /// 失敗の知らせのあとの質問が3日より長く開いていても、閉じたあとまで見る。利用者に知らせたら、昔の失敗として
-    /// 数えなくなる（#1747）。
+    /// 失敗の知らせのあとの質問が3日より長く開いていても、閉じたあとまで見る。昔の失敗として数えなくなるのは、答えから
+    /// 3日たったとき（#1747）。
     #[test]
     fn a_failure_the_dot_asked_about_is_followed_past_three_days() {
         const DAY: i64 = 24 * 3600;
@@ -4979,7 +4998,9 @@ mod tests {
         let plan = world.plan(&mut watch, &state, at(4 * DAY + 1800));
         assert_eq!(keys(&plan), ["session:s1"]);
         watch.file.reported.insert("session:s1".into());
-        let plan = world.plan(&mut watch, &state, at(4 * DAY + 2100));
+        let plan = world.plan(&mut watch, &state, at(7 * DAY - 1));
+        assert_eq!(keys(&plan), ["session:s1"]);
+        let plan = world.plan(&mut watch, &state, at(7 * DAY));
         assert_eq!(plan.uncounted.len(), 1, "{plan:?}");
         assert!(plan.stalls.is_empty(), "{plan:?}");
     }
@@ -5020,18 +5041,31 @@ mod tests {
         assert_eq!(keys(&plan), ["start:a"]);
         assert!(plan.stalls[0].line.contains("端末につながらない"));
         watch.file.reported.insert("start:a".into());
-        // 知らせたあとの切り替えでは、解けたことにしない。
-        wait(&mut world, "a", StartWait::Update, 25);
-        let plan = world.plan(&mut watch, &state, at(25 * HOUR));
-        assert_eq!(
-            plan.held,
-            [(project(), StallKind::Start, "start:a".to_owned())]
-        );
+        // 端末を試す前に待たせるわけに変わっただけでは、解けたことにしない。
+        for reason in [
+            StartWait::Update,
+            StartWait::Protected,
+            StartWait::Attention,
+            StartWait::SessionBusy,
+            StartWait::ProjectCap,
+            StartWait::Folder,
+        ] {
+            wait(&mut world, "a", reason, 25);
+            let plan = world.plan(&mut watch, &state, at(25 * HOUR));
+            let held = [(project(), StallKind::Start, "start:a".to_owned())];
+            assert_eq!(plan.held, held, "{reason:?}");
+            assert!(plan.stalls.is_empty());
+        }
         // つながって、混んでいるだけになれば解ける。また切れたら、はじめから数える。
         wait(&mut world, "a", StartWait::Host, 26);
         let plan = world.plan(&mut watch, &state, at(26 * HOUR));
         assert_eq!(plan, Plan::default());
         wait(&mut world, "a", StartWait::Unreachable, 27);
+        // アカウントを使えない判断待ちが開いている間は、重ねて知らせない。
+        let mut asked = state.clone();
+        asked.open_attention = vec![attention("claude-account:p:main:h:0:1", at(12 * HOUR))];
+        let plan = world.plan(&mut watch, &asked, at(36 * HOUR));
+        assert!(plan.stalls.is_empty(), "{plan:?}");
         let plan = world.plan(&mut watch, &state, at(36 * HOUR));
         assert_eq!(keys(&plan), ["start:b"]);
         assert!(plan.stalls[0].line.contains("アカウントを使えない"));

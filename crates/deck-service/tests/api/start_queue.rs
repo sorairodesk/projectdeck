@@ -504,13 +504,22 @@ async fn waiting_work_survives_an_unreachable_device() {
         Some("端末につながらない（つながったら自動で開始）")
     );
 
-    // 24時間つながらなければ、利用者に1回だけ知らせる（#1594）。
+    // 24時間つながらなければ、利用者に1回だけ知らせる（#1594）。判断待ちの上限が1でも、この知らせで企画を止めて、
+    // 知らせを閉じたり、つながっても始まらなくなったりしない。
+    let limit = SetAttentionLimitRequest {
+        project: ProjectId("p".into()),
+        hold_limit: Some(1),
+        daily_target: None,
+        idempotency_key: key("limit"),
+    };
+    let set = h.post("/v2/attention-limits", &limit).await;
+    assert!(set.status().is_success());
     let stalls = async || {
         let open = h.state().await.attention.into_iter();
         let open = open.filter(|a| a.id.0.starts_with("stall:start:p:"));
         open.map(|a| a.ask).collect::<Vec<_>>()
     };
-    for (secs, told) in [(23 * 3600, 0), (3600, 1), (3600, 1)] {
+    for (secs, told) in [(23 * 3600, 0), (3600, 1), (300, 1), (3600, 1)] {
         h.advance(secs);
         h.service.refresh_host_capacity();
         h.service.start_ready_tracks().unwrap();
