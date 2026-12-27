@@ -60,7 +60,7 @@ fn everything_is_cut_off_whatever_is_asked() {
     let other = BoxSpec::new("/usr/bin/bwrap", "/", Ends::WithProgram).nested();
     for spec in [plain(), other] {
         let args = words(&spec);
-        assert_eq!(args[0], "/usr/bin/bwrap");
+        assert_eq!(args[..3], ["/usr/bin/env", "-i", "/usr/bin/bwrap"]);
         for flag in [
             "--unshare-all",
             "--unshare-user",
@@ -113,6 +113,66 @@ fn a_folder_comes_before_what_is_inside_it() {
 }
 
 #[test]
+fn folders_in_between_are_fixed_in_place() {
+    let dir = Dir::new();
+    let top = dir.sub("top");
+    let kept = dir.sub("top/a/b/kept");
+    let args = words(&plain().read(&kept).write(&top));
+    let place = |path: PathBuf| path.to_str().unwrap().to_string();
+    let [a, b] = ["a", "a/b"].map(|name| place(top.join(name)));
+    let kept = place(kept);
+    let order = [
+        at(&args, &["--bind", &a, &a]),
+        at(&args, &["--bind", &b, &b]),
+        at(&args, &["--ro-bind", &kept, &kept]),
+    ];
+    assert!(order.is_sorted(), "{args:?}");
+    // 読むだけのフォルダの中では、動かせないので要らない。
+    let args = words(&plain().read(&top).write(&kept));
+    assert!(!args.contains(&a), "{args:?}");
+}
+
+#[test]
+fn nothing_is_made_on_the_outside() {
+    let dir = Dir::new();
+    let top = dir.sub("top");
+    let real = dir.sub("top/real");
+    let tool = dir.sub("tool");
+    let file = dir.0.join("file");
+    std::fs::write(&file, "").unwrap();
+    symlink(&tool, top.join("link")).unwrap();
+    for shown in [plain().write(&top), plain().read(&top)] {
+        for name in ["none", "link", "link/made"] {
+            let at = top.join(name);
+            for spec in [
+                shown.clone().empty(&at, 1),
+                shown.clone().read_at(&tool, &at),
+            ] {
+                assert!(refused(spec).contains("重ねる場所"), "{name}");
+            }
+        }
+        assert!(refused(shown.clone().read_at(&file, &real)).contains("種類"));
+        assert!(shown.clone().empty(&real, 1).prefix().is_ok());
+        assert!(shown.read_at(&tool, &real).prefix().is_ok());
+    }
+    // 箱だけのフォルダの中なら、作られるのも箱の中。
+    let inside = plain().empty("/work", 1).read_at(&tool, "/work/a/tool");
+    assert!(inside.prefix().is_ok());
+    assert!(refused(plain().system().read_at(&file, "/bin/x")).contains("リンクの下"));
+}
+
+#[test]
+fn a_read_only_place_is_not_writable_by_another_name() {
+    let dir = Dir::new();
+    let top = dir.sub("top");
+    let kept = dir.sub("top/kept");
+    let spec = plain().write_at(&top, "/work").read(&kept);
+    assert!(refused(spec).contains("別の名前"));
+    let spec = plain().write_at(&top, "/work").read_at(&kept, "/work/kept");
+    assert!(spec.prefix().is_ok());
+}
+
+#[test]
 fn an_empty_folder_and_the_environment_are_written_as_asked() {
     let spec = plain().empty("/tmp", 1024).env("A", "1 = 2").env("A", "後");
     let args = words(&spec);
@@ -145,9 +205,14 @@ fn what_must_not_be_shown_is_refused() {
         "/home",
         "/home/someone",
         "/root",
+        "/etc",
+        "/mnt",
+        "/media",
     ] {
         for spec in [plain().read(path), plain().read_at(path, "/opt/x")] {
-            assert!(spec.prefix().is_err(), "{path}");
+            let said = refused(spec);
+            let own = said.contains("箱が自分で作る");
+            assert!(own || said.contains("見せてはいけない"), "{path}：{said}");
         }
     }
     assert!(refused(plain().write("/usr")).contains("読むだけ"));
@@ -165,6 +230,17 @@ fn hidden_places_are_refused_as_the_caller_says() {
     for path in [&home, &dir.0, &keys, &inner] {
         assert!(refused(spec().read(path)).contains("見せてはいけない"));
     }
+    // 隠す場所を、リンクの名前で渡しても同じ。
+    let link = dir.0.join("link");
+    symlink(&home, &link).unwrap();
+    let linked = || plain().hide_root(&link).hide_tree(link.join(".ssh"));
+    for path in [&home, &dir.0, &keys, &inner] {
+        assert!(refused(linked().read(path)).contains("見せてはいけない"));
+    }
+    assert!(linked().read(&tree).prefix().is_ok());
+    // まだない場所も隠せる。書き方のおかしい場所は、効かないまま通さない。
+    assert!(plain().hide_tree("/none/.ssh").prefix().is_ok());
+    assert!(refused(plain().hide_tree("none")).contains("絶対の道のり"));
     // 名前の始まりが同じだけの、別のフォルダは断らない。
     let near = dir.sub("home/.ssh-notes");
     assert!(spec().read(&near).prefix().is_ok());
@@ -220,7 +296,6 @@ fn odd_paths_and_names_are_refused() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn the_system_part_holds_only_what_is_listed() {
     let args = words(&plain().system());
     at(&args, &["--ro-bind", "/usr", "/usr"]);

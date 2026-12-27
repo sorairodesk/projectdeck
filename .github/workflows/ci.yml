@@ -247,6 +247,8 @@ jobs:
     needs: scope
     if: ${{ needs.scope.outputs.sandbox == 'true' }}
     runs-on: ubuntu-24.04
+    # 箱が終わらない誤りだと、試験は落ちずに待ち続ける。
+    timeout-minutes: 10
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:

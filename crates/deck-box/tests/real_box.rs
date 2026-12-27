@@ -131,12 +131,31 @@ fn writes_stay_in_the_folder_that_was_given() {
 
 #[test]
 #[ignore = "bwrap が要る"]
+fn what_is_kept_cannot_be_swapped_by_moving_its_parent() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(dir.path("tree/target/a/b/deep")).unwrap();
+    std::fs::write(dir.path("tree/target/a/b/deep/f"), "本物").unwrap();
+    let spec = dir.spec().read(dir.path("tree/target/a/b/deep"));
+    says(&spec, "echo ok > target/a/b/new");
+    for script in [
+        "mv target/a target/z",
+        "mv target/a/b target/a/z",
+        "mv target/a/b/deep target/z",
+        "echo x > target/a/b/deep/f",
+    ] {
+        fails(&spec, script);
+    }
+}
+
+#[test]
+#[ignore = "bwrap が要る"]
 fn memory_folders_stop_at_their_size() {
     let dir = Dir::new();
     let spec = dir.spec();
     fails(&spec, "head -c 2M /dev/zero > /tmp/box/x");
     says(&spec, "head -c 512K /dev/zero > /tmp/box/x");
     fails(&spec, "head -c 300M /dev/zero > /dev/shm/x");
+    says(&spec, "head -c 512K /dev/zero > /dev/shm/y");
 }
 
 #[test]
@@ -167,18 +186,19 @@ fn nothing_outside_answers() {
 fn the_environment_and_other_processes_are_not_seen() {
     let dir = Dir::new();
     let spec = dir.spec();
-    let mut started = command(&spec, "env; echo; cat /proc/[0-9]*/cmdline | tr '\\0' ' '");
-    let output = started
-        .env("GH_TOKEN", "TOKEN-IN-ENV")
-        .arg("deck-inside")
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&output.stdout);
-    assert!(said.contains("OUT="), "{said}");
-    assert!(!said.contains("TOKEN-IN-ENV"));
-    assert!(!said.contains("cargo"), "外のプロセスが見える：{said}");
+    // 自分のほか、箱の1番（`bwrap` 自身のことがある）の環境も見る。
+    let look = "env; cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline | tr '\\0' ' '";
+    for ends in [Ends::WithParent, Ends::WithProgram] {
+        let mut started = command(&dir.spec_that(ends), look);
+        let output = started.env("GH_TOKEN", "TOKEN-IN-ENV").output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("OUT="), "{said}");
+        assert!(!said.contains("TOKEN-IN-ENV"), "{ends:?}：環境が見える");
+        assert!(!said.contains("cargo"), "外のプロセスが見える：{said}");
+    }
     fails(&spec, &format!("kill -0 {}", std::process::id()));
-    // 起こした側の端末は、箱の端末にならない。
+    // 起こした側の端末は、箱の端末にならない（端末のない CI では、`--new-session` を外しても通る。旗があることは
+    // 単体の試験で見る）。
     fails(&spec, "echo x > /dev/tty");
 }
 
@@ -186,10 +206,18 @@ fn the_environment_and_other_processes_are_not_seen() {
 #[ignore = "bwrap が要る"]
 fn another_box_is_made_only_when_asked() {
     let dir = Dir::new();
-    let inner = "bwrap --unshare-all --ro-bind / / true";
+    let inner = "bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev true";
     fails(&dir.spec(), inner);
     fails(&dir.spec(), "unshare -Ur true");
-    says(&dir.spec().nested(), inner);
+    // 中の箱は `/tmp` を足場にする。`probe` は、そこまで試す。
+    let nested = dir.spec().nested();
+    says(&nested, inner);
+    nested.probe().unwrap();
+    let bwrap = find_bwrap().expect(NEEDS);
+    let no_tmp = BoxSpec::new(bwrap, "/", Ends::WithProgram)
+        .system()
+        .nested();
+    no_tmp.probe().unwrap_err();
 }
 
 #[test]
@@ -203,10 +231,14 @@ fn what_was_left_running_ends_with_the_box() {
         assert_eq!(says(&dir.spec_that(ends), &script), "ok");
         assert!(gone(&mark), "{ends:?} で残っている");
     }
-    // 起こした側が殺されたときも。
+    // 起こした側（間のシェル。Claude Code の `bash` にあたる）が殺されたときも。
     let mark = format!("8{}", std::process::id());
-    let spec = dir.spec();
-    let mut child = command(&spec, &format!("setsid sleep {mark} & sleep {mark}"))
+    let prefix = dir.spec().prefix().unwrap();
+    let mut child = Command::new("/usr/bin/bash")
+        .args(["-c", "\"$@\"; true", "outer"])
+        .args(&prefix)
+        .args(["/usr/bin/bash", "-c"])
+        .arg(format!("setsid sleep {mark} & sleep {mark}"))
         .spawn()
         .unwrap();
     assert!(wait(|| !gone_now(&mark)), "始まらない");

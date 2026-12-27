@@ -25,6 +25,21 @@ const ETC: [&str; 7] = [
     "ssl/certs",
 ];
 
+/// [`BoxSpec::probe`] で、箱の中に作ってみる箱。
+const INNER: &[&str] = &[
+    BWRAP,
+    "--unshare-all",
+    "--unshare-user",
+    "--ro-bind",
+    "/",
+    "/",
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "/usr/bin/true",
+];
+
 /// [`BoxSpec::probe`] で待つ時間の上限。
 const PROBE_WAIT: Duration = Duration::from_secs(10);
 
@@ -69,13 +84,18 @@ impl BoxSpec {
 
     /// この箱が本当に作れるかを、中で `true` を1回動かして確かめる。だめなら、わけを返す。
     ///
-    /// 使うときと同じ引数で試す。別の箱で試すと、使えない引数に気づけない。
+    /// 使うときと同じ引数で試す。別の箱で試すと、使えない引数に気づけない。[`Self::nested`] なら、中で
+    /// もう1つ箱を作るところまで試す。
     pub fn probe(&self) -> Result<(), String> {
         let prefix = self.prefix().map_err(|refusal| refusal.to_string())?;
         let (program, args) = prefix.split_first().ok_or("引数がない")?;
         let mut child = Command::new(program)
             .args(args)
-            .arg("/usr/bin/true")
+            .args(if self.nested {
+                INNER
+            } else {
+                &["/usr/bin/true"]
+            })
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())

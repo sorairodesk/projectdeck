@@ -28,8 +28,8 @@ impl std::error::Error for Refusal {}
 const NEVER: [&str; 5] = ["/run", "/sys", "/proc", "/dev", "/var"];
 /// 箱が自分で作る場所。上に重ねさせない。
 const OWN: [&str; 3] = ["/proc", "/dev", "/sys"];
-/// そのものは見せない場所。
-const ROOTS: [&str; 3] = ["/home", "/root", "/tmp"];
+/// そのものは見せない場所。中のものは、名前を挙げれば見せてよい。
+const ROOTS: [&str; 6] = ["/home", "/root", "/tmp", "/etc", "/mnt", "/media"];
 
 fn no(what: impl AsRef<OsStr>, why: &'static str) -> Refusal {
     Refusal {
@@ -56,10 +56,11 @@ pub(crate) fn check(spec: &BoxSpec) -> Result<(), Refusal> {
         }
         seen.push(inside);
         match entry {
-            Entry::Show { host, write } => shown(spec, host, *write)?,
+            Entry::Show { host, write } => shown(spec, inside, host, *write)?,
             Entry::Empty { max_bytes: 0 } => return Err(no(inside, "大きさの上限が 0")),
             Entry::Empty { .. } | Entry::Link { .. } => {}
         }
+        placed(spec, inside, entry)?;
     }
     for (name, value) in &spec.env {
         let bad = |byte: &u8| *byte == b'=' || *byte == 0;
@@ -87,27 +88,59 @@ fn plain(path: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// PC の `host` を見せてよいか。
-fn shown(spec: &BoxSpec, host: &Path, write: bool) -> Result<(), Refusal> {
-    plain(host)?;
-    const HIDDEN: &str = "見せてはいけない場所";
-    // `path` そのものか、それを含むフォルダか。
-    let covers = |path: &Path| path.starts_with(host);
-    if NEVER.iter().any(|path| host.starts_with(path) || covers(Path::new(path)))
-        || ROOTS.iter().any(|path| covers(Path::new(path)))
-        // だれかのホームそのもの。
-        || host.parent() == Some(Path::new("/home"))
-    {
-        return Err(no(host, HIDDEN));
-    }
-    for hidden in &spec.hidden {
-        let refused = match hidden {
-            Hidden::Root(path) => covers(path),
-            Hidden::Tree(path) => covers(path) || host.starts_with(path),
-        };
-        if refused {
-            return Err(no(host, HIDDEN));
+/// `inside` に重ねられるか。見せたフォルダの中なら、PC の側にも同じ種類のものがあるか。
+///
+/// `bwrap` は、重ねる場所がないと自分で作る。見せたフォルダの中では PC の側にでき、途中が（前の箱の中で
+/// 置かれた）リンクなら、たどった先にできる。
+fn placed(spec: &BoxSpec, inside: &Path, entry: &Entry) -> Result<(), Refusal> {
+    let host = match spec.above(inside) {
+        None | Some((_, Entry::Empty { .. })) => return Ok(()),
+        Some((_, Entry::Link { .. })) => return Err(no(inside, "リンクの下には重ねられない")),
+        Some((top, Entry::Show { host, .. })) => {
+            host.join(inside.strip_prefix(top).unwrap_or(inside))
         }
+    };
+    let is_dir = match entry {
+        Entry::Show { host, .. } => host.is_dir(),
+        Entry::Empty { .. } => true,
+        Entry::Link { .. } => return Err(no(inside, "見せたフォルダの中に、リンクは作れない")),
+    };
+    if host.canonicalize().ok().as_deref() != Some(&host) || host.is_dir() != is_dir {
+        let why = "重ねる場所が、見せたフォルダの中にない（か、リンクか、種類が違う）";
+        return Err(no(inside, why));
+    }
+    Ok(())
+}
+
+/// PC の `host` を、箱の `inside` に見せてよいか。
+fn shown(spec: &BoxSpec, inside: &Path, host: &Path, write: bool) -> Result<(), Refusal> {
+    plain(host)?;
+    // だれかのホームそのもの。
+    let is_home = host.parent() == Some(Path::new("/home"));
+    let root = |path: &&str| covers(host, Path::new(path));
+    let tree = |path: &&str| touches(host, Path::new(path));
+    let hidden = spec.hidden.iter().any(|hidden| match hidden {
+        Hidden::Root(path) => covers(host, path),
+        Hidden::Tree(path) => touches(host, path),
+    });
+    if is_home || hidden || ROOTS.iter().any(root) || NEVER.iter().any(tree) {
+        return Err(no(host, "見せてはいけない場所"));
+    }
+    // 同じものを、別の名前で書けるようにも見せていると、読むだけにならない。
+    let writable_elsewhere = |(place, entry): &(PathBuf, Entry)| match entry {
+        Entry::Show {
+            host: top,
+            write: true,
+        } => host
+            .strip_prefix(top)
+            .is_ok_and(|rest| place.join(rest) != inside),
+        _ => false,
+    };
+    if !write && spec.entries.iter().any(writable_elsewhere) {
+        return Err(no(
+            host,
+            "読むだけの場所が、別の名前で書けるようになっている",
+        ));
     }
     if write
         && ["/usr", "/etc", "/boot"]
@@ -128,4 +161,17 @@ fn shown(spec: &BoxSpec, host: &Path, write: bool) -> Result<(), Refusal> {
         return Err(no(host, "リンクを通る道のり。実際の場所を書く"));
     }
     Ok(())
+}
+
+/// `host` が、`path` そのものか、それを含むフォルダか。`path` は、書いたままと、リンクをたどった先の
+/// 両方で見る（`~/.ssh` やホームがリンクの PC がある）。
+fn covers(host: &Path, path: &Path) -> bool {
+    path.starts_with(host) || path.canonicalize().is_ok_and(|real| real.starts_with(host))
+}
+
+/// `host` が、`path` を含むか、`path` の中か。
+fn touches(host: &Path, path: &Path) -> bool {
+    covers(host, path)
+        || host.starts_with(path)
+        || path.canonicalize().is_ok_and(|real| host.starts_with(real))
 }
