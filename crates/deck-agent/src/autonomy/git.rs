@@ -258,11 +258,11 @@ pub(super) fn without_pager(words: &[Word]) -> &[Word] {
     }
 }
 
-/// `git commit` か（`words` は `git` の後ろ）。
-pub(super) fn is_commit(words: &[Word]) -> bool {
+/// `git <sub>` か（`words` は `git` の後ろ）。
+pub(super) fn is(words: &[Word], sub: &str) -> bool {
     without_pager(words)
         .first()
-        .is_some_and(|sub| sub.text == "commit")
+        .is_some_and(|word| word.text == sub)
 }
 
 pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {

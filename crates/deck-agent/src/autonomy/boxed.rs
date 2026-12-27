@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use deck_box::{BoxSpec, Ends, find_bwrap};
 
-use super::args::{Changed, Places, is_also_protected, is_hook};
+use super::args::{Places, is_also_protected, is_hook};
 use super::commands::{READERS, is_version};
 use super::shell::{self, Simple, Word};
 use super::{Verdict, git};
@@ -79,8 +79,10 @@ pub(super) enum Dirt {
 pub(super) struct Touch {
     dirty: bool,
     scratch: bool,
+    /// 書けるフォルダを含むフォルダを、読む。
+    whole: bool,
     /// 書けるフォルダを含むフォルダを、書く・消す・移す。
-    parent: bool,
+    moved: bool,
     /// 箱の中では書けない場所に書く。
     clean_write: bool,
 }
@@ -106,6 +108,9 @@ pub(super) struct Insert {
     /// そのコマンドが動く場所（作業フォルダからの道のり）。
     pub cwd: PathBuf,
 }
+
+const WHOLE: &str = "ビルドの置き場（`write` に書いたフォルダ）を含むフォルダは、まとめて写す・移すことができない。\
+    中のものを1つずつ写すか移す";
 
 impl Sandbox {
     /// `write` は作業フォルダからの道のり、`read` は絶対の道のり、`outside` は1つずつのコマンド。
@@ -257,8 +262,10 @@ impl Sandbox {
         let dirt = self.dirt(tree, path, write);
         touch.dirty |= dirt == Dirt::Dirty;
         touch.scratch |= dirt == Dirt::Scratch;
+        let whole = self.contains_dirty(tree, path);
+        touch.whole |= whole;
         if write {
-            touch.parent |= self.contains_dirty(tree, path);
+            touch.moved |= whole;
             touch.clean_write |= dirt != Dirt::Dirty;
         }
     }
@@ -304,9 +311,13 @@ impl Sandbox {
             .or_else(|| self.listed(places, inner));
         let boxed = match listed.unwrap_or_else(|| kind(inner)) {
             Kind::Builtin => false,
+            // 中の書けるフォルダごと写すか移すと、箱の中のコードが置いたものが、汚れていない場所に出てくる。
+            Kind::File if own.whole && ["cp", "mv"].contains(&name) => {
+                return Err(Verdict::rephrase(WHOLE));
+            }
             Kind::File => {
                 let dirty = own.dirty
-                    || own.parent
+                    || own.moved
                     || here == Dirt::Dirty
                     || self.looks_through(places, inner);
                 if dirty && own.clean_write {
@@ -323,7 +334,7 @@ impl Sandbox {
                 dirty
             }
             Kind::Tool => {
-                let message = name == "gh" || (name == "git" && git::is_commit(&inner[1..]));
+                let message = name == "gh" || (name == "git" && git::is(&inner[1..], "commit"));
                 if here != Dirt::Clean {
                     return Err(Verdict::rephrase(format!(
                         "`{name}` は、ビルドの置き場（`target/` など）の中でなく、作業フォルダの直下で動かす"
@@ -341,7 +352,11 @@ impl Sandbox {
                 }
                 // git は、追跡している別のリポジトリ（サブモジュール）の設定に書かれたプログラムを動かす。
                 // 書けるフォルダを `git add` させると、箱の中のコードがそれを置ける。
-                let made = |dir: &&Path| places.tree.on_disk(&dir.to_string_lossy()).is_some();
+                // リンクのときは、箱を作れない（`prepare`）ので、置かれることもない。
+                let made = |dir: &&Path| {
+                    places.tree.on_disk(&dir.to_string_lossy()).is_some()
+                        && real_dirs(places.tree.root(), dir).is_ok()
+                };
                 for dir in self.dirs().filter(made) {
                     match hidden_from_git(places.tree, dir) {
                         Ok(()) => {}
@@ -351,10 +366,14 @@ impl Sandbox {
                         }
                     }
                 }
-                if name == "ruff" && self.ruff_may_enter(places, &inner[1..]) {
+                if name == "git" && own.moved && git::is(&inner[1..], "mv") {
+                    return Err(Verdict::rephrase(WHOLE));
+                }
+                // 書けるフォルダには、偽の設定（`ruff.toml`）を置ける。`ruff` は git が無視しているフォルダに
+                // 入らないのがふつうだが、設定しだいで入る。
+                if name == "ruff" && listed.is_none() && self.ruff_enters(places, &inner[1..]) {
                     return Err(Verdict::rephrase(
-                        "`ruff` は、ビルドの置き場（`target/` など）を含まないフォルダを名前で書き、別に実行する\
-                         （`ruff check src`）",
+                        "`ruff` は、ビルドの置き場（`target/` など）を含まないフォルダを名前で書く（`ruff check src`）",
                     ));
                 }
                 false
@@ -390,24 +409,18 @@ impl Sandbox {
         }
     }
 
-    /// `ruff` が、書けるフォルダの中まで見に行くことがあるか。中には、偽の設定（`ruff.toml`）を置ける。
-    /// ふだんは、git が無視しているフォルダには入らない。
-    fn ruff_may_enter(&self, places: &Places, words: &[Word]) -> bool {
-        let given: Vec<&Word> = words
+    /// `ruff` に渡した場所（なければ今いる場所）が、書けるフォルダを含むか。
+    fn ruff_enters(&self, places: &Places, words: &[Word]) -> bool {
+        let mut given = words
             .iter()
             .skip(1)
-            .filter(|word| !word.text.starts_with('-'))
-            .collect();
-        let through = given.is_empty()
-            || given
-                .iter()
-                .any(|word| self.holds_dirty(places, &word.text));
-        through
-            && (places.changed >= Changed::Moved
-                || ["ruff.toml", ".ruff.toml", "pyproject.toml"]
-                    .iter()
-                    .filter_map(|name| places.tree.found_above(&places.cwd, &[name]))
-                    .any(|text| text.contains("respect-gitignore")))
+            .map(|word| word.text.as_str())
+            .filter(|text| !text.starts_with('-'))
+            .peekable();
+        if given.peek().is_none() {
+            return self.holds_dirty(places, ".");
+        }
+        given.any(|text| self.holds_dirty(places, text))
     }
 
     /// 今いる場所からの道のり `path` が、書けるフォルダを含むフォルダか。
@@ -770,6 +783,10 @@ fn writable_name(text: &str) -> Result<PathBuf, &'static str> {
         return Err(
             "依存の置き場所は、ほかと中身を共有していることがあるので、書けるようにできない",
         );
+    }
+    // 箱の外で動く `ruff` が、控えを書く。
+    if parts.contains(&".ruff_cache") {
+        return Err("囲いの外で動く道具が書く場所なので、書けるようにできない");
     }
     if path != Path::new(TARGET) && [SCRATCH, PREVIEW].iter().any(|own| path.starts_with(own)) {
         return Err("Deck が使う場所なので、書けるようにできない");

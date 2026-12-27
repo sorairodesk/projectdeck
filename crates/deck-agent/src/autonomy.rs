@@ -903,6 +903,7 @@ pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
         format!(
             "\n- ビルドと試験は OS の囲いの中で動く。書けるのは `target/` などのビルドの置き場と `/tmp`（終わると\
              消える）だけで、通信はできない。依存が足りないと言われたら、`cargo fetch --locked` だけを実行する。\n\
+             - `ruff` には、`target/` を含まないフォルダを名前で渡す（`ruff check src`）。\n\
              - コマンドの出力の控えや commit の文のファイルは `{SCRATCH}/` に書く。`target/` のほかの場所には、\
              `>` や Edit で書かない。\n\
              - 囲いの外で動かす必要があるときは、`dangerouslyDisableSandbox` を付けると利用者に聞く。"

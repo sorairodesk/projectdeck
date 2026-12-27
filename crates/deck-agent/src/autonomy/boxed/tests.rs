@@ -36,12 +36,15 @@ fn is_allowed(verdict: &Verdict) -> bool {
 
 #[test]
 fn builds_and_tests_go_into_the_box_and_the_rest_stays() {
-    let autonomy = with(sandbox(&["target"], &["npm run format"]))
-        .with_commands(&[
-            "python3 scripts/check.py".into(),
-            "timeout 60 ruff check src".into(),
-        ])
-        .unwrap();
+    let autonomy = with(sandbox(
+        &["target"],
+        &["npm run format", "ruff check . --output-format concise"],
+    ))
+    .with_commands(&[
+        "python3 scripts/check.py".into(),
+        "timeout 60 ruff check src".into(),
+    ])
+    .unwrap();
     for text in [
         "◆cargo test --locked",
         "cd crates/x && ◆cargo test --locked 2>&1 | tail -30",
@@ -83,8 +86,9 @@ fn builds_and_tests_go_into_the_box_and_the_rest_stays() {
         "cd target/deck-scratch && ls && rm a.txt",
         "mkdir -p docs/x && cp docs/a.md target/deck-scratch/ && cp docs/b.md target/deck-scratch/",
         "◆cp docs/a.md target/",
-        "ruff check . && cargo fmt --all",
-        "echo x > .gitignore && ruff check src",
+        "ruff check . --output-format concise",
+        "ruff check src docs/a.py && cargo fmt --all",
+        "◆cargo test --locked && ruff check src",
         "ls -la target/deck-scratch",
         // 書けるフォルダに触る、小さい道具。
         "◆cat target/res.txt | head -5",
@@ -137,8 +141,13 @@ fn what_would_step_on_the_writable_folder_outside_is_turned_back() {
         "cat docs/a > web/dist/a",
         "cp target/a docs/",
         "mv target/a target/deck-scratch/",
-        "echo x > .gitignore && ruff check .",
-        "echo x > .gitignore && ruff check",
+        "ruff check .",
+        "ruff check",
+        "ruff format --check src web",
+        "cp -r web docs/y",
+        "cp -r web target/y",
+        "mv web/ docs",
+        "git mv web web2",
         "cargo fetch --locked 2>&1 | tail -3",
         "cargo fetch --locked && cargo test --locked",
         "cd crates/x && cargo fetch --locked",
@@ -149,6 +158,20 @@ fn what_would_step_on_the_writable_folder_outside_is_turned_back() {
         let (verdict, _) = autonomy.bash(command, &lexical());
         assert!(
             matches!(verdict, Verdict::Rephrase(_)),
+            "{command}：{verdict:?}"
+        );
+    }
+    // 書けるフォルダを含むだけの場所でも、ふだんの使い方は通る。
+    for command in [
+        "git add web && git diff --stat -- web",
+        "git mv web/a web/b",
+        "cp web/a docs/a && cp docs/a web/",
+        "mkdir -p web/new && ls web",
+        "ruff check web/src",
+    ] {
+        let (verdict, seen) = marked(&autonomy, command);
+        assert!(
+            is_allowed(&verdict) && seen == command,
             "{command}：{verdict:?}"
         );
     }
@@ -251,6 +274,7 @@ fn the_settings_refuse_what_would_open_a_way_out() {
         "target*",
         "target/deck-scratch",
         "target/deck-preview/x",
+        ".ruff_cache",
     ] {
         assert!(Sandbox::new(&[dir.into()], &[], &[]).is_err(), "{dir:?}");
     }
@@ -530,21 +554,6 @@ fn a_new_folder_is_checked_again_once_it_exists() {
     let repo = Repo::new();
     repo.write(".gitignore", "target/*\n");
     assert!(sandbox(&["target"], &[]).prepare(&repo.tree()).is_err());
-}
-
-/// `ruff` が無視しているフォルダにも入る設定なら、書けるフォルダを含む場所は渡させない。
-#[test]
-fn ruff_never_reads_settings_left_in_the_writable_folder() {
-    let repo = Repo::new();
-    let autonomy = with(sandbox(&["target"], &[]));
-    let judge = |command: &str| {
-        let input = json!({ "command": command });
-        autonomy.judge("Bash", &input, None, Some(&repo.tree()))
-    };
-    assert_eq!(judge("ruff check ."), Verdict::Write);
-    repo.write("pyproject.toml", "[tool.ruff]\nrespect-gitignore = false\n");
-    assert!(matches!(judge("ruff check ."), Verdict::Rephrase(_)));
-    assert_eq!(judge("ruff check src"), Verdict::Write);
 }
 
 /// Edit などの道具で控えを書く前にも、置き場所を確かめて作る。
@@ -833,7 +842,7 @@ fn stays_inside() {{
         };
         spec("outside", Path::new("/none")).unwrap();
         assert!(
-            spec("outside", &base.join("outside"))
+            spec("outside", &base.join("outside/"))
                 .unwrap_err()
                 .contains("見せてはいけない")
         );

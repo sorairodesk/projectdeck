@@ -219,7 +219,8 @@ pub fn load_work_autonomy(
     }
     // 設定のファイルの隣には、トークンなどがある。
     let mut hidden = vec![config.service().data_dir];
-    hidden.extend(config_path.parent().and_then(|dir| dir.canonicalize().ok()));
+    let beside = config_path.ancestors().nth(1);
+    hidden.extend(beside.and_then(|dir| dir.canonicalize().ok()));
     WorkAutonomySettings::read(&text, &bases, &hidden)
         .map_err(|error| format!("{}: {error}", path.display()))
 }

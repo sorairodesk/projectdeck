@@ -111,7 +111,7 @@ Deck は、囲いに入れないものだけを決めていて、ほかは全部
 
 ビルドや試験と、聞くコマンドをつないだ文は、分けて実行させます。
 
-`write` のフォルダには、囲いの中のコードが、外へのリンクや偽の設定を置けます。そこで、囲いの外のものはそこを踏まないようにします。`> target/x` のリダイレクト、Edit などの道具での書き込み、`git commit -F target/x`、`cd target/x && git …` は、書き直させます。出力の控えや commit の文のファイルは、囲いから書けない `target/deck-scratch/` に置かせます。`target/deck-preview/` も囲いからは書けません。`.gitignore` から `write` のフォルダを外すと、戻すまで `git` と `gh` を使わせません（囲いの中で作った別のリポジトリが `git add` で入ると、その設定に書かれたプログラムを `git status` が動かすためです）。
+`write` のフォルダには、囲いの中のコードが、外へのリンクや偽の設定を置けます。そこで、囲いの外のものはそこを踏まないようにします。`> target/x` のリダイレクト、Edit などの道具での書き込み、`git commit -F target/x`、`cd target/x && git …`、`write` のフォルダを含む場所をまとめて写す・移す形（`cp -r web …`）は、書き直させます。`ruff` には、`write` のフォルダを含まない場所を名前で渡させます（`ruff check .` でなく `ruff check src`。どうしても要るなら `outside` に書けます）。出力の控えや commit の文のファイルは、囲いから書けない `target/deck-scratch/` に置かせます。`target/deck-preview/` も囲いからは書けません。`.gitignore` から `write` のフォルダを外すと、戻すまで `git`・`gh`・整形・`outside` のコマンドを使わせません（囲いの中で作った別のリポジトリが `git add` で入ると、その設定に書かれたプログラムを `git status` が動かすためです）。
 
 依存が増えたとき（develop の取り込みなど）は、`cargo fetch --locked` だけを、囲いの外で聞かずに動かします。`Cargo.toml`・`Cargo.lock`・`.cargo/`・`rust-toolchain*` の全部が merge 先と同じときだけです。違えば聞きます。`.cargo/config.toml` に `include` や `rustc-wrapper` など、ほかのファイルを指す欄があるときも聞きます。
 
@@ -133,6 +133,7 @@ Deck は、囲いに入れないものだけを決めていて、ほかは全部
 
 ### 囲いでも防げないこと
 
+- ソースの `#[path]` などが `target/` の中を指していると、囲いの外で動く `cargo fmt` が、その先のリンクをたどります。
 - 囲いの外で動くもの：`.cargo/config.toml` の `alias` で替えた `cargo fmt`、commit のフック、準備とプレビューのフック、マージキューのビルド、自分で動かす `cargo`。`target/` の中の実行ファイルは、囲いの中のコードが書き換えられるので、自分の端末でそのまま動かさないでください。
 - 囲いの中から読めるもの（作業フォルダの中の `.env`、元の clone の `.git/config` に書いた鍵など）は、試験の出力に出れば会話に入ります。
 - `target` を、外のファイルのハードリンクで用意していると、外のファイルも書き換わります（`cargo` が作るハードリンクと見分けません）。
