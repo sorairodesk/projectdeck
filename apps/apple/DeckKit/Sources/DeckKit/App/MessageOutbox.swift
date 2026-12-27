@@ -31,6 +31,8 @@ public struct PendingMessage: Codable, Sendable, Equatable, Identifiable {
 /// - 押した文はこの並びに入れ、押した順に1件ずつ送る。サービスに届かなければ（つながらない・サービスが
 ///   一時的に失敗した）「つながるのを待っている」として残し、つながったとき・アプリを前に戻したとき・
 ///   15秒おきに、押した順に同じ鍵で送り直す。待っている間に押した文も後ろに並び、先に送らない。
+/// - 初めて送って応答を待っている文は、「送信中」と出し、取りやめられない（取りやめると、届いた文をもう一度送る
+///   ことになる、#2352）。つながらない間と、待っている文の送り直しの間は、応答を長く待つことがあるので取りやめられる。
 /// - つながったうえで断られた文（セッションが終わったなど）は消さず、理由を付けて残す。その送り先の後ろの
 ///   文も止める（押した順を守る）。ほかの送り先は止めない。「今すぐ送る」で同じ鍵で送り直し、
 ///   「取りやめて書き戻す」で送り先の文を全部、押した順に空行でつないで送る欄へ返す。
@@ -69,6 +71,12 @@ public struct MessageOutbox: Codable, Sendable, Equatable {
     /// 次に送る文。断られて止めた送り先の文は飛ばす。
     public var next: PendingMessage? {
         items.first { failures[Self.name($0.target)] == nil }
+    }
+
+    /// 止まっていない送り先ごとの、先頭の文。
+    var headKeys: Set<IdempotencyKey> {
+        var seen: Set<OutboxTarget> = []
+        return Set(items.filter { seen.insert($0.target).inserted && failure($0.target) == nil }.map(\.key))
     }
 
     /// 送り先の、まだ届いていない文。押した順。
@@ -118,22 +126,27 @@ public struct MessageOutbox: Codable, Sendable, Equatable {
         clear(target)
     }
 
-    /// 送り先の文を送るのをやめる。残っていた文を押した順に空行でつないで返す（送る欄に書き戻す）。
-    public mutating func discard(_ target: OutboxTarget) -> String {
-        let texts = pending(target).map(\.text)
-        items.removeAll { $0.target == target }
+    /// 送り先の文を送るのをやめる。残っていた文を押した順に空行でつないで返す（送る欄に書き戻す）。`sending` は
+    /// 送っている途中の文で、やめずに残し、返さない。
+    public mutating func discard(_ target: OutboxTarget, except sending: IdempotencyKey? = nil) -> String {
+        let dropped = pending(target).filter { $0.key != sending }
+        items.removeAll { $0.target == target && $0.key != sending }
         clear(target)
-        return texts.joined(separator: "\n\n")
+        return dropped.map(\.text).joined(separator: "\n\n")
     }
 
-    /// 「未送信 N 件」。先頭の文が届いたか分からなければ、それは未送信に数えない。
-    public static func countLine(_ count: Int, unconfirmed: Bool = false) -> String {
-        guard unconfirmed else { return "未送信 \(count) 件" }
-        return count > 1 ? "届いたか不明 1 件・未送信 \(count - 1) 件" : "届いたか不明 1 件"
+    /// 「未送信 N 件」。先頭の文が届いたか分からないか送っている途中なら、それは未送信に数えない。
+    public static func countLine(_ count: Int, unconfirmed: Bool = false, sending: Bool = false) -> String {
+        guard unconfirmed || sending else { return "未送信 \(count) 件" }
+        let first = unconfirmed ? "届いたか不明 1 件" : "送信中 1 件"
+        return count > 1 ? "\(first)・未送信 \(count - 1) 件" : first
     }
 
     /// 届いたか分からない文の下に出す注意（Web と同じ文）。
     public static let unconfirmedNote = "もう一度送ると、2回届くことがあります。会話に返事が出ていないか見てから決めてください。"
+
+    /// つながるのを待っている文の下に出す注意（Web と同じ文）。「今すぐ送る」は同じ鍵で送るので、重ねては届かない。
+    public static let waitingNote = "先頭の文は、届いたか分かりません。取りやめてもう一度送ると、2回届くことがあります。"
 
     /// 書き戻した文を、送る欄の書きかけの前に置く。
     public static func writtenBack(_ discarded: String, before draft: String) -> String {

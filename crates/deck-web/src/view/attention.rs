@@ -40,7 +40,7 @@ use crate::view::load::paced;
 use crate::view::markdown::markdown_view;
 use crate::view::minute;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
-use crate::view::small::{For, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
+use crate::view::small::{For, Memo, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{answer, attention_keys, browser, cards, client, route, snooze};

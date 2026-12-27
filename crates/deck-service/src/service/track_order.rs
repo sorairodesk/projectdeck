@@ -17,7 +17,7 @@
 //! merge を知るのは GitHub の取得（作業の PR の状態）である。マージキューや手で merge したときも、
 //! 取得で PR が merge に変わったら、次の定期の処理で始める。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use deck_agent::AgentRuntime;
 use deck_api::*;
@@ -26,13 +26,15 @@ use deck_store::{StoreError, StoredState};
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
 use super::executor_guard::is_leaving;
+use super::stall_watch::track_prs;
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
 use super::start_round::{Round, waits_auto};
 use super::start_waits::Added;
 use super::todo_notice::attention_held;
-use super::tracks::{kept_open, linked_pr, stored_track};
+use super::track_leftover::has_open_pr;
+use super::tracks::{asks_user, kept_open, linked_pr, stored_track, track_session_ids};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock, merge_queue};
 use crate::devices::placement::AskedBy;
 
@@ -323,6 +325,101 @@ fn order_of(
     Some(CardOrder { after, next, badge })
 }
 
+/// 終わるのを待たれている前の Track に起きている、ほうっておくと進まない問題（#1450）。並びが、先に出す順。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum BeforeProblem {
+    /// 失敗が続いて、自動のやり直しを止めた（#1052）。
+    Stopped,
+    /// 自動の開始に失敗し、そのあと始まっていない。
+    StartFailed,
+    /// 利用者の許可か答えを待っている。
+    Asking,
+    /// 作業中の列にあるのに、作業が動いていない（止まりの見張りが見つけたもの）。
+    Left,
+}
+
+impl BeforeProblem {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "失敗が続いて停止中",
+            Self::StartFailed => "自動の開始に失敗",
+            Self::Asking => "利用者の答え待ち",
+            Self::Left => "作業が動いていない",
+        }
+    }
+}
+
+/// `track` に、CI の落ちていない開いた PR があるか。レビューか merge を待っているので、会話がなくても止まっていない。
+fn passing_pr(track: &Track, state: &StoredState) -> bool {
+    let linked = track_prs(track, state);
+    state.works.iter().any(|work| {
+        work.pr.as_ref().is_some_and(|pr| {
+            let item = GitHubItem::new(work.work.repo.clone(), IssueNumber(pr.number));
+            matches!(pr.state, PrState::Open | PrState::Draft)
+                && pr.ci != Some(CiState::Failed)
+                && linked.contains(&item)
+        })
+    })
+}
+
+/// 前の Track を待つ Track ごとの、待っている前の Track のうち最初に見せるものと、その問題。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct BeforeProblems(BTreeMap<TrackId, (TrackId, BeforeProblem)>);
+
+impl BeforeProblems {
+    /// `now` に替え、変わった Track を返す。
+    pub(super) fn replace(&mut self, now: Self) -> Vec<TrackId> {
+        let ids: BTreeSet<&TrackId> = self.0.keys().chain(now.0.keys()).collect();
+        let changed = ids
+            .into_iter()
+            .filter(|id| self.0.get(id) != now.0.get(id))
+            .cloned()
+            .collect();
+        *self = now;
+        changed
+    }
+
+    /// 前の Track を待つと出しているカードの札に、その Track の問題を書く。ほかのわけを出しているカードは変えない。
+    pub(super) fn fill_cards(&self, cards: &mut [TrackCard]) {
+        for card in cards {
+            let (Some((before, problem)), Some(order)) =
+                (self.0.get(&card.track.id), card.display.order.as_mut())
+            else {
+                continue;
+            };
+            let pending: Vec<&CardOrderTrack> = order.after.iter().filter(|t| !t.done).collect();
+            let (Some(first), Some(found)) =
+                (pending.first(), pending.iter().find(|t| &t.track == before))
+            else {
+                continue;
+            };
+            let plain = before_label(&first.title, "", pending.len() - 1);
+            let Some(badge) = order.badge.as_mut() else {
+                continue;
+            };
+            let Some(rest) = badge.label.strip_prefix(&plain) else {
+                continue;
+            };
+            // 問題が片付くまでは「merge 後に自動で開始」と言わない。採用のことは残す。
+            let rest = if rest == AFTER_MERGE { "" } else { rest };
+            let problem = format!("（{}）", problem.label());
+            badge.label = before_label(&found.title, &problem, pending.len() - 1) + rest;
+            badge.tone = CardTone::Waiting;
+        }
+    }
+}
+
+const AFTER_MERGE: &str = "（merge 後に自動で開始）";
+
+/// 前の Track `title` のほか `rest` 件を待つと言う札の頭。
+fn before_label(title: &str, problem: &str, rest: usize) -> String {
+    let more = match rest {
+        0 => String::new(),
+        rest => format!("ほか{rest}件"),
+    };
+    format!("待ち：「{title}」{problem}{more}")
+}
+
 fn badge(label: impl Into<String>, tone: CardTone) -> CardBadge {
     CardBadge {
         label: label.into(),
@@ -438,13 +535,10 @@ fn order_badge(
         ),
         ([], false) => badge("前の Track は終わった", CardTone::Done),
         ([first, rest @ ..], auto) => {
-            let mut label = format!("待ち：「{}」", first.title);
-            if !rest.is_empty() {
-                label.push_str(&format!("ほか{}件", rest.len()));
-            }
+            let mut label = before_label(&first.title, "", rest.len());
             match held {
                 Some(held) => label.push_str(&held.after_wait("merge 後に")),
-                None if auto => label.push_str("（merge 後に自動で開始）"),
+                None if auto => label.push_str(AFTER_MERGE),
                 None => {}
             }
             badge(label, CardTone::Idle)
@@ -583,6 +677,72 @@ enum Attempt {
 }
 
 impl Service {
+    /// 前の Track を待つ Track ごとの、前の Track の問題。`hidden` の会話は見ない。`inner` を持っていても呼べる。
+    pub(super) fn before_problems(
+        &self,
+        state: &StoredState,
+        hidden: &HashSet<SessionId>,
+    ) -> BeforeProblems {
+        let queued = lock(&self.start_queue).tracks();
+        let left = lock(&self.left_tracks).clone();
+        let failed_left = lock(&self.failed_left).clone();
+        let problem = |before: &Track| {
+            let ids = track_session_ids(before, &state.bindings);
+            let shown = |s: &&AgentSession| ids.contains(&s.id) && !hidden.contains(&s.id);
+            let sessions = state.sessions.iter().filter(shown);
+            let sessions: Vec<&AgentSession> = sessions.collect();
+            let moving = sessions
+                .iter()
+                .any(|s| matches!(s.state, SessionState::Working | SessionState::Queued));
+            let idle = !moving && !queued.contains(&before.id);
+            let open_pr = has_open_pr(before, state);
+            let started = before.auto_start.as_ref().and_then(|a| a.started.as_ref());
+            let failed = started.filter(|started| started.error.is_some());
+            // 失敗のあとで、別に始めた会話があるか、PR が開いていれば、もう失敗ではない。
+            let failed = failed.is_some_and(|failed| {
+                let later = |s: &&AgentSession| s.started_at.is_some_and(|at| at >= failed.at);
+                !sessions.iter().any(later) && !open_pr
+            });
+            let left = || {
+                let listed = left.contains(&before.id) && before.column == Column::InProgress;
+                // 別の会話が続いていれば、手が空いていても、失敗のままではない。
+                let mut work = sessions
+                    .iter()
+                    .filter(|s| s.role == Some(SessionRole::Work));
+                let failed = work.clone().any(|s| failed_left.contains(&s.id))
+                    && work.all(|s| is_ended(s.state));
+                // CI の落ちた PR は、直す会話がないので進まない。
+                listed || (failed && !passing_pr(before, state))
+            };
+            if self.track_stopped(&before.id) {
+                Some(BeforeProblem::Stopped)
+            } else if failed && idle {
+                Some(BeforeProblem::StartFailed)
+            } else if asks_user(before, state, &sessions) {
+                Some(BeforeProblem::Asking)
+            } else if idle && left() {
+                Some(BeforeProblem::Left)
+            } else {
+                None
+            }
+        };
+        // 同じ前の Track を待つものが多くても、調べるのは1回。
+        let mut known: BTreeMap<&TrackId, Option<BeforeProblem>> = BTreeMap::new();
+        let tracks = state.tracks.iter();
+        let waiting = tracks.filter(|t| !t.after.is_empty() && !lane_lock::released(t));
+        let found = waiting.filter_map(|track| {
+            let before = waited_tracks(track, state).into_iter();
+            let problems = before.filter_map(|b| {
+                let found = *known.entry(&b.id).or_insert_with(|| problem(b));
+                Some((b.id.clone(), found?))
+            });
+            // 同じ問題なら、置いた順で先のもの。
+            let worst = problems.min_by_key(|(_, problem)| *problem)?;
+            Some((track.id.clone(), worst))
+        });
+        BeforeProblems(found.collect())
+    }
+
     /// 前の Track がすべて終わった Track の作業のセッションを、自動で始める。定期の処理から呼ぶ。
     pub fn start_ready_tracks(&self) -> Result<(), StoreError> {
         self.settle_start_blocks()?;

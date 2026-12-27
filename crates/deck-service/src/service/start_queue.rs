@@ -51,6 +51,7 @@ use super::start_log::StartVia;
 use super::start_round::{Round, StartBlock, StartBlocks, waits_auto};
 use super::start_waits::{MarkedBy, StartWaits, Unasked, Wait, known as known_or_none};
 use super::todo_notice::attention_held;
+use super::track_order::BeforeProblems;
 use super::{
     MAX_PAGE, Service, claude_account, conflict, is_ended, lane_lock, limit_move, limit_resume,
     lock, merge_queue, track_order, tracks,
@@ -252,6 +253,8 @@ pub(crate) struct StartQueue {
     seats: BTreeMap<TrackId, (String, String)>,
     /// 番が来ても始まらないわけのうち、カードに出したもの。
     blocks: StartBlocks,
+    /// 前の Track の問題のうち、待っているカードに出したもの（#1450）。
+    problems: BeforeProblems,
     /// 枠切れで止まった会話に渡せない発言が残っているのを、初めて見た時刻と、最後に見た時刻。
     unsent: BTreeMap<SessionId, (Timestamp, Timestamp)>,
     /// 自動で始める Track の、端末に作業フォルダを用意できなかった時刻（[`Waiting::folder_failed`] と同じ）。行列には
@@ -292,6 +295,7 @@ impl StartQueue {
             limited: BTreeMap::new(),
             seats: BTreeMap::new(),
             blocks: StartBlocks::default(),
+            problems: BeforeProblems::default(),
             unsent: BTreeMap::new(),
             folders: BTreeMap::new(),
         }
@@ -435,6 +439,11 @@ impl StartQueue {
     /// 番が来ても始まらないわけを覚え直し、変わった Track を返す。
     pub(super) fn note_blocks(&mut self, blocks: StartBlocks) -> Vec<TrackId> {
         self.blocks.replace(blocks)
+    }
+
+    /// 前の Track の問題を覚え直し、札の変わった Track を返す。
+    pub(super) fn note_problems(&mut self, problems: BeforeProblems) -> Vec<TrackId> {
+        self.problems.replace(problems)
     }
 
     /// `track` が戻りを待つ利用枠。

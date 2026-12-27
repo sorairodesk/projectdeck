@@ -1,5 +1,7 @@
 //! 企画ごとの上限と、始めるのを待っている作業の並び・わけ・記録（#484）。
 
+use std::collections::BTreeSet;
+
 use deck_agent::{LimitSignal, LoginState, RateLimitKind};
 use serde_json::{Value, json};
 
@@ -1085,4 +1087,314 @@ async fn an_ask_in_a_project_that_never_starts_says_so() {
     let held = start(&h, &app, 12).await;
     let text = held["message"].as_str().unwrap();
     assert!(text.contains("なりしだい"), "{text}");
+}
+
+/// `issue` の Track を、`before` の Track の後ろに置き、自動で始める設定にする。
+async fn put_after(h: &Harness, issue: u32, before: &[u32]) {
+    let mut after = Vec::new();
+    for before in before {
+        after.push(TrackId(track_id(h, *before).await));
+    }
+    let request = SetTrackAfterRequest {
+        after,
+        auto_start: true,
+        prompt: None,
+        idempotency_key: key(&format!("put-{issue}")),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(h, issue).await);
+    let _: Track = read(h.post(&path, &request).await).await;
+}
+
+/// #10 の自動の開始の結果を `error` にする。
+async fn set_started(h: &Harness, error: Option<&str>) {
+    let mut track = card_of(&h.state().await, 10).track;
+    track.auto_start = error.map(|error| AutoStart {
+        prompt: None,
+        started: Some(AutoStarted {
+            at: h.clock.now(),
+            session: None,
+            error: Some(error.into()),
+        }),
+    });
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+}
+
+/// 待っている前の Track が止まると、待つ側の札にも種類が出る。直れば消える。開いている画面へは、変わったときだけ出し直す。
+/// 待っている作業が始まることはない（#1450）。
+#[tokio::test]
+async fn waiting_work_says_what_is_wrong_with_the_track_before_it() {
+    const PLAIN: &str = "（merge 後に自動で開始）";
+    for case in [
+        "失敗が続いて停止中",
+        "自動の開始に失敗",
+        "利用者の答え待ち",
+        "作業が動いていない",
+    ] {
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        put_after(&h, 11, &[10]).await;
+        let title = card_of(&h.state().await, 10).track.title;
+        let look = || h.service.start_ready_tracks().unwrap();
+        let plain = format!("待ち：「{title}」{PLAIN}");
+        assert_eq!(badge(&h, 11).await.unwrap(), plain, "{case}");
+        let mut session = SessionId(String::new());
+        if case != "自動の開始に失敗" {
+            session = SessionId(begin(&h, &app, 10).await);
+        }
+        look();
+        assert_eq!(badge(&h, 11).await.unwrap(), plain, "{case}: 動いている間");
+        let rev = h.state().await.rev;
+        match case {
+            "失敗が続いて停止中" => {
+                (0..3).for_each(|_| crate::track_attempts::fail(&h, &session));
+            }
+            "自動の開始に失敗" => set_started(&h, Some("作業フォルダを用意できない")).await,
+            "利用者の答え待ち" => {
+                put_state(&h, &session.0, SessionState::WaitingPermission)
+            }
+            _ => {
+                move_to(&h, 10, Column::InProgress, "wip").await;
+                put_state(&h, &session.0, SessionState::Idle);
+                h.service.watch_stalls().unwrap();
+                h.advance(30 * 60);
+                h.service.watch_stalls().unwrap();
+            }
+        }
+        look();
+        let told = h.state().await;
+        assert!(told.rev > rev);
+        let label = badge(&h, 11).await.unwrap();
+        assert_eq!(label, format!("待ち：「{title}」（{case}）"));
+        for _ in 0..3 {
+            look();
+        }
+        assert_eq!(
+            h.state().await.rev,
+            told.rev,
+            "{case}: 変わらなければ出し直さない"
+        );
+        assert!(
+            starts(&h, "#11").is_empty()
+                && card_of(&told, 11)
+                    .track
+                    .auto_start
+                    .unwrap()
+                    .started
+                    .is_none()
+        );
+
+        match case {
+            "失敗が続いて停止中" => {
+                let request = StartSessionRequest {
+                    target: BindingTarget::Track(TrackId(track_id(&h, 10).await)),
+                    ..start_request(SessionRole::Work, "again")
+                };
+                let _: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+            }
+            "自動の開始に失敗" => set_started(&h, None).await,
+            "利用者の答え待ち" => put_state(&h, &session.0, SessionState::Working),
+            _ => {
+                put_state(&h, &session.0, SessionState::Working);
+                h.advance(5 * 60);
+                h.service.watch_stalls().unwrap();
+            }
+        }
+        look();
+        assert_eq!(badge(&h, 11).await.unwrap(), plain, "{case}: 直った");
+    }
+}
+
+/// 止まりの見張りが利用者に知らせても、答えを待っているとは言わない。失敗で終わったまま始め直されない作業も同じで、いくつかを
+/// まとめた知らせでも変わらない。
+#[tokio::test]
+async fn a_stall_notice_is_not_shown_as_waiting_for_an_answer() {
+    for (stopped, others) in [
+        (SessionState::Idle, 0),
+        (SessionState::Failed, 0),
+        (SessionState::Failed, 1),
+    ] {
+        let case = format!("{stopped:?} ほか{others}件");
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        put_after(&h, 11, &[10]).await;
+        let title = card_of(&h.state().await, 10).track.title;
+        for issue in [10, 12].into_iter().take(1 + others) {
+            let id = begin(&h, &app, issue).await;
+            move_to(&h, issue, Column::InProgress, &format!("wip-{issue}")).await;
+            put_state(&h, &id, stopped);
+        }
+        let mut shown = BTreeSet::new();
+        for _ in 0..20 {
+            h.advance(5 * 60);
+            h.service.watch_stalls().unwrap();
+            shown.insert(badge(&h, 11).await.unwrap());
+        }
+        let state = h.state().await;
+        let told = state.attention.iter();
+        let told: Vec<_> = told
+            .filter(|a| a.status == AttentionStatus::Open && a.id.0.starts_with("stall:"))
+            .collect();
+        assert_eq!(told.len(), 1, "{case}");
+        assert_eq!(told[0].session.is_none(), others > 0, "{case}");
+        let plain = format!("待ち：「{title}」（merge 後に自動で開始）");
+        let left = format!("待ち：「{title}」（作業が動いていない）");
+        assert_eq!(badge(&h, 11).await.as_ref(), Some(&left), "{case}");
+        assert_eq!(shown, BTreeSet::from([plain, left]), "{case}");
+    }
+}
+
+/// 失敗で終わったままなら、利用者が知らせを閉じても、別の Track の知らせが先に開いていても出し続ける。PR が開くか、始め直せば、
+/// その会話の手が空いても出さない。
+#[tokio::test]
+async fn a_failed_session_is_shown_until_the_work_goes_on() {
+    for other_first in [false, true] {
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        put_after(&h, 11, &[10]).await;
+        let watch = |minutes: i64| {
+            for _ in 0..minutes / 5 {
+                h.advance(5 * 60);
+                h.service.watch_stalls().unwrap();
+            }
+        };
+        let first = begin(&h, &app, 10).await;
+        move_to(&h, 10, Column::InProgress, "wip-10").await;
+        if other_first {
+            let other = begin(&h, &app, 12).await;
+            move_to(&h, 12, Column::InProgress, "wip-12").await;
+            put_state(&h, &other, SessionState::Failed);
+            watch(50);
+        }
+        put_state(&h, &first, SessionState::Failed);
+        watch(50);
+        let left = "（作業が動いていない）";
+        assert!(
+            badge(&h, 11).await.unwrap().ends_with(left),
+            "{other_first}"
+        );
+        let state = h.state().await;
+        let open = |a: &&AttentionItem| {
+            a.status == AttentionStatus::Open && a.id.0.starts_with("stall:session:")
+        };
+        let told: Vec<_> = state.attention.iter().filter(open).collect();
+        assert_eq!(told.len(), 1, "{other_first}");
+        let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+        let closed = answer(&h, &told[0].id, dismiss, "close").await;
+        assert!(closed.status().is_success());
+        watch(60);
+        assert!(
+            badge(&h, 11).await.unwrap().ends_with(left),
+            "{other_first}"
+        );
+
+        for (state, ci, shown) in [
+            (PrState::Draft, CiState::Failed, true),
+            (PrState::Open, CiState::Failed, true),
+            (PrState::Open, CiState::Passed, false),
+            (PrState::Closed, CiState::Passed, true),
+        ] {
+            {
+                let mut works = h.works.lock().unwrap();
+                let ten = works.works.iter_mut().find(|w| w.work.issue.0 == 10);
+                let mut now = pr(state);
+                now.ci = Some(ci);
+                ten.unwrap().pr = Some(now);
+            }
+            h.service.poll_works().unwrap();
+            let label = badge(&h, 11).await.unwrap();
+            assert_eq!(label.ends_with(left), shown, "{state:?} {ci:?}: {label}");
+        }
+
+        // 見張りが次に回る前に、始め直した会話の手が空いた。
+        let again = begin(&h, &app, 10).await;
+        put_state(&h, &again, SessionState::Idle);
+        let label = badge(&h, 11).await.unwrap();
+        assert!(!label.ends_with(left), "{label}");
+
+        // あとから始めた会話が先に終わっていても、残った会話の失敗を出す。
+        put_state(&h, &again, SessionState::Done);
+        put_state(&h, &first, SessionState::Working);
+        watch(10);
+        put_state(&h, &first, SessionState::Failed);
+        watch(50);
+        let label = badge(&h, 11).await.unwrap();
+        assert!(label.ends_with(left), "{other_first}: {label}");
+    }
+}
+
+/// 自動の開始に失敗しても、別の形で進んで PR が開いていれば、もう失敗とは言わない。
+#[tokio::test]
+async fn a_failed_start_is_not_shown_once_a_pr_is_open() {
+    let (h, _app) = open_house(false, Some(ROOMY)).await;
+    put_after(&h, 11, &[10]).await;
+    set_started(&h, Some("用意できない")).await;
+    let failed = "（自動の開始に失敗）";
+    assert!(badge(&h, 11).await.unwrap().ends_with(failed));
+    for (state, shown) in [(PrState::Open, false), (PrState::Closed, true)] {
+        {
+            let mut works = h.works.lock().unwrap();
+            let ten = works.works.iter_mut().find(|w| w.work.issue.0 == 10);
+            ten.unwrap().pr = Some(pr(state));
+        }
+        h.service.poll_works().unwrap();
+        let label = badge(&h, 11).await.unwrap();
+        assert_eq!(label.ends_with(failed), shown, "{label}");
+    }
+}
+
+/// Done に入った待つ側には、前の Track の問題を出さない。
+#[tokio::test]
+async fn a_done_card_does_not_show_the_trouble_before_it() {
+    let (h, _app) = open_house(false, Some(ROOMY)).await;
+    put_after(&h, 11, &[10]).await;
+    set_started(&h, Some("用意できない")).await;
+    let failed = "（自動の開始に失敗）";
+    assert!(badge(&h, 11).await.unwrap().ends_with(failed));
+    move_to(&h, 11, Column::Done, "done").await;
+    let label = badge(&h, 11).await.unwrap_or_default();
+    assert!(!label.contains(failed), "{label}");
+}
+
+/// 前の Track の問題が変わったら、その Track に何も起きなくても、待つ側のカードを1回出し直す。
+#[tokio::test]
+async fn the_card_waiting_for_a_troubled_track_is_shown_again_once() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    put_after(&h, 11, &[10]).await;
+    let first = begin(&h, &app, 10).await;
+    h.service.start_ready_tracks().unwrap();
+    put_state(&h, &first, SessionState::WaitingInput);
+    let rev = h.state().await.rev;
+    h.service.start_ready_tracks().unwrap();
+    let shown = h.state().await.rev;
+    assert!(shown > rev);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.state().await.rev, shown);
+}
+
+/// 前の Track がいくつもあれば、問題のあるものを先に、重いものから出す。終わった前の Track の問題は出さない。採用していない
+/// ことは、問題があっても残す。
+#[tokio::test]
+async fn the_most_serious_trouble_is_shown_first() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    put_after(&h, 14, &[11, 12, 10]).await;
+    let titles = |state: &StateSnapshot, n| card_of(state, n).track.title;
+    let state = h.state().await;
+    let twelve = begin(&h, &app, 12).await;
+    put_state(&h, &twelve, SessionState::WaitingInput);
+    let label = badge(&h, 14).await.unwrap();
+    let asking = format!(
+        "待ち：「{}」（利用者の答え待ち）ほか2件",
+        titles(&state, 12)
+    );
+    assert_eq!(label, asking);
+    set_started(&h, Some("用意できない")).await;
+    let failed = format!(
+        "待ち：「{}」（自動の開始に失敗）ほか2件",
+        titles(&state, 10)
+    );
+    assert_eq!(badge(&h, 14).await.unwrap(), failed);
+    move_to(&h, 14, Column::Idea, "idea").await;
+    let label = badge(&h, 14).await.unwrap();
+    assert_eq!(label, failed + "（Todo にすると、merge 後に自動で開始）");
+    move_to(&h, 14, Column::Todo, "todo").await;
+    move_to(&h, 10, Column::Done, "done").await;
+    let asking = asking.replace("ほか2件", "ほか1件");
+    assert_eq!(badge(&h, 14).await.unwrap(), asking);
 }

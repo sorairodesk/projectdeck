@@ -6,6 +6,7 @@
 //!
 //! 生の HTML は出さない。Markdown は今までどおり [`markdown_view`] で描く。
 
+use crate::view::small::Memo;
 use leptos::prelude::*;
 
 use crate::choices::Choice;

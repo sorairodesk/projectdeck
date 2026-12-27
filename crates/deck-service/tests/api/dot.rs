@@ -3239,6 +3239,39 @@ async fn the_time_to_fix_does_not_run_while_checks_do_not_run() {
     assert_eq!(round("3333333aaa", CiState::Failed), 3);
 }
 
+/// 走らなかった head が、通ったあとにまた走らなかったら、もう一度知らせる。別の head をはさんで戻った head が落ちたら、
+/// ふつうの失敗として知らせる（#1979）。
+#[tokio::test]
+async fn a_head_that_did_not_run_can_be_told_again() {
+    let checks = ScriptedChecks::default();
+    let (h, session, mut work) =
+        fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
+    let mut round = |head: &str, ci: CiState, not_run: bool| {
+        {
+            let mut results = checks.0.lock().unwrap();
+            *results = deck_service::CheckResults::default();
+            let names = if not_run {
+                &mut results.not_run
+            } else {
+                &mut results.failed
+            };
+            names.push("test".into());
+        }
+        h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+        h.advance(301);
+        ci_round(&h, &mut work, head, ci);
+        (
+            ci_texts(&h, &session, "走らなかった検査があります").len(),
+            ci_texts(&h, &session, "CI が落ちました").len(),
+        )
+    };
+    assert_eq!(round("1111111aaa", CiState::Failed, true), (1, 0));
+    round("1111111aaa", CiState::Passed, true);
+    assert_eq!(round("1111111aaa", CiState::Failed, true), (2, 0));
+    assert_eq!(round("2222222aaa", CiState::Failed, true), (3, 0));
+    assert_eq!(round("1111111aaa", CiState::Failed, false), (3, 1));
+}
+
 /// 渡る前に会話が終わって企画の bot に知らせ直すときも、時間切れと、走らなかったことが分かる（#1346・#1979）。
 #[tokio::test]
 async fn how_checks_ended_is_told_again_when_the_session_ends_first() {
@@ -3659,6 +3692,43 @@ async fn ci_fix_counts_start_over_when_green_during_a_guard() {
         assert!(told[1].contains("PR #7（head 4444444）"), "{}", told[1]);
         let first = format!("{max_rounds}回中1回目");
         assert!(told[1].contains(&first), "{}", told[1]);
+    }
+}
+
+/// bot を止めていた時間は、直しの時間の上限に数えない。止めずに上限を過ぎた PR は、今までどおり止まる（#2163）。
+#[tokio::test]
+async fn the_time_to_fix_does_not_run_while_the_bot_is_paused() {
+    for paused in [true, false] {
+        let (h, session, mut work) = fix_loop_harness(Default::default(), None).await;
+        ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        let minutes = |count: u32| {
+            for _ in 0..count {
+                h.advance(5 * 60);
+                h.service.advance_merge_queue().unwrap();
+            }
+        };
+        minutes(6);
+        if paused {
+            pause_bot(&h);
+        }
+        minutes(24);
+        if paused {
+            resume_bot(&h);
+        }
+        minutes(12);
+        h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+        ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+        let told = ci_texts(&h, &session, "CI が落ちました").len();
+        let stops = fix_stops(&h.state().await).len();
+        assert_eq!((told, stops), if paused { (2, 0) } else { (1, 1) });
+        minutes(8);
+        h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+        ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
+        assert_eq!(
+            fix_stops(&h.state().await).len(),
+            1,
+            "直していた時間が上限を過ぎた"
+        );
     }
 }
 

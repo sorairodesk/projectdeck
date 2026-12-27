@@ -313,6 +313,14 @@ pub(crate) struct Plan {
     uncounted: BTreeMap<(ProjectId, StallKind, String), &'static str>,
 }
 
+impl Plan {
+    /// 失敗で終わったまま始め直されない作業の会話。知らせを閉じても、知らせに並ばなくても、直るまで入る。
+    fn failed_sessions(&self) -> BTreeSet<SessionId> {
+        let failed = self.stalls.iter().filter(|s| s.kind == StallKind::Session);
+        failed.filter_map(|s| s.session.clone()).collect()
+    }
+}
+
 /// 独立レビューが終わらずに止まっている PR の覚え。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Unread {
@@ -2152,6 +2160,7 @@ impl Service {
         self.add_subagent_stalls(&state, now, &mut plan);
         // 看板のカードが読む、取り残しの Track の一覧（見張りの覚えを直接読むとロックの順が逆になる）。
         *lock(&self.left_tracks) = left;
+        *lock(&self.failed_left) = plan.failed_sessions();
         if !plan.renotice.is_empty() {
             eprintln!(
                 "deck-service: 止まりの見張り: Todo の Track を知らせ直す: {:?}",

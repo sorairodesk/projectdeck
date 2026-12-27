@@ -14,7 +14,7 @@ use crate::view::composer::is_touch;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::send_queue::reveal;
 use crate::view::session::scroll_to_bottom;
-use crate::view::small::{Show, click_fn, effect, memo, spawn_local};
+use crate::view::small::{Memo, Show, click_fn, effect, memo, spawn_local};
 
 /// 焦点のあった所が消えたか押せなくなって、焦点がどこにもないか。
 fn focus_lost() -> bool {

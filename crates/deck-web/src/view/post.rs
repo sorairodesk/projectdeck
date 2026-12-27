@@ -7,7 +7,7 @@ use crate::route;
 use crate::threads;
 use crate::view::draft::DraftPanel;
 use crate::view::share_panel::SharePanel;
-use crate::view::small::{Show, memo};
+use crate::view::small::{Memo, Show, memo};
 use crate::view::time::local_time;
 
 #[component]

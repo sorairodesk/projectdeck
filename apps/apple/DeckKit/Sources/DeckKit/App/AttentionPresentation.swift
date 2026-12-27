@@ -82,9 +82,14 @@ extension Presentation {
         return "推奨：\(options[Int(index)])" + (others > 0 ? "（ほか\(others)案）" : "")
     }
 
+    /// 「回答済み」に出す答えの1行。サービスの要約があれば、それを使う（期限切れや自動の答えと、版を確かめる確認の
+    /// 答えが届いたかも言う。Web と同じ、#2176）。
     public static func answerSummary(_ item: AttentionItem) -> String {
+        if let summary = item.display?.answer_summary { return summary }
         guard let answer = item.answer else { return item.status == .dismissed ? "取り下げ" : "回答済み" }
-        return answerLabel(answer, options: item.options)
+        let label = answerLabel(answer, options: item.options)
+        // 要約が来るまで、届いたと取り違えないようにする。
+        return item.permission?.approval == nil ? label : "\(label)（届いたかは確かめています）"
     }
 
     /// 答えの短い言い方（「データのフォルダに置く」「許可」「拒否：理由」など）。

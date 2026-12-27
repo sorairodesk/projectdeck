@@ -1,6 +1,7 @@
 //! 状態の読み取り：スナップショット、全体の流れ、作業の詳細、出来事の購読。
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use deck_api::*;
@@ -83,6 +84,8 @@ impl Service {
         let limit_waits = self.limit_waiting(&state);
         super::waiting::fill_cards(&state, &limit_waits, &mut tracks);
         super::track_attempts::fill_cards(&lock(&self.track_attempts), &mut tracks);
+        self.before_problems(&state, &HashSet::new())
+            .fill_cards(&mut tracks);
         round.into_inner().finish(&mut inner.moved);
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);

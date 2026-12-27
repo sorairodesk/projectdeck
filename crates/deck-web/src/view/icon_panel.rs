@@ -18,7 +18,7 @@ use web_sys::{Blob, CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlInpu
 use crate::base::ClientError;
 use crate::client;
 use crate::view::parts::{Notice, NoticeKind};
-use crate::view::small::{Show, change_fn, click_fn, spawn_local};
+use crate::view::small::{Memo, Show, change_fn, click_fn, spawn_local};
 
 /// 描く画像の1辺（画素）。サービスの上限（1024）の内側で、大きく出しても粗くならない大きさ。
 const SIDE: u32 = 256;
