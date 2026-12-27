@@ -1516,19 +1516,23 @@ async fn ended_with_a_message(app: &Router, h: &Harness) -> SessionId {
     first
 }
 
-/// 終わった会話に残った頼みは、どの道で待ちをやめても、頼んだ dot に1回だけ返す（#1581 の3・4）。
+/// 終わった会話に残った頼みは、始めるのをやめたわけによらず、頼んだ dot に1回だけ返す（#1581 の3・4）。
 #[tokio::test]
-async fn a_message_left_in_the_ended_conversation_is_returned_whatever_ends_the_wait() {
+async fn a_message_left_in_the_ended_conversation_is_returned_when_the_move_is_dropped() {
     for case in [
         "利用者が自動の開始に替えた",
         "利用者が別に始めた",
         "Track から外した",
+        "別の Track に付け替えた",
         "頼み直しが断られた",
         "頼み直したあと、別の会話がつながった",
         "頼み直したあと、利用者がやめた",
     ] {
         let (h, app) = deck(TEAM_FIRST).await;
         let track = TrackId(track_id(&h, 1).await);
+        let other = SessionId("other".into());
+        h.emit(vec![in_state(&other, SessionState::Idle)]);
+        h.advance(60);
         let first = ended_with_a_message(&app, &h).await;
         if case.starts_with("頼み直したあと") {
             let session = limit(&h, RateLimitKind::Session, 3_600);
@@ -1555,11 +1559,17 @@ async fn a_message_left_in_the_ended_conversation_is_returned_whatever_ends_the_
                 };
                 let _: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
             }
-            "Track から外した" => {
+            "Track から外した" | "別の Track に付け替えた" => {
                 h.emit(vec![DeckEvent::BindingRemoved(WorkBinding {
                     target: BindingTarget::Track(track.clone()),
                     session: first.clone(),
                 })]);
+                if case != "Track から外した" {
+                    h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+                        target: BindingTarget::Track(TrackId(track_id(&h, 2).await)),
+                        session: first.clone(),
+                    })]);
+                }
             }
             "頼み直しが断られた" => {
                 h.runtime.0.lock().unwrap().fake.fail_start = true;
@@ -1570,14 +1580,10 @@ async fn a_message_left_in_the_ended_conversation_is_returned_whatever_ends_the_
                 h.runtime.0.lock().unwrap().fake.fail_start = false;
             }
             "頼み直したあと、別の会話がつながった" => {
-                let other = SessionId("other".into());
-                h.emit(vec![
-                    in_state(&other, SessionState::Idle),
-                    DeckEvent::BindingAdded(WorkBinding {
-                        target: BindingTarget::Track(track.clone()),
-                        session: other,
-                    }),
-                ]);
+                h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+                    target: BindingTarget::Track(track.clone()),
+                    session: other,
+                })]);
             }
             _ => {
                 set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "ask").await;
@@ -1601,6 +1607,36 @@ async fn a_message_left_in_the_ended_conversation_is_returned_whatever_ends_the_
         let returned = told(&h, "渡せなかった頼み:\n表も直して");
         assert_eq!(returned, 1, "{case}: {:?}", h.sent());
     }
+}
+
+/// 止まった会話が残っていれば、頼みはその会話の列に残るので、渡せなかったとは言わない。
+#[tokio::test]
+async fn a_message_that_stays_with_the_conversation_is_not_returned() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    set_mode(&h, DotWriteKind::SendMessage, ApprovalMode::Auto, "send").await;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    h.runtime.0.lock().unwrap().no_room = true;
+    let arguments = serde_json::json!({ "session": first.0, "text": "表も直して" });
+    let (is_error, text) = tool(&app, "project-p", "send_to_session", arguments).await;
+    assert!(!is_error && text.contains("queued"), "{text}");
+    let after = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 2).await)],
+        auto_start: true,
+        prompt: Some("2 のあとで".into()),
+        idempotency_key: key("after"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 1).await);
+    let _: Track = read(h.post(&path, &after).await).await;
+    // 渡せないまま時間がたっても、待ちをやめたときに言わない。
+    for _ in 0..12 {
+        h.advance(60);
+        look(&h);
+    }
+    let path = format!("/v2/sessions/{first}/queue");
+    let left: QueuedMessageList = read(h.get(&path).await).await;
+    assert_eq!(left.messages.len(), 1);
+    assert_eq!(told(&h, "渡せなかった頼み"), 0, "{:?}", h.sent());
 }
 
 /// 記録が長くて最初まで読まなかったときも、省いたことを書く。

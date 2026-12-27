@@ -1032,7 +1032,10 @@ impl Service {
             lock(&self.start_queue).remove(id);
             self.end_wait(&state, id, drop);
             self.tell_dropped(&state, &waiting, reason);
-            self.tell_unsent(&state, &waiting, reason);
+            // Done に入れたか採用を外したものは、渡すのをやめたと、ほかの所が知らせる（#1709）。
+            if !matches!(drop, StartDrop::Done | StartDrop::Unadopted) {
+                self.tell_unsent(&state, &waiting, reason);
+            }
             return Ok(());
         }
         // 待つ間に許しがなくなっていれば、始めずに聞く（`start_asks.rs`）。
@@ -1101,7 +1104,9 @@ impl Service {
         {
             if waiting.asked_again {
                 *prompt = self.with_limit_undone(prompt, from, waiting.at);
-            } else if let Some(new) = self.limit_move_prompt(&state, from) {
+            } else if works_on(&state, from, work)
+                && let Some(new) = self.limit_move_prompt(&state, from, id)
+            {
                 *prompt = new;
             } else {
                 // 並べたときの指示で始めると、そのあとに届いた頼みが抜ける。
