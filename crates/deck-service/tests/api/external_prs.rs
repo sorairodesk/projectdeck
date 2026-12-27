@@ -291,16 +291,18 @@ async fn a_pr_of_an_idea_track_says_why_it_is_not_read_until_it_is_adopted() {
     ask(true).await;
 
     let (track, _folder) = with_worker(&h).await;
-    let mut work = work_summary(1, Column::Idea);
-    work.pr = Some(PrRef {
-        number: STRAY,
-        url: "u".into(),
-        state: PrState::Open,
-        head_sha: Some("h71".into()),
-        ci: None,
-        origin: None,
-    });
-    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let set = |issue: u32, number: u32, state: PrState, ci: Option<CiState>| {
+        let mut work = work_summary(issue, Column::Idea);
+        work.pr = Some(PrRef {
+            number,
+            url: "u".into(),
+            state,
+            head_sha: Some(format!("h{number}")),
+            ci,
+            origin: None,
+        });
+        h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    };
     let watch = async |secs: i64| {
         h.clock.0.fetch_add(secs, Ordering::SeqCst);
         h.service.advance_merge_queue().unwrap();
@@ -310,14 +312,29 @@ async fn a_pr_of_an_idea_track_says_why_it_is_not_read_until_it_is_adopted() {
         let mut told = open.filter(|a| a.id.0.starts_with("stall:pr:p:"));
         (told.next().map(|a| a.ask), state.pr_reviews.len())
     };
+    // 手で出した別の PR が、CI が通ったまま先に止まっている。上げても読まれないので、次の一手は書かない。
+    set(2, 11, PrState::Open, Some(CiState::Passed));
     assert_eq!(watch(0).await, (None, 0));
-    assert_eq!(watch(3300).await, (None, 0));
+    let (told, _) = watch(3600).await;
+    assert!(!told.unwrap().contains("Todo に上げる"));
+
+    set(1, STRAY, PrState::Open, None);
+    let reason = |repo: ExternalPrRepo| repo.prs.into_iter().find(|p| p.number.0 == STRAY);
+    let listed = reason(list(&h).await).unwrap().reason;
+    assert!(listed.ends_with("Todo に上げると始まる"), "{listed}");
+    // その知らせが開いたままでも、増えた分を1時間で知らせる。
+    for secs in [300, 3300] {
+        let (told, reviews) = watch(secs).await;
+        assert!(!told.unwrap().contains("Todo に上げる"));
+        assert_eq!(reviews, 0);
+    }
     for _ in 0..3 {
         let (told, reviews) = watch(300).await;
         let told = told.unwrap();
         assert!(told.contains("Todo に上げると始まる"), "{told}");
         assert_eq!(reviews, 0);
     }
+    set(2, 11, PrState::Merged, None);
     adopt(&h, &track.0, "adopt").await;
     assert_eq!(watch(300).await, (None, 1));
 }

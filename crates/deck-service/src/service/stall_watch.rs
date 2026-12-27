@@ -27,8 +27,8 @@
 //! 3. **PR が CI 緑のまま止まっている**：しまっていない、Done でない Track の PR（つないだ PR と、つないだ
 //!    Issue の作業の PR）で、CI が通ったまま同じ head で Open なら [`PR_STALL_SECS`] 秒、Draft なら
 //!    [`DRAFT_STALL_SECS`] 秒たったもの。作業の続きが順番待ち（`start_queue.rs`）にある Track の Draft は、始まって
-//!    から数える（#1594）。Track が Idea にあって Deck が読まない PR には、そのわけを添える。Deck の作業がつながって
-//!    いれば、CI の結果によらず、作業の手が止まってから [`PR_STALL_SECS`] 秒で知らせる（#2209）。merge は利用者か自動マージかキューの判断なので、Deck は書き込ま
+//!    から数える（#1594）。Track が Idea にあるので Deck が読まず、上げれば読み始める PR（`merge_queue/adoption.rs`）は、
+//!    CI の結果によらず、作業の手が止まってから [`PR_STALL_SECS`] 秒で、わけを添えて知らせる（#2209）。merge は利用者か自動マージかキューの判断なので、Deck は書き込ま
 //!    ずに利用者に知らせる。
 //! 4. **作業中の Track の取り残し**（#49）：しまっていない作業中の列の Track で、次のどれにも当たらない
 //!    もの。紐づいたセッションが動いている（ターンの途中、起こす順番待ち、権限や入力の待ち）か、Deck の外で
@@ -131,7 +131,7 @@ use super::claude_account::ask_head;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::executor_guard::cannot_resume;
-use super::merge_queue::QueueRepo;
+use super::merge_queue::adoption::UnadoptedPrs;
 use super::merge_queue::notices::repo_key;
 use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
@@ -289,9 +289,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) stopped: &'a dyn Fn(&TrackId) -> bool,
     /// CI の直しを止めて、続けるかを利用者に聞いたか、止めたままと決めた PR か（`fix_loop.rs`）。
     pub(crate) fix_stopped: &'a dyn Fn(&GitHubItem) -> bool,
-    /// 企画のその PR を、Track が採用されていれば Deck が自動の流れ（独立レビュー・自動のキュー）に入れるか。入れるなら、
-    /// Draft のままでも読むか。
-    pub(crate) takes_in: &'a dyn Fn(&ProjectId, &GitHubItem) -> Option<bool>,
+    /// Track を Todo に上げれば Deck が読み始める PR（`merge_queue/adoption.rs`）。
+    pub(crate) unadopted: &'a UnadoptedPrs,
     /// 外した企画か（#419）。その Track は見ない。
     pub(crate) removed: &'a dyn Fn(&ProjectId) -> bool,
     /// 今の設定にある企画とリポジトリ。分からなければ `None`（保存の企画には、設定から外したものも残り、
@@ -664,13 +663,13 @@ impl StallWatch {
                 continue;
             }
             let lines = |what: &str| {
-                let head = format!("- {what}: ");
+                let head = format!("- {what}");
                 open.ask.lines().filter(|l| l.starts_with(&head)).count()
             };
             // 行の文に合った止まり。
             let mut hits: Vec<Hit> = Vec::new();
             let mut listed = |hit: Hit| {
-                if lines(&hit.what) > 0 {
+                if lines(&format!("{}: ", hit.what)) > 0 {
                     hits.push(hit);
                 }
             };
@@ -724,18 +723,20 @@ impl StallWatch {
                 }
                 StallKind::Pr => {
                     let prs = pr_refs(state);
-                    let ideas = idea_prs(state);
                     for track in tracks {
                         for item in track_prs(track, state) {
                             let head = prs.get(&item).and_then(|(pr, _)| pr.head_sha.as_ref());
                             if let Some(head) = head {
-                                let worked = ideas.get(&repo_key(&item)).is_some_and(|i| i.worked)
-                                    && (inputs.takes_in)(&project, &item).is_some();
-                                let at = if worked { OF_IDEA } else { head };
+                                // どちらの止まりとして並べたかは、行の文から分かる。
+                                let what = pr_what(&item, head, track);
+                                let at = match lines(&format!("{what}: {IDLE_FOR}")) > 0 {
+                                    true => OF_IDEA,
+                                    false => head,
+                                };
                                 let green = before(open.created_at, DRAFT_STALL_SECS);
                                 let clock = Clock::Green(green_key(&item, at), green);
                                 listed(Hit {
-                                    what: pr_what(&item, head, track),
+                                    what,
                                     key: pr_key(&project, &item, at),
                                     live: true,
                                     own: false,
@@ -1221,7 +1222,6 @@ impl StallWatch {
         plan: &mut Plan,
     ) {
         let prs = pr_refs(state);
-        let ideas = idea_prs(state);
         let mut seen: HashSet<String> = HashSet::new();
         let mut listed: HashSet<GitHubItem> = HashSet::new();
         for track in state
@@ -1257,27 +1257,54 @@ impl StallWatch {
                     PrState::Draft => DRAFT_STALL_SECS,
                     PrState::Merged | PrState::Closed => continue,
                 };
-                // Track が Idea にあって、Deck が読まない PR（#2209）。
-                let idea = ideas.get(&repo_key(&item)).copied();
-                let takes_in = idea.and_then(|_| (inputs.takes_in)(&track.project, &item));
-                let why = takes_in.map(|drafts| unread_why(pr, drafts));
-                // Deck の作業の PR なら、CI の結果によらず、作業の手が止まってから数える。head が変わっても、同じわけで
-                // 止まっているので、同じ止まりにする。
-                let worked = why.is_some() && idea.is_some_and(|idea| idea.worked);
-                let (key, green_key) = match worked {
-                    true => (
+                // 起動や再開のあとでキューをまだ見ていなければ、Track を上げるのを待つ PR か分からない。知らせてあれば残す。
+                let repo = format!("{}/{}", item.repo().owner, item.repo().name).to_lowercase();
+                if inputs.unadopted.unseen.contains(&repo) && track.column == Column::Idea {
+                    let green_key = green_key(&item, OF_IDEA);
+                    if self.file.green.contains_key(&green_key) {
+                        seen.insert(green_key);
+                    }
+                    let key = pr_key(&track.project, &item, OF_IDEA);
+                    self.keep_reported(track, StallKind::Pr, key, plan);
+                }
+                // Track が Idea にあるので Deck が読まず、上げれば読み始める PR（#2209）。CI の結果によらず、作業の手が
+                // 止まってから数える。head が変わっても、同じわけで止まっているので、同じ止まりにする。
+                let waits = inputs.unadopted.prs.get(&repo_key(&item));
+                let linked: Vec<&Track> = waits.map_or(Vec::new(), |waits| {
+                    let tracks = state.tracks.iter();
+                    tracks.filter(|t| waits.tracks.contains(&t.id)).collect()
+                });
+                let ideas = linked.iter().filter(|t| t.column == Column::Idea).count();
+                let waits = waits.filter(|_| ideas > 0);
+                let (key, green_key) = match waits {
+                    // 前に CI が通った PR として知らせたものは、同じ PR をもう1度鳴らさず、その知らせを残す。
+                    Some(_) if self.file.reported.contains(&key) => {
+                        plan.held.push((track.project.clone(), StallKind::Pr, key));
+                        continue;
+                    }
+                    // 行には、上げる Track の題を出す。
+                    Some(_) if track.column != Column::Idea => continue,
+                    Some(_) => (
                         pr_key(&track.project, &item, OF_IDEA),
                         green_key(&item, OF_IDEA),
                     ),
-                    false => (key, green_key(&item, head)),
+                    None => (key, green_key(&item, head)),
                 };
-                if worked && (idea.is_some_and(|idea| idea.moving) || (inputs.queued)(&track.id)) {
+                let busy =
+                    |track: &&Track| (inputs.queued)(&track.id) || is_worked_on(track, state);
+                // `merge:held` の付いた PR は、独立レビューの止まりの方で知らせる。
+                let told = self.file.unread.contains_key(&review_key(&item, false));
+                if waits.is_some() && (told || linked.iter().any(busy)) {
                     self.keep_reported(track, StallKind::Pr, key, plan);
                     continue;
                 }
-                let limit = if worked { PR_STALL_SECS } else { limit };
+                let limit = if waits.is_some() {
+                    PR_STALL_SECS
+                } else {
+                    limit
+                };
                 match pr.ci {
-                    _ if worked => {}
+                    _ if waits.is_some() => {}
                     Some(CiState::Passed) => {}
                     // 同じ head の CI の走り直し。時計は止めず、解けたことにもしない。
                     Some(CiState::Pending) if self.file.green.contains_key(&green_key) => {
@@ -1306,18 +1333,27 @@ impl StallWatch {
                     continue;
                 }
                 let minutes = first.secs_until(now) / 60;
-                let what = match (worked, pr.state) {
-                    (true, _) => format!("作業の手が止まってから{minutes}分"),
+                let what = match (waits, pr.state) {
+                    (Some(waits), _) => {
+                        let which = match ideas {
+                            1 => "この Track が Idea にあるので".to_owned(),
+                            n => format!("この Track を含む{n}つが Idea にあるので"),
+                        };
+                        let all = if ideas > 1 { "すべて " } else { "" };
+                        format!(
+                            "{IDLE_FOR}{minutes}分。{which}、独立レビューやキューが始まらない。{all}{}",
+                            waits.next_step()
+                        )
+                    }
                     (_, PrState::Draft) => format!("CI が通ってから{minutes}分、Draft のまま"),
                     _ => format!("CI が通ってから{minutes}分、merge されないまま"),
                 };
-                let why = why.map_or(String::new(), |why| format!("。{why}"));
                 plan.stalls.push(Stall {
                     key,
                     project: track.project.clone(),
                     kind: StallKind::Pr,
                     line: format!(
-                        "{}: {what}{}{why}",
+                        "{}: {what}{}",
                         pr_what(&item, head, track),
                         review_what(state, &item, head),
                     ),
@@ -1674,60 +1710,20 @@ fn review_key(item: &GitHubItem, in_queue: bool) -> String {
 /// Track が Idea にある PR の止まりの鍵で、head の代わりに使う文字。
 const OF_IDEA: &str = "idea";
 
-/// つながる Track が Idea にある PR の様子。
-#[derive(Debug, Clone, Copy, Default)]
-struct IdeaPr {
-    /// Deck の作業セッションがつながっているか（終わったものも含む）。
-    worked: bool,
-    /// つながるセッションのどれかが動いているか。
-    moving: bool,
-}
+/// その鍵（[`pr_key`]）を見分ける部分。
+const OF_IDEA_AT: &str = ":idea@";
 
-/// つながる Track のどれかが Idea にあって、Todo に上げれば Deck が読み始める PR（[`repo_key`] ごと）。つながる Track の
-/// 全部が採用されていないと読まない（`merge_queue/gate.rs`）ので、Done の Track もつながる PR は、上げても読まれない。
-fn idea_prs(state: &StoredState) -> HashMap<String, IdeaPr> {
-    let mut found: HashMap<String, IdeaPr> = HashMap::new();
-    let mut done: HashSet<String> = HashSet::new();
-    let mut of_idea: HashSet<String> = HashSet::new();
-    for track in state.tracks.iter().filter(|t| t.archived_at.is_none()) {
-        let keys: Vec<String> = track_prs(track, state).iter().map(repo_key).collect();
-        if keys.is_empty() {
-            continue;
-        }
-        match track.column {
-            Column::Done => done.extend(keys.iter().cloned()),
-            Column::Idea => of_idea.extend(keys.iter().cloned()),
-            Column::Todo | Column::InProgress | Column::Preview => {}
-        }
-        let ids = tracks::track_session_ids(track, &state.bindings);
-        for session in state.sessions.iter().filter(|s| ids.contains(&s.id)) {
-            let owned = matches!(session.ownership, Ownership::Owned(_));
-            for key in &keys {
-                let pr = found.entry(key.clone()).or_default();
-                pr.worked |= owned && session.role == Some(SessionRole::Work);
-                pr.moving |= is_moving(session.state) || (!owned && !is_ended(session.state));
-            }
-        }
-    }
-    let of_idea = of_idea.into_iter().filter(|key| !done.contains(key));
-    of_idea
-        .map(|key| {
-            let pr = found.remove(&key).unwrap_or_default();
-            (key, pr)
-        })
-        .collect()
-}
+/// Track を上げるのを待つ PR の行の、時間の前の文。
+const IDLE_FOR: &str = "作業の手が止まってから";
 
-/// Track が Idea にある PR が進まないわけと、次の一手。`drafts` は、Draft のままでも読むか。
-fn unread_why(pr: &PrRef, drafts: bool) -> &'static str {
-    match pr.state == PrState::Draft && !drafts {
-        true => {
-            "つながる Track が Idea にあるので、独立レビューとキューが始まらない。Todo に上げて、PR を Ready にすると始まる"
-        }
-        false => {
-            "つながる Track が Idea にあるので、独立レビューとキューが始まらない。Todo に上げると始まる"
-        }
-    }
+/// Track につながるセッションのどれかが動いているか。
+fn is_worked_on(track: &Track, state: &StoredState) -> bool {
+    let ids = tracks::track_session_ids(track, &state.bindings);
+    let mut sessions = state.sessions.iter().filter(|s| ids.contains(&s.id));
+    sessions.any(|s| {
+        let owned = matches!(s.ownership, Ownership::Owned(_));
+        is_moving(s.state) || (!owned && !is_ended(s.state))
+    })
 }
 
 /// CI が通った PR の止まりの行に添える、独立レビューの様子（差し戻しか、見送りの理由）。
@@ -2225,6 +2221,7 @@ impl Service {
         let configured = self.configured_projects();
         let removed = self.unused_projects(&state);
         let stuck = self.stuck_prs();
+        let unadopted = self.unadopted_prs();
         let fix_stopped = self.fix_stopped_prs();
         let inputs = Inputs {
             todo: &todo,
@@ -2240,7 +2237,7 @@ impl Service {
             queued: &queued,
             waits: &waits,
             stopped: &|id| self.track_stopped(id),
-            takes_in: &|project, pr| self.takes_in(project, pr.repo()),
+            unadopted: &unadopted,
             removed: &|id| removed.contains(id),
             fix_stopped: &|pr| fix_stopped.contains(&repo_key(pr)),
             configured: configured.as_deref(),
@@ -2277,18 +2274,6 @@ impl Service {
         }
         self.report_stalls(&state, &plan, now);
         Ok(())
-    }
-
-    /// 企画のリポジトリの PR を、Track が採用されていれば自動の流れ（独立レビュー・自動のキュー）に入れるか。入れるなら、
-    /// Draft のままでも読むか。
-    pub(super) fn takes_in(&self, project: &ProjectId, repo: &deck_api::RepoRef) -> Option<bool> {
-        let queue = self.merge_queue.get()?;
-        let repos = queue.repos.iter();
-        let mut of_repo =
-            repos.filter(|c| &c.project == project && same_repo(&c.repo, repo) && c.auto_enqueue);
-        let first = of_repo.next()?;
-        let drafts = |c: &QueueRepo| c.agent_review && c.review_drafts;
-        Some(drafts(first) || of_repo.any(drafts))
     }
 
     /// 始めるのを待っている Track の、わけと時刻。
@@ -2520,13 +2505,15 @@ impl Service {
             let own = |key: &String| {
                 listed.is_none_or(|keys| keys.contains(key) && file.reported.contains(key))
             };
-            // 止めた PR は知らせないと気づけないので、並べていない PR が増えたら、残っていても出し直す。利用の
-            // 上限などで次々に増えるときに鳴り続けないよう、前の知らせから1時間はあける。
-            let more = *kind == StallKind::Review
+            // 止めた PR と、Track を上げるのを待つ PR は、知らせないと気づけないので、並べていない PR が増えたら、残って
+            // いても出し直す。利用の上限などで次々に増えるときに鳴り続けないよう、前の知らせから1時間はあける。
+            let rings = |s: &Stall| *kind == StallKind::Review || s.key.contains(OF_IDEA_AT);
+            let more = matches!(kind, StallKind::Review | StallKind::Pr)
                 && open.created_at.secs_until(now) >= REVIEW_STALL_SECS
-                && groups
-                    .get(&(project, *kind))
-                    .is_some_and(|list| list.iter().any(|s| !file.reported.contains(&s.key)));
+                && groups.get(&(project, *kind)).is_some_and(|list| {
+                    list.iter()
+                        .any(|s| rings(s) && !file.reported.contains(&s.key))
+                });
             // まだ解けたか分からないものが並んでいれば、残す。
             let unsure = plan
                 .held
@@ -2675,6 +2662,7 @@ impl Service {
 mod tests {
     use deck_api::PrReview;
 
+    use super::super::merge_queue::adoption::Unadopted;
     use super::*;
     use deck_api::{
         AgentSession, BindingTarget, Freshness, HostId, LinkOrigin, OwnedProcess, Ownership,
@@ -2792,7 +2780,7 @@ mod tests {
         cloud: HashSet<TrackId>,
         queued: HashSet<TrackId>,
         waits: BTreeMap<TrackId, Unstarted>,
-        takes_in: Option<bool>,
+        unadopted: UnadoptedPrs,
         removed: bool,
         stuck: StuckPrs,
         /// 開いている知らせを、行の文でしか見分けられないものにする（2件以上を並べた知らせと同じ）。
@@ -2813,7 +2801,7 @@ mod tests {
                 cloud: HashSet::new(),
                 queued: HashSet::new(),
                 waits: BTreeMap::new(),
-                takes_in: Some(true),
+                unadopted: UnadoptedPrs::default(),
                 removed: false,
                 stuck: StuckPrs::default(),
                 by_text: false,
@@ -2849,7 +2837,7 @@ mod tests {
                     cloud: &cloud,
                     queued: &queued,
                     waits: &self.waits,
-                    takes_in: &|_, _| self.takes_in,
+                    unadopted: &self.unadopted,
                     removed: &|_| self.removed,
                     stopped: &|_| false,
                     fix_stopped: &|pr| self.fix_stopped.contains(pr),
@@ -5249,7 +5237,7 @@ mod tests {
                 bindings: vec![bind("s", "a")],
                 ..StoredState::default()
             };
-            let world = World::new();
+            let world = waiting(&["a"]);
             let mut watch = StallWatch::default();
             // 作業中は数えない。
             for minutes in [0, 300] {
@@ -5266,7 +5254,7 @@ mod tests {
             let line = &plan.stalls[0].line;
             assert!(
                 line.contains("作業の手が止まってから60分")
-                    && line.contains("Track が Idea にある")
+                    && line.contains("この Track が Idea にある")
                     && line.contains("Todo に上げると始まる"),
                 "{line}"
             );
@@ -5288,50 +5276,112 @@ mod tests {
         }
     }
 
-    /// 作業がつながっていないか、上げても Deck が読まない PR は、今までどおり CI が通ったものだけを数える（#2209）。
+    /// 上げても Deck が読み始めない PR は、今までどおり CI が通ったものだけを、わけを添えずに数える（#2209）。
     #[test]
     fn an_idea_pr_that_raising_does_not_start_is_counted_as_before() {
-        let green = Some(CiState::Passed);
-        let red = Some(CiState::Failed);
-        let of = |ci, column: Column| StoredState {
-            tracks: vec![track("a", Column::Idea, 1), track("b", column, 1)],
-            works: vec![work(1, Some((11, PrState::Draft, ci, "aaaaaaaa1")))],
-            ..StoredState::default()
-        };
-        let with_work = |mut state: StoredState| {
-            state.sessions = vec![session("s", SessionState::Done)];
-            state.bindings = vec![bind("s", "a")];
-            state
-        };
-        let idea = Column::Idea;
-        // (状態, 読むか, 添えるわけ)
-        for (state, takes_in, why) in [
-            (of(red, idea), Some(true), None),
-            (of(green, idea), Some(true), Some("Todo に上げると始まる")),
-            (of(green, idea), Some(false), Some("Ready にすると始まる")),
-            (with_work(of(red, idea)), None, None),
-            (with_work(of(green, idea)), None, Some("")),
-            // Done の Track もつながる PR は、上げても読まれない。
-            (with_work(of(red, Column::Done)), Some(true), None),
-            (with_work(of(green, Column::Done)), Some(true), Some("")),
-        ] {
-            let mut world = World::new();
-            world.takes_in = takes_in;
+        for (ci, count) in [(CiState::Failed, 0), (CiState::Passed, 1)] {
+            let state = StoredState {
+                tracks: vec![track("a", Column::Idea, 1)],
+                works: vec![work(1, Some((11, PrState::Draft, Some(ci), "aaaaaaaa1")))],
+                sessions: vec![session("s", SessionState::Done)],
+                bindings: vec![bind("s", "a")],
+                ..StoredState::default()
+            };
+            let world = World::new();
             let mut watch = StallWatch::default();
             world.plan(&mut watch, &state, at(0));
             let plan = world.plan(&mut watch, &state, at(DRAFT_STALL_SECS - 1));
             assert!(plan.stalls.is_empty(), "{plan:?}");
             let plan = world.plan(&mut watch, &state, at(DRAFT_STALL_SECS));
-            let lines: Vec<&str> = plan.stalls.iter().map(|s| s.line.as_str()).collect();
-            match why {
-                None => assert!(lines.is_empty(), "{lines:?}"),
-                Some(why) => {
-                    assert_eq!(keys(&plan), ["pr:o/r#11:aaaaaaa@p"]);
-                    assert_eq!(lines[0].contains("Idea"), !why.is_empty(), "{lines:?}");
-                    assert!(lines[0].contains(why), "{lines:?}");
-                }
+            assert_eq!(plan.stalls.len(), count);
+            for stall in &plan.stalls {
+                assert_eq!(stall.key, "pr:o/r#11:aaaaaaa@p");
+                assert!(!stall.line.contains("Todo に上げる"), "{}", stall.line);
             }
         }
+    }
+
+    /// PR #11 が、`tracks` を Todo に上げるのを待っている。
+    fn waiting(tracks: &[&str]) -> World {
+        let mut world = World::new();
+        let waits = Unadopted {
+            tracks: tracks.iter().map(|id| TrackId((*id).into())).collect(),
+            needs_ready: false,
+        };
+        world.unadopted.prs.insert("o/r#11".into(), waits);
+        world
+    }
+
+    /// Track `a`（Idea）と `b`（列は `other`）につながる、CI が通った PR。作業は終わっている。
+    fn idea_pr(other: Column) -> StoredState {
+        let green = Some(CiState::Passed);
+        StoredState {
+            tracks: vec![track("b", other, 1), track("a", Column::Idea, 1)],
+            works: vec![work(1, Some((11, PrState::Open, green, "aaaaaaaa1")))],
+            sessions: vec![session("s", SessionState::Done)],
+            bindings: vec![bind("s", "a")],
+            ..StoredState::default()
+        }
+    }
+
+    /// 行には上げる Track を出す。つながる Track のどれかの作業が順番待ちにある間は数えない（#2209）。
+    #[test]
+    fn an_idea_pr_names_the_track_to_raise_and_waits_for_the_queue() {
+        for (other, which) in [
+            (
+                Column::Todo,
+                "（「a」、head aaaaaaa）: 作業の手が止まってから60分。この Track が",
+            ),
+            (Column::Idea, "この Track を含む2つが"),
+        ] {
+            let state = idea_pr(other);
+            let mut world = waiting(&["b", "a"]);
+            world.queued = HashSet::from([TrackId("b".into())]);
+            let mut watch = StallWatch::default();
+            for minutes in [0, 100] {
+                let plan = world.plan(&mut watch, &state, at(minutes * 60));
+                assert_eq!(plan, Plan::default());
+            }
+            world.queued.clear();
+            world.plan(&mut watch, &state, at(105 * 60));
+            let plan = world.plan(&mut watch, &state, at(165 * 60));
+            assert_eq!(keys(&plan), ["pr:o/r#11:idea@p"]);
+            assert!(plan.stalls[0].line.contains(which), "{plan:?}");
+        }
+    }
+
+    /// もう知らせた PR を、わけが変わっただけでは鳴らし直さない。`merge:held` の付いた PR は、独立レビューの止まりだけで
+    /// 知らせる。起動したあとキューを見るまでは、知らせたものを解けたことにしない（#2209）。
+    #[test]
+    fn an_idea_pr_is_not_told_twice() {
+        let mut state = idea_pr(Column::Todo);
+        state.tracks.remove(0);
+        let mut world = waiting(&["a"]);
+        let mut watch = StallWatch::default();
+        watch.file.reported.insert("pr:o/r#11:aaaaaaa@p".into());
+        for minutes in [0, 60, 65] {
+            let plan = world.plan(&mut watch, &state, at(minutes * 60));
+            assert!(plan.stalls.is_empty() && plan.held.len() == 1, "{plan:?}");
+        }
+
+        world.stuck.prs = vec![stuck("r", 11)];
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(3600));
+        assert_eq!(keys(&plan), ["review:o/r#11"]);
+
+        world.stuck.prs.clear();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        watch.file.reported.insert("pr:o/r#11:idea@p".into());
+        let waits = std::mem::take(&mut world.unadopted.prs);
+        world.unadopted.unseen.insert("o/r".into());
+        let plan = world.plan(&mut watch, &state, at(3600));
+        assert!(plan.stalls.is_empty() && plan.held.len() == 1, "{plan:?}");
+        world.unadopted.unseen.clear();
+        world.unadopted.prs = waits;
+        let plan = world.plan(&mut watch, &state, at(3900));
+        assert_eq!(keys(&plan), ["pr:o/r#11:idea@p"]);
     }
 
     /// 作業の続きが順番待ちにある Track の Draft は、始まってから3時間を数える。知らせてあれば、待つ間も閉じない。

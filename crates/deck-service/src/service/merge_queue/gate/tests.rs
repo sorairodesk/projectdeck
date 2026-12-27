@@ -268,3 +268,128 @@ fn the_repo_name_is_compared_without_case() {
     state.tracks.push(upper);
     assert!(check(&state, &pr(10, "feature/a", false)).is_err());
 }
+
+/// Track を Todo に上げれば読み始める PR だけに、次の一手を出す。上げるだけでは始まらない PR には出さない（#2209）。
+#[test]
+fn only_a_pr_that_starts_once_its_track_is_raised_waits_for_it() {
+    use super::super::adoption::{all_adopted, starts_once_adopted};
+    use super::super::*;
+
+    let config = QueueRepo {
+        project: ProjectId("p".into()),
+        repo: repo(),
+        base: "develop".into(),
+        label: "queue".into(),
+        dot_enqueue_auto: false,
+        auto_enqueue: true,
+        agent_review: true,
+        review_drafts: true,
+        review_parallel: 1,
+        catch_up: false,
+        dependency_labels: false,
+    };
+    let gate = |state: &StoredState, _: &RepoRef, pr: &QueuePr| check(state, pr);
+    let starts = |state: &StoredState, config: &QueueRepo, pr: &QueuePr| {
+        let found = starts_once_adopted(&gate, state, &all_adopted(state), config, pr);
+        found.map(|waits| waits.next_step())
+    };
+    let ours = pr(10, "feature/a", false);
+    let draft = QueuePr {
+        state: PrState::Draft,
+        ..ours.clone()
+    };
+    let mut idea = state(vec![session("s", "/ws/a", true, SessionRole::Work)]);
+    idea.tracks = vec![track(Column::Idea)];
+    let raise = Some("Todo に上げると始まる");
+    assert_eq!(starts(&idea, &config, &ours), raise);
+    assert_eq!(starts(&idea, &config, &draft), raise);
+    let unread = QueueRepo {
+        review_drafts: false,
+        ..config.clone()
+    };
+    let ready = Some("Todo に上げて、PR を Ready にすると始まる");
+    assert_eq!(starts(&idea, &unread, &draft), ready);
+
+    // 自動の流れのない設定、別のブランチ、fork、merge 先の違う PR、止めてある PR。
+    let manual = QueueRepo {
+        auto_enqueue: false,
+        ..config.clone()
+    };
+    assert_eq!(starts(&idea, &manual, &ours), None);
+    let elsewhere = QueuePr {
+        base: "main".into(),
+        ..ours.clone()
+    };
+    let stopped = QueuePr {
+        labels: vec!["hold".into()],
+        ..ours.clone()
+    };
+    let (branch, fork) = (pr(10, "fix", false), pr(10, "feature/a", true));
+    for pr in [branch, fork, elsewhere, stopped] {
+        assert_eq!(starts(&idea, &config, &pr), None, "{pr:?}");
+    }
+
+    // 採用済み、Done の Track もつながる、Deck の作業がつながっていない。
+    let with = |change: &dyn Fn(&mut StoredState)| {
+        let mut state = idea.clone();
+        change(&mut state);
+        starts(&state, &config, &ours)
+    };
+    assert_eq!(with(&|s| s.tracks = vec![track(Column::Todo)]), None);
+    assert_eq!(with(&|s| s.tracks.push(track(Column::Done))), None);
+    assert_eq!(with(&|s| s.bindings.clear()), None);
+
+    // キューにあるか、今の head を入れたか差し戻した PR。
+    let item = GitHubItem::new(repo(), IssueNumber(10));
+    let at = Timestamp::from_unix_secs(1_796_117_400).unwrap();
+    let entry = |state, head: &str| MergeQueueEntry {
+        id: MergeQueueEntryId("e".into()),
+        project: ProjectId("p".into()),
+        pr: item.clone(),
+        title: String::new(),
+        url: String::new(),
+        base: "develop".into(),
+        head_sha: head.into(),
+        state,
+        position: 1,
+        requested_by: None,
+        enqueued_at: at,
+        updated_at: at,
+        updating_from: None,
+        merge_sha: None,
+        message: None,
+    };
+    for (state, head, expected) in [
+        (MergeQueueState::Waiting, "old", None),
+        (MergeQueueState::Failed, "h10", None),
+        (MergeQueueState::Failed, "old", raise),
+    ] {
+        let entry = entry(state, head);
+        assert_eq!(with(&|s| s.merge_queue = vec![entry.clone()]), expected);
+    }
+    for (state, head, expected) in [
+        (PrReviewState::Declined, "h10", None),
+        (PrReviewState::Declined, "old", raise),
+        (PrReviewState::Closed, "h10", raise),
+    ] {
+        let review = PrReview {
+            id: PrReviewId("r".into()),
+            project: ProjectId("p".into()),
+            pr: item.clone(),
+            title: String::new(),
+            url: String::new(),
+            base: "develop".into(),
+            head_sha: head.into(),
+            state,
+            review: None,
+            judgment: None,
+            entry: None,
+            message: None,
+            text_print: None,
+            basis: None,
+            started_at: at,
+            updated_at: at,
+        };
+        assert_eq!(with(&|s| s.pr_reviews = vec![review.clone()]), expected);
+    }
+}

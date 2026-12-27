@@ -6,8 +6,8 @@
 //! bot への発言）へは写さない。
 
 use deck_api::{
-    Column, EXTERNAL_PRS_PATH, ExternalPr, ExternalPrList, ExternalPrRepo, GitHubItem, IssueNumber,
-    MergeQueueState, PrState, ProjectId, StateSnapshot, Track, TrackItem, percent_encode,
+    EXTERNAL_PRS_PATH, ExternalPr, ExternalPrList, ExternalPrRepo, GitHubItem, IssueNumber,
+    MergeQueueState, PrState, ProjectId, StateSnapshot, TrackItem, percent_encode,
 };
 
 /// 一覧を取り直す間隔（分）。サービスは GitHub を1分に1回までしか読まない。
@@ -52,9 +52,7 @@ fn row(found: &ExternalPrRepo, pr: &ExternalPr, state: &StateSnapshot) -> Row {
         .merge_queue
         .iter()
         .any(|e| e.state == MergeQueueState::Waiting && same(&e.pr, &item));
-    let tracks = tracks_of(state, &item);
-    let linked = tracks.first().map(|track| &track.title);
-    let is = |column| tracks.iter().any(|track| track.column == column);
+    let linked = track_of(state, &item);
     let mut facts = vec![match pr.author.as_str() {
         "" => format!("出した人は分からない・{} 向け", pr.base),
         author => format!("出した人 @{author}・{} 向け", pr.base),
@@ -65,15 +63,10 @@ fn row(found: &ExternalPrRepo, pr: &ExternalPr, state: &StateSnapshot) -> Row {
     if pr.auto_merge {
         facts.push("GitHub の自動マージが有効（検査が通ると merge される）".to_owned());
     }
-    // 採用していない Track の作業の PR は、上げれば読み始める。Done の Track もつながっていれば、上げても読まない。
-    let next = match !pr.from_fork && is(Column::Idea) && !is(Column::Done) {
-        true => "。Todo に上げると、Deck の作業の PR なら読み始めます",
-        false => "",
-    };
-    facts.push(format!("入れない理由：{}{next}", pr.reason));
+    facts.push(format!("入れない理由：{}", pr.reason));
     if queued {
         facts.push("マージキューで待っている".to_owned());
-    } else if let Some(title) = linked {
+    } else if let Some(title) = &linked {
         facts.push(format!("Track「{title}」につながっている"));
     }
     // 「はい」で起きること。題は入れない。
@@ -111,10 +104,10 @@ fn same(a: &GitHubItem, b: &GitHubItem) -> bool {
         && a.repo().name.eq_ignore_ascii_case(&b.repo().name)
 }
 
-/// PR がつながる Track（PR をつないだものか、PR の作業の Issue をつないだもの）。サービスの判定
+/// PR がつながる Track の題（PR をつないだものか、PR の作業の Issue をつないだもの）。サービスの判定
 /// （`merge_queue/gate.rs`）と同じ見つけ方。つながる Track があるのに別の Track を作ると、その列が採用で
 /// ないあいだ Deck の作業の PR まで判定を通らなくなるので、あるときは作らせない。
-fn tracks_of<'a>(state: &'a StateSnapshot, pr: &GitHubItem) -> Vec<&'a Track> {
+fn track_of(state: &StateSnapshot, pr: &GitHubItem) -> Option<String> {
     let issues: Vec<GitHubItem> = state
         .works
         .iter()
@@ -130,14 +123,14 @@ fn tracks_of<'a>(state: &'a StateSnapshot, pr: &GitHubItem) -> Vec<&'a Track> {
         .tracks
         .iter()
         .map(|card| &card.track)
-        .filter(|track| {
+        .find(|track| {
             track.links.iter().any(|link| match &link.item {
                 TrackItem::Pr(item) => same(item, pr),
                 TrackItem::Issue(item) => issues.iter().any(|issue| same(issue, item)),
                 TrackItem::Doc(_) => false,
             })
         })
-        .collect()
+        .map(|track| track.title.clone())
 }
 
 /// 帯の見出し。
@@ -309,14 +302,6 @@ mod tests {
             "Track「つないだ」につながっている"
         );
         assert!(by_pr.track.is_none() && by_pr.queue.is_some());
-        // Idea の Track なら、次の一手を添える。採用済みと Done では添えない。
-        for (column, hint) in [("idea", true), ("todo", false), ("done", false)] {
-            let mut card = track("t", "pr", 8);
-            card["track"]["column"] = column.into();
-            let linked = serde_json::json!({ "tracks": [card] });
-            let row = &rows(&prs, &state(linked))[0];
-            assert_eq!(row.facts[1].contains("Todo に上げると"), hint, "{column}");
-        }
 
         // PR の作業の Issue をつないだ Track も、つながる Track。
         let work = serde_json::json!({

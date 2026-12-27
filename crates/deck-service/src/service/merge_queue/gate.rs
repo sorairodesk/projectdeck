@@ -103,7 +103,11 @@ pub(crate) fn deck_pr(
 
 /// PR がつながる Track（PR をつないだもの、PR の作業の Issue をつないだもの）。しまった Track は
 /// 保存の状態に入らないので数えない。リポジトリの名前は大文字小文字を区別しない。
-fn tracks_of_pr<'a>(state: &'a StoredState, pr: &GitHubItem, works: &[&WorkRef]) -> Vec<&'a Track> {
+pub(super) fn tracks_of_pr<'a>(
+    state: &'a StoredState,
+    pr: &GitHubItem,
+    works: &[&WorkRef],
+) -> Vec<&'a Track> {
     let linked =
         |item: &GitHubItem| same_repo(item.repo(), pr.repo()) && item.number() == pr.number();
     let of_work = |item: &GitHubItem| {
