@@ -154,7 +154,8 @@ pub(super) enum Next {
 /// - bot の発言は、登録したときまでに足された（`after_seq` 以下の）発言が残っていない間だけ渡せる。
 /// - 利用者の発言は、それより前に足された bot の発言のうち、今渡せるものがなければ渡せる。
 /// - bot の発言どうしは番号の順。`Sending`・`Unknown` は記録なので、渡さず、後ろも妨げない。
-/// - 渡せない bot の発言と、渡せない前の版の行（`old_allowed` が偽）は飛ばし、先客に数えない。
+/// - 渡せない bot の発言と、渡せない前の版の行（`old_allowed` が偽）は飛ばし、先客に数えない。bot の利用枠が切れて
+///   いて渡せないもの（#1603）も同じで、後ろの利用者の発言が先に渡る。
 fn next_in(
     rows: &[QueueRow],
     bots: &[BotMessage],
@@ -232,9 +233,10 @@ impl Service {
         // 失敗が続いて止めている Track の作業には、bot の発言を解けるまで渡さない（#1052）。
         let stopped = !bots.is_empty()
             && matches!(target, QueueTarget::Session(id) if self.session_stopped(id));
+        let limited = matches!(target, QueueTarget::Coordinator(id) if !bots.is_empty() && self.dot_limited(id));
         let mut allowed = Vec::new();
         for bot in &bots {
-            if !stopped && self.bot.gate.allows(&self.bot_row_target(target, bot)?) {
+            if !stopped && !limited && self.bot.gate.allows(&self.bot_row_target(target, bot)?) {
                 allowed.push(bot.seq);
             }
         }

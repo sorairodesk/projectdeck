@@ -3277,7 +3277,7 @@
       "type": "object"
     },
     "WaitHold": {
-      "description": "ためた発言や続きを、いまは渡さないわけ。待っていても解けず、利用者が解くものだけ。",
+      "description": "ためた発言や続きを、いまは渡さないわけ。[`WaitHold::UsageLimit`] のほかは、待っていても解けず、利用者が解く。",
       "oneOf": [
         {
           "const": "track_stopped",
@@ -3297,6 +3297,11 @@
         {
           "const": "repo_protected",
           "description": "リポジトリの保護中（#773）。",
+          "type": "string"
+        },
+        {
+          "const": "usage_limit",
+          "description": "bot の利用枠が切れている（#1603）。枠が戻れば渡る。bot 宛ての知らせの順番待ちにだけ付く。",
           "type": "string"
         }
       ]

@@ -226,6 +226,9 @@ pub(super) fn open_attention_items_by_project(
         .filter(|item| !start_asks::is_start_wait_ask(&item.id))
         // 保留の確認（#841）は、作業がほかの手順を進めている。
         .filter(|item| !deck_api::is_held_permission(&item.id))
+        // 端末かアカウントのせいで始まらない作業の知らせ（#1594）も同じ。数えると、この知らせで止めが掛かり、直っても
+        // 始まらない。
+        .filter(|item| !stall_watch::is_start_stall(&item.id))
     {
         let asker = dot_questions::asker(&item.id);
         let stall = stall_watch::parse_id(&item.id).map(|(_, project)| project);
@@ -925,6 +928,8 @@ mod tests {
                 // 企画の dot の質問と、企画の止まりの知らせ。
                 ask("dot-ask:project-p:20261214T000000Z", None, None),
                 ask("stall:todo:p:5", None, None),
+                // 端末につながらないなどで始まらない作業の知らせは数えない（#1594）。
+                ask("stall:start:p:5", Some("p"), None),
                 ask("q1", Some("q"), None),
                 // 企画のわからないものと、Deck が答えたものは数えない。
                 ask("loose", None, None),

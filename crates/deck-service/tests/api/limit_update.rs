@@ -24,6 +24,7 @@ use crate::limit_resume::{
     stop_in, switch, two_issues,
 };
 use crate::send_queue::marks::mark;
+use crate::waiting::{dot_queue, waits_again};
 
 /// Deck が送る文の全部にある言葉。
 const DECK: &str = "Deck";
@@ -584,12 +585,40 @@ async fn the_bot_is_not_told_again_about_a_declined_conversation() {
             stop_again(&h, &id, "own");
         }
         rounds(&h);
-        // 続けないことをもう知らせたものは、そのあとの失敗も、今までどおり知らせる。
+        // 続けないことをもう知らせたものは、そのあとの失敗も、今までどおり知らせる。bot も同じ枠なので、戻るまで待つ（#1603）。
         let failed = usize::from(case == "24時間より先");
-        assert_eq!(told(&h, "失敗しました"), failed, "{case}");
+        let waits = dot_queue(&h).await.messages.into_iter();
+        let waits = waits.filter(|m| m.text.contains("失敗しました")).count();
+        assert_eq!((told(&h, "失敗しました"), waits), (0, failed), "{case}");
         let h = update(dir.path(), h);
         assert_eq!(told(&h, CLOSED), 0, "{case}");
         assert_eq!(sent_to(&h, &id, DECK), 0, "{case}");
+    }
+}
+
+/// 枠が戻るのを待つ bot への知らせは、サービスを起動し直しても残り、戻ってから1回だけ渡る（#1603）。
+#[tokio::test]
+async fn a_notice_waiting_for_the_limit_of_the_bot_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = open(dir.path(), None);
+    let id = bot_work(&h).await;
+    let path = "/v2/coordinators/project-p/messages";
+    let said_to = h.say(path, "進めて", "s1").await;
+    h.dot_turn(&said_to, 10, "はい", 2);
+    let host = HostId(String::new());
+    let session = limit(&h, RateLimitKind::Session, 3_600);
+    h.service.note_claude_account_limit(None, &host, session);
+    fail(&h, &id, "w1");
+    look(&h);
+    let text = "失敗しました";
+    assert_eq!(told(&h, text), 0);
+    let h = update(dir.path(), h);
+    assert_eq!(told(&h, text), 0);
+    assert_eq!(dot_queue(&h).await.hold, Some(WaitHold::UsageLimit));
+    for _ in 0..2 {
+        h.advance(BACK);
+        look(&h);
+        assert_eq!(told(&h, text), 1);
     }
 }
 
@@ -742,14 +771,23 @@ async fn a_notice_to_the_limited_bot_also_asks_to_go_on() {
     ]);
     assert_eq!(states(&h).await, [LimitStopState::Waiting]);
     h.advance(3_600 + 20);
+    waits_again(&h);
     fail(&h, &worker, "w1");
     look(&h);
+    // 自分も枠が戻るのを待つ会話でも、順番待ちのわけが付いたら配り直す。
+    let rev = h.state().await.rev;
+    waits_again(&h);
+    assert!(h.state().await.rev > rev);
     let too = "途中だったことの続きも進めて";
     let both = |h: &Harness| {
         let sent = h.sent().into_iter();
         sent.filter(|(to, text)| to == &id && text.contains("失敗しました") && text.contains(too))
             .count()
     };
+    // 枠が戻ったとみなすまでは渡さない（#1603）。
+    assert_eq!(told(&h, "失敗しました"), 0);
+    h.advance(BACK - 3_620);
+    look(&h);
     assert_eq!(both(&h), 1);
     h.emit(vec![
         said(&id, 900, MessageRole::Assistant, "見て、続けました"),
