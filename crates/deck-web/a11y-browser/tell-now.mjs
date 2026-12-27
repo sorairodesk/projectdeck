@@ -482,7 +482,7 @@ async function main() {
       // 更新をはさんでも、枠のほうを言う。
       Object.assign(at.now, { state: "unknown", paused: "2026-12-24T00:00:00Z" });
       await refresh(at);
-      await shows(at, "queue-note", /^更新が済んだら/);
+      await shows(at, "queue-note", /^更新が済んで、続けられるようになったら/);
       await shows(at, "session-limited", /bot を再開したあと/);
       await chip(at, "利用枠の戻り待ち");
       assert.equal(await at.page.locator('[data-ui="session-paused"]').count(), 0);
@@ -509,7 +509,7 @@ async function main() {
       await at.page.getByText(/今は割り込めない状態/).waitFor();
       Object.assign(at.now, { state: "interrupted", paused: "2026-12-24T00:00:00Z" });
       await refresh(at);
-      await shows(at, "queue-note", "更新が済んだら、続きと一緒に渡します。");
+      await shows(at, "queue-note", "更新が済んで、続けられるようになったら、続きと一緒に渡します。");
       assert.equal(await at.page.getByText(/今は割り込めない状態/).count(), 0);
       assert.deepEqual(at.errors, []);
     },
