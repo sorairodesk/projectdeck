@@ -1245,6 +1245,9 @@ enum Cut {
 /// からにする。
 ///
 /// `how` が [`Cut::Close`] なら、受ける側だけが切れたと分かり、送る側は止まったままになる。
+///
+/// 打つまで出力のない端末にも使う（[`output_does_not_hold_back_a_long_paste`]）。そのときは、打ったものへの返事で
+/// 送る側が止まる。
 async fn cut_while_flowing(
     deck: &Deck,
     addr: SocketAddr,
@@ -1334,11 +1337,11 @@ async fn output_does_not_lose_what_was_typed() {
 
 /// 読みながら画面にも書くものに長く打って切れても、届いていた分は全部渡る（#1725）。出力がはけないと、
 /// 相手は書く途中で止まり、打ち込みも読めない。だから渡し終えるまで、切れた画面のために出力を止めない。1回の出力は
-/// 800KBで、見せ先に溜まる分（256KB）より多い。
+/// 1.2MBで、見せ先に溜まる分（256KB）より多い。
 #[tokio::test]
 async fn output_does_not_hold_back_a_long_paste() {
     const ROUNDS: usize = 10;
-    const LINES: usize = 200;
+    const LINES: usize = 300;
     for how in [Cut::Close, Cut::Drop] {
         let deck = deck().await;
         let addr = deck.listen_narrow().await;
@@ -1353,7 +1356,7 @@ async fn output_does_not_hold_back_a_long_paste() {
             .await;
         screen.until("ready").await;
         drop(screen);
-        // 1回に16KB。
+        // 1回に24KB。短いと、切れる前にカーネルが全部受け取ることが多く、止まっても失われない。
         let paste = |round| -> String {
             (0..LINES)
                 .map(|line| format!("{round:03} {line:03} {}\n", "x".repeat(71)))
