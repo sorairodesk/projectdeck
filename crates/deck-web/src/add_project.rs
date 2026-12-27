@@ -3,8 +3,9 @@
 //! 足してよいかを決めるのはサービスで、ここは、確かめる前に押せないようにすることと、言葉を持つ。
 
 use deck_api::{
-    AddProjectRequest, CheckedRepo, IssueNumber, ProjectCheck, ProjectCloneState, ProjectId,
-    ProjectRegistry, RegisteredProject, SourceKind, StateSnapshot, SuggestedProject, Timestamp,
+    AddProjectRequest, CheckedRepo, IssueNumber, ProjectCheck, ProjectClone, ProjectCloneState,
+    ProjectId, ProjectRegistry, RegisteredProject, SourceKind, StateSnapshot, SuggestedProject,
+    Timestamp,
 };
 
 use crate::base::ClientError;
@@ -271,7 +272,11 @@ fn clone_band(project: &RegisteredProject) -> Option<CloneBand> {
 
 /// `id` が画面から足した企画で、作業を始められるか。
 pub fn startable(registry: &ProjectRegistry, id: &ProjectId) -> bool {
-    registered(registry, id).is_some_and(|project| project.startable)
+    registered(registry, id).is_some_and(|project| {
+        // サービスは2つを別々に見るので、ちょうどできたときの返事では `startable` だけが古いことがある。
+        let ready = |clone: &ProjectClone| clone.state == ProjectCloneState::Ready;
+        project.startable || project.clone.as_ref().is_some_and(ready)
+    })
 }
 
 /// 「始められない Issue」の番号の並び。
@@ -355,15 +360,14 @@ pub fn removal(registry: &ProjectRegistry, id: &ProjectId) -> Removal {
     if registry.unreadable.is_some() {
         return closed(registry).map_or(Removal::Neither, Removal::Closed);
     }
-    if let Some(item) = unused {
-        return closed(registry)
-            .map_or_else(|| Removal::Unused(item.reason.clone()), Removal::Closed);
-    }
-    match registry.projects.iter().find(|p| &p.id == id) {
-        None => Removal::Neither,
-        Some(project) if project.removed_at.is_some() => Removal::Removed,
-        Some(_) => closed(registry).map_or(Removal::Open, Removal::Closed),
-    }
+    // 手で直して同じ ID の件が2つあれば、サービスが見るのは `projects` に出る件だけ。使っていない件は外せないので言わない。
+    let open = match unused {
+        _ if registered(registry, id).is_some() => Removal::Open,
+        _ if registry.projects.iter().any(|p| &p.id == id) => return Removal::Removed,
+        Some(item) => Removal::Unused(item.reason.clone()),
+        None => return Removal::Neither,
+    };
+    closed(registry).map_or(open, Removal::Closed)
 }
 
 #[cfg(test)]
@@ -719,6 +723,26 @@ mod tests {
         assert!(stuck_text(&stuck.stuck).ends_with("：#3、#12"));
     }
 
+    /// サービスは「始められるか」と clone の様子を別々に見る。その間にできると、前だけが古い。
+    #[test]
+    fn a_ready_clone_is_startable_even_when_the_answer_is_mixed() {
+        let id = ProjectId("added".into());
+        let mut registry = registry(false);
+        for (state, expected) in [
+            (ProjectCloneState::Cloning, false),
+            (ProjectCloneState::Failed, false),
+            (ProjectCloneState::Ready, true),
+        ] {
+            registry.projects[0].clone = Some(ProjectClone {
+                state,
+                reason: None,
+                path: None,
+                stuck_issues: vec![],
+            });
+            assert_eq!(startable(&registry, &id), expected);
+        }
+    }
+
     #[test]
     fn a_clone_made_while_waiting_is_told_in_the_same_place() {
         let follow = CloneBand::follow;
@@ -772,11 +796,26 @@ mod tests {
         );
         assert_eq!(of(&registry, "none"), Removal::Neither);
         assert_eq!(closed(&registry), None);
-        registry.read_only = Some("トークンがない".into());
+        // 使っていない件も、設定のファイルの企画に負けたものでなくても外せる。同じ ID の件がほかにあれば、そちらを言う。
+        for id in ["added", "gone", "lost"] {
+            registry.unused.push(UnusedProject {
+                id: id.into(),
+                reason: "同じ ID の件が前にある".into(),
+                config_wins: false,
+                clone_path: None,
+            });
+        }
+        assert_eq!(of(&registry, "added"), Removal::Open);
+        assert_eq!(of(&registry, "gone"), Removal::Removed);
         assert_eq!(
-            of(&registry, "added"),
-            Removal::Closed("トークンがない".into())
+            of(&registry, "lost"),
+            Removal::Unused("同じ ID の件が前にある".into())
         );
+        registry.read_only = Some("トークンがない".into());
+        for id in ["added", "lost"] {
+            let why = Removal::Closed("トークンがない".into());
+            assert_eq!(of(&registry, id), why);
+        }
         registry.read_only = None;
         registry.unreadable = Some("JSON でない".into());
         registry.projects.clear();
