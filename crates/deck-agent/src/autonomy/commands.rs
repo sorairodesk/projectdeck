@@ -959,6 +959,12 @@ fn copy(places: &Places, name: &str, words: &[Word]) -> Verdict {
             .is_some_and(|path| path.is_dir());
     let mut verdict = if into_dir {
         places.read(target).and(Verdict::Write)
+    } else if target.text.ends_with('/') {
+        // 今あるフォルダにしか入れられないので、フォルダそのものは替わらない。触るのは、入れるファイルだけ。
+        let touched = places.touch.get();
+        let verdict = Verdict::Write.and(places.write(target));
+        places.touch.set(touched);
+        verdict
     } else {
         Verdict::Write.and(places.write(target))
     };

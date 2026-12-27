@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use deck_box::{BoxSpec, Ends, find_bwrap};
 
-use super::args::{Places, is_also_protected, is_hook};
+use super::args::{Changed, Places, is_also_protected, is_hook};
 use super::commands::{READERS, is_version};
 use super::shell::{self, Simple, Word};
 use super::{Verdict, git};
@@ -161,7 +161,9 @@ impl Sandbox {
 
     /// 中も含めて見せない場所を足す。
     pub fn with_hidden(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
-        self.hidden.extend(dirs);
+        // 余分な `/` を落とす（`BoxSpec` が受けない）。
+        let tidy = |dir: PathBuf| dir.components().collect::<PathBuf>();
+        self.hidden.extend(dirs.into_iter().map(tidy));
         self
     }
 
@@ -341,17 +343,19 @@ impl Sandbox {
                 // 書けるフォルダを `git add` させると、箱の中のコードがそれを置ける。
                 let made = |dir: &&Path| places.tree.on_disk(&dir.to_string_lossy()).is_some();
                 for dir in self.dirs().filter(made) {
-                    let name = dir.display();
-                    if has_tracked(places.tree, dir) {
-                        return Err(Verdict::ask(format!(
-                            "`{name}/` の中に、git に入れたものがある"
-                        )));
+                    match hidden_from_git(places.tree, dir) {
+                        Ok(()) => {}
+                        Err(Exposed::Tracked(why)) => return Err(Verdict::ask(why)),
+                        Err(Exposed::Unignored(why)) => {
+                            return Err(Verdict::rephrase(format!("先に、{why}")));
+                        }
                     }
-                    if !is_ignored(places.tree, dir) {
-                        return Err(Verdict::rephrase(format!(
-                            "`{name}/` を git が無視していない。先に、`.gitignore` に `{name}/` を戻す"
-                        )));
-                    }
+                }
+                if name == "ruff" && self.ruff_may_enter(places, &inner[1..]) {
+                    return Err(Verdict::rephrase(
+                        "`ruff` は、ビルドの置き場（`target/` など）を含まないフォルダを名前で書き、別に実行する\
+                         （`ruff check src`）",
+                    ));
                 }
                 false
             }
@@ -386,6 +390,33 @@ impl Sandbox {
         }
     }
 
+    /// `ruff` が、書けるフォルダの中まで見に行くことがあるか。中には、偽の設定（`ruff.toml`）を置ける。
+    /// ふだんは、git が無視しているフォルダには入らない。
+    fn ruff_may_enter(&self, places: &Places, words: &[Word]) -> bool {
+        let given: Vec<&Word> = words
+            .iter()
+            .skip(1)
+            .filter(|word| !word.text.starts_with('-'))
+            .collect();
+        let through = given.is_empty()
+            || given
+                .iter()
+                .any(|word| self.holds_dirty(places, &word.text));
+        through
+            && (places.changed >= Changed::Moved
+                || ["ruff.toml", ".ruff.toml", "pyproject.toml"]
+                    .iter()
+                    .filter_map(|name| places.tree.found_above(&places.cwd, &[name]))
+                    .any(|text| text.contains("respect-gitignore")))
+    }
+
+    /// 今いる場所からの道のり `path` が、書けるフォルダを含むフォルダか。
+    fn holds_dirty(&self, places: &Places, path: &str) -> bool {
+        let path = places.resolve(path);
+        let path = if path.is_empty() { "." } else { &path };
+        self.contains_dirty(places.tree, path)
+    }
+
     /// `ls -R .` のように、書けるフォルダを含む場所の中までたどるか。
     fn looks_through(&self, places: &Places, words: &[Word]) -> bool {
         let (name, rest) = (words[0].text.as_str(), &words[1..]);
@@ -416,11 +447,7 @@ impl Sandbox {
             }
         }
         let here = given.is_empty();
-        let holds = |path: &str| {
-            let path = places.resolve(path);
-            let path = if path.is_empty() { "." } else { &path };
-            self.contains_dirty(places.tree, path)
-        };
+        let holds = |path: &str| self.holds_dirty(places, path);
         // `*` で当たるものは、1つ上のフォルダで見る（広いほうに倒す）。
         deep && ((here && holds("."))
             || given.iter().any(|word| {
@@ -440,12 +467,7 @@ impl Sandbox {
         for dir in self.dirs() {
             let name = dir.display();
             real_dirs(tree.root(), dir)?;
-            if has_tracked(tree, dir) {
-                return Err(format!("`{name}/` の中に、git に入れたものがある"));
-            }
-            if !is_ignored(tree, dir) {
-                return Err(format!("`{name}/` を git が無視していない"));
-            }
+            hidden_from_git(tree, dir).map_err(Exposed::into_why)?;
             if is_hook(tree, dir) {
                 return Err(format!("`{name}/` に git のフックがある"));
             }
@@ -454,7 +476,11 @@ impl Sandbox {
                 own_content(&tree.root().join(dir))?;
             }
         }
-        self.make_dirs(tree.root())
+        self.make_dirs(tree.root())?;
+        // まだなかったフォルダは、できてからでないと、無視のしかたを確かめきれない。
+        self.dirs()
+            .try_for_each(|dir| hidden_from_git(tree, dir))
+            .map_err(Exposed::into_why)
     }
 
     fn make_dirs(&self, root: &Path) -> Result<(), String> {
@@ -751,16 +777,48 @@ fn writable_name(text: &str) -> Result<PathBuf, &'static str> {
     Ok(path)
 }
 
-/// 書けるフォルダ `dir` の中に、git に入れたもの（別のリポジトリも）があるか。調べられなければ、ある。
-fn has_tracked(tree: &Worktree, dir: &Path) -> bool {
-    tree.git(&["ls-files", "-z", "--", &dir.to_string_lossy()])
-        .is_none_or(|files| !files.is_empty())
+/// 書けるフォルダの中のものが、git に見えるわけ。
+enum Exposed {
+    /// 中のものを、もう git に入れている（別のリポジトリも）。
+    Tracked(String),
+    /// フォルダごとは無視していない。
+    Unignored(String),
 }
 
-/// 書けるフォルダ `dir` を、git が無視しているか。
-fn is_ignored(tree: &Worktree, dir: &Path) -> bool {
-    // 最後に `/` がないと、まだないフォルダは `target/` と書いた `.gitignore` に当たらない。
-    tree.ignores(&format!("{}/", dir.display()))
+impl Exposed {
+    fn into_why(self) -> String {
+        match self {
+            Self::Tracked(why) | Self::Unignored(why) => why,
+        }
+    }
+}
+
+/// 書けるフォルダ `dir` の中のものを、git が1つも見ないか。
+fn hidden_from_git(tree: &Worktree, dir: &Path) -> Result<(), Exposed> {
+    let name = dir.to_string_lossy();
+    if tree
+        .git(&["ls-files", "-z", "--", &name])
+        .is_none_or(|files| !files.is_empty())
+    {
+        return Err(Exposed::Tracked(format!(
+            "`{name}/` の中に、git に入れたものがある"
+        )));
+    }
+    // `target/*` と書いた無視では足りない。箱の中のコードが、`target/.gitignore` で打ち消せる。今あるフォルダ
+    // なら、`/` を付けずに聞くと、フォルダごとの無視だけが当たる。まだないフォルダは、`/` を付けないと
+    // `target/` と書いた無視に当たらない。
+    let ignored = if tree.on_disk(&name).is_some() {
+        tree.ignores(&name)
+    } else {
+        tree.ignores(&format!("{name}/"))
+    };
+    if ignored {
+        Ok(())
+    } else {
+        Err(Exposed::Unignored(format!(
+            "`.gitignore` に `{name}/` と書いて、フォルダごと無視する"
+        )))
+    }
 }
 
 /// `root` から `dir` までの、今あるフォルダが、どれもリンクでない本物のフォルダか。

@@ -81,6 +81,10 @@ fn builds_and_tests_go_into_the_box_and_the_rest_stays() {
         "mkdir -p target/deck-scratch/x && cat target/deck-scratch/a > target/deck-scratch/b",
         "echo target && set -e && command -v cargo",
         "cd target/deck-scratch && ls && rm a.txt",
+        "mkdir -p docs/x && cp docs/a.md target/deck-scratch/ && cp docs/b.md target/deck-scratch/",
+        "◆cp docs/a.md target/",
+        "ruff check . && cargo fmt --all",
+        "echo x > .gitignore && ruff check src",
         "ls -la target/deck-scratch",
         // 書けるフォルダに触る、小さい道具。
         "◆cat target/res.txt | head -5",
@@ -131,6 +135,10 @@ fn what_would_step_on_the_writable_folder_outside_is_turned_back() {
         "mv web web2",
         "python3 -m ruff check src",
         "cat docs/a > web/dist/a",
+        "cp target/a docs/",
+        "mv target/a target/deck-scratch/",
+        "echo x > .gitignore && ruff check .",
+        "echo x > .gitignore && ruff check",
         "cargo fetch --locked 2>&1 | tail -3",
         "cargo fetch --locked && cargo test --locked",
         "cd crates/x && cargo fetch --locked",
@@ -462,11 +470,7 @@ fn the_writable_folder_is_checked_on_disk_every_time() {
     git(&repo.root, &["config", "--unset", "core.hooksPath"]);
     own.prepare(&repo.tree()).unwrap();
     repo.write(".gitignore", "out/\n");
-    assert!(
-        own.prepare(&repo.tree())
-            .unwrap_err()
-            .contains("無視していない")
-    );
+    assert!(own.prepare(&repo.tree()).unwrap_err().contains("無視する"));
 }
 
 /// `target/` を無視から外して `git add` すると、箱の中で作った別のリポジトリが登録され、`git status` が、
@@ -493,15 +497,54 @@ fn a_repository_made_in_the_writable_folder_is_never_added() {
             "{command}：{verdict:?}"
         );
     }
+    // フォルダごとでない無視は、箱の中のコードが `target/.gitignore` で打ち消せる。
+    repo.write("target/.gitignore", "!x\n");
+    for rule in ["target/*", "target/**", "/target/*\n"] {
+        repo.write(".gitignore", rule);
+        let verdict = judge("git add -A");
+        assert!(
+            matches!(verdict, Verdict::Rephrase(_)),
+            "{rule}：{verdict:?}"
+        );
+        let ready = sandbox(&["target"], &[]).prepare(&repo.tree());
+        assert!(ready.is_err(), "{rule}");
+    }
+    repo.write(".gitignore", "/target\n");
+    assert_eq!(judge("git add -A"), Verdict::Write);
+
     // もう登録されていたら、聞く。
+    repo.write(".gitignore", "");
     git(&repo.root, &["add", "-A"]);
     repo.write(".gitignore", "target/\n");
     assert!(matches!(judge("git status --short"), Verdict::Ask(_)));
     git(
         &repo.root,
-        &["rm", "--quiet", "-r", "-f", "--cached", "target/x"],
+        &["rm", "--quiet", "-r", "-f", "--cached", "target"],
     );
     assert_eq!(judge("git status --short"), Verdict::Read);
+}
+
+/// まだないフォルダも、作ったあとで確かめ直す。
+#[test]
+fn a_new_folder_is_checked_again_once_it_exists() {
+    let repo = Repo::new();
+    repo.write(".gitignore", "target/*\n");
+    assert!(sandbox(&["target"], &[]).prepare(&repo.tree()).is_err());
+}
+
+/// `ruff` が無視しているフォルダにも入る設定なら、書けるフォルダを含む場所は渡させない。
+#[test]
+fn ruff_never_reads_settings_left_in_the_writable_folder() {
+    let repo = Repo::new();
+    let autonomy = with(sandbox(&["target"], &[]));
+    let judge = |command: &str| {
+        let input = json!({ "command": command });
+        autonomy.judge("Bash", &input, None, Some(&repo.tree()))
+    };
+    assert_eq!(judge("ruff check ."), Verdict::Write);
+    repo.write("pyproject.toml", "[tool.ruff]\nrespect-gitignore = false\n");
+    assert!(matches!(judge("ruff check ."), Verdict::Rephrase(_)));
+    assert_eq!(judge("ruff check src"), Verdict::Write);
 }
 
 /// Edit などの道具で控えを書く前にも、置き場所を確かめて作る。
