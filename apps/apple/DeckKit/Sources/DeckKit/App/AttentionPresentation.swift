@@ -8,11 +8,14 @@ public struct PermissionPreview: Sendable, Equatable {
     public let isComplete: Bool
     public let blockedPath: String?
 
-    public init(_ request: PermissionRequest) {
+    /// `display` はサービスが作った画面の文。入力が省かれていなければ、サービスが読む形にした入力（改行した
+    /// 本文など。Web と CLI と同じ）を出す。省かれているときは使わず、受け取った入力のまま出して許可させない。
+    public init(_ request: PermissionRequest, display: AttentionDisplay? = nil) {
         toolName = request.tool_name
         isComplete = request.truncation == nil
         blockedPath = request.blocked_path
-        text = Self.readable(request.input_preview)
+        let shown = isComplete ? display?.permission_input : nil
+        text = shown ?? Self.readable(request.input_preview)
     }
 
     /// 取り直した全文が、この確認で省かれた入力と同じものなら、表示する文字を返す。
@@ -57,7 +60,10 @@ extension Presentation {
         }
     }
 
+    /// 判断待ちの題。サービスが付けた題があれば、それを使う。bot の書き込みの承認では、道具の名前ではなく、
+    /// どこへ何を書くかの問いになる（Web と同じ、#906）。
     public static func attentionTitle(_ item: AttentionItem) -> String {
+        if let title = item.display?.title { return title }
         if item.kind == .permission, let permission = item.permission {
             return "\(permission.tool_name) の実行を許可しますか"
         }
