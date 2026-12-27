@@ -890,22 +890,35 @@ pub(super) mod tests {
             .map(|held| (held.phase, held.told.clone()))
     }
 
-    /// 前の世代の「始められなかった」を、今の会話に書かない。
+    /// 前の世代の「始められなかった」と「途中で終わった」のわけを、今の会話に書かない。
     #[test]
-    fn a_refusal_of_another_generation_is_not_told() {
-        let home = tempfile::tempdir().unwrap();
-        let service = super::super::checkpoints::tests::service(home.path());
-        let session = started(&service, home.path());
-        let refused = |generation| ExecutorSignal::Refused {
-            session: session.clone(),
-            generation: LaunchGeneration(generation),
-            reason: "だめ".into(),
-        };
-        service.hear_executors(vec![refused(8)]);
-        assert_eq!(held(&service), Some((Phase::Running, None)));
-        service.hear_executors(vec![refused(7)]);
-        let told = held(&service).unwrap().1;
-        assert!(told.unwrap().contains("だめ"));
+    fn a_reason_from_another_generation_is_not_told() {
+        for broken in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let service = super::super::checkpoints::tests::service(home.path());
+            let session = started(&service, home.path());
+            let signal = |generation| {
+                let (session, generation) = (session.clone(), LaunchGeneration(generation));
+                let reason = "だめ".into();
+                match broken {
+                    true => ExecutorSignal::Broken {
+                        session,
+                        generation,
+                        reason,
+                    },
+                    false => ExecutorSignal::Refused {
+                        session,
+                        generation,
+                        reason,
+                    },
+                }
+            };
+            service.hear_executors(vec![signal(8)]);
+            assert_eq!(held(&service), Some((Phase::Running, None)));
+            service.hear_executors(vec![signal(7)]);
+            let told = held(&service).unwrap().1;
+            assert!(told.unwrap().contains("だめ"));
+        }
     }
 
     /// 予約を書けたか分からないときは、確かめるまでフォルダを守る。行がなければ、守りを忘れる。

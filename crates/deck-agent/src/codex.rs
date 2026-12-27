@@ -1979,12 +1979,12 @@ fn rpc_reply(rpc: &RpcId, decision: &str) -> String {
     json!({ "id": rpc.to_value(), "result": { "decision": decision } }).to_string()
 }
 
-/// 断られた・失敗したわけの文。1行にして、長すぎれば切る。
+/// 断られた・失敗したわけの文。1行にして、長すぎれば、伏字の効かない切れ端を残さないように [`keep`] で切る。
 fn error_line(error: Option<&Value>) -> String {
     const MAX_CHARS: usize = 4_096;
     let text = error.and_then(|error| error.get("message")?.as_str());
     let words: Vec<&str> = text.unwrap_or_default().split_whitespace().collect();
-    words.join(" ").chars().take(MAX_CHARS).collect()
+    keep(&words.join(" "), MAX_CHARS).trim_end().to_owned()
 }
 
 fn rpc_error(rpc: &RpcId, message: &str) -> String {
@@ -2833,6 +2833,16 @@ impl ExecutorSession for CodexSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 長すぎるわけは、語の途中で切らない（トークンの切れ端は、伏字が効かない）。
+    #[test]
+    fn a_long_reason_is_cut_between_words() {
+        let line = |message: String| error_line(Some(&json!({ "message": message })));
+        let head = "a".repeat(4_090);
+        assert_eq!(line(format!("{head}  ghp_0123456789")), head);
+        assert_eq!(line(format!("{head}\n b")), format!("{head} b"));
+        assert_eq!(line("a".repeat(4_097)), "");
+    }
 
     fn ww(extra: Value) -> Value {
         let mut policy = json!({

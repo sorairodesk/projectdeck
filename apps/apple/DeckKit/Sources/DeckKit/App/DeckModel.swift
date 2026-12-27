@@ -166,9 +166,9 @@ public final class DeckModel {
             freshness = .stale
         }
         if freshness.isFresh {
-            return (Presentation.badge(for: session.state), nil)
+            return (Presentation.badge(of: session), nil)
         }
-        let last = session.state == .unknown ? nil : "最後は \(Presentation.badge(for: session.state).label)"
+        let last = session.state == .unknown ? nil : "最後は \(Presentation.badge(of: session).label)"
         return (Presentation.unconfirmed, last)
     }
 

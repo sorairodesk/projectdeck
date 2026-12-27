@@ -30,7 +30,7 @@ use super::{Service, conflict, internal, is_ended, lock};
 /// 断られたわけを残す長さ（文字数）。
 const REASON_CHARS: usize = 200;
 
-/// 渡らずに残った利用者の発言（[`Service::codex_stuck`]）。
+/// 渡らずに残った発言（[`Service::codex_stuck`]）。
 pub(super) struct Stuck {
     pub(super) message: QueuedMessageId,
     pub(super) since: Timestamp,
@@ -356,8 +356,8 @@ impl Service {
         Ok(())
     }
 
-    /// 利用者の発言が渡らずに残っていて、利用者が直すまで後ろも渡らない Codex の会話なら、そのわけ（#2175）。bot の発言が
-    /// 断られた分は、Deck が片付ける。
+    /// 発言が渡らずに残っていて、利用者が片付けるまで後ろも渡らない Codex の会話なら、そのわけ（#2175）。だれの発言が
+    /// 残っても、後ろは止まる。
     pub(super) fn codex_stuck(&self, id: &SessionId) -> Result<Option<Stuck>, StoreError> {
         let target = QueueTarget::Session(id.clone());
         let marks = lock(&self.inner).store.message_marks(&target)?;
@@ -367,7 +367,7 @@ impl Service {
                 MarkState::Rejected => "前の発言を Codex が断ったので、この会話は止まっている。利用者が会話の画面で、その発言を直すか、もう一度送るか、取り消すまで、後ろの発言は渡らない",
                 MarkState::Unknown => "前の発言が Codex に届いたか分からないので、この会話は止まっている。利用者が会話の画面で確かめて、もう一度送るか取り消すまで、後ろの発言は渡らない",
             };
-            (message.queue == MessageQueue::User).then_some(Stuck {
+            Some(Stuck {
                 message: message.id,
                 since: mark.at,
                 why,

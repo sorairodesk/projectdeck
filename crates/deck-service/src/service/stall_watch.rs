@@ -74,8 +74,8 @@
 //!    いる間は、直ったかが分からないので、時計を続け、解けたことにもしない。つながったと分かるわけ（ホストの混雑、
 //!    利用枠など）か、まだ始める番でないわけに変わったら数え直す。アカウントを使えない判断待ち（#646）が開いて
 //!    いる間は重ねて知らせず、閉じてから数える。
-//! 8. **渡らずに残った発言の後ろで止まった Codex の会話**（#2175）：利用者の発言を Codex が断ったか、届いたか分からない
-//!    まま、[`MESSAGE_STALL_SECS`] 秒たっても残っているもの。後ろの発言（bot と窓口の分も）は、利用者が画面で直すまで
+//! 8. **渡らずに残った発言の後ろで止まった Codex の会話**（#2175）：発言を Codex が断ったか、届いたか分からないまま、
+//!    [`MESSAGE_STALL_SECS`] 秒たっても残っているもの。だれの発言が残っても、利用者が画面で片付けるまで後ろは
 //!    渡らないので、dot には知らせず利用者に知らせる。直すか取り消すか、会話が終われば解ける。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
@@ -1891,8 +1891,12 @@ fn pr_look(
     })
 }
 
-fn state_text(state: SessionState) -> &'static str {
-    match state {
+fn state_text(session: &AgentSession) -> &'static str {
+    match session.state {
+        // Codex では、終わる途中だけ（[`is_leaving`]）。
+        SessionState::Interrupted if session.provider == Provider::Codex => {
+            "終わらせている途中で止まったまま"
+        }
         SessionState::Idle => "次の指示を待ったまま（idle）",
         SessionState::Interrupted => "中断したまま",
         SessionState::Unknown => "状態が分からないまま（サービスの入れ替えなどで止まった）",
@@ -1908,9 +1912,9 @@ fn left_detail(last: Option<&AgentSession>, resumable: bool, pr: &LeftPr) -> Str
         Some(s) => {
             let name = s.name.as_deref().unwrap_or("作業");
             if resumable {
-                format!("作業セッション「{name}」は{}", state_text(s.state))
+                format!("作業セッション「{name}」は{}", state_text(s))
             } else {
-                format!("最後の作業セッション「{name}」は{}", state_text(s.state))
+                format!("最後の作業セッション「{name}」は{}", state_text(s))
             }
         }
         None => "作業セッションがなく".to_owned(),
@@ -2260,7 +2264,7 @@ impl Service {
         }
     }
 
-    /// 渡らずに残った利用者の発言の後ろで、長く止まっている Codex の会話。
+    /// 渡らずに残った発言の後ろで、長く止まっている Codex の会話。
     fn add_message_stalls(&self, state: &StoredState, now: Timestamp, plan: &mut Plan) {
         let on_codex = |s: &&AgentSession| {
             s.provider == Provider::Codex && !is_ended(s.state) && !is_leaving(s)
@@ -2738,6 +2742,16 @@ mod tests {
             target: BindingTarget::Track(TrackId(track.into())),
             session: SessionId(session.into()),
         }
+    }
+
+    /// Codex の `interrupted` は終わる途中だけなので、続けられる「中断」と言わない。
+    #[test]
+    fn a_leaving_codex_is_not_called_interrupted() {
+        let mut work = session("w", SessionState::Interrupted);
+        let detail = |work: &AgentSession| left_detail(Some(work), true, &LeftPr::Nothing);
+        assert!(detail(&work).contains("中断したまま"));
+        work.provider = Provider::Codex;
+        assert!(detail(&work).contains("終わらせている途中"));
     }
 
     /// 見張りの外の条件。

@@ -13,6 +13,7 @@ use crate::codex_start::{Deck, Disk, idle_codex, on_codex};
 use crate::common::*;
 use crate::dot::set_up_dot;
 use crate::limit_update::CI_FAILED;
+use crate::project_registry::removal::register;
 use crate::send_queue::marks::put;
 use crate::start_queue::wait_after_done;
 use crate::ui_pick::{pick_in_deck, to_track};
@@ -1107,67 +1108,124 @@ async fn an_image_another_message_carried_to_codex_keeps_its_mark() {
     }
 }
 
-/// 断られた利用者の発言の後ろで止まっている会話だと、窓口と bot への返事と `deck_state` が言う。長く残れば、利用者に1回だけ
-/// 知らせ、片付けたら閉じる（#2175）。
+impl Deck {
+    /// Codex に `a` を断らせ、後ろを止める。
+    async fn refuse(&self, app: &Router, id: &SessionId, world: &World, from_bot: bool) {
+        world.silent(true);
+        if from_bot {
+            assert!(!self.bot_says(app, id, "a").await.0);
+        } else {
+            self.say(id, "a").unwrap();
+        }
+        self.wait_turns(&["a"]);
+        // 返事を待っている間は、断られたとも、分からないとも言わない。
+        assert!(self.note(app, id).await.contains("手が空い"));
+        world.answer(
+            "turn/start",
+            json!({ "error": { "code": -1, "message": "いっぱい" } }),
+        );
+        self.wait_rows(id, &[row("a", Some("rejected"))]);
+        world.silent(false);
+    }
+
+    /// `deck_state` の、会話の説明。
+    async fn note(&self, app: &Router, id: &SessionId) -> String {
+        let only = json!({ "sections": ["sessions"] });
+        let (_, state) = tool(app, "project-p", "deck_state", only).await;
+        let state: Value = serde_json::from_str(&state).unwrap();
+        let mut sessions = state["sessions"].as_array().unwrap().iter();
+        let found = sessions.find(|session| session["id"] == id.0.as_str());
+        found.unwrap()["note"].as_str().unwrap().to_owned()
+    }
+
+    /// `secs` 秒後に、止まりを見張る。
+    fn watch_after(&self, secs: i64) {
+        self.h.advance(secs);
+        self.h.service.watch_stalls().unwrap();
+    }
+
+    /// 渡らずに残った発言の、開いている知らせ。
+    async fn stuck_notices(&self) -> Vec<AttentionItem> {
+        let open = self.h.state().await.attention.into_iter();
+        open.filter(|item| item.id.0.starts_with("stall:message:"))
+            .collect()
+    }
+}
+
+/// 断られた発言（利用者のものでも、bot のものでも）の後ろで止まっている会話だと、窓口と bot への返事と `deck_state` が言う。
+/// 長く残れば、利用者に1回だけ知らせ、片付けたら閉じる（#2175）。
 #[tokio::test]
 async fn a_conversation_stuck_behind_a_refused_message_says_so() {
-    let disk = Disk::new("send-stuck");
-    let d = disk.open();
-    let app = set_up_dot(&d.h, "").await;
-    let _dir = crate::gateway::enable_cloud(&d.h);
-    let cloud = deck_service::cloud_router(d.h.service.clone());
-    let agent = crate::gateway::agent_token(&d.h, "duet").await;
-    let (id, world) = d.codex("k").await;
-    let note = async || {
-        let only = json!({ "sections": ["sessions"] });
-        let (_, state) = tool(&app, "project-p", "deck_state", only).await;
-        let state: Value = serde_json::from_str(&state).unwrap();
-        state["sessions"][0]["note"].as_str().unwrap().to_owned()
-    };
-    let stuck = |text: &str| text.contains("Codex が断った") && !text.contains("手が空い");
-    assert!(!stuck(&note().await));
-    world.silent(true);
-    d.say(&id, "a").unwrap();
-    d.wait_turns(&["a"]);
-    world.answer(
-        "turn/start",
-        json!({ "error": { "code": -1, "message": "いっぱい" } }),
-    );
-    d.wait_rows(&id, &[row("a", Some("rejected"))]);
-    world.silent(false);
+    for by_bot in [false, true] {
+        let disk = Disk::new(&format!("send-stuck-{by_bot}"));
+        let d = disk.open();
+        let app = set_up_dot(&d.h, "").await;
+        let _dir = crate::gateway::enable_cloud(&d.h);
+        let cloud = deck_service::cloud_router(d.h.service.clone());
+        let agent = crate::gateway::agent_token(&d.h, "duet").await;
+        let (id, world) = d.codex("k").await;
+        let stuck = |text: &str| text.contains("Codex が断った") && !text.contains("手が空い");
+        assert!(!stuck(&d.note(&app, &id).await));
+        d.refuse(&app, &id, &world, by_bot).await;
 
-    let arguments = json!({ "session": id.0, "text": "窓口から" });
-    let (failed, told) =
-        crate::gateway::gateway_tool(&cloud, &agent, "send_to_session", arguments).await;
-    assert!(!failed && stuck(&told.to_string()), "{told}");
-    let (failed, told) = d.bot_says(&app, &id, "bot から").await;
-    assert!(!failed && stuck(&told), "{told}");
-    assert!(stuck(&note().await), "{}", note().await);
+        let arguments = json!({ "session": id.0, "text": "窓口から" });
+        let (failed, told) =
+            crate::gateway::gateway_tool(&cloud, &agent, "send_to_session", arguments).await;
+        assert!(!failed && stuck(&told.to_string()), "{told}");
+        let (failed, told) = d.bot_says(&app, &id, "bot から").await;
+        assert!(!failed && stuck(&told), "{told}");
+        assert!(
+            stuck(&d.note(&app, &id).await),
+            "{}",
+            d.note(&app, &id).await
+        );
 
-    let notices = async || {
-        let open = d.h.state().await.attention.into_iter();
-        let open = open.filter(|item| item.id.0.starts_with("stall:message:"));
-        open.collect::<Vec<_>>()
-    };
-    let watch = |secs| {
-        d.h.advance(secs);
-        d.h.service.watch_stalls().unwrap();
-    };
-    watch(50 * 60);
-    assert!(notices().await.is_empty());
-    watch(11 * 60);
-    let first = notices().await;
-    let [notice] = &first[..] else {
-        panic!("{first:?}")
-    };
-    assert!(stuck(&notice.ask), "{}", notice.ask);
-    assert_eq!(notice.session.as_ref(), Some(&id));
-    watch(60 * 60);
-    assert_eq!(notices().await.len(), 1);
+        d.watch_after(50 * 60);
+        // 見張りを止めていた間は、数えない。
+        d.h.service.start_drain(600, false).unwrap();
+        d.watch_after(0);
+        d.h.advance(2 * 60 * 60);
+        d.h.service.stop_drain().unwrap();
+        d.watch_after(0);
+        assert!(d.stuck_notices().await.is_empty());
+        d.watch_after(11 * 60);
+        let first = d.stuck_notices().await;
+        let [notice] = &first[..] else {
+            panic!("{first:?}")
+        };
+        assert!(stuck(&notice.ask), "{}", notice.ask);
+        assert_eq!(notice.session.as_ref(), Some(&id));
+        d.watch_after(60 * 60);
+        assert_eq!(d.stuck_notices().await.len(), 1);
 
-    let refused = d.first_row(&id);
-    d.h.service.cancel_queued_message(&refused.id).unwrap();
-    watch(5 * 60);
-    assert!(notices().await.is_empty());
-    assert!(!stuck(&note().await));
+        let refused = d.first_row(&id);
+        d.h.service.cancel_queued_message(&refused.id).unwrap();
+        d.watch_after(5 * 60);
+        assert!(d.stuck_notices().await.is_empty());
+        assert!(!stuck(&d.note(&app, &id).await));
+    }
+}
+
+/// 利用者が直せない会話（終わらせている途中）と、使っていない企画の会話は、止まっていても知らせない（#2175）。
+#[tokio::test]
+async fn a_stuck_conversation_nobody_can_fix_is_not_told() {
+    for (case, told) in [("そのまま", 1), ("終わる途中", 0), ("外した企画", 0)] {
+        let disk = Disk::new("send-stuck-unfixable");
+        let d = disk.open();
+        let app = set_up_dot(&d.h, "").await;
+        let (id, world) = d.codex("k").await;
+        d.refuse(&app, &id, &world, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        match case {
+            "終わる途中" => {
+                world.descendants_alive.store(true, Ordering::SeqCst);
+                let _ = d.h.service.close_session(&id);
+                d.until(&id, SessionState::Interrupted).await;
+            }
+            "外した企画" => register(&d.h, dir.path(), &[]),
+            _ => {}
+        }
+        d.watch_after(61 * 60);
+        assert_eq!(d.stuck_notices().await.len(), told, "{case}");
+    }
 }
