@@ -602,7 +602,7 @@ impl Service {
         text: String,
     ) {
         self.push_dot_notice(id, repos, text, true);
-        self.send_dot_notices(runtime, id);
+        self.send_dot_results(runtime, id);
     }
 
     /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。
@@ -657,15 +657,9 @@ impl Service {
     /// ため。送れなければ残して、次の定期整理でやり直す。
     ///
     /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。`projects.json` を
-    /// 読めない間の、画面から足した企画の分も残す（#2164）。
+    /// 読めない間の、画面から足した企画の分も残す（#2164）。利用者の答えと、前にデータベースに移した分は渡す（残すと、
+    /// 後ろの利用者の発言も止まる）。
     pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
-        if project_of_dot(id).is_some_and(|project| self.is_project_unknown(&project)) {
-            return;
-        }
-        self.send_dot_notices(runtime, id);
-    }
-
-    fn send_dot_notices(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
         self.pump_locked(runtime);
         if self.draining() || !self.bot_running() {
             self.move_dot_results(id);
@@ -757,11 +751,13 @@ impl Service {
         let notices: Vec<DotNotice> = if more {
             Vec::new()
         } else {
+            let held = project_of_dot(id).is_some_and(|id| self.is_project_unknown(&id));
             let dots = lock(&self.dots);
             let results = dots.get(id).map(|entry| &entry.results);
             results
                 .into_iter()
                 .flatten()
+                .filter(|notice| notice.answer || !held)
                 .filter(|notice| gate.allows(&BotTarget::of(&notice.repos)))
                 .cloned()
                 .collect()

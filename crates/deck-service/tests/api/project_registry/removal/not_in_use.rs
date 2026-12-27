@@ -455,3 +455,92 @@ async fn the_winning_project_still_hears_about_its_pr() {
         .collect();
     assert_eq!(told, [new]);
 }
+
+/// 企画 `app` の bot に話す。bot の会話を返す。
+async fn say(deck: &Deck, text: &str) -> SessionId {
+    let body = json!({"text": text, "idempotency_key": text});
+    let path = "/v2/coordinators/project-app/messages";
+    let sent: Value = read(deck.post(path, &body).await).await;
+    SessionId(sent["session"].as_str().unwrap().into())
+}
+
+/// bot のターンを始めるか、終える。
+fn turn(deck: &Deck, bot: &SessionId, state: SessionState) {
+    if state == SessionState::Idle {
+        deck.h.emit(vec![finished(bot, "bot", false)]);
+    }
+    deck.h.owned_state(bot, state, SessionRole::Coordinator);
+}
+
+fn heard(deck: &Deck, what: &str) -> usize {
+    deck.said()
+        .iter()
+        .filter(|text| text.contains(what))
+        .count()
+}
+
+/// 読めない間も、利用者の答えは bot に届く。bot がターンの途中なら、終わってから渡す。
+#[tokio::test]
+async fn answers_reach_the_bot_while_the_file_is_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = startable(dir.path());
+    first.added("app", "me/app").await;
+    first.fetch();
+    first.bot("app").await;
+    let bot = mcp_router(first.h.service.clone());
+    let question = json!({"question": "どちら", "options": ["甲", "乙"], "recommended": 0});
+    let (failed, text) = tool(&bot, "project-app", "ask_user", question).await;
+    assert!(!failed, "{text}");
+    drop((bot, first));
+    break_file(dir.path());
+    let again = startable(dir.path());
+    let bot = say(&again, "はじめ").await;
+    turn(&again, &bot, SessionState::Working);
+    let ask = again.state().await.attention.remove(0).id;
+    let choice = json!({"kind": "choice", "data": {"indexes": [1]}});
+    let body = json!({"answer": choice, "idempotency_key": "answer"});
+    let path = format!("/v2/attention/{ask}/answer");
+    let _: AttentionItem = read(again.post(&path, &body).await).await;
+    assert_eq!(heard(&again, "選んだもの: 乙"), 0);
+    turn(&again, &bot, SessionState::Idle);
+    again.h.advance(61);
+    again.h.service.tick_coordinators();
+    assert_eq!(heard(&again, "選んだもの: 乙"), 1);
+}
+
+/// 止める前にためた知らせが残っていても、読めない間の利用者の発言は bot に届く。
+#[tokio::test]
+async fn messages_reach_the_bot_behind_older_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = startable(dir.path());
+    first.added("app", "me/app").await;
+    first.fetch();
+    first.bot("app").await;
+    let bot = say(&first, "はじめ").await;
+    turn(&first, &bot, SessionState::Working);
+    let mcp = mcp_router(first.h.service.clone());
+    let track = first.track("app", 1).await.id;
+    first.put_in(&track, Column::Todo, "todo").await;
+    let ask = json!({"track": track, "prompt": "実装して"});
+    let (failed, text) = tool(&mcp, "project-app", "start_track_session", ask).await;
+    assert!(!failed, "{text}");
+    let started: Value = serde_json::from_str(&text).unwrap();
+    let work = SessionId(started["session"].as_str().unwrap().into());
+    first.h.advance(61);
+    first.put(&work, SessionState::Working, None, None);
+    first.h.service.tick_coordinators();
+    first.h.emit(vec![finished(&work, "t", true)]);
+    first.put(&work, SessionState::Idle, None, None);
+    first.h.service.tick_coordinators();
+    first.h.service.shutdown();
+    drop((mcp, first));
+    break_file(dir.path());
+    let again = startable(dir.path());
+    let bot = say(&again, "つづき").await;
+    for _ in 0..4 {
+        turn(&again, &bot, SessionState::Idle);
+        again.h.advance(120);
+        again.h.service.tick_coordinators();
+    }
+    assert_eq!(heard(&again, "つづき"), 1);
+}
