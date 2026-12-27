@@ -108,6 +108,8 @@ pub(super) struct Listing<T> {
     caught_up: bool,
     /// この回に読んだ番号。
     round: HashSet<u32>,
+    /// この回は、小さいページで読むか。
+    small: bool,
     /// 全件を読み終えたことがあるか。
     complete: bool,
     /// 前に全件を読み終えた時刻。
@@ -127,6 +129,7 @@ impl<T> Default for Listing<T> {
             newest: None,
             caught_up: false,
             round: HashSet::new(),
+            small: false,
             complete: false,
             read_at: None,
             resume: None,
@@ -136,10 +139,21 @@ impl<T> Default for Listing<T> {
     }
 }
 
-/// 1ページを読む。失敗したら、小さいページで1度だけ読み直す。
-fn read_or_retry<T>(read: &impl Read<T>, after: Option<&str>) -> Result<Page<T>, SourceError> {
+/// 1ページを読む。失敗したら小さいページで1度だけ読み直し、通ったら `small` を立てて、そのあとも小さく読む。
+fn read_or_retry<T>(
+    read: &impl Read<T>,
+    after: Option<&str>,
+    small: &mut bool,
+) -> Result<Page<T>, SourceError> {
+    if *small {
+        return read(after, SMALL_PAGE);
+    }
     match read(after, PAGE) {
-        Err(SourceError::Failed(_)) => read(after, SMALL_PAGE),
+        Err(SourceError::Failed(_)) => {
+            let page = read(after, SMALL_PAGE)?;
+            *small = true;
+            Ok(page)
+        }
         page => page,
     }
 }
@@ -168,6 +182,7 @@ impl<T: Listed> Listing<T> {
     /// 読めた分は覚えている。
     pub fn catch_up(&mut self, read: &impl Read<T>) -> Result<(), SourceError> {
         self.round.clear();
+        self.small = false;
         self.caught_up = false;
         if let Some(newest) = self.newest {
             self.read_changes(read, newest)?;
@@ -192,7 +207,8 @@ impl<T: Listed> Listing<T> {
         let mut top = newest;
         let mut after = None;
         loop {
-            let kept = self.keep(read_or_retry(read, after.as_deref())?)?;
+            let page = read_or_retry(read, after.as_deref(), &mut self.small)?;
+            let kept = self.keep(page)?;
             top = top.max(kept.newest.unwrap_or(top));
             after = kept.next;
             if after.is_none() {
@@ -215,7 +231,7 @@ impl<T: Listed> Listing<T> {
             self.seen.clone_from(&self.round);
         }
         for _ in 0..pages {
-            let page = read_or_retry(read, self.resume.as_deref());
+            let page = read_or_retry(read, self.resume.as_deref(), &mut self.small);
             let kept = match page.and_then(|page| self.keep(page)) {
                 Ok(kept) => kept,
                 Err(error) => {
@@ -405,12 +421,18 @@ mod tests {
         let items: Vec<Item> = (0..6).map(|n| item(n, i64::from(n) * 1000, "x")).collect();
         let reads = RefCell::default();
         let whole = pages(&items, &reads);
+        let failed = RefCell::new(0);
         let heavy = |after: Option<&str>, first: u32| match after {
-            Some("4") if first > SMALL_PAGE => Err(SourceError::Failed("HTTP 502".into())),
+            Some(_) if first > SMALL_PAGE => {
+                *failed.borrow_mut() += 1;
+                Err(SourceError::Failed("HTTP 502".into()))
+            }
             _ => whole(after, first),
         };
         let mut listing = Listing::default();
         listing.catch_up(&heavy).unwrap();
+        // 1度失敗したら、その回は小さく読み続ける。
+        assert_eq!(failed.take(), 1);
         assert!(listing.is_complete());
         assert_eq!(listing.current().count(), 6);
     }

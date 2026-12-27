@@ -261,7 +261,11 @@ impl Service {
             for board in boards {
                 match self.board_reader.fetch_items(&github_board(board)) {
                     Ok(items) => fetched.push((board, items)),
-                    Err(failed) => error = Some(failed),
+                    Err(failed) => {
+                        // 休ませずに、次の回にまた読む。
+                        lock(&self.inner).board_fetch.next.remove(board);
+                        error = Some(failed);
+                    }
                 }
             }
         }
