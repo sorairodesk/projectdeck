@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use deck_api::{ProjectId, SessionId, ThreadId};
 
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, Unsent};
 
 /// 漢字の変換中に押されたキーに、ブラウザが付ける `keyCode`。Safari は変換を確定する Enter で
 /// `isComposing` を false にして、これだけを付けることがある。
@@ -63,10 +63,17 @@ pub fn put_back(current: &str, back: &str) -> String {
 
 /// 画面を移って欄が片付くときに下書きとして残す文。まだ送っていない文（`outbox` に残った文。送っている
 /// 途中のものは除く）を、書きかけの文 `now` の前に置く。残す文が無ければ `None`（下書きはそのまま）。
-pub fn kept_on_leave(now: &str, outbox: &Outbox, in_flight: bool) -> Option<String> {
-    outbox
-        .unsent(in_flight)
-        .map(|unsent| put_back(now, &unsent))
+/// `maybe_sent` は、書きかけの文に、先に届いているかもしれない文がもう入っているか（#1639）。
+pub fn kept_on_leave(
+    now: &str,
+    maybe_sent: bool,
+    outbox: &Outbox,
+    in_flight: bool,
+) -> Option<Unsent> {
+    outbox.unsent(in_flight).map(|unsent| Unsent {
+        text: put_back(now, &unsent),
+        maybe_sent: maybe_sent || outbox.maybe_sent(),
+    })
 }
 
 /// 欄へ文を差し込む場所（[`insert`]）。
@@ -667,15 +674,24 @@ mod tests {
         outbox.push("二つ目".into(), IdempotencyKey("k2".into()));
         // つながらずに待っている間に画面を移る。待っている文は、書きかけの文の前に下書きとして残る。
         outbox.settle(&Err::<(), _>(ClientError::Offline("切れた".into())));
+        let kept = |now: &str, maybe_sent, outbox: &Outbox| {
+            kept_on_leave(now, maybe_sent, outbox, true).map(|kept| (kept.text, kept.maybe_sent))
+        };
+        // 応答を受け取れなかった先頭の文は、先に届いているかもしれないので、印を付けて残す（#1639）。
         assert_eq!(
-            kept_on_leave("書きかけ", &outbox, true).as_deref(),
-            Some("一つ目\n\n二つ目\n\n書きかけ")
+            kept("書きかけ", false, &outbox),
+            Some(("一つ目\n\n二つ目\n\n書きかけ".into(), true))
         );
         // 送っている途中の先頭は、届いたかもしれないので残さない。
         outbox.retry();
-        assert_eq!(kept_on_leave("", &outbox, true).as_deref(), Some("二つ目"));
+        assert_eq!(kept("", false, &outbox), Some(("二つ目".into(), false)));
+        // 書きかけの文にもう付いていた印は、残す。
+        assert_eq!(
+            kept("前の文", true, &outbox),
+            Some(("二つ目\n\n前の文".into(), true))
+        );
         // 送り終えていれば、下書きには触らない。
         let empty = Outbox::default();
-        assert_eq!(kept_on_leave("書きかけ", &empty, false), None);
+        assert_eq!(kept_on_leave("書きかけ", true, &empty, false), None);
     }
 }

@@ -362,6 +362,8 @@ pub struct Service {
     /// つながっていないので既定は `false`。試験だけが変えられる（`set_pressure_enforcement_connected`）。
     /// HTTP・設定ファイル・環境変数からは変えられない。
     pressure_enforcement_connected: AtomicBool,
+    /// 注意予算の控えと監査の古いものを最後に片付けた時刻（#783、`pressure.rs`）。見回りだけが取る。
+    pressure_pruned_at: Mutex<Option<Timestamp>>,
     /// 判断待ちを見た時刻と、数えた人の時間（#237・#254、`attention_seen.rs`）。持ったままほかのロックは取らない。
     attention_seen: Mutex<attention_seen::AttentionSeenLog>,
     /// 「材料が足りなかった」の印と差し戻しの記録（#226、`attention_feedback.rs`）。持ったままほかのロックは取らない。
@@ -1031,6 +1033,7 @@ impl Service {
             perf_watch: Mutex::new(perf_watch::PerfWatch::open(&deps.dots.dir)),
             attention_digest: Mutex::new(attention_digest::AttentionDigest::open(&deps.dots.dir)),
             pressure_enforcement_connected: AtomicBool::new(false),
+            pressure_pruned_at: Mutex::default(),
             attention_seen: Mutex::new(attention_seen::AttentionSeenLog::open(&deps.dots.dir)),
             attention_groups: Mutex::new(attention_groups::AttentionGroups::open(&deps.dots.dir)),
             deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
@@ -1900,12 +1903,7 @@ impl Service {
         runtime.finish_closing();
         // 直前までの出来事を先に記録して、終わったターンを途中と数えない。
         self.pump_locked(runtime.as_mut());
-        {
-            // PR の節目を dot に積んでいる途中なら、積み終わるのを待つ（下の `keep_dot_results` で移すため）。
-            // `gh` を読んでいる間は持たない鍵なので、待つのは短い（#875）。
-            let _telling = lock(&self.pr_notices);
-            self.stopping.store(true, Ordering::SeqCst);
-        }
+        self.stopping.store(true, Ordering::SeqCst);
         // 閉じると終わった記録になるので、ターンの途中だったものを先に残す（次の起動で続きを頼むか、dot に知らせる）。
         let held = held_sessions(runtime.as_ref());
         self.record_paused_on_stop(runtime.as_ref(), &held);
