@@ -479,6 +479,11 @@ async fn the_continuation_of_a_held_work_prefers_a_session_that_can_write() {
             edits: None,
         });
         let _: AttentionItem = read(answer(&d.h, &ask, hold, "hold").await).await;
+        if let (Some(id), true) = (&stopped, d.claude_starts() == 1) {
+            // 止まるようにという知らせへの返事が終わる。
+            d.claude.finish_turn(0);
+            d.until(id, SessionState::Idle).await;
+        }
         d.h.advance(5);
         let last = open("later", later).await;
         let done = UpdateTrackRequest {
