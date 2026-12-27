@@ -471,6 +471,12 @@ impl StartWaits {
         asked.or_else(|| Some(&self.mark_of(track)?.work))
     }
 
+    /// `track` の今の自動の開始を、利用者が画面で付けたか。bot の頼みを1件ずつ許可したものは含まない。
+    pub(super) fn set_by_user(&self, track: &Track) -> bool {
+        self.mark_of(track)
+            .is_some_and(|mark| mark.by == MarkedBy::UserSet)
+    }
+
     /// `track` の控えに残っている Issue。[`Self::own_work`] と違い、指示が変わっていても、今もつないであれば返す。
     pub(super) fn kept_work(&self, track: &Track) -> Option<&WorkRef> {
         let kept = self.tracks.get(&track.id)?;

@@ -78,6 +78,9 @@ const UNSENT_SHOWN: usize = 1_000;
 const PASS_AGAIN: &str =
     "要るなら、いま作業している会話に渡すか、始め直すときの指示に入れてください";
 
+/// 止まった会話を次のアカウントへ回すのをやめるわけ。
+const OTHER_ISSUE_WAITS: &str = "同じ Track の別の Issue の作業が、先に待ちに入った";
+
 /// 渡せない発言を続けて見ているとみなす、見回りの間の秒数（見回りは10秒ごと）。
 const UNSENT_GAP_SECS: i64 = 120;
 
@@ -446,6 +449,8 @@ impl StartQueue {
             .iter_mut()
             .find(|w| w.track == waiting.track)
         {
+            // 別の Issue の頼みなら、前の頼みは外れる（知らせるのは呼ぶ側。#1794）。
+            Some(old) if old.moved_from.is_none() && old.work() != waiting.work() => *old = waiting,
             Some(old) => {
                 waiting.at = old.at;
                 // 枠切れで止まった会話の続きを、dot の頼みに替える。止まった会話は、始めたら閉じる。
@@ -873,6 +878,11 @@ impl Service {
             .filter(|_| same_work)
             .and_then(|waiting| Some((waiting.moved_from.clone()?, waiting.at)));
         let state = lock(&self.inner).store.state()?;
+        // 区画の待ちは Track に1つなので、この頼みが入ると、待っていた別の Issue の自動の開始は外れる。
+        let lane_other = track_of(&state, track)
+            .filter(|t| waits_auto(t))
+            .and_then(|t| self.auto_work(&state, t))
+            .filter(|own| own != work);
         // 区画がふさがっていれば、順番より先に、区画の待ちにする。
         let ahead = track_of(&state, track)
             .filter(|t| moved_from.is_none() && !lane_lock::busy(&state, t, lanes.as_deref()))
@@ -918,7 +928,21 @@ impl Service {
                 let found = track_of(&state, track);
                 let back = limit_refusal_until(&error.message);
                 if beside() {
-                    self.yield_move(runtime, &state, track);
+                    self.yield_move(runtime, &state, track, OTHER_ISSUE_WAITS);
+                }
+                let replaced = {
+                    let mut queue = lock(&self.start_queue);
+                    let other = queue.waits_other(track, work);
+                    other.then(|| queue.remove(track)).flatten()
+                };
+                if let Some(old) = &replaced {
+                    self.end_wait(&state, track, StartDrop::Cancelled);
+                    // 同じ Issue の自動の開始が残っていれば、そちらで始まる。
+                    if let Some(old_work) = old.work()
+                        && lane_other.as_ref() != Some(old_work)
+                    {
+                        self.tell_replaced(&state, track, old_work, work, old.dot.clone());
+                    }
                 }
                 let waiting = Waiting {
                     track: track.clone(),
@@ -966,9 +990,19 @@ impl Service {
                 if let Some(from) = &unsent {
                     self.drop_limit_unsent(from);
                 }
-                if done["status"] == "waiting" && beside() {
+                if done["status"] == "waiting" {
                     let state = lock(&self.inner).store.state()?;
-                    self.yield_move(runtime, &state, track);
+                    if beside() {
+                        self.yield_move(runtime, &state, track, OTHER_ISSUE_WAITS);
+                    }
+                    // 同じ Issue の頼みが順番待ちに残っていれば、そちらで始まる。
+                    let kept = |old: &WorkRef| {
+                        let queue = lock(&self.start_queue);
+                        queue.contains(track) && !queue.waits_other(track, old)
+                    };
+                    if let Some(old) = lane_other.as_ref().filter(|old| !kept(old)) {
+                        self.tell_replaced(&state, track, old, work, requester.cloned());
+                    }
                 }
                 self.end_waiting(runtime, track, work, &done, allowed, true)?;
                 Ok(done)
@@ -1048,6 +1082,21 @@ impl Service {
             return Ok(());
         }
         if let Some((drop, reason)) = no_longer_wanted(&state, &waiting) {
+            // 別の Issue の自動の開始に替わり、それが利用者の設定でなければ（bot の別の頼みか、ラベルから付いたもの）、
+            // 外したことを bot は知らない（#1794）。同じ Issue なら、その自動の開始が作業を続ける。
+            let other = track_of(&state, id).filter(|track| waits_auto(track));
+            let other = other.filter(|track| {
+                let own = self.auto_work(&state, track);
+                own.is_some_and(|own| own != *work) && !lock(&self.start_waits).set_by_user(track)
+            });
+            if drop == StartDrop::Cancelled && other.is_some() {
+                if from.is_some() {
+                    self.yield_move(runtime, &state, id, reason);
+                } else {
+                    self.drop_waiting(runtime, &state, &waiting, drop, reason);
+                }
+                return Ok(());
+            }
             eprintln!("deck-service: {id} の順番待ちをやめる: {reason}");
             lock(&self.start_queue).remove(id);
             self.end_wait(&state, id, drop);
@@ -1234,7 +1283,13 @@ impl Service {
     /// 同じ Track の別の Issue の作業が、順番待ちか区画の待ちに入る（どちらも Track に1つ）ので、止まった会話を次の
     /// アカウントへ回すのをやめる。続きを頼まれて進んでいるならその結果に任せ、そうでなければ枠が戻ったら同じ会話で
     /// 続ける。続けないことと、dot が頼み直した指示を渡さないことは、dot に知らせる。
-    fn yield_move(&self, runtime: &mut dyn AgentRuntime, state: &StoredState, track: &TrackId) {
+    fn yield_move(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        state: &StoredState,
+        track: &TrackId,
+        reason: &str,
+    ) {
         let found = lock(&self.start_queue).get(track).cloned();
         let Some(waiting) = found else {
             return;
@@ -1248,13 +1303,12 @@ impl Service {
         } else if self.leave_to_reset(state, &waiting) {
             "枠が戻ったら、Deck が同じ会話で続けます"
         } else {
-            let reason = "同じ Track の別の Issue の作業が、先に待ちに入った";
             self.drop_waiting(runtime, state, &waiting, StartDrop::Cancelled, reason);
             return;
         };
         self.end_wait(state, track, StartDrop::Cancelled);
         eprintln!(
-            "deck-service: {track} の別の Issue の作業が待つので、{from} は次のアカウントへ回さない（{goes_on}）"
+            "deck-service: {track} の {from} は次のアカウントへ回さない（{reason}。{goes_on}）"
         );
         let (Some(dot), Some(work), true) = (&waiting.dot, waiting.work(), waiting.asked_again)
         else {
@@ -1267,6 +1321,33 @@ impl Service {
         );
         // 送ると出来事を取り出し、止まった会話の待ちが入り直すことがあるので、送るのは次の定期の処理に任せる。
         self.push_dot_result(dot, vec![work.repo.clone()], text);
+    }
+
+    /// 同じ Track の別の Issue（`new`）の頼みが待ちに入ったので、待っていた `old` の頼みが外れた。頼んだ dot（分からなければ
+    /// 企画の dot）と、企画の動きに知らせる。
+    fn tell_replaced(
+        &self,
+        state: &StoredState,
+        track: &TrackId,
+        old: &WorkRef,
+        new: &WorkRef,
+        dot: Option<CoordinatorId>,
+    ) {
+        let title = track_of(state, track).map_or("", |t| t.title.as_str());
+        let (gone, came) = (old.issue.0, new.issue.0);
+        self.note_dropped(
+            track,
+            title,
+            old,
+            &format!("Issue #{gone} の代わりに、Issue #{came} の作業が待ちに入った"),
+        );
+        let Some(dot) = dot.or_else(|| self.project_dot_origin(&old.project)) else {
+            return;
+        };
+        let text = format!(
+            "{WORKER_NOTICE}\nTrack「{title}」（{track}）で始めるのを待っていた Issue #{gone} の作業は、同じ Track の Issue #{came} の頼みが同じ待ちに入ったので、外れました（待ちは Track に1つです）。Issue #{gone} は自動では始まりません。\n要るなら、Issue #{came} の作業が始まってから、もう一度 start_track_session で頼んでください。"
+        );
+        self.push_dot_result(&dot, vec![old.repo.clone()], text);
     }
 
     /// 外した企画の順番待ちを、すべてやめる（#419）。
@@ -1484,6 +1565,10 @@ impl Service {
             return;
         };
         let title = track_of(state, &waiting.track).map_or(waiting.track.0.as_str(), |t| &t.title);
+        self.note_dropped(&waiting.track, title, work, reason);
+    }
+
+    fn note_dropped(&self, track: &TrackId, title: &str, work: &WorkRef, reason: &str) {
         let reason = one_line(reason);
         let now = self.clock.now();
         let entry = DeckEvent::TimelineAppended(TimelineEntry {
@@ -1495,10 +1580,7 @@ impl Service {
             session: None,
         });
         if let Err(error) = self.record(&mut lock(&self.inner), now, entry) {
-            eprintln!(
-                "deck-service: {} の順番待ちをやめたことを記録できない: {error}",
-                waiting.track
-            );
+            eprintln!("deck-service: {track} の順番待ちをやめたことを記録できない: {error}");
         }
     }
 }
@@ -1587,6 +1669,15 @@ mod tests {
                     && lanes.as_deref() == Some(&["tracks".to_owned()][..])
         ));
         assert_eq!(again.count_by_dot()[&CoordinatorId("project-p".into())], 1);
+
+        // 別の Issue の頼みは、前の頼みの続きではないので、待ち始めから数え直す（#1794）。
+        let mut queue = again;
+        let mut other = waiting("a", 20, "別の Issue");
+        if let DotWrite::StartSession { work, .. } = &mut other.write {
+            work.issue = IssueNumber(3);
+        }
+        queue.push(other);
+        assert_eq!(queue.get(&TrackId("a".into())).unwrap().at, at(20));
 
         // 壊れたファイルは、空として始める。
         fs::write(dir.path().join(FILE), "{").unwrap();
