@@ -512,24 +512,55 @@ impl Service {
         }
     }
 
-    /// `deck_state` の返りの判断待ちから、窓口に出さない中身を外す（`read_attention` と同じ条件）。
-    pub(crate) fn withhold_attention(&self, summary: &mut Value) -> Result<(), ApiError> {
-        let Some(items) = summary["attention"].as_array_mut() else {
-            return Ok(());
-        };
+    /// `deck_state` の返りから、窓口に出さない判断待ちの中身（`read_attention` と同じ条件）と、会話の名前
+    /// （`list_sessions` と同じ条件）を外す。
+    pub(crate) fn withhold_state(&self, summary: &mut Value) -> Result<(), ApiError> {
         let look = self.attention_look()?;
-        for value in items {
-            let item = look
-                .state
-                .open_attention
-                .iter()
-                .find(|item| value["id"] == item.id.0.as_str());
-            // 読み直す間に閉じて見つからないものも、中身は出さない。
+        // 読み直す間に閉じたり消えたりして見つからないものも、中身は出さない。
+        for value in rows(summary, "attention") {
+            let mut items = look.state.open_attention.iter();
+            let item = items.find(|item| value["id"] == item.id.0.as_str());
             if item.is_none_or(|item| self.attention_withheld(item, &look)) {
                 let mut row = withheld_row(value);
                 row["id"] = value["id"].take();
                 *value = row;
             }
+        }
+        for value in rows(summary, "sessions") {
+            let mut sessions = look.state.sessions.iter();
+            let session = sessions.find(|session| value["id"] == session.id.0.as_str());
+            if session.is_none_or(|s| self.session_facts(s, &look.state, &look.seen).withheld) {
+                value["name"] = Value::Null;
+                value["content_withheld"] = true.into();
+            }
+        }
+        Ok(())
+    }
+
+    /// `read_dot` の返りから、窓口に出さない発言を外す（#2406）。企画の bot は、便り（`read_mailbox`）と同じ
+    /// 条件で本文を全部。全体の bot は、伏せる企画が1つでもあれば、承認の結果の知らせの中身だけ（企画の
+    /// 分からない書き込みの承認と同じ。bot 自身の発言は、便りや質問と同じく出す）。
+    pub(crate) fn withhold_dot_lines(&self, page: &mut Value) -> Result<(), ApiError> {
+        let seen = self.gateway_visibility();
+        let dots = lock(&self.inner).store.coordinators()?;
+        let dot = dots.iter().find(|dot| page["dot"] == dot.id.0.as_str());
+        let project = dot.and_then(|dot| dot.project.clone());
+        let mut withheld = false;
+        for line in rows(page, "lines") {
+            let kept = match &project {
+                Some(project) if seen.mail_withheld(std::slice::from_ref(project)) => None,
+                None if seen.any_withheld() => match line["text"].as_str().and_then(bare_notice) {
+                    Some(bare) => Some(bare),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            line["text"] = json!(kept);
+            withheld = true;
+        }
+        if withheld {
+            page["content_withheld"] = true.into();
+            page["note"] = json!(LINES_WITHHELD);
         }
         Ok(())
     }
@@ -890,6 +921,35 @@ impl Service {
             ));
         }
     }
+}
+
+/// 返りの一覧 `name`。なければ空。
+fn rows<'a>(value: &'a mut Value, name: &str) -> impl Iterator<Item = &'a mut Value> {
+    let rows = value.get_mut(name).and_then(Value::as_array_mut);
+    rows.into_iter().flatten()
+}
+
+/// 発言を伏せたときの `note`。
+const LINES_WITHHELD: &str = "既定でない Claude のアカウントの企画があり、利用者が窓口から読んでよいにしていないので、発言の全部か一部を出さない。Deck の画面で読む";
+
+/// 発言の中の、承認の結果を bot に知らせる文の頭（`dot_writes.rs`・`attention_stale.rs`）。
+const RESULT_NOTICE: &str = "［Deck からの自動の知らせ］承認を頼んだ操作";
+
+/// 承認の結果の知らせから、頼んだこと・理由・書き込みの中身を落とし、どうなったかだけを残す。知らせで
+/// なければ `None`。ほかの文と続けて届くこともあるので、知らせから後ろは全部落とす。
+fn bare_notice(text: &str) -> Option<String> {
+    let at = text.find(RESULT_NOTICE)?;
+    let (_, notice) = text.split_at(at);
+    let head = notice.lines().next().unwrap_or_default();
+    let result = notice
+        .split_once("\n結果: ")
+        .and_then(|(_, rest)| rest.split_once('。'))
+        .map(|(result, _)| format!("\n結果: {result}。"))
+        .unwrap_or_default();
+    Some(format!(
+        "{}{head}{result}\n（中身を伏せる企画があるので、ここから後ろは窓口に出さない。Deck の画面で読む）",
+        &text[..at]
+    ))
 }
 
 /// 伏せた判断待ち（あることと、いつまでかだけを返す）。`value` は [`AttentionItem`] の JSON。
