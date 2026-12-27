@@ -521,7 +521,7 @@ pub(crate) async fn written(
     serde_json::from_str(&text).unwrap()
 }
 
-fn deny() -> AttentionAnswer {
+pub(crate) fn deny() -> AttentionAnswer {
     AttentionAnswer::Deny(DenyAnswer {
         message: "今はしない".into(),
     })

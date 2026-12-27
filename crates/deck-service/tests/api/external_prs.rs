@@ -223,13 +223,10 @@ async fn a_full_page_says_there_may_be_more() {
     assert_eq!(full.prs[0].number, IssueNumber(199), "番号の大きいものから");
 }
 
-/// Deck の作業セッションのブランチから出た PR は、Track につなぐまで外部 PR。つなげば一覧から消える
-/// （読み直しを待たない）。
-#[tokio::test]
-async fn a_pr_leaves_the_list_as_soon_as_the_gate_lets_it_through() {
-    let h = harness();
-    let github = with_queue(&h, vec![queue_repo("o", "develop")]);
-    let branch = format!("feature/pr-{STRAY}");
+/// PR `number` のブランチで作業した、終わったセッションを、Issue `issue` の（Idea の）Track につなぐ。Track と、消すと作業フォルダが
+/// なくなる印を返す。
+async fn with_worker(h: &Harness, issue: u32, number: u32) -> (TrackId, tempfile::TempDir) {
+    let branch = format!("feature/pr-{number}");
     let folder = tempfile::tempdir().unwrap();
     let status = std::process::Command::new("git")
         .args(["init", "--quiet", "-b", &branch])
@@ -242,18 +239,145 @@ async fn a_pr_leaves_the_list_as_soon_as_the_gate_lets_it_through() {
         format!("{branch}\n"),
     )
     .unwrap();
-    let mut worker = session("worker", SessionState::Done);
+    let mut worker = session(&format!("worker-{issue}"), SessionState::Done);
     worker.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
     worker.role = Some(SessionRole::Work);
     worker.cwd = Some(folder.path().display().to_string());
-    let track = card_of(&h.state().await, 1).track.id;
+    let track = card_of(&h.state().await, issue).track.id;
     h.emit(vec![
         DeckEvent::SessionUpdated(worker),
         DeckEvent::BindingAdded(WorkBinding {
             target: BindingTarget::Track(track.clone()),
-            session: SessionId("worker".into()),
+            session: SessionId(format!("worker-{issue}")),
         }),
     ]);
+    (track, folder)
+}
+
+/// 採用していない Track で始めた作業の PR は、読まれないわけと次の一手を1回だけ知らせる。Todo に上げると、知らせが閉じて
+/// 独立レビューが始まる。始める承認の文も、許可では採用にならないことを言う（#2209）。
+#[tokio::test]
+async fn a_pr_of_an_idea_track_says_why_it_is_not_read_until_it_is_adopted() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    h.works.lock().unwrap().projects[0].repos = vec![work_ref(1).repo];
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id;
+        let back = UpdateTrackRequest {
+            column: Some(Column::Idea),
+            ..track_change(&format!("back-{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &back).await).await;
+    }
+    let ask = async |queued: bool| {
+        let track = card_of(&h.state().await, 2).track.id;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        let waiting = crate::dot::written(&app, "start_track_session", start).await;
+        assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
+        let open = h.state().await.attention;
+        let asked = open.iter().find(|a| waiting["attention"] == a.id.0);
+        let ask = &asked.unwrap().ask;
+        assert_eq!(ask.contains("Track を Todo に上げてから"), queued, "{ask}");
+        let id = asked.unwrap().id.clone();
+        let _: AttentionItem =
+            read(answer(&h, &id, crate::dot::deny(), &format!("{queued}")).await).await;
+    };
+    ask(false).await;
+    let auto = QueueRepo {
+        auto_enqueue: true,
+        agent_review: true,
+        ..queue_repo("o", "develop")
+    };
+    let github = with_queue(&h, vec![auto]);
+    ask(true).await;
+
+    let (track, folder) = with_worker(&h, 1, STRAY).await;
+    let set = |issue: u32, number: u32, state: PrState, ci: Option<CiState>| {
+        let mut work = work_summary(issue, Column::Idea);
+        work.pr = Some(PrRef {
+            number,
+            url: "u".into(),
+            state,
+            head_sha: Some(format!("h{number}")),
+            ci,
+            origin: None,
+        });
+        h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    };
+    let watch = async |secs: i64| {
+        h.clock.0.fetch_add(secs, Ordering::SeqCst);
+        h.service.advance_merge_queue().unwrap();
+        h.service.watch_stalls().unwrap();
+        let state = h.state().await;
+        let open = state.attention.into_iter();
+        let told: Vec<_> = open.filter(|a| a.id.0.starts_with("stall:")).collect();
+        let of = |kind: &str| {
+            let of_kind = told.iter().filter(|a| a.id.0.starts_with(kind));
+            of_kind.map(|a| a.ask.clone()).collect::<Vec<_>>()
+        };
+        (
+            of("stall:pr:p:"),
+            of("stall:idea:p:"),
+            state.pr_reviews.len(),
+        )
+    };
+    // 手で出した別の PR が、CI が通ったまま先に止まっている。上げても読まれないので、次の一手は書かない。
+    set(2, 11, PrState::Open, Some(CiState::Passed));
+    watch(0).await;
+    let (green, idea, _) = watch(3600).await;
+    assert!(green.len() == 1 && !green[0].contains("Todo に上げる"));
+    assert!(idea.is_empty());
+
+    set(1, STRAY, PrState::Open, None);
+    let reason = |repo: ExternalPrRepo| repo.prs.into_iter().find(|p| p.number.0 == STRAY);
+    let listed = reason(list(&h).await).unwrap().reason;
+    assert!(listed.ends_with("Todo に上げると始まる"), "{listed}");
+    for secs in [300, 3300] {
+        assert_eq!(watch(secs).await, (green.clone(), vec![], 0));
+    }
+    let (_, first, _) = watch(300).await;
+    assert!(first.len() == 1 && first[0].contains("Todo に上げると始まる"));
+    assert_eq!(watch(300).await, (green.clone(), first.clone(), 0));
+
+    // 続きの作業が動いている間に、別の PR も止まった。前の知らせは残し、増えた分だけを知らせる。
+    let (other, _other_folder) = with_worker(&h, 2, 73).await;
+    let pr = FakeQueuePr {
+        head_sha: "h73".into(),
+        ..FakeQueuePr::default()
+    };
+    github.repo.lock().unwrap().prs.insert(73, pr);
+    set(2, 73, PrState::Open, Some(CiState::Failed));
+    let work = |state: SessionState| {
+        let mut worker = session("worker-1", state);
+        worker.role = Some(SessionRole::Work);
+        worker.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+        worker.cwd = Some(folder.path().display().to_string());
+        h.emit(vec![DeckEvent::SessionUpdated(worker)]);
+    };
+    work(SessionState::Working);
+    assert_eq!(watch(300).await, (vec![], first.clone(), 0));
+    let (_, both, _) = watch(3600).await;
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both.contains(&first[0]));
+    work(SessionState::Done);
+    watch(300).await;
+    assert_eq!(watch(3600).await, (vec![], both.clone(), 0));
+
+    // 上げた方だけが閉じて、レビューが始まる。
+    adopt(&h, &track.0, "adopt").await;
+    let (_, left, reviews) = watch(300).await;
+    assert!(left.len() == 1 && left[0].contains("#73"), "{left:?}");
+    assert_eq!(reviews, 1);
+    adopt(&h, &other.0, "adopt-other").await;
+    assert_eq!(watch(300).await.1, Vec::<String>::new());
+}
+
+/// Deck の作業セッションのブランチから出た PR は、Track につなぐまで外部 PR。つなげば一覧から消える
+/// （読み直しを待たない）。
+#[tokio::test]
+async fn a_pr_leaves_the_list_as_soon_as_the_gate_lets_it_through() {
+    let h = harness();
+    let github = with_queue(&h, vec![queue_repo("o", "develop")]);
+    let (track, _folder) = with_worker(&h, 1, STRAY).await;
     let numbers =
         |repo: ExternalPrRepo| -> Vec<u32> { repo.prs.iter().map(|pr| pr.number.0).collect() };
     assert_eq!(numbers(list(&h).await), [FORK, STRAY]);
