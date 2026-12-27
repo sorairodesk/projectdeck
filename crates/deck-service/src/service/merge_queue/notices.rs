@@ -110,6 +110,8 @@ pub(crate) const DRAFT_IDLE_QUIET_SECS: i64 = 3 * 60;
 
 /// 同じ知らせを作業セッションに送れなかったのがこの回数続いたら、送り直しをやめる。
 pub(crate) const NOTICE_RETRIES: u32 = 5;
+/// 止めたまま起動したとき、今ある節目を覚える前に、GitHub の最初の取得の成功を待つ長さ（30分）。
+const FIRST_FETCH_SECS: i64 = 30 * 60;
 
 /// 知らせた節目の鍵と、CI の直しの繰り返しの記録。
 #[derive(Debug, Default)]
@@ -121,6 +123,8 @@ pub(crate) struct NoticeMemory {
     /// 作業セッションに届いたか分からず、dot への分もまだ残せていない知らせ。次の回は dot にだけ回す。
     /// ファイルには残さない（残せないまま Deck が落ちたときだけは、作業セッションに送り直す）。
     doubtful: HashSet<String>,
+    /// 節目をまだ1回も覚えていない停止中の回が、初めて回った時刻。
+    unseeded_since: Option<Timestamp>,
     /// PR（`owner/repo#番号`、小文字）ごとの CI の直しの繰り返し。
     loops: BTreeMap<String, PrLoop>,
     /// 直前の回に今の状態にあった節目の鍵。ファイルにはこの中の知らせ済みだけを残す。
@@ -1014,10 +1018,18 @@ impl Service {
     /// 停止中の回に、知らせの記録を新しく保つ（[`NoticeMemory::touch`]）。使える記録がなければ（長く落ちていたあとの
     /// 起動など）、今ある節目を送らずに覚えて、記録を始める。再開まで覚えずにいると、起動から再開までの間の節目が
     /// 届かない（#1747）。
+    ///
+    /// 覚えるのは、起動してから GitHub の作業を取得できたあと。その前の状態は落ちる前のもので、それを覚えると、落ちて
+    /// いる間の古い節目が、再開のあとにまとめて届く。取得できないままなら、[`FIRST_FETCH_SECS`] 秒で待つのをやめる。
     pub(super) fn keep_notices_fresh(&self) {
         let now = self.clock.now();
         if lock(&self.pr_notices).seeded {
             lock(&self.pr_notices).touch(now);
+            return;
+        }
+        let fetched = lock(&self.inner).sources[0].last_success_at.is_some();
+        let since = *lock(&self.pr_notices).unseeded_since.get_or_insert(now);
+        if !fetched && since.secs_until(now) < FIRST_FETCH_SECS {
             return;
         }
         let state = match lock(&self.inner).store.state() {
