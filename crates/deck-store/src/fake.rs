@@ -80,7 +80,7 @@ pub struct MemoryStore {
     pub fail_choices: Arc<AtomicBool>,
     /// 記録した出来事を読み返せない（保存はできて、配れない。#90）。複製とも共有する。
     pub fail_event_reads: Arc<AtomicBool>,
-    /// 鍵のない順番待ちの行の書き込みを失敗させる（保存の失敗の試験用、#1566）。複製とも共有する。
+    /// 鍵のない順番待ちの行（利用者の発言と bot の発言）の書き込みを失敗させる（保存の失敗の試験用、#1566、#1624）。複製とも共有する。
     pub fail_queue_writes: Arc<AtomicBool>,
     /// 立てている間、発言を読めない（試験用、#1581）。複製とも共有する。
     pub fail_message_reads: Arc<AtomicBool>,
@@ -95,8 +95,9 @@ pub struct MemoryStore {
     bot_docs: BTreeMap<(u8, String), String>,
     bot_reader_rule: Option<crate::BotReaderRule>,
     pressure: BTreeMap<ProjectId, deck_api::PressureRecord>,
+    /// 応答の控えと、書いた時刻。
     settings_responses:
-        BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
+        BTreeMap<(String, String, ProjectId, IdempotencyKey), (StoredSettingsResponse, Timestamp)>,
     pressure_audit: Vec<PressureAudit>,
     /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
     /// （確定の障害のテスト用。複製とも共有する）。
@@ -878,6 +879,9 @@ impl BotOutboxStore for MemoryStore {
     }
 
     fn put_bot_messages(&mut self, messages: &[NewBotMessage]) -> Result<(), StoreError> {
+        if self.fail_queue_writes.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("順番待ちの保存に失敗（試験）".into()));
+        }
         if messages
             .iter()
             .any(|new| self.bot_outbox.iter().any(|m| m.message.id == new.id))
@@ -1073,7 +1077,7 @@ impl AttentionPressureStore for MemoryStore {
                 project.clone(),
                 key.clone(),
             ))
-            .cloned())
+            .map(|(saved, _)| saved.clone()))
     }
 
     fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError> {
@@ -1145,12 +1149,15 @@ impl AttentionPressureStore for MemoryStore {
         if let Some(saved) = commit.idempotency {
             self.settings_responses.insert(
                 (saved.principal, saved.route, saved.project, saved.key),
-                StoredSettingsResponse {
-                    fingerprint: saved.fingerprint,
-                    status: saved.status,
-                    headers: saved.headers,
-                    body: saved.body,
-                },
+                (
+                    StoredSettingsResponse {
+                        fingerprint: saved.fingerprint,
+                        status: saved.status,
+                        headers: saved.headers,
+                        body: saved.body,
+                    },
+                    commit.at,
+                ),
             );
         }
         if let Some(IdempotentResponse { key, response }) = commit.older_version_reply {
@@ -1167,6 +1174,14 @@ impl AttentionPressureStore for MemoryStore {
             .filter(|a| &a.project == project)
             .cloned()
             .collect())
+    }
+
+    fn prune_pressure(&mut self, before: Timestamp) -> Result<usize, StoreError> {
+        let kept = |store: &Self| store.settings_responses.len() + store.pressure_audit.len();
+        let count = kept(self);
+        self.settings_responses.retain(|_, (_, at)| *at >= before);
+        self.pressure_audit.retain(|audit| audit.at >= before);
+        Ok(count - kept(self))
     }
 }
 

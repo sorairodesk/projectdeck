@@ -42,6 +42,7 @@ use deck_sources::{MergeQueueGitHub, QueuePr};
 
 use super::super::bot_control::Tracked;
 use super::prechecks::Prints;
+use super::reread::TextAsk;
 use super::*;
 
 /// レビューに失敗したら、この長さ待ってからやり直す。
@@ -353,8 +354,10 @@ struct Outcome {
     print: Option<Prints>,
     /// 前に通した head（ここに入る）と同じ変更なので、読まずに引き継いだ。
     inherited: Option<String>,
-    /// 変えたファイルとテストの対応表（[`super::test_map`]）。作らなかったときは `None`。
+    /// 変えたファイルとテストの対応表（[`super::test_map`]）か、作れなかったわけ。要らなければ `None`。
     tests: Option<String>,
+    /// 完了の条件を読めずに飛ばした Issue（[`super::done_checks::of_issues`]）。
+    unread: Option<String>,
     /// 読んだ担当（モデルと指示の版、足した AI の構成）。先頭が、判断を決めた担当。担当を呼ばなければ空（#249）。
     reviewers: Vec<String>,
     /// 当たった決まった検査の名前。AI を呼ばずに差し戻したときだけ。
@@ -451,6 +454,7 @@ fn run_review(
         print: None,
         inherited: None,
         tests: None,
+        unread: None,
         reviewers: Vec::new(),
         check: Some("fork からの PR"),
         diff: None,
@@ -468,10 +472,16 @@ fn run_review(
         return Ok(fork());
     }
     // 差分を読めたら、変えたファイルとテストの対応表を作る（判断には使わず、記録に足すだけ。#251）。
-    let tests = material
+    // 表を作れなかったわけは、記録にだけ残す。レビュー担当には渡さない（#2155）。
+    let (table, tests) = match material
         .diff
         .as_deref()
-        .and_then(|diff| super::test_map::table(github, repo, &pr.head_sha, diff));
+        .map(|diff| super::test_map::table(github, repo, &pr.head_sha, diff))
+    {
+        Some(Ok(table)) => (table.clone(), table),
+        Some(Err(unread)) => (None, Some(unread)),
+        None => (None, None),
+    };
     let diff_print = material.diff.as_deref().map(super::prechecks::diff_print);
     let outcome = |pass: bool, reason: String| Outcome {
         verdict: PrVerdict {
@@ -483,6 +493,7 @@ fn run_review(
         print: None,
         inherited: None,
         tests: tests.clone(),
+        unread: None,
         reviewers: Vec::new(),
         check: None,
         diff: diff_print.clone(),
@@ -510,9 +521,9 @@ fn run_review(
         return declined("書きかけの印と秘密の形", reason);
     }
     // 作業の Issue に書いた完了の条件の結果が本文にそろっていなければ、AI を呼ばずに差し戻す（#146）。
-    let checks = super::done_checks::of_issues(github, repo, &issues);
+    let (checks, unread) = super::done_checks::of_issues(github, repo, &issues);
     if let Some(reason) = super::done_checks::decline_reason(&checks, &material.body) {
-        return declined("Issue の完了の条件", reason);
+        return declined("Issue の完了の条件", reason).map(|o| Outcome { unread, ..o });
     }
     let print = Prints::of(&pr.title, &material.body, &diff);
     if let Some((_, read)) = passed.filter(|(before, _)| before.exact == print.exact) {
@@ -524,6 +535,7 @@ fn run_review(
         return Ok(Outcome {
             print: Some(print),
             inherited: Some(read),
+            unread,
             ..outcome(true, reason)
         });
     }
@@ -535,7 +547,7 @@ fn run_review(
         draft: pr.state == PrState::Draft,
         diff,
         guide_files,
-        tests: tests.clone(),
+        tests: table,
     };
     let verdict = reviewer
         .review(&request)
@@ -554,6 +566,7 @@ fn run_review(
         print: Some(print),
         inherited: None,
         tests,
+        unread,
         reviewers,
         check: None,
         diff: diff_print,
@@ -938,6 +951,8 @@ impl Service {
         if config.agent_review {
             self.close_stale_reviews(config, &open, now)?;
             self.close_findings(config, &open, now);
+            let state = lock(&self.inner).store.state()?;
+            self.close_text_asks(queue, config, &state, &open, now)?;
             self.collect_reviews(queue, config, &open, now)?;
         }
         // 外部 PR（Deck の作業セッションのブランチから出ていない PR。[`super::gate`]）はレビュー担当に
@@ -997,16 +1012,26 @@ impl Service {
                 continue;
             }
             // 終わった記録（閉じた、別の head になった）は使わない。同じ head に戻ったら、もう一度読む。
-            let current = reviews.into_iter().rev().find(|r| {
+            let of_head = |r: &&PrReview| {
                 r.pr == item
                     && r.base == config.base
                     && r.head_sha == pr.head_sha
                     && r.state != PrReviewState::Closed
-            });
+            };
+            let current = reviews.iter().rev().find(of_head).cloned();
+            // 同じ変更を AI が何度も差し戻していれば、題か本文だけの直しでは、利用者に聞いてから読む（#892）。
+            let limited = current
+                .clone()
+                .filter(|r| super::reread::text_is_not_enough(&reviews, r));
+            let allowed = match &limited {
+                Some(declined) => self.text_ask(declined)? == TextAsk::Allowed,
+                None => false,
+            };
             // 差し戻したあとに題か本文だけを直した PR は、同じ head でも読み直す（#786）。
-            let reread = current
-                .as_ref()
-                .is_some_and(|r| super::reread::wanted(r, pr) || without_reason(r));
+            let reread = allowed
+                || current
+                    .as_ref()
+                    .is_some_and(|r| super::reread::wanted(r, pr) || without_reason(r));
             match current.filter(|_| !reread) {
                 None if queued_before => {}
                 None => {
@@ -1021,6 +1046,11 @@ impl Service {
                     }
                     // 本文だけの直しは push がないので、上の待ちでは、書いている途中かが分からない。
                     if reread && writers_idle == Some(false) {
+                        continue;
+                    }
+                    if let Some(declined) = &limited
+                        && !self.may_read_text_again(config, declined, pr, now)?
+                    {
                         continue;
                     }
                     let issues = self.pr_issues(config, pr)?;
@@ -1050,7 +1080,14 @@ impl Service {
                         }
                     }
                 }
-                Some(review) => self.step_review(queue, config, &open, pr, review, now)?,
+                Some(mut review) => {
+                    // 前の版の差し戻しには指紋がない。今の題と本文を覚え、このあとの直しで読み直す（#892）。
+                    if review.state == PrReviewState::Declined && review.text_print.is_none() {
+                        review.text_print = Some(super::reread::text_print(pr));
+                        self.save_review(&review)?;
+                    }
+                    self.step_review(queue, config, &open, pr, review, now)?;
+                }
             }
         }
         Ok(())
@@ -1150,6 +1187,7 @@ impl Service {
                         print,
                         inherited,
                         tests,
+                        unread,
                         reviewers,
                         check,
                         diff,
@@ -1195,19 +1233,26 @@ impl Service {
                     let ideas = verdict
                         .test_ideas
                         .filter(|_| tests.as_deref().is_some_and(super::test_map::has_missing));
-                    review.review = Some(match (&tests, &ideas) {
-                        (Some(table), Some(ideas)) => format!(
-                            "{}\n\n{table}\n\n{}\n{ideas}",
-                            verdict.reason,
-                            super::test_ideas::SECTION
-                        ),
-                        (Some(table), None) => format!("{}\n\n{table}", verdict.reason),
-                        (None, _) => verdict.reason,
-                    });
+                    // 「テストの対応」の印より後ろは知らせから外れるので、読めなかった条件はその前に置く。
+                    let ideas_text = ideas
+                        .as_ref()
+                        .map(|ideas| format!("{}\n{ideas}", super::test_ideas::SECTION));
+                    let parts = [Some(verdict.reason), unread, tests, ideas_text];
+                    review.review =
+                        Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n"));
                     if !verdict.pass {
                         review.state = PrReviewState::Declined;
+                        let mut records = self.review_records()?;
+                        records.retain(|r| r.id != review.id);
+                        records.push(review.clone());
                         review.message = Some(
-                            "差し戻した。新しい push か、題・本文の直しがあれば読み直す".into(),
+                            match super::reread::text_is_not_enough(&records, &review) {
+                                true => {
+                                    "差し戻した。同じ変更を何度も差し戻しているので、新しい push があれば読み直す"
+                                }
+                                false => "差し戻した。新しい push か、題・本文の直しがあれば読み直す",
+                            }
+                            .into(),
                         );
                         self.save_review(&review)?;
                         return Ok(None);

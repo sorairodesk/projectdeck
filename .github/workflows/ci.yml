@@ -224,7 +224,8 @@ jobs:
         run: |
           cargo test -p deck-store --test decision_explanation --features decision_explanation_ordinary_enrollment --locked
           cargo test -p deck-service --lib --bins --features decision_explanation_ordinary_enrollment --locked
-          cargo test -p deck-service --test api --features decision_explanation_ordinary_enrollment --locked decision_explanation
+          python3 .github/scripts/named_tests.py cargo test -p deck-service --test api --features decision_explanation_ordinary_enrollment --locked decision_explanation::
+          python3 .github/scripts/named_tests.py cargo test -p deck-service --test api --features decision_explanation_ordinary_enrollment --locked gateway_answers::asks_kept_with_their_decision_explanation
       - name: 候補ビルドの Clippy
         run: cargo clippy -p deck-store -p deck-service --all-targets --features deck-service/decision_explanation_ordinary_enrollment --locked -- -D warnings
       # 別の理由（依存の取得、ほかのコンパイルの誤り）で落ちても通らないよう、断ったときの文も確かめる。
