@@ -957,17 +957,16 @@ fn copy(places: &Places, name: &str, words: &[Word]) -> Verdict {
             .tree
             .on_disk(&resolved)
             .is_some_and(|path| path.is_dir());
+    let touched = places.touch.get();
     let mut verdict = if into_dir {
         places.read(target).and(Verdict::Write)
-    } else if target.text.ends_with('/') {
-        // 今あるフォルダにしか入れられないので、フォルダそのものは替わらない。触るのは、入れるファイルだけ。
-        let touched = places.touch.get();
-        let verdict = Verdict::Write.and(places.write(target));
-        places.touch.set(touched);
-        verdict
     } else {
         Verdict::Write.and(places.write(target))
     };
+    // フォルダに入れるだけなら、フォルダそのものは替わらない。触るのは、入れるファイルだけ（下で見る）。
+    if into_dir || target.text.ends_with('/') {
+        places.touch.set(touched);
+    }
     for source in sources {
         if source.glob || source.text.ends_with(['/', '.']) {
             return Verdict::rephrase(
@@ -1594,7 +1593,11 @@ fn ruff(places: &Places, words: &[Word]) -> Verdict {
     };
     match words {
         [sub, rest @ ..] if ["check", "format"].contains(&sub.text.as_str()) => {
-            match split(rest, &FLAGS) {
+            let args = split(rest, &FLAGS);
+            if args.as_ref().is_ok_and(|args| args.rest.is_empty()) {
+                places.read_here();
+            }
+            match args {
                 Ok(args) if args.rest.iter().any(|word| word.text.starts_with('@')) => {
                     Verdict::rephrase("旗をファイルから渡せない")
                 }

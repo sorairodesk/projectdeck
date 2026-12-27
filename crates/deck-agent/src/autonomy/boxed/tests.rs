@@ -143,6 +143,8 @@ fn what_would_step_on_the_writable_folder_outside_is_turned_back() {
         "mv target/a target/deck-scratch/",
         "ruff check .",
         "ruff check",
+        "ruff check --output-format concise",
+        "ruff check --select E501 -q",
         "ruff format --check src web",
         "cp -r web docs/y",
         "cp -r web target/y",
@@ -556,6 +558,44 @@ fn a_new_folder_is_checked_again_once_it_exists() {
     assert!(sandbox(&["target"], &[]).prepare(&repo.tree()).is_err());
 }
 
+/// 今あるフォルダに1つずつ入れるのは、そのフォルダが書けるフォルダを含んでいても通る。
+#[test]
+fn putting_a_file_into_a_folder_does_not_move_the_folder() {
+    let repo = Repo::new();
+    repo.write(".gitignore", "target/\ndist/\n");
+    for name in ["docs/a", "docs/b.md", "web/a", "web/dist/x", "target/x/a"] {
+        repo.write(name, "");
+    }
+    git(&repo.root, &["add", "docs", "web"]);
+    let autonomy = with(sandbox(&["target", "web/dist"], &[]));
+    let judge = |command: &str| {
+        let parsed = shell::parse(command).unwrap();
+        let (verdict, inserts) = autonomy.commands(&parsed, &repo.tree());
+        (is_allowed(&verdict), inserts.len())
+    };
+    for command in [
+        "cp docs/a .",
+        "mv docs/a .",
+        "cp docs/a web/",
+        "cp docs/a web",
+        "git mv docs/a web/",
+        "git mv docs web",
+        "cat ./docs/*.md",
+    ] {
+        assert_eq!(judge(command), (true, 0), "{command}");
+    }
+    for command in ["cp -r web docs", "git mv web docs", "mv web docs"] {
+        assert!(!judge(command).0, "{command}");
+    }
+    // `*` で当たる場所には、あとから置かれるものもある。
+    repo.write("docs/README.md", "");
+    assert_eq!(judge("cat ./*/README.md"), (true, 1));
+    // リンクの `target` では箱を作れないので、中に置かれることもない。git は妨げない。
+    std::fs::remove_dir_all(repo.at("target")).unwrap();
+    repo.link("docs", "target");
+    assert_eq!(judge("git status --short"), (true, 0));
+}
+
 /// Edit などの道具で控えを書く前にも、置き場所を確かめて作る。
 #[test]
 fn the_edit_tools_check_the_scratch_folder() {
@@ -619,6 +659,10 @@ fn dependencies_are_fetched_only_when_they_are_those_of_the_base() {
     std::fs::remove_file(repo.at("Cargo.lock")).unwrap();
     assert!(fetch().is_err());
     git(&repo.root, &["checkout", "--quiet", "--", "Cargo.lock"]);
+
+    repo.write("target/Cargo.toml", "");
+    assert!(fetch().unwrap_err().contains("Cargo.toml"));
+    std::fs::remove_file(repo.at("target/Cargo.toml")).unwrap();
 
     // フォルダへのリンクの先にも、`Cargo.toml` があるかもしれない。
     repo.link("../../target/x", "crates/new/evil");

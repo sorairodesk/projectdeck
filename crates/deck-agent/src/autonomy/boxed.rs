@@ -366,12 +366,18 @@ impl Sandbox {
                         }
                     }
                 }
-                if name == "git" && own.moved && git::is(&inner[1..], "mv") {
+                let moves_whole = || {
+                    let mut given = inner[1..].iter().filter(|word| !word.text.starts_with('-'));
+                    // 最後は先。今あるフォルダなら、そこに入れるだけ。
+                    given.next_back();
+                    given.any(|word| self.holds_dirty(places, &word.text))
+                };
+                if name == "git" && git::is(&inner[1..], "mv") && moves_whole() {
                     return Err(Verdict::rephrase(WHOLE));
                 }
                 // 書けるフォルダには、偽の設定（`ruff.toml`）を置ける。`ruff` は git が無視しているフォルダに
                 // 入らないのがふつうだが、設定しだいで入る。
-                if name == "ruff" && listed.is_none() && self.ruff_enters(places, &inner[1..]) {
+                if name == "ruff" && listed.is_none() && own.whole {
                     return Err(Verdict::rephrase(
                         "`ruff` は、ビルドの置き場（`target/` など）を含まないフォルダを名前で書く（`ruff check src`）",
                     ));
@@ -407,20 +413,6 @@ impl Sandbox {
         } else {
             places.autonomy.lists(words).then_some(Kind::Boxed)
         }
-    }
-
-    /// `ruff` に渡した場所（なければ今いる場所）が、書けるフォルダを含むか。
-    fn ruff_enters(&self, places: &Places, words: &[Word]) -> bool {
-        let mut given = words
-            .iter()
-            .skip(1)
-            .map(|word| word.text.as_str())
-            .filter(|text| !text.starts_with('-'))
-            .peekable();
-        if given.peek().is_none() {
-            return self.holds_dirty(places, ".");
-        }
-        given.any(|text| self.holds_dirty(places, text))
     }
 
     /// 今いる場所からの道のり `path` が、書けるフォルダを含むフォルダか。
@@ -995,6 +987,11 @@ impl Sandbox {
                     .is_some()
             });
         let bases = [commit(&["merge-base", "HEAD", &remote]), merging];
+        // `members = ["*"]` の企画では、書けるフォルダそのものが crate になりうる。
+        let made = |dir: &&Path| tree.root().join(dir).join("Cargo.toml").exists();
+        if let Some(dir) = self.dirs().find(made) {
+            return Err(format!("`{}/` に `Cargo.toml` がある", dir.display()));
+        }
         let own = self.dependency_files(tree)?;
         // 中身が merge 先と同じでも、作業フォルダのほかのファイルを指していれば、その先は替えられる。
         for (name, _) in &own {

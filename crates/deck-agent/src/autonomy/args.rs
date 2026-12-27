@@ -752,6 +752,12 @@ impl Places<'_> {
         }
     }
 
+    /// 今いるフォルダを読む（場所を渡されなかった道具）。
+    pub fn read_here(&self) {
+        let here = self.cwd.to_string_lossy();
+        self.touched(if here.is_empty() { "." } else { &here }, false);
+    }
+
     /// 作業フォルダからの道のり `resolved` に触ると分かった。
     fn touched(&self, resolved: &str, write: bool) {
         if let Some(sandbox) = &self.autonomy.sandbox {
@@ -890,6 +896,10 @@ impl Places<'_> {
                 }
             }
             found = next;
+        }
+        // 今はないものも、書けるフォルダの中には、箱の中のコードがあとで置ける。
+        for path in &found {
+            self.touched(&self.resolve(path), false);
         }
         found.retain(|path| self.tree.on_disk(&self.resolve(path)).is_some());
         if found.is_empty() {
