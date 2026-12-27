@@ -2065,3 +2065,25 @@ async fn work_of_a_stopped_track_is_moved_only_after_the_user_resumes_it() {
     assert_eq!(told(&h, "進むもの: 順番を待っている開始。"), 1);
     assert_eq!(told(&h, "send_to_session で続けてください"), 0);
 }
+
+/// 枠切れの続きには、前の会話の中身をもう渡しているので、前の失敗のわけは重ねない。bot が新しく頼んだら添える（#1031）。
+#[tokio::test]
+async fn the_continuation_does_not_repeat_earlier_failures() {
+    const PAST: &str = "前の会話が失敗したわけ";
+    let (h, app) = deck(r#"["team", "default", "personal"]"#).await;
+    let first = started(&h, &app, 1, "opus").await;
+    fail(&h, &first, "t0");
+    h.emit(vec![in_state(&first, SessionState::Working)]);
+    stop_by_limit(&h, &first, "t1");
+    look(&h);
+    assert_eq!(starts(&h).len(), 2);
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(
+        prompt.contains("途中で止まりました") && !prompt.contains(PAST),
+        "{prompt}"
+    );
+    h.emit(vec![in_state(&last_session(&h), SessionState::Failed)]);
+    h.advance(180);
+    started(&h, &app, 1, "opus").await;
+    assert!(last_start(&h).prompt.unwrap().contains(PAST));
+}

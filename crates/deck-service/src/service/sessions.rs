@@ -148,6 +148,8 @@ pub(super) struct StartOptions<'a> {
     pub person: bool,
     /// 先に並んで、利用枠の戻りを待っている作業。同じ枠を使うなら、追い越さずに断る（#1823）。
     pub ahead: &'a [UsageSeat],
+    /// 枠切れで止まった会話の続きか。前の会話の中身がもう指示に入っているので、前の失敗のわけは添えない（#1031）。
+    pub continues: bool,
 }
 
 /// 発言を渡した結果。再送の鍵と一緒に残す。前の版は `unconfirmed` を読まず、渡したものとして返す。
@@ -684,6 +686,7 @@ impl Service {
                     bot_origin: None,
                     person,
                     ahead: &[],
+                    continues: false,
                 },
             )?;
             self.user_started(runtime.as_ref(), &response.session);
@@ -775,6 +778,7 @@ impl Service {
             bot_origin,
             person,
             ahead,
+            continues,
         } = options;
         let by = match asked {
             AskedBy::User => StartedBy::Manual,
@@ -903,6 +907,15 @@ impl Service {
                 })?
             }
             None => self.folder_here(role, primary, hint)?,
+        };
+        // 前の会話の失敗のわけを、次の会話に渡す。利用者が始めるものは、利用者の書いた指示だけで始める。
+        let failures = match (role, by) {
+            (SessionRole::Work, StartedBy::Bot) if !continues => self.past_failures(&targets),
+            _ => None,
+        };
+        let prompt = match (prompt, failures) {
+            (Some(prompt), Some(failures)) => Some(format!("{prompt}\n\n{failures}")),
+            (prompt, _) => prompt,
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
         // 起動の記録の `Manual` は、停止しても止めない起動。利用者が画面から始めたものだけ。
