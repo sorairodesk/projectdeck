@@ -1,3 +1,4 @@
+use std::os::unix::fs::PermissionsExt;
 use std::thread;
 
 use axum::body::{Body, to_bytes};
@@ -197,10 +198,7 @@ fn only_work_with_a_preview_gets_the_tools() {
     let spec = deck.launch(&path);
     let config = Path::new(spec.mcp_config.as_ref().unwrap());
     assert_eq!(config.parent().unwrap(), deck.dir.path().join(LAUNCHES));
-    let mode = |path: &Path| {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
-    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(config), 0o600);
     assert_eq!(mode(config.parent().unwrap()), 0o700);
     let [server] = spec.mcp_server_names.as_slice() else {
@@ -379,8 +377,94 @@ fn a_session_kept_for_later_has_no_tools() {
     let path = deck.worktree("a");
     let (token, id) = deck.session(&path);
     end(&deck.service, &id);
-    deck.service.keep_resumable(&[id]);
+    deck.service.keep_resumable(&id);
     assert!(!deck.service.knows_screen(&token));
+    assert_eq!(deck.launches(), 0);
+}
+
+/// 閉じるように言っても終わらず、管もつないだままの偽の Chrome。ほかの命令には、決まった返事をする。
+const STUBBORN_CHROME: &str = r#"#!/usr/bin/python3
+import json, os
+buf = b""
+while True:
+    chunk = os.read(3, 65536)
+    if not chunk:
+        break
+    buf += chunk
+    while b"\0" in buf:
+        one, buf = buf.split(b"\0", 1)
+        asked = json.loads(one)
+        if asked["method"] != "Browser.close":
+            answer = {"id": asked["id"], "result": {"targetId": "t", "sessionId": "s"}}
+            os.write(4, json.dumps(answer).encode() + b"\0")
+"#;
+
+/// Deck を止めるとき、閉じないブラウザがいくつあっても、会話を再開できる形で残す記録と bot への知らせは、
+/// 閉じるのを待つ前に保存する（待つあいだに Deck が落ちても残る）。待つ時間も、ブラウザの数だけは延びない（#1814）。
+#[test]
+fn stopping_saves_first_and_closes_browsers_together() {
+    let chrome = tempfile::tempdir().unwrap();
+    let chrome = chrome.path().join("chrome");
+    fs::write(&chrome, STUBBORN_CHROME).unwrap();
+    fs::set_permissions(&chrome, fs::Permissions::from_mode(0o755)).unwrap();
+    // ほかの試験の子プロセスが書き込みの fd を持っていると、すぐには動かせない。
+    let busy = || {
+        let tried = std::process::Command::new(&chrome).output();
+        tried.is_err_and(|error| error.kind() == std::io::ErrorKind::ExecutableFileBusy)
+    };
+    assert!(wait_until(|| !busy()));
+    let deck = Deck::new(&chrome, 4);
+    let service = &deck.service;
+    let setup = service.screens.setup.get().unwrap();
+    let watched = Watched { port: 1, bot: None };
+    let ids: Vec<SessionId> = (0..4)
+        .map(|n| {
+            let (token, id) = deck.session(&deck.worktree(&format!("w{n}")));
+            let until = Instant::now() + Duration::from_secs(20);
+            let mut held = service.screens.borrow(&token, true, until).unwrap();
+            let start = || Screen::start(&chrome, &setup.browsers, 1, || true);
+            held.start(watched.clone(), start).unwrap();
+            id
+        })
+        .collect();
+    assert_eq!(deck.browsers(), 4);
+    let project = json!({
+        "id": "p", "name": "企画", "column": "in_progress", "active": true, "repos": [],
+    });
+    let project = serde_json::from_value(project).unwrap();
+    let now = service.clock.now();
+    let event = DeckEvent::ProjectUpdated(project);
+    service
+        .record(&mut lock(&service.inner), now, event)
+        .unwrap();
+    let dot = service
+        .ensure_project_coordinator(&deck_api::ProjectId("p".into()))
+        .unwrap();
+    service.push_dot_result(&dot, Vec::new(), "知らせ".into());
+
+    let saved = || {
+        let inner = lock(&service.inner);
+        let state = inner.store.state().unwrap();
+        let target = deck_store::QueueTarget::Coordinator(dot.clone());
+        let told = inner.store.bot_messages_for(&target).unwrap();
+        let mut kept = state.sessions.iter().filter(|s| ids.contains(&s.id));
+        kept.all(|s| s.state == SessionState::Unknown) && told.len() == 1
+    };
+    assert!(!saved());
+    let began = Instant::now();
+    thread::scope(|scope| {
+        let stopping = scope.spawn(|| service.shutdown());
+        assert!(wait_until(saved));
+        assert_eq!(
+            deck.browsers(),
+            4,
+            "記録より先に、ブラウザを閉じるのを待った"
+        );
+        stopping.join().unwrap();
+    });
+    // 1つにつき、閉じるのを3秒待ってから KILL を送る。順に閉じると12秒かかる。
+    assert!(began.elapsed() < Duration::from_secs(8));
+    assert_eq!(deck.browsers(), 0);
     assert_eq!(deck.launches(), 0);
 }
 

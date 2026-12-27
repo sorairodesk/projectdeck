@@ -2,7 +2,7 @@
 //! （`Done`）扱いにする（#378）。
 //!
 //! サービスを再起動すると、Deck が持っていたセッションは `Unknown` になる
-//! （`Service::forget_owned_processes`、`Service::keep_resumable`）。送れば `--resume` で同じ会話を
+//! （`Service::forget_owned_processes`、`Service::save_resumable`）。送れば `--resume` で同じ会話を
 //! 起こし直せる（`revive.rs`）ので、続きのある作業はそのまま `Unknown` に残す。`Unknown` は
 //! 「前の実行で止まり、送れば再開する」の意味でコード全体に使われている（`resumable`、送り先の
 //! 起こし直し、順番待ちの発言）。`Interrupted` は「プロセスが生きていてターンを止めた」の意味で

@@ -266,7 +266,7 @@ impl Service {
                     if is_ended(session.state) && lock(&self.dot_workers).asks(&session.id) =>
                 {
                     // 自分で終わったプロセス。終わった記録のままだと、二度と起こせない。
-                    self.keep_resumable(std::slice::from_ref(&session.id));
+                    self.keep_resumable(&session.id);
                     let gone = runtime.left_nothing(&session.id);
                     let mut over = false;
                     lock(&self.dot_workers).change_paused(&session.id, |entry| {

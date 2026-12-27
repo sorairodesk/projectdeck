@@ -219,11 +219,10 @@ impl Service {
     /// （`Done`）記録になり、一覧にも `resumable` にも出ず、`send_to_session` にも断られて、続きを頼めなく
     /// なる。`Unknown` なら、起動のあとに同じ会話を `--resume` で起こし直せる。`shutdown` から、`runtime`
     /// のロックを持ったまま、閉じて出来事を記録したあとに呼ぶ。
-    pub(super) fn keep_resumable(&self, held: &[SessionId]) {
-        // 終わったと記録しないので、見回りでは消えない。起こし直すときは、新しい合言葉を渡す。
-        for id in held {
-            self.forget_screens(id);
-        }
+    ///
+    /// 保存だけをして、ブラウザは閉じない。閉じるのを待つと、記録を残す前に落とされ得る（#1814）。`shutdown` は、
+    /// 残すものを全部保存してから、[`Service::stop_screens`] で全部を同時に閉じる。
+    pub(super) fn save_resumable(&self, held: &[SessionId]) {
         let now = self.clock.now();
         let mut inner = super::lock(&self.inner);
         let Ok(state) = inner.store.state() else {
@@ -245,6 +244,13 @@ impl Service {
                 eprintln!("deck-service: {id} を再開できる形で残せない: {error}");
             }
         }
+    }
+
+    /// Deck が動いているあいだにプロセスが終わった会話1つを、[`Self::save_resumable`] と同じ形で残し、渡していた
+    /// 画面の道具を使えなくする。終わったと記録しないので、見回りでは消えない。起こし直すときは、新しい合言葉を渡す。
+    pub(super) fn keep_resumable(&self, id: &SessionId) {
+        self.save_resumable(std::slice::from_ref(id));
+        self.forget_screens(id);
     }
 
     /// 再起動でターンの途中に止まった作業セッションを起こし直し、続きを頼む。
