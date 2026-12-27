@@ -25,7 +25,8 @@
 //! bot の停止（#773）との関係：
 //!
 //! - 書き込みは全部、外部発行の台帳を通し、送る直前に停止と保護を確かめる。結果の分からない書き込みは、台帳の
-//!   間隔（5分）があくまで送り直さない。断られたと分かっている有効化だけを、[`Retry`] が間隔を延ばして頼み直す。
+//!   間隔（5分）があくまで送り直さない。断られたと分かっている有効化と、ワークフローが動かない印の付け外しだけを、
+//!   [`Retry`] が間隔を延ばして頼み直す。
 //! - 停止中と保護中に引き戻す理由ができた PR からは、自動マージとキューのラベルだけを外す
 //!   （[`Service::take_off_unfit`]）。印は付けず、件の記録も変えない。
 //! - 外す前に、続きがあることを台帳の行に書く（[`FollowUp::Withdraw`]）。再開したあとの
@@ -51,19 +52,25 @@ const UNFINISHED_REASON: &str = "引き戻しの途中だったので、外し�
 /// 印を外してから、`auto-merge.yml` が自動マージを有効にするのを待つ時間。過ぎたら Deck が有効にする。
 const RELEASE_WAIT_SECS: i64 = 120;
 
-/// 有効にするのを断られ続けたときに、間隔を延ばす上限。
+/// 有効にするのを断られ続けたときと、ワークフローが動かないままのときに、間隔を延ばす上限。
 const REFUSED_MAX_SECS: i64 = 3600;
 
 /// 自動マージが有効になるのを待つ PR の覚え。[`RELEASE_WAIT_SECS`] ごとに PR を読み直すが、有効にするのを
 /// 断られたら、もう一度頼むまでの間隔は断られるたびに倍に延ばす（[`REFUSED_MAX_SECS`] まで）。自動マージを
 /// 許していないリポジトリでは何度頼んでも断られ、同じ失敗とログを繰り返すため。読むのは続けるので、検査が
 /// 通って merge できるようになれば、すぐ次の手（[`turn_on`]）に進む。
+///
+/// もう merge できる PR では、ワークフローに頼む印の付け外しを、同じように間隔を延ばしながら繰り返す（#2207）。
+/// GitHub Actions が動かない（支払いや利用の上限、障害）と、付け外しができても何も起きず、戻っても次の出来事が
+/// なければ動かないため。断られた回数とは別に数え、検査が通ったらすぐ付け外しする。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Retry {
     /// 最後に PR を読んだ（待ち始めた）時刻。すぐ読み直すなら `None`。
     read_at: Option<Timestamp>,
     /// 最後に断られた時刻と、続けて断られた回数。
     refused: Option<(Timestamp, u32)>,
+    /// 最後に印を付け外しした時刻と、続けて付け外しした回数。
+    nudged: Option<(Timestamp, u32)>,
 }
 
 impl Retry {
@@ -71,6 +78,7 @@ impl Retry {
         Self {
             read_at: Some(now),
             refused: None,
+            nudged: None,
         }
     }
 
@@ -79,6 +87,7 @@ impl Retry {
         Self {
             read_at: Some(now),
             refused: before.and_then(|b| b.refused),
+            nudged: before.and_then(|b| b.nudged),
         }
     }
 
@@ -86,20 +95,30 @@ impl Retry {
     pub(super) fn refused(before: Option<Self>, now: Timestamp) -> Self {
         let times = before.and_then(|b| b.refused).map_or(0, |(_, times)| times);
         Self {
-            read_at: Some(now),
             refused: Some((now, times.saturating_add(1))),
+            ..Self::read(before, now)
         }
     }
 
-    /// 新しい head が push されたので、断られた回数を数え直す。
+    /// `before` のあと `now` に、印を付け外しした。
+    fn nudged(before: Option<Self>, now: Timestamp) -> Self {
+        let times = before.and_then(|b| b.nudged).map_or(0, |(_, times)| times);
+        Self {
+            nudged: Some((now, times.saturating_add(1))),
+            ..Self::read(before, now)
+        }
+    }
+
+    /// 新しい head が push されたので、断られた回数と付け外しした回数を数え直す。
     fn pushed(self) -> Self {
         Self {
             refused: None,
+            nudged: None,
             ..self
         }
     }
 
-    /// 次に読むのを待たない。断られた回数は残す。
+    /// 次に読むのを待たない。断られた回数と付け外しした回数は残す。
     pub(super) fn read_now(self) -> Self {
         Self {
             read_at: None,
@@ -118,9 +137,15 @@ impl Retry {
         self.refused
             .is_none_or(|(at, times)| now.unix_secs() - at.unix_secs() >= refused_wait(times))
     }
+
+    /// 印を、また付け外ししてよいか。
+    fn may_nudge(self, now: Timestamp) -> bool {
+        self.nudged
+            .is_none_or(|(at, times)| now.unix_secs() - at.unix_secs() >= refused_wait(times))
+    }
 }
 
-/// 続けて `times` 回断られたあと、もう一度頼むまでの秒。
+/// 続けて `times` 回断られた（か、付け外ししても有効にならなかった）あと、もう一度頼むまでの秒。
 pub(super) fn refused_wait(times: u32) -> i64 {
     // 5回で上限を超えるので、それより先は数えない（あふれさせない）。
     (RELEASE_WAIT_SECS << times.min(5)).min(REFUSED_MAX_SECS)
@@ -727,6 +752,7 @@ impl Service {
     /// 自動マージを有効にする。もう merge できる PR には GitHub の自動マージを付けられない見込みなので、
     /// [`HELD_LABEL`] を付け外しして `auto-merge.yml` に任せる（`gh` はその場で merge する）。印がもう付いて
     /// いれば、外すだけにする。`let_go` なら、付けた印をあとで外すことを台帳に残す（[`FollowUp::LetGo`]）。
+    /// 外したあとは、キューの件なら [`Self::release_returned`] が見届ける（[`FollowUp::Release`]）。
     pub(super) fn turn_on(
         &self,
         queue: &MergeQueue,
@@ -741,7 +767,7 @@ impl Service {
                 false => self.write_held(queue, config, pr, true, let_go),
             };
             return match added {
-                Tracked::Applied => self.write_held(queue, config, pr, false, false),
+                Tracked::Applied => self.write_held(queue, config, pr, false, true),
                 other => other,
             };
         }
@@ -760,7 +786,8 @@ impl Service {
     /// と同じく衝突として知らせ、直ったら Deck が付ける（[`super::conflicts`]）。追いつかせを止めている
     /// リポジトリでは、衝突が直るまで印を外さない。印を外しても [`RELEASE_WAIT_SECS`] のあいだ有効に
     /// ならなければ（ワークフローの失敗など）、Deck が有効にする。それも断られたら、間隔を延ばしながら
-    /// やり直す（[`Retry`]）。GitHub の失敗はログに出すだけにする。見届けている途中であることは台帳にも残し、
+    /// やり直す（[`Retry`]）。もう merge できる PR では、有効になるか merge されるまで、間隔を延ばしながら印を
+    /// 付け外しする。GitHub の失敗はログに出すだけにする。見届けている途中であることは台帳にも残し、
     /// 再起動したら待ち始めからやり直す。
     pub(super) fn release_returned(
         &self,
@@ -877,7 +904,12 @@ impl Service {
                     false => again,
                 }
             }
+            // 見届けているあいだの印は、付け外しの途中で残ったもの。外せたら、付け外しに数える。
             _ if held(pr) => match self.clear_held(queue, config, pr, true) {
+                true if released.is_some() => Ok(Some(Retry {
+                    refused: None,
+                    ..Retry::nudged(released, now)
+                })),
                 true => Ok(Some(Retry::new(now))),
                 false => again,
             },
@@ -886,7 +918,12 @@ impl Service {
             {
                 again
             }
+            BranchState::Mergeable if released.is_some_and(|retry| !retry.may_nudge(now)) => again,
             _ => match self.turn_on(queue, config, pr, branch.state, false) {
+                // 頼めただけで、ワークフローが動いたかは分からない。
+                Tracked::Applied if branch.state == BranchState::Mergeable => {
+                    Ok(Some(Retry::nudged(released, now)))
+                }
                 Tracked::Applied => Ok(None),
                 // 断られたと分かったときだけ、頼む間隔を延ばす。
                 Tracked::NotSent(why) if branch.state != BranchState::Mergeable => {

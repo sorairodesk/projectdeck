@@ -8,6 +8,8 @@
 //!   直したものも）、読んでいる途中、読めないので読み直している、判断中。
 //! - `merge:held` が付いたまま、Deck が読まない PR に変わった（[`super::gate`]。Track を Done にした、など）。
 //! - レビューは通ったのに、キューから外れて `merge:held` だけが残っている。
+//! - キューで待っているのに、自動マージが無効のまま（[`not_turned_on`]、#2207）。GitHub Actions が動かないとき、
+//!   リポジトリで自動マージを許していないとき、人が外したとき。
 //!
 //! 差し戻しは作業セッションに知らせ、決まりの見送りはカードに出ているので、入れない。ただし、前の head に戻した PR
 //! では、カードに別の head の記録が出るので、どちらも入れる。Draft はまだ merge する
@@ -19,8 +21,10 @@ use deck_api::PrReviewState;
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
+use super::conflicts::{CONFLICT_LABEL, has_label};
 use super::reread::TextAsk;
-use super::withdraw::{entries_of_head, held, latest_review, not_ours};
+use super::rules::declared_hold;
+use super::withdraw::{entered_by, entries_of_head, held, last_entry, latest_review, not_ours};
 use super::*;
 
 /// 進まないかもしれない PR の1件。
@@ -44,6 +48,19 @@ pub(crate) struct StuckPrs {
 /// リポジトリごとの、最後の定期の処理で見た一覧。起動してからと、停止を解いてから、まだ見ていなければ入れない。
 pub(super) type StuckLists = HashMap<String, Vec<Stuck>>;
 
+/// キューで待つ件の PR なのに、自動マージが無効で、検査が通っても merge されないか。止めてある PR（`hold`・`WIP:`・
+/// `merge:held`・`merge:conflict`・Draft）は、わけがほかに出ているので `false`。独立レビューのないリポジトリでは、
+/// 自動マージを見届けないので `false`。
+pub(super) fn not_turned_on(config: &QueueRepo, pr: &QueuePr) -> bool {
+    config.agent_review
+        && pr.state == PrState::Open
+        && !pr.auto_merge
+        && pr.labels.contains(&config.label)
+        && !held(pr)
+        && !has_label(pr, CONFLICT_LABEL)
+        && declared_hold(pr).is_none()
+}
+
 /// `pr` が進まない理由。進むか、ほかで知らせていれば `None`。`text_ask` は、本文だけの直しを読み直すかを
 /// 聞いた様子。
 fn why(
@@ -53,6 +70,21 @@ fn why(
     pr: &QueuePr,
     text_ask: &dyn Fn(&PrReview) -> TextAsk,
 ) -> Option<String> {
+    if let Some(entry) =
+        last_entry(state, config, pr).filter(|e| e.state == MergeQueueState::Waiting)
+    {
+        let passed = match entered_by(state, entry) {
+            Some(_) => "レビューは通って",
+            None => "",
+        };
+        return not_turned_on(config, pr).then(|| {
+            format!(
+                "{passed}キューにあるが、自動マージが有効になっていない。GitHub Actions が動いているか（支払い・利用上限）と、\
+                 リポジトリの設定で自動マージを許しているかを確かめる。急ぐなら GitHub で merge する。止めておくなら \
+                 `hold` ラベルを付ける"
+            )
+        });
+    }
     if pr.state != PrState::Open || not_ours(state, config, pr) {
         return None;
     }

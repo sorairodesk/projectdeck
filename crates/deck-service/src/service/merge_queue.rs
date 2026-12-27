@@ -826,7 +826,12 @@ impl Service {
             self.finish(entry, MergeQueueState::Failed, message)?;
             return Ok(());
         }
-        let message = "Actions のキューで順番を待っている";
+        let message = match stuck::not_turned_on(config, &pr) {
+            true => {
+                "キューにあり、自動マージが有効になるのを待っている（GitHub Actions が動いていないと進まない）"
+            }
+            false => "Actions のキューで順番を待っている",
+        };
         if entry.head_sha != pr.head_sha
             || entry.updating_from.is_some()
             || entry.message.as_deref() != Some(message)
