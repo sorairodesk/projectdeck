@@ -80,6 +80,8 @@ const CHECKS_SHOWN: usize = 10;
 
 /// 検査がまだ出そろっていない head の検査を、読み直すまでに空ける長さ（秒）。
 const CHECKS_REREAD_SECS: i64 = 60;
+/// 走らなかったと知らせた head の検査を、走って落ちていないか読み直す間隔（秒）。承認待ちは長く続くので、間を空ける。
+const NOT_RUN_REREAD_SECS: i64 = 300;
 
 /// 止めどころの設定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +265,12 @@ pub(crate) struct PrLoop {
     /// いなければ `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failed: Option<Vec<String>>,
+    /// 最後に扱った head で、時間切れで終わった検査。知らせ直すときの文にも使う。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timed_out: Vec<String>,
+    /// 最後に扱った head で、取り消されて終わった検査。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled: Vec<String>,
     /// 1つ前の head で落ちた検査。最後の head の検査が出そろっていないあいだだけ持ち、出そろったら比べる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare_with: Option<Vec<String>>,
@@ -346,6 +354,8 @@ impl PrLoop {
         };
         self.last_head = Some(head.to_string());
         self.last_failed = failed;
+        self.timed_out.clear();
+        self.cancelled.clear();
         self.not_run = None;
         self.checks_read_at = None;
         if !reasons.is_empty() {
@@ -368,17 +378,30 @@ impl PrLoop {
             && self.rounds > 0
             && self.last_head.as_deref() == Some(head)
             && self.last_failed.is_none()
-            && self.reread_due(now)
+            && self.reread_due(now, CHECKS_REREAD_SECS)
     }
 
-    fn reread_due(&self, now: i64) -> bool {
+    fn reread_due(&self, now: i64, secs: i64) -> bool {
         self.checks_read_at
-            .is_none_or(|at| now.saturating_sub(at) >= CHECKS_REREAD_SECS)
+            .is_none_or(|at| now.saturating_sub(at) >= secs)
     }
 
     /// 走らなかったと知らせた head の検査を、また読むか（走って落ちていれば知らせ直すため）。
     pub(crate) fn wants_run(&self, head: &str, now: i64) -> bool {
-        self.stop.is_none() && self.not_run.as_deref() == Some(head) && self.reread_due(now)
+        self.stop.is_none()
+            && self.not_run.as_deref() == Some(head)
+            && self.reread_due(now, NOT_RUN_REREAD_SECS)
+    }
+
+    /// 今の head は、走らなかった検査だけだと知らせたもので、まだ走って落ちても通ってもいないか。
+    fn waits_for_run(&self, head: Option<&str>, ci: Option<CiState>) -> bool {
+        ci != Some(CiState::Passed) && head.is_some() && self.not_run.as_deref() == head
+    }
+
+    /// 時間切れと取り消しで終わった検査を覚える。
+    fn keep_endings(&mut self, results: &CheckResults) {
+        self.timed_out = normalize(results.timed_out.clone());
+        self.cancelled = normalize(results.cancelled.clone());
     }
 
     /// 知らせた head の検査が出そろった。落ちた検査を入れ、1つ前の head と同じなら止める（理由を返す）。
@@ -538,7 +561,7 @@ fn listed(names: &[String]) -> String {
 /// 検査が走らなかったことの知らせの、頭。渡せなかった知らせがこれかを見分けるのにも使う。
 pub(super) fn not_run_head(pr: &GitHubItem, head: &str) -> String {
     format!(
-        "{}PR #{}（head {}）の CI は、検査が走らないまま終わりました。",
+        "{}PR #{}（head {}）の CI に、走らなかった検査があります。落ちた検査は今のところありません。",
         notices::PR_NOTICE,
         pr.number().0,
         notices::short(head)
@@ -558,10 +581,10 @@ fn not_run_text(pr: &GitHubItem, head: &str, names: &[String]) -> String {
 }
 
 /// 落ちた検査に、時間切れか取り消しで終わったものがあれば、その説明。なければ空。
-fn endings_text(results: &CheckResults) -> String {
+fn endings_text(record: &PrLoop) -> String {
     let kinds = [
-        ("timed_out_checks", "時間切れ", &results.timed_out),
-        ("cancelled_checks", "取り消し", &results.cancelled),
+        ("timed_out_checks", "時間切れ", &record.timed_out),
+        ("cancelled_checks", "取り消し", &record.cancelled),
     ];
     let found: Vec<_> = kinds
         .iter()
@@ -626,11 +649,6 @@ impl Service {
         }
     }
 
-    /// 落ちた検査の名前。読めないか、検査がまだ出そろっていなければ `None`。ロックを持たずに呼ぶ。
-    fn failed_check_names(&self, pr: &GitHubItem, head: &str) -> Option<Vec<String>> {
-        self.check_results(pr, head)?.settled()
-    }
-
     /// 直しを止めてある PR（[`repo_key`]）。ロックを持たずに呼ぶ。
     pub(super) fn fix_stopped_prs(&self) -> HashSet<String> {
         let memory = lock(&self.pr_notices);
@@ -654,9 +672,8 @@ impl Service {
     /// - 止めた PR の判断待ちで利用者が「続けさせる」を選んでいれば、数え直して今の失敗をもう一度
     ///   知らせるようにする。判断待ちを開けなかった止めは、開き直す。
     /// - 検査が出そろわないうちに知らせた head は、検査を読み直し、出そろったら前の head と比べる。
-    /// - 作業フォルダの守りで作業を起こせない間（#90）と、作業の採用を取り消している間（#1797）は、直しの時間の上限を
-    ///   数えない。解けたあとに失敗を知らせるとき
-    ///   から測り直す。
+    /// - 作業フォルダの守りで作業を起こせない間（#90）、作業の採用を取り消している間（#1797）、今の head の検査が
+    ///   走らないままの間（#1979）は、直しの時間の上限を数えない。そのあとに失敗を知らせるときから測り直す。
     /// - どの記録からも指されていない、開いている止めの判断待ちは失効させる。
     /// - 外した企画の PR は、足し直すまで記録も判断待ちもそのままにして、検査も読まない（#419）。
     ///
@@ -697,6 +714,7 @@ impl Service {
                 };
                 if reset {
                     if let Some(record) = memory.loops_mut().remove(&key) {
+                        memory.forget_not_run(&key, &record);
                         close.extend(record.stop.and_then(|s| s.attention));
                     }
                     continue;
@@ -704,7 +722,7 @@ impl Service {
                 let (Some(pr), Some(record)) = (pr, memory.loops_mut().get_mut(&key)) else {
                     continue;
                 };
-                if waiting.contains(&key) {
+                if waiting.contains(&key) || record.waits_for_run(pr.head.as_deref(), pr.ci) {
                     record.first_at = None;
                 }
                 match &record.stop {
@@ -760,20 +778,29 @@ impl Service {
             // 走って落ちた。この回が、ふつうの失敗として知らせ直す。
             let key = repo_key(&pr);
             let mut memory = lock(&self.pr_notices);
-            if let Some(record) = memory.loops_mut().get_mut(&key) {
-                record.not_run = None;
-            }
-            memory.forget_prefix(&format!("ci-failed:{key}:{head}"));
-        }
-        for (pr, head) in reread {
-            let Some(names) = self.failed_check_names(&pr, &head) else {
+            let Some(record) = memory.loops_mut().get_mut(&key) else {
                 continue;
             };
-            let stopped = lock(&self.pr_notices)
-                .loops_mut()
-                .get_mut(&repo_key(&pr))
-                .and_then(|r| r.on_checks_finished(&head, names, secs))
-                .is_some();
+            let told = record.clone();
+            record.not_run = None;
+            memory.forget_not_run(&key, &told);
+        }
+        for (pr, head) in reread {
+            let Some(results) = self.check_results(&pr, &head).filter(|r| !r.pending) else {
+                continue;
+            };
+            let stopped = {
+                let mut memory = lock(&self.pr_notices);
+                let Some(record) = memory.loops_mut().get_mut(&repo_key(&pr)) else {
+                    continue;
+                };
+                if record.last_head.as_ref() == Some(&head) {
+                    record.keep_endings(&results);
+                }
+                record
+                    .on_checks_finished(&head, results.failed, secs)
+                    .is_some()
+            };
             if stopped {
                 eprintln!("deck-service: {pr} の CI の直しを止めて、利用者の判断を待つ");
                 self.raise_fix_stop(state, &pr, now);
@@ -868,13 +895,15 @@ impl Service {
             record.checks_read_at = Some(now.unix_secs());
             return FixGo::NotRun(not_run_text(pr, head, &results.not_run));
         }
-        let endings = results.as_ref().map(endings_text).unwrap_or_default();
-        let failed = results.and_then(CheckResults::settled);
-        let (step, shown) = {
+        let failed = results.clone().and_then(CheckResults::settled);
+        let (step, shown, endings) = {
             let mut memory = lock(&self.pr_notices);
             let record = memory.loops_mut().entry(key).or_default();
             let step = record.on_failure(head, failed, now.unix_secs(), &settings);
-            (step, record.last_failed.clone())
+            if let Some(results) = results.filter(|_| step != Step::Quiet) {
+                record.keep_endings(&results);
+            }
+            (step, record.last_failed.clone(), endings_text(record))
         };
         match step {
             Step::Tell(round) => {
@@ -905,8 +934,14 @@ impl Service {
     /// CI が通った head。前に失敗を知らせていれば記録を捨てて `true`（「CI が通りました」を送る）。
     /// 止めていたなら判断待ちを失効させる。ロックを持たずに呼ぶ。
     pub(super) fn fix_passed(&self, pr: &GitHubItem, now: Timestamp) -> bool {
-        let Some(record) = lock(&self.pr_notices).loops_mut().remove(&repo_key(pr)) else {
-            return false;
+        let record = {
+            let key = repo_key(pr);
+            let mut memory = lock(&self.pr_notices);
+            let Some(record) = memory.loops_mut().remove(&key) else {
+                return false;
+            };
+            memory.forget_not_run(&key, &record);
+            record
         };
         if let Some(attention) = record.stop.as_ref().and_then(|s| s.attention.as_ref()) {
             self.close_fix_stop(attention, now);
@@ -918,12 +953,14 @@ impl Service {
     /// 失効させ、知らせることだけを残す（#1593）。ロックを持たずに呼ぶ。
     pub(super) fn fix_passed_unsaid(&self, pr: &GitHubItem, now: Timestamp) {
         let stop = {
+            let key = repo_key(pr);
             let mut memory = lock(&self.pr_notices);
-            let Some(record) = memory.loops_mut().get_mut(&repo_key(pr)) else {
+            let Some(record) = memory.loops_mut().get_mut(&key) else {
                 return;
             };
             let old = std::mem::take(record);
             record.passed = old.passed || old.rounds > 0;
+            memory.forget_not_run(&key, &old);
             old.stop
         };
         if let Some(attention) = stop.as_ref().and_then(|s| s.attention.as_ref()) {

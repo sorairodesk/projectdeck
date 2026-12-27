@@ -3015,11 +3015,11 @@ async fn checks_that_did_not_run_are_told_apart_and_not_counted() {
     checks.0.lock().unwrap().not_run = vec!["test".into()];
     let (h, session, mut work) =
         fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
-    let not_run = |h: &Harness| ci_texts(h, &session, "検査が走らないまま終わりました");
+    let not_run = |h: &Harness| ci_texts(h, &session, "走らなかった検査があります");
     let failed = |h: &Harness| ci_texts(h, &session, "CI が落ちました");
     let mut round = |head: &str| {
         h.owned_state(&session, SessionState::Idle, SessionRole::Work);
-        h.advance(61);
+        h.advance(301);
         ci_round(&h, &mut work, head, CiState::Failed);
     };
     for n in 1..=7 {
@@ -3042,6 +3042,73 @@ async fn checks_that_did_not_run_are_told_apart_and_not_counted() {
     let told = failed(&h);
     assert_eq!((not_run(&h).len(), told.len()), (7, 1));
     assert!(told[0].contains("5回中1回目"), "{}", told[0]);
+}
+
+/// 走らなかった間は、直しの時間の上限（120分）に数えない。走って通ったあとの同じ head の失敗も知らせる（#1979）。
+#[tokio::test]
+async fn the_time_to_fix_does_not_run_while_checks_do_not_run() {
+    let checks = ScriptedChecks::default();
+    let set = |failed: &str, not_run: &str| {
+        let names = |name: &str| (!name.is_empty()).then(|| name.to_owned()).into_iter();
+        let mut results = checks.0.lock().unwrap();
+        results.failed = names(failed).collect();
+        results.not_run = names(not_run).collect();
+    };
+    let (h, session, mut work) =
+        fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
+    let mut round = |head: &str, ci: CiState| {
+        h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+        h.advance(600);
+        ci_round(&h, &mut work, head, ci);
+        ci_texts(&h, &session, "CI が落ちました").len()
+    };
+    set("clippy", "");
+    assert_eq!(round("1111111aaa", CiState::Failed), 1);
+    set("", "test");
+    for _ in 0..18 {
+        assert_eq!(round("2222222aaa", CiState::Failed), 1);
+    }
+    set("test", "");
+    assert_eq!(round("2222222aaa", CiState::Failed), 2);
+    assert!(fix_stops(&h.state().await).is_empty());
+
+    set("", "test");
+    round("3333333aaa", CiState::Failed);
+    round("3333333aaa", CiState::Passed);
+    set("lint", "");
+    assert_eq!(round("3333333aaa", CiState::Failed), 3);
+}
+
+/// 渡る前に会話が終わって企画の bot に知らせ直すときも、時間切れと、走らなかったことが分かる（#1346・#1979）。
+#[tokio::test]
+async fn how_checks_ended_is_told_again_when_the_session_ends_first() {
+    for (timed_out, part) in [
+        (true, "<timed_out_checks>test</timed_out_checks>"),
+        (false, "<not_run_checks>test</not_run_checks>"),
+    ] {
+        let checks = ScriptedChecks::default();
+        {
+            let names = vec!["test".to_string()];
+            let mut results = checks.0.lock().unwrap();
+            match timed_out {
+                true => (results.failed, results.timed_out) = (names.clone(), names),
+                false => results.not_run = names,
+            }
+        }
+        let (h, session, mut work) =
+            fix_loop_harness(Default::default(), Some(Arc::new(checks))).await;
+        h.owned_state(&session, SessionState::Working, SessionRole::Work);
+        ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        assert!(ci_texts(&h, &session, part).is_empty(), "順番を待つ");
+        h.owned_state(&session, SessionState::Done, SessionRole::Work);
+        for _ in 0..3 {
+            h.advance(60);
+            h.service.advance_merge_queue().unwrap();
+        }
+        let told = h.sent().into_iter();
+        let told = told.filter(|(to, text)| *to != session && text.contains(part));
+        assert_eq!(told.count(), 1, "{part}");
+    }
 }
 
 /// 時間切れと取り消しは、これまでどおり失敗に数え、知らせの中で見分けられるようにする（#1346）。

@@ -976,6 +976,14 @@ impl NoticeMemory {
         };
     }
 
+    /// 走らなかったことだけを知らせた head の、CI の失敗の節目を忘れる。同じ head の検査がそのあと走って落ちたら、
+    /// ふつうの失敗として知らせる。
+    pub(crate) fn forget_not_run(&mut self, key: &str, record: &PrLoop) {
+        if let Some(head) = &record.not_run {
+            self.forget_prefix(&format!("ci-failed:{key}:{head}"));
+        }
+    }
+
     pub(crate) fn loops(&self) -> &BTreeMap<String, PrLoop> {
         &self.loops
     }
