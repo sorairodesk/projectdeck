@@ -357,11 +357,14 @@ async fn low_priority_work_that_higher_priority_work_waits_for_is_not_held() {
     }
 }
 
+/// 優先度・区画・列・前の Track の Issue。
+type Placed = (Option<Priority>, &'static str, Column, Option<u32>);
+
 /// 企画 p の #10 から作った順の、自動で始める Track（優先度・区画・列・前の Track の Issue）を置く。Issue のラベルから作った
 /// リファクタと同じ形にする。
-async fn line_up(h: &Harness, tracks: &[(Option<Priority>, &str, Column, Option<u32>)]) {
+async fn line_up(h: &Harness, tracks: &[Placed]) {
     let state = h.state().await;
-    let place = |(n, line): (u32, &(Option<Priority>, &str, Column, Option<u32>))| {
+    let place = |(n, line): (u32, &Placed)| {
         let (priority, lane, column, after) = line;
         let mut track = card_of(&state, 10 + n).track;
         track.created_at = at(T0 + i64::from(n));
@@ -435,6 +438,25 @@ async fn the_first_of_a_line_starts_only_for_work_that_can_go_on() {
             "{case}"
         );
     }
+}
+
+/// 自動の開始を付けていない作業でも、利用者が P3 の後ろに置いていれば、P3 を始める（その作業か PR が、P3 の終わりを待つ）。
+#[tokio::test]
+async fn low_priority_work_starts_for_work_placed_after_it_without_an_automatic_start() {
+    let (h, _app) = open_house(false, Some(ROOMY)).await;
+    policy(&h, Mode::Enforce, "on");
+    ask(&h, 0, 2);
+    let todo = |priority, lane, after| (Some(priority), lane, Column::Todo, after);
+    let line = [
+        todo(Priority::P3, "a", None),
+        todo(Priority::P1, "b", Some(10)),
+    ];
+    line_up(&h, &line).await;
+    let mut work = card_of(&h.state().await, 11).track;
+    work.auto_start = None;
+    h.emit(vec![DeckEvent::TrackUpdated(work)]);
+    look(&h);
+    assert_eq!(starts(&h, "10 を直す").len(), 1);
 }
 
 /// 利用者が1件だけ許可した Idea の作業が区画を待っているときも、予約した P3 を始める。
