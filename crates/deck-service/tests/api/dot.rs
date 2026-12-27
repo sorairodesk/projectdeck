@@ -868,7 +868,9 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
 
     // 利用者が採用した Track に足す Issue は、その作業の採用でもあるので、設定が自動でも承認を挟む。
     adopt(&h, &track, "adopt").await;
-    let more = serde_json::json!({ "title": "設定の保存", "body": "続き", "track": track });
+    let more = serde_json::json!({
+        "title": "設定の保存", "body": "続き", "track": track, "distinct_from": [number.0],
+    });
     let reply = written(&app, "create_issue", more).await;
     assert_eq!(reply["status"], "awaiting_approval", "{reply}");
     assert_eq!(h.github.state().issues.len(), 1, "承認までは作らない");

@@ -598,7 +598,7 @@ fn create_issue_tool() -> Value {
     json!({
         "name": "create_issue",
         "annotations": scopes::hints(false, true),
-        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付ける。渡さなければ Issue の Track を Idea 列に作る。結果の track ですぐ start_track_session を始められる（看板の Idea 列に入れられなかったときは track がなく、warning に理由が入る。次の取得で Track ができる）。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
+        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付ける。渡さなければ Issue の Track を Idea 列に作る。結果の track ですぐ start_track_session を始められる（看板の Idea 列に入れられなかったときは track がなく、warning に理由が入る。次の取得で Track ができる）。題の似た Issue があると status が similar で返り、まだ作られていない：同じ作業なら作らずにその Issue の Track を使い、違うと確かめたときだけ、返事の distinct_from をそのまま渡して出し直す。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -608,6 +608,7 @@ fn create_issue_tool() -> Value {
                 "body": { "type": "string", "description": "Issue の本文（Markdown）" },
                 "idea": { "type": "string", "description": "元にする Idea の ID" },
                 "track": { "type": "string", "description": "できた Issue を付ける Track の ID" },
+                "distinct_from": { "type": "array", "items": { "type": "integer" }, "description": "見せられた似た Issue のうち、別の作業だと確かめた番号" },
             },
             "required": ["title"],
         },

@@ -17,7 +17,7 @@
 //! 作るときは `create_issue` と同じく Idea を残して Issue にし、Idea の列に入れる。採用は利用者が決める。
 
 mod screen;
-mod similar;
+pub(super) mod similar;
 
 use std::collections::BTreeSet;
 
@@ -240,7 +240,7 @@ pub(crate) fn report_deck_issue_tool() -> Value {
     json!({
         "name": "report_deck_issue",
         "annotations": crate::mcp::scopes::hints(false, true),
-        "description": "Deck（この道具と画面を動かしているもの）自身の不具合を、Deck のリポジトリの Issue にする。どの企画の bot からでも使える。使うのは、利用者が Deck の動きをおかしいと言ったときと、Deck の道具や画面が決まりと違う動きをしたのを自分で確かめたときだけで、不具合1つにつき1回。受け持ちの企画の不具合や頼みは create_issue を使う。Issue はだれでも読めるので、企画・人・PC・リポジトリの名前、フォルダの道のり、URL、会話やログの引き写しを書かず、Deck の画面と操作の言葉だけで書く（入っていれば断られる）。版と時刻は Deck が足す。似た Issue があると status が similar で返り、まだ作られていない：同じ不具合なら作らずに番号を利用者に伝え、違うと確かめたときだけ distinct_from に見せられた番号をすべて入れて出し直す。できた Issue は Idea に入り、採用は利用者が決める。いつも利用者が全文を読んで許可してから作られる（status は awaiting_approval）ので、答えを待たずに元の作業を続ける。",
+        "description": "Deck（この道具と画面を動かしているもの）自身の不具合を、Deck のリポジトリの Issue にする。どの企画の bot からでも使える。使うのは、利用者が Deck の動きをおかしいと言ったときと、Deck の道具や画面が決まりと違う動きをしたのを自分で確かめたときだけで、不具合1つにつき1回。受け持ちの企画の不具合や頼みは create_issue を使う。Issue はだれでも読めるので、企画・人・PC・リポジトリの名前、フォルダの道のり、URL、会話やログの引き写しを書かず、Deck の画面と操作の言葉だけで書く（入っていれば断られる）。版と時刻は Deck が足す。似た Issue があると status が similar で返り、まだ作られていない：同じ不具合なら作らずに番号を利用者に伝え、違うと確かめたときだけ、返事の distinct_from をそのまま渡して出し直す。できた Issue は Idea に入り、採用は利用者が決める。いつも利用者が全文を読んで許可してから作られる（status は awaiting_approval）ので、答えを待たずに元の作業を続ける。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -364,13 +364,19 @@ impl Service {
         ) {
             return Ok(Resolved::Unchanged(waiting));
         }
-        let found = similar::issues(state, reports, &text.title, &args.distinct_from);
+        let found = similar::issues(
+            state,
+            &reports.project,
+            &reports.repo,
+            &text.title,
+            &args.distinct_from,
+        );
         if !found.is_empty() {
-            return Ok(Resolved::Unchanged(json!({
-                "status": similar::STATUS,
-                "message": "似た Issue があるので、作っていない。同じ不具合なら作らず、番号と題を利用者に伝える。どれとも違うと確かめたときだけ、distinct_from にここの番号をすべて入れて出し直す。",
-                "similar": found,
-            })));
+            return Ok(Resolved::Unchanged(similar::reply(
+                "似た Issue があるので、作っていない。同じ不具合なら作らず、番号と題を利用者に伝える。どれとも違うと確かめたときだけ、この返事の distinct_from をそのまま渡して出し直す。",
+                &found,
+                &args.distinct_from,
+            )));
         }
         let place = format!("{}/{}", reports.repo.owner, reports.repo.name);
         let mut ask = format!(

@@ -832,3 +832,103 @@ async fn the_overview_shows_nothing_the_other_sections_hide() {
     let all = state_of(&app, "global", ask).await;
     assert_eq!(ids(&all["overview"], "ready").len(), 2, "{all}");
 }
+
+/// 題の付いた、取り込み済みの Issue。
+fn an_issue_titled(issue: u32, title: &str, column: Column) -> WorkSummary {
+    WorkSummary {
+        title: title.into(),
+        ..work_summary(issue, column)
+    }
+}
+
+const SCROLL: &str = "bot との会話の欄に横のスクロールが出る";
+
+/// 題の似た Issue があれば、作らずに番号と題を返す。違うと確かめたと番号で伝えれば作れる（#969）。
+#[tokio::test]
+async fn a_similar_issue_is_named_before_the_bot_makes_another() {
+    let (h, app) = auto_harness().await;
+    let mut outside = an_issue_titled(2, SCROLL, Column::Idea);
+    outside.outside_author = Some("stranger".into());
+    h.emit(vec![
+        DeckEvent::WorkUpdated(an_issue_titled(1, SCROLL, Column::Done)),
+        DeckEvent::WorkUpdated(outside),
+    ]);
+    let title = "Web 版の bot との会話の欄で、横のスクロールが出ないようにする";
+    let ask =
+        |distinct: &[u32]| json!({ "title": title, "body": "詳しく", "distinct_from": distinct });
+    let called = h.github.state().calls.len();
+    for distinct in [&[] as &[u32], &[2, 7]] {
+        let reply = written(&app, "create_issue", ask(distinct)).await;
+        assert_eq!(reply["status"], "similar", "{reply}");
+        // 外の人が書いた Issue（#2）は、似ていても見せない。
+        let found = reply["similar"].as_array().unwrap();
+        assert_eq!(found.len(), 1, "{reply}");
+        assert_eq!(found[0]["number"], 1);
+        assert_eq!(found[0]["title"], SCROLL);
+        assert_eq!(found[0]["done"], true);
+        assert!(reply["message"].as_str().unwrap().contains("distinct_from"));
+    }
+    let github = h.github.state().calls.len();
+    assert_eq!(
+        github, called,
+        "Deck が持っている題と比べ、GitHub は読まない"
+    );
+    assert!(h.ideas().await.is_empty(), "Idea も残さない");
+
+    let reply = written(&app, "create_issue", ask(&[1])).await;
+    assert_eq!(reply["status"], "done", "{reply}");
+    // 似ていないものは、聞かずにそのまま作る。
+    let reply = written(&app, "create_issue", an_issue()).await;
+    assert_eq!(reply["status"], "done", "{reply}");
+    assert_eq!(h.github.state().issues.len(), 2);
+}
+
+/// 似た Issue が一度に見せる数より多くても、返事の `distinct_from` をそのまま渡していけば作れる（#969）。
+#[tokio::test]
+async fn following_the_replies_always_ends_in_a_new_issue() {
+    let (h, app) = auto_harness().await;
+    let many = (1..=5).map(|n| DeckEvent::WorkUpdated(an_issue_titled(n, SCROLL, Column::Todo)));
+    h.emit(many.collect());
+    let mut ask = json!({ "title": SCROLL, "body": "詳しく", "distinct_from": null });
+    for seen in [json!([1, 2, 3]), json!([1, 2, 3, 4, 5])] {
+        let reply = written(&app, "create_issue", ask.clone()).await;
+        assert_eq!(reply["status"], "similar", "{reply}");
+        assert_eq!(reply["distinct_from"], seen, "{reply}");
+        ask["distinct_from"] = reply["distinct_from"].clone();
+    }
+    let reply = written(&app, "create_issue", ask).await;
+    assert_eq!(reply["status"], "done", "{reply}");
+}
+
+/// 承認待ちを経る道でも、似ているかを聞くのは頼んだときの1回だけ。作りかけの Issue の頼み直しは、できた
+/// Issue 自身に似ていると言って止めない（#969）。
+#[tokio::test]
+async fn a_similar_issue_is_not_asked_about_again_after_the_request() {
+    let (h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    let known = an_issue_titled(1, SCROLL, Column::Todo);
+    h.emit(vec![DeckEvent::WorkUpdated(known)]);
+    let title = "bot との会話の欄の横のスクロールを、スマホでもなくす";
+    let plain = json!({ "title": title, "body": "詳しく" });
+    let reply = written(&app, "create_issue", plain.clone()).await;
+    assert_eq!(reply["status"], "similar", "{reply}");
+    assert!(h.state().await.attention.is_empty(), "承認も求めない");
+
+    let distinct = json!({ "title": title, "body": "詳しく", "distinct_from": [1] });
+    let waiting = written(&app, "create_issue", distinct.clone()).await;
+    assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
+    let again = written(&app, "create_issue", distinct).await;
+    assert_eq!(again["attention"], waiting["attention"], "増やさない");
+    let id = AttentionId(waiting["attention"].as_str().unwrap().into());
+    let _: AttentionItem = read(answer(&h, &id, allow(), "a").await).await;
+    assert_eq!(h.github.state().issues.len(), 1, "許可したら作る");
+
+    // できた Issue を取得したあとで同じ頼みが来ても、今までどおり、その Issue を返す。
+    let made = h.ideas().await[0].issue.clone().unwrap().number;
+    let work = an_issue_titled(made.0, title, Column::Idea);
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    h.set_mode(ApprovalMode::Auto, "auto").await;
+    let reply = written(&app, "create_issue", plain).await;
+    assert_eq!(reply["status"], "done", "{reply}");
+    assert_eq!(reply["issue"]["number"], made.0);
+    assert_eq!(h.github.state().issues.len(), 1);
+}
