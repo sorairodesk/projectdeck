@@ -223,10 +223,10 @@ async fn a_full_page_says_there_may_be_more() {
     assert_eq!(full.prs[0].number, IssueNumber(199), "番号の大きいものから");
 }
 
-/// PR [`STRAY`] のブランチで作業した、終わったセッションを、Issue 1 の（Idea の）Track につなぐ。Track と、消すと作業フォルダが
+/// PR `number` のブランチで作業した、終わったセッションを、Issue `issue` の（Idea の）Track につなぐ。Track と、消すと作業フォルダが
 /// なくなる印を返す。
-async fn with_worker(h: &Harness) -> (TrackId, tempfile::TempDir) {
-    let branch = format!("feature/pr-{STRAY}");
+async fn with_worker(h: &Harness, issue: u32, number: u32) -> (TrackId, tempfile::TempDir) {
+    let branch = format!("feature/pr-{number}");
     let folder = tempfile::tempdir().unwrap();
     let status = std::process::Command::new("git")
         .args(["init", "--quiet", "-b", &branch])
@@ -239,16 +239,16 @@ async fn with_worker(h: &Harness) -> (TrackId, tempfile::TempDir) {
         format!("{branch}\n"),
     )
     .unwrap();
-    let mut worker = session("worker", SessionState::Done);
+    let mut worker = session(&format!("worker-{issue}"), SessionState::Done);
     worker.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
     worker.role = Some(SessionRole::Work);
     worker.cwd = Some(folder.path().display().to_string());
-    let track = card_of(&h.state().await, 1).track.id;
+    let track = card_of(&h.state().await, issue).track.id;
     h.emit(vec![
         DeckEvent::SessionUpdated(worker),
         DeckEvent::BindingAdded(WorkBinding {
             target: BindingTarget::Track(track.clone()),
-            session: SessionId("worker".into()),
+            session: SessionId(format!("worker-{issue}")),
         }),
     ]);
     (track, folder)
@@ -287,10 +287,10 @@ async fn a_pr_of_an_idea_track_says_why_it_is_not_read_until_it_is_adopted() {
         agent_review: true,
         ..queue_repo("o", "develop")
     };
-    with_queue(&h, vec![auto]);
+    let github = with_queue(&h, vec![auto]);
     ask(true).await;
 
-    let (track, _folder) = with_worker(&h).await;
+    let (track, folder) = with_worker(&h, 1, STRAY).await;
     let set = |issue: u32, number: u32, state: PrState, ci: Option<CiState>| {
         let mut work = work_summary(issue, Column::Idea);
         work.pr = Some(PrRef {
@@ -309,34 +309,66 @@ async fn a_pr_of_an_idea_track_says_why_it_is_not_read_until_it_is_adopted() {
         h.service.watch_stalls().unwrap();
         let state = h.state().await;
         let open = state.attention.into_iter();
-        let mut told = open.filter(|a| a.id.0.starts_with("stall:pr:p:"));
-        (told.next().map(|a| a.ask), state.pr_reviews.len())
+        let told: Vec<_> = open.filter(|a| a.id.0.starts_with("stall:")).collect();
+        let of = |kind: &str| {
+            let of_kind = told.iter().filter(|a| a.id.0.starts_with(kind));
+            of_kind.map(|a| a.ask.clone()).collect::<Vec<_>>()
+        };
+        (
+            of("stall:pr:p:"),
+            of("stall:idea:p:"),
+            state.pr_reviews.len(),
+        )
     };
     // 手で出した別の PR が、CI が通ったまま先に止まっている。上げても読まれないので、次の一手は書かない。
     set(2, 11, PrState::Open, Some(CiState::Passed));
-    assert_eq!(watch(0).await, (None, 0));
-    let (told, _) = watch(3600).await;
-    assert!(!told.unwrap().contains("Todo に上げる"));
+    watch(0).await;
+    let (green, idea, _) = watch(3600).await;
+    assert!(green.len() == 1 && !green[0].contains("Todo に上げる"));
+    assert!(idea.is_empty());
 
     set(1, STRAY, PrState::Open, None);
     let reason = |repo: ExternalPrRepo| repo.prs.into_iter().find(|p| p.number.0 == STRAY);
     let listed = reason(list(&h).await).unwrap().reason;
     assert!(listed.ends_with("Todo に上げると始まる"), "{listed}");
-    // その知らせが開いたままでも、増えた分を1時間で知らせる。
     for secs in [300, 3300] {
-        let (told, reviews) = watch(secs).await;
-        assert!(!told.unwrap().contains("Todo に上げる"));
-        assert_eq!(reviews, 0);
+        assert_eq!(watch(secs).await, (green.clone(), vec![], 0));
     }
-    for _ in 0..3 {
-        let (told, reviews) = watch(300).await;
-        let told = told.unwrap();
-        assert!(told.contains("Todo に上げると始まる"), "{told}");
-        assert_eq!(reviews, 0);
-    }
-    set(2, 11, PrState::Merged, None);
+    let (_, first, _) = watch(300).await;
+    assert!(first.len() == 1 && first[0].contains("Todo に上げると始まる"));
+    assert_eq!(watch(300).await, (green.clone(), first.clone(), 0));
+
+    // 続きの作業が動いている間に、別の PR も止まった。前の知らせは残し、増えた分だけを知らせる。
+    let (other, _other_folder) = with_worker(&h, 2, 73).await;
+    let pr = FakeQueuePr {
+        head_sha: "h73".into(),
+        ..FakeQueuePr::default()
+    };
+    github.repo.lock().unwrap().prs.insert(73, pr);
+    set(2, 73, PrState::Open, Some(CiState::Failed));
+    let work = |state: SessionState| {
+        let mut worker = session("worker-1", state);
+        worker.role = Some(SessionRole::Work);
+        worker.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+        worker.cwd = Some(folder.path().display().to_string());
+        h.emit(vec![DeckEvent::SessionUpdated(worker)]);
+    };
+    work(SessionState::Working);
+    assert_eq!(watch(300).await, (vec![], first.clone(), 0));
+    let (_, both, _) = watch(3600).await;
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both.contains(&first[0]));
+    work(SessionState::Done);
+    watch(300).await;
+    assert_eq!(watch(3600).await, (vec![], both.clone(), 0));
+
+    // 上げた方だけが閉じて、レビューが始まる。
     adopt(&h, &track.0, "adopt").await;
-    assert_eq!(watch(300).await, (None, 1));
+    let (_, left, reviews) = watch(300).await;
+    assert!(left.len() == 1 && left[0].contains("#73"), "{left:?}");
+    assert_eq!(reviews, 1);
+    adopt(&h, &other.0, "adopt-other").await;
+    assert_eq!(watch(300).await.1, Vec::<String>::new());
 }
 
 /// Deck の作業セッションのブランチから出た PR は、Track につなぐまで外部 PR。つなげば一覧から消える
@@ -345,7 +377,7 @@ async fn a_pr_of_an_idea_track_says_why_it_is_not_read_until_it_is_adopted() {
 async fn a_pr_leaves_the_list_as_soon_as_the_gate_lets_it_through() {
     let h = harness();
     let github = with_queue(&h, vec![queue_repo("o", "develop")]);
-    let (track, _folder) = with_worker(&h).await;
+    let (track, _folder) = with_worker(&h, 1, STRAY).await;
     let numbers =
         |repo: ExternalPrRepo| -> Vec<u32> { repo.prs.iter().map(|pr| pr.number.0).collect() };
     assert_eq!(numbers(list(&h).await), [FORK, STRAY]);

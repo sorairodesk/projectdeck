@@ -27,8 +27,7 @@
 //! 3. **PR が CI 緑のまま止まっている**：しまっていない、Done でない Track の PR（つないだ PR と、つないだ
 //!    Issue の作業の PR）で、CI が通ったまま同じ head で Open なら [`PR_STALL_SECS`] 秒、Draft なら
 //!    [`DRAFT_STALL_SECS`] 秒たったもの。作業の続きが順番待ち（`start_queue.rs`）にある Track の Draft は、始まって
-//!    から数える（#1594）。Track が Idea にあるので Deck が読まず、上げれば読み始める PR（`merge_queue/adoption.rs`）は、
-//!    CI の結果によらず、作業の手が止まってから [`PR_STALL_SECS`] 秒で、わけを添えて知らせる（#2209）。merge は利用者か自動マージかキューの判断なので、Deck は書き込ま
+//!    から数える（#1594）。merge は利用者か自動マージかキューの判断なので、Deck は書き込ま
 //!    ずに利用者に知らせる。
 //! 4. **作業中の Track の取り残し**（#49）：しまっていない作業中の列の Track で、次のどれにも当たらない
 //!    もの。紐づいたセッションが動いている（ターンの途中、起こす順番待ち、権限や入力の待ち）か、Deck の外で
@@ -75,14 +74,19 @@
 //!    いる間は、直ったかが分からないので、時計を続け、解けたことにもしない。つながったと分かるわけ（ホストの混雑、
 //!    利用枠など）か、まだ始める番でないわけに変わったら数え直す。アカウントを使えない判断待ち（#646）が開いて
 //!    いる間は重ねて知らせず、閉じてから数える。
+//! 8. **Track を上げるのを待つ PR**（#2209）：Track が Idea にあるので Deck が読まず、Todo に上げれば読み始める PR
+//!    （`merge_queue/adoption.rs`）で、作業の手が止まって [`PR_STALL_SECS`] 秒たったもの。CI の結果によらず、わけと
+//!    次の一手を利用者に知らせる。3 で知らせてあれば重ねず、数えるあいだは 3 では数えない。知らせが開いたままでも、
+//!    増えた PR だけを別に知らせる（前の知らせは、動いている間も閉じない）。定期の処理がまだ見ていない間は、解けた
+//!    ことにしない。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
 //!
 //! # 知らせ方と上限
 //!
-//! - 利用者への知らせは、企画と種類（上の 1〜7）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
-//!   まとめる。同じ種類の判断待ちが開いている間は、新しく開かない。
+//! - 利用者への知らせは、企画と種類（上の 1〜8）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
+//!   まとめる。同じ種類の判断待ちが開いている間は、新しく開かない（6 と 8 を除く）。
 //! - 1つの止まりを利用者に知らせるのは1回まで。止まりが解けて（始まった、merge された、など）また
 //!   止まれば、また知らせる。
 //! - 開いている判断待ちに並べた止まりがすべて解けて、同じ種類の別の止まりだけが残っていれば、閉じて、残った
@@ -116,10 +120,10 @@ use std::path::{Path, PathBuf};
 
 use deck_api::{
     AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
-    AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, GitHubItem,
-    IssueNumber, Ownership, PrRef, PrReviewState, PrState, ProjectId, ProjectSummary, Provider,
-    SessionId, SessionRole, SessionState, StartWait, TimeoutDefault, Timestamp, Track, TrackId,
-    TrackItem, WorkRef,
+    AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, Freshness,
+    GitHubItem, IssueNumber, Ownership, PrRef, PrReviewState, PrState, ProjectId, ProjectSummary,
+    Provider, SessionId, SessionRole, SessionState, StartWait, TimeoutDefault, Timestamp, Track,
+    TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 
@@ -185,7 +189,7 @@ const MORE: &str = "ほか ";
 /// 止まりの見張りの判断待ちの ID の頭。
 pub(crate) const STALL_PREFIX: &str = "stall:";
 
-/// 止まりの種類。判断待ちは企画と種類ごとに1つ。
+/// 止まりの種類。判断待ちは企画と種類ごとに1つ（[`StallKind::Idea`] は、増えるたびに1つ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum StallKind {
     Todo,
@@ -195,10 +199,11 @@ pub(crate) enum StallKind {
     Subagent,
     Review,
     Start,
+    Idea,
 }
 
 impl StallKind {
-    const ALL: [StallKind; 7] = [
+    const ALL: [StallKind; 8] = [
         StallKind::Todo,
         StallKind::Session,
         StallKind::Pr,
@@ -206,6 +211,7 @@ impl StallKind {
         StallKind::Subagent,
         StallKind::Review,
         StallKind::Start,
+        StallKind::Idea,
     ];
 
     fn name(self) -> &'static str {
@@ -217,6 +223,7 @@ impl StallKind {
             StallKind::Subagent => "subagent",
             StallKind::Review => "review",
             StallKind::Start => "start",
+            StallKind::Idea => "idea",
         }
     }
 
@@ -226,7 +233,7 @@ impl StallKind {
             StallKind::Session => {
                 "作業セッションが失敗で終わったまま、Track の作業が止まっています。"
             }
-            StallKind::Pr => "進まないまま止まっている PR があります。",
+            StallKind::Pr => "CI が通ったまま merge されずに止まっている PR があります。",
             StallKind::Left => "作業中の列にあるのに、作業が動いていない Track があります。",
             StallKind::Subagent => {
                 "セッションの中のサブエージェントが、止まっているか、長く動きすぎているか、トークンを使いすぎています。"
@@ -237,6 +244,7 @@ impl StallKind {
             StallKind::Start => {
                 "始めるのを待ったまま、24時間たっても始まらない作業があります。直れば Deck が自動で始めます。"
             }
+            StallKind::Idea => "Track が Idea にあるので、Deck が読まない PR があります。",
         }
     }
 
@@ -663,13 +671,13 @@ impl StallWatch {
                 continue;
             }
             let lines = |what: &str| {
-                let head = format!("- {what}");
+                let head = format!("- {what}: ");
                 open.ask.lines().filter(|l| l.starts_with(&head)).count()
             };
             // 行の文に合った止まり。
             let mut hits: Vec<Hit> = Vec::new();
             let mut listed = |hit: Hit| {
-                if lines(&format!("{}: ", hit.what)) > 0 {
+                if lines(&hit.what) > 0 {
                     hits.push(hit);
                 }
             };
@@ -721,23 +729,21 @@ impl StallWatch {
                         }
                     }
                 }
-                StallKind::Pr => {
+                StallKind::Pr | StallKind::Idea => {
                     let prs = pr_refs(state);
                     for track in tracks {
                         for item in track_prs(track, state) {
                             let head = prs.get(&item).and_then(|(pr, _)| pr.head_sha.as_ref());
                             if let Some(head) = head {
-                                // どちらの止まりとして並べたかは、行の文から分かる。
-                                let what = pr_what(&item, head, track);
-                                let at = match lines(&format!("{what}: {IDLE_FOR}")) > 0 {
-                                    true => OF_IDEA,
-                                    false => head,
+                                let (key, green_key) = match kind {
+                                    StallKind::Idea => idea_keys(&project, &item),
+                                    _ => (pr_key(&project, &item, head), green_key(&item, head)),
                                 };
                                 let green = before(open.created_at, DRAFT_STALL_SECS);
-                                let clock = Clock::Green(green_key(&item, at), green);
+                                let clock = Clock::Green(green_key, green);
                                 listed(Hit {
-                                    what,
-                                    key: pr_key(&project, &item, at),
+                                    what: pr_what(&item, head, track),
+                                    key,
                                     live: true,
                                     own: false,
                                     clock,
@@ -893,7 +899,7 @@ impl StallWatch {
                 let head = prs.get(&item).and_then(|(pr, _)| pr.head_sha.as_ref());
                 if let Some(head) = head {
                     uncount(StallKind::Pr, pr_key(&track.project, &item, head));
-                    uncount(StallKind::Pr, pr_key(&track.project, &item, OF_IDEA));
+                    uncount(StallKind::Idea, idea_keys(&track.project, &item).0);
                 }
             }
         }
@@ -1247,8 +1253,8 @@ impl StallWatch {
                     if is_open(pr) {
                         let why = "企画の設定から外したリポジトリの PR ";
                         self.uncount(plan, &track.project, StallKind::Pr, key, why);
-                        let key = pr_key(&track.project, &item, OF_IDEA);
-                        self.uncount(plan, &track.project, StallKind::Pr, key, why);
+                        let key = idea_keys(&track.project, &item).0;
+                        self.uncount(plan, &track.project, StallKind::Idea, key, why);
                     }
                     continue;
                 }
@@ -1260,12 +1266,11 @@ impl StallWatch {
                 // 起動や再開のあとでキューをまだ見ていなければ、Track を上げるのを待つ PR か分からない。知らせてあれば残す。
                 let repo = format!("{}/{}", item.repo().owner, item.repo().name).to_lowercase();
                 if inputs.unadopted.unseen.contains(&repo) && track.column == Column::Idea {
-                    let green_key = green_key(&item, OF_IDEA);
+                    let (key, green_key) = idea_keys(&track.project, &item);
                     if self.file.green.contains_key(&green_key) {
                         seen.insert(green_key);
                     }
-                    let key = pr_key(&track.project, &item, OF_IDEA);
-                    self.keep_reported(track, StallKind::Pr, key, plan);
+                    self.keep_reported(track, StallKind::Idea, key, plan);
                 }
                 // Track が Idea にあるので Deck が読まず、上げれば読み始める PR（#2209）。CI の結果によらず、作業の手が
                 // 止まってから数える。head が変わっても、同じわけで止まっているので、同じ止まりにする。
@@ -1274,7 +1279,11 @@ impl StallWatch {
                     let tracks = state.tracks.iter();
                     tracks.filter(|t| waits.tracks.contains(&t.id)).collect()
                 });
-                let ideas = linked.iter().filter(|t| t.column == Column::Idea).count();
+                // 企画をまたぐ Track は、自分の企画の Track の行では上げられないので数えない。
+                let ideas = linked
+                    .iter()
+                    .filter(|t| t.column == Column::Idea && t.project == track.project)
+                    .count();
                 let waits = waits.filter(|_| ideas > 0);
                 let (key, green_key) = match waits {
                     // 前に CI が通った PR として知らせたものは、同じ PR をもう1度鳴らさず、その知らせを残す。
@@ -1284,10 +1293,7 @@ impl StallWatch {
                     }
                     // 行には、上げる Track の題を出す。
                     Some(_) if track.column != Column::Idea => continue,
-                    Some(_) => (
-                        pr_key(&track.project, &item, OF_IDEA),
-                        green_key(&item, OF_IDEA),
-                    ),
+                    Some(_) => idea_keys(&track.project, &item),
                     None => (key, green_key(&item, head)),
                 };
                 let busy =
@@ -1295,13 +1301,12 @@ impl StallWatch {
                 // `merge:held` の付いた PR は、独立レビューの止まりの方で知らせる。
                 let told = self.file.unread.contains_key(&review_key(&item, false));
                 if waits.is_some() && (told || linked.iter().any(busy)) {
-                    self.keep_reported(track, StallKind::Pr, key, plan);
+                    self.keep_reported(track, StallKind::Idea, key, plan);
                     continue;
                 }
-                let limit = if waits.is_some() {
-                    PR_STALL_SECS
-                } else {
-                    limit
+                let (kind, limit) = match waits {
+                    Some(_) => (StallKind::Idea, PR_STALL_SECS),
+                    None => (StallKind::Pr, limit),
                 };
                 match pr.ci {
                     _ if waits.is_some() => {}
@@ -1325,7 +1330,7 @@ impl StallWatch {
                 seen.insert(green_key);
                 if self.file.idle.waited(first, now) < limit {
                     // Open で知らせた PR を Draft に戻しても、同じ head のまま止まっているので、解けたことにしない。
-                    self.keep_reported(track, StallKind::Pr, key, plan);
+                    self.keep_reported(track, kind, key, plan);
                     continue;
                 }
                 // 同じ PR を2つの Track がつないでいても、1回だけ並べる。
@@ -1341,7 +1346,7 @@ impl StallWatch {
                         };
                         let all = if ideas > 1 { "すべて " } else { "" };
                         format!(
-                            "{IDLE_FOR}{minutes}分。{which}、独立レビューやキューが始まらない。{all}{}",
+                            "作業の手が止まってから{minutes}分。{which}、独立レビューやキューが始まらない。{all}{}",
                             waits.next_step()
                         )
                     }
@@ -1351,7 +1356,7 @@ impl StallWatch {
                 plan.stalls.push(Stall {
                     key,
                     project: track.project.clone(),
-                    kind: StallKind::Pr,
+                    kind,
                     line: format!(
                         "{}: {what}{}",
                         pr_what(&item, head, track),
@@ -1707,14 +1712,11 @@ fn review_key(item: &GitHubItem, in_queue: bool) -> String {
     format!("review:{}{side}", pr_name(item))
 }
 
-/// Track が Idea にある PR の止まりの鍵で、head の代わりに使う文字。
-const OF_IDEA: &str = "idea";
-
-/// その鍵（[`pr_key`]）を見分ける部分。
-const OF_IDEA_AT: &str = ":idea@";
-
-/// Track を上げるのを待つ PR の行の、時間の前の文。
-const IDLE_FOR: &str = "作業の手が止まってから";
+/// Track を上げるのを待つ PR の、止まりの鍵と時計の鍵。head が変わっても、同じわけで止まっているので head を入れない。
+fn idea_keys(project: &ProjectId, item: &GitHubItem) -> (String, String) {
+    let key = format!("idea:{}@{}", pr_name(item), project.0);
+    (key, green_key(item, "idea"))
+}
 
 /// Track につながるセッションのどれかが動いているか。
 fn is_worked_on(track: &Track, state: &StoredState) -> bool {
@@ -1722,7 +1724,9 @@ fn is_worked_on(track: &Track, state: &StoredState) -> bool {
     let mut sessions = state.sessions.iter().filter(|s| ids.contains(&s.id));
     sessions.any(|s| {
         let owned = matches!(s.ownership, Ownership::Owned(_));
-        is_moving(s.state) || (!owned && !is_ended(s.state))
+        // 端末のセッションの様子は分からないことが多い。動きが見えなくなれば、手が止まったとみなす。
+        let seen = !owned && s.freshness == Freshness::Fresh && !is_ended(s.state);
+        is_moving(s.state) || seen
     })
 }
 
@@ -2505,15 +2509,13 @@ impl Service {
             let own = |key: &String| {
                 listed.is_none_or(|keys| keys.contains(key) && file.reported.contains(key))
             };
-            // 止めた PR と、Track を上げるのを待つ PR は、知らせないと気づけないので、並べていない PR が増えたら、残って
-            // いても出し直す。利用の上限などで次々に増えるときに鳴り続けないよう、前の知らせから1時間はあける。
-            let rings = |s: &Stall| *kind == StallKind::Review || s.key.contains(OF_IDEA_AT);
-            let more = matches!(kind, StallKind::Review | StallKind::Pr)
+            // 止めた PR は知らせないと気づけないので、並べていない PR が増えたら、残っていても出し直す。利用の
+            // 上限などで次々に増えるときに鳴り続けないよう、前の知らせから1時間はあける。
+            let more = *kind == StallKind::Review
                 && open.created_at.secs_until(now) >= REVIEW_STALL_SECS
-                && groups.get(&(project, *kind)).is_some_and(|list| {
-                    list.iter()
-                        .any(|s| rings(s) && !file.reported.contains(&s.key))
-                });
+                && groups
+                    .get(&(project, *kind))
+                    .is_some_and(|list| list.iter().any(|s| !file.reported.contains(&s.key)));
             // まだ解けたか分からないものが並んでいれば、残す。
             let unsure = plan
                 .held
@@ -2556,9 +2558,12 @@ impl Service {
                 }
             }
         }
-        for ((project, kind), list) in groups {
+        for ((project, kind), mut list) in groups {
             let head = kind.id_head(project);
-            if state
+            // Track を上げるのを待つ PR は、知らせないと気づけない。前の知らせが開いていても、増えた分だけを別に知らせる。
+            if kind == StallKind::Idea {
+                list.retain(|s| !watch.file.reported.contains(&s.key));
+            } else if state
                 .open_attention
                 .iter()
                 .any(|a| a.id.0.starts_with(&head) && !replaced.contains(&a.id))
@@ -5250,7 +5255,7 @@ mod tests {
                 assert_eq!(plan, Plan::default(), "{ci:?}");
             }
             let plan = world.plan(&mut watch, &state, at(365 * 60));
-            assert_eq!(keys(&plan), ["pr:o/r#11:idea@p"], "{ci:?}");
+            assert_eq!(keys(&plan), ["idea:o/r#11@p"], "{ci:?}");
             let line = &plan.stalls[0].line;
             assert!(
                 line.contains("作業の手が止まってから60分")
@@ -5258,7 +5263,7 @@ mod tests {
                     && line.contains("Todo に上げると始まる"),
                 "{line}"
             );
-            watch.file.reported.insert("pr:o/r#11:idea@p".into());
+            watch.file.reported.insert("idea:o/r#11@p".into());
             // 続きで push があっても、同じわけなので同じ止まり。作業中も解けたことにしない。
             state.works = vec![pr(ci, "bbbbbbbb1")];
             state.sessions[0].state = SessionState::Working;
@@ -5267,7 +5272,7 @@ mod tests {
             state.sessions[0].state = SessionState::Done;
             world.plan(&mut watch, &state, at(375 * 60));
             let plan = world.plan(&mut watch, &state, at(435 * 60));
-            assert_eq!(keys(&plan), ["pr:o/r#11:idea@p"], "{ci:?}");
+            assert_eq!(keys(&plan), ["idea:o/r#11@p"], "{ci:?}");
             // Todo に上げれば解ける。
             state.tracks[0].column = Column::Todo;
             state.sessions[0].state = SessionState::Working;
@@ -5345,9 +5350,57 @@ mod tests {
             world.queued.clear();
             world.plan(&mut watch, &state, at(105 * 60));
             let plan = world.plan(&mut watch, &state, at(165 * 60));
-            assert_eq!(keys(&plan), ["pr:o/r#11:idea@p"]);
+            assert_eq!(keys(&plan), ["idea:o/r#11@p"]);
             assert!(plan.stalls[0].line.contains(which), "{plan:?}");
         }
+    }
+
+    /// 端末のセッションは、動きが見える間だけ作業中とみなす。ほかの企画の Track が同じ PR につながって Idea にあっても、
+    /// 自分の企画では今までどおりに数える（#2209）。
+    #[test]
+    fn a_silent_terminal_or_another_project_does_not_hide_an_idea_pr() {
+        let mut state = idea_pr(Column::Todo);
+        let mut terminal = session("x", SessionState::Unknown);
+        terminal.ownership = Ownership::External(deck_api::ExternalSession {
+            source: deck_api::ExternalSource::Hook,
+        });
+        terminal.freshness = Freshness::Fresh;
+        state.sessions.push(terminal);
+        state.bindings.push(bind("x", "a"));
+        let world = waiting(&["b", "a"]);
+        let mut watch = StallWatch::default();
+        for minutes in [0, 60] {
+            let plan = world.plan(&mut watch, &state, at(minutes * 60));
+            assert_eq!(plan, Plan::default());
+        }
+        state.sessions[1].freshness = Freshness::Stale;
+        world.plan(&mut watch, &state, at(65 * 60));
+        let plan = world.plan(&mut watch, &state, at(125 * 60));
+        assert_eq!(keys(&plan), ["idea:o/r#11@p"]);
+
+        state.tracks[1].project = ProjectId("q".into());
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(3600));
+        assert_eq!(keys(&plan), ["pr:o/r#11:aaaaaaa@p"]);
+    }
+
+    /// 覚えを失っても、開いている知らせの行から戻し、鳴らし直さない（#2209）。
+    #[test]
+    fn a_lost_memory_recalls_the_idea_prs() {
+        let mut state = idea_pr(Column::Todo);
+        let world = waiting(&["b", "a"]);
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(3600));
+        let mut open = attention("stall:idea:p:1", at(3600));
+        open.ask = ask_text(StallKind::Idea, &plan.stalls.iter().collect::<Vec<_>>());
+        state.open_attention = vec![open];
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = StallWatch::open(dir.path());
+        let plan = world.plan(&mut watch, &state, at(3900));
+        assert_eq!(keys(&plan), ["idea:o/r#11@p"]);
+        assert!(watch.file.reported.contains("idea:o/r#11@p"));
     }
 
     /// もう知らせた PR を、わけが変わっただけでは鳴らし直さない。`merge:held` の付いた PR は、独立レビューの止まりだけで
@@ -5376,7 +5429,7 @@ mod tests {
         world.stuck.prs.clear();
         let mut watch = StallWatch::default();
         world.plan(&mut watch, &state, at(0));
-        watch.file.reported.insert("pr:o/r#11:idea@p".into());
+        watch.file.reported.insert("idea:o/r#11@p".into());
         let waits = std::mem::take(&mut world.unadopted.prs);
         world.unadopted.unseen.insert("o/r".into());
         let plan = world.plan(&mut watch, &state, at(3600));
@@ -5384,7 +5437,7 @@ mod tests {
         world.unadopted.unseen.clear();
         world.unadopted.prs = waits;
         let plan = world.plan(&mut watch, &state, at(3900));
-        assert_eq!(keys(&plan), ["pr:o/r#11:idea@p"]);
+        assert_eq!(keys(&plan), ["idea:o/r#11@p"]);
     }
 
     /// 作業の続きが順番待ちにある Track の Draft は、始まってから3時間を数える。知らせてあれば、待つ間も閉じない。

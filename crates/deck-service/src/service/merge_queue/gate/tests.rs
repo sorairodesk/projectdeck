@@ -369,6 +369,7 @@ fn only_a_pr_that_starts_once_its_track_is_raised_waits_for_it() {
     }
     for (state, head, expected) in [
         (PrReviewState::Declined, "h10", None),
+        (PrReviewState::Held, "h10", None),
         (PrReviewState::Declined, "old", raise),
         (PrReviewState::Closed, "h10", raise),
     ] {
