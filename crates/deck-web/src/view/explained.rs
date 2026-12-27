@@ -11,7 +11,7 @@ use leptos::prelude::*;
 
 use crate::explained::{self, Draft, Drafts, ExplainedView, Picked, Presented};
 use crate::view::answer::{EditFold, edit_fold, receipt_for};
-use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{Memo, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{client, snooze};
 

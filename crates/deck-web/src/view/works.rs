@@ -37,7 +37,7 @@ use crate::view::parts::{
 use crate::view::releases::ReleaseBand;
 use crate::view::screen_photos::{PhotosIndex, TrackPhotosPanel};
 use crate::view::side_rail::RailAttention;
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Memo, Show, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::snooze as snoozing;
 use crate::view::time::{self, now, utc_offset_secs};
 use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows, order_texts};

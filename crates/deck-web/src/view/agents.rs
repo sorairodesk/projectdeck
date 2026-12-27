@@ -13,7 +13,7 @@ use crate::view::lazy_part::{Part, split_fn};
 use crate::view::load::{load, paced};
 use crate::view::minute;
 use crate::view::parts::ColumnHeading;
-use crate::view::small::{For, Show, click_fn, follow, memo};
+use crate::view::small::{For, Memo, Show, click_fn, follow, memo};
 use crate::view::time::utc_offset_secs;
 use crate::view::trace::SlowCallsView;
 use crate::view::unread::{self as reads, NewMark};
@@ -96,7 +96,7 @@ fn queue(shared: Shared, pace: bool) -> Queue {
 #[component]
 fn Sections(
     snapshot: RwSignal<Option<StateSnapshot>>,
-    #[prop(into)] sections: Signal<Vec<SectionView>>,
+    sections: Memo<Vec<SectionView>>,
 ) -> impl IntoView {
     view! {
         <For

@@ -17,7 +17,7 @@ use crate::reports::{self, Row, Target};
 use crate::route;
 use crate::sync::Shared;
 use crate::view::load::paced;
-use crate::view::small::{For, Show, click_fn, effect, follow, memo, spawn_local};
+use crate::view::small::{For, Memo, Show, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
 
 #[component]

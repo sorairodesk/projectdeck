@@ -38,7 +38,7 @@ use crate::view::preview::PreviewView;
 use crate::view::quote_reply::quote_button;
 use crate::view::review_head::LazyReviewPane;
 use crate::view::saver::saver_signal;
-use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Memo, Show, click_fn, effect, memo, spawn_local};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::steps::StepList;
 use crate::view::terminal::{self, LazyTerminalPanel};

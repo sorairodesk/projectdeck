@@ -27,7 +27,7 @@ use crate::highlight::{self, Tok};
 use crate::review::{Comment, LineSide, NewComment, Review, cut_graphemes};
 use crate::sort::SmallSort;
 use crate::view::parts::{Notice, NoticeKind};
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Memo, Show, change_fn, click_fn, effect, memo, spawn_local};
 
 /// この行数より多いファイルは、畳んだまま出す。
 const OPEN_FILE_LINES: usize = 400;
