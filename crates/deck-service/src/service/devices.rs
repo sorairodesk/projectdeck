@@ -6,7 +6,7 @@ use deck_agent::RemoteHost;
 use deck_api::*;
 use serde_json::json;
 
-use super::{Service, conflict, internal, lock, not_found, stored_project, work_slots};
+use super::{Service, conflict, internal, is_ended, lock, not_found, stored_project, work_slots};
 use crate::WorkHostError;
 use crate::devices::PlaceError;
 use crate::devices::placement::{AskedBy, Refusal};
@@ -171,13 +171,15 @@ impl Service {
     }
 
     /// 新しい作業用のセッションを、どのホストで起こし、どこにフォルダを置くか。`asked` に bot が
-    /// 選んだホストが入る。空きは最後に測った値を使い、ここでは測り直さない（起動を待たせないため）。
+    /// 選んだホストが入る。空きは最後に測った値を使い、ここでは測り直さない（起動を待たせないため）。`except` は、
+    /// 空きを見て選ぶときに外すホスト。頼みか企画で決まっているホストは、`except` にあっても変えない。
     pub(super) fn place_work(
         &self,
         state: &StoredState,
         project: Option<&ProjectId>,
         primary: &BindingTarget,
         asked: AskedBy,
+        except: &[HostId],
     ) -> Result<HostPlan, ApiError> {
         let capacity = self
             .devices
@@ -205,11 +207,16 @@ impl Service {
         let placed = match self.stays_on_service(primary) {
             true => self.devices.place_on_service(project, asked, &capacity),
             false => {
-                let place = || self.devices.place(project, asked, &capacity, &prefer);
+                let place = || {
+                    self.devices
+                        .place(project, asked, &capacity, &prefer, except)
+                };
                 let elsewhere = prefer
-                    .first()
+                    .iter()
+                    .find(|id| !except.contains(id))
                     .is_some_and(|id| id != self.devices.service_host());
-                // 作業フォルダがもうある端末と、選んである端末は、Deck の clone より優先する。
+                // 作業フォルダがもうある端末と、選んである端末は、Deck の clone より優先する。Deck の clone があれば、
+                // サービスの PC が `except` にあっても、ほかの端末には替えない（#2168）。
                 match !elsewhere && self.uses_left_clone(primary) {
                     true => match self.devices.place_on_service(project, asked, &capacity) {
                         Err(PlaceError::NoClone(_)) => place(),
@@ -220,6 +227,26 @@ impl Service {
             }
         };
         placed.map_err(|error| self.place_refusal(error))
+    }
+
+    /// 同じ作業の、終わっていない会話が `host` に残っているか。push していない変更がそこにあるので、`host` のログインの
+    /// 利用枠が切れていても、別のホストを選び直さない（#1823）。
+    pub(super) fn conversation_stays_on(
+        &self,
+        state: &StoredState,
+        primary: &BindingTarget,
+        host: &HostId,
+    ) -> bool {
+        let bound = |id: &SessionId| {
+            let mut bindings = state.bindings.iter();
+            bindings.any(|binding| binding.session == *id && binding.target == *primary)
+        };
+        state.sessions.iter().any(|session| {
+            session.role == Some(SessionRole::Work)
+                && !is_ended(session.state)
+                && self.session_host(session) == *host
+                && bound(&session.id)
+        })
     }
 
     fn place_refusal(&self, error: PlaceError) -> ApiError {

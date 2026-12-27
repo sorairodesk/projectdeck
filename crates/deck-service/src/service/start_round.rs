@@ -160,6 +160,8 @@ impl Service {
             self.pump_locked(runtime);
         }
         self.drop_stale_lane_waits()?;
+        // 選び直した端末に作業フォルダを用意できなければ、この回の残りはつなぎに行かない（#1823）。
+        let _folders = self.devices.folder_round();
         let mut round = Round::default();
         let state = self.round_state(&mut round)?;
         // 許可の取り消しを、書いた直後に落ちて伝え損ねていても、ここで拾う。
@@ -381,8 +383,13 @@ impl Service {
     /// 追い越さないように見る。
     pub(super) fn ahead_of(&self, state: &StoredState, track: &Track) -> Option<StartWait> {
         let ahead = self.waiting_ahead(state, track);
-        let mut reasons = ahead.into_iter().map(|(_, reason)| reason);
-        reasons.find(|reason| matches!(reason, StartWait::ProjectCap | StartWait::Host))
+        let queue = lock(&self.start_queue);
+        ahead.into_iter().find_map(|(id, reason)| match reason {
+            StartWait::ProjectCap | StartWait::Host => Some(reason),
+            // 枠のある端末が混んでいて置けない作業は、わけは利用枠でも、ホストの空きも待っている（#1823）。
+            StartWait::Usage if queue.waits_for_host_too(&id) => Some(StartWait::Host),
+            _ => None,
+        })
     }
 
     /// 同じ企画で、始める順が `track` より先の、利用枠の戻りを待つ作業。同じ枠を使う作業だけを待たせるので、どの枠で
@@ -393,7 +400,7 @@ impl Service {
         ahead
             .iter()
             .filter(|(_, reason)| *reason == StartWait::Usage)
-            .filter_map(|(id, _)| queue.usage_seat(id))
+            .flat_map(|(id, _)| queue.usage_seats(id))
             .collect()
     }
 

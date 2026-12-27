@@ -2,14 +2,16 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom, StartedBy};
+use deck_agent::{AgentError, AgentRuntime, LaunchSpec, RemoteHost, StartFrom, StartedBy};
 use deck_api::*;
 
 use super::bot_control::gate::BotTarget;
 use super::bot_send::queued;
-use super::claude_account::UsageSeat;
+use super::claude_account::{UsageSeat, limit_refusal_until};
+use super::devices::is_busy_refusal;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::executor_guard::{guard_refusal, is_guard_refusal};
+use super::start_queue::WaitedSeats;
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -17,6 +19,7 @@ use super::{
 use crate::devices::placement::AskedBy;
 use crate::{DeviceSettings, GuardedDirs, WorkHint, check_model, view};
 use deck_sources::TranscriptBlock;
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 /// `owners` がすべて同じ設定のアカウントなら、そのフォルダを `GH_CONFIG_DIR` で渡す環境変数。
@@ -792,22 +795,10 @@ impl Service {
         let summary = self.work_summary(primary)?;
         let guarded = self.guarded_dirs();
         let hint = work_hint(summary.as_ref(), &guarded);
-        // 作業用のセッションは、企画で決めた PC（決めていなければ、空きを見て選んだホスト）で動かし、
-        // 作業フォルダは企画で決めたデータの PC に置く。
-        let (run, data) = match role {
-            SessionRole::Work => {
-                let state = lock(&self.inner).store.state()?;
-                let project = project_of(primary, &state.tracks).cloned();
-                let plan = self.place_work(&state, project.as_ref(), primary, asked)?;
-                let find = |host: Option<HostId>| host.and_then(|host| self.devices.find(&host));
-                (find(plan.run), find(plan.data))
-            }
-            _ => (None, None),
-        };
-        let remote = run.and_then(DeviceSettings::remote_host);
+        let state = lock(&self.inner).store.state()?;
+        let chosen_for = project_of(primary, &state.tracks);
         let (project, track_model) = {
-            let state = lock(&self.inner).store.state()?;
-            let project = project_of(primary, &state.tracks)
+            let project = chosen_for
                 .map(|id| {
                     let target = SettingsTarget::Project(id.clone());
                     Chosen::saved(&state.agent_settings, &target)
@@ -844,59 +835,134 @@ impl Service {
             .and_then(|track| track.model.clone());
             (project, track_model)
         };
-        // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
-        let harness = self.work_harness(role, remote.is_some(), &targets)?;
-        let defaults = harness.as_ref().map(|h| &h.harness);
-        // モデルを決めた層も一緒に残す（#613。振り分けの提案は手で決めた層を上書きしない）。
         let fallback = self.role_now(role);
-        let (model, source) = [
-            (own.model.clone(), ModelSource::Request),
-            (track_model, ModelSource::Track),
-            (project.model, ModelSource::Project),
-            (
-                defaults.and_then(|h| h.work_model.clone()),
-                ModelSource::Harness,
-            ),
-        ]
-        .into_iter()
-        .find_map(|(model, source)| model.map(|model| (model, source)))
-        .unwrap_or((fallback.model, ModelSource::RoleDefault));
-        // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
-        // 使えない間は予算の判断待ちも出さないよう、予算より先に見る。
-        let account = |model: &str| self.work_account(role, &targets, remote.as_ref(), model, by);
-        let picked = account(&model)?;
-        // 枠が切れている間は、Deck と bot の新しい作業を始めない（#484）。利用者が始めるものは止めない。
-        let login = match (role, by) {
-            (SessionRole::Work, StartedBy::Bot) => {
-                self.held_login(&targets, picked.as_ref(), remote.as_ref())?
-            }
-            _ => None,
-        };
-        let limited = |model: &str| match &login {
-            Some(login) => self
-                .refuse_on_limit(login, model, ahead)
-                .inspect_err(|_| self.note_usage_seat(&targets, login, model)),
-            None => Ok(()),
-        };
-        // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
-        // 止めるときは作業フォルダを用意しない。
-        let asked_model = model.clone();
-        let (model, lowered_from, once) =
-            match self.budget_gate(role, &targets, model, source, by, &limited)? {
-                super::budget_policy::Gate::Start {
-                    model,
-                    lowered_from,
-                    once,
-                } => (model, lowered_from, once),
-                super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+        // 最後に利用枠で断ったときの、アカウントとモデル。
+        let seat = RefCell::new(None);
+        // 動かすホストとモデルが決まったあとの、アカウント・利用枠・予算の確かめ。
+        let settle = |remote: Option<&RemoteHost>, model: String, source: ModelSource| {
+            // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
+            // 使えない間は予算の判断待ちも出さないよう、予算より先に見る。
+            let account = |model: &str| self.work_account(role, &targets, remote, model, by);
+            let picked = account(&model)?;
+            // 枠が切れている間は、Deck と bot の新しい作業を始めない（#484）。利用者が始めるものは止めない。
+            let login = match (role, by) {
+                (SessionRole::Work, StartedBy::Bot) => {
+                    self.held_login(&targets, picked.as_ref(), remote)?
+                }
+                _ => None,
             };
-        // 予算でモデルを下げたら、そのモデルの枠（Sonnet だけ、など）で選び直す（#683）。
-        let account = if model == asked_model {
-            picked
-        } else {
-            account(&model)?
+            let limited = |model: &str| match &login {
+                Some(login) => self.refuse_on_limit(login, model, ahead).inspect_err(|_| {
+                    seat.replace(Some((login.clone(), model.to_owned())));
+                }),
+                None => Ok(()),
+            };
+            // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
+            // 止めるときは作業フォルダを用意しない。
+            let asked_model = model.clone();
+            let (model, lowered_from, once) =
+                match self.budget_gate(role, &targets, model, source, by, &limited)? {
+                    super::budget_policy::Gate::Start {
+                        model,
+                        lowered_from,
+                        once,
+                    } => (model, lowered_from, once),
+                    super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+                };
+            // 予算でモデルを下げたら、そのモデルの枠（Sonnet だけ、など）で選び直す（#683）。
+            let account = if model == asked_model {
+                picked
+            } else {
+                account(&model)?
+            };
+            Ok((model, lowered_from, once, login, account))
         };
-        let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
+        // ログインの利用枠が切れていたホストと、その断り（いちばん早く戻るもの）。
+        let mut spent: Vec<HostId> = Vec::new();
+        let mut refused: Option<(Timestamp, ApiError)> = None;
+        // そのときに待つことになる枠。同じ枠を待つ作業を、あとの頼みが追い越さないように覚える。
+        let mut waited = WaitedSeats::default();
+        let wait = |limit: ApiError, waited: &WaitedSeats| {
+            self.note_usage_seats(&targets, waited);
+            limit
+        };
+        // 前に選び直したとき、作業フォルダを用意できなかったホスト。選び直すときだけ外す。
+        let without_folder = self.devices.without_folder(primary, self.clock.now());
+        // ほかの作業のフォルダを用意できなかったばかりの端末も、この回の見回りの間は外す。
+        let mut skipped = self.devices.without_folder_this_round();
+        skipped.retain(|host| !without_folder.contains(host));
+        let (host, data, remote, harness, source, (model, lowered_from, once, login, account)) = loop {
+            // 作業用のセッションは、企画で決めた PC（決めていなければ、空きを見て選んだホスト）で動かし、
+            // 作業フォルダは企画で決めたデータの PC に置く。
+            let (run, data) = match role {
+                SessionRole::Work => {
+                    let except = match spent.is_empty() {
+                        true => Vec::new(),
+                        false => [&spent[..], &without_folder[..], &skipped[..]].concat(),
+                    };
+                    let plan = match self.place_work(&state, chosen_for, primary, asked, &except) {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            let Some((_, limit)) = refused else {
+                                return Err(error);
+                            };
+                            // 残りのホストには置けないので、枠が戻るのを待つ。
+                            waited.host = is_busy_refusal(&error.message) || !skipped.is_empty();
+                            return Err(wait(limit, &waited));
+                        }
+                    };
+                    let find =
+                        |host: Option<HostId>| host.and_then(|host| self.devices.find(&host));
+                    (find(plan.run), find(plan.data))
+                }
+                _ => (None, None),
+            };
+            let host = run.map_or_else(|| self.devices.service_host(), |device| &device.id);
+            // 外したホストがまた返るのは、頼みか企画でホストが決まっているとき。選び直さない。
+            if spent.contains(host)
+                && let Some((_, limit)) = refused
+            {
+                return Err(wait(limit, &waited));
+            }
+            let remote = run.and_then(DeviceSettings::remote_host);
+            // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
+            let harness = self.work_harness(role, remote.is_some(), &targets)?;
+            // モデルを決めた層も一緒に残す（#613。振り分けの提案は手で決めた層を上書きしない）。
+            let by_harness = harness.as_ref().and_then(|h| h.harness.work_model.clone());
+            let (model, source) = [
+                (own.model.clone(), ModelSource::Request),
+                (track_model.clone(), ModelSource::Track),
+                (project.model.clone(), ModelSource::Project),
+                (by_harness, ModelSource::Harness),
+            ]
+            .into_iter()
+            .find_map(|(model, source)| model.map(|model| (model, source)))
+            .unwrap_or_else(|| (fallback.model.clone(), ModelSource::RoleDefault));
+            let open = match spent.is_empty() {
+                true => Ok(()),
+                false => self.refuse_other_login_on_limit(&targets, host, &model),
+            };
+            let error = match open.and_then(|()| settle(remote.as_ref(), model, source)) {
+                Ok(settled) => break (host, data, remote, harness, source, settled),
+                Err(error) => error,
+            };
+            let Some(back) = limit_refusal_until(&error.message) else {
+                return Err(error);
+            };
+            waited.seats.extend(seat.take());
+            let sooner = refused.take().filter(|(soonest, _)| *soonest <= back);
+            let limit = sooner.unwrap_or((back, error));
+            // このホストを除いて、既定のログインに枠のある別のホストを選び直す（#1823）。
+            if !self.uses_default_login(&targets)?
+                || self.conversation_stays_on(&state, primary, host)
+            {
+                return Err(wait(limit.1, &waited));
+            }
+            refused = Some(limit);
+            spent.push(host.clone());
+        };
+        let defaults = harness.as_ref().map(|h| &h.harness);
+        let folder = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
             Some((remote, device)) => {
                 let hint = WorkHint {
                     guarded: &[],
@@ -904,10 +970,30 @@ impl Service {
                 };
                 (remote.workspaces)(role, primary, hint).map_err(|reason| {
                     conflict(format!("{DEVICE_FOLDER}（{}）: {reason}", device.name))
-                })?
+                })
             }
-            None => self.folder_here(role, primary, hint)?,
+            None => self.folder_here(role, primary, hint),
         };
+        let cwd = match (folder, refused) {
+            (Ok(cwd), _) => cwd,
+            // 選び直したホストで始められないだけなので、枠が戻るのを待つ。フォルダのわけで断ると、待つのをやめてしまう。
+            (Err(error), Some((_, limit))) => {
+                self.devices.note_no_folder(host, primary, self.clock.now());
+                eprintln!(
+                    "deck-service: 利用枠が切れていない {} で作業を始められないので、枠が戻るのを待つ: {}",
+                    host.0, error.message
+                );
+                return Err(wait(limit, &waited));
+            }
+            (Err(error), None) => return Err(error),
+        };
+        if !spent.is_empty() {
+            let spent: Vec<&str> = spent.iter().map(|host| host.0.as_str()).collect();
+            eprintln!(
+                "deck-service: {} のログインの利用枠が切れているので、別の端末で作業を始める",
+                spent.join("・")
+            );
+        }
         // 前の会話の失敗のわけを、次の会話に渡す。利用者が始めるものは、利用者の書いた指示だけで始める。
         let failures = match (role, by) {
             (SessionRole::Work, StartedBy::Bot) if !continues => self.past_failures(&targets),
