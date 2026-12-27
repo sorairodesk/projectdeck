@@ -835,11 +835,20 @@ async function main() {
     async "会話を出している画面から別の会話へ移っても、例外が出ない"() {
       const OTHER = "5a3e1c20-0000-4000-8000-000000000070";
       const BOT = "5a3e1c20-0000-4000-8000-000000000099";
-      const go = async (at, hash, label) => {
+      // 会話ごとに違う文にし、移った先の会話が出たことまで見る。
+      const said = (session) => `直しました（${session.slice(-2)}）`;
+      const go = async (at, hash, label, session) => {
         await at.page.evaluate((to) => { location.hash = to; }, hash);
-        await at.page.getByRole("list", { name: label, exact: true }).getByText("直しました").waitFor();
+        await at.page.getByRole("list", { name: label, exact: true }).getByText(said(session)).waitFor();
         await at.page.waitForTimeout(500);
       };
+      // 起動したばかりの見本のサーバーには、企画の bot がない。
+      const made = await fetch(`${api}/v2/coordinators`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: "shop" }),
+      });
+      assert.ok(made.ok, await made.text());
       for (const mode of ["normal", "saver"]) {
         const at = await open({ at: "#/", mode });
         // 看板の右に bot の欄が並ぶ幅。
@@ -850,7 +859,7 @@ async function main() {
           const say = (seq, role, ...blocks) => ({ session, seq, role, blocks, at: "2026-12-24T00:00:00Z" });
           const text = (words) => ({ kind: "text", data: { text: words } });
           const use = (n) => ({ kind: "tool_use", data: { block_id: `u${n}`, tool_use_id: `t${n}`, name: "Bash", input_preview: "ls" } });
-          const messages = [say(1, "user", text("直してください")), say(2, "assistant", use(1)), say(3, "assistant", use(2)), say(4, "assistant", text("直しました"))];
+          const messages = [say(1, "user", text("直してください")), say(2, "assistant", use(1)), say(3, "assistant", use(2)), say(4, "assistant", text(said(session)))];
           return route.fulfill({ json: { session, messages, has_more: false } });
         });
         // 見本の bot には会話がないので、1つあることにする。
@@ -861,17 +870,17 @@ async function main() {
           await route.fulfill({ response, json: detail });
         });
         const steps = [
-          ["#/projects/shop", "bot との会話"],
-          [`#/sessions/${SESSION}`, "会話"],
-          [`#/sessions/${OTHER}`, "会話"],
-          [`#/sessions/${SESSION}`, "会話"],
-          ["#/projects/shop/dot", "bot との会話"],
-          [`#/sessions/${OTHER}`, "会話"],
+          ["#/projects/shop", "bot との会話", BOT],
+          [`#/sessions/${SESSION}`, "会話", SESSION],
+          [`#/sessions/${OTHER}`, "会話", OTHER],
+          [`#/sessions/${SESSION}`, "会話", SESSION],
+          ["#/projects/shop/dot", "bot との会話", BOT],
+          [`#/sessions/${OTHER}`, "会話", OTHER],
         ];
         const seen = [];
-        for (const [hash, label] of steps) {
+        for (const [hash, label, session] of steps) {
           const before = at.errors.length;
-          await go(at, hash, label);
+          await go(at, hash, label, session);
           seen.push(`${hash}: ${at.errors.length - before}`);
         }
         assert.deepEqual(seen, steps.map(([hash]) => `${hash}: 0`), `通信のモード ${mode}`);
