@@ -16,7 +16,9 @@
 //!   ときに止める。検査は名前でしか比べないので、1つの job で lint とテストをまとめて走らせる
 //!   リポジトリでは、別の理由で落ちても同じ検査に見える。
 //! - 最初の失敗の知らせから、上限（設定の `fix_loop_max_minutes`、既定 [`DEFAULT_MAX_MINUTES`]）分を
-//!   過ぎてから、また新しい head が落ちた。時刻はサービスの時計（[`crate::Clock`]）で測る。
+//!   過ぎてから、また新しい head が落ちた。時刻はサービスの時計（[`crate::Clock`]）で測る。直しを進められない間は
+//!   数えない：書いている会話が利用枠の戻りを待つ間、bot の停止中（#2163）、作業の採用を取り消している間
+//!   （#1797）、今の head の検査が走らないままの間（#1979）は待った分を差し引き、作業フォルダの守りの間（#90）は守りが解けてから測り直す。
 //!
 //! 落ちた検査がなく、走らなかった検査（始められなかった・承認待ち・古くなった）だけなら、コードの失敗ではない。
 //! 「直して」とは頼まず、わけを確かめるよう1回だけ知らせ、回数にも時間にも数えない（#1979）。そのあと同じ head の検査が
@@ -255,7 +257,7 @@ pub(crate) struct PrLoop {
     /// 送った（送ることにした）直しの知らせの回数。
     #[serde(default)]
     pub rounds: u32,
-    /// 最初の失敗の知らせの時刻（Unix 秒）。
+    /// 最初の失敗の知らせの時刻（Unix 秒）。直しを進められない間があれば、待った分だけ後ろにずらす。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_at: Option<i64>,
     /// 最後に扱った落ちた head。
@@ -283,6 +285,9 @@ pub(crate) struct PrLoop {
     /// 走らなかった検査だけだと知らせた head（回数には数えていない）。検査が走って落ちたら、知らせ直す。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_run: Option<String>,
+    /// `not_run` を知らせた時刻（Unix 秒）。同じ head でもう一度知らせるときに、前の知らせと見分ける。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run_at: Option<i64>,
     /// 最後の head の検査を最後に読みに行った時刻（Unix 秒）。ファイルには残さない。
     #[serde(skip)]
     pub checks_read_at: Option<i64>,
@@ -357,6 +362,7 @@ impl PrLoop {
         self.timed_out.clear();
         self.cancelled.clear();
         self.not_run = None;
+        self.not_run_at = None;
         self.checks_read_at = None;
         if !reasons.is_empty() {
             self.stop = Some(LoopStop {
@@ -379,6 +385,11 @@ impl PrLoop {
             && self.last_head.as_deref() == Some(head)
             && self.last_failed.is_none()
             && self.reread_due(now, CHECKS_REREAD_SECS)
+    }
+
+    /// `secs` 秒の間、直しを進められなかった。直しの時間の上限から差し引く。`now` は Unix 秒。
+    pub(crate) fn wait(&mut self, secs: i64, now: i64) {
+        self.first_at = self.first_at.map(|at| at.saturating_add(secs).min(now));
     }
 
     fn reread_due(&self, now: i64, secs: i64) -> bool {
@@ -616,7 +627,8 @@ pub(crate) enum FixGo {
     /// 送る。本文に足す文と、何回目の知らせか（送信の再送の鍵に入れる）。
     Tell { extra: String, round: u32 },
     /// 検査が走らなかったことを、代わりにこの文で送る。回数には数えない。
-    NotRun(String),
+    /// `at` は、その head で初めて知らせた時刻（送信の再送の鍵に入れる）。
+    NotRun { text: String, at: i64 },
     /// 送らない。
     Skip,
 }
@@ -672,8 +684,10 @@ impl Service {
     /// - 止めた PR の判断待ちで利用者が「続けさせる」を選んでいれば、数え直して今の失敗をもう一度
     ///   知らせるようにする。判断待ちを開けなかった止めは、開き直す。
     /// - 検査が出そろわないうちに知らせた head は、検査を読み直し、出そろったら前の head と比べる。
-    /// - 作業フォルダの守りで作業を起こせない間（#90）、作業の採用を取り消している間（#1797）、今の head の検査が
-    ///   走らないままの間（#1979）は、直しの時間の上限を数えない。そのあとに失敗を知らせるときから測り直す。
+    /// - 書いている会話が利用枠の戻りを待つ間（#2163）、作業の採用を取り消している間（#1797）、今の head の検査が走らない
+    ///   ままの間（#1979）は、直しの時間の上限から差し引く。
+    /// - 作業フォルダの守りで作業を起こせない間（#90）は、直しの時間の上限を数えない。解けたあとに失敗を知らせるとき
+    ///   から測り直す。
     /// - どの記録からも指されていない、開いている止めの判断待ちは失効させる。
     /// - 外した企画の PR は、足し直すまで記録も判断待ちもそのままにして、検査も読まない（#419）。
     ///
@@ -686,7 +700,7 @@ impl Service {
         let mut close: Vec<String> = Vec::new();
         let mut reopen: Vec<GitHubItem> = Vec::new();
         let mut reread: Vec<(GitHubItem, String)> = Vec::new();
-        let mut waiting = self.guarded_prs(state, prs.values().map(|pr| &pr.item));
+        let guarded = self.guarded_prs(state, prs.values().map(|pr| &pr.item));
         // 採用の記録は保存から読むので、直しの記録のある PR だけを見る。
         let recorded: Vec<&GitHubItem> = {
             let memory = lock(&self.pr_notices);
@@ -695,10 +709,14 @@ impl Service {
                 .filter(|(key, _)| memory.loops().contains_key(*key));
             recorded.map(|(_, pr)| &pr.item).collect()
         };
-        waiting.extend(self.withdrawn_prs(state, recorded.into_iter()));
+        let waiting = self.waiting_prs(state, recorded.into_iter());
         let mut rerun: Vec<(GitHubItem, String)> = Vec::new();
         {
             let mut memory = lock(&self.pr_notices);
+            memory.pass_time(secs, |key, record| {
+                let not_run = |pr: &OpenPr| record.waits_for_run(pr.head.as_deref(), pr.ci);
+                waiting.contains(key) || prs.get(key).is_some_and(not_run)
+            });
             let keys: Vec<String> = memory.loops().keys().cloned().collect();
             for key in keys.into_iter().filter(|key| !paused.contains(key)) {
                 let pr = prs.get(&key);
@@ -722,7 +740,7 @@ impl Service {
                 let (Some(pr), Some(record)) = (pr, memory.loops_mut().get_mut(&key)) else {
                     continue;
                 };
-                if waiting.contains(&key) || record.waits_for_run(pr.head.as_deref(), pr.ci) {
+                if guarded.contains(&key) {
                     record.first_at = None;
                 }
                 match &record.stop {
@@ -783,6 +801,7 @@ impl Service {
             };
             let told = record.clone();
             record.not_run = None;
+            record.not_run_at = None;
             memory.forget_not_run(&key, &told);
         }
         for (pr, head) in reread {
@@ -890,14 +909,18 @@ impl Service {
             && !results.not_run.is_empty()
         {
             let mut memory = lock(&self.pr_notices);
+            memory.forget_older_not_run(&key, head);
             let record = memory.loops_mut().entry(key).or_default();
             record.not_run = Some(head.to_owned());
+            let at = *record.not_run_at.get_or_insert(now.unix_secs());
             record.checks_read_at = Some(now.unix_secs());
-            return FixGo::NotRun(not_run_text(pr, head, &results.not_run));
+            let text = not_run_text(pr, head, &results.not_run);
+            return FixGo::NotRun { text, at };
         }
         let failed = results.clone().and_then(CheckResults::settled);
         let (step, shown, endings) = {
             let mut memory = lock(&self.pr_notices);
+            memory.forget_older_not_run(&key, head);
             let record = memory.loops_mut().entry(key).or_default();
             let step = record.on_failure(head, failed, now.unix_secs(), &settings);
             if let Some(results) = results.filter(|_| step != Step::Quiet) {

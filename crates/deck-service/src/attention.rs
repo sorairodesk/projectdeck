@@ -436,9 +436,9 @@ fn dot_write_impact(input: &Map<String, Value>) -> ActionImpact {
             let target = repo(pr.and_then(|p| p.get("repo")))
                 .zip(pr.and_then(|p| p.get("number")).and_then(Value::as_u64))
                 .map_or_else(|| "PR".into(), |(repo, number)| format!("{repo}#{number}"));
-            impact
-                .destinations
-                .push(format!("GitHub の {target} をマージして本番に入れる"));
+            impact.destinations.push(format!(
+                "GitHub の {target} を、マージキューの merge 先に merge する"
+            ));
         }
         _ => {}
     }

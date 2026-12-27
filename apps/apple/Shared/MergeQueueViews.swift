@@ -92,7 +92,7 @@ struct EnqueueTarget: Identifiable, Equatable {
 }
 
 extension View {
-    /// 「キューに入れる」の確認。入れると merge と本番投入まで進むので、必ず確かめてから入れる。
+    /// 「キューに入れる」の確認。入れると merge まで進むので、必ず確かめてから入れる。
     func enqueueConfirmation(_ target: Binding<EnqueueTarget?>, model: DeckModel) -> some View {
         confirmationDialog(
             target.wrappedValue.map { "#\($0.pr.number) をマージキューに入れますか" } ?? "",
@@ -105,7 +105,7 @@ extension View {
             }
             Button("やめる", role: .cancel) {}
         } message: { item in
-            Text("「\(item.title)」の PR を入れると、順番が来て CI が通ったら develop に merge し、本番にも入れます。")
+            Text("「\(item.title)」の PR を入れると、検査が通ったときに、マージキューの merge 先に merge されます。")
         }
     }
 }

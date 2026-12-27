@@ -337,7 +337,7 @@ impl Service {
         )
     }
 
-    /// PR をキューに入れる。キューに入れることが、develop への merge と本番投入の承認になる。
+    /// PR をキューに入れる。キューに入れることが、merge 先への merge の承認になる。本番へ入れるのはキューの外。
     pub fn enqueue_pr(&self, request: EnqueuePrRequest) -> Result<MergeQueueEntry, ApiError> {
         let print = Self::fingerprint(MergeQueueRoute::EnqueuePr, "", &request);
         let _queue = lock(&self.queue_lock);

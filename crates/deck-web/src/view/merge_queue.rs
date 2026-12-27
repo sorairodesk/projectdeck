@@ -1,10 +1,10 @@
 //! 企画のマージキュー。待っている件を外せ、merge したあとと終わった件も出す。並びは Actions のキューが
-//! ラベルを付けた順に決めるので、ここでは変えない。カードの「キューに入れる」も置く。表示はサービスの出来事（状態の取り直し）で変わる。
+//! ラベルを付けた順に決めるので、ここでは変えない。カードの「キューに入れる」「キューから外す」も置く。表示はサービスの出来事（状態の取り直し）で変わる。
 
-use deck_api::{GitHubItem, ProjectId, REVIEW_SCORES_DAYS};
+use deck_api::{ProjectId, REVIEW_SCORES_DAYS};
 use leptos::prelude::*;
 
-use crate::cards::{self, QueueLine, ReviewLine};
+use crate::cards::{self, QueueLine, QueueMove, ReviewLine};
 use crate::client;
 use crate::markdown::safe_external;
 use crate::review_scores::{self, ScoreRow};
@@ -301,39 +301,79 @@ fn QueueRow(
     }
 }
 
-/// カードの「キューに入れる」。入れると Actions のキューが CI のあと merge し、本番にも入るので、確かめてから入れる。
+/// カードの「キューに入れる」と「キューから外す」。どちらも、起きることを言って確かめてから行う。
+///
+/// 焦点がカードの外へ出ると操作の欄ごと隠れるので、焦点を失わないようにする：押したボタンは消さずに「やめる」に
+/// 替え、送っている間も `disabled` にしない。断られたら確かめたままにして、そこからやり直せる。カードの中身が変わって
+/// カードごと描き直されたときは、確かめもわけも初めに戻る。
 #[component]
-pub fn EnqueueButton(project: ProjectId, pr: GitHubItem) -> impl IntoView {
+pub fn QueueMoveButton(project: ProjectId, act: QueueMove) -> impl IntoView {
     let asking = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let number = pr.number().0;
+    let number = match &act {
+        QueueMove::Enqueue(pr) => pr.number().0,
+        QueueMove::Remove(_, number) => *number,
+    };
+    let (ui, open, what, go) = match &act {
+        QueueMove::Enqueue(_) => (
+            "enqueue",
+            "キューに入れる",
+            format!(
+                "#{number} を入れると、検査が通ったときに、マージキューの merge 先に merge されます。"
+            ),
+            "入れる",
+        ),
+        QueueMove::Remove(..) => (
+            "dequeue",
+            "キューから外す",
+            format!(
+                "#{number} を外すと、今の変更は自動では入りません。新しい push があると、また入ることがあります。止めておくなら、GitHub で hold ラベルを付けます。"
+            ),
+            "外す",
+        ),
+    };
     let confirm = move |_| {
-        let (project, pr) = (project.clone(), pr.clone());
+        if busy.get_untracked() {
+            return;
+        }
+        let (project, act) = (project.clone(), act.clone());
         run(busy, error, async move {
-            let result = client::enqueue_pr(&project, &pr)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("キューに入れられません：{e}"));
-            asking.try_set(false);
-            result
+            let result = match &act {
+                QueueMove::Enqueue(pr) => client::enqueue_pr(&project, pr).await,
+                QueueMove::Remove(entry, _) => client::remove_merge_queue_entry(entry).await,
+            };
+            match result {
+                Ok(_) => {
+                    asking.try_set(false);
+                    Ok(())
+                }
+                Err(e) => Err(match &act {
+                    QueueMove::Enqueue(_) => format!("キューに入れられません：{e}"),
+                    QueueMove::Remove(..) => format!("キューから外せません：{e}"),
+                }),
+            }
         });
     };
+    let toggle = move |_| {
+        if !busy.get_untracked() {
+            error.set(None);
+            asking.update(|asking| *asking = !*asking);
+        }
+    };
+    let held = move || busy.get().then_some("true");
+    // 確かめの文は、「やめる」（開いたときに焦点がある）と行うボタンの説明としても読み上げる。
+    let ask = StoredValue::new(format!("{ui}-ask-{}", number));
+    let described = move || asking.get().then(|| ask.get_value());
     view! {
-        <span class="actions" data-ui="enqueue">
-            {move || if asking.get() {
-                view! {
-                    <span class="weak">{format!("#{number} を入れると、Actions のキューが CI を通して merge し、本番にも入る")}</span>
-                    <button type="button" disabled=move || busy.get() on:click=click_fn(confirm.clone())>"入れる"</button>
-                    <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| asking.set(false))>"やめる"</button>
-                }
-                .into_any()
-            } else {
-                view! {
-                    <button type="button" on:click=click_fn(move |_| asking.set(true))>"キューに入れる"</button>
-                }
-                .into_any()
-            }}
+        <span class="actions queue-move" data-ui=ui>
+            {move || asking.get().then(|| view! {
+                <span class="weak queue-move-ask" id=ask.get_value()>{what.clone()}</span>
+                <button type="button" aria-disabled=held aria-describedby=ask.get_value() on:click=click_fn(confirm.clone())>{go}</button>
+            })}
+            <button type="button" aria-disabled=held aria-describedby=described on:click=click_fn(toggle)>
+                {move || if asking.get() { "やめる" } else { open }}
+            </button>
         </span>
         {move || error.get().map(|e| view! { <Notice kind=NoticeKind::Error>{e}</Notice> })}
     }

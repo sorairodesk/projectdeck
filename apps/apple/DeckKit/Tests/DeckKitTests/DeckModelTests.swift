@@ -139,10 +139,13 @@ final class DeckModelTests: XCTestCase {
         let withoutBlock = await model.fullInput(of: item(block: nil))
         XCTAssertNil(withoutBlock)
         XCTAssertTrue(transport.requests.isEmpty)
+        XCTAssertEqual(model.lateAllows, [])
 
         let fetched = await model.fullInput(of: item(block: "b"))
         XCTAssertEqual(fetched, "echo 1234567890 && rm x")
         XCTAssertEqual(transport.requests.first?.url?.path, "/v2/sessions/s/blocks/b")
+        // 読めて出た「許可」は、少しの間押せない。
+        XCTAssertEqual(model.lateAllows, ["a"])
 
         let failed = await model.fullInput(of: item(block: "b"))
         XCTAssertNil(failed)

@@ -16,6 +16,10 @@
 .queue-band-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-band-head .chip { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-band-open { flex: none; margin-left: auto; white-space: nowrap; font-size: var(--text-sm); color: var(--link); }
+/* カードの「キューに入れる」「キューから外す」。確かめの文は、ボタンの上に1行で出す */
+.queue-move { align-items: center; }
+.queue-move-ask { flex-basis: 100%; }
+.queue-move button[aria-disabled="true"] { opacity: 0.6; cursor: default; }
 .queue-band .queue-lines { margin: 0; padding: var(--space-2) var(--space-5) var(--space-5); }
 
 
