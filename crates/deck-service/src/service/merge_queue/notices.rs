@@ -307,8 +307,12 @@ pub(super) fn declined_reviews(state: &StoredState) -> Vec<(String, &PrReview)> 
     state
         .pr_reviews
         .iter()
-        .filter(|review| review.state == PrReviewState::Declined)
-        .map(|review| {
+        // 閉じて開き直した PR の、閉じる前の判断も回数に入れる（同じ鍵だと、知らせ済みになる）。
+        .filter(|r| {
+            r.state == PrReviewState::Declined
+                || (r.state == PrReviewState::Closed && r.review.is_some())
+        })
+        .filter_map(|review| {
             let first = format!(
                 "review-declined:{}:{}",
                 repo_key(&review.pr),
@@ -320,7 +324,7 @@ pub(super) fn declined_reviews(state: &StoredState) -> Vec<(String, &PrReview)> 
                 1 => first,
                 n => format!("{first}:{n}"),
             };
-            (key, review)
+            (review.state == PrReviewState::Declined).then_some((key, review))
         })
         .collect()
 }
@@ -346,13 +350,13 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
             target: NoticeTarget::Pr(review.pr.clone()),
             text: format!(
                 "{PR_NOTICE}PR #{}（head {}）は、独立レビューで差し戻されました。下の <reason> の直す点を\
-                 確かめて直し、push してください。題か本文だけを直せばよいものなら、push は要りません（Deck が\
-                 同じ head を読み直します）。<reason> に\
+                 確かめて直し、push してください。{}。<reason> に\
                  「再現:」があれば、先にそのテストを足して（コマンドなら動かして）今のコードで失敗することを\
                  確かめてから直してください。再現しなければ直さずに、そのことと試した結果を PR の本文に書いて\
                  ください。\n\n{}",
                 review.pr.number().0,
                 short(&review.head_sha),
+                super::reread::text_note(&state.pr_reviews, review),
                 data_block(&[
                     ("title", &clip(&review.title, TITLE_CHARS)),
                     ("reason", &clip(reason, REASON_CHARS)),
