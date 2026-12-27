@@ -82,6 +82,10 @@ pub struct MemoryStore {
     pub fail_event_reads: Arc<AtomicBool>,
     /// 鍵のない順番待ちの行の書き込みを失敗させる（保存の失敗の試験用、#1566）。複製とも共有する。
     pub fail_queue_writes: Arc<AtomicBool>,
+    /// 立てている間、発言を読めない（試験用、#1581）。複製とも共有する。
+    pub fail_message_reads: Arc<AtomicBool>,
+    /// [`DeckStore::messages`] が返した発言の数の合計（読み直していないかの試験用、#1581）。複製とも共有する。
+    pub messages_read: Arc<std::sync::atomic::AtomicUsize>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
@@ -91,8 +95,9 @@ pub struct MemoryStore {
     bot_docs: BTreeMap<(u8, String), String>,
     bot_reader_rule: Option<crate::BotReaderRule>,
     pressure: BTreeMap<ProjectId, deck_api::PressureRecord>,
+    /// 応答の控えと、書いた時刻。
     settings_responses:
-        BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
+        BTreeMap<(String, String, ProjectId, IdempotencyKey), (StoredSettingsResponse, Timestamp)>,
     pressure_audit: Vec<PressureAudit>,
     /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
     /// （確定の障害のテスト用。複製とも共有する）。
@@ -1069,7 +1074,7 @@ impl AttentionPressureStore for MemoryStore {
                 project.clone(),
                 key.clone(),
             ))
-            .cloned())
+            .map(|(saved, _)| saved.clone()))
     }
 
     fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError> {
@@ -1141,12 +1146,15 @@ impl AttentionPressureStore for MemoryStore {
         if let Some(saved) = commit.idempotency {
             self.settings_responses.insert(
                 (saved.principal, saved.route, saved.project, saved.key),
-                StoredSettingsResponse {
-                    fingerprint: saved.fingerprint,
-                    status: saved.status,
-                    headers: saved.headers,
-                    body: saved.body,
-                },
+                (
+                    StoredSettingsResponse {
+                        fingerprint: saved.fingerprint,
+                        status: saved.status,
+                        headers: saved.headers,
+                        body: saved.body,
+                    },
+                    commit.at,
+                ),
             );
         }
         if let Some(IdempotentResponse { key, response }) = commit.older_version_reply {
@@ -1163,6 +1171,14 @@ impl AttentionPressureStore for MemoryStore {
             .filter(|a| &a.project == project)
             .cloned()
             .collect())
+    }
+
+    fn prune_pressure(&mut self, before: Timestamp) -> Result<usize, StoreError> {
+        let kept = |store: &Self| store.settings_responses.len() + store.pressure_audit.len();
+        let count = kept(self);
+        self.settings_responses.retain(|_, (_, at)| *at >= before);
+        self.pressure_audit.retain(|audit| audit.at >= before);
+        Ok(count - kept(self))
     }
 }
 
@@ -1417,6 +1433,9 @@ impl DeckStore for MemoryStore {
         session: &SessionId,
         query: &MessagePageQuery,
     ) -> Result<MessagePage, StoreError> {
+        if self.fail_message_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("発言の読み取りに失敗（試験）".into()));
+        }
         let mut all: Vec<_> = self
             .messages
             .iter()
@@ -1436,6 +1455,8 @@ impl DeckStore for MemoryStore {
             let skip = all.len().saturating_sub(limit);
             (all[skip..].to_vec(), skip > 0)
         };
+        self.messages_read
+            .fetch_add(messages.len(), Ordering::SeqCst);
         Ok(MessagePage {
             session: session.clone(),
             messages,
