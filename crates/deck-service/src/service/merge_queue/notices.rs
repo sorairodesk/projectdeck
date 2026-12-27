@@ -527,12 +527,21 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
 
 /// PR が入っている Track。PR をつないだ Track か、PR の作業の Issue をつないだ Track。
 pub(super) fn track_of<'a>(state: &'a StoredState, pr: &GitHubItem) -> Option<&'a Track> {
+    tracks_with(state, pr).next()
+}
+
+/// [`track_of`] の、当たるものを全部返す形。
+fn tracks_with<'a>(
+    state: &'a StoredState,
+    pr: &GitHubItem,
+) -> impl Iterator<Item = &'a Track> + use<'a> {
     let issues: Vec<GitHubItem> = works_of_pr(state, pr)
         .map(|w| GitHubItem::new(w.repo.clone(), w.issue))
         .collect();
-    state.tracks.iter().find(|track| {
+    let pr = pr.clone();
+    state.tracks.iter().filter(move |track| {
         track.links.iter().any(|link| match &link.item {
-            TrackItem::Pr(item) => item == pr,
+            TrackItem::Pr(item) => *item == pr,
             TrackItem::Issue(item) => issues.contains(item),
             TrackItem::Doc(_) => false,
         })
@@ -1077,17 +1086,25 @@ impl Service {
                 }
             }
         };
-        let mut waiting: BTreeSet<SessionId> = current
+        let waiting: Vec<(&NoticeTarget, SessionId)> = current
             .iter()
             .filter(|n| !n.to_worker_dot && !memory.is_seen(&n.key))
             .filter(|n| !matches!(&n.target, NoticeTarget::Pr(pr) if pr_over(state, pr)))
             .filter(|n| n.fix.as_ref().is_none_or(told))
-            .filter_map(|n| pick_writer(&writers(state, &n.target)).map(|s| s.id.clone()))
-            .filter(|id| tracks_of(state, id).contains(track))
+            .filter_map(|n| {
+                let writer = pick_writer(&writers(state, &n.target))?;
+                Some((&n.target, writer.id.clone()))
+            })
+            .filter(|(_, id)| tracks_of(state, id).contains(track))
             .collect();
         drop(memory);
-        waiting.retain(|id| !self.adoption_withdrawn(state, id));
-        waiting
+        let mut found = BTreeSet::new();
+        for (target, id) in waiting {
+            if !found.contains(&id) && !self.target_withdrawn(state, target) {
+                found.insert(id);
+            }
+        }
+        found
     }
 
     /// 新しい PR の節目を、書いている作業セッションか企画の dot に知らせる。`runtime`・`inner`・
@@ -1402,8 +1419,17 @@ impl Service {
     }
 
     /// 知らせる作業の採用を、始めたあとで利用者が取り消したか。書いているセッションがいなければ dot に「直しが要るなら
-    /// 頼んで」と回すことになるので、終わったセッションで見る。`inner` と `pr_notices` を持たずに呼ぶ。
+    /// 頼んで」と回すことになるので、終わったセッションで見る。セッションはほかの Track も受け持つことがあるので、
+    /// 知らせる作業の Track が採用されたままなら、取り消していない。`inner` と `pr_notices` を持たずに呼ぶ。
     fn target_withdrawn(&self, state: &StoredState, target: &NoticeTarget) -> bool {
+        let kept = |track: &Track| track.column != Column::Idea;
+        let adopted = match target {
+            NoticeTarget::Pr(pr) => tracks_with(state, pr).any(kept),
+            NoticeTarget::Track(id) => state.tracks.iter().any(|t| &t.id == id && kept(t)),
+        };
+        if adopted {
+            return false;
+        }
         match pick_writer(&writers(state, target)) {
             Some(session) => self.adoption_withdrawn(state, &session.id),
             None => bound_sessions(state, target)
@@ -1423,6 +1449,17 @@ impl Service {
     fn target_drains(&self, state: &StoredState, target: &NoticeTarget) -> bool {
         self.draining()
             && pick_writer(&writers(state, target)).is_some_and(|s| s.provider == Provider::Codex)
+    }
+
+    /// `prs` のうち、作業の採用を取り消したもの（[`Service::target_withdrawn`]）の鍵。
+    pub(in crate::service) fn withdrawn_prs<'a>(
+        &self,
+        state: &StoredState,
+        prs: impl Iterator<Item = &'a GitHubItem>,
+    ) -> HashSet<String> {
+        prs.filter(|pr| self.target_withdrawn(state, &NoticeTarget::Pr((*pr).clone())))
+            .map(repo_key)
+            .collect()
     }
 
     /// `prs` のうち、書く作業が作業フォルダの守りで起こせないもの（[`Service::target_guarded`]）の鍵。

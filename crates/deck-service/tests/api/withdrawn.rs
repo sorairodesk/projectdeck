@@ -148,6 +148,64 @@ async fn pr_notices_wait_while_the_adoption_is_withdrawn() {
     }
 }
 
+/// 会話が受け持つ別の Track を Idea に戻しても、採用したままの Track の PR の知らせは届く（#1797）。
+#[tokio::test]
+async fn a_withdrawn_track_does_not_hold_notices_of_another_track() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let id = working(&h, &app).await;
+    let other = card_of(&h.state().await, 2).track.id;
+    let request = BindingRequest {
+        binding: WorkBinding {
+            target: BindingTarget::Track(other.clone()),
+            session: id.clone(),
+        },
+        idempotency_key: key("both"),
+    };
+    let _: WorkBinding = read(h.post("/v2/bindings", &request).await).await;
+    show_pr(&h, 1, 7, PrState::Open);
+    h.service.advance_merge_queue().unwrap();
+    h.advance(5);
+    move_to(&h, &other, Column::Idea, "away").await;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    ci_failed(&h, "aaaaaaa111");
+    notice_rounds(&h);
+    assert_eq!(told(&h, "の CI が落ちました"), 1);
+}
+
+/// 見送ってしまった作業も同じく待ち、戻すと届く。待つ間は、直しの制限時間（120分）を数えない（#1797）。
+#[tokio::test]
+async fn a_declined_work_waits_without_using_up_the_time_to_fix() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let id = working(&h, &app).await;
+    show_pr(&h, 1, 7, PrState::Open);
+    h.service.advance_merge_queue().unwrap();
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    ci_failed(&h, "aaaaaaa111");
+    notice_rounds(&h);
+    let heard = || told(&h, "の CI が落ちました");
+    assert_eq!(heard(), 1);
+    h.advance(5);
+    let track = first_track(&h).await;
+    move_to(&h, &track, Column::Idea, "away").await;
+    let mut kept = card_of(&h.state().await, 1).track;
+    let mut away = kept.clone();
+    away.archived_at = Some(h.clock.now());
+    h.emit(vec![DeckEvent::TrackUpdated(away)]);
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    ci_failed(&h, "bbbbbbb111");
+    notice_rounds(&h);
+    h.advance(3 * 3600);
+    notice_rounds(&h);
+    assert_eq!(heard(), 1);
+    kept.updated_at = h.clock.now();
+    h.emit(vec![DeckEvent::TrackUpdated(kept)]);
+    move_to(&h, &track, Column::InProgress, "back").await;
+    notice_rounds(&h);
+    assert_eq!(heard(), 2);
+    let open = h.state().await.attention;
+    assert!(!open.iter().any(|a| a.id.0.starts_with("fix-loop:")));
+}
+
 /// 採用を取り消した作業でも、PR の merge は bot に1回伝わる（#1797）。
 #[tokio::test]
 async fn a_merge_of_a_withdrawn_work_is_still_told_to_the_bot() {
