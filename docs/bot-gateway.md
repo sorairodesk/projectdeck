@@ -19,7 +19,7 @@ Deck の bot（統括 dot と、それが起こす作業のセッション）へ
 
 | 道具 | すること |
 |---|---|
-| `deck_state` | 企画と Track の一覧、判断待ちの数 |
+| `deck_state` | 企画と Track の一覧、判断待ちの数。様子をざっと見るだけなら `sections: ["overview"]`（下の「短い要約」） |
 | `deck_work` | 作業の状態 |
 | `list_dots` | bot（統括 dot）とその状態 |
 | `read_dot` | bot の会話を読む |
@@ -36,7 +36,38 @@ Deck の bot（統括 dot と、それが起こす作業のセッション）へ
 
 送る文は 16000 文字までです。窓口から bot へ届く文は頭に「【ほかのエージェントの窓口から】」と送り手の名前が付き、画面ではほかのエージェントからの知らせとして見えます。作業のセッションへ届く文は頭に「［Deck の窓口から：送り手］」が付きます。
 
+**短い要約（`deck_state` の `overview`、#1815）。** `sections` で名指ししたときだけ返します（省いたときの応答には入りません）。bot 側の `deck_state` も同じです。`project` で企画を絞れます。
+
+| 欄 | 中身 |
+|---|---|
+| `columns` | Track の列ごとの件数（`idea`・`todo`・`in_progress`・`preview`・`done`） |
+| `open_attention` | 開いている判断待ちの数。中身は `attention` の部分で読む |
+| `blocked` | 採用した Track のうち、今は始められないもの。`why` にわけが入る：`waiting_after`（終わっていない前の Track）、`waiting_lanes`（ほかの Track が使っている区画）、`start_wait`・`waiting_for_host`（ホストの空き・企画の上限・リポジトリの保護など）、`waiting_for_usage_limit`・`waiting_for_limit_until`（Claude の利用枠）、`stopped_after_failures`（失敗が続いて止めた）、`auto_start_failed`（自動の開始に失敗した。もう自動では始まらない） |
+| `ready` | 始められる Todo の Track。企画の設定によっては、始めるときに承認を挟む |
+| `bots_paused` | bot の停止中だけ `true`。`ready` のものも、再開するまで始められない |
+
+`blocked` と `ready` は優先度の高い順に 20 件までで、残りは `blocked_omitted`・`ready_omitted` に数だけ出ます。Todo でどちらにもない Track は、作業がもう動いているか、自動で始まるのを待っているか、bot の受け持ちの外の Track のあとに始めるか、クラウドで進めるか、企画を外したか手元の clone がないか、始める Issue がつながっていないものです。
+
+`deck_state`・`deck_work`・`read_dot`・`send_to_dot` に、知らない名前や違う形の引数を渡すと、実行せずに断り、違うところと、使える引数の名前と形を返します（#1816）。返ったとおりに直して呼び直します。bot 側の `deck_state`・`deck_work`・`read_session` も同じです。引数なしと `null` は、省いたのと同じに扱います。
+
 bot 側には `post_to_gateway`（`kind` は `question` か `report`、`text`、任意で `issue`）があり、窓口の受け箱に残します。受け箱は新しい 200 件まで残し、古いものから消えます。クラウドの MCP を設定していない Deck では、`post_to_gateway` は「窓口がない」と返し、bot は自分で決めて進めます。
+
+## 失敗の種類（`kind`）
+
+道具が失敗すると（`isError` が `true`）、文の後ろに `（kind: not_found）` のように種類が付きます（#2075）。窓口の道具も、bot の道具も同じです（作業のセッションが使う画面の道具には付きません）。文は変わることがあるので、やり直すかは `kind` で決めます。名前は `deck-cli` の[終わりの値](cli.md#終わりの値)の表と同じです。
+
+| `kind` | 起きること | 次にすること |
+|---|---|---|
+| `not_found` | 指したものか道具がない | ID と名前を確かめる |
+| `not_fetched` | Deck がまだ一度も取得できていない | 少し待って呼び直す |
+| `invalid` | 引数や値が正しくない | 文のとおりに直して呼び直す |
+| `forbidden` | 許されていないか、範囲の外なので判断待ちに回した | 同じ呼び出しを繰り返さない |
+| `conflict` | 今の状態と食い違う（もう閉じた、bot が停止中 など） | 読み直してから決める |
+| `upstream` | GitHub か Claude Code が失敗した | 少し待って呼び直す。書き込みは、できていないか先に確かめる |
+| `storage_full` | 保存先がいっぱい | 利用者に知らせる |
+| `internal` | Deck の中の失敗 | 続くなら利用者に知らせる |
+
+判断待ちの答えでは、さらに細かい `approval_kind` がその後ろに付くことがあります（[判断待ちに答える](#判断待ちに答えるread_attentionanswer_attention)）。
 
 ## セッションを追う（`list_sessions`・`read_events`）
 

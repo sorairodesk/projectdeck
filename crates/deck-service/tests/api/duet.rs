@@ -1,7 +1,11 @@
 use crate::common::*;
 
 /// 窓口の MCP の1件の要求。
-async fn duet_mcp(app: &Router, method: &str, params: serde_json::Value) -> serde_json::Value {
+pub(crate) async fn duet_mcp(
+    app: &Router,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let request = Request::post(DUET_MCP_PATH)
         .header(header::HOST, "127.0.0.1:5000")

@@ -24,6 +24,7 @@ use super::bot_send::BotSent;
 use super::charter::Verdict;
 use super::claude_account::UsageSeat;
 use super::decision_packs::DecidedBy;
+use super::deck_reports::similar;
 use super::start_queue::AllowedBy;
 use super::*;
 
@@ -250,6 +251,8 @@ struct CreateIssueArgs {
     body: String,
     idea: Option<IdeaId>,
     track: Option<TrackId>,
+    /// 題の似た Issue のうち、別の作業だと確かめた番号。
+    distinct_from: Option<Vec<u32>>,
 }
 
 #[derive(Deserialize)]
@@ -837,6 +840,25 @@ impl Service {
         })
     }
 
+    /// この頼みの Issue を、もう作り始めているか（同じ Idea か、同じ中身の頼み直し）。できた Issue 自身に似ていると
+    /// 言って止めると、結果の分からない作成を確かめられず、できた Issue も返せない。
+    fn issue_begun(&self, idea: Option<&IdeaId>, repo: &RepoRef, content: &IssueText) -> bool {
+        // `dot_create_issue` が Idea に残す文と同じ形。
+        let text = format!("{}\n\n{}", content.title, content.body);
+        let text: String = text.trim().chars().take(IDEA_TEXT_MAX_CHARS).collect();
+        let same = |other: &Idea| match idea {
+            Some(id) => &other.id == id,
+            None => {
+                let target = other.target.as_ref();
+                other.text == text.trim_end() && target.is_some_and(|t| same_repo(&t.repo, repo))
+            }
+        };
+        self.ideas().is_ok_and(|list| {
+            let mut begun = list.ideas.iter().filter(|i| i.state != IdeaState::Saved);
+            begun.any(same)
+        })
+    }
+
     /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
     /// 動かしたことは取り消さない。`runtime` と `inner` のロックを持たずに呼ぶ。
     fn post_move_reason(&self, write: &DotWrite, rev: Rev) {
@@ -1274,6 +1296,23 @@ impl Service {
                     }
                     None => None,
                 };
+                // 題の似た Issue があれば、作る前に番号と題を見せる（#969）。見るのは頼まれたときだけで、利用者が
+                // 許可したあとには聞き直さない。
+                let distinct = args.distinct_from.unwrap_or_default();
+                let begun = self.issue_begun(args.idea.as_ref(), &target.repo, &text);
+                let found = match begun {
+                    true => Vec::new(),
+                    false => {
+                        similar::issues(&state, &project, &target.repo, &text.title, &distinct)
+                    }
+                };
+                if !found.is_empty() {
+                    return Ok(Resolved::Unchanged(similar::reply(
+                        "似た Issue があるので、まだ作っていない。同じ作業なら作らず、その Issue の Track で進める。どれとも違うと確かめたときだけ、この返事の distinct_from をそのまま渡して出し直す（まだ見せていない似たものがあれば、もう一度見せる）。",
+                        &found,
+                        &distinct,
+                    )));
+                }
                 let place = format!("{}/{}", target.repo.owner, target.repo.name);
                 let ask = match track {
                     Some(track) => format!(

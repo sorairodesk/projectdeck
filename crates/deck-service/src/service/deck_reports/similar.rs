@@ -1,4 +1,5 @@
-//! 題の似た Issue を探す。
+//! 題の似た Issue を探す。Deck の不具合の報告（`report_deck_issue`）と、企画の Issue を作る `create_issue`（#969）が
+//! 使う。比べるのは Deck が取り込んでいる題なので、GitHub を読めないときも同じに働く。
 //!
 //! 題の文字の2つ組の重なり（Dice 係数）で比べる。形態素解析も埋め込みも使わない。短い題が長い題に
 //! 含まれるときのために、短いほうに対する重なりも見る。
@@ -8,12 +9,11 @@
 
 use std::collections::BTreeSet;
 
-use deck_api::{Column, WorkSummary};
+use deck_api::{Column, ProjectId, RepoRef, WorkSummary};
 use deck_store::StoredState;
 use serde_json::{Value, json};
 
 use super::super::dot_writes::same_repo;
-use super::DeckReports;
 use super::screen::compact;
 
 /// 似た Issue があったときの結果の `status`。
@@ -53,18 +53,19 @@ pub(super) fn close(a: &str, b: &str) -> bool {
     score(a, b) >= CLOSE
 }
 
-/// Deck のリポジトリの、題の似た Issue（似た順に3件まで。終わったものも含む）。外の人が書いた Issue の題は
-/// エージェントに見せないので入れない（#319）。
-pub(super) fn issues(
+/// 企画 `project` のリポジトリ `repo` の、題の似た Issue（似た順に3件まで。終わったものも含む）。外の人が書いた Issue の題は
+/// エージェントに見せないので入れない（#319）。`distinct` は、別のものだと確かめた番号。
+pub(in crate::service) fn issues(
     state: &StoredState,
-    reports: &DeckReports,
+    project: &ProjectId,
+    repo: &RepoRef,
     title: &str,
     distinct: &[u32],
 ) -> Vec<Value> {
     let mut found: Vec<(f64, &WorkSummary)> = state
         .works
         .iter()
-        .filter(|w| w.work.project == reports.project && same_repo(&w.work.repo, &reports.repo))
+        .filter(|w| &w.work.project == project && same_repo(&w.work.repo, repo))
         .filter(|w| w.outside_author.is_none() && !distinct.contains(&w.work.issue.0))
         .map(|w| (score(title, &w.title), w))
         .filter(|(score, _)| *score >= SIMILAR)
@@ -87,6 +88,18 @@ pub(super) fn issues(
             })
         })
         .collect()
+}
+
+/// 似た Issue を見せる返事。`distinct_from` に、出し直すときに渡す番号（前に確かめたものと、今回のもの）を入れる。
+/// 見せるのは一度に3件までなので、前の番号を落とすと同じものを見せ続けることになる。
+pub(in crate::service) fn reply(message: &str, found: &[Value], distinct: &[u32]) -> Value {
+    let shown = found.iter().filter_map(|issue| issue["number"].as_u64());
+    let next: BTreeSet<u64> = distinct
+        .iter()
+        .map(|n| u64::from(*n))
+        .chain(shown)
+        .collect();
+    json!({ "status": STATUS, "message": message, "similar": found, "distinct_from": next })
 }
 
 #[cfg(test)]

@@ -226,7 +226,7 @@ impl Service {
     }
 
     /// `repo` の作業を、bot の停止か保護で始められないわけ（#773）。
-    pub(super) fn gate_wait(&self, repo: &RepoRef) -> Option<StartWait> {
+    pub(crate) fn gate_wait(&self, repo: &RepoRef) -> Option<StartWait> {
         if self.bot.gate.allows(&BotTarget::repo(repo)) {
             return None;
         }

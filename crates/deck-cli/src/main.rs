@@ -949,9 +949,53 @@ fn finish(result: Result<(), CliError>) -> ExitCode {
     }
 }
 
+/// 終わりの値。台本が失敗の種類を見分けるのに使うので、決めた番号は変えない（一覧は docs/cli.md の
+/// 「終わりの値」）。1 は、API の失敗でないもの（送る前に今の状態を見て止めた、利用者がやめた など）。
 fn exit_code(error: &CliError) -> u8 {
+    use deck_api::ApiErrorKind::*;
     match error {
+        CliError::Rejected(_) => 1,
         CliError::Usage(_) => 2,
-        CliError::Unreachable(_) | CliError::Api(_) | CliError::Rejected(_) => 1,
+        CliError::Unreachable(_) => 3,
+        CliError::Api(error) => match error.kind {
+            NotFound => 4,
+            NotFetched => 5,
+            Invalid => 6,
+            Forbidden => 7,
+            Conflict => 8,
+            Upstream => 9,
+            StorageFull => 10,
+            Internal => 11,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{ApiError, ApiErrorKind};
+
+    use super::*;
+
+    /// 失敗の種類ごとの終わりの値。台本が見分けに使うので、変えない（#2075）。docs/cli.md の表と同じ。
+    const KINDS: [(ApiErrorKind, u8); 8] = [
+        (ApiErrorKind::NotFound, 4),
+        (ApiErrorKind::NotFetched, 5),
+        (ApiErrorKind::Invalid, 6),
+        (ApiErrorKind::Forbidden, 7),
+        (ApiErrorKind::Conflict, 8),
+        (ApiErrorKind::Upstream, 9),
+        (ApiErrorKind::StorageFull, 10),
+        (ApiErrorKind::Internal, 11),
+    ];
+
+    #[test]
+    fn each_kind_of_failure_ends_with_its_own_code() {
+        assert_eq!(exit_code(&CliError::Usage("x".into())), 2);
+        assert_eq!(exit_code(&CliError::Rejected("やめた".into())), 1);
+        assert_eq!(exit_code(&CliError::Unreachable("x".into())), 3);
+        for (kind, code) in KINDS {
+            let error = CliError::Api(ApiError::new(kind, "x"));
+            assert_eq!(exit_code(&error), code, "{kind:?}");
+        }
     }
 }

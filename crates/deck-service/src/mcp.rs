@@ -48,6 +48,7 @@
 //! どちらの入口も、`tools/list` の回数と、`tools/call` の返却の大きさの見積もりを数える
 //! （`crate::mcp_usage`、`GET /v2/mcp-usage`）。
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) mod scopes;
@@ -60,6 +61,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use deck_api::*;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 
@@ -252,11 +255,7 @@ fn answer(
             };
             // 停止の状態読取は、道具スコープの判定（範囲外の起票を伴う）を通さず、委任トークンで認可する。
             if matches!(caller, Caller::Duet) && name == BOT_CONTROL_STATUS_TOOL {
-                let result = bot_control_status_call(service, bearer);
-                let (text, is_error) = match result {
-                    Ok(value) => (value.to_string(), false),
-                    Err(error) => (error.message, true),
-                };
+                let (text, is_error) = reply_text(bot_control_status_call(service, bearer));
                 return Ok(
                     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
                 );
@@ -321,7 +320,7 @@ fn tools() -> Value {
         {
             "name": "deck_state",
             "annotations": scopes::hints(true, false),
-            "description": format!("Deck の今の企画・Track・作業・判断待ち・セッションの状態と、ホストごとの空き（hosts：CPU、作業フォルダのディスクの空き、作業用のセッションの数、runner）を返す。読み取りだけ。大きいので、要る部分だけを sections と project で絞って読む。sections を省くと全部を返すが、レビューの本文などの長い文は先頭だけにする。model_suggestions（仕事の種類ごとの振り分けの提案。種類 × 実行役の実績から、採用の割合の見込みと根拠の件数を返す）は sections で名指ししたときだけ返す。{SUGGESTION_NOTE}"),
+            "description": format!("Deck の今の企画・Track・作業・判断待ち・セッションの状態と、ホストごとの空き（hosts：CPU、作業フォルダのディスクの空き、作業用のセッションの数、runner）を返す。読み取りだけ。大きいので、要る部分だけを sections と project で絞って読む。sections を省くと全部を返すが、レビューの本文などの長い文は先頭だけにする。model_suggestions（仕事の種類ごとの振り分けの提案。種類 × 実行役の実績から、採用の割合の見込みと根拠の件数を返す）は sections で名指ししたときだけ返す。{SUGGESTION_NOTE}進み具合をざっと見るだけなら sections を overview だけにする（列ごとの件数、詰まっている Track とわけ、すぐ始められる Track だけの短い要約。これも名指ししたときだけ返す）。"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -470,23 +469,26 @@ fn tools() -> Value {
     ])
 }
 
-/// dot のツール。Slack・Deck の不具合の報告・main へ入れる前の材料は、使えるときだけ出す。
+/// 使えるときだけ出す dot の道具（出すかの判定と、定義）。Slack・Deck の不具合の報告・main へ入れる前の材料。
+type OptionalTool = (fn(&Service) -> bool, fn() -> Value);
+const OPTIONAL_TOOLS: [OptionalTool; 3] = [
+    (Service::slack_enabled, read_slack_tool),
+    (
+        Service::deck_reports_enabled,
+        crate::service::report_deck_issue_tool,
+    ),
+    (
+        Service::releases_enabled,
+        crate::service::collect_release_tool,
+    ),
+];
+
+/// dot のツール。[`OPTIONAL_TOOLS`] は、使えるときだけ出す。
 pub(crate) fn dot_tools(service: &Service) -> Value {
     let mut list = tools();
-    if service.slack_enabled()
-        && let Some(items) = list.as_array_mut()
-    {
-        items.push(read_slack_tool());
-    }
-    if service.deck_reports_enabled()
-        && let Some(items) = list.as_array_mut()
-    {
-        items.push(crate::service::report_deck_issue_tool());
-    }
-    if service.releases_enabled()
-        && let Some(items) = list.as_array_mut()
-    {
-        items.push(crate::service::collect_release_tool());
+    if let Some(items) = list.as_array_mut() {
+        let usable = OPTIONAL_TOOLS.iter().filter(|(usable, _)| usable(service));
+        items.extend(usable.map(|(_, tool)| tool()));
     }
     list
 }
@@ -596,7 +598,7 @@ fn create_issue_tool() -> Value {
     json!({
         "name": "create_issue",
         "annotations": scopes::hints(false, true),
-        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付ける。渡さなければ Issue の Track を Idea 列に作る。結果の track ですぐ start_track_session を始められる（看板の Idea 列に入れられなかったときは track がなく、warning に理由が入る。次の取得で Track ができる）。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
+        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付ける。渡さなければ Issue の Track を Idea 列に作る。結果の track ですぐ start_track_session を始められる（看板の Idea 列に入れられなかったときは track がなく、warning に理由が入る。次の取得で Track ができる）。題の似た Issue があると status が similar で返り、まだ作られていない：同じ作業なら作らずにその Issue の Track を使い、違うと確かめたときだけ、返事の distinct_from をそのまま渡して出し直す。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -606,6 +608,7 @@ fn create_issue_tool() -> Value {
                 "body": { "type": "string", "description": "Issue の本文（Markdown）" },
                 "idea": { "type": "string", "description": "元にする Idea の ID" },
                 "track": { "type": "string", "description": "できた Issue を付ける Track の ID" },
+                "distinct_from": { "type": "array", "items": { "type": "integer" }, "description": "見せられた似た Issue のうち、別の作業だと確かめた番号" },
             },
             "required": ["title"],
         },
@@ -760,6 +763,103 @@ fn invalid_argument(message: &str) -> ApiError {
     }
 }
 
+/// `deck_state` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateArgs {
+    include_done: Option<bool>,
+    sections: Option<Vec<String>>,
+    project: Option<String>,
+}
+
+/// `deck_work` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkArgs {
+    project: String,
+    repo: String,
+    issue: u32,
+}
+
+/// `read_session` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadSessionArgs {
+    session: String,
+    limit: Option<u32>,
+    before: Option<u32>,
+}
+
+/// `read_dot` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadDotArgs {
+    dot: String,
+    limit: Option<u32>,
+}
+
+/// `send_to_dot` の引数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendToDotArgs {
+    dot: Option<String>,
+    project: Option<String>,
+    text: String,
+}
+
+/// 道具 `tool` の引数を読む。引数なし（null）は `{}` と同じ。形が違えば、違うところと正しい形を返す
+/// （黙って捨てると、呼び手は絞り込みが効いたと思い込み、直せない。#1816）。
+fn read_args<T: DeserializeOwned>(tool: &str, arguments: &Value) -> Result<T, ApiError> {
+    let read = match arguments {
+        Value::Null => T::deserialize(&json!({})),
+        // 配列は並びの順に読めてしまうので、名前の付いた引数だけを受ける。
+        Value::Object(_) => T::deserialize(arguments),
+        _ => Err(serde::de::Error::custom("引数は名前の付いた object にする")),
+    };
+    read.map_err(|error| {
+        let shape = shape(tool);
+        invalid_argument(&format!("引数が正しくない: {error}。使える引数：{shape}"))
+    })
+}
+
+/// 道具の定義（`inputSchema`）から作る、引数の名前と形の一覧。
+fn shape(tool: &str) -> String {
+    let (dot, duet) = (tools(), duet_tools());
+    let mut all = [&dot, &duet]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten();
+    let Some(schema) = all.find(|t| t["name"] == tool).map(|t| &t["inputSchema"]) else {
+        return "なし".into();
+    };
+    let required = schema["required"].as_array();
+    let argument = |(name, property): (&String, &Value)| {
+        let kind = |of: &Value| match of["type"].as_str() {
+            Some("string") => "文字列",
+            Some("integer") => "整数",
+            Some("boolean") => "true か false",
+            Some("array") => "配列",
+            _ => "値",
+        };
+        let mut form = kind(property).to_string();
+        let items = &property["items"];
+        if items.is_object() {
+            form = format!("{}の配列", kind(items));
+        }
+        let choices = items["enum"].as_array().into_iter().flatten();
+        let choices: Vec<&str> = choices.filter_map(Value::as_str).collect();
+        if !choices.is_empty() {
+            form = format!("{form}で {} のどれか", choices.join("・"));
+        }
+        if required.is_some_and(|list| list.iter().any(|n| n == name)) {
+            form.push_str("、必ず要る");
+        }
+        format!("{name}（{form}）")
+    };
+    let properties = schema["properties"].as_object().into_iter().flatten();
+    properties.map(argument).collect::<Vec<_>>().join("、")
+}
+
 /// 窓口のツールを呼ぶ。`from` は Deck の MCP 窓口の送り手の名前（手元の窓口なら `None`）。
 pub(crate) fn duet_call(
     service: &Arc<Service>,
@@ -773,6 +873,7 @@ pub(crate) fn duet_call(
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &all, &options);
             service.mark_waiting_tracks(&mut summary);
+            add_overview(service, &mut summary, &all, &options)?;
             if options.wants("hosts") {
                 summary["hosts"] = hosts_summary(service, &options)?;
             }
@@ -785,25 +886,23 @@ pub(crate) fn duet_call(
         "deck_work" => work_tool(service, &all, arguments),
         "list_dots" => list_dots(service),
         "read_dot" => {
-            let dot = arguments["dot"]
-                .as_str()
-                .ok_or_else(|| invalid_argument("dot を指定する"))?;
-            let limit = arguments["limit"].as_u64().map_or(READ_DOT_DEFAULT, |n| {
-                n.clamp(1, u64::from(READ_DOT_MAX)) as u32
-            });
-            read_dot(service, &CoordinatorId(dot.into()), limit)
+            let args: ReadDotArgs = read_args(name, arguments)?;
+            let limit = args
+                .limit
+                .map_or(READ_DOT_DEFAULT, |n| n.clamp(1, READ_DOT_MAX));
+            read_dot(service, &CoordinatorId(args.dot), limit)
         }
         "send_to_dot" => {
-            let text = arguments["text"].as_str().unwrap_or_default();
-            if text.trim().is_empty() {
+            let args: SendToDotArgs = read_args(name, arguments)?;
+            if args.text.trim().is_empty() {
                 return Err(invalid_argument("text が空"));
             }
-            let target = match (arguments["dot"].as_str(), arguments["project"].as_str()) {
-                (Some(dot), None) => DuetTarget::Dot(CoordinatorId(dot.into())),
-                (None, Some(project)) => DuetTarget::Project(ProjectId(project.into())),
+            let target = match (args.dot, args.project) {
+                (Some(dot), None) => DuetTarget::Dot(CoordinatorId(dot)),
+                (None, Some(project)) => DuetTarget::Project(ProjectId(project)),
                 _ => return Err(invalid_argument("dot か project のどちらか1つを指定する")),
             };
-            let sent = service.send_from_duet(&target, text, from)?;
+            let sent = service.send_from_duet(&target, &args.text, from)?;
             Ok(json!({
                 "dot": sent.dot,
                 "session": sent.outcome.session,
@@ -933,6 +1032,7 @@ fn call(
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &in_scope, &options);
             service.mark_waiting_tracks(&mut summary);
+            add_overview(service, &mut summary, &in_scope, &options)?;
             if options.wants("ideas") {
                 let in_scope = |p: &ProjectId| in_scope(p) && options.project_matches(p);
                 summary["ideas"] = ideas_summary(service, &in_scope, scope.is_none());
@@ -955,21 +1055,15 @@ fn call(
         }
         "deck_work" => work_tool(service, &in_scope, arguments),
         "read_session" => {
-            let session = arguments["session"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ApiError {
-                    hint: None,
-                    kind: ApiErrorKind::Invalid,
-                    message: "session を指定する".into(),
-                    approval_kind: None,
-                })?;
-            let number = |key: &str| arguments[key].as_u64().and_then(|n| u32::try_from(n).ok());
+            let args: ReadSessionArgs = read_args(name, arguments)?;
+            if args.session.is_empty() {
+                return Err(invalid_argument("session を指定する"));
+            }
             service.dot_read_session(
                 coordinator,
-                &SessionId(session.into()),
-                number("limit"),
-                number("before"),
+                &SessionId(args.session),
+                args.limit,
+                args.before,
             )
         }
         "read_slack" => service.dot_read_slack(coordinator, arguments),
@@ -1050,21 +1144,12 @@ fn work_tool(
     in_scope: &dyn Fn(&ProjectId) -> bool,
     arguments: &Value,
 ) -> Result<Value, ApiError> {
-    let invalid = || ApiError {
-        hint: None,
-        kind: ApiErrorKind::Invalid,
-        message: "project、repo（owner/name）、issue を指定する".into(),
-        approval_kind: None,
-    };
-    let project = ProjectId(arguments["project"].as_str().ok_or_else(invalid)?.into());
-    let (owner, repo) = arguments["repo"]
-        .as_str()
-        .and_then(|repo| repo.split_once('/'))
-        .ok_or_else(invalid)?;
-    let issue = arguments["issue"]
-        .as_u64()
-        .and_then(|issue| u32::try_from(issue).ok())
-        .ok_or_else(invalid)?;
+    let args: WorkArgs = read_args("deck_work", arguments)?;
+    let project = ProjectId(args.project);
+    let (owner, repo) = args
+        .repo
+        .split_once('/')
+        .ok_or_else(|| invalid_argument("repo は owner/name の形で指定する"))?;
     if !in_scope(&project) {
         return Err(ApiError {
             hint: None,
@@ -1079,7 +1164,7 @@ fn work_tool(
             owner: owner.into(),
             name: repo.into(),
         },
-        issue: IssueNumber(issue),
+        issue: IssueNumber(args.issue),
     };
     let snapshot = service.snapshot()?;
     if let Some(stored) = snapshot.works.iter().find(|w| w.work == work)
@@ -1123,7 +1208,7 @@ fn issue_url(work: &WorkRef) -> String {
 }
 
 /// `deck_state` で選べる部分。`ideas` は dot だけが返す。
-const STATE_SECTIONS: [&str; 11] = [
+const STATE_SECTIONS: [&str; 12] = [
     "sources",
     "projects",
     "tracks",
@@ -1135,10 +1220,27 @@ const STATE_SECTIONS: [&str; 11] = [
     "ideas",
     "hosts",
     "model_suggestions",
+    "overview",
 ];
 
-/// `sections` で名指ししたときだけ返す部分（実績の台帳を読むので、省いたときの全部には入れない）。
-const NAMED_ONLY_SECTIONS: [&str; 1] = ["model_suggestions"];
+/// `sections` で名指ししたときだけ返す部分。`model_suggestions` は実績の台帳を読むので、`overview` は全部の
+/// 中に同じ中身があるので、省いたときの全部には入れない。
+const NAMED_ONLY_SECTIONS: [&str; 2] = ["model_suggestions", "overview"];
+
+/// `overview` の `blocked` と `ready` に並べる Track の数の上限（優先度の高い順）。
+const OVERVIEW_TRACKS: usize = 20;
+
+/// `overview` の `blocked` に写す、始められないわけの印（`tracks` に付くものと同じ名前）。
+const BLOCK_MARKS: [&str; 5] = [
+    "stopped_after_failures",
+    "start_wait",
+    "waiting_for_host",
+    "waiting_for_usage_limit",
+    "waiting_for_limit_until",
+];
+
+/// `overview` だけを頼まれたときの `note`。
+const OVERVIEW_NOTE: &str = "要約。columns は Track の列ごとの件数、open_attention は開いている判断待ちの数、blocked は採用した Track のうち今は始められないものとそのわけ、ready は始められる Todo の Track（どちらも優先度の高い順。企画の設定によっては、始めるときに承認を挟む）。bots_paused が true の間は bot が停止中で、ready も始められない。Todo でどちらにもないものは、作業がもう動いているか、自動で始まるのを待っているか、受け持ちの外の Track のあとに始めるか、クラウドで進めるか、企画を外したか手元の clone がないか、始める Issue がない。auto_start_failed は自動の開始に失敗して止まったもので、わけ（tracks の auto_start）を確かめてから start_track_session で始め直す。詳しくは sections の tracks・attention・sessions で読む。";
 
 /// `sections` を省いたときに、長い文（レビューの本文、判断、キューの説明）を切る文字数。
 const BRIEF_CHARS: usize = 200;
@@ -1154,34 +1256,18 @@ struct StateOptions {
 
 impl StateOptions {
     fn from_arguments(arguments: &Value) -> Result<Self, ApiError> {
-        let sections = match &arguments["sections"] {
-            Value::Null => None,
-            Value::Array(items) => {
-                let mut sections = Vec::new();
-                for item in items {
-                    let name = item
-                        .as_str()
-                        .filter(|name| STATE_SECTIONS.contains(name))
-                        .ok_or_else(|| {
-                            invalid_argument(&format!(
-                                "sections に使えるのは {} のどれか",
-                                STATE_SECTIONS.join("、")
-                            ))
-                        })?;
-                    sections.push(name.to_string());
-                }
-                Some(sections)
-            }
-            _ => return Err(invalid_argument("sections は文字列の配列にする")),
-        };
-        let project = arguments["project"]
-            .as_str()
-            .filter(|p| !p.is_empty())
-            .map(|p| ProjectId(p.into()));
+        let args: StateArgs = read_args("deck_state", arguments)?;
+        let known = |name: &String| STATE_SECTIONS.contains(&name.as_str());
+        if !args.sections.iter().flatten().all(known) {
+            return Err(invalid_argument(&format!(
+                "sections に使えるのは {} のどれか",
+                STATE_SECTIONS.join("、")
+            )));
+        }
         Ok(Self {
-            include_done: arguments["include_done"].as_bool().unwrap_or(false),
-            sections,
-            project,
+            include_done: args.include_done.unwrap_or(false),
+            sections: args.sections,
+            project: args.project.filter(|p| !p.is_empty()).map(ProjectId),
         })
     }
 
@@ -1437,6 +1523,166 @@ fn state_summary(
     summary
 }
 
+/// `deck_state` の `overview`：列ごとの件数と、詰まり・始められるものだけの短い要約（#1815）。
+///
+/// 同じ絞り（受け持ちの範囲・企画）で作った `tracks` と `attention` から数えるので、そこで見えないものは出ない。
+/// 判断待ちは数だけにする。Track と結び付けると、クラウドの窓口で伏せる企画（`withhold_attention`）の分が分かる。
+fn overview(
+    service: &Service,
+    state: StateSnapshot,
+    in_scope: &dyn Fn(&ProjectId) -> bool,
+    options: &StateOptions,
+) -> Result<Value, ApiError> {
+    // 前の Track のうち、終わっていないもの。
+    let mut waited: HashMap<String, Vec<String>> = HashMap::new();
+    for card in &state.tracks {
+        let after = card.display.order.iter().flat_map(|order| &order.after);
+        let open = after.filter(|before| !before.done);
+        waited.insert(
+            card.track.id.0.clone(),
+            open.map(|before| before.track.0.clone()).collect(),
+        );
+    }
+    let parts = StateOptions {
+        include_done: true,
+        sections: Some(vec!["tracks".into(), "attention".into()]),
+        project: options.project.clone(),
+    };
+    let mut seen = state_summary(state, in_scope, &parts);
+    service.mark_waiting_tracks(&mut seen);
+    let open_attention = seen["attention"].as_array().map_or(0, Vec::len);
+    let mut tracks: Vec<&Value> = seen["tracks"].as_array().into_iter().flatten().collect();
+    // 優先度のない Track は後ろ。
+    tracks.sort_by_key(|track| track["priority"].as_str().unwrap_or("p9"));
+    let mut stored = crate::service::lock(&service.inner).store.state()?;
+    // 受け持ちの範囲の Track。企画の絞りで外れたものと、しまったもの（今の状態には入らない）も含む。
+    let own = stored.tracks.iter().filter(|t| in_scope(&t.project));
+    let mut own: HashSet<TrackId> = own.map(|t| t.id.clone()).collect();
+    let known: HashSet<&TrackId> = stored.tracks.iter().map(|t| &t.id).collect();
+    let mut before = stored.tracks.iter().flat_map(|t| &t.after);
+    if before.any(|before| !known.contains(before)) {
+        let soon = Timestamp::from_unix_secs(service.clock.now().unix_secs() + 1);
+        let soon = soon.ok_or_else(|| ApiError::new(ApiErrorKind::Internal, "時刻を読めない"))?;
+        let last = crate::service::lock(&service.inner)
+            .store
+            .track_columns(soon, soon)?;
+        let last = last.into_iter().filter(|t| in_scope(&t.project));
+        own.extend(last.map(|t| t.track));
+    }
+    let mut protected: HashSet<String> = HashSet::new();
+    let mut failed: HashSet<String> = HashSet::new();
+    for track in &mut stored.tracks {
+        // 前の Track がすべて終わったものは、順番のないものと同じに始められる。受け持ちの外の Track が終わったかは
+        // 出さないので、外の Track のあとに始めるものは入れない。
+        let done = waited.get(&track.id.0).is_some_and(Vec::is_empty);
+        if done && track.after.iter().all(|before| own.contains(before)) {
+            track.after.clear();
+        }
+        // 自動の開始は1回だけなので、試したあとは、bot か利用者が始めるまで動かない。
+        let tried = track.auto_start.take_if(|auto| auto.started.is_some());
+        if tried.is_some_and(|auto| auto.started.is_some_and(|started| started.error.is_some())) {
+            failed.insert(track.id.0.clone());
+        }
+        let held = |link: &TrackLink| match &link.item {
+            TrackItem::Issue(issue) => {
+                service.gate_wait(issue.repo()) == Some(StartWait::Protected)
+            }
+            TrackItem::Pr(_) | TrackItem::Doc(_) => false,
+        };
+        if track.links.iter().any(held) {
+            protected.insert(track.id.0.clone());
+        }
+    }
+    let startable: HashSet<&str> = service
+        .waiting_todo(&stored)
+        .into_values()
+        .flatten()
+        .map(|track| track.id.0.as_str())
+        .collect();
+
+    let mut columns = json!({ "idea": 0, "todo": 0, "in_progress": 0, "preview": 0, "done": 0 });
+    let (mut blocked, mut ready) = (Vec::new(), Vec::new());
+    for track in tracks {
+        let (id, column) = (
+            track["id"].as_str().unwrap_or_default(),
+            track["column"].as_str().unwrap_or_default(),
+        );
+        columns[column] = json!(columns[column].as_u64().unwrap_or(0) + 1);
+        // 採用していないものと終わったものは、数だけにする。
+        if matches!(column, "idea" | "done") {
+            continue;
+        }
+        let mut row = json!({ "id": id, "title": track["title"], "column": column });
+        if !track["priority"].is_null() {
+            row["priority"] = track["priority"].clone();
+        }
+        let mut why = serde_json::Map::new();
+        for mark in BLOCK_MARKS {
+            if !track[mark].is_null() {
+                why.insert(mark.into(), track[mark].clone());
+            }
+        }
+        let lanes = track["lane_lock"]["waiting"].as_array();
+        if let Some(lanes) = lanes.filter(|lanes| !lanes.is_empty()) {
+            let holders = lanes.iter();
+            let holders = holders.map(|h| json!({ "lane": h["lane"], "track": h["track"] }));
+            why.insert("waiting_lanes".into(), holders.collect());
+        }
+        // 前の Track を待つのは、始める前だけ。受け持ちの外の Track が終わったかは出さない。
+        let before = waited.get(id).filter(|_| column == "todo").into_iter();
+        let before: Vec<_> = before
+            .flatten()
+            .filter(|before| own.contains(&TrackId(before.to_string())))
+            .collect();
+        if !before.is_empty() {
+            why.insert("waiting_after".into(), json!(before));
+        }
+        let startable = startable.contains(id);
+        if startable && failed.contains(id) {
+            why.insert("auto_start_failed".into(), json!(true));
+        }
+        if why.is_empty() && startable && protected.contains(id) {
+            why.insert("start_wait".into(), json!(StartWait::Protected));
+        }
+        if !why.is_empty() {
+            row["why"] = why.into();
+            blocked.push(row);
+        } else if startable {
+            ready.push(row);
+        }
+    }
+    let mut value = json!({ "columns": columns, "open_attention": open_attention });
+    if !service.bot_running() {
+        value["bots_paused"] = json!(true);
+    }
+    for (name, mut rows) in [("blocked", blocked), ("ready", ready)] {
+        let omitted = rows.len().saturating_sub(OVERVIEW_TRACKS);
+        rows.truncate(OVERVIEW_TRACKS);
+        value[name] = rows.into();
+        if omitted > 0 {
+            value[format!("{name}_omitted")] = json!(omitted);
+        }
+    }
+    Ok(value)
+}
+
+/// 要約に `overview` を足す。ほかの部分を頼まれていなければ、説明も短くする。
+fn add_overview(
+    service: &Service,
+    summary: &mut Value,
+    in_scope: &dyn Fn(&ProjectId) -> bool,
+    options: &StateOptions,
+) -> Result<(), ApiError> {
+    if !options.wants("overview") {
+        return Ok(());
+    }
+    summary["overview"] = overview(service, service.snapshot()?, in_scope, options)?;
+    if options.sections.iter().flatten().all(|s| s == "overview") {
+        summary["note"] = json!(OVERVIEW_NOTE);
+    }
+    Ok(())
+}
+
 fn cut(text: &str, left: &mut usize) -> String {
     let kept: String = text.chars().take(*left).collect();
     *left -= kept.chars().count();
@@ -1476,21 +1722,132 @@ pub(crate) fn work_summary_of(detail: WorkDetail) -> Value {
     })
 }
 
-/// 道具の結果を、返す文と、失敗かどうかにする。失敗の文には `approval_kind` も添える
-/// （読む側が、同じ答えを送り直さずに読み直せるようにするため。#90）。
+/// 道具の結果を、返す文と、失敗かどうかにする。失敗の文には、種類（`kind`。一覧は docs/bot-gateway.md、#2075）と
+/// `approval_kind` を添える（読む側が、やり直せるものかを文の中身によらず見分け、同じ答えを送り直さずに読み直せる
+/// ようにするため。#90）。
 pub(crate) fn reply_text(result: Result<Value, ApiError>) -> (String, bool) {
     match result {
         Ok(value) => (value.to_string(), false),
-        Err(error) => (error.text(), true),
+        Err(mut error) => {
+            if let Ok(Value::String(kind)) = serde_json::to_value(error.kind) {
+                error.message = format!("{}（kind: {kind}）", error.message);
+            }
+            (error.text(), true)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
+    /// `left` にあって `right` にない名前。
+    fn missing(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Vec<String> {
+        left.difference(right).cloned().collect()
+    }
+
+    /// 道具の定義の名前。
+    fn names(tools: &Value) -> BTreeSet<String> {
+        let list = tools.as_array().unwrap().iter();
+        list.map(|tool| tool["name"].as_str().unwrap().into())
+            .collect()
+    }
+
+    /// dot の道具の定義の全部（条件つきのものも）。
+    fn every_dot_tool() -> Value {
+        let mut list = tools();
+        list.as_array_mut()
+            .unwrap()
+            .extend(OPTIONAL_TOOLS.iter().map(|(_, tool)| tool()));
+        list
+    }
+
+    /// 案内の文にある道具の名前。`mcp__deck__名前` の形は全部拾い、囲みだけの `名前` は引数や値と区別できない
+    /// ので、`known` にあるものだけ拾う。
+    fn taught(text: &str, known: &BTreeSet<String>) -> BTreeSet<String> {
+        let prefix = format!("mcp__{}__", deck_agent::DECK_MCP_SERVER);
+        let full = text.split(&prefix).skip(1).map(|rest| {
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            rest[..end.unwrap_or(rest.len())].to_string()
+        });
+        let bare = known
+            .iter()
+            .filter(|name| text.contains(&format!("`{name}`")));
+        full.chain(bare.cloned()).collect()
+    }
+
+    /// 許す一覧・実際の道具・案内の文の食い違い。なければ空。
+    fn mismatches(allowed: &BTreeSet<String>, real: &BTreeSet<String>, text: &str) -> Vec<String> {
+        let known: BTreeSet<String> = allowed.union(real).cloned().collect();
+        let taught = taught(text, &known);
+        [
+            ("許す一覧にあって、実際にはない", missing(allowed, real)),
+            ("実際にあって、許す一覧にない", missing(real, allowed)),
+            ("案内にあって、実際にはない", missing(&taught, real)),
+            ("実際にあって、案内にない", missing(real, &taught)),
+        ]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(label, names)| format!("{label}：{}", names.join("、")))
+        .collect()
+    }
+
+    /// 許す一覧から、サーバーの名前を外した道具の名前。
+    fn allowed_names<'a>(list: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+        let prefix = format!("mcp__{}__", deck_agent::DECK_MCP_SERVER);
+        list.into_iter()
+            .map(|tool| tool.strip_prefix(&prefix).expect(tool).to_string())
+            .collect()
+    }
+
+    /// bot に許す道具（deck-agent の `COORDINATOR_MCP_TOOLS`）、実際に出す道具、bot への案内（`dot.rs`）の
+    /// 3つがそろっている（#1694）。道具を足す・消す・改名するときは、3つとも直す。
     #[test]
-    fn a_failed_call_tells_the_approval_kind() {
+    fn the_dot_is_allowed_and_taught_exactly_the_tools_that_exist() {
+        let allowed = allowed_names(deck_agent::COORDINATOR_MCP_TOOLS);
+        let real = names(&every_dot_tool());
+        let text = deck_agent::dot_instructions("d", "すべての企画", &[]);
+        assert_eq!(mismatches(&allowed, &real, &text), Vec::<String>::new());
+    }
+
+    /// 窓口に許す道具と、実際に出す道具がそろっている。
+    #[test]
+    fn the_duet_gateway_is_allowed_exactly_the_tools_that_exist() {
+        let allowed: BTreeSet<String> = DUET_TOOLS.map(String::from).into();
+        assert_eq!(allowed, names(&duet_tools()));
+    }
+
+    /// 上の突き合わせが、どの向きの食い違いも名前つきで見つける。
+    #[test]
+    fn a_tool_missing_from_any_of_the_three_lists_is_named() {
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        let (one, two): (BTreeSet<String>, BTreeSet<String>) = (set(&["a_b"]), set(&["a_b", "c"]));
+        let text = "`mcp__deck__a_b` と `c` と `limit`";
+        assert!(mismatches(&two, &two, text).is_empty());
+        for (allowed, real, text, found) in [
+            (&two, &one, "`a_b`", "許す一覧にあって、実際にはない：c"),
+            (&one, &two, text, "実際にあって、許す一覧にない：c"),
+            (
+                &one,
+                &one,
+                "`a_b` と mcp__deck__gone。",
+                "案内にあって、実際にはない：gone",
+            ),
+            (
+                &two,
+                &two,
+                "`mcp__deck__a_b`",
+                "実際にあって、案内にない：c",
+            ),
+        ] {
+            assert_eq!(mismatches(allowed, real, text), [found]);
+        }
+    }
+
+    #[test]
+    fn a_failed_call_tells_its_kind_and_the_approval_kind() {
         let changed = ApiError {
             hint: None,
             kind: ApiErrorKind::Conflict,
@@ -1500,9 +1857,14 @@ mod tests {
         assert_eq!(
             reply_text(Err(changed)),
             (
-                "変わった（approval_kind: approval_validation_conflict）".into(),
+                "変わった（kind: conflict）（approval_kind: approval_validation_conflict）".into(),
                 true
             )
+        );
+        let missing = ApiError::new(ApiErrorKind::NotFetched, "まだ取れていない");
+        assert_eq!(
+            reply_text(Err(missing)),
+            ("まだ取れていない（kind: not_fetched）".into(), true)
         );
         assert_eq!(
             reply_text(Ok(json!({ "a": 1 }))),
