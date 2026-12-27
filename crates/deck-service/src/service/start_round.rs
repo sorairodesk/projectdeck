@@ -128,7 +128,6 @@ impl Service {
         let find = |id: &TrackId| state.tracks.iter().find(|track| &track.id == id);
         // 同じ Track が両方にあれば、行列のほうを先に見る。自動の開始を待つところへあとから届いた頼みなら、並んでいる間は
         // 自動の開始を試さない（古い指示が先に始まると、新しい頼みが消える）。
-        let asked = lock(&self.start_queue).asked_over_auto();
         for (id, moves) in lock(&self.start_queue).turns() {
             let order = find(&id).filter(|_| !moves).map(start_order);
             turns.push(((order, false), Turn::Queued(id)));
@@ -142,7 +141,7 @@ impl Service {
             };
             match reason {
                 Some(reason) => round.wait(&track.id, &track.project, reason),
-                None if asked.contains(&track.id) => {}
+                None if self.asked_again(&state, track) => {}
                 None => {
                     let order = Some(start_order(track));
                     turns.push(((order, true), Turn::Auto(track.id.clone())));
@@ -195,6 +194,18 @@ impl Service {
         drop(waits);
         let mut queue = lock(&self.start_queue);
         tracks.iter().for_each(|track| queue.note_column(track));
+    }
+
+    /// `track` の自動の開始が始める Issue。控えがなければ、つないだ最初の Issue。
+    pub(super) fn auto_work(&self, state: &StoredState, track: &Track) -> Option<WorkRef> {
+        let own = lock(&self.start_waits).own_work(track).cloned();
+        own.or_else(|| track_order::work_of(track, state))
+    }
+
+    /// `track` の自動の開始と同じ作業の頼みが、あとから届いて並んでいるか。
+    fn asked_again(&self, state: &StoredState, track: &Track) -> bool {
+        let asked = lock(&self.start_queue).asked_over_auto(&track.id);
+        asked.is_some_and(|asked| self.auto_work(state, track).is_none_or(|own| own == asked))
     }
 
     /// 自動の開始を待つ Track と、まだ始める番でないわけ（始めてよければ `None`）。今使っていない企画と、clone のない
@@ -310,9 +321,13 @@ impl Service {
             tracks.any(|other| other.id == track.id && waits_auto(&other))
         };
         // 同じ Track の別の Issue の作業がまだ順番を待っていれば、控えはその待ちのもの（#1848）。
-        let beside = via != StartVia::Auto && lock(&self.start_queue).contains(&track.id);
-        let waited = match beside {
-            true => WaitedBy::new(),
+        let waited = match lock(&self.start_queue).contains(&track.id) {
+            true => {
+                if !goes_on {
+                    lock(&self.start_waits).drop_mark(&track.id);
+                }
+                WaitedBy::new()
+            }
             false => lock(&self.start_waits).finish(&track.id, goes_on, self.clock.now()),
         };
         let what = StartEvent::Started {
@@ -326,7 +341,8 @@ impl Service {
     /// `track` を始めずに、待つのをやめた。自動の開始をまだ待っていれば、何もしない。
     pub(super) fn end_wait(&self, state: &StoredState, track: &TrackId, reason: StartDrop) {
         let found = state.tracks.iter().find(|found| &found.id == track);
-        if found.is_some_and(waits_auto) {
+        // 同じ Track の別の Issue の作業がまだ順番を待っていれば、控えはその待ちのもの（#1848）。
+        if found.is_some_and(waits_auto) || lock(&self.start_queue).contains(track) {
             return;
         }
         let ended = {
@@ -385,22 +401,23 @@ impl Service {
         let Some(found) = found.filter(|found| found.auto_start == track.auto_start) else {
             return;
         };
-        if by == MarkedBy::UserSet {
-            lock(&self.start_queue).auto_set(id);
-        }
-        let mut waits = lock(&self.start_waits);
         if !waits_auto(found) {
-            waits.unmark(id);
+            lock(&self.start_waits).unmark(id);
             return;
         }
+        let kept = lock(&self.start_waits).kept_work(found).cloned();
+        let work = work
+            .cloned()
+            .or(kept)
+            .or_else(|| track_order::work_of(found, &state));
+        if by == MarkedBy::UserSet {
+            lock(&self.start_queue).auto_set(id, work.as_ref());
+        }
+        let mut waits = lock(&self.start_waits);
         // 順番だけを直したときは、同じ指示への1件ずつの許可を残す。
         if by == MarkedBy::UserSet && waits.approved(found).is_some() {
             return;
         }
-        let work = work
-            .cloned()
-            .or_else(|| waits.kept_work(found).cloned())
-            .or_else(|| track_order::work_of(found, &state));
         let prompt = found.auto_start.as_ref();
         let prompt = prompt.and_then(|auto| auto.prompt.as_deref());
         if let Some(work) = work {

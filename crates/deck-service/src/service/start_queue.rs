@@ -328,13 +328,11 @@ impl StartQueue {
         }
     }
 
-    /// 利用者が、待っている `track` に自動の開始を付け直した。そちらが新しいので、頼みは次の見回りで外れる。
-    pub(super) fn auto_set(&mut self, track: &TrackId) {
-        let mut waiting = self.file.waiting.iter_mut();
-        if let Some(waiting) = waiting.find(|w| &w.track == track && w.over_auto) {
-            waiting.over_auto = false;
-            self.save();
-        }
+    /// 利用者が、待っている `track` に、`work` を始める自動の開始を付け直した。同じ作業なら、そちらが新しいので、頼みは次の
+    /// 見回りで外れる。別の Issue の頼みは、別に待つ（#1848）。
+    pub(super) fn auto_set(&mut self, track: &TrackId, work: Option<&WorkRef>) {
+        let other = work.is_some_and(|work| self.waits_other(track, work));
+        self.set_over_auto(track, other);
     }
 
     /// 待っている `track` の、聞かずに受けた頼みの印を代え、前の印を返す。待っていなければ何もしない。
@@ -398,10 +396,10 @@ impl StartQueue {
         self.file.waiting.iter().filter_map(|w| w.unasked.as_ref())
     }
 
-    /// 自動の開始を待つところへ、あとから「今始める」と頼まれて並んでいる Track。
-    pub(super) fn asked_over_auto(&self) -> HashSet<TrackId> {
-        let waiting = self.file.waiting.iter().filter(|w| w.over_auto);
-        waiting.map(|w| w.track.clone()).collect()
+    /// 自動の開始を待つところへ、あとから「今始める」と頼まれて並んでいる `track` の作業。
+    pub(super) fn asked_over_auto(&self, track: &TrackId) -> Option<WorkRef> {
+        let waiting = self.get(track).filter(|w| w.over_auto)?;
+        waiting.work().cloned()
     }
 
     /// `track` が待つ利用枠の、戻る時刻。
@@ -515,16 +513,16 @@ impl StartQueue {
     }
 
     /// `track` で、`work` とは別の作業が待っているか。
-    fn waits_other(&self, track: &TrackId, work: &WorkRef) -> bool {
+    pub(super) fn waits_other(&self, track: &TrackId, work: &WorkRef) -> bool {
         self.get(track)
             .is_some_and(|waiting| waiting.work() != Some(work))
     }
 
-    /// 待っている `track` の頼みとは別の Issue の作業が、自動の開始を待つようになった。どちらも残す。
-    fn keep_over_auto(&mut self, track: &TrackId) {
+    /// 待っている `track` の頼みを、自動の開始があっても続けるか。
+    fn set_over_auto(&mut self, track: &TrackId, over: bool) {
         let mut waiting = self.file.waiting.iter_mut();
-        if let Some(waiting) = waiting.find(|w| &w.track == track && !w.over_auto) {
-            waiting.over_auto = true;
+        if let Some(waiting) = waiting.find(|w| &w.track == track && w.over_auto != over) {
+            waiting.over_auto = over;
             self.save();
         }
     }
@@ -776,7 +774,7 @@ pub(super) fn fill_cards(
             Some(wait) if !wait.reason.preparing() => wait.reason,
             Some(wait) if wait.reason == StartWait::Approval => wait.reason,
             // 前の Track と区画の待ちは、`track_order.rs` が出している。
-            Some(wait) if auto && wait.reason == StartWait::Lane => continue,
+            Some(wait) if auto && wait.reason != StartWait::NotAdopted => continue,
             Some(wait) if queued && !auto && wait.reason == StartWait::NotAdopted => wait.reason,
             _ if queued => StartWait::Host,
             _ => continue,
@@ -1211,11 +1209,8 @@ impl Service {
         let DotWrite::StartSession { work, lanes, .. } = &waiting.write else {
             return false;
         };
-        let own = lock(&self.start_waits).own_work(track).cloned();
         waits_auto(track)
-            && own
-                .or_else(|| track_order::work_of(track, state))
-                .is_some_and(|own| &own != work)
+            && self.auto_work(state, track).is_some_and(|own| &own != work)
             && lane_lock::busy(state, track, lanes.as_deref())
     }
 
@@ -1397,7 +1392,7 @@ impl Service {
             let mut queue = lock(&self.start_queue);
             if queue.waits_other(track, work) {
                 if to.is_none() {
-                    queue.keep_over_auto(track);
+                    queue.set_over_auto(track, true);
                 }
                 None
             } else {
@@ -1414,8 +1409,7 @@ impl Service {
                     // 始める番の来ていた自動の開始は、この頼みで済んだ。残すと、次の見回りで古い指示も届く。採用だけを
                     // 待っていたものも、利用者が許可したこの頼みで済む。止まった会話の続きは頼みではないので、自動の開始の
                     // 指示はそのあとに送る。別の Issue を始める自動の開始は、この頼みでは済まない。
-                    let own = lock(&self.start_waits).own_work(track).cloned();
-                    let own = own.or_else(|| track_order::work_of(track, &state));
+                    let own = self.auto_work(&state, track);
                     let same = own.is_none_or(|own| &own == work);
                     if asked && same && track_order::turn_has_come(track, &state) {
                         let outcome = AutoStarted {
@@ -1439,7 +1433,7 @@ impl Service {
                     let wait = (track.id.clone(), track.project.clone(), StartWait::Lane);
                     self.note_waits(&state, vec![wait]);
                     // この頼みが、自動の開始の指示になった。
-                    lock(&self.start_waits).set_asked(track, work, unasked);
+                    lock(&self.start_waits).set_asked(track, work, unasked, now);
                     // 採用していない作業でも、許可した指示のままなら、空いたら始める。
                     if allowed == Some(AllowedBy::User) {
                         self.mark_start(track, MarkedBy::UserApproved, Some(work));

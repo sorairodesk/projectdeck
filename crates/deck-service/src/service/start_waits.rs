@@ -109,6 +109,9 @@ struct Asked {
     #[serde(flatten)]
     unasked: Option<Unasked>,
     prompt: String,
+    /// 頼まれた時刻。同じ Track の別の Issue の作業が前から順番を待っていると、待ち始めた時刻（[`Wait`]）はそちらのもの。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<Timestamp>,
 }
 
 /// `work` の Issue を、`track` に今もつないでいるか。
@@ -346,7 +349,13 @@ impl StartWaits {
     }
 
     /// `track` の今の自動の開始が、`work` を始める bot の頼みだと残す。
-    pub(super) fn set_asked(&mut self, track: &Track, work: &WorkRef, unasked: Option<Unasked>) {
+    pub(super) fn set_asked(
+        &mut self,
+        track: &Track,
+        work: &WorkRef,
+        unasked: Option<Unasked>,
+        at: Timestamp,
+    ) {
         let auto = track.auto_start.as_ref();
         let prompt = fingerprint(auto.and_then(|auto| auto.prompt.as_deref()));
         self.change(&track.id, |kept| {
@@ -356,6 +365,7 @@ impl StartWaits {
                 work: Some(work.clone()),
                 unasked,
                 prompt,
+                at: Some(at),
             });
         });
     }
@@ -379,6 +389,18 @@ impl StartWaits {
                 unasked.basis = basis;
             }
         });
+    }
+
+    /// `track` の自動の開始を待ち始めた時刻。
+    pub(super) fn auto_since(&self, track: &TrackId) -> Option<Timestamp> {
+        let kept = self.tracks.get(track)?;
+        let asked = kept.asked.as_ref().and_then(|asked| asked.at);
+        Some(kept.wait.as_ref()?.since).max(asked)
+    }
+
+    /// 自動の開始が済んだので、利用者の印を外す。
+    pub(super) fn drop_mark(&mut self, track: &TrackId) {
+        self.change(track, |kept| kept.mark = None);
     }
 
     pub(super) fn drop_asked(&mut self, track: &TrackId) {
@@ -694,7 +716,7 @@ mod tests {
         let asked = auto("頼み", &[1, 3]);
         for (issue, left) in [(3, Some(MarkedBy::UserSet)), (1, None)] {
             waits.mark(&t, MarkedBy::UserSet, &work(issue), Some("頼み"), true);
-            waits.set_asked(&asked, &work(3), None);
+            waits.set_asked(&asked, &work(3), None, at(0));
             let marked = waits.marked(&t, &work(issue), Some("頼み"));
             assert_eq!(marked, left, "#{issue}");
         }

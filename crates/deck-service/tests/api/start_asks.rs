@@ -544,23 +544,50 @@ async fn another_issue_of_the_track_does_not_end_the_wait_for_the_host() {
     }
 }
 
-/// #3 が順番を待つ間に、#1 の頼みが区画の待ちに入っても、どちらも残り、どちらも届く。
-#[tokio::test]
-async fn the_wait_for_the_host_and_for_the_lane_stay_side_by_side() {
+/// 区画 `tracks` を持つ #2 が動いている間に、#3 が順番待ちに、#1 が区画の待ちに入った Track。#2 の会話も返す。
+async fn both_wait() -> (Harness, TrackId, String) {
     let (h, app) = one_slot(None).await;
     let track = two_issues(&h).await;
     let holder = started_session(&Waits::ask(&h, &app, Place::Lane, 2).await);
     put_state(&h, &holder, SessionState::Working);
     let held = start_issue(&app, &track, 3, "opus").await;
     assert_eq!(held["reason"], "host", "{held}");
-    let args = json!({ "track": track, "repo": "o/r", "issue": 1, "prompt": "#1 を実装する",
-                       "lanes": ["tracks"] });
-    let (is_error, text) = tool(&app, "project-p", "start_track_session", args).await;
-    assert!(!is_error && text.contains("waiting"), "{text}");
+    h.advance(30);
+    lane_ask(&app, &track, "#1 を実装する").await;
     look(&h, 2);
-    let mut waits: Vec<_> = shown(&h).await.waits.into_iter().map(|w| w.issue).collect();
+    assert_eq!(waiting_issues(&h).await, ["o/r#1", "o/r#3"]);
+    (h, track, holder)
+}
+
+/// #1 を始める頼みが、区画の待ちに入る。
+async fn lane_ask(app: &Router, track: &TrackId, prompt: &str) {
+    let args = json!({ "track": track, "repo": "o/r", "issue": 1, "prompt": prompt,
+                       "lanes": ["tracks"] });
+    let (is_error, text) = tool(app, "project-p", "start_track_session", args).await;
+    assert!(!is_error && text.contains("waiting"), "{text}");
+}
+
+async fn waiting_issues(h: &Harness) -> Vec<String> {
+    let waits = shown(h).await.waits.into_iter();
+    let mut waits: Vec<_> = waits.map(|w| w.issue).collect();
     waits.sort();
-    assert_eq!(waits, ["o/r#1", "o/r#3"]);
+    waits
+}
+
+/// #3 が順番を待つ間に、#1 の頼みが区画の待ちに入っても、どちらも残り、どちらも届く。
+#[tokio::test]
+async fn the_wait_for_the_host_and_for_the_lane_stay_side_by_side() {
+    let (h, track, holder) = both_wait().await;
+    // 同じ設定を画面で保存し直しても、#3 は残る。
+    let again = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 2).await)],
+        auto_start: true,
+        prompt: Some("#1 を実装する".into()),
+        idempotency_key: key("again"),
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}/after"), &again).await).await;
+    look(&h, 1);
+    assert_eq!(waiting_issues(&h).await, ["o/r#1", "o/r#3"]);
     put_state(&h, &holder, SessionState::Idle);
     move_to(&h, 2, Column::Done, "done-2").await;
     look(&h, 1);
@@ -572,6 +599,81 @@ async fn the_wait_for_the_host_and_for_the_lane_stay_side_by_side() {
     let told = crate::limit_move::sent_to(&h, &begun, "#1 を実装する");
     assert_eq!(told + starts(&h, "#1 を実装する").len(), 1);
     assert!(shown(&h).await.waits.is_empty());
+}
+
+/// 聞かれて答えのない #3 は、許可した #1 を止めない。#1 をやめても、#3 の待ち始めは変わらない（#1848）。
+#[tokio::test]
+async fn the_answer_to_one_issue_does_not_touch_the_other() {
+    for yes in [true, false] {
+        let (h, _track, holder) = both_wait().await;
+        put_state(&h, &holder, SessionState::Idle);
+        look(&h, 1);
+        let label = badge(&h, 1).await.unwrap();
+        assert!(
+            !label.contains("ホスト"),
+            "空いているのは区画でない: {label}"
+        );
+        mode(&h, ApprovalMode::Manual, "manual").await;
+        look(&h, 1);
+        let find = |waits: Vec<WaitingStart>, issue: &str| {
+            waits
+                .into_iter()
+                .find(|w| w.issue == issue)
+                .map(|w| w.since)
+        };
+        let since = find(shown(&h).await.waits, "o/r#3").unwrap();
+        let open = asks(&h).await;
+        let one = open.iter().find(|a| a.work == Some(work_ref(1))).unwrap();
+        let answered = answer(&h, &one.id, pick(u32::from(!yes)), "one").await;
+        assert!(answered.status().is_success());
+        if yes {
+            move_to(&h, 2, Column::Done, "done-2").await;
+        }
+        look(&h, 2);
+        assert_eq!(starts(&h, "#1 を実装する").len(), usize::from(yes));
+        assert!(starts(&h, "#3 を実装する").is_empty());
+        assert_eq!(waiting_issues(&h).await, ["o/r#3"]);
+        assert_eq!(find(shown(&h).await.waits, "o/r#3"), Some(since), "{yes}");
+        assert_eq!(asks(&h).await.len(), 1);
+    }
+}
+
+/// 同じ Track の別の Issue の作業が先に始まっても、聞かずに受けた頼みの記録は待ちのまま残り、始まったら始まったと残る。
+/// 先に始まった作業の、次の段の頼みは、前の会話で済んだことにしない（#1848）。
+#[tokio::test]
+async fn the_records_of_two_issues_are_kept_apart() {
+    let (h, app) = one_slot(None).await;
+    let track = two_issues(&h).await;
+    let holder = started_session(&Waits::ask(&h, &app, Place::Lane, 2).await);
+    put_state(&h, &holder, SessionState::Working);
+    let held = start_issue(&app, &track, 3, "opus").await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    let state_of = async || {
+        let acts = shown(&h).await.acts.into_iter();
+        let mut acts = acts.filter(|act| act.target.issues == ["o/r#3"]);
+        acts.next().unwrap().state
+    };
+    assert_eq!(state_of().await, ActState::Waiting);
+    h.advance(5);
+    put_state(&h, &holder, SessionState::Idle);
+    let first = started_session(&start_issue(&app, &track, 1, "opus").await);
+    assert_eq!(state_of().await, ActState::Waiting);
+    put_state(&h, &first, SessionState::Idle);
+    put_state(&h, &holder, SessionState::Working);
+    h.advance(60);
+    lane_ask(&app, &track, "#1 の次の段").await;
+    mode(&h, ApprovalMode::Manual, "manual").await;
+    look(&h, 2);
+    assert_eq!(waiting_issues(&h).await, ["o/r#1", "o/r#3"]);
+    assert_eq!(asks(&h).await.len(), 2);
+
+    mode(&h, ApprovalMode::Auto, "auto-2").await;
+    put_state(&h, &holder, SessionState::Idle);
+    move_to(&h, 2, Column::Done, "done-2").await;
+    look(&h, 1);
+    look(&h, 13);
+    assert_eq!(starts(&h, "#3 を実装する").len(), 1);
+    assert_eq!(state_of().await, ActState::Started);
 }
 
 /// 待っている作業の指示を画面で直しても、頼まれた Issue で始まる（#1848）。
