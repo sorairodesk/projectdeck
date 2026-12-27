@@ -45,7 +45,7 @@ fn add_back(h: &Harness) {
     h.service.add_project(request).unwrap();
 }
 
-fn turn_finished(session: &SessionId, is_error: bool, reason: &str) -> DeckEvent {
+pub(super) fn turn_finished(session: &SessionId, is_error: bool, reason: &str) -> DeckEvent {
     DeckEvent::TurnFinished(TurnFinished {
         session: session.clone(),
         turn_id: None,

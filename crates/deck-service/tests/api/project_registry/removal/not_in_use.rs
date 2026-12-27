@@ -685,6 +685,55 @@ async fn the_winning_project_still_hears_about_its_pr() {
     assert_eq!(told, [new]);
 }
 
+/// 同じ PR を前の企画の作業も持ち、書いている会話がなければ、設定のファイルが勝った企画の bot に1回だけ届く。前の企画の
+/// Track を、失敗が続いて止めたままでも、採用から外したままでも待たせない（#2394）。
+#[tokio::test]
+async fn the_bot_of_the_winning_project_hears_about_a_shared_pr() {
+    for case in ["作業中", "止めた", "採用から外した"] {
+        let stopped = case == "止めた";
+        let dir = tempfile::tempdir().unwrap();
+        let first = startable(dir.path());
+        first.added("app", "me/app").await;
+        first.bot("app").await;
+        let shared = |name, ci| with_pr(work(name, "me/app", 1), "head", ci);
+        first.load(vec![shared("app", CiState::Pending)]);
+        let track = first.track("app", 1).await.id;
+        first.put_in(&track, Column::InProgress, "old").await;
+        let old = first.work("app", 1).await;
+        first.put(&old, SessionState::Idle, None, None);
+        for _ in 0..if stopped { 3 } else { 0 } {
+            first.h.emit(vec![super::leftovers::turn_finished(
+                &old,
+                true,
+                "error_during_execution",
+            )]);
+        }
+        first.h.advance(61);
+        first.h.service.start_ready_tracks().unwrap();
+        assert_eq!(first.state().await.attention.len(), usize::from(stopped));
+        first.h.service.advance_merge_queue().unwrap();
+        if case == "採用から外した" {
+            first.put_in(&track, Column::Idea, "away").await;
+        }
+        let again = Unused::Shadowed.restart(first, dir.path()).await;
+        again.bot("other").await;
+        again.load(vec![shared("other", CiState::Pending)]);
+        again.h.advance(61);
+        again.h.service.advance_merge_queue().unwrap();
+        let failed =
+            ["app", "other"].map(|name| DeckEvent::WorkUpdated(shared(name, CiState::Failed)));
+        again.h.emit(failed.into());
+        for _ in 0..3 {
+            again.h.advance(61);
+            again.h.service.advance_merge_queue().unwrap();
+            again.h.service.tick_coordinators();
+        }
+        let said = again.said().into_iter();
+        let told = said.filter(|text| text.contains("CI が落ちました")).count();
+        assert_eq!(told, 1, "{case}");
+    }
+}
+
 /// 企画 `app` の bot に話す。bot の会話を返す。
 async fn say(deck: &Deck, text: &str) -> SessionId {
     let body = json!({"text": text, "idempotency_key": text});

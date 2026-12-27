@@ -329,6 +329,38 @@ pub(crate) async fn two_issues(h: &Harness) -> TrackId {
     track
 }
 
+/// 1つの Track に Issue が2つあるとき、PR の CI の失敗は、あとから始めた別の Issue の会話でなく、その PR の Issue の会話に
+/// 届く。その会話が終わっていれば、今までどおり Track の会話に届く（#2170）。
+#[tokio::test]
+async fn a_ci_failure_goes_to_the_work_that_wrote_the_pr() {
+    let (h, app) = deck(ALONE).await;
+    let first = started(&h, &app, 1, "opus").await;
+    let track = two_issues(&h).await;
+    let other = start_issue(&app, &track, 3, "opus").await;
+    let other = SessionId(other["session"].as_str().unwrap().into());
+    let ci = |head: &str, state: CiState| {
+        let mut work = work_summary(1, Column::InProgress);
+        let mut found = pr(PrState::Open);
+        found.head_sha = Some(head.into());
+        found.ci = Some(state);
+        work.pr = Some(found);
+        h.emit(vec![DeckEvent::WorkUpdated(work)]);
+        h.service.advance_merge_queue().unwrap();
+        [&first, &other].map(|id| sent_to(&h, id, "の CI が落ちました"))
+    };
+    ci("0000000aaa", CiState::Pending);
+    h.emit(vec![
+        in_state(&first, SessionState::Idle),
+        in_state(&other, SessionState::Idle),
+    ]);
+    assert_eq!(ci("1111111aaa", CiState::Failed), [1, 0]);
+    h.emit(vec![
+        in_state(&first, SessionState::Done),
+        in_state(&other, SessionState::Idle),
+    ]);
+    assert_eq!(ci("2222222aaa", CiState::Failed), [1, 1]);
+}
+
 /// #1 の Track に PR `number` をつなぐ。
 async fn link_pr(h: &Harness, number: u32) {
     let path = format!("/v2/tracks/{}/links", track_id(h, 1).await);

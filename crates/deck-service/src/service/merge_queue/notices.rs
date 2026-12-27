@@ -51,7 +51,7 @@ use super::super::bot_control::gate::BotTarget;
 use super::super::bot_send::{BotSent, track_repos};
 use super::super::codex_messages::is_codex_drain_refusal;
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
-use super::super::executor_guard::{is_guard_refusal, is_leaving};
+use super::super::executor_guard::{is_guard_refusal, is_leaving, reads_only};
 use super::super::fix_loop::{FixGo, PrLoop, not_run_head, prs_of_removed};
 use super::super::{Service, is_ended, lock, project_of};
 use crate::coordinator::{coordinator_id, project_of_dot};
@@ -639,12 +639,23 @@ fn superseded(state: &StoredState, notice: &PrNotice) -> bool {
     newer || (heads.peek().is_some() && heads.all(|now| now != head))
 }
 
-/// 知らせる先を書いている、Deck が持つ作業セッション（終わったものを除く）。保存の順。
+/// 知らせる先を書いている、Deck が持つ作業セッション（終わったものを除く）。保存の順。同じ Track の別の Issue の作業は、
+/// ほかにいなければ数える（#2170）。
 pub(crate) fn writers<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<&'a AgentSession> {
+    writers_in_use(state, target, &HashSet::new())
+}
+
+/// [`writers`] を、今使っていない企画（`unused`）の Track と、その企画だけの会話を除いて見る。知らせはこの中の1つに渡す。
+fn writers_in_use<'a>(
+    state: &'a StoredState,
+    target: &NoticeTarget,
+    unused: &HashSet<ProjectId>,
+) -> Vec<&'a AgentSession> {
     let (works, tracks): (Vec<&WorkRef>, Vec<TrackId>) = match target {
         NoticeTarget::Pr(pr) => {
             let works: Vec<&WorkRef> = works_of_pr(state, pr).collect();
-            let tracks = track_of(state, pr)
+            let tracks = tracks_with(state, pr)
+                .find(|track| !unused.contains(&track.project))
                 .map(|t| t.id.clone())
                 .into_iter()
                 .collect();
@@ -662,13 +673,29 @@ pub(crate) fn writers<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<
         })
         .map(|b| &b.session)
         .collect();
-    state
+    let mut found: Vec<&AgentSession> = state
         .sessions
         .iter()
         .filter(|s| bound.contains(&s.id))
         .filter(|s| matches!(s.ownership, Ownership::Owned(_)))
         .filter(|s| s.role == Some(SessionRole::Work) && !is_ended(s.state))
-        .collect()
+        .filter(|s| unused.is_empty() || !only_in(state, &s.id, unused))
+        .collect();
+    // PR の作業が分からなければ、どの会話が別の作業かも分からない。
+    if found.len() > 1 && !works.is_empty() {
+        let other_issue = |session: &AgentSession| {
+            let own = state.bindings.iter().filter(|b| b.session == session.id);
+            let mut own_works = own.filter_map(|b| match &b.target {
+                BindingTarget::Work(work) => Some(work),
+                _ => None,
+            });
+            own_works.clone().next().is_some() && !own_works.any(|work| works.contains(&work))
+        };
+        if found.iter().any(|s| !other_issue(s) && !is_leaving(s)) {
+            found.retain(|s| !other_issue(s));
+        }
+    }
+    found
 }
 
 /// 知らせる先に紐づく、Deck が持つ作業セッション。終わったものも含む（merge のあとに終えたセッションの
@@ -693,14 +720,14 @@ fn bound_sessions<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<&'a 
     sessions
 }
 
-/// 知らせを送る1つのセッション。動いている（`Unknown` でない）ものを先に選び、同じなら新しいもの。もう発言を
-/// 受けない Codex は選ばない（ほかにいなければ、書いているセッションがないときと同じに扱う）。
+/// 知らせを送る1つのセッション。作業フォルダに書けるもの、動いている（`Unknown` でない）もの、新しいものの順に選ぶ。
+/// Codex は読むだけなので、直しを頼めるのは、書ける会話がほかにないときだけ（#2178）。もう発言を受けない Codex は
+/// 選ばない（ほかにいなければ、書いているセッションがないときと同じに扱う）。
 pub(crate) fn pick_writer<'a>(writers: &[&'a AgentSession]) -> Option<&'a AgentSession> {
-    let mut newest = writers.iter().rev().filter(|s| !is_leaving(s));
-    let first = newest.clone().next();
-    newest
-        .find(|s| s.state != SessionState::Unknown)
-        .or(first)
+    let can_answer = writers.iter().filter(|s| !is_leaving(s));
+    // `max_by_key` は、同じなら後ろ（新しいもの）を返す。
+    can_answer
+        .max_by_key(|s| (!reads_only(s), s.state != SessionState::Unknown))
         .copied()
 }
 
@@ -980,26 +1007,34 @@ impl NoticeMemory {
         };
     }
 
-    /// 走らなかったことだけを知らせた head の、CI の失敗の節目を忘れる。同じ head の検査がそのあと走って落ちたら、
-    /// ふつうの失敗として知らせる。
-    pub(crate) fn forget_not_run(&mut self, key: &str, record: &PrLoop) {
-        if let Some(head) = &record.not_run {
-            self.forget_prefix(&format!("ci-failed:{key}:{head}"));
-        }
-    }
-
-    /// 走らなかったと知らせた head から、`head` に替わった。あとで前の head に戻って落ちたら、ふつうの失敗として知らせる。
-    pub(crate) fn forget_older_not_run(&mut self, key: &str, head: &str) {
+    /// 走らなかったと知らせた head のうち、もうどの作業の値でもないか、通ったもの（`unsettled` にないもの）の節目を忘れる。
+    /// その head がまた落ちたら、もう一度知らせる。
+    pub(crate) fn forget_not_run(&mut self, key: &str, unsettled: Option<&HashSet<String>>) {
         let Some(record) = self.loops.get_mut(key) else {
             return;
         };
-        if record.not_run.as_deref().is_none_or(|told| told == head) {
-            return;
+        let mut over = Vec::new();
+        record.not_run_heads.retain(|head, _| {
+            let stays = unsettled.is_some_and(|heads| heads.contains(head));
+            if !stays {
+                over.push(format!("ci-failed:{key}:{head}"));
+            }
+            stays
+        });
+        for prefix in over {
+            self.forget_prefix(&prefix);
         }
-        let told = record.clone();
-        record.not_run = None;
-        record.not_run_at = None;
-        self.forget_not_run(key, &told);
+    }
+
+    /// CI が通ったか PR が終わったので、`key` の記録を数え直す（[`PrLoop::restart`]）。残すものがなければ捨てる。前の記録を
+    /// 返す。
+    pub(crate) fn restart_loop(&mut self, key: &str) -> Option<PrLoop> {
+        let record = self.loops.get_mut(key)?;
+        let old = record.restart();
+        if record.not_run_heads.is_empty() {
+            self.loops.remove(key);
+        }
+        Some(old)
     }
 
     /// 前に呼んでから今までを、`waits` の PR の直しの時間の上限から差し引く（[`PrLoop::wait`]）。記録のファイルを
@@ -1012,7 +1047,7 @@ impl NoticeMemory {
         self.timed_at = Some(now);
         // 時計が戻ったら、差し引かずに今から数え直す。
         for (key, record) in self.loops.iter_mut().filter(|_| passed > 0) {
-            if waits(key, record) {
+            if record.stop.is_none() && waits(key, record) {
                 record.wait(passed, now);
             }
         }
@@ -1133,6 +1168,7 @@ impl Service {
     ) -> BTreeSet<SessionId> {
         let mut current = pr_notices(state);
         current.extend(self.merge_conflict_notices());
+        let unused = self.unused_projects(state);
         let memory = lock(&self.pr_notices);
         // 最初の回は、今ある節目を覚えるだけで渡さない。
         if !memory.seeded {
@@ -1154,7 +1190,7 @@ impl Service {
             .filter(|n| !matches!(&n.target, NoticeTarget::Pr(pr) if pr_over(state, pr)))
             .filter(|n| n.fix.as_ref().is_none_or(told))
             .filter_map(|n| {
-                let writer = pick_writer(&writers(state, &n.target))?;
+                let writer = pick_writer(&writers_in_use(state, &n.target, &unused))?;
                 Some((&n.target, writer.id.clone()))
             })
             .filter(|(_, id)| tracks_of(state, id).contains(track))
@@ -1162,7 +1198,7 @@ impl Service {
         drop(memory);
         let mut found = BTreeSet::new();
         for (target, id) in waiting {
-            if !found.contains(&id) && !self.target_withdrawn(state, target) {
+            if !found.contains(&id) && !self.target_withdrawn(state, target, &unused) {
                 found.insert(id);
             }
         }
@@ -1211,9 +1247,20 @@ impl Service {
             if self.stopping.load(Ordering::SeqCst) {
                 break;
             }
+            // 同じ PR を使っている企画の作業も持つなら、その企画の知らせにする（#2394）。
+            let shared = match &notice.target {
+                NoticeTarget::Pr(pr) => works_of_pr(&state, pr)
+                    .find(|work| !unused.contains(&work.project))
+                    .map(|work| work.project.clone()),
+                NoticeTarget::Track(_) => None,
+            };
+            let in_use = shared.is_some();
+            if let Some(project) = shared.filter(|_| unused.contains(&notice.project)) {
+                notice.project = project;
+            }
             // 外した企画の分は、知らせ済みにして捨てる（#419）。初めから数えないと、前に知らせた印も消えて、足し直した
             // ときに昔の知らせがまとめて届く。
-            if notice.concerns(&state, &removed) {
+            if !in_use && notice.concerns(&state, &removed) {
                 lock(&self.pr_notices).mark_seen(&notice.key);
                 continue;
             }
@@ -1245,12 +1292,13 @@ impl Service {
             // 見ないと、渡せないまま回のたびに読み直す（#1052）。CI が通ったら、直しを止めた判断待ちだけは閉じる。
             // 作業フォルダの守りで起こせない作業と、版の切り替えで終わる Codex の作業も同じ（#90）。
             let guarded = !notice.to_worker_dot
-                && (self.target_guarded(&state, &notice.target)
-                    || self.target_drains(&state, &notice.target));
+                && (self.target_guarded(&state, &notice.target, &unused)
+                    || self.target_drains(&state, &notice.target, &unused));
             // 利用者が採用を取り消した作業も、採用し直すまで同じ扱いにする（#1797）。
-            let withdrawn = !notice.to_worker_dot && self.target_withdrawn(&state, &notice.target);
+            let withdrawn =
+                !notice.to_worker_dot && self.target_withdrawn(&state, &notice.target, &unused);
             if !notice.to_worker_dot
-                && (guarded || withdrawn || self.target_stopped(&state, &notice.target))
+                && (guarded || withdrawn || self.target_stopped(&state, &notice.target, &unused))
             {
                 if let Some(FixMark::Passed { pr, .. }) = &notice.fix {
                     self.fix_passed_unsaid(pr, now);
@@ -1266,9 +1314,8 @@ impl Service {
             let seen = |key: &str| lock(&self.pr_notices).mark_seen(key);
             // 作業セッションに届いたか分からない。
             let mut unconfirmed = lock(&self.pr_notices).doubtful.contains(&notice.key);
-            // CI の直しの知らせは、何回目かを送信の再送の鍵に入れる（同じ head を数え直したあとにもう一度
-            // 知らせるとき、前の知らせの再送として捨てられないように）。
-            // 同じ節目をもう一度知らせるときに、前の知らせの再送と見分ける印。
+            // CI の直しの知らせは、何回目か（走らなかった知らせは、初めて知らせた時刻）を送信の再送の鍵に入れる（同じ
+            // head を数え直したあとにもう一度知らせるとき、前の知らせの再送として捨てられないように）。
             let mut turn = None;
             // 渡せなかったときに、CI の直しの回数を戻すための写し。
             let before = notice.fix.as_ref().map(|fix| {
@@ -1349,8 +1396,7 @@ impl Service {
                 });
                 continue;
             }
-            let mut writers = writers(&state, &notice.target);
-            writers.retain(|session| !only_in(&state, &session.id, &unused));
+            let writers = writers_in_use(&state, &notice.target, &unused);
             if let Some(session) = pick_writer(&writers).filter(|_| !unconfirmed) {
                 let request = SendRequest {
                     text: format!("{}\n\n{WORK_GUIDE}", notice.text),
@@ -1485,13 +1531,18 @@ impl Service {
 
     /// 知らせる作業の Track を、失敗が続いたので止めているか。書いているセッションがいなければ dot に「直しが
     /// 要るなら頼んで」と回すことになるが、頼んでも断るので、同じく再開まで待たせる（#1593）。
-    fn target_stopped(&self, state: &StoredState, target: &NoticeTarget) -> bool {
-        match pick_writer(&writers(state, target)) {
+    fn target_stopped(
+        &self,
+        state: &StoredState,
+        target: &NoticeTarget,
+        unused: &HashSet<ProjectId>,
+    ) -> bool {
+        match pick_writer(&writers_in_use(state, target, unused)) {
             Some(session) => self.stopped_in(state, &session.id).is_some(),
             None => match target {
-                NoticeTarget::Pr(pr) => {
-                    track_of(state, pr).is_some_and(|track| self.track_stopped(&track.id))
-                }
+                NoticeTarget::Pr(pr) => tracks_with(state, pr)
+                    .find(|track| !unused.contains(&track.project))
+                    .is_some_and(|track| self.track_stopped(&track.id)),
                 NoticeTarget::Track(id) => self.track_stopped(id),
             },
         }
@@ -1500,8 +1551,13 @@ impl Service {
     /// 知らせる作業の採用を、始めたあとで利用者が取り消したか。書いているセッションがいなければ dot に「直しが要るなら
     /// 頼んで」と回すことになるので、終わったセッションで見る。セッションはほかの Track も受け持つことがあるので、
     /// 知らせる作業の Track が採用されたままなら、取り消していない。`inner` と `pr_notices` を持たずに呼ぶ。
-    fn target_withdrawn(&self, state: &StoredState, target: &NoticeTarget) -> bool {
-        let kept = |track: &Track| track.column != Column::Idea;
+    fn target_withdrawn(
+        &self,
+        state: &StoredState,
+        target: &NoticeTarget,
+        unused: &HashSet<ProjectId>,
+    ) -> bool {
+        let kept = |track: &Track| track.column != Column::Idea && !unused.contains(&track.project);
         let adopted = match target {
             NoticeTarget::Pr(pr) => tracks_with(state, pr).any(kept),
             NoticeTarget::Track(id) => state.tracks.iter().any(|t| &t.id == id && kept(t)),
@@ -1509,25 +1565,37 @@ impl Service {
         if adopted {
             return false;
         }
-        match pick_writer(&writers(state, target)) {
+        match pick_writer(&writers_in_use(state, target, unused)) {
             Some(session) => self.adoption_withdrawn(state, &session.id),
             None => bound_sessions(state, target)
                 .into_iter()
+                .filter(|session| !only_in(state, session, unused))
                 .any(|session| self.adoption_withdrawn(state, session)),
         }
     }
 
     /// 知らせを渡す会話が、作業フォルダの守りで起こせないか。`runtime`・`pr_notices` を持たずに呼ぶ。
-    fn target_guarded(&self, state: &StoredState, target: &NoticeTarget) -> bool {
+    fn target_guarded(
+        &self,
+        state: &StoredState,
+        target: &NoticeTarget,
+        unused: &HashSet<ProjectId>,
+    ) -> bool {
         !self.guarded_dirs().is_empty()
-            && pick_writer(&writers(state, target))
+            && pick_writer(&writers_in_use(state, target, unused))
                 .is_some_and(|session| self.waits_for_folder(&**lock(&self.runtime), session))
     }
 
     /// 知らせを渡す会話が Codex で、版の切り替えの準備中か。切り替えると終わるので、次の版が、別の会話か bot に知らせる。
-    fn target_drains(&self, state: &StoredState, target: &NoticeTarget) -> bool {
+    fn target_drains(
+        &self,
+        state: &StoredState,
+        target: &NoticeTarget,
+        unused: &HashSet<ProjectId>,
+    ) -> bool {
         self.draining()
-            && pick_writer(&writers(state, target)).is_some_and(|s| s.provider == Provider::Codex)
+            && pick_writer(&writers_in_use(state, target, unused))
+                .is_some_and(|s| s.provider == Provider::Codex)
     }
 
     /// `prs` のうち、直しを進められないもの（書く会話が利用枠の戻りを待っているか、作業の採用を取り消した）の鍵。
@@ -1535,11 +1603,13 @@ impl Service {
         &self,
         state: &StoredState,
         prs: impl Iterator<Item = &'a GitHubItem>,
+        unused: &HashSet<ProjectId>,
     ) -> HashSet<String> {
         prs.filter(|pr| {
             let target = NoticeTarget::Pr((*pr).clone());
-            pick_writer(&writers(state, &target)).is_some_and(|s| self.limit_goes_on(&s.id))
-                || self.target_withdrawn(state, &target)
+            pick_writer(&writers_in_use(state, &target, unused))
+                .is_some_and(|s| self.limit_goes_on(&s.id))
+                || self.target_withdrawn(state, &target, unused)
         })
         .map(repo_key)
         .collect()
@@ -1550,11 +1620,12 @@ impl Service {
         &self,
         state: &StoredState,
         prs: impl Iterator<Item = &'a GitHubItem>,
+        unused: &HashSet<ProjectId>,
     ) -> HashSet<String> {
         if self.guarded_dirs().is_empty() {
             return HashSet::new();
         }
-        prs.filter(|pr| self.target_guarded(state, &NoticeTarget::Pr((*pr).clone())))
+        prs.filter(|pr| self.target_guarded(state, &NoticeTarget::Pr((*pr).clone()), unused))
             .map(repo_key)
             .collect()
     }
@@ -1714,7 +1785,7 @@ mod tests {
         }
     }
 
-    /// 知らせは、動いているもの、起こし直せるものの順に送る。もう受けない Codex には送らない（#90）。
+    /// 知らせは、書けるもの、動いているもの、起こし直せるものの順に送る。もう受けない Codex には送らない（#90）。
     #[test]
     fn a_notice_prefers_a_writer_that_can_still_answer() {
         let writer = |id: &str, provider, state| {
@@ -1730,9 +1801,11 @@ mod tests {
         let ending = writer("ending", "codex", "interrupted");
         let lost = writer("lost", "codex", "unknown");
         for (writers, expected) in [
-            (vec![&live, &claude, &codex], "codex"),
+            (vec![&live, &claude, &codex], "live"),
             (vec![&codex, &live, &claude], "live"),
-            (vec![&codex, &claude], "codex"),
+            (vec![&codex, &claude], "claude"),
+            (vec![&claude, &codex], "claude"),
+            (vec![&codex, &ending], "codex"),
             (vec![&live, &ending, &lost], "live"),
             (vec![&claude, &ending, &lost], "claude"),
         ] {
@@ -1872,6 +1945,84 @@ mod tests {
         StoredState {
             works,
             ..StoredState::default()
+        }
+    }
+
+    /// 同じ Track の別の Issue の会話は、PR の Issue か Track だけの会話がいれば、書いている会話に数えない（#2170）。
+    #[test]
+    fn a_writer_of_another_issue_counts_only_when_there_is_no_other() {
+        let mut state = state_with(&[(1, 7, PrState::Open), (3, 9, PrState::Open)]);
+        let link = |issue: u32| {
+            serde_json::json!({
+                "item": { "kind": "issue", "data": {
+                    "repo": { "owner": "o", "name": "r" }, "number": issue,
+                } },
+                "origin": "manual",
+            })
+        };
+        state.tracks = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "t", "project": "p", "title": "T", "column": "in_progress",
+                "created_at": "2026-12-27T00:00:00Z", "updated_at": "2026-12-27T00:00:00Z",
+                "links": [link(1), link(3)],
+            }))
+            .unwrap(),
+        ];
+        let session = |id: &str, provider: &str, state: &str, issue: Option<u32>| {
+            let value = serde_json::json!({
+                "id": id, "provider": provider, "state": state, "freshness": "fresh", "host": "h",
+                "role": "work", "ownership": { "kind": "owned", "data": { "pid": 1 } },
+            });
+            let work = issue.map(|issue| {
+                BindingTarget::Work(WorkRef {
+                    project: ProjectId("p".into()),
+                    repo: RepoRef {
+                        owner: "o".into(),
+                        name: "r".into(),
+                    },
+                    issue: IssueNumber(issue),
+                })
+            });
+            let targets = [Some(BindingTarget::Track(TrackId("t".into()))), work];
+            (
+                serde_json::from_value::<AgentSession>(value).unwrap(),
+                targets,
+            )
+        };
+        let own = |state| session("own", "claude_code", state, Some(1));
+        let other = || session("other", "claude_code", "working", Some(3));
+        let track = || session("track", "claude_code", "idle", None);
+        let codex = |state| session("codex", "codex", state, Some(1));
+        for (sessions, expected, idle) in [
+            (vec![own("idle"), other()], "own", true),
+            (vec![own("unknown"), other()], "own", true),
+            (vec![own("idle"), track(), other()], "track", true),
+            (vec![track(), other()], "track", true),
+            (vec![other()], "other", false),
+            (vec![codex("idle"), other()], "codex", true),
+            (vec![codex("interrupted"), other()], "other", false),
+        ] {
+            (state.sessions, state.bindings) = (Vec::new(), Vec::new());
+            for (session, targets) in sessions {
+                let binding = |target| WorkBinding {
+                    target,
+                    session: session.id.clone(),
+                };
+                state
+                    .bindings
+                    .extend(targets.into_iter().flatten().map(binding));
+                state.sessions.push(session);
+            }
+            let pr = GitHubItem::new(
+                RepoRef {
+                    owner: "o".into(),
+                    name: "r".into(),
+                },
+                IssueNumber(7),
+            );
+            let found = writers(&state, &NoticeTarget::Pr(pr.clone()));
+            assert_eq!(pick_writer(&found).unwrap().id.0, expected);
+            assert_eq!(writers_idle(&state, &pr), Some(idle), "{expected}");
         }
     }
 

@@ -445,10 +445,88 @@ async fn a_codex_told_to_wait_goes_on_after_the_earlier_track() {
     }
 }
 
-/// 自動の開始は、すぐ渡せない Codex には並べずに待つ。その会話が終わったら、新しい会話で1つだけ始める。
+/// 待たせた作業の続きは、止めたかどうかによらず、書ける会話のうち新しいものに渡す。書ける会話がなく、あとから開いた Codex
+/// だけなら、終わるのを待って、新しい会話で始める（#2178）。
+#[tokio::test]
+async fn the_continuation_of_a_held_work_prefers_a_session_that_can_write() {
+    const CLAUDE: Option<Provider> = None;
+    const CODEX: Option<Provider> = Some(Provider::Codex);
+    let cases = [
+        (None, CODEX, "待つ"),
+        (Some(CLAUDE), CODEX, "止めたもの"),
+        (Some(CLAUDE), CLAUDE, "あとのもの"),
+        (Some(CODEX), CLAUDE, "あとのもの"),
+    ];
+    for (n, (stopped, later, expected)) in cases.into_iter().enumerate() {
+        let disk = Disk::new(&format!("send-late-{n}"));
+        let (d, [_, earlier], ask) = asked_to_hold(&disk).await;
+        let open = async |k: &str, provider: Option<Provider>| {
+            let request = StartSessionRequest {
+                provider,
+                ..idle_codex(k)
+            };
+            let id = d.start(request).unwrap().id;
+            d.until(&id, SessionState::Idle).await;
+            d.h.advance(5);
+            id
+        };
+        let stopped = match stopped {
+            Some(provider) => Some(open("stopped", provider).await),
+            None => None,
+        };
+        let hold = AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+        });
+        let _: AttentionItem = read(answer(&d.h, &ask, hold, "hold").await).await;
+        if let (Some(id), true) = (&stopped, d.claude_starts() == 1) {
+            // 止まるようにという知らせへの返事が終わる。
+            d.claude.finish_turn(0);
+            d.until(id, SessionState::Idle).await;
+        }
+        d.h.advance(5);
+        let last = open("later", later).await;
+        let done = UpdateTrackRequest {
+            column: Some(Column::Done),
+            ..track_change("done")
+        };
+        let _: Track = read(d.h.post(&format!("/v2/tracks/{earlier}"), &done).await).await;
+        for _ in 0..3 {
+            d.h.advance(60);
+            d.h.service.start_ready_tracks().unwrap();
+        }
+        let started = async || {
+            let auto = card_of(&d.h.state().await, 1).track.auto_start;
+            auto.unwrap().started
+        };
+        let first = started().await;
+        if expected != "待つ" {
+            let to = if expected == "あとのもの" {
+                Some(last)
+            } else {
+                stopped
+            };
+            assert_eq!(first.unwrap().session, to, "{n}");
+            continue;
+        }
+        assert_eq!(first, None);
+        let world = d.world();
+        assert!(world.turns().is_empty() && d.rows(&last).is_empty());
+        world.crash();
+        d.until_free(&disk, &last);
+        d.h.service.start_ready_tracks().unwrap();
+        d.h.service.start_ready_tracks().unwrap();
+        let session = started().await.unwrap().session;
+        assert!(session.is_some_and(|new| new != last));
+        assert_eq!((d.codex_starts(), d.claude_starts()), (1, 1));
+    }
+}
+
+/// 自動の開始は、読むだけの Codex には、手が空いていても渡さずに待ち、わけを札に出す（#2178）。その会話が終わったら、
+/// 新しい会話で1つだけ始める。
 #[tokio::test]
 async fn an_automatic_start_never_waits_inside_codex() {
-    for (n, case) in ["準備中", "作業中", "断られた発言", "閉じる途中"]
+    for (n, case) in ["準備中", "手すき", "作業中", "断られた発言", "閉じる途中"]
         .into_iter()
         .enumerate()
     {
@@ -494,6 +572,13 @@ async fn an_automatic_start_never_waits_inside_codex() {
         };
         assert_eq!(started().await, None, "{case}");
         assert_eq!(d.claude_starts(), 0, "{case}");
+        let badge = card_of(&d.h.state().await, 1).display.order.unwrap().badge;
+        let label = badge.unwrap().label;
+        assert_eq!(
+            label.contains("開いている Codex の会話が終わるのを"),
+            case != "閉じる途中",
+            "{case}: {label}"
+        );
 
         world.stuck.store(false, Ordering::SeqCst);
         world.crash();
