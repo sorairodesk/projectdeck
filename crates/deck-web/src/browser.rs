@@ -6,7 +6,7 @@
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::*;
 
-use deck_api::StateSnapshot;
+use deck_api::{Rev, StateSnapshot, Timestamp};
 
 use std::cell::{Cell, RefCell};
 
@@ -52,49 +52,15 @@ pub fn store_mode(value: DataMode) {
     }
 }
 
-/// 前回保存した状態。読めないもの（形が変わったなど）は消して、無いものとして扱う。
+/// 前回保存した状態（[`cache::load`]）。
 pub fn stored_snapshot() -> Option<StateSnapshot> {
-    let storage = storage()?;
-    let text = storage.get_item(cache::STORAGE_KEY).ok().flatten()?;
-    let snapshot = cache::decode(&text);
-    if snapshot.is_none() {
-        let _ = storage.remove_item(cache::STORAGE_KEY);
-    }
-    snapshot
+    cache::load(&Local::open())
 }
 
-/// 状態を保存する。書けないとき（容量切れ）は、まず下書きを古いものから空けて書き直し、それでも
-/// 書けなければ前の状態を消してから書き直す（下書きのせいで前の状態を失わない）。
-/// 大きすぎるときと、それでも書けないときは、古いものを残さず消す。
-pub fn store_snapshot(snapshot: &StateSnapshot) {
-    let Some(storage) = storage() else {
-        return;
-    };
-    let Some(text) = cache::encode(snapshot) else {
-        let _ = storage.remove_item(cache::STORAGE_KEY);
-        return;
-    };
-    let write = || storage.set_item(cache::STORAGE_KEY, &text).is_ok();
-    if write() {
-        return;
-    }
-    // 前の状態より大きくなった分に、ゆとりを足して空ける。
-    let old = storage
-        .get_item(cache::STORAGE_KEY)
-        .ok()
-        .flatten()
-        .map_or(0, |old| draft_store::units(&old));
-    let need = draft_store::units(&text).saturating_sub(old) + SNAPSHOT_SLACK_UNITS;
-    let local = Local(Some(storage.clone()));
-    if draft_store::evict(&local, now_ms(), None, need) && write() {
-        return;
-    }
-    let _ = storage.remove_item(cache::STORAGE_KEY);
-    let _ = write();
+/// 状態を保存する（[`cache::Stash::save`]）。`rev` と `at` は、今の状態の版と時刻。
+pub fn store_snapshot(stash: &cache::Stash, rev: Rev, at: Timestamp) {
+    stash.save(&Local::open(), rev, at, now_ms());
 }
-
-/// 状態を書けなかったときに、下書きから空けるゆとり（UTF-16 の単位の数）。
-const SNAPSHOT_SLACK_UNITS: usize = 64 * 1024;
 
 /// この端末の配色の選び方。保存が無ければ既定（ダーク）。
 pub fn stored_theme() -> ThemeChoice {
@@ -356,7 +322,7 @@ pub fn store_outside_skipped(keys: &[String]) {
 /// 端末の小さな表（スヌーズ、既読の位置、定型文、ピン留め）を `key` に書く。`raw` が `None` なら消す。書けたら `true`。
 ///
 /// 書けないとき（容量切れ）は、下書きは消さない。前と比べて増える分を、前回保存した状態
-/// （[`cache::STORAGE_KEY`]、サービスから取り直せる）を消して空けられるときだけ、それを消して書き直す。
+/// （[`cache`]、サービスから取り直せる）を消して空けられるときだけ、それを消して書き直す。
 /// それでも書けなければ諦める（画面の中の表は続け、開き直すと戻る）。
 fn store_small(key: &str, raw: Option<&str>) -> bool {
     let Some(storage) = storage() else {
@@ -377,17 +343,11 @@ fn store_small(key: &str, raw: Option<&str>) -> bool {
             draft_store::units(key) + draft_store::units(&old)
         });
     let need = (draft_store::units(key) + draft_store::units(raw)).saturating_sub(old);
-    let cached = storage
-        .get_item(cache::STORAGE_KEY)
-        .ok()
-        .flatten()
-        .map_or(0, |text| {
-            draft_store::units(cache::STORAGE_KEY) + draft_store::units(&text)
-        });
-    if need == 0 || cached < need {
+    let local = Local(Some(storage.clone()));
+    if need == 0 || cache::stored_units(&local) < need {
         return false;
     }
-    let _ = storage.remove_item(cache::STORAGE_KEY);
+    cache::clear(&local);
     write()
 }
 

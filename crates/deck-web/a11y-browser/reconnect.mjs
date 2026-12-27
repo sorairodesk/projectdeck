@@ -13,6 +13,7 @@
 // - 切れている間に開いて失敗した画面と一覧が、つながり直すと開き直さずに出る。
 // - 切れている間は取りに行かず、1回のつながり直しで同じ取得を2度しない。取れているものは取り直さない。
 // - 省通信の間は、発言の下のための一覧を読まない。
+// - 全体を取ったあとに届いた出来事も、ブラウザに残る。つながらないまま開き直しても、当てた状態が出る（#746）。
 
 import assert from "node:assert/strict";
 import net from "node:net";
@@ -250,6 +251,56 @@ async function main() {
       await drop(at, false, async () => {});
       await at.page.waitForTimeout(CALM_MS);
       assert.equal(count(at, list), 0, "取れているのに取り直した");
+      await finish(at);
+    },
+    async "つながらないまま開き直しても、あとから届いた出来事まで当てた状態が出る"() {
+      const post = async (pathname, body) => {
+        const res = await fetch(new URL(pathname, api), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) throw new Error(`${pathname} が ${res.status}`);
+      };
+      const active = (value) => post(`/v2/projects/${PROJECT}/active`, { active: value });
+      const at = await open(`#/projects/${PROJECT}/settings`);
+      const shown = (text) => at.page.locator(".actions > span").getByText(text, { exact: true });
+      /// 画面が隠れるときと同じく書かせて、残した全体と、出来事の列の行を読む。
+      const kept = async () => {
+        const [state, events] = await at.page.evaluate(() => {
+          window.dispatchEvent(new Event("pagehide"));
+          return ["deck-web.snapshot.v1", "deck-web.snapshot-events.v1"].map((name) => localStorage.getItem(name));
+        });
+        const [head, ...lines] = events.split("\n");
+        return { state: JSON.parse(state), head: head.split(" ").map(Number), kinds: lines.map((line) => JSON.parse(line).event.kind) };
+      };
+      await shown("Active").waitFor();
+      try {
+        // 計算した欄に効かない出来事なので、全体は取り直されず、出来事として残る。
+        at.gets.length = 0;
+        await active(false);
+        await shown("非アクティブ").waitFor();
+        await at.page.waitForTimeout(CALM_MS);
+        assert.equal(count(at, "/v2/state"), 0, "全体を取り直した");
+        const first = await kept();
+        assert.equal(first.state.projects.find((p) => p.id === PROJECT).active, true, "全体は届いたときのまま残す");
+        assert.deepEqual(first.kinds, ["project_updated"]);
+        // 計算した欄に効く出来事なら、全体が取り直され、それまでの出来事は捨てられる。
+        await post("/v2/tracks", { project: PROJECT, title: "残し方の確かめ", column: "todo", idempotency_key: `reconnect-track-${Date.now()}` });
+        await until(async () => count(at, "/v2/state") > 0, "全体を取り直した");
+        await at.page.waitForTimeout(CALM_MS);
+        await active(true);
+        await shown("Active").waitFor();
+        const second = await kept();
+        assert.ok(second.head[0] > first.head[0], "取り直した全体の版になる");
+        assert.equal(second.state.projects.find((p) => p.id === PROJECT).active, false);
+        assert.deepEqual(second.kinds, ["project_updated"]);
+        await at.page.route(/\/v2\/(state|events)(\?|$)/, (request) => request.abort());
+        await at.page.reload();
+        await shown("Active").waitFor();
+      } finally {
+        await active(true);
+      }
       await finish(at);
     },
   };

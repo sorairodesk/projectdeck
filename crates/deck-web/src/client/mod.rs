@@ -256,8 +256,11 @@ async fn screen_send<T: DeserializeOwned>(
 }
 
 async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientError> {
-    let text = response_text(response).await?;
-    serde_json::from_str(&text).map_err(|error| ClientError::Decode(error.to_string()))
+    decode_text(&response_text(response).await?)
+}
+
+fn decode_text<T: DeserializeOwned>(text: &str) -> Result<T, ClientError> {
+    serde_json::from_str(text).map_err(|error| ClientError::Decode(error.to_string()))
 }
 
 pub fn json_text<T: Serialize>(value: &T) -> Result<String, ClientError> {
@@ -278,8 +281,8 @@ pub fn new_key() -> IdempotencyKey {
 pub enum StreamNotice {
     /// つながった（つなぎ直しを含む）。
     Open,
-    /// 出来事が1件届いた。
-    Event(Box<EventEnvelope>),
+    /// 出来事が1件届いた。読んだものと、届いた文字列。
+    Event(Box<EventEnvelope>, String),
     /// つながっている印（`event: ping`）が届いた。
     Alive,
     /// 切れた。`closed` が真ならブラウザはつなぎ直さない。
@@ -335,12 +338,10 @@ pub fn open_stream(
         let notify = notify.clone();
         Closure::<dyn FnMut(MessageEvent)>::new(move |message: MessageEvent| {
             // 知らない種類の出来事は読み飛ばす。
-            if let Some(event) = message
-                .data()
-                .as_string()
-                .and_then(|d| deck::parse_event(&d))
+            if let Some(text) = message.data().as_string()
+                && let Some(event) = deck::parse_event(&text)
             {
-                notify(StreamNotice::Event(Box::new(event)));
+                notify(StreamNotice::Event(Box::new(event), text));
             }
         })
     };

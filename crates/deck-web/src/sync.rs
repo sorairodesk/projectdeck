@@ -10,6 +10,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::base::{Connection, DataMode, ModeState};
+use crate::cache::{self, Stash};
 use crate::chat::Chat;
 use crate::client::{self, Stream, StreamNotice};
 use crate::deck::{self, Applied};
@@ -182,14 +183,19 @@ pub fn start(shared: Shared) {
             }
         });
     }
-    keep_stored(shared);
-    spawn_local(refetch_cards(shared, Rc::clone(&outdated)));
-    spawn_local(run(shared, stream, outdated, liveness));
+    let stash = Rc::<RefCell<Stash>>::default();
+    keep_stored(shared, Rc::clone(&stash));
+    spawn_local(refetch_cards(
+        shared,
+        Rc::clone(&outdated),
+        Rc::clone(&stash),
+    ));
+    spawn_local(run(shared, stream, outdated, liveness, stash));
 }
 
 /// 手元の状態を、変わっていれば数秒おきに、画面が隠れるときはすぐに、ブラウザに保存する。
 /// 開き直したとき、つながる前にも前回の状態を出すためである。
-fn keep_stored(shared: Shared) {
+fn keep_stored(shared: Shared, stash: Rc<RefCell<Stash>>) {
     let stored_rev: Rc<Cell<Option<Rev>>> = Rc::new(Cell::new(
         shared
             .snapshot
@@ -206,7 +212,7 @@ fn keep_stored(shared: Shared) {
                 if let Some(s) = s
                     && stored_rev.get() != Some(s.rev)
                 {
-                    browser::store_snapshot(s);
+                    browser::store_snapshot(&stash.borrow(), s.rev, s.generated_at);
                     stored_rev.set(Some(s.rev));
                 }
             });
@@ -238,7 +244,7 @@ fn note_clock(shared: Shared, snapshot: &StateSnapshot) {
 
 /// 印が立っていれば、全体を取り直す。計算した欄は出来事で届かないためである。
 /// 手元より古い版の応答は捨てて、次の回に取り直す。
-async fn refetch_cards(shared: Shared, outdated: Rc<Cell<bool>>) {
+async fn refetch_cards(shared: Shared, outdated: Rc<Cell<bool>>, stash: Rc<RefCell<Stash>>) {
     loop {
         let saver = shared.mode.get_untracked().mode.is_saver();
         client::sleep(if saver { SAVER_REFETCH_MS } else { REFETCH_MS }).await;
@@ -246,12 +252,13 @@ async fn refetch_cards(shared: Shared, outdated: Rc<Cell<bool>>) {
             continue;
         }
         match client::fetch_state().await {
-            Ok(fetched) => {
+            Ok((fetched, text)) => {
                 note_clock(shared, &fetched);
                 let current = shared
                     .snapshot
                     .with_untracked(|s| s.as_ref().map(|s| s.rev));
                 if current.is_some_and(|rev| fetched.rev >= rev) {
+                    stash.borrow_mut().restart(text, fetched.rev);
                     shared.snapshot.set(Some(fetched));
                 } else {
                     outdated.set(true);
@@ -271,6 +278,7 @@ async fn run(
     stream: Rc<RefCell<Option<Stream>>>,
     outdated: Rc<Cell<bool>>,
     liveness: Liveness,
+    stash: Rc<RefCell<Stash>>,
 ) {
     let mut need_state = true;
     let mut failures: u32 = 0;
@@ -283,8 +291,9 @@ async fn run(
         liveness.catch_up.borrow_mut().reopening();
         if need_state {
             match client::fetch_state().await {
-                Ok(snapshot) => {
+                Ok((snapshot, text)) => {
                     note_clock(shared, &snapshot);
+                    stash.borrow_mut().restart(text, snapshot.rev);
                     shared.snapshot.set(Some(snapshot));
                     shared.cached.set(false);
                     shared.chat.update(Chat::mark_stale);
@@ -311,8 +320,17 @@ async fn run(
             let outdated = Rc::clone(&outdated);
             let step_calls = Rc::clone(&step_calls);
             let liveness = liveness.clone();
+            let stash = Rc::clone(&stash);
             move |notice: StreamNotice| {
-                on_notice(shared, &resync, &outdated, &step_calls, &liveness, notice)
+                on_notice(
+                    shared,
+                    &resync,
+                    &outdated,
+                    &step_calls,
+                    &liveness,
+                    &stash,
+                    notice,
+                )
             }
         };
         // 開いた時から、届くまでの時間を数える。
@@ -379,6 +397,7 @@ fn on_notice(
     outdated: &Cell<bool>,
     step_calls: &RefCell<deck::StepCalls>,
     liveness: &Liveness,
+    stash: &RefCell<Stash>,
     notice: StreamNotice,
 ) {
     if !matches!(notice, StreamNotice::Error { .. }) {
@@ -387,7 +406,7 @@ fn on_notice(
     match notice {
         StreamNotice::Open => liveness.online(shared),
         StreamNotice::Alive => {}
-        StreamNotice::Event(event) => {
+        StreamNotice::Event(event, text) => {
             if matches!(
                 event.event,
                 DeckEvent::ThreadCreated(_)
@@ -412,6 +431,7 @@ fn on_notice(
             let changes_cards = changes_steps
                 || deck::changes_cards(&event.event)
                 || deck::changes_said(&event.event);
+            let changes_state = cache::changes_state(&event.event);
             let mut applied = Applied::Stale;
             shared.snapshot.update(|current| {
                 if let Some(snapshot) = current {
@@ -420,6 +440,9 @@ fn on_notice(
             });
             match applied {
                 Applied::Changed => {
+                    if changes_state {
+                        stash.borrow_mut().push(&text);
+                    }
                     liveness.online(shared);
                     if changes_cards {
                         outdated.set(true);
