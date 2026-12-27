@@ -23,6 +23,25 @@ public struct ApprovalNotOffered: Error, Equatable, Sendable {
 }
 
 extension AttentionItem {
+    /// 版を確かめる確認の答えが、エージェントに渡ったと分かるまでの段階（#2176）。答えた応答は「渡している途中」で返り、
+    /// 渡り終わったことは、判断待ちの出来事では届かない。
+    enum Handover: Int, Comparable {
+        /// 答えたことだけ分かる（ほかの画面で答えて、閉じた出来事だけが届いた）。
+        case unheard
+        case going
+        /// 渡した、渡していない、分からないのどれかに決まった。版のない判断待ちは、いつもこれ。
+        case settled
+
+        static func < (a: Handover, b: Handover) -> Bool { a.rawValue < b.rawValue }
+    }
+
+    var handover: Handover {
+        guard let approval = permission?.approval else { return .settled }
+        // 渡さずに閉じた確認には、段階がない。サービスの要約が付いていれば、それで決まり。
+        guard let delivery = approval.delivery else { return display?.answer_summary == nil ? .unheard : .settled }
+        return delivery.state == "pending" ? .going : .settled
+    }
+
     /// 「拒否」で送られる答え。権限の確認でないか、断れなければ `nil`。版のない確認は、いつも `deny`。
     public var refusal: ApprovalChoice? {
         guard kind == .permission, let permission else { return nil }
@@ -75,9 +94,15 @@ public struct PermissionButtons: Equatable, Sendable {
         extras = false
     }
 
-    /// 出せるボタンが1つもない（知らない選択肢だけの、新しいサービス）。
-    public var isEmpty: Bool { !allow && deny == nil }
+    /// 許可のボタンを出さないわけ。出しているなら `nil`。
+    public var note: String? {
+        if allow { return nil }
+        return deny == nil ? Self.emptyText : Self.denyOnlyText
+    }
 
-    /// `isEmpty` のときに出す文。
-    public static let emptyText = "この確認には、このアプリでは答えられません。アプリを新しくしてください。"
+    /// 許可は選べず、断ることだけできるときの文（Web と同じ文）。
+    static let denyOnlyText = "この確認は、Deck からは許可できません。断ることだけできます。"
+
+    /// 出せるボタンが1つもない（知らない選択肢だけの、新しいサービス）ときの文。
+    static let emptyText = "この確認には、このアプリでは答えられません。アプリを新しくしてください。"
 }

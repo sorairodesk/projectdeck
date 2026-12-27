@@ -89,6 +89,12 @@ public final class DeckModel {
     @ObservationIgnored private var pendingForwards: [AttentionId: (item: AttentionItem, plan: ForwardPlan)] = [:]
     /// 最後にまとめて送った組の記録（#994）を残している途中のもの。試験が終わりを待つのに使う。
     @ObservationIgnored private(set) var groupRecording: Task<Void, Never>?
+    /// 版を確かめる確認の選べる答えか、答えが渡ったかが、変わったかもしれないと知った回数（#2176）。
+    @ObservationIgnored private var approvalChanges = 0
+    /// そのうち、取り直しで読んだところまでの回数。
+    @ObservationIgnored private var approvalChangesRead = 0
+    /// 上の取り直しの途中のもの。同時に2本流さない。試験が終わりを待つのにも使う。
+    @ObservationIgnored private(set) var approvalReading: Task<Void, Never>?
     /// 閉じた判断待ちをサービスから最後に読んだ時刻。読みすぎないようにする。
     @ObservationIgnored private var resolvedLoadedAt: Date?
     /// 同じ操作のやり直しで同じ鍵を使い、二重に処理されないようにする。
@@ -182,16 +188,22 @@ public final class DeckModel {
     @discardableResult
     public func refresh(full: Bool = false) async -> Bool {
         let before = state?.rev
+        let changes = approvalChanges
+        // 選べる答えが変わったと知らせた出来事で、版だけが先に進んでいる。版を添えると「変わっていない」と返る。
+        let known = full || changes != approvalChangesRead ? nil : before
         do {
-            let fetched = try await client.state(ifNoneMatch: full ? nil : before)
+            let fetched = try await client.state(ifNoneMatch: known)
             let now = Date()
             switch fetched {
             case .changed(let snapshot):
                 // 応答を待つ間に出来事で先へ進んでいたら、それより古いスナップショットは使わない。
                 if !full, let current = state?.rev, current != before, snapshot.rev < current {
+                    state?.takeApprovals(from: snapshot)
+                    approvalChangesRead = max(approvalChangesRead, changes)
                     break
                 }
                 state = DeckState(snapshot)
+                approvalChangesRead = max(approvalChangesRead, changes)
                 saveNow()
                 await reloadAfterGap()
             case .notModified:
@@ -228,6 +240,8 @@ public final class DeckModel {
                 state?.confirm(at: time)
                 lastFetched = time
                 connection = .online
+                // 前の取り直しに失敗していれば、もう一度読む。
+                readApprovals()
             case .event(let envelope):
                 apply(envelope)
             case .disconnected(let error):
@@ -262,6 +276,8 @@ public final class DeckModel {
         lastFetched = Date()
 
         switch event {
+        case .sessionUpdated(let session):
+            noteApprovalChange(in: session.id)
         case .messageAppended(let message):
             conversations[message.session]?.insert(message)
         case .messageDelta(let delta):
@@ -279,6 +295,40 @@ public final class DeckModel {
         save()
     }
 
+    /// 会話の出来事を受けた。版を確かめる確認が開いていれば選べる答えが、答えたものが渡っている途中なら渡ったかが、変わった
+    /// かもしれないので取り直す（#2176）。どちらも、出来事は会話のものしか届かない（Web も同じところで取り直す）。
+    private func noteApprovalChange(in session: SessionId) {
+        let open = state?.attention.contains { $0.session == session && $0.permission?.approval != nil } ?? false
+        let handing = resolved.contains { $0.session == session && $0.handover != .settled }
+        guard open || handing else { return }
+        approvalChanges += 1
+        readApprovals()
+    }
+
+    /// 閉じた確認に、答えが渡ったかまだ分からないものがあるか。
+    private var hasHandingOver: Bool { resolved.contains { $0.handover != .settled } }
+
+    /// 変わったかもしれない確認を取り直す。読んでいる間にまた変わったら、読み終えてからもう一度読む。読めなければ、次の
+    /// 出来事か、つながり直したときに読む。
+    private func readApprovals() {
+        guard approvalReading == nil, approvalChanges != approvalChangesRead else { return }
+        approvalReading = Task {
+            defer { approvalReading = nil }
+            while approvalChanges != approvalChangesRead {
+                let changes = approvalChanges
+                if hasHandingOver {
+                    guard await readResolved() else { return }
+                }
+                if state?.attention.contains(where: { $0.permission?.approval != nil }) ?? false {
+                    guard case .changed(let snapshot)? = try? await client.state(ifNoneMatch: nil) else { return }
+                    state?.takeApprovals(from: snapshot)
+                    save()
+                }
+                approvalChangesRead = max(approvalChangesRead, changes)
+            }
+        }
+    }
+
     /// 全体を取り直したときは、開いた会話と全体の流れも取り直す（その間の出来事は届かないため）。
     private func reloadAfterGap() async {
         await withTaskGroup(of: Void.self) { group in
@@ -287,6 +337,9 @@ public final class DeckModel {
             }
             if !timeline.isEmpty {
                 group.addTask { await self.loadTimeline() }
+            }
+            if hasHandingOver {
+                group.addTask { await self.readResolved() }
             }
         }
     }
@@ -791,18 +844,28 @@ public final class DeckModel {
     }
 
     /// 閉じた判断待ちをサービスから読み、このアプリで閉じたものと合わせる。読めなければ今のまま（知らせない）。
-    /// 1分以内に読んでいれば読まない。
+    /// 1分以内に読んでいれば読まない。ただし、答えが渡っている途中のものがあれば読む（#2176）。
     public func loadResolved(now: Date = Date()) async {
-        if let at = resolvedLoadedAt, now.timeIntervalSince(at) < 60 {
-            return
-        }
-        guard let list = try? await client.resolvedAttention() else { return }
+        if let at = resolvedLoadedAt, now.timeIntervalSince(at) < 60, !hasHandingOver { return }
+        await readResolved(now: now)
+    }
+
+    /// 閉じた判断待ちを読み、手元の行をサービスの行に替える（要約と、答えが渡ったかが入っている）。サービスにまだない行は
+    /// 残す。前の要求の遅れた応答で、渡り終わったものを「渡している途中」へ戻さない。
+    @discardableResult
+    private func readResolved(now: Date = Date()) async -> Bool {
+        guard let list = try? await client.resolvedAttention() else { return false }
         resolvedLoadedAt = now
         var merged = resolved
-        for item in list.items where !merged.contains(where: { $0.id == item.id }) {
-            merged.append(item)
+        for item in list.items {
+            if let index = merged.firstIndex(where: { $0.id == item.id }) {
+                if item.handover >= merged[index].handover { merged[index] = item }
+            } else {
+                merged.append(item)
+            }
         }
         resolved = merged.sorted { ($0.resolved_at ?? .distantPast) > ($1.resolved_at ?? .distantPast) }
+        return true
     }
 
     /// 待ち行列に入れた答えが届いたときに、似た判断待ちへも送るよう覚える。
@@ -1244,6 +1307,8 @@ public final class DeckModel {
     }
 
     private func remember(_ item: AttentionItem) {
+        // 答えの応答より先に、渡り終わったことを読んでいれば、そのままにする（#2176）。
+        if let shown = resolved.first(where: { $0.id == item.id }), shown.handover > item.handover { return }
         resolved.removeAll { $0.id == item.id }
         resolved.insert(item, at: 0)
     }

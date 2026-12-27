@@ -67,9 +67,9 @@ struct PermissionBody: View {
             if let path = preview.blockedPath {
                 Text("作業フォルダの外：\(path)").font(.caption).foregroundStyle(Theme.ink2)
             }
-            if buttons.isEmpty {
-                Text(PermissionButtons.emptyText).font(.caption).foregroundStyle(Theme.red)
-            } else if buttons.allow, !canAllow {
+            if let note = buttons.note {
+                Text(note).font(.caption).foregroundStyle(Theme.red)
+            } else if !canAllow {
                 Text("内容の一部が省かれています。全体を表示できるまで許可できません。")
                     .font(.caption)
                     .foregroundStyle(Theme.red)

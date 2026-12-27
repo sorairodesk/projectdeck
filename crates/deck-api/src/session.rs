@@ -204,11 +204,12 @@ pub struct AgentSession {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "known_paused_hold"
     )]
+    #[typeshare(skip)]
     pub paused_hold: Option<PausedHold>,
 }
 
 /// 更新のために一時停止した作業の続きを、まだ頼めないわけ（#1237）。どちらも、利用者が解けば Deck が続きを頼む。
-#[typeshare]
+// アプリは使わないので、Swift の型に出さない（知らない値が来ると、アプリが状態の全体を読めなくなる、#2176）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PausedHold {

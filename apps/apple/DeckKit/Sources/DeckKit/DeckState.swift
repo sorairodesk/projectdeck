@@ -62,6 +62,18 @@ public struct DeckState: Sendable, Equatable {
             pr_reviews: prReviews.isEmpty ? nil : prReviews, said: nil)
     }
 
+    /// 開いている、版を確かめる確認を、取り直したスナップショットの中身に替える（#2176）。選べる答えが変わったことは、
+    /// 会話の出来事でしか届かない。閉じた・開いたは出来事で届くので、ここでは足したり外したりしない。
+    /// 今の状態の元のほうが新しければ、変わったあとの中身がもう入っているので、何もしない。
+    mutating func takeApprovals(from fetched: StateSnapshot) {
+        guard fetched.rev >= snapshotRev else { return }
+        for item in fetched.attention where item.permission?.approval != nil {
+            if let index = attention.firstIndex(where: { $0.id == item.id }) {
+                attention[index] = item
+            }
+        }
+    }
+
     /// 回答の応答を受けた判断待ちを、出来事を待たずに外す。
     public mutating func removeAttention(_ id: AttentionId) {
         attention.removeAll { $0.id == id }

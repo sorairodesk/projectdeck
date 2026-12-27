@@ -13,6 +13,21 @@ final class ConformanceTests: XCTestCase {
         XCTAssertEqual(try JSONValue.parse(written), try JSONValue.parse(data), name)
     }
 
+    /// `paused_hold` はアプリの型に出していない（#2176）。知らないわけが来ても、応答を読める。
+    private func checkPausedHoldIsLeftOut(_ name: String) throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture(name)) as? [String: Any])
+        var session = try XCTUnwrap(object["session"] as? [String: Any])
+        XCTAssertNotNil(session["paused_hold"])
+        session["paused_hold"] = "a_new_reason"
+        object["session"] = session
+        let data = try JSONSerialization.data(withJSONObject: object)
+        let written = try DeckJSON.encoder().encode(try DeckJSON.decoder().decode(SessionResponse.self, from: data))
+        session["paused_hold"] = nil
+        object["session"] = session
+        XCTAssertEqual(
+            try JSONValue.parse(written), try JSONValue.parse(JSONSerialization.data(withJSONObject: object)), name)
+    }
+
     /// 見本のファイル名から、読む型を決める。新しい見本が増えたら、ここに足すまでテストが落ちる。
     private func check(_ name: String) throws {
         switch name {
@@ -163,6 +178,7 @@ final class ConformanceTests: XCTestCase {
         case _ where name.hasPrefix("triage_track_request_"): try roundTrip(TriageTrackRequest.self, name)
         case _ where name.hasPrefix("track_provenance_"): try roundTrip(TrackProvenance.self, name)
         case _ where name.hasPrefix("attention_item_"): try roundTrip(AttentionItem.self, name)
+        case "session_response_paused_for_update": try checkPausedHoldIsLeftOut(name)
         case _ where name.hasPrefix("session_response_"): try roundTrip(SessionResponse.self, name)
         case _ where name.hasPrefix("event_"):
             try roundTrip(EventEnvelope.self, name)
