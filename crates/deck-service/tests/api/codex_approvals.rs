@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use crate::codex_start::codex_support::World;
 use crate::codex_start::{Deck, Disk};
 use crate::common::*;
+use crate::dot::set_up_dot;
+use crate::gateway::{agent_token, enable_cloud, gateway_tool};
 
 impl World {
     /// コマンドの許可を求める。
@@ -132,6 +134,32 @@ async fn a_codex_card_opens_with_its_version() {
     }
     // 定期の整理は、答えも閉じもしない。
     d.h.advance(599);
+    assert_eq!(d.card().await.id, card.id);
+}
+
+/// 窓口は、Codex の確認を読めるが、答えられない。答えられないわけは、画面で答えること（docs/bot-gateway.md）。
+#[tokio::test]
+async fn the_gateway_only_reads_a_codex_card() {
+    let disk = Disk::new("approve-gateway");
+    let d = disk.open();
+    let _app = set_up_dot(&d.h, "").await;
+    let _dir = enable_cloud(&d.h);
+    let cloud = deck_service::cloud_router(d.h.service.clone());
+    let agent = agent_token(&d.h, "duet").await;
+    let (_, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    let read = json!({ "attention": card.id });
+    let (_, seen) = gateway_tool(&cloud, &agent, "read_attention", read).await;
+    assert_eq!(seen["can_answer"], false, "{seen}");
+    assert_eq!(seen["why_not"], "Codex の確認は、Deck の画面で答える");
+    for absent in ["actions", "caution", "version"] {
+        assert!(seen[absent].is_null(), "{seen}");
+    }
+    let deny =
+        json!({ "attention": card.id, "action": "deny", "version": "v", "approval": "断る" });
+    let (failed, text) = gateway_tool(&cloud, &agent, "answer_attention", deny).await;
+    assert!(failed, "{text}");
     assert_eq!(d.card().await.id, card.id);
 }
 

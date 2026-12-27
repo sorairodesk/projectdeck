@@ -30,7 +30,7 @@ use super::{Service, conflict, internal, is_ended, lock};
 const REASON_CHARS: usize = 200;
 
 /// 版の切り替えの準備中に、Codex の会話への発言を断る文。
-const DRAINING_CODEX: &str = "版の切り替えの準備中なので、Codex の会話には今は送れない";
+const DRAINING_CODEX: &str = "版の切り替えの準備中なので、Codex の会話には今は送れない。切り替えると、この会話は終わり、続きはできない";
 
 /// 版の切り替えの準備中なので断られただけか。何も残していないので、切り替えたあとに、別の相手へ送り直せる。
 pub(super) fn is_codex_drain_refusal(message: &str) -> bool {

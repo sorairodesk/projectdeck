@@ -55,7 +55,7 @@ pub fn closed_note(session: &AgentSession) -> Option<&'static str> {
             "この会話は、終わらせている途中なので、送れません。"
         }
         (Provider::Codex, SessionState::Unknown) => {
-            "前の Deck が動かしていた Codex なので、続きを送れません。続けるときは、作業の画面から新しい会話を始めてください。"
+            "前の Deck が動かしていた Codex なので、続きを送れません。終わったと確かめられたら、作業の画面から新しい会話を始められます。長く続くときは、PC を再起動すると確かめられます。"
         }
         (Provider::Codex, _) => {
             "このセッションは終わっているので、送れません。続けるときは、作業の画面から新しい会話を始めてください。"
@@ -368,7 +368,7 @@ mod tests {
     fn a_closed_codex_says_why_nothing_can_be_sent() {
         for (state, why, next) in [
             (SessionState::Interrupted, "終わらせている途中", false),
-            (SessionState::Unknown, "前の Deck が動かしていた", true),
+            (SessionState::Unknown, "確かめられたら", true),
             (SessionState::Done, "終わっている", true),
             (SessionState::Failed, "終わっている", true),
         ] {

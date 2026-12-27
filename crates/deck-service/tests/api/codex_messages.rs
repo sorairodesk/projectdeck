@@ -37,7 +37,7 @@ async fn go_away(h: &Harness, id: &SessionId, draining: bool) -> &'static str {
     if draining {
         h.emit(vec![as_codex(id, SessionState::Idle)]);
         h.service.start_drain(600, false).unwrap();
-        "版の切り替えの準備中"
+        "切り替えると、この会話は終わり、続きはできない"
     } else {
         h.emit(vec![as_codex(id, SessionState::Interrupted)]);
         "再開できない"
