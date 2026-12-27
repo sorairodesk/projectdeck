@@ -2522,7 +2522,7 @@ fn a_refused_ready_is_asked_less_often_and_does_not_hold_other_prs() {
         h.wait(30);
         h.tick();
     }
-    // 1時間のあいだ、4分・8分・16分・32分とあけて頼み直す。後ろの PR は、待たずにキューに入る。
+    // 4分・8分・16分・32分とあけて頼み直す。後ろの PR は、待たずにキューに入る。
     assert!((3..=6).contains(&asked()), "{:?}", h.writes());
     assert!(h.writes().contains(&"label #2 queue".into()));
     // 上限が戻れば、次に頼んだときに Ready になる。

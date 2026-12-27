@@ -278,7 +278,7 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 
 ## キューに入れたあとの引き戻し（`service/merge_queue/withdraw.rs`）
 
-独立レビューを通した PR は、Deck が Ready にして `queue` ラベルを付け、`auto-merge.yml` が自動マージを有効にします。Draft だった PR には、Ready にする前に `merge:held` ラベル（下）を付け、キューに入れたことを記録したあとの回に外します。そのあいだに push や失敗があっても、読んでいない head は入りません。GitHub は、書き込み権のある人が push しても自動マージを外しません（[GitHub の説明](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/automatically-merging-a-pull-request)）。そこで Deck は、キューにある PR を定期の処理のたびに見直し、次のときは引き戻します。
+独立レビューを通した PR は、Deck が Ready にして `queue` ラベルを付け、`auto-merge.yml` が自動マージを有効にします。Draft だった PR には、Ready にする前に `merge:held` ラベル（下）を付け、キューに入れたことを記録したあとの回に外します。そのあいだに push や失敗があっても、読んでいない head は入りません。GitHub は、書き込み権のある人が push しても自動マージを外しません（[GitHub の説明](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/automatically-merging-a-pull-request)）。そこで Deck は、キューにある PR を定期の処理のたびに見直し、次のときは引き戻します。Ready にするのを断られたら（利用制限、権限がないなど）、頼み直す間隔を4分・8分と倍に延ばし（1時間まで）、ほかの PR は先に進めます。
 
 | 起きたこと | 引き戻したあと |
 |---|---|
