@@ -10,25 +10,29 @@
 //!   設定の `detail` で中身も送る。
 //! - 本文（JSON）は `curl` の引数に置かず、標準入力から渡す（`--data-binary @-`）。引数は `ps` で
 //!   ほかの利用者からも見えるので、`detail` の判断待ちの中身を出さないため。
-//! - 送れなくても Deck の動きは止めない。標準エラーに書くだけにする。
+//! - 送れなくても Deck の動きは止めない。標準エラーに書き、開いている間に合わせて3回まで送り直す（#1850、
+//!   `push_ledger.rs`）。
 //! - おやすみモード（#412）の夜は、MCP 窓口の接続の許可だけを知らせ、ほかは朝のまとめに回す。
 //! - 企画の1日の目安に届いたら、急ぎでない判断待ちは1件ずつ送らず、次の朝の1通にまとめる
 //!   （#272、`service/attention_digest.rs`）。
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use deck_api::{
-    AttentionId, AttentionItem, AttentionKind, AttentionStatus, DeckEvent, OvernightSummary,
+    AttentionId, AttentionItem, AttentionKind, DeckEvent, EventEnvelope, OvernightSummary,
     Reversibility, TimeoutDefault, percent_encode,
 };
 use deck_sources::{CommandRunner, SystemRunner};
 use serde_json::{Value, json};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::time::MissedTickBehavior;
 
 use super::notifications::Notifications;
+use super::push_ledger::{PushLedger, TRIES, is_told};
 use crate::Service;
 use crate::attention;
 use crate::service::PushPlan;
@@ -357,93 +361,222 @@ pub fn attention_url(web: &str, id: &AttentionId) -> String {
     format!("{base}#/attention/{}", percent_encode(&id.0))
 }
 
+/// 送れていない判断待ちを探す間隔（#1850）。
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 /// 判断待ちが開くのを見張り、待つ時間がたってもまだ開いていれば ntfy で知らせる。送るかどうかと送り先は
 /// 送る直前の設定（[`Notifications`]）で決めるので、画面で変えたらすぐ効く。
+///
+/// 見張りは止めずに読み続け、送るのは1つの列で1件ずつ行う。送れなかったもの・取りこぼしたもの・起動し直す前に
+/// 送れていなかったものは、[`SWEEP_EVERY`] ごとの見回りが同じ列で送り直す（決まりは `push_ledger.rs`）。
 pub fn spawn_push(service: Arc<Service>, notifications: Arc<Notifications>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let subscribed = {
-            let service = service.clone();
-            spawn_blocking(move || service.subscribe(None)).await
-        };
-        let mut live = match subscribed {
-            Ok(Ok(subscription)) => subscription.live,
-            Ok(Err(error)) => {
-                eprintln!(
-                    "deck-service: ntfy の知らせを始められない: {}",
-                    error.message
-                );
-                return;
-            }
-            Err(error) => {
+        let begun = blocking(move || {
+            // 覚えを読むより先に見張り始め、その間に開いたものを落とさない。
+            let live = service.subscribe(None).map_err(|error| error.message)?.live;
+            Ok::<_, String>((live, Arc::new(PushDesk::open(service, notifications))))
+        });
+        let (live, desk) = match begun.await {
+            Some(Ok(begun)) => begun,
+            Some(Err(error)) => {
                 eprintln!("deck-service: ntfy の知らせを始められない: {error}");
                 return;
             }
+            None => return,
         };
-        loop {
-            let envelope = match live.recv().await {
-                Ok(envelope) => envelope,
-                // 遅れて取りこぼした分は知らせない（多くはすでに答えたもの）。
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return,
-            };
-            let DeckEvent::AttentionOpened(item) = &envelope.event else {
-                continue;
-            };
-            // リスクの段階の設定で Deck がその場で答えたものは知らせない。
-            if item.status != AttentionStatus::Open || item.is_by_policy() {
-                continue;
-            }
-            if notifications.sender().is_none() {
-                continue;
-            }
-            let item = item.clone();
-            let service = service.clone();
-            let notifications = notifications.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(notifications.delay()).await;
-                let sent = spawn_blocking(move || {
-                    if !service.attention_is_open(&item.id) {
-                        return;
-                    }
-                    // おやすみモードの夜は、MCP 窓口の接続の許可だけを知らせ、ほかは朝のまとめに回す。
-                    if !service.pushes_now(&item.id) {
-                        return;
-                    }
-                    // 待つ間に通知を切ったら送らない。
-                    let Some(ntfy) = notifications.sender() else {
-                        return;
-                    };
-                    // 1日の目安に届いた企画の急ぎでない判断待ちは、朝のまとめに回す（#272）。
-                    let result = match service.attention_push_plan(&item) {
-                        PushPlan::Send => ntfy.send(&ntfy.message(&item)),
-                        PushPlan::Held => return,
-                        PushPlan::Reached(reached) => {
-                            let result = ntfy.send(&reached.body(&ntfy));
-                            if result.is_ok() {
-                                service.mark_attention_target_reached(&reached);
-                            }
-                            result
-                        }
-                    };
-                    if let Err(error) = &result {
-                        eprintln!("deck-service: ntfy に送れなかった: {error}");
-                    }
-                    notifications.record(service.clock.now(), false, result);
-                })
-                .await;
-                if let Err(error) = sent {
-                    eprintln!("deck-service: ntfy の送信が異常終了した: {error}");
-                }
-            });
+        let (queue, jobs) = mpsc::unbounded_channel();
+        tokio::select! {
+            () = watch(desk.clone(), live, queue) => {}
+            () = send_in_order(desk, jobs) => {}
         }
     })
+}
+
+/// 送る列に入れるもの。
+enum Job {
+    /// 待つ時間が過ぎた判断待ち。
+    Send(Box<AttentionItem>),
+    /// 送れていないものを探す。
+    Sweep,
+}
+
+/// 判断待ちが開くのを見張り、「送る前」と覚えてから、待つ時間のあとに列へ入れる。
+async fn watch(
+    desk: Arc<PushDesk>,
+    mut live: broadcast::Receiver<Arc<EventEnvelope>>,
+    queue: mpsc::UnboundedSender<Job>,
+) {
+    loop {
+        let envelope = match live.recv().await {
+            Ok(envelope) => envelope,
+            // 遅れて取りこぼした分は、保存先の開いている判断待ちから探す。
+            Err(RecvError::Lagged(_)) => {
+                let _ = queue.send(Job::Sweep);
+                continue;
+            }
+            Err(RecvError::Closed) => return,
+        };
+        let DeckEvent::AttentionOpened(item) = &envelope.event else {
+            continue;
+        };
+        if !is_told(item) {
+            continue;
+        }
+        let on = desk.notifications.sender().is_some();
+        let noted = {
+            let (desk, id) = (desk.clone(), item.id.clone());
+            blocking(move || desk.ledger().note(&id, on)).await
+        };
+        if noted.is_none() || !on {
+            continue;
+        }
+        let (item, delay) = (item.clone(), desk.notifications.delay());
+        let queue = queue.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = queue.send(Job::Send(Box::new(item)));
+        });
+    }
+}
+
+/// 列の順に1件ずつ送る。`curl` は1件ごとに分けて待つので、サービスを止めるときに待つのは送っている1件だけ。
+async fn send_in_order(desk: Arc<PushDesk>, mut jobs: mpsc::UnboundedReceiver<Job>) {
+    let mut tick = tokio::time::interval(SWEEP_EVERY);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        // 最初の `tick` はすぐ来るので、起動したら先に見回る。
+        let job = tokio::select! {
+            biased;
+            _ = tick.tick() => Job::Sweep,
+            job = jobs.recv() => match job {
+                Some(job) => job,
+                None => return,
+            },
+        };
+        let due = match job {
+            Job::Send(item) => vec![*item],
+            Job::Sweep => {
+                let desk = desk.clone();
+                blocking(move || desk.sweep()).await.unwrap_or_default()
+            }
+        };
+        for item in due {
+            let desk = desk.clone();
+            blocking(move || desk.send(&item)).await;
+        }
+    }
+}
+
+/// 重い読み書きと `curl` を、待ち受けの外で行う。異常終了したら `None`。
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    spawn_blocking(work)
+        .await
+        .inspect_err(|error| eprintln!("deck-service: ntfy の送信が異常終了した: {error}"))
+        .ok()
+}
+
+/// 判断待ちの最初の知らせを送る所。
+struct PushDesk {
+    service: Arc<Service>,
+    notifications: Arc<Notifications>,
+    /// 持ったまま `curl` を呼ばない。持ったまま保存先を読んでよい（逆の順には取らない）。
+    ledger: Mutex<PushLedger>,
+}
+
+impl PushDesk {
+    fn open(service: Arc<Service>, notifications: Arc<Notifications>) -> Self {
+        let ledger = PushLedger::open(
+            notifications.push_ledger_file(),
+            service.bot_boot_generation(),
+            service.started,
+        );
+        Self {
+            service,
+            notifications,
+            ledger: Mutex::new(ledger),
+        }
+    }
+
+    fn ledger(&self) -> MutexGuard<'_, PushLedger> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 開いているのに送れていない判断待ちのうち、今送るもの。
+    fn sweep(&self) -> Vec<AttentionItem> {
+        let on = self.notifications.sender().is_some();
+        let delay = self.notifications.delay().as_millis().div_ceil(1000);
+        let delay = i64::try_from(delay).unwrap_or(i64::MAX);
+        // 読んだあとに開いたものを「閉じた」と見て忘れないよう、覚えを持ってから読む。
+        let mut ledger = self.ledger();
+        match self.service.open_attention() {
+            Ok(open) => ledger.sweep(open, self.service.clock.now(), delay, on),
+            Err(error) => {
+                eprintln!("deck-service: 判断待ちを読めない: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// まだ開いていて、送り終えていなければ送る。
+    fn send(&self, item: &AttentionItem) {
+        if !self.service.attention_is_open(&item.id) {
+            return;
+        }
+        // おやすみモードの夜は、MCP 窓口の接続の許可だけを知らせ、ほかは朝のまとめに回す。待つ間に通知を
+        // 切ったら送らない。どちらも、あとから1件ずつは送らない。
+        let sender = self
+            .notifications
+            .sender()
+            .filter(|_| self.service.pushes_now(&item.id));
+        let Some(ntfy) = sender else {
+            self.ledger().finish(&item.id);
+            return;
+        };
+        let Some(tries) = self.ledger().begin(&item.id, self.service.clock.now()) else {
+            return;
+        };
+        // 1日の目安に届いた企画の急ぎでない判断待ちは、朝のまとめに回す（#272）。
+        let result = match self.service.attention_push_plan(item) {
+            PushPlan::Send => ntfy.send(&ntfy.message(item)),
+            PushPlan::Held => {
+                self.ledger().finish(&item.id);
+                return;
+            }
+            PushPlan::Reached(reached) => {
+                let result = ntfy.send(&reached.body(&ntfy));
+                if result.is_ok() {
+                    self.service.mark_attention_target_reached(&reached);
+                }
+                result
+            }
+        };
+        let id = &item.id;
+        match &result {
+            Ok(()) => {
+                self.ledger().finish(id);
+                if tries > 1 {
+                    println!("deck-service: 判断待ち {id} の知らせを、{tries}回目で ntfy に送れた");
+                }
+            }
+            Err(error) if tries < TRIES => eprintln!(
+                "deck-service: 判断待ち {id} の知らせを ntfy に送れなかった（{tries}回目。送り直す）: {error}"
+            ),
+            Err(error) => eprintln!(
+                "deck-service: 判断待ち {id} の知らせを ntfy に{tries}回送れなかったので、諦める: {error}"
+            ),
+        }
+        self.notifications
+            .record(self.service.clock.now(), false, result);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
-    use deck_api::{IssueNumber, ProjectId, RepoRef, Timestamp, WorkRef};
+    use deck_api::{AttentionStatus, IssueNumber, ProjectId, RepoRef, Timestamp, WorkRef};
     use deck_sources::{CommandOutput, SourceError};
 
     use super::*;

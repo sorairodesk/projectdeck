@@ -5,12 +5,14 @@ use deck_agent::{
     PauseView, ProcessState, RateLimit, RateLimitKind, RateLimitSource, Registration, RunningTool,
     StartedBy, StopPort, Supervision, TreeState, WaitingMessages, scope_digest,
 };
-use deck_store::BotControlStore;
+use deck_store::{BotControlStore, MessageQueue};
 use serde_json::{Value, json};
 
 use crate::attention_stale::move_to;
 use crate::bot_boots::{Host, host, root};
 use crate::common::*;
+use crate::limit_move::{ask_start, told, track_id};
+use crate::send_queue::marks::put;
 use crate::send_queue::{harness_failing_keys, image_marked_when_kept};
 
 /// Deck が続きを頼む文の頭。
@@ -47,6 +49,14 @@ impl House {
         })
         .unwrap();
         h
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open(StoreLocation {
+            database: self.0.path().join("deck.sqlite3"),
+            backup_dir: self.0.path().join("backups"),
+        })
+        .unwrap()
     }
 
     /// 止まった作業の記録（`interrupted.json`）。なければ `null`。
@@ -1913,8 +1923,8 @@ async fn by_hand(h: &Harness, k: &str) -> SessionId {
     started.session.id
 }
 
-/// 止めている間に採用を外したら、切り替えのあとも、見送ったときも、続きを頼まない（#1709）。採用していないまま利用者が
-/// 進めていた作業と、止める前に採用を外した作業には、今までどおり頼む。
+/// 止めている間に採用を外したら、切り替えのあとも、見送ったときも、続きを頼まない（#1709）。止まったターンの間に取り消して
+/// いたものも同じ（#2162）。採用していないまま利用者が進めていた作業と、取り消したあとの頼みで進めていた作業には、頼む。
 #[tokio::test]
 async fn work_withdrawn_while_paused_is_not_continued() {
     for (case, continued) in [
@@ -1922,8 +1932,9 @@ async fn work_withdrawn_while_paused_is_not_continued() {
         ("止めている間に見送る", 0),
         ("切り替えてから Idea へ戻す", 0),
         ("採用していない作業", 1),
-        ("止める前に Idea へ戻す", 1),
-        ("止める前に見送る", 1),
+        ("止める前に Idea へ戻す", 0),
+        ("止める前に見送る", 0),
+        ("Idea へ戻したあとに利用者が頼む", 1),
     ] {
         let house = House::new();
         let mut h = house.open();
@@ -1935,8 +1946,15 @@ async fn work_withdrawn_while_paused_is_not_continued() {
         let id = by_hand(&h, "w").await;
         h.see(&id, in_turn(&["Bash"]));
         h.owned_state(&id, SessionState::Working, SessionRole::Work);
-        if case == "止める前に Idea へ戻す" || case == "止める前に見送る" {
+        h.emit(vec![prompt(&id, 1, h.clock.now())]);
+        let before = case.starts_with("止める前に") || case.ends_with("利用者が頼む");
+        if before {
+            h.advance(5);
             move_to(&h, &track, Column::Idea, "back").await;
+        }
+        if case.ends_with("利用者が頼む") {
+            h.advance(5);
+            h.emit(vec![prompt(&id, 2, h.clock.now())]);
         }
         if case == "止める前に見送る" {
             crate::withdrawn::decline(&h, &track).await;
@@ -1956,7 +1974,7 @@ async fn work_withdrawn_while_paused_is_not_continued() {
             // 開き直すと、試験の時計は始めに戻る。
             h = house.open();
         }
-        if continued == 0 {
+        if continued == 0 && !before {
             move_to(&h, &track, Column::Idea, "back").await;
         }
         if case == "止めている間に見送る" {
@@ -1977,6 +1995,15 @@ async fn work_withdrawn_while_paused_is_not_continued() {
             "{case}"
         );
     }
+}
+
+/// 会話に届いた頼み。
+fn prompt(id: &SessionId, seq: u32, at: Timestamp) -> DeckEvent {
+    DeckEvent::MessageAppended(ConversationMessage {
+        role: MessageRole::User,
+        at,
+        ..message(&id.0, seq, vec![text_block("進めて")])
+    })
 }
 
 /// 画面から始めた作業にも、止めている間は続きを頼まない。画面から新しく始めたら、待っていた会話の続きは頼まない
@@ -2106,4 +2133,144 @@ async fn a_chat_revived_after_a_failed_close_is_continued_again() {
     h.drain();
     h.halt(stop(&id), &[]);
     assert_eq!(house.record()["paused"][0]["session"], json!(id));
+}
+
+// ---- 前の実行のもののまま残った会話を閉じる（#1202） ----
+
+/// 閉じると終わった扱いになり、続きも頼まない。開き直しても、終わったまま。渡していない利用者の発言があれば、わけを返して
+/// 断り、続きの頼みも残す。
+#[tokio::test]
+async fn closing_a_chat_left_by_the_previous_run_ends_it() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.working("w").await;
+        h.drain();
+        h.halt(stop(&id), &[]);
+        let sent = h.service.send_message(&id, say("あとで", "m1"), true);
+        assert!(sent.unwrap().queued);
+        h.service.shutdown();
+        id
+    };
+    let paused = house.record();
+    assert_eq!(paused["paused"][0]["session"], json!(id));
+
+    let h = house.open();
+    let path = format!("/v2/sessions/{id}/close");
+    let refused = error(h.post(&path, &json!({})).await, ApiErrorKind::Conflict).await;
+    assert!(refused.message.contains("順番待ち"), "{}", refused.message);
+    assert_eq!(h.shown(&id).await.state, SessionState::Unknown);
+    assert_eq!(house.record(), paused, "断ったのに、続きの頼みを外した");
+
+    let waiting = h.queue(&queue_paths::session(&id)).await.messages;
+    let cancel = queue_paths::message(&waiting[0].id);
+    read::<QueuedMessage>(h.delete(&cancel).await).await;
+    let closed: SessionResponse = read(h.post(&path, &json!({})).await).await;
+    assert_eq!(closed.session.state, SessionState::Done);
+    assert_eq!(house.record(), Value::Null);
+    // もう一度閉じても同じ。
+    let again: SessionResponse = read(h.post(&path, &json!({})).await).await;
+    assert_eq!(again.session.state, SessionState::Done);
+    h.round();
+    h.service.shutdown();
+
+    let h = house.open();
+    h.round();
+    assert_eq!(h.shown(&id).await.state, SessionState::Done);
+    assert!(h.asked(&id).is_empty() && h.launched().is_empty());
+}
+
+/// 続きを頼むために起こした `claude` が自分で終わり、また「不明」に戻った会話も、1回で閉じられる。本物の
+/// [`deck_agent::ProcessPool`] で動かす。
+#[tokio::test]
+async fn a_chat_whose_revived_process_died_is_closed_at_once() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.working("w").await;
+        h.drain();
+        h.halt(stop(&id), &[]);
+        h.service.shutdown();
+        id
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let mut store = house.store();
+    let sessions = store.state().unwrap().sessions;
+    let mut left = sessions.into_iter().find(|s| s.id == id).unwrap();
+    left.cwd = Some(folder.path().display().to_string());
+    let left = vec![DeckEvent::SessionUpdated(left)];
+    store.commit(at(T0), left).unwrap();
+    let host = || HostId("deck-server".into());
+    // 起きると、続きの文を読んですぐに終わる。
+    let program = folder.path().join("claude");
+    let script = "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in *'\"type\":\"user\"'*) echo x >> died; exit 1;; esac\ndone\n";
+    std::fs::write(&program, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&program, mode).unwrap();
+    let launcher = deck_agent::ProcessCliLauncher::default().with_program(&program);
+    let runtime = deck_agent::ClaudeRuntime::new(launcher, host());
+    let pool = deck_agent::ProcessPool::new(runtime, Default::default(), host());
+    let h = harness_kept_on(store, house.0.path().to_path_buf(), Box::new(pool));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let died = folder.path().join("died");
+    while !died.exists() || h.shown(&id).await.state != SessionState::Unknown {
+        assert!(std::time::Instant::now() < deadline, "起きて終わらない");
+        h.round();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let closed = h.service.close_session(&id).unwrap();
+    assert_eq!(closed.session.state, SessionState::Done);
+    h.round();
+    assert_eq!(h.shown(&id).await.state, SessionState::Done);
+}
+
+/// bot が始めた作業を、止まったことを bot に知らせる前に閉じたら、「頼めば再開する」と知らせない。渡すのを待つ bot の発言
+/// があっても閉じられ、発言は片付く。統括 bot の今の会話は、Deck が再開するので断る。
+#[tokio::test]
+async fn a_bot_is_not_told_to_resume_work_that_was_closed() {
+    for closes in [false, true] {
+        let house = House::new();
+        let (id, dot) = {
+            let h = house.open();
+            let create = CreateCoordinatorRequest {
+                project: ProjectId("p".into()),
+            };
+            let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+            set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+            adopt(&h, &track_id(&h, 1).await, "adopt").await;
+            let messages = "/v2/coordinators/project-p/messages";
+            let dot = h.say(messages, "相談", "w1").await.session;
+            h.owned_state(&dot, SessionState::Idle, SessionRole::Coordinator);
+            let app = mcp_router(h.service.clone());
+            let started = ask_start(&h, &app, 1, "opus").await;
+            let id = SessionId(started["session"].as_str().unwrap().into());
+            h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+            h.service.shutdown();
+            (id, dot)
+        };
+        assert_eq!(house.record()["idle"], json!([id]));
+
+        let h = house.open();
+        let refused = h.service.close_session(&dot).unwrap_err();
+        assert!(refused.message.contains("再開する"), "{}", refused.message);
+        assert_eq!(h.shown(&dot).await.state, SessionState::Unknown);
+        if closes {
+            let store = &mut house.store();
+            put(store, &id, MessageQueue::Bot, "b");
+            let closed = h.service.close_session(&id).unwrap();
+            assert_eq!(closed.session.state, SessionState::Done);
+            assert_eq!(house.record(), Value::Null);
+        }
+        for _ in 0..3 {
+            h.round();
+        }
+        let resumes = "同じ会話を再開します";
+        assert_eq!(told(&h, resumes), usize::from(!closes));
+        if closes {
+            let handling = h.handling(&id).await.unwrap();
+            assert!(handling.reason.contains("閉じた"), "{}", handling.reason);
+            assert!(h.session_queue(&id).await.is_empty());
+        }
+    }
 }

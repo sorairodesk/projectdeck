@@ -447,6 +447,8 @@ pub struct Service {
     slack: std::sync::OnceLock<SlackAccess>,
     /// Deck 自身の不具合の出し先（`deck_reports.rs`、#796）。版のリポジトリが分からなければ空のまま。
     deck_reports: std::sync::OnceLock<DeckReports>,
+    /// この起動を始めた時刻。起動の途中で開いた判断待ちを、前からの分と分けるのに使う（#1850）。
+    pub(crate) started: Timestamp,
     /// 判断待ちの通知の設定（#355）。
     notifications: std::sync::OnceLock<Arc<crate::Notifications>>,
     /// おやすみモード（#412）の ON・OFF と終わる時刻。
@@ -1100,6 +1102,7 @@ impl Service {
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
             deck_reports: std::sync::OnceLock::new(),
+            started,
             notifications: std::sync::OnceLock::new(),
             overnight: Mutex::default(),
             host_monitor: std::sync::OnceLock::new(),
@@ -1586,7 +1589,7 @@ impl Service {
         // 一時停止で止まった作業を、dot に「中断した」と知らせる前に記録する（#1237）。
         let counted = self.note_pauses(runtime, &events);
         // 利用枠が切れて止まった作業を、次のアカウントへ回す（#683）。
-        self.note_limit_stops(&limits, &events);
+        self.note_limit_stops(runtime, &limits, &events);
         // dot が始めた作業の節目を、その dot に知らせる。
         self.notify_dot_workers(runtime, &events, counted);
     }

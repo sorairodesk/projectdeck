@@ -15,6 +15,7 @@ on:
       - crates/deck-service/src/service/screen/**
       - crates/deck-service/src/service/preview.rs
       - crates/deck-service/src/workspace/preview.rs
+      - .github/scripts/named_tests.py
       - .github/workflows/screen.yml
 
 permissions:
@@ -43,7 +44,7 @@ jobs:
           DECK_SCREEN_CHROME: /opt/google/chrome/chrome
         run: |
           "$DECK_SCREEN_CHROME" --version
-          cargo test -p deck-service --lib --locked -- --ignored --nocapture --test-threads=2 screen::
+          python3 .github/scripts/named_tests.py cargo test -p deck-service --lib --locked -- --ignored --nocapture --test-threads=2 screen::
       - name: 残ったものがないか
         if: ${{ !cancelled() }}
         run: |

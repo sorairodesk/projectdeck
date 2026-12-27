@@ -786,23 +786,19 @@ impl Service {
     /// （`start_wait`）を添える。
     pub(crate) fn mark_waiting_tracks(&self, summary: &mut Value) {
         // bot の停止中は見回らないので、その間に待つのをやめたものが控えに残っている。
-        let auto: HashSet<TrackId> = match lock(&self.inner).store.state() {
-            Ok(state) => {
-                let auto = state.tracks.into_iter().filter(waits_auto);
-                auto.map(|track| track.id).collect()
-            }
-            Err(error) => {
-                eprintln!("deck-service: 待っている作業を読めない: {error}");
-                HashSet::new()
-            }
-        };
+        let state = lock(&self.inner).store.state().unwrap_or_else(|error| {
+            eprintln!("deck-service: 待っている作業を読めない: {error}");
+            StoredState::default()
+        });
+        let auto = state.tracks.iter().filter(|track| waits_auto(track));
+        let auto: HashSet<&TrackId> = auto.map(|track| &track.id).collect();
         let queue = lock(&self.start_queue);
         let waits = lock(&self.start_waits);
         let Some(tracks) = summary.get_mut("tracks").and_then(Value::as_array_mut) else {
             return;
         };
         self.mark_stopped_tracks(tracks);
-        self.mark_limited_tracks(&queue, tracks);
+        self.mark_limited_tracks(&queue, &state, tracks);
         for track in tracks {
             let Some(id) = track["id"].as_str().map(|id| TrackId(id.to_owned())) else {
                 continue;
