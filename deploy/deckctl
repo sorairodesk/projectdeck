@@ -357,6 +357,72 @@ print(int((floor or db.execute("PRAGMA user_version").fetchone())[0]))
 PY
 }
 
+# 書きかけの記録（<保存先>-journal）が残った保存先は、読むだけでは開けない（SQLite が先に巻き戻すため）。どの版も
+# 動いていないと確かめてから、読み書きで1回開いて巻き戻させる（#1895）。形の移行は当てない。確かめられなければ
+# 触らずに、わけを出して 1 を返す。
+#
+# 切り替え（cmd_switch）だけが行う。SETTLES は、空なら行わない、unlocked なら切り替えのロックを一時的に取って
+# 行う、locked ならもう取っている。確かめたあとに版が起きても、SQLite のロックがあるので、同時に書くことはない。
+SETTLES=""
+settle_store() { # <保存先>
+    [ -n "$SETTLES" ] && torn_store "$1" || return 1
+    # trap（recover）の中では、引数のない return は trap の前の終わり方を返すので使わない。
+    if [ "$SETTLES" = locked ]; then settle_now "$1" && return 0 || return 1; fi
+    (
+        exec 9>"$DECK_HOME/.lock"
+        flock -n 9 || { say "書きかけの記録を巻き戻さない: ほかの deckctl が切り替えかバックアップをしている"; exit 1; }
+        settle_now "$1"
+    )
+}
+
+torn_store() { # <保存先>  書きかけの記録が残っているか
+    [ -s "$(readlink -f "$1")-journal" ]
+}
+
+settle_now() { # <保存先>
+    local dir unit state holders db
+    for dir in "$DECK_HOME"/releases/*/; do
+        dir="${dir%/}"
+        unit="deck-service@${dir##*/}.service"
+        # 止まっていれば inactive か failed。起動に失敗してやり直しを待っている間（activating）は、動いているとみなす。
+        state="$(ctl is-active "$unit" 2>/dev/null || true)"
+        case "$state" in
+            inactive | failed) ;;
+            "") say "書きかけの記録を巻き戻さない: ${dir##*/} が動いているかを確かめられない"; return 1 ;;
+            *) say "書きかけの記録を巻き戻さない: ${dir##*/} が動いている（$state）。止めてからやり直す"; return 1 ;;
+        esac
+    done
+    db="$(readlink -f "$1")"
+    # 入口の外の版や手で起こしたものは、ユニットからは分からない。保存先を開いているプロセスを探す（data_dir は
+    # 持ち主だけが入れるので、ほかの利用者のプロセスは見ない）。
+    holders="$(python3 -I - "$db" <<'PY'
+import os, sys
+db = sys.argv[1]
+names = {db + end for end in ("", "-journal", "-wal", "-shm")}
+found = []
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        fds = [os.readlink(f"/proc/{pid}/fd/{fd}") for fd in os.listdir(f"/proc/{pid}/fd")]
+    except OSError:
+        continue
+    if names & set(fds):
+        found.append(pid)
+print(" ".join(found))
+PY
+)" || { say "書きかけの記録を巻き戻さない: 保存先を開いているプロセスを調べられない"; return 1; }
+    if [ -n "$holders" ]; then
+        say "書きかけの記録を巻き戻さない: 保存先を開いているプロセスがある（$holders）。止めてからやり直す"
+        return 1
+    fi
+    python3 -I - "$db" <<'PY' || { say "書きかけの記録を巻き戻せなかった: $db"; return 1; }
+import pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=rw", uri=True, timeout=10)
+db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+db.close()
+PY
+    say "保存先に書きかけの記録が残っていたので、どの版も動いていないと確かめて巻き戻した"
+}
+
 # その版が読める保存先の版。版を置くとき（install）に書く。書いていない版は、書くようになる前の版とみなす。
 UNRECORDED_READS=41
 release_reads() { # <版>
@@ -376,8 +442,9 @@ STORE_FLOOR=""
 store_readable_by() { # <版> <保存先>
     local reads
     STORE_FLOOR=""
-    STORE_FLOOR="$(store_floor "$2")" || {
+    STORE_FLOOR="$(store_floor "$2")" || { settle_store "$2" && STORE_FLOOR="$(store_floor "$2")"; } || {
         STORE_REFUSAL="保存先を読める版を確かめられない: $2"
+        if torn_store "$2"; then STORE_REFUSAL+="（書きかけの記録が残っている）"; fi
         return 1
     }
     reads="$(release_reads "$1")"
@@ -772,6 +839,7 @@ cmd_switch() {
     fi
     data="$(config_field "$source" data_dir)"
     db="$data/deck.sqlite3"
+    SETTLES=unlocked
     [ "$running" = "$version" ] || check_store "$version" "$running" "$db"
     local drained=0 from
     # deckctl auto が呼ぶときは、auto が見た版から替わっていないかを見る。
@@ -831,6 +899,7 @@ cmd_switch() {
     else
         take_lock
     fi
+    SETTLES=locked
     # 待っている間に、手の rollback などで版が替わっていれば、上書きしない。
     current="$(active_field version)"
     [ "$current" = "$version" ] && { say "もう $version で動いている"; return 0; }

@@ -89,6 +89,12 @@ fn deckctl_copies_the_files_beside_the_config() {
     run("switch-side-files.sh");
 }
 
+/// 保存先に書きかけの記録が残っても、どの版も動いていなければ、巻き戻して続ける（#1895）。
+#[test]
+fn deckctl_switches_after_a_torn_write() {
+    run("switch-torn.sh");
+}
+
 /// サービスが設定の隣から読む名前は、`CONFIG_SIDE_FILES` に全部あり、deckctl が写す名前と同じ（#866）。
 #[test]
 fn deckctl_knows_every_file_beside_the_config() {
