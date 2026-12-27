@@ -44,7 +44,7 @@ def run(name: str, conclusion: str | None = "success", status: str = "completed"
 class FakeGitHub:
     """`gh api <path>` の偽物。commits は (題, 触ったファイル) の並びで、古い順。"""
 
-    def __init__(self, commits, prs=None, runs=None, root=("README.md",)):
+    def __init__(self, commits, prs=None, runs=None, root=("README.md",), required=("test", "format")):
         self.commits = [
             {
                 "sha": f"{i:040x}",
@@ -57,6 +57,9 @@ class FakeGitHub:
         self.prs = prs or {}
         self.runs = [run("test"), run("format")] if runs is None else runs
         self.root = root
+        # main の ruleset が求める検査と、branch protection が求める検査（None は設定なしの 404）。
+        self.required = required
+        self.protection: list[str] | None = None
         self.total = len(self.commits)
         self.behind = 0
         # この形の道のりは、いつも失敗する。
@@ -76,6 +79,14 @@ class FakeGitHub:
             return items[(n - 1) * size : n * size]
 
         path_only = path.split("?")[0].removeprefix(f"repos/{REPO}/")
+        if path_only == "rules/branches/main":
+            checks = [{"context": name} for name in self.required]
+            rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": checks}}]
+            return page([{"type": "pull_request"}, *(rules if checks else [])])
+        if path_only == "branches/main/protection/required_status_checks":
+            if self.protection is None:
+                raise NotFound(f"gh api {path}: gh: Branch not protected (HTTP 404)")
+            return {"contexts": self.protection, "checks": [{"context": name} for name in self.protection]}
         if path_only == "commits/main":
             return {"sha": BASE}
         if path_only in ("commits/develop", f"commits/{HEAD}"):
@@ -241,7 +252,7 @@ class Unread(WithFake):
         self.assertEqual(out.count("読めた範囲ではなし（読めなかったもの：#2）"), 2)
 
     def test_files_that_cannot_be_read(self):
-        fake = self.use(FakeGitHub([("feat: 足す (#1)", [])], {1: pr("feat: 足す")}))
+        fake = self.use(FakeGitHub([("feat: 足す (#1)", [])], {1: pr("feat: 足す")}, root=("README.md", "deploy/x")))
         fake.broken = [rf"commits/{1:040x}\?"]
         code, out, _ = self.run_main()
         self.assertEqual(code, PARTIAL)
@@ -295,16 +306,16 @@ class Unread(WithFake):
 
 class Checks(WithFake):
     def test_worst_result_of_the_same_name(self):
-        checks = judge_checks([run("test", "failure"), run("test"), run("format"), run("axe", "failure"), run("hold", "skipped")])
+        checks = judge_checks([run("test", "failure"), run("test"), run("format"), run("axe", "failure"), run("hold", "skipped")], ["test", "format"])
         self.assertEqual(checks.required, {"test": "failure", "format": "success"})
         self.assertEqual(checks.others, {"axe": "failure"})
 
     def test_running_and_missing_are_not_success(self):
-        checks = judge_checks([run("test", None, "in_progress"), run("test")])
+        checks = judge_checks([run("test", None, "in_progress"), run("test")], ["test", "format"])
         self.assertEqual(checks.required, {"test": "running", "format": "missing"})
 
     def test_a_run_without_a_result_is_not_success(self):
-        self.assertEqual(judge_checks([run("test", None), run("test")]).required["test"], "unknown")
+        self.assertEqual(judge_checks([run("test", None), run("test")], ["test", "format"]).required["test"], "unknown")
 
     def test_running_is_shown_and_is_not_an_error(self):
         self.use(FakeGitHub([], runs=[run("test", None, "queued"), run("format")]))
@@ -322,6 +333,57 @@ class Checks(WithFake):
         self.assertIn("- 鍵らしい文字列：見ていない（調べる検査が CI にない）", self.run_main()[1])
         self.use(FakeGitHub([], runs=[run("gitleaks", "failure")]))
         self.assertIn("- 鍵らしい文字列：gitleaks（失敗）", self.run_main()[1])
+
+
+class Required(WithFake):
+    def checks_text(self, fake: FakeGitHub) -> str:
+        self.use(fake)
+        return self.run_main()[1].split("### 検査\n\n")[1].split("\n\n")[0]
+
+    def test_names_come_from_the_rules_and_the_protection(self):
+        fake = FakeGitHub([], runs=[run("build"), run("lint", "failure")], required=("build",))
+        fake.protection = ["build", "lint"]
+        self.assertEqual(
+            self.checks_text(fake),
+            "- `build`（必須）：成功\n- `lint`（必須）：失敗\n- 必須でない検査で、成功していないもの：なし",
+        )
+
+    def test_no_required_check_is_not_unknown(self):
+        text = self.checks_text(FakeGitHub([], runs=[run("build", "failure")], required=()))
+        self.assertEqual(text, "- 必須の検査は決められていない\n- 必須でない検査で、成功していないもの：build（失敗）")
+
+    def test_unreadable_rules_show_only_what_ran(self):
+        fake = FakeGitHub([], runs=[run("build"), run("lint", "failure")])
+        fake.broken = [r"rules/branches", r"protection"]
+        self.use(fake)
+        code, out, _ = self.run_main()
+        self.assertEqual(code, PARTIAL)
+        self.assertIn("- 必須の検査が分からない\n- 走った検査：build（成功）、lint（失敗）\n", out)
+        self.assertNotIn("見つからない", out)
+
+    def test_one_unreadable_side_is_not_none(self):
+        fake = FakeGitHub([], required=())
+        fake.broken = [r"protection"]
+        self.assertIn("- 必須の検査が分からない", self.checks_text(fake))
+        fake = FakeGitHub([])
+        fake.broken = [r"protection"]
+        self.assertIn("ほかにも必須の検査があるかもしれない", self.checks_text(fake))
+
+    def test_a_base_that_is_not_a_branch_is_unknown(self):
+        def no_branch(path: str) -> str:
+            if "protection" in path:
+                raise NotFound(f"gh api {path}: gh: Branch not found (HTTP 404)")
+            return json.dumps([])
+
+        with mock.patch.object(release_material, "run_gh", no_branch):
+            names, unread = release_material.read_required(REPO, BASE)
+        self.assertEqual((names, len(unread)), ([], 1))
+
+    def test_touched_places_are_left_out_of_a_repository_without_them(self):
+        self.use(FakeGitHub([("足す (#1)", ["src/a"])], {1: pr("足す")}))
+        self.assertNotIn("### 触った所", self.run_main()[1])
+        self.use(FakeGitHub([], root=("README.md", "crates/deck-web/src/a.rs")))
+        self.assertIn("### 触った所", self.run_main()[1])
 
 
 class Output(WithFake):
@@ -477,6 +539,31 @@ class Reading(unittest.TestCase):
                 "main に入れる前に Preview",
             ],
         )
+
+    def test_lines_that_say_there_is_nothing_are_not_todo(self):
+        for line in (
+            "未確認：なし",
+            "残りと未確認: なし",
+            "確かめていないことは、ありません。",
+            "- 未確認の点はない。",
+            "- **未確認**：なし",
+            "## 未確認：なし",
+            "main の前に確かめること：特になし",
+        ):
+            body = f"{line}\n\n- 関係のない箇条書き"
+            self.assertEqual((todo_lines(body), unsure_lines(body)), ([], []), line)
+        self.assertEqual(todo_lines("- 未確認：なし\n  - 関係のない箇条書き"), [])
+
+    def test_lines_with_something_left_are_still_todo(self):
+        for line in (
+            "未確認：macOS",
+            "A は未確認。B はなし",
+            "未確認：なし（macOS は別）",
+            "未確認：A。ほかはない",
+            "確かめていないことは、ありませんか",
+            "macOS の未確認はない",
+        ):
+            self.assertEqual(todo_lines(line), [line])
 
     def test_todo_section_with_a_code_block(self):
         body = "## main の前に確かめること\n1. 開く\n```sh\n# 記録\njournalctl\n```\n2. 届く\n## How\nx"
