@@ -115,11 +115,15 @@ impl ProjectRegistry {
         &self.clones
     }
 
+    /// 今の一覧（設定のファイルの企画と、画面から足して使っている企画）にあるか。
+    fn is_in_use(&self, id: &ProjectId) -> bool {
+        let snapshot = self.catalog.snapshot();
+        snapshot.projects().iter().any(|project| project.id == *id)
+    }
+
     /// 画面から足して、使っている企画か。
     pub(super) fn is_added(&self, id: &ProjectId) -> bool {
-        let snapshot = self.catalog.snapshot();
-        let known = snapshot.projects().iter().any(|project| project.id == *id);
-        known && self.config.iter().all(|own| own.id != *id)
+        self.is_in_use(id) && self.config.iter().all(|own| own.id != *id)
     }
 
     /// `repo` を持つ、使っている企画。
@@ -801,6 +805,14 @@ impl Service {
             let removed = registry.removed.read();
             removed.unwrap_or_else(|e| e.into_inner()).contains(id)
         })
+    }
+
+    /// 企画 `id` を今使っているか。DB には、外した企画、設定のファイルに負けた企画、設定のファイルから消した企画も残る。
+    /// `projects.json` を読めない間は、画面から足した企画も使っていないと答える（外したものと見分けられないため）。
+    /// ほかのロックを持ったまま呼んでよい。
+    pub(super) fn is_project_in_use(&self, id: &ProjectId) -> bool {
+        let registry = self.project_registry.get();
+        registry.is_none_or(|registry| registry.is_in_use(id))
     }
 
     /// `targets` のどれかが外した企画のものなら、新しい会話を断る。

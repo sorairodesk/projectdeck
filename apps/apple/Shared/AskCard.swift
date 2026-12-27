@@ -49,7 +49,7 @@ struct PermissionBody: View {
     /// 内容の1行の高さ。文字の大きさの設定に合わせて伸びる。
     @ScaledMetric(relativeTo: .caption) var lineHeight: CGFloat = 17
 
-    private var preview: PermissionPreview { PermissionPreview(request) }
+    private var preview: PermissionPreview { PermissionPreview(request, display: item.display) }
 
     private var buttons: PermissionButtons { PermissionButtons(request) }
 

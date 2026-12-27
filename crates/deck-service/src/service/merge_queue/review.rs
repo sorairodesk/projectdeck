@@ -42,6 +42,7 @@ use deck_sources::{MergeQueueGitHub, QueuePr};
 
 use super::super::bot_control::Tracked;
 use super::prechecks::Prints;
+use super::reread::TextAsk;
 use super::*;
 
 /// レビューに失敗したら、この長さ待ってからやり直す。
@@ -938,6 +939,8 @@ impl Service {
         if config.agent_review {
             self.close_stale_reviews(config, &open, now)?;
             self.close_findings(config, &open, now);
+            let state = lock(&self.inner).store.state()?;
+            self.close_text_asks(queue, config, &state, &open, now)?;
             self.collect_reviews(queue, config, &open, now)?;
         }
         // 外部 PR（Deck の作業セッションのブランチから出ていない PR。[`super::gate`]）はレビュー担当に
@@ -997,16 +1000,26 @@ impl Service {
                 continue;
             }
             // 終わった記録（閉じた、別の head になった）は使わない。同じ head に戻ったら、もう一度読む。
-            let current = reviews.into_iter().rev().find(|r| {
+            let of_head = |r: &&PrReview| {
                 r.pr == item
                     && r.base == config.base
                     && r.head_sha == pr.head_sha
                     && r.state != PrReviewState::Closed
-            });
+            };
+            let current = reviews.iter().rev().find(of_head).cloned();
+            // 同じ変更を AI が何度も差し戻していれば、題か本文だけの直しでは、利用者に聞いてから読む（#892）。
+            let limited = current
+                .clone()
+                .filter(|r| super::reread::text_is_not_enough(&reviews, r));
+            let allowed = match &limited {
+                Some(declined) => self.text_ask(declined)? == TextAsk::Allowed,
+                None => false,
+            };
             // 差し戻したあとに題か本文だけを直した PR は、同じ head でも読み直す（#786）。
-            let reread = current
-                .as_ref()
-                .is_some_and(|r| super::reread::wanted(r, pr) || without_reason(r));
+            let reread = allowed
+                || current
+                    .as_ref()
+                    .is_some_and(|r| super::reread::wanted(r, pr) || without_reason(r));
             match current.filter(|_| !reread) {
                 None if queued_before => {}
                 None => {
@@ -1021,6 +1034,11 @@ impl Service {
                     }
                     // 本文だけの直しは push がないので、上の待ちでは、書いている途中かが分からない。
                     if reread && writers_idle == Some(false) {
+                        continue;
+                    }
+                    if let Some(declined) = &limited
+                        && !self.may_read_text_again(config, declined, pr, now)?
+                    {
                         continue;
                     }
                     let issues = self.pr_issues(config, pr)?;
@@ -1050,7 +1068,14 @@ impl Service {
                         }
                     }
                 }
-                Some(review) => self.step_review(queue, config, &open, pr, review, now)?,
+                Some(mut review) => {
+                    // 前の版の差し戻しには指紋がない。今の題と本文を覚え、このあとの直しで読み直す（#892）。
+                    if review.state == PrReviewState::Declined && review.text_print.is_none() {
+                        review.text_print = Some(super::reread::text_print(pr));
+                        self.save_review(&review)?;
+                    }
+                    self.step_review(queue, config, &open, pr, review, now)?;
+                }
             }
         }
         Ok(())
@@ -1206,8 +1231,17 @@ impl Service {
                     });
                     if !verdict.pass {
                         review.state = PrReviewState::Declined;
+                        let mut records = self.review_records()?;
+                        records.retain(|r| r.id != review.id);
+                        records.push(review.clone());
                         review.message = Some(
-                            "差し戻した。新しい push か、題・本文の直しがあれば読み直す".into(),
+                            match super::reread::text_is_not_enough(&records, &review) {
+                                true => {
+                                    "差し戻した。同じ変更を何度も差し戻しているので、新しい push があれば読み直す"
+                                }
+                                false => "差し戻した。新しい push か、題・本文の直しがあれば読み直す",
+                            }
+                            .into(),
                         );
                         self.save_review(&review)?;
                         return Ok(None);

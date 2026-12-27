@@ -130,13 +130,13 @@ fn marker(repo: &RepoRef, number: u32) -> String {
 }
 
 /// 0 番の選択肢（「Track にする」「もう1度作る」）を選んだ答えか。
-fn chose_first(item: &AttentionItem) -> bool {
+pub(super) fn chose_first(item: &AttentionItem) -> bool {
     item.status == AttentionStatus::Answered
         && matches!(&item.answer, Some(AttentionAnswer::Choice(choice)) if choice.indexes == [0])
 }
 
 /// 利用者だけが決める、期限のない判断待ち。
-fn question(
+pub(super) fn question(
     id: AttentionId,
     ask: String,
     options: [&str; 2],
@@ -250,7 +250,10 @@ fn last_sent(row: &IssuanceRow) -> Option<Timestamp> {
         .map(|a| a.at)
 }
 
-fn attention_of(store: &dyn DeckStore, id: &str) -> Result<Option<AttentionItem>, StoreError> {
+pub(super) fn attention_of(
+    store: &dyn DeckStore,
+    id: &str,
+) -> Result<Option<AttentionItem>, StoreError> {
     match store.attention(&AttentionId(id.to_owned())) {
         Ok(item) => Ok(Some(item)),
         Err(StoreError::NotFound) => Ok(None),
