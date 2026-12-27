@@ -31,6 +31,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deck_api::{
@@ -50,8 +51,12 @@ const HEAD_LINES: usize = 200;
 /// 一覧に出す最後の発言の文字数（deck-agent と同じ）。
 const PREVIEW_CHARS: usize = 120;
 /// `cwd` を調べるときに1度に読む大きさと、区切りをまたぐ値のために重ねて読む大きさ。
-const SCAN_CHUNK: usize = 1024 * 1024;
+const SCAN_CHUNK: usize = 256 * 1024;
 const SCAN_OVERLAP: u64 = 8 * 1024;
+/// まだ調べていない分がこれより多ければ、手分けして調べる。少しの追記では分けない。
+const SPLIT_ABOVE: u64 = 8 * 1024 * 1024;
+/// 手分けするときのスレッドの数の上限。
+const SCAN_THREADS: usize = 8;
 
 /// 一覧に出すための、記録1つの情報。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +151,12 @@ pub struct TranscriptReader {
     exclusions: Exclusions,
     cache: Mutex<Cache>,
     verdicts: Mutex<HashMap<PathBuf, Verdict>>,
+    /// 記録を調べている間に持つ鍵。起動した直後は、何か所もが同時に全部の記録を求めるので、同じ記録を
+    /// 重ねて調べない（[`TranscriptReader::judge`]）。
+    judging: Mutex<()>,
+    /// 記録を調べた回数（試験で、重ねて調べていないかを見る）。
+    #[cfg(test)]
+    scans: AtomicUsize,
     misses: Mutex<Misses>,
 }
 
@@ -153,7 +164,42 @@ fn failed(error: io::Error) -> SourceError {
     SourceError::Failed(format!("会話の記録を読めない: {error}"))
 }
 
-const CWD_KEY: &str = "\"cwd\":\"";
+const CWD_KEY: &[u8] = b"\"cwd\":\"";
+
+/// `bytes` の `from` から後ろの、最初の [`CWD_KEY`] の位置。
+///
+/// 起動した直後は記録の全部（数 GB になる）を調べるので、ひとかたまりずつ、鍵の中の3文字の並びがあるかだけを
+/// 先に見る（分岐のない繰り返しにして、まとめて比べる命令に訳させる）。
+fn find_cwd(bytes: &[u8], from: usize) -> Option<usize> {
+    const BLOCK: usize = 64;
+    let mut at = from;
+    while let Some(block) = bytes.get(at..at + BLOCK + CWD_KEY.len()) {
+        let same = |offset: usize, k: usize| block[offset + k] == CWD_KEY[offset];
+        let near = (0..BLOCK).fold(false, |near, k| {
+            near | (same(1, k) & same(2, k) & same(3, k))
+        });
+        if near && let Some(k) = (0..BLOCK).find(|&k| block[k..].starts_with(CWD_KEY)) {
+            return Some(at + k);
+        }
+        at += BLOCK;
+    }
+    let rest = bytes.get(at..)?;
+    let found = rest.windows(CWD_KEY.len()).position(|w| w == CWD_KEY)?;
+    Some(at + found)
+}
+
+/// `bytes` の先頭の JSON の文字列と、その長さ（引用符を含むバイト数）。途中で切れていれば `None`。
+/// UTF-8 でない並びは置き換え文字にして読む（読めないからと、除く範囲を見落とさない）。
+fn first_string(bytes: &[u8]) -> Option<(String, usize)> {
+    let mut strings = serde_json::Deserializer::from_slice(bytes).into_iter::<String>();
+    if let Some(Ok(value)) = strings.next() {
+        return Some((value, strings.byte_offset()));
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut strings = serde_json::Deserializer::from_str(&text).into_iter::<String>();
+    // 置き換えると長さが変わるので、並びは覚えさせない。
+    strings.next()?.ok().map(|value| (value, 0))
+}
 
 /// まとめて判定する件数がこれを超えたら、1件ずつ確かめずに記録のフォルダの一覧を読む。
 const LIST_ABOVE: usize = 4;
@@ -214,6 +260,9 @@ impl TranscriptReader {
             accounts: Vec::new(),
             cache: Mutex::new(HashMap::new()),
             verdicts: Mutex::new(HashMap::new()),
+            judging: Mutex::new(()),
+            #[cfg(test)]
+            scans: AtomicUsize::new(0),
             misses: Mutex::new(HashMap::new()),
         }
     }
@@ -310,6 +359,7 @@ impl TranscriptReader {
     /// 1つでも除く範囲に当たれば `None`。
     fn find(&self, id: &SessionId) -> Result<Option<Found>, SourceError> {
         let copies = self.copies(id)?;
+        self.judge(&copies);
         if copies.iter().any(|found| self.excluded_record(found)) {
             return Ok(None);
         }
@@ -324,7 +374,10 @@ impl TranscriptReader {
         }
         match self.copies(id) {
             Ok(copies) if copies.is_empty() => cwd.is_none(),
-            Ok(copies) => copies.iter().any(|found| self.excluded_record(found)),
+            Ok(copies) => {
+                self.judge(&copies);
+                copies.iter().any(|found| self.excluded_record(found))
+            }
             Err(_) => true,
         }
     }
@@ -364,14 +417,22 @@ impl TranscriptReader {
             }
         }
         let mut cwds: HashMap<&str, bool> = HashMap::new();
+        let mut excluded_cwd = |cwd| {
+            *cwds
+                .entry(cwd)
+                .or_insert_with(|| self.exclusions.excludes(Path::new(cwd)))
+        };
+        // 作業フォルダだけで除けるものは、記録を読まない。
+        let read: HashSet<&SessionId> = sessions
+            .iter()
+            .filter(|(_, cwd)| !cwd.is_some_and(&mut excluded_cwd))
+            .map(|(id, _)| *id)
+            .collect();
+        self.judge(read.iter().filter_map(|id| copies.get(id)).flatten());
         sessions
             .iter()
             .map(|&(id, cwd)| {
-                let excluded_cwd = cwd.is_some_and(|cwd| {
-                    *cwds
-                        .entry(cwd)
-                        .or_insert_with(|| self.exclusions.excludes(Path::new(cwd)))
-                });
+                let excluded_cwd = cwd.is_some_and(&mut excluded_cwd);
                 if excluded_cwd || (is_session_id(&id.0) && folders.is_err()) {
                     return Visibility::Hidden;
                 }
@@ -387,10 +448,71 @@ impl TranscriptReader {
             .collect()
     }
 
+    /// 記録のフォルダ名だけで除けるか。
+    fn in_excluded_folder(&self, found: &Found) -> bool {
+        let folder = found.path.parent().and_then(Path::file_name);
+        folder.is_some_and(|f| self.exclusions.matches_encoded(&f.to_string_lossy()))
+    }
+
+    /// まだ調べていない分の大きさ。短くなった記録は、書き直されたので全部。中を読まずに除けるものは 0。
+    fn unjudged(&self, found: &Found) -> u64 {
+        if self.in_excluded_folder(found) {
+            return 0;
+        }
+        let verdicts = self.verdicts.lock().unwrap_or_else(|p| p.into_inner());
+        match verdicts.get(&found.path) {
+            Some(verdict) if verdict.excluded => 0,
+            Some(verdict) => found.len.checked_sub(verdict.scanned).unwrap_or(found.len),
+            None => found.len,
+        }
+    }
+
+    /// `records` のうち、まだ調べていないものを調べておく。このあとの [`Self::excluded_record`] は覚えた
+    /// 判定を返すだけになる。
+    ///
+    /// 記録を読む間は、サービスのほかの処理が待つ。起動した直後の1回だけは全部の記録を読むので、多ければ
+    /// 手分けし、同時に求められた分は先の1回を待って使う。
+    fn judge<'a>(&self, records: impl IntoIterator<Item = &'a Found>) {
+        let waiting: Vec<&Found> = records
+            .into_iter()
+            .filter(|found| self.unjudged(found) > 0)
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let _judging = self.judging.lock().unwrap_or_else(|p| p.into_inner());
+        // 鍵を待つ間に、ほかが調べ終えたものは外す。大きいものから配ると、終わりがそろう。
+        let mut sizes: Vec<(u64, &Found)> = waiting
+            .into_iter()
+            .map(|found| (self.unjudged(found), found))
+            .filter(|(size, _)| *size > 0)
+            .collect();
+        sizes.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        let threads = match sizes.iter().map(|(size, _)| size).sum::<u64>() > SPLIT_ABOVE {
+            true => std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(SCAN_THREADS)
+                .min(sizes.len()),
+            false => 1,
+        };
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while let Some((_, found)) = sizes.get(next.fetch_add(1, Ordering::Relaxed)) {
+                self.excluded_record(found);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                // 起こせなければ、残りの分は起きたものとこのスレッドで調べる。
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+            }
+            work();
+        });
+    }
+
     /// 記録のフォルダ名か、記録の中の `cwd` が除く範囲に当たるか。追記された分だけを調べ直す。
     fn excluded_record(&self, found: &Found) -> bool {
-        let folder = found.path.parent().and_then(Path::file_name);
-        if folder.is_some_and(|f| self.exclusions.matches_encoded(&f.to_string_lossy())) {
+        if self.in_excluded_folder(found) {
             return true;
         }
         let mut verdict = {
@@ -425,25 +547,34 @@ impl TranscriptReader {
 
     /// `from` から後ろの `"cwd":"…"` に、除く範囲のものがあるか。行の長さによらず調べる。
     fn scan_cwds(&self, path: &Path, from: u64) -> io::Result<bool> {
+        #[cfg(test)]
+        self.scans.fetch_add(1, Ordering::Relaxed);
         let mut file = open_regular(path)?;
         file.seek(SeekFrom::Start(from))?;
         let mut buf = Vec::new();
-        // 同じ作業フォルダは何度も出るので、1度だけ判定する。
+        // 同じ作業フォルダは何度も出るので、1度だけ判定する。ほとんどは前の行と同じなので、引用符までの
+        // 並びが前と同じなら読み解かない。
         let mut seen = HashSet::new();
+        let mut last: Vec<u8> = Vec::new();
         loop {
             let read = (&mut file).take(SCAN_CHUNK as u64).read_to_end(&mut buf)?;
             if read == 0 {
                 return Ok(false);
             }
-            let text = String::from_utf8_lossy(&buf);
-            for (start, key) in text.match_indices(CWD_KEY) {
+            let mut from = 0;
+            while let Some(start) = find_cwd(&buf, from) {
                 // 値は JSON の文字列。途中で切れていれば、次の読み込みで重ねて読む。
-                let value = &text[start + key.len() - 1..];
-                let mut strings = serde_json::Deserializer::from_str(value).into_iter::<String>();
-                if let Some(Ok(cwd)) = strings.next()
-                    && seen.insert(cwd.clone())
-                    && self.exclusions.excludes(Path::new(&cwd))
-                {
+                let value = &buf[start + CWD_KEY.len() - 1..];
+                from = start + CWD_KEY.len();
+                if !last.is_empty() && value.starts_with(&last) {
+                    continue;
+                }
+                let Some((cwd, len)) = first_string(value) else {
+                    continue;
+                };
+                last.clear();
+                last.extend_from_slice(&value[..len]);
+                if seen.insert(cwd.clone()) && self.exclusions.excludes(Path::new(&cwd)) {
                     return Ok(true);
                 }
             }
@@ -485,6 +616,7 @@ impl TranscriptReader {
                 }
             }
         }
+        self.judge(newest.values());
         let mut found = Vec::new();
         for candidate in newest.into_values() {
             // 古いほうの写しが除く範囲に当たることもあるので、`find` で確かめる。
