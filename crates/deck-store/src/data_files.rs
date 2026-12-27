@@ -146,6 +146,9 @@ pub const NOT_COPIED: &[&str] = &[
     "ssh",
     // Codex のフォルダ（#90）。認証が入るので写しに入れない。設定は起動のたびに書き直す。
     "codex-home",
+    // Codex の写しの控えと、取り込む前の中身（#90）。写しから作った Deck（試しの Deck など）が、途中の取り込みを
+    // 続けて本番の作業フォルダに書かないよう、写さない。
+    "codex-results",
     // `deck-service --agent-check` の使い捨ての作業フォルダ。
     "agent-check",
     // Claude のアカウントの枠切れの記録（#683）。なくしても、全部使えるものとして始め、次の枠切れで

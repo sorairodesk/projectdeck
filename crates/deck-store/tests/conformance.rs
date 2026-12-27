@@ -2200,6 +2200,95 @@ fn track_columns_start_with_the_column_before_the_period() {
     );
 }
 
+/// 会話の役割と、Track の自動の開始で始めたかは、全部を読まずに聞いても、全状態から求めた値と同じ（#1809）。
+#[test]
+fn the_start_of_a_session_matches_the_whole_state() {
+    fn auto(id: &str, session: Option<&str>) -> Track {
+        let mut track = track(id, &[]);
+        track.archived_at = None;
+        track.auto_start = Some(AutoStart {
+            prompt: None,
+            started: Some(AutoStarted {
+                at: at(3),
+                session: session.map(|id| SessionId(id.into())),
+                error: session.is_none().then(|| "始められない".into()),
+            }),
+        });
+        track
+    }
+    fn with_role(id: &str, role: Option<SessionRole>) -> DeckEvent {
+        let owned = Ownership::Owned(OwnedProcess { pid: 1 });
+        let mut session = session(id, owned);
+        session.role = role;
+        DeckEvent::SessionUpdated(session)
+    }
+    fn scenario(store: &mut dyn DeckStore) -> Vec<(Option<SessionRole>, bool)> {
+        // 前の版の役割と、前の版の自動の開始は使わない。
+        let mut waiting = auto("again", None);
+        waiting.auto_start.as_mut().unwrap().started = None;
+        let shelved = Track {
+            archived_at: Some(at(20)),
+            ..auto("shelved", Some("shelved"))
+        };
+        let batches = [
+            vec![
+                with_role("dot", Some(SessionRole::Work)),
+                with_role("work", None),
+                with_role("plain", Some(SessionRole::Coordinator)),
+                with_role("again", None),
+                with_role("shelved", None),
+                DeckEvent::TrackUpdated(auto("again", Some("again"))),
+                DeckEvent::TrackUpdated(auto("shelved", Some("shelved"))),
+            ],
+            vec![
+                with_role("dot", Some(SessionRole::Coordinator)),
+                with_role("plain", None),
+                DeckEvent::TrackUpdated(auto("work", Some("work"))),
+                DeckEvent::TrackUpdated(auto("failed", None)),
+                // 会話の記録より先に、始めた印だけが付くことがある。
+                DeckEvent::TrackUpdated(auto("early", Some("early"))),
+                DeckEvent::TrackUpdated(waiting),
+                DeckEvent::TrackUpdated(shelved),
+            ],
+        ];
+        for batch in batches {
+            store.commit(at(5), batch).unwrap();
+        }
+        let state = store.state().unwrap();
+        ["dot", "work", "plain", "again", "shelved", "early", "none"]
+            .into_iter()
+            .map(|id| {
+                let id = SessionId(id.into());
+                let start = store.session_start(&id).unwrap();
+                let known = state.sessions.iter().find(|s| s.id == id);
+                assert_eq!(start.role, known.and_then(|s| s.role), "{id}");
+                let auto = state.tracks.iter().filter_map(|t| t.auto_start.as_ref());
+                let mut started = auto.filter_map(|a| a.started.as_ref());
+                let by_auto = started.any(|s| s.session.as_ref() == Some(&id));
+                assert_eq!(start.auto_started, by_auto, "{id}");
+                (start.role, start.auto_started)
+            })
+            .collect()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let rows = scenario(&mut sqlite);
+    assert_eq!(rows, scenario(&mut memory));
+    assert_eq!(
+        rows,
+        [
+            (Some(SessionRole::Coordinator), false),
+            (None, true),
+            (None, false),
+            (None, false),
+            (None, false),
+            (None, true),
+            (None, false),
+        ]
+    );
+}
+
 /// 設定 API の応答の控え（#272）：同じ主体・経路・企画・キーの控えがすでにあれば、2回目の確定は全体が
 /// 失敗し、設定・旧設定・監査・控えのどれも変わらない。本物と MemoryStore で同じであること。
 #[test]

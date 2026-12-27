@@ -37,6 +37,7 @@ hasnt() { [[ "$out" != *"$1"* ]] || fail "出力に「$1」がある"; }
 #   busy            作業中のセッションの数（なければ 0）
 #   drain           GET /v2/drain の返事。なければ、ドレインを持たない版になる
 #   drain-later     ドレインに入ったあとの GET /v2/drain の返事（なければ drain のまま）
+#   drain-looks     ドレインに入ったあと、この回数だけ GET /v2/drain に答えてから、drain-later に替える（なければ 0）
 #   drain-fails     ドレインに入るが、POST の返事は誤りにする
 cat >"$FAKE/bin/deck-service" <<'PY'
 #!/usr/bin/env -S python3 -I
@@ -55,9 +56,10 @@ beside = sorted(p.name for p in [*folder.glob("*-*"), folder / "codex.json"] if 
 if beside:
     with open(fake / "log", "a") as log:
         log.write(f"隣 {version}{' 待機' if standby else ''}: {' '.join(beside)}\n")
-if standby and (pathlib.Path(config["data_dir"]) / "codex-home").exists():
-    with open(fake / "log", "a") as log:
-        log.write("写し codex-home\n")
+for name in ("codex-home", "codex-results"):
+    if standby and (pathlib.Path(config["data_dir"]) / name).exists():
+        with open(fake / "log", "a") as log:
+            log.write(f"写し {name}\n")
 starts = how / "starts"
 first = not starts.exists()
 if not standby:
@@ -79,20 +81,24 @@ blocks = first and not standby and (how / "no-active").exists()
 if blocks:
     block.mkdir()
 draining = False
+looks = 0
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        global looks
         if self.path == "/v2/state":
             busy = int((how / "busy").read_text()) if (how / "busy").exists() else 0
             working = {"state": "working", "ownership": {"kind": "owned"}, "freshness": "fresh"}
             self.answer(json.dumps({"version": version, "sessions": [working] * busy}).encode())
         elif self.path == "/v2/drain" and (how / "drain").exists():
-            later = how / "drain-later"
-            self.answer((later if draining and later.exists() else how / "drain").read_bytes())
+            later, wait = how / "drain-later", how / "drain-looks"
+            looks += draining
+            ready = draining and later.exists() and looks > (int(wait.read_text()) if wait.exists() else 0)
+            self.answer((later if ready else how / "drain").read_bytes())
         else:
             self.answer(None)
     def do_POST(self):
-        global draining
-        draining = True
+        global draining, looks
+        draining, looks = True, 0
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         with open(fake / "log", "a") as log:
             log.write(f"ドレイン {body}\n")

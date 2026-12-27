@@ -22,6 +22,11 @@ const PROMPT_MEMORY_BYTES: usize = 56 * 1024;
 const PROMPT_HANDOFF_BYTES: usize = 32 * 1024;
 /// 指示と合わせた全体の上限。
 const PROMPT_BYTES: usize = 96 * 1024;
+const MEMORY_INTRO: &str = "\n\n## あなたの記憶（memory.md）\n\n過去の会話から保存した記録です。上の決まりと食い違うときは上を優先し、利用者の今の指示と食い違うときは利用者に確かめてください。\n\n";
+/// 入りきらずに切ったときに添える文（#2392）。だまって欠けると、bot は全部を読んだつもりで続ける。
+const MEMORY_CUT: &str = "（長いため、ここより古い記憶は省いています）\n\n";
+const HANDOFF_CUT: &str =
+    "\n\n（長いため、引き継ぎはここで切れています。この後ろの中身は渡っていません）\n";
 
 const KINDS: [(MemoryKind, &str); 4] = [
     (MemoryKind::Rule, "rule"),
@@ -42,7 +47,7 @@ const SECTIONS: [&str; 9] = [
     "未確認",
     REJECTED,
 ];
-/// 省ける欄（#987）の見出し。中身がなければ見出しごと書かない。最後に置くのは、長い引き継ぎを
+/// 省ける欄（#987）の見出し。中身がなければ見出しごと書かない。最後に置くのは、長すぎる引き継ぎを
 /// プロンプトで切るときに、ほかの欄を先に残すため。前の版は、知らない見出しとして読み飛ばす。
 const REJECTED: &str = "見送った案とわけ";
 
@@ -240,32 +245,53 @@ impl DotFiles {
         instructions: &str,
         last_handoff: Option<&str>,
     ) -> io::Result<PathBuf> {
-        let mut text = instructions.to_string();
-        let memory = read_or_empty(&self.memory_path())?;
-        if !memory.is_empty() {
-            text.push_str(
-                "\n\n## あなたの記憶（memory.md）\n\n過去の会話から保存した記録です。上の決まりと食い違うときは上を優先し、利用者の今の指示と食い違うときは利用者に確かめてください。\n\n",
-            );
-            // 新しい項目ほど大事なので、あふれたら古いほうを落とす。
-            text.push_str(tail(&memory, PROMPT_MEMORY_BYTES));
-        }
+        let room = PROMPT_BYTES.saturating_sub(instructions.len());
+        // 引き継ぎの分を先に取り、余りを記憶に回す。逆にすると、記憶が育つほど引き継ぎの後ろの欄が切れる。
+        let mut handoff = String::new();
         if let Some(name) = last_handoff {
             // 名前は保存先から来るので、フォルダの外を指すものは読まない（read_handoff と同じ検査）。
-            let handoff = if name.contains(['/', '\\']) || name.starts_with('.') {
+            let body = if name.contains(['/', '\\']) || name.starts_with('.') {
                 String::new()
             } else {
                 read_or_empty(&self.handoff_dir().join(name))?
             };
-            if !handoff.is_empty() {
-                text.push_str("\n\n## 前のセッションからの引き継ぎ\n\n");
-                text.push_str(head(&handoff, PROMPT_HANDOFF_BYTES));
+            if !body.is_empty() {
+                handoff.push_str("\n\n## 前のセッションからの引き継ぎ\n\n");
+                let max = PROMPT_HANDOFF_BYTES.min(room.saturating_sub(handoff.len()));
+                push_head(&mut handoff, &body, max);
             }
         }
+        let mut text = instructions.to_string();
+        let memory = read_or_empty(&self.memory_path())?;
+        let rest = room.saturating_sub(handoff.len() + MEMORY_INTRO.len() + MEMORY_CUT.len());
+        if !memory.is_empty() && rest > 0 {
+            text.push_str(MEMORY_INTRO);
+            // 新しい項目ほど大事なので、あふれたら古いほうを落とす。
+            let kept = tail(&memory, PROMPT_MEMORY_BYTES.min(rest));
+            if kept.len() < memory.len() {
+                text.push_str(MEMORY_CUT);
+            }
+            text.push_str(kept);
+        }
+        text.push_str(&handoff);
         self.prepare()?;
         let path = self.root.join("system-prompt.md");
         write_atomic(&path, head(&text, PROMPT_BYTES))?;
         Ok(path)
     }
+}
+
+/// `text` を `max` バイトまで `out` に足す。入りきらなければ行の区切りで切り、切れたことを書く。
+fn push_head(out: &mut String, text: &str, max: usize) {
+    if text.len() <= max {
+        out.push_str(text);
+        return;
+    }
+    let kept = head(text, max.saturating_sub(HANDOFF_CUT.len()));
+    // 1行がとても長いときは、行ごと落とさず途中で切る。
+    let end = kept.rfind('\n').filter(|end| *end > kept.len() / 2);
+    out.push_str(kept[..end.unwrap_or(kept.len())].trim_end());
+    out.push_str(HANDOFF_CUT);
 }
 
 fn head(text: &str, max: usize) -> &str {
@@ -508,6 +534,72 @@ mod tests {
         let prompt = fs::read_to_string(prompt).unwrap();
         assert!(prompt.len() <= PROMPT_BYTES);
         assert!(prompt.contains("項目2999 ") && !prompt.contains("項目0 "));
+    }
+
+    /// 記憶が上限まで育っても、上限までの引き継ぎは最後の欄まで入る。縮むのは記憶の古いほう（#2392）。
+    #[test]
+    fn a_full_memory_does_not_cut_the_handoff() {
+        let dir = TempDir::new();
+        let files = DotFiles::new(dir.path());
+        let facts: Vec<_> = (0..3000)
+            .map(|i| {
+                let text = format!("項目{i} {}", "あ".repeat(40));
+                entry(MemoryKind::Fact, &text, None)
+            })
+            .collect();
+        files.append_memory(&facts).unwrap();
+        // bot への指示の本文は 35 KB ほどある。
+        let instructions = "指示\n".repeat(36 * 1024 / 7);
+        for bytes in [9 * 1024, PROMPT_HANDOFF_BYTES - 1024] {
+            let mut handoff = empty_handoff(at("2026-12-02T01:02:03Z"));
+            handoff.done.push("済".repeat(bytes / 3));
+            handoff.unknowns.push("まだ見ていない所".into());
+            handoff.rejected.push("最後の案：わけ".into());
+            let name = files.write_handoff(1, &handoff).unwrap();
+            let prompt = files
+                .write_system_prompt(&instructions, Some(&name))
+                .unwrap();
+            let prompt = fs::read_to_string(prompt).unwrap();
+            assert!(prompt.len() <= PROMPT_BYTES, "{}", prompt.len());
+            assert!(prompt.starts_with(&instructions));
+            for part in ["まだ見ていない所", "- 最後の案：わけ\n", "項目2999 "] {
+                assert!(prompt.contains(part), "{bytes}: {part}");
+            }
+            assert!(!prompt.contains(HANDOFF_CUT), "{bytes}");
+            assert!(prompt.contains(MEMORY_CUT) && !prompt.contains("項目0 "));
+        }
+    }
+
+    /// 上限を超えた引き継ぎは行の区切りで切り、切れたことを書く（#2392）。
+    #[test]
+    fn a_cut_handoff_says_so() {
+        let dir = TempDir::new();
+        let files = DotFiles::new(dir.path());
+        let mut handoff = empty_handoff(at("2026-12-02T01:02:03Z"));
+        handoff.done = (0..2000)
+            .map(|i| format!("済{i} {}", "あ".repeat(20)))
+            .collect();
+        handoff.unknowns.push("まだ見ていない所".into());
+        let name = files.write_handoff(1, &handoff).unwrap();
+        // 指示が長くて全体の上限が先に来るときも、切れたことは残る。
+        for instructions in ["指示".into(), "指".repeat((PROMPT_BYTES - 4096) / 3)] {
+            let prompt = files
+                .write_system_prompt(&instructions, Some(&name))
+                .unwrap();
+            let prompt = fs::read_to_string(prompt).unwrap();
+            assert!(prompt.len() <= PROMPT_BYTES);
+            assert!(prompt.contains("- 済0 ") && !prompt.contains("まだ見ていない所"));
+            let kept = prompt.strip_suffix(HANDOFF_CUT).expect("切れたと書く");
+            assert!(kept.ends_with(&"あ".repeat(20)), "行の途中で切らない");
+        }
+        // 1行がとても長いときは、その行ごと落とさず、途中まで残す。
+        let mut handoff = empty_handoff(at("2026-12-02T01:02:03Z"));
+        handoff.done.push("長".repeat(PROMPT_HANDOFF_BYTES));
+        let name = files.write_handoff(2, &handoff).unwrap();
+        let prompt = files.write_system_prompt("指示", Some(&name)).unwrap();
+        let prompt = fs::read_to_string(prompt).unwrap();
+        let kept = prompt.strip_suffix(HANDOFF_CUT).expect("切れたと書く");
+        assert!(kept.ends_with(&"長".repeat(10_000)));
     }
 
     #[test]

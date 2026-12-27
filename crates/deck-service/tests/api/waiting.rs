@@ -122,6 +122,57 @@ async fn a_limited_session_does_not_wait_while_the_setting_is_off() {
     }
 }
 
+/// 待つわけが変わったことは、だれも呼ばなくても、定期の処理が会話を配り直して知らせる（#1764）。
+#[tokio::test]
+async fn a_changed_wait_is_shown_again_by_the_background_work() {
+    let (h, _app, id) = working().await;
+    stop_by_limit(&h, &id, "t1");
+    look(&h);
+    // 1回目は覚えるだけなので、先に済ませる。
+    waits_again(&h);
+    let hour = Duration::from_secs(60 * 60);
+    let tasks = deck_service::spawn_background(
+        h.service.clone(),
+        deck_service::Intervals {
+            runtime: hour,
+            freshness: hour,
+            agents: hour,
+            owned: hour,
+            works: hour,
+            coordinators: Duration::from_millis(50),
+            outbox: hour,
+            boards: hour,
+            merge_queue: hour,
+            work_prs: None,
+        },
+    );
+    // どの処理も1回は回り、版が動かなくなるまで待つ。
+    let mut rev = h.state().await.rev;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = h.state().await.rev;
+        if now == rev {
+            break;
+        }
+        rev = now;
+    }
+    for enabled in [false, true] {
+        let request = SetLimitResumeRequest { enabled };
+        h.service.set_limit_resume(request).unwrap();
+        let shown = async {
+            while h.state().await.rev == rev {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let shown = tokio::time::timeout(Duration::from_secs(10), shown).await;
+        assert!(shown.is_ok(), "{enabled} に変えても、会話を配り直さない");
+        rev = h.state().await.rev;
+    }
+    for task in tasks {
+        task.abort();
+    }
+}
+
 /// bot 自身の会話は、どのリポジトリの保護でも止まらない。順番待ちが空なら、わけは付けない。
 #[tokio::test]
 async fn the_bots_own_session_is_not_held_by_a_protected_repository() {

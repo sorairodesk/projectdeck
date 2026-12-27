@@ -2083,6 +2083,33 @@ mod stop_registration_first {
         assert_eq!(written(&launcher.process(3)), ["続き"]);
     }
 
+    /// 起きる順番を待つ会話に、画面の人の発言のあとから画面の外の発言が加わっても、停止中に起きる（#1809）。
+    #[test]
+    fn a_later_message_from_elsewhere_does_not_weaken_the_mark() {
+        // `held` は、画面の人の発言を呼ぶ側が持っていて、その前の発言をプールに渡した形。
+        for held in [false, true] {
+            let launcher = Launcher::default();
+            let (mut pool, clock, port, _) = paused_pool(&launcher, Some(1), Some(60));
+            let slept = pool.start(users("眠る", false)).unwrap().id;
+            finish_turn(&mut pool, &slept, &launcher.process(0));
+            clock.fetch_add(60, Ordering::SeqCst);
+            pool.drain_events();
+            let busy = pool.start(users("一", false)).unwrap().id;
+            port.set_fence(Fence::Paused);
+            let first = match held {
+                true => pool.send_before_person(&slept, "先"),
+                false => pool.send_by_person(&slept, "先", false),
+            };
+            assert!(first.unwrap().queued);
+            assert!(pool.send(&slept, "画面の外").unwrap().queued);
+            finish_turn(&mut pool, &busy, &launcher.process(1));
+            clock.fetch_add(5, Ordering::SeqCst);
+            pool.drain_events();
+            assert_eq!(processes(&launcher), 3, "held: {held}");
+            assert_eq!(written(&launcher.process(2)), ["先", "画面の外"]);
+        }
+    }
+
     /// 呼ぶ側が持つ画面の人の発言が取り消されたら、プールに画面の外からの発言が残っていても起こさない。画面の人の発言を
     /// プールも持っていれば、起こす（#1455）。
     #[test]

@@ -843,6 +843,7 @@ impl Service {
                 bot_origin: origin.as_ref(),
                 person: false,
                 ahead: &[],
+                continues: false,
             },
         ) {
             Ok(response) => {
