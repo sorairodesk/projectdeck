@@ -192,7 +192,9 @@ Environment=DECK_EXEC_CGROUP=1
 2. 一時の置き場所の写しを、同じ名前 `deck-<時刻>.sqlite3` で `DECK_BACKUP_DIR` に写す（`deck-store-admin place`）。置き場所が遅くても（NAS や外付けのディスク）、サービスは待たされません。
 3. SQLite の外にあるデータを `deck-files-<時刻>/` に写す（`deck-store-admin backup-files`）。写すものと写さないものは下の表のとおりです。
 4. 今作った写しを一時フォルダに復元し、サービスと同じように開けて（古い形なら移行も当てて）読めるかを確かめる（`deck-store-admin drill`）。
-5. 確かめに通ったら、古い写しを種類ごとに新しい `DECK_BACKUP_KEEP` 個（既定 14）だけ残して消す（`deck-store-admin prune`）。確かめに通らなければ消さずに失敗で終わるので、`systemctl --user list-units --failed` や `journalctl --user -u deck-backup` で気づけます。
+5. 確かめに通ったら、古い写しを種類ごとに新しい `DECK_BACKUP_KEEP` 個（既定 14）だけ残して消す（`deck-store-admin prune`）。確かめに通らなければ消さずに失敗で終わります。
+
+どの段で失敗しても、途中で止められても、本番の設定の `ntfy` で「バックアップに失敗しました」と、わけ・最後に成功した時刻を知らせます（写しが壊れていたときは、監査の知らせだけを送ります）。終わるたびに、結果と時刻を `DECK_HOME/backups/last.json` に残し、`deckctl status` の「バックアップ」の行に出します（#1519）。**タイマーが動いておらず、走らなかったことは知らせません。** `deckctl status` の時刻が古いか「まだ記録がない」なら、`systemctl --user list-timers deck-backup.timer` で次の時刻が出るかを見ます。わけの詳しい記録は `journalctl --user -u deck-backup` です。
 
 切り替えのロック（`DECK_HOME/.lock`）は、今の版を読んで 1 を終えるまでだけ持ちます。2 から先は、ロックの間に選んだ版の `deck-store-admin` で、ロックを放してから行うので、`deckctl switch` を長く待たせません（重なったときは、switch は「ほかの deckctl が切り替えかバックアップをしている」で断り、backup は switch が終わるのを最長10分待ちます）。
 

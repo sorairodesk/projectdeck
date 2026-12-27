@@ -27,6 +27,7 @@
 #   backups/                切り替えの直前に取った保存先の写し
 #   backups/daily/          deckctl backup の写し（DECK_BACKUP_DIR で変えられる）
 #   backups/.staging/       deckctl backup が保存先を DECK_BACKUP_DIR へ写す前に置く一時の置き場所
+#   backups/last.json       deckctl backup の最後の結果と、最後に成功した時刻（deckctl status に出す）
 #   backups/audit.jsonl     deckctl backup の整合性の監査の結果（1日1行の JSON、新しい 400 行を残す）
 #
 # 環境変数:
@@ -70,7 +71,9 @@ PREFLIGHT_SKIP="${DECK_PREFLIGHT_SKIP:-backups reports attachments ui-picks chat
 ctl() { "${SYSTEMCTL[@]}" "$@" 9>&-; }
 
 say() { printf 'deckctl: %s\n' "$*"; }
-die() { printf 'deckctl: %s\n' "$*" >&2; exit 1; }
+# 断ったわけは DIED にも残す（backup の失敗の知らせに使う）。
+DIED=""
+die() { DIED="$*"; printf 'deckctl: %s\n' "$*" >&2; exit 1; }
 
 check_version_name() {
     [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "版の名前は英数字と . _ - だけにする: $1"
@@ -932,6 +935,7 @@ cmd_status() {
         ! store_readable_by "$previous" "$(config_field "$(release_dir "$current")/config.json" data_dir)/deck.sqlite3"; then
         say "今は $previous へ戻せない: $STORE_REFUSAL"
     fi
+    say "バックアップ: $(backup_last status)"
     if [ -f "$DECK_HOME/entry.json" ]; then
         local entry_api
         entry_api="$(python3 -I -c 'import json,sys; print(next((l["bind"] for l in json.load(open(sys.argv[1]))["listen"] if l["target"]=="api"), ""))' "$DECK_HOME/entry.json")"
@@ -959,9 +963,15 @@ cmd_health() {
 # 読むロックを持ち続け、サービスの書き込みを待たせるため。
 # 切り替えのロックは、今の版を読んで保存先を一時の置き場所に写す間だけ持つ。そのあとの写し・確かめ・
 # 片付けは、ロックの間に選んだ deck-store-admin で、ロックを放してから行う（切り替えを長く待たせない）。
+#
+# 終わり方は backups/last.json に残して deckctl status に出し、失敗したら ntfy で知らせる（#1519）。
 BACKUP_RUN=""
+# 今している段（失敗の知らせに使う）。終わりまで進んだら空にする。
+BACKUP_AT=""
 cmd_backup() {
     [ $# -eq 0 ] || die "使い方: deckctl backup"
+    BACKUP_AT="始める前の確かめ"
+    trap backup_end EXIT
     local dest keep staging current rel admin config data staged placed
     dest="${DECK_BACKUP_DIR:-$DECK_HOME/backups/daily}"
     keep="${DECK_BACKUP_KEEP:-14}"
@@ -984,24 +994,78 @@ cmd_backup() {
     staging="$DECK_HOME/backups/.staging"
     mkdir -p -m 700 "$staging"
     BACKUP_RUN="$(mktemp -d "$staging/.deck-partial-run.XXXXXX")"
-    trap '[ -z "$BACKUP_RUN" ] || rm -rf -- "$BACKUP_RUN"' EXIT
+    BACKUP_AT="保存先を写す"
     staged="$("$admin" backup "$data/deck.sqlite3" "$BACKUP_RUN" | sed 's/^バックアップした: //')"
     [ -f "$staged" ] || die "保存先の写しを取れなかった"
     exec 9>&-
 
+    BACKUP_AT="写しを置く"
     placed="$("$admin" place "$staged" "$dest" | sed 's/^写しを置いた: //')"
     [ -f "$placed" ] || die "写しを置けなかった: $dest"
     rm -rf -- "$BACKUP_RUN"
     BACKUP_RUN=""
     say "バックアップした: $placed"
+    BACKUP_AT="DB の外のファイルを写す"
     "$admin" backup-files "$data" "$dest"
+    BACKUP_AT="復元を確かめる"
     audit_backup "$admin" "$placed" "$staging"
     # 確かめの一時フォルダも data_dir と同じディスクに置く（途中で止まって残っても、下の片付けで消える）。
     TMPDIR="$staging" "$admin" drill "$placed" ||
         die "今作った写しから戻せないので、古い写しは片付けない: $placed"
+    BACKUP_AT="古い写しを片付ける"
     "$admin" prune "$dest" "$keep"
     # 一時の置き場所に残った書きかけ（1時間より前のもの）を片付ける。
     "$admin" prune "$staging" "$keep" | sed -n 's/^途中で止まって/一時の置き場所の、途中で止まって/p'
+    BACKUP_AT=""
+}
+
+# バックアップの終わりに、結果を残す。止められたとき（PC を切るときなど）もここを通る。終わり方（終了コード）は変えない。
+AUDIT_BROKEN=""
+backup_end() {
+    exec 9>&-
+    [ -z "$BACKUP_RUN" ] || rm -rf -- "$BACKUP_RUN" || true
+    if [ -z "$BACKUP_AT$AUDIT_BROKEN" ]; then
+        backup_last ok || say "バックアップの結果を残せなかった"
+        return 0
+    fi
+    local why="${AUDIT_BROKEN:-${DIED:-「$BACKUP_AT」の途中で止まった}}"
+    backup_last failed "$why" || say "バックアップの結果を残せなかった"
+    # 写しが壊れていたことは、監査がもう知らせている。
+    [ -n "$AUDIT_BROKEN" ] || auto_notify "バックアップに失敗しました" "$why。最後に成功したのは $(backup_last ok_at)。記録: journalctl --user -u deck-backup"
+}
+
+# 最後の結果（backups/last.json）を書く・読む。壊れていたら、ないものとして扱う。
+backup_last() { # ok | failed <わけ> | status | ok_at
+    python3 -I - "$DECK_HOME/backups/last.json" "$@" <<'PY'
+import datetime, json, os, sys
+path, what, *rest = sys.argv[1:]
+try:
+    last = json.load(open(path))
+    ok_at = last.get("ok_at")
+except Exception:
+    last, ok_at = None, None
+known = ok_at or "分からない"
+if what == "ok_at":
+    print(known)
+elif what == "status":
+    if not last or not last.get("at"):
+        print("まだ記録がない（deck-backup.timer が動いているかは systemctl --user list-timers で見る）")
+    elif last.get("result") == "ok":
+        print(f"{last['at']} に成功")
+    else:
+        print(f"{last['at']} に失敗（{last.get('detail') or 'わけは分からない'}）。最後に成功したのは {known}")
+else:
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    row = {"result": what, "at": now, "ok_at": now if what == "ok" else ok_at}
+    if rest:
+        row["detail"] = rest[0]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(row, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+PY
 }
 
 # 今作った写しの整合性を監査する（#242）。数えるだけで、写しも保存先も直さない。結果は1行の JSON で
@@ -1031,6 +1095,7 @@ else:
 ')" || summary="結果を読めなかった"
     say "整合性の監査: $summary"
     if [ "$status" -ne 0 ]; then
+        AUDIT_BROKEN="写しが壊れている（$summary）"
         auto_notify "保存先の写しが壊れています" "$(basename -- "$2") の監査で壊れが見つかった（$summary）。古い写しは片付けていない。"
     fi
 }

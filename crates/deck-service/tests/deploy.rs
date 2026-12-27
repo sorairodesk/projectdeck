@@ -25,6 +25,12 @@ fn deckctl_preview_ports() {
     run("preview-ports.sh");
 }
 
+/// 毎日のバックアップの失敗を知らせ、最後の結果を status に出す（#1519）。
+#[test]
+fn deckctl_tells_a_failed_backup() {
+    run("backup.sh");
+}
+
 fn run(script: &str) {
     if !tools_ready() {
         eprintln!("bash・curl・git・python3・flock・tar・timeout のどれかがないので飛ばす");
