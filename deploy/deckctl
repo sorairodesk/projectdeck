@@ -799,7 +799,7 @@ cmd_switch() {
                 local why note
                 why="$(drain_hold_reason "$DRAIN_LAST")"
                 if [ "$force" = 1 ]; then
-                    if [ "$DRAIN_BUSY" = 0 ]; then drain_record switch; else drain_record interrupt; fi
+                    drain_record "$(drain_forced)"
                     note="$(drain_unstarted_note)"
                     [ -z "$note" ] || say "$note"
                     say "${why}が、--force なので切り替える（$(drain_continues)）"
@@ -1294,6 +1294,10 @@ os.replace(tmp, out)
 PY
 }
 
+# 待つのをやめて切り替えるときの、記録の書き方。残っていたのがまだ始まっていない会話だけなら、動いている作業には
+# 割り込んでいない。
+drain_forced() { if [ "$DRAIN_BUSY" = 0 ]; then echo switch; else echo interrupt; fi; }
+
 # 今の版をドレインに入れ、作業中のターンが終わるのを待つ。作業中がなければ入らない。pause を付けると、動いている
 # 作業を操作の切れ目で一時停止し、まだ止まっていない数が0になるのを待つ（切り替えたあとの版が続きを頼む。見送れば、
 # 今の版が頼む）。
@@ -1637,7 +1641,7 @@ cmd_auto() {
         # 作業を止めたあとに bot が停止された回は、6時間を過ぎていても見送る（次の回も停止中なら、一時停止を使わずに待つ
         # ので、続かない）。
         if { [ "$status" != 4 ] || [ "$hold" != "$HOLD_STOPPED" ]; } && ((now - since >= hours * 3600)); then
-            drain_record interrupt
+            drain_record "$(drain_forced)"
             note="$(drain_unstarted_note)"
             what="作業中のセッションがある（$DRAIN_BUSY）"
             [ "$status" != 4 ] || what="$hold"
@@ -1652,11 +1656,13 @@ cmd_auto() {
         if [ -n "$pause" ] && [ -z "$hold" ]; then
             counted=("pause_timeouts=$timeouts" "pause_at=$now" "pause_version=$from")
         fi
+        local later="を過ぎたら割り込む"
+        ((now - since < hours * 3600)) || later="を過ぎているが、この回は割り込まない"
         what="上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）"
         [ "$status" != 4 ] || what="作業を止めている間に、切り替えられなくなった"
         auto_record "$commit" busy "$what${hold:+。割り込む回数には数えない（$hold）}" \
             "busy_since=$since" "busy_told=$told" "postponed_at=$now" "tries=$((tries - 1))" ${counted[@]+"${counted[@]}"}
-        say "$what${hold:+。割り込む回数には数えない（$hold）}。$short への切り替えを見送り、$cooldown 分あとにまたドレインする（待ち始めから $hours 時間を過ぎたら割り込む）"
+        say "$what${hold:+。割り込む回数には数えない（$hold）}。$short への切り替えを見送り、$cooldown 分あとにまたドレインする（待ち始めから $hours 時間$later）"
         return 1
     }
 

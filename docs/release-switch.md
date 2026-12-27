@@ -266,7 +266,7 @@ Environment=DECK_EXEC_CGROUP=1
 
 | 欄 | 中身 |
 |---|---|
-| `result` | `switch`（切り替えた）・`postpone`（見送った）・`interrupt`（割り込んだ） |
+| `result` | `switch`（切り替えた）・`postpone`（見送った）・`interrupt`（割り込んだ）。まだ始まっていない会話だけが残って切り替えたときは、動いている作業に割り込んでいないので `switch` |
 | `pause` | 一時停止を使ったか |
 | `sessions`・`waited_secs` | 入る前に作業中だった数と、待った秒 |
 | `still_running` | 最後まで止まらなかった操作の名前と秒 |
