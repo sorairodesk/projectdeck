@@ -1365,15 +1365,19 @@ async fn the_bot_is_told_that_only_the_user_starts_codex() {
         assert_eq!(told(&text), None);
     }
 
-    // 使えない Deck では、設定のない Deck と1文字も変わらない。
+    // 使えない Deck と、使ってよい企画がこの Deck にない時は、設定のない Deck と1文字も変わらない。
+    let files = Place::new("bot-told-other");
+    let gate: Arc<dyn CodexGate> = Arc::new(Gate::new(&files));
+    let elsewhere = [ProjectId("other".into())].into();
     for port in [
+        CodexPort::Ready(gate, elsewhere),
         CodexPort::Off,
         CodexPort::Refused {
             why: "隔離の確認がない".into(),
             kind: kinds::APPROVAL_POLICY_REJECTED,
         },
     ] {
-        let h = harness_built(MemoryStore::default(), None, true, None);
+        let h = with_token(harness_built(MemoryStore::default(), None, true, None));
         let app = set_up_dot(&h, "").await;
         crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
         let before = state(&app, None).await;

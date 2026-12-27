@@ -47,4 +47,18 @@ mod tests {
         assert!(!accepts(&[NEVER]));
         assert!(!accepts(KNOWN_VERSIONS));
     }
+
+    /// 確認を使わない版の行を足すときは、始める前の説明（`START_NOTES`）を先に直す。
+    #[test]
+    fn the_start_notes_match_versions_without_approvals() {
+        let screen = include_str!("../../../deck-web/src/codex.rs");
+        let stale = |rows: &[KnownVersion], notes: &str| {
+            let old = ["1つずつ確認が出ます", "確認に10分答えないと"];
+            rows.iter().any(|row| row.profile().is_some())
+                && old.iter().any(|old| notes.contains(old))
+        };
+        assert!(stale(&[KNOWN, NEVER], "確認に10分答えないと、断ります"));
+        assert!(!stale(&[KNOWN], "確認に10分答えないと、断ります"));
+        assert!(!stale(KNOWN_VERSIONS, screen));
+    }
 }

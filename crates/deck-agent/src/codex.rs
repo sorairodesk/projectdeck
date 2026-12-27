@@ -359,6 +359,13 @@ fn sandbox_effective_ok(policy: &Value, mode: SandboxMode, cwd: &Path) -> bool {
     }
 }
 
+/// 権限の型で起こした thread の応答に、型より広い sandbox が出ているか。出ていないのはよい。知らない種類も、広いとみなす。
+fn sandbox_contradicts(policy: &Value) -> bool {
+    let kinds = [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite].map(sandbox_policy_type);
+    let known = policy["type"].as_str().is_some_and(|t| kinds.contains(&t));
+    !policy.is_null() && !(known && policy["networkAccess"] == false)
+}
+
 /// 応答の実効 cwd（`thread/start`・`thread/resume` 応答の `cwd`）が、要求した作業ディレクトリと同じか。
 /// 欠落・非文字列・相対パス・不一致は拒否する。
 fn effective_cwd_ok(response_cwd: Option<&Value>, cwd: &Path) -> bool {
@@ -751,6 +758,7 @@ impl CodexSession {
                 let mut active = profile.active.iter();
                 !profile.active.is_empty()
                     && active.all(|(at, want)| result.pointer(at) == Some(&want.json()))
+                    && !sandbox_contradicts(&result["sandbox"])
             }
         }
     }
@@ -1666,7 +1674,7 @@ impl CodexSession {
     fn count_uninvited(&mut self, now: Timestamp, out: &mut SessionOutput) {
         self.uninvited += 1;
         eprintln!(
-            "deck-agent: 確認を使わない Codex が、確認を求めた（{}回目）",
+            "deck-agent: 確認を使わない Codex が、確認か質問をした（{}回目）",
             self.uninvited
         );
         if self.uninvited >= MAX_UNINVITED {
@@ -2651,7 +2659,8 @@ impl ExecutorSession for CodexSession {
     }
 
     fn fatal_why(&self) -> Option<&'static str> {
-        (self.uninvited >= MAX_UNINVITED).then_some("Codex が、使わないはずの確認を繰り返し求めた")
+        (self.uninvited >= MAX_UNINVITED)
+            .then_some("Codex が、使わないはずの確認や質問を繰り返した")
     }
 
     fn set_generation(&mut self, generation: LaunchGeneration) {

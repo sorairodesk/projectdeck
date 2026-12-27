@@ -109,8 +109,8 @@ fn permission_refusal(
     let Some(private) = dirs.and_then(InputDirs::private) else {
         return Some("permissions".into());
     };
-    // 古い項目があると、権限の型が使われない。
-    let mut old = ["sandbox_mode", "sandbox_workspace_write"].into_iter();
+    // 古い項目があると、権限の型が使われない。選んだ設定の組（`profile`）も、中に古い項目を持てる。
+    let mut old = ["sandbox_mode", "sandbox_workspace_write", "profile"].into_iter();
     if let Some(key) = old.find(|key| !is_unset(config.get(key))) {
         return Some(key.into());
     }

@@ -170,9 +170,13 @@ pub struct InputDirs {
 }
 
 impl InputDirs {
-    /// コマンドに見せないフォルダ（`CODEX_HOME` と `HOME`）。UTF-8 で書けなければ `None`。
+    /// コマンドに見せないフォルダ（`CODEX_HOME` と `HOME`）。UTF-8 で書けないか、模様と読まれ得る文字があれば `None`。
+    ///
+    /// 権限の型の道のりには模様（`**/*.env`）も書ける。字のとおりに読むかは実物で確かめていないので、使わない。
     pub(super) fn private(&self) -> Option<[&str; 2]> {
-        Some([self.codex_home.to_str()?, self.home.to_str()?])
+        let dirs = [self.codex_home.to_str()?, self.home.to_str()?];
+        let odd = ['*', '?', '[', ']', '{', '}', '!', '\\'];
+        (!dirs.iter().any(|dir| dir.contains(odd))).then_some(dirs)
     }
 }
 
@@ -283,7 +287,7 @@ pub fn inspect_launch_inputs(known: &KnownVersion, dirs: &InputDirs, cwd: &Path)
     }
 }
 
-/// `config.toml` の中身。`cwds` は、UTF-8 で書ける絶対パスの作業フォルダ。権限の型に書く `dirs` を UTF-8 で書けなければ
+/// `config.toml` の中身。`cwds` は、UTF-8 で書ける絶対パスの作業フォルダ。権限の型に `dirs` を書けなければ
 /// `None`。
 ///
 /// 作業フォルダの順番と重なりで中身が変わらないようにする（同じ表が2つあると、TOML として読めない）。
@@ -1115,9 +1119,24 @@ permissions.deck.filesystem."/d/h.o" = "deny"
 trust_level = "untrusted"
 "#
         );
-        dirs.home = OsStr::from_bytes(b"/d/\xff").into();
-        assert_eq!(render_config(&NEVER, &dirs, &["/w"]), None);
-        assert!(render_config(&KNOWN, &dirs, &["/w"]).is_some());
+        let odd = [
+            OsStr::from_bytes(b"/d/\xff"),
+            "/d/*".as_ref(),
+            "/d/a?".as_ref(),
+            "/d/[a]".as_ref(),
+            "/d/{a,b}".as_ref(),
+            "/d/!a".as_ref(),
+            "/d/a\\b".as_ref(),
+        ];
+        for odd in odd {
+            let mut homes = [dirs.clone(), dirs.clone()];
+            homes[0].home = odd.into();
+            homes[1].codex_home = odd.into();
+            for dirs in homes {
+                assert_eq!(render_config(&NEVER, &dirs, &["/w"]), None, "{odd:?}");
+                assert!(render_config(&KNOWN, &dirs, &["/w"]).is_some());
+            }
+        }
     }
 
     /// 権限の型は [`Approvals`] だけで決める。古い sandbox の項目は、いっしょに使えない。

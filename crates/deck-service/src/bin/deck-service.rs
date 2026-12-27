@@ -241,6 +241,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     settings.ignored.join("、")
                 );
             }
+            let known = ProjectRegistry::in_use(
+                &config.service().data_dir,
+                config
+                    .projects
+                    .iter()
+                    .cloned()
+                    .map(ProjectConfig::from)
+                    .collect(),
+            );
+            for line in settings.describe_projects(|id| known.contains(id)) {
+                if check {
+                    println!("{line}");
+                } else {
+                    eprintln!("deck-service: {line}");
+                }
+            }
             if check {
                 println!("{}", settings.describe_binary());
             }

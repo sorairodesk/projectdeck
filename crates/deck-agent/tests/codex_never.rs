@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use codex_support::{Harness, KNOWN, Opts, Place, SettingsHook, StubIsolation, work};
 use deck_agent::{
     AgentRuntime, ApprovalChoice, ApprovalPolicy, Approvals, CodexAppServerExecutor, CodexDesk,
-    CodexProfile, Executor, ExecutorSignal, HostIsolationCheck, KnownVersion, LaunchKind,
-    LaunchPreparationRequest, PermissionProfile, Setting, Supervision,
+    CodexProfile, CodexRefusal, Executor, ExecutorSignal, HostIsolationCheck, KnownVersion,
+    LaunchKind, LaunchPreparationRequest, PermissionProfile, Setting, Supervision,
 };
 use deck_api::SessionState;
 use serde_json::{Value, json};
@@ -148,11 +148,29 @@ fn the_desk_follows_the_version() {
     assert!(limit.get("sandbox").is_none());
 }
 
+/// 模様と読まれ得る道のりでは、わけを出して使わず、フォルダも作らない。
+#[test]
+fn a_folder_that_reads_as_a_pattern_is_refused() {
+    let place = Place::new("never-pattern");
+    let profile = |known_versions| CodexProfile {
+        known_versions,
+        ..place.profile()
+    };
+    let root = place.0.join("data[1]");
+    let open = |known| CodexDesk::with_profile(profile(known), &root, Supervision::ExecutionUnit);
+    let why = open(&NEVER).unwrap_err();
+    assert_eq!(why, CodexRefusal::FolderName);
+    assert!(!why.to_string().contains("data[1]"), "{why}");
+    assert!(!root.exists());
+    // 道のりを書かない版では、今までどおり。
+    open(&KNOWN).unwrap();
+}
+
 /// 書いたとおりに効いていなければ、最初の発言を渡さない。
 #[test]
 fn a_profile_that_is_not_in_force_is_refused() {
     type Change = fn(&mut Value);
-    let changes: [(&str, Change); 12] = [
+    let changes: [(&str, Change); 13] = [
         ("方針", |c| c["approval_policy"] = json!("on-request")),
         ("選んだ型", |c| {
             c["default_permissions"] = json!(":danger-full-access");
@@ -187,6 +205,7 @@ fn a_profile_that_is_not_in_force_is_refused() {
         ("古い sandbox の細目", |c| {
             c["sandbox_workspace_write"] = json!({ "network_access": true });
         }),
+        ("設定の組", |c| c["profile"] = json!("work")),
     ];
     for (n, (what, change)) in changes.into_iter().enumerate() {
         let opts = opts(&format!("never-config-{n}"), change);
@@ -205,12 +224,30 @@ fn a_profile_that_is_not_in_force_is_refused() {
     refused("応答の方針が違う", |o| {
         o.script.policy = Some("on-request".into());
     });
+    let sandboxes = [
+        json!({ "type": "dangerFullAccess" }),
+        json!({ "type": "workspaceWrite", "networkAccess": true }),
+        json!({ "type": "externalSandbox", "networkAccess": false }),
+        json!("read-only"),
+    ];
+    for (sandbox, ok) in sandboxes
+        .map(|sandbox| (sandbox, false))
+        .into_iter()
+        .chain([(
+            json!({ "type": "workspaceWrite", "networkAccess": false }),
+            true,
+        )])
+    {
+        let mut opts = opts("never-sandbox", |_| {});
+        opts.script.sandbox_raw = Some(sandbox.clone());
+        assert_eq!(Harness::try_new(opts).is_ok(), ok, "{sandbox}");
+    }
     refused("確かめ方がない版", |o| {
         o.profile.known_versions = &UNCHECKED;
     });
 }
 
-const ASKED: &str = "Codex が、使わないはずの確認を繰り返し求めた";
+const ASKED: &str = "Codex が、使わないはずの確認や質問を繰り返した";
 
 fn until_failed(h: &mut Harness) -> Vec<String> {
     let mut why = Vec::new();

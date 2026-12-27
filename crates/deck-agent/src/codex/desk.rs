@@ -46,6 +46,8 @@ pub enum CodexRefusal {
     Binary(BinaryRefusal),
     /// このフォルダを、本人だけが使えるフォルダとして用意できない。
     Folder(PathBuf),
+    /// 道のりを、権限の型に字のとおりに書けない。
+    FolderName,
 }
 
 /// 画面にも出すので、パスは入れない（起動の記録に出す）。
@@ -62,6 +64,9 @@ impl fmt::Display for CodexRefusal {
             Self::Folder(_) => {
                 f.write_str("Codex 用のフォルダを、本人だけが使えるフォルダとして用意できない")
             }
+            Self::FolderName => f.write_str(
+                "Codex 用のフォルダの道のりに、使えない文字がある（* ? [ ] { } ! \\ か、UTF-8 でない字。data_dir を変えると使える）",
+            ),
         }
     }
 }
@@ -161,6 +166,10 @@ impl CodexDesk {
             etc_codex: ETC_CODEX.into(),
             etc_codex_sha256: None,
         };
+        if known.profile().is_some() && dirs.private().is_none() {
+            eprintln!("deck-agent: {}: 使えない文字がある", root.display());
+            return Err(CodexRefusal::FolderName);
+        }
         for dir in [root, &dirs.codex_home, &dirs.home] {
             private_dir(dir).map_err(|error| {
                 eprintln!("deck-agent: {}: {error}", dir.display());

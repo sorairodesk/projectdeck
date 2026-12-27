@@ -91,6 +91,27 @@ impl CodexSettings {
         })
     }
 
+    /// 使ってよい企画と、書き間違いかもしれないもの。`known` は、この Deck で使っている企画か。
+    pub fn describe_projects(&self, known: impl Fn(&ProjectId) -> bool) -> Vec<String> {
+        let list = |ids: Vec<&ProjectId>| {
+            let ids: Vec<_> = ids.iter().map(|id| id.0.as_str()).collect();
+            ids.join("、")
+        };
+        let (usable, unknown): (Vec<_>, Vec<_>) = self.projects.iter().partition(|id| known(id));
+        let usable = match usable.is_empty() {
+            true => "なし".into(),
+            false => list(usable),
+        };
+        let mut lines = vec![format!("Codex を使ってよい企画：{usable}")];
+        if !unknown.is_empty() {
+            lines.push(format!(
+                "{CODEX_FILE} の projects に、知らない企画がある（ID の書き間違いか、今使っていない企画）：{}",
+                list(unknown)
+            ));
+        }
+        lines
+    }
+
     /// 実行ファイルを確かめた結果の1行。全部を読む。
     pub fn describe_binary(&self) -> String {
         match inspect_binary(&self.program, KNOWN_VERSIONS) {
@@ -291,9 +312,15 @@ mod tests {
             let error = CodexSettings::read(text).unwrap_err();
             assert!(!error.contains("secret"), "{error}");
         }
+        let lines = read.describe_projects(|id| id.0 == "a");
+        assert_eq!(lines[0], "Codex を使ってよい企画：a");
+        assert!(lines[1].contains("知らない企画") && lines[1].ends_with("：b"));
+        assert_eq!(read.describe_projects(|_| true).len(), 1);
         // 書かなければ、どの企画も使えない。前の版で書いたファイルも、このまま読む。
         let read = CodexSettings::read(r#"{"program": "/c"}"#).unwrap();
         assert!(read.projects.is_empty());
+        let lines = read.describe_projects(|_| true);
+        assert_eq!(lines, ["Codex を使ってよい企画：なし"]);
         let one = r#"{"program": "/c", "projects": "p"}"#;
         assert!(CodexSettings::read(one).unwrap_err().contains("projects"));
         let read = CodexSettings::read(r#"{"program": "/c", "KEY=secret": ""}"#).unwrap();
