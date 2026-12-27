@@ -214,6 +214,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `agent-check/` | 写さない | `deck-service --agent-check` の使い捨ての作業フォルダ |
 | `claude-account-limits.json` | 写さない | Claude のアカウントの枠切れの記録。なくしても次の枠切れで書き直す |
 | `limit-stops.json` | 写さない | 利用枠が切れて止まり、枠が戻ったら続ける会話。写しから作った Deck が、同じ会話に続きを頼まないように外す。なくしても、続けないだけになる |
+| `attention-pushes.json` | 写さない | 判断待ちの最初の知らせ（ntfy）を[送り終えたかの覚え](attention.md#開いたときの知らせと送り直し1850)。写しから作った Deck が、送り残しを同じ携帯へ送らないように外す。なくしても、そのとき開いている分を送り直さないだけになる |
 | `service.lock` | 写さない | 同じ保存先で動く deck-service を1つにする排他。中身はない |
 | `gh-gate/` | 写さない | 会話の中の `gh` の[名義の関門](gh-identity.md)。起動のたびに置き直す。止めた記録は1分ほどで判断待ちになる |
 | `terminal.json` | 写さない | 端末のスイッチ。写しから作った Deck で、知らないうちに端末が使えるようにならないように外す。戻したあとは画面で入れ直す |
