@@ -22,7 +22,7 @@ pub const QUEUE_USAGE: &str =
 
 deck-cli queue move (--id <キューの件の ID> | --pr <PR の番号>) --to <番号> [--key <再送の鍵>]
         [--json] [--server <URL>]
-    待っている PR の順番を変える。番号は list の番号（1 が先頭）。件数より大きければ最後。
+    待っている PR の順番を変える。並びは Actions のキューがラベルを付けた順に決めるので、今はいつも断られる。
 
 deck-cli queue remove (--id <キューの件の ID> | --pr <PR の番号>) [--yes] [--key <再送の鍵>]
         [--json] [--server <URL>]

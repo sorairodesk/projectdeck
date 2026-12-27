@@ -143,8 +143,8 @@ pub struct BoardCard {
     pub sessions: CardSessions,
     /// マージキューでの状態のバッジの文言。キューで処理中でなければ `None`。
     pub queue: Option<String>,
-    /// マージキューに入れられる PR。
-    pub enqueue: Option<GitHubItem>,
+    /// この PR をマージキューに入れるか、待っているキューから外すか。どちらもできなければ `None`。
+    pub queue_move: Option<QueueMove>,
     /// 前後の Track とのつながり（サービスの [`deck_api::CardOrder`]）。なければ `None`。
     pub order: Option<OrderEntry>,
     /// 前の Track の設定の今の値。設定の欄の初めの値にする。
@@ -157,6 +157,35 @@ pub struct BoardCard {
     pub proposed_by: Option<String>,
     /// Idea の精査と保留（#163）。Idea の列で、精査か続いている保留があるときだけ。
     pub idea: Option<IdeaEntry>,
+}
+
+/// 看板のカードからできる、マージキューの出し入れ（#2213）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum QueueMove {
+    /// 入れる。入れられる PR かはサービスが決める（[`deck_api::CardDisplay::enqueue`]）。
+    Enqueue(GitHubItem),
+    /// 外す。待っている件の ID と PR の番号。
+    Remove(MergeQueueEntryId, u32),
+}
+
+/// Track の PR がキューで待っていれば外す口、なければサービスの言う入れる口。
+///
+/// 件は PR のリポジトリと番号で引く。merge したあとの件は外せないので出さない。待っている件がいくつもあれば、
+/// 札（サービスの `card_badge`）と同じ、あとから入れたほうにする。
+fn queue_move(snapshot: &StateSnapshot, card: &TrackCard) -> Option<QueueMove> {
+    let linked = |pr: &GitHubItem| {
+        let links = &card.track.links;
+        links
+            .iter()
+            .any(|link| matches!(&link.item, TrackItem::Pr(item) if item == pr))
+    };
+    snapshot
+        .merge_queue
+        .iter()
+        .filter(|e| e.state == MergeQueueState::Waiting && linked(&e.pr))
+        .max_by_key(|e| e.enqueued_at)
+        .map(|e| QueueMove::Remove(e.id.clone(), e.pr.number().0))
+        .or_else(|| card.display.enqueue.clone().map(QueueMove::Enqueue))
 }
 
 /// カードに出す Idea の精査と保留（#163）。サービスが表示の時点で決めた
@@ -1387,7 +1416,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
         waiting: card.open_attention > 0,
         sessions,
         queue: card.display.queue.as_ref().map(|q| q.label.clone()),
-        enqueue: card.display.enqueue.clone(),
+        queue_move: queue_move(snapshot, card),
         order: card.display.order.as_ref().map(|order| {
             let line = |t: &deck_api::CardOrderTrack| OrderLine {
                 title: t.title.clone(),
@@ -2360,6 +2389,82 @@ mod tests {
         assert_eq!(
             labels,
             ["Idea・Track idea", "WIP・Track wip", "Done・Track done"]
+        );
+    }
+
+    fn queue_entry(id: &str, pr: GitHubItem, state: MergeQueueState) -> MergeQueueEntry {
+        MergeQueueEntry {
+            id: MergeQueueEntryId(id.into()),
+            project: ProjectId("p".into()),
+            title: format!("題 {id}"),
+            url: "https://github.com/o/r/pull/9".into(),
+            base: "develop".into(),
+            head_sha: "abc".into(),
+            state,
+            position: 0,
+            enqueued_at: at(),
+            updated_at: at(),
+            requested_by: None,
+            updating_from: None,
+            merge_sha: None,
+            message: None,
+            pr,
+        }
+    }
+
+    #[test]
+    fn board_card_takes_a_waiting_pr_out_of_the_queue() {
+        let moves = |entries: Vec<MergeQueueEntry>, enqueue: Option<GitHubItem>| {
+            let mut state = snapshot(vec![], vec![], vec![]);
+            let mut card = track("t", "p", Column::Preview, vec![TrackItem::Pr(item(9))]);
+            card.display.enqueue = enqueue;
+            state.tracks = vec![card];
+            state.merge_queue = entries;
+            board_cards(&state, "p", Column::Preview, at(), true)[0]
+                .queue_move
+                .clone()
+        };
+        let waiting = MergeQueueState::Waiting;
+        let out = |id: &str| Some(QueueMove::Remove(MergeQueueEntryId(id.into()), 9));
+        assert_eq!(
+            moves(vec![queue_entry("a", item(9), waiting)], None),
+            out("a")
+        );
+        // 外したあとの件が残っていても、待っている件のほうを引く。
+        let mut later = queue_entry("b", item(9), waiting);
+        later.enqueued_at = Timestamp::from_unix_secs(at().unix_secs() + 60).unwrap();
+        let both = vec![
+            later.clone(),
+            queue_entry("a", item(9), waiting),
+            queue_entry("c", item(9), MergeQueueState::Removed),
+        ];
+        assert_eq!(moves(both, None), out("b"));
+        // 待っていない件、ほかの番号、同じ番号の別のリポジトリでは出さない。
+        for state in [
+            MergeQueueState::Merged,
+            MergeQueueState::Deploying,
+            MergeQueueState::Deployed,
+            MergeQueueState::Failed,
+            MergeQueueState::Removed,
+        ] {
+            assert_eq!(moves(vec![queue_entry("a", item(9), state)], None), None);
+        }
+        let other = GitHubItem::new(
+            deck_api::RepoRef {
+                owner: "o".into(),
+                name: "other".into(),
+            },
+            IssueNumber(9),
+        );
+        let elsewhere = vec![
+            queue_entry("a", item(8), waiting),
+            queue_entry("b", other, waiting),
+        ];
+        assert_eq!(moves(elsewhere.clone(), None), None);
+        // 外したら、サービスの言うとおり「キューに入れる」に戻る。
+        assert_eq!(
+            moves(elsewhere, Some(item(9))),
+            Some(QueueMove::Enqueue(item(9)))
         );
     }
 

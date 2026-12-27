@@ -27,7 +27,7 @@ use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::lazy_part::{Part, split_fn};
 use crate::view::markdown::copy_text;
 use crate::view::measurement::{MeasurementChip, MeasurementIndex, MeasurementPanel};
-use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
+use crate::view::merge_queue::{MergeQueueBand, PrReviewBand, QueueMoveButton};
 use crate::view::minute;
 use crate::view::outside_issues::OutsideIssueBand;
 use crate::view::parts::{
@@ -731,7 +731,7 @@ fn TrackCardView(
         waiting,
         sessions,
         queue,
-        enqueue,
+        queue_move,
         order,
         order_setting,
         model,
@@ -964,7 +964,7 @@ fn TrackCardView(
                         </a>
                         {pr_label.map(|label| view! { <span class="pr-label">{label}</span> })}
                     </span>
-                    {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
+                    {queue_move.map(|act| view! { <QueueMoveButton project=ProjectId(project.clone()) act=act /> })}
                     <div class="work-tools">
                         {shows_photos.then(|| view! { <TrackPhotosPanel track=id.clone() /> })}
                         {cards::shows_places(column).then(|| view! { <TrackPlacesPanel track=id.clone() /> })}

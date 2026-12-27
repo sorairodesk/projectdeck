@@ -1,0 +1,242 @@
+// 看板のカードの「キューから外す」と「キューに入れる」（#2213）を、headless Chrome で通す。
+//
+// 使い方: node queue-move.mjs <deck-web の出力先> <API のオリジン>
+// API は見本のサーバー（dev_server --sample）。キューの件と、入れる・外す口は、台本の中で答える。
+//
+// 見ること：待っている PR のカードだけに「キューから外す」が出ること、確かめてから1回だけ外すこと、外すと「キューに
+// 入れる」に戻ること、断られたらわけがカードに出てやり直せること、キーボードだけでもできること（途中で操作の欄が
+// 隠れない）、merge 済みと別のリポジトリの同じ番号では出ないこと、本番に入ると言わないこと、狭い画面で横にはみ出さない
+// こと、axe の違反がないこと。画面の写真を queue-move/ に残す（見た目の確かめに使う）。
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { serve } from "./run.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const axeSource = fs.readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
+const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+const SHOTS = path.join(here, "queue-move");
+const PR = { repo: { owner: "example", name: "shop" }, number: 41 };
+const ENTRY = {
+  id: "mq1",
+  project: "shop",
+  pr: PR,
+  title: "カートの合計に送料を足す",
+  url: "https://github.com/example/shop/pull/41",
+  base: "develop",
+  head_sha: "9c1e5d27aa",
+  state: "waiting",
+  position: 0,
+  enqueued_at: "2026-12-24T00:00:00Z",
+  updated_at: "2026-12-24T00:00:00Z",
+  message: "キューに入れた",
+};
+const OUT_ASK = "#41 を外すと、自動では入らなくなります。戻すときは「キューに入れる」を押します。";
+const IN_ASK = "#41 を入れると、検査が通ったときに、マージキューの merge 先に merge されます。";
+
+async function main() {
+  const [webDir, api] = process.argv.slice(2);
+  if (!webDir || !api) {
+    console.error("使い方: node queue-move.mjs <deck-web の出力先> <API のオリジン>");
+    process.exit(2);
+  }
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const web = serve(webDir, api);
+  await new Promise((done) => web.listen(0, "127.0.0.1", done));
+  const base = `http://127.0.0.1:${web.address().port}`;
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
+
+  /// 看板を開き、#12 のカードの操作を出す。`queue` はキューの件（`null` ならなし）、`refuse` は外すのを断る回数。
+  async function open({ mobile = false, theme = "dark", queue = ENTRY, refuse = 0 } = {}) {
+    const now = { queue, refuse };
+    const context = await browser.newContext({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
+      isMobile: mobile,
+      hasTouch: mobile,
+      reducedMotion: "reduce",
+      locale: "ja-JP",
+      timezoneId: "Asia/Tokyo",
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(30_000);
+    const errors = [];
+    const sent = [];
+    page.on("pageerror", (error) => errors.push(String(error)));
+    await page.route(/\/v2\/state(\?|$)/, async (route) => {
+      const response = await route.fetch();
+      const snapshot = await response.json();
+      const card = snapshot.tracks.find(({ track }) => track.links.some(({ item }) => item.kind === "pr" && item.data.number === 41));
+      const waiting = now.queue?.state === "waiting" && now.queue.pr.repo.name === "shop";
+      card.display.queue = waiting ? { label: "キュー 先頭", tone: "working" } : undefined;
+      card.display.enqueue = waiting || now.queue?.state === "merged" ? undefined : PR;
+      snapshot.merge_queue = now.queue ? [now.queue] : [];
+      await route.fulfill({ response, json: snapshot });
+    });
+    await page.route(/\/v2\/merge-queue(\/[^/]+\/remove)?$/, async (route) => {
+      const { pathname } = new URL(route.request().url());
+      sent.push(pathname);
+      if (pathname.endsWith("/remove") && now.refuse > 0) {
+        now.refuse -= 1;
+        return route.fulfill({ status: 409, json: { kind: "conflict", message: "GitHub が断った" } });
+      }
+      now.queue = pathname.endsWith("/remove") ? { ...ENTRY, state: "removed" } : ENTRY;
+      return route.fulfill({ json: now.queue });
+    });
+    await page.goto(`${base}/web/?theme=${theme}#/projects/shop`);
+    const card = page.locator('[data-ui="work-card"]').filter({ has: page.locator(".issue", { hasText: /^#12$/ }) });
+    await card.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const at = { page, errors, sent, now, card, mobile };
+    at.press = (locator) => (mobile ? locator.tap() : locator.click());
+    at.show = () => (mobile ? card.getByRole("button", { name: "操作・詳細" }).tap() : card.hover());
+    at.button = (name) => card.getByRole("button", { name, exact: true });
+    /// 全体を取り直して、ほかの端末からの動きや、出来事で届く分を読む。
+    at.reload = async () => {
+      await page.reload();
+      await card.waitFor();
+      await at.show();
+    };
+    return at;
+  }
+
+  async function sound({ page }, what) {
+    const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    assert.ok(wide <= 1, `${what}：横に ${wide}px はみ出す`);
+    await page.addScriptTag({ content: axeSource });
+    const violations = await page.evaluate(
+      async (tags) =>
+        (await window.axe.run(".queue-move", { runOnly: { type: "tag", values: tags } })).violations.map(
+          (v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join("、")}`,
+        ),
+      TAGS,
+    );
+    assert.deepEqual(violations, [], what);
+  }
+  const photo = async (at, name) => {
+    await at.card.locator(".queue-move").scrollIntoViewIfNeeded();
+    await at.page.screenshot({ path: path.join(SHOTS, `queue-${name}.png`) });
+  };
+
+  const checks = {
+    async "確かめてから外し、外すと「キューに入れる」に戻る"() {
+      for (const [mobile, theme] of [[false, "dark"], [false, "light"], [true, "dark"], [true, "light"]]) {
+        const what = `${mobile ? "mobile" : "desktop"}-${theme}`;
+        const at = await open({ mobile, theme });
+        await at.show();
+        await at.button("キューから外す").waitFor();
+        assert.equal(await at.button("キューに入れる").count(), 0);
+        await sound(at, what);
+        await photo(at, `waiting-${what}`);
+        await at.press(at.button("キューから外す"));
+        await at.card.getByText(OUT_ASK, { exact: true }).waitFor();
+        assert.deepEqual(at.sent, [], "確かめる前に外した");
+        await sound(at, `${what} の確かめ`);
+        await photo(at, `ask-${what}`);
+        await at.press(at.button("やめる"));
+        await at.button("外す").waitFor({ state: "detached" });
+        await at.press(at.button("キューから外す"));
+        await at.press(at.button("外す"));
+        await at.button("外す").waitFor({ state: "detached" });
+        assert.deepEqual(at.sent, ["/v2/merge-queue/mq1/remove"]);
+        await at.reload();
+        await at.button("キューに入れる").waitFor();
+        assert.equal(await at.button("キューから外す").count(), 0);
+        assert.deepEqual(at.errors, []);
+      }
+    },
+    async "断られたら、わけがカードに出て、やり直せる"() {
+      for (const mobile of [false, true]) {
+        const at = await open({ mobile, theme: mobile ? "light" : "dark", refuse: 1 });
+        await at.show();
+        await at.press(at.button("キューから外す"));
+        await at.press(at.button("外す"));
+        await at.card.getByText(/キューから外せません：.*GitHub が断った/).waitFor();
+        await sound(at, "断られた");
+        await photo(at, `refused-${mobile ? "mobile-light" : "desktop-dark"}`);
+        await at.press(at.button("外す"));
+        await at.button("外す").waitFor({ state: "detached" });
+        assert.equal(await at.card.getByText(/キューから外せません/).count(), 0);
+        assert.equal(at.sent.length, 2);
+        assert.deepEqual(at.errors, []);
+      }
+    },
+    async "キーボードだけで外せて、途中で操作の欄が隠れない"() {
+      const at = await open({ refuse: 1 });
+      // 指を乗せずに、焦点だけで欄を出す。
+      await at.page.mouse.move(0, 0);
+      await at.card.locator("a, button").first().focus();
+      await at.button("キューから外す").focus();
+      await at.page.keyboard.press("Enter");
+      await at.card.getByText(OUT_ASK, { exact: true }).waitFor();
+      const focused = (name) => at.button(name).evaluate((el) => el === document.activeElement);
+      assert.ok(await focused("やめる"), "確かめを開いたら焦点が消えた");
+      await at.page.keyboard.press("Shift+Tab");
+      assert.ok(await focused("外す"));
+      await at.page.keyboard.press("Enter");
+      await at.card.getByText(/キューから外せません/).waitFor();
+      assert.ok(await focused("外す"), "断られたら焦点が消えた");
+      await at.page.keyboard.press("Enter");
+      await at.button("外す").waitFor({ state: "detached" });
+      assert.equal(at.sent.length, 2);
+      assert.deepEqual(at.errors, []);
+    },
+    async "続けて2回押しても、確かめを飛ばさない"() {
+      const at = await open();
+      await at.show();
+      await at.button("キューから外す").dblclick();
+      await at.page.waitForTimeout(500);
+      assert.deepEqual(at.sent, [], "確かめを飛ばして外した");
+      assert.deepEqual(at.errors, []);
+    },
+    async "merge 済みと、同じ番号の別のリポジトリでは出ない"() {
+      const merged = await open({ queue: { ...ENTRY, state: "merged" } });
+      await merged.show();
+      await merged.card.locator('[data-ui="work-docs"]').waitFor();
+      assert.equal(await merged.card.locator(".queue-move").count(), 0);
+      const other = await open({ queue: { ...ENTRY, pr: { repo: { owner: "example", name: "tools" }, number: 41 } } });
+      await other.show();
+      await other.button("キューに入れる").waitFor();
+      assert.equal(await other.button("キューから外す").count(), 0);
+      assert.deepEqual([...merged.errors, ...other.errors], []);
+    },
+    async "入れる確かめは、merge 先に merge すると言い、本番とは言わない"() {
+      const at = await open({ queue: null });
+      await at.show();
+      await at.press(at.button("キューに入れる"));
+      await at.card.getByText(IN_ASK, { exact: true }).waitFor();
+      assert.equal(await at.card.getByText(/本番/).count(), 0);
+      await sound(at, "入れる確かめ");
+      await photo(at, "enqueue-desktop-dark");
+      await at.press(at.button("入れる"));
+      await at.button("入れる").waitFor({ state: "detached" });
+      assert.deepEqual(at.sent, ["/v2/merge-queue"]);
+      await at.reload();
+      await at.button("キューから外す").waitFor();
+      assert.deepEqual(at.errors, []);
+    },
+  };
+
+  let failed = 0;
+  for (const [name, check] of Object.entries(checks)) {
+    try {
+      await check();
+      console.log(`ok   ${name}`);
+    } catch (error) {
+      failed += 1;
+      console.log(`NG   ${name}\n${error.stack}`);
+    }
+  }
+  await browser.close();
+  web.closeAllConnections();
+  web.close();
+  process.exit(failed ? 1 : 0);
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
