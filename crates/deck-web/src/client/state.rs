@@ -2,13 +2,18 @@ use deck_api::{
     Detail, Rev, SourceStatus, StateRoute, StateSnapshot, TimelinePage, WorkDetail, WorkRef,
 };
 
-use super::{ClientError, detail_param, json_call};
+use super::{
+    ClientError, REQUEST_TIMEOUT_MS, decode_text, detail_param, json_call, response_text, send,
+};
 use crate::route;
 use crate::timeline;
 
-/// 全体のスナップショットを取る（`GET /v2/state`）。
-pub async fn fetch_state() -> Result<StateSnapshot, ClientError> {
-    json_call("GET", StateRoute::GetState.path(), None).await
+/// 全体のスナップショットを取る（`GET /v2/state`）。届いた文字列も返す（ブラウザに残すのに使う、[`crate::cache`]）。
+pub async fn fetch_state() -> Result<(StateSnapshot, String), ClientError> {
+    let path = StateRoute::GetState.path();
+    let response = send("GET", path, None, Some(REQUEST_TIMEOUT_MS)).await?;
+    let text = response_text(&response).await?;
+    Ok((decode_text(&text)?, text))
 }
 
 /// 作業の Issue と PR（`GET /v2/projects/{project}/works/{owner}/{repo}/{issue}?detail=…`）。
