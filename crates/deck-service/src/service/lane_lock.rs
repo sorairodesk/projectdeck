@@ -29,7 +29,9 @@ use deck_api::*;
 use deck_store::{StoreError, StoredState};
 use serde_json::{Value, json};
 
+use super::quoted::quoted;
 use super::start_waits::Added;
+use super::track_order::NotAdopted;
 use super::{Service, conflict, invalid, lock, merge_queue, track_order};
 
 /// 1つの Track に書ける区画の数の上限。
@@ -372,9 +374,9 @@ fn claim(
             && !passes_reservation(other, asked, state)
     };
     if let Some(other) = state.tracks.iter().find(let_go) {
+        let title = quoted(&other.title);
         return Err(conflict(format!(
-            "作業中の「{}」が、この Track が終わったら続きを始めることになっていて、足した区画を使っている。待ちに入れると、その順番が逆になるので、この頼みは始めず、待ちにも入れていない。足した区画を外して頼み直すか、利用者がこの Track を画面から始めるか、「{}」の前の Track（順番）を直すと進む",
-            other.title, other.title
+            "作業中の「{title}」が、この Track が終わったら続きを始めることになっていて、足した区画を使っている。待ちに入れると、その順番が逆になるので、この頼みは始めず、待ちにも入れていない。足した区画を外して頼み直すか、利用者がこの Track を画面から始めるか、「{title}」の前の Track（順番）を直すと進む"
         )));
     }
     let mutual = mutual_waits(state, &track);
@@ -385,6 +387,15 @@ fn claim(
         )));
     }
     Ok((track, blockers, new))
+}
+
+/// 採用されていないので始めないわけ（[`NotAdopted::alone`]）の、bot に返す形。カードのバッジは題のまま出す。
+fn why_held(held: NotAdopted) -> String {
+    match held {
+        NotAdopted::Other(title, column) => NotAdopted::Other(quoted(&title), column),
+        held => held,
+    }
+    .alone()
 }
 
 /// `track` を待ちに入れると、区画を使っているほうと互いに待つ形になって、どちらも進まなくなる相手（「区画（「題名」）」の
@@ -405,7 +416,7 @@ fn mutual_waits(state: &StoredState, track: &Track) -> Vec<String> {
         ahead.retain(|holder| first_group(holder, state));
         ahead.extend(orders[1].ahead(track, lane));
         for holder in ahead {
-            let shown = format!("{lane}（「{}」）", holder.title);
+            let shown = format!("{lane}（「{}」）", quoted(&holder.title));
             if !found.contains(&shown) && waits_for(&holder.id, &track.id, &asked, &orders) {
                 found.push(shown);
             }
@@ -640,12 +651,12 @@ impl Service {
             None => "この指示で自動で始める".to_owned(),
             Some(held) => format!(
                 "この指示を残して待つが、空いただけでは始まらない。{}",
-                held.alone()
+                why_held(held)
             ),
         };
         let busy: Vec<String> = blockers
             .iter()
-            .map(|b| format!("{}（「{}」）", b.lane, b.title))
+            .map(|b| format!("{}（「{}」）", b.lane, quoted(&b.title)))
             .collect();
         Ok(Some(json!({
             "status": "waiting",
@@ -663,6 +674,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::quoted::TRICKY;
 
     fn at(secs: i64) -> Timestamp {
         Timestamp::from_unix_secs(1_796_117_400 + secs).unwrap()
@@ -1230,6 +1242,19 @@ mod tests {
         assert_eq!(claimed.unwrap()["status"], "waiting");
         let b = saved(service, "b");
         assert!(b.after.is_empty() && b.auto_start.is_some());
+    }
+
+    /// bot に返すわけの中の題は、かっこの中に収まる。バッジの文は題のまま（#1659）。
+    #[test]
+    fn the_reason_told_to_the_bot_keeps_the_title_inside_its_quotes() {
+        let (tricky, shown) = TRICKY;
+        let held = || NotAdopted::Other(tricky.into(), Column::Idea);
+        let text = why_held(held());
+        assert!(
+            text.starts_with(&format!("同じ Issue の「{shown}」が Idea にある")),
+            "{text}"
+        );
+        assert!(held().alone().contains(tricky));
     }
 
     /// 前の版が足したかもしれない、まだ始めていないリファクタへの待ちは、起動のときに1回だけ、Deck が足した分に移す。控えが

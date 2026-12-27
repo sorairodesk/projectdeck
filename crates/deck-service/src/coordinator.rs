@@ -21,6 +21,7 @@ use crate::Service;
 use crate::service::bot_control::gate::BotTarget;
 use crate::service::bot_send::{as_answer, is_answer, queued};
 use crate::service::dot_workers::Quiet;
+use crate::service::quoted::quoted;
 use crate::service::send_queue::Handed;
 use crate::service::{
     Chosen, Inner, RoleNow, agent_error, api_error, internal, invalid, lock, not_found,
@@ -279,7 +280,7 @@ impl Service {
             None => "すべての企画".to_string(),
             Some(project) => format!(
                 "企画「{}」（ID {project}）",
-                summary.map_or_else(|| project.0.clone(), |p| p.name.clone())
+                summary.map_or_else(|| project.0.clone(), |p| quoted(&p.name))
             ),
         };
         let add_dirs: Vec<PathBuf> = self
@@ -331,7 +332,7 @@ impl Service {
             }
         };
         let (append_files, harness_note) = self.coordinator_harness(project, remote.is_some());
-        let mut instructions = dot_instructions(&name, &scope, &add_dirs);
+        let mut instructions = dot_instructions(&quoted(&name), &scope, &add_dirs);
         if let Some(note) = harness_note {
             instructions.push_str("\n\n## 企画のハーネス\n\n");
             instructions.push_str(&note);

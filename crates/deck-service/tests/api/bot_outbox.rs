@@ -1016,6 +1016,7 @@ async fn an_interrupted_start_ends_and_the_bot_is_told() {
     h.service.start_ready_tracks().unwrap();
     let queued = card_of(&h.state().await, 2).track.auto_start.unwrap();
     let queued = queued.started.unwrap().session.unwrap();
+    h.trick_titles();
     let act = format!("/v2/sessions/{queued}/interrupt");
     let done: SessionResponse = read(h.post(&act, &serde_json::json!({})).await).await;
     assert_eq!(done.session.state, SessionState::Done);
@@ -1031,4 +1032,5 @@ async fn an_interrupted_start_ends_and_the_bot_is_told() {
     assert!(h.sent_to(&queued).is_empty());
     let told = crate::limit_move::told(&h, "一度も動いていないので、会話を終わらせました");
     assert_eq!(told, 1);
+    h.assert_told_titles_inside("一度も動いていないので、会話を終わらせました");
 }

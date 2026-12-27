@@ -47,6 +47,7 @@ use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
 use super::drain::is_drain_refusal;
 use super::executor_guard::{is_leaving, reads_only};
+use super::quoted::quoted;
 use super::start_gate::{is_passing_folder_refusal, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_round::{Round, StartBlock, StartBlocks, waits_auto};
@@ -1570,7 +1571,7 @@ impl Service {
         else {
             return;
         };
-        let title = track_of(state, track).map_or("", |t| t.title.as_str());
+        let title = track_of(state, track).map_or_else(String::new, |t| quoted(&t.title));
         let text = format!(
             "{WORKER_NOTICE}\nTrack「{title}」（{track}）で頼み直した Issue #{} の作業は、同じ Track の別の Issue の作業が先に待ちに入ったので、新しくは始めません。利用枠が切れて止まった会話（ID {from}）は、{goes_on}。\n頼み直した指示は渡していません。要るなら send_to_session で渡してください。",
             work.issue.0
@@ -1600,6 +1601,7 @@ impl Service {
         let Some(dot) = dot.or_else(|| self.project_dot_origin(&old.project)) else {
             return;
         };
+        let title = quoted(title);
         let text = format!(
             "{WORKER_NOTICE}\nTrack「{title}」（{track}）で始めるのを待っていた Issue #{gone} の作業は、同じ Track の Issue #{came} の頼みが同じ待ちに入ったので、外れました（待ちは Track に1つです）。Issue #{gone} は自動では始まりません。\n要るなら、Issue #{came} の作業が始まってから、もう一度 start_track_session で頼んでください。"
         );
@@ -1648,7 +1650,7 @@ impl Service {
         else {
             return;
         };
-        let title = track_of(state, id).map_or("", |t| t.title.as_str());
+        let title = track_of(state, id).map_or_else(String::new, |t| quoted(&t.title));
         let unsent = self
             .unsent_lost(state, waiting)
             .map(|text| format!("\n渡せなかった頼み:\n{text}"))
@@ -1707,7 +1709,7 @@ impl Service {
             return;
         };
         let id = &waiting.track;
-        let title = track_of(state, id).map_or("", |t| t.title.as_str());
+        let title = track_of(state, id).map_or_else(String::new, |t| quoted(&t.title));
         let text = format!(
             "{WORKER_NOTICE}\nTrack「{title}」（{id}）の順番待ちをやめました。\n理由: {reason}\n利用枠が切れて止まった会話（ID {from}）に渡せずに残っていた頼みは、どの会話にも渡っていません。{hint}。\n渡せなかった頼み:\n{unsent}"
         );

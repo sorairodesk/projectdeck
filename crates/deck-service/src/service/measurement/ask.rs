@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::attention_stale::unneeded;
 use super::super::attention_timeout::superseded;
-use super::super::cloud::invisible;
+use super::super::quoted::quoted;
 use super::super::{Service, internal, invalid, lock};
 use super::results::Line;
 
@@ -128,21 +128,6 @@ fn verdict_of(item: &AttentionItem) -> Option<MeasurementVerdict> {
         },
         _ => None,
     }
-}
-
-/// 問いの文に入れる、ほかで決めた名前（候補・題・測るもの）。改行と見えない文字を空白にし、かぎかっこを
-/// 替えて、Deck が書いた文と見分けられるようにする。
-fn quoted(text: &str) -> String {
-    let shown: String = text
-        .chars()
-        .map(|c| match c {
-            '「' => '『',
-            '」' => '』',
-            c if invisible(c) => ' ',
-            c => c,
-        })
-        .collect();
-    shown.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// 問いの文。候補の名前と、決められなかった理由、値を1つにまとめる。

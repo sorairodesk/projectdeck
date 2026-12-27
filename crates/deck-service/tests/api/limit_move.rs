@@ -903,6 +903,7 @@ async fn a_start_asked_again_waits_with_the_stopped_conversation() {
 #[tokio::test]
 async fn the_track_is_looked_at_again_before_the_move() {
     let (h, app) = deck(TEAM_FIRST).await;
+    h.trick_titles();
     let request = StartSessionRequest {
         target: BindingTarget::Track(TrackId(track_id(&h, 1).await)),
         ..start_request(SessionRole::Work, "older")
@@ -927,6 +928,7 @@ async fn the_track_is_looked_at_again_before_the_move() {
     assert_eq!(starts(&h).len(), 2);
     assert_eq!(badge(&h, 1).await, None);
     assert_eq!(told(&h, "次のアカウントでは続けられませんでした"), 1);
+    h.assert_told_titles_inside("次のアカウントでは続けられませんでした");
 }
 
 /// 同じ Track の別の Issue の作業を始めても、止まった作業の続きが始まったとはみなさない（#1719）。その作業の手が
@@ -936,6 +938,7 @@ async fn work_on_another_issue_is_not_taken_for_the_continuation() {
     for by_bot in [false, true] {
         let (h, app) = deck(TEAM_FIRST).await;
         let track = two_issues(&h).await;
+        h.trick_titles();
         let done = start_issue(&app, &track, 1, "opus").await;
         let first = SessionId(done["session"].as_str().unwrap().into());
         stop_by_limit(&h, &first, "t1");
@@ -975,6 +978,7 @@ async fn work_on_another_issue_is_not_taken_for_the_continuation() {
             prompt.contains("利用枠が切れて途中で止まりました"),
             "{prompt}"
         );
+        h.assert_told_titles_inside("の作業の続きです");
         assert_eq!(closes(&h), [first]);
     }
 }
@@ -1254,6 +1258,7 @@ async fn another_issue_that_waits_for_its_lane_does_not_drop_the_stopped_work() 
         let (h, app) = deck(TEAM_FIRST).await;
         h.runtime.0.lock().unwrap().sends_as_user = true;
         let track = two_issues(&h).await;
+        h.trick_titles();
         // 別の Track が区画を持っている。
         let holder = track_id(&h, 2).await;
         let arguments = serde_json::json!({ "track": holder, "prompt": "x", "lanes": ["tracks"] });
@@ -1289,6 +1294,9 @@ async fn another_issue_that_waits_for_its_lane_does_not_drop_the_stopped_work() 
         assert_eq!(given_up, usize::from(!goes_on), "{case}");
         let unasked = told(&h, "頼み直した指示は渡していません");
         assert_eq!(unasked, usize::from(goes_on && asked_again), "{case}");
+        if unasked > 0 {
+            h.assert_told_titles_inside("頼み直した指示は渡していません");
+        }
 
         // 続けるものは、枠の戻りを待つ一覧に残る。
         let list: LimitResumeList = read(h.get(LIMIT_RESUME_PATH).await).await;
@@ -1822,6 +1830,7 @@ async fn a_message_left_in_the_ended_conversation_is_returned_when_the_move_is_d
         "頼み直したあと、利用者がやめた",
     ] {
         let (h, app) = deck(TEAM_FIRST).await;
+        h.trick_titles();
         let track = TrackId(track_id(&h, 1).await);
         let other = SessionId("other".into());
         h.emit(vec![in_state(&other, SessionState::Idle)]);
@@ -1905,6 +1914,7 @@ async fn a_message_left_in_the_ended_conversation_is_returned_when_the_move_is_d
         assert_eq!(starts(&h).len(), before, "{case}: 始めない");
         let returned = told(&h, "渡せなかった頼み:\n表も直して");
         assert_eq!(returned, 1, "{case}: {:?}", h.sent());
+        h.assert_told_titles_inside("渡せなかった頼み:\n表も直して");
     }
 }
 

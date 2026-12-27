@@ -27,6 +27,7 @@ use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
 use super::executor_guard::{is_leaving, reads_only};
 use super::overlap_watch::is_resume_prompt;
+use super::quoted::quoted;
 use super::stall_watch::track_prs;
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
@@ -559,7 +560,7 @@ fn start_prompt(
 ) -> String {
     let before: String = open_after(track, state)
         .iter()
-        .map(|t| format!("「{}」", t.title))
+        .map(|t| format!("「{}」", quoted(&t.title)))
         .collect();
     let body = track
         .auto_start
@@ -569,7 +570,7 @@ fn start_prompt(
         .unwrap_or_else(|| {
             format!(
                 "{issue}（{}）を実装し、ブランチを push して Draft PR を作ってください。",
-                track.title
+                quoted(&track.title)
             )
         });
     // 前の Track がなく区画だけを待っていた Track（リファクタの Track）は、区画が空いたので始める。
@@ -581,7 +582,7 @@ fn start_prompt(
     format!(
         "{lead}、Track「{}」の作業を始めます。\
          作業フォルダが前からあるときは、merge 先のブランチの最新（origin の）を取り込んでから始めてください。\n\n{body}\n\n{}",
-        track.title,
+        quoted(&track.title),
         super::merge_queue::WORK_GUIDE
     )
 }
@@ -1077,6 +1078,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::quoted::TRICKY;
 
     /// `runtime` を待つ間に停止した回は、判断待ちを閉じも開きもせず、再開したあとの回に残す（#773）。
     #[test]
@@ -1681,6 +1683,27 @@ mod tests {
             text.ends_with(super::super::merge_queue::WORK_GUIDE),
             "{text}"
         );
+    }
+
+    /// 題の中のかっこと改行では、始めるときの指示の囲みを閉じられない（#1659）。
+    #[test]
+    fn titles_cannot_break_out_of_the_first_prompt() {
+        let (tricky, shown) = TRICKY;
+        let mut a = track("a", 1, None);
+        a.title = tricky.into();
+        let mut b = track("b", 2, None);
+        b.title = tricky.into();
+        b.after = vec![a.id.clone()];
+        let s = state(vec![a, b.clone()], vec![]);
+        let issue = GitHubItem::new(repo(), IssueNumber(2));
+        let text = start_prompt(&b, &s, &issue, None);
+        for part in [
+            format!("前の Track 「{shown}」が終わった"),
+            format!("、Track「{shown}」の作業を始めます"),
+            format!("o/r#2（{shown}）を実装し"),
+        ] {
+            assert!(text.contains(&part), "{part}: {text}");
+        }
     }
 
     /// 区画を待って前の Track にした Track は、前の Track の PR が merge か close されただけでは始めない。

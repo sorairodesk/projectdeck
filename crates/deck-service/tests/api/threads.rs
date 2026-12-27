@@ -476,6 +476,24 @@ fn thread_request(k: &str, body: &str, anchor: ThreadAnchor) -> CreateTextThread
     }
 }
 
+/// スレッドの題の中のかっこでは、最初の発言に添える文の囲みを閉じられない（#1659）。
+#[tokio::test]
+async fn a_thread_title_stays_inside_its_quotes_in_the_first_message() {
+    let h = harness();
+    let anchor = ThreadAnchor {
+        channel: ChannelRef::Project(ProjectId("p".into())),
+        message: None,
+    };
+    let request = CreateTextThreadRequest {
+        title: TRICKY_TITLE.into(),
+        ..thread_request("t1", "投稿", anchor)
+    };
+    let created: NewThread = read(h.post("/v2/projects/p/threads", &request).await).await;
+    let messages = format!("/v2/threads/{}/messages", created.thread.0);
+    let _: ThreadSendOutcome = read(h.post(&messages, &say("続き", "m1")).await).await;
+    h.assert_told_titles_inside("での会話です。");
+}
+
 #[tokio::test]
 async fn a_thread_starts_from_a_message_and_talks_in_a_forked_session() {
     let h = harness();

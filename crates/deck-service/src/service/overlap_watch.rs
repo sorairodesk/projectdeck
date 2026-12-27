@@ -57,6 +57,7 @@ use super::diff::session_repos;
 use super::dot_workers::WORKER_NOTICE;
 use super::executor_guard::{cannot_resume, is_leaving};
 use super::moved::{MovedMemo, MovedRound};
+use super::quoted::quoted;
 use super::{Service, is_ended, lock, tracks};
 use crate::coordinator::coordinator_id;
 use crate::worktree_overlap::{self, Look, Scratch};
@@ -262,18 +263,18 @@ impl Clash {
         let [a, b] = &self.sides;
         format!(
             "{WORKER_NOTICE}Track「{}」（{}、作業セッション ID {}）と Track「{}」（{}、作業セッション ID {}）の作業は同じところを変えていて、このままでは片方が merge されたあと、もう片方の PR がぶつかります（{}）。先に始めたのは「{}」（{}）で、作業を始めた時刻は {}、もう一方は {} です。この順で先に始めた方を先に終えるので、後から始めた「{}」の作業セッション（{}）に、先の PR が入ってから起点を取り込んで直すよう send_to_session で伝えてください。担当を分け直せるなら、それでもかまいません。順番を変えた方がよいと考えたときだけ、自分では変えずに、理由を付けて ask_user で利用者に聞いてください（Deck の判断待ちは順番を変えると決まったあとも元の順で出るので、そのときは「{LEAVE_OPTION}」を選ぶよう、その質問に書いてください）。それ以外は、ぶつかったままなら1時間ほどで Deck が同じ順で利用者に組ごとの判断待ちを出すので、ask_user で重ねて聞かないでください。",
-            a.title,
+            quoted(&a.title),
             a.track.0,
             a.session.0,
-            b.title,
+            quoted(&b.title),
             b.track.0,
             b.session.0,
             self.files_text(),
-            a.title,
+            quoted(&a.title),
             a.track.0,
             a.started,
             b.started,
-            b.title,
+            quoted(&b.title),
             b.session.0
         )
     }
@@ -839,9 +840,9 @@ fn resume_prompt(asked: &Asked) -> String {
     format!(
         "Track「{}」と同じファイル（{}）を変えていて{RESUME_MARK}土台に、ぶつかるファイルを取り込んだ最新に合わせて直してから、\
          Track「{}」の作業を続けてください。",
-        asked.earlier.title,
+        quoted(&asked.earlier.title),
         files_text(&asked.files),
-        asked.later.title
+        quoted(&asked.later.title)
     )
 }
 
@@ -852,8 +853,8 @@ fn stop_text(asked: &Asked) -> String {
          merge でぶつかりそうです。利用者が、先の Track が終わるまでこちらを待たせると決めました。\
          今の変更をコミットして push し、そこで止まってください（新しい変更は始めないでください）。\
          先の Track が終われば、Deck が自動で続きを始めます。",
-        asked.later.title,
-        asked.earlier.title,
+        quoted(&asked.later.title),
+        quoted(&asked.earlier.title),
         files_text(&asked.files)
     )
 }
@@ -867,14 +868,14 @@ fn split_text(asked: &Asked) -> String {
          bot に Track の分け方を見直してもらうと決めました。区画を見直して Track を分けるか、片方に寄せる\
          案を作り、ask_user で利用者に出してください。Idea を Todo に上げたり、Track を採用したりは\
          しないでください。",
-        earlier.title,
+        quoted(&earlier.title),
         earlier.track.0,
         earlier.session.0,
-        later.title,
+        quoted(&later.title),
         later.track.0,
         later.session.0,
         files_text(&asked.files),
-        earlier.title
+        quoted(&earlier.title)
     )
 }
 
@@ -1338,6 +1339,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::quoted::TRICKY;
 
     const T: i64 = 1_796_117_400;
 
@@ -2121,6 +2123,47 @@ mod tests {
         assert!(split_text(&asked).starts_with(WORKER_NOTICE));
         let resume = resume_prompt(&asked);
         assert!(resume.contains("Track「t2」の作業を続けて") && is_resume_prompt(&resume));
+    }
+
+    /// 題の中のかっこと改行では、囲みを閉じられない（#1659）。画面に出す判断待ちの文は、題のまま。
+    #[test]
+    fn titles_cannot_break_out_of_the_notices() {
+        let (tricky, shown) = TRICKY;
+        let mut one = clash("t1", "t2", "p");
+        for side in &mut one.sides {
+            side.title = tricky.into();
+        }
+        let mut watch = OverlapWatch::default();
+        let plan = plan_open(
+            &mut watch,
+            &found(vec![one.clone()]),
+            at(0),
+            &|_: &ProjectId| false,
+        );
+        let ask = &plan.ask[0];
+        let item = pair_item(ask, at(0));
+        assert!(item.ask.contains(tricky), "{}", item.ask);
+        let asked = Asked {
+            id: item.id,
+            earlier: ask.earlier.clone(),
+            later: ask.later.clone(),
+            files: ask.files.clone(),
+            dot: None,
+            closed: true,
+        };
+        for (text, count) in [
+            (one.dot_text(), 4),
+            (resume_prompt(&asked), 2),
+            (stop_text(&asked), 2),
+            (split_text(&asked), 3),
+        ] {
+            assert_eq!(
+                text.matches(&format!("「{shown}」")).count(),
+                count,
+                "{text}"
+            );
+            assert!(!text.contains("A」") && !text.contains("「B"), "{text}");
+        }
     }
 
     #[test]

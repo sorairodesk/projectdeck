@@ -25,6 +25,7 @@ use super::charter::Verdict;
 use super::claude_account::UsageSeat;
 use super::decision_packs::DecidedBy;
 use super::deck_reports::similar;
+use super::quoted::quoted;
 use super::start_queue::AllowedBy;
 use super::*;
 
@@ -1343,7 +1344,7 @@ impl Service {
                 if track.column != Column::Idea {
                     return Err(conflict(format!(
                         "Track「{}」は Idea の列にないので、精査は書かない",
-                        track.title
+                        quoted(&track.title)
                     )));
                 }
                 let issues = reviewable_issues(&state, track, self.clock.now());
@@ -1916,7 +1917,7 @@ impl Service {
                 if open.column != Column::Idea {
                     return Err(conflict(format!(
                         "Track「{}」はもう Idea の列にないので、精査は書かない",
-                        open.title
+                        quoted(&open.title)
                     )));
                 }
                 let now_ok = reviewable_issues(&state, open, self.clock.now());

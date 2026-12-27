@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::service::quoted::quoted;
+
 /// `deck-service --features` に出す、この版がハーネスを読めることの印。
 pub const HARNESS_FEATURE: &str = "harness-v1";
 
@@ -118,10 +120,14 @@ pub struct LoadedHarness {
 
 impl LoadedHarness {
     /// 開始の本文。雛形がなければ `None`（Deck の組み込みの本文を使う）。
+    /// 題は、雛形が「」で囲んでも閉じない形で入れる。
     pub fn start_body(&self, issue: &str, title: &str) -> Option<String> {
-        self.work_start
-            .as_ref()
-            .map(|template| template.replace("{issue}", issue).replace("{title}", title))
+        let title = quoted(title);
+        self.work_start.as_ref().map(|template| {
+            template
+                .replace("{issue}", issue)
+                .replace("{title}", &title)
+        })
     }
 }
 
@@ -341,6 +347,7 @@ pub fn harness_schema() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::quoted::TRICKY;
 
     /// `<dir>/harnesses/<name>/` に `harness.json` と、書いた名前のファイルを置く。
     fn write(dir: &Path, name: &str, json: &str, files: &[(&str, &str)]) {
@@ -398,6 +405,9 @@ mod tests {
             loaded.start_body("#7", "通知").as_deref(),
             Some("#7（通知）を作る")
         );
+        let (tricky, shown) = TRICKY;
+        let body = loaded.start_body("#7", tricky).unwrap();
+        assert_eq!(body, format!("#7（{shown}）を作る"));
         assert_eq!(check_harnesses(&dir).unwrap(), ["hackathon"]);
 
         let minimal = tmp.path().join("minimal");

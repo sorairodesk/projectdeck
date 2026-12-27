@@ -82,9 +82,11 @@ async fn a_claim_that_would_let_the_later_track_go_first_is_refused() {
     };
     let path = format!("/v2/tracks/{}/after", track_id(&h, 2).await);
     let _: Track = read(h.post(&path, &order).await).await;
+    h.trick_titles();
     let before = h.state().await;
     let refused = ask(&h, &app, 1, &["api"]).await.unwrap_err();
     assert!(refused.contains("順番が逆になる"), "{refused}");
+    assert_title_kept_inside(&refused);
     assert_eq!(
         card_of(&h.state().await, 1).track,
         card_of(&before, 1).track
@@ -100,12 +102,15 @@ async fn a_mutual_wait_is_refused_before_the_user_is_asked() {
     let (h, app) = open().await;
     started_session(&ask(&h, &app, 1, &["api"]).await.unwrap());
     started_session(&ask(&h, &app, 2, &["web"]).await.unwrap());
+    h.trick_titles();
     let waiting = ask(&h, &app, 1, &["api", "web"]).await.unwrap();
     assert_eq!(waiting["status"], "waiting", "{waiting}");
+    assert_title_kept_inside(waiting["message"].as_str().unwrap());
     set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "m").await;
     let before = h.state().await;
     let refused = ask(&h, &app, 2, &["web", "api"]).await.unwrap_err();
     assert!(refused.contains("互いに終わるのを待つ"), "{refused}");
+    assert_title_kept_inside(&refused);
     let now = h.state().await;
     assert_eq!(now.attention, before.attention);
     assert_eq!(card_of(&now, 2).track, card_of(&before, 2).track);

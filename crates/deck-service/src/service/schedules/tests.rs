@@ -977,12 +977,22 @@ fn the_bot_is_told_what_happened() {
         ..half_done(Stage::Making, None)
     };
     assert!(wake_head(&current).contains("出来事が起きた"));
+    // bot への文では、題と名前の中のかっこを替える（#1659）。スレッドの投稿は名前のまま。
+    let named = Current {
+        title: "A」（ID t）".into(),
+        ..current.clone()
+    };
+    assert!(wake_head(&named).contains("Track「A』（ID t）」（ID "));
     put(service, &id, Some(current));
     let entry = entry(service, &id);
     for text in [wake_text(&entry, None), first_post(&entry, None)] {
         assert!(text.contains("/pull/20\n- ほか 5 件"), "{text}");
         assert!(!text.contains("/pull/21") && !text.contains("25 回"));
     }
+    let mut named = entry;
+    named.name = "A」（毎日）".into();
+    assert!(wake_text(&named, None).contains("予定「A』（毎日）」（"));
+    assert!(first_post(&named, None).contains("予定「A」（毎日）」（"));
 }
 
 #[test]

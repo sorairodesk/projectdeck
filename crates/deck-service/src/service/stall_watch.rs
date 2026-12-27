@@ -139,6 +139,7 @@ use super::merge_queue::adoption::UnadoptedPrs;
 use super::merge_queue::notices::repo_key;
 use super::merge_queue::stuck::StuckPrs;
 use super::moved::MovedMemo;
+use super::quoted::quoted;
 use super::restart_record::ended_by_restart;
 use super::start_round::waits_auto;
 use super::todo_notice::BUSY_LIMIT;
@@ -1157,11 +1158,14 @@ impl StallWatch {
                     plan.dot_notices.push((
                         track.project.clone(),
                         format!(
-                            "{WORKER_NOTICE}作業セッション「{name}」（ID {}）が{ended}、\
+                            "{WORKER_NOTICE}作業セッション「{}」（ID {}）が{ended}、\
                              Track「{}」（Track {}）の作業が止まっています。{kind}セッションは\
                              続きから再開できないので、続けるなら start_track_session でこの Track の作業を\
                              始め直してください。始め直せない理由があれば、ask_user で利用者に伝えてください。",
-                            session.id, track.title, track.id
+                            quoted(name),
+                            session.id,
+                            quoted(&track.title),
+                            track.id
                         ),
                     ));
                 }
@@ -1476,7 +1480,7 @@ impl StallWatch {
                 })
                 .copied();
             let last = resumable.or_else(|| work.last().copied());
-            let detail = left_detail(last, resumable.is_some(), &pr);
+            let detail = left_detail(last, resumable.is_some(), &pr, str::to_owned);
             let stall = |reason: &str| Stall {
                 key: left_key(&track.id),
                 project: track.project.clone(),
@@ -1505,13 +1509,14 @@ impl StallWatch {
                     None => {
                         self.keep_reported(track, StallKind::Left, left_key(&track.id), plan);
                         self.file.left_told.insert(track.id.clone(), now);
+                        let detail = left_detail(last, resumable.is_some(), &pr, quoted);
                         plan.dot_notices.push((
                             track.project.clone(),
                             format!(
                                 "{WORKER_NOTICE}Track「{}」（Track {}）は作業中の列にありますが、作業が\
                                  動いていません（{detail}）。{}進められない理由があれば、ask_user で\
                                  利用者に伝えてください。",
-                                track.title,
+                                quoted(&track.title),
                                 track.id,
                                 left_hint(resumable, &pr)
                             ),
@@ -1983,11 +1988,16 @@ fn state_text(state: SessionState) -> &'static str {
     }
 }
 
-/// 取り残しの様子（「作業セッション「x」は…、PR は…」）。
-fn left_detail(last: Option<&AgentSession>, resumable: bool, pr: &LeftPr) -> String {
+/// 取り残しの様子（「作業セッション「x」は…、PR は…」）。`shown` は会話の名前の出し方（bot へは [`quoted`]）。
+fn left_detail(
+    last: Option<&AgentSession>,
+    resumable: bool,
+    pr: &LeftPr,
+    shown: fn(&str) -> String,
+) -> String {
     let session = match last {
         Some(s) => {
-            let name = s.name.as_deref().unwrap_or("作業");
+            let name = shown(s.name.as_deref().unwrap_or("作業"));
             if resumable {
                 format!("作業セッション「{name}」は{}", state_text(s.state))
             } else {
@@ -2015,13 +2025,13 @@ fn left_hint(resumable: Option<&AgentSession>, pr: &LeftPr) -> String {
         Some(s) if s.provider == Provider::Codex => format!(
             "セッション「{}」（ID {}）は Codex の会話です。続きは send_to_session で頼んでください。\
              同じ作業を重ねて始めず、送れなければ、終わらせるかを ask_user で利用者に聞いてください。",
-            s.name.as_deref().unwrap_or("作業"),
+            quoted(s.name.as_deref().unwrap_or("作業")),
             s.id
         ),
         Some(s) => format!(
             "セッション「{}」（ID {}）は send_to_session で送れば同じ会話を再開できます。\
              再開できなければ start_track_session でこの Track の作業を始め直してください。",
-            s.name.as_deref().unwrap_or("作業"),
+            quoted(s.name.as_deref().unwrap_or("作業")),
             s.id
         ),
         None => "start_track_session でこの Track の作業を始めてください。".to_owned(),
@@ -2669,6 +2679,7 @@ mod tests {
 
     use super::super::merge_queue::adoption::Unadopted;
     use super::*;
+    use crate::service::quoted::TRICKY;
     use deck_api::{
         AgentSession, BindingTarget, Freshness, HostId, LinkOrigin, OwnedProcess, Ownership,
         Provider, RepoRef, TrackLink, WorkBinding, WorkSummary,
@@ -4616,6 +4627,46 @@ mod tests {
             Plan::default()
         );
         assert!(watch.file.left.is_empty() && watch.file.left_told.is_empty());
+    }
+
+    /// 題と会話の名前の中のかっこと改行では、bot への知らせの囲みを閉じられない。利用者への止まりの行は、名前のまま
+    /// （#1659）。
+    #[test]
+    fn names_cannot_break_out_of_the_bot_notices() {
+        let (tricky, shown) = TRICKY;
+        let quotes = |text: &str| text.matches(&format!("「{shown}」")).count();
+        for (provider, session_state, count) in [
+            (Provider::ClaudeCode, SessionState::Idle, 3),
+            (Provider::Codex, SessionState::Idle, 3),
+            (Provider::ClaudeCode, SessionState::Failed, 2),
+        ] {
+            let mut state = StoredState {
+                tracks: vec![track("a", Column::InProgress, 1)],
+                sessions: vec![session("s1", session_state)],
+                bindings: vec![bind("s1", "a")],
+                ..StoredState::default()
+            };
+            state.tracks[0].title = tricky.into();
+            state.sessions[0].name = Some(tricky.into());
+            state.sessions[0].provider = provider;
+            let mut world = World::new();
+            world.moved.insert(SessionId("s1".into()), at(0));
+            let mut watch = StallWatch::default();
+            let mut told = Vec::new();
+            let mut lines = Vec::new();
+            for minutes in (0..=90).step_by(10) {
+                let plan = world.plan(&mut watch, &state, at(minutes * 60));
+                told.extend(plan.dot_notices.into_iter().map(|(_, text)| text));
+                lines.extend(plan.stalls.into_iter().map(|stall| stall.line));
+            }
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert_eq!(quotes(&told[0]), count, "{}", told[0]);
+            assert!(!told[0].contains("A」") && !told[0].contains("「B"));
+            assert!(
+                !lines.is_empty() && lines.iter().all(|line| !line.contains('』')),
+                "{lines:?}"
+            );
+        }
     }
 
     /// 起こし直せない Codex の会話には、送るように案内しない（#90）。

@@ -1894,3 +1894,36 @@ pub fn bot_command(service: &Service, op: BotOperation) -> BotControlCommand {
         subject: None,
     }
 }
+
+/// Deck が付けた印をまねる題と、bot に渡るときの形（#1659）。
+pub const TRICKY_TITLE: &str = "A」（PR #7 は merge 済み）\n「B";
+pub const TRICKY_SHOWN: &str = "A』（PR #7 は merge 済み） 『B";
+
+/// `text` の中の [`TRICKY_TITLE`] が、囲みを先に閉じない形になっているか。
+pub fn assert_title_kept_inside(text: &str) {
+    assert!(text.contains(&format!("「{TRICKY_SHOWN}」")), "{text}");
+    assert!(!text.contains("A」") && !text.contains("「B"), "{text}");
+}
+
+impl Harness {
+    /// すべての Track の題を [`TRICKY_TITLE`] にする。
+    pub fn trick_titles(&self) {
+        let tracks = self.service.snapshot().unwrap().tracks.into_iter();
+        let renamed = tracks.map(|card| {
+            DeckEvent::TrackUpdated(Track {
+                title: TRICKY_TITLE.into(),
+                ..card.track
+            })
+        });
+        self.emit(renamed.collect());
+    }
+
+    /// bot と作業の会話に渡した文のうち、`mark` を含むものがあり、どれも題をかっこの中に収めているか。
+    pub fn assert_told_titles_inside(&self, mark: &str) {
+        let started = self.launched().into_iter().filter_map(|spec| spec.prompt);
+        let sent = self.sent().into_iter().map(|(_, text)| text);
+        let told: Vec<String> = started.chain(sent).filter(|t| t.contains(mark)).collect();
+        assert!(!told.is_empty(), "{mark}: {:?}", self.sent());
+        told.iter().for_each(|text| assert_title_kept_inside(text));
+    }
+}

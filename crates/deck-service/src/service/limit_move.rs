@@ -35,6 +35,7 @@ use deck_store::{QueueTarget, StoredState};
 
 use super::dot_workers::clip;
 use super::limit_resume::still_adopted;
+use super::quoted::quoted;
 use super::start_queue::{Moving, Waiting, work_sessions};
 use super::{Chosen, MAX_PAGE, Service, dot_workers, is_ended, lock, merge_queue, tracks};
 
@@ -206,7 +207,7 @@ fn prompt(state: &StoredState, track: &Track, work: &WorkRef, before: &Before) -
          2. この Track につないだもの（{}）の本文・コメント・CI。前の会話が作った PR があれば、新しく作らず\
          それを続けます。\n\
          3. この下の、前の会話の最後の返答と、受けた指示。",
-        track.title,
+        quoted(&track.title),
         track.id,
         links.join("、"),
     );

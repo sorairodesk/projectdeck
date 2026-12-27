@@ -32,6 +32,7 @@ use super::dot_writes::is_dot_write;
 use super::executor_guard::is_leaving;
 use super::merge_queue::notices::works_of_pr;
 use super::pause_record::{Paused, PausedKind};
+use super::quoted::quoted;
 use super::restart_record::reason;
 use super::revive::Resumption;
 use super::worker_report::{Line, NoticeChars, Reading};
@@ -1556,8 +1557,8 @@ impl Service {
             false => "続きを頼むときは send_to_session、会話をもっと読むときは",
         };
         let name = found
-            .and_then(|s| s.name.clone())
-            .unwrap_or_else(|| session.0.clone());
+            .and_then(|s| s.name.as_deref())
+            .map_or_else(|| session.0.clone(), quoted);
         let works: Vec<String> = state
             .as_ref()
             .map(|state| {

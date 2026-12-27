@@ -138,11 +138,10 @@ async fn three_failures_stop_every_automatic_start_and_ask_the_user() {
     // bot からは、始めることも送ることもできない。承認待ちにも並ばない。
     let calls = h.launched().len();
     let args = serde_json::json!({ "track": track, "prompt": "もう一度" });
-    assert!(
-        refused(&app, "start_track_session", args.clone())
-            .await
-            .contains("止めている")
-    );
+    h.trick_titles();
+    let text = refused(&app, "start_track_session", args.clone()).await;
+    assert!(text.contains("止めている"), "{text}");
+    assert_title_kept_inside(&text);
     let send = serde_json::json!({ "session": second, "text": "続けて" });
     assert!(
         refused(&app, "send_to_session", send)
@@ -770,6 +769,7 @@ async fn a_start_from_the_screen_cancels_what_the_bot_left_for_the_old_conversat
                 .push(work_summary(3, Column::Todo));
             h.service.poll_works().unwrap();
         }
+        h.trick_titles();
         let target = match issue {
             // Issue に紐づけずに、Track の作業として始める。
             0 => BindingTarget::Track(TrackId(track_id(&h, 1).await)),
@@ -781,6 +781,9 @@ async fn a_start_from_the_screen_cancels_what_the_bot_left_for_the_old_conversat
         let kept = usize::from(issue == 3);
         assert_eq!(h.sent_to(&worker).len(), kept, "#{issue}");
         assert_eq!(told(&h, "発言 1 件は"), 1 - kept, "#{issue}");
+        if kept == 0 {
+            h.assert_told_titles_inside("発言 1 件は");
+        }
     }
 }
 
@@ -968,6 +971,7 @@ async fn a_resume_names_the_ci_failure_that_was_just_allowed_to_go_on() {
         for _ in 0..3 {
             fail(&h, &worker);
         }
+        h.trick_titles();
         let resume = stops(&h).await.remove(0).id;
         let open = h.state().await.attention;
         let fix = open.iter().find(|a| a.id.0.starts_with("fix-loop:"));
@@ -988,6 +992,7 @@ async fn a_resume_names_the_ci_failure_that_was_just_allowed_to_go_on() {
         assert_eq!(resumed.len(), 1, "{told:?}");
         let named = format!("続けるかを利用者に聞く）作業のセッション（ID {worker}）");
         assert_eq!(resumed[0].contains(&named), goes_on, "{}", resumed[0]);
+        assert_title_kept_inside(resumed[0]);
         h.service.advance_merge_queue().unwrap();
         h.service.advance_merge_queue().unwrap();
         assert_eq!(h.sent_to(&worker).len() - before, usize::from(goes_on));
