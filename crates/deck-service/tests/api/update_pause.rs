@@ -1913,8 +1913,8 @@ async fn by_hand(h: &Harness, k: &str) -> SessionId {
     started.session.id
 }
 
-/// 止めている間に採用を外したら、切り替えのあとも、見送ったときも、続きを頼まない（#1709）。採用していないまま利用者が
-/// 進めていた作業と、止める前に採用を外した作業には、今までどおり頼む。
+/// 止めている間に採用を外したら、切り替えのあとも、見送ったときも、続きを頼まない（#1709）。止まったターンの間に取り消して
+/// いたものも同じ（#2162）。採用していないまま利用者が進めていた作業と、取り消したあとの頼みで進めていた作業には、頼む。
 #[tokio::test]
 async fn work_withdrawn_while_paused_is_not_continued() {
     for (case, continued) in [
@@ -1922,8 +1922,9 @@ async fn work_withdrawn_while_paused_is_not_continued() {
         ("止めている間に見送る", 0),
         ("切り替えてから Idea へ戻す", 0),
         ("採用していない作業", 1),
-        ("止める前に Idea へ戻す", 1),
-        ("止める前に見送る", 1),
+        ("止める前に Idea へ戻す", 0),
+        ("止める前に見送る", 0),
+        ("Idea へ戻したあとに利用者が頼む", 1),
     ] {
         let house = House::new();
         let mut h = house.open();
@@ -1935,8 +1936,15 @@ async fn work_withdrawn_while_paused_is_not_continued() {
         let id = by_hand(&h, "w").await;
         h.see(&id, in_turn(&["Bash"]));
         h.owned_state(&id, SessionState::Working, SessionRole::Work);
-        if case == "止める前に Idea へ戻す" || case == "止める前に見送る" {
+        h.emit(vec![prompt(&id, 1, h.clock.now())]);
+        let before = case.starts_with("止める前に") || case.ends_with("利用者が頼む");
+        if before {
+            h.advance(5);
             move_to(&h, &track, Column::Idea, "back").await;
+        }
+        if case.ends_with("利用者が頼む") {
+            h.advance(5);
+            h.emit(vec![prompt(&id, 2, h.clock.now())]);
         }
         if case == "止める前に見送る" {
             crate::withdrawn::decline(&h, &track).await;
@@ -1956,7 +1964,7 @@ async fn work_withdrawn_while_paused_is_not_continued() {
             // 開き直すと、試験の時計は始めに戻る。
             h = house.open();
         }
-        if continued == 0 {
+        if continued == 0 && !before {
             move_to(&h, &track, Column::Idea, "back").await;
         }
         if case == "止めている間に見送る" {
@@ -1977,6 +1985,15 @@ async fn work_withdrawn_while_paused_is_not_continued() {
             "{case}"
         );
     }
+}
+
+/// 会話に届いた頼み。
+fn prompt(id: &SessionId, seq: u32, at: Timestamp) -> DeckEvent {
+    DeckEvent::MessageAppended(ConversationMessage {
+        role: MessageRole::User,
+        at,
+        ..message(&id.0, seq, vec![text_block("進めて")])
+    })
 }
 
 /// 画面から始めた作業にも、止めている間は続きを頼まない。画面から新しく始めたら、待っていた会話の続きは頼まない

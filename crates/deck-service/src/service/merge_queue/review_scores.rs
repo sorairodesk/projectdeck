@@ -88,6 +88,12 @@ pub(super) fn count(text: &str, since: Timestamp, project: Option<&str>) -> Vec<
             },
         }
     }
+    // PR ごとの、最後の判断のレビュー。差し戻しの結果が書かれないまま、あとで同じ PR を判断していれば、もう
+    // 結果は書かれないので「結果待ち」に数えない（題・本文だけを直して読み直した件、#892）。
+    let last: HashMap<(&str, u32), &str> = verdicts
+        .iter()
+        .map(|(review, j)| ((j.repo.as_str(), j.pr), review.as_str()))
+        .collect();
     let shown = |j: &Judged| j.at >= since && project.is_none_or(|p| j.project == p);
     let mut scores: HashMap<String, ReviewerScore> = HashMap::new();
     let mut kinds: HashMap<(String, String), ReviewKindScore> = HashMap::new();
@@ -113,7 +119,10 @@ pub(super) fn count(text: &str, since: Timestamp, project: Option<&str>) -> Vec<
             Some(FindingOutcome::Adopted) => score.adopted += 1,
             Some(FindingOutcome::Rejected) => score.rejected += 1,
             Some(FindingOutcome::PrClosed) => score.pr_closed += 1,
-            Some(FindingOutcome::Reverted) | None => score.open += 1,
+            Some(FindingOutcome::Reverted) | None => {
+                let latest = last.get(&(judged.repo.as_str(), judged.pr));
+                score.open += u32::from(latest == Some(&review.as_str()));
+            }
         }
         if let Some(kind) = &judged.kind {
             let row = kinds
@@ -273,6 +282,28 @@ mod tests {
         assert_eq!((second.passed_prs, second.reverted_after_pass), (1, 1));
         assert_eq!(second.miss_rate, Some(100));
         assert_eq!(second.hit_rate, None);
+    }
+
+    /// 題・本文だけを直して読み直した差し戻しには、結果が書かれない。あとの判断がある件は、待っていない。
+    #[test]
+    fn a_decline_judged_again_later_is_not_waiting() {
+        let text = [
+            verdict("a", "2026-12-02T00:00:00Z", 1, "one", false),
+            verdict("b", "2026-12-02T01:00:00Z", 1, "one", false),
+            verdict("c", "2026-12-02T02:00:00Z", 1, "two", true),
+            // 別の PR の、いちばん新しい差し戻しは待っている。
+            verdict("d", "2026-12-02T00:00:00Z", 2, "one", false),
+            verdict("e", "2026-12-02T01:00:00Z", 2, "one", false),
+            // 1回のレビューで2人が判断した件も、そのあとの判断がなければ待っている。
+            verdict("f", "2026-12-02T00:00:00Z", 3, "one", true),
+            verdict("f", "2026-12-02T00:00:00Z", 3, "two", false),
+        ]
+        .join("\n");
+        let scores = count(&text, since(), None);
+        let of = |name: &str| scores.iter().find(|s| s.reviewer == name).unwrap();
+        assert_eq!((of("one").declined, of("one").open), (4, 1));
+        assert_eq!((of("two").declined, of("two").open), (1, 1));
+        assert_eq!(of("one").hit_rate, None);
     }
 
     #[test]
