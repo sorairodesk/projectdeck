@@ -926,6 +926,36 @@ mod tests {
         assert_eq!(version, SUPPORTED.0);
     }
 
+    /// 版の番号は、増えた分だけを覚え足す。何度読んでも重ねない（#2451）。
+    #[test]
+    fn session_versions_are_remembered_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(location(dir.path())).unwrap();
+        let add = |rev: i64, id: &str| {
+            let sql = "INSERT INTO session_versions(rev, id) VALUES (?1, ?2)";
+            store.connection.execute(sql, params![rev, id]).unwrap();
+        };
+        // 読むのは番号だけなので、ほかの欄のない表で足りる。
+        let table = "PRAGMA foreign_keys = OFF; DROP TABLE session_versions;
+            CREATE TABLE session_versions(rev INTEGER PRIMARY KEY, id TEXT NOT NULL);";
+        store.connection.execute_batch(table).unwrap();
+        let (s, t) = (SessionId("s".into()), SessionId("t".into()));
+        let mut kept = SessionRevs::default();
+        let mut read = |id: &SessionId, as_of: i64| {
+            let revs = kept.read(&store.connection, id, Rev(as_of)).unwrap();
+            revs.iter().map(|rev| rev.0).collect::<Vec<_>>()
+        };
+        add(1, "s");
+        add(2, "t");
+        assert_eq!(read(&s, 9), [1]);
+        assert_eq!(read(&s, 9), [1]);
+        add(5, "s");
+        assert_eq!(read(&t, 9), [2]);
+        assert_eq!(read(&s, 9), [1, 5]);
+        assert_eq!(read(&s, 4), [1]);
+        assert_eq!(read(&SessionId("none".into()), 9), [] as [i64; 0]);
+    }
+
     fn min_reader_of(location: &StoreLocation) -> Option<u32> {
         schema::min_reader(&Connection::open(&location.database).unwrap()).unwrap()
     }

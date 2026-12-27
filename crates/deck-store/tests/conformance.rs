@@ -737,9 +737,14 @@ fn remembered_versions_read_the_same_as_a_fresh_store() {
                 },
             )
             .unwrap();
-        let fresh = open().state().unwrap();
+        let newest = open();
+        let fresh = newest.state().unwrap();
         for store in [&store, &other] {
             assert_eq!(store.state().unwrap(), fresh, "{step}");
+            for session in &fresh.sessions {
+                let at = |store: &SqliteStore| store.session_moved_at(&session.id, fresh.rev);
+                assert_eq!(at(store), at(&newest), "{step}");
+            }
         }
     }
     let state = store.state().unwrap();
