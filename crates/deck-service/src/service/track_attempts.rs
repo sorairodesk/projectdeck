@@ -521,7 +521,9 @@ impl Service {
         reading: Option<&Reading>,
         counted: &mut HashSet<SessionId>,
     ) {
-        let limited = lock(&self.track_attempts).take_limited(turn);
+        // Codex は、枠切れの知らせを別に出さず、終わりのわけに書く（#2172）。
+        let codex_limited = turn.stop_reason.as_deref() == Some(deck_agent::USAGE_LIMIT);
+        let limited = lock(&self.track_attempts).take_limited(turn) || codex_limited;
         let Some(reason) = turn_reason(turn, reading) else {
             return;
         };
