@@ -688,6 +688,7 @@ impl Service {
         };
         let all = stored.active || fresh;
         self.drop_project_waits(runtime, &state, id);
+        self.drop_dot_results(id);
         if all {
             for session in &state.sessions {
                 let mut targets = state.bindings.iter().filter(|b| b.session == session.id);
@@ -839,6 +840,12 @@ impl Service {
         registry.is_none_or(|registry| registry.is_in_use(id))
     }
 
+    /// 起動のときに `projects.json` を読めず、企画 `id` を使っているのか外したのかが、まだ分からないか。
+    pub(crate) fn is_project_unknown(&self, id: &ProjectId) -> bool {
+        let registry = self.project_registry.get();
+        registry.is_some_and(|r| r.unreadable.load(Ordering::SeqCst) && !r.is_in_use(id))
+    }
+
     /// 起動のときに読めなかった `projects.json` が直っていれば、一覧に合わせ、外す途中だった分と clone の用意を進める。
     /// 企画と作業の取得の前に、ほかのロックを持たずに呼ぶ。
     pub(super) fn follow_fixed_file(&self) {
@@ -893,8 +900,7 @@ impl Service {
         let Some(id) = projects.find(|id| !self.is_project_in_use(id)) else {
             return Ok(());
         };
-        let registry = self.registry()?;
-        Err(conflict(match registry.unreadable.load(Ordering::SeqCst) {
+        Err(conflict(match self.is_project_unknown(id) {
             true => {
                 format!(
                     "{UNKNOWN}。ファイルを直すと、起動し直さなくても、画面の更新か次の見回りのあとに始められる（企画「{id}」）"

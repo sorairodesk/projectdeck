@@ -825,7 +825,13 @@ impl StallWatch {
                 continue;
             }
             let mut uncount = |kind, key| {
-                self.uncount(plan, &track.project, kind, key, "外したか使っていない企画の作業");
+                self.uncount(
+                    plan,
+                    &track.project,
+                    kind,
+                    key,
+                    "外したか使っていない企画の作業",
+                );
             };
             uncount(StallKind::Todo, todo_key(track));
             uncount(StallKind::Left, left_key(&track.id));

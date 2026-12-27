@@ -552,7 +552,10 @@ async fn told_stalls_close_with_the_real_reason() {
     let closed = deck.h.service.resolved_attention().unwrap().items;
     let closed = closed.into_iter().find(|item| item.id == ask.id).unwrap();
     let closed = serde_json::to_string(&closed).unwrap();
-    assert!(closed.contains("外したか使っていない企画の作業なので"), "{closed}");
+    assert!(
+        closed.contains("外したか使っていない企画の作業なので"),
+        "{closed}"
+    );
 }
 
 /// bot が始めた作業が失敗しても、merge のあとに Track が残っていても、外した企画の bot には知らせない。

@@ -357,3 +357,101 @@ async fn a_refresh_also_follows_the_fixed_file() {
     let active = (again.is_active("app").await, again.is_active("gone").await);
     assert_eq!(active, (true, false));
 }
+
+/// ファイルを読めない間に終わった作業の知らせは、ためておいて、直ったら企画の bot に渡す。外した企画のものなら捨てる。
+#[tokio::test]
+async fn results_wait_for_the_bot_until_the_file_is_fixed() {
+    for removed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let first = startable(dir.path());
+        first.added("app", "me/app").await;
+        first.fetch();
+        first.bot("app").await;
+        let bot = mcp_router(first.h.service.clone());
+        let works = || vec![with_pr(work("app", "me/app", 1), "head", CiState::Passed)];
+        first.load(works());
+        let track = first.track("app", 1).await.id;
+        first.put_in(&track, Column::Todo, "todo").await;
+        let ask = json!({"track": track, "prompt": "実装して"});
+        let (failed, text) = tool(&bot, "project-app", "start_track_session", ask).await;
+        assert!(!failed, "{text}");
+        let started: Value = serde_json::from_str(&text).unwrap();
+        let session = SessionId(started["session"].as_str().unwrap().into());
+        first.h.advance(61);
+        first.put_in(&track, Column::InProgress, "working").await;
+        drop((bot, first));
+        let mut saved: Value = serde_json::from_str(&break_file(dir.path())).unwrap();
+
+        let again = startable(dir.path());
+        again.put(&session, SessionState::Working, None, None);
+        again.h.service.tick_coordinators();
+        again.h.emit(vec![finished(&session, "t", true)]);
+        again.put(&session, SessionState::Idle, None, None);
+        let told = || {
+            let said = again.said();
+            let failures = said.iter().filter(|t| t.contains("失敗しました"));
+            failures.count()
+        };
+        for _ in 0..4 {
+            again.h.advance(120);
+            again.h.service.tick_coordinators();
+        }
+        assert_eq!(told(), 0);
+        if removed {
+            saved["projects"][0]["removed_at"] = json!("2026-12-22T07:00:00Z");
+        }
+        fs::write(dir.path().join(FILE), saved.to_string()).unwrap();
+        again.h.service.poll_works().unwrap();
+        for _ in 0..4 {
+            again.h.advance(120);
+            again.h.service.tick_coordinators();
+        }
+        assert_eq!(told(), usize::from(!removed));
+    }
+}
+
+/// 設定のファイルが勝った企画の PR の知らせは、同じ Issue に前の企画の Track が残っていても届く。前の企画の会話には送らない。
+#[tokio::test]
+async fn the_winning_project_still_hears_about_its_pr() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = startable(dir.path());
+    first.added("app", "me/app").await;
+    let pending = CiState::Pending;
+    first.load(vec![with_pr(work("app", "me/app", 1), "head", pending)]);
+    let track = first.track("app", 1).await.id;
+    first.put_in(&track, Column::InProgress, "old").await;
+    let old = first.work("app", 1).await;
+    first.h.advance(61);
+    first.put(&old, SessionState::Idle, None, None);
+    first.h.service.advance_merge_queue().unwrap();
+    let again = Unused::Shadowed.restart(first, dir.path()).await;
+    let works = |ci| {
+        let of = |issue| with_pr(work("other", "me/app", issue), "head", ci);
+        vec![of(1), of(2)]
+    };
+    again.load(works(pending));
+    let track = again.track("other", 2).await.id;
+    again.put_in(&track, Column::InProgress, "new").await;
+    let new = again.work("other", 2).await;
+    again.h.advance(61);
+    again.put(&new, SessionState::Idle, None, None);
+    again.h.service.advance_merge_queue().unwrap();
+    again.load(works(CiState::Failed));
+    for _ in 0..3 {
+        again.h.advance(61);
+        again.h.service.advance_merge_queue().unwrap();
+    }
+    let told: Vec<SessionId> = again
+        .h
+        .runtime
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            RuntimeCall::Send { session, text } if text.contains("CI が落ちました") => {
+                Some(session)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, [new]);
+}

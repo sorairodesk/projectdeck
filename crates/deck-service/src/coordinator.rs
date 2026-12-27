@@ -75,6 +75,8 @@ struct DotNotice {
     /// 何の話か。どれか1つでも保護中なら送らない。空は、リポジトリに属さない（#773）。
     repos: Vec<RepoRef>,
     text: String,
+    /// 利用者の答え。企画を外しても届ける。
+    answer: bool,
 }
 
 impl DotEntry {
@@ -599,24 +601,34 @@ impl Service {
         repos: Vec<RepoRef>,
         text: String,
     ) {
-        self.push_dot_notice(id, repos, text);
-        self.send_dot_results(runtime, id);
+        self.push_dot_notice(id, repos, text, true);
+        self.send_dot_notices(runtime, id);
     }
 
     /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。
-    /// 使っていない企画（外したものなど）の dot への知らせは捨てる（#419・#2164）。
+    /// 使っていない企画（外したものなど）の dot への知らせは捨てる（#419・#2164）。`projects.json` を読めないだけの企画の
+    /// 分は、ためておき、直ったら送る。
     pub(crate) fn push_dot_result(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String) {
-        if project_of_dot(id).is_none_or(|project| self.is_project_in_use(&project)) {
-            self.push_dot_notice(id, repos, text);
+        let keeps = |id: ProjectId| self.is_project_in_use(&id) || self.is_project_unknown(&id);
+        if project_of_dot(id).is_none_or(keeps) {
+            self.push_dot_notice(id, repos, text, false);
         }
     }
 
-    fn push_dot_notice(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String) {
+    /// 外した企画の dot に、まだ送っていない知らせを捨てる。利用者の答えは残す。
+    pub(crate) fn drop_dot_results(&self, project: &ProjectId) {
+        if let Some(entry) = lock(&self.dots).get_mut(&coordinator_id(project)) {
+            entry.results.retain(|notice| notice.answer);
+        }
+    }
+
+    fn push_dot_notice(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String, answer: bool) {
         if let Some(entry) = lock(&self.dots).get_mut(id) {
             entry.results.push_back(DotNotice {
                 id: self.next_dot_notice.fetch_add(1, Ordering::SeqCst),
                 repos,
                 text,
+                answer,
             });
         }
     }
@@ -644,8 +656,16 @@ impl Service {
     /// 送る。知らせを1件ずつ送ると、dot は1件ごとにターンを使い、そのあいだ利用者の依頼が後ろで待つ
     /// ため。送れなければ残して、次の定期整理でやり直す。
     ///
-    /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。
+    /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。`projects.json` を
+    /// 読めない間の、画面から足した企画の分も残す（#2164）。
     pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
+        if project_of_dot(id).is_some_and(|project| self.is_project_unknown(&project)) {
+            return;
+        }
+        self.send_dot_notices(runtime, id);
+    }
+
+    fn send_dot_notices(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
         self.pump_locked(runtime);
         if self.draining() || !self.bot_running() {
             self.move_dot_results(id);

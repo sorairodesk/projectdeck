@@ -467,7 +467,7 @@ fn open_work_prs(state: &StoredState) -> HashMap<String, OpenPr> {
 }
 
 /// 使っていない企画（`removed`。外したものなど）の作業だけが持つ PR（[`repo_key`]）。
-fn prs_of_removed(state: &StoredState, removed: &HashSet<ProjectId>) -> HashSet<String> {
+pub(super) fn prs_of_removed(state: &StoredState, removed: &HashSet<ProjectId>) -> HashSet<String> {
     let (gone, live): (Vec<_>, Vec<_>) = state
         .works
         .iter()
