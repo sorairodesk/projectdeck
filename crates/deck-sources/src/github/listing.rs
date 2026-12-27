@@ -1,6 +1,6 @@
 //! Issue と PR の全件を、ページごとに読んで覚えておく。件数が増えても、毎回読むのは変わった分だけにする。
 //!
-//! - **初めて：** 更新の新しい順に、最後のページまで読む。途中で失敗したら、次の回は続きから、小さいページで読む。
+//! - **初めて：** 更新の新しい順に、最後のページまで読む。途中で失敗したら、次の回は続きから読む。
 //! - **次から：** 新しい順に読み、前に読み終えた所に届いたら止める（ふつうは1ページ）。
 //! - **読み直し：** 更新時刻が動かない変化（ラベルの名前の変更など）も入るように、[`REREAD_EVERY`] ごとに
 //!   全件を [`REREAD_PAGES`] ページずつ読み直す。
@@ -28,9 +28,9 @@ const REREAD_EVERY: Duration = Duration::from_secs(3600);
 const REREAD_PAGES: usize = 10;
 /// 1ページの件数。GitHub が返せる上限。
 const PAGE: u32 = 100;
-/// 前の回に失敗したあとの、1ページの件数。応答が大きすぎて失敗するページを通るため。
+/// 失敗したページを読み直すときの、1ページの件数。応答が大きすぎて失敗するページを通るため。
 const SMALL_PAGE: u32 = 20;
-/// 全件を読む位置を、この回数続けて失敗したら捨てて、初めから読む（位置が無効になったのかもしれないので）。
+/// 全件を読む位置を、1ページも進まずにこの回数の回を失敗したら捨てて、初めから読む（位置が無効になったのかもしれないので）。
 const MISSES_BEFORE_RESTART: u32 = 3;
 
 #[derive(Debug, Deserialize)]
@@ -72,7 +72,7 @@ pub(crate) fn read_page<T: DeserializeOwned>(
 
 /// 一覧の1件。
 pub(super) trait Listed {
-    /// GitHub から消える（消す・移す）ことがあるか。
+    /// GitHub から消える（消す・移す）ことがあるか。PR は消えず、一時でも外すと Issue の PR が替わるので `false`。
     const CAN_VANISH: bool;
 
     fn number(&self) -> u32;
@@ -108,8 +108,6 @@ pub(super) struct Listing<T> {
     caught_up: bool,
     /// この回に読んだ番号。
     round: HashSet<u32>,
-    /// 変化を続けて読めなかった回数。
-    misses: u32,
     /// 全件を読み終えたことがあるか。
     complete: bool,
     /// 前に全件を読み終えた時刻。
@@ -118,8 +116,8 @@ pub(super) struct Listing<T> {
     resume: Option<String>,
     /// 今の全件の読み取りで見た番号。
     seen: HashSet<u32>,
-    /// 全件の読み取りが、続けて失敗した回数。
-    whole_misses: u32,
+    /// 全件の読み取りが、1ページも進まずに続けて失敗した回数。
+    misses: u32,
 }
 
 impl<T> Default for Listing<T> {
@@ -129,19 +127,21 @@ impl<T> Default for Listing<T> {
             newest: None,
             caught_up: false,
             round: HashSet::new(),
-            misses: 0,
             complete: false,
             read_at: None,
             resume: None,
             seen: HashSet::new(),
-            whole_misses: 0,
+            misses: 0,
         }
     }
 }
 
-/// `misses` 回続けて失敗したあとに読む、1ページの件数。
-fn page_size(misses: u32) -> u32 {
-    if misses == 0 { PAGE } else { SMALL_PAGE }
+/// 1ページを読む。失敗したら、小さいページで1度だけ読み直す。
+fn read_or_retry<T>(read: &impl Read<T>, after: Option<&str>) -> Result<Page<T>, SourceError> {
+    match read(after, PAGE) {
+        Err(SourceError::Failed(_)) => read(after, SMALL_PAGE),
+        page => page,
+    }
 }
 
 impl<T: Listed> Listing<T> {
@@ -169,13 +169,9 @@ impl<T: Listed> Listing<T> {
     pub fn catch_up(&mut self, read: &impl Read<T>) -> Result<(), SourceError> {
         self.round.clear();
         self.caught_up = false;
-        if let Some(newest) = self.newest
-            && let Err(error) = self.read_changes(read, newest)
-        {
-            self.misses += 1;
-            return Err(error);
+        if let Some(newest) = self.newest {
+            self.read_changes(read, newest)?;
         }
-        self.misses = 0;
         self.caught_up = true;
         if self.complete {
             return Ok(());
@@ -196,7 +192,7 @@ impl<T: Listed> Listing<T> {
         let mut top = newest;
         let mut after = None;
         loop {
-            let kept = self.keep(read(after.as_deref(), page_size(self.misses))?)?;
+            let kept = self.keep(read_or_retry(read, after.as_deref())?)?;
             top = top.max(kept.newest.unwrap_or(top));
             after = kept.next;
             if after.is_none() {
@@ -219,17 +215,19 @@ impl<T: Listed> Listing<T> {
             self.seen.clone_from(&self.round);
         }
         for _ in 0..pages {
-            let page = read(self.resume.as_deref(), page_size(self.whole_misses));
+            let page = read_or_retry(read, self.resume.as_deref());
             let kept = match page.and_then(|page| self.keep(page)) {
                 Ok(kept) => kept,
                 Err(error) => {
-                    self.whole_misses += 1;
-                    if self.whole_misses.is_multiple_of(MISSES_BEFORE_RESTART) {
+                    self.misses += 1;
+                    if self.misses == MISSES_BEFORE_RESTART {
+                        self.misses = 0;
                         self.resume = None;
                     }
                     return Err(error);
                 }
             };
+            self.misses = 0;
             // 初めのページのあとに変わった分は、次の回に新しい順の頭から読む。
             self.newest = self.newest.or(kept.newest);
             self.resume = kept.next;
@@ -238,7 +236,6 @@ impl<T: Listed> Listing<T> {
                 break;
             }
         }
-        self.whole_misses = 0;
         Ok(())
     }
 
@@ -402,7 +399,7 @@ mod tests {
         assert_eq!(reads.take().len(), 4);
     }
 
-    /// 大きいページがいつも失敗しても、次の回は小さいページで通る。
+    /// 大きいページがいつも失敗しても、小さいページで通る。
     #[test]
     fn a_page_too_large_to_answer_is_read_in_small_pages() {
         let items: Vec<Item> = (0..6).map(|n| item(n, i64::from(n) * 1000, "x")).collect();
@@ -413,11 +410,31 @@ mod tests {
             _ => whole(after, first),
         };
         let mut listing = Listing::default();
-        assert!(listing.catch_up(&heavy).is_err());
-        assert_eq!(listing.current().count(), 4);
         listing.catch_up(&heavy).unwrap();
         assert!(listing.is_complete());
         assert_eq!(listing.current().count(), 6);
+    }
+
+    /// 毎回どこかで失敗しても、進んでいる限り、読んだ位置を捨てない。
+    #[test]
+    fn the_reading_ends_even_when_every_round_fails_somewhere() {
+        let items: Vec<Item> = (0..20).map(|n| item(n, i64::from(n) * 1000, "x")).collect();
+        let reads = RefCell::default();
+        let whole = pages(&items, &reads);
+        let mut listing = Listing::default();
+        let mut rounds = 0;
+        while !listing.is_complete() {
+            rounds += 1;
+            assert!(rounds < 20, "読み終わらない");
+            let left = RefCell::new(3);
+            let flaky = |after: Option<&str>, first: u32| match left.replace_with(|left| *left - 1)
+            {
+                1.. => whole(after, first),
+                _ => Err(SourceError::Failed("HTTP 502".into())),
+            };
+            let _ = listing.catch_up(&flaky);
+        }
+        assert_eq!(listing.items().count(), 20);
     }
 
     /// 変化を読めなかった回は、覚えている古い値を今の値としない。

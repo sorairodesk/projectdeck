@@ -52,6 +52,8 @@ pub(super) struct BoardFetch {
     at: Option<Timestamp>,
     /// 直前の取得か、利用枠の確認の失敗。
     error: Option<String>,
+    /// `error` が利用枠の確認の失敗か。
+    no_quota: bool,
 }
 
 /// `attempts` 回失敗した待ちがもう一度失敗したときに、次に送るまでの秒数。
@@ -184,6 +186,7 @@ impl Service {
         if let Err(error) = self.board_reader.check_quota() {
             let mut inner = lock(&self.inner);
             inner.board_fetch.error = Some(error.to_string());
+            inner.board_fetch.no_quota = true;
             return self.report_boards(&mut inner);
         }
         let label = self.pickup_label();
@@ -240,11 +243,10 @@ impl Service {
         boards.sort_by_key(|board| (board.owner(), board.number()));
         boards.dedup();
         let started = self.clock.now().unix_secs();
-        // 前に失敗していれば、直ったことをすぐ伝えられるように、間を空けずに読む。
+        // 利用枠が切れていれば、戻ったことをすぐ伝えられるように、間を空けない（切れている間は読まない）。
         let next = {
             let inner = lock(&self.inner);
-            let failed = inner.board_fetch.error.is_some();
-            (!failed).then(|| inner.board_fetch.next.clone())
+            (!inner.board_fetch.no_quota).then(|| inner.board_fetch.next.clone())
         };
         if let Some(next) = next {
             boards.retain(|board| next.get(board).is_none_or(|next| started >= *next));
@@ -253,6 +255,7 @@ impl Service {
             }
         }
         let mut error = self.board_reader.check_quota().err();
+        let no_quota = error.is_some();
         let mut fetched = Vec::new();
         if error.is_none() {
             for board in boards {
@@ -275,6 +278,7 @@ impl Service {
         if error.is_none() {
             inner.board_fetch.at = Some(now);
         }
+        inner.board_fetch.no_quota = no_quota;
         inner.board_fetch.error = error.map(|error| error.to_string());
         self.report_boards(&mut inner)
     }

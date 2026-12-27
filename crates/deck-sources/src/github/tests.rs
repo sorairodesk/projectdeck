@@ -944,7 +944,12 @@ fn a_failing_board_does_not_stop_other_projects() {
 fn a_failing_repo_does_not_stop_other_repos() {
     let runner = runner()
         .ok(&board_line(), &board(&[(1, Some("作業中"))]))
-        .respond(&issues_line(), failing(1, "HTTP 404"))
+        .respond(&issues_line(), failing(1, "HTTP 502"))
+        // 応答が大きすぎたのかもしれないので、小さいページで1度だけ読み直す。
+        .respond(
+            &issues_line().replace("first=100", "first=20"),
+            failing(1, "HTTP 404"),
+        )
         .ok(&issues_of("x", "y"), &list(vec![issue(5, "OPEN", &[])]))
         .ok(&prs_of("x", "y"), &list(vec![]));
     let fetched = two_projects(runner).fetch_works().unwrap();

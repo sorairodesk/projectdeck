@@ -1141,7 +1141,7 @@ impl<R: CommandRunner> GitHubSource<R> {
     /// - 外の人が書いた Issue は Track にならないので読まない。
     /// - 応答になかった Issue と、読めなかった Issue は覚えず、前の結果を使う。読めなかったときは
     ///   失敗を `problems` に入れる。
-    /// - 覚えておくのは、このリポジトリの今の Idea の Issue だけ。
+    /// - 覚えておくのは、このリポジトリの今の Idea の Issue と、この回に返さない Issue だけ。
     fn fill_triage(
         &self,
         repo: &RepoRef,
@@ -1212,7 +1212,9 @@ impl<R: CommandRunner> GitHubSource<R> {
                 .and_then(|(_, triage)| triage.clone());
         }
         let mut shared = self.triage.lock().unwrap_or_else(|e| e.into_inner());
-        shared.retain(|(repo, _), _| repo != &key);
+        // この回に返さない Issue の分は、次の回のために残す。
+        let returned: HashSet<u32> = works.iter().map(|work| work.work.issue.0).collect();
+        shared.retain(|(repo, number), _| repo != &key || !returned.contains(number));
         shared.extend(
             known
                 .into_iter()

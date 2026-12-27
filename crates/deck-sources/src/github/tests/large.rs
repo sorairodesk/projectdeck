@@ -4,13 +4,15 @@ use std::collections::BTreeMap;
 
 use super::*;
 
-/// 偽の GitHub。`gh` の引数を読んで、更新の新しい順に100件ずつ返す。続きの位置は、返した最後の件の更新時刻と番号。
+/// 偽の GitHub。`gh` の引数を読んで、更新の新しい順に、頼まれた件数ずつ返す。続きの位置は、返した最後の件の更新時刻と番号。
 #[derive(Default)]
 struct GitHub {
     issues: Mutex<BTreeMap<u32, serde_json::Value>>,
     prs: Mutex<BTreeMap<u32, serde_json::Value>>,
     /// board の項目の数（番号 1 から、Status は Todo）。
     board: u32,
+    /// Deck の名義を返すか。返せば、Idea の Issue のコメントも読む。どの Issue にも保留のコメントがある。
+    viewer: bool,
     /// 呼ばれた操作（`issues`・`prs`・`board`・`ci`・`rate`）と、続きのページか。
     calls: Mutex<Vec<(&'static str, bool)>>,
     /// 失敗にする操作と、その前に成功させる回数。
@@ -118,6 +120,7 @@ impl CommandRunner for GitHub {
             args if args.contains(&BOARD_QUERY) => "board",
             args if args.contains(&RATE_QUERY) => "rate",
             ["pr", "list", ..] => "ci",
+            args if args.iter().any(|arg| arg.contains("comments(last")) => "comments",
             other => panic!("{other:?}"),
         };
         self.calls.lock().unwrap().push((kind, after.is_some()));
@@ -133,7 +136,9 @@ impl CommandRunner for GitHub {
             "issues" => Self::page_of(&self.issues.lock().unwrap(), after, first),
             "prs" => Self::page_of(&self.prs.lock().unwrap(), after, first),
             "board" => self.board_page(after),
+            "rate" if self.viewer => viewer_rate(),
             "rate" => rate(5000),
+            "comments" => holds(args),
             _ => {
                 let prs = self.prs.lock().unwrap();
                 let open = prs.values().filter(|pr| pr["state"] == "OPEN");
@@ -146,6 +151,22 @@ impl CommandRunner for GitHub {
             }
         }))
     }
+}
+
+/// 聞かれたどの Issue にも、保留のコメントが1つある応答。
+fn holds(args: &[&str]) -> String {
+    let query = args.iter().find(|arg| arg.contains("comments(last"));
+    let numbers = query.unwrap().split("issue(number: ").skip(1);
+    let issues: serde_json::Map<_, _> = numbers
+        .map(|rest| {
+            let number = rest.split(')').next().unwrap();
+            let hold = serde_json::json!({"comments": {"nodes": [{
+                "author": {"login": "deck"}, "createdAt": "2026-12-03T00:00:00Z", "url": "u",
+                "body": "<!-- deck-idea-hold: until=2027-01-15T00:00:00Z -->\n同期のあとで"}]}});
+            (format!("i{number}"), hold)
+        })
+        .collect();
+    serde_json::json!({"data": {"repository": issues}}).to_string()
 }
 
 fn failing_with(stderr: &str) -> Result<CommandOutput, SourceError> {
@@ -227,9 +248,9 @@ fn a_first_read_that_stops_halfway_returns_what_it_has_and_goes_on_from_there() 
     github.put_issue(1200, "OPEN", 1600);
     let second = source.fetch_works().unwrap();
     assert_eq!((second.items.len(), &second.problem), (1500, &None));
-    // 先に読んだ分の変化も入る。読むのは、新しい順の1ページと、残りの 1000 件（失敗したあとなので 20 件ずつ）。
+    // 先に読んだ分の変化も入る。読むのは、新しい順の1ページと、残りの10ページ。
     assert_eq!(find(&second, 1200).column, Column::Todo);
-    assert_eq!(github.counts()["issues"], 51);
+    assert_eq!(github.counts()["issues"], 11);
 }
 
 /// PR を最後まで読めるまでは、どの Issue の PR かが決まらないので、作業を返さない（前回の値が残る）。
@@ -247,7 +268,7 @@ fn works_wait_until_every_pr_was_read_once() {
     *github.fail.lock().unwrap() = None;
     let fetched = source.fetch_works().unwrap();
     assert_eq!((fetched.items.len(), fetched.problem), (1500, None));
-    assert_eq!(github.counts()["prs"], 1 + 60);
+    assert_eq!(github.counts()["prs"], 13);
 }
 
 /// 1度読めたあとは、PR・CI・board のどれか1つが読めなくても、残りの変化を伝える。
@@ -290,8 +311,31 @@ fn issues_known_from_before_are_not_returned_when_their_changes_cannot_be_read()
     let fetched = source.fetch_works().unwrap();
     let mut numbers: Vec<_> = fetched.items.iter().map(|w| w.work.issue.0).collect();
     numbers.sort_unstable();
-    assert_eq!(numbers, (231..=250).collect::<Vec<_>>());
+    assert_eq!(numbers, (151..=250).collect::<Vec<_>>());
     assert!(fetched.problem.is_some());
+}
+
+/// 一部しか読めなかった回に返さなかった Idea の保留も、覚えておく。
+#[test]
+fn a_hold_is_kept_through_a_round_that_did_not_return_its_issue() {
+    let github = GitHub {
+        board: 0,
+        viewer: true,
+        ..GitHub::with(300)
+    };
+    let source = source_of(github);
+    let github = &source.runner;
+    let first = source.fetch_works().unwrap();
+    let hold = find(&first, 300).triage.clone();
+    assert!(hold.is_some());
+    for number in 1..=150 {
+        github.put_issue(number, "CLOSED", 400 + number);
+    }
+    *github.fail.lock().unwrap() = Some(("issues", 1));
+    let partial = source.fetch_works().unwrap();
+    assert!(partial.items.iter().all(|work| work.work.issue.0 <= 150));
+    *github.fail.lock().unwrap() = Some(("comments", 0));
+    assert_eq!(find(&source.fetch_works().unwrap(), 300).triage, hold);
 }
 
 /// 開いている PR が、CI を1回で読む上限に届いても、読めた分は返す。
