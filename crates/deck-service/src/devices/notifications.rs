@@ -92,6 +92,19 @@ struct Effective {
 impl Notifications {
     /// `file` に画面で変えた値を残す。ファイルがなければ設定ファイルの値だけで始める。
     pub fn load(base: Option<NtfySettings>, file: PathBuf) -> Result<Self, String> {
+        let runner = SystemRunner {
+            timeout: Duration::from_secs(20),
+            ..Default::default()
+        };
+        Self::load_with(base, file, Arc::new(runner))
+    }
+
+    /// [`Self::load`] を、送る `curl` を差し替えて行う（試験用）。
+    pub fn load_with(
+        base: Option<NtfySettings>,
+        file: PathBuf,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Result<Self, String> {
         let saved = match fs::read_to_string(&file) {
             Ok(text) => serde_json::from_str::<Saved>(&text)
                 .map_err(|error| format!("{}: {error}", file.display()))?,
@@ -99,15 +112,13 @@ impl Notifications {
             Err(error) => return Err(format!("{}: {error}", file.display())),
         };
         check(&saved)?;
-        Ok(Self::with_runner(
-            base,
-            Some(file),
-            saved,
-            Arc::new(SystemRunner {
-                timeout: Duration::from_secs(20),
-                ..Default::default()
-            }),
-        ))
+        Ok(Self::with_runner(base, Some(file), saved, runner))
+    }
+
+    /// 判断待ちの最初の知らせの覚え（`push_ledger.rs`、#1850）を置く場所。設定の横に置く。
+    pub(super) fn push_ledger_file(&self) -> Option<PathBuf> {
+        let file = self.file.as_ref()?;
+        Some(file.with_file_name("attention-pushes.json"))
     }
 
     /// 試験用。ファイルに残さない。
