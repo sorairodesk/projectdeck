@@ -1224,6 +1224,120 @@ async fn lab_projects_show_and_take_nothing_until_the_user_opens_them() {
     assert!(!is_error, "{done}");
 }
 
+/// どの企画のものか分からない bot の書き込みの承認は、伏せる企画があれば、頼んだ bot に会話があっても
+/// なくても伏せる（#1007）。企画に結び付いていない会話の権限の確認は、アカウントだけで決まる。
+#[tokio::test]
+async fn writes_of_no_known_project_are_withheld_even_when_the_bot_has_a_session() {
+    let g = Gateway::new().await;
+    let mcp = mcp_router(g.h.service.clone());
+    // 企画に結び付いていない、既定のログインの会話（Claude と Codex）。
+    let loose = g.h.start(SessionRole::Work, "loose").await.session.id;
+    let codex = g.h.start(SessionRole::Work, "codex").await.session.id;
+    for binding in g.h.state().await.bindings {
+        let request = BindingRequest {
+            idempotency_key: key(&format!("unbind-{}", binding.session)),
+            binding,
+        };
+        let _: WorkBinding = read(g.h.post("/v2/bindings/remove", &request).await).await;
+    }
+    let waiting = SessionState::WaitingPermission;
+    g.h.emit(vec![crate::codex_messages::as_codex(&codex, waiting)]);
+    for (id, session) in [("claude", &loose), ("codex", &codex)] {
+        let mut item = risky(id, session, Some(RiskTier::Read));
+        item.ask = format!("{id} の確認");
+        g.open(item);
+    }
+
+    // 全体の bot が、会話のないとき（人は話しかけていない）と、あるときに、その会話へ送ることを頼む。
+    let send = async |text: &str| -> String {
+        let arguments = json!({ "session": loose.0, "text": text });
+        let (is_error, reply) = tool(&mcp, "global", "send_to_session", arguments).await;
+        assert!(!is_error, "{reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["status"], "awaiting_approval", "{reply}");
+        reply["attention"].as_str().unwrap().to_owned()
+    };
+    let without = send("極秘の本文 1").await;
+    g.h.say(crate::dot::MESSAGES, "相談", "d").await;
+    let with = send("極秘の本文 2").await;
+    let state = g.h.state().await;
+    let has_session = |id: &str| {
+        let mut items = state.attention.iter();
+        items.find(|a| a.id.0 == id).unwrap().session.is_some()
+    };
+    assert!(!has_session(&without) && has_session(&with));
+    let writes = [without, with];
+
+    // 判断待ちの中身を返す道具を全部読む。
+    let shown = async || -> Vec<Value> {
+        let (_, state) = g.call("deck_state", json!({})).await;
+        let mut shown = vec![g.list().await, state];
+        for id in &writes {
+            shown.push(g.read(id).await);
+        }
+        shown
+    };
+    let secrets = |shown: &[Value]| -> usize {
+        let count = |value: &Value| value.to_string().matches("極秘の本文").count();
+        shown.iter().map(count).filter(|n| *n > 0).count()
+    };
+    assert_eq!(secrets(&shown().await), 4, "伏せる企画がなければ出す");
+
+    let text =
+        r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab"}}, "projects": {"p": "lab"}}"#;
+    let accounts = deck_service::ClaudeAccounts::read(text, &["server"], &["p"]).unwrap();
+    g.h.service
+        .enable_claude_accounts(accounts, std::sync::Arc::new(AlwaysReady))
+        .unwrap();
+    let hidden = shown().await;
+    assert_eq!(secrets(&hidden), 0, "{hidden:?}");
+    for id in &writes {
+        for value in &hidden[..2] {
+            assert!(value.to_string().contains(id), "あることは分かる: {value}");
+        }
+        let item = g.read(id).await;
+        assert_eq!(item["content_withheld"], true, "{item}");
+        let (is_error, refused) = g
+            .call(
+                "answer_attention",
+                json!({ "attention": id, "version": "x", "action": "allow", "approval": APPROVAL }),
+            )
+            .await;
+        let refused = refused.to_string();
+        assert!(
+            is_error && refused.contains("窓口に中身を出していない") && !refused.contains("極秘"),
+            "{refused}"
+        );
+    }
+    // 企画に結び付いていない会話の権限の確認は、今までどおり出し、答えも受ける。
+    for id in ["claude", "codex"] {
+        let ask = format!("{id} の確認");
+        for value in &hidden[..2] {
+            assert!(value.to_string().contains(&ask), "{value}");
+        }
+        let item = g.read(&format!("a-{id}")).await;
+        assert_eq!(item["ask"], ask, "{item}");
+        assert_eq!(item["can_answer"], true, "{item}");
+    }
+
+    // 画面で断って閉じたあとも伏せる。
+    let id = AttentionId(writes[1].clone());
+    let deny = AttentionAnswer::Deny(DenyAnswer {
+        message: "極秘の理由".into(),
+    });
+    let _: AttentionItem = read(answer(&g.h, &id, deny, "deny").await).await;
+    let closed = g.read(&id.0).await;
+    assert_eq!(closed["content_withheld"], true, "{closed}");
+    assert_ne!(closed["status"], "open");
+    assert!(!closed.to_string().contains("極秘"), "{closed}");
+
+    let readable = json!({ "readable": true });
+    let opened = g.h.put("/v2/cloud/project-reads/p", &readable).await;
+    assert!(opened.status().is_success());
+    let opened = shown().await;
+    assert_eq!(secrets(&opened), 4, "{opened:?}");
+}
+
 #[tokio::test]
 async fn too_much_text_must_be_answered_on_the_screen() {
     let g = Gateway::new().await;
