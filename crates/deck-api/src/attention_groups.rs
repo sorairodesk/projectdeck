@@ -260,8 +260,8 @@ pub fn groups(items: &[&AttentionItem]) -> Vec<MergeGroup> {
 }
 
 /// `from` への答えを、`to` にも同じ答えとして送れるか。送れないときは、その理由。
-/// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、カードに出る中身（ツール・止められたパス・
-/// 入力・問いの文・危なさの段階）が全部同じで、省いた所も伏せた所もない権限の確認だけ。1件を見て許可した中身と
+/// 送れるのは、同じ種類で、選択肢が同じ（並びは問わない）問いと、ツール・止められたパス・入力・
+/// 問いの文・危なさの段階が全部同じで、省いた所も伏せた所もない権限の確認だけ。1件を見て許可した中身と
 /// 違うものへ、見ないままの許可を送らない（#1894）。版を確かめる確認（#90）は、いつも1件ずつ答える。
 pub fn can_send_together(from: &AttentionItem, to: &AttentionItem) -> Result<(), &'static str> {
     if from.kind != to.kind {
@@ -630,7 +630,7 @@ mod tests {
         assert_eq!(similar(&a, &b), None);
     }
 
-    /// 権限の確認は、カードに出る中身が全部同じで、全文が見えているときだけ、まとめて答えられる（#1894）。
+    /// 権限の確認は、中身が全部同じで、全文が見えているときだけ、まとめて答えられる（#1894）。
     #[test]
     fn a_permission_not_seen_in_full_is_answered_on_its_own() {
         let edit = |id: &str, change: &dyn Fn(&mut AttentionItem)| {

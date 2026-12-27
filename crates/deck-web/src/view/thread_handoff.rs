@@ -146,8 +146,10 @@ pub fn ThreadHandoff(
 /// `name` の下書きの後ろに `piece` を足して、すぐ書く。書けなければ、前の書きかけに戻して理由を返す。
 fn add_to_draft(name: &str, piece: &str) -> Result<(), &'static str> {
     let read = || browser::stored_draft(name).map(|draft| draft.text);
+    // 書きかけに、先に届いているかもしれない文が入っていれば、その印を残す（#1639）。
+    let maybe_sent = browser::stored_draft(name).is_some_and(|draft| draft.maybe_sent);
     let write = |text: &str| {
-        browser::save_draft(name.to_owned(), text.to_owned());
+        browser::save_draft(name.to_owned(), text.to_owned(), maybe_sent);
         browser::flush_drafts();
     };
     let current = read().unwrap_or_default();

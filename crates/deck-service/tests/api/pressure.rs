@@ -3133,6 +3133,67 @@ async fn the_saved_fingerprint_is_a_digest_that_still_tells_every_changed_retry_
     }
 }
 
+// ---- #783：30日より古い応答の控えと監査を、見回りが片付ける ----
+
+#[tokio::test]
+async fn the_patrol_removes_replies_and_audits_older_than_thirty_days_and_keeps_the_settings() {
+    const DAY: i64 = 86_400;
+    let (_dir, location) = fresh_location();
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let (_, first_tag) = snapshot(&h).await;
+    let old = with(Mode::Observe, "old", |r| r.l1_trigger = Patch::Value(5));
+    assert_eq!(put(&h, Some(&first_tag), &old).await.status().as_u16(), 200);
+    legacy(&h, Some(10), Some(20), "old-legacy").await;
+    let settings = snapshot(&h).await;
+    let saved = || {
+        let store = SqliteStore::open(location.clone()).unwrap();
+        let has = |route: &str, k: &str| {
+            store
+                .settings_idempotency("local", route, &project(), &key(k))
+                .unwrap()
+                .is_some()
+        };
+        (
+            [
+                has(POLICY_ROUTE, "old"),
+                has("POST /v2/attention-limits", "old-legacy"),
+                has(POLICY_ROUTE, "new"),
+            ],
+            store.pressure_audit(&project()).unwrap().len(),
+        )
+    };
+
+    // ちょうど30日では残す。
+    h.advance(30 * DAY);
+    tick(&h);
+    assert_eq!(saved(), ([true, true, false], 2));
+    let new = with(Mode::Observe, "new", |r| {
+        r.l2_trigger = Patch::Value(8);
+    });
+    assert_eq!(
+        put(&h, Some(&settings.1), &new).await.status().as_u16(),
+        200
+    );
+    let settings = snapshot(&h).await;
+
+    // 片付けは1時間に1回まで。
+    h.advance(3599);
+    tick(&h);
+    assert_eq!(saved(), ([true, true, true], 3));
+    h.advance(1);
+    tick(&h);
+    assert_eq!(saved(), ([false, false, true], 1), "新しいものは残す");
+    assert_eq!(snapshot(&h).await, settings, "設定と世代は変わらない");
+
+    // 控えの消えた古い要求は、新しい要求として扱う。古い ETag なので、実行し直さない。
+    refuse(
+        put(&h, Some(&first_tag), &old).await,
+        PressureErrorCode::ConfigGenerationConflict,
+    )
+    .await;
+}
+
 // ---- #272 修正（Codex 第4回 P2-2）：見回りは、開始ゲートと同じ1回の集計から段を決める ----
 
 #[tokio::test]
