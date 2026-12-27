@@ -52,7 +52,7 @@ use super::super::bot_send::{BotSent, track_repos};
 use super::super::codex_messages::is_codex_drain_refusal;
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::super::executor_guard::{is_guard_refusal, is_leaving};
-use super::super::fix_loop::{FixGo, PrLoop, prs_of_removed};
+use super::super::fix_loop::{FixGo, PrLoop, not_run_head, prs_of_removed};
 use super::super::{Service, is_ended, lock, project_of};
 use crate::coordinator::{coordinator_id, project_of_dot};
 
@@ -313,7 +313,7 @@ pub(crate) fn data_block(fields: &[(&str, &str)]) -> String {
     out
 }
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
@@ -976,6 +976,14 @@ impl NoticeMemory {
         };
     }
 
+    /// 走らなかったことだけを知らせた head の、CI の失敗の節目を忘れる。同じ head の検査がそのあと走って落ちたら、
+    /// ふつうの失敗として知らせる。
+    pub(crate) fn forget_not_run(&mut self, key: &str, record: &PrLoop) {
+        if let Some(head) = &record.not_run {
+            self.forget_prefix(&format!("ci-failed:{key}:{head}"));
+        }
+    }
+
     pub(crate) fn loops(&self) -> &BTreeMap<String, PrLoop> {
         &self.loops
     }
@@ -1024,6 +1032,13 @@ struct NotSent {
     error: ApiError,
     /// CLI に書き始めていたので、届いたかもしれない。
     unconfirmed: bool,
+}
+
+/// 渡せなかった `text` が、節目 `notice` の知らせか。検査が走らなかったと知らせた文は、頭が違う（`fix_loop.rs`）。
+fn starts_as(notice: &PrNotice, text: &str) -> bool {
+    text.starts_with(&notice.text)
+        || matches!(&notice.fix, Some(FixMark::Failed { pr, head })
+            if text.starts_with(&not_run_head(pr, head)))
 }
 
 /// 作業セッションに続けて送れなかった知らせを、企画の dot に回すときの本文。
@@ -1233,6 +1248,7 @@ impl Service {
                             notice.text.push_str(&extra);
                             round = Some(r);
                         }
+                        FixGo::NotRun(text) => notice.text = text,
                         FixGo::Skip => {
                             seen(&notice.key);
                             continue;
@@ -1411,7 +1427,7 @@ impl Service {
         let undelivered = |notice: &PrNotice| {
             let repos = notice.target.repos(state);
             lost.iter()
-                .any(|m| m.repos == repos && m.text.starts_with(&notice.text))
+                .any(|m| m.repos == repos && starts_as(notice, &m.text))
                 && !superseded(state, notice)
         };
         let mut memory = lock(&self.pr_notices);
