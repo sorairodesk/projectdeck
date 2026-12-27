@@ -1583,7 +1583,7 @@ impl Service {
         // 一時停止で止まった作業を、dot に「中断した」と知らせる前に記録する（#1237）。
         let counted = self.note_pauses(runtime, &events);
         // 利用枠が切れて止まった作業を、次のアカウントへ回す（#683）。
-        self.note_limit_stops(&limits, &events);
+        self.note_limit_stops(runtime, &limits, &events);
         // dot が始めた作業の節目を、その dot に知らせる。
         self.notify_dot_workers(runtime, &events, counted);
     }
