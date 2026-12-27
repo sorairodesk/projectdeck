@@ -354,8 +354,10 @@ struct Outcome {
     print: Option<Prints>,
     /// 前に通した head（ここに入る）と同じ変更なので、読まずに引き継いだ。
     inherited: Option<String>,
-    /// 変えたファイルとテストの対応表（[`super::test_map`]）。作らなかったときは `None`。
+    /// 変えたファイルとテストの対応表（[`super::test_map`]）か、作れなかったわけ。要らなければ `None`。
     tests: Option<String>,
+    /// 完了の条件を読めずに飛ばした Issue（[`super::done_checks::of_issues`]）。
+    unread: Option<String>,
     /// 読んだ担当（モデルと指示の版、足した AI の構成）。先頭が、判断を決めた担当。担当を呼ばなければ空（#249）。
     reviewers: Vec<String>,
     /// 当たった決まった検査の名前。AI を呼ばずに差し戻したときだけ。
@@ -452,6 +454,7 @@ fn run_review(
         print: None,
         inherited: None,
         tests: None,
+        unread: None,
         reviewers: Vec::new(),
         check: Some("fork からの PR"),
         diff: None,
@@ -469,10 +472,16 @@ fn run_review(
         return Ok(fork());
     }
     // 差分を読めたら、変えたファイルとテストの対応表を作る（判断には使わず、記録に足すだけ。#251）。
-    let tests = material
+    // 表を作れなかったわけは、記録にだけ残す。レビュー担当には渡さない（#2155）。
+    let (table, tests) = match material
         .diff
         .as_deref()
-        .and_then(|diff| super::test_map::table(github, repo, &pr.head_sha, diff));
+        .map(|diff| super::test_map::table(github, repo, &pr.head_sha, diff))
+    {
+        Some(Ok(table)) => (table.clone(), table),
+        Some(Err(unread)) => (None, Some(unread)),
+        None => (None, None),
+    };
     let diff_print = material.diff.as_deref().map(super::prechecks::diff_print);
     let outcome = |pass: bool, reason: String| Outcome {
         verdict: PrVerdict {
@@ -484,6 +493,7 @@ fn run_review(
         print: None,
         inherited: None,
         tests: tests.clone(),
+        unread: None,
         reviewers: Vec::new(),
         check: None,
         diff: diff_print.clone(),
@@ -511,9 +521,9 @@ fn run_review(
         return declined("書きかけの印と秘密の形", reason);
     }
     // 作業の Issue に書いた完了の条件の結果が本文にそろっていなければ、AI を呼ばずに差し戻す（#146）。
-    let checks = super::done_checks::of_issues(github, repo, &issues);
+    let (checks, unread) = super::done_checks::of_issues(github, repo, &issues);
     if let Some(reason) = super::done_checks::decline_reason(&checks, &material.body) {
-        return declined("Issue の完了の条件", reason);
+        return declined("Issue の完了の条件", reason).map(|o| Outcome { unread, ..o });
     }
     let print = Prints::of(&pr.title, &material.body, &diff);
     if let Some((_, read)) = passed.filter(|(before, _)| before.exact == print.exact) {
@@ -525,6 +535,7 @@ fn run_review(
         return Ok(Outcome {
             print: Some(print),
             inherited: Some(read),
+            unread,
             ..outcome(true, reason)
         });
     }
@@ -536,7 +547,7 @@ fn run_review(
         draft: pr.state == PrState::Draft,
         diff,
         guide_files,
-        tests: tests.clone(),
+        tests: table,
     };
     let verdict = reviewer
         .review(&request)
@@ -555,6 +566,7 @@ fn run_review(
         print: Some(print),
         inherited: None,
         tests,
+        unread,
         reviewers,
         check: None,
         diff: diff_print,
@@ -1175,6 +1187,7 @@ impl Service {
                         print,
                         inherited,
                         tests,
+                        unread,
                         reviewers,
                         check,
                         diff,
@@ -1220,15 +1233,13 @@ impl Service {
                     let ideas = verdict
                         .test_ideas
                         .filter(|_| tests.as_deref().is_some_and(super::test_map::has_missing));
-                    review.review = Some(match (&tests, &ideas) {
-                        (Some(table), Some(ideas)) => format!(
-                            "{}\n\n{table}\n\n{}\n{ideas}",
-                            verdict.reason,
-                            super::test_ideas::SECTION
-                        ),
-                        (Some(table), None) => format!("{}\n\n{table}", verdict.reason),
-                        (None, _) => verdict.reason,
-                    });
+                    // 「テストの対応」の印より後ろは知らせから外れるので、読めなかった条件はその前に置く。
+                    let ideas_text = ideas
+                        .as_ref()
+                        .map(|ideas| format!("{}\n{ideas}", super::test_ideas::SECTION));
+                    let parts = [Some(verdict.reason), unread, tests, ideas_text];
+                    review.review =
+                        Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n"));
                     if !verdict.pass {
                         review.state = PrReviewState::Declined;
                         let mut records = self.review_records()?;

@@ -1732,6 +1732,93 @@ fn a_pr_without_the_issue_done_checks_in_its_body_is_declined_without_calling_th
     assert_eq!(h.review(1).state, PrReviewState::Enqueued);
 }
 
+/// 完了の条件や対応表を読めなくても止めず、記録に「確かめられなかった」と残す（#2155）。
+#[test]
+fn checks_that_could_not_be_read_are_noted_in_the_record_without_stopping() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    h.service.poll_works().unwrap();
+    h.service
+        .create_track(deck_api::CreateTrackRequest {
+            project: project(),
+            title: "完了の条件".into(),
+            column: deck_api::Column::InProgress,
+            priority: None,
+            tags: vec![],
+            links: [12, 13]
+                .map(|n| deck_api::TrackItem::Issue(item(n)))
+                .into_iter()
+                .chain([deck_api::TrackItem::Pr(item(1))])
+                .collect(),
+            model: None,
+            idempotency_key: h.key(),
+        })
+        .unwrap();
+    let fail = |names: &[&str]| {
+        h.github.repo.lock().unwrap().fail_reads = names.iter().map(|n| n.to_string()).collect();
+    };
+    fail(&["#12", ""]);
+    h.github
+        .repo
+        .lock()
+        .unwrap()
+        .issue_bodies
+        .insert(13, "## 完了の条件\n- `./b.sh`\n".into());
+    h.tick();
+    // 読めた Issue の条件は確かめて差し戻す。読めなかった方も書く。
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Declined);
+    let text = review.review.unwrap();
+    let unread = "［確かめられなかった］\n- Issue #12 の完了の条件：Issue を読めなかった（";
+    let no_table = "［テストの対応］確かめられなかった。ファイルの一覧を読めなかった（";
+    assert!(text.contains("`./b.sh`"), "{text}");
+    assert!(
+        text.find(unread).unwrap() < text.find(no_table).unwrap(),
+        "{text}"
+    );
+    assert_eq!(h.reviewer.requests().len(), 0);
+
+    // 条件がそろえば、読めないものがあっても通す。表のないことは、レビュー担当に渡さない。
+    h.body(1, "- `./b.sh` → exit 0");
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    let text = review.review.unwrap();
+    assert!(text.contains(unread) && text.contains(no_table), "{text}");
+    assert_eq!(h.reviewer.requests()[0].tests, None);
+    assert!(test_ideas_attention(&h, 1).is_none());
+
+    // 全部読めれば、何も足さない。
+    fail(&[]);
+    h.body(1, "書き直した。\n- `./b.sh` → exit 0");
+    h.push(1, "h1b");
+    h.tick();
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.head_sha, "h1b");
+    let text = review.review.unwrap();
+    assert!(!text.contains("確かめられなかった"), "{text}");
+}
+
+/// ファイルの中身を読めなければ「見つからない」とは書かず、テストの案も聞かない（#2155）。
+#[test]
+fn a_file_that_could_not_be_read_is_not_called_untested() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    let file = "crates/s/src/new.rs";
+    h.github.repo.lock().unwrap().fail_reads = [file.to_string()].into();
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    let text = review.review.unwrap();
+    assert!(!text.contains("テストが見つからない"), "{text}");
+    assert!(
+        text.ends_with(&format!("（ファイルの中身を読んでいない）:\n- `{file}`")),
+        "{text}"
+    );
+    assert!(test_ideas_attention(&h, 1).is_none());
+}
+
 #[test]
 fn the_review_record_ends_with_the_table_of_changed_files_and_their_tests() {
     let h = reviewing(false);
