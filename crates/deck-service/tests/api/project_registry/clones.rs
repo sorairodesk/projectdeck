@@ -383,6 +383,27 @@ async fn a_moved_project_without_repos_uses_the_clone_on_the_pc() {
     }
 }
 
+/// 設定のファイルに移した企画でも、最後に端末で動かした作業は、作業フォルダのあるその端末で続ける（#2168）。
+#[tokio::test]
+async fn work_done_on_a_device_goes_back_there() {
+    let h = with_free_device().await;
+    let mut work = start_request(SessionRole::Work, "before");
+    work.target = BindingTarget::Work(work_ref(1));
+    let _: SessionResponse = read(h.post("/v2/sessions", &work).await).await;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = json!({"projects": []});
+    fs::write(dir.path().join(FILE), entry.to_string()).unwrap();
+    put_clone(dir.path(), "o/r");
+    register_with_config(&h, dir.path(), &[], vec![configured("p", "o/r")]);
+    for (issue, on_device) in [(1, true), (2, false)] {
+        work.idempotency_key = key(&format!("after-{issue}"));
+        work.target = BindingTarget::Work(work_ref(issue));
+        let _: SessionResponse = read(h.post("/v2/sessions", &work).await).await;
+        let last = h.launched().pop().unwrap();
+        assert_eq!(last.remote.is_some(), on_device, "#{issue}");
+    }
+}
+
 /// サービスの PC が埋まっていれば、空いている端末があっても待つ。
 #[tokio::test]
 async fn work_waits_for_the_pc_that_has_the_clone() {
