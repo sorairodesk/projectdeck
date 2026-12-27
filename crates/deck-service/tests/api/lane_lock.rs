@@ -67,6 +67,33 @@ async fn an_order_a_started_track_would_not_keep_is_refused() {
     assert_eq!(refused.status(), StatusCode::CONFLICT);
 }
 
+/// 利用者が「x が終わったら続きを始める」と決めた作業 t の区画を、あとから x に足す頼みも断る。待ちに入れると、t の続きが
+/// すぐ始まる。
+#[tokio::test]
+async fn a_claim_that_would_let_the_later_track_go_first_is_refused() {
+    let (h, app) = open().await;
+    started_session(&ask(&h, &app, 2, &["api"]).await.unwrap());
+    let first = track_id(&h, 1).await;
+    let order = SetTrackAfterRequest {
+        after: vec![TrackId(first)],
+        auto_start: true,
+        prompt: Some("続きの作業".into()),
+        idempotency_key: key("a"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 2).await);
+    let _: Track = read(h.post(&path, &order).await).await;
+    let before = h.state().await;
+    let refused = ask(&h, &app, 1, &["api"]).await.unwrap_err();
+    assert!(refused.contains("順番が逆になる"), "{refused}");
+    assert_eq!(
+        card_of(&h.state().await, 1).track,
+        card_of(&before, 1).track
+    );
+    h.service.start_ready_tracks().unwrap();
+    assert!(starts(&h, "続きの作業").is_empty());
+    started_session(&ask(&h, &app, 1, &["web"]).await.unwrap());
+}
+
 /// 互いに待つ形になる頼みは、利用者に承認を聞く前に断る。
 #[tokio::test]
 async fn a_mutual_wait_is_refused_before_the_user_is_asked() {

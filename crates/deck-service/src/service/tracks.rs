@@ -221,6 +221,7 @@ impl Service {
         let track = self.write_track_held(&request.idempotency_key, print, |_, state, now| {
             let before = stored_track(state, id)?;
             let mut track = track_order::with_after(state, before, &request, &added)?;
+            lane_lock::unkept_order(state, before, &track)?;
             kept = Some(lane_lock::still_added(&added, before, &mut track, None));
             if &track == before {
                 return Ok(Change::none(track));

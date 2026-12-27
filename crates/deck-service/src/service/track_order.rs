@@ -99,7 +99,6 @@ pub(super) fn with_after(
         prompt,
         started: None,
     });
-    lane_lock::unkept_order(state, before, &track)?;
     Ok(track)
 }
 

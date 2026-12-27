@@ -320,7 +320,7 @@ pub(super) fn unkept_order(
     match placed.find(|other| passes_reservation(track, other, state)) {
         None => Ok(()),
         Some(other) => Err(conflict(format!(
-            "この Track はもう始めていて、同じ区画の「{title}」はまだ始まっていないので、後ろに置いても待たない（「{title}」は、この Track が区画を手放すまで自動では始まらない）。先に進めるなら、「{title}」を画面から始めてから置く",
+            "この Track はもう始めていて、同じ区画の「{title}」はまだ始まっていないので、後ろに置いても待たない（「{title}」は、この Track が区画を手放すまで自動では始まらない）。「{title}」を先に進めるなら、画面から始めてから置く。待たせなくてよければ、前の Track から外す",
             title = other.title
         ))),
     }
@@ -337,13 +337,13 @@ pub(super) fn refuse_mutual(
 }
 
 /// 頼みの区画を書いた Track。区画がふさがっていれば、持ち主を前の Track に足して自動の開始（指示は空）を付け、その持ち主と、
-/// 足した前の Track も返す。互いに待つ形になるなら断る。
+/// 足した前の Track も返す。互いに待つ形になるか、利用者が置いた順番を逆にするなら断る。
 fn claim(
     state: &StoredState,
-    track: &Track,
+    asked: &Track,
     lanes: Option<&[String]>,
 ) -> Result<(Track, Vec<LaneHolder>, Vec<TrackId>), ApiError> {
-    let mut track = track.clone();
+    let mut track = asked.clone();
     if let Some(lanes) = lanes {
         track.lanes = lanes.to_vec();
     }
@@ -363,6 +363,20 @@ fn claim(
         prompt: None,
         started: None,
     });
+    // 利用者が「`track` が終わったら続きを始める」と決めた作業の区画を足すと、その作業は `track` を待たなくなり
+    // （[`passes_reservation`]）、続きがすぐ始まる。
+    let let_go = |other: &&Track| {
+        other.after.contains(&track.id)
+            && track_order::pending_auto(other)
+            && passes_reservation(other, &track, state)
+            && !passes_reservation(other, asked, state)
+    };
+    if let Some(other) = state.tracks.iter().find(let_go) {
+        return Err(conflict(format!(
+            "作業中の「{}」が、この Track が終わったら続きを始めることになっていて、足した区画を使っている。待ちに入れると、その順番が逆になるので、この頼みは始めず、待ちにも入れていない。足した区画を外して頼み直すか、利用者がこの Track を画面から始めるか、「{}」の前の Track（順番）を直すと進む",
+            other.title, other.title
+        )));
+    }
     let mutual = mutual_waits(state, &track);
     if !mutual.is_empty() {
         return Err(conflict(format!(
@@ -1165,6 +1179,21 @@ mod tests {
         h.service.hold_track_after(&b, &r, "続ける", &k).unwrap();
         assert_eq!(added(&h.service), ids(&[]));
         assert_eq!(saved(&h.service, "b").after, ids(&["x", "r"]));
+    }
+
+    /// ぶつかりの「待たせる」は、前から置いてある、もう待たない Track を理由に断らない（#1808）。
+    #[test]
+    fn holding_a_track_ignores_an_old_order_it_no_longer_waits_for() {
+        let h = super::super::board_sync::tests::harness();
+        let service = &h.service;
+        let mut x = track("x", 1, &["api"], 0);
+        x.column = Column::Todo;
+        let t = after(track("t", 2, &["api"], 1), &["x"]);
+        let y = track("y", 3, &["web"], 2);
+        begin(service, &[&x, &t, &y], &["t", "y"]);
+        let k = IdempotencyKey("hold".into());
+        let held = service.hold_track_after(&t.id, &y.id, "続ける", &k);
+        assert_eq!(held.unwrap().after, [x.id, y.id]);
     }
 
     /// Deck が足した分で、利用者の順番を「輪になる」と断らない。輪になった足した分は外す。
