@@ -1119,15 +1119,17 @@ impl Service {
                     (false, false) => runtime.send(id, text),
                 }
             });
+            let unknown = matches!(sent, Err(AgentError::DeliveryUnknown));
+            let sent = sent.map_err(agent_error);
+            self.mark_handed_attachments(&prepared, &sent);
             // 届いていれば利用者が進めたので、古い続きを頼まない（#1186）。
-            if matches!(sent, Err(AgentError::DeliveryUnknown)) {
+            if unknown {
                 if let Err(error) = self.user_moved(id) {
                     eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
                 }
                 return Ok((Handed::unconfirmed(), None));
             }
-            let outcome = sent.map_err(agent_error)?;
-            self.mark_attachments_sent(&prepared);
+            let outcome = sent?;
             self.pump_locked(runtime.as_mut());
             Ok((outcome.into(), None))
         })?;
