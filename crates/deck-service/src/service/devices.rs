@@ -204,7 +204,20 @@ impl Service {
         // サービスの PC でしか始められない作業は、空きを見て選ばない（#419）。
         let placed = match self.stays_on_service(primary) {
             true => self.devices.place_on_service(project, asked, &capacity),
-            false => self.devices.place(project, asked, &capacity, &prefer),
+            false => {
+                let place = || self.devices.place(project, asked, &capacity, &prefer);
+                let elsewhere = prefer
+                    .first()
+                    .is_some_and(|id| id != self.devices.service_host());
+                // 作業フォルダがもうある端末と、選んである端末は、Deck の clone より優先する。
+                match !elsewhere && self.uses_left_clone(primary) {
+                    true => match self.devices.place_on_service(project, asked, &capacity) {
+                        Err(PlaceError::NoClone(_)) => place(),
+                        placed => placed,
+                    },
+                    false => place(),
+                }
+            }
         };
         placed.map_err(|error| self.place_refusal(error))
     }

@@ -216,6 +216,15 @@ impl DeckClones {
     pub(super) fn reread(&self, id: &ProjectId) {
         lock(&self.0.reread).insert(id.clone());
     }
+
+    /// 設定のファイルの企画の `repo` で、設定に場所はなく、Deck の clone だけがサービスの PC にあるか（画面から足した企画を
+    /// 設定のファイルへ移して、`repos` を書き忘れた形）。
+    fn left_from_added(&self, repo: &RepoRef) -> bool {
+        let held = self.0.held.read().unwrap_or_else(|e| e.into_inner());
+        let kept = held.kept.iter().any(|own| same_repo(own, repo));
+        drop(held);
+        kept && self.made(repo).is_some()
+    }
 }
 
 impl Service {
@@ -255,6 +264,16 @@ impl Service {
             .prepare_clone(&request.id, request.base.as_deref())
     }
 
+    /// 作業 `target` の手元の clone が、[`DeckClones::left_from_added`] のものか。端末を選んでいなければ、空きを見ずに
+    /// サービスの PC で始める。
+    pub(super) fn uses_left_clone(&self, target: &BindingTarget) -> bool {
+        let BindingTarget::Work(work) = target else {
+            return false;
+        };
+        self.deck_clones()
+            .is_some_and(|clones| clones.left_from_added(&work.repo))
+    }
+
     /// 作業 `target` をサービスの PC で行うか。Deck が用意する clone はサービスの PC にしかなく、画面で選んだ起点の枝も
     /// ほかの端末には渡していない。
     pub(super) fn stays_on_service(&self, target: &BindingTarget) -> bool {
@@ -265,13 +284,15 @@ impl Service {
             .is_some_and(|c| c.state(&work.repo).is_some() || c.base_of(&work.repo).is_some())
     }
 
-    /// Deck が clone を用意する企画の作業なら、用意できたかを見る。
+    /// 画面から足した企画の作業なら、サービスの PC に clone があるかを見る。どの端末で動かすかを決める前に呼ぶ（別の端末に
+    /// だけある clone は、ないものとして扱うため）。
     pub(super) fn check_clone_ready(&self, target: &BindingTarget) -> Result<(), ApiError> {
         let BindingTarget::Work(work) = target else {
             return Ok(());
         };
         match self.deck_clones().and_then(|c| c.state(&work.repo)) {
-            None | Some(CloneState::Ready) => Ok(()),
+            None => self.check_has_clone(target),
+            Some(CloneState::Ready) => Ok(()),
             Some(CloneState::Failed(why)) => Err(conflict(format!(
                 "企画「{}」の手元の clone を用意できなかったので、作業を始められない。直してから、もう一度用意する: {why}",
                 work.project
@@ -285,8 +306,7 @@ impl Service {
         }
     }
 
-    /// 画面から足した企画の作業を、サービスの PC に置こうとしたときに、clone があるかを見る。設定のファイルの企画は、
-    /// 作業フォルダを用意する部品が断る。
+    /// 画面から足して clone を用意していない企画の作業を断る。設定のファイルの企画は、作業フォルダを用意する部品が断る。
     pub(super) fn check_has_clone(&self, target: &BindingTarget) -> Result<(), ApiError> {
         let (BindingTarget::Work(work), Some(registry)) = (target, self.project_registry.get())
         else {

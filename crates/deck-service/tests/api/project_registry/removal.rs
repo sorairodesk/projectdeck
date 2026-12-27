@@ -819,6 +819,16 @@ pub(super) fn register_p_with(h: &Harness, dir: &Path, cloned: &[&str], fields: 
 
 /// `dir` の `projects.json` だけで動く Deck にする。ファイルがなければ、企画 `p` は設定から消したものになる。
 pub(crate) fn register(h: &Harness, dir: &Path, cloned: &[&str]) {
+    register_with_config(h, dir, cloned, Vec::new());
+}
+
+/// [`register`] に、設定のファイルの企画 `config` を足したもの。
+pub(super) fn register_with_config(
+    h: &Harness,
+    dir: &Path,
+    cloned: &[&str],
+    config: Vec<ProjectConfig>,
+) {
     let rules = RepoRules {
         runner: Arc::new(Gh::default()),
         accounts: GhAccounts::default(),
@@ -826,7 +836,7 @@ pub(crate) fn register(h: &Harness, dir: &Path, cloned: &[&str]) {
         exclude_names: Vec::new(),
         exclude_dirs: Vec::new(),
     };
-    let registry = Registry::open(dir, Vec::new(), clone_settings(dir, cloned), rules);
+    let registry = Registry::open(dir, config, clone_settings(dir, cloned), rules);
     h.service.enable_project_registry(registry).unwrap();
 }
 

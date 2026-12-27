@@ -205,6 +205,18 @@ fn clone_settings(dir: &Path, cloned: &[&str]) -> CloneSettings {
     }
 }
 
+fn configured(name: &str, target: &str) -> ProjectConfig {
+    ProjectConfig {
+        id: id(name),
+        name: name.into(),
+        column: Column::Todo,
+        priority: None,
+        tags: vec![],
+        repos: vec![repo(target)],
+        board: None,
+    }
+}
+
 fn deck(dir: &Path) -> Deck {
     deck_with(dir, Setup::default())
 }
@@ -216,15 +228,8 @@ fn deck_with(dir: &Path, setup: Setup) -> Deck {
         .enable_api_token(ApiToken::new(&token()).unwrap())
         .unwrap();
     let gh = Gh::default();
-    let config = setup.config.iter().map(|(name, target)| ProjectConfig {
-        id: id(name),
-        name: (*name).into(),
-        column: Column::Todo,
-        priority: None,
-        tags: vec![],
-        repos: vec![repo(target)],
-        board: None,
-    });
+    let config = setup.config.iter();
+    let config = config.map(|(name, target)| configured(name, target));
     let registry = Registry::open(
         dir,
         config.collect(),

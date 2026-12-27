@@ -1,7 +1,7 @@
 //! 足した企画の手元の clone（#419）。clone を作る git の動きは `src/clones/tests.rs` で見るので、ここでは
 //! フォルダを手で置いて、できたことにする。
 
-use super::removal::{register, register_p_with};
+use super::removal::{register, register_p_with, register_with_config};
 use super::*;
 use crate::limit_move::finished;
 use crate::start_queue::{
@@ -283,6 +283,15 @@ async fn work_folders_are_made_from_the_current_clones() {
     assert_eq!(head.unwrap().trim(), "ref: refs/heads/feature/first-task");
 }
 
+/// 端末 `macbook` を、開発に使えるようにした Deck。
+async fn with_free_device() -> Harness {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    let on = SetDeviceAvailableRequest { available: true };
+    let _: Device = read(h.post("/v2/devices/macbook/available", &on).await).await;
+    h
+}
+
 /// 端末に「開発に使える」の印が立っていても、作業はサービスの PC に置く。別の端末を選んでいれば断る。
 #[tokio::test]
 async fn work_stays_on_the_pc_that_has_the_clone() {
@@ -321,6 +330,77 @@ async fn work_stays_on_the_pc_that_has_the_clone() {
             );
         }
         assert_eq!(h.launched().len(), 1);
+    }
+}
+
+/// clone が別の端末にだけある企画は、clone がないものとして扱い、その端末でも始めない。一覧の `startable` と合う（#2168）。
+#[tokio::test]
+async fn a_clone_only_on_a_device_does_not_count() {
+    let h = with_free_device().await;
+    let dir = tempfile::tempdir().unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({}));
+    let mut work = start_request(SessionRole::Work, "w1");
+    work.target = BindingTarget::Work(work_ref(1));
+    let refusal = error(h.post("/v2/sessions", &work).await, ApiErrorKind::Conflict).await;
+    assert!(
+        refusal.message.contains("手元の clone を用意していない"),
+        "{refusal:?}"
+    );
+    let startable = h.service.project_registry(None).unwrap().projects[0].startable;
+    assert_eq!((startable, h.launched().len()), (false, 0));
+}
+
+/// 設定のファイルに移して `repos` を書き忘れた企画の作業は、端末が空いていても、サービスの PC の Deck の clone から
+/// 始める。端末を選んであれば、そちらで始める（#2168）。
+#[tokio::test]
+async fn a_moved_project_without_repos_uses_the_clone_on_the_pc() {
+    for (cloned, chosen, on_device) in [
+        (true, false, false),
+        (true, true, true),
+        // Deck の clone がなければ、今までどおり空きで決める。
+        (false, false, true),
+    ] {
+        let h = with_free_device().await;
+        let dir = tempfile::tempdir().unwrap();
+        let entry = json!({"projects": [{
+            "id": "p", "name": "P", "added_at": "2026-12-22T07:00:00Z", "clone": true,
+            "repos": [{"owner": "o", "name": "r"}],
+        }]});
+        fs::write(dir.path().join(FILE), entry.to_string()).unwrap();
+        if cloned {
+            put_clone(dir.path(), "o/r");
+        }
+        register_with_config(&h, dir.path(), &[], vec![configured("p", "o/r")]);
+        if chosen {
+            let hosts = json!({"work": {"kind": "device", "data": "macbook"}});
+            let hosts: SetProjectHostsRequest = serde_json::from_value(hosts).unwrap();
+            h.service.set_project_hosts(&id("p"), hosts).unwrap();
+        }
+        let mut work = start_request(SessionRole::Work, "w1");
+        work.target = BindingTarget::Work(work_ref(1));
+        let _: SessionResponse = read(h.post("/v2/sessions", &work).await).await;
+        assert_eq!(h.launched()[0].remote.is_some(), on_device);
+    }
+}
+
+/// 設定のファイルに移した企画でも、最後に端末で動かした作業は、作業フォルダのあるその端末で続ける（#2168）。
+#[tokio::test]
+async fn work_done_on_a_device_goes_back_there() {
+    let h = with_free_device().await;
+    let mut work = start_request(SessionRole::Work, "before");
+    work.target = BindingTarget::Work(work_ref(1));
+    let _: SessionResponse = read(h.post("/v2/sessions", &work).await).await;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = json!({"projects": []});
+    fs::write(dir.path().join(FILE), entry.to_string()).unwrap();
+    put_clone(dir.path(), "o/r");
+    register_with_config(&h, dir.path(), &[], vec![configured("p", "o/r")]);
+    for (issue, on_device) in [(1, true), (2, false)] {
+        work.idempotency_key = key(&format!("after-{issue}"));
+        work.target = BindingTarget::Work(work_ref(issue));
+        let _: SessionResponse = read(h.post("/v2/sessions", &work).await).await;
+        let last = h.launched().pop().unwrap();
+        assert_eq!(last.remote.is_some(), on_device, "#{issue}");
     }
 }
 
