@@ -116,9 +116,10 @@ develop 向けの PR では、変えた crate と、それに依存する crate 
 
 - **組み立てと実行の違い：** 絞るのは、走らせる試験と、ドキュメント・WASM などの job です。`clippy` と `unit-tests` の組み立ては、いつも全部の crate を渡します（下の「変えた crate だけを組み直す」）。
 - **範囲の決め方：** 変えたファイルから crate を決め、`cargo metadata` の依存を逆にたどります。文書や Swift だけの PR では、Rust の job を回しません。`format` の中の整形・区画の表・リンク・スクリプトの試験は、いつも回します。
-- **全部を回す変更：** `Cargo.toml`・`Cargo.lock`・ツールチェーン・`.cargo/`・`.config/`・`.github/workflows/`・`.github/actions/`・このスクリプト・`target_mtime.py`。どこに関わるか分からないファイルと、差を読めないときも全部です。
+- **全部を回す変更：** `Cargo.toml`・`Cargo.lock`・ツールチェーン・`.cargo/`・`.config/`・`.github/workflows/`・`.github/actions/`・このスクリプト・`target_mtime.py`・`named_tests.py`。どこに関わるか分からないファイルと、差を読めないときも全部です。
 - **crate の外を読む試験：** `docs/lanes.md` や `schema/api/` のように、試験が crate の外のファイルを読むときは、`ci_scope.py` の `READERS` に「ファイル → 読む crate」を書きます。書き忘れると、`docs/lanes.md` のように `/` を含む道のりが文字列にそのまま出ていれば、`test_ci_scope.py` が落ちます。名前を組み立てる書き方、根の直下のファイル、`crates/` から書いたほかの crate の中は見つけられないことがあるので、`include_str!("../../…")` のように書きます。見逃しても、develop に入ったあとの全部の検査で見つかります。
 - **必須のチェック：** `format` と `test` はいつも結果を出します。`test` は、範囲を決める job が通り、「回す」と決めた job が全部通り、飛んだのが「関わらない」と決めた job だけのときに通ります。何をなぜ飛ばしたかは、実行の要約に出ます。
+- **名前で絞った試験：** `cargo test` は、当たる試験が0件でも成功で終わります。ワークフローで名前を付けて絞るときは `named_tests.py` を通し、0件なら落とします（#1228。通していないと `test_named_tests.py` が落ちます）。
 - **merge 先を main に変えたとき：** 変えただけでは CI は回り直さず、絞った結果が残ります。main に入れる前に、push するか閉じて開き直して全部を回し、`test` の要約の「範囲」が全部になっているのを確かめます。
 - **カバレッジ：** PR では測りません（同じ試験を `unit-tests` が回すため）。
 - 手元で範囲を見るには `python3 .github/scripts/ci_scope.py --files crates/deck-web/src/lib.rs` のように、変えたファイルを渡します。
