@@ -8,6 +8,8 @@
 // コマンドパレット・判断待ちの続き・bot の一時停止の欄・要素を選ぶ部品のどれも、わけと「もう一度」を
 // 出すこと。ほかの部分が動き続けること。読めるようになってから押すと、ページを読み直さずに開くこと。焦点を失わない
 // こと。切れている間に開いた画面が、つながり直すと押さなくても出ること。写真を part-missing/ に残す。
+//
+// 回線を切れるので、切れている間の上の知らせが右上の道具に重ならず、読める幅があるか（#2221）もここで見る。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -49,11 +51,12 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
   /// 画面を開く。`block` は、分けたファイルの読み込みの失敗のさせ方（"404" か "cut"。`null` なら読める）。
-  async function open(route, { block = null, theme = "dark", mobile = false } = {}) {
+  /// `before` は、開く前にページへすること。
+  async function open(route, { block = null, theme = "dark", mobile = false, width = 1280, touch = mobile, before } = {}) {
     const context = await browser.newContext({
-      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
+      viewport: mobile ? { width: 390, height: 844 } : { width, height: 900 },
       isMobile: mobile,
-      hasTouch: mobile,
+      hasTouch: touch,
       reducedMotion: "reduce",
       locale: "ja-JP",
       timezoneId: "Asia/Tokyo",
@@ -68,6 +71,7 @@ async function main() {
       now.failed += 1;
       return now.block === "404" ? at.fulfill({ status: 404, body: "" }) : at.abort("connectionreset");
     });
+    if (before) await before(page);
     await page.goto(`${base}/web/?theme=${theme}${route}`);
     await page.locator("[data-ui]").first().waitFor({ state: "attached" });
     // ページを読み直すと消える印。
@@ -138,6 +142,32 @@ async function main() {
     assert.ok(found.width > 250, `知らせの幅が ${found.width}px しかない`);
   }
 
+  /// 本文の上の知らせの場所。どれも右上の道具に重ならず、読める幅があり、間が空きすぎない。
+  async function stacked(at, names, least) {
+    const found = await at.page.evaluate(() => {
+      const box = (element) => {
+        const { left, right, top, bottom } = element.getBoundingClientRect();
+        return { left, right, top, bottom };
+      };
+      return {
+        notices: [...document.querySelectorAll("main > .notice")].map((element) => ({ text: element.innerText, ...box(element) })),
+        tools: [...document.querySelectorAll(".top button, .top a")].map(box).filter((tool) => tool.right > tool.left),
+        wide: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    assert.equal(found.notices.length, names.length, JSON.stringify(found.notices));
+    assert.ok(found.wide <= 1, `画面が横に ${found.wide}px はみ出す`);
+    found.notices.forEach((notice, index) => {
+      assert.ok(notice.text.includes(names[index]), `${index + 1}つ目が「${names[index]}」でない：${notice.text}`);
+      const hit = found.tools.some((tool) => tool.left < notice.right && tool.right > notice.left && tool.top < notice.bottom && tool.bottom > notice.top);
+      assert.equal(hit, false, `「${names[index]}」が右上の道具に重なる`);
+      assert.ok(notice.right - notice.left >= least, `「${names[index]}」の幅が ${notice.right - notice.left}px しかない`);
+      const above = found.notices[index - 1];
+      if (above) assert.ok(notice.top - above.bottom >= 0 && notice.top - above.bottom <= 12, `上の知らせとの間が ${notice.top - above.bottom}px`);
+    });
+    return found.notices;
+  }
+
   async function finish(at) {
     assert.deepEqual(at.errors, [], "例外");
     await at.context.close();
@@ -182,7 +212,8 @@ async function main() {
       await at.page.keyboard.press("Control+k");
       const notice = missing(at, ".palette");
       await told(notice);
-      await until(() => at.page.evaluate(() => document.activeElement?.closest(".palette") != null), "焦点が枠の中に入った");
+      const focused = () => until(() => at.page.evaluate(() => document.activeElement?.closest(".palette") != null), "焦点が枠の中に入った");
+      await focused();
       await at.page.keyboard.press("Escape");
       await at.page.locator(".palette").waitFor({ state: "detached" });
       await at.page.keyboard.press("Control+k");
@@ -191,6 +222,8 @@ async function main() {
       await at.page.locator(".palette").waitFor({ state: "detached" });
       await at.page.keyboard.press("Control+k");
       await told(notice);
+      // 枠が出て少しあとに、焦点が枠へ移る。その前にボタンへ移すと、押す前に焦点を取られる。
+      await focused();
       await recovers(at, notice, at.page.locator(".palette input"));
       await finish(at);
     };
@@ -273,6 +306,54 @@ async function main() {
       assert.equal(await missing(at, "main").count(), 0);
       assert.equal(await at.page.evaluate(() => window.kept), true, "ページを読み直した");
       await finish(at);
+    },
+    async "切れている間の上の知らせは、右上の道具に重ならず、押せる"() {
+      const failed = { source: "claude_code", state: "failed", message: "終了コード 1 で終わった", last_success_at: "2026-12-24T00:00:00Z" };
+      /// 応答を書き換える。切れている間は、そのまま失敗させる。
+      const rewrite = (page, pattern, change) =>
+        page.route(pattern, async (at) => {
+          const response = await at.fetch().catch(() => null);
+          if (!response) return at.abort("connectionreset");
+          return at.fulfill({ response, json: change(await response.json()) });
+        });
+      /// 取得の失敗と、bot の一時停止の帯も出す。
+      const before = async (page) => {
+        await rewrite(page, /\/v2\/state$/, (state) => ({ ...state, sources: [failed] }));
+        await rewrite(page, /\/v2\/bot-control$/, (now) => ({ ...now, phase: "paused", since: "2026-12-24T00:00:00Z" }));
+      };
+      const narrow = { theme: "dark", width: 800 };
+      for (const { name, pane, ...look } of [
+        ...LOOKS,
+        { name: "bot-dark", theme: "dark", pane: true },
+        { name: "narrow-dark", ...narrow },
+        { name: "tablet-dark", ...narrow, touch: true },
+      ]) {
+        for (const others of [[], ["Claude Code の取得", "bot "]]) {
+          const at = await open(`#/projects/${PROJECT}`, { ...look, before: others.length ? before : undefined });
+          const offline = at.page.locator("main > .notice", { hasText: "オフライン：サービスに届きません。" });
+          await at.page.locator('main [data-ui="works-head"]').waitFor();
+          assert.equal(await at.page.evaluate(() => matchMedia("(pointer: coarse)").matches), Boolean(look.mobile || look.touch), "指で触る画面か");
+          // 広い画面で bot の欄を開くと、道具は欄の左へ動く。
+          if (pane && !(await at.page.locator(".works-split.bot-open").count())) await at.page.locator('[data-ui="works-bot"]').click();
+          if (pane) await at.page.locator(".works-split.bot-open:not(.three-panes)").waitFor();
+          await until(async () => (await at.page.locator("main > .notice").count()) === others.length, "ほかの知らせが出た");
+          await at.page.waitForTimeout(1_000);
+          await stacked(at, others, look.mobile ? 280 : 200);
+          line.cut();
+          await offline.waitFor();
+          await at.page.waitForTimeout(500);
+          const [first] = await stacked(at, ["オフライン", ...others], 280);
+          // 指で触る画面では、道具の押せる範囲（44px）にも重ならない。
+          if (look.mobile || look.touch) assert.ok(first.top >= 60, `いちばん上の知らせが ${first.top}px から始まる`);
+          // 何にも隠れずに押せる（押すところまで確かめ、押しはしない）。
+          await offline.getByRole("button", { name: "今すぐつなぐ" }).click({ trial: true });
+          await at.page.locator(".top .link-state.offline").click({ trial: true });
+          await shot(at, `offline-${others.length + 1}-${name}`);
+          line.join();
+          await offline.waitFor({ state: "detached" });
+          await finish(at);
+        }
+      }
     },
     async "写真"() {
       for (const { name, theme, mobile = false } of LOOKS) {

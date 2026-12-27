@@ -33,6 +33,11 @@
   .deck-nav { display: none; }
   .shell-main { padding-bottom: calc(var(--size-icon-lg) + var(--space-6) + env(safe-area-inset-bottom)); }
   main { padding: var(--space-4) var(--space-5); }
+  /* 上の知らせ（オフライン、取得の失敗、bot の一時停止とおやすみモードの帯など）。右上の道具の左に残る幅では数文字
+     ごとに折れるので、道具の下から幅いっぱいに置く。道具の分を空けるのは、いちばん上の1つだけ（#2221） */
+  main > .notice { margin-right: 0; }
+  main > .notice:first-child { margin-top: var(--below-tools); }
+  main > .notice ~ .part-missing, main > .notice ~ .with-rail .rail-main > .part-missing { margin-top: 0; }
   .tab-bar {
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));
