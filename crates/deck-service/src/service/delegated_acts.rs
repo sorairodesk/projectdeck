@@ -298,8 +298,9 @@ impl Service {
         };
         let before = {
             let mut queue = lock(&self.start_queue);
-            // 枠切れで止まった別の Issue の作業の待ちは、これに代わらない（#1719）。
-            let beside = queue.moves_other(track, work);
+            // 同じ Track の別の Issue の作業の待ちは、これが始まっても代わらない（#1719・#1848）。これが順番待ちに入って
+            // 替わるときは、印も一緒に消える（`StartQueue::push`）。
+            let beside = queue.waits_other(track, work);
             (!beside).then(|| queue.set_unasked(track, None)).flatten()
         };
         let result = run();

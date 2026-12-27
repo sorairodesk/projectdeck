@@ -374,9 +374,7 @@ impl Service {
 
     /// 許しのない自動の開始を待つ間に、同じ作業が別に始まっていれば（利用者が画面から始めたなど）、済んだことにする。
     fn settle_begun(&self, state: &StoredState, held: &Held) -> Result<bool, StoreError> {
-        let since = lock(&self.start_waits)
-            .wait(&held.track)
-            .map(|wait| wait.since);
+        let since = lock(&self.start_waits).auto_since(&held.track);
         let Some(since) = since else {
             return Ok(false);
         };

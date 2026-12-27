@@ -488,6 +488,291 @@ async fn another_issue_of_the_track_does_not_end_the_wait() {
     assert!(shown(&h).await.waits.is_empty());
 }
 
+/// ホストの空きを待つ #3 は、同じ Track の #1 が始まっても、始められなくても消えない（#1848）。Issue に紐づかない会話が
+/// 始まったら、どの Issue も進め得るので、今までどおり外す。
+#[tokio::test]
+async fn another_issue_of_the_track_does_not_end_the_wait_for_the_host() {
+    for case in ["bot", "bot が失敗", "利用者", "Track だけ"] {
+        let (h, app) = one_slot(None).await;
+        let track = two_issues(&h).await;
+        let holder = started_session(&start(&h, &app, 2).await);
+        put_state(&h, &holder, SessionState::Working);
+        let held = start_issue(&app, &track, 3, "opus").await;
+        assert_eq!(held["status"], "waiting", "{held}");
+        let since = shown(&h).await.waits[0].since;
+        mode(&h, ApprovalMode::Manual, "manual").await;
+        look(&h, 1);
+        let ask = asks(&h).await.remove(0);
+        put_state(&h, &holder, SessionState::Idle);
+        if case.starts_with("bot") {
+            let other = start_issue(&app, &track, 1, "opus").await;
+            let id = AttentionId(other["attention"].as_str().unwrap().into());
+            h.runtime.0.lock().unwrap().fake.fail_start = case == "bot が失敗";
+            let given = answer(&h, &id, allow(), "allow").await;
+            assert_eq!(given.status().is_success(), case == "bot", "{case}");
+            h.runtime.0.lock().unwrap().fake.fail_start = false;
+        } else {
+            let target = match case {
+                "利用者" => BindingTarget::Work(work_ref(1)),
+                _ => BindingTarget::Track(track.clone()),
+            };
+            let request = StartSessionRequest {
+                target,
+                ..start_request(SessionRole::Work, "by-user")
+            };
+            let _: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+        }
+        look(&h, 2);
+        let open: Vec<_> = asks(&h).await.into_iter().map(|item| item.id).collect();
+        let waits = shown(&h).await.waits;
+        if case == "Track だけ" {
+            assert!(open.is_empty() && waits.is_empty(), "{case}");
+            continue;
+        }
+        assert_eq!(open, std::slice::from_ref(&ask.id), "{case}");
+        assert_eq!((waits.len(), waits[0].since), (1, since), "{case}");
+        assert_eq!(waits[0].issue, "o/r#3");
+        let ids = h.launched().into_iter().filter_map(|spec| spec.session_id);
+        for id in ids {
+            put_state(&h, &id.0, SessionState::Idle);
+        }
+        let yes = answer(&h, &ask.id, pick(0), "yes").await;
+        assert!(yes.status().is_success());
+        look(&h, 13);
+        assert_eq!(starts(&h, "#3 を実装する").len(), 1, "{case}");
+        assert!(shown(&h).await.waits.is_empty(), "{case}");
+    }
+}
+
+/// 区画 `tracks` を持つ #2 が動いている間に、#3 が順番待ちに、#1 が区画の待ちに入った Track。#2 の会話も返す。
+async fn both_wait() -> (Harness, TrackId, String) {
+    let (h, app) = one_slot(None).await;
+    let track = two_issues(&h).await;
+    let holder = started_session(&Waits::ask(&h, &app, Place::Lane, 2).await);
+    put_state(&h, &holder, SessionState::Working);
+    let held = start_issue(&app, &track, 3, "opus").await;
+    assert_eq!(held["reason"], "host", "{held}");
+    h.advance(30);
+    lane_ask(&app, &track, "#1 を実装する").await;
+    look(&h, 2);
+    assert_eq!(waiting_issues(&h).await, ["o/r#1", "o/r#3"]);
+    (h, track, holder)
+}
+
+/// #1 を始める頼みが、区画の待ちに入る。
+async fn lane_ask(app: &Router, track: &TrackId, prompt: &str) {
+    let args = json!({ "track": track, "repo": "o/r", "issue": 1, "prompt": prompt,
+                       "lanes": ["tracks"] });
+    let (is_error, text) = tool(app, "project-p", "start_track_session", args).await;
+    assert!(!is_error && text.contains("waiting"), "{text}");
+}
+
+async fn waiting_issues(h: &Harness) -> Vec<String> {
+    let waits = shown(h).await.waits.into_iter();
+    let mut waits: Vec<_> = waits.map(|w| w.issue).collect();
+    waits.sort();
+    waits
+}
+
+/// #3 が順番を待つ間に、#1 の頼みが区画の待ちに入っても、どちらも残り、どちらも届く。
+#[tokio::test]
+async fn the_wait_for_the_host_and_for_the_lane_stay_side_by_side() {
+    let (h, track, holder) = both_wait().await;
+    // 同じ設定を画面で保存し直しても、#3 は残る。
+    let again = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 2).await)],
+        auto_start: true,
+        prompt: Some("#1 を実装する".into()),
+        idempotency_key: key("again"),
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}/after"), &again).await).await;
+    look(&h, 1);
+    assert_eq!(waiting_issues(&h).await, ["o/r#1", "o/r#3"]);
+    put_state(&h, &holder, SessionState::Idle);
+    move_to(&h, 2, Column::Done, "done-2").await;
+    look(&h, 1);
+    let begun = starts(&h, "#3 を実装する");
+    assert_eq!(begun.len(), 1);
+    let begun = begun[0].session_id.clone().unwrap();
+    put_state(&h, &begun.0, SessionState::Idle);
+    look(&h, 13);
+    let told = crate::limit_move::sent_to(&h, &begun, "#1 を実装する");
+    assert_eq!(told + starts(&h, "#1 を実装する").len(), 1);
+    assert!(shown(&h).await.waits.is_empty());
+}
+
+/// 聞かれて答えのない #3 は、許可した #1 を止めない。#1 をやめても、#3 の待ち始めは変わらない（#1848）。
+#[tokio::test]
+async fn the_answer_to_one_issue_does_not_touch_the_other() {
+    for yes in [true, false] {
+        let (h, _track, holder) = both_wait().await;
+        put_state(&h, &holder, SessionState::Idle);
+        look(&h, 1);
+        let label = badge(&h, 1).await.unwrap();
+        assert!(
+            !label.contains("ホスト"),
+            "空いているのは区画でない: {label}"
+        );
+        mode(&h, ApprovalMode::Manual, "manual").await;
+        look(&h, 1);
+        let find = |waits: Vec<WaitingStart>, issue: &str| {
+            waits
+                .into_iter()
+                .find(|w| w.issue == issue)
+                .map(|w| w.since)
+        };
+        let since = find(shown(&h).await.waits, "o/r#3").unwrap();
+        let open = asks(&h).await;
+        let one = open.iter().find(|a| a.work == Some(work_ref(1))).unwrap();
+        let answered = answer(&h, &one.id, pick(u32::from(!yes)), "one").await;
+        assert!(answered.status().is_success());
+        if yes {
+            move_to(&h, 2, Column::Done, "done-2").await;
+        }
+        look(&h, 2);
+        assert_eq!(starts(&h, "#1 を実装する").len(), usize::from(yes));
+        assert!(starts(&h, "#3 を実装する").is_empty());
+        assert_eq!(waiting_issues(&h).await, ["o/r#3"]);
+        assert_eq!(find(shown(&h).await.waits, "o/r#3"), Some(since), "{yes}");
+        assert_eq!(asks(&h).await.len(), 1);
+    }
+}
+
+/// 同じ Track の別の Issue の作業が先に始まっても、聞かずに受けた頼みの記録は待ちのまま残り、始まったら始まったと残る。
+/// 先に始まった作業の、次の段の頼みは、前の会話で済んだことにしない（#1848）。
+#[tokio::test]
+async fn the_records_of_two_issues_are_kept_apart() {
+    let (h, app) = one_slot(None).await;
+    let track = two_issues(&h).await;
+    let holder = started_session(&Waits::ask(&h, &app, Place::Lane, 2).await);
+    put_state(&h, &holder, SessionState::Working);
+    let held = start_issue(&app, &track, 3, "opus").await;
+    assert_eq!(held["status"], "waiting", "{held}");
+    let state_of = async || {
+        let acts = shown(&h).await.acts.into_iter();
+        let mut acts = acts.filter(|act| act.target.issues == ["o/r#3"]);
+        acts.next().unwrap().state
+    };
+    assert_eq!(state_of().await, ActState::Waiting);
+    h.advance(5);
+    put_state(&h, &holder, SessionState::Idle);
+    let first = started_session(&start_issue(&app, &track, 1, "opus").await);
+    assert_eq!(state_of().await, ActState::Waiting);
+    put_state(&h, &first, SessionState::Idle);
+    put_state(&h, &holder, SessionState::Working);
+    h.advance(60);
+    lane_ask(&app, &track, "#1 の次の段").await;
+    mode(&h, ApprovalMode::Manual, "manual").await;
+    look(&h, 2);
+    assert_eq!(waiting_issues(&h).await, ["o/r#1", "o/r#3"]);
+    assert_eq!(asks(&h).await.len(), 2);
+
+    mode(&h, ApprovalMode::Auto, "auto-2").await;
+    put_state(&h, &holder, SessionState::Idle);
+    move_to(&h, 2, Column::Done, "done-2").await;
+    look(&h, 1);
+    look(&h, 13);
+    assert_eq!(starts(&h, "#3 を実装する").len(), 1);
+    assert_eq!(state_of().await, ActState::Started);
+}
+
+/// 待っている作業の指示を画面で直しても、頼まれた Issue で始まる（#1848）。
+#[tokio::test]
+async fn editing_the_instruction_keeps_the_issue() {
+    let (h, _app, track) = third_issue_waits().await;
+    let edited = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 2).await)],
+        auto_start: true,
+        prompt: Some("#3 を小さく直す".into()),
+        idempotency_key: key("edit"),
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}/after"), &edited).await).await;
+    assert_eq!(shown(&h).await.waits[0].issue, "o/r#3");
+    move_to(&h, 2, Column::Done, "done-2").await;
+    look(&h, 2);
+    assert_eq!(starts(&h, "#3 を小さく直す").len(), 1);
+    let bindings = h.state().await.bindings;
+    let bound = |issue| {
+        let target = BindingTarget::Work(work_ref(issue));
+        bindings.iter().filter(|b| b.target == target).count()
+    };
+    assert_eq!((bound(3), bound(1)), (1, 0));
+}
+
+/// 順番待ちの1件ずつの許可も、Done に入れるか採用を外してから戻すと切れる（#1848）。
+#[tokio::test]
+async fn leaving_the_adopted_columns_ends_the_approval_of_queued_work() {
+    for column in [Column::Done, Column::Idea] {
+        for paused in [false, true] {
+            let waits = Waits::at(Place::Host).await;
+            let h = &waits.h;
+            mode(h, ApprovalMode::Manual, "manual").await;
+            let asked = waits.ask_again().await;
+            let id = AttentionId(asked["attention"].as_str().unwrap().into());
+            assert!(answer(h, &id, allow(), "allow").await.status().is_success());
+            look(h, 1);
+            assert!(asks(h).await.is_empty());
+            if paused {
+                pause_bot(h);
+            }
+            move_to(h, 2, column, "away").await;
+            move_to(h, 2, Column::Todo, "back").await;
+            waits.free().await;
+            if paused {
+                resume_bot(h);
+            }
+            look(h, 2);
+            assert_eq!(waits.started(), 0, "{column:?} {paused}");
+            waits.only_ask().await;
+        }
+    }
+}
+
+/// だれが付けたかの控えがない自動の開始（ラベルから付いたものなど）は、別の Issue の頼みでは済まない（#1848）。
+#[tokio::test]
+async fn an_unmarked_automatic_start_outlives_an_ask_for_another_issue() {
+    for issue in [1, 3] {
+        let (h, app) = open_queue(devices()).await;
+        monitor(&h, ROOMY);
+        let id = two_issues(&h).await;
+        let mut track = card_of(&h.state().await, 1).track;
+        track.after = vec![TrackId(track_id(&h, 2).await)];
+        track.auto_start = Some(AutoStart {
+            prompt: Some("印のない指示".into()),
+            started: None,
+        });
+        h.emit(vec![DeckEvent::TrackUpdated(track)]);
+        move_to(&h, 2, Column::Done, "done-2").await;
+        let begun = start_issue(&app, &id, issue, "opus").await;
+        let begun = started_session(&begun);
+        put_state(&h, &begun, SessionState::Idle);
+        look(&h, 2);
+        let told = crate::limit_move::sent_to(&h, &SessionId(begun), "印のない指示");
+        assert_eq!(told, usize::from(issue == 3), "#{issue}");
+    }
+}
+
+/// 利用者が始めてすぐ失敗した会話は、待っている作業が始まったものとは数えない。
+#[tokio::test]
+async fn work_that_failed_at_once_does_not_end_the_ask() {
+    for place in [Place::Host, Place::Lane] {
+        let waits = Waits::at(place).await;
+        let h = &waits.h;
+        mode(h, ApprovalMode::Manual, "manual").await;
+        look(h, 1);
+        let ask = waits.only_ask().await;
+        put_state(h, &waits.first, SessionState::Idle);
+        let request = StartSessionRequest {
+            target: BindingTarget::Work(work_ref(2)),
+            ..start_request(SessionRole::Work, "by-user")
+        };
+        let by_user: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+        put_state(h, &by_user.session.id.0, SessionState::Failed);
+        look(h, 2);
+        assert_eq!(waits.only_ask().await.id, ask.id, "{place:?}");
+    }
+}
+
 /// 利用者が画面で順番だけを保存し直しても、頼まれた Issue で始まる。
 #[tokio::test]
 async fn saving_the_order_again_keeps_the_issue() {
@@ -518,6 +803,43 @@ async fn saving_the_order_again_keeps_the_issue() {
         state.bindings.iter().filter(|b| b.target == target).count()
     };
     assert_eq!((bound(3), bound(1)), (1, 0));
+}
+
+/// 利用者が前の Track を待たせたら、その Track の別の Issue の、枠切れで止まった会話の続きも、次のアカウントで始めない。
+/// 別の Issue の頼みは、待たせていないので始まる（#1848）。
+#[tokio::test]
+async fn waiting_for_another_track_holds_the_continuation_of_any_issue() {
+    for issue in [1, 3] {
+        for again in [false, true] {
+            let (h, app) = deck_with(TEAM_FIRST, 1, None).await;
+            let track = two_issues(&h).await;
+            let first = started_session(&start_issue(&app, &track, issue, "opus").await);
+            stop_by_limit(&h, &SessionId(first), "t1");
+            if again {
+                // 続きではなく、bot の頼みとして並べる。
+                let opus = limit(&h, RateLimitKind::Opus, 60);
+                h.service
+                    .note_claude_account_limit(None, &HostId(HERE.into()), opus);
+                let held = start_issue(&app, &track, issue, "opus").await;
+                assert_eq!(held["status"], "waiting", "{held}");
+            }
+            let after = SetTrackAfterRequest {
+                after: vec![TrackId(track_id(&h, 2).await)],
+                auto_start: true,
+                prompt: Some("#2 のあとで".into()),
+                idempotency_key: key("after"),
+            };
+            let _: Track = read(h.post(&format!("/v2/tracks/{track}/after"), &after).await).await;
+            h.advance(70);
+            look(&h, 3);
+            let begun = if again && issue == 3 { 2 } else { 1 };
+            assert_eq!(
+                crate::limit_move::starts(&h).len(),
+                begun,
+                "#{issue} {again}"
+            );
+        }
+    }
 }
 
 /// 利用枠が切れて止まった作業の続きは、「手動」でも聞かずに次のアカウントで続ける。bot が頼み直して待っているものは
