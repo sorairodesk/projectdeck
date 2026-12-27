@@ -20,6 +20,7 @@ use deck_store::{StoreError, StoredState};
 use super::bot_control::gate::BotTarget;
 use super::claude_account::UsageSeat;
 use super::executor_guard::is_guard_refusal;
+use super::pressure::PressureHolds;
 use super::start_gate::start_order;
 use super::start_log::{StartEvent, StartVia};
 use super::start_queue::START_AT_ONCE;
@@ -38,6 +39,8 @@ pub(super) struct Round {
     waits: Vec<(TrackId, ProjectId, StartWait)>,
     /// 最後に読んだ状態と、その版。待っている件数だけ保存の全体を読まないよう、版が進むまで使い回す。
     state: Option<(i64, Arc<StoredState>)>,
+    /// 判断待ちの段階で止める企画（#783）。最初に要るときに1度だけ作る。
+    pressure: Option<PressureHolds>,
 }
 
 impl Round {
@@ -224,6 +227,23 @@ impl Service {
         let state = Arc::new(inner.store.state()?);
         round.state = Some((rev, state.clone()));
         Ok(state)
+    }
+
+    /// 判断待ちの段階のために、この回は `project` の優先度 `priority` の作業を始めないか（#783）。
+    pub(super) fn held_by_pressure(
+        &self,
+        round: &mut Round,
+        state: &StoredState,
+        project: &ProjectId,
+        priority: Option<Priority>,
+    ) -> Result<bool, StoreError> {
+        let holds = match round.pressure.take() {
+            Some(holds) => holds,
+            None => self.pressure_holds_of(state)?,
+        };
+        let held = holds.held(project, priority).is_some();
+        round.pressure = Some(holds);
+        Ok(held)
     }
 
     /// 書いた Track の列を、許可の印と順番待ちに伝える。見回りの間が空いても（bot の停止中など）、採用の列に入って

@@ -1002,7 +1002,17 @@ impl Service {
         // 区画がふさがっていれば、順番より先に、区画の待ちにする。
         let in_line = track_of(&state, track)
             .filter(|t| moved_from.is_none() && !lane_lock::busy(&state, t, lanes.as_deref()));
-        let ahead = in_line.and_then(|t| self.ahead_of(&state, t));
+        // 判断待ちの段階で止める企画（#783）。利用者がその場で許可した頼みは、画面から始めるのと同じに扱う。
+        let pressed = match in_line.filter(|_| allowed != Some(AllowedBy::User)) {
+            Some(t) => self.pressure_holds_of(&state)?.held(&t.project, t.priority),
+            None => None,
+        };
+        let ahead = match pressed {
+            Some(message) => Some((StartWait::Attention, message)),
+            None => in_line
+                .and_then(|t| self.ahead_of(&state, t))
+                .map(|reason| (reason, "同じ企画で、先に並んでいる作業が空きを待っている")),
+        };
         let usage_ahead = in_line.map_or_else(Vec::new, |t| self.usage_ahead(&state, t));
         let mut unsent = None;
         let mut asked = write.clone();
@@ -1019,10 +1029,7 @@ impl Service {
             unsent = Some(from).filter(|from| self.limit_move_unsent(from));
         }
         let (result, reason) = match ahead {
-            Some(reason) => {
-                let error = conflict("同じ企画で、先に並んでいる作業が空きを待っている");
-                (Err(error), Some(reason))
-            }
+            Some((reason, message)) => (Err(conflict(message)), Some(reason)),
             None => {
                 let result =
                     self.process_dot_write_after(runtime, &asked, requester, allowed, &usage_ahead);
@@ -1036,7 +1043,10 @@ impl Service {
             Err(error) if is_put_off(&error.message) => Err(error),
             Err(error)
                 if let Some(
-                    reason @ (StartWait::Host | StartWait::ProjectCap | StartWait::Usage),
+                    reason @ (StartWait::Host
+                    | StartWait::ProjectCap
+                    | StartWait::Usage
+                    | StartWait::Attention),
                 ) = reason =>
             {
                 let state = lock(&self.inner).store.state()?;
@@ -1310,7 +1320,11 @@ impl Service {
             round.wait(id, project, StartWait::Failures);
             return Ok(());
         }
-        if attention_held(&state).contains_key(project) {
+        // 段階（#783）は新しい作業だけを止め、枠切れで止まった会話の続きは止めない。
+        let priority = track_of(&state, id).and_then(|track| track.priority);
+        if attention_held(&state).contains_key(project)
+            || (from.is_none() && self.held_by_pressure(round, &state, project, priority)?)
+        {
             round.wait(id, project, StartWait::Attention);
             return Ok(());
         }

@@ -23,7 +23,7 @@ pub(crate) async fn stats(h: &Harness) -> StartStats {
     read(h.get(START_STATS_PATH).await).await
 }
 
-async fn priority(h: &Harness, issue: u32, priority: Priority) {
+pub(crate) async fn priority(h: &Harness, issue: u32, priority: Priority) {
     let mut track = card_of(&h.state().await, issue).track;
     track.priority = Some(priority);
     h.emit(vec![DeckEvent::TrackUpdated(track)]);

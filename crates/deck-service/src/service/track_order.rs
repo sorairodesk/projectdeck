@@ -623,10 +623,11 @@ impl Service {
             Plan::Fail(_) => None,
         };
         // 失敗が続いて止めている Track も始めない（#1052）。判断待ちが多い企画は、下回った次の回に始める。
-        let attention = || attention_held(&state).contains_key(&track.project);
+        let attention = attention_held(&state).contains_key(&track.project)
+            || self.held_by_pressure(round, &state, &track.project, track.priority)?;
         let hold = gate
             .or_else(|| self.track_stopped(id).then_some(StartWait::Failures))
-            .or_else(|| attention().then_some(StartWait::Attention));
+            .or_else(|| attention.then_some(StartWait::Attention));
         let attempt = match hold {
             Some(wait) => Attempt::Wait(wait),
             None => self.auto_start(runtime, round, &state, track, plan)?,

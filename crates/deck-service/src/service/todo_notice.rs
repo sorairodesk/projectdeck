@@ -41,6 +41,8 @@
 //!   計測の結果を採るか（#205）は数えない。
 //! - 止めたら、その企画の dot に1回だけ、止めた理由（開いている数と上限）と戻る条件を知らせる。止めている
 //!   企画は `todo_notices.json` の `held` に、止めた時刻・数・知らせた時刻を残す。
+//! - 段階の `enforce` を選んだ企画では（#783、`pressure.rs`）、上限に届く前でも、L2 で P3・P4 の Track を、L3 で全部の
+//!   Track を知らせない。L3 は、上限を下回っても、解除値まで減るまで続く。
 //! - 上限を下回ったら戻す（上限を上げて下回ったときも同じ）。dot に止めたことを知らせていれば、次の
 //!   Todo の知らせの頭に、戻したことを書く。
 
@@ -492,11 +494,13 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
-        let waiting = self.waiting_todo(&state);
+        let mut waiting = self.waiting_todo(&state);
         // 未解決の件数は1回だけ数え、新ポリシーの段の更新と、旧い開始ゲートの両方で使う。
         let counts = open_attention_by_project(&state);
-        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。ここでの旧い開始ゲートの判定は変えない。
+        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。旧い開始ゲートの判定は変えない。
         self.tick_pressure_locked(&state, &counts, now);
+        let pressure =
+            self.pressure_holds(&state, |project| counts.get(project).copied().unwrap_or(0))?;
         let limit_of = |project: &ProjectId| hold_limit(&state, project);
         let held: BTreeMap<&ProjectId, usize> = counts
             .iter()
@@ -511,6 +515,10 @@ impl Service {
                 .filter(|(_, wait)| wait.is_none())
                 .map(|(track, _)| &track.project),
         );
+        // 段階で止める Track は知らせない（#783）。知らせた印は付けないので、減れば次の回に知らせる。
+        for (project, list) in &mut waiting {
+            list.retain(|t| pressure.held(project, t.priority).is_none());
+        }
         let queued = lock(&self.start_queue).count_by_dot();
         let go_ahead = self.devices.go_ahead();
         let dots: HashSet<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
