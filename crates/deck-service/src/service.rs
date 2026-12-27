@@ -1586,7 +1586,7 @@ impl Service {
         // 一時停止で止まった作業を、dot に「中断した」と知らせる前に記録する（#1237）。
         let counted = self.note_pauses(runtime, &events);
         // 利用枠が切れて止まった作業を、次のアカウントへ回す（#683）。
-        self.note_limit_stops(&limits, &events);
+        self.note_limit_stops(runtime, &limits, &events);
         // dot が始めた作業の節目を、その dot に知らせる。
         self.notify_dot_workers(runtime, &events, counted);
     }
@@ -1903,12 +1903,7 @@ impl Service {
         runtime.finish_closing();
         // 直前までの出来事を先に記録して、終わったターンを途中と数えない。
         self.pump_locked(runtime.as_mut());
-        {
-            // PR の節目を dot に積んでいる途中なら、積み終わるのを待つ（下の `keep_dot_results` で移すため）。
-            // `gh` を読んでいる間は持たない鍵なので、待つのは短い（#875）。
-            let _telling = lock(&self.pr_notices);
-            self.stopping.store(true, Ordering::SeqCst);
-        }
+        self.stopping.store(true, Ordering::SeqCst);
         // 閉じると終わった記録になるので、ターンの途中だったものを先に残す（次の起動で続きを頼むか、dot に知らせる）。
         let held = held_sessions(runtime.as_ref());
         self.record_paused_on_stop(runtime.as_ref(), &held);

@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 
 use deck_api::RepoRef;
-use deck_sources::MergeQueueGitHub;
+use deck_sources::{MergeQueueGitHub, SourceError};
 
 /// レビューの記録の文で、表が始まる印。知らせの文からはこれより後ろを外す。
 pub(crate) const SECTION: &str = "［テストの対応］";
@@ -23,6 +23,8 @@ pub(crate) const SECTION: &str = "［テストの対応］";
 const MAX_ROWS: usize = 40;
 /// 中身を読む（同じファイルの中のテストを探す）ファイルの上限。
 const MAX_READS: usize = 30;
+/// 読めなかったわけの長さの上限（文字）。`gh api …/git/trees/<sha>?recursive=1: ` の頭だけで 110 字ほどある。
+const WHY_CHARS: usize = 240;
 
 /// 差分で変えたファイル1つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,10 +152,12 @@ enum Cover {
     Existing(Vec<String>),
     /// 見つからない。
     Missing,
+    /// 置き場所では見つからず、ファイルの中身も見ていない（読めなかったか、[`MAX_READS`] を超えた）。
+    Unread,
 }
 
 /// 表を作る。本体のファイルを変えていなければ `None`。`inline` は、そのファイルの中に
-/// テストがあるか（読めなければ `None`）。
+/// テストがあるか（読んでいなければ `None`）。
 fn build(
     changed: &[Changed],
     paths: &[String],
@@ -187,13 +191,16 @@ fn build(
             .filter(|t| is_test(t) && tests_source(&source.path, t))
             .map(|t| format!("`{t}`"))
             .collect();
-        if inline(&source.path) == Some(true) {
+        let inside = inline(&source.path);
+        if inside == Some(true) {
             found.insert("同じファイルの中".into());
         }
-        match found.is_empty() {
-            true => rows.push((&source.path, Cover::Missing)),
-            false => rows.push((&source.path, Cover::Existing(found.into_iter().collect()))),
-        }
+        let cover = match (found.is_empty(), inside) {
+            (false, _) => Cover::Existing(found.into_iter().collect()),
+            (true, None) => Cover::Unread,
+            (true, Some(_)) => Cover::Missing,
+        };
+        rows.push((&source.path, cover));
     }
     let group = |title: &str, pick: &dyn Fn(&Cover) -> Option<String>| -> Option<String> {
         let lines: Vec<String> = rows
@@ -219,6 +226,10 @@ fn build(
         group("テストが見つからない", &|c| {
             matches!(c, Cover::Missing).then(String::new)
         }),
+        group(
+            "テストがあるか確かめられなかった（ファイルの中身を読んでいない）",
+            &|c| matches!(c, Cover::Unread).then(String::new),
+        ),
     ]
     .into_iter()
     .flatten()
@@ -234,16 +245,24 @@ fn build(
     ))
 }
 
-/// PR の差分と head のファイルから表を作る。ファイルの一覧を読めなければ作らない（レビューは止めない）。
+/// 読めなかったわけを、記録に出す1行にする。
+pub(super) fn why(error: &SourceError) -> String {
+    let text = crate::redact::redacted_note(&error.to_string());
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    super::notices::clip(&line, WHY_CHARS)
+}
+
+/// PR の差分と head のファイルから表を作る。ファイルの一覧を読めなければ作らず、記録に残す説明を `Err` で
+/// 返す（レビューは止めない。#2155）。
 pub(crate) fn table(
     github: &dyn MergeQueueGitHub,
     repo: &RepoRef,
     head_sha: &str,
     diff: &str,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let changed = changed_files(diff);
     if !changed.iter().any(|c| is_source(&c.path)) {
-        return None;
+        return Ok(None);
     }
     let paths = match github.file_paths(repo, head_sha) {
         Ok(paths) => paths,
@@ -252,21 +271,33 @@ pub(crate) fn table(
                 "deck-service: {}/{} の {head_sha} のファイルの一覧を読めず、テストの対応表を作らなかった: {error}",
                 repo.owner, repo.name
             );
-            return None;
+            return Err(format!(
+                "{SECTION}確かめられなかった。ファイルの一覧を読めなかった（{}）",
+                why(&error)
+            ));
         }
     };
     let reads = std::cell::Cell::new(0usize);
     let inline = |path: &str| -> Option<bool> {
-        if !path.ends_with(".rs") || reads.get() >= MAX_READS {
+        if !path.ends_with(".rs") {
+            return Some(false);
+        }
+        if reads.get() >= MAX_READS {
             return None;
         }
         reads.set(reads.get() + 1);
         match github.file_text(repo, path, head_sha) {
-            Ok(text) => text.map(|t| t.contains("#[cfg(test)]")),
-            Err(_) => None,
+            Ok(text) => Some(text.is_some_and(|t| t.contains("#[cfg(test)]"))),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: {}/{} の {head_sha} の {path} を読めず、テストがあるか確かめられなかった: {error}",
+                    repo.owner, repo.name
+                );
+                None
+            }
         }
     };
-    build(&changed, &paths, &inline)
+    Ok(build(&changed, &paths, &inline))
 }
 
 /// 表に「テストが見つからない」本体のファイルがあるか。
@@ -311,6 +342,17 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn the_reason_keeps_the_answer_of_github_in_one_line() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let error = SourceError::Failed(format!(
+            "gh api repos/example-owner/example-repository/git/trees/{sha}?recursive=1: \
+             gh: Server Error\n(HTTP 502)"
+        ));
+        let line = why(&error);
+        assert!(line.ends_with("gh: Server Error (HTTP 502)"), "{line}");
     }
 
     #[test]
@@ -379,11 +421,20 @@ mod tests {
              - `crates/s/src/plain.rs`（同じファイルの中）"
         );
         let missing = changed_files(&diff(&[("crates/s/src/new.rs", "fn e() {}")]));
-        let text = build(&missing, &[], &|_| None).unwrap();
+        let text = build(&missing, &[], &|_| Some(false)).unwrap();
         assert!(
             text.ends_with("テストが見つからない:\n- `crates/s/src/new.rs`"),
             "{text}"
         );
+        // 中身を読めなければ、「見つからない」と言わない（テストの案も聞かない）。
+        let text_unread = build(&missing, &[], &|_| None).unwrap();
+        assert!(
+            text_unread.ends_with(
+                "テストがあるか確かめられなかった（ファイルの中身を読んでいない）:\n- `crates/s/src/new.rs`"
+            ),
+            "{text_unread}"
+        );
+        assert!(has_missing(&text) && !has_missing(&text_unread));
         let docs = changed_files(&diff(&[("docs/x.md", "words")]));
         assert_eq!(build(&docs, &[], &|_| None), None);
         assert_eq!(without_table(&format!("直す点\n\n{text}")), "直す点");

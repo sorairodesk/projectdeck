@@ -27,7 +27,7 @@ import sys
 from dataclasses import dataclass
 
 # これが変わったら全部を回す。
-ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py", ".github/scripts/target_mtime.py"}
+ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py", ".github/scripts/target_mtime.py", ".github/scripts/named_tests.py"}
 ALL_PREFIXES = (".cargo/", ".config/", ".github/workflows/", ".github/actions/")
 # crate の外で、crate の試験（かビルド）が読むファイルと、読む crate。
 READERS: dict[str, tuple[str, ...]] = {
