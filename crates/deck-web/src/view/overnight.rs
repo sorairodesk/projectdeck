@@ -15,7 +15,7 @@ use crate::client;
 use crate::overnight::{self, DEFAULT_CLOCK, SummaryRow, SummarySection, SummaryView};
 use crate::view::load::load;
 use crate::view::minute;
-use crate::view::small::{Show, change_fn, click_fn, effect, follow, memo};
+use crate::view::small::{Memo, Show, change_fn, click_fn, effect, follow, memo};
 use crate::view::time::{self, local_time, utc_offset_secs};
 
 /// サービスに聞き直す間隔。ほかの端末で切り替えたときにも追いつく。

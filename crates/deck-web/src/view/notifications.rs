@@ -12,7 +12,7 @@ use leptos::prelude::*;
 use crate::client;
 use crate::notifications::{self, NotificationForm, RENOTIFY_LOG_PAGE, RenotifyRow};
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
-use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
+use crate::view::small::{Memo, Show, change_fn, click_fn, memo, spawn_local};
 use crate::view::time::local_time;
 
 #[component]

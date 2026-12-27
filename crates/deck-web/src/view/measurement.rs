@@ -16,7 +16,7 @@ use leptos::prelude::*;
 use crate::client;
 use crate::measurement::{self as m, ContractForm};
 use crate::route;
-use crate::view::small::{change_fn, click_fn, memo, spawn_local};
+use crate::view::small::{Memo, change_fn, click_fn, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 付いている契約の一覧。読み終わるまでは `None`。読めなかったときは理由。

@@ -10,7 +10,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::threads::{OriginThread, OriginThreads};
 use crate::view::load::load_again;
-use crate::view::small::{click_fn, memo, spawn_local};
+use crate::view::small::{Memo, click_fn, memo, spawn_local};
 
 /// 会話の発言から作ったスレッドの表。会話の画面が [`ThreadLinks::provide`] で渡し、発言ごとの
 /// [`StartThreadButton`] が引く。

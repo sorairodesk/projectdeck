@@ -21,7 +21,7 @@ use crate::view::mcp_servers::McpServersPanel;
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
 use crate::view::poll::{Polled, poll};
 use crate::view::run_tally::RunTallyPanel;
-use crate::view::small::{click_fn, effect, memo};
+use crate::view::small::{Memo, click_fn, effect, memo};
 use crate::view::time::utc_offset_secs;
 
 /// 取り直す間隔（秒）。
