@@ -742,7 +742,7 @@ fn batch(
     events: Vec<DeckEvent>,
 ) -> Result<Vec<DeckEvent>, StoreError> {
     let mut batch = Vec::new();
-    // 列の移動の行を作るときだけ読む。記録する前なので、どの出来事から見ても同じ。
+    // 作業と Track の行を作るときだけ、1回読む。記録する前なので、どの出来事から見ても同じ。
     let mut before = None;
     for mut event in events {
         if let DeckEvent::SessionUpdated(session) = &mut event {
@@ -759,7 +759,7 @@ fn batch(
             };
             timeline.extend(work_column::moved_line(before, at, &event));
         }
-        timeline.extend(timeline_of(inner, at, &event)?);
+        timeline.extend(timeline_of(inner, before.as_ref(), at, &event)?);
         batch.push(event);
         batch.extend(timeline.into_iter().map(DeckEvent::TimelineAppended));
     }
@@ -768,8 +768,12 @@ fn batch(
 
 /// 出来事から、全体の流れに足す行を作る。当てはめる前の状態と比べる。列の移動の行は
 /// [`work_column::moved_line`] が作る。
+///
+/// `before` は、もう読んである当てはめる前の状態。作業が1000件まとめて変わっても、保存の全部を1件ごとに
+/// 読み直さない（ロックを持ったまま、1分ほどかかるため）。
 fn timeline_of(
     inner: &Inner,
+    before: Option<&StoredState>,
     at: Timestamp,
     event: &DeckEvent,
 ) -> Result<Vec<TimelineEntry>, StoreError> {
@@ -785,7 +789,14 @@ fn timeline_of(
     };
     match event {
         DeckEvent::WorkUpdated(work) => {
-            let state = inner.store.state()?;
+            let read;
+            let state = match before {
+                Some(before) => before,
+                None => {
+                    read = inner.store.state()?;
+                    &read
+                }
+            };
             // 初めて取得した作業は基準として保存するだけにし、変化として出さない。保存にない作業と、
             // 旧データから移しただけで一度も取得していない作業（移行は `updated_at` を持たず、GitHub の
             // 取得は必ず入れる）が当たる。
