@@ -140,6 +140,7 @@ TODO_LINE = re.compile(
 )
 # 行の全体が「ない」と言っている行（「未確認：なし」「確かめていないことは、ありません。」）。行の頭から終わりまでが
 # この形のときだけ除く。ほかの項目や但し書きが同じ行にあれば、除かない。
+NONE_LINE_MAX = 200
 NONE_LINE = re.compile(
     r"^\s*(?:(?:[-*+]|\d+[.)]|#{1,6})\s+)?[*_]*(?:(?:残り|残件)(?:と|・|／|/))?(?:まだ)?"
     r"(?:(?:(?:確かめて|試して)いない|未確認|未実施|(?:確認|確かめ)が(?:要る|必要な))(?:の)?(?:こと|もの|所|点|事項)?"
@@ -355,12 +356,13 @@ def read_required(repo: str, branch: str) -> tuple[list[str], list[str]]:
         unread.append(f"{branch} の必須の検査（ruleset）: {e}")
     what = f"{branch} の必須の検査（branch protection）"
     try:
-        protection = gh_api(f"repos/{repo}/branches/{ref}/protection/required_status_checks")
-        names += protection.get("contexts", []) + [check["context"] for check in protection.get("checks", [])]
-    except NotFound as e:
-        # 404 は設定がないという返事。ただし、枝がない（コミットを指定した）ときは、決まりを読めていない。
-        if "Branch not found" in str(e):
-            unread.append(f"{what}: {e}")
+        # protection の API は管理者でないと設定があっても 404 になるので、読み取りの権限で返る枝の情報から読む。
+        data = gh_api(f"repos/{repo}/branches/{ref}")
+        protection = (data.get("protection") or {}).get("required_status_checks")
+        if protection is None:
+            unread.append(f"{what}: 返事に protection.required_status_checks がない")
+        else:
+            names += protection.get("contexts", []) + [check["context"] for check in protection.get("checks", [])]
     except GitHubError as e:
         unread.append(f"{what}: {e}")
     return list(dict.fromkeys(names)), unread
@@ -452,7 +454,8 @@ def strip_code(body: str) -> str:
 
 
 def is_todo(line: str) -> bool:
-    if NONE_LINE.match(line):
+    # NONE_LINE は空白が長く続くと照合が長さの2乗で遅くなるので、長い行には当てずに出す。
+    if len(line) <= NONE_LINE_MAX and NONE_LINE.match(line):
         return False
     if TODO_LINE.search(line):
         return True

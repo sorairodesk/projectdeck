@@ -4,6 +4,7 @@ import io
 import json
 import re
 import sys
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -57,7 +58,7 @@ class FakeGitHub:
         self.prs = prs or {}
         self.runs = [run("test"), run("format")] if runs is None else runs
         self.root = root
-        # main の ruleset が求める検査と、branch protection が求める検査（None は設定なしの 404）。
+        # main の ruleset が求める検査と、branch protection が求める検査（None は設定なし）。
         self.required = required
         self.protection: list[str] | None = None
         self.total = len(self.commits)
@@ -83,10 +84,10 @@ class FakeGitHub:
             checks = [{"context": name} for name in self.required]
             rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": checks}}]
             return page([{"type": "pull_request"}, *(rules if checks else [])])
-        if path_only == "branches/main/protection/required_status_checks":
-            if self.protection is None:
-                raise NotFound(f"gh api {path}: gh: Branch not protected (HTTP 404)")
-            return {"contexts": self.protection, "checks": [{"context": name} for name in self.protection]}
+        if path_only == "branches/main":
+            names = self.protection or []
+            checks = {"contexts": names, "checks": [{"context": name} for name in names]}
+            return {"protection": {"enabled": self.protection is not None, "required_status_checks": checks}}
         if path_only == "commits/main":
             return {"sha": BASE}
         if path_only in ("commits/develop", f"commits/{HEAD}"):
@@ -354,7 +355,7 @@ class Required(WithFake):
 
     def test_unreadable_rules_show_only_what_ran(self):
         fake = FakeGitHub([], runs=[run("build"), run("lint", "failure")])
-        fake.broken = [r"rules/branches", r"protection"]
+        fake.broken = [r"rules/branches", r"branches/main$"]
         self.use(fake)
         code, out, _ = self.run_main()
         self.assertEqual(code, PARTIAL)
@@ -363,21 +364,38 @@ class Required(WithFake):
 
     def test_one_unreadable_side_is_not_none(self):
         fake = FakeGitHub([], required=())
-        fake.broken = [r"protection"]
+        fake.broken = [r"branches/main$"]
         self.assertIn("- 必須の検査が分からない", self.checks_text(fake))
         fake = FakeGitHub([])
-        fake.broken = [r"protection"]
+        fake.broken = [r"branches/main$"]
         self.assertIn("ほかにも必須の検査があるかもしれない", self.checks_text(fake))
 
-    def test_a_base_that_is_not_a_branch_is_unknown(self):
-        def no_branch(path: str) -> str:
-            if "protection" in path:
-                raise NotFound(f"gh api {path}: gh: Branch not found (HTTP 404)")
-            return json.dumps([])
+    def read_with_branch(self, answer) -> tuple[list[str], list[str]]:
+        """ruleset は空で、枝の情報の返事が `answer`（文字列なら 404 の文）のときに読めるもの。"""
 
-        with mock.patch.object(release_material, "run_gh", no_branch):
-            names, unread = release_material.read_required(REPO, BASE)
-        self.assertEqual((names, len(unread)), ([], 1))
+        def fake(path: str) -> str:
+            if "rules/branches" in path:
+                return json.dumps([])
+            self.assertEqual(path, f"repos/{REPO}/branches/main")
+            if isinstance(answer, str):
+                raise NotFound(f"gh api {path}: gh: {answer} (HTTP 404)")
+            return json.dumps(answer)
+
+        with mock.patch.object(release_material, "run_gh", fake):
+            return release_material.read_required(REPO, "main")
+
+    def test_a_branch_that_cannot_be_read_is_unknown(self):
+        for answer in ("Not Found", "Branch not found", {}, {"protection": {"enabled": False}}):
+            with self.subTest(answer=answer):
+                names, unread = self.read_with_branch(answer)
+                self.assertEqual((names, len(unread)), ([], 1))
+
+    def test_names_come_from_the_branch(self):
+        for contexts in ([], ["build"]):
+            with self.subTest(contexts=contexts):
+                checks = {"contexts": contexts, "checks": [{"context": name} for name in contexts]}
+                protection = {"enabled": bool(contexts), "required_status_checks": checks}
+                self.assertEqual(self.read_with_branch({"protection": protection}), (contexts, []))
 
     def test_touched_places_are_left_out_of_a_repository_without_them(self):
         self.use(FakeGitHub([("足す (#1)", ["src/a"])], {1: pr("足す")}))
@@ -564,6 +582,12 @@ class Reading(unittest.TestCase):
             "macOS の未確認はない",
         ):
             self.assertEqual(todo_lines(line), [line])
+
+    def test_a_very_long_line_is_not_matched_against_none(self):
+        line = "未確認" + "　" * 8000 + "x"
+        start = time.monotonic()
+        self.assertEqual(todo_lines(line), [line])
+        self.assertLess(time.monotonic() - start, 1)
 
     def test_todo_section_with_a_code_block(self):
         body = "## main の前に確かめること\n1. 開く\n```sh\n# 記録\njournalctl\n```\n2. 届く\n## How\nx"
