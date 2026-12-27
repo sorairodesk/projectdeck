@@ -1,4 +1,5 @@
-//! プログラムを閉じ込める箱（Linux の `bwrap`、bubblewrap）の引数を組む。
+//! プログラムを閉じ込める箱（Linux の `bwrap`、bubblewrap）の引数を組む。通信の要るものには、箱の起動役と、
+//! 出口になる中継を付ける。
 //!
 //! 見せるものを1つずつ並べ、並べていないものは見えない。通信（IP と名前だけのソケット）・プロセス・共有メモリは、
 //! いつも PC と分ける。使うのは2つ：作業のビルドと試験（#840）と、Codex の会話（#90）。
@@ -10,21 +11,41 @@
 //! - 鍵束（keyring）と、仮想の機械の親への通信（vsock）。断つには seccomp が要る。
 //! - メモリに置く空のフォルダの、ファイルの数。絞れるのは中身の大きさだけ。
 //!
-//! この crate は引数を組むだけで、[`BoxSpec::probe`] のほかはプロセスを起こさない。使う側は、
-//! [`BoxSpec::prefix`] の後ろに、動かすプログラムと引数を続ける。
+//! 箱を起こすのは使う側で、この crate の中で起こすのは [`BoxSpec::probe`] だけ。使う側は、
+//! [`BoxSpec::prefix`] の後ろに、動かすプログラムと引数を続ける。通信の要るものは、代わりに
+//! [`launch::prefix`] を使う。
+//!
+//! ```text
+//! 使う側 ── deck-box run ─exec→ bwrap ─→ 箱の1番（deck-box init）─→ 動かすプログラム
+//!   ├ Control：箱の中の待ち受けの口を、1回だけ受け取る
+//!   └ Relay：その待ち受けで受け、一覧の名前にだけつなぐ
+//! ```
+//!
+//! 箱は空のネットワークで始まるので、外へ出る道は、箱の中の `127.0.0.1` の待ち受けだけになる。中継の
+//! ソケットのファイルは箱に置かない（置くと、箱の中に作った別の箱からも届く）。
 //!
 //! 引数は `bwrap` の約束どおり、前から順に効く。親のフォルダを先、中のフォルダを後に並べるので、書ける
 //! フォルダの中の「読むだけ」は、渡した順によらず効く。間に挟まるフォルダも自動でつなぐので、親ごと動かして
 //! 偽物に替えることもできない（つないだ場所は、箱の中から動かせない）。つないだ場所をまたぐ名前の変更と
 //! ハードリンクは、書けるフォルダの中どうしでも失敗する。
 
+#[cfg(target_os = "linux")]
+mod control;
+#[cfg(target_os = "linux")]
+mod fds;
+#[cfg(target_os = "linux")]
+pub mod launch;
 mod refuse;
+mod relay;
 mod system;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+pub use control::{Control, Held};
 pub use refuse::Refusal;
+pub use relay::{Counts, Net, Outcome, Policy, Record, Relay};
 pub use system::find_bwrap;
 
 /// 環境を空にして起こすためのプログラム。
