@@ -157,9 +157,9 @@ impl Reply {
             (Turn::Unknown, false) => {
                 Some("作業の今の様子が分からないので、途中の返答かもしれません。")
             }
-            (Turn::Ended, false) => self
-                .worked_on
-                .then_some("この返答のあとも作業が続いていたので、終わりの返答ではないかもしれません。"),
+            (Turn::Ended, false) => self.worked_on.then_some(
+                "この返答のあとも作業が続いていたので、終わりの返答ではないかもしれません。",
+            ),
         }
     }
 }
