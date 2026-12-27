@@ -28,7 +28,7 @@ struct AnswerQueueNotice: View {
         ForEach(model.undeliveredAnswers) { undelivered in
             VStack(alignment: .leading, spacing: 4) {
                 Text("「\(undelivered.label)」は使われませんでした").font(.subheadline.weight(.semibold))
-                Text("\(undelivered.title)：\(undelivered.reason)").font(.caption).foregroundStyle(Theme.ink2)
+                Text("\(AttentionMerge.plainLine(undelivered.title, max: 80))：\(undelivered.reason)").font(.caption).foregroundStyle(Theme.ink2)
                 Button("消す") { model.dismissUndelivered(undelivered.attention) }
                     .buttonStyle(DeckButtonStyle())
             }
@@ -52,6 +52,7 @@ struct QueuedAnswerLine: View {
 
 /// 送る欄の上に出す、まだ送っていない文の行（#219③）。つながらないときに押した文は溜めておき、
 /// つながったら押した順に送る。断られた文は消さず理由を出し、取りやめると送る欄に書き戻す。
+/// 届いたか分からない文は、送り直さず、外すか書き戻すかを選ぶ（Web と同じ、#1639）。
 struct OutboxNotice: View {
     let target: OutboxTarget
     @Binding var draft: String
@@ -62,23 +63,37 @@ struct OutboxNotice: View {
         let pending = model.outbox.pending(target)
         if !pending.isEmpty {
             let failure = model.outbox.failure(target)
+            let unconfirmed = model.outbox.unconfirmed(target) != nil
             VStack(alignment: .leading, spacing: 6) {
-                Text(MessageOutbox.countLine(pending.count))
+                Text(MessageOutbox.countLine(pending.count, unconfirmed: unconfirmed))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(failure == nil ? Theme.amber : Theme.red)
                 Text(failure ?? "つながったら押した順に送ります。")
                     .font(.caption)
                     .foregroundStyle(Theme.ink2)
+                if unconfirmed {
+                    // 会話と照らし合わせられるように、どの文かを見せる。止まるのは送り先の先頭の文。
+                    Text(pending[0].text)
+                        .font(.subheadline)
+                        .lineLimit(3)
+                    Text(MessageOutbox.unconfirmedNote)
+                        .font(.caption)
+                        .foregroundStyle(Theme.ink2)
+                }
                 HStack(spacing: 8) {
-                    Button("今すぐ送る") {
+                    Button(unconfirmed ? "届いていたので外す" : "今すぐ送る") {
                         sending = true
                         Task {
-                            await model.retryOutbox(target)
+                            if unconfirmed {
+                                await model.takeUnconfirmed(target)
+                            } else {
+                                await model.retryOutbox(target)
+                            }
                             sending = false
                         }
                     }
                     .disabled(sending)
-                    Button("取りやめて書き戻す") {
+                    Button(unconfirmed ? "欄に書き戻す" : "取りやめて書き戻す") {
                         draft = MessageOutbox.writtenBack(model.discardOutbox(target), before: draft)
                     }
                     .disabled(sending)

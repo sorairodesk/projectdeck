@@ -116,7 +116,7 @@ public enum Presentation {
         case .p1: return "急ぎ"
         case .p2: return "普通"
         case .p3: return "後でいい"
-        case .p4: return "保留"
+        case .p4: return "いつか"
         }
     }
 

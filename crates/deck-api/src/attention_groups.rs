@@ -8,13 +8,14 @@
 //!   1件ずつの答えの記録は、それぞれの判断待ちに今までどおり残る。
 //! - **食い違い：** 似た質問に違う答えが出たら、サービスが食い違いの判断待ち（[`is_answer_conflict`]）を開く。
 //!
-//! 記録の型は今は Web 版が使うだけなので、Swift には書き出さない。
+//! 記録の型のうち、iPhone・Mac のアプリが送る [`RecordGroupAnswerRequest`] だけを Swift に書き出す（#994）。
 
 use std::collections::{BTreeSet, HashSet};
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
 
 use crate::{
     AttentionAnswer, AttentionId, AttentionItem, AttentionKind, IdempotencyKey, ProjectId,
@@ -31,6 +32,7 @@ pub fn is_answer_conflict(id: &AttentionId) -> bool {
 
 /// 組にまとめて同じ答えを送ったことの記録を頼む（`POST /v2/attention/groups`）。応答は [`GroupAnswer`]。
 /// 同じ鍵の再送は最初の応答を返す。
+#[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RecordGroupAnswerRequest {
     pub idempotency_key: IdempotencyKey,

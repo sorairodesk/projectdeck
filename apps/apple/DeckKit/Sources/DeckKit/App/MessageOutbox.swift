@@ -34,15 +34,28 @@ public struct PendingMessage: Codable, Sendable, Equatable, Identifiable {
 /// - つながったうえで断られた文（セッションが終わったなど）は消さず、理由を付けて残す。その送り先の後ろの
 ///   文も止める（押した順を守る）。ほかの送り先は止めない。「今すぐ送る」で同じ鍵で送り直し、
 ///   「取りやめて書き戻す」で送り先の文を全部、押した順に空行でつないで送る欄へ返す。
+/// - サービスが相手へ書いたが、届いたか分からない文（#1639）は、ひとりでには送り直さない。作業の会話では、
+///   同じ鍵で送り直しても渡らないので、「今すぐ送る」の代わりに、「届いていたので外す」（残りは送る）と「欄に書き戻す」を出す。
 /// - Web はページを閉じると消えるが、アプリは答えの待ち行列（`AnswerQueue`）と同じく端末に残す。
 public struct MessageOutbox: Codable, Sendable, Equatable {
     public private(set) var items: [PendingMessage]
     /// 断られた送り先と、その理由。あるあいだは、その送り先の文は送らない。
     public private(set) var failures: [String: String]
+    /// 断られた送り先のうち、文が相手に届いたか分からないもの（#1639）。その文の鍵。
+    private var unconfirmedKeys: [String: IdempotencyKey]
 
     public init(items: [PendingMessage] = [], failures: [String: String] = [:]) {
         self.items = items
         self.failures = failures
+        unconfirmedKeys = [:]
+    }
+
+    /// 保存した形を読む。前の版が保存したファイルにない欄は、空として読む（読めないと、未送信の文が消える）。
+    public init(from decoder: Decoder) throws {
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        items = try saved.decodeIfPresent([PendingMessage].self, forKey: .items) ?? []
+        failures = try saved.decodeIfPresent([String: String].self, forKey: .failures) ?? [:]
+        unconfirmedKeys = try saved.decodeIfPresent([String: IdempotencyKey].self, forKey: .unconfirmedKeys) ?? [:]
     }
 
     public var isEmpty: Bool { items.isEmpty }
@@ -73,37 +86,54 @@ public struct MessageOutbox: Codable, Sendable, Equatable {
         failures[Self.name(target)]
     }
 
-    /// 届いた文を外す。
+    /// 送り先が、届いたか分からない文で止まっているなら、その文の鍵。
+    public func unconfirmed(_ target: OutboxTarget) -> IdempotencyKey? {
+        unconfirmedKeys[Self.name(target)]
+    }
+
+    /// 送り先の止まりを解く。
+    private mutating func clear(_ target: OutboxTarget) {
+        failures[Self.name(target)] = nil
+        unconfirmedKeys[Self.name(target)] = nil
+    }
+
+    /// 届いた文を外す。届いたか分からない文を、届いていたと見て外すときも同じ。
     public mutating func sent(_ key: IdempotencyKey) {
         if let item = items.first(where: { $0.key == key }) {
-            failures[Self.name(item.target)] = nil
+            clear(item.target)
         }
         items.removeAll { $0.key == key }
     }
 
-    /// 文が断られた。消さずに残し、その送り先の文を止める。
-    public mutating func fail(_ key: IdempotencyKey, reason: String) {
+    /// 文が断られた。消さずに残し、その送り先の文を止める。`unconfirmed` は、断られたのではなく、相手に
+    /// 届いたか分からないとき。
+    public mutating func fail(_ key: IdempotencyKey, reason: String, unconfirmed: Bool = false) {
         guard let item = items.first(where: { $0.key == key }) else { return }
         failures[Self.name(item.target)] = reason
+        unconfirmedKeys[Self.name(item.target)] = unconfirmed ? key : nil
     }
 
     /// 止めた送り先を、同じ鍵で送り直せるようにする。
     public mutating func retry(_ target: OutboxTarget) {
-        failures[Self.name(target)] = nil
+        clear(target)
     }
 
     /// 送り先の文を送るのをやめる。残っていた文を押した順に空行でつないで返す（送る欄に書き戻す）。
     public mutating func discard(_ target: OutboxTarget) -> String {
         let texts = pending(target).map(\.text)
         items.removeAll { $0.target == target }
-        failures[Self.name(target)] = nil
+        clear(target)
         return texts.joined(separator: "\n\n")
     }
 
-    /// 「未送信 N 件」。
-    public static func countLine(_ count: Int) -> String {
-        "未送信 \(count) 件"
+    /// 「未送信 N 件」。先頭の文が届いたか分からなければ、それは未送信に数えない。
+    public static func countLine(_ count: Int, unconfirmed: Bool = false) -> String {
+        guard unconfirmed else { return "未送信 \(count) 件" }
+        return count > 1 ? "届いたか不明 1 件・未送信 \(count - 1) 件" : "届いたか不明 1 件"
     }
+
+    /// 届いたか分からない文の下に出す注意（Web と同じ文）。
+    public static let unconfirmedNote = "もう一度送ると、2回届くことがあります。会話に返事が出ていないか見てから決めてください。"
 
     /// 書き戻した文を、送る欄の書きかけの前に置く。
     public static func writtenBack(_ discarded: String, before draft: String) -> String {
@@ -130,6 +160,9 @@ public enum MessageSendOutcome: Sendable, Equatable {
     case waiting
     /// つながったうえで断られた。理由を付けて残し、その送り先の後ろも止める。
     case refused(reason: String)
+    /// サービスが相手へ書いたが、届いたか分からない（`delivery_unknown`）。送り直さずに残して止め、
+    /// 外すか書き戻すかを利用者が決める（#1639）。
+    case unconfirmed(reason: String)
 
     /// 送ったときの失敗を、待ち行列の扱いに分ける。
     public static func of(_ error: Error) -> MessageSendOutcome {
@@ -139,6 +172,8 @@ public enum MessageSendOutcome: Sendable, Equatable {
         switch error {
         case .offline:
             return .waiting
+        case .api(let api) where api.approval_kind == "delivery_unknown":
+            return .unconfirmed(reason: DeckModel.describe(error))
         case .http(let status) where status >= 500:
             // サービスの入れ替えの途中などで、すぐ戻ることが多い。
             return .waiting

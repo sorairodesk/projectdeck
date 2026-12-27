@@ -230,7 +230,7 @@ impl StallKind {
                 "セッションの中のサブエージェントが、止まっているか、長く動きすぎているか、トークンを使いすぎています。"
             }
             StallKind::Review => {
-                "Deck が止めたまま、独立レビューからキューへ進んでいない PR があります。レビューできていなければ、レビュー担当（claude）のログインと利用の上限を確かめてください。レビューを待たずに入れるときは、カードからキューに入れます。"
+                "独立レビューかキューで止まったまま、merge へ進んでいない PR があります。レビューを待っている PR は、レビュー担当（claude）のログインと利用の上限を確かめるか、カードからキューに入れてください。"
             }
             StallKind::Start => {
                 "始めるのを待ったまま、24時間たっても始まらない作業があります。直れば Deck が自動で始めます。"
@@ -1144,7 +1144,7 @@ impl StallWatch {
             self.file.unread.insert(key, seen);
         }
         for pr in &inputs.stuck.prs {
-            let key = review_key(&pr.pr);
+            let key = review_key(&pr.pr, pr.in_queue);
             let since = before.remove(&key).map_or(now, |seen| seen.since);
             let project = pr.project.clone();
             let repo = pr.pr.repo();
@@ -1173,10 +1173,12 @@ impl StallWatch {
         }
     }
 
-    /// 独立レビューの止まりとして知らせる PR か（CI が通った PR の方では数えない）。
+    /// 独立レビューの止まりとして知らせる PR か（CI が通った PR の方では数えない）。キューで止まっている PR は、
+    /// 数え始めたところから当てはまる（レビューを待つ間に CI が通っていると、キューに入ってすぐ知らせてしまう）。
     fn told_unread(&self, item: &GitHubItem, now: Timestamp) -> bool {
-        let seen = self.file.unread.get(&review_key(item));
+        let seen = self.file.unread.get(&review_key(item, false));
         seen.is_some_and(|seen| self.file.idle.waited(seen.since, now) >= REVIEW_STALL_SECS)
+            || self.file.unread.contains_key(&review_key(item, true))
     }
 
     fn pr_stalls(
@@ -1606,9 +1608,11 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 独立レビューの止まりの鍵。
-fn review_key(item: &GitHubItem) -> String {
-    format!("review:{}", pr_name(item))
+/// 独立レビューの止まりの鍵。レビューを待つ止まりと、キューで自動マージを待つ止まりは、わけが違うので分ける
+/// （レビューが通ったら前の知らせを閉じ、1時間を数え直す）。
+fn review_key(item: &GitHubItem, in_queue: bool) -> String {
+    let side = if in_queue { ":queue" } else { "" };
+    format!("review:{}{side}", pr_name(item))
 }
 
 /// CI が通った PR の止まりの行に添える、独立レビューの様子（差し戻しか、見送りの理由）。
@@ -4315,6 +4319,7 @@ mod tests {
             project: project(),
             pr: GitHubItem::new(repo, IssueNumber(number)),
             title: "題\n2行目".into(),
+            in_queue: false,
             why: "読めない".into(),
         }
     }

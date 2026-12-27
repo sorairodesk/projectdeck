@@ -5626,6 +5626,13 @@ async fn a_merge_after_a_close_told_in_a_round_cut_short_is_told_once() {
 /// 開き直した Deck の時計（いつも初めの時刻）でも経った長さが同じになるよう、記録の時刻を戻して、`now` の Deck として
 /// 開き直す。GitHub の作業は `works` のまま。
 fn reopened(dir: &std::path::Path, now: i64, works: [WorkSummary; 2]) -> Harness {
+    let h = reopened_before_fetch(dir, now, works);
+    h.service.poll_works().unwrap();
+    h
+}
+
+/// [`reopened`] の、GitHub の作業をまだ取得していない形。
+fn reopened_before_fetch(dir: &std::path::Path, now: i64, works: [WorkSummary; 2]) -> Harness {
     let file = dir.join("pr-notices.json");
     let text = std::fs::read_to_string(&file).unwrap();
     let mut saved: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -5639,7 +5646,6 @@ fn reopened(dir: &std::path::Path, now: i64, works: [WorkSummary; 2]) -> Harness
     for (n, work) in works.into_iter().enumerate() {
         h.works.lock().unwrap().works[n] = work;
     }
-    h.service.poll_works().unwrap();
     h
 }
 
@@ -5773,6 +5779,54 @@ async fn a_merge_that_cannot_be_kept_for_the_dot_is_told_in_the_next_round() {
     notice_round(&h);
     notice_round(&h);
     assert_eq!(told(&h), [1, 1], "{:?}", h.runtime.calls());
+}
+
+/// #1747：1時間より長く落ちていた Deck を、bot を止めたまま起動しても、起動から再開までの間の merge が1回届く。落ちて
+/// いる間に進んだ節目は、これまでどおり送らずに覚える。
+#[tokio::test]
+async fn a_merge_after_a_paused_start_with_an_old_record_is_told_once() {
+    for rounds_before_fetch in [0, 3] {
+        merge_after_a_paused_start(rounds_before_fetch).await;
+    }
+}
+
+/// 起動してから最初の取得までに、停止中の回が `before_fetch` 回回る。
+async fn merge_after_a_paused_start(before_fetch: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_in_data_dir(dir.path());
+    let app = set_up_dot(&h, "").await;
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        written(&app, "start_track_session", start).await;
+    }
+    let open = |issue| issue_with_pr(issue, PrState::Open, false);
+    let merged = |issue| issue_with_pr(issue, PrState::Merged, false);
+    h.works.lock().unwrap().works[1] = open(2);
+    refetched(&h, open(1)).await;
+    pause_bot(&h);
+    notice_round(&h);
+    let now = h.clock.now().unix_secs();
+    h.service.shutdown();
+    drop((app, h));
+
+    let h = reopened_before_fetch(dir.path(), now + 2 * 3600, [open(1), merged(2)]);
+    for _ in 0..before_fetch {
+        notice_round(&h);
+    }
+    h.service.poll_works().unwrap();
+    for _ in 0..18 {
+        notice_round(&h);
+        h.advance(5 * 60);
+    }
+    h.works.lock().unwrap().works[0] = merged(1);
+    h.service.poll_works().unwrap();
+    notice_round(&h);
+    resume_bot(&h);
+    notice_rounds_with_idle_dots(&h);
+    let told =
+        [7, 8].map(|n| times_sent(&h, &format!("PR #{n} が merge されました。この作業で次に")));
+    assert_eq!(told, [1, 0], "{before_fetch}: {:?}", h.runtime.calls());
 }
 
 /// #1565：作業中のセッションの順番待ちに足す知らせは、再送の鍵と一緒に残すか、どちらも残さない。残せなければ

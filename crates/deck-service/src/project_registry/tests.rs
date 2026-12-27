@@ -150,8 +150,6 @@ fn facts() -> RepoFacts {
         size_kib: Some(1),
         default_branch: Some("main".into()),
         has_base: false,
-        issues: 999,
-        pull_requests: 999,
         starts_by_itself: Vec::new(),
     }
 }
@@ -726,11 +724,9 @@ fn review_refuses_what_cannot_be_undone_or_never_works() {
             .0
             .is_empty()
     );
-    let cases: [(Change, &str); 8] = [
+    let cases: [(Change, &str); 6] = [
         (|f| f.repo.owner = "Org".into(), "bot と決めて"),
         (|f| f.issues_enabled = false, "Issue を使わない"),
-        (|f| f.issues = 1000, "1000 件未満"),
-        (|f| f.pull_requests = 1000, "1000 件未満"),
         (|f| f.repo.owner = "MyCompany".into(), "exclude_names"),
         (|f| f.repo.name = "my_company-app".into(), "exclude_names"),
         (|f| f.repo.name = "App2".into(), "exclude_names"),

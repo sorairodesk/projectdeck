@@ -1777,10 +1777,12 @@ impl Service {
         }
         let moves = self.done_moves(&inner, &tracks, &finished.done)?;
         // PR の結びつきと Issue が閉じたことは前回の作業との違いで見るので、作業と Track は一緒に記録する。
+        let known: HashMap<&WorkRef, &WorkSummary> =
+            state.works.iter().map(|work| (&work.work, work)).collect();
         let events: Vec<DeckEvent> = works
             .items
             .into_iter()
-            .filter(|work| !state.works.contains(work))
+            .filter(|work| known.get(&work.work) != Some(&work))
             .map(DeckEvent::WorkUpdated)
             .chain(tracks.into_iter().map(DeckEvent::TrackUpdated))
             .collect();
