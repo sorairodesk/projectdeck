@@ -28,7 +28,7 @@ struct AnswerQueueNotice: View {
         ForEach(model.undeliveredAnswers) { undelivered in
             VStack(alignment: .leading, spacing: 4) {
                 Text("「\(undelivered.label)」は使われませんでした").font(.subheadline.weight(.semibold))
-                Text("\(undelivered.title)：\(undelivered.reason)").font(.caption).foregroundStyle(Theme.ink2)
+                Text("\(AttentionMerge.plainLine(undelivered.title, max: 80))：\(undelivered.reason)").font(.caption).foregroundStyle(Theme.ink2)
                 Button("消す") { model.dismissUndelivered(undelivered.attention) }
                     .buttonStyle(DeckButtonStyle())
             }
