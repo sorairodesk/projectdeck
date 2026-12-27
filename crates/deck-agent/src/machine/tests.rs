@@ -771,18 +771,47 @@ fn irreversible_is_never_auto_and_deny_tier_is_refused_and_recorded() {
     let out = feed(&mut machine, can_use_tool("req-1", "Bash"));
     let response = &reply(&out)["response"]["response"];
     assert_eq!(response["behavior"], "deny");
-    assert!(
-        response["message"]
-            .as_str()
-            .unwrap()
-            .contains("risk_policy")
-    );
+    let message = response["message"].as_str().unwrap();
+    // どの設定で断ったかと、次にどうすればよいかを渡す（#1845）。
+    for part in [
+        "risk_policy",
+        deck_api::RiskTier::Irreversible.label(),
+        "もう一度出しても断ります",
+        "別の書き方やスクリプトを通して",
+        "許されている操作で足りるとき",
+        "ターンを終えて",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
     let DeckEvent::AttentionOpened(item) = &out.events[0] else {
         panic!("{:?}", out.events);
     };
     assert_eq!(item.by_policy, Some(true));
     assert!(matches!(&out.events[1], DeckEvent::AttentionResolved(r)
         if matches!(r.answer, Some(AttentionAnswer::Deny(_)))));
+}
+
+/// 断った道具そのものを、「これで進めて」の例に出さない（#1845）。
+#[test]
+fn a_refused_write_is_not_told_to_use_the_same_tool() {
+    let dir = crate::testing::TempDir::new();
+    let file = dir.path().join("a.rs").display().to_string();
+    let policy = crate::RiskPolicy {
+        reversible_write: crate::TierAction::Deny,
+        ..crate::RiskPolicy::default()
+    };
+    let mut machine = machine_with_policy(&dir, policy);
+    send(&mut machine, "x", "t1");
+    let edit = json!({ "file_path": file, "old_string": "a", "new_string": "b" });
+    let out = feed(&mut machine, can_use("req-1", "Edit", edit));
+    let response = &reply(&out)["response"]["response"];
+    assert_eq!(response["behavior"], "deny");
+    let message = response["message"].as_str().unwrap();
+    assert!(
+        message.contains("許されている操作で足りるときは"),
+        "{message}"
+    );
+    assert!(!message.contains("Edit"), "{message}");
 }
 
 #[test]
@@ -1250,6 +1279,40 @@ fn the_risk_policy_still_refuses_in_an_autonomous_session() {
     assert_eq!(
         behavior(&feed(&mut machine, bash("r2", "cargo install x"))),
         "deny"
+    );
+}
+
+/// 言い直しの上限で聞くはずのものを設定で断るときも、書き直し方を返す。「別の書き方を避けて」とは言わない（#1845）。
+#[test]
+fn a_refused_rephrase_limit_still_says_how_to_rewrite() {
+    let dir = crate::testing::TempDir::new();
+    let policy = crate::RiskPolicy {
+        irreversible: crate::TierAction::Deny,
+        ..crate::RiskPolicy::default()
+    };
+    let mut machine = autonomous_machine(&dir, policy);
+    send(&mut machine, "work", "t1");
+    let messages: Vec<String> = (1..=4)
+        .map(|n| {
+            feed(
+                &mut machine,
+                json!({ "type": "assistant", "message": { "id": format!("m{n}"), "role": "assistant", "content": [] } }),
+            );
+            let out = feed(&mut machine, bash(&format!("r{n}"), "cargo test"));
+            assert_eq!(behavior(&out), "deny");
+            let response = &reply(&out)["response"]["response"];
+            response["message"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert!(messages[3].contains("書き直しが続いた"), "{messages:?}");
+    for message in &messages {
+        assert!(message.contains("--locked"), "{message}");
+        assert!(message.contains("直した形でもう一度"), "{message}");
+        assert!(!message.contains("避けて"), "{message}");
+    }
+    assert_eq!(
+        behavior(&feed(&mut machine, bash("r5", "cargo test --locked"))),
+        "allow"
     );
 }
 
