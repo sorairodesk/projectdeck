@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::extract::ConnectInfo;
 use axum::extract::Path as UrlPath;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use futures_util::SinkExt;
+use futures_util::future::Fuse;
 use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{FutureExt, SinkExt};
 use tokio::sync::watch;
 use tokio::time::{interval_at, timeout_at};
 
@@ -257,7 +258,7 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
         let (acked, acks) = watch::channel(0);
         let heard = acks.clone();
         let held = AtomicUsize::new(0);
-        let sending = send(&mut tx, &open, &connection, replay, view, acks, notices);
+        let sending = send(&mut tx, &open, &connection, replay, view, acks, notices).fuse();
         let reading = read(&mut rx, &connection, typed, &held, acked);
         let writing = async {
             while let Some(typed) = waiting.recv().await {
@@ -293,6 +294,9 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
                     break None;
                 }
                 () = &mut reading => {
+                    // 送るのをここでやめ、出力の見せ先（[`View`]）を手放す。持ったままだと、もう送らない出力が
+                    // 溜まって端末を読まなくなり、シェルは書く途中で止まって、打ち込みも読めない。
+                    sending.set(Fuse::terminated());
                     if !wrote {
                         let _ = timeout(LAST_INPUT, &mut writing).await;
                     }
