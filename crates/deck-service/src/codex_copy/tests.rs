@@ -543,6 +543,18 @@ fn a_failure_leaves_nothing_behind() {
     }
 }
 
+/// 2つ目の `git status` は、用意からやり直す。読んでいる間に変わった設定や commit を、古い確かめのまま使わない。
+#[test]
+fn a_worktree_that_moves_while_it_is_read_is_refused() {
+    let place = Place::new(|_| {});
+    let base = place.make().unwrap();
+    put(&place.worktree, "a.txt", "2\n");
+    let found = compare_then(&place.worktree, &place.clone, &base, || {
+        commit(&place.worktree, "second");
+    });
+    assert!(matches!(found, Err(CopyError::Moved)), "{found:?}");
+}
+
 #[test]
 fn compare_tells_uncommitted_changes_from_differences_at_the_start() {
     let place = Place::new(|clone| {

@@ -694,6 +694,16 @@ fn strip(git: &Git<'_>, git_dir: &Path, source: &Source, commit: &str) -> Result
 /// 控えと、Issue の作業フォルダ（企画の `clone` のもの）を比べる。中身を比べるのは、控えにある（追跡している）
 /// ファイルだけ。
 pub fn compare(worktree: &Path, clone: &Path, base: &Base) -> Result<Differences, CopyError> {
+    compare_then(worktree, clone, base, || {})
+}
+
+/// `read` は、ファイルを読み終えた時に呼ぶ（試験が、その間の書き換えをまねる）。
+fn compare_then(
+    worktree: &Path,
+    clone: &Path,
+    base: &Base,
+    read: impl FnOnce(),
+) -> Result<Differences, CopyError> {
     let Prepared { git, root } = prepare_at(worktree, clone, base)?;
     let mut uncommitted = changed(&git)?;
     let (mut from_start, mut unsure) = (Vec::new(), Vec::new());
@@ -719,6 +729,7 @@ pub fn compare(worktree: &Path, clone: &Path, base: &Base) -> Result<Differences
         }
         from_start.push(path.clone());
     }
+    read();
     // ほかの変換（`ident`・`working-tree-encoding`）は、commit の属性を読ませた `git status` に聞く。フィルターを
     // 指す属性は、写しを作る前に断っている。上で読んでいる間に足されたフィルターも空にし、締め切りも数え直すため、
     // 用意からやり直す。
