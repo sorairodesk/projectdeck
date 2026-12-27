@@ -161,7 +161,7 @@ fn key(repo: &RepoRef) -> String {
 
 /// データのフォルダの場所から決める、同じ PC の中での Deck の印。起動し直しても変わらず、別の場所に写した Deck とは
 /// 違う。データのフォルダを動かすと変わり、動かす前の作りかけは残る（手で消す）。フォルダができてから呼ぶ。
-fn owner_mark(data_dir: &Path) -> String {
+pub(crate) fn owner_mark(data_dir: &Path) -> String {
     let place = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let digest = Sha256::digest(place.as_os_str().as_encoded_bytes());
     digest[..6].iter().map(|b| format!("{b:02x}")).collect()
@@ -186,6 +186,12 @@ trait Host: Send + Sync {
     fn stopping(&self) -> bool;
 }
 
+/// `path` のあるディスクの空き（MiB）。
+pub(crate) fn free_mib(path: &Path) -> Result<u64, String> {
+    let stat = rustix::fs::statvfs(path).map_err(|error| error.to_string())?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize) / (1024 * 1024))
+}
+
 struct ThisPc;
 
 impl Host for ThisPc {
@@ -205,8 +211,7 @@ impl Host for ThisPc {
     }
 
     fn free_mib(&self, path: &Path) -> Result<u64, String> {
-        let stat = rustix::fs::statvfs(path).map_err(|error| error.to_string())?;
-        Ok(stat.f_bavail.saturating_mul(stat.f_frsize) / (1024 * 1024))
+        free_mib(path)
     }
 
     fn stopping(&self) -> bool {

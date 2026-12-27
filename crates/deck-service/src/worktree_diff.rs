@@ -311,11 +311,7 @@ pub(crate) fn prepare(dir: &Path, deadline: Instant) -> Result<Prepared<'_>, Rea
         }
     }
     if attr_source {
-        let empty = match object_format {
-            "sha256" => EMPTY_TREE_SHA256,
-            _ => EMPTY_TREE_SHA1,
-        };
-        git.extra.push(format!("--attr-source={empty}"));
+        git.extra.push(empty_attributes(object_format));
     }
 
     Ok(Prepared { git, root })
@@ -432,7 +428,12 @@ fn attribute_filters(root: &Root, parts: &[&str]) -> Vec<String> {
     {
         return Vec::new();
     }
-    String::from_utf8_lossy(&bytes)
+    named_filters(&bytes)
+}
+
+/// 属性の文が指すフィルターの名前。
+pub(crate) fn named_filters(attributes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(attributes)
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
         .flat_map(str::split_whitespace)
@@ -896,31 +897,35 @@ const DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
 
 #[cfg(unix)]
 impl Root {
-    fn at(dir: &Path) -> io::Result<Self> {
+    pub(crate) fn at(dir: &Path) -> io::Result<Self> {
         use rustix::fs::{CWD, Mode, openat};
         Ok(Self(openat(CWD, dir, DIR_FLAGS, Mode::empty())?))
+    }
+
+    /// 一番上からのフォルダ（空なら一番上そのもの）を、要素ごとに `O_NOFOLLOW` で開く。
+    pub(crate) fn folder(&self, parts: &[&str]) -> io::Result<rustix::fd::OwnedFd> {
+        use rustix::fd::AsFd;
+        use rustix::fs::{Mode, openat};
+        let mut held = openat(self.0.as_fd(), ".", DIR_FLAGS, Mode::empty())?;
+        for part in parts {
+            held = openat(held.as_fd(), *part, DIR_FLAGS, Mode::empty())?;
+        }
+        Ok(held)
     }
 
     /// `parts`（フォルダ…, ファイル）を、一番上から要素ごとに `O_NOFOLLOW` で開く。開いたハンドルの上で
     /// 次を開くので、途中を symlink に替えられても外へ出ない。最後は待たずに開き（FIFO で止まらない）、
     /// 開いたハンドルで普通のファイルかを確かめる。
     fn open(&self, parts: &[&str]) -> Opened {
-        use rustix::fd::{AsFd, OwnedFd};
         use rustix::fs::{Mode, OFlags, openat};
         use rustix::io::Errno;
 
         let Some((last, folders)) = parts.split_last() else {
             return Opened::Missing;
         };
-        let mut held: Option<OwnedFd> = None;
-        for part in folders {
-            let parent = held.as_ref().map_or(self.0.as_fd(), AsFd::as_fd);
-            match openat(parent, *part, DIR_FLAGS, Mode::empty()) {
-                Ok(fd) => held = Some(fd),
-                Err(_) => return Opened::Missing,
-            }
-        }
-        let parent = held.as_ref().map_or(self.0.as_fd(), AsFd::as_fd);
+        let Ok(parent) = self.folder(folders) else {
+            return Opened::Missing;
+        };
         let flags =
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
         match openat(parent, *last, flags, Mode::empty()) {
@@ -1064,17 +1069,40 @@ pub(crate) fn scratch_git<'a>(
     object_format: &str,
     deadline: Instant,
 ) -> Git<'a> {
-    let empty = match object_format {
-        "sha256" => EMPTY_TREE_SHA256,
-        _ => EMPTY_TREE_SHA1,
-    };
     Git {
         dir: git_dir,
         deadline,
         step: None,
-        extra: vec![format!("--attr-source={empty}")],
+        extra: vec![empty_attributes(object_format)],
         index: None,
         objects: Some(objects),
+        git_dir: None,
+    }
+}
+
+/// 属性を空の tree から読ませる引数（git 2.40 から）。
+fn empty_attributes(object_format: &str) -> String {
+    let empty = match object_format {
+        "sha256" => EMPTY_TREE_SHA256,
+        _ => EMPTY_TREE_SHA1,
+    };
+    format!("--attr-source={empty}")
+}
+
+/// Deck が自分で作るリポジトリのための `git`。`dir` は、これから clone する先を置くフォルダか、できたばかりの
+/// clone。利用者の作業フォルダには [`prepare`] を使う（こちらは設定のフィルターを空にしない）。
+pub(crate) fn fresh_git<'a>(dir: &'a Path, object_format: &str, deadline: Instant) -> Git<'a> {
+    let attr_source = git_version().is_some_and(|version| version >= (2, 40));
+    Git {
+        dir,
+        deadline,
+        step: None,
+        extra: attr_source
+            .then(|| empty_attributes(object_format))
+            .into_iter()
+            .collect(),
+        index: None,
+        objects: None,
         git_dir: None,
     }
 }
@@ -1124,7 +1152,13 @@ impl<'a> Git<'a> {
 
     /// `dir` で `git` を決まった引数で動かす（シェルを通さない）。
     pub(crate) fn run(&self, args: &[&str]) -> Result<Output, ReadError> {
+        self.run_with(args, Stdio::null())
+    }
+
+    /// [`Git::run`] と同じ。標準入力に `input` をつなぐ。
+    pub(crate) fn run_with(&self, args: &[&str], input: Stdio) -> Result<Output, ReadError> {
         let mut command = command();
+        command.stdin(input);
         command.arg("-C").arg(self.dir).args(&self.extra).args(args);
         if let Some(index) = self.index {
             command.env("GIT_INDEX_FILE", index);

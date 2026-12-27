@@ -24,7 +24,7 @@ const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_GIT_BYTES: u64 = 8 * 1024;
 
 /// `HOME` と企画に、あれば断る名前。
-const FORBIDDEN: [&str; 2] = [".codex", ".agents"];
+pub const FORBIDDEN: [&str; 2] = [".codex", ".agents"];
 
 /// 層そのもの（フォルダの一番上）を指す名前。
 const ROOT: &str = ".";

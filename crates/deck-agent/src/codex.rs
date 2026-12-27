@@ -44,10 +44,11 @@ use leftover::Leftover;
 use readback::SettingsRead;
 
 pub use binary::{BinaryIdentity, BinaryRefusal, VerifiedBinary, inspect_binary};
-pub use desk::{CodexDenial, CodexDesk, CodexRefusal, CodexSetup};
+pub use desk::{CodexDenial, CodexDesk, CodexRefusal, CodexSetup, private_dir};
 pub use launch_inputs::{
-    HomeItem, InputContent, InputDirs, InputLayer, InputName, InputRefusal, InputRefusalReason,
-    KNOWN_VERSIONS, KnownVersion, LaunchInputs, Setting, inspect_launch_inputs, render_config,
+    FORBIDDEN as FORBIDDEN_NAMES, HomeItem, InputContent, InputDirs, InputLayer, InputName,
+    InputRefusal, InputRefusalReason, KNOWN_VERSIONS, KnownVersion, LaunchInputs, Setting,
+    inspect_launch_inputs, render_config,
 };
 
 /// 初版の最低の検証候補（これ未満は不可。新しい版も自動では可にしない）。

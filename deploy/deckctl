@@ -64,7 +64,7 @@ SLOT_A="${DECK_SLOT_A:-18781,18782}"
 SLOT_B="${DECK_SLOT_B:-18791,18792}"
 CHECK="${DECK_CHECK:-18771,18772}"
 HEALTH_SECS="${DECK_HEALTH_SECS:-60}"
-PREFLIGHT_SKIP="${DECK_PREFLIGHT_SKIP:-backups reports attachments ui-picks chat drafts reviews judges docs codex-home}"
+PREFLIGHT_SKIP="${DECK_PREFLIGHT_SKIP:-backups reports attachments ui-picks chat drafts reviews judges docs codex-home codex-results}"
 
 # ロック（fd 9）を、起こすプロセスに持たせない。
 ctl() { "${SYSTEMCTL[@]}" "$@" 9>&-; }

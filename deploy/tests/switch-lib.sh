@@ -55,9 +55,10 @@ beside = sorted(p.name for p in [*folder.glob("*-*"), folder / "codex.json"] if 
 if beside:
     with open(fake / "log", "a") as log:
         log.write(f"隣 {version}{' 待機' if standby else ''}: {' '.join(beside)}\n")
-if standby and (pathlib.Path(config["data_dir"]) / "codex-home").exists():
-    with open(fake / "log", "a") as log:
-        log.write("写し codex-home\n")
+for name in ("codex-home", "codex-results"):
+    if standby and (pathlib.Path(config["data_dir"]) / name).exists():
+        with open(fake / "log", "a") as log:
+            log.write(f"写し {name}\n")
 starts = how / "starts"
 first = not starts.exists()
 if not standby:
