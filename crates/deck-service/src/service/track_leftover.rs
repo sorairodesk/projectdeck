@@ -298,7 +298,7 @@ fn known_prs(state: &StoredState) -> HashMap<GitHubItem, PrState> {
         .collect()
 }
 
-fn has_open_pr(track: &Track, state: &StoredState) -> bool {
+pub(super) fn has_open_pr(track: &Track, state: &StoredState) -> bool {
     let known = known_prs(state);
     track_prs(track, state)
         .iter()

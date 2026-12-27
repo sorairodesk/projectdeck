@@ -26,12 +26,14 @@ use deck_store::{StoreError, StoredState};
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
 use super::executor_guard::is_leaving;
+use super::stall_watch::{self, StallKind};
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
 use super::start_round::{Round, waits_auto};
 use super::start_waits::Added;
 use super::todo_notice::attention_held;
+use super::track_leftover::has_open_pr;
 use super::tracks::{asks_user, kept_open, linked_pr, stored_track, track_session_ids};
 use super::{Chosen, Service, held_sessions, invalid, is_ended, lane_lock, lock, merge_queue};
 use crate::devices::placement::AskedBy;
@@ -313,6 +315,34 @@ impl BeforeProblem {
             Self::Left => "作業が動いていない",
         }
     }
+}
+
+/// 失敗で終わったまま始め直されない作業の、止まりの見張りの開いている知らせ。
+fn failure_notices(state: &StoredState) -> Vec<(ProjectId, Option<&SessionId>)> {
+    let open = state.open_attention.iter();
+    open.filter_map(|item| match stall_watch::parse_id(&item.id)? {
+        (StallKind::Session, project) => Some((project, item.session.as_ref())),
+        _ => None,
+    })
+    .collect()
+}
+
+/// `track` の作業が失敗で終わったままなのを、止まりの見張りが利用者に知らせてあるか。いくつかの Track をまとめた知らせは
+/// どの会話かを持たないので、作業中の列で、いちばん新しい作業の会話が失敗で終わっているものを当てはめる。
+fn failed_and_told(
+    track: &Track,
+    sessions: &[&AgentSession],
+    notices: &[(ProjectId, Option<&SessionId>)],
+) -> bool {
+    let work = sessions
+        .iter()
+        .filter(|s| s.role == Some(SessionRole::Work));
+    let newest = work.max_by_key(|s| s.started_at);
+    let failed = newest.is_some_and(|s| s.state == SessionState::Failed);
+    notices.iter().any(|(project, told)| match told {
+        Some(told) => sessions.iter().any(|s| &s.id == *told),
+        None => project == &track.project && track.column == Column::InProgress && failed,
+    })
 }
 
 /// 前の Track を待つ Track ごとの、待っている前の Track のうち最初に見せるものと、その問題。
@@ -634,9 +664,12 @@ impl Service {
     pub(super) fn before_problems(&self, state: &StoredState) -> BeforeProblems {
         let queued = lock(&self.start_queue).tracks();
         let left = lock(&self.left_tracks).clone();
+        let hidden = self.hidden_ids(state);
+        let failures = failure_notices(state);
         let problem = |before: &Track| {
             let ids = track_session_ids(before, &state.bindings);
-            let sessions = state.sessions.iter().filter(|s| ids.contains(&s.id));
+            let shown = |s: &&AgentSession| ids.contains(&s.id) && !hidden.contains(&s.id);
+            let sessions = state.sessions.iter().filter(shown);
             let sessions: Vec<&AgentSession> = sessions.collect();
             let moving = sessions
                 .iter()
@@ -644,28 +677,37 @@ impl Service {
             let idle = !moving && !queued.contains(&before.id);
             let started = before.auto_start.as_ref().and_then(|a| a.started.as_ref());
             let failed = started.filter(|started| started.error.is_some());
-            // 失敗のあとで、別に始めた会話があれば、もう失敗ではない。
+            // 失敗のあとで、別に始めた会話があるか、PR が開いていれば、もう失敗ではない。
             let failed = failed.is_some_and(|failed| {
                 let later = |s: &&AgentSession| s.started_at.is_some_and(|at| at >= failed.at);
-                !sessions.iter().any(later)
+                !sessions.iter().any(later) && !has_open_pr(before, state)
             });
+            let left = || {
+                let listed = left.contains(&before.id) && before.column == Column::InProgress;
+                listed || failed_and_told(before, &sessions, &failures)
+            };
             if self.track_stopped(&before.id) {
                 Some(BeforeProblem::Stopped)
             } else if failed && idle {
                 Some(BeforeProblem::StartFailed)
             } else if asks_user(before, state, &sessions) {
                 Some(BeforeProblem::Asking)
-            } else if left.contains(&before.id) && before.column == Column::InProgress && idle {
+            } else if idle && left() {
                 Some(BeforeProblem::Left)
             } else {
                 None
             }
         };
+        // 同じ前の Track を待つものが多くても、調べるのは1回。
+        let mut known: BTreeMap<&TrackId, Option<BeforeProblem>> = BTreeMap::new();
         let tracks = state.tracks.iter();
-        let waiting = tracks.filter(|t| !t.after.is_empty() && t.archived_at.is_none());
+        let waiting = tracks.filter(|t| !t.after.is_empty() && !lane_lock::released(t));
         let found = waiting.filter_map(|track| {
             let before = waited_tracks(track, state).into_iter();
-            let problems = before.filter_map(|b| Some((b.id.clone(), problem(b)?)));
+            let problems = before.filter_map(|b| {
+                let found = *known.entry(&b.id).or_insert_with(|| problem(b));
+                Some((b.id.clone(), found?))
+            });
             // 同じ問題なら、置いた順で先のもの。
             let worst = problems.min_by_key(|(_, problem)| *problem)?;
             Some((track.id.clone(), worst))
