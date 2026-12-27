@@ -11,7 +11,8 @@
 //! 起動して最初の見回りで、覚えにないのに開いている判断待ちは、前の版が送ったかもしれない。この版が開いたと
 //! 言えるものだけを送り、ほかは送り終えたことにする（分からなければ送らない）。言えるのは次の2つ。
 //!
-//! - この起動を始めたあとに開いた（見張りを始める前の、起動の途中のもの）。
+//! - この起動を始めたあとに開いた（見張りを始める前の、起動の途中のもの）。今より先の時刻のものは、時計が進んで
+//!   いた間に前の版が開いたものなので、含めない。
 //! - 1つ前の起動が覚えを書く版で、その最後の見回りの前後 [`STOP_SECS`] 秒に開いた（止めるときに開く
 //!   「再開しますか」や、落ちて書けなかったもの）。間にほかの版が動いたかは、起動の番号が続いているかで見る。
 //!   番号を付けない古い版も、写しから戻して番号が戻った保存先もあるので、時刻でも限る。
@@ -144,7 +145,7 @@ impl PushLedger {
         self.file.pushes.retain(|id, _| ids.contains(id));
         let told: Vec<AttentionItem> = open.into_iter().filter(is_told).collect();
         for item in &told {
-            let ours = self.opened_by_us(item);
+            let ours = self.opened_by_us(item, now);
             let push = self
                 .file
                 .pushes
@@ -169,8 +170,9 @@ impl PushLedger {
     }
 
     /// 覚えにない判断待ちを、この版が開いて、まだ送っていないと言えるか（決まりはモジュールの説明）。
-    fn opened_by_us(&self, item: &AttentionItem) -> bool {
-        if self.swept_now || item.created_at >= self.started {
+    fn opened_by_us(&self, item: &AttentionItem, now: Timestamp) -> bool {
+        let since_start = (self.started..=now).contains(&item.created_at);
+        if self.swept_now || since_start {
             return true;
         }
         self.file.swept.is_some_and(|last| {
@@ -306,6 +308,16 @@ mod tests {
         assert!(due(&mut later, &open, 9_100).is_empty());
         // 送らないと決めたものは、あとの見回りでも送らない。
         assert!(due(&mut later, &open, 9_200).is_empty());
+    }
+
+    #[test]
+    fn asks_dated_in_the_future_by_a_wrong_clock_are_not_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = boot(dir.path(), 7, 1_000);
+        // 前の版の時計が進んでいた間に開いた。直した時計が追いついても送らない。
+        let open = [item("ahead", 5_000)];
+        assert!(due(&mut ledger, &open, 1_020).is_empty());
+        assert!(due(&mut ledger, &open, 5_100).is_empty());
     }
 
     #[test]
