@@ -330,6 +330,17 @@ final class MessageOutboxModelTests: XCTestCase {
         XCTAssertTrue(model.mayHaveArrived(.session("s1")))
         XCTAssertEqual(model.discardOutbox(.session("s1")), "一つ目")
 
+        // 送り先が2つ待っていれば、どちらの先頭も送ってみたかもしれない。後ろの文は送っていない。
+        saved.enqueue(.session("s1"), text: "二つ目", key: "k2", now: Date())
+        saved.enqueue(.thread("t1"), text: "返信", key: "k3", now: Date())
+        XCTAssertEqual(saved.headKeys, ["k1", "k3"])
+        store.save(saved)
+        let both = DeckModel(
+            client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: FakeTransport()),
+            outboxStore: store)
+        XCTAssertTrue(both.mayHaveArrived(.session("s1")))
+        XCTAssertTrue(both.mayHaveArrived(.thread("t1")))
+
         // 断られて止まった文は届いていない。開き直しても、送り直す間は「送信中」（#2352）。
         saved.fail("k1", reason: "断られた")
         store.save(saved)

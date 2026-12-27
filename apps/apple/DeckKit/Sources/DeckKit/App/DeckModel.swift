@@ -109,7 +109,7 @@ public final class DeckModel {
     @ObservationIgnored private var approvalReadAt: Date?
     /// 取り直しの間隔（秒）。この間に届いた変化は1回にまとめる。省データでは10倍空ける（Web と同じ）。
     @ObservationIgnored var approvalReadInterval: TimeInterval = 1
-    /// 許可が後から選べるようになったばかりの確認。「拒否」のあった所に「許可」が来るので、「拒否」を押そうとしていた指で
+    /// 許可が後から選べるようになったか、省かれた内容を読めたばかりの確認。「拒否」のあった所に「許可」が来るので、「拒否」を押そうとしていた指で
     /// 許可しないよう、少しの間だけ押せなくする（Web の `LateAllows` と同じ）。
     public private(set) var lateAllows: Set<AttentionId> = []
     @ObservationIgnored private var lateAllowTimers: [AttentionId: Task<Void, Never>] = [:]
@@ -141,14 +141,16 @@ public final class DeckModel {
         self.outboxStore = outboxStore
         if let saved = outboxStore?.load() {
             outbox = saved
-            // 送ってみたのは、次に送る1件だけ。断られて止まった文は、届いていない。
-            waitedKeys = Set([saved.next?.key].compactMap { $0 })
+            // 送り先ごとの先頭は、送ってみたかもしれない。断られて止まった文は、届いていない。
+            waitedKeys = saved.headKeys
         }
         self.isSample = isSample
         self.retry = retry
         if let snapshot = cache?.load() {
             state = DeckState(snapshot)
             lastFetched = snapshot.generated_at
+            // 選べる答えの変化を取り直す前に終わっていたかもしれない。版だけが先に進んでいて、添えると「変わっていない」と返る。
+            if snapshot.attention.contains(where: { $0.permission?.approval != nil }) { choiceChanges.note() }
         }
         if let saved = messageTagsCache?.load() {
             messageTags = saved
@@ -371,17 +373,22 @@ public final class DeckModel {
         let refusing = Set((state?.attention ?? []).filter { !$0.offersAllow }.map(\.id))
         change()
         for item in state?.attention ?? [] where refusing.contains(item.id) && item.offersAllow {
-            lateAllows.insert(item.id)
-            lateAllowTimers[item.id]?.cancel()
-            lateAllowTimers[item.id] = Task {
-                do {
-                    try await Task.sleep(nanoseconds: UInt64(lateAllowDelay * 1_000_000_000))
-                } catch {
-                    return
-                }
-                lateAllows.remove(item.id)
-                lateAllowTimers[item.id] = nil
+            holdAllow(item.id)
+        }
+    }
+
+    /// 出たばかりの「許可」を、少しの間押せなくする。
+    private func holdAllow(_ id: AttentionId) {
+        lateAllows.insert(id)
+        lateAllowTimers[id]?.cancel()
+        lateAllowTimers[id] = Task {
+            do {
+                try await Task.sleep(nanoseconds: UInt64(lateAllowDelay * 1_000_000_000))
+            } catch {
+                return
             }
+            lateAllows.remove(id)
+            lateAllowTimers[id] = nil
         }
     }
 
@@ -709,7 +716,10 @@ public final class DeckModel {
         guard let session = item.session, let request = item.permission, request.truncation != nil,
             let block = request.block_id, let text = await blockText(session, block)
         else { return nil }
-        return PermissionPreview.verifiedFullText(text, for: request)
+        guard let full = PermissionPreview.verifiedFullText(text, for: request) else { return nil }
+        // 読めると、「拒否」だけだった所に「許可」が出る。
+        holdAllow(item.id)
+        return full
     }
 
     // MARK: 操作

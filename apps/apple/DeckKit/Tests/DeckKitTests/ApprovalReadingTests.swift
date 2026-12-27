@@ -239,6 +239,29 @@ final class ApprovalReadingTests: XCTestCase {
         XCTAssertEqual(choices(model), ["cancel"])
     }
 
+    /// 変化を取り直す前にアプリが終わっても、開き直した最初の取り直しで読む。
+    func testChoicesThatWereNotReadBeforeQuittingAreReadAtTheNextStart() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SnapshotCache(file: directory.appendingPathComponent("snapshot.json"))
+        func reopened(_ choices: [String]?) async throws -> (RoutedTransport, DeckModel) {
+            try cache.save(try snapshotValue(choices, rev: 2_001))
+            let transport = RoutedTransport()
+            transport.replies[statePath] = try snapshot([try open(["cancel"])], rev: 2_001)
+            let model = DeckModel(
+                client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: transport), cache: cache)
+            await model.refresh()
+            return (transport, model)
+        }
+        let (transport, model) = try await reopened(["allow_once", "deny"])
+        XCTAssertNil(transport.requests.first?.value(forHTTPHeaderField: "If-None-Match"))
+        XCTAssertEqual(choices(model), ["cancel"])
+        // 版のない確認だけなら、今までどおり版を添える。
+        let (plain, _) = try await reopened(nil)
+        XCTAssertNotNil(plain.requests.first?.value(forHTTPHeaderField: "If-None-Match"))
+    }
+
     /// 続けて届いた変化は、間を空けて1回にまとめる。
     func testChangesInARowAreReadTogether() async throws {
         let (transport, model) = try await started([try open(["deny"])])
@@ -310,7 +333,7 @@ final class ApprovalReadingTests: XCTestCase {
         XCTAssertEqual(state.attention.first?.permission?.approval?.choices, ["deny"])
     }
 
-    private func snapshotValue(_ choices: [String], rev: Rev) throws -> StateSnapshot {
+    private func snapshotValue(_ choices: [String]?, rev: Rev) throws -> StateSnapshot {
         guard case .status(_, let data) = try snapshot([try open(choices)], rev: rev) else { throw URLError(.unknown) }
         return try DeckJSON.decoder().decode(StateSnapshot.self, from: data)
     }
