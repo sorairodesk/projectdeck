@@ -26,6 +26,7 @@ use deck_store::{StoreError, StoredState};
 use super::bot_send::BotSent;
 use super::dot_writes::adopted_work;
 use super::executor_guard::is_leaving;
+use super::stall_watch::track_prs;
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
@@ -314,6 +315,19 @@ impl BeforeProblem {
             Self::Left => "作業が動いていない",
         }
     }
+}
+
+/// `track` に、CI の落ちていない開いた PR があるか。レビューか merge を待っているので、会話がなくても止まっていない。
+fn passing_pr(track: &Track, state: &StoredState) -> bool {
+    let linked = track_prs(track, state);
+    state.works.iter().any(|work| {
+        work.pr.as_ref().is_some_and(|pr| {
+            let item = GitHubItem::new(work.work.repo.clone(), IssueNumber(pr.number));
+            matches!(pr.state, PrState::Open | PrState::Draft)
+                && pr.ci != Some(CiState::Failed)
+                && linked.contains(&item)
+        })
+    })
 }
 
 /// 前の Track を待つ Track ごとの、待っている前の Track のうち最初に見せるものと、その問題。
@@ -659,15 +673,14 @@ impl Service {
             });
             let left = || {
                 let listed = left.contains(&before.id) && before.column == Column::InProgress;
-                // 失敗のあとに別の会話を始めていれば、手が空いていても、失敗のままではない。
-                let work = sessions
+                // 別の会話が続いていれば、手が空いていても、失敗のままではない。
+                let mut work = sessions
                     .iter()
                     .filter(|s| s.role == Some(SessionRole::Work));
-                let newest = work.max_by_key(|s| s.started_at);
-                let failed = newest.is_some_and(|s| {
-                    s.state == SessionState::Failed && failed_left.contains(&s.id)
-                });
-                listed || (failed && !open_pr)
+                let failed = work.clone().any(|s| failed_left.contains(&s.id))
+                    && work.all(|s| is_ended(s.state));
+                // CI の落ちた PR は、直す会話がないので進まない。
+                listed || (failed && !passing_pr(before, state))
             };
             if self.track_stopped(&before.id) {
                 Some(BeforeProblem::Stopped)

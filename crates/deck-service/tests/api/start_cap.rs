@@ -1284,15 +1284,22 @@ async fn a_failed_session_is_shown_until_the_work_goes_on() {
             "{other_first}"
         );
 
-        for (state, shown) in [(PrState::Open, false), (PrState::Closed, true)] {
+        for (state, ci, shown) in [
+            (PrState::Draft, CiState::Failed, true),
+            (PrState::Open, CiState::Failed, true),
+            (PrState::Open, CiState::Passed, false),
+            (PrState::Closed, CiState::Passed, true),
+        ] {
             {
                 let mut works = h.works.lock().unwrap();
                 let ten = works.works.iter_mut().find(|w| w.work.issue.0 == 10);
-                ten.unwrap().pr = Some(pr(state));
+                let mut now = pr(state);
+                now.ci = Some(ci);
+                ten.unwrap().pr = Some(now);
             }
             h.service.poll_works().unwrap();
             let label = badge(&h, 11).await.unwrap();
-            assert_eq!(label.ends_with(left), shown, "{state:?}: {label}");
+            assert_eq!(label.ends_with(left), shown, "{state:?} {ci:?}: {label}");
         }
 
         // 見張りが次に回る前に、始め直した会話の手が空いた。
@@ -1300,6 +1307,15 @@ async fn a_failed_session_is_shown_until_the_work_goes_on() {
         put_state(&h, &again, SessionState::Idle);
         let label = badge(&h, 11).await.unwrap();
         assert!(!label.ends_with(left), "{label}");
+
+        // あとから始めた会話が先に終わっていても、残った会話の失敗を出す。
+        put_state(&h, &again, SessionState::Done);
+        put_state(&h, &first, SessionState::Working);
+        watch(10);
+        put_state(&h, &first, SessionState::Failed);
+        watch(50);
+        let label = badge(&h, 11).await.unwrap();
+        assert!(label.ends_with(left), "{other_first}: {label}");
     }
 }
 
