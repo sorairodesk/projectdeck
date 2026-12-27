@@ -1557,7 +1557,7 @@ impl Service {
         target: &NoticeTarget,
         unused: &HashSet<ProjectId>,
     ) -> bool {
-        let kept = |track: &Track| track.column != Column::Idea;
+        let kept = |track: &Track| track.column != Column::Idea && !unused.contains(&track.project);
         let adopted = match target {
             NoticeTarget::Pr(pr) => tracks_with(state, pr).any(kept),
             NoticeTarget::Track(id) => state.tracks.iter().any(|t| &t.id == id && kept(t)),

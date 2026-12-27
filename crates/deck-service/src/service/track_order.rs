@@ -833,21 +833,20 @@ impl Service {
                 }));
             }
         };
-        // ぶつかりで待たせた作業の続きは、止まるように頼んだ会話（書けるものが先）に渡す。
+        // ぶつかりで待たせた作業の続きは、書ける会話がなければ、止まるように頼んだ Codex に渡す。
         let auto = track.auto_start.as_ref();
         let prompt = auto.and_then(|auto| auto.prompt.as_deref());
-        let held = match prompt.is_some_and(is_resume_prompt) {
+        let resumes = prompt.is_some_and(is_resume_prompt);
+        let held = match resumes {
             true => self.held_by_overlap(&track.id),
             false => BTreeSet::new(),
         };
-        let live = [true, false]
-            .into_iter()
-            .find_map(|writes| {
-                live_work(runtime, state, track, &work, |s| {
-                    held.contains(&s.id) && reads_only(s) != writes
-                })
-            })
-            .or_else(|| live_work(runtime, state, track, &work, |_| true));
+        let pick =
+            |only: &dyn Fn(&AgentSession) -> bool| live_work(runtime, state, track, &work, only);
+        let writer = resumes.then(|| pick(&|s| !reads_only(s))).flatten();
+        let live = writer
+            .or_else(|| pick(&|s| held.contains(&s.id)))
+            .or_else(|| pick(&|_| true));
         // Codex は読むだけで、実装から PR までは任せられないので、その会話が終わるまで待つ（#2178）。止まるように頼んだ
         // Codex にも、並べただけで始めたと残すと、渡る前に終わったとき、もう始まらないので、すぐ渡せるまで待つ（#90）。
         if live.is_some_and(|s| {
