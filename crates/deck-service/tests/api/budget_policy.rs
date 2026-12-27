@@ -199,6 +199,26 @@ async fn a_downgraded_launch_keeps_the_model_it_was_lowered_from() {
     assert_eq!(resumed["model"], "claude-sonnet-x");
     assert_eq!(resumed["model_source"], "project");
     assert_eq!(resumed["budget_downgraded_from"], "opus", "{resumed}");
+
+    // 作業の結果の記録にも残る（#2393）。
+    let track = card_of(&h.state().await, 1).track.id;
+    h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+        target: BindingTarget::Track(track.clone()),
+        session: id,
+    })]);
+    let done = UpdateTrackRequest {
+        column: Some(Column::Done),
+        ..track_change("done")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &done).await).await;
+    let lines = std::fs::read_to_string(h.home.path().join("run-outcomes.jsonl")).unwrap();
+    let mut runs = lines
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|line| line["type"] == "run");
+    let run = runs.next().unwrap();
+    assert_eq!(run["model_source"], "project");
+    assert_eq!(run["budget_downgraded_from"], "opus", "{run}");
 }
 
 #[tokio::test]
