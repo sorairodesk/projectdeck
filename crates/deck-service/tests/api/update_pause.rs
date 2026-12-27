@@ -2107,3 +2107,48 @@ async fn a_chat_revived_after_a_failed_close_is_continued_again() {
     h.halt(stop(&id), &[]);
     assert_eq!(house.record()["paused"][0]["session"], json!(id));
 }
+
+// ---- 前の実行のもののまま残った会話を閉じる（#1202） ----
+
+/// 閉じると終わった扱いになり、続きも頼まない。開き直しても、終わったまま。渡していない利用者の発言があれば、わけを返して
+/// 断り、続きの頼みも残す。
+#[tokio::test]
+async fn closing_a_chat_left_by_the_previous_run_ends_it() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.working("w").await;
+        h.drain();
+        h.halt(stop(&id), &[]);
+        let sent = h.service.send_message(&id, say("あとで", "m1"), true);
+        assert!(sent.unwrap().queued);
+        h.service.shutdown();
+        id
+    };
+    let paused = house.record();
+    assert_eq!(paused["paused"][0]["session"], json!(id));
+
+    let h = house.open();
+    let path = format!("/v2/sessions/{id}/close");
+    let refused = error(h.post(&path, &json!({})).await, ApiErrorKind::Conflict).await;
+    assert!(refused.message.contains("順番待ち"), "{}", refused.message);
+    assert_eq!(h.shown(&id).await.state, SessionState::Unknown);
+    assert_eq!(house.record(), paused, "断ったのに、続きの頼みを外した");
+
+    let waiting = h.queue(&queue_paths::session(&id)).await.messages;
+    let cancel = queue_paths::message(&waiting[0].id);
+    read::<QueuedMessage>(h.delete(&cancel).await).await;
+    let closed: SessionResponse = read(h.post(&path, &json!({})).await).await;
+    assert_eq!(closed.session.state, SessionState::Done);
+    assert_eq!(house.record(), Value::Null);
+    // もう一度閉じても同じ。
+    let again: SessionResponse = read(h.post(&path, &json!({})).await).await;
+    assert_eq!(again.session.state, SessionState::Done);
+    h.round();
+    h.service.shutdown();
+
+    let h = house.open();
+    h.round();
+    assert_eq!(h.shown(&id).await.state, SessionState::Done);
+    assert!(h.asked(&id).is_empty() && h.launched().is_empty());
+}

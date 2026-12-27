@@ -1465,3 +1465,56 @@ async fn sessions_of_finished_work_are_ended_after_a_restart() {
     assert_eq!(state_of("old-going"), Some(SessionState::Unknown));
     assert_ne!(state_of("old-queued"), Some(SessionState::Done));
 }
+
+/// 再起動で前の実行のもののまま残ったセッションを閉じると、作業が終わったと言えなくても `done` にする（#1202）。前の
+/// プロセスが残っている間は断る。サービスが再開する統括 bot の会話は、そのままにする。
+#[tokio::test]
+async fn closing_a_session_left_by_a_restart_ends_it_once_its_process_is_gone() {
+    let mut store = MemoryStore::default();
+    // 前の実行のプロセスの代わり。コマンドラインに会話の ID がある。
+    let mut left = std::process::Command::new("sh")
+        .args(["-c", "sleep 60; exit", "old-running"])
+        .spawn()
+        .unwrap();
+    let roles = [
+        ("old-running", SessionRole::Work, left.id()),
+        ("old-chat", SessionRole::Chat, 0),
+        ("old-dot", SessionRole::Coordinator, 0),
+    ];
+    let events = roles.map(|(id, role, pid)| {
+        let mut session = session(id, SessionState::Working);
+        session.ownership = Ownership::Owned(OwnedProcess { pid });
+        session.role = Some(role);
+        DeckEvent::SessionUpdated(session)
+    });
+    store.commit(at(T0), events.to_vec()).unwrap();
+    let h = harness_with(store);
+    let close = async |id: &str| {
+        let request = Request::post(format!("/v2/sessions/{id}/close"));
+        h.raw(request.body(Body::empty()).unwrap()).await
+    };
+    let state_of = async |id: &str| {
+        let sessions = h.state().await.sessions;
+        sessions.iter().find(|s| s.id.0 == id).unwrap().state
+    };
+
+    let refused = error(close("old-running").await, ApiErrorKind::Conflict).await;
+    assert_eq!(refused.hint, Some(ApiErrorHint::RetryLater));
+    assert_eq!(state_of("old-running").await, SessionState::Unknown);
+    left.kill().unwrap();
+    left.wait().unwrap();
+    for (id, _, _) in roles {
+        let closed: SessionResponse = read(close(id).await).await;
+        let expected = match id {
+            "old-dot" => SessionState::Unknown,
+            _ => SessionState::Done,
+        };
+        assert_eq!(closed.session.state, expected, "{id}");
+        assert_eq!(state_of(id).await, expected, "{id}");
+    }
+    // 終わったものには、もう送れない。
+    let send = say("続き", "m1");
+    let refused = h.post("/v2/sessions/old-chat/messages", &send).await;
+    let refused = error(refused, ApiErrorKind::Conflict).await;
+    assert_eq!(refused.hint, Some(ApiErrorHint::NewSession));
+}

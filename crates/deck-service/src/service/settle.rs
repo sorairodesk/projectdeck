@@ -19,16 +19,19 @@
 //! - close された PR は、作り直しのことがあるので終わりと見なさない。
 //! - ランタイムが持つもの、前の実行のプロセスがまだ残るもの、順番待ちの発言があるもの、止まったことを
 //!   dot にまだ知らせていないもの（`report_interrupted_workers` が続きを頼むか知らせる）は触らない。
+//!
+//! 閉じるよう頼まれたセッションは、作業が終わったと言えなくても、もう続けないものとして `Done` にする（#1202）。
+//! 今は閉じられないものは、わけを返して断る（[`Service::may_close_left`]）。
 
 use std::borrow::Cow;
 
 use deck_agent::AgentRuntime;
 use deck_api::*;
-use deck_store::{QueueTarget, StoredState};
+use deck_store::{QueueTarget, StoreError, StoredState};
 
 use super::attention_stale::latest_pr;
 use super::revive::previous_process_running;
-use super::{Service, lock};
+use super::{Inner, Service, conflict, lock};
 
 /// 前の実行のもののまま残った作業セッションのうち、終わった作業のもの。`skip` が true のものは除く。
 pub(super) fn settle(state: &StoredState, skip: &dyn Fn(&AgentSession) -> bool) -> Vec<SessionId> {
@@ -142,12 +145,10 @@ impl Service {
                 || self.guards_session(&session.id)
         });
         for id in done {
-            let Some(mut session) = state.sessions.iter().find(|s| s.id == id).cloned() else {
+            let Some(session) = state.sessions.iter().find(|s| s.id == id).cloned() else {
                 continue;
             };
-            session.state = SessionState::Done;
-            session.observed = None;
-            if let Err(error) = self.record(&mut inner, now, DeckEvent::SessionUpdated(session)) {
+            if let Err(error) = self.end_left(&mut inner, now, session) {
                 eprintln!(
                     "deck-service: 終わった作業のセッション {id} を終わった扱いにできない: {error}"
                 );
@@ -157,6 +158,70 @@ impl Service {
                 eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
             }
         }
+    }
+
+    /// 前の実行のもののまま残ったセッションを、終わった扱いにする。
+    fn end_left(
+        &self,
+        inner: &mut Inner,
+        now: Timestamp,
+        mut session: AgentSession,
+    ) -> Result<(), StoreError> {
+        session.state = SessionState::Done;
+        session.observed = None;
+        self.record(inner, now, DeckEvent::SessionUpdated(session))
+    }
+
+    /// 閉じるよう頼まれた `session` が、前の実行のもののまま残っていて、終わった扱いにしてよいか。残ったものでなければ
+    /// `false`。統括 bot の会話は、サービスが再開するので入れない。`Done` にすると作業フォルダも片付くので、まだ使われて
+    /// いるかもしれないものと、利用者の発言が渡らずに残るものは、わけを返して断る。
+    pub(super) fn may_close_left(
+        &self,
+        runtime: &dyn AgentRuntime,
+        session: &AgentSession,
+    ) -> Result<bool, ApiError> {
+        let id = &session.id;
+        if session.state != SessionState::Unknown
+            || session.role == Some(SessionRole::Coordinator)
+            || runtime.live_sessions().contains(id)
+            || runtime.parked_sessions().contains(id)
+        {
+            return Ok(false);
+        }
+        if previous_process_running(session) {
+            return Err(conflict(
+                "前の実行のプロセスがまだ動いているので、閉じられない。少し待ってからもう一度閉じる",
+            )
+            .with_hint(ApiErrorHint::RetryLater));
+        }
+        if self.guards_session(id) {
+            return Err(conflict(
+                "この会話の Codex が、まだ終わったと確かめられないので、閉じられない。確かめられたら、Deck が終わりにする（PC を再起動すると確かめられる）",
+            )
+            .with_hint(ApiErrorHint::RetryLater));
+        }
+        // 守りがなくても、残っていないとは言えない（`executor_guard.rs` の `left_codex`）。
+        if session.provider == Provider::Codex {
+            return Err(conflict(
+                "この会話の Codex が残っているか分からないので、閉じられない",
+            ));
+        }
+        // bot の発言は、終わったあとに片付ける（`drop_bot_messages_to_ended`）。
+        let target = QueueTarget::Session(id.clone());
+        if !lock(&self.inner).store.queued_messages(&target)?.is_empty() {
+            return Err(conflict(
+                "まだ渡していない発言が順番待ちに残っているので、閉じられない。発言を取り消してから、もう一度閉じる",
+            ));
+        }
+        Ok(true)
+    }
+
+    /// [`Self::may_close_left`] で確かめたセッションを、終わった扱いにする。
+    pub(super) fn close_left(&self, id: &SessionId) -> Result<(), ApiError> {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let session = self.find_session(&inner, id)?;
+        Ok(self.end_left(&mut inner, now, session)?)
     }
 }
 
