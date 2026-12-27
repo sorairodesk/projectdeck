@@ -20,6 +20,7 @@ use crate::chat::{self, PAGE_LIMIT};
 use crate::client;
 use crate::codex::{self, Offer};
 use crate::day_break::Dated;
+use crate::review_head::{self, Turn};
 use crate::route;
 use crate::sync::Shared;
 use crate::threads;
@@ -426,11 +427,22 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     let review_now = memo(move |_| {
         minute.get();
         info.with(|i| {
-            i.as_ref()
-                .map(|i| (i.session.state.in_turn(), i.is_current()))
+            i.as_ref().map_or((Turn::Unknown, false), |i| {
+                let halted = i.paused_since().is_some() || i.limited().is_some();
+                let current = i.is_current();
+                (review_head::turn(i.session.state, halted, current), current)
+            })
         })
-        .unwrap_or_default()
     });
+    // 出している変更が、作業の今の所まで追いついているかと、どのブランチのものか。
+    let progress = memo(move |_| {
+        shared.chat.with(|c| {
+            id.with_value(|id| c.is(id))
+                .then(|| review_head::progress(c.messages()))
+                .flatten()
+        })
+    });
+    let diff_branch = RwSignal::new(None::<String>);
     let to_latest = move || match pane {
         Some(pane) => pane.jump_to_latest(),
         None => scroll_to_bottom(),
@@ -765,10 +777,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     shared=shared
                     session=id
                     now=review_now
+                    branch=diff_branch
                     failed=Signal::derive(move || error.with(Option::is_some))
                     on_chat=Callback::new(move |()| switch_tab(SessionTab::Chat))
                 />
-                <SessionDiffView session=id review=review />
+                <SessionDiffView session=id review=review progress=progress branch=diff_branch />
             </div>
         </Show>
         <Show when=move || checkpoints_mounted.get() && can_diff.get()>

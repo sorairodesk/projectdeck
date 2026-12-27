@@ -8,7 +8,9 @@
 
 use std::sync::Arc;
 
-use deck_api::{ConversationMessage, MessageRole, SessionId, StateSnapshot};
+use deck_api::{
+    ContentBlock, ConversationMessage, MessageRole, SessionId, SessionState, StateSnapshot,
+};
 use serde_json::Value;
 
 use crate::agent_list::card_of;
@@ -38,7 +40,11 @@ pub fn last_reply<'a>(
         }
         let user = message.role == MessageRole::User;
         // ツールの結果も User の発言で届くので、本文か写真のあるものだけを、送った文と数える。
-        let said = !message.text().trim().is_empty() || user && !message.attachments.is_empty();
+        let text = message
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text(b) if !b.text.trim().is_empty()));
+        let said = text || user && !message.attachments.is_empty();
         match &mut last {
             _ if !said => {}
             Some(Reply { followed, .. }) if user => *followed = true,
@@ -52,6 +58,40 @@ pub fn last_reply<'a>(
         }
     }
     last
+}
+
+/// 作業がどこまで進んだかの目印：相手（サブエージェントとツールも含む）の最後の発言の番号。変更を取ったあとに
+/// 進んでいたら、その変更は古い。自分が送った文では進まない。
+pub fn progress<'a>(messages: impl Iterator<Item = &'a Arc<ConversationMessage>>) -> Option<u32> {
+    messages
+        .filter(|message| message.role == MessageRole::Assistant)
+        .map(|message| message.seq)
+        .max()
+}
+
+/// 相手の今の様子。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Turn {
+    Running,
+    /// ターンの終わりまで進んだ。
+    Ended,
+    /// 中断・失敗・更新の一時停止・利用枠で、途中で止まった。
+    Halted,
+    /// 観測がないか、サービスとつながっておらず手元の値が古い。
+    #[default]
+    Unknown,
+}
+
+/// `halted` は、更新のためか利用枠で止まっているか。`current` は、手元の状態を今の事実として出してよいか。
+pub fn turn(state: SessionState, halted: bool, current: bool) -> Turn {
+    match state {
+        _ if !current => Turn::Unknown,
+        _ if halted => Turn::Halted,
+        SessionState::Interrupted | SessionState::Failed => Turn::Halted,
+        SessionState::Unknown => Turn::Unknown,
+        SessionState::Idle | SessionState::Done => Turn::Ended,
+        _ => Turn::Running,
+    }
 }
 
 /// 要約の中身。
@@ -96,13 +136,17 @@ impl Reply {
         }
     }
 
-    /// いつの返答かの断り。今の作業の終わりの返答なら `None`。`in_turn` は、相手が作業の途中か。
-    pub fn note(&self, in_turn: bool) -> Option<&'static str> {
-        match (in_turn, self.followed) {
-            (true, true) => Some("今の作業を始める前の返答です。"),
-            (true, false) => Some("作業の途中の返答です。終わると新しくなります。"),
-            (false, true) => Some("このあとに送った文への返答は、まだありません。"),
-            (false, false) => None,
+    /// いつの返答かの断り。今の作業の終わりの返答なら `None`。
+    pub fn note(&self, turn: Turn) -> Option<&'static str> {
+        match (turn, self.followed) {
+            (Turn::Running, true) => Some("今の作業を始める前の返答です。"),
+            (Turn::Running, false) => Some("作業の途中の返答です。終わると新しくなります。"),
+            (_, true) => Some("このあとに送った文への返答は、まだありません。"),
+            (Turn::Halted, false) => Some("作業が途中で止まる前の返答です。"),
+            (Turn::Unknown, false) => {
+                Some("作業の今の様子が分からないので、途中の返答かもしれません。")
+            }
+            (Turn::Ended, false) => None,
         }
     }
 }
@@ -140,11 +184,30 @@ fn head(text: &str) -> String {
     format!("{text}{close}\n\n…")
 }
 
+/// 「ない」と書いてあるだけか。語は、サービスの読み方（`worker_report.rs` の `says_none`）と同じ。
+fn says_none(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['。', '.']).to_lowercase();
+    [
+        "",
+        "-",
+        "なし",
+        "特になし",
+        "質問なし",
+        "ありません",
+        "特にありません",
+        "質問はありません",
+        "none",
+        "n/a",
+        "null",
+    ]
+    .contains(&text.as_str())
+}
+
 /// 何も書いていない値か。
 fn is_blank(value: &Value) -> bool {
     match value {
         Value::Null => true,
-        Value::String(text) => ["", "-", "なし", "特になし"].contains(&text.trim()),
+        Value::String(text) => says_none(text),
         Value::Array(items) => items.iter().all(is_blank),
         Value::Object(map) => map.values().all(is_blank),
         Value::Bool(_) | Value::Number(_) => false,
@@ -251,14 +314,36 @@ pub enum PrResult {
         label: String,
         url: String,
         ci: Ci,
+        /// PR の先頭の commit（短い形）。CI はこの commit の結果。
+        head: Option<String>,
+        /// PR のブランチ。ほかのリポジトリ（fork）の PR と、分からないときは `None`。
+        branch: Option<String>,
     },
+}
+
+/// PR の結果と、下に出している変更の間柄。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Match {
+    Same,
+    Other,
+    /// 変更をまだ取っていないか、どちらかのブランチが分からない。
+    Unknown,
+}
+
+/// 1つの Track に、別の作業の PR もつながることがあるので、変更のブランチ `diff` と比べる。
+pub fn same_branch(pr: Option<&str>, diff: Option<&str>) -> Match {
+    match (pr, diff) {
+        (Some(pr), Some(diff)) if pr == diff => Match::Same,
+        (Some(_), Some(_)) => Match::Other,
+        _ => Match::Unknown,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ci {
     /// 結果の札と、色を選ぶクラス。
     Known(String, &'static str),
-    /// 検査がないか、まだ分からない。
+    /// 検査がない、閉じた PR、まだ取れていない、のどれか。
     Nothing,
     /// サービスとつながっておらず、手元の値が古い。
     Stale,
@@ -272,9 +357,18 @@ pub fn pr_result(state: &StateSnapshot, session: &SessionId, current: bool) -> P
     let Some(pr) = &card.display.pr else {
         return PrResult::NoPr;
     };
+    // カードの描く値と同じ PR の、元の値。
+    let source = card.pr.as_ref().filter(|source| source.url == pr.url);
     PrResult::Pr {
         label: pr.label.clone(),
         url: pr.url.clone(),
+        head: source
+            .and_then(|pr| pr.head_sha.as_deref())
+            .map(|sha| sha.get(..7).unwrap_or(sha).to_owned()),
+        branch: source
+            .and_then(|pr| pr.origin.as_ref())
+            .filter(|origin| !origin.cross_repository)
+            .map(|origin| origin.head_branch.clone()),
         ci: match &pr.ci {
             _ if !current => Ci::Stale,
             Some(ci) => Ci::Known(ci.label.clone(), card_tone_class(ci.tone)),
@@ -350,16 +444,56 @@ mod tests {
         let reply = last_reply(list.iter()).unwrap();
         assert_eq!(reply.message.seq, 2);
         // 終わった作業の返答には断りを付けず、途中のものはそう言う。
-        assert_eq!(reply.note(false), None);
-        assert!(reply.note(true).unwrap().starts_with("作業の途中"));
+        assert_eq!(reply.note(Turn::Ended), None);
+        let note = |turn| reply.note(turn).unwrap();
+        assert!(note(Turn::Running).starts_with("作業の途中"));
+        assert!(note(Turn::Halted).contains("止まる前"));
+        assert!(note(Turn::Unknown).contains("かもしれません"));
         // 次の文を送ったら、前の返答だと言う。
         list.push(said(6, "user", "ここも直して"));
         let reply = last_reply(list.iter()).unwrap();
-        assert!(reply.note(true).unwrap().contains("始める前"));
-        assert!(reply.note(false).unwrap().contains("まだありません"));
+        assert!(reply.note(Turn::Running).unwrap().contains("始める前"));
+        for turn in [Turn::Ended, Turn::Halted, Turn::Unknown] {
+            assert!(reply.note(turn).unwrap().contains("まだありません"));
+        }
         list.push(said(7, "assistant", "そこも直しました"));
-        assert_eq!(last_reply(list.iter()).unwrap().note(false), None);
+        assert_eq!(last_reply(list.iter()).unwrap().note(Turn::Ended), None);
         assert_eq!(last_reply([said(1, "user", "直して")].iter()), None);
+    }
+
+    /// 変更を取ったあとに進んだかは、相手の発言で見る。自分が送った文では進まない。
+    #[test]
+    fn progress_moves_only_with_the_worker() {
+        let mut list = vec![said(1, "user", "直して")];
+        assert_eq!(progress(list.iter()), None);
+        list.push(said(2, "assistant", "直しました"));
+        list.push(said(3, "user", "ここも"));
+        assert_eq!(progress(list.iter()), Some(2));
+        let tool = json!([{ "kind": "tool_use", "data": {
+            "block_id": "b", "tool_use_id": "u", "name": "Edit", "input_preview": "x" } }]);
+        list.push(message(4, "assistant", tool));
+        assert_eq!(progress(list.iter()), Some(4));
+    }
+
+    /// 終わったのは、次の送信待ちと正常な終わりだけ。
+    #[test]
+    fn only_a_finished_turn_counts_as_ended() {
+        use SessionState as S;
+        for (state, want) in [
+            (S::Idle, Turn::Ended),
+            (S::Done, Turn::Ended),
+            (S::Interrupted, Turn::Halted),
+            (S::Failed, Turn::Halted),
+            (S::Unknown, Turn::Unknown),
+            (S::Queued, Turn::Running),
+            (S::Working, Turn::Running),
+            (S::WaitingPermission, Turn::Running),
+            (S::WaitingInput, Turn::Running),
+        ] {
+            assert_eq!(turn(state, false, true), want, "{state:?}");
+            assert_eq!(turn(state, true, true), Turn::Halted, "{state:?}");
+            assert_eq!(turn(state, false, false), Turn::Unknown, "{state:?}");
+        }
     }
 
     #[test]
@@ -411,6 +545,7 @@ mod tests {
             r#"{"result":"done","did":"直した","note":"本番で落ちます"}"#,
             r#"{"result":"done","did":{"x":1}}"#,
             r#"{"result":"question","did":"直した"}"#,
+            r#"{"result":"question","did":"直した","question":"質問なし。"}"#,
             r#"{"result":"done","did":"直した","question":{"options":["A"]}}"#,
             r#"["done"]"#,
         ] {
@@ -429,7 +564,10 @@ mod tests {
         assert!(text.starts_with("```deck-report"));
         // 形どおりでも、結果のほかに何も書いていなければ、返答の先頭を出す。
         assert_eq!(
-            with_report("説明の文", r#"{"result":"done","did":"","left":"なし"}"#),
+            with_report(
+                "説明の文",
+                r#"{"result":"done","did":"","left":"なし","question":"質問はありません"}"#
+            ),
             Summary::Text {
                 text: "説明の文".into(),
                 broken: false
@@ -454,8 +592,9 @@ mod tests {
 
     #[test]
     fn the_pr_comes_from_the_card_of_the_track() {
-        let card = |pr: Value| {
+        let card = |pr: Value, source: Value| {
             json!({
+                "pr": source,
                 "track": {
                     "id": "t", "project": "p", "title": "t", "column": "in_progress", "links": [],
                     "created_at": "2001-09-09T01:46:40Z", "updated_at": "2001-09-09T01:46:40Z",
@@ -468,21 +607,24 @@ mod tests {
                 },
             })
         };
-        let state = |pr: Value| -> StateSnapshot {
+        let from = |pr: Value, source: Value| -> StateSnapshot {
             serde_json::from_value(json!({
                 "rev": 1, "generated_at": "2001-09-09T01:46:40Z",
                 "projects": [], "works": [], "sessions": [], "attention": [], "sources": [],
                 "bindings": [{ "session": "s", "target": { "kind": "track", "data": "t" } }],
-                "tracks": [card(pr)],
+                "tracks": [card(pr, source)],
             }))
             .unwrap()
         };
+        let state = |pr: Value| from(pr, Value::Null);
         let of = |pr: Value, current| pr_result(&state(pr), &SessionId("s".into()), current);
         let pr = |ci: Value| json!({ "label": "Draft #12", "url": "https://github.com/o/r/pull/12", "ci": ci });
         let shown = |ci| PrResult::Pr {
             label: "Draft #12".into(),
             url: "https://github.com/o/r/pull/12".into(),
             ci,
+            head: None,
+            branch: None,
         };
         let failed = pr(json!({ "label": "CI 失敗", "tone": "failed" }));
         assert_eq!(
@@ -493,6 +635,32 @@ mod tests {
         assert_eq!(of(failed, false), shown(Ci::Stale));
         assert_eq!(of(pr(Value::Null), true), shown(Ci::Nothing));
         assert_eq!(of(Value::Null, true), PrResult::NoPr);
+        // どの commit の結果かと、どのブランチの PR かも言う。fork のブランチは、同じ名前でも別のもの。
+        let source = |number: u32, fork: bool| {
+            json!({
+                "repo": "o/r", "number": number, "state": "draft",
+                "url": format!("https://github.com/o/r/pull/{number}"), "head_sha": "0123456789",
+                "origin": { "author": "a", "head_branch": "fix/x", "cross_repository": fork },
+            })
+        };
+        let facts = |source: Value| match pr_result(
+            &from(pr(Value::Null), source),
+            &SessionId("s".into()),
+            true,
+        ) {
+            PrResult::Pr { head, branch, .. } => (head, branch),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            facts(source(12, false)),
+            (Some("0123456".into()), Some("fix/x".into()))
+        );
+        assert_eq!(facts(source(12, true)), (Some("0123456".into()), None));
+        assert_eq!(facts(source(13, false)), (None, None));
+        assert_eq!(same_branch(Some("a"), Some("a")), Match::Same);
+        assert_eq!(same_branch(Some("a"), Some("b")), Match::Other);
+        assert_eq!(same_branch(None, Some("b")), Match::Unknown);
+        assert_eq!(same_branch(Some("a"), None), Match::Unknown);
         let other = SessionId("other".into());
         assert_eq!(
             pr_result(&state(Value::Null), &other, true),

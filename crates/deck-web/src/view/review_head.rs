@@ -5,17 +5,20 @@ use deck_api::SessionId;
 use leptos::prelude::*;
 
 use crate::markdown::safe_external;
-use crate::review_head::{Ci, PrResult, Summary, last_reply, pr_result};
+use crate::review_head::{Ci, Match, PrResult, Summary, Turn, last_reply, pr_result, same_branch};
 use crate::sync::Shared;
 use crate::view::markdown::markdown_view;
+use crate::view::parts::{Notice, NoticeKind};
 use crate::view::small::{click_fn, memo};
 
 #[component]
 pub fn ReviewHead(
     shared: Shared,
     session: StoredValue<SessionId>,
-    /// 作業の途中か、手元の状態を今の事実として出してよいか。
-    now: Memo<(bool, bool)>,
+    /// 相手の今の様子と、手元の状態を今の事実として出してよいか。
+    now: Memo<(Turn, bool)>,
+    /// 下に出している変更のブランチ。
+    branch: RwSignal<Option<String>>,
     /// 会話を取得できなかったか。
     failed: Signal<bool>,
     /// 「会話」へ切り替える。
@@ -92,17 +95,34 @@ pub fn ReviewHead(
         Some(PrResult::NoPr) => {
             view! { <p class="weak">"この作業の PR はまだありません。"</p> }.into_any()
         }
-        Some(PrResult::Pr { label, url, ci }) => {
+        Some(PrResult::Pr { label, url, ci, head, branch: of }) => {
             let (badge, text) = match ci {
                 Ci::Known(label, tone) => (
                     Some(view! { <span class=format!("badge {tone}")>{label}</span> }),
-                    "CI は PR に push した分の結果です。下の変更には、まだ commit や push をしていない分も入ります。",
+                    match head {
+                        Some(head) => format!("CI は PR の先頭（{head}）の結果です。"),
+                        None => "CI は PR に push した分の結果です。".into(),
+                    },
                 ),
                 Ci::Nothing => (
                     None,
-                    "CI の結果はありません。下の変更には、まだ commit や push をしていない分も入ります。",
+                    "CI の結果は出せません（検査がないか、閉じた PR か、まだ取れていません）。".into(),
                 ),
-                Ci::Stale => (None, "Deck とつながっていないので、今の CI の結果は分かりません。"),
+                Ci::Stale => (
+                    None,
+                    "Deck とつながっていないので、今の CI の結果は分かりません。".into(),
+                ),
+            };
+            let hint = |text: &'static str| view! { <p class="hint">{text}</p> }.into_any();
+            let range = match same_branch(of.as_deref(), branch.get().as_deref()) {
+                Match::Same => hint("下の変更には、まだ commit や push をしていない分も入ります。"),
+                Match::Other => view! {
+                    <Notice kind=NoticeKind::Warn>"この PR は、下の変更とは別のブランチのものです。"</Notice>
+                }
+                .into_any(),
+                Match::Unknown => hint(
+                    "Track につないだ PR です。下の変更と同じブランチかは、確かめられていません。",
+                ),
             };
             view! {
                 <p class="review-head-pr">
@@ -110,6 +130,7 @@ pub fn ReviewHead(
                     {badge}
                 </p>
                 <p class="hint">{text}</p>
+                {range}
             }
             .into_any()
         }

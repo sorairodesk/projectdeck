@@ -162,12 +162,21 @@ type Notes = Arc<HashMap<NoteKey, Vec<Comment>>>;
 
 /// 変更の画面。
 #[component]
-pub fn SessionDiffView(session: StoredValue<SessionId>, review: ReviewDraft) -> impl IntoView {
+pub fn SessionDiffView(
+    session: StoredValue<SessionId>,
+    review: ReviewDraft,
+    /// 作業がどこまで進んだか（[`crate::review_head::progress`]）。変更を取ったあとに進んだら、古いと知らせる。
+    progress: Memo<Option<u32>>,
+    /// 出している変更のブランチを入れる。頭の PR の結果が、同じブランチのものかを見る（#483）。
+    branch: RwSignal<Option<String>>,
+) -> impl IntoView {
     let diff = RwSignal::new(None::<Arc<SessionDiff>>);
     let error = RwSignal::new(None::<String>);
     let loading = RwSignal::new(false);
     let open_at = RwSignal::new(None::<LineKey>);
     let text = RwSignal::new(String::new());
+    // 出している変更を頼んだときの `progress`。
+    let taken = RwSignal::new(None::<u32>);
     let load = move || {
         if loading.try_get_untracked() != Some(false) {
             return;
@@ -177,9 +186,12 @@ pub fn SessionDiffView(session: StoredValue<SessionId>, review: ReviewDraft) -> 
         };
         loading.try_set(true);
         error.try_set(None);
+        let at = progress.try_get_untracked().flatten();
         spawn_local(async move {
             match client::fetch_session_diff(&id).await {
                 Ok(found) => {
+                    taken.try_set(at);
+                    branch.try_set(found.branch.clone());
                     // 番号で覚えた開いている行は、取り直すと別の行を指しうる。
                     open_at.try_set(None);
                     diff.try_set(Some(Arc::new(found)));
@@ -192,6 +204,20 @@ pub fn SessionDiffView(session: StoredValue<SessionId>, review: ReviewDraft) -> 
         });
     };
     load();
+    // 会話より先に変更が届いたら、最初に届いた会話の所で取ったものとみなす。
+    effect(move |_| {
+        let now = progress.get();
+        if diff.with(Option::is_some) && taken.with_untracked(Option::is_none) {
+            taken.set(now);
+        }
+    });
+    let old = memo(move |_| {
+        diff.with(Option::is_some)
+            && taken
+                .get()
+                .zip(progress.get())
+                .is_some_and(|(at, now)| now > at)
+    });
     let notes = memo(move |_| {
         let mut map: HashMap<NoteKey, Vec<Comment>> = HashMap::new();
         review.review.try_with(|review| {
@@ -231,6 +257,11 @@ pub fn SessionDiffView(session: StoredValue<SessionId>, review: ReviewDraft) -> 
                 </button>
             </div>
             <p class="hint">"行を押すと、その行へのコメントを書けます。溜めたコメントは下の入力欄の上から、まとめて送れます。キーボードでは上下の矢印で行を移り、Enter で開きます。"</p>
+            {move || old.get().then(|| view! {
+                <Notice kind=NoticeKind::Warn>
+                    "この変更を取ったあとに、作業が進んでいます。上の要約と合わないことがあるので、取り直してください。"
+                </Notice>
+            })}
             {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("変更を取得できません：{m}")}</Notice> })}
             {move || {
                 (diff.with(Option::is_none) && loading.get() && error.with(Option::is_none)).then(|| view! {
