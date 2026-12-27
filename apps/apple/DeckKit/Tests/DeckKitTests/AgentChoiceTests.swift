@@ -73,6 +73,7 @@ final class AgentChoiceTests: XCTestCase {
         XCTAssertEqual(shown(model), AgentChoice(model: "haiku"))
 
         model.apply(changed(rev: 101, model: "sonnet"))
+        XCTAssertEqual(shown(model), AgentChoice(model: "haiku"))
         model.apply(changed(rev: 102, model: "haiku"))
         XCTAssertEqual(shown(model), AgentChoice(model: "haiku"))
         model.apply(changed(rev: 103, model: "opus"))
