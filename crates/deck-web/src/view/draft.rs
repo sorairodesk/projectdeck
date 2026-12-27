@@ -9,7 +9,7 @@ use crate::base::ClientError;
 use crate::client;
 use crate::threads::{self, DraftStatus};
 use crate::view::parts::{Notice, NoticeKind};
-use crate::view::small::{Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{Memo, Show, change_fn, click_fn, effect, memo, spawn_local};
 
 /// 返ってきた投稿で、手元のスレッドの同じ投稿を置き換える。
 fn replace_post(data: RwSignal<Option<ThreadPage>>, post: ThreadPost) {

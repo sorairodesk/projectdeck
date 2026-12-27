@@ -3,18 +3,90 @@
 //! Leptos の `Memo::new`・`Effect::new`・`<Show>`・`<For>` と `on:click` などは、渡すクロージャごとに中の一式
 //! （生で 0.4〜4 KB ほど）が作り直される。クロージャの型はどれも違うので使う所の数だけ増え、画面では全体の
 //! 約 10% になっていた。ここの関数と部品は、クロージャを `Box` か `Arc` に入れて型をそろえてから渡すので、一式は
-//! 1つ（`memo` と `effect` は値の型ごとに1つ）で済む（docs/wasm-size.md）。動きは元と同じ。画面のコードでは
-//! こちらを使う。`Show` と `For` は、`use` で名前を挙げると Leptos のものより先に選ばれる。
+//! 1つ（`effect` は値の型ごとに1つ）で済む（docs/wasm-size.md）。`memo` は値の型も隠し、[`Memo`] で返す。動きは元と
+//! 同じ。画面のコードではこちらを使う。`Show`・`For`・`Memo` は、`use` で名前を挙げると Leptos のものより先に選ばれる。
 
 use std::any::Any;
 use std::hash::Hash;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use leptos::ev::{Event, MouseEvent};
 use leptos::prelude::*;
 
+use crate::memo_value::MemoValue;
 use crate::row_key::RowKey;
+
+/// Leptos の `Memo` の、値の型を隠したもの。計算し直し・比べ・読むための一式（生で値の型ごとに 3 KB ほど）が、1つで済む。
+/// 使い方と動きは元と同じ。`use` で名前を挙げると、Leptos のものより先に選ばれる。
+pub struct Memo<T> {
+    inner: leptos::prelude::Memo<MemoValue>,
+    value: PhantomData<fn() -> T>,
+}
+
+impl<T> Copy for Memo<T> {}
+
+impl<T> Clone for Memo<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// 読み方は Leptos の `With`・`Get` と同じ。`try_` は、`Memo` が片付いていれば `None`。
+impl<T: 'static> Memo<T> {
+    #[track_caller]
+    pub fn with<U>(&self, fun: impl FnOnce(&T) -> U) -> U {
+        fun(self.inner.read().get())
+    }
+
+    #[track_caller]
+    pub fn try_with<U>(&self, fun: impl FnOnce(&T) -> U) -> Option<U> {
+        Some(fun(self.inner.try_read()?.get()))
+    }
+
+    #[track_caller]
+    pub fn with_untracked<U>(&self, fun: impl FnOnce(&T) -> U) -> U {
+        fun(self.inner.read_untracked().get())
+    }
+
+    #[track_caller]
+    pub fn try_with_untracked<U>(&self, fun: impl FnOnce(&T) -> U) -> Option<U> {
+        Some(fun(self.inner.try_read_untracked()?.get()))
+    }
+}
+
+impl<T: Clone + 'static> Memo<T> {
+    #[track_caller]
+    pub fn get(&self) -> T {
+        self.with(T::clone)
+    }
+
+    #[track_caller]
+    pub fn try_get(&self) -> Option<T> {
+        self.try_with(T::clone)
+    }
+
+    #[track_caller]
+    pub fn get_untracked(&self) -> T {
+        self.with_untracked(T::clone)
+    }
+
+    #[track_caller]
+    pub fn try_get_untracked(&self) -> Option<T> {
+        self.try_with_untracked(T::clone)
+    }
+}
+
+/// 部品の引数（`Signal`）に渡すとき。読むたびに値を写すので、大きい値を何度も読む所には `Memo` のまま渡す。
+impl<T: Clone + Send + Sync + 'static> From<Memo<T>> for Signal<T> {
+    #[track_caller]
+    fn from(memo: Memo<T>) -> Self {
+        // 元の `Memo` が先に片付いても読めるように、中身を分けて持つ（Leptos のものと同じ）。
+        let memo = ArcMemo::from(memo.inner);
+        Signal::derive(move || memo.with(|value| value.get::<T>().clone()))
+    }
+}
 
 /// `Memo::new`。
 #[track_caller]
@@ -24,7 +96,17 @@ pub fn memo<T: PartialEq + Send + Sync + 'static>(
     type Fun<T> = Box<dyn Fn(Option<&T>) -> T + Send + Sync>;
     #[track_caller]
     fn boxed<T: PartialEq + Send + Sync + 'static>(fun: Fun<T>) -> Memo<T> {
-        Memo::new(fun)
+        let inner = hidden(Box::new(move |before| {
+            MemoValue::new(fun(before.map(MemoValue::get)))
+        }));
+        Memo {
+            inner,
+            value: PhantomData,
+        }
+    }
+    #[track_caller]
+    fn hidden(fun: Fun<MemoValue>) -> leptos::prelude::Memo<MemoValue> {
+        leptos::prelude::Memo::new(fun)
     }
     boxed(Box::new(fun))
 }

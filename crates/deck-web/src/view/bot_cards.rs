@@ -9,7 +9,7 @@ use crate::bot_cards::{self, BotCard, Link, Results};
 use crate::chat;
 use crate::sync::Shared;
 use crate::view::session::RowItem;
-use crate::view::small::memo;
+use crate::view::small::{Memo, memo};
 
 /// 1つの発言の中の書き込みごとにカードを出す。なければ何も出さない。
 #[component]

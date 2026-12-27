@@ -834,22 +834,28 @@ fn batch(
     events: Vec<DeckEvent>,
 ) -> Result<Vec<DeckEvent>, StoreError> {
     let mut batch = Vec::new();
-    // 列の移動の行を作るときだけ読む。記録する前なので、どの出来事から見ても同じ。
-    let mut before = None;
+    // 作業と Track の行を作るときだけ、1回読む。記録する前なので、どの出来事から見ても同じ。
+    let compared = |event: &DeckEvent| {
+        matches!(
+            event,
+            DeckEvent::TrackUpdated(_) | DeckEvent::WorkUpdated(_)
+        )
+    };
+    let state = match events.iter().any(compared) {
+        true => Some(inner.store.state()?),
+        false => None,
+    };
+    let before = state.as_ref().map(work_column::Before::of);
     for mut event in events {
         if let DeckEvent::SessionUpdated(session) = &mut event {
             session.freshness = Freshness::classify(session.observed.as_ref().map(|o| o.at), at);
         }
         let mut timeline = Vec::new();
-        if matches!(
-            event,
-            DeckEvent::TrackUpdated(_) | DeckEvent::WorkUpdated(_)
-        ) {
-            let before = match &mut before {
-                Some(before) => before,
-                empty => empty.insert(inner.store.state()?),
-            };
+        if let Some(before) = &before {
             timeline.extend(work_column::moved_line(before, at, &event));
+            if let DeckEvent::WorkUpdated(work) = &event {
+                timeline.extend(pr_line(before, at, work));
+            }
         }
         timeline.extend(timeline_of(inner, at, &event)?);
         batch.push(event);
@@ -858,8 +864,38 @@ fn batch(
     Ok(batch)
 }
 
+/// 作業の PR が作られたか、merge された行。
+fn pr_line(
+    before: &work_column::Before<'_>,
+    at: Timestamp,
+    work: &WorkSummary,
+) -> Option<TimelineEntry> {
+    let old = before.fetched(&work.work)?.pr.as_ref();
+    let pr = work.pr.as_ref()?;
+    let (kind, what) = match pr.state {
+        PrState::Merged if old.map(|old| old.state) != Some(PrState::Merged) => {
+            (TimelineKind::PrMerged, " merge された")
+        }
+        PrState::Open | PrState::Draft | PrState::Closed
+            if old.map(|old| old.number) != Some(pr.number) =>
+        {
+            (TimelineKind::PrOpened, "作られた")
+        }
+        _ => return None,
+    };
+    // `rev` と `at` は保存が上書きする。
+    Some(TimelineEntry {
+        rev: Rev(0),
+        at,
+        kind,
+        summary: format!("「{}」の PR #{} が{what}", work.title, pr.number),
+        work: Some(work.work.clone()),
+        session: None,
+    })
+}
+
 /// 出来事から、全体の流れに足す行を作る。当てはめる前の状態と比べる。列の移動の行は
-/// [`work_column::moved_line`] が作る。
+/// [`work_column::moved_line`]、作業の PR の行は [`pr_line`] が作る。
 fn timeline_of(
     inner: &Inner,
     at: Timestamp,
@@ -876,41 +912,6 @@ fn timeline_of(
         session,
     };
     match event {
-        DeckEvent::WorkUpdated(work) => {
-            let state = inner.store.state()?;
-            // 初めて取得した作業は基準として保存するだけにし、変化として出さない。保存にない作業と、
-            // 旧データから移しただけで一度も取得していない作業（移行は `updated_at` を持たず、GitHub の
-            // 取得は必ず入れる）が当たる。
-            let Some(before) = state
-                .works
-                .iter()
-                .find(|w| w.work == work.work && w.updated_at.is_some())
-            else {
-                return Ok(lines);
-            };
-            let target = Some(work.work.clone());
-            if let Some(pr) = &work.pr {
-                let before_state = before.pr.as_ref().map(|pr| pr.state);
-                if before.pr.as_ref().map(|pr| pr.number) != Some(pr.number)
-                    && pr.state != PrState::Merged
-                {
-                    lines.push(line(
-                        TimelineKind::PrOpened,
-                        format!("「{}」の PR #{} が作られた", work.title, pr.number),
-                        target.clone(),
-                        None,
-                    ));
-                }
-                if pr.state == PrState::Merged && before_state != Some(PrState::Merged) {
-                    lines.push(line(
-                        TimelineKind::PrMerged,
-                        format!("「{}」の PR #{} が merge された", work.title, pr.number),
-                        target,
-                        None,
-                    ));
-                }
-            }
-        }
         DeckEvent::SessionUpdated(session) if matches!(session.ownership, Ownership::Owned(_)) => {
             let state = inner.store.state()?;
             let before = state.sessions.iter().find(|s| s.id == session.id);
@@ -2359,6 +2360,76 @@ fn launch_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR の行は、前になかった PR が出たときと、merge されたときだけ出す。初めて取得した作業では出さない。
+    #[test]
+    fn a_pull_request_line_appears_only_when_it_is_new_or_merged() {
+        use PrState::{Closed, Draft, Merged, Open};
+        let at = Timestamp::from_unix_secs(100).unwrap();
+        let work = |fetched: bool, pr: Option<(u32, PrState)>| WorkSummary {
+            work: WorkRef {
+                project: ProjectId("p".into()),
+                repo: RepoRef {
+                    owner: "o".into(),
+                    name: "r".into(),
+                },
+                issue: IssueNumber(1),
+            },
+            title: "W".into(),
+            column: Column::Idea,
+            priority: None,
+            tags: vec![],
+            pr: pr.map(|(number, state)| PrRef {
+                number,
+                url: String::new(),
+                state,
+                head_sha: None,
+                ci: None,
+                origin: None,
+            }),
+            triage: None,
+            outside_author: None,
+            updated_at: fetched.then_some(at),
+        };
+        let line = |stored: Option<WorkSummary>, pr| {
+            let state = StoredState {
+                works: stored.into_iter().collect(),
+                ..StoredState::default()
+            };
+            let before = work_column::Before::of(&state);
+            pr_line(&before, at, &work(true, pr)).map(|line| (line.kind, line.summary))
+        };
+        let opened = |n| {
+            let text = format!("「W」の PR #{n} が作られた");
+            Some((TimelineKind::PrOpened, text))
+        };
+        let merged = |n| {
+            let text = format!("「W」の PR #{n} が merge された");
+            Some((TimelineKind::PrMerged, text))
+        };
+        let kept = |old, new| line(Some(work(true, old)), new);
+
+        assert_eq!(kept(None, Some((7, Open))), opened(7));
+        assert_eq!(kept(None, Some((7, Merged))), merged(7));
+        assert_eq!(kept(Some((7, Open)), Some((8, Draft))), opened(8));
+        assert_eq!(kept(Some((7, Open)), Some((7, Merged))), merged(7));
+        assert_eq!(kept(Some((7, Merged)), Some((8, Open))), opened(8));
+        for (old, new) in [
+            (Some((7, Draft)), Some((7, Open))),
+            (Some((7, Open)), Some((7, Closed))),
+            (Some((7, Merged)), Some((7, Merged))),
+            (Some((7, Open)), None),
+        ] {
+            assert_eq!(kept(old, new), None, "{old:?} → {new:?}");
+        }
+        assert_eq!(line(None, Some((7, Open))), None, "保存にない");
+        let moved = work(false, None);
+        assert_eq!(
+            line(Some(moved), Some((7, Merged))),
+            None,
+            "一度も取得していない"
+        );
+    }
 
     /// 画面に出す文には、サーバのパスと OS の生のエラーを入れない（#375）。
     #[test]

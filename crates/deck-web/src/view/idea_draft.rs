@@ -10,7 +10,7 @@ use web_sys::HtmlInputElement;
 use crate::client;
 use crate::idea_draft::{self, DraftEdit};
 use crate::sync::Shared;
-use crate::view::small::{change_fn, memo, spawn_local};
+use crate::view::small::{Memo, change_fn, memo, spawn_local};
 
 /// 下書きの題と本文の欄。直した内容は `edits` に Idea の ID で残し、画面を切り替えても消さない。
 #[component]

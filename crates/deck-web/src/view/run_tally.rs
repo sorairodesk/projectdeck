@@ -12,7 +12,7 @@ use crate::client;
 use crate::run_tally::{self, TallyPeriod, TallyRow};
 use crate::sort::SmallSort;
 use crate::view::parts::{Notice, NoticeKind, SectionTitle};
-use crate::view::small::{change_fn, effect, memo};
+use crate::view::small::{Memo, change_fn, effect, memo};
 use crate::view::time::{local_time, now};
 
 /// 取れた実績表と、取ったときの期間。画面の期間の言葉は、選んだ値ではなくこちらから出す。

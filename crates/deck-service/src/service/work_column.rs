@@ -15,11 +15,12 @@
 //! `WorkUpdated` は流れないので、Web は `TrackUpdated` を当てるときに作業の列もそろえる
 //! （deck-web の `deck.rs`）。
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use deck_api::{
-    Column, DeckEvent, GitHubItem, Rev, TimelineEntry, TimelineKind, Timestamp, Track, WorkRef,
-    WorkSummary,
+    Column, DeckEvent, GitHubItem, Rev, TimelineEntry, TimelineKind, Timestamp, Track, TrackId,
+    WorkRef, WorkSummary,
 };
 use deck_store::{StoreError, StoredState};
 
@@ -65,29 +66,59 @@ fn item_of(work: &WorkSummary) -> GitHubItem {
 #[derive(Debug, Default)]
 pub(crate) struct HeldWorkColumns(Option<(Rev, WorkColumns)>);
 
-/// 全体の流れの「〜が Todo に移った」の行。`before` は出来事を記録する前の状態。
+/// 出来事を記録する前の状態と、それを引く表。作業は1000件まとめて変わることがあるので、読むのも表を作るのも、
+/// 1回の記録につき1度だけにする（#2450）。
+pub(super) struct Before<'a> {
+    state: &'a StoredState,
+    /// 一度でも取得した作業。
+    fetched: HashMap<&'a WorkRef, &'a WorkSummary>,
+    tracks: HashMap<&'a TrackId, &'a Track>,
+    columns: OnceCell<WorkColumns>,
+}
+
+impl<'a> Before<'a> {
+    pub(super) fn of(state: &'a StoredState) -> Self {
+        let fetched = state.works.iter().filter(|w| w.updated_at.is_some());
+        Self {
+            state,
+            fetched: fetched.map(|w| (&w.work, w)).collect(),
+            tracks: state.tracks.iter().map(|t| (&t.id, t)).collect(),
+            columns: OnceCell::new(),
+        }
+    }
+
+    /// 前の値と比べてよい作業。初めて取得した作業は基準として保存するだけにし、変化として出さない。保存にない
+    /// 作業と、旧データから移しただけで一度も取得していない作業（移行は `updated_at` を持たず、GitHub の
+    /// 取得は必ず入れる）は `None`。
+    pub(super) fn fetched(&self, work: &WorkRef) -> Option<&'a WorkSummary> {
+        self.fetched.get(work).copied()
+    }
+
+    fn columns(&self) -> &WorkColumns {
+        let columns = || WorkColumns::of(&self.state.tracks);
+        self.columns.get_or_init(columns)
+    }
+}
+
+/// 全体の流れの「〜が Todo に移った」の行。
 ///
 /// 列を決めるのは Track なので、Track の列が変わったときに1行出す（つないだ Issue が複数でも1行）。
 /// 看板の Status の変化では出さない。Track のない Issue だけは、閉じたか開き直したときに出す。
 /// 閉じて Track も Done になるときは、Track の行だけになる。
 pub(super) fn moved_line(
-    before: &StoredState,
+    before: &Before<'_>,
     at: Timestamp,
     event: &DeckEvent,
 ) -> Option<TimelineEntry> {
     let (title, column, work) = match event {
         DeckEvent::TrackUpdated(track) => {
-            let old = before.tracks.iter().find(|t| t.id == track.id)?;
+            let old = before.tracks.get(&track.id)?;
             (old.column != track.column).then_some(())?;
-            (&track.title, track.column, first_work(before, track))
+            (&track.title, track.column, first_work(before.state, track))
         }
         DeckEvent::WorkUpdated(work) => {
-            // 初めて取得した作業は基準にするだけ（`timeline_of` と同じ）。
-            let old = before
-                .works
-                .iter()
-                .find(|w| w.work == work.work && w.updated_at.is_some())?;
-            let columns = WorkColumns::of(&before.tracks);
+            let old = before.fetched(&work.work)?;
+            let columns = before.columns();
             let (mut old, mut new) = (old.clone(), work.clone());
             (columns.of_work(work).is_none()).then_some(())?;
             columns.show(&mut old);
@@ -119,7 +150,8 @@ pub(super) fn moved_line(
 fn first_work(state: &StoredState, track: &Track) -> Option<WorkRef> {
     let mut items = track.links.iter().filter_map(|link| link.item.github());
     items.find_map(|item| {
-        let mut found = state.works.iter().filter(|w| item_of(w) == *item);
+        let same = |w: &&WorkSummary| w.work.issue == item.number() && item_of(w) == *item;
+        let mut found = state.works.iter().filter(same);
         let first = found.clone().next();
         let own = found.find(|w| w.work.project == track.project);
         own.or(first).map(|w| w.work.clone())

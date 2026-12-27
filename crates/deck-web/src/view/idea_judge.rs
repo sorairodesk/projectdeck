@@ -30,7 +30,7 @@ use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::lazy_part::{Part, split_fn};
 use crate::view::palette::dialog_frame;
 use crate::view::parts::{Notice, NoticeKind};
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Memo, Show, change_fn, click_fn, effect, memo, spawn_local};
 
 /// 進んでいる間に取り直す間隔（ミリ秒）。
 const POLL_MS: i32 = 3000;
