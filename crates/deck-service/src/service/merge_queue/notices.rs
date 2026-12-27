@@ -24,6 +24,9 @@
 //! 検査の失敗・時間）に当たったら送らずに利用者の判断待ちを開く。止めた PR には、マージキューの失敗も
 //! 知らせない。CI が通ったら、前に失敗を知らせていたセッションにだけ「CI が通りました」を1回知らせる。
 //!
+//! 始めたあとで利用者が採用を取り消した（Idea に戻したか見送った）作業へは、作業セッションに送る節目を渡さず、
+//! 知らせ済みにもしない。採用し直せば、残っている節目が届く（#1797）。merge か close を bot に伝える分は変わらない。
+//!
 //! 作業の PR の merge か close は、作業セッションではなく、その dot に「次にすることがあれば」と知らせる。
 //! 作業の前に決めたことか確かめた食い違いのある作業の merge では、その前に「作業の終わりの確かめ」
 //! （converge、#95。`dot_workers.rs`）も知らせる。確かめてから次を決めるので、この順にする。どちらも
@@ -532,12 +535,21 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
 
 /// PR が入っている Track。PR をつないだ Track か、PR の作業の Issue をつないだ Track。
 pub(super) fn track_of<'a>(state: &'a StoredState, pr: &GitHubItem) -> Option<&'a Track> {
+    tracks_with(state, pr).next()
+}
+
+/// [`track_of`] の、当たるものを全部返す形。
+fn tracks_with<'a>(
+    state: &'a StoredState,
+    pr: &GitHubItem,
+) -> impl Iterator<Item = &'a Track> + use<'a> {
     let issues: Vec<GitHubItem> = works_of_pr(state, pr)
         .map(|w| GitHubItem::new(w.repo.clone(), w.issue))
         .collect();
-    state.tracks.iter().find(|track| {
+    let pr = pr.clone();
+    state.tracks.iter().filter(move |track| {
         track.links.iter().any(|link| match &link.item {
-            TrackItem::Pr(item) => item == pr,
+            TrackItem::Pr(item) => *item == pr,
             TrackItem::Issue(item) => issues.contains(item),
             TrackItem::Doc(_) => false,
         })
@@ -1082,14 +1094,25 @@ impl Service {
                 }
             }
         };
-        current
+        let waiting: Vec<(&NoticeTarget, SessionId)> = current
             .iter()
             .filter(|n| !n.to_worker_dot && !memory.is_seen(&n.key))
             .filter(|n| !matches!(&n.target, NoticeTarget::Pr(pr) if pr_over(state, pr)))
             .filter(|n| n.fix.as_ref().is_none_or(told))
-            .filter_map(|n| pick_writer(&writers(state, &n.target)).map(|s| s.id.clone()))
-            .filter(|id| tracks_of(state, id).contains(track))
-            .collect()
+            .filter_map(|n| {
+                let writer = pick_writer(&writers(state, &n.target))?;
+                Some((&n.target, writer.id.clone()))
+            })
+            .filter(|(_, id)| tracks_of(state, id).contains(track))
+            .collect();
+        drop(memory);
+        let mut found = BTreeSet::new();
+        for (target, id) in waiting {
+            if !found.contains(&id) && !self.target_withdrawn(state, target) {
+                found.insert(id);
+            }
+        }
+        found
     }
 
     /// 新しい PR の節目を、書いている作業セッションか企画の dot に知らせる。`runtime`・`inner`・
@@ -1170,13 +1193,17 @@ impl Service {
             let guarded = !notice.to_worker_dot
                 && (self.target_guarded(&state, &notice.target)
                     || self.target_drains(&state, &notice.target));
-            if !notice.to_worker_dot && (guarded || self.target_stopped(&state, &notice.target)) {
+            // 利用者が採用を取り消した作業も、採用し直すまで同じ扱いにする（#1797）。
+            let withdrawn = !notice.to_worker_dot && self.target_withdrawn(&state, &notice.target);
+            if !notice.to_worker_dot
+                && (guarded || withdrawn || self.target_stopped(&state, &notice.target))
+            {
                 if let Some(FixMark::Passed { pr, .. }) = &notice.fix {
                     self.fix_passed_unsaid(pr, now);
                 }
                 // 待たせている間に新しい head のレビューが始まれば、前の head の差し戻しはもう要らない。
                 if past_review(&state, &notice)
-                    || (guarded && self.guarded_queue_failure_over(&state, &notice))
+                    || ((guarded || withdrawn) && self.held_queue_failure_over(&state, &notice))
                 {
                     lock(&self.pr_notices).mark_seen(&notice.key);
                 }
@@ -1411,6 +1438,26 @@ impl Service {
         }
     }
 
+    /// 知らせる作業の採用を、始めたあとで利用者が取り消したか。書いているセッションがいなければ dot に「直しが要るなら
+    /// 頼んで」と回すことになるので、終わったセッションで見る。セッションはほかの Track も受け持つことがあるので、
+    /// 知らせる作業の Track が採用されたままなら、取り消していない。`inner` と `pr_notices` を持たずに呼ぶ。
+    fn target_withdrawn(&self, state: &StoredState, target: &NoticeTarget) -> bool {
+        let kept = |track: &Track| track.column != Column::Idea;
+        let adopted = match target {
+            NoticeTarget::Pr(pr) => tracks_with(state, pr).any(kept),
+            NoticeTarget::Track(id) => state.tracks.iter().any(|t| &t.id == id && kept(t)),
+        };
+        if adopted {
+            return false;
+        }
+        match pick_writer(&writers(state, target)) {
+            Some(session) => self.adoption_withdrawn(state, &session.id),
+            None => bound_sessions(state, target)
+                .into_iter()
+                .any(|session| self.adoption_withdrawn(state, session)),
+        }
+    }
+
     /// 知らせを渡す会話が、作業フォルダの守りで起こせないか。`runtime`・`pr_notices` を持たずに呼ぶ。
     fn target_guarded(&self, state: &StoredState, target: &NoticeTarget) -> bool {
         !self.guarded_dirs().is_empty()
@@ -1422,6 +1469,17 @@ impl Service {
     fn target_drains(&self, state: &StoredState, target: &NoticeTarget) -> bool {
         self.draining()
             && pick_writer(&writers(state, target)).is_some_and(|s| s.provider == Provider::Codex)
+    }
+
+    /// `prs` のうち、作業の採用を取り消したもの（[`Service::target_withdrawn`]）の鍵。
+    pub(in crate::service) fn withdrawn_prs<'a>(
+        &self,
+        state: &StoredState,
+        prs: impl Iterator<Item = &'a GitHubItem>,
+    ) -> HashSet<String> {
+        prs.filter(|pr| self.target_withdrawn(state, &NoticeTarget::Pr((*pr).clone())))
+            .map(repo_key)
+            .collect()
     }
 
     /// `prs` のうち、書く作業が作業フォルダの守りで起こせないもの（[`Service::target_guarded`]）の鍵。
@@ -1438,9 +1496,9 @@ impl Service {
             .collect()
     }
 
-    /// 守りで待たせるマージキューの失敗を、もう捨ててよいか：同じ PR があとからキューに入ったか、直しを止めてある。
+    /// 待たせているマージキューの失敗を、もう捨ててよいか：同じ PR があとからキューに入ったか、直しを止めてある。
     /// 作業の PR の head とは比べない（取得が遅れるので、今の失敗まで捨てることがある）。
-    fn guarded_queue_failure_over(&self, state: &StoredState, notice: &PrNotice) -> bool {
+    fn held_queue_failure_over(&self, state: &StoredState, notice: &PrNotice) -> bool {
         let Some(FixMark::QueueFailed { pr }) = &notice.fix else {
             return false;
         };
