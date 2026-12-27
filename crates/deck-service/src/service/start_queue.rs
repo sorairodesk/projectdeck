@@ -1024,8 +1024,14 @@ impl Service {
                 (Err(error), Some(reason))
             }
             None => {
-                let result =
-                    self.process_dot_write_after(runtime, &asked, requester, allowed, &usage_ahead);
+                let result = self.process_dot_write_after(
+                    runtime,
+                    &asked,
+                    requester,
+                    allowed,
+                    &usage_ahead,
+                    false,
+                );
                 let refused = result.as_ref().err();
                 let reason = refused.and_then(|error| wait_of_refusal(&error.message));
                 (result, reason)
@@ -1372,7 +1378,9 @@ impl Service {
                 return Ok(());
             }
         }
-        let result = self.process_dot_write(runtime, &write, dot, waiting.allowed);
+        let continues = pure_move.is_some();
+        let result =
+            self.process_dot_write_after(runtime, &write, dot, waiting.allowed, &[], continues);
         let refused = result.as_ref().err().map(|error| error.message.as_str());
         let back = refused.and_then(limit_refusal_until);
         lock(&self.start_queue).note_limit(id, back);

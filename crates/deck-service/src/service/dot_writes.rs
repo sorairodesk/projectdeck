@@ -1782,10 +1782,11 @@ impl Service {
         requester: Option<&CoordinatorId>,
         allowed: Option<AllowedBy>,
     ) -> Result<Value, ApiError> {
-        self.process_dot_write_after(runtime, write, requester, allowed, &[])
+        self.process_dot_write_after(runtime, write, requester, allowed, &[], false)
     }
 
-    /// [`Self::process_dot_write`]。始める頼みは、利用枠の戻りを先に待つ作業（`ahead`）を追い越さない。
+    /// [`Self::process_dot_write`]。始める頼みは、利用枠の戻りを先に待つ作業（`ahead`）を追い越さない。`continues` は、
+    /// 枠切れで止まった会話の続きを始めるか（`StartOptions::continues`）。
     pub(super) fn process_dot_write_after(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -1793,6 +1794,7 @@ impl Service {
         requester: Option<&CoordinatorId>,
         allowed: Option<AllowedBy>,
         ahead: &[UsageSeat],
+        continues: bool,
     ) -> Result<Value, ApiError> {
         match write {
             DotWrite::StartSession {
@@ -1844,6 +1846,7 @@ impl Service {
                         bot_origin: requester,
                         person: false,
                         ahead,
+                        continues,
                     },
                 )?;
                 if let Some(dot) = requester {
