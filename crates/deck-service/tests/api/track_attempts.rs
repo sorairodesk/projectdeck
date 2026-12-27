@@ -1239,3 +1239,20 @@ async fn failures_before_a_merge_are_not_passed_on() {
         );
     }
 }
+
+/// 前の段が merge 済みの Track で、次の段が止まってから再開しても、次の段のわけは渡す。
+#[tokio::test]
+async fn a_resume_after_an_earlier_merge_keeps_the_reasons() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let first = start(&h, &app).await;
+    fetch_pr(&h, 7, PrState::Merged);
+    for _ in 0..3 {
+        fail_for(&h, &first, "次の段のわけ");
+    }
+    let ask = stops(&h).await.remove(0).id;
+    answer(&h, &ask, choice(0), "resume").await;
+    assert!(stops(&h).await.is_empty());
+    start(&h, &app).await;
+    let prompt = last_prompt(&h);
+    assert_eq!(prompt.matches("次の段のわけ").count(), 3, "{prompt}");
+}
