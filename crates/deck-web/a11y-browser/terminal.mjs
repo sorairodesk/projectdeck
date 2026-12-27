@@ -377,9 +377,10 @@ async function main() {
           await page.keyboard.press("Meta+k");
           // `fill` は鍵を打たないので、打った文字が端末に漏れる壊れ方が見えない。人と同じに、欄に移ってから打つ。
           await page.locator(".palette-input:focus").waitFor();
-          // 日本語は鍵の出来事を起こさないので、英字も1つ打って消す。
+          // 日本語は鍵の出来事を起こさないので、英字も1つ打つ。消すのは鍵でなく値で（鍵で消すと、両方が漏れたときに
+          // シェルの行が元に戻り、漏れが見えない）。
           await page.keyboard.press("x");
-          await page.keyboard.press("Backspace");
+          await page.locator(".palette-input").fill("");
           await page.keyboard.type(words);
         };
         const found = (page) => page.locator(".palette").getByRole("option", { name: words });
