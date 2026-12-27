@@ -73,6 +73,12 @@ public struct MessageOutbox: Codable, Sendable, Equatable {
         items.first { failures[Self.name($0.target)] == nil }
     }
 
+    /// 止まっていない送り先ごとの、先頭の文。
+    var headKeys: Set<IdempotencyKey> {
+        var seen: Set<OutboxTarget> = []
+        return Set(items.filter { seen.insert($0.target).inserted && failure($0.target) == nil }.map(\.key))
+    }
+
     /// 送り先の、まだ届いていない文。押した順。
     public func pending(_ target: OutboxTarget) -> [PendingMessage] {
         items.filter { $0.target == target }
