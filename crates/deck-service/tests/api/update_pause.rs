@@ -2163,6 +2163,51 @@ async fn closing_a_chat_left_by_the_previous_run_ends_it() {
     assert!(h.asked(&id).is_empty() && h.launched().is_empty());
 }
 
+/// 続きを頼むために起こした `claude` が自分で終わり、また「不明」に戻った会話も、1回で閉じられる。本物の
+/// [`deck_agent::ProcessPool`] で動かす。
+#[tokio::test]
+async fn a_chat_whose_revived_process_died_is_closed_at_once() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.working("w").await;
+        h.drain();
+        h.halt(stop(&id), &[]);
+        h.service.shutdown();
+        id
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let mut store = house.store();
+    let sessions = store.state().unwrap().sessions;
+    let mut left = sessions.into_iter().find(|s| s.id == id).unwrap();
+    left.cwd = Some(folder.path().display().to_string());
+    let left = vec![DeckEvent::SessionUpdated(left)];
+    store.commit(at(T0), left).unwrap();
+    let host = || HostId("deck-server".into());
+    // 起きると、続きの文を読んですぐに終わる。
+    let program = folder.path().join("claude");
+    let script = "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in *'\"type\":\"user\"'*) echo x >> died; exit 1;; esac\ndone\n";
+    std::fs::write(&program, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&program, mode).unwrap();
+    let launcher = deck_agent::ProcessCliLauncher::default().with_program(&program);
+    let runtime = deck_agent::ClaudeRuntime::new(launcher, host());
+    let pool = deck_agent::ProcessPool::new(runtime, Default::default(), host());
+    let h = harness_kept_on(store, house.0.path().to_path_buf(), Box::new(pool));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let died = folder.path().join("died");
+    while !died.exists() || h.shown(&id).await.state != SessionState::Unknown {
+        assert!(std::time::Instant::now() < deadline, "起きて終わらない");
+        h.round();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let closed = h.service.close_session(&id).unwrap();
+    assert_eq!(closed.session.state, SessionState::Done);
+    h.round();
+    assert_eq!(h.shown(&id).await.state, SessionState::Done);
+}
+
 /// bot が始めた作業を、止まったことを bot に知らせる前に閉じたら、「頼めば再開する」と知らせない。渡すのを待つ bot の発言
 /// があっても閉じられ、発言は片付く。統括 bot の今の会話は、Deck が再開するので断る。
 #[tokio::test]

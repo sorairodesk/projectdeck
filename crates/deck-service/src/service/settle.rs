@@ -208,7 +208,7 @@ impl Service {
         // 守りがなくても、残っていないとは言えない（`executor_guard.rs` の `left_codex`）。
         if session.provider == Provider::Codex {
             return Err(conflict(
-                "この会話の Codex が残っているか分からないので、閉じられない",
+                "この会話の Codex が残っているか分からず、待っても確かめられないので、閉じられない",
             ));
         }
         // bot の発言は、終わったあとに片付ける（`drop_bot_messages_to_ended`）。
@@ -221,12 +221,15 @@ impl Service {
         Ok(true)
     }
 
-    /// [`Self::may_close_left`] で確かめたセッションを、終わった扱いにする。
+    /// [`Self::may_close_left`] で確かめたセッションを、まだ残っていれば、終わった扱いにする。
     pub(super) fn close_left(&self, id: &SessionId) -> Result<(), ApiError> {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         let session = self.find_session(&inner, id)?;
-        Ok(self.end_left(&mut inner, now, session)?)
+        if session.state == SessionState::Unknown {
+            self.end_left(&mut inner, now, session)?;
+        }
+        Ok(())
     }
 }
 
