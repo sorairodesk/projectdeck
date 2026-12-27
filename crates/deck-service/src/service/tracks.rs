@@ -1008,6 +1008,31 @@ fn track_card(
     }
 }
 
+/// `track` の作業が、利用者の許可か答えを待っているか。`sessions` は Track の会話。計測の結果を採るかの問いは、答えなくても
+/// 作業が進むので数えない（[`track_card`] と同じ）。
+pub(super) fn asks_user(track: &Track, state: &StoredState, sessions: &[&AgentSession]) -> bool {
+    let issues = linked_issues(track);
+    let on_issue =
+        |work: &WorkRef| issues.contains(&GitHubItem::new(work.repo.clone(), work.issue));
+    let mine = |item: &AttentionItem| {
+        let ids = sessions.iter().map(|session| &session.id);
+        item.work.as_ref().is_some_and(on_issue)
+            || item
+                .session
+                .as_ref()
+                .is_some_and(|id| ids.clone().any(|own| own == id))
+    };
+    let asks = |s: &&AgentSession| {
+        matches!(
+            s.state,
+            SessionState::WaitingPermission | SessionState::WaitingInput
+        )
+    };
+    let mut open = state.open_attention.iter();
+    sessions.iter().any(asks)
+        || open.any(|item| !measurement::is_measurement_ask(&item.id) && mine(item))
+}
+
 /// つないだ PR のうち、開いているものか、いちばん新しいもの。PR の状態は作業の一覧が持つ分だけ
 /// 分かる。どの作業にも出ない PR は選べない。
 pub(super) fn linked_pr<'a>(track: &Track, works: &'a [WorkSummary]) -> Option<&'a PrRef> {

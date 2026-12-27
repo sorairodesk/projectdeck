@@ -1086,3 +1086,164 @@ async fn an_ask_in_a_project_that_never_starts_says_so() {
     let text = held["message"].as_str().unwrap();
     assert!(text.contains("なりしだい"), "{text}");
 }
+
+/// `issue` の Track を、`before` の Track の後ろに置き、自動で始める設定にする。
+async fn put_after(h: &Harness, issue: u32, before: &[u32]) {
+    let mut after = Vec::new();
+    for before in before {
+        after.push(TrackId(track_id(h, *before).await));
+    }
+    let request = SetTrackAfterRequest {
+        after,
+        auto_start: true,
+        prompt: None,
+        idempotency_key: key(&format!("put-{issue}")),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(h, issue).await);
+    let _: Track = read(h.post(&path, &request).await).await;
+}
+
+/// #10 の自動の開始の結果を `error` にする。
+async fn set_started(h: &Harness, error: Option<&str>) {
+    let mut track = card_of(&h.state().await, 10).track;
+    track.auto_start = error.map(|error| AutoStart {
+        prompt: None,
+        started: Some(AutoStarted {
+            at: h.clock.now(),
+            session: None,
+            error: Some(error.into()),
+        }),
+    });
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+}
+
+/// 待っている前の Track が止まると、待つ側の札にも種類が出る。直れば消える。開いている画面へは、変わったときだけ出し直す。
+/// 待っている作業が始まることはない（#1450）。
+#[tokio::test]
+async fn waiting_work_says_what_is_wrong_with_the_track_before_it() {
+    const PLAIN: &str = "（merge 後に自動で開始）";
+    for case in [
+        "失敗が続いて停止中",
+        "自動の開始に失敗",
+        "利用者の答え待ち",
+        "作業が動いていない",
+    ] {
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        put_after(&h, 11, &[10]).await;
+        let title = card_of(&h.state().await, 10).track.title;
+        let look = || h.service.start_ready_tracks().unwrap();
+        let plain = format!("待ち：「{title}」{PLAIN}");
+        assert_eq!(badge(&h, 11).await.unwrap(), plain, "{case}");
+        let mut session = SessionId(String::new());
+        if case != "自動の開始に失敗" {
+            session = SessionId(begin(&h, &app, 10).await);
+        }
+        look();
+        assert_eq!(badge(&h, 11).await.unwrap(), plain, "{case}: 動いている間");
+        let rev = h.state().await.rev;
+        match case {
+            "失敗が続いて停止中" => {
+                (0..3).for_each(|_| crate::track_attempts::fail(&h, &session));
+            }
+            "自動の開始に失敗" => set_started(&h, Some("作業フォルダを用意できない")).await,
+            "利用者の答え待ち" => {
+                put_state(&h, &session.0, SessionState::WaitingPermission)
+            }
+            _ => {
+                move_to(&h, 10, Column::InProgress, "wip").await;
+                put_state(&h, &session.0, SessionState::Idle);
+                h.service.watch_stalls().unwrap();
+                h.advance(30 * 60);
+                h.service.watch_stalls().unwrap();
+            }
+        }
+        look();
+        let told = h.state().await;
+        assert!(told.rev > rev);
+        let label = badge(&h, 11).await.unwrap();
+        assert_eq!(label, format!("待ち：「{title}」（{case}）"));
+        for _ in 0..3 {
+            look();
+        }
+        assert_eq!(
+            h.state().await.rev,
+            told.rev,
+            "{case}: 変わらなければ出し直さない"
+        );
+        assert!(
+            starts(&h, "#11").is_empty()
+                && card_of(&told, 11)
+                    .track
+                    .auto_start
+                    .unwrap()
+                    .started
+                    .is_none()
+        );
+
+        match case {
+            "失敗が続いて停止中" => {
+                let request = StartSessionRequest {
+                    target: BindingTarget::Track(TrackId(track_id(&h, 10).await)),
+                    ..start_request(SessionRole::Work, "again")
+                };
+                let _: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+            }
+            "自動の開始に失敗" => set_started(&h, None).await,
+            "利用者の答え待ち" => put_state(&h, &session.0, SessionState::Working),
+            _ => {
+                put_state(&h, &session.0, SessionState::Working);
+                h.advance(5 * 60);
+                h.service.watch_stalls().unwrap();
+            }
+        }
+        look();
+        assert_eq!(badge(&h, 11).await.unwrap(), plain, "{case}: 直った");
+    }
+}
+
+/// 前の Track の問題が変わったら、その Track に何も起きなくても、待つ側のカードを1回出し直す。
+#[tokio::test]
+async fn the_card_waiting_for_a_troubled_track_is_shown_again_once() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    put_after(&h, 11, &[10]).await;
+    let first = begin(&h, &app, 10).await;
+    h.service.start_ready_tracks().unwrap();
+    put_state(&h, &first, SessionState::WaitingInput);
+    let rev = h.state().await.rev;
+    h.service.start_ready_tracks().unwrap();
+    let shown = h.state().await.rev;
+    assert!(shown > rev);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.state().await.rev, shown);
+}
+
+/// 前の Track がいくつもあれば、問題のあるものを先に、重いものから出す。終わった前の Track の問題は出さない。採用していない
+/// ことは、問題があっても残す。
+#[tokio::test]
+async fn the_most_serious_trouble_is_shown_first() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    put_after(&h, 14, &[11, 12, 10]).await;
+    let titles = |state: &StateSnapshot, n| card_of(state, n).track.title;
+    let state = h.state().await;
+    let twelve = begin(&h, &app, 12).await;
+    put_state(&h, &twelve, SessionState::WaitingInput);
+    let label = badge(&h, 14).await.unwrap();
+    let asking = format!(
+        "待ち：「{}」（利用者の答え待ち）ほか2件",
+        titles(&state, 12)
+    );
+    assert_eq!(label, asking);
+    set_started(&h, Some("用意できない")).await;
+    let failed = format!(
+        "待ち：「{}」（自動の開始に失敗）ほか2件",
+        titles(&state, 10)
+    );
+    assert_eq!(badge(&h, 14).await.unwrap(), failed);
+    move_to(&h, 14, Column::Idea, "idea").await;
+    let label = badge(&h, 14).await.unwrap();
+    assert_eq!(label, failed + "（Todo にすると、merge 後に自動で開始）");
+    move_to(&h, 14, Column::Todo, "todo").await;
+    move_to(&h, 10, Column::Done, "done").await;
+    let asking = asking.replace("ほか2件", "ほか1件");
+    assert_eq!(badge(&h, 14).await.unwrap(), asking);
+}

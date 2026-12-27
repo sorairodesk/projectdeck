@@ -83,6 +83,7 @@ impl Service {
         let limit_waits = self.limit_waiting(&state);
         super::waiting::fill_cards(&state, &limit_waits, &mut tracks);
         super::track_attempts::fill_cards(&lock(&self.track_attempts), &mut tracks);
+        self.before_problems(&state).fill_cards(&mut tracks);
         round.into_inner().finish(&mut inner.moved);
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);

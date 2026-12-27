@@ -303,8 +303,8 @@ impl Service {
         StartBlocks(blocks.collect())
     }
 
-    /// 番が来ても始まらないわけが、前に見たときから変わったカードを出し直し、始めない企画の待った時間の数えを終える（足し直せば、
-    /// 見回りが数え直す）。bot の停止中も、見回りのたびに呼ぶ。
+    /// 番が来ても始まらないわけか、待っている前の Track の問題が、前に見たときから変わったカードを出し直す。始めない企画の
+    /// 待った時間の数えは、ここで終える（足し直せば、見回りが数え直す）。bot の停止中も、見回りのたびに呼ぶ。
     pub(super) fn settle_start_blocks(&self) -> Result<(), StoreError> {
         let state = lock(&self.inner).store.state()?;
         let blocks = self.start_blocks(&state);
@@ -336,7 +336,13 @@ impl Service {
             }
         }
         drop(writing);
-        let changed = lock(&self.start_queue).note_blocks(blocks);
+        let problems = self.before_problems(&state);
+        let changed = {
+            let mut queue = lock(&self.start_queue);
+            let mut changed = queue.note_blocks(blocks);
+            changed.extend(queue.note_problems(problems));
+            changed
+        };
         self.show_tracks_again(&changed.iter().collect());
         Ok(())
     }
