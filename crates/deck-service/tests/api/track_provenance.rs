@@ -94,6 +94,7 @@ fn stamp(model: &str, secs: i64) -> LaunchStamp {
         at: at(secs),
         model_source: None,
         role_model_saved: false,
+        budget_downgraded_from: None,
         cli_version: Some("2.1.354".into()),
         claude_account: Some("lab".into()),
         claude_default_login: false,

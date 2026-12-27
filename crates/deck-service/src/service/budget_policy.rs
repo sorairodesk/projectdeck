@@ -16,7 +16,8 @@
 //!   `<data_dir>/budget-overrides.json` に残し、期限が過ぎた「外す」は数えない。
 //! - 黙って質を落とさない：`warn`・`downgrade` でも、知らせるだけの判断待ちを決まりと期間ごとに1つ出す
 //!   （開いた判断待ちは、ほかと同じく ntfy に1通届き、おやすみモードの夜は朝のまとめに回る）。下げた
-//!   起動は journal に「予算の決まり <印> で <元> から <先> へ」と出す。
+//!   起動は journal に「予算の決まり <印> で <元> から <先> へ」と出し、起動の記録に下げる前のモデルを
+//!   残す（[`LaunchStamp::budget_downgraded_from`]、#721）。
 //!
 //! 期間の始まりは、5時間の枠ならいまのブロックの始まり、7日の費用なら今日（UTC）の始まり。全部の企画
 //! にかかる決まりでも、判断待ちと「外す」は始めようとした作業の企画ごとにする（企画のない作業は `all`）。
@@ -368,9 +369,11 @@ pub(super) struct OnceUse {
 
 /// 開始の前に決めたこと。
 pub(super) enum Gate {
-    /// このモデルで始める。`once` があれば、始められたら使い切る。
+    /// このモデルで始める。`lowered_from` は、下げたときの下げる前のモデル（起動の記録に残す、#721）。
+    /// `once` があれば、始められたら使い切る。
     Start {
         model: String,
+        lowered_from: Option<String>,
         once: Option<OnceUse>,
     },
     /// 始めない（断る理由）。
@@ -379,7 +382,11 @@ pub(super) enum Gate {
 
 impl Gate {
     fn start(model: String) -> Self {
-        Self::Start { model, once: None }
+        Self::Start {
+            model,
+            lowered_from: None,
+            once: None,
+        }
     }
 }
 
@@ -466,7 +473,11 @@ impl Service {
                             "deck-service: 予算の決まり {} で {model} から {next} へ（企画 {project_name}）",
                             rule.id
                         );
-                        Ok(Gate::start(next))
+                        Ok(Gate::Start {
+                            model: next,
+                            lowered_from: Some(model),
+                            once: None,
+                        })
                     }
                     None => {
                         eprintln!(
@@ -489,6 +500,7 @@ impl Service {
                 );
                 Ok(Gate::Start {
                     model,
+                    lowered_from: None,
                     once: Some(OnceUse {
                         dir,
                         project: project_name,

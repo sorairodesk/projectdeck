@@ -7,7 +7,10 @@
 //! - 見落とし：戻された PR（`reverted`）ごとに、戻されたときより前の、その PR の最後の「通した」判断の
 //!   担当に1つ数える。その判断が期間の中のときだけ。
 //! - 企画は判断の行の `project` で絞る。
+//! - 担当ごとの数を、PR を書いた側（実行役とモデル）でも分ける（#851）。同じ組でも、どちらが書いてどちらが読むかで効きが
+//!   変わることがあるため。
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use deck_api::*;
@@ -24,9 +27,17 @@ struct Judged {
     repo: String,
     pr: u32,
     reviewer: String,
+    author: Option<String>,
     pass: bool,
     kind: Option<String>,
     repro: bool,
+}
+
+impl Judged {
+    /// レビュー担当と、書いた側。
+    fn pair(&self) -> (String, Option<String>) {
+        (self.reviewer.clone(), self.author.clone())
+    }
 }
 
 /// 記録の文から、期間（`since` から）と企画で絞った採点表を数える。
@@ -46,6 +57,7 @@ pub(super) fn count(text: &str, since: Timestamp, project: Option<&str>) -> Vec<
                 repo,
                 pr,
                 reviewer,
+                author,
                 pass,
                 kind,
                 repro,
@@ -62,6 +74,7 @@ pub(super) fn count(text: &str, since: Timestamp, project: Option<&str>) -> Vec<
                         repo,
                         pr,
                         reviewer,
+                        author,
                         pass,
                         kind,
                         repro,
@@ -98,6 +111,9 @@ pub(super) fn count(text: &str, since: Timestamp, project: Option<&str>) -> Vec<
     let mut scores: HashMap<String, ReviewerScore> = HashMap::new();
     let mut kinds: HashMap<(String, String), ReviewKindScore> = HashMap::new();
     let mut passed: HashSet<(String, String, u32)> = HashSet::new();
+    // 担当と、書いた側（#851）の組ごとの数。
+    let mut pairs: HashMap<(String, Option<String>), ReviewAuthorScore> = HashMap::new();
+    let mut passed_by: HashSet<(String, Option<String>, String, u32)> = HashSet::new();
     for (review, judged) in verdicts.iter().filter(|(_, j)| shown(j)) {
         let score = scores
             .entry(judged.reviewer.clone())
@@ -106,18 +122,31 @@ pub(super) fn count(text: &str, since: Timestamp, project: Option<&str>) -> Vec<
                 ..ReviewerScore::default()
             });
         score.verdicts += 1;
+        let pair = pairs.entry(judged.pair()).or_default();
+        pair.verdicts += 1;
         if judged.pass {
+            let (reviewer, author) = judged.pair();
+            if passed_by.insert((reviewer, author, judged.repo.clone(), judged.pr)) {
+                pair.passed_prs += 1;
+            }
             if passed.insert((judged.reviewer.clone(), judged.repo.clone(), judged.pr)) {
                 score.passed_prs += 1;
             }
             continue;
         }
         score.declined += 1;
+        pair.declined += 1;
         score.with_repro += u32::from(judged.repro);
         let outcome = outcomes.get(review).copied();
         match outcome {
-            Some(FindingOutcome::Adopted) => score.adopted += 1,
-            Some(FindingOutcome::Rejected) => score.rejected += 1,
+            Some(FindingOutcome::Adopted) => {
+                score.adopted += 1;
+                pair.adopted += 1;
+            }
+            Some(FindingOutcome::Rejected) => {
+                score.rejected += 1;
+                pair.rejected += 1;
+            }
             Some(FindingOutcome::PrClosed) => score.pr_closed += 1,
             Some(FindingOutcome::Reverted) | None => {
                 let latest = last.get(&(judged.repo.as_str(), judged.pr));
@@ -154,6 +183,7 @@ pub(super) fn count(text: &str, since: Timestamp, project: Option<&str>) -> Vec<
             && let Some(score) = scores.get_mut(&judged.reviewer)
         {
             score.reverted_after_pass += 1;
+            pairs.entry(judged.pair()).or_default().reverted_after_pass += 1;
         }
     }
     let mut kinds: Vec<((String, String), ReviewKindScore)> = kinds.into_iter().collect();
@@ -163,8 +193,20 @@ pub(super) fn count(text: &str, since: Timestamp, project: Option<&str>) -> Vec<
             score.kinds.push(row);
         }
     }
+    for ((reviewer, author), mut pair) in pairs {
+        pair.author = author;
+        pair.hit_rate = review_rate(pair.adopted, pair.adopted + pair.rejected);
+        pair.miss_rate = review_rate(pair.reverted_after_pass, pair.passed_prs);
+        if let Some(score) = scores.get_mut(&reviewer) {
+            score.authors.push(pair);
+        }
+    }
     let mut scores: Vec<ReviewerScore> = scores.into_values().collect();
     for score in &mut scores {
+        // 書いた側が分からないものは、同じ数なら後ろ。
+        let order =
+            |a: &ReviewAuthorScore| (Reverse(a.verdicts), a.author.is_none(), a.author.clone());
+        score.authors.sort_by_key(order);
         score.hit_rate = review_rate(score.adopted, score.adopted + score.rejected);
         score.miss_rate = review_rate(score.reverted_after_pass, score.passed_prs);
     }
@@ -304,6 +346,63 @@ mod tests {
         assert_eq!((of("one").declined, of("one").open), (4, 1));
         assert_eq!((of("two").declined, of("two").open), (1, 1));
         assert_eq!(of("one").hit_rate, None);
+    }
+
+    /// 同じ担当でも、書いた側ごとに分けて数える。前の版の行は、書いた側が分からないものに入る（#851）。
+    #[test]
+    fn splits_a_reviewer_by_who_wrote_the_pr() {
+        let by = |line: String, author: &str| {
+            line.replace("\"pass\"", &format!("\"author\":\"{author}\",\"pass\""))
+        };
+        let text = [
+            by(
+                verdict("a", "2026-12-02T00:00:00Z", 1, "one", false),
+                "x opus",
+            ),
+            outcome("a", 1, "adopted"),
+            by(
+                verdict("b", "2026-12-02T01:00:00Z", 1, "one", true),
+                "x opus",
+            ),
+            by(
+                verdict("c", "2026-12-02T02:00:00Z", 1, "one", true),
+                "x opus",
+            ),
+            by(verdict("d", "2026-12-02T00:00:00Z", 2, "one", false), "y"),
+            outcome("d", 2, "rejected"),
+            by(verdict("e", "2026-12-02T01:00:00Z", 2, "one", true), "y"),
+            revert(2, "2026-12-04T00:00:00Z"),
+            verdict("f", "2026-12-02T00:00:00Z", 3, "one", true),
+        ]
+        .join("\n");
+        let scores = count(&text, since(), None);
+        assert_eq!(scores.len(), 1);
+        let one = &scores[0];
+        let rows: Vec<_> = one
+            .authors
+            .iter()
+            .map(|a| {
+                let rates = (a.hit_rate, a.miss_rate);
+                (
+                    a.author.as_deref(),
+                    a.verdicts,
+                    a.declined,
+                    a.passed_prs,
+                    rates,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("x opus"), 3, 1, 1, (Some(100), Some(0))),
+                (Some("y"), 2, 1, 1, (Some(0), Some(100))),
+                (None, 1, 0, 1, (None, Some(0))),
+            ]
+        );
+        // 担当ごとの数は、分けた数の合計のまま。
+        assert_eq!((one.verdicts, one.declined, one.passed_prs), (6, 2, 3));
+        assert_eq!((one.hit_rate, one.miss_rate), (Some(50), Some(33)));
     }
 
     #[test]

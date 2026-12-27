@@ -2109,6 +2109,74 @@ fn a_finding_is_rejected_when_only_the_body_changes_and_adopted_when_the_diff_do
     assert_eq!(findings(&h).len(), 5);
 }
 
+/// 判断の行に、PR を書いた作業の実行役とモデルを残し、採点表を書いた側ごとに分ける（#851）。
+#[test]
+fn a_finding_names_who_wrote_the_pr() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.open_pr(2);
+    withdraw::track(&h, "t1", Some(1), Column::InProgress);
+    bot_send::state(&h, SessionState::Idle);
+    bot_send::record(
+        &h,
+        DeckEvent::BindingAdded(WorkBinding {
+            session: bot_send::session(),
+            target: BindingTarget::Track(TrackId("t1".into())),
+        }),
+    );
+    // 起こし直してモデルが変われば、最後のものを書いた側とする。
+    for model in ["sonnet", "opus"] {
+        let stamp = LaunchStamp {
+            executor: "claude_code".into(),
+            model: Some(model.into()),
+            effort: None,
+            permission_mode: None,
+            settings_hash: model.into(),
+            at: h.service.clock.now(),
+            model_source: None,
+            role_model_saved: false,
+            budget_downgraded_from: None,
+            cli_version: None,
+            claude_account: None,
+            claude_default_login: false,
+        };
+        lock(&h.service.inner)
+            .store
+            .add_launch_stamp(&bot_send::session(), &stamp)
+            .unwrap();
+    }
+    h.reviewer.reject(1, "境界の値で落ちる");
+    h.reviewer.reject(2, "境界の値で落ちる");
+    h.tick();
+    // 解いた名前が分かれば、別名より先に使う。
+    let mut inner = lock(&h.service.inner);
+    let mut worker = inner.store.state().unwrap().sessions.remove(0);
+    worker.model = Some("claude-opus-x".into());
+    let event = DeckEvent::SessionUpdated(worker);
+    let now = h.service.clock.now();
+    h.service.record(&mut inner, now, event).unwrap();
+    drop(inner);
+    assert_eq!(
+        h.service.pr_author(&item(1)).as_deref(),
+        Some("claude_code claude-opus-x")
+    );
+    let lines = findings(&h);
+    let of = |pr: u32| lines.iter().find(|l| l["pr"] == pr).unwrap();
+    assert_eq!(of(1)["author"], "claude_code opus", "{lines:?}");
+    assert!(of(2).get("author").is_none(), "分からなければ省く");
+
+    let scores = h
+        .service
+        .review_scores(&ReviewScoresQuery::default())
+        .unwrap();
+    let by: Vec<_> = scores.reviewers[0]
+        .authors
+        .iter()
+        .map(|a| (a.author.as_deref(), a.declined))
+        .collect();
+    assert_eq!(by, [(Some("claude_code opus"), 1), (None, 1)]);
+}
+
 #[test]
 fn a_finding_on_a_closed_pr_is_marked_closed_once() {
     let h = reviewing(false);

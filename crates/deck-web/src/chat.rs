@@ -485,13 +485,18 @@ pub fn cli_version_label(launches: &[LaunchStamp], current: Option<&str>) -> Opt
     })
 }
 
-/// セッションの見出しの下の、起動の出所の一行（CLI の版と AI の構成）。どちらもなければ `None`。
+/// セッションの見出しの下の、起動の出所の一行（最後の起動で予算の決まりがモデルを下げたこと（#721）、CLI の版、
+/// AI の構成）。どれもなければ `None`。
 pub fn launch_label(
     launches: &[LaunchStamp],
     current: Option<&str>,
     uses: &[AgentConfigUse],
 ) -> Option<String> {
+    let lowered = launches
+        .last()
+        .and_then(|l| l.budget_downgraded_from.as_ref());
     let parts: Vec<String> = [
+        lowered.map(|from| format!("予算で {from} から下げた")),
         cli_version_label(launches, current),
         agent_config_label(uses),
     ]
@@ -761,6 +766,7 @@ mod tests {
             at: Timestamp::from_unix_secs(1).unwrap(),
             model_source: None,
             role_model_saved: false,
+            budget_downgraded_from: None,
             cli_version: version.map(Into::into),
             claude_account: None,
             claude_default_login: false,
@@ -791,6 +797,16 @@ mod tests {
             Some("CLI 2.1.33・AI の構成 skills@aaaaaaaaaaaa")
         );
         assert_eq!(launch_label(&[], None, &[]), None);
+        // 予算で下げたことは、最後の起動の分だけを出す。
+        let lowered = LaunchStamp {
+            budget_downgraded_from: Some("opus".into()),
+            ..stamp(None)
+        };
+        assert_eq!(
+            launch_label(&[stamp(None), lowered.clone()], Some("2.1.33"), &[]).as_deref(),
+            Some("予算で opus から下げた・CLI 2.1.33")
+        );
+        assert_eq!(launch_label(&[lowered, stamp(None)], None, &[]), None);
     }
 
     #[test]

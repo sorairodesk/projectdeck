@@ -244,7 +244,7 @@ impl Service {
         spec.effort = own.effort.or(project.effort).or(fallback.effort);
         spec.prior_usage = prior_usage;
         let session = self
-            .launch(runtime, spec, vec![target], own, None, Some(source))?
+            .launch(runtime, spec, vec![target], own, None, (source, None))?
             .session
             .id;
         let event = DeckEvent::ThreadSessionStarted(ThreadSession {

@@ -1,5 +1,6 @@
 //! レビュー担当ごとの採点表（`review-scores`、#249）。独立レビューの指摘が採られたか（的中率）と、通した
-//! PR が戻されたか（見落とし率）を、レビュー担当（モデル・指示の版・足した AI の構成）ごとに出す。
+//! PR が戻されたか（見落とし率）を、レビュー担当（モデル・指示の版・足した AI の構成）ごとに出す。PR を書いた側（実行役と
+//! モデル、#851）ごとの内訳も並べる。
 
 use deck_api::{ReviewScores, ReviewerScore, percent_encode, review_score_paths};
 
@@ -96,6 +97,22 @@ fn reviewer_lines(score: &ReviewerScore) -> Vec<String> {
             kind.kind, kind.declined, kind.adopted, kind.rejected
         ));
     }
+    // どれも分からなければ、上の数と同じなので出さない。
+    let known = score.authors.iter().any(|a| a.author.is_some());
+    for by in score.authors.iter().filter(|_| known) {
+        lines.push(format!(
+            "  書いた側 {}：判断 {}・差し戻し {}　的中率 {}（採用 {}・棄却 {}）　見落とし率 {}（戻された {}／通した PR {}）",
+            by.author.as_deref().unwrap_or("不明"),
+            by.verdicts,
+            by.declined,
+            rate(by.hit_rate),
+            by.adopted,
+            by.rejected,
+            rate(by.miss_rate),
+            by.reverted_after_pass,
+            by.passed_prs
+        ));
+    }
     lines
 }
 
@@ -126,7 +143,7 @@ pub fn review_score_lines(scores: &ReviewScores) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_api::{ReviewKindScore, Timestamp};
+    use deck_api::{ReviewAuthorScore, ReviewKindScore, Timestamp};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -180,6 +197,34 @@ mod tests {
         );
         assert!(lines[2].contains("見落とし率 0%"), "{lines:?}");
         assert_eq!(lines[4], "  ・テスト：差し戻し 2（採用 2・棄却 0）");
+        assert_eq!(lines.len(), 5, "書いた側が1つも分からなければ出さない");
+        let mut split = scores.clone();
+        split.reviewers[0].authors = vec![
+            ReviewAuthorScore {
+                author: Some("claude_code opus".into()),
+                verdicts: 4,
+                declined: 3,
+                adopted: 2,
+                rejected: 1,
+                passed_prs: 1,
+                hit_rate: Some(67),
+                miss_rate: Some(0),
+                ..ReviewAuthorScore::default()
+            },
+            ReviewAuthorScore {
+                verdicts: 1,
+                ..ReviewAuthorScore::default()
+            },
+        ];
+        let lines = review_score_lines(&split);
+        assert_eq!(
+            lines[5],
+            "  書いた側 claude_code opus：判断 4・差し戻し 3　的中率 67%（採用 2・棄却 1）　見落とし率 0%（戻された 0／通した PR 1）"
+        );
+        assert!(
+            lines[6].starts_with("  書いた側 不明：判断 1・"),
+            "{lines:?}"
+        );
         let empty = ReviewScores {
             reviewers: vec![],
             ..scores

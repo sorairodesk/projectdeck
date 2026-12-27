@@ -78,6 +78,29 @@ pub struct ReviewerScore {
     /// 差し戻しの当たった項目（`kind`）ごとの数。多い順。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<ReviewKindScore>,
+    /// 書いた側ごとの数（#851）。判断の多い順。前の版のサービスは返さない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<ReviewAuthorScore>,
+}
+
+/// 1人のレビュー担当が、1つの書いた側（実行役とモデル）の PR を読んだ分の数（#851）。各数の意味は
+/// [`ReviewerScore`] と同じ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewAuthorScore {
+    /// PR を書いた作業の実行役とモデル（`claude_code claude-opus-5`）。違うものが2つ以上あれば「 と 」でつなぐ。分からなければ
+    /// （起動の記録がない、この欄を残す前の版の判断）省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub verdicts: u32,
+    pub declined: u32,
+    pub adopted: u32,
+    pub rejected: u32,
+    pub passed_prs: u32,
+    pub reverted_after_pass: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_rate: Option<u32>,
 }
 
 /// 当たった項目1つの数。

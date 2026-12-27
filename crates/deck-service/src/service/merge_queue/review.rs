@@ -1218,11 +1218,13 @@ impl Service {
                             .collect(),
                         None => vec![(reviewer, verdict.clone())],
                     };
+                    let author = self.pr_author(&review.pr);
                     for (reviewer, judged) in &judged {
                         self.note_review_finding(
                             super::review_findings::Judged {
                                 review: &review,
                                 reviewer: reviewer.as_deref(),
+                                author: author.as_deref(),
                                 verdict: judged,
                                 diff: diff.as_deref(),
                             },

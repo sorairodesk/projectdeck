@@ -332,8 +332,9 @@ fn start(
     let mut spec = launch_spec(SessionRole::Work, worktree.into(), StartFrom::New, None);
     spec.session_id = Some(SessionId(id.into()));
     let settings = Default::default();
+    let source = (deck_api::ModelSource::Request, None);
     deck.service
-        .launch(runtime, spec, Vec::new(), settings, None, None)
+        .launch(runtime, spec, Vec::new(), settings, None, source)
 }
 
 /// 起こした作業に渡した合言葉は、起動が済めばその作業に結ばれ、済まなければ残らない。
@@ -363,9 +364,10 @@ fn a_session_that_could_not_be_bound_leaves_nothing() {
     let spec = launch_spec(SessionRole::Work, path, StartFrom::New, None);
     let mut runtime = FakeAgentRuntime::default();
     let settings = Default::default();
+    let source = (deck_api::ModelSource::Request, None);
     // 起動は済むが、記録が出ない。
     deck.service
-        .launch(&mut runtime, spec, Vec::new(), settings, None, None)
+        .launch(&mut runtime, spec, Vec::new(), settings, None, source)
         .unwrap_err();
     assert_eq!(deck.launches(), 0);
 }

@@ -2920,8 +2920,11 @@ public struct Handoff: Codable, Sendable, Equatable, Hashable {
 	public let policies: [String]
 	/// 未確認のこと。
 	public let unknowns: [String]
+	/// 検討したが選ばなかった案と、そのわけ（#987。1項目が「案：わけ」）。試さずに見送った案も入る。
+	/// なければ省く。この欄を足す前の版の引き継ぎも持たない。
+	public let rejected: [String]?
 
-	public init(at: Date, purpose: [String], decided: [String], done: [String], open: [String], changes: [String], verification: [String], policies: [String], unknowns: [String]) {
+	public init(at: Date, purpose: [String], decided: [String], done: [String], open: [String], changes: [String], verification: [String], policies: [String], unknowns: [String], rejected: [String]?) {
 		self.at = at
 		self.purpose = purpose
 		self.decided = decided
@@ -2931,6 +2934,7 @@ public struct Handoff: Codable, Sendable, Equatable, Hashable {
 		self.verification = verification
 		self.policies = policies
 		self.unknowns = unknowns
+		self.rejected = rejected
 	}
 }
 
@@ -5448,6 +5452,10 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	/// モデルを決めた層（#613）。層を残す前の版の記録（統括 dot・スレッドの会話は #407 より前）は持たない。
 	/// この版が知らない層も持たない扱いにする。
 	public let model_source: ModelSource?
+	/// 予算の決まり（#223）でモデルを下げたときの、下げる前のモデル（#721）。`model_source` は元の層のままで、
+	/// `model` が下げたあとのモデル。下げていない起動と、この欄を足す前の版の記録は持たない。層の名前を
+	/// 増やすと、前に配ったアプリが応答ごと読めなくなるので、欄を分ける。
+	public let budget_downgraded_from: String?
 	/// 起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の
 	/// 端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は
 	/// `AgentSession::cli_version` にあることがある）。
@@ -5461,7 +5469,7 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	/// 後で変わっても既定のログインで起こす（会話の記録は既定のフォルダにあるため）。
 	public let claude_default_login: Bool?
 
-	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?, cli_version: String?, claude_account: String?, claude_default_login: Bool?) {
+	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?, budget_downgraded_from: String?, cli_version: String?, claude_account: String?, claude_default_login: Bool?) {
 		self.executor = executor
 		self.model = model
 		self.effort = effort
@@ -5469,6 +5477,7 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 		self.settings_hash = settings_hash
 		self.at = at
 		self.model_source = model_source
+		self.budget_downgraded_from = budget_downgraded_from
 		self.cli_version = cli_version
 		self.claude_account = claude_account
 		self.claude_default_login = claude_default_login

@@ -520,6 +520,9 @@ fn launch_line(launch: &LaunchStamp, offset_secs: i32) -> String {
         };
         parts.push(format!("決めた層 {}{saved}", enum_name(source)));
     }
+    if let Some(from) = &launch.budget_downgraded_from {
+        parts.push(format!("予算で {from} から下げた"));
+    }
     if let Some(effort) = launch.effort {
         parts.push(format!("推論 {}", enum_name(effort)));
     }
@@ -876,6 +879,7 @@ mod tests {
             at: at(60),
             model_source: None,
             role_model_saved: false,
+            budget_downgraded_from: None,
             cli_version: None,
             claude_account: None,
             claude_default_login: true,
@@ -887,6 +891,7 @@ mod tests {
             settings_hash: "bbbb".into(),
             model_source: Some(deck_api::ModelSource::Track),
             role_model_saved: false,
+            budget_downgraded_from: Some("fable".into()),
             at: at(120),
             cli_version: Some("2.1.354".into()),
             claude_account: Some("lab".into()),
@@ -935,7 +940,7 @@ mod tests {
                 "採用：まだない",
                 "作業セッション s1 01/01 00:01（最後のモデル claude-x）",
                 "  起動：01/01 00:01 claude_code モデルの指定なし 設定 aaaa アカウント 既定のログイン",
-                "  起動：01/01 00:02 claude_code モデル opus 決めた層 track 推論 high 権限 bypassPermissions 設定 bbbb CLI 2.1.354 アカウント lab",
+                "  起動：01/01 00:02 claude_code モデル opus 決めた層 track 予算で fable から下げた 推論 high 権限 bypassPermissions 設定 bbbb CLI 2.1.354 アカウント lab",
                 "作業セッション s2",
                 "  起動：記録なし",
             ]

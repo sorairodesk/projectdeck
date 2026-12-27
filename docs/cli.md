@@ -91,7 +91,7 @@ deck-cli track model-suggestion --kind implement [--project <企画のID>]  # �
 
 `track provenance` だけは `GET /v2/track-provenance?track=…`（#319）を読みます。作った人（利用者・統括 bot・Duet・窓口・Issue から取り込み）と、Idea から上げた記録を古い順に出し、窓口の `adopt_track` で上げたときは承認の文も出します。時刻はこの機械の時間帯です。
 
-続けて、カードに出る作業セッションごとに、起動の記録（#225）を古い順に出します。実行役・モデル・モデルを決めた層・推論の強さ・権限のモード・設定のハッシュ・CLI の版・アカウントの名前で、途中で設定が変わればその分だけ行が増えます。記録のないセッション（記録を残す前の版で起動した、Deck が起動していない）は「記録なし」です。起動の記録のモデルは `opus` のような別名のことがあるので、解いた名前はセッションの行の「最後のモデル」で見ます。`--repo` と `--pr` で引くと `GET /v2/pr-provenance?repo=…&number=…` を読み、PR をつないだ Track と、PR が今対応している Issue の Track を全部出します（前に対応していただけで link の残っていない Track は出ません）。Deck は「どのセッションがどの PR を出したか」までは持たないので、Track に PR が複数あれば、その Track のセッションが全部出ます。しまった Track は出ません。
+続けて、カードに出る作業セッションごとに、起動の記録（#225）を古い順に出します。実行役・モデル・モデルを決めた層・予算で下げたなら下げる前のモデル・推論の強さ・権限のモード・設定のハッシュ・CLI の版・アカウントの名前で、途中で設定が変わればその分だけ行が増えます。記録のないセッション（記録を残す前の版で起動した、Deck が起動していない）は「記録なし」です。起動の記録のモデルは `opus` のような別名のことがあるので、解いた名前はセッションの行の「最後のモデル」で見ます。`--repo` と `--pr` で引くと `GET /v2/pr-provenance?repo=…&number=…` を読み、PR をつないだ Track と、PR が今対応している Issue の Track を全部出します（前に対応していただけで link の残っていない Track は出ません）。Deck は「どのセッションがどの PR を出したか」までは持たないので、Track に PR が複数あれば、その Track のセッションが全部出ます。しまった Track は出ません。
 
 `track places` は `GET /v2/track-places?project=…&track=…`（#488）を読みます。Track ごとに、作業のセッションの worktree（端末と絶対パス）、ブランチ、つないだ PR を1行ずつ出します。worktree やブランチが2つ以上ある Track も全部出し、worktree がもう片付いている・別の端末にある・worktree として読めない、ブランチを push していない・分からない、を書き分けます。別の端末の worktree は、まだあるかを確かめません。clone の本体で動いたセッションは「clone の本体」と印を付け、そのブランチは作業のブランチに数えません。push の有無は、開いている PR と、サービスの PC の clone が最後に見た origin から決めます（GitHub には聞きません）。
 
@@ -296,7 +296,7 @@ deck-cli search-stats [--surface find|vault|palette|terminal] [--days 30]  # 日
 deck-cli review-scores [--project <企画のID>] [--days 30]  # 日数は既定 30、上限 365
 ```
 
-`GET /v2/review-scores` を読み、レビュー担当（モデル・指示の版・足した AI の構成）ごとの的中率と見落とし率を出します。数え方は [GitHub との連携](github.md#レビュー担当ごとの採点表servicemerge_queuereview_scoresrs) にあります。このコマンドには `--json` はありません。
+`GET /v2/review-scores` を読み、レビュー担当（モデル・指示の版・足した AI の構成）ごとの的中率と見落とし率を出します。PR を書いた側（実行役とモデル）が分かる判断があれば、その内訳も担当の下に並べます。数え方は [GitHub との連携](github.md#レビュー担当ごとの採点表servicemerge_queuereview_scoresrs) にあります。このコマンドには `--json` はありません。
 
 ## 書き出し（export）
 

@@ -161,6 +161,46 @@ async fn the_five_hour_projection_downgrades_new_work_and_tells_once() {
     assert!(budget_items(&h).await.is_empty(), "止めてはいない");
 }
 
+/// 予算で下げた起動は、決めた層（企画）を変えずに、下げる前のモデルを記録に残す（#721）。起こし直しても残り、
+/// 下げていない起動には欄が出ない。
+#[tokio::test]
+async fn a_downgraded_launch_keeps_the_model_it_was_lowered_from() {
+    let h = harness();
+    let folder = tempfile::tempdir().unwrap();
+    h.set(project_target(), Some("opus"), None, "s1").await;
+    let last = |shown: serde_json::Value| shown["launches"].as_array().unwrap().last().cloned();
+    let plain = last(read(start_work(&h, None, "w1").await).await).unwrap();
+    assert_eq!(plain["model"], "opus");
+    assert!(plain.get("budget_downgraded_from").is_none(), "{plain}");
+
+    downgrade_new_work(&h);
+    let started: serde_json::Value = read(start_work(&h, None, "w2").await).await;
+    let id = SessionId(started["session"]["id"].as_str().unwrap().into());
+    let lowered = last(started).unwrap();
+    assert_eq!(lowered["model"], "sonnet");
+    assert_eq!(lowered["model_source"], "project");
+    assert_eq!(lowered["budget_downgraded_from"], "opus", "{lowered}");
+
+    // 起こし直しは前の実行のモデルの続きなので、印も引き継ぐ。
+    let ended = |state| {
+        let mut kept = session(&id.0, state);
+        kept.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        kept.role = Some(SessionRole::Work);
+        kept.cwd = Some(folder.path().display().to_string());
+        kept.model = Some("claude-sonnet-x".into());
+        DeckEvent::SessionUpdated(kept)
+    };
+    h.emit(vec![ended(SessionState::Idle)]);
+    h.service.shutdown();
+    h.emit(vec![ended(SessionState::Unknown)]);
+    let path = format!("/v2/sessions/{id}/messages");
+    read::<SendOutcome>(h.post(&path, &say("続き", "r1")).await).await;
+    let resumed = last(read(h.get(&format!("/v2/sessions/{id}")).await).await).unwrap();
+    assert_eq!(resumed["model"], "claude-sonnet-x");
+    assert_eq!(resumed["model_source"], "project");
+    assert_eq!(resumed["budget_downgraded_from"], "opus", "{resumed}");
+}
+
 #[tokio::test]
 async fn warn_only_tells_and_starts_as_is() {
     let h = harness();

@@ -543,7 +543,8 @@ impl Service {
         targets: Vec<BindingTarget>,
         settings: Chosen,
         harness: Option<super::harness::HarnessUse>,
-        model_source: Option<ModelSource>,
+        // モデルを決めた層と、予算の決まりで下げたなら下げる前のモデル（#721）。
+        (model_source, lowered_from): (ModelSource, Option<String>),
     ) -> Result<SessionResponse, ApiError> {
         // ドレインの間は新しいプロセスを起こさない（スレッドの会話は止めない。`service/drain.rs`）。
         if spec.role != SessionRole::Chat {
@@ -590,7 +591,8 @@ impl Service {
         }
         self.apply_work_autonomy(&mut spec, &targets)?;
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
-        self.note_model_source(&mut stamp, spec.role, model_source);
+        self.note_model_source(&mut stamp, spec.role, Some(model_source));
+        stamp.budget_downgraded_from = lowered_from;
         let started = runtime.start(spec).map_err(agent_error)?;
         // `pump_locked` は順番待ちを起こすときに門を取るので、呼ぶ前に放す。
         drop(bot_gate);
@@ -875,10 +877,15 @@ impl Service {
         // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
         // 止めるときは作業フォルダを用意しない。
         let asked_model = model.clone();
-        let (model, once) = match self.budget_gate(role, &targets, model, source, by, &limited)? {
-            super::budget_policy::Gate::Start { model, once } => (model, once),
-            super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
-        };
+        let (model, lowered_from, once) =
+            match self.budget_gate(role, &targets, model, source, by, &limited)? {
+                super::budget_policy::Gate::Start {
+                    model,
+                    lowered_from,
+                    once,
+                } => (model, lowered_from, once),
+                super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+            };
         // 予算でモデルを下げたら、そのモデルの枠（Sonnet だけ、など）で選び直す（#683）。
         let account = if model == asked_model {
             picked
@@ -917,7 +924,7 @@ impl Service {
             self.persist_bot_origin(&id, dot)?;
             spec.session_id = Some(id);
         }
-        let response = self.launch(runtime, spec, targets, own, harness, Some(source))?;
+        let response = self.launch(runtime, spec, targets, own, harness, (source, lowered_from))?;
         if let Some(login) = login {
             self.note_new_start(&login, &model);
         }
@@ -1016,11 +1023,15 @@ impl Service {
             .find_map(|(model, source)| model.map(|model| (model, source)))
             .unwrap_or((fallback.model, ModelSource::RoleDefault));
             // 予算の決まり（#223）。fork の元から引き継いだモデルは下げずに知らせるだけ。
-            let (model, once) =
+            let (model, lowered_from, once) =
                 match self
                     .budget_gate(role, &targets, model, source, spec.started_by, &|_| Ok(()))?
                 {
-                    super::budget_policy::Gate::Start { model, once } => (model, once),
+                    super::budget_policy::Gate::Start {
+                        model,
+                        lowered_from,
+                        once,
+                    } => (model, lowered_from, once),
                     super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
                 };
             spec.model = Some(model);
@@ -1031,8 +1042,14 @@ impl Service {
                 .or(fallback.effort);
             // CLI の累計は fork 先に引き継がれるので、元の累計を渡して差分を数える。
             spec.prior_usage = parent.usage;
-            let response =
-                self.launch(runtime.as_mut(), spec, targets, own, harness, Some(source))?;
+            let response = self.launch(
+                runtime.as_mut(),
+                spec,
+                targets,
+                own,
+                harness,
+                (source, lowered_from),
+            )?;
             if let Some(once) = once {
                 self.use_budget_once(once);
             }
@@ -1362,6 +1379,7 @@ pub(crate) fn append_launch(inner: &mut super::Inner, id: &SessionId, stamp: Lau
     {
         stamp.model_source = last.model_source;
         stamp.role_model_saved = last.role_model_saved;
+        stamp.budget_downgraded_from = last.budget_downgraded_from.clone();
     }
     if last.is_some_and(|last| deck_agent::same_launch(&last, &stamp)) {
         return;

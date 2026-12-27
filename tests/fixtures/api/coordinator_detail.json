@@ -36,6 +36,9 @@
     "purpose": [
       "段1 を作る"
     ],
+    "rejected": [
+      "型を画面ごとに書く：直すたびに食い違う"
+    ],
     "unknowns": [
       "swift test を CI で回せるか"
     ],
@@ -79,6 +82,9 @@
         ],
         "purpose": [
           "段1 を作る"
+        ],
+        "rejected": [
+          "型を画面ごとに書く：直すたびに食い違う"
         ],
         "unknowns": [
           "swift test を CI で回せるか"

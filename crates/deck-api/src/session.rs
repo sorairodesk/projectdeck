@@ -297,6 +297,11 @@ pub struct LaunchStamp {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[typeshare(skip)]
     pub role_model_saved: bool,
+    /// 予算の決まり（#223）でモデルを下げたときの、下げる前のモデル（#721）。`model_source` は元の層のままで、
+    /// `model` が下げたあとのモデル。下げていない起動と、この欄を足す前の版の記録は持たない。層の名前を
+    /// 増やすと、前に配ったアプリが応答ごと読めなくなるので、欄を分ける。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_downgraded_from: Option<String>,
     /// 起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の
     /// 端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は
     /// `AgentSession::cli_version` にあることがある）。
