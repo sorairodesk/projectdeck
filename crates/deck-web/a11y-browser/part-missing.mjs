@@ -319,18 +319,29 @@ async function main() {
         await rewrite(page, /\/v2\/bot-control$/, (now) => ({ ...now, phase: "paused", since: "2026-12-24T00:00:00Z" }));
       };
       const narrow = { theme: "dark", width: 800 };
-      for (const { name, ...look } of [...LOOKS, { name: "narrow-dark", ...narrow }, { name: "tablet-dark", ...narrow, touch: true }]) {
+      for (const { name, pane, ...look } of [
+        ...LOOKS,
+        { name: "bot-dark", theme: "dark", pane: true },
+        { name: "narrow-dark", ...narrow },
+        { name: "tablet-dark", ...narrow, touch: true },
+      ]) {
         for (const others of [[], ["Claude Code の取得", "bot "]]) {
           const at = await open(`#/projects/${PROJECT}`, { ...look, before: others.length ? before : undefined });
           const offline = at.page.locator("main > .notice", { hasText: "オフライン：サービスに届きません。" });
           await at.page.locator('main [data-ui="works-head"]').waitFor();
+          assert.equal(await at.page.evaluate(() => matchMedia("(pointer: coarse)").matches), Boolean(look.mobile || look.touch), "指で触る画面か");
+          // 広い画面で bot の欄を開くと、道具は欄の左へ動く。
+          if (pane && !(await at.page.locator(".works-split.bot-open").count())) await at.page.locator('[data-ui="works-bot"]').click();
+          if (pane) await at.page.locator(".works-split.bot-open:not(.three-panes)").waitFor();
           await until(async () => (await at.page.locator("main > .notice").count()) === others.length, "ほかの知らせが出た");
           await at.page.waitForTimeout(1_000);
           await stacked(at, others, look.mobile ? 280 : 200);
           line.cut();
           await offline.waitFor();
           await at.page.waitForTimeout(500);
-          await stacked(at, ["オフライン", ...others], 280);
+          const [first] = await stacked(at, ["オフライン", ...others], 280);
+          // 指で触る画面では、道具の押せる範囲（44px）にも重ならない。
+          if (look.mobile || look.touch) assert.ok(first.top >= 60, `いちばん上の知らせが ${first.top}px から始まる`);
           // 何にも隠れずに押せる（押すところまで確かめ、押しはしない）。
           await offline.getByRole("button", { name: "今すぐつなぐ" }).click({ trial: true });
           await at.page.locator(".top .link-state.offline").click({ trial: true });
