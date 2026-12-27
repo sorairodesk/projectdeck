@@ -165,13 +165,16 @@ async function main() {
       async (tags) =>
         (await window.axe.run({ include: [[".review-head"], [".diff-view"]] }, { runOnly: { type: "tag", values: tags } })).violations.flatMap((v) => {
           // 変更の行の名前は「12行目・追加：本文」。axe は、読み上げから外した左の行番号と印も見える字として数え、名前に
-          // ないと言う。本文は名前に入っているので、この行のこの規則だけ数えない（ほかの所では数える）。
+          // ないと言う。本文（長い行は80字まで）が名前に入っていることは下で別に見るので、この行のこの規則だけ数えない。
           const nodes = v.nodes.filter((n) => v.id !== "label-content-name-mismatch" || !document.querySelector(n.target.at(-1))?.matches(".diff-row"));
           return nodes.length ? [`${v.id}: ${nodes.map((n) => n.target.join(" ")).join("、")}`] : [];
         }),
       TAGS,
     );
     assert.deepEqual(violations, [], what);
+    const rows = await page.locator(".diff-row").evaluateAll((all) => all.map((row) => [row.getAttribute("aria-label"), row.querySelector(".diff-code").textContent.trim()]));
+    assert.ok(rows.length > 0, `${what}：変更の行がない`);
+    for (const [name, code] of rows) assert.ok(name.includes(code), `${what}：行の名前「${name}」に本文がない`);
   }
   const photo = ({ page }, name) => page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
   const shows = (at, text) => at.getByText(text).first().waitFor();
@@ -182,6 +185,8 @@ async function main() {
         const at = await open({ mobile, theme });
         await shows(at.summary, "できた");
         await shows(at.summary, REPORT.did);
+        const [title, badge] = [await at.summary.getByRole("heading").boundingBox(), await at.summary.getByText("できた", { exact: true }).boundingBox()];
+        assert.ok(badge.y < title.y + title.height && badge.x - (title.x + title.width) < 40, "結果の札が題の横にない");
         await shows(at.summary, /42件 成功/);
         await shows(at.summary, REPORT.left);
         assert.equal(await at.summary.getByText(/deck-report/).count(), 0, "報告の JSON がそのまま出た");
