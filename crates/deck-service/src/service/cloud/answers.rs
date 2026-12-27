@@ -947,10 +947,12 @@ fn bare_notice(text: &str) -> Option<String> {
     let kept = if worked == Some(at) {
         WORKER_NOTICE.to_owned()
     } else {
+        // 「結果」は3行目まで。後ろに並んだほかの知らせの中から拾わない（閉じた知らせには「結果」がない）。
         let head = notice.lines().next().unwrap_or_default();
         let result = notice
-            .split_once("\n結果: ")
-            .and_then(|(_, rest)| rest.split_once('。'))
+            .lines()
+            .take(3)
+            .find_map(|line| line.strip_prefix("結果: ")?.split_once('。'))
             .map(|(result, _)| format!("\n結果: {result}。"))
             .unwrap_or_default();
         format!("{head}{result}")

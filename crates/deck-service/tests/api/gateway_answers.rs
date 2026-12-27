@@ -1363,7 +1363,7 @@ async fn writes_of_no_known_project_are_withheld_even_when_the_bot_has_a_session
 }
 
 /// 伏せる企画の会話の名前は `deck_state` にも出さず、bot の発言は `read_dot` にも出さない。全体の bot は、
-/// 承認の結果の知らせの中身だけを落とす（#2406）。
+/// 承認の結果の知らせと作業の知らせの中身だけを落とす（#2406）。
 #[tokio::test]
 async fn bot_lines_and_session_names_are_withheld_like_the_mailbox() {
     let g = Gateway::new().await;
@@ -1403,7 +1403,14 @@ async fn bot_lines_and_session_names_are_withheld_like_the_mailbox() {
             MessageRole::User,
             "［Deck からの作業の知らせ］作業セッション「極秘の題」がターンを終えました。\n最後の返答:\n極秘の返答",
         ),
-        line(&global, 52, MessageRole::Assistant, "ほかの企画の様子"),
+        // 閉じた知らせには「結果」がない。後ろに並んだ知らせの中から拾わない。
+        line(
+            &global,
+            52,
+            MessageRole::User,
+            "［Deck からの自動の知らせ］承認を頼んだ操作は、もう行えなくなりました。\n頼んだこと: 極秘の題に送る\n理由: x\n\n---\n\n［Deck からの作業の知らせ］最後の返答:\n結果: 極秘の値。",
+        ),
+        line(&global, 53, MessageRole::Assistant, "ほかの企画の様子"),
     ]);
 
     let shown = async || {
@@ -1439,16 +1446,21 @@ async fn bot_lines_and_session_names_are_withheld_like_the_mailbox() {
     // 全体の bot は、どうなったかと、bot 自身の発言は読める。
     let lines = global["lines"].as_array().unwrap();
     let text = |line: &Value| line["text"].as_str().unwrap().to_owned();
-    let told = text(&lines[lines.len() - 3]);
+    let told = text(&lines[lines.len() - 4]);
     assert!(
         told.contains("\n結果: 断られました。\n（中身を伏せる"),
         "{told}"
     );
     assert!(!told.contains("頼んだこと"), "{told}");
-    let worked = text(&lines[lines.len() - 2]);
+    let worked = text(&lines[lines.len() - 3]);
     assert!(
         worked.starts_with("［Deck からの作業の知らせ］\n（中身を伏せる"),
         "{worked}"
+    );
+    let closed = text(&lines[lines.len() - 2]);
+    assert!(
+        closed.contains("もう行えなくなりました。\n（中身を伏せる"),
+        "{closed}"
     );
     assert_eq!(text(&lines[lines.len() - 1]), "ほかの企画の様子");
 

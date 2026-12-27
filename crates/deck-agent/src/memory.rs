@@ -205,6 +205,11 @@ impl DotFiles {
                 Some(same) => {
                     let (text, before) = items.remove(same);
                     follows = hand_written_follows(&text);
+                    // 後ろの空行は、元の場所の区切りとして残す。
+                    let end = text.trim_end().len() + 1;
+                    if let (Some(blank), Some(above)) = (text.get(end..), same.checked_sub(1)) {
+                        items[above].0.push_str(blank);
+                    }
                     entry.source = entry.source.or_else(|| before?.source);
                 }
                 None => added += 1,
@@ -389,14 +394,13 @@ fn blocks(text: &str) -> Vec<Block<'_>> {
     found
 }
 
-/// 項目に手で足した、字下げの続きの行。根拠の行と、後ろの空行は除く。
+/// 項目に手で足した、字下げの続きの行。項目の根拠として読んだ行（最後の根拠の行）と、後ろの空行は除く。
 fn hand_written_follows(block: &str) -> String {
-    let rest = block.split_once('\n').map_or("", |(_, rest)| rest);
-    rest.trim_end()
-        .lines()
-        .filter(|line| !line.starts_with(SOURCE_LINE))
-        .map(|line| format!("{line}\n"))
-        .collect()
+    let mut lines: Vec<&str> = block.trim_end().lines().skip(1).collect();
+    if let Some(source) = lines.iter().rposition(|line| line.starts_with(SOURCE_LINE)) {
+        lines.remove(source);
+    }
+    lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
 /// 記憶を `max` バイトに収める。利用者の決まり、判断、ほかの順に、新しいものから残し、並びは変えない。
@@ -761,7 +765,7 @@ mod tests {
 
         files.append_memory(&[rule("二つ目")]).unwrap();
         let moved = fs::read_to_string(files.memory_path()).unwrap();
-        assert!(moved.contains("一つ目\n  - 根拠: 利用者\n- "), "{moved}");
+        assert!(moved.contains("一つ目\n  - 根拠: 利用者\n\n- "), "{moved}");
         let last = format!("{line}  - 例外: main だけ\n\t続き\n");
         assert!(moved.ends_with(&last), "{moved}");
 
