@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 use super::*;
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -20,13 +20,13 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-fn put(dir: &Path, path: &str, text: impl AsRef<[u8]>) {
+pub(crate) fn put(dir: &Path, path: &str, text: impl AsRef<[u8]>) {
     let path = dir.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
 
-fn commit(dir: &Path, message: &str) {
+pub(crate) fn commit(dir: &Path, message: &str) {
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", message]);
 }
@@ -35,7 +35,7 @@ fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().mode() & 0o777
 }
 
-fn names(dir: &Path) -> Vec<String> {
+pub(crate) fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -44,7 +44,7 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-fn hash(text: &str) -> String {
+pub(crate) fn hash(text: &str) -> String {
     hex(&Sha256::digest(text))
 }
 
@@ -66,21 +66,21 @@ fn link(target: &str) -> Kind {
     }
 }
 
-fn id(name: &str) -> SessionId {
+pub(crate) fn id(name: &str) -> SessionId {
     SessionId(name.into())
 }
 
 /// 本体の clone と、Issue の作業フォルダ（枝 `issue-1`）。
-struct Place {
-    dir: tempfile::TempDir,
-    clone: PathBuf,
-    worktree: PathBuf,
-    copies: CodexCopies,
+pub(crate) struct Place {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) clone: PathBuf,
+    pub(crate) worktree: PathBuf,
+    pub(crate) copies: CodexCopies,
 }
 
 impl Place {
     /// `fill` で、最初の commit の中身を足す。
-    fn new(fill: impl FnOnce(&Path)) -> Self {
+    pub(crate) fn new(fill: impl FnOnce(&Path)) -> Self {
         Self::with_format("sha1", fill)
     }
 
@@ -111,7 +111,7 @@ impl Place {
         }
     }
 
-    fn make(&self) -> Result<Base, CopyError> {
+    pub(crate) fn make(&self) -> Result<Base, CopyError> {
         let shown = head(&self.worktree, &self.clone)?;
         self.make_shown(&shown)
     }

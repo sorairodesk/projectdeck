@@ -516,6 +516,14 @@ impl Service {
         refuse_guarded(&self.guarded_dirs(), dir).is_err()
     }
 
+    /// 守っているか、ファイルを書き換えている途中（チェックポイントへ戻す、Codex の変更を取り込む）の作業フォルダか。
+    pub fn is_off_limits(&self, dir: &Path) -> bool {
+        self.is_guarded(dir)
+            || self
+                .ensure_dir_not_restoring(&dir.to_string_lossy())
+                .is_err()
+    }
+
     /// `dir` を使い始めてよいか。残っているかもしれない Codex が使っていれば断る。
     pub(super) fn ensure_reclaimed(&self, dir: &Path) -> Result<(), ApiError> {
         refuse_guarded(&self.guarded_dirs(), dir).map_err(guard_refusal)

@@ -289,7 +289,7 @@ pub(crate) fn token_enough(text: &str) -> Option<usize> {
 }
 
 /// `before` の続きが語の途中か（トークンの頭とはみなさない）。
-fn mid_word(before: &str) -> bool {
+pub(crate) fn mid_word(before: &str) -> bool {
     before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !after_escape(before)
 }
 
@@ -948,7 +948,7 @@ fn pii_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
 
 /// 範囲を頭の順に並べ、重なるものを1つにまとめる。種類は前のもの（同じ頭なら長いほう）、終わりは遠いほう。前のもの
 /// だけを残すと、番号とメールが `%20` などを挟んでつながるとき、メールの後ろが残る（#1637）。
-fn without_overlaps(
+pub(crate) fn without_overlaps(
     mut ranges: Vec<(Range<usize>, &'static str)>,
 ) -> Vec<(Range<usize>, &'static str)> {
     ranges.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
@@ -1042,7 +1042,7 @@ pub(crate) fn url_user(before: &str) -> bool {
 }
 
 /// 秘密（秘密鍵とトークン）の範囲と種類（重なりは除かない）。
-fn secret_shapes(text: &str) -> Vec<(Range<usize>, &'static str)> {
+pub(crate) fn secret_shapes(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut secrets: Vec<(Range<usize>, &'static str)> = key_ranges(text)
         .into_iter()
         .map(|range| (range, PRIVATE_KEY))
@@ -1052,7 +1052,7 @@ fn secret_shapes(text: &str) -> Vec<(Range<usize>, &'static str)> {
 }
 
 /// 伏せる形の範囲と種類を、重なりをまとめて頭の順に返す（[`combined`]）。
-fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+pub(crate) fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let secrets = secret_shapes(text);
     let personal = personal_shapes(text, &secrets);
     combined(secrets, personal)

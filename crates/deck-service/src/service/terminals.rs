@@ -566,6 +566,8 @@ impl Service {
                 why: RefuseReason::Place,
                 error,
             })?;
+        // 見てから開き終わるまでに、ファイルの書き換えが始まらないように持っておく。
+        let _runtime = lock(&self.runtime);
         self.ensure_dir_free(&place.dir.to_string_lossy())
             .map_err(not_now)?;
 

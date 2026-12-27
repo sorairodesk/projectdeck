@@ -1002,7 +1002,7 @@ fn spawn_cleanup(
                         .map(|state| service.hold_for_terminals(state.sessions))
                         .map_err(|error| error.message)
                 };
-                let guarded = |dir: &Path| service.is_guarded(dir);
+                let guarded = |dir: &Path| service.is_off_limits(dir);
                 Ok::<_, String>(workspaces.clean_merged(&state.works, sessions, guarded))
             })
             .await;

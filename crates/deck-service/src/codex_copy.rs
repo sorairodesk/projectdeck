@@ -41,8 +41,9 @@ mod walk;
 mod wipe;
 
 pub use ignores::IgnoreRules;
+use walk::MAX_PATH_BYTES;
+pub(crate) use walk::Reader;
 pub use walk::{Found, Kind, Limits, NotSeen, Tee, walk};
-use walk::{MAX_PATH_BYTES, Reader};
 use wipe::remove_tree;
 
 /// 写しの置き場所（`worktree_root` の中）。
@@ -248,7 +249,7 @@ pub fn head(worktree: &Path, clone: &Path) -> Result<String, CopyError> {
 
 /// 守りを置いた、作業フォルダの `git`。作業フォルダの `.git`（中から書き換えられる）が、企画の `clone` を指して
 /// いなければ断る。
-fn prepare_of<'a>(worktree: &'a Path, clone: &Path) -> Result<Prepared<'a>, CopyError> {
+pub(crate) fn prepare_of<'a>(worktree: &'a Path, clone: &Path) -> Result<Prepared<'a>, CopyError> {
     let until = Instant::now() + REQUEST_TIMEOUT;
     let prepared = prepare(worktree, until)?;
     let common = |git: &Git<'_>, dir: &Path| {
@@ -296,6 +297,11 @@ impl CodexCopies {
     /// 取り込みに要るものを置くフォルダ。中の `base.json` のほかは、取り込む側が置く。
     pub fn record(&self, session: &SessionId) -> Result<PathBuf, CopyError> {
         Ok(self.results.join(plain(session)?))
+    }
+
+    /// この Deck の印（`data_dir` の場所から決まる）。
+    pub(crate) fn mark(&self) -> &str {
+        &self.mark
     }
 
     fn place(&self, session: &SessionId) -> Result<PathBuf, CopyError> {
@@ -844,4 +850,4 @@ fn wipe(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

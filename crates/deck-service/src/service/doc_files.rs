@@ -178,6 +178,32 @@ impl DocDir {
     /// 失敗したら、作ったファイルを消す（書きかけを残さない）。
     #[cfg(unix)]
     fn create_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        if let Err(error) = self.create(name, false)?.write_all(bytes) {
+            let _ = self.remove(name);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 新しいファイル `name` を作り、`from` の中身を同期まで済ませて書く。`exec` なら実行の印を付ける。すでにあれば
+    /// （symlink でも）`AlreadyExists`。書く途中で失敗したら、作ったファイルを消す。
+    #[cfg(unix)]
+    pub(crate) fn create_from(
+        &self,
+        name: &str,
+        from: &mut dyn Read,
+        exec: bool,
+    ) -> io::Result<()> {
+        let mut file = self.create(name, exec)?;
+        let written = io::copy(from, &mut file).and_then(|_| file.sync_all());
+        if written.is_err() {
+            let _ = self.remove(name);
+        }
+        written
+    }
+
+    #[cfg(unix)]
+    fn create(&self, name: &str, exec: bool) -> io::Result<File> {
         use rustix::fs::{Mode, OFlags, openat};
 
         let flags = OFlags::WRONLY
@@ -186,13 +212,24 @@ impl DocDir {
             | OFlags::NOFOLLOW
             | OFlags::NOCTTY
             | OFlags::CLOEXEC;
-        let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
-        let fd = openat(&self.fd, name, flags, mode)?;
-        if let Err(error) = File::from(fd).write_all(bytes) {
-            let _ = self.remove(name);
-            return Err(error);
+        let mut mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
+        if exec {
+            mode |= Mode::XUSR | Mode::XGRP | Mode::XOTH;
         }
-        Ok(())
+        Ok(File::from(openat(&self.fd, name, flags, mode)?))
+    }
+
+    /// 中の名前の付け替えと消したことを、ディスクまで書く。
+    #[cfg(unix)]
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        rustix::fs::fsync(&self.fd).map_err(io::Error::from)
+    }
+
+    /// 空のフォルダ `name` を消す。
+    #[cfg(unix)]
+    pub(crate) fn remove_folder(&self, name: &str) -> io::Result<()> {
+        rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::REMOVEDIR)
+            .map_err(io::Error::from)
     }
 
     #[cfg(not(unix))]
