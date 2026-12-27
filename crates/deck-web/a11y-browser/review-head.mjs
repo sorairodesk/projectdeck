@@ -215,6 +215,12 @@ async function main() {
         await sound(at, "古い変更");
         await at.old.scrollIntoViewIfNeeded();
         await photo(at, `old-diff-${mobile ? "mobile-light" : "desktop-dark"}`);
+        // 書きかけのコメントがあれば、取り直すと消えると先に言う。
+        const loses = at.page.getByText(/書きかけのコメントは消える/);
+        assert.equal(await loses.count(), 0);
+        await at.page.getByText("items + shipping").click();
+        await at.page.getByRole("textbox", { name: "この行へのコメント" }).fill("書きかけ");
+        await loses.waitFor();
         assert.equal(at.now.diffs, 1, "ひとりでに取り直した");
         await at.page.getByRole("region", { name: "作業の変更" }).getByRole("button", { name: "取り直す" }).click();
         await at.old.waitFor({ state: "detached" });
