@@ -48,8 +48,8 @@ use super::dot_writes::DotWrite;
 use super::drain::is_drain_refusal;
 use super::start_gate::{is_passing_folder_refusal, wait_of_refusal};
 use super::start_log::StartVia;
-use super::start_round::{Round, waits_auto};
-use super::start_waits::{MarkedBy, StartWaits, Unasked, known as known_or_none};
+use super::start_round::{Round, StartBlock, StartBlocks, waits_auto};
+use super::start_waits::{MarkedBy, StartWaits, Unasked, Wait, known as known_or_none};
 use super::todo_notice::attention_held;
 use super::{
     MAX_PAGE, Service, claude_account, conflict, is_ended, lane_lock, limit_move, limit_resume,
@@ -250,6 +250,8 @@ pub(crate) struct StartQueue {
     limited: BTreeMap<TrackId, Timestamp>,
     /// 利用枠の戻り待ちの Track を最後に断ったときの、アカウントとモデル（#1823）。[`Self::limited`] と同じく残さない。
     seats: BTreeMap<TrackId, (String, String)>,
+    /// 番が来ても始まらないわけのうち、カードに出したもの。
+    blocks: StartBlocks,
     /// 枠切れで止まった会話に渡せない発言が残っているのを、初めて見た時刻と、最後に見た時刻。
     unsent: BTreeMap<SessionId, (Timestamp, Timestamp)>,
     /// 自動で始める Track の、端末に作業フォルダを用意できなかった時刻（[`Waiting::folder_failed`] と同じ）。行列には
@@ -289,6 +291,7 @@ impl StartQueue {
             file,
             limited: BTreeMap::new(),
             seats: BTreeMap::new(),
+            blocks: StartBlocks::default(),
             unsent: BTreeMap::new(),
             folders: BTreeMap::new(),
         }
@@ -422,6 +425,16 @@ impl StartQueue {
     /// `track` が待つ利用枠の、戻る時刻。
     pub(super) fn back_at(&self, track: &TrackId) -> Option<Timestamp> {
         self.limited.get(track).copied()
+    }
+
+    /// `track` の順番待ちで始める Issue。
+    pub(super) fn work_of(&self, track: &TrackId) -> Option<WorkRef> {
+        self.get(track)?.work().cloned()
+    }
+
+    /// 番が来ても始まらないわけを覚え直し、変わった Track を返す。
+    pub(super) fn note_blocks(&mut self, blocks: StartBlocks) -> Vec<TrackId> {
+        self.blocks.replace(blocks)
     }
 
     /// `track` が戻りを待つ利用枠。
@@ -787,11 +800,44 @@ fn wait_label(reason: StartWait, cap: Option<u32>) -> String {
 /// 作業フォルダを用意できない Track の札。残っている Codex のせいなら、`codex_view.rs` が書き換える。
 pub(super) const FOLDER_WAIT: &str = "まだ作業フォルダを用意できない（できしだい自動で開始）";
 
+fn no_order() -> CardOrder {
+    CardOrder {
+        after: Vec::new(),
+        next: Vec::new(),
+        badge: None,
+    }
+}
+
+/// 番が来ても始まらない Track の札。まだ番でないわけ（前の Track・区画・採用・承認）が出ていれば、そちらを残す。
+fn blocked_label(
+    block: Option<StartBlock>,
+    order: &Option<CardOrder>,
+    wait: Option<&Wait>,
+    queued: bool,
+) -> Option<String> {
+    let badge = order.as_ref().and_then(|order| order.badge.as_ref());
+    // `track_order.rs` は、始める番のものだけを「まもなく」にする。
+    let preparing = !queued && badge.is_some_and(|badge| badge.tone == CardTone::Idle);
+    let label = match block? {
+        StartBlock::Gate(_) if wait.is_some_and(|wait| wait.reason == StartWait::Approval) => {
+            return None;
+        }
+        StartBlock::Gate(_) if preparing => return None,
+        StartBlock::Gate(reason) => return Some(wait_label(reason, None)),
+        StartBlock::Unused => "今使っていない企画なので、始めない（使うようにすると自動で開始）",
+        StartBlock::Unknown => "企画の一覧を読めないので待っている（直ると自動で開始）",
+        StartBlock::Preparing => FOLDER_WAIT,
+        StartBlock::NoClone => "手元の clone がないので、始められない（用意すると自動で開始）",
+    };
+    Some(label.into())
+}
+
 /// 始めるのを待っている Track のカードに、わけを出す。前の Track や区画を待っていれば、そのバッジを残す（控えは最後の
 /// 見回りのものなので、今の様子から作ったバッジのほうが新しい）。
 pub(super) fn fill_cards(
     queue: &StartQueue,
     waits: &StartWaits,
+    blocks: &StartBlocks,
     state: &StoredState,
     cards: &mut [TrackCard],
 ) {
@@ -802,6 +848,19 @@ pub(super) fn fill_cards(
         let queued = queue.contains(&card.track.id);
         let auto = waits_auto(&card.track);
         let wait = waits.wait(&card.track.id).filter(|_| queued || auto);
+        if let Some(label) = blocked_label(
+            blocks.get(&card.track.id),
+            &card.display.order,
+            wait,
+            queued,
+        ) {
+            let order = card.display.order.get_or_insert_with(no_order);
+            order.badge = Some(CardBadge {
+                label,
+                tone: CardTone::Idle,
+            });
+            continue;
+        }
         let reason = match wait {
             Some(wait) if !wait.reason.preparing() => wait.reason,
             Some(wait) if wait.reason == StartWait::Approval => wait.reason,
@@ -811,11 +870,7 @@ pub(super) fn fill_cards(
             _ if queued => StartWait::Host,
             _ => continue,
         };
-        let order = card.display.order.get_or_insert_with(|| CardOrder {
-            after: Vec::new(),
-            next: Vec::new(),
-            badge: None,
-        });
+        let order = card.display.order.get_or_insert_with(no_order);
         let waits_now = order
             .badge
             .as_ref()
@@ -842,6 +897,7 @@ impl Service {
         });
         let auto = state.tracks.iter().filter(|track| waits_auto(track));
         let auto: HashSet<&TrackId> = auto.map(|track| &track.id).collect();
+        let blocks = self.start_blocks(&state);
         let queue = lock(&self.start_queue);
         let waits = lock(&self.start_waits);
         let Some(tracks) = summary.get_mut("tracks").and_then(Value::as_array_mut) else {
@@ -856,6 +912,25 @@ impl Service {
             let waiting = queue.contains(&id) || auto.contains(&id);
             if let Some(wait) = waits.wait(&id).filter(|_| waiting) {
                 track["start_wait"] = json!(wait.reason);
+            }
+            match blocks.get(&id) {
+                // 停止中は見回らないので、控えは止める前のもの。
+                Some(StartBlock::Gate(reason)) => {
+                    let known = waits.wait(&id).is_some_and(|wait| wait.reason.preparing());
+                    if !known {
+                        track["start_wait"] = json!(reason);
+                    }
+                }
+                Some(StartBlock::Unused | StartBlock::Unknown) => {
+                    track["not_starting"] = json!("今使っていない企画なので始めない");
+                }
+                Some(StartBlock::Preparing) => {
+                    track["not_starting"] = json!("手元の clone を用意している途中");
+                }
+                Some(StartBlock::NoClone) => {
+                    track["not_starting"] = json!("手元の clone がないので始められない");
+                }
+                None => {}
             }
             if queue.contains(&id) {
                 track["waiting_for_host"] = json!(true);
@@ -998,14 +1073,18 @@ impl Service {
                     queue.push(waiting);
                 }
                 self.note_waits(&state, vec![(track.clone(), work.project.clone(), reason)]);
+                let never = reason == StartWait::ProjectCap
+                    && self.start_policy(&state).cap(&work.project) == Some(0);
+                let then = if never {
+                    "順番待ちに入れたが、この企画は自動で始めない設定（上限0件）なので、待っても始まらない。利用者に、上限を上げるか、画面の「作業用を始める」で始めるかを伝えること。同じ Track を重ねて始めないこと"
+                } else {
+                    "順番待ちに入れたので、始められるようになりしだい Deck がこの指示で自動で始める。同じ Track を重ねて始めないこと"
+                };
                 Ok(json!({
                     "status": "waiting",
                     "track": track,
                     "reason": reason,
-                    "message": format!(
-                        "{}。順番待ちに入れたので、始められるようになりしだい Deck がこの指示で自動で始める。同じ Track を重ねて始めないこと",
-                        error.message
-                    ),
+                    "message": format!("{}。{then}", error.message),
                 }))
             }
             // 待っている別の Issue の作業とは別なので、断られても、その待ちは消さない。
