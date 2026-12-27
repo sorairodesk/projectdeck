@@ -10,6 +10,7 @@ use crate::check_model;
 use deck_api::*;
 use deck_store::{BoardMove, DeckStore, IdempotentResponse, StoreWrite, StoredState, TrackRecord};
 
+use super::stall_watch::STALL_PREFIX;
 use super::start_waits::MarkedBy;
 use super::{
     Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
@@ -1006,6 +1007,35 @@ fn track_card(
         sessions: card_sessions(track, state),
         track: track.clone(),
     }
+}
+
+/// `track` の作業が、利用者の許可か答えを待っているか。`sessions` は Track の会話。計測の結果を採るかの問いは、答えなくても
+/// 作業が進むので数えない（[`track_card`] と同じ）。止まりの見張りの知らせも、答えを待つものではないので数えない。
+pub(super) fn asks_user(track: &Track, state: &StoredState, sessions: &[&AgentSession]) -> bool {
+    let issues = linked_issues(track);
+    let on_issue =
+        |work: &WorkRef| issues.contains(&GitHubItem::new(work.repo.clone(), work.issue));
+    let mine = |item: &AttentionItem| {
+        let ids = sessions.iter().map(|session| &session.id);
+        item.work.as_ref().is_some_and(on_issue)
+            || item
+                .session
+                .as_ref()
+                .is_some_and(|id| ids.clone().any(|own| own == id))
+    };
+    let asks = |s: &&AgentSession| {
+        matches!(
+            s.state,
+            SessionState::WaitingPermission | SessionState::WaitingInput
+        )
+    };
+    let mut open = state.open_attention.iter();
+    sessions.iter().any(asks)
+        || open.any(|item| {
+            !item.id.0.starts_with(STALL_PREFIX)
+                && !measurement::is_measurement_ask(&item.id)
+                && mine(item)
+        })
 }
 
 /// つないだ PR のうち、開いているものか、いちばん新しいもの。PR の状態は作業の一覧が持つ分だけ
