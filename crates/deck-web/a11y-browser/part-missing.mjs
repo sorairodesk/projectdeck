@@ -212,7 +212,8 @@ async function main() {
       await at.page.keyboard.press("Control+k");
       const notice = missing(at, ".palette");
       await told(notice);
-      await until(() => at.page.evaluate(() => document.activeElement?.closest(".palette") != null), "焦点が枠の中に入った");
+      const focused = () => until(() => at.page.evaluate(() => document.activeElement?.closest(".palette") != null), "焦点が枠の中に入った");
+      await focused();
       await at.page.keyboard.press("Escape");
       await at.page.locator(".palette").waitFor({ state: "detached" });
       await at.page.keyboard.press("Control+k");
@@ -221,6 +222,8 @@ async function main() {
       await at.page.locator(".palette").waitFor({ state: "detached" });
       await at.page.keyboard.press("Control+k");
       await told(notice);
+      // 枠が出て少しあとに、焦点が枠へ移る。その前にボタンへ移すと、押す前に焦点を取られる。
+      await focused();
       await recovers(at, notice, at.page.locator(".palette input"));
       await finish(at);
     };
