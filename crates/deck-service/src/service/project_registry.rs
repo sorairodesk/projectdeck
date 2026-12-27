@@ -15,11 +15,11 @@
 //! - ロックの順は「登録 → `runtime` → `inner`」。`runtime` や `inner` を持ったまま登録のロックを取らない。
 //! - `gh` を呼ぶ間は、どのロックも持たない。
 //! - ファイルは使うたびに読む。手で直せば、起動し直さなくても足せるようになる。
-//! - 起動のときに読めなければ、画面から足した企画は、外したかどうかも分からない。直るまで、どれも使っていないものとして
-//!   作業を始めず（[`Service::check_in_use`]）、直ったら次の取得の前に一覧へ戻す（[`Service::follow_fixed_file`]）。
+//! - 起動のときに読めなければ、画面から足した企画は、外したかどうかも分からない（1件だけ読めないときは、その企画だけ）。
+//!   直るまで、使っていないものとして作業を始めず（[`Service::check_in_use`]）、直ったら次の取得の前に一覧へ戻す（[`Service::follow_fixed_file`]）。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, RwLock};
 
 use deck_api::{
@@ -46,7 +46,7 @@ use crate::project_registry::{
     suggest, suggest_name, write,
 };
 
-/// `projects.json` を読めず、使っている企画か分からないときの断りの頭。
+/// `projects.json` かその件を読めず、使っている企画か分からないときの断りの頭。
 const UNKNOWN: &str = "projects.json を読めないので、画面から足した企画の作業はまだ始められない";
 
 /// `message` は、ファイルを直せば始められる断りか。
@@ -64,6 +64,29 @@ pub struct RepoRules {
     pub exclude_dirs: Vec<PathBuf>,
 }
 
+/// 読めないので、使っているか外したかが分からない範囲。
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Doubt {
+    /// 起動のときにファイル全体を読めなかった。
+    file: bool,
+    /// 読めない件の ID。ID も読めなければ空。
+    entries: Vec<String>,
+}
+
+impl Doubt {
+    fn of(unused: &[Unused]) -> Self {
+        let broken = unused.iter().filter(|u| u.kind == UnusedKind::Broken);
+        Self {
+            file: false,
+            entries: broken.map(|item| item.id.clone()).collect(),
+        }
+    }
+
+    fn covers(&self, id: &ProjectId) -> bool {
+        self.file || self.entries.iter().any(|e| e.eq_ignore_ascii_case(&id.0))
+    }
+}
+
 /// 設定のファイルの企画と、画面から足した企画。
 pub struct ProjectRegistry {
     path: PathBuf,
@@ -75,8 +98,9 @@ pub struct ProjectRegistry {
     removed: RwLock<HashSet<ProjectId>>,
     /// `projects.json` にあるのに使っていない件。ほかのロックを持ったまま、短く取ってよい。
     unused: RwLock<Vec<Unused>>,
-    /// 起動のときにファイルを読めず、まだ一覧に合わせていない。
-    unreadable: AtomicBool,
+    /// ファイルか件を読めず、使っているか外したかが分からない企画。直って一覧に合わせるまで残す。ほかのロックを持った
+    /// まま、短く取ってよい。
+    doubt: RwLock<Doubt>,
     /// 登録のロック。`projects.json` を読んでから、一覧を入れ替え終わるまで持つ。
     adding: Mutex<()>,
 }
@@ -111,8 +135,11 @@ impl ProjectRegistry {
         Self {
             catalog: ProjectCatalog::new(saved.catalog(&config)),
             removed: RwLock::new(saved.removed_ids(&config)),
+            doubt: RwLock::new(Doubt {
+                file: unreadable,
+                ..Doubt::of(&unused)
+            }),
             unused: RwLock::new(unused),
-            unreadable: unreadable.into(),
             path,
             config,
             clones,
@@ -188,11 +215,28 @@ impl ProjectRegistry {
         found.map(|item| item.reason.clone())
     }
 
+    fn doubt(&self) -> Doubt {
+        self.doubt.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_doubt(&self, doubt: Doubt) {
+        *self.doubt.write().unwrap_or_else(|e| e.into_inner()) = doubt;
+    }
+
     /// 共有の一覧と、外した企画・使っていない件の一覧を、`saved` に合わせる。一覧が変われば `true`。
+    ///
+    /// 新しく読めなくなった件は [`Self::doubt`] に足す。直った件は、残りの始末をする [`Service::follow_fixed_file`] が外す。
     fn show(&self, saved: &Saved) -> bool {
         *self.removed.write().unwrap_or_else(|e| e.into_inner()) = saved.removed_ids(&self.config);
-        *self.unused.write().unwrap_or_else(|e| e.into_inner()) =
-            saved.resolve(&self.config).unused;
+        let unused = saved.resolve(&self.config).unused;
+        let mut doubt = self.doubt();
+        let broken = Doubt::of(&unused).entries.into_iter();
+        let new: Vec<String> = broken.filter(|id| !doubt.entries.contains(id)).collect();
+        if !new.is_empty() {
+            doubt.entries.extend(new);
+            self.set_doubt(doubt);
+        }
+        *self.unused.write().unwrap_or_else(|e| e.into_inner()) = unused;
         let snapshot = saved.catalog(&self.config);
         self.clones.follow(saved, &self.config);
         let changed = *self.catalog.snapshot() != snapshot;
@@ -888,38 +932,51 @@ impl Service {
         registry.is_none_or(|registry| registry.is_in_use(id))
     }
 
-    /// 起動のときに `projects.json` を読めず、企画 `id` を使っているのか外したのかが、まだ分からないか。
+    /// `projects.json` か、その中の企画 `id` の件を読めず、使っているのか外したのかが、まだ分からないか。
     pub(crate) fn is_project_unknown(&self, id: &ProjectId) -> bool {
         let registry = self.project_registry.get();
-        registry.is_some_and(|r| r.unreadable.load(Ordering::SeqCst) && !r.is_in_use(id))
+        registry.is_some_and(|r| r.doubt().covers(id) && !r.is_in_use(id))
     }
 
-    /// 起動のときに読めなかった `projects.json` が直っていれば、一覧に合わせ、外す途中だった分と clone の用意を進める。
+    /// 読めなかった `projects.json` か、その中の件が直っていれば、一覧に合わせ、外す途中だった分と clone の用意を進める。
     /// 企画と作業の取得の前に、ほかのロックを持たずに呼ぶ。
     pub(super) fn follow_fixed_file(&self) {
         let Some(registry) = self.project_registry.get() else {
             return;
         };
-        if !registry.unreadable.load(Ordering::SeqCst) {
+        if registry.doubt() == Doubt::default() {
             return;
         }
         let adding = lock(&registry.adding);
         let Ok(saved) = read(&registry.path) else {
             return;
         };
+        let was = registry.doubt();
+        let left = Doubt::of(&saved.resolve(&registry.config).unused);
+        if left == was {
+            return;
+        }
+        let before = registry.catalog.snapshot();
         registry.show(&saved);
-        registry.unreadable.store(false, Ordering::SeqCst);
+        registry.set_doubt(left);
         // 前の取得から間がなくても、次の見回りで Issue を取り直す。
         self.works_changed.store(true, Ordering::SeqCst);
         eprintln!(
-            "deck-service: {PROJECTS_FILE} を読めるようになったので、足した企画を一覧に戻した"
+            "deck-service: {PROJECTS_FILE} の読めなかった所が変わったので、足した企画の一覧を合わせ直した"
         );
         for entry in saved.resolve(&registry.config).active {
+            // 前から使っている企画には触らない。
+            if !was.covers(&entry.id) && before.projects().iter().any(|p| p.id == entry.id) {
+                continue;
+            }
             let repos: Vec<RepoRef> = entry.repos().collect();
             repos.iter().for_each(|repo| registry.clones.prepare(repo));
             registry.reread_ready(&entry.id, &repos);
         }
         self.settle_removed(&adding);
+        // 外した企画の分は上で捨てた。ほかの企画に替わっていた企画の分も、渡さない。
+        let _runtime = lock(&self.runtime);
+        self.drop_results_not_in_use();
     }
 
     /// `state` にある企画のうち、今使っていないもの。DB を見て動く定期の処理は、これを飛ばす。外した企画だけを見るのは、

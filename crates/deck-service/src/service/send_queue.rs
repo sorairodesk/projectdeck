@@ -35,7 +35,9 @@ use deck_store::{
 
 use super::attachments::Prepared;
 use super::bot_control::gate::BotTarget;
+use super::bot_send::is_answer;
 use super::{Inner, Service, internal, invalid, is_ended, lock, new_id, not_found};
+use crate::coordinator::project_of_dot;
 
 /// 渡せなかった相手に、次に渡そうとするまでの秒数。
 const RETRY_SECS: i64 = 30;
@@ -236,7 +238,11 @@ impl Service {
         let limited = matches!(target, QueueTarget::Coordinator(id) if !bots.is_empty() && self.dot_limited(id));
         let mut allowed = Vec::new();
         for bot in &bots {
-            if !stopped && !limited && self.bot.gate.allows(&self.bot_row_target(target, bot)?) {
+            if !stopped
+                && !limited
+                && !self.waits_for_the_file(target, bot)
+                && self.bot.gate.allows(&self.bot_row_target(target, bot)?)
+            {
                 allowed.push(bot.seq);
             }
         }
@@ -270,7 +276,9 @@ impl Service {
         let mut ready = Vec::new();
         let mut more = false;
         for bot in waiting(bots) {
-            if !self.bot.gate.allows(&self.bot_row_target(target, &bot)?) {
+            if self.waits_for_the_file(target, &bot)
+                || !self.bot.gate.allows(&self.bot_row_target(target, &bot)?)
+            {
                 continue;
             }
             if bot.after_seq < first {
@@ -280,6 +288,15 @@ impl Service {
             }
         }
         Ok((ready, more))
+    }
+
+    /// `projects.json` を読めず、使っているか分からない企画の dot への知らせか（#2394）。直るまで渡さない。渡せないものと
+    /// して飛ばすので、後ろの利用者の発言は先に渡る。利用者の答えは待たせない。
+    fn waits_for_the_file(&self, target: &QueueTarget, bot: &BotMessage) -> bool {
+        let QueueTarget::Coordinator(id) = target else {
+            return false;
+        };
+        !is_answer(bot) && project_of_dot(id).is_some_and(|id| self.is_project_unknown(&id))
     }
 
     /// 前の版が足した行の対象。セッションなら送り先の仕事のリポジトリ、dot 宛てなら決まらない（有効な排他が1つ
@@ -624,15 +641,15 @@ impl Service {
     }
 
     /// bot `dot` に渡すのを待っている知らせのうち、`unwanted` のものを消し、消した数を返す。印のあるものは残す（#90）。
-    pub(super) fn drop_dot_notices(
+    pub(crate) fn drop_dot_notices(
         &self,
         dot: &CoordinatorId,
-        unwanted: impl Fn(&str) -> bool,
+        unwanted: impl Fn(&BotMessage) -> bool,
     ) -> Result<usize, StoreError> {
         let mut inner = lock(&self.inner);
         let target = QueueTarget::Coordinator(dot.clone());
         let bots = waiting(inner.store.bot_messages_for(&target)?)
-            .filter(|bot| unwanted(&bot.message.text))
+            .filter(|bot| unwanted(bot))
             .collect();
         drop_unmarked_bots(inner.store.as_mut(), bots).map(|dropped| dropped.len())
     }

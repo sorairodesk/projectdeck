@@ -19,7 +19,7 @@ use deck_store::{
 
 use crate::Service;
 use crate::service::bot_control::gate::BotTarget;
-use crate::service::bot_send::queued;
+use crate::service::bot_send::{as_answer, is_answer, queued};
 use crate::service::dot_workers::Quiet;
 use crate::service::send_queue::Handed;
 use crate::service::{
@@ -671,10 +671,28 @@ impl Service {
         }
     }
 
-    /// 外した企画の dot に、まだ送っていない知らせを捨てる。利用者の答えは残す。
+    /// 使っていない企画の dot に、まだ送っていない知らせを、データベースに移した分も含めて捨てる。利用者の答えは残す。
+    /// `runtime` のロックを持って呼ぶ。
     pub(crate) fn drop_dot_results(&self, project: &ProjectId) {
-        if let Some(entry) = lock(&self.dots).get_mut(&coordinator_id(project)) {
+        let id = coordinator_id(project);
+        if let Some(entry) = lock(&self.dots).get_mut(&id) {
             entry.results.retain(|notice| notice.answer);
+        }
+        if let Err(error) = self.drop_dot_notices(&id, |notice| !is_answer(notice)) {
+            eprintln!("deck-service: {id} への知らせを取り消せない: {error}");
+        }
+    }
+
+    /// 使っていないと分かっている企画の dot に、まだ送っていない知らせを捨てる。`runtime` のロックを持って呼ぶ。
+    pub(crate) fn drop_results_not_in_use(&self) {
+        let dots: Vec<ProjectId> = {
+            let dots = lock(&self.dots);
+            dots.keys().filter_map(project_of_dot).collect()
+        };
+        for project in dots {
+            if !self.is_project_in_use(&project) && !self.is_project_unknown(&project) {
+                self.drop_dot_results(&project);
+            }
         }
     }
 
@@ -714,8 +732,7 @@ impl Service {
     ///
     /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。bot の利用枠が切れて
     /// いると分かっている間は、断られるので渡さず、枠が戻ってからまとめて渡す（#1603）。`projects.json` を読めない間の、
-    /// 画面から足した企画の分も残す（#2164）。利用者の答えと、前にデータベースに移した分は渡す（残すと、後ろの利用者の
-    /// 発言も止まる）。
+    /// 画面から足した企画の分も残す（#2164・#2394）。利用者の答えは渡す。
     pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
         self.pump_locked(runtime);
         self.note_dot_running(runtime, id);
@@ -891,7 +908,11 @@ impl Service {
             .into_iter()
             .map(|notice| {
                 let target = QueueTarget::Coordinator(id.clone());
-                self.new_bot_message(target, notice.repos, notice.text)
+                let message = self.new_bot_message(target, notice.repos, notice.text);
+                match notice.answer {
+                    true => as_answer(message),
+                    false => message,
+                }
             })
             .collect();
         if let Err(error) = lock(&self.inner).store.put_bot_messages(&messages) {

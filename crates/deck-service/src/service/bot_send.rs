@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 
 use deck_agent::{AgentError, AgentRuntime, StartedBy};
 use deck_api::*;
-use deck_store::{NewBotMessage, QueueTarget, StoreError, StoredState};
+use deck_store::{BotMessage, NewBotMessage, QueueTarget, StoreError, StoredState};
 
 use super::attention_stale::cloud_asker;
 use super::bot_control::gate::{BotPermit, BotTarget};
@@ -426,6 +426,21 @@ impl Service {
             queued_at: now,
         }
     }
+}
+
+/// 利用者の答えの ID の頭。知らせ（`qb`）と見分け、企画を使っているか分からない間も渡す（#2394）。前の版がためた答えには
+/// 付いていない。
+const ANSWER: &str = "qa";
+
+/// 利用者の答えを dot に知らせる発言にする。
+pub(crate) fn as_answer(mut message: NewBotMessage) -> NewBotMessage {
+    message.id.0.replace_range(..ANSWER.len(), ANSWER);
+    message
+}
+
+/// 利用者の答えを知らせる発言か。
+pub(crate) fn is_answer(bot: &BotMessage) -> bool {
+    bot.message.id.0.starts_with(ANSWER)
 }
 
 /// リポジトリが決まらなければ、対象は分からない。

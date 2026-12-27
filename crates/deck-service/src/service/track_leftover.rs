@@ -53,7 +53,7 @@ use deck_api::{
     Column, CoordinatorId, GitHubItem, IssueNumber, Ownership, PrState, SessionId, SessionRole,
     SessionState, Timestamp, Track, TrackId, TrackItem, WorkSummary,
 };
-use deck_store::{QueueTarget, StoreError, StoredState};
+use deck_store::{BotMessage, QueueTarget, StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::bot_control::gate::BotTarget;
@@ -448,7 +448,10 @@ impl Service {
     pub(super) fn take_back_leftover_notice(&self, track: &Track) {
         let head = notice_head();
         let id = track_mark(&track.id);
-        let unwanted = |text: &str| text.starts_with(&head) && text.contains(&id);
+        let unwanted = |bot: &BotMessage| {
+            let text = &bot.message.text;
+            text.starts_with(&head) && text.contains(&id)
+        };
         match self.drop_dot_notices(&coordinator_id(&track.project), unwanted) {
             Ok(0) => {}
             Ok(_) => lock(&self.track_leftovers).unmark_told(&track.id),
