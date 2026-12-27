@@ -1526,7 +1526,7 @@ fn state_summary(
 /// `deck_state` の `overview`：列ごとの件数と、詰まり・始められるものだけの短い要約（#1815）。
 ///
 /// 同じ絞り（受け持ちの範囲・企画）で作った `tracks` と `attention` から数えるので、そこで見えないものは出ない。
-/// 判断待ちは数だけにする。Track と結び付けると、クラウドの窓口で伏せる企画（`withhold_attention`）の分が分かる。
+/// 判断待ちは数だけにする。Track と結び付けると、クラウドの窓口で伏せる企画（`withhold_state`）の分が分かる。
 fn overview(
     service: &Service,
     state: StateSnapshot,
@@ -1580,7 +1580,13 @@ fn overview(
         }
         // 自動の開始は1回だけなので、試したあとは、bot か利用者が始めるまで動かない。
         let tried = track.auto_start.take_if(|auto| auto.started.is_some());
-        if tried.is_some_and(|auto| auto.started.is_some_and(|started| started.error.is_some())) {
+        let failed_at = tried
+            .and_then(|auto| auto.started)
+            .filter(|started| started.error.is_some())
+            .map(|started| started.at);
+        // 失敗のあとに作業の会話があれば、もう始め直している。
+        if failed_at.is_some_and(|at| !worked_since(&stored.bindings, &stored.sessions, track, at))
+        {
             failed.insert(track.id.0.clone());
         }
         let held = |link: &TrackLink| match &link.item {
@@ -1641,7 +1647,9 @@ fn overview(
         if startable && failed.contains(id) {
             why.insert("auto_start_failed".into(), json!(true));
         }
-        if why.is_empty() && startable && protected.contains(id) {
+        // 自動の開始の失敗と重なっても出す。始め直しても、保護している間は断られる。
+        let other = why.keys().any(|key| key != "auto_start_failed");
+        if !other && startable && protected.contains(id) {
             why.insert("start_wait".into(), json!(StartWait::Protected));
         }
         if !why.is_empty() {
@@ -1664,6 +1672,22 @@ fn overview(
         }
     }
     Ok(value)
+}
+
+/// `track`（つないだ Issue の作業も含む）の作業の会話が、`since` から後に始まっているか。始められずに終わったものは数えない。
+fn worked_since(
+    bindings: &[WorkBinding],
+    sessions: &[AgentSession],
+    track: &Track,
+    since: Timestamp,
+) -> bool {
+    let bound = crate::service::track_session_ids(track, bindings);
+    sessions.iter().any(|session| {
+        session.role == Some(SessionRole::Work)
+            && session.state != SessionState::Failed
+            && session.started_at.is_some_and(|started| started >= since)
+            && bound.contains(&session.id)
+    })
 }
 
 /// 要約に `overview` を足す。ほかの部分を頼まれていなければ、説明も短くする。
