@@ -232,7 +232,9 @@ fn prompt(state: &StoredState, track: &Track, work: &WorkRef, before: &Before) -
 }
 
 fn push_asks(text: &mut String, before: &Before) {
-    if before.cut {
+    if before.cut && before.asks.is_empty() {
+        text.push_str("\n（会話が長くて、止まる直前の頼みを見つけられませんでした。頼まれて途中のものがないか、作業フォルダと PR で確かめてください）");
+    } else if before.cut {
         text.push_str("\n（長いので、古い頼みは省きました）");
     }
     for (index, ask) in before.asks.iter().enumerate() {
@@ -252,7 +254,15 @@ fn clip_ask(text: &str, max: usize) -> String {
 impl Service {
     /// 枠切れで止まった会話を見つけ、次のアカウントで続ける待ち行列に入れる。`pump_locked` の中から、枠切れを
     /// 残したあと、dot に節目を知らせる前に呼ぶ（回すものは、失敗として知らせない）。
-    pub(super) fn note_limit_stops(&self, limits: &[LimitSeen], events: &[DeckEvent]) {
+    ///
+    /// 利用者か bot が中断したのとすれ違いに枠切れで終わったターンは、回さず、枠が戻っても続けない（#1797）。中断した
+    /// ときには、まだ止まった記録がなく、`interrupt_session` では決められない。
+    pub(super) fn note_limit_stops(
+        &self,
+        runtime: &dyn AgentRuntime,
+        limits: &[LimitSeen],
+        events: &[DeckEvent],
+    ) {
         {
             let mut stops = lock(&self.limit_stops);
             for seen in limits {
@@ -266,7 +276,11 @@ impl Service {
             match event {
                 DeckEvent::TurnFinished(turn) => {
                     let stopped = lock(&self.limit_stops).stopped(turn);
-                    if !stopped {
+                    let view = stopped.then(|| runtime.pause_view(&turn.session)).flatten();
+                    if view.is_some_and(|view| view.stopped_by_other) {
+                        self.cancel_limit_move(&turn.session);
+                        self.decline_continuation(runtime, &turn.session, true);
+                    } else if !stopped {
                         // 止まった会話が先に進んだ。
                         self.cancel_limit_move(&turn.session);
                     } else if let Err(error) = self.queue_limit_move(&turn.session) {
@@ -378,12 +392,12 @@ impl Service {
         since: Timestamp,
     ) -> String {
         let undone = self.before_of(from, Some(since));
-        if undone.asks.is_empty() {
+        if undone.asks.is_empty() && !undone.cut {
             return prompt.to_owned();
         }
         let mut text = format!(
-            "{prompt}\n\n［前の会話が利用枠切れで止まる前の最後の頼みと、止まっている間に届いた頼み（古い順）。\
-             済んでいるものもあります。1つずつ、済んだかを確かめてください］"
+            "{prompt}\n\n［前の会話が利用枠切れで止まる直前か、止まっている間に届いた頼み（古い順）。済んでいるものも\
+             あります。1つずつ、済んだかを確かめてください］"
         );
         push_asks(&mut text, &undone);
         text
@@ -434,13 +448,15 @@ impl Service {
         let before = Arc::new(before);
         // 読めなかったところがあれば控えず、次にまた読む。
         if let Some(key) = key.filter(|_| whole) {
-            let queue = lock(&self.start_queue);
             let mut stops = lock(&self.limit_stops);
-            stops.kept.retain(|other, _| queue.moving(other));
-            if queue.moving(id) {
-                let before = before.clone();
-                stops.kept.insert(id.clone(), Kept { key, before });
-            }
+            let kept = Kept {
+                key,
+                before: before.clone(),
+            };
+            stops.kept.insert(id.clone(), kept);
+            // もう待っていない会話のものは残さない。
+            let queue = lock(&self.start_queue);
+            stops.kept.retain(|waits, _| queue.moving(waits));
         }
         before
     }
@@ -521,7 +537,8 @@ impl Service {
                     .filter(|(seq, _)| first.as_ref().is_none_or(|(first, _)| first != seq));
                 if let Some((_, text)) = ask {
                     open = open && take(text);
-                    // 待ち始めより前の頼みは、枠切れを起こしたもの（いちばん新しい1件）だけにする。
+                    // 待ち始めより前の頼みは、枠切れを起こしたもの（いちばん新しい1件）だけにする。止まったのと同じ秒に
+                    // 届いた頼みは、あとに届いたものとみなす（1件余分に添えることはあっても、落とさない）。
                     if since.is_some_and(|since| message.at < since) {
                         open = false;
                         break;
@@ -618,6 +635,7 @@ impl Service {
             }
         }
         lock(&self.dot_workers).drop_interrupted(from);
+        lock(&self.limit_stops).kept.remove(from);
         if let Err(error) = self.close_restart_asks(from) {
             eprintln!("deck-service: {from} の再開の判断待ちを閉じられない: {error}");
         }

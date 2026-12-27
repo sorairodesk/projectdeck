@@ -124,6 +124,8 @@ export function serve(webDir, api, { gzip = false } = {}) {
       },
       (answer) => {
         res.writeHead(answer.statusCode ?? 502, answer.headers);
+        // 出来事のストリームは、最初の出来事が来る前に「つながった」と分かるよう、見出しをすぐ送る。
+        res.flushHeaders();
         answer.pipe(res);
       },
     );

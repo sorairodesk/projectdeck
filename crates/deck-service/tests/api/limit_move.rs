@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crate::common::*;
 use crate::limit_resume::{move_to, show_pr, start_issue, two_issues};
 use deck_agent::{
-    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RateLimitKind,
-    RateLimitSource, StartedBy,
+    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, PauseView, RateLimit,
+    RateLimitKind, RateLimitSource, StartedBy,
 };
 use deck_service::ClaudeAccounts;
 use deck_store::BotControlStore;
@@ -1094,6 +1094,53 @@ async fn an_interrupt_cancels_the_move() {
     }
 }
 
+/// 利用者か bot が中断したのとすれ違いに、ターンが枠切れで終わったときも、次のアカウントへ回さず、枠が戻っても続けない
+/// （#1797）。だれかが発言して進めたあとの枠切れは、今までどおり続ける。
+#[tokio::test]
+async fn an_interrupt_that_crosses_the_limit_stops_the_work() {
+    for order in [TEAM_FIRST, r#"["default"]"#] {
+        let (h, app) = deck(order).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let first = started(&h, &app, 1, "opus").await;
+        let path = format!("/v2/sessions/{first}/interrupt");
+        let _: SessionResponse = read(h.post(&path, &serde_json::json!({})).await).await;
+        // 本物の実行環境は、中断を頼まれた会話に、次の発言まで残る印を付ける。
+        let view = PauseView {
+            stopped_by_other: true,
+            ..PauseView::default()
+        };
+        let views = |view: Option<PauseView>| {
+            let views = &mut h.runtime.0.lock().unwrap().fake.views;
+            match view {
+                Some(view) => views.insert(first.clone(), view),
+                None => views.remove(&first),
+            };
+        };
+        views(Some(view));
+        stop_by_limit(&h, &first, "t1");
+        assert!(!h.service.limit_moved(&first), "{order}");
+        assert_eq!(badge(&h, 1).await, None, "{order}");
+        own_turn_hits_the_limit(&h, &first);
+        for _ in 0..3 {
+            h.advance(3_660);
+            look(&h);
+        }
+        assert_eq!(starts(&h).len(), 1, "{order}: 止めたのに始まった");
+        assert!(h.sent().is_empty(), "{order}: {:?}", h.sent());
+        assert_eq!(told(&h, "失敗しました"), 0, "{order}");
+
+        say_to(&h, &first, "続けて", "m1").await;
+        views(None);
+        h.emit(vec![
+            in_state(&first, SessionState::Working),
+            said(&first, 58, MessageRole::User, "続けて"),
+        ]);
+        stop_by_limit(&h, &first, "t2");
+        assert_eq!(h.service.limit_moved(&first), order == TEAM_FIRST);
+        assert!(badge(&h, 1).await.is_some(), "{order}: 続きを待つ");
+    }
+}
+
 /// 中断しても、bot が頼み直して待っている分は、ふつうの頼みとして残る（#1720）。
 #[tokio::test]
 async fn an_interrupt_leaves_the_start_asked_again() {
@@ -1452,6 +1499,50 @@ async fn the_ask_that_hit_the_limit_goes_with_the_start_asked_again() {
         assert!(!prompt.contains("古い頼み"), "{prompt}");
         assert_eq!(closes(&h), [first]);
     }
+}
+
+/// 控えたのが次のアカウントの会話に渡す全部の頼みでも、dot が頼み直した指示には、いちばん新しい頼みだけを添える
+/// （#1581）。
+#[tokio::test]
+async fn what_was_read_for_the_move_is_not_used_for_the_start_asked_again() {
+    let (h, app) = deck_with(TEAM_FIRST, 1, None).await;
+    let first = started(&h, &app, 1, "opus").await;
+    h.emit(vec![
+        said(&first, 101, MessageRole::User, "古い頼み"),
+        said(&first, 102, MessageRole::User, "CI も直して"),
+    ]);
+    h.advance(60);
+    let other = SessionId("other".into());
+    h.emit(vec![in_state(&other, SessionState::Working)]);
+    stop_by_limit(&h, &first, "t1");
+    look(&h);
+    assert_eq!(starts(&h).len(), 1, "枠が空くまで始めない");
+    h.emit(vec![in_state(&other, SessionState::Done)]);
+    let done = ask_start(&h, &app, 1, "sonnet").await;
+    assert_eq!(done["status"], "done", "{done}");
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(prompt.contains("--- 頼み 1 ---\nCI も直して"), "{prompt}");
+    assert!(!prompt.contains("古い頼み"), "{prompt}");
+}
+
+/// 止まる直前の頼みが見つからないほど会話が長ければ、頼み直した指示に、そのことを書く（#1581）。
+#[tokio::test]
+async fn a_start_asked_again_says_when_the_last_ask_was_not_found() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    let mut events = vec![said(&first, 100, MessageRole::User, "CI も直して")];
+    events.extend((101..4_200).map(|seq| said(&first, seq, MessageRole::Assistant, "作業")));
+    h.emit(events);
+    h.advance(60);
+    stop_by_limit(&h, &first, "t1");
+    let done = ask_start(&h, &app, 1, "sonnet").await;
+    assert_eq!(done["status"], "done", "{done}");
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(
+        prompt.contains("止まる直前の頼みを見つけられませんでした"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("CI も直して") && !prompt.contains("省きました"));
 }
 
 /// 始められずに待つ間は、見回りのたびに止まった会話の記録を読み直さない。Track の題は、変われば渡す指示も変わる。

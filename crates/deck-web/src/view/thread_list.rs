@@ -8,7 +8,7 @@ use crate::client;
 use crate::route;
 use crate::sync::Shared;
 use crate::threads;
-use crate::view::load::load;
+use crate::view::load::load_again;
 use crate::view::parts::{
     BackLink, ColumnHeading, Loading, Notice, NoticeKind, PageHead, PageTitle,
 };
@@ -43,7 +43,7 @@ pub fn ThreadListPage(shared: Shared, project: ProjectId) -> impl IntoView {
 #[component]
 pub fn ThreadList(shared: Shared, project: ProjectId) -> impl IntoView {
     let form_project = project.clone();
-    let loaded = load(move || {
+    let loaded = load_again(shared, move || {
         shared.thread_events.track();
         let project = project.clone();
         async move { client::fetch_threads(&project).await }
