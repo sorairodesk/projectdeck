@@ -6,8 +6,8 @@
 use std::ops::Range;
 
 use crate::redact::{
-    PRIVATE_KEY, mask_text, number_at_start, personal, redacted, shape_ranges, starts_like_token,
-    terminal_middle, terminal_short, token_at_start,
+    PRIVATE_KEY, ends_like_mail_name, mail_host_at_start, mask_text, number_at_start, personal,
+    redacted, shape_ranges, starts_like_token, terminal_middle, terminal_short, token_at_start,
 };
 
 /// 終わりの行のない秘密鍵を、終わりを決めて読み直す回数。これより多ければ、残りは全部伏せる。
@@ -35,65 +35,97 @@ pub struct Hidden {
 }
 
 /// 端末の逃がし・制御文字・幅のない文字を外し、空白の並びを1つにする。
-/// 逃がしを挟んで並んだ数の間だけは、改行しない空白（U+00A0）にする。
+/// 逃がしを挟んで並んだ数の間は、改行しない空白（U+00A0）にする。メールアドレスの `@` の隣は、間を置かずに詰める。
 pub fn tidy(text: &str) -> String {
     let unseen = |c: &char| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
     let text: String = text.chars().filter(|c| !unseen(c)).collect();
-    // 端末の逃がしは、いったん `\0`（元の文のものは空白にする）に替える。
-    let mut plain = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len());
+    let mut gap: Option<Gap> = None;
     let mut rest = &*text;
-    while let Some(at) = rest.find(char::is_control) {
-        let len = control_len(&rest[at..]);
-        let code = !rest[at..at + len].chars().all(char::is_control);
-        plain.push_str(&rest[..at]);
-        // 詰めずに間を置く。詰めると、前の語に続く鍵や番号が語の途中に見える。
-        plain.push(if code { '\0' } else { ' ' });
-        rest = &rest[at + len..];
-    }
-    plain.push_str(rest);
-    let mut out = String::with_capacity(plain.len());
-    // 前の文字との間に、空白か逃がしがあったか（逃がしなら `Some(true)`）。
-    let mut gap = None;
-    for c in plain.chars() {
-        if c == '\0' || c.is_whitespace() {
-            gap = Some(gap == Some(true) || c == '\0');
+    while let Some(c) = rest.chars().next() {
+        if c.is_control() || c.is_whitespace() {
+            let (_, after) = rest.split_at(c.len_utf8());
+            let (code, after) = after.split_at(control_len(rest) - c.len_utf8());
+            let gap = gap.get_or_insert_default();
+            if code.is_empty() {
+                (gap.space, gap.last) = (true, None);
+            } else {
+                (gap.code, gap.last) = (true, Some(code));
+            }
+            rest = after;
             continue;
         }
-        if let Some(code) = gap.take()
-            && !out.is_empty()
-        {
-            // 逃がしを挟んだ2つの数は、ふつうの空白でつなぐと1つの長い数に見えて、番号が伏せられない。
-            let numbers = out.ends_with(|c: char| c.is_ascii_digit()) && c.is_ascii_digit();
-            out.push(if code && numbers { '\u{a0}' } else { ' ' });
+        if let Some(gap) = gap.take() {
+            gap.fill(&mut out, rest);
         }
         out.push(c);
+        rest = &rest[c.len_utf8()..];
     }
     out
 }
 
+/// 前の文字との間にあったもの。
+#[derive(Default)]
+struct Gap<'a> {
+    /// 空白か、逃がしでない制御文字があった。
+    space: bool,
+    /// 端末の逃がしがあった。
+    code: bool,
+    /// すぐ前の逃がし（頭の制御文字は外す）。間に空白があれば `None`。
+    last: Option<&'a str>,
+}
+
+impl Gap<'_> {
+    /// `out` と、続く文 `rest` の間を埋める。ふつうは空白1つ。
+    fn fill(self, out: &mut String, rest: &str) {
+        let ascii_digit = |c: char| c.is_ascii_digit();
+        let host = self.last.is_some() && mail_host_at_start(rest);
+        let joined = self.code && !self.space;
+        if joined
+            && (host && ends_like_mail_name(out)
+                || out.ends_with('@') && rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        {
+            // 色を分けたメールアドレス。間を置くと、名前かホストだけが残る（#1637）。
+            return;
+        }
+        if !out.is_empty() {
+            // 逃がしを挟んだ2つの数は、ふつうの空白でつなぐと1つの長い数に見えて、番号が伏せられない。ほかも詰めない
+            // （前の語に続く鍵や番号が、語の途中に見える）。
+            let numbers = out.ends_with(ascii_digit) && rest.starts_with(ascii_digit);
+            out.push(if self.code && numbers { '\u{a0}' } else { ' ' });
+        }
+        if host {
+            // 前に名前がない `@ホスト`。逃がしの終わりに見えた文字が、1文字の名前かもしれないので残す。
+            out.push_str(self.last.unwrap_or_default());
+        }
+    }
+}
+
 /// `text` の頭の制御文字の長さ。端末の逃がし（`ESC[1;32m`・`ESC(B`・`ESC7` など）なら、その終わりまで。ESC だけを外すと、
-/// 残った `[m` の直後の鍵が語の途中に見えて伏せられない（#1637）。終わりの文字が鍵か番号の頭なら、それは残す（外すと
-/// 残りが鍵に見えない）。
+/// 残った `[m` の直後の鍵が語の途中に見えて伏せられない（#1637）。終わりの文字が鍵の頭か番号の途中なら、それは残す
+/// （外すと残りが鍵や番号に見えない）。
 fn control_len(text: &str) -> usize {
     let control = text.chars().next().map_or(0, char::len_utf8);
     let bytes = text.as_bytes();
     let byte = |at: usize| bytes.get(at).copied().unwrap_or(0);
     // `at` の文字で終わる逃がしの終わり。
     let to = |at: usize| at + usize::from(!starts_like_token(&text[at..]));
-    // `(03)…` と `(090-…)` の番号は残す。
-    let area_code = (3..=6)
-        .find(|at| !byte(*at).is_ascii_digit())
-        .is_some_and(|at| at > 3 && byte(at) == b')');
-    let number = || area_code || number_at_start(&text[2..]);
+    // `at` の数字に数字が続けば、`(03)…` や `(1234 …)` の番号の途中とみなす。ただし、続くほうだけが番号に読めれば、別の
+    // もの。
+    let in_number = |at: usize| {
+        byte(at).is_ascii_digit()
+            && byte(at + 1).is_ascii_digit()
+            && (number_at_start(&text[at..]) || !number_at_start(&text[at + 1..]))
+    };
     let params = match text.chars().next() {
         Some('\u{9b}') => control,
         Some('\u{1b}') if byte(1) == b'[' => 2,
         Some('\u{1b}') => {
             return match byte(1) {
                 b'(' | b')' if byte(2).is_ascii_alphabetic() => to(2),
-                b'(' | b')' if byte(2).is_ascii_digit() && !number() => 3,
+                b'(' | b')' if byte(2).is_ascii_digit() && !in_number(2) => 3,
                 b'=' | b'>' => 2,
-                b if terminal_short(b) => 2,
+                b if terminal_short(b) && !in_number(1) => 2,
                 _ => control,
             };
         }
@@ -712,7 +744,7 @@ mod tests {
             ("a\u{1b}[1  q", "a [1 q"),
             ("a\u{1b}(", "a ("),
             ("a\u{1b}(03)1", "a (03)1"),
-            ("a\u{1b}(03", "a 3"),
+            ("a\u{1b}(03", "a (03"),
             ("a\u{1b}語", "a 語"),
             ("a\u{1b}Error", "a rror"),
             ("a\u{1b}Take", "a Take"),
@@ -733,6 +765,84 @@ mod tests {
         ] {
             tidy(&part.repeat(60_000 / part.len()));
             tidy(&format!("\u{1b}[{}", part.repeat(60_000 / part.len())));
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// 逃がしの終わりに見える文字が番号の途中なら、種類によらず残す（#1637）。
+    #[test]
+    fn terminal_codes_do_not_eat_digits() {
+        let (phone, my_number) = (mask_text("電話番号"), mask_text("マイナンバー"));
+        for (text, want) in [
+            (
+                "マイナンバー\u{1b}(1234 5678 9018)",
+                format!("マイナンバー ({my_number})"),
+            ),
+            (
+                "マイナンバー\u{1b})123456789018 後",
+                format!("マイナンバー ){my_number} 後"),
+            ),
+            (
+                "個人番号\u{1b}7234 5678 9015 後",
+                format!("個人番号 {my_number} 後"),
+            ),
+            (
+                "マイナンバー\u{1b}71234 5678 9018",
+                format!("マイナンバー {my_number}"),
+            ),
+            ("03\u{1b}(1234)5678 後", format!("{phone} 後")),
+            (
+                "a\u{1b}(4070 9854 2220 8925",
+                format!("a ({}", mask_text("カード番号")),
+            ),
+            ("a\u{1b}(03)1234-5678", format!("a {phone}")),
+            ("a\u{1b}(0(03)1234-5678", format!("a {phone}")),
+            ("a\u{1b}(0+81 90-1234-5678", format!("a {phone}")),
+        ] {
+            assert_eq!(redacted(&tidy(text)), want, "{text:?}");
+        }
+    }
+
+    /// メールの途中の逃がしは、間を置かずに詰める。詰める相手がなければ、逃がしの切れ端を名前と読んで伏せる（#1637）。
+    #[test]
+    fn mail_addresses_split_by_terminal_codes_are_hidden() {
+        let mail = mask_text("メールアドレス");
+        for (text, want) in [
+            (
+                "taro.y\u{1b}[31m@corp.co.jp\u{1b}[0m 後",
+                format!("{mail} 後"),
+            ),
+            ("\u{1b}[31mtaro.y\u{1b}[0m@corp.co.jp", mail.clone()),
+            ("taro.y\u{1b}[0m\u{1b}(B@corp.co.jp", mail.clone()),
+            ("taro.y@\u{1b}[1mcorp.co.jp", mail.clone()),
+            ("090-1234-5678\u{1b}[0m@corp.co.jp", mail.clone()),
+            ("\u{1b}[h@mail.kaisha.jp", format!("[{mail}")),
+            ("a \u{1b}[0m\u{1b}[h@mail.kaisha.jp", format!("a [{mail}")),
+            ("a \u{1b}7@mail.kaisha.jp", format!("a {mail}")),
+            (
+                "taro@corp.co.jp\u{1b}[0m@kaisha.co.jp",
+                format!("{mail} [{mail}"),
+            ),
+            // URL の `//user@host` は、詰めると伏せない形になる。
+            (
+                "https://taro\u{1b}[0m@corp.co.jp",
+                format!("https://taro [{mail}"),
+            ),
+            // メールでないものは、今までどおり逃がしを落とす。
+            ("npm i\u{1b}[36m@types/node", "npm i @types/node".to_owned()),
+            ("\u{1b}[36m@dataclass", "@dataclass".to_owned()),
+            ("a \u{1b}[36m@a.b", "a @a.b".to_owned()),
+            ("taro\u{1b}[0m @corp.co.jp", "taro @corp.co.jp".to_owned()),
+        ] {
+            assert_eq!(redacted(&tidy(text)), want, "{text:?}");
+        }
+        let began = std::time::Instant::now();
+        for part in ["\u{1b}[m@", "a\u{1b}[m@b.jp", "a@\u{1b}[m", "\u{1b}[m@a."] {
+            tidy(&part.repeat(60_000 / part.len()));
+            tidy(&format!(
+                "{}\u{1b}[m@a.jp",
+                part.repeat(60_000 / part.len())
+            ));
         }
         assert!(began.elapsed() < std::time::Duration::from_secs(20));
     }

@@ -11,7 +11,7 @@
 //!   - メールアドレス：noreply の宛先と、例に使う名前（example.com・.test など）、メールでない
 //!     `名前@ホスト`（`.local`・`.internal`）と systemd のユニット名は伏せない。
 //!
-//!   秘密の形に重なる個人情報の形は、秘密として数える（URL の `user:token@host` など）。判断待ちの
+//!   秘密の形に重なる個人情報の形は、秘密の外の分だけを伏せる（URL の `user:token@host` のホストは残す）。判断待ちの
 //!   画面（[`redact_attention`]）は秘密だけを伏せる（送り先などを見て許可を決められるように）。
 //!   merge 前の検査（[`kind_in`]）は秘密だけを見る。テストや文書の例の番号で merge を止めないため。
 //! - 見つけた値はまるごと `[伏字: <種類>]` に置き換える。原本はどこにも残さない。
@@ -642,9 +642,31 @@ fn phone_from(
     })
 }
 
-/// `text` の頭が、国内の電話番号かカード番号か。
+/// `text` の頭が、国内の電話番号・カード番号・マイナンバー（前の語は見ない）のどれかか。
 pub(crate) fn number_at_start(text: &str) -> bool {
-    phone_from(text, 0, 0, "", true).is_some() || card_at(text, 0).is_some()
+    phone_from(text, 0, 0, "", true).is_some()
+        || card_at(text, 0).is_some()
+        || my_number_shape(text, 0).is_some()
+}
+
+/// `text` の頭が、前に名前があればメールアドレスとして伏せる `@ホスト` か（`@types/node` などは違う）。
+pub(crate) fn mail_host_at_start(text: &str) -> bool {
+    let host = |c: &char| email_label(*c) || matches!(c, '@' | '.');
+    let host: usize = text.chars().take_while(host).map(char::len_utf8).sum();
+    // ホストのあとの2文字（`:` とパスの頭）までで決まる。
+    let end = text[host..].char_indices().nth(2);
+    let end = end.map_or(text.len(), |(at, _)| host + at);
+    text.starts_with('@')
+        && email_ranges(&format!("a{}", &text[..end]))
+            .first()
+            .is_some_and(|(range, _)| range.start == 0)
+}
+
+/// `text` の終わりが、メールアドレスの名前になりうるか（`a@b.jp` の `b.jp` や、URL の `//user` は違う）。
+pub(crate) fn ends_like_mail_name(text: &str) -> bool {
+    let before = text.trim_end_matches(email_local);
+    let name = text[before.len()..].trim_start_matches('.');
+    !name.is_empty() && !before.ends_with('@') && !before.ends_with("//")
 }
 
 /// `at`（`(` か `（`）から始まる、市外局番をかっこに入れた電話番号の終わり。
@@ -801,9 +823,13 @@ fn my_number_word_before(text: &str, at: usize) -> bool {
     MY_NUMBER_WORDS.iter().any(|word| before.contains(word))
 }
 
-/// `at` から始まるマイナンバーの終わり。12 桁（4桁ずつ区切ってもよい）で検査用の数字が合い、直前に
-/// 「マイナンバー」「個人番号」があるものだけ。
+/// `at` から始まるマイナンバーの終わり。直前に「マイナンバー」「個人番号」があるものだけ。
 fn my_number_at(text: &str, at: usize) -> Option<usize> {
+    my_number_shape(text, at).filter(|_| my_number_word_before(text, at))
+}
+
+/// `at` から始まるマイナンバーの形の終わり。12 桁（4桁ずつ区切ってもよい）で検査用の数字が合うもの。
+fn my_number_shape(text: &str, at: usize) -> Option<usize> {
     let groups = read_groups(text, at, card_separator, 1, 4);
     let k = if groups.first()?.digits.len() == 12 {
         1
@@ -817,8 +843,7 @@ fn my_number_at(text: &str, at: usize) -> Option<usize> {
         && !cuts_a_run(&groups, k)
         && my_number_check(&digits_of(text, taken))
         && !number_before(text, at, wide)
-        && !number_after(text, end, wide)
-        && my_number_word_before(text, at))
+        && !number_after(text, end, wide))
     .then_some(end)
 }
 
@@ -976,24 +1001,72 @@ fn without_overlaps(
     kept
 }
 
-/// 伏せる形の範囲と種類を、重なりをまとめて頭の順に返す。秘密（秘密鍵とトークン）に重なる個人情報の形は
-/// 除く（URL の `user:token@host` をメールアドレスと数えず、トークンとして数えるため）。
-pub(crate) fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+/// 個人情報の形の範囲のうち、秘密（頭の順に並び、重なりのない `secrets`）の外の分。URL の `user:token@host` だけは、
+/// メールアドレスと数えず、ホストを残す（[`url_user`]）。鍵に逃がしや `-` を挟んでメールがつながると、鍵までが1つの
+/// 名前に見えるので、重なるものをまるごと除くとメールが残る（#1637）。
+fn personal_outside(
+    text: &str,
+    secrets: &[(Range<usize>, &'static str)],
+) -> Vec<(Range<usize>, &'static str)> {
+    let mut outside = Vec::new();
+    for (range, kind) in pii_ranges(text) {
+        let first = secrets.partition_point(|(secret, _)| secret.end <= range.start);
+        let inside = secrets[first..]
+            .iter()
+            .map(|(secret, _)| secret)
+            .take_while(|secret| secret.start < range.end);
+        let url = |secret: &Range<usize>| {
+            text[secret.end..].starts_with('@') && url_user(&text[..secret.start])
+        };
+        if kind == EMAIL && inside.clone().any(url) {
+            continue;
+        }
+        let mut from = range.start;
+        for secret in inside {
+            if from < secret.start {
+                outside.push((from..secret.start, kind));
+            }
+            from = secret.end;
+        }
+        if from < range.end {
+            outside.push((from..range.end, kind));
+        }
+    }
+    outside
+}
+
+/// `before` のすぐあとが、URL の `//` と `@` の間（名前か、`名前:` のあと）か。`//` と `:` は、逃がした形も見る。
+fn url_user(before: &str) -> bool {
+    /// 名前の長さの上限（`//` も含む）。
+    const NAME_MAX: usize = 64;
+    let before = last_chars(before, NAME_MAX);
+    let named = [":", "%3A", "%3a"]
+        .iter()
+        .find_map(|colon| before.strip_suffix(colon));
+    ["//", "%2F%2F", "%2f%2f", "\\/\\/"].iter().any(|slashes| {
+        before.ends_with(slashes)
+            || named
+                .and_then(|named| named.rsplit_once(slashes))
+                .is_some_and(|(_, name)| name.chars().all(|c| email_local(c) && c != '%'))
+    })
+}
+
+/// 秘密（秘密鍵とトークン）の範囲と種類を、重なりをまとめて頭の順に返す。
+fn secret_shapes(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut secrets: Vec<(Range<usize>, &'static str)> = key_ranges(text)
         .into_iter()
         .map(|range| (range, PRIVATE_KEY))
         .collect();
     secrets.extend(token_ranges(text));
-    let personal: Vec<_> = pii_ranges(text)
-        .into_iter()
-        .filter(|(range, _)| {
-            !secrets
-                .iter()
-                .any(|(secret, _)| range.start < secret.end && secret.start < range.end)
-        })
-        .collect();
-    secrets.extend(personal);
     without_overlaps(secrets)
+}
+
+/// 伏せる形の範囲と種類を、重なりをまとめて頭の順に返す。秘密に重なる個人情報の形は、秘密の外の分だけにする
+/// （[`personal_outside`]）。
+pub(crate) fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+    let mut shapes = secret_shapes(text);
+    shapes.extend(personal_outside(text, &shapes));
+    without_overlaps(shapes)
 }
 
 /// 文の中に秘密の形があれば、その種類を返す（値は返さない）。秘密鍵を先に見て、なければ表の順に見る。
@@ -1245,7 +1318,8 @@ fn first_chars(text: &str, chars: usize) -> &str {
 /// 伏せるので数えない。`tail` の中だけで見つかる形は、前の回に（伏せたか、境目にまたがったとして）
 /// 数えたので数えない。`tail` の終わりまでの個人情報の形が `head` に続いたときは、続きが伏せられずに出る
 /// ので数える。ただし前の途中経過（`tail` の `fresh` から先）の中にまるごとあった形だけ（そこで伏せたので）。
-/// それより前から始まる形は、境目にまたがった形か続きとして、もう数えてある。
+/// それより前から始まる形は、境目にまたがった形か続きとして、もう数えてある。`(` だけがもう出た `(03)…` は、番号を
+/// `head` の中で全部伏せるので数えない。
 fn across(tail: &str, head: &str, fresh: usize) -> Found {
     let mut found = Found::default();
     if tail.is_empty() || head.is_empty() {
@@ -1253,18 +1327,23 @@ fn across(tail: &str, head: &str, fresh: usize) -> Found {
     }
     let joined = format!("{tail}{head}");
     let cut = tail.len();
-    let lines = |text: &str| -> Vec<(Range<usize>, &'static str)> {
-        shape_ranges(text)
-            .into_iter()
-            .filter(|(_, kind)| personal(kind))
-            .collect()
-    };
-    let in_tail = lines(tail);
-    for (range, kind) in lines(&joined) {
-        if range.end <= cut || range.start >= cut {
+    let shapes = |text: &str| personal_outside(text, &secret_shapes(text));
+    let in_tail = shapes(tail);
+    let (ahead, across): (Vec<_>, Vec<_>) = shapes(&joined)
+        .into_iter()
+        .filter(|(range, _)| range.end > cut)
+        .partition(|(range, _)| range.start >= cut);
+    let ahead = without_overlaps(ahead);
+    for (range, kind) in without_overlaps(across) {
+        let hidden = |(next, _): &(Range<usize>, _)| next.start == cut && next.end >= range.end;
+        let mark = !tail[range.start..].contains(char::is_alphanumeric);
+        if mark && ahead.first().is_some_and(hidden) {
             continue;
         }
-        let alone = in_tail.iter().find(|(known, _)| known.start == range.start);
+        let alone = in_tail
+            .iter()
+            .filter(|(known, same)| known.start == range.start && *same == kind)
+            .max_by_key(|(known, _)| known.end);
         match alone {
             None => found.add(kind),
             // 前の途中経過で終わりまで伏せた個人情報の形が、次の途中経過に続いた。
@@ -1554,17 +1633,14 @@ impl DeltaTails {
             .max()
             .unwrap_or(cut);
         let hold = hold_from(&joined, secret_end).unwrap_or(joined.len());
-        // 個人情報の形は `cut` から始まり、秘密の形に重ならないものだけ。差し控える分にかかれば、その
-        // 手前までを伏せる（差し控えた分は、次の途中経過とつないでまた探す）。
-        let pii: Vec<_> = pii_ranges(&joined)
-            .into_iter()
-            .filter(|(range, _)| {
-                !secrets
-                    .iter()
-                    .any(|(secret, _)| range.start < secret.end && secret.start < range.end)
-            })
+        // 個人情報の形は `cut` から始まるものだけで、秘密の形の外の分。もう出した分から始まる形とまとめる前に選ぶ
+        // （まとめてからだと、つながった次の番号まで伏せなくなる）。差し控える分にかかれば、その手前までを伏せる
+        // （差し控えた分は、次の途中経過とつないでまた探す）。
+        let shapes = secrets
+            .iter()
+            .map(|(range, shape)| (range.clone(), secret_name(*shape)))
             .collect();
-        for (range, kind) in without_overlaps(pii) {
+        for (range, kind) in personal_outside(&joined, &without_overlaps(shapes)) {
             if range.start >= cut && range.start < hold {
                 masks.push((range.start..range.end.min(hold), kind, range.start));
             }
@@ -2103,6 +2179,114 @@ mod tests {
             "https://[伏字: GitHub のトークン]@github.com/o/r.git",
             "秘密に重なる個人情報の形は、今までどおり秘密だけを伏せる"
         );
+    }
+
+    /// 鍵につながった個人情報は、鍵の外の分を伏せる（#1637）。URL の `鍵@ホスト` は、鍵だけを伏せる。
+    #[test]
+    fn personal_information_joined_to_a_secret_is_hidden_outside_it() {
+        let token = github_token();
+        let (key, mail) = ("[伏字: GitHub のトークン]", "[伏字: メールアドレス]");
+        for (text, hidden) in [
+            ("=3DKEY%20taro.y@corp.co.jp", "={mail}{key}{mail}"),
+            ("=KEY%20taro.y@corp.co.jp", "={key}{mail}"),
+            (
+                "%1B%5B1%3B32mKEY%0Ataro.y@corp.co.jp 後",
+                "{mail}{key}{mail} 後",
+            ),
+            ("\\aKEY-taro.y@corp.co.jp", "\\{mail}{key}{mail}"),
+            ("\\vKEY%2Ctaro.y@corp.co.jp", "\\{mail}{key}{mail}"),
+            (
+                "\u{1b}[2 qKEY%20taro.y@corp.co.jp",
+                "\u{1b}[2 {mail}{key}{mail}",
+            ),
+            (
+                "taro%0AKEY%0AKEY%0Ajiro@corp.co.jp",
+                "{mail}{key}{mail}{key}{mail}",
+            ),
+            // 前が URL でなければ、ホストも伏せる（鍵に、メールの名前がつながったのかもしれない）。
+            ("=3DKEY@corp.co.jp", "={mail}{key}{mail}"),
+            ("tel:KEY@corp.co.jp", "tel:{key}{mail}"),
+            // URL なら、ホストを残す。
+            ("https://KEY@github.com/o", "https://{key}@github.com/o"),
+            (
+                "https://o-x:KEY@github.com/o",
+                "https://o-x:{key}@github.com/o",
+            ),
+            (
+                "https:\\/\\/o:KEY@github.com",
+                "https:\\/\\/o:{key}@github.com",
+            ),
+            (
+                "u=https%3A%2F%2Fo%3AKEY@github.com",
+                "u=https%3A%2F%2Fo%3A{key}@github.com",
+            ),
+            ("u=%2f%2fKEY@github.com", "u=%2f%2f{key}@github.com"),
+        ] {
+            let text = text.replace("KEY", &token);
+            let hidden = hidden.replace("{key}", key).replace("{mail}", mail);
+            assert_eq!(redacted(&text), hidden, "{text}");
+            assert_eq!(stream(&[&text]).0, hidden, "{text}");
+        }
+        // 鍵の区切りに見える `-` から始まる番号が、鍵の終わりより先まで続くもの。
+        let slack = ["xoxb-", "a1b2c3d4e5fg"].concat();
+        assert_eq!(
+            redacted(&format!("{slack}-090 1234 5678 後")),
+            "[伏字: Slack のトークン][伏字: 電話番号] 後"
+        );
+        // 鍵と個人情報が何千も並んでも、手間取らない。
+        let began = std::time::Instant::now();
+        let many = format!("{token} taro@corp.co.jp ").repeat(4_000);
+        assert!(!redacted(&many).contains("taro"));
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
+
+    /// もう出した分にかかる個人情報の形があっても、これから出す分から始まる形は伏せる（#1637）。
+    #[test]
+    fn personal_information_after_the_seam_is_hidden_even_if_another_crosses_it() {
+        let phone = "[伏字: 電話番号]";
+        for (parts, hidden, split) in [
+            // メールは `8642%0A…` から始まる。もう出した分があるので、番号だけを伏せて、メールは数える。
+            (
+                ["(03)5791-8642%0A", "090-1357-2468@docomo.ne.jp"],
+                "{p}%0A{p}@docomo.ne.jp",
+                "メールアドレス 1 件",
+            ),
+            (
+                ["(03)5791-8642%20", "08013572468@docomo.ne.jp です"],
+                "{p}%20{p}@docomo.ne.jp です",
+                "メールアドレス 1 件",
+            ),
+            // `(` だけが先に出ていても、番号の数字は全部伏せるので、境目の数には入れない。
+            (["tel=3D(", "03)5791-8642"], "tel=3D({p}", ""),
+            (["\\a(", "03)5791-8642"], "\\a({p}", ""),
+            (["\u{1b}[2 q(", "03)5791-8642"], "\u{1b}[2 q({p}", ""),
+            (["電話 (", "03)5791-8642 後"], "電話 ({p} 後", ""),
+            // 名前がもう出ていれば、あとのホストが別のメールの名前として伏せられても数える。
+            (
+                ["taro@", "corp.co%0Ajiro@corp.co.jp"],
+                "taro@[伏字: メールアドレス]",
+                "メールアドレス 1 件",
+            ),
+            // 数字がもう出ていれば、今までどおり残りを出して数える。
+            (
+                ["電話 (03", ")5791-8642"],
+                "電話 (03)5791-8642",
+                "電話番号 1 件",
+            ),
+        ] {
+            let (out, seam, _) = stream(&parts);
+            assert_eq!(out, hidden.replace("{p}", phone), "{parts:?}");
+            assert_eq!(seam.split.to_string(), split, "{parts:?}");
+        }
+        // もう伏せた番号につながったメールがまたがったら、メールとして数える。
+        for parts in [
+            ["(03)5791-8642%0Ata", "ro@corp.co.jp"],
+            ["090-1357-2468@corp", ".co.jp"],
+        ] {
+            let (_, seam, _) = stream(&parts);
+            assert_eq!(seam.split.to_string(), "メールアドレス 1 件", "{parts:?}");
+        }
     }
 
     /// 逃がしに似た形が並ぶ長い文でも、長さの2乗の時間はかからない。
