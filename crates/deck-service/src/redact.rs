@@ -4,14 +4,14 @@
 //!   種類と長さで確かめる。正規表現は使わない。新しい形は [`SECRETS`] に足す。
 //! - 個人情報は、誤って伏せるほうを避け、形のはっきりしたものだけを見る（[`pii_ranges`]）。
 //!   - 電話番号：国内の 10〜11 桁（区切りはハイフン・空白・かっこ。3つのかたまりで最後が 4 桁）、
-//!     `+81` の形、区切りのない 10〜11 桁（0 で始まり、前後が数や英字の続きでないもの）。
+//!     `+81` の形（`+` を逃がした `%2B81` も）、区切りのない 10〜11 桁（0 で始まり、前後が数や英字の続きでないもの）。
 //!   - カード番号：13〜19 桁（4桁ずつの区切り可。区切りのないものは 14〜16 桁だけ）で、カード会社の
 //!     頭の数字と桁数に合い、Luhn に通るもの。
 //!   - マイナンバー：12 桁で検査用の数字が合い、直前の短い範囲に「マイナンバー」「個人番号」があるもの。
 //!   - メールアドレス：noreply の宛先と、例に使う名前（example.com・.test など）、メールでない
 //!     `名前@ホスト`（`.local`・`.internal`）と systemd のユニット名は伏せない。
 //!
-//!   秘密の形に重なる個人情報の形は、秘密として数える（URL の `user:token@host` など）。判断待ちの
+//!   秘密の形に重なる個人情報の形は、秘密の外の分だけを伏せる（URL の `user:token@host` のホストは残す）。判断待ちの
 //!   画面（[`redact_attention`]）は秘密だけを伏せる（送り先などを見て許可を決められるように）。
 //!   merge 前の検査（[`kind_in`]）は秘密だけを見る。テストや文書の例の番号で merge を止めないため。
 //! - 見つけた値はまるごと `[伏字: <種類>]` に置き換える。原本はどこにも残さない。
@@ -45,16 +45,6 @@ struct Secret {
     /// 先頭の文字のあとに、少なくともこれだけ続けば秘密とみなす。
     min: usize,
     chars: fn(char) -> bool,
-}
-
-impl Secret {
-    /// `text` の頭がこの形なら、その長さ。
-    fn len_at(&self, text: &str) -> Option<usize> {
-        let rest = text.strip_prefix(self.prefix)?;
-        // 続く文字は ASCII だけなので、文字数とバイト数は同じ。
-        let run = rest.chars().take_while(|c| (self.chars)(*c)).count();
-        (run >= self.min).then_some(self.prefix.len() + run)
-    }
 }
 
 fn alnum(c: char) -> bool {
@@ -201,7 +191,7 @@ fn key_header(text: &str, from: usize) -> Option<usize> {
 }
 
 /// 秘密鍵の範囲。終わりの行がなければ文の終わりまで。
-fn key_ranges(text: &str) -> Vec<Range<usize>> {
+pub(crate) fn key_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut from = 0;
     while let Some(at) = key_header(text, from) {
@@ -258,38 +248,61 @@ fn key_ranges_from_each_header(text: &str) -> Vec<Range<usize>> {
 
 /// トークンの形の範囲と種類。
 fn token_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
-    token_ranges_by_index(text)
-        .into_iter()
-        .map(|(range, index)| (range, SECRETS[index].name))
-        .collect()
+    token_ranges_at(text, &[], |range| range)
 }
 
 /// トークンの形の範囲と、[`SECRETS`] の添字。
 fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
+    tokens(text, &[], |range| range)
+}
+
+/// トークンの形の範囲のうち、`trim` が返す伏せる分と、種類。`heads`（頭の順）から始まるものは、前が語の途中でも見る。
+pub(crate) fn token_ranges_at(
+    text: &str,
+    heads: &[usize],
+    trim: impl Fn(Range<usize>) -> Range<usize>,
+) -> Vec<(Range<usize>, &'static str)> {
+    let named = |(range, index): (_, usize)| (range, SECRETS[index].name);
+    tokens(text, heads, trim).into_iter().map(named).collect()
+}
+
+fn tokens(
+    text: &str,
+    heads: &[usize],
+    trim: impl Fn(Range<usize>) -> Range<usize>,
+) -> Vec<(Range<usize>, usize)> {
     let mut ranges = Vec::new();
     for (index, secret) in SECRETS.iter().enumerate() {
-        let mut done = 0;
+        // 前に見つけたトークンの、値の文字の終わりと、伏せた分の終わり。
+        let (mut end, mut done) = (0, 0);
         for (at, _) in text.match_indices(secret.prefix) {
-            // 前に見つけた範囲の中から始まるものは、同じ所で終わる。1つずつ見直すと、同じ頭が並ぶ長い文で
-            // 時間がかかる。
-            if at < done || mid_word(&text[..at]) {
+            let value = at + secret.prefix.len();
+            // 先頭の文字が前のトークンに収まるものは、同じ所で終わる。1つずつ見直すと、同じ頭が並ぶ長い文で時間が
+            // かかるので、値の文字を数え直さず、前に伏せた分に最低の長さまで収まるものは見ない。
+            let inside = value <= end;
+            if inside && (done == end || value + secret.min <= done)
+                || heads.binary_search(&at).is_err() && mid_word(&text[..at])
+            {
                 continue;
             }
-            if let Some(len) = secret.len_at(&text[at..]) {
-                done = at + len;
-                ranges.push((at..done, index));
+            if !inside {
+                let run = text[value..].chars().take_while(|c| (secret.chars)(*c));
+                end = value + run.count();
+            }
+            if value + secret.min <= end {
+                let range = trim(at..end);
+                done = range.end;
+                ranges.push((range, index));
             }
         }
     }
     ranges
 }
 
-/// `text` の頭がトークンなら、その長さ・これだけあればトークンとみなす長さ・種類（前の文字は見ない）。
-pub(crate) fn token_at_start(text: &str) -> Option<(usize, usize, &'static str)> {
-    SECRETS.iter().find_map(|secret| {
-        let len = secret.len_at(text)?;
-        Some((len, secret.prefix.len() + secret.min, secret.name))
-    })
+/// `text` の頭がトークンの先頭の文字なら、トークンとみなす長さ。
+pub(crate) fn token_enough(text: &str) -> Option<usize> {
+    let secret = SECRETS.iter().find(|s| text.starts_with(s.prefix))?;
+    Some(secret.prefix.len() + secret.min)
 }
 
 /// `before` の続きが語の途中か（トークンの頭とはみなさない）。
@@ -297,14 +310,17 @@ fn mid_word(before: &str) -> bool {
     before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !after_escape(before)
 }
 
-/// `before` の終わりが逃がしの書き方か。続く文字は、語の途中ではなく頭（#829・#920）。どれも終わりから決まった
+/// `before` の終わりが逃がしの書き方か。続く文字は、語の途中ではなく頭（#829・#920・#1637）。どれも終わりから決まった
 /// 長さだけを見る（数字の並ぶ長い文で、1文字ずつ呼ばれるため）。
 fn after_escape(before: &str) -> bool {
     let before = before.as_bytes();
-    after_escaped_char(before) || after_percent(before) || after_terminal_code(before)
+    after_escaped_char(before)
+        || after_percent(before)
+        || after_mail_escape(before)
+        || after_terminal_code(before)
 }
 
-/// 文字で書いた改行など（`\n`・`\0`・`\u000a`・`\x0a`・`\012`）。JSON を文字にした値や、型の違う引数の失敗の文では、
+/// 文字で書いた改行など（`\n`・`\0`・`\u000a`・`\U0000000a`・`\x0a`・`\012`）。JSON を文字にした値や、型の違う引数の失敗の文では、
 /// 改行や日本語がこの形になる。
 fn after_escaped_char(before: &[u8]) -> bool {
     let hex = |mark: &[u8], digits: usize| {
@@ -312,9 +328,16 @@ fn after_escaped_char(before: &[u8]) -> bool {
             before[..at].ends_with(mark) && before[at..].iter().all(u8::is_ascii_hexdigit)
         })
     };
-    matches!(before, [.., b'\\', b'n' | b'r' | b't' | b'b' | b'f' | b'0'])
-        || matches!(before, [.., b'\\', b'0'..=b'3', b'0'..=b'7', b'0'..=b'7'])
+    matches!(
+        before,
+        [
+            ..,
+            b'\\',
+            b'n' | b'r' | b't' | b'b' | b'f' | b'a' | b'v' | b'0'
+        ]
+    ) || matches!(before, [.., b'\\', b'0'..=b'3', b'0'..=b'7', b'0'..=b'7'])
         || hex(b"\\u", 4)
+        || hex(b"\\U", 8)
         || hex(b"\\x", 2)
 }
 
@@ -336,12 +359,30 @@ fn after_percent(before: &[u8]) -> bool {
     rest.ends_with(b"%")
 }
 
-/// 端末の色などの逃がし：`ESC[` のあとに数字と `;` など、終わりに英字1文字（`ESC[1;32m`・`ESC[K`）。ESC は、そのままの
-/// 文字のほか、文字で書いた形（[`ends_with_esc`]）も見る。色（`[32m`）は、ESC が落ちていても見る。文字の集まりを選ぶ
-/// `ESC(B` など、ESC に続く短い形も見る。
+/// メールの逃がし（quoted-printable の `=3D` など）。`id=20` や `n=09` のような値の頭と紛れるので、`=`・`:`・改行の
+/// 決まった形と、日本語などの2文字以上続くもの（`=8F=B7`）の終わりだけを見る。
+fn after_mail_escape(before: &[u8]) -> bool {
+    matches!(
+        before,
+        [.., b'=', b'3', b'D' | b'A'] | [.., b'=', b'0', b'D' | b'A']
+    ) || matches!(
+        before,
+        [
+            ..,
+            b'=',
+            b'8'..=b'9' | b'A'..=b'F',
+            b'0'..=b'9' | b'A'..=b'F',
+            b'=',
+            b'8'..=b'9' | b'A' | b'B',
+            b'0'..=b'9' | b'A'..=b'F',
+        ]
+    )
+}
+
+/// 端末の色などの逃がし：`ESC[` のあとに数字と `;` など、終わりに英字1文字（`ESC[1;32m`・`ESC[K`・`ESC[2 q`）。ESC は、
+/// そのままの文字のほか、文字で書いた形（[`ends_with_esc`]）も見る。色（`[32m`）は、ESC が落ちていても見る。文字の
+/// 集まりを選ぶ `ESC(B` など、ESC に続く短い形も見る。
 fn after_terminal_code(before: &[u8]) -> bool {
-    /// 数字と `;` などの長さの上限。
-    const PARAMS_MAX: usize = 48;
     let Some((&last, head)) = before.split_last() else {
         return false;
     };
@@ -349,20 +390,24 @@ fn after_terminal_code(before: &[u8]) -> bool {
         return false;
     }
     // `ESC(B`・`ESC7`
-    let short = head.strip_suffix(b"(").or(head.strip_suffix(b")"));
-    if short.is_some_and(ends_with_esc) || head.ends_with(b"\x1b") {
+    let charset = [&b"("[..], b")", b"%28", b"%29"]
+        .iter()
+        .find_map(|open| head.strip_suffix(*open));
+    if charset.is_some_and(ends_with_esc)
+        || head.ends_with(b"\x1b")
+        || (terminal_short(last) && ends_with_esc(head))
+    {
         return true;
     }
     if !last.is_ascii_alphabetic() {
         return false;
     }
-    let params = head
-        .iter()
-        .rev()
-        .take(PARAMS_MAX)
-        .take_while(|b| matches!(b, b'0'..=b'?'))
-        .count();
-    let (open, params) = head.split_at(head.len() - params);
+    let middle = head.strip_suffix(b"%20").or_else(|| {
+        head.split_last()
+            .filter(|(b, _)| terminal_middle(**b))
+            .map(|(_, head)| head)
+    });
+    let (open, digits) = before_terminal_params(middle.unwrap_or(head));
     // ESC と `[` を1文字にしたもの（U+009B）。
     if open.ends_with("\u{9b}".as_bytes()) {
         return true;
@@ -374,7 +419,38 @@ fn after_terminal_code(before: &[u8]) -> bool {
     else {
         return false;
     };
-    ends_with_esc(esc) || (last == b'm' && params.iter().any(u8::is_ascii_digit))
+    ends_with_esc(esc) || (last == b'm' && middle.is_none() && digits)
+}
+
+/// 端末の逃がしの、数字と `;` など（URL の形に逃がした `%3B` なども）の手前までと、その中に数字があったか。
+fn before_terminal_params(text: &[u8]) -> (&[u8], bool) {
+    /// 数字と `;` などの長さの上限。
+    const PARAMS_MAX: usize = 48;
+    let (mut rest, mut digits) = (text, false);
+    while text.len() - rest.len() < PARAMS_MAX {
+        let (before, param) = match rest {
+            [before @ .., b'%', b'3', low] if low.is_ascii_hexdigit() => (before, low),
+            [before @ .., param @ b'0'..=b'?'] => (before, param),
+            _ => break,
+        };
+        digits |= param.is_ascii_digit();
+        rest = before;
+    }
+    (rest, digits)
+}
+
+/// 端末の逃がしの、終わりの英字の前に1つだけ入ることのある記号（`ESC[2 q`・`ESC[!p`）。鍵の頭の行や番号の頭になる
+/// `-` `(` `+` は入れない。
+pub(crate) fn terminal_middle(b: u8) -> bool {
+    matches!(b, b' ' | b'!' | b'"' | b'#' | b'$' | b'\'' | b'*')
+}
+
+/// ESC のすぐあとの1文字だけで終わる逃がし（`ESC7`・`ESCc` など）。
+pub(crate) fn terminal_short(b: u8) -> bool {
+    matches!(
+        b,
+        b'7' | b'8' | b'c' | b'D' | b'E' | b'H' | b'M' | b'N' | b'O' | b'Z'
+    )
 }
 
 /// `text` の終わりが ESC か。文字で書いた形（`\x1b`・`\u001b`・`\u{1b}`・`\033`・`\e`・`^[`・`%1B`・`␛`）も。
@@ -580,15 +656,40 @@ fn phone_paren_at(text: &str, at: usize) -> Option<usize> {
     phone_from(text, at, from, "", false)
 }
 
-/// `at`（`+81` の `+`）から始まる国際の形の電話番号の終わり。頭の 0 をかっこに入れた `+81 (0)3-…` も見る。
+/// `text` の頭が `+81` なら、その長さと、`+` が逃がしてあるか（`%2B81`・`%252B81`・`\u002B81`・`\x2B81`）。
+fn country_code(text: &str) -> Option<(usize, bool)> {
+    let after_plus = if let Some(rest) = text.strip_prefix('+') {
+        rest
+    } else if let Some(mut rest) = text.strip_prefix('%') {
+        for _ in 0..4 {
+            rest = rest.strip_prefix("25").unwrap_or(rest);
+        }
+        rest.strip_prefix("2B").or(rest.strip_prefix("2b"))?
+    } else {
+        ["\\u002B", "\\u002b", "\\x2B", "\\x2b"]
+            .iter()
+            .find_map(|plus| text.strip_prefix(plus))?
+    };
+    let rest = after_plus.strip_prefix("81")?;
+    Some((text.len() - rest.len(), !text.starts_with('+')))
+}
+
+/// `at`（`+81` の `+` か、その逃がし）から始まる国際の形の電話番号の終わり。頭の 0 をかっこに入れた `+81 (0)3-…` も
+/// 見る。`+` が逃がしてあれば、`81` のあとの空白も逃がした形（`%20`・`+`）を見る。
 fn phone_abroad_at(text: &str, at: usize) -> Option<usize> {
-    let mut from = at + "+81".len();
+    let (len, escaped) = country_code(&text[at..])?;
+    let mut from = at + len;
     let skip = |text: &str, from: &mut usize, what: &[&str]| {
         if let Some(found) = what.iter().find(|w| text[*from..].starts_with(**w)) {
             *from += found.len();
         }
     };
-    skip(text, &mut from, &["-", " "]);
+    let spaces: &[&str] = if escaped {
+        &["-", " ", "%20", "+"]
+    } else {
+        &["-", " "]
+    };
+    skip(text, &mut from, spaces);
     skip(text, &mut from, &["(0)", "（0）"]);
     skip(text, &mut from, &["-", " "]);
     if !text[from..].starts_with(|c: char| c.is_ascii_digit() && c != '0') {
@@ -847,7 +948,10 @@ fn pii_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
             && !number_before(text, at, false)
         {
             phone_paren_at(text, at).map(|end| (end, PHONE))
-        } else if c == '+' && text[at..].starts_with("+81") && !number_before(text, at, false) {
+        } else if matches!(c, '+' | '%' | '\\')
+            && country_code(&text[at..]).is_some()
+            && !number_before(text, at, false)
+        {
             phone_abroad_at(text, at).map(|end| (end, PHONE))
         } else {
             None
@@ -859,39 +963,116 @@ fn pii_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     ranges
 }
 
-/// 範囲を頭の順に並べ、前の範囲に重なるものを除く。同じ頭なら長いほうを残す。
+/// 範囲を頭の順に並べ、重なるものを1つにまとめる。種類は前のもの（同じ頭なら長いほう）、終わりは遠いほう。前のもの
+/// だけを残すと、番号とメールが `%20` などを挟んでつながるとき、メールの後ろが残る（#1637）。
 fn without_overlaps(
     mut ranges: Vec<(Range<usize>, &'static str)>,
 ) -> Vec<(Range<usize>, &'static str)> {
     ranges.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
     let mut kept: Vec<(Range<usize>, &'static str)> = Vec::new();
     for (range, kind) in ranges {
-        if kept.last().is_some_and(|(last, _)| range.start < last.end) {
-            continue;
+        match kept.last_mut() {
+            Some((last, _)) if range.start < last.end => last.end = last.end.max(range.end),
+            _ => kept.push((range, kind)),
         }
-        kept.push((range, kind));
     }
     kept
 }
 
-/// 伏せる形の範囲と種類を、重なりを除いて頭の順に返す。秘密（秘密鍵とトークン）に重なる個人情報の形は
-/// 除く（URL の `user:token@host` をメールアドレスと数えず、トークンとして数えるため）。
-pub(crate) fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+/// 個人情報の形の範囲と種類（重なりは除かない）。URL の `user:token@host` だけは、メールアドレスと数えず、ホストを残す
+/// （[`url_user`]）。`secrets` は、同じ文の秘密の範囲。
+pub(crate) fn personal_shapes(
+    text: &str,
+    secrets: &[(Range<usize>, &'static str)],
+) -> Vec<(Range<usize>, &'static str)> {
+    let secrets = without_overlaps(secrets.to_vec());
+    let mut shapes = pii_ranges(text);
+    shapes.retain(|(range, kind)| {
+        *kind != EMAIL
+            || !secrets_in(&secrets, range).any(|secret| {
+                text[secret.end..].starts_with('@') && url_user(&text[..secret.start])
+            })
+    });
+    shapes
+}
+
+/// `secrets`（頭の順に並び、重なりがない）のうち、`range` に重なるもの。
+fn secrets_in<'a>(
+    secrets: &'a [(Range<usize>, &'static str)],
+    range: &Range<usize>,
+) -> impl Iterator<Item = &'a Range<usize>> {
+    let (start, end) = (range.start, range.end);
+    let first = secrets.partition_point(|(secret, _)| secret.end <= start);
+    secrets[first..]
+        .iter()
+        .map(|(secret, _)| secret)
+        .take_while(move |secret| secret.start < end)
+}
+
+/// `personal` のうち、`secrets`（頭の順に並び、重なりがない）の外の分。鍵に逃がしや `-` を挟んでメールがつながると、
+/// 鍵までが1つの名前に見えるので、重なるものをまるごと除くとメールが残る（#1637）。
+fn outside_secrets(
+    personal: Vec<(Range<usize>, &'static str)>,
+    secrets: &[(Range<usize>, &'static str)],
+) -> Vec<(Range<usize>, &'static str)> {
+    let mut outside = Vec::new();
+    for (range, kind) in personal {
+        let mut from = range.start;
+        for secret in secrets_in(secrets, &range) {
+            if from < secret.start {
+                outside.push((from..secret.start, kind));
+            }
+            from = secret.end;
+        }
+        if from < range.end {
+            outside.push((from..range.end, kind));
+        }
+    }
+    outside
+}
+
+/// 見つけた形を合わせて、伏せる範囲にする。どれかの形に入る文字は、どれも伏せる（ほかの形に重なるからと捨てると、
+/// はみ出た分が残る。#1637）。種類は、秘密の分は秘密、ほかは前から始まるもの。頭の順で、重なりはない。
+pub(crate) fn combined(
+    secrets: Vec<(Range<usize>, &'static str)>,
+    personal: Vec<(Range<usize>, &'static str)>,
+) -> Vec<(Range<usize>, &'static str)> {
+    let mut shapes = without_overlaps(secrets);
+    shapes.extend(outside_secrets(personal, &shapes));
+    without_overlaps(shapes)
+}
+
+/// `before` のすぐあとが、URL の `//` と `@` の間（名前か、`名前:` のあと）か。`//` と `:` は、逃がした形も見る。
+pub(crate) fn url_user(before: &str) -> bool {
+    /// 名前の長さの上限（`//` も含む）。
+    const NAME_MAX: usize = 64;
+    let before = last_chars(before, NAME_MAX);
+    let named = [":", "%3A", "%3a"]
+        .iter()
+        .find_map(|colon| before.strip_suffix(colon));
+    ["//", "%2F%2F", "%2f%2f", "\\/\\/"].iter().any(|slashes| {
+        before.ends_with(slashes)
+            || named
+                .and_then(|named| named.rsplit_once(slashes))
+                .is_some_and(|(_, name)| name.chars().all(|c| email_local(c) && c != '%'))
+    })
+}
+
+/// 秘密（秘密鍵とトークン）の範囲と種類（重なりは除かない）。
+fn secret_shapes(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut secrets: Vec<(Range<usize>, &'static str)> = key_ranges(text)
         .into_iter()
         .map(|range| (range, PRIVATE_KEY))
         .collect();
     secrets.extend(token_ranges(text));
-    let personal: Vec<_> = pii_ranges(text)
-        .into_iter()
-        .filter(|(range, _)| {
-            !secrets
-                .iter()
-                .any(|(secret, _)| range.start < secret.end && secret.start < range.end)
-        })
-        .collect();
-    secrets.extend(personal);
-    without_overlaps(secrets)
+    secrets
+}
+
+/// 伏せる形の範囲と種類を、重なりをまとめて頭の順に返す（[`combined`]）。
+fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+    let secrets = secret_shapes(text);
+    let personal = personal_shapes(text, &secrets);
+    combined(secrets, personal)
 }
 
 /// 文の中に秘密の形があれば、その種類を返す（値は返さない）。秘密鍵を先に見て、なければ表の順に見る。
@@ -1143,7 +1324,8 @@ fn first_chars(text: &str, chars: usize) -> &str {
 /// 伏せるので数えない。`tail` の中だけで見つかる形は、前の回に（伏せたか、境目にまたがったとして）
 /// 数えたので数えない。`tail` の終わりまでの個人情報の形が `head` に続いたときは、続きが伏せられずに出る
 /// ので数える。ただし前の途中経過（`tail` の `fresh` から先）の中にまるごとあった形だけ（そこで伏せたので）。
-/// それより前から始まる形は、境目にまたがった形か続きとして、もう数えてある。
+/// それより前から始まる形は、境目にまたがった形か続きとして、もう数えてある。`(` だけがもう出た `(03)…` は、番号を
+/// `head` の中で全部伏せるので数えない。
 fn across(tail: &str, head: &str, fresh: usize) -> Found {
     let mut found = Found::default();
     if tail.is_empty() || head.is_empty() {
@@ -1151,18 +1333,26 @@ fn across(tail: &str, head: &str, fresh: usize) -> Found {
     }
     let joined = format!("{tail}{head}");
     let cut = tail.len();
-    let lines = |text: &str| -> Vec<(Range<usize>, &'static str)> {
-        shape_ranges(text)
-            .into_iter()
-            .filter(|(_, kind)| personal(kind))
-            .collect()
+    let shapes = |text: &str| {
+        let secrets = without_overlaps(secret_shapes(text));
+        outside_secrets(personal_shapes(text, &secrets), &secrets)
     };
-    let in_tail = lines(tail);
-    for (range, kind) in lines(&joined) {
-        if range.end <= cut || range.start >= cut {
+    let in_tail = shapes(tail);
+    let (ahead, across): (Vec<_>, Vec<_>) = shapes(&joined)
+        .into_iter()
+        .filter(|(range, _)| range.end > cut)
+        .partition(|(range, _)| range.start >= cut);
+    let ahead = without_overlaps(ahead);
+    for (range, kind) in without_overlaps(across) {
+        let hidden = |(next, _): &(Range<usize>, _)| next.start == cut && next.end >= range.end;
+        let mark = !tail[range.start..].contains(char::is_alphanumeric);
+        if mark && ahead.first().is_some_and(hidden) {
             continue;
         }
-        let alone = in_tail.iter().find(|(known, _)| known.start == range.start);
+        let alone = in_tail
+            .iter()
+            .filter(|(known, same)| known.start == range.start && *same == kind)
+            .max_by_key(|(known, _)| known.end);
         match alone {
             None => found.add(kind),
             // 前の途中経過で終わりまで伏せた個人情報の形が、次の途中経過に続いた。
@@ -1452,17 +1642,15 @@ impl DeltaTails {
             .max()
             .unwrap_or(cut);
         let hold = hold_from(&joined, secret_end).unwrap_or(joined.len());
-        // 個人情報の形は `cut` から始まり、秘密の形に重ならないものだけ。差し控える分にかかれば、その
-        // 手前までを伏せる（差し控えた分は、次の途中経過とつないでまた探す）。
-        let pii: Vec<_> = pii_ranges(&joined)
-            .into_iter()
-            .filter(|(range, _)| {
-                !secrets
-                    .iter()
-                    .any(|(secret, _)| range.start < secret.end && secret.start < range.end)
-            })
+        // 個人情報の形は `cut` から始まるものだけで、秘密の形の外の分。もう出した分から始まる形とまとめる前に選ぶ
+        // （まとめてからだと、つながった次の番号まで伏せなくなる）。差し控える分にかかれば、その手前までを伏せる
+        // （差し控えた分は、次の途中経過とつないでまた探す）。
+        let shapes = secrets
+            .iter()
+            .map(|(range, shape)| (range.clone(), secret_name(*shape)))
             .collect();
-        for (range, kind) in without_overlaps(pii) {
+        let shapes = without_overlaps(shapes);
+        for (range, kind) in outside_secrets(personal_shapes(&joined, &shapes), &shapes) {
             if range.start >= cut && range.start < hold {
                 masks.push((range.start..range.end.min(hold), kind, range.start));
             }
@@ -1763,7 +1951,7 @@ mod tests {
     }
 
     /// 鍵や番号の直前に来る、語の続きではない書き方：端末の色など、URL の逃がし、文字で書いた改行など。
-    const ESCAPES: [&str; 38] = [
+    const ESCAPES: [&str; 65] = [
         "\u{1b}[32m",
         "\u{1b}[1;38;2;255;100;0m",
         "\u{1b}[m",
@@ -1802,12 +1990,74 @@ mod tests {
         "\\x0a",
         "\\x3D",
         "\\012",
+        // `;` や `?` まで逃がした URL と、終わりの英字の前に空白の入る形（#1637）。
+        "%1B%5B1%3B32m",
+        "%1b%5b1%3b38%3b2%3b255%3b100%3b0m",
+        "%5B1%3B32m",
+        "%1B%5B%3F25h",
+        "%1B%5B2%20q",
+        "%1B%28B",
+        "\u{1b}[2 q",
+        "\u{1b}[!p",
+        "\u{9b}2 q",
+        "\\x1b[2 q",
+        // 文字で書いた1文字と、文字で書いた ESC に続く短い形。
+        "\\a",
+        "\\v",
+        "\\U0001f600",
+        "あ\\U0001F4DE",
+        "\\^[7",
+        "^[8",
+        "\\0337",
+        "\\x1b7",
+        "\\u001bc",
+        "\\e8",
+        "%1B7",
+        // メールの逃がし。
+        "=3D",
+        "token=3D",
+        "a=0A",
+        "=0D=0A",
+        "=3A",
+        "=E5=8F=B7",
     ];
 
     /// 語の途中の書き方。逃がしに似ていても、形がそろわなければ語の続き。
-    const WORDS: [&str; 14] = [
-        "m", "32m", "ESC32m", "[m", "[K", "[32K", "[;m", "3D", "%3", "%G1", "a%x3D", "x1b", "\\x3",
+    const WORDS: [&str; 34] = [
+        "m",
+        "32m",
+        "ESC32m",
+        "[m",
+        "[K",
+        "[32K",
+        "[;m",
+        "3D",
+        "%3",
+        "%G1",
+        "a%x3D",
+        "x1b",
+        "\\x3",
         "u000a",
+        "%5B%3Bm",
+        "%5B32K",
+        "1%3B32m",
+        "[2 q",
+        "[2 m",
+        "%5B2%20m",
+        "\u{1b}[2  q",
+        "\\c",
+        "\\V",
+        "\\U1f600",
+        "\\U0001f60",
+        "U0001f600",
+        "\\ex",
+        "\\0339",
+        "=3",
+        "=3d",
+        "=1A",
+        "=20",
+        "=B7",
+        "=3D=B7",
     ];
 
     #[test]
@@ -1854,6 +2104,230 @@ mod tests {
                 assert_eq!(kinds(&text), "", "{before:?} {number}");
             }
         }
+    }
+
+    /// `+` を逃がした国際の形の電話番号（#1637）。
+    #[test]
+    fn a_phone_number_with_an_escaped_plus_is_hidden() {
+        for text in [
+            "%2B81-90-1234-5678",
+            "%2b81-3-1234-5678",
+            "%2B819012345678",
+            "%252B81-90-1234-5678",
+            "%2B81%2090-1234-5678",
+            "%2B81+90-1234-5678",
+            "%2B81 (0)90-1234-5678",
+            "\\u002B81 90-1234-5678",
+            "\\u002b819012345678",
+            "\\x2B81-90-1234-5678",
+        ] {
+            for before in ["", "tel=", "番号", "a%3D", "\\n"] {
+                assert_eq!(
+                    redacted(&format!("{before}{text}&b=1")),
+                    format!("{before}[伏字: 電話番号]&b=1"),
+                    "{before:?} {text}"
+                );
+            }
+        }
+        for text in [
+            "2B81-90-1234-5678",
+            "%2C81-90-1234-5678",
+            "%2B82-90-1234-5678",
+            "a%2B81-90-1234-5678",
+            "%2B81-90-1234-56789",
+            "%2B81%2B90-1234-5678",
+            "u002B81-90-1234-5678",
+            "\\u002B1-90-1234-5678",
+            "+81+90-1234-5678",
+            "x=%2B8190",
+        ] {
+            assert_eq!(kinds(text), "", "{text}");
+        }
+    }
+
+    /// 番号とメールが重なったら、遠いほうの終わりまでを、前のものの種類で1つに伏せる（#1637）。
+    #[test]
+    fn overlapping_personal_information_is_hidden_to_its_end() {
+        for (text, hidden) in [
+            (
+                "電話(03)1234-5678%0Ataro@corp.co.jp です",
+                "電話[伏字: 電話番号] です",
+            ),
+            ("+81 90-1234-5678%20taro@corp.co.jp", "[伏字: 電話番号]"),
+            ("%2B81 90-1234-5678%20taro@corp.co.jp", "[伏字: 電話番号]"),
+            (
+                "4111 1111 1111 1111%2Ctaro@corp.co.jp 後",
+                "[伏字: カード番号] 後",
+            ),
+            // 重ならないものは、別々のまま。
+            (
+                "(03)1234-5678 taro@corp.co.jp",
+                "[伏字: 電話番号] [伏字: メールアドレス]",
+            ),
+            (
+                "(03)1234-5678\\ttaro@corp.co.jp",
+                "[伏字: 電話番号]\\[伏字: メールアドレス]",
+            ),
+            // 伏せない宛先は、番号とつながっていても残す。
+            (
+                "(03)1234-5678%0Ataro@example.com",
+                "[伏字: 電話番号]%0Ataro@example.com",
+            ),
+        ] {
+            assert_eq!(redacted(text), hidden, "{text}");
+            let (out, _, found) = stream(&[text]);
+            assert_eq!(out, hidden, "{text}");
+            assert_eq!(
+                found.kinds().map(|(_, count)| count).sum::<u32>() as usize,
+                hidden.matches("[伏字").count(),
+                "{text}"
+            );
+        }
+        let token = github_token();
+        assert_eq!(
+            redacted(&format!("https://{token}@github.com/o/r.git")),
+            "https://[伏字: GitHub のトークン]@github.com/o/r.git",
+            "秘密に重なる個人情報の形は、今までどおり秘密だけを伏せる"
+        );
+    }
+
+    /// 鍵につながった個人情報は、鍵の外の分を伏せる（#1637）。URL の `鍵@ホスト` は、鍵だけを伏せる。
+    #[test]
+    fn personal_information_joined_to_a_secret_is_hidden_outside_it() {
+        let token = github_token();
+        let (key, mail) = ("[伏字: GitHub のトークン]", "[伏字: メールアドレス]");
+        for (text, hidden) in [
+            ("=3DKEY%20taro.y@corp.co.jp", "={mail}{key}{mail}"),
+            ("=KEY%20taro.y@corp.co.jp", "={key}{mail}"),
+            (
+                "%1B%5B1%3B32mKEY%0Ataro.y@corp.co.jp 後",
+                "{mail}{key}{mail} 後",
+            ),
+            ("\\aKEY-taro.y@corp.co.jp", "\\{mail}{key}{mail}"),
+            ("\\vKEY%2Ctaro.y@corp.co.jp", "\\{mail}{key}{mail}"),
+            (
+                "\u{1b}[2 qKEY%20taro.y@corp.co.jp",
+                "\u{1b}[2 {mail}{key}{mail}",
+            ),
+            (
+                "taro%0AKEY%0AKEY%0Ajiro@corp.co.jp",
+                "{mail}{key}{mail}{key}{mail}",
+            ),
+            // 前が URL でなければ、ホストも伏せる（鍵に、メールの名前がつながったのかもしれない）。
+            ("=3DKEY@corp.co.jp", "={mail}{key}{mail}"),
+            ("tel:KEY@corp.co.jp", "tel:{key}{mail}"),
+            // URL なら、ホストを残す。
+            ("https://KEY@github.com/o", "https://{key}@github.com/o"),
+            (
+                "https://o-x:KEY@github.com/o",
+                "https://o-x:{key}@github.com/o",
+            ),
+            (
+                "https:\\/\\/o:KEY@github.com",
+                "https:\\/\\/o:{key}@github.com",
+            ),
+            (
+                "u=https%3A%2F%2Fo%3AKEY@github.com",
+                "u=https%3A%2F%2Fo%3A{key}@github.com",
+            ),
+            ("u=%2f%2fKEY@github.com", "u=%2f%2f{key}@github.com"),
+        ] {
+            let text = text.replace("KEY", &token);
+            let hidden = hidden.replace("{key}", key).replace("{mail}", mail);
+            assert_eq!(redacted(&text), hidden, "{text}");
+            assert_eq!(stream(&[&text]).0, hidden, "{text}");
+        }
+        // 鍵の区切りに見える `-` から始まる番号が、鍵の終わりより先まで続くもの。
+        let slack = ["xoxb-", "a1b2c3d4e5fg"].concat();
+        assert_eq!(
+            redacted(&format!("{slack}-090 1234 5678 後")),
+            "[伏字: Slack のトークン][伏字: 電話番号] 後"
+        );
+        // 鍵と個人情報が何千も並んでも、手間取らない。
+        let began = std::time::Instant::now();
+        let many = format!("{token} taro@corp.co.jp ").repeat(4_000);
+        assert!(!redacted(&many).contains("taro"));
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
+
+    /// もう出した分にかかる個人情報の形があっても、これから出す分から始まる形は伏せる（#1637）。
+    #[test]
+    fn personal_information_after_the_seam_is_hidden_even_if_another_crosses_it() {
+        let phone = "[伏字: 電話番号]";
+        for (parts, hidden, split) in [
+            // メールは `8642%0A…` から始まる。もう出した分があるので、番号だけを伏せて、メールは数える。
+            (
+                ["(03)5791-8642%0A", "090-1357-2468@docomo.ne.jp"],
+                "{p}%0A{p}@docomo.ne.jp",
+                "メールアドレス 1 件",
+            ),
+            (
+                ["(03)5791-8642%20", "08013572468@docomo.ne.jp です"],
+                "{p}%20{p}@docomo.ne.jp です",
+                "メールアドレス 1 件",
+            ),
+            // `(` だけが先に出ていても、番号の数字は全部伏せるので、境目の数には入れない。
+            (["tel=3D(", "03)5791-8642"], "tel=3D({p}", ""),
+            (["\\a(", "03)5791-8642"], "\\a({p}", ""),
+            (["\u{1b}[2 q(", "03)5791-8642"], "\u{1b}[2 q({p}", ""),
+            (["電話 (", "03)5791-8642 後"], "電話 ({p} 後", ""),
+            // 名前がもう出ていれば、あとのホストが別のメールの名前として伏せられても数える。
+            (
+                ["taro@", "corp.co%0Ajiro@corp.co.jp"],
+                "taro@[伏字: メールアドレス]",
+                "メールアドレス 1 件",
+            ),
+            // 数字がもう出ていれば、今までどおり残りを出して数える。
+            (
+                ["電話 (03", ")5791-8642"],
+                "電話 (03)5791-8642",
+                "電話番号 1 件",
+            ),
+        ] {
+            let (out, seam, _) = stream(&parts);
+            assert_eq!(out, hidden.replace("{p}", phone), "{parts:?}");
+            assert_eq!(seam.split.to_string(), split, "{parts:?}");
+        }
+        // もう伏せた番号につながったメールがまたがったら、メールとして数える。
+        for parts in [
+            ["(03)5791-8642%0Ata", "ro@corp.co.jp"],
+            ["090-1357-2468@corp", ".co.jp"],
+        ] {
+            let (_, seam, _) = stream(&parts);
+            assert_eq!(seam.split.to_string(), "メールアドレス 1 件", "{parts:?}");
+        }
+    }
+
+    /// 逃がしに似た形が並ぶ長い文でも、長さの2乗の時間はかからない。
+    #[test]
+    fn long_texts_of_escapes_are_quick() {
+        let began = std::time::Instant::now();
+        for part in [
+            "1",
+            "%25",
+            "25",
+            "%3B",
+            "%2B81",
+            "1;",
+            "\u{1b}[1;",
+            "\u{1b}[2 ",
+            "\\0337",
+            "\\U0001f600",
+            "=E5",
+            "=3D1",
+            "%1B%5B1%3B32m",
+            "%2525252B81-90-1234-5678",
+            "(03)1234-5678%20a@corp.jp",
+            "%1B%5B1%3B32mghp_",
+        ] {
+            let text = part.repeat(60_000 / part.len());
+            let _ = redact(&text);
+            // 終わりに英字が来るたびに、前を読み直す形。
+            let _ = redact(&format!("{text}mghp_").repeat(2));
+        }
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
     }
 
     #[test]
