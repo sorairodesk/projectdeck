@@ -2,12 +2,16 @@
 //!
 //! 色分けや `<b>`・`<br>`・表の行で割れた秘密は、割れたままだと形で見つけられない。境目を外した文でも読み、
 //! 見つけた範囲を、割れた1つずつの文に戻して伏せる。
+//!
+//! 端末の逃がし（`ESC[32m` など）も、文の途中の境目として読む。[`tidy`] は逃がしを残し、伏せるとき（[`hide`]・
+//! [`hide_words`]・[`redacted`]）に落とす。先に落とすと、逃がしの終わりに見えた文字が鍵や番号の頭だったときに、残りが
+//! 鍵や番号に見えなくなる（#1637）。
 
 use std::ops::Range;
 
 use crate::redact::{
-    PRIVATE_KEY, ends_like_mail_name, mail_host_at_start, mask_text, number_at_start, personal,
-    redacted, shape_ranges, starts_like_token, terminal_middle, terminal_short, token_at_start,
+    PRIVATE_KEY, combined, key_ranges, mask_text, personal, personal_shapes, terminal_middle,
+    terminal_short, token_enough, token_ranges_at, url_user,
 };
 
 /// 終わりの行のない秘密鍵を、終わりを決めて読み直す回数。これより多ければ、残りは全部伏せる。
@@ -18,6 +22,8 @@ const OPEN_KEYS_MAX: usize = 20;
 pub enum Edge {
     /// つながって見える（`<b>` など）。
     Joined,
+    /// 1つの文の途中の、端末の逃がし。個人情報はつながっているのと、秘密はボタンの端と同じに読む。
+    Code,
     /// 改行と、知らない役割の端。秘密なら、つながっているのと同じに読む。
     Line,
     /// ボタンやリンクの端。秘密なら、またいで読む。もう形になった秘密は、続きに見えるときだけ。
@@ -32,122 +38,80 @@ pub struct Hidden {
     pub text: String,
     /// 伏せた秘密の、この文にあった分（部品の名前から消すのに使う。外に出さない）。
     pub secrets: Vec<String>,
+    /// 頭が、前の文から続く伏字の中。
+    continued: bool,
 }
 
-/// 端末の逃がし・制御文字・幅のない文字を外し、空白の並びを1つにする。
-/// 逃がしを挟んで並んだ数の間は、改行しない空白（U+00A0）にする。メールアドレスの `@` の隣は、間を置かずに詰める。
+/// 制御文字と幅のない文字を外し、空白の並びを1つにする。端末の逃がしは残す（伏せるときに落とす）。
 pub fn tidy(text: &str) -> String {
     let unseen = |c: &char| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    let text: String = text.chars().filter(|c| !unseen(c)).collect();
-    let mut out = String::with_capacity(text.len());
-    let mut gap: Option<Gap> = None;
-    let mut rest = &*text;
-    while let Some(c) = rest.chars().next() {
-        if c.is_control() || c.is_whitespace() {
-            let (_, after) = rest.split_at(c.len_utf8());
-            let (code, after) = after.split_at(control_len(rest) - c.len_utf8());
-            let gap = gap.get_or_insert_default();
-            if code.is_empty() {
-                (gap.space, gap.last) = (true, None);
-            } else {
-                (gap.code, gap.last) = (true, Some(code));
-            }
-            rest = after;
-            continue;
-        }
-        if let Some(gap) = gap.take() {
-            gap.fill(&mut out, rest);
-        }
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
+    let text: String = text
+        .chars()
+        .filter(|c| !unseen(c))
+        .map(|c| if c.is_control() && !esc(c) { ' ' } else { c })
+        .collect();
+    if text.trim_matches(|c| c == ' ' || esc(c)).is_empty() {
+        return String::new();
     }
-    out
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 前の文字との間にあったもの。
-#[derive(Default)]
-struct Gap<'a> {
-    /// 空白か、逃がしでない制御文字があった。
-    space: bool,
-    /// 端末の逃がしがあった。
-    code: bool,
-    /// すぐ前の逃がし（頭の制御文字は外す）。間に空白があれば `None`。
-    last: Option<&'a str>,
+/// 端末の逃がしの頭（ESC と、ESC と `[` を1文字にしたもの）。
+fn esc(c: char) -> bool {
+    matches!(c, '\u{1b}' | '\u{9b}')
 }
 
-impl Gap<'_> {
-    /// `out` と、続く文 `rest` の間を埋める。ふつうは空白1つ。
-    fn fill(self, out: &mut String, rest: &str) {
-        let ascii_digit = |c: char| c.is_ascii_digit();
-        let host = self.last.is_some() && mail_host_at_start(rest);
-        let joined = self.code && !self.space;
-        if joined
-            && (host && ends_like_mail_name(out)
-                || out.ends_with('@') && rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
-        {
-            // 色を分けたメールアドレス。間を置くと、名前かホストだけが残る（#1637）。
-            return;
-        }
-        if !out.is_empty() {
-            // 逃がしを挟んだ2つの数は、ふつうの空白でつなぐと1つの長い数に見えて、番号が伏せられない。ほかも詰めない
-            // （前の語に続く鍵や番号が、語の途中に見える）。
-            let numbers = out.ends_with(ascii_digit) && rest.starts_with(ascii_digit);
-            out.push(if self.code && numbers { '\u{a0}' } else { ' ' });
-        }
-        if host {
-            // 前に名前がない `@ホスト`。逃がしの終わりに見えた文字が、1文字の名前かもしれないので残す。
-            out.push_str(self.last.unwrap_or_default());
-        }
+/// 端末の逃がしをまるごと落とし、空白1つにした文。
+fn without_codes(text: &str) -> String {
+    if !text.contains(esc) {
+        return text.to_owned();
     }
+    let runs = runs(text).map(|(_, run)| run).collect::<Vec<_>>().join(" ");
+    runs.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `text` の頭の制御文字の長さ。端末の逃がし（`ESC[1;32m`・`ESC(B`・`ESC7` など）なら、その終わりまで。ESC だけを外すと、
-/// 残った `[m` の直後の鍵が語の途中に見えて伏せられない（#1637）。終わりの文字が鍵の頭か番号の途中なら、それは残す
-/// （外すと残りが鍵や番号に見えない）。
-fn control_len(text: &str) -> usize {
-    let control = text.chars().next().map_or(0, char::len_utf8);
+/// `text` を端末の逃がしで分けた、すぐ前の逃がしと文（どちらも空のことがある）。
+fn runs(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = Some(("", text));
+    std::iter::from_fn(move || {
+        let (code, text) = rest?;
+        let (run, next) = text.split_at(text.find(esc).unwrap_or(text.len()));
+        rest = (!next.is_empty()).then(|| next.split_at(code_len(next)));
+        Some((code, run))
+    })
+}
+
+/// `text` の頭の端末の逃がし（`ESC[1;32m`・`ESC(B`・`ESC7` など）の長さ。逃がしの形でなければ、頭の文字だけ。
+/// 終わりの英字が鍵の頭なら、それは含めない。
+fn code_len(text: &str) -> usize {
     let bytes = text.as_bytes();
     let byte = |at: usize| bytes.get(at).copied().unwrap_or(0);
-    // `at` の文字で終わる逃がしの終わり。
-    let to = |at: usize| at + usize::from(!starts_like_token(&text[at..]));
-    // `at` の数字に数字が続けば、`(03)…` や `(1234 …)` の番号の途中とみなす。ただし、続くほうだけが番号に読めれば、別の
-    // もの。
-    let in_number = |at: usize| {
-        byte(at).is_ascii_digit()
-            && byte(at + 1).is_ascii_digit()
-            && (number_at_start(&text[at..]) || !number_at_start(&text[at + 1..]))
+    let head = text.chars().next().map_or(0, char::len_utf8);
+    let mut at = match (byte(0), byte(1)) {
+        (0x1b, b'[') => 2,
+        (0x1b, b'(' | b')') if byte(2).is_ascii_alphanumeric() => return 3,
+        (0x1b, b'=' | b'>') => return 2,
+        (0x1b, b) if terminal_short(b) => return 2,
+        (0x1b, _) => return head,
+        _ => head,
     };
-    let params = match text.chars().next() {
-        Some('\u{9b}') => control,
-        Some('\u{1b}') if byte(1) == b'[' => 2,
-        Some('\u{1b}') => {
-            return match byte(1) {
-                b'(' | b')' if byte(2).is_ascii_alphabetic() => to(2),
-                b'(' | b')' if byte(2).is_ascii_digit() && !in_number(2) => 3,
-                b'=' | b'>' => 2,
-                b if terminal_short(b) && !in_number(1) => 2,
-                _ => control,
-            };
-        }
-        _ => return control,
-    };
-    let mut at = params;
     while matches!(byte(at), b'0'..=b'?') {
         at += 1;
     }
     at += usize::from(terminal_middle(byte(at)));
     if byte(at).is_ascii_alphabetic() || byte(at) == b'~' {
-        to(at)
+        at + usize::from(token_enough(&text[at..]).is_none())
     } else {
-        control
+        head
     }
 }
 
-/// 伏せたあとの文を、見せる長さに切る。
+/// 伏せたあとの文を、見せる長さに切る。端末の逃がしが残っていれば落とす。
 pub fn cut(text: &str, max: usize) -> String {
+    let text = without_codes(text);
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_owned(),
+        None => text,
     }
 }
 
@@ -160,221 +124,425 @@ pub fn clip(text: &str, max: usize) -> String {
     format!("{kept}…")
 }
 
+/// 整えた（[`tidy`]）1つの文を伏せる。1行なので、終わりの行のない秘密鍵は、文の終わりまで伏せる。
+pub fn redacted(text: &str) -> String {
+    let hidden = Read::new(&[(Edge::Apart, text)], false).hide().remove(0);
+    without_codes(hidden.as_ref().map_or(text, |hidden| &hidden.text))
+}
+
 /// 空白で分かれた語や、コンソールの値を、つなげても読んで伏せ、空白でつなぐ。
 pub fn hide_words<'a>(words: impl Iterator<Item = &'a str>) -> String {
     let pieces: Vec<(Edge, &str)> = words
         .filter(|word| !word.is_empty())
         .map(|word| (Edge::Control, word))
         .collect();
-    let hidden = hide(&pieces);
-    let words: Vec<&str> = pieces
-        .iter()
-        .zip(&hidden)
-        .map(|((_, word), hidden)| hidden.as_ref().map_or(*word, |hidden| &hidden.text))
-        .filter(|word| !word.is_empty())
-        .collect();
-    redacted(&words.join(" "))
+    let hidden = Read::new(&pieces, true).hide();
+    let mut out = String::new();
+    for ((_, word), hidden) in pieces.iter().zip(&hidden) {
+        let continued = hidden.as_ref().is_some_and(|hidden| hidden.continued);
+        let word = hidden.as_ref().map_or(*word, |hidden| &hidden.text);
+        if !continued && !word.is_empty() && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    // 伏せたもののすぐ隣は、伏せたあとで見つかることがある。
+    redacted(&out)
 }
 
-/// 画面の順に並べた文 `pieces`（空のものはない）を伏せる。変わらないものは `None`。割れた秘密は、頭のある
-/// 文にだけ伏字を置き、続きは取り除く。
+/// 画面の順に並べた文 `pieces`（空のものはない）を伏せ、端末の逃がしを落とす。変わらないものは `None`。割れた秘密は、
+/// 頭のある文にだけ伏字を置き、続きは取り除く。
 pub fn hide(pieces: &[(Edge, &str)]) -> Vec<Option<Hidden>> {
-    // 境目に印を置いた文と、外した文。区切りは、どちらでも改行にする。
-    let (mut marked, mut plain) = (String::new(), String::new());
-    let mut starts = Vec::with_capacity(pieces.len());
-    for (at, (edge, text)) in pieces.iter().enumerate() {
-        if at > 0 {
-            if *edge == Edge::Apart {
-                marked.push('\n');
-                plain.push('\n');
-            } else {
-                marked.push('\0');
-            }
-        }
-        starts.push((plain.len(), marked.len()));
-        marked.push_str(text);
-        plain.push_str(text);
-    }
-    let read = Read {
-        pieces,
-        plain: &plain,
-        starts: &starts,
-    };
-    let mut found = read.whole(&marked);
-    found.extend(read.split(&found));
-    found.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
-    let mut merged: Vec<Shape> = Vec::new();
-    for (range, kind) in found {
-        match merged.last_mut() {
-            Some((last, _)) if range.start < last.end => last.end = last.end.max(range.end),
-            _ => merged.push((range, kind)),
+    let mut hidden = Read::new(pieces, false).hide();
+    for (hidden, (_, text)) in hidden.iter_mut().zip(pieces) {
+        if text.contains(esc) {
+            let hidden = hidden.get_or_insert_with(|| Hidden {
+                text: (*text).to_owned(),
+                secrets: Vec::new(),
+                continued: false,
+            });
+            hidden.text = without_codes(&hidden.text);
         }
     }
-    read.apply(&merged)
+    hidden
 }
 
 /// 範囲（境目を外した文の中）と種類。
 type Shape = (Range<usize>, &'static str);
 
-struct Read<'a> {
-    pieces: &'a [(Edge, &'a str)],
-    plain: &'a str,
-    /// 文ごとの頭の位置（境目を外した文・印を置いた文）。
-    starts: &'a [(usize, usize)],
+/// 端末の逃がしで分けた文の1つ。空のこともある。
+struct Run<'a> {
+    /// 元の文の番号。
+    piece: usize,
+    edge: Edge,
+    /// すぐ前の逃がし。
+    code: &'a str,
+    text: &'a str,
 }
 
-impl Read<'_> {
-    /// `at` の文字がある文。
-    fn piece(&self, at: usize) -> usize {
-        self.starts.partition_point(|(start, _)| *start <= at) - 1
+/// つないで読む文。
+#[derive(Default)]
+struct Joined {
+    text: String,
+    /// 写した所ごとの、`text` の中の位置・[`Read::plain`] の中の位置・長さ（端末の逃がしの残りは、長さ 0）。
+    places: Vec<(usize, usize, usize)>,
+    /// 境目の、`text` の中の位置と種類。
+    edges: Vec<(usize, Edge)>,
+}
+
+impl Joined {
+    fn push(&mut self, plain: usize, text: &str, len: usize) {
+        self.places.push((self.text.len(), plain, len));
+        self.text.push_str(text);
     }
 
-    /// 割れていないもの。文の頭は語の頭とみなす。
-    fn whole(&self, marked: &str) -> Vec<Shape> {
-        let place = |at: usize| {
-            let piece = self.starts.partition_point(|(_, start)| *start <= at) - 1;
-            let (plain, start) = self.starts[piece];
-            (piece, plain + at - start)
+    /// 境目に `between` を置く。空白でつなぐときは、1つの文として読む。
+    fn edge(&mut self, edge: Edge, between: &str) {
+        let apart = edge == Edge::Apart;
+        self.text.push_str(if apart { "\n" } else { between });
+        if between != SPACE {
+            self.edges.push((self.text.len(), edge));
+        }
+    }
+
+    /// 範囲を、境目を外した文の中の範囲に直す。逃がしの中だけの範囲は空になる。
+    fn plain(&self, range: &Range<usize>) -> Range<usize> {
+        let place = |at: usize, end: usize| {
+            let place = self.places.partition_point(|(start, ..)| *start <= at) - 1;
+            let (start, plain, len) = self.places[place];
+            plain + (at + end - start).min(len)
         };
-        shapes(marked)
-            .into_iter()
-            .filter_map(|(range, kind)| {
-                let ((first, from), (last, to)) = (place(range.start), place(range.end - 1));
-                // 縦に並んだ別々の数を、1つの番号と読まない。
-                (first == last || !personal(kind)).then_some((from..to + 1, kind))
-            })
-            .collect()
+        place(range.start, 0)..place(range.end - 1, 1)
     }
 
-    /// 境目で割れたもの。`whole` は割れていないもの。
-    fn split(&self, whole: &[Shape]) -> Vec<Shape> {
-        let mut found = Vec::new();
-        for (range, kind) in shapes(self.plain) {
-            let (first, last) = (self.piece(range.start), self.piece(range.end - 1));
-            if kind == PRIVATE_KEY {
-                found.push((range, kind));
-            } else if first == last {
-                // 割れていない。
-            } else if personal(kind) {
-                let joined = self.pieces[first + 1..=last]
-                    .iter()
-                    .all(|(edge, _)| *edge == Edge::Joined);
-                let known = whole
-                    .iter()
-                    .any(|(other, _)| other.start < range.end && range.start < other.end);
-                // 1〜2桁ずつ並んだ数は、時刻や日付のことが多い。
-                let runs = (first..=last).flat_map(|at| {
-                    let (start, text) = (self.starts[at].0, self.pieces[at].1);
-                    let from = range.start.max(start) - start;
-                    text[from..text.len().min(range.end - start)]
-                        .split(|c: char| !c.is_ascii_digit())
-                });
-                let bits =
-                    !self.plain[range.clone()].contains('@') && runs.map(str::len).all(|n| n <= 2);
-                if joined && !known && !bits {
-                    found.push((range, kind));
+    /// `hidden`（`plain` の中の範囲。頭の順で、重なりはない）を印に替えた文。鍵のすぐ隣の番号やメールは、鍵とつながって
+    /// 読めないことがある。`鍵@ホスト` は、URL でなければ、鍵にメールの名前がつながったものとみなす。
+    fn without(&self, hidden: &[Shape]) -> Self {
+        let mut out = Self::default();
+        let ends = self.places.iter().skip(1).map(|(start, ..)| *start);
+        for ((start, plain, len), end) in self.places.iter().zip(ends.chain([self.text.len()])) {
+            let text = &self.text[*start..end];
+            let (mut from, to) = (*plain, plain + len);
+            let first = hidden.partition_point(|(range, _)| range.end <= from);
+            for (range, kind) in &hidden[first..] {
+                if range.start >= to {
+                    break;
                 }
-            } else {
-                found.extend(self.token(range.start));
+                let before = from..range.start.max(from);
+                let copied = &text[before.start - plain..before.end - plain];
+                out.push(before.start, copied, before.len());
+                from = range.end.min(to);
+                let named = !personal(kind)
+                    && text[from - plain..].starts_with('@')
+                    && !url_user(&self.text[..start + before.end - plain]);
+                out.push(from, if named { "\0x" } else { MARK }, 0);
             }
+            // あとの空白や、端末の逃がしの残りも写す。
+            out.push(from, &text[from - plain..], to - from);
         }
-        // 前の語にくっついていて、文の頭から始まり、途中で割れているもの。
-        let mut done = 0;
-        for (at, (edge, _)) in self.pieces.iter().enumerate().skip(1) {
-            let start = self.starts[at].0;
-            if *edge != Edge::Apart
-                && start >= done
-                && self.plain[..start].ends_with(|c: char| c.is_ascii_alphanumeric())
-                && let Some((range, kind)) = self.token(start)
-            {
-                done = range.end;
-                found.push((range, kind));
-            }
-        }
-        found
+        out
     }
 
-    /// `start` から始まるトークン。もう形になったあとのボタンやリンクは、続きに見えるときだけ含める（鍵の隣の
+    /// 範囲を境目で分けた、前の境目の種類と範囲（同じ所の境目は1つにする）。最初のものは、境目のあとではない。
+    fn split(&self, range: &Range<usize>) -> impl Iterator<Item = (Edge, Range<usize>)> {
+        let end = range.end;
+        let first = self.edges.partition_point(|(at, _)| *at <= range.start);
+        let mut edges = self.edges[first..].iter().peekable();
+        let mut next = Some((Edge::Joined, range.start));
+        std::iter::from_fn(move || {
+            let (edge, from) = next.take()?;
+            while let Some((at, edge)) = edges.next_if(|(at, _)| *at < end) {
+                let last = next.map_or(*edge, |(last, _)| *edge.max(&last));
+                next = Some((last, *at));
+                if edges.peek().is_none_or(|(after, _)| after != at) {
+                    break;
+                }
+            }
+            Some((edge, from..next.map_or(end, |(_, at)| at)))
+        })
+    }
+
+    /// トークンの範囲のうち、伏せる分。もう形になったあとのボタン・リンク・逃がしは、続きに見えるときだけ含める（鍵の隣の
     /// 「Copy」まで伏せない）。
-    fn token(&self, start: usize) -> Option<Shape> {
-        let (len, enough, kind) = token_at_start(&self.plain[start..])?;
-        let end = start + len;
-        for at in self.piece(start) + 1..=self.piece(end - 1) {
-            let (edge, text) = self.pieces[at];
-            let from = self.starts[at].0;
-            let more = &self.plain[from..end.min(from + text.len())];
-            let key = more.len() >= 8 && more.contains(|c: char| c.is_ascii_digit());
-            if edge == Edge::Control && from >= start + enough && !key {
-                return Some((start..from, kind));
+    fn token(&self, range: Range<usize>) -> Range<usize> {
+        let Some(enough) = token_enough(&self.text[range.start..]) else {
+            return range;
+        };
+        for (edge, part) in self.split(&range).skip(1) {
+            let apart = matches!(edge, Edge::Code | Edge::Control);
+            let key = || {
+                part.len() >= 8 && self.text[part.clone()].contains(|c: char| c.is_ascii_digit())
+            };
+            if apart && part.start >= range.start + enough && !key() {
+                return range.start..part.start;
             }
         }
-        Some((start..end, kind))
+        range
+    }
+}
+
+/// 境目に置くもの：何も置かない、語の切れ目になる印、空白。
+const NOTHING: &str = "";
+const MARK: &str = "\0";
+const SPACE: &str = " ";
+
+struct Read<'a> {
+    pieces: &'a [(Edge, &'a str)],
+    runs: Vec<Run<'a>>,
+    /// 境目を外した文。
+    plain: String,
+    /// 文ごとの、`plain` の中の頭の位置。
+    starts: Vec<usize>,
+    /// 空白で分かれた語（[`hide_words`]）。
+    words: bool,
+}
+
+impl<'a> Read<'a> {
+    fn new(pieces: &'a [(Edge, &'a str)], words: bool) -> Self {
+        let runs = pieces.iter().enumerate().flat_map(|(piece, (edge, text))| {
+            runs(text).enumerate().map(move |(at, (code, text))| Run {
+                piece,
+                edge: if at == 0 { *edge } else { Edge::Code },
+                code,
+                text,
+            })
+        });
+        let mut read = Self {
+            pieces,
+            runs: runs.collect(),
+            plain: String::new(),
+            starts: Vec::new(),
+            words,
+        };
+        for (at, run) in read.runs.iter().enumerate() {
+            if at > 0 && run.edge == Edge::Apart {
+                read.plain.push('\n');
+            }
+            read.starts.push(read.plain.len());
+            read.plain.push_str(run.text);
+        }
+        read
     }
 
-    /// 範囲を、1つずつの文に戻して伏せる。
+    /// 境目の読み方を替えて何通りかに読み、どれかで見つけたものは、どれも伏せる。形は1つずつ見て選び、重なりは最後に
+    /// まとめる（まとめてから選ぶと、選ばれなかった形の隣の形まで残る。#1637）。
+    fn hide(&self) -> Vec<Option<Hidden>> {
+        // 割れていないもの。文の頭は語の頭とみなす。
+        let (mut secrets, mut personal) = self.found(&self.joined(|_| MARK), &[]);
+        personal.sort_by_key(|(range, _)| range.start);
+        let whole = personal.clone();
+        let mut readings = vec![
+            self.joined(|_| NOTHING),
+            // 番号の隣の部品が語で始まるか終わると、つなげた文では長い語の一部に見える。
+            self.joined(|at| match self.number_beside_word(at) {
+                true => MARK,
+                false => NOTHING,
+            }),
+        ];
+        let codes = self.runs.len() > self.pieces.len();
+        if codes {
+            // 逃がしに見えた文字が、鍵や番号の頭かもしれない。
+            readings.extend([MARK, NOTHING].map(|between| self.with_codes(between)));
+        }
+        let mut add = |readings: Vec<Joined>, secrets: &mut Vec<Shape>| {
+            for text in readings {
+                let found = self.found(&text, &whole);
+                secrets.extend(found.0);
+                personal.extend(found.1);
+            }
+        };
+        add(readings, &mut secrets);
+        if self.words {
+            // 空白で区切った1つの文としても読む。
+            let mut spaced = vec![self.joined(|at| match self.runs[at].edge {
+                Edge::Code => MARK,
+                _ => SPACE,
+            })];
+            spaced.extend(codes.then(|| self.with_codes(SPACE)));
+            let without = spaced.iter().flat_map(|text| {
+                let (secrets, personal) = self.found(text, &whole);
+                [Vec::new(), personal]
+                    .map(|personal| text.without(&combined(secrets.clone(), personal)))
+            });
+            let without = without.collect();
+            add(spaced, &mut secrets);
+            add(without, &mut secrets);
+        }
+        self.apply(&combined(secrets, personal))
+    }
+
+    /// 境目に `between` を置いてつなぐ。区切りは、いつも改行にする。
+    fn joined(&self, between: impl Fn(usize) -> &'static str) -> Joined {
+        let mut out = Joined::default();
+        for (at, run) in self.runs.iter().enumerate() {
+            if at > 0 {
+                out.edge(run.edge, between(at));
+            }
+            out.push(self.starts[at], run.text, run.text.len());
+        }
+        out
+    }
+
+    /// 端末の逃がしのうち ESC だけを空白にして、残りは文として読む形でつなぐ。空白で分かれた語なら、その空白も境目。
+    fn with_codes(&self, between: &str) -> Joined {
+        let mut out = Joined::default();
+        // 今の文の頭と、空白を置くか。
+        let (mut head, mut gap) = (0, false);
+        for (at, run) in self.runs.iter().enumerate() {
+            if at > 0 && run.edge != Edge::Code {
+                out.edge(run.edge, between);
+                (head, gap) = (out.text.len(), false);
+            }
+            gap |= !run.code.is_empty();
+            let code = run.code.trim_start_matches(esc);
+            for (text, plain) in [(code, false), (run.text, true)] {
+                let mut from = 0;
+                for word in text.split(' ') {
+                    gap |= from > 0;
+                    if !word.is_empty() {
+                        if gap && out.text.len() > head {
+                            if self.words {
+                                out.edge(Edge::Control, between);
+                            } else {
+                                out.text.push_str(SPACE);
+                            }
+                        }
+                        gap = false;
+                        let (from, len) = if plain { (from, word.len()) } else { (0, 0) };
+                        out.push(self.starts[at] + from, word, len);
+                    }
+                    from += word.len() + 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// `at` の文の頭が、番号と語の境目か。
+    fn number_beside_word(&self, at: usize) -> bool {
+        let (before, after) = self.plain.as_bytes().split_at(self.starts[at]);
+        let (Some(before), Some(after)) = (before.last(), after.first()) else {
+            return false;
+        };
+        before.is_ascii_digit() && after.is_ascii_alphabetic()
+            || before.is_ascii_alphabetic() && after.is_ascii_digit()
+    }
+
+    /// `joined` を読んで見つけた、秘密と個人情報の形。`whole` は、割れていない個人情報（頭の順）。
+    fn found(&self, joined: &Joined, whole: &[Shape]) -> (Vec<Shape>, Vec<Shape>) {
+        // 前の語にくっついていても、文の頭から始まるトークンは伏せる。
+        let heads: Vec<usize> = joined.edges.iter().map(|(at, _)| *at).collect();
+        let mut secrets = token_ranges_at(&joined.text, &heads, |range| joined.token(range));
+        let mut personal = personal_shapes(&joined.text, &secrets);
+        let keys = keys(&joined.text);
+        secrets.extend(keys.into_iter().map(|range| (range, PRIVATE_KEY)));
+        personal.retain(|shape| reads_as_one(joined, shape, whole));
+        for shapes in [&mut secrets, &mut personal] {
+            for (range, _) in shapes.iter_mut() {
+                *range = joined.plain(range);
+            }
+            shapes.retain(|(range, _)| !range.is_empty());
+        }
+        (secrets, personal)
+    }
+
+    /// 範囲を、1つずつの文に戻して伏せる。端末の逃がしは残す。
     fn apply(&self, shapes: &[Shape]) -> Vec<Option<Hidden>> {
         let mut out: Vec<Option<Hidden>> = self.pieces.iter().map(|_| None).collect();
-        // 文ごとの、もう写した所。
-        let mut copied = vec![0; self.pieces.len()];
-        for (range, kind) in shapes {
-            let first = self.piece(range.start);
-            for at in first..=self.piece(range.end - 1) {
-                let (start, text) = (self.starts[at].0, self.pieces[at].1);
-                let from = range.start.max(start) - start;
-                let to = (range.end - start).min(text.len());
-                if from >= to {
-                    continue;
-                }
-                let hidden = out[at].get_or_insert_with(|| Hidden {
-                    text: String::new(),
-                    secrets: Vec::new(),
-                });
-                hidden.text.push_str(&text[copied[at]..from]);
-                if at == first {
-                    hidden.text.push_str(&mask_text(kind));
-                }
-                if !personal(kind) {
-                    hidden.secrets.push(text[from..to].to_owned());
-                }
-                copied[at] = to;
+        let mut shapes = shapes.iter().peekable();
+        // 逃がしで分けた文ごとの、見せる文。
+        let mut texts = Vec::with_capacity(self.runs.len());
+        // 今の元の文の頭。
+        let mut head = 0;
+        for (at, run) in self.runs.iter().enumerate() {
+            let (start, end) = (self.starts[at], self.starts[at] + run.text.len());
+            if run.edge != Edge::Code {
+                head = start;
             }
+            let (mut text, mut done) = (String::new(), start);
+            while let Some((range, kind)) = shapes.peek().filter(|(range, _)| range.start < end) {
+                let (from, to) = (range.start.max(start), range.end.min(end));
+                if from < to {
+                    let hidden = out[run.piece].get_or_insert_with(|| Hidden {
+                        text: String::new(),
+                        secrets: Vec::new(),
+                        continued: false,
+                    });
+                    text.push_str(&self.plain[done..from]);
+                    if range.start >= start {
+                        text.push_str(&mask_text(kind));
+                    }
+                    hidden.continued |= range.start < head;
+                    if !personal(kind) {
+                        hidden.secrets.push(self.plain[from..to].to_owned());
+                    }
+                    done = to;
+                }
+                if range.end > end {
+                    break;
+                }
+                shapes.next();
+            }
+            text.push_str(&self.plain[done..end]);
+            texts.push(text);
         }
-        for (at, hidden) in out.iter_mut().enumerate() {
-            if let Some(hidden) = hidden {
-                hidden.text.push_str(&self.pieces[at].1[copied[at]..]);
+        for (run, text) in self.runs.iter().zip(texts) {
+            if let Some(hidden) = &mut out[run.piece] {
+                hidden.text.push_str(run.code);
+                hidden.text.push_str(&text);
             }
         }
         out
     }
 }
 
-/// 伏せる形の範囲。終わりの行のない秘密鍵は、鍵の中身に見える行までにする（文書の例の頭の行だけで、画面の
-/// 残りを全部伏せない）。
-fn shapes(text: &str) -> Vec<Shape> {
-    let mut found = Vec::new();
+/// 個人情報の形が、1つの文に収まるか、割れていても1つに読んでよいか。`whole` は、割れていないもの（頭の順）。
+fn reads_as_one(joined: &Joined, (range, kind): &Shape, whole: &[Shape]) -> bool {
+    let parts: Vec<_> = joined.split(range).collect();
+    if parts.len() == 1 {
+        return true;
+    }
+    // 縦に並んだ別々の数や、ボタンの隣の語を、1つに読まない。
+    let near = parts.iter().all(|(edge, _)| *edge <= Edge::Code);
+    // 1〜2桁ずつ並んだ数は、時刻や日付のことが多い。
+    let mut digits = parts
+        .iter()
+        .flat_map(|(_, part)| joined.text[part.clone()].split(|c: char| !c.is_ascii_digit()));
+    let bits = !joined.text[range.clone()].contains('@') && digits.all(|run| run.len() <= 2);
+    // 同じ種類のものが、割れずに中に収まっている。はみ出た分は隣の部品（`tanaka@corp.jp` の隣の「Edit」など）。
+    let plain = joined.plain(range);
+    let from = whole.partition_point(|(other, _)| other.start < plain.start);
+    let known = whole[from..]
+        .iter()
+        .take_while(|(other, _)| other.start < plain.end)
+        .any(|(other, same)| same == kind && other.end <= plain.end);
+    near && !bits && !known
+}
+
+/// 秘密鍵の範囲（重なりは除かない）。終わりの行のないものは、鍵の中身に見える行までにする（文書の例の頭の行だけで、
+/// 画面の残りを全部伏せない）。
+fn keys(text: &str) -> Vec<Range<usize>> {
+    let mut keys = Vec::new();
     let mut from = 0;
     for _ in 0..OPEN_KEYS_MAX {
-        let open = |range: &Range<usize>, kind: &str| {
-            kind == PRIVATE_KEY && range.end == text.len() && !text[range.clone()].contains(END)
-        };
-        let mut next = None;
-        for (range, kind) in shape_ranges(&text[from..]) {
-            let range = from + range.start..from + range.end;
-            if open(&range, kind) {
-                let end = open_key_end(text, range.start);
-                next = Some(end);
-                found.push((range.start..end, kind));
-            } else {
-                found.push((range, kind));
-            }
+        for range in key_ranges(&text[from..]) {
+            keys.push(from + range.start..from + range.end);
         }
-        match next {
-            Some(end) if end < text.len() => from = end,
-            _ => return found,
+        // 終わりの行のないものは、最後の1つだけ。
+        let Some(open) = keys
+            .last_mut()
+            .filter(|key| key.end == text.len() && !text[(*key).clone()].contains(END))
+        else {
+            return keys;
+        };
+        open.end = open_key_end(text, open.start);
+        from = open.end;
+        if from == text.len() {
+            return keys;
         }
     }
-    found.push((from..text.len(), PRIVATE_KEY));
-    found
+    keys.push(from..text.len());
+    keys
 }
 
 /// 秘密鍵の終わりの行の頭（この表で自分を見つけないよう、分けて書く）。
@@ -537,6 +705,118 @@ mod tests {
         }
     }
 
+    /// 番号とメール、鍵とメールがつながったものは、タグの境目でどう割れても、形を1つずつ見て伏せる（#1637）。
+    #[test]
+    fn joined_shapes_split_by_tags_are_hidden() {
+        let key = key();
+        let secret = mask_text("GitHub のトークン");
+        let (mail, phone) = (mask_text("メールアドレス"), mask_text("電話番号"));
+        let my_number = mask_text("マイナンバー");
+        for (pieces, want) in [
+            // 番号が1つの文に収まっていても、それを含むメールは伏せる。
+            (
+                vec![
+                    (Apart, "%2B81-90-1234-5678%2Ctaro"),
+                    (Joined, "@corp.co.jp"),
+                ],
+                mail.clone(),
+            ),
+            (
+                vec![
+                    (Apart, "tel=3D090-1234-5678%2Ctaro@corp"),
+                    (Joined, ".co.jp 後"),
+                ],
+                format!("tel={mail} 後"),
+            ),
+            (
+                vec![(Apart, "\\a08012345679%20taro"), (Joined, "@corp.co.jp")],
+                format!("\\{mail}"),
+            ),
+            (
+                vec![
+                    (Apart, "マイナンバー 3994 6049 0219 (03)1777"),
+                    (Joined, "-8459"),
+                ],
+                format!("マイナンバー {my_number}"),
+            ),
+            // メールはボタンの端をまたぐので見ないが、番号は伏せる。
+            (
+                vec![
+                    (Apart, "(03)1234-"),
+                    (Joined, "5678%0Ataro"),
+                    (Control, "@corp.co.jp"),
+                ],
+                format!("{phone}%0Ataro@corp.co.jp"),
+            ),
+            (
+                vec![(Apart, "=3D("), (Control, "03)1234-"), (Joined, "5678")],
+                format!("=3D({phone}"),
+            ),
+            // 逃がしが割れていて、鍵や番号は1つの文に収まっている。
+            (
+                vec![
+                    (Apart, "%1B%5B1"),
+                    (Joined, "%3B32mKEY%20taro@corp"),
+                    (Joined, ".co.jp"),
+                ],
+                format!("{mail}{secret}{mail}"),
+            ),
+            (
+                vec![
+                    (Apart, "=3"),
+                    (Joined, "DKEY%0Ataro@corp"),
+                    (Joined, ".co.jp"),
+                ],
+                format!("={mail}{secret}{mail}"),
+            ),
+            (
+                vec![(Apart, "=3"), (Joined, "DKEY")],
+                format!("=3D{secret}"),
+            ),
+            (
+                vec![(Apart, "%1B%5B32"), (Control, "mKEY 後")],
+                format!("%1B%5B32m{secret} 後"),
+            ),
+            (
+                vec![(Apart, "=3"), (Joined, "D090-1234-5678 後")],
+                format!("=3D{phone} 後"),
+            ),
+            // 割れた番号の隣に、語が続く。
+            (
+                vec![(Apart, "03-1234-"), (Joined, "5678"), (Joined, "abc")],
+                format!("{phone}abc"),
+            ),
+            (
+                vec![(Apart, "abc"), (Joined, "03-1234-"), (Joined, "5678")],
+                format!("abc{phone}"),
+            ),
+            // 隣の部品と、鍵の前の語は残す。
+            (
+                vec![
+                    (Apart, "Edit-"),
+                    (Joined, "KEY-taro@corp.co.jp"),
+                    (Joined, "Copy"),
+                ],
+                format!("Edit-{secret}{mail}Copy"),
+            ),
+            (
+                vec![
+                    (Apart, "x"),
+                    (Joined, "090-1234-5678%2Ctaro@corp.co.jp"),
+                    (Joined, "Copy"),
+                ],
+                format!("x{mail}Copy"),
+            ),
+        ] {
+            let pieces: Vec<(Edge, String)> = pieces
+                .into_iter()
+                .map(|(edge, text)| (edge, text.replace("KEY", &key)))
+                .collect();
+            let pieces: Vec<(Edge, &str)> = pieces.iter().map(|(e, t)| (*e, &**t)).collect();
+            assert_eq!(shown(&pieces).concat(), want, "{pieces:?}");
+        }
+    }
+
     #[test]
     fn private_keys_are_hidden_across_lines() {
         let line = |word: &str| format!("-----{word} PRIVATE KEY-----");
@@ -607,6 +887,11 @@ mod tests {
             (Apart, "AbCd"),
         ];
         assert_eq!(shown(&copied), [&mask, "", "", ""]);
+        // 1つの文なら、終わりまで伏せる。
+        assert_eq!(
+            redacted(&format!("前 {begin} MIIEvQ 説明")),
+            format!("前 {mask}")
+        );
         let example = [(Apart, &*begin), (Apart, "Save"), (Apart, "Cancel")];
         assert_eq!(shown(&example), [&mask, "Save", "Cancel"]);
         // 終わりの行のない頭の行ばかりでも、手間取らない。
@@ -639,6 +924,21 @@ mod tests {
         let long = "sk-ant-".repeat(40_000);
         assert!(hide(&[(Apart, &long)])[0].is_some());
         assert!(hide(&vec![(Joined, "sk-ant-"); 20_000])[0].is_some());
+        for edge in [Line, Control, Joined] {
+            for part in [
+                "sk-ant-",
+                "sk-ant-\u{1b}[m",
+                "a@b.jp",
+                "0312-34-",
+                "\u{1b}",
+                "\u{1b}[m@",
+            ] {
+                hide(&vec![(edge, part); 20_000]);
+            }
+            let long = "sk-ant-".repeat(8);
+            assert!(hide(&vec![(edge, &*long); 5_000])[0].is_some());
+        }
+        hide_words(["sk-ant-a1b2c3d4e5f6g7h8i9j0k1@b.jp"; 10_000].into_iter());
         assert!(began.elapsed() < std::time::Duration::from_secs(20));
     }
 
@@ -665,7 +965,9 @@ mod tests {
             "\u{9b}1;32m",
             "\u{1b}[31m\u{1b}[K",
         ] {
-            assert_eq!(tidy(&format!("前{code}後")), "前 後", "{code:?}");
+            assert_eq!(redacted(&tidy(&format!("前{code}後"))), "前 後", "{code:?}");
+            assert_eq!(shown(&[(Apart, &format!("前{code}後"))]), ["前 後"]);
+            assert_eq!(cut(&format!("前{code}後"), 9), "前 後");
             for before in ["", "word", "語"] {
                 let hidden = redacted(&tidy(&format!("{before}{code}{key} 後")));
                 let space = if before.is_empty() { "" } else { " " };
@@ -673,7 +975,7 @@ mod tests {
             }
             assert_eq!(
                 redacted(&tidy(&format!("1{code}090-1234-5678"))),
-                format!("1\u{a0}{}", mask_text("電話番号")),
+                format!("1 {}", mask_text("電話番号")),
                 "{code:?}"
             );
         }
@@ -692,10 +994,13 @@ mod tests {
             let text = tidy(&format!(
                 "090-1234-5678{code}4111 1111 1111 1111{code}4111 1111 1111 1111{code}後"
             ));
-            let want = format!("{phone}\u{a0}{card}\u{a0}{card} 後");
+            let want = format!("{phone} {card} {card} 後");
             assert_eq!(redacted(&text), want, "{code:?}");
         }
-        assert_eq!(tidy("1\u{1b}[m2 3\u{0}4 a\u{1b}[m5"), "1\u{a0}2 3 4 a 5");
+        assert_eq!(
+            redacted(&tidy("1\u{1b}[m2 3\u{0}4 a\u{1b}[m5")),
+            "1 2 3 4 a 5"
+        );
     }
 
     /// 逃がしの終わりに見える文字が鍵や番号の頭なら、落とさない（落とすと、残りが鍵に見えなくなる）。
@@ -741,17 +1046,17 @@ mod tests {
             ("a\u{1b}[", "a ["),
             ("a\u{1b}[31", "a [31"),
             ("a\u{1b}[31。", "a [31。"),
-            ("a\u{1b}[1  q", "a [1 q"),
+            ("a\u{1b}[1-q", "a [1-q"),
             ("a\u{1b}(", "a ("),
-            ("a\u{1b}(03)1", "a (03)1"),
-            ("a\u{1b}(03", "a (03"),
+            ("a\u{1b}(03)1", "a 3)1"),
+            ("a\u{1b}(03", "a 3"),
             ("a\u{1b}語", "a 語"),
             ("a\u{1b}Error", "a rror"),
             ("a\u{1b}Take", "a Take"),
             ("[31m と (B と [0K", "[31m と (B と [0K"),
             ("配列[m] 1\u{7}2", "配列[m] 1 2"),
         ] {
-            assert_eq!(tidy(text), want, "{text:?}");
+            assert_eq!(redacted(&tidy(text)), want, "{text:?}");
         }
         // 終わりのない逃がしが並んでも、手間取らない。
         let began = std::time::Instant::now();
@@ -776,11 +1081,11 @@ mod tests {
         for (text, want) in [
             (
                 "マイナンバー\u{1b}(1234 5678 9018)",
-                format!("マイナンバー ({my_number})"),
+                format!("マイナンバー {my_number})"),
             ),
             (
                 "マイナンバー\u{1b})123456789018 後",
-                format!("マイナンバー ){my_number} 後"),
+                format!("マイナンバー {my_number} 後"),
             ),
             (
                 "個人番号\u{1b}7234 5678 9015 後",
@@ -793,7 +1098,7 @@ mod tests {
             ("03\u{1b}(1234)5678 後", format!("{phone} 後")),
             (
                 "a\u{1b}(4070 9854 2220 8925",
-                format!("a ({}", mask_text("カード番号")),
+                format!("a {}", mask_text("カード番号")),
             ),
             ("a\u{1b}(03)1234-5678", format!("a {phone}")),
             ("a\u{1b}(0(03)1234-5678", format!("a {phone}")),
@@ -816,17 +1121,14 @@ mod tests {
             ("taro.y\u{1b}[0m\u{1b}(B@corp.co.jp", mail.clone()),
             ("taro.y@\u{1b}[1mcorp.co.jp", mail.clone()),
             ("090-1234-5678\u{1b}[0m@corp.co.jp", mail.clone()),
-            ("\u{1b}[h@mail.kaisha.jp", format!("[{mail}")),
-            ("a \u{1b}[0m\u{1b}[h@mail.kaisha.jp", format!("a [{mail}")),
+            ("\u{1b}[h@mail.kaisha.jp", mail.clone()),
+            ("a \u{1b}[0m\u{1b}[h@mail.kaisha.jp", format!("a {mail}")),
             ("a \u{1b}7@mail.kaisha.jp", format!("a {mail}")),
-            (
-                "taro@corp.co.jp\u{1b}[0m@kaisha.co.jp",
-                format!("{mail} [{mail}"),
-            ),
+            ("taro@corp.co.jp\u{1b}[0m@kaisha.co.jp", mail.clone()),
             // URL の `//user@host` は、詰めると伏せない形になる。
             (
                 "https://taro\u{1b}[0m@corp.co.jp",
-                format!("https://taro [{mail}"),
+                format!("https://taro {mail}"),
             ),
             // メールでないものは、今までどおり逃がしを落とす。
             ("npm i\u{1b}[36m@types/node", "npm i @types/node".to_owned()),
@@ -847,11 +1149,178 @@ mod tests {
         assert!(began.elapsed() < std::time::Duration::from_secs(20));
     }
 
+    /// 逃がしとタグの境目が、鍵・番号・メールの途中で重なっても伏せる。逃がしの終わりに見えた文字が値の頭でも伏せる（#1637）。
+    #[test]
+    fn terminal_codes_beside_tags_do_not_show_the_rest() {
+        let key = key();
+        let secret = mask_text("GitHub のトークン");
+        let slack = mask_text("Slack のトークン");
+        let (mail, phone) = (mask_text("メールアドレス"), mask_text("電話番号"));
+        for (pieces, want) in [
+            (
+                vec![
+                    (Apart, "03-1234-"),
+                    (Joined, "5678\u{1b}[0m"),
+                    (Joined, "abc"),
+                ],
+                format!("{phone}abc"),
+            ),
+            (
+                vec![
+                    (Apart, "abc"),
+                    (Joined, "\u{1b}[0m03-1234-"),
+                    (Joined, "5678"),
+                ],
+                format!("abc{phone}"),
+            ),
+            (
+                vec![(Apart, "\u{1b}[xoxb"), (Joined, "-123456789012-abcdef")],
+                slack.clone(),
+            ),
+            (
+                vec![(Apart, "\u{1b}(0"), (Joined, "3)1234-5678 後")],
+                format!("{phone} 後"),
+            ),
+            (
+                vec![(Apart, "-\u{1b}(090"), (Joined, "-50"), (Joined, "38-3850")],
+                format!("- {phone}"),
+            ),
+            (
+                vec![(Apart, "\u{1b}(t@corp."), (Joined, "co.jp")],
+                mail.clone(),
+            ),
+            (
+                vec![(Apart, "\u{1b}[t"), (Joined, "@corp.co.jp")],
+                mail.clone(),
+            ),
+            (
+                vec![(Apart, "taro.y\u{1b}[0m@corp"), (Joined, ".co.jp 後")],
+                format!("{mail} 後"),
+            ),
+            // 鍵のあとの逃がしが文の端にあっても、続きは伏せる。
+            (
+                vec![(Apart, "KEY\u{1b}"), (Joined, "8AKIAAKIA")],
+                secret.clone(),
+            ),
+            // 色の境目は、ボタンの端と同じに、隣の語を残す。
+            (
+                vec![(Apart, "KEY\u{1b}[0mabc"), (Control, "Copy")],
+                format!("{secret} abcCopy"),
+            ),
+            (
+                vec![(Apart, "tanaka@corp.jp\u{1b}[0mEdit")],
+                format!("{mail} Edit"),
+            ),
+            // 近くに逃がしがあっても、日付は伏せない。
+            (
+                vec![
+                    (Apart, "\u{1b}[1m09"),
+                    (Joined, "10"),
+                    (Joined, "11"),
+                    (Joined, "12"),
+                    (Joined, "13\u{1b}[0m"),
+                ],
+                "0910111213".to_owned(),
+            ),
+            // 前の鍵の続きに見える文字（`ghp`）が、次の割れた鍵の頭。
+            (
+                vec![
+                    (Apart, "7"),
+                    (Joined, "KEY"),
+                    (Joined, "ghp_a1B2"),
+                    (Joined, "c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8 後"),
+                ],
+                format!("7{secret} 後"),
+            ),
+        ] {
+            let pieces: Vec<(Edge, String)> = pieces
+                .into_iter()
+                .map(|(edge, text)| (edge, tidy(&text.replace("KEY", &key))))
+                .collect();
+            let pieces: Vec<(Edge, &str)> = pieces.iter().map(|(e, t)| (*e, &**t)).collect();
+            assert_eq!(shown(&pieces).concat(), want, "{pieces:?}");
+        }
+    }
+
+    /// 同じ形の鍵が続いて割れているとき、ボタンの端で切った鍵の中から始まる鍵も、終わりまで伏せる。
+    #[test]
+    fn a_token_inside_a_cut_token_is_hidden() {
+        let first = ["xoxb-", "UGTOzyHpnLleNY"].concat();
+        let second = ["xoxb-", "vIlKxga"].concat();
+        let pieces = [
+            (Joined, &*first),
+            (Line, &*second),
+            (Control, "fgBR"),
+            (Joined, "GHN 後"),
+        ];
+        assert_eq!(
+            shown(&pieces).concat(),
+            format!("{} 後", mask_text("Slack のトークン"))
+        );
+    }
+
+    /// 1つの語の中で、伏せたもののすぐ隣にある番号や鍵も伏せる（#1637）。
+    #[test]
+    fn words_beside_hidden_ones_are_hidden() {
+        let (secret, aws) = (
+            mask_text("GitHub のトークン"),
+            ["AKIA", "ABCDEFGHIJ123456"].concat(),
+        );
+        let slack = ["xoxb-", "123456789012"].concat();
+        let (phone, mail) = (mask_text("電話番号"), mask_text("メールアドレス"));
+        let card = mask_text("カード番号");
+        for (text, want) in [
+            ("a@corp.jp:03-1234-5678", format!("{mail}:{phone}")),
+            (
+                "taro@corp.co.jp.AWStaro@corp.co.jp",
+                format!("{mail}{}{mail}", mask_text("AWS のアクセスキー")),
+            ),
+            ("語4111 1111 1111 1111%41 後", format!("語{card}%41 後")),
+            (
+                "xoxb-1234\u{1b}[31mabcdef-4111 1111 1111 1111",
+                format!("{} {card}", mask_text("Slack のトークン")),
+            ),
+            ("\u{1b}[32mKEY\u{1b}[0m 後", format!("{secret} 後")),
+            (
+                "SPLIT\u{1b}7J1234567LSLACK-abcdef 後",
+                format!(
+                    "{} {} 後",
+                    mask_text("AWS のアクセスキー"),
+                    mask_text("Slack のトークン")
+                ),
+            ),
+            ("KEY\u{1b}(AWSSLACK-abcdef 後", format!("{secret} 後")),
+            // 鍵にメールの名前がつながって、ホストのすぐ隣も伏字になるもの。
+            (
+                "=3DKEY%0A@corp.co.jp.03-1234-5678",
+                format!("=3D{secret}{mail}.{phone}"),
+            ),
+            (
+                "=3DSLACKtaro@corp.co.jp.03-1234-5678",
+                format!("=3D{}{mail}.{phone}", mask_text("Slack のトークン")),
+            ),
+            (
+                "a-b@corp.co.jp.KEY@kaisha.co.jp",
+                format!("{mail}{secret}{mail}"),
+            ),
+        ] {
+            let text = tidy(
+                &text
+                    .replace("KEY", &key())
+                    .replace("AWS", &aws)
+                    .replace("SLACK", &slack)
+                    .replace("SPLIT", &aws[..13]),
+            );
+            assert_eq!(hide_words(text.split(' ')), want, "{text:?}");
+        }
+    }
+
     #[test]
     fn a_word_at_the_cut_is_dropped() {
         assert_eq!(clip("短い", 5), "短い");
         assert_eq!(clip("前の文 ghp_a1B2c3", 9), "前の文 …");
         assert_eq!(clip("あいうえお", 3), "あいう…");
         assert_eq!(tidy(" a\u{200b}b\n\tc "), "ab c");
+        assert_eq!(tidy(" \u{1b}\n\u{1b}"), "");
     }
 }

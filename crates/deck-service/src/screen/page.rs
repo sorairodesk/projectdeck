@@ -24,8 +24,7 @@ use serde_json::{Value, json};
 use super::browser::{Browser, CALL_WAIT, Nest, Order};
 use super::exit::{Denied, told};
 use super::list::{LINE_MAX, Line, NAME_MAX, READ_MAX, Tree, lines};
-use super::text::{clip, cut, hide_words, tidy};
-use crate::redact::redacted;
+use super::text::{clip, cut, hide_words, redacted, tidy};
 
 /// 1回の返事の長さの上限（文字数）。
 const TEXT_MAX: usize = 12_000;

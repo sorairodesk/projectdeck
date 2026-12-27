@@ -47,16 +47,6 @@ struct Secret {
     chars: fn(char) -> bool,
 }
 
-impl Secret {
-    /// `text` の頭がこの形なら、その長さ。
-    fn len_at(&self, text: &str) -> Option<usize> {
-        let rest = text.strip_prefix(self.prefix)?;
-        // 続く文字は ASCII だけなので、文字数とバイト数は同じ。
-        let run = rest.chars().take_while(|c| (self.chars)(*c)).count();
-        (run >= self.min).then_some(self.prefix.len() + run)
-    }
-}
-
 fn alnum(c: char) -> bool {
     c.is_ascii_alphanumeric()
 }
@@ -201,7 +191,7 @@ fn key_header(text: &str, from: usize) -> Option<usize> {
 }
 
 /// 秘密鍵の範囲。終わりの行がなければ文の終わりまで。
-fn key_ranges(text: &str) -> Vec<Range<usize>> {
+pub(crate) fn key_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut from = 0;
     while let Some(at) = key_header(text, from) {
@@ -258,48 +248,66 @@ fn key_ranges_from_each_header(text: &str) -> Vec<Range<usize>> {
 
 /// トークンの形の範囲と種類。
 fn token_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
-    token_ranges_by_index(text)
-        .into_iter()
-        .map(|(range, index)| (range, SECRETS[index].name))
-        .collect()
+    token_ranges_at(text, &[], |range| range)
 }
 
 /// トークンの形の範囲と、[`SECRETS`] の添字。
 fn token_ranges_by_index(text: &str) -> Vec<(Range<usize>, usize)> {
+    tokens(text, &[], |range| range)
+}
+
+/// トークンの形の範囲のうち、`trim` が返す伏せる分と、種類。`heads`（頭の順）から始まるものは、前が語の途中でも見る。
+pub(crate) fn token_ranges_at(
+    text: &str,
+    heads: &[usize],
+    trim: impl Fn(Range<usize>) -> Range<usize>,
+) -> Vec<(Range<usize>, &'static str)> {
+    let named = |(range, index): (_, usize)| (range, SECRETS[index].name);
+    tokens(text, heads, trim).into_iter().map(named).collect()
+}
+
+fn tokens(
+    text: &str,
+    heads: &[usize],
+    trim: impl Fn(Range<usize>) -> Range<usize>,
+) -> Vec<(Range<usize>, usize)> {
     let mut ranges = Vec::new();
     for (index, secret) in SECRETS.iter().enumerate() {
-        let mut done = 0;
+        // 前に見つけたトークンの、値の文字の終わりと、伏せた分の終わり。
+        let (mut end, mut done) = (0, 0);
         for (at, _) in text.match_indices(secret.prefix) {
-            // 前に見つけた範囲の中から始まるものは、同じ所で終わる。1つずつ見直すと、同じ頭が並ぶ長い文で
-            // 時間がかかる。
-            if at < done || mid_word(&text[..at]) {
+            let value = at + secret.prefix.len();
+            // 先頭の文字が前のトークンに収まるものは、同じ所で終わる。1つずつ見直すと、同じ頭が並ぶ長い文で時間が
+            // かかるので、値の文字を数え直さず、前に伏せた分に最低の長さまで収まるものは見ない。
+            let inside = value <= end;
+            if inside && (done == end || value + secret.min <= done)
+                || heads.binary_search(&at).is_err() && mid_word(&text[..at])
+            {
                 continue;
             }
-            if let Some(len) = secret.len_at(&text[at..]) {
-                done = at + len;
-                ranges.push((at..done, index));
+            if !inside {
+                let run = text[value..].chars().take_while(|c| (secret.chars)(*c));
+                end = value + run.count();
+            }
+            if value + secret.min <= end {
+                let range = trim(at..end);
+                done = range.end;
+                ranges.push((range, index));
             }
         }
     }
     ranges
 }
 
-/// `text` の頭がトークンなら、その長さ・これだけあればトークンとみなす長さ・種類（前の文字は見ない）。
-pub(crate) fn token_at_start(text: &str) -> Option<(usize, usize, &'static str)> {
-    SECRETS.iter().find_map(|secret| {
-        let len = secret.len_at(text)?;
-        Some((len, secret.prefix.len() + secret.min, secret.name))
-    })
+/// `text` の頭がトークンの先頭の文字なら、トークンとみなす長さ。
+pub(crate) fn token_enough(text: &str) -> Option<usize> {
+    let secret = SECRETS.iter().find(|s| text.starts_with(s.prefix))?;
+    Some(secret.prefix.len() + secret.min)
 }
 
 /// `before` の続きが語の途中か（トークンの頭とはみなさない）。
 fn mid_word(before: &str) -> bool {
     before.ends_with(|c: char| c.is_ascii_alphanumeric()) && !after_escape(before)
-}
-
-/// `text` の頭が、トークンの先頭の文字（`ghp_` など）か。続きの長さは見ない。
-pub(crate) fn starts_like_token(text: &str) -> bool {
-    SECRETS.iter().any(|secret| text.starts_with(secret.prefix))
 }
 
 /// `before` の終わりが逃がしの書き方か。続く文字は、語の途中ではなく頭（#829・#920・#1637）。どれも終わりから決まった
@@ -642,33 +650,6 @@ fn phone_from(
     })
 }
 
-/// `text` の頭が、国内の電話番号・カード番号・マイナンバー（前の語は見ない）のどれかか。
-pub(crate) fn number_at_start(text: &str) -> bool {
-    phone_from(text, 0, 0, "", true).is_some()
-        || card_at(text, 0).is_some()
-        || my_number_shape(text, 0).is_some()
-}
-
-/// `text` の頭が、前に名前があればメールアドレスとして伏せる `@ホスト` か（`@types/node` などは違う）。
-pub(crate) fn mail_host_at_start(text: &str) -> bool {
-    let host = |c: &char| email_label(*c) || matches!(c, '@' | '.');
-    let host: usize = text.chars().take_while(host).map(char::len_utf8).sum();
-    // ホストのあとの2文字（`:` とパスの頭）までで決まる。
-    let end = text[host..].char_indices().nth(2);
-    let end = end.map_or(text.len(), |(at, _)| host + at);
-    text.starts_with('@')
-        && email_ranges(&format!("a{}", &text[..end]))
-            .first()
-            .is_some_and(|(range, _)| range.start == 0)
-}
-
-/// `text` の終わりが、メールアドレスの名前になりうるか（`a@b.jp` の `b.jp` や、URL の `//user` は違う）。
-pub(crate) fn ends_like_mail_name(text: &str) -> bool {
-    let before = text.trim_end_matches(email_local);
-    let name = text[before.len()..].trim_start_matches('.');
-    !name.is_empty() && !before.ends_with('@') && !before.ends_with("//")
-}
-
 /// `at`（`(` か `（`）から始まる、市外局番をかっこに入れた電話番号の終わり。
 fn phone_paren_at(text: &str, at: usize) -> Option<usize> {
     let from = at + text[at..].chars().next()?.len_utf8();
@@ -823,13 +804,9 @@ fn my_number_word_before(text: &str, at: usize) -> bool {
     MY_NUMBER_WORDS.iter().any(|word| before.contains(word))
 }
 
-/// `at` から始まるマイナンバーの終わり。直前に「マイナンバー」「個人番号」があるものだけ。
+/// `at` から始まるマイナンバーの終わり。12 桁（4桁ずつ区切ってもよい）で検査用の数字が合い、直前に
+/// 「マイナンバー」「個人番号」があるものだけ。
 fn my_number_at(text: &str, at: usize) -> Option<usize> {
-    my_number_shape(text, at).filter(|_| my_number_word_before(text, at))
-}
-
-/// `at` から始まるマイナンバーの形の終わり。12 桁（4桁ずつ区切ってもよい）で検査用の数字が合うもの。
-fn my_number_shape(text: &str, at: usize) -> Option<usize> {
     let groups = read_groups(text, at, card_separator, 1, 4);
     let k = if groups.first()?.digits.len() == 12 {
         1
@@ -843,7 +820,8 @@ fn my_number_shape(text: &str, at: usize) -> Option<usize> {
         && !cuts_a_run(&groups, k)
         && my_number_check(&digits_of(text, taken))
         && !number_before(text, at, wide)
-        && !number_after(text, end, wide))
+        && !number_after(text, end, wide)
+        && my_number_word_before(text, at))
     .then_some(end)
 }
 
@@ -1001,28 +979,46 @@ fn without_overlaps(
     kept
 }
 
-/// 個人情報の形の範囲のうち、秘密（頭の順に並び、重なりのない `secrets`）の外の分。URL の `user:token@host` だけは、
-/// メールアドレスと数えず、ホストを残す（[`url_user`]）。鍵に逃がしや `-` を挟んでメールがつながると、鍵までが1つの
-/// 名前に見えるので、重なるものをまるごと除くとメールが残る（#1637）。
-fn personal_outside(
+/// 個人情報の形の範囲と種類（重なりは除かない）。URL の `user:token@host` だけは、メールアドレスと数えず、ホストを残す
+/// （[`url_user`]）。`secrets` は、同じ文の秘密の範囲。
+pub(crate) fn personal_shapes(
     text: &str,
     secrets: &[(Range<usize>, &'static str)],
 ) -> Vec<(Range<usize>, &'static str)> {
+    let secrets = without_overlaps(secrets.to_vec());
+    let mut shapes = pii_ranges(text);
+    shapes.retain(|(range, kind)| {
+        *kind != EMAIL
+            || !secrets_in(&secrets, range).any(|secret| {
+                text[secret.end..].starts_with('@') && url_user(&text[..secret.start])
+            })
+    });
+    shapes
+}
+
+/// `secrets`（頭の順に並び、重なりがない）のうち、`range` に重なるもの。
+fn secrets_in<'a>(
+    secrets: &'a [(Range<usize>, &'static str)],
+    range: &Range<usize>,
+) -> impl Iterator<Item = &'a Range<usize>> {
+    let (start, end) = (range.start, range.end);
+    let first = secrets.partition_point(|(secret, _)| secret.end <= start);
+    secrets[first..]
+        .iter()
+        .map(|(secret, _)| secret)
+        .take_while(move |secret| secret.start < end)
+}
+
+/// `personal` のうち、`secrets`（頭の順に並び、重なりがない）の外の分。鍵に逃がしや `-` を挟んでメールがつながると、
+/// 鍵までが1つの名前に見えるので、重なるものをまるごと除くとメールが残る（#1637）。
+fn outside_secrets(
+    personal: Vec<(Range<usize>, &'static str)>,
+    secrets: &[(Range<usize>, &'static str)],
+) -> Vec<(Range<usize>, &'static str)> {
     let mut outside = Vec::new();
-    for (range, kind) in pii_ranges(text) {
-        let first = secrets.partition_point(|(secret, _)| secret.end <= range.start);
-        let inside = secrets[first..]
-            .iter()
-            .map(|(secret, _)| secret)
-            .take_while(|secret| secret.start < range.end);
-        let url = |secret: &Range<usize>| {
-            text[secret.end..].starts_with('@') && url_user(&text[..secret.start])
-        };
-        if kind == EMAIL && inside.clone().any(url) {
-            continue;
-        }
+    for (range, kind) in personal {
         let mut from = range.start;
-        for secret in inside {
+        for secret in secrets_in(secrets, &range) {
             if from < secret.start {
                 outside.push((from..secret.start, kind));
             }
@@ -1035,8 +1031,19 @@ fn personal_outside(
     outside
 }
 
+/// 見つけた形を合わせて、伏せる範囲にする。どれかの形に入る文字は、どれも伏せる（ほかの形に重なるからと捨てると、
+/// はみ出た分が残る。#1637）。種類は、秘密の分は秘密、ほかは前から始まるもの。頭の順で、重なりはない。
+pub(crate) fn combined(
+    secrets: Vec<(Range<usize>, &'static str)>,
+    personal: Vec<(Range<usize>, &'static str)>,
+) -> Vec<(Range<usize>, &'static str)> {
+    let mut shapes = without_overlaps(secrets);
+    shapes.extend(outside_secrets(personal, &shapes));
+    without_overlaps(shapes)
+}
+
 /// `before` のすぐあとが、URL の `//` と `@` の間（名前か、`名前:` のあと）か。`//` と `:` は、逃がした形も見る。
-fn url_user(before: &str) -> bool {
+pub(crate) fn url_user(before: &str) -> bool {
     /// 名前の長さの上限（`//` も含む）。
     const NAME_MAX: usize = 64;
     let before = last_chars(before, NAME_MAX);
@@ -1051,22 +1058,21 @@ fn url_user(before: &str) -> bool {
     })
 }
 
-/// 秘密（秘密鍵とトークン）の範囲と種類を、重なりをまとめて頭の順に返す。
+/// 秘密（秘密鍵とトークン）の範囲と種類（重なりは除かない）。
 fn secret_shapes(text: &str) -> Vec<(Range<usize>, &'static str)> {
     let mut secrets: Vec<(Range<usize>, &'static str)> = key_ranges(text)
         .into_iter()
         .map(|range| (range, PRIVATE_KEY))
         .collect();
     secrets.extend(token_ranges(text));
-    without_overlaps(secrets)
+    secrets
 }
 
-/// 伏せる形の範囲と種類を、重なりをまとめて頭の順に返す。秘密に重なる個人情報の形は、秘密の外の分だけにする
-/// （[`personal_outside`]）。
-pub(crate) fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
-    let mut shapes = secret_shapes(text);
-    shapes.extend(personal_outside(text, &shapes));
-    without_overlaps(shapes)
+/// 伏せる形の範囲と種類を、重なりをまとめて頭の順に返す（[`combined`]）。
+fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+    let secrets = secret_shapes(text);
+    let personal = personal_shapes(text, &secrets);
+    combined(secrets, personal)
 }
 
 /// 文の中に秘密の形があれば、その種類を返す（値は返さない）。秘密鍵を先に見て、なければ表の順に見る。
@@ -1327,7 +1333,10 @@ fn across(tail: &str, head: &str, fresh: usize) -> Found {
     }
     let joined = format!("{tail}{head}");
     let cut = tail.len();
-    let shapes = |text: &str| personal_outside(text, &secret_shapes(text));
+    let shapes = |text: &str| {
+        let secrets = without_overlaps(secret_shapes(text));
+        outside_secrets(personal_shapes(text, &secrets), &secrets)
+    };
     let in_tail = shapes(tail);
     let (ahead, across): (Vec<_>, Vec<_>) = shapes(&joined)
         .into_iter()
@@ -1640,7 +1649,8 @@ impl DeltaTails {
             .iter()
             .map(|(range, shape)| (range.clone(), secret_name(*shape)))
             .collect();
-        for (range, kind) in personal_outside(&joined, &without_overlaps(shapes)) {
+        let shapes = without_overlaps(shapes);
+        for (range, kind) in outside_secrets(personal_shapes(&joined, &shapes), &shapes) {
             if range.start >= cut && range.start < hold {
                 masks.push((range.start..range.end.min(hold), kind, range.start));
             }
