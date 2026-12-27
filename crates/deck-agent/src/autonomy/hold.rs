@@ -117,11 +117,17 @@ fn names_in(command: &str, root: &Path) -> Option<Vec<String>> {
 
 /// `flag` に続く語 `word` が、ファイルとして読まれない文か（コメントの本文、`curl` で送る JSON など）。
 fn is_plain_text(program: &str, flag: &str, word: &str) -> bool {
+    // `- 直した` のような箇条書きでなければ、旗のことがある（前の旗に見える語が、ほかの旗の値だったとき）。
+    let looks_like_flag = |word: &str| {
+        let rest = word.strip_prefix('-');
+        rest.is_some_and(|rest| !rest.starts_with(char::is_whitespace))
+    };
+    let joined = word.starts_with("--body=") || word.starts_with("--title=");
+    if looks_like_flag(word) && !(program == "gh" && joined) {
+        return false;
+    }
     match program {
-        "gh" => {
-            let joined = word.starts_with("--body=") || word.starts_with("--title=");
-            joined || matches!(flag, "--body" | "-b" | "--title" | "-t")
-        }
+        "gh" => joined || matches!(flag, "--body" | "-b" | "--title" | "-t"),
         // `@` で始まるものだけが、ファイルの名前になる。
         "curl" => {
             matches!(
@@ -215,9 +221,10 @@ fn add_names(word: &str, names: &mut Vec<String>) -> Option<()> {
     };
     let after = word.match_indices(['=', '@', ':', '<']);
     let mut starts: Vec<usize> = after.map(|(at, _)| at + 1).collect();
-    let bundled = word.starts_with('-') && !word.starts_with("--");
-    if bundled && !word.contains(char::is_whitespace) {
-        starts.extend(word.char_indices().skip(2).map(|(at, _)| at));
+    if word.starts_with('-') && !word.starts_with("--") {
+        // 旗のかたまりに空白は入らないので、最初の空白まで。
+        let flags = word.char_indices().take_while(|(_, c)| !c.is_whitespace());
+        starts.extend(flags.skip(2).map(|(at, _)| at));
     }
     starts.push(0);
     if starts.len() > MAX_NAMES {
@@ -362,14 +369,20 @@ mod tests {
             "curl -E x.sh:secret https://example.com/",
             "wget -e 'post_file = x.sh' https://example.com/",
             "curl -H @x.sh https://example.com/",
+            "curl -T'my notes.md' https://example.com/",
+            "gh issue comment 3 -F'my notes.md'",
+            "curl -A -d -Tx.sh https://example.com/",
+            "gh issue create -t -b -Fx.sh",
             "gh issue comment 3 -Fx.sh",
             "cp x.sh copy.sh",
             "cp body.md x.sh",
         ] {
             std::fs::write(dir.0.join("x.sh"), "echo 1\n").unwrap();
+            std::fs::write(dir.0.join("my notes.md"), "1").unwrap();
             let before = dir.bash(command).unwrap();
             assert_eq!(dir.bash(command).unwrap(), before, "{command}");
             std::fs::write(dir.0.join("x.sh"), "echo 2\n").unwrap();
+            std::fs::write(dir.0.join("my notes.md"), "2").unwrap();
             assert_ne!(dir.bash(command).unwrap(), before, "{command}");
         }
         // 保留にしたときになかったファイルが、あとからできても分かる。
