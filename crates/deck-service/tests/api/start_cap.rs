@@ -7,7 +7,7 @@ use crate::common::*;
 use crate::start_queue::*;
 
 /// 企画 `p` の上限を `max` にする。
-fn cap(h: &Harness, max: u32) {
+pub(crate) fn cap(h: &Harness, max: u32) {
     let text = json!({ "projects": [{ "project": "p", "max_running": max }] });
     std::fs::write(h.home.path().join("start-policy.json"), text.to_string()).unwrap();
 }

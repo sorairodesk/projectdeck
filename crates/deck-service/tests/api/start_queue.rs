@@ -23,7 +23,15 @@ pub(crate) async fn open_queue_with(
     devices: Devices,
     idle_stop_secs: Option<u32>,
 ) -> (Harness, Router) {
-    let h = harness_full(MemoryStore::default(), None, true, idle_stop_secs, devices);
+    open_queue_in(MemoryStore::default(), devices, idle_stop_secs).await
+}
+
+pub(crate) async fn open_queue_in(
+    store: impl deck_store::DeckStore + 'static,
+    devices: Devices,
+    idle_stop_secs: Option<u32>,
+) -> (Harness, Router) {
+    let h = harness_full(store, None, true, idle_stop_secs, devices);
     h.service.poll_works().unwrap();
     let create = CreateCoordinatorRequest {
         project: ProjectId("p".into()),

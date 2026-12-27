@@ -6,7 +6,9 @@ use deck_service::Principal;
 
 use crate::common::*;
 use crate::limit_move as moves;
-use crate::start_cap::{auto, priority};
+use crate::limit_resume::{start_issue, two_issues};
+use crate::overnight::night_until;
+use crate::start_cap::{auto, cap, priority};
 use crate::start_queue::*;
 
 fn project() -> ProjectId {
@@ -280,4 +282,172 @@ async fn held_todo_tracks_are_not_reported_as_stalled() {
     settle(&h, 0, 2);
     patrol(&h, 6);
     assert_eq!(stalled(&h).await, 1, "止めていなければ知らせる");
+}
+
+/// 始まらない Todo の知らせは、段の件数に入れない。入れると、その知らせで段が上がったまま、始まらないので閉じない。
+#[tokio::test]
+async fn the_notice_of_unstarted_todo_tracks_does_not_keep_the_stage_up() {
+    let (h, app) = one_slot(None).await;
+    policy(&h, Mode::Enforce, "on");
+    for issue in [1, 2] {
+        priority(&h, issue, Priority::P3).await;
+    }
+    for minutes in [0, 31, 1, 31, 31] {
+        patrol(&h, minutes);
+    }
+    let open = h.state().await.attention;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].id.0.starts_with("stall:todo"), "{}", open[0].id);
+    let counts = |h: &Harness| {
+        let p = h
+            .service
+            .attention_pressure(&Principal::human("local"), &project())
+            .unwrap();
+        (
+            p.metrics.open_count.value,
+            p.metrics.admission_count.value,
+            p.active_stage,
+        )
+    };
+    ask(&h, 0, 1);
+    patrol(&h, 1);
+    assert_eq!(counts(&h), (Some(2), Some(1), Stage::L0));
+    ask(&h, 1, 2);
+    patrol(&h, 1);
+    assert_eq!(counts(&h), (Some(3), Some(2), Stage::L2));
+    assert_eq!(start(&h, &app, 1).await["reason"], "attention");
+    settle(&h, 0, 2);
+    patrol(&h, 1);
+    assert_eq!(counts(&h), (Some(1), Some(0), Stage::L0));
+    assert_eq!(begun(&h, 1), 1);
+}
+
+/// P3 のリファクタが予約した区画を、止めない優先度の作業が待っていれば、リファクタも始める。待つのも P4 なら、どちらも待つ。
+#[tokio::test]
+async fn low_priority_work_that_higher_priority_work_waits_for_is_not_held() {
+    for (behind, goes_on) in [
+        (Some(Priority::P1), true),
+        (None, true),
+        (Some(Priority::P4), false),
+    ] {
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        policy(&h, Mode::Enforce, "on");
+        let mut refactor = card_of(&h.state().await, 10).track;
+        refactor.tags.push(Tag("refactor".into()));
+        refactor.lanes = vec!["tracks".into()];
+        refactor.priority = Some(Priority::P3);
+        refactor.auto_start = Some(AutoStart {
+            prompt: Some("区画を直す".into()),
+            started: None,
+        });
+        let mut work = card_of(&h.state().await, 11).track;
+        work.lanes = vec!["tracks".into()];
+        work.priority = behind;
+        h.emit([refactor, work].map(DeckEvent::TrackUpdated).into());
+        ask(&h, 0, 2);
+        look(&h);
+        assert_eq!(starts(&h, "区画を直す").len(), 0, "だれも待っていない");
+
+        let held = start(&h, &app, 11).await;
+        assert_eq!(held["status"], "waiting", "{held}");
+        assert_eq!(held["holders"][0]["lane"], "tracks", "{held}");
+        look(&h);
+        let begun = starts(&h, "区画を直す").len();
+        assert_eq!(begun, usize::from(goes_on), "{behind:?}");
+    }
+}
+
+/// 自動で始めない設定（上限0件）の企画では、段階で待たせた頼みにも、待っても始まらないと返す。
+#[tokio::test]
+async fn a_held_request_of_a_project_that_never_starts_says_so() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    policy(&h, Mode::Enforce, "on");
+    cap(&h, 0);
+    priority(&h, 10, Priority::P3).await;
+    ask(&h, 0, 2);
+    let held = start(&h, &app, 10).await;
+    assert_eq!(held["reason"], "attention", "{held}");
+    let message = held["message"].as_str().unwrap();
+    assert!(message.contains("待っても始まらない"), "{message}");
+}
+
+/// L3 で止めたことを知らせる文は、上限ではなく、解除する件数を書く。
+#[tokio::test]
+async fn the_hold_notice_names_the_release_count() {
+    let (h, _app) = one_slot(None).await;
+    policy(&h, Mode::Enforce, "on");
+    ask(&h, 0, 10);
+    patrol(&h, 0);
+    assert_eq!(moves::told(&h, "8 件以下になれば"), 1);
+}
+
+/// 同じ Track の別の Issue の頼みを段階で止めるとき、枠切れで止まった会話の続きを、列から外さない。
+#[tokio::test]
+async fn a_held_request_does_not_push_out_work_stopped_by_a_usage_limit() {
+    let (h, app) = moves::deck(moves::TEAM_FIRST).await;
+    policy(&h, Mode::Enforce, "on");
+    let track = two_issues(&h).await;
+    priority(&h, 1, Priority::P3).await;
+    let done = start_issue(&app, &track, 1, "opus").await;
+    let first = SessionId(done["session"].as_str().unwrap().into());
+    moves::stop_by_limit(&h, &first, "t1");
+    assert!(h.service.limit_moved(&first));
+    ask(&h, 0, 2);
+    let arguments = serde_json::json!({
+        "track": track, "repo": "o/r", "issue": 3, "model": "opus", "prompt": "#3 を実装する",
+    });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+    assert!(is_error, "{text}");
+    assert!(text.contains("順番待ちにも入れていない"), "{text}");
+    assert!(h.service.limit_moved(&first));
+    moves::look(&h);
+    assert_eq!(moves::starts(&h).len(), 2, "次のアカウントで続ける");
+}
+
+/// おやすみモードで Deck が許可した bot の頼みは、利用者の許可とは違い、段階で待たせる。
+#[tokio::test]
+async fn a_request_allowed_at_night_by_deck_is_held() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    policy(&h, Mode::Enforce, "on");
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "ask").await;
+    let request = start(&h, &app, 10).await;
+    let asked = AttentionId(request["attention"].as_str().unwrap().into());
+    ask(&h, 0, 10);
+    night_until(&h, h.clock.now().unix_secs() + 8 * 3_600);
+    h.advance(60);
+    look(&h);
+    let open = h.state().await.attention;
+    assert!(open.iter().all(|a| a.id != asked), "Deck が許可した");
+    assert_eq!(begun(&h, 10), 0);
+    let label = badge(&h, 10).await.unwrap();
+    assert!(label.contains("判断待ちが多い"), "{label}");
+}
+
+/// 前の版が上限を変えた企画は、利用者が確かめ直すまで observe と同じに動く。見回りが保存する前の頼みも止めない。
+#[tokio::test]
+async fn a_limit_changed_by_an_older_version_stops_holding_before_the_patrol_saves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let open = async || {
+        let store = SqliteStore::open(location.clone()).unwrap();
+        let devices = Devices::in_memory(Vec::new()).serving(HostId("server".into()), Vec::new());
+        let (h, app) = open_queue_in(store, devices, None).await;
+        monitor(&h, ROOMY);
+        (h, app)
+    };
+    {
+        let (h, app) = open().await;
+        policy(&h, Mode::Enforce, "on");
+        for issue in [1, 2] {
+            priority(&h, issue, Priority::P3).await;
+        }
+        ask(&h, 0, 2);
+        assert_eq!(start(&h, &app, 1).await["reason"], "attention");
+    }
+    crate::pressure::older_version_sets_hold_limit(&location, 6);
+    let (h, app) = open().await;
+    started_session(&start(&h, &app, 2).await);
 }

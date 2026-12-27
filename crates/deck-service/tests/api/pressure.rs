@@ -2057,7 +2057,7 @@ async fn the_entry_refuses_unauthenticated_writes_and_names_the_authenticated_pr
     assert_eq!(principals, ["token", "tailscale:alice@example.com"]);
 }
 
-// ---- #272 修正：止める機能につながるまで、enforce は選べず、GET も止める効果を返さない ----
+// ---- #783：enforce を HTTP で選び、GET が止める理由と解除の条件を返す ----
 
 const POLICY_ROUTE: &str = "PUT /v2/attention-pressure/{project}/policy";
 
@@ -2581,7 +2581,7 @@ async fn save_without_confirmation(
 }
 
 /// 前の版（V41）が旧上限だけを変える。
-fn older_version_sets_hold_limit(location: &StoreLocation, hold: u32) {
+pub(crate) fn older_version_sets_hold_limit(location: &StoreLocation, hold: u32) {
     let mut previous = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
     previous
         .set_attention_limit(&project(), Some((hold, None)), at(T0))

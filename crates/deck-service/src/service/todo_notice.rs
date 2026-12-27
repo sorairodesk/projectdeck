@@ -60,6 +60,7 @@ use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::dot_writes::{adopted_work, starts_without_approval};
+use super::pressure::admission_counts;
 use super::track_leftover::merged_only;
 use super::{
     Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, start_asks,
@@ -277,14 +278,18 @@ pub(super) fn held_projects(state: &StoredState, notices: &TodoNotices) -> Vec<H
         .collect()
 }
 
-/// 止めたことを dot に知らせる本文。
-fn hold_text(open: usize, limit: usize) -> String {
+/// 止めたことを dot に知らせる本文。`release` は、段階（#783）でも止めている企画の、L3 を解く件数。
+fn hold_text(open: usize, limit: usize, release: Option<u32>) -> String {
+    let back = match release {
+        Some(release) => format!("{release} 件以下になれば"),
+        None => format!("{limit} 件を下回れば"),
+    };
     format!(
         "{TODO_NOTICE}この企画の開いている判断待ちが {open} 件あり、上限の {limit} 件に\
          届いたので、Deck は新しい作業の始まり（Todo の Track の知らせと、前の Track を待つ Track の自動の\
          開始）を止めました。利用者が判断待ちを捌くまで、新しい Todo の Track は始めないでください。\
-         今動いている作業はそのまま続けてください。開いている判断待ちが {limit} 件を\
-         下回れば、Deck が知らせを戻します。"
+         今動いている作業はそのまま続けてください。開いている判断待ちが {back}、\
+         Deck が知らせを戻します。"
     )
 }
 
@@ -496,11 +501,14 @@ impl Service {
         let now = self.clock.now();
         let mut waiting = self.waiting_todo(&state);
         // 未解決の件数は1回だけ数え、新ポリシーの段の更新と、旧い開始ゲートの両方で使う。
-        let counts = open_attention_by_project(&state);
+        let open = open_attention_items_by_project(&state);
+        let counts: BTreeMap<ProjectId, usize> = open
+            .iter()
+            .map(|(project, items)| (project.clone(), items.len()))
+            .collect();
         // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。旧い開始ゲートの判定は変えない。
-        self.tick_pressure_locked(&state, &counts, now);
-        let pressure =
-            self.pressure_holds(&state, |project| counts.get(project).copied().unwrap_or(0))?;
+        self.tick_pressure_locked(&state, &admission_counts(&open), now);
+        let pressure = self.pressure_holds(&state)?;
         let limit_of = |project: &ProjectId| hold_limit(&state, project);
         let held: BTreeMap<&ProjectId, usize> = counts
             .iter()
@@ -516,8 +524,8 @@ impl Service {
                 .map(|(track, _)| &track.project),
         );
         // 段階で止める Track は知らせない（#783）。知らせた印は付けないので、減れば次の回に知らせる。
-        for (project, list) in &mut waiting {
-            list.retain(|t| pressure.held(project, t.priority).is_none());
+        for list in waiting.values_mut() {
+            list.retain(|t| pressure.held(t, &state).is_none());
         }
         let queued = lock(&self.start_queue).count_by_dot();
         let go_ahead = self.devices.go_ahead();
@@ -562,7 +570,7 @@ impl Service {
                 sent.push((
                     dot,
                     self.repos_of_project(project),
-                    hold_text(*open, limit_of(project)),
+                    hold_text(*open, limit_of(project), pressure.l3_release(project)),
                 ));
             }
             for (project, list) in &waiting {
@@ -1032,7 +1040,7 @@ mod tests {
 
     #[test]
     fn the_hold_notice_names_the_count_and_the_way_back() {
-        let text = hold_text(12, 10);
+        let text = hold_text(12, 10, None);
         assert!(text.starts_with(TODO_NOTICE), "{text}");
         assert!(text.contains("12 件"), "{text}");
         assert!(text.contains("上限の 10 件"), "{text}");
@@ -1148,7 +1156,7 @@ mod tests {
             at(2),
         );
         assert_eq!((holds[&p].since, holds[&p].limit), (at(1), 3));
-        let text = hold_text(6, 3);
+        let text = hold_text(6, 3, None);
         assert!(text.contains("上限の 3 件"), "{text}");
         assert!(text.contains("3 件を下回れば"), "{text}");
         let text = released_text(2, 3);

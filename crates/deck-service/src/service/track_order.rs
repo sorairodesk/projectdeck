@@ -191,6 +191,26 @@ pub(super) fn pending_auto(track: &Track) -> bool {
         .is_some_and(|auto| auto.started.is_none())
 }
 
+/// `track` の終わりを待っている、採用された自動の開始（いくつか先まで）。Deck が足した区画の待ちも含む。
+pub(super) fn waiting_behind<'s>(track: &'s Track, state: &'s StoredState) -> Vec<&'s Track> {
+    let mut seen: HashSet<&TrackId> = HashSet::from([&track.id]);
+    let mut from = vec![&track.id];
+    let mut behind = Vec::new();
+    while let Some(id) = from.pop() {
+        for next in &state.tracks {
+            if pending_auto(next)
+                && !lane_lock::released(next)
+                && next.after.contains(id)
+                && seen.insert(&next.id)
+            {
+                from.push(&next.id);
+                behind.extend(adopted(next, state).then_some(next));
+            }
+        }
+    }
+    behind
+}
+
 /// 自動の開始を待つ Track が、まだ始める番でないわけ。始めてよければ `None`。採用（[`adopted`]。`approved` は、利用者が
 /// 1件ずつ許可した待ちで、採用を見ない）、前の Track（[`before_done`]）、区画（`lane_lock.rs`）の順に見る。Issue の
 /// ない Track は、採用を見ない（[`plan`] が失敗を残す）。
@@ -624,7 +644,7 @@ impl Service {
         };
         // 失敗が続いて止めている Track も始めない（#1052）。判断待ちが多い企画は、下回った次の回に始める。
         let attention = attention_held(&state).contains_key(&track.project)
-            || self.held_by_pressure(round, &state, &track.project, track.priority)?;
+            || self.held_by_pressure(round, &state, track)?;
         let hold = gate
             .or_else(|| self.track_stopped(id).then_some(StartWait::Failures))
             .or_else(|| attention.then_some(StartWait::Attention));

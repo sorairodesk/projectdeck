@@ -1941,6 +1941,11 @@ pub(super) fn is_start_stall(id: &AttentionId) -> bool {
     parse_id(id).is_some_and(|(kind, _)| kind == StallKind::Start)
 }
 
+/// 始まらない Todo の Track の知らせか。
+pub(super) fn is_todo_stall(id: &AttentionId) -> bool {
+    parse_id(id).is_some_and(|(kind, _)| kind == StallKind::Todo)
+}
+
 /// セッションが紐づいている企画（最初に見つかった紐づけ）。
 fn session_projects(state: &StoredState) -> HashMap<SessionId, ProjectId> {
     let track_projects: HashMap<&TrackId, &ProjectId> =
@@ -2093,8 +2098,8 @@ impl Service {
         let limited = |project: &ProjectId| limited.contains(&coordinator_id(project));
         let held = super::todo_notice::attention_held(&state);
         let held = |project: &ProjectId| held.contains_key(project);
-        let pressure = self.pressure_holds_of(&state)?;
-        let pressed = |track: &Track| pressure.held(&track.project, track.priority).is_some();
+        let pressure = self.pressure_holds(&state)?;
+        let pressed = |track: &Track| pressure.held(track, &state).is_some();
         let moved_at = |id: &SessionId| moved.get(id).copied();
         // クラウドで作業する Track（作業中の列だけを先に読む。見張りの覚えを持ったまま取らないため）。
         let cloud: HashSet<TrackId> = state

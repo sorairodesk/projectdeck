@@ -229,19 +229,18 @@ impl Service {
         Ok(state)
     }
 
-    /// 判断待ちの段階のために、この回は `project` の優先度 `priority` の作業を始めないか（#783）。
+    /// 判断待ちの段階のために、この回は `track` の作業を始めないか（#783）。
     pub(super) fn held_by_pressure(
         &self,
         round: &mut Round,
         state: &StoredState,
-        project: &ProjectId,
-        priority: Option<Priority>,
+        track: &Track,
     ) -> Result<bool, StoreError> {
         let holds = match round.pressure.take() {
             Some(holds) => holds,
-            None => self.pressure_holds_of(state)?,
+            None => self.pressure_holds(state)?,
         };
-        let held = holds.held(project, priority).is_some();
+        let held = holds.held(track, state).is_some();
         round.pressure = Some(holds);
         Ok(held)
     }
