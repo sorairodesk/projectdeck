@@ -240,6 +240,8 @@ impl Service {
             .iter()
             .chain(&closed)
             .filter(|item| is_held_permission(&item.id))
+            // 前の夜までに答えた保留は、今夜断ったものと関係がない。
+            .filter(|item| item.resolved_at.is_none_or(|at| at >= night.since))
             .collect();
         let is_held = |item: &AttentionItem| {
             held.iter().any(|held| {

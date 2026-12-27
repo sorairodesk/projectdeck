@@ -384,6 +384,7 @@ async fn a_later_refusal_takes_back_the_answer() {
     });
     let plain = AttentionId("a-r2".into());
     read::<AttentionItem>(answer(&work.h, &plain, deny, "k2").await).await;
+    assert_eq!(work.lines("あとで、同じ操作を断った").await, 1);
     std::fs::write(work.dir.join("deploy.sh"), "echo 1\n").unwrap();
     work.asks("r3", "bash deploy.sh");
     assert_eq!(work.answer_to("r3"), None);

@@ -659,7 +659,8 @@ impl Service {
                 self.close_held(&held, ALREADY_ALLOWED);
             }
         }
-        self.retire_grants(session, &operation, None);
+        let why = (!allowed).then_some("あとで、同じ操作を断った");
+        self.retire_grants(session, &operation, why);
     }
 
     /// `operation` の、使っていない許可を終わらせる。`why` があれば、全体の流れに1行出す。覚えを消せなければ `false`。

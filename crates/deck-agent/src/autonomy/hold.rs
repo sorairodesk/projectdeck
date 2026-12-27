@@ -20,6 +20,8 @@ use crate::risk::head_branch;
 const MAX_FILE: u64 = 1024 * 1024;
 /// 名前として見る語の数の上限。
 const MAX_NAMES: usize = 256;
+/// 名前になりうる長さの上限（バイト。Linux の道の上限）。
+const MAX_NAME_LEN: usize = 4096;
 
 /// `root` で動く操作の場の印。`None` は、保留にできない操作。
 pub fn hold_scene(tool: &str, input: &Value, root: &Path) -> Option<String> {
@@ -103,11 +105,32 @@ fn names_in(command: &str, root: &Path) -> Option<Vec<String>> {
         if !posts && (words.iter().any(|word| names_git(word)) || !allowed(simple, &words, root)) {
             return None;
         }
-        for word in words {
-            names.extend(names_of(word));
+        for (at, word) in words.iter().enumerate() {
+            let flag = at.checked_sub(1).map_or("", |before| words[before]);
+            if !is_plain_text(words[0], flag, word) {
+                add_names(word, &mut names)?;
+            }
         }
     }
-    (!simples.is_empty() && names.len() <= MAX_NAMES).then_some(names)
+    (!simples.is_empty()).then_some(names)
+}
+
+/// `flag` に続く語 `word` が、ファイルとして読まれない文か（コメントの本文、`curl` で送る JSON など）。
+fn is_plain_text(program: &str, flag: &str, word: &str) -> bool {
+    match program {
+        "gh" => {
+            let joined = word.starts_with("--body=") || word.starts_with("--title=");
+            joined || matches!(flag, "--body" | "-b" | "--title" | "-t")
+        }
+        // `@` で始まるものだけが、ファイルの名前になる。
+        "curl" => {
+            matches!(
+                flag,
+                "-d" | "--data" | "--data-raw" | "--json" | "-H" | "--header"
+            ) && !word.starts_with('@')
+        }
+        _ => false,
+    }
 }
 
 /// `gh` のうち、入力だけで書くものが決まるもの。「最後のコメント」は、保留の間に別のものになり得る。
@@ -146,14 +169,16 @@ fn allowed(simple: &Simple, words: &[&str], root: &Path) -> bool {
         "bash" | "sh" | "python" | "python3" | "node" => {
             !verb.starts_with('-') && !verb.is_empty() && is_script(&root.join(verb))
         }
-        // 自分で名前を開く書き方（`{a,b}`・`[a-z]`）と、1つの語にいくつもの名前を書く形
-        // （`f=@a;type=…`・`f=<a`）は、中身を見るファイルが決まらない。
+        // 自分で名前を開く書き方（`{a,b}`・`[a-z]`）、1つの語にいくつもの名前を書く形（`f=@a;type=…`・`f=<a`）、
+        // 名前をさらに引用符で囲む形（`f=@"a"`）は、中身を見るファイルが決まらない。
         "curl" | "wget" => {
-            let opens = |word: &&str| {
-                word.contains([';', ',', '<', '{', '['])
-                    || word.to_ascii_lowercase().contains("file:")
+            let opens = |at: usize| {
+                let word = words[at];
+                word.to_ascii_lowercase().contains("file:")
+                    || (word.contains([';', ',', '<', '{', '[', '"', '\\'])
+                        && !is_plain_text(program, words[at - 1], word))
             };
-            !rest.is_empty() && !rest.iter().any(opens)
+            !rest.is_empty() && !(1..words.len()).any(opens)
         }
         "mkdir" | "touch" | "cp" | "mv" | "rm" | "chmod" => !rest.is_empty(),
         script => !simple.words[0].quoted && script.contains('/') && is_script_in(root, script),
@@ -174,31 +199,41 @@ fn is_script_in(root: &Path, script: &str) -> bool {
     is_script(&path) && path.canonicalize().is_ok_and(|real| real.starts_with(root))
 }
 
-/// 語から、ファイルの名前かもしれない所を取り出す：語の全体、`=`・`@`・`:`・`<` のあと、`-` 1つの旗の2文字目より
-/// 後ろのどこからでも。`;`・`,`・`[` の前で切ったものも。
-fn names_of(word: &str) -> Vec<String> {
-    let mut names = Vec::new();
+/// 語 `word` から、ファイルの名前かもしれない所を `names` に足す：語の全体、`=`・`@`・`:`・`<` のあと、旗と名前を
+/// まとめて書いた語（`-sTx`）の2文字目より後ろのどこからでも。`;`・`,`・`[`・`:` の前で切ったものも。多すぎて
+/// 確かめきれなければ `None`。
+fn add_names(word: &str, names: &mut Vec<String>) -> Option<()> {
     let mut push = |name: &str| {
-        // 改行のあるもの（コメントの本文など）は、名前でない。
-        let plain = !name.contains(['\0', '\n']);
-        if !name.is_empty() && plain && !names.iter().any(|known| known == name) {
-            names.push(name.to_string());
+        let name = name.trim();
+        // 長すぎるものと、改行のあるもの（コメントの本文など）は、名前でない。
+        let plain = name.len() <= MAX_NAME_LEN && !name.contains(['\0', '\n']);
+        if name.is_empty() || !plain || names.iter().any(|known| known == name) {
+            return Some(());
         }
+        names.push(name.to_string());
+        (names.len() <= MAX_NAMES).then_some(())
     };
-    let mut starts = vec![word];
-    for (at, _) in word.match_indices(['=', '@', ':', '<']) {
-        starts.push(&word[at + 1..]);
+    let after = word.match_indices(['=', '@', ':', '<']);
+    let mut starts: Vec<usize> = after.map(|(at, _)| at + 1).collect();
+    let bundled = word.starts_with('-') && !word.starts_with("--");
+    if bundled && !word.contains(char::is_whitespace) {
+        starts.extend(word.char_indices().skip(2).map(|(at, _)| at));
     }
-    if word.starts_with('-') && !word.starts_with("--") {
-        starts.extend(word.char_indices().skip(2).map(|(at, _)| &word[at..]));
+    starts.push(0);
+    if starts.len() > MAX_NAMES {
+        return None;
     }
     for start in starts {
-        push(start);
-        for (at, _) in start.match_indices([';', ',', '[']) {
-            push(&start[..at]);
+        let rest = &word[start..];
+        push(rest)?;
+        for (at, _) in rest.match_indices([';', ',', '[', ':']) {
+            if at > MAX_NAME_LEN {
+                break;
+            }
+            push(&rest[..at])?;
         }
     }
-    names
+    Some(())
 }
 
 #[cfg(test)]
@@ -250,6 +285,9 @@ mod tests {
             "gh pr comment 3 --body done",
             "curl -d@body.md https://example.com/",
             "rm body.md",
+            "gh pr comment 3 --body '- Fixed the bug.'",
+            "gh pr comment 3 --body 'sub, x を直した。sub: も見た'",
+            "curl -H 'Accept: a,b' -d '{\"a\": [1, 2]}' https://example.com/",
         ] {
             assert!(dir.bash(command).is_some(), "{command}");
         }
@@ -294,6 +332,8 @@ mod tests {
             "curl -T 'body.[m]d' https://example.com/",
             "curl file://localhost/body.md -o copy",
             "curl FILE:///etc/hosts",
+            "curl -F 'f=@\"body.md\"' https://example.com/",
+            "curl -d '{\"a\":1}' -T '{x.sh,body.md}' https://example.com/",
             "./node_modules/.bin/tool deploy",
             "node node_modules/tool/cli.js",
         ] {
@@ -316,6 +356,12 @@ mod tests {
             "pip install file:./x.sh",
             "pip install 'x.sh[extra]'",
             "pip install -rx.sh",
+            "pip install 'x.sh ; python_version > 3'",
+            "curl -F 'f=@ x.sh' https://example.com/",
+            "curl -F 'f=@x.sh ' https://example.com/",
+            "curl -E x.sh:secret https://example.com/",
+            "wget -e 'post_file = x.sh' https://example.com/",
+            "curl -H @x.sh https://example.com/",
             "gh issue comment 3 -Fx.sh",
             "cp x.sh copy.sh",
             "cp body.md x.sh",
@@ -337,6 +383,23 @@ mod tests {
         let before = dir.bash("npm install x").unwrap();
         std::fs::write(dir.0.join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
         assert_ne!(dir.bash("npm install x").unwrap(), before);
+    }
+
+    /// 判定は `runtime` のロックを持ったまま行うので、長い語でもすぐ終わる。
+    #[test]
+    fn a_long_word_is_decided_at_once() {
+        let dir = Dir::new("long");
+        let pairs = "\"a\":\"b=c@d\",".repeat(1_300);
+        let began = std::time::Instant::now();
+        assert!(dir.bash(&format!("./x.sh '{{{pairs}}}'")).is_none());
+        assert!(
+            dir.bash(&format!("./x.sh -{}", "a".repeat(19_000)))
+                .is_none()
+        );
+        // 本文は名前として見ないので、長くても保留にできる。
+        let comment = format!("gh issue comment 3 --body '{{{pairs}}}'");
+        assert!(dir.bash(&comment).is_some());
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
     }
 
     #[test]
