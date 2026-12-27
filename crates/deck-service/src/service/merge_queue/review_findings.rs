@@ -2,7 +2,8 @@
 //! `<data_dir>/review-findings.jsonl` に1行（JSON）で残し、差し戻しの指摘には後で結果を足す。
 //!
 //! - 判断（`"type": "verdict"`）：レビュー担当を呼んだときだけ（決まった検査の差し戻しと、前の判断の
-//!   引き継ぎは数えない）。誰の判断か（モデル・指示の版・足した AI の構成、`reviewer`）と、通したか、
+//!   引き継ぎは数えない）。誰の判断か（モデル・指示の版・足した AI の構成、`reviewer`）と、
+//!   だれが書いた PR か（実行役とモデル、`author`、#851）、通したか、
 //!   当たった項目（`kind`）、再現があったか、理由、読んだ差分の指紋（`diff`）を残す。
 //! - 結果（`"type": "outcome"`）：
 //!   - 差し戻した PR の次の head の判断が出たとき、差分の指紋が変わっていれば `adopted`（直した）、
@@ -17,7 +18,7 @@
 //! AI のレビューが直しにつながったかを、レビューの後にファイルが変わったかで測る方法
 //! （arXiv 2508.18771）を、差分全体の指紋で簡単にしたもの。レビュー担当ごとの採点表は次の段で作る。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -70,6 +71,9 @@ pub(crate) enum FindingLine {
         head: String,
         /// レビュー担当（モデルと指示の版、足した AI の構成）。
         reviewer: String,
+        /// PR を書いた作業の実行役とモデル（#851）。分からなければ省く。前の版の行にはない。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
         pass: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
@@ -286,6 +290,8 @@ pub(crate) fn reverted_prs(title: &str, body: &str, own: u32) -> Vec<u32> {
 pub(crate) struct Judged<'a> {
     pub review: &'a PrReview,
     pub reviewer: Option<&'a str>,
+    /// PR を書いた作業の実行役とモデル（[`Service::pr_author`]）。
+    pub author: Option<&'a str>,
     pub verdict: &'a deck_agent::PrVerdict,
     pub diff: Option<&'a str>,
 }
@@ -295,6 +301,31 @@ impl Service {
         if let Err(error) = lock(&self.review_findings).write(lines) {
             eprintln!("deck-service: レビューの当たり外れの記録を書けない: {error}");
         }
+    }
+
+    /// PR を書いた作業の実行役とモデル（#851）。PR につながる Track の作業セッションの、最後の起動の記録から取る。違うものが
+    /// 2つ以上あれば、どれが書いたかは分からないので、全部をつなぐ。起動の記録のモデルは `opus` のような別名のことがあり、
+    /// 起こし直すと変わるので、解いた名前（[`SessionProvenance::last_model`]）を先に使う。記録がないか読めなければ `None`。
+    pub(super) fn pr_author(&self, pr: &GitHubItem) -> Option<String> {
+        let found = self.pr_provenance(pr.clone());
+        let found = found
+            .map_err(|error| {
+                eprintln!("deck-service: PR を書いた作業を読めない: {}", error.message)
+            })
+            .ok()?;
+        let sessions = found.tracks.into_iter().flat_map(|track| track.sessions);
+        let authors: BTreeSet<String> = sessions
+            .filter_map(|session| {
+                let last = session.launches.last()?;
+                let model = session.last_model.as_deref().or(last.model.as_deref());
+                Some(match model {
+                    Some(model) => format!("{} {model}", last.executor),
+                    None => last.executor.clone(),
+                })
+            })
+            .collect();
+        let authors: Vec<String> = authors.into_iter().collect();
+        (!authors.is_empty()).then(|| authors.join(" と "))
     }
 
     /// レビューの判断が出たときに呼ぶ。前の差し戻しの結果を決め、レビュー担当の判断なら記録する。
@@ -338,6 +369,7 @@ impl Service {
                 pr,
                 head: review.head_sha.clone(),
                 reviewer: reviewer.to_string(),
+                author: judged.author.map(str::to_string),
                 pass: verdict.pass,
                 kind: verdict.kind.clone(),
                 repro: !verdict.pass && verdict.reason.contains("\n\n再現:\n"),
@@ -430,6 +462,7 @@ mod tests {
             pr,
             head: format!("h-{review}"),
             reviewer: "fake".into(),
+            author: None,
             pass,
             kind: None,
             repro: false,

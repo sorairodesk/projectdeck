@@ -296,7 +296,7 @@ deck-cli search-stats [--surface find|vault|palette|terminal] [--days 30]  # 日
 deck-cli review-scores [--project <企画のID>] [--days 30]  # 日数は既定 30、上限 365
 ```
 
-`GET /v2/review-scores` を読み、レビュー担当（モデル・指示の版・足した AI の構成）ごとの的中率と見落とし率を出します。数え方は [GitHub との連携](github.md#レビュー担当ごとの採点表servicemerge_queuereview_scoresrs) にあります。このコマンドには `--json` はありません。
+`GET /v2/review-scores` を読み、レビュー担当（モデル・指示の版・足した AI の構成）ごとの的中率と見落とし率を出します。PR を書いた側（実行役とモデル）が分かる判断があれば、その内訳も担当の下に並べます。数え方は [GitHub との連携](github.md#レビュー担当ごとの採点表servicemerge_queuereview_scoresrs) にあります。このコマンドには `--json` はありません。
 
 ## 書き出し（export）
 
