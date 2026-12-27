@@ -487,7 +487,7 @@ const LIST_LIMITED: &str = "GitHub の利用制限で、キューの PR を確�
 const AUTO_MERGE_LIMITED: &str = "GitHub の利用制限で外せず、自動マージは有効なまま";
 const AUTO_MERGE_WAITS: &str =
     "外す操作の結果を待っていて、最後に見たときは、自動マージは有効なまま";
-const UNCHECKED: &str = "止めたか Deck を起動した直後で、まだ PR を確かめていない";
+const UNCHECKED: &str = "見直しを始めたところで、まだ PR を確かめていない";
 
 /// 停止中に外したものに出た文。
 fn withdrawn(h: &Harness) -> Vec<String> {

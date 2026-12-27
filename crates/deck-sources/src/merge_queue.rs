@@ -1279,13 +1279,14 @@ mod tests {
             (limited, "", true),
             ("GraphQL: API rate limit exceeded", "", true),
             (
-                "gh: You have exceeded a secondary rate limit. Please wait a few minutes",
+                "gh: You have exceeded a secondary rate limit. Please wait a few minutes (HTTP 200)",
                 "",
                 true,
             ),
             // ほかの失敗も混ざるか、利用制限と言い切っていなければ、結果は分からない。
             (limited, mixed, false),
             ("gh: API rate limit exceeded (HTTP 502)", "", false),
+            ("gh: Something went wrong (HTTP 200)", "", false),
             ("gh: could not check the rate limit: EOF", "", false),
             (
                 "gh: Something went wrong while executing your query",

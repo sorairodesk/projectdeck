@@ -280,13 +280,13 @@ pub struct BotNotWithdrawnView {
     pub detail: String,
     /// 起き得ることと、確実に止める手段。
     pub note: String,
-    /// いつから済んでいないか。止めたか起動した直後で、これから確かめるだけなら付かない。
+    /// いつから済んでいないか。見直しを始めたところで、これから確かめるだけなら付かない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<Timestamp>,
 }
 
 impl BotNotWithdrawnView {
-    /// 止めたか起動した直後で、最初の見直しがまだなだけか。何も失敗していない。
+    /// 見直しを始めたところで、最初の見直しがまだなだけか。何も失敗していない。
     pub fn not_checked_yet(&self) -> bool {
         self.since.is_none()
     }

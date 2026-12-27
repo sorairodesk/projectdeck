@@ -2504,6 +2504,37 @@ fn mark_ready_is_tracked_in_the_issuance_ledger_and_unknown_results_stay_open() 
 }
 
 #[test]
+fn a_refused_ready_is_asked_less_often_and_does_not_hold_other_prs() {
+    let h = reviewing(true);
+    h.open_pr(1);
+    {
+        let mut repo = h.github.repo.lock().unwrap();
+        repo.prs.get_mut(&1).unwrap().state = PrState::Draft;
+        repo.ready_error = Some(SourceError::Refused("API rate limit exceeded".into()));
+    }
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.tick();
+    h.open_pr(2);
+    let asked = || h.writes().iter().filter(|w| *w == "ready #1").count();
+    assert_eq!(asked(), 1);
+    for _ in 0..120 {
+        h.wait(30);
+        h.tick();
+    }
+    // 1時間のあいだ、4分・8分・16分・32分とあけて頼み直す。後ろの PR は、待たずにキューに入る。
+    assert!((3..=6).contains(&asked()), "{:?}", h.writes());
+    assert!(h.writes().contains(&"label #2 queue".into()));
+    // 上限が戻れば、次に頼んだときに Ready になる。
+    h.github.repo.lock().unwrap().ready_error = None;
+    for _ in 0..120 {
+        h.wait(30);
+        h.tick();
+    }
+    assert!(h.writes().contains(&"label #1 queue".into()));
+}
+
+#[test]
 fn mark_ready_is_not_sent_to_a_protected_repo() {
     let h = reviewing(true);
     h.open_pr(1);

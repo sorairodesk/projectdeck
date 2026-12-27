@@ -221,14 +221,17 @@ pub(crate) fn write_failure(output: &CommandOutput, what: &str) -> SourceError {
         return SourceError::Unauthorized(message);
     }
     match http_status(&output.stderr) {
+        // 短い間の使いすぎは、HTTP 200 の応答で断られることもある。
+        None | Some(200)
+            if graphql_errors(&output.stdout).is_empty() && rate_limit_said(&output.stderr) =>
+        {
+            SourceError::Refused(message)
+        }
         Some(408) => SourceError::Failed(message),
         Some(400..=499) => SourceError::Refused(message),
         Some(_) => SourceError::Failed(message),
         None if NOT_CONNECTED.iter().any(|t| output.stderr.contains(t)) => {
             SourceError::Unavailable(message)
-        }
-        None if graphql_errors(&output.stdout).is_empty() && rate_limit_said(&output.stderr) => {
-            SourceError::Refused(message)
         }
         None if graphql_refused(&output.stdout) => SourceError::Refused(message),
         None => SourceError::Failed(message),
@@ -248,7 +251,7 @@ pub(crate) fn http_status(stderr: &str) -> Option<u16> {
     stderr[at + 5..].get(..3)?.parse().ok()
 }
 
-/// GitHub が利用制限で断ったときの文か（1時間の上限と、短い間の使いすぎ）。GraphQL では HTTP の番号が付かない。
+/// GitHub が利用制限で断ったときの文か（1時間の上限と、短い間の使いすぎ）。GraphQL では、HTTP の番号が付かないか 200 になる。
 /// GitHub は要求を受け付ける前に断るので、書き込みは反映されない。`rate limit` と書いてあるだけの文は含めない。
 fn rate_limit_said(text: &str) -> bool {
     let text = text.to_ascii_lowercase();

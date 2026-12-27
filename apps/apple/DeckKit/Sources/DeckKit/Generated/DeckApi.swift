@@ -1950,7 +1950,7 @@ public struct BotNotWithdrawnView: Codable, Sendable, Equatable, Hashable {
 	public let detail: String
 	/// 起き得ることと、確実に止める手段。
 	public let note: String
-	/// いつから済んでいないか。止めたか起動した直後で、これから確かめるだけなら付かない。
+	/// いつから済んでいないか。見直しを始めたところで、これから確かめるだけなら付かない。
 	public let since: Date?
 
 	public init(repo: String, pr: UInt32?, detail: String, note: String, since: Date?) {
