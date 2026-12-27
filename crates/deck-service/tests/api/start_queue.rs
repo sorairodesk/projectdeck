@@ -2049,3 +2049,31 @@ async fn a_wait_dropped_by_asking_again_is_told() {
     assert!(failed);
     assert_eq!(dropped_lines(&h).await.len(), 1, "待っていなかった");
 }
+
+/// 作業中の Track の続きが順番待ちにあれば、カードは「セッションがない」と赤くしない。待つのをやめたら、また出す
+/// （#1594）。
+#[tokio::test]
+async fn a_queued_track_in_progress_is_not_shown_as_left() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    let path = format!("/v2/tracks/{}", track_id(&h, 2).await);
+    let put = async |column, key: &str| {
+        let change = UpdateTrackRequest {
+            column: Some(column),
+            ..track_change(key)
+        };
+        read::<Track>(h.post(&path, &change).await).await;
+    };
+    let agent = async || card_of(&h.state().await, 2).display.agent.label;
+    put(Column::InProgress, "wip").await;
+    assert_eq!(agent().await, "Agent 未着手");
+    assert!(badge(&h, 2).await.unwrap().contains("待ち"));
+
+    put(Column::Idea, "back").await;
+    h.service.start_ready_tracks().unwrap();
+    put(Column::InProgress, "again").await;
+    let left = "作業中だが、この作業に紐づいたセッションがない";
+    assert_eq!(agent().await, left);
+}
