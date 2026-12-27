@@ -35,7 +35,7 @@ const ENTRY = {
   updated_at: "2026-12-24T00:00:00Z",
   message: "キューに入れた",
 };
-const OUT_ASK = "#41 を外すと、自動では入らなくなります。戻すときは「キューに入れる」を押します。";
+const OUT_ASK = "#41 を外すと、今の変更は自動では入りません。新しい push があると、また入ることがあります。止めておくなら、GitHub で hold ラベルを付けます。";
 const IN_ASK = "#41 を入れると、検査が通ったときに、マージキューの merge 先に merge されます。";
 
 async function main() {
@@ -50,8 +50,9 @@ async function main() {
   const base = `http://127.0.0.1:${web.address().port}`;
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
-  /// 看板を開き、#12 のカードの操作を出す。`queue` はキューの件（`null` ならなし）、`refuse` は外すのを断る回数。
-  async function open({ mobile = false, theme = "dark", queue = ENTRY, refuse = 0 } = {}) {
+  /// 看板を開き、#12 のカードの操作を出す。`queue` はキューの件（`null` ならなし）、`refuse` は外すのを断る回数、`slow` は外す
+  /// 返事までの間（ミリ秒）。
+  async function open({ mobile = false, theme = "dark", queue = ENTRY, refuse = 0, slow = 0 } = {}) {
     const now = { queue, refuse };
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
@@ -79,6 +80,7 @@ async function main() {
     await page.route(/\/v2\/merge-queue(\/[^/]+\/remove)?$/, async (route) => {
       const { pathname } = new URL(route.request().url());
       sent.push(pathname);
+      await new Promise((done) => setTimeout(done, slow));
       if (pathname.endsWith("/remove") && now.refuse > 0) {
         now.refuse -= 1;
         return route.fulfill({ status: 409, json: { kind: "conflict", message: "GitHub が断った" } });
@@ -174,6 +176,8 @@ async function main() {
       await at.card.getByText(OUT_ASK, { exact: true }).waitFor();
       const focused = (name) => at.button(name).evaluate((el) => el === document.activeElement);
       assert.ok(await focused("やめる"), "確かめを開いたら焦点が消えた");
+      const described = await at.button("やめる").evaluate((el) => document.getElementById(el.getAttribute("aria-describedby"))?.textContent);
+      assert.equal(described, OUT_ASK, "確かめの文が読み上げに結ばれていない");
       await at.page.keyboard.press("Shift+Tab");
       assert.ok(await focused("外す"));
       await at.page.keyboard.press("Enter");
@@ -190,6 +194,21 @@ async function main() {
       await at.button("キューから外す").dblclick();
       await at.page.waitForTimeout(500);
       assert.deepEqual(at.sent, [], "確かめを飛ばして外した");
+      assert.deepEqual(at.errors, []);
+    },
+    async "返事を待つ間に押しても、送るのは1回で、焦点も残る"() {
+      const at = await open({ slow: 1_000 });
+      await at.show();
+      await at.button("キューから外す").click();
+      const go = at.button("外す");
+      await go.click();
+      await at.card.locator('.queue-move button[aria-disabled="true"]').first().waitFor();
+      // Playwright は aria-disabled のボタンが使えるようになるのを待つので、押した出来事を直に送る。
+      await go.dispatchEvent("click");
+      await at.button("やめる").dispatchEvent("click");
+      assert.ok(await go.evaluate((el) => el === document.activeElement || el.parentElement.contains(document.activeElement)), "送っている間に焦点が消えた");
+      await go.waitFor({ state: "detached" });
+      assert.deepEqual(at.sent, ["/v2/merge-queue/mq1/remove"]);
       assert.deepEqual(at.errors, []);
     },
     async "merge 済みと、同じ番号の別のリポジトリでは出ない"() {
