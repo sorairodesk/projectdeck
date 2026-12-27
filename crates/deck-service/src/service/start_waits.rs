@@ -46,7 +46,7 @@ pub(super) struct Wait {
     pub(super) since: Timestamp,
     pub(super) reason: StartWait,
     /// 今のわけになった時刻。
-    reason_since: Timestamp,
+    pub(super) reason_since: Timestamp,
     /// 企画の上限で待つときの、その上限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cap: Option<u32>,

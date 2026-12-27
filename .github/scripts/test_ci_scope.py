@@ -52,8 +52,8 @@ class Decide(unittest.TestCase):
         self.assertEqual(crates("crates/deck-pick/src/lib.rs"), ["deck-pick", "deck-web"])
         self.assertEqual(crates("crates/deck-store/tests/audit.rs"), ["deck-eval", "deck-service", "deck-store"])
         self.assertEqual(crates("crates/deck-entry/src/lib.rs", "crates/deck-cli/src/main.rs"), ["deck-cli", "deck-entry"])
-        # deck-api には、deck-entry のほかの全部が依存する。
-        self.assertEqual(crates("crates/deck-api/src/lib.rs"), sorted(set(BACK) - {"deck-entry"}))
+        # deck-api には、deck-entry と deck-box のほかの全部が依存する。
+        self.assertEqual(crates("crates/deck-api/src/lib.rs"), sorted(set(BACK) - {"deck-entry", "deck-box"}))
 
     def test_quiet_files_run_nothing(self):
         self.assertEqual(crates("docs/github.md", "README.md", "apps/apple/Shared/App.swift", ".github/labeler.yml"), [])
@@ -79,14 +79,15 @@ class Decide(unittest.TestCase):
     def test_jobs_follow_the_crates(self):
         def jobs(*files):
             out = decide(list(files), BACK).outputs()
-            return [key for key in ("rust", "orca", "explanation", "wasm", "audit") if out[key] == "true"]
+            return [key for key in ("rust", "orca", "explanation", "wasm", "sandbox", "audit") if out[key] == "true"]
 
         self.assertEqual(jobs("docs/a.md"), [])
         self.assertEqual(jobs("crates/deck-web/src/lib.rs"), ["rust", "wasm"])
+        self.assertEqual(jobs("crates/deck-box/src/lib.rs"), ["rust", "sandbox"])
         self.assertEqual(jobs("crates/deck-service/src/lib.rs"), ["rust", "explanation"])
         self.assertEqual(jobs("crates/deck-sources/src/lib.rs"), ["rust", "orca", "explanation"])
         self.assertEqual(jobs("crates/deck-cli/src/main.rs"), ["rust"])
-        self.assertEqual(jobs("Cargo.lock"), ["rust", "orca", "explanation", "wasm", "audit"])
+        self.assertEqual(jobs("Cargo.lock"), ["rust", "orca", "explanation", "wasm", "sandbox", "audit"])
 
     def test_outputs(self):
         out = decide(["crates/deck-pick/src/lib.rs"], BACK).outputs()
@@ -167,7 +168,7 @@ class Wiring(unittest.TestCase):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         job = re.search(r"\n  test:\n(.*?)\n  \w[\w-]*:\n", text, re.S).group(1)
         needs = [n.strip() for n in re.search(r"needs: \[(.*)\]", job).group(1).split(",")]
-        self.assertGreaterEqual(set(needs), {"scope", "clippy", "unit-tests", "orca", "decision-explanation-feature"})
+        self.assertGreaterEqual(set(needs), {"scope", "clippy", "unit-tests", "orca", "decision-explanation-feature", "sandbox"})
         self.assertIn("if: ${{ always() }}", job)
         self.assertIn("SCOPE: ${{ needs.scope.result }}", job)
         for name in needs[1:]:

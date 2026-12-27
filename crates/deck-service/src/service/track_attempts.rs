@@ -608,7 +608,7 @@ impl Service {
                 && (in_motion(session)
                     || lock(&self.dot_workers).is_interrupted(id)
                     || self.limit_move_unsent(id)
-                    || self.limit_waits(id))
+                    || self.limit_will_resume(state, id))
             {
                 going.push(format!("作業のセッション（ID {id}）"));
             }

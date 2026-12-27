@@ -292,7 +292,7 @@ fn check_key(host: &HostId, dir: &str) -> String {
 }
 
 /// 企画で決まる ID の頭（`:` で終わる）。企画ごとに開いているものは1つ。
-fn ask_head(project: &ProjectId) -> String {
+pub(super) fn ask_head(project: &ProjectId) -> String {
     format!("{ACCOUNT_ASK_PREFIX}{}:", project.0)
 }
 
