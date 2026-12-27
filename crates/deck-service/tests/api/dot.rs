@@ -3415,6 +3415,7 @@ async fn timed_out_and_cancelled_checks_are_named_in_the_failure_notice() {
         "<failed_checks>clippy\nlint\ntest</failed_checks>",
         "通すために、テストや検査を消す・無効にする・飛ばす・対象から外すこと",
         "外だと確かめられたときの1回だけ",
+        "merge 先だけでも落ちるものは、外に数えます",
     ] {
         assert!(told[0].contains(part), "{part}: {}", told[0]);
     }
@@ -4104,7 +4105,7 @@ async fn queue_failures_are_not_sent_after_a_fix_stop() {
         "{stopped:?}"
     );
     assert!(
-        stopped[0].contains("merge 先の新しい変更と合わせて落ちたものは、外に数えず"),
+        stopped[0].contains("merge 先だけなら通り、この PR と合わせると落ちるものは、外に数えず"),
         "{stopped:?}"
     );
 
