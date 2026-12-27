@@ -500,6 +500,7 @@ impl Service {
             reason,
         };
         let ids = tracks_of(&state, session);
+        let mut stopped = Vec::new();
         let mut attempts = lock(&self.track_attempts);
         for track in state.tracks.iter().filter(|t| ids.contains(&t.id)) {
             if track.archived_at.is_some() || track.column == Column::Done {
@@ -512,8 +513,13 @@ impl Service {
                     "deck-service: {} は作業の失敗が{}回続いたので、自動のやり直しを止める",
                     track.id, entry.count
                 );
+                stopped.push(track);
             }
             attempts.save();
+        }
+        drop(attempts);
+        for track in stopped {
+            self.take_back_leftover_notice(track);
         }
     }
 
@@ -608,7 +614,7 @@ impl Service {
                 && (in_motion(session)
                     || lock(&self.dot_workers).is_interrupted(id)
                     || self.limit_move_unsent(id)
-                    || self.limit_waits(id))
+                    || self.limit_will_resume(state, id))
             {
                 going.push(format!("作業のセッション（ID {id}）"));
             }
@@ -656,9 +662,9 @@ impl Service {
                 attempts.save();
             }
             for (id, entry) in &attempts.file.tracks {
-                // 外した企画の分は、聞くのも答えを読むのも、足し直すまで待つ（#419）。
+                // 使っていない企画（外したものなど）の分は、聞くのも答えを読むのも、また使うまで待つ（#419）。
                 let paused = (state.tracks.iter())
-                    .any(|t| &t.id == id && self.is_project_removed(&t.project));
+                    .any(|t| &t.id == id && !self.is_project_in_use(&t.project));
                 let Some(stop) = entry.stop.as_ref().filter(|_| !paused) else {
                     continue;
                 };
@@ -730,6 +736,7 @@ impl Service {
         };
         if resumes && let Some(dot) = self.project_dot_origin(&track.project) {
             // もう進むものを bot にも頼むと、同じ作業が2つ動く（#1593）。
+            self.take_fix_answers_now(state);
             let going = self.going_on(state, track);
             let next = match going.is_empty() {
                 false => format!(

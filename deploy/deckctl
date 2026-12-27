@@ -27,6 +27,7 @@
 #   backups/                切り替えの直前に取った保存先の写し
 #   backups/daily/          deckctl backup の写し（DECK_BACKUP_DIR で変えられる）
 #   backups/.staging/       deckctl backup が保存先を DECK_BACKUP_DIR へ写す前に置く一時の置き場所
+#   backups/last.json       deckctl backup の最後の結果と、最後に成功した時刻（deckctl status に出す）
 #   backups/audit.jsonl     deckctl backup の整合性の監査の結果（1日1行の JSON、新しい 400 行を残す）
 #
 # 環境変数:
@@ -70,7 +71,9 @@ PREFLIGHT_SKIP="${DECK_PREFLIGHT_SKIP:-backups reports attachments ui-picks chat
 ctl() { "${SYSTEMCTL[@]}" "$@" 9>&-; }
 
 say() { printf 'deckctl: %s\n' "$*"; }
-die() { printf 'deckctl: %s\n' "$*" >&2; exit 1; }
+# 断ったわけは DIED にも残す（backup の失敗の知らせに使う）。
+DIED=""
+die() { DIED="$*"; printf 'deckctl: %s\n' "$*" >&2; exit 1; }
 
 check_version_name() {
     [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "版の名前は英数字と . _ - だけにする: $1"
@@ -357,6 +360,78 @@ print(int((floor or db.execute("PRAGMA user_version").fetchone())[0]))
 PY
 }
 
+# 書きかけの記録（<保存先>-journal）が残った保存先は、読むだけでは開けない（SQLite が先に巻き戻すため）。どの版も
+# 動いていないと確かめてから、読み書きで1回開いて巻き戻させる（#1895）。形の移行は当てない。確かめられなければ
+# 触らずに、わけを出して 1 を返す。
+#
+# 切り替え（cmd_switch）だけが行う。SETTLES は、空なら行わない、unlocked なら切り替えのロックを一時的に取って
+# 行う、locked ならもう取っている。確かめたあとに版が起きても、SQLite のロックがあるので、同時に書くことはない。
+SETTLES=""
+settle_store() { # <保存先>
+    [ -n "$SETTLES" ] && torn_store "$1" || return 1
+    # trap（recover）の中では、引数のない return は trap の前の終わり方を返すので使わない。
+    if [ "$SETTLES" = locked ]; then settle_now "$1" && return 0 || return 1; fi
+    (
+        exec 9>"$DECK_HOME/.lock"
+        flock -n 9 || { say "書きかけの記録を巻き戻さない: ほかの deckctl が切り替えかバックアップをしている"; exit 1; }
+        settle_now "$1"
+    )
+}
+
+torn_store() { # <保存先>  書きかけの記録が残っているか
+    [ -s "$(readlink -f "$1")-journal" ]
+}
+
+settle_now() { # <保存先>
+    local dir unit state holders db
+    for dir in "$DECK_HOME"/releases/*/; do
+        dir="${dir%/}"
+        unit="deck-service@${dir##*/}.service"
+        # 止まっていれば inactive か failed。起動に失敗してやり直しを待っている間（activating）は、動いているとみなす。
+        state="$(ctl is-active "$unit" 2>/dev/null || true)"
+        case "$state" in
+            inactive | failed) ;;
+            "") say "書きかけの記録を巻き戻さない: ${dir##*/} が動いているかを確かめられない"; return 1 ;;
+            *) say "書きかけの記録を巻き戻さない: ${dir##*/} が動いている（$state）。画面が開けるなら少し待って、開けないなら止めてから、やり直す"; return 1 ;;
+        esac
+    done
+    db="$(readlink -f "$1")"
+    # 入口の外の版や手で起こしたものは、ユニットからは分からない。保存先を開いているプロセスを探す（data_dir は
+    # 持ち主だけが入れるので、ほかの利用者のプロセスは見ない）。
+    holders="$(python3 -I - "$db" <<'PY'
+import os, sys
+db = sys.argv[1]
+names = {db + end for end in ("", "-journal", "-wal", "-shm")}
+found = []
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        continue
+    for fd in fds:
+        try:
+            held = os.readlink(f"/proc/{pid}/fd/{fd}") in names
+        except OSError:  # 見ている間に閉じた
+            continue
+        if held:
+            found.append(pid)
+            break
+print(" ".join(found))
+PY
+)" || { say "書きかけの記録を巻き戻さない: 保存先を開いているプロセスを調べられない"; return 1; }
+    if [ -n "$holders" ]; then
+        say "書きかけの記録を巻き戻さない: 保存先を開いているプロセスがある（$holders）。止めてからやり直す"
+        return 1
+    fi
+    python3 -I - "$db" <<'PY' || { say "書きかけの記録を巻き戻せなかった: $db"; return 1; }
+import pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=rw", uri=True, timeout=10)
+db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+db.close()
+PY
+    say "保存先に書きかけの記録が残っていたので、どの版も動いていないと確かめて巻き戻した"
+}
+
 # その版が読める保存先の版。版を置くとき（install）に書く。書いていない版は、書くようになる前の版とみなす。
 UNRECORDED_READS=41
 release_reads() { # <版>
@@ -376,8 +451,9 @@ STORE_FLOOR=""
 store_readable_by() { # <版> <保存先>
     local reads
     STORE_FLOOR=""
-    STORE_FLOOR="$(store_floor "$2")" || {
+    STORE_FLOOR="$(store_floor "$2")" || { settle_store "$2" && STORE_FLOOR="$(store_floor "$2")"; } || {
         STORE_REFUSAL="保存先を読める版を確かめられない: $2"
+        if torn_store "$2"; then STORE_REFUSAL+="（書きかけの記録が残っている）"; fi
         return 1
     }
     reads="$(release_reads "$1")"
@@ -633,6 +709,7 @@ detach_if_inside_service() { # <コマンド> <引数…>
         ${DECK_SWITCH_DRAIN_MINUTES:+--setenv=DECK_SWITCH_DRAIN_MINUTES="$DECK_SWITCH_DRAIN_MINUTES"} \
         ${DECK_AUTO_PAUSE_MINUTES:+--setenv=DECK_AUTO_PAUSE_MINUTES="$DECK_AUTO_PAUSE_MINUTES"} \
         ${DECK_AUTO_DRAIN_POLL:+--setenv=DECK_AUTO_DRAIN_POLL="$DECK_AUTO_DRAIN_POLL"} \
+        ${DECK_HEALTH_SECS:+--setenv=DECK_HEALTH_SECS="$DECK_HEALTH_SECS"} \
         -- "$(readlink -f "$0")" "$@" >/dev/null
     say "Deck の中から呼ばれたので、別のユニット $unit で動かした。進み具合: journalctl --user -u $unit -f"
     if [ "$1" = switch ]; then
@@ -772,6 +849,7 @@ cmd_switch() {
     fi
     data="$(config_field "$source" data_dir)"
     db="$data/deck.sqlite3"
+    SETTLES=unlocked
     [ "$running" = "$version" ] || check_store "$version" "$running" "$db"
     local drained=0 from
     # deckctl auto が呼ぶときは、auto が見た版から替わっていないかを見る。
@@ -831,6 +909,7 @@ cmd_switch() {
     else
         take_lock
     fi
+    SETTLES=locked
     # 待っている間に、手の rollback などで版が替わっていれば、上書きしない。
     current="$(active_field version)"
     [ "$current" = "$version" ] && { say "もう $version で動いている"; return 0; }
@@ -932,6 +1011,7 @@ cmd_status() {
         ! store_readable_by "$previous" "$(config_field "$(release_dir "$current")/config.json" data_dir)/deck.sqlite3"; then
         say "今は $previous へ戻せない: $STORE_REFUSAL"
     fi
+    say "バックアップ: $(backup_last status)"
     if [ -f "$DECK_HOME/entry.json" ]; then
         local entry_api
         entry_api="$(python3 -I -c 'import json,sys; print(next((l["bind"] for l in json.load(open(sys.argv[1]))["listen"] if l["target"]=="api"), ""))' "$DECK_HOME/entry.json")"
@@ -959,15 +1039,21 @@ cmd_health() {
 # 読むロックを持ち続け、サービスの書き込みを待たせるため。
 # 切り替えのロックは、今の版を読んで保存先を一時の置き場所に写す間だけ持つ。そのあとの写し・確かめ・
 # 片付けは、ロックの間に選んだ deck-store-admin で、ロックを放してから行う（切り替えを長く待たせない）。
+#
+# 終わり方は backups/last.json に残して deckctl status に出し、失敗したら ntfy で知らせる（#1519）。
 BACKUP_RUN=""
+# 今している段（失敗の知らせに使う）。終わりまで進んだら空にする。
+BACKUP_AT=""
 cmd_backup() {
     [ $# -eq 0 ] || die "使い方: deckctl backup"
+    # 写しにはトークンなどが入ることがあるので、持ち主だけが読めるように作る。
+    umask 077
+    BACKUP_AT="始める前の確かめ"
+    trap backup_end EXIT
     local dest keep staging current rel admin config data staged placed
     dest="${DECK_BACKUP_DIR:-$DECK_HOME/backups/daily}"
     keep="${DECK_BACKUP_KEEP:-14}"
     [[ "$keep" =~ ^[1-9][0-9]*$ ]] || die "DECK_BACKUP_KEEP は 1 以上の数にする: $keep"
-    # 写しにはトークンなどが入ることがあるので、持ち主だけが読めるように作る。
-    umask 077
     # 切り替えの途中に写すと、止めた版の道具で新しい形の保存先を読むことがあるので、切り替えと重ねない。
     # 今の版を読む前にロックを取る。
     exec 9>"$DECK_HOME/.lock"
@@ -984,24 +1070,80 @@ cmd_backup() {
     staging="$DECK_HOME/backups/.staging"
     mkdir -p -m 700 "$staging"
     BACKUP_RUN="$(mktemp -d "$staging/.deck-partial-run.XXXXXX")"
-    trap '[ -z "$BACKUP_RUN" ] || rm -rf -- "$BACKUP_RUN"' EXIT
+    BACKUP_AT="保存先を写す"
     staged="$("$admin" backup "$data/deck.sqlite3" "$BACKUP_RUN" | sed 's/^バックアップした: //')"
     [ -f "$staged" ] || die "保存先の写しを取れなかった"
     exec 9>&-
 
+    BACKUP_AT="写しを置く"
     placed="$("$admin" place "$staged" "$dest" | sed 's/^写しを置いた: //')"
     [ -f "$placed" ] || die "写しを置けなかった: $dest"
     rm -rf -- "$BACKUP_RUN"
     BACKUP_RUN=""
     say "バックアップした: $placed"
+    BACKUP_AT="DB の外のファイルを写す"
     "$admin" backup-files "$data" "$dest"
+    BACKUP_AT="復元を確かめる"
     audit_backup "$admin" "$placed" "$staging"
     # 確かめの一時フォルダも data_dir と同じディスクに置く（途中で止まって残っても、下の片付けで消える）。
     TMPDIR="$staging" "$admin" drill "$placed" ||
         die "今作った写しから戻せないので、古い写しは片付けない: $placed"
+    BACKUP_AT="古い写しを片付ける"
     "$admin" prune "$dest" "$keep"
     # 一時の置き場所に残った書きかけ（1時間より前のもの）を片付ける。
     "$admin" prune "$staging" "$keep" | sed -n 's/^途中で止まって/一時の置き場所の、途中で止まって/p'
+    BACKUP_AT=""
+}
+
+# バックアップの終わりに、結果を残す。止められたとき（PC を切るときなど）もここを通る。終わり方（終了コード）は変えない。
+AUDIT_BROKEN=""
+backup_end() {
+    # 結果を残して知らせ終わるまで、止められても続ける（メモリ不足では、失敗の直後にユニットごと止められる）。
+    trap '' TERM INT HUP
+    exec 9>&-
+    [ -z "$BACKUP_RUN" ] || rm -rf -- "$BACKUP_RUN" || true
+    if [ -z "$BACKUP_AT$AUDIT_BROKEN" ]; then
+        backup_last ok || say "バックアップの結果を残せなかった"
+        return 0
+    fi
+    local why="${AUDIT_BROKEN:-${DIED:-「$BACKUP_AT」の途中で止まった}}"
+    backup_last failed "$why" || say "バックアップの結果を残せなかった"
+    # 写しが壊れていたことは、監査がもう知らせている。
+    [ -n "$AUDIT_BROKEN" ] || auto_notify "バックアップに失敗しました" "$why。最後に成功したのは $(backup_last ok_at)。記録: journalctl --user -u deck-backup"
+}
+
+# 最後の結果（backups/last.json）を書く・読む。壊れていたら、ないものとして扱う。
+backup_last() { # ok | failed <わけ> | status | ok_at
+    python3 -I - "$DECK_HOME/backups/last.json" "$@" <<'PY'
+import datetime, json, os, sys
+path, what, *rest = sys.argv[1:]
+try:
+    last = json.load(open(path))
+    ok_at = last.get("ok_at")
+except Exception:
+    last, ok_at = None, None
+known = ok_at or "分からない"
+if what == "ok_at":
+    print(known)
+elif what == "status":
+    if not last or not last.get("at"):
+        print("まだ記録がない（deck-backup.timer が動いているかは systemctl --user list-timers で見る）")
+    elif last.get("result") == "ok":
+        print(f"{last['at']} に成功")
+    else:
+        print(f"{last['at']} に失敗（{last.get('detail') or 'わけは分からない'}）。最後に成功したのは {known}")
+else:
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    row = {"result": what, "at": now, "ok_at": now if what == "ok" else ok_at}
+    if rest:
+        row["detail"] = rest[0]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(row, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+PY
 }
 
 # 今作った写しの整合性を監査する（#242）。数えるだけで、写しも保存先も直さない。結果は1行の JSON で
@@ -1031,6 +1173,7 @@ else:
 ')" || summary="結果を読めなかった"
     say "整合性の監査: $summary"
     if [ "$status" -ne 0 ]; then
+        AUDIT_BROKEN="写しが壊れている（$summary）"
         auto_notify "保存先の写しが壊れています" "$(basename -- "$2") の監査で壊れが見つかった（$summary）。古い写しは片付けていない。"
     fi
 }

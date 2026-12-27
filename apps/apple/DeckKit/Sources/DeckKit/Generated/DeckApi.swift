@@ -6875,6 +6875,31 @@ public struct PromoteIdeaRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 組にまとめて同じ答えを送ったことの記録を頼む（`POST /v2/attention/groups`）。応答は [`GroupAnswer`]。
+/// 同じ鍵の再送は最初の応答を返す。
+public struct RecordGroupAnswerRequest: Codable, Sendable, Equatable, Hashable {
+	public let idempotency_key: IdempotencyKey
+	/// 利用者が答えた1件。答えはサービスが保存から読む。
+	public let first: AttentionId
+	/// 同じ答えが届いたもの。1件以上。
+	public let sent: [AttentionId]
+	/// 送ったが届かなかったもの（開いたまま残る）。
+	public let failed: [AttentionId]?
+	/// 選択肢や答えの種類が合わず、送らなかったもの。
+	public let skipped: [AttentionId]?
+	/// 似ているが、利用者が組から外したもの。
+	public let excluded: [AttentionId]?
+
+	public init(idempotency_key: IdempotencyKey, first: AttentionId, sent: [AttentionId], failed: [AttentionId]?, skipped: [AttentionId]?, excluded: [AttentionId]?) {
+		self.idempotency_key = idempotency_key
+		self.first = first
+		self.sent = sent
+		self.failed = failed
+		self.skipped = skipped
+		self.excluded = excluded
+	}
+}
+
 /// 投稿の問い合わせ文字列。
 public struct ReportUploadQuery: Codable, Sendable, Equatable, Hashable {
 	public let idempotency_key: IdempotencyKey

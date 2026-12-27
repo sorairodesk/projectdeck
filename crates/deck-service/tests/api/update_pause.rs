@@ -5,12 +5,14 @@ use deck_agent::{
     PauseView, ProcessState, RateLimit, RateLimitKind, RateLimitSource, Registration, RunningTool,
     StartedBy, StopPort, Supervision, TreeState, WaitingMessages, scope_digest,
 };
-use deck_store::BotControlStore;
+use deck_store::{BotControlStore, MessageQueue};
 use serde_json::{Value, json};
 
 use crate::attention_stale::move_to;
 use crate::bot_boots::{Host, host, root};
 use crate::common::*;
+use crate::limit_move::{ask_start, told, track_id};
+use crate::send_queue::marks::put;
 use crate::send_queue::{harness_failing_keys, image_marked_when_kept};
 
 /// Deck が続きを頼む文の頭。
@@ -47,6 +49,14 @@ impl House {
         })
         .unwrap();
         h
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open(StoreLocation {
+            database: self.0.path().join("deck.sqlite3"),
+            backup_dir: self.0.path().join("backups"),
+        })
+        .unwrap()
     }
 
     /// 止まった作業の記録（`interrupted.json`）。なければ `null`。
@@ -340,10 +350,23 @@ async fn parked_work_says_that_the_bot_is_stopped() {
 
     h.drain();
     assert_eq!(h.shown(&id).await.paused_hold, hold);
+    h.service.show_waits_again().unwrap();
+    let mut live = h.service.subscribe(None).unwrap().live;
     resume_bot(&h);
     let shown = h.shown(&id).await;
     assert_eq!(shown.paused_for_update, Some(at(T0)));
     assert_eq!(shown.paused_hold, None);
+    // 開いたままの画面にも届く（#1690）。変わらなければ、もう配らない。
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        h.service.show_waits_again().unwrap();
+        while let Ok(envelope) = live.try_recv() {
+            if let DeckEvent::SessionUpdated(session) = &envelope.event {
+                seen.extend((session.id == id).then_some(session.paused_hold));
+            }
+        }
+    }
+    assert_eq!(seen, [None]);
     h.put_off();
     assert_eq!(h.asked(&id).len(), 1);
 }
@@ -2123,4 +2146,144 @@ async fn a_chat_revived_after_a_failed_close_is_continued_again() {
     h.drain();
     h.halt(stop(&id), &[]);
     assert_eq!(house.record()["paused"][0]["session"], json!(id));
+}
+
+// ---- 前の実行のもののまま残った会話を閉じる（#1202） ----
+
+/// 閉じると終わった扱いになり、続きも頼まない。開き直しても、終わったまま。渡していない利用者の発言があれば、わけを返して
+/// 断り、続きの頼みも残す。
+#[tokio::test]
+async fn closing_a_chat_left_by_the_previous_run_ends_it() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.working("w").await;
+        h.drain();
+        h.halt(stop(&id), &[]);
+        let sent = h.service.send_message(&id, say("あとで", "m1"), true);
+        assert!(sent.unwrap().queued);
+        h.service.shutdown();
+        id
+    };
+    let paused = house.record();
+    assert_eq!(paused["paused"][0]["session"], json!(id));
+
+    let h = house.open();
+    let path = format!("/v2/sessions/{id}/close");
+    let refused = error(h.post(&path, &json!({})).await, ApiErrorKind::Conflict).await;
+    assert!(refused.message.contains("順番待ち"), "{}", refused.message);
+    assert_eq!(h.shown(&id).await.state, SessionState::Unknown);
+    assert_eq!(house.record(), paused, "断ったのに、続きの頼みを外した");
+
+    let waiting = h.queue(&queue_paths::session(&id)).await.messages;
+    let cancel = queue_paths::message(&waiting[0].id);
+    read::<QueuedMessage>(h.delete(&cancel).await).await;
+    let closed: SessionResponse = read(h.post(&path, &json!({})).await).await;
+    assert_eq!(closed.session.state, SessionState::Done);
+    assert_eq!(house.record(), Value::Null);
+    // もう一度閉じても同じ。
+    let again: SessionResponse = read(h.post(&path, &json!({})).await).await;
+    assert_eq!(again.session.state, SessionState::Done);
+    h.round();
+    h.service.shutdown();
+
+    let h = house.open();
+    h.round();
+    assert_eq!(h.shown(&id).await.state, SessionState::Done);
+    assert!(h.asked(&id).is_empty() && h.launched().is_empty());
+}
+
+/// 続きを頼むために起こした `claude` が自分で終わり、また「不明」に戻った会話も、1回で閉じられる。本物の
+/// [`deck_agent::ProcessPool`] で動かす。
+#[tokio::test]
+async fn a_chat_whose_revived_process_died_is_closed_at_once() {
+    let house = House::new();
+    let id = {
+        let h = house.open();
+        let id = h.working("w").await;
+        h.drain();
+        h.halt(stop(&id), &[]);
+        h.service.shutdown();
+        id
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let mut store = house.store();
+    let sessions = store.state().unwrap().sessions;
+    let mut left = sessions.into_iter().find(|s| s.id == id).unwrap();
+    left.cwd = Some(folder.path().display().to_string());
+    let left = vec![DeckEvent::SessionUpdated(left)];
+    store.commit(at(T0), left).unwrap();
+    let host = || HostId("deck-server".into());
+    // 起きると、続きの文を読んですぐに終わる。
+    let program = folder.path().join("claude");
+    let script = "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in *'\"type\":\"user\"'*) echo x >> died; exit 1;; esac\ndone\n";
+    std::fs::write(&program, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&program, mode).unwrap();
+    let launcher = deck_agent::ProcessCliLauncher::default().with_program(&program);
+    let runtime = deck_agent::ClaudeRuntime::new(launcher, host());
+    let pool = deck_agent::ProcessPool::new(runtime, Default::default(), host());
+    let h = harness_kept_on(store, house.0.path().to_path_buf(), Box::new(pool));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let died = folder.path().join("died");
+    while !died.exists() || h.shown(&id).await.state != SessionState::Unknown {
+        assert!(std::time::Instant::now() < deadline, "起きて終わらない");
+        h.round();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let closed = h.service.close_session(&id).unwrap();
+    assert_eq!(closed.session.state, SessionState::Done);
+    h.round();
+    assert_eq!(h.shown(&id).await.state, SessionState::Done);
+}
+
+/// bot が始めた作業を、止まったことを bot に知らせる前に閉じたら、「頼めば再開する」と知らせない。渡すのを待つ bot の発言
+/// があっても閉じられ、発言は片付く。統括 bot の今の会話は、Deck が再開するので断る。
+#[tokio::test]
+async fn a_bot_is_not_told_to_resume_work_that_was_closed() {
+    for closes in [false, true] {
+        let house = House::new();
+        let (id, dot) = {
+            let h = house.open();
+            let create = CreateCoordinatorRequest {
+                project: ProjectId("p".into()),
+            };
+            let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+            set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+            adopt(&h, &track_id(&h, 1).await, "adopt").await;
+            let messages = "/v2/coordinators/project-p/messages";
+            let dot = h.say(messages, "相談", "w1").await.session;
+            h.owned_state(&dot, SessionState::Idle, SessionRole::Coordinator);
+            let app = mcp_router(h.service.clone());
+            let started = ask_start(&h, &app, 1, "opus").await;
+            let id = SessionId(started["session"].as_str().unwrap().into());
+            h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+            h.service.shutdown();
+            (id, dot)
+        };
+        assert_eq!(house.record()["idle"], json!([id]));
+
+        let h = house.open();
+        let refused = h.service.close_session(&dot).unwrap_err();
+        assert!(refused.message.contains("再開する"), "{}", refused.message);
+        assert_eq!(h.shown(&dot).await.state, SessionState::Unknown);
+        if closes {
+            let store = &mut house.store();
+            put(store, &id, MessageQueue::Bot, "b");
+            let closed = h.service.close_session(&id).unwrap();
+            assert_eq!(closed.session.state, SessionState::Done);
+            assert_eq!(house.record(), Value::Null);
+        }
+        for _ in 0..3 {
+            h.round();
+        }
+        let resumes = "同じ会話を再開します";
+        assert_eq!(told(&h, resumes), usize::from(!closes));
+        if closes {
+            let handling = h.handling(&id).await.unwrap();
+            assert!(handling.reason.contains("閉じた"), "{}", handling.reason);
+            assert!(h.session_queue(&id).await.is_empty());
+        }
+    }
 }

@@ -1710,7 +1710,7 @@ fn SessionComposer(
             shared=shared
             owner=Signal::derive(move || Some(QueueOwner::Session(id.get_value())))
             reload=reload
-            // 更新のために止めた会話へは、更新が済んだら続きと一緒に渡す。
+            // 更新のために止めた会話へは、更新が済んで続けられるようになったら、続きと一緒に渡す。
             stuck=Signal::derive(move || {
                 over.get()
                     || paused.get().is_none()

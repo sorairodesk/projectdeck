@@ -554,6 +554,17 @@ impl DotWorkers {
         dropped
     }
 
+    /// 手すきで止まった `session` のことを、もう dot に知らせない。残っていたら `true`。
+    pub(super) fn drop_stopped_idle(&mut self, session: &SessionId) -> bool {
+        let before = self.stopped_idle.len();
+        self.stopped_idle.retain(|s| s != session);
+        let dropped = self.stopped_idle.len() != before;
+        if dropped {
+            self.save_interrupted();
+        }
+        dropped
+    }
+
     /// 止まったことを、まだ dot に知らせていないセッションか。
     pub(crate) fn is_recorded(&self, session: &SessionId) -> bool {
         self.interrupted.contains(session)

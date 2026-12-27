@@ -652,7 +652,7 @@ impl Service {
         self.hold_left_behind(queue, config, &open)?;
         let advanced = self.advance_open(queue, config, &mut open, &unfinished, &left);
         // ほかの PR の失敗で途中で終わっても、止めている PR は見る。
-        self.keep_withheld(queue, config, &open)?;
+        self.keep_withheld(queue, config, &open, &unfinished)?;
         advanced
     }
 
@@ -829,7 +829,12 @@ impl Service {
             self.finish(entry, MergeQueueState::Failed, message)?;
             return Ok(());
         }
-        let message = "Actions のキューで順番を待っている";
+        let message = match stuck::not_turned_on(config, &pr) {
+            true => {
+                "キューにあり、自動マージが有効になるのを待っている（GitHub Actions が動いていないと進まない）"
+            }
+            false => "Actions のキューで順番を待っている",
+        };
         if entry.head_sha != pr.head_sha
             || entry.updating_from.is_some()
             || entry.message.as_deref() != Some(message)

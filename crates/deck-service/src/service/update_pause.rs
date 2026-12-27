@@ -49,6 +49,8 @@ pub(super) struct UpdatePause {
     wanted: bool,
     /// 印を合わせたセッションと、作業用か（作業用だけに印を付ける）。
     marked: HashMap<SessionId, bool>,
+    /// 前の見回りで、bot が動いていたか（[`Service::show_paused_again`]）。
+    bot_ran: Option<bool>,
     /// 起動のあと、止まった作業に続きを頼む回が、もう一度は回った。
     pub reported: bool,
     /// 今の回に、枠がなくて渡せないものがあったか。
@@ -709,6 +711,21 @@ impl Service {
         session.paused_hold = entry
             .and_then(hold_of)
             .filter(|hold| *hold != PausedHold::BotStopped || !running);
+    }
+
+    /// bot を停止したか再開したら、止めている会話を配り直す。ドレインの間は続きを頼まないので、開いたままの画面に前の
+    /// わけが残る（#1690）。
+    pub(super) fn show_paused_again(&self) {
+        let running = self.bot_running();
+        let before = lock(&self.update_pause).bot_ran.replace(running);
+        if before.is_none_or(|before| before == running) {
+            return;
+        }
+        let told = |entry: &&Paused| hold_of(entry) == Some(PausedHold::BotStopped);
+        let entries = lock(&self.dot_workers).all_paused().to_vec();
+        for entry in entries.iter().filter(|entry| entry.ask).filter(told) {
+            self.show_again(&entry.session);
+        }
     }
 
     pub(super) fn show_paused_in(&self, event: &mut DeckEvent) {

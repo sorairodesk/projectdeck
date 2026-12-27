@@ -5,7 +5,7 @@
 //! - PR との対応は、PR の「閉じる Issue」と、本文の最初の `Refs #番号`（このプロジェクトの書き方）。`Refs` が
 //!   なければ、本文の最初の `Closes #番号`（`github/closing.rs`）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -18,20 +18,35 @@ use deck_api::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use self::listing::{Listed, Listing, Page, Read};
+pub(crate) use self::listing::{PageInfo, read_page};
 use crate::command::{SystemRunner, stderr_excerpt, write_failure};
 use crate::{
     AccountRunner, CommandRunner, Fetched, GhAccounts, ProjectCatalog, SourceError, WorkSource,
 };
 
-/// 1回の一覧で取る件数の上限。届いたら一部しか取れていないので、失敗にする。
-pub(crate) const LIST_LIMIT: usize = 1000;
+/// 開いている PR の CI を1回で読む件数の上限。届いたら、読めなかった PR の作業は前回の値を残す。
+const CI_LIMIT: usize = 1000;
 
 /// `gh` が認証を求めるときの終了コード。
 const GH_EXIT_AUTH: i32 = 4;
 
 const ISSUE_FIELDS: &str = "number,title,body,labels,state,updatedAt,author";
-const PR_FIELDS: &str = "number,url,state,isDraft,headRefOid,body,closingIssuesReferences,author,\
-headRefName,isCrossRepository,headRepositoryOwner";
+/// Issue の一覧を、更新の新しい順に1ページ（100件で約1点）読む。本文は作業の詳細だけが使うので読まない。
+const ISSUES_QUERY: &str = "query=query($owner: String!, $name: String!, $first: Int!, $endCursor: String) { \
+repository(owner: $owner, name: $name) { list: issues(first: $first, after: $endCursor, \
+orderBy: {field: UPDATED_AT, direction: DESC}) { \
+nodes { number title state updatedAt author { __typename login } \
+labels(first: 100) { nodes { name } } } \
+pageInfo { hasNextPage endCursor } } } }";
+/// PR の一覧を、更新の新しい順に1ページ（100件で約1点）読む。
+const PRS_QUERY: &str = "query=query($owner: String!, $name: String!, $first: Int!, $endCursor: String) { \
+repository(owner: $owner, name: $name) { list: pullRequests(first: $first, after: $endCursor, \
+orderBy: {field: UPDATED_AT, direction: DESC}) { \
+nodes { number url state isDraft updatedAt headRefOid body author { __typename login } \
+headRefName isCrossRepository headRepositoryOwner { login } \
+closingIssuesReferences(first: 100) { nodes { number repository { name owner { login } } } } } \
+pageInfo { hasNextPage endCursor } } } }";
 /// CI は重いので（全部の PR に付けると約3倍の点数と6倍の時間）、開いている PR の分だけ別に取る。
 const CI_FIELDS: &str = "number,statusCheckRollup";
 /// 作業セッションの PR や bot が Track に付ける PR を1つずつ読むときの欄（[`WorkSource::fetch_pr`]）。
@@ -46,9 +61,36 @@ const MIN_REMAINING: u32 = 500;
 /// 作業の詳細が、直前に取った board の Status をそのまま使う長さ。続けて別のカードを開いたときに
 /// board（一番時間がかかる取得）を取り直さないためで、一覧の取得（`fetch_works`）は必ず取り直す。
 const BOARD_SHARE: Duration = Duration::from_secs(30);
+/// board がこのページ数より多ければ、1ページにつき [`BOARD_REST`] の間は、前に読んだ Status を一覧の取得でも
+/// 使う。board は変わった分だけを読めないので、読む回数を減らして、使う点数を1時間に600点までにする。Track の
+/// 列は board の Status で動かないので、少し古くてもよい。
+const BOARD_SMALL_PAGES: u32 = 10;
+const BOARD_REST: Duration = Duration::from_secs(6);
 
-/// board ごとの、取得した時刻と Status。
-type SharedBoards = Arc<Mutex<HashMap<(String, u32), (Instant, HashMap<String, String>)>>>;
+/// board の、取得した時刻と、読んだページ数と、Status。
+#[derive(Debug, Clone)]
+struct SharedBoard {
+    at: Instant,
+    pages: u32,
+    statuses: HashMap<String, String>,
+}
+
+impl SharedBoard {
+    /// 一覧の取得で、取り直さずに使えるか。
+    fn is_resting(&self) -> bool {
+        self.pages > BOARD_SMALL_PAGES && self.at.elapsed() < BOARD_REST * self.pages
+    }
+}
+
+type SharedBoards = Arc<Mutex<HashMap<(String, u32), SharedBoard>>>;
+/// リポジトリごとの、覚えている Issue と PR の一覧。鍵は `owner/name`（小文字）。
+type SharedLists = Arc<Mutex<HashMap<String, Arc<RepoLists>>>>;
+
+#[derive(Debug, Default)]
+struct RepoLists {
+    issues: Mutex<Listing<Issue>>,
+    prs: Mutex<Listing<ListedPr>>,
+}
 /// Idea の Issue ごとの、読んだときの更新時刻と、コメントから読んだ精査と保留（#163）。鍵は
 /// `owner/name`（小文字）と Issue の番号。
 type SharedTriage = Arc<Mutex<HashMap<(String, u32), (String, Option<IdeaTriage>)>>>;
@@ -88,6 +130,91 @@ pub struct ProjectConfig {
 #[derive(Debug, Deserialize)]
 struct Label {
     name: String,
+}
+
+/// GraphQL の一覧。読めない要素は `null` で来る。
+#[derive(Debug, Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<Option<T>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListData<T> {
+    repository: Option<ListRepository<T>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListRepository<T> {
+    list: ListPage<T>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListPage<T> {
+    nodes: Vec<Option<T>>,
+    page_info: PageInfo,
+}
+
+/// 一覧の Issue と PR を書いたアカウント。
+#[derive(Debug, Deserialize)]
+struct Author {
+    #[serde(rename = "__typename")]
+    kind: String,
+    login: String,
+}
+
+impl From<Author> for Login {
+    /// `gh` と同じ書き方の名前（bot は頭に `app/`）。
+    fn from(author: Author) -> Self {
+        let login = match author.kind.as_str() {
+            "Bot" => format!("app/{}", author.login),
+            _ => author.login,
+        };
+        Login { login }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueNode {
+    number: u32,
+    title: String,
+    state: String,
+    updated_at: String,
+    author: Option<Author>,
+    labels: Nodes<Label>,
+}
+
+impl From<IssueNode> for Issue {
+    fn from(node: IssueNode) -> Self {
+        Issue {
+            number: node.number,
+            title: node.title,
+            body: String::new(),
+            labels: node.labels.nodes.into_iter().flatten().collect(),
+            state: node.state,
+            updated_at: node.updated_at,
+            // 消えたアカウントは、GitHub の画面と同じ名前にする（Deck の名義ではないので、外の人として扱う）。
+            author: Some(node.author.map_or_else(
+                || Login {
+                    login: "ghost".into(),
+                },
+                Login::from,
+            )),
+        }
+    }
+}
+
+impl Listed for Issue {
+    const CAN_VANISH: bool = true;
+
+    fn number(&self) -> u32 {
+        self.number
+    }
+
+    fn updated_at(&self) -> &str {
+        &self.updated_at
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,17 +278,70 @@ struct Pr {
     /// `OPEN`、`CLOSED`、`MERGED`。
     state: String,
     is_draft: bool,
+    updated_at: String,
     head_ref_oid: Option<String>,
-    #[serde(default)]
     body: String,
-    #[serde(default)]
-    closing_issues_references: Vec<ClosingReference>,
-    #[serde(flatten)]
-    head: PrHead,
+    closing_issues_references: Nodes<ClosingReference>,
+    author: Option<Author>,
+    head_ref_name: String,
+    is_cross_repository: bool,
+    head_repository_owner: Option<Login>,
 }
 
-/// PR を誰が、どのリポジトリのどのブランチから出したか。一覧（[`Pr`]）でも1つ読み（[`PrView`]）でも
-/// 同じ欄を読む。
+/// 覚えておく PR。本文は、受け持つ Issue を読んだら捨てる。
+#[derive(Debug)]
+struct ListedPr {
+    updated_at: String,
+    /// CI のない PR。
+    pr: PrRef,
+    /// GitHub が読んだ、このリポジトリの「閉じる Issue」。
+    closing: Vec<u32>,
+    /// 本文に書いた Issue（[`written_issue`]）。
+    written: Option<u32>,
+}
+
+impl ListedPr {
+    fn read(repo: &RepoRef, pr: Pr) -> Result<Self, SourceError> {
+        let head = PrHead {
+            author: pr.author.map(Login::from),
+            head_ref_name: pr.head_ref_name,
+            is_cross_repository: pr.is_cross_repository,
+            head_repository_owner: pr.head_repository_owner,
+        };
+        let here = |reference: &ClosingReference| {
+            let Repository { name, owner } = &reference.repository;
+            owner.login.eq_ignore_ascii_case(&repo.owner) && name.eq_ignore_ascii_case(&repo.name)
+        };
+        let closing = pr.closing_issues_references.nodes.into_iter().flatten();
+        Ok(Self {
+            updated_at: pr.updated_at,
+            closing: closing.filter(here).map(|issue| issue.number).collect(),
+            written: written_issue(repo, &pr.body),
+            pr: PrRef {
+                number: pr.number,
+                url: pr.url,
+                state: state_of(pr.number, &pr.state, pr.is_draft)?,
+                head_sha: pr.head_ref_oid,
+                ci: None,
+                origin: Some(pr_origin(repo, &head)),
+            },
+        })
+    }
+}
+
+impl Listed for ListedPr {
+    const CAN_VANISH: bool = false;
+
+    fn number(&self) -> u32 {
+        self.pr.number
+    }
+
+    fn updated_at(&self) -> &str {
+        &self.updated_at
+    }
+}
+
+/// PR を誰が、どのリポジトリのどのブランチから出したか。1つ読み（[`PrView`]）では、この形で読む。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrHead {
@@ -241,8 +421,10 @@ struct BoardProject {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BoardItems {
     nodes: Vec<BoardItem>,
+    page_info: PageInfo,
 }
 
 #[derive(Debug, Deserialize)]
@@ -342,10 +524,6 @@ fn written_issue(repo: &RepoRef, body: &str) -> Option<u32> {
     first_refs(body).or_else(|| closing::first_closing(repo, body))
 }
 
-fn pr_state(pr: &Pr) -> Result<PrState, SourceError> {
-    state_of(pr.number, &pr.state, pr.is_draft)
-}
-
 fn state_of(number: u32, state: &str, is_draft: bool) -> Result<PrState, SourceError> {
     match state {
         "OPEN" if is_draft => Ok(PrState::Draft),
@@ -383,52 +561,31 @@ fn pr_origin(repo: &RepoRef, pr: &PrHead) -> PrOrigin {
 /// fork から出た PR は選ばない。公開のリポジトリでは誰でも fork から `Closes #N` の PR を出せるので、
 /// 選ぶと作業セッションの PR に代わって Track につながり、列も動いてしまう（#319）。Deck の作業
 /// セッションはこのリポジトリのブランチにしか push しないので、作業の PR が fork にあることはない。
-fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceError> {
-    let mut best: HashMap<u32, ((bool, u8, u32), PrRef)> = HashMap::new();
-    for pr in prs {
-        let origin = pr_origin(repo, &pr.head);
-        if origin.cross_repository {
+fn link_prs<'a>(prs: impl Iterator<Item = &'a ListedPr>) -> HashMap<u32, PrRef> {
+    let mut best: HashMap<u32, ((bool, u8, u32), &PrRef)> = HashMap::new();
+    for listed in prs {
+        let pr = &listed.pr;
+        if pr.origin.as_ref().is_some_and(|from| from.cross_repository) {
             continue;
         }
-        let state = pr_state(pr)?;
-        let state_rank = match state {
+        let state_rank = match pr.state {
             PrState::Open => 3,
             PrState::Draft => 2,
             PrState::Merged => 1,
             PrState::Closed => 0,
         };
-        let closing = pr
-            .closing_issues_references
-            .iter()
-            .filter(|reference| {
-                reference
-                    .repository
-                    .owner
-                    .login
-                    .eq_ignore_ascii_case(&repo.owner)
-                    && reference.repository.name.eq_ignore_ascii_case(&repo.name)
-            })
-            .map(|reference| (reference.number, true));
-        let written = written_issue(repo, &pr.body).map(|number| (number, false));
+        let closing = listed.closing.iter().map(|number| (*number, true));
+        let written = listed.written.map(|number| (number, false));
         for (issue, is_closing) in closing.chain(written) {
             let key = (is_closing, state_rank, pr.number);
             if best.get(&issue).is_none_or(|(current, _)| key > *current) {
-                let linked = PrRef {
-                    number: pr.number,
-                    url: pr.url.clone(),
-                    state,
-                    head_sha: pr.head_ref_oid.clone(),
-                    ci: None,
-                    origin: Some(origin.clone()),
-                };
-                best.insert(issue, (key, linked));
+                best.insert(issue, (key, pr));
             }
         }
     }
-    Ok(best
-        .into_iter()
-        .map(|(issue, (_, pr))| (issue, pr))
-        .collect())
+    best.into_iter()
+        .map(|(issue, (_, pr))| (issue, pr.clone()))
+        .collect()
 }
 
 fn is_open(pr: &PrRef) -> bool {
@@ -725,6 +882,7 @@ pub struct GitHubSource<R = SystemRunner> {
     /// owner（小文字）ごとの、そのアカウントの名義。一覧の取得で覚え、作業の詳細で使う。
     viewers: Arc<Mutex<HashMap<String, String>>>,
     triage: SharedTriage,
+    lists: SharedLists,
 }
 
 impl GitHubSource {
@@ -742,6 +900,7 @@ impl<R: CommandRunner> GitHubSource<R> {
             boards: SharedBoards::default(),
             viewers: Arc::default(),
             triage: SharedTriage::default(),
+            lists: SharedLists::default(),
         }
     }
 
@@ -756,14 +915,54 @@ impl<R: CommandRunner> GitHubSource<R> {
         gh_json(&self.accounts.runner(&self.runner, owner), args)
     }
 
-    fn gh_list<T: DeserializeOwned>(
+    /// リポジトリの一覧の1ページを、`convert` で覚える形にして返す。
+    fn list_page<N: DeserializeOwned, T>(
         &self,
-        owner: &str,
-        args: &[&str],
-    ) -> Result<Vec<T>, SourceError> {
-        let items: Vec<T> = self.gh(owner, args)?;
-        complete(items.len(), args)?;
-        Ok(items)
+        repo: &RepoRef,
+        query: &str,
+        (after, first): (Option<&str>, u32),
+        convert: impl Fn(N) -> Result<T, SourceError>,
+    ) -> Result<Page<T>, SourceError> {
+        let owner = format!("owner={}", repo.owner);
+        let name = format!("name={}", repo.name);
+        let first = format!("first={first}");
+        let args = ["-f", query, "-f", &owner, "-f", &name, "-F", &first];
+        let runner = self.accounts.runner(&self.runner, &repo.owner);
+        let data: ListData<N> = read_page(&runner, &args, after)?;
+        let list = data
+            .repository
+            .ok_or_else(|| SourceError::Failed("リポジトリが読めない".into()))?
+            .list;
+        Ok(Page {
+            next: list.page_info.next(after)?,
+            items: list
+                .nodes
+                .into_iter()
+                .flatten()
+                .map(convert)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn read_issues(&self, repo: &RepoRef) -> impl Read<Issue> {
+        move |after: Option<&str>, first: u32| {
+            let convert = |node: IssueNode| Ok(node.into());
+            self.list_page(repo, ISSUES_QUERY, (after, first), convert)
+        }
+    }
+
+    fn read_prs(&self, repo: &RepoRef) -> impl Read<ListedPr> {
+        move |after: Option<&str>, first: u32| {
+            let convert = |pr| ListedPr::read(repo, pr);
+            self.list_page(repo, PRS_QUERY, (after, first), convert)
+        }
+    }
+
+    /// `repo` の、覚えている一覧。
+    fn lists(&self, repo: &RepoRef) -> Arc<RepoLists> {
+        let key = format!("{}/{}", repo.owner, repo.name).to_ascii_lowercase();
+        let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        lists.entry(key).or_default().clone()
     }
 
     /// 作業の詳細に使う Status。直前（[`BOARD_SHARE`] 以内）に取った分があればそれを返す。
@@ -777,26 +976,19 @@ impl<R: CommandRunner> GitHubSource<R> {
         };
         let key = (board.owner.clone(), board.number);
         let mut boards = self.boards.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, statuses)) = boards.get(&key)
-            && at.elapsed() < BOARD_SHARE
+        if let Some(shared) = boards.get(&key)
+            && (shared.at.elapsed() < BOARD_SHARE || shared.is_resting())
         {
-            return Ok(statuses.clone());
+            return Ok(shared.statuses.clone());
         }
-        let statuses = self.board_statuses(Some(board))?;
-        boards.insert(key, (Instant::now(), statuses.clone()));
+        let read = self.read_board(board)?;
+        let statuses = read.statuses.clone();
+        boards.insert(key, read);
         Ok(statuses)
     }
 
-    /// 一覧の取得で取った Status を、作業の詳細が使えるように持つ。
-    fn share_board(&self, board: Option<&GitHubBoard>, statuses: &HashMap<String, String>) {
-        if let Some(board) = board {
-            let key = (board.owner.clone(), board.number);
-            let mut boards = self.boards.lock().unwrap_or_else(|e| e.into_inner());
-            boards.insert(key, (Instant::now(), statuses.clone()));
-        }
-    }
-
-    /// Issue の URL（小文字）ごとの Status。必ず取り直す。
+    /// 一覧の取得に使う、Issue の URL（小文字）ごとの Status。大きい board（[`SharedBoard::is_resting`]）の
+    /// ほかは取り直し、作業の詳細も使えるように持つ。
     fn board_statuses(
         &self,
         board: Option<&GitHubBoard>,
@@ -804,28 +996,35 @@ impl<R: CommandRunner> GitHubSource<R> {
         let Some(board) = board else {
             return Ok(HashMap::new());
         };
+        let key = (board.owner.clone(), board.number);
+        let boards = || self.boards.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = boards().get(&key).filter(|shared| shared.is_resting()) {
+            return Ok(shared.statuses.clone());
+        }
+        let read = self.read_board(board)?;
+        let statuses = read.statuses.clone();
+        boards().insert(key, read);
+        Ok(statuses)
+    }
+
+    /// 前に読めた Status。読めなくなった間も、Issue が閉じたことや新しい Issue を伝えられるようにする。
+    fn known_board(&self, board: Option<&GitHubBoard>) -> Option<HashMap<String, String>> {
+        let board = board?;
+        let boards = self.boards.lock().unwrap_or_else(|e| e.into_inner());
+        let known = boards.get(&(board.owner.clone(), board.number))?;
+        Some(known.statuses.clone())
+    }
+
+    fn read_board(&self, board: &GitHubBoard) -> Result<SharedBoard, SourceError> {
         let owner = format!("owner={}", board.owner);
         let number = format!("number={}", board.number);
-        // --slurp でページごとの応答を1つの配列にまとめる。
-        let pages: Vec<GraphQl<BoardData>> = self.gh(
-            &board.owner,
-            &[
-                "api",
-                "graphql",
-                "--paginate",
-                "--slurp",
-                "-f",
-                BOARD_QUERY,
-                "-f",
-                &owner,
-                "-F",
-                &number,
-            ],
-        )?;
+        let args = ["-f", BOARD_QUERY, "-f", &owner, "-F", &number];
+        let runner = self.accounts.runner(&self.runner, &board.owner);
         let mut statuses = HashMap::new();
-        for page in pages {
-            let project = page
-                .data
+        let (mut pages, mut after) = (0, None);
+        loop {
+            let data: BoardData = read_page(&runner, &args, after.as_deref())?;
+            let project = data
                 .repository_owner
                 .and_then(|owner| owner.project_v2)
                 .ok_or_else(|| {
@@ -834,16 +1033,29 @@ impl<R: CommandRunner> GitHubSource<R> {
                         board.owner, board.number
                     ))
                 })?;
+            pages += 1;
             statuses.extend(project.items.nodes.into_iter().filter_map(|item| {
                 let url = item.content?.url?.to_lowercase();
                 Some((url, item.field_value_by_name?.name?))
             }));
+            after = project.items.page_info.next(after.as_deref())?;
+            if after.is_none() {
+                break;
+            }
         }
-        Ok(statuses)
+        Ok(SharedBoard {
+            at: Instant::now(),
+            pages,
+            statuses,
+        })
     }
 
-    /// リポジトリ1つの作業。Issue と PR の一覧が取れなければ失敗にする。列などが読めない Issue は
-    /// 除いて、その失敗を `problems` に入れる。
+    /// リポジトリ1つの作業。前に取ったあとの変化だけを読み、覚えている一覧から作る（`github/listing.rs`）。
+    ///
+    /// 一部だけ読めなければ、読めた分から作業を作り、失敗を `problems` に入れる。次のものは返さないので、
+    /// 受け取る側は前回の値を残す：この回に今の値を読めなかった Issue、列などが読めない Issue、開いている PR か
+    /// その CI の今の値を読めなかった作業。PR の一覧を1度も最後まで読めていなければ、どの Issue の PR かが
+    /// 決まらないので、全部を失敗にする。
     fn repo_works(
         &self,
         project: &ProjectConfig,
@@ -853,26 +1065,56 @@ impl<R: CommandRunner> GitHubSource<R> {
         problems: &mut Problems,
     ) -> Result<Vec<WorkSummary>, SourceError> {
         let name = format!("{}/{}", repo.owner, repo.name);
-        let limit = LIST_LIMIT.to_string();
-        let issues: Vec<Issue> = self.gh_list(
-            &repo.owner,
-            &[
-                "issue",
-                "list",
-                "--repo",
-                &name,
-                "--state",
-                "all",
-                "--limit",
-                &limit,
-                "--json",
-                ISSUE_FIELDS,
-            ],
-        )?;
-        let mut prs = self.linked_prs(repo)?;
-        self.add_ci(repo, &mut prs)?;
+        let partly = |what: &str, error: SourceError| {
+            error.map_message(|message| format!("{name}: {what}: {message}"))
+        };
+        let lists = self.lists(repo);
+        let mut issues = lists.issues.lock().unwrap_or_else(|e| e.into_inner());
+        let read = self.read_issues(repo);
+        if let Err(error) = issues.catch_up(&read) {
+            if issues.current().next().is_none() {
+                return Err(error);
+            }
+            problems.push(partly(
+                "Issue を一部しか読めていない（続きは次の回に読む）",
+                error,
+            ));
+        } else if let Err(error) = issues.reread(&read) {
+            problems.push(partly("Issue の全件の読み直しが止まった", error));
+        }
+        // `unread` は、開いているが、今の値（下では CI も）を読めなかった PR。
+        let (mut prs, mut unread) = {
+            let mut prs = lists.prs.lock().unwrap_or_else(|e| e.into_inner());
+            let read = self.read_prs(repo);
+            if let Err(error) = prs.catch_up(&read) {
+                if !prs.is_complete() {
+                    return Err(error.map_message(|message| {
+                        format!("PR を一部しか読めていない（続きは次の回に読む）: {message}")
+                    }));
+                }
+                problems.push(partly("PR の新しい変化を読めない", error));
+            } else if let Err(error) = prs.reread(&read) {
+                problems.push(partly("PR の全件の読み直しが止まった", error));
+            }
+            let linked = link_prs(prs.items());
+            let unread: HashSet<u32> = linked
+                .values()
+                .filter(|pr| is_open(pr) && !prs.is_current(pr.number))
+                .map(|pr| pr.number)
+                .collect();
+            (linked, unread)
+        };
+        if let Err(error) = self.add_ci(repo, &mut prs, &mut unread) {
+            problems.push(partly("CI を読めない PR がある", error));
+        }
         let mut works = Vec::new();
-        for issue in &issues {
+        for issue in issues.current() {
+            if prs
+                .get(&issue.number)
+                .is_some_and(|pr| unread.contains(&pr.number))
+            {
+                continue;
+            }
             match summary(project, repo, issue, statuses, &prs, viewer) {
                 Ok(work) => works.push(work),
                 Err(error) => problems.push(
@@ -892,11 +1134,11 @@ impl<R: CommandRunner> GitHubSource<R> {
     /// - 外の人が書いた Issue は Track にならないので読まない。
     /// - 応答になかった Issue と、読めなかった Issue は覚えず、前の結果を使う。読めなかったときは
     ///   失敗を `problems` に入れる。
-    /// - 覚えておくのは、このリポジトリの今の Idea の Issue だけ。
+    /// - 覚えておくのは、このリポジトリの今の Idea の Issue と、この回に返さない Issue だけ。
     fn fill_triage(
         &self,
         repo: &RepoRef,
-        issues: &[Issue],
+        issues: &Listing<Issue>,
         works: &mut [WorkSummary],
         viewer: &str,
         problems: &mut Problems,
@@ -904,7 +1146,7 @@ impl<R: CommandRunner> GitHubSource<R> {
         let name = format!("{}/{}", repo.owner, repo.name);
         let key = name.to_ascii_lowercase();
         let updated: HashMap<u32, &str> = issues
-            .iter()
+            .items()
             .map(|issue| (issue.number, issue.updated_at.as_str()))
             .collect();
         let ideas: Vec<u32> = works
@@ -963,7 +1205,9 @@ impl<R: CommandRunner> GitHubSource<R> {
                 .and_then(|(_, triage)| triage.clone());
         }
         let mut shared = self.triage.lock().unwrap_or_else(|e| e.into_inner());
-        shared.retain(|(repo, _), _| repo != &key);
+        // この回に返さない Issue の分は、次の回のために残す。
+        let returned: HashSet<u32> = works.iter().map(|work| work.work.issue.0).collect();
+        shared.retain(|(repo, number), _| repo != &key || !returned.contains(number));
         shared.extend(
             known
                 .into_iter()
@@ -996,33 +1240,46 @@ impl<R: CommandRunner> GitHubSource<R> {
             .and_then(|(_, triage)| triage.clone())
     }
 
+    /// 今の PR の対応。前に取ったあとの変化だけを読む。
     fn linked_prs(&self, repo: &RepoRef) -> Result<HashMap<u32, PrRef>, SourceError> {
-        let name = format!("{}/{}", repo.owner, repo.name);
-        let limit = LIST_LIMIT.to_string();
-        let prs: Vec<Pr> = self.gh_list(
-            &repo.owner,
-            &[
-                "pr", "list", "--repo", &name, "--state", "all", "--limit", &limit, "--json",
-                PR_FIELDS,
-            ],
-        )?;
-        link_prs(repo, &prs)
+        let lists = self.lists(repo);
+        let mut prs = lists.prs.lock().unwrap_or_else(|e| e.into_inner());
+        prs.catch_up(&self.read_prs(repo))?;
+        Ok(link_prs(prs.items()))
     }
 
-    /// 開いている PR に CI の結果を付ける。開いている PR がなければ呼ばない。
-    fn add_ci(&self, repo: &RepoRef, prs: &mut HashMap<u32, PrRef>) -> Result<(), SourceError> {
-        if !prs.values().any(is_open) {
+    /// 開いている PR に CI の結果を付ける。開いている PR がなければ呼ばない。読めなかった PR は `unread` に入れる。
+    fn add_ci(
+        &self,
+        repo: &RepoRef,
+        prs: &mut HashMap<u32, PrRef>,
+        unread: &mut HashSet<u32>,
+    ) -> Result<(), SourceError> {
+        let open: HashSet<u32> = prs
+            .values()
+            .filter(|pr| is_open(pr) && !unread.contains(&pr.number))
+            .map(|pr| pr.number)
+            .collect();
+        if open.is_empty() {
             return Ok(());
         }
         let name = format!("{}/{}", repo.owner, repo.name);
-        let limit = LIST_LIMIT.to_string();
-        let checks: Vec<PrChecks> = self.gh_list(
+        let limit = CI_LIMIT.to_string();
+        let read: Result<Vec<PrChecks>, _> = self.gh(
             &repo.owner,
             &[
                 "pr", "list", "--repo", &name, "--state", "open", "--limit", &limit, "--json",
                 CI_FIELDS,
             ],
-        )?;
+        );
+        let checks = match read {
+            Ok(checks) => checks,
+            Err(error) => {
+                unread.extend(open);
+                return Err(error);
+            }
+        };
+        let full = checks.len() >= CI_LIMIT;
         let states: HashMap<u32, Option<CiState>> = checks
             .into_iter()
             .map(|pr| (pr.number, ci_state(&pr.status_check_rollup)))
@@ -1030,7 +1287,16 @@ impl<R: CommandRunner> GitHubSource<R> {
         for pr in prs.values_mut().filter(|pr| is_open(pr)) {
             pr.ci = states.get(&pr.number).copied().flatten();
         }
-        Ok(())
+        if !full {
+            return Ok(());
+        }
+        unread.extend(
+            open.into_iter()
+                .filter(|number| !states.contains_key(number)),
+        );
+        Err(SourceError::Failed(format!(
+            "開いている PR が、1回で読む上限の {CI_LIMIT} 件に届いた"
+        )))
     }
 
     /// PR の本文と差分。`gh` を2つ並べて呼ぶ。`repo` は `owner/name`。
@@ -1088,16 +1354,6 @@ fn join<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-fn complete(count: usize, args: &[&str]) -> Result<(), SourceError> {
-    if count >= LIST_LIMIT {
-        return Err(SourceError::Failed(format!(
-            "gh {} {} が上限の {LIST_LIMIT} 件に届いた（一部しか取れていない）",
-            args[0], args[1]
-        )));
-    }
-    Ok(())
-}
-
 impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
         let catalog = self.catalog.snapshot();
@@ -1133,8 +1389,8 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     /// 失敗を返す。
     ///
     /// - 利用枠が足りないアカウントの owner を使う企画は、取らない。
-    /// - GitHub Projects が読めない企画は、列が決まらないので取らない。
-    /// - Issue の一覧か PR の一覧が取れないリポジトリは、取らない。
+    /// - GitHub Projects を1度も読めていない企画は、列が決まらないので取らない。
+    /// - 一覧が一部しか読めないリポジトリは、読めた分だけを返す（[`GitHubSource::repo_works`]）。
     /// - 列などが読めない Issue は、その Issue だけを除く。
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
         let catalog = self.catalog.snapshot();
@@ -1165,10 +1421,12 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
                     problems.push(
                         error.map_message(|message| format!("企画「{}」: {message}", project.name)),
                     );
-                    continue;
+                    match self.known_board(project.board.as_ref()) {
+                        Some(statuses) => statuses,
+                        None => continue,
+                    }
                 }
             };
-            self.share_board(project.board.as_ref(), &statuses);
             for repo in &project.repos {
                 let viewer = viewers
                     .get(&repo.owner.to_ascii_lowercase())
@@ -1310,6 +1568,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
 
 mod closing;
 mod idea_materials;
+mod listing;
 mod triage;
 
 #[cfg(test)]

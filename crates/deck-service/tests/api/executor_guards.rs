@@ -544,6 +544,25 @@ async fn a_guarded_session_takes_no_messages() {
     assert!(h.launched().is_empty());
 }
 
+/// 残っているかもしれない Codex の会話は、閉じるよう頼まれても、わけを返して断る（#1202）。守りの行がないものも同じ。
+#[tokio::test]
+async fn a_codex_that_may_be_left_is_not_closed() {
+    let place = Place::new();
+    place.crash_with("c", WORK_DIR);
+    let lost = codex("lost", "/x", SessionState::Unknown);
+    let events = vec![DeckEvent::SessionUpdated(lost)];
+    place.store().commit(at(T0), events).unwrap();
+    let (h, _port) = place.start(&seeing(ProcessState::Ended, TreeState::Populated));
+    for (id, hint) in [("c", Some(ApiErrorHint::RetryLater)), ("lost", None)] {
+        let refused = h.service.close_session(&SessionId(id.into())).unwrap_err();
+        assert_eq!(refused.kind, ApiErrorKind::Conflict, "{id}");
+        assert_eq!(refused.hint, hint, "{id}");
+        assert!(refused.message.contains("閉じられない"), "{id}");
+        assert_eq!(saved(&h, id).await.state, SessionState::Unknown, "{id}");
+    }
+    assert_eq!(place.guard("c"), ExecutorGuard::Live);
+}
+
 /// 終わる途中の Codex のフォルダで起こせなかったときは、待てば直る断りにし、同じ鍵で送り直せる。
 #[tokio::test]
 async fn a_folder_being_cleared_is_said_to_be_ready_soon() {
