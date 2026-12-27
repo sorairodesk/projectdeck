@@ -706,6 +706,7 @@ detach_if_inside_service() { # <コマンド> <引数…>
         ${DECK_SWITCH_DRAIN_MINUTES:+--setenv=DECK_SWITCH_DRAIN_MINUTES="$DECK_SWITCH_DRAIN_MINUTES"} \
         ${DECK_AUTO_PAUSE_MINUTES:+--setenv=DECK_AUTO_PAUSE_MINUTES="$DECK_AUTO_PAUSE_MINUTES"} \
         ${DECK_AUTO_DRAIN_POLL:+--setenv=DECK_AUTO_DRAIN_POLL="$DECK_AUTO_DRAIN_POLL"} \
+        ${DECK_HEALTH_SECS:+--setenv=DECK_HEALTH_SECS="$DECK_HEALTH_SECS"} \
         -- "$(readlink -f "$0")" "$@" >/dev/null
     say "Deck の中から呼ばれたので、別のユニット $unit で動かした。進み具合: journalctl --user -u $unit -f"
     if [ "$1" = switch ]; then
