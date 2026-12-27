@@ -215,25 +215,30 @@ impl AttentionDigest {
         }
     }
 
-    /// サービスの PC の時間帯（UTC との差、秒）。読めなければ UTC。
-    pub(super) fn offset(&mut self, now: Timestamp) -> i32 {
-        if let Some(fixed) = self.fixed_offset {
-            return fixed;
-        }
-        if let Some((at, offset)) = self.read_offset
-            && at.secs_until(now).abs() < OFFSET_TTL_SECS
-        {
-            return offset;
-        }
-        let offset = system_utc_offset_secs().unwrap_or(0);
-        self.read_offset = Some((now, offset));
-        offset
+    /// 読み直さずに使える時間帯。決めた時間帯か、[`OFFSET_TTL_SECS`] 秒以内に読んだもの。
+    fn fresh_offset(&self, now: Timestamp) -> Option<i32> {
+        let read = self
+            .read_offset
+            .filter(|(at, _)| at.secs_until(now).abs() < OFFSET_TTL_SECS);
+        self.fixed_offset.or(read.map(|(_, offset)| offset))
+    }
+
+    /// 決めた時間帯か、最後に読んだ時間帯（古くてもよい）。
+    fn last_offset(&self) -> Option<i32> {
+        self.fixed_offset
+            .or(self.read_offset.map(|(_, offset)| offset))
     }
 
     /// PC の時間帯を最後に読んだ時刻（読んでいなければ `None`）。
     #[cfg(test)]
     pub(super) fn read_offset_at(&self) -> Option<Timestamp> {
         self.read_offset.map(|(at, _)| at)
+    }
+
+    /// PC の時間帯を `at` に読んだことにする。
+    #[cfg(test)]
+    pub(super) fn set_read_offset(&mut self, at: Timestamp, offset: i32) {
+        self.read_offset = Some((at, offset));
     }
 
     /// `id` を覚える（同じものは二度覚えない）。`project` で覚えた数を返す。
@@ -287,6 +292,29 @@ fn parse_utc_offset(text: &str) -> Option<i32> {
 }
 
 impl Service {
+    /// サービスの PC の時間帯（UTC との差、秒）。読めなければ UTC。1時間に1回、`date` コマンドを待つので、
+    /// `runtime`・`inner` のロックを持たずに呼ぶ（持っているときは [`Self::last_utc_offset`]）。
+    pub(super) fn utc_offset(&self, now: Timestamp) -> i32 {
+        self.utc_offset_from(now, system_utc_offset_secs)
+    }
+
+    /// `date` を待つ間は、覚えのロックも持たない（`runtime` を持つ側がこのロックを待つことがある、#2355）。
+    fn utc_offset_from(&self, now: Timestamp, read: impl FnOnce() -> Option<i32>) -> i32 {
+        let fresh = lock(&self.attention_digest).fresh_offset(now);
+        fresh.unwrap_or_else(|| {
+            let offset = read().unwrap_or(0);
+            lock(&self.attention_digest).read_offset = Some((now, offset));
+            offset
+        })
+    }
+
+    /// 最後に読んだ、サービスの PC の時間帯。`runtime` のロックを持ったままでも `date` を待たない。1分ごとの
+    /// [`Self::attention_digest_tick`] が読み直しておく。起動してから一度も読んでいないときだけ、ここで読む。
+    pub(super) fn last_utc_offset(&self) -> i32 {
+        let last = lock(&self.attention_digest).last_offset();
+        last.unwrap_or_else(|| self.utc_offset(self.clock.now()))
+    }
+
     /// 待つ時間のあとも開いている判断待ち1件を、今送るか、朝のまとめに回すかを決める（決まりはモジュールの
     /// 説明）。まとめに回すときは、ここで覚える。
     pub fn attention_push_plan(&self, item: &AttentionItem) -> PushPlan {
@@ -313,8 +341,8 @@ impl Service {
             }
         };
         let now = self.clock.now();
+        let offset = self.utc_offset(now);
         let mut digest = lock(&self.attention_digest);
-        let offset = digest.offset(now);
         let today = day_start(now, offset);
         let of_project = |item: &AttentionItem, project: &ProjectId| {
             attention_of_project(item, &state.bindings, &state.tracks, project)
@@ -370,12 +398,13 @@ impl Service {
     /// [`DIGEST_HOUR`] 時を過ぎていれば、1通にまとめて送る。
     pub fn attention_digest_tick(&self) {
         let now = self.clock.now();
+        // 覚えた分がなくても読んでおく。ロックを持ったまま時間帯が要る側（`last_utc_offset`）のため。
+        let offset = self.utc_offset(now);
         let held = {
-            let mut digest = lock(&self.attention_digest);
+            let digest = lock(&self.attention_digest);
             let Some(first) = digest.file.held.iter().map(|held| held.held_at).min() else {
                 return;
             };
-            let offset = digest.offset(now);
             if now < next_morning(first, offset) {
                 return;
             }
@@ -553,5 +582,40 @@ mod tests {
         let mut again = again;
         again.clear();
         assert!(AttentionDigest::open(dir.path()).file.held.is_empty());
+    }
+
+    #[test]
+    fn the_time_zone_is_read_once_an_hour_without_holding_the_digest_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let service = crate::service::checkpoints::tests::service(home.path());
+        let now = at("2026-12-14T13:00:00Z");
+        let later = |secs| Timestamp::from_unix_secs(now.unix_secs() + secs).unwrap();
+        let read = |value| {
+            let service = &service;
+            move || {
+                assert!(
+                    service.attention_digest.try_lock().is_ok(),
+                    "`date` を待つ間は覚えのロックを持たない"
+                );
+                Some(value)
+            }
+        };
+        let unread = || -> Option<i32> { panic!("読み直さない") };
+        assert_eq!(service.utc_offset_from(now, read(3600)), 3600);
+        assert_eq!(service.utc_offset_from(later(3599), unread), 3600);
+        assert_eq!(service.utc_offset_from(later(3600), read(7200)), 7200);
+        assert_eq!(service.last_utc_offset(), 7200, "古くても最後に読んだもの");
+        service.set_attention_digest_utc_offset(Some(60));
+        assert_eq!(service.utc_offset_from(later(9999), unread), 60);
+        assert_eq!(service.last_utc_offset(), 60);
+    }
+
+    #[test]
+    fn the_tick_reads_the_time_zone_even_when_nothing_is_held() {
+        let home = tempfile::tempdir().unwrap();
+        let service = crate::service::checkpoints::tests::service(home.path());
+        assert_eq!(lock(&service.attention_digest).read_offset_at(), None);
+        service.attention_digest_tick();
+        assert!(lock(&service.attention_digest).read_offset_at().is_some());
     }
 }
