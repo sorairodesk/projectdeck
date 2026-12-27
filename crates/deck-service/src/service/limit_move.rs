@@ -372,13 +372,14 @@ impl Service {
         Ok(())
     }
 
-    /// `from` の続きの会話に渡す指示。
+    /// `track` の `from` の続きの会話に渡す指示。`from` がその Track につながっていなければ `None`。
     pub(super) fn limit_move_prompt(
         &self,
         state: &StoredState,
         from: &SessionId,
+        track: &TrackId,
     ) -> Option<String> {
-        let (track, work) = bound_to(state, from)?;
+        let (track, work) = bound_to(state, from).filter(|(bound, _)| &bound.id == track)?;
         Some(prompt(state, track, &work, &self.before_of(from, None)))
     }
 
