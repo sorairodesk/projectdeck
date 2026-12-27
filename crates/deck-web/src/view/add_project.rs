@@ -95,6 +95,13 @@ impl Adding {
                 self.doing.try_set(None);
                 return;
             }
+            // 使っていない印は出来事では消えない。
+            let id = request.id.clone();
+            shared.snapshot.try_update(|s| {
+                if let Some(s) = s {
+                    s.idle_projects.retain(|idle| idle.project != id);
+                }
+            });
             self.said
                 .try_set("足しました。企画の画面へ移ります。".into());
             client::sleep(SAY_MS).await;
@@ -622,7 +629,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
         }
         .into_any(),
         Some(Removal::Neither) => view! {
-            <p class="hint">"この企画は、画面から足したものではないので、ここでは外せません。"</p>
+            <p class="hint">"この企画は、設定のファイルから消えていて、もう動きません。ここで外す操作は要りません。"</p>
         }
         .into_any(),
         Some(Removal::Removed) => view! {

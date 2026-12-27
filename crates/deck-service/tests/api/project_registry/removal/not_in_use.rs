@@ -106,7 +106,84 @@ async fn a_project_shadowed_by_the_config_is_left_alone() {
     let target = BindingTarget::Track(again.track("app", 1).await.id);
     let refused = again.start(target, "by-hand").await;
     let refused = error(refused, ApiErrorKind::Conflict).await.message;
-    assert!(refused.contains("設定のファイルにも"), "{refused}");
+    assert!(refused.contains("使っていない"), "{refused}");
+    // わけには、勝った企画と、記録を続ける方法が出る。
+    for text in [refused, idle(&again).await.remove(0).1] {
+        assert!(text.contains("「other」"), "{text}");
+    }
+}
+
+/// 画面に「使っていない」と出す企画と、そのわけ。
+async fn idle(deck: &Deck) -> Vec<(String, String)> {
+    let idle = deck.state().await.idle_projects.into_iter();
+    idle.map(|idle| (idle.project.0, idle.reason)).collect()
+}
+
+/// 設定のファイルから消した企画は、作業を始めず、画面に戻し方を出す。設定に戻して起動し直すと、待っていた Track が
+/// 始まる（#2220）。
+#[tokio::test]
+async fn a_project_gone_from_the_config_waits_until_it_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |config| {
+        let cloned = vec!["o/r", "me/app"];
+        let setup = Setup {
+            config,
+            cloned,
+            ..Setup::default()
+        };
+        deck_with(dir.path(), setup)
+    };
+    let first = open(vec![("p", "o/r")]);
+    first.added("app", "me/app").await;
+    first.bot("app").await;
+    first.refactor_in_todo().await;
+    assert_eq!(idle(&first).await, []);
+    drop(first);
+    // どちらのファイルにもない形にする。設定のファイルから消したときと同じ。
+    fs::remove_file(dir.path().join(FILE)).unwrap();
+
+    let gone = open(vec![("p", "o/r")]);
+    for _ in 0..3 {
+        gone.h.advance(300);
+        gone.round();
+    }
+    assert_eq!((starts_of(&gone), tried(&gone).await), (0, None));
+    let target = BindingTarget::Track(gone.track("app", 1).await.id);
+    let refused = gone.start(target, "by-hand").await;
+    let refused = error(refused, ApiErrorKind::Conflict).await.message;
+    assert!(refused.contains("設定のファイルにないので"), "{refused}");
+    let shown = idle(&gone).await;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].0, "app");
+    assert!(
+        shown[0].1.contains("設定のファイルから消えています"),
+        "{shown:?}"
+    );
+    drop(gone);
+
+    let back = open(vec![("p", "o/r"), ("app", "me/app")]);
+    assert_eq!(idle(&back).await, []);
+    back.h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts_of(&back), 1);
+}
+
+/// `projects.json` を読めないときは、画面から足した企画を「設定から消えた」と言わない。外した企画も言わない。
+#[tokio::test]
+async fn only_known_projects_are_called_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = startable(dir.path());
+    first.added("app", "me/app").await;
+    first.added("out", "me/out").await;
+    first.fetch();
+    first.removed("out").await;
+    assert_eq!(idle(&first).await, []);
+    drop(first);
+    let text = break_file(dir.path());
+    let again = startable(dir.path());
+    assert_eq!(idle(&again).await, []);
+    fs::write(dir.path().join(FILE), text).unwrap();
+    again.h.service.poll_works().unwrap();
+    assert_eq!(idle(&again).await, []);
 }
 
 /// 順番を待つ bot の頼みは、読めない間は何度断られてもやめず、直すと始まる。

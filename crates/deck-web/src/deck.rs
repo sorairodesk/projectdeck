@@ -6,8 +6,8 @@ use std::borrow::Cow;
 
 use deck_api::{
     ApprovalMode, AttentionItem, AttentionStatus, Column, ContentBlock, DeckEvent, EventEnvelope,
-    GitHubItem, ProjectSummary, Rev, STEP_TOOLS, SaidKind, SourceStatus, StateSnapshot, Timestamp,
-    Track, TrackCard,
+    GitHubItem, ProjectId, ProjectSummary, Rev, STEP_TOOLS, SaidKind, SourceStatus, StateSnapshot,
+    Timestamp, Track, TrackCard,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -101,6 +101,17 @@ fn upsert<T>(items: &mut Vec<T>, item: T, same: impl Fn(&T, &T) -> bool) {
 /// 企画を置き換える。操作の応答を、ストリームの出来事を待たずに画面へ出すためにも使う。
 pub fn put_project(snapshot: &mut StateSnapshot, project: ProjectSummary) {
     upsert(&mut snapshot.projects, project, |a, b| a.id == b.id);
+}
+
+/// 設定のファイルから消したなどで使っていない企画（#2220）の、わけ。使っていれば `None`。
+pub fn idle_reason<'a>(snapshot: &'a StateSnapshot, id: &ProjectId) -> Option<&'a str> {
+    let idle = snapshot.idle_projects.iter().find(|p| p.project == *id);
+    idle.map(|p| p.reason.as_str())
+}
+
+/// 企画の一覧で Active の側に並べるか。
+pub fn is_active(snapshot: &StateSnapshot, project: &ProjectSummary) -> bool {
+    project.active && idle_reason(snapshot, &project.id).is_none()
 }
 
 /// 取得元の状態を置き換える。最終取得の時刻だけが変わったときは出来事が来ないので、
@@ -355,6 +366,7 @@ mod tests {
             said: vec![],
             steps: vec![],
             limit_waits: vec![],
+            idle_projects: vec![],
             codex: None,
         }
     }

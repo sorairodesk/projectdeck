@@ -343,7 +343,7 @@ pub enum Removal {
     Removed,
     /// 設定のファイルの企画。`also_added` は、画面から足した件も残っているか。
     Config { also_added: bool },
-    /// どちらでもない企画（設定のファイルから消したもの）。何も出さない。
+    /// どちらでもない企画（設定のファイルから消したもの）。外すものがない。
     Neither,
 }
 
@@ -629,6 +629,7 @@ mod tests {
             said: vec![],
             steps: vec![],
             limit_waits: vec![],
+            idle_projects: vec![],
             codex: None,
         }
     }

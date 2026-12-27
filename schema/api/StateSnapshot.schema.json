@@ -1642,6 +1642,23 @@
       },
       "type": "object"
     },
+    "IdleProject": {
+      "description": "記録は残っているが、今は使っていない企画。",
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "reason": {
+          "description": "使っていないわけと、戻し方（画面に出せる文）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project",
+        "reason"
+      ],
+      "type": "object"
+    },
     "IssueNumber": {
       "description": "Issue の番号。",
       "format": "uint32",
@@ -3465,6 +3482,13 @@
       "description": "Idea を Issue にするときの設定が「自動」の企画。ない企画は「手動」。",
       "items": {
         "$ref": "#/$defs/IdeaIssueSetting"
+      },
+      "type": "array"
+    },
+    "idle_projects": {
+      "description": "設定のファイルから消したか、ほかの企画に替わったので、作業を始めない企画（#2220）。画面から外した企画は\n[`ProjectSummary::active`] で分かるので入れない。出来事では届かないので、`said` と同じく全体を取り直したときに\n変わる。Swift の型には書き出さない（アプリはまだ使わない）。",
+      "items": {
+        "$ref": "#/$defs/IdleProject"
       },
       "type": "array"
     },

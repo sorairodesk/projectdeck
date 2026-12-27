@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
 
 use deck_api::{
-    AddProjectRequest, CheckProjectRequest, CheckedRepo, ProjectCheck, ProjectClone,
+    AddProjectRequest, CheckProjectRequest, CheckedRepo, IdleProject, ProjectCheck, ProjectClone,
     RegisteredProject, RemoveProjectRequest, SuggestedProject, UnusedProject,
 };
 use deck_sources::{
@@ -41,7 +41,7 @@ use super::*;
 use crate::GhIdentities;
 use crate::coordinator::{coordinator_id, project_of_dot};
 use crate::project_registry::{
-    Around, Entry, PROJECTS_FILE, Place, Refusal, RefusalKind, Renamed, Saved, UnusedKind,
+    Around, Entry, PROJECTS_FILE, Place, Refusal, RefusalKind, Renamed, Saved, Unused, UnusedKind,
     clean_base, clean_name, missing_repo, parse_repo, place, read, review, same_repo, settle_base,
     suggest, suggest_name, write,
 };
@@ -73,6 +73,8 @@ pub struct ProjectRegistry {
     catalog: ProjectCatalog,
     /// 外した企画。同じ ID が設定のファイルにあれば入らない。ほかのロックを持ったまま、短く取ってよい。
     removed: RwLock<HashSet<ProjectId>>,
+    /// `projects.json` にあるのに使っていない件。ほかのロックを持ったまま、短く取ってよい。
+    unused: RwLock<Vec<Unused>>,
     /// 起動のときにファイルを読めず、まだ一覧に合わせていない。
     unreadable: AtomicBool,
     /// 登録のロック。`projects.json` を読んでから、一覧を入れ替え終わるまで持つ。
@@ -98,7 +100,8 @@ impl ProjectRegistry {
             unreadable = true;
             Saved::default()
         });
-        for item in saved.resolve(&config).unused {
+        let unused = saved.resolve(&config).unused;
+        for item in &unused {
             eprintln!(
                 "deck-service: {PROJECTS_FILE} の企画「{}」を使わない: {}",
                 item.id, item.reason
@@ -108,6 +111,7 @@ impl ProjectRegistry {
         Self {
             catalog: ProjectCatalog::new(saved.catalog(&config)),
             removed: RwLock::new(saved.removed_ids(&config)),
+            unused: RwLock::new(unused),
             unreadable: unreadable.into(),
             path,
             config,
@@ -177,9 +181,18 @@ impl ProjectRegistry {
         removed.unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 共有の一覧と外した企画の一覧を、`saved` に合わせる。一覧が変われば `true`。
+    /// 企画 `id` が `projects.json` の使っていない件にあれば、そのわけ。
+    fn why_unused(&self, id: &ProjectId) -> Option<String> {
+        let unused = self.unused.read().unwrap_or_else(|e| e.into_inner());
+        let found = unused.iter().find(|u| u.id.eq_ignore_ascii_case(&id.0));
+        found.map(|item| item.reason.clone())
+    }
+
+    /// 共有の一覧と、外した企画・使っていない件の一覧を、`saved` に合わせる。一覧が変われば `true`。
     fn show(&self, saved: &Saved) -> bool {
         *self.removed.write().unwrap_or_else(|e| e.into_inner()) = saved.removed_ids(&self.config);
+        *self.unused.write().unwrap_or_else(|e| e.into_inner()) =
+            saved.resolve(&self.config).unused;
         let snapshot = saved.catalog(&self.config);
         self.clones.follow(saved, &self.config);
         let changed = *self.catalog.snapshot() != snapshot;
@@ -390,7 +403,42 @@ impl Service {
     pub fn enable_project_registry(&self, registry: ProjectRegistry) -> Result<(), String> {
         self.project_registry
             .set(registry)
-            .map_err(|_| "企画の登録はもう設定してある".to_string())
+            .map_err(|_| "企画の登録はもう設定してある".to_string())?;
+        let state = lock(&self.inner).store.state();
+        let projects = state.map_err(|error| error.to_string())?.projects;
+        let idle = self.projects_not_in_use(&projects);
+        if !idle.is_empty() {
+            let ids: Vec<&str> = idle.iter().map(|idle| idle.project.0.as_str()).collect();
+            eprintln!(
+                "deck-service: 設定のファイルにも、画面から足して使っている企画にもないので、作業を始めない企画: {}（記録は\
+                 残る。戻すには、同じ ID で設定のファイルに書くか、画面で足し直す）",
+                ids.join("、")
+            );
+        }
+        Ok(())
+    }
+
+    /// `projects` のうち、外していないのに今使っていない企画と、画面に出すわけ。`projects.json` を読めず、使っているか
+    /// 分からない企画は入れない。
+    pub(super) fn projects_not_in_use(&self, projects: &[ProjectSummary]) -> Vec<IdleProject> {
+        let Some(registry) = self.project_registry.get() else {
+            return Vec::new();
+        };
+        let removed = registry.removed();
+        let ids = projects.iter().map(|project| &project.id);
+        ids.filter(|id| !registry.is_in_use(id) && !removed.contains(*id))
+            .filter(|id| !self.is_project_unknown(id))
+            .map(|id| IdleProject {
+                project: id.clone(),
+                reason: match registry.why_unused(id) {
+                    Some(why) => format!("使っていない企画なので、作業は始めません。{why}。"),
+                    None => format!(
+                        "設定のファイルから消えています。作業は始めません。戻すには、同じ ID「{id}」で設定のファイルに書いて\
+                         起動し直すか、同じリポジトリを画面で足し直します。"
+                    ),
+                },
+            })
+            .collect()
     }
 
     pub(super) fn registry(&self) -> Result<&ProjectRegistry, ApiError> {
@@ -906,9 +954,12 @@ impl Service {
                     "{UNKNOWN}。ファイルを直すと、起動し直さなくても、画面の更新か次の見回りのあとに始められる（企画「{id}」）"
                 )
             }
-            false => format!(
-                "企画「{id}」は、設定のファイルにも、画面から足して使っている企画にもないので、作業を始められない。同じリポジトリの企画が設定のファイルにあれば、そちらを使う"
-            ),
+            false => match self.project_registry.get().and_then(|r| r.why_unused(id)) {
+                Some(why) => format!("企画「{id}」は使っていないので、作業を始められない。{why}"),
+                None => format!(
+                    "企画「{id}」は設定のファイルにないので、始められない。戻すには、同じ ID で設定に書くか、画面で足し直す"
+                ),
+            },
         }))
     }
 

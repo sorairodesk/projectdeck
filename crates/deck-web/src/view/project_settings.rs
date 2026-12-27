@@ -109,6 +109,16 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
             })
         }
     });
+    // 設定のファイルから消えた企画（#2220）は、切り替えても動かないので、わけと戻し方だけを出す。
+    let idle = memo({
+        let project = project.clone();
+        move |_| {
+            snapshot.with(|s| {
+                let why = s.as_ref().and_then(|s| deck::idle_reason(s, &project));
+                why.map(str::to_owned)
+            })
+        }
+    });
     let switching = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     // 非アクティブにする前に、もう一度押してもらう（#365）。誤って押しても企画が帯から消えない。
@@ -140,7 +150,12 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
         }
     };
     view! {
-        <div class="actions">
+        {move || idle.get().map(|why| view! {
+            <Notice kind=NoticeKind::Warn>
+                {why}" "<a href=route::NEW_PROJECT_HREF>"企画を足す画面"</a>
+            </Notice>
+        })}
+        <div class="actions" style=move || idle.with(Option::is_some).then_some("display: none")>
             <span>{move || if active.get() { "Active" } else { "非アクティブ" }}</span>
             <Show
                 when=move || confirming.get()

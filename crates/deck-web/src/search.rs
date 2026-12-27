@@ -606,6 +606,7 @@ mod tests {
             said: vec![],
             steps: vec![],
             limit_waits: vec![],
+            idle_projects: vec![],
             codex: None,
         }
     }
