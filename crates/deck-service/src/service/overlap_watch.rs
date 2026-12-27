@@ -909,13 +909,13 @@ impl Service {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let sessions: HashMap<&SessionId, &AgentSession> =
             state.sessions.iter().map(|s| (&s.id, s)).collect();
-        let removed = self.removed_projects();
+        let removed = self.unused_projects(state);
         for track in state.tracks.iter().filter(|t| watched(t)) {
             if self.cloud_thread(&track.id).is_some() {
                 continue;
             }
             watching.insert(track.id.clone());
-            // 外した企画の作業は比べず、知らせたことと答えを、足し直すときまで覚えておく（#419）。
+            // 使っていない企画（外したものなど）の作業は比べず、知らせたことと答えを、足し直すときまで覚えておく（#419）。
             if removed.contains(&track.project) {
                 skipped.insert(track.id.clone());
                 continue;
@@ -1093,9 +1093,9 @@ impl Service {
             "deck-service: ぶつかりの見張り: 「{}」を「{}」が終わるまで待たせる",
             asked.later.title, asked.earlier.title
         );
-        // 外した企画の作業は、もう Deck からは進めないので、順番だけを変える（#419）。
+        // 使っていない企画（外したものなど）の作業は、もう Deck からは進めないので、順番だけを変える（#419）。
         let later = state.tracks.iter().find(|t| t.id == asked.later.track);
-        if later.is_some_and(|track| self.is_project_removed(&track.project)) {
+        if later.is_some_and(|track| !self.is_project_in_use(&track.project)) {
             return Ok(());
         }
         // 後の Track の、今動いている作業のセッションすべてに知らせる（見つけたときのセッションが
