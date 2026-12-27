@@ -39,13 +39,21 @@ const GIVEN_UP_RETRY_SECS: i64 = 86_400 - RETRY_MAX_SECS;
 /// `Inner::sources` の中の GitHub Projects の位置。Project の設定がなければ、この要素はない。
 pub(super) const SOURCE: usize = 2;
 
+/// Status を読んだ Project を次に読むまでの、項目 100 件あたりの秒数。変わった分だけを読めず、100 件で GraphQL の
+/// 1 点を使うので、項目が増えたら間を空けて、使う点数を1時間に 600 点までにする。
+const REST_SECS_PER_100_ITEMS: usize = 6;
+
 /// GitHub Projects の取得の状態。
 #[derive(Debug, Default)]
 pub(super) struct BoardFetch {
-    /// 前回、すべての Project の Status を取得できた時刻。
+    /// Project ごとの、次に読んでよい時刻（UNIX 秒）。
+    next: HashMap<BoardRef, i64>,
+    /// 前回、読む時期の来た Project の Status をすべて取得できた時刻。
     at: Option<Timestamp>,
     /// 直前の取得か、利用枠の確認の失敗。
     error: Option<String>,
+    /// `error` が利用枠の確認の失敗か。
+    no_quota: bool,
 }
 
 /// `attempts` 回失敗した待ちがもう一度失敗したときに、次に送るまでの秒数。
@@ -178,6 +186,7 @@ impl Service {
         if let Err(error) = self.board_reader.check_quota() {
             let mut inner = lock(&self.inner);
             inner.board_fetch.error = Some(error.to_string());
+            inner.board_fetch.no_quota = true;
             return self.report_boards(&mut inner);
         }
         let label = self.pickup_label();
@@ -233,24 +242,47 @@ impl Service {
         let mut boards: Vec<&BoardRef> = self.boards.values().collect();
         boards.sort_by_key(|board| (board.owner(), board.number()));
         boards.dedup();
+        let started = self.clock.now().unix_secs();
+        // 利用枠が切れていれば、戻ったことをすぐ伝えられるように、間を空けない（切れている間は読まない）。
+        let next = {
+            let inner = lock(&self.inner);
+            (!inner.board_fetch.no_quota).then(|| inner.board_fetch.next.clone())
+        };
+        if let Some(next) = next {
+            boards.retain(|board| next.get(board).is_none_or(|next| started >= *next));
+            if boards.is_empty() {
+                return Ok(());
+            }
+        }
         let mut error = self.board_reader.check_quota().err();
+        let no_quota = error.is_some();
         let mut fetched = Vec::new();
         if error.is_none() {
             for board in boards {
                 match self.board_reader.fetch_items(&github_board(board)) {
                     Ok(items) => fetched.push((board, items)),
-                    Err(failed) => error = Some(failed),
+                    Err(failed) => {
+                        // 休ませずに、次の回にまた読む。
+                        lock(&self.inner).board_fetch.next.remove(board);
+                        error = Some(failed);
+                    }
                 }
             }
         }
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         for (board, items) in &fetched {
+            let rest = items.len() / 100 * REST_SECS_PER_100_ITEMS;
+            let rest = i64::try_from(rest).unwrap_or(i64::MAX);
+            // 定期の処理の間隔と合うように、読み始めた時刻から数える。
+            let next = started.saturating_add(rest);
+            inner.board_fetch.next.insert((*board).clone(), next);
             self.import_board(&mut inner, now, board, items)?;
         }
         if error.is_none() {
             inner.board_fetch.at = Some(now);
         }
+        inner.board_fetch.no_quota = no_quota;
         inner.board_fetch.error = error.map(|error| error.to_string());
         self.report_boards(&mut inner)
     }

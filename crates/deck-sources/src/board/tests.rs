@@ -42,32 +42,40 @@ fn boards(runner: FakeRunner) -> GitHubBoards<FakeRunner> {
 
 #[test]
 fn items_carry_status_and_its_time() {
-    let line =
-        format!("gh api graphql --paginate --slurp -f {ITEMS_QUERY} -f owner=me -F number=3");
-    let page = |nodes: serde_json::Value| json!({"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": nodes}}}}});
+    let line = format!("gh api graphql -f {ITEMS_QUERY} -f owner=me -F number=3");
+    let page = |nodes: serde_json::Value, next: Option<&str>| {
+        json!({"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": nodes,
+            "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}}}}}})
+        .to_string()
+    };
     let status = |name: &str| json!({"name": name, "updatedAt": "2026-12-02T00:00:00Z"});
     let node = |id: &str, field: serde_json::Value, content: serde_json::Value| {
         json!({"id": id, "updatedAt": "2026-12-01T00:00:00Z",
                "fieldValueByName": field, "content": content})
     };
     let issue = |n: u32| json!({"url": format!("https://github.com/Me/App/issues/{n}")});
-    let pages = json!([
-        page(json!([
+    let first = page(
+        json!([
             node("a", status("In progress"), issue(1)),
             node("draft", status("Todo"), json!({})),
-        ])),
-        page(json!([
+        ]),
+        Some("c1"),
+    );
+    let second = page(
+        json!([
             node("b", status("Backlog"), issue(2)),
             node(
                 "c",
                 json!(null),
                 json!({"url": "https://github.com/me/app/pull/3"})
             ),
-        ])),
-    ]);
-    let items = boards(FakeRunner::default().ok(&line, &pages.to_string()))
-        .fetch_items(&board())
-        .unwrap();
+        ]),
+        None,
+    );
+    let runner = FakeRunner::default()
+        .ok(&line, &first)
+        .ok(&format!("{line} -f endCursor=c1"), &second);
+    let items = boards(runner).fetch_items(&board()).unwrap();
     let got: Vec<_> = items
         .iter()
         .map(|i| (i.item.clone(), i.status, i.updated_at))
@@ -329,11 +337,9 @@ fn every_call_uses_the_account_of_the_owner() {
     let add = format!("gh api graphql -f {ADD_QUERY} -f project=P -f content=C");
     let set =
         format!("gh api graphql -f {SET_QUERY} -f project=P -f item=I -f field=F -f option=o-Todo");
-    let items = format!(
-        "gh api graphql --paginate --slurp -f {ITEMS_QUERY} -f owner=example-org -F number=2"
-    );
-    let empty_items =
-        json!([{"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": []}}}}}]);
+    let items = format!("gh api graphql -f {ITEMS_QUERY} -f owner=example-org -F number=2");
+    let empty_items = json!({"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": [],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}}}}}});
     let rate = format!("gh api graphql -f {}", crate::github::RATE_QUERY);
     let issues = |owner: &str, name: &str| {
         format!(
