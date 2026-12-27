@@ -16,13 +16,16 @@
 //!   書かない。
 //! - 節目は Track のスレッドに1行ずつ積む。クラウドで動かす Track は「クラウドの作業：…」のスレッド、
 //!   それ以外は「作業の節目：…」のスレッド（なければ作る）。
+//! - bot が添えた、列を動かした理由も、同じスレッドに書く。利用者などが承認した移動は `runtime` を持ったまま
+//!   記録するので、理由を控え（[`ProgressMemory`]）に積み、ロックを持たない次の回に書く（#1210）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use deck_api::*;
 use deck_store::{BoardMove, StoreError, StoreWrite, StoredState};
 
-use super::super::{Service, batch, lock};
+use super::super::dot_writes::DotWrite;
+use super::super::{Service, batch, internal, lock};
 use super::{github_items, issue_of, pr_of};
 
 /// 節目を書くスレッドの題の頭（クラウドで動かさない Track）。
@@ -46,11 +49,47 @@ pub(crate) struct Milestone {
     pub merged_into: Option<String>,
 }
 
-/// 覚えた節目の鍵。
+/// 覚えた節目の鍵と、まだスレッドに書いていない移動の理由。
 #[derive(Debug, Default)]
 pub(crate) struct ProgressMemory {
     seeded: bool,
     seen: HashSet<String>,
+    reasons: Vec<MoveReason>,
+}
+
+/// bot が添えた、列を動かした理由。動かした記録と一緒に決まり、あとからスレッドに書く。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MoveReason {
+    track: TrackId,
+    text: String,
+    /// 動かした記録の番号から作る鍵。書き直しても、投稿は1件になる。
+    key: String,
+}
+
+impl MoveReason {
+    /// `rev` で記録した書き込みが、理由のある移動なら、その理由。
+    fn of(write: &DotWrite, rev: Rev) -> Option<Self> {
+        let DotWrite::MoveTrack {
+            track,
+            from,
+            to,
+            reason: Some(reason),
+            ..
+        } = write
+        else {
+            return None;
+        };
+        Some(Self {
+            track: track.clone(),
+            text: format!(
+                "bot が列を「{}」から「{}」に動かした：{reason}",
+                column_name(*from),
+                column_name(*to)
+            ),
+            // 時刻だと、同じ秒に2度動かしたときに鍵が重なり、2度目の理由が書けない。
+            key: format!("move:{}", rev.0),
+        })
+    }
 }
 
 impl ProgressMemory {
@@ -267,6 +306,8 @@ fn advanced(track: &Track, fresh: &[&Milestone]) -> Option<Column> {
 impl Service {
     /// 新しい節目で Track の列を進め、Track のスレッドに書く。定期の処理から呼ぶ。
     pub fn advance_track_progress(&self) -> Result<(), StoreError> {
+        // もう動かした記録の続きで、bot の新しい仕事ではないので、停止中でも書く。
+        self.write_move_reasons();
         // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
         if !self.bot_running() {
             return Ok(());
@@ -301,7 +342,7 @@ impl Service {
                 .map(|m| m.key.as_str())
                 .collect::<Vec<_>>()
                 .join(",");
-            if let Err(error) = self.post_milestone(&state, track, &lines.join("\n"), &key) {
+            if let Err(error) = self.post_milestone(track, &lines.join("\n"), &key) {
                 eprintln!(
                     "deck-service: Track {} の節目を書けない: {}",
                     track.id, error.message
@@ -380,15 +421,63 @@ impl Service {
         Ok(moved)
     }
 
+    /// `rev` で記録した bot の書き込みが理由のある移動なら、理由を控えに積む。書くのは
+    /// [`Self::write_move_reasons`]。`runtime` や `inner` のロックを持ったまま呼んでよい。
+    pub(in crate::service) fn keep_move_reason(&self, write: &DotWrite, rev: Rev) {
+        if let Some(reason) = MoveReason::of(write, rev) {
+            lock(&self.track_progress).reasons.push(reason);
+        }
+    }
+
+    /// 控えに積んだ理由を、Track のスレッドに1行ずつ書く。書けなくても、動かしたことは取り消さない。
+    /// `runtime` と `inner` のロックを持たずに呼ぶ。
+    pub(in crate::service) fn write_move_reasons(&self) {
+        let reasons = std::mem::take(&mut lock(&self.track_progress).reasons);
+        if reasons.is_empty() {
+            return;
+        }
+        let state = lock(&self.inner).store.state();
+        let mut left = Vec::new();
+        for reason in reasons {
+            let written = match &state {
+                Ok(state) => match state.tracks.iter().find(|t| t.id == reason.track) {
+                    Some(track) => self.post_milestone(track, &reason.text, &reason.key),
+                    None => continue,
+                },
+                Err(error) => Err(internal(error)),
+            };
+            let Err(error) = written else {
+                continue;
+            };
+            eprintln!(
+                "deck-service: Track {} の理由を書けない: {}",
+                reason.track, error.message
+            );
+            // 保存先の失敗だけ、次の回に書き直す。鍵が使われている（もう書いた）ものや、書く先の企画が
+            // ないものは、やり直しても変わらない。
+            if error.kind == ApiErrorKind::Internal {
+                left.push(reason);
+            }
+        }
+        if !left.is_empty() {
+            let mut memory = lock(&self.track_progress);
+            // 書いている間に積まれたものより先に動かしたので、前に戻す。
+            left.append(&mut memory.reasons);
+            memory.reasons = left;
+        }
+    }
+
     /// Track のスレッドに節目を書く。スレッドがなければ作る。投稿が `runtime` と `inner` のロックを取るので、
     /// どちらも持たずに呼ぶ。
     pub(in crate::service) fn post_milestone(
         &self,
-        state: &StoredState,
         track: &Track,
         text: &str,
         key: &str,
     ) -> Result<(), ApiError> {
+        // スレッドがあるかを読んでから作るまでを、ほかの節目と重ねない（重なると2本できる。#1210）。
+        let _posting = lock(&self.milestone_posting);
+        let state = lock(&self.inner).store.state()?;
         let cloud = self.cloud_thread(&track.id);
         let prefix = if cloud.is_some() {
             CLOUD_THREAD_PREFIX
@@ -423,6 +512,7 @@ impl Service {
                 Err(error) => return Err(error),
             }
         }
+        self.bot_boundary("milestone_thread");
         let created = self.create_text_thread(
             &track.project,
             &CreateTextThreadRequest {
