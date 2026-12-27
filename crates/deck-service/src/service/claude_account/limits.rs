@@ -74,6 +74,11 @@ impl AccountLimit {
         !self.waiting(now) && self.until.secs_until(now) < MARGIN_SECS + FORGET_SECS
     }
 
+    /// 戻ったとみなして忘れてよいか。
+    fn over(&self, now: Timestamp) -> bool {
+        !self.waiting(now) && !self.half_open(now)
+    }
+
     fn hits(&self, account: &str, model: Option<&str>) -> bool {
         self.account == account && self.kind.applies_to(model)
     }
@@ -260,6 +265,13 @@ impl AccountLimits {
             },
             None => LimitPhase::Closed,
         }
+    }
+
+    /// `account` で、`one` と `other` のモデルの両方に当たる枠が切れているか（戻ったかがまだ分からないものを含む）。
+    pub(super) fn shared(&self, account: &str, one: &str, other: &str, now: Timestamp) -> bool {
+        let limits = lock(&self.limits);
+        let mut limits = limits.iter().filter(|known| !known.over(now));
+        limits.any(|known| known.hits(account, Some(one)) && known.hits(account, Some(other)))
     }
 
     /// 戻る時刻を過ぎた枠で、続きを1件試したことを残す。

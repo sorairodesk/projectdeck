@@ -119,6 +119,57 @@ async fn work_goes_on_in_the_same_conversation_after_the_reset() {
     assert_eq!((asked(&h, &id), starts(&h).len()), (1, 1));
 }
 
+/// 枠が戻って続きを頼んだ会話が動いている間は、dot が同じ Issue を頼んでも、2つ目を始めず、待たせもしない。続きが終わるか、
+/// 会話が別の頼みに答えているときと、別の Issue の頼みは断らない（#1823）。
+#[tokio::test]
+async fn work_that_goes_on_is_not_started_beside_itself() {
+    for order in [Some(ALONE), None] {
+        let (h, app) = match order {
+            Some(order) => deck(order).await,
+            None => crate::start_queue::open_queue(Devices::none()).await,
+        };
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let id = started(&h, &app, 1, "opus").await;
+        let track = two_issues(&h).await;
+        // 続きの頼みが、最初の指示（50番）よりあとになるようにする。
+        h.runtime.0.lock().unwrap().seq = 100;
+        stop_by_limit(&h, &id, "t1");
+        look(&h);
+        h.advance(BACK);
+        look(&h);
+        assert_eq!(asked(&h, &id), 1, "{order:?}");
+        let args = json!({ "track": track, "repo": "o/r", "issue": 1, "prompt": "#1 をやり直す" });
+        let refused = async |when: &str| {
+            let (is_error, text) =
+                tool(&app, "project-p", "start_track_session", args.clone()).await;
+            assert!(
+                is_error && text.contains("重ねて始めない"),
+                "{when}: {text}"
+            );
+        };
+        refused("返事の前").await;
+        h.emit(vec![
+            in_state(&id, SessionState::Working),
+            said(&id, 700, MessageRole::Assistant, "続きから進めます"),
+        ]);
+        assert!(states(&h).await.is_empty());
+        refused("返事が始まったあと").await;
+        h.advance(600);
+        look(&h);
+        assert_eq!(starts(&h).len(), 1, "待たせてもいない");
+        assert_eq!(start_issue(&app, &track, 3, "opus").await["status"], "done");
+        h.emit(vec![said(&id, 701, MessageRole::User, "別の頼み")]);
+        start_issue(&app, &track, 1, "opus").await;
+    }
+    let (h, app, id) = stopped().await;
+    h.advance(BACK);
+    look(&h);
+    answered(&h, &id, "t2");
+    h.advance(600);
+    let again = ask_start(&h, &app, 1, "opus").await;
+    assert_eq!(again["status"], "done", "{again}");
+}
+
 /// 利用者が画面から始めた、採用した Track の作業も続ける。
 #[tokio::test]
 async fn adopted_work_started_from_the_screen_goes_on() {

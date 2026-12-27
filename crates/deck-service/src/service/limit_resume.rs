@@ -83,6 +83,13 @@ const LIMIT_PHOTO_NOTE: &str = "（この会話は、Claude の利用枠が切�
 const LIMIT_DOT_NOTE: &str = "（この会話は、Claude の利用枠が切れて、前のターンが途中で止まっていました。上の知らせを見たあと、\
 deck_state で今の様子を見直して、途中だったことの続きも進めてください。済んでいることは、やり直さないでください。）";
 
+/// 止まった会話に、途中だった作業の続きを頼む文か（ほかの知らせに添えたものも）。
+pub(super) fn asks_to_go_on(text: &str) -> bool {
+    [LIMIT_RESUME_TEXT, LIMIT_NOTE, LIMIT_PHOTO_NOTE]
+        .iter()
+        .any(|note| text.contains(note))
+}
+
 const WHY_EXPIRED: &str = "止まってから24時間を過ぎたので、自動では続けません";
 const WHY_TOO_FAR: &str = "枠が戻るのが、止まってから24時間より先になるので、自動では続けません";
 const WHY_OFF: &str = "枠が戻ったあとに自動で続ける設定が切なので、続けません";
