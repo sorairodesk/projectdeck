@@ -40,7 +40,7 @@ pub fn state_text(
         LimitStopState::Asked => "続きを頼み、返事を待っています".into(),
         LimitStopState::Expired => left("止まってから24時間を過ぎるため"),
         LimitStopState::GaveUp => left("続きが3回続けて枠切れで止まったため"),
-        LimitStopState::Off => left("止まったとき、自動で続ける設定が切だったため"),
+        LimitStopState::Off => left("自動で続ける設定を切にしたため"),
         LimitStopState::NotAdopted => left("採用した Track の作業ではないため"),
         LimitStopState::TrackStopped => match hold {
             Some(hold @ WaitHold::TrackAndBotStopped) => chat::limit_after(hold).into(),

@@ -354,7 +354,7 @@ async fn only_a_pr_that_ended_after_the_stop_ends_the_wait() {
 pub(crate) async fn move_to(h: &Harness, track: &TrackId, column: Column) {
     let change = UpdateTrackRequest {
         column: Some(column),
-        ..track_change("move")
+        ..track_change(&format!("move-{column:?}-{}", h.clock.now().unix_secs()))
     };
     let moved = h.post(&format!("/v2/tracks/{track}"), &change).await;
     assert!(moved.status().is_success(), "{:?}", moved.status());
@@ -523,6 +523,35 @@ async fn work_held_past_a_day_is_told() {
     h.advance(3_600);
     h.advance(3_600);
     assert_eq!((asked(&h, &id), told(&h, "24時間を過ぎた")), (0, 1));
+}
+
+/// 戻る時刻が分からなければ、24時間を過ぎるまでは「24時間より先」と言わずに待つ。
+#[tokio::test]
+async fn an_unknown_reset_is_not_called_too_far() {
+    let (h, app) = alone().await;
+    let older = by_user(&h, 1).await;
+    h.emit(vec![in_state(&older, SessionState::Idle)]);
+    h.advance(60);
+    let id = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &id, "t1");
+    // ほかの会話が動いている間は、頼まずに待つ。
+    h.emit(vec![in_state(&older, SessionState::Working)]);
+    h.advance(24 * 3_600 - 300);
+    let hit = RateLimit {
+        until: None,
+        ..limit(&h, RateLimitKind::Session, 0)
+    };
+    let here = HostId(HERE.into());
+    h.service
+        .note_claude_account_limit(Some("team"), &here, hit);
+    h.advance(60);
+    assert_eq!(told(&h, "24時間より先になる"), 0);
+    signal(&h, &id, "own", LimitSignal::Hit(hit));
+    fail(&h, &id, "own");
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+    assert_eq!(told(&h, "失敗しました"), 0);
+    h.advance(240);
+    assert_eq!(told(&h, "24時間を過ぎた"), 1);
 }
 
 /// 止まったあとの、裏のサブエージェントの発言と、枠切れの文だけの返事は、だれかが進めたとはみなさない。
@@ -817,6 +846,94 @@ async fn the_switch_turns_everything_off() {
     assert_eq!(asked(&h, &id), 1);
 }
 
+/// 待つ間に全体の設定を切にするか採用を外したら、カードも bot も一覧も「続ける」とは言わない。枠が戻る前に元に戻せば続ける。
+#[tokio::test]
+async fn a_wait_that_will_not_go_on_is_not_shown_as_going_on() {
+    for (case, state) in [
+        ("設定を切", LimitStopState::Off),
+        ("Idea に戻す", LimitStopState::NotAdopted),
+    ] {
+        let (h, app, id) = stopped().await;
+        let track = TrackId(track_id(&h, 1).await);
+        for goes_on in [true, false, true] {
+            h.advance(10);
+            match case {
+                "設定を切" => {
+                    switch(&h, goes_on).await;
+                }
+                _ => {
+                    let column = if goes_on { Column::Todo } else { Column::Idea };
+                    move_to(&h, &track, column).await;
+                }
+            }
+            let shown = if goes_on {
+                LimitStopState::Waiting
+            } else {
+                state
+            };
+            assert_eq!(states(&h).await, [shown], "{case}");
+            let label = badge(&h, 1).await.unwrap_or_default();
+            assert_eq!(label.contains("続ける"), goes_on, "{case}: {label}");
+            let (_, text) = tool(&app, "project-p", "deck_state", json!({})).await;
+            let marked = text.contains("waiting_for_usage_limit");
+            assert_eq!(marked, goes_on, "{case}: {text}");
+        }
+        h.advance(BACK);
+        assert_eq!(asked(&h, &id), 1, "{case}");
+    }
+}
+
+/// 続けないと決めた作業は、設定を入れ直しても、サービスを入れ直しても、CLI が自分で始めたターンがまた枠切れになっても続けない。
+#[tokio::test]
+async fn a_decision_not_to_go_on_survives_another_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = open(dir.path(), None);
+    switch(&h, false).await;
+    let id = stop_in(&h).await;
+    assert_eq!(states(&h).await, [LimitStopState::Off]);
+    switch(&h, true).await;
+    for turn in ["own1", "own2"] {
+        stop_again(&h, &id, turn);
+        assert_eq!(states(&h).await, [LimitStopState::Off], "{turn}");
+        h.advance(BACK);
+        h.advance(600);
+        assert_eq!(sent(&h, &id), 0, "{turn}");
+        h.service.shutdown();
+        drop(h);
+        h = open(dir.path(), None);
+    }
+}
+
+/// 続きへの返事を待つ間に利用者が送った発言も枠切れになったら、その発言が止まったものとして、回数も24時間も数え直す。
+#[tokio::test]
+async fn a_message_after_the_continuation_starts_the_count_over() {
+    let (h, _app, id) = stopped().await;
+    let first = list(&h).await.stops[0].stopped_at;
+    let mut seq = 700;
+    for turn in 1..=5 {
+        h.advance(BACK);
+        assert_eq!(asked(&h, &id), turn);
+        // 続きの文そのものは、会話に残っても数え直さない。
+        let mut texts = vec![h.sent().pop().unwrap().1];
+        if turn == 2 {
+            texts.push("表も直して".into());
+        }
+        for text in texts {
+            seq += 1;
+            h.emit(vec![said(&id, seq, MessageRole::User, &text)]);
+        }
+        stop_by_limit(&h, &id, &format!("r{turn}"));
+        let left = if turn == 5 {
+            LimitStopState::GaveUp
+        } else {
+            LimitStopState::Waiting
+        };
+        assert_eq!(states(&h).await, [left], "{turn}");
+        let since = list(&h).await.stops[0].stopped_at;
+        assert_eq!(since == first, turn < 2, "{turn}");
+    }
+}
+
 /// 採用していない Track の作業は続けず、一覧に出す。
 #[tokio::test]
 async fn work_on_an_idea_is_only_listed() {
@@ -861,6 +978,36 @@ async fn a_track_stopped_after_failures_waits_for_the_user() {
     look(&h);
     assert_eq!(told(&h, "進むもの: 作業のセッション"), 1);
     assert_eq!(told(&h, "send_to_session で続けてください"), 0);
+}
+
+/// 待つ間に全体の設定を切にしたら、止めた Track を再開したとき、bot に「頼まなくても進む」とは言わない。
+#[tokio::test]
+async fn a_wait_that_will_not_go_on_is_left_to_the_bot() {
+    for on in [true, false] {
+        let (h, _app) = alone().await;
+        let id = by_user(&h, 1).await;
+        for turn in ["f1", "f2", "f3"] {
+            fail(&h, &id, turn);
+        }
+        look(&h);
+        stop_by_limit(&h, &id, "t1");
+        switch(&h, on).await;
+        let asks = h.state().await.attention;
+        let ask = asks.iter().find(|a| a.id.0.starts_with("track-attempts:"));
+        let resume = AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+        });
+        let done = answer(&h, &ask.unwrap().id, resume, "resume").await;
+        assert!(done.status().is_success());
+        look(&h);
+        h.advance(600);
+        look(&h);
+        let going = told(&h, "進むもの: 作業のセッション");
+        assert_eq!(going, usize::from(on));
+        let start = told(&h, "send_to_session で続けてください");
+        assert_eq!(start, usize::from(!on));
+    }
 }
 
 /// 利用枠切れでない失敗と、利用者が止めたターンには、続きを頼まない。

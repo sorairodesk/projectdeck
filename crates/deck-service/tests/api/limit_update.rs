@@ -1025,9 +1025,14 @@ async fn waiting_while_another_goes_on(h: &Harness) -> (SessionId, SessionId) {
 
 /// 写真の頼みを渡す。答えるターンを返す。
 async fn ask_photos(h: &Harness, id: &SessionId) -> String {
-    let say = json!({ "session": id, "text": PHOTOS });
+    hand(h, id, PHOTOS).await
+}
+
+/// Deck の知らせ `text` を渡す。答えるターンを返す。
+async fn hand(h: &Harness, id: &SessionId, text: &str) -> String {
+    let say = json!({ "session": id, "text": text });
     written(&mcp_router(h.service.clone()), "send_to_session", say).await;
-    assert_eq!(sent_to(h, id, PHOTOS), 1);
+    assert_eq!(sent_to(h, id, text), 1);
     format!("fake-turn-{}", h.sent().len())
 }
 
@@ -1040,10 +1045,12 @@ fn interrupt(end: &mut DeckEvent) {
 }
 
 /// 続きの頼みを添えずに Deck の知らせを渡した会話は、その返事のあとも待ち、ほかの会話が終わったら続きを1回頼む（#1793）。
-/// 返事がまた枠切れになっても、待つ間か返事の途中でサービスが入れ直っても（更新の準備で返事を止めたときも）、CLI が自分で始めたターンが先に終わっても、
-/// 返事の終わりを取り逃しても同じ。利用者が発言したか止めたか、返事が失敗したときは、今までどおり頼まない。
+/// 返事がまた枠切れになっても、待つ間か返事の途中でサービスが入れ直っても（更新の準備で返事を止めたときも）、CLI が自分で
+/// 始めたターンが先に終わっても、返事の終わりを取り逃しても、そのあとすぐ次の知らせが渡っても同じ。利用者が発言したか
+/// 止めたか、返事が失敗したときは、今までどおり頼まない。
 #[tokio::test]
 async fn a_notice_without_the_continuation_leaves_it_waiting() {
+    const CI: &str = "［Deck からの PR の知らせ］PR #7 の CI が落ちました";
     for (case, asks) in [
         ("返事", 1),
         ("待つ間に入れ直し", 1),
@@ -1051,6 +1058,8 @@ async fn a_notice_without_the_continuation_leaves_it_waiting() {
         ("終わりを取り逃す", 1),
         ("また枠切れ", 1),
         ("返事の途中で入れ直し", 1),
+        ("終わりを取り逃して2通め", 1),
+        ("入れ直しのあとに2通め", 1),
         ("更新の準備で止めて入れ直し", 1),
         ("利用者の発言", 0),
         ("中断", 0),
@@ -1071,7 +1080,10 @@ async fn a_notice_without_the_continuation_leaves_it_waiting() {
             h.advance(10);
         }
         h.advance(BACK);
-        let turn = ask_photos(&h, &id).await;
+        let turn = match case {
+            "入れ直しのあとに2通め" => hand(&h, &id, CI).await,
+            _ => ask_photos(&h, &id).await,
+        };
         // 答えている間は、ほかの会話が終わっても、割り込まない。会話の様子がまだ「待機中」に見えるときも同じ。
         h.emit(vec![in_state(&other, SessionState::Idle)]);
         h.advance(60);
@@ -1092,6 +1104,18 @@ async fn a_notice_without_the_continuation_leaves_it_waiting() {
         match case {
             "また枠切れ" => stop_again(&h, &id, &turn),
             "返事の途中で入れ直し" => h = reopen(h),
+            "入れ直しのあとに2通め" | "終わりを取り逃して2通め" => {
+                let turn = if case.starts_with("入れ直し") {
+                    h = reopen(h);
+                    ask_photos(&h, &id).await
+                } else {
+                    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+                    hand(&h, &id, CI).await
+                };
+                h.owned_state(&id, SessionState::Working, SessionRole::Work);
+                h.emit(vec![finished(&id, &turn, false)]);
+                h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+            }
             "更新の準備で止めて入れ直し" => {
                 h.service.start_drain(600, true).unwrap();
                 let stop = PauseStop {
@@ -1116,8 +1140,12 @@ async fn a_notice_without_the_continuation_leaves_it_waiting() {
             "中断" => interrupt(&mut end),
             _ => {}
         }
-        if case != "また枠切れ" && !case.contains("入れ直し") || case == "待つ間に入れ直し"
-        {
+        let done = [
+            "また枠切れ",
+            "返事の途中で入れ直し",
+            "更新の準備で止めて入れ直し",
+        ];
+        if !done.contains(&case) && !case.contains("2通め") {
             if case != "終わりを取り逃す" {
                 h.emit(vec![end]);
             }
