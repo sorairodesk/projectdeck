@@ -321,8 +321,7 @@ impl Service {
     /// 日次を数える日の境に使う、サービスの PC の時差。`date` コマンドを待つことがあるので、`runtime`・`inner` の
     /// ロックを取る前に呼ぶ（#783）。
     fn pressure_day_offset(&self) -> i32 {
-        let now = self.clock.now();
-        lock(&self.attention_digest).offset(now)
+        self.utc_offset(self.clock.now())
     }
 
     /// 企画の実測。既存の開始ゲートと同じ企画帰属・除外規則で未解決を数え、日次は #764 のサービスの PC の
@@ -1401,6 +1400,7 @@ mod tests {
             assert!(!if_match_holds(header, current), "一致しない: {header}");
         }
     }
+
     #[test]
     fn a_policy_put_reads_the_utc_offset_before_it_takes_the_store_locks() {
         let home = tempfile::tempdir().unwrap();

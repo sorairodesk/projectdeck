@@ -887,7 +887,8 @@ impl Service {
         let Some(answered_at) = later.resolved_at else {
             return Ok(());
         };
-        let offset = lock(&self.attention_digest).offset(now);
+        // `runtime` のロックを持っているので、`date` を待たない（#2355）。
+        let offset = self.last_utc_offset();
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
         let dots = inner.store.coordinators()?;
@@ -1712,5 +1713,22 @@ mod tests {
         assert_eq!(again.file, groups.file);
         assert_eq!(again.file.conflicts.len(), KEPT);
         assert_eq!(again.file.conflicts[0].found_at.unix_secs(), 1);
+    }
+
+    #[test]
+    fn the_conflict_check_uses_the_last_read_time_zone_instead_of_waiting_for_date() {
+        let home = tempfile::tempdir().unwrap();
+        let service = crate::service::checkpoints::tests::service(home.path());
+        // 読み直す間隔をとうに過ぎた時間帯。
+        let long_ago = Timestamp::from_unix_secs(0).unwrap();
+        lock(&service.attention_digest).set_read_offset(long_ago, 9 * 3600);
+        let mut answered = item("dot-ask:project-p:1", "進めますか", &["はい", "いいえ"]);
+        answered.resolved_at = Some(service.clock.now());
+        service.find_answer_conflict(&answered).unwrap();
+        assert_eq!(
+            lock(&service.attention_digest).read_offset_at(),
+            Some(long_ago),
+            "ロックの中で読み直さない"
+        );
     }
 }
