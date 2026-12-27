@@ -3,6 +3,34 @@ import XCTest
 
 @testable import DeckKit
 
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
+/// 応答の前に、テストの処理を1回挟む通信。
+private final class PausedTransport: DeckTransport, @unchecked Sendable {
+    let base: FakeTransport
+    @MainActor var hook: (@MainActor () async -> Void)?
+
+    init(_ base: FakeTransport) {
+        self.base = base
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        await runHook()
+        try Task.checkCancellation()
+        return try await base.send(request)
+    }
+
+    @MainActor private func runHook() async {
+        guard let run = hook else { return }
+        hook = nil
+        await run()
+    }
+
+    func stream(_ request: URLRequest) -> StreamConnection { base.stream(request) }
+}
+
 /// つながらないときに押した文を溜め、押した順に同じ鍵で送る（#219③）。Web の outbox.rs と同じ場合を見る。
 final class MessageOutboxTests: XCTestCase {
     private let now = date("2026-12-14T10:00:00Z")
@@ -38,6 +66,12 @@ final class MessageOutboxTests: XCTestCase {
         XCTAssertEqual(outbox.discard(.coordinator("c1")), "一つ目\n\n二つ目")
         XCTAssertNil(outbox.failure(.coordinator("c1")))
         XCTAssertEqual(outbox.items.map(\.key), ["k2"])
+        // 送っている途中の文は残す（#2352）。
+        outbox.enqueue(.session("s1"), text: "後ろ", key: "k4", now: now)
+        XCTAssertEqual(outbox.discard(.session("s1"), except: "k2"), "後ろ")
+        XCTAssertEqual(outbox.items.map(\.key), ["k2"])
+        XCTAssertEqual(MessageOutbox.countLine(1, sending: true), "送信中 1 件")
+        XCTAssertEqual(MessageOutbox.countLine(3, sending: true), "送信中 1 件・未送信 2 件")
         XCTAssertEqual(MessageOutbox.writtenBack("一つ目\n\n二つ目", before: "書きかけ"), "一つ目\n\n二つ目\n\n書きかけ")
         XCTAssertEqual(MessageOutbox.writtenBack("一つ目", before: "  "), "一つ目")
         XCTAssertEqual(MessageOutbox.countLine(2), "未送信 2 件")
@@ -121,7 +155,7 @@ final class MessageOutboxTests: XCTestCase {
 /// 送る道（セッション・bot・スレッドの返信）を送り待ちにつないだ DeckModel（#219③）。
 @MainActor
 final class MessageOutboxModelTests: XCTestCase {
-    private func model(_ transport: FakeTransport) -> DeckModel {
+    private func model(_ transport: DeckTransport) -> DeckModel {
         DeckModel(
             client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: transport),
             retry: RetryPolicy(initial: 0.01, maximum: 0.02))
@@ -213,6 +247,138 @@ final class MessageOutboxModelTests: XCTestCase {
         XCTAssertEqual(store.load().unconfirmed(.session("s1")), model.outbox.items.first?.key)
         XCTAssertEqual(model.discardOutbox(.session("s1")), "三つ目")
         XCTAssertNil(model.outbox.unconfirmed(.session("s1")))
+    }
+
+    /// 初めて送って応答を待つ間は「送信中」で、書き戻せない。後ろに押した文だけを返す（#2352）。
+    func testAMessageThatIsBeingSentIsNotWrittenBack() async throws {
+        let unknown = try DeckJSON.encoder().encode(
+            ApiError(kind: .internal, message: "届いたかは分からない", hint: nil, approval_kind: "delivery_unknown"))
+        let transport = PausedTransport(FakeTransport([.status(500, unknown)]))
+        let model = model(transport)
+        let target = OutboxTarget.session("s1")
+        var seen: [String] = []
+        transport.hook = {
+            XCTAssertEqual(model.sendingMessage(target), model.outbox.items.first?.key)
+            XCTAssertNil(model.sendingMessage(.session("s2")))
+            seen.append(model.discardOutbox(target))
+            // 待つ間に押した文は、後ろに並ぶ。
+            _ = await model.submit("二つ目", to: target)
+            XCTAssertNotNil(model.sendingMessage(target))
+            seen.append(model.discardOutbox(target))
+        }
+        let result = await model.submit("一つ目", to: target)
+        XCTAssertEqual(seen, ["", "二つ目"])
+        // 消えずに、届いたか分からないと出る。
+        XCTAssertEqual(result, .refused)
+        XCTAssertNil(model.sendingMessage(target))
+        XCTAssertEqual(model.outbox.unconfirmed(target), model.outbox.items.first?.key)
+        XCTAssertFalse(model.mayHaveArrived(target))
+        XCTAssertEqual(model.discardOutbox(target), "一つ目")
+    }
+
+    /// つながるのを待っている文は、送り直して応答を待つ間も取りやめられる（#2352）。
+    func testAWaitingMessageCanBeWrittenBackWhileItIsSentAgain() async throws {
+        let transport = PausedTransport(FakeTransport([.failure(.timedOut), .failure(.timedOut)]))
+        let model = model(transport)
+        let target = OutboxTarget.session("s1")
+        let first = await model.submit("一つ目", to: target)
+        XCTAssertEqual(first, .waiting)
+        XCTAssertTrue(model.mayHaveArrived(target))
+        XCTAssertFalse(model.mayHaveArrived(.session("s2")))
+
+        var seen: String?
+        transport.hook = {
+            XCTAssertNil(model.sendingMessage(target))
+            XCTAssertTrue(model.mayHaveArrived(target))
+            seen = model.discardOutbox(target)
+        }
+        await model.sendOutbox()
+        XCTAssertEqual(seen, "一つ目")
+        XCTAssertTrue(model.outbox.isEmpty)
+        XCTAssertFalse(model.mayHaveArrived(target))
+    }
+
+    /// 待っていた文がつながって断られたら、もう待っている文ではない。送り直す間は「送信中」（#2352）。
+    func testAWaitingMessageThatWasRefusedIsShownAsBeingSentAgain() async throws {
+        let ended = try DeckJSON.encoder().encode(
+            ApiError(kind: .conflict, message: "セッションが終わっています", hint: nil, approval_kind: nil))
+        let transport = PausedTransport(FakeTransport([.failure(.timedOut), .status(409, ended), .status(409, ended)]))
+        let model = model(transport)
+        let target = OutboxTarget.session("s1")
+        _ = await model.submit("一つ目", to: target)
+        await model.sendOutbox()
+        XCTAssertNotNil(model.outbox.failure(target))
+        XCTAssertFalse(model.mayHaveArrived(target))
+        var sending = false
+        transport.hook = { sending = model.sendingMessage(target) != nil }
+        await model.retryOutbox(target)
+        XCTAssertTrue(sending)
+    }
+
+    /// 前に開いたときから残っている文も、つながるのを待っている文として扱う。
+    func testAMessageLeftFromTheLastTimeIsWaiting() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MessageOutboxStore(file: directory.appendingPathComponent("outbox.json"))
+        var saved = MessageOutbox()
+        saved.enqueue(.session("s1"), text: "一つ目", key: "k1", now: Date())
+        store.save(saved)
+        let model = DeckModel(
+            client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: FakeTransport()),
+            outboxStore: store)
+        XCTAssertTrue(model.mayHaveArrived(.session("s1")))
+        XCTAssertEqual(model.discardOutbox(.session("s1")), "一つ目")
+
+        // 断られて止まった文は届いていない。開き直しても、送り直す間は「送信中」（#2352）。
+        saved.fail("k1", reason: "断られた")
+        store.save(saved)
+        let transport = PausedTransport(FakeTransport())
+        let reopened = DeckModel(
+            client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: transport), outboxStore: store)
+        XCTAssertFalse(reopened.mayHaveArrived(.session("s1")))
+        var sending: IdempotencyKey?
+        transport.hook = { sending = reopened.sendingMessage(.session("s1")) }
+        await reopened.retryOutbox(.session("s1"))
+        XCTAssertEqual(sending, "k1")
+    }
+
+    /// 送る途中で取り消された文は、届いたか分からない。次に送る間も取りやめられる。
+    func testAMessageThatWasCancelledIsWaiting() async throws {
+        let transport = PausedTransport(FakeTransport())
+        let model = model(transport)
+        transport.hook = { withUnsafeCurrentTask { $0?.cancel() } }
+        let target = OutboxTarget.session("s1")
+        await Task { _ = await model.submit("一つ目", to: target) }.value
+        XCTAssertNil(model.outbox.failure(target))
+        XCTAssertTrue(model.mayHaveArrived(target))
+        var sending = true
+        transport.hook = { sending = model.sendingMessage(target) != nil }
+        await model.sendOutbox()
+        XCTAssertFalse(sending)
+    }
+
+    /// つながらないと分かっている間に押した文は、初めてでも取りやめられる。断られた文の送り直しは「送信中」。
+    func testOnlyAConnectedFirstTryIsShownAsBeingSent() async throws {
+        let ended = try DeckJSON.encoder().encode(
+            ApiError(kind: .conflict, message: "セッションが終わっています", hint: nil, approval_kind: nil))
+        let transport = PausedTransport(FakeTransport([.failure(.timedOut), .status(409, ended), .status(409, ended)]))
+        let model = model(transport)
+        let target = OutboxTarget.session("s1")
+        await model.refresh()
+        guard case .offline = model.connection else { return XCTFail("つながっている") }
+        var sending: [Bool] = []
+        transport.hook = { sending.append(model.sendingMessage(target) != nil) }
+        _ = await model.submit("一つ目", to: target)
+        XCTAssertEqual(sending, [false])
+
+        let online = self.model(transport)
+        transport.hook = { sending.append(online.sendingMessage(target) != nil) }
+        _ = await online.submit("一つ目", to: target)
+        XCTAssertNotNil(online.outbox.failure(target))
+        transport.hook = { sending.append(online.sendingMessage(target) != nil) }
+        await online.retryOutbox(target)
+        XCTAssertEqual(sending, [false, true, true])
     }
 
     func testABotSessionIsReachedThroughItsCoordinator() async throws {

@@ -254,18 +254,18 @@ struct ConversationView: View {
 
     private func send() {
         let text = draft
+        // つながらなくても文は送り待ちに預かり、つながったら押した順に送る（#219③）。
+        // 断られた文も理由と一緒に送り待ちに残るので、送る欄はどの場合も空にする。応答を待ってから空にすると、
+        // 待つ間に書き戻した文と2つ並ぶ（#2352）。
+        draft = ""
         sending = true
         Task {
-            // つながらなくても文は送り待ちに預かり、つながったら押した順に送る（#219③）。
-            // 断られた文も理由と一緒に送り待ちに残るので、送る欄はどの場合も空にする。
             switch outboxTarget {
             case .coordinator(let coordinatorId):
                 _ = await model.sendToCoordinator(coordinatorId, text: text)
             default:
                 _ = await model.send(text, to: sessionID)
             }
-            // 送信を待つ間に書き足した下書きは消さない。
-            if draft == text { draft = "" }
             sending = false
         }
     }
