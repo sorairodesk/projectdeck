@@ -5,7 +5,7 @@ use deck_store::{MarkState, MessageQueue, MessageRef};
 use crate::attention_stale::move_to;
 use crate::codex_messages::as_codex;
 use crate::common::*;
-use crate::dot::{dot_harness, written};
+use crate::dot::{declined_review, dot_harness, written};
 use crate::executor_guards::Place;
 use crate::gateway::{agent_token, bind_work, enable_cloud, gateway_tool};
 use crate::limit_move::told;
@@ -70,6 +70,98 @@ async fn a_bot_message_waiting_when_the_track_is_withdrawn_is_dropped() {
         );
         assert!(h.session_queue(&id).await.is_empty(), "{column:?}");
     }
+}
+
+/// 作業 #1 の PR #7 の CI が、`head` で落ちた。
+fn ci_failed(h: &Harness, head: &str) {
+    let mut work = work_summary(1, Column::InProgress);
+    let mut found = pr(PrState::Open);
+    found.number = 7;
+    found.head_sha = Some(head.into());
+    found.ci = Some(CiState::Failed);
+    work.pr = Some(found);
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+}
+
+/// 知らせの回を何回か回す。作業の会話と bot は手すき。
+fn notice_rounds(h: &Harness) {
+    for _ in 0..3 {
+        h.advance(10);
+        h.service.advance_merge_queue().unwrap();
+        for dot in h.service.coordinators().unwrap().coordinators {
+            if let Some(session) = dot.session {
+                h.owned_state(&session, SessionState::Idle, SessionRole::Coordinator);
+            }
+        }
+        h.service.tick_coordinators();
+    }
+}
+
+/// 採用を取り消したあとに出た CI の失敗と差し戻しは、作業の会話にも bot にも渡さない。採用し直すと、1回だけ届く。Done と
+/// 採用したままの作業には、今までどおり届く（#1797）。
+#[tokio::test]
+async fn pr_notices_wait_while_the_adoption_is_withdrawn() {
+    for (column, ended, held) in [
+        (Column::Idea, false, true),
+        (Column::Idea, true, true),
+        (Column::Done, false, false),
+        (Column::Preview, false, false),
+        (Column::Preview, true, false),
+    ] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let id = working(&h, &app).await;
+        h.advance(5);
+        show_pr(&h, 1, 7, PrState::Open);
+        h.service.advance_merge_queue().unwrap();
+        let track = first_track(&h).await;
+        move_to(&h, &track, column, "away").await;
+        let state = if ended {
+            SessionState::Done
+        } else {
+            SessionState::Idle
+        };
+        h.owned_state(&id, state, SessionRole::Work);
+        ci_failed(&h, "aaaaaaa111");
+        h.emit(vec![declined_review(
+            "aaaaaaa111",
+            h.clock.now().unix_secs(),
+        )]);
+        let heard = || {
+            ["の CI が落ちました", "独立レビューで差し戻されました"].map(|text| {
+                h.owned_state(&id, state, SessionRole::Work);
+                let all = h.sent().into_iter().map(|(_, sent)| sent);
+                all.map(|sent| sent.matches(text).count()).sum::<usize>()
+            })
+        };
+        let case = format!("{column:?} {ended}");
+        for _ in 0..3 {
+            notice_rounds(&h);
+            heard();
+        }
+        assert_eq!(heard(), if held { [0, 0] } else { [1, 1] }, "{case}");
+        move_to(&h, &track, Column::InProgress, "back").await;
+        for _ in 0..3 {
+            notice_rounds(&h);
+            heard();
+        }
+        assert_eq!(heard(), [1, 1], "{case}");
+    }
+}
+
+/// 採用を取り消した作業でも、PR の merge は bot に1回伝わる（#1797）。
+#[tokio::test]
+async fn a_merge_of_a_withdrawn_work_is_still_told_to_the_bot() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let id = working(&h, &app).await;
+    show_pr(&h, 1, 7, PrState::Open);
+    h.service.advance_merge_queue().unwrap();
+    h.advance(5);
+    move_to(&h, &first_track(&h).await, Column::Idea, "away").await;
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    show_pr(&h, 1, 7, PrState::Merged);
+    notice_rounds(&h);
+    notice_rounds(&h);
+    assert_eq!(told(&h, "PR #7 が merge されました"), 1);
 }
 
 /// 渡したかもしれない発言（#90）は残し、取り消したと数えない。残っている間、同じ知らせを繰り返さない。

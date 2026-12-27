@@ -24,6 +24,9 @@
 //! 検査の失敗・時間）に当たったら送らずに利用者の判断待ちを開く。止めた PR には、マージキューの失敗も
 //! 知らせない。CI が通ったら、前に失敗を知らせていたセッションにだけ「CI が通りました」を1回知らせる。
 //!
+//! 始めたあとで利用者が採用を取り消した（Idea に戻したか見送った）作業へは、作業セッションに送る節目を渡さず、
+//! 知らせ済みにもしない。採用し直せば、残っている節目が届く（#1797）。merge か close を bot に伝える分は変わらない。
+//!
 //! 作業の PR の merge か close は、作業セッションではなく、その dot に「次にすることがあれば」と知らせる。
 //! 作業の前に決めたことか確かめた食い違いのある作業の merge では、その前に「作業の終わりの確かめ」
 //! （converge、#95。`dot_workers.rs`）も知らせる。確かめてから次を決めるので、この順にする。どちらも
@@ -1074,14 +1077,17 @@ impl Service {
                 }
             }
         };
-        current
+        let mut waiting: BTreeSet<SessionId> = current
             .iter()
             .filter(|n| !n.to_worker_dot && !memory.is_seen(&n.key))
             .filter(|n| !matches!(&n.target, NoticeTarget::Pr(pr) if pr_over(state, pr)))
             .filter(|n| n.fix.as_ref().is_none_or(told))
             .filter_map(|n| pick_writer(&writers(state, &n.target)).map(|s| s.id.clone()))
             .filter(|id| tracks_of(state, id).contains(track))
-            .collect()
+            .collect();
+        drop(memory);
+        waiting.retain(|id| !self.adoption_withdrawn(state, id));
+        waiting
     }
 
     /// 新しい PR の節目を、書いている作業セッションか企画の dot に知らせる。`runtime`・`inner`・
@@ -1151,13 +1157,17 @@ impl Service {
             let guarded = !notice.to_worker_dot
                 && (self.target_guarded(&state, &notice.target)
                     || self.target_drains(&state, &notice.target));
-            if !notice.to_worker_dot && (guarded || self.target_stopped(&state, &notice.target)) {
+            // 利用者が採用を取り消した作業も、採用し直すまで同じ扱いにする（#1797）。
+            let withdrawn = !notice.to_worker_dot && self.target_withdrawn(&state, &notice.target);
+            if !notice.to_worker_dot
+                && (guarded || withdrawn || self.target_stopped(&state, &notice.target))
+            {
                 if let Some(FixMark::Passed { pr, .. }) = &notice.fix {
                     self.fix_passed_unsaid(pr, now);
                 }
                 // 待たせている間に新しい head のレビューが始まれば、前の head の差し戻しはもう要らない。
                 if past_review(&state, &notice)
-                    || (guarded && self.guarded_queue_failure_over(&state, &notice))
+                    || ((guarded || withdrawn) && self.held_queue_failure_over(&state, &notice))
                 {
                     lock(&self.pr_notices).mark_seen(&notice.key);
                 }
@@ -1391,6 +1401,17 @@ impl Service {
         }
     }
 
+    /// 知らせる作業の採用を、始めたあとで利用者が取り消したか。書いているセッションがいなければ dot に「直しが要るなら
+    /// 頼んで」と回すことになるので、終わったセッションで見る。`inner` と `pr_notices` を持たずに呼ぶ。
+    fn target_withdrawn(&self, state: &StoredState, target: &NoticeTarget) -> bool {
+        match pick_writer(&writers(state, target)) {
+            Some(session) => self.adoption_withdrawn(state, &session.id),
+            None => bound_sessions(state, target)
+                .into_iter()
+                .any(|session| self.adoption_withdrawn(state, session)),
+        }
+    }
+
     /// 知らせを渡す会話が、作業フォルダの守りで起こせないか。`runtime`・`pr_notices` を持たずに呼ぶ。
     fn target_guarded(&self, state: &StoredState, target: &NoticeTarget) -> bool {
         !self.guarded_dirs().is_empty()
@@ -1418,9 +1439,9 @@ impl Service {
             .collect()
     }
 
-    /// 守りで待たせるマージキューの失敗を、もう捨ててよいか：同じ PR があとからキューに入ったか、直しを止めてある。
+    /// 待たせているマージキューの失敗を、もう捨ててよいか：同じ PR があとからキューに入ったか、直しを止めてある。
     /// 作業の PR の head とは比べない（取得が遅れるので、今の失敗まで捨てることがある）。
-    fn guarded_queue_failure_over(&self, state: &StoredState, notice: &PrNotice) -> bool {
+    fn held_queue_failure_over(&self, state: &StoredState, notice: &PrNotice) -> bool {
         let Some(FixMark::QueueFailed { pr }) = &notice.fix else {
             return false;
         };
