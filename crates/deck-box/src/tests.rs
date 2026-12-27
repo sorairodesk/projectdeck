@@ -238,6 +238,10 @@ fn hidden_places_are_refused_as_the_caller_says() {
         assert!(refused(linked().read(path)).contains("見せてはいけない"));
     }
     assert!(linked().read(&tree).prefix().is_ok());
+    let deep = dir.0.join("link/.config/none");
+    let early = plain().hide_tree(&deep).read(home.join(".config"));
+    std::fs::create_dir(home.join(".config")).unwrap();
+    assert!(refused(early).contains("見せてはいけない"));
     // まだない場所も隠せる。書き方のおかしい場所は、効かないまま通さない。
     assert!(plain().hide_tree("/none/.ssh").prefix().is_ok());
     assert!(refused(plain().hide_tree("none")).contains("絶対の道のり"));

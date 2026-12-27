@@ -1014,6 +1014,112 @@ fn behavior(out: &Output) -> String {
         .to_string()
 }
 
+/// 箱を使う企画（#840）で聞いた操作は、許すと箱の外で動く。それを問いに書く。
+#[test]
+fn a_question_says_that_allowing_runs_outside_the_box() {
+    let dir = crate::testing::TempDir::new();
+    let mut spec = LaunchSpec::work(dir.path());
+    let autonomy = crate::WorkAutonomy::new(Some("develop")).unwrap();
+    spec.autonomy = Some(autonomy.with_sandbox(crate::Sandbox::unusable("bwrap がない")));
+    let mut machine = machine_for(spec);
+    send(&mut machine, "work", "t1");
+    for (at, command) in ["cargo test --locked", "git push origin main"]
+        .iter()
+        .enumerate()
+    {
+        let out = feed(&mut machine, bash(&format!("r{at}"), command));
+        assert!(out.replies.is_empty());
+        let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+            panic!("{:?}", out.events);
+        };
+        assert!(
+            item.ask.contains("許すと、OS の囲いの外で動きます"),
+            "{}",
+            item.ask
+        );
+        assert_eq!(item.ask.contains("bwrap がない"), at == 0);
+    }
+}
+
+/// 作業フォルダの道のりに `(` などがあると、`claudeMdExcludes` が効かないので、箱を使わせない。
+#[test]
+fn a_worktree_with_an_odd_name_gets_no_box() {
+    let dir = crate::testing::TempDir::new();
+    let root = dir.path().join("wt (1)");
+    std::fs::create_dir(&root).unwrap();
+    let mut spec = LaunchSpec::work(&root);
+    let sandbox = crate::Sandbox::new(&["target".into()], &[], &[]).unwrap();
+    spec.autonomy = Some(
+        crate::WorkAutonomy::new(None)
+            .unwrap()
+            .with_sandbox(sandbox),
+    );
+    let mut machine = machine_for(spec);
+    send(&mut machine, "work", "t1");
+    let out = feed(&mut machine, bash("r1", "cargo test --locked"));
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert!(item.ask.contains("などの文字がある"), "{}", item.ask);
+}
+
+/// 許した試験は、箱の引数を差し込んだ文にして返す。記録には、頼まれた文を残す。
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "bwrap が要る"]
+fn real_box_command_is_returned_to_claude() {
+    let dir = crate::testing::TempDir::new();
+    let git = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(dir.path())
+        .status();
+    assert!(git.unwrap().success());
+    std::fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+    let mut spec = LaunchSpec::work(dir.path());
+    let sandbox = crate::Sandbox::new(&["target".into()], &[], &[]).unwrap();
+    let mut autonomy = crate::WorkAutonomy::new(None)
+        .unwrap()
+        .with_sandbox(sandbox);
+    assert_eq!(autonomy.try_sandbox(), None);
+    spec.autonomy = Some(autonomy);
+    spec.env.push(("DECK_PORT".into(), "10010".into()));
+    let mut machine = machine_for(spec);
+    send(&mut machine, "work", "t1");
+    let asked = json!({ "command": "cargo test --locked | tail -3", "description": "試験" });
+    let out = feed(&mut machine, can_use("r1", "Bash", asked.clone()));
+    let answer = &reply(&out)["response"]["response"];
+    assert_eq!(answer["behavior"], "allow");
+    assert_eq!(answer["updatedInput"]["description"], "試験");
+    let command = answer["updatedInput"]["command"].as_str().unwrap();
+    assert!(
+        command.starts_with("/usr/bin/env -i /usr/bin/bwrap "),
+        "{command}"
+    );
+    assert!(
+        command.ends_with(" -- cargo test --locked | tail -3"),
+        "{command}"
+    );
+    assert!(command.contains(" --setenv DECK_PORT 10010 "), "{command}");
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert!(item.ask.contains("OS の囲いの中"), "{}", item.ask);
+    let shown = &item.permission.as_ref().unwrap().input_preview;
+    assert_eq!(*shown, asked.to_string());
+
+    // 記録を残さずに許す、読むだけのものも。
+    std::fs::write(dir.path().join("target/x"), "").unwrap();
+    for (at, command) in ["cat target/x", "cargo --version"].iter().enumerate() {
+        let out = feed(&mut machine, bash(&format!("q{at}"), command));
+        assert!(out.events.is_empty(), "{command}");
+        let ran = reply(&out)["response"]["response"]["updatedInput"]["command"].to_string();
+        assert!(
+            ran.contains("/usr/bin/bwrap") && ran.contains(command),
+            "{ran}"
+        );
+    }
+}
+
 #[test]
 fn an_autonomous_session_goes_on_and_asks_only_what_it_cannot_undo() {
     let dir = crate::testing::TempDir::new();

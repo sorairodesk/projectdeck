@@ -262,6 +262,27 @@ impl Worktree {
         common.parent().map(Path::to_path_buf)
     }
 
+    /// 作業フォルダの場所。
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// この PC のフォルダとして確かめるか（字面だけでなく）。
+    pub(crate) fn on_this_machine(&self) -> bool {
+        self.follow_links
+    }
+
+    /// `git worktree add` で作ったフォルダの、作業フォルダの外にある共通の git のフォルダ。`.git` が
+    /// 作業フォルダの中にあれば `None`。
+    pub(crate) fn shared_git_dir(&self) -> Option<PathBuf> {
+        if !self.follow_links {
+            return None;
+        }
+        let git = git_dir(&self.root)?;
+        let common = std::fs::read_to_string(git.join("commondir")).ok()?;
+        normalize(&git.join(common.trim()))
+    }
+
     /// origin の URL（小文字）。git の設定のファイルを読む。分からなければ `None`。
     fn origin_url(&self) -> Option<String> {
         if !self.follow_links {
@@ -309,13 +330,23 @@ impl Worktree {
 
     /// 作業フォルダで、git を読み取りだけに使う。設定に書かれた見張りのプログラムは動かさない。失敗すれば
     /// `None`。
-    fn git(&self, args: &[&str]) -> Option<String> {
+    pub(crate) fn git(&self, args: &[&str]) -> Option<String> {
+        self.git_raw(&[&["--literal-pathspecs"], args].concat())
+    }
+
+    /// git が `path`（作業フォルダからの道のり。フォルダなら最後に `/`）を無視しているか。
+    /// `check-ignore` は `--literal-pathspecs` を受けないので、`path` に `*` などを含めない。
+    pub(crate) fn ignores(&self, path: &str) -> bool {
+        self.git_raw(&["check-ignore", "--quiet", "--", path])
+            .is_some()
+    }
+
+    fn git_raw(&self, args: &[&str]) -> Option<String> {
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(&self.root)
             // `log.showRoot=false` だと、最初の commit の変更が出ない。
             .args(["-c", "core.fsmonitor=false", "-c", "log.showRoot=true"])
-            .arg("--literal-pathspecs")
             .args(args)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -448,7 +479,7 @@ impl Worktree {
         cwd.ancestors()
             .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
             .filter(|path| path.to_str().is_some_and(|path| self.contains(path)))
-            .find_map(|path| std::fs::read_to_string(self.root.join(path)).ok())
+            .find_map(|path| read_small(&self.root.join(path)))
     }
 
     /// 作業フォルダより上のフォルダに、`names` のファイルがあるか。
@@ -491,6 +522,17 @@ impl Worktree {
             real: Some(real),
         })
     }
+}
+
+/// 設定や手順のファイルの中身。ふつうのファイルでないもの（読むと止まる FIFO など）と、大きすぎるものは
+/// ないとみなす。
+fn read_small(path: &Path) -> Option<String> {
+    const MAX_BYTES: u64 = 1 << 20;
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 /// 自分のブランチにしない名前（大文字と小文字を区別しない）。統合ブランチ（develop・main など）は、

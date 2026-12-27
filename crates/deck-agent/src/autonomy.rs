@@ -16,6 +16,7 @@
 //! 出ることは、コマンドを読むだけでは止められない（今までの [`crate::WORK_TOOLS`] でも同じ）。
 
 mod args;
+mod boxed;
 mod commands;
 mod git;
 mod hold;
@@ -27,7 +28,10 @@ use deck_api::RiskTier;
 use serde_json::{Value, json};
 
 use crate::{TierAction, Worktree, auto_allowed_in, classify_tool};
+pub use boxed::{Sandbox, odd_cargo_settings};
+
 use args::{Changed, Places, SECRET, secret_rules, touches_secret};
+use boxed::{Dirt, Fetch, Insert, SCRATCH, Touch};
 use shell::{Link, Redirect, Simple};
 
 pub use hold::hold_scene;
@@ -45,10 +49,12 @@ pub struct WorkAutonomy {
     agent_dirs: Vec<PathBuf>,
     /// Deck が起動ごとに渡した MCP の道具の名前（`mcp__<サーバー>__<道具>`。完全一致だけ）。
     deck_tools: Vec<String>,
+    /// ビルドと試験を OS の箱の中で動かす決まり（#840）。`None` なら箱を使わない。
+    sandbox: Option<Sandbox>,
 }
 
 /// 起動の記録（[`crate::stamp`]）がこの文をハッシュに入れる。前からある記録と同じになるよう、道具を渡して
-/// いないときは欄を出さない。
+/// いないとき・箱を使わないときは欄を出さない。
 impl std::fmt::Debug for WorkAutonomy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut out = f.debug_struct("WorkAutonomy");
@@ -58,6 +64,9 @@ impl std::fmt::Debug for WorkAutonomy {
             .field("agent_dirs", &self.agent_dirs);
         if !self.deck_tools.is_empty() {
             out.field("deck_tools", &self.deck_tools);
+        }
+        if let Some(sandbox) = &self.sandbox {
+            out.field("sandbox", sandbox);
         }
         out.finish()
     }
@@ -113,8 +122,49 @@ impl Verdict {
     }
 }
 
+/// 1つの操作をどう扱い、許すなら何を動かすか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Judged {
+    pub verdict: Verdict,
+    /// 許すときに、頼まれたものの代わりに動かす入力と、記録に添える一言。
+    pub instead: Option<(Value, &'static str)>,
+}
+
+impl From<Verdict> for Judged {
+    fn from(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            instead: None,
+        }
+    }
+}
+
 /// 足すコマンドの数の上限。
 const MAX_COMMANDS: usize = 32;
+
+/// 設定に書くコマンドの語。1つのコマンドだけ（つなぎ・リダイレクト・`*`・環境変数は使えない）。`field` は
+/// 誤りに添える、欄の名前。
+fn plain_commands(field: &str, commands: &[String]) -> Result<Vec<Vec<String>>, String> {
+    let words = |command: &String| {
+        let parsed =
+            shell::parse(command).map_err(|error| format!("{field} の {command:?}: {error}"))?;
+        match parsed.as_slice() {
+            [one]
+                if one.env.is_empty()
+                    && one.redirects.is_empty()
+                    && !commands::runs_stdin(&one.words)
+                    && one.words.iter().all(|word| !word.glob) =>
+            {
+                Ok(one.words.iter().map(|word| word.text.clone()).collect())
+            }
+            _ => Err(format!(
+                "{field} の {command:?} は、つなぎやリダイレクトのない1つのコマンドにする（`bash`・`python3 -` \
+                 など、台本のファイルを書かない形は、標準入力の台本が動くので書けない）"
+            )),
+        }
+    };
+    commands.iter().map(words).collect()
+}
 
 impl WorkAutonomy {
     /// `pr_base` に Draft PR を出してよい決まり。`main` などの公開のブランチは断る。
@@ -148,27 +198,7 @@ impl WorkAutonomy {
         if commands.len() > MAX_COMMANDS {
             return Err(format!("commands は {MAX_COMMANDS} 個までにする"));
         }
-        for command in commands {
-            let parsed = shell::parse(command)
-                .map_err(|error| format!("commands の {command:?}: {error}"))?;
-            match parsed.as_slice() {
-                [one]
-                    if one.env.is_empty()
-                        && one.redirects.is_empty()
-                        && !commands::runs_stdin(&one.words)
-                        && one.words.iter().all(|word| !word.glob) =>
-                {
-                    let words = one.words.iter().map(|word| word.text.clone()).collect();
-                    self.commands.push(words);
-                }
-                _ => {
-                    return Err(format!(
-                        "commands の {command:?} は、つなぎやリダイレクトのない1つのコマンドにする（`bash`・`python3 -` \
-                         など、台本のファイルを書かない形は、標準入力の台本が動くので書けない）"
-                    ));
-                }
-            }
-        }
+        self.commands.extend(plain_commands("commands", commands)?);
         Ok(self)
     }
 
@@ -185,8 +215,36 @@ impl WorkAutonomy {
         self
     }
 
+    /// ビルドと試験を箱の中で動かす。
+    pub fn with_sandbox(mut self, sandbox: Sandbox) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// 箱を使うなら、1つ作ってみる。作れなければ、わけを返す（箱に入れるはずのコマンドは、毎回聞く）。
+    pub fn try_sandbox(&mut self) -> Option<&str> {
+        let sandbox = self.sandbox.as_mut()?;
+        sandbox.try_out();
+        sandbox.why_unusable()
+    }
+
+    /// 箱を使うか。
+    pub fn has_sandbox(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
+    /// 起動の設定で決まることを足す（[`crate::machine`] が、起動のときに1度だけ呼ぶ）。
+    pub(crate) fn for_launch(self, spec: &crate::LaunchSpec) -> Self {
+        let mut autonomy = self.with_agent_dirs(spec);
+        if let Some(sandbox) = &mut autonomy.sandbox {
+            sandbox.take_env(&spec.env);
+            sandbox.check_cwd(&spec.cwd);
+        }
+        autonomy
+    }
+
     /// 子のエージェントの設定を置くフォルダを足す（利用者の設定のフォルダと、渡すプラグインの中）。
-    pub(crate) fn with_agent_dirs(mut self, spec: &crate::LaunchSpec) -> Self {
+    fn with_agent_dirs(mut self, spec: &crate::LaunchSpec) -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let config = match &spec.claude_account {
             Some(account) => match (account.config_dir.strip_prefix("~/"), &home) {
@@ -230,17 +288,28 @@ impl WorkAutonomy {
         blocked_path: Option<&str>,
         worktree: Option<&Worktree>,
     ) -> Verdict {
+        self.judge_run(tool, input, blocked_path, worktree).verdict
+    }
+
+    /// [`Self::judge`] と、許すときに代わりに動かす入力（箱に入れたもの）。
+    pub(crate) fn judge_run(
+        &self,
+        tool: &str,
+        input: &Value,
+        blocked_path: Option<&str>,
+        worktree: Option<&Worktree>,
+    ) -> Judged {
         let Some(tree) = worktree else {
-            return Verdict::ask("作業フォルダを確かめられない");
+            return Verdict::ask("作業フォルダを確かめられない").into();
         };
         if blocked_path.is_some_and(|path| !tree.contains(path) && !self.in_read_dirs(path)) {
-            return Verdict::ask("作業フォルダの外に触る");
+            return Verdict::ask("作業フォルダの外に触る").into();
         }
         let text = |key: &str| input.get(key).and_then(Value::as_str);
-        match tool {
+        let verdict = match tool {
             "Bash" => {
                 if input.get("dangerouslyDisableSandbox") == Some(&Value::Bool(true)) {
-                    return Verdict::ask("囲いの外で実行する");
+                    return Verdict::ask("囲いの外で実行する").into();
                 }
                 match text("command") {
                     Some(command) => {
@@ -248,9 +317,16 @@ impl WorkAutonomy {
                         if input.get("run_in_background") == Some(&Value::Bool(true)) {
                             return Verdict::rephrase(
                                 "後ろ（`run_in_background`）では動かせない。前で動かす（長いものは `timeout` を延ばす）",
-                            );
+                            )
+                            .into();
                         }
-                        self.bash(command, tree)
+                        let (verdict, instead) = self.bash(command, tree);
+                        let instead = instead.map(|(command, note)| {
+                            let mut input = input.clone();
+                            input["command"] = command.into();
+                            (input, note)
+                        });
+                        return Judged { verdict, instead };
                     }
                     None => Verdict::ask("コマンドを読めない"),
                 }
@@ -271,12 +347,12 @@ impl WorkAutonomy {
                     .any(|path| !Path::new(path).is_absolute())
                     || paths == [None, None]
                 {
-                    return Verdict::ask("絶対パスでない場所に書く");
+                    return Verdict::ask("絶対パスでない場所に書く").into();
                 }
                 paths
                     .iter()
                     .flatten()
-                    .map(|path| args::write_or_move(tree, path))
+                    .map(|path| self.tool_write(tree, path))
                     .fold(Verdict::Write, Verdict::and)
             }
             // 子のエージェントの操作も、1つずつ Deck に届く。別の作業フォルダで動かす指定と、権限の
@@ -322,6 +398,25 @@ impl WorkAutonomy {
                 RiskTier::ReversibleWrite => Verdict::Write,
                 RiskTier::Irreversible => Verdict::ask("外に出るか、Deck が知らない道具"),
             },
+        };
+        verdict.into()
+    }
+
+    /// Edit や Write の道具で `path` に書いてよいか。
+    fn tool_write(&self, tree: &Worktree, path: &str) -> Verdict {
+        let verdict = args::write_or_move(self, tree, path);
+        let Some(sandbox) = self.sandbox.as_ref().filter(|_| verdict == Verdict::Write) else {
+            return verdict;
+        };
+        match sandbox.dirt(tree, path, true) {
+            Dirt::Clean => verdict,
+            Dirt::Scratch => match sandbox.prepare(tree) {
+                Ok(()) => verdict,
+                Err(why) => Verdict::ask(format!("控えの置き場所を使えない：{why}")),
+            },
+            Dirt::Dirty => Verdict::rephrase(format!(
+                "ビルドの置き場（`target/` など）には書かず、`{SCRATCH}/` に書く"
+            )),
         }
     }
 
@@ -365,11 +460,66 @@ impl WorkAutonomy {
     }
 
     /// Bash の文の扱い。読み切れない形は言い直させ、つないだものは全部のうち最も重いものにする。
-    fn bash(&self, command: &str, tree: &Worktree) -> Verdict {
+    ///
+    /// 許すときに、書かれた文の代わりに動かすもの（箱を差し込んだ文など）があれば、記録に添える一言と返す。
+    fn bash(&self, command: &str, tree: &Worktree) -> (Verdict, Option<(String, &'static str)>) {
         let parsed = match shell::parse(command) {
             Ok(parsed) => parsed,
-            Err(error) => return Verdict::rephrase(error),
+            Err(error) => return (Verdict::rephrase(error), None),
         };
+        let Some(sandbox) = &self.sandbox else {
+            return (self.commands(&parsed, tree).0, None);
+        };
+        match boxed::fetches(&parsed) {
+            Fetch::None => {}
+            Fetch::Mixed => {
+                return (
+                    Verdict::rephrase(
+                        "`cargo fetch --locked` は、作業フォルダの直下で、それだけを実行する",
+                    ),
+                    None,
+                );
+            }
+            Fetch::Alone => {
+                return match sandbox.fetch(tree, self.pr_base.as_deref()) {
+                    Ok(text) => (Verdict::Write, Some((text, "依存は merge 先と同じ"))),
+                    Err(why) => (
+                        Verdict::ask(format!("パッケージを入れるか、依存を変える（{why}）")),
+                        None,
+                    ),
+                };
+            }
+        }
+        // `cd` は今あるフォルダにしか移れないので、控えの置き場所は、使うと分かった時に作る。
+        let ready = if command.contains(SCRATCH) {
+            sandbox.prepare(tree)
+        } else {
+            Ok(())
+        };
+        let (verdict, inserts) = self.commands(&parsed, tree);
+        match verdict {
+            Verdict::Ask(_) if !inserts.is_empty() => (
+                Verdict::rephrase(
+                    "ビルドや試験（囲いの中で動く）と、利用者に聞くコマンドは、別々に実行する",
+                ),
+                None,
+            ),
+            Verdict::Ask(_) | Verdict::Rephrase(_) => (verdict, None),
+            Verdict::Read | Verdict::Write => {
+                let text = ready.and_then(|()| match inserts.as_slice() {
+                    [] => Ok(None),
+                    inserts => sandbox.rewrite(tree, command, &parsed, inserts).map(Some),
+                });
+                match text {
+                    Ok(text) => (verdict, text.map(|text| (text, "OS の囲いの中"))),
+                    Err(why) => (Verdict::ask(format!("OS の囲いを使えない：{why}")), None),
+                }
+            }
+        }
+    }
+
+    /// 分けたコマンドの扱い。箱に入れるものがあれば、差し込む場所も返す（許せるコマンドの分だけ）。
+    fn commands(&self, parsed: &[Simple], tree: &Worktree) -> (Verdict, Vec<Insert>) {
         let mut places = Places {
             tree,
             autonomy: self,
@@ -377,7 +527,9 @@ impl WorkAutonomy {
             piped: false,
             fed: false,
             changed: Changed::No,
+            touch: Default::default(),
         };
+        let mut inserts = Vec::new();
         let mut verdict = Verdict::Read;
         // `cd` は、どこで動くかが決まる「先頭から続く `cd … &&`」だけを受ける。
         let mut leading = true;
@@ -403,13 +555,14 @@ impl WorkAutonomy {
                     && simple.words.len() == 2
                     && matches!(next, None | Some(Link::And));
                 if !plain {
-                    return verdict.and(Verdict::rephrase(
+                    verdict = verdict.and(Verdict::rephrase(
                         "`cd` は文の先頭の `cd <フォルダ> && …` だけ使える（次のコマンドには残らない）",
                     ));
+                    return (verdict, inserts);
                 }
                 match places.enter(&simple.words[1]) {
                     Ok(cwd) => places.cwd = cwd,
-                    Err(refused) => return verdict.and(refused),
+                    Err(refused) => return (verdict.and(refused), inserts),
                 }
                 continue;
             }
@@ -431,10 +584,24 @@ impl WorkAutonomy {
                 .fold(Changed::No, Changed::max);
             pipe = pipe.max(effect(&places, simple));
             places.changed = before_pipe.max(beside).max(redirected(&places, simple));
-            verdict = verdict.and(simple_command(&places, simple));
+            let (mut one, own, redirected) = simple_command(&places, simple);
+            if let Some(sandbox) = &self.sandbox
+                && matches!(one, Verdict::Read | Verdict::Write)
+            {
+                match sandbox.place(&places, simple, own, redirected) {
+                    Ok(None) => {}
+                    Ok(Some(word)) => inserts.push(Insert {
+                        simple: at,
+                        word,
+                        cwd: places.cwd.clone(),
+                    }),
+                    Err(refused) => one = refused,
+                }
+            }
+            verdict = verdict.and(one);
             places.changed = before_pipe;
         }
-        verdict
+        (verdict, inserts)
     }
 }
 
@@ -456,9 +623,11 @@ fn effect(places: &Places, simple: &Simple) -> Changed {
     redirected(places, simple).max(commands::effect(places, &simple.words))
 }
 
-/// 環境変数・コマンド・リダイレクトを合わせた扱い。
-fn simple_command(places: &Places, simple: &Simple) -> Verdict {
+/// 環境変数・コマンド・リダイレクトを合わせた扱いと、コマンドの語・リダイレクトが触った場所。
+fn simple_command(places: &Places, simple: &Simple) -> (Verdict, Touch, Touch) {
+    places.touch.take();
     let mut verdict = commands::judge(places, &simple.words);
+    let own = places.touch.take();
     for (name, value) in &simple.env {
         if !env_ok(name, value) {
             verdict = verdict.and(Verdict::rephrase(format!(
@@ -473,7 +642,7 @@ fn simple_command(places: &Places, simple: &Simple) -> Verdict {
             Redirect::HereDoc => Verdict::Read,
         });
     }
-    verdict
+    (verdict, own, places.touch.take())
 }
 
 /// 動かすプログラムや送り先を変えない環境変数だけ。
@@ -529,6 +698,8 @@ pub(crate) struct Decision {
     pub message: Option<String>,
     /// 聞くときに、判断待ちに添える理由。
     pub why: Option<String>,
+    /// 許すときに、頼まれたものの代わりに動かす入力と、記録に添える一言。
+    pub instead: Option<(Value, &'static str)>,
     /// 言い直しの上限で聞くもの。Deck が中身を読めていないので、答えがなくても保留にしない（#841）。
     pub unread: bool,
 }
@@ -559,6 +730,7 @@ impl Rephrases {
             risk,
             message: None,
             why: Some(why),
+            instead: None,
             unread: false,
         };
         match verdict {
@@ -572,6 +744,7 @@ impl Rephrases {
                     risk,
                     message: None,
                     why: None,
+                    instead: None,
                     unread: false,
                 }
             }
@@ -597,6 +770,7 @@ impl Rephrases {
                         "Deck: この書き方は実行していません。{how}。直した形でもう一度実行してください。"
                     )),
                     why: None,
+                    instead: None,
                     unread: false,
                 }
             }
@@ -665,7 +839,11 @@ const DENIED_READS: [&str; 6] = [
 ];
 
 /// 作業セッションの起動の引数のうち、この決まりで変わるところ。`--allowedTools` は渡さない。
-pub(crate) fn launch_args(chat_deny: &[&str], disallowed: &[&str]) -> [(&'static str, String); 3] {
+pub(crate) fn launch_args(
+    spec: &crate::LaunchSpec,
+    chat_deny: &[&str],
+    disallowed: &[&str],
+) -> [(&'static str, String); 3] {
     // `.env.example` などの見本は読ませたいので、`.env.*` は断らずに Deck へ聞かせる（[`secret_rules`]）。
     let deny: Vec<&str> = chat_deny
         .iter()
@@ -686,11 +864,16 @@ pub(crate) fn launch_args(chat_deny: &[&str], disallowed: &[&str]) -> [(&'static
         .chain(&CLEARED)
         .map(|(name, value)| (name.to_string(), json!(value)))
         .collect();
-    let settings = json!({
+    let mut settings = json!({
         "permissions": { "ask": ask, "deny": deny },
         "sandbox": { "autoAllowBashIfSandboxed": false },
         "env": env,
     });
+    // Claude Code は、読んだファイルの上のフォルダの `CLAUDE.md` も、聞かずに読む。箱の中のコードが置いた
+    // 偽の指示や、外へのリンクを読ませない。
+    if let Some(sandbox) = spec.autonomy.as_ref().and_then(|own| own.sandbox.as_ref()) {
+        settings["claudeMdExcludes"] = json!(sandbox.excluded_guides(&spec.cwd));
+    }
     [
         ("--permission-mode", "default".into()),
         ("--settings", settings.to_string()),
@@ -727,6 +910,23 @@ pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
             )
         },
     );
+    let sandbox = if autonomy.has_sandbox() {
+        format!(
+            "\n- ビルドと試験は OS の囲いの中で動く。書けるのは `target/` などのビルドの置き場と `/tmp`（終わると\
+             消える）だけで、通信はできない。依存が足りないと言われたら、`cargo fetch --locked` だけを実行する。\n\
+             - `ruff` には、`target/` を含まないフォルダを名前で渡す（`ruff check src`）。\n\
+             - コマンドの出力の控えや commit の文のファイルは `{SCRATCH}/` に書く。`target/` のほかの場所には、\
+             `>` や Edit で書かない。\n\
+             - 囲いの外で動かす必要があるときは、`dangerouslyDisableSandbox` を付けると利用者に聞く。"
+        )
+    } else {
+        String::new()
+    };
+    let scratch = if autonomy.has_sandbox() {
+        "`target/deck-scratch/`"
+    } else {
+        "`target/` など"
+    };
     format!(
         "# コマンドの書き方\n\n\
          この作業では、作業フォルダの中で終わる戻せる操作は、利用者に聞かずに進む。Deck がコマンドを1つずつ\
@@ -734,7 +934,7 @@ pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
          - 値をそのまま書く。変数・`$( )`・`for`・`python3 -c`・`awk`・`xargs` は使わない。`&&`・`|`・`>` は使える。\
          commit の文などの `\"$(cat <<'EOF' … EOF\\n)\"` は使える。\n\
          - `cd` は次のコマンドに残らない。作業フォルダからの道のりで書く。一時ファイルも作業フォルダの中\
-         （`target/` など）に置く。\n\
+         （{scratch}）に置く。\n\
          - ファイルは Edit と Write で直す。探すのは `git grep -n`、ファイルの一覧は `git ls-files`、行を見るのは `sed -n '10,20p'`。\n\
          - cargo には `--locked` を付ける。後ろ（`run_in_background`）では動かせないので、長いビルドと試験は\
          `timeout` を延ばす（60分まで）。\n\
@@ -743,7 +943,7 @@ pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
          - {base}\n\
          - パッケージの導入、台本のファイルの実行、作業フォルダの外、設定と CI のファイル、コメントの投稿は利用者に\
          聞く。答えがなければ断られるので、その手順は飛ばしてほかを終え、最後の返答に「許可待ち」として書く。\
-         あとで許可されたら知らせが届くので、そのとき行う。"
+         あとで許可されたら知らせが届くので、そのとき行う。{sandbox}"
     )
 }
 

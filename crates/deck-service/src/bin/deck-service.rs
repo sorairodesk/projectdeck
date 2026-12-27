@@ -166,7 +166,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     // 作業セッションを許可待ちで止めずに進める企画（設定の隣の work-autonomy.json、#810）。読めなければ、
     // 確かめるときは断り、起動するときは切で続ける（今までの許可の規則で動く）。
-    let work_autonomy = match deck_service::load_work_autonomy(Path::new(path), &config) {
+    let mut work_autonomy = match deck_service::load_work_autonomy(Path::new(path), &config) {
         Ok(settings) => settings,
         Err(error) if check => return Err(error.into()),
         Err(error) => {
@@ -190,6 +190,43 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else {
             eprintln!("deck-service: {line}");
         }
+    }
+    // ビルドと試験を入れる OS の囲い（#840）。書き間違いは、確かめるときは断り、起動するときは、その企画の
+    // ビルドと試験を毎回聞く形で続ける。囲いを作れない PC でも同じ。
+    if check && !work_autonomy.sandbox_errors.is_empty() {
+        return Err(format!(
+            "{}: {}",
+            deck_service::WORK_AUTONOMY_FILE,
+            work_autonomy.sandbox_errors.join("、")
+        )
+        .into());
+    }
+    for error in &work_autonomy.sandbox_errors {
+        eprintln!(
+            "deck-service: {}: {error}",
+            deck_service::WORK_AUTONOMY_FILE
+        );
+    }
+    let tried = work_autonomy.try_sandboxes();
+    for (project, broken) in &tried {
+        let line = match broken {
+            None => format!("企画 {project} のビルドと試験は、OS の囲いの中で動かす"),
+            Some(why) => format!(
+                "企画 {project} は、OS の囲いを作れない（{why}）。ビルドと試験は、毎回利用者に聞く"
+            ),
+        };
+        if check {
+            println!("{line}");
+        } else {
+            eprintln!("deck-service: {line}");
+        }
+    }
+    let odd = deck_agent::odd_cargo_settings();
+    if !tried.is_empty() && !odd.is_empty() {
+        eprintln!(
+            "deck-service: cargo の設定（config.toml）に {} がある。OS の囲いの中では、見えない場所を指すとビルドが落ちる",
+            odd.join("・")
+        );
     }
     // Codex を使う設定（設定の隣の codex.json、#90）。読めなければ、確かめるときは断り、起動するときは Codex を
     // 使わずに続ける（下の `CodexPort::open`）。

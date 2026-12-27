@@ -165,7 +165,9 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         // 戻せる操作を聞かずに進める決まり（#810）では、許可の規則を渡さず、すべて Deck が決める。
         let autonomous = crate::autonomy::applies(spec);
         if autonomous {
-            for (flag, value) in crate::autonomy::launch_args(&CHAT_DENY_RULES, &DISALLOWED_TOOLS) {
+            for (flag, value) in
+                crate::autonomy::launch_args(spec, &CHAT_DENY_RULES, &DISALLOWED_TOOLS)
+            {
                 push(flag, &value);
             }
         }

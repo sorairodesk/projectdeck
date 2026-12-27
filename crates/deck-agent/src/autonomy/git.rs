@@ -258,6 +258,13 @@ pub(super) fn without_pager(words: &[Word]) -> &[Word] {
     }
 }
 
+/// `git <sub>` か（`words` は `git` の後ろ）。
+pub(super) fn is(words: &[Word], sub: &str) -> bool {
+    without_pager(words)
+        .first()
+        .is_some_and(|word| word.text == sub)
+}
+
 pub(super) fn git(places: &Places, words: &[Word]) -> Verdict {
     let words = without_pager(words);
     let Some((sub, rest)) = words.split_first() else {

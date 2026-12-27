@@ -653,7 +653,8 @@ fn the_tools_run_without_asking_under_work_autonomy() {
     let path = deck.worktree("a");
     let bases = [("p".to_owned(), ["develop".to_owned()].into())].into();
     let text = r#"{"projects": {"p": {"enabled": true}}}"#;
-    let settings = super::super::work_autonomy::WorkAutonomySettings::read(text, &bases).unwrap();
+    let settings =
+        super::super::work_autonomy::WorkAutonomySettings::read(text, &bases, &[]).unwrap();
     deck.service.enable_work_autonomy(settings).unwrap();
     let mut spec = deck.launch(&path);
     spec.push_branch = Some("feature/a".into());

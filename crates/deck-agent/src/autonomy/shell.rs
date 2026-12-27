@@ -53,6 +53,8 @@ pub(super) struct Simple {
     /// 前に付いた環境変数。
     pub env: Vec<(String, String)>,
     pub words: Vec<Word>,
+    /// `words` のそれぞれが始まる、文の中の位置（文字の数）。
+    pub starts: Vec<usize>,
     pub redirects: Vec<Redirect>,
 }
 
@@ -62,6 +64,7 @@ impl Simple {
             link,
             env: Vec::new(),
             words: Vec::new(),
+            starts: Vec::new(),
             redirects: Vec::new(),
         }
     }
@@ -76,12 +79,16 @@ pub(super) type Unreadable = &'static str;
 
 /// `command` を分ける。読み切れない形が1つでもあれば、全体を断る。
 pub(super) fn parse(command: &str) -> Result<Vec<Simple>, Unreadable> {
-    let chars: Vec<char> = command.chars().collect();
-    if chars.len() > MAX_CHARS {
+    if command.chars().count() > MAX_CHARS {
         return Err("コマンドが長すぎる");
     }
+    parse_any_length(command)
+}
+
+/// 長さの上限を見ない [`parse`]。Deck が箱を差し込んだ文を読み直すのに使う。
+pub(super) fn parse_any_length(command: &str) -> Result<Vec<Simple>, Unreadable> {
     Parser {
-        chars,
+        chars: command.chars().collect(),
         at: 0,
         done: Vec::new(),
         now: Simple::new(Link::First),
@@ -98,6 +105,8 @@ struct Building {
     word: Word,
     /// `名前=` の `=` の場所（名前が引用符の外の変数名のとき）。
     assign: Option<usize>,
+    /// 始まりの位置。
+    start: usize,
 }
 
 /// 次の語をリダイレクトの先として受けるときの種類。
@@ -138,7 +147,12 @@ impl Parser {
     }
 
     fn word(&mut self) -> &mut Building {
-        self.word.get_or_insert_with(Building::default)
+        // 最初の文字は、もう読み終えている。
+        let start = self.at - 1;
+        self.word.get_or_insert_with(|| Building {
+            start,
+            ..Building::default()
+        })
     }
 
     fn push(&mut self, c: char) {
@@ -277,7 +291,10 @@ impl Parser {
                 }
                 self.now.env.push((name.into(), value[1..].into()));
             }
-            _ => self.now.words.push(building.word),
+            _ => {
+                self.now.words.push(building.word);
+                self.now.starts.push(building.start);
+            }
         }
         Ok(())
     }

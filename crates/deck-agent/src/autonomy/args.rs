@@ -2,6 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use super::boxed::Touch;
 use super::commands::is_test_path;
 use super::shell::Word;
 use super::{Verdict, WorkAutonomy};
@@ -643,7 +644,7 @@ fn is_yaml(name: &str) -> bool {
     name.ends_with(".yml") || name.ends_with(".yaml")
 }
 
-fn is_also_protected(path: &Path) -> bool {
+pub(super) fn is_also_protected(path: &Path) -> bool {
     path.iter().any(|name| {
         let name = name.to_string_lossy().to_ascii_lowercase();
         ALSO_PROTECTED.contains(&name.as_str())
@@ -667,7 +668,7 @@ fn is_also_protected(path: &Path) -> bool {
 }
 
 /// `path` が、git の設定で決めたフックの場所（`core.hooksPath`）の中か、それを含むフォルダか。
-fn is_hook(tree: &Worktree, path: &Path) -> bool {
+pub(super) fn is_hook(tree: &Worktree, path: &Path) -> bool {
     let near = |dir: PathBuf| path.starts_with(&dir) || dir.starts_with(path);
     let Some(config) = tree.git_config() else {
         return true;
@@ -720,6 +721,8 @@ pub(super) struct Places<'a> {
     /// 同じ文の前のコマンドが、作業フォルダをどう変えるか。確かめるのは文が動く前なので、変わったあとの
     /// ことは分からない。
     pub changed: Changed,
+    /// 今のコマンドが触った場所（箱を使う企画だけで覚える）。
+    pub touch: std::cell::Cell<Touch>,
 }
 
 /// 同じ文の前のコマンドによる変わり方。並びは軽い順。
@@ -746,6 +749,21 @@ impl Places<'_> {
             path.to_string()
         } else {
             self.cwd.join(path).to_string_lossy().into_owned()
+        }
+    }
+
+    /// 今いるフォルダを読む（場所を渡されなかった道具）。
+    pub fn read_here(&self) {
+        let here = self.cwd.to_string_lossy();
+        self.touched(if here.is_empty() { "." } else { &here }, false);
+    }
+
+    /// 作業フォルダからの道のり `resolved` に触ると分かった。
+    fn touched(&self, resolved: &str, write: bool) {
+        if let Some(sandbox) = &self.autonomy.sandbox {
+            let mut touch = self.touch.get();
+            sandbox.touch(&mut touch, self.tree, resolved, write);
+            self.touch.set(touch);
         }
     }
 
@@ -794,6 +812,7 @@ impl Places<'_> {
             return Verdict::rephrase(SPLIT);
         }
         let resolved = self.resolve(path);
+        self.touched(&resolved, false);
         if names_only && self.tree.contains(&resolved) {
             Verdict::Read
         } else if touches_secret(self.tree, &resolved) {
@@ -803,7 +822,11 @@ impl Places<'_> {
         } else if path.starts_with("/tmp/claude-") || path.contains("/.claude/projects/") {
             Verdict::rephrase("Claude Code が置いた長い出力の控えは、Read の道具で読む")
         } else if path == "/tmp" || path.starts_with("/tmp/") {
-            Verdict::rephrase("一時ファイルは /tmp でなく、作業フォルダの target/ などに置いて読む")
+            Verdict::rephrase(if self.autonomy.has_sandbox() {
+                "一時ファイルは /tmp でなく、作業フォルダの target/deck-scratch/ に置いて読む"
+            } else {
+                "一時ファイルは /tmp でなく、作業フォルダの target/ などに置いて読む"
+            })
         } else {
             Verdict::ask("作業フォルダの外を読む")
         }
@@ -873,6 +896,10 @@ impl Places<'_> {
                 }
             }
             found = next;
+        }
+        // 今はないものも、書けるフォルダの中には、箱の中のコードがあとで置ける。
+        for path in &found {
+            self.touched(&self.resolve(path), false);
         }
         found.retain(|path| self.tree.on_disk(&self.resolve(path)).is_some());
         if found.is_empty() {
@@ -1062,6 +1089,7 @@ impl Places<'_> {
             return Verdict::rephrase("画面に出すのは `>&2` と書く");
         }
         let mut path = self.resolve(path);
+        self.touched(&path, true);
         // `config` を守るのは、git の設定に見えるファイルを作らせないため。今あるフォルダなら構わない。
         if path.trim_end_matches('/').ends_with("/config") || path.trim_end_matches('/') == "config"
         {
@@ -1072,7 +1100,7 @@ impl Places<'_> {
                 path = format!("{}/x", path.trim_end_matches('/'));
             }
         }
-        write_or_move(self.tree, &path)
+        write_or_move(self.autonomy, self.tree, &path)
     }
 
     /// `cd <path>` のあとの場所。作業フォルダの中の、今あるフォルダのときだけ。
@@ -1173,14 +1201,16 @@ fn shares_content(tree: &Worktree, path: &str) -> bool {
 }
 
 /// `/tmp` に書くものは、作業フォルダの中に書かせる。
-pub(super) fn write_or_move(tree: &Worktree, path: &str) -> Verdict {
+pub(super) fn write_or_move(autonomy: &WorkAutonomy, tree: &Worktree, path: &str) -> Verdict {
     match tool_write(tree, path) {
         Verdict::Ask(_)
             if !tree.contains(path) && (path == "/tmp" || path.starts_with("/tmp/")) =>
         {
-            Verdict::rephrase(
-                "一時ファイルは /tmp でなく、作業フォルダの target/ などの追跡しない場所に書く",
-            )
+            Verdict::rephrase(if autonomy.has_sandbox() {
+                "一時ファイルは /tmp でなく、作業フォルダの target/deck-scratch/ に書く"
+            } else {
+                "一時ファイルは /tmp でなく、作業フォルダの target/ などの追跡しない場所に書く"
+            })
         }
         Verdict::Ask(_) if !tree.contains(path) && path.contains("/.claude/projects/") => {
             Verdict::rephrase("自動の覚え書きには書かず、残したいことは最後の返答に書く")
