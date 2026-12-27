@@ -125,9 +125,7 @@ async fn a_codex_card_opens_with_its_version() {
 /// 「止める」を受けたら、開いているカードから許可が消える。
 #[tokio::test]
 async fn a_stop_takes_allow_off_the_open_card() {
-    let mut disk = Disk::new("approve-choices-stop");
-    // 確かめている間に Codex が止まると、カードも消える。
-    disk.interrupt = Duration::from_secs(30);
+    let disk = Disk::new("approve-choices-stop");
     let d = disk.open();
     let (id, world) = d.working().await;
     world.ask(1, "ls", &ALL);

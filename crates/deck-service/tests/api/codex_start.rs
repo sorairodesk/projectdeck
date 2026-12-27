@@ -96,8 +96,6 @@ pub(crate) struct Disk {
     reap: Duration,
     /// 閉じるとき、自分で終わるのを待つ長さ。
     pub(crate) grace: Duration,
-    /// 「止める」のあと、ターンが終わらなければプロセスを止めるまでの長さ。
-    pub(crate) interrupt: Duration,
     /// 準備の1段と、`turn/start` の応答を待つ長さ。
     pub(crate) rpc: Duration,
     /// 確認への返信を書き終えるのを待つ長さ。
@@ -124,7 +122,6 @@ impl Disk {
             files: Place::new(name),
             reap: Duration::from_millis(200),
             grace: Duration::from_millis(100),
-            interrupt: Opts::default().interrupt_timeout,
             rpc: Duration::from_secs(30),
             write: deck_agent::WRITE_LIMIT,
         }
@@ -175,6 +172,8 @@ impl Disk {
         let opts = Opts {
             rpc_timeout: self.rpc,
             write_limit: self.write,
+            // 短いと、「止める」のあとを確かめている間に、終わらないターンの Codex が止まる。
+            interrupt_timeout: Duration::from_secs(30),
             ..Opts::default()
         };
         let mut codex = launcher(&opts);
@@ -195,7 +194,6 @@ impl Disk {
                     .with_stop_port(port.clone())
                     .with_init_timeouts(self.rpc, self.rpc)
                     .with_close_grace(self.grace)
-                    .with_interrupt_timeout(self.interrupt)
                     .with_reap_limit(reap)
                     .with_close_all_limit(reap),
             ),
