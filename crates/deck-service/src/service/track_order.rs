@@ -206,6 +206,8 @@ pub(super) fn awaited(
     let mut from: Vec<&Track> = state
         .tracks
         .iter()
+        // 採用は全部の Track と Issue を見るので、何かを待ちうるものだけに絞ってから見る。
+        .filter(|t| pending_auto(t) || !t.after.is_empty())
         .filter(|t| wanted(t) && goes_on(t))
         .collect();
     let mut found = HashSet::new();
