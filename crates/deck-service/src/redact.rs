@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 
+use deck_api::attention_groups::REDACTED_HEAD;
 use deck_api::{
     AttentionItem, ContentBlock, ConversationMessage, DeckEvent, DiffFile, DiffLineKind, SessionId,
     SessionState, TraceSpan, TurnId,
@@ -176,7 +177,7 @@ impl std::fmt::Display for Found {
 }
 
 fn mask(kind: &str) -> String {
-    format!("[伏字: {kind}]")
+    format!("{REDACTED_HEAD}: {kind}]")
 }
 
 /// 伏字の表示マーカー（種類つき）。パックの置換箇所の記録に使う。
