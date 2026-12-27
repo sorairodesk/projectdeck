@@ -105,6 +105,27 @@ pub fn keep_editing(
     fresh
 }
 
+/// 先に届いているかもしれない文を欄へ戻したときに、欄の下に出す文（#1639）。
+pub const MAYBE_SENT_NOTE: &str = "届いたか分からない文が入っています。もう一度送ると、2回届くことがあります。会話に同じ文か返事が出ていないか見てから決めてください。";
+
+/// つながらずに待っている文の下に出す文。「今すぐ送る」は同じ鍵で送るので、重ねては届かない。
+pub const WAITING_NOTE: &str =
+    "先頭の文は、届いたか分かりません。取りやめてもう一度送ると、2回届くことがあります。";
+
+/// 欄や下書きへ戻す、まだ送っていない文（[`Outbox::discard`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unsent {
+    pub text: String,
+    /// 先に届いているかもしれない文が入っている。戻した文は新しい鍵で送るので、送ると2回届くことがある（#1639）。
+    pub maybe_sent: bool,
+}
+
+impl Unsent {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Outbox {
     items: VecDeque<Pending>,
@@ -115,6 +136,8 @@ pub struct Outbox {
     refused: bool,
     /// 先頭の文は、サービスが相手へ書いたが、届いたか分からない（[`Outbox::unconfirmed`]）。
     unconfirmed: bool,
+    /// 先頭の文は、サービスが受けたが、応答を読めなかった。送り直しは同じ鍵なので、重ねては届かない。
+    unread: bool,
     /// サービスに届かず、つながるのを待っている。あるあいだは次を送らない（押した順を守る）。
     /// 中身は届かなかった理由。
     offline: Option<String>,
@@ -206,6 +229,7 @@ impl Outbox {
                     self.refuse(reason);
                 } else {
                     self.fail(reason);
+                    self.unread = matches!(failure, ClientError::Decode(_));
                 }
                 Settled::Failed
             }
@@ -240,6 +264,7 @@ impl Outbox {
         self.failed = Some(reason);
         self.refused = false;
         self.unconfirmed = false;
+        self.unread = false;
     }
 
     /// 先頭の文を、サービスが今の状態では受けられないと断った。残りも止める。
@@ -253,12 +278,14 @@ impl Outbox {
         self.failed = None;
         self.refused = false;
         self.unconfirmed = false;
+        self.unread = false;
         self.offline = None;
     }
 
     /// 送るのをやめる。残っていた文を、押した順に空行でつないで返す（送る欄に書き戻す）。レビューの
     /// 文は返さない（コメントはレビューの一覧に残っている）。
-    pub fn discard(&mut self) -> String {
+    pub fn discard(&mut self) -> Unsent {
+        let maybe_sent = self.maybe_sent();
         self.retry();
         let texts: Vec<String> = self
             .items
@@ -266,7 +293,23 @@ impl Outbox {
             .filter(|p| !p.review)
             .map(|p| p.text)
             .collect();
-        texts.join("\n\n")
+        Unsent {
+            text: texts.join("\n\n"),
+            maybe_sent,
+        }
+    }
+
+    /// 欄や下書きへ戻す文に、先に届いているかもしれないものがあるか（#1639）。
+    ///
+    /// 応答を待つ間に切れた文、届いたか分からない文、応答を読めなかった文がそう。送ってみたのは先頭だけで、
+    /// 断られた文は届いていない。レビューの文と写真だけの文は、欄へ戻さないので数えない。
+    pub fn maybe_sent(&self) -> bool {
+        let doubtful = self.waiting() || self.unconfirmed() || self.failed.is_some() && self.unread;
+        doubtful
+            && self
+                .items
+                .front()
+                .is_some_and(|p| !p.review && !p.text.trim().is_empty())
     }
 
     /// まだ送っていない文を、押した順に空行でつないで返す（画面を移るときに、下書きとして残す）。
@@ -450,7 +493,7 @@ mod tests {
         outbox.retry();
         assert_eq!(outbox.next().unwrap().key, key("k1"));
         outbox.fail("つながらない".into());
-        assert_eq!(outbox.discard(), "一つ目\n\n二つ目");
+        assert_eq!(outbox.discard().text, "一つ目\n\n二つ目");
         assert!(outbox.is_empty());
         assert_eq!(outbox.failed(), None);
     }
@@ -510,11 +553,11 @@ mod tests {
         outbox.push("三".into(), key("3"));
         assert_eq!(outbox.unsent(false).as_deref(), Some("一\n\n三"));
         outbox.fail("x".into());
-        assert_eq!(outbox.discard(), "一\n\n三");
+        assert_eq!(outbox.discard().text, "一\n\n三");
         let mut only = Outbox::default();
         only.push_review("レビュー".into(), key("r"));
         assert_eq!(only.unsent(false), None);
-        assert_eq!(only.discard(), "");
+        assert_eq!(only.discard().text, "");
     }
 
     fn offline() -> Result<(), ClientError> {
@@ -651,11 +694,64 @@ mod tests {
         outbox.settle(&offline());
         // 待っている間は、送っている途中の文は無い。全部を下書きに戻せる。
         assert_eq!(outbox.unsent(true).as_deref(), Some("一つ目\n\n三つ目"));
-        assert_eq!(outbox.discard(), "一つ目\n\n三つ目");
+        assert_eq!(outbox.discard().text, "一つ目\n\n三つ目");
         assert!(outbox.is_empty());
         assert!(!outbox.waiting());
         // 取りやめたあとの文は、待たずに送る。
         outbox.push("四つ目".into(), key("k4"));
         assert_eq!(outbox.next().unwrap().key, key("k4"));
+    }
+
+    #[test]
+    fn a_text_that_may_have_arrived_is_marked_when_it_goes_back() {
+        let unknown = deck_api::ApiError::new(deck_api::ApiErrorKind::Internal, "分からない")
+            .with_approval_kind(deck_api::approval_kinds::DELIVERY_UNKNOWN);
+        let ok = || Ok::<(), ClientError>(());
+        let results = [
+            // 応答を待つ間に切れた文と、サービスが受けたのに応答を読めなかった文も、届いているかもしれない。
+            (offline(), true),
+            (Err(ClientError::Decode("形が違う".into())), true),
+            (Err(ClientError::Api(unknown)), true),
+            // 断られた文は届いていない。
+            (refused(), false),
+        ];
+        for (result, marked) in results {
+            let mut outbox = Outbox::default();
+            outbox.push("一つ目".into(), key("k1"));
+            outbox.push("二つ目".into(), key("k2"));
+            assert!(!outbox.maybe_sent(), "まだ送っていない");
+            outbox.settle(&result);
+            assert_eq!(outbox.maybe_sent(), marked, "{result:?}");
+            // 送り直している間は、先頭の文は戻さないので、印もない。
+            let mut again = outbox.clone();
+            again.retry();
+            assert!(!again.maybe_sent());
+            // 先に届いているかもしれないのは先頭だけ。届いたか、届いていたと見て外せば、残りに印は付かない。
+            again.settle(&ok());
+            again.fail("x".into());
+            assert!(!again.maybe_sent());
+            assert_eq!(again.discard().text, "二つ目");
+            let back = outbox.discard();
+            assert_eq!(back.text, "一つ目\n\n二つ目");
+            assert_eq!(back.maybe_sent, marked);
+            // 取りやめたあとの文へ、印は残らない。
+            assert!(!outbox.maybe_sent());
+            outbox.push("三つ目".into(), key("k3"));
+            outbox.fail("x".into());
+            assert!(!outbox.discard().maybe_sent);
+        }
+    }
+
+    #[test]
+    fn what_never_goes_back_to_the_field_leaves_no_mark() {
+        let mut review = Outbox::default();
+        review.push_review("レビューのコメント（1件）".into(), key("k1"));
+        review.push("二つ目".into(), key("k2"));
+        review.settle(&offline());
+        assert!(!review.maybe_sent());
+        let mut photo = Outbox::default();
+        photo.push_with(String::new(), vec![AttachmentId("a1".into())], key("k1"));
+        photo.settle(&offline());
+        assert!(!photo.maybe_sent());
     }
 }

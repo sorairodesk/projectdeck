@@ -19,6 +19,7 @@ use deck_api::PrReviewState;
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
+use super::reread::TextAsk;
 use super::withdraw::{entries_of_head, held, latest_review, not_ours};
 use super::*;
 
@@ -43,12 +44,14 @@ pub(crate) struct StuckPrs {
 /// リポジトリごとの、最後の定期の処理で見た一覧。起動してからと、停止を解いてから、まだ見ていなければ入れない。
 pub(super) type StuckLists = HashMap<String, Vec<Stuck>>;
 
-/// `pr` が進まない理由。進むか、ほかで知らせていれば `None`。
+/// `pr` が進まない理由。進むか、ほかで知らせていれば `None`。`text_ask` は、本文だけの直しを読み直すかを
+/// 聞いた様子。
 fn why(
     queue: &MergeQueue,
     state: &StoredState,
     config: &QueueRepo,
     pr: &QueuePr,
+    text_ask: &dyn Fn(&PrReview) -> TextAsk,
 ) -> Option<String> {
     if pr.state != PrState::Open || not_ours(state, config, pr) {
         return None;
@@ -85,9 +88,19 @@ fn why(
     let returned = latest_review(state, config, pr).is_some_and(|latest| latest.id != review.id);
     match review.state {
         PrReviewState::Reviewing | PrReviewState::Judging => Some(message()),
-        PrReviewState::Declined if super::reread::wanted(review, pr) => Some(WAITS.into()),
-        PrReviewState::Declined if returned => {
-            Some("前にレビューで差し戻した変更に戻っている".into())
+        PrReviewState::Declined => {
+            // 何度も差し戻した変更は、読み直すかを利用者に聞く（[`super::reread`]）。聞いている間は知らせない。
+            let limited = super::reread::text_is_not_enough(&state.pr_reviews, review);
+            let waits = match limited.then(|| text_ask(review)) {
+                Some(TextAsk::Waiting) => return None,
+                Some(TextAsk::Allowed) => true,
+                Some(TextAsk::Stop) => false,
+                Some(TextAsk::New | TextAsk::Closed) | None => super::reread::wanted(review, pr),
+            };
+            match waits {
+                true => Some(WAITS.into()),
+                false => returned.then(|| "前にレビューで差し戻した変更に戻っている".into()),
+            }
         }
         PrReviewState::Held if returned => Some(review.judgment.clone().unwrap_or_else(message)),
         PrReviewState::Enqueued if returned && !pr.auto_merge => {
@@ -109,6 +122,8 @@ impl Service {
         state: &StoredState,
         open: &[QueuePr],
     ) {
+        // 読めなければ、待っているものとして出す。
+        let text_ask = |review: &PrReview| self.text_ask(review).unwrap_or(TextAsk::New);
         let list = open
             .iter()
             .filter_map(|pr| {
@@ -116,7 +131,7 @@ impl Service {
                     project: config.project.clone(),
                     pr: GitHubItem::new(config.repo.clone(), IssueNumber(pr.number)),
                     title: pr.title.clone(),
-                    why: why(queue, state, config, pr)?,
+                    why: why(queue, state, config, pr, &text_ask)?,
                 })
             })
             .collect();
