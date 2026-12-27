@@ -145,21 +145,24 @@ pub(crate) fn read(path: &Path) -> Result<Saved, String> {
 /// 書く。途中で落ちても前の中身が残るよう、一時ファイルに書いてから名前を変える。持ち主だけが読める。
 pub(crate) fn write(path: &Path, saved: &Saved) -> Result<(), String> {
     let text = serde_json::to_string_pretty(saved).map_err(|error| error.to_string())?;
+    write_private(path, text.as_bytes())
+        .map_err(|error| format!("{PROJECTS_FILE} に書けない: {error}"))
+}
+
+/// JSON のファイル `path` を、同期まで済ませて置き換える。持ち主だけが読める。
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp = path.with_extension("json.tmp");
-    let put = || {
-        // 前に残った書きかけは、権限が違うかもしれないので作り直す。
-        let _ = fs::remove_file(&temp);
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temp, path)?;
-        fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
-    };
-    put().map_err(|error: std::io::Error| format!("{PROJECTS_FILE} に書けない: {error}"))
+    // 前に残った書きかけは、権限が違うかもしれないので作り直す。
+    let _ = fs::remove_file(&temp);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&temp, path)?;
+    fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
 }
 
 /// 使わない件の理由の種類。

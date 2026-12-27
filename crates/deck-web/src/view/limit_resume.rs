@@ -13,7 +13,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::parts::SectionTitle;
 use crate::view::poll::{Polled, poll};
-use crate::view::small::{click_fn, memo, spawn_local};
+use crate::view::small::{Memo, click_fn, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 取り直す間隔（秒）。

@@ -11,7 +11,7 @@ use crate::view::diff::{ReviewDraft, SessionDiffView};
 use crate::view::lazy_part::{Part, split_fn};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Notice, NoticeKind};
-use crate::view::small::{click_fn, memo};
+use crate::view::small::{Memo, click_fn, memo};
 
 /// 「変更」の中身（頭と変更）を、WASM を分けるビルドでは別の WASM から読んで出す（#520）。会話だけを見る間は読まない。
 #[component]

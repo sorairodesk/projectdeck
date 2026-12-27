@@ -170,6 +170,49 @@ async fn work_that_goes_on_is_not_started_beside_itself() {
     assert_eq!(again["status"], "done", "{again}");
 }
 
+/// 枠の戻りを待っていた時間は、CI の直しの時間の上限（120分）に数えない（#2163）。
+#[tokio::test]
+async fn the_time_to_fix_ci_does_not_run_while_waiting_for_the_limit() {
+    for limited in [true, false] {
+        let (h, app) = alone().await;
+        let id = started(&h, &app, 1, "opus").await;
+        let ci = |head: &str, state: CiState| {
+            let mut work = work_summary(1, Column::InProgress);
+            let mut found = pr(PrState::Open);
+            found.head_sha = Some(head.into());
+            found.ci = Some(state);
+            work.pr = Some(found);
+            h.emit(vec![DeckEvent::WorkUpdated(work)]);
+            h.service.advance_merge_queue().unwrap();
+        };
+        let minutes = |count: i64| {
+            for _ in 0..count {
+                h.advance(60);
+                look(&h);
+                h.service.advance_merge_queue().unwrap();
+            }
+        };
+        ci("0000000aaa", CiState::Pending);
+        h.emit(vec![in_state(&id, SessionState::Idle)]);
+        ci("1111111aaa", CiState::Failed);
+        h.emit(vec![in_state(&id, SessionState::Working)]);
+        minutes(10);
+        if limited {
+            stop_by_limit(&h, &id, "t1");
+        }
+        minutes(BACK / 60 + 1);
+        assert_eq!(asked(&h, &id), usize::from(limited));
+        minutes(60);
+        answered(&h, &id, "t2");
+        ci("2222222aaa", CiState::Failed);
+        let told = sent_to(&h, &id, "の CI が落ちました");
+        let open = h.state().await.attention;
+        let stops = open.iter().filter(|a| a.id.0.starts_with("fix-loop:"));
+        let expected = if limited { (2, 0) } else { (1, 1) };
+        assert_eq!((told, stops.count()), expected);
+    }
+}
+
 /// 利用者が画面から始めた、採用した Track の作業も続ける。
 #[tokio::test]
 async fn adopted_work_started_from_the_screen_goes_on() {

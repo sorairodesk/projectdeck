@@ -25,7 +25,7 @@ use crate::view::measurement::{MeasurementIndex, MeasurementPanel};
 use crate::view::parts::{
     BackLink, ColumnHeading, Loading, Notice, NoticeKind, PageHead, PageTitle,
 };
-use crate::view::small::{For, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Memo, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// サービスの処理が続いている間に、一覧を取り直す間隔。

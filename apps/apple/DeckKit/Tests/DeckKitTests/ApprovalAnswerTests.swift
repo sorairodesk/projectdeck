@@ -132,7 +132,8 @@ final class ApprovalAnswerTests: XCTestCase {
         }
         // 版のない確認は、今までどおり
         let plain = try buttons(nil)
-        XCTAssertEqual([plain.allow, plain.extras, plain.isEmpty], [true, true, false])
+        XCTAssertEqual([plain.allow, plain.extras], [true, true])
+        XCTAssertNil(plain.note)
         XCTAssertEqual(plain.deny, "拒否")
 
         let both = try buttons(["allow_once", "deny", "cancel"])
@@ -141,10 +142,14 @@ final class ApprovalAnswerTests: XCTestCase {
         XCTAssertEqual(try buttons(["allow_once", "cancel"]).deny, "拒否して作業を止める")
         XCTAssertFalse(try buttons(["deny"]).allow)
         XCTAssertNil(try buttons(["allow_once"]).deny)
-        XCTAssertFalse(try buttons(["allow_once"]).isEmpty)
-        XCTAssertFalse(try buttons(["deny"]).isEmpty)
+        XCTAssertNil(try buttons(["allow_once"]).note)
+        // 許可できないときは、わけを言う（Web と同じ文、#2176）
+        for choices in [["deny"], ["cancel"]] {
+            XCTAssertEqual(try buttons(choices).note, "この確認は、Deck からは許可できません。断ることだけできます。")
+        }
         // 知らない名前は出さない
-        XCTAssertTrue(try buttons(["allow_always"]).isEmpty)
+        XCTAssertNil(try buttons(["allow_always"]).deny)
+        XCTAssertEqual(try buttons(["allow_always"]).note, "この確認には、このアプリでは答えられません。アプリを新しくしてください。")
     }
 
     func testAnAnswerCarriesTheVersionThatWasShown() throws {

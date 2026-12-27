@@ -21,7 +21,7 @@ use crate::view::markdown::markdown_view;
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::send_queue::{OutboxView, drain_outbox, drain_outbox_then, resume_on_connect};
-use crate::view::small::{For, Show, change_fn, click_fn, follow, memo};
+use crate::view::small::{For, Memo, Show, change_fn, click_fn, follow, memo};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
 use crate::view::thread_handoff::ThreadHandoff;
 use crate::view::time::{local_date, local_time};

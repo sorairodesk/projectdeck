@@ -21,7 +21,7 @@ use crate::route;
 use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::vault::{self, DocGroup, DocTabs, TabSummary};
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Memo, Show, change_fn, click_fn, effect, memo, spawn_local};
 
 #[wasm_bindgen(module = "/src/vault/editor.js")]
 extern "C" {

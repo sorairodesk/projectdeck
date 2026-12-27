@@ -47,7 +47,7 @@ use crate::sync::Shared;
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
 use crate::view::explained::{self, ExplainedGate};
 use crate::view::load::paced;
-use crate::view::small::{For, change_fn, click_fn, effect, follow, memo, spawn_local};
+use crate::view::small::{For, Memo, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{browser, client};
 

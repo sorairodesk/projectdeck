@@ -49,6 +49,7 @@ pub mod mcp_calls;
 pub mod mcp_scopes;
 pub mod mcp_servers;
 pub mod measurement;
+pub mod memo_value;
 pub mod mode;
 pub mod models;
 pub mod mods;

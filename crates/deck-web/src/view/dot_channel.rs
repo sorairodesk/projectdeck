@@ -22,7 +22,7 @@ use crate::view::dot::ask::{ChoicePanel, body_view};
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::session::{Message, PaneScroll, QuietGroup, follow_bottom, scroll_to_bottom_in};
-use crate::view::small::{For, Show, click_fn, effect, follow, memo, spawn_local};
+use crate::view::small::{For, Memo, Show, click_fn, effect, follow, memo, spawn_local};
 use crate::view::unread::{self as reads, EarlierNew, NewBreak};
 
 #[component]

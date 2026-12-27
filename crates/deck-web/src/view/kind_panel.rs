@@ -8,7 +8,7 @@ use crate::client;
 use crate::deck;
 use crate::kind::with_kind;
 use crate::sync::Shared;
-use crate::view::small::{change_fn, spawn_local};
+use crate::view::small::{Memo, change_fn, spawn_local};
 
 #[component]
 pub fn KindPanel(

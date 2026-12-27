@@ -15,7 +15,7 @@ use crate::models::{self, Choice, RoleCheck, RoleEdit};
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
-use crate::view::small::{For, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Memo, Show, change_fn, click_fn, effect, memo, spawn_local};
 
 #[component]
 pub fn ModelsPage(shared: Shared) -> impl IntoView {

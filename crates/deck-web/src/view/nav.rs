@@ -24,7 +24,7 @@ use crate::view::minute;
 use crate::view::parts::{IconSize, ProjectIcon};
 use crate::view::pins;
 use crate::view::saver::SaverSwitch;
-use crate::view::small::{For, Show, click_fn, effect, memo};
+use crate::view::small::{For, Memo, Show, click_fn, effect, memo};
 use crate::view::snooze as snoozing;
 use crate::view::terminal::TerminalMenu;
 use crate::view::theme::ThemeSwitch;

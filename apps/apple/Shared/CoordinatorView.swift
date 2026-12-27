@@ -135,11 +135,11 @@ struct CoordinatorDetailView: View {
 
     private func send() {
         let text = draft
+        // つながらなくても文は送り待ちに預かり、つながったら押した順に送る（#219③）。送る欄は、どの場合もすぐ空にする。
+        draft = ""
         sending = true
         Task {
-            // つながらなくても文は送り待ちに預かり、つながったら押した順に送る（#219③）。
             let sessionId = await model.sendToCoordinator(coordinatorID, text: text)
-            if draft == text { draft = "" }
             if let sessionId { open(.session(sessionId)) }
             sending = false
         }

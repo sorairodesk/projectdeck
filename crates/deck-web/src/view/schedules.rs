@@ -20,7 +20,7 @@ use crate::schedules::{self as rules, DAYS, Every, ScheduleForm};
 use crate::sync::Shared;
 use crate::view::parts::{Chip, Notice, NoticeKind};
 use crate::view::poll::{Polled, poll};
-use crate::view::small::{For, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::small::{For, Memo, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 
 /// 次の回や結果を取り直す間隔。
