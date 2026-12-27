@@ -6,7 +6,7 @@
 //! （似ていても別の問いのことがあるため）。
 //!
 //! 次の段（#270 の残り）として、利用者が切り替えを入れたときだけ、1件への答えを組のほかへも1件ずつ送る。
-//! 送れるのは選択肢が同じ問いと、カードに出る中身が全部同じ権限の確認だけで（[`can_send_together`]）、答えは選択肢の
+//! 送れるのは選択肢が同じ問いと、中身が全部同じ権限の確認だけで（[`can_send_together`]）、答えは選択肢の
 //! 文で突き合わせ直す（[`forwarded`]）。並びの違う選択肢でも同じ案を選ぶためである。修正を添えた答え・
 //! 文章・取り下げ・「以後も許可」は、相手ごとに意味が変わるので送らない。送る前には、直近に閉じた似た問いの
 //! 答え（[`earlier_answers`]）を見せ、食い違いに気づけるようにする（送るのは止めない）。
@@ -17,12 +17,13 @@ use std::collections::HashMap;
 
 use deck_api::attention_groups::{EARLIER_ANSWER_SECS, normalize};
 use deck_api::{
-    AllowAnswer, AttentionAnswer, AttentionId, AttentionItem, AttentionStatus, ChoiceAnswer,
-    Timestamp,
+    AllowAnswer, AttentionAnswer, AttentionId, AttentionItem, AttentionStatus, BindingTarget,
+    ChoiceAnswer, ProjectId, StateSnapshot, Timestamp, WorkRef,
 };
 
 use crate::answer::{self, delivery};
 use crate::sort::SmallSort;
+use crate::{agent_list, cards};
 
 pub use deck_api::attention_groups::{MergeGroup, can_send_together, group_of, groups, similar};
 
@@ -30,6 +31,58 @@ pub use deck_api::attention_groups::{MergeGroup, can_send_together, group_of, gr
 const EARLIER_MAX: usize = 2;
 /// 食い違いの注意に出す、似た問いの題の長さの上限（文字）。
 const EARLIER_TITLE_CHARS: usize = 40;
+
+/// 判断待ちの出所（`・企画 #番号`）。同じ文の操作でも、作業が違えば触る場所が違うので、行に出す。
+///
+/// セッションの権限の確認は作業を持たないので、セッションの紐づけ先から、作業・Track・企画の順に探す（アプリの
+/// `DeckState.origin(of:)` と同じ）。Issue のない Track は題を出す。分からなければ空。
+pub fn origin(state: &StateSnapshot, item: &AttentionItem) -> String {
+    let own = cards::attention_origin(state, item);
+    let Some(session) = item.session.as_ref().filter(|_| own.is_empty()) else {
+        return own;
+    };
+    let targets = || {
+        let bindings = state.bindings.iter();
+        bindings
+            .filter(|binding| &binding.session == session)
+            .map(|binding| &binding.target)
+    };
+    let name = |id: &ProjectId| {
+        let project = state.projects.iter().find(|project| &project.id == id);
+        project.map_or_else(|| id.0.clone(), |project| project.name.clone())
+    };
+    let numbered = |work: &WorkRef| format!("・{} #{}", name(&work.project), work.issue.0);
+    let of_work = targets().find_map(|target| match target {
+        BindingTarget::Work(work) => Some(numbered(work)),
+        _ => None,
+    });
+    // しまった Track は状態にないので、次の紐づけ先を見る。
+    let of_track = || {
+        targets().find_map(|target| {
+            let BindingTarget::Track(id) = target else {
+                return None;
+            };
+            let track = &state.tracks.iter().find(|card| &card.track.id == id)?.track;
+            Some(match agent_list::work_of_track(track, &state.works) {
+                Some((work, _)) => numbered(&work),
+                None => {
+                    let title = answer::plain_line(&track.title, EARLIER_TITLE_CHARS);
+                    format!("・{}「{title}」", name(&track.project))
+                }
+            })
+        })
+    };
+    let of_project = || {
+        targets().find_map(|target| match target {
+            BindingTarget::Project(id) => Some(format!("・{}", name(id))),
+            _ => None,
+        })
+    };
+    of_work
+        .or_else(of_track)
+        .or_else(of_project)
+        .unwrap_or_default()
+}
 
 /// `from` に送った `answer` を、`to` に送る答えに直す。選んだ案は選択肢の文で `to` の添字に直す。
 pub fn forwarded(
@@ -507,6 +560,57 @@ mod tests {
             message: "今はしない".into(),
         });
         assert_eq!(forwarded(&a, &deny, &b), Ok(deny.clone()));
+    }
+
+    /// 同じ文の操作でも、どの作業のものかが分かるように出す（#2161）。
+    #[test]
+    fn a_permission_is_named_by_the_work_of_its_session() {
+        let track = |id: &str, title: &str, links: serde_json::Value| {
+            serde_json::json!({
+                "track": {
+                    "id": id, "project": "p", "title": title, "column": "in_progress", "links": links,
+                    "created_at": "2001-09-09T01:46:40Z", "updated_at": "2001-09-09T01:46:40Z",
+                },
+                "freshness": "unobserved", "open_attention": 0, "sort_key": id,
+            })
+        };
+        let work =
+            serde_json::json!({"project": "p", "repo": {"owner": "o", "name": "r"}, "issue": 44});
+        let bind = |kind: &str, data: serde_json::Value, session: &str| serde_json::json!({"target": {"kind": kind, "data": data}, "session": session});
+        let issue = serde_json::json!([{
+            "item": {"kind": "issue", "data": {"repo": {"owner": "o", "name": "r"}, "number": 7}},
+            "origin": "auto",
+        }]);
+        let state: StateSnapshot = serde_json::from_value(serde_json::json!({
+            "rev": 1,
+            "generated_at": "2001-09-09T01:46:40Z",
+            "projects": [{"id": "p", "name": "企画", "column": "in_progress", "active": true}],
+            "works": [], "sessions": [], "attention": [], "sources": [],
+            "tracks": [track("t1", "番号のある Track", issue), track("t2", "題だけの Track", serde_json::json!([]))],
+            "bindings": [
+                bind("track", "t1".into(), "work"),
+                bind("work", work, "work"),
+                bind("track", "archived".into(), "archived"),
+                bind("project", "p".into(), "archived"),
+                bind("track", "t1".into(), "issue"),
+                bind("project", "p".into(), "track"),
+                bind("track", "t2".into(), "track"),
+                bind("project", "p".into(), "chat"),
+            ],
+        }))
+        .unwrap();
+        let of = |session: Option<&str>| {
+            let mut item = permission("a", 1, "Bash", "git push");
+            item.session = session.map(|id| deck_api::SessionId(id.into()));
+            origin(&state, &item)
+        };
+        assert_eq!(of(Some("work")), "・企画 #44");
+        assert_eq!(of(Some("issue")), "・企画 #7");
+        assert_eq!(of(Some("track")), "・企画「題だけの Track」");
+        assert_eq!(of(Some("archived")), "・企画");
+        assert_eq!(of(Some("chat")), "・企画");
+        assert_eq!(of(Some("unknown")), "");
+        assert_eq!(of(None), "");
     }
 
     /// 見ていない中身への許可は、送らない（#1894）。
