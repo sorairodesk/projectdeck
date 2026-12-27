@@ -183,6 +183,7 @@ impl FailedChecks for Checks {
         Ok(CheckResults {
             failed: vec!["test".into()],
             pending: true,
+            ..Default::default()
         })
     }
 }

@@ -18,6 +18,11 @@
 //! - 最初の失敗の知らせから、上限（設定の `fix_loop_max_minutes`、既定 [`DEFAULT_MAX_MINUTES`]）分を
 //!   過ぎてから、また新しい head が落ちた。時刻はサービスの時計（[`crate::Clock`]）で測る。
 //!
+//! 落ちた検査がなく、走らなかった検査（始められなかった・承認待ち・古くなった）だけなら、コードの失敗ではない。
+//! 「直して」とは頼まず、わけを確かめるよう1回だけ知らせ、回数にも時間にも数えない（#1979）。そのあと同じ head の検査が
+//! 走って落ちたら、ふつうの失敗として知らせ直す。時間切れと取り消しは、ほかの検査が落ちたせいのことも、無限ループの
+//! こともあるので、失敗と同じく数え、知らせの文でだけ見分けられるようにする（#1346）。
+//!
 //! 止めたあとは、その PR の CI がまた落ちても（head が変わっても、セッションを再開しても）知らせない。
 //! マージキューの失敗の知らせ（CI の失敗のこともある）も、その PR には送らない。数え直すのは次のときだけ
 //! にする：
@@ -97,10 +102,23 @@ impl Default for FixLoopSettings {
 /// head の検査の結果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckResults {
-    /// 落ちた検査（check run の名前と commit status の context）。
+    /// 落ちた検査（check run の名前と commit status の context）。時間切れと取り消しも入る。
     pub failed: Vec<String>,
+    /// `failed` のうち、時間切れで終わったもの。
+    pub timed_out: Vec<String>,
+    /// `failed` のうち、取り消されて終わったもの。
+    pub cancelled: Vec<String>,
+    /// 走らなかった検査（`startup_failure`・`action_required`・`stale`）。`failed` には入らない。
+    pub not_run: Vec<String>,
     /// まだ終わっていない検査がある（`completed` でない check run か、`pending` の commit status）。
     pub pending: bool,
+}
+
+impl CheckResults {
+    /// 出そろっていれば、落ちた検査の名前。
+    fn settled(self) -> Option<Vec<String>> {
+        (!self.pending).then(|| normalize(self.failed))
+    }
 }
 
 /// head の検査の結果を読む。本物は [`GhFailedChecks`]。
@@ -134,11 +152,17 @@ impl<R> GhFailedChecks<R> {
     }
 }
 
-/// check run を1行ずつ「pending<TAB>名前」（終わっていない）か「failed<TAB>名前」（終わっていて、成功・
-/// 中立・飛ばしたでない）にする。通ったものは出さない。
+/// check run を1行ずつ「pending<TAB>名前」（終わっていない）か「終わり方<TAB>名前」（終わっていて、成功・
+/// 中立・飛ばしたでない）にする。終わり方は `timed_out`・`cancelled`・`not_run`（走らなかった）・`failed`（ほか）。
+/// 通ったものは出さない。
 const RUNS_JQ: &str = ".check_runs[] | if .status != \"completed\" then \"pending\\t\" + .name \
                        elif .conclusion == \"success\" or .conclusion == \"neutral\" \
-                       or .conclusion == \"skipped\" then empty else \"failed\\t\" + .name end";
+                       or .conclusion == \"skipped\" then empty \
+                       elif .conclusion == \"timed_out\" or .conclusion == \"cancelled\" \
+                       then .conclusion + \"\\t\" + .name \
+                       elif .conclusion == \"startup_failure\" or .conclusion == \"action_required\" \
+                       or .conclusion == \"stale\" then \"not_run\\t\" + .name \
+                       else \"failed\\t\" + .name end";
 /// commit status を1行ずつ「pending<TAB>context」か「failed<TAB>context」（failure・error）にする。
 const STATUSES_JQ: &str = ".statuses[] | if .state == \"pending\" then \"pending\\t\" + .context \
                            elif .state == \"failure\" or .state == \"error\" \
@@ -165,12 +189,24 @@ impl<R: CommandRunner + Clone> FailedChecks for GhFailedChecks<R> {
                 return Err(output.stderr.trim().chars().take(300).collect());
             }
             for line in output.stdout.lines() {
-                match line.split_once('\t') {
-                    Some(("pending", _)) => results.pending = true,
-                    Some(("failed", name)) if !name.trim().is_empty() => {
-                        results.failed.push(name.trim().to_string());
-                    }
+                let Some((how, name)) = line.split_once('\t') else {
+                    continue;
+                };
+                let name = name.trim().to_string();
+                if how == "pending" {
+                    results.pending = true;
+                }
+                if name.is_empty() {
+                    continue;
+                }
+                match how {
+                    "timed_out" => results.timed_out.push(name.clone()),
+                    "cancelled" => results.cancelled.push(name.clone()),
+                    "not_run" => results.not_run.push(name.clone()),
                     _ => {}
+                }
+                if matches!(how, "failed" | "timed_out" | "cancelled") {
+                    results.failed.push(name);
                 }
             }
         }
@@ -236,6 +272,9 @@ pub(crate) struct PrLoop {
     /// 知らせていない。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passed: bool,
+    /// 走らなかった検査だけだと知らせた head（回数には数えていない）。検査が走って落ちたら、知らせ直す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run: Option<String>,
     /// 最後の head の検査を最後に読みに行った時刻（Unix 秒）。ファイルには残さない。
     #[serde(skip)]
     pub checks_read_at: Option<i64>,
@@ -307,6 +346,7 @@ impl PrLoop {
         };
         self.last_head = Some(head.to_string());
         self.last_failed = failed;
+        self.not_run = None;
         self.checks_read_at = None;
         if !reasons.is_empty() {
             self.stop = Some(LoopStop {
@@ -328,9 +368,17 @@ impl PrLoop {
             && self.rounds > 0
             && self.last_head.as_deref() == Some(head)
             && self.last_failed.is_none()
-            && self
-                .checks_read_at
-                .is_none_or(|at| now.saturating_sub(at) >= CHECKS_REREAD_SECS)
+            && self.reread_due(now)
+    }
+
+    fn reread_due(&self, now: i64) -> bool {
+        self.checks_read_at
+            .is_none_or(|at| now.saturating_sub(at) >= CHECKS_REREAD_SECS)
+    }
+
+    /// 走らなかったと知らせた head の検査を、また読むか（走って落ちていれば知らせ直すため）。
+    pub(crate) fn wants_run(&self, head: &str, now: i64) -> bool {
+        self.stop.is_none() && self.not_run.as_deref() == Some(head) && self.reread_due(now)
     }
 
     /// 知らせた head の検査が出そろった。落ちた検査を入れ、1つ前の head と同じなら止める（理由を返す）。
@@ -482,10 +530,70 @@ pub(super) fn prs_of_removed(state: &StoredState, removed: &HashSet<ProjectId>) 
     gone.filter(|key| !live.contains(key)).collect()
 }
 
+/// 検査の名前を、知らせの `<data>` に入れる形にする。
+fn listed(names: &[String]) -> String {
+    notices::clip(&normalize(names.to_vec()).join("\n"), 1500)
+}
+
+/// 検査が走らなかったことの知らせの、頭。渡せなかった知らせがこれかを見分けるのにも使う。
+pub(super) fn not_run_head(pr: &GitHubItem, head: &str) -> String {
+    format!(
+        "{}PR #{}（head {}）の CI は、検査が走らないまま終わりました。",
+        notices::PR_NOTICE,
+        pr.number().0,
+        notices::short(head)
+    )
+}
+
+fn not_run_text(pr: &GitHubItem, head: &str, names: &[String]) -> String {
+    let number = pr.number().0;
+    format!(
+        "{}コードの失敗ではないので、この知らせでは直しの回数に数えません。`gh pr checks {number}` と `gh run view` で、\
+         始まらなかったわけ（実行環境・利用の上限・承認待ち・ワークフローの書き間違いなど）を確かめてください。この PR の\
+         変更が原因のときだけ直して push し、そうでなければコードを変えず、わけと要る操作を報告してください。検査に\
+         通ったとは書かないでください。\n\n{}",
+        not_run_head(pr, head),
+        notices::data_block(&[("not_run_checks", &listed(names))])
+    )
+}
+
+/// 落ちた検査に、時間切れか取り消しで終わったものがあれば、その説明。なければ空。
+fn endings_text(results: &CheckResults) -> String {
+    let kinds = [
+        ("timed_out_checks", "時間切れ", &results.timed_out),
+        ("cancelled_checks", "取り消し", &results.cancelled),
+    ];
+    let found: Vec<_> = kinds
+        .iter()
+        .filter(|(.., names)| !names.is_empty())
+        .collect();
+    if found.is_empty() {
+        return String::new();
+    }
+    let said: Vec<String> = found
+        .iter()
+        .map(|(tag, how, _)| format!("<{tag}> は{how}"))
+        .collect();
+    let names: Vec<String> = found.iter().map(|(.., names)| listed(names)).collect();
+    let data: Vec<(&str, &str)> = found
+        .iter()
+        .zip(&names)
+        .map(|((tag, ..), names)| (*tag, names.as_str()))
+        .collect();
+    format!(
+        "\n落ちた検査のうち、{}で終わったものです。テストが失敗したとは限らないので、ログでどこまで進んだかを確かめて\
+         から、原因がこの PR の変更にあるときだけ直してください。\n\n{}",
+        said.join("、"),
+        notices::data_block(&data)
+    )
+}
+
 /// 直しの知らせをどうするか。
 pub(crate) enum FixGo {
     /// 送る。本文に足す文と、何回目の知らせか（送信の再送の鍵に入れる）。
     Tell { extra: String, round: u32 },
+    /// 検査が走らなかったことを、代わりにこの文で送る。回数には数えない。
+    NotRun(String),
     /// 送らない。
     Skip,
 }
@@ -506,18 +614,21 @@ impl Service {
         self.fix_loop.get().is_some_and(|f| f.checks.is_some())
     }
 
-    /// 落ちた検査の名前。読むものがないか、読めないか、検査がまだ出そろっていなければ `None`。
-    /// ロックを持たずに呼ぶ。
-    fn failed_check_names(&self, pr: &GitHubItem, head: &str) -> Option<Vec<String>> {
+    /// head の検査の結果。読むものがないか、読めなければ `None`。ロックを持たずに呼ぶ。
+    fn check_results(&self, pr: &GitHubItem, head: &str) -> Option<CheckResults> {
         let checks = self.fix_loop.get()?.checks.as_ref()?;
         match checks.failed_checks(pr.repo(), head) {
-            Ok(results) if results.pending => None,
-            Ok(results) => Some(normalize(results.failed)),
+            Ok(results) => Some(results),
             Err(error) => {
                 eprintln!("deck-service: {pr} の落ちた検査を読めない: {error}");
                 None
             }
         }
+    }
+
+    /// 落ちた検査の名前。読めないか、検査がまだ出そろっていなければ `None`。ロックを持たずに呼ぶ。
+    fn failed_check_names(&self, pr: &GitHubItem, head: &str) -> Option<Vec<String>> {
+        self.check_results(pr, head)?.settled()
     }
 
     /// 直しを止めてある PR（[`repo_key`]）。ロックを持たずに呼ぶ。
@@ -559,7 +670,16 @@ impl Service {
         let mut reopen: Vec<GitHubItem> = Vec::new();
         let mut reread: Vec<(GitHubItem, String)> = Vec::new();
         let mut waiting = self.guarded_prs(state, prs.values().map(|pr| &pr.item));
-        waiting.extend(self.withdrawn_prs(state, prs.values().map(|pr| &pr.item)));
+        // 採用の記録は保存から読むので、直しの記録のある PR だけを見る。
+        let recorded: Vec<&GitHubItem> = {
+            let memory = lock(&self.pr_notices);
+            let recorded = prs
+                .iter()
+                .filter(|(key, _)| memory.loops().contains_key(*key));
+            recorded.map(|(_, pr)| &pr.item).collect()
+        };
+        waiting.extend(self.withdrawn_prs(state, recorded.into_iter()));
+        let mut rerun: Vec<(GitHubItem, String)> = Vec::new();
         {
             let mut memory = lock(&self.pr_notices);
             let keys: Vec<String> = memory.loops().keys().cloned().collect();
@@ -598,10 +718,14 @@ impl Service {
                         if reads_checks
                             && pr.ci == Some(CiState::Failed)
                             && let Some(head) = &pr.head
-                            && record.wants_checks(head, secs)
                         {
+                            let list = match () {
+                                () if record.wants_run(head, secs) => &mut rerun,
+                                () if record.wants_checks(head, secs) => &mut reread,
+                                () => continue,
+                            };
                             record.checks_read_at = Some(secs);
-                            reread.push((pr.item.clone(), head.clone()));
+                            list.push((pr.item.clone(), head.clone()));
                         }
                     }
                 }
@@ -627,6 +751,19 @@ impl Service {
         self.take_fix_answers(&paused);
         for pr in reopen {
             self.raise_fix_stop(state, &pr, now);
+        }
+        for (pr, head) in rerun {
+            let results = self.check_results(&pr, &head);
+            if results.is_none_or(|results| results.failed.is_empty()) {
+                continue;
+            }
+            // 走って落ちた。この回が、ふつうの失敗として知らせ直す。
+            let key = repo_key(&pr);
+            let mut memory = lock(&self.pr_notices);
+            if let Some(record) = memory.loops_mut().get_mut(&key) {
+                record.not_run = None;
+            }
+            memory.forget_prefix(&format!("ci-failed:{key}:{head}"));
         }
         for (pr, head) in reread {
             let Some(names) = self.failed_check_names(&pr, &head) else {
@@ -716,11 +853,23 @@ impl Service {
             .loops()
             .get(&key)
             .is_some_and(|r| r.counted(head));
-        let failed = if counted {
+        let results = if counted {
             None
         } else {
-            self.failed_check_names(pr, head)
+            self.check_results(pr, head)
         };
+        if let Some(results) = &results
+            && results.failed.is_empty()
+            && !results.not_run.is_empty()
+        {
+            let mut memory = lock(&self.pr_notices);
+            let record = memory.loops_mut().entry(key).or_default();
+            record.not_run = Some(head.to_owned());
+            record.checks_read_at = Some(now.unix_secs());
+            return FixGo::NotRun(not_run_text(pr, head, &results.not_run));
+        }
+        let endings = results.as_ref().map(endings_text).unwrap_or_default();
+        let failed = results.and_then(CheckResults::settled);
         let (step, shown) = {
             let mut memory = lock(&self.pr_notices);
             let record = memory.loops_mut().entry(key).or_default();
@@ -734,6 +883,7 @@ impl Service {
                      知らせるのをやめて利用者の判断を待ちます。）",
                     settings.max_rounds
                 );
+                extra.push_str(&endings);
                 if let Some(names) = shown.as_deref().filter(|n| !n.is_empty()) {
                     let list = names.join("\n");
                     extra.push_str(&format!(
@@ -1133,7 +1283,7 @@ mod tests {
                 if self.pending {
                     "failed\tbuild\npending\tlint\n"
                 } else {
-                    "failed\tbuild\nfailed\ttest\nnoise\n"
+                    "failed\tbuild\ntimed_out\ttest\ncancelled\tlint\nnot_run\tdeploy\nnoise\n"
                 }
             } else {
                 "failed\tci/legacy\n"
@@ -1144,6 +1294,52 @@ mod tests {
                 stderr: String::new(),
             })
         }
+    }
+
+    /// `gh` に渡す式を、本物の `jq` で動かす（なければ飛ばす）。
+    #[test]
+    fn the_check_run_query_tells_how_each_check_ended() {
+        use std::io::Write;
+        let ends = [
+            "success",
+            "neutral",
+            "skipped",
+            "failure",
+            "timed_out",
+            "cancelled",
+            "startup_failure",
+            "action_required",
+            "stale",
+        ];
+        let mut runs: Vec<serde_json::Value> = ends
+            .iter()
+            .map(|end| serde_json::json!({ "name": end, "status": "completed", "conclusion": end }))
+            .collect();
+        runs.push(serde_json::json!({ "name": "odd", "status": "completed", "conclusion": null }));
+        runs.push(serde_json::json!({ "name": "now", "status": "queued", "conclusion": null }));
+        let jq = std::process::Command::new("jq")
+            .args(["-r", RUNS_JQ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let mut jq = match jq {
+            Ok(jq) => jq,
+            Err(error) => {
+                eprintln!("jq がないので飛ばす: {error}");
+                return;
+            }
+        };
+        let body = serde_json::json!({ "check_runs": runs }).to_string();
+        let mut stdin = jq.stdin.take().unwrap();
+        stdin.write_all(body.as_bytes()).unwrap();
+        drop(stdin);
+        let output = jq.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "failed\tfailure\ntimed_out\ttimed_out\ncancelled\tcancelled\nnot_run\tstartup_failure\n\
+             not_run\taction_required\nnot_run\tstale\nfailed\todd\npending\tnow\n"
+        );
     }
 
     #[test]
@@ -1157,7 +1353,12 @@ mod tests {
         assert_eq!(
             checks.failed_checks(&repo, "abc123").unwrap(),
             CheckResults {
-                failed: vec!["build".into(), "test".into(), "ci/legacy".into()],
+                failed: ["build", "test", "lint", "ci/legacy"]
+                    .map(Into::into)
+                    .into(),
+                timed_out: vec!["test".into()],
+                cancelled: vec!["lint".into()],
+                not_run: vec!["deploy".into()],
                 pending: false,
             }
         );

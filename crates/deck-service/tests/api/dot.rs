@@ -2973,6 +2973,7 @@ impl deck_service::FailedChecks for SameChecks {
         Ok(deck_service::CheckResults {
             failed: vec!["test".into(), "clippy".into()],
             pending: false,
+            ..Default::default()
         })
     }
 }
@@ -2991,7 +2992,80 @@ impl deck_service::FailedChecks for ToggleChecks {
         Ok(deck_service::CheckResults {
             failed: vec!["test".into()],
             pending: self.pending.load(Ordering::SeqCst),
+            ..Default::default()
         })
+    }
+}
+
+/// 試験が結果を替えられる偽物。
+#[derive(Clone, Default)]
+struct ScriptedChecks(Arc<Mutex<deck_service::CheckResults>>);
+
+impl deck_service::FailedChecks for ScriptedChecks {
+    fn failed_checks(&self, _: &RepoRef, _: &str) -> Result<deck_service::CheckResults, String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+/// 検査が走らなかっただけの head は「直して」と頼まず、そのことを1回だけ知らせ、直しの回数に数えない。同じ head の
+/// 検査が走って落ちたら、1回目の失敗として知らせる（#1979）。
+#[tokio::test]
+async fn checks_that_did_not_run_are_told_apart_and_not_counted() {
+    let checks = ScriptedChecks::default();
+    checks.0.lock().unwrap().not_run = vec!["test".into()];
+    let (h, session, mut work) =
+        fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
+    let not_run = |h: &Harness| ci_texts(h, &session, "検査が走らないまま終わりました");
+    let failed = |h: &Harness| ci_texts(h, &session, "CI が落ちました");
+    let mut round = |head: &str| {
+        h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+        h.advance(61);
+        ci_round(&h, &mut work, head, CiState::Failed);
+    };
+    for n in 1..=7 {
+        let head = format!("{n}{n}{n}{n}{n}{n}{n}aaa");
+        round(&head);
+        round(&head);
+        assert_eq!((not_run(&h).len(), failed(&h).len()), (n, 0));
+    }
+    let told = not_run(&h).remove(0);
+    assert!(told.contains("PR #7（head 1111111）"), "{told}");
+    assert!(
+        told.contains("<not_run_checks>test</not_run_checks>"),
+        "{told}"
+    );
+    assert!(fix_stops(&h.state().await).is_empty());
+
+    checks.0.lock().unwrap().failed = vec!["clippy".into()];
+    round("7777777aaa");
+    round("7777777aaa");
+    let told = failed(&h);
+    assert_eq!((not_run(&h).len(), told.len()), (7, 1));
+    assert!(told[0].contains("5回中1回目"), "{}", told[0]);
+}
+
+/// 時間切れと取り消しは、これまでどおり失敗に数え、知らせの中で見分けられるようにする（#1346）。
+#[tokio::test]
+async fn timed_out_and_cancelled_checks_are_named_in_the_failure_notice() {
+    let checks = ScriptedChecks::default();
+    *checks.0.lock().unwrap() = deck_service::CheckResults {
+        failed: vec!["clippy".into(), "test".into(), "lint".into()],
+        timed_out: vec!["test".into()],
+        cancelled: vec!["lint".into()],
+        ..Default::default()
+    };
+    let (h, session, mut work) = fix_loop_harness(Default::default(), Some(Arc::new(checks))).await;
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    let told = ci_texts(&h, &session, "CI が落ちました");
+    assert_eq!(told.len(), 1);
+    for part in [
+        "5回中1回目",
+        "<timed_out_checks> は時間切れ、<cancelled_checks> は取り消し",
+        "<timed_out_checks>test</timed_out_checks>",
+        "<cancelled_checks>lint</cancelled_checks>",
+        "<failed_checks>clippy\nlint\ntest</failed_checks>",
+    ] {
+        assert!(told[0].contains(part), "{part}: {}", told[0]);
     }
 }
 
@@ -5289,6 +5363,7 @@ impl deck_service::FailedChecks for InterruptedChecks {
         Ok(deck_service::CheckResults {
             failed: vec!["test".into()],
             pending: !self.finished,
+            ..Default::default()
         })
     }
 }
