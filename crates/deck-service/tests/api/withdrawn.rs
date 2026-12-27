@@ -47,6 +47,7 @@ async fn a_bot_message_waiting_when_the_track_is_withdrawn_is_dropped() {
     for column in [Column::Idea, Column::Done, Column::Preview] {
         let (h, app) = dot_harness(MemoryStore::default()).await;
         let id = working(&h, &app).await;
+        h.trick_titles();
         bot_says(&app, &id, "bot の続き").await;
         let path = format!("/v2/sessions/{id}/messages");
         let _: SendOutcome = read(h.post(&path, &say("利用者の頼み", "m1")).await).await;
@@ -68,6 +69,9 @@ async fn a_bot_message_waiting_when_the_track_is_withdrawn_is_dropped() {
             usize::from(column != Column::Preview),
             "{column:?}"
         );
+        if notices > 0 {
+            h.assert_told_titles_inside("渡さずに取り消しました");
+        }
         assert!(h.session_queue(&id).await.is_empty(), "{column:?}");
     }
 }

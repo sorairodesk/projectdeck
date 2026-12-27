@@ -21,6 +21,7 @@ use deck_store::{
 use super::bot_send::session_repos;
 use super::dot_workers::{WORKER_NOTICE, clip, tracks_of};
 use super::merge_queue::adopted_column;
+use super::quoted::quoted;
 use super::send_queue::drop_unmarked_bots;
 use super::settle::tracks_finished;
 use super::tracks::declined;
@@ -304,7 +305,7 @@ impl Service {
             return;
         };
         let found = state.tracks.iter().find(|t| t.id == track.track);
-        let name = found.map_or_else(String::new, |t| format!("「{}」", t.title));
+        let name = found.map_or_else(String::new, |t| format!("「{}」", quoted(&t.title)));
         let mut text = format!(
             "{WORKER_NOTICE}\nTrack{name}（ID {}）が{why}ので、作業セッション（ID {id}）に渡すのを待っていた発言 {count} 件は、渡さずに取り消しました。\n採用し直されるまで、この作業を続けないでください。採用し直しても、取り消した発言は届きません。\n取り消した発言:",
             track.track

@@ -36,6 +36,7 @@ use super::cloud::is_cloud_ask;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{DotWrite, dot_requester, is_dot_write};
 use super::project_clones::{CloneSettings, DeckClones};
+use super::quoted::quoted;
 use super::restart_record::reason::PROJECT_REMOVED;
 use super::*;
 use crate::GhIdentities;
@@ -862,7 +863,7 @@ impl Service {
             }
             asks.push(item.id.clone());
             if let (Some((track, repo)), Some(dot), false) = (starts, asker, by_own) {
-                let title = track.map_or("", |t| t.title.as_str());
+                let title = track.map_or_else(String::new, |t| quoted(&t.title));
                 let text = format!(
                     "{WORKER_NOTICE}\n利用者が企画「{id}」を外したので、Track「{title}」の作業を始める承認待ちを取り下げました。\
                      この企画の作業は始められません。"

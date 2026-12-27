@@ -7,6 +7,7 @@ use deck_agent::{AgentRuntime, StartFrom, StartedBy};
 use deck_api::*;
 use deck_store::StoreError;
 
+use super::quoted::quoted;
 use super::{
     Chosen, Service, agent_error, api_error, check_target, conflict, invalid, launch_spec, lock,
     not_found,
@@ -268,7 +269,7 @@ impl Service {
 
     /// 会話の最初の発言に添える、スレッドの題名・起点の発言・投稿。
     fn thread_lead(&self, page: &ThreadPage) -> String {
-        let mut lead = format!("スレッド「{}」での会話です。", page.title);
+        let mut lead = format!("スレッド「{}」での会話です。", quoted(&page.title));
         let origin = page
             .anchor
             .message

@@ -59,6 +59,7 @@ use serde::{Deserialize, Serialize};
 use super::bot_control::gate::BotTarget;
 use super::bot_send::track_repos;
 use super::dot_workers::WORKER_NOTICE;
+use super::quoted::quoted;
 use super::stall_watch::track_prs;
 use super::{Service, is_ended, lane_lock, lock, tracks};
 use crate::coordinator::coordinator_id;
@@ -394,7 +395,7 @@ fn notice_text(track: &Track, state: &StoredState) -> String {
          利用者が決めます）。どちらか決められなければ ask_user で利用者に聞いてください。\
          この Track についての知らせは、次の PR か作業が始まるまで、この1回だけです。",
         notice_head(),
-        track.title,
+        quoted(&track.title),
         track_mark(&track.id),
         LEFTOVER_SECS / 60,
     )
@@ -502,6 +503,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::quoted::TRICKY;
     use deck_api::{
         AgentSession, AutoStart, BindingTarget, Freshness, HostId, LinkOrigin, OwnedProcess, PrRef,
         ProjectId, Provider, RepoRef, Tag, TrackLink, WorkBinding, WorkRef,
@@ -780,5 +782,13 @@ mod tests {
         unbound.bindings.clear();
         let text = notice_text(&unbound.tracks[0], &unbound);
         assert!(!text.contains("区画（"), "{text}");
+        // 題の中のかっこと改行では、囲みを閉じられない（#1659）。
+        let (tricky, shown) = TRICKY;
+        unbound.tracks[0].title = tricky.into();
+        let text = notice_text(&unbound.tracks[0], &unbound);
+        assert!(
+            text.contains(&format!("「{shown}」（Track t）は、")),
+            "{text}"
+        );
     }
 }

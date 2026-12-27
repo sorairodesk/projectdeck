@@ -698,6 +698,7 @@ async fn waiting_starts_and_approvals_are_withdrawn() {
     assert!(!failed, "{text}");
     assert_eq!(deck.state().await.attention.len(), 3);
 
+    deck.h.trick_titles();
     deck.removed("app").await;
     let left = deck.state().await.attention;
     assert_eq!(left.len(), 1, "{left:?}");
@@ -708,6 +709,7 @@ async fn waiting_starts_and_approvals_are_withdrawn() {
         .iter()
         .filter(|t| t.contains("承認待ちを取り下げました"));
     assert_eq!(told.count(), 1, "{said:#?}");
+    deck.h.assert_told_titles_inside("承認待ちを取り下げました");
     // 外したあとは、承認を聞かずに断る。
     let (failed, text) = tool(&app, "global", "start_track_session", ask).await;
     assert!(failed && text.contains("外してある"), "{text}");

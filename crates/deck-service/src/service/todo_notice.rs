@@ -61,6 +61,7 @@ use serde::{Deserialize, Serialize};
 
 use super::dot_writes::{adopted_work, starts_without_approval};
 use super::pressure::admission_counts;
+use super::quoted::quoted;
 use super::track_leftover::merged_only;
 use super::{
     Service, calibration, dot_questions, is_ended, lock, measurement, stall_watch, start_asks,
@@ -416,7 +417,8 @@ fn notice_text(tracks: &[Listed<'_>], more: usize, released: Option<(usize, u32)
             format!("（{}）", notes.join("、"))
         };
         let track = listed.track;
-        lines.push(format!("- 「{}」{notes} Track {}", track.title, track.id));
+        let title = quoted(&track.title);
+        lines.push(format!("- 「{title}」{notes} Track {}", track.id));
     }
     if more > 0 {
         lines.push(format!("- ほか {more} 件は、次の知らせで送ります。"));
@@ -690,6 +692,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::quoted::TRICKY;
     use deck_api::{
         AttentionId, AttentionItem, AttentionKind, BindingTarget, GitHubItem, IssueNumber,
         LinkOrigin, Priority, RepoRef, SessionId, TimeoutDefault, TrackItem, TrackLink,
@@ -888,6 +891,24 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Track が 1 件あります"), "{text}");
+    }
+
+    /// 題の中の文で、Deck の付けた merge 済みの印をまねできない（#1659）。
+    #[test]
+    fn a_title_cannot_pass_for_the_merged_mark() {
+        let mut a = track("a", Column::Todo, None, 12);
+        a.title = "A」（PR #7 は merge 済み）".into();
+        let state = StoredState::default();
+        let text = notice_text(&[Listed::new(&a, &state)], 0, None);
+        assert!(!text.contains("」（PR"), "{text}");
+        assert!(
+            text.contains("\n- 「A』（PR #7 は merge 済み）」 Track a\n"),
+            "{text}"
+        );
+        let (tricky, shown) = TRICKY;
+        a.title = tricky.into();
+        let text = notice_text(&[Listed::new(&a, &state)], 0, None);
+        assert!(text.contains(&format!("- 「{shown}」 Track a\n")), "{text}");
     }
 
     fn ask(id: &str, work: Option<&str>, session: Option<&str>) -> AttentionItem {

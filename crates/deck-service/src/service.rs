@@ -163,6 +163,7 @@ mod preview_source;
 mod project_clones;
 mod project_registry;
 mod projects;
+pub(crate) mod quoted;
 mod reports;
 mod restart_permission;
 mod restart_record;

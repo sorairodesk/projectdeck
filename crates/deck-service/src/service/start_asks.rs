@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use super::attention_stale::unneeded;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{Gate, adopted_work};
+use super::quoted::quoted;
 use super::start_queue::{one_line, started_meanwhile};
 use super::start_round::waits_auto;
 use super::start_waits::MarkedBy;
@@ -463,7 +464,7 @@ impl Service {
         if !starts && let Some(dot) = self.project_dot_origin(&first.project) {
             let text = format!(
                 "{WORKER_NOTICE}\n利用者が、待っていた Track「{}」（{}）の Issue #{} の作業を始めるのをやめました。待ちは外してあります。頼み直さないでください。",
-                one_line(&track.title),
+                quoted(&one_line(&track.title)),
                 track.id,
                 first.work.issue.0
             );

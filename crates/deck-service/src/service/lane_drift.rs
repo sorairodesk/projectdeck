@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use super::diff::session_repos;
 use super::dot_workers::WORKER_NOTICE;
+use super::quoted::quoted;
 use super::{Service, is_ended, lock, tracks};
 use crate::coordinator::coordinator_id;
 use crate::worktree_overlap::{self, Scratch};
@@ -137,7 +138,7 @@ pub(crate) fn dot_text(track: &Track, session: &SessionId, found: &Drift) -> Str
          区画を足す（作業の区切りで start_track_session の lanes に足して続ける。その区画を持つ Track が作業中なら、空くまで待ちになる）、\
          区画の外の変更を別の Track に分ける（create_track で区画を書く）、要らない変更なら send_to_session で作業セッションに戻すよう伝える。\
          決められなければ ask_user で利用者に聞いてください。",
-        track.title,
+        quoted(&track.title),
         track.id.0,
         session.0,
         track.lanes.join("・"),
@@ -402,6 +403,7 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::quoted::TRICKY;
 
     fn table() -> LaneTable {
         LaneTable::parse(
@@ -511,7 +513,11 @@ mod tests {
                 "deploy/run.sh",
             ]),
         );
-        let text = dot_text(&track(&["tracks"]), &SessionId("s1".into()), &found);
+        let (tricky, shown) = TRICKY;
+        let mut named = track(&["tracks"]);
+        named.title = tricky.into();
+        let text = dot_text(&named, &SessionId("s1".into()), &found);
+        assert!(text.contains(&format!("Track「{shown}」（t1、")), "{text}");
         assert!(text.starts_with(WORKER_NOTICE), "{text}");
         assert!(text.contains("区画 tracks で作業"), "{text}");
         assert!(

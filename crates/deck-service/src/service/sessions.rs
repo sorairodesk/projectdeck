@@ -11,6 +11,7 @@ use super::claude_account::{UsageSeat, limit_refusal_until};
 use super::devices::is_busy_refusal;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::executor_guard::{guard_refusal, is_guard_refusal};
+use super::quoted::quoted;
 use super::start_queue::WaitedSeats;
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
@@ -1328,7 +1329,7 @@ impl Service {
             Ok(state) => {
                 let own = tracks_of(&state, id);
                 let own = state.tracks.iter().filter(|track| own.contains(&track.id));
-                own.map(|track| format!("Track「{}」の", track.title))
+                own.map(|track| format!("Track「{}」の", quoted(&track.title)))
                     .collect()
             }
             Err(error) => {

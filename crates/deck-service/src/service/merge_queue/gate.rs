@@ -33,6 +33,7 @@ use deck_store::StoredState;
 
 use super::notices::works_of_pr;
 use crate::service::dot_writes::same_repo;
+use crate::service::quoted::quoted;
 
 /// 自動の流れに入れてよい PR かを決める。だめなら理由を返す。本物は [`deck_pr`] を
 /// [`session_branch`] で呼ぶ（[`default_gate`]）。テストは差し替える。
@@ -71,7 +72,7 @@ pub(crate) fn deck_pr(
     if let Some(t) = tracks.iter().find(|t| !adopted(t.column)) {
         return Err(format!(
             "Track「{}」が採用の列（Todo・作業中・Preview）にない PR",
-            t.title
+            quoted(&t.title)
         ));
     }
     let bound: Vec<&AgentSession> = state

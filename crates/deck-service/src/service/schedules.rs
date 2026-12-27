@@ -34,6 +34,7 @@ use deck_store::{QueueTarget, StoreError, StoredState};
 
 use super::attention_stale::unneeded;
 use super::merge_queue::notices::{clip, data_block};
+use super::quoted::quoted;
 use super::tracks::{MILESTONE_AUTHOR, MILESTONE_THREAD_PREFIX};
 use super::{
     Service, api_error, conflict, draining_refusal, internal, invalid, lock, new_id, not_found,
@@ -1610,7 +1611,7 @@ fn wake_head(current: &Current) -> String {
     };
     format!(
         "{why}ので、Deck が Idea に Track「{}」（ID {track}）を作りました。",
-        current.title
+        quoted(&current.title)
     )
 }
 
@@ -1618,7 +1619,7 @@ fn wake_head(current: &Current) -> String {
 fn wake_text(entry: &Entry, output: Option<&str>) -> String {
     let mut parts = vec![format!(
         "予定「{}」（{}）の頼みです。この Track の下調べをしてください。",
-        entry.name,
+        quoted(&entry.name),
         when(&entry.trigger)
     )];
     if !entry.body.is_empty() {

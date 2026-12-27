@@ -299,6 +299,29 @@ async fn dot_hands_off_and_the_next_session_reads_the_memory() {
     assert_eq!(h.dot("global").await.sessions.len(), 2);
 }
 
+/// 企画の名前の中のかっこでは、bot の指示の文の囲みを閉じられない（#1659）。
+#[tokio::test]
+async fn a_project_name_stays_inside_its_quotes_in_the_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_in(MemoryStore::default(), Some(dir.path().join("dots")));
+    let named = ProjectSummary {
+        name: TRICKY_TITLE.into(),
+        ..project()
+    };
+    h.emit(vec![DeckEvent::ProjectUpdated(named)]);
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    h.say("/v2/coordinators/project-p/messages", "相談", "d1")
+        .await;
+    let spec = h.launched().pop().unwrap();
+    let prompt = std::fs::read_to_string(&spec.system_prompt_files[0]).unwrap();
+    let who = format!("dot「{TRICKY_SHOWN} の bot」です。");
+    let scope = format!("企画「{TRICKY_SHOWN}」（ID p）です。");
+    assert!(prompt.contains(&who) && prompt.contains(&scope), "{prompt}");
+}
+
 #[tokio::test]
 async fn dot_memory_and_session_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -1668,6 +1691,12 @@ async fn dot_hears_from_the_workers_it_started_and_reads_them() {
     h.emit(vec![worker_turn(&own, false)]);
     assert!(worker_notices(&h).is_empty());
 
+    // 会話の名前は外から決まるので、Deck の文に見せかけられない（#1659）。
+    let sessions = h.state().await.sessions;
+    let mut named = sessions.into_iter().find(|s| s.id == worker).unwrap();
+    named.name = Some(TRICKY_TITLE.into());
+    h.emit(vec![DeckEvent::SessionUpdated(named)]);
+
     // dot が始めた作業のターンの終わりは、最後の返答を添えて知らせる。
     h.emit(vec![
         DeckEvent::MessageAppended(message(&worker.0, 100, vec![text_block("PR を作りました")])),
@@ -1676,6 +1705,7 @@ async fn dot_hears_from_the_workers_it_started_and_reads_them() {
     let notices = worker_notices(&h);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("ターンを終えました"), "{}", notices[0]);
+    assert_title_kept_inside(&notices[0]);
     assert!(notices[0].contains("PR を作りました"));
     assert!(notices[0].contains("o/r#1"));
     assert!(notices[0].contains("利用者の新しい依頼ではありません"));
@@ -5152,9 +5182,17 @@ async fn dot_reviews_an_idea_with_a_marked_comment_after_approval() {
         let (is_error, _) = tool(&app, "project-p", "review_idea", bad).await;
         assert!(is_error);
     }
+    let waiting = written(&app, "review_idea", arguments.clone()).await;
+    let id = AttentionId(waiting["attention"].as_str().unwrap().into());
     adopt(&h, &track, "adopt").await;
+    h.trick_titles();
     let (is_error, text) = tool(&app, "project-p", "review_idea", arguments).await;
     assert!(is_error && text.contains("Idea の列にない"), "{text}");
+    assert_title_kept_inside(&text);
+    // 承認を待つ間に採用したら、承認しても書かない。
+    let late = error(answer(&h, &id, allow(), "c").await, ApiErrorKind::Conflict).await;
+    assert!(late.message.contains("もう Idea の列にない"), "{late:?}");
+    assert_title_kept_inside(&late.message);
 }
 
 /// 再起動のあと、Deck が作業セッションをどう扱ったかを、理由つきでセッションに残す（#491）。

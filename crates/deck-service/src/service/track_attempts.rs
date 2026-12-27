@@ -39,6 +39,7 @@ use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::dot_writes::DotWrite;
 use super::limit_move::in_motion;
 use super::merge_queue::notices::repo_key;
+use super::quoted::quoted;
 use super::restart_record::reason;
 use super::worker_report::Reading;
 use super::{Service, conflict, invalid, is_ended, lock, stall_watch};
@@ -388,6 +389,7 @@ fn past_failures_text(failures: &[&Failure]) -> Option<String> {
 
 /// 止めている Track への頼みを断る文。
 fn refused(title: &str) -> ApiError {
+    let title = quoted(title);
     conflict(format!(
         "Track「{title}」は作業の失敗が続いたので、自動のやり直しを止めている。利用者が判断待ちで再開を選ぶか、\
          画面から作業を始めるまで、始めることも送ることもできない。重ねて頼まないこと"
@@ -657,7 +659,8 @@ impl Service {
                 "{WORKER_NOTICE}失敗が続いて止めていた Track「{}」（ID {}）の作業を、利用者が画面から新しく始めました。\
                  前の会話（ID {old}）に送って順番を待っていた発言 {count} 件は、同じ作業が2つ動かないように取り消しました。\
                  重ねて始めないでください。",
-                track.title, track.id
+                quoted(&track.title),
+                track.id
             );
             self.push_dot_result(&dot, track_repos(track), text);
         }
@@ -819,7 +822,8 @@ impl Service {
             };
             let text = format!(
                 "{WORKER_NOTICE}失敗が続いて止めていた Track「{}」（ID {}）について、利用者が再開を選びました。{next}",
-                track.title, track.id
+                quoted(&track.title),
+                track.id
             );
             self.push_dot_result(&dot, track_repos(track), text);
         }

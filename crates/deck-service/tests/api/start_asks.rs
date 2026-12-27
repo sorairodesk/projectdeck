@@ -255,6 +255,7 @@ async fn a_no_ends_the_wait() {
         if place == Place::Lane {
             assert_eq!(card_of(&h.state().await, 2).track.after.len(), 1);
         }
+        h.trick_titles();
         mode(h, ApprovalMode::Manual, "manual").await;
         look(h, 1);
         assert!(waits.answer(pick(1), "no").await.status().is_success());
@@ -272,6 +273,7 @@ async fn a_no_ends_the_wait() {
         assert!(shown(h).await.waits.is_empty());
         let told = format!("{:?}", h.runtime.calls());
         assert!(told.contains("始めるのをやめました"), "{place:?} {told}");
+        h.assert_told_titles_inside("始めるのをやめました");
 
         mode(h, ApprovalMode::Auto, "auto-2").await;
         assert_eq!(waits.ask_again().await["status"], "done", "頼み直せる");
@@ -696,6 +698,7 @@ async fn a_wait_replaced_by_another_issue_is_told() {
                 (h, app, track)
             }
         };
+        h.trick_titles();
         let since = shown(&h).await.waits[0].since.unwrap();
         for (issue, told) in [(3, 0), (1, 1), (1, 1)] {
             h.advance(600);
@@ -716,6 +719,7 @@ async fn a_wait_replaced_by_another_issue_is_told() {
                 assert_eq!(kept, issue == 3, "#{issue}");
             }
         }
+        h.assert_told_titles_inside(GONE);
     }
 }
 
