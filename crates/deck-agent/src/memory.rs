@@ -199,10 +199,12 @@ impl DotFiles {
                 let known = known.as_ref();
                 known.is_some_and(|known| known.kind == entry.kind && known.text == entry.text)
             });
+            let mut follows = String::new();
             match same {
                 Some(same) if same + 1 == items.len() => continue,
                 Some(same) => {
-                    let (_, before) = items.remove(same);
+                    let (text, before) = items.remove(same);
+                    follows = hand_written_follows(&text);
                     entry.source = entry.source.or_else(|| before?.source);
                 }
                 None => added += 1,
@@ -211,6 +213,7 @@ impl DotFiles {
             if let Some(source) = &entry.source {
                 line.push_str(&format!("{SOURCE_LINE}{source}\n"));
             }
+            line.push_str(&follows);
             items.push((line, Some(entry)));
             changed = true;
         }
@@ -343,7 +346,7 @@ fn parse_entry(line: &str) -> Option<MemoryEntry> {
     })
 }
 
-/// `memory.md` の1まとまり：項目と根拠の行、または手で書いた1行。後ろの空行も含む。つなぐと元の文に戻る。
+/// `memory.md` の1まとまり：項目か手で書いた1行と、それに続く字下げの行（根拠など）。後ろの空行も含む。つなぐと元の文に戻る。
 struct Block<'a> {
     text: &'a str,
     /// 手で書いた行なら `None`。
@@ -368,7 +371,8 @@ fn blocks(text: &str) -> Vec<Block<'_>> {
     for line in text.split_inclusive('\n') {
         let from = end;
         end += line.len();
-        let follows = line.trim().is_empty() || line.starts_with(SOURCE_LINE);
+        // 字下げの行は、手で足した続き（例外など）も含めて、上の項目のもの。
+        let follows = line.trim().is_empty() || line.starts_with([' ', '\t']);
         if let Some(last) = found.last_mut().filter(|_| follows) {
             last.text = &text[start..end];
             if let (Some(entry), Some(source)) = (&mut last.entry, line.strip_prefix(SOURCE_LINE)) {
@@ -383,6 +387,16 @@ fn blocks(text: &str) -> Vec<Block<'_>> {
         });
     }
     found
+}
+
+/// 項目に手で足した、字下げの続きの行。根拠の行と、後ろの空行は除く。
+fn hand_written_follows(block: &str) -> String {
+    let rest = block.split_once('\n').map_or("", |(_, rest)| rest);
+    rest.trim_end()
+        .lines()
+        .filter(|line| !line.starts_with(SOURCE_LINE))
+        .map(|line| format!("{line}\n"))
+        .collect()
 }
 
 /// 記憶を `max` バイトに収める。利用者の決まり、判断、ほかの順に、新しいものから残し、並びは変えない。
@@ -729,6 +743,37 @@ mod tests {
         assert!(text.contains("決まり599 ") && !text.contains("最初の判断"));
         assert!(!text.contains("最初の決まり") && !text.contains("項目"));
         assert!(text.contains("判断 1 件、ほか 1000 件"));
+    }
+
+    /// 手で足した字下げの続きは、項目と一緒に移り、一緒に省かれる。前の決まりの続きにならない（#2455）。
+    #[test]
+    fn hand_written_follow_up_lines_stay_with_their_entry() {
+        let dir = TempDir::new();
+        let files = DotFiles::new(dir.path());
+        let rule = |text: &str| entry(MemoryKind::Rule, text, Some("利用者"));
+        files
+            .append_memory(&[rule("一つ目"), rule("二つ目"), rule("三つ目")])
+            .unwrap();
+        let text = fs::read_to_string(files.memory_path()).unwrap();
+        let line = "二つ目\n  - 根拠: 利用者\n";
+        let text = text.replace(line, &format!("{line}  - 例外: main だけ\n\t続き\n\n"));
+        fs::write(files.memory_path(), &text).unwrap();
+
+        files.append_memory(&[rule("二つ目")]).unwrap();
+        let moved = fs::read_to_string(files.memory_path()).unwrap();
+        assert!(moved.contains("一つ目\n  - 根拠: 利用者\n- "), "{moved}");
+        let last = format!("{line}  - 例外: main だけ\n\t続き\n");
+        assert!(moved.ends_with(&last), "{moved}");
+
+        // 項目を省くときは、続きも省く。
+        let long = "あ".repeat(400);
+        let text = format!("- 2026-12-02T00:00:00Z fact: {long}\n  - 例外: 残らない\n");
+        let all = format!("{text}{}", "- 2026-12-02T00:00:00Z rule: 短い\n".repeat(2));
+        let kept = fit_memory(&all, MEMORY_CUT_ROOM + 200);
+        assert!(
+            kept.contains("記憶を 1 件") && !kept.contains("例外"),
+            "{kept}"
+        );
     }
 
     /// 省かれた決まりを言い直すと、末尾へ移り、次の指示に入る。数は増えず、ほかの行は変わらない（#2455）。

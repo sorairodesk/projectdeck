@@ -813,7 +813,7 @@ fn linked_issues(track: &Track) -> HashSet<&GitHubItem> {
 }
 
 /// Track に直接、またはつないだ Issue の作業に紐づいたセッション。
-pub(super) fn track_session_ids<'a>(
+pub(crate) fn track_session_ids<'a>(
     track: &Track,
     bindings: &'a [WorkBinding],
 ) -> HashSet<&'a SessionId> {

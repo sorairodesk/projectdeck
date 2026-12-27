@@ -30,6 +30,7 @@ use super::answer_line::{By, is_notice, refusal};
 use super::sessions::Visibility;
 use super::*;
 use crate::service::decision_packs::AnswerVia;
+use crate::service::dot_workers::WORKER_NOTICE;
 use crate::service::{dot_questions, overlap_watch};
 
 /// 残す答えの数。
@@ -538,8 +539,8 @@ impl Service {
     }
 
     /// `read_dot` の返りから、窓口に出さない発言を外す（#2406）。企画の bot は、便り（`read_mailbox`）と同じ
-    /// 条件で本文を全部。全体の bot は、伏せる企画が1つでもあれば、承認の結果の知らせの中身だけ（企画の
-    /// 分からない書き込みの承認と同じ。bot 自身の発言は、便りや質問と同じく出す）。
+    /// 条件で本文を全部。全体の bot は、伏せる企画が1つでもあれば、承認の結果の知らせと作業の
+    /// 知らせの中身だけ（どの企画のものかを発言からは決められない。bot 自身の発言は、便りや質問と同じく出す）。
     pub(crate) fn withhold_dot_lines(&self, page: &mut Value) -> Result<(), ApiError> {
         let seen = self.gateway_visibility();
         let dots = lock(&self.inner).store.coordinators()?;
@@ -935,20 +936,27 @@ const LINES_WITHHELD: &str = "既定でない Claude のアカウントの企画
 /// 発言の中の、承認の結果を bot に知らせる文の頭（`dot_writes.rs`・`attention_stale.rs`）。
 const RESULT_NOTICE: &str = "［Deck からの自動の知らせ］承認を頼んだ操作";
 
-/// 承認の結果の知らせから、頼んだこと・理由・書き込みの中身を落とし、どうなったかだけを残す。知らせで
-/// なければ `None`。ほかの文と続けて届くこともあるので、知らせから後ろは全部落とす。
+/// 承認の結果の知らせから、頼んだこと・理由・書き込みの中身を落とし、どうなったかだけを残す。作業の
+/// 知らせ（作業の会話の名前と最後の返答が付く）は、知らせがあったことだけを残す。どちらでもなければ `None`。
+/// ほかの文と続けて届くこともあるので、知らせから後ろは全部落とす。
 fn bare_notice(text: &str) -> Option<String> {
-    let at = text.find(RESULT_NOTICE)?;
-    let (_, notice) = text.split_at(at);
-    let head = notice.lines().next().unwrap_or_default();
-    let result = notice
-        .split_once("\n結果: ")
-        .and_then(|(_, rest)| rest.split_once('。'))
-        .map(|(result, _)| format!("\n結果: {result}。"))
-        .unwrap_or_default();
+    let worked = text.find(WORKER_NOTICE);
+    let answered = text.find(RESULT_NOTICE);
+    let at = worked.into_iter().chain(answered).min()?;
+    let (before, notice) = text.split_at(at);
+    let kept = if worked == Some(at) {
+        WORKER_NOTICE.to_owned()
+    } else {
+        let head = notice.lines().next().unwrap_or_default();
+        let result = notice
+            .split_once("\n結果: ")
+            .and_then(|(_, rest)| rest.split_once('。'))
+            .map(|(result, _)| format!("\n結果: {result}。"))
+            .unwrap_or_default();
+        format!("{head}{result}")
+    };
     Some(format!(
-        "{}{head}{result}\n（中身を伏せる企画があるので、ここから後ろは窓口に出さない。Deck の画面で読む）",
-        &text[..at]
+        "{before}{kept}\n（中身を伏せる企画があるので、ここから後ろは窓口に出さない。Deck の画面で読む）"
     ))
 }
 

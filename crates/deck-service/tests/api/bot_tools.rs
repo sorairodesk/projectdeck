@@ -721,12 +721,15 @@ async fn the_overview_names_what_no_longer_starts_by_itself() {
     }
     // 失敗のあとに始め直した会話が終わっていれば、もう失敗は出さない。前からの会話と、始められずに
     // 終わった会話は数えない（#2393）。会話の `started_at` は、Deck が初めて記録した時刻になる。
-    let worked = |id: &str, state: SessionState| {
+    let to_track = BindingTarget::Track(second.id.clone());
+    // 画面の作業の「始める」は、Track でなく、つないだ Issue の作業に結び付ける。
+    let to_work = BindingTarget::Work(work_ref(2));
+    let worked = |id: &str, state: SessionState, target: &BindingTarget| {
         let mut worked = session(id, state);
         worked.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
         worked.role = Some(SessionRole::Work);
         let binding = WorkBinding {
-            target: BindingTarget::Track(second.id.clone()),
+            target: target.clone(),
             session: worked.id.clone(),
         };
         h.emit(vec![
@@ -734,7 +737,7 @@ async fn the_overview_names_what_no_longer_starts_by_itself() {
             DeckEvent::BindingAdded(binding),
         ]);
     };
-    worked("before", SessionState::Done);
+    worked("before", SessionState::Done, &to_track);
     h.advance(60);
     let mut track = second.clone();
     track.auto_start = Some(AutoStart {
@@ -746,11 +749,11 @@ async fn the_overview_names_what_no_longer_starts_by_itself() {
         }),
     });
     h.emit(vec![DeckEvent::TrackUpdated(track)]);
-    worked("failed", SessionState::Failed);
+    worked("failed", SessionState::Failed, &to_track);
     let state = state_of(&app, "project-p", ask.clone()).await;
     assert_eq!(ids(&state["overview"], "blocked"), [second.id.0.as_str()]);
     h.advance(60);
-    worked("again", SessionState::Done);
+    worked("again", SessionState::Done, &to_work);
     let state = state_of(&app, "project-p", ask.clone()).await;
     assert!(ids(&state["overview"], "blocked").is_empty(), "{state}");
     assert!(ids(&state["overview"], "ready").contains(&second.id.0));

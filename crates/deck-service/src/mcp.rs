@@ -1674,24 +1674,19 @@ fn overview(
     Ok(value)
 }
 
-/// `track` の作業の会話が、`since` から後に始まっているか。始められずに終わったものは数えない。
+/// `track`（つないだ Issue の作業も含む）の作業の会話が、`since` から後に始まっているか。始められずに終わったものは数えない。
 fn worked_since(
     bindings: &[WorkBinding],
     sessions: &[AgentSession],
     track: &Track,
     since: Timestamp,
 ) -> bool {
-    let bound = |session: &AgentSession| {
-        bindings.iter().any(|binding| {
-            binding.session == session.id
-                && matches!(&binding.target, BindingTarget::Track(id) if *id == track.id)
-        })
-    };
+    let bound = crate::service::track_session_ids(track, bindings);
     sessions.iter().any(|session| {
         session.role == Some(SessionRole::Work)
             && session.state != SessionState::Failed
             && session.started_at.is_some_and(|started| started >= since)
-            && bound(session)
+            && bound.contains(&session.id)
     })
 }
 

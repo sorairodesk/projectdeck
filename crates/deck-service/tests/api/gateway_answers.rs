@@ -1397,7 +1397,13 @@ async fn bot_lines_and_session_names_are_withheld_like_the_mailbox() {
         DeckEvent::SessionUpdated(work),
         line(&own, 50, MessageRole::Assistant, "極秘の企画の様子"),
         line(&global, 50, MessageRole::User, told),
-        line(&global, 51, MessageRole::Assistant, "ほかの企画の様子"),
+        line(
+            &global,
+            51,
+            MessageRole::User,
+            "［Deck からの作業の知らせ］作業セッション「極秘の題」がターンを終えました。\n最後の返答:\n極秘の返答",
+        ),
+        line(&global, 52, MessageRole::Assistant, "ほかの企画の様子"),
     ]);
 
     let shown = async || {
@@ -1433,12 +1439,17 @@ async fn bot_lines_and_session_names_are_withheld_like_the_mailbox() {
     // 全体の bot は、どうなったかと、bot 自身の発言は読める。
     let lines = global["lines"].as_array().unwrap();
     let text = |line: &Value| line["text"].as_str().unwrap().to_owned();
-    let told = text(&lines[lines.len() - 2]);
+    let told = text(&lines[lines.len() - 3]);
     assert!(
         told.contains("\n結果: 断られました。\n（中身を伏せる"),
         "{told}"
     );
     assert!(!told.contains("頼んだこと"), "{told}");
+    let worked = text(&lines[lines.len() - 2]);
+    assert!(
+        worked.starts_with("［Deck からの作業の知らせ］\n（中身を伏せる"),
+        "{worked}"
+    );
     assert_eq!(text(&lines[lines.len() - 1]), "ほかの企画の様子");
 
     let readable = json!({ "readable": true });
