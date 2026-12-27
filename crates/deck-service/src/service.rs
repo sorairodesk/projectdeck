@@ -362,6 +362,8 @@ pub struct Service {
     /// つながっていないので既定は `false`。試験だけが変えられる（`set_pressure_enforcement_connected`）。
     /// HTTP・設定ファイル・環境変数からは変えられない。
     pressure_enforcement_connected: AtomicBool,
+    /// 注意予算の控えと監査の古いものを最後に片付けた時刻（#783、`pressure.rs`）。見回りだけが取る。
+    pressure_pruned_at: Mutex<Option<Timestamp>>,
     /// 判断待ちを見た時刻と、数えた人の時間（#237・#254、`attention_seen.rs`）。持ったままほかのロックは取らない。
     attention_seen: Mutex<attention_seen::AttentionSeenLog>,
     /// 「材料が足りなかった」の印と差し戻しの記録（#226、`attention_feedback.rs`）。持ったままほかのロックは取らない。
@@ -1031,6 +1033,7 @@ impl Service {
             perf_watch: Mutex::new(perf_watch::PerfWatch::open(&deps.dots.dir)),
             attention_digest: Mutex::new(attention_digest::AttentionDigest::open(&deps.dots.dir)),
             pressure_enforcement_connected: AtomicBool::new(false),
+            pressure_pruned_at: Mutex::default(),
             attention_seen: Mutex::new(attention_seen::AttentionSeenLog::open(&deps.dots.dir)),
             attention_groups: Mutex::new(attention_groups::AttentionGroups::open(&deps.dots.dir)),
             deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(

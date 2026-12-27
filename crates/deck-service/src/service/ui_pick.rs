@@ -245,12 +245,17 @@ fn open_track<'a>(state: &'a StoredState, project: &ProjectId, id: &TrackId) -> 
 impl Service {
     // ---- mod の設定と画面の持ち主 ----
 
-    /// 有効な mod。今ある企画のものだけを返す。
+    /// 有効な mod。今使っている企画のものだけを返す。外した企画の mod の設定は残るので、ここで除かないと、その画面から
+    /// トークンなしで bot を起こせる。足し直せば、そのまま戻る（#2166）。
     fn enabled_mods(&self) -> Result<Vec<ProjectMod>, ApiError> {
         let inner = lock(&self.inner);
         let projects = inner.store.state()?.projects;
         let mut mods = inner.store.project_mods()?;
-        mods.retain(|m| m.enabled && projects.iter().any(|p| p.id == m.project));
+        mods.retain(|m| {
+            m.enabled
+                && projects.iter().any(|p| p.id == m.project)
+                && self.is_project_in_use(&m.project)
+        });
         Ok(mods)
     }
 
