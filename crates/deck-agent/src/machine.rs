@@ -1417,12 +1417,7 @@ impl Machine {
                 }),
             )),
             TierAction::Deny => {
-                let message = refusal.unwrap_or_else(|| {
-                    format!(
-                        "Deck の設定（risk_policy）で、{}の操作は利用者に聞かずに断っています。",
-                        risk.label()
-                    )
-                });
+                let message = refusal.unwrap_or_else(|| denied_by_policy(risk));
                 Some((
                     deny_response(&message),
                     AttentionAnswer::Deny(DenyAnswer { message }),
@@ -1482,17 +1477,25 @@ impl Machine {
             decision.instead = judged
                 .instead
                 .filter(|_| decision.action == TierAction::Auto);
-            if let Some(why) = decision.why.as_mut()
-                && tool == "Bash"
-                && autonomy.has_sandbox()
-            {
-                why.push_str("。許すと、OS の囲いの外で動きます");
-            }
             // 設定で断ると決めた段階は、この決まりでも断る。
             if decision.message.is_none()
                 && self.risk_policy.action(decision.risk) == TierAction::Deny
             {
                 decision.action = TierAction::Deny;
+                // 言い直しの上限で聞くはずだったものは、書き方を直せば通るので、直し方を返す。
+                if decision.unread {
+                    decision.message = decision.why.as_deref().map(|why| {
+                        format!(
+                            "Deck: この書き方は実行していません。{why}。直した形でもう一度実行してください。直し方が分からなければ、どの操作が何のために要るかを書いて、ターンを終えてください。"
+                        )
+                    });
+                }
+            }
+            if let Some(why) = decision.why.as_mut()
+                && tool == "Bash"
+                && autonomy.has_sandbox()
+            {
+                why.push_str("。許すと、OS の囲いの外で動きます");
             }
             return decision;
         }
@@ -1673,6 +1676,22 @@ fn session_rules(suggestions: &[Value]) -> Vec<Value> {
 
 /// 理由を書かずに断ったときに、CLI へ返す文。
 const DENIED_WITHOUT_REASON: &str = "利用者がこの操作を断りました（理由は書かれていません）。書き方や道具を変えて同じことをするのも避けてください。この操作が要るときは、何のために要るかを書いて、ターンを終えてください。";
+
+/// 設定で聞かずに断ったときに、CLI へ返す文。人が断ったときと違って、続きの指示はだれからも来ないので、
+/// 次にどうすればよいかも書く（#1845）。
+fn denied_by_policy(risk: RiskTier) -> String {
+    // 例に出す操作は「元に戻せる書き込み」までなので、断ったのがその段階か読み取りなら、例を書かない。
+    let example = match risk {
+        RiskTier::Irreversible => {
+            "（ファイルの直しは Edit、push は自分のブランチの名前を書いた形など）"
+        }
+        RiskTier::Read | RiskTier::ReversibleWrite => "",
+    };
+    format!(
+        "Deck の設定（risk_policy）で、「{}」の段階の操作は利用者に聞かずに断っています。同じ操作をもう一度出しても断ります。断られた操作を、別の書き方やスクリプトを通して実行しようとするのは避けてください。許されている操作で足りるとき{example}は、それで進めてください。この操作がなくても進められる作業は続けてください。どうしても要るときは、どの操作が何のために要るかを書いて、ターンを終えてください。",
+        risk.label()
+    )
+}
 
 /// 権限の確認を断る答え。CLI は `message` をそのまま失敗の `tool_result` の中身にして会話に残す。空だと、API が
 /// 「`is_error` の `tool_result` は空にできない」と断り、その会話は以後どの発言にも同じエラーしか返さない。
