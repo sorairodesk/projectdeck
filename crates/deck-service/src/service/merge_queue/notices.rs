@@ -1064,6 +1064,7 @@ impl Service {
         };
         self.send_late_checks(&state, now);
         let removed = self.removed_projects();
+        let unused = self.unused_projects(&state);
         for mut notice in fresh {
             // 落ちた検査を読む（数秒かかる）間に Deck が止まったら、残りの節目は知らせ済みにせず、次の起動の
             // 最初の回に任せる（#875）。
@@ -1074,6 +1075,10 @@ impl Service {
             // ときに昔の知らせがまとめて届く。
             if notice.concerns(&state, &removed) {
                 lock(&self.pr_notices).mark_seen(&notice.key);
+                continue;
+            }
+            // 設定に負けたか設定から消した企画と、`projects.json` を読めない間の企画の分は、また使うまで待つ（#2164）。
+            if notice.concerns(&state, &unused) {
                 continue;
             }
             // 保護中のリポジトリの分は、覚えも回数も変えずに飛ばし、解けたあとの回に知らせる（#773）。

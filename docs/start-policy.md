@@ -105,7 +105,7 @@ bot の「作業を始める」は、頼まれたときに承認を見ます。�
 | `session_busy` | 前の会話に頼んだ続きの結果か、手が空くか終わるのを待っている |
 | `project_cap` | 企画の上限 |
 | `harness` | 企画が選んだハーネスを読めない |
-| `host`・`unreachable`・`folder` | ホストの混雑、端末につながらない、端末に作業フォルダを用意できない（2分後に1回やり直す）か、画面から足した企画の clone を用意している途中（できるまで待つ） |
+| `host`・`unreachable`・`folder` | ホストの混雑、端末につながらない、端末に作業フォルダを用意できない（2分後に1回やり直す）か、画面から足した企画の clone を用意している途中か、`projects.json` を読めない間（できるか直るまで待つ） |
 | `account`・`usage`・`budget` | 企画の Claude アカウントを使えない、利用枠切れ、予算の決まり |
 
 - わけは看板のカードの札に出ます。bot の `deck_state` では Track の `start_wait`、`start_track_session` の結果では `reason` です。

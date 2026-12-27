@@ -8,7 +8,7 @@
 //! 承認待ち → DB の「使わない」。「使わない」を最後に書くので、途中で落ちたことが次の起動で分かる
 //! （[`Service::settle_removed_projects`]）。
 //!
-//! 外した企画の Track と作業は DB に残るので、DB を見て動く処理は [`Service::removed_projects`] で飛ばす。飛ばすのは
+//! 外した企画の Track と作業は DB に残るので、DB を見て動く処理は [`Service::unused_projects`] で飛ばす。飛ばすのは
 //! 出口（bot への知らせ、GitHub の読み取り、会話への知らせ、利用者への判断待ち、作業の開始）で、読む状態からは除かない
 //! （除くと、その Track を待つ別の企画の Track が始まり、知らせ済みの印も消える）。
 //!
@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use deck_api::{
     AddProjectRequest, CheckProjectRequest, CheckedRepo, ProjectCheck, ProjectClone,
@@ -624,6 +624,14 @@ impl Service {
 
     /// 外す途中で落ちて残った分を片付ける。`--standby` でない起動のとき、定期の処理より先に呼ぶ。
     pub fn settle_removed_projects(&self) {
+        if let Some(registry) = self.project_registry.get() {
+            self.settle_removed(&lock(&registry.adding));
+        }
+    }
+
+    /// [`Self::settle_removed_projects`] の中身。`_adding` は登録のロック。待つ間に足し直された企画を止めないように、持って
+    /// 呼ぶ。
+    fn settle_removed(&self, _adding: &MutexGuard<'_, ()>) {
         let removed = self.removed_projects();
         if removed.is_empty() {
             return;
@@ -826,7 +834,7 @@ impl Service {
     /// 起動のときに `projects.json` を読めなければ、直して一覧に合わせるまで、画面から足した企画も使っていないと答える
     /// （外したものと見分けられないため）。
     /// ほかのロックを持ったまま呼んでよい。
-    pub(super) fn is_project_in_use(&self, id: &ProjectId) -> bool {
+    pub(crate) fn is_project_in_use(&self, id: &ProjectId) -> bool {
         let registry = self.project_registry.get();
         registry.is_none_or(|registry| registry.is_in_use(id))
     }
@@ -840,22 +848,38 @@ impl Service {
         if !registry.unreadable.load(Ordering::SeqCst) {
             return;
         }
-        {
-            let _adding = lock(&registry.adding);
-            let Ok(saved) = read(&registry.path) else {
-                return;
-            };
-            registry.show(&saved);
-            registry.unreadable.store(false, Ordering::SeqCst);
-            eprintln!(
-                "deck-service: {PROJECTS_FILE} を読めるようになったので、足した企画を一覧に戻した"
-            );
-            let resolved = saved.resolve(&registry.config);
-            for repo in resolved.active.iter().flat_map(|entry| entry.repos()) {
-                registry.clones.prepare(&repo);
-            }
+        let adding = lock(&registry.adding);
+        let Ok(saved) = read(&registry.path) else {
+            return;
+        };
+        registry.show(&saved);
+        registry.unreadable.store(false, Ordering::SeqCst);
+        // 前の取得から間がなくても、次の見回りで Issue を取り直す。
+        self.works_changed.store(true, Ordering::SeqCst);
+        eprintln!(
+            "deck-service: {PROJECTS_FILE} を読めるようになったので、足した企画を一覧に戻した"
+        );
+        for entry in saved.resolve(&registry.config).active {
+            let repos: Vec<RepoRef> = entry.repos().collect();
+            repos.iter().for_each(|repo| registry.clones.prepare(repo));
+            registry.reread_ready(&entry.id, &repos);
         }
-        self.settle_removed_projects();
+        self.settle_removed(&adding);
+    }
+
+    /// `state` にある企画のうち、今使っていないもの。DB を見て動く定期の処理は、これを飛ばす。外した企画だけを見るのは、
+    /// 待ちの取り下げや知らせ済みの印のように、あとで戻せないことをする所（[`Self::removed_projects`]）。
+    pub(crate) fn unused_projects(&self, state: &StoredState) -> HashSet<ProjectId> {
+        let Some(registry) = self.project_registry.get() else {
+            return HashSet::new();
+        };
+        let projects = state.projects.iter().map(|project| &project.id);
+        let projects = projects.chain(state.tracks.iter().map(|track| &track.project));
+        let projects = projects.chain(state.works.iter().map(|work| &work.work.project));
+        let snapshot = registry.catalog.snapshot();
+        let used: HashSet<&ProjectId> = snapshot.projects().iter().map(|p| &p.id).collect();
+        let unused = projects.filter(|id| !used.contains(id));
+        unused.cloned().chain(registry.removed()).collect()
     }
 
     /// `targets` のどれかが、今使っていない企画のものなら、作業の開始を断る。`projects.json` を読めないだけなら、直るまで
@@ -872,7 +896,9 @@ impl Service {
         let registry = self.registry()?;
         Err(conflict(match registry.unreadable.load(Ordering::SeqCst) {
             true => {
-                format!("{UNKNOWN}。ファイルを直すと、起動し直さなくても始められる（企画「{id}」）")
+                format!(
+                    "{UNKNOWN}。ファイルを直すと、起動し直さなくても、画面の更新か次の見回りのあとに始められる（企画「{id}」）"
+                )
             }
             false => format!(
                 "企画「{id}」は、設定のファイルにも、画面から足して使っている企画にもないので、作業を始められない。同じリポジトリの企画が設定のファイルにあれば、そちらを使う"
@@ -951,8 +977,7 @@ impl Service {
             return HashSet::new();
         };
         let mut projects = registry.board_only();
-        let idle = state.tracks.iter().map(|track| &track.project);
-        projects.extend(idle.filter(|id| !registry.is_in_use(id)).cloned());
+        projects.extend(self.unused_projects(state));
         projects
     }
 }

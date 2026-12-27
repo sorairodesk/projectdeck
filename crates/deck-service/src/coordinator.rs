@@ -603,11 +603,10 @@ impl Service {
         self.send_dot_results(runtime, id);
     }
 
-    /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。外した企画の
-    /// dot への知らせは捨てる（#419）。
+    /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。
+    /// 使っていない企画（外したものなど）の dot への知らせは捨てる（#419・#2164）。
     pub(crate) fn push_dot_result(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String) {
-        let mut removed = self.removed_projects().into_iter();
-        if !removed.any(|project| &coordinator_id(&project) == id) {
+        if project_of_dot(id).is_none_or(|project| self.is_project_in_use(&project)) {
             self.push_dot_notice(id, repos, text);
         }
     }

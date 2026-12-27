@@ -817,7 +817,7 @@ impl StallWatch {
         }
     }
 
-    /// 外した企画の、知らせてあった止まりを数えなくする。解けたとは言わない。
+    /// 使っていない企画（外したものなど）の、知らせてあった止まりを数えなくする。解けたとは言わない。
     fn uncount_removed(&self, state: &StoredState, inputs: &Inputs<'_>, plan: &mut Plan) {
         let prs = pr_refs(state);
         for track in &state.tracks {
@@ -825,7 +825,7 @@ impl StallWatch {
                 continue;
             }
             let mut uncount = |kind, key| {
-                self.uncount(plan, &track.project, kind, key, "外した企画の作業");
+                self.uncount(plan, &track.project, kind, key, "外したか使っていない企画の作業");
             };
             uncount(StallKind::Todo, todo_key(track));
             uncount(StallKind::Left, left_key(&track.id));
@@ -1977,7 +1977,7 @@ impl Service {
         let cloud = |id: &TrackId| cloud.contains(id);
         let queued = |id: &TrackId| queued.contains(id);
         let configured = self.configured_projects();
-        let removed = self.removed_projects();
+        let removed = self.unused_projects(&state);
         let stuck = self.stuck_prs();
         let fix_stopped = self.fix_stopped_prs();
         let inputs = Inputs {
@@ -2161,7 +2161,7 @@ impl Service {
             .into_iter()
             .filter_map(|finding| {
                 let project = projects.get(&finding.session)?.clone();
-                if self.is_project_removed(&project) {
+                if !self.is_project_in_use(&project) {
                     return None;
                 }
                 let key = finding.key(&project);

@@ -199,7 +199,9 @@ impl Service {
         item: &AttentionItem,
     ) -> Result<BotPermit<'_>, ApiError> {
         if self.waits_with_removed_project(item) {
-            return Err(conflict("外した企画の判断待ちには、Deck からは答えない"));
+            return Err(conflict(
+                "今使っていない企画の判断待ちには、Deck からは答えない",
+            ));
         }
         let target = self.deck_answer_target(item)?;
         self.bot

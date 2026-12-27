@@ -466,7 +466,7 @@ fn open_work_prs(state: &StoredState) -> HashMap<String, OpenPr> {
         .collect()
 }
 
-/// 外した企画（`removed`）の作業だけが持つ PR（[`repo_key`]）。
+/// 使っていない企画（`removed`。外したものなど）の作業だけが持つ PR（[`repo_key`]）。
 fn prs_of_removed(state: &StoredState, removed: &HashSet<ProjectId>) -> HashSet<String> {
     let (gone, live): (Vec<_>, Vec<_>) = state
         .works
@@ -551,7 +551,7 @@ impl Service {
     /// ロックを持たずに呼ぶ。
     pub(super) fn sweep_fix_loops(&self, state: &StoredState, now: Timestamp) {
         let prs = open_work_prs(state);
-        let paused = prs_of_removed(state, &self.removed_projects());
+        let paused = prs_of_removed(state, &self.unused_projects(state));
         let reads_checks = self.reads_checks();
         let secs = now.unix_secs();
         let mut close: Vec<String> = Vec::new();

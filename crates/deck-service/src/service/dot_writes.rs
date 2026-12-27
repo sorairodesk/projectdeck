@@ -1072,7 +1072,9 @@ impl Service {
                 let track = open_track(&state, &args.track)?;
                 check_scope(scope, &track.project)?;
                 // 利用者に承認を聞く前に断る。
-                self.check_not_removed(&[BindingTarget::Track(track.id.clone())], &state.tracks)?;
+                let target = [BindingTarget::Track(track.id.clone())];
+                self.check_not_removed(&target, &state.tracks)?;
+                self.check_in_use(&target, &state.tracks)?;
                 if args.prompt.trim().is_empty() {
                     return Err(invalid("prompt が空"));
                 }

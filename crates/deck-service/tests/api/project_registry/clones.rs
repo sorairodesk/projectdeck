@@ -1,7 +1,7 @@
 //! 足した企画の手元の clone（#419）。clone を作る git の動きは `src/clones/tests.rs` で見るので、ここでは
 //! フォルダを手で置いて、できたことにする。
 
-use super::removal::register_p_with;
+use super::removal::{register, register_p_with};
 use super::*;
 use crate::limit_move::finished;
 use crate::start_queue::{
@@ -553,6 +553,29 @@ async fn the_bot_reads_the_clone_from_its_next_turn() {
         let shown = (name != "company").then_some(place).into_iter().collect();
         assert_eq!(read_dirs(&h), [vec![], shown], "{name}");
     }
+}
+
+/// `projects.json` を読めない間に起きた企画の bot も、ファイルを直すと、前からある clone を読める（#2164）。
+#[tokio::test]
+async fn the_bot_reads_the_clone_after_the_file_is_fixed() {
+    let (h, bot) = with_bot("r").await;
+    let dir = tempfile::tempdir().unwrap();
+    let place = put_clone(dir.path(), "o/r");
+    fs::write(dir.path().join(FILE), "{").unwrap();
+    register(&h, dir.path(), &[]);
+    let saved = json!({"projects": [{
+        "id": "p", "name": "P", "added_at": "2026-12-22T07:00:00Z", "clone": true,
+        "repos": [{"owner": "o", "name": "r"}],
+    }]});
+    fs::write(dir.path().join(FILE), saved.to_string()).unwrap();
+    h.service.poll_works().unwrap();
+    for _ in 0..5 {
+        h.service.tick_coordinators();
+        h.advance(60);
+    }
+    assert_eq!(closed(&h, &bot), 1);
+    h.say(MESSAGES, "つぎ", "2").await;
+    assert_eq!(read_dirs(&h), [vec![], vec![place]]);
 }
 
 /// 看板だけの企画で、前に用意した clone を使い始めたときも読ませる。ほかの企画の clone は、企画の bot には渡さず、

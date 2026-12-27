@@ -1,6 +1,8 @@
 //! 今使っていない企画：`projects.json` を読めない間の企画、設定のファイルに負けた企画、設定のファイルから消した企画。
 //! 外した企画と同じに、作業を始めない（#2164）。
 
+use std::time::Duration;
+
 use super::*;
 use crate::dot::dot_harness;
 
@@ -185,4 +187,173 @@ async fn an_unreadable_file_does_not_fail_automatic_starts() {
     h.service.start_ready_tracks().unwrap();
     let waiting = card_of(&h.state().await, 2).track.auto_start.unwrap();
     assert_eq!(waiting.started, None);
+}
+
+/// 企画 `app` を足した Deck を、使わなくなる形で起動し直したもの。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Unused {
+    /// 外した。
+    Removed,
+    /// 外してあり、ファイルを読めない。
+    Unreadable,
+    /// 設定のファイルの別の企画に負けた。
+    Shadowed,
+}
+
+impl Unused {
+    const ALL: [Self; 3] = [Self::Removed, Self::Unreadable, Self::Shadowed];
+
+    async fn restart(self, deck: Deck, dir: &Path) -> Deck {
+        if self != Self::Shadowed {
+            deck.removed("app").await;
+        }
+        drop(deck);
+        match self {
+            Self::Removed => startable(dir),
+            Self::Unreadable => {
+                break_file(dir);
+                startable(dir)
+            }
+            Self::Shadowed => {
+                let setup = Setup {
+                    config: vec![("p", "o/r"), ("other", "me/app")],
+                    cloned: vec!["o/r", "me/app"],
+                    ..Setup::default()
+                };
+                deck_with(dir, setup)
+            }
+        }
+    }
+}
+
+/// 使っていない企画の作業の会話と bot に、CI の落ちや止まりを知らせて動かさない。PR も読まない。
+#[tokio::test]
+async fn nothing_is_told_about_a_project_not_in_use() {
+    for case in Unused::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let first = startable(dir.path());
+        first.added("app", "me/app").await;
+        first.bot("app").await;
+        let works = |ci| {
+            let with_ci = with_pr(work("app", "me/app", 1), "head", ci);
+            vec![with_ci, work("app", "me/app", 2)]
+        };
+        first.load(works(CiState::Pending));
+        for issue in 1..=2 {
+            let track = first.track("app", issue).await.id;
+            let key = format!("working-{issue}");
+            first.put_in(&track, Column::InProgress, &key).await;
+        }
+        let session = first.work("app", 1).await;
+        first.h.advance(61);
+        first.put(&session, SessionState::Idle, None, None);
+        first.h.service.advance_merge_queue().unwrap();
+        first.load(works(CiState::Failed));
+        let again = case.restart(first, dir.path()).await;
+        again.h.works.lock().unwrap().works = Vec::new();
+        for _ in 0..40 {
+            again.h.advance(300);
+            again.round();
+        }
+        assert_eq!(again.said(), Vec::<String>::new(), "{case:?}");
+        assert_eq!(again.state().await.attention, vec![], "{case:?}");
+        let source = again.h.works.lock().unwrap();
+        assert_eq!(source.pr_reads.lock().unwrap().len(), 0, "{case:?}");
+    }
+}
+
+/// 使っていない企画の作業の会話は、分岐もできない。
+#[tokio::test]
+async fn work_of_a_project_not_in_use_is_not_forked() {
+    for case in Unused::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let first = startable(dir.path());
+        first.added("app", "me/app").await;
+        first.fetch();
+        let session = first.work("app", 1).await;
+        first.h.advance(61);
+        first.put(
+            &session,
+            SessionState::Idle,
+            None,
+            Some(Path::new("/tmp/w")),
+        );
+        let again = case.restart(first, dir.path()).await;
+        let fork = json!({"idempotency_key": "fork", "prompt": "別の案で"});
+        let path = format!("/v2/sessions/{session}/fork");
+        error(again.post(&path, &fork).await, ApiErrorKind::Conflict).await;
+        assert_eq!(starts_of(&again), 0, "{case:?}");
+    }
+}
+
+/// 開始に承認が要る bot が頼んでも、必ず断られる開始を利用者に聞かない。
+#[tokio::test]
+async fn the_user_is_not_asked_to_allow_a_refused_start() {
+    for case in Unused::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let first = startable(dir.path());
+        first.added("app", "me/app").await;
+        first.fetch();
+        let project = json!({"project": "app"});
+        let _: Value = read(first.post("/v2/coordinators", &project).await).await;
+        let track = first.track("app", 1).await.id;
+        first.put_in(&track, Column::Todo, "todo").await;
+        let again = case.restart(first, dir.path()).await;
+        let bot = mcp_router(again.h.service.clone());
+        let ask = json!({"track": track, "prompt": "実装して"});
+        let (failed, text) = tool(&bot, "project-app", "start_track_session", ask).await;
+        assert!(failed, "{case:?}: {text}");
+        assert_eq!(again.state().await.attention, vec![], "{case:?}");
+    }
+}
+
+/// 直したあとの片付けが `runtime` を待つ間に足し直しても、足した企画は「使う」のまま。
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_again_while_the_file_is_followed_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = startable(dir.path());
+    first.added("app", "me/app").await;
+    first.fetch();
+    first.removed("app").await;
+    drop(first);
+    let text = break_file(dir.path());
+    let again = startable(dir.path());
+    fs::write(dir.path().join(FILE), &text).unwrap();
+    let add = again.adds("app", "me/app");
+    std::thread::scope(|scope| {
+        let held = again.h.runtime.0.lock().unwrap();
+        // `runtime` を持ったまま、下の行の偽の実行役を待つ。
+        scope.spawn(|| again.h.service.pump_runtime());
+        std::thread::sleep(Duration::from_millis(200));
+        scope.spawn(|| again.h.service.poll_works().unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        scope.spawn(add);
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+    });
+    assert!(again.is_active("app").await);
+}
+
+/// 直したファイルは、画面の更新でも当て直す。clone の用意も始め、外す途中だった企画は片付ける。
+#[tokio::test]
+async fn a_refresh_also_follows_the_fixed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = deck(dir.path());
+    first.added("app", "me/app").await;
+    first.added("gone", "me/gone").await;
+    drop(first);
+    let mut saved: Value = serde_json::from_str(&break_file(dir.path())).unwrap();
+    saved["projects"][0]["clone"] = json!(true);
+    // ファイルに書いたところで落ちた形。DB には「使う」が残る。
+    saved["projects"][1]["removed_at"] = json!("2026-12-22T07:00:00Z");
+    let again = deck(dir.path());
+    again.h.service.begin_clones();
+    fs::write(dir.path().join(FILE), saved.to_string()).unwrap();
+    again.h.service.refresh_works().unwrap();
+    assert_eq!(again.source.fetch_projects().unwrap().items.len(), 2);
+    let list = again.list().await;
+    let clone = list.projects[0].clone.as_ref().unwrap();
+    assert_ne!(clone.state, ProjectCloneState::Missing);
+    let active = (again.is_active("app").await, again.is_active("gone").await);
+    assert_eq!(active, (true, false));
 }

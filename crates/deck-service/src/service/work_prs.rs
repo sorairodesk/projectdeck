@@ -206,7 +206,7 @@ fn claim(
 }
 
 /// 書いている作業セッション（知らせの届け先と同じ）がいる、保存で開いている PR。1つの PR が複数の
-/// 作業に対応していても1つにする。`removed` は外した企画で、その作業は見ない（#419）。
+/// 作業に対応していても1つにする。`removed` は使っていない企画（外したものなど）で、その作業は見ない（#419）。
 fn watched_prs(
     state: &StoredState,
     removed: &HashSet<ProjectId>,
@@ -250,7 +250,7 @@ impl Service {
         let watched = {
             let inner = lock(&self.inner);
             let state = inner.store.state()?;
-            watched_prs(&state, &self.removed_projects(), |id| {
+            watched_prs(&state, &self.unused_projects(&state), |id| {
                 inner.store.session_rev(id)
             })?
         };

@@ -944,6 +944,9 @@ impl Service {
                     .map(|b| b.target)
                     .collect();
                 self.check_not_removed(&targets, &state.tracks)?;
+                if parent.role == Some(SessionRole::Work) {
+                    self.check_in_use(&targets, &state.tracks)?;
+                }
                 let target = SettingsTarget::Session(id.clone());
                 let own = Chosen::saved(&state.agent_settings, &target);
                 // 複数の企画に紐づくときは、最初の紐づけの企画の設定を使う。
