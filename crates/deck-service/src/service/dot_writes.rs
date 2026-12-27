@@ -1132,6 +1132,7 @@ impl Service {
                     .as_deref()
                     .map(lane_lock::checked_lanes)
                     .transpose()?;
+                lane_lock::refuse_mutual(&state, track, lanes.as_deref())?;
                 let model = args.model.map(|m| m.trim().to_string());
                 if let Some(model) = &model {
                     crate::base::check_model(model).map_err(invalid)?;

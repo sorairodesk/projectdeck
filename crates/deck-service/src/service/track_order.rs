@@ -148,7 +148,7 @@ pub(super) fn waited_tracks<'a>(track: &Track, state: &'a StoredState) -> Vec<&'
         .collect()
 }
 
-/// 前の Track のうち、しまっていないもの（指定した順）。見つからない Track と、待たなくてよい区画の予約
+/// 前の Track のうち、しまっていないもの（指定した順）。見つからない Track と、待たなくてよい同じ区画の Track
 /// （[`lane_lock::passes_reservation`]）は除く。始めるときのほか、merge の順番（`merge_queue/rules.rs`）と
 /// 止まりの見張り（`stall_watch.rs`）もこれで見る。別々に見ると、待たずに始めた作業の PR が予約の Track を
 /// 待ち、予約の Track は区画を待って、両方が止まる（#845）。
