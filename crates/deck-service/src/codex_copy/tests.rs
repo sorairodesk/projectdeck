@@ -428,10 +428,14 @@ fn names_that_are_too_deep_or_too_many_are_refused() {
     };
     assert_eq!(why, Refusal::SameButCase("x/Doc".into(), "x/doc".into()));
 
-    let path = format!("{}f", "d/".repeat(2_048));
-    let deep = refuse(&[&path], 10_000);
-    assert!(matches!(deep, Err(CopyError::NotSeen(NotSeen::TooDeep))));
-    assert!(refuse(&[&path[2..]], 10_000).is_ok());
+    // 段の数と、長さの、両方に上限がある。
+    let path = format!("{}f", "d/".repeat(200));
+    let long = format!("{}f", format!("{}/", "d".repeat(255)).repeat(16));
+    for (path, shorter) in [(&path, &path[2..]), (&long, &long[1..])] {
+        let deep = refuse(&[path], 10_000);
+        assert!(matches!(deep, Err(CopyError::NotSeen(NotSeen::TooDeep))));
+        assert!(refuse(&[shorter], 10_000).is_ok());
+    }
     let place = Place::new(|_| {});
     let blob = git(&place.worktree, &["rev-parse", "HEAD:a.txt"]);
     let entry = format!("100644,{blob},{path}");

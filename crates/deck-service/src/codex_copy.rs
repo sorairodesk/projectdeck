@@ -604,6 +604,9 @@ fn is_partial(name: &[u8]) -> bool {
             && (name.ends_with(b".promisor") || name.ends_with(b".partialclonefilter"))
 }
 
+/// 写す commit の道のりの、段の上限。
+const MAX_NAMES_IN_PATH: usize = 200;
+
 /// 見た名前：（親の番号、小文字にした名前）→（番号、元の名前）。深い道のりが続いても量が膨らまないように、
 /// 道のりの全部は持たない。
 type Names = HashMap<(usize, String), (usize, String)>;
@@ -611,6 +614,10 @@ type Names = HashMap<(usize, String), (usize, String)>;
 /// 置いてはいけない名前と、大文字小文字だけが違う名前を、途中のフォルダでも断る。
 fn refuse_names(path: &str, names: &mut Names, limits: &Limits) -> Result<(), CopyError> {
     if path.len() > MAX_PATH_BYTES {
+        return Err(NotSeen::TooDeep.into());
+    }
+    // 深い所の `.gitignore` は、無視の決まりを置く仮のフォルダを、標準の消し方で消せなくする。
+    if path.split('/').count() > MAX_NAMES_IN_PATH {
         return Err(NotSeen::TooDeep.into());
     }
     let (mut parent, mut start) = (0, 0);
@@ -681,10 +688,7 @@ fn strip(git: &Git<'_>, git_dir: &Path, source: &Source, commit: &str) -> Result
 /// 控えと、Issue の作業フォルダ（企画の `clone` のもの）を比べる。中身を比べるのは、控えにある（追跡している）
 /// ファイルだけ。
 pub fn compare(worktree: &Path, clone: &Path, base: &Base) -> Result<Differences, CopyError> {
-    let Prepared { mut git, root } = prepare_of(worktree, clone)?;
-    if head_of(&git)? != base.commit {
-        return Err(CopyError::Moved);
-    }
+    let Prepared { git, root } = prepare_at(worktree, clone, base)?;
     let mut uncommitted = changed(&git)?;
     let (mut from_start, mut unsure) = (Vec::new(), Vec::new());
     let mut reader = Reader::new(root, &Limits::default());
@@ -710,8 +714,10 @@ pub fn compare(worktree: &Path, clone: &Path, base: &Base) -> Result<Differences
         from_start.push(path.clone());
     }
     // ほかの変換（`ident`・`working-tree-encoding`）は、commit の属性を読ませた `git status` に聞く。フィルターを
-    // 指す属性は、写しを作る前に断っている。
+    // 指す属性は、写しを作る前に断っている。上で読んでいる間に足されたフィルターも空にし、締め切りも数え直すため、
+    // 用意からやり直す。
     if !unsure.is_empty() {
+        let Prepared { mut git, .. } = prepare_at(worktree, clone, base)?;
         git.read_attributes_of(&base.commit);
         let changed = changed(&git)?;
         for path in unsure.into_iter().filter(|path| !changed.contains(*path)) {
@@ -724,6 +730,19 @@ pub fn compare(worktree: &Path, clone: &Path, base: &Base) -> Result<Differences
         uncommitted: uncommitted.into_iter().collect(),
         from_start,
     })
+}
+
+/// [`prepare_of`] に、作業フォルダが控えの commit のままかの確かめを足したもの。
+fn prepare_at<'a>(
+    worktree: &'a Path,
+    clone: &Path,
+    base: &Base,
+) -> Result<Prepared<'a>, CopyError> {
+    let prepared = prepare_of(worktree, clone)?;
+    if head_of(&prepared.git)? != base.commit {
+        return Err(CopyError::Moved);
+    }
+    Ok(prepared)
 }
 
 /// `git status` が挙げる道のり。
