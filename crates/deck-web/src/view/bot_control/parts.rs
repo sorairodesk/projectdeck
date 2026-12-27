@@ -9,11 +9,12 @@ use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
 
-use super::{BotControl, Part, pause_icon};
+use super::{BotControl, Part, focus, pause_icon};
 use crate::base::Connection;
 use crate::bot_control::{self, Ask, Band, Control, Message, Row, Section, Step};
 use crate::browser;
 use crate::client;
+use crate::view::lazy_part::split_fn;
 use crate::view::palette::focus_when_shown;
 use crate::view::small::{Show, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::local_time;
@@ -24,18 +25,19 @@ const SHOWN_ITEMS: usize = 5;
 /// 二度押しとみなす間（ミリ秒）。
 const TWICE_MS: f64 = 700.0;
 
-/// 分けた WASM の入口。読み込みの表は入口ごとに要るので、1つにまとめる。
-#[cfg_attr(feature = "split", lazy)]
-pub(super) async fn load(state: BotControl, part: Part) -> AnyView {
-    // 起動のときに読めなかったら、欄を開いたときに始める。
-    if !state.watching.get_untracked() {
-        state.watching.set(true);
-        state.root.with_value(|root| root.with(|| watch(state)));
-    }
-    match part {
-        Part::Watch => ().into_any(),
-        Part::Panel => view! { <Panel state=state /> }.into_any(),
-        Part::Band => view! { <BandBody state=state /> }.into_any(),
+split_fn! {
+    /// 分けた WASM の入口。読み込みの表は入口ごとに要るので、1つにまとめる。
+    pub(super) fn load(state: BotControl, part: Part) -> AnyView {
+        // 起動のときに読めなかったら、欄を開いたときに始める。
+        if !state.watching.get_untracked() {
+            state.watching.set(true);
+            state.root.with_value(|root| root.with(|| watch(state)));
+        }
+        match part {
+            Part::Watch => ().into_any(),
+            Part::Panel => view! { <Panel state=state /> }.into_any(),
+            Part::Band => view! { <BandBody state=state /> }.into_any(),
+        }
     }
 }
 
@@ -184,24 +186,6 @@ impl BotControl {
         // 端末の時計が戻ったら、直後とみなさない。
         (0.0..TWICE_MS).contains(&(browser::now_ms() - self.pressed_at.get_untracked()))
     }
-
-    /// 欄を閉じて、開いたボタンへ焦点を戻す。
-    fn close(self) {
-        self.open.set(false);
-        let band = self.from_band.get_untracked();
-        if !(band && focus("[data-ui=\"bot-control-band-open\"]")) {
-            focus("[data-ui=\"bot-control-button\"]");
-        }
-    }
-}
-
-/// `selector` の要素へ焦点を移す。なければ偽。
-fn focus(selector: &str) -> bool {
-    web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.query_selector(selector).ok().flatten())
-        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
-        .is_some_and(|e| e.focus().is_ok())
 }
 
 /// 欄や帯の中で押したキーか、焦点がどこにもないときに押したキーか。

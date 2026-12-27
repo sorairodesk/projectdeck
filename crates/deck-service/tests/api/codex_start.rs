@@ -172,6 +172,8 @@ impl Disk {
         let opts = Opts {
             rpc_timeout: self.rpc,
             write_limit: self.write,
+            // 短いと、「止める」のあとを確かめている間に、終わらないターンの Codex が止まる。
+            interrupt_timeout: Duration::from_secs(30),
             ..Opts::default()
         };
         let mut codex = launcher(&opts);

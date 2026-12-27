@@ -65,6 +65,8 @@ pub(crate) struct DotEntry {
     notes: VecDeque<DotNote>,
     /// まだ送れていない、Deck からの知らせ。
     results: VecDeque<DotNotice>,
+    /// 最後に見たとき、今のセッションのプロセスが動いていたか。止まっていれば、次は今の設定で起きる（#1603）。
+    running: bool,
 }
 
 /// dot へのまだ送れていない知らせ1件。
@@ -76,6 +78,9 @@ struct DotNotice {
     repos: Vec<RepoRef>,
     text: String,
 }
+
+/// 今のセッションと、止まっていれば、次に起こすモデルと端末。
+type DotNextRun = (SessionId, Option<(String, HostId)>);
 
 impl DotEntry {
     /// 順番待ちの発言を渡せる（引き継ぎの途中でも、ターンの途中でもない）。
@@ -245,6 +250,7 @@ impl Service {
             saved: state,
             notes: VecDeque::new(),
             results: VecDeque::new(),
+            running: false,
         }
     }
 
@@ -387,9 +393,58 @@ impl Service {
             Some(entry) => entry.dot.state().session.clone(),
             None => return Ok(None),
         };
-        let (_, own, inherited) = self.dot_chosen(&id, Some(project), session.as_ref())?;
+        self.chosen_dot_model(&id, Some(project), session.as_ref())
+            .map(Some)
+    }
+
+    /// dot を次に起こすときのモデル。
+    fn chosen_dot_model(
+        &self,
+        id: &CoordinatorId,
+        project: Option<&ProjectId>,
+        session: Option<&SessionId>,
+    ) -> Result<String, ApiError> {
+        let (_, own, inherited) = self.dot_chosen(id, project, session)?;
         let now = self.role_now(SessionRole::Coordinator);
-        Ok(Some(dot_model(own.model, inherited.model, &now).0))
+        Ok(dot_model(own.model, inherited.model, &now).0)
+    }
+
+    /// dot の今のセッションと、プロセスが止まっていれば、次に起こすモデルと端末。まだセッションがなければ `None`。
+    pub(crate) fn dot_next_run(&self, id: &CoordinatorId) -> Result<Option<DotNextRun>, ApiError> {
+        let (session, project, running) = {
+            let dots = lock(&self.dots);
+            let Some(entry) = dots.get(id) else {
+                return Ok(None);
+            };
+            let Some(session) = entry.session() else {
+                return Ok(None);
+            };
+            (session, entry.project.clone(), entry.running)
+        };
+        let project = project.as_ref();
+        let changes = match running {
+            true => None,
+            false => {
+                let host = match self.devices.bot_host(project).0 {
+                    BotHost::Device(host) => host,
+                    BotHost::Service | BotHost::Fallback { .. } => {
+                        self.devices.service_host().clone()
+                    }
+                };
+                Some((self.chosen_dot_model(id, project, Some(&session))?, host))
+            }
+        };
+        Ok(Some((session, changes)))
+    }
+
+    /// 今のセッションのプロセスが動いているかを控える。
+    fn note_dot_running(&self, runtime: &dyn AgentRuntime, id: &CoordinatorId) {
+        if let Some(entry) = lock(&self.dots).get_mut(id) {
+            entry.running = entry.session().is_some_and(|session| {
+                runtime.live_sessions().contains(&session)
+                    && !runtime.parked_sessions().contains(&session)
+            });
+        }
     }
 
     /// 企画で「AI を動かす PC」に選んだ端末で dot を動かせるなら、その端末と、起動の前に待つ MCP の
@@ -638,9 +693,11 @@ impl Service {
     /// 送る。知らせを1件ずつ送ると、dot は1件ごとにターンを使い、そのあいだ利用者の依頼が後ろで待つ
     /// ため。送れなければ残して、次の定期整理でやり直す。
     ///
-    /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。
+    /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。bot の利用枠が切れて
+    /// いると分かっている間は、断られるので渡さず、枠が戻ってからまとめて渡す（#1603）。
     pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
         self.pump_locked(runtime);
+        self.note_dot_running(runtime, id);
         if self.draining() || !self.bot_running() {
             self.move_dot_results(id);
             return;
@@ -651,6 +708,11 @@ impl Service {
             .is_some_and(DotEntry::ready_for_queue);
         // 送るものがなければ、起動の設定を作らない。
         if !ready || self.pick_dot_results(id, &target).is_none() {
+            return;
+        }
+        if self.dot_limited(id) {
+            // 何時間も待つことがあるので、落ちても残るようにする。順番待ちの一覧にも出る。
+            self.move_dot_results(id);
             return;
         }
         if let Err(error) = self.prepare_dot(id) {

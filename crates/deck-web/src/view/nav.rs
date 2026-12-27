@@ -19,6 +19,7 @@ use crate::view::icons::{
     bot_icon, bulb_icon, chevron_icon, close_icon, grid_icon, inbox_icon, more_icon, pin_icon,
     pulse_icon, sidebar_icon,
 };
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::minute;
 use crate::view::parts::{IconSize, ProjectIcon};
 use crate::view::pins;
@@ -398,16 +399,15 @@ pub fn progress_bar(progress: u32) -> impl IntoView {
 /// 設定は起動に要らないので、最初に読む WASM から外す。読むまでの一瞬は「読み込み中…」を出す。
 #[component]
 fn LazyMoreMenu(shared: Shared, page: Signal<Page>, on_pick: Callback<()>) -> impl IntoView {
-    view! {
-        <Suspense fallback=|| view! { <p class="weak menu-line">"読み込み中…"</p> }>
-            {Suspend::new(more_menu(shared, page, on_pick))}
-        </Suspense>
-    }
+    Part::new("メニュー")
+        .loading(|| view! { <p class="weak menu-line">"読み込み中…"</p> })
+        .show(move || more_menu(shared, page, on_pick))
 }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn more_menu(shared: Shared, page: Signal<Page>, on_pick: Callback<()>) -> AnyView {
-    view! { <MoreMenu shared=shared page=page on_pick=on_pick /> }.into_any()
+split_fn! {
+    fn more_menu(shared: Shared, page: Signal<Page>, on_pick: Callback<()>) -> AnyView {
+        view! { <MoreMenu shared=shared page=page on_pick=on_pick /> }.into_any()
+    }
 }
 
 #[component]
