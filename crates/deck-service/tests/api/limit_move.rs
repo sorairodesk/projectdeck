@@ -457,6 +457,17 @@ async fn the_move_is_dropped_when_the_next_account_is_gone() {
 /// 変わらない。
 #[tokio::test]
 async fn a_waiting_move_survives_a_restart() {
+    a_waiting_move_across_a_restart(true).await;
+}
+
+/// 担当の bot がいない企画で、Deck が自動で始めた作業も同じ。移した先の会話には、bot の代わりに「bot の仕事」と残す
+/// （#1809）。
+#[tokio::test]
+async fn a_waiting_move_without_a_bot_survives_a_restart() {
+    a_waiting_move_across_a_restart(false).await;
+}
+
+async fn a_waiting_move_across_a_restart(with_bot: bool) {
     let dir = tempfile::tempdir().unwrap();
     let location = deck_store::StoreLocation {
         database: dir.path().join("deck.sqlite3"),
@@ -472,16 +483,27 @@ async fn a_waiting_move_survives_a_restart() {
         h
     };
     let h = open();
-    let create = CreateCoordinatorRequest {
-        project: ProjectId("p".into()),
-    };
-    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
-    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    if with_bot {
+        let create = CreateCoordinatorRequest {
+            project: ProjectId("p".into()),
+        };
+        let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    }
     let track = track_id(&h, 1).await;
     adopt(&h, &track, "adopt-1").await;
     show_pr(&h, 1, 7, PrState::Merged);
     let app = mcp_router(h.service.clone());
-    let first = started(&h, &app, 1, "opus").await;
+    let first = if with_bot {
+        started(&h, &app, 1, "opus").await
+    } else {
+        crate::start_queue::wait_after_done(&h, 1).await;
+        look(&h);
+        assert_eq!(starts(&h).len(), 1);
+        let first = last_session(&h);
+        h.emit(vec![in_state(&first, SessionState::Working)]);
+        first
+    };
     stop_by_limit(&h, &first, "t1");
     h.service.shutdown();
     drop((h, app));
@@ -504,9 +526,12 @@ async fn a_waiting_move_survives_a_restart() {
     assert_eq!(account_of(&last_start(&h)), "default");
     // 移した先の会話も、bot の会話と分かるように、起動元を残す（#1455）。
     let table = deck_store::BotTable::SessionOrigins;
-    let row = store.bot_doc(table, &last_session(&h).0).unwrap().unwrap();
+    let moved = last_session(&h);
+    assert_ne!(moved, first);
+    let row = store.bot_doc(table, &moved.0).unwrap().unwrap();
     let row: serde_json::Value = serde_json::from_str(&row).unwrap();
-    assert!(row["bot"].is_string() || row["bot_work"] == true, "{row}");
+    assert_eq!(row["bot"].is_string(), with_bot, "{row}");
+    assert_eq!(row["bot_work"] == true, !with_bot, "{row}");
     assert_eq!(state_of(&h, &first).await, SessionState::Done);
     assert_eq!(told(&h, "始め直さないで") + told(&h, "閉じました"), 0);
 }

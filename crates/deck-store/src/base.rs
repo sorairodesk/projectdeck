@@ -9,8 +9,8 @@ use deck_api::{
     DotApproval, EventEnvelope, GitHubItem, HandoffReason, IdeaIssueSetting, IdempotencyKey,
     MergeQueueEntry, MessagePage, MessagePageQuery, PrReview, ProgressReport, ProjectId,
     ProjectMod, ProjectSummary, QueuedMessageId, ReportId, Rev, SaidKind, SessionId,
-    SessionObservation, SpanKind, SpanStatus, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
-    ThreadPostId, TimelinePage, TimelineQuery, Timestamp, TraceSpan, Track, TrackActor,
+    SessionObservation, SessionRole, SpanKind, SpanStatus, ThreadId, ThreadListItem, ThreadPage,
+    ThreadPost, ThreadPostId, TimelinePage, TimelineQuery, Timestamp, TraceSpan, Track, TrackActor,
     TrackAdoption, TrackId, TrackProvenance, TurnId, UiNote, UiNoteId, WorkBinding, WorkSummary,
 };
 
@@ -947,6 +947,15 @@ pub struct TrackColumnAt {
     pub archived: bool,
 }
 
+/// セッションの役割と、始まり方（[`DeckStore::session_start`]）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStart {
+    /// 今の役割。知らないセッションなら `None`。
+    pub role: Option<SessionRole>,
+    /// しまっていない Track の自動の開始で始めたか。
+    pub auto_started: bool,
+}
+
 /// deck-service が使う保存の窓口。本物は SQLite で、deck-service のテストは
 /// [`crate::fake::MemoryStore`] に差し替える。
 ///
@@ -1032,6 +1041,9 @@ pub trait DeckStore:
         session: &SessionId,
         as_of: Rev,
     ) -> Result<Option<Timestamp>, StoreError>;
+    /// セッションの役割と、Track の自動の開始で始めたか。[`DeckStore::state`] から求めた値と同じになる。知らない
+    /// セッションも断らない。順番待ちが何度も聞くので、全部を読まずに済ませる（#1809）。
+    fn session_start(&self, session: &SessionId) -> Result<SessionStart, StoreError>;
     fn state(&self) -> Result<StoredState, StoreError>;
     fn events_since(&self, since: Rev, limit: u32) -> Result<EventsSince, StoreError>;
     fn messages(

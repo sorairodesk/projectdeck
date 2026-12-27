@@ -381,6 +381,10 @@ impl DeckStore for SqliteStore {
         )
     }
 
+    fn session_start(&self, session: &SessionId) -> Result<crate::SessionStart, StoreError> {
+        read::session_start(&self.connection, session)
+    }
+
     fn state(&self) -> Result<StoredState, StoreError> {
         // 途中でほかの接続が書いても、同じ時点の内容を読むようにまとめる。
         let tx = self.connection.unchecked_transaction()?;

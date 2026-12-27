@@ -1399,6 +1399,20 @@ impl DeckStore for MemoryStore {
         )
     }
 
+    fn session_start(&self, session: &SessionId) -> Result<crate::SessionStart, StoreError> {
+        let known = self.state.sessions.iter().find(|s| &s.id == session);
+        let auto_started = self.state.tracks.iter().any(|track| {
+            let auto = track.auto_start.as_ref();
+            let started = auto.and_then(|auto| auto.started.as_ref());
+            track.archived_at.is_none()
+                && started.is_some_and(|started| started.session.as_ref() == Some(session))
+        });
+        Ok(crate::SessionStart {
+            role: known.and_then(|s| s.role),
+            auto_started,
+        })
+    }
+
     fn state(&self) -> Result<StoredState, StoreError> {
         let mut state = self.state.clone();
         state.tracks.retain(|t| t.archived_at.is_none());
