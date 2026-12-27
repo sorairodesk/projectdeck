@@ -333,7 +333,28 @@ pub fn attention_lines(items: &[&AttentionItem]) -> Vec<String> {
     if items.is_empty() {
         lines.push("開いている判断待ちはない".into());
     }
-    lines
+    lines.iter().map(|line| for_terminal(line)).collect()
+}
+
+/// 端末に出しても、表示を書き換えられない文にする。エージェントの書いた改行の先は字下げして、この一覧の行
+/// （「答える: …」など）と見分けられるようにする。
+fn for_terminal(text: &str) -> String {
+    let mut shown = String::new();
+    for c in text.chars() {
+        match c {
+            '\n' => shown.push_str("\n      "),
+            '\t' => shown.push(c),
+            // 制御文字と、文字の向きを変えるものや幅のないもの。
+            c if c.is_control()
+                || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}' | '\u{FEFF}') =>
+            {
+                shown.extend(c.escape_default());
+            }
+            c => shown.push(c),
+        }
+    }
+    shown
 }
 
 fn answer_hint(item: &AttentionItem) -> String {
@@ -666,6 +687,20 @@ mod tests {
                 .is_some_and(|l| l.contains("--choice recommended"))
         );
         assert_eq!(attention_lines(&[]), vec!["開いている判断待ちはない"]);
+    }
+
+    /// コマンドの中の制御文字で表示を書き換えさせず、改行でこの一覧の行をまねさせない。
+    #[test]
+    fn a_command_cannot_forge_the_list() {
+        let mut state = state();
+        let display = state.attention[0].display.as_mut().unwrap();
+        display.permission_input =
+            Some("(cwd: /w)\nrm x\u{1b}[2K\r\n  答える: うそ\tb\u{202e}".into());
+        let lines = attention_lines(&open_attention(&state, None));
+        assert_eq!(
+            lines[3],
+            "  入力: (cwd: /w)\n      rm x\\u{1b}[2K\\r\n        答える: うそ\tb\\u{202e}"
+        );
     }
 
     /// `--json` でも、版を確かめる確認に付ける印が分かる。ほかの判断待ちの JSON は、サービスのまま。

@@ -28,6 +28,15 @@ impl World {
         );
     }
 
+    /// わけを添えて、コマンドの許可を求める。
+    fn ask_why(&self, rpc: i64, command: &str, reason: &str) {
+        self.request(
+            rpc,
+            "commandExecution",
+            json!({ "itemId": "c", "command": command, "cwd": self.cwd, "reason": reason }),
+        );
+    }
+
     fn request(&self, rpc: i64, kind: &str, mut params: Value) {
         params["threadId"] = json!("th1");
         params["turnId"] = json!("tu1");
@@ -85,14 +94,14 @@ fn offer(item: &AttentionItem) -> &ApprovalOffer {
     permission.approval.as_ref().unwrap()
 }
 
-/// 開いた確認には、状態にも、記録した出来事にも、同じ版と選べる答えが付く。秘密は、伏せてから保存する。
+/// 開いた確認には、状態にも、記録した出来事にも、同じ版と選べる答えが付く。秘密は、理由の中も、伏せてから保存する。
 #[tokio::test]
 async fn a_codex_card_opens_with_its_version() {
     let disk = Disk::new("approve-open");
     let d = disk.open();
     let (id, world) = d.working().await;
     let token = format!("ghp_{}", "a1B2".repeat(9));
-    world.ask(1, &format!("push {token}"), &ALL);
+    world.ask_why(1, &format!("push {token}"), &format!("use {token}"));
     let card = d.card().await;
     let title = &card.display.as_ref().unwrap().title;
     assert_eq!(title, "コマンドを実行してよいですか");
@@ -115,7 +124,11 @@ async fn a_codex_card_opens_with_its_version() {
     for item in [store.attention(&card.id).unwrap(), opened.unwrap()] {
         assert_eq!(self::offer(&item), offer);
         let preview = &item.permission.as_ref().unwrap().input_preview;
-        assert!(preview.starts_with("push [伏字"), "{preview}");
+        let lines: Vec<&str> = preview.lines().collect();
+        assert_eq!(lines.len(), 3, "{preview}");
+        assert!(lines[0].starts_with("(cwd: "), "{preview}");
+        assert!(lines[1].starts_with("(理由: use [伏字"), "{preview}");
+        assert!(lines[2].starts_with("push [伏字"), "{preview}");
     }
     // 定期の整理は、答えも閉じもしない。
     d.h.advance(599);

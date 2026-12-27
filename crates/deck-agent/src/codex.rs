@@ -17,7 +17,7 @@ use deck_api::{
     AgentSession, ApprovalOffer, AttentionId, AttentionItem, AttentionKind, AttentionResolved,
     AttentionStatus, ContentBlock, ConversationMessage, DeckEvent, Freshness, HostId, MessageRole,
     ObservationSource, OwnedProcess, Ownership, PERMISSION_WAIT_SECS, PermissionRequest, Provider,
-    SessionId, SessionObservation, SessionState, TextBlock, TimeoutDefault, Timestamp,
+    SessionId, SessionObservation, SessionState, TextBlock, TimeoutDefault, Timestamp, Truncation,
     TurnFinished, TurnId, Usage,
 };
 use serde_json::{Value, json};
@@ -1532,7 +1532,7 @@ impl CodexSession {
             out.replies.push(rpc_error(&rpc, "unexpected request"));
             return;
         }
-        let (fingerprint, allow_in_scope, decisions, summary) = self.inspect(kind, params);
+        let (fingerprint, allow_in_scope, decisions, shown) = self.inspect(kind, params);
         if let Some(existing) = self.rpc_to_deck.get(&rpc).cloned() {
             // 再送でカードを増やさない。同じ ID に別の内容の要求は断る。
             let same = self
@@ -1577,9 +1577,10 @@ impl CodexSession {
                     .and_then(Value::as_str)
                     .map(String::from),
                 accept_available: decisions.iter().any(|d| d == "accept"),
+                reason: given(params, "reason").cloned(),
             }),
         };
-        self.open_card(binding, kind, summary, now, out);
+        self.open_card(binding, kind, shown, now, out);
     }
 
     /// 束縛を登録し、判断待ち（カード）を開く。出し直しにも使う。
@@ -1587,7 +1588,7 @@ impl CodexSession {
         &mut self,
         binding: PendingBinding,
         kind: ApprovalMethod,
-        summary: String,
+        shown: CardText,
         now: Timestamp,
         out: &mut SessionOutput,
     ) {
@@ -1633,8 +1634,8 @@ impl CodexSession {
                 tool_name: tool.to_string(),
                 tool_use_id: None,
                 block_id: None,
-                input_preview: summary,
-                truncation: None,
+                input_preview: shown.text,
+                truncation: shown.truncation,
                 blocked_path: None,
                 approval: Some(approval),
             }),
@@ -1658,8 +1659,12 @@ impl CodexSession {
         self.refresh(now, out);
     }
 
-    /// 要求を検査して (指紋, 許可境界内の単発か, 使える決定, 表示用の要約) を返す。
-    fn inspect(&self, kind: ApprovalMethod, params: &Value) -> (String, bool, Vec<String>, String) {
+    /// 要求を検査して (指紋, 許可境界内の単発か, 使える決定, カードの文) を返す。
+    fn inspect(
+        &self,
+        kind: ApprovalMethod,
+        params: &Value,
+    ) -> (String, bool, Vec<String>, CardText) {
         let decisions: Vec<String> =
             match params.get("availableDecisions").and_then(Value::as_array) {
                 // `acceptForSession` や amendment のオブジェクトは割り当てない（文字列の accept/decline/cancel だけ）。
@@ -1671,16 +1676,14 @@ impl CodexSession {
                     .collect(),
                 None => DEFAULT_DECISIONS.map(String::from).to_vec(),
             };
+        let reason = given(params, "reason");
         match kind {
             ApprovalMethod::CommandExecution => {
                 let command = params.get("command").and_then(Value::as_str).unwrap_or("");
                 let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("");
-                let network = params
-                    .get("networkApprovalContext")
-                    .is_some_and(|v| !v.is_null());
+                let network = given(params, "networkApprovalContext").is_some();
                 // sandbox の追加の権限。カードに出していないので、許可できない。
-                let extra = params.get("additionalPermissions");
-                let extra = extra.filter(|v| !v.is_null()).map(Value::to_string);
+                let extra = given(params, "additionalPermissions").map(Value::to_string);
                 let ok = !command.is_empty()
                     && !cwd.is_empty()
                     && !network
@@ -1688,10 +1691,11 @@ impl CodexSession {
                     && inside(&self.cwd, cwd);
                 let extra = extra.unwrap_or_default();
                 // 端末への書き込みなど、コマンドの実行でないもの。カードでは見分けられないので、許可できない。
-                let kind = params.get("kind").filter(|v| !v.is_null());
-                let kind = kind.filter(|v| **v != "command").map(Value::to_string);
+                let kind = given(params, "kind").filter(|v| **v != "command");
+                let kind = kind.map(Value::to_string);
                 let ok = ok && kind.is_none();
                 let kind = kind.unwrap_or_default();
+                let shown = CardText::new(Some(cwd), reason, command);
                 (
                     fingerprint(&[
                         "command",
@@ -1700,24 +1704,30 @@ impl CodexSession {
                         if network { "net" } else { "" },
                         &extra,
                         &kind,
+                        &reason.map(Value::to_string).unwrap_or_default(),
                     ]),
-                    ok,
+                    ok && shown.complete(),
                     decisions,
-                    format!("{command}\n(cwd: {cwd})"),
+                    shown,
                 )
             }
             ApprovalMethod::FileChange => {
                 let item = params.get("itemId").and_then(Value::as_str).unwrap_or("");
                 let grant = params.get("grantRoot").and_then(Value::as_str);
-                let (fingerprint, ok, summary) = self.file_change_view(item, grant);
-                (fingerprint, ok, decisions, summary)
+                let (fingerprint, ok, shown) = self.file_change_view(item, grant, reason);
+                (fingerprint, ok, decisions, shown)
             }
         }
     }
 
-    /// パッチ承認の (指紋, 許可境界内か, 表示用の要約)。変更を全件型検査し、元・移動先・内容を同じ指紋に束縛する。
+    /// パッチ承認の (指紋, 許可境界内か, カードの文)。変更を全件型検査し、元・移動先・内容を同じ指紋に束縛する。
     /// 1件でも欠落・不明・空 diff・範囲外があれば、一括で許可しない。
-    fn file_change_view(&self, item: &str, grant: Option<&str>) -> (String, bool, String) {
+    fn file_change_view(
+        &self,
+        item: &str,
+        grant: Option<&str>,
+        reason: Option<&Value>,
+    ) -> (String, bool, CardText) {
         let changes = self.file_items.get(item).cloned().unwrap_or_default();
         let root_ok = grant.is_none_or(|root| inside(&self.cwd, root));
         let ok = PATCH_ALLOW_SUPPORTED && changes_in_scope(&changes, root_ok);
@@ -1726,8 +1736,11 @@ impl CodexSession {
             parts.push(&change.digest);
         }
         parts.push(grant.unwrap_or(""));
-        let summary: Vec<String> = changes.iter().map(FileChange::label).collect();
-        (fingerprint(&parts), ok, summary.join("\n"))
+        let why = reason.map(Value::to_string).unwrap_or_default();
+        parts.push(&why);
+        let files: Vec<String> = changes.iter().map(FileChange::label).collect();
+        let shown = CardText::new(None, reason, &files.join("\n"));
+        (fingerprint(&parts), ok && shown.complete(), shown)
     }
 
     /// item の変更一覧を（再）登録する。内容が変わったら、その item に束縛された保留中の承認を失効し、
@@ -1780,8 +1793,8 @@ impl CodexSession {
             let Some(reopen) = self.bindings.reopen_of(&request_id) else {
                 continue;
             };
-            let (fingerprint, ok, summary) =
-                self.file_change_view(item, reopen.grant_root.as_deref());
+            let (fingerprint, ok, shown) =
+                self.file_change_view(item, reopen.grant_root.as_deref(), reopen.reason.as_ref());
             if self.bindings.fingerprint_of(&request_id).as_deref() == Some(fingerprint.as_str()) {
                 continue; // 内容が同じなら、旧承認のまま。
             }
@@ -1795,7 +1808,7 @@ impl CodexSession {
                 allow_in_scope: ok && reopen.accept_available,
                 ..old
             };
-            self.open_card(binding, ApprovalMethod::FileChange, summary, now, out);
+            self.open_card(binding, ApprovalMethod::FileChange, shown, now, out);
         }
     }
 
@@ -1995,6 +2008,86 @@ fn finished(
             cost_usd: 0.0,
         },
     })
+}
+
+/// 要求の欄。ないものと null は同じに扱う。
+fn given<'a>(params: &'a Value, key: &str) -> Option<&'a Value> {
+    params.get(key).filter(|v| !v.is_null())
+}
+
+/// カードに出す本文（コマンド・ファイルの一覧）の長さの上限（文字）。超えた分は省き、許可できなくする。
+const CARD_BODY_CHARS: usize = 20_000;
+/// 本文の前に置く1行（場所・理由）の長さの上限（文字）。
+const CARD_LINE_CHARS: usize = 4_000;
+
+/// 確認のカードに出す文。
+struct CardText {
+    text: String,
+    truncation: Option<Truncation>,
+    /// 理由があるのに、読めない形だった。
+    unreadable: bool,
+}
+
+impl CardText {
+    /// 場所と理由は、本文の中の似た行と取り違えないよう、1行にして本文より前に置く。
+    /// 理由の欄の名前と形は、本物の Codex では確かめていない。文字列でなければ、読めない理由として扱う。
+    fn new(cwd: Option<&str>, reason: Option<&Value>, body: &str) -> Self {
+        let mut text = String::new();
+        let mut omitted = 0;
+        let mut line = |label: &str, value: &str| {
+            let value: String = value.chars().map(visible).collect();
+            let kept = keep(&value, CARD_LINE_CHARS);
+            omitted += value.len() - kept.len();
+            let more = if kept.len() < value.len() { "…" } else { "" };
+            text += &format!("({label}: {kept}{more})\n");
+        };
+        if let Some(cwd) = cwd {
+            line("cwd", cwd);
+        }
+        let unreadable = reason.is_some_and(|reason| !reason.is_string());
+        if unreadable {
+            line("理由", "Deck には読めない形で届いた");
+        } else if let Some(reason) = reason.and_then(Value::as_str)
+            && !reason.trim().is_empty()
+        {
+            line("理由", reason);
+        }
+        let kept = keep(body, CARD_BODY_CHARS);
+        omitted += body.len() - kept.len();
+        text += kept;
+        let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let truncation = (omitted > 0).then(|| Truncation {
+            shown_chars: number(text.chars().count()),
+            total_bytes: number(text.len() + omitted),
+        });
+        Self {
+            text,
+            truncation,
+            unreadable,
+        }
+    }
+
+    /// 許可の前に見るものが、全部出ているか。
+    fn complete(&self) -> bool {
+        self.truncation.is_none() && !self.unreadable
+    }
+}
+
+/// 改行などの制御文字を、見える形にする。
+fn visible(c: char) -> String {
+    if c.is_control() {
+        c.escape_default().to_string()
+    } else {
+        c.to_string()
+    }
+}
+
+/// `max` 文字までの頭の部分。空白の所で切る（鍵の途中で切ると、残りが鍵の形でなくなり、伏せられない）。
+fn keep(text: &str, max: usize) -> &str {
+    match text.char_indices().nth(max) {
+        None => text,
+        Some((end, _)) => &text[..text[..end].rfind(char::is_whitespace).unwrap_or(0)],
+    }
 }
 
 fn fingerprint(parts: &[&str]) -> String {

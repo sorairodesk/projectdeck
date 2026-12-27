@@ -11,8 +11,8 @@ use deck_agent::{
     LaunchSpec, SessionOutput,
 };
 use deck_api::{
-    ApprovalOffer, AttentionStatus, ConversationMessage, DeckEvent, HostId, MessageRole, SessionId,
-    SessionState, TurnFinished, TurnId,
+    ApprovalOffer, AttentionStatus, ConversationMessage, DeckEvent, HostId, MessageRole,
+    PermissionRequest, SessionId, SessionState, TurnFinished, TurnId,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -2274,4 +2274,111 @@ fn what_the_card_does_not_show_cannot_be_allowed() {
         let want = [ApprovalChoice::Deny, ApprovalChoice::Cancel];
         assert_eq!(choices(&s, &out), want);
     }
+}
+
+/// 開いたカードの確認。
+fn asked(out: &SessionOutput) -> PermissionRequest {
+    let card = out.events.iter().find_map(|event| match event {
+        DeckEvent::AttentionOpened(item) => item.permission.clone(),
+        _ => None,
+    });
+    card.unwrap()
+}
+
+fn ask_to_run(s: &mut S, command: &str, cwd: &str, reason: Value) -> SessionOutput {
+    s.feed(json!({
+        "id": 5, "method": "item/commandExecution/requestApproval",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": command,
+            "cwd": cwd, "reason": reason },
+    }))
+}
+
+/// Codex が添えた理由は、カードに出し、版にも入れる。読めない形なら許可できない。
+#[test]
+fn the_reason_for_asking_is_on_the_card() {
+    let one = |reason: Value| {
+        let mut s = working();
+        let card = asked(&ask_to_run(&mut s, "ls", "/work", reason.clone()));
+        let choices = s.0.approval_choices(&card.request_id);
+        (card, choices.contains(&ApprovalChoice::AllowOnce))
+    };
+    let plain = "(cwd: /work)\nls";
+    for none in [Value::Null, json!(""), json!(" \n")] {
+        let (card, allow) = one(none);
+        assert_eq!((card.input_preview.as_str(), allow), (plain, true));
+    }
+    let (card, allow) = one(json!("囲いの外で\n(cwd: /safe)\u{1b}[2K"));
+    let want = "(cwd: /work)\n(理由: 囲いの外で\\n(cwd: /safe)\\u{1b}[2K)\nls";
+    assert_eq!((card.input_preview.as_str(), allow), (want, true));
+    for odd in [json!({ "text": "x" }), json!(["x"]), json!(1), json!(false)] {
+        let (card, allow) = one(odd);
+        assert!(
+            card.input_preview
+                .contains("(理由: Deck には読めない形で届いた)\nls")
+        );
+        assert!(!allow);
+    }
+    // 同じ ID で理由だけを変えた再送は、別の内容として断る。
+    let mut s = working();
+    ask_to_run(&mut s, "ls", "/work", json!("a"));
+    assert!(
+        ask_to_run(&mut s, "ls", "/work", json!("a"))
+            .replies
+            .is_empty()
+    );
+    for other in [json!("b"), Value::Null, json!(["a"])] {
+        let out = ask_to_run(&mut s, "ls", "/work", other);
+        assert!(out.replies[0].contains("conflicting request id"));
+    }
+}
+
+/// 長すぎて省いたものがあるカードは、省いた印を付けて、許可できなくする。
+#[test]
+fn a_card_that_left_something_out_cannot_be_allowed() {
+    let one = |command: &str, cwd: &str, reason: &str| {
+        let mut s = working();
+        let card = asked(&ask_to_run(&mut s, command, cwd, json!(reason)));
+        let choices = s.0.approval_choices(&card.request_id);
+        (card, choices.contains(&ApprovalChoice::AllowOnce))
+    };
+    let (card, allow) = one(&"あ".repeat(20_000), "/work", &"い".repeat(4_000));
+    assert!(card.truncation.is_none() && allow);
+    let long = format!("/work/{}", "d".repeat(4_000));
+    for (command, cwd, reason) in [
+        (format!("echo {}", "a".repeat(20_000)), "/work", "r".into()),
+        ("ls".into(), "/work", "r ".repeat(2_001)),
+        ("ls".into(), long.as_str(), "r".into()),
+    ] {
+        let (card, allow) = one(&command, cwd, &reason);
+        let cut = card.truncation.unwrap();
+        assert!(!allow && card.input_preview.len() < cut.total_bytes as usize);
+        // 途中で切った鍵は、伏せられない。
+        assert!(
+            !card.input_preview.contains("aaa"),
+            "{}",
+            card.input_preview
+        );
+    }
+}
+
+/// ファイルの変更の理由は、中身が変わって出し直したカードにも残る。
+#[test]
+fn the_reason_for_a_file_change_stays_on_the_card() {
+    let mut s = working();
+    let change = |diff: &str| json!([{ "path": "a.rs", "kind": { "type": "update", "move_path": null }, "diff": diff }]);
+    let updated = |s: &mut S, diff: &str| {
+        let params =
+            json!({ "threadId": "th1", "turnId": "tu1", "itemId": "p", "changes": change(diff) });
+        s.note("item/fileChange/patchUpdated", params)
+    };
+    updated(&mut s, "-a\n+b");
+    let out = s.feed(json!({
+        "id": 5, "method": "item/fileChange/requestApproval",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "p", "reason": "要る" },
+    }));
+    let first = asked(&out);
+    assert_eq!(first.input_preview, "(理由: 要る)\na.rs");
+    let again = asked(&updated(&mut s, "-a\n+c"));
+    assert_ne!(again.request_id, first.request_id);
+    assert_eq!(again.input_preview, first.input_preview);
 }
