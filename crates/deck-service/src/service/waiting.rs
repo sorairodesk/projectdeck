@@ -79,23 +79,28 @@ impl Service {
     }
 
     /// bot の会話のログインの枠が、そのモデルで切れていると分かっているか。戻る時刻を過ぎれば、戻ったかがまだ分からなくても
-    /// `false`。まだ会話がなければ、どのログインで動くか決まらないので `false`。
+    /// `false`。まだ会話がなければ `false`。
     pub(crate) fn dot_limited(&self, id: &CoordinatorId) -> bool {
-        let session = lock(&self.dots).get(id).and_then(|dot| dot.session());
-        let Some(session) = session else {
-            return false;
+        self.dot_phase(id).unwrap_or_else(|error| {
+            eprintln!(
+                "deck-service: {id} の利用枠が切れているか分からないので、知らせを待たせない: {}",
+                error.message
+            );
+            None
+        }).is_some_and(|phase| matches!(phase, LimitPhase::Open { .. }))
+    }
+
+    fn dot_phase(&self, id: &CoordinatorId) -> Result<Option<LimitPhase>, ApiError> {
+        let Some((session, next)) = self.dot_next_run(id)? else {
+            return Ok(None);
         };
-        let session = self.find_session(&lock(&self.inner), &session);
-        match session.and_then(|session| self.limit_phase(&session)) {
-            Ok((_, phase)) => matches!(phase, LimitPhase::Open { .. }),
-            Err(error) => {
-                eprintln!(
-                    "deck-service: {id} の利用枠が切れているか分からないので、知らせを待たせない: {}",
-                    error.message
-                );
-                false
-            }
+        let mut session = self.find_session(&lock(&self.inner), &session)?;
+        // 設定を替えても、止まった会話の記録は前のモデルのまま残る。
+        if let Some((model, host)) = next {
+            session.model = Some(model);
+            session.host = host;
         }
+        Ok(Some(self.limit_phase(&session)?.1))
     }
 
     /// 順番待ちに、相手の手が空いても渡せる発言がなければ、そのわけ。空なら `None`。

@@ -24,7 +24,7 @@ use crate::limit_resume::{
     stop_in, switch, two_issues,
 };
 use crate::send_queue::marks::mark;
-use crate::waiting::dot_queue;
+use crate::waiting::{dot_queue, waits_again};
 
 /// Deck が送る文の全部にある言葉。
 const DECK: &str = "Deck";
@@ -771,8 +771,13 @@ async fn a_notice_to_the_limited_bot_also_asks_to_go_on() {
     ]);
     assert_eq!(states(&h).await, [LimitStopState::Waiting]);
     h.advance(3_600 + 20);
+    waits_again(&h);
     fail(&h, &worker, "w1");
     look(&h);
+    // 自分も枠が戻るのを待つ会話でも、順番待ちのわけが付いたら配り直す。
+    let rev = h.state().await.rev;
+    waits_again(&h);
+    assert!(h.state().await.rev > rev);
     let too = "途中だったことの続きも進めて";
     let both = |h: &Harness| {
         let sent = h.sent().into_iter();

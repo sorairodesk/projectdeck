@@ -374,9 +374,9 @@ pub fn queue_note(
             paused_queue_note(Some(PausedHold::RepoProtected), waiting)
         }
         (_, Some(hold)) => paused_queue_note(hold, waiting),
-        (Some(WaitHold::BotStopped), None) => "bot を再開したら、古い順に1つずつ渡します。".into(),
+        (Some(WaitHold::BotStopped), None) => "bot を再開したら、渡せるものから順に、1つずつ渡します。".into(),
         (Some(WaitHold::RepoProtected), None) => {
-            "リポジトリの保護を解いたら、古い順に1つずつ渡します。保護は「bot の一時停止」の欄で解けます。".into()
+            "リポジトリの保護を解いたら、渡せるものから順に、1つずつ渡します。保護は「bot の一時停止」の欄で解けます。".into()
         }
         (None, None) if stuck => {
             "相手がもう受け取れないので、この文は渡せません。取り消してください。".into()

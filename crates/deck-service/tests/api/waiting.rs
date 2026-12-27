@@ -42,7 +42,7 @@ fn protect(h: &Harness, session: &SessionId) {
     cancel_bot_pause(h);
 }
 
-fn waits_again(h: &Harness) {
+pub(crate) fn waits_again(h: &Harness) {
     h.service.show_waits_again().unwrap();
 }
 
@@ -279,6 +279,15 @@ async fn idle_bot() -> (Harness, SessionId, CoordinatorSendOutcome) {
     (h, work, sent)
 }
 
+/// bot のプロセスが `model` で動いていた記録。止まったあとも残る。
+fn bot_ran(h: &Harness, id: &SessionId, model: &str) {
+    let DeckEvent::SessionUpdated(mut own) = bot_in(id, SessionState::Idle) else {
+        unreachable!()
+    };
+    own.model = Some(model.into());
+    h.emit(vec![DeckEvent::SessionUpdated(own)]);
+}
+
 fn bot_in(id: &SessionId, state: SessionState) -> DeckEvent {
     let mut own = session(&id.0, state);
     own.role = Some(SessionRole::Coordinator);
@@ -368,7 +377,8 @@ async fn notices_wait_until_the_limit_of_the_bot_is_back() {
 /// bot の会話が使わないアカウントとモデルの枠では、待たない。
 #[tokio::test]
 async fn notices_do_not_wait_for_a_limit_the_bot_does_not_use() {
-    let (h, work, _sent) = idle_bot().await;
+    let (h, work, sent) = idle_bot().await;
+    bot_ran(&h, &sent.session, "claude-opus-x");
     bot_limit(&h, RateLimitKind::Haiku, true);
     let hit = crate::limit_move::limit(&h, RateLimitKind::Session, 3_600);
     let here = HostId(HERE.into());
@@ -376,6 +386,38 @@ async fn notices_do_not_wait_for_a_limit_the_bot_does_not_use() {
         .note_claude_account_limit(Some("team"), &here, hit);
     work_ends(&h, &work, "t1");
     assert_eq!(notices(&h), 1, "{:?}", h.sent());
+}
+
+/// モデルごとの枠は、プロセスが動いている間はそのモデルで、止まっていれば次に起こすモデルで見る。利用者が bot の
+/// モデルを替えたら、前のモデルの枠が戻るのを待たない。
+#[tokio::test]
+async fn notices_wait_for_the_limit_of_the_model_the_bot_runs_next() {
+    for (parked, chosen, waits) in [
+        (false, "sonnet", true),
+        (true, "sonnet", false),
+        (true, "opus", true),
+    ] {
+        let (h, work, sent) = idle_bot().await;
+        let id = &sent.session;
+        bot_ran(&h, id, "claude-opus-x");
+        bot_limit(&h, RateLimitKind::Opus, true);
+        let target = SettingsTarget::Session(id.clone());
+        h.set(target, Some(chosen), None, "model").await;
+        if parked {
+            h.runtime.0.lock().unwrap().fake.parked.push(id.clone());
+        }
+        work_ends(&h, &work, "t1");
+        let case = format!("{parked} {chosen}");
+        assert_eq!(notices(&h), usize::from(!waits), "{case}");
+        let held = waits.then_some(WaitHold::UsageLimit);
+        assert_eq!(dot_queue(&h).await.hold, held, "{case}");
+        // 替えたあとに止まっても、待っていた分が渡る。
+        if !parked {
+            h.runtime.0.lock().unwrap().fake.parked.push(id.clone());
+            h.advance(10);
+            assert_eq!(notices(&h), 1, "{case}");
+        }
+    }
 }
 
 /// 保護も重なっていれば、利用者が解ける保護のほうを言う。
