@@ -554,6 +554,17 @@ impl DotWorkers {
         dropped
     }
 
+    /// 手すきで止まった `session` のことを、もう dot に知らせない。残っていたら `true`。
+    pub(super) fn drop_stopped_idle(&mut self, session: &SessionId) -> bool {
+        let before = self.stopped_idle.len();
+        self.stopped_idle.retain(|s| s != session);
+        let dropped = self.stopped_idle.len() != before;
+        if dropped {
+            self.save_interrupted();
+        }
+        dropped
+    }
+
     /// 止まったことを、まだ dot に知らせていないセッションか。
     pub(crate) fn is_recorded(&self, session: &SessionId) -> bool {
         self.interrupted.contains(session)
@@ -733,23 +744,28 @@ impl DotWorkers {
         }
     }
 
-    /// PR `number` の merge を、作業の前に決めたことか確かめた食い違いのある worker について初めて
-    /// 見たなら、知らせ済みにして、知らせる dot と作業の前の確認の記録を返す。
-    pub(crate) fn take_converge(
-        &mut self,
+    /// PR `number` の merge を、作業の前に決めたことか確かめた食い違いのある worker について、まだ知らせていなければ、
+    /// 知らせる dot と作業の前の確認の記録を返す。知らせたら [`Self::mark_converged`] を呼ぶ。
+    pub(crate) fn converge_of(
+        &self,
         session: &SessionId,
         number: u32,
     ) -> Option<(CoordinatorId, BeforeWork)> {
-        let entry = self.workers.iter_mut().find(|w| &w.session == session)?;
-        if !entry.before().to_check() || entry.converged.contains(&number) {
-            return None;
+        let entry = self.workers.iter().find(|w| &w.session == session)?;
+        let told = !entry.before().to_check() || entry.converged.contains(&number);
+        (!told).then(|| (entry.dot.clone(), entry.before()))
+    }
+
+    /// PR `number` の merge の確かめを、`sessions` の分は知らせ済みにする。
+    pub(crate) fn mark_converged(&mut self, sessions: &[SessionId], number: u32) {
+        for worker in &mut self.workers {
+            if sessions.contains(&worker.session) && !worker.converged.contains(&number) {
+                worker.converged.push(number);
+            }
         }
-        entry.converged.push(number);
-        let found = (entry.dot.clone(), entry.before());
         if let Err(error) = self.save() {
             eprintln!("deck-service: worker の対応を保存できない: {error}");
         }
-        Some(found)
     }
 
     pub(crate) fn dot_of(&self, session: &SessionId) -> Option<CoordinatorId> {
@@ -875,6 +891,15 @@ fn role_name(role: MessageRole) -> &'static str {
         MessageRole::Assistant => "assistant",
         MessageRole::System => "system",
     }
+}
+
+/// 作業の終わりの確かめ（converge）の知らせ1通。
+pub(super) struct ConvergeNotice {
+    pub(super) dot: CoordinatorId,
+    pub(super) text: String,
+    /// この知らせで確かめる作業のセッションと、merge された PR の番号。
+    sessions: Vec<SessionId>,
+    number: u32,
 }
 
 impl Service {
@@ -1070,6 +1095,24 @@ impl Service {
             if idle && self.kept_message_waits(&session) {
                 lock(&self.dot_workers).record_interrupted(vec![], vec![session]);
                 continue;
+            }
+            // 止まったターンの間に、利用者が採用を取り消していた（#2162）。読めなければ、次の回に見直す。
+            if !idle && let Some(state) = &state {
+                match self.cancelled_in_turn(state, &session) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let why = reason::WITHDRAWN;
+                        self.record_restart_handling(&session, RestartAction::Left, why);
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "deck-service: {session} の作業を今も採用しているか分からない: {error}"
+                        );
+                        lock(&self.dot_workers).record_interrupted(vec![session], vec![]);
+                        continue;
+                    }
+                }
             }
             let Some(dot) = dot else {
                 // 知らせる先のない、Deck が自動で始めた作業は、ターンの途中だったときだけ黙って続きを頼む。
@@ -1345,34 +1388,48 @@ impl Service {
     }
 
     /// PR `pr` が merge されたときの、作業の終わりの確かめ（converge、#95）の知らせ。作業の前に決めたことか
-    /// 確かめた食い違いのある worker だけに、PR ごとに1回送る（返した時点で知らせ済みにする）。merge された
+    /// 確かめた食い違いのある worker だけに、PR ごとに1回送る（残せたら [`Self::mark_converged`]）。merge された
     /// PR でなければ空。PR の節目を見る `merge_queue/notices.rs` が、その PR の merge を初めて見たときに呼ぶ。
     pub(super) fn converge_notices(
         &self,
         state: &StoredState,
         pr: &GitHubItem,
-    ) -> Vec<(CoordinatorId, String)> {
-        works_of_pr(state, pr)
-            .filter(|work| {
-                state.works.iter().any(|w| {
-                    &w.work == *work && w.pr.as_ref().is_some_and(|p| p.state == PrState::Merged)
-                })
+    ) -> Vec<ConvergeNotice> {
+        let merged = works_of_pr(state, pr).filter(|work| {
+            state.works.iter().any(|w| {
+                &w.work == *work && w.pr.as_ref().is_some_and(|p| p.state == PrState::Merged)
             })
-            .flat_map(|work| self.converge_work(state, work, pr.number().0))
-            .collect()
+        });
+        let mut notices = Vec::new();
+        for work in merged {
+            let more = self.converge_work(state, work, pr.number().0, &notices);
+            notices.extend(more);
+        }
+        notices
     }
 
+    /// [`Self::converge_notices`] の知らせを残せたので、知らせ済みにする。`dot_workers` を持たずに呼ぶ。
+    pub(super) fn mark_converged(&self, told: &[ConvergeNotice]) {
+        for notice in told {
+            lock(&self.dot_workers).mark_converged(&notice.sessions, notice.number);
+        }
+    }
+
+    /// `work` の分の [`Self::converge_notices`]。同じ PR のほかの作業にも紐づいていて、もう `told` に入ったセッションは
+    /// 除く。
     fn converge_work(
         &self,
         state: &StoredState,
         work: &WorkRef,
         number: u32,
-    ) -> Vec<(CoordinatorId, String)> {
+        told: &[ConvergeNotice],
+    ) -> Vec<ConvergeNotice> {
         let sessions: Vec<&SessionId> = state
             .bindings
             .iter()
             .filter(|b| matches!(&b.target, BindingTarget::Work(w) if w == work))
             .map(|b| &b.session)
+            .filter(|session| !told.iter().any(|notice| notice.sessions.contains(session)))
             .collect();
         // 同じ作業を始め直したセッションが複数あっても、dot ごとに1通にまとめる。
         let mut found: Vec<(CoordinatorId, Vec<SessionId>, BeforeWork)> = Vec::new();
@@ -1384,7 +1441,7 @@ impl Service {
             if !lock(&self.dots).contains_key(&dot) {
                 continue;
             }
-            let Some((dot, before)) = lock(&self.dot_workers).take_converge(session, number) else {
+            let Some((dot, before)) = lock(&self.dot_workers).converge_of(session, number) else {
                 continue;
             };
             match found.iter_mut().find(|(d, _, _)| d == &dot) {
@@ -1402,7 +1459,7 @@ impl Service {
         found
             .into_iter()
             .map(|(dot, sessions, before)| {
-                let sessions: Vec<&str> = sessions.iter().map(|s| s.0.as_str()).collect();
+                let ids: Vec<&str> = sessions.iter().map(|s| s.0.as_str()).collect();
                 let text = format!(
                     "{WORKER_NOTICE}企画 {} の作業 {}/{}#{} の PR #{} が merge されました（作業セッション ID {}）。\
                      作業の終わりの確かめとして、deck_work で Issue と PR の本文・変更ファイルを読み、Issue の\
@@ -1418,10 +1475,15 @@ impl Service {
                     work.repo.name,
                     work.issue.0,
                     number,
-                    sessions.join("、"),
+                    ids.join("、"),
                     before_sections(&before)
                 );
-                (dot, text)
+                ConvergeNotice {
+                    dot,
+                    text,
+                    sessions,
+                    number,
+                }
             })
             .collect()
     }
@@ -1727,22 +1789,25 @@ mod tests {
         };
         workers.record_decided(&b, principles_only, None);
         // 決めたことのない worker と、worker でないセッションは知らせない。
-        assert_eq!(workers.take_converge(&b, 7), None);
-        assert_eq!(workers.take_converge(&SessionId("x".into()), 7), None);
+        assert_eq!(workers.converge_of(&b, 7), None);
+        assert_eq!(workers.converge_of(&SessionId("x".into()), 7), None);
         // 同じセッションを覚え直しても、決めたことは残る。
         workers.assign(&a, &dot("p1"));
-        let (to, found) = workers.take_converge(&a, 7).unwrap();
+        let (to, found) = workers.converge_of(&a, 7).unwrap();
         assert_eq!(to, dot("p1"));
         assert_eq!(found, before);
-        assert_eq!(workers.take_converge(&a, 7), None);
+        // 残せるまでは、知らせ済みにしない。
+        assert!(workers.converge_of(&a, 7).is_some());
+        workers.mark_converged(std::slice::from_ref(&a), 7);
+        assert_eq!(workers.converge_of(&a, 7), None);
         // 始めた時点で作業に付いていた merge 済みの PR（前の段）は知らせない。
-        assert_eq!(workers.take_converge(&a, 3), None);
+        assert_eq!(workers.converge_of(&a, 3), None);
 
         // 再起動しても、知らせ済みの PR は知らせない。別の PR は知らせる。
-        let mut workers = DotWorkers::open(dir.path());
-        assert_eq!(workers.take_converge(&a, 7), None);
-        assert_eq!(workers.take_converge(&a, 8), Some((dot("p1"), before)));
-        assert_eq!(workers.take_converge(&b, 8), None);
+        let workers = DotWorkers::open(dir.path());
+        assert_eq!(workers.converge_of(&a, 7), None);
+        assert_eq!(workers.converge_of(&a, 8), Some((dot("p1"), before)));
+        assert_eq!(workers.converge_of(&b, 8), None);
     }
 
     #[test]

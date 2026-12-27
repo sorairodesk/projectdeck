@@ -749,7 +749,7 @@ public final class DeckModel {
     public func mergeNote(for item: AttentionItem) -> AttentionMerge.Note? {
         guard let group = AttentionMerge.group(of: item.id, in: mergeGroups) else { return nil }
         let others = group.others(item.id).compactMap { id in state?.attention.first { $0.id == id } }
-        return AttentionMerge.Note(item: item, reason: group.reason, others: others)
+        return AttentionMerge.Note(item: item, reason: group.reason, others: others) { state?.origin(of: $0) }
     }
 
     /// 似た判断待ちの候補から外す。この端末の、アプリを開いているあいだだけ覚える（サービスには送らない）。
@@ -912,7 +912,7 @@ public final class DeckModel {
         case sent
         /// つながるのを待っている（または前の文の後ろで待っている）。
         case waiting
-        /// 断られた（または同じ送り先の前の文が断られて止まっている）。
+        /// 断られたか、届いたか分からない（または同じ送り先の前の文がそうなって止まっている）。
         case refused
     }
 
@@ -941,6 +941,8 @@ public final class DeckModel {
                 return false
             case .refused(let reason):
                 outbox.fail(next.key, reason: reason)
+            case .unconfirmed(let reason):
+                outbox.fail(next.key, reason: reason, unconfirmed: true)
             }
             outboxStore?.save(outbox)
         }
@@ -950,6 +952,14 @@ public final class DeckModel {
     /// 断られて止めた送り先を、同じ鍵で今すぐ送り直す。
     public func retryOutbox(_ target: OutboxTarget) async {
         outbox.retry(target)
+        outboxStore?.save(outbox)
+        await sendOutbox()
+    }
+
+    /// 届いたか分からない文を、届いていたと見て外し、残りを送る（#1639）。
+    public func takeUnconfirmed(_ target: OutboxTarget) async {
+        guard let key = outbox.unconfirmed(target) else { return }
+        outbox.sent(key)
         outboxStore?.save(outbox)
         await sendOutbox()
     }

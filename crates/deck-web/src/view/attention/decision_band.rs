@@ -19,7 +19,6 @@ use leptos::prelude::*;
 
 use crate::answer::renotified::{Renotified, pin_first, renotified, renotified_text};
 use crate::answer::{band_fields, budget_line, held_line, row_key};
-use crate::cards;
 use crate::client;
 use crate::route;
 use crate::sort::SmallSort;
@@ -28,6 +27,7 @@ use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::small::{For, Show, effect, follow, memo, spawn_local};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::{now, utc_offset_secs};
+use crate::{attention_merge, cards};
 
 use super::display;
 
@@ -56,7 +56,7 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
                 snoozing::shown(s)
                     .into_iter()
                     .map(|item| Row {
-                        origin: cards::attention_origin(s, item),
+                        origin: attention_merge::origin(s, item),
                         pinned: seen.contains_key(&item.id),
                         item: item.clone(),
                     })

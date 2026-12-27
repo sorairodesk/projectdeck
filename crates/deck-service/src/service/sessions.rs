@@ -1219,12 +1219,14 @@ impl Service {
         self.push_dot_result(&dot, self.repos_of_session(id), text);
     }
 
-    /// 持っているプロセスがないセッション（終わったもの、前の実行が持っていた未確認のもの）を
-    /// 閉じる要求は、成功として今の状態を返す。
+    /// 会話を閉じる。もう終わっていれば、成功として今の状態を返す。前の実行のもののまま残ったもの（`Unknown`）は、
+    /// もう続けないものとして `Done` にする。まだ閉じられなければ、わけを返して断る（#1202）。
     pub fn close_session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
         let mut runtime = lock(&self.runtime);
         self.pump_locked(runtime.as_mut());
         let session = self.owned_session(id)?;
+        // 断るなら、続きの頼みを外す前に断る。
+        let left = self.may_close_left(runtime.as_ref(), &session)?;
         // 閉じて終わる会話を、続きを頼むために残さない（#1237）。
         self.forget_paused(id);
         self.cancel_limit_move(id);
@@ -1239,7 +1241,12 @@ impl Service {
         if !matches!(closed, Err(AgentError::NotReaped)) {
             self.not_closing(id);
         }
-        let left = match closed {
+        let waiting = match closed {
+            // 自分で終わったプロセスの後始末だけが残っていれば、`Ok` で返り、終わりの出来事は出ない。
+            Ok(()) | Err(AgentError::NotOwned(_)) if left => {
+                self.close_left(id)?;
+                None
+            }
             Err(AgentError::NotOwned(_))
                 if is_ended(session.state) || session.state == SessionState::Unknown =>
             {
@@ -1254,8 +1261,13 @@ impl Service {
         };
         // 再起動で出し直した再開の判断待ちと、続きの頼みは、もう要らない。閉じている間に止まったものも外す。
         self.forget_paused(id);
+        // 知らせると、もう続けられない会話を「頼めば再開する」と案内する（#1202）。
+        if lock(&self.dot_workers).drop_stopped_idle(id) {
+            let why = super::restart_record::reason::USER_CLOSED;
+            self.record_restart_handling(id, RestartAction::Left, why);
+        }
         self.user_moved(id)?;
-        left.map_or_else(|| self.session(id), Err)
+        waiting.map_or_else(|| self.session(id), Err)
     }
 
     pub fn add_binding(&self, request: BindingRequest) -> Result<WorkBinding, ApiError> {

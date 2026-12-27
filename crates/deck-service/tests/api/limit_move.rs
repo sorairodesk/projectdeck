@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use crate::common::*;
 use crate::limit_resume::{move_to, show_pr, start_issue, two_issues};
+use crate::send_queue::marks::put;
 use deck_agent::{
-    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RateLimitKind,
-    RateLimitSource, StartedBy,
+    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, PauseView, RateLimit,
+    RateLimitKind, RateLimitSource, StartedBy,
 };
 use deck_service::ClaudeAccounts;
-use deck_store::BotControlStore;
+use deck_store::{BotControlStore, MessageQueue, SendQueueStore};
 
 /// 名前のあるアカウントは、フォルダがあってログイン済み（`team` だけは、答えを決められる）。
 pub(crate) struct Login(pub(crate) LoginState);
@@ -486,6 +487,11 @@ async fn a_waiting_move_survives_a_restart() {
     drop((h, app));
 
     let h = open();
+    // 閉じるのを断られても、次のアカウントで続けるのはやめない（#1202）。
+    let mut store = deck_store::SqliteStore::open(location.clone()).unwrap();
+    let waiting = put(&mut store, &first, MessageQueue::User, "u");
+    assert!(h.service.close_session(&first).is_err());
+    assert!(store.remove_queued_message(&waiting.id).unwrap());
     show_pr(&h, 1, 7, PrState::Merged);
     // 枠切れの記録は、選んだ対応の隣に残す。この試験では残していないので入れ直す。
     let here = HostId(HERE.into());
@@ -497,7 +503,6 @@ async fn a_waiting_move_survives_a_restart() {
     assert_eq!(starts(&h).len(), 1);
     assert_eq!(account_of(&last_start(&h)), "default");
     // 移した先の会話も、bot の会話と分かるように、起動元を残す（#1455）。
-    let store = deck_store::SqliteStore::open(location.clone()).unwrap();
     let table = deck_store::BotTable::SessionOrigins;
     let row = store.bot_doc(table, &last_session(&h).0).unwrap().unwrap();
     let row: serde_json::Value = serde_json::from_str(&row).unwrap();
@@ -1094,6 +1099,53 @@ async fn an_interrupt_cancels_the_move() {
     }
 }
 
+/// 利用者か bot が中断したのとすれ違いに、ターンが枠切れで終わったときも、次のアカウントへ回さず、枠が戻っても続けない
+/// （#1797）。だれかが発言して進めたあとの枠切れは、今までどおり続ける。
+#[tokio::test]
+async fn an_interrupt_that_crosses_the_limit_stops_the_work() {
+    for order in [TEAM_FIRST, r#"["default"]"#] {
+        let (h, app) = deck(order).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let first = started(&h, &app, 1, "opus").await;
+        let path = format!("/v2/sessions/{first}/interrupt");
+        let _: SessionResponse = read(h.post(&path, &serde_json::json!({})).await).await;
+        // 本物の実行環境は、中断を頼まれた会話に、次の発言まで残る印を付ける。
+        let view = PauseView {
+            stopped_by_other: true,
+            ..PauseView::default()
+        };
+        let views = |view: Option<PauseView>| {
+            let views = &mut h.runtime.0.lock().unwrap().fake.views;
+            match view {
+                Some(view) => views.insert(first.clone(), view),
+                None => views.remove(&first),
+            };
+        };
+        views(Some(view));
+        stop_by_limit(&h, &first, "t1");
+        assert!(!h.service.limit_moved(&first), "{order}");
+        assert_eq!(badge(&h, 1).await, None, "{order}");
+        own_turn_hits_the_limit(&h, &first);
+        for _ in 0..3 {
+            h.advance(3_660);
+            look(&h);
+        }
+        assert_eq!(starts(&h).len(), 1, "{order}: 止めたのに始まった");
+        assert!(h.sent().is_empty(), "{order}: {:?}", h.sent());
+        assert_eq!(told(&h, "失敗しました"), 0, "{order}");
+
+        say_to(&h, &first, "続けて", "m1").await;
+        views(None);
+        h.emit(vec![
+            in_state(&first, SessionState::Working),
+            said(&first, 58, MessageRole::User, "続けて"),
+        ]);
+        stop_by_limit(&h, &first, "t2");
+        assert_eq!(h.service.limit_moved(&first), order == TEAM_FIRST);
+        assert!(badge(&h, 1).await.is_some(), "{order}: 続きを待つ");
+    }
+}
+
 /// 中断しても、bot が頼み直して待っている分は、ふつうの頼みとして残る（#1720）。
 #[tokio::test]
 async fn an_interrupt_leaves_the_start_asked_again() {
@@ -1413,8 +1465,133 @@ async fn an_ask_that_failed_while_waiting_is_handed_over() {
         assert_eq!(starts(&h).len(), 2);
         let prompt = last_start(&h).prompt.unwrap();
         assert_eq!(prompt.matches("待つ間の頼み").count(), 1, "{prompt}");
-        assert_eq!(prompt.contains("前からの頼み"), !again, "{prompt}");
+        // 枠切れを起こした頼みは、頼み直しにも添える（#1581）。
+        assert_eq!(prompt.matches("前からの頼み").count(), 1, "{prompt}");
         assert_eq!(closes(&h), [first]);
+    }
+}
+
+/// dot が頼み直した指示にも、枠切れを起こした、いちばん新しい頼みを添える（#1581）。済んだかは記録から分からない
+/// ので、確かめるよう頼む。最初の指示しかなければ、何も添えない。
+#[tokio::test]
+async fn the_ask_that_hit_the_limit_goes_with_the_start_asked_again() {
+    for (asked, waits) in [(false, false), (true, false), (true, true)] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        let first = started(&h, &app, 1, "opus").await;
+        if asked {
+            h.emit(vec![
+                said(&first, 101, MessageRole::User, "古い頼み"),
+                said(&first, 102, MessageRole::User, "CI も直して"),
+                said(&first, 103, MessageRole::Assistant, FULL),
+            ]);
+        }
+        h.advance(60);
+        stop_by_limit(&h, &first, "t1");
+        if waits {
+            let here = HostId(HERE.into());
+            let short = limit(&h, RateLimitKind::Session, 60);
+            h.service.note_claude_account_limit(None, &here, short);
+        }
+        let done = ask_start(&h, &app, 1, "sonnet").await;
+        assert_eq!(done["status"], if waits { "waiting" } else { "done" });
+        h.advance(180);
+        look(&h);
+        assert_eq!(starts(&h).len(), 2);
+        let prompt = last_start(&h).prompt.unwrap();
+        assert_eq!(prompt.contains("--- 頼み 1 ---\nCI も直して"), asked);
+        assert_eq!(prompt.contains("済んだかを確かめて"), asked, "{prompt}");
+        assert_eq!(prompt.contains("［前の会話"), asked, "{prompt}");
+        assert!(!prompt.contains("古い頼み"), "{prompt}");
+        assert_eq!(closes(&h), [first]);
+    }
+}
+
+/// 控えたのが次のアカウントの会話に渡す全部の頼みでも、dot が頼み直した指示には、いちばん新しい頼みだけを添える
+/// （#1581）。
+#[tokio::test]
+async fn what_was_read_for_the_move_is_not_used_for_the_start_asked_again() {
+    let (h, app) = deck_with(TEAM_FIRST, 1, None).await;
+    let first = started(&h, &app, 1, "opus").await;
+    h.emit(vec![
+        said(&first, 101, MessageRole::User, "古い頼み"),
+        said(&first, 102, MessageRole::User, "CI も直して"),
+    ]);
+    h.advance(60);
+    let other = SessionId("other".into());
+    h.emit(vec![in_state(&other, SessionState::Working)]);
+    stop_by_limit(&h, &first, "t1");
+    look(&h);
+    assert_eq!(starts(&h).len(), 1, "枠が空くまで始めない");
+    h.emit(vec![in_state(&other, SessionState::Done)]);
+    let done = ask_start(&h, &app, 1, "sonnet").await;
+    assert_eq!(done["status"], "done", "{done}");
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(prompt.contains("--- 頼み 1 ---\nCI も直して"), "{prompt}");
+    assert!(!prompt.contains("古い頼み"), "{prompt}");
+}
+
+/// 止まる直前の頼みが見つからないほど会話が長ければ、頼み直した指示に、そのことを書く（#1581）。
+#[tokio::test]
+async fn a_start_asked_again_says_when_the_last_ask_was_not_found() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = started(&h, &app, 1, "opus").await;
+    let mut events = vec![said(&first, 100, MessageRole::User, "CI も直して")];
+    events.extend((101..4_200).map(|seq| said(&first, seq, MessageRole::Assistant, "作業")));
+    h.emit(events);
+    h.advance(60);
+    stop_by_limit(&h, &first, "t1");
+    let done = ask_start(&h, &app, 1, "sonnet").await;
+    assert_eq!(done["status"], "done", "{done}");
+    let prompt = last_start(&h).prompt.unwrap();
+    assert!(
+        prompt.contains("止まる直前の頼みを見つけられませんでした"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("CI も直して") && !prompt.contains("省きました"));
+}
+
+/// 始められずに待つ間は、見回りのたびに止まった会話の記録を読み直さない。Track の題は、変われば渡す指示も変わる。
+/// 読めなかったときのものは控えない（#1581）。
+#[tokio::test]
+async fn the_record_is_not_read_again_while_the_move_waits() {
+    for unreadable in [false, true] {
+        let store = MemoryStore::default();
+        let read_so_far = store.messages_read.clone();
+        let fails = store.fail_message_reads.clone();
+        let (h, app) = deck_over(store, TEAM_FIRST, 1, None).await;
+        let first = started(&h, &app, 1, "opus").await;
+        let mut events = vec![said(&first, 100, MessageRole::User, "表も直して")];
+        events.extend((101..700).map(|seq| said(&first, seq, MessageRole::Assistant, "作業")));
+        h.emit(events);
+        // ほかの作業が、1つしかない枠を使っている。
+        h.emit(vec![in_state(
+            &SessionId("other".into()),
+            SessionState::Working,
+        )]);
+        fails.store(unreadable, Ordering::SeqCst);
+        stop_by_limit(&h, &first, "t1");
+        look(&h);
+        fails.store(false, Ordering::SeqCst);
+        look(&h);
+        let before = read_so_far.load(Ordering::SeqCst);
+        look(&h);
+        let read = read_so_far.load(Ordering::SeqCst) - before;
+        assert!(read < 100, "{read}件を読み直した");
+        assert_eq!(starts(&h).len(), 1, "枠が空くまで始めない");
+
+        h.emit(vec![said(&first, 700, MessageRole::Assistant, "表の途中")]);
+        h.emit(vec![in_state(
+            &SessionId("other".into()),
+            SessionState::Done,
+        )]);
+        look(&h);
+        assert_eq!(starts(&h).len(), 2);
+        let prompt = last_start(&h).prompt.unwrap();
+        assert!(prompt.contains("--- 頼み 1 ---\n表も直して"), "{prompt}");
+        assert!(
+            prompt.contains("表の途中"),
+            "控えたあとの返答も渡す: {prompt}"
+        );
     }
 }
 

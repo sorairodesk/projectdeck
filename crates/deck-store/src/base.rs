@@ -892,6 +892,9 @@ pub trait AttentionPressureStore {
         &self,
         project: &deck_api::ProjectId,
     ) -> Result<Vec<PressureAudit>, StoreError>;
+    /// `before` より前に書いた応答の控えと監査を、全企画の分まとめて1つのトランザクションで消す。消した行の数を返す。
+    /// 設定・段の時刻・旧設定と、前の版が読む従来の `idempotency` の行には触らない。
+    fn prune_pressure(&mut self, before: Timestamp) -> Result<usize, StoreError>;
 }
 
 /// 1つのトランザクションで書くもの（[`DeckStore::write`]）。

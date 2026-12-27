@@ -216,6 +216,19 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/add-project.mjs target/a11y-web http://127.0.0.1:18775
+      # 回線が切れてつながり直したあとの、スレッドの読み直し（#925）を、中継を切ったりつないだりして見る（reconnect.mjs）。
+      - name: 切れてつながり直す
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18776 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18776/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/reconnect.mjs target/a11y-web http://127.0.0.1:18776
       - name: 画面の写真を記録に書き出す
         if: ${{ !cancelled() && inputs.print }}
         run: |
@@ -283,8 +296,10 @@ jobs:
       - name: 見本のサーバーのビルド
         run: cargo build -p deck-service --example dev_server --locked
       - name: 画面の本番と同じビルド
+        id: web
         run: crates/deck-web/build.sh target/startup-web
       - name: 測る道具の導入
+        id: tools
         working-directory: crates/deck-web/a11y-browser
         run: npm ci --no-audit --no-fund
       - name: 起動の速さを測る
@@ -310,6 +325,31 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/lazy.mjs target/startup-web http://127.0.0.1:18770
+      # 分けた部品を読めないとき（#943）を、読み込みを失敗させて見る（part-missing.mjs）。写真を残すので日本語の字体を
+      # 入れる。入らなくても、字が化けるのは写真だけなので検査は続ける。
+      - name: 分けた部品を読めないとき
+        if: ${{ !cancelled() && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends fonts-noto-cjk; } ||
+            echo "::warning::日本語の字体を入れられなかった（写真の字が化ける）"
+          target/debug/examples/dev_server --sample 127.0.0.1:18777 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18777/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/part-missing.mjs target/startup-web http://127.0.0.1:18777
+      - name: 読めないときの写真を記録に書き出す
+        if: ${{ !cancelled() && inputs.print }}
+        run: |
+          for file in crates/deck-web/a11y-browser/part-missing/*.png; do
+            echo "BEGIN $(basename "$file")"
+            base64 -w 0 "$file"
+            echo
+          done
       - name: 結果を保存
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -318,6 +358,7 @@ jobs:
           path: |
             crates/deck-web/a11y-browser/startup.txt
             crates/deck-web/a11y-browser/lazy.txt
+            crates/deck-web/a11y-browser/part-missing/
           if-no-files-found: ignore
 
   # develop で落ちたら、最後に緑だったあとに入った PR にコメントで知らせる（develop_ci.py の report）。

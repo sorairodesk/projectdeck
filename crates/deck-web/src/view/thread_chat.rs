@@ -10,11 +10,11 @@ use crate::base::ClientError;
 use crate::client;
 use crate::composer::DraftKey;
 use crate::day_break::{Dated, keyed, with_day_breaks};
-use crate::outbox::{Outbox, Pending};
+use crate::outbox::{Outbox, Pending, Unsent};
 use crate::sync::Shared;
 use crate::threads;
 use crate::unread::{self, Before};
-use crate::view::composer::{Composer, ComposerSlot, Draft};
+use crate::view::composer::{Composer, ComposerSlot, Draft, maybe_sent_note};
 use crate::view::day_break::DayBreak;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
@@ -23,7 +23,7 @@ use crate::view::saver::saver_signal;
 use crate::view::send_queue::{OutboxView, drain_outbox, drain_outbox_then, resume_on_connect};
 use crate::view::small::{For, Show, change_fn, click_fn, follow, memo};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
-use crate::view::thread_handoff::{ThreadHandoff, reconnects};
+use crate::view::thread_handoff::ThreadHandoff;
 use crate::view::time::{local_date, local_time};
 use crate::view::trace::SessionTraceView;
 use crate::view::unread::{break_before, earlier_if};
@@ -59,12 +59,11 @@ pub fn ThreadChat(
         let now = observed.with(|s| s.as_ref().is_some_and(|s| s.state.in_turn()));
         (now, if now && !was { count + 1 } else { count })
     });
-    let reconnected = reconnects(shared);
     let loaded = load(move || {
         follow(observed);
         sent.track();
         // つながり直したら取り直す。
-        reconnected.track();
+        shared.recovered.track();
         let id = session.get();
         let level = level.get();
         // 取り始めたときの返事の様子。取った発言が、返事が終わったあとのものかを見分ける。
@@ -199,7 +198,7 @@ pub fn ThreadChat(
             </ol>
             {move || working().then(|| view! { <p class="weak" role="status">"返答を待っています…"</p> })}
             <ThreadWrite shared=shared thread=thread data=data sent=sent />
-            <ThreadHandoff shared=shared data=data reply=reply waiting=waiting chat_error=loaded.error reconnected=reconnected />
+            <ThreadHandoff shared=shared data=data reply=reply waiting=waiting chat_error=loaded.error />
         </section>
     }
 }
@@ -439,7 +438,7 @@ fn ThreadReply(
                     lane.outbox.update(Outbox::retry);
                     drain.run(());
                 })
-                on_discard=Callback::new(move |back: String| {
+                on_discard=Callback::new(move |back: Unsent| {
                     if !back.is_empty() {
                         draft.put_back(&back);
                     }
@@ -457,6 +456,7 @@ fn ThreadReply(
                 prop:value=move || text.get()
                 on:input=change_fn(move |ev| text.set(event_target_value(&ev)))
             ></textarea>
+            {maybe_sent_note(draft)}
             <div class="actions">
                 <button
                     type="submit"
@@ -490,7 +490,7 @@ fn ThreadComposer(draft: Draft, lane: Lane, drain: Callback<()>) -> impl IntoVie
                     lane.outbox.update(Outbox::retry);
                     drain.run(());
                 })
-                on_discard=Callback::new(move |back: String| {
+                on_discard=Callback::new(move |back: Unsent| {
                     if !back.is_empty() {
                         draft.put_back(&back);
                     }

@@ -656,7 +656,7 @@ fn DotComposer(
                     outbox.update(Outbox::retry);
                     drain();
                 })
-                on_discard=Callback::new(move |back: String| draft.put_back(&back))
+                on_discard=Callback::new(move |back: crate::outbox::Unsent| draft.put_back(&back))
             />
             {children()}
             <Composer

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/deck-agent",
     "crates/deck-api",
+    "crates/deck-box",
     "crates/deck-cli",
     "crates/deck-entry",
     "crates/deck-eval",
@@ -24,6 +25,7 @@ publish = false
 [workspace.dependencies]
 base64 = "0.22"
 deck-api = { path = "crates/deck-api" }
+deck-box = { path = "crates/deck-box" }
 deck-pick = { path = "crates/deck-pick" }
 chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
 schemars = { version = "1.2.3", default-features = false, features = ["derive", "std"] }

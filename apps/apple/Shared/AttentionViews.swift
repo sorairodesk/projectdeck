@@ -112,8 +112,8 @@ struct AttentionListView: View {
 
     private func meta(_ item: AttentionItem) -> String {
         var parts = [Presentation.attentionKindLabel(item.kind)]
-        if let work = item.work, let state = model.state {
-            parts.append(state.label(work))
+        if let origin = model.state?.origin(of: item) {
+            parts.append(origin)
         }
         parts.append(Presentation.relative(item.created_at, now: now))
         return parts.joined(separator: "・")
@@ -207,7 +207,7 @@ struct MergeCandidatesView: View {
 
     @ViewBuilder private func member(_ id: AttentionId) -> some View {
         if let item = model.state?.attention.first(where: { $0.id == id }) {
-            let title = AttentionMerge.plainLine(AttentionMerge.title(item), max: 60)
+            let title = AttentionMerge.rowTitle(item, origin: model.state?.origin(of: item), max: 60)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(title).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
                 Button("この組から外す") { model.excludeFromMerge(id) }
@@ -229,7 +229,7 @@ struct MergeNoteView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(note.text).font(.subheadline)
                 ForEach(note.others, id: \.id) { other in
-                    Text("・\(AttentionMerge.plainLine(AttentionMerge.title(other), max: 60))")
+                    Text("・\(AttentionMerge.rowTitle(other, origin: model.state?.origin(of: other), max: 60))")
                         .font(.caption)
                         .foregroundStyle(Theme.ink2)
                 }
