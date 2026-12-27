@@ -707,10 +707,12 @@ pub(super) fn tracks_from_works(
         }
     }
     let mut changed: Vec<usize> = Vec::new();
+    let stored: HashMap<&WorkRef, &WorkSummary> =
+        state.works.iter().map(|work| (&work.work, work)).collect();
 
     for work in works {
         let Some(pr) = pr_of(work) else { continue };
-        let before = state.works.iter().find(|w| w.work == work.work);
+        let before = stored.get(&work.work).copied();
         if before.and_then(pr_of).as_ref() == Some(&pr) || holders.contains_key(&pr) {
             continue;
         }
@@ -746,10 +748,8 @@ pub(super) fn tracks_from_works(
         // 戻さない）。取得が見送りの前に読んだ古い値でも戻さないよう、Issue の更新時刻が記録より新しく
         // ない取得では記録の作業も見る（ラベルを外すと更新時刻が進む）。
         if declined(work)
-            || state.works.iter().any(|stored| {
-                stored.work == work.work
-                    && declined(stored)
-                    && !newer(work.updated_at, stored.updated_at)
+            || stored.get(&work.work).is_some_and(|stored| {
+                declined(stored) && !newer(work.updated_at, stored.updated_at)
             })
         {
             continue;

@@ -18,7 +18,7 @@ use deck_api::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use self::listing::{Listed, Listing, Page};
+use self::listing::{Listed, Listing, Page, Read};
 pub(crate) use self::listing::{PageInfo, read_page};
 use crate::command::{SystemRunner, http_status, stderr_excerpt, write_failure};
 use crate::{
@@ -33,15 +33,15 @@ const GH_EXIT_AUTH: i32 = 4;
 
 const ISSUE_FIELDS: &str = "number,title,body,labels,state,updatedAt,author";
 /// Issue の一覧を、更新の新しい順に1ページ（100件で約1点）読む。本文は作業の詳細だけが使うので読まない。
-const ISSUES_QUERY: &str = "query=query($owner: String!, $name: String!, $endCursor: String) { \
-repository(owner: $owner, name: $name) { list: issues(first: 100, after: $endCursor, \
+const ISSUES_QUERY: &str = "query=query($owner: String!, $name: String!, $first: Int!, $endCursor: String) { \
+repository(owner: $owner, name: $name) { list: issues(first: $first, after: $endCursor, \
 orderBy: {field: UPDATED_AT, direction: DESC}) { \
 nodes { number title state updatedAt author { __typename login } \
 labels(first: 100) { nodes { name } } } \
 pageInfo { hasNextPage endCursor } } } }";
 /// PR の一覧を、更新の新しい順に1ページ（100件で約1点）読む。
-const PRS_QUERY: &str = "query=query($owner: String!, $name: String!, $endCursor: String) { \
-repository(owner: $owner, name: $name) { list: pullRequests(first: 100, after: $endCursor, \
+const PRS_QUERY: &str = "query=query($owner: String!, $name: String!, $first: Int!, $endCursor: String) { \
+repository(owner: $owner, name: $name) { list: pullRequests(first: $first, after: $endCursor, \
 orderBy: {field: UPDATED_AT, direction: DESC}) { \
 nodes { number url state isDraft updatedAt headRefOid body author { __typename login } \
 headRefName isCrossRepository headRepositoryOwner { login } \
@@ -206,6 +206,8 @@ impl From<IssueNode> for Issue {
 }
 
 impl Listed for Issue {
+    const CAN_VANISH: bool = true;
+
     fn number(&self) -> u32 {
         self.number
     }
@@ -328,6 +330,8 @@ impl ListedPr {
 }
 
 impl Listed for ListedPr {
+    const CAN_VANISH: bool = false;
+
     fn number(&self) -> u32 {
         self.pr.number
     }
@@ -923,14 +927,15 @@ impl<R: CommandRunner> GitHubSource<R> {
         &self,
         repo: &RepoRef,
         query: &str,
-        after: Option<&str>,
+        (after, first): (Option<&str>, u32),
         convert: impl Fn(N) -> Result<T, SourceError>,
     ) -> Result<Page<T>, SourceError> {
         let owner = format!("owner={}", repo.owner);
         let name = format!("name={}", repo.name);
+        let first = format!("first={first}");
+        let args = ["-f", query, "-f", &owner, "-f", &name, "-F", &first];
         let runner = self.accounts.runner(&self.runner, &repo.owner);
-        let data: ListData<N> =
-            read_page(&runner, &["-f", query, "-f", &owner, "-f", &name], after)?;
+        let data: ListData<N> = read_page(&runner, &args, after)?;
         let list = data
             .repository
             .ok_or_else(|| SourceError::Failed("リポジトリが読めない".into()))?
@@ -946,12 +951,18 @@ impl<R: CommandRunner> GitHubSource<R> {
         })
     }
 
-    fn issues_page(&self, repo: &RepoRef, after: Option<&str>) -> Result<Page<Issue>, SourceError> {
-        self.list_page(repo, ISSUES_QUERY, after, |node: IssueNode| Ok(node.into()))
+    fn read_issues(&self, repo: &RepoRef) -> impl Read<Issue> {
+        move |after: Option<&str>, first: u32| {
+            let convert = |node: IssueNode| Ok(node.into());
+            self.list_page(repo, ISSUES_QUERY, (after, first), convert)
+        }
     }
 
-    fn prs_page(&self, repo: &RepoRef, after: Option<&str>) -> Result<Page<ListedPr>, SourceError> {
-        self.list_page(repo, PRS_QUERY, after, |pr| ListedPr::read(repo, pr))
+    fn read_prs(&self, repo: &RepoRef) -> impl Read<ListedPr> {
+        move |after: Option<&str>, first: u32| {
+            let convert = |pr| ListedPr::read(repo, pr);
+            self.list_page(repo, PRS_QUERY, (after, first), convert)
+        }
     }
 
     /// `repo` の、覚えている一覧。
@@ -1049,9 +1060,9 @@ impl<R: CommandRunner> GitHubSource<R> {
     /// リポジトリ1つの作業。前に取ったあとの変化だけを読み、覚えている一覧から作る（`github/listing.rs`）。
     ///
     /// 一部だけ読めなければ、読めた分から作業を作り、失敗を `problems` に入れる。次のものは返さないので、
-    /// 受け取る側は前回の値を残す：まだ読んでいない Issue、列などが読めない Issue、開いている PR の CI が
-    /// 読めない作業。PR の一覧を1度も最後まで読めていなければ、どの Issue の PR かが決まらないので、全部を
-    /// 失敗にする。
+    /// 受け取る側は前回の値を残す：この回に今の値を読めなかった Issue、列などが読めない Issue、開いている PR か
+    /// その CI の今の値を読めなかった作業。PR の一覧を1度も最後まで読めていなければ、どの Issue の PR かが
+    /// 決まらないので、全部を失敗にする。
     fn repo_works(
         &self,
         project: &ProjectConfig,
@@ -1066,36 +1077,45 @@ impl<R: CommandRunner> GitHubSource<R> {
         };
         let lists = self.lists(repo);
         let mut issues = lists.issues.lock().unwrap_or_else(|e| e.into_inner());
-        let read = |after: Option<&str>| self.issues_page(repo, after);
-        if let Err(error) = issues.catch_up(&read).and_then(|()| issues.reread(&read)) {
-            if issues.is_empty() {
+        let read = self.read_issues(repo);
+        if let Err(error) = issues.catch_up(&read) {
+            if issues.current().next().is_none() {
                 return Err(error);
             }
-            let what = match issues.is_complete() {
-                true => "Issue の新しい変化を読めない",
-                false => "Issue を一部しか読めていない（続きは次の回に読む）",
-            };
-            problems.push(partly(what, error));
+            problems.push(partly(
+                "Issue を一部しか読めていない（続きは次の回に読む）",
+                error,
+            ));
+        } else if let Err(error) = issues.reread(&read) {
+            problems.push(partly("Issue の全件の読み直しが止まった", error));
         }
-        let mut prs = {
+        // `unread` は、開いているが、今の値（下では CI も）を読めなかった PR。
+        let (mut prs, mut unread) = {
             let mut prs = lists.prs.lock().unwrap_or_else(|e| e.into_inner());
-            let read = |after: Option<&str>| self.prs_page(repo, after);
-            if let Err(error) = prs.catch_up(&read).and_then(|()| prs.reread(&read)) {
+            let read = self.read_prs(repo);
+            if let Err(error) = prs.catch_up(&read) {
                 if !prs.is_complete() {
                     return Err(error.map_message(|message| {
                         format!("PR を一部しか読めていない（続きは次の回に読む）: {message}")
                     }));
                 }
                 problems.push(partly("PR の新しい変化を読めない", error));
+            } else if let Err(error) = prs.reread(&read) {
+                problems.push(partly("PR の全件の読み直しが止まった", error));
             }
-            link_prs(prs.items())
+            let linked = link_prs(prs.items());
+            let unread: HashSet<u32> = linked
+                .values()
+                .filter(|pr| is_open(pr) && !prs.is_current(pr.number))
+                .map(|pr| pr.number)
+                .collect();
+            (linked, unread)
         };
-        let mut unread = HashSet::new();
         if let Err(error) = self.add_ci(repo, &mut prs, &mut unread) {
             problems.push(partly("CI を読めない PR がある", error));
         }
         let mut works = Vec::new();
-        for issue in issues.items() {
+        for issue in issues.current() {
             if prs
                 .get(&issue.number)
                 .is_some_and(|pr| unread.contains(&pr.number))
@@ -1229,7 +1249,7 @@ impl<R: CommandRunner> GitHubSource<R> {
     fn linked_prs(&self, repo: &RepoRef) -> Result<HashMap<u32, PrRef>, SourceError> {
         let lists = self.lists(repo);
         let mut prs = lists.prs.lock().unwrap_or_else(|e| e.into_inner());
-        prs.catch_up(&|after: Option<&str>| self.prs_page(repo, after))?;
+        prs.catch_up(&self.read_prs(repo))?;
         Ok(link_prs(prs.items()))
     }
 
@@ -1242,7 +1262,7 @@ impl<R: CommandRunner> GitHubSource<R> {
     ) -> Result<(), SourceError> {
         let open: HashSet<u32> = prs
             .values()
-            .filter(|pr| is_open(pr))
+            .filter(|pr| is_open(pr) && !unread.contains(&pr.number))
             .map(|pr| pr.number)
             .collect();
         if open.is_empty() {
@@ -1260,7 +1280,7 @@ impl<R: CommandRunner> GitHubSource<R> {
         let checks = match read {
             Ok(checks) => checks,
             Err(error) => {
-                *unread = open;
+                unread.extend(open);
                 return Err(error);
             }
         };

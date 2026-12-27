@@ -1,6 +1,6 @@
 //! Issue と PR の全件を、ページごとに読んで覚えておく。件数が増えても、毎回読むのは変わった分だけにする。
 //!
-//! - **初めて：** 更新の新しい順に、最後のページまで読む。途中で失敗したら、次の回は続きから読む。
+//! - **初めて：** 更新の新しい順に、最後のページまで読む。途中で失敗したら、次の回は続きから、小さいページで読む。
 //! - **次から：** 新しい順に読み、前に読み終えた所に届いたら止める（ふつうは1ページ）。
 //! - **読み直し：** 更新時刻が動かない変化（ラベルの名前の変更など）も入るように、[`REREAD_EVERY`] ごとに
 //!   全件を [`REREAD_PAGES`] ページずつ読み直す。
@@ -8,9 +8,10 @@
 //! 1ページごとに `gh` を1回呼ぶ。`gh` の `--limit` や `--paginate` で一度に読むと、件数が増えたときに全部で
 //! 1回の時間切れに当たり、どこまで読んだかも残らない。
 //!
-//! GitHub から消えた（移した）Issue は、ここでは消さない。受け取る側も、一覧に出なくなった作業を残す。
+//! 読めなかった回は、この回に読んだ件だけを「今の値」とする（[`Listing::current`]）。覚えている古い値で、受け取る側が
+//! ほかの道で知った新しい値を戻さないため。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use deck_api::Timestamp;
@@ -25,6 +26,12 @@ const OVERLAP_SECS: i64 = 600;
 const REREAD_EVERY: Duration = Duration::from_secs(3600);
 /// 読み直しで1回に読むページ数。1回の取得を長くしないため。
 const REREAD_PAGES: usize = 10;
+/// 1ページの件数。GitHub が返せる上限。
+const PAGE: u32 = 100;
+/// 前の回に失敗したあとの、1ページの件数。応答が大きすぎて失敗するページを通るため。
+const SMALL_PAGE: u32 = 20;
+/// 全件を読む位置を、この回数続けて失敗したら捨てて、初めから読む（位置が無効になったのかもしれないので）。
+const MISSES_BEFORE_RESTART: u32 = 3;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +72,9 @@ pub(crate) fn read_page<T: DeserializeOwned>(
 
 /// 一覧の1件。
 pub(super) trait Listed {
+    /// GitHub から消える（消す・移す）ことがあるか。
+    const CAN_VANISH: bool;
+
     fn number(&self) -> u32;
     fn updated_at(&self) -> &str;
 }
@@ -75,6 +85,11 @@ pub(super) struct Page<T> {
     /// 続きの位置。最後のページなら `None`。
     pub next: Option<String>,
 }
+
+/// 続きの位置と件数を受け取り、1ページを読む。
+pub(super) trait Read<T>: Fn(Option<&str>, u32) -> Result<Page<T>, SourceError> {}
+
+impl<T, F: Fn(Option<&str>, u32) -> Result<Page<T>, SourceError>> Read<T> for F {}
 
 /// 覚えたページの、いちばん新しい更新、いちばん古い更新（UNIX 秒）と、続きの位置。
 struct Kept {
@@ -89,12 +104,22 @@ pub(super) struct Listing<T> {
     items: BTreeMap<u32, T>,
     /// ここまでの更新は読み終えた時刻（UNIX 秒）。
     newest: Option<i64>,
+    /// 前に読んだあとの変化を、この回に読み終えたか。
+    caught_up: bool,
+    /// この回に読んだ番号。
+    round: HashSet<u32>,
+    /// 変化を続けて読めなかった回数。
+    misses: u32,
     /// 全件を読み終えたことがあるか。
     complete: bool,
-    /// 全件を読んでいる途中なら、次に読む位置。
-    resume: Option<String>,
     /// 前に全件を読み終えた時刻。
     read_at: Option<Instant>,
+    /// 全件を読んでいる途中なら、次に読む位置。
+    resume: Option<String>,
+    /// 今の全件の読み取りで見た番号。
+    seen: HashSet<u32>,
+    /// 全件の読み取りが、続けて失敗した回数。
+    whole_misses: u32,
 }
 
 impl<T> Default for Listing<T> {
@@ -102,11 +127,21 @@ impl<T> Default for Listing<T> {
         Self {
             items: BTreeMap::new(),
             newest: None,
+            caught_up: false,
+            round: HashSet::new(),
+            misses: 0,
             complete: false,
-            resume: None,
             read_at: None,
+            resume: None,
+            seen: HashSet::new(),
+            whole_misses: 0,
         }
     }
+}
+
+/// `misses` 回続けて失敗したあとに読む、1ページの件数。
+fn page_size(misses: u32) -> u32 {
+    if misses == 0 { PAGE } else { SMALL_PAGE }
 }
 
 impl<T: Listed> Listing<T> {
@@ -120,71 +155,90 @@ impl<T: Listed> Listing<T> {
         self.items.values().rev()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+    /// 覚えている値が、今の値といえるもの。変化を読めなかった回は、この回に読んだ件だけ。
+    pub fn current(&self) -> impl Iterator<Item = &T> {
+        self.items().filter(|item| self.is_current(item.number()))
+    }
+
+    pub fn is_current(&self, number: u32) -> bool {
+        self.caught_up || self.round.contains(&number)
     }
 
     /// 前に読んだあとの変化を読む。全件を読み終えていなければ、続きを最後まで読む。失敗しても、
     /// 読めた分は覚えている。
-    pub fn catch_up(
-        &mut self,
-        read: &impl Fn(Option<&str>) -> Result<Page<T>, SourceError>,
-    ) -> Result<(), SourceError> {
-        if let Some(newest) = self.newest {
-            let mut top = newest;
-            let mut after = None;
-            loop {
-                let kept = self.keep(read(after.as_deref())?)?;
-                top = top.max(kept.newest.unwrap_or(top));
-                after = kept.next;
-                if after.is_none() {
-                    // 最後のページまで読んだので、全件を読んだのと同じ。
-                    self.finish();
-                    break;
-                }
-                if kept.oldest.is_some_and(|at| at < newest - OVERLAP_SECS) {
-                    break;
-                }
-            }
-            self.newest = Some(top);
+    pub fn catch_up(&mut self, read: &impl Read<T>) -> Result<(), SourceError> {
+        self.round.clear();
+        self.caught_up = false;
+        if let Some(newest) = self.newest
+            && let Err(error) = self.read_changes(read, newest)
+        {
+            self.misses += 1;
+            return Err(error);
         }
+        self.misses = 0;
+        self.caught_up = true;
         if self.complete {
             return Ok(());
         }
-        self.read_all(read, usize::MAX)
+        self.read_whole(read, usize::MAX)
     }
 
     /// 時期が来ていれば、全件の読み直しを少し進める。
-    pub fn reread(
-        &mut self,
-        read: &impl Fn(Option<&str>) -> Result<Page<T>, SourceError>,
-    ) -> Result<(), SourceError> {
-        let due = self.read_at.is_none_or(|at| at.elapsed() >= REREAD_EVERY);
-        if !due {
+    pub fn reread(&mut self, read: &impl Read<T>) -> Result<(), SourceError> {
+        if self.read_at.is_some_and(|at| at.elapsed() < REREAD_EVERY) {
             return Ok(());
         }
-        self.read_all(read, REREAD_PAGES)
+        self.read_whole(read, REREAD_PAGES)
+    }
+
+    /// 新しい順に、`newest` の少し前まで読む。
+    fn read_changes(&mut self, read: &impl Read<T>, newest: i64) -> Result<(), SourceError> {
+        let mut top = newest;
+        let mut after = None;
+        loop {
+            let kept = self.keep(read(after.as_deref(), page_size(self.misses))?)?;
+            top = top.max(kept.newest.unwrap_or(top));
+            after = kept.next;
+            if after.is_none() {
+                // 最後のページまで読んだので、全件を読んだのと同じ。
+                self.seen.clone_from(&self.round);
+                self.finish();
+                break;
+            }
+            if kept.oldest.is_some_and(|at| at < newest - OVERLAP_SECS) {
+                break;
+            }
+        }
+        self.newest = Some(top);
+        Ok(())
     }
 
     /// 全件を、途中ならその続きから、`pages` ページまで読む。
-    fn read_all(
-        &mut self,
-        read: &impl Fn(Option<&str>) -> Result<Page<T>, SourceError>,
-        pages: usize,
-    ) -> Result<(), SourceError> {
-        // 続きの1枚目から読めなければ、位置が無効になったのかもしれないので、次の回は初めから読む。
-        let mut after = self.resume.take();
+    fn read_whole(&mut self, read: &impl Read<T>, pages: usize) -> Result<(), SourceError> {
+        if self.resume.is_none() {
+            self.seen.clone_from(&self.round);
+        }
         for _ in 0..pages {
-            let kept = self.keep(read(after.as_deref())?)?;
+            let page = read(self.resume.as_deref(), page_size(self.whole_misses));
+            let kept = match page.and_then(|page| self.keep(page)) {
+                Ok(kept) => kept,
+                Err(error) => {
+                    self.whole_misses += 1;
+                    if self.whole_misses.is_multiple_of(MISSES_BEFORE_RESTART) {
+                        self.resume = None;
+                    }
+                    return Err(error);
+                }
+            };
             // 初めのページのあとに変わった分は、次の回に新しい順の頭から読む。
             self.newest = self.newest.or(kept.newest);
-            after = kept.next;
-            if after.is_none() {
+            self.resume = kept.next;
+            if self.resume.is_none() {
                 self.finish();
-                return Ok(());
+                break;
             }
-            self.resume.clone_from(&after);
         }
+        self.whole_misses = 0;
         Ok(())
     }
 
@@ -195,6 +249,12 @@ impl<T: Listed> Listing<T> {
         self.read_at = Some(Instant::now());
         // 1件もなければ、次は初めの1件から読む。
         self.newest.get_or_insert(0);
+        // 1度も出なかった件は、GitHub から消えている。読んでいる間に変わって順番の動いた件も外れるが、次の回に
+        // 変化として読む。
+        let seen = std::mem::take(&mut self.seen);
+        if T::CAN_VANISH {
+            self.items.retain(|number, _| seen.contains(number));
+        }
     }
 
     fn keep(&mut self, page: Page<T>) -> Result<Kept, SourceError> {
@@ -206,6 +266,8 @@ impl<T: Listed> Listing<T> {
             times.push(at.unix_secs());
         }
         for item in page.items {
+            self.round.insert(item.number());
+            self.seen.insert(item.number());
             self.items.insert(item.number(), item);
         }
         Ok(Kept {
@@ -226,6 +288,8 @@ mod tests {
     struct Item(u32, String, &'static str);
 
     impl Listed for Item {
+        const CAN_VANISH: bool = true;
+
         fn number(&self) -> u32 {
             self.0
         }
@@ -244,8 +308,8 @@ mod tests {
     fn pages<'a>(
         items: &'a [Item],
         reads: &'a RefCell<Vec<Option<String>>>,
-    ) -> impl Fn(Option<&str>) -> Result<Page<Item>, SourceError> + 'a {
-        move |after| {
+    ) -> impl Read<Item> + 'a {
+        move |after: Option<&str>, _| {
             reads.borrow_mut().push(after.map(str::to_owned));
             let mut sorted = items.to_vec();
             sorted.sort_by(|a, b| b.1.cmp(&a.1));
@@ -316,25 +380,89 @@ mod tests {
         assert!(listing.read_at.is_some());
     }
 
-    /// 続きの位置が無効になっても、次の回に初めから読み直す。
+    /// 続きの位置が無効になっても、続けて失敗したら初めから読み直す。
     #[test]
     fn a_dead_position_starts_the_reading_over() {
         let reads = RefCell::default();
         let mut listing = Listing::default();
         let items: Vec<Item> = (0..6).map(|n| item(n, i64::from(n) * 1000, "x")).collect();
         let whole = pages(&items, &reads);
-        let dead = |after: Option<&str>| match after {
+        let dead = |after: Option<&str>, first: u32| match after {
             Some(_) => Err(SourceError::Failed("位置がない".into())),
-            None => whole(None),
+            None => whole(None, first),
         };
-        assert!(listing.catch_up(&dead).is_err());
-        assert!(listing.catch_up(&dead).is_err());
-        assert_eq!((listing.items().count(), listing.is_complete()), (2, false));
+        for _ in 0..MISSES_BEFORE_RESTART {
+            assert!(listing.catch_up(&dead).is_err());
+            assert_eq!((listing.items().count(), listing.is_complete()), (2, false));
+        }
         reads.take();
         listing.catch_up(&whole).unwrap();
         assert_eq!((listing.items().count(), listing.is_complete()), (6, true));
         // 新しい順の1ページと、初めからの3ページ。
         assert_eq!(reads.take().len(), 4);
+    }
+
+    /// 大きいページがいつも失敗しても、次の回は小さいページで通る。
+    #[test]
+    fn a_page_too_large_to_answer_is_read_in_small_pages() {
+        let items: Vec<Item> = (0..6).map(|n| item(n, i64::from(n) * 1000, "x")).collect();
+        let reads = RefCell::default();
+        let whole = pages(&items, &reads);
+        let heavy = |after: Option<&str>, first: u32| match after {
+            Some("4") if first > SMALL_PAGE => Err(SourceError::Failed("HTTP 502".into())),
+            _ => whole(after, first),
+        };
+        let mut listing = Listing::default();
+        assert!(listing.catch_up(&heavy).is_err());
+        assert_eq!(listing.current().count(), 4);
+        listing.catch_up(&heavy).unwrap();
+        assert!(listing.is_complete());
+        assert_eq!(listing.current().count(), 6);
+    }
+
+    /// 変化を読めなかった回は、覚えている古い値を今の値としない。
+    #[test]
+    fn only_what_was_read_is_current_when_the_changes_cannot_be_read() {
+        let reads = RefCell::default();
+        let mut listing = Listing::default();
+        let mut items: Vec<Item> = (0..6)
+            .map(|n| item(n, i64::from(n) * 1000, "old"))
+            .collect();
+        listing.catch_up(&pages(&items, &reads)).unwrap();
+        assert_eq!(listing.current().count(), 6);
+        let down =
+            |_: Option<&str>, _: u32| Err::<Page<Item>, _>(SourceError::Failed("HTTP 502".into()));
+        assert!(listing.catch_up(&down).is_err());
+        assert_eq!((listing.current().count(), listing.items().count()), (0, 6));
+        for n in 0..4 {
+            items[n as usize] = item(n, 9000 + i64::from(n), "new");
+        }
+        let whole = pages(&items, &reads);
+        let halfway = |after: Option<&str>, first: u32| match after {
+            Some(_) => down(None, first),
+            None => whole(None, first),
+        };
+        assert!(listing.catch_up(&halfway).is_err());
+        let current: Vec<_> = listing.current().map(|item| (item.0, item.2)).collect();
+        assert_eq!(current, [(3, "new"), (2, "new")]);
+        listing.catch_up(&whole).unwrap();
+        assert_eq!(texts(&listing), ["old", "old", "new", "new", "new", "new"]);
+    }
+
+    /// GitHub から消えた件は、全件を読み直したら忘れる。
+    #[test]
+    fn an_item_that_vanished_is_forgotten_by_the_reread() {
+        let reads = RefCell::default();
+        let mut listing = Listing::default();
+        let mut items: Vec<Item> = (0..8).map(|n| item(n, i64::from(n) * 1000, "x")).collect();
+        listing.catch_up(&pages(&items, &reads)).unwrap();
+        items.remove(1);
+        listing.catch_up(&pages(&items, &reads)).unwrap();
+        assert_eq!(listing.items().count(), 8);
+        listing.read_at = None;
+        listing.reread(&pages(&items, &reads)).unwrap();
+        assert!(listing.items().all(|item| item.0 != 1));
+        assert_eq!(listing.items().count(), 7);
     }
 
     #[test]

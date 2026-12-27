@@ -4,11 +4,11 @@ use crate::testing::FakeRunner;
 
 /// `owner/name` の一覧の、初めのページの問い合わせ。
 fn issues_of(owner: &str, name: &str) -> String {
-    format!("gh api graphql -f {ISSUES_QUERY} -f owner={owner} -f name={name}")
+    format!("gh api graphql -f {ISSUES_QUERY} -f owner={owner} -f name={name} -F first=100")
 }
 
 fn prs_of(owner: &str, name: &str) -> String {
-    format!("gh api graphql -f {PRS_QUERY} -f owner={owner} -f name={name}")
+    format!("gh api graphql -f {PRS_QUERY} -f owner={owner} -f name={name} -F first=100")
 }
 
 fn issues_line() -> String {
@@ -733,8 +733,14 @@ fn real_gh_reads_project_deck() {
         board: None,
     };
     let source = GitHubSource::new(vec![project]);
-    let works = source.fetch_works().unwrap().items;
+    let fetched = source.fetch_works().unwrap();
+    assert_eq!(fetched.problem, None);
+    let works = fetched.items;
     assert!(!works.is_empty());
+    // 2回目は、変わった分だけを読む。
+    let again = source.fetch_works().unwrap();
+    assert_eq!(again.problem, None);
+    assert!(again.items.len() >= works.len());
     let with_pr = works.iter().find(|work| work.pr.is_some()).unwrap();
     let detail = source.fetch_work_detail(&with_pr.work).unwrap();
     assert!(!detail.pr.unwrap().files.is_empty());

@@ -327,6 +327,15 @@ fn a_large_board_rests_between_reads() {
     assert_eq!(fetches(89), 1);
     assert_eq!(h.source().state, FetchState::Ok);
     assert_eq!(fetches(90), 2);
+    // 休んでいる間に利用枠が切れたら、戻ったときにすぐ読んで、失敗の表示を消す。
+    h.add_track(&[1]);
+    h.move_in_deck(Column::Preview);
+    h.board.state.lock().unwrap().fail_quota = Some(SourceError::Failed("利用枠".into()));
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.source().state, FetchState::Failed);
+    h.board.state.lock().unwrap().fail_quota = None;
+    assert_eq!(fetches(100), 3);
+    assert_eq!(h.source().state, FetchState::Ok);
 }
 
 /// GitHub で Status を進めても Track は動かず、Deck の値で書き直す（#299）。

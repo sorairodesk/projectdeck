@@ -70,7 +70,11 @@ impl GitHub {
         counts
     }
 
-    fn page_of(items: &BTreeMap<u32, serde_json::Value>, after: Option<&str>) -> String {
+    fn page_of(
+        items: &BTreeMap<u32, serde_json::Value>,
+        after: Option<&str>,
+        first: usize,
+    ) -> String {
         let key = |value: &serde_json::Value| {
             let number = value["number"].as_u64().unwrap();
             format!("{}|{number:08}", value["updatedAt"].as_str().unwrap())
@@ -80,8 +84,8 @@ impl GitHub {
             .filter(|value| after.is_none_or(|after| key(value).as_str() < after))
             .collect();
         rest.sort_by_key(|value| std::cmp::Reverse(key(value)));
-        let more = rest.len() > 100;
-        rest.truncate(100);
+        let more = rest.len() > first;
+        rest.truncate(first);
         let next = rest.last().filter(|_| more).map(|value| key(value));
         page(rest.into_iter().cloned().collect(), next.as_deref())
     }
@@ -106,6 +110,8 @@ impl GitHub {
 impl CommandRunner for GitHub {
     fn run(&self, _: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
         let after = args.iter().find_map(|arg| arg.strip_prefix("endCursor="));
+        let first = args.iter().find_map(|arg| arg.strip_prefix("first="));
+        let first = first.map_or(100, |first| first.parse().unwrap());
         let kind = match args {
             args if args.contains(&ISSUES_QUERY) => "issues",
             args if args.contains(&PRS_QUERY) => "prs",
@@ -124,8 +130,8 @@ impl CommandRunner for GitHub {
             *left -= 1;
         }
         Ok(ok_output(&match kind {
-            "issues" => Self::page_of(&self.issues.lock().unwrap(), after),
-            "prs" => Self::page_of(&self.prs.lock().unwrap(), after),
+            "issues" => Self::page_of(&self.issues.lock().unwrap(), after, first),
+            "prs" => Self::page_of(&self.prs.lock().unwrap(), after, first),
             "board" => self.board_page(after),
             "rate" => rate(5000),
             _ => {
@@ -221,9 +227,9 @@ fn a_first_read_that_stops_halfway_returns_what_it_has_and_goes_on_from_there() 
     github.put_issue(1200, "OPEN", 1600);
     let second = source.fetch_works().unwrap();
     assert_eq!((second.items.len(), &second.problem), (1500, &None));
-    // 先に読んだ分の変化も入る。読むのは、新しい順の1ページと、残りの10ページ。
+    // 先に読んだ分の変化も入る。読むのは、新しい順の1ページと、残りの 1000 件（失敗したあとなので 20 件ずつ）。
     assert_eq!(find(&second, 1200).column, Column::Todo);
-    assert_eq!(github.counts()["issues"], 11);
+    assert_eq!(github.counts()["issues"], 51);
 }
 
 /// PR を最後まで読めるまでは、どの Issue の PR かが決まらないので、作業を返さない（前回の値が残る）。
@@ -241,13 +247,13 @@ fn works_wait_until_every_pr_was_read_once() {
     *github.fail.lock().unwrap() = None;
     let fetched = source.fetch_works().unwrap();
     assert_eq!((fetched.items.len(), fetched.problem), (1500, None));
-    assert_eq!(github.counts()["prs"], 13);
+    assert_eq!(github.counts()["prs"], 1 + 60);
 }
 
-/// 1度読めたあとは、どれか1つが読めなくても、残りの変化を伝える。
+/// 1度読めたあとは、PR・CI・board のどれか1つが読めなくても、残りの変化を伝える。
 #[test]
 fn one_failing_list_does_not_hold_back_the_others() {
-    let closes = |kind: &'static str| {
+    for kind in ["prs", "ci", "board"] {
         let source = source_of(GitHub::with(300));
         let github = &source.runner;
         let opened = at(pr(301, "OPEN", false, "", &[200]), 301);
@@ -256,25 +262,36 @@ fn one_failing_list_does_not_hold_back_the_others() {
         github.put_issue(100, "CLOSED", 400);
         *github.fail.lock().unwrap() = Some((kind, 0));
         let fetched = source.fetch_works().unwrap();
-        assert!(
-            fetched
-                .problem
-                .as_ref()
-                .unwrap()
-                .message()
-                .contains("HTTP 502")
-        );
+        let problem = fetched.problem.as_ref().unwrap().message();
+        assert!(problem.contains("HTTP 502"), "{problem}");
+        assert_eq!(find(&fetched, 100).column, Column::Done, "{kind}");
         assert_eq!(find(&fetched, 300).column, Column::Todo, "{kind}");
-        (
-            find(&fetched, 100).column == Column::Done,
-            fetched.items.iter().any(|work| work.work.issue.0 == 200),
-        )
-    };
-    // CI の読めない PR の作業（#200）は返さないので、前回の CI が残る。
-    assert_eq!(closes("ci"), (true, false));
-    assert_eq!(closes("prs"), (true, true));
-    assert_eq!(closes("board"), (true, true));
-    assert_eq!(closes("issues"), (false, true));
+        // 開いている PR の今の head か CI を読めない作業（#200）は返さないので、前回の値が残る。
+        let returned = fetched.items.iter().any(|work| work.work.issue.0 == 200);
+        assert_eq!(returned, kind == "board", "{kind}");
+    }
+}
+
+/// 変化を読めなかった回は、覚えている古い Issue を返さない。受け取る側が、見送りのラベルや保留を先に書いて
+/// いることがあり、古い値で戻してしまうため。
+#[test]
+fn issues_known_from_before_are_not_returned_when_their_changes_cannot_be_read() {
+    let source = source_of(GitHub::with(300));
+    let github = &source.runner;
+    source.fetch_works().unwrap();
+    *github.fail.lock().unwrap() = Some(("issues", 0));
+    let error = source.fetch_works().unwrap_err();
+    assert!(error.message().contains("HTTP 502"), "{error}");
+    // 途中まで読めたら、読めた分だけを返す。
+    for number in 1..=250 {
+        github.put_issue(number, "OPEN", 400 + number);
+    }
+    *github.fail.lock().unwrap() = Some(("issues", 1));
+    let fetched = source.fetch_works().unwrap();
+    let mut numbers: Vec<_> = fetched.items.iter().map(|w| w.work.issue.0).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, (231..=250).collect::<Vec<_>>());
+    assert!(fetched.problem.is_some());
 }
 
 /// 開いている PR が、CI を1回で読む上限に届いても、読めた分は返す。

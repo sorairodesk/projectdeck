@@ -48,7 +48,7 @@ const REST_SECS_PER_100_ITEMS: usize = 6;
 pub(super) struct BoardFetch {
     /// Project ごとの、次に読んでよい時刻（UNIX 秒）。
     next: HashMap<BoardRef, i64>,
-    /// 前回、すべての Project の Status を取得できた時刻。
+    /// 前回、読む時期の来た Project の Status をすべて取得できた時刻。
     at: Option<Timestamp>,
     /// 直前の取得か、利用枠の確認の失敗。
     error: Option<String>,
@@ -240,10 +240,17 @@ impl Service {
         boards.sort_by_key(|board| (board.owner(), board.number()));
         boards.dedup();
         let started = self.clock.now().unix_secs();
-        let next = lock(&self.inner).board_fetch.next.clone();
-        boards.retain(|board| next.get(board).is_none_or(|next| started >= *next));
-        if boards.is_empty() {
-            return Ok(());
+        // 前に失敗していれば、直ったことをすぐ伝えられるように、間を空けずに読む。
+        let next = {
+            let inner = lock(&self.inner);
+            let failed = inner.board_fetch.error.is_some();
+            (!failed).then(|| inner.board_fetch.next.clone())
+        };
+        if let Some(next) = next {
+            boards.retain(|board| next.get(board).is_none_or(|next| started >= *next));
+            if boards.is_empty() {
+                return Ok(());
+            }
         }
         let mut error = self.board_reader.check_quota().err();
         let mut fetched = Vec::new();
@@ -260,7 +267,8 @@ impl Service {
         for (board, items) in &fetched {
             let rest = items.len() / 100 * REST_SECS_PER_100_ITEMS;
             let rest = i64::try_from(rest).unwrap_or(i64::MAX);
-            let next = now.unix_secs().saturating_add(rest);
+            // 定期の処理の間隔と合うように、読み始めた時刻から数える。
+            let next = started.saturating_add(rest);
             inner.board_fetch.next.insert((*board).clone(), next);
             self.import_board(&mut inner, now, board, items)?;
         }
