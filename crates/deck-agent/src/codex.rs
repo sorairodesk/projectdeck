@@ -504,8 +504,8 @@ struct Attempt {
     active: bool,
     /// 応答より先に始まったターン。この発言のターンとみなす。
     started: Option<String>,
-    /// 応答を待つ間に終わったターンと、その status。
-    ended: Vec<(String, String)>,
+    /// 応答を待つ間に終わったターンと、その終わり方。
+    ended: Vec<(String, TurnEnd)>,
     /// 応答を待つ間に開始を見たターン（`threadId` のない通知も含む）。どれがこの発言のものかは、応答の ID で分かる。
     seen: Vec<String>,
     /// 応答を待つ間に届いた、承認の要求のターン。
@@ -1026,7 +1026,7 @@ impl CodexSession {
                             session: self.session.id.clone(),
                             generation: self.bindings.generation(),
                             attempt,
-                            reason: rejection(frame),
+                            reason: error_line(frame.get("error")),
                         });
                     }
                     self.settle_state();
@@ -1125,6 +1125,7 @@ impl CodexSession {
                 else {
                     return self.reject(now, out);
                 };
+                let end = TurnEnd::new(status, params.pointer("/turn/error"));
                 if !self.completed_turns.iter().any(|done| done == completed) {
                     self.completed_turns.push(completed.to_string());
                     if self.completed_turns.len() > 64 {
@@ -1135,9 +1136,7 @@ impl CodexSession {
                     self.clean_up(now, out);
                     // どの発言のターンかは、応答の ID で分かる。
                     if let Some(attempt) = &mut self.starting {
-                        attempt
-                            .ended
-                            .push((completed.to_string(), status.to_string()));
+                        attempt.ended.push((completed.to_string(), end.clone()));
                     }
                 }
                 // 今のターン以外（古い・別のターン）の完了では、今のターンの状態を動かさない。
@@ -1159,7 +1158,7 @@ impl CodexSession {
                     self.refresh(now, out);
                     return;
                 }
-                self.end_turn(status, now, out);
+                self.end_turn(&end, now, out);
             }
             "item/started" => {
                 let item = &params["item"];
@@ -1310,12 +1309,12 @@ impl CodexSession {
                 attempt,
             });
         }
-        if let Some((_, status)) = ended {
+        if let Some((_, end)) = ended {
             // 応答より先に終わった。受け付けられたことだけが分かる。
             self.finish_stop(&StopOf::Attempt, Some(turn));
             self.clean_up(now, out);
             if self.deck_turn.is_some() && self.current_turn.is_none() {
-                return self.end_turn(status, now, out);
+                return self.end_turn(end, now, out);
             }
         } else {
             self.begin_turn(turn);
@@ -1328,17 +1327,23 @@ impl CodexSession {
     }
 
     /// 今の発言のターンが終わった。
-    fn end_turn(&mut self, status: &str, now: Timestamp, out: &mut SessionOutput) {
-        let failed = !matches!(status, "completed" | "interrupted");
+    fn end_turn(&mut self, end: &TurnEnd, now: Timestamp, out: &mut SessionOutput) {
+        let failed = !matches!(end.reason.as_str(), "completed" | "interrupted");
         self.turn_items.clear();
         // 今のターンの保留中の承認は、終わったターンのものなので失効させる。
         self.fail_pending(now, out);
         self.forget_requests();
+        if let Some(error) = end.error.as_ref().filter(|_| failed) {
+            let text = format!("Codex のターンが失敗した：{error}");
+            let turn = self.deck_turn.clone();
+            let message = self.message(MessageRole::System, &text, turn, None, now);
+            out.events.push(DeckEvent::MessageAppended(message));
+        }
         out.events.push(finished(
             &self.session.id,
             self.deck_turn.take(),
             failed,
-            status,
+            &end.reason,
             0,
         ));
         self.settle_state();
@@ -1974,16 +1979,41 @@ fn rpc_reply(rpc: &RpcId, decision: &str) -> String {
     json!({ "id": rpc.to_value(), "result": { "decision": decision } }).to_string()
 }
 
-/// `turn/start` を断られたわけ。1行にして、長すぎれば切る。
-fn rejection(frame: &Value) -> String {
+/// 断られた・失敗したわけの文。1行にして、長すぎれば切る。
+fn error_line(error: Option<&Value>) -> String {
     const MAX_CHARS: usize = 4_096;
-    let text = frame.pointer("/error/message").and_then(Value::as_str);
+    let text = error.and_then(|error| error.get("message")?.as_str());
     let words: Vec<&str> = text.unwrap_or_default().split_whitespace().collect();
     words.join(" ").chars().take(MAX_CHARS).collect()
 }
 
 fn rpc_error(rpc: &RpcId, message: &str) -> String {
     json!({ "id": rpc.to_value(), "error": { "code": -32601, "message": message } }).to_string()
+}
+
+/// 利用上限で失敗したターンの `stop_reason`（#2172）。作業の失敗と見分けるため。
+pub const USAGE_LIMIT: &str = "usage_limit";
+
+/// ターンの終わり方。
+#[derive(Debug, Clone)]
+struct TurnEnd {
+    /// 提供元の終端 status か、[`USAGE_LIMIT`]。
+    reason: String,
+    /// 失敗のわけ。秘密は、サービスが保存の前に伏せる。
+    error: Option<String>,
+}
+
+impl TurnEnd {
+    /// `error` の形は公開の仕様に合わせた。本物の Codex の上限切れでは確かめていない。
+    fn new(status: &str, error: Option<&Value>) -> Self {
+        let info = error.and_then(|error| error.get("codexErrorInfo")?.as_str());
+        let limited = status == "failed" && info == Some("usageLimitExceeded");
+        let message = error_line(error);
+        Self {
+            reason: if limited { USAGE_LIMIT } else { status }.into(),
+            error: (!message.is_empty()).then_some(message),
+        }
+    }
 }
 
 fn finished(

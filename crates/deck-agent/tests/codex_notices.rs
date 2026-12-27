@@ -8,7 +8,7 @@ use codex_support::*;
 use deck_agent::{
     ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice, ApprovalValidationError,
     BeginSend, CodexAppServerExecutor, Executor, ExecutorSession, ExecutorSignal, LaunchGeneration,
-    LaunchSpec, SessionOutput,
+    LaunchSpec, SessionOutput, USAGE_LIMIT,
 };
 use deck_api::{
     ApprovalOffer, AttentionStatus, ConversationMessage, DeckEvent, HostId, MessageRole,
@@ -638,6 +638,61 @@ fn an_end_before_the_response_closes_the_turn_when_the_response_names_it() {
     assert_eq!(told(&out), ["said a", "over a", "accepted a"]);
     assert!(!finished(&out)[0].is_error && s.idle());
     s.say("b");
+}
+
+/// 失敗したターンのわけを、終わりより前に1行で出す。利用上限のものは、終わりの理由でほかの失敗と見分けられる（#2172）。
+/// 応答より先に終わっても同じ。
+#[test]
+fn a_failed_turn_says_why_and_tells_the_usage_limit_apart() {
+    let failed = |message: &str, info: Value| json!({ "id": "tu1", "status": "failed", "error": { "message": message, "codexErrorInfo": info } });
+    let limit = json!("usageLimitExceeded");
+    let other = json!({ "httpConnectionFailed": { "httpStatusCode": 500 } });
+    for early in [false, true] {
+        for (turn, reason, why) in [
+            (
+                failed("limit\n hit", limit.clone()),
+                USAGE_LIMIT,
+                Some("limit hit"),
+            ),
+            (failed("だめ", other.clone()), "failed", Some("だめ")),
+            (failed("", Value::Null), "failed", None),
+            (json!({ "id": "tu1", "status": "failed" }), "failed", None),
+            (
+                json!({ "id": "tu1", "status": "completed", "error": { "message": "x" } }),
+                "completed",
+                None,
+            ),
+        ] {
+            let mut s = S::new();
+            let call = s.say("a");
+            s.started(None, "tu1");
+            if !early {
+                s.accept(call, "tu1");
+            }
+            let mut out = s.note("turn/completed", json!({ "threadId": "th1", "turn": turn }));
+            if early {
+                assert!(finished(&out).is_empty());
+                out = s.accept(call, "tu1");
+            }
+            let done = finished(&out)[0];
+            assert_eq!(done.stop_reason.as_deref(), Some(reason));
+            assert_eq!(done.is_error, reason != "completed");
+            let said = out.events.iter().filter_map(|event| match event {
+                DeckEvent::MessageAppended(said) if said.role == MessageRole::System => Some(said),
+                _ => None,
+            });
+            let said: Vec<String> = said
+                .flat_map(|said| &said.blocks)
+                .map(|block| match block {
+                    deck_api::ContentBlock::Text(text) => text.text.to_string(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let why = why.map(|why| format!("Codex のターンが失敗した：{why}"));
+            assert_eq!(said, Vec::from_iter(why), "{early}");
+            assert!(s.idle());
+        }
+    }
 }
 
 /// 開始を読めなくても、応答より先に始まった item は、このターンのもの。
