@@ -623,6 +623,20 @@ impl Service {
         drop_unmarked_bots(inner.store.as_mut(), bots).map(|dropped| dropped.len())
     }
 
+    /// bot `dot` に渡すのを待っている知らせのうち、`unwanted` のものを消し、消した数を返す。印のあるものは残す（#90）。
+    pub(super) fn drop_dot_notices(
+        &self,
+        dot: &CoordinatorId,
+        unwanted: impl Fn(&str) -> bool,
+    ) -> Result<usize, StoreError> {
+        let mut inner = lock(&self.inner);
+        let target = QueueTarget::Coordinator(dot.clone());
+        let bots = waiting(inner.store.bot_messages_for(&target)?)
+            .filter(|bot| unwanted(&bot.message.text))
+            .collect();
+        drop_unmarked_bots(inner.store.as_mut(), bots).map(|dropped| dropped.len())
+    }
+
     /// 起動時に、前の実行が渡している途中だった発言を「届いたか分からない」にし、bot の発言の古い記録と、終わった
     /// セッション宛てのものを消す。作業フォルダの守りを見た後に呼ぶ（分かっているわけを先に残すため）。
     pub(super) fn open_bot_outbox(&self) -> Result<(), StoreError> {
