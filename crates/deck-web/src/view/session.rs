@@ -20,6 +20,7 @@ use crate::chat::{self, PAGE_LIMIT};
 use crate::client;
 use crate::codex::{self, Offer};
 use crate::day_break::Dated;
+use crate::review_head::{self, Turn};
 use crate::route;
 use crate::sync::Shared;
 use crate::threads;
@@ -29,12 +30,13 @@ use crate::view::checkpoint::SessionCheckpointsView;
 use crate::view::choices::chat_markdown_view;
 use crate::view::codex::{CloseButton, CloseConfirm, Closing, StartGuide};
 use crate::view::day_break::{DayBreak, dated_rows};
-use crate::view::diff::{ReviewDraft, ReviewPending, SessionDiffView};
+use crate::view::diff::{ReviewDraft, ReviewPending};
 use crate::view::markdown::markdown_view;
 use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
 use crate::view::preview::PreviewView;
 use crate::view::quote_reply::quote_button;
+use crate::view::review_head::LazyReviewPane;
 use crate::view::saver::saver_signal;
 use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
@@ -425,6 +427,25 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         Some(pane) => pane.away.get(),
         None => page_away.get(),
     });
+    // 「変更」の頭の要約と PR の結果（#483）。つながらない間は、手元の値が古くなるのを1分ごとに見る。
+    let minute = crate::view::minute::local();
+    let review_now = memo(move |_| {
+        minute.get();
+        info.with(|i| {
+            i.as_ref().map_or((Turn::Unknown, false), |i| {
+                let halted = i.paused_since().is_some() || i.limited().is_some();
+                let current = i.is_current();
+                (review_head::turn(i.session.state, halted, current), current)
+            })
+        })
+    });
+    // 出している変更が、作業の今の所まで追いついているかを見る。
+    let progress = memo(move |_| {
+        shared.chat.with(|c| {
+            (c.loaded() && id.with_value(|id| c.is(id)))
+                .then(|| review_head::progress(c.messages()))
+        })
+    });
     let to_latest = move || match pane {
         Some(pane) => pane.jump_to_latest(),
         None => scroll_to_bottom(),
@@ -755,7 +776,15 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         }}
         <Show when=move || diff_mounted.get() && can_diff.get()>
             <div class="session-pane" hidden=move || !showing_diff.get()>
-                <SessionDiffView session=id review=review />
+                <LazyReviewPane
+                    shared=shared
+                    session=id
+                    review=review
+                    now=review_now
+                    progress=progress
+                    failed=Signal::derive(move || error.with(Option::is_some))
+                    on_chat=Callback::new(move |()| switch_tab(SessionTab::Chat))
+                />
             </div>
         </Show>
         <Show when=move || checkpoints_mounted.get() && can_diff.get()>

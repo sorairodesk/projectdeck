@@ -74,6 +74,7 @@ mod quote_reply;
 mod reading;
 mod releases;
 mod reports;
+mod review_head;
 mod root;
 mod run_tally;
 mod saver;

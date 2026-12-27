@@ -355,7 +355,7 @@ pub fn side_of(state: &StateSnapshot, id: &SessionId, unread: bool, now: Timesta
 }
 
 /// セッションが紐づいた Track のカード。Track そのものか、Track がつないだ Issue に紐づいていればそのカード。
-fn card_of<'a>(state: &'a StateSnapshot, session: &SessionId) -> Option<&'a TrackCard> {
+pub fn card_of<'a>(state: &'a StateSnapshot, session: &SessionId) -> Option<&'a TrackCard> {
     let targets: Vec<&BindingTarget> = state
         .bindings
         .iter()

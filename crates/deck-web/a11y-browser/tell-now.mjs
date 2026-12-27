@@ -215,8 +215,9 @@ async function main() {
   async function warned(at, field = at.field) {
     await doubt(at).getByText(/2回届くことがあります/).waitFor();
     assert.equal(await doubt(at).count(), 1);
-    const [above, below] = [await field.boundingBox(), await doubt(at).boundingBox()];
-    assert.ok(below.y >= above.y + above.height, "注意が欄の下にない");
+    // 欄の高さは、開いたあとに文の長さへ合わせて変わる。2つの場所を別々に測ると、その間に動いてずれるので、一度に測る。
+    const note = await doubt(at).elementHandle();
+    await settled(() => field.evaluate((el, below) => below.getBoundingClientRect().top >= el.getBoundingClientRect().bottom, note), "注意が欄の下にある状態");
   }
   async function snap(at, scene, { mobile, theme }) {
     await photo(at, `1639-${scene}-${mobile ? "mobile" : "desktop"}-${theme}`);
