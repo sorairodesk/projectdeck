@@ -1097,7 +1097,7 @@ async fn another_host_is_chosen_only_for_its_own_default_login() {
         r#""order": ["team"]"#,
         r#""order": ["team", "default"]"#,
     ] {
-        let (t, _) = deck(rest).await;
+        let (t, seen) = deck(rest).await;
         t.out(Some("team"), MAC, RateLimitKind::Session, 3_600);
         t.out(None, MAC, RateLimitKind::Session, 3_600);
         let held = start(&t.h, &t.app, 1).await;
@@ -1106,6 +1106,10 @@ async fn another_host_is_chosen_only_for_its_own_default_login() {
             false => assert_eq!((&held["reason"], t.ran_on().len()), (&json!("usage"), 0)),
         }
         assert_eq!((t.folders(), asked(&t).await), (0, 0), "{rest}");
+        // 選び直さないときは、ほかの端末でログインも確かめない。
+        let seen = seen.0.lock().unwrap();
+        let elsewhere = seen.iter().any(|(_, host)| host.is_none());
+        assert!(!elsewhere, "{rest}: {seen:?}");
     }
     // どちらの端末の既定のログインも切れていれば、選び直した端末のアカウントは確かめない。
     let (t, seen) = deck(r#""order": ["personal", "default"]"#).await;
