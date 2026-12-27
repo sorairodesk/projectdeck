@@ -1366,14 +1366,17 @@ impl Service {
         state: &StoredState,
         pr: &GitHubItem,
     ) -> Vec<ConvergeNotice> {
-        works_of_pr(state, pr)
-            .filter(|work| {
-                state.works.iter().any(|w| {
-                    &w.work == *work && w.pr.as_ref().is_some_and(|p| p.state == PrState::Merged)
-                })
+        let merged = works_of_pr(state, pr).filter(|work| {
+            state.works.iter().any(|w| {
+                &w.work == *work && w.pr.as_ref().is_some_and(|p| p.state == PrState::Merged)
             })
-            .flat_map(|work| self.converge_work(state, work, pr.number().0))
-            .collect()
+        });
+        let mut notices = Vec::new();
+        for work in merged {
+            let more = self.converge_work(state, work, pr.number().0, &notices);
+            notices.extend(more);
+        }
+        notices
     }
 
     /// [`Self::converge_notices`] の知らせを残せたので、知らせ済みにする。`dot_workers` を持たずに呼ぶ。
@@ -1383,17 +1386,21 @@ impl Service {
         }
     }
 
+    /// `work` の分の [`Self::converge_notices`]。同じ PR のほかの作業にも紐づいていて、もう `told` に入ったセッションは
+    /// 除く。
     fn converge_work(
         &self,
         state: &StoredState,
         work: &WorkRef,
         number: u32,
+        told: &[ConvergeNotice],
     ) -> Vec<ConvergeNotice> {
         let sessions: Vec<&SessionId> = state
             .bindings
             .iter()
             .filter(|b| matches!(&b.target, BindingTarget::Work(w) if w == work))
             .map(|b| &b.session)
+            .filter(|session| !told.iter().any(|notice| notice.sessions.contains(session)))
             .collect();
         // 同じ作業を始め直したセッションが複数あっても、dot ごとに1通にまとめる。
         let mut found: Vec<(CoordinatorId, Vec<SessionId>, BeforeWork)> = Vec::new();

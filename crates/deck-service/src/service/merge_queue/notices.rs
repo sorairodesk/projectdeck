@@ -119,6 +119,7 @@ pub(crate) struct NoticeMemory {
     /// 送り直している知らせの、続けて送れなかった回数。
     failures: HashMap<String, u32>,
     /// 作業セッションに届いたか分からず、dot への分もまだ残せていない知らせ。次の回は dot にだけ回す。
+    /// ファイルには残さない（残せないまま Deck が落ちたときだけは、作業セッションに送り直す）。
     doubtful: HashSet<String>,
     /// PR（`owner/repo#番号`、小文字）ごとの CI の直しの繰り返し。
     loops: BTreeMap<String, PrLoop>,
@@ -848,6 +849,7 @@ impl NoticeMemory {
 
     /// 知らせ済みとして覚える。送った、送れたか分からない、知らせないと決めた、のどれかになってから呼ぶ。
     pub(crate) fn mark_seen(&mut self, key: &str) {
+        self.doubtful.remove(key);
         self.seen.insert(key.to_string());
     }
 
@@ -1293,7 +1295,6 @@ impl Service {
             let dot = coordinator_id(&notice.project);
             let text = format!("{}\n（{}）", notice.text, NOTE_FOR_DOT);
             let told = self.tell_dots(&state, now, vec![(dot, repos, text)], |memory| {
-                memory.doubtful.remove(&notice.key);
                 memory.mark_seen(&notice.key);
             });
             if !told {
@@ -1398,7 +1399,7 @@ impl Service {
     /// して、その記録も残す。先に記録すると、dot のターンの間に Deck が落ちたときに、どこにも届かない（#1624）。残せ
     /// なければ何も覚えずに `false` を返す（次の回にやり直す）。残したものは、Deck が止まっても次の起動で渡る。
     ///
-    /// 残してから記録する前に落ちたときだけは、次の起動で同じ知らせをもう一度残す。外した企画の dot（#419）と、いない
+    /// 残してから記録する前にプロセスが終わったときだけは、次の起動で同じ知らせをもう一度残す。外した企画の dot（#419）と、いない
     /// dot の分は捨てる。`inner`・`dots`・`dot_workers`・`pr_notices` を持たずに呼ぶ。
     fn tell_dots(
         &self,

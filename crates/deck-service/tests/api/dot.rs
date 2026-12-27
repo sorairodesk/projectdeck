@@ -5725,6 +5725,33 @@ async fn a_merge_told_while_the_dot_is_busy_survives_a_crash() {
     assert!(notice.find(next).is_some_and(|at| check < at), "{notice}");
 }
 
+/// 同じ PR を持つ2つの作業に紐づいた会話の、作業の終わりの確かめは、1回だけ届く。
+#[tokio::test]
+async fn a_session_bound_to_two_works_of_one_pr_is_checked_once() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    start_with_difference(&h, &app).await;
+    let bindings = h.state().await.bindings;
+    let session = bindings[0].session.clone();
+    let request = BindingRequest {
+        binding: WorkBinding {
+            target: BindingTarget::Work(work_ref(2)),
+            session,
+        },
+        idempotency_key: IdempotencyKey("bind-2".into()),
+    };
+    let _: WorkBinding = read(h.post("/v2/bindings", &request).await).await;
+    let both = |state| {
+        let mut second = work_with_pr(7, state);
+        second.work = work_ref(2);
+        h.works.lock().unwrap().works[1] = second;
+        work_with_pr(7, state)
+    };
+    refetched(&h, both(PrState::Open)).await;
+    refetched(&h, both(PrState::Merged)).await;
+    notice_round(&h);
+    assert_eq!(times_sent(&h, "作業の終わりの確かめとして"), 1);
+}
+
 /// #1624：dot への知らせを残せなかった回は、merge の確かめも「次にすることがあれば」も知らせ済みにせず、次の回に
 /// 1回だけ届ける。
 #[tokio::test]
