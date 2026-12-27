@@ -81,6 +81,15 @@ pub(crate) fn is_account_ask(id: &AttentionId) -> bool {
     id.0.starts_with(ACCOUNT_ASK_PREFIX)
 }
 
+/// 利用枠の戻りを待つ作業が、断られたときに使おうとしたアカウント（枠切れの記録での名前）とモデル。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UsageSeat {
+    pub(super) login: String,
+    pub(super) model: String,
+    /// 知らされた戻る時刻。
+    pub(super) back_at: Option<Timestamp>,
+}
+
 /// 読んだ設定と、ログインの確かめ方と、画面で選んだ対応。
 pub(super) struct AccountsUse {
     /// 窓口の `read_session` の守り（service/cloud/gateway.rs）も、企画のアカウントを引く。
@@ -741,15 +750,34 @@ impl Service {
     }
 
     /// `login` の枠が `model` で切れている間は、新しい作業を断る（#484）。戻る時刻を過ぎても、戻ったと分かる
-    /// までは、止まった会話の続き（`limit_resume.rs`）と合わせて [`TRY_EVERY_SECS`] 秒に1件だけ通す。
-    pub(super) fn refuse_on_limit(&self, login: &str, model: &str) -> Result<(), ApiError> {
+    /// までは、止まった会話の続き（`limit_resume.rs`）と合わせて [`TRY_EVERY_SECS`] 秒に1件だけ通す。同じ枠の戻りを
+    /// 待つ作業が先に並んでいれば（`ahead`）、その1件を先に取らないように断る（#1823）。
+    pub(super) fn refuse_on_limit(
+        &self,
+        login: &str,
+        model: &str,
+        ahead: &[UsageSeat],
+    ) -> Result<(), ApiError> {
         let now = self.clock.now();
         let until = match self.account_limits().phase(login, Some(model), now) {
             LimitPhase::Open { until, .. } => until,
             LimitPhase::HalfOpen { let_at: Some(at) } if at.secs_until(now) < TRY_EVERY_SECS => {
                 Timestamp::from_unix_secs(at.unix_secs() + TRY_EVERY_SECS).unwrap_or(at)
             }
-            LimitPhase::HalfOpen { .. } | LimitPhase::Closed => return Ok(()),
+            LimitPhase::HalfOpen { .. } | LimitPhase::Closed => {
+                let limits = self.account_limits();
+                let same = |seat: &&UsageSeat| {
+                    seat.login == login
+                        && (seat.model == model || limits.shared(login, &seat.model, model, now))
+                };
+                return match ahead.iter().find(same) {
+                    Some(seat) => Err(conflict(format!(
+                        "{LIMIT_HEAD}{}）：同じ企画で、先に並んでいる作業が同じ利用枠の戻りを待っている",
+                        seat.back_at.map_or(now, |at| at.max(now))
+                    ))),
+                    None => Ok(()),
+                };
+            }
         };
         Err(conflict(format!(
             "{LIMIT_HEAD}{until}）：この作業を始める Claude アカウントの利用枠が切れている"

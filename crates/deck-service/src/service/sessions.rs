@@ -7,6 +7,7 @@ use deck_api::*;
 
 use super::bot_control::gate::BotTarget;
 use super::bot_send::queued;
+use super::claude_account::UsageSeat;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::executor_guard::{guard_refusal, is_guard_refusal};
 use super::{
@@ -145,6 +146,8 @@ pub(super) struct StartOptions<'a> {
     pub bot_origin: Option<&'a CoordinatorId>,
     /// Deck の画面を開いている人が始めるか。bot の停止中も始める（#1455）。
     pub person: bool,
+    /// 先に並んで、利用枠の戻りを待っている作業。同じ枠を使うなら、追い越さずに断る（#1823）。
+    pub ahead: &'a [UsageSeat],
 }
 
 /// 発言を渡した結果。再送の鍵と一緒に残す。前の版は `unconfirmed` を読まず、渡したものとして返す。
@@ -678,6 +681,7 @@ impl Service {
                     asked: AskedBy::User,
                     bot_origin: None,
                     person,
+                    ahead: &[],
                 },
             )?;
             self.user_started(runtime.as_ref(), &response.session);
@@ -768,6 +772,7 @@ impl Service {
             asked,
             bot_origin,
             person,
+            ahead,
         } = options;
         let by = match asked {
             AskedBy::User => StartedBy::Manual,
@@ -862,7 +867,9 @@ impl Service {
             _ => None,
         };
         let limited = |model: &str| match &login {
-            Some(login) => self.refuse_on_limit(login, model),
+            Some(login) => self
+                .refuse_on_limit(login, model, ahead)
+                .inspect_err(|_| self.note_usage_seat(&targets, login, model)),
             None => Ok(()),
         };
         // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。

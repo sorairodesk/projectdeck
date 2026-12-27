@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::charter::Verdict;
+use super::claude_account::UsageSeat;
 use super::decision_packs::DecidedBy;
 use super::start_queue::AllowedBy;
 use super::*;
@@ -1768,6 +1769,18 @@ impl Service {
         requester: Option<&CoordinatorId>,
         allowed: Option<AllowedBy>,
     ) -> Result<Value, ApiError> {
+        self.process_dot_write_after(runtime, write, requester, allowed, &[])
+    }
+
+    /// [`Self::process_dot_write`]。始める頼みは、利用枠の戻りを先に待つ作業（`ahead`）を追い越さない。
+    pub(super) fn process_dot_write_after(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        write: &DotWrite,
+        requester: Option<&CoordinatorId>,
+        allowed: Option<AllowedBy>,
+        ahead: &[UsageSeat],
+    ) -> Result<Value, ApiError> {
         match write {
             DotWrite::StartSession {
                 track,
@@ -1817,6 +1830,7 @@ impl Service {
                         // 起動元（bot）は、最初に動く前に保存する。
                         bot_origin: requester,
                         person: false,
+                        ahead,
                     },
                 )?;
                 if let Some(dot) = requester {

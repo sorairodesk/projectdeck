@@ -820,6 +820,7 @@ impl Service {
                 asked: AskedBy::Bot(None),
                 bot_origin: origin.as_ref(),
                 person: false,
+                ahead: &[],
             },
         ) {
             Ok(response) => {

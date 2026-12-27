@@ -703,6 +703,59 @@ async fn new_work_waits_while_the_usage_limit_is_out() {
     assert_eq!(ran(), 3);
 }
 
+/// 戻ったかを1件ずつ試す間に頼まれた作業は、同じ枠を待つ、順が先の作業を追い越さない。別の枠で始める作業と、順が先の
+/// 頼みは待たせない（#1823）。
+#[tokio::test]
+async fn an_ask_does_not_take_the_turn_of_work_waiting_for_the_same_limit() {
+    use RateLimitKind::{Opus, Session, Sonnet};
+    for (out, model, by_auto, urgent, waits) in [
+        (Session, "opus", false, false, true),
+        (Session, "opus", true, false, true),
+        (Session, "sonnet", false, false, true),
+        (Opus, "opus", false, false, true),
+        (Opus, "sonnet", false, false, false),
+        (Session, "opus", false, true, false),
+    ] {
+        let case = format!("{out:?} {model} {by_auto} {urgent}");
+        let (h, app) = open_house(false, Some(ROOMY)).await;
+        priority(&h, 11, Priority::P1).await;
+        let last = if urgent { Priority::P0 } else { Priority::P2 };
+        priority(&h, 12, last).await;
+        let host = HostId("server".into());
+        // Sonnet だけの枠も、戻ったかを試す間にする。
+        for kind in [out, Sonnet] {
+            let secs = if kind == out { 3_600 } else { 60 };
+            let limit = crate::limit_move::limit(&h, kind, secs);
+            h.service.note_claude_account_limit(None, &host, limit);
+        }
+        if by_auto {
+            h.set(project_target(), Some("opus"), None, "s1").await;
+            auto(&h, 11, "#11 を実装する").await;
+            h.service.start_ready_tracks().unwrap();
+        } else {
+            let held = crate::limit_move::ask_start(&h, &app, 11, "opus").await;
+            assert_eq!(held["reason"], "usage", "{case}: {held}");
+        }
+        // 見回りの前に頼みが届く。
+        h.clock.0.fetch_add(3_660, Ordering::SeqCst);
+        let asked = crate::limit_move::ask_start(&h, &app, 12, model).await;
+        let ran = |issue: u32| starts(&h, &format!("#{issue} を実装する")).len();
+        assert_eq!(
+            (ran(11), ran(12)),
+            (0, usize::from(!waits)),
+            "{case}: {asked}"
+        );
+        if waits {
+            assert_eq!(asked["reason"], "usage", "{case}");
+            h.service.start_ready_tracks().unwrap();
+            assert_eq!((ran(11), ran(12)), (1, 0), "{case}");
+            h.clock.0.fetch_add(300, Ordering::SeqCst);
+            h.service.start_ready_tracks().unwrap();
+            assert_eq!((ran(11), ran(12)), (1, 1), "{case}");
+        }
+    }
+}
+
 /// 待つのは、始めるモデルの枠が切れているものだけ。`usage_hold` を切ると、切れていても始める。
 #[tokio::test]
 async fn only_work_of_the_limited_model_waits_unless_the_hold_is_off() {

@@ -18,6 +18,7 @@ use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
 use super::bot_control::gate::BotTarget;
+use super::claude_account::UsageSeat;
 use super::executor_guard::is_guard_refusal;
 use super::start_gate::start_order;
 use super::start_log::{StartEvent, StartVia};
@@ -238,17 +239,36 @@ impl Service {
     /// 同じ企画で、始める順が `track` より先の作業が、上限かホストの空きを待っていれば、そのわけ。あとから頼まれた作業が
     /// 追い越さないように見る。
     pub(super) fn ahead_of(&self, state: &StoredState, track: &Track) -> Option<StartWait> {
-        let waits = lock(&self.start_waits);
+        let ahead = self.waiting_ahead(state, track);
+        let mut reasons = ahead.into_iter().map(|(_, reason)| reason);
+        reasons.find(|reason| matches!(reason, StartWait::ProjectCap | StartWait::Host))
+    }
+
+    /// 同じ企画で、始める順が `track` より先の、利用枠の戻りを待つ作業。同じ枠を使う作業だけを待たせるので、どの枠で
+    /// 始めるかが決まってから比べる（`claude_account.rs` の `refuse_on_limit`、#1823）。
+    pub(super) fn usage_ahead(&self, state: &StoredState, track: &Track) -> Vec<UsageSeat> {
+        let ahead = self.waiting_ahead(state, track);
+        let queue = lock(&self.start_queue);
+        ahead
+            .iter()
+            .filter(|(_, reason)| *reason == StartWait::Usage)
+            .filter_map(|(id, _)| queue.usage_seat(id))
+            .collect()
+    }
+
+    /// 同じ企画で、始める順が `track` より先の、待っている作業とそのわけ。
+    fn waiting_ahead(&self, state: &StoredState, track: &Track) -> Vec<(TrackId, StartWait)> {
         let mine = start_order(track);
+        let first = |id: &TrackId| {
+            let other = state.tracks.iter().find(|other| &other.id == id);
+            other.is_some_and(|other| other.id != track.id && start_order(other) < mine)
+        };
+        let waits = lock(&self.start_waits);
         waits
             .waits()
-            .filter(|(_, wait)| wait.project == track.project)
-            .filter(|(_, wait)| matches!(wait.reason, StartWait::ProjectCap | StartWait::Host))
-            .find(|(id, _)| {
-                let other = state.tracks.iter().find(|other| &other.id == *id);
-                other.is_some_and(|other| other.id != track.id && start_order(other) < mine)
-            })
-            .map(|(_, wait)| wait.reason)
+            .filter(|(id, wait)| wait.project == track.project && first(id))
+            .map(|(id, wait)| (id.clone(), wait.reason))
+            .collect()
     }
 
     /// 待っているわけを控え、変わったものを記録し、カードを出し直す。`inner` を持たずに、`runtime` を持って呼ぶ。
