@@ -1646,7 +1646,7 @@ fn ruff_settings_that_fix_are_treated_as_writes() {
 /// 起動の設定で、後ろで動かす仕組みと、確かめをずらす環境変数を切る。
 #[test]
 fn the_launch_turns_off_background_runs() {
-    let args = launch_args(&[], &[]);
+    let args = launch_args(&crate::LaunchSpec::work("/w"), &[], &[]);
     let (_, settings) = args.iter().find(|(flag, _)| *flag == "--settings").unwrap();
     let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
     let env = &settings["env"];

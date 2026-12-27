@@ -193,7 +193,7 @@ impl Machine {
                 .autonomy
                 .clone()
                 .filter(|_| crate::autonomy::applies(spec))
-                .map(|autonomy| autonomy.with_agent_dirs(spec)),
+                .map(|autonomy| autonomy.for_launch(spec)),
             rephrases: Rephrases::default(),
             worktree: spec.remote.is_none().then(|| {
                 let tree = Worktree::launched(spec.cwd.clone(), spec.push_branch.as_deref());
@@ -1337,13 +1337,19 @@ impl Machine {
             risk,
             message: refusal,
             why,
+            instead,
         } = self.decide(&tool_name, &input, blocked_path.as_deref());
+        // 許すときに動かす入力。箱に入れるコマンドでは、頼まれた文に箱の引数を差し込んだもの。
+        let (allowed, note) = match instead {
+            Some((allowed, note)) => (allowed, Some(note)),
+            None => (input.clone(), None),
+        };
         // この決まりで読むだけの操作は、記録を残さずに許す（すべてのコマンドが届くので、残すと1件の作業で
         // 何百件にもなる。何をしたかは会話の記録に残る）。
         if self.autonomy.is_some() && action == TierAction::Auto && risk == RiskTier::Read {
             out.replies.push(control_success(
                 request_id,
-                json!({ "behavior": "allow", "updatedInput": input }),
+                json!({ "behavior": "allow", "updatedInput": allowed }),
             ));
             return;
         }
@@ -1352,7 +1358,7 @@ impl Machine {
             id: attention.clone(),
             kind: AttentionKind::Permission,
             status: AttentionStatus::Open,
-            ask: match &why {
+            ask: match why.as_deref().or(note) {
                 Some(why) => format!("{tool_name} を使ってよいですか（{why}）"),
                 None => format!("{tool_name} を使ってよいですか"),
             },
@@ -1393,7 +1399,7 @@ impl Machine {
         let decided = match action {
             TierAction::Ask => None,
             TierAction::Auto => Some((
-                json!({ "behavior": "allow", "updatedInput": input }),
+                json!({ "behavior": "allow", "updatedInput": allowed }),
                 AttentionAnswer::Allow(AllowAnswer {
                     remember: false,
                     edited_input: None,
@@ -1459,8 +1465,17 @@ impl Machine {
     fn decide(&mut self, tool: &str, input: &Value, blocked_path: Option<&str>) -> Decision {
         let mode = self.permission_mode().map(String::from);
         if let Some(autonomy) = &self.autonomy {
-            let verdict = autonomy.judge(tool, input, blocked_path, self.worktree.as_ref());
-            let mut decision = self.rephrases.decide(verdict, mode.as_deref());
+            let judged = autonomy.judge_run(tool, input, blocked_path, self.worktree.as_ref());
+            let mut decision = self.rephrases.decide(judged.verdict, mode.as_deref());
+            decision.instead = judged
+                .instead
+                .filter(|_| decision.action == TierAction::Auto);
+            if let Some(why) = decision.why.as_mut()
+                && tool == "Bash"
+                && autonomy.has_sandbox()
+            {
+                why.push_str("。許すと、OS の囲いの外で動きます");
+            }
             // 設定で断ると決めた段階は、この決まりでも断る。
             if decision.message.is_none()
                 && self.risk_policy.action(decision.risk) == TierAction::Deny
@@ -1476,6 +1491,7 @@ impl Machine {
             risk,
             message: None,
             why: None,
+            instead: None,
         }
     }
 

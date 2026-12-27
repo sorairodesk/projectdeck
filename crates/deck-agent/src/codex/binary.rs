@@ -518,6 +518,10 @@ pub(super) mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn system_binary_passes_for_a_plain_user() {
+        // OS の囲い（#840）の中では、利用者が1人だけで、`/` もその人の持ち物に見える。
+        if std::env::var_os("DECK_SANDBOX").is_some() {
+            return;
+        }
         as_plain_user(
             "codex::binary::tests::system_binary_passes_for_a_plain_user",
             || {

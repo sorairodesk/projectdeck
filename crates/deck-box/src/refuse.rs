@@ -116,7 +116,10 @@ fn placed(spec: &BoxSpec, inside: &Path, entry: &Entry) -> Result<(), Refusal> {
 fn shown(spec: &BoxSpec, inside: &Path, host: &Path, write: bool) -> Result<(), Refusal> {
     plain(host)?;
     // だれかのホームそのもの。
-    let is_home = host.parent() == Some(Path::new("/home"));
+    let home = Path::new("/home");
+    let is_home = host
+        .parent()
+        .is_some_and(|dir| dir == home || dir == real(home));
     let root = |path: &&str| covers(host, Path::new(path));
     let tree = |path: &&str| touches(host, Path::new(path));
     let hidden = spec.hidden.iter().any(|hidden| match hidden {
@@ -166,12 +169,20 @@ fn shown(spec: &BoxSpec, inside: &Path, host: &Path, write: bool) -> Result<(), 
 /// `host` が、`path` そのものか、それを含むフォルダか。`path` は、書いたままと、リンクをたどった先の
 /// 両方で見る（`~/.ssh` やホームがリンクの PC がある）。
 fn covers(host: &Path, path: &Path) -> bool {
-    path.starts_with(host) || path.canonicalize().is_ok_and(|real| real.starts_with(host))
+    path.starts_with(host) || real(path).starts_with(host)
 }
 
 /// `host` が、`path` を含むか、`path` の中か。
 fn touches(host: &Path, path: &Path) -> bool {
-    covers(host, path)
-        || host.starts_with(path)
-        || path.canonicalize().is_ok_and(|real| host.starts_with(real))
+    covers(host, path) || host.starts_with(path) || host.starts_with(real(path))
+}
+
+/// リンクをたどった先。まだない場所は、今ある所までたどる。
+fn real(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|top| {
+            let rest = path.strip_prefix(top).ok()?;
+            Some(top.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.into())
 }

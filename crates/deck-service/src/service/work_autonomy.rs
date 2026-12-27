@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use deck_agent::{LaunchSpec, WorkAutonomy};
+use deck_agent::{LaunchSpec, Sandbox, WorkAutonomy};
 use deck_api::*;
 use serde::Deserialize;
 
@@ -41,9 +41,50 @@ struct AutonomyEntry {
     /// Draft PR を出してよい merge 先。省くとマージキューの設定の `base`。
     #[serde(default)]
     pr_base: Option<String>,
+    /// ビルドと試験を OS の囲いの中で動かす（#840）。中身は [`SandboxEntry`]。書き間違いで決まりの全部を
+    /// 切にしないよう、分けて読む。
+    #[serde(default)]
+    sandbox: Option<serde_json::Value>,
     /// この版の知らない欄（読み飛ばす）。
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// `sandbox` の中身。`{}` でもよい。
+#[derive(Debug, Deserialize)]
+struct SandboxEntry {
+    /// 書けるフォルダ（作業フォルダからの道のり）。
+    #[serde(default = "build_folder")]
+    write: Vec<String>,
+    /// 足して見せるもの（絶対の道のりか、`~/` から）。読むだけ。
+    #[serde(default)]
+    read: Vec<String>,
+    /// 囲いの外で動かすコマンド（書いたとおりの1つのコマンド）。
+    #[serde(default)]
+    outside: Vec<String>,
+    /// この版の知らない欄（読み飛ばす）。
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+fn build_folder() -> Vec<String> {
+    vec!["target".into()]
+}
+
+/// `sandbox` を読む。知らない欄の名前も返す。
+fn read_sandbox(value: serde_json::Value) -> Result<(Sandbox, Vec<String>), String> {
+    let entry: SandboxEntry = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let read: Vec<PathBuf> = entry
+        .read
+        .iter()
+        .map(|path| match (path.strip_prefix("~/"), &home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => path.into(),
+        })
+        .collect();
+    let sandbox = Sandbox::new(&entry.write, &read, &entry.outside)?;
+    Ok((sandbox, entry.unknown.into_keys().collect()))
 }
 
 /// 読んで確かめた設定。
@@ -52,6 +93,8 @@ pub struct WorkAutonomySettings {
     projects: BTreeMap<ProjectId, WorkAutonomy>,
     /// 読み飛ばした欄の名前（起動のときに知らせる）。
     pub ignored: Vec<String>,
+    /// `sandbox` の書き間違い。その企画は、囲いに入れるはずのコマンドを毎回聞く。
+    pub sandbox_errors: Vec<String>,
 }
 
 impl WorkAutonomySettings {
@@ -65,11 +108,30 @@ impl WorkAutonomySettings {
         self.projects.get(project)
     }
 
-    /// 中身を読んで確かめる。`bases` は企画の ID（設定にあるものすべて）→ マージキューの merge 先。
+    /// 囲いを使う企画で、囲いを1つ作ってみる（企画の ID の順）。作れなければ、わけを返す。その企画は、
+    /// 囲いに入れるはずのコマンドを毎回聞く。
+    pub fn try_sandboxes(&mut self) -> Vec<(ProjectId, Option<String>)> {
+        self.projects
+            .iter_mut()
+            .filter(|(_, autonomy)| autonomy.has_sandbox())
+            .map(|(id, autonomy)| (id.clone(), autonomy.try_sandbox().map(String::from)))
+            .collect()
+    }
+
+    /// 中身を読んで確かめる。
+    ///
+    /// - `bases`：企画の ID（設定にあるものすべて）→ マージキューの merge 先
+    /// - `hidden`：囲いの中に見せない場所（Deck の保存先など）
+    ///
     /// 設定にない企画、使えないコマンド、公開のブランチへの PR は誤りにする。
-    pub fn read(text: &str, bases: &BTreeMap<String, BTreeSet<String>>) -> Result<Self, String> {
+    pub fn read(
+        text: &str,
+        bases: &BTreeMap<String, BTreeSet<String>>,
+        hidden: &[PathBuf],
+    ) -> Result<Self, String> {
         let file: AutonomyFile = serde_json::from_str(text).map_err(|error| error.to_string())?;
         let mut ignored: Vec<String> = file.unknown.into_keys().collect();
+        let mut sandbox_errors = Vec::new();
         let mut projects = BTreeMap::new();
         for (project, entry) in file.projects {
             let Some(known) = bases.get(&project) else {
@@ -90,15 +152,36 @@ impl WorkAutonomySettings {
                 // マージキューが main に向いている企画では、PR はいつも聞く。
                 None => queue.filter(|base| WorkAutonomy::new(Some(base)).is_ok()),
             };
-            let autonomy = WorkAutonomy::new(base.as_deref())
+            let mut autonomy = WorkAutonomy::new(base.as_deref())
                 .and_then(|autonomy| autonomy.with_commands(&entry.commands))
                 .map_err(|error| format!("企画 {project}: {error}"))?
                 .with_read_dirs(dependency_sources());
+            if let Some(value) = entry.sandbox {
+                let sandbox = match read_sandbox(value) {
+                    Ok((sandbox, unknown)) => {
+                        ignored.extend(
+                            unknown
+                                .iter()
+                                .map(|key| format!("projects.{project}.sandbox.{key}")),
+                        );
+                        sandbox.with_hidden(hidden.iter().cloned())
+                    }
+                    Err(error) => {
+                        sandbox_errors.push(format!("企画 {project} の sandbox：{error}"));
+                        Sandbox::unusable("設定（sandbox）に誤りがある")
+                    }
+                };
+                autonomy = autonomy.with_sandbox(sandbox);
+            }
             if entry.enabled {
                 projects.insert(ProjectId(project), autonomy);
             }
         }
-        Ok(Self { projects, ignored })
+        Ok(Self {
+            projects,
+            ignored,
+            sandbox_errors,
+        })
     }
 }
 
@@ -134,7 +217,10 @@ pub fn load_work_autonomy(
     for queue in config.queue_repos() {
         bases.entry(queue.project.0).or_default().insert(queue.base);
     }
-    WorkAutonomySettings::read(&text, &bases)
+    // 設定のファイルの隣には、トークンなどがある。
+    let mut hidden = vec![config.service().data_dir];
+    hidden.extend(config_path.parent().and_then(|dir| dir.canonicalize().ok()));
+    WorkAutonomySettings::read(&text, &bases, &hidden)
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -209,7 +295,7 @@ mod tests {
             ("main", &["main"]),
             ("none", &[]),
         ]);
-        WorkAutonomySettings::read(text, &bases)
+        WorkAutonomySettings::read(text, &bases, &["/data".into()])
     }
 
     fn base_of(settings: &WorkAutonomySettings, project: &str) -> Option<String> {
@@ -254,6 +340,49 @@ mod tests {
         ] {
             assert!(read(text).is_err(), "{text}");
         }
+    }
+
+    /// `sandbox` の書き間違いは、その企画の囲いだけを使えなくする。決まりの全部を切にはしない（切にすると、
+    /// ビルドと試験が、Deck に聞かずに囲いなしで動く）。
+    #[test]
+    fn a_wrong_sandbox_breaks_only_itself() {
+        let read_one = |sandbox: &str| {
+            read(&format!(
+                r#"{{"projects": {{"p": {{"enabled": true, "sandbox": {sandbox}}}, "two": {{"enabled": true}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let p = ProjectId("p".into());
+        for good in [
+            "{}",
+            r#"{"write": ["target", "web/dist"], "read": ["~/.nvm", "/opt/x"], "outside": ["just fmt"]}"#,
+        ] {
+            let settings = read_one(good);
+            assert_eq!(settings.sandbox_errors, Vec::<String>::new());
+            assert!(settings.of(&p).unwrap().has_sandbox());
+            assert!(!settings.of(&ProjectId("two".into())).unwrap().has_sandbox());
+        }
+        let settings = read_one(r#"{"later": 1}"#);
+        assert_eq!(settings.ignored, ["projects.p.sandbox.later"]);
+        for bad in [
+            "true",
+            r#"{"write": "target"}"#,
+            r#"{"write": ["../x"]}"#,
+            r#"{"write": ["node_modules"]}"#,
+            r#"{"read": ["x"]}"#,
+            r#"{"outside": ["a && b"]}"#,
+        ] {
+            let mut settings = read_one(bad);
+            assert_eq!(settings.sandbox_errors.len(), 1, "{bad}");
+            assert_eq!(settings.projects().count(), 2);
+            let tried = settings.try_sandboxes();
+            assert!(
+                matches!(tried.as_slice(), [(id, Some(_))] if *id == p),
+                "{bad}：{tried:?}"
+            );
+        }
+        // 省けば切。
+        assert!(!read_one("null").of(&p).unwrap().has_sandbox());
     }
 
     #[test]

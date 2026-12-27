@@ -140,11 +140,7 @@ fn judge_known(places: &Places, words: &[Word]) -> Verdict {
         return Verdict::Write;
     }
     let name = first.text.as_str();
-    if let [only] = rest
-        && (["--version", "-V"].contains(&only.text.as_str())
-            || (only.text == "-v" && ["node", "npm", "pnpm", "yarn"].contains(&name)))
-        && VERSIONED.contains(&name)
-    {
+    if is_version(words) {
         return Verdict::Read;
     }
     match name {
@@ -354,6 +350,14 @@ fn field_flags_ok(args: &Args) -> bool {
     })
 }
 
+/// 道具の版を聞くだけの形か（`cargo --version`・`node -v`）。
+pub(super) fn is_version(words: &[Word]) -> bool {
+    matches!(words, [name, only]
+        if (["--version", "-V"].contains(&only.text.as_str())
+            || (only.text == "-v" && ["node", "npm", "pnpm", "yarn"].contains(&name.text.as_str())))
+            && VERSIONED.contains(&name.text.as_str()))
+}
+
 /// 小さいコマンド。シェルの組み込みには、引用符の中の文字まで式や変数の名前として読み、その中の `$( )` を
 /// 実行するものがある（bash の `test -v`・`printf -v`、zsh の `test 'a[$(x)]' -eq 1`・`printf '%d'`）。
 /// 受ける形を1つずつ決め、置き換えに見える文字は、引用符の中でも受けない。
@@ -459,7 +463,7 @@ const fn flags(short: &'static str) -> Flags {
 }
 
 /// 残りの語をすべて「読むファイル」とみなせるコマンド。
-const READERS: [(&str, Flags); 26] = [
+pub(super) const READERS: [(&str, Flags); 26] = [
     ("cat", flags("nAbEsTvet")),
     ("tac", flags("")),
     (

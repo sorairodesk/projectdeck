@@ -266,6 +266,9 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: 本物の箱の試験
         run: cargo test -p deck-box --test real_box --locked -- --ignored
+      # 作業のコマンドを箱に入れるところ（#840）。小さい crate の `cargo test` を、本物の箱の中で動かす。
+      - name: 作業のビルドと試験を箱に入れる試験
+        run: python3 .github/scripts/named_tests.py cargo test -p deck-agent --lib --locked -- --ignored real_box
 
   # ブランチ保護の必須の検査の名前（`test`）を保つためのまとめ。5つのどれかが落ちた・止まった・飛ばされた
   # ときも、この job が落ちるように `always()` で必ず走らせる（飛ばされた必須の検査は通った扱いになるため）。

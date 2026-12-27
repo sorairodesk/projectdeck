@@ -62,7 +62,9 @@ mod workdir;
 
 pub use account::*;
 pub use approval::*;
-pub use autonomy::{KEEP_CWD_ENV, Verdict, WorkAutonomy, autonomy_guide};
+pub use autonomy::{
+    KEEP_CWD_ENV, Sandbox, Verdict, WorkAutonomy, autonomy_guide, odd_cargo_settings,
+};
 pub use base::*;
 pub use check::*;
 pub use cli_version::{CliVersion, Probe as CliVersionProbe};

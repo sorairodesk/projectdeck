@@ -783,6 +783,7 @@ async fn work_autonomy_judges_gh_the_same_behind_the_gate() {
         let settings = deck_service::WorkAutonomySettings::read(
             r#"{"projects": {"p": {"enabled": true}}}"#,
             &bases,
+            &[],
         );
         h.service.enable_work_autonomy(settings.unwrap()).unwrap();
         let id = SessionId("kept".into());

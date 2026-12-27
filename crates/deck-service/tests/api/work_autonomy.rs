@@ -22,7 +22,7 @@ fn worktree(recorded: bool) -> tempfile::TempDir {
 
 fn enable(h: &Harness, text: &str) {
     let bases = [("p".to_string(), ["develop".to_string()].into())].into();
-    let settings = WorkAutonomySettings::read(text, &bases).unwrap();
+    let settings = WorkAutonomySettings::read(text, &bases, &[]).unwrap();
     h.service.enable_work_autonomy(settings).unwrap();
 }
 

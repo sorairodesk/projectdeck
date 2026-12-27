@@ -83,7 +83,7 @@ class Decide(unittest.TestCase):
 
         self.assertEqual(jobs("docs/a.md"), [])
         self.assertEqual(jobs("crates/deck-web/src/lib.rs"), ["rust", "wasm"])
-        self.assertEqual(jobs("crates/deck-box/src/lib.rs"), ["rust", "sandbox"])
+        self.assertEqual(jobs("crates/deck-box/src/lib.rs"), ["rust", "explanation", "sandbox"])
         self.assertEqual(jobs("crates/deck-service/src/lib.rs"), ["rust", "explanation"])
         self.assertEqual(jobs("crates/deck-sources/src/lib.rs"), ["rust", "orca", "explanation"])
         self.assertEqual(jobs("crates/deck-cli/src/main.rs"), ["rust"])
