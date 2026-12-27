@@ -375,7 +375,12 @@ async function main() {
         const words = "ありがとう";
         const search = async (page) => {
           await page.keyboard.press("Meta+k");
-          await page.locator(".palette-input").fill(words);
+          // `fill` は鍵を打たないので、打った文字が端末に漏れる壊れ方が見えない。人と同じに、欄に移ってから打つ。
+          await page.locator(".palette-input:focus").waitFor();
+          // 日本語は鍵の出来事を起こさないので、英字も1つ打って消す。
+          await page.keyboard.press("x");
+          await page.keyboard.press("Backspace");
+          await page.keyboard.type(words);
         };
         const found = (page) => page.locator(".palette").getByRole("option", { name: words });
         const at = await open(device);
@@ -388,7 +393,7 @@ async function main() {
         await at.page.keyboard.press("Enter");
         if (offered === 0) await at.page.keyboard.press("Escape");
         await at.page.locator(".palette").waitFor({ state: "detached" });
-        // ここから打つ分だけが、前の画面に足される。定型文のほかの文字（開く鍵の k、Esc、Enter）が漏れても、
+        // ここから打つ分だけが、前の画面に足される。定型文のほかの文字（開く鍵の k、欄に打つ字、Esc、Enter）が漏れても、
         // 画面の文が変わる。行が改まるのを待たずに続けて打つと、打った文字が2度出ることがある。
         const leaked = "パレットで打った文字がシェルに届いた";
         await at.page.keyboard.press("Enter");
