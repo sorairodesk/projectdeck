@@ -418,6 +418,15 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
                 generated_at: now, devices: devices, work_host: nil, go_ahead: true,
                 project_hosts: [], service_host: "kawasetsu", service_mounts: [])))
         }
+        // 「モデルと推論」の画面の役割の既定と選択肢。見本では選んでも保存できない（403 の断りが出て、元の値に戻る）。
+        if isGet, parts == ["v2", "agent-defaults"] {
+            let efforts: [Effort] = [.low, .medium, .high, .xhigh, .max]
+            return (200, try encoder.encode(AgentDefaults(
+                chat: RoleDefault(model: "sonnet", effort: nil), work: RoleDefault(model: "sonnet", effort: nil),
+                coordinator: RoleDefault(model: "opus", effort: .high),
+                models: ["fable", "opus", "sonnet", "haiku"].map { ModelChoice(model: $0, efforts: efforts) },
+                efforts: efforts)))
+        }
         // 企画の画面を開くと読む。見本には進み具合もスレッドもないので空で返す（403 だと開くたびに「失敗しました」が出る）。
         if isGet, parts.count == 4, parts[1] == "projects", parts[3] == "progress" {
             return (200, try encoder.encode(ProgressPage(generated_at: now, project: parts[2], items: [])))

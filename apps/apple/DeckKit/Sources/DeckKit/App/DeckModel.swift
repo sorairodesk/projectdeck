@@ -501,14 +501,25 @@ public final class DeckModel {
         await perform { self.agentDefaults = try await self.client.agentDefaults() }
     }
 
-    /// 企画またはセッションの設定を保存する。値が `nil` のときは継承に戻る。
-    public func setAgentSettings(_ target: SettingsTarget, model: String?, effort: Effort?) async {
+    /// 企画またはセッションの設定を保存する。値が `nil` のときは継承に戻る。成功したら `true`。
+    /// 保存した値は、出来事のストリームで `state` に届く。
+    @discardableResult
+    public func setAgentSettings(_ target: SettingsTarget, model: String?, effort: Effort?) async -> Bool {
         await perform {
             let req = SetAgentSettingsRequest(
                 target: target, model: model, effort: effort,
                 idempotency_key: DeckAPIClient.newIdempotencyKey())
             _ = try await self.client.setAgentSettings(req)
         }
+    }
+
+    /// 画面で選んだ設定を保存し、今の値を取り直してから返す（#864）。出来事が届くのを待つと、遅れているか切れている間に
+    /// 画面が古い値を出し続け、次の操作で書き戻すため。保存できなくても取り直す（届いていたかもしれない）。
+    @discardableResult
+    public func saveAgentChoice(_ target: SettingsTarget, _ choice: AgentChoice) async -> Bool {
+        let saved = await setAgentSettings(target, model: choice.model, effort: choice.effort)
+        await refresh()
+        return saved
     }
 
     // MARK: Idea の操作
