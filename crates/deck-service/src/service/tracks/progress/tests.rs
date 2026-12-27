@@ -356,6 +356,12 @@ fn works_of_other_tracks_are_not_mixed_in() {
     let found = fresh(&mut memory, &now);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].track, TrackId("u".into()));
+    // 別の企画の、同じ Issue の作業も混ぜない。
+    let mut elsewhere = work(1, Some((30, PrState::Draft)));
+    elsewhere.work.project = ProjectId("another".into());
+    let mut now = now;
+    now.works.push(elsewhere);
+    assert_eq!(fresh(&mut memory, &now), vec![]);
 }
 
 /// まだスレッドのない Track で、定期の処理の節目と、ほかの道の節目が同時に来ても、スレッドは1本になる（#1210）。
