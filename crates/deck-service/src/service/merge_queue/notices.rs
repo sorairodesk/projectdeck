@@ -1011,9 +1011,31 @@ fn gave_up_text(text: &str) -> String {
 }
 
 impl Service {
-    /// 停止中の回に、知らせの記録を新しく保つ（[`NoticeMemory::touch`]）。
+    /// 停止中の回に、知らせの記録を新しく保つ（[`NoticeMemory::touch`]）。使える記録がなければ（長く落ちていたあとの
+    /// 起動など）、今ある節目を送らずに覚えて、記録を始める。再開まで覚えずにいると、起動から再開までの間の節目が
+    /// 届かない（#1747）。
     pub(super) fn keep_notices_fresh(&self) {
-        lock(&self.pr_notices).touch(self.clock.now());
+        let now = self.clock.now();
+        if lock(&self.pr_notices).seeded {
+            lock(&self.pr_notices).touch(now);
+            return;
+        }
+        let state = match lock(&self.inner).store.state() {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("deck-service: PR の知らせのために状態を読めない: {error}");
+                return;
+            }
+        };
+        let mut current = pr_notices(&state);
+        current.extend(self.merge_conflict_notices());
+        let mut memory = lock(&self.pr_notices);
+        // 読んでいる間に、止める前に始まった回が覚えていれば、そちらを使う。
+        if !memory.seeded {
+            memory.forget_reopened(&state, &current);
+            memory.take_new(current);
+            memory.keep(&state, now);
+        }
     }
 
     /// まだ渡していない PR の知らせを、これからの回で渡す、`track` の作業セッション。失敗が続いて止めている間に

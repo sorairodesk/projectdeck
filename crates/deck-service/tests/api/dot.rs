@@ -5775,6 +5775,43 @@ async fn a_merge_that_cannot_be_kept_for_the_dot_is_told_in_the_next_round() {
     assert_eq!(told(&h), [1, 1], "{:?}", h.runtime.calls());
 }
 
+/// #1747：1時間より長く落ちていた Deck を、bot を止めたまま起動しても、起動から再開までの間の merge が1回届く。落ちて
+/// いる間に進んだ節目は、これまでどおり送らずに覚える。
+#[tokio::test]
+async fn a_merge_after_a_paused_start_with_an_old_record_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_in_data_dir(dir.path());
+    let app = set_up_dot(&h, "").await;
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        written(&app, "start_track_session", start).await;
+    }
+    let open = |issue| issue_with_pr(issue, PrState::Open, false);
+    let merged = |issue| issue_with_pr(issue, PrState::Merged, false);
+    h.works.lock().unwrap().works[1] = open(2);
+    refetched(&h, open(1)).await;
+    pause_bot(&h);
+    notice_round(&h);
+    let now = h.clock.now().unix_secs();
+    h.service.shutdown();
+    drop((app, h));
+
+    let h = reopened(dir.path(), now + 2 * 3600, [open(1), merged(2)]);
+    for _ in 0..18 {
+        notice_round(&h);
+        h.advance(5 * 60);
+    }
+    h.works.lock().unwrap().works[0] = merged(1);
+    h.service.poll_works().unwrap();
+    notice_round(&h);
+    resume_bot(&h);
+    notice_rounds_with_idle_dots(&h);
+    let told =
+        [7, 8].map(|n| times_sent(&h, &format!("PR #{n} が merge されました。この作業で次に")));
+    assert_eq!(told, [1, 0], "{:?}", h.runtime.calls());
+}
+
 /// #1565：作業中のセッションの順番待ちに足す知らせは、再送の鍵と一緒に残すか、どちらも残さない。残せなければ
 /// 次の回に送り直し、1行だけになる。
 #[tokio::test]
