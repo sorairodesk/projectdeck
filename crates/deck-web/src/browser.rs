@@ -466,8 +466,9 @@ pub fn stored_draft(name: &str) -> Option<draft_store::Restored> {
 
 /// 下書きを残す。すぐには書かず、打つのが止まってから（[`draft_store::DEBOUNCE_MS`]）書く。
 /// 画面が隠れるとき（裏に回す、閉じる）は待たずに書く。書けなくても入力は止めない。
-pub fn save_draft(name: String, text: String) {
-    PENDING_DRAFTS.with_borrow_mut(|pending| pending.insert(name, text));
+/// `maybe_sent` は、先に届いているかもしれない文が入っているか（#1639）。
+pub fn save_draft(name: String, text: String, maybe_sent: bool) {
+    PENDING_DRAFTS.with_borrow_mut(|pending| pending.insert(name, text, maybe_sent));
     let Some(window) = web_sys::window() else {
         return;
     };

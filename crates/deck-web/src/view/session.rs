@@ -1766,7 +1766,7 @@ fn SessionComposer(
                 outbox.update(Outbox::retry);
                 drain();
             })
-            on_discard=Callback::new(move |back: String| {
+            on_discard=Callback::new(move |back: crate::outbox::Unsent| {
                 explaining.set(false);
                 // 取りやめたレビューの文は、コメントとして一覧に残っている。
                 review_sent.try_set_value(None);

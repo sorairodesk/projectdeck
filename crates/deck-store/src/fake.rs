@@ -82,6 +82,10 @@ pub struct MemoryStore {
     pub fail_event_reads: Arc<AtomicBool>,
     /// 鍵のない順番待ちの行の書き込みを失敗させる（保存の失敗の試験用、#1566）。複製とも共有する。
     pub fail_queue_writes: Arc<AtomicBool>,
+    /// 立てている間、発言を読めない（試験用、#1581）。複製とも共有する。
+    pub fail_message_reads: Arc<AtomicBool>,
+    /// [`DeckStore::messages`] が返した発言の数の合計（読み直していないかの試験用、#1581）。複製とも共有する。
+    pub messages_read: Arc<std::sync::atomic::AtomicUsize>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
@@ -1417,6 +1421,9 @@ impl DeckStore for MemoryStore {
         session: &SessionId,
         query: &MessagePageQuery,
     ) -> Result<MessagePage, StoreError> {
+        if self.fail_message_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("発言の読み取りに失敗（試験）".into()));
+        }
         let mut all: Vec<_> = self
             .messages
             .iter()
@@ -1436,6 +1443,8 @@ impl DeckStore for MemoryStore {
             let skip = all.len().saturating_sub(limit);
             (all[skip..].to_vec(), skip > 0)
         };
+        self.messages_read
+            .fetch_add(messages.len(), Ordering::SeqCst);
         Ok(MessagePage {
             session: session.clone(),
             messages,
