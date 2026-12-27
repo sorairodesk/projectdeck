@@ -149,6 +149,7 @@ impl Service {
             .collect();
         // 判定は作業フォルダの git を読むので、状態を写してから、ロックを持たずにする。
         let state = lock(&self.inner).store.state()?;
+        let adopted = super::adoption::all_adopted(&state);
         let repos = configs
             .into_iter()
             .zip(lists)
@@ -157,7 +158,18 @@ impl Service {
                     .prs
                     .iter()
                     .filter_map(|pr| {
-                        let reason = (queue.pr_gate)(&state, &config.repo, pr).err()?;
+                        let mut reason = (queue.pr_gate)(&state, &config.repo, pr).err()?;
+                        // 上げれば読み始める PR には、次の一手を添える（#2209）。merge 先だけが違う設定のどれかで始まる。
+                        let mut same = queue.repos.iter().filter(|c| {
+                            c.project == config.project && same_repo(&c.repo, &config.repo)
+                        });
+                        let gate = &*queue.pr_gate;
+                        if let Some(waits) = same.find_map(|c| {
+                            super::adoption::starts_once_adopted(gate, &state, &adopted, c, pr)
+                        }) {
+                            reason.push_str("。独立レビューやキューは、");
+                            reason.push_str(waits.next_step());
+                        }
                         Some(external_pr(pr, &reason))
                     })
                     .collect();

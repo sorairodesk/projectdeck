@@ -760,6 +760,7 @@ fn a_stuck_review_is_still_counted_after_a_restart() {
             pause(&h);
             h.tick();
             assert!(!h.service.stuck_prs().unseen.is_empty());
+            assert!(!h.service.unadopted_prs().unseen.is_empty());
             resume(&h);
         } else {
             restart(&h);

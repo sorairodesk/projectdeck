@@ -180,6 +180,8 @@ pub struct MergeQueue {
     ready_refused: Mutex<HashMap<(String, u32), (String, withdraw::Retry)>>,
     /// 独立レビューが終わらずに止まっている PR の一覧（[`stuck`]）。
     stuck: Mutex<stuck::StuckLists>,
+    /// Track を Todo に上げれば読み始める PR の一覧（[`adoption`]）。
+    unadopted: Mutex<adoption::UnadoptedLists>,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
     test_ideas: Mutex<test_ideas::Pending>,
     /// 2人目のレビュー担当（#685）。なければ1人目だけで読む。
@@ -212,6 +214,7 @@ impl MergeQueue {
             released: Default::default(),
             ready_refused: Default::default(),
             stuck: Default::default(),
+            unadopted: Default::default(),
             test_ideas: Default::default(),
             second_review: None,
             open_lists: Default::default(),
@@ -619,6 +622,7 @@ impl Service {
         config: &QueueRepo,
     ) -> Result<(), StoreError> {
         self.forget_stuck(queue, config);
+        self.forget_unadopted(queue, config);
         let mut open = take_off::OpenList::new(queue, config);
         report(config, self.take_off_only(queue, config, &mut open))?;
         report(config, self.review_only_repo(queue, config, &mut open))
@@ -651,6 +655,7 @@ impl Service {
         let unfinished = self.withdraw_unfit(queue, config, &mut open)?;
         self.hold_left_behind(queue, config, &open)?;
         let advanced = self.advance_open(queue, config, &mut open, &unfinished, &left);
+        self.note_unadopted(queue, config, &open)?;
         // ほかの PR の失敗で途中で終わっても、止めている PR は見る。
         self.keep_withheld(queue, config, &open, &unfinished)?;
         advanced
@@ -1065,6 +1070,7 @@ impl From<SourceError> for QueueError {
 
 pub(super) mod notices;
 pub(crate) use notices::{NOTICES_FILE, NoticeMemory, WORK_GUIDE};
+pub(super) mod adoption;
 mod catch_up;
 mod conflicts;
 mod deps;
