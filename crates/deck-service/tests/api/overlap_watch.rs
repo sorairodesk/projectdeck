@@ -801,3 +801,158 @@ async fn a_replaced_session_is_not_named_and_does_not_change_which_track_came_fi
         );
     }
 }
+
+/// 先の Track（#2、`two`）で、前からある会話が許可を待ったまま残り、10分あとに始めた新しい会話が手を止めている。
+/// 動いた時刻は、変えた時刻にする。戻り値は、前からある会話と新しい会話。
+fn leave_earlier_waiting(pair: &Pair) -> (SessionId, SessionId) {
+    let (left, _) = pair.sessions[0].clone();
+    let new = SessionId("a-new-one".into());
+    pair.h.emit(vec![moved_session(
+        pair,
+        &left,
+        0,
+        SessionState::WaitingPermission,
+    )]);
+    pair.h.advance(10 * 60);
+    pair.h.emit(vec![
+        moved_session(pair, &new, 10 * 60, SessionState::Idle),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(pair.earlier.clone()),
+            session: new.clone(),
+        }),
+    ]);
+    (left, new)
+}
+
+/// 先の Track の worktree の会話が、今 `state` になった。`started` は [`T0`] からの秒。
+fn moved_session(pair: &Pair, id: &SessionId, started: i64, state: SessionState) -> DeckEvent {
+    let mut seen = work_session(id, &pair.sessions[0].1, state);
+    seen.started_at = Some(at(T0 + started));
+    seen.observed = Some(SessionObservation {
+        at: pair.h.clock.now(),
+        source: ObservationSource::AgentsCli,
+    });
+    DeckEvent::SessionUpdated(seen)
+}
+
+/// 許可を待ったまま放った古い会話ではなく、そのあとに動いた新しい会話の ID を dot に知らせる。古い会話を再開して
+/// 待っているなら、そちらのまま（#892 の4）。
+#[tokio::test]
+async fn a_waiting_session_left_behind_is_not_named() {
+    for resumed in [false, true] {
+        let places = tempfile::tempdir().unwrap();
+        let (store, idle) = (MemoryStore::default(), SessionState::Idle);
+        let pair = conflicting_pair(store, None, places.path(), true, idle).await;
+        let h = &pair.h;
+        let (left, new) = leave_earlier_waiting(&pair);
+        if resumed {
+            for state in [SessionState::Working, SessionState::WaitingPermission] {
+                h.advance(60);
+                h.emit(vec![moved_session(&pair, &left, 0, state)]);
+            }
+        }
+        h.service.watch_overlaps().unwrap();
+        h.service.tick_coordinators();
+        let told = sent_with(h, "merge されたあと");
+        assert_eq!(told.len(), 1, "{told:?}");
+        let (named, other) = if resumed { (left, new) } else { (new, left) };
+        let text = &told[0].1;
+        assert!(
+            text.contains(&format!("作業セッション ID {named}")),
+            "{resumed} {text}"
+        );
+        assert!(!text.contains(&other.0), "{resumed} {text}");
+    }
+}
+
+/// 判断待ちを出してから会話を替え、次の見張りの前に「dot に分けさせる」を選んでも、今の会話の ID を知らせる
+/// （#892 の5）。
+#[tokio::test]
+async fn splitting_names_the_session_that_took_over_after_the_last_look() {
+    // 前の会話が待機中のまま残っていても、もう終わっていても同じ。
+    for old in [SessionState::Idle, SessionState::Done] {
+        let places = tempfile::tempdir().unwrap();
+        let (store, idle) = (MemoryStore::default(), SessionState::Idle);
+        let pair = conflicting_pair(store, None, places.path(), true, idle).await;
+        let h = &pair.h;
+        h.service.watch_overlaps().unwrap();
+        h.service.tick_coordinators();
+        h.advance(60 * 60);
+        h.service.watch_overlaps().unwrap();
+        let asks = pair_asks(h).await;
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        let (before, after) = swap_earlier_session(&pair, old);
+        let _: AttentionItem = read(answer(h, &asks[0].id, choose(1), "a1").await).await;
+        h.service.tick_coordinators();
+        let split = sent_with(h, "区画を見直して");
+        assert_eq!(split.len(), 1, "{split:?}");
+        let text = &split[0].1;
+        for named in [&after, &pair.later_session] {
+            assert!(
+                text.contains(&format!("作業セッション ID {named}")),
+                "{old:?} {text}"
+            );
+        }
+        assert!(!text.contains(&before.0), "{old:?} {text}");
+    }
+}
+
+/// 同じ Track の別の worktree の会話へ選び直すのは、前の会話がもう使えないときだけ。作業フォルダを今は読めないだけの
+/// 会話はそのままにし、続けられない前の実行の Codex は選ばない（#892 の5）。
+#[tokio::test]
+async fn splitting_names_another_worktree_only_when_the_old_session_is_gone() {
+    let cases = [
+        (SessionState::Idle, true),
+        (SessionState::Idle, false),
+        (SessionState::Done, true),
+    ];
+    for (old, readable) in cases {
+        let places = tempfile::tempdir().unwrap();
+        let (store, idle) = (MemoryStore::default(), SessionState::Idle);
+        let pair = conflicting_pair(store, None, places.path(), true, idle).await;
+        let h = &pair.h;
+        h.service.watch_overlaps().unwrap();
+        h.service.tick_coordinators();
+        h.advance(60 * 60);
+        h.service.watch_overlaps().unwrap();
+        let asks = pair_asks(h).await;
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        let three = places.path().join("three");
+        let add = ["worktree", "add", "-q", "--detach"];
+        let args = [&add[..], &[three.to_str().unwrap(), "origin/develop"]].concat();
+        git(&pair.two, &args);
+        let (before, dir) = pair.sessions[0].clone();
+        let mut seen = work_session(&before, &dir, old);
+        if !readable {
+            seen.cwd = None;
+        }
+        let mut events = vec![DeckEvent::SessionUpdated(seen)];
+        for (n, provider) in [Provider::ClaudeCode, Provider::Codex]
+            .into_iter()
+            .enumerate()
+        {
+            let id = SessionId(format!("elsewhere-{n}"));
+            let mut seen = work_session(&id, &three, SessionState::Unknown);
+            seen.provider = provider;
+            events.push(DeckEvent::SessionUpdated(seen));
+            events.push(DeckEvent::BindingAdded(WorkBinding {
+                target: BindingTarget::Track(pair.earlier.clone()),
+                session: id,
+            }));
+        }
+        h.emit(events);
+        let _: AttentionItem = read(answer(h, &asks[0].id, choose(1), "a1").await).await;
+        h.service.tick_coordinators();
+        let split = sent_with(h, "区画を見直して");
+        assert_eq!(split.len(), 1, "{split:?}");
+        let named = match old {
+            SessionState::Idle => before,
+            _ => SessionId("elsewhere-0".into()),
+        };
+        assert!(
+            split[0].1.contains(&format!("作業セッション ID {named}")),
+            "{old:?} {readable} {}",
+            split[0].1
+        );
+    }
+}

@@ -17,8 +17,9 @@
 //!   途中で別の会話に替えても入れ替わらないよう、終わったものも含めて、その Track の一番早いものを使う。
 //!   一度見つけた組の先後は覚えておき、dot への知らせと利用者の判断待ちで同じにする（#788）。
 //! - 知らせる会話：1つの worktree に会話が2つ以上あれば、動いているもの、許可や回答を待っているもの、
-//!   手を止めているもの、前の実行のもの（`Unknown`）の順に、その中では新しいものを選ぶ
-//!   （[`current_first`]、#787）。
+//!   手を止めているもの、前の実行のもの（`Unknown`）の順に、その中では新しいものを選ぶ。許可や回答を待ったまま
+//!   放った会話は、そのあとに動いて手を止めている会話より後にする（[`current_first`]、#787・#892）。
+//!   次の見張りまでに会話を替えていることがあるので、「dot に分けさせる」と答えたときに選び直す。
 //! - 知らせ方：ぶつかる組を見つけたら、1つの dot（組の先の Track の企画の。いなければもう一方の企画の）に
 //!   先後を添えて1回知らせ、後の作業に伝えてもらう。[`REPORT_SECS`] 秒たってもぶつかったままなら、
 //!   組ごとの判断待ち（`overlap-pair:<先の Track>:<後の Track>:<開いた時刻>`）で、利用者にどうするかを
@@ -54,7 +55,8 @@ use super::bot_send::BotSent;
 use super::codex_messages::is_codex_drain_refusal;
 use super::diff::session_repos;
 use super::dot_workers::WORKER_NOTICE;
-use super::executor_guard::cannot_resume;
+use super::executor_guard::{cannot_resume, is_leaving};
+use super::moved::{MovedMemo, MovedRound};
 use super::{Service, is_ended, lock, tracks};
 use crate::coordinator::coordinator_id;
 use crate::worktree_overlap::{self, Look, Scratch};
@@ -91,6 +93,8 @@ pub(crate) struct OverlapWatch {
     last: Option<Timestamp>,
     /// この PC の git が古くて比べられないことを、記録に1回だけ書いた。
     warned: bool,
+    /// 待ちのまま放った会話を見分けるための、会話が最後に動いた時刻の覚え。
+    moved: MovedMemo,
 }
 
 /// 覚えのファイルの中身。サービスを起こし直しても、同じ組を dot に知らせ直さず、利用者が閉じた
@@ -344,6 +348,11 @@ impl OverlapWatch {
             if self.file.asked.values().any(|asked| &asked.id == id) {
                 continue;
             }
+            // 状態を読んだあとに答えて、「待たせる」などができなかった判断待ち。もう閉じているので引き取らず、下で
+            // 聞き直す（#892）。
+            if self.file.failed.values().any(|failed| &failed.id == id) {
+                continue;
+            }
             let Some((earlier, later)) = pair_tracks(id) else {
                 continue;
             };
@@ -547,6 +556,19 @@ fn watched(track: &Track) -> bool {
     track.archived_at.is_none() && matches!(track.column, Column::InProgress | Column::Preview)
 }
 
+/// Track に紐づいた作業の会話（終わったものも含む）。
+fn track_work_sessions<'a>(
+    track: &Track,
+    state: &StoredState,
+    sessions: &HashMap<&SessionId, &'a AgentSession>,
+) -> Vec<&'a AgentSession> {
+    tracks::track_session_ids(track, &state.bindings)
+        .into_iter()
+        .filter_map(|id| sessions.get(id).copied())
+        .filter(|session| session.role == Some(SessionRole::Work))
+        .collect()
+}
+
 /// Track の作業を始めた時刻：その Track の作業の会話（終わったものも含む）のうち、一番早いもの。会話を
 /// 途中で替えても変わらない（#788）。会話の始まりが分からなければ、Track を作った時刻とする。
 fn work_started(track: &Track, sessions: &[&AgentSession]) -> Timestamp {
@@ -557,19 +579,54 @@ fn work_started(track: &Track, sessions: &[&AgentSession]) -> Timestamp {
         .unwrap_or(track.created_at)
 }
 
-/// 同じ worktree の会話のうち、今の作業をしているものが先に来るように並べる：動いているもの、許可・回答・
-/// 起こす順番を待っているもの、手を止めているもの、前の実行のもの（`Unknown`）の順に、その中では新しく
-/// 始めたものを先に（同じなら ID の順）。いつも同じ会話を選ぶ（#787）。状態だけで見分けるので、待ちのまま
-/// 放った古い会話は、手を止めている新しい会話より先に来る。
-fn current_first(sessions: &mut [&AgentSession]) {
+/// 会話と作業フォルダを、同じフォルダの中で今の作業をしている会話が先に来るように並べる：動いているもの、
+/// 許可・回答・起こす順番を待っているもの、手を止めているもの、前の実行のもの（`Unknown`）の順に、その中では
+/// 新しく始めたものを先に（同じなら ID の順）。いつも同じ会話を選ぶ（#787）。
+///
+/// 許可や回答を待ったまま放った古い会話は、状態だけでは今の会話と見分けられない。同じフォルダで手を止めている
+/// 会話のうち先頭のものが、そのあとに動いていれば、待っている方を手を止めているものの後に回す（#892）。`moved` は
+/// 最後に動いた時刻で、読むのが重いので、この比べ方が要るときだけ呼ぶ。分からなければ状態の順のままにする。
+fn current_first(
+    here: &mut [(&AgentSession, PathBuf)],
+    moved: &mut dyn FnMut(&SessionId) -> Option<Timestamp>,
+) {
+    const RESTING: u8 = 2;
     let rank = |s: &AgentSession| match s.state {
-        SessionState::Working => 3,
+        SessionState::Working => 4,
         SessionState::Unknown => 0,
-        state if super::send_queue::session_busy(state) => 2,
-        _ => 1,
+        state if super::send_queue::session_busy(state) => 3,
+        _ => RESTING,
     };
-    sessions
-        .sort_by(|a, b| (rank(b), b.started_at, &b.id.0).cmp(&(rank(a), a.started_at, &a.id.0)));
+    let mut left: HashSet<SessionId> = HashSet::new();
+    for (waiting, dir) in here.iter() {
+        if !matches!(
+            waiting.state,
+            SessionState::WaitingPermission | SessionState::WaitingInput
+        ) {
+            continue;
+        }
+        let resting = here
+            .iter()
+            .filter(|(s, at)| at == dir && rank(s) == RESTING)
+            .map(|(s, _)| *s)
+            .max_by_key(|s| (s.started_at, &s.id.0));
+        // もう終わる Codex には伝えられないので、代わりにしない。
+        let Some(resting) = resting.filter(|s| !is_leaving(s)) else {
+            continue;
+        };
+        if let (Some(before), Some(after)) = (moved(&waiting.id), moved(&resting.id))
+            && before < after
+        {
+            left.insert(waiting.id.clone());
+        }
+    }
+    let rank = |s: &AgentSession| match left.contains(&s.id) {
+        true => RESTING - 1,
+        false => rank(s),
+    };
+    here.sort_by(|(a, _), (b, _)| {
+        (rank(b), b.started_at, &b.id.0).cmp(&(rank(a), a.started_at, &a.id.0))
+    });
 }
 
 /// 組の名前。
@@ -910,6 +967,7 @@ impl Service {
         let sessions: HashMap<&SessionId, &AgentSession> =
             state.sessions.iter().map(|s| (&s.id, s)).collect();
         let removed = self.unused_projects(state);
+        let mut moved = lock(&self.overlap_watch).moved.round();
         for track in state.tracks.iter().filter(|t| watched(t)) {
             if self.cloud_thread(&track.id).is_some() {
                 continue;
@@ -921,27 +979,15 @@ impl Service {
                 continue;
             }
             let before = workers.len();
-            let mut mine: Vec<&AgentSession> = tracks::track_session_ids(track, &state.bindings)
-                .into_iter()
-                .filter_map(|id| sessions.get(id).copied())
-                .filter(|session| session.role == Some(SessionRole::Work))
-                .collect();
+            let mine = track_work_sessions(track, state, &sessions);
             let started = work_started(track, &mine);
-            mine.retain(|session| {
-                matches!(session.ownership, Ownership::Owned(_)) && !is_ended(session.state)
-            });
-            current_first(&mut mine);
-            for session in mine {
+            let (here, unread) = self.place_sessions(mine, &mut moved);
+            // 読めない作業は、ぶつかりがなくなったとは見なさない。
+            if unread {
+                skipped.insert(track.id.clone());
+            }
+            for (session, dir) in here {
                 let id = &session.id;
-                if self.ensure_not_restoring(id).is_err() {
-                    skipped.insert(track.id.clone());
-                    continue;
-                }
-                let Ok((dir, _)) = self.work_dir(id, "ぶつかりを確かめられる") else {
-                    // 読めない作業は、ぶつかりがなくなったとは見なさない。
-                    skipped.insert(track.id.clone());
-                    continue;
-                };
                 if seen.contains(&dir) {
                     continue;
                 }
@@ -965,6 +1011,7 @@ impl Service {
                 skipped.insert(track.id.clone());
             }
         }
+        moved.finish(&mut lock(&self.overlap_watch).moved);
         if workers.len() > MAX_WORKERS {
             eprintln!(
                 "deck-service: ぶつかりの見張り: 作業が {} あるので、先の {MAX_WORKERS} だけを比べる",
@@ -973,6 +1020,70 @@ impl Service {
             skipped.extend(workers.drain(MAX_WORKERS..).map(|w| w.track));
         }
         (workers, skipped, watching)
+    }
+
+    /// Track の作業の会話のうち、知らせられるもの（Deck が持つ、終わっていないもの）を作業フォルダと組にし、今の作業を
+    /// しているものが先に来るように並べる（[`current_first`]）。作業フォルダを読めない（チェックポイントを戻して
+    /// いるなど）会話があれば、除いて `true` を返す。`inner` を取るので、持ったまま呼ばない。
+    fn place_sessions<'a>(
+        &self,
+        mine: Vec<&'a AgentSession>,
+        moved: &mut MovedRound,
+    ) -> (Vec<(&'a AgentSession, PathBuf)>, bool) {
+        let mut unread = false;
+        let mut here = Vec::new();
+        for session in mine {
+            if !matches!(session.ownership, Ownership::Owned(_)) || is_ended(session.state) {
+                continue;
+            }
+            let dir = self
+                .ensure_not_restoring(&session.id)
+                .and_then(|()| self.work_dir(&session.id, "ぶつかりを確かめられる"));
+            match dir {
+                Ok((dir, _)) => here.push((session, dir)),
+                Err(_) => unread = true,
+            }
+        }
+        current_first(&mut here, &mut |id| {
+            moved.get(lock(&self.inner).store.as_ref(), id)
+        });
+        (here, unread)
+    }
+
+    /// 組の会話を、今の作業をしているものに選び直す（#892）。見張りは [`EVERY_SECS`] 秒おきなので、答えるまでに
+    /// 会話を替えていることがある。前と同じ worktree の会話から選び、前の会話がもう使えず、その worktree に会話が
+    /// なければ、同じ Track の別の worktree のものにする。どれもなければ変えない。
+    fn retake_sessions(&self, asked: &mut Asked) {
+        let state = match lock(&self.inner).store.state() {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!(
+                    "deck-service: ぶつかりの見張り: 今の会話を選び直せない（前に選んだものを知らせる）: {error}"
+                );
+                return;
+            }
+        };
+        let sessions: HashMap<&SessionId, &AgentSession> =
+            state.sessions.iter().map(|s| (&s.id, s)).collect();
+        let mut moved = MovedMemo::default().round();
+        for side in [&mut asked.earlier, &mut asked.later] {
+            let Some(track) = state.tracks.iter().find(|t| t.id == side.track) else {
+                continue;
+            };
+            let mine = track_work_sessions(track, &state, &sessions);
+            let (mut here, _) = self.place_sessions(mine, &mut moved);
+            here.retain(|(session, _)| !cannot_resume(session));
+            let before = self.work_dir(&side.session, "ぶつかりを確かめられる").ok();
+            let same = here
+                .iter()
+                .find(|(_, dir)| before.as_ref().is_some_and(|(before, _)| before == dir));
+            let gone = sessions
+                .get(&side.session)
+                .is_none_or(|s| is_ended(s.state) || cannot_resume(s));
+            if let Some((session, _)) = same.or(here.first().filter(|_| gone)) {
+                side.session = session.id.clone();
+            }
+        }
     }
 
     /// 長く続くぶつかりを組ごとの判断待ちで聞き、答える前に解けた組の判断待ちを失効させる。
@@ -1043,7 +1154,7 @@ impl Service {
         runtime: &mut dyn AgentRuntime,
         item: &AttentionItem,
     ) {
-        let Some((key, asked)) = lock(&self.overlap_watch).answered(&item.id) else {
+        let Some((key, mut asked)) = lock(&self.overlap_watch).answered(&item.id) else {
             return;
         };
         match chosen(item) {
@@ -1057,6 +1168,7 @@ impl Service {
                 }
             }
             Some(SPLIT_OPTION) => {
+                self.retake_sessions(&mut asked);
                 if let Err(reason) = self.tell_dot_to_split(runtime, &asked) {
                     lock(&self.overlap_watch).hold_failed(&key, &item.id, reason);
                 }
@@ -1503,6 +1615,30 @@ mod tests {
         assert!(watch.file.failed.is_empty());
     }
 
+    /// 見張りが状態を読んだあとに「待たせる」と答え、それができなかった。読んだ状態ではまだ開いているが、もう
+    /// 答えた判断待ちなので引き取らず、その回に理由を添えて聞き直す（#892 の6）。
+    #[test]
+    fn a_hold_that_failed_while_looking_is_not_taken_as_open() {
+        let mut watch = OverlapWatch::default();
+        let one = found(vec![clash("a", "b", "p")]);
+        let no_dot = |_: &ProjectId| false;
+        let plan = plan_open(&mut watch, &one, at(0), &no_dot);
+        let id = AttentionId("overlap-pair:a:b:1".into());
+        opened(&mut watch, &plan.ask[0], &id.0);
+        let (key, _) = watch.answered(&id).unwrap();
+        watch.hold_failed(&key, &id, "輪になる".into());
+
+        let plan = watch.plan(&one, at(900), &no_dot, &BTreeSet::from([id.clone()]));
+        assert!(plan.close.is_empty(), "{plan:?}");
+        assert_eq!(plan.ask.len(), 1, "{plan:?}");
+        assert_eq!(plan.ask[0].failed.as_ref().unwrap().id, id);
+        // ほかの判断待ちが開いていれば、今までどおり引き取って重ねない。
+        let other = AttentionId("overlap-pair:a:b:2".into());
+        let plan = watch.plan(&one, at(1800), &no_dot, &BTreeSet::from([other.clone()]));
+        assert!(plan.ask.is_empty() && plan.close.is_empty(), "{plan:?}");
+        assert_eq!(watch.file.asked[&key].id, other);
+    }
+
     #[test]
     fn a_pair_that_could_not_be_read_is_not_forgotten() {
         for has_dot in [true, false] {
@@ -1746,13 +1882,61 @@ mod tests {
         }
     }
 
+    /// [`current_first`] で並べた ID。`dir` は作業フォルダ、`moved` は最後に動いた時刻。
+    fn order_in(
+        talks: &[AgentSession],
+        dir: &dyn Fn(&str) -> &'static str,
+        moved: &dyn Fn(&str) -> Option<i64>,
+    ) -> Vec<String> {
+        let mut here: Vec<(&AgentSession, PathBuf)> =
+            talks.iter().map(|s| (s, dir(&s.id.0).into())).collect();
+        current_first(&mut here, &mut |id| moved(&id.0).map(at));
+        here.iter().map(|(s, _)| s.id.0.clone()).collect()
+    }
+
+    /// 許可か回答を待ったまま放った会話は、同じフォルダでそのあとに動いた、手を止めている会話より後にする（#892）。
+    #[test]
+    fn a_session_left_waiting_comes_after_the_one_that_moved_later() {
+        use SessionState::{Idle, Interrupted, Queued, Unknown, WaitingInput, WaitingPermission};
+        let same = |_: &str| "/w";
+        let later = |id: &str| Some(if id == "new" { 30 } else { 20 });
+        for waiting in [WaitingPermission, WaitingInput] {
+            let talks = [
+                talk("left", waiting, Some(0)),
+                talk("new", Idle, Some(10)),
+                talk("before", Unknown, Some(25)),
+            ];
+            assert_eq!(order_in(&talks, &same, &later), ["new", "left", "before"]);
+            // あとに動いたのが待っている方（再開した会話）か、同じ時刻か、片方の時刻が分からなければ、待っている方を先に。
+            let kept = ["left", "new", "before"];
+            let resumed = |id: &str| Some(if id == "left" { 40 } else { 30 });
+            assert_eq!(order_in(&talks, &same, &resumed), kept);
+            assert_eq!(order_in(&talks, &same, &|_| Some(30)), kept);
+            let unknown = |id: &str| (id == "new").then_some(30);
+            assert_eq!(order_in(&talks, &same, &unknown), kept);
+            // 別のフォルダの会話とは比べない。
+            let apart = |id: &str| if id == "new" { "/x" } else { "/w" };
+            assert_eq!(order_in(&talks, &apart, &later), kept);
+        }
+        // 起こす順番を待っている会話は、放ったものではない。
+        let queued = [talk("left", Queued, Some(0)), talk("new", Idle, Some(10))];
+        assert_eq!(order_in(&queued, &same, &later), ["left", "new"]);
+        // 手を止めている会話どうしは、動いた時刻では入れ替えない。
+        let idle = [talk("left", Idle, Some(20)), talk("new", Idle, Some(10))];
+        assert_eq!(order_in(&idle, &same, &later), ["left", "new"]);
+        // もう終わる Codex は、代わりにしない（#2146）。
+        let mut codex = talk("new", Interrupted, Some(10));
+        let left = talk("left", WaitingPermission, Some(0));
+        let order = |codex: &AgentSession| order_in(&[left.clone(), codex.clone()], &same, &later);
+        assert_eq!(order(&codex), ["new", "left"]);
+        codex.provider = Provider::Codex;
+        assert_eq!(order(&codex), ["left", "new"]);
+    }
+
     #[test]
     fn the_session_doing_the_work_is_always_chosen_first() {
-        let order = |talks: &[AgentSession]| {
-            let mut refs: Vec<&AgentSession> = talks.iter().collect();
-            current_first(&mut refs);
-            refs.iter().map(|s| s.id.0.clone()).collect::<Vec<_>>()
-        };
+        // 動いた時刻が分からなければ、状態の順で決める。
+        let order = |talks: &[AgentSession]| order_in(talks, &|_| "/w", &|_| None);
         use SessionState::{Idle, Interrupted, Unknown, WaitingInput, WaitingPermission, Working};
         // 手を止めている会話どうしなら新しいものを先に。前の実行のものは、新しくても後に。
         let mut talks = vec![
