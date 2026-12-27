@@ -4103,6 +4103,10 @@ async fn queue_failures_are_not_sent_after_a_fix_stop() {
         stopped[0].contains("外だと確かめられたときの1回だけ"),
         "{stopped:?}"
     );
+    assert!(
+        stopped[0].contains("merge 先の新しい変更と合わせて落ちたものは、外に数えず"),
+        "{stopped:?}"
+    );
 
     ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
     ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
