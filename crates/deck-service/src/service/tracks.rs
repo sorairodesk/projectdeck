@@ -1314,7 +1314,7 @@ fn agent_badge(
 }
 
 /// 列の中の並び。判断待ちがあるもの、優先度の高い順、更新の新しい順。
-/// 優先度は 0 が最も高く、4 保留が最後。優先度のない Track は 保留のあと。
+/// 優先度は 0 が最も高く、4 いつかが最後。優先度のない Track はそのあと。
 pub(super) fn sort_key(track: &Track, waiting: bool, updated: Timestamp) -> String {
     let priority = track.priority.map_or(5, |p| p.value());
     let age = SORT_TIME_MAX - updated.unix_secs().clamp(0, SORT_TIME_MAX);
@@ -1618,7 +1618,7 @@ mod tests {
         assert!(key(Some(Priority::P1)) < key(Some(Priority::P2)));
         assert!(key(Some(Priority::P2)) < key(Some(Priority::P3)));
         assert!(key(Some(Priority::P3)) < key(Some(Priority::P4)));
-        // 4 保留は優先度つきの最後で、優先度なしはさらにあと。
+        // 4 いつかは優先度つきの最後で、優先度なしはさらにあと。
         assert!(key(Some(Priority::P4)) < key(None));
     }
 
