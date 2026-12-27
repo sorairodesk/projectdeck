@@ -38,8 +38,6 @@ pub(super) fn dispatch(
     }
 }
 
-/// コメント行を送る間隔。iPhone・Mac のアプリは45秒なにも届かなければつなぎ直す（`DeckEventStream.swift`）ので、延ばす
-/// ときはアプリの秒数も直す。
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
 /// `ping=true` のストリームに `event: ping` を送る間隔。Web 版はこの数倍の間なにも届かなければ開き直す。
 const PING: Duration = Duration::from_secs(15);
