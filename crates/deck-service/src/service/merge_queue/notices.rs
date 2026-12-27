@@ -113,6 +113,8 @@ pub(crate) const DRAFT_IDLE_QUIET_SECS: i64 = 3 * 60;
 
 /// 同じ知らせを作業セッションに送れなかったのがこの回数続いたら、送り直しをやめる。
 pub(crate) const NOTICE_RETRIES: u32 = 5;
+/// 直しを進められない間の長さを数える刻み（秒）。
+const WAIT_STEP_SECS: i64 = 60;
 /// 止めたまま起動したとき、今ある節目を覚える前に、GitHub の最初の取得の成功を待つ長さ（30分）。
 const FIRST_FETCH_SECS: i64 = 30 * 60;
 
@@ -130,6 +132,8 @@ pub(crate) struct NoticeMemory {
     unseeded_since: Option<Timestamp>,
     /// PR（`owner/repo#番号`、小文字）ごとの CI の直しの繰り返し。
     loops: BTreeMap<String, PrLoop>,
+    /// 直しを進められない間の長さを、最後に数えた時刻（Unix 秒）。
+    timed_at: Option<i64>,
     /// 直前の回に今の状態にあった節目の鍵。ファイルにはこの中の知らせ済みだけを残す。
     current: HashSet<String>,
     /// PR の merge を知らせた回に、まだ merge された値でなかった、同じ PR の作業。
@@ -984,6 +988,36 @@ impl NoticeMemory {
         }
     }
 
+    /// 走らなかったと知らせた head から、`head` に替わった。あとで前の head に戻って落ちたら、ふつうの失敗として知らせる。
+    pub(crate) fn forget_older_not_run(&mut self, key: &str, head: &str) {
+        let Some(record) = self.loops.get_mut(key) else {
+            return;
+        };
+        if record.not_run.as_deref().is_none_or(|told| told == head) {
+            return;
+        }
+        let told = record.clone();
+        record.not_run = None;
+        record.not_run_at = None;
+        self.forget_not_run(key, &told);
+    }
+
+    /// 前に呼んでから今までを、`waits` の PR の直しの時間の上限から差し引く（[`PrLoop::wait`]）。記録のファイルを
+    /// 書き続けないよう、[`WAIT_STEP_SECS`] 秒たまるまでは何もしない。
+    pub(crate) fn pass_time(&mut self, now: i64, waits: impl Fn(&str, &PrLoop) -> bool) {
+        let passed = now.saturating_sub(*self.timed_at.get_or_insert(now));
+        if (0..WAIT_STEP_SECS).contains(&passed) {
+            return;
+        }
+        self.timed_at = Some(now);
+        // 時計が戻ったら、差し引かずに今から数え直す。
+        for (key, record) in self.loops.iter_mut().filter(|_| passed > 0) {
+            if waits(key, record) {
+                record.wait(passed, now);
+            }
+        }
+    }
+
     pub(crate) fn loops(&self) -> &BTreeMap<String, PrLoop> {
         &self.loops
     }
@@ -1058,9 +1092,14 @@ impl Service {
     /// いる間の古い節目が、再開のあとにまとめて届く。取得できないままなら、[`FIRST_FETCH_SECS`] 秒で待つのをやめる。
     pub(super) fn keep_notices_fresh(&self) {
         let now = self.clock.now();
-        if lock(&self.pr_notices).seeded {
-            lock(&self.pr_notices).touch(now);
-            return;
+        {
+            let mut memory = lock(&self.pr_notices);
+            if memory.seeded {
+                // 止めている間は、どの PR の直しも進まない（#2163）。
+                memory.pass_time(now.unix_secs(), |_, _| true);
+                memory.touch(now);
+                return;
+            }
         }
         let fetched = lock(&self.inner).sources[0].last_success_at.is_some();
         let since = *lock(&self.pr_notices).unseeded_since.get_or_insert(now);
@@ -1229,7 +1268,8 @@ impl Service {
             let mut unconfirmed = lock(&self.pr_notices).doubtful.contains(&notice.key);
             // CI の直しの知らせは、何回目かを送信の再送の鍵に入れる（同じ head を数え直したあとにもう一度
             // 知らせるとき、前の知らせの再送として捨てられないように）。
-            let mut round = None;
+            // 同じ節目をもう一度知らせるときに、前の知らせの再送と見分ける印。
+            let mut turn = None;
             // 渡せなかったときに、CI の直しの回数を戻すための写し。
             let before = notice.fix.as_ref().map(|fix| {
                 let key = repo_key(fix.pr());
@@ -1246,9 +1286,12 @@ impl Service {
                     match self.fix_failure(&state, pr, head, now) {
                         FixGo::Tell { extra, round: r } => {
                             notice.text.push_str(&extra);
-                            round = Some(r);
+                            turn = Some(format!("r{r}"));
                         }
-                        FixGo::NotRun(text) => notice.text = text,
+                        FixGo::NotRun { text, at } => {
+                            notice.text = text;
+                            turn = Some(format!("n{at}"));
+                        }
                         FixGo::Skip => {
                             seen(&notice.key);
                             continue;
@@ -1314,8 +1357,8 @@ impl Service {
                     attachments: Vec::new(),
                     interrupt: false,
                     // 渡す前に終わった会話の分を、引き継いだ会話へ送り直せるように、宛先も入れる（#1706）。
-                    idempotency_key: IdempotencyKey(match round {
-                        Some(round) => format!("pr-notice:{}:r{round}:{}", notice.key, session.id),
+                    idempotency_key: IdempotencyKey(match &turn {
+                        Some(turn) => format!("pr-notice:{}:{turn}:{}", notice.key, session.id),
                         None => format!("pr-notice:{}:{}", notice.key, session.id),
                     }),
                 };
@@ -1487,15 +1530,19 @@ impl Service {
             && pick_writer(&writers(state, target)).is_some_and(|s| s.provider == Provider::Codex)
     }
 
-    /// `prs` のうち、作業の採用を取り消したもの（[`Service::target_withdrawn`]）の鍵。
-    pub(in crate::service) fn withdrawn_prs<'a>(
+    /// `prs` のうち、直しを進められないもの（書く会話が利用枠の戻りを待っているか、作業の採用を取り消した）の鍵。
+    pub(in crate::service) fn waiting_prs<'a>(
         &self,
         state: &StoredState,
         prs: impl Iterator<Item = &'a GitHubItem>,
     ) -> HashSet<String> {
-        prs.filter(|pr| self.target_withdrawn(state, &NoticeTarget::Pr((*pr).clone())))
-            .map(repo_key)
-            .collect()
+        prs.filter(|pr| {
+            let target = NoticeTarget::Pr((*pr).clone());
+            pick_writer(&writers(state, &target)).is_some_and(|s| self.limit_goes_on(&s.id))
+                || self.target_withdrawn(state, &target)
+        })
+        .map(repo_key)
+        .collect()
     }
 
     /// `prs` のうち、書く作業が作業フォルダの守りで起こせないもの（[`Service::target_guarded`]）の鍵。
@@ -2034,6 +2081,35 @@ mod tests {
             let mut again = NoticeMemory::open(file.clone(), NOW);
             assert!(take_and_tell(&mut again, vec![notice("old"), notice("new")]).is_empty());
         }
+    }
+
+    #[test]
+    fn waiting_time_is_taken_off_only_from_the_prs_that_wait() {
+        let mut memory = NoticeMemory::default();
+        for key in ["waits", "works"] {
+            let record = PrLoop {
+                first_at: Some(100),
+                ..PrLoop::default()
+            };
+            memory.loops_mut().insert(key.into(), record);
+        }
+        let first = |memory: &NoticeMemory| {
+            ["waits", "works"].map(|key| memory.loops()[key].first_at.unwrap())
+        };
+        let mut pass = |now, waiting: bool| {
+            memory.pass_time(now, |key, _| waiting && key == "waits");
+            first(&memory)
+        };
+        assert_eq!(
+            pass(1_000, true),
+            [100, 100],
+            "初めは、いつから待つか分からない"
+        );
+        assert_eq!(pass(1_059, true), [100, 100], "60秒たまるまで数えない");
+        assert_eq!(pass(1_060, true), [160, 100]);
+        assert_eq!(pass(2_000, false), [160, 100], "進めていた間");
+        assert_eq!(pass(1_500, true), [160, 100], "時計が戻った");
+        assert_eq!(pass(9_500, true), [8_160, 100]);
     }
 
     #[test]
