@@ -101,6 +101,7 @@ run auto || fail "失敗にした"
 [ "$(active)" = next ] || fail "6時間を過ぎても割り込まない"
 has "6 時間を過ぎても作業中のセッションがある（1）"
 has "まだ始まっていない会話が 2 個ある"
+row 'r["result"] == "interrupt"'
 
 # ドレインに入ったのに返事が誤りなら、解いてやめる（入れたままだと、期限まで作業が止まる）。
 pause_scene pause_start_fails
