@@ -91,6 +91,11 @@ fn sample_events(from: Rev) -> Vec<EventEnvelope> {
     events
 }
 
+fn kind(event: &EventEnvelope) -> String {
+    let value = serde_json::to_value(&event.event).unwrap();
+    value["kind"].as_str().unwrap().to_owned()
+}
+
 /// 画面の側（`sync`）と同じ順で、状態と控えを進めるもの。
 struct Live {
     snapshot: StateSnapshot,
@@ -145,19 +150,55 @@ fn draft(store: &Memory, name: &str, size: usize) {
     ));
 }
 
+/// 何も入っていない、古い時刻の全体の応答。見本の出来事は、これに当てるとどれも中身を変える
+/// （見本の全体には、同じ値がもう入っているものが多い）。
+fn empty_base() -> String {
+    r#"{"rev":1,"generated_at":"2020-01-01T00:00:00Z","projects":[],"works":[],"sessions":[],"bindings":[],"attention":[],"sources":[]}"#
+        .to_owned()
+}
+
 #[test]
 fn restores_the_state_after_every_kind_of_event() {
-    let store = Memory::default();
-    let mut live = Live::new(&base());
-    live.save(&store);
-    assert_eq!(load(&store), Some(live.snapshot.clone()));
-    for event in sample_events(live.snapshot.rev) {
-        let shown = format!("{event:?}");
-        live.receive(event);
+    let mut changed = Vec::new();
+    for base in [base(), empty_base()] {
+        let store = Memory::default();
+        let mut live = Live::new(&base);
         live.save(&store);
-        assert_eq!(load(&store), Some(live.snapshot.clone()), "{shown}");
+        assert_eq!(load(&store), Some(live.snapshot.clone()));
+        for event in sample_events(live.snapshot.rev) {
+            let shown = format!("{event:?}");
+            let kind = kind(&event);
+            let mut before = live.snapshot.clone();
+            live.receive(event);
+            before.rev = live.snapshot.rev;
+            before.generated_at = live.snapshot.generated_at;
+            if before != live.snapshot {
+                changed.push(kind);
+            }
+            live.save(&store);
+            assert_eq!(load(&store), Some(live.snapshot.clone()), "{shown}");
+        }
     }
-    assert_ne!(live.snapshot, serde_json::from_str(&base()).unwrap());
+    // 中身を変えるはずの種類が、実際に変えたか。変えない見本では、残し忘れに気づけない。
+    changed.sort();
+    changed.dedup();
+    assert_eq!(
+        changed,
+        [
+            "agent_settings_updated",
+            "attention_opened",
+            "attention_resolved",
+            "binding_added",
+            "binding_removed",
+            "dot_approval_updated",
+            "idea_issue_setting_updated",
+            "project_updated",
+            "session_updated",
+            "source_updated",
+            "track_updated",
+            "work_updated",
+        ]
+    );
 }
 
 #[test]
@@ -180,11 +221,25 @@ fn an_event_that_is_not_kept_only_moves_the_revision() {
 fn message_bodies_are_not_stored() {
     let store = Memory::default();
     let mut live = Live::new(&base());
+    let bodies = [
+        "message_appended",
+        "message_delta",
+        "turn_finished",
+        "timeline_appended",
+        "report_posted",
+        "thread_created",
+        "thread_post_added",
+        "thread_post_draft_updated",
+        "thread_session_started",
+    ];
+    let mut received = 0;
     for event in sample_events(live.snapshot.rev) {
-        if !changes_state(&event.event) {
+        if bodies.contains(&kind(&event).as_str()) {
             live.receive(event);
+            received += 1;
         }
     }
+    assert!(received >= bodies.len());
     live.save(&store);
     assert_eq!(store.get(EVENTS_KEY).unwrap().lines().count(), 1);
     assert_eq!(load(&store), Some(live.snapshot));
@@ -236,7 +291,11 @@ fn an_unreadable_state_is_removed_with_its_events() {
         assert_eq!(load(&store), None);
         assert!(store.names().is_empty());
     }
-    assert_eq!(load(&Memory::default()), None);
+    // 全体だけが消された（ほかの保存や前の版が消した）あとの列も残さない。
+    let store = Memory::default();
+    store.set(EVENTS_KEY, "1 2 3 4");
+    assert_eq!(load(&store), None);
+    assert!(store.names().is_empty());
 }
 
 #[test]
@@ -325,6 +384,41 @@ fn two_tabs_do_not_mix_their_events() {
 }
 
 #[test]
+fn a_stored_state_of_the_same_length_is_still_replaced() {
+    let store = Memory::default();
+    let one = Live::new(&base());
+    one.save(&store);
+    // 版と長さが同じで、中身だけが違う応答（計算した欄だけが変わったときなど）。
+    let time = one.snapshot.generated_at.to_string();
+    let later = Timestamp::from_unix_secs(one.snapshot.generated_at.unix_secs() + 1).unwrap();
+    let two = Live::new(&base().replacen(&time, &later.to_string(), 1));
+    assert_eq!(one.stash.base.len(), two.stash.base.len());
+    assert_ne!(one.snapshot, two.snapshot);
+    two.save(&store);
+    assert_eq!(store.get(STORAGE_KEY), Some(two.stash.base));
+}
+
+#[test]
+fn text_over_the_limit_is_let_go_until_the_next_whole_state() {
+    let store = Memory::default();
+    let mut live = Live::new(&base());
+    live.save(&store);
+    live.stash.push(&" ".repeat(MAX_CHARS));
+    live.stash.push("{}");
+    assert!(live.stash.base.is_empty() && live.stash.events.is_empty());
+    live.save(&store);
+    assert!(store.names().is_empty());
+    live.stash
+        .restart(" ".repeat(MAX_CHARS + 1), live.snapshot.rev);
+    assert!(live.stash.base.is_empty());
+    live.save(&store);
+    assert!(store.names().is_empty());
+    live.stash.restart(base(), live.snapshot.rev);
+    live.save(&store);
+    assert_eq!(load(&store), Some(live.snapshot));
+}
+
+#[test]
 fn the_limit_counts_both_items() {
     let store = Memory::default();
     let mut live = Live::new(&base());
@@ -365,6 +459,31 @@ fn a_full_store_gives_up_drafts_before_the_state() {
     assert_eq!(load(&store), Some(live.snapshot));
     assert!(!store.has("deck-web.draft:a"));
     assert!(store.has("other"));
+}
+
+#[test]
+fn room_left_by_the_old_events_is_not_taken_from_drafts_again() {
+    // 前の列が大きいところへ、列の分より少し大きく育った全体を書く。
+    let mut live = Live::new(&base());
+    let filler = " ".repeat(200_000);
+    live.stash.events = format!("\n{filler}");
+    let store = Memory {
+        quota: Some(2 * units(&filler) + 100_000),
+        ..Memory::default()
+    };
+    live.save(&store);
+    let names: Vec<String> = (0..6).map(|i| format!("deck-web.draft:{i}")).collect();
+    for name in &names {
+        draft(&store, name, 30_000);
+    }
+    let left = store.quota.unwrap() - store.used();
+    store.set("other", &"o".repeat(left - units("other")));
+    let grown = format!("{}{filler}{}", base(), " ".repeat(1_000));
+    live.stash.restart(grown, live.snapshot.rev);
+    live.save(&store);
+    assert_eq!(load(&store), Some(live.snapshot));
+    // 足りないのは 1,000 とゆとり（64K）なので、30,000 の下書きを3つだけ手放す。
+    assert_eq!(names.iter().filter(|name| store.has(name)).count(), 3);
 }
 
 #[test]

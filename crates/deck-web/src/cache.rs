@@ -37,6 +37,8 @@ pub struct Stash {
     base_rev: Rev,
     /// そのあとに当てた出来事。1件ごとに、前に改行を付けて並べる。
     events: String,
+    /// 上限（[`MAX_CHARS`]）を超えた。次に全体を取るまで何も残せないので、文字列は手放してある。
+    too_big: bool,
 }
 
 impl Stash {
@@ -45,12 +47,27 @@ impl Stash {
         self.base = base;
         self.base_rev = rev;
         self.events.clear();
+        self.too_big = false;
+        self.check_size();
     }
 
     /// 出来事を1件当てた（[`changes_state`] のものだけを渡す）。
     pub fn push(&mut self, event: &str) {
+        if self.too_big {
+            return;
+        }
         self.events.push('\n');
         self.events.push_str(event);
+        self.check_size();
+    }
+
+    /// 上限を超えたら手放す。全体を取り直せない間に、使えない文字列が伸び続けないようにする。
+    fn check_size(&mut self) {
+        if self.base.len() + self.events.len() > MAX_CHARS {
+            self.base = String::new();
+            self.events = String::new();
+            self.too_big = true;
+        }
     }
 
     /// 保存する出来事の列。頭の行は「全体の応答の版、その長さ、今の版、今の時刻（UNIX 時刻の秒）」。
@@ -73,9 +90,11 @@ impl Stash {
     /// 古いものを残さず消す。
     pub fn save(&self, store: &impl Store, rev: Rev, at: Timestamp, now_ms: f64) {
         let events = self.events_text(rev, at);
-        if self.base.len() + events.len() > MAX_CHARS {
+        if self.too_big || self.base.len() + events.len() > MAX_CHARS {
             return clear(store);
         }
+        // `write` は途中で列を消すことがあるので、先に測る。
+        let old = stored_units(store);
         let write = || {
             // ほかのタブや前の版が書き換えているかもしれないので、置いてあるものと比べる。
             if store.get(STORAGE_KEY).as_deref() != Some(&self.base) {
@@ -90,10 +109,9 @@ impl Stash {
             return;
         }
         // 前の状態より大きくなった分に、ゆとりを足して空ける。
-        let stored = |key| store.get(key).map_or(0, |old| units(&old));
-        let need = (units(&self.base) + units(&events))
-            .saturating_sub(stored(STORAGE_KEY) + stored(EVENTS_KEY))
-            + SLACK_UNITS;
+        let new = [(STORAGE_KEY, &self.base), (EVENTS_KEY, &events)]
+            .map(|(key, text)| units(key) + units(text));
+        let need = (new[0] + new[1]).saturating_sub(old) + SLACK_UNITS;
         if draft_store::evict(store, now_ms, None, need) && write() {
             return;
         }
@@ -104,7 +122,16 @@ impl Stash {
     }
 }
 
-fn clear(store: &impl Store) {
+/// 残してあるものの大きさ（名前も入れた、UTF-16 の単位の数）。
+pub fn stored_units(store: &impl Store) -> usize {
+    [STORAGE_KEY, EVENTS_KEY]
+        .into_iter()
+        .filter_map(|key| Some(units(key) + units(&store.get(key)?)))
+        .sum()
+}
+
+/// 残してあるものを消す。
+pub fn clear(store: &impl Store) {
     store.remove(STORAGE_KEY);
     store.remove(EVENTS_KEY);
 }
@@ -126,9 +153,9 @@ pub fn changes_state(event: &DeckEvent) -> bool {
     )
 }
 
-/// 前回保存した状態。読めないもの（形が変わったなど）は消して、無いものとして扱う。
+/// 前回保存した状態。読めないもの（形が変わったなど）と、全体が無いのに残った列は消して、無いものとして扱う。
 pub fn load(store: &impl Store) -> Option<StateSnapshot> {
-    let base = store.get(STORAGE_KEY)?;
+    let base = store.get(STORAGE_KEY).unwrap_or_default();
     let Ok(mut snapshot) = serde_json::from_str(&base) else {
         clear(store);
         return None;
