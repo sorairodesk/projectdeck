@@ -113,8 +113,19 @@ pub fn start() {
     if embedded {
         // 選んだ要素を送る側の部品は、右の欄に開いたときにしか要らないので、WASM を分けるビルドでは
         // 別の WASM から読む（#520）。
+        // 読めなかったら、間をおいて読めるまで続ける（右の欄には、読めないことを出す場所がない）。
         wasm_bindgen_futures::spawn_local(async {
-            if let Err(error) = embed_start().await {
+            let mut failures = 0_u32;
+            let started = loop {
+                match embed_start().await {
+                    Ok(started) => break started,
+                    Err(view::lazy_part::PartMissing) => {
+                        failures = failures.saturating_add(1);
+                        client::sleep(reconnect::retry_delay(failures)).await;
+                    }
+                }
+            };
+            if let Err(error) = started {
                 web_sys::console::error_1(&error);
             }
         });
@@ -125,9 +136,10 @@ pub fn start() {
 }
 
 #[cfg(target_arch = "wasm32")]
-#[cfg_attr(feature = "split", leptos::prelude::lazy)]
-async fn embed_start() -> Result<(), wasm_bindgen::JsValue> {
-    deck_pick::embed::start()
+view::lazy_part::split_fn! {
+    fn embed_start() -> Result<(), wasm_bindgen::JsValue> {
+        deck_pick::embed::start()
+    }
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use crate::base::ClientError;
 use crate::client;
 use crate::outbox::Pace;
 use crate::sync::Shared;
-use crate::view::small::{effect, spawn_local};
+use crate::view::small::{effect, follow, memo, spawn_local};
 
 /// 出来事のたびに取り直す所で、取り直しをまとめる間（ミリ秒）。後ろは「通信量を抑える」のとき。
 const PACE_MS: (i32, i32) = (3_000, 10_000);
@@ -90,4 +90,38 @@ where
         });
     });
     loaded
+}
+
+/// [`load`] と同じ。失敗したまま（か、まだ終わっていない）取得は、つながり直したときに取り直す（#925）。
+/// 取れているものは取り直さない。
+pub fn load_again<T, Fut>(shared: Shared, fetch: impl Fn() -> Fut + 'static) -> Loaded<T>
+where
+    T: Send + Sync + 'static,
+    Fut: Future<Output = Result<T, ClientError>> + 'static,
+{
+    // 最後に始めた取得の番号と、それが取れたか。
+    let last = StoredValue::new((0_u64, false));
+    let again = memo(move |before: Option<&u32>| {
+        let now = shared.recovered.get();
+        match before {
+            Some(before) if last.with_value(|(_, landed)| *landed) => *before,
+            _ => now,
+        }
+    });
+    load(move || {
+        follow(again);
+        let id = last.with_value(|(id, _)| id + 1);
+        last.set_value((id, false));
+        let future = fetch();
+        async move {
+            let result = future.await;
+            let landed = result.is_ok();
+            last.try_update_value(|last| {
+                if last.0 == id {
+                    last.1 = landed;
+                }
+            });
+            result
+        }
+    })
 }
