@@ -3190,6 +3190,7 @@ async fn checks_that_did_not_run_are_told_apart_and_not_counted() {
     }
     let told = not_run(&h).remove(0);
     assert!(told.contains("PR #7（head 1111111）"), "{told}");
+    assert!(told.contains("わけを確かめたあとの1回だけ"), "{told}");
     assert!(
         told.contains("<not_run_checks>test</not_run_checks>"),
         "{told}"
@@ -3412,6 +3413,8 @@ async fn timed_out_and_cancelled_checks_are_named_in_the_failure_notice() {
         "<timed_out_checks>test</timed_out_checks>",
         "<cancelled_checks>lint</cancelled_checks>",
         "<failed_checks>clippy\nlint\ntest</failed_checks>",
+        "通すために、テストや検査を消す・無効にする・飛ばす・対象から外すこと",
+        "外だと確かめられたときの1回だけ",
     ] {
         assert!(told[0].contains(part), "{part}: {}", told[0]);
     }
@@ -4094,6 +4097,11 @@ async fn queue_failures_are_not_sent_after_a_fix_stop() {
     assert_eq!(
         ci_texts(&h, &session, "マージキューで止まりました").len(),
         1
+    );
+    let stopped = ci_texts(&h, &session, "マージキューで止まりました");
+    assert!(
+        stopped[0].contains("外だと確かめられたときの1回だけ"),
+        "{stopped:?}"
     );
 
     ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
