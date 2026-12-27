@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{BotStopRequest, STOP_DEADLINE, StartedBy, StopError, StopOp, StopPort};
 use deck_api::{
-    AgentSession, ApiError, ApiErrorKind, AttentionItem, BOT_PAUSE_CODEX_OPEN, BotApprovalKind,
-    BotControlCommand, BotControlResponse, BotControlStatus, BotHandoffMode, BotOperation,
-    BotPhase, BotScope, DeckEvent, Ownership, Provider, SessionId, SessionRole, SessionState,
-    Timestamp, without_code,
+    AgentSession, ApiError, ApiErrorKind, AttentionItem, BOT_PAUSE_CODEX_OPEN,
+    BOT_PAUSE_HOLD_CODEX_OPEN, BotApprovalKind, BotControlCommand, BotControlResponse,
+    BotControlStatus, BotHandoffMode, BotOperation, BotPhase, BotScope, DeckEvent, Ownership,
+    Provider, SessionId, SessionRole, SessionState, Timestamp, without_code,
 };
 use deck_store::{BootRewrite, BotControlCommit, BotTable, StoreError};
 use serde::{Deserialize, Serialize};
@@ -860,18 +860,20 @@ impl Service {
                 .filter(|id| sessions.contains_key(*id))
                 .map(|id| SessionId(id.clone()))
                 .collect();
-            if view.code == EVIDENCE_TIMEOUT
+            let held = item.kind == ItemKind::LocalHold;
+            if (view.code == EVIDENCE_TIMEOUT || (held && view.outside.is_empty()))
                 && let Some(session) = sessions.get(run)
                 && self.left_to_the_user(port.as_ref(), session)
             {
-                let name = match &session.name {
-                    Some(name) => format!("会話「{name}」"),
-                    None => format!("会話（ID {}）", session.id),
+                let name = conversation(session);
+                (view.code, view.detail) = if held {
+                    (BOT_PAUSE_HOLD_CODEX_OPEN.into(), codex_hold_remedy(&name))
+                } else {
+                    let detail = format!(
+                        "{name}が終わるまで、停止中になりません。Codex は終わると続きができないので、Deck からは終わらせません。この会話を終わらせると、停止が進みます。"
+                    );
+                    (BOT_PAUSE_CODEX_OPEN.into(), detail)
                 };
-                view.code = BOT_PAUSE_CODEX_OPEN.into();
-                view.detail = format!(
-                    "{name}が終わるまで、停止中になりません。Codex は終わると続きができないので、Deck からは終わらせません。この会話を終わらせると、停止が進みます。"
-                );
             }
         }
     }
@@ -888,6 +890,14 @@ impl Service {
         left.retain(|run| run.execution_id == session.id.0);
         // 世代が2つ残っていれば、この会話を終わらせても進むとは言えない。
         matches!(&left[..], [only] if only.started_by == StartedBy::Manual)
+    }
+
+    /// 保留の元の実行が、利用者が開いたままの Codex なら、その会話の呼び名。
+    fn codex_holding(&self, hold: &Item) -> Option<String> {
+        let state = lock(&self.inner).store.state().ok()?;
+        let session = state.sessions.iter().find(|s| s.id.0 == hold.reference)?;
+        self.left_to_the_user(self.bot_port().as_ref(), session)
+            .then(|| conversation(session))
     }
 
     /// 制御状態を復元したか（起動の途中と、読めなかったときは偽）。
@@ -1489,6 +1499,12 @@ impl Service {
             }
         }
         let booted = self.bot_observe_boot(hold).map_err(|error| {
+            if let Some(name) = self.codex_holding(hold) {
+                return conflict(
+                    "bot_pause_manual_hold_required",
+                    format!("まだ動いているので解けない。{}", codex_hold_remedy(&name)),
+                );
+            }
             conflict(
                 "bot_pause_manual_hold_required",
                 format!(
@@ -2512,6 +2528,22 @@ struct CurrentRuns {
     /// 別の端末で動かした世代がある。
     outside: bool,
     generations: Vec<u64>,
+}
+
+/// 会話の呼び名。
+fn conversation(session: &AgentSession) -> String {
+    match &session.name {
+        Some(name) => format!("会話「{name}」"),
+        None => format!("会話（ID {}）", session.id),
+    }
+}
+
+/// 取り消したあとに、開いたままの Codex で残った保護の解き方（#2174）。
+fn codex_hold_remedy(name: &str) -> String {
+    format!(
+        "{name}を終わらせてから、解いてください。Codex の会話は、手が空いてもひとりでには終わらないので、\
+         待っていても解けません（終わらせると、続きはできません）。"
+    )
 }
 
 /// 動いているか、終わったと確かめられない。

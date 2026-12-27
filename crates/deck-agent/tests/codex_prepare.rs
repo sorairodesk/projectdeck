@@ -24,6 +24,7 @@ enum Seen {
     /// 提供元の会話の ID と、最初の発言を渡したか。
     Ready(String, bool),
     Refused(String),
+    Broken(String),
 }
 
 struct Bench {
@@ -92,6 +93,11 @@ impl Bench {
                     generation,
                     reason,
                 } => (session, generation, Seen::Refused(reason)),
+                ExecutorSignal::Broken {
+                    session,
+                    generation,
+                    reason,
+                } => (session, generation, Seen::Broken(reason)),
                 other => panic!("試行の合図は頼んでいない: {other:?}"),
             };
             if session == self.h.session {
@@ -462,7 +468,10 @@ fn a_violation_right_after_it_is_ready_is_not_a_refusal() {
         }
         world.push("{");
         b.wait("失敗", |b| b.count(SessionState::Failed) == 1);
-        assert_eq!(b.signals(), [&Seen::Ready("th1".into(), true)]);
+        let [Seen::Ready(id, true), Seen::Broken(why)] = &b.signals()[..] else {
+            panic!("{:?}", b.seen)
+        };
+        assert!(id == "th1" && why.contains("正しく読めなかった"), "{why}");
         assert_eq!(b.prompts(), 1);
     }
 }

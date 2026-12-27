@@ -29,11 +29,13 @@ pub(super) fn watch<W: CliWriter + 'static>(
     session: SessionId,
     todo: Preparation,
 ) {
-    if let Err(reason) = prepare(sup, &session, todo) {
+    let prepared = prepare(sup, &session, todo);
+    let ready = prepared.is_ok();
+    if let Err(reason) = prepared {
         refuse(sup, session, reason);
     }
     if let Some(reclaim) = &sup.reclaim {
-        reclaim.prepared();
+        reclaim.prepared(ready);
     }
 }
 
@@ -55,7 +57,7 @@ fn refuse<W: CliWriter + 'static>(sup: &Supervised<W>, session: SessionId, reaso
     let out = machine.exit(None, now());
     sup.emit(out);
     sup.input.close();
-    reclaim::begin(sup, false);
+    reclaim::begin(sup, false, None);
 }
 
 fn prepare<W: CliWriter + 'static>(

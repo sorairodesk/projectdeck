@@ -15,9 +15,10 @@ use std::sync::atomic::Ordering;
 use deck_agent::{AgentError, AgentRuntime, new_session_id};
 use deck_api::*;
 use deck_store::{
-    Accepted, Attempt, IdempotentResponse, MessageEnd, MessageQueue, MessageRef, NewBotMessage,
-    NewExecutorBinding, NewMessage, QueueTarget, QueuedRecord, StoreError,
+    Accepted, Attempt, IdempotentResponse, MarkState, MessageEnd, MessageQueue, MessageRef,
+    NewBotMessage, NewExecutorBinding, NewMessage, QueueTarget, QueuedRecord, StoreError,
 };
+use serde_json::{Value, json};
 
 use super::bot_control::gate::BotPermit;
 use super::bot_send::queued;
@@ -29,8 +30,15 @@ use super::{Service, conflict, internal, is_ended, lock};
 /// 断られたわけを残す長さ（文字数）。
 const REASON_CHARS: usize = 200;
 
+/// 渡らずに残った発言（[`Service::codex_stuck`]）。
+pub(super) struct Stuck {
+    pub(super) message: QueuedMessageId,
+    pub(super) since: Timestamp,
+    pub(super) why: &'static str,
+}
+
 /// 版の切り替えの準備中に、Codex の会話への発言を断る文。
-const DRAINING_CODEX: &str = "版の切り替えの準備中なので、Codex の会話には今は送れない";
+const DRAINING_CODEX: &str = "版の切り替えの準備中なので、Codex の会話には今は送れない。切り替えると、この会話は終わり、続きはできない";
 
 /// 版の切り替えの準備中なので断られただけか。何も残していないので、切り替えたあとに、別の相手へ送り直せる。
 pub(super) fn is_codex_drain_refusal(message: &str) -> bool {
@@ -348,6 +356,52 @@ impl Service {
         Ok(())
     }
 
+    /// 発言が渡らずに残っていて、利用者が片付けるまで後ろも渡らない Codex の会話なら、そのわけ（#2175）。だれの発言が
+    /// 残っても、後ろは止まる。
+    pub(super) fn codex_stuck(&self, id: &SessionId) -> Result<Option<Stuck>, StoreError> {
+        let target = QueueTarget::Session(id.clone());
+        let marks = lock(&self.inner).store.message_marks(&target)?;
+        let stuck = marks.into_iter().find_map(|(message, mark)| {
+            let why = match mark.state {
+                MarkState::Sending => return None,
+                MarkState::Rejected => "前の発言を Codex が断ったので、この会話は止まっている。利用者が会話の画面で、その発言を直すか、もう一度送るか、取り消すまで、後ろの発言は渡らない",
+                MarkState::Unknown => "前の発言が Codex に届いたか分からないので、この会話は止まっている。利用者が会話の画面で確かめて、もう一度送るか取り消すまで、後ろの発言は渡らない",
+            };
+            Some(Stuck {
+                message: message.id,
+                since: mark.at,
+                why,
+            })
+        });
+        Ok(stuck)
+    }
+
+    /// bot と窓口への返事に添える、[`Self::codex_stuck`] のわけ。読めなければ添えない。
+    pub(super) fn codex_stuck_note(&self, id: &SessionId) -> Option<&'static str> {
+        self.codex_stuck(id)
+            .unwrap_or_else(|error| {
+                eprintln!("deck-service: {id} の発言が渡らずに残っているかを読めない: {error}");
+                None
+            })
+            .map(|stuck| stuck.why)
+    }
+
+    /// `deck_state` の Codex の会話に、止まっているわけを付ける。もう送れない会話（`note` がない）には付けない。
+    pub(crate) fn mark_stuck_codex(&self, summary: &mut Value) {
+        let sessions = summary.get_mut("sessions").and_then(Value::as_array_mut);
+        for session in sessions.into_iter().flatten() {
+            if session["provider"] == json!(Provider::Codex)
+                && session.get("note").is_some()
+                && let Some(id) = session["id"].as_str().map(|id| SessionId(id.into()))
+                && let Some(why) = self.codex_stuck_note(&id)
+            {
+                session["note"] = json!(format!(
+                    "Codex の会話。{why}。終わるまで、同じ作業は start_track_session で始められない"
+                ));
+            }
+        }
+    }
+
     /// 渡して、結果をまだ書いていない発言か。
     pub(super) fn awaits_result(&self, message: &MessageRef) -> bool {
         let turns = lock(&self.codex_turns);
@@ -388,7 +442,6 @@ mod tests {
         ExecutorSignal, ImageInput, LaunchGeneration, LaunchSpec, PermissionDecision,
         StartedSession,
     };
-    use deck_store::MarkState;
     use deck_store::fake::MemoryStore;
 
     use super::super::bot_control::scope;

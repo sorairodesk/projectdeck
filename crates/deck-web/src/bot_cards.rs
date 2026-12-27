@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::cards::{column_class, column_label, session_class};
 use crate::chat;
+use crate::codex;
 use crate::markdown::safe_href;
 use crate::route;
 
@@ -347,7 +348,7 @@ pub fn card(written: &Written, snapshot: &StateSnapshot) -> BotCard {
                         .map(|w| w.title.clone()),
                     _ => None,
                 });
-            let state = session.map(|s| s.state);
+            let (state, label) = session.map(|s| (s.state, codex::state_label(s))).unzip();
             let limited = session.is_some_and(|s| chat::limit_wait(snapshot, s).is_some());
             let paused = session.is_some_and(|s| chat::paused_since(s).is_some());
             BotCard {
@@ -360,7 +361,7 @@ pub fn card(written: &Written, snapshot: &StateSnapshot) -> BotCard {
                 } else if paused {
                     chat::PAUSED_LABEL
                 } else {
-                    state.map_or("状態を取れない", chat::state_label)
+                    label.unwrap_or("状態を取れない")
                 }
                 .to_owned(),
                 tone: session_class(if paused || limited {
@@ -770,5 +771,21 @@ mod tests {
         assert!(waiting.pending);
         assert_eq!(waiting.tone, "ses-waiting");
         assert!(waiting.status.contains("まだ行われていません"));
+    }
+
+    /// bot のカードも、終わる途中の Codex を会話の画面と同じ言葉で出す（#2173）。
+    #[test]
+    fn an_ending_codex_is_named_as_in_its_session() {
+        let ending: deck_api::AgentSession = serde_json::from_value(serde_json::json!({
+            "id": "x", "provider": "codex",
+            "ownership": {"kind": "owned", "data": {"pid": 1}},
+            "state": "interrupted", "freshness": "fresh", "host": "h",
+        }))
+        .unwrap();
+        let mut state = snapshot();
+        let id = ending.id.clone();
+        state.sessions = vec![ending];
+        let shown = card(&Written::Session { id }, &state);
+        assert_eq!(shown.status, codex::ENDING_LABEL);
     }
 }

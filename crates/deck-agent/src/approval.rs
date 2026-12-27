@@ -451,6 +451,8 @@ pub(crate) struct Reopen {
     pub grant_root: Option<String>,
     /// 元の要求の対応値に `accept` があった。
     pub accept_available: bool,
+    /// 元の要求が添えた理由。
+    pub reason: Option<Value>,
 }
 
 /// 消費済み印。セッション・世代・Deck 要求 ID・指紋と元 RPC 束縛の識別だけを持ち、返信本文は持たない。

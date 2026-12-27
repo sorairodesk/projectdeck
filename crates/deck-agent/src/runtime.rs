@@ -13,7 +13,7 @@ use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, 
 
 use approvals::track_events;
 use prepare::Preparation;
-use reclaim::Reclaim;
+use reclaim::{Reclaim, why};
 
 use crate::{
     AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, CliChild, CliInput,
@@ -360,7 +360,7 @@ where
     #[doc(hidden)]
     pub fn reap_trigger(&self, session: &SessionId) -> Option<impl Fn() + Send + Sync + use<L>> {
         let sup = self.sessions.get(session)?.sup.clone();
-        Some(move || approvals::begin_reap(&sup))
+        Some(move || approvals::begin_reap(&sup, None))
     }
 
     /// 出来事を集めた直後に呼ぶ（その間に終わりが証明される場合を作る）。試験専用。
@@ -429,7 +429,7 @@ where
         if handle.input.is_queued() {
             let gone = lock(&handle.child).try_wait()?;
             if let Some(exit) = gone {
-                reclaim::begin(&handle.sup, false);
+                reclaim::begin(&handle.sup, false, Some(why::EXITED));
                 return Err(AgentError::Exited { code: exit.code });
             }
         }
@@ -480,7 +480,7 @@ where
         if !exited && !handle.sup.reaping.load(Ordering::SeqCst) {
             self.begin_shutdown(handle, false);
         }
-        reclaim::begin(&handle.sup, !exited);
+        reclaim::begin(&handle.sup, !exited, exited.then_some(why::EXITED));
         self.sessions
             .entry(session.clone())
             .and_modify(|h| h.closed = true);
@@ -1025,7 +1025,7 @@ where
         }
         input.on_broken({
             let sup = sup.clone();
-            move || approvals::begin_reap(&sup)
+            move || approvals::begin_reap(&sup, Some(why::UNWRITABLE))
         });
         // 最初に書く行（Codex の initialize）。Claude は空。読むスレッドはまだいないので、ほかの行と競わない。
         let first_lines = sup.emit(started);
@@ -1950,7 +1950,7 @@ fn read_loop<R: CliReader, W: CliWriter + 'static>(
                     // 必須フレームの破損・契約不一致：追加の RPC は送らず、実行の全員を止めて回収する。
                     sup.comm_ok.store(false, Ordering::SeqCst);
                     if sup.reclaim.is_some() {
-                        approvals::begin_reap(sup);
+                        approvals::begin_reap(sup, Some(why::UNREADABLE));
                     }
                     let _ = lock(&sup.child).kill_group();
                 }
@@ -1965,7 +1965,7 @@ fn read_loop<R: CliReader, W: CliWriter + 'static>(
     if let Some(reclaim) = &sup.reclaim {
         // 終わりは、回収のスレッドが出す。書き込みのスレッドと見張りも、ここで終わる。
         reclaim.read_all();
-        approvals::begin_reap(sup);
+        approvals::begin_reap(sup, Some(why::EXITED));
         return;
     }
     // 直接の子の終わり（と、待つ実行役では子孫の停止）を確認できるまで、終了（作業フォルダ・実行枠の解放の合図）を

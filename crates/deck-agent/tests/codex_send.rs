@@ -50,6 +50,8 @@ type Signals = Vec<(String, Result<(), String>)>;
 /// もう取り出した出来事と一緒に届いた、試行の合図。
 fn signals(h: &mut Harness) -> Signals {
     let signals = h.runtime.drain_signals().into_iter();
+    // 会話を片付けたわけは、試行の結果ではない。
+    let signals = signals.filter(|signal| !matches!(signal, ExecutorSignal::Broken { .. }));
     let signals = signals.map(|signal| {
         let (session, generation, attempt, result) = match signal {
             ExecutorSignal::TurnAccepted {

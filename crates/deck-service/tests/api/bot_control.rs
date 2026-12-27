@@ -1634,10 +1634,17 @@ async fn a_codex_of_the_user_holds_the_pause_once_it_has_bot_work() {
             let shown = &status.unresolved[0];
             assert_eq!(shown.sessions, std::slice::from_ref(&id));
             assert!(shown.detail.contains(&id.0), "{}", shown.detail);
-            // 見せ方だけなので、取り消した後の保護は前と同じ。
+        }
+        if expected.is_some() {
+            // 取り消すと、保護が残る。Codex の文になるのは、利用者が開いたままのものだけ。
             carry_on(&h.service);
             let held = h.service.bot_status().unwrap().unresolved;
             assert!(held.len() == 1 && held[0].is_hold(), "{held:?}");
+            let code = match expected {
+                Some(BOT_PAUSE_CODEX_OPEN) => BOT_PAUSE_HOLD_CODEX_OPEN,
+                _ => "bot_pause_manual_hold_required",
+            };
+            assert_eq!(held[0].code, code, "{what}");
         }
     }
 }
@@ -1666,6 +1673,9 @@ async fn a_codex_that_cannot_be_checked_holds_the_pause_as_before() {
         };
         assert_eq!(status.phase, BotPhase::Pausing);
         assert_eq!(status.unresolved[0].code, expected);
+        carry_on(&h.service);
+        let held = h.service.bot_status().unwrap().unresolved;
+        assert_eq!(held[0].code, "bot_pause_manual_hold_required", "{far}");
     }
 }
 

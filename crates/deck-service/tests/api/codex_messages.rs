@@ -4,6 +4,7 @@
 use crate::common::*;
 use crate::executor_guards::Guarded;
 use crate::limit_move::{finished, in_state, starts, told};
+use crate::start_queue::{ROOMY, monitor};
 use crate::waiting::working;
 
 /// `id` を、動いている Codex の会話にする。
@@ -37,7 +38,7 @@ async fn go_away(h: &Harness, id: &SessionId, draining: bool) -> &'static str {
     if draining {
         h.emit(vec![as_codex(id, SessionState::Idle)]);
         h.service.start_drain(600, false).unwrap();
-        "版の切り替えの準備中"
+        "切り替えると、この会話は終わり、続きはできない"
     } else {
         h.emit(vec![as_codex(id, SessionState::Interrupted)]);
         "再開できない"
@@ -155,6 +156,8 @@ async fn the_bot_does_not_start_a_second_session_beside_codex() {
         (SessionState::Done, false),
     ] {
         let (h, app, id) = working().await;
+        // `deck_state` が、まだ測っていない PC を測る。試験の PC が混んでいると、2つ目の開始が待たされる。
+        monitor(&h, ROOMY);
         h.emit(vec![as_codex(&id, state)]);
         let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
         let listed: serde_json::Value = serde_json::from_str(&text).unwrap();

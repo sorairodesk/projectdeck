@@ -67,7 +67,7 @@ pub(super) struct Held {
     ready: bool,
     /// 終わり始めたときに、返事を待っていた発言を「届いたか分からない」にした。
     lost: bool,
-    /// 会話の中で知らせる、始められなかった理由。書けたら空にする。
+    /// 会話の中で知らせる、始められなかった理由か、途中で終わったわけ。書けたら空にする。
     told: Option<String>,
     /// 書けなかったことを、前に知らせた文。同じ文は、もう出さない。
     complained: Option<String>,
@@ -122,13 +122,21 @@ impl Service {
             }
         };
         for guard in guards {
-            use restart_record::reason::{EXECUTOR_ELSEWHERE, EXECUTOR_GONE};
+            use restart_record::reason::{
+                EXECUTOR_ELSEWHERE, EXECUTOR_ENDING, EXECUTOR_ENDING_GUARDED, EXECUTOR_GONE,
+            };
             let (lost, why) = match prior.left_behind(guard.service_boot) {
                 LeftBehind::Maybe => continue,
                 LeftBehind::Nothing => (queued_reasons::EXECUTOR_GONE, EXECUTOR_GONE),
                 LeftBehind::Elsewhere => (queued_reasons::EXECUTOR_ELSEWHERE, EXECUTOR_ELSEWHERE),
             };
-            let end = |session: &mut AgentSession, now| fail_on_restart(session, now, why);
+            let end = |session: &mut AgentSession, now| {
+                let told = session.restart_handling.as_ref();
+                let ending = session.state == SessionState::Interrupted
+                    || told.is_some_and(|told| told.reason == EXECUTOR_ENDING_GUARDED);
+                let why = if ending { EXECUTOR_ENDING } else { why };
+                fail_on_restart(session, now, why);
+            };
             match self.reclaim_guarded(&guard, lost, None, end) {
                 Ok(()) => lock(&self.executor_guards).retain(|kept| *kept != guard),
                 Err(error) => eprintln!(
@@ -379,6 +387,17 @@ impl Service {
                         held.told = Some(not_ready(&reason));
                     }
                 }),
+                ExecutorSignal::Broken {
+                    session,
+                    generation,
+                    reason,
+                } => self.change_executor(&session, |held| {
+                    if held.binding.generation == generation.to_string() {
+                        held.told = Some(format!(
+                            "{reason}ので、この会話は終わりました。続きはできません。"
+                        ));
+                    }
+                }),
                 ExecutorSignal::TurnAccepted { attempt, .. } => {
                     self.turn_ended(&attempt, MessageEnd::Accepted);
                 }
@@ -583,7 +602,8 @@ fn fail_on_restart(session: &mut AgentSession, now: Timestamp, why: &str) {
 /// 前の実行が残した Codex のセッションを、起動のときにどう変えるか。変えなければ `None`。`guarded` は守りがあるか。
 ///
 /// 起こし直せないので、続きを待たせない。守っている間は前の実行のもの（`Unknown`）として見せ、確かめられたら終わりに
-/// する。守りのない `Unknown` は、残っているか分からないので触らない。
+/// する。守りのない `Unknown` は、残っているか分からないので触らない。終わる途中だったものは、わけを分ける（終わらせた
+/// 利用者に、再起動のせいで失敗したと見せない）。
 pub(super) fn left_codex(
     mut session: AgentSession,
     guarded: bool,
@@ -592,16 +612,25 @@ pub(super) fn left_codex(
     if is_ended(session.state) {
         return None;
     }
+    use restart_record::reason;
+    let ending = session.state == SessionState::Interrupted;
     if !guarded {
         let lost = session.state == SessionState::Unknown;
-        fail_on_restart(&mut session, now, restart_record::reason::EXECUTOR_GONE);
+        let why = if ending {
+            reason::EXECUTOR_ENDING
+        } else {
+            reason::EXECUTOR_GONE
+        };
+        fail_on_restart(&mut session, now, why);
         return (!lost).then_some(session);
     }
-    let why = restart_record::reason::EXECUTOR_GUARDED;
+    let guarded = [reason::EXECUTOR_GUARDED, reason::EXECUTOR_ENDING_GUARDED];
     let told = session.restart_handling.as_ref();
-    if session.state == SessionState::Unknown && told.is_some_and(|told| told.reason == why) {
+    let told = told.is_some_and(|told| guarded.contains(&told.reason.as_str()));
+    if session.state == SessionState::Unknown && told {
         return None;
     }
+    let why = guarded[usize::from(ending)];
     restart_record::handled(&mut session, now, RestartAction::Left, why);
     session.state = SessionState::Unknown;
     session.observed = None;
@@ -866,22 +895,35 @@ pub(super) mod tests {
             .map(|held| (held.phase, held.told.clone()))
     }
 
-    /// 前の世代の「始められなかった」を、今の会話に書かない。
+    /// 前の世代の「始められなかった」と「途中で終わった」のわけを、今の会話に書かない。
     #[test]
-    fn a_refusal_of_another_generation_is_not_told() {
-        let home = tempfile::tempdir().unwrap();
-        let service = super::super::checkpoints::tests::service(home.path());
-        let session = started(&service, home.path());
-        let refused = |generation| ExecutorSignal::Refused {
-            session: session.clone(),
-            generation: LaunchGeneration(generation),
-            reason: "だめ".into(),
-        };
-        service.hear_executors(vec![refused(8)]);
-        assert_eq!(held(&service), Some((Phase::Running, None)));
-        service.hear_executors(vec![refused(7)]);
-        let told = held(&service).unwrap().1;
-        assert!(told.unwrap().contains("だめ"));
+    fn a_reason_from_another_generation_is_not_told() {
+        for broken in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let service = super::super::checkpoints::tests::service(home.path());
+            let session = started(&service, home.path());
+            let signal = |generation| {
+                let (session, generation) = (session.clone(), LaunchGeneration(generation));
+                let reason = "だめ".into();
+                match broken {
+                    true => ExecutorSignal::Broken {
+                        session,
+                        generation,
+                        reason,
+                    },
+                    false => ExecutorSignal::Refused {
+                        session,
+                        generation,
+                        reason,
+                    },
+                }
+            };
+            service.hear_executors(vec![signal(8)]);
+            assert_eq!(held(&service), Some((Phase::Running, None)));
+            service.hear_executors(vec![signal(7)]);
+            let told = held(&service).unwrap().1;
+            assert!(told.unwrap().contains("だめ"));
+        }
     }
 
     /// 予約を書けたか分からないときは、確かめるまでフォルダを守る。行がなければ、守りを忘れる。

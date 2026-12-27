@@ -46,6 +46,12 @@ public enum Presentation {
         }
     }
 
+    /// Codex の `interrupted` は終わる途中だけで、続きは送れない（Web と同じ言葉）。
+    public static func badge(of session: AgentSession) -> StatusBadge {
+        guard session.provider == .codex, session.state == .interrupted else { return badge(for: session.state) }
+        return StatusBadge(label: "終わらせている途中", symbol: "stop.circle", tone: .normal, plate: .resting)
+    }
+
     public static let unconfirmed = StatusBadge(
         label: "未確認", symbol: "circle.dashed", tone: .dim, plate: .unknown)
 

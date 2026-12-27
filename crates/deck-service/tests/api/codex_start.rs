@@ -698,6 +698,7 @@ async fn a_start_that_fails_without_a_process_ends_at_once() {
         assert_eq!(disk.guard(&session.id), ExecutorGuard::Reclaimed);
         let notes = d.notes(&session.id).await;
         assert!(notes.len() == 1 && notes[0].contains(why), "{notes:?}");
+        assert!(!notes[0].contains("claude"), "{notes:?}");
         assert_eq!(d.h.session_queue(&session.id).await, ["実装して"]);
         d.start(request(&format!("c{n}"), 1, None)).unwrap();
     }
@@ -908,6 +909,27 @@ async fn an_ending_codex_keeps_its_own_ending_at_shutdown() {
     }
 }
 
+/// 頼まれていないのに会話が終わったら、わけが会話に残る。利用者が終わらせたときは残さない（#2173）。
+#[tokio::test]
+async fn a_conversation_that_breaks_says_why() {
+    for closed in [false, true] {
+        let disk = Disk::new(&format!("svc-broken-{closed}"));
+        let d = disk.open();
+        let (id, world) = d.working().await;
+        if closed {
+            let _ = d.h.service.close_session(&id);
+            d.until(&id, SessionState::Done).await;
+            assert!(d.notes(&id).await.is_empty());
+            continue;
+        }
+        world.crash();
+        d.until(&id, SessionState::Failed).await;
+        let notes = d.notes(&id).await;
+        let told = "Codex のプロセスが終わったので、この会話は終わりました。続きはできません。";
+        assert_eq!(notes, [told]);
+    }
+}
+
 /// 手の空いた利用者の Codex は、bot を止めても残り、停止を待たせない。分けて続けることはできない。
 #[tokio::test]
 async fn a_codex_of_the_user_outlives_a_bot_pause() {
@@ -961,6 +983,47 @@ async fn a_codex_with_bot_work_is_left_to_the_user_during_a_pause() {
     world.descendants_alive.store(false, Ordering::SeqCst);
     d.until_free(&disk, &id);
     assert_eq!(d.h.service.bot_drive().unwrap(), BotPhase::Paused);
+}
+
+/// 停止を取り消したあと、開いたままの Codex で残った保護は、どの会話を終わらせるかを伝え、そのとおりにすると解ける（#2174）。
+#[tokio::test]
+async fn a_hold_left_by_an_open_codex_tells_what_to_end() {
+    let disk = Disk::new("svc-pause-hold");
+    let d = disk.open();
+    let (id, _world) = d.codex("k").await;
+    let run = &d.port.registered()[0].0;
+    assert!(d.port.mark_bot_work(&id.0, run.execution_generation));
+    pause(&d.h.service);
+    cancel_bot_pause(&d.h);
+    let hold = || {
+        let status = d.h.service.bot_status().unwrap();
+        let [item] = &status.unresolved[..] else {
+            panic!("{:?}", status.unresolved)
+        };
+        assert!(item.is_hold(), "{item:?}");
+        item.clone()
+    };
+    let told = |text: &str| text.contains(&id.0) && text.contains("終わらせてから");
+    // 待っても解けず、案内も変わらない。
+    for _ in 0..2 {
+        assert!(told(&hold().remedy().unwrap()), "{:?}", hold().remedy());
+        let refused = resolve_bot_holds(&d.h).unwrap_err();
+        assert!(
+            refused
+                .message
+                .starts_with("bot_pause_manual_hold_required: ")
+        );
+        assert!(told(&refused.message), "{}", refused.message);
+        assert!(!refused.message.contains("再起動"), "{}", refused.message);
+        d.time.fetch_add(IDLE + 1, Ordering::SeqCst);
+        d.h.service.pump_runtime();
+        assert_eq!(d.session(&id).await.state, SessionState::Idle);
+    }
+    let _ = d.h.service.close_session(&id);
+    d.until_free(&disk, &id);
+    assert_eq!(hold().code, "bot_pause_manual_hold_required");
+    resolve_bot_holds(&d.h).unwrap();
+    assert!(d.h.service.bot_status().unwrap().unresolved.is_empty());
 }
 
 /// 終わると決まった Codex と、版の切り替えを待っている間の Codex には、「もう一度送る」も書き直しも断り、印を残す。閉じた

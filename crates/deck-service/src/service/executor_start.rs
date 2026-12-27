@@ -147,7 +147,8 @@ impl Service {
         let cwd = spec.cwd.clone();
         let started = match gate.configure(&spec) {
             Ok(()) => runtime.start(spec).map(drop).map_err(|error| match error {
-                AgentError::LaunchedThenFailed { reason, .. } => reason,
+                // `Spawn` の文は「claude を」で始まる。
+                AgentError::LaunchedThenFailed { reason, .. } | AgentError::Spawn(reason) => reason,
                 error => error.to_string(),
             }),
             Err(error) => Err(format!("設定を書けない: {error}")),

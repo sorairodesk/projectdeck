@@ -108,6 +108,15 @@ pub(in crate::service) fn refusal(
     if item.kind == AttentionKind::Permission {
         return match (&item.session, item.risk) {
             (Some(_), Some(RiskTier::Read | RiskTier::ReversibleWrite)) => None,
+            // Codex の確認（#90）には段階が付かないので、いつもここに来る。
+            (_, None)
+                if item
+                    .permission
+                    .as_ref()
+                    .is_some_and(|p| p.approval.is_some()) =>
+            {
+                Some("Codex の確認は、Deck の画面で答える")
+            }
             _ => Some("元に戻せないか、戻せるか分からない操作の許可なので、Deck の画面で答える"),
         };
     }

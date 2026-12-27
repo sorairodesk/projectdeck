@@ -175,7 +175,16 @@ fn a_leftover_card_never_interrupts_the_next_message() {
         assert_eq!(world.count_method("turn/interrupt"), 0);
         let starts = world.count_method("turn/start");
         assert_eq!(starts, usize::from(asked_while_starting));
-        let told = |signal: &ExecutorSignal| !matches!(signal, ExecutorSignal::Ready { .. });
+        // 知らせてよいのは、準備ができたことと、会話を片付けたことだけ。
+        let told = |signal: &ExecutorSignal| {
+            let known = |s| {
+                matches!(
+                    s,
+                    &ExecutorSignal::Ready { .. } | &ExecutorSignal::Broken { .. }
+                )
+            };
+            !known(signal)
+        };
         h.drain();
         assert!(!h.runtime.drain_signals().iter().any(told));
     }

@@ -423,6 +423,13 @@ pub enum ExecutorSignal {
         generation: LaunchGeneration,
         reason: String,
     },
+    /// 準備ができたあとに、頼まれていないのに会話を片付けることになった。`reason` は「…ので」に続く文。このあと、
+    /// 消えたと確かめてから `Failed` になる。
+    Broken {
+        session: SessionId,
+        generation: LaunchGeneration,
+        reason: String,
+    },
     /// [`AgentRuntime::start_turn`] の発言が受け付けられた。発言の出来事は、もう出している。
     TurnAccepted {
         session: SessionId,

@@ -37,6 +37,7 @@ use deck_api::{
     AttentionItem, ContentBlock, ConversationMessage, DeckEvent, DiffFile, DiffLineKind, SessionId,
     SessionState, TraceSpan, TurnId,
 };
+use deck_api::{KEY_BEGIN, KEY_DASHES, KEY_KIND, private_key_header as key_header};
 
 /// 秘密の形の1つ。
 struct Secret {
@@ -121,11 +122,8 @@ const SECRETS: [Secret; 9] = [
     },
 ];
 
-/// 秘密鍵の頭と終わり。この表で自分を見つけないよう、分けて持つ。
-const KEY_DASHES: &str = "-----";
-const KEY_BEGIN: &str = "BEGIN";
+/// 秘密鍵の終わりの行の語。頭の行の部品は `deck-api` にある。
 const KEY_END_WORD: &str = "END";
-const KEY_KIND: &str = "PRIVATE KEY";
 pub(crate) const PRIVATE_KEY: &str = "秘密鍵";
 
 /// 伏せたものの種類ごとの件数。値は持たない。
@@ -173,21 +171,6 @@ fn mask(kind: &str) -> String {
 /// 伏字の表示マーカー（種類つき）。パックの置換箇所の記録に使う。
 pub(crate) fn mask_text(kind: &str) -> String {
     mask(kind)
-}
-
-fn key_header(text: &str, from: usize) -> Option<usize> {
-    let begin = format!("{KEY_DASHES}{KEY_BEGIN}");
-    let mut search = from;
-    while let Some(found) = text[search..].find(&begin) {
-        let at = search + found;
-        let line_end = text[at..].find('\n').map_or(text.len(), |end| at + end);
-        if text[at..line_end].contains(&format!("{KEY_KIND}{KEY_DASHES}")) {
-            return Some(at);
-        }
-        // この行の後ろのほうにも、頭の行の終わりはない（1つずつ見直すと、長い行で時間がかかる）。
-        search = line_end;
-    }
-    None
 }
 
 /// 秘密鍵の範囲。終わりの行がなければ文の終わりまで。
@@ -408,8 +391,8 @@ fn after_terminal_code(before: &[u8]) -> bool {
             .map(|(_, head)| head)
     });
     let (open, digits) = before_terminal_params(middle.unwrap_or(head));
-    // ESC と `[` を1文字にしたもの（U+009B）。
-    if open.ends_with("\u{9b}".as_bytes()) {
+    // ESC と `[` を1文字にしたもの（U+009B）。文字で書いた形も見る（Codex のカードの文は、こう直してから届く）。
+    if open.ends_with("\u{9b}".as_bytes()) || open.ends_with(b"\\u{9b}") {
         return true;
     }
     let Some(esc) = open
@@ -1951,7 +1934,11 @@ mod tests {
     }
 
     /// 鍵や番号の直前に来る、語の続きではない書き方：端末の色など、URL の逃がし、文字で書いた改行など。
-    const ESCAPES: [&str; 65] = [
+    const ESCAPES: [&str; 69] = [
+        "\\u{1b}7",
+        "\\u{1b}c",
+        "\\u{1b}M",
+        "\\u{9b}32m",
         "\u{1b}[32m",
         "\u{1b}[1;38;2;255;100;0m",
         "\u{1b}[m",

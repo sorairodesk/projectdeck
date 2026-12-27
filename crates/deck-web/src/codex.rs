@@ -23,10 +23,13 @@ pub fn tag(provider: Provider) -> Option<&'static str> {
     (provider == Provider::Codex).then(|| agent_name(provider))
 }
 
+/// 終わる途中の Codex の状態。
+pub const ENDING_LABEL: &str = "終わらせている途中";
+
 /// 会話の状態。Codex の `Interrupted` は、終わる途中だけ（ターンの中断では、手が空いた状態に戻る）。
 pub fn state_label(session: &AgentSession) -> &'static str {
     match (session.provider, session.state) {
-        (Provider::Codex, SessionState::Interrupted) => "終わらせている途中",
+        (Provider::Codex, SessionState::Interrupted) => ENDING_LABEL,
         (_, state) => chat::state_label(state),
     }
 }
@@ -55,7 +58,7 @@ pub fn closed_note(session: &AgentSession) -> Option<&'static str> {
             "この会話は、終わらせている途中なので、送れません。"
         }
         (Provider::Codex, SessionState::Unknown) => {
-            "前の Deck が動かしていた Codex なので、続きを送れません。続けるときは、作業の画面から新しい会話を始めてください。"
+            "前の Deck が動かしていた Codex なので、続きを送れません。終わったと確かめられたら、作業の画面から新しい会話を始められます。長く続くときは、PC を再起動すると確かめられます。"
         }
         (Provider::Codex, _) => {
             "このセッションは終わっているので、送れません。続けるときは、作業の画面から新しい会話を始めてください。"
@@ -94,7 +97,7 @@ pub fn can_tell_now(session: &AgentSession) -> bool {
 /// 「この会話を終わらせる」の確かめに出す文。
 pub fn close_notes(state: SessionState) -> Vec<&'static str> {
     let busy = chat::is_busy(state).then_some(
-        "今の作業は途中で止まり、開いている確認は閉じます。今のターンだけ止めるなら「中断」を使ってください。",
+        "今の作業は途中で止まり、開いている確認は閉じます。今のターンだけ止めるなら「中断」を使ってください（すぐに止まらなければ、会話ごと終わります）。",
     );
     let always = [
         "終わらせると、この会話の続きはできません。記録と、作業フォルダの変更は残ります。渡していない文は、渡しません。",
@@ -368,7 +371,7 @@ mod tests {
     fn a_closed_codex_says_why_nothing_can_be_sent() {
         for (state, why, next) in [
             (SessionState::Interrupted, "終わらせている途中", false),
-            (SessionState::Unknown, "前の Deck が動かしていた", true),
+            (SessionState::Unknown, "確かめられたら", true),
             (SessionState::Done, "終わっている", true),
             (SessionState::Failed, "終わっている", true),
         ] {

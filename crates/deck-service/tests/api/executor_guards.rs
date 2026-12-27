@@ -69,10 +69,16 @@ impl Place {
 
     /// Codex を `dir` で起こした Service が落ちた後にする。
     pub(crate) fn crash_with(&self, id: &str, dir: &str) {
-        let (_h, port) = self.start(&host("b1", ExecMode::Ready, A, 10));
+        self.crash_after(id, dir, |_| {});
+    }
+
+    /// [`Self::crash_with`] の、落ちる前に `last` を行うもの。
+    fn crash_after(&self, id: &str, dir: &str, last: impl FnOnce(&Harness)) {
+        let (h, port) = self.start(&host("b1", ExecMode::Ready, A, 10));
         self.reserve(1, id, dir);
         port.register(run_of(id, StartedBy::Manual, FakeSupervisor::alive()))
             .unwrap();
+        last(&h);
     }
 }
 
@@ -748,6 +754,34 @@ async fn a_shutdown_never_asks_codex_to_continue() {
         assert!(h.sent().is_empty(), "{state:?}");
         let handled = saved(&h, &id.0).await.restart_handling;
         assert_eq!(handled.map(|handled| handled.reason), why, "{state:?}");
+    }
+}
+
+/// 終わらせている途中に Deck が落ちた会話には、再起動で終わったのではないと分かるわけを残す。守っている間に、もう一度
+/// 起き直しても変わらない（#2173）。
+#[tokio::test]
+async fn an_ending_codex_says_so_after_a_crash() {
+    for at_once in [true, false] {
+        let place = Place::new();
+        place.crash_after("c", WORK_DIR, |h| {
+            let ending = codex("c", WORK_DIR, SessionState::Interrupted);
+            h.emit(vec![DeckEvent::SessionUpdated(ending)]);
+        });
+        let left = seeing(ProcessState::Ended, TreeState::Populated);
+        for _ in 0..if at_once { 0 } else { 2 } {
+            let (h, _port) = place.start(&left);
+            let kept = saved(&h, "c").await;
+            assert_eq!(kept.state, SessionState::Unknown);
+            let why = reason(&kept);
+            assert!(why.contains("終わらせている途中") && why.contains("確かめられない"));
+        }
+        gone(&left);
+        let (h, _port) = place.start(&left);
+        let ended = saved(&h, "c").await;
+        assert_eq!(ended.state, SessionState::Failed);
+        let why = reason(&ended);
+        let told = why.starts_with("終わらせている途中に Deck が止まった。Codex");
+        assert!(told, "{at_once} {why}");
     }
 }
 

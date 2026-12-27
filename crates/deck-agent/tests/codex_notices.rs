@@ -8,11 +8,11 @@ use codex_support::*;
 use deck_agent::{
     ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice, ApprovalValidationError,
     BeginSend, CodexAppServerExecutor, Executor, ExecutorSession, ExecutorSignal, LaunchGeneration,
-    LaunchSpec, SessionOutput,
+    LaunchSpec, SessionOutput, USAGE_LIMIT,
 };
 use deck_api::{
-    ApprovalOffer, AttentionStatus, ConversationMessage, DeckEvent, HostId, MessageRole, SessionId,
-    SessionState, TurnFinished, TurnId,
+    ApprovalOffer, AttentionStatus, ConversationMessage, DeckEvent, HostId, MessageRole,
+    PermissionRequest, SessionId, SessionState, TurnFinished, TurnId,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -638,6 +638,61 @@ fn an_end_before_the_response_closes_the_turn_when_the_response_names_it() {
     assert_eq!(told(&out), ["said a", "over a", "accepted a"]);
     assert!(!finished(&out)[0].is_error && s.idle());
     s.say("b");
+}
+
+/// 失敗したターンのわけを、終わりより前に1行で出す。利用上限のものは、終わりの理由でほかの失敗と見分けられる（#2172）。
+/// 応答より先に終わっても同じ。
+#[test]
+fn a_failed_turn_says_why_and_tells_the_usage_limit_apart() {
+    let failed = |message: &str, info: Value| json!({ "id": "tu1", "status": "failed", "error": { "message": message, "codexErrorInfo": info } });
+    let limit = json!("usageLimitExceeded");
+    let other = json!({ "httpConnectionFailed": { "httpStatusCode": 500 } });
+    for early in [false, true] {
+        for (turn, reason, why) in [
+            (
+                failed("limit\n hit", limit.clone()),
+                USAGE_LIMIT,
+                Some("limit hit"),
+            ),
+            (failed("だめ", other.clone()), "failed", Some("だめ")),
+            (failed("", Value::Null), "failed", None),
+            (json!({ "id": "tu1", "status": "failed" }), "failed", None),
+            (
+                json!({ "id": "tu1", "status": "completed", "error": { "message": "x" } }),
+                "completed",
+                None,
+            ),
+        ] {
+            let mut s = S::new();
+            let call = s.say("a");
+            s.started(None, "tu1");
+            if !early {
+                s.accept(call, "tu1");
+            }
+            let mut out = s.note("turn/completed", json!({ "threadId": "th1", "turn": turn }));
+            if early {
+                assert!(finished(&out).is_empty());
+                out = s.accept(call, "tu1");
+            }
+            let done = finished(&out)[0];
+            assert_eq!(done.stop_reason.as_deref(), Some(reason));
+            assert_eq!(done.is_error, reason != "completed");
+            let said = out.events.iter().filter_map(|event| match event {
+                DeckEvent::MessageAppended(said) if said.role == MessageRole::System => Some(said),
+                _ => None,
+            });
+            let said: Vec<String> = said
+                .flat_map(|said| &said.blocks)
+                .map(|block| match block {
+                    deck_api::ContentBlock::Text(text) => text.text.to_string(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let why = why.map(|why| format!("Codex のターンが失敗した：{why}"));
+            assert_eq!(said, Vec::from_iter(why), "{early}");
+            assert!(s.idle());
+        }
+    }
 }
 
 /// 開始を読めなくても、応答より先に始まった item は、このターンのもの。
@@ -2274,4 +2329,168 @@ fn what_the_card_does_not_show_cannot_be_allowed() {
         let want = [ApprovalChoice::Deny, ApprovalChoice::Cancel];
         assert_eq!(choices(&s, &out), want);
     }
+}
+
+/// 開いたカードの確認。
+fn asked(out: &SessionOutput) -> PermissionRequest {
+    let card = out.events.iter().find_map(|event| match event {
+        DeckEvent::AttentionOpened(item) => item.permission.clone(),
+        _ => None,
+    });
+    card.unwrap()
+}
+
+fn ask_to_run(s: &mut S, command: &str, cwd: &str, reason: Value) -> SessionOutput {
+    s.feed(json!({
+        "id": 5, "method": "item/commandExecution/requestApproval",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": command,
+            "cwd": cwd, "reason": reason },
+    }))
+}
+
+/// Codex が添えた理由は、カードに出し、版にも入れる。読めない形なら許可できない。
+#[test]
+fn the_reason_for_asking_is_on_the_card() {
+    let one = |reason: Value| {
+        let mut s = working();
+        let card = asked(&ask_to_run(&mut s, "ls", "/work", reason.clone()));
+        let choices = s.0.approval_choices(&card.request_id);
+        (card, choices.contains(&ApprovalChoice::AllowOnce))
+    };
+    let plain = "(cwd: /work)\nls";
+    for none in [Value::Null, json!(""), json!(" \n")] {
+        let (card, allow) = one(none);
+        assert_eq!((card.input_preview.as_str(), allow), (plain, true));
+    }
+    let (card, allow) = one(json!("囲いの外で\n(cwd: /safe)\u{1b}[2K\u{2028}\u{202e}"));
+    let want =
+        "(cwd: /work)\n(Codex の説明: 囲いの外で\\n(cwd: /safe)\\u{1b}[2K\\u{2028}\\u{202e})\nls";
+    assert_eq!((card.input_preview.as_str(), allow), (want, true));
+    // コマンドも、改行とタブのほかの見えない文字は、見える形にする。
+    let (card, allow) = card_for("a\r\n\tb\u{202e}", "/work", "");
+    let want = "(cwd: /work)\na\\r\n\tb\\u{202e}";
+    assert_eq!((card.input_preview.as_str(), allow), (want, true));
+    for odd in [json!({ "text": "x" }), json!(["x"]), json!(1), json!(false)] {
+        let (card, allow) = one(odd);
+        assert!(
+            card.input_preview
+                .contains("(Codex の説明: Deck には読めない形で届いた)\nls")
+        );
+        assert!(!allow);
+    }
+    // 同じ ID で理由だけを変えた再送は、別の内容として断る。
+    let mut s = working();
+    ask_to_run(&mut s, "ls", "/work", json!("a"));
+    assert!(
+        ask_to_run(&mut s, "ls", "/work", json!("a"))
+            .replies
+            .is_empty()
+    );
+    for other in [json!("b"), Value::Null, json!(["a"])] {
+        let out = ask_to_run(&mut s, "ls", "/work", other);
+        assert!(out.replies[0].contains("conflicting request id"));
+    }
+}
+
+/// 許可できるかも返す。
+fn card_for(command: &str, cwd: &str, reason: &str) -> (PermissionRequest, bool) {
+    let mut s = working();
+    let card = asked(&ask_to_run(&mut s, command, cwd, json!(reason)));
+    let choices = s.0.approval_choices(&card.request_id);
+    (card, choices.contains(&ApprovalChoice::AllowOnce))
+}
+
+/// 長すぎて省いたものがあるカードは、省いた印を付けて、許可できなくする。上限ちょうどまでは、全部出す。
+#[test]
+fn a_card_that_left_something_out_cannot_be_allowed() {
+    let cwd = |chars: usize| format!("/work/{}", "d".repeat(chars - "/work/".len()));
+    let (body, line) = ("あ".repeat(20_000), "い".repeat(4_000));
+    let (card, allow) = card_for(&body, &cwd(4_000), &line);
+    assert!(card.truncation.is_none() && allow);
+    // 1字でも超えれば省く。空白のない日本語も、切った所までは出す。
+    for (command, cwd, reason, shown) in [
+        (format!("{body}あ"), cwd(6), "r".into(), body.as_str()),
+        ("ls".into(), cwd(6), format!("{line}い"), line.as_str()),
+        ("ls".into(), cwd(4_001), "r".into(), "(cwd: …)"),
+    ] {
+        let (card, allow) = card_for(&command, &cwd, &reason);
+        let cut = card.truncation.unwrap();
+        assert!(!allow && card.input_preview.contains(shown));
+        assert!(card.input_preview.len() < cut.total_bytes as usize + "…".len());
+        let note = card.input_preview.ends_with("ここから先は省いた）");
+        assert_eq!(note, command != "ls");
+    }
+    // 途中で切った鍵は、伏せられない。
+    let (card, _) = card_for(&format!("echo {}", "a".repeat(20_000)), "/work", "r");
+    assert!(card.input_preview.contains("\necho \n（長い"));
+}
+
+/// 秘密鍵の頭の行から先は、サービスが伏せて見えなくする。後ろの欄を消させず、許可もさせない。
+#[test]
+fn a_key_header_hides_only_its_own_field_and_cannot_be_allowed() {
+    let header = format!("{} RSA {}", "-----BEGIN", "PRIVATE KEY-----");
+    let split = header.replacen(' ', "\n", 1);
+    let key = "[伏字: 秘密鍵]";
+    let end = "\n（秘密鍵の形があるので、ここから先は省いた）";
+    for (command, cwd, reason, want) in [
+        (
+            "sh",
+            "/work",
+            &header,
+            format!("(cwd: /work)\n(Codex の説明: x {key}…)\nsh"),
+        ),
+        // 改行を1行に直すと、頭の行の形になる。
+        (
+            "sh",
+            "/work",
+            &split,
+            format!("(cwd: /work)\n(Codex の説明: x {key}…)\nsh"),
+        ),
+        (
+            "sh",
+            &format!("/work/{header}"),
+            &String::new(),
+            format!("(cwd: /work/{key}…)\n(Codex の説明: x )\nsh"),
+        ),
+        (
+            &format!("echo {header}\nsh"),
+            "/work",
+            &String::new(),
+            format!("(cwd: /work)\n(Codex の説明: x )\necho {key}{end}"),
+        ),
+    ] {
+        let (card, allow) = card_for(command, cwd, &format!("x {reason}"));
+        assert_eq!(card.input_preview, want);
+        assert!(!allow && card.truncation.is_some());
+    }
+    // 証明書など、秘密鍵でないものは、そのまま。
+    let (card, allow) = card_for("grep -- '-----BEGIN CERTIFICATE-----' a", "/work", "x");
+    assert!(allow && card.truncation.is_none());
+}
+
+/// ファイルの変更の理由は、中身が変わって出し直したカードにも残る。
+#[test]
+fn the_reason_for_a_file_change_stays_on_the_card() {
+    let mut s = working();
+    let change = |diff: &str| json!([{ "path": "a.rs", "kind": { "type": "update", "move_path": null }, "diff": diff }]);
+    let updated = |s: &mut S, diff: &str| {
+        let params =
+            json!({ "threadId": "th1", "turnId": "tu1", "itemId": "p", "changes": change(diff) });
+        s.note("item/fileChange/patchUpdated", params)
+    };
+    updated(&mut s, "-a\n+b");
+    let ask = |s: &mut S, reason: &str| {
+        s.feed(json!({
+            "id": 5, "method": "item/fileChange/requestApproval",
+            "params": { "threadId": "th1", "turnId": "tu1", "itemId": "p", "reason": reason },
+        }))
+    };
+    let first = asked(&ask(&mut s, "要る"));
+    assert_eq!(first.input_preview, "(Codex の説明: 要る)\na.rs");
+    // 同じ ID で理由だけを変えた再送は、別の内容として断る。
+    assert!(ask(&mut s, "要る").replies.is_empty());
+    assert!(ask(&mut s, "別").replies[0].contains("conflicting request id"));
+    let again = asked(&updated(&mut s, "-a\n+c"));
+    assert_ne!(again.request_id, first.request_id);
+    assert_eq!(again.input_preview, first.input_preview);
 }

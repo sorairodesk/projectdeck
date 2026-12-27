@@ -234,6 +234,10 @@ async fn codex_ended_by_a_restart_is_not_a_failed_run() {
             "Deck の再起動で終わった。Codex の会話は起こし直せない",
             "adopted",
         ),
+        (
+            "終わらせている途中に Deck が止まった。Codex の会話は起こし直せない",
+            "adopted",
+        ),
         ("ほかのわけ", "failed"),
     ] {
         let h = harness();

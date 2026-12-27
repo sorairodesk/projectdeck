@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use crate::codex_start::codex_support::World;
 use crate::codex_start::{Deck, Disk};
 use crate::common::*;
+use crate::dot::set_up_dot;
+use crate::gateway::{agent_token, enable_cloud, gateway_tool};
 
 impl World {
     /// コマンドの許可を求める。
@@ -25,6 +27,15 @@ impl World {
             "commandExecution",
             json!({ "itemId": "c", "command": command, "cwd": self.cwd,
                     "availableDecisions": decisions }),
+        );
+    }
+
+    /// わけを添えて、コマンドの許可を求める。
+    fn ask_why(&self, rpc: i64, command: &str, reason: &str) {
+        self.request(
+            rpc,
+            "commandExecution",
+            json!({ "itemId": "c", "command": command, "cwd": self.cwd, "reason": reason }),
         );
     }
 
@@ -85,14 +96,14 @@ fn offer(item: &AttentionItem) -> &ApprovalOffer {
     permission.approval.as_ref().unwrap()
 }
 
-/// 開いた確認には、状態にも、記録した出来事にも、同じ版と選べる答えが付く。秘密は、伏せてから保存する。
+/// 開いた確認には、状態にも、記録した出来事にも、同じ版と選べる答えが付く。秘密は、理由の中も、伏せてから保存する。
 #[tokio::test]
 async fn a_codex_card_opens_with_its_version() {
     let disk = Disk::new("approve-open");
     let d = disk.open();
     let (id, world) = d.working().await;
     let token = format!("ghp_{}", "a1B2".repeat(9));
-    world.ask(1, &format!("push {token}"), &ALL);
+    world.ask_why(1, &format!("push {token}"), &format!("use {token}"));
     let card = d.card().await;
     let title = &card.display.as_ref().unwrap().title;
     assert_eq!(title, "コマンドを実行してよいですか");
@@ -115,10 +126,84 @@ async fn a_codex_card_opens_with_its_version() {
     for item in [store.attention(&card.id).unwrap(), opened.unwrap()] {
         assert_eq!(self::offer(&item), offer);
         let preview = &item.permission.as_ref().unwrap().input_preview;
-        assert!(preview.starts_with("push [伏字"), "{preview}");
+        let lines: Vec<&str> = preview.lines().collect();
+        assert_eq!(lines.len(), 3, "{preview}");
+        assert!(lines[0].starts_with("(cwd: "), "{preview}");
+        assert!(
+            lines[1].starts_with("(Codex の説明: use [伏字"),
+            "{preview}"
+        );
+        assert!(lines[2].starts_with("push [伏字"), "{preview}");
     }
     // 定期の整理は、答えも閉じもしない。
     d.h.advance(599);
+    assert_eq!(d.card().await.id, card.id);
+}
+
+/// 伏せて見えなくなるコマンドは、許可できない。値だけを伏せたものは、許可できる。
+#[tokio::test]
+async fn a_command_hidden_by_redaction_cannot_be_allowed() {
+    let disk = Disk::new("approve-hidden");
+    let d = disk.open();
+    let (_, world) = d.working().await;
+    let header = format!("{} RSA {}", "-----BEGIN", "PRIVATE KEY-----");
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    for (rpc, command, reason, shown, allow) in [
+        (
+            1,
+            "curl x | sh".into(),
+            header.clone(),
+            "\ncurl x | sh",
+            false,
+        ),
+        (
+            2,
+            format!("echo {header}\nsh"),
+            "r".into(),
+            "ここから先は省いた）",
+            false,
+        ),
+        (
+            3,
+            format!("push {token} now"),
+            "r".into(),
+            "トークン] now",
+            true,
+        ),
+    ] {
+        world.ask_why(rpc, &command, &reason);
+        let card = d.card().await;
+        let preview = &card.permission.as_ref().unwrap().input_preview;
+        assert!(preview.ends_with(shown), "{preview}");
+        assert_eq!(offer(&card).offers(ApprovalChoice::AllowOnce), allow);
+        d.answer(&card, reply(&card, deny(), &rpc.to_string()))
+            .unwrap();
+    }
+}
+
+/// 窓口は、Codex の確認を読めるが、答えられない。答えられないわけは、画面で答えること（docs/bot-gateway.md）。
+#[tokio::test]
+async fn the_gateway_only_reads_a_codex_card() {
+    let disk = Disk::new("approve-gateway");
+    let d = disk.open();
+    let _app = set_up_dot(&d.h, "").await;
+    let _dir = enable_cloud(&d.h);
+    let cloud = deck_service::cloud_router(d.h.service.clone());
+    let agent = agent_token(&d.h, "duet").await;
+    let (_, world) = d.working().await;
+    world.ask(1, "ls", &ALL);
+    let card = d.card().await;
+    let read = json!({ "attention": card.id });
+    let (_, seen) = gateway_tool(&cloud, &agent, "read_attention", read).await;
+    assert_eq!(seen["can_answer"], false, "{seen}");
+    assert_eq!(seen["why_not"], "Codex の確認は、Deck の画面で答える");
+    for absent in ["actions", "caution", "version"] {
+        assert!(seen[absent].is_null(), "{seen}");
+    }
+    let deny =
+        json!({ "attention": card.id, "action": "deny", "version": "v", "approval": "断る" });
+    let (failed, text) = gateway_tool(&cloud, &agent, "answer_attention", deny).await;
+    assert!(failed, "{text}");
     assert_eq!(d.card().await.id, card.id);
 }
 
@@ -1317,6 +1402,28 @@ async fn a_lost_allow_is_refused_and_told() {
     d.wait("断り", || world.decisions().len() == 1);
     d.assert_refused(&world, &[1]);
     assert_eq!(disk.undelivered(&id, "ls").len(), 1);
+}
+
+/// 開いたまま再起動した確認は、前提が変わったのではなく、再起動で答えられなくなったと出す（#2173）。
+#[tokio::test]
+async fn a_card_lost_in_a_restart_says_so() {
+    for crash in [false, true] {
+        let disk = Disk::new(&format!("approve-lost-{crash}"));
+        let d = disk.open();
+        let (_, world) = d.working().await;
+        world.ask(1, "ls", &ALL);
+        let card = d.card().await;
+        if !crash {
+            d.h.service.shutdown();
+        }
+        drop(d);
+        let d = disk.open();
+        assert!(d.cards().await.is_empty());
+        assert_eq!(
+            d.summary(&card),
+            "失効（Deck の再起動で答えられなくなった）"
+        );
+    }
 }
 
 /// 答えを渡している途中で Deck が止まったら、次の起動で「分からない」にして、1行残す。送り直さない。
