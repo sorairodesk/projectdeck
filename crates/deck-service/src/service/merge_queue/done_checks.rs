@@ -25,6 +25,9 @@ const HEADINGS: [&str; 2] = ["完了の条件", "done checks"];
 /// 終わりのコードの印（英字は小文字にして比べる）。長いものから探す。
 const EXIT_MARKS: [&str; 3] = ["exit code", "終了コード", "exit"];
 
+/// レビューの記録の文で、読めずに飛ばした確かめの印。
+const UNREAD: &str = "［確かめられなかった］";
+
 /// 完了の条件の1つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DoneCheck {
@@ -189,26 +192,33 @@ pub(crate) fn decline_reason(checks: &[(u32, Vec<DoneCheck>)], body: &str) -> Op
     ))
 }
 
-/// PR の作業の Issue に書いた完了の条件。読めない Issue は飛ばす（キューを止めない）。
+/// PR の作業の Issue に書いた完了の条件と、本文を読めなかった Issue の説明（レビューの記録に足す文）。
+/// 読めない Issue は、キューを止めずに飛ばす。確かめて足りていたのと区別できるように、飛ばしたことを残す（#2155）。
 pub(crate) fn of_issues(
     github: &dyn MergeQueueGitHub,
     repo: &RepoRef,
     issues: &[u32],
-) -> Vec<(u32, Vec<DoneCheck>)> {
-    issues
-        .iter()
-        .filter_map(|&number| match github.issue_body(repo, number) {
-            Ok(body) => Some((number, parse(&body))),
+) -> (Vec<(u32, Vec<DoneCheck>)>, Option<String>) {
+    let mut checks = Vec::new();
+    let mut unread = Vec::new();
+    for &number in issues {
+        match github.issue_body(repo, number) {
+            Ok(body) => checks.push((number, parse(&body))),
             Err(error) => {
                 eprintln!(
                     "deck-service: {}/{} の Issue #{number} の完了の条件を読めなかった: {error}",
                     repo.owner, repo.name
                 );
-                None
+                unread.push(format!(
+                    "- Issue #{number} の完了の条件：Issue を読めなかった（{}）",
+                    super::test_map::why(&error)
+                ));
             }
-        })
-        .filter(|(_, checks)| !checks.is_empty())
-        .collect()
+        }
+    }
+    checks.retain(|(_, list)| !list.is_empty());
+    let unread = (!unread.is_empty()).then(|| format!("{UNREAD}\n{}", unread.join("\n")));
+    (checks, unread)
 }
 
 #[cfg(test)]

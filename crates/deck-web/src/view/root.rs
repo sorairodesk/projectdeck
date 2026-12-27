@@ -12,6 +12,7 @@ use crate::view::app::App;
 use crate::view::attention::AttentionPage;
 use crate::view::bot_control::{self, BotControlBand};
 use crate::view::ideas::IdeasState;
+use crate::view::lazy_part::{Part, Recovered};
 use crate::view::minute;
 use crate::view::nav::{DeckNav, TabBar};
 use crate::view::overnight::{self, OvernightBand};
@@ -60,6 +61,8 @@ pub fn Root(shared: Shared) -> impl IntoView {
     let pick = Pick::new();
     let ideas = IdeasState::new();
     let rail = RailState::new();
+    // 分けた WASM を読めなかった部品が、つながり直したら読み直すきっかけ。
+    provide_context(Recovered(shared.recovered));
     // 1タップの答えの送る待ちの見張り。画面ごとの Owner の外（ここ）に付け、どの画面でも動かす。
     answer::install(shared);
     // 相対時刻のための、1分ごとに進む今。画面の外に1つだけ置き、どの画面からも読む。
@@ -115,9 +118,9 @@ pub fn Root(shared: Shared) -> impl IntoView {
                         }
                         // ほかの画面は、分けた WASM から読むことがある（#520）。読むまでは「読み込み中」。
                         other => {
-                            let fut = pages::page_view(other, state);
-                            view! { <Suspense fallback=|| view! { <Loading /> }>{Suspend::new(fut)}</Suspense> }
-                                .into_any()
+                            Part::new("この画面")
+                                .loading(|| view! { <Loading /> })
+                                .show(move || pages::page_view(other.clone(), state))
                         }
                     };
                     if rail_beside {

@@ -27,7 +27,7 @@ import sys
 from dataclasses import dataclass
 
 # これが変わったら全部を回す。
-ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py", ".github/scripts/target_mtime.py"}
+ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py", ".github/scripts/target_mtime.py", ".github/scripts/named_tests.py"}
 ALL_PREFIXES = (".cargo/", ".config/", ".github/workflows/", ".github/actions/")
 # crate の外で、crate の試験（かビルド）が読むファイルと、読む crate。
 READERS: dict[str, tuple[str, ...]] = {
@@ -53,6 +53,8 @@ QUIET_PREFIXES = ("docs/", "apps/", ".github/", "crates/deck-web/a11y-browser/")
 
 WASM = {"deck-api", "deck-pick", "deck-ui", "deck-web"}
 EXPLANATION = {"deck-store", "deck-service"}
+# 本物の `bwrap` で箱を作る試験（tests/real_box.rs）を持つ crate。
+SANDBOX = {"deck-box"}
 
 
 @dataclass
@@ -77,6 +79,7 @@ class Scope:
             "orca": flag("deck-sources" in crates),
             "explanation": flag(crates & EXPLANATION),
             "wasm": flag(crates & WASM),
+            "sandbox": flag(crates & SANDBOX),
             "audit": flag(self.audit),
             # ファイルの名前に改行などがあっても、GITHUB_OUTPUT のほかの値を書き換えないようにする。
             "reason": "".join(c if c.isprintable() else "?" for c in self.reason),

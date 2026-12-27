@@ -13,6 +13,7 @@ use wasm_bindgen::prelude::*;
 use crate::client;
 use crate::route;
 use crate::terminal::{self, Link};
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::load::{Loaded, load};
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::small::{For, Show, change_fn, click_fn, effect, follow, memo, spawn_local};
@@ -391,16 +392,13 @@ pub fn LazyTerminalPanel(
     shown: Signal<bool>,
     saver: Signal<bool>,
 ) -> impl IntoView {
-    view! {
-        <Suspense fallback=|| view! { <p class="weak">"読み込み中…"</p> }>
-            {Suspend::new(terminal_panel(session, shown, saver))}
-        </Suspense>
-    }
+    Part::new("ターミナル").show(move || terminal_panel(session.clone(), shown, saver))
 }
 
-#[cfg_attr(feature = "split", lazy)]
-async fn terminal_panel(session: SessionId, shown: Signal<bool>, saver: Signal<bool>) -> AnyView {
-    view! { <TerminalPanel session=session shown=shown saver=saver /> }.into_any()
+split_fn! {
+    fn terminal_panel(session: SessionId, shown: Signal<bool>, saver: Signal<bool>) -> AnyView {
+        view! { <TerminalPanel session=session shown=shown saver=saver /> }.into_any()
+    }
 }
 
 /// セッションの画面の「ターミナル」。

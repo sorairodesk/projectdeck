@@ -282,7 +282,12 @@ fn is_online(shared: Shared) -> bool {
 
 #[component]
 pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
-    shared.chat.update(|chat| chat.open(session.clone()));
+    // 知らせずに替える。画面を移るときは、前の画面を外す前にここが動く。前の画面の値はもう片付いているので、
+    // 前の画面の `chat` を読む部品に知らせると、片付いた値を読んで異常終了する。この画面の読み手は、このあとで
+    // 作るので、替えたあとの会話を読む。
+    shared
+        .chat
+        .update_untracked(|chat| chat.open(session.clone()));
     // 発言の「引用して返す」が、下の入力欄へ入れる口。
     crate::view::composer::ComposerSlot::provide();
     // 変更の行へのコメント（送る前のレビュー）。端末の中にセッションごとに残す。
@@ -1816,9 +1821,9 @@ fn SessionComposer(
         </Show>
         {move || {
             let when = if state.get() == Some(SessionState::Queued) {
-                "起こす順番を待っています。送った文は順番待ちに入り、起きたら古い順に渡します。"
+                "起こす順番を待っています。送った文は順番待ちに入り、起きたら、渡せるものから順に渡します。"
             } else {
-                "作業中か判断待ちです。送った文は順番待ちに入り、今のターンのあとに古い順に渡します。"
+                "作業中か判断待ちです。送った文は順番待ちに入り、今のターンのあとに、渡せるものから順に渡します。"
             };
             (busy() && closed.get().is_none()).then(|| view! { <p class="hint">{when}</p> })
         }}

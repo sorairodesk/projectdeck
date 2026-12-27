@@ -36,6 +36,8 @@ pub(super) mod reason {
         "利用枠が切れて止まり、枠が戻ったら同じ会話で続けるので、そのままにした";
     pub(crate) const MESSAGE_HANDED: &str =
         "手すきで止まったが、起動のあとに発言が渡って続いているので、知らせていない";
+    pub(crate) const USER_CLOSED: &str =
+        "手すきで止まり、bot に知らせる前に閉じたので、知らせていない";
     pub(crate) const WORK_FINISHED: &str = "Track が Done かしまわれているので、そのままにした";
     pub(crate) const WITHDRAWN: &str =
         "続きを頼む前に、Track が採用（Todo・作業中・Preview）から外れたので、頼んでいない";

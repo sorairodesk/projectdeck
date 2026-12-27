@@ -104,6 +104,46 @@ pub fn role_choice(models: &RoleModels, role: SessionRole) -> Choice {
     found.map(role_saved).unwrap_or_default()
 }
 
+/// 選んでいる途中の、役割の既定（#1686）。3つの役割は1つの応答を共有し、別の役割を保存しても新しくなるので、選び始めた
+/// ときに見ていた値を、行ごとに覚えておく。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleEdit {
+    pub choice: Choice,
+    /// 選び始めたとき（知らせたか保存したあとは、そのとき）に保存してあった値。
+    pub base: Choice,
+}
+
+/// 保存する前に取り直した値から、どうするか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleCheck {
+    Write,
+    /// もう選んだ値になっている。ほかの画面で同じ値を選んでいたか、前の保存の応答だけが届かなかった。
+    Saved,
+    /// 選び始めたあとに、ほかの画面で変わった。上書きせずに知らせる。
+    Moved,
+}
+
+impl RoleEdit {
+    /// `choice` を選んだ。選んでいた値が保存してある値と同じなら、ここから選び始めたとみなす。
+    pub fn pick(edit: Option<Self>, saved: Choice, choice: Choice) -> Self {
+        let base = match edit {
+            Some(edit) if edit.choice != saved => edit.base,
+            _ => saved,
+        };
+        Self { choice, base }
+    }
+
+    pub fn check(&self, now: &Choice) -> RoleCheck {
+        if *now == self.choice {
+            RoleCheck::Saved
+        } else if *now == self.base {
+            RoleCheck::Write
+        } else {
+            RoleCheck::Moved
+        }
+    }
+}
+
 /// 開いている間に、ほかの画面でその役割の既定が変わっていたとき。
 pub const ROLE_MOVED: &str = "ほかの画面で変わっていたので、まだ保存していません。今の値を確かめて、もう一度保存してください";
 
@@ -385,6 +425,32 @@ mod tests {
         );
         assert_eq!(role_unset(&saved), "指定しない：haiku（設定ファイルの値）");
         assert_ne!(EFFORT_UNSET, INHERIT);
+    }
+
+    /// ほかの画面で同じ値を選んでいたときと、保存の応答だけが落ちて押し直したとき（#1686）。
+    #[test]
+    fn a_role_already_at_the_picked_value_counts_as_saved() {
+        let (unset, opus) = (Choice::default(), choice(Some("opus"), None));
+        let edit = RoleEdit::pick(None, unset.clone(), opus.clone());
+        assert_eq!(edit.check(&unset), RoleCheck::Write);
+        assert_eq!(edit.check(&opus), RoleCheck::Saved);
+        let other = choice(Some("opus"), Some(Effort::High));
+        assert_eq!(edit.check(&other), RoleCheck::Moved);
+    }
+
+    /// 選んでいる間に、別の役割の保存で手元の値が新しくなっても、選び始めたときの値と比べる（#1686）。
+    #[test]
+    fn a_role_is_compared_with_the_value_seen_when_the_pick_began() {
+        let (unset, opus) = (Choice::default(), choice(Some("opus"), None));
+        let moved = choice(None, Some(Effort::High));
+        let first = RoleEdit::pick(None, unset.clone(), choice(Some("haiku"), None));
+        let edit = RoleEdit::pick(Some(first), moved.clone(), opus.clone());
+        assert_eq!(edit.check(&moved), RoleCheck::Moved);
+        assert_eq!(edit.check(&unset), RoleCheck::Write);
+        // 選んでいた値が保存してある値と同じになっていたら、そこから選び始める。
+        let again = RoleEdit::pick(Some(edit), opus.clone(), moved.clone());
+        assert_eq!(again.check(&opus), RoleCheck::Write);
+        assert_eq!(again.check(&unset), RoleCheck::Moved);
     }
 
     #[test]
