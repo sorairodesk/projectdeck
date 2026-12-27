@@ -59,9 +59,11 @@ impl Service {
             &|id| left.contains(id) && !queued.contains(id),
             &from_body,
         );
+        let blocks = self.start_blocks(&state);
         start_queue::fill_cards(
             &lock(&self.start_queue),
             &lock(&self.start_waits),
+            &blocks,
             &state,
             &mut tracks,
         );

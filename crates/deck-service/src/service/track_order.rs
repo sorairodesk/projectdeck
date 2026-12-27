@@ -553,6 +553,7 @@ enum Attempt {
 impl Service {
     /// 前の Track がすべて終わった Track の作業のセッションを、自動で始める。定期の処理から呼ぶ。
     pub fn start_ready_tracks(&self) -> Result<(), StoreError> {
+        self.settle_start_blocks()?;
         // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
         if !self.bot_running() {
             return Ok(());

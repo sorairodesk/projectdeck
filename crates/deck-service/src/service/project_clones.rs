@@ -284,6 +284,15 @@ impl Service {
             .is_some_and(|c| c.state(&work.repo).is_some() || c.base_of(&work.repo).is_some())
     }
 
+    /// `repo` の clone を、いま用意しているか、これから用意するか。失敗したものは含まない。
+    pub(super) fn clone_comes(&self, repo: &RepoRef) -> bool {
+        let state = self.deck_clones().and_then(|clones| clones.state(repo));
+        matches!(
+            state,
+            Some(CloneState::Missing | CloneState::Queued | CloneState::Cloning)
+        )
+    }
+
     /// 画面から足した企画の作業なら、サービスの PC に clone があるかを見る。どの端末で動かすかを決める前に呼ぶ（別の端末に
     /// だけある clone は、ないものとして扱うため）。
     pub(super) fn check_clone_ready(&self, target: &BindingTarget) -> Result<(), ApiError> {

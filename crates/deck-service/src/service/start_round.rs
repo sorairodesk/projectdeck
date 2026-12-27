@@ -9,7 +9,7 @@
 //!   出し直す。
 //! - bot の停止中と版の切り替えの準備中は見回らないので、その間の時間は、直前のわけに足される。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -73,6 +73,45 @@ enum Turn {
 /// 自動の開始を待っているか（始める候補か）。待っていた前の Track も区画もなくなっていれば、待つものがないので始める。
 pub(super) fn waits_auto(track: &Track) -> bool {
     track_order::pending_auto(track) && !lane_lock::released(track)
+}
+
+/// 待っている作業が、番が来ても始まらないわけ。控えは最後の見回りのもので、bot の停止中と、使っていない企画は見回らないので、
+/// 今の様子から作る（#2165）。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct StartBlocks(BTreeMap<TrackId, StartBlock>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartBlock {
+    /// 今使っていない企画。
+    Unused,
+    /// 企画の一覧のファイルを読めず、使っているかが分からない。
+    Unknown,
+    /// 看板だけの企画。
+    NoClone,
+    /// 画面から足した企画の clone を、用意している途中。
+    Preparing,
+    /// bot の停止中か、リポジトリの保護中。
+    Gate(StartWait),
+}
+
+impl StartBlocks {
+    pub(super) fn get(&self, track: &TrackId) -> Option<StartBlock> {
+        self.0.get(track).copied()
+    }
+
+    /// `other` とわけの違う Track。
+    fn changed(&self, other: &Self) -> Vec<TrackId> {
+        let ids: BTreeSet<&TrackId> = self.0.keys().chain(other.0.keys()).collect();
+        let changed = ids.into_iter().filter(|id| self.get(id) != other.get(id));
+        changed.cloned().collect()
+    }
+
+    /// `now` に替え、わけの変わった Track を返す。
+    pub(super) fn replace(&mut self, now: Self) -> Vec<TrackId> {
+        let changed = self.changed(&now);
+        *self = now;
+        changed
+    }
 }
 
 /// Track ごとに1つのわけに絞る。順番待ちと自動の開始の両方で待っていれば、始める番なのに待っているほうを先に、あとは
@@ -223,6 +262,83 @@ impl Service {
         let unstartable = self.unstartable_projects(state);
         pending.retain(|(track, _)| !unstartable.contains(&track.project));
         pending
+    }
+
+    /// 待っている作業のうち、番が来ても始まらないものと、そのわけ。`inner` を持っていても呼べる。
+    pub(super) fn start_blocks(&self, state: &StoredState) -> StartBlocks {
+        let unused = self.unused_projects(state);
+        let unstartable = self.unstartable_projects(state);
+        let turns = self.pending_starts(state).into_iter();
+        let turns = turns.filter(|(_, wait)| wait.is_none());
+        let turns: HashSet<&TrackId> = turns.map(|(track, _)| &track.id).collect();
+        let blocks = state.tracks.iter().filter_map(|track| {
+            let queued = lock(&self.start_queue).work_of(&track.id);
+            if queued.is_none() && !waits_auto(track) {
+                return None;
+            }
+            let block = if self.is_project_unknown(&track.project) {
+                StartBlock::Unknown
+            } else if unused.contains(&track.project) {
+                StartBlock::Unused
+            } else {
+                let waits = queued.is_some();
+                let work = queued.or_else(|| self.auto_work(state, track));
+                let comes = work.as_ref().is_some_and(|w| self.clone_comes(&w.repo));
+                match unstartable.contains(&track.project) {
+                    // 並んでいるものは、見回りがわけを控えている。
+                    true if comes && waits => return None,
+                    true if comes => StartBlock::Preparing,
+                    true => StartBlock::NoClone,
+                    // まだ番でなければ、待っているのは前の Track か区画。
+                    false if !waits && !turns.contains(&track.id) => return None,
+                    false => StartBlock::Gate(match work {
+                        Some(work) => self.gate_wait(&work.repo)?,
+                        None if self.bot_running() => return None,
+                        None => StartWait::Paused,
+                    }),
+                }
+            };
+            Some((track.id.clone(), block))
+        });
+        StartBlocks(blocks.collect())
+    }
+
+    /// 番が来ても始まらないわけが、前に見たときから変わったカードを出し直し、始めない企画の待った時間の数えを終える（足し直せば、
+    /// 見回りが数え直す）。bot の停止中も、見回りのたびに呼ぶ。
+    pub(super) fn settle_start_blocks(&self) -> Result<(), StoreError> {
+        let state = lock(&self.inner).store.state()?;
+        let blocks = self.start_blocks(&state);
+        let ends = |track: &&Track| {
+            let never = matches!(
+                blocks.get(&track.id),
+                Some(StartBlock::Unused | StartBlock::NoClone | StartBlock::Preparing)
+            );
+            never
+                && !lock(&self.start_queue).contains(&track.id)
+                && lock(&self.start_waits).wait(&track.id).is_some()
+        };
+        let ended: Vec<&Track> = state.tracks.iter().filter(ends).collect();
+        // 控えと始まりの記録は、`runtime` を持って書く。
+        let writing = (!ended.is_empty()).then(|| lock(&self.runtime));
+        for track in ended {
+            let waited = {
+                let mut waits = lock(&self.start_waits);
+                let waiting = waits.wait(&track.id).is_some();
+                waiting.then(|| waits.finish(&track.id, true, self.clock.now()))
+            };
+            if let Some(waited) = waited {
+                let reason = Some(StartDrop::Cancelled);
+                self.log_start(
+                    &track.project,
+                    &track.id,
+                    StartEvent::Dropped { reason, waited },
+                );
+            }
+        }
+        drop(writing);
+        let changed = lock(&self.start_queue).note_blocks(blocks);
+        self.show_tracks_again(&changed.iter().collect());
+        Ok(())
     }
 
     /// `repo` の作業を、bot の停止か保護で始められないわけ（#773）。

@@ -864,6 +864,47 @@ async fn a_start_waiting_for_the_host_is_dropped() {
     assert_eq!(h.launched().len(), before);
 }
 
+/// 手元の clone がない企画と外した企画の、番が来た自動の開始は、「まもなく」と言わず、始まらないわけを札と bot の一覧に出す。
+/// 待った時間も数え続けない（#2165）。
+#[tokio::test]
+async fn a_start_that_cannot_begin_says_why() {
+    for (removed, clone, why) in [
+        (true, false, "今使っていない企画"),
+        (false, false, "手元の clone がない"),
+        (false, true, "まだ作業フォルダを用意できない"),
+    ] {
+        let (h, bot) = one_slot(None).await;
+        let first = started_session(&start(&h, &bot, 1).await);
+        put_state(&h, &first, SessionState::Working);
+        crate::start_cap::auto(&h, 2, "2 をやる").await;
+        h.service.start_ready_tracks().unwrap();
+        assert_eq!(crate::start_cap::stats(&h).await.waiting.len(), 1);
+        put_state(&h, &first, SessionState::Idle);
+        h.advance(61);
+        let dir = tempfile::tempdir().unwrap();
+        if removed {
+            register_p(&h, dir.path());
+            remove_p(&h);
+        } else {
+            register_p_with(&h, dir.path(), &[], &json!({ "clone": clone }));
+        }
+        let label = badge(&h, 2).await.unwrap();
+        assert!(label.contains(why), "{label}");
+        let (_, text) = tool(&bot, "project-p", "deck_state", json!({})).await;
+        assert!(text.contains("not_starting"), "{text}");
+        for paused in [false, true] {
+            if paused {
+                pause_bot(&h);
+            }
+            h.service.start_ready_tracks().unwrap();
+            assert!(badge(&h, 2).await.unwrap().contains(why));
+            let waiting = crate::start_cap::stats(&h).await.waiting;
+            assert!(waiting.is_empty(), "{why}: {waiting:?}");
+        }
+        assert_eq!(h.launched().len(), 1, "{why}: #1 だけ");
+    }
+}
+
 /// 利用枠の戻りを待っていた会話は、外すと Deck からは続けない。
 #[tokio::test]
 async fn work_waiting_for_the_limit_is_not_continued() {
