@@ -87,6 +87,7 @@ final class ConformanceTests: XCTestCase {
         case "new_thread": try roundTrip(NewThread.self, name)
         case "thread_list_item": try roundTrip(ThreadListItem.self, name)
         case "thread_list_page": try roundTrip(ThreadListPage.self, name)
+        case "record_group_answer_request": try roundTrip(RecordGroupAnswerRequest.self, name)
         case "resolved_attention_list": try roundTrip(ResolvedAttentionList.self, name)
         case "thread_page": try roundTrip(ThreadPage.self, name)
         case "thread_send_outcome": try roundTrip(ThreadSendOutcome.self, name)
@@ -177,7 +178,7 @@ final class ConformanceTests: XCTestCase {
     func testEveryFixtureRoundTrips() throws {
         let files = try FileManager.default.contentsOfDirectory(atPath: fixtureDirectory.path)
         // 一つの式にまとめると、macOS の型の確かめが時間切れになる。型を書いて分ける。
-        // 注意予算の5件と、似た判断待ちの組の記録の3件（#270）は、deck-api の型に `#[typeshare]` を付けておらず、Swift の型がないので外す。
+        // 注意予算の5件と、似た判断待ちの組の記録の2件（#270）は、deck-api の型に `#[typeshare]` を付けておらず、Swift の型がないので外す。
         // Swift で使うときは、型を生成して `check` に case を足し、ここから外す。
         let skipped: Set<String> = [
             "routes", "constants",
@@ -188,7 +189,6 @@ final class ConformanceTests: XCTestCase {
             "set_pressure_policy_request",
             "attention_group_log",
             "group_answer",
-            "record_group_answer_request",
         ]
         var names: [String] = []
         for file in files where file.hasSuffix(".json") {

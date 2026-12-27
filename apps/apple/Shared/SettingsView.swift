@@ -134,6 +134,8 @@ struct SettingsView: View {
 /// 携帯の印は「使っていいよ」で、bot から頼まれたときは判断待ちにも出る。
 private struct DeviceSection: View {
     @Environment(DeckModel.self) var model
+    /// 開いたままの間に「使っていいよ」が切れたら、OFF に見せる（#1653）。
+    @Environment(\.deckNow) var now
 
     var body: some View {
         Section {
@@ -150,6 +152,9 @@ private struct DeviceSection: View {
                                 Text(Presentation.deviceCaption(device))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                if let off = Presentation.deviceOffLine(device, now: now) {
+                                    Text(off).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                         } icon: {
                             Image(systemName: Presentation.deviceIcon(device.kind))
@@ -178,7 +183,7 @@ private struct DeviceSection: View {
 
     private func binding(_ device: Device) -> Binding<Bool> {
         Binding(
-            get: { device.available },
+            get: { device.isOn(at: now) },
             set: { on in Task { await model.setDeviceAvailable(device.id, available: on) } })
     }
 }

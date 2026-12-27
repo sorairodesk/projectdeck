@@ -77,6 +77,8 @@ struct DotNotice {
     /// 何の話か。どれか1つでも保護中なら送らない。空は、リポジトリに属さない（#773）。
     repos: Vec<RepoRef>,
     text: String,
+    /// 利用者の答え。企画を外しても届ける。
+    answer: bool,
 }
 
 /// 今のセッションと、止まっていれば、次に起こすモデルと端末。
@@ -118,6 +120,13 @@ pub(crate) struct DuetSent {
 
 pub(crate) fn coordinator_id(project: &ProjectId) -> CoordinatorId {
     CoordinatorId(format!("project-{project}"))
+}
+
+/// [`coordinator_id`] の逆。企画の bot でなければ `None`。
+pub(crate) fn project_of_dot(dot: &CoordinatorId) -> Option<ProjectId> {
+    dot.0
+        .strip_prefix("project-")
+        .map(|id| ProjectId(id.into()))
 }
 
 fn state_of(record: &CoordinatorRecord) -> DotState {
@@ -606,6 +615,7 @@ impl Service {
         self.bot_stop_idle_runs(runtime.as_mut());
         self.settle_stale_sessions(runtime.as_mut());
         self.close_stale_attention(runtime.as_mut());
+        self.tend_held_permissions();
         self.reread_clones(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
         // ドレインの間は、引き継ぎや起こし直しで新しいターンを始めない。
@@ -647,25 +657,34 @@ impl Service {
         repos: Vec<RepoRef>,
         text: String,
     ) {
-        self.push_dot_notice(id, repos, text);
+        self.push_dot_notice(id, repos, text, true);
         self.send_dot_results(runtime, id);
     }
 
-    /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。外した企画の
-    /// dot への知らせは捨てる（#419）。
+    /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。
+    /// 使っていない企画（外したものなど）の dot への知らせは捨てる（#419・#2164）。`projects.json` を読めないだけの企画の
+    /// 分は、ためておき、直ったら送る。
     pub(crate) fn push_dot_result(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String) {
-        let mut removed = self.removed_projects().into_iter();
-        if !removed.any(|project| &coordinator_id(&project) == id) {
-            self.push_dot_notice(id, repos, text);
+        let keeps = |id: ProjectId| self.is_project_in_use(&id) || self.is_project_unknown(&id);
+        if project_of_dot(id).is_none_or(keeps) {
+            self.push_dot_notice(id, repos, text, false);
         }
     }
 
-    fn push_dot_notice(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String) {
+    /// 外した企画の dot に、まだ送っていない知らせを捨てる。利用者の答えは残す。
+    pub(crate) fn drop_dot_results(&self, project: &ProjectId) {
+        if let Some(entry) = lock(&self.dots).get_mut(&coordinator_id(project)) {
+            entry.results.retain(|notice| notice.answer);
+        }
+    }
+
+    fn push_dot_notice(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String, answer: bool) {
         if let Some(entry) = lock(&self.dots).get_mut(id) {
             entry.results.push_back(DotNotice {
                 id: self.next_dot_notice.fetch_add(1, Ordering::SeqCst),
                 repos,
                 text,
+                answer,
             });
         }
     }
@@ -694,7 +713,9 @@ impl Service {
     /// ため。送れなければ残して、次の定期整理でやり直す。
     ///
     /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。bot の利用枠が切れて
-    /// いると分かっている間は、断られるので渡さず、枠が戻ってからまとめて渡す（#1603）。
+    /// いると分かっている間は、断られるので渡さず、枠が戻ってからまとめて渡す（#1603）。`projects.json` を読めない間の、
+    /// 画面から足した企画の分も残す（#2164）。利用者の答えと、前にデータベースに移した分は渡す（残すと、後ろの利用者の
+    /// 発言も止まる）。
     pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
         self.pump_locked(runtime);
         self.note_dot_running(runtime, id);
@@ -793,11 +814,13 @@ impl Service {
         let notices: Vec<DotNotice> = if more {
             Vec::new()
         } else {
+            let held = project_of_dot(id).is_some_and(|id| self.is_project_unknown(&id));
             let dots = lock(&self.dots);
             let results = dots.get(id).map(|entry| &entry.results);
             results
                 .into_iter()
                 .flatten()
+                .filter(|notice| notice.answer || !held)
                 .filter(|notice| gate.allows(&BotTarget::of(&notice.repos)))
                 .cloned()
                 .collect()

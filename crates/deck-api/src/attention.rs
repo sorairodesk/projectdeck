@@ -253,6 +253,15 @@ pub struct AttentionItem {
     pub display: Option<AttentionDisplay>,
 }
 
+/// 答えのないまま期限が来た権限の確認を保留にしたもの（#841）の ID の頭。続きは、元の確認の ID。
+pub const HELD_PERMISSION_PREFIX: &str = "held-permission:";
+
+/// 保留の確認か。種類は権限の確認だが、会話は止まっておらず、期限もない。許可すると、会話が同じ操作をもう一度
+/// 頼んだときに1回だけ通る。
+pub fn is_held_permission(id: &AttentionId) -> bool {
+    id.0.starts_with(HELD_PERMISSION_PREFIX)
+}
+
 impl AttentionItem {
     /// リスクの段階の設定で Deck が聞かずに答えたか。
     pub fn is_by_policy(&self) -> bool {

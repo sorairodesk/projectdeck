@@ -4,13 +4,13 @@
 use deck_api::{
     ActionImpact, AttentionAnswer, AttentionDisplay, AttentionId, AttentionItem, AttentionKind,
     AttentionResolution, AttentionStatus, DiffPreview, DismissAnswer, PacketGap, PermissionRequest,
-    RiskTier, delivery_reasons, delivery_states,
+    RiskTier, delivery_reasons, delivery_states, is_held_permission,
 };
 use serde_json::{Map, Value};
 
 use crate::service::{
-    SUPERSEDED_REASON, dot_write_editable, is_cloud_ask, is_dot_ask, is_dot_go, is_dot_write,
-    is_promote, is_release_ask,
+    SUPERSEDED_REASON, answered_by_held, dot_write_editable, is_cloud_ask, is_dot_ask, is_dot_go,
+    is_dot_write, is_promote, is_release_ask,
 };
 
 /// 差分の見本の片側の上限（行）。
@@ -33,8 +33,10 @@ pub(crate) fn decorate(item: &mut AttentionItem) {
             .map(|p| permission_input(&item.id, p)),
         answer_summary: (item.status != AttentionStatus::Open).then(|| answer_summary(item)),
         // dot の書き込みの承認と、版を確かめる確認（#90）は、「以後も許可」を受け付けない。
+        // 保留の確認（#841）も、1回だけを許可する。
         can_remember: item.kind == AttentionKind::Permission
             && !is_dot_write(&item.id)
+            && !is_held_permission(&item.id)
             && !checks_version(item),
         one_tap: one_tap(item),
         // 直して答える・起きることを見て決めるのは、まだ開いている判断待ちだけ。
@@ -114,6 +116,7 @@ pub(crate) fn can_edit(item: &AttentionItem) -> bool {
             item.session.is_some()
                 && !checks_version(item)
                 && !item.is_by_policy()
+                && !is_held_permission(&item.id)
                 && permission.truncation.is_none()
                 && matches!(
                     serde_json::from_str::<Value>(&permission.input_preview),
@@ -475,8 +478,10 @@ fn title(item: &AttentionItem) -> String {
         {
             title.into()
         }
-        // dot の書き込みの承認は、何をするかを `ask` が述べる。
-        (AttentionKind::Permission, Some(permission)) if !is_dot_write(&item.id) => {
+        // dot の書き込みの承認と保留の確認は、何をするかを `ask` が述べる。
+        (AttentionKind::Permission, Some(permission))
+            if !is_dot_write(&item.id) && !is_held_permission(&item.id) =>
+        {
             format!("{} の実行を許可しますか", permission.tool_name)
         }
         _ => item.ask.clone(),
@@ -533,6 +538,12 @@ fn answer_summary(item: &AttentionItem) -> String {
             Some(AttentionAnswer::Deny(_)) => "拒否",
             _ => "許可",
         };
+        if answered_by_held(item) {
+            return match verb {
+                "許可" => "許可（保留のときの答え）".into(),
+                _ => "拒否（保留中）".into(),
+            };
+        }
         return match item.risk {
             Some(risk) => format!("{verb}（自動・{}）", risk.label()),
             None => format!("{verb}（自動）"),

@@ -234,6 +234,21 @@ impl Service {
                 false => waiting.push(item.clone()),
             }
         }
+        // 期限で断って保留にしたもの（#841）は、保留のほうを「待っているもの」に出す。
+        let held: Vec<&AttentionItem> = state
+            .open_attention
+            .iter()
+            .chain(&closed)
+            .filter(|item| is_held_permission(&item.id))
+            // 前の夜までに答えた保留は、今夜断ったものと関係がない。
+            .filter(|item| item.resolved_at.is_none_or(|at| at >= night.since))
+            .collect();
+        let is_held = |item: &AttentionItem| {
+            held.iter().any(|held| {
+                held.replaces.as_ref() == Some(&item.id)
+                    || super::held_permission::same_step(held, item)
+            })
+        };
         let mut declined = Vec::new();
         let mut timed_out = Vec::new();
         for item in closed.iter().filter(|item| shown(item)) {
@@ -256,6 +271,7 @@ impl Service {
                 continue;
             }
             match item.kind {
+                AttentionKind::Permission if is_held(item) => {}
                 AttentionKind::Permission => declined.push(item.clone()),
                 _ => timed_out.push(item.clone()),
             }

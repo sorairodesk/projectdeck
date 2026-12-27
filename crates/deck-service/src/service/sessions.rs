@@ -720,6 +720,7 @@ impl Service {
             self.check_not_removed(targets, &inner.store.state()?.tracks)?;
         }
         if role == SessionRole::Work {
+            self.check_in_use(targets, &lock(&self.inner).store.state()?.tracks)?;
             self.check_clone_ready(primary)?;
         }
         Ok(primary)
@@ -943,6 +944,9 @@ impl Service {
                     .map(|b| b.target)
                     .collect();
                 self.check_not_removed(&targets, &state.tracks)?;
+                if parent.role == Some(SessionRole::Work) {
+                    self.check_in_use(&targets, &state.tracks)?;
+                }
                 let target = SettingsTarget::Session(id.clone());
                 let own = Chosen::saved(&state.agent_settings, &target);
                 // 複数の企画に紐づくときは、最初の紐づけの企画の設定を使う。
@@ -1174,6 +1178,8 @@ impl Service {
             // 続けない（#1720）。
             self.decline_continuation(runtime.as_ref(), id, true);
         }
+        // 利用者が止めたターンで、許可した操作の続きは行わせない（#841）。
+        self.end_handed_grants(id);
         // 起こす順番を待っているあいだと、Codex の準備の途中の中断は、ためた発言も取り消す（起動の発言と同じ扱い）。
         if state == SessionState::Queued || preparing {
             if provider == Provider::Codex {

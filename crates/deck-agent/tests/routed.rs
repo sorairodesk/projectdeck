@@ -123,6 +123,10 @@ impl AgentRuntime for Side {
         self.log("write_unknown");
         true
     }
+    fn may_hold(&self, _: &SessionId, _: &str) -> bool {
+        self.log("may_hold");
+        true
+    }
     fn mark_bot_work(&mut self, _: &SessionId) -> Result<(), AgentError> {
         self.log("mark_bot_work");
         Ok(())
@@ -352,7 +356,7 @@ impl StartPermit for Yes {
 fn every_call_reaches_the_side_of_its_session() {
     type Call = fn(&mut RoutedRuntime, &SessionId);
     type Whole = fn(&mut RoutedRuntime);
-    let own: [(&str, Call); 26] = [
+    let own: [(&str, Call); 27] = [
         ("send", |r, s| drop(r.send(s, "x"))),
         ("send_with_images", |r, s| {
             drop(r.send_with_images(s, "x", &[]))
@@ -380,6 +384,7 @@ fn every_call_reaches_the_side_of_its_session() {
             };
             r.answer_permission(s, "r", deny).unwrap();
         }),
+        ("may_hold", |r, s| assert!(r.may_hold(s, "r"))),
         ("interrupt", |r, s| r.interrupt(s).unwrap()),
         ("begin_close", |r, s| r.begin_close(s).unwrap()),
         ("close", |r, s| r.close(s).unwrap()),

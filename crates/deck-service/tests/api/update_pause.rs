@@ -350,10 +350,23 @@ async fn parked_work_says_that_the_bot_is_stopped() {
 
     h.drain();
     assert_eq!(h.shown(&id).await.paused_hold, hold);
+    h.service.show_waits_again().unwrap();
+    let mut live = h.service.subscribe(None).unwrap().live;
     resume_bot(&h);
     let shown = h.shown(&id).await;
     assert_eq!(shown.paused_for_update, Some(at(T0)));
     assert_eq!(shown.paused_hold, None);
+    // 開いたままの画面にも届く（#1690）。変わらなければ、もう配らない。
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        h.service.show_waits_again().unwrap();
+        while let Ok(envelope) = live.try_recv() {
+            if let DeckEvent::SessionUpdated(session) = &envelope.event {
+                seen.extend((session.id == id).then_some(session.paused_hold));
+            }
+        }
+    }
+    assert_eq!(seen, [None]);
     h.put_off();
     assert_eq!(h.asked(&id).len(), 1);
 }

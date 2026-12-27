@@ -1493,6 +1493,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         Ok(())
     }
 
+    fn may_hold(&self, session: &SessionId, request_id: &str) -> bool {
+        self.inner.may_hold(session, request_id)
+    }
+
     fn approval_sender(
         &mut self,
         route: ExecutorRoute,

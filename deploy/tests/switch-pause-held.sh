@@ -48,9 +48,12 @@ export DECK_DRAIN_MINUTE_SECS=60
 SECONDS=0
 run auto || fail "失敗にした"
 ((SECONDS < 40)) || fail "上限まで待った"
+has "待ち始めから 6 時間を過ぎたら割り込む"
 waited_since $((7 * 3600))
 SECONDS=0
 run auto || fail "失敗にした"
+hasnt "過ぎたら割り込む"
+has "待ち始めから 6 時間を過ぎているが、この回は割り込まない"
 [ "$(active)" = new ] && ((SECONDS < 40)) || fail "6時間を過ぎた回に切り替えた"
 run switch --force next || fail "--force でも切り替えない"
 has "止めた作業は、bot を再開すると次の版が続ける"
@@ -70,6 +73,8 @@ run auto || fail "失敗にした"
 [ "$(active)" = next ] || fail "6時間を過ぎても切り替わらない"
 has "6 時間待ってもまだ始まっていない会話があるので割り込んで切り替える"
 has "まだ始まっていない会話が 1 個ある"
+# 動いている作業には割り込んでいないので、手の switch --force と同じく switch と書く（#1690）。
+row 'r["result"] == "switch"'
 
 # 返事が空か壊れているときも、0件とは扱わない。
 for broken in "" "{" "[]"; do
@@ -96,6 +101,7 @@ run auto || fail "失敗にした"
 [ "$(active)" = next ] || fail "6時間を過ぎても割り込まない"
 has "6 時間を過ぎても作業中のセッションがある（1）"
 has "まだ始まっていない会話が 2 個ある"
+row 'r["result"] == "interrupt"'
 
 # ドレインに入ったのに返事が誤りなら、解いてやめる（入れたままだと、期限まで作業が止まる）。
 pause_scene pause_start_fails

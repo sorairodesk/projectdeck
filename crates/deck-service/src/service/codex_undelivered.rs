@@ -17,7 +17,7 @@ use super::merge_queue::notices::PR_NOTICE;
 use super::send_queue::{bot_ref, marks_of, waiting};
 use super::withdrawn::head;
 use super::{Service, is_ended, lock, project_of};
-use crate::coordinator::coordinator_id;
+use crate::coordinator::{coordinator_id, project_of_dot};
 
 impl Service {
     /// 終わった Codex と、前の実行のものになった Codex に残った bot の発言を片付ける。配送のたびに見る。起動の時は、まだ
@@ -141,17 +141,14 @@ impl Service {
         self.push_dot_result(&dot, session_repos(&state, id), text);
     }
 
-    /// 会話 `id` のことを知らせる bot。担当がいなければ、会話の企画の bot。外した企画の bot には知らせない。
+    /// 会話 `id` のことを知らせる bot。担当がいなければ、会話の企画の bot。使っていない企画（外したものなど）の bot には知らせない。
     fn dot_to_tell(&self, state: &StoredState, id: &SessionId) -> Option<CoordinatorId> {
         let own = lock(&self.dot_workers).dot_of(id);
         let bindings = state.bindings.iter().filter(|b| b.session == *id);
         let projects = bindings.filter_map(|b| project_of(&b.target, &state.tracks));
-        let removed = self.removed_projects();
         let here = |dot: &CoordinatorId| {
             lock(&self.dots).contains_key(dot)
-                && !removed
-                    .iter()
-                    .any(|project| coordinator_id(project) == *dot)
+                && project_of_dot(dot).is_none_or(|project| self.is_project_in_use(&project))
         };
         own.into_iter()
             .chain(projects.map(coordinator_id))

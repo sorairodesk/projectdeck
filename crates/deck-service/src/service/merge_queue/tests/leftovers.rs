@@ -6,6 +6,7 @@ use deck_sources::fake::FakeWriteFailure;
 use super::super::review::DRAFT_QUIET_SECS;
 use super::super::withdraw::{Retry, refused_wait};
 use super::ledger::{pause, restart};
+use super::paused_review::FENCES;
 use super::reread::{declined_without_results, writer};
 use super::withdraw::{
     STOPPED, about_to_withdraw, diff, finish_track, has, hold, live, queued, queued_with,
@@ -679,12 +680,26 @@ fn letting_a_held_pr_go_keeps_the_refusals() {
 /// 定期の処理と止まりの見張りを、5分おきに `minutes` 分回す。最後に開いている、独立レビューの止まりの判断待ちの文を
 /// 返す。
 pub(super) fn watch(h: &Harness, minutes: i64) -> Option<String> {
+    watch_by(h, minutes, tick_with_workflow)
+}
+
+/// [`watch`] を、GitHub Actions が動かないものとして回す（印を外しても、自動マージは有効にならない）。
+fn watch_without_actions(h: &Harness, minutes: i64) -> Option<String> {
+    watch_by(h, minutes, Harness::tick)
+}
+
+fn watch_by(h: &Harness, minutes: i64, tick: fn(&Harness)) -> Option<String> {
     for _ in 0..minutes / 5 {
         // `tick` が30秒進める。
         h.wait(270);
-        tick_with_workflow(h);
+        tick(h);
         h.service.watch_stalls().unwrap();
     }
+    review_stall(h)
+}
+
+/// 開いている、独立レビューの止まりの判断待ちの文。
+fn review_stall(h: &Harness) -> Option<String> {
     let state = h.service.inner.lock().unwrap().store.state().unwrap();
     let mut open = state.open_attention.iter();
     let found = open.find(|a| a.id.0.starts_with("stall:review:"));
@@ -871,5 +886,401 @@ fn a_waiting_external_pr_is_not_restored_after_its_conflict() {
         if waiting {
             stop_waiting(&h, false);
         }
+    }
+}
+
+/// 開いたときにもう検査が通っていて、GitHub Actions が動かないままレビューを通り、キューに入った PR 1。
+fn passed_without_actions() -> Harness {
+    let h = reviewing(false);
+    h.open_pr(1);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    for _ in 0..3 {
+        h.tick();
+    }
+    assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+    assert_eq!(live(&h), (true, false));
+    assert!(!has(&h, "merge:held"));
+    h
+}
+
+/// `merge:held` を外した（ワークフローに自動マージを頼んだ）回数。
+fn let_go(h: &Harness) -> usize {
+    let writes = h.writes();
+    let off = writes.iter().filter(|w| *w == "unlabel #1 merge:held");
+    off.count()
+}
+
+/// PR 1 の作業を置く。CI は `ci`。
+fn work_with_ci(h: &Harness, state: PrState, ci: CiState) {
+    let work = WorkSummary {
+        outside_author: None,
+        triage: None,
+        work: WorkRef {
+            project: project(),
+            repo: repo(),
+            issue: IssueNumber(9),
+        },
+        title: "#9".into(),
+        column: Column::InProgress,
+        priority: None,
+        tags: vec![],
+        pr: Some(PrRef {
+            number: 1,
+            url: String::new(),
+            state,
+            head_sha: Some("h1".into()),
+            ci: Some(ci),
+            origin: None,
+        }),
+        updated_at: None,
+    };
+    let mut inner = lock(&h.service.inner);
+    let now = h.service.clock.now();
+    h.service
+        .record(&mut inner, now, DeckEvent::WorkUpdated(work))
+        .unwrap();
+}
+
+/// 開いている、止まりの知らせの数。
+fn stalls_told(h: &Harness) -> usize {
+    let state = h.service.inner.lock().unwrap().store.state().unwrap();
+    let open = state.open_attention.iter();
+    open.filter(|a| a.id.0.starts_with("stall:")).count()
+}
+
+/// 検査が先に通った PR は、GitHub Actions が動かないと入らない。1時間で利用者に知らせ、Actions が戻れば、人が触ら
+/// なくても入って知らせも閉じる。動かなかった job の検査が「失敗」で付いていても同じ（#2207）。
+#[test]
+fn a_passed_pr_waits_for_actions_and_goes_in_when_they_come_back() {
+    for ci in [CiState::Passed, CiState::Failed] {
+        let h = passed_without_actions();
+        track(&h, "t", Some(1), Column::Preview);
+        work_with_ci(&h, PrState::Open, ci);
+        assert_eq!(watch_without_actions(&h, 60), None, "{ci:?}");
+        let told = watch_without_actions(&h, 10).unwrap();
+        for part in [
+            "project-deck#1（",
+            "GitHub Actions",
+            "GitHub で merge",
+            "`hold`",
+            "許可リスト",
+        ] {
+            assert!(told.contains(part), "{told}");
+        }
+        // 半日たっても、同じ知らせ1件のまま。Deck は自分では merge も、自動マージの有効化もしない。
+        assert_eq!(watch_without_actions(&h, 12 * 60), Some(told), "{ci:?}");
+        assert_eq!(stalls_told(&h), 1, "{ci:?}");
+        let label = |w: &String| w.starts_with("label #1 ") || w.starts_with("unlabel #1 ");
+        assert!(h.writes().iter().all(label), "{:?}", h.writes());
+        let message = h.entry(1).message.unwrap();
+        assert!(message.contains("自動マージ"), "{message}");
+
+        assert_eq!(watch(&h, 65), None, "{ci:?}");
+        assert_eq!(live(&h), (true, true), "{ci:?}");
+        assert_eq!(
+            h.entry(1).message.as_deref(),
+            Some("Actions のキューで順番を待っている")
+        );
+        set_pr(&h, 1, |pr| pr.state = PrState::Merged);
+        work_with_ci(&h, PrState::Merged, ci);
+        assert_eq!(watch(&h, 5), None, "{ci:?}");
+        assert_eq!(h.entry(1).state, MergeQueueState::Merged, "{ci:?}");
+        assert_eq!(stalls_told(&h), 0, "{ci:?}");
+    }
+}
+
+/// Actions が動かないあいだの付け外しは、2分・4分・8分と間があき、1時間より長くはあかない。起動し直しても続く。
+#[test]
+fn the_workflow_is_asked_less_and_less_while_actions_are_down() {
+    let h = passed_without_actions();
+    let first = let_go(&h);
+    // 30秒ごとに2時間ずつ。
+    let two_hours = |h: &Harness| {
+        let before = let_go(h);
+        for _ in 0..240 {
+            h.tick();
+        }
+        let_go(h) - before
+    };
+    let early = two_hours(&h);
+    assert!((5..=7).contains(&early), "{first} {early}");
+    assert_eq!(two_hours(&h), 2);
+    assert_eq!(two_hours(&h), 2);
+    restart(&h);
+    assert!((5..=7).contains(&two_hours(&h)));
+    assert_eq!(two_hours(&h), 2);
+    // 新しい push は、間隔を数え直す。
+    h.push(1, "h1b");
+    assert!((5..=7).contains(&two_hours(&h)));
+    // 検査をやり直していれば、ワークフローを待たずに Deck が有効にする。
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    h.wait(120);
+    h.tick();
+    assert_eq!(live(&h), (true, true));
+    // 有効になったのを見たあとで人が外した自動マージは、付け直さない。
+    h.tick();
+    set_pr(&h, 1, |pr| {
+        pr.auto_merge = false;
+        pr.branch_state = BranchState::Mergeable;
+    });
+    let before = h.writes();
+    assert_eq!(two_hours(&h), 0);
+    assert_eq!(h.writes(), before);
+}
+
+/// 印を外すのが毎回1度は失敗しても、付け外しの間隔は延びる。
+#[test]
+fn a_nudge_that_fails_halfway_is_still_counted() {
+    let h = passed_without_actions();
+    let mut counts = Vec::new();
+    for _ in 0..2 {
+        let before = let_go(&h);
+        for _ in 0..240 {
+            let off = FakeWriteFailure {
+                write: "unlabel #1 merge:held".into(),
+                error: SourceError::Refused("断られた".into()),
+                applied: false,
+            };
+            // 付けた回に外すのは失敗し、次の回に外せる。
+            let failing = (!has(&h, "merge:held")).then_some(off);
+            h.github.repo.lock().unwrap().fail_writes = failing.into_iter().collect();
+            h.tick();
+        }
+        counts.push(let_go(&h) - before);
+    }
+    assert!(counts[0] <= 14 && counts[1] <= 4, "{counts:?}");
+    assert!(counts[1] > 0, "{counts:?}");
+}
+
+/// 衝突が解けて付け外しした PR も、Actions が動かなければ、戻るまで続ける。
+#[test]
+fn a_fixed_conflict_also_goes_in_when_actions_come_back() {
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.agent_review = true;
+        c.catch_up = true;
+    });
+    h.open_pr(1);
+    set_pr(&h, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Conflicted;
+    });
+    for _ in 0..3 {
+        h.tick();
+    }
+    assert!(live(&h).0 && has(&h, "merge:conflict"));
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    assert!(watch_without_actions(&h, 70).is_some());
+    assert!(!has(&h, "merge:conflict") && !live(&h).1);
+    assert_eq!(watch(&h, 65), None);
+    assert_eq!(live(&h), (true, true));
+}
+
+/// 人が自動マージを外したままの PR も、利用者がカードから入れて有効にならない PR も、1時間で知らせる。Deck は
+/// 付け直さない。`hold` を付ければ、知らせは閉じる。
+#[test]
+fn a_queued_pr_without_auto_merge_is_told_but_not_turned_on() {
+    for by_user in [false, true] {
+        let h = match by_user {
+            false => queued(),
+            true => {
+                let h = reviewing(false);
+                h.external.lock().unwrap().insert(1);
+                h.open_pr(1);
+                h.enqueue(1);
+                h
+            }
+        };
+        h.tick();
+        set_pr(&h, 1, |pr| pr.auto_merge = false);
+        let before = h.writes();
+        assert_eq!(watch(&h, 60), None, "by_user={by_user}");
+        let told = watch(&h, 10).unwrap();
+        assert_eq!(told.contains("レビューは通って"), !by_user, "{told}");
+        assert_eq!(h.writes(), before, "by_user={by_user}");
+        h.label(1, &["queue", "hold"]);
+        assert_eq!(watch(&h, 10), None, "by_user={by_user}");
+    }
+}
+
+/// 定期の処理と止まりの見張りを、本番と同じ30秒ごとに `ticks` 回まわし、毎回 `check` を呼ぶ。見張りは自分で5分
+/// あける。
+fn every_30_secs(h: &Harness, ticks: usize, tick: fn(&Harness), check: impl Fn()) {
+    for _ in 0..ticks {
+        tick(h);
+        h.service.watch_stalls().unwrap();
+        check();
+    }
+}
+
+/// レビューの順番を80分ほど待ち、知らせたあとで通った PR が、GitHub Actions が動かずにキューで止まる。前のわけの
+/// 知らせは閉じ、キューで1時間たってから、今のわけで知らせる。見張り（5分ごと）のどこで通っても同じ。
+#[test]
+fn the_notice_changes_when_a_long_waiting_pr_stops_in_the_queue() {
+    for shift in 0..10 {
+        let h = opened_with_auto_merge(Read::NotYet);
+        set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+        track(&h, "t", Some(1), Column::InProgress);
+        work_with_ci(&h, PrState::Open, CiState::Passed);
+        let one_at_most = || assert!(stalls_told(&h) <= 1, "{shift}");
+        every_30_secs(&h, 160 + shift, Harness::tick, one_at_most);
+        let told = review_stall(&h).unwrap();
+        assert!(told.contains("順番を待っている"), "{shift}: {told}");
+
+        let_the_review_pass(&h, Read::NotYet);
+        every_30_secs(&h, 12, Harness::tick, one_at_most);
+        assert_eq!(h.entry(1).state, MergeQueueState::Waiting, "{shift}");
+        // キューで1時間たつまでは、ほかの種類の止まりとしても知らせない。
+        every_30_secs(&h, 100, Harness::tick, || {
+            assert_eq!(stalls_told(&h), 0, "{shift}");
+        });
+        every_30_secs(&h, 28, Harness::tick, one_at_most);
+        let told = review_stall(&h).unwrap();
+        assert!(told.contains("GitHub Actions"), "{shift}: {told}");
+        assert!(!told.contains("順番を待っている"), "{shift}: {told}");
+    }
+}
+
+/// レビューの順番を1時間近く待っても、通ってすぐ自動マージが有効になれば、何も知らせない。
+#[test]
+fn a_pr_that_waited_almost_an_hour_is_not_told_when_it_enters_the_queue() {
+    for shift in 0..10 {
+        let h = opened_with_auto_merge(Read::NotYet);
+        let quiet = || assert_eq!(stalls_told(&h), 0, "{shift}");
+        every_30_secs(&h, 119 - shift, tick_with_workflow, quiet);
+        let_the_review_pass(&h, Read::NotYet);
+        every_30_secs(&h, 140, tick_with_workflow, quiet);
+        assert_eq!(live(&h), (true, true), "{shift}");
+    }
+}
+
+/// 付け外しの途中で `merge:held` を外せなくても、キューで止まっていることは変わらないので、知らせを閉じない。
+#[test]
+fn a_notice_stays_open_while_the_held_label_cannot_be_removed() {
+    let failures = [
+        (SourceError::Failed("時間切れ".into()), true),
+        (SourceError::Refused("断られた".into()), false),
+    ];
+    for (error, once) in failures {
+        let h = passed_without_actions();
+        let told = watch_without_actions(&h, 70);
+        assert!(told.is_some());
+        let off = FakeWriteFailure {
+            write: "unlabel #1 merge:held".into(),
+            error: error.clone(),
+            applied: false,
+        };
+        h.github.repo.lock().unwrap().fail_writes = vec![off];
+        let still = || assert_eq!(review_stall(&h), told, "{error:?}");
+        let mut left = 200;
+        while !has(&h, "merge:held") {
+            every_30_secs(&h, 1, Harness::tick, still);
+            left -= 1;
+            assert!(left > 0, "{error:?}");
+        }
+        if once {
+            h.github.repo.lock().unwrap().fail_writes.clear();
+        }
+        // 時間切れのあと、台帳の間隔（5分）のあいだ印が残る。断られ続ければ、ずっと残る。
+        every_30_secs(&h, 5 * 120, Harness::tick, || {
+            still();
+            let message = h.entry(1).message.unwrap();
+            assert!(message.contains("自動マージ"), "{message}");
+        });
+        assert_eq!(has(&h, "merge:held"), !once, "{error:?}");
+    }
+    // 初めから外せないときも、1時間で知らせる。
+    let h = passed_without_actions();
+    h.github.repo.lock().unwrap().fail_writes = vec![FakeWriteFailure {
+        write: "unlabel #1 merge:held".into(),
+        error: SourceError::Refused("断られた".into()),
+        applied: false,
+    }];
+    let told = watch_without_actions(&h, 75).unwrap();
+    assert!(told.contains("`merge:held` も外せていない"), "{told}");
+}
+
+/// 引き戻す理由があり、引き戻しを終えられずにいる PR は、キューで自動マージを待つ止まりに数えない。
+#[test]
+fn a_half_withdrawn_pr_is_not_told_as_waiting_for_auto_merge() {
+    let h = about_to_withdraw(false);
+    h.github.repo.lock().unwrap().fail_writes = vec![FakeWriteFailure {
+        write: "unlabel #1 queue".into(),
+        error: SourceError::Refused("断られた".into()),
+        applied: false,
+    }];
+    assert_eq!(watch(&h, 120), None);
+    assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+    assert!(has(&h, "merge:held") && !live(&h).1);
+}
+
+/// 停止中か保護中に自動マージが有効になったのを見たら、見届けを終える。そのあとで人が外した自動マージは、解けた
+/// あとも付け直さない。
+#[test]
+fn auto_merge_a_person_turned_off_behind_the_fence_stays_off() {
+    for fence in FENCES {
+        for (state, restarted) in [
+            (BranchState::Mergeable, false),
+            (BranchState::Blocked, false),
+            (BranchState::Blocked, true),
+        ] {
+            let why = format!("{fence:?} {state:?} 再起動={restarted}");
+            let h = passed_without_actions();
+            h.wait(120);
+            h.tick();
+            fence.close(&h);
+            let before = h.writes();
+            // Actions が戻って有効になったが、検査の走り直しなどで、まだ入らない。
+            set_pr(&h, 1, |pr| {
+                pr.auto_merge = true;
+                pr.branch_state = state;
+            });
+            h.tick();
+            h.tick();
+            set_pr(&h, 1, |pr| pr.auto_merge = false);
+            h.tick();
+            if restarted {
+                restart(&h);
+            }
+            fence.open(&h);
+            for _ in 0..240 {
+                h.tick();
+            }
+            assert_eq!(h.writes(), before, "{why}");
+            assert_eq!(live(&h), (true, false), "{why}");
+        }
+    }
+}
+
+/// 独立レビューのないリポジトリでは、もう merge できる PR の付け外しは1度だけで、見届けも知らせもしない。衝突が解けた
+/// ときも、キューの PR に残った印を外したあとも同じ。
+#[test]
+fn a_pr_is_nudged_only_once_without_reviews() {
+    for conflict in [true, false] {
+        let h = harness_with(|c| {
+            c.auto_enqueue = true;
+            c.catch_up = true;
+        });
+        h.open_pr(1);
+        let state = match conflict {
+            true => BranchState::Conflicted,
+            false => BranchState::Mergeable,
+        };
+        set_pr(&h, 1, |pr| {
+            pr.auto_merge = conflict;
+            pr.branch_state = state;
+        });
+        for _ in 0..3 {
+            h.tick();
+        }
+        assert_eq!((live(&h).0, has(&h, "merge:conflict")), (true, conflict));
+        if !conflict {
+            h.label(1, &["queue", "merge:held"]);
+        }
+        set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+        every_30_secs(&h, 360, Harness::tick, || assert_eq!(stalls_told(&h), 0));
+        // 残った印を外す分と、付け外しの分。
+        assert_eq!(let_go(&h), if conflict { 1 } else { 2 }, "{conflict}");
+        assert!(!has(&h, "merge:conflict") && !has(&h, "merge:held"));
     }
 }

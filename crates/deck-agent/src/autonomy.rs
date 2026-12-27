@@ -18,6 +18,7 @@
 mod args;
 mod commands;
 mod git;
+mod hold;
 mod shell;
 
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ use serde_json::{Value, json};
 use crate::{TierAction, Worktree, auto_allowed_in, classify_tool};
 use args::{Changed, Places, SECRET, secret_rules, touches_secret};
 use shell::{Link, Redirect, Simple};
+
+pub use hold::hold_scene;
 
 /// 企画ごとの決まり。
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -526,6 +529,8 @@ pub(crate) struct Decision {
     pub message: Option<String>,
     /// 聞くときに、判断待ちに添える理由。
     pub why: Option<String>,
+    /// 言い直しの上限で聞くもの。Deck が中身を読めていないので、答えがなくても保留にしない（#841）。
+    pub unread: bool,
 }
 
 impl Rephrases {
@@ -554,6 +559,7 @@ impl Rephrases {
             risk,
             message: None,
             why: Some(why),
+            unread: false,
         };
         match verdict {
             Verdict::Read | Verdict::Write if !auto_allowed_in(mode) => {
@@ -566,6 +572,7 @@ impl Rephrases {
                     risk,
                     message: None,
                     why: None,
+                    unread: false,
                 }
             }
             Verdict::Rephrase(how) => {
@@ -574,7 +581,10 @@ impl Rephrases {
                 {
                     self.in_a_row = 0;
                     self.in_all = 0;
-                    return ask(format!("書き直しが続いた：{how}"));
+                    return Decision {
+                        unread: true,
+                        ..ask(format!("書き直しが続いた：{how}"))
+                    };
                 }
                 if !std::mem::replace(&mut self.counted, true) {
                     self.in_a_row += 1;
@@ -587,6 +597,7 @@ impl Rephrases {
                         "Deck: この書き方は実行していません。{how}。直した形でもう一度実行してください。"
                     )),
                     why: None,
+                    unread: false,
                 }
             }
             Verdict::Ask(why) => {
@@ -731,7 +742,8 @@ pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
          `git checkout -- <ファイル>` は使わない。\n\
          - {base}\n\
          - パッケージの導入、台本のファイルの実行、作業フォルダの外、設定と CI のファイル、コメントの投稿は利用者に\
-         聞く。答えがなければ断られるので、その手順は飛ばしてほかを終え、最後の返答に「許可待ち」として書く。"
+         聞く。答えがなければ断られるので、その手順は飛ばしてほかを終え、最後の返答に「許可待ち」として書く。\
+         あとで許可されたら知らせが届くので、そのとき行う。"
     )
 }
 

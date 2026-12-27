@@ -457,7 +457,7 @@ impl Service {
             if let Some(session) = &item.session {
                 let entry = asks.entry(session).or_default();
                 match item.kind {
-                    AttentionKind::Permission => entry.1 += 1,
+                    AttentionKind::Permission if !is_held_permission(&item.id) => entry.1 += 1,
                     _ => entry.0 += 1,
                 }
             }

@@ -153,6 +153,29 @@ final class ScreenLabelsTests: XCTestCase {
         XCTAssertEqual(Presentation.deviceIcon(.other), "desktopcomputer")
     }
 
+    /// 「使っていいよ」は、切れる時刻を出し、開いたままでも過ぎたら OFF に見せる（#1653）。
+    func testTheGoAheadShowsWhenItTurnsOffAndIsOffAfterThat() {
+        let off = date("2027-01-07T11:17:00Z")
+        func phone(available: Bool = true, off: Date?) -> Device {
+            Device(
+                id: "p", name: "携帯", kind: .phone, runs_sessions: false, available: available, changed_at: nil,
+                off_at: off, mounts: [])
+        }
+        let tokyo = TimeZone(identifier: "Asia/Tokyo")!
+        let before = off.addingTimeInterval(-1)
+        XCTAssertTrue(phone(off: off).isOn(at: before))
+        XCTAssertEqual(
+            Presentation.deviceOffLine(phone(off: off), now: before, timeZone: tokyo),
+            "1/7 20:17 に自動で OFF になります。続けるときは、いちど OFF にしてから ON にすると、そこからまた7日です。")
+        // ちょうどの時刻から OFF（サービスと同じ）。
+        XCTAssertFalse(phone(off: off).isOn(at: off))
+        XCTAssertNil(Presentation.deviceOffLine(phone(off: off), now: off, timeZone: tokyo))
+        // 切れる時刻のない印（Mac など）は、立っている間ずっと ON。
+        XCTAssertTrue(phone(off: nil).isOn(at: off))
+        XCTAssertNil(Presentation.deviceOffLine(phone(off: nil), now: before))
+        XCTAssertFalse(phone(available: false, off: nil).isOn(at: before))
+    }
+
     func testEffortLabels() {
         XCTAssertEqual(
             [Effort.low, .medium, .high, .xhigh, .max].map(Presentation.effortLabel),

@@ -157,8 +157,9 @@ impl Service {
     }
 
     /// 待っている会話か、そのわけが変わっていれば、会話を配り直す。残っているかもしれない Codex と、そのせいで起こせない
-    /// 会話も同じ。
+    /// 会話も同じ。更新のために止めている会話は、bot の停止と再開で配り直す。
     pub fn show_waits_again(&self) -> Result<(), StoreError> {
+        self.show_paused_again();
         let state = lock(&self.inner).store.state()?;
         let limited = state.sessions.iter().any(|s| self.limit_waits(&s.id));
         // 読めなければ、前に読んだまま。

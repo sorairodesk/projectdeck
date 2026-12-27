@@ -8,6 +8,8 @@
 //!   直したものも）、読んでいる途中、読めないので読み直している、判断中。
 //! - `merge:held` が付いたまま、Deck が読まない PR に変わった（[`super::gate`]。Track を Done にした、など）。
 //! - レビューは通ったのに、キューから外れて `merge:held` だけが残っている。
+//! - キューで待っているのに、自動マージが無効のまま（[`not_turned_on`]、#2207）。GitHub Actions が動かないとき、
+//!   リポジトリで自動マージを許していないとき、人が外したとき、`merge:held` を外せないとき。
 //!
 //! 差し戻しは作業セッションに知らせ、決まりの見送りはカードに出ているので、入れない。ただし、前の head に戻した PR
 //! では、カードに別の head の記録が出るので、どちらも入れる。Draft はまだ merge する
@@ -19,8 +21,10 @@ use deck_api::PrReviewState;
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
+use super::conflicts::{CONFLICT_LABEL, has_label};
 use super::reread::TextAsk;
-use super::withdraw::{entries_of_head, held, latest_review, not_ours};
+use super::rules::declared_hold;
+use super::withdraw::{entered_by, entries_of_head, held, last_entry, latest_review, not_ours};
 use super::*;
 
 /// 進まないかもしれない PR の1件。
@@ -29,6 +33,8 @@ pub(crate) struct Stuck {
     pub(crate) project: ProjectId,
     pub(crate) pr: GitHubItem,
     pub(crate) title: String,
+    /// レビューは済み、キューで自動マージを待っている。レビューを待つ止まりとは別に数える。
+    pub(crate) in_queue: bool,
     /// 進まない理由。
     pub(crate) why: String,
 }
@@ -44,7 +50,46 @@ pub(crate) struct StuckPrs {
 /// リポジトリごとの、最後の定期の処理で見た一覧。起動してからと、停止を解いてから、まだ見ていなければ入れない。
 pub(super) type StuckLists = HashMap<String, Vec<Stuck>>;
 
-/// `pr` が進まない理由。進むか、ほかで知らせていれば `None`。`text_ask` は、本文だけの直しを読み直すかを
+/// キューで待つ件の PR なのに、自動マージが無効で、検査が通っても merge されないか。止めてある PR（`hold`・`WIP:`・
+/// `merge:conflict`・Draft）は、わけがほかに出ているので `false`。待つ件に残る `merge:held` は Deck の付け外しの
+/// 途中で、ほかには出ないので数える（引き戻しの途中の PR は、呼ぶ側が除く）。独立レビューのないリポジトリでは、
+/// 自動マージを見届けないので `false`。
+pub(super) fn not_turned_on(config: &QueueRepo, pr: &QueuePr) -> bool {
+    config.agent_review
+        && pr.state == PrState::Open
+        && !pr.auto_merge
+        && pr.labels.contains(&config.label)
+        && !has_label(pr, CONFLICT_LABEL)
+        && declared_hold(pr).is_none()
+}
+
+/// キューで待つ件 `entry` の `pr` が進まない理由。進むか、ほかで知らせていれば `None`。
+fn why_in_queue(
+    state: &StoredState,
+    config: &QueueRepo,
+    pr: &QueuePr,
+    entry: &MergeQueueEntry,
+) -> Option<String> {
+    let passed = match entered_by(state, entry) {
+        Some(_) => "レビューは通って",
+        None => "",
+    };
+    let left = match held(pr) {
+        true => {
+            "`merge:held` も外せていない（merge 先との衝突、GitHub の障害、ラベルを変える権限を確かめる）。"
+        }
+        false => "",
+    };
+    not_turned_on(config, pr).then(|| {
+        format!(
+            "{passed}キューにあるが、自動マージが有効になっていない。{left}GitHub Actions が動いているか（支払い・\
+             利用上限）、PR の作者が `auto-merge.yml` の許可リストにあるか、リポジトリの設定で自動マージを許しているかを\
+             確かめる。急ぐなら GitHub で merge する。止めておくなら `hold` ラベルを付ける"
+        )
+    })
+}
+
+/// キューにない `pr` が進まない理由。進むか、ほかで知らせていれば `None`。`text_ask` は、本文だけの直しを読み直すかを
 /// 聞いた様子。
 fn why(
     queue: &MergeQueue,
@@ -114,24 +159,34 @@ fn why(
 }
 
 impl Service {
-    /// `open`（この回に読んだ開いている PR）から、進まないかもしれない PR を書き出す。
+    /// `open`（この回に読んだ開いている PR）から、進まないかもしれない PR を書き出す。`unfinished` は、この回に
+    /// 引き戻しか入れ直しを終えられなかった PR で、キューで待つものには数えない。
     pub(super) fn note_stuck(
         &self,
         queue: &MergeQueue,
         config: &QueueRepo,
         state: &StoredState,
         open: &[QueuePr],
+        unfinished: &[u32],
     ) {
         // 読めなければ、待っているものとして出す。
         let text_ask = |review: &PrReview| self.text_ask(review).unwrap_or(TextAsk::New);
         let list = open
             .iter()
             .filter_map(|pr| {
+                let waiting = last_entry(state, config, pr)
+                    .filter(|entry| entry.state == MergeQueueState::Waiting);
+                let why = match waiting {
+                    Some(_) if unfinished.contains(&pr.number) => return None,
+                    Some(entry) => why_in_queue(state, config, pr, entry)?,
+                    None => why(queue, state, config, pr, &text_ask)?,
+                };
                 Some(Stuck {
                     project: config.project.clone(),
                     pr: GitHubItem::new(config.repo.clone(), IssueNumber(pr.number)),
                     title: pr.title.clone(),
-                    why: why(queue, state, config, pr, &text_ask)?,
+                    in_queue: waiting.is_some(),
+                    why,
                 })
             })
             .collect();

@@ -81,8 +81,10 @@ public final class DeckModel {
     /// 待ち行列を送っている間は `true`。同時に2本流さない（順番が崩れる）。
     @ObservationIgnored private var sendingQueuedAnswers = false
     @ObservationIgnored private let retry: RetryPolicy
-    /// 待ち行列に入れた答えのうち、届いたら似た判断待ちへも送るもの（答えた判断待ちと送る相手）。
-    @ObservationIgnored private var pendingForwards: [AttentionId: (item: AttentionItem, targets: [AttentionItem])] = [:]
+    /// 待ち行列に入れた答えのうち、届いたら似た判断待ちへも送るもの（答えた判断待ちと送る中身）。
+    @ObservationIgnored private var pendingForwards: [AttentionId: (item: AttentionItem, plan: ForwardPlan)] = [:]
+    /// 最後にまとめて送った組の記録（#994）を残している途中のもの。試験が終わりを待つのに使う。
+    @ObservationIgnored private(set) var groupRecording: Task<Void, Never>?
     /// 閉じた判断待ちをサービスから最後に読んだ時刻。読みすぎないようにする。
     @ObservationIgnored private var resolvedLoadedAt: Date?
     /// 同じ操作のやり直しで同じ鍵を使い、二重に処理されないようにする。
@@ -611,11 +613,11 @@ public final class DeckModel {
         let operation = "answer \(item.id) \(String(describing: answer)) \(String(describing: approval))"
         let key = self.key(for: operation)
         // 似た判断待ちへも送る相手は、答える前の顔ぶれで決める（答えると組から消えるため、#711）。
-        let targets = mergeForwardOn.contains(item.id) ? mergeNote(for: item)?.sendable ?? [] : []
+        let plan = mergeForwardOn.contains(item.id) ? forwardPlan(for: item) : ForwardPlan()
         if !answerQueue.isEmpty {
             pendingKeys[operation] = nil
             queueAnswer(item, answer: answer, approval: approval, key: key)
-            holdForward(item, targets: targets)
+            holdForward(item, plan: plan)
             await sendQueuedAnswers()
             return true
         }
@@ -629,7 +631,7 @@ public final class DeckModel {
             mergeForwardOn.remove(item.id)
             // 待つ間に答え直していたら、前の答えはほかへ送らない。
             if answerPresses[item.id, default: 0] == press {
-                await forward(from: item, answer: answer, to: targets)
+                await forward(from: item, answer: answer, plan: plan)
             }
             return true
         } catch is CancellationError {
@@ -640,7 +642,7 @@ public final class DeckModel {
             // 届いたかもしれないので、同じ鍵で送り直す。
             pendingKeys[operation] = nil
             queueAnswer(item, answer: answer, approval: approval, key: key)
-            holdForward(item, targets: targets)
+            holdForward(item, plan: plan)
             return true
         } catch let error where RollbackGate.needsRollback(error) {
             // 断りの文ではなく、選べない理由と取り下げて聞き直す道を答えの欄に出す（#668）。
@@ -695,7 +697,7 @@ public final class DeckModel {
                 if answerPresses[next.attention, default: 0] == press,
                     let pending = pendingForwards.removeValue(forKey: next.attention)
                 {
-                    await forward(from: pending.item, answer: next.answer, to: pending.targets)
+                    await forward(from: pending.item, answer: next.answer, plan: pending.plan)
                 }
             case .retryLater:
                 return false
@@ -752,7 +754,8 @@ public final class DeckModel {
         return AttentionMerge.Note(item: item, reason: group.reason, others: others) { state?.origin(of: $0) }
     }
 
-    /// 似た判断待ちの候補から外す。この端末の、アプリを開いているあいだだけ覚える（サービスには送らない）。
+    /// 似た判断待ちの候補から外す。この端末の、アプリを開いているあいだだけ覚える。サービスへは、まとめて送ったときの
+    /// 記録（#994）にだけ入れる。
     public func excludeFromMerge(_ id: AttentionId) {
         mergeExcluded.insert(id)
     }
@@ -787,28 +790,42 @@ public final class DeckModel {
     }
 
     /// 待ち行列に入れた答えが届いたときに、似た判断待ちへも送るよう覚える。
-    private func holdForward(_ item: AttentionItem, targets: [AttentionItem]) {
+    private func holdForward(_ item: AttentionItem, plan: ForwardPlan) {
         mergeForwardOn.remove(item.id)
-        if !targets.isEmpty {
-            pendingForwards[item.id] = (item, targets)
+        if !plan.targets.isEmpty {
+            pendingForwards[item.id] = (item, plan)
         }
     }
 
-    /// 答えた判断待ち `item` と同じ答えを、`targets` へ1件ずつ送る。送れなかったものは開いたまま残し、
-    /// 何件送れて何件送れなかったかを `forwardReport` に出す（Web の `forward.rs` と同じ）。
-    private func forward(from item: AttentionItem, answer: AttentionAnswer, to targets: [AttentionItem]) async {
+    /// `item` に答えたら、似た判断待ちへまとめて送る中身。
+    private func forwardPlan(for item: AttentionItem) -> ForwardPlan {
+        ForwardPlan(
+            item: item, note: mergeNote(for: item), open: state?.attention ?? [], excluded: mergeExcluded)
+    }
+
+    /// 答えた判断待ち `item` と同じ答えを、`plan` の相手へ1件ずつ送る。送れなかったものは開いたまま残し、
+    /// 何件送れて何件送れなかったかを `forwardReport` に出す（Web の `forward.rs` と同じ）。1件でも届いたら、
+    /// 組の記録を残す（#994）。
+    private func forward(from item: AttentionItem, answer: AttentionAnswer, plan: ForwardPlan) async {
+        // 答えが届くのを待つ間に組から外したものへは送らない。答えた1件を外したら、どれにも送らない（Web と同じ）。
+        guard !mergeExcluded.contains(item.id) else { return }
+        let left = plan.targets.map(\.id).filter(mergeExcluded.contains)
+        let targets = plan.targets.filter { !left.contains($0.id) }
         guard !targets.isEmpty else { return }
         var report = AttentionMerge.ForwardReport()
+        var (sent, failed, skipped) = ([AttentionId](), [AttentionId](), plan.skipped)
         for target in targets {
             let title = AttentionMerge.plainLine(AttentionMerge.title(target), max: 40)
             // 送るまでにほかで答えられていれば、送らない。
             guard state?.attention.contains(where: { $0.id == target.id }) ?? false else {
                 report.skipped.append(.init(title: title, reason: "もう閉じている"))
+                skipped.append(target.id)
                 continue
             }
             switch AttentionMerge.forwarded(from: item, answer: answer, to: target) {
             case .failure(let refusal):
                 report.skipped.append(.init(title: title, reason: refusal.reason))
+                skipped.append(target.id)
             case .success(let forwarded):
                 // 見ていた版を添える。待っている間に中身が変わっていれば、サービスが断る。
                 let approval: ApprovalRef?
@@ -816,6 +833,7 @@ public final class DeckModel {
                     approval = try target.approvalRef(for: forwarded)
                 } catch {
                     report.skipped.append(.init(title: title, reason: ApprovalNotOffered().reason))
+                    skipped.append(target.id)
                     continue
                 }
                 do {
@@ -827,14 +845,34 @@ public final class DeckModel {
                     clearFreshAsk(target.id)
                     remember(updated)
                     report.sent += 1
+                    sent.append(target.id)
                 } catch {
                     let reason = ApprovalRefusal.asksFreshAnswer(error)
                         ? ApprovalRefusal.freshAnswerText : Self.describe(error)
                     report.failed.append(.init(title: title, reason: reason))
+                    failed.append(target.id)
                 }
             }
         }
         forwardReport = report
+        if !sent.isEmpty {
+            recordGroup(
+                RecordGroupAnswerRequest(
+                    idempotency_key: DeckAPIClient.newIdempotencyKey(), first: item.id, sent: sent, failed: failed,
+                    skipped: skipped, excluded: plan.excluded + left))
+        }
+    }
+
+    /// まとめて送った組の記録を残す（#994）。1件ずつの答えはもう届いているので、待たせず、残せなくても知らせない。
+    /// 1度だけ送り直す（同じ鍵なので、2件にはならない）。
+    private func recordGroup(_ record: RecordGroupAnswerRequest) {
+        groupRecording = Task { [client] in
+            do {
+                try await client.recordGroupAnswer(record)
+            } catch {
+                try? await client.recordGroupAnswer(record)
+            }
+        }
     }
 
     /// 判断待ち `id` の「答え直してください」を消す（答え直した、閉じた）。閉じていたなどの、ほかの知らせは残す。
@@ -1021,11 +1059,12 @@ public final class DeckModel {
         let ok = await perform {
             let updated = try await self.client.setDeviceAvailable(id, available: available)
             if let list = self.devices {
+                let now = Date()
                 let devices = list.devices.map { $0.id == updated.id ? updated : $0 }
                 self.devices = DeviceList(
                     generated_at: list.generated_at, devices: devices,
                     work_host: devices.first { $0.available && $0.runs_sessions }?.id,
-                    go_ahead: devices.contains { $0.kind == .phone && $0.available },
+                    go_ahead: devices.contains { $0.kind == .phone && $0.isOn(at: now) },
                     project_hosts: list.project_hosts, service_host: list.service_host,
                     service_mounts: list.service_mounts)
             }

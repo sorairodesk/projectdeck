@@ -412,10 +412,10 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         if isGet, parts == ["v2", "devices"] {
             let devices = [
                 Device(id: "macbook", name: "MacBook", kind: .mac, runs_sessions: true, available: false, changed_at: nil, off_at: nil, mounts: []),
-                Device(id: "iphone", name: "iPhone", kind: .phone, runs_sessions: false, available: false, changed_at: nil, off_at: nil, mounts: []),
+                Device(id: "iphone", name: "iPhone", kind: .phone, runs_sessions: false, available: true, changed_at: now, off_at: now.addingTimeInterval(3 * 24 * 60 * 60), mounts: []),
             ]
             return (200, try encoder.encode(DeviceList(
-                generated_at: now, devices: devices, work_host: nil, go_ahead: false,
+                generated_at: now, devices: devices, work_host: nil, go_ahead: true,
                 project_hosts: [], service_host: "kawasetsu", service_mounts: [])))
         }
         // 企画の画面を開くと読む。見本には進み具合もスレッドもないので空で返す（403 だと開くたびに「失敗しました」が出る）。

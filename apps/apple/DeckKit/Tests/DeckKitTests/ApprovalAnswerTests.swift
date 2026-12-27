@@ -98,14 +98,19 @@ final class ApprovalAnswerTests: XCTestCase {
         return AnswerQueueStore(directory: directory, server: URL(string: "http://deck.example:1")!)
     }
 
+    /// 答えの要求。まとめて送ったあとの組の記録（#994）は、別に送るので数えない。
+    private func answerPosts(_ transport: FakeTransport) -> [URLRequest] {
+        transport.requests.filter { $0.httpMethod == "POST" && $0.url?.lastPathComponent == "answer" }
+    }
+
     /// 答えを送った判断待ち。
     private func answered(_ transport: FakeTransport) -> [String?] {
-        transport.requests.filter { $0.httpMethod == "POST" }.map { $0.url?.pathComponents.dropLast().last }
+        answerPosts(transport).map { $0.url?.pathComponents.dropLast().last }
     }
 
     /// 送った答え。
     private func answers(_ transport: FakeTransport) throws -> [AnswerRequest] {
-        try transport.requests.filter { $0.httpMethod == "POST" }.map {
+        try answerPosts(transport).map {
             try DeckJSON.decoder().decode(AnswerRequest.self, from: $0.httpBody!)
         }
     }

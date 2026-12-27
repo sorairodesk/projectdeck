@@ -473,7 +473,7 @@ impl Service {
     /// 覚えを今の状態に合わせ、知らせる時が来た Track を返す。
     fn due_leftovers<'s>(&self, state: &'s StoredState) -> Vec<&'s Track> {
         // 覚えのロックを持ったまま、ほかのロックを取らないように、先に読む。
-        let removed = self.removed_projects();
+        let removed = self.unused_projects(state);
         let mut elsewhere: HashSet<TrackId> = state
             .tracks
             .iter()

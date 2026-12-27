@@ -1072,7 +1072,9 @@ impl Service {
                 let track = open_track(&state, &args.track)?;
                 check_scope(scope, &track.project)?;
                 // 利用者に承認を聞く前に断る。
-                self.check_not_removed(&[BindingTarget::Track(track.id.clone())], &state.tracks)?;
+                let target = [BindingTarget::Track(track.id.clone())];
+                self.check_not_removed(&target, &state.tracks)?;
+                self.check_in_use(&target, &state.tracks)?;
                 if args.prompt.trim().is_empty() {
                     return Err(invalid("prompt が空"));
                 }
@@ -1132,6 +1134,7 @@ impl Service {
                     .as_deref()
                     .map(lane_lock::checked_lanes)
                     .transpose()?;
+                lane_lock::refuse_mutual(&state, track, lanes.as_deref())?;
                 let model = args.model.map(|m| m.trim().to_string());
                 if let Some(model) = &model {
                     crate::base::check_model(model).map_err(invalid)?;

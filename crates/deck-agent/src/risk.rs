@@ -553,7 +553,7 @@ pub fn git_dir(root: &Path) -> Option<PathBuf> {
 
 /// 作業フォルダ `root` で今 checkout されているブランチの名前（`HEAD` が `refs/heads/` を指すとき）。
 /// git のフォルダは [`git_dir`] で探す。detached HEAD のとき、読めないときは `None`。
-fn head_branch(root: &Path) -> Option<String> {
+pub(crate) fn head_branch(root: &Path) -> Option<String> {
     let head = std::fs::read_to_string(git_dir(root)?.join("HEAD")).ok()?;
     let branch = head
         .trim_end_matches('\n')

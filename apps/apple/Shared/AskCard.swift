@@ -74,7 +74,7 @@ struct PermissionBody: View {
                     .font(.caption)
                     .foregroundStyle(Theme.red)
             }
-            if !compact, buttons.extras {
+            if !compact, buttons.extras, !Presentation.isHeldPermission(item.id) {
                 Toggle("このセッションでは以後も許可", isOn: $remember).font(.subheadline).tint(Theme.select)
             }
             HStack(spacing: 8) {

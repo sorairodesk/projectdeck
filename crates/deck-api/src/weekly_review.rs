@@ -8,8 +8,8 @@
 //! （#230 の次の段）。頼まれたときだけ、来週の判断に効く材料を AI が根拠つきで選び（[`WeeklyPicks`]）、
 //! その週の写しに残す。
 //!
-//! 今は Web 版だけが使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`] に
-//! 入れない。パスは [`weekly_review_paths`] に置く。
+//! Swift のアプリは使わない（使うのは Web 版と CLI の `deck-cli weekly`）ので、型は Swift に書き出さず
+//! （typeshare なし）、ルートも [`crate::Route`] に入れない。パスは [`weekly_review_paths`] に置く。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
