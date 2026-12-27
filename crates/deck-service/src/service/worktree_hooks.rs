@@ -251,7 +251,7 @@ impl Service {
         self.record(&mut inner, now, DeckEvent::AttentionOpened(item))
     }
 
-    /// 利用者が答えたフックの承認。承認なら、聞いたときと同じ中身のときだけ承認を記録し、コミットの
+    /// 利用者が答えたフックの承認。`runtime` を持ったまま呼ぶ。承認なら、聞いたときと同じ中身のときだけ承認を記録し、コミットの
     /// フックの shim を書き、setup を動かす。
     pub(super) fn deliver_hook_answer(&self, item: &AttentionItem) {
         if !approved_chosen(item.answer.as_ref()) {
@@ -280,7 +280,8 @@ impl Service {
                     return;
                 }
                 // 前の Codex が残っているかもしれないか、ファイルを書き換えている途中なら触らない。次にこのフォルダで
-                // 起こすときに用意する（#90）。
+                // 起こすときに用意する（#90）。呼ぶ側が `runtime` を持っているので、setup を起こすまでに書き換えは
+                // 始まらない。
                 if self.is_off_limits(&worktree) {
                     return;
                 }
@@ -438,10 +439,15 @@ mod tests {
         assert!(!hooks::is_approved(&repo, &digest));
     }
 
-    /// 前の Codex が残っているかもしれないフォルダでは、承認だけを残して何も動かさない。守りが解けた後に起こすと、
-    /// 動かす（#90）。
+    /// 前の Codex が残っているかもしれないフォルダと、ファイルを書き換えている途中のフォルダでは、承認だけを残して何も
+    /// 動かさない。済んだ後に起こすと、動かす（#90）。
     #[test]
     fn an_approval_over_a_guarded_folder_waits_for_the_next_start() {
+        approval_waits(false);
+        approval_waits(true);
+    }
+
+    fn approval_waits(rewriting: bool) {
         let home = tempfile::tempdir().unwrap();
         let places = tempfile::tempdir().unwrap();
         let repo = places.path().join("repo");
@@ -454,7 +460,16 @@ mod tests {
         let session = work_session(&service, &repo);
         service.start_worktree_setup(&session, &repo);
         let asks = hook_asks(&service);
-        super::super::executor_guard::tests::guard(&service, &repo);
+        let mark = match rewriting {
+            true => {
+                let real = repo.canonicalize().unwrap();
+                Some(service.mark_rewriting(&real, super::super::checkpoints::Rewrite::Import))
+            }
+            false => {
+                super::super::executor_guard::tests::guard(&service, &repo);
+                None
+            }
+        };
         approve_answer(&service, &asks[0].id, "k1");
         let digest = hooks::declared(&repo).unwrap().unwrap().digest;
         assert!(hooks::is_approved(&repo, &digest));
@@ -463,6 +478,7 @@ mod tests {
         assert!(!repo.join(".git").join(hooks::SHIM_DIR).exists());
 
         lock(&service.executor_guards).clear();
+        drop(mark);
         service.start_worktree_setup(&session, &repo);
         assert!(wait_for(&repo.join("marks")));
         assert!(repo.join(".git").join(hooks::SHIM_DIR).exists());

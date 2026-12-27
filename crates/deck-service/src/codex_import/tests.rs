@@ -102,13 +102,13 @@ fn token(tail: char) -> String {
 
 #[test]
 fn every_change_gets_a_sort() {
-    let hooks = r#"{"setup":["bash ./scripts/prepare.sh --all"]}"#;
+    let hooks = r#"{"setup":["bash ./called/prepare --all"]}"#;
     let desk = Desk::new(|clone| {
         put(clone, ".gitignore", "target/\n*.log\n");
         put(clone, ".deck/hooks.json", hooks);
-        put(clone, "scripts/prepare.sh", "true\n");
-        put(clone, "gone.txt", "x\n");
-        put(clone, "run.sh", "true\n");
+        put(clone, "called/prepare", "true\n");
+        put(clone, "gone.txt", "gone\n");
+        put(clone, "tool", "true\n");
         put(clone, "same.txt", "x\n");
         put(clone, "folder/x", "x\n");
         put(clone, "file", "x\n");
@@ -119,8 +119,10 @@ fn every_change_gets_a_sort() {
     desk.put("a.txt", "2\n");
     desk.put("new/deep.txt", "n\n");
     fs::remove_file(tree.join("gone.txt")).unwrap();
-    executable(&tree.join("run.sh"));
-    desk.put("scripts/prepare.sh", "false\n");
+    executable(&tree.join("tool"));
+    desk.put("called/prepare", "false\n");
+    desk.put("script", "#!/bin/sh\n");
+    desk.put("lib.rs", "#![allow(unused)]\n");
     for path in [
         ".github/workflows/x.yml",
         "sub/AGENTS.md",
@@ -147,7 +149,10 @@ fn every_change_gets_a_sort() {
     desk.put("inner/x.txt", "x\n");
     fs::remove_file(tree.join("link")).unwrap();
     symlink("/etc/passwd", tree.join("new-link")).unwrap();
-    let _socket = UnixListener::bind(tree.join("socket")).unwrap();
+    // ソケットの道のりの長さには上限がある（macOS は104バイト）ので、短いリンクを通して作る。
+    let short = tempfile::tempdir_in("/tmp").unwrap();
+    symlink(tree, short.path().join("t")).unwrap();
+    let _socket = UnixListener::bind(short.path().join("t/socket")).unwrap();
     fs::remove_dir_all(tree.join("folder")).unwrap();
     desk.put("folder", "x\n");
     fs::remove_file(tree.join("file")).unwrap();
@@ -166,9 +171,10 @@ fn every_change_gets_a_sort() {
         "a.txt",
         "new/deep.txt",
         "gone.txt",
-        "run.sh",
+        "tool",
         "inner/x.txt",
         "just.txt",
+        "lib.rs",
     ] {
         assert_eq!(sort(&look, path), &Sort::Plain, "{path}");
         assert!(change(&look, path).lines.is_some(), "{path}");
@@ -181,7 +187,8 @@ fn every_change_gets_a_sort() {
         ".Husky/pre-commit",
         ".envrc",
         ".gitattributes",
-        "scripts/prepare.sh",
+        "called/prepare",
+        "script",
     ] {
         assert_eq!(sort(&look, path), &marked(Mark::Runs), "{path}");
     }
@@ -226,7 +233,7 @@ fn every_change_gets_a_sort() {
     );
     assert_eq!(look.seen.ignored, 2);
     assert_eq!(look.seen.unread, Vec::<String>::new());
-    let run = change(&look, "run.sh");
+    let run = change(&look, "tool");
     assert!(matches!(run.before, Some(Kind::File { exec: false, .. })));
     assert!(matches!(run.after, Some(Kind::File { exec: true, .. })));
     assert_eq!(
@@ -320,6 +327,8 @@ fn only_new_secrets_are_refused() {
         put(clone, "moved.txt", format!("{}\n", token('b')));
         put(clone, "key.pem", format!("{key}x\n"));
         put(clone, "open.pem", format!("{begin}x\n"));
+        put(clone, "under.pem", format!("{begin}x\n"));
+        put(clone, "second.pem", format!("{begin}x\n"));
         put(clone, "drop.txt", format!("{}\n", token('d')));
         put(clone, "swap.txt", format!("{}\n", token('e')));
         put(clone, "twice.txt", format!("{}\n", token('g')));
@@ -328,6 +337,9 @@ fn only_new_secrets_are_refused() {
     fs::rename(desk.tree.join("moved.txt"), desk.tree.join("to.txt")).unwrap();
     desk.put("key.pem", format!("{key}y\n"));
     desk.put("open.pem", format!("{begin}y\n"));
+    // 終わりの行がない鍵は、文の終わりまでが範囲になる。その下に足したものも数える。
+    desk.put("under.pem", format!("{begin}x\n{}\n", token('j')));
+    desk.put("second.pem", format!("{begin}x\n{begin}z\n"));
     desk.put("drop.txt", "gone\n");
     desk.put("swap.txt", format!("{}\n", token('f')));
     desk.put("again.txt", format!("{}\n", token('g')));
@@ -364,6 +376,8 @@ fn only_new_secrets_are_refused() {
         ("again.txt", github),
         ("new.txt", github),
         ("in.bin", github),
+        ("under.pem", github),
+        ("second.pem", "秘密鍵"),
         ("jwt.txt", "JWT"),
         ("api.txt", "API キー"),
     ] {
@@ -382,7 +396,7 @@ fn only_new_secrets_are_refused() {
     let had = change(&look, "had.txt").lines.as_ref().unwrap();
     assert!(had.hunks[0].lines[0].text.contains(github), "{had:?}");
     let saved = fs::read_to_string(desk.record().join("look.json")).unwrap();
-    for tail in 'a'..='i' {
+    for tail in 'a'..='j' {
         assert!(!saved.contains(&token(tail)), "{tail}");
     }
     // 増えた秘密は、取っておく中身にも残さない。
@@ -425,6 +439,8 @@ fn the_login_of_that_codex_is_never_imported() {
     // 読めなければ、混ざっていないとは言えない。文に中身を出さない。
     fs::write(&login, format!("{{\"a\": \"{value}4\"")).unwrap();
     let broken = desk.look_with(Some(&login)).unwrap_err();
+    // 取った中身も残さない。
+    assert_eq!(names(&desk.record().join(AFTER_DIR)), Vec::<String>::new());
     assert!(!format!("{broken:?} {broken}").contains(value));
     fs::remove_file(&login).unwrap();
     assert!(desk.look_with(Some(&login)).is_err());
@@ -435,6 +451,154 @@ fn the_login_of_that_codex_is_never_imported() {
         desk.write(&look, &[]),
         Err(ImportError::NotLooked)
     ));
+}
+
+/// 名前の中の秘密も取り込まず、記録にも残さない。
+#[test]
+fn secrets_in_names_are_refused_and_masked() {
+    let old = format!("{}.txt", token('a'));
+    let desk = Desk::new(|clone| put(clone, &old, "x\n"));
+    let home = desk.place.dir.path().join("home");
+    let value = "no-known-shape-01234";
+    put(
+        &home,
+        "auth.json",
+        format!(r#"{{"a":"{value}","b":"{value}-and-more"}}"#),
+    );
+    fs::remove_file(desk.tree.join(&old)).unwrap();
+    desk.put(&format!("{}/x", token('b')), "x\n");
+    desk.put(&format!("in/{value}-and-more.txt"), "x\n");
+    symlink(format!("/x/{value}"), desk.tree.join("link")).unwrap();
+    desk.put("a.txt", "2\n");
+    let look = desk.look_with(Some(&home.join("auth.json"))).unwrap();
+
+    let text = fs::read_to_string(desk.record().join("look.json")).unwrap();
+    for secret in [value, "and-more", &token('a'), &token('b')] {
+        assert!(!text.contains(secret), "{secret}");
+    }
+    let secret = Stop::Secret("GitHub のトークン".into());
+    let sorts: Vec<&Sort> = look.seen.changes.iter().map(|c| &c.sort).collect();
+    for (expected, count) in [
+        (Sort::Plain, 1),
+        (refused(secret), 2),
+        (refused(Stop::Login), 1),
+        (Sort::Refused(vec![Stop::Link, Stop::Login]), 1),
+    ] {
+        let found = sorts.iter().filter(|sort| ***sort == expected).count();
+        assert_eq!(found, count, "{expected:?}: {look:?}");
+    }
+    assert_eq!(desk.write(&look, &[]).unwrap().files, ["a.txt"]);
+
+    let many: Vec<String> = (0..=100).map(|n| format!("{value}-{n}")).collect();
+    let many = serde_json::to_string(&many).unwrap();
+    put(&home, "auth.json", many);
+    assert!(login_values(&home.join("auth.json")).is_err());
+}
+
+/// 調べる量と覚える数は、中身しだいで増えない。調べきれなかったものは、目立たせる。
+#[test]
+fn what_could_not_be_searched_is_marked() {
+    let desk = Desk::new(|_| {});
+    let filler = "x\n".repeat(secrets::FILE_BYTES as usize / 2);
+    desk.put("late.txt", format!("{filler}{}\n", token('a')));
+    desk.put("early.txt", format!("{}\n{filler}", token('b')));
+    let look = desk.look();
+    let marks = Sort::Marked(vec![Mark::Unchecked, Mark::Big]);
+    assert_eq!(sort(&look, "late.txt"), &marks);
+    let secret = Stop::Secret("GitHub のトークン".into());
+    assert_eq!(sort(&look, "early.txt"), &refused(secret));
+
+    let read = |text: &str, quota: &mut Quota| Seen::read(text.as_bytes(), &[], quota).unwrap();
+    let mut quota = Quota {
+        bytes: 100,
+        forms: 2,
+    };
+    let two = format!("{0}\n{0}\n", token('a'));
+    let seen = read(&two, &mut quota);
+    assert!(!seen.unchecked && seen.can_mask());
+    assert_eq!((quota.bytes, quota.forms), (100 - two.len() as u64, 1));
+    let seen = read(&two, &mut quota);
+    assert!(seen.unchecked && !seen.can_mask() && seen.forms.is_empty());
+
+    let mut quota = Quota {
+        bytes: 1_000,
+        forms: 1,
+    };
+    let seen = read(&format!("{} {}", token('a'), token('b')), &mut quota);
+    assert!(seen.unchecked);
+    assert_eq!((seen.forms.len(), quota.forms), (1, 0));
+}
+
+/// 調べきれなかったものの中の秘密を「なくなった」と数えて、ほかで増えた分と打ち消さない。
+#[test]
+fn a_secret_that_may_still_be_there_is_not_taken_as_gone() {
+    let read = |text: &str| Seen::read(text.as_bytes(), &[], &mut Quota::default()).unwrap();
+    let with = || read(&token('a'));
+    let sorted = |unchecked: bool| {
+        let was = Seen {
+            unchecked,
+            ..Seen::default()
+        };
+        let before = HashMap::from([("a".to_string(), with())]);
+        let after = HashMap::from([("a".to_string(), was), ("b".to_string(), with())]);
+        let file = |path: &str| Found {
+            path: path.into(),
+            kind: Kind::Socket,
+        };
+        let mut changes = compare("c".into(), vec![], vec![file("a"), file("b")]).changes;
+        for change in &mut changes {
+            change.sort = Sort::Plain;
+        }
+        sort_out(&mut changes, &before, &after, &HashSet::new());
+        changes.remove(1).sort
+    };
+    let secret = "GitHub のトークン";
+    assert_eq!(sorted(false), marked(Mark::Secret(secret.into())));
+    assert_eq!(sorted(true), refused(Stop::Secret(secret.into())));
+}
+
+/// 移した先を取り込めないときに、元が消えるだけにならない。
+#[test]
+fn a_file_moved_out_of_reach_is_not_just_deleted() {
+    let desk = Desk::new(|clone| {
+        put(clone, "keep.md", "keep\n");
+        put(clone, "gone.md", "gone\n");
+    });
+    fs::create_dir(desk.tree.join(".claude")).unwrap();
+    fs::rename(desk.tree.join("keep.md"), desk.tree.join(".claude/keep.md")).unwrap();
+    fs::remove_file(desk.tree.join("gone.md")).unwrap();
+    let look = desk.look();
+    assert_eq!(sort(&look, "keep.md"), &marked(Mark::Lost));
+    assert_eq!(sort(&look, "gone.md"), &Sort::Plain);
+}
+
+/// 大文字小文字だけが違う名前が並ぶと、区別しないディスクで片方が消え、次の写しも作れない。
+#[test]
+fn names_that_differ_only_in_case_are_refused() {
+    let desk = Desk::new(|clone| {
+        for path in ["README.md", "src/a", "src/b", "Old.md"] {
+            put(clone, path, "1\n");
+        }
+    });
+    desk.put("README.md", "2\n");
+    desk.put("readme.md", "new\n");
+    desk.put("Src/new", "new\n");
+    desk.put("src/a", "2\n");
+    fs::rename(desk.tree.join("Old.md"), desk.tree.join("old.md")).unwrap();
+    desk.put("other.md", "new\n");
+    let look = desk.look();
+    for path in ["readme.md", "Src/new", "Old.md", "old.md"] {
+        assert_eq!(sort(&look, path), &refused(Stop::SameButCase), "{path}");
+    }
+    for path in ["README.md", "src/a", "other.md"] {
+        assert_eq!(sort(&look, path), &Sort::Plain, "{path}");
+    }
+}
+
+#[test]
+fn hidden_characters_do_not_reach_the_messages() {
+    let error = failed(Path::new("a\u{202e}b"))(io::Error::other("x"));
+    assert_eq!(error.to_string(), "a\\u{202e}b: x");
 }
 
 #[test]
@@ -528,33 +692,35 @@ fn contents_that_do_not_match_the_record_are_not_used() {
     fs::write(&base, text.replace(&hash("1\n"), &hash("0\n"))).unwrap();
     let error = desk.look_with(None).unwrap_err().to_string();
     assert!(error.contains("元の commit"), "{error}");
+    // 調べ終わらなかった中身は、秘密が入っているかもしれないので残さない。
+    assert_eq!(names(&desk.record().join(AFTER_DIR)), Vec::<String>::new());
 }
 
 fn many_changes() -> Desk {
     let desk = Desk::new(|clone| {
-        put(clone, "run.sh", "true\n");
+        put(clone, "tool", "true\n");
         put(clone, "dir/sub/gone.txt", "x\n");
         put(clone, "dir/stay.txt", "x\n");
     });
     desk.put("a.txt", "2\n");
     desk.put("new/deep/run", "n\n");
     executable(&desk.tree.join("new/deep/run"));
-    executable(&desk.tree.join("run.sh"));
+    executable(&desk.tree.join("tool"));
     fs::remove_file(desk.tree.join("dir/sub/gone.txt")).unwrap();
     desk.put("Makefile", "all:\n");
     desk.put(".envrc", "x\n");
-    desk.put(".claude/x", "x\n");
+    desk.put(".claude/x", "y\n");
     desk
 }
 
-const WRITTEN: &str = "M a.txt\n D dir/sub/gone.txt\n M run.sh\n?? .envrc\n?? new/deep/run";
+const WRITTEN: &str = "M a.txt\n D dir/sub/gone.txt\n M tool\n?? .envrc\n?? new/deep/run";
 
 fn assert_written(desk: &Desk) {
     assert_eq!(desk.status(), WRITTEN);
     assert_eq!(fs::read(desk.worktree("a.txt")).unwrap(), b"2\n");
     let mode = |path: &str| fs::metadata(desk.worktree(path)).unwrap().mode() & 0o100;
     assert_eq!((mode("a.txt"), mode(".envrc")), (0, 0));
-    assert_eq!((mode("run.sh"), mode("new/deep/run")), (0o100, 0o100));
+    assert_eq!((mode("tool"), mode("new/deep/run")), (0o100, 0o100));
     // 空になったフォルダは消し、ほかのものが残るフォルダは消さない。
     assert!(!desk.worktree("dir/sub").exists() && desk.worktree("dir/stay.txt").exists());
 }
@@ -590,7 +756,7 @@ fn what_was_shown_is_written() {
             "a.txt",
             "dir/sub/gone.txt",
             "new/deep/run",
-            "run.sh"
+            "tool"
         ]
     );
     assert_written(&desk);
@@ -718,7 +884,7 @@ fn an_import_that_was_cut_short_is_continued() {
             }
             match path.as_str() {
                 "a.txt" => put(worktree, path, "1\n"),
-                "run.sh" => put(worktree, path, "true\n"),
+                "tool" => put(worktree, path, "true\n"),
                 "dir/sub/gone.txt" => put(worktree, path, "x\n"),
                 _ => {}
             }
@@ -744,8 +910,8 @@ fn a_continued_import_stops_at_a_file_it_does_not_know() {
     desk.forget_the_end();
     let worktree = &desk.place.worktree;
     put(worktree, "a.txt", "mine\n");
-    put(worktree, "run.sh", "true\n");
-    fs::set_permissions(worktree.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    put(worktree, "tool", "true\n");
+    fs::set_permissions(worktree.join("tool"), fs::Permissions::from_mode(0o644)).unwrap();
     let stopped = desk.resume();
     assert_eq!(
         stopped.state,
@@ -758,7 +924,7 @@ fn a_continued_import_stops_at_a_file_it_does_not_know() {
     // 利用者に任せたので、次の起動は触らない。
     assert_eq!(unfinished(&desk.place.copies).unwrap().len(), 0);
     assert_eq!(fs::read(worktree.join("a.txt")).unwrap(), b"mine\n");
-    assert!(desk.status().lines().all(|line| !line.contains("run.sh")));
+    assert!(desk.status().lines().all(|line| !line.contains("tool")));
 
     put(worktree, "a.txt", "1\n");
     assert_eq!(desk.resume(), done);

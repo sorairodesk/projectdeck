@@ -2,6 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
+use deck_agent::fake::FakeAgentRuntime;
+use deck_api::*;
+
 use super::super::checkpoints::tests::{service, work_session};
 use super::super::checkpoints::{IMPORTING, RESTORING};
 use super::super::diff::DiffPlaces;
@@ -10,6 +13,7 @@ use super::*;
 use crate::codex_copy::head;
 use crate::codex_copy::tests::{Place, put};
 use crate::codex_import::State;
+use crate::workspace::{Shell, Sweep, Workspaces};
 
 struct Desk {
     _home: tempfile::TempDir,
@@ -153,6 +157,130 @@ fn the_mark_waits_for_the_folder_to_be_tidied() {
         assert!(lock(&desk.service.importing).is_empty() && !waits.is_finished());
         drop(tidying);
     });
+}
+
+/// 手の空いた会話の裏の作業は、ファイルを書ける。
+#[test]
+fn an_import_waits_for_work_in_the_background() {
+    let desk = Desk::new();
+    let look = desk.look();
+    let mut busy = FakeAgentRuntime::default();
+    busy.background.push(desk.id.clone());
+    let idle = std::mem::replace(&mut *lock(&desk.service.runtime), Box::new(busy));
+    let refused = desk.import(&look).unwrap_err();
+    assert!(refused.message.contains("裏の作業"), "{refused:?}");
+    assert_eq!(desk.text(), "1\n");
+    *lock(&desk.service.runtime) = idle;
+    desk.import(&look).unwrap();
+}
+
+/// 起動してから続きを書き終えるまで、ほかの書き換えを重ねず、印も外させない。
+#[test]
+fn nothing_else_rewrites_the_folder_before_the_import_is_continued() {
+    let desk = Desk::new();
+    desk.crash();
+    let (service, copies) = (&desk.service, &desk.place.copies);
+    service.mark_unfinished_codex_imports(copies);
+    for why in [Rewrite::Restore, Rewrite::Import] {
+        let other = service.ensure_worktree_idle(&desk.id, &desk.dir, why, true);
+        assert!(other.is_err());
+        drop(other);
+        assert_eq!(desk.refused().as_deref(), Some(IMPORTING));
+    }
+    // チェックポイントを取っている間は待つ。
+    let slot = service.checkpoint_slot(&desk.id).unwrap();
+    std::thread::scope(|scope| {
+        let taking = lock(&slot);
+        let resumed = scope.spawn(|| service.resume_codex_imports(copies));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            (desk.text().as_str(), resumed.is_finished()),
+            ("1\n", false)
+        );
+        drop(taking);
+        assert!(matches!(&resumed.join().unwrap()[..], [(_, Ok(_))]));
+    });
+    assert_eq!((desk.refused(), desk.text().as_str()), (None, "2\n"));
+}
+
+/// 会話の作業フォルダが計画と違えば、使わせないようにしていない所に書くことになる。
+#[test]
+fn an_import_is_not_continued_in_another_folder() {
+    let desk = Desk::new();
+    desk.crash();
+    let record = desk.place.copies.record(&desk.id).unwrap();
+    let plan = record.join("plan.json");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let saved = fs::read_to_string(&plan).unwrap();
+    let there = desk.place.worktree.to_str().unwrap();
+    let there = saved.replace(there, elsewhere.path().to_str().unwrap());
+    let there = there.replace(
+        desk.dir.to_str().unwrap(),
+        elsewhere.path().to_str().unwrap(),
+    );
+    fs::write(&plan, there).unwrap();
+    let copies = &desk.place.copies;
+    let refused = desk.service.continue_codex_import(copies, &desk.id);
+    let expected = ImportError::OtherWorktree.to_string();
+    assert_eq!(refused.unwrap_err().message, expected);
+}
+
+/// 書いている途中の作業フォルダは、PR が終わっていても片付けない。
+#[test]
+fn a_folder_being_imported_into_is_not_tidied() {
+    let desk = Desk::new();
+    let service = &desk.service;
+    let repo = RepoRef {
+        owner: "o".into(),
+        name: "r".into(),
+    };
+    let work = WorkSummary {
+        outside_author: None,
+        triage: None,
+        work: WorkRef {
+            project: ProjectId("P1".into()),
+            repo,
+            issue: IssueNumber(1),
+        },
+        title: "t".into(),
+        column: Column::Done,
+        priority: None,
+        tags: vec![],
+        pr: Some(PrRef {
+            number: 1,
+            url: "u".into(),
+            state: PrState::Merged,
+            head_sha: None,
+            ci: None,
+            origin: None,
+        }),
+        updated_at: None,
+    };
+    service
+        .record(
+            &mut lock(&service.inner),
+            service.clock.now(),
+            DeckEvent::WorkUpdated(work),
+        )
+        .unwrap();
+    let root = desk.place.worktree.ancestors().nth(3).unwrap();
+    let workspaces = Workspaces {
+        worktree_root: root.into(),
+        repos: [("o/r".to_string(), desk.place.clone.clone())].into(),
+        chat_root: root.join("chat"),
+        shell: Shell::Local,
+        gh_accounts: Default::default(),
+        bases: Default::default(),
+    };
+    put(&desk.place.clone, ".git/info/exclude", "target/\n");
+    put(&desk.dir, "target/x", "x");
+    let mark = service.mark_rewriting(&desk.dir, Rewrite::Import);
+    let swept = service.clean_merged_worktrees(&workspaces).unwrap();
+    assert_eq!(swept, Sweep::default());
+    assert!(desk.dir.join("target/x").exists());
+    drop(mark);
+    let swept = service.clean_merged_worktrees(&workspaces).unwrap();
+    assert_eq!(swept.cleared, vec![desk.place.worktree.clone()]);
 }
 
 #[test]

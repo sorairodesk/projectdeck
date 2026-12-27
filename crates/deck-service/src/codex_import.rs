@@ -29,7 +29,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::codex_copy::{CodexCopies, CopyError, Found, Kind, Limits, NotSeen, Reader, walk};
+use crate::codex_copy::{Base, CodexCopies, CopyError, Found, Kind, Limits, NotSeen, Reader, walk};
 use crate::hidden::visible;
 use crate::project_registry::write_private;
 use crate::workspace::hooks::hex;
@@ -42,7 +42,7 @@ mod text;
 mod write;
 
 use originals::Originals;
-use secrets::Seen;
+use secrets::{Quota, Seen};
 pub use write::{Halt, Import, Imports, State, progress, resume, unfinished, write};
 
 const LOOK_FILE: &str = "look.json";
@@ -52,6 +52,8 @@ const AFTER_DIR: &str = "after";
 const VERSION: u32 = 1;
 /// Codex のログインのファイルを読む量の上限。
 const MAX_LOGIN_BYTES: u64 = 1024 * 1024;
+/// その中の、長い文字列の数の上限。
+const MAX_LOGIN_VALUES: usize = 100;
 
 /// 写しで変わったもの。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +127,10 @@ pub enum Mark {
     LongLine,
     /// 大きすぎて、行の全部は見せられない。
     Big,
+    /// 調べる量の上限を超え、秘密に見える文字列があるか分からない。
+    Unchecked,
+    /// 消したものと同じ中身が、取り込めないものの中にある。
+    Lost,
     /// 秘密に見える文字列（種類）が、元からある。行の中では伏せる。
     Secret(String),
 }
@@ -141,7 +147,9 @@ pub enum Stop {
     NotUtf8Name,
     /// ファイルとフォルダが入れ替わった。
     Swapped,
-    /// 秘密に見える文字列（種類）が、新しく増えた。
+    /// 大文字小文字だけが違う名前と並ぶ。区別しないディスクでは、どちらかが消える。
+    SameButCase,
+    /// 秘密に見える文字列（種類）が、新しく増えたか、名前に入っている。
     Secret(String),
     /// その Codex のログインの値が入っている。
     Login,
@@ -155,6 +163,8 @@ impl fmt::Display for Mark {
             Self::NotUtf8 => "UTF-8 でない文字がある",
             Self::LongLine => "長すぎて、途中までしか見せられない行がある",
             Self::Big => "大きすぎて、行の全部は見せられない",
+            Self::Unchecked => "大きすぎるか数が多すぎて、秘密に見える文字列がないか調べられない",
+            Self::Lost => "同じ中身のものが取り込めない所にあり、これだけを取り込むと消えてしまう",
             Self::Secret(kind) => return write!(f, "秘密に見える文字列（{kind}）が元からある"),
         })
     }
@@ -168,8 +178,12 @@ impl fmt::Display for Stop {
             Self::Special => "ソケットや FIFO など、普通のファイルではないもの",
             Self::NotUtf8Name => "名前が UTF-8 でない",
             Self::Swapped => "ファイルとフォルダが入れ替わった",
+            Self::SameButCase => "大文字小文字だけが違う名前が、ほかにある",
             Self::Secret(kind) => {
-                return write!(f, "秘密に見える文字列（{kind}）が新しく増えた");
+                return write!(
+                    f,
+                    "秘密に見える文字列（{kind}）が、新しく増えたか、名前に入っている"
+                );
             }
             Self::Login => "Codex のログインの値が入っている",
         })
@@ -213,6 +227,8 @@ pub enum ImportError {
     Broken(String),
     /// 別の Deck の計画。
     OtherDeck,
+    /// 計画の作業フォルダが、会話の今の作業フォルダと違う。
+    OtherWorktree,
     /// この Deck の知らない形の記録。
     UnknownVersion(u32),
     Failed(String),
@@ -248,6 +264,9 @@ impl fmt::Display for ImportError {
                 visible(path, &[])
             ),
             Self::OtherDeck => f.write_str("取り込みの計画が、この Deck のものではない"),
+            Self::OtherWorktree => {
+                f.write_str("取り込みの計画の作業フォルダが、この会話の今の作業フォルダと違う")
+            }
             Self::UnknownVersion(version) => {
                 write!(
                     f,
@@ -285,7 +304,8 @@ fn listed(paths: &[String]) -> String {
 }
 
 fn failed(path: &Path) -> impl Fn(io::Error) -> ImportError {
-    move |error| ImportError::Failed(format!("{}: {error}", path.display()))
+    let shown = visible(&path.display().to_string(), &[]);
+    move |error| ImportError::Failed(format!("{shown}: {error}"))
 }
 
 /// 記録のファイルの外側。
@@ -366,37 +386,97 @@ pub fn look(
         _ => {}
     }
     stash.clear()?;
+    let look = examine(base, &tree, &stash, worktree, clone, login)
+        .and_then(|look| save(&look_file, &look).map(|()| look));
+    // 増えた秘密が入っているかもしれないので、残さない。
+    if look.is_err()
+        && let Err(error) = stash.clear()
+    {
+        eprintln!(
+            "deck-service: {} の取り込む中身を消せない: {error}",
+            session.0
+        );
+    }
+    look
+}
+
+fn examine(
+    base: Base,
+    tree: &Path,
+    stash: &Stash,
+    worktree: &Path,
+    clone: &Path,
+    login: Option<&Path>,
+) -> Result<Look, ImportError> {
     let login = match login {
         Some(path) => login_values(path)?,
         None => Vec::new(),
     };
-
     let found = walk(
-        &tree,
+        tree,
         &Limits::default(),
         Some(&base.ignore_rules()?),
         &mut |_, _| Ok(()),
     )?;
     let mut seen = compare(base.commit, base.files, found);
+    refuse_names(&mut seen.changes, &login);
     let originals = Originals::open(worktree, clone, &seen)?;
-    let after = stash.fill(&tree, &seen.changes, &login)?;
+    let after = stash.fill(tree, &seen.changes, &login)?;
     let before = originals.examine(&seen.changes, &login)?;
     sort_out(&mut seen.changes, &before, &after, &originals.called()?);
-    text::add_lines(&mut seen.changes, &before, &after, &originals, &stash)?;
+    text::add_lines(&mut seen.changes, &before, &after, &originals, stash)?;
     stash.keep_only(&seen.changes)?;
-
-    let look = Look {
+    // 元の中身を探し終わるまでは、そのままの名前が要る。
+    mask_names(&mut seen, &login);
+    Ok(Look {
         version: seen.version()?,
         seen,
-    };
-    save(&look_file, &look)?;
-    Ok(look)
+    })
+}
+
+/// 名前（フォルダも）かリンクの指す先に、秘密に見える文字列かログインの値が入ったものは、取り込めない。
+fn refuse_names(changes: &mut [Change], login: &[String]) {
+    for change in changes {
+        let sides = [&change.before, &change.after].into_iter().flatten();
+        let targets = sides.filter_map(|kind| match kind {
+            Kind::Link { target, .. } => Some(target),
+            _ => None,
+        });
+        let names = targets.chain([&change.path]);
+        let stops: Vec<Stop> = names.flat_map(|n| secrets::in_name(n, login)).collect();
+        for stop in stops {
+            change.sort.refuse(stop);
+        }
+    }
+}
+
+/// 記録と画面に、名前の中の秘密を残さない。取り込めるものの名前は、変わらない。
+fn mask_names(seen: &mut Changes, login: &[String]) {
+    let mask = |name: &mut String| *name = secrets::masked_name(name, login);
+    seen.unread.iter_mut().for_each(mask);
+    for change in &mut seen.changes {
+        mask(&mut change.path);
+        for kind in [&mut change.before, &mut change.after]
+            .into_iter()
+            .flatten()
+        {
+            if let Kind::Link { target, .. } = kind {
+                mask(target);
+            }
+        }
+    }
 }
 
 /// 控えと、写しで見つけたものを比べる。中身を見なくても取り込めないと分かるものは、ここで分ける。
 fn compare(commit: String, base: Vec<Found>, found: Vec<Found>) -> Changes {
     let mut pairs: BTreeMap<String, (Option<Kind>, Option<Kind>)> = BTreeMap::new();
     let (mut ignored, mut unread, mut bad_names) = (0, Vec::new(), Vec::new());
+    let mut twins = names::Twins::default();
+    for Found { path, kind } in base.iter().chain(&found) {
+        if *kind != Kind::BadName {
+            twins.add(path);
+        }
+    }
     for Found { path, kind } in found {
         match kind {
             Kind::Ignored { .. } => ignored += 1,
@@ -444,6 +524,10 @@ fn compare(commit: String, base: Vec<Found>, found: Vec<Found>) -> Changes {
             if swapped.contains(&path) {
                 stops.push(Stop::Swapped);
             }
+            // 名前を変えただけのときに、消す方だけが取り込まれないように、両方を止める。
+            if (before.is_none() || after.is_none()) && twins.has(&path) {
+                stops.push(Stop::SameButCase);
+            }
             Change {
                 path,
                 before,
@@ -479,14 +563,20 @@ fn sort_out(
 ) {
     // 名前を変えただけで「増えた」と言わないように、木の全体で数える。変わらないファイルは、両側で同じ。
     let mut total: HashMap<&secrets::Form, i64> = HashMap::new();
-    for (seen, sign) in [(before, -1), (after, 1)] {
-        for (form, count) in seen.values().flat_map(|seen| &seen.forms) {
+    // 今の中身を全部は調べていないものから、なくなったとは言わない。
+    let known = |path: &String| after.get(path).is_none_or(|seen| !seen.unchecked);
+    let gone = before
+        .iter()
+        .filter(|(path, _)| known(path))
+        .map(|(_, seen)| (seen, -1));
+    for (seen, sign) in gone.chain(after.values().map(|seen| (seen, 1))) {
+        for (form, count) in &seen.forms {
             *total.entry(form).or_default() += sign * i64::from(*count);
         }
     }
     let nothing = Seen::default();
-    for change in changes {
-        if matches!(change.sort, Sort::Refused(_)) {
+    for change in &mut *changes {
+        if change.is_refused() {
             continue;
         }
         let was = before.get(&change.path).unwrap_or(&nothing);
@@ -505,10 +595,15 @@ fn sort_out(
             continue;
         }
         let mut marks = Vec::new();
-        if names::runs_later(&change.path) || called.contains(&change.path) {
-            marks.push(Mark::Runs);
-        }
         for (hit, mark) in [
+            (
+                names::runs_later(&change.path)
+                    || called.contains(&change.path)
+                    || was.script
+                    || is.script,
+                Mark::Runs,
+            ),
+            (is.unchecked, Mark::Unchecked),
             (was.binary || is.binary, Mark::Binary),
             (was.not_utf8 || is.not_utf8, Mark::NotUtf8),
             (was.long_line || is.long_line, Mark::LongLine),
@@ -524,6 +619,28 @@ fn sort_out(
         marks.extend(kinds.into_iter().map(|kind| Mark::Secret(kind.into())));
         if !marks.is_empty() {
             change.sort = Sort::Marked(marks);
+        }
+    }
+
+    let sha256 = |kind: &Option<Kind>| match kind {
+        Some(Kind::File { sha256, .. }) => Some(sha256.clone()),
+        _ => None,
+    };
+    let refused = changes.iter().filter(|change| change.is_refused());
+    let left: HashSet<String> = refused.filter_map(|change| sha256(&change.after)).collect();
+    for change in changes {
+        if change.after.is_none() && sha256(&change.before).is_some_and(|was| left.contains(&was)) {
+            change.mark(Mark::Lost);
+        }
+    }
+}
+
+impl Sort {
+    fn refuse(&mut self, stop: Stop) {
+        match self {
+            Self::Refused(stops) if stops.contains(&stop) => {}
+            Self::Refused(stops) => stops.push(stop),
+            _ => *self = Self::Refused(vec![stop]),
         }
     }
 }
@@ -577,6 +694,14 @@ fn login_values(path: &Path) -> Result<Vec<String>, ImportError> {
     })?;
     let mut values = Vec::new();
     secrets::long_texts(&value, &mut values);
+    // 数だけ、全部の中身を探し直すことになる。
+    if values.len() > MAX_LOGIN_VALUES {
+        return Err(ImportError::Failed(
+            "Codex のログインの値が多すぎて、混ざっていないか確かめられない".into(),
+        ));
+    }
+    // 伏せるとき、短い方が長い方の一部を先に消さないように。
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
     Ok(values)
 }
 
@@ -604,7 +729,7 @@ impl Stash {
     ) -> Result<HashMap<String, Seen>, ImportError> {
         let root = Root::at(tree).map_err(failed(tree))?;
         let mut reader = Reader::new(root, &Limits::default());
-        let mut seen = HashMap::new();
+        let (mut seen, mut quota) = (HashMap::new(), Quota::default());
         for change in changes.iter().filter(|change| !change.is_refused()) {
             let Some(Kind::File { sha256, .. }) = &change.after else {
                 continue;
@@ -620,7 +745,7 @@ impl Stash {
             }
             file.sync_all().map_err(failed(&place))?;
             let file = fs::File::open(&place).map_err(failed(&place))?;
-            let found = Seen::read(file, login).map_err(failed(&place))?;
+            let found = Seen::read(file, login, &mut quota).map_err(failed(&place))?;
             seen.insert(change.path.clone(), found);
         }
         Ok(seen)

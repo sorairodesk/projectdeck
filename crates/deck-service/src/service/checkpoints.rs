@@ -207,10 +207,15 @@ impl Service {
     /// 分からなければ `None`（鍵なしで進め、再送なら記録した結果を返し、そうでなければ断る）。
     pub(super) fn checkpoint_slot(&self, id: &SessionId) -> Option<Arc<Mutex<()>>> {
         let (dir, _) = self.work_dir(id, WHAT).ok()?;
+        Some(self.dir_slot(dir))
+    }
+
+    /// worktree `dir`（実体のパス）の、同じ鍵。
+    pub(super) fn dir_slot(&self, dir: PathBuf) -> Arc<Mutex<()>> {
         let mut slots = lock(&self.checkpoint_writes);
         // 誰も持っていない鍵は片付ける（持っている間は、表のほかに数が増える）。
         slots.retain(|_, slot| Arc::strong_count(slot) > 1);
-        Some(slots.entry(dir).or_default().clone())
+        slots.entry(dir).or_default().clone()
     }
 
     fn rewriting(&self, why: Rewrite) -> &Mutex<HashSet<PathBuf>> {
@@ -265,7 +270,7 @@ impl Service {
     /// `mark` なら、確かめた同じ鍵の中で、書き換えている印を付けて返す（落とすと外れる）。
     ///
     /// 取り込みでは、手の空いた会話の裏の作業と、動いている setup も断り、worktree の片付けと入れ違わないように
-    /// する。戻すときの決まりは変えない。
+    /// する。戻すときは、どちらも見ない。
     pub(super) fn ensure_worktree_idle(
         &self,
         id: &SessionId,
@@ -279,6 +284,17 @@ impl Service {
         self.pump_locked(runtime.as_mut());
         self.owned_session(id)?;
         self.ensure_reclaimed(dir)?;
+        // 起動してから続きを書き終えるまでの取り込みは、`checkpoint_slot` を待つだけでは避けられない。印は
+        // フォルダごとに1つなので、重ねると、先に終わった方が外してしまう。
+        if self
+            .ensure_dir_not_restoring(&dir.to_string_lossy())
+            .is_err()
+        {
+            return Err(conflict(format!(
+                "この worktree のファイルを、別の操作が書き換えている途中なので{cannot}。終わってからもう一度{then}"
+            ))
+            .with_hint(ApiErrorHint::RetryLater));
+        }
         let live = runtime.live_sessions();
         // 止めている途中の会話は `Idle` に見えるが、プロセスがまだ書けるし、消えたら待っている発言で起き直す。
         let unreaped = runtime.unreaped();

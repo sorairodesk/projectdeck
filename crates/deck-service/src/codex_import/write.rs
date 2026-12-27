@@ -116,7 +116,7 @@ impl Plan {
         // 作業フォルダそのものは作らない。
         Root::at(&self.worktree).map_err(failed(&self.worktree))?;
         let parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
-        open_dir_beneath(&self.worktree, &parts, folder, create)
+        open_dir_beneath(&self.worktree, &parts, &visible(folder, &[]), create)
             .map_err(|error| ImportError::Failed(error.message))
     }
 }
@@ -221,14 +221,27 @@ pub fn write(
         plan_file(copies, session)?,
     );
     let all: Vec<usize> = (0..plan.steps.len()).collect();
-    save(&file, &plan)?;
-    if let Err(error) = place_all(&plan, &all, &stash) {
-        clear_temps(&plan);
-        fs::remove_file(&file).map_err(failed(&file))?;
-        return Err(error);
+    // 計画の書き込みは、名前を変えた後の同期で失敗することもある。
+    if let Err(error) = save(&file, &plan).and_then(|()| place_all(&plan, &all, &stash)) {
+        return withdraw(plan, &file, error);
     }
     let done = rename_all(&plan, &all);
     Ok(finish(&mut plan, done, &file))
+}
+
+/// まだ何も変えていない計画をやめる。計画を消せなければ、`Err` にすると、次の起動が黙って続けてしまうので、止まった
+/// ことにする。
+fn withdraw(mut plan: Plan, file: &Path, error: ImportError) -> Result<Import, ImportError> {
+    clear_temps(&plan);
+    let removed = match fs::remove_file(file) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    };
+    let folder = file.parent().unwrap_or(file);
+    match removed.and_then(|()| fs::File::open(folder)?.sync_all()) {
+        Ok(()) => Err(error),
+        Err(_) => Ok(finish(&mut plan, Err(error.into()), file)),
+    }
 }
 
 /// 途中で落ちたか止まった取り込みを、続ける。もう済んでいれば、そのまま返す。
@@ -399,7 +412,7 @@ fn clear_temps(plan: &Plan) {
             Err(error) if error.kind() != ErrorKind::NotFound => {
                 eprintln!(
                     "deck-service: {} に置いた仮のファイルを消せない: {error}",
-                    step.path
+                    visible(&step.path, &[])
                 );
             }
             _ => remove_empty(plan, &step.path),
@@ -419,6 +432,35 @@ mod tests {
             bytes: text.len() as u64,
             sha256: hex(&Sha256::digest(text)),
         }
+    }
+
+    /// やめた計画は残さない。消せなければ、`Err` とは言わない（次の起動が続けるので）。
+    #[test]
+    fn a_plan_that_cannot_be_removed_is_not_called_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = || Plan {
+            mark: String::new(),
+            worktree: dir.path().into(),
+            version: "0".repeat(64),
+            steps: Vec::new(),
+            state: State::Writing,
+        };
+        let why = || ImportError::Failed("x".into());
+        let file = dir.path().join(PLAN_FILE);
+        save(&file, &plan()).unwrap();
+        assert!(matches!(
+            withdraw(plan(), &file, why()),
+            Err(ImportError::Failed(_))
+        ));
+        assert!(!file.exists());
+        assert!(withdraw(plan(), &file, why()).is_err());
+
+        fs::create_dir(&file).unwrap();
+        let stopped = withdraw(plan(), &file, why()).unwrap();
+        assert!(matches!(stopped.state, State::Stopped(_)));
+
+        let error = plan().folder("in\u{202e}", false).err().unwrap();
+        assert!(!error.to_string().contains('\u{202e}'), "{error}");
     }
 
     /// 比べ終わった後に作業フォルダを替えられても、外へ書かず、別の中身を上書きしない。

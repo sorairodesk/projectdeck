@@ -173,6 +173,16 @@ pub(crate) fn mask_text(kind: &str) -> String {
     mask(kind)
 }
 
+/// 秘密鍵の頭の行の範囲を全部。前の鍵の続きとして読まれるものも入る。
+pub(crate) fn key_headers(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = key_header(text, from)?;
+        from = header_end(text, at);
+        Some(at..from)
+    })
+}
+
 /// 秘密鍵の範囲。終わりの行がなければ文の終わりまで。
 pub(crate) fn key_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();

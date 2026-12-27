@@ -8,14 +8,14 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use super::secrets::Seen;
+use super::secrets::{FILE_BYTES, Quota, Seen, masked};
 use super::{Change, Changes, ImportError};
 use crate::codex_copy::{CopyError, Kind, prepare_of};
 use crate::workspace::hooks::{HOOKS_FILE, hex};
 use crate::worktree_diff::{Git, Prepared, REQUEST_TIMEOUT, ReadError};
 
 /// 一度に読む量（`git` の出力の上限より小さく）と数。これより大きい元の中身は読まない。
-const READ_AT_ONCE: u64 = 6 * 1024 * 1024;
+const READ_AT_ONCE: u64 = FILE_BYTES;
 const COUNT_AT_ONCE: usize = 2_000;
 
 pub(super) struct Originals<'a> {
@@ -58,18 +58,18 @@ impl<'a> Originals<'a> {
         Ok(Self { git, objects })
     }
 
-    /// 元の中身を調べる。大きすぎて読まなかったものは入らない（中の秘密は「元からあった」と言えなくなり、増えた方に
-    /// 数える）。
+    /// 元の中身を調べる。大きすぎて読まなかったものは入らず、上限の先は数えない（中の秘密は「元からあった」と
+    /// 言えなくなり、増えた方に数える）。
     pub(super) fn examine(
         &self,
         changes: &[Change],
         login: &[String],
     ) -> Result<HashMap<String, Seen>, ImportError> {
-        let mut seen = HashMap::new();
+        let (mut seen, mut quota) = (HashMap::new(), Quota::default());
         let all: Vec<&Change> = changes.iter().collect();
         self.read(&all, &mut |path, bytes| {
             // メモリの中を読むだけなので、失敗しない。
-            if let Ok(found) = Seen::read(bytes, login) {
+            if let Ok(found) = Seen::read(bytes, login, &mut quota) {
                 seen.insert(path.to_string(), found);
             }
         })?;
@@ -114,7 +114,8 @@ impl<'a> Originals<'a> {
     ) -> Result<(), ImportError> {
         let differs = |path: &str| {
             ImportError::Failed(format!(
-                "元の commit の中身が、写しの控えと合わない: {path:?}"
+                "元の commit の中身が、写しの控えと合わない: {:?}",
+                masked(path)
             ))
         };
         let mut objects = Vec::new();

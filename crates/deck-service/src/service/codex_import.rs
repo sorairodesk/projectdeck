@@ -10,7 +10,7 @@
 //! どれも計画を読まず、触らない。
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use deck_api::{ApiError, SessionId};
 
@@ -41,8 +41,14 @@ fn import_error(id: &SessionId, error: ImportError) -> ApiError {
         | ImportError::Nothing
         | ImportError::Conflict(_)
         | ImportError::Started
-        | ImportError::OtherDeck => conflict(message),
+        | ImportError::OtherDeck
+        | ImportError::OtherWorktree => conflict(message),
     }
+}
+
+/// 計画の作業フォルダの、実体のパス。
+fn real(import: &Import) -> PathBuf {
+    std::fs::canonicalize(&import.worktree).unwrap_or_else(|_| import.worktree.clone())
 }
 
 impl Service {
@@ -90,7 +96,13 @@ impl Service {
         copies: &CodexCopies,
         id: &SessionId,
     ) -> Result<Import, ApiError> {
-        self.alone_in(id, |_| codex_import::resume(copies, id))
+        self.alone_in(id, |dir| {
+            // 使わせないようにしたのは `dir` だけ。
+            match codex_import::progress(copies, id)? {
+                Some(import) if real(&import) != dir => Err(ImportError::OtherWorktree),
+                _ => codex_import::resume(copies, id),
+            }
+        })
     }
 
     /// 会話の作業フォルダを、だれにも使わせずに `write` する。
@@ -113,8 +125,7 @@ impl Service {
         for (id, import) in self.unfinished_codex_imports(copies) {
             match import {
                 Ok(import) => {
-                    let dir = std::fs::canonicalize(&import.worktree).unwrap_or(import.worktree);
-                    lock(&self.importing).insert(dir);
+                    lock(&self.importing).insert(real(&import));
                 }
                 Err(error) => eprintln!("deck-service: {id} の取り込みの計画を読めない: {error}"),
             }
@@ -127,7 +138,9 @@ impl Service {
         let mut resumed = Vec::new();
         for (id, import) in self.unfinished_codex_imports(copies) {
             let done = import.and_then(|import| {
-                let dir = std::fs::canonicalize(&import.worktree).unwrap_or(import.worktree);
+                let dir = real(&import);
+                let slot = self.dir_slot(dir.clone());
+                let _writes = lock(&slot);
                 let _importing = self.mark_rewriting(&dir, Rewrite::Import);
                 codex_import::resume(copies, &id)
             });
