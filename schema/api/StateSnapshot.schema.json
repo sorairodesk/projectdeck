@@ -1289,6 +1289,13 @@
           },
           "type": "array"
         },
+        "projects": {
+          "description": "Codex で始められる企画。使えない間は空。",
+          "items": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "type": "array"
+        },
         "refused": {
           "description": "この Deck で Codex を使えないわけ（画面に出せる文）。なければ使える。",
           "type": [

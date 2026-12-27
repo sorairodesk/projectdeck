@@ -76,7 +76,7 @@ async function main() {
       const snapshot = await response.json();
       snapshot.sessions.filter(({ id }) => id === SESSION).forEach(own);
       if (now.cards) snapshot.attention = now.cards;
-      if (now.codex) snapshot.codex = now.codex;
+      if (now.codex) snapshot.codex = { projects: ["shop"], ...now.codex };
       const [like] = snapshot.sessions.filter(({ id }) => id === SESSION);
       snapshot.sessions.push(...now.others.map((other) => ({ ...like, ...other })));
       snapshot.limit_waits = now.limit ? [{ session: SESSION, ...now.limit }] : [];

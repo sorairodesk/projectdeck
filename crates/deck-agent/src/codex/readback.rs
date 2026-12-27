@@ -7,7 +7,8 @@
 
 use serde_json::{Value, json};
 
-use super::launch_inputs::{KnownVersion, Setting};
+use super::launch_inputs::{InputDirs, KnownVersion, PermissionProfile, Setting};
+use super::requests::Request;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsRead {
@@ -20,18 +21,32 @@ pub(super) enum SettingsRead {
 impl SettingsRead {
     pub(super) const ALL: [Self; 3] = [Self::Config, Self::Requirements, Self::Hooks];
 
-    pub(super) fn request(self, cwd: &str) -> (&'static str, Value) {
+    pub(super) fn request(self, cwd: &str) -> (Request, Value) {
         match self {
-            Self::Config => ("config/read", json!({ "includeLayers": false, "cwd": cwd })),
-            Self::Requirements => ("configRequirements/read", Value::Null),
-            Self::Hooks => ("hooks/list", json!({ "cwds": [cwd] })),
+            Self::Config => (
+                Request::ConfigRead,
+                json!({ "includeLayers": false, "cwd": cwd }),
+            ),
+            Self::Requirements => (Request::RequirementsRead, Value::Null),
+            Self::Hooks => (Request::HooksList, json!({ "cwds": [cwd] })),
         }
     }
 
     /// 断る理由の項目の名前（値は入れない）。使ってよければ `None`。
-    pub(super) fn refusal(self, known: &KnownVersion, cwd: &str, result: &Value) -> Option<String> {
+    pub(super) fn refusal(
+        self,
+        known: &KnownVersion,
+        dirs: Option<&InputDirs>,
+        cwd: &str,
+        result: &Value,
+    ) -> Option<String> {
         match self {
-            Self::Config => config_refusal(known, cwd, &result["config"]),
+            Self::Config => {
+                let config = &result["config"];
+                let profile = known.profile();
+                config_refusal(known, cwd, config)
+                    .or_else(|| permission_refusal(profile?, dirs, config))
+            }
             // 縛りの種類は版で増えるので、中身を見分けず、1つでもあれば断る。
             Self::Requirements => match result.get("requirements") {
                 Some(Value::Null) => None,
@@ -62,13 +77,7 @@ fn config_refusal(known: &KnownVersion, cwd: &str, config: &Value) -> Option<Str
         let found = key
             .split('.')
             .try_fold(config, |value, name| value.get(name));
-        let want = match want {
-            Setting::Bool(value) => json!(value),
-            Setting::Text(text) => json!(text),
-            Setting::EmptyArray => json!([]),
-            Setting::EmptyTable => json!({}),
-        };
-        found != Some(&want)
+        found != Some(&want.json())
     };
     if let Some((key, _)) = known.settings.iter().find(differs) {
         return Some(key.to_string());
@@ -89,6 +98,45 @@ fn config_refusal(known: &KnownVersion, cwd: &str, config: &Value) -> Option<Str
     }
     let trust = &config["projects"][cwd]["trust_level"];
     (trust != "untrusted").then(|| "projects".into())
+}
+
+/// 権限の型が、書いたとおりか。ほかの層が足したもの（書いてよい場所など）があっても断る。
+fn permission_refusal(
+    profile: &PermissionProfile,
+    dirs: Option<&InputDirs>,
+    config: &Value,
+) -> Option<String> {
+    let Some(private) = dirs.and_then(InputDirs::private) else {
+        return Some("permissions".into());
+    };
+    // 古い項目があると、権限の型が使われない。
+    let mut old = ["sandbox_mode", "sandbox_workspace_write"].into_iter();
+    if let Some(key) = old.find(|key| !is_unset(config.get(key))) {
+        return Some(key.into());
+    }
+    let mut want = json!({});
+    for (key, dir, setting) in profile.settings(private) {
+        let mut at = &mut want;
+        for name in key.split('.').chain(dir) {
+            at = &mut at[name];
+        }
+        *at = setting.json();
+    }
+    let mut want = want.as_object().into_iter().flatten();
+    let differs = want.find(|(key, want)| without_nulls(&config[key.as_str()]) != **want);
+    differs.map(|(key, _)| key.clone())
+}
+
+/// 決めていない（`null` の）項目を除いたもの。
+fn without_nulls(value: &Value) -> Value {
+    match value {
+        Value::Object(table) => {
+            let set = table.iter().filter(|(_, value)| !value.is_null());
+            set.map(|(key, value)| (key.clone(), without_nulls(value)))
+                .collect()
+        }
+        value => value.clone(),
+    }
 }
 
 /// 何も決めていない。

@@ -302,6 +302,7 @@ pub(super) mod tests {
             codex_home: &[],
             settings: &[],
             ignored: &[],
+            approvals: super::super::Approvals::Asked,
         }]
     }
 

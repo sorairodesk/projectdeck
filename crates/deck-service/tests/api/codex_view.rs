@@ -6,7 +6,7 @@ use deck_agent::{BinaryRefusal, CodexRefusal, PoolLimits, Supervision};
 use deck_service::{CODEX_FILE, CodexPort, load_codex};
 use deck_store::{MessageQueue, SendQueueStore};
 
-use crate::codex_start::{Disk, on_codex};
+use crate::codex_start::{Disk, on_codex, ready};
 use crate::common::*;
 use crate::executor_guards::Guarded;
 use crate::send_queue::marks::put;
@@ -85,7 +85,7 @@ async fn the_reason_carries_no_path_or_os_error() {
             (unread, "codex.json: Is a directory"),
             (
                 broken,
-                "codex.json: 1行1文字目が、決まった形でない（program は文字列、env は名前と文字列の表）",
+                "codex.json: 1行1文字目が、決まった形でない（program は文字列、projects は企画の ID の列、env は名前と文字列の表）",
             ),
             (
                 refused(folder.to_string()),
@@ -109,23 +109,23 @@ async fn the_reason_carries_no_path_or_os_error() {
 async fn an_ending_codex_is_shown_until_it_is_gone() {
     let disk = Disk::new("view-ending");
     let d = disk.open();
-    let ready = Some(CodexView::default());
-    assert_eq!(shown(&d.h).await, ready);
+    let shown_ready = Some(ready());
+    assert_eq!(shown(&d.h).await, shown_ready);
     let (id, world) = d.codex("k").await;
     assert!(look(&d.h).await.is_empty());
-    assert_eq!(shown(&d.h).await, ready);
+    assert_eq!(shown(&d.h).await, shown_ready);
     world.descendants_alive.store(true, Ordering::SeqCst);
     let _ = d.h.service.close_session(&id);
     let ending = Some(CodexView {
         guards: guards(&id.0, true),
-        ..CodexView::default()
+        ..ready()
     });
     assert_eq!(shown(&d.h).await, ending);
     assert_eq!(look(&d.h).await, [id.0.as_str()]);
     assert!(look(&d.h).await.is_empty(), "変わらなければ、配り直さない");
     world.descendants_alive.store(false, Ordering::SeqCst);
     d.until_free(&disk, &id);
-    assert_eq!(shown(&d.h).await, ready);
+    assert_eq!(shown(&d.h).await, shown_ready);
     assert_eq!(look(&d.h).await, [id.0.as_str()]);
 }
 
@@ -144,7 +144,7 @@ async fn a_leftover_of_codex_is_shown_where_codex_can_start() {
     let d = disk.open();
     let left = CodexView {
         guards: guards(&id.0, false),
-        ..CodexView::default()
+        ..ready()
     };
     assert_eq!(shown(&d.h).await, Some(left));
 }
@@ -165,7 +165,7 @@ async fn leftovers_are_shown_whatever_the_setting() {
         let view = |why: &str, guards| CodexView {
             refused: Some(why.into()),
             guards,
-            held: Vec::new(),
+            ..CodexView::default()
         };
         assert_eq!(shown(&h).await, Some(view(why, guards("c", false))));
         look(&h).await;

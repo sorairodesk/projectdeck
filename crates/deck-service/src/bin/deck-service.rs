@@ -485,7 +485,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let codex_gate = codex.gate();
     let codex = match &codex {
-        CodexPort::Ready(desk) => {
+        CodexPort::Ready(desk, _) => {
             let launcher = ProcessCliLauncher::with_executor(Arc::new(desk.executor()))
                 .with_exec_cgroup(&exec);
             Some(ClaudeRuntime::new(launcher, host.clone()).with_stop_port(stop_port.clone()))

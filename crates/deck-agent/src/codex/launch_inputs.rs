@@ -12,9 +12,11 @@ use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::binary::{hex, open_regular};
+use crate::ApprovalPolicy;
 
 /// `CODEX_HOME` と `/etc/codex` の、それぞれの上限。起動のロックの中でも読むので、長くならないようにする。
 const MAX_ITEMS: usize = 1000;
@@ -41,6 +43,80 @@ pub struct KnownVersion {
     pub settings: &'static [(&'static str, Setting)],
     /// 値を比べなくてよい項目。
     pub ignored: &'static [&'static str],
+    pub approvals: Approvals,
+}
+
+/// コマンドの権限の決め方。
+#[derive(Debug, Clone, Copy)]
+pub enum Approvals {
+    /// 確認を使い、`thread/start` で sandbox を渡す。試験の仮の版だけで、[`KNOWN_VERSIONS`] には置かない。
+    Asked,
+    /// 確認を使わず（`never`）、権限の型だけで縛る。
+    Never(PermissionProfile),
+}
+
+/// 権限の型の書き方と、効いているかの見方。項目の名前と形は、版の行を足すときに実物で確かめて埋める。
+#[derive(Debug, Clone, Copy)]
+pub struct PermissionProfile {
+    /// 使う型を選ぶ項目と、型の名前。
+    pub select: (&'static str, &'static str),
+    /// 広げる元の型。
+    pub extends: (&'static str, &'static str),
+    /// コマンドの通信を切る項目と値。
+    pub network: (&'static str, Setting),
+    /// 道のりごとの表と、読み書きとも断る値。`CODEX_HOME` と `HOME` を書く。
+    pub deny: (&'static str, Setting),
+    /// thread の応答で、効いている型が分かる場所（JSON Pointer）と値。空なら、確かめられないので使えない。
+    pub active: &'static [(&'static str, Setting)],
+}
+
+impl PermissionProfile {
+    /// `config.toml` に書く項目。道のりは、項目の名前とは別に返す。
+    pub(super) fn settings<'a>(
+        &self,
+        private: [&'a str; 2],
+    ) -> Vec<(&'static str, Option<&'a str>, Setting)> {
+        let text = |(key, value)| (key, None, Setting::Text(value));
+        let mut all = vec![
+            text(("approval_policy", "never")),
+            text(self.select),
+            text(self.extends),
+            (self.network.0, None, self.network.1),
+        ];
+        all.extend(private.map(|dir| (self.deny.0, Some(dir), self.deny.1)));
+        all
+    }
+}
+
+impl KnownVersion {
+    pub(super) fn profile(&self) -> Option<&PermissionProfile> {
+        match &self.approvals {
+            Approvals::Asked => None,
+            Approvals::Never(profile) => Some(profile),
+        }
+    }
+
+    pub(super) fn approval_policy(&self) -> ApprovalPolicy {
+        match self.approvals {
+            Approvals::Asked => ApprovalPolicy::OnRequest,
+            Approvals::Never(_) => ApprovalPolicy::Never,
+        }
+    }
+
+    /// 起こした Codex の権限の上限。予約の記録に残す。
+    pub fn permission_limit(&self) -> Value {
+        match self.profile() {
+            None => json!({ "approval_policy": "on-request", "sandbox": "read-only" }),
+            Some(profile) => json!({
+                "approval_policy": "never",
+                "permissions": {
+                    "extends": profile.extends.1,
+                    "network": false,
+                    "deny": ["CODEX_HOME", "HOME"],
+                },
+            }),
+        }
+    }
 }
 
 /// 使ってよい版。固定した版での確認（段3）が済むまで空で、どの実行ファイルも通らない。足すのは、その版で
@@ -63,6 +139,26 @@ pub enum Setting {
     EmptyTable,
 }
 
+impl Setting {
+    pub(super) fn json(self) -> Value {
+        match self {
+            Self::Bool(value) => json!(value),
+            Self::Text(text) => json!(text),
+            Self::EmptyArray => json!([]),
+            Self::EmptyTable => json!({}),
+        }
+    }
+
+    fn toml(self) -> String {
+        match self {
+            Self::Bool(value) => value.to_string(),
+            Self::Text(text) => quote(text),
+            Self::EmptyArray => "[]".to_string(),
+            Self::EmptyTable => "{}".to_string(),
+        }
+    }
+}
+
 /// 調べる場所。
 #[derive(Debug, Clone)]
 pub struct InputDirs {
@@ -71,6 +167,13 @@ pub struct InputDirs {
     pub etc_codex: PathBuf,
     /// `/etc/codex` に期待する中身のハッシュ（`digest` で、この層だけを数えたもの）。
     pub etc_codex_sha256: Option<String>,
+}
+
+impl InputDirs {
+    /// コマンドに見せないフォルダ（`CODEX_HOME` と `HOME`）。UTF-8 で書けなければ `None`。
+    pub(super) fn private(&self) -> Option<[&str; 2]> {
+        Some([self.codex_home.to_str()?, self.home.to_str()?])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -180,24 +283,25 @@ pub fn inspect_launch_inputs(known: &KnownVersion, dirs: &InputDirs, cwd: &Path)
     }
 }
 
-/// `config.toml` の中身。`cwds` は、UTF-8 で書ける絶対パスの作業フォルダ。
+/// `config.toml` の中身。`cwds` は、UTF-8 で書ける絶対パスの作業フォルダ。権限の型に書く `dirs` を UTF-8 で書けなければ
+/// `None`。
 ///
 /// 作業フォルダの順番と重なりで中身が変わらないようにする（同じ表が2つあると、TOML として読めない）。
-pub fn render_config(known: &KnownVersion, cwds: &[&str]) -> String {
+pub fn render_config(known: &KnownVersion, dirs: &InputDirs, cwds: &[&str]) -> Option<String> {
     let mut out = String::new();
     for (key, setting) in known.settings {
-        let value = match setting {
-            Setting::Bool(value) => value.to_string(),
-            Setting::Text(text) => quote(text),
-            Setting::EmptyArray => "[]".to_string(),
-            Setting::EmptyTable => "{}".to_string(),
-        };
-        out += &format!("{key} = {value}\n");
+        out += &format!("{key} = {}\n", setting.toml());
+    }
+    if let Some(profile) = known.profile() {
+        for (key, dir, setting) in profile.settings(dirs.private()?) {
+            let dir = dir.map(|dir| format!(".{}", quote(dir)));
+            out += &format!("{key}{} = {}\n", dir.unwrap_or_default(), setting.toml());
+        }
     }
     for cwd in cwds.iter().collect::<BTreeSet<_>>() {
         out += &format!("\n[projects.{}]\ntrust_level = \"untrusted\"\n", quote(cwd));
     }
-    out
+    Some(out)
 }
 
 /// TOML の基本文字列。
@@ -472,7 +576,7 @@ fn digest(entries: &BTreeMap<InputName, InputContent>, only: Option<InputLayer>)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
@@ -485,7 +589,7 @@ mod tests {
     use crate::testing::TempDir;
 
     /// 仮の版。名前と値は、固定した版で確かめたものではない。
-    const KNOWN: KnownVersion = KnownVersion {
+    pub(in super::super) const KNOWN: KnownVersion = KnownVersion {
         version: "9.9.9",
         sha256: "",
         codex_home: &[
@@ -502,6 +606,20 @@ mod tests {
             ("mcp_servers", Setting::EmptyTable),
         ],
         ignored: &["features.unified_exec"],
+        approvals: Approvals::Asked,
+    };
+
+    /// 確認を使わない、仮の版。
+    pub(in super::super) const NEVER: KnownVersion = KnownVersion {
+        settings: &[("features.hooks", Setting::Bool(false))],
+        approvals: Approvals::Never(PermissionProfile {
+            select: ("default_permissions", "deck"),
+            extends: ("permissions.deck.extends", ":workspace"),
+            network: ("permissions.deck.network.enabled", Setting::Bool(false)),
+            deny: ("permissions.deck.filesystem", Setting::Text("deny")),
+            active: &[("/activePermissionProfile/id", Setting::Text("deck"))],
+        }),
+        ..KNOWN
     };
 
     /// 起こしてよい形の一式。作業フォルダは `repo/a/b`。
@@ -960,8 +1078,9 @@ mod tests {
 
     #[test]
     fn config_has_every_fixed_value_and_escapes_the_cwd() {
+        let dirs = Setup::new().dirs;
         assert_eq!(
-            render_config(&KNOWN, &["/w/b", "/w/a\"]\n\\x\t\u{7f}日本", "/w/b"]),
+            render_config(&KNOWN, &dirs, &["/w/b", "/w/a\"]\n\\x\t\u{7f}日本", "/w/b"]).unwrap(),
             r#"approval_policy = "on-request"
 features.hooks = false
 notify = []
@@ -974,5 +1093,42 @@ trust_level = "untrusted"
 trust_level = "untrusted"
 "#
         );
+    }
+
+    /// 確認を使わない版では、方針と権限の型を Deck が全部書く。
+    #[test]
+    fn config_without_approvals_hides_the_private_folders() {
+        let mut dirs = Setup::new().dirs;
+        dirs.codex_home = "/d/codex home\"".into();
+        dirs.home = "/d/h.o".into();
+        assert_eq!(
+            render_config(&NEVER, &dirs, &["/w"]).unwrap(),
+            r#"features.hooks = false
+approval_policy = "never"
+default_permissions = "deck"
+permissions.deck.extends = ":workspace"
+permissions.deck.network.enabled = false
+permissions.deck.filesystem."/d/codex home\"" = "deny"
+permissions.deck.filesystem."/d/h.o" = "deny"
+
+[projects."/w"]
+trust_level = "untrusted"
+"#
+        );
+        dirs.home = OsStr::from_bytes(b"/d/\xff").into();
+        assert_eq!(render_config(&NEVER, &dirs, &["/w"]), None);
+        assert!(render_config(&KNOWN, &dirs, &["/w"]).is_some());
+    }
+
+    /// 権限の型は [`Approvals`] だけで決める。古い sandbox の項目は、いっしょに使えない。
+    #[test]
+    fn real_versions_leave_permissions_to_the_profile() {
+        let ours = ["approval_policy", "sandbox_mode", "sandbox_workspace_write"];
+        for row in KNOWN_VERSIONS.iter().chain([&NEVER]) {
+            for (key, _) in row.settings {
+                let root = key.split('.').next().unwrap();
+                assert!(!ours.contains(&root), "{key}");
+            }
+        }
     }
 }

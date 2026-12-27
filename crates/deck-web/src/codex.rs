@@ -4,8 +4,8 @@
 //! 決め直す。
 
 use deck_api::{
-    AgentSession, BindingTarget, CodexView, IdempotencyKey, Provider, SessionId, SessionRole,
-    SessionState, StartSessionRequest,
+    AgentSession, BindingTarget, CodexView, IdempotencyKey, ProjectId, Provider, SessionId,
+    SessionRole, SessionState, StartSessionRequest,
 };
 
 use crate::chat;
@@ -130,8 +130,7 @@ pub fn held_note(codex: Option<&CodexView>, session: &SessionId) -> Option<&'sta
     )
 }
 
-/// Codex で始める前に見せること。書ける sandbox にしたら、1つ目を同じ PR で直す（deck-service の `executor_start.rs` の
-/// `permission_limit` も）。
+/// Codex で始める前に見せること。確認を使わない版の行を足すときは、1つ目と2つ目を先に直す。
 pub const START_NOTES: [&str; 5] = [
     "ファイルは読むだけです。ファイルの変更の確認には「断る」しか選べません。書き込みや通信が要るコマンドは、1つずつ確認が出ます。実装から PR までを任せる使い方には、まだ向きません。",
     "確認に10分答えないと、Deck が断ります。bot は代わりに答えません。",
@@ -143,7 +142,7 @@ pub const START_NOTES: [&str; 5] = [
 /// 作業の画面に出す、Codex で始める口。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Offer {
-    /// 何も出さない（設定で入れていない Deck）。
+    /// 何も出さない（設定で入れていない Deck か、使ってよい企画でない）。
     Hidden,
     /// まだ使えないわけの1行だけ。
     Refused(String),
@@ -151,12 +150,22 @@ pub enum Offer {
     Button,
 }
 
-pub fn offer(codex: Option<&CodexView>) -> Offer {
+/// 始める先の企画。Codex では、作業のほかからは始められない。
+pub fn project_of(target: &BindingTarget) -> Option<&ProjectId> {
+    match target {
+        BindingTarget::Work(work) => Some(&work.project),
+        BindingTarget::Project(_) | BindingTarget::Track(_) => None,
+    }
+}
+
+/// `project` は、始めようとしている作業の企画。
+pub fn offer(codex: Option<&CodexView>, project: Option<&ProjectId>) -> Offer {
     match codex {
         None => Offer::Hidden,
         Some(view) => match &view.refused {
             Some(why) => Offer::Refused(format!("Codex は、まだ使えません：{why}")),
-            None => Offer::Button,
+            None if project.is_some_and(|project| view.projects.contains(project)) => Offer::Button,
+            None => Offer::Hidden,
         },
     }
 }
@@ -201,10 +210,17 @@ pub fn blocked(codex: Option<&CodexView>, sessions: &[AgentSession]) -> Option<B
 }
 
 /// 断られた文を、新しい会話で始める口を出すか。Codex の会話の文は、Codex で始められる時だけ。ほかの相手に黙って替えない。
-pub fn can_restart(from: Provider, codex: Option<&CodexView>, sessions: &[AgentSession]) -> bool {
+pub fn can_restart(
+    from: Provider,
+    codex: Option<&CodexView>,
+    project: Option<&ProjectId>,
+    sessions: &[AgentSession],
+) -> bool {
     match from {
         Provider::ClaudeCode => true,
-        Provider::Codex => offer(codex) == Offer::Button && blocked(codex, sessions).is_none(),
+        Provider::Codex => {
+            offer(codex, project) == Offer::Button && blocked(codex, sessions).is_none()
+        }
     }
 }
 
@@ -461,15 +477,24 @@ mod tests {
 
     #[test]
     fn codex_is_offered_only_where_the_deck_has_it() {
-        assert_eq!(offer(None), Offer::Hidden);
-        assert_eq!(offer(Some(&CodexView::default())), Offer::Button);
+        let (listed, other) = (ProjectId("p".into()), ProjectId("other".into()));
+        assert_eq!(offer(None, Some(&listed)), Offer::Hidden);
+        let ready = CodexView {
+            projects: vec![listed.clone()],
+            ..CodexView::default()
+        };
+        assert_eq!(offer(Some(&ready), Some(&listed)), Offer::Button);
+        assert_eq!(offer(Some(&ready), Some(&other)), Offer::Hidden);
+        assert_eq!(offer(Some(&ready), None), Offer::Hidden);
+        let nowhere = CodexView::default();
+        assert_eq!(offer(Some(&nowhere), Some(&listed)), Offer::Hidden);
         let view = CodexView {
             refused: Some("隔離の確認がない".into()),
             guards: vec![guard("g", false)],
             ..CodexView::default()
         };
         let why = "Codex は、まだ使えません：隔離の確認がない".to_owned();
-        assert_eq!(offer(Some(&view)), Offer::Refused(why));
+        assert_eq!(offer(Some(&view), Some(&other)), Offer::Refused(why));
     }
 
     #[test]
@@ -520,29 +545,35 @@ mod tests {
 
     #[test]
     fn a_refused_text_starts_again_only_with_the_same_agent() {
-        let ready = CodexView::default();
+        let project = ProjectId("p".into());
+        let ready = CodexView {
+            projects: vec![project.clone()],
+            ..CodexView::default()
+        };
+        let elsewhere = CodexView::default();
         let refused = CodexView {
             refused: Some("x".into()),
             ..CodexView::default()
         };
         let ending = CodexView {
             guards: vec![guard("g", true)],
-            ..CodexView::default()
+            ..ready.clone()
         };
         let open = [codex(SessionState::Working)];
         for (view, sessions, can) in [
             (None, &[][..], false),
             (Some(&refused), &[], false),
             (Some(&ending), &[], false),
+            (Some(&elsewhere), &[], false),
             (Some(&ready), &open, false),
             (Some(&ready), &[], true),
         ] {
             assert_eq!(
-                can_restart(Provider::Codex, view, sessions),
+                can_restart(Provider::Codex, view, Some(&project), sessions),
                 can,
                 "{view:?}"
             );
-            assert!(can_restart(Provider::ClaudeCode, view, sessions));
+            assert!(can_restart(Provider::ClaudeCode, view, None, sessions));
         }
     }
 
