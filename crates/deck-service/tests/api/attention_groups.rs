@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::cloud::cloud_tool;
 use crate::common::*;
+use crate::dot::{dot_harness, written};
 use crate::gateway::{agent_token, enable_cloud, gateway_tool};
 
 const QUESTION: &str = "設定ファイルは YAML と TOML のどちらにしますか？";
@@ -688,6 +689,76 @@ async fn a_cloud_agent_reads_the_settled_answer() {
     assert_eq!(row["settled"]["answer"], "TOML");
     // bot の答えは変わらないので、知らせない。
     assert!(settled_notices(&h).await.is_empty());
+}
+
+/// 一段詳しい質問。食い違いを聞いているあいだに答えても、決まったことは伝えない。
+const DETAILED: &str = "ログの設定ファイルは YAML と TOML のどちらにしますか？";
+
+/// 質問「1」に YAML、「2」に TOML、一段詳しい「3」に TOML と答え、食い違いの判断待ちに `decision` と答えたあとで（`None` なら
+/// 開いたまま）、質問 `name` を `clarify.asked` に渡して作業を始める。指示の「決めたこと」の行。
+async fn decided_line_after(decision: Option<AttentionAnswer>, name: &str) -> String {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    answered(&h, ask("1", QUESTION), pick(0)).await;
+    h.advance(600);
+    answered(&h, ask("2", QUESTION), pick(1)).await;
+    answered(&h, ask("3", DETAILED), pick(1)).await;
+    let open = conflicts(&h).await;
+    assert_eq!(open.len(), 1);
+    if let Some(decision) = decision {
+        reply(&h, &open[0].id, decision).await;
+    }
+    let start = json!({
+        "track": card_of(&h.state().await, 1).track.id, "prompt": "実装して",
+        "clarify": { "asked": [id(name)] },
+    });
+    written(&app, "start_track_session", start).await;
+    let prompt = h.runtime.calls().into_iter().rev().find_map(|call| {
+        let RuntimeCall::Start(spec) = call else {
+            return None;
+        };
+        spec.prompt.filter(|prompt| prompt.starts_with("実装して"))
+    });
+    let prompt = prompt.expect("作業が始まる");
+    let line = prompt.lines().find_map(|line| line.strip_prefix("- "));
+    let (_, answer) = line.unwrap().split_once('？').unwrap();
+    answer.to_owned()
+}
+
+/// 閉じた質問で作業を始めると、似た質問とそろえて決まった答えが指示に入る（#993）。
+#[tokio::test]
+async fn work_started_after_the_decision_gets_the_settled_answer() {
+    let yaml = " → YAML（利用者が、似た質問とそろえて決めた。はじめの答えは TOML）";
+    assert_eq!(decided_line_after(Some(pick(0)), "2").await, yaml);
+    // 答えの変わらない側は、今までどおり。
+    let kept = " → YAML（利用者が選んだ）";
+    assert_eq!(decided_line_after(Some(pick(0)), "1").await, kept);
+    // 文章で決めたときは、どちらの質問にもその文。改行は1行に収める。
+    let text = AttentionAnswer::Text(TextAnswer {
+        text: "JSON にして、\n- コメントは別の書類へ".into(),
+    });
+    for (name, first) in [("1", "YAML"), ("2", "TOML")] {
+        let line = decided_line_after(Some(text.clone()), name).await;
+        let json = format!(
+            " → JSON にして、 - コメントは別の書類へ（利用者が、似た質問とそろえて決めた。はじめの答えは {first}）"
+        );
+        assert_eq!(line, json);
+    }
+}
+
+/// 「別の問い」と答えたときは元の答えのまま。まだ決まっていなければ、待たせずに元の答えで始めて、聞いて
+/// いるところだと添える（#993）。
+#[tokio::test]
+async fn work_started_without_an_alignment_keeps_the_first_answer() {
+    let kept = " → TOML（利用者が選んだ）";
+    assert_eq!(decided_line_after(Some(pick(2)), "2").await, kept);
+    // 決まっても伝えない質問には、聞いているところだとも書かない。
+    assert_eq!(decided_line_after(Some(pick(0)), "3").await, kept);
+    assert_eq!(decided_line_after(None, "3").await, kept);
+    let asking = "。似た質問に違う答えが出ていて、どちらにそろえるかを利用者に聞いているところ）";
+    for (name, first) in [("1", "YAML"), ("2", "TOML")] {
+        let line = decided_line_after(None, name).await;
+        assert_eq!(line, format!(" → {first}（利用者が選んだ{asking}"));
+    }
 }
 
 #[tokio::test]

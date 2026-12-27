@@ -1102,10 +1102,16 @@ impl Service {
                         super::clarify::clarify(
                             clarify,
                             coordinator,
-                            &|id| match lock(&self.inner).store.attention(id) {
-                                Ok(item) => Ok(Some(item)),
-                                Err(StoreError::NotFound) => Ok(None),
-                                Err(error) => Err(error.into()),
+                            &|id| {
+                                let inner = lock(&self.inner);
+                                match inner.store.attention(id) {
+                                    Ok(item) => Ok(Some(super::clarify::AskedItem {
+                                        alignment: self.alignment(&inner, id),
+                                        item,
+                                    })),
+                                    Err(StoreError::NotFound) => Ok(None),
+                                    Err(error) => Err(error.into()),
+                                }
                             },
                             &|id| self.decided_overnight(id),
                         )
