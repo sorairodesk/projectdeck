@@ -368,7 +368,7 @@ public struct DeckAPIClient: Sendable {
             body: TriageTrackRequest(decision: decision, idempotency_key: idempotencyKey))
     }
 
-    /// PR をマージキューに入れる。入れると、順番が来て CI が通ったら merge し、本番にも入れる。
+    /// PR をマージキューに入れる。入れると、順番が来て CI が通ったら、キューの merge 先に merge される。
     public func enqueuePr(
         project: ProjectId, pr: GitHubItem, idempotencyKey: IdempotencyKey = newIdempotencyKey()
     ) async throws -> MergeQueueEntry {
