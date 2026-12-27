@@ -894,18 +894,16 @@ impl Service {
                 let outcome = queued();
                 return Ok((CoordinatorSendOutcome { session, outcome }, Some(row)));
             }
-            let (sent, held) = self.post_to_dot(runtime.as_mut(), id, &text, &[])?;
-            let row = match held {
-                Some(held) => {
-                    kept = Some(prepared);
-                    quiet = held.quiet;
-                    Some(held.row)
-                }
-                None => {
-                    self.mark_attachments_sent(&prepared);
-                    None
-                }
-            };
+            let posted = self.post_to_dot(runtime.as_mut(), id, &text, &[]);
+            if !matches!(posted, Ok((_, Some(_)))) {
+                self.mark_handed_attachments(&prepared, &posted);
+            }
+            let (sent, held) = posted?;
+            let row = held.map(|held| {
+                kept = Some(prepared);
+                quiet = held.quiet;
+                held.row
+            });
             let response = CoordinatorSendOutcome {
                 session: sent.session,
                 outcome: sent.outcome,

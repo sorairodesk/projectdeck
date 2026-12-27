@@ -230,6 +230,12 @@ impl AttentionDigest {
         offset
     }
 
+    /// PC の時間帯を最後に読んだ時刻（読んでいなければ `None`）。
+    #[cfg(test)]
+    pub(super) fn read_offset_at(&self) -> Option<Timestamp> {
+        self.read_offset.map(|(at, _)| at)
+    }
+
     /// `id` を覚える（同じものは二度覚えない）。`project` で覚えた数を返す。
     fn hold(&mut self, project: &ProjectId, id: &AttentionId, now: Timestamp) -> usize {
         if !self.file.held.iter().any(|held| &held.id == id) {

@@ -93,8 +93,8 @@ pub(super) fn move_adopts(from: Column, to: Column) -> bool {
 ///
 /// [`limit`] との食い違いで、気をつけるものが2つある。
 ///
-/// - 作業のセッションに送るのは、採用を取り消した作業へでも、ここでは採用と数えない。止めるのは [`limit`] で、
-///   企画の設定が「自動」のときは今も聞かずに届く（#1636）。
+/// - 作業のセッションに送るのは、採用を取り消した作業へでも、ここでは採用と数えない。止めるのは、夜と窓口では
+///   [`limit`]、bot が頼んだときは [`judge`]（#1636）。
 /// - Done から採用の列へ動かすのは採用だが、[`limit`] には当たらない。bot からは頼む所と行う所の両方で断るので
 ///   （[`move_adopts`]）、承認待ちにならない。[`limit`] だけを見て任せるときは、ここも見る。
 pub(super) fn adopts(write: &DotWrite, state: &StoredState) -> bool {
@@ -204,24 +204,32 @@ pub(super) enum Verdict {
     Ask,
     /// 採用していない仕事を始めるので、設定にかかわらず承認を待つ。
     AskToAdopt,
+    /// 採用を取り消した作業に続きを頼むので、設定にかかわらず承認を待つ。
+    AskToGoOn,
 }
 
 /// bot が頼んだ `write` を、聞かずに行ってよいか。`gate` は見る承認の設定、`projects` はその設定を見る企画
-/// （分からなければ `None`）、`go_ahead` は「使っていいよ」が ON か。
+/// （分からなければ `None`）、`go_ahead` は「使っていいよ」が ON か、`withdrawn` は送り先の作業の採用が、始めたあとで
+/// 外れたか（`withdrawn.rs`）。
 pub(super) fn judge(
     write: &DotWrite,
     gate: Gate,
     projects: Option<&[ProjectId]>,
     state: &StoredState,
     go_ahead: impl FnOnce() -> bool,
+    withdrawn: impl FnOnce(&SessionId) -> bool,
 ) -> Verdict {
     // bot が自分で拾ってよいのは、利用者が Deck で採用した Track につないだ Issue だけ（#299）。
     if matches!(write, DotWrite::StartSession { .. }) && adopts(write, state) {
         return Verdict::AskToAdopt;
     }
     match unasked(gate, projects, state, go_ahead) {
-        Some(basis) => Verdict::Pass(basis),
         None => Verdict::Ask,
+        // 始めたときは採用していても、利用者がやめた作業は、「自動」でも聞かずに続けない（#1636）。
+        Some(_) if matches!(write, DotWrite::SendMessage { session, .. } if withdrawn(session)) => {
+            Verdict::AskToGoOn
+        }
+        Some(basis) => Verdict::Pass(basis),
     }
 }
 
