@@ -598,6 +598,9 @@ pub(crate) const PICKUP_LABEL: &str = "採用";
 pub(crate) const NOT_ADOPTED: &str =
     "採用した Track（Todo・作業中・Preview）につないだ Issue ではない";
 
+/// 採用していない作業を始める承認の文に足す言葉（#2209）。
+const READ_AFTER_ADOPTION: &str = "許可しても採用にはなりません。PR の独立レビューとキューは、Track を Todo に上げてから始まります。";
+
 /// 採用を取り消した作業のセッションに送るとき（`withdrawn.rs`）の、同じわけ。
 const WITHDRAWN: &str =
     "この作業は、始めたあとで採用を取り消されている（Idea に戻したか、見送った）";
@@ -789,7 +792,12 @@ impl Service {
             Verdict::Pass(basis) => basis,
             Verdict::Ask => return self.ask_dot_write(coordinator, tool, &write, ask, work),
             Verdict::AskToAdopt => {
-                let ask = format!("{ask}（{NOT_ADOPTED}ので、承認を待ちます）");
+                let mut ask = format!("{ask}（{NOT_ADOPTED}ので、承認を待ちます）");
+                if let DotWrite::StartSession { work, .. } = &*write
+                    && self.takes_in(&work.project, &work.repo).is_some()
+                {
+                    ask.push_str(READ_AFTER_ADOPTION);
+                }
                 return self.ask_dot_write(coordinator, tool, &write, ask, work);
             }
             Verdict::AskToGoOn => {

@@ -223,12 +223,9 @@ async fn a_full_page_says_there_may_be_more() {
     assert_eq!(full.prs[0].number, IssueNumber(199), "番号の大きいものから");
 }
 
-/// Deck の作業セッションのブランチから出た PR は、Track につなぐまで外部 PR。つなげば一覧から消える
-/// （読み直しを待たない）。
-#[tokio::test]
-async fn a_pr_leaves_the_list_as_soon_as_the_gate_lets_it_through() {
-    let h = harness();
-    let github = with_queue(&h, vec![queue_repo("o", "develop")]);
+/// PR [`STRAY`] のブランチで作業した、終わったセッションを、Issue 1 の（Idea の）Track につなぐ。Track と、消すと作業フォルダが
+/// なくなる印を返す。
+async fn with_worker(h: &Harness) -> (TrackId, tempfile::TempDir) {
     let branch = format!("feature/pr-{STRAY}");
     let folder = tempfile::tempdir().unwrap();
     let status = std::process::Command::new("git")
@@ -254,6 +251,84 @@ async fn a_pr_leaves_the_list_as_soon_as_the_gate_lets_it_through() {
             session: SessionId("worker".into()),
         }),
     ]);
+    (track, folder)
+}
+
+/// 採用していない Track で始めた作業の PR は、読まれないわけと次の一手を1回だけ知らせる。Todo に上げると、知らせが閉じて
+/// 独立レビューが始まる。始める承認の文も、許可では採用にならないことを言う（#2209）。
+#[tokio::test]
+async fn a_pr_of_an_idea_track_says_why_it_is_not_read_until_it_is_adopted() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    h.works.lock().unwrap().projects[0].repos = vec![work_ref(1).repo];
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id;
+        let back = UpdateTrackRequest {
+            column: Some(Column::Idea),
+            ..track_change(&format!("back-{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &back).await).await;
+    }
+    let ask = async |queued: bool| {
+        let track = card_of(&h.state().await, 2).track.id;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        let waiting = crate::dot::written(&app, "start_track_session", start).await;
+        assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
+        let open = h.state().await.attention;
+        let asked = open.iter().find(|a| waiting["attention"] == a.id.0);
+        let ask = &asked.unwrap().ask;
+        assert_eq!(ask.contains("Track を Todo に上げてから"), queued, "{ask}");
+        let id = asked.unwrap().id.clone();
+        let _: AttentionItem =
+            read(answer(&h, &id, crate::dot::deny(), &format!("{queued}")).await).await;
+    };
+    ask(false).await;
+    let auto = QueueRepo {
+        auto_enqueue: true,
+        agent_review: true,
+        ..queue_repo("o", "develop")
+    };
+    with_queue(&h, vec![auto]);
+    ask(true).await;
+
+    let (track, _folder) = with_worker(&h).await;
+    let mut work = work_summary(1, Column::Idea);
+    work.pr = Some(PrRef {
+        number: STRAY,
+        url: "u".into(),
+        state: PrState::Open,
+        head_sha: Some("h71".into()),
+        ci: None,
+        origin: None,
+    });
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let watch = async |secs: i64| {
+        h.clock.0.fetch_add(secs, Ordering::SeqCst);
+        h.service.advance_merge_queue().unwrap();
+        h.service.watch_stalls().unwrap();
+        let state = h.state().await;
+        let open = state.attention.into_iter();
+        let mut told = open.filter(|a| a.id.0.starts_with("stall:pr:p:"));
+        (told.next().map(|a| a.ask), state.pr_reviews.len())
+    };
+    assert_eq!(watch(0).await, (None, 0));
+    assert_eq!(watch(3300).await, (None, 0));
+    for _ in 0..3 {
+        let (told, reviews) = watch(300).await;
+        let told = told.unwrap();
+        assert!(told.contains("Todo に上げると始まる"), "{told}");
+        assert_eq!(reviews, 0);
+    }
+    adopt(&h, &track.0, "adopt").await;
+    assert_eq!(watch(300).await, (None, 1));
+}
+
+/// Deck の作業セッションのブランチから出た PR は、Track につなぐまで外部 PR。つなげば一覧から消える
+/// （読み直しを待たない）。
+#[tokio::test]
+async fn a_pr_leaves_the_list_as_soon_as_the_gate_lets_it_through() {
+    let h = harness();
+    let github = with_queue(&h, vec![queue_repo("o", "develop")]);
+    let (track, _folder) = with_worker(&h).await;
     let numbers =
         |repo: ExternalPrRepo| -> Vec<u32> { repo.prs.iter().map(|pr| pr.number.0).collect() };
     assert_eq!(numbers(list(&h).await), [FORK, STRAY]);
