@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use deck_api::*;
-use deck_store::{BotMessageState, QueueTarget, StoreError, StoredState};
+use deck_store::{BotMessage, BotMessageState, QueueTarget, StoreError, StoredState};
 
 use super::bot_control::gate::BotTarget;
 use super::bot_send::{repos_or_unknown, session_repos};
@@ -20,7 +20,6 @@ use super::codex_view::ShownGuards;
 use super::dot_workers::tracks_of;
 use super::executor_guard::is_leaving;
 use super::{Service, lock, merge_queue};
-use crate::coordinator::project_of_dot;
 
 /// 前の見回りで見たこと。
 #[derive(Debug, Default)]
@@ -138,15 +137,15 @@ impl Service {
                 let asleep = matches!(target, QueueTarget::Session(id) if gone(id));
                 Ok((stopped && asleep).then_some(WaitHold::BotStopped))
             }
-            QueueTarget::Coordinator(id)
-                if project_of_dot(id).is_some_and(|id| self.is_project_idle(&id)) =>
-            {
-                Ok(Some(WaitHold::ProjectIdle))
-            }
             QueueTarget::Coordinator(id) => {
+                // 使っていない企画の知らせは、企画の戻りを待つ。一緒に利用者の答えも待っていれば、答えのわけを言う。
+                let idle = |bot: &BotMessage| self.waits_for_the_project(target, bot);
+                if !bots.is_empty() && bots.iter().all(idle) {
+                    return Ok(Some(WaitHold::ProjectIdle));
+                }
                 // 全部が保護で止まっていれば、利用者が解ける保護のほうを言う。
                 let mut open = false;
-                for bot in &bots {
+                for bot in bots.iter().filter(|bot| !idle(bot)) {
                     open |= self.bot.gate.allows(&self.bot_row_target(target, bot)?);
                 }
                 Ok(Some(match open && self.dot_limited(id) {

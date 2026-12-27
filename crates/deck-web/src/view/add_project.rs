@@ -629,7 +629,7 @@ pub fn RemoveProjectPanel(project: ProjectId) -> impl IntoView {
         }
         .into_any(),
         Some(Removal::Neither) => view! {
-            <p class="hint">"この企画は、設定のファイルから消えていて、もう動きません。ここで外す操作は要りません。"</p>
+            <p class="hint">"この企画は、設定のファイルにも、画面から足した企画にも見つからないので、ここで外すものはありません。"</p>
         }
         .into_any(),
         Some(Removal::Removed) => view! {

@@ -293,7 +293,7 @@ impl Service {
     /// 使っていない企画（設定のファイルから消した企画と、`projects.json` を読めず分からない企画を含む）の dot への知らせか
     /// （#2394）。使う企画に戻るまで渡さない。渡せないものとして飛ばすので、後ろの利用者の発言は先に渡る。利用者の答えは
     /// 待たせない。
-    fn waits_for_the_project(&self, target: &QueueTarget, bot: &BotMessage) -> bool {
+    pub(super) fn waits_for_the_project(&self, target: &QueueTarget, bot: &BotMessage) -> bool {
         let QueueTarget::Coordinator(id) = target else {
             return false;
         };

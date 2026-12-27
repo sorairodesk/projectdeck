@@ -145,6 +145,8 @@ async fn a_project_shadowed_by_the_config_is_left_alone() {
     for text in [refused, idle(&again).await.remove(0).1] {
         assert!(text.contains("「other」"), "{text}");
     }
+    // 同じリポジトリが設定にあるので、画面では足し直せない。
+    assert!(!again.state().await.idle_projects[0].can_add_again);
 }
 
 /// 画面に「使っていない」と出す企画と、そのわけ。
@@ -189,6 +191,7 @@ async fn a_project_gone_from_the_config_waits_until_it_is_back() {
     let shown = idle(&gone).await;
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].0, "app");
+    assert!(gone.state().await.idle_projects[0].can_add_again);
     assert!(
         shown[0].1.contains("設定のファイルから消えています"),
         "{shown:?}"
