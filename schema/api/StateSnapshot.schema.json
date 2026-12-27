@@ -1645,6 +1645,10 @@
     "IdleProject": {
       "description": "記録は残っているが、今は使っていない企画。",
       "properties": {
+        "can_add_again": {
+          "description": "企画を足す画面で足し直せるか。ほかの企画に替わったのなら、足せないので `false`。",
+          "type": "boolean"
+        },
         "project": {
           "$ref": "#/$defs/ProjectId"
         },
@@ -1655,7 +1659,8 @@
       },
       "required": [
         "project",
-        "reason"
+        "reason",
+        "can_add_again"
       ],
       "type": "object"
     },
@@ -3319,6 +3324,11 @@
         {
           "const": "usage_limit",
           "description": "bot の利用枠が切れている（#1603）。枠が戻れば渡る。bot 宛ての知らせの順番待ちにだけ付く。",
+          "type": "string"
+        },
+        {
+          "const": "project_idle",
+          "description": "企画を今使っていないか、`projects.json` を読めず使っているか分からない（#2394）。企画が戻れば渡る。bot 宛ての知らせの\n順番待ちにだけ付く。",
           "type": "string"
         }
       ]

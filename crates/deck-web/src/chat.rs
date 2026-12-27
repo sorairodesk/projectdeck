@@ -324,7 +324,8 @@ pub fn limit_after(hold: WaitHold) -> &'static str {
             "枠が戻っても、続けるのはリポジトリの保護を解いたあとです。保護は「bot の一時停止」の欄で解けます。"
         }
         WaitHold::TrackStopped => LIMIT_TRACK_STOPPED,
-        WaitHold::UsageLimit => LIMIT_GOES_ON,
+        // 知らせの順番待ちにだけ付く。
+        WaitHold::UsageLimit | WaitHold::ProjectIdle => LIMIT_GOES_ON,
         WaitHold::TrackAndBotStopped => {
             "bot を止めていて、この Track も作業の失敗が続いて止めています。枠が戻っても続けません。先に bot を再開してください。判断待ちが開いていれば、そこで再開も選びます。"
         }
@@ -364,6 +365,10 @@ pub fn queue_note(
         }
         (Some(WaitHold::UsageLimit), _) => {
             "bot の Claude の利用枠が切れているので、bot への知らせは、枠が戻ってからまとめて渡します。あなたが送る文は、待たせずに渡します。"
+                .into()
+        }
+        (Some(WaitHold::ProjectIdle), _) => {
+            "この企画は今は使っていないか、企画のファイルを読めないので、bot への知らせは、企画が戻ってから渡します。わけは企画の設定に出ます。あなたが送る文は、待たせずに渡します。"
                 .into()
         }
         // 一時停止した会話のわけは、続きを頼む回が来るまで付かない。先に分かっているほうで補う。
@@ -678,6 +683,8 @@ mod tests {
             assert!(limited.contains("枠が戻ってからまとめて"), "{limited}");
             assert!(limited.contains("あなたが送る文は、待たせず"), "{limited}");
         }
+        let idle = note(Some(WaitHold::ProjectIdle), None, false);
+        assert!(idle.contains("企画が戻ってから"), "{idle}");
         let kept = note(Some(WaitHold::RepoProtected), None, false);
         assert!(kept.contains("保護を解いたら") && kept.contains("の欄で解けます"));
         // 更新のために止めた会話には続きと一緒に渡すが、止めた Track の作業には、更新が済んでも渡さない。

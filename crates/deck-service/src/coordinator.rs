@@ -683,19 +683,6 @@ impl Service {
         }
     }
 
-    /// 使っていないと分かっている企画の dot に、まだ送っていない知らせを捨てる。`runtime` のロックを持って呼ぶ。
-    pub(crate) fn drop_results_not_in_use(&self) {
-        let dots: Vec<ProjectId> = {
-            let dots = lock(&self.dots);
-            dots.keys().filter_map(project_of_dot).collect()
-        };
-        for project in dots {
-            if !self.is_project_in_use(&project) && !self.is_project_unknown(&project) {
-                self.drop_dot_results(&project);
-            }
-        }
-    }
-
     fn push_dot_notice(&self, id: &CoordinatorId, repos: Vec<RepoRef>, text: String, answer: bool) {
         if let Some(entry) = lock(&self.dots).get_mut(id) {
             entry.results.push_back(DotNotice {
@@ -731,14 +718,19 @@ impl Service {
     /// ため。送れなければ残して、次の定期整理でやり直す。
     ///
     /// 停止・保護の確認と選別は、門の中で1件ずつ行う（#773）。保護中のリポジトリの知らせは残る。bot の利用枠が切れて
-    /// いると分かっている間は、断られるので渡さず、枠が戻ってからまとめて渡す（#1603）。`projects.json` を読めない間の、
-    /// 画面から足した企画の分も残す（#2164・#2394）。利用者の答えは渡す。
+    /// いると分かっている間は、断られるので渡さず、枠が戻ってからまとめて渡す（#1603）。使っていない企画（`projects.json` を
+    /// 読めない間の、画面から足した企画を含む）の分も残す（#2164・#2394）。利用者の答えは渡す。
     pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
         self.pump_locked(runtime);
         self.note_dot_running(runtime, id);
         if self.draining() || !self.bot_running() {
             self.move_dot_results(id);
             return;
+        }
+        let idle = project_of_dot(id).is_some_and(|id| self.is_project_idle(&id));
+        if idle {
+            // いつ戻るか分からないので、落ちても残るようにする。順番待ちの一覧にも、待つわけが出る。
+            self.move_dot_results(id);
         }
         let target = QueueTarget::Coordinator(id.clone());
         let ready = lock(&self.dots)
@@ -831,7 +823,7 @@ impl Service {
         let notices: Vec<DotNotice> = if more {
             Vec::new()
         } else {
-            let held = project_of_dot(id).is_some_and(|id| self.is_project_unknown(&id));
+            let held = project_of_dot(id).is_some_and(|id| self.is_project_idle(&id));
             let dots = lock(&self.dots);
             let results = dots.get(id).map(|entry| &entry.results);
             results

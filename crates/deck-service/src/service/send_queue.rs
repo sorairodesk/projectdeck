@@ -240,7 +240,7 @@ impl Service {
         for bot in &bots {
             if !stopped
                 && !limited
-                && !self.waits_for_the_file(target, bot)
+                && !self.waits_for_the_project(target, bot)
                 && self.bot.gate.allows(&self.bot_row_target(target, bot)?)
             {
                 allowed.push(bot.seq);
@@ -276,7 +276,7 @@ impl Service {
         let mut ready = Vec::new();
         let mut more = false;
         for bot in waiting(bots) {
-            if self.waits_for_the_file(target, &bot)
+            if self.waits_for_the_project(target, &bot)
                 || !self.bot.gate.allows(&self.bot_row_target(target, &bot)?)
             {
                 continue;
@@ -290,13 +290,14 @@ impl Service {
         Ok((ready, more))
     }
 
-    /// `projects.json` を読めず、使っているか分からない企画の dot への知らせか（#2394）。直るまで渡さない。渡せないものと
-    /// して飛ばすので、後ろの利用者の発言は先に渡る。利用者の答えは待たせない。
-    fn waits_for_the_file(&self, target: &QueueTarget, bot: &BotMessage) -> bool {
+    /// 使っていない企画（設定のファイルから消した企画と、`projects.json` を読めず分からない企画を含む）の dot への知らせか
+    /// （#2394）。使う企画に戻るまで渡さない。渡せないものとして飛ばすので、後ろの利用者の発言は先に渡る。利用者の答えは
+    /// 待たせない。
+    fn waits_for_the_project(&self, target: &QueueTarget, bot: &BotMessage) -> bool {
         let QueueTarget::Coordinator(id) = target else {
             return false;
         };
-        !is_answer(bot) && project_of_dot(id).is_some_and(|id| self.is_project_unknown(&id))
+        !is_answer(bot) && project_of_dot(id).is_some_and(|id| self.is_project_idle(&id))
     }
 
     /// 前の版が足した行の対象。セッションなら送り先の仕事のリポジトリ、dot 宛てなら決まらない（有効な排他が1つ

@@ -322,8 +322,8 @@ impl Service {
             && self.pick_origin_allowed(&note.project, origin)?)
     }
 
-    /// トークンなしで通した要求のオリジン `origin` を、今も許すか。通したのは本文を待つ前なので、その間に企画を外したか
-    /// mod を無効にしていれば断る（#2394）。トークンのある要求は `None` で、何も見ない。
+    /// 企画の mod の画面から来た要求のオリジン `origin` を、今も許すか。通したのは本文を待つ前なので、その間に企画を外したか
+    /// mod を無効にしていれば断る（#2394）。Deck の画面からの要求は `None` で、何も見ない。
     fn recheck_pick_origin(
         &self,
         origin: Option<&str>,

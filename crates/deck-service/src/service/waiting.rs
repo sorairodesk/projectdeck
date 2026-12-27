@@ -20,6 +20,7 @@ use super::codex_view::ShownGuards;
 use super::dot_workers::tracks_of;
 use super::executor_guard::is_leaving;
 use super::{Service, lock, merge_queue};
+use crate::coordinator::project_of_dot;
 
 /// 前の見回りで見たこと。
 #[derive(Debug, Default)]
@@ -137,6 +138,11 @@ impl Service {
                 let asleep = matches!(target, QueueTarget::Session(id) if gone(id));
                 Ok((stopped && asleep).then_some(WaitHold::BotStopped))
             }
+            QueueTarget::Coordinator(id)
+                if project_of_dot(id).is_some_and(|id| self.is_project_idle(&id)) =>
+            {
+                Ok(Some(WaitHold::ProjectIdle))
+            }
             QueueTarget::Coordinator(id) => {
                 // 全部が保護で止まっていれば、利用者が解ける保護のほうを言う。
                 let mut open = false;
@@ -230,7 +236,12 @@ pub(super) fn fill_cards(state: &StoredState, waits: &[LimitWaiting], cards: &mu
                 "Claude の利用枠の戻り待ち（リポジトリの保護を解いたら続ける）"
             }
             // 枠が戻れば渡るものは、戻り待ちの札のままでよい。
-            Some(WaitHold::TrackStopped | WaitHold::TrackAndBotStopped | WaitHold::UsageLimit)
+            Some(
+                WaitHold::TrackStopped
+                | WaitHold::TrackAndBotStopped
+                | WaitHold::UsageLimit
+                | WaitHold::ProjectIdle,
+            )
             | None => continue,
         };
         let tracks = tracks_of(state, &waiting.session);

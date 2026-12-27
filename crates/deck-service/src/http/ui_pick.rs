@@ -31,14 +31,9 @@ pub(super) fn dispatch(
             note
         })
     };
-    // 本文を待つ間に許さなくなっていないかを、書く前にもう一度見るためのオリジン。
-    let origin = match mod_origin_only {
-        true => {
-            let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-            Some(origin.ok_or_else(other_site)?)
-        }
-        false => None,
-    };
+    // 企画の mod の画面から来た要求の `Origin`。通したのは本文を待つ前なので、書く前にもう一度見る（#2394）。
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let origin = origin.filter(|_| mod_origin_only || !origin_allowed(headers));
     // `Content-Type` は本文を読む前に `unsupported_pick_content_type` で確かめた。
     // ひな形の `{…}` の数だけ値がある。
     let param = |index: usize| params[index].clone();
@@ -47,10 +42,10 @@ pub(super) fn dispatch(
             let query: PickContextQuery = query(uri)?;
             // トークンなしで通した要求（`check_token` が `url` と `Origin` を確かめた）には、
             // その `Origin` を mod に持つ企画の文脈だけを返す（#108）。
-            json(match origin {
-                Some(origin) => service.pick_context_for_origin(&query.url, origin)?,
-                None => service.pick_context(&query.url)?,
-            })
+            if !mod_origin_only {
+                return json(service.pick_context(&query.url)?);
+            }
+            json(service.pick_context_for_origin(&query.url, origin.ok_or_else(other_site)?)?)
         }
         UiPickRoute::UploadPickImage => json(service.upload_pick_image(
             &ProjectId(param(0)),

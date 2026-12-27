@@ -262,6 +262,8 @@ pub struct IdleProject {
     pub project: ProjectId,
     /// 使っていないわけと、戻し方（画面に出せる文）。
     pub reason: String,
+    /// 企画を足す画面で足し直せるか。ほかの企画に替わったのなら、足せないので `false`。
+    pub can_add_again: bool,
 }
 
 /// 設定で Codex を入れたか、前の Codex が残っているかもしれない Deck だけが返す。

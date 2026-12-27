@@ -114,8 +114,8 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
         let project = project.clone();
         move |_| {
             snapshot.with(|s| {
-                let why = s.as_ref().and_then(|s| deck::idle_reason(s, &project));
-                why.map(str::to_owned)
+                let idle = s.as_ref().and_then(|s| deck::idle(s, &project));
+                idle.map(|idle| (idle.reason.clone(), idle.can_add_again))
             })
         }
     });
@@ -150,9 +150,10 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
         }
     };
     view! {
-        {move || idle.get().map(|why| view! {
+        {move || idle.get().map(|(why, can_add_again)| view! {
             <Notice kind=NoticeKind::Warn>
-                {why}" "<a href=route::NEW_PROJECT_HREF>"企画を足す画面"</a>
+                {why}
+                {can_add_again.then(|| view! { " "<a href=route::NEW_PROJECT_HREF>"企画を足す画面"</a> })}
             </Notice>
         })}
         <div class="actions" style=move || idle.with(Option::is_some).then_some("display: none")>

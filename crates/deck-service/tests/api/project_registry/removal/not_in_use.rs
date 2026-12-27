@@ -470,28 +470,52 @@ async fn a_refresh_also_follows_the_fixed_file() {
 }
 
 /// 読めない範囲。
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Broken {
     /// ファイル全体。
     File,
     /// 企画 `app` の件だけ。
     Entry,
+    /// 企画 `app` の件だけで、ID もない。
+    Nameless,
+}
+
+/// 直したあとの企画 `app`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fixed {
+    Back,
+    Removed,
+    /// どちらのファイルにもない。あとで設定のファイルに書いて戻す。
+    Gone,
+}
+
+/// ためている間の Deck。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Restart {
+    Stays,
+    Stopped,
+    Killed,
 }
 
 /// ファイルか件を読めない間に終わった作業の知らせは、ためておいて、直ったら、起動し直さなくても企画の bot に渡す。外した
-/// 企画のものなら捨てる。ためている間に bot を止めて動かし直すか、Deck を起動し直しても同じ（#2394）。
+/// 企画のものなら捨て、設定から消えた企画のものなら、設定に戻すまで待つ。ためている間に Deck を起動し直しても、落ちても
+/// 同じ（#2220・#2394）。
 #[tokio::test]
 async fn results_wait_for_the_bot_until_the_file_is_fixed() {
-    for broken in [Broken::File, Broken::Entry] {
-        for removed in [false, true] {
-            for restarts in [false, true] {
-                results_wait(broken, removed, restarts).await;
+    for broken in [Broken::File, Broken::Entry, Broken::Nameless] {
+        for fixed in [Fixed::Back, Fixed::Removed, Fixed::Gone] {
+            for restart in [Restart::Stays, Restart::Stopped, Restart::Killed] {
+                // 起動し直したあとの道は、どこを読めなくても同じ。
+                if broken == Broken::File || restart == Restart::Stays {
+                    results_wait(broken, fixed, restart).await;
+                }
             }
         }
     }
 }
 
-async fn results_wait(broken: Broken, removed: bool, restarts: bool) {
+async fn results_wait(broken: Broken, fixed: Fixed, restart: Restart) {
+    let case = format!("{broken:?} {fixed:?} {restart:?}");
     let dir = tempfile::tempdir().unwrap();
     let first = startable(dir.path());
     first.added("app", "me/app").await;
@@ -517,6 +541,9 @@ async fn results_wait(broken: Broken, removed: bool, restarts: bool) {
     } else {
         let mut bad = saved.clone();
         bad["projects"][0]["repos"] = json!("me/app");
+        if broken == Broken::Nameless {
+            bad["projects"][0]["id"] = json!(null);
+        }
         fs::write(&path, bad.to_string()).unwrap();
     }
 
@@ -526,30 +553,87 @@ async fn results_wait(broken: Broken, removed: bool, restarts: bool) {
     again.h.service.tick_coordinators();
     again.h.emit(vec![finished(&session, "t", true)]);
     again.put(&session, SessionState::Idle, None, None);
-    let wait = |deck: &Deck| {
+    let told = |deck: &Deck| {
         for _ in 0..4 {
             deck.h.advance(120);
             deck.h.service.tick_coordinators();
         }
+        heard(deck, "失敗しました")
     };
-    wait(&again);
-    assert_eq!(heard(&again, "失敗しました"), 0);
-    if restarts {
-        // 止めるときに、ためた知らせはデータベースへ移る。
-        again.h.service.shutdown();
+    assert_eq!(told(&again), 0, "{case}");
+    assert_eq!(hold(&again).await, Some(WaitHold::ProjectIdle), "{case}");
+    if restart != Restart::Stays {
+        if restart == Restart::Stopped {
+            again.h.service.shutdown();
+        }
         drop(again);
         again = startable(dir.path());
-        wait(&again);
-        assert_eq!(heard(&again, "失敗しました"), 0);
+        assert_eq!(told(&again), 0, "{case}");
     }
-    if removed {
-        saved["projects"][0]["removed_at"] = json!("2026-12-22T07:00:00Z");
+    // ファイルがなくなっただけでは、直ったと見なさない。
+    fs::remove_file(&path).unwrap();
+    again.h.service.poll_works().unwrap();
+    assert_eq!(told(&again), 0, "{case}");
+    assert_eq!(idle(&again).await, [], "{case}");
+    match fixed {
+        Fixed::Back => {}
+        Fixed::Removed => saved["projects"][0]["removed_at"] = json!("2026-12-22T07:00:00Z"),
+        Fixed::Gone => saved["projects"] = json!([]),
     }
     fs::write(&path, saved.to_string()).unwrap();
     again.h.service.poll_works().unwrap();
-    wait(&again);
-    assert_eq!(heard(&again, "失敗しました"), usize::from(!removed));
+    assert_eq!(told(&again), usize::from(fixed == Fixed::Back), "{case}");
     assert!(again.list().await.unused.is_empty());
+    let left = (fixed == Fixed::Gone).then_some(WaitHold::ProjectIdle);
+    assert_eq!(hold(&again).await, left, "{case}");
+    if fixed == Fixed::Gone {
+        assert_eq!(idle(&again).await.len(), 1, "{case}");
+        drop(again);
+        again = startable(dir.path());
+        assert_eq!(told(&again), 0, "{case}");
+        drop(again);
+        let setup = Setup {
+            config: vec![("p", "o/r"), ("app", "me/app")],
+            cloned: vec!["o/r", "me/app"],
+            ..Setup::default()
+        };
+        assert_eq!(told(&deck_with(dir.path(), setup)), 1, "{case}");
+    }
+}
+
+/// 企画 `app` の bot への順番待ちが、渡せないわけ。
+async fn hold(deck: &Deck) -> Option<WaitHold> {
+    let path = "/v2/coordinators/project-app/queue";
+    let request = request(Who::Screen, "GET", path, Body::empty());
+    read::<QueuedMessageList>(deck.h.raw(request).await)
+        .await
+        .hold
+}
+
+/// 動いている間に読めなくなった件は、ほかの企画を足して一覧を合わせ直したときから待ち、直すと戻る。
+#[tokio::test]
+async fn an_entry_broken_while_running_waits_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = startable(dir.path());
+    deck.added("app", "me/app").await;
+    deck.bot("app").await;
+    deck.refactor_in_todo().await;
+    let path = dir.path().join(FILE);
+    let mut saved = deck.file().unwrap();
+    let repos = saved["projects"][0]["repos"].take();
+    fs::write(&path, saved.to_string()).unwrap();
+    deck.added("more", "me/more").await;
+    let target = BindingTarget::Track(deck.track("app", 1).await.id);
+    let refused = deck.start(target, "by-hand").await;
+    let refused = error(refused, ApiErrorKind::Conflict).await.message;
+    assert!(refused.contains("読めない"), "{refused}");
+    assert_eq!(idle(&deck).await, []);
+    let mut saved = deck.file().unwrap();
+    saved["projects"][0]["repos"] = repos;
+    fs::write(&path, saved.to_string()).unwrap();
+    deck.h.service.poll_works().unwrap();
+    deck.h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts_of(&deck), 1);
 }
 
 /// 設定のファイルが勝った企画の PR の知らせは、同じ Issue に前の企画の Track が残っていても届く。前の企画の会話には送らない。

@@ -6,8 +6,8 @@ use std::borrow::Cow;
 
 use deck_api::{
     ApprovalMode, AttentionItem, AttentionStatus, Column, ContentBlock, DeckEvent, EventEnvelope,
-    GitHubItem, ProjectId, ProjectSummary, Rev, STEP_TOOLS, SaidKind, SourceStatus, StateSnapshot,
-    Timestamp, Track, TrackCard,
+    GitHubItem, IdleProject, ProjectId, ProjectSummary, Rev, STEP_TOOLS, SaidKind, SourceStatus,
+    StateSnapshot, Timestamp, Track, TrackCard,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -103,15 +103,15 @@ pub fn put_project(snapshot: &mut StateSnapshot, project: ProjectSummary) {
     upsert(&mut snapshot.projects, project, |a, b| a.id == b.id);
 }
 
-/// 設定のファイルから消したなどで使っていない企画（#2220）の、わけ。使っていれば `None`。
-pub fn idle_reason<'a>(snapshot: &'a StateSnapshot, id: &ProjectId) -> Option<&'a str> {
-    let idle = snapshot.idle_projects.iter().find(|p| p.project == *id);
-    idle.map(|p| p.reason.as_str())
+/// 設定のファイルから消したなどで使っていない企画（#2220）なら、そのわけ。
+pub fn idle<'a>(snapshot: &'a StateSnapshot, id: &ProjectId) -> Option<&'a IdleProject> {
+    let mut idle = snapshot.idle_projects.iter();
+    idle.find(|p| p.project == *id)
 }
 
 /// 企画の一覧で Active の側に並べるか。
 pub fn is_active(snapshot: &StateSnapshot, project: &ProjectSummary) -> bool {
-    project.active && idle_reason(snapshot, &project.id).is_none()
+    project.active && idle(snapshot, &project.id).is_none()
 }
 
 /// 取得元の状態を置き換える。最終取得の時刻だけが変わったときは出来事が来ないので、

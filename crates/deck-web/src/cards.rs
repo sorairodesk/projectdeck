@@ -2193,6 +2193,7 @@ mod tests {
         state.idle_projects = vec![deck_api::IdleProject {
             project: ProjectId("gone".into()),
             reason: "設定のファイルから消えています。".into(),
+            can_add_again: true,
         }];
         let board = board(&state);
         let ids = |cards: &[ProjectCard]| cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>();

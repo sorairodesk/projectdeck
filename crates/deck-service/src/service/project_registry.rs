@@ -215,6 +215,18 @@ impl ProjectRegistry {
         found.map(|item| item.reason.clone())
     }
 
+    /// 企画 `id` を使っているのか外したのかが分からないか。ID も読めない件があれば、ほかの件にも設定のファイルにも
+    /// ない企画は、その件かもしれない。
+    fn is_unsure(&self, id: &ProjectId) -> bool {
+        if self.is_in_use(id) {
+            return false;
+        }
+        let doubt = self.doubt();
+        let nameless = || doubt.entries.iter().any(String::is_empty);
+        doubt.covers(id)
+            || (nameless() && self.why_unused(id).is_none() && !self.removed().contains(id))
+    }
+
     fn doubt(&self) -> Doubt {
         self.doubt.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -474,6 +486,7 @@ impl Service {
             .filter(|id| !self.is_project_unknown(id))
             .map(|id| IdleProject {
                 project: id.clone(),
+                can_add_again: registry.why_unused(id).is_none(),
                 reason: match registry.why_unused(id) {
                     Some(why) => format!("使っていない企画なので、作業は始めません。{why}。"),
                     None => format!(
@@ -935,7 +948,14 @@ impl Service {
     /// `projects.json` か、その中の企画 `id` の件を読めず、使っているのか外したのかが、まだ分からないか。
     pub(crate) fn is_project_unknown(&self, id: &ProjectId) -> bool {
         let registry = self.project_registry.get();
-        registry.is_some_and(|r| r.doubt().covers(id) && !r.is_in_use(id))
+        registry.is_some_and(|r| r.is_unsure(id))
+    }
+
+    /// 企画 `id` を、外していないのに使っていないか。設定のファイルから消した企画、ほかの企画に替わった企画、
+    /// [`Self::is_project_unknown`] の企画。戻れば続きから動くので、bot への知らせは待たせておく。
+    pub(crate) fn is_project_idle(&self, id: &ProjectId) -> bool {
+        let registry = self.project_registry.get();
+        registry.is_some_and(|r| !r.is_in_use(id)) && !self.is_project_removed(id)
     }
 
     /// 読めなかった `projects.json` か、その中の件が直っていれば、一覧に合わせ、外す途中だった分と clone の用意を進める。
@@ -948,6 +968,10 @@ impl Service {
             return;
         }
         let adding = lock(&registry.adding);
+        // ファイルがなくなったのを、直ったと数えない（読むと空の一覧になる）。
+        if !registry.path.exists() {
+            return;
+        }
         let Ok(saved) = read(&registry.path) else {
             return;
         };
@@ -974,9 +998,6 @@ impl Service {
             registry.reread_ready(&entry.id, &repos);
         }
         self.settle_removed(&adding);
-        // 外した企画の分は上で捨てた。ほかの企画に替わっていた企画の分も、渡さない。
-        let _runtime = lock(&self.runtime);
-        self.drop_results_not_in_use();
     }
 
     /// `state` にある企画のうち、今使っていないもの。DB を見て動く定期の処理は、これを飛ばす。外した企画だけを見るのは、
