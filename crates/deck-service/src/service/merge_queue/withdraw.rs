@@ -556,6 +556,9 @@ impl Service {
     ///
     /// 印がないので、題を直すなどで `auto-merge.yml` が有効にし直すことがある。自動マージは、理由がある間は
     /// 見るたびに外す。キューのラベルを付けるのは人だけなので、同じ head について外すのは1度だけにする。
+    ///
+    /// 自動マージが有効になった PR は、[`Self::release_returned`] と同じく見届けを終える（変えるのは台帳の続きだけ）。
+    /// 残すと、そのあとで人が外した自動マージを、再開したあとに付け直す。
     pub(super) fn take_off_unfit(
         &self,
         queue: &MergeQueue,
@@ -591,6 +594,13 @@ impl Service {
         for pr in open {
             if config.agent_review && pr.auto_merge && withheld(queue, &state, config, pr, open) {
                 self.stop_merge(queue, config, &mut pr.clone(), None);
+            }
+        }
+        let watched = self.follow_ups(config, FollowUp::Release)?;
+        for pr in open.iter().filter(|pr| pr.auto_merge && !held(pr)) {
+            lock(&queue.released).remove(&(super::conflicts::repo_name(config), pr.number));
+            if watched.contains(&pr.number) {
+                self.bot_follow_up_done(&config.repo, pr.number, FollowUp::Release);
             }
         }
         Ok(())
@@ -752,7 +762,8 @@ impl Service {
     /// 自動マージを有効にする。もう merge できる PR には GitHub の自動マージを付けられない見込みなので、
     /// [`HELD_LABEL`] を付け外しして `auto-merge.yml` に任せる（`gh` はその場で merge する）。印がもう付いて
     /// いれば、外すだけにする。`let_go` なら、付けた印をあとで外すことを台帳に残す（[`FollowUp::LetGo`]）。
-    /// 外したあとは、キューの件なら [`Self::release_returned`] が見届ける（[`FollowUp::Release`]）。
+    /// 外したあとは、独立レビューのあるリポジトリのキューの件なら、[`Self::release_returned`] が見届ける
+    /// （[`FollowUp::Release`]）。
     pub(super) fn turn_on(
         &self,
         queue: &MergeQueue,
@@ -767,7 +778,7 @@ impl Service {
                 false => self.write_held(queue, config, pr, true, let_go),
             };
             return match added {
-                Tracked::Applied => self.write_held(queue, config, pr, false, true),
+                Tracked::Applied => self.write_held(queue, config, pr, false, config.agent_review),
                 other => other,
             };
         }
@@ -787,8 +798,8 @@ impl Service {
     /// リポジトリでは、衝突が直るまで印を外さない。印を外しても [`RELEASE_WAIT_SECS`] のあいだ有効に
     /// ならなければ（ワークフローの失敗など）、Deck が有効にする。それも断られたら、間隔を延ばしながら
     /// やり直す（[`Retry`]）。もう merge できる PR では、有効になるか merge されるまで、間隔を延ばしながら印を
-    /// 付け外しする。GitHub の失敗はログに出すだけにする。見届けている途中であることは台帳にも残し、
-    /// 再起動したら待ち始めからやり直す。
+    /// 付け外しする（独立レビューのないリポジトリでは1度だけ）。GitHub の失敗はログに出すだけにする。見届けて
+    /// いる途中であることは台帳にも残し、再起動したら待ち始めからやり直す。
     pub(super) fn release_returned(
         &self,
         queue: &MergeQueue,
@@ -921,7 +932,9 @@ impl Service {
             BranchState::Mergeable if released.is_some_and(|retry| !retry.may_nudge(now)) => again,
             _ => match self.turn_on(queue, config, pr, branch.state, false) {
                 // 頼めただけで、ワークフローが動いたかは分からない。
-                Tracked::Applied if branch.state == BranchState::Mergeable => {
+                Tracked::Applied
+                    if config.agent_review && branch.state == BranchState::Mergeable =>
+                {
                     Ok(Some(Retry::nudged(released, now)))
                 }
                 Tracked::Applied => Ok(None),
@@ -942,12 +955,13 @@ impl Service {
         queue: &MergeQueue,
         config: &QueueRepo,
         open: &[QueuePr],
+        unfinished: &[u32],
     ) -> Result<(), StoreError> {
         if !config.agent_review {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;
-        self.note_stuck(queue, config, &state, open);
+        self.note_stuck(queue, config, &state, open, unfinished);
         for pr in open
             .iter()
             .filter(|pr| pr.auto_merge && withheld(queue, &state, config, pr, open))
