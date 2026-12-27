@@ -800,6 +800,8 @@ pub(crate) fn status(state: &BotState, revision: i64, now: Timestamp) -> BotCont
         // 台帳から作る（`bot_status_of`）。
         withdrawn: Vec::new(),
         late_auto_merge: Vec::new(),
+        // マージキューの覚えから作る（`bot_status_of`）。
+        not_withdrawn: Vec::new(),
         external_work_ready,
         cancelled_unconfirmed: state.phase == BotPhase::Running && has_open,
         overlong: paused_long,

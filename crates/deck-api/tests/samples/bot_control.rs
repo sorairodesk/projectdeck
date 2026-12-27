@@ -88,6 +88,23 @@ fn status_paused() -> BotControlStatus {
             pr: 15,
             detail: "遅れて自動マージが入り得る".into(),
         }],
+        not_withdrawn: vec![
+            BotNotWithdrawnView {
+                repo: "example/project-deck".into(),
+                pr: Some(18),
+                detail: "GitHub の利用制限で外せず、自動マージは有効なまま".into(),
+                note: "検査が通ると merge される。確実に止めるには、GitHub で Draft に戻す".into(),
+                since: Some(at("2026-12-18T01:02:00Z")),
+            },
+            BotNotWithdrawnView {
+                repo: "example/other".into(),
+                pr: None,
+                detail: "キューの PR をまだ確かめていない".into(),
+                note: "ふつうは1分以内に確かめる。急ぐなら、止めたい PR を GitHub で Draft に戻す"
+                    .into(),
+                since: None,
+            },
+        ],
         external_work_ready: true,
         cancelled_unconfirmed: false,
         overlong: false,

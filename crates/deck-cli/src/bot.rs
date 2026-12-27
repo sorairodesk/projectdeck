@@ -305,6 +305,21 @@ pub fn bot_lines(status: &BotControlStatus, offset_secs: i32) -> Vec<String> {
         let names: Vec<String> = handoffs.iter().map(|s| s.label()).collect();
         lines.push(format!("外に引き渡している範囲：{}", names.join("、")));
     }
+    if !status.not_withdrawn.is_empty() {
+        lines.push(format!(
+            "merge を止められていないかもしれない PR（{} 件）",
+            status.not_withdrawn.len()
+        ));
+        for left in &status.not_withdrawn {
+            let pr = left.pr.map(|pr| format!("#{pr}")).unwrap_or_default();
+            let since = left
+                .since
+                .map(|at| format!("（{} から）", short(at, offset_secs)))
+                .unwrap_or_default();
+            lines.push(format!("  - {}{pr} {}{since}", left.repo, left.detail));
+            lines.push(format!("    {}", left.note));
+        }
+    }
     if !status.withdrawn.is_empty() {
         lines.push(format!(
             "停止中に外したもの（{} 件）",
@@ -330,7 +345,8 @@ mod tests {
     use std::cell::RefCell;
 
     use deck_api::{
-        ApiError, BotClosingView, BotHandoffMode, BotHandoffView, BotScope, BotScopeKind, Timestamp,
+        ApiError, BotClosingView, BotHandoffMode, BotHandoffView, BotNotWithdrawnView, BotScope,
+        BotScopeKind, Timestamp,
     };
 
     use super::*;
@@ -357,6 +373,7 @@ mod tests {
             prior_boots: None,
             withdrawn: vec![],
             late_auto_merge: vec![],
+            not_withdrawn: vec![],
             external_work_ready: false,
             cancelled_unconfirmed: false,
             overlong: false,
@@ -621,5 +638,29 @@ mod tests {
         let lines = bot_lines(&held, JST).join("\n");
         assert!(lines.contains("残っている保護（1 件）"), "{lines}");
         assert!(lines.contains("deck-cli bot release item-1"), "{lines}");
+    }
+    #[test]
+    fn the_lines_tell_which_prs_may_still_be_merged() {
+        let mut paused = status(BotPhase::Paused, 3);
+        paused.note = None;
+        let left = |pr, since| BotNotWithdrawnView {
+            repo: "example/a".into(),
+            pr,
+            detail: "外せていない".into(),
+            note: "Draft に戻す".into(),
+            since,
+        };
+        let since = Timestamp::from_unix_secs(1_797_087_600);
+        paused.not_withdrawn = vec![left(None, None), left(Some(7), since)];
+        assert_eq!(
+            bot_lines(&paused, 9 * 3600)[3..],
+            [
+                "merge を止められていないかもしれない PR（2 件）",
+                "  - example/a 外せていない",
+                "    Draft に戻す",
+                "  - example/a#7 外せていない（12/13 00:00 から）",
+                "    Draft に戻す",
+            ]
+        );
     }
 }

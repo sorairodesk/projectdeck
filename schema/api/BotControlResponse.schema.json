@@ -96,6 +96,13 @@
           },
           "type": "array"
         },
+        "not_withdrawn": {
+          "description": "停止中・保護中に、merge を止められていないかもしれない PR。",
+          "items": {
+            "$ref": "#/$defs/BotNotWithdrawnView"
+          },
+          "type": "array"
+        },
         "note": {
           "type": [
             "string",
@@ -264,6 +271,49 @@
         "repo",
         "pr",
         "detail"
+      ],
+      "type": "object"
+    },
+    "BotNotWithdrawnView": {
+      "description": "停止中・保護中に、merge を止められていないかもしれない PR。GitHub の利用制限などで、キューの PR を確かめられないか、\n外す操作を断られたときに出し、30秒ごとの見直しで片付けば消える。停止済みになるのは妨げない。",
+      "properties": {
+        "detail": {
+          "description": "何が済んでいないかと、そのわけ。",
+          "type": "string"
+        },
+        "note": {
+          "description": "起き得ることと、確実に止める手段。",
+          "type": "string"
+        },
+        "pr": {
+          "description": "PR の一覧を確かめられていなければ付かない（リポジトリの全体のこと）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repo": {
+          "description": "`owner/name`。",
+          "type": "string"
+        },
+        "since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いつから済んでいないか。止めたか起動したあとの、最初の見直しの前なら付かない。"
+        }
+      },
+      "required": [
+        "repo",
+        "detail",
+        "note"
       ],
       "type": "object"
     },

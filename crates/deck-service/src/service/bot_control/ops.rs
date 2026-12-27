@@ -767,8 +767,8 @@ impl Service {
         Ok(self.bot_status_of(&state, revision))
     }
 
-    /// 制御状態に、台帳から作る表示（停止中に外したもの、遅れて自動マージが入り得る PR）を足す。台帳を読めない
-    /// ときも、停止の操作は止めず、読めないことを出す。
+    /// 制御状態に、台帳から作る表示（停止中に外したもの、遅れて自動マージが入り得る PR）と、マージキューがまだ
+    /// 外せていない PR を足す。台帳を読めないときも、停止の操作は止めず、読めないことを出す。
     pub(super) fn bot_status_of(&self, state: &BotState, revision: i64) -> BotControlStatus {
         self.bot_status_with(state, revision, &[])
     }
@@ -792,6 +792,16 @@ impl Service {
             }
             Err(_) => status.conditions.push("ledger_unreadable".into()),
         }
+        // 引き渡したリポジトリには外す操作を送らないので、出さない。
+        status.not_withdrawn = self.queue_not_withdrawn(state.generation, |repo| {
+            let repo = scope::repo_all(&format!("{}/{}", repo.owner, repo.name));
+            let over = || {
+                let active = state.exclusions.iter().filter(|e| e.active);
+                active.filter(|e| scope::conflicts(&e.scope, &repo))
+            };
+            (state.phase != BotPhase::Running || over().next().is_some())
+                && over().all(|e| e.source != ExclusionSource::Handoff)
+        });
         self.bot_show_runs(&mut status, state);
         status
     }
