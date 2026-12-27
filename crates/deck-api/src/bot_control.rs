@@ -266,6 +266,32 @@ pub struct BotLateAutoMergeView {
     pub detail: String,
 }
 
+/// 停止中・保護中に、merge を止められていないかもしれない PR。GitHub の利用制限などで、キューの PR を確かめられないか、
+/// 外す操作を断られたか、その結果を待っているときに出し、30秒ごとの見直しで片付けば消える。停止済みになるのは妨げない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotNotWithdrawnView {
+    /// `owner/name`。
+    pub repo: String,
+    /// PR の一覧を確かめられていなければ付かない（リポジトリの全体のこと）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u32>,
+    /// 何が済んでいないかと、そのわけ。
+    pub detail: String,
+    /// 起き得ることと、確実に止める手段。
+    pub note: String,
+    /// いつから済んでいないか。見直しを始めたところで、これから確かめるだけなら付かない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+}
+
+impl BotNotWithdrawnView {
+    /// 見直しを始めたところで、最初の見直しがまだなだけか。何も失敗していない。
+    pub fn not_checked_yet(&self) -> bool {
+        self.since.is_none()
+    }
+}
+
 /// 過去の起動の確認。停止の途中・停止済みのときだけ付く。残っている・確かめられない起動は `unresolved` に出る。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -320,6 +346,9 @@ pub struct BotControlStatus {
     /// 遅れて自動マージが入り得る PR。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub late_auto_merge: Vec<BotLateAutoMergeView>,
+    /// 停止中・保護中に、merge を止められていないかもしれない PR。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_withdrawn: Vec<BotNotWithdrawnView>,
     /// 「外部作業開始可」。`Paused` で `registered` の引き渡しが `active` のときだけ真。
     pub external_work_ready: bool,
     /// 停止取消済みで、対象は未確認（Running でも外部作業可と表示しない）。
@@ -373,3 +402,25 @@ pub const BOT_PAUSE_OVERLONG_SECS: i64 = 24 * 60 * 60;
 
 /// `/v2/bot-control` での [`crate::SCREEN_HEADER`] の値。
 pub const BOT_CONTROL_SCREEN: &str = "bot-control";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 前の版の応答には `not_withdrawn` がない。前の版の画面が困らないように、ないときは欄も書かない。
+    #[test]
+    fn a_status_without_the_prs_that_may_still_be_merged_is_read_and_written_back() {
+        let old = serde_json::json!({
+            "phase": "paused",
+            "revision": 4,
+            "generation": 2,
+            "external_work_ready": false,
+            "cancelled_unconfirmed": false,
+            "overlong": false,
+            "checked_at": "2026-12-18T01:05:00Z",
+        });
+        let status: BotControlStatus = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(status.not_withdrawn, []);
+        assert_eq!(serde_json::to_value(&status).unwrap(), old);
+    }
+}

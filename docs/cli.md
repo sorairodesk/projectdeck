@@ -371,7 +371,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `mcp-calls` | `McpCallPage`（`calls` は期間と企画で絞ったもの、`next_before` は持たない） | `calls`（`at`・`server`・`caller`・`tool`・`arguments`・`failed`・`error`・`duration_ms`）・`has_more`・`kept_since` |
 | `overnight`・`overnight on`・`overnight off` | `OvernightMode` | `active`・`last`（どちらも `since`・`until`） |
 | `overnight summary` | `OvernightSummary` | `night`・`waiting`・`decided`・`undo`・`declined`・`timed_out`・`notices` |
-| `bot` の全部 | `BotControlStatus`（書いたときは、そのあとの状態） | `phase`・`revision`・`generation`・`note`・`origin`・`actor`・`since`・`unresolved`・`exclusions`・`conditions`・`withdrawn`・`late_auto_merge`・`checked_at` |
+| `bot` の全部 | `BotControlStatus`（書いたときは、そのあとの状態） | `phase`・`revision`・`generation`・`note`・`origin`・`actor`・`since`・`unresolved`・`exclusions`・`conditions`・`withdrawn`・`late_auto_merge`・`not_withdrawn`・`checked_at` |
 | `hosts` | `HostCapacityList` | `generated_at`・`hosts`（`host`・`name`・`service`・`reachable`・`cpu`・`disk`・`work_sessions`・`runner`・`error`）・`projects` |
 | `hosts status` | `HostStatus`（`--jobs` で切らない） | `cpu`・`memory`・`gpus`・`disks`・`jobs`・`live_processes`・`max_live_processes`・`claude_usage` |
 | `notify`・`notify on`/`off`/`set`/`reset` | `NotificationSettings` | `enabled`・`server`・`topic`・`uses_token`・`detail`・`click`・`delay_secs`・`renotify_after_minutes`・`renotify_max`・`changed_on_screen`・`last` |

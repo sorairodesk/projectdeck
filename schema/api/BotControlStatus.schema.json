@@ -122,6 +122,49 @@
       ],
       "type": "object"
     },
+    "BotNotWithdrawnView": {
+      "description": "停止中・保護中に、merge を止められていないかもしれない PR。GitHub の利用制限などで、キューの PR を確かめられないか、\n外す操作を断られたか、その結果を待っているときに出し、30秒ごとの見直しで片付けば消える。停止済みになるのは妨げない。",
+      "properties": {
+        "detail": {
+          "description": "何が済んでいないかと、そのわけ。",
+          "type": "string"
+        },
+        "note": {
+          "description": "起き得ることと、確実に止める手段。",
+          "type": "string"
+        },
+        "pr": {
+          "description": "PR の一覧を確かめられていなければ付かない（リポジトリの全体のこと）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "repo": {
+          "description": "`owner/name`。",
+          "type": "string"
+        },
+        "since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いつから済んでいないか。見直しを始めたところで、これから確かめるだけなら付かない。"
+        }
+      },
+      "required": [
+        "repo",
+        "detail",
+        "note"
+      ],
+      "type": "object"
+    },
     "BotPhase": {
       "description": "停止の4状態。`Pausing` は新規を遮断して排出している途中で、外部作業はまだ始められない。",
       "enum": [
@@ -391,6 +434,13 @@
       "description": "遅れて自動マージが入り得る PR。",
       "items": {
         "$ref": "#/$defs/BotLateAutoMergeView"
+      },
+      "type": "array"
+    },
+    "not_withdrawn": {
+      "description": "停止中・保護中に、merge を止められていないかもしれない PR。",
+      "items": {
+        "$ref": "#/$defs/BotNotWithdrawnView"
       },
       "type": "array"
     },

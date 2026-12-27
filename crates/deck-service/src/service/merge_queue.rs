@@ -176,6 +176,8 @@ pub struct MergeQueue {
     /// 引き戻したあとキューに戻し、自動マージが有効になるのを待っている PR（リポジトリと番号）の、head と待つ
     /// 覚え（[`withdraw`]）。
     released: Mutex<HashMap<(String, u32), (String, withdraw::Retry)>>,
+    /// Ready にするのを断られた PR（リポジトリと番号）の、head と頼み直す間隔の覚え（#2208）。
+    ready_refused: Mutex<HashMap<(String, u32), (String, withdraw::Retry)>>,
     /// 独立レビューが終わらずに止まっている PR の一覧（[`stuck`]）。
     stuck: Mutex<stuck::StuckLists>,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
@@ -208,6 +210,7 @@ impl MergeQueue {
             take_offs: Default::default(),
             permit: Default::default(),
             released: Default::default(),
+            ready_refused: Default::default(),
             stuck: Default::default(),
             test_ideas: Default::default(),
             second_review: None,
@@ -1085,5 +1088,6 @@ mod test_ideas;
 mod test_map;
 mod withdraw;
 pub(super) use review::{card_badge as review_badge, visible_reviews};
+pub(super) use take_off::NotWithdrawn;
 #[cfg(test)]
 mod tests;

@@ -1412,16 +1412,36 @@ impl Service {
                 Err(_) => return Ok(()),
             };
             if !ready {
+                // 断られている間（GitHub の利用制限、権限がない）は、見直しのたびに頼み直さず、間隔を延ばす。
+                // ほかの PR は、そのあいだも進める。
+                let key = (super::conflicts::repo_name(config), pr.number);
+                let before = lock(&queue.ready_refused)
+                    .get(&key)
+                    .filter(|(head, _)| *head == pr.head_sha)
+                    .map(|(_, retry)| *retry);
+                if before.is_some_and(|retry| !retry.may_ask(now)) {
+                    return Ok(());
+                }
                 let Ok(ticket) = self.bot_issue_begin(&target) else {
                     return Ok(());
                 };
                 match queue.github.mark_ready(&config.repo, pr.number) {
                     Ok(()) => {
+                        lock(&queue.ready_refused).remove(&key);
                         self.bot_issue_finish(&ticket, super::bot_control::IssueResult::Applied);
                         self.bot_issue_settle(&ticket);
                     }
                     Err(error) => {
                         self.bot_issue_finish(&ticket, super::bot_control::IssueResult::of(&error));
+                        if matches!(error, SourceError::Refused(_)) {
+                            eprintln!(
+                                "deck-service: {}#{} を Ready にするのを断られた: {error}",
+                                key.0, key.1
+                            );
+                            let retry = super::withdraw::Retry::refused(before, now);
+                            lock(&queue.ready_refused).insert(key, (pr.head_sha.clone(), retry));
+                            return Ok(());
+                        }
                         return Err(error.into());
                     }
                 }

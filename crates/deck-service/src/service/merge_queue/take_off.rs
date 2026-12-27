@@ -13,12 +13,19 @@
 //!
 //! merge 先が変わった件では、同じ件と同じ新しい merge 先につき、外すのは1度だけ（[`Service::label_settled`]）。利用者が新しい merge 先の
 //! つもりで付け直したラベルを、外し続けないため。判定は台帳で行うので、再起動しても同じ。
+//!
+//! 一覧を読めない、外すのを断られたなどで済まなかったことは、済むまで覚えて停止の状態に出す
+//! （[`Service::queue_not_withdrawn`]）。覚えはメモリだけに持つので、再起動のあとは、最初の見直しが済むまで
+//! 「まだ確かめていない」になる。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use deck_api::BotNotWithdrawnView;
 use deck_sources::{AutoMerge, BranchState, QueuePr};
 
 use super::super::bot_control::{Tracked, Withdraw, WriteTarget};
+use super::catch_up::rate_limited;
+use super::conflicts::repo_name;
 use super::*;
 
 /// 一覧にない件を読み直す間隔。GitHub の利用枠は、同じアカウントの `gh` と共有なので抑える。
@@ -37,6 +44,155 @@ pub(super) struct TakeOffs {
     auto_merge: HashMap<(String, u32), Timestamp>,
     /// 外す前からラベルがなかった（件, merge 先）。あとで付いたラベルは利用者のものなので、外さない。
     unlabelled: HashSet<(MergeQueueEntryId, String)>,
+    /// リポジトリごとの、最後の見直しで済まなかったこと。この世代でまだ見直していなければ、ない。
+    left: HashMap<String, Round>,
+    /// 今の見直しで済まなかったこと。見直しの外では `None`。
+    round: Option<Round>,
+}
+
+/// 1回の見直しで済まなかったこと。鍵は PR の番号で、PR の一覧を確かめられなかったことは `None`。
+type Round = BTreeMap<Option<u32>, Left>;
+
+/// 済まなかったこと1件。自動マージもラベルも外し残していなければ、読めなかった。
+#[derive(Debug, Clone)]
+struct Left {
+    since: Timestamp,
+    /// 何のせいか（[`cause`]）。前に送った操作の結果を待っているだけなら `None`。
+    why: Option<String>,
+    auto_merge: bool,
+    label: bool,
+    draft: bool,
+}
+
+impl Left {
+    fn new(since: Timestamp, why: Option<String>) -> Self {
+        Self {
+            since,
+            why,
+            auto_merge: false,
+            label: false,
+            draft: false,
+        }
+    }
+
+    fn view(&self, repo: &str, pr: Option<u32>) -> BotNotWithdrawnView {
+        let still_on = match (self.auto_merge, self.label) {
+            (true, true) => "自動マージは有効なままで、キューのラベルも残っている",
+            (true, false) => "自動マージは有効なまま",
+            (false, _) => "キューのラベルが残っている",
+        };
+        let detail = match &self.why {
+            None => format!("外す操作の結果を待っていて、最後に見たときは、{still_on}"),
+            Some(why) if pr.is_none() => format!("{why}で、キューの PR を確かめられない"),
+            Some(why) if self.auto_merge || self.label => format!("{why}で外せず、{still_on}"),
+            Some(why) => format!("{why}で、今の様子を確かめられない"),
+        };
+        let risk = match pr {
+            None => "引き戻すはずの PR が merge されることがある",
+            Some(_) if self.auto_merge => "検査が通ると merge されることがある",
+            Some(_) => "merge されることがある",
+        };
+        let note = match self.draft {
+            true => "Draft の間は merge されない。外せるまで、Ready に戻さない".into(),
+            false => format!("{risk}。確実に止めるには、GitHub で Draft に戻す"),
+        };
+        BotNotWithdrawnView {
+            repo: repo.into(),
+            pr,
+            detail,
+            note,
+            since: Some(self.since),
+        }
+    }
+}
+
+/// 止めているリポジトリの、merge を止められたと確かめられていないもの。
+pub(in crate::service) struct NotWithdrawn {
+    pub view: BotNotWithdrawnView,
+    /// 外す操作が済んでいないもの：自動マージと、キューのラベル。
+    pub auto_merge: bool,
+    pub label: bool,
+}
+
+/// GitHub の失敗 `why` を、見せる文にする。GraphQL の利用制限には HTTP の番号が付かない。
+fn cause(why: &str) -> String {
+    let graphql = !why.contains("HTTP ") && why.to_ascii_lowercase().contains("rate limit");
+    match rate_limited(why) || graphql {
+        true => "GitHub の利用制限".into(),
+        false => format!("GitHub のエラー（{why}）"),
+    }
+}
+
+impl TakeOffs {
+    /// 外す操作 `what` の結果を、今の見直しに入れる。
+    fn note_write(
+        &mut self,
+        repo: &str,
+        pr: &QueuePr,
+        what: Withdraw<'_>,
+        result: &Tracked,
+        now: Timestamp,
+    ) {
+        let Some(round) = &mut self.round else {
+            return;
+        };
+        let number = Some(pr.number);
+        let auto_merge = matches!(what, Withdraw::AutoMergeOff);
+        let why = match result {
+            Tracked::NotSent(why) | Tracked::Unreached(why) => Some(cause(why)),
+            // 前の送信の結果を待つ間は送り直さない。`pr` は今読んだ様子なので、まだ外れていない。送り直しを
+            // 断られていれば、そのわけを残す。
+            Tracked::Held => {
+                let before = self.left.get(repo).and_then(|round| round.get(&number));
+                before
+                    .filter(|b| if auto_merge { b.auto_merge } else { b.label })
+                    .and_then(|b| b.why.clone())
+            }
+            // 外れていれば、次の見直しで消える。
+            Tracked::Indeterminate(_) => None,
+            Tracked::Applied | Tracked::Accepted => return,
+        };
+        let left = round.entry(number).or_insert_with(|| Left::new(now, why));
+        left.auto_merge |= auto_merge;
+        left.label |= !auto_merge;
+        left.draft = pr.state == PrState::Draft;
+    }
+
+    /// 今の見直しで、`number` を読めなかった。
+    fn note_unread(&mut self, number: u32, why: &str, now: Timestamp) {
+        if let Some(round) = &mut self.round {
+            let left = round.entry(Some(number));
+            left.or_insert_with(|| Left::new(now, Some(cause(why))));
+        }
+    }
+
+    /// 今の見直しでは、`number` をまだ読み直さない。前に済まなかったことは残す。
+    fn keep_left(&mut self, repo: &str, number: u32) {
+        let before = self.left.get(repo).and_then(|r| r.get(&Some(number)));
+        if let (Some(before), Some(round)) = (before, &mut self.round) {
+            let left = round.entry(Some(number));
+            left.or_insert_with(|| before.clone());
+        }
+    }
+
+    /// 見直しを終える。`failed` は、途中で終わったわけ。前から続いていることは、始まりの時刻を引き継ぐ。
+    fn finish_round(&mut self, repo: String, failed: Option<String>, now: Timestamp) {
+        let mut round = self.round.take().unwrap_or_default();
+        let before = self.left.remove(&repo).unwrap_or_default();
+        if let Some(why) = failed {
+            round.insert(None, Left::new(now, Some(why)));
+            // 片付いたかを確かめられていないので、前に分かった PR も残す。
+            for (pr, left) in &before {
+                round.entry(*pr).or_insert_with(|| left.clone());
+            }
+        }
+        for (pr, left) in &mut round {
+            if let Some(before) = before.get(pr) {
+                left.since = before.since;
+            }
+        }
+        self.left.insert(repo, round);
+    }
 }
 
 impl Service {
@@ -67,7 +223,48 @@ impl Service {
             }
         });
         log_write(config, pr.number, "外す操作", &result);
+        let now = self.clock.now();
+        lock(&queue.take_offs).note_write(&repo_name(config), pr, what, &result, now);
         result
+    }
+
+    /// 止めている（`fenced`）リポジトリで、merge を止められたと確かめられていないもの。`generation` は今の世代。
+    /// 停止の操作の途中でも呼ばれるので、`queue_lock` は取らない。
+    pub(in crate::service) fn queue_not_withdrawn(
+        &self,
+        generation: u64,
+        fenced: impl Fn(&RepoRef) -> bool,
+    ) -> Vec<NotWithdrawn> {
+        let Some(queue) = self.merge_queue.get() else {
+            return Vec::new();
+        };
+        let memory = lock(&queue.take_offs);
+        let mut views = Vec::new();
+        for config in queue.repos.iter().filter(|config| fenced(&config.repo)) {
+            let repo = repo_name(config);
+            match memory.left.get(&repo) {
+                Some(round) if memory.generation == Some(generation) => {
+                    views.extend(round.iter().map(|(pr, left)| NotWithdrawn {
+                        view: left.view(&repo, *pr),
+                        auto_merge: left.auto_merge,
+                        label: left.label,
+                    }));
+                }
+                _ => views.push(NotWithdrawn {
+                    view: BotNotWithdrawnView {
+                        repo,
+                        pr: None,
+                        detail: "見直しを始めたところで、まだ PR を確かめていない".into(),
+                        note: "次の見直し（30秒ごと）で確かめる。急ぐなら、止めたい PR を GitHub で Draft に戻す"
+                            .into(),
+                        since: None,
+                    },
+                    auto_merge: false,
+                    label: false,
+                }),
+            }
+        }
+        views
     }
 
     /// merge 先が変わった件 `entry` のキューのラベルを外し、もう触らなくてよくなったら `true`。
@@ -116,8 +313,8 @@ impl Service {
         }
     }
 
-    /// 停止中（途中と、再開の途中を含む）と保護中のリポジトリで、外す操作だけを行う。GitHub の失敗はログに
-    /// 出し、間をあけて見直す。
+    /// 停止中（途中と、再開の途中を含む）と保護中のリポジトリで、外す操作だけを行う。GitHub の失敗はログと停止の
+    /// 状態に出し、間をあけて見直す。
     pub(super) fn take_off_only(
         &self,
         queue: &MergeQueue,
@@ -135,8 +332,27 @@ impl Service {
                 memory.generation = generation;
                 memory.read.clear();
                 memory.auto_merge.clear();
+                memory.left.clear();
             }
+            memory.round = Some(Round::new());
         }
+        let result = self.take_off_round(queue, config, open, now);
+        let failed = result.as_ref().err().map(|error| match error {
+            QueueError::Source(error) => cause(&error.to_string()),
+            QueueError::Store(error) => format!("Deck の保存先のエラー（{error}）"),
+        });
+        lock(&queue.take_offs).finish_round(repo_name(config), failed, now);
+        result
+    }
+
+    /// [`Self::take_off_only`] の1回の見直し。
+    fn take_off_round(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        open: &mut OpenList<'_>,
+        now: Timestamp,
+    ) -> Result<(), QueueError> {
         let due = |at: Option<&Timestamp>| {
             at.is_none_or(|at| now.unix_secs() - at.unix_secs() >= REREAD_SECS)
         };
@@ -156,14 +372,15 @@ impl Service {
         let open = open.read()?;
         self.take_off_unfit(queue, config, open)?;
         for entry in waiting {
-            if !due(lock(&queue.take_offs).read.get(&entry.id)) {
-                continue;
-            }
             let number = entry.pr.number().0;
             if open
                 .iter()
                 .any(|pr| pr.number == number && pr.base == entry.base)
             {
+                continue;
+            }
+            if !due(lock(&queue.take_offs).read.get(&entry.id)) {
+                lock(&queue.take_offs).keep_left(&repo_name(config), number);
                 continue;
             }
             lock(&queue.take_offs).read.insert(entry.id.clone(), now);
@@ -174,6 +391,7 @@ impl Service {
                         "deck-service: 停止中の見直しで {}/{}#{number} を読めない: {error}",
                         config.repo.owner, config.repo.name
                     );
+                    lock(&queue.take_offs).note_unread(number, &error.to_string(), now);
                     continue;
                 }
             };

@@ -711,6 +711,10 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
             if repo.fail_ready.contains(&number) {
                 return Err(SourceError::Failed("Ready にできない".into()));
             }
+            // 断られた分は、反映されない。
+            if let Some(error @ SourceError::Refused(_)) = &repo.ready_error {
+                return Err(error.clone());
+            }
             let pr = fake_pr(repo, number)?;
             if pr.state == deck_api::PrState::Draft {
                 pr.state = deck_api::PrState::Open;

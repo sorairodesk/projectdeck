@@ -660,6 +660,7 @@ mod tests {
             prior_boots: None,
             withdrawn: vec![],
             late_auto_merge: vec![],
+            not_withdrawn: vec![],
             external_work_ready: false,
             cancelled_unconfirmed: false,
             overlong: false,

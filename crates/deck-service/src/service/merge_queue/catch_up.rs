@@ -86,7 +86,7 @@ enum Scan {
 }
 
 /// 断られた文 `why` が、GitHub の利用制限か。403 は権限の断りにも使われるので、文でも見分ける。
-fn rate_limited(why: &str) -> bool {
+pub(super) fn rate_limited(why: &str) -> bool {
     let text = why.to_ascii_lowercase();
     let limit = text.contains("rate limit") || text.contains("abuse detection");
     why.contains("HTTP 429") || (why.contains("HTTP 403") && limit)

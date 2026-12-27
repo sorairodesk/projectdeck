@@ -221,6 +221,12 @@ pub(crate) fn write_failure(output: &CommandOutput, what: &str) -> SourceError {
         return SourceError::Unauthorized(message);
     }
     match http_status(&output.stderr) {
+        // 短い間の使いすぎは、HTTP 200 の応答で断られることもある。
+        None | Some(200)
+            if graphql_errors(&output.stdout).is_empty() && rate_limit_said(&output.stderr) =>
+        {
+            SourceError::Refused(message)
+        }
         Some(408) => SourceError::Failed(message),
         Some(400..=499) => SourceError::Refused(message),
         Some(_) => SourceError::Failed(message),
@@ -245,20 +251,42 @@ pub(crate) fn http_status(stderr: &str) -> Option<u16> {
     stderr[at + 5..].get(..3)?.parse().ok()
 }
 
-/// GraphQL の応答が、反映されないと分かる種類（権限・対象なし・条件の不成立）のエラーだけか。
+/// GitHub が利用制限で断ったときの文か（1時間の上限と、短い間の使いすぎ）。GraphQL では、HTTP の番号が付かないか 200 になる。
+/// GitHub は要求を受け付ける前に断るので、書き込みは反映されない。`rate limit` と書いてあるだけの文は含めない。
+fn rate_limit_said(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "rate limit exceeded",
+        "rate limit already exceeded",
+        "exceeded a secondary rate limit",
+    ]
+    .iter()
+    .any(|said| text.contains(said))
+}
+
+fn graphql_errors(body: &str) -> Vec<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|reply| reply["errors"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// GraphQL の応答が、反映されないと分かる種類（権限・対象なし・条件の不成立・利用制限）のエラーだけか。
 pub(crate) fn graphql_refused(body: &str) -> bool {
-    let Ok(reply) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
     let known = |error: &serde_json::Value| {
         matches!(
             error["type"].as_str(),
-            Some("FORBIDDEN" | "INSUFFICIENT_SCOPES" | "NOT_FOUND" | "UNPROCESSABLE")
-        )
+            Some(
+                "FORBIDDEN"
+                    | "INSUFFICIENT_SCOPES"
+                    | "NOT_FOUND"
+                    | "UNPROCESSABLE"
+                    | "RATE_LIMITED"
+            )
+        ) || error["message"].as_str().is_some_and(rate_limit_said)
     };
-    reply["errors"]
-        .as_array()
-        .is_some_and(|errors| !errors.is_empty() && errors.iter().all(known))
+    let errors = graphql_errors(body);
+    !errors.is_empty() && errors.iter().all(known)
 }
 
 #[cfg(test)]

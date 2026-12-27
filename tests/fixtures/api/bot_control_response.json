@@ -39,6 +39,20 @@
         "repo": "example/project-deck"
       }
     ],
+    "not_withdrawn": [
+      {
+        "detail": "GitHub の利用制限で外せず、自動マージは有効なまま",
+        "note": "検査が通ると merge される。確実に止めるには、GitHub で Draft に戻す",
+        "pr": 18,
+        "repo": "example/project-deck",
+        "since": "2026-12-18T01:02:00Z"
+      },
+      {
+        "detail": "見直しを始めたところで、まだ PR を確かめていない",
+        "note": "次の見直し（30秒ごと）で確かめる。急ぐなら、止めたい PR を GitHub で Draft に戻す",
+        "repo": "example/other"
+      }
+    ],
     "note": "別のエージェントで repo を直す",
     "origin": "web",
     "overlong": false,
