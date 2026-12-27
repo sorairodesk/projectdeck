@@ -1,0 +1,302 @@
+//! 件数の多いリポジトリの取得。一覧をページごとに返す偽の GitHub で確かめる。
+
+use std::collections::BTreeMap;
+
+use super::*;
+
+/// 偽の GitHub。`gh` の引数を読んで、更新の新しい順に100件ずつ返す。続きの位置は、返した最後の件の更新時刻と番号。
+#[derive(Default)]
+struct GitHub {
+    issues: Mutex<BTreeMap<u32, serde_json::Value>>,
+    prs: Mutex<BTreeMap<u32, serde_json::Value>>,
+    /// board の項目の数（番号 1 から、Status は Todo）。
+    board: u32,
+    /// 呼ばれた操作（`issues`・`prs`・`board`・`ci`・`rate`）と、続きのページか。
+    calls: Mutex<Vec<(&'static str, bool)>>,
+    /// 失敗にする操作と、その前に成功させる回数。
+    fail: Mutex<Option<(&'static str, usize)>>,
+}
+
+/// 2026-12-01 の `minute` 分後。
+fn time(minute: u32) -> String {
+    Timestamp::from_unix_secs(1_796_083_200 + i64::from(minute) * 60)
+        .unwrap()
+        .to_string()
+}
+
+fn at(mut value: serde_json::Value, minute: u32) -> serde_json::Value {
+    value["updatedAt"] = serde_json::json!(time(minute));
+    value
+}
+
+impl GitHub {
+    /// 番号が大きいほど新しく更新された、`count` 件ずつの Issue と PR。Issue は 100 件に1つだけ開いていて、PR #n は
+    /// Issue #n を閉じる。
+    fn with(count: u32) -> Self {
+        let state = |n: u32| {
+            if n.is_multiple_of(100) {
+                "OPEN"
+            } else {
+                "CLOSED"
+            }
+        };
+        Self {
+            issues: Mutex::new(
+                (1..=count)
+                    .map(|n| (n, at(issue(n, state(n), &[]), n)))
+                    .collect(),
+            ),
+            prs: Mutex::new(
+                (1..=count)
+                    .map(|n| (n, at(pr(n, "MERGED", false, "", &[n]), n)))
+                    .collect(),
+            ),
+            board: count,
+            ..Self::default()
+        }
+    }
+
+    fn put_issue(&self, number: u32, state: &str, minute: u32) {
+        let value = at(issue(number, state, &[]), minute);
+        self.issues.lock().unwrap().insert(number, value);
+    }
+
+    /// 前に呼んだあとの、操作ごとの回数。
+    fn counts(&self) -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for (kind, _) in std::mem::take(&mut *self.calls.lock().unwrap()) {
+            *counts.entry(kind).or_default() += 1;
+        }
+        counts
+    }
+
+    fn page_of(items: &BTreeMap<u32, serde_json::Value>, after: Option<&str>) -> String {
+        let key = |value: &serde_json::Value| {
+            let number = value["number"].as_u64().unwrap();
+            format!("{}|{number:08}", value["updatedAt"].as_str().unwrap())
+        };
+        let mut rest: Vec<_> = items
+            .values()
+            .filter(|value| after.is_none_or(|after| key(value).as_str() < after))
+            .collect();
+        rest.sort_by_key(|value| std::cmp::Reverse(key(value)));
+        let more = rest.len() > 100;
+        rest.truncate(100);
+        let next = rest.last().filter(|_| more).map(|value| key(value));
+        page(rest.into_iter().cloned().collect(), next.as_deref())
+    }
+
+    fn board_page(&self, after: Option<&str>) -> String {
+        let start: u32 = after.map_or(0, |after| after.parse().unwrap());
+        let end = (start + 100).min(self.board);
+        let nodes: Vec<_> = (start + 1..=end)
+            .map(|n| {
+                serde_json::json!({
+                    "content": {"url": format!("https://github.com/o/r/issues/{n}")},
+                    "fieldValueByName": {"name": "Todo"},
+                })
+            })
+            .collect();
+        serde_json::json!({"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": nodes,
+            "pageInfo": {"hasNextPage": end < self.board, "endCursor": end.to_string()}}}}}})
+        .to_string()
+    }
+}
+
+impl CommandRunner for GitHub {
+    fn run(&self, _: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        let after = args.iter().find_map(|arg| arg.strip_prefix("endCursor="));
+        let kind = match args {
+            args if args.contains(&ISSUES_QUERY) => "issues",
+            args if args.contains(&PRS_QUERY) => "prs",
+            args if args.contains(&BOARD_QUERY) => "board",
+            args if args.contains(&RATE_QUERY) => "rate",
+            ["pr", "list", ..] => "ci",
+            other => panic!("{other:?}"),
+        };
+        self.calls.lock().unwrap().push((kind, after.is_some()));
+        if let Some((failing, left)) = &mut *self.fail.lock().unwrap()
+            && *failing == kind
+        {
+            if *left == 0 {
+                return failing_with("HTTP 502");
+            }
+            *left -= 1;
+        }
+        Ok(ok_output(&match kind {
+            "issues" => Self::page_of(&self.issues.lock().unwrap(), after),
+            "prs" => Self::page_of(&self.prs.lock().unwrap(), after),
+            "board" => self.board_page(after),
+            "rate" => rate(5000),
+            _ => {
+                let prs = self.prs.lock().unwrap();
+                let open = prs.values().filter(|pr| pr["state"] == "OPEN");
+                let number = |pr: &serde_json::Value| pr["number"].as_u64().unwrap() as u32;
+                json(
+                    open.take(CI_LIMIT)
+                        .map(|pr| checks(number(pr), &["SUCCESS"]))
+                        .collect(),
+                )
+            }
+        }))
+    }
+}
+
+fn failing_with(stderr: &str) -> Result<CommandOutput, SourceError> {
+    failing(1, stderr)
+}
+
+fn source_of(github: GitHub) -> GitHubSource<GitHub> {
+    GitHubSource::with_runner(vec![config()], github)
+}
+
+fn find(fetched: &Fetched<WorkSummary>, number: u32) -> &WorkSummary {
+    let mut works = fetched.items.iter();
+    works.find(|work| work.work.issue.0 == number).unwrap()
+}
+
+/// 1000 件を超えても全部を読み、次からは変わった分だけを読む。
+#[test]
+fn a_repo_of_any_size_is_read_in_full_and_then_only_its_changes() {
+    for count in [1500, 10_000] {
+        let source = source_of(GitHub::with(count));
+        let github = &source.runner;
+        let pages = count as usize / 100;
+        let first = source.fetch_works().unwrap();
+        assert_eq!((first.items.len(), &first.problem), (count as usize, &None));
+        assert_eq!(find(&first, 1).column, Column::Done);
+        assert_eq!(find(&first, 1).pr.as_ref().unwrap().number, 1);
+        assert_eq!(find(&first, 100).column, Column::Todo);
+        assert_eq!(
+            github.counts(),
+            BTreeMap::from([
+                ("board", pages),
+                ("issues", pages),
+                ("prs", pages),
+                ("rate", 1)
+            ])
+        );
+
+        // いちばん古い開いた Issue が閉じ、新しい Issue と、その PR が開いた。
+        github.put_issue(100, "CLOSED", count + 60);
+        github.put_issue(count + 1, "OPEN", count + 61);
+        let opened = at(
+            pr(count + 2, "OPEN", false, "Refs #1", &[count + 1]),
+            count + 62,
+        );
+        github.prs.lock().unwrap().insert(count + 2, opened);
+        let second = source.fetch_works().unwrap();
+        assert_eq!(
+            (second.items.len(), &second.problem),
+            (count as usize + 1, &None)
+        );
+        assert_eq!(find(&second, 100).column, Column::Done);
+        let new = find(&second, count + 1).pr.as_ref().unwrap();
+        assert_eq!((new.number, new.ci), (count + 2, Some(CiState::Passed)));
+        // 大きい board は、1回ごとには読み直さない。
+        assert_eq!(
+            github.counts(),
+            BTreeMap::from([("ci", 1), ("issues", 1), ("prs", 1), ("rate", 1)])
+        );
+    }
+}
+
+/// 初めての取得が途中で失敗しても、読めた Issue は返し、次は続きから読む。
+#[test]
+fn a_first_read_that_stops_halfway_returns_what_it_has_and_goes_on_from_there() {
+    let source = source_of(GitHub::with(1500));
+    let github = &source.runner;
+    *github.fail.lock().unwrap() = Some(("issues", 5));
+    let first = source.fetch_works().unwrap();
+    assert_eq!(first.items.len(), 500);
+    let problem = first.problem.unwrap().message().to_owned();
+    assert!(
+        problem.contains("o/r: Issue を一部しか読めていない"),
+        "{problem}"
+    );
+    assert!(problem.contains("HTTP 502"), "{problem}");
+    github.counts();
+
+    *github.fail.lock().unwrap() = None;
+    github.put_issue(1200, "OPEN", 1600);
+    let second = source.fetch_works().unwrap();
+    assert_eq!((second.items.len(), &second.problem), (1500, &None));
+    // 先に読んだ分の変化も入る。読むのは、新しい順の1ページと、残りの10ページ。
+    assert_eq!(find(&second, 1200).column, Column::Todo);
+    assert_eq!(github.counts()["issues"], 11);
+}
+
+/// PR を最後まで読めるまでは、どの Issue の PR かが決まらないので、作業を返さない（前回の値が残る）。
+#[test]
+fn works_wait_until_every_pr_was_read_once() {
+    let source = source_of(GitHub::with(1500));
+    let github = &source.runner;
+    *github.fail.lock().unwrap() = Some(("prs", 3));
+    let error = source.fetch_works().unwrap_err();
+    assert!(
+        error.message().contains("o/r: PR を一部しか読めていない"),
+        "{error}"
+    );
+    github.counts();
+    *github.fail.lock().unwrap() = None;
+    let fetched = source.fetch_works().unwrap();
+    assert_eq!((fetched.items.len(), fetched.problem), (1500, None));
+    assert_eq!(github.counts()["prs"], 13);
+}
+
+/// 1度読めたあとは、どれか1つが読めなくても、残りの変化を伝える。
+#[test]
+fn one_failing_list_does_not_hold_back_the_others() {
+    let closes = |kind: &'static str| {
+        let source = source_of(GitHub::with(300));
+        let github = &source.runner;
+        let opened = at(pr(301, "OPEN", false, "", &[200]), 301);
+        github.prs.lock().unwrap().insert(301, opened);
+        source.fetch_works().unwrap();
+        github.put_issue(100, "CLOSED", 400);
+        *github.fail.lock().unwrap() = Some((kind, 0));
+        let fetched = source.fetch_works().unwrap();
+        assert!(
+            fetched
+                .problem
+                .as_ref()
+                .unwrap()
+                .message()
+                .contains("HTTP 502")
+        );
+        assert_eq!(find(&fetched, 300).column, Column::Todo, "{kind}");
+        (
+            find(&fetched, 100).column == Column::Done,
+            fetched.items.iter().any(|work| work.work.issue.0 == 200),
+        )
+    };
+    // CI の読めない PR の作業（#200）は返さないので、前回の CI が残る。
+    assert_eq!(closes("ci"), (true, false));
+    assert_eq!(closes("prs"), (true, true));
+    assert_eq!(closes("board"), (true, true));
+    assert_eq!(closes("issues"), (false, true));
+}
+
+/// 開いている PR が、CI を1回で読む上限に届いても、読めた分は返す。
+#[test]
+fn open_prs_beyond_the_ci_limit_only_leave_out_their_own_works() {
+    let github = GitHub::with(1100);
+    for (number, pr) in github.prs.lock().unwrap().iter_mut() {
+        *pr = at(self::pr(*number, "OPEN", false, "", &[*number]), *number);
+    }
+    let fetched = source_of(github).fetch_works().unwrap();
+    assert_eq!(fetched.items.len(), 1000);
+    assert!(
+        fetched
+            .items
+            .iter()
+            .all(|w| w.pr.as_ref().unwrap().ci == Some(CiState::Passed))
+    );
+    assert!(
+        fetched
+            .problem
+            .unwrap()
+            .message()
+            .contains("上限の 1000 件")
+    );
+}

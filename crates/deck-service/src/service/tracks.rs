@@ -1077,15 +1077,19 @@ fn proposer(track: &Track, works: &[WorkSummary]) -> Option<String> {
 /// 記録と同じなら、コメントも変わっていないので、記録の精査を使う。これで、読めなかっただけで記録を
 /// 消さない。GitHub の列が Idea でない作業はコメントを読まないので、更新時刻によらず記録を使う。
 pub(super) fn keep_known_triage(known: &[WorkSummary], works: &mut [WorkSummary]) {
+    let known: HashMap<&WorkRef, &WorkSummary> = known
+        .iter()
+        .filter(|stored| stored.triage.is_some())
+        .map(|stored| (&stored.work, stored))
+        .collect();
     for work in works.iter_mut().filter(|work| work.triage.is_none()) {
         // 取得元がコメントを読むのは GitHub の列が Idea の作業だけ。Deck の Track が Idea でも、看板の
         // Status がずれている作業ではコメントを読まないので、記録を残す（カードに出すかは Track の列で決める）。
         let unread = work.column != Column::Idea;
-        if let Some(stored) = known.iter().find(|stored| {
-            stored.work == work.work
-                && (unread || stored.updated_at == work.updated_at)
-                && stored.triage.is_some()
-        }) {
+        if let Some(stored) = known
+            .get(&work.work)
+            .filter(|stored| unread || stored.updated_at == work.updated_at)
+        {
             work.triage = stored.triage.clone();
         }
     }

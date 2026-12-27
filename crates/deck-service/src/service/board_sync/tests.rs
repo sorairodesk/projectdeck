@@ -311,6 +311,24 @@ fn exhausted_quota_waits_without_counting_an_attempt() {
     assert_eq!(h.source().state, FetchState::Failed);
 }
 
+/// 項目の多い Project は、読むたびに点数を使うので、件数に合わせて間を空ける。
+#[test]
+fn a_large_board_rests_between_reads() {
+    let h = harness();
+    for number in 1..=1_500 {
+        h.move_on_github(number, Column::Todo, T0);
+    }
+    let fetches = |after: i64| {
+        h.set_time(T0 + after);
+        h.service.fetch_boards().unwrap();
+        h.board.state.lock().unwrap().fetches
+    };
+    assert_eq!(fetches(0), 1);
+    assert_eq!(fetches(89), 1);
+    assert_eq!(h.source().state, FetchState::Ok);
+    assert_eq!(fetches(90), 2);
+}
+
 /// GitHub で Status を進めても Track は動かず、Deck の値で書き直す（#299）。
 #[test]
 fn a_github_status_never_moves_the_track_and_is_rewritten() {

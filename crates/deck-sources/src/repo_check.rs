@@ -6,7 +6,7 @@
 use deck_api::RepoRef;
 use serde::Deserialize;
 
-use crate::github::{self, GraphQl, gh_output_json};
+use crate::github::{GraphQl, gh_output_json};
 use crate::{CommandRunner, GhAccounts, SourceError};
 
 /// 足したあと、Todo にすると自動で始まる Issue（`refactor` のラベル）を読む数。多ければ、残りは見ない。
@@ -25,7 +25,7 @@ fn query(with_base: bool) -> String {
         "query=query($owner: String!, $name: String!{variable}) {{ viewer {{ login }} \
 repository(owner: $owner, name: $name) {{ {field}name owner {{ login }} \
 isPrivate isArchived isEmpty hasIssuesEnabled viewerPermission diskUsage \
-defaultBranchRef {{ name }} issues {{ totalCount }} pullRequests {{ totalCount }} \
+defaultBranchRef {{ name }} \
 refactors: issues(first: {REFACTOR_ISSUES}, states: OPEN, labels: [\"refactor\"]) {{ \
 nodes {{ number labels(first: 100) {{ nodes {{ name }} }} }} }} }} }}"
     )
@@ -60,20 +60,12 @@ struct Repository {
     /// 聞いた起点の枝。なければ `null`、聞いていなければ欄がない。
     #[serde(default)]
     base: Option<Name>,
-    issues: Count,
-    pull_requests: Count,
     refactors: Nodes<Refactor>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Name {
     name: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Count {
-    total_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,17 +109,8 @@ pub struct RepoFacts {
     pub default_branch: Option<String>,
     /// 聞いた起点の枝があるか。聞いていなければ `false`。
     pub has_base: bool,
-    /// 閉じたものも含めた Issue の数（PR は含まない）。
-    pub issues: usize,
-    /// 閉じたものも含めた PR の数。
-    pub pull_requests: usize,
     /// `refactor` と `lane:` のラベルが両方付いた、開いた Issue。取り込んだあと、Todo にすると自動で始まる。
     pub starts_by_itself: Vec<u32>,
-}
-
-impl RepoFacts {
-    /// 作業の取得が読める Issue・PR の数の上限。届くと取得が必ず失敗する。
-    pub const LIST_LIMIT: usize = github::LIST_LIMIT;
 }
 
 /// 問い合わせの答え。
@@ -212,8 +195,6 @@ fn facts(login: String, found: Repository) -> RepoFacts {
         size_kib: found.disk_usage,
         default_branch: found.default_branch_ref.map(|branch| branch.name),
         has_base: found.base.is_some(),
-        issues: found.issues.total_count,
-        pull_requests: found.pull_requests.total_count,
         starts_by_itself: found
             .refactors
             .nodes
@@ -258,7 +239,6 @@ mod tests {
             "isPrivate": true, "isArchived": false, "isEmpty": false, "hasIssuesEnabled": true,
             "viewerPermission": "WRITE", "diskUsage": 2048,
             "defaultBranchRef": {"name": "main"},
-            "issues": {"totalCount": 12}, "pullRequests": {"totalCount": 3},
             "refactors": {"nodes": [
                 {"number": 4, "labels": {"nodes": [{"name": "refactor"}, {"name": "lane:web"}]}},
                 {"number": 5, "labels": {"nodes": [{"name": "refactor"}, null]}},
@@ -300,8 +280,6 @@ mod tests {
                 size_kib: Some(2048),
                 default_branch: Some("main".into()),
                 has_base: false,
-                issues: 12,
-                pull_requests: 3,
                 starts_by_itself: vec![4],
             }
         );

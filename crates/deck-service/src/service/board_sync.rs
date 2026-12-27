@@ -39,9 +39,15 @@ const GIVEN_UP_RETRY_SECS: i64 = 86_400 - RETRY_MAX_SECS;
 /// `Inner::sources` の中の GitHub Projects の位置。Project の設定がなければ、この要素はない。
 pub(super) const SOURCE: usize = 2;
 
+/// Status を読んだ Project を次に読むまでの、項目 100 件あたりの秒数。変わった分だけを読めず、100 件で GraphQL の
+/// 1 点を使うので、項目が増えたら間を空けて、使う点数を1時間に 600 点までにする。
+const REST_SECS_PER_100_ITEMS: usize = 6;
+
 /// GitHub Projects の取得の状態。
 #[derive(Debug, Default)]
 pub(super) struct BoardFetch {
+    /// Project ごとの、次に読んでよい時刻（UNIX 秒）。
+    next: HashMap<BoardRef, i64>,
     /// 前回、すべての Project の Status を取得できた時刻。
     at: Option<Timestamp>,
     /// 直前の取得か、利用枠の確認の失敗。
@@ -233,6 +239,12 @@ impl Service {
         let mut boards: Vec<&BoardRef> = self.boards.values().collect();
         boards.sort_by_key(|board| (board.owner(), board.number()));
         boards.dedup();
+        let started = self.clock.now().unix_secs();
+        let next = lock(&self.inner).board_fetch.next.clone();
+        boards.retain(|board| next.get(board).is_none_or(|next| started >= *next));
+        if boards.is_empty() {
+            return Ok(());
+        }
         let mut error = self.board_reader.check_quota().err();
         let mut fetched = Vec::new();
         if error.is_none() {
@@ -246,6 +258,10 @@ impl Service {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         for (board, items) in &fetched {
+            let rest = items.len() / 100 * REST_SECS_PER_100_ITEMS;
+            let rest = i64::try_from(rest).unwrap_or(i64::MAX);
+            let next = now.unix_secs().saturating_add(rest);
+            inner.board_fetch.next.insert((*board).clone(), next);
             self.import_board(&mut inner, now, board, items)?;
         }
         if error.is_none() {
