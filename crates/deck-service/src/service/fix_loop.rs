@@ -43,7 +43,7 @@
 //! 記録（回数・最初の知らせの時刻・前の head と落ちた検査・止めたか）は、知らせ済みの節目と一緒に
 //! `<data_dir>/pr-notices.json` に残す（`merge_queue/notices.rs` の [`super::merge_queue::NoticeMemory`]）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use deck_sources::SystemRunner;
@@ -282,12 +282,10 @@ pub(crate) struct PrLoop {
     /// 知らせていない。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passed: bool,
-    /// 走らなかった検査だけだと知らせた head（回数には数えていない）。検査が走って落ちたら、知らせ直す。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_run: Option<String>,
-    /// `not_run` を知らせた時刻（Unix 秒）。同じ head でもう一度知らせるときに、前の知らせと見分ける。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_run_at: Option<i64>,
+    /// 走らなかった検査だけだと知らせた head（回数には数えていない）と、初めて知らせた時刻（Unix 秒）。検査が走って
+    /// 落ちたら、知らせ直す。同じ PR を持つ作業の値がずれている間は、いくつもある。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_run_heads: BTreeMap<String, i64>,
     /// 最後の head の検査を最後に読みに行った時刻（Unix 秒）。ファイルには残さない。
     #[serde(skip)]
     pub checks_read_at: Option<i64>,
@@ -361,8 +359,7 @@ impl PrLoop {
         self.last_failed = failed;
         self.timed_out.clear();
         self.cancelled.clear();
-        self.not_run = None;
-        self.not_run_at = None;
+        self.not_run_heads.remove(head);
         self.checks_read_at = None;
         if !reasons.is_empty() {
             self.stop = Some(LoopStop {
@@ -400,13 +397,22 @@ impl PrLoop {
     /// 走らなかったと知らせた head の検査を、また読むか（走って落ちていれば知らせ直すため）。
     pub(crate) fn wants_run(&self, head: &str, now: i64) -> bool {
         self.stop.is_none()
-            && self.not_run.as_deref() == Some(head)
+            && self.not_run_heads.contains_key(head)
             && self.reread_due(now, NOT_RUN_REREAD_SECS)
     }
 
     /// 今の head は、走らなかった検査だけだと知らせたもので、まだ走って落ちても通ってもいないか。
     fn waits_for_run(&self, head: Option<&str>, ci: Option<CiState>) -> bool {
-        ci != Some(CiState::Passed) && head.is_some() && self.not_run.as_deref() == head
+        ci != Some(CiState::Passed)
+            && head.is_some_and(|head| self.not_run_heads.contains_key(head))
+    }
+
+    /// CI が通ったので数え直す。前の記録を返す。走らなかったと知らせた head は残し、`sweep_fix_loops` が忘れる（同じ PR を
+    /// 持つ別の作業の値が、まだその head のままかもしれない）。
+    pub(crate) fn restart(&mut self) -> Self {
+        let old = std::mem::take(self);
+        self.not_run_heads = old.not_run_heads.clone();
+        old
     }
 
     /// 時間切れと取り消しで終わった検査を覚える。
@@ -546,6 +552,25 @@ fn open_work_prs(state: &StoredState) -> HashMap<String, OpenPr> {
             ))
         })
         .collect()
+}
+
+/// 開いている作業の PR ごとの、CI が通っていない head（鍵は [`repo_key`]）。同じ PR を持つ作業の値がずれていれば、全部。
+fn unsettled_heads(state: &StoredState) -> HashMap<String, HashSet<String>> {
+    let mut found: HashMap<String, HashSet<String>> = HashMap::new();
+    for work in &state.works {
+        let Some(pr) = &work.pr else { continue };
+        if matches!(pr.state, PrState::Open | PrState::Draft)
+            && pr.ci != Some(CiState::Passed)
+            && let Some(head) = &pr.head_sha
+        {
+            let item = GitHubItem::new(work.work.repo.clone(), IssueNumber(pr.number));
+            found
+                .entry(repo_key(&item))
+                .or_default()
+                .insert(head.clone());
+        }
+    }
+    found
 }
 
 /// 使っていない企画（`removed`。外したものなど）の作業だけが持つ PR（[`repo_key`]）。
@@ -696,6 +721,7 @@ impl Service {
         let prs = open_work_prs(state);
         let unused = self.unused_projects(state);
         let paused = prs_of_removed(state, &unused);
+        let unsettled = unsettled_heads(state);
         let reads_checks = self.reads_checks();
         let secs = now.unix_secs();
         let mut close: Vec<String> = Vec::new();
@@ -721,6 +747,7 @@ impl Service {
             let keys: Vec<String> = memory.loops().keys().cloned().collect();
             for key in keys.into_iter().filter(|key| !paused.contains(key)) {
                 let pr = prs.get(&key);
+                memory.forget_not_run(&key, unsettled.get(&key));
                 let reset = match pr {
                     None => true,
                     Some(pr) => {
@@ -732,12 +759,8 @@ impl Service {
                     }
                 };
                 if reset {
-                    if let Some(record) = memory.loops_mut().remove(&key) {
-                        if let Some(pr) = pr {
-                            memory.forget_not_run(state, &pr.item, &record);
-                        }
-                        close.extend(record.stop.and_then(|s| s.attention));
-                    }
+                    let old = memory.restart_loop(&key);
+                    close.extend(old.and_then(|old| old.stop?.attention));
                     continue;
                 }
                 let (Some(pr), Some(record)) = (pr, memory.loops_mut().get_mut(&key)) else {
@@ -802,8 +825,7 @@ impl Service {
             let Some(record) = memory.loops_mut().get_mut(&key) else {
                 continue;
             };
-            record.not_run = None;
-            record.not_run_at = None;
+            record.not_run_heads.remove(&head);
             memory.forget_prefix(&format!("ci-failed:{key}:{head}"));
         }
         for (pr, head) in reread {
@@ -911,10 +933,9 @@ impl Service {
             && !results.not_run.is_empty()
         {
             let mut memory = lock(&self.pr_notices);
-            memory.forget_older_not_run(state, pr, head);
             let record = memory.loops_mut().entry(key).or_default();
-            record.not_run = Some(head.to_owned());
-            let at = *record.not_run_at.get_or_insert(now.unix_secs());
+            let at = record.not_run_heads.entry(head.to_owned());
+            let at = *at.or_insert(now.unix_secs());
             record.checks_read_at = Some(now.unix_secs());
             let text = not_run_text(pr, head, &results.not_run);
             return FixGo::NotRun { text, at };
@@ -922,7 +943,6 @@ impl Service {
         let failed = results.clone().and_then(CheckResults::settled);
         let (step, shown, endings) = {
             let mut memory = lock(&self.pr_notices);
-            memory.forget_older_not_run(state, pr, head);
             let record = memory.loops_mut().entry(key).or_default();
             let step = record.on_failure(head, failed, now.unix_secs(), &settings);
             if let Some(results) = results.filter(|_| step != Step::Quiet) {
@@ -958,15 +978,9 @@ impl Service {
 
     /// CI が通った head。前に失敗を知らせていれば記録を捨てて `true`（「CI が通りました」を送る）。
     /// 止めていたなら判断待ちを失効させる。ロックを持たずに呼ぶ。
-    pub(super) fn fix_passed(&self, state: &StoredState, pr: &GitHubItem, now: Timestamp) -> bool {
-        let record = {
-            let key = repo_key(pr);
-            let mut memory = lock(&self.pr_notices);
-            let Some(record) = memory.loops_mut().remove(&key) else {
-                return false;
-            };
-            memory.forget_not_run(state, pr, &record);
-            record
+    pub(super) fn fix_passed(&self, pr: &GitHubItem, now: Timestamp) -> bool {
+        let Some(record) = lock(&self.pr_notices).restart_loop(&repo_key(pr)) else {
+            return false;
         };
         if let Some(attention) = record.stop.as_ref().and_then(|s| s.attention.as_ref()) {
             self.close_fix_stop(attention, now);
@@ -976,16 +990,14 @@ impl Service {
 
     /// CI が通ったが、失敗が続いて Track を止めているので、まだ知らせられない。数え直して、止めた判断待ちは今
     /// 失効させ、知らせることだけを残す（#1593）。ロックを持たずに呼ぶ。
-    pub(super) fn fix_passed_unsaid(&self, state: &StoredState, pr: &GitHubItem, now: Timestamp) {
+    pub(super) fn fix_passed_unsaid(&self, pr: &GitHubItem, now: Timestamp) {
         let stop = {
-            let key = repo_key(pr);
             let mut memory = lock(&self.pr_notices);
-            let Some(record) = memory.loops_mut().get_mut(&key) else {
+            let Some(record) = memory.loops_mut().get_mut(&repo_key(pr)) else {
                 return;
             };
-            let old = std::mem::take(record);
+            let old = record.restart();
             record.passed = old.passed || old.rounds > 0;
-            memory.forget_not_run(state, pr, &old);
             old.stop
         };
         if let Some(attention) = stop.as_ref().and_then(|s| s.attention.as_ref()) {

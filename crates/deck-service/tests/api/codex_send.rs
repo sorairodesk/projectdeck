@@ -445,6 +445,68 @@ async fn a_codex_told_to_wait_goes_on_after_the_earlier_track() {
     }
 }
 
+/// 待たせると決めたあとに開いた Codex には、続きを渡さない。止まるように頼んだ書ける会話が残っていればそちらへ渡し、なければ
+/// Codex が終わるのを待って、新しい会話で始める（#2178）。
+#[tokio::test]
+async fn a_codex_opened_after_the_hold_does_not_get_the_continuation() {
+    for with_claude in [false, true] {
+        let disk = Disk::new(&format!("send-late-{with_claude}"));
+        let (d, [_, earlier], ask) = asked_to_hold(&disk).await;
+        let claude = with_claude.then(|| {
+            let request = StartSessionRequest {
+                provider: None,
+                ..idle_codex("claude")
+            };
+            d.start(request).unwrap().id
+        });
+        let hold = AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+        });
+        let _: AttentionItem = read(answer(&d.h, &ask, hold, "hold").await).await;
+        d.h.advance(5);
+        let (id, world) = d.codex("late").await;
+        let done = UpdateTrackRequest {
+            column: Some(Column::Done),
+            ..track_change("done")
+        };
+        let _: Track = read(d.h.post(&format!("/v2/tracks/{earlier}"), &done).await).await;
+        for _ in 0..3 {
+            d.h.advance(60);
+            d.h.service.start_ready_tracks().unwrap();
+        }
+        assert!(
+            world.turns().is_empty() && d.rows(&id).is_empty(),
+            "{with_claude}"
+        );
+        let started = async || {
+            card_of(&d.h.state().await, 1)
+                .track
+                .auto_start
+                .unwrap()
+                .started
+        };
+        let first = started().await;
+        if with_claude {
+            assert_eq!(first.unwrap().session, claude);
+            continue;
+        }
+        assert_eq!(first, None);
+        world.crash();
+        d.until_free(&disk, &id);
+        d.h.service.start_ready_tracks().unwrap();
+        d.h.service.start_ready_tracks().unwrap();
+        assert!(
+            started()
+                .await
+                .unwrap()
+                .session
+                .is_some_and(|new| new != id)
+        );
+        assert_eq!((d.codex_starts(), d.claude_starts()), (1, 1));
+    }
+}
+
 /// 自動の開始は、読むだけの Codex には、手が空いていても渡さずに待ち、わけを札に出す（#2178）。その会話が終わったら、
 /// 新しい会話で1つだけ始める。
 #[tokio::test]

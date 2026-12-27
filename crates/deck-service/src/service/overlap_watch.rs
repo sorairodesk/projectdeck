@@ -112,6 +112,9 @@ struct WatchFile {
     /// 「待たせる」を選ばれたのに、できなかった組。次の回に、理由を添えて聞き直す。
     #[serde(default)]
     failed: BTreeMap<String, Failed>,
+    /// 待たせた Track ごとの、止まるように頼んだ会話。続きを Codex に渡すのは、この中のものだけ（#2178）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held: BTreeMap<TrackId, BTreeSet<SessionId>>,
 }
 
 /// 組ごとの判断待ちに出した組。
@@ -501,6 +504,18 @@ impl OverlapWatch {
     /// 忘れる（開いたのに覚えていない判断待ちを作らないため）。
     fn mark_asked(&mut self, key: &str, asked: Asked) {
         self.file.asked.insert(key.to_owned(), asked);
+        self.save();
+    }
+
+    /// `track` を待たせるときに、止まるように頼んだ会話を覚える。`waits` でなくなった Track の分は忘れる。
+    pub(super) fn mark_held(
+        &mut self,
+        track: &TrackId,
+        sessions: BTreeSet<SessionId>,
+        waits: impl Fn(&TrackId) -> bool,
+    ) {
+        self.file.held.retain(|id, _| waits(id));
+        self.file.held.insert(track.clone(), sessions);
         self.save();
     }
 
@@ -1229,6 +1244,12 @@ impl Service {
             );
         }
         sessions.insert(asked.later.session.clone());
+        let waits = |id: &TrackId| {
+            let auto = state.tracks.iter().find(|track| &track.id == id);
+            auto.and_then(|track| track.auto_start.as_ref())
+                .is_some_and(|auto| auto.started.is_none())
+        };
+        lock(&self.overlap_watch).mark_held(&asked.later.track, sessions.clone(), waits);
         let text = stop_text(asked);
         for session in sessions {
             if let Err(error) = self.tell_session(runtime, &session, &text) {
@@ -1239,6 +1260,12 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// `track` を待たせたときに、止まるように頼んだ会話。
+    pub(super) fn held_by_overlap(&self, track: &TrackId) -> BTreeSet<SessionId> {
+        let watch = lock(&self.overlap_watch);
+        watch.file.held.get(track).cloned().unwrap_or_default()
     }
 
     /// 作業のセッションに Deck から知らせる。ターンの途中なら順番待ちにため、ターンが終わってから渡す

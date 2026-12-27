@@ -513,7 +513,7 @@ mod tests {
                 updated_at: now,
                 archived_at: None,
                 after: Vec::new(),
-                // ぶつかりで待たせた作業の続きだけが、同じ Codex の会話に渡る（#2178）。
+                // ぶつかりで待たせた作業の続きだけが、止まるように頼んだ Codex の会話に渡る（#2178）。
                 auto_start: Some(AutoStart {
                     prompt: Some(super::super::overlap_watch::RESUME_MARK.into()),
                     started: None,
@@ -1021,6 +1021,8 @@ mod tests {
     fn an_automatic_start_waits_while_the_folder_is_restored() {
         let mut desk = Desk::ready();
         let track = desk.start_automatically();
+        let held = [desk.id.clone()].into();
+        lock(&desk.service.overlap_watch).mark_held(&track, held, |_| true);
         *lock(&desk.service.runtime) = Box::new(std::mem::take(&mut desk.runtime));
         let dir = desk.home.path().to_path_buf();
         lock(&desk.service.restoring).insert(dir.clone());

@@ -597,12 +597,13 @@ pub(super) fn work_of(track: &Track, state: &StoredState) -> Option<WorkRef> {
 /// 待つ間に利用者が画面から始めて、いくつもあるときに前の会話を起こすと、同じ作業が2つ動く。動いているもの、新しいものの
 /// 順に選ぶ（#1721）。許可や回答を待って止まったままのものは、動いているものに数えない。もう終わる Codex は選ばない。別の
 /// Issue の作業の会話も選ばない（送ると、その作業の続きが頼まれなくなる。作業フォルダは Issue ごとなので、横で始めてよい。
-/// #1794）。
+/// #1794）。`only` に合わないものも選ばない。
 fn live_work<'a>(
     runtime: &dyn AgentRuntime,
     state: &'a StoredState,
     track: &Track,
     work: &WorkRef,
+    only: impl Fn(&AgentSession) -> bool,
 ) -> Option<&'a AgentSession> {
     let bound: HashSet<&SessionId> = state
         .bindings
@@ -630,6 +631,7 @@ fn live_work<'a>(
             && !is_ended(s.state)
             && !is_leaving(s)
             && !other_issue(s)
+            && only(s)
     });
     candidates.max_by_key(|s| {
         let moving = matches!(s.state, SessionState::Queued | SessionState::Working);
@@ -831,17 +833,26 @@ impl Service {
                 }));
             }
         };
-        let live = live_work(runtime, state, track, &work);
-        // Codex は読むだけで、実装から PR までは任せられないので、その会話が終わるまで待つ（#2178）。ぶつかりで待たせた
-        // 作業の続きだけは、止まるように頼んだその会話に渡す。並べただけで始めたと残すと、渡る前に終わったとき、もう
-        // 始まらないので、すぐ渡せるまで待つ（#90）。
-        let resumes = || {
-            let auto = track.auto_start.as_ref();
-            auto.and_then(|auto| auto.prompt.as_deref())
-                .is_some_and(is_resume_prompt)
+        // ぶつかりで待たせた作業の続きは、止まるように頼んだ会話（書けるものが先）に渡す。
+        let auto = track.auto_start.as_ref();
+        let prompt = auto.and_then(|auto| auto.prompt.as_deref());
+        let held = match prompt.is_some_and(is_resume_prompt) {
+            true => self.held_by_overlap(&track.id),
+            false => BTreeSet::new(),
         };
-        if live.is_some_and(|s| reads_only(s) && !(resumes() && self.codex_is_free(runtime, &s.id)))
-        {
+        let live = [true, false]
+            .into_iter()
+            .find_map(|writes| {
+                live_work(runtime, state, track, &work, |s| {
+                    held.contains(&s.id) && reads_only(s) != writes
+                })
+            })
+            .or_else(|| live_work(runtime, state, track, &work, |_| true));
+        // Codex は読むだけで、実装から PR までは任せられないので、その会話が終わるまで待つ（#2178）。止まるように頼んだ
+        // Codex にも、並べただけで始めたと残すと、渡る前に終わったとき、もう始まらないので、すぐ渡せるまで待つ（#90）。
+        if live.is_some_and(|s| {
+            reads_only(s) && !(held.contains(&s.id) && self.codex_is_free(runtime, &s.id))
+        }) {
             return Ok(Attempt::Wait(StartWait::SessionBusy));
         }
         // 上限は、時間のかかる確かめの前に見る。もうある会話へ送るものは止めない（#484）。

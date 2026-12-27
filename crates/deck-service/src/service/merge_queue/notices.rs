@@ -642,10 +642,20 @@ fn superseded(state: &StoredState, notice: &PrNotice) -> bool {
 /// 知らせる先を書いている、Deck が持つ作業セッション（終わったものを除く）。保存の順。同じ Track の別の Issue の作業は、
 /// ほかにいなければ数える（#2170）。
 pub(crate) fn writers<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<&'a AgentSession> {
+    writers_in_use(state, target, &HashSet::new())
+}
+
+/// [`writers`] を、今使っていない企画（`unused`）の Track と、その企画だけの会話を除いて見る。知らせはこの中の1つに渡す。
+fn writers_in_use<'a>(
+    state: &'a StoredState,
+    target: &NoticeTarget,
+    unused: &HashSet<ProjectId>,
+) -> Vec<&'a AgentSession> {
     let (works, tracks): (Vec<&WorkRef>, Vec<TrackId>) = match target {
         NoticeTarget::Pr(pr) => {
             let works: Vec<&WorkRef> = works_of_pr(state, pr).collect();
-            let tracks = track_of(state, pr)
+            let tracks = tracks_with(state, pr)
+                .find(|track| !unused.contains(&track.project))
                 .map(|t| t.id.clone())
                 .into_iter()
                 .collect();
@@ -669,6 +679,7 @@ pub(crate) fn writers<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<
         .filter(|s| bound.contains(&s.id))
         .filter(|s| matches!(s.ownership, Ownership::Owned(_)))
         .filter(|s| s.role == Some(SessionRole::Work) && !is_ended(s.state))
+        .filter(|s| unused.is_empty() || !only_in(state, &s.id, unused))
         .collect();
     // PR の作業が分からなければ、どの会話が別の作業かも分からない。
     if found.len() > 1 && !works.is_empty() {
@@ -684,17 +695,6 @@ pub(crate) fn writers<'a>(state: &'a StoredState, target: &NoticeTarget) -> Vec<
             found.retain(|s| !other_issue(s));
         }
     }
-    found
-}
-
-/// [`writers`] のうち、今使っていない企画（`unused`）だけの会話を除いたもの。知らせはこの中の1つに渡す。
-fn writers_in_use<'a>(
-    state: &'a StoredState,
-    target: &NoticeTarget,
-    unused: &HashSet<ProjectId>,
-) -> Vec<&'a AgentSession> {
-    let mut found = writers(state, target);
-    found.retain(|session| !only_in(state, &session.id, unused));
     found
 }
 
@@ -1007,42 +1007,34 @@ impl NoticeMemory {
         };
     }
 
-    /// 走らなかったことだけを知らせた head の、CI の失敗の節目を忘れる。その head がまた落ちたら、もう一度知らせる。
-    /// 同じ PR を持つ別の作業の値が、まだその head で落ちたままなら（作業ごとに値がずれている間）忘れない。忘れると、
-    /// 回のたびに知らせてしまう。
-    pub(crate) fn forget_not_run(&mut self, state: &StoredState, pr: &GitHubItem, record: &PrLoop) {
-        let Some(head) = &record.not_run else {
+    /// 走らなかったと知らせた head のうち、もうどの作業の値でもないか、通ったもの（`unsettled` にないもの）の節目を忘れる。
+    /// その head がまた落ちたら、もう一度知らせる。
+    pub(crate) fn forget_not_run(&mut self, key: &str, unsettled: Option<&HashSet<String>>) {
+        let Some(record) = self.loops.get_mut(key) else {
             return;
         };
-        let fails = |work: &WorkSummary| {
-            work.pr.as_ref().is_some_and(|now| {
-                now.number == pr.number().0
-                    && now.ci == Some(CiState::Failed)
-                    && now.head_sha.as_ref() == Some(head)
-            }) && same_repo(&work.work.repo, pr.repo())
-        };
-        if !state.works.iter().any(fails) {
-            self.forget_prefix(&format!("ci-failed:{}:{head}", repo_key(pr)));
+        let mut over = Vec::new();
+        record.not_run_heads.retain(|head, _| {
+            let stays = unsettled.is_some_and(|heads| heads.contains(head));
+            if !stays {
+                over.push(format!("ci-failed:{key}:{head}"));
+            }
+            stays
+        });
+        for prefix in over {
+            self.forget_prefix(&prefix);
         }
     }
 
-    /// 走らなかったと知らせた head から、`head` に替わった。あとで前の head に戻って落ちたら、ふつうの失敗として知らせる。
-    pub(crate) fn forget_older_not_run(
-        &mut self,
-        state: &StoredState,
-        pr: &GitHubItem,
-        head: &str,
-    ) {
-        let Some(record) = self.loops.get_mut(&repo_key(pr)) else {
-            return;
-        };
-        if record.not_run.as_deref().is_none_or(|told| told == head) {
-            return;
+    /// CI が通ったか PR が終わったので、`key` の記録を数え直す（[`PrLoop::restart`]）。残すものがなければ捨てる。前の記録を
+    /// 返す。
+    pub(crate) fn restart_loop(&mut self, key: &str) -> Option<PrLoop> {
+        let record = self.loops.get_mut(key)?;
+        let old = record.restart();
+        if record.not_run_heads.is_empty() {
+            self.loops.remove(key);
         }
-        let told = record.clone();
-        record.not_run = None;
-        record.not_run_at = None;
-        self.forget_not_run(state, pr, &told);
+        Some(old)
     }
 
     /// 前に呼んでから今までを、`waits` の PR の直しの時間の上限から差し引く（[`PrLoop::wait`]）。記録のファイルを
@@ -1309,7 +1301,7 @@ impl Service {
                 && (guarded || withdrawn || self.target_stopped(&state, &notice.target, &unused))
             {
                 if let Some(FixMark::Passed { pr, .. }) = &notice.fix {
-                    self.fix_passed_unsaid(&state, pr, now);
+                    self.fix_passed_unsaid(pr, now);
                 }
                 // 待たせている間に新しい head のレビューが始まれば、前の head の差し戻しはもう要らない。
                 if past_review(&state, &notice)
@@ -1354,7 +1346,7 @@ impl Service {
                     }
                 }
                 // 前に失敗を知らせていた PR だけに、通ったことを知らせる（記録は数え直す）。
-                Some(FixMark::Passed { pr, .. }) if !self.fix_passed(&state, pr, now) => {
+                Some(FixMark::Passed { pr, .. }) if !self.fix_passed(pr, now) => {
                     seen(&notice.key);
                     continue;
                 }
@@ -1577,6 +1569,7 @@ impl Service {
             Some(session) => self.adoption_withdrawn(state, &session.id),
             None => bound_sessions(state, target)
                 .into_iter()
+                .filter(|session| !only_in(state, session, unused))
                 .any(|session| self.adoption_withdrawn(state, session)),
         }
     }

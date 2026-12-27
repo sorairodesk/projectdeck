@@ -457,10 +457,11 @@ async fn the_winning_project_still_hears_about_its_pr() {
 }
 
 /// 同じ PR を前の企画の作業も持ち、書いている会話がなければ、設定のファイルが勝った企画の bot に1回だけ届く。前の企画の
-/// Track を、失敗が続いて止めたままでも待たせない（#2394）。
+/// Track を、失敗が続いて止めたままでも、採用から外したままでも待たせない（#2394）。
 #[tokio::test]
 async fn the_bot_of_the_winning_project_hears_about_a_shared_pr() {
-    for stopped in [false, true] {
+    for case in ["作業中", "止めた", "採用から外した"] {
+        let stopped = case == "止めた";
         let dir = tempfile::tempdir().unwrap();
         let first = startable(dir.path());
         first.added("app", "me/app").await;
@@ -482,6 +483,9 @@ async fn the_bot_of_the_winning_project_hears_about_a_shared_pr() {
         first.h.service.start_ready_tracks().unwrap();
         assert_eq!(first.state().await.attention.len(), usize::from(stopped));
         first.h.service.advance_merge_queue().unwrap();
+        if case == "採用から外した" {
+            first.put_in(&track, Column::Idea, "away").await;
+        }
         let again = Unused::Shadowed.restart(first, dir.path()).await;
         again.bot("other").await;
         again.load(vec![shared("other", CiState::Pending)]);
@@ -497,7 +501,7 @@ async fn the_bot_of_the_winning_project_hears_about_a_shared_pr() {
         }
         let said = again.said().into_iter();
         let told = said.filter(|text| text.contains("CI が落ちました")).count();
-        assert_eq!(told, 1, "{stopped}");
+        assert_eq!(told, 1, "{case}");
     }
 }
 
