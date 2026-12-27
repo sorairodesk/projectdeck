@@ -776,6 +776,9 @@ dependencies = [
 [[package]]
 name = "deck-box"
 version = "0.1.0"
+dependencies = [
+ "rustix 1.1.6",
+]
 
 [[package]]
 name = "deck-cli"
