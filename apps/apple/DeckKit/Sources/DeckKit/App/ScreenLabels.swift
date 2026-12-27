@@ -59,6 +59,13 @@ extension Presentation {
             : "印だけ（この端末では Claude を動かしません）"
     }
 
+    /// 「使っていいよ」が立っている間、いつ自動で切れるか（#1653）。切れる時刻がないか、もう過ぎていれば `nil`。
+    public static func deviceOffLine(_ device: Device, now: Date, timeZone: TimeZone = .current) -> String? {
+        guard let at = device.off_at, device.isOn(at: now) else { return nil }
+        let time = "\(CostPresentation.monthDay(at, timeZone: timeZone)) \(clock(at, timeZone: timeZone))"
+        return "\(time) に自動で OFF になります。続けるときは、いちど OFF にしてから ON にすると、そこからまた7日です。"
+    }
+
     /// 設定の「開発に使う端末」の行のアイコン（SF Symbols の名前）。
     public static func deviceIcon(_ kind: DeviceKind) -> String {
         switch kind {
@@ -77,6 +84,14 @@ extension Presentation {
         case .xhigh: return "xhigh"
         case .max: return "max"
         }
+    }
+}
+
+extension Device {
+    /// `now` に印が立っているか。受け取ってから時間がたち、自動で下りる時刻を過ぎていれば立っていない
+    /// （deck-api の `Device::is_on` と同じ）。
+    public func isOn(at now: Date) -> Bool {
+        available && (off_at.map { now < $0 } ?? true)
     }
 }
 

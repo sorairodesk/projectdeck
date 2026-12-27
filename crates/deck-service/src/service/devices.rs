@@ -455,3 +455,23 @@ impl Service {
         Ok(Some(remote))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_go_ahead_notice_says_soon_in_the_last_half_hour() {
+        for (secs, want) in [
+            (-1, "まもなく"),
+            (0, "まもなく"),
+            (1_799, "まもなく"),
+            (1_800, "あと約1時間で"),
+            (5_399, "あと約1時間で"),
+            (5_400, "あと約2時間で"),
+            (24 * 3_600, "あと約24時間で"),
+        ] {
+            assert_eq!(left_text(secs), want, "{secs}");
+        }
+    }
+}

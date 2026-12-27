@@ -204,6 +204,26 @@ final class DeckModelTests: XCTestCase {
         XCTAssertFalse(body.available)
     }
 
+    /// ほかの端末を切り替えたとき、もう切れた「使っていいよ」を立っていると数えない（#1653）。
+    func testAnExpiredGoAheadIsNotCounted() async throws {
+        func device(_ id: String, _ kind: DeviceKind, off: Date?) -> Device {
+            Device(id: id, name: id, kind: kind, runs_sessions: kind == .mac, available: true, changed_at: nil, off_at: off, mounts: [])
+        }
+        for (off, goAhead) in [(Date().addingTimeInterval(-60), false), (Date().addingTimeInterval(3600), true)] {
+            let list = DeviceList(
+                generated_at: Date(), devices: [device("macbook", .mac, off: nil), device("phone", .phone, off: off)],
+                work_host: nil, go_ahead: true, project_hosts: [], service_host: "server", service_mounts: [])
+            let model = model(
+                FakeTransport([
+                    .status(200, try DeckJSON.encoder().encode(list)),
+                    .status(200, try DeckJSON.encoder().encode(device("macbook", .mac, off: nil))),
+                ]))
+            await model.loadDevices()
+            await model.setDeviceAvailable("macbook", available: true)
+            XCTAssertEqual(model.devices?.go_ahead, goAhead)
+        }
+    }
+
     func testLoadProgressStoresPage() async throws {
         let transport = FakeTransport([.status(200, try fixture("progress_page"))])
         let model = model(transport)
