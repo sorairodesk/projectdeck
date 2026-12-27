@@ -30,7 +30,7 @@ const SILENT: Duration = Duration::from_secs(45);
 const INPUT_WAITING: usize = 1024 * 1024;
 /// 文1つを持つのにかかる分。空の文を送り続けても、[`INPUT_WAITING`] で止まるようにする。
 const INPUT_EACH: usize = 64;
-/// 切れる直前に届いた文字を、シェルに渡し終えるのを待つ時間。
+/// 切れる直前に届いた文字を、読み終えてシェルに渡し終えるのを待つ時間。
 const LAST_INPUT: Duration = Duration::from_secs(1);
 /// 切ると伝えてから、相手が切るのを待つ時間。
 const GOODBYE: Duration = Duration::from_secs(2);
@@ -272,7 +272,26 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
         // 相手はまだつながっているが、これで終わり。`Some(true)` なら、最後の文まで送った。
         let last = loop {
             tokio::select! {
-                said = &mut sending => break said.is_ok().then_some(true),
+                said = &mut sending => {
+                    if said.is_ok() {
+                        break Some(true);
+                    }
+                    // 相手が切れたと、送る側が先に気づいた。届いていた分は受ける側からまだ読めるので、読みながら
+                    // シェルに渡す。渡す側は、読み終わって待ちがなくなるか、打てなくなると終わる。
+                    if !wrote {
+                        let rest = async {
+                            tokio::select! {
+                                () = &mut writing => {}
+                                () = async {
+                                    (&mut reading).await;
+                                    std::future::pending().await
+                                } => {}
+                            }
+                        };
+                        let _ = timeout(LAST_INPUT, rest).await;
+                    }
+                    break None;
+                }
                 () = &mut reading => {
                     if !wrote {
                         let _ = timeout(LAST_INPUT, &mut writing).await;
