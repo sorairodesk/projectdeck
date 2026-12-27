@@ -848,6 +848,8 @@ struct TwoHosts {
     folders: Arc<std::sync::atomic::AtomicUsize>,
     /// Mac に作業フォルダを用意できない。
     no_folder: Arc<std::sync::atomic::AtomicBool>,
+    /// 用意できないときも、この Issue の分だけは用意できる（0 はなし）。
+    folder_for: Arc<std::sync::atomic::AtomicU32>,
 }
 
 const MAC: &str = "macbook";
@@ -860,7 +862,8 @@ async fn two_hosts() -> TwoHosts {
 async fn two_hosts_with(here: bool) -> TwoHosts {
     let folders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let no_folder = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (made, fails) = (folders.clone(), no_folder.clone());
+    let folder_for = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (made, fails, only) = (folders.clone(), no_folder.clone(), folder_for.clone());
     let mac = DeviceSettings {
         id: HostId(MAC.into()),
         name: "MacBook".into(),
@@ -869,9 +872,11 @@ async fn two_hosts_with(here: bool) -> TwoHosts {
             ssh: "user@macbook".into(),
             keys: SshKeys::default(),
             program: "/Users/user/.local/bin/claude".into(),
-            workspaces: Arc::new(move |_, _, _| {
+            workspaces: Arc::new(move |_, target, _| {
                 made.fetch_add(1, Ordering::SeqCst);
-                match fails.load(Ordering::SeqCst) {
+                let works = matches!(target, BindingTarget::Work(work)
+                    if work.issue.0 == only.load(Ordering::SeqCst));
+                match fails.load(Ordering::SeqCst) && !works {
                     true => Err("clone がない".into()),
                     false => Ok(PathBuf::from("/Users/user/wt")),
                 }
@@ -895,6 +900,7 @@ async fn two_hosts_with(here: bool) -> TwoHosts {
         app,
         folders,
         no_folder,
+        folder_for,
     }
 }
 
@@ -915,6 +921,39 @@ impl TwoHosts {
             .into_iter()
             .map(host)
             .collect()
+    }
+
+    /// Todo の Track を足す。
+    async fn add_issues(&self, issues: std::ops::RangeInclusive<u32>) {
+        {
+            let mut works = self.h.works.lock().unwrap();
+            for issue in issues.clone() {
+                let mut work = works.works[0].clone();
+                work.work.issue = IssueNumber(issue);
+                works.works.push(work);
+            }
+        }
+        self.h.service.poll_works().unwrap();
+        for issue in issues {
+            let id = track_id(&self.h, issue).await;
+            adopt(&self.h, &id, &format!("adopt-{issue}")).await;
+        }
+    }
+
+    /// サービスの PC を重くし、利用者の作業を1件動かして、もう置けなくする。その会話を返す。
+    async fn fill_server(&self) -> String {
+        self.add_issues(30..=30).await;
+        monitor(&self.h, HEAVY);
+        self.h.service.measure_before_first_start();
+        let by_user = StartSessionRequest {
+            target: BindingTarget::Work(work_ref(30)),
+            ..start_request(SessionRole::Work, "by-user")
+        };
+        self.hosts(Some(WorkHostChoice::Service), None).await;
+        let first: SessionResponse = read(self.h.post("/v2/sessions", &by_user).await).await;
+        put_state(&self.h, &first.session.id.0, SessionState::Working);
+        self.hosts(Some(WorkHostChoice::Auto), None).await;
+        first.session.id.0
     }
 
     fn folders(&self) -> usize {
@@ -1066,6 +1105,120 @@ async fn a_host_without_a_folder_leaves_the_wait_for_the_limit() {
     }
 }
 
+/// 選び直した端末に作業フォルダを用意できないとき、1回の見回りでは、待つ作業が何件あってもつなぎに行くのは1回だけ。
+/// 用意できる別の作業は、あとの回にその端末で始まる（#1823）。
+#[tokio::test]
+async fn one_round_tries_a_host_without_a_folder_only_once() {
+    let t = two_hosts().await;
+    t.add_issues(3..=7).await;
+    let first = started_session(&start(&t.h, &t.app, 2).await);
+    put_on_mac(&t.h, &first, SessionState::Working);
+    t.no_folder.store(true, Ordering::SeqCst);
+    t.folder_for.store(6, Ordering::SeqCst);
+    t.out(None, "server", RateLimitKind::Session, 7_200);
+    let waiting = [1, 3, 4, 5, 6, 7];
+    for issue in waiting {
+        auto(&t.h, issue, &format!("{issue} を実装する")).await;
+    }
+    assert_eq!((t.ran_on().len(), t.folders()), (1, 1));
+    let mut rounds = 0;
+    while t.ran_on().len() == 1 && rounds < waiting.len() {
+        let before = t.folders();
+        t.h.advance(10);
+        t.h.service.start_ready_tracks().unwrap();
+        rounds += 1;
+        assert_eq!(t.folders(), before + 1, "{rounds} 回目");
+    }
+    assert_eq!(starts(&t.h, "6 を実装する").len(), 1, "{rounds} 回目");
+    assert_eq!(t.ran_on().pop().unwrap().as_deref(), Some(MAC));
+    for issue in [1, 7] {
+        let label = badge(&t.h, issue).await.unwrap();
+        assert!(label.contains("利用枠の戻り待ち"), "#{issue}: {label}");
+    }
+}
+
+/// この回はつなぎに行かなかった端末でも、順が先の作業が次に試すので、あとからの頼みは取らない。
+#[tokio::test]
+async fn a_host_skipped_this_round_is_not_taken_from_work_ahead() {
+    let t = two_hosts().await;
+    t.add_issues(3..=4).await;
+    let first = started_session(&start(&t.h, &t.app, 2).await);
+    put_on_mac(&t.h, &first, SessionState::Working);
+    t.no_folder.store(true, Ordering::SeqCst);
+    t.folder_for.store(3, Ordering::SeqCst);
+    t.out(None, "server", RateLimitKind::Session, 7_200);
+    for (issue, rank) in [(1, Priority::P0), (3, Priority::P1), (4, Priority::P2)] {
+        priority(&t.h, issue, rank).await;
+    }
+    for issue in [1, 3] {
+        auto(&t.h, issue, &format!("{issue} を実装する")).await;
+    }
+    t.h.service.start_ready_tracks().unwrap();
+    assert_eq!((t.ran_on().len(), t.folders()), (1, 2));
+    let asked = start(&t.h, &t.app, 4).await;
+    assert_eq!((&asked["reason"], t.folders()), (&json!("host"), 2));
+    t.h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&t.h, "3 を実装する").len(), 1);
+}
+
+/// 端末を選び直すときも、順が先の作業が待つ枠と空きは取らない（#1823）。先の作業が待っていない端末でなら始める。
+#[tokio::test]
+async fn another_host_is_not_taken_from_work_ahead() {
+    /// 先に並ぶ #1 の待ち方。
+    #[derive(Debug, Clone, Copy)]
+    enum Ahead {
+        /// Mac を名指しした。
+        OnMac,
+        /// どちらの枠も切れていて、`(Mac, サービスの PC)` の秒数で戻る。
+        Both(i64, i64),
+        /// サービスの PC の枠は残っているが、混んでいて置けない。
+        Busy,
+    }
+    use Ahead::{Both, Busy, OnMac};
+    for (ahead, first_on, then_on) in [
+        (OnMac, vec![None], vec![None, Some(MAC)]),
+        (Both(3_600, 3_600), vec![], vec![Some(MAC), None]),
+        (Both(3_600, 7_200), vec![], vec![Some(MAC)]),
+        (Both(7_200, 3_600), vec![], vec![None]),
+        (Busy, vec![], vec![None]),
+    ] {
+        let t = two_hosts().await;
+        priority(&t.h, 1, Priority::P1).await;
+        priority(&t.h, 2, Priority::P2).await;
+        let mut filling = None;
+        let held = match ahead {
+            OnMac => {
+                t.out(None, MAC, RateLimitKind::Session, 3_600);
+                t.ask_on(1, MAC).await
+            }
+            Both(mac, server) => {
+                t.out(None, MAC, RateLimitKind::Session, mac);
+                t.out(None, "server", RateLimitKind::Session, server);
+                start(&t.h, &t.app, 1).await
+            }
+            Busy => {
+                t.out(None, MAC, RateLimitKind::Session, 7_200);
+                filling = Some(t.fill_server().await);
+                start(&t.h, &t.app, 1).await
+            }
+        };
+        assert_eq!(held["reason"], "usage", "{ahead:?}: {held}");
+        // 見回りの前に、枠か空きが戻り、頼みが届く。
+        t.h.advance(3_660);
+        if let Some(id) = &filling {
+            put_state(&t.h, id, SessionState::Idle);
+        }
+        let asked = start(&t.h, &t.app, 2).await;
+        let on = |hosts: &[Option<&str>]| -> Vec<Option<String>> {
+            hosts.iter().map(|host| host.map(Into::into)).collect()
+        };
+        assert_eq!(t.ran_on(), on(&first_on), "{ahead:?}: {asked}");
+        t.h.service.start_ready_tracks().unwrap();
+        assert_eq!(t.ran_on(), on(&then_on), "{ahead:?}");
+        assert_eq!(starts(&t.h, "#1 を実装する").len(), 1, "{ahead:?}");
+    }
+}
+
 /// 選び直した先がサービスの PC で、そこに作業フォルダを用意できないときも、同じように枠の戻りを待つ。
 #[tokio::test]
 async fn the_service_host_without_a_folder_leaves_the_wait_for_the_limit() {
@@ -1090,16 +1243,7 @@ async fn the_service_host_without_a_folder_leaves_the_wait_for_the_limit() {
 #[tokio::test]
 async fn a_busy_host_with_room_leaves_the_wait_for_the_limit() {
     let t = two_hosts().await;
-    monitor(&t.h, HEAVY);
-    t.h.service.measure_before_first_start();
-    let by_user = StartSessionRequest {
-        target: BindingTarget::Work(work_ref(2)),
-        ..start_request(SessionRole::Work, "by-user")
-    };
-    t.hosts(Some(WorkHostChoice::Service), None).await;
-    let first: SessionResponse = read(t.h.post("/v2/sessions", &by_user).await).await;
-    put_state(&t.h, &first.session.id.0, SessionState::Working);
-    t.hosts(Some(WorkHostChoice::Auto), None).await;
+    t.fill_server().await;
     t.out(None, MAC, RateLimitKind::Session, 3_600);
     let held = start(&t.h, &t.app, 1).await;
     assert_eq!(held["reason"], "usage", "{held}");

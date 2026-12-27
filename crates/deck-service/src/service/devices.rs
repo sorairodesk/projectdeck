@@ -212,7 +212,8 @@ impl Service {
                         .place(project, asked, &capacity, &prefer, except)
                 };
                 let elsewhere = prefer
-                    .first()
+                    .iter()
+                    .find(|id| !except.contains(id))
                     .is_some_and(|id| id != self.devices.service_host());
                 // 作業フォルダがもうある端末と、選んである端末は、Deck の clone より優先する。Deck の clone があれば、
                 // サービスの PC が `except` にあっても、ほかの端末には替えない（#2168）。

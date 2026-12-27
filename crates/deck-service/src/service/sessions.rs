@@ -8,8 +8,10 @@ use deck_api::*;
 use super::bot_control::gate::BotTarget;
 use super::bot_send::queued;
 use super::claude_account::{UsageSeat, limit_refusal_until};
+use super::devices::is_busy_refusal;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::executor_guard::{guard_refusal, is_guard_refusal};
+use super::start_queue::WaitedSeats;
 use super::{
     Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
@@ -17,6 +19,7 @@ use super::{
 use crate::devices::placement::AskedBy;
 use crate::{DeviceSettings, GuardedDirs, WorkHint, check_model, view};
 use deck_sources::TranscriptBlock;
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 /// `owners` がすべて同じ設定のアカウントなら、そのフォルダを `GH_CONFIG_DIR` で渡す環境変数。
@@ -833,6 +836,8 @@ impl Service {
             (project, track_model)
         };
         let fallback = self.role_now(role);
+        // 最後に利用枠で断ったときの、アカウントとモデル。
+        let seat = RefCell::new(None);
         // 動かすホストとモデルが決まったあとの、アカウント・利用枠・予算の確かめ。
         let settle = |remote: Option<&RemoteHost>, model: String, source: ModelSource| {
             // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
@@ -847,9 +852,9 @@ impl Service {
                 _ => None,
             };
             let limited = |model: &str| match &login {
-                Some(login) => self
-                    .refuse_on_limit(login, model, ahead)
-                    .inspect_err(|_| self.note_usage_seat(&targets, login, model)),
+                Some(login) => self.refuse_on_limit(login, model, ahead).inspect_err(|_| {
+                    seat.replace(Some((login.clone(), model.to_owned())));
+                }),
                 None => Ok(()),
             };
             // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
@@ -875,8 +880,17 @@ impl Service {
         // ログインの利用枠が切れていたホストと、その断り（いちばん早く戻るもの）。
         let mut spent: Vec<HostId> = Vec::new();
         let mut refused: Option<(Timestamp, ApiError)> = None;
+        // そのときに待つことになる枠。同じ枠を待つ作業を、あとの頼みが追い越さないように覚える。
+        let mut waited = WaitedSeats::default();
+        let wait = |limit: ApiError, waited: &WaitedSeats| {
+            self.note_usage_seats(&targets, waited);
+            limit
+        };
         // 前に選び直したとき、作業フォルダを用意できなかったホスト。選び直すときだけ外す。
         let without_folder = self.devices.without_folder(primary, self.clock.now());
+        // ほかの作業のフォルダを用意できなかったばかりの端末も、この回の見回りの間は外す。
+        let mut skipped = self.devices.without_folder_this_round();
+        skipped.retain(|host| !without_folder.contains(host));
         let (host, data, remote, harness, source, (model, lowered_from, once, login, account)) = loop {
             // 作業用のセッションは、企画で決めた PC（決めていなければ、空きを見て選んだホスト）で動かし、
             // 作業フォルダは企画で決めたデータの PC に置く。
@@ -884,12 +898,18 @@ impl Service {
                 SessionRole::Work => {
                     let except = match spent.is_empty() {
                         true => Vec::new(),
-                        false => [&spent[..], &without_folder[..]].concat(),
+                        false => [&spent[..], &without_folder[..], &skipped[..]].concat(),
                     };
                     let plan = match self.place_work(&state, chosen_for, primary, asked, &except) {
                         Ok(plan) => plan,
-                        // 残りのホストには置けないので、枠が戻るのを待つ。
-                        Err(error) => return Err(refused.map_or(error, |(_, limit)| limit)),
+                        Err(error) => {
+                            let Some((_, limit)) = refused else {
+                                return Err(error);
+                            };
+                            // 残りのホストには置けないので、枠が戻るのを待つ。
+                            waited.host = is_busy_refusal(&error.message) || !skipped.is_empty();
+                            return Err(wait(limit, &waited));
+                        }
                     };
                     let find =
                         |host: Option<HostId>| host.and_then(|host| self.devices.find(&host));
@@ -902,7 +922,7 @@ impl Service {
             if spent.contains(host)
                 && let Some((_, limit)) = refused
             {
-                return Err(limit);
+                return Err(wait(limit, &waited));
             }
             let remote = run.and_then(DeviceSettings::remote_host);
             // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
@@ -929,13 +949,14 @@ impl Service {
             let Some(back) = limit_refusal_until(&error.message) else {
                 return Err(error);
             };
+            waited.seats.extend(seat.take());
             let sooner = refused.take().filter(|(soonest, _)| *soonest <= back);
             let limit = sooner.unwrap_or((back, error));
             // このホストを除いて、既定のログインに枠のある別のホストを選び直す（#1823）。
             if !self.uses_default_login(&targets)?
                 || self.conversation_stays_on(&state, primary, host)
             {
-                return Err(limit.1);
+                return Err(wait(limit.1, &waited));
             }
             refused = Some(limit);
             spent.push(host.clone());
@@ -962,7 +983,7 @@ impl Service {
                     "deck-service: 利用枠が切れていない {} で作業を始められないので、枠が戻るのを待つ: {}",
                     host.0, error.message
                 );
-                return Err(limit);
+                return Err(wait(limit, &waited));
             }
             (Err(error), None) => return Err(error),
         };

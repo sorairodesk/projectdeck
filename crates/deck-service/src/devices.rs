@@ -216,8 +216,26 @@ pub struct Devices {
     seen: Timestamp,
     /// もうすぐ切れることを、最後に送ろうとした時刻。
     noticed: Mutex<Option<Timestamp>>,
-    /// 選び直したのに作業フォルダを用意できなかったホストと作業と、その時刻。ほかのロックを持ったまま取ってよい。
-    no_folder: Mutex<Vec<(HostId, BindingTarget, Timestamp)>>,
+    /// 選び直したのに作業フォルダを用意できなかった覚え。ほかのロックを持ったまま取ってよい。
+    no_folder: Mutex<NoFolder>,
+}
+
+/// 利用枠が切れて選び直したのに、作業フォルダを用意できなかった覚え（#1823）。
+#[derive(Debug, Default)]
+struct NoFolder {
+    /// ホストと作業と、その時刻。
+    failed: Vec<(HostId, BindingTarget, Timestamp)>,
+    /// 待っている作業の見回りの間だけ持つ、この回に用意できなかった端末。
+    round: Option<Vec<HostId>>,
+}
+
+/// 待っている作業の、1回の見回り（[`Devices::folder_round`]）。
+pub(crate) struct FolderRound<'a>(&'a Devices);
+
+impl Drop for FolderRound<'_> {
+    fn drop(&mut self) {
+        crate::service::lock(&self.0.no_folder).round = None;
+    }
 }
 
 impl Devices {
@@ -332,19 +350,39 @@ impl Devices {
 
     /// 利用枠が切れて選び直した `host` に、`work` の作業フォルダを用意できなかった。
     pub(crate) fn note_no_folder(&self, host: &HostId, work: &BindingTarget, now: Timestamp) {
-        let mut failed = crate::service::lock(&self.no_folder);
+        let mut kept = crate::service::lock(&self.no_folder);
+        let failed = &mut kept.failed;
         failed.retain(|(_, _, at)| at.secs_until(now) < NO_FOLDER_REST_SECS);
         failed.push((host.clone(), work.clone(), now));
+        // サービスの PC はつなぎに行かないので、ほかの作業を待たせない。
+        if *host != self.service
+            && let Some(round) = &mut kept.round
+        {
+            round.push(host.clone());
+        }
+    }
+
+    /// 待っている作業の見回りを1回始める。返したものを持つ間は、作業フォルダを用意できなかった端末を、同じ回のほかの
+    /// 作業の選び直しでも外す（待つ作業の数だけ SSH の時間切れを待たないため）。
+    pub(crate) fn folder_round(&self) -> FolderRound<'_> {
+        crate::service::lock(&self.no_folder).round = Some(Vec::new());
+        FolderRound(self)
+    }
+
+    /// この回の見回りで、作業フォルダを用意できなかった端末。見回りの外では空。
+    pub(crate) fn without_folder_this_round(&self) -> Vec<HostId> {
+        let kept = crate::service::lock(&self.no_folder);
+        kept.round.clone().unwrap_or_default()
     }
 
     /// `work` の作業フォルダを用意できなかったばかりで、選び直すときの候補から外すホスト。見回りのたびに SSH で
     /// つなぎに行かないようにする。
     pub(crate) fn without_folder(&self, work: &BindingTarget, now: Timestamp) -> Vec<HostId> {
-        let failed = crate::service::lock(&self.no_folder);
+        let kept = crate::service::lock(&self.no_folder);
         let rests = |(_, of, at): &&(HostId, BindingTarget, Timestamp)| {
             of == work && at.secs_until(now) < NO_FOLDER_REST_SECS
         };
-        let hosts = failed.iter().filter(rests);
+        let hosts = kept.failed.iter().filter(rests);
         hosts.map(|(host, ..)| host.clone()).collect()
     }
 
@@ -1048,7 +1086,6 @@ mod tests {
         (file, load)
     }
 
-    /// 7日ちょうどで切れ、起こし直しても、ON にし直しても、切る時刻は1つに決まる。Mac の印は切らない。
     /// 作業フォルダを用意できなかった覚えは、その作業だけに効き、5分で切れる（#1823）。
     #[test]
     fn a_host_without_a_folder_rests_only_for_that_work() {
@@ -1061,6 +1098,27 @@ mod tests {
         assert_eq!(devices.without_folder(&work("a"), at(300)), []);
     }
 
+    /// 見回りの間だけ、用意できなかった端末をほかの作業にも伝える。サービスの PC は伝えない（#1823）。
+    #[test]
+    fn a_device_without_a_folder_rests_for_everyone_during_a_round() {
+        let service = HostId("server".into());
+        let devices = Devices::in_memory(Vec::new()).serving(service.clone(), Vec::new());
+        let mac = HostId("mac".into());
+        let work = BindingTarget::Track(TrackId("a".into()));
+        let round = devices.folder_round();
+        devices.note_no_folder(&service, &work, at(0));
+        devices.note_no_folder(&mac, &work, at(0));
+        assert_eq!(
+            devices.without_folder_this_round(),
+            std::slice::from_ref(&mac)
+        );
+        drop(round);
+        assert_eq!(devices.without_folder_this_round(), []);
+        devices.note_no_folder(&mac, &work, at(0));
+        assert_eq!(devices.without_folder_this_round(), []);
+    }
+
+    /// 7日ちょうどで切れ、起こし直しても、ON にし直しても、切る時刻は1つに決まる。Mac の印は切らない。
     #[test]
     fn the_phone_flag_turns_off_after_a_week() {
         let (_, load) = phone_in("week");

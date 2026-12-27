@@ -242,6 +242,15 @@ struct QueueFile {
     moved: Vec<Moved>,
 }
 
+/// 利用枠の戻り待ちの作業が待つもの。どれか1つで始められる。
+#[derive(Debug, Clone, Default)]
+pub(super) struct WaitedSeats {
+    /// 端末を選び直しながら断られた枠の、アカウント（枠切れの記録での名前）とモデル。
+    pub(super) seats: Vec<(String, String)>,
+    /// ほかの端末に置ければ始められる（混んでいたか、この回はもうつなぎに行かなかった）。
+    pub(super) host: bool,
+}
+
 /// 待ち行列。ほかのロックを持ったまま取ってよい（中でほかのロックを取らない）。
 #[derive(Debug, Default)]
 pub(crate) struct StartQueue {
@@ -250,8 +259,8 @@ pub(crate) struct StartQueue {
     /// 順番のアカウントがどれも利用枠切れで始められない Track と、いちばん早く戻る時刻（#683）。自動で始める
     /// Track も入る。始めようとするたびに入れ直すので、残さない。
     limited: BTreeMap<TrackId, Timestamp>,
-    /// 利用枠の戻り待ちの Track を最後に断ったときの、アカウントとモデル（#1823）。[`Self::limited`] と同じく残さない。
-    seats: BTreeMap<TrackId, (String, String)>,
+    /// 利用枠の戻り待ちの Track が、最後に断られたときに待つことになった枠（#1823）。[`Self::limited`] と同じく残さない。
+    seats: BTreeMap<TrackId, WaitedSeats>,
     /// 番が来ても始まらないわけのうち、カードに出したもの。
     blocks: StartBlocks,
     /// 前の Track の問題のうち、待っているカードに出したもの（#1450）。
@@ -447,14 +456,21 @@ impl StartQueue {
         self.problems.replace(problems)
     }
 
-    /// `track` が戻りを待つ利用枠。
-    pub(super) fn usage_seat(&self, track: &TrackId) -> Option<UsageSeat> {
-        let (login, model) = self.seats.get(track)?.clone();
-        Some(UsageSeat {
+    /// `track` が戻りを待つ利用枠。端末を選び直した作業は、断られた端末の数だけある。
+    pub(super) fn usage_seats(&self, track: &TrackId) -> Vec<UsageSeat> {
+        let back_at = self.back_at(track);
+        let waited = self.seats.get(track).cloned().unwrap_or_default();
+        let seat = |(login, model)| UsageSeat {
             login,
             model,
-            back_at: self.back_at(track),
-        })
+            back_at,
+        };
+        waited.seats.into_iter().map(seat).collect()
+    }
+
+    /// 利用枠の戻りを待つ `track` が、枠のあるほかの端末に置けるのも待っているか。
+    pub(super) fn waits_for_host_too(&self, track: &TrackId) -> bool {
+        self.seats.get(track).is_some_and(|waited| waited.host)
     }
 
     /// 自動で始める `track` の作業フォルダを用意できなかったので、まだやり直さない間か。
@@ -1250,13 +1266,12 @@ impl Service {
         }
     }
 
-    /// `targets` の Track を利用枠切れで断ったときの、アカウントとモデルを覚える（#1823）。
-    pub(super) fn note_usage_seat(&self, targets: &[BindingTarget], login: &str, model: &str) {
+    /// `targets` の Track を利用枠切れで断ったときの、待つ枠を覚える（#1823）。
+    pub(super) fn note_usage_seats(&self, targets: &[BindingTarget], waited: &WaitedSeats) {
         let mut queue = lock(&self.start_queue);
         for target in targets {
             if let BindingTarget::Track(id) = target {
-                let seat = (login.to_owned(), model.to_owned());
-                queue.seats.insert(id.clone(), seat);
+                queue.seats.insert(id.clone(), waited.clone());
             }
         }
     }
