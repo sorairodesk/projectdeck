@@ -46,6 +46,7 @@ use super::claude_account::{UsageSeat, limit_refusal_until};
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::DotWrite;
 use super::drain::is_drain_refusal;
+use super::executor_guard::{is_leaving, reads_only};
 use super::start_gate::{is_passing_folder_refusal, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_round::{Round, StartBlock, StartBlocks, waits_auto};
@@ -241,6 +242,15 @@ struct QueueFile {
     moved: Vec<Moved>,
 }
 
+/// 利用枠の戻り待ちの作業が待つもの。どれか1つで始められる。
+#[derive(Debug, Clone, Default)]
+pub(super) struct WaitedSeats {
+    /// 端末を選び直しながら断られた枠の、アカウント（枠切れの記録での名前）とモデル。
+    pub(super) seats: Vec<(String, String)>,
+    /// ほかの端末に置ければ始められる（混んでいたか、この回はもうつなぎに行かなかった）。
+    pub(super) host: bool,
+}
+
 /// 待ち行列。ほかのロックを持ったまま取ってよい（中でほかのロックを取らない）。
 #[derive(Debug, Default)]
 pub(crate) struct StartQueue {
@@ -249,8 +259,8 @@ pub(crate) struct StartQueue {
     /// 順番のアカウントがどれも利用枠切れで始められない Track と、いちばん早く戻る時刻（#683）。自動で始める
     /// Track も入る。始めようとするたびに入れ直すので、残さない。
     limited: BTreeMap<TrackId, Timestamp>,
-    /// 利用枠の戻り待ちの Track を最後に断ったときの、アカウントとモデル（#1823）。[`Self::limited`] と同じく残さない。
-    seats: BTreeMap<TrackId, (String, String)>,
+    /// 利用枠の戻り待ちの Track が、最後に断られたときに待つことになった枠（#1823）。[`Self::limited`] と同じく残さない。
+    seats: BTreeMap<TrackId, WaitedSeats>,
     /// 番が来ても始まらないわけのうち、カードに出したもの。
     blocks: StartBlocks,
     /// 前の Track の問題のうち、待っているカードに出したもの（#1450）。
@@ -446,14 +456,21 @@ impl StartQueue {
         self.problems.replace(problems)
     }
 
-    /// `track` が戻りを待つ利用枠。
-    pub(super) fn usage_seat(&self, track: &TrackId) -> Option<UsageSeat> {
-        let (login, model) = self.seats.get(track)?.clone();
-        Some(UsageSeat {
+    /// `track` が戻りを待つ利用枠。端末を選び直した作業は、断られた端末の数だけある。
+    pub(super) fn usage_seats(&self, track: &TrackId) -> Vec<UsageSeat> {
+        let back_at = self.back_at(track);
+        let waited = self.seats.get(track).cloned().unwrap_or_default();
+        let seat = |(login, model)| UsageSeat {
             login,
             model,
-            back_at: self.back_at(track),
-        })
+            back_at,
+        };
+        waited.seats.into_iter().map(seat).collect()
+    }
+
+    /// 利用枠の戻りを待つ `track` が、枠のあるほかの端末に置けるのも待っているか。
+    pub(super) fn waits_for_host_too(&self, track: &TrackId) -> bool {
+        self.seats.get(track).is_some_and(|waited| waited.host)
     }
 
     /// 自動で始める `track` の作業フォルダを用意できなかったので、まだやり直さない間か。
@@ -806,6 +823,16 @@ fn wait_label(reason: StartWait, cap: Option<u32>) -> String {
     label.to_owned()
 }
 
+/// Codex の会話が開いているので、自動で始めずに待つ Track の札（#2178）。
+const CODEX_WAIT: &str = "開いている Codex の会話が終わるのを待っている（終わったら自動で開始）";
+
+/// `track` の作業を、まだ終わっていない Codex の会話が受け持つか。
+fn has_codex(state: &StoredState, track: &Track) -> bool {
+    let sessions = work_sessions(state, track).into_iter();
+    let mut open = sessions.filter(|s| !is_ended(s.state) && !is_leaving(s));
+    open.any(reads_only)
+}
+
 /// 作業フォルダを用意できない Track の札。残っている Codex のせいなら、`codex_view.rs` が書き換える。
 pub(super) const FOLDER_WAIT: &str = "まだ作業フォルダを用意できない（できしだい自動で開始）";
 
@@ -889,8 +916,13 @@ pub(super) fn fill_cards(
         // 自動の開始を待つ Track に「今始める」頼みが届いて並んでいれば、待っているのは前の Track ではない。
         let over = matches!(reason, StartWait::Usage | StartWait::Approval);
         if !waits_now || over || (queued && auto) {
+            let codex =
+                reason == StartWait::SessionBusy && !queued && has_codex(state, &card.track);
             order.badge = Some(CardBadge {
-                label: wait_label(reason, wait.and_then(|wait| wait.cap)),
+                label: match codex {
+                    true => CODEX_WAIT.into(),
+                    false => wait_label(reason, wait.and_then(|wait| wait.cap)),
+                },
                 tone: CardTone::Idle,
             });
         }
@@ -1234,13 +1266,12 @@ impl Service {
         }
     }
 
-    /// `targets` の Track を利用枠切れで断ったときの、アカウントとモデルを覚える（#1823）。
-    pub(super) fn note_usage_seat(&self, targets: &[BindingTarget], login: &str, model: &str) {
+    /// `targets` の Track を利用枠切れで断ったときの、待つ枠を覚える（#1823）。
+    pub(super) fn note_usage_seats(&self, targets: &[BindingTarget], waited: &WaitedSeats) {
         let mut queue = lock(&self.start_queue);
         for target in targets {
             if let BindingTarget::Track(id) = target {
-                let seat = (login.to_owned(), model.to_owned());
-                queue.seats.insert(id.clone(), seat);
+                queue.seats.insert(id.clone(), waited.clone());
             }
         }
     }

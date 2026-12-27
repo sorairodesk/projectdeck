@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex};
 
 use deck_agent::{RemoteHost, SshKeys};
 use deck_api::{
-    BotHost, DataHostChoice, Device, DeviceKind, DeviceList, HostCapacityList, HostId, HostPlan,
-    PlanError, ProjectHostPool, ProjectHosts, ProjectId, SetProjectHostsRequest, Timestamp,
-    WorkHostChoice,
+    BindingTarget, BotHost, DataHostChoice, Device, DeviceKind, DeviceList, HostCapacityList,
+    HostId, HostPlan, PlanError, ProjectHostPool, ProjectHosts, ProjectId, SetProjectHostsRequest,
+    Timestamp, WorkHostChoice,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +44,9 @@ const GO_AHEAD_NOTICE_SECS: i64 = 24 * 3600;
 
 /// 切る前の知らせを送れなかったとき、送り直すまでの秒数。
 const NOTICE_RETRY_SECS: i64 = 10 * 60;
+
+/// 利用枠が切れて選び直したホストに作業フォルダを用意できなかったとき、同じ作業をまたそこで試すまでの秒数（#1823）。
+const NO_FOLDER_REST_SECS: i64 = 5 * 60;
 
 /// SSH で入って作業用のセッションを動かす端末の設定。
 #[derive(Clone)]
@@ -213,6 +216,26 @@ pub struct Devices {
     seen: Timestamp,
     /// もうすぐ切れることを、最後に送ろうとした時刻。
     noticed: Mutex<Option<Timestamp>>,
+    /// 選び直したのに作業フォルダを用意できなかった覚え。ほかのロックを持ったまま取ってよい。
+    no_folder: Mutex<NoFolder>,
+}
+
+/// 利用枠が切れて選び直したのに、作業フォルダを用意できなかった覚え（#1823）。
+#[derive(Debug, Default)]
+struct NoFolder {
+    /// ホストと作業と、その時刻。
+    failed: Vec<(HostId, BindingTarget, Timestamp)>,
+    /// 待っている作業の見回りの間だけ持つ、この回に用意できなかった端末。
+    round: Option<Vec<HostId>>,
+}
+
+/// 待っている作業の、1回の見回り（[`Devices::folder_round`]）。
+pub(crate) struct FolderRound<'a>(&'a Devices);
+
+impl Drop for FolderRound<'_> {
+    fn drop(&mut self) {
+        crate::service::lock(&self.0.no_folder).round = None;
+    }
 }
 
 impl Devices {
@@ -236,6 +259,7 @@ impl Devices {
             clock: Arc::new(SystemClock),
             seen: SystemClock.now(),
             noticed: Mutex::new(None),
+            no_folder: Mutex::default(),
         }
     }
 
@@ -283,6 +307,7 @@ impl Devices {
             clock: Arc::new(SystemClock),
             seen: SystemClock.now(),
             noticed: Mutex::new(None),
+            no_folder: Mutex::default(),
         })
     }
 
@@ -321,6 +346,44 @@ impl Devices {
         self.seen = clock.now();
         self.clock = clock;
         self
+    }
+
+    /// 利用枠が切れて選び直した `host` に、`work` の作業フォルダを用意できなかった。
+    pub(crate) fn note_no_folder(&self, host: &HostId, work: &BindingTarget, now: Timestamp) {
+        let mut kept = crate::service::lock(&self.no_folder);
+        let failed = &mut kept.failed;
+        failed.retain(|(_, _, at)| at.secs_until(now) < NO_FOLDER_REST_SECS);
+        failed.push((host.clone(), work.clone(), now));
+        // サービスの PC はつなぎに行かないので、ほかの作業を待たせない。
+        if *host != self.service
+            && let Some(round) = &mut kept.round
+        {
+            round.push(host.clone());
+        }
+    }
+
+    /// 待っている作業の見回りを1回始める。返したものを持つ間は、作業フォルダを用意できなかった端末を、同じ回のほかの
+    /// 作業の選び直しでも外す（待つ作業の数だけ SSH の時間切れを待たないため）。
+    pub(crate) fn folder_round(&self) -> FolderRound<'_> {
+        crate::service::lock(&self.no_folder).round = Some(Vec::new());
+        FolderRound(self)
+    }
+
+    /// この回の見回りで、作業フォルダを用意できなかった端末。見回りの外では空。
+    pub(crate) fn without_folder_this_round(&self) -> Vec<HostId> {
+        let kept = crate::service::lock(&self.no_folder);
+        kept.round.clone().unwrap_or_default()
+    }
+
+    /// `work` の作業フォルダを用意できなかったばかりで、選び直すときの候補から外すホスト。見回りのたびに SSH で
+    /// つなぎに行かないようにする。
+    pub(crate) fn without_folder(&self, work: &BindingTarget, now: Timestamp) -> Vec<HostId> {
+        let kept = crate::service::lock(&self.no_folder);
+        let rests = |(_, of, at): &&(HostId, BindingTarget, Timestamp)| {
+            of == work && at.secs_until(now) < NO_FOLDER_REST_SECS
+        };
+        let hosts = kept.failed.iter().filter(rests);
+        hosts.map(|(host, ..)| host.clone()).collect()
     }
 
     /// ホストの作業用のセッションの上限。書いていなければ `None`。
@@ -577,13 +640,15 @@ impl Devices {
     /// `asked` に bot が選んだホスト（サービスの PC なら [`WorkHostChoice::Service`]）が入る。選んでいなくて、
     /// 企画の作業の PC とデータの PC がどちらも `auto` なら、`capacity` の空きを見て選ぶ
     /// （[`placement`]）。`prefer` は同じ作業を前に動かしたホスト（新しい順）。企画でホストを決めて
-    /// いれば、それに従う。どの場合も、動かすホストが混んでいれば断る（[`placement::busy`]）。
+    /// いれば、それに従う。どの場合も、動かすホストが混んでいれば断る（[`placement::busy`]）。`except` は、空きを
+    /// 見て選ぶときの候補から外すホスト（ログインの利用枠が切れていた。#1823）。
     pub fn place(
         &self,
         project: Option<&ProjectId>,
         asked: AskedBy,
         capacity: &HostCapacityList,
         prefer: &[HostId],
+        except: &[HostId],
     ) -> Result<HostPlan, PlaceError> {
         let saved = self.lock();
         let devices = self.devices(&saved);
@@ -614,7 +679,8 @@ impl Devices {
                         }
                     }
                     WorkHostChoice::Auto => {
-                        return self.place(project, AskedBy::Bot(None), capacity, prefer);
+                        let asked = AskedBy::Bot(None);
+                        return self.place(project, asked, capacity, prefer, except);
                     }
                 };
                 let service = matches!(choice, WorkHostChoice::Service);
@@ -634,6 +700,7 @@ impl Devices {
                     .map(|device| candidate(&device.id, false))
                     .collect();
                 candidates.push(candidate(&self.service, true));
+                candidates.retain(|candidate| !except.contains(&candidate.host));
                 match placement::choose(&candidates, prefer) {
                     Ok(id) if id == self.service => WorkHostChoice::Service,
                     Ok(id) => WorkHostChoice::Device(id),
@@ -945,7 +1012,7 @@ fn save(file: &Path, saved: &Saved) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{FallbackReason, PlanNote};
+    use deck_api::{FallbackReason, PlanNote, TrackId};
 
     use super::*;
 
@@ -1017,6 +1084,38 @@ mod tests {
             }
         };
         (file, load)
+    }
+
+    /// 作業フォルダを用意できなかった覚えは、その作業だけに効き、5分で切れる（#1823）。
+    #[test]
+    fn a_host_without_a_folder_rests_only_for_that_work() {
+        let devices = Devices::none();
+        let host = HostId("mac".into());
+        let work = |id: &str| BindingTarget::Track(TrackId(id.into()));
+        devices.note_no_folder(&host, &work("a"), at(0));
+        assert_eq!(devices.without_folder(&work("a"), at(299)), [host]);
+        assert_eq!(devices.without_folder(&work("b"), at(0)), []);
+        assert_eq!(devices.without_folder(&work("a"), at(300)), []);
+    }
+
+    /// 見回りの間だけ、用意できなかった端末をほかの作業にも伝える。サービスの PC は伝えない（#1823）。
+    #[test]
+    fn a_device_without_a_folder_rests_for_everyone_during_a_round() {
+        let service = HostId("server".into());
+        let devices = Devices::in_memory(Vec::new()).serving(service.clone(), Vec::new());
+        let mac = HostId("mac".into());
+        let work = BindingTarget::Track(TrackId("a".into()));
+        let round = devices.folder_round();
+        devices.note_no_folder(&service, &work, at(0));
+        devices.note_no_folder(&mac, &work, at(0));
+        assert_eq!(
+            devices.without_folder_this_round(),
+            std::slice::from_ref(&mac)
+        );
+        drop(round);
+        assert_eq!(devices.without_folder_this_round(), []);
+        devices.note_no_folder(&mac, &work, at(0));
+        assert_eq!(devices.without_folder_this_round(), []);
     }
 
     /// 7日ちょうどで切れ、起こし直しても、ON にし直しても、切る時刻は1つに決まる。Mac の印は切らない。
@@ -1406,7 +1505,7 @@ mod tests {
         let open = rooms(vec![room("server", 0, 100), room("mac", 0, 100)]);
         assert_eq!(
             devices
-                .place(Some(&p), AskedBy::Bot(None), &open, &[])
+                .place(Some(&p), AskedBy::Bot(None), &open, &[], &[])
                 .unwrap()
                 .run,
             None
@@ -1418,7 +1517,8 @@ mod tests {
                     Some(&p),
                     AskedBy::Bot(None),
                     &open,
-                    std::slice::from_ref(&mac)
+                    std::slice::from_ref(&mac),
+                    &[]
                 )
                 .unwrap()
                 .run,
@@ -1427,7 +1527,7 @@ mod tests {
         // サービスの PC が埋まっていても、explicit の端末へは逃がさず、わけを添えて断る。
         let full = rooms(vec![room("server", 1, 100), room("mac", 0, 100)]);
         let Err(PlaceError::Refused(refused)) =
-            devices.place(Some(&p), AskedBy::Bot(None), &full, &[])
+            devices.place(Some(&p), AskedBy::Bot(None), &full, &[], &[])
         else {
             panic!("置けてしまった");
         };
@@ -1436,7 +1536,7 @@ mod tests {
         let chosen = WorkHostChoice::Device(mac.clone());
         assert_eq!(
             devices
-                .place(Some(&p), AskedBy::Bot(Some(&chosen)), &full, &[])
+                .place(Some(&p), AskedBy::Bot(Some(&chosen)), &full, &[], &[])
                 .unwrap()
                 .run,
             Some(mac.clone())
@@ -1454,7 +1554,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             devices
-                .place(Some(&q), AskedBy::Bot(None), &open, &[])
+                .place(Some(&q), AskedBy::Bot(None), &open, &[], &[])
                 .unwrap()
                 .run,
             None
@@ -1464,7 +1564,7 @@ mod tests {
         devices.set_project_hosts(&p, work(chosen)).unwrap();
         assert_eq!(
             devices
-                .place(Some(&p), AskedBy::Bot(None), &full, &[])
+                .place(Some(&p), AskedBy::Bot(None), &full, &[], &[])
                 .unwrap()
                 .run,
             Some(mac)
@@ -1492,7 +1592,7 @@ mod tests {
         let p = ProjectId("p".into());
         devices.set_available(&mac, true, at(1)).unwrap();
         let place = |list: &HostCapacityList, host: Option<&WorkHostChoice>, prefer: &[HostId]| {
-            devices.place(Some(&p), AskedBy::Bot(host), list, prefer)
+            devices.place(Some(&p), AskedBy::Bot(host), list, prefer, &[])
         };
 
         // 空いていれば、これまでどおり印の立った端末を先に選ぶ。

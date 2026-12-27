@@ -749,6 +749,42 @@ impl Service {
         )))
     }
 
+    /// 企画の作業を、端末ごとの既定のログインで始めることがあるか（#1823）。名前のあるアカウントの枠はどの端末でも同じ
+    /// なので、既定のログインを使わない企画は、端末を選び直しても始められない。
+    pub(super) fn uses_default_login(&self, targets: &[BindingTarget]) -> Result<bool, ApiError> {
+        let found = self.account_project(SessionRole::Work, targets)?;
+        Ok(found.is_none_or(|(set, project)| {
+            let order = set.order_for(&project);
+            order.contains(&AccountSlot::DefaultLogin)
+                || order.is_empty() && set.account_name(&project).is_none()
+        }))
+    }
+
+    /// 端末を選び直したあと、順番（`order`）を使う企画の作業を、その端末の既定のログインの枠が `model` で切れて
+    /// いれば断る（#1823）。始められない端末でアカウントを確かめたり、判断待ちを出したりしないよう、
+    /// [`Self::work_account`] より先に見る。順番を使わない企画は、[`Self::refuse_on_limit`] が見る。
+    pub(super) fn refuse_other_login_on_limit(
+        &self,
+        targets: &[BindingTarget],
+        host: &HostId,
+        model: &str,
+    ) -> Result<(), ApiError> {
+        let found = self.account_project(SessionRole::Work, targets)?;
+        if found.is_none_or(|(set, project)| set.order_for(&project).is_empty()) {
+            return Ok(());
+        }
+        let name = self.login_name(None, host);
+        let limits = self.account_limits().all();
+        match blocking(&name, &limits, Some(model), self.clock.now()) {
+            Some(limit) => Err(conflict(format!(
+                "{LIMIT_HEAD}{}）：{}の既定のログインの利用枠が切れている",
+                limit.until,
+                self.account_host(host)
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// `login` の枠が `model` で切れている間は、新しい作業を断る（#484）。戻る時刻を過ぎても、戻ったと分かる
     /// までは、止まった会話の続き（`limit_resume.rs`）と合わせて [`TRY_EVERY_SECS`] 秒に1件だけ通す。同じ枠の戻りを
     /// 待つ作業が先に並んでいれば（`ahead`）、その1件を先に取らないように断る（#1823）。

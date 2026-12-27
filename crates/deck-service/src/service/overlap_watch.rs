@@ -112,6 +112,9 @@ struct WatchFile {
     /// 「待たせる」を選ばれたのに、できなかった組。次の回に、理由を添えて聞き直す。
     #[serde(default)]
     failed: BTreeMap<String, Failed>,
+    /// 待たせた Track ごとの、止まるように頼んだ会話。続きを Codex に渡すのは、この中のものだけ（#2178）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held: BTreeMap<TrackId, BTreeSet<SessionId>>,
 }
 
 /// 組ごとの判断待ちに出した組。
@@ -504,6 +507,18 @@ impl OverlapWatch {
         self.save();
     }
 
+    /// `track` を待たせるときに、止まるように頼んだ会話を覚える。`waits` でなくなった Track の分は忘れる。
+    pub(super) fn mark_held(
+        &mut self,
+        track: &TrackId,
+        sessions: BTreeSet<SessionId>,
+        waits: impl Fn(&TrackId) -> bool,
+    ) {
+        self.file.held.retain(|id, _| waits(id));
+        self.file.held.insert(track.clone(), sessions);
+        self.save();
+    }
+
     /// 開けなかった判断待ちの組を忘れる。
     fn forget_asked(&mut self, key: &str, id: &AttentionId) {
         if self
@@ -810,11 +825,19 @@ fn chosen(item: &AttentionItem) -> Option<&str> {
     }
 }
 
+/// [`resume_prompt`] にだけある言葉。
+pub(super) const RESUME_MARK: &str =
+    "ぶつかりそうだったので、先の Track が終わるまで止めていました。止める前に push した変更を";
+
+/// Track に書いてある自動の開始の指示が、待たせた作業の続きか。
+pub(super) fn is_resume_prompt(prompt: &str) -> bool {
+    prompt.contains(RESUME_MARK)
+}
+
 /// 待たせた Track を、先の Track が終わったあとに続けるときの指示。
 fn resume_prompt(asked: &Asked) -> String {
     format!(
-        "Track「{}」と同じファイル（{}）を変えていてぶつかりそうだったので、先の Track が終わるまで止めて\
-         いました。止める前に push した変更を土台に、ぶつかるファイルを取り込んだ最新に合わせて直してから、\
+        "Track「{}」と同じファイル（{}）を変えていて{RESUME_MARK}土台に、ぶつかるファイルを取り込んだ最新に合わせて直してから、\
          Track「{}」の作業を続けてください。",
         asked.earlier.title,
         files_text(&asked.files),
@@ -1221,6 +1244,12 @@ impl Service {
             );
         }
         sessions.insert(asked.later.session.clone());
+        let waits = |id: &TrackId| {
+            let auto = state.tracks.iter().find(|track| &track.id == id);
+            auto.and_then(|track| track.auto_start.as_ref())
+                .is_some_and(|auto| auto.started.is_none())
+        };
+        lock(&self.overlap_watch).mark_held(&asked.later.track, sessions.clone(), waits);
         let text = stop_text(asked);
         for session in sessions {
             if let Err(error) = self.tell_session(runtime, &session, &text) {
@@ -1231,6 +1260,12 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// `track` を待たせたときに、止まるように頼んだ会話。
+    pub(super) fn held_by_overlap(&self, track: &TrackId) -> BTreeSet<SessionId> {
+        let watch = lock(&self.overlap_watch);
+        watch.file.held.get(track).cloned().unwrap_or_default()
     }
 
     /// 作業のセッションに Deck から知らせる。ターンの途中なら順番待ちにため、ターンが終わってから渡す
@@ -2084,7 +2119,8 @@ mod tests {
         let stop = stop_text(&asked);
         assert!(stop.starts_with(SESSION_NOTICE) && stop.contains("コミットして push"));
         assert!(split_text(&asked).starts_with(WORKER_NOTICE));
-        assert!(resume_prompt(&asked).contains("Track「t2」の作業を続けて"));
+        let resume = resume_prompt(&asked);
+        assert!(resume.contains("Track「t2」の作業を続けて") && is_resume_prompt(&resume));
     }
 
     #[test]

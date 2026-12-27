@@ -5,7 +5,8 @@ use super::removal::{register, register_p_with, register_with_config};
 use super::*;
 use crate::limit_move::finished;
 use crate::start_queue::{
-    ROOMY, badge, monitor, one_slot, open_queue, put_state, start, started_session, starts,
+    ROOMY, badge, monitor, one_slot, open_queue, put_on_mac, put_state, start, started_session,
+    starts,
 };
 
 /// `target` の clone が、できたことにする。
@@ -745,4 +746,98 @@ async fn an_automatic_start_waits_for_its_own_repository() {
     put_clone(dir.path(), "me/app");
     deck.h.service.start_ready_tracks().unwrap();
     assert_eq!(deck.h.launched().len(), 1);
+}
+
+/// 開発に使える端末 `ids` と、作業を始める bot。
+async fn free_devices(ids: &[&str]) -> (Harness, Router) {
+    let device = |id: &&str| DeviceSettings {
+        id: HostId((*id).into()),
+        name: (*id).into(),
+        kind: DeviceKind::Mac,
+        remote: Some(RemoteDevice {
+            ssh: format!("user@{id}"),
+            keys: SshKeys::default(),
+            program: "/Users/user/.local/bin/claude".into(),
+            workspaces: Arc::new(|_, _, _| Ok(PathBuf::from("/Users/user/wt"))),
+        }),
+        mounts: Vec::new(),
+    };
+    let list = Devices::in_memory(ids.iter().map(device).collect());
+    let (h, bot) = open_queue(list.serving(HostId("server".into()), Vec::new())).await;
+    for id in ids {
+        let on = SetDeviceAvailableRequest { available: true };
+        let path = format!("/v2/devices/{id}/available");
+        let _: Device = read(h.post(&path, &on).await).await;
+    }
+    (h, bot)
+}
+
+/// 企画 `p` を、サービスの PC の Deck の clone で始めるものにする。`moved` なら設定のファイルに移したもの、でなければ
+/// 画面から足したもの。
+fn use_clone(h: &Harness, dir: &Path, moved: bool) {
+    put_clone(dir, "o/r");
+    if moved {
+        fs::write(dir.join(FILE), json!({"projects": []}).to_string()).unwrap();
+        register_with_config(h, dir, &[], vec![configured("p", "o/r")]);
+    } else {
+        register_p_with(h, dir, &[], &json!({"clone": true}));
+    }
+}
+
+/// `host` の既定のログインの枠が切れ、`secs` 秒後に戻る。
+fn login_is_out(h: &Harness, host: &str, secs: i64) {
+    let limit = crate::limit_move::limit(h, deck_agent::RateLimitKind::Session, secs);
+    let host = HostId(host.into());
+    h.service.note_claude_account_limit(None, &host, limit);
+}
+
+/// Deck の clone で始める作業は、サービスの PC の枠が切れていて端末に枠があっても、端末に替えずに枠の戻りを待つ
+/// （#1823・#2168）。
+#[tokio::test]
+async fn work_from_the_clone_waits_for_the_limit_on_the_pc() {
+    for moved in [true, false] {
+        for by_auto in [false, true] {
+            let case = format!("設定に移した: {moved}、自動: {by_auto}");
+            let (h, bot) = free_devices(&["macbook"]).await;
+            let dir = tempfile::tempdir().unwrap();
+            use_clone(&h, dir.path(), moved);
+            login_is_out(&h, "server", 3_600);
+            if by_auto {
+                crate::start_cap::auto(&h, 1, "#1 を実装する").await;
+            } else {
+                let held = start(&h, &bot, 1).await;
+                assert_eq!(held["status"], "waiting", "{case}: {held}");
+                assert_eq!(held["reason"], "usage", "{case}: {held}");
+            }
+            for _ in 0..20 {
+                h.service.start_ready_tracks().unwrap();
+                let label = badge(&h, 1).await.unwrap();
+                assert!(label.contains("利用枠の戻り待ち"), "{case}: {label}");
+                h.advance(60);
+            }
+            assert_eq!(h.launched().len(), 0, "{case}");
+            h.advance(3_660 - 20 * 60);
+            h.service.start_ready_tracks().unwrap();
+            let ran = starts(&h, "#1 を実装する");
+            assert_eq!((ran.len(), ran[0].remote.is_none()), (1, true), "{case}");
+        }
+    }
+}
+
+/// 前に動かした端末の枠が切れていれば、Deck の clone のあるサービスの PC で始める。clone のないほかの端末は、空いて
+/// いても先に試さない（#1823）。
+#[tokio::test]
+async fn work_leaves_a_limited_device_for_the_pc_that_has_the_clone() {
+    for ids in [&["macbook"][..], &["macbook", "spare"]] {
+        let (h, bot) = free_devices(ids).await;
+        let before = started_session(&start(&h, &bot, 1).await);
+        assert!(h.launched()[0].remote.is_some());
+        put_on_mac(&h, &before, SessionState::Done);
+        let dir = tempfile::tempdir().unwrap();
+        use_clone(&h, dir.path(), true);
+        login_is_out(&h, "macbook", 3_600);
+        started_session(&start(&h, &bot, 1).await);
+        let ran = h.launched();
+        assert_eq!((ran.len(), ran[1].remote.is_none()), (2, true), "{ids:?}");
+    }
 }

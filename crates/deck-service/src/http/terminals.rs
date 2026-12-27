@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::extract::ConnectInfo;
 use axum::extract::Path as UrlPath;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use futures_util::SinkExt;
+use futures_util::future::Fuse;
 use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{FutureExt, SinkExt};
 use tokio::sync::watch;
 use tokio::time::{interval_at, timeout_at};
 
@@ -30,7 +31,7 @@ const SILENT: Duration = Duration::from_secs(45);
 const INPUT_WAITING: usize = 1024 * 1024;
 /// 文1つを持つのにかかる分。空の文を送り続けても、[`INPUT_WAITING`] で止まるようにする。
 const INPUT_EACH: usize = 64;
-/// 切れる直前に届いた文字を、シェルに渡し終えるのを待つ時間。
+/// 切れる直前に届いた文字を、読み終えてシェルに渡し終えるのを待つ時間。
 const LAST_INPUT: Duration = Duration::from_secs(1);
 /// 切ると伝えてから、相手が切るのを待つ時間。
 const GOODBYE: Duration = Duration::from_secs(2);
@@ -257,7 +258,7 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
         let (acked, acks) = watch::channel(0);
         let heard = acks.clone();
         let held = AtomicUsize::new(0);
-        let sending = send(&mut tx, &open, &connection, replay, view, acks, notices);
+        let sending = send(&mut tx, &open, &connection, replay, view, acks, notices).fuse();
         let reading = read(&mut rx, &connection, typed, &held, acked);
         let writing = async {
             while let Some(typed) = waiting.recv().await {
@@ -272,8 +273,30 @@ async fn serve_io(mut socket: WebSocket, open: Arc<OpenTerminal>, caller: Caller
         // 相手はまだつながっているが、これで終わり。`Some(true)` なら、最後の文まで送った。
         let last = loop {
             tokio::select! {
-                said = &mut sending => break said.is_ok().then_some(true),
+                said = &mut sending => {
+                    if said.is_ok() {
+                        break Some(true);
+                    }
+                    // 相手が切れたと、送る側が先に気づいた。届いていた分は受ける側からまだ読めるので、読みながら
+                    // シェルに渡す。渡す側は、読み終わって待ちがなくなるか、打てなくなると終わる。
+                    if !wrote {
+                        let rest = async {
+                            tokio::select! {
+                                () = &mut writing => {}
+                                () = async {
+                                    (&mut reading).await;
+                                    std::future::pending().await
+                                } => {}
+                            }
+                        };
+                        let _ = timeout(LAST_INPUT, rest).await;
+                    }
+                    break None;
+                }
                 () = &mut reading => {
+                    // 送るのをここでやめ、出力の見せ先（[`View`]）を手放す。持ったままだと、もう送らない出力が
+                    // 溜まって端末を読まなくなり、シェルは書く途中で止まって、打ち込みも読めない。
+                    sending.set(Fuse::terminated());
                     if !wrote {
                         let _ = timeout(LAST_INPUT, &mut writing).await;
                     }

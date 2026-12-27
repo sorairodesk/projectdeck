@@ -3272,6 +3272,94 @@ async fn a_head_that_did_not_run_can_be_told_again() {
     assert_eq!(round("1111111aaa", CiState::Failed, false), (3, 1));
 }
 
+/// 同じ PR を持つ2つの作業の値がずれて、head が走らなかったままでも、知らせは head ごとに1回だけ。値がそろったあとに
+/// 走って落ちたら、ふつうの失敗として1回知らせる（#1979）。
+#[tokio::test]
+async fn works_that_disagree_on_the_head_do_not_repeat_the_notice() {
+    const NOW: &str = "1111111aaa";
+    let stale_values = [
+        ("2222222aaa", CiState::Failed),
+        ("2222222aaa", CiState::Passed),
+        (NOW, CiState::Passed),
+    ];
+    for (stale, (head, ci)) in [1, 2]
+        .into_iter()
+        .flat_map(|n| stale_values.map(|v| (n, v)))
+    {
+        let case = format!("#{stale} {head} {ci:?}");
+        let checks = ScriptedChecks::default();
+        checks.0.lock().unwrap().not_run = vec!["test".into()];
+        let (h, session, _) =
+            fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
+        let show = |stale_head: &str, stale_ci: CiState| {
+            let of = |issue| {
+                let (head, ci) = if issue == stale {
+                    (stale_head, stale_ci)
+                } else {
+                    (NOW, CiState::Failed)
+                };
+                let mut work = work_summary(issue, Column::InProgress);
+                work.pr = Some(PrRef {
+                    head_sha: Some(head.into()),
+                    ci: Some(ci),
+                    ..pr(PrState::Draft)
+                });
+                DeckEvent::WorkUpdated(work)
+            };
+            h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+            h.advance(301);
+            h.emit(vec![of(1), of(2)]);
+            h.service.advance_merge_queue().unwrap();
+        };
+        let told = |what: &str| {
+            h.sent()
+                .iter()
+                .filter(|(_, text)| text.contains(what))
+                .count()
+        };
+        for _ in 0..8 {
+            show(head, ci);
+        }
+        let heads = if ci == CiState::Failed { 2 } else { 1 };
+        assert_eq!(told("走らなかった検査があります"), heads, "{case}");
+        show(NOW, CiState::Failed);
+        checks.0.lock().unwrap().failed = vec!["clippy".into()];
+        for _ in 0..4 {
+            show(NOW, CiState::Failed);
+        }
+        assert_eq!(told("走らなかった検査があります"), heads, "{case}");
+        assert_eq!(told("CI が落ちました"), 1, "{case}");
+    }
+}
+
+/// 走らなかったと知らせた PR を閉じて開き直しても、そのあと走って落ちたら知らせる（#1979）。
+#[tokio::test]
+async fn a_reopened_pr_whose_checks_did_not_run_is_still_told_when_they_fail() {
+    let checks = ScriptedChecks::default();
+    checks.0.lock().unwrap().not_run = vec!["test".into()];
+    let (h, session, mut work) =
+        fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
+    let mut round = |state: PrState| {
+        work.pr.as_mut().unwrap().state = state;
+        h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+        h.advance(301);
+        ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        ci_texts(&h, &session, "CI が落ちました").len()
+    };
+    for state in [
+        PrState::Draft,
+        PrState::Closed,
+        PrState::Draft,
+        PrState::Draft,
+    ] {
+        assert_eq!(round(state), 0);
+    }
+    checks.0.lock().unwrap().failed = vec!["clippy".into()];
+    round(PrState::Draft);
+    round(PrState::Draft);
+    assert_eq!(round(PrState::Draft), 1);
+}
+
 /// 渡る前に会話が終わって企画の bot に知らせ直すときも、時間切れと、走らなかったことが分かる（#1346・#1979）。
 #[tokio::test]
 async fn how_checks_ended_is_told_again_when_the_session_ends_first() {
