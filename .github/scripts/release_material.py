@@ -45,8 +45,6 @@ from urllib.parse import quote
 
 OK, PARTIAL, ERROR_USAGE, ERROR_GITHUB = 0, 1, 2, 3
 
-# main へ入れるのに必須の検査。main の ruleset（required_status_checks）と同じ名前にする。
-REQUIRED_CHECKS = ("test", "format")
 # 鍵らしい文字列を調べる検査とみなす名前。
 SECRET_CHECK = re.compile(r"secret|gitleaks|trufflehog|秘密", re.IGNORECASE)
 PER_PAGE = 100
@@ -140,6 +138,15 @@ TODO_LINE = re.compile(
     r"(?:確かめて|試して)いない|(?:確かめて|試して)いません|未確認|未実施|(?:確認|確かめ)が(?:要る(?!か)|要り|必要)"
     r"|(?:main|本番)`? ?(?:の|[にへ](?:入れる|出す))前"
 )
+# 行の全体が「ない」と言っている行（「未確認：なし」「確かめていないことは、ありません。」）。行の頭から終わりまでが
+# この形のときだけ除く。ほかの項目や但し書きが同じ行にあれば、除かない。
+NONE_LINE_MAX = 200
+NONE_LINE = re.compile(
+    r"^\s*(?:(?:[-*+]|\d+[.)]|#{1,6})\s+)?[*_]*(?:(?:残り|残件)(?:と|・|／|/))?(?:まだ)?"
+    r"(?:(?:(?:確かめて|試して)いない|未確認|未実施|(?:確認|確かめ)が(?:要る|必要な))(?:の)?(?:こと|もの|所|点|事項)?"
+    r"|(?:main|本番)`? ?(?:の|[にへ](?:入れる|出す))前(?:に(?:確かめる|確認する|する)(?:こと|もの))?)"
+    r"[*_]*[ 　]*(?:[：:はもが][、,]?)?[ 　]*[*_]*(?:特に|とくに)?(?:なし|ない|ありません)(?:です)?[*_]*[。.]?[*_]*\s*$"
+)
 # 試しの Deck・本物の claude・実機・thinkpad で、これから確かめると書いた行（「試しの Deck で本物の claude を通す：要」など）。
 # 済んだこと（「確かめた」「通した」）は拾わない。
 TRIAL_PLACE = re.compile(r"試しの Deck|本物の `?claude|実機|thinkpad で")
@@ -204,11 +211,16 @@ class Change:
 @dataclass
 class Checks:
     # 必須の検査の名前 → 結果（success・failure など。running はまだ、missing は見つからない）。
+    # 入れる先の枝の決まりから読めた名前だけが並ぶ。
     required: dict[str, str]
     # 必須でない検査のうち、成功していないもの。
     others: dict[str, str]
     # 鍵らしい文字列を調べる検査。空なら、その検査がない。
     secret: dict[str, str]
+    # 枝の決まりを読み切れたか。False なら、`required` にない必須の検査があるかもしれない。
+    known: bool = True
+    # 走った検査の全部。
+    ran: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -227,6 +239,8 @@ class Material:
     # リポジトリの直下の README とライセンスのファイル名（なければ空）。None は読めなかった。
     readme: list[str] | None = None
     license: list[str] | None = None
+    # 「触った所」の場所がリポジトリにあるか。読み切れなかったときは True（節を出す）。
+    has_areas: bool = True
     # 読めなかったもの。空のときだけ、材料は欠けていない。
     unread: list[str] = field(default_factory=list)
 
@@ -323,14 +337,45 @@ def read_files(repo: str, sha: str) -> list[str]:
             raise GitHubError(f"{sha[:7]} のファイルが {MAX_FILES} 件以上あり、全部は読めない")
 
 
-def read_checks(repo: str, sha: str) -> Checks:
+def read_required(repo: str, branch: str) -> tuple[list[str], list[str]]:
+    """`branch` へ入れるのに必須の検査の名前と、読めなかったもの。ruleset と branch protection の両方を読む。"""
+    names: list[str] = []
+    unread: list[str] = []
+    ref = quote(branch, safe="/")
+    try:
+        page = 1
+        while True:
+            rules = gh_api(f"repos/{repo}/rules/branches/{ref}?per_page={PER_PAGE}&page={page}")
+            for rule in rules:
+                if rule["type"] == "required_status_checks":
+                    names += [check["context"] for check in rule["parameters"]["required_status_checks"]]
+            if len(rules) < PER_PAGE:
+                break
+            page += 1
+    except GitHubError as e:
+        unread.append(f"{branch} の必須の検査（ruleset）: {e}")
+    what = f"{branch} の必須の検査（branch protection）"
+    try:
+        # protection の API は管理者でないと設定があっても 404 になるので、読み取りの権限で返る枝の情報から読む。
+        data = gh_api(f"repos/{repo}/branches/{ref}")
+        protection = (data.get("protection") or {}).get("required_status_checks")
+        if protection is None:
+            unread.append(f"{what}: 返事に protection.required_status_checks がない")
+        else:
+            names += protection.get("contexts", []) + [check["context"] for check in protection.get("checks", [])]
+    except GitHubError as e:
+        unread.append(f"{what}: {e}")
+    return list(dict.fromkeys(names)), unread
+
+
+def read_checks(repo: str, sha: str, required: list[str], known: bool) -> Checks:
     runs: list[dict] = []
     page = 1
     while True:
         data = gh_api(f"repos/{repo}/commits/{sha}/check-runs?per_page={PER_PAGE}&page={page}")
         runs.extend(data["check_runs"])
         if len(runs) >= data["total_count"]:
-            return judge_checks(runs)
+            return judge_checks(runs, required, known)
         if not data["check_runs"]:
             raise GitHubError(f"検査が {data['total_count']} 件のうち {len(runs)} 件しか返らない")
         page += 1
@@ -339,7 +384,7 @@ def read_checks(repo: str, sha: str) -> Checks:
 # ---- 読んだものから材料を作る（GitHub は読まない） ----
 
 
-def judge_checks(runs: list[dict]) -> Checks:
+def judge_checks(runs: list[dict], required: list[str], known: bool = True) -> Checks:
     """同じ名前の検査が複数あるとき（push と PR など）は、いちばん悪い結果をその検査の結果にする。"""
 
     def result(run: dict) -> str:
@@ -354,9 +399,11 @@ def judge_checks(runs: list[dict]) -> Checks:
         if name not in worst or rank(value) > rank(worst[name]):
             worst[name] = value
     return Checks(
-        required={name: worst.get(name, "missing") for name in REQUIRED_CHECKS},
-        others={n: v for n, v in sorted(worst.items()) if n not in REQUIRED_CHECKS and rank(v) > 1},
+        required={name: worst.get(name, "missing") for name in required},
+        others={n: v for n, v in sorted(worst.items()) if n not in required and rank(v) > 1},
         secret={n: v for n, v in sorted(worst.items()) if SECRET_CHECK.search(n)},
+        known=known,
+        ran=dict(sorted(worst.items())),
     )
 
 
@@ -407,6 +454,9 @@ def strip_code(body: str) -> str:
 
 
 def is_todo(line: str) -> bool:
+    # NONE_LINE は空白が長く続くと照合が長さの2乗で遅くなるので、長い行には当てずに出す。
+    if len(line) <= NONE_LINE_MAX and NONE_LINE.match(line):
+        return False
     if TODO_LINE.search(line):
         return True
     if not TRIAL_PLACE.search(line):
@@ -568,13 +618,17 @@ def collect(repo: str, base: str, head: str) -> Material:
             change.areas = [name for name, *_ in AREAS if name in found]
     material.prs = list(prs.values())
 
+    required, unread_required = read_required(repo, base)
+    material.unread += unread_required
     try:
-        material.checks = read_checks(repo, head_sha)
+        material.checks = read_checks(repo, head_sha, required, not unread_required)
     except GitHubError as e:
         material.unread.append(f"head の検査の結果: {e}")
     try:
-        tree = gh_api(f"repos/{repo}/git/trees/{head_sha}")["tree"]
-        names = [item["path"] for item in tree if item["type"] == "blob"]
+        tree = gh_api(f"repos/{repo}/git/trees/{head_sha}?recursive=1")
+        files_in_head = [item["path"] for item in tree["tree"] if item["type"] == "blob"]
+        material.has_areas = bool(tree.get("truncated")) or bool(areas_of(files_in_head))
+        names = [path for path in files_in_head if "/" not in path]
         material.readme = [n for n in names if re.match(r"readme(\.|$)", n, re.IGNORECASE)]
         material.license = [n for n in names if re.match(r"(licen[sc]e|copying)([.\-]|$)", n, re.IGNORECASE)]
     except GitHubError as e:
@@ -620,6 +674,10 @@ CHECK_WORDS = {
 
 def check_word(value: str) -> str:
     return CHECK_WORDS.get(value, value)
+
+
+def results(checks: dict[str, str]) -> str:
+    return "、".join(f"{name}（{check_word(value)}）" for name, value in checks.items()) or "なし"
 
 
 def name_of(change: Change) -> str:
@@ -670,8 +728,14 @@ def markdown(m: Material) -> str:
         out.append("- 読めなかった")
     else:
         out += [f"- `{name}`（必須）：{check_word(value)}" for name, value in m.checks.required.items()]
-        others = "、".join(f"{name}（{check_word(value)}）" for name, value in m.checks.others.items())
-        out.append(f"- 必須でない検査で、成功していないもの：{others or 'なし'}")
+        if not m.checks.known and m.checks.required:
+            out.append("- 枝の決まりを読み切れなかったので、ほかにも必須の検査があるかもしれない")
+        elif not m.checks.required:
+            out.append("- 必須の検査は決められていない" if m.checks.known else "- 必須の検査が分からない")
+        if m.checks.required or m.checks.known:
+            out.append(f"- 必須でない検査で、成功していないもの：{results(m.checks.others)}")
+        else:
+            out.append(f"- 走った検査：{results(m.checks.ran)}")
 
     out += ["", "### 本文に「確かめていない」「main の前に」などと書いた PR", ""]
     noted = [c for c in changes if c.todo]
@@ -688,12 +752,13 @@ def markdown(m: Material) -> str:
     if changes:
         out += ["", "書いた人が気づいたことだけなので、この2つの欄にない PR も、確かめ終えたとは限らない。"]
 
-    out += ["", "### 触った所"]
-    for name, heading, *_ in AREAS:
-        touched = [c for c in changes if c.areas and name in c.areas]
-        out += ["", f"**{heading}**（{len(touched)} 件）", ""] + [line_of(c) for c in touched]
-        if no_files or not touched:
-            out.append(f"- {'ほかは' if touched else ''}{none_or_unread(no_files)}")
+    if m.has_areas or any(c.areas for c in changes):
+        out += ["", "### 触った所"]
+        for name, heading, *_ in AREAS:
+            touched = [c for c in changes if c.areas and name in c.areas]
+            out += ["", f"**{heading}**（{len(touched)} 件）", ""] + [line_of(c) for c in touched]
+            if no_files or not touched:
+                out.append(f"- {'ほかは' if touched else ''}{none_or_unread(no_files)}")
 
     out += ["", "## 公開前の確認", ""]
     if m.checks is None:
@@ -701,8 +766,7 @@ def markdown(m: Material) -> str:
     elif not m.checks.secret:
         out.append("- 鍵らしい文字列：見ていない（調べる検査が CI にない）")
     else:
-        found = "、".join(f"{name}（{check_word(value)}）" for name, value in m.checks.secret.items())
-        out.append(f"- 鍵らしい文字列：{found}")
+        out.append(f"- 鍵らしい文字列：{results(m.checks.secret)}")
     for heading, names in (("README", m.readme), ("ライセンスのファイル", m.license)):
         state = "読めなかった" if names is None else "、".join(f"`{n}`" for n in names) or "ない"
         out.append(f"- {heading}：{state}")
@@ -780,7 +844,14 @@ def inert_material(m: Material) -> Material:
         m,
         prs=[change(c) for c in m.prs],
         unnumbered=[change(c) for c in m.unnumbered],
-        checks=m.checks and Checks(named(m.checks.required), named(m.checks.others), named(m.checks.secret)),
+        checks=m.checks
+        and replace(
+            m.checks,
+            required=named(m.checks.required),
+            others=named(m.checks.others),
+            secret=named(m.checks.secret),
+            ran=named(m.checks.ran),
+        ),
         unread=[inert(item) for item in m.unread],
     )
 
