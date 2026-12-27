@@ -15,11 +15,11 @@
 //! - ここは鍵を持たない。同じ会話の [`CodexCopies::make`] と消す操作、作っている間の
 //!   [`CodexCopies::remove_unfinished`] が重ならないようにするのは、呼ぶ側。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,10 +38,12 @@ use crate::worktree_diff::{
 
 mod ignores;
 mod walk;
+mod wipe;
 
 pub use ignores::IgnoreRules;
-use walk::Reader;
 pub use walk::{Found, Kind, Limits, NotSeen, Tee, walk};
+use walk::{MAX_PATH_BYTES, Reader};
+use wipe::remove_tree;
 
 /// 写しの置き場所（`worktree_root` の中）。
 const COPIES_DIR: &str = ".deck-codex";
@@ -54,6 +56,19 @@ const BASE_FILE: &str = "base.json";
 const BASE_VERSION: u32 = 1;
 /// clone を待つ時間。
 const CLONE_LIMIT: Duration = Duration::from_secs(120);
+/// 写す元で動く `git upload-pack`。`-c` の守りは、clone の相手側には渡らない。
+const UPLOAD_PACK: &str = "--upload-pack=git -c protocol.allow=never -c core.sshCommand=false \
+                           -c core.hooksPath=/dev/null upload-pack";
+/// commit していない変更の一覧。`--ignore-submodules=dirty` を外すと、中の別のリポジトリでも `git status` が
+/// 動き、そこに書かれたフィルターが動く。
+const STATUS: &[&str] = &[
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--no-renames",
+    "--ignore-submodules=dirty",
+];
 /// 写しを作った後に残しておく空き（MiB）。
 const SPARE_MIB: u64 = 20 * 1024;
 /// 控えに持つ `.gitignore` の、合わせた大きさの上限。
@@ -96,7 +111,7 @@ struct Version {
 pub struct Differences {
     /// commit していない変更（足しただけのものも）。写しに入らない。
     pub uncommitted: Vec<String>,
-    /// 変えていないのに、始めから違うもの（改行の変換など）。取り込めないので、始める前に断る。
+    /// 変えていないのに、始めから違うもの（改行や文字の符号の変換など）。取り込めないので、始める前に断る。
     pub from_start: Vec<String>,
 }
 
@@ -105,7 +120,9 @@ pub struct Differences {
 pub struct Leftovers {
     /// できあがった写しのある会話。
     pub copies: Vec<SessionId>,
-    /// 控えのフォルダのある会話。
+    /// 控えのフォルダのある会話。`copies` にないものは、作っている途中で落ちた（控えを書いた後、写しの名前を
+    /// 変える前）か、写しだけをなくしたもの。[`CodexCopies::remove`] で消すまで、同じ会話の
+    /// [`CodexCopies::make`] は [`CopyError::Exists`] になる。
     pub records: Vec<SessionId>,
     /// 作りかけと消しかけの、写しと控え。
     pub unfinished: Vec<PathBuf>,
@@ -131,6 +148,8 @@ pub enum Refusal {
 #[derive(Debug)]
 pub enum CopyError {
     Refused(Refusal),
+    /// 作業フォルダが、企画の clone とは別のリポジトリのもの。
+    OtherRepository,
     /// 作業フォルダの commit が、見せたものと違う。
     Moved,
     /// その会話の写しか控えが、もうある。
@@ -173,6 +192,7 @@ impl fmt::Display for CopyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(why) => write!(f, "この企画では Codex の写しを作れない。{why}"),
+            Self::OtherRepository => f.write_str("作業フォルダが、この企画の clone のものではない"),
             Self::Moved => {
                 f.write_str("作業フォルダの commit が変わった。もう一度確かめてから始める")
             }
@@ -220,10 +240,26 @@ fn failed(path: &Path) -> impl Fn(io::Error) -> CopyError {
     move |error| CopyError::Failed(format!("{}: {error}", path.display()))
 }
 
-/// 作業フォルダの、今の commit。利用者に見せて、[`CodexCopies::make`] にそのまま渡す。
-pub fn head(worktree: &Path) -> Result<String, CopyError> {
-    let Prepared { git, .. } = prepare(worktree, Instant::now() + REQUEST_TIMEOUT)?;
-    head_of(&git)
+/// 作業フォルダの、今の commit。利用者に見せて、[`CodexCopies::make`] にそのまま渡す。`clone` は、企画の本体の
+/// clone。
+pub fn head(worktree: &Path, clone: &Path) -> Result<String, CopyError> {
+    head_of(&prepare_of(worktree, clone)?.git)
+}
+
+/// 守りを置いた、作業フォルダの `git`。作業フォルダの `.git`（中から書き換えられる）が、企画の `clone` を指して
+/// いなければ断る。
+fn prepare_of<'a>(worktree: &'a Path, clone: &Path) -> Result<Prepared<'a>, CopyError> {
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let prepared = prepare(worktree, until)?;
+    let common = |git: &Git<'_>, dir: &Path| {
+        let found = git.text(&["rev-parse", "--git-common-dir"])?;
+        let found = dir.join(found.trim_end_matches('\n'));
+        fs::canonicalize(&found).map_err(failed(&found))
+    };
+    if common(&prepared.git, worktree)? != common(&fresh_git(clone, "sha1", until), clone)? {
+        return Err(CopyError::OtherRepository);
+    }
+    Ok(prepared)
 }
 
 fn head_of(git: &Git<'_>) -> Result<String, CopyError> {
@@ -266,11 +302,12 @@ impl CodexCopies {
         Ok(self.root.join(format!("{}-{}", self.mark, plain(session)?)))
     }
 
-    /// `worktree` の今の `commit` だけの写しを作り、控えを取る。失敗したら、何も残さない。
+    /// `worktree`（企画の `clone` のもの）の今の `commit` だけの写しを作り、控えを取る。失敗したら、何も残さない。
     pub fn make(
         &self,
         session: &SessionId,
         worktree: &Path,
+        clone: &Path,
         commit: &str,
     ) -> Result<Base, CopyError> {
         let (place, record) = (self.place(session)?, self.record(session)?);
@@ -278,7 +315,7 @@ impl CodexCopies {
         if is_own_folder(&place)? || is_own_folder(&record)? {
             return Err(CopyError::Exists);
         }
-        let source = inspect(worktree, commit)?;
+        let source = inspect(worktree, clone, commit)?;
         for dir in [self.root.parent(), self.results.parent()]
             .into_iter()
             .flatten()
@@ -337,6 +374,8 @@ impl CodexCopies {
         private_dir(&tree).map_err(failed(&tree))?;
         let mut git = fresh_git(temp, &source.format, Instant::now() + self.clone_limit);
         git.add_config("protocol.file.allow=always".into());
+        // 下で設定を書き直すと、ほかの形の印が消える。
+        git.add_config("init.defaultRefFormat=files".into());
         // `file://` でないと `--depth` が効かず、ほかの枝と stash も入る。
         git.text(&[
             "clone",
@@ -345,6 +384,7 @@ impl CodexCopies {
             "--single-branch",
             "--no-tags",
             "--template=",
+            UPLOAD_PACK,
             "--",
             &source.url,
             "tree",
@@ -484,22 +524,18 @@ struct Source {
 }
 
 /// 初版で扱わない企画を、写しを作る前に断る。見るのは、作業フォルダではなく commit の中身。
-fn inspect(worktree: &Path, commit: &str) -> Result<Source, CopyError> {
+fn inspect(worktree: &Path, clone: &Path, commit: &str) -> Result<Source, CopyError> {
     if !is_sha(commit) {
         return Err(CopyError::Failed("commit の番号の形ではない".into()));
     }
-    let Prepared { git, .. } = prepare(worktree, Instant::now() + REQUEST_TIMEOUT)?;
-    let partial = git.run(&[
-        "config",
-        "--name-only",
-        "--get-regexp",
-        r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$",
-    ])?;
-    // 1 は「ひとつも無い」。
-    match partial.code() {
-        Some(1) => {}
-        Some(0) => return Err(Refusal::PartialClone.into()),
-        _ => return Err(ReadError::git(format!("git config: {}", partial.stderr.trim())).into()),
+    let Prepared { git, .. } = prepare_of(worktree, clone)?;
+    // 名前が UTF-8 とは限らないので、`git` の正規表現では探さない。
+    let settings = git.run(&["config", "-z", "--name-only", "--list"])?;
+    if settings.cut || !settings.ok() {
+        return Err(ReadError::git(format!("git config: {}", settings.stderr.trim())).into());
+    }
+    if settings.stdout.split(|b| *b == 0).any(is_partial) {
+        return Err(Refusal::PartialClone.into());
     }
     let listed = git.run(&["ls-tree", "-r", "-l", "-z", "--full-tree", commit])?;
     if listed.cut {
@@ -511,7 +547,7 @@ fn inspect(worktree: &Path, commit: &str) -> Result<Source, CopyError> {
     let limits = Limits::default();
     let (mut files, mut bytes) = (0, 0_u64);
     let mut attributes = Vec::new();
-    let mut names = BTreeMap::new();
+    let mut names = Names::new();
     for entry in listed.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         let odd = || ReadError::git("git ls-tree の出力を読み解けない");
         let tab = entry.iter().position(|b| *b == b'\t').ok_or_else(odd)?;
@@ -522,7 +558,7 @@ fn inspect(worktree: &Path, commit: &str) -> Result<Source, CopyError> {
         let &[_, kind, object, size] = fields.as_slice() else {
             return Err(odd().into());
         };
-        refuse_names(path, &mut names)?;
+        refuse_names(path, &mut names, &limits)?;
         if kind != "blob" {
             return Err(Refusal::Submodule(path.into()).into());
         }
@@ -561,26 +597,45 @@ fn inspect(worktree: &Path, commit: &str) -> Result<Source, CopyError> {
     })
 }
 
+/// 部分 clone の印になる設定の名前か。`git` は、節と鍵を小文字にして出す。
+fn is_partial(name: &[u8]) -> bool {
+    name == b"extensions.partialclone"
+        || name.starts_with(b"remote.")
+            && (name.ends_with(b".promisor") || name.ends_with(b".partialclonefilter"))
+}
+
+/// 見た名前：（親の番号、小文字にした名前）→（番号、元の名前）。深い道のりが続いても量が膨らまないように、
+/// 道のりの全部は持たない。
+type Names = HashMap<(usize, String), (usize, String)>;
+
 /// 置いてはいけない名前と、大文字小文字だけが違う名前を、途中のフォルダでも断る。
-fn refuse_names(path: &str, names: &mut BTreeMap<String, String>) -> Result<(), Refusal> {
-    for end in path
-        .match_indices('/')
-        .map(|(at, _)| at)
-        .chain([path.len()])
-    {
-        let part = &path[..end];
-        let folded = part.to_lowercase();
-        let name = folded.rsplit('/').next().unwrap_or_default();
-        if FORBIDDEN_NAMES.contains(&name) {
-            return Err(Refusal::CodexFiles(part.into()));
+fn refuse_names(path: &str, names: &mut Names, limits: &Limits) -> Result<(), CopyError> {
+    if path.len() > MAX_PATH_BYTES {
+        return Err(NotSeen::TooDeep.into());
+    }
+    let (mut parent, mut start) = (0, 0);
+    for name in path.split('/') {
+        let whole = &path[..start + name.len()];
+        let folded = name.to_lowercase();
+        if FORBIDDEN_NAMES.contains(&folded.as_str()) {
+            return Err(Refusal::CodexFiles(whole.into()).into());
         }
-        if name == ".gitmodules" {
-            return Err(Refusal::Submodule(part.into()));
+        if folded == ".gitmodules" {
+            return Err(Refusal::Submodule(whole.into()).into());
         }
-        let known = names.entry(folded).or_insert_with(|| part.into());
-        if known != part {
-            return Err(Refusal::SameButCase(known.clone(), part.into()));
+        let next = names.len() + 1;
+        let (number, known) = names
+            .entry((parent, folded))
+            .or_insert_with(|| (next, name.into()));
+        if known != name {
+            let known = format!("{}{known}", &path[..start]);
+            return Err(Refusal::SameButCase(known, whole.into()).into());
         }
+        if *number > limits.entries {
+            return Err(NotSeen::TooMany.into());
+        }
+        parent = *number;
+        start += name.len() + 1;
     }
     Ok(())
 }
@@ -623,32 +678,15 @@ fn strip(git: &Git<'_>, git_dir: &Path, source: &Source, commit: &str) -> Result
     Ok(())
 }
 
-/// 控えと、Issue の作業フォルダを比べる。中身を比べるのは、控えにある（追跡している）ファイルだけ。
-pub fn compare(worktree: &Path, base: &Base) -> Result<Differences, CopyError> {
-    let Prepared { git, root } = prepare(worktree, Instant::now() + REQUEST_TIMEOUT)?;
+/// 控えと、Issue の作業フォルダ（企画の `clone` のもの）を比べる。中身を比べるのは、控えにある（追跡している）
+/// ファイルだけ。
+pub fn compare(worktree: &Path, clone: &Path, base: &Base) -> Result<Differences, CopyError> {
+    let Prepared { mut git, root } = prepare_of(worktree, clone)?;
     if head_of(&git)? != base.commit {
         return Err(CopyError::Moved);
     }
-    let status = git.run(&[
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--no-renames",
-    ])?;
-    if status.cut {
-        return Err(Refusal::ListCut.into());
-    }
-    if !status.ok() {
-        return Err(ReadError::git(format!("git status: {}", status.stderr.trim())).into());
-    }
-    // 1件は、状態の2文字、空白、道のり。
-    let mut uncommitted: BTreeSet<String> = status
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| Some(String::from_utf8_lossy(entry.get(3..)?).into_owned()))
-        .collect();
-    let mut from_start = Vec::new();
+    let mut uncommitted = changed(&git)?;
+    let (mut from_start, mut unsure) = (Vec::new(), Vec::new());
     let mut reader = Reader::new(root, &Limits::default());
     for Found { path, kind } in &base.files {
         if reader.at(path, &mut |_, _| Ok(()))?.as_ref() == Some(kind) {
@@ -664,16 +702,45 @@ pub fn compare(worktree: &Path, base: &Base) -> Result<Differences, CopyError> {
             })?;
             let folded = lf.folded;
             if !folded || !matches!(kind, Kind::File { sha256, .. } if *sha256 == lf.finish()) {
+                unsure.push(path);
                 continue;
             }
             uncommitted.remove(path);
         }
         from_start.push(path.clone());
     }
+    // ほかの変換（`ident`・`working-tree-encoding`）は、commit の属性を読ませた `git status` に聞く。フィルターを
+    // 指す属性は、写しを作る前に断っている。
+    if !unsure.is_empty() {
+        git.read_attributes_of(&base.commit);
+        let changed = changed(&git)?;
+        for path in unsure.into_iter().filter(|path| !changed.contains(*path)) {
+            uncommitted.remove(path);
+            from_start.push(path.clone());
+        }
+        from_start.sort();
+    }
     Ok(Differences {
         uncommitted: uncommitted.into_iter().collect(),
         from_start,
     })
+}
+
+/// `git status` が挙げる道のり。
+fn changed(git: &Git<'_>) -> Result<BTreeSet<String>, CopyError> {
+    let status = git.run(STATUS)?;
+    if status.cut {
+        return Err(Refusal::ListCut.into());
+    }
+    if !status.ok() {
+        return Err(ReadError::git(format!("git status: {}", status.stderr.trim())).into());
+    }
+    // 1件は、状態の2文字、空白、道のり。
+    Ok(status
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| Some(String::from_utf8_lossy(entry.get(3..)?).into_owned()))
+        .collect())
 }
 
 /// CRLF を LF に直した中身のハッシュ。
@@ -743,45 +810,17 @@ fn is_own_folder(path: &Path) -> Result<bool, CopyError> {
     }
 }
 
-/// フォルダを消す。止めた git の子がまだ少し書いていることも、中で動いたものが書けないフォルダを残すことも
-/// （パッケージの控えなど）あるので、書けるように直しながら何回か試す。
+/// フォルダを消す。止めた git の子がまだ少し書いていることもあるので、何回か試す。
 fn wipe(path: &Path) -> io::Result<()> {
-    let mut tries = 0;
+    let mut tries = 1;
     loop {
-        match fs::remove_dir_all(path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(error) => {
+        match remove_tree(path) {
+            Err(_) if tries < WIPE_TRIES => {
                 tries += 1;
-                if tries == WIPE_TRIES {
-                    return Err(error);
-                }
-                if error.kind() == ErrorKind::PermissionDenied {
-                    unlock(path);
-                } else {
-                    thread::sleep(Duration::from_millis(200));
-                }
+                thread::sleep(Duration::from_millis(200));
             }
-            Ok(()) => return Ok(()),
+            done => return done,
         }
-    }
-}
-
-/// 中の自分のフォルダを、消せるようにする。直せないものは、消すときに分かる。
-fn unlock(top: &Path) {
-    let mut folders = vec![top.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        let own = |meta: &fs::Metadata| {
-            meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw()
-        };
-        if fs::symlink_metadata(&folder).is_ok_and(|meta| own(&meta)) {
-            let _ = fs::set_permissions(&folder, fs::Permissions::from_mode(0o700));
-        }
-        let entries = fs::read_dir(&folder).into_iter().flatten().flatten();
-        folders.extend(
-            entries
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .map(|entry| entry.path()),
-        );
     }
 }
 

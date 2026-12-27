@@ -25,7 +25,13 @@ impl Base {
     /// [`walk`](super::walk()) に渡す、無視の決まり。
     pub fn ignore_rules(&self) -> Result<IgnoreRules, CopyError> {
         let dir = tempfile::tempdir().map_err(failed(&std::env::temp_dir()))?;
-        git(&dir, Instant::now() + REQUEST_TIMEOUT).text(&["init", "--quiet", "--template="])?;
+        git(&dir, Instant::now() + REQUEST_TIMEOUT).text(&[
+            "init",
+            "--quiet",
+            "--template=",
+            // 下の `git` の、属性を読ませない印（空の tree の番号）と合わせる。
+            "--object-format=sha1",
+        ])?;
         for ignore in &self.ignores {
             let path = dir.path().join(&ignore.path);
             let folder = path.parent().unwrap_or(dir.path());

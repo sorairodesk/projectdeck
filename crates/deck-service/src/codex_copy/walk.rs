@@ -17,7 +17,7 @@ use crate::workspace::hooks::hex;
 use crate::worktree_diff::{Opened, Root};
 
 /// 道のりの長さの上限（バイト）。深く掘った木で、覚える量が膨らまないように。
-const MAX_PATH_BYTES: usize = 4096;
+pub(super) const MAX_PATH_BYTES: usize = 4096;
 
 /// たどる量の上限。
 #[derive(Debug, Clone)]
@@ -26,6 +26,8 @@ pub struct Limits {
     pub entries: usize,
     /// 読むファイルの大きさの合計。
     pub bytes: u64,
+    /// 覚える道のりと、リンクの指す先の、長さの合計（バイト）。
+    pub names: usize,
     pub time: Duration,
 }
 
@@ -34,6 +36,7 @@ impl Default for Limits {
         Self {
             entries: 100_000,
             bytes: 4 * 1024 * 1024 * 1024,
+            names: 32 * 1024 * 1024,
             time: Duration::from_secs(60),
         }
     }
@@ -43,6 +46,8 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotSeen {
     TooMany,
+    /// 名前（かリンクの指す先）の長さの合計が、上限を超えた。
+    NamesTooLong,
     TooBig,
     TooSlow,
     TooDeep,
@@ -53,6 +58,7 @@ impl fmt::Display for NotSeen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::TooMany => "ファイルが多すぎて、全部を見られなかった",
+            Self::NamesTooLong => "ファイルの名前が長すぎて、全部を見られなかった",
             Self::TooBig => "ファイルが大きすぎて、全部を見られなかった",
             Self::TooSlow => "時間内に、全部を見られなかった",
             Self::TooDeep => "フォルダが深すぎて、全部を見られなかった",
@@ -168,6 +174,7 @@ pub(super) struct Reader {
     until: Instant,
     entries: usize,
     bytes: u64,
+    names: usize,
 }
 
 impl Reader {
@@ -178,6 +185,7 @@ impl Reader {
             until: Instant::now() + limits.time,
             entries: 0,
             bytes: 0,
+            names: 0,
         }
     }
 
@@ -211,13 +219,16 @@ impl Reader {
                 false => format!("{folder}/{name}"),
             };
             let Ok(name) = std::str::from_utf8(name) else {
+                let path = join(&String::from_utf8_lossy(name));
+                self.hold(path.len())?;
                 found.push(Found {
-                    path: join(&String::from_utf8_lossy(name)),
+                    path,
                     kind: Kind::BadName,
                 });
                 continue;
             };
             let path = join(name);
+            self.hold(path.len())?;
             if path.len() > MAX_PATH_BYTES {
                 return Err(NotSeen::TooDeep);
             }
@@ -257,6 +268,15 @@ impl Reader {
         self.in_time()
     }
 
+    /// 覚える長さを数える。
+    fn hold(&mut self, bytes: usize) -> Result<(), NotSeen> {
+        self.names += bytes;
+        match self.names > self.limits.names {
+            true => Err(NotSeen::NamesTooLong),
+            false => Ok(()),
+        }
+    }
+
     fn in_time(&self) -> Result<(), NotSeen> {
         match Instant::now() < self.until {
             true => Ok(()),
@@ -279,10 +299,13 @@ impl Reader {
             FileType::Directory => return Ok(None),
             FileType::RegularFile => self.read(path, tee)?,
             FileType::Symlink => match readlinkat(dir.as_fd(), name, Vec::new()) {
-                Ok(target) => Kind::Link {
-                    target: target.to_string_lossy().into(),
-                    sha256: hex(&Sha256::digest(target.as_bytes())),
-                },
+                Ok(target) => {
+                    self.hold(target.as_bytes().len())?;
+                    Kind::Link {
+                        target: target.to_string_lossy().into(),
+                        sha256: hex(&Sha256::digest(target.as_bytes())),
+                    }
+                }
                 Err(_) => Kind::Unreadable,
             },
             FileType::Socket => Kind::Socket,

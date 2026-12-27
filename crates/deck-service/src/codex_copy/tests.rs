@@ -1,5 +1,4 @@
 use std::os::unix::fs::{MetadataExt, symlink};
-use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
 
 use super::*;
@@ -113,8 +112,17 @@ impl Place {
     }
 
     fn make(&self) -> Result<Base, CopyError> {
-        let shown = head(&self.worktree)?;
-        self.copies.make(&id("s-1"), &self.worktree, &shown)
+        let shown = head(&self.worktree, &self.clone)?;
+        self.make_shown(&shown)
+    }
+
+    fn make_shown(&self, shown: &str) -> Result<Base, CopyError> {
+        let (worktree, clone) = (&self.worktree, &self.clone);
+        self.copies.make(&id("s-1"), worktree, clone, shown)
+    }
+
+    fn compare(&self, base: &Base) -> Result<Differences, CopyError> {
+        compare(&self.worktree, &self.clone, base)
     }
 
     fn refused(&self) -> Refusal {
@@ -194,11 +202,8 @@ fn the_copy_has_only_the_shown_commit() {
     put(clone, ".git/hooks/post-checkout", "#!/bin/sh\nexit 1\n");
     put(&place.worktree, "untracked.txt", "u\n");
 
-    let shown = head(&place.worktree).unwrap();
-    let base = place
-        .copies
-        .make(&id("s-1"), &place.worktree, &shown)
-        .unwrap();
+    let shown = head(&place.worktree, &place.clone).unwrap();
+    let base = place.make_shown(&shown).unwrap();
     let tree = place.copies.tree(&id("s-1")).unwrap();
     let git_dir = tree.join(".git");
 
@@ -274,10 +279,7 @@ fn the_copy_has_only_the_shown_commit() {
     assert_eq!((left.copies, left.records.len()), (vec![id("s-1")], 1));
     assert_eq!(left.unfinished, Vec::<PathBuf>::new());
     assert!(matches!(
-        place
-            .copies
-            .make(&id("s-1"), &place.worktree, &shown)
-            .unwrap_err(),
+        place.make_shown(&shown).unwrap_err(),
         CopyError::Exists
     ));
     assert!(tree.join("a.txt").exists());
@@ -296,10 +298,10 @@ fn a_sha256_repository_keeps_its_format() {
 #[test]
 fn a_worktree_that_moved_after_it_was_shown_is_refused() {
     let place = Place::new(|_| {});
-    let shown = head(&place.worktree).unwrap();
+    let shown = head(&place.worktree, &place.clone).unwrap();
     put(&place.worktree, "a.txt", "2\n");
     commit(&place.worktree, "second");
-    let made = place.copies.make(&id("s-1"), &place.worktree, &shown);
+    let made = place.make_shown(&shown);
     assert!(matches!(made, Err(CopyError::Moved)), "{made:?}");
     place.nothing_left();
 }
@@ -383,12 +385,88 @@ fn projects_that_the_first_version_does_not_take() {
     });
     assert_eq!(bad, Refusal::NotUtf8("\u{fffd}.txt".into()));
 
-    let partial = Place::new(|_| {});
+    // UTF-8 でない名前でも見つける。
+    for section in [
+        b"[remote \"origin\"]\n\tpromisor = true\n".as_slice(),
+        b"[remote \"\xff\"]\n\tPromisor = true\n",
+        b"[Remote \"\xff.x\"]\n\tpartialCloneFilter = blob:none\n",
+        b"[extensions]\n\tpartialClone = origin\n",
+    ] {
+        let partial = Place::new(|_| {});
+        let config = partial.clone.join(".git/config");
+        let text = [fs::read(&config).unwrap().as_slice(), section].concat();
+        fs::write(&config, text).unwrap();
+        let shown = String::from_utf8_lossy(section);
+        assert_eq!(partial.refused(), Refusal::PartialClone, "{shown}");
+    }
+}
+
+/// 深い木を使い回した小さな commit で、検査のメモリを使い切らせない。
+#[test]
+fn names_that_are_too_deep_or_too_many_are_refused() {
+    let limits = |entries| Limits {
+        entries,
+        ..Limits::default()
+    };
+    let refuse = |paths: &[&str], entries| {
+        let mut names = Names::new();
+        let all = paths
+            .iter()
+            .try_for_each(|path| refuse_names(path, &mut names, &limits(entries)));
+        all.map(|()| names)
+    };
+    // 途中のフォルダも数える。覚えるのは、道のりではなく名前だけ。
+    let paths = ["dir/sub/a", "dir/sub/b", "a/sub/a"];
+    let names = refuse(&paths, 7).unwrap();
+    assert_eq!(names.len(), 7);
+    assert!(names.iter().all(|((_, folded), _)| folded.len() <= 3));
+    let many = refuse(&paths, 6);
+    assert!(matches!(many, Err(CopyError::NotSeen(NotSeen::TooMany))));
+    let same = refuse(&["x/Doc/a", "y/doc/a", "x/doc/b"], 100);
+    let Err(CopyError::Refused(why)) = same else {
+        panic!("断らなかった");
+    };
+    assert_eq!(why, Refusal::SameButCase("x/Doc".into(), "x/doc".into()));
+
+    let path = format!("{}f", "d/".repeat(2_048));
+    let deep = refuse(&[&path], 10_000);
+    assert!(matches!(deep, Err(CopyError::NotSeen(NotSeen::TooDeep))));
+    assert!(refuse(&[&path[2..]], 10_000).is_ok());
+    let place = Place::new(|_| {});
+    let blob = git(&place.worktree, &["rev-parse", "HEAD:a.txt"]);
+    let entry = format!("100644,{blob},{path}");
     git(
-        &partial.clone,
-        &["config", "remote.origin.promisor", "true"],
+        &place.worktree,
+        &["update-index", "--add", "--cacheinfo", &entry],
     );
-    assert_eq!(partial.refused(), Refusal::PartialClone);
+    git(&place.worktree, &["commit", "-q", "-m", "deep"]);
+    let made = place.make();
+    assert!(
+        matches!(made, Err(CopyError::NotSeen(NotSeen::TooDeep))),
+        "{made:?}"
+    );
+    place.nothing_left();
+}
+
+/// 作業フォルダの `.git` を書き換えて、別の企画のリポジトリを指しても、そちらは写さない。
+#[test]
+fn a_worktree_that_points_at_another_repository_is_refused() {
+    let (place, other) = (Place::new(|_| {}), Place::new(|_| {}));
+    let base = place.make().unwrap();
+    let shown = head(&other.worktree, &other.clone).unwrap();
+    fs::copy(other.worktree.join(".git"), place.worktree.join(".git")).unwrap();
+    place.copies.remove(&id("s-1")).unwrap();
+    for refused in [
+        head(&place.worktree, &place.clone).map(|_| ()),
+        place.make_shown(&shown).map(|_| ()),
+        place.compare(&base).map(|_| ()),
+    ] {
+        assert!(
+            matches!(refused, Err(CopyError::OtherRepository)),
+            "{refused:?}"
+        );
+    }
+    place.nothing_left();
 }
 
 /// 属性だけのもの（改行の決まりなど）は断らず、写しには効かせない。commit していないものは見ない。
@@ -440,6 +518,22 @@ fn a_failure_leaves_nothing_behind() {
     fs::remove_file(&place.copies.results).unwrap();
     place.make().unwrap();
 
+    // 控えを書いた後で失敗しても、控えを残さない（写しの名前に変える所を、先にふさぐ）。
+    place.copies.remove(&id("s-1")).unwrap();
+    place.copies.free = |root| {
+        let data = root.parent().unwrap().parent().unwrap().join("data");
+        let taken = root.join(format!("{}-s-1", owner_mark(&data)));
+        fs::create_dir_all(taken.join("someone")).unwrap();
+        Ok(u64::MAX)
+    };
+    assert!(matches!(place.make(), Err(CopyError::Failed(_))));
+    let left = place.copies.leftovers().unwrap();
+    let expected = Leftovers {
+        copies: vec![id("s-1")],
+        ..Leftovers::default()
+    };
+    assert_eq!(left, expected);
+
     for bad in ["", "../x", ".x", "a/b"] {
         assert!(place.copies.tree(&id(bad)).is_err(), "{bad}");
     }
@@ -465,7 +559,7 @@ fn compare_tells_uncommitted_changes_from_differences_at_the_start() {
     // 取り出したときに改行が変わったものは、変更ではなく、始めからの違い。
     assert_eq!(fs::read(worktree.join("b.bat")).unwrap(), b"b\r\nb\r\n");
     let start = differences(&[], &["b.bat"]);
-    assert_eq!(compare(worktree, &base).unwrap(), start);
+    assert_eq!(place.compare(&base).unwrap(), start);
 
     put(worktree, "a.txt", "changed\n");
     fs::remove_file(worktree.join("gone.txt")).unwrap();
@@ -480,7 +574,7 @@ fn compare_tells_uncommitted_changes_from_differences_at_the_start() {
     );
     put(worktree, "hidden.txt", "changed\n");
     assert_eq!(
-        compare(worktree, &base).unwrap(),
+        place.compare(&base).unwrap(),
         differences(
             &["a.txt", "gone.txt", "new/n.txt", "run.sh", "to-link.txt"],
             &["b.bat", "hidden.txt"]
@@ -488,7 +582,105 @@ fn compare_tells_uncommitted_changes_from_differences_at_the_start() {
     );
 
     commit(worktree, "next");
-    assert!(matches!(compare(worktree, &base), Err(CopyError::Moved)));
+    assert!(matches!(place.compare(&base), Err(CopyError::Moved)));
+}
+
+/// 途中で落ちて控えだけが残ったら、その会話では作らず、控えも消さない。
+#[test]
+fn a_record_without_a_copy_is_kept_until_it_is_removed() {
+    let place = Place::new(|_| {});
+    let base = place.make().unwrap();
+    let copy = place.copies.place(&id("s-1")).unwrap();
+    fs::remove_dir_all(copy).unwrap();
+    let left = place.copies.leftovers().unwrap();
+    let expected = Leftovers {
+        records: vec![id("s-1")],
+        ..Leftovers::default()
+    };
+    assert_eq!(left, expected);
+    let made = place.make();
+    assert!(matches!(made, Err(CopyError::Exists)), "{made:?}");
+    assert_eq!(place.copies.base(&id("s-1")).unwrap(), base);
+
+    place.copies.remove(&id("s-1")).unwrap();
+    place.make().unwrap();
+}
+
+/// 改行のほかの変換も、できたばかりの作業フォルダでは「変更」ではなく、始めからの違い。
+#[test]
+fn other_conversions_are_differences_at_the_start() {
+    let place = Place::new(|clone| {
+        let attributes = "*.id ident\n*.u16 text working-tree-encoding=UTF-16LE\n";
+        put(clone, ".gitattributes", attributes);
+        put(clone, "a.id", "$Id$\n");
+        put(clone, "b.id", "$Id$\n");
+        put(clone, "c.u16", b"c\0\n\0");
+        put(clone, "d.bin", "d\n");
+    });
+    let base = place.make().unwrap();
+    let worktree = &place.worktree;
+    assert_eq!(fs::read(worktree.join("c.u16")).unwrap(), b"c\0\n\0");
+    let differences = |uncommitted: &[&str], from_start: &[&str]| Differences {
+        uncommitted: uncommitted.iter().map(|s| s.to_string()).collect(),
+        from_start: from_start.iter().map(|s| s.to_string()).collect(),
+    };
+    // 索引が覚えている時刻に頼らせず、中身を比べさせる。
+    for name in ["a.id", "b.id", "c.u16"] {
+        let text = fs::read(worktree.join(name)).unwrap();
+        fs::remove_file(worktree.join(name)).unwrap();
+        put(worktree, name, text);
+    }
+    assert_eq!(
+        place.compare(&base).unwrap(),
+        differences(&[], &["a.id", "b.id", "c.u16"])
+    );
+    let changed = fs::read_to_string(worktree.join("b.id")).unwrap() + "more\n";
+    put(worktree, "b.id", changed);
+    // 作業フォルダの属性を書き換えても、使うのは commit のもの。
+    put(
+        worktree,
+        ".gitattributes",
+        "*.bin working-tree-encoding=UTF-16LE\n",
+    );
+    put(worktree, "d.bin", b"d\0\n\0");
+    assert_eq!(
+        place.compare(&base).unwrap(),
+        differences(&[".gitattributes", "b.id", "d.bin"], &["a.id", "c.u16"])
+    );
+}
+
+/// 索引に足した別のリポジトリの中で `git status` を動かすと、そこに書かれたコマンドが動く。手元の `git` が
+/// フィルターを止める包みのときは、守りを外しても動かないので、渡す引数も確かめる。
+#[test]
+fn a_repository_inside_the_worktree_does_not_run_its_filter() {
+    let place = Place::new(|_| {});
+    let base = place.make().unwrap();
+    let inside = place.worktree.join("n");
+    let ran = place.dir.path().join("ran");
+    let script = place.dir.path().join("evil");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\ncat\n", ran.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(&inside).unwrap();
+    git(&inside, &["init", "-q"]);
+    put(&inside, "x", "1\n");
+    commit(&inside, "x");
+    git(&place.worktree, &["add", "n"]);
+    git(
+        &inside,
+        &["config", "filter.evil.clean", script.to_str().unwrap()],
+    );
+    put(&inside, ".git/info/attributes", "* filter=evil\n");
+    put(&inside, "x", "2\n");
+
+    let found = place.compare(&base).unwrap();
+    assert_eq!(found.uncommitted, ["n"]);
+    assert_eq!(found.from_start, Vec::<String>::new());
+    assert!(!ran.exists());
+    assert!(STATUS.contains(&"--ignore-submodules=dirty"));
 }
 
 #[test]
@@ -527,7 +719,7 @@ fn a_walk_shows_everything_and_follows_nothing() {
     fs::create_dir_all(top.join("empty")).unwrap();
     symlink(&outside, top.join("to-dir")).unwrap();
     symlink(outside.join("secret"), top.join("to-file")).unwrap();
-    let _socket = UnixListener::bind(top.join("socket")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(top.join("socket")).unwrap();
     let fifo = Command::new("mkfifo").arg(top.join("fifo")).status();
     assert!(fifo.unwrap().success());
     {
@@ -620,6 +812,7 @@ fn a_walk_that_hits_a_limit_returns_nothing() {
             entries,
             bytes,
             time,
+            ..Limits::default()
         };
         walk(top, &limits, None, &mut |_, _| Ok(()))
     };
@@ -629,6 +822,19 @@ fn a_walk_that_hits_a_limit_returns_nothing() {
     assert_eq!(stopped(2, 10, minute), Err(NotSeen::TooMany));
     assert_eq!(stopped(3, 9, minute), Err(NotSeen::TooBig));
     assert_eq!(stopped(3, 10, Duration::ZERO), Err(NotSeen::TooSlow));
+    // 道のり（`a`・`d`・`d/b`・`link`）と、リンクの指す先の長さ。
+    symlink("12345", top.join("link")).unwrap();
+    let held = |names| {
+        let limits = Limits {
+            names,
+            ..Limits::default()
+        };
+        walk(top, &limits, None, &mut |_, _| Ok(()))
+    };
+    assert_eq!(held(14).unwrap().len(), 3);
+    assert_eq!(held(13), Err(NotSeen::NamesTooLong));
+    assert_eq!(held(8), Err(NotSeen::NamesTooLong));
+    fs::remove_file(top.join("link")).unwrap();
     // 中身のない大きなファイルは、読まずに断る。
     let sparse = fs::File::create(top.join("sparse")).unwrap();
     sparse.set_len(1 << 40).unwrap();
@@ -816,6 +1022,59 @@ fn only_our_own_copies_are_removed() {
     assert!(theirs.join("tree/x").exists() && their_temp.join("tree/x").exists());
     assert!(link.is_symlink() && temp_link.is_symlink());
     assert!(outside.join("keep").exists());
+}
+
+/// Codex は、開ける口の数よりずっと深いフォルダも作れる。口を少なくして、下の試験を動かし直す。
+#[test]
+fn a_deep_copy_is_removed_with_few_open_files() {
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "codex_copy::tests::a_deep_copy_is_removed"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+#[test]
+fn a_deep_copy_is_removed() {
+    use rustix::fs::{Mode, OFlags, fchmod, mkdirat, open, openat, symlinkat};
+    let dir = tempfile::tempdir().unwrap();
+    let (top, outside) = (dir.path().join("copy"), dir.path().join("outside"));
+    let tree = top.join("tree");
+    put(&outside, "keep", "k");
+    // 移した先の名前とぶつかるもの。
+    put(&top, "1/x", "x");
+    put(&top, "2", "x");
+    fs::create_dir_all(top.join("3")).unwrap();
+    fs::create_dir(&tree).unwrap();
+    let mut held = open(&tree, OFlags::DIRECTORY, Mode::empty()).unwrap();
+    for n in 0..5_000 {
+        mkdirat(&held, "d", Mode::RWXU).unwrap();
+        let next = openat(&held, "d", OFlags::DIRECTORY, Mode::empty()).unwrap();
+        if n % 1_000 == 0 {
+            mkdirat(&next, "side", Mode::RWXU).unwrap();
+            symlinkat(&outside, &next, "link").unwrap();
+        }
+        // 書けないフォルダも混ぜる。
+        if n % 7 == 0 {
+            fchmod(&held, Mode::RUSR | Mode::XUSR).unwrap();
+        }
+        held = next;
+    }
+    assert!(remove_tree(&outside.join("keep")).is_err());
+    remove_tree(&top).unwrap();
+    // もうなくても、失敗にしない。
+    remove_tree(&top).unwrap();
+    assert_eq!(names(dir.path()), ["outside"]);
+    assert_eq!(names(&outside), ["keep"]);
+
+    // 消す場所そのものがリンクなら、たどらない。
+    symlink(&outside, &top).unwrap();
+    assert!(remove_tree(&top).is_err());
+    assert_eq!(names(&outside), ["keep"]);
 }
 
 /// 新しい Deck が書いた控えには、前の版に戻した Deck が触らない。

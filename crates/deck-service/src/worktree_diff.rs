@@ -1150,6 +1150,16 @@ impl<'a> Git<'a> {
         self.extra.push(key_value);
     }
 
+    /// 属性を、空の tree の代わりに `commit` から読ませる。`filter=` のない commit だけに使う。古い `git` は、もともと
+    /// worktree の属性を読んでいる。
+    pub(crate) fn read_attributes_of(&mut self, commit: &str) {
+        for arg in &mut self.extra {
+            if arg.starts_with("--attr-source=") {
+                *arg = format!("--attr-source={commit}");
+            }
+        }
+    }
+
     /// `dir` で `git` を決まった引数で動かす（シェルを通さない）。
     pub(crate) fn run(&self, args: &[&str]) -> Result<Output, ReadError> {
         self.run_with(args, Stdio::null())
