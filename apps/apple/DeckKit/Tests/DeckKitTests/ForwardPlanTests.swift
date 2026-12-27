@@ -129,6 +129,18 @@ final class ForwardPlanTests: XCTestCase {
         XCTAssertEqual(found.map(\.excluded), [["c"]])
     }
 
+    /// 待つ間に、答えた1件のほうを組から外したら、残りのどれにも送らない。
+    func testNothingIsSentWhenTheAnsweredOneIsLeftOutWhileWaiting() async throws {
+        let (a, b) = (item("a", 1), item("b", 2))
+        let (transport, model) = try await answer(
+            a, others: [b], replies: [.failure(.notConnectedToInternet), try reply(a), try reply(b)])
+        model.excludeFromMerge("a")
+        await model.sendQueuedAnswers()
+        XCTAssertFalse(transport.requests.contains { $0.url?.path == "/v2/attention/b/answer" })
+        XCTAssertNil(model.forwardReport)
+        XCTAssertNil(model.groupRecording)
+    }
+
     /// 送る前にほかで閉じたものは、送らなかったものとして残す。
     func testATargetClosedElsewhereIsRecordedAsSkipped() async throws {
         let (a, b, c) = (item("a", 1), item("b", 2), item("c", 3))

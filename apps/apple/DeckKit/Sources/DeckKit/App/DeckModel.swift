@@ -807,7 +807,8 @@ public final class DeckModel {
     /// 何件送れて何件送れなかったかを `forwardReport` に出す（Web の `forward.rs` と同じ）。1件でも届いたら、
     /// 組の記録を残す（#994）。
     private func forward(from item: AttentionItem, answer: AttentionAnswer, plan: ForwardPlan) async {
-        // 答えが届くのを待つ間に組から外したものへは送らない（Web と同じ）。
+        // 答えが届くのを待つ間に組から外したものへは送らない。答えた1件を外したら、どれにも送らない（Web と同じ）。
+        guard !mergeExcluded.contains(item.id) else { return }
         let left = plan.targets.map(\.id).filter(mergeExcluded.contains)
         let targets = plan.targets.filter { !left.contains($0.id) }
         guard !targets.isEmpty else { return }
