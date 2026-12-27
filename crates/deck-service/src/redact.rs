@@ -333,7 +333,7 @@ fn after_terminal_code(before: &[u8]) -> bool {
     }
     // `ESC(B`・`ESC7`
     let short = head.strip_suffix(b"(").or(head.strip_suffix(b")"));
-    if short.is_some_and(ends_with_esc) || head.ends_with(b"\x1b") {
+    if short.is_some_and(ends_with_esc) || ends_with_esc(head) {
         return true;
     }
     if !last.is_ascii_alphabetic() {
@@ -346,8 +346,8 @@ fn after_terminal_code(before: &[u8]) -> bool {
         .take_while(|b| matches!(b, b'0'..=b'?'))
         .count();
     let (open, params) = head.split_at(head.len() - params);
-    // ESC と `[` を1文字にしたもの（U+009B）。
-    if open.ends_with("\u{9b}".as_bytes()) {
+    // ESC と `[` を1文字にしたもの（U+009B）。文字で書いた形も見る（Codex のカードの文は、こう直してから届く）。
+    if open.ends_with("\u{9b}".as_bytes()) || open.ends_with(b"\\u{9b}") {
         return true;
     }
     let Some(esc) = open
@@ -1746,7 +1746,11 @@ mod tests {
     }
 
     /// 鍵や番号の直前に来る、語の続きではない書き方：端末の色など、URL の逃がし、文字で書いた改行など。
-    const ESCAPES: [&str; 38] = [
+    const ESCAPES: [&str; 42] = [
+        "\\u{1b}7",
+        "\\u{1b}c",
+        "\\u{1b}M",
+        "\\u{9b}32m",
         "\u{1b}[32m",
         "\u{1b}[1;38;2;255;100;0m",
         "\u{1b}[m",

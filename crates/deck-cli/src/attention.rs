@@ -344,13 +344,17 @@ pub fn attention_lines(items: &[&AttentionItem]) -> Vec<String> {
 /// （「答える: …」など）と見分けられるようにする。
 fn for_terminal(text: &str) -> String {
     let mut shown = String::new();
+    let mut before = ' ';
     for c in text.chars() {
         match c {
             '\n' => shown.push_str("\n      "),
             '\t' => shown.push(c),
+            // つないで1つにする絵文字（👩‍💻 など）は、壊さない。
+            '\u{200d}' if !before.is_ascii() && !unseen_char(before) => shown.push(c),
             c if unseen_char(c) => shown.extend(c.escape_default()),
             c => shown.push(c),
         }
+        before = c;
     }
     shown
 }
@@ -697,13 +701,13 @@ mod tests {
         let mut state = state();
         let display = state.attention[0].display.as_mut().unwrap();
         display.permission_input = Some(
-            "(cwd: /w)\nrm x\u{1b}[2K\r\n  答える: うそ\tb\u{202e}\u{61c}\u{ad}\u{180e}\u{e0041}"
+            "(cwd: /w)\nrm x\u{1b}[2K\r\n  答える: うそ\tb\u{202e}\u{61c}\u{ad}\u{180e}\u{e0041}\u{3164}a\u{200d}b👩\u{200d}💻"
                 .into(),
         );
         let lines = attention_lines(&open_attention(&state, None));
         assert_eq!(
             lines[3],
-            "  入力: (cwd: /w)\n      rm x\\u{1b}[2K\\r\n        答える: うそ\tb\\u{202e}\\u{61c}\\u{ad}\\u{180e}\\u{e0041}"
+            "  入力: (cwd: /w)\n      rm x\\u{1b}[2K\\r\n        答える: うそ\tb\\u{202e}\\u{61c}\\u{ad}\\u{180e}\\u{e0041}\\u{3164}a\\u{200d}b👩\u{200d}💻"
         );
     }
 
