@@ -499,9 +499,10 @@ pub(super) fn work_of(track: &Track, state: &StoredState) -> Option<WorkRef> {
 
 /// Deck がもう持っている、この Track の作業のセッション。あれば、新しく始めずにそこへ送る。
 ///
-/// 待つ間に利用者が画面から始めて、いくつもあるときに前の会話を起こすと、同じ作業が2つ動く。別の Issue の作業で
-/// ないもの、動いているもの、新しいものの順に選ぶ（#1721）。許可や回答を待って止まったままのものは、動いているものに
-/// 数えない。もう終わる Codex は選ばない。
+/// 待つ間に利用者が画面から始めて、いくつもあるときに前の会話を起こすと、同じ作業が2つ動く。動いているもの、新しいものの
+/// 順に選ぶ（#1721）。許可や回答を待って止まったままのものは、動いているものに数えない。もう終わる Codex は選ばない。別の
+/// Issue の作業の会話も選ばない（送ると、その作業の続きが頼まれなくなる。作業フォルダは Issue ごとなので、横で始めてよい。
+/// #1794）。
 fn live_work<'a>(
     runtime: &dyn AgentRuntime,
     state: &'a StoredState,
@@ -533,10 +534,11 @@ fn live_work<'a>(
             && s.role == Some(SessionRole::Work)
             && !is_ended(s.state)
             && !is_leaving(s)
+            && !other_issue(s)
     });
     candidates.max_by_key(|s| {
         let moving = matches!(s.state, SessionState::Queued | SessionState::Working);
-        (!other_issue(s), moving, s.started_at)
+        (moving, s.started_at)
     })
 }
 

@@ -457,7 +457,8 @@ fn first_work(h: &Harness) -> String {
     starts(h, "#1 を実装する")[0].session_id.clone().unwrap().0
 }
 
-/// 答えを待つ間に、同じ Track の別の Issue が始まっても、待ちと問いは残り、許可すれば届く。
+/// 答えを待つ間に、同じ Track の別の Issue が始まっても、待ちと問いは残る。許可すれば、始まっている別の Issue の会話へは
+/// 送らず、新しい会話で始まる（#1794）。
 #[tokio::test]
 async fn another_issue_of_the_track_does_not_end_the_wait() {
     let (h, app, track) = third_issue_waits().await;
@@ -481,10 +482,11 @@ async fn another_issue_of_the_track_does_not_end_the_wait() {
     let yes = answer(&h, &ask.id, pick(0), "yes").await;
     assert!(yes.status().is_success());
     look(&h, 2);
-    // Track の会話がもう動いていれば、そこへ届く。
     let begun = SessionId(first_work(&h));
+    put_state(&h, &begun.0, SessionState::Idle);
+    look(&h, 13);
     let told = crate::limit_move::sent_to(&h, &begun, "#3 を実装する");
-    assert_eq!(told, 1);
+    assert_eq!((told, starts(&h, "#3 を実装する").len()), (0, 1));
     assert!(shown(&h).await.waits.is_empty());
 }
 
@@ -676,6 +678,81 @@ async fn the_records_of_two_issues_are_kept_apart() {
     assert_eq!(state_of().await, ActState::Started);
 }
 
+/// 同じ種類の待ちは Track に1つなので、別の Issue の頼みに替わる。外れた頼みは bot に1回知らせる。同じ Issue の頼み直しは
+/// 知らせない（#1794）。
+#[tokio::test]
+async fn a_wait_replaced_by_another_issue_is_told() {
+    const GONE: &str = "待っていた Issue #3 の作業は";
+    for place in [Place::Host, Place::Lane] {
+        let (h, app, track) = match place {
+            Place::Lane => third_issue_waits().await,
+            Place::Host => {
+                let (h, app) = one_slot(None).await;
+                let track = two_issues(&h).await;
+                let holder = started_session(&start(&h, &app, 2).await);
+                put_state(&h, &holder, SessionState::Working);
+                let held = start_issue(&app, &track, 3, "opus").await;
+                assert_eq!(held["status"], "waiting", "{held}");
+                (h, app, track)
+            }
+        };
+        let since = shown(&h).await.waits[0].since.unwrap();
+        for (issue, told) in [(3, 0), (1, 1), (1, 1)] {
+            h.advance(600);
+            let held = start_issue(&app, &track, issue, "opus").await;
+            assert_eq!(held["status"], "waiting", "{held}");
+            look(&h, 2);
+            assert_eq!(
+                crate::limit_move::told(&h, GONE),
+                told,
+                "{place:?} #{issue}"
+            );
+            let waits = shown(&h).await.waits;
+            assert_eq!(waits.len(), 1, "{place:?}");
+            assert_eq!(waits[0].issue, format!("o/r#{issue}"), "{place:?}");
+            // 順番待ちの待ち始めは、同じ Issue の頼み直しでは変わらず、替わったら数え直す。
+            if place == Place::Host {
+                let kept = waits[0].since.unwrap() == since;
+                assert_eq!(kept, issue == 3, "#{issue}");
+            }
+        }
+    }
+}
+
+/// 順番待ちの #3 が #1 の頼みに替わっても、同じ #3 が区画の待ちに残っていれば、そちらで1回だけ始まる。頼み直すと2つに
+/// なるので、外れたとは知らせない（#1794）。
+#[tokio::test]
+async fn a_replaced_ask_still_waiting_for_its_lane_is_not_told() {
+    let (h, app) = one_slot(None).await;
+    let track = two_issues(&h).await;
+    let holder = started_session(&Waits::ask(&h, &app, Place::Lane, 2).await);
+    put_state(&h, &holder, SessionState::Working);
+    let args = json!({ "track": track, "repo": "o/r", "issue": 3, "prompt": "#3 を実装する",
+                       "lanes": ["tracks"] });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", args).await;
+    assert!(!is_error && text.contains("waiting"), "{text}");
+    // 区画だけ空き、ホストはまだふさがっている。
+    move_to(&h, 2, Column::Done, "done-2").await;
+    for issue in [3, 1] {
+        let held = start_issue(&app, &track, issue, "opus").await;
+        assert_eq!(held["reason"], "host", "{held}");
+    }
+    assert_eq!(waiting_issues(&h).await, ["o/r#1", "o/r#3"]);
+    put_state(&h, &holder, SessionState::Idle);
+    for _ in 0..3 {
+        look(&h, 13);
+        for id in h.launched().into_iter().filter_map(|spec| spec.session_id) {
+            put_state(&h, &id.0, SessionState::Idle);
+        }
+    }
+    assert_eq!(starts(&h, "#3 を実装する").len(), 1);
+    assert_eq!(starts(&h, "#1 を実装する").len(), 1);
+    assert_eq!(
+        crate::limit_move::told(&h, "待っていた Issue #3 の作業は"),
+        0
+    );
+}
+
 /// 待っている作業の指示を画面で直しても、頼まれた Issue で始まる（#1848）。
 #[tokio::test]
 async fn editing_the_instruction_keeps_the_issue() {
@@ -748,7 +825,8 @@ async fn an_unmarked_automatic_start_outlives_an_ask_for_another_issue() {
         put_state(&h, &begun, SessionState::Idle);
         look(&h, 2);
         let told = crate::limit_move::sent_to(&h, &SessionId(begun), "印のない指示");
-        assert_eq!(told, usize::from(issue == 3), "#{issue}");
+        let started = starts(&h, "印のない指示").len();
+        assert_eq!((told, started), (0, usize::from(issue == 3)), "#{issue}");
     }
 }
 

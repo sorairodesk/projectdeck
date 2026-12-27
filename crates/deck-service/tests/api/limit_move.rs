@@ -1271,6 +1271,96 @@ async fn another_issue_that_waits_for_its_lane_does_not_drop_the_stopped_work() 
     }
 }
 
+/// #3 が先に区画の待ちにいて、あとから #1 が枠切れで止まっても、#1 は黙って消えない。区画が空けば #3 は新しい会話で始まり、
+/// #1 の会話には送らない（#1794 の1・2）。利用者が画面で付けた自動の開始か、#1 自身の次の段なら、bot に知らせない。
+#[tokio::test]
+async fn stopped_work_is_kept_or_told_when_another_issue_already_waits_for_its_lane() {
+    for (case, goes_on) in [
+        ("bot が頼んだ", true),
+        ("bot が頼んだ", false),
+        ("bot が頼み、利用者が許可した", false),
+        ("利用者が付けた", false),
+        ("#1 の次の段", false),
+    ] {
+        let (by_user, own) = (case.starts_with("利用者"), case.starts_with("#1"));
+        let (h, app) = deck(TEAM_FIRST).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let request = SetLimitResumeRequest { enabled: goes_on };
+        let _: LimitResumeList = read(h.post(LIMIT_RESUME_PATH, &request).await).await;
+        let track = two_issues(&h).await;
+        let holder = TrackId(track_id(&h, 2).await);
+        let arguments = serde_json::json!({ "track": holder, "prompt": "x", "lanes": ["tracks"] });
+        let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+        assert!(!is_error, "{text}");
+        let other = last_session(&h);
+        h.emit(vec![in_state(&other, SessionState::Working)]);
+        let done = start_issue(&app, &track, 1, "opus").await;
+        let first = SessionId(done["session"].as_str().unwrap().into());
+        h.emit(vec![in_state(&first, SessionState::Working)]);
+        let prompt = "#3 を実装する";
+        if by_user {
+            let after = SetTrackAfterRequest {
+                after: vec![holder.clone()],
+                auto_start: true,
+                prompt: Some(prompt.into()),
+                idempotency_key: key("after"),
+            };
+            let path = format!("/v2/tracks/{track}/after");
+            let _: Track = read(h.post(&path, &after).await).await;
+        } else {
+            let approved = case.contains("許可");
+            if approved {
+                set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "ask").await;
+            }
+            let issue = if own { 1 } else { 3 };
+            let arguments = serde_json::json!({ "track": track, "repo": "o/r", "issue": issue,
+                                                "prompt": prompt, "lanes": ["tracks"] });
+            let (is_error, text) = tool(&app, "project-p", "start_track_session", arguments).await;
+            assert!(!is_error, "{case}: {text}");
+            if approved {
+                let asked: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let id = AttentionId(asked["attention"].as_str().unwrap().into());
+                let given = answer(&h, &id, allow(), "allow").await;
+                assert!(given.status().is_success(), "{case}");
+            } else {
+                assert!(text.contains("holders"), "{case}: {text}");
+            }
+        }
+        stop_by_limit(&h, &first, "t1");
+        look(&h);
+        assert_eq!(starts(&h).len(), 2, "{case}");
+        h.advance(10);
+        look(&h);
+        let given_up = told(&h, "次のアカウントでは続けられませんでした");
+        assert_eq!(
+            given_up,
+            usize::from(!goes_on && !by_user && !own),
+            "{case}"
+        );
+        if by_user {
+            continue;
+        }
+        h.emit(vec![in_state(&other, SessionState::Idle)]);
+        move_to(&h, &holder, Column::Done).await;
+        h.advance(180);
+        look(&h);
+        if own {
+            let sent = (starts(&h).len(), sent_to(&h, &first, prompt));
+            assert_eq!(sent, (2, 1), "{case}");
+            continue;
+        }
+        assert_eq!(starts(&h).len(), 3, "{case}");
+        assert!(last_start(&h).prompt.unwrap().contains(prompt), "{case}");
+        assert_eq!(sent_to(&h, &first, prompt), 0, "{case}");
+        // #3 の手が空き、枠が戻れば、#1 は同じ会話で続く。
+        h.emit(vec![in_state(&last_session(&h), SessionState::Idle)]);
+        h.advance(3_700);
+        look(&h);
+        let resumed = sent_to(&h, &first, "同じ会話で続けます");
+        assert_eq!(resumed, usize::from(goes_on), "{case}");
+    }
+}
+
 /// 止まった会話が、続きを頼まれて進んでいるときに、別の Issue の作業が順番待ちに入っても、続けられないとは
 /// 知らせない（#1719）。
 #[tokio::test]
