@@ -1037,6 +1037,34 @@ async fn paused_work_does_not_say_it_starts_soon() {
     assert!(badge(&h, 12).await.unwrap().starts_with("待ち："));
 }
 
+/// 停止中に前の Track が終わったら、札も bot の一覧も、停止を待っていると言う。
+#[tokio::test]
+async fn paused_work_whose_turn_comes_waits_for_the_bot() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    let after = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 11).await)],
+        auto_start: true,
+        prompt: None,
+        idempotency_key: key("after-12"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 12).await);
+    let _: Track = read(h.post(&path, &after).await).await;
+    h.service.start_ready_tracks().unwrap();
+    pause_bot(&h);
+    let waits = async || {
+        let (_, text) = tool(&app, "project-p", "deck_state", json!({})).await;
+        let state: Value = serde_json::from_str(&text).unwrap();
+        let id = json!(track_id(&h, 12).await);
+        let mut tracks = state["tracks"].as_array().unwrap().iter();
+        tracks.find(|t| t["id"] == id).unwrap()["start_wait"].clone()
+    };
+    assert_eq!(waits().await, "before");
+    move_to(&h, 11, Column::Done, "done").await;
+    h.service.start_ready_tracks().unwrap();
+    assert!(badge(&h, 12).await.unwrap().contains("bot の停止中"));
+    assert_eq!(waits().await, "paused");
+}
+
 /// 上限が0件の企画では、待てば始まるとは返さない（#2165）。
 #[tokio::test]
 async fn an_ask_in_a_project_that_never_starts_says_so() {
@@ -1047,6 +1075,10 @@ async fn an_ask_in_a_project_that_never_starts_says_so() {
     assert_eq!(held["reason"], "project_cap");
     assert!(text.contains("上限0件") && text.contains("作業用を始める"));
     assert!(!text.contains("なりしだい"), "{text}");
+    // 止めても、再開すれば始まるとは言わない。
+    h.service.start_ready_tracks().unwrap();
+    pause_bot(&h);
+    assert!(badge(&h, 10).await.unwrap().contains("上限0件"));
     let (h, app) = open_house(false, Some(ROOMY)).await;
     cap(&h, 1);
     begin(&h, &app, 11).await;

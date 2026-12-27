@@ -823,6 +823,8 @@ fn blocked_label(
             return None;
         }
         StartBlock::Gate(_) if preparing => return None,
+        // 再開しても始まらない。
+        StartBlock::Gate(_) if wait.is_some_and(|wait| wait.cap == Some(0)) => return None,
         StartBlock::Gate(reason) => return Some(wait_label(reason, None)),
         StartBlock::Unused => "今使っていない企画なので、始めない（使うようにすると自動で開始）",
         StartBlock::Unknown => "企画の一覧を読めないので待っている（直ると自動で開始）",
@@ -916,13 +918,18 @@ impl Service {
             match blocks.get(&id) {
                 // 停止中は見回らないので、控えは止める前のもの。
                 Some(StartBlock::Gate(reason)) => {
-                    let known = waits.wait(&id).is_some_and(|wait| wait.reason.preparing());
-                    if !known {
+                    let kept = waits.wait(&id).is_some_and(|wait| {
+                        wait.reason == StartWait::Approval || wait.cap == Some(0)
+                    });
+                    if !kept {
                         track["start_wait"] = json!(reason);
                     }
                 }
-                Some(StartBlock::Unused | StartBlock::Unknown) => {
+                Some(StartBlock::Unused) => {
                     track["not_starting"] = json!("今使っていない企画なので始めない");
+                }
+                Some(StartBlock::Unknown) => {
+                    track["not_starting"] = json!("企画の一覧を読めないので待っている");
                 }
                 Some(StartBlock::Preparing) => {
                     track["not_starting"] = json!("手元の clone を用意している途中");

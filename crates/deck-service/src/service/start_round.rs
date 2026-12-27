@@ -268,6 +268,9 @@ impl Service {
     pub(super) fn start_blocks(&self, state: &StoredState) -> StartBlocks {
         let unused = self.unused_projects(state);
         let unstartable = self.unstartable_projects(state);
+        let turns = self.pending_starts(state).into_iter();
+        let turns = turns.filter(|(_, wait)| wait.is_none());
+        let turns: HashSet<&TrackId> = turns.map(|(track, _)| &track.id).collect();
         let blocks = state.tracks.iter().filter_map(|track| {
             let queued = lock(&self.start_queue).work_of(&track.id);
             if queued.is_none() && !waits_auto(track) {
@@ -279,13 +282,20 @@ impl Service {
                 StartBlock::Unused
             } else {
                 let waits = queued.is_some();
-                let work = queued.or_else(|| self.auto_work(state, track))?;
+                let work = queued.or_else(|| self.auto_work(state, track));
+                let comes = work.as_ref().is_some_and(|w| self.clone_comes(&w.repo));
                 match unstartable.contains(&track.project) {
                     // 並んでいるものは、見回りがわけを控えている。
-                    true if self.clone_comes(&work.repo) && waits => return None,
-                    true if self.clone_comes(&work.repo) => StartBlock::Preparing,
+                    true if comes && waits => return None,
+                    true if comes => StartBlock::Preparing,
                     true => StartBlock::NoClone,
-                    false => StartBlock::Gate(self.gate_wait(&work.repo)?),
+                    // まだ番でなければ、待っているのは前の Track か区画。
+                    false if !waits && !turns.contains(&track.id) => return None,
+                    false => StartBlock::Gate(match work {
+                        Some(work) => self.gate_wait(&work.repo)?,
+                        None if self.bot_running() => return None,
+                        None => StartWait::Paused,
+                    }),
                 }
             };
             Some((track.id.clone(), block))
@@ -298,15 +308,19 @@ impl Service {
     pub(super) fn settle_start_blocks(&self) -> Result<(), StoreError> {
         let state = lock(&self.inner).store.state()?;
         let blocks = self.start_blocks(&state);
-        for track in &state.tracks {
-            let block = blocks.get(&track.id);
-            let ends = matches!(
-                block,
+        let ends = |track: &&Track| {
+            let never = matches!(
+                blocks.get(&track.id),
                 Some(StartBlock::Unused | StartBlock::NoClone | StartBlock::Preparing)
             );
-            if !ends || lock(&self.start_queue).contains(&track.id) {
-                continue;
-            }
+            never
+                && !lock(&self.start_queue).contains(&track.id)
+                && lock(&self.start_waits).wait(&track.id).is_some()
+        };
+        let ended: Vec<&Track> = state.tracks.iter().filter(ends).collect();
+        // 控えと始まりの記録は、`runtime` を持って書く。
+        let writing = (!ended.is_empty()).then(|| lock(&self.runtime));
+        for track in ended {
             let waited = {
                 let mut waits = lock(&self.start_waits);
                 let waiting = waits.wait(&track.id).is_some();
@@ -321,6 +335,7 @@ impl Service {
                 );
             }
         }
+        drop(writing);
         let changed = lock(&self.start_queue).note_blocks(blocks);
         self.show_tracks_again(&changed.iter().collect());
         Ok(())
