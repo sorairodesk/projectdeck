@@ -102,6 +102,7 @@ impl Service {
         let steps = steps.steps(&**store, &state.sessions, now);
         let columns = WorkColumns::of(&state.tracks);
         state.works.iter_mut().for_each(|work| columns.show(work));
+        let idle_projects = self.projects_not_in_use(&state.projects);
         Ok(StateSnapshot {
             rev: state.rev,
             generated_at: now,
@@ -121,6 +122,7 @@ impl Service {
             steps,
             limit_waits,
             codex,
+            idle_projects,
         })
     }
 

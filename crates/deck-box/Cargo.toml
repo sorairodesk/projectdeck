@@ -1,10 +1,20 @@
 [package]
 name = "deck-box"
-description = "プログラムを閉じ込める箱（Linux の bubblewrap）の引数を組む部品。ほかの crate に頼らない"
+description = "プログラムを閉じ込める箱（Linux の bubblewrap）の引数、箱の起動役、出口の中継。ほかの deck の crate に頼らない"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+# 箱の外と中の起動役。箱の中では1番のプロセスになる。
+[[bin]]
+name = "deck-box"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+# 口の受け渡し（SCM_RIGHTS）、標準入力の置き換え、孤児の回収、上限、待ち受けの見張り。どれも unsafe なしで書ける。
+rustix = { version = "1", features = ["event", "net", "process", "stdio"] }
 
 [lints]
 workspace = true

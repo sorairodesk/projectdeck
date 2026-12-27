@@ -18,6 +18,7 @@ use deck_api::{AttentionId, AttentionItem, Column, StateSnapshot, Timestamp, Tra
 use crate::answer::{answers_in_one_tap, ask_or_label, needs_second_press, shows_live_question};
 use crate::cards::{adjacent_columns, column_label};
 
+use crate::deck::is_active;
 use crate::route;
 use crate::search::{self, HitKind, normalize};
 
@@ -180,7 +181,7 @@ pub fn groups(
         .iter()
         .filter(|p| {
             if blank {
-                p.active
+                is_active(snapshot, p)
             } else {
                 matches(&query, &[&p.name, &p.id.0])
             }
@@ -188,7 +189,7 @@ pub fn groups(
         .map(|p| Entry {
             title: p.name.clone(),
             number: None,
-            detail: (!p.active).then(|| "非アクティブ".to_owned()),
+            detail: (!is_active(snapshot, p)).then(|| "非アクティブ".to_owned()),
             column: None,
             href: route::works_href(&p.id),
             act: None,
@@ -561,6 +562,7 @@ mod tests {
             said: vec![],
             steps: vec![],
             limit_waits: vec![],
+            idle_projects: vec![],
             codex: None,
         }
     }

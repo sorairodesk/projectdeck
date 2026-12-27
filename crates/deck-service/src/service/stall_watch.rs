@@ -273,6 +273,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) limited: &'a dyn Fn(&ProjectId) -> bool,
     /// 企画の開いている判断待ちが多く、新しい作業の始まりを止めているか（`todo_notice.rs`、#272②）。
     pub(crate) held: &'a dyn Fn(&ProjectId) -> bool,
+    /// 判断待ちの段階で、始めずに待たせている Track か（#783）。
+    pub(crate) pressed: &'a dyn Fn(&Track) -> bool,
     /// セッションが最後に動いた（失敗で終わった）時刻。
     pub(crate) moved_at: &'a dyn Fn(&SessionId) -> Option<Timestamp>,
     /// クラウドで作業する印のある Track か（Deck のセッションでは動かない）。
@@ -919,6 +921,12 @@ impl StallWatch {
                 continue;
             }
             for track in list {
+                if (inputs.pressed)(track) {
+                    // 企画を止めているときと同じく、数えないが、前の止まりは解けたことにしない。
+                    plan.held
+                        .push(((*project).clone(), StallKind::Todo, todo_key(track)));
+                    continue;
+                }
                 if asking.contains(&track.id) {
                     self.keep_reported(track, StallKind::Todo, todo_key(track), plan);
                     continue;
@@ -1941,6 +1949,11 @@ pub(super) fn is_start_stall(id: &AttentionId) -> bool {
     parse_id(id).is_some_and(|(kind, _)| kind == StallKind::Start)
 }
 
+/// 始まらない Todo の Track の知らせか。
+pub(super) fn is_todo_stall(id: &AttentionId) -> bool {
+    parse_id(id).is_some_and(|(kind, _)| kind == StallKind::Todo)
+}
+
 /// セッションが紐づいている企画（最初に見つかった紐づけ）。
 fn session_projects(state: &StoredState) -> HashMap<SessionId, ProjectId> {
     let track_projects: HashMap<&TrackId, &ProjectId> =
@@ -2093,6 +2106,8 @@ impl Service {
         let limited = |project: &ProjectId| limited.contains(&coordinator_id(project));
         let held = super::todo_notice::attention_held(&state);
         let held = |project: &ProjectId| held.contains_key(project);
+        let pressure = self.pressure_holds(&state)?;
+        let pressed = |track: &Track| pressure.held(track).is_some();
         let moved_at = |id: &SessionId| moved.get(id).copied();
         // クラウドで作業する Track（作業中の列だけを先に読む。見張りの覚えを持ったまま取らないため）。
         let cloud: HashSet<TrackId> = state
@@ -2126,6 +2141,7 @@ impl Service {
             busy: &busy,
             limited: &limited,
             held: &held,
+            pressed: &pressed,
             moved_at: &moved_at,
             cloud: &cloud,
             queued: &queued,
@@ -2720,6 +2736,7 @@ mod tests {
                     busy: &busy,
                     limited: &limited,
                     held: &held,
+                    pressed: &|_| false,
                     moved_at: &moved_at,
                     cloud: &cloud,
                     queued: &queued,

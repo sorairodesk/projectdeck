@@ -31,6 +31,9 @@ pub(super) fn dispatch(
             note
         })
     };
+    // 企画の mod の画面から来た要求の `Origin`。通したのは本文を待つ前なので、書く前にもう一度見る（#2394）。
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let origin = origin.filter(|_| mod_origin_only || !origin_allowed(headers));
     // `Content-Type` は本文を読む前に `unsupported_pick_content_type` で確かめた。
     // ひな形の `{…}` の数だけ値がある。
     let param = |index: usize| params[index].clone();
@@ -42,15 +45,14 @@ pub(super) fn dispatch(
             if !mod_origin_only {
                 return json(service.pick_context(&query.url)?);
             }
-            let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-            let origin = origin.ok_or_else(other_site)?;
-            json(service.pick_context_for_origin(&query.url, origin)?)
+            json(service.pick_context_for_origin(&query.url, origin.ok_or_else(other_site)?)?)
         }
         UiPickRoute::UploadPickImage => json(service.upload_pick_image(
             &ProjectId(param(0)),
             query(uri)?,
             media_type(headers),
             payload,
+            origin,
         )?),
         UiPickRoute::GetPickImage => pick_image_response(service, &PickImageId(param(0))),
         UiPickRoute::ListUiNotes => json(service.ui_notes(&ProjectId(param(0)))?),
@@ -61,12 +63,12 @@ pub(super) fn dispatch(
         }
         UiPickRoute::ResendUiNote => {
             let id = UiNoteId(param(0));
-            note(service.resend_ui_note(&id, body(headers, payload)?)?)
+            note(service.resend_ui_note(&id, body(headers, payload)?, origin)?)
         }
         UiPickRoute::CreateUiNoteIssue => {
             let id = UiNoteId(param(0));
             let created = service
-                .create_ui_note_issue(&id, body(headers, payload)?)
+                .create_ui_note_issue(&id, body(headers, payload)?, origin)
                 .map_err(|error| hide_issue_target(error, mod_origin_only))?;
             note(created)
         }

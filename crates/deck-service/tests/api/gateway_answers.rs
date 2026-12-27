@@ -1362,6 +1362,116 @@ async fn writes_of_no_known_project_are_withheld_even_when_the_bot_has_a_session
     assert_eq!(secrets(&opened), 4, "{opened:?}");
 }
 
+/// 伏せる企画の会話の名前は `deck_state` にも出さず、bot の発言は `read_dot` にも出さない。全体の bot は、
+/// 承認の結果の知らせと作業の知らせの中身だけを落とす（#2406）。
+#[tokio::test]
+async fn bot_lines_and_session_names_are_withheld_like_the_mailbox() {
+    let g = Gateway::new().await;
+    let mcp = bot(&g.h).await;
+    let mut work = g.h.start(SessionRole::Work, "work").await.session;
+    work.name = Some("極秘の題".into());
+    let own = "/v2/coordinators/project-p/messages";
+    let own = g.h.say(own, "相談", "own").await.session;
+    let global =
+        g.h.say(crate::dot::MESSAGES, "相談", "global")
+            .await
+            .session;
+    // 全体の bot の承認を断り、届いた結果の知らせを会話に残す。
+    let arguments = json!({ "session": work.id.0, "text": "極秘の本文" });
+    let (_, reply) = tool(&mcp, "global", "send_to_session", arguments).await;
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    let deny = AttentionAnswer::Deny(DenyAnswer {
+        message: "極秘の理由".into(),
+    });
+    let _: AttentionItem = read(answer(&g.h, &id, deny, "deny").await).await;
+    let sent = g.h.sent();
+    let (_, told) = sent.iter().rfind(|(to, _)| *to == global).unwrap();
+    assert!(told.contains("極秘の本文") && told.contains("極秘の理由"));
+    let line = |session: &SessionId, seq: u32, role: MessageRole, text: &str| {
+        let mut line = message(&session.0, seq, vec![text_block(text)]);
+        line.role = role;
+        DeckEvent::MessageAppended(line)
+    };
+    g.h.emit(vec![
+        DeckEvent::SessionUpdated(work),
+        line(&own, 50, MessageRole::Assistant, "極秘の企画の様子"),
+        line(&global, 50, MessageRole::User, told),
+        line(
+            &global,
+            51,
+            MessageRole::User,
+            "［Deck からの作業の知らせ］作業セッション「極秘の題」がターンを終えました。\n最後の返答:\n極秘の返答",
+        ),
+        // 閉じた知らせには「結果」がない。後ろに並んだ知らせの中から拾わない。
+        line(
+            &global,
+            52,
+            MessageRole::User,
+            "［Deck からの自動の知らせ］承認を頼んだ操作は、もう行えなくなりました。\n頼んだこと: 極秘の題に送る\n理由: x\n\n---\n\n［Deck からの作業の知らせ］最後の返答:\n結果: 極秘の値。",
+        ),
+        line(&global, 53, MessageRole::Assistant, "ほかの企画の様子"),
+    ]);
+
+    let shown = async || {
+        let (_, state) = g
+            .call("deck_state", json!({ "sections": ["sessions"] }))
+            .await;
+        let (_, own) = g.call("read_dot", json!({ "dot": "project-p" })).await;
+        let (_, global) = g.call("read_dot", json!({ "dot": "global" })).await;
+        [state, own, global]
+    };
+    let [state, own, global] = shown().await;
+    for value in [&state, &own, &global] {
+        assert!(
+            value.to_string().contains("極秘"),
+            "伏せる企画がなければ出す: {value}"
+        );
+        assert!(!value.to_string().contains("content_withheld"), "{value}");
+    }
+
+    let text =
+        r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab"}}, "projects": {"p": "lab"}}"#;
+    let accounts = deck_service::ClaudeAccounts::read(text, &["server"], &["p"]).unwrap();
+    g.h.service
+        .enable_claude_accounts(accounts, std::sync::Arc::new(AlwaysReady))
+        .unwrap();
+    let [state, own, global] = shown().await;
+    for value in [&state, &own, &global] {
+        assert!(!value.to_string().contains("極秘"), "{value}");
+        assert!(value.to_string().contains("content_withheld"), "{value}");
+    }
+    let lines = own["lines"].as_array().unwrap();
+    assert!(lines.iter().all(|line| line["text"].is_null()), "{own}");
+    // 全体の bot は、どうなったかと、bot 自身の発言は読める。
+    let lines = global["lines"].as_array().unwrap();
+    let text = |line: &Value| line["text"].as_str().unwrap().to_owned();
+    let told = text(&lines[lines.len() - 4]);
+    assert!(
+        told.contains("\n結果: 断られました。\n（中身を伏せる"),
+        "{told}"
+    );
+    assert!(!told.contains("頼んだこと"), "{told}");
+    let worked = text(&lines[lines.len() - 3]);
+    assert!(
+        worked.starts_with("［Deck からの作業の知らせ］\n（中身を伏せる"),
+        "{worked}"
+    );
+    let closed = text(&lines[lines.len() - 2]);
+    assert!(
+        closed.contains("もう行えなくなりました。\n（中身を伏せる"),
+        "{closed}"
+    );
+    assert_eq!(text(&lines[lines.len() - 1]), "ほかの企画の様子");
+
+    let readable = json!({ "readable": true });
+    let opened = g.h.put("/v2/cloud/project-reads/p", &readable).await;
+    assert!(opened.status().is_success());
+    for value in shown().await {
+        assert!(value.to_string().contains("極秘"), "{value}");
+    }
+}
+
 #[tokio::test]
 async fn too_much_text_must_be_answered_on_the_screen() {
     let g = Gateway::new().await;

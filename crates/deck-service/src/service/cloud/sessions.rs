@@ -420,7 +420,7 @@ impl Service {
         Err(api_error(
             ApiErrorKind::Forbidden,
             format!(
-                "{whose}なので、窓口からは会話を読めない（利用者が企画を窓口から読んでよいにしたときだけ読める）。様子は send_to_dot で bot に聞く"
+                "{whose}なので、窓口からは会話を読めない（利用者が企画を窓口から読んでよいにしたときだけ読める）。企画の bot の返事も伏せるので、中身は Deck の画面で読む"
             ),
         ))
     }

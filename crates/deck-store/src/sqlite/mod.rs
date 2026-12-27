@@ -30,7 +30,7 @@ use deck_api::{
     AgentSession, AttentionId, AttentionItem, AttentionStatus, DeckEvent, EventEnvelope,
     IdempotencyKey, MessagePage, MessagePageQuery, ProgressReport, ReportId, Rev, SessionId,
     SessionObservation, ThreadId, ThreadPage, ThreadPost, ThreadPostId, TimelinePage,
-    TimelineQuery, Timestamp,
+    TimelineQuery, Timestamp, Track, TrackId, WorkSummary,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -66,6 +66,8 @@ pub struct SqliteStore {
     /// セッションを初めて記録した時刻（[`AgentSession::started_at`]）の覚え。版は消さないので、一度
     /// 分かった時刻は変わらない。
     started: Mutex<Started>,
+    /// 今の作業・Track・セッションの版の覚え（[`Kept`]）。
+    kept: Mutex<Kept>,
     /// #773 の表を知らない版に開かせてはいけない間かの決まり。
     bot_reader_rule: Option<crate::BotReaderRule>,
 }
@@ -76,6 +78,106 @@ struct Started {
     /// 全部のセッションをまとめて読んだか。初めて要るときに1回だけ読む（開くだけの CLI に読ませない）。
     loaded: bool,
     at: HashMap<SessionId, Timestamp>,
+}
+
+/// 今の状態の、版ごとの行の覚え。版の行は一度書いたら書き換えず、消しもしないので、`rev` が同じなら中身も同じ。
+/// 件数が増えると、1件ごとに何度か問い合わせる読み方では、状態を1回読むだけで何秒もかかる（#2451）。
+#[derive(Default)]
+struct Kept {
+    works: Versions<WorkSummary>,
+    tracks: Versions<Track>,
+    /// Track を最初に作った版。
+    created: FirstRevs,
+    /// セッションごとの版。
+    moves: SessionRevs,
+    /// 版の列だけ。観測と再起動のあとの扱いは版の外にあるので、読むたびに埋める。
+    sessions: Versions<AgentSession>,
+}
+
+/// Track ごとの、最初の版の覚え。`track_versions` には id の索引がなく、並べるたびに引くと件数の2乗で重くなる。
+/// 読んだ所を覚え、次からは新しい版だけを読む。
+#[derive(Default)]
+struct FirstRevs {
+    read_to: Rev,
+    first: HashMap<TrackId, Rev>,
+}
+
+impl FirstRevs {
+    fn read(&mut self, c: &Connection) -> Result<&HashMap<TrackId, Rev>, StoreError> {
+        let added = read::many(
+            c,
+            "SELECT id, rev FROM track_versions WHERE rev > ?1 ORDER BY rev",
+            [self.read_to.0],
+            |row| Ok((TrackId(row.get(0)?), Rev(row.get(1)?))),
+        )?;
+        for (id, rev) in added {
+            self.first.entry(id).or_insert(rev);
+            self.read_to = rev;
+        }
+        Ok(&self.first)
+    }
+}
+
+/// セッションごとの版の番号（古い順）の覚え。`session_versions` にも id の索引がなく、版の少ないセッションの版を
+/// 引くと、表の先頭まで読む。起動した直後はセッションの数だけ引くので、まとめて1回だけ読む。
+#[derive(Default)]
+struct SessionRevs {
+    read_to: Rev,
+    revs: HashMap<SessionId, Vec<Rev>>,
+}
+
+impl SessionRevs {
+    /// `session` の `as_of` までの版を、古い順に返す。
+    fn read(
+        &mut self,
+        c: &Connection,
+        session: &SessionId,
+        as_of: Rev,
+    ) -> Result<&[Rev], StoreError> {
+        let added = read::many(
+            c,
+            "SELECT id, rev FROM session_versions WHERE rev > ?1 ORDER BY rev",
+            [self.read_to.0],
+            |row| Ok((SessionId(row.get(0)?), Rev(row.get(1)?))),
+        )?;
+        for (id, rev) in added {
+            self.revs.entry(id).or_default().push(rev);
+            self.read_to = rev;
+        }
+        let revs = self.revs.get(session).map_or(&[][..], Vec::as_slice);
+        Ok(&revs[..revs.partition_point(|rev| *rev <= as_of)])
+    }
+}
+
+/// 前の回に読んだ版。
+struct Versions<T>(HashMap<Rev, T>);
+
+impl<T> Default for Versions<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<T: Clone> Versions<T> {
+    /// `revs` の版を、並びのまま返す。覚えていない版だけを `read` で読む。`revs` にない版（もう今の版でない）は忘れる。
+    fn read(
+        &mut self,
+        revs: Vec<Rev>,
+        read: impl Fn(Rev) -> Result<T, StoreError>,
+    ) -> Result<Vec<T>, StoreError> {
+        let mut before = std::mem::take(&mut self.0);
+        self.0.reserve(revs.len());
+        let mut found = Vec::with_capacity(revs.len());
+        for rev in revs {
+            let value = match before.remove(&rev) {
+                Some(value) => value,
+                None => read(rev)?,
+            };
+            found.push(value.clone());
+            self.0.insert(rev, value);
+        }
+        Ok(found)
+    }
 }
 
 impl SqliteStore {
@@ -116,6 +218,7 @@ impl SqliteStore {
             connection,
             location,
             started: Mutex::default(),
+            kept: Mutex::default(),
             bot_reader_rule: None,
         })
     }
@@ -362,23 +465,14 @@ impl DeckStore for SqliteStore {
         as_of: Rev,
     ) -> Result<Option<Timestamp>, StoreError> {
         let tx = self.connection.unchecked_transaction()?;
-        // session_versions には id の索引がない。SQLite は rev（主キー）を `as_of` から古い方へたどり、
-        // このセッションの版を MOVE_LOOKBACK 個見つけるまで、ほかのセッションの版も読み飛ばす。版の
-        // 少ないセッションでは表の先頭まで読むので、サービスはセッションと版の組で結果を覚え、版が
-        // 変わったときだけ呼ぶ。速くするなら、あとの移行で
-        // `CREATE INDEX IF NOT EXISTS session_versions_by_id ON session_versions(id, rev)` を足す。
-        let versions = read::many(
-            &tx,
-            "SELECT v.rev, e.at FROM session_versions v JOIN events e ON e.rev = v.rev
-             WHERE v.id = ?1 AND v.rev <= ?2 ORDER BY v.rev DESC LIMIT ?3",
-            params![session.0, as_of.0, crate::MOVE_LOOKBACK as i64],
-            |row| Ok((Rev(row.get(0)?), value::time(row.get(1)?)?)),
-        )?;
-        crate::base::moved_at(
-            versions
-                .into_iter()
-                .map(|(rev, at)| Ok((read::session(&tx, rev)?, at))),
-        )
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let revs = kept.moves.read(&tx, session, as_of)?;
+        crate::base::moved_at(revs.iter().rev().map(|&rev| {
+            let at = tx
+                .prepare_cached("SELECT at FROM events WHERE rev = ?1")?
+                .query_row([rev.0], |row| row.get(0))?;
+            Ok((read::session_version(&tx, rev)?, value::time(at)?))
+        }))
     }
 
     fn session_start(&self, session: &SessionId) -> Result<crate::SessionStart, StoreError> {
@@ -397,10 +491,12 @@ impl DeckStore for SqliteStore {
         .into_iter()
         .map(|rev| read::project(&tx, rev))
         .collect::<Result<_, _>>()?;
-        let works = revs("SELECT rev FROM works ORDER BY rev")?
-            .into_iter()
-            .map(|rev| read::work(&tx, rev))
-            .collect::<Result<_, _>>()?;
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let works = kept
+            .works
+            .read(revs("SELECT rev FROM works ORDER BY rev")?, |rev| {
+                read::work(&tx, rev)
+            })?;
         let bound = read::many(
             &tx,
             "SELECT b.*, e.at AS bound_at FROM bindings b LEFT JOIN events e ON e.rev = b.rev
@@ -443,17 +539,27 @@ impl DeckStore for SqliteStore {
             .map(|rev| read::report(&tx, rev))
             .collect::<Result<_, _>>()?;
         let threads = read::thread_list(&tx)?;
-        let mut sessions = read::current_sessions(&tx)?;
+        let mut sessions = read::current_sessions(&tx, |revs| {
+            kept.sessions
+                .read(revs, |rev| read::session_version(&tx, rev))
+        })?;
         self.fill_started(&tx, &mut sessions)?;
         // Track は最初に作った順にする。列や題名を変えても、並びが動かないようにする。
-        let tracks = revs(
-            "SELECT t.rev FROM tracks t JOIN track_versions now ON now.rev = t.rev
-             WHERE now.archived_at IS NULL
-             ORDER BY (SELECT min(v.rev) FROM track_versions v WHERE v.id = t.id)",
-        )?
-        .into_iter()
-        .map(|rev| read::track(&tx, rev))
-        .collect::<Result<_, _>>()?;
+        let created = kept.created.read(&tx)?;
+        let mut current_tracks = read::many(
+            &tx,
+            "SELECT t.id, t.rev FROM tracks t JOIN track_versions now ON now.rev = t.rev
+             WHERE now.archived_at IS NULL",
+            [],
+            |row| Ok((TrackId(row.get(0)?), Rev(row.get(1)?))),
+        )?;
+        // 表の並びは決まっていないので、必ず並べ直す。
+        current_tracks.sort_by_key(|(id, _)| created.get(id).copied());
+        let current_tracks = current_tracks.into_iter().map(|(_, rev)| rev).collect();
+        let tracks = kept
+            .tracks
+            .read(current_tracks, |rev| read::track(&tx, rev))?;
+        drop(kept);
         let merge_queue = revs("SELECT rev FROM merge_queue ORDER BY first_rev")?
             .into_iter()
             .map(|rev| read::merge_queue_entry(&tx, rev))
@@ -818,6 +924,36 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SUPPORTED.0);
+    }
+
+    /// 版の番号は、増えた分だけを覚え足す。何度読んでも重ねない（#2451）。
+    #[test]
+    fn session_versions_are_remembered_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(location(dir.path())).unwrap();
+        let add = |rev: i64, id: &str| {
+            let sql = "INSERT INTO session_versions(rev, id) VALUES (?1, ?2)";
+            store.connection.execute(sql, params![rev, id]).unwrap();
+        };
+        // 読むのは番号だけなので、ほかの欄のない表で足りる。
+        let table = "PRAGMA foreign_keys = OFF; DROP TABLE session_versions;
+            CREATE TABLE session_versions(rev INTEGER PRIMARY KEY, id TEXT NOT NULL);";
+        store.connection.execute_batch(table).unwrap();
+        let (s, t) = (SessionId("s".into()), SessionId("t".into()));
+        let mut kept = SessionRevs::default();
+        let mut read = |id: &SessionId, as_of: i64| {
+            let revs = kept.read(&store.connection, id, Rev(as_of)).unwrap();
+            revs.iter().map(|rev| rev.0).collect::<Vec<_>>()
+        };
+        add(1, "s");
+        add(2, "t");
+        assert_eq!(read(&s, 9), [1]);
+        assert_eq!(read(&s, 9), [1]);
+        add(5, "s");
+        assert_eq!(read(&t, 9), [2]);
+        assert_eq!(read(&s, 9), [1, 5]);
+        assert_eq!(read(&s, 4), [1]);
+        assert_eq!(read(&SessionId("none".into()), 9), [] as [i64; 0]);
     }
 
     fn min_reader_of(location: &StoreLocation) -> Option<u32> {

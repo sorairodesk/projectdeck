@@ -9,7 +9,7 @@ use crate::common::*;
 use crate::start_queue::*;
 
 /// 企画 `p` の上限を `max` にする。
-fn cap(h: &Harness, max: u32) {
+pub(crate) fn cap(h: &Harness, max: u32) {
     let text = json!({ "projects": [{ "project": "p", "max_running": max }] });
     std::fs::write(h.home.path().join("start-policy.json"), text.to_string()).unwrap();
 }
@@ -25,7 +25,7 @@ pub(crate) async fn stats(h: &Harness) -> StartStats {
     read(h.get(START_STATS_PATH).await).await
 }
 
-async fn priority(h: &Harness, issue: u32, priority: Priority) {
+pub(crate) async fn priority(h: &Harness, issue: u32, priority: Priority) {
     let mut track = card_of(&h.state().await, issue).track;
     track.priority = Some(priority);
     h.emit(vec![DeckEvent::TrackUpdated(track)]);
@@ -331,7 +331,7 @@ async fn move_to(h: &Harness, issue: u32, column: Column, k: &str) {
 }
 
 /// `issue` の開始を頼み、判断待ちで利用者が許可する。
-async fn approved(h: &Harness, app: &Router, issue: u32) {
+pub(crate) async fn approved(h: &Harness, app: &Router, issue: u32) {
     let ask = |mode, k: &'static str| set_mode(h, DotWriteKind::StartSession, mode, k);
     ask(ApprovalMode::Manual, "ask").await;
     let asked = start(h, app, issue).await;

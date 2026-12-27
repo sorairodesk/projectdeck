@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use deck_api::*;
-use deck_store::{BotMessageState, QueueTarget, StoreError, StoredState};
+use deck_store::{BotMessage, BotMessageState, QueueTarget, StoreError, StoredState};
 
 use super::bot_control::gate::BotTarget;
 use super::bot_send::{repos_or_unknown, session_repos};
@@ -138,9 +138,14 @@ impl Service {
                 Ok((stopped && asleep).then_some(WaitHold::BotStopped))
             }
             QueueTarget::Coordinator(id) => {
+                // 使っていない企画の知らせは、企画の戻りを待つ。一緒に利用者の答えも待っていれば、答えのわけを言う。
+                let idle = |bot: &BotMessage| self.waits_for_the_project(target, bot);
+                if !bots.is_empty() && bots.iter().all(idle) {
+                    return Ok(Some(WaitHold::ProjectIdle));
+                }
                 // 全部が保護で止まっていれば、利用者が解ける保護のほうを言う。
                 let mut open = false;
-                for bot in &bots {
+                for bot in bots.iter().filter(|bot| !idle(bot)) {
                     open |= self.bot.gate.allows(&self.bot_row_target(target, bot)?);
                 }
                 Ok(Some(match open && self.dot_limited(id) {
@@ -230,7 +235,12 @@ pub(super) fn fill_cards(state: &StoredState, waits: &[LimitWaiting], cards: &mu
                 "Claude の利用枠の戻り待ち（リポジトリの保護を解いたら続ける）"
             }
             // 枠が戻れば渡るものは、戻り待ちの札のままでよい。
-            Some(WaitHold::TrackStopped | WaitHold::TrackAndBotStopped | WaitHold::UsageLimit)
+            Some(
+                WaitHold::TrackStopped
+                | WaitHold::TrackAndBotStopped
+                | WaitHold::UsageLimit
+                | WaitHold::ProjectIdle,
+            )
             | None => continue,
         };
         let tracks = tracks_of(state, &waiting.session);

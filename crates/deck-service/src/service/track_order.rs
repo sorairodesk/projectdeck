@@ -194,6 +194,40 @@ pub(super) fn pending_auto(track: &Track) -> bool {
         .is_some_and(|auto| auto.started.is_none())
 }
 
+/// `wanted` の作業が（いくつか先までたどって）終わりを待っている Track。待つ相手は、前の Track と、自動の開始を待つなら
+/// 区画の持ち主（[`not_yet`] と同じ）。採用も許可（`approved`）もしていない Track は、待つ相手が終わっても始まらないので、
+/// そこから先はたどらない。
+pub(super) fn awaited(
+    state: &StoredState,
+    approved: &dyn Fn(&Track) -> bool,
+    wanted: &dyn Fn(&Track) -> bool,
+) -> HashSet<TrackId> {
+    let holders = lane_lock::holders(state);
+    let goes_on = |t: &Track| !lane_lock::released(t) && (adopted(t, state) || approved(t));
+    let mut from: Vec<&Track> = state
+        .tracks
+        .iter()
+        // 採用は全部の Track と Issue を見るので、何かを待ちうるものだけに絞ってから見る。
+        .filter(|t| pending_auto(t) || !t.after.is_empty())
+        .filter(|t| wanted(t) && goes_on(t))
+        .collect();
+    let mut found = HashSet::new();
+    while let Some(track) = from.pop() {
+        let mut before = waited_tracks(track, state);
+        if pending_auto(track) {
+            let lanes = lane_lock::blockers(track, &holders);
+            let held = |t: &&Track| lanes.iter().any(|holder| holder.track == t.id);
+            before.extend(state.tracks.iter().filter(held));
+        }
+        for next in before {
+            if found.insert(next.id.clone()) && goes_on(next) {
+                from.push(next);
+            }
+        }
+    }
+    found
+}
+
 /// 自動の開始を待つ Track が、まだ始める番でないわけ。始めてよければ `None`。採用（[`adopted`]。`approved` は、利用者が
 /// 1件ずつ許可した待ちで、採用を見ない）、前の Track（[`before_done`]）、区画（`lane_lock.rs`）の順に見る。Issue の
 /// ない Track は、採用を見ない（[`plan`] が失敗を残す）。
@@ -786,10 +820,11 @@ impl Service {
             Plan::Fail(_) => None,
         };
         // 失敗が続いて止めている Track も始めない（#1052）。判断待ちが多い企画は、下回った次の回に始める。
-        let attention = || attention_held(&state).contains_key(&track.project);
+        let attention = attention_held(&state).contains_key(&track.project)
+            || self.held_by_pressure(round, &state, track)?;
         let hold = gate
             .or_else(|| self.track_stopped(id).then_some(StartWait::Failures))
-            .or_else(|| attention().then_some(StartWait::Attention));
+            .or_else(|| attention.then_some(StartWait::Attention));
         let attempt = match hold {
             Some(wait) => Attempt::Wait(wait),
             None => self.auto_start(runtime, round, &state, track, plan)?,

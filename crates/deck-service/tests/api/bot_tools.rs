@@ -719,6 +719,44 @@ async fn the_overview_names_what_no_longer_starts_by_itself() {
             assert_eq!(why, &json!({ "auto_start_failed": true }));
         }
     }
+    // 失敗のあとに始め直した会話が終わっていれば、もう失敗は出さない。前からの会話と、始められずに
+    // 終わった会話は数えない（#2393）。会話の `started_at` は、Deck が初めて記録した時刻になる。
+    let to_track = BindingTarget::Track(second.id.clone());
+    // 画面の作業の「始める」は、Track でなく、つないだ Issue の作業に結び付ける。
+    let to_work = BindingTarget::Work(work_ref(2));
+    let worked = |id: &str, state: SessionState, target: &BindingTarget| {
+        let mut worked = session(id, state);
+        worked.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        worked.role = Some(SessionRole::Work);
+        let binding = WorkBinding {
+            target: target.clone(),
+            session: worked.id.clone(),
+        };
+        h.emit(vec![
+            DeckEvent::SessionUpdated(worked),
+            DeckEvent::BindingAdded(binding),
+        ]);
+    };
+    worked("before", SessionState::Done, &to_track);
+    h.advance(60);
+    let mut track = second.clone();
+    track.auto_start = Some(AutoStart {
+        prompt: None,
+        started: Some(AutoStarted {
+            at: at(T0 + 60),
+            session: None,
+            error: Some("作業フォルダを用意できない".into()),
+        }),
+    });
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    worked("failed", SessionState::Failed, &to_track);
+    let state = state_of(&app, "project-p", ask.clone()).await;
+    assert_eq!(ids(&state["overview"], "blocked"), [second.id.0.as_str()]);
+    h.advance(60);
+    worked("again", SessionState::Done, &to_work);
+    let state = state_of(&app, "project-p", ask.clone()).await;
+    assert!(ids(&state["overview"], "blocked").is_empty(), "{state}");
+    assert!(ids(&state["overview"], "ready").contains(&second.id.0));
     let mut waiting = second.clone();
     waiting.after = vec![first.id.clone()];
     let mut archived = first;
@@ -760,6 +798,22 @@ async fn the_overview_tells_when_nothing_can_start() {
     assert_eq!(ids(overview, "blocked"), [second]);
     let why = &overview["blocked"][0]["why"];
     assert_eq!(why, &json!({ "start_wait": "protected" }));
+
+    // 自動の開始の失敗と重なっても、保護しているわけは隠れない（#2393）。
+    let mut track = card_of(&h.state().await, 2).track;
+    track.auto_start = Some(AutoStart {
+        prompt: None,
+        started: Some(AutoStarted {
+            at: at(T0),
+            session: None,
+            error: Some("作業フォルダを用意できない".into()),
+        }),
+    });
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    let held = state_of(&app, "global", json!({ "sections": ["overview"] })).await;
+    let why = &held["overview"]["blocked"][0]["why"];
+    let both = json!({ "auto_start_failed": true, "start_wait": "protected" });
+    assert_eq!(why, &both, "{held}");
 }
 
 /// 要約にも、受け持ちの範囲と企画の絞りが効く。判断待ちは数だけで、中身も、どの Track のものかも出さない（#1815）。

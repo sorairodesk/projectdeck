@@ -161,6 +161,10 @@ pub(crate) struct RunRecord {
         deserialize_with = "deck_api::known_model_source"
     )]
     pub model_source: Option<ModelSource>,
+    /// 予算の決まりで下げて始めたとき、下げる前のモデル（最後の起動の記録から、#721）。`model_source` は元の
+    /// 層のままなので、これがないと「その層が下げたあとのモデルに決めた」と読める。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_downgraded_from: Option<String>,
     /// 起動の記録の数（設定を変えて起こし直した回数 + 1）。
     #[serde(default)]
     pub launches: u32,
@@ -690,6 +694,7 @@ fn settle_lines(
                 ),
                 settings_hash: last.map(|s| s.settings_hash.clone()),
                 model_source: last.and_then(|s| s.model_source),
+                budget_downgraded_from: last.and_then(|s| s.budget_downgraded_from.clone()),
                 launches: u32::try_from(stamps.len()).unwrap_or(u32::MAX),
                 launched_at: last.map(|s| s.at),
                 // 最後の起動の記録の版を先に見る（`launched_at` と同じ起動の版になる、#671）。記録に
@@ -1057,6 +1062,7 @@ mod tests {
                 permission_mode: None,
                 settings_hash: Some("0123".into()),
                 model_source: Some(ModelSource::Track),
+                budget_downgraded_from: None,
                 launches: 1,
                 launched_at: Some(stamp(1)),
                 harness_version: Some("2.1.40".into()),

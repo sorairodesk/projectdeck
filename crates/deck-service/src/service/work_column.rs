@@ -24,6 +24,7 @@ use deck_api::{
 };
 use deck_store::{StoreError, StoredState};
 
+use super::tracks::is_issue;
 use super::{Service, lock};
 
 /// Issue ごとの、つないだ Track の列。
@@ -119,8 +120,8 @@ pub(super) fn moved_line(
         DeckEvent::WorkUpdated(work) => {
             let old = before.fetched(&work.work)?;
             let columns = before.columns();
-            let (mut old, mut new) = (old.clone(), work.clone());
             (columns.of_work(work).is_none()).then_some(())?;
+            let (mut old, mut new) = (old.clone(), work.clone());
             columns.show(&mut old);
             columns.show(&mut new);
             (old.column != new.column).then_some(())?;
@@ -150,8 +151,7 @@ pub(super) fn moved_line(
 fn first_work(state: &StoredState, track: &Track) -> Option<WorkRef> {
     let mut items = track.links.iter().filter_map(|link| link.item.github());
     items.find_map(|item| {
-        let same = |w: &&WorkSummary| w.work.issue == item.number() && item_of(w) == *item;
-        let mut found = state.works.iter().filter(same);
+        let mut found = state.works.iter().filter(|w| is_issue(&w.work, item));
         let first = found.clone().next();
         let own = found.find(|w| w.work.project == track.project);
         own.or(first).map(|w| w.work.clone())

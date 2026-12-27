@@ -723,11 +723,17 @@ fn agent_call(
         "read_attention" => service.cloud_agent_read_attention(arguments),
         "answer_attention" => service.cloud_agent_answer_attention(agent, arguments),
         "read_idea_judgments" => service.cloud_agent_read_idea_judgments(arguments),
-        // 手元の窓口と同じ返りから、窓口に伏せる企画の判断待ちの中身を外す（#646・#791）。
+        // 手元の窓口と同じ返りから、窓口に伏せる企画の判断待ちの中身・会話の名前・bot の発言を外す
+        // （#646・#791・#2406）。
         "deck_state" => {
             let mut summary = crate::mcp::duet_call(service, name, arguments, Some(agent))?;
-            service.withhold_attention(&mut summary)?;
+            service.withhold_state(&mut summary)?;
             Ok(summary)
+        }
+        "read_dot" => {
+            let mut page = crate::mcp::duet_call(service, name, arguments, Some(agent))?;
+            service.withhold_dot_lines(&mut page)?;
+            Ok(page)
         }
         _ => {
             if name == "send_to_dot" {

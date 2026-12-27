@@ -26,7 +26,7 @@ use deck_store::{BoardMove, StoreError, StoreWrite, StoredState};
 
 use super::super::dot_writes::DotWrite;
 use super::super::{Service, batch, internal, lock};
-use super::{github_items, issue_of, pr_of};
+use super::{WorkIndex, github_items, pr_of};
 
 /// 節目を書くスレッドの題の頭（クラウドで動かさない Track）。
 pub(in crate::service) const THREAD_PREFIX: &str = "作業の節目：";
@@ -138,24 +138,18 @@ pub(in crate::service) fn column_name(column: Column) -> &'static str {
     }
 }
 
-/// Track につながる作業：Track の Issue の作業と、Track につないだ PR を持つ作業。
-fn works_of<'a>(track: &Track, works: &'a [WorkSummary]) -> Vec<&'a WorkSummary> {
-    let items: HashSet<GitHubItem> = github_items(track).into_iter().collect();
-    works
-        .iter()
-        .filter(|w| {
-            w.work.project == track.project
-                && (items.contains(&issue_of(w)) || pr_of(w).is_some_and(|pr| items.contains(&pr)))
-        })
-        .collect()
-}
-
 /// 今の記録から決まる、すべての Track の節目。しまった Track は見ない。
 pub(crate) fn milestones(state: &StoredState) -> Vec<Milestone> {
     let mut found = Vec::new();
+    let index = WorkIndex::of(&state.works);
     for track in state.tracks.iter().filter(|t| t.archived_at.is_none()) {
         let id = &track.id;
-        let works = works_of(track, &state.works);
+        // Track の Issue の作業と、Track につないだ PR を持つ作業。
+        let works: Vec<&WorkSummary> = index
+            .of_track(track)
+            .into_iter()
+            .filter(|w| w.work.project == track.project)
+            .collect();
         // 作業のセッションを始めた。
         let work_refs: HashSet<&WorkRef> = works.iter().map(|w| &w.work).collect();
         let mut sessions: Vec<&SessionId> = state
