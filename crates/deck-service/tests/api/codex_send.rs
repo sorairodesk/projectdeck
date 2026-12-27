@@ -1061,3 +1061,48 @@ async fn an_image_is_marked_when_its_message_is_accepted() {
     d.h.service.cancel_queued_message(&lost.id).unwrap();
     assert!(d.rows(&id).is_empty() && mark_of(&image).exists());
 }
+
+/// 同じ画像を添えた2つの発言の片方が渡るか、届いたか分からなければ、もう片方を取り消しても、画像は片付けない（#1723）。
+#[tokio::test]
+async fn an_image_another_message_carried_to_codex_keeps_its_mark() {
+    for case in ["渡る", "Codex が落ちる", "Deck が落ちる"] {
+        let disk = Disk::new("send-image-twice");
+        let mut d = disk.open();
+        let (id, world) = d.codex("k").await;
+        world.silent(true);
+        let up = upload("up", "image/png", small_png(1));
+        let image: AttachmentRef = read(d.h.raw(up).await).await;
+        let name = format!("data/attachments/{}.sent", image.id.0);
+        let mark = disk.data.path().join(name);
+        for text in ["1つ目", "2つ目"] {
+            let request = with_images(text, &[&image], text);
+            d.h.service.send_message(&id, request, true).unwrap();
+            if text == "1つ目" {
+                std::fs::remove_file(&mark).unwrap();
+            }
+        }
+        d.wait("渡す", || world.turns().len() == 1);
+        match case {
+            "渡る" => {
+                world.accept("tu1");
+                d.wait("消す", || d.rows(&id).len() == 1);
+            }
+            "Codex が落ちる" => {
+                world.crash();
+                d.until(&id, SessionState::Failed).await;
+                assert_eq!(d.first_row(&id).state.as_deref(), Some("unknown"));
+            }
+            _ => {
+                drop(d);
+                d = disk.open();
+                let lost = d.first_row(&id);
+                assert_eq!(lost.state.as_deref(), Some("unknown"));
+            }
+        }
+        while !d.rows(&id).is_empty() {
+            let first = d.first_row(&id);
+            d.h.service.cancel_queued_message(&first.id).unwrap();
+            assert!(mark.exists(), "{case}: {}", first.text);
+        }
+    }
+}
