@@ -82,6 +82,8 @@ fn sample_events(from: Rev) -> Vec<EventEnvelope> {
             kinds.push(value["event"]["kind"].as_str().unwrap().to_owned());
             let mut event: EventEnvelope = serde_json::from_value(value).unwrap();
             event.rev = Rev(rev);
+            // 見本の時刻はどれも同じなので、版と一緒に進める。
+            event.at = Timestamp::from_unix_secs(event.at.unix_secs() + rev).unwrap();
             event
         })
         .collect();
