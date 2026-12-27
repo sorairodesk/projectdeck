@@ -68,12 +68,16 @@ run auto || fail "失敗にした"
 [ "$(active)" = new ] || fail "切り替える前の回数で割り込んだ"
 [ "$(timeouts)" = 1 ] || fail "回数が $(timeouts)"
 
-# 止まっていた時間は、止まった数だけ足す。
+# 止まっていた時間は、前に見たときに止まっていた数だけ足す。2回見たあとで残りも止まり、上限より先に終わる（重い機械でも
+# 2回は見られるように、時間でなく見た回数で終わらせる）。50個が、1回目から3回目に見るまで（2秒以上が2回）止まっている。
 pause_scene pause_secs
-export DECK_DRAIN_MINUTE_SECS=3
+export DECK_DRAIN_MINUTE_SECS=60 DECK_AUTO_DRAIN_POLL=2
 drains paused=50
+drains_later blocking=0 paused=51
+echo 2 >"$FAKE/how/new/drain-looks"
 run auto || fail "失敗にした"
-row 'r["paused_secs"] >= 50 and r["paused_secs"] % 50 == 0'
+row 'r["result"] == "switch" and r["paused"] == 51'
+row '200 <= r["paused_secs"] <= 50 * (r["waited_secs"] - 2) and r["paused_secs"] % 50 == 0'
 # 一時停止を使わないドレインでも、まだ始まっていない会話の数を見て知らせる。
 pause_scene pause_plain_interrupt
 export DECK_AUTO_PAUSE_MINUTES=0 DECK_AUTO_DRAIN_MINUTES=1 DECK_AUTO_DRAIN_ON_TIMEOUT=interrupt
