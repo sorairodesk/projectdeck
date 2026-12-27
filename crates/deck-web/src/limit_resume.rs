@@ -53,12 +53,12 @@ pub fn state_text(
 pub fn remove_label(state: LimitStopState) -> Option<&'static str> {
     match state {
         LimitStopState::Asked => None,
-        LimitStopState::Waiting | LimitStopState::TrackStopped | LimitStopState::Off => {
-            Some("この会話は続けない")
-        }
-        LimitStopState::Expired | LimitStopState::GaveUp | LimitStopState::NotAdopted => {
-            Some("一覧から外す")
-        }
+        // 設定と採用は、枠が戻る前に元に戻せば続けるので、外すと続かなくなると分かる言葉にする。
+        LimitStopState::Waiting
+        | LimitStopState::TrackStopped
+        | LimitStopState::Off
+        | LimitStopState::NotAdopted => Some("この会話は続けない"),
+        LimitStopState::Expired | LimitStopState::GaveUp => Some("一覧から外す"),
     }
 }
 
@@ -122,8 +122,9 @@ mod tests {
             assert!(text(&stop(state)).starts_with("自動では続けません"));
         }
         assert_eq!(remove_label(LimitStopState::Asked), None);
-        let label = remove_label(LimitStopState::Waiting);
-        assert_eq!(label, Some("この会話は続けない"));
+        for state in [LimitStopState::Waiting, LimitStopState::NotAdopted] {
+            assert_eq!(remove_label(state), Some("この会話は続けない"));
+        }
         let label = remove_label(LimitStopState::Expired);
         assert_eq!(label, Some("一覧から外す"));
     }

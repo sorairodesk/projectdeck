@@ -1059,6 +1059,7 @@ async fn a_notice_without_the_continuation_leaves_it_waiting() {
         ("また枠切れ", 1),
         ("返事の途中で入れ直し", 1),
         ("終わりを取り逃して2通め", 1),
+        ("ほかの会話の手が空いて2通め", 1),
         ("入れ直しのあとに2通め", 1),
         ("更新の準備で止めて入れ直し", 1),
         ("利用者の発言", 0),
@@ -1097,20 +1098,28 @@ async fn a_notice_without_the_continuation_leaves_it_waiting() {
             h.emit(vec![own]);
         }
         h.emit(vec![said(&id, 700, MessageRole::Assistant, "撮りました")]);
-        h.advance(600);
+        // 5分たつ前は、返事の終わりを取り逃したとはまだみなさない。
+        let soon = case.starts_with("ほかの会話");
+        h.advance(if soon { 60 } else { 600 });
         assert_eq!(sent(&h, &id), 0, "{case}");
         h.emit(vec![in_state(&other, SessionState::Working)]);
         let mut end = finished(&id, &turn, case == "失敗");
         match case {
             "また枠切れ" => stop_again(&h, &id, &turn),
             "返事の途中で入れ直し" => h = reopen(h),
-            "入れ直しのあとに2通め" | "終わりを取り逃して2通め" => {
+            "入れ直しのあとに2通め" | "終わりを取り逃して2通め" | "ほかの会話の手が空いて2通め" =>
+            {
                 let turn = if case.starts_with("入れ直し") {
                     h = reopen(h);
                     ask_photos(&h, &id).await
                 } else {
                     h.owned_state(&id, SessionState::Idle, SessionRole::Work);
-                    hand(&h, &id, CI).await
+                    if soon {
+                        h.emit(vec![in_state(&other, SessionState::Idle)]);
+                    }
+                    let turn = hand(&h, &id, CI).await;
+                    h.emit(vec![in_state(&other, SessionState::Working)]);
+                    turn
                 };
                 h.owned_state(&id, SessionState::Working, SessionRole::Work);
                 h.emit(vec![finished(&id, &turn, false)]);
