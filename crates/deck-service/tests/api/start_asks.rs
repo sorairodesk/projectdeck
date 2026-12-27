@@ -805,6 +805,43 @@ async fn saving_the_order_again_keeps_the_issue() {
     assert_eq!((bound(3), bound(1)), (1, 0));
 }
 
+/// 利用者が前の Track を待たせたら、その Track の別の Issue の、枠切れで止まった会話の続きも、次のアカウントで始めない。
+/// 別の Issue の頼みは、待たせていないので始まる（#1848）。
+#[tokio::test]
+async fn waiting_for_another_track_holds_the_continuation_of_any_issue() {
+    for issue in [1, 3] {
+        for again in [false, true] {
+            let (h, app) = deck_with(TEAM_FIRST, 1, None).await;
+            let track = two_issues(&h).await;
+            let first = started_session(&start_issue(&app, &track, issue, "opus").await);
+            stop_by_limit(&h, &SessionId(first), "t1");
+            if again {
+                // 続きではなく、bot の頼みとして並べる。
+                let opus = limit(&h, RateLimitKind::Opus, 60);
+                h.service
+                    .note_claude_account_limit(None, &HostId(HERE.into()), opus);
+                let held = start_issue(&app, &track, issue, "opus").await;
+                assert_eq!(held["status"], "waiting", "{held}");
+            }
+            let after = SetTrackAfterRequest {
+                after: vec![TrackId(track_id(&h, 2).await)],
+                auto_start: true,
+                prompt: Some("#2 のあとで".into()),
+                idempotency_key: key("after"),
+            };
+            let _: Track = read(h.post(&format!("/v2/tracks/{track}/after"), &after).await).await;
+            h.advance(70);
+            look(&h, 3);
+            let begun = if again && issue == 3 { 2 } else { 1 };
+            assert_eq!(
+                crate::limit_move::starts(&h).len(),
+                begun,
+                "#{issue} {again}"
+            );
+        }
+    }
+}
+
 /// 利用枠が切れて止まった作業の続きは、「手動」でも聞かずに次のアカウントで続ける。bot が頼み直して待っているものは
 /// 聞き、やめれば、止まった会話の続きもやめる。
 #[tokio::test]

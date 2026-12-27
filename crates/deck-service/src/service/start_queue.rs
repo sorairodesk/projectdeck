@@ -329,9 +329,12 @@ impl StartQueue {
     }
 
     /// 利用者が、待っている `track` に、`work` を始める自動の開始を付け直した。同じ作業なら、そちらが新しいので、頼みは次の
-    /// 見回りで外れる。別の Issue の頼みは、別に待つ（#1848）。
+    /// 見回りで外れる。別の Issue の頼みは、別に待つ（#1848）。枠切れで止まった会話の続きは頼みではないので、別の Issue の
+    /// ものでも、利用者が待たせたら次のアカウントで始めない。
     pub(super) fn auto_set(&mut self, track: &TrackId, work: Option<&WorkRef>) {
-        let other = work.is_some_and(|work| self.waits_other(track, work));
+        let found = self.get(track);
+        let moves = found.is_some_and(|w| w.moved_from.is_some() && !w.asked_again);
+        let other = !moves && work.is_some_and(|work| self.waits_other(track, work));
         self.set_over_auto(track, other);
     }
 

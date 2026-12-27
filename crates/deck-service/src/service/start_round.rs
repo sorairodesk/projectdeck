@@ -342,15 +342,21 @@ impl Service {
     pub(super) fn end_wait(&self, state: &StoredState, track: &TrackId, reason: StartDrop) {
         let found = state.tracks.iter().find(|found| &found.id == track);
         // 同じ Track の別の Issue の作業がまだ順番を待っていれば、控えはその待ちのもの（#1848）。
-        if found.is_some_and(waits_auto) || lock(&self.start_queue).contains(track) {
+        let queued = lock(&self.start_queue).contains(track);
+        // Done に入れてから戻せば、同じ頼みで始まる（1件ずつの許可は、Done で切れる）。
+        let kept = |t: &Track| t.archived_at.is_none() && track_order::pending_auto(t);
+        let kept = found.is_some_and(kept);
+        if queued && !kept {
+            let mut waits = lock(&self.start_waits);
+            waits.drop_mark(track);
+            waits.drop_asked(track);
+        }
+        if queued || found.is_some_and(waits_auto) {
             return;
         }
         let ended = {
             let mut waits = lock(&self.start_waits);
             let project = waits.wait(track).map(|wait| wait.project.clone());
-            // Done に入れてから戻せば、同じ頼みで始まる（1件ずつの許可は、Done で切れる）。
-            let kept = |t: &Track| t.archived_at.is_none() && track_order::pending_auto(t);
-            let kept = found.is_some_and(kept);
             let waited = waits.finish(track, kept, self.clock.now());
             if !kept {
                 waits.drop_asked(track);
