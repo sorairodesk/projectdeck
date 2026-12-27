@@ -49,9 +49,9 @@ use super::super::bot_send::{BotSent, track_repos};
 use super::super::codex_messages::is_codex_drain_refusal;
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::super::executor_guard::{is_guard_refusal, is_leaving};
-use super::super::fix_loop::{FixGo, PrLoop};
-use super::super::{Service, is_ended, lock};
-use crate::coordinator::coordinator_id;
+use super::super::fix_loop::{FixGo, PrLoop, prs_of_removed};
+use super::super::{Service, is_ended, lock, project_of};
+use crate::coordinator::{coordinator_id, project_of_dot};
 
 /// 作業セッションに送る知らせの頭。
 pub(in crate::service) const PR_NOTICE: &str = "［Deck からの PR の知らせ］";
@@ -110,6 +110,8 @@ pub(crate) const DRAFT_IDLE_QUIET_SECS: i64 = 3 * 60;
 
 /// 同じ知らせを作業セッションに送れなかったのがこの回数続いたら、送り直しをやめる。
 pub(crate) const NOTICE_RETRIES: u32 = 5;
+/// 止めたまま起動したとき、今ある節目を覚える前に、GitHub の最初の取得の成功を待つ長さ（30分）。
+const FIRST_FETCH_SECS: i64 = 30 * 60;
 
 /// 知らせた節目の鍵と、CI の直しの繰り返しの記録。
 #[derive(Debug, Default)]
@@ -121,6 +123,8 @@ pub(crate) struct NoticeMemory {
     /// 作業セッションに届いたか分からず、dot への分もまだ残せていない知らせ。次の回は dot にだけ回す。
     /// ファイルには残さない（残せないまま Deck が落ちたときだけは、作業セッションに送り直す）。
     doubtful: HashSet<String>,
+    /// 節目をまだ1回も覚えていない停止中の回が、初めて回った時刻。
+    unseeded_since: Option<Timestamp>,
     /// PR（`owner/repo#番号`、小文字）ごとの CI の直しの繰り返し。
     loops: BTreeMap<String, PrLoop>,
     /// 直前の回に今の状態にあった節目の鍵。ファイルにはこの中の知らせ済みだけを残す。
@@ -249,6 +253,14 @@ impl PrNotice {
         };
         projects.contains(&self.project) || track.is_some_and(|t| projects.contains(&t.project))
     }
+}
+
+/// 会話 `id` が、`projects` の企画だけに紐づくか。
+fn only_in(state: &StoredState, id: &SessionId, projects: &HashSet<ProjectId>) -> bool {
+    let bindings = state.bindings.iter().filter(|b| &b.session == id);
+    let mut own = bindings.filter_map(|b| project_of(&b.target, &state.tracks));
+    let first = own.next();
+    first.is_some_and(|id| projects.contains(id)) && own.all(|id| projects.contains(id))
 }
 
 /// 作業の PR の head の CI が通った節目の鍵。
@@ -1011,9 +1023,39 @@ fn gave_up_text(text: &str) -> String {
 }
 
 impl Service {
-    /// 停止中の回に、知らせの記録を新しく保つ（[`NoticeMemory::touch`]）。
+    /// 停止中の回に、知らせの記録を新しく保つ（[`NoticeMemory::touch`]）。使える記録がなければ（長く落ちていたあとの
+    /// 起動など）、今ある節目を送らずに覚えて、記録を始める。再開まで覚えずにいると、起動から再開までの間の節目が
+    /// 届かない（#1747）。
+    ///
+    /// 覚えるのは、起動してから GitHub の作業を取得できたあと。その前の状態は落ちる前のもので、それを覚えると、落ちて
+    /// いる間の古い節目が、再開のあとにまとめて届く。取得できないままなら、[`FIRST_FETCH_SECS`] 秒で待つのをやめる。
     pub(super) fn keep_notices_fresh(&self) {
-        lock(&self.pr_notices).touch(self.clock.now());
+        let now = self.clock.now();
+        if lock(&self.pr_notices).seeded {
+            lock(&self.pr_notices).touch(now);
+            return;
+        }
+        let fetched = lock(&self.inner).sources[0].last_success_at.is_some();
+        let since = *lock(&self.pr_notices).unseeded_since.get_or_insert(now);
+        if !fetched && since.secs_until(now) < FIRST_FETCH_SECS {
+            return;
+        }
+        let state = match lock(&self.inner).store.state() {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("deck-service: PR の知らせのために状態を読めない: {error}");
+                return;
+            }
+        };
+        let mut current = pr_notices(&state);
+        current.extend(self.merge_conflict_notices());
+        let mut memory = lock(&self.pr_notices);
+        // 読んでいる間に、止める前に始まった回が覚えていれば、そちらを使う。
+        if !memory.seeded {
+            memory.forget_reopened(&state, &current);
+            memory.take_new(current);
+            memory.keep(&state, now);
+        }
     }
 
     /// まだ渡していない PR の知らせを、これからの回で渡す、`track` の作業セッション。失敗が続いて止めている間に
@@ -1084,6 +1126,8 @@ impl Service {
         };
         self.send_late_checks(&state, now);
         let removed = self.removed_projects();
+        let unused = self.unused_projects(&state);
+        let paused = prs_of_removed(&state, &unused);
         for mut notice in fresh {
             // 落ちた検査を読む（数秒かかる）間に Deck が止まったら、残りの節目は知らせ済みにせず、次の起動の
             // 最初の回に任せる（#875）。
@@ -1094,6 +1138,15 @@ impl Service {
             // ときに昔の知らせがまとめて届く。
             if notice.concerns(&state, &removed) {
                 lock(&self.pr_notices).mark_seen(&notice.key);
+                continue;
+            }
+            // 設定に負けたか設定から消した企画と、`projects.json` を読めない間の企画の分は、また使うまで待つ（#2164）。
+            // PR は、使っている企画の作業も持つなら知らせる。
+            let waits = match &notice.target {
+                NoticeTarget::Pr(pr) => paused.contains(&repo_key(pr)),
+                NoticeTarget::Track(_) => notice.concerns(&state, &unused),
+            };
+            if waits {
                 continue;
             }
             // 保護中のリポジトリの分は、覚えも回数も変えずに飛ばし、解けたあとの回に知らせる（#773）。
@@ -1210,7 +1263,8 @@ impl Service {
                 });
                 continue;
             }
-            let writers = writers(&state, &notice.target);
+            let mut writers = writers(&state, &notice.target);
+            writers.retain(|session| !only_in(&state, &session.id, &unused));
             if let Some(session) = pick_writer(&writers).filter(|_| !unconfirmed) {
                 let request = SendRequest {
                     text: format!("{}\n\n{WORK_GUIDE}", notice.text),
@@ -1403,8 +1457,8 @@ impl Service {
     /// して、その記録も残す。先に記録すると、dot のターンの間に Deck が落ちたときに、どこにも届かない（#1624）。残せ
     /// なければ何も覚えずに `false` を返す（次の回にやり直す）。残したものは、Deck が止まっても次の起動で渡る。
     ///
-    /// 残してから記録する前にプロセスが終わったときだけは、次の起動で同じ知らせをもう一度残す。外した企画の dot（#419）と、いない
-    /// dot の分は捨てる。`inner`・`dots`・`dot_workers`・`pr_notices` を持たずに呼ぶ。
+    /// 残してから記録する前にプロセスが終わったときだけは、次の起動で同じ知らせをもう一度残す。使っていない企画（外した
+    /// ものなど）の dot（#419）と、いない dot の分は捨てる。`inner`・`dots`・`dot_workers`・`pr_notices` を持たずに呼ぶ。
     fn tell_dots(
         &self,
         state: &StoredState,
@@ -1412,10 +1466,15 @@ impl Service {
         messages: Vec<DotMessage>,
         told: impl FnOnce(&mut NoticeMemory),
     ) -> bool {
-        let removed: HashSet<CoordinatorId> =
-            self.removed_projects().iter().map(coordinator_id).collect();
-        let listens =
-            |dot: &CoordinatorId| !removed.contains(dot) && lock(&self.dots).contains_key(dot);
+        // `projects.json` を読めない間の企画の分は、直ってからの回にやり直す（#2164）。
+        let unknown = |id: ProjectId| self.is_project_unknown(&id);
+        if (messages.iter()).any(|(dot, ..)| project_of_dot(dot).is_some_and(unknown)) {
+            return false;
+        }
+        let used = |id: ProjectId| self.is_project_in_use(&id);
+        let listens = |dot: &CoordinatorId| {
+            project_of_dot(dot).is_none_or(used) && lock(&self.dots).contains_key(dot)
+        };
         let rows: Vec<NewBotMessage> = messages
             .into_iter()
             .filter(|(dot, ..)| listens(dot))

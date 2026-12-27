@@ -4,10 +4,10 @@
 //! 次を分けて出す。分けないと、警告の意味が誤って伝わる。
 //!
 //! - 動いている：観測できていて、状態や発言が最近変わった。
-//! - 人や順番を待っている：観測できていて、回答・許可・起こす順番を待っている。長く変わらなくても警告しない。
+//! - 人や順番を待っている：回答・許可・起こす順番か、利用枠の戻りを待っている。長く変わらなくても警告しない。
 //! - 動きがない：観測はできている（`freshness` が新しい）が、状態や発言が長く変わっていない。
 //! - 観測できていない：観測そのものが止まっている（セッションの異常終了、監視の失敗など）。
-//! - 一時停止：Deck の更新のために止めた。済んだら Deck が続きを頼むので、警告しない。
+//! - 一時停止：Deck の更新のために止めた。更新のあと Deck が続きを頼むので、警告しない。
 //! - 終わった：セッションが終わったか中断した。観測が止まるのは当たり前なので、観測できていないとは
 //!   言わず、終わった時刻を出す。
 //!
@@ -28,7 +28,7 @@ pub const IDLE_WARN_SECS: i64 = 3 * 3600;
 pub struct Pulse {
     /// カードに出しているセッションの状態（[`deck_api::TrackCard::activity`]）。
     pub activity: SessionState,
-    /// 表示の時点で観測が新しいか。
+    /// 表示の時点で観測が新しいか。利用枠の戻りを待つカードは、待っていることをサービスの記録で知るので、いつも真。
     pub observing: bool,
     /// 最後に観測した時刻。
     pub observed_at: Option<Timestamp>,
@@ -46,13 +46,13 @@ pub struct Pulse {
 pub enum PulseKind {
     /// 観測できていて、最近動いた。
     Moving,
-    /// 観測できていて、人の回答・許可か、起こす順番を待っている。
+    /// 人の回答・許可か、起こす順番か、利用枠の戻りを待っている。
     Waiting,
     /// 観測はできているが、[`IDLE_WARN_SECS`] 以上動いていない。
     Idle,
     /// 観測が止まっている。最後の状態を事実として扱わない。
     Unobserved,
-    /// Deck の更新のために一時停止している。済んだら Deck が続きを頼む。
+    /// Deck の更新のために一時停止している。更新のあと Deck が続きを頼む。
     Paused,
     /// セッションが終わった（正常終了・失敗）か、中断した。
     Ended,
@@ -138,7 +138,7 @@ impl Pulse {
             PulseKind::Moving => (last_move(), "観測できていて、最近動いています"),
             PulseKind::Waiting => (
                 last_move(),
-                "観測できていて、回答・許可か起こす順番を待っています",
+                "回答・許可か、起こす順番か、利用枠の戻りを待っています",
             ),
             PulseKind::Idle => (
                 format!("{}から動きなし", ago(self.last_move().unwrap_or(now), now)),
@@ -154,7 +154,9 @@ impl Pulse {
             PulseKind::Paused => (
                 format!("一時停止 {}", ago(self.paused_at.unwrap_or(now), now)),
                 match self.paused_hold {
-                    None => "Deck の更新のために止めています。更新が済んだら Deck が続きを頼みます",
+                    None => {
+                        "Deck の更新のために止めました。更新が済んで、続けられるようになったら、Deck が続きを頼みます"
+                    }
                     Some(PausedHold::BotStopped) => {
                         "Deck の更新のために止めました。bot を再開したら Deck が続きを頼みます"
                     }
@@ -211,7 +213,7 @@ mod tests {
         assert_eq!(line.kind, PulseKind::Paused);
         assert_eq!(line.text, "一時停止 4時間前");
         assert!(!line.warn);
-        assert!(line.note.contains("更新が済んだら"));
+        assert!(line.note.contains("続けられるようになったら"));
         for (hold, why) in [
             (PausedHold::BotStopped, "bot を再開したら"),
             (PausedHold::RepoProtected, "リポジトリの保護を解いたら"),

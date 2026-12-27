@@ -22,6 +22,7 @@ final class PresentationTests: XCTestCase {
         XCTAssertEqual(Presentation.byteSize(4300), "4.2 KB")
         XCTAssertEqual(Presentation.byteSize(11264), "11 KB")
         XCTAssertEqual(Presentation.contextSize(62000), "文脈 62k")
+        XCTAssertEqual(Presentation.priorityLabel(.p4), "いつか")
     }
 
     func testPermissionPreview() {
@@ -117,6 +118,38 @@ final class PresentationTests: XCTestCase {
         XCTAssertFalse(listed.contains("s-terminal"))
         XCTAssertFalse(listed.contains("s-ci"))
         XCTAssertTrue(listed.contains("s-csv"))
+    }
+
+    /// 保留の確認（#841）では会話は止まらないので「対応が必要」に出さず、会話を止める確認を先に出す。
+    func testHeldPermissionsDoNotStopTheSession() {
+        let snapshot = Sample.snapshot(now: now)
+        func ask(_ id: String, _ after: TimeInterval) -> AttentionItem {
+            AttentionItem(
+                id: id, kind: .permission, status: .open, ask: "?", options: nil, multi_select: nil, recommended: nil,
+                work: nil, session: "s-csv", permission: nil, answer: nil, created_at: now.addingTimeInterval(after),
+                resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil,
+                risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
+        }
+        func state(_ attention: [AttentionItem]) -> DeckState {
+            DeckState(
+                StateSnapshot(
+                    rev: snapshot.rev, generated_at: snapshot.generated_at, projects: snapshot.projects,
+                    works: snapshot.works, sessions: snapshot.sessions, bindings: snapshot.bindings,
+                    attention: attention, sources: snapshot.sources, agent_settings: snapshot.agent_settings,
+                    dot_approvals: snapshot.dot_approvals, tracks: snapshot.tracks,
+                    idea_issue_settings: snapshot.idea_issue_settings,
+                    merge_queue: snapshot.merge_queue, pr_reviews: snapshot.pr_reviews, said: nil))
+        }
+        let (held, plain) = (ask("held-permission:permission:s:1", -60), ask("permission:s:2", 0))
+        let both = state([held, plain])
+        XCTAssertEqual(both.openAttention(session: "s-csv").map(\.id), [plain.id, held.id])
+        func waits(_ state: DeckState) -> Bool {
+            state.agentSections(offline: true).contains { section in
+                section.kind == .needsAction && section.sessions.contains { $0.id == "s-csv" }
+            }
+        }
+        XCTAssertTrue(waits(both))
+        XCTAssertFalse(waits(state([held])))
     }
 
     func testBoard() throws {

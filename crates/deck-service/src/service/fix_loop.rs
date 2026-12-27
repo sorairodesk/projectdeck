@@ -466,8 +466,8 @@ fn open_work_prs(state: &StoredState) -> HashMap<String, OpenPr> {
         .collect()
 }
 
-/// 外した企画（`removed`）の作業だけが持つ PR（[`repo_key`]）。
-fn prs_of_removed(state: &StoredState, removed: &HashSet<ProjectId>) -> HashSet<String> {
+/// 使っていない企画（`removed`。外したものなど）の作業だけが持つ PR（[`repo_key`]）。
+pub(super) fn prs_of_removed(state: &StoredState, removed: &HashSet<ProjectId>) -> HashSet<String> {
     let (gone, live): (Vec<_>, Vec<_>) = state
         .works
         .iter()
@@ -551,12 +551,11 @@ impl Service {
     /// ロックを持たずに呼ぶ。
     pub(super) fn sweep_fix_loops(&self, state: &StoredState, now: Timestamp) {
         let prs = open_work_prs(state);
-        let paused = prs_of_removed(state, &self.removed_projects());
+        let paused = prs_of_removed(state, &self.unused_projects(state));
         let reads_checks = self.reads_checks();
         let secs = now.unix_secs();
         let mut close: Vec<String> = Vec::new();
         let mut reopen: Vec<GitHubItem> = Vec::new();
-        let mut answered: Vec<(String, String)> = Vec::new();
         let mut reread: Vec<(GitHubItem, String)> = Vec::new();
         let guarded = self.guarded_prs(state, prs.values().map(|pr| &pr.item));
         {
@@ -587,13 +586,12 @@ impl Service {
                     record.first_at = None;
                 }
                 match &record.stop {
-                    Some(stop) => match &stop.attention {
-                        None => reopen.push(pr.item.clone()),
-                        Some(attention) if !stop.settled => {
-                            answered.push((key.clone(), attention.clone()));
+                    // 判断待ちを開いてあるものの答えは、下の `take_fix_answers` で読む。
+                    Some(stop) => {
+                        if stop.attention.is_none() {
+                            reopen.push(pr.item.clone());
                         }
-                        Some(_) => {}
-                    },
+                    }
                     None => {
                         if reads_checks
                             && pr.ci == Some(CiState::Failed)
@@ -624,7 +622,39 @@ impl Service {
         for attention in close {
             self.close_fix_stop(&attention, now);
         }
-        for (key, attention) in answered {
+        self.take_fix_answers(&paused);
+        for pr in reopen {
+            self.raise_fix_stop(state, &pr, now);
+        }
+        for (pr, head) in reread {
+            let Some(names) = self.failed_check_names(&pr, &head) else {
+                continue;
+            };
+            let stopped = lock(&self.pr_notices)
+                .loops_mut()
+                .get_mut(&repo_key(&pr))
+                .and_then(|r| r.on_checks_finished(&head, names, secs))
+                .is_some();
+            if stopped {
+                eprintln!("deck-service: {pr} の CI の直しを止めて、利用者の判断を待つ");
+                self.raise_fix_stop(state, &pr, now);
+            }
+        }
+    }
+
+    /// 直しを止めた判断待ちの答えを読む：「続けさせる」なら記録を捨てて、同じ head の失敗ももう一度知らせるように
+    /// する。`paused` は読まない PR（外した企画の分）。ロックを持たずに呼ぶ。
+    fn take_fix_answers(&self, paused: &HashSet<String>) {
+        let asked: Vec<(String, String)> = lock(&self.pr_notices)
+            .loops()
+            .iter()
+            .filter(|(key, _)| !paused.contains(*key))
+            .filter_map(|(key, record)| {
+                let stop = record.stop.as_ref().filter(|stop| !stop.settled)?;
+                Some((key.clone(), stop.attention.clone()?))
+            })
+            .collect();
+        for (key, attention) in asked {
             let item = match lock(&self.inner).store.attention(&AttentionId(attention)) {
                 Ok(item) => item,
                 // 判断待ちがなくなっていれば、次の回に開き直す。
@@ -659,23 +689,13 @@ impl Service {
                 stop.settled = true;
             }
         }
-        for pr in reopen {
-            self.raise_fix_stop(state, &pr, now);
-        }
-        for (pr, head) in reread {
-            let Some(names) = self.failed_check_names(&pr, &head) else {
-                continue;
-            };
-            let stopped = lock(&self.pr_notices)
-                .loops_mut()
-                .get_mut(&repo_key(&pr))
-                .and_then(|r| r.on_checks_finished(&head, names, secs))
-                .is_some();
-            if stopped {
-                eprintln!("deck-service: {pr} の CI の直しを止めて、利用者の判断を待つ");
-                self.raise_fix_stop(state, &pr, now);
-            }
-        }
+    }
+
+    /// Track を再開した。続けて直しも「続けさせる」と答えていれば、その分の知らせも、これから渡すものに数える
+    /// （`notices_waiting_for`）。次の回まで読まないと、同じ失敗の直しを bot にも頼んでしまう（#1747）。ロックを
+    /// 持たずに呼ぶ。
+    pub(super) fn take_fix_answers_now(&self, state: &StoredState) {
+        self.take_fix_answers(&prs_of_removed(state, &self.removed_projects()));
     }
 
     /// 新しく落ちた head を数え、直しの知らせを送るか決める。止めどころに当たったら判断待ちを開く。

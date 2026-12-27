@@ -37,11 +37,12 @@ pub(super) const OPTIONS: [&str; 2] = [
 ];
 
 /// 確認を出したプロセスが止まると答えられなくなる、開いている権限の確認か。dot の書き込みの承認待ちは
-/// CLI のプロセスを待たないので、再起動しても残す。
+/// CLI のプロセスを待たないので、再起動しても残す。保留の確認（#841）も同じ。
 pub(super) fn lost_on_restart(item: &AttentionItem) -> bool {
     item.kind == AttentionKind::Permission
         && item.status == AttentionStatus::Open
         && !is_dot_write(&item.id)
+        && !is_held_permission(&item.id)
 }
 
 pub(crate) fn is_restart_ask(id: &AttentionId) -> bool {
@@ -54,7 +55,7 @@ fn resume_chosen(answer: Option<&AttentionAnswer>) -> bool {
 }
 
 /// 確認の対象（ツールの名前と、短くした入力）。
-fn what(old: &AttentionItem) -> String {
+pub(super) fn what(old: &AttentionItem) -> String {
     let Some(permission) = &old.permission else {
         return "ツールの使用".into();
     };

@@ -74,6 +74,9 @@ const REASON_CHARS: usize = 300;
 
 /// 回すのをやめたとき、dot への知らせに載せる、渡せなかった頼みの文字数の上限。
 const UNSENT_SHOWN: usize = 1_000;
+/// 待ちをやめて返した頼みを、bot にどうしてほしいか。
+const PASS_AGAIN: &str =
+    "要るなら、いま作業している会話に渡すか、始め直すときの指示に入れてください";
 
 /// 渡せない発言を続けて見ているとみなす、見回りの間の秒数（見回りは10秒ごと）。
 const UNSENT_GAP_SECS: i64 = 120;
@@ -783,23 +786,19 @@ impl Service {
     /// （`start_wait`）を添える。
     pub(crate) fn mark_waiting_tracks(&self, summary: &mut Value) {
         // bot の停止中は見回らないので、その間に待つのをやめたものが控えに残っている。
-        let auto: HashSet<TrackId> = match lock(&self.inner).store.state() {
-            Ok(state) => {
-                let auto = state.tracks.into_iter().filter(waits_auto);
-                auto.map(|track| track.id).collect()
-            }
-            Err(error) => {
-                eprintln!("deck-service: 待っている作業を読めない: {error}");
-                HashSet::new()
-            }
-        };
+        let state = lock(&self.inner).store.state().unwrap_or_else(|error| {
+            eprintln!("deck-service: 待っている作業を読めない: {error}");
+            StoredState::default()
+        });
+        let auto = state.tracks.iter().filter(|track| waits_auto(track));
+        let auto: HashSet<&TrackId> = auto.map(|track| &track.id).collect();
         let queue = lock(&self.start_queue);
         let waits = lock(&self.start_waits);
         let Some(tracks) = summary.get_mut("tracks").and_then(Value::as_array_mut) else {
             return;
         };
         self.mark_stopped_tracks(tracks);
-        self.mark_limited_tracks(&queue, tracks);
+        self.mark_limited_tracks(&queue, &state, tracks);
         for track in tracks {
             let Some(id) = track["id"].as_str().map(|id| TrackId(id.to_owned())) else {
                 continue;
@@ -964,6 +963,7 @@ impl Service {
                     );
                     self.end_wait(&state, track, StartDrop::Refused);
                     self.tell_dropped(&state, &waiting, &error.message);
+                    self.tell_unsent(&state, &waiting, &error.message);
                     if let Some(from) = &waiting.moved_from {
                         self.give_up_limit_stop(runtime, from, true);
                     }
@@ -1001,9 +1001,14 @@ impl Service {
             && let Some(to) = continued(&state, &waiting)
         {
             eprintln!("deck-service: {from} の続きは、もう {to} で始まっている");
-            // 利用者が始めた会話を、聞かずに受けた頼みが始まったものと取り違えない（#236）。
+            // 利用者が始めた会話を、聞かずに受けた頼みが始まったものと取り違えない（#236）。止まった会話はこのあと閉じるので、
+            // 渡せなかった頼みは残らない（Deck が始めた会話なら、始めるときの指示に入れてある）。
             if !self.started_by_bot(&to).unwrap_or(false) {
                 lock(&self.start_queue).set_unasked(id, None);
+                if let Some(unsent) = self.limit_unsent_text(from, UNSENT_SHOWN) {
+                    let reason = format!("別の会話（ID {to}）で作業が始まった");
+                    self.push_unsent(&state, &waiting, &reason, &unsent, PASS_AGAIN);
+                }
             }
             let done = json!({ "session": to });
             return self.end_waiting(
@@ -1026,6 +1031,9 @@ impl Service {
             lock(&self.start_queue).remove(id);
             self.end_wait(&state, id, drop);
             self.tell_dropped(&state, &waiting, reason);
+            // Done に入れたか採用を外したものは、先に #1709 が列から外して知らせる。開いた PR があるなどで残ったものだけを返す。
+            self.drop_withdrawn_messages()?;
+            self.tell_unsent(&state, &waiting, reason);
             return Ok(());
         }
         // 待つ間に許しがなくなっていれば、始めずに聞く（`start_asks.rs`）。
@@ -1094,8 +1102,15 @@ impl Service {
         {
             if waiting.asked_again {
                 *prompt = self.with_limit_undone(prompt, from, waiting.at);
-            } else if let Some(new) = self.limit_move_prompt(&state, from) {
+            } else if works_on(&state, from, work)
+                && let Some(new) = self.limit_move_prompt(&state, from, id)
+            {
                 *prompt = new;
+            } else {
+                // 並べたときの指示で始めると、そのあとに届いた頼みが抜ける。
+                let reason = "止まった会話が Track か Issue から外れた";
+                self.drop_waiting(runtime, &state, &waiting, StartDrop::Cancelled, reason);
+                return Ok(());
             }
         }
         let result = self.process_dot_write(runtime, &write, dot, waiting.allowed);
@@ -1260,17 +1275,16 @@ impl Service {
             return;
         };
         let title = track_of(state, id).map_or("", |t| t.title.as_str());
+        let unsent = self
+            .unsent_lost(state, waiting)
+            .map(|text| format!("\n渡せなかった頼み:\n{text}"))
+            .unwrap_or_default();
         let text = match &waiting.moved_from {
             Some(from) if !waiting.asked_again => {
                 let found = state.sessions.iter().find(|s| &s.id == from);
                 let next = if found.is_some_and(|s| !is_ended(s.state)) {
                     "止まった会話は残っています。続きが要るなら、枠が戻ってから send_to_session で頼むか、直せるなら直して始め直してください。".to_owned()
                 } else {
-                    // 終わった会話に渡せなかった頼みは、待ちがなくなると消える。
-                    let unsent = self.limit_unsent_text(from, UNSENT_SHOWN);
-                    let unsent = unsent
-                        .map(|text| format!("\n渡せなかった頼み:\n{text}"))
-                        .unwrap_or_default();
                     format!(
                         "止まった会話も終わっています。続きが要るなら、直せるなら直して始め直してください。{unsent}"
                     )
@@ -1280,10 +1294,50 @@ impl Service {
                 )
             }
             _ => format!(
-                "{WORKER_NOTICE}\n始める順番を待っていた Track「{title}」（{id}）を始められず、順番待ちをやめました。\n理由: {reason}\n直せるなら直して、もう一度始めてください。"
+                "{WORKER_NOTICE}\n始める順番を待っていた Track「{title}」（{id}）を始められず、順番待ちをやめました。\n理由: {reason}\n直せるなら直して、もう一度始めてください。{unsent}"
             ),
         };
         self.queue_dot_result(runtime, dot, vec![work.repo.clone()], text);
+    }
+
+    /// 待ちをやめると消える頼み。枠切れで止まった会話が終わっていて、そこへ渡せずに残っているもの。終わっていなければ、
+    /// その会話に残るので `None`。
+    fn unsent_lost(&self, state: &StoredState, waiting: &Waiting) -> Option<String> {
+        let from = waiting.moved_from.as_ref()?;
+        let live = |s: &AgentSession| &s.id == from && !is_ended(s.state);
+        if state.sessions.iter().any(live) {
+            return None;
+        }
+        self.limit_unsent_text(from, UNSENT_SHOWN)
+    }
+
+    /// 待ちをやめたので、これで消える頼み（[`Self::unsent_lost`]）があれば、頼んだ dot に返す。
+    fn tell_unsent(&self, state: &StoredState, waiting: &Waiting, reason: &str) {
+        if let Some(unsent) = self.unsent_lost(state, waiting) {
+            self.push_unsent(state, waiting, reason, &unsent, PASS_AGAIN);
+        }
+    }
+
+    /// `hint` は、返した頼みをどうすればよいか。
+    fn push_unsent(
+        &self,
+        state: &StoredState,
+        waiting: &Waiting,
+        reason: &str,
+        unsent: &str,
+        hint: &str,
+    ) {
+        let (Some(dot), Some(work), Some(from)) =
+            (&waiting.dot, waiting.work(), &waiting.moved_from)
+        else {
+            return;
+        };
+        let id = &waiting.track;
+        let title = track_of(state, id).map_or("", |t| t.title.as_str());
+        let text = format!(
+            "{WORKER_NOTICE}\nTrack「{title}」（{id}）の順番待ちをやめました。\n理由: {reason}\n利用枠が切れて止まった会話（ID {from}）に渡せずに残っていた頼みは、どの会話にも渡っていません。{hint}。\n渡せなかった頼み:\n{unsent}"
+        );
+        self.push_dot_result(dot, vec![work.repo.clone()], text);
     }
 
     /// 始まったか、区画の待ちに移った（`done` に会話がない）ので待ちを消し、枠切れで止まった会話の続きなら、前の会話を
@@ -1376,7 +1430,12 @@ impl Service {
         if let Some(from) = &waiting.moved_from {
             self.give_up_limit_stop(runtime, from, true);
         }
-        self.tell_dropped(state, &waiting, "利用者が待ちをやめた");
+        let reason = "利用者が待ちをやめた";
+        self.tell_dropped(state, &waiting, reason);
+        if let Some(unsent) = self.unsent_lost(state, &waiting) {
+            let hint = "利用者がまた頼んだら、始めるときの指示に入れてください";
+            self.push_unsent(state, &waiting, reason, &unsent, hint);
+        }
     }
 
     /// 待ちをやめたことを、企画の動き（全体の流れ）に1行出す。全文はログにある。`inner` を持たずに呼ぶ。

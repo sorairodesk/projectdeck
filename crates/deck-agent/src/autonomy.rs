@@ -19,6 +19,7 @@ mod args;
 mod boxed;
 mod commands;
 mod git;
+mod hold;
 mod shell;
 
 use std::path::{Path, PathBuf};
@@ -32,6 +33,8 @@ pub use boxed::{Sandbox, odd_cargo_settings};
 use args::{Changed, Places, SECRET, secret_rules, touches_secret};
 use boxed::{Dirt, Fetch, Insert, SCRATCH, Touch};
 use shell::{Link, Redirect, Simple};
+
+pub use hold::hold_scene;
 
 /// 企画ごとの決まり。
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -697,6 +700,8 @@ pub(crate) struct Decision {
     pub why: Option<String>,
     /// 許すときに、頼まれたものの代わりに動かす入力と、記録に添える一言。
     pub instead: Option<(Value, &'static str)>,
+    /// 言い直しの上限で聞くもの。Deck が中身を読めていないので、答えがなくても保留にしない（#841）。
+    pub unread: bool,
 }
 
 impl Rephrases {
@@ -726,6 +731,7 @@ impl Rephrases {
             message: None,
             why: Some(why),
             instead: None,
+            unread: false,
         };
         match verdict {
             Verdict::Read | Verdict::Write if !auto_allowed_in(mode) => {
@@ -739,6 +745,7 @@ impl Rephrases {
                     message: None,
                     why: None,
                     instead: None,
+                    unread: false,
                 }
             }
             Verdict::Rephrase(how) => {
@@ -747,7 +754,10 @@ impl Rephrases {
                 {
                     self.in_a_row = 0;
                     self.in_all = 0;
-                    return ask(format!("書き直しが続いた：{how}"));
+                    return Decision {
+                        unread: true,
+                        ..ask(format!("書き直しが続いた：{how}"))
+                    };
                 }
                 if !std::mem::replace(&mut self.counted, true) {
                     self.in_a_row += 1;
@@ -761,6 +771,7 @@ impl Rephrases {
                     )),
                     why: None,
                     instead: None,
+                    unread: false,
                 }
             }
             Verdict::Ask(why) => {
@@ -931,7 +942,8 @@ pub fn autonomy_guide(autonomy: &WorkAutonomy) -> String {
          `git checkout -- <ファイル>` は使わない。\n\
          - {base}\n\
          - パッケージの導入、台本のファイルの実行、作業フォルダの外、設定と CI のファイル、コメントの投稿は利用者に\
-         聞く。答えがなければ断られるので、その手順は飛ばしてほかを終え、最後の返答に「許可待ち」として書く。{sandbox}"
+         聞く。答えがなければ断られるので、その手順は飛ばしてほかを終え、最後の返答に「許可待ち」として書く。\
+         あとで許可されたら知らせが届くので、そのとき行う。{sandbox}"
     )
 }
 

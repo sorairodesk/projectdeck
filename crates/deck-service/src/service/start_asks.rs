@@ -227,10 +227,10 @@ impl Service {
         })
     }
 
-    /// まだ始めていない待ちの全部。始められない企画（外したものと、手元の clone がないもの）の自動の開始は、待っていない
-    /// ので除く。頼まれて順番を待つものは、clone がなくても残す（除くと、許しが切れたあと、だれにも聞かずに止まる）。
+    /// まだ始めていない待ちの全部。始められない企画（使っていないものと、手元の clone がないもの）の自動の開始は、
+    /// 待っていないので除く。頼まれて順番を待つものは、clone がなくても残す（除くと、許しが切れたあと、だれにも聞かずに止まる）。
     pub(super) fn held_starts(&self, state: &StoredState) -> Vec<Held> {
-        let unstartable = self.unstartable_projects();
+        let unstartable = self.unstartable_projects(state);
         let tracks = state.tracks.iter().filter(|t| t.archived_at.is_none());
         tracks
             .flat_map(|track| {

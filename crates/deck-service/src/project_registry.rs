@@ -880,13 +880,6 @@ pub(crate) fn review(
             "{owner}/{name} は Issue を使わない設定なので、作業を読めない"
         )));
     }
-    let limit = RepoFacts::LIST_LIMIT;
-    if facts.issues >= limit || facts.pull_requests >= limit {
-        refusals.push(Refusal::invalid(format!(
-            "{owner}/{name} は Issue が {} 件、PR が {} 件ある。Deck が読めるのは、どちらも {limit} 件未満",
-            facts.issues, facts.pull_requests
-        )));
-    }
     if is_excluded(&facts.repo, around) {
         refusals.push(Refusal::invalid(format!(
             "{owner}/{name} は、設定のファイルで出さないと決めた名前（exclude_names・exclude_dirs）に当たる"

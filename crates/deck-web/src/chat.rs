@@ -386,10 +386,11 @@ pub fn queue_note(
     }
 }
 
-/// 一時停止しているセッションの続きを、いつ頼むか。
+/// 一時停止しているセッションの続きを、いつ頼むか。わけ（`hold`）がなくても、更新のあとに、枠・起動の空き・前のプロセス・
+/// 失敗が続いて止めた Track の再開を待つことがあるので、更新が済めばすぐ頼むとは言わない（#1690）。
 pub fn paused_until(hold: Option<PausedHold>) -> &'static str {
     match hold {
-        None => "更新が済んだら",
+        None => "更新が済んで、続けられるようになったら",
         Some(PausedHold::BotStopped) => "bot を再開したら",
         Some(PausedHold::RepoProtected) => "リポジトリの保護を解いたら",
     }
@@ -677,7 +678,7 @@ mod tests {
         // 更新のために止めた会話には続きと一緒に渡すが、止めた Track の作業には、更新が済んでも渡さない。
         assert_eq!(
             note(None, Some(None), false),
-            "更新が済んだら、続きと一緒に渡します。"
+            "更新が済んで、続けられるようになったら、続きと一緒に渡します。"
         );
         let track = note(Some(WaitHold::TrackStopped), Some(None), true);
         assert!(track.contains("失敗が続いて止めている"), "{track}");
@@ -977,7 +978,7 @@ mod tests {
         let shown = |now, online| paused_shown(&paused, at(1_000), at(now), online).is_some();
         assert!(shown(5_000, true) && shown(1_010, false) && !shown(5_000, false));
         for (hold, when) in [
-            (None, "更新が済んだら"),
+            (None, "更新が済んで、続けられるようになったら"),
             (Some(PausedHold::BotStopped), "bot を再開したら"),
             (
                 Some(PausedHold::RepoProtected),

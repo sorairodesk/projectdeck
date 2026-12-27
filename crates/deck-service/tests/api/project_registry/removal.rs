@@ -10,6 +10,7 @@ use crate::overlap_watch::worktrees;
 use crate::start_queue::{badge, one_slot, put_state, start, started_session};
 
 mod leftovers;
+mod not_in_use;
 
 impl Deck {
     async fn remove(&self, name: &str) -> Response {
@@ -551,7 +552,10 @@ async fn told_stalls_close_with_the_real_reason() {
     let closed = deck.h.service.resolved_attention().unwrap().items;
     let closed = closed.into_iter().find(|item| item.id == ask.id).unwrap();
     let closed = serde_json::to_string(&closed).unwrap();
-    assert!(closed.contains("外した企画の作業なので"), "{closed}");
+    assert!(
+        closed.contains("外したか使っていない企画の作業なので"),
+        "{closed}"
+    );
 }
 
 /// bot が始めた作業が失敗しても、merge のあとに Track が残っていても、外した企画の bot には知らせない。
@@ -815,6 +819,16 @@ pub(super) fn register_p_with(h: &Harness, dir: &Path, cloned: &[&str], fields: 
 
 /// `dir` の `projects.json` だけで動く Deck にする。ファイルがなければ、企画 `p` は設定から消したものになる。
 pub(crate) fn register(h: &Harness, dir: &Path, cloned: &[&str]) {
+    register_with_config(h, dir, cloned, Vec::new());
+}
+
+/// [`register`] に、設定のファイルの企画 `config` を足したもの。
+pub(super) fn register_with_config(
+    h: &Harness,
+    dir: &Path,
+    cloned: &[&str],
+    config: Vec<ProjectConfig>,
+) {
     let rules = RepoRules {
         runner: Arc::new(Gh::default()),
         accounts: GhAccounts::default(),
@@ -822,7 +836,7 @@ pub(crate) fn register(h: &Harness, dir: &Path, cloned: &[&str]) {
         exclude_names: Vec::new(),
         exclude_dirs: Vec::new(),
     };
-    let registry = Registry::open(dir, Vec::new(), clone_settings(dir, cloned), rules);
+    let registry = Registry::open(dir, config, clone_settings(dir, cloned), rules);
     h.service.enable_project_registry(registry).unwrap();
 }
 

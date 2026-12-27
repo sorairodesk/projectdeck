@@ -204,7 +204,20 @@ impl Service {
         // サービスの PC でしか始められない作業は、空きを見て選ばない（#419）。
         let placed = match self.stays_on_service(primary) {
             true => self.devices.place_on_service(project, asked, &capacity),
-            false => self.devices.place(project, asked, &capacity, &prefer),
+            false => {
+                let place = || self.devices.place(project, asked, &capacity, &prefer);
+                let elsewhere = prefer
+                    .first()
+                    .is_some_and(|id| id != self.devices.service_host());
+                // 作業フォルダがもうある端末と、選んである端末は、Deck の clone より優先する。
+                match !elsewhere && self.uses_left_clone(primary) {
+                    true => match self.devices.place_on_service(project, asked, &capacity) {
+                        Err(PlaceError::NoClone(_)) => place(),
+                        placed => placed,
+                    },
+                    false => place(),
+                }
+            }
         };
         placed.map_err(|error| self.place_refusal(error))
     }
@@ -453,5 +466,25 @@ impl Service {
             .with_hint(ApiErrorHint::RetryLater));
         }
         Ok(Some(remote))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_go_ahead_notice_says_soon_in_the_last_half_hour() {
+        for (secs, want) in [
+            (-1, "まもなく"),
+            (0, "まもなく"),
+            (1_799, "まもなく"),
+            (1_800, "あと約1時間で"),
+            (5_399, "あと約1時間で"),
+            (5_400, "あと約2時間で"),
+            (24 * 3_600, "あと約24時間で"),
+        ] {
+            assert_eq!(left_text(secs), want, "{secs}");
+        }
     }
 }

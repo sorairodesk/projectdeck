@@ -26,6 +26,7 @@ use super::claude_account::{is_account_refusal, limit_refusal_until};
 use super::drain::is_drain_refusal;
 use super::executor_guard::is_guard_refusal;
 use super::project_clones::is_preparing_refusal;
+use super::project_registry::is_unknown_refusal;
 use super::sessions::DEVICE_FOLDER;
 use super::{Service, budget_policy, conflict, devices, is_ended, lock, project_of, work_slots};
 
@@ -48,9 +49,9 @@ pub(super) fn is_cap_refusal(message: &str) -> bool {
 }
 
 /// 作業フォルダを使えないわけが、待てば自然になくなるものか（clone を用意している、前の Codex が残っているかを
-/// 確かめている）。何回断られても、待つのをやめない。
+/// 確かめている、`projects.json` を読めない）。何回断られても、待つのをやめない。
 pub(super) fn is_passing_folder_refusal(message: &str) -> bool {
-    is_preparing_refusal(message) || is_guard_refusal(message)
+    is_preparing_refusal(message) || is_guard_refusal(message) || is_unknown_refusal(message)
 }
 
 /// 作業を始めようとして返った断り（`start_new_on`）が、待てば始められるものなら、そのわけ。待っても始められない

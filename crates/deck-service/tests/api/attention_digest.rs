@@ -82,6 +82,25 @@ async fn open_and_wait(h: &Harness, items: Vec<AttentionItem>) {
     tokio::time::sleep(DELAY * 4).await;
 }
 
+/// 保留にした権限の確認（#841）は、元の確認で知らせてあるので、もう知らせない。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_permission_is_not_announced_again() {
+    let h = harness();
+    let sent = Arc::new(Sent::default());
+    let notifications = notifications(sent.clone());
+    h.service
+        .enable_notifications(notifications.clone())
+        .unwrap();
+    let _push = deck_service::spawn_push(h.service.clone(), notifications);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut held = ask("held-permission:p", "p", "保留");
+    held.kind = AttentionKind::Permission;
+    open_and_wait(&h, vec![held, ask("other", "p", "ほかの判断")]).await;
+    let bodies = sent.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].contains("ほかの判断"), "{}", bodies[0]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn after_the_daily_target_quiet_asks_wait_for_one_morning_digest() {
     let h = harness();

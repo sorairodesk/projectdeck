@@ -178,6 +178,10 @@ fn time_use(
         let opened = item.created_at.unix_secs();
         let closed = item.resolved_at.map_or(until, |at| at.unix_secs());
         let (start, end) = (opened.max(since), closed.min(until));
+        // 保留の確認（#841）の間は、作業は待っていない。
+        if deck_api::is_held_permission(&item.id) {
+            continue;
+        }
         if (since..until).contains(&opened) {
             entry.attention_opened += 1;
         }
@@ -331,6 +335,17 @@ mod tests {
         assert_eq!(a.waiting_secs, 350);
         assert_eq!(a.blocked_secs, 100);
         assert_eq!(a.attention_opened, 3);
+    }
+
+    /// 保留の確認（#841）の間は、作業がほかの手順を進めている。
+    #[test]
+    fn a_held_permission_is_not_time_spent_waiting() {
+        let track = TrackId("a".into());
+        let mut held = ask(AttentionKind::Permission, 100, None);
+        held.id = AttentionId("held-permission:permission:s:1".into());
+        let columns = vec![version(0, "a", Column::InProgress)];
+        let rows = time_use(&columns, &[(track, &held)], at(0), at(1000));
+        assert_eq!((rows[0].waiting_secs, rows[0].attention_opened), (0, 0));
     }
 
     /// 計測の結果を採るかの問いは、答えなくても作業が進むので、待った時間に入れない（#971）。

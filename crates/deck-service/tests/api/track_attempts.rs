@@ -953,6 +953,115 @@ async fn a_resume_names_the_pr_notice_that_was_held() {
     }
 }
 
+/// 「直しを続けさせる」と「Track を再開する」に続けて答えたときも、bot には、これから渡す CI の失敗の知らせを挙げて、
+/// 重ねて頼まないよう書く（#1747）。
+#[tokio::test]
+async fn a_resume_names_the_ci_failure_that_was_just_allowed_to_go_on() {
+    for goes_on in [true, false] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let worker = start(&h, &app).await;
+        h.service.advance_merge_queue().unwrap();
+        for n in 0..6 {
+            h.owned_state(&worker, SessionState::Idle, SessionRole::Work);
+            ci_done(&h, &format!("{n}111111aaa"), CiState::Failed);
+        }
+        for _ in 0..3 {
+            fail(&h, &worker);
+        }
+        let resume = stops(&h).await.remove(0).id;
+        let open = h.state().await.attention;
+        let fix = open.iter().find(|a| a.id.0.starts_with("fix-loop:"));
+        let index = u32::from(!goes_on);
+        for (ask, answered, k) in [
+            (&fix.unwrap().id, choice(index), "fix"),
+            (&resume, choice(0), "resume"),
+        ] {
+            assert_eq!(answer(&h, ask, answered, k).await.status(), StatusCode::OK);
+        }
+        let before = h.sent_to(&worker).len();
+        assert!(stops(&h).await.is_empty());
+        let told = to_dot(&h);
+        let resumed: Vec<_> = told
+            .iter()
+            .filter(|t| t.contains("再開を選びました"))
+            .collect();
+        assert_eq!(resumed.len(), 1, "{told:?}");
+        let named = format!("続けるかを利用者に聞く）作業のセッション（ID {worker}）");
+        assert_eq!(resumed[0].contains(&named), goes_on, "{}", resumed[0]);
+        h.service.advance_merge_queue().unwrap();
+        h.service.advance_merge_queue().unwrap();
+        assert_eq!(h.sent_to(&worker).len() - before, usize::from(goes_on));
+    }
+}
+
+/// 順番待ちに入った「merge されたまま残っている」の知らせは、渡る前に失敗が続いて止めたら取り消す。再開したら、また
+/// 30分から数えて1回だけ知らせる（#1747）。
+#[tokio::test]
+async fn a_left_track_notice_still_waiting_is_taken_back_when_the_track_stops() {
+    const LEFT: &str = "merge されたまま残っている";
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    fetch_pr(&h, 7, PrState::Merged);
+    let worker = start(&h, &app).await;
+    put_in(&h, Column::Preview, "column").await;
+    let path = "/v2/coordinators/project-p/messages";
+    let dot = h.say(path, "調べて", "say").await.session;
+    h.owned_state(&dot, SessionState::Working, SessionRole::Coordinator);
+    h.owned_state(&worker, SessionState::Idle, SessionRole::Work);
+    h.service.watch_leftover_tracks().unwrap();
+    h.advance(31 * 60);
+    h.service.watch_leftover_tracks().unwrap();
+    let waiting = h.coordinator_queue(DOT).await;
+    assert!(waiting.iter().any(|t| t.contains(LEFT)), "{waiting:?}");
+    for _ in 0..3 {
+        fail(&h, &worker);
+    }
+    let waiting = h.coordinator_queue(DOT).await;
+    assert!(!waiting.iter().any(|t| t.contains(LEFT)), "{waiting:?}");
+
+    let told = |h: &Harness| to_dot(h).iter().filter(|t| t.contains(LEFT)).count();
+    let ask = stops(&h).await.remove(0).id;
+    let answered = answer(&h, &ask, choice(0), "resume").await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    for minutes in [0, 20, 20, 20, 20] {
+        h.advance(minutes * 60);
+        h.service.start_ready_tracks().unwrap();
+        h.service.watch_leftover_tracks().unwrap();
+        to_dot(&h);
+    }
+    assert_eq!(told(&h), 1);
+}
+
+/// CI の直しを打ち切った PR のある Track をしまって戻したら、答えていない判断待ちが開いている（#1747）。
+#[tokio::test]
+async fn a_restored_track_still_asks_about_its_stopped_ci_fixes() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let worker = start(&h, &app).await;
+    h.service.advance_merge_queue().unwrap();
+    for n in 0..6 {
+        h.owned_state(&worker, SessionState::Idle, SessionRole::Work);
+        ci_done(&h, &format!("{n}111111aaa"), CiState::Failed);
+    }
+    let asked = async || {
+        for _ in 0..3 {
+            h.service.advance_merge_queue().unwrap();
+            h.service.tick_coordinators();
+            h.advance(60);
+        }
+        let open = h.state().await.attention;
+        open.iter()
+            .filter(|a| a.id.0.starts_with("fix-loop:"))
+            .count()
+    };
+    assert_eq!(asked().await, 1);
+    let track = card_of(&h.state().await, 1).track;
+    let mut away = track.clone();
+    away.archived_at = Some(h.clock.now());
+    h.emit(vec![DeckEvent::TrackUpdated(away)]);
+    asked().await;
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    assert_eq!(asked().await, 1);
+}
+
 /// CI の直しの打ち切りを「止めたままにする」と答えた PR しかない Track を、止まりの見張りは bot にも利用者にも
 /// 頼まない（#1704）。CI の落ちたほかの PR と同じく見るのは、直しを止めていないときだけ。
 #[tokio::test]
