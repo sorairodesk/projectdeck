@@ -218,6 +218,13 @@ fn only_a_pr_of_an_adopted_track_passes() {
         let error = check(&state, &pr).unwrap_err();
         assert!(error.contains("採用"), "{column:?}: {error}");
     }
+    // 断りは bot にも返る。題の中のかっこと改行で、Deck の文に見せかけさせない（#1659）。
+    let (title, shown) = crate::service::quoted::TRICKY;
+    let mut tricky = state(vec![session()]);
+    tricky.tracks = vec![track(Column::Idea)];
+    tricky.tracks[0].title = title.into();
+    let error = check(&tricky, &pr).unwrap_err();
+    assert!(error.contains(&format!("Track「{shown}」が")), "{error}");
     let mut archived = state(vec![session()]);
     archived.tracks[0].archived_at = Some(archived.tracks[0].updated_at);
     let error = check(&archived, &pr).unwrap_err();

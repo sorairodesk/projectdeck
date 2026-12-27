@@ -7,14 +7,15 @@ use super::cloud::invisible;
 
 /// 改行と見えない文字を空白にして1行にまとめ、「」を『』に替える。囲むのは呼ぶ側。2度通しても変わらない。
 pub(crate) fn quoted(text: &str) -> String {
+    one_line(text).replace('「', "『").replace('」', "』")
+}
+
+/// 改行と見えない文字を空白にして、1行にまとめる。題の入った文（判断待ちの問いなど）を写すとき、題の中の改行で、
+/// Deck の書いた行（「結果:」など）に似た行を始めさせない。
+pub(crate) fn one_line(text: &str) -> String {
     let shown: String = text
         .chars()
-        .map(|c| match c {
-            '「' => '『',
-            '」' => '』',
-            c if invisible(c) => ' ',
-            c => c,
-        })
+        .map(|c| if invisible(c) { ' ' } else { c })
         .collect();
     shown.split_whitespace().collect::<Vec<_>>().join(" ")
 }

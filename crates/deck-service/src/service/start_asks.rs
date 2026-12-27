@@ -464,7 +464,7 @@ impl Service {
         if !starts && let Some(dot) = self.project_dot_origin(&first.project) {
             let text = format!(
                 "{WORKER_NOTICE}\n利用者が、待っていた Track「{}」（{}）の Issue #{} の作業を始めるのをやめました。待ちは外してあります。頼み直さないでください。",
-                quoted(&track.title),
+                quoted(&one_line(&track.title)),
                 track.id,
                 first.work.issue.0
             );
