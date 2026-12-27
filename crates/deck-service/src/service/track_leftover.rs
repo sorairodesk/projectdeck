@@ -26,7 +26,8 @@
 //! - 動いているセッションがない（ターンの途中、起こす順番待ち、権限や入力の待ち、裏の作業、Deck の外で使って
 //!   いるもの）。Deck がこれから始めるもの（自動の開始の前、ホストの空き待ち）と、クラウドで作業するものも除く。
 //! - 作業の失敗が続いて止めていない（`track_attempts.rs`）。再開するかを利用者に聞いているので、Done に動かすと、
-//!   答えの前に問いが閉じる（#1704）。再開したあと、また最初から数える。
+//!   答えの前に問いが閉じる（#1704）。再開したあと、また最初から数える。止めたときにまだ bot に渡っていない知らせは
+//!   取り消し、知らせた印も戻す（#1747）。
 //! - 手で Done から出した印（`done:manual`）がない。利用者が続けると決めたものなので、bot に Done を勧めない。
 //!
 //! # 1回だけ知らせる
@@ -186,6 +187,15 @@ impl TrackLeftovers {
         due
     }
 
+    /// 知らせていなかったことにして、また最初から数える。
+    fn unmark_told(&mut self, id: &TrackId) {
+        if let Some(entry) = self.tracks.get_mut(id) {
+            entry.told = None;
+            entry.since = None;
+            self.save();
+        }
+    }
+
     fn mark_told(&mut self, id: &TrackId, now: Timestamp) {
         if let Some(entry) = self.tracks.get_mut(id) {
             entry.told = Some(now);
@@ -338,6 +348,11 @@ fn notice_head() -> String {
     format!("{WORKER_NOTICE}PR が merge されたまま残っている Track があります。")
 }
 
+/// 知らせの文の中で、どの Track のものかを示す所。
+fn track_mark(id: &TrackId) -> String {
+    format!("（Track {id}）")
+}
+
 fn notice_text(track: &Track, state: &StoredState) -> String {
     let works = issue_works(track, state);
     let numbers = |list: BTreeSet<u32>| {
@@ -371,7 +386,7 @@ fn notice_text(track: &Track, state: &StoredState) -> String {
         )
     };
     format!(
-        "{}「{}」（Track {}）は、PR {merged} が merge されましたが、Issue {open} が開いたままで、\
+        "{}「{}」{}は、PR {merged} が merge されましたが、Issue {open} が開いたままで、\
          {} 分以上、開いた PR も動いている作業もありません。{lanes}\
          deck_work で Issue と PR を読み、続きがあるか、Done にするかを決めてください。\
          続きがあれば start_track_session で始めます。なければ move_track で Done に移します\
@@ -380,7 +395,7 @@ fn notice_text(track: &Track, state: &StoredState) -> String {
          この Track についての知らせは、次の PR か作業が始まるまで、この1回だけです。",
         notice_head(),
         track.title,
-        track.id,
+        track_mark(&track.id),
         LEFTOVER_SECS / 60,
     )
 }
@@ -425,6 +440,25 @@ impl Service {
             self.send_dot_results(runtime.as_mut(), &dot);
         }
         Ok(())
+    }
+
+    /// 失敗が続いて止めた Track の、bot にまだ渡っていない知らせを取り消す（止めたあとに Done に動かすと、答えの前に
+    /// 問いが閉じる。#1747）。再開したあと、また最初から数えて知らせる。もう渡ったものはそのまま。`inner` と
+    /// `track_leftovers` を持たずに呼ぶ。
+    pub(super) fn take_back_leftover_notice(&self, track: &Track) {
+        let head = notice_head();
+        let id = track_mark(&track.id);
+        let unwanted = |text: &str| text.starts_with(&head) && text.contains(&id);
+        match self.drop_dot_notices(&coordinator_id(&track.project), unwanted) {
+            Ok(0) => {}
+            Ok(_) => lock(&self.track_leftovers).unmark_told(&track.id),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: {} の残った Track の知らせを取り消せない: {error}",
+                    track.id
+                );
+            }
+        }
     }
 
     /// 今、残った Track を知らせてよいか。bot が動いていて、切り替えの途中でなく、起動してから GitHub の作業を
