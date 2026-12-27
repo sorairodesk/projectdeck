@@ -30,13 +30,13 @@ use crate::view::checkpoint::SessionCheckpointsView;
 use crate::view::choices::chat_markdown_view;
 use crate::view::codex::{CloseButton, CloseConfirm, Closing, StartGuide};
 use crate::view::day_break::{DayBreak, dated_rows};
-use crate::view::diff::{ReviewDraft, ReviewPending, SessionDiffView};
+use crate::view::diff::{ReviewDraft, ReviewPending};
 use crate::view::markdown::markdown_view;
 use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
 use crate::view::preview::PreviewView;
 use crate::view::quote_reply::quote_button;
-use crate::view::review_head::ReviewHead;
+use crate::view::review_head::LazyReviewPane;
 use crate::view::saver::saver_signal;
 use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::start_thread::{StartThreadButton, ThreadLinks};
@@ -434,14 +434,13 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             })
         })
     });
-    // 出している変更が、作業の今の所まで追いついているかと、どのブランチのものか。
+    // 出している変更が、作業の今の所まで追いついているかを見る。
     let progress = memo(move |_| {
         shared.chat.with(|c| {
             (c.loaded() && id.with_value(|id| c.is(id)))
                 .then(|| review_head::progress(c.messages()))
         })
     });
-    let diff_branch = RwSignal::new(None::<String>);
     let to_latest = move || match pane {
         Some(pane) => pane.jump_to_latest(),
         None => scroll_to_bottom(),
@@ -772,15 +771,15 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         }}
         <Show when=move || diff_mounted.get() && can_diff.get()>
             <div class="session-pane" hidden=move || !showing_diff.get()>
-                <ReviewHead
+                <LazyReviewPane
                     shared=shared
                     session=id
+                    review=review
                     now=review_now
-                    branch=diff_branch
+                    progress=progress
                     failed=Signal::derive(move || error.with(Option::is_some))
                     on_chat=Callback::new(move |()| switch_tab(SessionTab::Chat))
                 />
-                <SessionDiffView session=id review=review progress=progress branch=diff_branch />
             </div>
         </Show>
         <Show when=move || checkpoints_mounted.get() && can_diff.get()>

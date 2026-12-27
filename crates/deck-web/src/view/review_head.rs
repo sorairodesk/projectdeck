@@ -7,12 +7,54 @@ use leptos::prelude::*;
 use crate::markdown::safe_external;
 use crate::review_head::{Ci, Match, PrResult, Summary, Turn, last_reply, pr_result, same_branch};
 use crate::sync::Shared;
+use crate::view::diff::{ReviewDraft, SessionDiffView};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::small::{click_fn, memo};
 
+/// 「変更」の中身（頭と変更）を、WASM を分けるビルドでは別の WASM から読んで出す（#520）。会話だけを見る間は読まない。
 #[component]
-pub fn ReviewHead(
+pub fn LazyReviewPane(
+    shared: Shared,
+    session: StoredValue<SessionId>,
+    review: ReviewDraft,
+    /// 相手の今の様子と、手元の状態を今の事実として出してよいか。
+    now: Memo<(Turn, bool)>,
+    /// 作業がどこまで進んだか（[`crate::review_head::progress`]）。
+    progress: Memo<Option<u32>>,
+    /// 会話を取得できなかったか。
+    failed: Signal<bool>,
+    /// 「会話」へ切り替える。
+    on_chat: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <Suspense fallback=|| view! { <p class="weak">"読み込み中…"</p> }>
+            {Suspend::new(review_pane(shared, session, review, now, progress, failed, on_chat))}
+        </Suspense>
+    }
+}
+
+#[cfg_attr(feature = "split", lazy)]
+async fn review_pane(
+    shared: Shared,
+    session: StoredValue<SessionId>,
+    review: ReviewDraft,
+    now: Memo<(Turn, bool)>,
+    progress: Memo<Option<u32>>,
+    failed: Signal<bool>,
+    on_chat: Callback<()>,
+) -> AnyView {
+    // 下に出している変更のブランチ。
+    let branch = RwSignal::new(None::<String>);
+    view! {
+        <ReviewHead shared=shared session=session now=now branch=branch failed=failed on_chat=on_chat />
+        <SessionDiffView session=session review=review progress=progress branch=branch />
+    }
+    .into_any()
+}
+
+#[component]
+fn ReviewHead(
     shared: Shared,
     session: StoredValue<SessionId>,
     /// 相手の今の様子と、手元の状態を今の事実として出してよいか。

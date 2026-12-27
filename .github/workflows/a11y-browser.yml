@@ -324,6 +324,19 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/lazy.mjs target/startup-web http://127.0.0.1:18770
+      # 「変更」の中身も分けた部品なので（#483）、本番と同じビルドでも読めるかを見る。
+      - name: 分けた「変更」の部品が読めるか
+        timeout-minutes: 10
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18779 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18779/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/review-head.mjs target/startup-web http://127.0.0.1:18779
       - name: 結果を保存
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
