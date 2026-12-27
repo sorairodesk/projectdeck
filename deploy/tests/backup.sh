@@ -98,6 +98,8 @@ mv "$DECK_HOME/data/away" "$DECK_HOME/data/deck.sqlite3"
 
 # 知らせを送れなくても、結果は残る。
 case_of cannot_tell
+run backup || fail "失敗した"
+good="$(last ok_at)"
 echo drill >"$FAKE/fails"
 touch "$FAKE/no-ntfy"
 run backup && fail "失敗を伝えない"
@@ -117,7 +119,10 @@ for step in "" drill; do
 done
 
 # 途中で止められたとき（PC を切るときなど）も、成功とは書かない。
+# 終わりの処理の途中で止められても、記録と知らせを終える（メモリ不足のときの systemd の止め方）。
 case_of stopped
+run backup || fail "失敗した"
+good="$(last ok_at)"
 cat >"$FAKE/bin/slow" <<'SH2'
 #!/usr/bin/env bash
 touch "$FAKE/slow-began"
@@ -132,9 +137,22 @@ pid=$!
 for _ in $(seq 100); do [ ! -f "$FAKE/slow-began" ] || break; sleep 0.1; done
 kill "$pid"
 wait "$pid" && fail "止めたのに 0 で終わった"
+sent 1
 [ "$(last result)" = failed ] || fail "成功と書いた"
 [ "$(last ok_at)" = "$good" ] || fail "最後に成功した時刻が違う"
 cp "$work/admin" "$DECK_HOME/releases/v1/bin/deck-store-admin"
+
+case_of stopped_while_telling
+run backup || fail "失敗した"
+echo drill >"$FAKE/fails"
+cp "$FAKE/bin/curl" "$work/curl"
+# 知らせている間に、deckctl を止める。
+sed 's|^printf|kill "$PPID"; sleep 0.3\n&|' "$work/curl" >"$FAKE/bin/curl"
+run backup && fail "失敗を伝えない"
+[ "$code" = 1 ] || fail "終わり方が $code"
+sent 1
+[ "$(last result)" = failed ] || fail "結果を残していない"
+cp "$work/curl" "$FAKE/bin/curl"
 
 # 直れば、成功に戻る。壊れた記録は、ない扱いにする。
 case_of works_again

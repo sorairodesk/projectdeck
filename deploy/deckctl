@@ -970,14 +970,14 @@ BACKUP_RUN=""
 BACKUP_AT=""
 cmd_backup() {
     [ $# -eq 0 ] || die "使い方: deckctl backup"
+    # 写しにはトークンなどが入ることがあるので、持ち主だけが読めるように作る。
+    umask 077
     BACKUP_AT="始める前の確かめ"
     trap backup_end EXIT
     local dest keep staging current rel admin config data staged placed
     dest="${DECK_BACKUP_DIR:-$DECK_HOME/backups/daily}"
     keep="${DECK_BACKUP_KEEP:-14}"
     [[ "$keep" =~ ^[1-9][0-9]*$ ]] || die "DECK_BACKUP_KEEP は 1 以上の数にする: $keep"
-    # 写しにはトークンなどが入ることがあるので、持ち主だけが読めるように作る。
-    umask 077
     # 切り替えの途中に写すと、止めた版の道具で新しい形の保存先を読むことがあるので、切り替えと重ねない。
     # 今の版を読む前にロックを取る。
     exec 9>"$DECK_HOME/.lock"
@@ -1022,6 +1022,8 @@ cmd_backup() {
 # バックアップの終わりに、結果を残す。止められたとき（PC を切るときなど）もここを通る。終わり方（終了コード）は変えない。
 AUDIT_BROKEN=""
 backup_end() {
+    # 結果を残して知らせ終わるまで、止められても続ける（メモリ不足では、失敗の直後にユニットごと止められる）。
+    trap '' TERM INT HUP
     exec 9>&-
     [ -z "$BACKUP_RUN" ] || rm -rf -- "$BACKUP_RUN" || true
     if [ -z "$BACKUP_AT$AUDIT_BROKEN" ]; then
