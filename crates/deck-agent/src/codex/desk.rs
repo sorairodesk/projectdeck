@@ -243,7 +243,7 @@ impl CodexDesk {
 }
 
 /// 本人だけが使えるフォルダにする。もうあるものの権限は直さず、違えば断る。
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub fn private_dir(dir: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(dir) {
         Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
         _ => {}

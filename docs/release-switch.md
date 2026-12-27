@@ -221,6 +221,7 @@ Environment=DECK_EXEC_CGROUP=1
 | `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
 | `codex-home/` | 写さない | Codex の認証と設定（まだ作らない。[Codex を使う設定](settings.md#codex-を使う設定まだ使えない)）。認証は写しに入れない。なくしたらログインし直す |
+| `codex-results/` | 写さない | Codex に渡す写しの控えと、取り込む前の中身（まだ作らない）。写しから作った Deck が、途中の取り込みを続けて本番の作業フォルダに書かないように外す。なくすと、取り込む前だった分は取り込めない |
 | `ssh/` | 写さない | 端末に入る SSH の鍵。鍵は写しに入れない。なくしたら作り直して端末に登録し直す |
 | `backups/` | 写さない | 移行の前の写しの置き場所 |
 | `screen.json`・`mcp-launch/`・`screen-browsers/`・`screen-photos/` | 写さない | [bot が作っているアプリの画面を開く道具](security.md#bot-が作っているアプリの画面を開く道具任意既定は使わない)の設定、起動ごとの MCP の設定、ブラウザの使い捨てのフォルダ、残した写真。写しから作った Deck で、知らないうちにブラウザを動かさない。写真は撮り直せて、秘密が写ることがある |
