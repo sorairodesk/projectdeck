@@ -840,6 +840,299 @@ async fn the_limit_of_the_account_the_work_starts_on_counts() {
     assert_eq!(start(&h, &app, 2).await["reason"], "usage");
 }
 
+/// 作業フォルダを用意した数を数える Mac（「開発に使える」の印は立ててある）と、サービスの PC。端末を決めていない企画の
+/// 作業は、同じだけ空いていれば Mac で始まる。
+struct TwoHosts {
+    h: Harness,
+    app: Router,
+    folders: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+const MAC: &str = "macbook";
+
+async fn two_hosts() -> TwoHosts {
+    let folders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let made = folders.clone();
+    let mac = DeviceSettings {
+        id: HostId(MAC.into()),
+        name: "MacBook".into(),
+        kind: DeviceKind::Mac,
+        remote: Some(RemoteDevice {
+            ssh: "user@macbook".into(),
+            keys: SshKeys::default(),
+            program: "/Users/user/.local/bin/claude".into(),
+            workspaces: Arc::new(move |_, _, _| {
+                made.fetch_add(1, Ordering::SeqCst);
+                Ok(PathBuf::from("/Users/user/wt"))
+            }),
+        }),
+        mounts: Vec::new(),
+    };
+    let devices = Devices::in_memory(vec![mac]).serving(HostId("server".into()), Vec::new());
+    let (h, app) = open_queue(devices).await;
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    TwoHosts { h, app, folders }
+}
+
+impl TwoHosts {
+    /// `host` で動く `account`（`None` は既定のログイン）の枠が、`secs` 秒後に戻る形で切れた。
+    fn out(&self, account: Option<&str>, host: &str, kind: RateLimitKind, secs: i64) {
+        let limit = crate::limit_move::limit(&self.h, kind, secs);
+        let host = HostId(host.into());
+        self.h
+            .service
+            .note_claude_account_limit(account, &host, limit);
+    }
+
+    /// 作業を始めた端末（サービスの PC は `None`）。古い順。
+    fn ran_on(&self) -> Vec<Option<String>> {
+        let host = |spec: LaunchSpec| spec.remote.map(|remote| remote.host.0);
+        starts(&self.h, "を実装する")
+            .into_iter()
+            .map(host)
+            .collect()
+    }
+
+    fn folders(&self) -> usize {
+        self.folders.load(Ordering::SeqCst)
+    }
+
+    async fn hosts(&self, work: Option<WorkHostChoice>, data: Option<DataHostChoice>) {
+        let set = SetProjectHostsRequest { work, data };
+        let _: ProjectHosts = read(self.h.post("/v2/projects/p/hosts", &set).await).await;
+    }
+
+    async fn ask_on(&self, issue: u32, host: &str) -> Value {
+        let arguments = json!({
+            "track": track_id(&self.h, issue).await, "prompt": format!("#{issue} を実装する"),
+            "model": "opus", "host": host,
+        });
+        let (is_error, text) = tool(&self.app, "project-p", "start_track_session", arguments).await;
+        assert!(!is_error, "{text}");
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+/// 端末を空きで選ぶ企画は、選んだ端末の既定のログインの枠が切れていれば、枠のある端末で始める（#1823）。断られた
+/// 端末には、作業フォルダも、試しに1件通した印も残さない。
+#[tokio::test]
+async fn work_starts_on_another_host_whose_login_has_room() {
+    let t = two_hosts().await;
+    t.out(None, MAC, RateLimitKind::Session, 3_600);
+    begin(&t.h, &t.app, 1).await;
+    assert_eq!((t.ran_on(), t.folders()), (vec![None], 0));
+
+    // 戻る時刻を過ぎた Mac は、待たせずに試せる（サービスの PC で始めた分を、Mac で試した1件に数えていない）。
+    t.h.advance(3_660);
+    begin(&t.h, &t.app, 2).await;
+    assert_eq!(t.ran_on(), [None, Some(MAC.into())]);
+    assert_eq!(t.folders(), 1);
+
+    // サービスの PC のほうが先に選ばれて、枠が切れていれば、Mac で始める。Deck が自動で始めるものも同じ。
+    let t = two_hosts().await;
+    let first = started_session(&start(&t.h, &t.app, 2).await);
+    put_on_mac(&t.h, &first, SessionState::Working);
+    assert_eq!(t.ran_on(), [Some(MAC.into())]);
+    t.out(None, "server", RateLimitKind::Session, 3_600);
+    auto(&t.h, 1, "1 を実装する").await;
+    t.h.service.start_ready_tracks().unwrap();
+    assert_eq!(t.ran_on(), [Some(MAC.into()), Some(MAC.into())]);
+}
+
+/// どの端末のログインも枠が切れていれば、これまでどおり利用枠の戻りを待つ。戻る時刻は、いちばん早い端末のもの。
+#[tokio::test]
+async fn work_waits_for_the_limit_when_no_host_has_room() {
+    let t = two_hosts().await;
+    t.out(None, MAC, RateLimitKind::Session, 7_200);
+    t.out(None, "server", RateLimitKind::Session, 3_600);
+    let held = start(&t.h, &t.app, 1).await;
+    assert_eq!(
+        (&held["status"], &held["reason"]),
+        (&json!("waiting"), &json!("usage"))
+    );
+    auto(&t.h, 2, "2 を実装する").await;
+    t.h.service.start_ready_tracks().unwrap();
+    assert_eq!((t.ran_on().len(), t.folders()), (0, 0));
+    let label = badge(&t.h, 2).await.unwrap();
+    assert!(label.contains("利用枠の戻り待ち"), "{label}");
+    let waited = log(&t.h);
+    let back = &waited.last().unwrap()["back_at"];
+    let soonest = crate::limit_move::limit(&t.h, RateLimitKind::Session, 3_600).until;
+    assert_eq!(back, &json!(soonest.unwrap()), "{waited:?}");
+
+    // 先に戻った端末で始まる。まだ戻っていない端末には何もしない。
+    t.h.advance(3_660);
+    t.h.service.start_ready_tracks().unwrap();
+    assert_eq!((t.ran_on(), t.folders()), (vec![None], 0));
+}
+
+/// 枠のある端末が混んでいるときも、わけは利用枠の戻り待ちのまま。
+#[tokio::test]
+async fn a_busy_host_with_room_leaves_the_wait_for_the_limit() {
+    let t = two_hosts().await;
+    monitor(&t.h, HEAVY);
+    t.h.service.measure_before_first_start();
+    let by_user = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(2)),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    t.hosts(Some(WorkHostChoice::Service), None).await;
+    let first: SessionResponse = read(t.h.post("/v2/sessions", &by_user).await).await;
+    put_state(&t.h, &first.session.id.0, SessionState::Working);
+    t.hosts(Some(WorkHostChoice::Auto), None).await;
+    t.out(None, MAC, RateLimitKind::Session, 3_600);
+    let held = start(&t.h, &t.app, 1).await;
+    assert_eq!(held["reason"], "usage", "{held}");
+    assert_eq!((t.ran_on().len(), t.folders()), (0, 0));
+}
+
+/// 頼みで端末を選んだときと、企画の端末が1台に決まっているときは、ほかの端末に枠があっても選び直さない。
+#[tokio::test]
+async fn a_chosen_host_is_not_changed_for_the_limit() {
+    let mac = || HostId(MAC.into());
+    let t = two_hosts().await;
+    t.out(None, MAC, RateLimitKind::Session, 3_600);
+    assert_eq!(t.ask_on(1, MAC).await["reason"], "usage");
+    for (work, data) in [
+        (WorkHostChoice::Device(mac()), DataHostChoice::Auto),
+        (WorkHostChoice::Auto, DataHostChoice::Device(mac())),
+    ] {
+        t.hosts(Some(work), Some(data)).await;
+        assert_eq!(start(&t.h, &t.app, 2).await["reason"], "usage");
+        t.h.service.start_ready_tracks().unwrap();
+    }
+    assert_eq!((t.ran_on().len(), t.folders()), (0, 0));
+}
+
+/// 枠が切れて止まった会話がその端末に残っている作業は、別の端末で始めない（push していない変更がそこにある）。
+#[tokio::test]
+async fn work_with_a_conversation_on_the_limited_host_stays_there() {
+    let t = two_hosts().await;
+    let first = started_session(&start(&t.h, &t.app, 1).await);
+    put_on_mac(&t.h, &first, SessionState::Idle);
+    t.out(None, MAC, RateLimitKind::Session, 3_600);
+    assert_eq!(start(&t.h, &t.app, 1).await["reason"], "usage");
+    begin(&t.h, &t.app, 2).await;
+    assert_eq!(t.ran_on(), [Some(MAC.into()), None]);
+}
+
+/// モデルごとの枠は、そのモデルで始める作業だけを別の端末に回す。`usage_hold` を切った企画は回さない。
+#[tokio::test]
+async fn only_work_of_the_limited_model_goes_to_another_host() {
+    let t = two_hosts().await;
+    t.out(None, MAC, RateLimitKind::Opus, 3_600);
+    let sonnet = crate::limit_move::ask_start(&t.h, &t.app, 2, "sonnet").await;
+    assert_eq!(sonnet["status"], "done", "{sonnet}");
+    begin(&t.h, &t.app, 1).await;
+    assert_eq!(t.ran_on(), [Some(MAC.into()), None]);
+
+    let t = two_hosts().await;
+    t.out(None, MAC, RateLimitKind::Opus, 3_600);
+    let file = t.h.home.path().join("start-policy.json");
+    std::fs::write(file, r#"{"usage_hold": false}"#).unwrap();
+    begin(&t.h, &t.app, 1).await;
+    assert_eq!(t.ran_on(), [Some(MAC.into())]);
+}
+
+/// 予算の決まりでモデルが下がる作業は、選び直すときも、下がったあとのモデルの枠で見る。
+#[tokio::test]
+async fn another_host_is_chosen_by_the_model_lowered_by_the_budget() {
+    let t = two_hosts().await;
+    crate::budget_policy::downgrade_new_work(&t.h);
+    t.h.set(project_target(), Some("opus"), None, "s1").await;
+    t.out(None, MAC, RateLimitKind::Sonnet, 7 * 86_400);
+    t.out(None, "server", RateLimitKind::Opus, 7 * 86_400);
+    let asked = json!({ "track": track_id(&t.h, 1).await, "prompt": "#1 を実装する" });
+    let (_, text) = tool(&t.app, "project-p", "start_track_session", asked).await;
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["status"], "done", "{text}");
+    let spec = starts(&t.h, "を実装する").pop().unwrap();
+    assert_eq!(
+        (spec.remote.is_none(), spec.model.as_deref()),
+        (true, Some("sonnet"))
+    );
+    assert_eq!(t.folders(), 0);
+}
+
+/// どの端末でも同じ枠を使うアカウント（企画に決めたもの、順番の名前のあるもの）では選び直さない。順番に既定の
+/// ログインがあれば、その枠が残っている端末で始める。
+#[tokio::test]
+async fn another_host_is_chosen_only_for_its_own_default_login() {
+    use crate::limit_move::HERE;
+    use deck_agent::{ClaudeAccount, LoginCheck};
+    /// `team` だけがログインしている。確かめたアカウントと端末（サービスの PC は `None`）を残す。
+    #[derive(Default)]
+    struct Seen(std::sync::Mutex<Vec<(String, Option<String>)>>);
+    impl LoginCheck for Seen {
+        fn check(&self, remote: Option<&RemoteHost>, account: &ClaudeAccount) -> LoginState {
+            let host = remote.map(|remote| remote.host.0.clone());
+            self.0.lock().unwrap().push((account.name.clone(), host));
+            match account.name.as_str() {
+                "team" => LoginState::Ready,
+                _ => LoginState::NotLoggedIn,
+            }
+        }
+    }
+    let deck = async |rest: &str| {
+        let t = two_hosts().await;
+        let text = format!(
+            r#"{{"accounts": {{"team": {{"config_dir": "~/.claude-team"}},
+                              "personal": {{"config_dir": "~/.claude-personal"}}}}, {rest}}}"#
+        );
+        let accounts = deck_service::ClaudeAccounts::read(&text, &[HERE, MAC], &["p"]).unwrap();
+        let seen = Arc::new(Seen::default());
+        t.h.service
+            .enable_claude_accounts(accounts, seen.clone())
+            .unwrap();
+        (t, seen)
+    };
+    let asked = async |t: &TwoHosts| {
+        let state = t.h.state().await;
+        let about = |item: &&AttentionItem| item.id.0.starts_with("claude-account");
+        state.attention.iter().filter(about).count()
+    };
+    for rest in [
+        r#""projects": {"p": "team"}"#,
+        r#""order": ["team"]"#,
+        r#""order": ["team", "default"]"#,
+    ] {
+        let (t, _) = deck(rest).await;
+        t.out(Some("team"), MAC, RateLimitKind::Session, 3_600);
+        t.out(None, MAC, RateLimitKind::Session, 3_600);
+        let held = start(&t.h, &t.app, 1).await;
+        match rest.contains("default") {
+            true => assert_eq!((&held["status"], t.ran_on()), (&json!("done"), vec![None])),
+            false => assert_eq!((&held["reason"], t.ran_on().len()), (&json!("usage"), 0)),
+        }
+        assert_eq!((t.folders(), asked(&t).await), (0, 0), "{rest}");
+    }
+    // どちらの端末の既定のログインも切れていれば、選び直した端末のアカウントは確かめない。
+    let (t, seen) = deck(r#""order": ["personal", "default"]"#).await;
+    t.out(None, MAC, RateLimitKind::Session, 3_600);
+    t.out(None, HERE, RateLimitKind::Session, 3_600);
+    assert_eq!(start(&t.h, &t.app, 1).await["reason"], "usage");
+    assert_eq!((t.ran_on().len(), asked(&t).await), (0, 1));
+    let on_mac = ("personal".to_owned(), Some(MAC.to_owned()));
+    assert_eq!(*seen.0.lock().unwrap(), [on_mac]);
+    // 利用者が画面から始めるときも、順番の企画なら、枠のある端末に回る。
+    let (t, _) = deck(r#""order": ["team", "default"]"#).await;
+    t.out(Some("team"), MAC, RateLimitKind::Session, 3_600);
+    t.out(None, MAC, RateLimitKind::Session, 3_600);
+    let by_user = StartSessionRequest {
+        target: BindingTarget::Work(work_ref(1)),
+        prompt: Some("#1 を実装する".into()),
+        ..start_request(SessionRole::Work, "by-user")
+    };
+    assert!(
+        t.h.post("/v2/sessions", &by_user)
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!((t.ran_on(), t.folders()), (vec![None], 0));
+}
+
 /// 戻ったかを1件ずつ試す間は、止まった会話の続きが、新しい作業より先。
 #[tokio::test]
 async fn stopped_work_is_tried_before_new_work() {

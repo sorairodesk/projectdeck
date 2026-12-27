@@ -267,7 +267,7 @@ pub(crate) struct FixedProbe {
 }
 
 /// 空き 200 MiB・load 50 の、重い4コアの機械。
-const HEAVY: FixedProbe = FixedProbe {
+pub(crate) const HEAVY: FixedProbe = FixedProbe {
     cores: 4,
     free_mib: 200,
     load: 5_000,

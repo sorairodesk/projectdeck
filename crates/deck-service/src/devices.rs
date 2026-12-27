@@ -577,13 +577,15 @@ impl Devices {
     /// `asked` に bot が選んだホスト（サービスの PC なら [`WorkHostChoice::Service`]）が入る。選んでいなくて、
     /// 企画の作業の PC とデータの PC がどちらも `auto` なら、`capacity` の空きを見て選ぶ
     /// （[`placement`]）。`prefer` は同じ作業を前に動かしたホスト（新しい順）。企画でホストを決めて
-    /// いれば、それに従う。どの場合も、動かすホストが混んでいれば断る（[`placement::busy`]）。
+    /// いれば、それに従う。どの場合も、動かすホストが混んでいれば断る（[`placement::busy`]）。`except` は、空きを
+    /// 見て選ぶときの候補から外すホスト（ログインの利用枠が切れていた。#1823）。
     pub fn place(
         &self,
         project: Option<&ProjectId>,
         asked: AskedBy,
         capacity: &HostCapacityList,
         prefer: &[HostId],
+        except: &[HostId],
     ) -> Result<HostPlan, PlaceError> {
         let saved = self.lock();
         let devices = self.devices(&saved);
@@ -614,7 +616,8 @@ impl Devices {
                         }
                     }
                     WorkHostChoice::Auto => {
-                        return self.place(project, AskedBy::Bot(None), capacity, prefer);
+                        let asked = AskedBy::Bot(None);
+                        return self.place(project, asked, capacity, prefer, except);
                     }
                 };
                 let service = matches!(choice, WorkHostChoice::Service);
@@ -634,6 +637,7 @@ impl Devices {
                     .map(|device| candidate(&device.id, false))
                     .collect();
                 candidates.push(candidate(&self.service, true));
+                candidates.retain(|candidate| !except.contains(&candidate.host));
                 match placement::choose(&candidates, prefer) {
                     Ok(id) if id == self.service => WorkHostChoice::Service,
                     Ok(id) => WorkHostChoice::Device(id),
@@ -1406,7 +1410,7 @@ mod tests {
         let open = rooms(vec![room("server", 0, 100), room("mac", 0, 100)]);
         assert_eq!(
             devices
-                .place(Some(&p), AskedBy::Bot(None), &open, &[])
+                .place(Some(&p), AskedBy::Bot(None), &open, &[], &[])
                 .unwrap()
                 .run,
             None
@@ -1418,7 +1422,8 @@ mod tests {
                     Some(&p),
                     AskedBy::Bot(None),
                     &open,
-                    std::slice::from_ref(&mac)
+                    std::slice::from_ref(&mac),
+                    &[]
                 )
                 .unwrap()
                 .run,
@@ -1427,7 +1432,7 @@ mod tests {
         // サービスの PC が埋まっていても、explicit の端末へは逃がさず、わけを添えて断る。
         let full = rooms(vec![room("server", 1, 100), room("mac", 0, 100)]);
         let Err(PlaceError::Refused(refused)) =
-            devices.place(Some(&p), AskedBy::Bot(None), &full, &[])
+            devices.place(Some(&p), AskedBy::Bot(None), &full, &[], &[])
         else {
             panic!("置けてしまった");
         };
@@ -1436,7 +1441,7 @@ mod tests {
         let chosen = WorkHostChoice::Device(mac.clone());
         assert_eq!(
             devices
-                .place(Some(&p), AskedBy::Bot(Some(&chosen)), &full, &[])
+                .place(Some(&p), AskedBy::Bot(Some(&chosen)), &full, &[], &[])
                 .unwrap()
                 .run,
             Some(mac.clone())
@@ -1454,7 +1459,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             devices
-                .place(Some(&q), AskedBy::Bot(None), &open, &[])
+                .place(Some(&q), AskedBy::Bot(None), &open, &[], &[])
                 .unwrap()
                 .run,
             None
@@ -1464,7 +1469,7 @@ mod tests {
         devices.set_project_hosts(&p, work(chosen)).unwrap();
         assert_eq!(
             devices
-                .place(Some(&p), AskedBy::Bot(None), &full, &[])
+                .place(Some(&p), AskedBy::Bot(None), &full, &[], &[])
                 .unwrap()
                 .run,
             Some(mac)
@@ -1492,7 +1497,7 @@ mod tests {
         let p = ProjectId("p".into());
         devices.set_available(&mac, true, at(1)).unwrap();
         let place = |list: &HostCapacityList, host: Option<&WorkHostChoice>, prefer: &[HostId]| {
-            devices.place(Some(&p), AskedBy::Bot(host), list, prefer)
+            devices.place(Some(&p), AskedBy::Bot(host), list, prefer, &[])
         };
 
         // 空いていれば、これまでどおり印の立った端末を先に選ぶ。
