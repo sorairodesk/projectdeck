@@ -708,10 +708,12 @@ pub(super) fn tracks_from_works(
         }
     }
     let mut changed: Vec<usize> = Vec::new();
+    let stored: HashMap<&WorkRef, &WorkSummary> =
+        state.works.iter().map(|work| (&work.work, work)).collect();
 
     for work in works {
         let Some(pr) = pr_of(work) else { continue };
-        let before = state.works.iter().find(|w| w.work == work.work);
+        let before = stored.get(&work.work).copied();
         if before.and_then(pr_of).as_ref() == Some(&pr) || holders.contains_key(&pr) {
             continue;
         }
@@ -747,10 +749,8 @@ pub(super) fn tracks_from_works(
         // 戻さない）。取得が見送りの前に読んだ古い値でも戻さないよう、Issue の更新時刻が記録より新しく
         // ない取得では記録の作業も見る（ラベルを外すと更新時刻が進む）。
         if declined(work)
-            || state.works.iter().any(|stored| {
-                stored.work == work.work
-                    && declined(stored)
-                    && !newer(work.updated_at, stored.updated_at)
+            || stored.get(&work.work).is_some_and(|stored| {
+                declined(stored) && !newer(work.updated_at, stored.updated_at)
             })
         {
             continue;
@@ -1078,15 +1078,19 @@ fn proposer(track: &Track, works: &[WorkSummary]) -> Option<String> {
 /// 記録と同じなら、コメントも変わっていないので、記録の精査を使う。これで、読めなかっただけで記録を
 /// 消さない。GitHub の列が Idea でない作業はコメントを読まないので、更新時刻によらず記録を使う。
 pub(super) fn keep_known_triage(known: &[WorkSummary], works: &mut [WorkSummary]) {
+    let known: HashMap<&WorkRef, &WorkSummary> = known
+        .iter()
+        .filter(|stored| stored.triage.is_some())
+        .map(|stored| (&stored.work, stored))
+        .collect();
     for work in works.iter_mut().filter(|work| work.triage.is_none()) {
         // 取得元がコメントを読むのは GitHub の列が Idea の作業だけ。Deck の Track が Idea でも、看板の
         // Status がずれている作業ではコメントを読まないので、記録を残す（カードに出すかは Track の列で決める）。
         let unread = work.column != Column::Idea;
-        if let Some(stored) = known.iter().find(|stored| {
-            stored.work == work.work
-                && (unread || stored.updated_at == work.updated_at)
-                && stored.triage.is_some()
-        }) {
+        if let Some(stored) = known
+            .get(&work.work)
+            .filter(|stored| unread || stored.updated_at == work.updated_at)
+        {
             work.triage = stored.triage.clone();
         }
     }

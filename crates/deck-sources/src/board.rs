@@ -11,7 +11,9 @@ use deck_api::{Column, GitHubItem, IssueNumber, RepoRef, Timestamp};
 use serde::Deserialize;
 
 use crate::command::{SystemRunner, stderr_excerpt};
-use crate::github::{GraphQl, check_rate_limits, column_from_status, gh_json, gh_write_json};
+use crate::github::{
+    GraphQl, PageInfo, check_rate_limits, column_from_status, gh_json, gh_write_json, read_page,
+};
 use crate::{
     BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubBoard, ProjectCatalog, ProjectItem,
     SourceError,
@@ -61,8 +63,10 @@ struct ItemsProject {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Items {
     nodes: Vec<Node>,
+    page_info: PageInfo,
 }
 
 #[derive(Debug, Deserialize)]
@@ -474,25 +478,13 @@ impl<R: CommandRunner> BoardReader for GitHubBoards<R> {
     fn fetch_items(&self, board: &GitHubBoard) -> Result<Vec<ProjectItem>, SourceError> {
         let owner = format!("owner={}", board.owner);
         let number = format!("number={}", board.number);
-        let pages: Vec<GraphQl<ItemsData>> = self.gh(
-            &board.owner,
-            &[
-                "api",
-                "graphql",
-                "--paginate",
-                "--slurp",
-                "-f",
-                ITEMS_QUERY,
-                "-f",
-                &owner,
-                "-F",
-                &number,
-            ],
-        )?;
+        let args = ["-f", ITEMS_QUERY, "-f", &owner, "-F", &number];
+        let runner = self.accounts.runner(&self.runner, &board.owner);
         let mut items = Vec::new();
-        for page in pages {
-            let project = page
-                .data
+        let mut after = None;
+        loop {
+            let data: ItemsData = read_page(&runner, &args, after.as_deref())?;
+            let project = data
                 .repository_owner
                 .and_then(|owner| owner.project_v2)
                 .ok_or_else(|| {
@@ -521,8 +513,11 @@ impl<R: CommandRunner> BoardReader for GitHubBoards<R> {
                     updated_at: time(status_at.as_deref().unwrap_or(&node.updated_at))?,
                 });
             }
+            after = project.items.page_info.next(after.as_deref())?;
+            if after.is_none() {
+                return Ok(items);
+            }
         }
-        Ok(items)
     }
 
     fn poll_changes(&self, heads: &[(RepoRef, String)]) -> Result<bool, SourceError> {

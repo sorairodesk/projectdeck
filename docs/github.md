@@ -53,6 +53,13 @@ Idea の列の「まとめて判定」を押すと、AI が Idea をまとめて
 - **費用：** 同じファイルに残し、費用の台帳の企画の行と「Idea の判定 / モデル」の行に入ります（[observability.md](observability.md#費用の台帳229)）。
 - **API：** `GET /v2/idea-judgments?project=<企画のID>` が一覧と進み具合、`POST /v2/idea-judgments` が始める操作です。Duet や Muse は、窓口（MCP）の `read_idea_judgments` で同じ勧めを読めます（読むだけ。[bot-gateway.md](bot-gateway.md#窓口の道具)）。
 
+## Issue と PR の取得（`deck-sources/src/github.rs`・`github/listing.rs`）
+
+- **全件を読むのは起動のあとの1回だけ：** 更新の新しい順に、100 件ずつ最後まで読んで覚えます。件数の上限はありません。次からは、前に読み終えた所までの、変わった分だけを読みます。
+- **読み直し：** ラベルの名前の変更など、更新時刻が動かない変化も入るように、1時間ごとに全件を 10 ページずつ読み直します。
+- **一部しか読めないとき：** 今の値を読めた分だけを出し、取得元の状態に失敗のわけを出します。読めなかった作業は、前回の値のまま残します（消えたとはみなしません）。全件の途中で止まったら、次の回は続きから読みます。PR を起動のあとに1度も最後まで読めていない間は、どの Issue の PR かが決まらないので、そのリポジトリの作業は前回のままです。
+- **利用枠：** Issue と PR は 100 件で GraphQL の約1点です。GitHub Projects は変わった分だけを読めないので、項目が多いほど読む間を空け、1つの読み取りにつき1時間に 600 点ほどまでにします（1500 項目で約 90 秒、1万項目で約 10 分）。その間に GitHub の画面で変えた Status や、足した項目は、遅れて届きます。
+
 ## GitHub Projects との同期（`service/board_sync.rs`）
 
 - **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue だけ Done で始まります。
