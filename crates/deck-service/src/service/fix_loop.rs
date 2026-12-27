@@ -694,13 +694,14 @@ impl Service {
     /// ロックを持たずに呼ぶ。
     pub(super) fn sweep_fix_loops(&self, state: &StoredState, now: Timestamp) {
         let prs = open_work_prs(state);
-        let paused = prs_of_removed(state, &self.unused_projects(state));
+        let unused = self.unused_projects(state);
+        let paused = prs_of_removed(state, &unused);
         let reads_checks = self.reads_checks();
         let secs = now.unix_secs();
         let mut close: Vec<String> = Vec::new();
         let mut reopen: Vec<GitHubItem> = Vec::new();
         let mut reread: Vec<(GitHubItem, String)> = Vec::new();
-        let guarded = self.guarded_prs(state, prs.values().map(|pr| &pr.item));
+        let guarded = self.guarded_prs(state, prs.values().map(|pr| &pr.item), &unused);
         // 採用の記録は保存から読むので、直しの記録のある PR だけを見る。
         let recorded: Vec<&GitHubItem> = {
             let memory = lock(&self.pr_notices);
@@ -709,7 +710,7 @@ impl Service {
                 .filter(|(key, _)| memory.loops().contains_key(*key));
             recorded.map(|(_, pr)| &pr.item).collect()
         };
-        let waiting = self.waiting_prs(state, recorded.into_iter());
+        let waiting = self.waiting_prs(state, recorded.into_iter(), &unused);
         let mut rerun: Vec<(GitHubItem, String)> = Vec::new();
         {
             let mut memory = lock(&self.pr_notices);
@@ -732,7 +733,9 @@ impl Service {
                 };
                 if reset {
                     if let Some(record) = memory.loops_mut().remove(&key) {
-                        memory.forget_not_run(&key, &record);
+                        if let Some(pr) = pr {
+                            memory.forget_not_run(state, &pr.item, &record);
+                        }
                         close.extend(record.stop.and_then(|s| s.attention));
                     }
                     continue;
@@ -799,10 +802,9 @@ impl Service {
             let Some(record) = memory.loops_mut().get_mut(&key) else {
                 continue;
             };
-            let told = record.clone();
             record.not_run = None;
             record.not_run_at = None;
-            memory.forget_not_run(&key, &told);
+            memory.forget_prefix(&format!("ci-failed:{key}:{head}"));
         }
         for (pr, head) in reread {
             let Some(results) = self.check_results(&pr, &head).filter(|r| !r.pending) else {
@@ -909,7 +911,7 @@ impl Service {
             && !results.not_run.is_empty()
         {
             let mut memory = lock(&self.pr_notices);
-            memory.forget_older_not_run(&key, head);
+            memory.forget_older_not_run(state, pr, head);
             let record = memory.loops_mut().entry(key).or_default();
             record.not_run = Some(head.to_owned());
             let at = *record.not_run_at.get_or_insert(now.unix_secs());
@@ -920,7 +922,7 @@ impl Service {
         let failed = results.clone().and_then(CheckResults::settled);
         let (step, shown, endings) = {
             let mut memory = lock(&self.pr_notices);
-            memory.forget_older_not_run(&key, head);
+            memory.forget_older_not_run(state, pr, head);
             let record = memory.loops_mut().entry(key).or_default();
             let step = record.on_failure(head, failed, now.unix_secs(), &settings);
             if let Some(results) = results.filter(|_| step != Step::Quiet) {
@@ -956,14 +958,14 @@ impl Service {
 
     /// CI が通った head。前に失敗を知らせていれば記録を捨てて `true`（「CI が通りました」を送る）。
     /// 止めていたなら判断待ちを失効させる。ロックを持たずに呼ぶ。
-    pub(super) fn fix_passed(&self, pr: &GitHubItem, now: Timestamp) -> bool {
+    pub(super) fn fix_passed(&self, state: &StoredState, pr: &GitHubItem, now: Timestamp) -> bool {
         let record = {
             let key = repo_key(pr);
             let mut memory = lock(&self.pr_notices);
             let Some(record) = memory.loops_mut().remove(&key) else {
                 return false;
             };
-            memory.forget_not_run(&key, &record);
+            memory.forget_not_run(state, pr, &record);
             record
         };
         if let Some(attention) = record.stop.as_ref().and_then(|s| s.attention.as_ref()) {
@@ -974,7 +976,7 @@ impl Service {
 
     /// CI が通ったが、失敗が続いて Track を止めているので、まだ知らせられない。数え直して、止めた判断待ちは今
     /// 失効させ、知らせることだけを残す（#1593）。ロックを持たずに呼ぶ。
-    pub(super) fn fix_passed_unsaid(&self, pr: &GitHubItem, now: Timestamp) {
+    pub(super) fn fix_passed_unsaid(&self, state: &StoredState, pr: &GitHubItem, now: Timestamp) {
         let stop = {
             let key = repo_key(pr);
             let mut memory = lock(&self.pr_notices);
@@ -983,7 +985,7 @@ impl Service {
             };
             let old = std::mem::take(record);
             record.passed = old.passed || old.rounds > 0;
-            memory.forget_not_run(&key, &old);
+            memory.forget_not_run(state, pr, &old);
             old.stop
         };
         if let Some(attention) = stop.as_ref().and_then(|s| s.attention.as_ref()) {

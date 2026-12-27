@@ -3272,6 +3272,33 @@ async fn a_head_that_did_not_run_can_be_told_again() {
     assert_eq!(round("1111111aaa", CiState::Failed, false), (3, 1));
 }
 
+/// 同じ PR を持つ2つの作業の値がずれて、どちらの head も走らなかったままでも、知らせは head ごとに1回だけ（#1979）。
+#[tokio::test]
+async fn works_that_disagree_on_the_head_do_not_repeat_the_notice() {
+    for other_ci in [CiState::Failed, CiState::Passed] {
+        let checks = ScriptedChecks::default();
+        checks.0.lock().unwrap().not_run = vec!["test".into()];
+        let (h, session, mut work) =
+            fix_loop_harness(Default::default(), Some(Arc::new(checks))).await;
+        let mut other = work_summary(2, Column::InProgress);
+        other.pr = Some(PrRef {
+            head_sha: Some("2222222aaa".into()),
+            ci: Some(other_ci),
+            ..pr(PrState::Draft)
+        });
+        h.emit(vec![DeckEvent::WorkUpdated(other)]);
+        for _ in 0..8 {
+            h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+            h.advance(301);
+            ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        }
+        let told = h.sent().into_iter();
+        let told = told.filter(|(_, text)| text.contains("走らなかった検査があります"));
+        let expected = if other_ci == CiState::Failed { 2 } else { 1 };
+        assert_eq!(told.count(), expected, "{other_ci:?}");
+    }
+}
+
 /// 渡る前に会話が終わって企画の bot に知らせ直すときも、時間切れと、走らなかったことが分かる（#1346・#1979）。
 #[tokio::test]
 async fn how_checks_ended_is_told_again_when_the_session_ends_first() {
