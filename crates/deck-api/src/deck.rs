@@ -248,6 +248,22 @@ pub struct StateSnapshot {
     #[typeshare(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex: Option<CodexView>,
+    /// 設定のファイルから消したか、ほかの企画に替わったので、作業を始めない企画（#2220）。画面から外した企画は
+    /// [`ProjectSummary::active`] で分かるので入れない。出来事では届かないので、`said` と同じく全体を取り直したときに
+    /// 変わる。Swift の型には書き出さない（アプリはまだ使わない）。
+    #[typeshare(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_projects: Vec<IdleProject>,
+}
+
+/// 記録は残っているが、今は使っていない企画。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdleProject {
+    pub project: ProjectId,
+    /// 使っていないわけと、戻し方（画面に出せる文）。
+    pub reason: String,
+    /// 企画を足す画面で足し直せるか。ほかの企画に替わったのなら、足せないので `false`。
+    pub can_add_again: bool,
 }
 
 /// 設定で Codex を入れたか、前の Codex が残っているかもしれない Deck だけが返す。

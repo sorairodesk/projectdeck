@@ -1455,6 +1455,62 @@ async fn a_page_of_a_removed_project_is_a_stranger_until_the_project_is_back() {
     assert!(matches!(sent.delivery, NoteDelivery::Sent(_)));
 }
 
+/// 企画の画面から来た要求は、本文を待つ間に企画を外していれば、bot も Issue も動かさない。トークンを設定していない Deck でも
+/// 同じ。Deck の画面からの送り直しは通る（#2394）。
+#[tokio::test]
+async fn a_request_waiting_for_its_body_is_refused_once_the_project_is_removed() {
+    let app = "http://app.example:3000";
+    let calls = PickCalls { app: app.into() };
+    let kinds = ["upload", "create", "resend", "issue", "from_deck"];
+    for (kind, guarded) in kinds.iter().flat_map(|k| [(*k, true), (*k, false)]) {
+        let h = pick_harness().await;
+        let pages = pick_mod(true, vec![url_page(app, "/")]);
+        let _: ProjectMod = read(h.set_pick_mod("p", &pages).await).await;
+        h.advance(120);
+        let dir = tempfile::tempdir().unwrap();
+        register_p_as(&h, dir.path(), None);
+        if guarded {
+            h.service
+                .enable_api_token(deck_service::ApiToken::new(&api_token()).unwrap())
+                .unwrap();
+        }
+        h.runtime.0.lock().unwrap().fake.fail_start = true;
+        let note: UiNote = read(h.raw(calls.create_on_app("a")).await).await;
+        h.runtime.0.lock().unwrap().fake.fail_start = false;
+        let request = match kind {
+            "upload" => calls.upload("p", "u", app),
+            "create" => calls.create_on_app("b"),
+            "resend" => calls.resend(&note.id.0, "r", app),
+            "issue" => calls.issue(&note.id.0, "i", app),
+            _ => {
+                let path = format!("/v2/ui-notes/{}/resend", note.id.0);
+                let body = serde_json::to_vec(&resend("r")).unwrap();
+                with_token(pick_post(&path, None, "application/json", body))
+            }
+        };
+        let launched = h.launched().len();
+        // 認証のあと、本文を読み始めたところで企画を外す。
+        let (head, body) = request.into_parts();
+        let body = bytes(Response::new(body)).await;
+        let service = h.service.clone();
+        let late = std::iter::once_with(move || {
+            let id = ProjectId("p".into());
+            service.remove_project(RemoveProjectRequest { id }).unwrap();
+            Ok::<_, std::io::Error>(body)
+        });
+        let body = Body::from_stream(tokio_stream::iter(late));
+        let response = h.raw(Request::from_parts(head, body)).await;
+        let status = response.status();
+        let moved = h.launched().len() - launched + h.github.state().issues.len();
+        if kind == "from_deck" {
+            assert_eq!((status, moved), (StatusCode::OK, 1), "{kind} {guarded}");
+        } else {
+            assert!(status.is_client_error(), "{kind} {guarded}: {status}");
+            assert_eq!(moved, 0, "{kind} {guarded}");
+        }
+    }
+}
+
 /// 設定のファイルから消した企画の mod も、DB に残っていても効かない（#2166）。
 #[tokio::test]
 async fn a_page_of_a_project_gone_from_the_config_is_a_stranger() {

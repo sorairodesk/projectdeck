@@ -109,6 +109,7 @@ pub fn cases() -> Vec<Case> {
                 // 見る）。値を入れると、読んで書き戻す Swift の試験が落ちる。
                 steps: Vec::new(),
                 limit_waits: Vec::new(),
+                idle_projects: Vec::new(),
                 codex: None,
             },
         ),

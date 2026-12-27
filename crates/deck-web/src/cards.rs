@@ -15,6 +15,7 @@ use deck_api::{
 };
 
 use crate::chat;
+use crate::deck::is_active;
 use crate::kind::kind_labels;
 use crate::markdown::safe_href;
 use crate::pulse::Pulse;
@@ -1096,7 +1097,7 @@ fn card(
         kinds: kind_labels(project),
         hue: project_hue(project),
         pinned: pinned(&project.id),
-        active: project.active,
+        active: is_active(snapshot, project),
         works,
         prs,
         attention: u32::try_from(attention).unwrap_or(u32::MAX),
@@ -1132,7 +1133,7 @@ pub fn board_except(snapshot: &StateSnapshot, hidden: Hidden, pinned: Pinned) ->
     let mut board = Board::default();
     for project in &snapshot.projects {
         let card = card(snapshot, project, hidden, pinned);
-        if project.active {
+        if card.active {
             board.active.push(card);
         } else {
             board.inactive.push(card);
@@ -2102,6 +2103,7 @@ mod tests {
             said: vec![],
             steps: vec![],
             limit_waits: vec![],
+            idle_projects: vec![],
             codex: None,
         }
     }
@@ -2204,6 +2206,29 @@ mod tests {
         assert!(board.active[0].active);
         assert!(!board.inactive[0].active);
         assert!(board.active.iter().all(|c| !c.pinned));
+    }
+
+    /// 設定のファイルから消えた企画は、Active のままでも、使っている企画と分けて並べる（#2220）。
+    #[test]
+    fn a_project_gone_from_the_config_is_listed_as_inactive() {
+        let mut state = snapshot(
+            vec![
+                project("a", "あお", true, None),
+                project("gone", "そら", true, None),
+            ],
+            vec![],
+            vec![],
+        );
+        state.idle_projects = vec![deck_api::IdleProject {
+            project: ProjectId("gone".into()),
+            reason: "設定のファイルから消えています。".into(),
+            can_add_again: true,
+        }];
+        let board = board(&state);
+        let ids = |cards: &[ProjectCard]| cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&board.active), ["a"]);
+        assert_eq!(ids(&board.inactive), ["gone"]);
+        assert!(!board.inactive[0].active);
     }
 
     #[test]

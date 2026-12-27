@@ -81,6 +81,40 @@ async fn a_fixed_file_brings_the_projects_back_without_a_restart() {
     assert_eq!(starts_of(&again), 1);
 }
 
+/// 1件だけ読めないときも、待っていた自動の開始は、直すと起動し直さなくても始まる。前から使っている企画は、その間も動く
+/// （#2394）。
+#[tokio::test]
+async fn a_fixed_entry_brings_its_project_back_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = startable(dir.path());
+    first.added("app", "me/app").await;
+    first.bot("app").await;
+    first.refactor_in_todo().await;
+    drop(first);
+    let path = dir.path().join(FILE);
+    let good = fs::read_to_string(&path).unwrap();
+    let mut bad: Value = serde_json::from_str(&good).unwrap();
+    bad["projects"][0]["added_at"] = json!("きのう");
+    fs::write(&path, bad.to_string()).unwrap();
+    let again = startable(dir.path());
+    assert!(again.list().await.unreadable.is_none());
+    let target = BindingTarget::Track(again.track("app", 1).await.id);
+    let refused = again.start(target, "by-hand").await;
+    let refused = error(refused, ApiErrorKind::Conflict).await.message;
+    assert!(refused.contains("読めない"), "{refused}");
+    // 直っていないファイルを何度読んでも、変わらない。
+    for _ in 0..2 {
+        again.h.service.poll_works().unwrap();
+        again.h.service.start_ready_tracks().unwrap();
+    }
+    assert_eq!((starts_of(&again), tried(&again).await), (0, None));
+    assert_eq!(idle(&again).await, []);
+    fs::write(&path, good).unwrap();
+    again.h.service.poll_works().unwrap();
+    again.h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts_of(&again), 1);
+}
+
 /// 設定のファイルが別の ID で同じリポジトリを持つと、画面から足した企画の作業は始めない。人が始めても断る。
 #[tokio::test]
 async fn a_project_shadowed_by_the_config_is_left_alone() {
@@ -106,7 +140,87 @@ async fn a_project_shadowed_by_the_config_is_left_alone() {
     let target = BindingTarget::Track(again.track("app", 1).await.id);
     let refused = again.start(target, "by-hand").await;
     let refused = error(refused, ApiErrorKind::Conflict).await.message;
-    assert!(refused.contains("設定のファイルにも"), "{refused}");
+    assert!(refused.contains("使っていない"), "{refused}");
+    // わけには、勝った企画と、記録を続ける方法が出る。
+    for text in [refused, idle(&again).await.remove(0).1] {
+        assert!(text.contains("「other」"), "{text}");
+    }
+    // 同じリポジトリが設定にあるので、画面では足し直せない。
+    assert!(!again.state().await.idle_projects[0].can_add_again);
+}
+
+/// 画面に「使っていない」と出す企画と、そのわけ。
+async fn idle(deck: &Deck) -> Vec<(String, String)> {
+    let idle = deck.state().await.idle_projects.into_iter();
+    idle.map(|idle| (idle.project.0, idle.reason)).collect()
+}
+
+/// 設定のファイルから消した企画は、作業を始めず、画面に戻し方を出す。設定に戻して起動し直すと、待っていた Track が
+/// 始まる（#2220）。
+#[tokio::test]
+async fn a_project_gone_from_the_config_waits_until_it_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |config| {
+        let cloned = vec!["o/r", "me/app"];
+        let setup = Setup {
+            config,
+            cloned,
+            ..Setup::default()
+        };
+        deck_with(dir.path(), setup)
+    };
+    let first = open(vec![("p", "o/r")]);
+    first.added("app", "me/app").await;
+    first.bot("app").await;
+    first.refactor_in_todo().await;
+    assert_eq!(idle(&first).await, []);
+    drop(first);
+    // どちらのファイルにもない形にする。設定のファイルから消したときと同じ。
+    fs::remove_file(dir.path().join(FILE)).unwrap();
+
+    let gone = open(vec![("p", "o/r")]);
+    for _ in 0..3 {
+        gone.h.advance(300);
+        gone.round();
+    }
+    assert_eq!((starts_of(&gone), tried(&gone).await), (0, None));
+    let target = BindingTarget::Track(gone.track("app", 1).await.id);
+    let refused = gone.start(target, "by-hand").await;
+    let refused = error(refused, ApiErrorKind::Conflict).await.message;
+    assert!(refused.contains("設定のファイルにないので"), "{refused}");
+    let shown = idle(&gone).await;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].0, "app");
+    assert!(gone.state().await.idle_projects[0].can_add_again);
+    assert!(
+        shown[0].1.contains("設定のファイルから消えています"),
+        "{shown:?}"
+    );
+    drop(gone);
+
+    let back = open(vec![("p", "o/r"), ("app", "me/app")]);
+    assert_eq!(idle(&back).await, []);
+    back.h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts_of(&back), 1);
+}
+
+/// `projects.json` を読めないときは、画面から足した企画を「設定から消えた」と言わない。外した企画も言わない。
+#[tokio::test]
+async fn only_known_projects_are_called_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = startable(dir.path());
+    first.added("app", "me/app").await;
+    first.added("out", "me/out").await;
+    first.fetch();
+    first.removed("out").await;
+    assert_eq!(idle(&first).await, []);
+    drop(first);
+    let text = break_file(dir.path());
+    let again = startable(dir.path());
+    assert_eq!(idle(&again).await, []);
+    fs::write(dir.path().join(FILE), text).unwrap();
+    again.h.service.poll_works().unwrap();
+    assert_eq!(idle(&again).await, []);
 }
 
 /// 順番を待つ bot の頼みは、読めない間は何度断られてもやめず、直すと始まる。
@@ -358,56 +472,171 @@ async fn a_refresh_also_follows_the_fixed_file() {
     assert_eq!(active, (true, false));
 }
 
-/// ファイルを読めない間に終わった作業の知らせは、ためておいて、直ったら企画の bot に渡す。外した企画のものなら捨てる。
+/// 読めない範囲。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Broken {
+    /// ファイル全体。
+    File,
+    /// 企画 `app` の件だけ。
+    Entry,
+    /// 企画 `app` の件だけで、ID もない。
+    Nameless,
+}
+
+/// 直したあとの企画 `app`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fixed {
+    Back,
+    Removed,
+    /// どちらのファイルにもない。あとで設定のファイルに書いて戻す。
+    Gone,
+}
+
+/// ためている間の Deck。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Restart {
+    Stays,
+    Stopped,
+    Killed,
+}
+
+/// ファイルか件を読めない間に終わった作業の知らせは、ためておいて、直ったら、起動し直さなくても企画の bot に渡す。外した
+/// 企画のものなら捨て、設定から消えた企画のものなら、設定に戻すまで待つ。ためている間に Deck を起動し直しても、落ちても
+/// 同じ（#2220・#2394）。
 #[tokio::test]
 async fn results_wait_for_the_bot_until_the_file_is_fixed() {
-    for removed in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let first = startable(dir.path());
-        first.added("app", "me/app").await;
-        first.fetch();
-        first.bot("app").await;
-        let bot = mcp_router(first.h.service.clone());
-        let works = || vec![with_pr(work("app", "me/app", 1), "head", CiState::Passed)];
-        first.load(works());
-        let track = first.track("app", 1).await.id;
-        first.put_in(&track, Column::Todo, "todo").await;
-        let ask = json!({"track": track, "prompt": "実装して"});
-        let (failed, text) = tool(&bot, "project-app", "start_track_session", ask).await;
-        assert!(!failed, "{text}");
-        let started: Value = serde_json::from_str(&text).unwrap();
-        let session = SessionId(started["session"].as_str().unwrap().into());
-        first.h.advance(61);
-        first.put_in(&track, Column::InProgress, "working").await;
-        drop((bot, first));
-        let mut saved: Value = serde_json::from_str(&break_file(dir.path())).unwrap();
-
-        let again = startable(dir.path());
-        again.put(&session, SessionState::Working, None, None);
-        again.h.service.tick_coordinators();
-        again.h.emit(vec![finished(&session, "t", true)]);
-        again.put(&session, SessionState::Idle, None, None);
-        let told = || {
-            let said = again.said();
-            let failures = said.iter().filter(|t| t.contains("失敗しました"));
-            failures.count()
-        };
-        for _ in 0..4 {
-            again.h.advance(120);
-            again.h.service.tick_coordinators();
+    for broken in [Broken::File, Broken::Entry, Broken::Nameless] {
+        for fixed in [Fixed::Back, Fixed::Removed, Fixed::Gone] {
+            for restart in [Restart::Stays, Restart::Stopped, Restart::Killed] {
+                // 起動し直したあとの道は、どこを読めなくても同じ。
+                if broken == Broken::File || restart == Restart::Stays {
+                    results_wait(broken, fixed, restart).await;
+                }
+            }
         }
-        assert_eq!(told(), 0);
-        if removed {
-            saved["projects"][0]["removed_at"] = json!("2026-12-22T07:00:00Z");
-        }
-        fs::write(dir.path().join(FILE), saved.to_string()).unwrap();
-        again.h.service.poll_works().unwrap();
-        for _ in 0..4 {
-            again.h.advance(120);
-            again.h.service.tick_coordinators();
-        }
-        assert_eq!(told(), usize::from(!removed));
     }
+}
+
+async fn results_wait(broken: Broken, fixed: Fixed, restart: Restart) {
+    let case = format!("{broken:?} {fixed:?} {restart:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let first = startable(dir.path());
+    first.added("app", "me/app").await;
+    first.fetch();
+    first.bot("app").await;
+    let bot = mcp_router(first.h.service.clone());
+    let works = || vec![with_pr(work("app", "me/app", 1), "head", CiState::Passed)];
+    first.load(works());
+    let track = first.track("app", 1).await.id;
+    first.put_in(&track, Column::Todo, "todo").await;
+    let ask = json!({"track": track, "prompt": "実装して"});
+    let (failed, text) = tool(&bot, "project-app", "start_track_session", ask).await;
+    assert!(!failed, "{text}");
+    let started: Value = serde_json::from_str(&text).unwrap();
+    let session = SessionId(started["session"].as_str().unwrap().into());
+    first.h.advance(61);
+    first.put_in(&track, Column::InProgress, "working").await;
+    drop((bot, first));
+    let path = dir.path().join(FILE);
+    let mut saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    if broken == Broken::File {
+        break_file(dir.path());
+    } else {
+        let mut bad = saved.clone();
+        bad["projects"][0]["repos"] = json!("me/app");
+        if broken == Broken::Nameless {
+            bad["projects"][0]["id"] = json!(null);
+        }
+        fs::write(&path, bad.to_string()).unwrap();
+    }
+
+    let mut again = startable(dir.path());
+    assert_eq!(idle(&again).await, []);
+    again.put(&session, SessionState::Working, None, None);
+    again.h.service.tick_coordinators();
+    again.h.emit(vec![finished(&session, "t", true)]);
+    again.put(&session, SessionState::Idle, None, None);
+    let told = |deck: &Deck| {
+        for _ in 0..4 {
+            deck.h.advance(120);
+            deck.h.service.tick_coordinators();
+        }
+        heard(deck, "失敗しました")
+    };
+    assert_eq!(told(&again), 0, "{case}");
+    assert_eq!(hold(&again).await, Some(WaitHold::ProjectIdle), "{case}");
+    if restart != Restart::Stays {
+        if restart == Restart::Stopped {
+            again.h.service.shutdown();
+        }
+        drop(again);
+        again = startable(dir.path());
+        assert_eq!(told(&again), 0, "{case}");
+    }
+    // ファイルがなくなっただけでは、直ったと見なさない。
+    fs::remove_file(&path).unwrap();
+    again.h.service.poll_works().unwrap();
+    assert_eq!(told(&again), 0, "{case}");
+    assert_eq!(idle(&again).await, [], "{case}");
+    match fixed {
+        Fixed::Back => {}
+        Fixed::Removed => saved["projects"][0]["removed_at"] = json!("2026-12-22T07:00:00Z"),
+        Fixed::Gone => saved["projects"] = json!([]),
+    }
+    fs::write(&path, saved.to_string()).unwrap();
+    again.h.service.poll_works().unwrap();
+    assert_eq!(told(&again), usize::from(fixed == Fixed::Back), "{case}");
+    assert!(again.list().await.unused.is_empty());
+    let left = (fixed == Fixed::Gone).then_some(WaitHold::ProjectIdle);
+    assert_eq!(hold(&again).await, left, "{case}");
+    if fixed == Fixed::Gone {
+        assert_eq!(idle(&again).await.len(), 1, "{case}");
+        drop(again);
+        again = startable(dir.path());
+        assert_eq!(told(&again), 0, "{case}");
+        drop(again);
+        let setup = Setup {
+            config: vec![("p", "o/r"), ("app", "me/app")],
+            cloned: vec!["o/r", "me/app"],
+            ..Setup::default()
+        };
+        assert_eq!(told(&deck_with(dir.path(), setup)), 1, "{case}");
+    }
+}
+
+/// 企画 `app` の bot への順番待ちが、渡せないわけ。
+async fn hold(deck: &Deck) -> Option<WaitHold> {
+    let path = "/v2/coordinators/project-app/queue";
+    let request = request(Who::Screen, "GET", path, Body::empty());
+    read::<QueuedMessageList>(deck.h.raw(request).await)
+        .await
+        .hold
+}
+
+/// 動いている間に読めなくなった件は、ほかの企画を足して一覧を合わせ直したときから待ち、直すと戻る。
+#[tokio::test]
+async fn an_entry_broken_while_running_waits_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = startable(dir.path());
+    deck.added("app", "me/app").await;
+    deck.bot("app").await;
+    deck.refactor_in_todo().await;
+    let path = dir.path().join(FILE);
+    let mut saved = deck.file().unwrap();
+    let repos = saved["projects"][0]["repos"].take();
+    fs::write(&path, saved.to_string()).unwrap();
+    deck.added("more", "me/more").await;
+    let target = BindingTarget::Track(deck.track("app", 1).await.id);
+    let refused = deck.start(target, "by-hand").await;
+    let refused = error(refused, ApiErrorKind::Conflict).await.message;
+    assert!(refused.contains("読めない"), "{refused}");
+    assert_eq!(idle(&deck).await, []);
+    let mut saved = deck.file().unwrap();
+    saved["projects"][0]["repos"] = repos;
+    fs::write(&path, saved.to_string()).unwrap();
+    deck.h.service.poll_works().unwrap();
+    deck.h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts_of(&deck), 1);
 }
 
 /// 設定のファイルが勝った企画の PR の知らせは、同じ Issue に前の企画の Track が残っていても届く。前の企画の会話には送らない。
@@ -479,9 +708,15 @@ fn heard(deck: &Deck, what: &str) -> usize {
         .count()
 }
 
-/// 読めない間も、利用者の答えは bot に届く。bot がターンの途中なら、終わってから渡す。
+/// 読めない間も、利用者の答えは bot に届く。bot がターンの途中なら、終わってから渡す。その前に Deck を起動し直しても届く。
 #[tokio::test]
 async fn answers_reach_the_bot_while_the_file_is_unreadable() {
+    for restarts in [false, true] {
+        answer_arrives(restarts).await;
+    }
+}
+
+async fn answer_arrives(restarts: bool) {
     let dir = tempfile::tempdir().unwrap();
     let first = startable(dir.path());
     first.added("app", "me/app").await;
@@ -493,7 +728,7 @@ async fn answers_reach_the_bot_while_the_file_is_unreadable() {
     assert!(!failed, "{text}");
     drop((bot, first));
     break_file(dir.path());
-    let again = startable(dir.path());
+    let mut again = startable(dir.path());
     let bot = say(&again, "はじめ").await;
     turn(&again, &bot, SessionState::Working);
     let ask = again.state().await.attention.remove(0).id;
@@ -502,6 +737,11 @@ async fn answers_reach_the_bot_while_the_file_is_unreadable() {
     let path = format!("/v2/attention/{ask}/answer");
     let _: AttentionItem = read(again.post(&path, &body).await).await;
     assert_eq!(heard(&again, "選んだもの: 乙"), 0);
+    if restarts {
+        again.h.service.shutdown();
+        drop(again);
+        again = startable(dir.path());
+    }
     turn(&again, &bot, SessionState::Idle);
     again.h.advance(61);
     again.h.service.tick_coordinators();

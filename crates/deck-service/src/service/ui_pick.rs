@@ -15,7 +15,7 @@ use deck_store::{PickImage, StoredState};
 
 use super::executor_guard::is_leaving;
 use super::tracks::track_session_ids;
-use super::{Service, agent_error, conflict, held_sessions, stored_project, upstream};
+use super::{Service, agent_error, api_error, conflict, held_sessions, stored_project, upstream};
 use crate::coordinator::{coordinator_id, dot_name};
 use crate::service::{internal, invalid, lock, not_found};
 
@@ -322,6 +322,22 @@ impl Service {
             && self.pick_origin_allowed(&note.project, origin)?)
     }
 
+    /// 企画の mod の画面から来た要求のオリジン `origin` を、今も許すか。通したのは本文を待つ前なので、その間に企画を外したか
+    /// mod を無効にしていれば断る（#2394）。Deck の画面からの要求は `None` で、何も見ない。
+    fn recheck_pick_origin(
+        &self,
+        origin: Option<&str>,
+        allowed: impl FnOnce(&str) -> Result<bool, ApiError>,
+    ) -> Result<(), ApiError> {
+        match origin {
+            Some(origin) if !allowed(origin)? => Err(api_error(
+                ApiErrorKind::Forbidden,
+                "この画面の企画は、今は使っていないか、画面の指定が変わっている",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// `GET /v2/ui-pick/context`。
     pub fn pick_context(&self, url: &str) -> Result<PickContext, ApiError> {
         match self.pick_owner(url)? {
@@ -440,6 +456,7 @@ impl Service {
         query: PickImageUploadQuery,
         content_type: &str,
         bytes: &[u8],
+        origin: Option<&str>,
     ) -> Result<PickImageRef, ApiError> {
         // 画像の展開は時間がかかるので、ロックを取る前に確かめる。
         let image = PickImage::check(content_type, bytes.to_vec())
@@ -449,6 +466,7 @@ impl Service {
         let content = (content_type, bytes.len(), hasher.finish());
         let print = Self::fingerprint(UiPickRoute::UploadPickImage, &project.0, &content);
         let _writes = lock(&self.runtime);
+        self.recheck_pick_origin(origin, |origin| self.pick_origin_allowed(project, origin))?;
         stored_project(&lock(&self.inner), project)?;
         let (uploaded, _) = self.once(&query.idempotency_key, print, || {
             let id = PickImageId(self.new_pick_id("pi", &query.idempotency_key));
@@ -504,8 +522,10 @@ impl Service {
         &self,
         id: &UiNoteId,
         request: ResendUiNoteRequest,
+        origin: Option<&str>,
     ) -> Result<UiNote, ApiError> {
         let mut runtime = lock(&self.runtime);
+        self.recheck_pick_origin(origin, |origin| self.pick_resend_origin_allowed(id, origin))?;
         let print = Self::fingerprint(UiPickRoute::ResendUiNote, &id.0, &request);
         let (_, duplicate) = self.once(&request.idempotency_key, print, || {
             let note = self.stored_ui_note(id)?;
@@ -526,6 +546,7 @@ impl Service {
         &self,
         id: &UiNoteId,
         request: CreateUiNoteIssueRequest,
+        origin: Option<&str>,
     ) -> Result<UiNote, ApiError> {
         let print = Self::fingerprint(UiPickRoute::CreateUiNoteIssue, &id.0, &request);
         self.once(&request.idempotency_key, print, || {
@@ -533,6 +554,7 @@ impl Service {
             Ok((note.id, Vec::new()))
         })?;
         let _one_at_a_time = NOTE_ISSUES.lock().unwrap_or_else(PoisonError::into_inner);
+        self.recheck_pick_origin(origin, |origin| self.pick_resend_origin_allowed(id, origin))?;
         let mut note = self.stored_ui_note(id)?;
         if note.issue.is_some() {
             return Ok(note);

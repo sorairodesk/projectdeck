@@ -1642,6 +1642,28 @@
       },
       "type": "object"
     },
+    "IdleProject": {
+      "description": "記録は残っているが、今は使っていない企画。",
+      "properties": {
+        "can_add_again": {
+          "description": "企画を足す画面で足し直せるか。ほかの企画に替わったのなら、足せないので `false`。",
+          "type": "boolean"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "reason": {
+          "description": "使っていないわけと、戻し方（画面に出せる文）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project",
+        "reason",
+        "can_add_again"
+      ],
+      "type": "object"
+    },
     "IssueNumber": {
       "description": "Issue の番号。",
       "format": "uint32",
@@ -3303,6 +3325,11 @@
           "const": "usage_limit",
           "description": "bot の利用枠が切れている（#1603）。枠が戻れば渡る。bot 宛ての知らせの順番待ちにだけ付く。",
           "type": "string"
+        },
+        {
+          "const": "project_idle",
+          "description": "企画を今使っていないか、`projects.json` を読めず使っているか分からない（#2394）。企画が戻れば渡る。bot 宛ての知らせの\n順番待ちにだけ付く。",
+          "type": "string"
         }
       ]
     },
@@ -3465,6 +3492,13 @@
       "description": "Idea を Issue にするときの設定が「自動」の企画。ない企画は「手動」。",
       "items": {
         "$ref": "#/$defs/IdeaIssueSetting"
+      },
+      "type": "array"
+    },
+    "idle_projects": {
+      "description": "設定のファイルから消したか、ほかの企画に替わったので、作業を始めない企画（#2220）。画面から外した企画は\n[`ProjectSummary::active`] で分かるので入れない。出来事では届かないので、`said` と同じく全体を取り直したときに\n変わる。Swift の型には書き出さない（アプリはまだ使わない）。",
+      "items": {
+        "$ref": "#/$defs/IdleProject"
       },
       "type": "array"
     },
