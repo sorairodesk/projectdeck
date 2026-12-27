@@ -475,6 +475,29 @@ pub(super) fn current_session(
         .transpose()
 }
 
+/// [`crate::DeckStore::session_start`]。同じ時点の内容を読むように、1つの文で聞く。
+pub(super) fn session_start(
+    c: &Connection,
+    id: &SessionId,
+) -> Result<crate::SessionStart, StoreError> {
+    one(
+        c,
+        "SELECT (SELECT v.role FROM sessions s JOIN session_versions v ON v.rev = s.rev
+                 WHERE s.id = ?1) AS role,
+                EXISTS (SELECT 1 FROM tracks t JOIN track_versions v ON v.rev = t.rev
+                        WHERE v.archived_at IS NULL AND v.auto_start
+                          AND v.auto_started_at IS NOT NULL
+                          AND v.auto_started_session = ?1) AS auto_started",
+        [&id.0],
+        |row| {
+            Ok(crate::SessionStart {
+                role: parse_opt(row.get("role")?)?,
+                auto_started: row.get("auto_started")?,
+            })
+        },
+    )
+}
+
 pub(super) fn binding(row: &Row<'_>) -> Result<WorkBinding, StoreError> {
     let kind: String = row.get("target_kind")?;
     let project = ProjectId(row.get("project")?);

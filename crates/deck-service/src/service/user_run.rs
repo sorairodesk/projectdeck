@@ -11,7 +11,6 @@ use deck_api::{ApiError, QueuedMessageId, RepoRef, SessionId, SessionRole};
 use deck_store::{BotTable, QueueTarget, StoreError};
 
 use super::bot_control::gate::BotGate;
-use super::dot_workers::auto_started;
 use super::restart_permission::SessionOrigin;
 use super::{Service, internal, lock};
 
@@ -66,13 +65,9 @@ impl Service {
             if assigned {
                 return Ok(false);
             }
-            // 保存先の全部を読むので、最後に見る。
-            let state = lock(&self.inner).store.state()?;
-            let dot = state
-                .sessions
-                .iter()
-                .any(|s| &s.id == id && s.role == Some(SessionRole::Coordinator));
-            Ok(!dot && !auto_started(&state, id))
+            // 枠の順番待ちが定期に何度も聞くので、保存先の全部（`state()`）は読まない（#1809）。
+            let start = lock(&self.inner).store.session_start(id)?;
+            Ok(start.role != Some(SessionRole::Coordinator) && !start.auto_started)
         };
         read().unwrap_or_else(|error| {
             eprintln!("deck-service: {id} が bot の会話かを読めない: {error}");
@@ -157,5 +152,34 @@ impl Service {
         {
             runtime.note_person_waits(session, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::DeckEvent;
+
+    use super::*;
+    use crate::service::checkpoints::tests::{service, work_session};
+
+    /// 統括 bot の会話は、起動元の行も担当もなくても、停止中に利用者の会話として起こさない（#1809）。
+    #[test]
+    fn a_coordinator_session_is_not_the_users_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = service(home.path());
+        let id = work_session(&service, folder.path());
+        assert!(service.user_may_run(&id));
+        let mut session = service.owned_session(&id).unwrap();
+        session.role = Some(SessionRole::Coordinator);
+        let now = service.clock.now();
+        service
+            .record(
+                &mut lock(&service.inner),
+                now,
+                DeckEvent::SessionUpdated(session),
+            )
+            .unwrap();
+        assert!(!service.user_may_run(&id));
     }
 }
