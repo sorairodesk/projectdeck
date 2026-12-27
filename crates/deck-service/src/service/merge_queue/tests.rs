@@ -187,6 +187,8 @@ struct Harness {
     external: Arc<Mutex<HashSet<u32>>>,
     /// 判断待ちを開く保存を失敗させる。
     fail_attention: Arc<std::sync::atomic::AtomicBool>,
+    /// 順番待ちの行の書き込みを失敗させる（#1624）。
+    fail_queue: Arc<std::sync::atomic::AtomicBool>,
     _home: tempfile::TempDir,
 }
 
@@ -216,6 +218,7 @@ fn harness_full(
     let issues = TestIssues::default();
     let store = MemoryStore::default();
     let fail_attention = store.fail_attention_opens.clone();
+    let fail_queue = store.fail_queue_writes.clone();
     let service = Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(FakeAgentRuntime::default()),
@@ -319,6 +322,7 @@ fn harness_full(
         keys: Mutex::new(0),
         external,
         fail_attention,
+        fail_queue,
         _home: home,
     }
 }

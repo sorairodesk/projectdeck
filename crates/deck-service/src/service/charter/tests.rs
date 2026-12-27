@@ -376,7 +376,7 @@ fn risks() -> [Option<RiskTier>; 4] {
 }
 
 /// 通るのは、見る設定が全部の企画で「自動」のときと、「使っていいよ」の間に作業を始めるときだけ。両方なら設定の方を
-/// 根拠にする。採用していない作業は、どれでも聞く。
+/// 根拠にする。採用していない作業を始めるのと、採用を取り消した作業に送るのは、どれでも聞く。
 #[test]
 fn what_passes_names_the_rule_that_let_it() {
     let one = [ProjectId("p".into())];
@@ -411,10 +411,16 @@ fn what_passes_names_the_rule_that_let_it() {
                             Gate::Enqueue { auto } => auto,
                             Gate::Always => false,
                         };
-                        for go_ahead in [false, true] {
+                        let sends = matches!(write, DotWrite::SendMessage { .. });
+                        for (go_ahead, withdrawn) in
+                            [(false, false), (true, false), (false, true), (true, true)]
+                        {
                             let starts = matches!(gate, Gate::Kind(DotWriteKind::StartSession));
+                            let passes = by_setting || (go_ahead && starts && projects.is_some());
                             let expected = if unadopted {
                                 Verdict::AskToAdopt
+                            } else if sends && withdrawn && passes {
+                                Verdict::AskToGoOn
                             } else if by_setting && matches!(gate, Gate::Enqueue { .. }) {
                                 Verdict::Pass(ActBasis::DotEnqueue)
                             } else if by_setting {
@@ -424,10 +430,11 @@ fn what_passes_names_the_rule_that_let_it() {
                             } else {
                                 Verdict::Ask
                             };
-                            let found = judge(write, gate, projects, &state, || go_ahead);
+                            let found =
+                                judge(write, gate, projects, &state, || go_ahead, |_| withdrawn);
                             assert_eq!(
                                 found, expected,
-                                "{write:?} / Track {place:?} / {gate:?} / 企画 {projects:?} / 使っていいよ {go_ahead} / {:?} / {:?}",
+                                "{write:?} / Track {place:?} / {gate:?} / 企画 {projects:?} / 使っていいよ {go_ahead} / 取り消し {withdrawn} / {:?} / {:?}",
                                 state.dot_approvals, state.idea_issue_settings,
                             );
                             seen.insert(format!("{found:?}"));
@@ -437,7 +444,7 @@ fn what_passes_names_the_rule_that_let_it() {
             }
         }
     }
-    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(seen.len(), 6, "{seen:?}");
 }
 
 /// 種類の名前が、保存する形（`op`）とずれない。

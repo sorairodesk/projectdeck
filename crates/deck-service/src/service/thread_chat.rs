@@ -105,12 +105,13 @@ impl Service {
                     (session, text)
                 }
             };
-            let outcome = match person {
+            let sent = match person {
                 true => runtime.send_by_person(&session, &text, false),
                 false => runtime.send(&session, &text),
             }
-            .map_err(agent_error)?;
-            self.mark_attachments_sent(&prepared);
+            .map_err(agent_error);
+            self.mark_handed_attachments(&prepared, &sent);
+            let outcome = sent?;
             self.pump_locked(runtime.as_mut());
             Ok((ThreadSendOutcome { session, outcome }, Vec::new()))
         })?;
@@ -176,6 +177,8 @@ impl Service {
             ChannelRef::Project(id) => BindingTarget::Project(id.clone()),
             ChannelRef::Track(id) => BindingTarget::Track(id.clone()),
         };
+        // しまった Track からは企画を引けないので、スレッドの企画で見る。
+        self.check_not_removed(&[BindingTarget::Project(page.project.clone())], &[])?;
         // 起点のセッションが見つからないか fork できなければ、新しいセッションにする。
         let parent = page.anchor.message.as_ref().and_then(|at| {
             let inner = lock(&self.inner);
@@ -193,8 +196,14 @@ impl Service {
                 Ok(super::claude_account::RecordedAccount::Named(_))
             )
         });
-        let (project, own) = {
+        let (parent, project, own) = {
             let state = lock(&self.inner).store.state()?;
+            // 外した企画の会話は、別の企画のスレッドからも分けない。
+            let parent = parent.filter(|parent| {
+                let bound = state.bindings.iter().filter(|b| b.session == parent.id);
+                let targets: Vec<BindingTarget> = bound.map(|b| b.target.clone()).collect();
+                self.check_not_removed(&targets, &state.tracks).is_ok()
+            });
             let target = SettingsTarget::Project(page.project.clone());
             let project = Chosen::saved(&state.agent_settings, &target);
             let own = parent
@@ -204,7 +213,7 @@ impl Service {
                     Chosen::saved(&state.agent_settings, &target)
                 })
                 .unwrap_or_default();
-            (project, own)
+            (parent, project, own)
         };
         let (cwd, start, inherited, prior_usage) = match parent {
             Some(parent) => (
