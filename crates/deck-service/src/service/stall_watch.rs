@@ -2099,7 +2099,7 @@ impl Service {
         let held = super::todo_notice::attention_held(&state);
         let held = |project: &ProjectId| held.contains_key(project);
         let pressure = self.pressure_holds(&state)?;
-        let pressed = |track: &Track| pressure.held(track, &state).is_some();
+        let pressed = |track: &Track| pressure.held(track).is_some();
         let moved_at = |id: &SessionId| moved.get(id).copied();
         // クラウドで作業する Track（作業中の列だけを先に読む。見張りの覚えを持ったまま取らないため）。
         let cloud: HashSet<TrackId> = state

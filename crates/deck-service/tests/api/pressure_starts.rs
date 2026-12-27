@@ -8,7 +8,7 @@ use crate::common::*;
 use crate::limit_move as moves;
 use crate::limit_resume::{start_issue, two_issues};
 use crate::overnight::night_until;
-use crate::start_cap::{auto, cap, priority};
+use crate::start_cap::{approved, auto, cap, priority};
 use crate::start_queue::*;
 
 fn project() -> ProjectId {
@@ -355,6 +355,105 @@ async fn low_priority_work_that_higher_priority_work_waits_for_is_not_held() {
         let begun = starts(&h, "区画を直す").len();
         assert_eq!(begun, usize::from(goes_on), "{behind:?}");
     }
+}
+
+/// 企画 p の #10 から作った順の、自動で始める Track（優先度・区画・列・前の Track の Issue）を置く。Issue のラベルから作った
+/// リファクタと同じ形にする。
+async fn line_up(h: &Harness, tracks: &[(Option<Priority>, &str, Column, Option<u32>)]) {
+    let state = h.state().await;
+    let place = |(n, line): (u32, &(Option<Priority>, &str, Column, Option<u32>))| {
+        let (priority, lane, column, after) = line;
+        let mut track = card_of(&state, 10 + n).track;
+        track.created_at = at(T0 + i64::from(n));
+        track.priority = *priority;
+        track.column = *column;
+        track.tags.push(Tag("refactor".into()));
+        track.lanes = vec![(*lane).into()];
+        track.after = after
+            .iter()
+            .map(|issue| card_of(&state, *issue).track.id)
+            .collect();
+        track.auto_start = Some(AutoStart {
+            prompt: Some(format!("{} を直す", 10 + n)),
+            started: None,
+        });
+        DeckEvent::TrackUpdated(track)
+    };
+    h.emit((0..).zip(tracks).map(place).collect());
+}
+
+/// 後ろで待つ作業は、区画の空き待ちと、いくつか先の前の Track もたどって見る。始まらない作業（採用していない、終わった）が
+/// 待っているだけなら、止めたままにする。
+#[tokio::test]
+async fn the_first_of_a_line_starts_only_for_work_that_can_go_on() {
+    const LOW: Option<Priority> = Some(Priority::P3);
+    const HIGH: Option<Priority> = Some(Priority::P1);
+    use Column::{Done, Idea, Todo};
+    for (case, line, goes_on) in [
+        (
+            "同じ区画のリファクタが2つ",
+            vec![(LOW, "a", Todo, None), (HIGH, "a", Todo, None)],
+            true,
+        ),
+        (
+            "いくつか先で待っている",
+            vec![
+                (LOW, "a", Todo, None),
+                (LOW, "b", Todo, Some(10)),
+                (HIGH, "c", Todo, Some(11)),
+            ],
+            true,
+        ),
+        (
+            "間の作業を採用していない",
+            vec![
+                (LOW, "a", Todo, None),
+                (LOW, "b", Idea, Some(10)),
+                (HIGH, "c", Todo, Some(11)),
+            ],
+            false,
+        ),
+        (
+            "待つ作業を採用していない",
+            vec![(LOW, "a", Todo, None), (HIGH, "b", Idea, Some(10))],
+            false,
+        ),
+        (
+            "待つ作業が終わっている",
+            vec![(LOW, "a", Todo, None), (HIGH, "b", Done, Some(10))],
+            false,
+        ),
+    ] {
+        let (h, _app) = open_house(false, Some(ROOMY)).await;
+        policy(&h, Mode::Enforce, "on");
+        ask(&h, 0, 2);
+        line_up(&h, &line).await;
+        look(&h);
+        assert_eq!(
+            starts(&h, "10 を直す").len(),
+            usize::from(goes_on),
+            "{case}"
+        );
+    }
+}
+
+/// 利用者が1件だけ許可した Idea の作業が区画を待っているときも、予約した P3 を始める。
+#[tokio::test]
+async fn low_priority_work_starts_for_an_approved_request_that_waits_for_its_lane() {
+    let (h, app) = open_house(false, Some(ROOMY)).await;
+    policy(&h, Mode::Enforce, "on");
+    line_up(&h, &[(Some(Priority::P3), "a", Column::Todo, None)]).await;
+    let mut work = card_of(&h.state().await, 11).track;
+    work.lanes = vec!["a".into()];
+    work.column = Column::Idea;
+    work.priority = Some(Priority::P1);
+    h.emit(vec![DeckEvent::TrackUpdated(work)]);
+    ask(&h, 0, 2);
+    look(&h);
+    assert_eq!(starts(&h, "10 を直す").len(), 0);
+    approved(&h, &app, 11).await;
+    look(&h);
+    assert_eq!(starts(&h, "10 を直す").len(), 1);
 }
 
 /// 自動で始めない設定（上限0件）の企画では、段階で待たせた頼みにも、待っても始まらないと返す。

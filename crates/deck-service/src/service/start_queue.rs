@@ -1004,7 +1004,7 @@ impl Service {
             .filter(|t| moved_from.is_none() && !lane_lock::busy(&state, t, lanes.as_deref()));
         // 判断待ちの段階で止める企画（#783）。利用者がその場で許可した頼みは、画面から始めるのと同じに扱う。
         let pressed = match in_line.filter(|_| allowed != Some(AllowedBy::User)) {
-            Some(t) => self.pressure_holds(&state)?.held(t, &state),
+            Some(t) => self.pressure_holds(&state)?.held(t),
             None => None,
         };
         let ahead = match pressed {

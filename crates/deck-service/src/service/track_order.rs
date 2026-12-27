@@ -191,24 +191,36 @@ pub(super) fn pending_auto(track: &Track) -> bool {
         .is_some_and(|auto| auto.started.is_none())
 }
 
-/// `track` の終わりを待っている、採用された自動の開始（いくつか先まで）。Deck が足した区画の待ちも含む。
-pub(super) fn waiting_behind<'s>(track: &'s Track, state: &'s StoredState) -> Vec<&'s Track> {
-    let mut seen: HashSet<&TrackId> = HashSet::from([&track.id]);
-    let mut from = vec![&track.id];
-    let mut behind = Vec::new();
-    while let Some(id) = from.pop() {
-        for next in &state.tracks {
-            if pending_auto(next)
-                && !lane_lock::released(next)
-                && next.after.contains(id)
-                && seen.insert(&next.id)
-            {
-                from.push(&next.id);
-                behind.extend(adopted(next, state).then_some(next));
+/// `wanted` の作業が（いくつか先までたどって）終わりを待っている Track。待つ相手は、前の Track と、自動の開始を待つなら
+/// 区画の持ち主（[`not_yet`] と同じ）。採用も許可（`approved`）もしていない Track は、待つ相手が終わっても始まらないので、
+/// そこから先はたどらない。
+pub(super) fn awaited(
+    state: &StoredState,
+    approved: &dyn Fn(&Track) -> bool,
+    wanted: &dyn Fn(&Track) -> bool,
+) -> HashSet<TrackId> {
+    let holders = lane_lock::holders(state);
+    let goes_on = |t: &Track| !lane_lock::released(t) && (adopted(t, state) || approved(t));
+    let mut from: Vec<&Track> = state
+        .tracks
+        .iter()
+        .filter(|t| wanted(t) && goes_on(t))
+        .collect();
+    let mut found = HashSet::new();
+    while let Some(track) = from.pop() {
+        let mut before = waited_tracks(track, state);
+        if pending_auto(track) {
+            let lanes = lane_lock::blockers(track, &holders);
+            let held = |t: &&Track| lanes.iter().any(|holder| holder.track == t.id);
+            before.extend(state.tracks.iter().filter(held));
+        }
+        for next in before {
+            if found.insert(next.id.clone()) && goes_on(next) {
+                from.push(next);
             }
         }
     }
-    behind
+    found
 }
 
 /// 自動の開始を待つ Track が、まだ始める番でないわけ。始めてよければ `None`。採用（[`adopted`]。`approved` は、利用者が

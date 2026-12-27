@@ -240,7 +240,7 @@ impl Service {
             Some(holds) => holds,
             None => self.pressure_holds(state)?,
         };
-        let held = holds.held(track, state).is_some();
+        let held = holds.held(track).is_some();
         round.pressure = Some(holds);
         Ok(held)
     }

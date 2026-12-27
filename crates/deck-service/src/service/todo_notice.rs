@@ -525,7 +525,7 @@ impl Service {
         );
         // 段階で止める Track は知らせない（#783）。知らせた印は付けないので、減れば次の回に知らせる。
         for list in waiting.values_mut() {
-            list.retain(|t| pressure.held(t, &state).is_none());
+            list.retain(|t| pressure.held(t).is_none());
         }
         let queued = lock(&self.start_queue).count_by_dot();
         let go_ahead = self.devices.go_ahead();

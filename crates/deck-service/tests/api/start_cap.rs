@@ -329,7 +329,7 @@ async fn move_to(h: &Harness, issue: u32, column: Column, k: &str) {
 }
 
 /// `issue` の開始を頼み、判断待ちで利用者が許可する。
-async fn approved(h: &Harness, app: &Router, issue: u32) {
+pub(crate) async fn approved(h: &Harness, app: &Router, issue: u32) {
     let ask = |mode, k: &'static str| set_mode(h, DotWriteKind::StartSession, mode, k);
     ask(ApprovalMode::Manual, "ask").await;
     let asked = start(h, app, issue).await;
