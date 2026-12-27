@@ -202,8 +202,7 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
                 {lazy_part::missing(
                     "要素を選ぶ部品",
                     Callback::new(move |()| mount.run(true)),
-                    Some(Callback::new(move |()| missing.set(false))),
-                    None,
+                    Callback::new(move |()| missing.set(false)),
                 )}
             </Show>
         </div>

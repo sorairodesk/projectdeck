@@ -138,7 +138,7 @@ fn show(part: Part, make: Box<dyn Fn() -> Loading + Send>) -> AnyView {
                 match view.await {
                     Ok(view) => view,
                     Err(PartMissing) => {
-                        let notice = missing(what, retry, close, seen);
+                        let notice = notice(what, retry, close, seen, frame.is_some());
                         match frame {
                             Some(frame) => frame(notice),
                             None => notice,
@@ -152,17 +152,23 @@ fn show(part: Part, make: Box<dyn Fn() -> Loading + Send>) -> AnyView {
     .into_any()
 }
 
-/// 読めなかったわけと「もう一度」。`seen` は、読み始めたときの [`Recovered`]。そのあとつながり直したら、押さなくても
-/// 1度だけ読み直す。
-pub fn missing(
+/// 読めなかったわけと「もう一度」。[`Part`] を使わない所のためのもの。
+pub fn missing(what: &'static str, retry: Callback<()>, close: Callback<()>) -> AnyView {
+    notice(what, retry, Some(close), None, false)
+}
+
+/// `seen` は、読み始めたときの [`Recovered`]。そのあとつながり直したら、押さなくても1度だけ読み直す。`framed` は、
+/// 枠に入れて出すか。
+fn notice(
     what: &'static str,
     retry: Callback<()>,
     close: Option<Callback<()>>,
     seen: Option<u32>,
+    framed: bool,
 ) -> AnyView {
     let node = NodeRef::<html::Div>::new();
     let retry = move || {
-        keep_focus(node);
+        keep_focus(node, framed);
         retry.run(());
     };
     if let (Some(Recovered(count)), Some(seen)) = (use_context::<Recovered>(), seen) {
@@ -196,15 +202,20 @@ pub fn missing(
 }
 
 /// 知らせの中のボタンに焦点があれば、知らせを消す前に、置いてあった所へ移す（消えると、ページの先頭に戻る）。
-fn keep_focus(node: NodeRef<html::Div>) {
+/// 枠は知らせと一緒に消えるので、枠の外へ移す。
+fn keep_focus(node: NodeRef<html::Div>, framed: bool) {
     let Some(notice) = node.get_untracked() else {
         return;
     };
     let inside = document()
         .active_element()
         .is_some_and(|active| notice.contains(Some(&active)));
-    let Some(place) = notice
-        .parent_element()
+    let around = notice.parent_element();
+    let around = match framed {
+        true => around.and_then(|frame| frame.parent_element()),
+        false => around,
+    };
+    let Some(place) = around
         .filter(|_| inside)
         .and_then(|place| place.dyn_into::<web_sys::HtmlElement>().ok())
     else {

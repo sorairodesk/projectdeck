@@ -77,7 +77,7 @@ async function check(browser, base, name, route) {
       (url.pathname.startsWith("/web/") ? errors : apiErrors).push(`${response.status()}: ${url.pathname}`);
     }
     const file = url.pathname.split("/").pop() ?? "";
-    if (/^(split|chunk)_.*\.wasm$/.test(file)) parts.add(file.replace(/_\d{6,}\.wasm$/, ".wasm"));
+    if (/^(split|chunk)_.*\.wasm$/.test(file)) parts.add(file.replace(/\.[0-9a-f]{16}\.wasm$/, ".wasm"));
   });
   let note = "";
   try {

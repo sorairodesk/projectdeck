@@ -37,7 +37,10 @@ async function main() {
     console.error("使い方: node part-missing.mjs <deck-web の出力先> <API のオリジン>");
     process.exit(2);
   }
-  assert.ok(fs.readdirSync(webDir).some((name) => /^split_.*\.wasm$/.test(name)), "画面ごとに分けていないビルド");
+  const parts = fs.readdirSync(webDir).filter((name) => /^(split|chunk)_.*\.wasm$/.test(name));
+  assert.ok(parts.length > 0, "画面ごとに分けていないビルド");
+  // 名前に版が入っていないと、開いたままの古い画面が、新しい版の部品を読んでしまう。
+  assert.ok(parts.every((name) => /\.[0-9a-f]{16}\.wasm$/.test(name)), "部品の名前に版がない");
   fs.mkdirSync(SHOTS, { recursive: true });
   const web = serve(webDir, api, { gzip: true });
   await new Promise((done) => web.listen(0, "127.0.0.1", done));
@@ -92,7 +95,8 @@ async function main() {
     await at.page.keyboard.press("Enter");
     await until(() => at.now.failed > before, "読み直した");
     await told(notice);
-    assert.notEqual(await at.page.evaluate(() => document.activeElement?.tagName), "BODY", "焦点を失った");
+    // 枠に入れて出す所は、枠が画面に付いてから焦点を移すので、少し待つ。
+    await until(() => at.page.evaluate(() => document.activeElement !== document.body), "焦点が残った");
     at.now.block = null;
     await again(notice).click();
     await opened.first().waitFor({ state: "attached" });
@@ -164,7 +168,7 @@ async function main() {
       await at.page.keyboard.press("Control+k");
       const notice = missing(at, ".palette");
       await told(notice);
-      assert.equal(await at.page.evaluate(() => document.activeElement?.closest(".palette") !== null), true, "焦点が枠の外");
+      await until(() => at.page.evaluate(() => document.activeElement?.closest(".palette") != null), "焦点が枠の中に入った");
       await at.page.keyboard.press("Escape");
       await at.page.locator(".palette").waitFor({ state: "detached" });
       await at.page.keyboard.press("Control+k");
@@ -270,7 +274,8 @@ async function main() {
         await places(fold);
         const notice = missing(fold, '[data-ui="track-places"]');
         await told(notice);
-        await notice.scrollIntoViewIfNeeded();
+        // 下のタブに隠れないように、画面の真ん中に出す。
+        await notice.evaluate((element) => element.scrollIntoView({ block: "center" }));
         await shot(fold, `missing-fold-${name}`);
         await finish(fold);
       }

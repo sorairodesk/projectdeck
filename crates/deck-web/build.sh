@@ -402,7 +402,12 @@ if $split; then
     # （「Import "./__wasm_split.js": module is not an object or function」）ので、import の行だけに付ける。
     sed -i -e "s|from \"\./__wasm_split\.js\"|from \"./__wasm_split.js?v=$v\"|g" "$out/deck_web.js"
     sed -i -e "s|\"\./deck_web\.js\"|\"./deck_web.js?v=$v\"|g" \
-        -e "s|\.wasm\", import\.meta\.url|.wasm?v=$v\", import.meta.url|g" "$out/__wasm_split.js"
+        -e "s|\.wasm\", import\.meta\.url|.$v.wasm?v=$v\", import.meta.url|g" "$out/__wasm_split.js"
+    # 部品はファイルの名前にも入れる。サービスは `?v=` を見ないので、版を切り替えたあと、開いたままの古い画面が
+    # 新しい版の部品を読むと、最初の WASM と合わずに壊れる。名前が違えば 404 になり、読み直しを勧められる（#943）。
+    for f in "$out"/split_*.wasm "$out"/chunk_*.wasm; do
+        if [ -f "$f" ]; then mv "$f" "${f%.wasm}.$v.wasm"; fi
+    done
 fi
 sed -e "s|\./deck_web\.js\"|./deck_web.js?v=$v\"|g" \
     -e "s|\./deck_web_bg\.wasm\"|./deck_web_bg.wasm?v=$v\"|g" \
