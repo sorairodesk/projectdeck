@@ -596,6 +596,32 @@ async fn the_bot_is_not_told_again_about_a_declined_conversation() {
     }
 }
 
+/// 枠が戻るのを待つ bot への知らせは、サービスを起動し直しても残り、戻ってから1回だけ渡る（#1603）。
+#[tokio::test]
+async fn a_notice_waiting_for_the_limit_of_the_bot_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = open(dir.path(), None);
+    let id = bot_work(&h).await;
+    let path = "/v2/coordinators/project-p/messages";
+    let said_to = h.say(path, "進めて", "s1").await;
+    h.dot_turn(&said_to, 10, "はい", 2);
+    let host = HostId(String::new());
+    let session = limit(&h, RateLimitKind::Session, 3_600);
+    h.service.note_claude_account_limit(None, &host, session);
+    fail(&h, &id, "w1");
+    look(&h);
+    let text = "失敗しました";
+    assert_eq!(told(&h, text), 0);
+    let h = update(dir.path(), h);
+    assert_eq!(told(&h, text), 0);
+    assert_eq!(dot_queue(&h).await.hold, Some(WaitHold::UsageLimit));
+    for _ in 0..2 {
+        h.advance(BACK);
+        look(&h);
+        assert_eq!(told(&h, text), 1);
+    }
+}
+
 /// 同じ作業の別の会話が始まって待つのをやめた会話は、bot が「続く」と聞いたままなので、更新で閉じたら知らせる。
 #[tokio::test]
 async fn the_bot_is_told_about_work_dropped_without_a_word() {

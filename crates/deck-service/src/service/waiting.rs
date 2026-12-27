@@ -181,8 +181,11 @@ impl Service {
             let Some(id) = session else { continue };
             waiting.insert(id.clone());
             // 枠が戻るのを待つ会話でも、順番待ちのわけが付いたり外れたりすれば配り直す。
-            let slot = now.entry(id).or_insert(None);
-            *slot = slot.or(hold);
+            if let Some(slot) = now.get_mut(&id) {
+                *slot = slot.or(hold);
+            } else if hold.is_some() {
+                now.insert(id, hold);
+            }
         }
         // 守りのせいで起こせない会話は、この見回りでしか作らないので、最初の回でも配る。
         let mut changed = self.guards_changed(&state, &waiting);
