@@ -74,6 +74,9 @@ const REASON_CHARS: usize = 300;
 
 /// 回すのをやめたとき、dot への知らせに載せる、渡せなかった頼みの文字数の上限。
 const UNSENT_SHOWN: usize = 1_000;
+/// 待ちをやめて返した頼みを、bot にどうしてほしいか。
+const PASS_AGAIN: &str =
+    "要るなら、いま作業している会話に渡すか、始め直すときの指示に入れてください";
 
 /// 渡せない発言を続けて見ているとみなす、見回りの間の秒数（見回りは10秒ごと）。
 const UNSENT_GAP_SECS: i64 = 120;
@@ -1008,7 +1011,7 @@ impl Service {
                 lock(&self.start_queue).set_unasked(id, None);
                 if let Some(unsent) = self.limit_unsent_text(from, UNSENT_SHOWN) {
                     let reason = format!("別の会話（ID {to}）で作業が始まった");
-                    self.push_unsent(&state, &waiting, &reason, &unsent);
+                    self.push_unsent(&state, &waiting, &reason, &unsent, PASS_AGAIN);
                 }
             }
             let done = json!({ "session": to });
@@ -1032,10 +1035,9 @@ impl Service {
             lock(&self.start_queue).remove(id);
             self.end_wait(&state, id, drop);
             self.tell_dropped(&state, &waiting, reason);
-            // Done に入れたか採用を外したものは、渡すのをやめたと、ほかの所が知らせる（#1709）。
-            if !matches!(drop, StartDrop::Done | StartDrop::Unadopted) {
-                self.tell_unsent(&state, &waiting, reason);
-            }
+            // Done に入れたか採用を外したものは、先に #1709 が列から外して知らせる。開いた PR があるなどで残ったものだけを返す。
+            self.drop_withdrawn_messages()?;
+            self.tell_unsent(&state, &waiting, reason);
             return Ok(());
         }
         // 待つ間に許しがなくなっていれば、始めずに聞く（`start_asks.rs`）。
@@ -1316,11 +1318,19 @@ impl Service {
     /// 待ちをやめたので、これで消える頼み（[`Self::unsent_lost`]）があれば、頼んだ dot に返す。
     fn tell_unsent(&self, state: &StoredState, waiting: &Waiting, reason: &str) {
         if let Some(unsent) = self.unsent_lost(state, waiting) {
-            self.push_unsent(state, waiting, reason, &unsent);
+            self.push_unsent(state, waiting, reason, &unsent, PASS_AGAIN);
         }
     }
 
-    fn push_unsent(&self, state: &StoredState, waiting: &Waiting, reason: &str, unsent: &str) {
+    /// `hint` は、返した頼みをどうすればよいか。
+    fn push_unsent(
+        &self,
+        state: &StoredState,
+        waiting: &Waiting,
+        reason: &str,
+        unsent: &str,
+        hint: &str,
+    ) {
         let (Some(dot), Some(work), Some(from)) =
             (&waiting.dot, waiting.work(), &waiting.moved_from)
         else {
@@ -1329,7 +1339,7 @@ impl Service {
         let id = &waiting.track;
         let title = track_of(state, id).map_or("", |t| t.title.as_str());
         let text = format!(
-            "{WORKER_NOTICE}\nTrack「{title}」（{id}）の順番待ちをやめました。\n理由: {reason}\n利用枠が切れて止まった会話（ID {from}）に渡せずに残っていた頼みは、どの会話にも渡っていません。要るなら、いま作業している会話に渡すか、始め直すときの指示に入れてください。\n渡せなかった頼み:\n{unsent}"
+            "{WORKER_NOTICE}\nTrack「{title}」（{id}）の順番待ちをやめました。\n理由: {reason}\n利用枠が切れて止まった会話（ID {from}）に渡せずに残っていた頼みは、どの会話にも渡っていません。{hint}。\n渡せなかった頼み:\n{unsent}"
         );
         self.push_dot_result(dot, vec![work.repo.clone()], text);
     }
@@ -1426,7 +1436,10 @@ impl Service {
         }
         let reason = "利用者が待ちをやめた";
         self.tell_dropped(state, &waiting, reason);
-        self.tell_unsent(state, &waiting, reason);
+        if let Some(unsent) = self.unsent_lost(state, &waiting) {
+            let hint = "利用者がまた頼んだら、始めるときの指示に入れてください";
+            self.push_unsent(state, &waiting, reason, &unsent, hint);
+        }
     }
 
     /// 待ちをやめたことを、企画の動き（全体の流れ）に1行出す。全文はログにある。`inner` を持たずに呼ぶ。

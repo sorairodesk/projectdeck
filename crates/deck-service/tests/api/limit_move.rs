@@ -1605,6 +1605,7 @@ async fn a_message_left_in_the_ended_conversation_is_returned_when_the_move_is_d
         "利用者が別に始めた",
         "Track から外した",
         "別の Track に付け替えた",
+        "別の Issue に付け替えた",
         "頼み直しが断られた",
         "頼み直したあと、別の会話がつながった",
         "頼み直したあと、利用者がやめた",
@@ -1652,6 +1653,12 @@ async fn a_message_left_in_the_ended_conversation_is_returned_when_the_move_is_d
                     })]);
                 }
             }
+            "別の Issue に付け替えた" => {
+                h.emit(vec![
+                    DeckEvent::BindingRemoved(work_binding(1, &first)),
+                    DeckEvent::BindingAdded(work_binding(2, &first)),
+                ]);
+            }
             "頼み直しが断られた" => {
                 h.runtime.0.lock().unwrap().fake.fail_start = true;
                 let arguments = serde_json::json!({ "track": track, "prompt": "始め直す" });
@@ -1690,6 +1697,65 @@ async fn a_message_left_in_the_ended_conversation_is_returned_when_the_move_is_d
     }
 }
 
+fn work_binding(issue: u32, session: &SessionId) -> WorkBinding {
+    WorkBinding {
+        target: BindingTarget::Work(work_ref(issue)),
+        session: session.clone(),
+    }
+}
+
+/// Done に入れるか採用を外したとき、残った頼みは、取り消したとも（#1709）返したとも、合わせて1回だけ知らせる。会話が
+/// ほかの作業も持っていて #1709 が取り消さないときも、黙って消さない（#1581）。
+#[tokio::test]
+async fn a_message_left_when_the_work_is_done_is_told_once() {
+    for column in [Column::Done, Column::Idea] {
+        for shared in [false, true] {
+            let (h, app) = deck(TEAM_FIRST).await;
+            let first = ended_with_a_message(&app, &h).await;
+            if shared {
+                h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+                    target: BindingTarget::Track(TrackId(track_id(&h, 2).await)),
+                    session: first,
+                })]);
+            }
+            let track = TrackId(track_id(&h, 1).await);
+            crate::attention_stale::move_to(&h, &track, column, "away").await;
+            for _ in 0..3 {
+                look(&h);
+                h.advance(60);
+            }
+            assert_eq!(starts(&h).len(), 1, "{column:?} {shared}");
+            assert_eq!(told(&h, "表も直して"), 1, "{column:?} {shared}");
+        }
+    }
+}
+
+/// Deck が始めた続きには、残った頼みを入れてあるので、もう始まっていたと気付いても返さない。
+#[tokio::test]
+async fn a_message_given_to_the_begun_continuation_is_not_returned() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    let first = ended_with_a_message(&app, &h).await;
+    h.advance(1);
+    let to = started(&h, &app, 2, "opus").await;
+    let on = |issue: &str, session: &SessionId| WorkBinding {
+        target: BindingTarget::Track(TrackId(issue.into())),
+        session: session.clone(),
+    };
+    let (one, two) = (track_id(&h, 1).await, track_id(&h, 2).await);
+    h.emit(vec![
+        DeckEvent::BindingRemoved(on(&two, &to)),
+        DeckEvent::BindingRemoved(work_binding(2, &to)),
+        DeckEvent::BindingAdded(on(&one, &to)),
+        DeckEvent::BindingAdded(work_binding(1, &to)),
+    ]);
+    for _ in 0..3 {
+        look(&h);
+        h.advance(60);
+    }
+    assert_eq!((starts(&h).len(), closes(&h)), (2, vec![first]));
+    assert_eq!(told(&h, "渡せなかった頼み"), 0, "{:?}", h.sent());
+}
+
 /// 止まった会話が残っていれば、頼みはその会話の列に残るので、渡せなかったとは言わない。
 #[tokio::test]
 async fn a_message_that_stays_with_the_conversation_is_not_returned() {
@@ -1717,6 +1783,12 @@ async fn a_message_that_stays_with_the_conversation_is_not_returned() {
     let path = format!("/v2/sessions/{first}/queue");
     let left: QueuedMessageList = read(h.get(&path).await).await;
     assert_eq!(left.messages.len(), 1);
+    // bot に送れるようになっても、届かない。
+    h.runtime.0.lock().unwrap().no_room = false;
+    for _ in 0..12 {
+        h.advance(60);
+        look(&h);
+    }
     assert_eq!(told(&h, "渡せなかった頼み"), 0, "{:?}", h.sent());
 }
 
