@@ -88,6 +88,8 @@ struct Kept {
     tracks: Versions<Track>,
     /// Track を最初に作った版。
     created: FirstRevs,
+    /// セッションごとの版。
+    moves: SessionRevs,
     /// 版の列だけ。観測と再起動のあとの扱いは版の外にあるので、読むたびに埋める。
     sessions: Versions<AgentSession>,
 }
@@ -113,6 +115,37 @@ impl FirstRevs {
             self.read_to = rev;
         }
         Ok(&self.first)
+    }
+}
+
+/// セッションごとの版の番号（古い順）の覚え。`session_versions` にも id の索引がなく、版の少ないセッションの版を
+/// 引くと、表の先頭まで読む。起動した直後はセッションの数だけ引くので、まとめて1回だけ読む。
+#[derive(Default)]
+struct SessionRevs {
+    read_to: Rev,
+    revs: HashMap<SessionId, Vec<Rev>>,
+}
+
+impl SessionRevs {
+    /// `session` の `as_of` までの版を、古い順に返す。
+    fn read(
+        &mut self,
+        c: &Connection,
+        session: &SessionId,
+        as_of: Rev,
+    ) -> Result<&[Rev], StoreError> {
+        let added = read::many(
+            c,
+            "SELECT id, rev FROM session_versions WHERE rev > ?1 ORDER BY rev",
+            [self.read_to.0],
+            |row| Ok((SessionId(row.get(0)?), Rev(row.get(1)?))),
+        )?;
+        for (id, rev) in added {
+            self.revs.entry(id).or_default().push(rev);
+            self.read_to = rev;
+        }
+        let revs = self.revs.get(session).map_or(&[][..], Vec::as_slice);
+        Ok(&revs[..revs.partition_point(|rev| *rev <= as_of)])
     }
 }
 
@@ -432,23 +465,14 @@ impl DeckStore for SqliteStore {
         as_of: Rev,
     ) -> Result<Option<Timestamp>, StoreError> {
         let tx = self.connection.unchecked_transaction()?;
-        // session_versions には id の索引がない。SQLite は rev（主キー）を `as_of` から古い方へたどり、
-        // このセッションの版を MOVE_LOOKBACK 個見つけるまで、ほかのセッションの版も読み飛ばす。版の
-        // 少ないセッションでは表の先頭まで読むので、サービスはセッションと版の組で結果を覚え、版が
-        // 変わったときだけ呼ぶ。速くするなら、あとの移行で
-        // `CREATE INDEX IF NOT EXISTS session_versions_by_id ON session_versions(id, rev)` を足す。
-        let versions = read::many(
-            &tx,
-            "SELECT v.rev, e.at FROM session_versions v JOIN events e ON e.rev = v.rev
-             WHERE v.id = ?1 AND v.rev <= ?2 ORDER BY v.rev DESC LIMIT ?3",
-            params![session.0, as_of.0, crate::MOVE_LOOKBACK as i64],
-            |row| Ok((Rev(row.get(0)?), value::time(row.get(1)?)?)),
-        )?;
-        crate::base::moved_at(
-            versions
-                .into_iter()
-                .map(|(rev, at)| Ok((read::session(&tx, rev)?, at))),
-        )
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let revs = kept.moves.read(&tx, session, as_of)?;
+        crate::base::moved_at(revs.iter().rev().map(|&rev| {
+            let at = tx
+                .prepare_cached("SELECT at FROM events WHERE rev = ?1")?
+                .query_row([rev.0], |row| row.get(0))?;
+            Ok((read::session_version(&tx, rev)?, value::time(at)?))
+        }))
     }
 
     fn session_start(&self, session: &SessionId) -> Result<crate::SessionStart, StoreError> {
@@ -529,6 +553,7 @@ impl DeckStore for SqliteStore {
             [],
             |row| Ok((TrackId(row.get(0)?), Rev(row.get(1)?))),
         )?;
+        // 表の並びは決まっていないので、必ず並べ直す。
         current_tracks.sort_by_key(|(id, _)| created.get(id).copied());
         let current_tracks = current_tracks.into_iter().map(|(_, rev)| rev).collect();
         let tracks = kept

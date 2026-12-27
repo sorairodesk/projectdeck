@@ -1530,6 +1530,31 @@ mod tests {
         }
     }
 
+    /// 同じ Issue が別の企画の作業にもあるとき、カードには自分の企画の作業の値だけを出す。
+    #[test]
+    fn a_card_takes_nothing_from_the_same_issue_in_another_project() {
+        let track = fetched(vec![work(1, None)]).tracks.remove(0);
+        assert_eq!(track.column, Column::Idea);
+        let mut other = work(1, None);
+        other.work.project = ProjectId("q".into());
+        other.tags = vec![Tag("AIagent: Muse".into())];
+        other.triage = Some(IdeaTriage {
+            review: Some(IdeaReview {
+                recommend: IdeaRecommendation::Adopt,
+                text_markdown: String::new(),
+                by: None,
+                at: at(),
+                url: String::new(),
+            }),
+            hold: None,
+        });
+        let works = [other];
+        let index = WorkIndex::of(&works);
+        assert_eq!(proposer(&track, &index), None);
+        assert_eq!(card_idea(&track, &index, at()), None);
+        assert_eq!(card_issues(&track, &index)[0].work, None);
+    }
+
     #[test]
     fn the_card_lists_every_issue_and_the_work_sessions_newest_first() {
         let mut state = fetched(vec![work(1, None)]);
