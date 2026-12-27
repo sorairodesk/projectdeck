@@ -39,7 +39,7 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
   /// 作業中の会話を開く。`answers` は送る要求への答えを順に並べたもの（省くと、割り込めたという答え）。
-  async function open({ mobile = false, theme = "dark", state = "working", answers = [], waits = {}, at = null } = {}) {
+  async function open({ mobile = false, theme = "dark", state = "working", answers = [], waits = {}, at = null, mode = null } = {}) {
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
       isMobile: mobile,
@@ -121,6 +121,7 @@ async function main() {
       const answer = answers.shift() ?? { json: { queued: false, duplicate: false } };
       return answer === "offline" ? route.abort("internetdisconnected") : route.fulfill(answer);
     });
+    if (mode) await page.addInitScript((chosen) => localStorage.setItem("deck-web.data-mode", chosen), mode);
     await page.goto(`${base}/web/?theme=${theme}${at ?? `#/sessions/${SESSION}`}`);
     if (at) return { page, errors, sent, resent, closed, started, now };
     const field = page.getByRole("textbox", { name: now.provider === "codex" ? "Codex に送る文" : "Claude に送る文" });
@@ -828,6 +829,53 @@ async function main() {
       await chip(cannot, "終了");
       assert.equal(await button(cannot.page, "新しいセッションで始める").count(), 0);
       assert.deepEqual(cannot.errors, []);
+    },
+    // 会話を出している画面（企画の看板の右の bot の欄を含む）から移ると、片付いた前の画面が、共有の会話が
+    // 変わった知らせで描き直そうとして、異常終了していた。表示は動くので、例外の数だけで気づける。
+    async "会話を出している画面から別の会話へ移っても、例外が出ない"() {
+      const OTHER = "5a3e1c20-0000-4000-8000-000000000070";
+      const BOT = "5a3e1c20-0000-4000-8000-000000000099";
+      const go = async (at, hash, label) => {
+        await at.page.evaluate((to) => { location.hash = to; }, hash);
+        await at.page.getByRole("list", { name: label, exact: true }).getByText("直しました").waitFor();
+        await at.page.waitForTimeout(500);
+      };
+      for (const mode of ["normal", "saver"]) {
+        const at = await open({ at: "#/", mode });
+        // 看板の右に bot の欄が並ぶ幅。
+        await at.page.setViewportSize({ width: 1760, height: 1000 });
+        // 見本の会話は空なので、発言と、畳んだツールの行を入れて返す。
+        await at.page.route(/\/v2\/sessions\/[^/]+\/messages(\?|$)/, (route) => {
+          const session = new URL(route.request().url()).pathname.split("/")[3];
+          const say = (seq, role, ...blocks) => ({ session, seq, role, blocks, at: "2026-12-24T00:00:00Z" });
+          const text = (words) => ({ kind: "text", data: { text: words } });
+          const use = (n) => ({ kind: "tool_use", data: { block_id: `u${n}`, tool_use_id: `t${n}`, name: "Bash", input_preview: "ls" } });
+          const messages = [say(1, "user", text("直してください")), say(2, "assistant", use(1)), say(3, "assistant", use(2)), say(4, "assistant", text("直しました"))];
+          return route.fulfill({ json: { session, messages, has_more: false } });
+        });
+        // 見本の bot には会話がないので、1つあることにする。
+        await at.page.route(/\/v2\/coordinators\/project-shop$/, async (route) => {
+          const response = await route.fetch();
+          const detail = await response.json();
+          detail.coordinator.session = BOT;
+          await route.fulfill({ response, json: detail });
+        });
+        const steps = [
+          ["#/projects/shop", "bot との会話"],
+          [`#/sessions/${SESSION}`, "会話"],
+          [`#/sessions/${OTHER}`, "会話"],
+          [`#/sessions/${SESSION}`, "会話"],
+          ["#/projects/shop/dot", "bot との会話"],
+          [`#/sessions/${OTHER}`, "会話"],
+        ];
+        const seen = [];
+        for (const [hash, label] of steps) {
+          const before = at.errors.length;
+          await go(at, hash, label);
+          seen.push(`${hash}: ${at.errors.length - before}`);
+        }
+        assert.deepEqual(seen, steps.map(([hash]) => `${hash}: 0`), `通信のモード ${mode}`);
+      }
     },
     async "許可を待っている間は出さない"() {
       const at = await open({ state: "waiting_permission" });
