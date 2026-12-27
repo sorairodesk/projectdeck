@@ -7,6 +7,7 @@
 // 見ること：報告の要約と PR・CI の結果と変更が1つの画面に出ること、行へのコメントで直しを頼めること、報告が読めない・
 // 途中の返答・途中で止まった返答・PR がない・別のブランチの PR・Track がないときに、そう言うこと、変更を取ったあとに作業が進んだら
 // 古いと言って取り直せること、狭い画面で横にはみ出さないこと、axe の違反がないこと。
+// 画面ごとに分けたビルド（#520）を渡すと、「変更」の部品を押すまで読まないことと、読めないときにわけと「もう一度」を出すことも見る。
 // 画面の写真を review-head/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
@@ -21,6 +22,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const axeSource = fs.readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
 const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const SHOTS = path.join(here, "review-head");
+const PARTS = /\/web\/(split|chunk)_[^/]*\.wasm/;
 const SESSION = "5a3e1c20-0000-4000-8000-000000000012";
 const PR_URL = "https://github.com/example/shop/pull/34";
 const PR = { label: "Draft #34", url: PR_URL, ci: { label: "CI 失敗", tone: "failed" } };
@@ -77,16 +79,17 @@ async function main() {
     process.exit(2);
   }
   fs.mkdirSync(SHOTS, { recursive: true });
+  const split = fs.readdirSync(webDir).some((name) => /^split_.*\.wasm$/.test(name));
   const web = serve(webDir, api);
   await new Promise((done) => web.listen(0, "127.0.0.1", done));
   const base = `http://127.0.0.1:${web.address().port}`;
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
   /// 作業の会話を開き、「変更」へ切り替える。`said` は会話の発言（[役割, 本文] の並び）、`pr` は Track のカードの PR
-  /// （`null` なら PR なし）、`track` が偽なら、どの Track にも結び付けない。
-  async function open({ mobile = false, theme = "dark", state = "idle", said = [["user", "合計を直して"], ["assistant", report(REPORT)]], pr = PR, branch = BRANCH, track = true } = {}) {
-    // 途中で変えられる、会話の発言。
-    const now = { said: [...said], diffs: 0 };
+  /// （`null` なら PR なし）、`track` が偽なら、どの Track にも結び付けない。`stay` なら、「変更」へは切り替えない。
+  async function open({ mobile = false, theme = "dark", state = "idle", said = [["user", "合計を直して"], ["assistant", report(REPORT)]], pr = PR, branch = BRANCH, track = true, stay = false } = {}) {
+    // 途中で変えられる会話の発言と、分けた部品を読めなくするか。変更と分けた部品を読んだ回数。
+    const now = { said: [...said], diffs: 0, parts: 0, cut: false };
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 1000 },
       isMobile: mobile,
@@ -139,10 +142,18 @@ async function main() {
       }));
       return route.fulfill({ json: { session: SESSION, messages, has_more: false } });
     });
+    await page.route(PARTS, (route) => {
+      now.parts += 1;
+      return now.cut ? route.abort("connectionreset") : route.continue();
+    });
     await page.goto(`${base}/web/?theme=${theme}#/sessions/${SESSION}`);
-    await page.getByRole("button", { name: "変更", exact: true }).click();
-    await page.getByText("crates/cart/src/total.rs").waitFor();
-    return { page, errors, sent, now, old: page.getByText(/この変更を取ったあとに、作業が進んでいます/), summary: page.getByRole("region", { name: "作業の要約" }), pr: page.getByRole("region", { name: "PR の結果" }) };
+    const tab = page.getByRole("button", { name: "変更", exact: true });
+    await tab.waitFor();
+    if (!stay) {
+      await tab.click();
+      await page.getByText("crates/cart/src/total.rs").waitFor();
+    }
+    return { page, errors, sent, now, tab, old: page.getByText(/この変更を取ったあとに、作業が進んでいます/), summary: page.getByRole("region", { name: "作業の要約" }), pr: page.getByRole("region", { name: "PR の結果" }) };
   }
 
   /// axe の違反と、画面の横のはみ出しがないことを見る。
@@ -283,6 +294,26 @@ async function main() {
       assert.deepEqual([...at.errors, ...empty.errors], []);
     },
   };
+
+  if (split) {
+    checks["分けた「変更」は押すまで読まず、読めなければわけを出し、もう一度押すと出る"] = async () => {
+      const at = await open({ stay: true });
+      await at.page.getByRole("list", { name: "会話" }).waitFor();
+      await at.page.waitForTimeout(1_500);
+      const before = at.now.parts;
+      at.now.cut = true;
+      await at.tab.click();
+      const notice = at.page.locator('.session-pane [data-ui="part-missing"]');
+      await notice.getByText(/変更を読み込めません/).waitFor();
+      assert.ok(at.now.parts > before, "押す前に読んでいた");
+      assert.equal(at.now.diffs, 0);
+      at.now.cut = false;
+      await notice.getByRole("button", { name: "もう一度", exact: true }).click();
+      await shows(at.summary, REPORT.did);
+      await at.page.getByText("crates/cart/src/total.rs").waitFor();
+      assert.deepEqual(at.errors, []);
+    };
+  }
 
   let failed = 0;
   for (const [name, check] of Object.entries(checks)) {

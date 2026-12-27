@@ -18,6 +18,10 @@ public enum EventStreamItem: Sendable, Equatable {
     case failed(DeckClientError)
 }
 
+/// 出来事のストリームに、これだけ何も届かなければ切れたとみなす秒数（#61）。サービスは30秒ごとにコメント行を
+/// 送るので、それが少し遅れても切らず、黙って切れた接続には60秒以内に気づいてつなぎ直せる長さにする。
+let eventStreamSilence: TimeInterval = 45
+
 /// つなぎ直すまでの待ち時間。失敗が続くと倍にし、つながったら戻す。
 public struct RetryPolicy: Sendable {
     public let initial: TimeInterval
@@ -63,8 +67,7 @@ extension DeckAPIClient {
                     .streamEvents,
                     query: [("since", cursor.map { String($0) }), ("detail", detail.rawValue)])
                 request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                // サービスは30秒ごとにコメント行を送る。これより長く何も届かなければ切れたとみなす。
-                request.timeoutInterval = 90
+                request.timeoutInterval = eventStreamSilence
 
                 var parser = SSEParser()
                 let connection = transport.stream(request)

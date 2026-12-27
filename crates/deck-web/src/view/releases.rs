@@ -9,6 +9,7 @@ use crate::client;
 use crate::releases::{self as logic, Row};
 use crate::route;
 use crate::sync::Shared;
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::minute;
@@ -92,17 +93,16 @@ impl Band {
 /// 出さない。
 #[component]
 pub fn ReleaseBand(shared: Shared, project: ProjectId) -> impl IntoView {
-    view! {
-        <Suspense fallback=|| ()>
-            {Suspend::new(release_band(shared, project))}
-        </Suspense>
-    }
+    Part::new("main に入れる帯")
+        .loading(|| ())
+        .show(move || release_band(shared, project.clone()))
 }
 
-/// たまにしか使わないので、WASM を分けるビルドでは別の WASM から読む（#520）。看板の WASM を大きくしない。
-#[cfg_attr(feature = "split", lazy)]
-async fn release_band(shared: Shared, project: ProjectId) -> AnyView {
-    view! { <LoadedBand shared=shared project=project /> }.into_any()
+split_fn! {
+    /// たまにしか使わないので、WASM を分けるビルドでは別の WASM から読む（#520）。看板の WASM を大きくしない。
+    fn release_band(shared: Shared, project: ProjectId) -> AnyView {
+        view! { <LoadedBand shared=shared project=project /> }.into_any()
+    }
 }
 
 #[component]
