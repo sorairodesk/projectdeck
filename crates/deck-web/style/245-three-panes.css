@@ -4,6 +4,18 @@
    判断待ちの欄の幅は --pane-asks。畳んでいる間は、開け閉めのボタンと右の間の分だけを残す */
 /* 道具は、取り直すの名前が付いた分だけ --width-tools より広い。見出しと知らせに重ならないよう、その分も空ける */
 .shell-main { --tools-room: calc(var(--width-tools) + var(--size-control) + var(--space-6)); }
+/* つながらない間は、道具に「オフライン」（010-base.css の .link-state）が増える。その分も空ける（#2221） */
+.shell-main:has(.top .link-state.offline) {
+  --tools-room: calc(var(--width-tools) + var(--size-control) + var(--space-6) + var(--text-md) * 5 + var(--size-dot-md) + var(--space-3) * 3 + var(--space-4));
+}
+/* スマホ幅より少し広いだけの画面では、その分を空けると知らせが1行に数文字になる。道具の下から幅いっぱいに置く */
+@media (min-width: 760px) and (max-width: 959px) {
+  .shell-main:has(.top .link-state.offline) > main > .notice { margin-right: 0; }
+  .shell-main:has(.top .link-state.offline) > main > .notice:first-child { margin-top: calc(var(--size-control) + var(--space-4)); }
+}
+@media (min-width: 760px) and (max-width: 959px) and (pointer: coarse) {
+  .shell-main:has(.top .link-state.offline) > main > .notice:first-child { margin-top: calc(var(--size-touch) + var(--space-4)); }
+}
 .shell-main:has(.works-split.three-panes) {
   --pane-asks: calc(var(--size-control) + var(--space-5) + var(--border-hair) * 2);
   /* 看板の右に並べた欄と、その間の幅 */

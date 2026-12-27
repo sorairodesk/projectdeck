@@ -45,7 +45,3 @@
   .bot-control-panel { max-height: calc(100dvh - var(--size-icon-lg) - var(--space-6) * 4 - env(safe-area-inset-bottom)); }
   .bot-control-panel .actions button, .bot-control-items a, .bot-control-note input, .bot-control-panel summary { min-height: var(--size-touch); }
 }
-@media (max-width: 759px) {
-  /* 右上の道具の左に残る幅では数文字ごとに折れるので、道具の下から幅いっぱいに置く */
-  main > .bot-control-band { margin-top: calc(var(--size-touch) + var(--space-4)); margin-right: 0; }
-}
