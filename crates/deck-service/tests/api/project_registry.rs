@@ -88,7 +88,7 @@ impl CommandRunner for Gh {
             let mut state = self.0.lock().unwrap();
             match args[..2] {
                 _ if lookup => state.before_answer.take(),
-                ["issue", "list"] => state.during_fetch.take(),
+                ["api", "graphql"] if line.contains("list: issues(") => state.during_fetch.take(),
                 _ => None,
             }
         };
@@ -125,7 +125,6 @@ impl CommandRunner for Gh {
                 "isPrivate": false, "isArchived": false, "isEmpty": false,
                 "hasIssuesEnabled": true, "viewerPermission": "WRITE", "diskUsage": 2048,
                 "defaultBranchRef": {"name": "main"},
-                "issues": {"totalCount": 1}, "pullRequests": {"totalCount": 0},
                 "refactors": {"nodes": []},
             });
             if let Some(base) = field("base=refs/heads/") {
@@ -149,14 +148,23 @@ impl CommandRunner for Gh {
                     "rateLimit": {"remaining": 5000, "resetAt": "2026-12-24T10:00:00Z"},
                 }}),
             ),
-            ["issue", "list"] => answer(
-                0,
-                json!([{
+            // 作業の取得の一覧。Issue は1件、PR はない。
+            ["api", "graphql"] if line.contains("list: ") => {
+                let issue = json!({
                     "number": 1, "title": "最初の Issue", "state": "OPEN",
-                    "updatedAt": "2026-12-24T09:00:00Z", "author": {"login": "Deck"},
-                }]),
-            ),
-            ["pr", "list"] => answer(0, json!([])),
+                    "updatedAt": "2026-12-24T09:00:00Z", "labels": {"nodes": []},
+                    "author": {"__typename": "User", "login": "Deck"},
+                });
+                let nodes = match line.contains("list: issues(") {
+                    true => vec![issue],
+                    false => vec![],
+                };
+                let list = json!({
+                    "nodes": nodes,
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                });
+                answer(0, json!({"data": {"repository": {"list": list}}}))
+            }
             _ => answer(1, json!({})),
         }
     }
@@ -575,14 +583,9 @@ async fn refusals_leave_everything_as_it_was() {
     assert!(login.contains("Me") && login.contains("Deck"), "{login}");
 
     // GitHub の様子。
-    for (field, value) in [
-        ("hasIssuesEnabled", json!(false)),
-        ("issues", json!({"totalCount": 1000})),
-        ("pullRequests", json!({"totalCount": 1000})),
-    ] {
-        deck.gh.change(move |found| found[field] = value.clone());
-        deck.refused(&app(), Invalid).await;
-    }
+    deck.gh
+        .change(|found| found["hasIssuesEnabled"] = json!(false));
+    deck.refused(&app(), Invalid).await;
     deck.gh.0.lock().unwrap().change = None;
     deck.gh.0.lock().unwrap().missing = true;
     let missing = deck.refused(&app(), Invalid).await;
