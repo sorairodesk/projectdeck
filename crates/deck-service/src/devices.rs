@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex};
 
 use deck_agent::{RemoteHost, SshKeys};
 use deck_api::{
-    BotHost, DataHostChoice, Device, DeviceKind, DeviceList, HostCapacityList, HostId, HostPlan,
-    PlanError, ProjectHostPool, ProjectHosts, ProjectId, SetProjectHostsRequest, Timestamp,
-    WorkHostChoice,
+    BindingTarget, BotHost, DataHostChoice, Device, DeviceKind, DeviceList, HostCapacityList,
+    HostId, HostPlan, PlanError, ProjectHostPool, ProjectHosts, ProjectId, SetProjectHostsRequest,
+    Timestamp, WorkHostChoice,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +44,9 @@ const GO_AHEAD_NOTICE_SECS: i64 = 24 * 3600;
 
 /// 切る前の知らせを送れなかったとき、送り直すまでの秒数。
 const NOTICE_RETRY_SECS: i64 = 10 * 60;
+
+/// 利用枠が切れて選び直したホストに作業フォルダを用意できなかったとき、同じ作業をまたそこで試すまでの秒数（#1823）。
+const NO_FOLDER_REST_SECS: i64 = 5 * 60;
 
 /// SSH で入って作業用のセッションを動かす端末の設定。
 #[derive(Clone)]
@@ -213,6 +216,8 @@ pub struct Devices {
     seen: Timestamp,
     /// もうすぐ切れることを、最後に送ろうとした時刻。
     noticed: Mutex<Option<Timestamp>>,
+    /// 選び直したのに作業フォルダを用意できなかったホストと作業と、その時刻。ほかのロックを持ったまま取ってよい。
+    no_folder: Mutex<Vec<(HostId, BindingTarget, Timestamp)>>,
 }
 
 impl Devices {
@@ -236,6 +241,7 @@ impl Devices {
             clock: Arc::new(SystemClock),
             seen: SystemClock.now(),
             noticed: Mutex::new(None),
+            no_folder: Mutex::default(),
         }
     }
 
@@ -283,6 +289,7 @@ impl Devices {
             clock: Arc::new(SystemClock),
             seen: SystemClock.now(),
             noticed: Mutex::new(None),
+            no_folder: Mutex::default(),
         })
     }
 
@@ -321,6 +328,24 @@ impl Devices {
         self.seen = clock.now();
         self.clock = clock;
         self
+    }
+
+    /// 利用枠が切れて選び直した `host` に、`work` の作業フォルダを用意できなかった。
+    pub(crate) fn note_no_folder(&self, host: &HostId, work: &BindingTarget, now: Timestamp) {
+        let mut failed = crate::service::lock(&self.no_folder);
+        failed.retain(|(_, _, at)| at.secs_until(now) < NO_FOLDER_REST_SECS);
+        failed.push((host.clone(), work.clone(), now));
+    }
+
+    /// `work` の作業フォルダを用意できなかったばかりで、選び直すときの候補から外すホスト。見回りのたびに SSH で
+    /// つなぎに行かないようにする。
+    pub(crate) fn without_folder(&self, work: &BindingTarget, now: Timestamp) -> Vec<HostId> {
+        let failed = crate::service::lock(&self.no_folder);
+        let rests = |(_, of, at): &&(HostId, BindingTarget, Timestamp)| {
+            of == work && at.secs_until(now) < NO_FOLDER_REST_SECS
+        };
+        let hosts = failed.iter().filter(rests);
+        hosts.map(|(host, ..)| host.clone()).collect()
     }
 
     /// ホストの作業用のセッションの上限。書いていなければ `None`。
@@ -949,7 +974,7 @@ fn save(file: &Path, saved: &Saved) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{FallbackReason, PlanNote};
+    use deck_api::{FallbackReason, PlanNote, TrackId};
 
     use super::*;
 
@@ -1024,6 +1049,18 @@ mod tests {
     }
 
     /// 7日ちょうどで切れ、起こし直しても、ON にし直しても、切る時刻は1つに決まる。Mac の印は切らない。
+    /// 作業フォルダを用意できなかった覚えは、その作業だけに効き、5分で切れる（#1823）。
+    #[test]
+    fn a_host_without_a_folder_rests_only_for_that_work() {
+        let devices = Devices::none();
+        let host = HostId("mac".into());
+        let work = |id: &str| BindingTarget::Track(TrackId(id.into()));
+        devices.note_no_folder(&host, &work("a"), at(0));
+        assert_eq!(devices.without_folder(&work("a"), at(299)), [host]);
+        assert_eq!(devices.without_folder(&work("b"), at(0)), []);
+        assert_eq!(devices.without_folder(&work("a"), at(300)), []);
+    }
+
     #[test]
     fn the_phone_flag_turns_off_after_a_week() {
         let (_, load) = phone_in("week");

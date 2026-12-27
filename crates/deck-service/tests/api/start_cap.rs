@@ -840,19 +840,27 @@ async fn the_limit_of_the_account_the_work_starts_on_counts() {
     assert_eq!(start(&h, &app, 2).await["reason"], "usage");
 }
 
-/// 作業フォルダを用意した数を数える Mac（「開発に使える」の印は立ててある）と、サービスの PC。端末を決めていない企画の
-/// 作業は、同じだけ空いていれば Mac で始まる。
+/// 作業フォルダを用意しようとした数を数える Mac（「開発に使える」の印は立ててある）と、サービスの PC。端末を決めていない
+/// 企画の作業は、同じだけ空いていれば Mac で始まる。
 struct TwoHosts {
     h: Harness,
     app: Router,
     folders: Arc<std::sync::atomic::AtomicUsize>,
+    /// Mac に作業フォルダを用意できない。
+    no_folder: Arc<std::sync::atomic::AtomicBool>,
 }
 
 const MAC: &str = "macbook";
 
 async fn two_hosts() -> TwoHosts {
+    two_hosts_with(true).await
+}
+
+/// `here` でなければ、サービスの PC に作業フォルダを用意できない。
+async fn two_hosts_with(here: bool) -> TwoHosts {
     let folders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let made = folders.clone();
+    let no_folder = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (made, fails) = (folders.clone(), no_folder.clone());
     let mac = DeviceSettings {
         id: HostId(MAC.into()),
         name: "MacBook".into(),
@@ -863,16 +871,31 @@ async fn two_hosts() -> TwoHosts {
             program: "/Users/user/.local/bin/claude".into(),
             workspaces: Arc::new(move |_, _, _| {
                 made.fetch_add(1, Ordering::SeqCst);
-                Ok(PathBuf::from("/Users/user/wt"))
+                match fails.load(Ordering::SeqCst) {
+                    true => Err("clone がない".into()),
+                    false => Ok(PathBuf::from("/Users/user/wt")),
+                }
             }),
         }),
         mounts: Vec::new(),
     };
     let devices = Devices::in_memory(vec![mac]).serving(HostId("server".into()), Vec::new());
-    let (h, app) = open_queue(devices).await;
+    let (h, app) = queue_on(harness_full(
+        MemoryStore::default(),
+        None,
+        here,
+        None,
+        devices,
+    ))
+    .await;
     let on = SetDeviceAvailableRequest { available: true };
     read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
-    TwoHosts { h, app, folders }
+    TwoHosts {
+        h,
+        app,
+        folders,
+        no_folder,
+    }
 }
 
 impl TwoHosts {
@@ -965,6 +988,102 @@ async fn work_waits_for_the_limit_when_no_host_has_room() {
     t.h.advance(3_660);
     t.h.service.start_ready_tracks().unwrap();
     assert_eq!((t.ran_on(), t.folders()), (vec![None], 0));
+
+    // 先に選んだ端末のほうが早く戻るときも、早いほうの時刻を出す。
+    let t = two_hosts().await;
+    t.out(None, MAC, RateLimitKind::Session, 3_600);
+    t.out(None, "server", RateLimitKind::Session, 7_200);
+    assert_eq!(start(&t.h, &t.app, 1).await["reason"], "usage");
+    let waited = log(&t.h);
+    let back = &waited.last().unwrap()["back_at"];
+    assert_eq!(back, &json!(soonest.unwrap()), "{waited:?}");
+}
+
+/// 選び直した端末に作業フォルダを用意できなくても、枠の戻りを待つ作業を待ちから外さない（続けて2回でも）。端末には、
+/// 見回りのたびにはつなぎに行かない。bot の初めての頼み・順番待ちの頼み・自動の開始で同じ。
+#[tokio::test]
+async fn a_host_without_a_folder_leaves_the_wait_for_the_limit() {
+    for by in ["asked", "queued", "auto"] {
+        for mac_recovers in [false, true] {
+            let t = two_hosts().await;
+            let first = started_session(&start(&t.h, &t.app, 2).await);
+            put_on_mac(&t.h, &first, SessionState::Working);
+            assert_eq!((t.ran_on().len(), t.folders()), (1, 1));
+            t.no_folder.store(true, Ordering::SeqCst);
+            t.out(None, "server", RateLimitKind::Session, 7_200);
+            let round = || t.h.service.start_ready_tracks().unwrap();
+            match by {
+                "asked" => {
+                    let held = start(&t.h, &t.app, 1).await;
+                    assert_eq!(
+                        (&held["status"], &held["reason"]),
+                        (&json!("waiting"), &json!("usage"))
+                    );
+                }
+                "queued" => {
+                    // どちらの枠も切れている間に並び、Mac の枠だけが先に戻る。
+                    t.out(None, MAC, RateLimitKind::Session, 600);
+                    assert_eq!(start(&t.h, &t.app, 1).await["reason"], "usage");
+                    assert_eq!(t.folders(), 1);
+                    t.h.advance(660);
+                    round();
+                }
+                _ => {
+                    auto(&t.h, 1, "1 を実装する").await;
+                    round();
+                }
+            }
+            assert_eq!(t.folders(), 2, "{by}");
+            // 続けて用意できなくても、わけを変えずに待つ。つなぎに行くのは5分に1回。
+            for minute in 1..=12 {
+                t.h.advance(60);
+                round();
+                let label = badge(&t.h, 1).await.unwrap();
+                assert!(label.contains("利用枠の戻り待ち"), "{by}: {label}");
+                assert_eq!(t.folders(), 2 + minute / 5, "{by}: {minute} 分");
+            }
+            assert_eq!(t.ran_on().len(), 1, "{by}");
+            let last = log(&t.h).pop().unwrap();
+            assert_eq!(
+                (&last["kind"], &last["reason"]),
+                (&json!("waited"), &json!("usage")),
+                "{by}"
+            );
+            let host = match mac_recovers {
+                true => {
+                    t.no_folder.store(false, Ordering::SeqCst);
+                    t.h.advance(180);
+                    Some(MAC.into())
+                }
+                false => {
+                    t.h.advance(7_200);
+                    None
+                }
+            };
+            round();
+            assert_eq!(t.ran_on(), [Some(MAC.into()), host], "{by}");
+        }
+    }
+}
+
+/// 選び直した先がサービスの PC で、そこに作業フォルダを用意できないときも、同じように枠の戻りを待つ。
+#[tokio::test]
+async fn the_service_host_without_a_folder_leaves_the_wait_for_the_limit() {
+    let t = two_hosts_with(false).await;
+    t.out(None, MAC, RateLimitKind::Session, 3_600);
+    assert_eq!(start(&t.h, &t.app, 1).await["reason"], "usage");
+    auto(&t.h, 2, "2 を実装する").await;
+    for _ in 0..3 {
+        t.h.advance(300);
+        t.h.service.start_ready_tracks().unwrap();
+    }
+    assert_eq!((t.ran_on().len(), t.folders()), (0, 0));
+    t.h.advance(3_660);
+    t.h.service.start_ready_tracks().unwrap();
+    assert_eq!(t.ran_on(), [Some(MAC.into())]);
+    t.h.advance(300);
+    t.h.service.start_ready_tracks().unwrap();
+    assert_eq!(t.ran_on().len(), 2);
 }
 
 /// 枠のある端末が混んでいるときも、わけは利用枠の戻り待ちのまま。

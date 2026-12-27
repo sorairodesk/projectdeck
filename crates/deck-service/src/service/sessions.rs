@@ -875,12 +875,18 @@ impl Service {
         // ログインの利用枠が切れていたホストと、その断り（いちばん早く戻るもの）。
         let mut spent: Vec<HostId> = Vec::new();
         let mut refused: Option<(Timestamp, ApiError)> = None;
-        let (data, remote, harness, source, (model, lowered_from, once, login, account)) = loop {
+        // 前に選び直したとき、作業フォルダを用意できなかったホスト。選び直すときだけ外す。
+        let without_folder = self.devices.without_folder(primary, self.clock.now());
+        let (host, data, remote, harness, source, (model, lowered_from, once, login, account)) = loop {
             // 作業用のセッションは、企画で決めた PC（決めていなければ、空きを見て選んだホスト）で動かし、
             // 作業フォルダは企画で決めたデータの PC に置く。
             let (run, data) = match role {
                 SessionRole::Work => {
-                    let plan = match self.place_work(&state, chosen_for, primary, asked, &spent) {
+                    let except = match spent.is_empty() {
+                        true => Vec::new(),
+                        false => [&spent[..], &without_folder[..]].concat(),
+                    };
+                    let plan = match self.place_work(&state, chosen_for, primary, asked, &except) {
                         Ok(plan) => plan,
                         // 残りのホストには置けないので、枠が戻るのを待つ。
                         Err(error) => return Err(refused.map_or(error, |(_, limit)| limit)),
@@ -917,7 +923,7 @@ impl Service {
                 false => self.refuse_other_login_on_limit(&targets, host, &model),
             };
             let error = match open.and_then(|()| settle(remote.as_ref(), model, source)) {
-                Ok(settled) => break (data, remote, harness, source, settled),
+                Ok(settled) => break (host, data, remote, harness, source, settled),
                 Err(error) => error,
             };
             let Some(back) = limit_refusal_until(&error.message) else {
@@ -934,15 +940,8 @@ impl Service {
             refused = Some(limit);
             spent.push(host.clone());
         };
-        if !spent.is_empty() {
-            let spent: Vec<&str> = spent.iter().map(|host| host.0.as_str()).collect();
-            eprintln!(
-                "deck-service: {} のログインの利用枠が切れているので、別の端末で作業を始める",
-                spent.join("・")
-            );
-        }
         let defaults = harness.as_ref().map(|h| &h.harness);
-        let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
+        let folder = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
             Some((remote, device)) => {
                 let hint = WorkHint {
                     guarded: &[],
@@ -950,10 +949,30 @@ impl Service {
                 };
                 (remote.workspaces)(role, primary, hint).map_err(|reason| {
                     conflict(format!("{DEVICE_FOLDER}（{}）: {reason}", device.name))
-                })?
+                })
             }
-            None => self.folder_here(role, primary, hint)?,
+            None => self.folder_here(role, primary, hint),
         };
+        let cwd = match (folder, refused) {
+            (Ok(cwd), _) => cwd,
+            // 選び直したホストで始められないだけなので、枠が戻るのを待つ。フォルダのわけで断ると、待つのをやめてしまう。
+            (Err(error), Some((_, limit))) => {
+                self.devices.note_no_folder(host, primary, self.clock.now());
+                eprintln!(
+                    "deck-service: 利用枠が切れていない {} で作業を始められないので、枠が戻るのを待つ: {}",
+                    host.0, error.message
+                );
+                return Err(limit);
+            }
+            (Err(error), None) => return Err(error),
+        };
+        if !spent.is_empty() {
+            let spent: Vec<&str> = spent.iter().map(|host| host.0.as_str()).collect();
+            eprintln!(
+                "deck-service: {} のログインの利用枠が切れているので、別の端末で作業を始める",
+                spent.join("・")
+            );
+        }
         // 前の会話の失敗のわけを、次の会話に渡す。利用者が始めるものは、利用者の書いた指示だけで始める。
         let failures = match (role, by) {
             (SessionRole::Work, StartedBy::Bot) if !continues => self.past_failures(&targets),

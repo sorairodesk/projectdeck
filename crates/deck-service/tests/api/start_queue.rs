@@ -31,7 +31,11 @@ pub(crate) async fn open_queue_in(
     devices: Devices,
     idle_stop_secs: Option<u32>,
 ) -> (Harness, Router) {
-    let h = harness_full(store, None, true, idle_stop_secs, devices);
+    queue_on(harness_full(store, None, true, idle_stop_secs, devices)).await
+}
+
+/// `h` に、[`open_queue_with`] の dot と Track を置く。
+pub(crate) async fn queue_on(h: Harness) -> (Harness, Router) {
     h.service.poll_works().unwrap();
     let create = CreateCoordinatorRequest {
         project: ProjectId("p".into()),
