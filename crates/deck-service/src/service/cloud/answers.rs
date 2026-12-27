@@ -506,8 +506,9 @@ impl Service {
         }
         match look.projects(item) {
             Some(projects) => look.seen.mail_withheld(&projects),
-            // どの企画にも結び付いていないセッションは、上で見たアカウントだけで決まる。
-            None => session.is_none() && look.seen.any_withheld(),
+            // どの企画にも結び付いていないセッションは、上で見たアカウントだけで決まる。ただし bot の書き込みの
+            // 承認に付くのは頼んだ bot の会話で、書き込む先ではないので、会話がないときと同じに決める（#1007）。
+            None => (session.is_none() || is_dot_write(&item.id)) && look.seen.any_withheld(),
         }
     }
 
