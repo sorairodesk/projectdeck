@@ -414,14 +414,28 @@ async fn withdrawn_work_is_not_continued_after_a_restart() {
             if case == "見送る" {
                 decline(&h, &track).await;
             }
+            let said = |role, seq| ConversationMessage {
+                role,
+                at: h.clock.now(),
+                ..message(&id.0, seq, vec![text_block("片付けて")])
+            };
             if case == "Idea に戻したあとに頼む" {
                 h.advance(5);
-                h.emit(vec![DeckEvent::MessageAppended(ConversationMessage {
-                    role: MessageRole::User,
-                    at: h.clock.now(),
-                    ..message(&id.0, 900, vec![text_block("片付けて")])
-                })]);
+                h.emit(vec![DeckEvent::MessageAppended(said(
+                    MessageRole::User,
+                    900,
+                ))]);
             }
+            // 返答と、サブエージェントの中の発言は、頼みに数えない。頼みが1ページより前にあっても見つける。
+            h.advance(5);
+            let mut later: Vec<_> = (901..1150)
+                .map(|seq| said(MessageRole::Assistant, seq))
+                .collect();
+            later.push(ConversationMessage {
+                parent_tool_use_id: Some("toolu-1".into()),
+                ..said(MessageRole::User, 1150)
+            });
+            h.emit(later.into_iter().map(DeckEvent::MessageAppended).collect());
             let mut asks = h.service.snapshot().unwrap().sessions;
             asks.retain(|s| s.id == id);
             let mut asks = asks.remove(0);
