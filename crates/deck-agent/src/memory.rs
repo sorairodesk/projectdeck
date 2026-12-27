@@ -23,8 +23,11 @@ const PROMPT_HANDOFF_BYTES: usize = 32 * 1024;
 /// 指示と合わせた全体の上限。
 const PROMPT_BYTES: usize = 96 * 1024;
 const MEMORY_INTRO: &str = "\n\n## あなたの記憶（memory.md）\n\n過去の会話から保存した記録です。上の決まりと食い違うときは上を優先し、利用者の今の指示と食い違うときは利用者に確かめてください。\n\n";
+/// 記憶を省いたときに書く件数の文のために空けておく分（[`fit_memory`]）。
+const MEMORY_CUT_ROOM: usize = 512;
+/// 項目の次の行に書く根拠の頭。
+const SOURCE_LINE: &str = "  - 根拠: ";
 /// 入りきらずに切ったときに添える文（#2392）。だまって欠けると、bot は全部を読んだつもりで続ける。
-const MEMORY_CUT: &str = "（長いため、ここより古い記憶は省いています）\n\n";
 const HANDOFF_CUT: &str =
     "\n\n（長いため、引き継ぎはここで切れています。この後ろの中身は渡っていません）\n";
 
@@ -168,37 +171,52 @@ impl DotFiles {
         Ok(parse_memory(&read_or_empty(&self.memory_path())?))
     }
 
-    /// 記憶を末尾に足す。同じ種類と本文の項目がもうあれば足さない。足した件数を返す。
+    /// 記憶を末尾に足し、足した件数を返す。同じ種類と本文の項目がもうあれば、数は増やさず末尾へ移す
+    /// （言い直したことは新しいものとして残す。起動の指示に入りきらないときは、古いほうから省くため）。
     pub fn append_memory(&self, entries: &[MemoryEntry]) -> io::Result<usize> {
         let mut text = read_or_empty(&self.memory_path())?;
-        let mut known: Vec<(MemoryKind, String)> = parse_memory(&text)
-            .into_iter()
-            .map(|entry| (entry.kind, entry.text))
-            .collect();
         if text.is_empty() {
             text.push_str("# 記憶\n\n");
         } else if !text.ends_with('\n') {
             text.push('\n');
         }
+        let mut items: Vec<(String, Option<MemoryEntry>)> = blocks(&text)
+            .into_iter()
+            .map(|block| (block.text.to_string(), block.entry))
+            .collect();
+        let mut changed = false;
         let mut added = 0;
         for entry in entries {
-            let body = one_line(&entry.text);
-            if body.is_empty() || known.contains(&(entry.kind, body.clone())) {
+            let mut entry = MemoryEntry {
+                text: one_line(&entry.text),
+                source: entry.source.as_deref().map(one_line),
+                ..entry.clone()
+            };
+            if entry.text.is_empty() {
                 continue;
             }
-            text.push_str(&format!(
-                "- {} {}: {body}\n",
-                entry.at,
-                kind_name(entry.kind)
-            ));
-            if let Some(source) = &entry.source {
-                text.push_str(&format!("  - 根拠: {}\n", one_line(source)));
+            let same = items.iter().position(|(_, known)| {
+                let known = known.as_ref();
+                known.is_some_and(|known| known.kind == entry.kind && known.text == entry.text)
+            });
+            match same {
+                Some(same) if same + 1 == items.len() => continue,
+                Some(same) => {
+                    let (_, before) = items.remove(same);
+                    entry.source = entry.source.or_else(|| before?.source);
+                }
+                None => added += 1,
             }
-            known.push((entry.kind, body));
-            added += 1;
+            let mut line = format!("- {} {}: {}\n", entry.at, kind_name(entry.kind), entry.text);
+            if let Some(source) = &entry.source {
+                line.push_str(&format!("{SOURCE_LINE}{source}\n"));
+            }
+            items.push((line, Some(entry)));
+            changed = true;
         }
-        if added > 0 {
+        if changed {
             self.prepare()?;
+            let text: String = items.into_iter().map(|(text, _)| text).collect();
             write_atomic(&self.memory_path(), &text)?;
         }
         Ok(added)
@@ -263,15 +281,10 @@ impl DotFiles {
         }
         let mut text = instructions.to_string();
         let memory = read_or_empty(&self.memory_path())?;
-        let rest = room.saturating_sub(handoff.len() + MEMORY_INTRO.len() + MEMORY_CUT.len());
-        if !memory.is_empty() && rest > 0 {
+        let rest = room.saturating_sub(handoff.len() + MEMORY_INTRO.len());
+        if !memory.is_empty() && rest > MEMORY_CUT_ROOM {
             text.push_str(MEMORY_INTRO);
-            // 新しい項目ほど大事なので、あふれたら古いほうを落とす。
-            let kept = tail(&memory, PROMPT_MEMORY_BYTES.min(rest));
-            if kept.len() < memory.len() {
-                text.push_str(MEMORY_CUT);
-            }
-            text.push_str(kept);
+            text.push_str(&fit_memory(&memory, PROMPT_MEMORY_BYTES.min(rest)));
         }
         text.push_str(&handoff);
         self.prepare()?;
@@ -302,19 +315,6 @@ fn head(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// 末尾の `max` バイトまで。途中の行は落とす。
-fn tail(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut start = text.len() - max;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    let rest = &text[start..];
-    rest.split_once('\n').map_or(rest, |(_, rest)| rest)
-}
-
 fn read_or_empty(path: &Path) -> io::Result<String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
@@ -331,30 +331,97 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     fs::rename(&temp, path)
 }
 
-fn parse_memory(text: &str) -> Vec<MemoryEntry> {
-    let mut entries: Vec<MemoryEntry> = Vec::new();
-    let mut open = false;
-    for line in text.lines() {
-        if let Some(source) = line.strip_prefix("  - 根拠: ") {
-            if open && let Some(entry) = entries.last_mut() {
+/// 記憶の1項目の行。根拠は次の行にあるので、ここでは読まない。
+fn parse_entry(line: &str) -> Option<MemoryEntry> {
+    let (at, rest) = line.strip_prefix("- ")?.split_once(' ')?;
+    let (kind, body) = rest.split_once(": ")?;
+    Some(MemoryEntry {
+        at: Timestamp::parse_rfc3339(at).ok()?,
+        kind: memory_kind(kind)?,
+        text: body.trim().to_string(),
+        source: None,
+    })
+}
+
+/// `memory.md` の1まとまり：項目と根拠の行、または手で書いた1行。後ろの空行も含む。つなぐと元の文に戻る。
+struct Block<'a> {
+    text: &'a str,
+    /// 手で書いた行なら `None`。
+    entry: Option<MemoryEntry>,
+}
+
+impl Block<'_> {
+    /// 残す順（小さいほうが先）。利用者が決めたことを、ほかより先に残す。
+    fn rank(&self) -> usize {
+        match self.entry.as_ref().map(|entry| entry.kind) {
+            None | Some(MemoryKind::Rule) => 0,
+            Some(MemoryKind::Decision) => 1,
+            Some(MemoryKind::Lesson | MemoryKind::Fact) => 2,
+        }
+    }
+}
+
+fn blocks(text: &str) -> Vec<Block<'_>> {
+    let mut found: Vec<Block> = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        let from = end;
+        end += line.len();
+        let follows = line.trim().is_empty() || line.starts_with(SOURCE_LINE);
+        if let Some(last) = found.last_mut().filter(|_| follows) {
+            last.text = &text[start..end];
+            if let (Some(entry), Some(source)) = (&mut last.entry, line.strip_prefix(SOURCE_LINE)) {
                 entry.source = Some(source.trim().to_string());
             }
             continue;
         }
-        let entry = line.strip_prefix("- ").and_then(|rest| {
-            let (at, rest) = rest.split_once(' ')?;
-            let (kind, body) = rest.split_once(": ")?;
-            Some(MemoryEntry {
-                at: Timestamp::parse_rfc3339(at).ok()?,
-                kind: memory_kind(kind)?,
-                text: body.trim().to_string(),
-                source: None,
-            })
+        start = from;
+        found.push(Block {
+            text: &text[start..end],
+            entry: parse_entry(line),
         });
-        open = entry.is_some();
-        entries.extend(entry);
     }
-    entries
+    found
+}
+
+/// 記憶を `max` バイトに収める。利用者の決まり、判断、ほかの順に、新しいものから残し、並びは変えない。
+/// 省いたら、件数を頭に書く。
+fn fit_memory(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let blocks = blocks(text);
+    let mut left = max.saturating_sub(MEMORY_CUT_ROOM);
+    let mut keep = vec![false; blocks.len()];
+    let mut cut = [0; 3];
+    for (rank, cut) in cut.iter_mut().enumerate() {
+        for (index, block) in blocks.iter().enumerate().rev() {
+            if block.rank() != rank {
+                continue;
+            }
+            if block.text.len() <= left {
+                left -= block.text.len();
+                keep[index] = true;
+            } else {
+                *cut += 1;
+            }
+        }
+    }
+    let [rules, decisions, others] = cut;
+    let mut out = format!(
+        "（長いため、記憶を {} 件省いています。決まり（手で書いた行も含む） {rules} 件、判断 {decisions} 件、ほか {others} 件です。決まり、判断、ほかの順に、新しいものから残しています）\n\n",
+        rules + decisions + others
+    );
+    for (block, _) in blocks.iter().zip(keep).filter(|(_, keep)| *keep) {
+        out.push_str(block.text);
+    }
+    out
+}
+
+fn parse_memory(text: &str) -> Vec<MemoryEntry> {
+    let blocks = blocks(text).into_iter();
+    blocks.filter_map(|block| block.entry).collect()
 }
 
 fn parse_handoff(text: &str) -> Option<Handoff> {
@@ -417,10 +484,11 @@ mod tests {
         // 別の値で開き直しても読める（サービスの再起動）。
         let memory = DotFiles::new(files.root()).memory().unwrap();
         assert_eq!(memory.len(), 2);
-        assert_eq!(memory[0].text, "develop へ直接 push しない");
-        assert_eq!(memory[0].source.as_deref(), Some("利用者"));
-        assert_eq!(memory[1].text, "根拠: コロン: を含む");
-        assert_eq!(memory[1].source, None);
+        assert_eq!(memory[0].text, "根拠: コロン: を含む");
+        assert_eq!(memory[0].source, None);
+        // 言い直したので、末尾へ移っている（#2455）。
+        assert_eq!(memory[1].text, "develop へ直接 push しない");
+        assert_eq!(memory[1].source.as_deref(), Some("利用者"));
     }
 
     #[test]
@@ -566,7 +634,7 @@ mod tests {
                 assert!(prompt.contains(part), "{bytes}: {part}");
             }
             assert!(!prompt.contains(HANDOFF_CUT), "{bytes}");
-            assert!(prompt.contains(MEMORY_CUT) && !prompt.contains("項目0 "));
+            assert!(prompt.contains("件省いています") && !prompt.contains("項目0 "));
         }
     }
 
@@ -600,6 +668,117 @@ mod tests {
         let prompt = fs::read_to_string(prompt).unwrap();
         let kept = prompt.strip_suffix(HANDOFF_CUT).expect("切れたと書く");
         assert!(kept.ends_with(&"長".repeat(10_000)));
+    }
+
+    /// 入りきらないときは、利用者の決まり（と手で書いた行）、判断、ほかの順に残し、省いた件数を書く（#2455）。
+    #[test]
+    fn what_the_user_decided_outlives_the_rest_of_the_memory() {
+        let dir = TempDir::new();
+        let files = DotFiles::new(dir.path());
+        fs::write(files.memory_path(), "# 記憶\n\n手で書いた決まり\n").unwrap();
+        let mut entries = vec![
+            entry(
+                MemoryKind::Rule,
+                &format!("{} 最初の決まり", "い".repeat(80)),
+                Some("利用者の発言"),
+            ),
+            entry(
+                MemoryKind::Decision,
+                &format!("{} 最初の判断", "う".repeat(80)),
+                None,
+            ),
+        ];
+        entries.extend((0..1000).map(|i| {
+            let kind = [MemoryKind::Fact, MemoryKind::Lesson][i % 2];
+            entry(kind, &format!("項目{i} {}", "あ".repeat(40)), None)
+        }));
+        files.append_memory(&entries).unwrap();
+        let prompt = || {
+            let path = files.write_system_prompt("指示", None).unwrap();
+            fs::read_to_string(path).unwrap()
+        };
+        let text = prompt();
+        assert!(text.len() <= MEMORY_INTRO.len() + PROMPT_MEMORY_BYTES + "指示".len());
+        for part in [
+            "手で書いた決まり\n",
+            " 最初の決まり\n  - 根拠: 利用者の発言\n",
+            " 最初の判断\n",
+            "項目999 ",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+        let kept = text.matches("項目").count();
+        let cut = 1000 - kept;
+        let note = format!(
+            "記憶を {cut} 件省いています。決まり（手で書いた行も含む） 0 件、判断 0 件、ほか {cut} 件"
+        );
+        assert!(cut > 0 && text.contains(&note), "{note}");
+        // 残したものの並びは、ファイルのまま。
+        assert!(text.find("最初の決まり") < text.find("最初の判断"));
+        assert!(text.find("項目998 ") < text.find("項目999 "));
+
+        // 決まりだけで入りきらなければ、判断から先を全部省いてから、決まりの古いほうを省く。
+        let rules: Vec<_> = (0..600)
+            .map(|i| {
+                let text = format!("決まり{i} {}", "い".repeat(40));
+                entry(MemoryKind::Rule, &text, None)
+            })
+            .collect();
+        files.append_memory(&rules).unwrap();
+        let text = prompt();
+        assert!(text.contains("決まり599 ") && !text.contains("最初の判断"));
+        assert!(!text.contains("最初の決まり") && !text.contains("項目"));
+        assert!(text.contains("判断 1 件、ほか 1000 件"));
+    }
+
+    /// 省かれた決まりを言い直すと、末尾へ移り、次の指示に入る。数は増えず、ほかの行は変わらない（#2455）。
+    #[test]
+    fn saying_it_again_moves_the_entry_to_the_end() {
+        let dir = TempDir::new();
+        let files = DotFiles::new(dir.path());
+        let long = "い".repeat(80);
+        let words = format!("{long} 最初の決まり");
+        let first = entry(MemoryKind::Rule, &words, Some("利用者"));
+        let mut entries = vec![first.clone()];
+        entries.extend((0..1000).map(|i| {
+            let text = format!("決まり{i} {}", "い".repeat(40));
+            entry(MemoryKind::Rule, &text, None)
+        }));
+        files.append_memory(&entries).unwrap();
+        fs::write(
+            files.memory_path(),
+            fs::read_to_string(files.memory_path()).unwrap() + "\n手で書いた行\n",
+        )
+        .unwrap();
+        let prompt = || {
+            let path = files.write_system_prompt("指示", None).unwrap();
+            fs::read_to_string(path).unwrap()
+        };
+        assert!(!prompt().contains("最初の決まり"));
+
+        let again = MemoryEntry {
+            at: at("2026-12-09T00:00:00Z"),
+            source: None,
+            ..first
+        };
+        assert_eq!(
+            files.append_memory(std::slice::from_ref(&again)).unwrap(),
+            0
+        );
+        let text = fs::read_to_string(files.memory_path()).unwrap();
+        assert!(text.starts_with("# 記憶\n\n- 2026-12-02T00:00:00Z rule: 決まり0 "));
+        // 根拠は、新しく言わなければ前のものを残す。
+        let last =
+            format!("手で書いた行\n- 2026-12-09T00:00:00Z rule: {words}\n  - 根拠: 利用者\n");
+        assert!(text.ends_with(&last));
+        assert_eq!(files.memory().unwrap().len(), 1001);
+        assert!(prompt().contains("最初の決まり"));
+
+        // もう末尾にあるなら、書き直さない。
+        files
+            .append_memory(&[entry(MemoryKind::Rule, &words, None)])
+            .unwrap();
+        assert_eq!(fs::read_to_string(files.memory_path()).unwrap(), text);
     }
 
     #[test]
