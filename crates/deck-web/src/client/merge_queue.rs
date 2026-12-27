@@ -6,7 +6,7 @@ use deck_api::{
 use super::{ClientError, json_call, json_text, new_key};
 use crate::route;
 
-/// PR をマージキューに入れる（`POST /v2/merge-queue`）。入れると Actions のキューにラベルが付き、merge と本番投入の承認になる。
+/// PR をマージキューに入れる（`POST /v2/merge-queue`）。入れることが、キューの merge 先への merge の承認になる。
 pub async fn enqueue_pr(
     project: &ProjectId,
     pr: &GitHubItem,

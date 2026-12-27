@@ -1259,7 +1259,7 @@ public final class DeckModel {
         return ok
     }
 
-    /// PR をマージキューに入れる。入れると merge と本番投入まで進むので、画面で確かめてから呼ぶ。
+    /// PR をマージキューに入れる。入れると merge まで進むので、画面で確かめてから呼ぶ。
     @discardableResult
     public func enqueue(project: ProjectId, pr: GitHubItem) async -> Bool {
         await perform {

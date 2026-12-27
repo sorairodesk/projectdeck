@@ -202,6 +202,19 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/review-head.mjs target/a11y-web http://127.0.0.1:18778
+      # 看板のカードからマージキューに入れる・外す（#2213）。キューの件と口は、検査の中で答える（queue-move.mjs）。
+      - name: カードからキューに入れる・外す
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18780 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18780/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/queue-move.mjs target/a11y-web http://127.0.0.1:18780
       # 役割ごとの既定のモデル（#407）を画面から変えて戻す（role-models.mjs）。
       - name: 役割ごとの既定のモデルを変える
         if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
@@ -245,7 +258,7 @@ jobs:
       - name: 画面の写真を記録に書き出す
         if: ${{ !cancelled() && inputs.print }}
         run: |
-          for file in crates/deck-web/a11y-browser/{schedules,bot-control,tell-now,review-head,role-models,add-project}/*.png; do
+          for file in crates/deck-web/a11y-browser/{schedules,bot-control,tell-now,review-head,queue-move,role-models,add-project}/*.png; do
             echo "BEGIN $(basename "$file")"
             base64 -w 0 "$file"
             echo
@@ -263,6 +276,7 @@ jobs:
             crates/deck-web/a11y-browser/bot-control/
             crates/deck-web/a11y-browser/tell-now/
             crates/deck-web/a11y-browser/review-head/
+            crates/deck-web/a11y-browser/queue-move/
             crates/deck-web/a11y-browser/role-models/
             crates/deck-web/a11y-browser/add-project/
           if-no-files-found: ignore

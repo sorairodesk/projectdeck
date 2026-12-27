@@ -1024,6 +1024,33 @@ fn dot_enqueue_asks_unless_set_to_auto() {
     }
 }
 
+/// 承認の文は、設定した merge 先の名前を言い、本番に入るとは言わない（本番へ入れるのはキューの外、#2211）。
+#[test]
+fn the_dot_enqueue_approval_names_the_base_and_not_production() {
+    for base in ["develop", "release/next"] {
+        let h = harness_with(|c| c.base = base.into());
+        h.open_pr(1);
+        let dot = CoordinatorId(crate::GLOBAL_COORDINATOR.into());
+        let input = serde_json::json!({
+            "project": "project-deck", "repo": "example/project-deck", "number": 1,
+        });
+        h.service.dot_write(&dot, "enqueue_pr", &input).unwrap();
+        let state = h.service.snapshot().unwrap();
+        let [ask] = &state.attention[..] else {
+            panic!("判断待ちが1件でない：{:?}", state.attention);
+        };
+        let wanted = format!("検査が通ったときに {base} に merge します");
+        assert!(ask.ask.contains(&wanted), "{}", ask.ask);
+        let impact = ask.display.as_ref().and_then(|d| d.impact.as_ref());
+        let destinations = &impact.unwrap().destinations;
+        assert_eq!(
+            destinations[..],
+            ["GitHub の example/project-deck#1 を、マージキューの merge 先に merge する"]
+        );
+        assert!(!ask.ask.contains("本番"), "{}", ask.ask);
+    }
+}
+
 #[test]
 fn reviews_in_parallel_before_ci_and_the_bot_enqueues_what_passed() {
     let h = reviewing(false);
