@@ -39,6 +39,7 @@ use super::machine::{self, Audit, Ctx};
 use super::ops::{conflict, fenced, sha256_hex};
 use super::state::{BotState, ExclusionSource};
 use super::{IssueResult, IssueTicket, scope};
+use crate::service::merge_queue::NotWithdrawn;
 use crate::service::{Service, internal, lock};
 
 /// 結果の分からない同じ操作を、送り直すまでの間隔。
@@ -1188,8 +1189,23 @@ pub(super) fn pausing_wait(row: &IssuanceRow, since: Option<Timestamp>, now: Tim
     }
 }
 
-/// 状態の表示に、停止中に外したものと、遅れて自動マージが入り得る PR を足す。
-pub(super) fn show(status: &mut BotControlStatus, state: &BotState, rows: &[IssuanceRow]) {
+/// 状態の表示に、停止中に外したものと、遅れて自動マージが入り得る PR を足す。結果の分からない操作のうち、まだ外せて
+/// いないもの（`left`）に出る分は、外したものには出さない。
+pub(super) fn show(
+    status: &mut BotControlStatus,
+    state: &BotState,
+    rows: &[IssuanceRow],
+    left: &[NotWithdrawn],
+) {
+    let still_on = |row: &IssuanceRow| {
+        left.iter().any(|left| {
+            let same_op = match row.is_op(AUTO_MERGE_OFF) {
+                true => left.auto_merge,
+                false => left.label,
+            };
+            same_op && left.view.pr == row.pr && row.repo.as_ref() == Some(&left.view.repo)
+        })
+    };
     for row in rows {
         let (Some(repo), Some(pr)) = (row.repo.clone(), row.pr) else {
             continue;
@@ -1204,6 +1220,7 @@ pub(super) fn show(status: &mut BotControlStatus, state: &BotState, rows: &[Issu
             && let Some(last) = row.attempts.iter().rfind(|a| {
                 state.stop_generation == Some(a.generation) && a.state != AttemptState::NotSent
             })
+            && !(last.state.open() && still_on(row))
         {
             let what = if row.is_op(AUTO_MERGE_OFF) {
                 "自動マージ"

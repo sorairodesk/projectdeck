@@ -305,12 +305,22 @@ pub fn bot_lines(status: &BotControlStatus, offset_secs: i32) -> Vec<String> {
         let names: Vec<String> = handoffs.iter().map(|s| s.label()).collect();
         lines.push(format!("外に引き渡している範囲：{}", names.join("、")));
     }
-    if !status.not_withdrawn.is_empty() {
-        lines.push(format!(
-            "merge を止められていないかもしれない PR（{} 件）",
-            status.not_withdrawn.len()
-        ));
-        for left in &status.not_withdrawn {
+    let (unchecked, left): (Vec<_>, Vec<_>) = status
+        .not_withdrawn
+        .iter()
+        .partition(|left| left.not_checked_yet());
+    let title = format!(
+        "merge を止められていないかもしれない PR（{} 件）",
+        left.len()
+    );
+    for (title, items) in [
+        (title, left),
+        ("これから PR を確かめるキュー".into(), unchecked),
+    ] {
+        if !items.is_empty() {
+            lines.push(title);
+        }
+        for left in items {
             let pr = left.pr.map(|pr| format!("#{pr}")).unwrap_or_default();
             let since = left
                 .since
@@ -640,7 +650,7 @@ mod tests {
         assert!(lines.contains("deck-cli bot release item-1"), "{lines}");
     }
     #[test]
-    fn the_lines_tell_which_prs_may_still_be_merged() {
+    fn the_lines_tell_which_prs_may_still_be_merged_apart_from_the_ones_not_checked_yet() {
         let mut paused = status(BotPhase::Paused, 3);
         paused.note = None;
         let left = |pr, since| BotNotWithdrawnView {
@@ -651,14 +661,17 @@ mod tests {
             since,
         };
         let since = Timestamp::from_unix_secs(1_797_087_600);
-        paused.not_withdrawn = vec![left(None, None), left(Some(7), since)];
+        paused.not_withdrawn = vec![left(None, None), left(None, since), left(Some(7), since)];
         assert_eq!(
             bot_lines(&paused, 9 * 3600)[3..],
             [
                 "merge を止められていないかもしれない PR（2 件）",
-                "  - example/a 外せていない",
+                "  - example/a 外せていない（12/13 00:00 から）",
                 "    Draft に戻す",
                 "  - example/a#7 外せていない（12/13 00:00 から）",
+                "    Draft に戻す",
+                "これから PR を確かめるキュー",
+                "  - example/a 外せていない",
                 "    Draft に戻す",
             ]
         );

@@ -1080,5 +1080,6 @@ mod test_ideas;
 mod test_map;
 mod withdraw;
 pub(super) use review::{card_badge as review_badge, visible_reviews};
+pub(super) use take_off::NotWithdrawn;
 #[cfg(test)]
 mod tests;

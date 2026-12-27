@@ -1940,7 +1940,7 @@ public struct BotLateAutoMergeView: Codable, Sendable, Equatable, Hashable {
 }
 
 /// 停止中・保護中に、merge を止められていないかもしれない PR。GitHub の利用制限などで、キューの PR を確かめられないか、
-/// 外す操作を断られたときに出し、30秒ごとの見直しで片付けば消える。停止済みになるのは妨げない。
+/// 外す操作を断られたか、その結果を待っているときに出し、30秒ごとの見直しで片付けば消える。停止済みになるのは妨げない。
 public struct BotNotWithdrawnView: Codable, Sendable, Equatable, Hashable {
 	/// `owner/name`。
 	public let repo: String
@@ -1950,7 +1950,7 @@ public struct BotNotWithdrawnView: Codable, Sendable, Equatable, Hashable {
 	public let detail: String
 	/// 起き得ることと、確実に止める手段。
 	public let note: String
-	/// いつから済んでいないか。止めたか起動したあとの、最初の見直しの前なら付かない。
+	/// いつから済んでいないか。止めたか起動した直後で、これから確かめるだけなら付かない。
 	public let since: Date?
 
 	public init(repo: String, pr: UInt32?, detail: String, note: String, since: Date?) {

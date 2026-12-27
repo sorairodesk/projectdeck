@@ -57,15 +57,15 @@ type Round = BTreeMap<Option<u32>, Left>;
 #[derive(Debug, Clone)]
 struct Left {
     since: Timestamp,
-    /// 何のせいか（[`cause`]）。
-    why: String,
+    /// 何のせいか（[`cause`]）。前に送った操作の結果を待っているだけなら `None`。
+    why: Option<String>,
     auto_merge: bool,
     label: bool,
     draft: bool,
 }
 
 impl Left {
-    fn new(since: Timestamp, why: String) -> Self {
+    fn new(since: Timestamp, why: Option<String>) -> Self {
         Self {
             since,
             why,
@@ -76,15 +76,16 @@ impl Left {
     }
 
     fn view(&self, repo: &str, pr: Option<u32>) -> BotNotWithdrawnView {
-        let why = &self.why;
-        let detail = match (pr, self.auto_merge, self.label) {
-            (None, ..) => format!("{why}で、キューの PR を確かめられない"),
-            (_, true, true) => {
-                format!("{why}で外せず、自動マージは有効なままで、キューのラベルも残っている")
-            }
-            (_, true, false) => format!("{why}で外せず、自動マージは有効なまま"),
-            (_, false, true) => format!("{why}で外せず、キューのラベルが残っている"),
-            (_, false, false) => format!("{why}で、今の様子を確かめられない"),
+        let still_on = match (self.auto_merge, self.label) {
+            (true, true) => "自動マージは有効なままで、キューのラベルも残っている",
+            (true, false) => "自動マージは有効なまま",
+            (false, _) => "キューのラベルが残っている",
+        };
+        let detail = match &self.why {
+            None => format!("外す操作の結果を待っていて、最後に見たときは、{still_on}"),
+            Some(why) if pr.is_none() => format!("{why}で、キューの PR を確かめられない"),
+            Some(why) if self.auto_merge || self.label => format!("{why}で外せず、{still_on}"),
+            Some(why) => format!("{why}で、今の様子を確かめられない"),
         };
         let risk = match pr {
             None => "引き戻すはずの PR が merge されることがある",
@@ -105,9 +106,18 @@ impl Left {
     }
 }
 
-/// GitHub の失敗 `why` を、見せる文にする。
+/// 止めているリポジトリの、merge を止められたと確かめられていないもの。
+pub(in crate::service) struct NotWithdrawn {
+    pub view: BotNotWithdrawnView,
+    /// 外す操作が済んでいないもの：自動マージと、キューのラベル。
+    pub auto_merge: bool,
+    pub label: bool,
+}
+
+/// GitHub の失敗 `why` を、見せる文にする。GraphQL の利用制限には HTTP の番号が付かない。
 fn cause(why: &str) -> String {
-    match rate_limited(why) {
+    let graphql = !why.contains("HTTP ") && why.to_ascii_lowercase().contains("rate limit");
+    match rate_limited(why) || graphql {
         true => "GitHub の利用制限".into(),
         false => format!("GitHub のエラー（{why}）"),
     }
@@ -129,17 +139,18 @@ impl TakeOffs {
         let number = Some(pr.number);
         let auto_merge = matches!(what, Withdraw::AutoMergeOff);
         let why = match result {
-            Tracked::NotSent(why) | Tracked::Unreached(why) => cause(why),
-            // 前の送信の結果を待つ間は送り直さない。その前に断られていれば、まだ外せていない。
+            Tracked::NotSent(why) | Tracked::Unreached(why) => Some(cause(why)),
+            // 前の送信の結果を待つ間は送り直さない。`pr` は今読んだ様子なので、まだ外れていない。送り直しを
+            // 断られていれば、そのわけを残す。
             Tracked::Held => {
                 let before = self.left.get(repo).and_then(|round| round.get(&number));
-                match before.filter(|b| if auto_merge { b.auto_merge } else { b.label }) {
-                    Some(before) => before.why.clone(),
-                    None => return,
-                }
+                before
+                    .filter(|b| if auto_merge { b.auto_merge } else { b.label })
+                    .and_then(|b| b.why.clone())
             }
-            // 結果の分からない分は、停止中に外したものに出る。
-            Tracked::Applied | Tracked::Accepted | Tracked::Indeterminate(_) => return,
+            // 外れていれば、次の見直しで消える。
+            Tracked::Indeterminate(_) => None,
+            Tracked::Applied | Tracked::Accepted => return,
         };
         let left = round.entry(number).or_insert_with(|| Left::new(now, why));
         left.auto_merge |= auto_merge;
@@ -151,7 +162,7 @@ impl TakeOffs {
     fn note_unread(&mut self, number: u32, why: &str, now: Timestamp) {
         if let Some(round) = &mut self.round {
             let left = round.entry(Some(number));
-            left.or_insert_with(|| Left::new(now, cause(why)));
+            left.or_insert_with(|| Left::new(now, Some(cause(why))));
         }
     }
 
@@ -169,7 +180,7 @@ impl TakeOffs {
         let mut round = self.round.take().unwrap_or_default();
         let before = self.left.remove(&repo).unwrap_or_default();
         if let Some(why) = failed {
-            round.insert(None, Left::new(now, why));
+            round.insert(None, Left::new(now, Some(why)));
             // 片付いたかを確かめられていないので、前に分かった PR も残す。
             for (pr, left) in &before {
                 round.entry(*pr).or_insert_with(|| left.clone());
@@ -223,7 +234,7 @@ impl Service {
         &self,
         generation: u64,
         fenced: impl Fn(&RepoRef) -> bool,
-    ) -> Vec<BotNotWithdrawnView> {
+    ) -> Vec<NotWithdrawn> {
         let Some(queue) = self.merge_queue.get() else {
             return Vec::new();
         };
@@ -233,16 +244,23 @@ impl Service {
             let repo = repo_name(config);
             match memory.left.get(&repo) {
                 Some(round) if memory.generation == Some(generation) => {
-                    views.extend(round.iter().map(|(pr, left)| left.view(&repo, *pr)));
+                    views.extend(round.iter().map(|(pr, left)| NotWithdrawn {
+                        view: left.view(&repo, *pr),
+                        auto_merge: left.auto_merge,
+                        label: left.label,
+                    }));
                 }
-                _ => views.push(BotNotWithdrawnView {
-                    repo,
-                    pr: None,
-                    detail: "キューの PR をまだ確かめていない".into(),
-                    note:
-                        "ふつうは1分以内に確かめる。急ぐなら、止めたい PR を GitHub で Draft に戻す"
+                _ => views.push(NotWithdrawn {
+                    view: BotNotWithdrawnView {
+                        repo,
+                        pr: None,
+                        detail: "止めたか Deck を起動した直後で、まだ PR を確かめていない".into(),
+                        note: "次の見直し（30秒ごと）で確かめる。急ぐなら、止めたい PR を GitHub で Draft に戻す"
                             .into(),
-                    since: None,
+                        since: None,
+                    },
+                    auto_merge: false,
+                    label: false,
                 }),
             }
         }

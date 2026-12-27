@@ -99,8 +99,8 @@ fn status_paused() -> BotControlStatus {
             BotNotWithdrawnView {
                 repo: "example/other".into(),
                 pr: None,
-                detail: "キューの PR をまだ確かめていない".into(),
-                note: "ふつうは1分以内に確かめる。急ぐなら、止めたい PR を GitHub で Draft に戻す"
+                detail: "止めたか Deck を起動した直後で、まだ PR を確かめていない".into(),
+                note: "次の見直し（30秒ごと）で確かめる。急ぐなら、止めたい PR を GitHub で Draft に戻す"
                     .into(),
                 since: None,
             },

@@ -1225,8 +1225,18 @@ mod tests {
             (r#"[{"type":"UNPROCESSABLE","message":"m"}]"#, true),
             (r#"[{"type":"FORBIDDEN","message":"m"}]"#, true),
             (r#"[{"type":"NOT_FOUND","message":"m"}]"#, true),
+            (r#"[{"type":"RATE_LIMITED","message":"m"}]"#, true),
+            (
+                r#"[{"message":"API rate limit exceeded for user ID 1."}]"#,
+                true,
+            ),
             (r#"[{"message":"Something went wrong"}]"#, false),
+            (
+                r#"[{"type":"RESOURCE_LIMITS_EXCEEDED","message":"m"}]"#,
+                false,
+            ),
             (r#"[{"type":"FORBIDDEN"},{"type":"INTERNAL"}]"#, false),
+            (r#"[{"type":"RATE_LIMITED"},{"type":"INTERNAL"}]"#, false),
         ] {
             let body = format!(r#"{{"data":null,"errors":{errors}}}"#);
             // `gh` は、GraphQL のエラーでは応答を標準出力に出して失敗で終わる。
@@ -1254,6 +1264,65 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, SourceError::Refused(_)), "{error:?}");
         assert_eq!(script.calls.lock().unwrap().len(), 1);
+    }
+
+    /// GraphQL の利用制限は、HTTP の番号のない文で来る。GitHub は受け付ける前に断るので、反映されない（#2208）。
+    #[test]
+    fn a_graphql_rate_limit_without_a_status_is_refused() {
+        let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":false,
+            "base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
+        let body = r#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded for user ID 1."}]}"#;
+        let mixed = r#"{"data":null,"errors":[{"type":"RATE_LIMITED"},{"message":"timeout"}]}"#;
+        let limited = "gh: API rate limit already exceeded for user ID 1.";
+        for (stderr, stdout, refused) in [
+            (limited, body, true),
+            (limited, "", true),
+            ("GraphQL: API rate limit exceeded", "", true),
+            (
+                "gh: You have exceeded a secondary rate limit. Please wait a few minutes",
+                "",
+                true,
+            ),
+            // ほかの失敗も混ざるか、利用制限と言い切っていなければ、結果は分からない。
+            (limited, mixed, false),
+            ("gh: API rate limit exceeded (HTTP 502)", "", false),
+            ("gh: could not check the rate limit: EOF", "", false),
+            (
+                "gh: Something went wrong while executing your query",
+                "",
+                false,
+            ),
+        ] {
+            let exit = || CommandOutput {
+                code: Some(1),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            };
+            let on = AutoMerge::On {
+                expected_head: "abc",
+            };
+            let (github, _) = queue(vec![
+                ok(pr),
+                exit(),
+                ok(pr),
+                ok("[]"),
+                exit(),
+                ok(pr),
+                exit(),
+            ]);
+            for result in [
+                github.set_auto_merge(&repo(), 7, AutoMerge::Off),
+                github.set_auto_merge(&repo(), 7, on),
+                github.mark_ready(&repo(), 7),
+            ] {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    matches!(error, SourceError::Refused(_)),
+                    refused,
+                    "{stderr} {stdout}: {error:?}"
+                );
+            }
+        }
     }
 
     #[test]

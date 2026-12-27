@@ -781,19 +781,8 @@ impl Service {
         docs: &[(BotTable, String, String)],
     ) -> BotControlStatus {
         let mut status = machine::status(state, revision, self.clock.now());
-        let rows = {
-            let inner = lock(&self.inner);
-            super::ideas::overlaid::<IssuanceRow>(inner.store.as_ref(), BotTable::Issuance, docs)
-        };
-        match rows {
-            Ok(rows) => {
-                super::writes::show(&mut status, state, &rows);
-                super::close::show(&mut status, &rows);
-            }
-            Err(_) => status.conditions.push("ledger_unreadable".into()),
-        }
         // 引き渡したリポジトリには外す操作を送らないので、出さない。
-        status.not_withdrawn = self.queue_not_withdrawn(state.generation, |repo| {
+        let left = self.queue_not_withdrawn(state.generation, |repo| {
             let repo = scope::repo_all(&format!("{}/{}", repo.owner, repo.name));
             let over = || {
                 let active = state.exclusions.iter().filter(|e| e.active);
@@ -802,6 +791,18 @@ impl Service {
             (state.phase != BotPhase::Running || over().next().is_some())
                 && over().all(|e| e.source != ExclusionSource::Handoff)
         });
+        let rows = {
+            let inner = lock(&self.inner);
+            super::ideas::overlaid::<IssuanceRow>(inner.store.as_ref(), BotTable::Issuance, docs)
+        };
+        match rows {
+            Ok(rows) => {
+                super::writes::show(&mut status, state, &rows, &left);
+                super::close::show(&mut status, &rows);
+            }
+            Err(_) => status.conditions.push("ledger_unreadable".into()),
+        }
+        status.not_withdrawn = left.into_iter().map(|left| left.view).collect();
         self.bot_show_runs(&mut status, state);
         status
     }

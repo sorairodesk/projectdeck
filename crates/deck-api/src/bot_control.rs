@@ -267,7 +267,7 @@ pub struct BotLateAutoMergeView {
 }
 
 /// 停止中・保護中に、merge を止められていないかもしれない PR。GitHub の利用制限などで、キューの PR を確かめられないか、
-/// 外す操作を断られたときに出し、30秒ごとの見直しで片付けば消える。停止済みになるのは妨げない。
+/// 外す操作を断られたか、その結果を待っているときに出し、30秒ごとの見直しで片付けば消える。停止済みになるのは妨げない。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotNotWithdrawnView {
@@ -280,9 +280,16 @@ pub struct BotNotWithdrawnView {
     pub detail: String,
     /// 起き得ることと、確実に止める手段。
     pub note: String,
-    /// いつから済んでいないか。止めたか起動したあとの、最初の見直しの前なら付かない。
+    /// いつから済んでいないか。止めたか起動した直後で、これから確かめるだけなら付かない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<Timestamp>,
+}
+
+impl BotNotWithdrawnView {
+    /// 止めたか起動した直後で、最初の見直しがまだなだけか。何も失敗していない。
+    pub fn not_checked_yet(&self) -> bool {
+        self.since.is_none()
+    }
 }
 
 /// 過去の起動の確認。停止の途中・停止済みのときだけ付く。残っている・確かめられない起動は `unresolved` に出る。

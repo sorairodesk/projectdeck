@@ -463,6 +463,16 @@ fn rate_limited() -> SourceError {
     SourceError::Refused(why.into())
 }
 
+/// 自動マージの付け外し（GraphQL）の利用制限。HTTP の番号のない文で来る。
+fn graphql_limited() -> SourceError {
+    let why = "#1 の自動マージを外せない: gh api graphql: gh: API rate limit already exceeded for user ID 1.";
+    SourceError::Refused(why.into())
+}
+
+fn timed_out() -> SourceError {
+    SourceError::Failed("時間切れ".into())
+}
+
 /// 停止の状態に出た「merge を止められていないかもしれない PR」。
 fn left(h: &Harness) -> Vec<deck_api::BotNotWithdrawnView> {
     h.service.bot_status().unwrap().not_withdrawn
@@ -475,6 +485,15 @@ fn told(h: &Harness) -> Vec<(Option<u32>, String)> {
 
 const LIST_LIMITED: &str = "GitHub の利用制限で、キューの PR を確かめられない";
 const AUTO_MERGE_LIMITED: &str = "GitHub の利用制限で外せず、自動マージは有効なまま";
+const AUTO_MERGE_WAITS: &str =
+    "外す操作の結果を待っていて、最後に見たときは、自動マージは有効なまま";
+const UNCHECKED: &str = "止めたか Deck を起動した直後で、まだ PR を確かめていない";
+
+/// 停止中に外したものに出た文。
+fn withdrawn(h: &Harness) -> Vec<String> {
+    let status = h.service.bot_status().unwrap();
+    status.withdrawn.into_iter().map(|w| w.detail).collect()
+}
 
 fn fail_all(h: &Harness, error: Option<SourceError>) {
     h.github.repo.lock().unwrap().fail_with = error;
@@ -518,7 +537,7 @@ fn a_refused_withdrawal_while_paused_is_shown_until_it_is_done() {
     pause(&h);
     assert_eq!(drive(&h), deck_api::BotPhase::Paused);
     Reason::Push.arise(&h);
-    fail_auto_merge(&h, Some(rate_limited()));
+    fail_auto_merge(&h, Some(graphql_limited()));
     h.tick();
     assert_eq!(live(&h), (false, true));
     assert_eq!(told(&h), [(Some(1), AUTO_MERGE_LIMITED.into())]);
@@ -572,23 +591,130 @@ fn a_refused_resend_stays_shown_while_it_waits() {
     let h = Reason::Push.queue();
     pause(&h);
     Reason::Push.arise(&h);
-    fail_auto_merge(&h, Some(SourceError::Failed("時間切れ".into())));
-    h.tick();
-    assert_eq!(
-        left(&h),
-        [],
-        "結果の分からない分は、停止中に外したものに出る"
-    );
-    fail_auto_merge(&h, Some(rate_limited()));
+    fail_auto_merge(&h, Some(timed_out()));
+    for _ in 0..3 {
+        h.tick();
+        assert_eq!(told(&h), [(Some(1), AUTO_MERGE_WAITS.into())]);
+    }
+    let since = left(&h)[0].since;
+    fail_auto_merge(&h, Some(graphql_limited()));
     h.wait(300);
     for _ in 0..5 {
         h.tick();
         assert_eq!(told(&h), [(Some(1), AUTO_MERGE_LIMITED.into())]);
+        assert_eq!(left(&h)[0].since, since, "始まりの時刻は変えない");
     }
+
+    // 起動し直すと断られたことは忘れるが、まだ有効なことは出し続ける。
+    restart(&h);
+    h.tick();
+    assert_eq!(told(&h), [(Some(1), AUTO_MERGE_WAITS.into())]);
+    assert_eq!(withdrawn(&h), ["キューのラベルを外した"]);
     fail_auto_merge(&h, None);
     h.wait(300);
     h.tick();
     assert_eq!((live(&h), left(&h)), (STOPPED, vec![]));
+}
+
+/// 止める前か、止めている間に送った「外す」が時間切れなら、結果を待つ間も、自動マージが有効なままの PR を出す。
+/// 停止中に外したものには、同じ操作を重ねて出さない。
+#[test]
+fn a_pr_whose_withdrawal_timed_out_is_shown_while_its_result_is_awaited() {
+    for fence in FENCES {
+        for before in [false, true] {
+            let why = format!("{fence:?} 止める前に送った={before}");
+            let h = Reason::Push.queue();
+            fail_auto_merge(&h, Some(timed_out()));
+            if before {
+                Reason::Push.arise(&h);
+                h.tick();
+                fence.close(&h);
+            } else {
+                fence.close(&h);
+                Reason::Push.arise(&h);
+            }
+            for _ in 0..3 {
+                h.tick();
+                assert_eq!(told(&h), [(Some(1), AUTO_MERGE_WAITS.into())], "{why}");
+                let shown = withdrawn(&h);
+                assert!(
+                    !shown.iter().any(|w| w.contains("自動マージ")),
+                    "{why}: {shown:?}"
+                );
+            }
+            if fence == super::paused_review::Fence::Paused {
+                assert_eq!(drive_later(&h), deck_api::BotPhase::Paused, "{why}");
+            }
+
+            // 時間切れでも GitHub の側で外れていれば、次の見直しで消える。
+            set_pr(&h, 1, |pr| pr.auto_merge = false);
+            h.tick();
+            assert_eq!(told(&h), [], "{why}");
+        }
+    }
+}
+
+/// キューのラベルを外す操作だけが時間切れでも、同じように出す。
+#[test]
+fn a_label_whose_removal_timed_out_is_shown_while_its_result_is_awaited() {
+    let h = Reason::Push.queue();
+    pause(&h);
+    Reason::Push.arise(&h);
+    h.github.repo.lock().unwrap().fail_writes = vec![deck_sources::fake::FakeWriteFailure {
+        write: "unlabel #1 queue".into(),
+        error: timed_out(),
+        applied: false,
+    }];
+    let label = "外す操作の結果を待っていて、最後に見たときは、キューのラベルが残っている";
+    for _ in 0..2 {
+        h.tick();
+        assert_eq!(told(&h), [(Some(1), label.into())]);
+        assert_eq!(withdrawn(&h), ["自動マージを外した"]);
+    }
+}
+
+/// つながらずに送れなかったときも、外せていないことを出す。
+#[test]
+fn a_withdrawal_that_never_reached_github_is_shown() {
+    let h = Reason::Push.queue();
+    pause(&h);
+    Reason::Push.arise(&h);
+    let error = SourceError::Unavailable("error connecting to api.github.com".into());
+    let why = format!("GitHub のエラー（{error}）で外せず、自動マージは有効なまま");
+    fail_auto_merge(&h, Some(error));
+    h.tick();
+    assert_eq!(told(&h), [(Some(1), why)]);
+}
+
+/// 待っている PR が一覧になく、1件で読んでも読めなければ、そのことを出す。
+#[test]
+fn a_waiting_pr_that_cannot_be_read_is_shown() {
+    let h = Reason::Wait.queue();
+    pause(&h);
+    let pr = h.github.repo.lock().unwrap().prs.remove(&1).unwrap();
+    h.tick();
+    let [(number, detail)] = <[_; 1]>::try_from(told(&h)).unwrap();
+    assert_eq!(number, Some(1));
+    assert!(detail.ends_with("で、今の様子を確かめられない"), "{detail}");
+    h.github.repo.lock().unwrap().prs.insert(1, pr);
+    h.tick();
+    assert_eq!(told(&h), []);
+}
+
+/// 前の停止で分かったことは、次の停止に持ち越さない。
+#[test]
+fn a_new_pause_forgets_what_the_last_one_could_not_do() {
+    let h = Reason::Push.queue();
+    pause(&h);
+    Reason::Push.arise(&h);
+    fail_auto_merge(&h, Some(graphql_limited()));
+    h.tick();
+    assert_eq!(told(&h), [(Some(1), AUTO_MERGE_LIMITED.into())]);
+    assert_eq!(drive(&h), deck_api::BotPhase::Paused);
+    super::ledger::resume(&h);
+    assert_eq!(told(&h), []);
+    pause(&h);
+    assert_eq!(told(&h), [(None, UNCHECKED.into())]);
 }
 
 /// merge 先の変わった PR は5分おきに読むので、その間も、外せていないことを残す。
@@ -631,7 +757,7 @@ fn a_ready_pr_stays_in_the_queue_while_paused() {
 /// リポジトリでは出さない。
 #[test]
 fn a_repo_is_unchecked_until_the_first_look_behind_the_fence() {
-    let unchecked = [(None, "キューの PR をまだ確かめていない".to_string())];
+    let unchecked = [(None, UNCHECKED.to_string())];
     for fence in FENCES {
         let h = Reason::Push.queue();
         assert_eq!(told(&h), [], "{fence:?}");

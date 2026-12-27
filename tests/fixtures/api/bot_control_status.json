@@ -46,8 +46,8 @@
       "since": "2026-12-18T01:02:00Z"
     },
     {
-      "detail": "キューの PR をまだ確かめていない",
-      "note": "ふつうは1分以内に確かめる。急ぐなら、止めたい PR を GitHub で Draft に戻す",
+      "detail": "止めたか Deck を起動した直後で、まだ PR を確かめていない",
+      "note": "次の見直し（30秒ごと）で確かめる。急ぐなら、止めたい PR を GitHub で Draft に戻す",
       "repo": "example/other"
     }
   ],

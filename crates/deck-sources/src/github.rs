@@ -18,7 +18,7 @@ use deck_api::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::command::{SystemRunner, http_status, stderr_excerpt, write_failure};
+use crate::command::{SystemRunner, stderr_excerpt, write_failure};
 use crate::{
     AccountRunner, CommandRunner, Fetched, GhAccounts, ProjectCatalog, SourceError, WorkSource,
 };
@@ -682,14 +682,7 @@ pub(crate) fn gh_write_json<T: DeserializeOwned>(
         return gh_output_json(output, args);
     }
     let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
-    let error = write_failure(&output, &format!("gh {operation}"));
-    // GraphQL の利用制限は、HTTP の番号のない文で来る。
-    let no_status = http_status(&output.stderr).is_none();
-    let limited = output.stderr.to_ascii_lowercase().contains("rate limit");
-    Err(match error {
-        SourceError::Failed(why) if no_status && limited => SourceError::Refused(why),
-        error => error,
-    })
+    Err(write_failure(&output, &format!("gh {operation}")))
 }
 
 /// `gh` の失敗が、アカウントの問題か（認証切れ、権限の不足）。

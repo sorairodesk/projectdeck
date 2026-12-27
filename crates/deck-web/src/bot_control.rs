@@ -5,7 +5,7 @@
 
 use deck_api::{
     ApiErrorKind, BOT_PAUSE_FENCED, BotAfterConflict, BotConfirm, BotControlCommand,
-    BotControlStatus, BotOperation, BotPhase, BotUnresolvedView, Timestamp,
+    BotControlStatus, BotNotWithdrawnView, BotOperation, BotPhase, BotUnresolvedView, Timestamp,
 };
 
 use crate::base::ClientError;
@@ -731,7 +731,7 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
         notes: vec![detail.to_owned()],
         ..Row::default()
     };
-    let left = status.not_withdrawn.iter().map(|left| Row {
+    let left = |left: &BotNotWithdrawnView| Row {
         notes: vec![
             match left.since {
                 Some(at) => format!("{}（{} から）", left.detail, time(at)),
@@ -746,7 +746,11 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
                 ..Row::default()
             },
         }
-    });
+    };
+    let (unchecked, not_withdrawn): (Vec<_>, Vec<_>) = status
+        .not_withdrawn
+        .iter()
+        .partition(|left| left.not_checked_yet());
     let withdrawn = status.withdrawn.iter();
     let late = status.late_auto_merge.iter();
     let listed = [
@@ -755,7 +759,10 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
             items(&mut status.blocking(), false),
         ),
         ("残っている保護", items(&mut status.remaining(), true)),
-        ("merge を止められていないかもしれない PR", left.collect()),
+        (
+            "merge を止められていないかもしれない PR",
+            not_withdrawn.into_iter().map(left).collect(),
+        ),
         (
             "停止中に外した PR",
             withdrawn.map(|w| pr(&w.repo, w.pr, &w.detail)).collect(),
@@ -773,15 +780,20 @@ pub fn sections(status: &BotControlStatus, time: impl Fn(Timestamp) -> String) -
         title: None,
         rows: texts.collect(),
     };
-    let all = std::iter::once(head).chain(listed);
+    // 止めた直後はいつも出るので、件数を付けず、終わりに置く。
+    let unchecked = Section {
+        title: Some("これから PR を確かめるキュー".into()),
+        rows: unchecked.into_iter().map(left).collect(),
+    };
+    let all = std::iter::once(head).chain(listed).chain([unchecked]);
     all.filter(|section| !section.rows.is_empty()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use deck_api::{
-        ApiError, BotClosingView, BotExclusionView, BotNotWithdrawnView, BotScope, BotScopeKind,
-        BotSeenView, BotWithdrawnView, SessionId,
+        ApiError, BotClosingView, BotExclusionView, BotScope, BotScopeKind, BotSeenView,
+        BotWithdrawnView, SessionId,
     };
 
     use super::*;
@@ -1528,15 +1540,25 @@ mod tests {
             note: "Draft に戻す".into(),
             since,
         };
-        paused.not_withdrawn = vec![left(None, None), left(Some(7), Some(at(1)))];
-        let shown = &sections(&paused, time)[1];
+        paused.not_withdrawn = vec![
+            left(None, None),
+            left(None, Some(at(1))),
+            left(Some(7), Some(at(1))),
+        ];
+        let all = sections(&paused, time);
+        // 止めた直後で、これから確かめるだけのものは、分けて、件数を付けずに出す。
+        let shown = all.last().unwrap();
+        assert_eq!(shown.title.as_deref(), Some("これから PR を確かめるキュー"));
+        assert_eq!(shown.rows.len(), 1);
+        assert_eq!(shown.rows[0].text, "example/a");
+        assert_eq!(shown.rows[0].notes, ["外せていない", "Draft に戻す"]);
+        let shown = &all[1];
         assert_eq!(
             shown.title.as_deref(),
             Some("merge を止められていないかもしれない PR（2 件）")
         );
         assert_eq!(shown.rows[0].text, "example/a");
         assert_eq!(shown.rows[0].href, None);
-        assert_eq!(shown.rows[0].notes, ["外せていない", "Draft に戻す"]);
         assert_eq!(shown.rows[1].text, "example/a#7");
         assert_eq!(shown.rows[1].href, row.href);
         assert_eq!(
