@@ -173,8 +173,8 @@ impl Service {
     }
 
     /// 閉じるよう頼まれた `session` が、前の実行のもののまま残っていて、終わった扱いにしてよいか。残ったものでなければ
-    /// `false`。統括 bot の会話は、サービスが再開するので入れない。`Done` にすると作業フォルダも片付くので、まだ使われて
-    /// いるかもしれないものと、利用者の発言が渡らずに残るものは、わけを返して断る。
+    /// `false`。`Done` にすると作業フォルダも片付くので、まだ使われているかもしれないものは、わけを返して断る。利用者の
+    /// 発言が渡らずに残るものと、サービスが再開する統括 bot の今の会話も断る（引き継ぎのあとに残った古い会話は閉じられる）。
     pub(super) fn may_close_left(
         &self,
         runtime: &dyn AgentRuntime,
@@ -182,11 +182,16 @@ impl Service {
     ) -> Result<bool, ApiError> {
         let id = &session.id;
         if session.state != SessionState::Unknown
-            || session.role == Some(SessionRole::Coordinator)
             || runtime.live_sessions().contains(id)
             || runtime.parked_sessions().contains(id)
         {
             return Ok(false);
+        }
+        let current = |entry: &crate::coordinator::DotEntry| entry.session().as_ref() == Some(id);
+        if lock(&self.dots).values().any(current) {
+            return Err(conflict(
+                "統括 bot の会話は、Deck が再開するので、閉じられない",
+            ));
         }
         if previous_process_running(session) {
             return Err(conflict(

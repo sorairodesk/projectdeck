@@ -1343,6 +1343,9 @@ async fn a_process_left_from_before_is_waited_for() {
     h.advance(600);
     h.advance(600);
     assert_eq!(states(&h).await, [LimitStopState::Waiting]);
+    // 閉じるのを断られても、続きを待つのはやめない（#1202）。
+    assert!(h.service.close_session(&id).is_err());
+    assert_eq!(states(&h).await, [LimitStopState::Waiting]);
     left.kill().unwrap();
     left.wait().unwrap();
     h.advance(10);

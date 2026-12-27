@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use crate::common::*;
 use crate::limit_resume::{move_to, show_pr, start_issue, two_issues};
+use crate::send_queue::marks::put;
 use deck_agent::{
     ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RateLimitKind,
     RateLimitSource, StartedBy,
 };
 use deck_service::ClaudeAccounts;
-use deck_store::BotControlStore;
+use deck_store::{BotControlStore, MessageQueue, SendQueueStore};
 
 /// 名前のあるアカウントは、フォルダがあってログイン済み（`team` だけは、答えを決められる）。
 pub(crate) struct Login(pub(crate) LoginState);
@@ -486,6 +487,11 @@ async fn a_waiting_move_survives_a_restart() {
     drop((h, app));
 
     let h = open();
+    // 閉じるのを断られても、次のアカウントで続けるのはやめない（#1202）。
+    let mut store = deck_store::SqliteStore::open(location.clone()).unwrap();
+    let waiting = put(&mut store, &first, MessageQueue::User, "u");
+    assert!(h.service.close_session(&first).is_err());
+    assert!(store.remove_queued_message(&waiting.id).unwrap());
     show_pr(&h, 1, 7, PrState::Merged);
     // 枠切れの記録は、選んだ対応の隣に残す。この試験では残していないので入れ直す。
     let here = HostId(HERE.into());
@@ -497,7 +503,6 @@ async fn a_waiting_move_survives_a_restart() {
     assert_eq!(starts(&h).len(), 1);
     assert_eq!(account_of(&last_start(&h)), "default");
     // 移した先の会話も、bot の会話と分かるように、起動元を残す（#1455）。
-    let store = deck_store::SqliteStore::open(location.clone()).unwrap();
     let table = deck_store::BotTable::SessionOrigins;
     let row = store.bot_doc(table, &last_session(&h).0).unwrap().unwrap();
     let row: serde_json::Value = serde_json::from_str(&row).unwrap();

@@ -648,23 +648,17 @@ async fn sessions_closed_by_a_shutdown_stay_resumable() {
     assert_eq!(h.sent_to(&id), ["続きをお願い"]);
 }
 
-/// 前の実行のプロセスが、同じ会話の ID を持ったまま残っているあいだは、起こし直さずに断る（二重に動かさない）。
-/// 終わったら（プロセスがなくなったら）送れる。
+/// 前の実行の `claude` に見立てた子プロセス。コマンドラインに会話の ID がある。
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_leftover_process_blocks_resuming_the_same_conversation() {
-    let h = harness();
-    let dir = tempfile::tempdir().unwrap();
-    let id = h.start(SessionRole::Work, "k").await.session.id;
-    // 前の実行の `claude` に見立てた子プロセス。コマンドラインに会話の ID がある。
+fn left_process(id: &SessionId) -> std::process::Child {
     // `sh` が `sleep` に置き換わらないよう、後ろにもう1つ命令を置く。
-    let mut left_over = std::process::Command::new("sh")
+    let child = std::process::Command::new("sh")
         .args(["-c", "sleep 30; true", &id.0])
         .spawn()
         .unwrap();
     // spawn から exec までの間は、子のコマンドラインがまだテスト自身のもの。会話の ID が見えるまで待つ
     // （待たないと、重いときに前の実行のプロセスを見落とす）。
-    let cmdline = format!("/proc/{}/cmdline", left_over.id());
+    let cmdline = format!("/proc/{}/cmdline", child.id());
     for _ in 0..200 {
         if std::fs::read(&cmdline)
             .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(&id.0))
@@ -673,6 +667,18 @@ async fn a_leftover_process_blocks_resuming_the_same_conversation() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    child
+}
+
+/// 前の実行のプロセスが、同じ会話の ID を持ったまま残っているあいだは、起こし直さずに断る（二重に動かさない）。
+/// 終わったら（プロセスがなくなったら）送れる。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_leftover_process_blocks_resuming_the_same_conversation() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let mut left_over = left_process(&id);
     let mut idle = session(&id.0, SessionState::Idle);
     idle.ownership = Ownership::Owned(OwnedProcess {
         pid: left_over.id(),
@@ -1466,16 +1472,13 @@ async fn sessions_of_finished_work_are_ended_after_a_restart() {
     assert_ne!(state_of("old-queued"), Some(SessionState::Done));
 }
 
-/// 再起動で前の実行のもののまま残ったセッションを閉じると、作業が終わったと言えなくても `done` にする（#1202）。前の
-/// プロセスが残っている間は断る。サービスが再開する統括 bot の会話は、そのままにする。
+/// 再起動で前の実行のもののまま残ったセッションを閉じると、作業が終わったと言えなくても `done` にする（#1202）。統括 bot の
+/// 会話も、どの bot も使っていない古いものなら閉じられる。前のプロセスが残っている間は断る。
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn closing_a_session_left_by_a_restart_ends_it_once_its_process_is_gone() {
     let mut store = MemoryStore::default();
-    // 前の実行のプロセスの代わり。コマンドラインに会話の ID がある。
-    let mut left = std::process::Command::new("sh")
-        .args(["-c", "sleep 60; exit", "old-running"])
-        .spawn()
-        .unwrap();
+    let mut left = left_process(&SessionId("old-running".into()));
     let roles = [
         ("old-running", SessionRole::Work, left.id()),
         ("old-chat", SessionRole::Chat, 0),
@@ -1505,12 +1508,8 @@ async fn closing_a_session_left_by_a_restart_ends_it_once_its_process_is_gone() 
     left.wait().unwrap();
     for (id, _, _) in roles {
         let closed: SessionResponse = read(close(id).await).await;
-        let expected = match id {
-            "old-dot" => SessionState::Unknown,
-            _ => SessionState::Done,
-        };
-        assert_eq!(closed.session.state, expected, "{id}");
-        assert_eq!(state_of(id).await, expected, "{id}");
+        assert_eq!(closed.session.state, SessionState::Done, "{id}");
+        assert_eq!(state_of(id).await, SessionState::Done, "{id}");
     }
     // 終わったものには、もう送れない。
     let send = say("続き", "m1");

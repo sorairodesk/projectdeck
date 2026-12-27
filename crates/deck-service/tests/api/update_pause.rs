@@ -5,12 +5,14 @@ use deck_agent::{
     PauseView, ProcessState, RateLimit, RateLimitKind, RateLimitSource, Registration, RunningTool,
     StartedBy, StopPort, Supervision, TreeState, WaitingMessages, scope_digest,
 };
-use deck_store::BotControlStore;
+use deck_store::{BotControlStore, MessageQueue};
 use serde_json::{Value, json};
 
 use crate::attention_stale::move_to;
 use crate::bot_boots::{Host, host, root};
 use crate::common::*;
+use crate::limit_move::{ask_start, told, track_id};
+use crate::send_queue::marks::put;
 use crate::send_queue::{harness_failing_keys, image_marked_when_kept};
 
 /// Deck が続きを頼む文の頭。
@@ -47,6 +49,14 @@ impl House {
         })
         .unwrap();
         h
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open(StoreLocation {
+            database: self.0.path().join("deck.sqlite3"),
+            backup_dir: self.0.path().join("backups"),
+        })
+        .unwrap()
     }
 
     /// 止まった作業の記録（`interrupted.json`）。なければ `null`。
@@ -2151,4 +2161,54 @@ async fn closing_a_chat_left_by_the_previous_run_ends_it() {
     h.round();
     assert_eq!(h.shown(&id).await.state, SessionState::Done);
     assert!(h.asked(&id).is_empty() && h.launched().is_empty());
+}
+
+/// bot が始めた作業を、止まったことを bot に知らせる前に閉じたら、「頼めば再開する」と知らせない。渡すのを待つ bot の発言
+/// があっても閉じられ、発言は片付く。統括 bot の今の会話は、Deck が再開するので断る。
+#[tokio::test]
+async fn a_bot_is_not_told_to_resume_work_that_was_closed() {
+    for closes in [false, true] {
+        let house = House::new();
+        let (id, dot) = {
+            let h = house.open();
+            let create = CreateCoordinatorRequest {
+                project: ProjectId("p".into()),
+            };
+            let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+            set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+            adopt(&h, &track_id(&h, 1).await, "adopt").await;
+            let messages = "/v2/coordinators/project-p/messages";
+            let dot = h.say(messages, "相談", "w1").await.session;
+            h.owned_state(&dot, SessionState::Idle, SessionRole::Coordinator);
+            let app = mcp_router(h.service.clone());
+            let started = ask_start(&h, &app, 1, "opus").await;
+            let id = SessionId(started["session"].as_str().unwrap().into());
+            h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+            h.service.shutdown();
+            (id, dot)
+        };
+        assert_eq!(house.record()["idle"], json!([id]));
+
+        let h = house.open();
+        let refused = h.service.close_session(&dot).unwrap_err();
+        assert!(refused.message.contains("再開する"), "{}", refused.message);
+        assert_eq!(h.shown(&dot).await.state, SessionState::Unknown);
+        if closes {
+            let store = &mut house.store();
+            put(store, &id, MessageQueue::Bot, "b");
+            let closed = h.service.close_session(&id).unwrap();
+            assert_eq!(closed.session.state, SessionState::Done);
+            assert_eq!(house.record(), Value::Null);
+        }
+        for _ in 0..3 {
+            h.round();
+        }
+        let resumes = "同じ会話を再開します";
+        assert_eq!(told(&h, resumes), usize::from(!closes));
+        if closes {
+            let handling = h.handling(&id).await.unwrap();
+            assert!(handling.reason.contains("閉じた"), "{}", handling.reason);
+            assert!(h.session_queue(&id).await.is_empty());
+        }
+    }
 }

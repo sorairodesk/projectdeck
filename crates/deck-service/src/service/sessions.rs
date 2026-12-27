@@ -1257,6 +1257,11 @@ impl Service {
         // 再起動で出し直した再開の判断待ちと、続きの頼みは、もう要らない。閉じている間に止まったものも外す。
         self.forget_paused(id);
         self.user_moved(id)?;
+        // 知らせると、もう続けられない会話を「頼めば再開する」と案内する（#1202）。
+        if lock(&self.dot_workers).drop_stopped_idle(id) {
+            let why = super::restart_record::reason::USER_CLOSED;
+            self.record_restart_handling(id, RestartAction::Left, why);
+        }
         waiting.map_or_else(|| self.session(id), Err)
     }
 
