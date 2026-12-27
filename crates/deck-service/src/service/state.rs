@@ -1,7 +1,10 @@
 //! 状態の読み取り：スナップショット、全体の流れ、作業の詳細、出来事の購読。
 
 use std::cell::RefCell;
+use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use deck_api::*;
 use deck_store::EventsSince;
@@ -17,14 +20,56 @@ use crate::{attention, view};
 /// 古ければ返さない。
 const DETAIL_FRESH_SECS: i64 = 60;
 
+/// 状態を1回返すのにかかった時間の内訳。起動した直後の1回目は、覚えのない所から全部を読むので、ほかより重い。
+/// どこが重いかを本番の記録で見分けるために、その1回だけ出す。ほかの処理が鍵を持ったまま会話の記録を調べて
+/// いれば、その時間は待つ側の「手順と待ち」に出る。
+struct Laps {
+    last: Instant,
+    laps: Vec<(&'static str, Duration)>,
+}
+
+impl Laps {
+    fn start() -> Self {
+        Self {
+            last: Instant::now(),
+            laps: Vec::new(),
+        }
+    }
+
+    fn lap(&mut self, name: &'static str) {
+        self.laps.push((name, self.last.elapsed()));
+        self.last = Instant::now();
+    }
+
+    fn report(&self) {
+        let total: Duration = self.laps.iter().map(|(_, took)| *took).sum();
+        let parts: Vec<String> = self
+            .laps
+            .iter()
+            .map(|(name, took)| format!("{name} {:.2}", took.as_secs_f64()))
+            .collect();
+        // 書けなくても、状態は返す（`eprintln!` は、書けないと panic する）。
+        let _ = writeln!(
+            std::io::stderr(),
+            "deck-service: 起動して最初の状態に {:.2} 秒（{}）",
+            total.as_secs_f64(),
+            parts.join("、")
+        );
+    }
+}
+
 impl Service {
     pub fn snapshot(&self) -> Result<StateSnapshot, ApiError> {
         let now = self.clock.now();
+        let mut laps = Laps::start();
         self.read_steps(now)?;
         let mut inner = lock(&self.inner);
+        laps.lap("手順と待ち");
         self.refresh_locked(&mut inner, now)?;
         let mut state = inner.store.state()?;
+        laps.lap("保存");
         let hidden = self.hidden_ids(&state);
+        laps.lap("会話の記録");
         state.sessions.retain(|s| !hidden.contains(&s.id));
         state.bindings.retain(|b| !hidden.contains(&b.session));
         state
@@ -60,6 +105,7 @@ impl Service {
         start_queue::fill_cards(&lock(&self.start_queue), &mut tracks);
         super::track_attempts::fill_cards(&lock(&self.track_attempts), &mut tracks);
         round.into_inner().finish(&mut inner.moved);
+        laps.lap("看板");
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);
         let pr_reviews =
@@ -73,8 +119,12 @@ impl Service {
         } = &mut *inner;
         let said = said.said(&**store, &state.sessions);
         let steps = steps.steps(&**store, &state.sessions, now);
+        laps.lap("発言");
         let columns = WorkColumns::of(&state.tracks);
         state.works.iter_mut().for_each(|work| columns.show(work));
+        if !self.first_state_told.swap(true, Ordering::Relaxed) {
+            laps.report();
+        }
         Ok(StateSnapshot {
             rev: state.rev,
             generated_at: now,
