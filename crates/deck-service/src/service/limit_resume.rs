@@ -165,10 +165,10 @@ impl Stop {
         self.since.secs_until(at) >= RESUME_WITHIN_SECS
     }
 
-    /// 枠の様子が `phase` のとき、24時間のうちには続けられないと分かるか。
+    /// 枠の様子が `phase` のとき、24時間のうちには続けられないと分かるか。戻る時刻が分からなければ、先のことは言わない。
     fn expires(&self, phase: LimitPhase, now: Timestamp) -> bool {
         let back = match phase {
-            LimitPhase::Open { until, .. } => self.too_late(until),
+            LimitPhase::Open { until, known: true } => self.too_late(until),
             _ => false,
         };
         back || self.too_late(now)
@@ -259,11 +259,19 @@ impl LimitResumes {
         }
     }
 
-    /// `track` の作業が、枠が戻るのを待っているか（次のアカウントへ回すものを除く）。
-    fn holds(&self, queue: &StartQueue, track: &str) -> bool {
+    /// `track` の作業が、枠が戻るのを待っていて、今の設定と列なら続けるか（次のアカウントへ回すものを除く）。
+    fn holds(&self, queue: &StartQueue, state: &StoredState, track: &str) -> bool {
         self.stops.iter().any(|stop| {
-            stop.waits() && stop.tracks.iter().any(|t| t.0 == track) && !queue.moving(&stop.session)
+            stop.tracks.iter().any(|t| t.0 == track)
+                && self.will_resume(state, stop)
+                && !queue.moving(&stop.session)
         })
+    }
+
+    /// 枠が戻るのを待っていて、今の設定と列なら続けるか。待つ間に設定を切にしたか、採用を外したものは、記録が残っていても
+    /// `false`（#1660）。
+    fn will_resume(&self, state: &StoredState, stop: &Stop) -> bool {
+        self.enabled && stop.waits() && (stop.dot.is_some() || still_adopted(state, &stop.session))
     }
 
     fn get(&self, session: &SessionId) -> Option<&Stop> {
@@ -309,9 +317,14 @@ impl LimitResumes {
 }
 
 /// 枠が戻るのを待って自動で続ける Track のカードに、そのことを出す。`queue` は `resumes` より先に取る。
-pub(super) fn fill_cards(queue: &StartQueue, resumes: &LimitResumes, cards: &mut [TrackCard]) {
+pub(super) fn fill_cards(
+    queue: &StartQueue,
+    resumes: &LimitResumes,
+    state: &StoredState,
+    cards: &mut [TrackCard],
+) {
     for card in cards {
-        if !resumes.holds(queue, &card.track.id.0) {
+        if !resumes.holds(queue, state, &card.track.id.0) {
             continue;
         }
         let order = card.display.order.get_or_insert_with(|| CardOrder {
@@ -446,9 +459,11 @@ impl Service {
         let known = matches!(phase, LimitPhase::Open { known: true, .. });
         // 発言がまだなければ0（記録に番号のない `None` と分ける）。
         let seq = Some(self.last_seq(id)?.unwrap_or(0));
+        // 続きを頼んだあとに、ほかの発言が来ていれば、その発言が止まったものとして数え直す（#1660）。
+        let anew = self.said_after_asking(id)?;
         let resumes = lock(&self.limit_resumes);
         // 記録が残っていれば、だれも進めないまま、また止まった。頼んだ続きか、裏の作業のあとに CLI が始めたターン。
-        let again = resumes.get(id);
+        let again = resumes.get(id).filter(|_| !anew);
         let mut stop = Stop {
             session: id.clone(),
             tracks: tracks.iter().map(|t| t.id.clone()).collect(),
@@ -522,6 +537,23 @@ impl Service {
         }
     }
 
+    /// 続きを頼んで返事を待つ会話に、続きの文のほかの発言が来たか。
+    fn said_after_asking(&self, id: &SessionId) -> Result<bool, ApiError> {
+        let asked = lock(&self.limit_resumes)
+            .get(id)
+            .and_then(|stop| stop.asked.as_ref()?.seq);
+        let Some(seq) = asked else {
+            return Ok(false);
+        };
+        self.said_after(id, seq, |message| {
+            let text = message.text();
+            message.role == MessageRole::User
+                && moves_on(message)
+                && !text.contains(LIMIT_RESUME_TEXT)
+                && !text.contains(LIMIT_RESUME_DOT_TEXT)
+        })
+    }
+
     /// `session` で動いている bot。
     fn dot_with(&self, session: &SessionId) -> Option<CoordinatorId> {
         let dots = lock(&self.dots);
@@ -551,17 +583,20 @@ impl Service {
     /// いるなど、今は頼まないだけ（[`Self::limited_elsewhere`]）なら、知らせのあとも待たせる（#1793）。待たせるなら
     /// `true`。渡した結果は [`Self::note_aside_sent`] に伝える。
     pub(super) fn begin_aside(&self, session: &SessionId, text: &str) -> bool {
-        if !leaves_the_work_going(text)
-            || !self.limit_waits(session)
-            || !lock(&self.limit_resumes).enabled
-        {
+        if !leaves_the_work_going(text) {
+            return false;
+        }
+        // 前の知らせに答えている途中でサービスが入れ直ったか、返事の終わりを取り逃した。この知らせにも、続きの頼みは
+        // 添わっていない。
+        let again = self.end_aside(session);
+        if !self.limit_waits(session) || !lock(&self.limit_resumes).enabled {
             return false;
         }
         let Ok(state) = lock(&self.inner).store.state() else {
             return false;
         };
         let later = open_tracks(&state, session).is_some_and(|tracks| {
-            adopted(&tracks) && self.limited_elsewhere(&state, &tracks, session)
+            adopted(&tracks) && (again || self.limited_elsewhere(&state, &tracks, session))
         });
         let aside = Aside {
             text: text.trim().to_string(),
@@ -734,13 +769,26 @@ impl Service {
             .is_some_and(Stop::waits)
     }
 
+    /// [`Self::limit_waits`] のうち、今の設定と列なら続けるもの。画面と bot に「続ける」と言うときに見る。設定を切にしても
+    /// 枠が戻るまでは記録を残すので、続きを別の形で頼まないための判断には [`Self::limit_waits`] を使う。
+    pub(super) fn limit_will_resume(&self, state: &StoredState, session: &SessionId) -> bool {
+        let moving = lock(&self.start_queue).moving(session);
+        let resumes = lock(&self.limit_resumes);
+        !moving && (resumes.get(session)).is_some_and(|stop| resumes.will_resume(state, stop))
+    }
+
     /// `deck_state` の Track のうち、枠が戻るのを待って続けるものに `waiting_for_usage_limit` を添える。
-    pub(super) fn mark_limited_tracks(&self, queue: &StartQueue, tracks: &mut [Value]) {
+    pub(super) fn mark_limited_tracks(
+        &self,
+        queue: &StartQueue,
+        state: &StoredState,
+        tracks: &mut [Value],
+    ) {
         let resumes = lock(&self.limit_resumes);
         for track in tracks {
             let holds = track["id"]
                 .as_str()
-                .is_some_and(|id| resumes.holds(queue, id));
+                .is_some_and(|id| resumes.holds(queue, state, id));
             if holds {
                 track["waiting_for_usage_limit"] = json!(true);
             }
@@ -1214,6 +1262,8 @@ impl Service {
                 left
             } else if !enabled {
                 LimitStopState::Off
+            } else if stop.dot.is_none() && !still_adopted(&state, id) {
+                LimitStopState::NotAdopted
             } else if self.stopped_in(&state, id).is_some() {
                 LimitStopState::TrackStopped
             } else {

@@ -9,7 +9,7 @@ use crate::client;
 use crate::route;
 use crate::sync::Shared;
 use crate::threads::{OriginThread, OriginThreads};
-use crate::view::load::load;
+use crate::view::load::load_again;
 use crate::view::small::{click_fn, memo, spawn_local};
 
 /// 会話の発言から作ったスレッドの表。会話の画面が [`ThreadLinks::provide`] で渡し、発言ごとの
@@ -19,7 +19,7 @@ pub struct ThreadLinks(Memo<OriginThreads>);
 
 impl ThreadLinks {
     /// 会話の企画（`project`）のスレッドの一覧を1回読み、この部品の下へ渡す。スレッドの出来事が届いたら
-    /// 読み直す。
+    /// 読み直し、読めなかったままなら、つながり直したときにも読む。
     ///
     /// 省通信の間は読まない（読んであった分は残す）。読めないときも何も出さず、スレッドを作るほうは
     /// 今までどおり使える。
@@ -29,7 +29,7 @@ impl ThreadLinks {
     ) -> Self {
         let project = memo(move |_| project());
         let saver = memo(move |_| shared.mode.get().mode.is_saver());
-        let listed = load(move || {
+        let listed = load_again(shared, move || {
             let project = if saver.get() {
                 None
             } else {

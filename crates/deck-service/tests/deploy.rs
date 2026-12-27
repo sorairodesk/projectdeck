@@ -25,6 +25,12 @@ fn deckctl_preview_ports() {
     run("preview-ports.sh");
 }
 
+/// 毎日のバックアップの失敗を知らせ、最後の結果を status に出す（#1519）。
+#[test]
+fn deckctl_tells_a_failed_backup() {
+    run("backup.sh");
+}
+
 fn run(script: &str) {
     if !tools_ready() {
         eprintln!("bash・curl・git・python3・flock・tar・timeout のどれかがないので飛ばす");
@@ -89,6 +95,12 @@ fn deckctl_copies_the_files_beside_the_config() {
     run("switch-side-files.sh");
 }
 
+/// 保存先に書きかけの記録が残っても、どの版も動いていなければ、巻き戻して続ける（#1895）。
+#[test]
+fn deckctl_switches_after_a_torn_write() {
+    run("switch-torn.sh");
+}
+
 /// サービスが設定の隣から読む名前は、`CONFIG_SIDE_FILES` に全部あり、deckctl が写す名前と同じ（#866）。
 #[test]
 fn deckctl_knows_every_file_beside_the_config() {
@@ -110,10 +122,11 @@ fn deckctl_knows_every_file_beside_the_config() {
 
     // 「あるファイルの隣」を作る式（`….with_file_name(名前)` と `….parent().unwrap_or(Path::new("")).join(名前)`）の
     // 名前を全部拾う。設定の隣のものは一覧の定数に、ほかのファイルの隣のものは `ELSEWHERE` に入っている。
-    const ELSEWHERE: [&str; 8] = [
+    const ELSEWHERE: [&str; 9] = [
         "MCP_LAUNCH_FILE",
         "results::MEASUREMENT_RESULTS_FILE",
         "\"claude-account-limits.json\"",
+        "\"attention-pushes.json\"",
         "\"interrupted.json\"",
         "\"gateway.json\"",
         "\"gateway-events.json\"",

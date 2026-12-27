@@ -851,8 +851,11 @@ impl Service {
             self.record_restart_handling(id, RestartAction::Left, reason::WORK_FINISHED);
             return Outcome::Done;
         }
-        // 止めたあとに採用を外した（#1709）。
-        match self.withdrawn_since(&state, id, entry.since) {
+        // 止めたあとに採用を外した（#1709）か、止まったターンの間に取り消していた（#2162）。
+        let withdrawn = self
+            .withdrawn_since(&state, id, entry.since)
+            .and_then(|after| Ok(after || self.cancelled_in_turn(&state, id)?));
+        match withdrawn {
             Ok(false) => {}
             Ok(true) => {
                 self.drop_continuation(runtime, id);

@@ -71,7 +71,12 @@ impl Service {
         }
         {
             let queue = lock(&self.start_queue);
-            super::limit_resume::fill_cards(&queue, &lock(&self.limit_resumes), &mut tracks);
+            super::limit_resume::fill_cards(
+                &queue,
+                &lock(&self.limit_resumes),
+                &state,
+                &mut tracks,
+            );
         }
         let limit_waits = self.limit_waiting(&state);
         super::waiting::fill_cards(&state, &limit_waits, &mut tracks);

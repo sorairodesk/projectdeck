@@ -334,6 +334,12 @@ public struct DeckAPIClient: Sendable {
         try await post(.sendCoordinatorMessage, params: ["coordinator": id], body: body)
     }
 
+    /// 似た判断待ちへ同じ答えをまとめて送ったことの記録を残す（#994）。応答（残した記録）は使わないので読まない。
+    public func recordGroupAnswer(_ body: RecordGroupAnswerRequest) async throws {
+        let (data, response) = try await perform(try makeRequest(.recordAttentionGroup, body: body))
+        try check(data: data, response: response)
+    }
+
     public func setAgentSettings(_ body: SetAgentSettingsRequest) async throws -> AgentSettings {
         try await post(.setAgentSettings, body: body)
     }
@@ -442,6 +448,15 @@ public struct DeckAPIClient: Sendable {
         return request
     }
 
+    private func makeRequest<Body: Encodable>(
+        _ route: DeckRoute, params: [String: String] = [:], body: Body
+    ) throws -> URLRequest {
+        var request = try makeRequest(route, params: params)
+        request.httpBody = try DeckJSON.encoder().encode(body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        return request
+    }
+
     private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         do {
             return try await transport.send(request)
@@ -485,20 +500,14 @@ public struct DeckAPIClient: Sendable {
     private func post<Body: Encodable, T: Decodable>(
         _ route: DeckRoute, params: [String: String] = [:], body: Body
     ) async throws -> T {
-        var request = try makeRequest(route, params: params)
-        request.httpBody = try DeckJSON.encoder().encode(body)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await perform(request)
+        let (data, response) = try await perform(try makeRequest(route, params: params, body: body))
         return try decode(T.self, data: data, response: response)
     }
 
     private func put<Body: Encodable, T: Decodable>(
         _ route: DeckRoute, params: [String: String] = [:], body: Body
     ) async throws -> T {
-        var request = try makeRequest(route, params: params)
-        request.httpBody = try DeckJSON.encoder().encode(body)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await perform(request)
+        let (data, response) = try await perform(try makeRequest(route, params: params, body: body))
         return try decode(T.self, data: data, response: response)
     }
 }

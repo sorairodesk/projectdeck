@@ -40,7 +40,7 @@ pub fn state_text(
         LimitStopState::Asked => "続きを頼み、返事を待っています".into(),
         LimitStopState::Expired => left("止まってから24時間を過ぎるため"),
         LimitStopState::GaveUp => left("続きが3回続けて枠切れで止まったため"),
-        LimitStopState::Off => left("止まったとき、自動で続ける設定が切だったため"),
+        LimitStopState::Off => left("自動で続ける設定を切にしたため"),
         LimitStopState::NotAdopted => left("採用した Track の作業ではないため"),
         LimitStopState::TrackStopped => match hold {
             Some(hold @ WaitHold::TrackAndBotStopped) => chat::limit_after(hold).into(),
@@ -53,12 +53,12 @@ pub fn state_text(
 pub fn remove_label(state: LimitStopState) -> Option<&'static str> {
     match state {
         LimitStopState::Asked => None,
-        LimitStopState::Waiting | LimitStopState::TrackStopped | LimitStopState::Off => {
-            Some("この会話は続けない")
-        }
-        LimitStopState::Expired | LimitStopState::GaveUp | LimitStopState::NotAdopted => {
-            Some("一覧から外す")
-        }
+        // 設定と採用は、枠が戻る前に元に戻せば続けるので、外すと続かなくなると分かる言葉にする。
+        LimitStopState::Waiting
+        | LimitStopState::TrackStopped
+        | LimitStopState::Off
+        | LimitStopState::NotAdopted => Some("この会話は続けない"),
+        LimitStopState::Expired | LimitStopState::GaveUp => Some("一覧から外す"),
     }
 }
 
@@ -122,8 +122,9 @@ mod tests {
             assert!(text(&stop(state)).starts_with("自動では続けません"));
         }
         assert_eq!(remove_label(LimitStopState::Asked), None);
-        let label = remove_label(LimitStopState::Waiting);
-        assert_eq!(label, Some("この会話は続けない"));
+        for state in [LimitStopState::Waiting, LimitStopState::NotAdopted] {
+            assert_eq!(remove_label(state), Some("この会話は続けない"));
+        }
         let label = remove_label(LimitStopState::Expired);
         assert_eq!(label, Some("一覧から外す"));
     }
