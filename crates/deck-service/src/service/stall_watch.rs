@@ -5364,10 +5364,13 @@ mod tests {
             assert!(plan.stalls.is_empty() && plan.held.len() == 1, "{plan:?}");
         }
 
-        world.stuck.prs = vec![stuck("r", 11)];
+        // キューの定期の処理が見張りより遅れて、時計がずれても1回だけ。
         let mut watch = StallWatch::default();
         world.plan(&mut watch, &state, at(0));
-        let plan = world.plan(&mut watch, &state, at(3600));
+        world.stuck.prs = vec![stuck("r", 11)];
+        world.plan(&mut watch, &state, at(300));
+        assert_eq!(world.plan(&mut watch, &state, at(3600)), Plan::default());
+        let plan = world.plan(&mut watch, &state, at(3900));
         assert_eq!(keys(&plan), ["review:o/r#11"]);
 
         world.stuck.prs.clear();
