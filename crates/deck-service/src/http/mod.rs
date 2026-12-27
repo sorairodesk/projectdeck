@@ -908,7 +908,8 @@ fn trace_routes() -> Router<Arc<Service>> {
 }
 
 /// 週ごとの振り返り（[`deck_api::weekly_review_paths`]、#230）と、来週の材料を AI に選ばせる口。
-/// 今は Web 版だけが使い、[`Route`] に入れないので、ここで足す。
+/// 振り返りを読むのは Web 版と CLI（`deck-cli weekly`）、材料を選ばせるのは Web 版だけ。Swift のアプリは
+/// 使わず、[`Route`] に入れないので、ここで足す。
 fn weekly_review_routes() -> Router<Arc<Service>> {
     use axum::routing::get;
     use deck_api::{WeeklyReviewQuery, weekly_review_paths};
@@ -987,8 +988,9 @@ fn renotify_log_routes() -> Router<Arc<Service>> {
     Router::new().route(deck_api::RENOTIFY_LOG_PATH, axum::routing::get(log))
 }
 
-/// 画面の表示時間の記録（`crate::perf`、#243）。今は Web 版だけが使い、[`Route`] に入れないので、
-/// ここで足す。ほかの API と同じく、Host・トークン・Origin の確かめを通る。
+/// 画面の表示時間の記録（`crate::perf`、#243）。送るのは Web 版、読むのは Web 版と CLI（`deck-cli perf`）。
+/// Swift のアプリは使わず、[`Route`] に入れないので、ここで足す。ほかの API と同じく、Host・トークン・
+/// Origin の確かめを通る。
 fn perf_routes() -> Router<Arc<Service>> {
     use deck_api::{PERF_PATH, PerfBatch, PerfQuery};
 
