@@ -52,6 +52,9 @@ pub(crate) const STILL_HELD_MESSAGE: &str = "Deck: この操作は、まだ利�
 const MOVED_MESSAGE: &str = "保留にしたあとに、この操作が使うファイルかブランチが変わったので、許可しなかった。今の中身で出し直した判断待ちを\
 確かめてから答える";
 
+/// 使わずに終わった許可の1行の頭。
+const UNUSED: &str = "許可したが、行われなかった";
+
 /// 閉じた保留の理由。
 const ALREADY_ALLOWED: &str = "同じ操作をもう許可した";
 
@@ -171,21 +174,38 @@ pub(crate) fn answered_by_held(item: &AttentionItem) -> bool {
     item.is_by_policy() && item.replaces.as_ref().is_some_and(is_held_permission)
 }
 
+/// 同じ会話の、同じ操作か。
+pub(super) fn same_step(a: &AttentionItem, b: &AttentionItem) -> bool {
+    a.session == b.session && operation_of(a).is_some_and(|step| Some(step) == operation_of(b))
+}
+
 fn allowed(item: &AttentionItem) -> bool {
     item.status == AttentionStatus::Answered
         && matches!(item.answer, Some(AttentionAnswer::Allow(_)))
 }
 
-/// `item` の代わりに開く保留の確認。`id` は新しい ID、`scene` は今の場の印。
-fn held_item(item: &AttentionItem, id: String, scene: String, now: Timestamp) -> AttentionItem {
+/// 期限の来た確認 `item` を保留にするときの問い。Deck が聞いた理由（`…よいですか（理由）`）も残す。
+fn held_ask(item: &AttentionItem) -> String {
     let tool = item.permission.as_ref().map_or("?", |p| &p.tool_name);
+    let why = item.ask.split_once("ですか（").map_or("", |(_, why)| why);
+    let why = match why.strip_suffix('）') {
+        Some(why) => format!("（{why}）"),
+        None => String::new(),
+    };
+    format!(
+        "10分答えがなかった {tool} の実行{why}を、あとから1回だけ許可しますか。作業はこの手順を飛ばして進んでいます。\
+         許可すると、そのときの作業フォルダの中身で動きます"
+    )
+}
+
+/// 出し直した保留の問いに足す文。
+const CHANGED_NOTE: &str = "。保留にしたあとに、使うファイルかブランチが変わりました。今の中身を確かめてから答えてください";
+
+/// `item` の代わりに開く保留の確認。問いは `item` のまま。`id` は新しい ID、`scene` は今の場の印。
+fn held_item(item: &AttentionItem, id: String, scene: String, now: Timestamp) -> AttentionItem {
     AttentionItem {
         id: AttentionId(id),
         status: AttentionStatus::Open,
-        ask: format!(
-            "10分答えがなかった {tool} の実行を、あとから1回だけ許可しますか。作業はこの手順を飛ばして進んでいます。\
-             許可すると、そのときの作業フォルダの中身で動きます"
-        ),
         answer: None,
         created_at: now,
         resolved_at: None,
@@ -208,7 +228,7 @@ fn described(item: &AttentionItem) -> String {
     let cut = input.chars().count() > INPUT_MAX_CHARS;
     let shown: String = input.chars().take(INPUT_MAX_CHARS).collect();
     let note = if cut {
-        "（長いので、ここで切った）"
+        "（長いので、ここで切った。前に頼んだときと同じ入力にする）"
     } else {
         ""
     };
@@ -302,7 +322,8 @@ impl Service {
         }
         let scene = self.hold_scene_of(&session, item)?;
         // 前の許可で通せなかった同じ操作は、この保留で答え直す。2回通さないように、前の許可は終わらせる。
-        if !self.retire_grants(id, &operation) {
+        let again = Some("そのときは通せなかったので、もう一度保留にした");
+        if !self.retire_grants(id, &operation, again) {
             return None;
         }
         let now = self.clock.now();
@@ -313,6 +334,7 @@ impl Service {
             now,
         );
         held.replaces = Some(item.id.clone());
+        held.ask = held_ask(item);
         let opened = DeckEvent::AttentionOpened(held);
         match self.record(&mut lock(&self.inner), now, opened) {
             Ok(()) => Some(HELD_MESSAGE),
@@ -391,7 +413,11 @@ impl Service {
                 };
                 // 先に覚える。ここで落ちても、DB に「許可」がないので通らない。
                 lock(&self.held_permissions)
-                    .change(|grants| grants.push(grant))
+                    .change(|grants| {
+                        // 答えを書く途中で落ちたときの、古い行。
+                        grants.retain(|old| old.held != grant.held);
+                        grants.push(grant);
+                    })
                     .map_err(|error| internal(format!("許可を覚えられない: {error}")))?;
                 granted = true;
             }
@@ -412,7 +438,9 @@ impl Service {
         let (mut item, duplicate) = match answered {
             Ok(answered) => answered,
             Err(error) => {
-                if granted {
+                // 書けたあとの配信だけが失敗したのなら、許可は届いている。
+                let stored = lock(&self.inner).store.attention(id);
+                if granted && !stored.is_ok_and(|item| allowed(&item)) {
                     self.forget_grant(id);
                 }
                 return Err(error);
@@ -446,9 +474,9 @@ impl Service {
         if let Some(scene) = scene {
             let id = format!("{}~{:x}", held.id.0, now.unix_secs());
             let mut again = held_item(held, id, scene, now);
-            again.ask.push_str(
-                "。保留にしたあとに、使うファイルかブランチが変わりました。今の中身を確かめてから答えてください",
-            );
+            if !again.ask.ends_with(CHANGED_NOTE) {
+                again.ask.push_str(CHANGED_NOTE);
+            }
             events.push(DeckEvent::AttentionOpened(again));
         }
         self.record_all(&mut lock(&self.inner), now, events)?;
@@ -567,9 +595,16 @@ impl Service {
                         | AgentError::NotOwned(_)
                         | AgentError::Fenced { .. }
                 );
-                if untouched
-                    && let Err(error) =
-                        lock(&self.held_permissions).change(|grants| grants.push(grant))
+                if !untouched {
+                    // 通ったかもしれないので、戻さない。
+                    self.drop_notice(&grant);
+                    self.tell_grant_end(
+                        &grant,
+                        "許可したが、行われたか分からない",
+                        "会話に渡す途中で失敗した",
+                    );
+                } else if let Err(error) =
+                    lock(&self.held_permissions).change(|grants| grants.push(grant))
                 {
                     eprintln!("deck-service: 使わなかった許可を戻せない: {error}");
                 }
@@ -613,22 +648,22 @@ impl Service {
         }
     }
 
-    /// 利用者（か夜の Deck）がふつうの確認 `item` を許可した。同じ操作の保留と、使っていない許可は、もう要らない。
-    /// 残すと、同じ操作が2回通る。
-    pub(super) fn settle_same_held(&self, item: &AttentionItem) {
+    /// 利用者（か夜の Deck）がふつうの確認 `item` に答えた。同じ操作の、使っていない許可は終わらせる（許可したなら
+    /// 2回、断ったなら断ったものが通るため）。許可したなら、同じ操作の保留も、もう要らない。
+    pub(super) fn settle_same_held(&self, item: &AttentionItem, allowed: bool) {
         let (Some(session), Some(operation)) = (&item.session, operation_of(item)) else {
             return;
         };
         for held in self.open_held(session) {
-            if operation_of(&held).as_ref() == Some(&operation) {
+            if allowed && operation_of(&held).as_ref() == Some(&operation) {
                 self.close_held(&held, ALREADY_ALLOWED);
             }
         }
-        self.retire_grants(session, &operation);
+        self.retire_grants(session, &operation, None);
     }
 
-    /// `operation` の、使っていない許可を終わらせる。覚えを消せなければ `false`。
-    fn retire_grants(&self, session: &SessionId, operation: &Operation) -> bool {
+    /// `operation` の、使っていない許可を終わらせる。`why` があれば、全体の流れに1行出す。覚えを消せなければ `false`。
+    fn retire_grants(&self, session: &SessionId, operation: &Operation, why: Option<&str>) -> bool {
         let grants = lock(&self.held_permissions).of(session);
         grants.into_iter().all(|grant| {
             let held = lock(&self.inner).store.attention(&grant.held).ok();
@@ -638,6 +673,9 @@ impl Service {
             let forgotten = self.forget_grant(&grant.held);
             if forgotten {
                 self.drop_notice(&grant);
+                if let Some(why) = why {
+                    self.tell_grant_end(&grant, UNUSED, why);
+                }
             }
             forgotten
         })
@@ -713,6 +751,11 @@ impl Service {
             return;
         }
         self.drop_notice(grant);
+        self.tell_grant_end(grant, UNUSED, why);
+    }
+
+    /// 許可がどう終わったかを、全体の流れに1行出す。
+    fn tell_grant_end(&self, grant: &Grant, what: &str, why: &str) {
         let mut inner = lock(&self.inner);
         let Ok(held) = inner.store.attention(&grant.held) else {
             return;
@@ -722,7 +765,7 @@ impl Service {
             rev: Rev(0),
             at: now,
             kind: TimelineKind::MessageSummary,
-            summary: format!("許可したが、行われなかった: {}（{why}）", short(&held)),
+            summary: format!("{what}: {}（{why}）", short(&held)),
             work: held.work.clone(),
             session: Some(grant.session.clone()),
         });
@@ -796,7 +839,6 @@ impl Service {
             let scene = held.premise.clone().unwrap_or_default();
             let moved = AttentionItem {
                 session: Some(to.clone()),
-                ask: held.ask.clone(),
                 ..held_item(held, id, scene, now)
             };
             let events = vec![

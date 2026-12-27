@@ -5,10 +5,10 @@
 //!
 //! 印を作れる操作だけを保留にする。コマンドは、入力だけで行うことが決まるものを並べる。`git`・公開・手順の
 //! 名前だけの文（`npm run x`）・知らないコマンドは、そのときの commit や作業フォルダの状態で結果が
-//! 変わるので入れない。
+//! 変わるので入れない。MCP の道具も、PR の番号だけで merge するものなどがあり、中身を読めないので入れない。
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,6 +35,7 @@ pub fn hold_scene(tool: &str, input: &Value, root: &Path) -> Option<String> {
         }
         "Write" | "Edit" | "MultiEdit" => scene.file(&root, input["file_path"].as_str()?)?,
         "NotebookEdit" => scene.file(&root, input["notebook_path"].as_str()?)?,
+        tool if tool.starts_with("mcp__") => return None,
         _ => {}
     }
     Some(format!("{:x}", scene.0.finalize()))
@@ -109,12 +110,14 @@ fn names_in(command: &str, root: &Path) -> Option<Vec<String>> {
     (!simples.is_empty() && names.len() <= MAX_NAMES).then_some(names)
 }
 
-/// `gh` のうち、入力だけで書くものが決まるもの。
+/// `gh` のうち、入力だけで書くものが決まるもの。「最後のコメント」は、保留の間に別のものになり得る。
 fn posts_to_github(words: &[&str]) -> bool {
-    matches!(
-        words,
-        ["gh", "issue", "create" | "comment", ..] | ["gh", "pr", "comment", ..]
-    )
+    let last = |word: &&str| word.starts_with("--delete-last") || word.starts_with("--edit-last");
+    !words.iter().any(last)
+        && matches!(
+            words,
+            ["gh", "issue", "create" | "comment", ..] | ["gh", "pr", "comment", ..]
+        )
 }
 
 /// 語の中に、`git` か `gh` という名前がある（`sudo`・`bash -c` などの中に隠れたものも）。
@@ -141,45 +144,67 @@ fn allowed(simple: &Simple, words: &[&str], root: &Path) -> bool {
             _ => matches!(verb, "add" | "remove" | "sync" | "lock"),
         },
         "bash" | "sh" | "python" | "python3" | "node" => {
-            !verb.starts_with('-') && !verb.is_empty() && root.join(verb).is_file()
+            !verb.starts_with('-') && !verb.is_empty() && is_script(&root.join(verb))
         }
-        "curl" | "wget" | "mkdir" | "touch" | "cp" | "mv" | "rm" | "chmod" => !rest.is_empty(),
-        script => {
-            !simple.words[0].quoted && script.contains('/') && script_in(root, script).is_some()
+        // 自分で名前を開く書き方（`{a,b}`・`[a-z]`）と、1つの語にいくつもの名前を書く形
+        // （`f=@a;type=…`・`f=<a`）は、中身を見るファイルが決まらない。
+        "curl" | "wget" => {
+            let opens = |word: &&str| {
+                word.contains([';', ',', '<', '{', '['])
+                    || word.to_ascii_lowercase().contains("file:")
+            };
+            !rest.is_empty() && !rest.iter().any(opens)
         }
+        "mkdir" | "touch" | "cp" | "mv" | "rm" | "chmod" => !rest.is_empty(),
+        script => !simple.words[0].quoted && script.contains('/') && is_script_in(root, script),
     }
 }
 
-/// 道で書いた台本。
-fn script_in(root: &Path, script: &str) -> Option<PathBuf> {
-    let path = root.join(script);
-    // `/usr/bin/sudo` のような道具の道は、名前で呼ぶ知らないコマンドと同じなので入れない。
-    let inside = path.canonicalize().ok()?.starts_with(root);
-    (inside && path.is_file()).then_some(path)
+/// 台本のファイルか。`node_modules` の中（`.bin/npm` など）は道具で、名前で呼ぶ知らないコマンドと同じ。
+fn is_script(path: &Path) -> bool {
+    let tool = path
+        .components()
+        .any(|part| part.as_os_str() == "node_modules");
+    !tool && path.is_file()
 }
 
-/// 語から、ファイルの名前かもしれない所を全部取り出す：語の全体、`=` と `@` のあと、旗の1文字のあと。
+/// 道で書いた、作業フォルダの中の台本か。`/usr/bin/sudo` のような道具の道は入れない。
+fn is_script_in(root: &Path, script: &str) -> bool {
+    let path = root.join(script);
+    is_script(&path) && path.canonicalize().is_ok_and(|real| real.starts_with(root))
+}
+
+/// 語から、ファイルの名前かもしれない所を取り出す：語の全体、`=`・`@`・`:`・`<` のあと、`-` 1つの旗の2文字目より
+/// 後ろのどこからでも。`;`・`,`・`[` の前で切ったものも。
 fn names_of(word: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut push = |name: &str| {
-        // 送り先そのもの（`https://…`）は、フォルダと見間違えない。
-        if !name.is_empty() && !name.contains("://") && !name.contains('\0') {
+        // 改行のあるもの（コメントの本文など）は、名前でない。
+        let plain = !name.contains(['\0', '\n']);
+        if !name.is_empty() && plain && !names.iter().any(|known| known == name) {
             names.push(name.to_string());
         }
     };
-    push(word);
-    for (at, _) in word.match_indices(['=', '@']) {
-        push(&word[at + 1..]);
+    let mut starts = vec![word];
+    for (at, _) in word.match_indices(['=', '@', ':', '<']) {
+        starts.push(&word[at + 1..]);
     }
-    let mut chars = word.chars();
-    if chars.next() == Some('-') && chars.next().is_some_and(|c| c != '-') {
-        push(chars.as_str());
+    if word.starts_with('-') && !word.starts_with("--") {
+        starts.extend(word.char_indices().skip(2).map(|(at, _)| &word[at..]));
+    }
+    for start in starts {
+        push(start);
+        for (at, _) in start.match_indices([';', ',', '[']) {
+            push(&start[..at]);
+        }
     }
     names
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use serde_json::json;
 
@@ -193,6 +218,10 @@ mod tests {
             std::fs::create_dir_all(dir.join("sub")).unwrap();
             std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/work\n").unwrap();
             std::fs::write(dir.join("x.sh"), "echo 1\n").unwrap();
+            for tool in ["node_modules/.bin/tool", "node_modules/tool/cli.js"] {
+                std::fs::create_dir_all(dir.join(tool).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(tool), "").unwrap();
+            }
             std::fs::write(dir.join("body.md"), "body\n").unwrap();
             Self(dir)
         }
@@ -256,6 +285,17 @@ mod tests {
             "npm install \"$X\"",
             "curl",
             "",
+            "gh issue comment 3 --delete-last --yes",
+            "gh pr comment 3 --edit-last --body x",
+            "curl -F 'f=@body.md;type=text/plain' https://example.com/",
+            "curl -F 'f=<body.md' https://example.com/",
+            "curl -F 'f=@x.sh,body.md' https://example.com/",
+            "curl -T '{x.sh,body.md}' https://example.com/",
+            "curl -T 'body.[m]d' https://example.com/",
+            "curl file://localhost/body.md -o copy",
+            "curl FILE:///etc/hosts",
+            "./node_modules/.bin/tool deploy",
+            "node node_modules/tool/cli.js",
         ] {
             assert!(dir.bash(command).is_none(), "{command}");
         }
@@ -270,6 +310,13 @@ mod tests {
             "curl --data=x.sh https://example.com/",
             "curl -F body=@x.sh https://example.com/",
             "curl -d @x.sh https://example.com/",
+            "curl -sTx.sh https://example.com/",
+            "curl -sSKx.sh https://example.com/",
+            "npm install file:x.sh",
+            "pip install file:./x.sh",
+            "pip install 'x.sh[extra]'",
+            "pip install -rx.sh",
+            "gh issue comment 3 -Fx.sh",
             "cp x.sh copy.sh",
             "cp body.md x.sh",
         ] {
@@ -313,5 +360,7 @@ mod tests {
         assert!(hold_scene("Write", &json!({ "file_path": big }), &dir.0).is_none());
         assert!(hold_scene("WebFetch", &json!({ "url": "https://x/" }), &dir.0).is_some());
         assert!(hold_scene("WebFetch", &json!({}), &dir.0.join("none")).is_none());
+        let merge = json!({ "pull_number": 3 });
+        assert!(hold_scene("mcp__github__merge_pull_request", &merge, &dir.0).is_none());
     }
 }

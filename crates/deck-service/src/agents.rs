@@ -3,6 +3,7 @@
 use deck_api::{
     AgentList, AgentRow, AgentSection, AgentSectionKind, AgentSession, ApiError, BindingTarget,
     Ownership, ProjectId, SessionRole, SessionState, StateSnapshot, Timestamp, WorkRef,
+    is_held_permission,
 };
 
 use crate::service::Service;
@@ -61,7 +62,8 @@ fn row(state: &StateSnapshot, session: &AgentSession) -> Option<(AgentSectionKin
     let waiting = state
         .attention
         .iter()
-        .any(|item| item.session.as_ref() == Some(&session.id));
+        // 保留の確認（#841）では、会話は止まらない。
+        .any(|item| item.session.as_ref() == Some(&session.id) && !is_held_permission(&item.id));
     let outside = match &session.ownership {
         Ownership::External(external) => Some(external.source),
         Ownership::Owned(_) => None,

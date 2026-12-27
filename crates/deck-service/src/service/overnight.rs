@@ -235,13 +235,18 @@ impl Service {
             }
         }
         // 期限で断って保留にしたもの（#841）は、保留のほうを「待っているもの」に出す。
-        let held: HashSet<&AttentionId> = state
+        let held: Vec<&AttentionItem> = state
             .open_attention
             .iter()
             .chain(&closed)
             .filter(|item| is_held_permission(&item.id))
-            .filter_map(|item| item.replaces.as_ref())
             .collect();
+        let is_held = |item: &AttentionItem| {
+            held.iter().any(|held| {
+                held.replaces.as_ref() == Some(&item.id)
+                    || super::held_permission::same_step(held, item)
+            })
+        };
         let mut declined = Vec::new();
         let mut timed_out = Vec::new();
         for item in closed.iter().filter(|item| shown(item)) {
@@ -264,7 +269,7 @@ impl Service {
                 continue;
             }
             match item.kind {
-                AttentionKind::Permission if held.contains(&item.id) => {}
+                AttentionKind::Permission if is_held(item) => {}
                 AttentionKind::Permission => declined.push(item.clone()),
                 _ => timed_out.push(item.clone()),
             }

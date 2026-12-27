@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use crate::common::*;
-use crate::limit_move::{TEAM_FIRST, deck, in_state, last_session, look, started, stop_by_limit};
+use crate::limit_move::{
+    TEAM_FIRST, deck, in_state, last_session, look, started, stop_by_limit, track_id,
+};
 use deck_agent::PermissionDecision;
 
 const INSTALL: &str = "npm install leftpad";
@@ -47,7 +49,17 @@ impl Work {
         now.role = Some(SessionRole::Work);
         now.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
         now.cwd = Some(self.dir.display().to_string());
+        now.observed = Some(SessionObservation {
+            at: self.h.clock.now(),
+            source: ObservationSource::AgentsCli,
+        });
         self.h.emit(vec![DeckEvent::SessionUpdated(now)]);
+    }
+
+    /// 起動し直したあとの偽物に、会話のプロセスを持たせる（持たないと、答えを受け取れない）。
+    fn owns_the_process(&self) {
+        let mut runtime = self.h.runtime.0.lock().unwrap();
+        runtime.fake.owned.push(self.id.clone());
     }
 
     /// CLI が権限の確認を出す。
@@ -58,6 +70,7 @@ impl Work {
     fn asks_with(&self, request: &str, input: serde_json::Value) {
         let mut item = permission(request, &self.id.0);
         item.created_at = self.h.clock.now();
+        item.ask = "Bash を使ってよいですか（パッケージの導入）".into();
         item.risk = Some(RiskTier::Irreversible);
         item.permission.as_mut().unwrap().input_preview = input.to_string();
         self.h.emit(vec![DeckEvent::AttentionOpened(item)]);
@@ -181,6 +194,7 @@ async fn an_unanswered_permission_is_held_while_the_work_goes_on() {
     assert_eq!(held.risk, Some(RiskTier::Irreversible));
     let display = held.display.clone().unwrap();
     assert!(display.title.contains("あとから1回だけ"), "{display:?}");
+    assert!(held.ask.contains("（パッケージの導入）"), "{}", held.ask);
     assert!(!display.can_remember && !display.can_edit);
     // ほかの手順の確認は、今までどおり動く。
     work.asks("r2", "npm install other");
@@ -357,6 +371,45 @@ async fn a_changed_file_asks_again() {
     assert!(work.passed("r3"));
 }
 
+/// 前の許可で通せずに開いたふつうの確認を断ったら、前の許可も終わる。最後の答えに反して通さない。
+#[tokio::test]
+async fn a_later_refusal_takes_back_the_answer() {
+    let work = Work::new().await;
+    work.times_out("r1", "bash deploy.sh");
+    work.allows_held("k").await;
+    std::fs::write(work.dir.join("deploy.sh"), "echo 2\n").unwrap();
+    work.asks("r2", "bash deploy.sh");
+    let deny = AttentionAnswer::Deny(DenyAnswer {
+        message: "やめる".into(),
+    });
+    let plain = AttentionId("a-r2".into());
+    read::<AttentionItem>(answer(&work.h, &plain, deny, "k2").await).await;
+    std::fs::write(work.dir.join("deploy.sh"), "echo 1\n").unwrap();
+    work.asks("r3", "bash deploy.sh");
+    assert_eq!(work.answer_to("r3"), None);
+}
+
+/// 前の許可で通せずに、また10分たったら、新しい保留だけが残る。前の許可と合わせて2回は通らない。
+#[tokio::test]
+async fn holding_again_replaces_the_answer() {
+    let work = Work::new().await;
+    work.times_out("r1", "bash deploy.sh");
+    work.allows_held("k").await;
+    std::fs::write(work.dir.join("deploy.sh"), "echo 2\n").unwrap();
+    work.times_out("r2", "bash deploy.sh");
+    let held = work.held().await;
+    assert_eq!(work.lines("もう一度保留にした").await, 1);
+    std::fs::write(work.dir.join("deploy.sh"), "echo 1\n").unwrap();
+    work.asks("r3", "bash deploy.sh");
+    assert!(!work.passed("r3"), "前の許可は終わっている");
+    std::fs::write(work.dir.join("deploy.sh"), "echo 2\n").unwrap();
+    read::<AttentionItem>(answer(&work.h, &held.id, allow(), "k2").await).await;
+    work.asks("r4", "bash deploy.sh");
+    work.asks("r5", "bash deploy.sh");
+    assert!(work.passed("r4"));
+    assert_eq!(work.answer_to("r5"), None);
+}
+
 /// 中身の決まらない操作と、`work-autonomy` でない会話の操作は、今までどおり断るだけ。
 #[tokio::test]
 async fn what_cannot_be_checked_later_is_only_refused() {
@@ -510,6 +563,59 @@ async fn nothing_passes_while_the_bot_is_stopped() {
     assert_eq!(work.answer_to("r2"), None);
 }
 
+/// 版の切り替えの準備（ドレイン）中は通さない。
+#[tokio::test]
+async fn nothing_passes_while_draining() {
+    let work = Work::new().await;
+    work.times_out("r1", INSTALL);
+    work.allows_held("k").await;
+    let on = serde_json::json!({ "secs": 60 });
+    assert!(
+        work.h
+            .post(deck_service::DRAIN_PATH, &on)
+            .await
+            .status()
+            .is_success()
+    );
+    work.asks("r2", INSTALL);
+    assert_eq!(work.answer_to("r2"), None);
+}
+
+/// 許可したかは DB が決める。覚えだけがあっても（答えを書く前に落ちたときなど）通さず、整理で消す。
+#[tokio::test]
+async fn a_remembered_answer_without_a_record_is_not_used() {
+    let data = tempfile::tempdir().unwrap();
+    let work = Work::on(harness_in_data_dir(data.path())).await;
+    work.times_out("r1", INSTALL);
+    let held = work.held().await.id;
+    let path = data.path().join("coordinators/held_permissions.json");
+    let file = serde_json::json!({ "version": 1, "grants": [
+        { "held": held, "session": work.id, "queued": "q" },
+    ]});
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, file.to_string()).unwrap();
+    let (id, dir) = (work.id.clone(), work.dir.clone());
+    work.h.service.shutdown();
+    std::mem::forget(work);
+
+    let h = harness_in_data_dir(data.path());
+    h.runtime.0.lock().unwrap().holdable = true;
+    let work = Work {
+        h,
+        id,
+        dir,
+        turns: std::cell::Cell::new(0),
+    };
+    work.owns_the_process();
+    work.is(SessionState::Working);
+    work.asks("r2", INSTALL);
+    assert!(work.refusal("r2").contains(STILL), "保留のまま");
+    work.h.service.tick_coordinators();
+    let left = std::fs::read_to_string(&path).unwrap();
+    assert!(!left.contains("held-permission"), "{left}");
+    assert_eq!(work.held().await.id, held);
+}
+
 /// 版を切り替えても保留は残り、許可すると同じ会話が起きて、1回だけ通る。使ったことも残る。
 #[tokio::test]
 async fn a_held_step_survives_a_restart() {
@@ -553,9 +659,27 @@ async fn a_held_step_survives_a_restart() {
     std::mem::forget(work);
 
     let work = again();
+    work.owns_the_process();
     work.is(SessionState::Working);
     work.asks("r3", INSTALL);
     assert_eq!(work.answer_to("r3"), None);
+}
+
+/// 保留だけの会話は、一覧で「対応が必要」にならない。会話を止める確認があれば、今までどおり出る。
+#[tokio::test]
+async fn a_held_step_does_not_put_the_conversation_on_the_waiting_list() {
+    let work = Work::new().await;
+    work.times_out("r1", INSTALL);
+    let section = async || {
+        let list: AgentList = read(work.h.get("/v2/agents").await).await;
+        let mut sections = list.sections.into_iter();
+        let mine = |s: &AgentSection| s.rows.iter().any(|row| row.session == work.id);
+        sections.find(mine).unwrap().kind
+    };
+    work.is(SessionState::Working);
+    assert_eq!(section().await, AgentSectionKind::Active);
+    work.asks("r2", "git push origin work");
+    assert_eq!(section().await, AgentSectionKind::NeedsAction);
 }
 
 /// 会話が終われば、答えても何も起きないので閉じる。
@@ -584,7 +708,9 @@ async fn the_morning_shows_held_steps_as_waiting() {
         until: Some(at(T0 + 8 * 3600)),
     };
     read::<OvernightMode>(work.h.post("/v2/overnight", &on).await).await;
-    work.times_out("r1", INSTALL);
+    // 同じ操作が2件並んで切れても、保留は1件で、どちらも「断ったもの」ではない。
+    work.asks("r0", INSTALL);
+    work.asks("r1", INSTALL);
     work.asks("r2", "git push origin work");
     work.h.advance(PERMISSION_WAIT_SECS);
     let held = work.held().await;
@@ -648,4 +774,35 @@ async fn held_steps_follow_the_work_to_the_next_account() {
     read::<AttentionItem>(answer(&h, &moved[0].id, allow(), "k2").await).await;
     ask("s1", &second, INSTALL);
     assert!(passed("s1"));
+}
+
+/// 続きが区画の待ちに移ったときは、答えても渡す会話がないので、保留を閉じ、使っていない許可も終わらせる。
+#[tokio::test]
+async fn held_steps_close_when_the_work_goes_back_to_wait_for_its_lane() {
+    let (h, app) = deck(TEAM_FIRST).await;
+    h.runtime.0.lock().unwrap().holdable = true;
+    let lanes = |track: String| {
+        let arguments = serde_json::json!({ "track": track, "prompt": "x", "lanes": ["tracks"] });
+        tool(&app, "project-p", "start_track_session", arguments)
+    };
+    let (is_error, text) = lanes(track_id(&h, 2).await).await;
+    assert!(!is_error, "{text}");
+    h.emit(vec![in_state(&last_session(&h), SessionState::Working)]);
+    let first = started(&h, &app, 1, "opus").await;
+    let mut item = permission("r1", &first.0);
+    item.created_at = h.clock.now();
+    item.permission.as_mut().unwrap().input_preview =
+        serde_json::json!({ "command": INSTALL }).to_string();
+    h.emit(vec![DeckEvent::AttentionOpened(item)]);
+    h.advance(PERMISSION_WAIT_SECS);
+    let held = |state: &StateSnapshot| {
+        let mut items = state.attention.iter();
+        items.any(|item| is_held_permission(&item.id))
+    };
+    assert!(held(&h.state().await));
+    stop_by_limit(&h, &first, "t1");
+    let (is_error, text) = lanes(track_id(&h, 1).await).await;
+    assert!(!is_error, "{text}");
+    look(&h);
+    assert!(!held(&h.state().await), "{text}");
 }
