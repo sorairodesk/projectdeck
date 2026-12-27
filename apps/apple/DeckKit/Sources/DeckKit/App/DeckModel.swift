@@ -77,7 +77,7 @@ public final class DeckModel {
     @ObservationIgnored private var sendingOutbox = false
     /// 送って応答を待っている文。
     private var deliveringKey: IdempotencyKey?
-    /// 一度送って届かず、つながるのを待っている文。前に開いたときから残っている文も入れる。
+    /// 一度送って届かず、つながるのを待っている文。前に開いたときに待っていた文も入れる。
     @ObservationIgnored private var waitedKeys: Set<IdempotencyKey> = []
     /// 送り待ちから届いた bot への文の、届いた先のセッション（鍵ごと）。
     /// その場で待っている bot 宛ての文の鍵と、届いた先のセッション。後から送り待ちで届いた文は残さない。
@@ -89,12 +89,32 @@ public final class DeckModel {
     @ObservationIgnored private var pendingForwards: [AttentionId: (item: AttentionItem, plan: ForwardPlan)] = [:]
     /// 最後にまとめて送った組の記録（#994）を残している途中のもの。試験が終わりを待つのに使う。
     @ObservationIgnored private(set) var groupRecording: Task<Void, Never>?
-    /// 版を確かめる確認の選べる答えか、答えが渡ったかが、変わったかもしれないと知った回数（#2176）。
-    @ObservationIgnored private var approvalChanges = 0
-    /// そのうち、取り直しで読んだところまでの回数。
-    @ObservationIgnored private var approvalChangesRead = 0
-    /// 上の取り直しの途中のもの。同時に2本流さない。試験が終わりを待つのにも使う。
+    /// 変わったかもしれないと知った回数と、そのうち取り直して読んだところまで。読む間にまた変わったことが分かる。
+    private struct Changes {
+        private(set) var noted = 0
+        private var read = 0
+        var isBehind: Bool { read < noted }
+        mutating func note() { noted += 1 }
+        /// `noted` が `upTo` だったときに頼んだものを読めた。
+        mutating func caughtUp(_ upTo: Int) { read = max(read, upTo) }
+    }
+
+    /// 開いている、版を確かめる確認の選べる答え（#2176）。
+    @ObservationIgnored private var choiceChanges = Changes()
+    /// 「回答済み」の答えが渡ったか（#2176）。
+    @ObservationIgnored private var handoverChanges = Changes()
+    /// 上の2つの取り直しの途中のもの。同時に2本流さない。試験が終わりを待つのにも使う。
     @ObservationIgnored private(set) var approvalReading: Task<Void, Never>?
+    /// 最後に取り直した時刻。
+    @ObservationIgnored private var approvalReadAt: Date?
+    /// 取り直しの間隔（秒）。この間に届いた変化は1回にまとめる。省データでは10倍空ける（Web と同じ）。
+    @ObservationIgnored var approvalReadInterval: TimeInterval = 1
+    /// 許可が後から選べるようになったばかりの確認。「拒否」のあった所に「許可」が来るので、「拒否」を押そうとしていた指で
+    /// 許可しないよう、少しの間だけ押せなくする（Web の `LateAllows` と同じ）。
+    public private(set) var lateAllows: Set<AttentionId> = []
+    @ObservationIgnored private var lateAllowTimers: [AttentionId: Task<Void, Never>] = [:]
+    /// 押せなくしておく時間（秒）。
+    @ObservationIgnored var lateAllowDelay: TimeInterval = 1
     /// 閉じた判断待ちをサービスから最後に読んだ時刻。読みすぎないようにする。
     @ObservationIgnored private var resolvedLoadedAt: Date?
     /// 同じ操作のやり直しで同じ鍵を使い、二重に処理されないようにする。
@@ -121,7 +141,8 @@ public final class DeckModel {
         self.outboxStore = outboxStore
         if let saved = outboxStore?.load() {
             outbox = saved
-            waitedKeys = Set(saved.items.map(\.key))
+            // 送ってみたのは、次に送る1件だけ。断られて止まった文は、届いていない。
+            waitedKeys = Set([saved.next?.key].compactMap { $0 })
         }
         self.isSample = isSample
         self.retry = retry
@@ -188,9 +209,9 @@ public final class DeckModel {
     @discardableResult
     public func refresh(full: Bool = false) async -> Bool {
         let before = state?.rev
-        let changes = approvalChanges
+        let changes = choiceChanges.noted
         // 選べる答えが変わったと知らせた出来事で、版だけが先に進んでいる。版を添えると「変わっていない」と返る。
-        let known = full || changes != approvalChangesRead ? nil : before
+        let known = full || choiceChanges.isBehind ? nil : before
         do {
             let fetched = try await client.state(ifNoneMatch: known)
             let now = Date()
@@ -198,12 +219,12 @@ public final class DeckModel {
             case .changed(let snapshot):
                 // 応答を待つ間に出来事で先へ進んでいたら、それより古いスナップショットは使わない。
                 if !full, let current = state?.rev, current != before, snapshot.rev < current {
-                    state?.takeApprovals(from: snapshot)
-                    approvalChangesRead = max(approvalChangesRead, changes)
+                    changingState { state?.takeApprovals(from: snapshot) }
+                    choiceChanges.caughtUp(changes)
                     break
                 }
-                state = DeckState(snapshot)
-                approvalChangesRead = max(approvalChangesRead, changes)
+                changingState { state = DeckState(snapshot) }
+                choiceChanges.caughtUp(changes)
                 saveNow()
                 await reloadAfterGap()
             case .notModified:
@@ -212,6 +233,7 @@ public final class DeckModel {
             dropClosedFreshAsks()
             lastFetched = now
             connection = .online
+            readApprovals()
             return true
         } catch is CancellationError {
             return false
@@ -271,7 +293,7 @@ public final class DeckModel {
                     session: item.session, permission: item.permission, answer: closed.answer,
                     created_at: item.created_at, resolved_at: closed.resolved_at, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: item.display))
         }
-        state?.apply(envelope)
+        changingState { state?.apply(envelope) }
         dropClosedFreshAsks()
         lastFetched = Date()
 
@@ -298,33 +320,67 @@ public final class DeckModel {
     /// 会話の出来事を受けた。版を確かめる確認が開いていれば選べる答えが、答えたものが渡っている途中なら渡ったかが、変わった
     /// かもしれないので取り直す（#2176）。どちらも、出来事は会話のものしか届かない（Web も同じところで取り直す）。
     private func noteApprovalChange(in session: SessionId) {
-        let open = state?.attention.contains { $0.session == session && $0.permission?.approval != nil } ?? false
-        let handing = resolved.contains { $0.session == session && $0.handover != .settled }
-        guard open || handing else { return }
-        approvalChanges += 1
+        if state?.attention.contains(where: { $0.session == session && $0.permission?.approval != nil }) ?? false {
+            choiceChanges.note()
+        }
+        if resolved.contains(where: { $0.session == session && $0.handover != .settled }) {
+            handoverChanges.note()
+        }
         readApprovals()
     }
 
     /// 閉じた確認に、答えが渡ったかまだ分からないものがあるか。
     private var hasHandingOver: Bool { resolved.contains { $0.handover != .settled } }
 
-    /// 変わったかもしれない確認を取り直す。読んでいる間にまた変わったら、読み終えてからもう一度読む。読めなければ、次の
-    /// 出来事か、つながり直したときに読む。
+    /// 変わったかもしれない確認を取り直す。読んでいる間にまた変わったら、間を空けてもう一度読む。読めなければ、次の
+    /// 出来事か、コメント行か、全体の取り直しのときに読む。
     private func readApprovals() {
-        guard approvalReading == nil, approvalChanges != approvalChangesRead else { return }
+        guard approvalReading == nil, choiceChanges.isBehind || handoverChanges.isBehind else { return }
         approvalReading = Task {
             defer { approvalReading = nil }
-            while approvalChanges != approvalChangesRead {
-                let changes = approvalChanges
-                if hasHandingOver {
-                    guard await readResolved() else { return }
+            while choiceChanges.isBehind || handoverChanges.isBehind {
+                let interval = approvalReadInterval * (saver ? 10 : 1)
+                if let last = approvalReadAt, case let left = interval - Date().timeIntervalSince(last), left > 0 {
+                    // 時計が戻っても、長く待たない。
+                    try? await Task.sleep(nanoseconds: UInt64(min(left, interval) * 1_000_000_000))
                 }
-                if state?.attention.contains(where: { $0.permission?.approval != nil }) ?? false {
-                    guard case .changed(let snapshot)? = try? await client.state(ifNoneMatch: nil) else { return }
-                    state?.takeApprovals(from: snapshot)
-                    save()
+                approvalReadAt = Date()
+                // 片方を読めなくても、もう片方は読む。
+                var failed = false
+                if handoverChanges.isBehind, !(await readResolved()) { failed = true }
+                if choiceChanges.isBehind {
+                    let changes = choiceChanges.noted
+                    if !(state?.attention.contains { $0.permission?.approval != nil } ?? false) {
+                        // 待つ間に閉じた。
+                        choiceChanges.caughtUp(changes)
+                    } else if case .changed(let snapshot)? = try? await client.state(ifNoneMatch: nil) {
+                        changingState { state?.takeApprovals(from: snapshot) }
+                        choiceChanges.caughtUp(changes)
+                        save()
+                    } else {
+                        failed = true
+                    }
                 }
-                approvalChangesRead = max(approvalChangesRead, changes)
+                if failed { return }
+            }
+        }
+    }
+
+    /// 状態を替える。許可が後から選べるようになった確認は、少しの間「許可」を押せなくする。
+    private func changingState(_ change: () -> Void) {
+        let refusing = Set((state?.attention ?? []).filter { !$0.offersAllow }.map(\.id))
+        change()
+        for item in state?.attention ?? [] where refusing.contains(item.id) && item.offersAllow {
+            lateAllows.insert(item.id)
+            lateAllowTimers[item.id]?.cancel()
+            lateAllowTimers[item.id] = Task {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(lateAllowDelay * 1_000_000_000))
+                } catch {
+                    return
+                }
+                lateAllows.remove(item.id)
+                lateAllowTimers[item.id] = nil
             }
         }
     }
@@ -339,6 +395,7 @@ public final class DeckModel {
                 group.addTask { await self.loadTimeline() }
             }
             if hasHandingOver {
+                handoverChanges.note()
                 group.addTask { await self.readResolved() }
             }
         }
@@ -854,7 +911,9 @@ public final class DeckModel {
     /// 残す。前の要求の遅れた応答で、渡り終わったものを「渡している途中」へ戻さない。
     @discardableResult
     private func readResolved(now: Date = Date()) async -> Bool {
+        let changes = handoverChanges.noted
         guard let list = try? await client.resolvedAttention() else { return false }
+        handoverChanges.caughtUp(changes)
         resolvedLoadedAt = now
         var merged = resolved
         for item in list.items {

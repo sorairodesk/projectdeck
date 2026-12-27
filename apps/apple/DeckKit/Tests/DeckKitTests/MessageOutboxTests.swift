@@ -18,6 +18,7 @@ private final class PausedTransport: DeckTransport, @unchecked Sendable {
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         await runHook()
+        try Task.checkCancellation()
         return try await base.send(request)
     }
 
@@ -328,6 +329,33 @@ final class MessageOutboxModelTests: XCTestCase {
             outboxStore: store)
         XCTAssertTrue(model.mayHaveArrived(.session("s1")))
         XCTAssertEqual(model.discardOutbox(.session("s1")), "一つ目")
+
+        // 断られて止まった文は届いていない。開き直しても、送り直す間は「送信中」（#2352）。
+        saved.fail("k1", reason: "断られた")
+        store.save(saved)
+        let transport = PausedTransport(FakeTransport())
+        let reopened = DeckModel(
+            client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: transport), outboxStore: store)
+        XCTAssertFalse(reopened.mayHaveArrived(.session("s1")))
+        var sending: IdempotencyKey?
+        transport.hook = { sending = reopened.sendingMessage(.session("s1")) }
+        await reopened.retryOutbox(.session("s1"))
+        XCTAssertEqual(sending, "k1")
+    }
+
+    /// 送る途中で取り消された文は、届いたか分からない。次に送る間も取りやめられる。
+    func testAMessageThatWasCancelledIsWaiting() async throws {
+        let transport = PausedTransport(FakeTransport())
+        let model = model(transport)
+        transport.hook = { withUnsafeCurrentTask { $0?.cancel() } }
+        let target = OutboxTarget.session("s1")
+        await Task { _ = await model.submit("一つ目", to: target) }.value
+        XCTAssertNil(model.outbox.failure(target))
+        XCTAssertTrue(model.mayHaveArrived(target))
+        var sending = true
+        transport.hook = { sending = model.sendingMessage(target) != nil }
+        await model.sendOutbox()
+        XCTAssertFalse(sending)
     }
 
     /// つながらないと分かっている間に押した文は、初めてでも取りやめられる。断られた文の送り直しは「送信中」。

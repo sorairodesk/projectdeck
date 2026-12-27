@@ -49,6 +49,9 @@ extension AttentionItem {
         return offer.refusal
     }
 
+    /// 許可のボタンを出すか。権限の確認でなければ `false`。
+    var offersAllow: Bool { permission.map { PermissionButtons($0).allow } ?? false }
+
     /// 取り下げられるか。版を確かめる確認は、許可か拒否でだけ答える。
     public var canDismiss: Bool { permission?.approval == nil }
 

@@ -12,12 +12,22 @@ private final class RoutedTransport: DeckTransport, @unchecked Sendable {
     @MainActor var replies: [String: FakeTransport.Reply] = [:]
     /// その道の要求を受けたときに動かす処理。前から1つずつ外して動かす。中身は、処理の前のものを返す。
     @MainActor var hooks: [(path: String, run: @MainActor () -> Void)] = []
+    /// 応答の中身を決めたあと、返す前に1回だけ待たせる処理。
+    @MainActor var gate: (@MainActor () async -> Void)?
     @MainActor private(set) var requests: [URLRequest] = []
 
     @MainActor func count(_ path: String) -> Int { requests.filter { $0.url?.path == path }.count }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try await FakeTransport([await take(request)]).send(request)
+        let reply = await take(request)
+        await runGate()
+        return try await FakeTransport([reply]).send(request)
+    }
+
+    @MainActor private func runGate() async {
+        guard let run = gate else { return }
+        gate = nil
+        await run()
     }
 
     @MainActor private func take(_ request: URLRequest) -> FakeTransport.Reply {
@@ -31,7 +41,14 @@ private final class RoutedTransport: DeckTransport, @unchecked Sendable {
         return reply
     }
 
-    func stream(_ request: URLRequest) -> StreamConnection { FakeTransport().stream(request) }
+    /// 開いたままにするストリーム（`run` の前に入れ、1回だけ使う）。ないときは、つながらない。
+    var events: AsyncThrowingStream<StreamPart, Error>?
+
+    func stream(_ request: URLRequest) -> StreamConnection {
+        guard let events else { return FakeTransport().stream(request) }
+        self.events = nil
+        return StreamConnection(parts: events, cancel: {})
+    }
 }
 
 /// 版を確かめる確認（#90）の、選べる答えと、答えが渡ったかを、会話の出来事で取り直す（#2176）。
@@ -105,6 +122,7 @@ final class ApprovalReadingTests: XCTestCase {
         let model = DeckModel(
             client: DeckAPIClient(baseURL: URL(string: "http://deck.example")!, transport: transport),
             retry: RetryPolicy(initial: 0.01, maximum: 0.02))
+        model.approvalReadInterval = 0
         let loaded = await model.refresh()
         XCTAssertTrue(loaded)
         return (transport, model)
@@ -203,6 +221,87 @@ final class ApprovalReadingTests: XCTestCase {
         XCTAssertEqual(model.state?.rev, 2_002)
     }
 
+    /// 遅れて着いた前の応答で、取り直した選べる答えを戻さない。
+    func testARefreshThatIsLateDoesNotBringBackOldChoices() async throws {
+        let (transport, model) = try await started([try open(["allow_once", "deny"])])
+        let old = try snapshot([try open(["allow_once", "deny"])], rev: 2_001)
+        let stopped = try snapshot([try open(["cancel"])], rev: 2_002)
+        // `refresh` が2001の中身を受け取る間に、「止める」（2002）が届いて取り直しまで済んだ。
+        try sessionUpdated(model, rev: 2_001, session: "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
+        transport.gate = {
+            transport.replies[self.statePath] = stopped
+            try? self.sessionUpdated(model, rev: 2_002)
+            await model.approvalReading?.value
+            XCTAssertEqual(self.choices(model), ["cancel"])
+        }
+        transport.replies[statePath] = old
+        await model.refresh()
+        XCTAssertEqual(choices(model), ["cancel"])
+    }
+
+    /// 続けて届いた変化は、間を空けて1回にまとめる。
+    func testChangesInARowAreReadTogether() async throws {
+        let (transport, model) = try await started([try open(["deny"])])
+        model.approvalReadInterval = 0.3
+        try sessionUpdated(model, rev: 2_001)
+        await model.approvalReading?.value
+        XCTAssertEqual(transport.count(statePath), 2)
+
+        let start = Date()
+        for rev in 2_002...2_005 { try sessionUpdated(model, rev: Rev(rev)) }
+        await model.approvalReading?.value
+        XCTAssertEqual(transport.count(statePath), 3)
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 0.2)
+    }
+
+    /// 失敗した読み直しは、つながったままでも、次のコメント行でやり直す。
+    func testAFailedReadingIsMadeUpByTheNextKeepAlive() async throws {
+        let (transport, model) = try await started([try open(["deny"])])
+        let (events, feed) = AsyncThrowingStream<StreamPart, Error>.makeStream()
+        transport.events = events
+        let running = Task { await model.run() }
+        defer { running.cancel() }
+        let url = URL(string: "http://deck.example")!
+        feed.yield(.response(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!))
+        try await wait { transport.count("/v2/state") >= 2 && transport.events == nil }
+
+        transport.replies[statePath] = .failure(.networkConnectionLost)
+        try sessionUpdated(model, rev: 2_001)
+        await model.approvalReading?.value
+        XCTAssertEqual(choices(model), ["deny"])
+        transport.replies[statePath] = try snapshot([try open(["allow_once"])], rev: 2_001)
+        feed.yield(.data(Data(": \n\n".utf8)))
+        try await wait { self.choices(model) == ["allow_once"] }
+    }
+
+    private func wait(_ condition: () -> Bool) async throws {
+        for _ in 0..<500 where !condition() { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertTrue(condition())
+    }
+
+    // MARK: 後から出た「許可」
+
+    func testAllowThatCameLaterCannotBePressedAtOnce() async throws {
+        let (transport, model) = try await started([try open(["deny"]), try open(["allow_once"], id: "att-2")])
+        XCTAssertEqual(model.lateAllows, [])
+        model.lateAllowDelay = 0.2
+        let allowed = try snapshot([try open(["allow_once", "deny"]), try open(["allow_once"], id: "att-2")], rev: 2_001)
+        transport.replies[statePath] = allowed
+        try sessionUpdated(model, rev: 2_001)
+        await model.approvalReading?.value
+        // 初めから許可できた確認は、待たせない。
+        XCTAssertEqual(model.lateAllows, ["att-1"])
+        try await wait { model.lateAllows.isEmpty }
+
+        // 全体の取り直しでも同じ。また許可できなくなってから増えたら、もう一度待つ。
+        transport.replies[statePath] = try snapshot([try open(["deny"])], rev: 2_002)
+        await model.refresh(full: true)
+        XCTAssertEqual(model.lateAllows, [])
+        transport.replies[statePath] = allowed
+        await model.refresh(full: true)
+        XCTAssertEqual(model.lateAllows, ["att-1"])
+    }
+
     func testAnOlderSnapshotIsNotUsed() throws {
         var state = DeckState(try snapshotValue(["cancel"], rev: 2_005))
         state.takeApprovals(from: try snapshotValue(["allow_once"], rev: 2_004))
@@ -274,6 +373,28 @@ final class ApprovalReadingTests: XCTestCase {
         XCTAssertEqual(model.resolved.map(Presentation.answerSummary), [notSent])
     }
 
+    /// 渡ったかの読み直しに失敗したら、状態だけ取り直しても、読んだことにしない。選べる答えは、別に読める。
+    func testAFailedHandoverReadingIsTriedAgain() async throws {
+        let (transport, model) = try await started([try open(["allow_once"]), try open(["deny"], id: "att-2")])
+        attentionResolved(model, rev: 2_001)
+        transport.replies[statePath] = try snapshot([try open(["allow_once"], id: "att-2")], rev: 2_002)
+        try sessionUpdated(model, rev: 2_002)
+        await model.approvalReading?.value
+        XCTAssertEqual(model.state?.attention.first?.permission?.approval?.choices, ["allow_once"])
+        XCTAssertEqual(model.resolved.map(Presentation.answerSummary), ["許可（届いたかは確かめています）"])
+
+        await model.refresh()
+        await model.approvalReading?.value
+        transport.replies[resolvedPath] = try list([try closed("not_sent", notSent)])
+        await model.refresh()
+        await model.approvalReading?.value
+        XCTAssertEqual(model.resolved.map(Presentation.answerSummary), [notSent])
+        let count = transport.count(resolvedPath)
+        await model.refresh()
+        XCTAssertNil(model.approvalReading)
+        XCTAssertEqual(transport.count(resolvedPath), count)
+    }
+
     func testAGapReadsWhetherTheAnswerWasHandedOver() async throws {
         let (transport, model) = try await started([try open(["allow_once"])])
         attentionResolved(model, rev: 2_001)
@@ -281,6 +402,21 @@ final class ApprovalReadingTests: XCTestCase {
         transport.replies[resolvedPath] = try list([try closed("written", "許可（Codex に渡した。実行したかは別）")])
         await model.refresh(full: true)
         XCTAssertEqual(model.resolved.map(Presentation.answerSummary), ["許可（Codex に渡した。実行したかは別）"])
+    }
+
+    /// 切れていた間の分を読めなければ、次の取り直しが「変わっていない」でも読む。
+    func testAGapThatCouldNotBeReadIsReadByTheNextRefresh() async throws {
+        let (transport, model) = try await started([try open(["allow_once"])])
+        attentionResolved(model, rev: 2_001)
+        transport.replies[statePath] = try snapshot([], rev: 2_010)
+        await model.refresh(full: true)
+        await model.approvalReading?.value
+
+        transport.replies[statePath] = .status(304, Data())
+        transport.replies[resolvedPath] = try list([try closed("not_sent", notSent)])
+        await model.refresh()
+        await model.approvalReading?.value
+        XCTAssertEqual(model.resolved.map(Presentation.answerSummary), [notSent])
     }
 
     /// 渡さずに閉じて段階のない確認は、サービスの要約が付けば決まり。読み続けない。

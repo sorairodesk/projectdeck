@@ -31,10 +31,13 @@ public struct DeckState: Sendable, Equatable {
     private var sessionTimes: [SessionId: Date] = [:]
     /// 元にしたスナップショットの版。
     private let snapshotRev: Rev
+    /// 開いている確認の中身を最後に替えたスナップショットの版（`takeApprovals`）。
+    private var approvalsRev: Rev
 
     public init(_ snapshot: StateSnapshot) {
         rev = snapshot.rev
         snapshotRev = snapshot.rev
+        approvalsRev = snapshot.rev
         projects = snapshot.projects
         works = snapshot.works
         sessions = snapshot.sessions
@@ -64,9 +67,10 @@ public struct DeckState: Sendable, Equatable {
 
     /// 開いている、版を確かめる確認を、取り直したスナップショットの中身に替える（#2176）。選べる答えが変わったことは、
     /// 会話の出来事でしか届かない。閉じた・開いたは出来事で届くので、ここでは足したり外したりしない。
-    /// 今の状態の元のほうが新しければ、変わったあとの中身がもう入っているので、何もしない。
+    /// 前に入れたもののほうが新しければ、変わったあとの中身がもう入っているので、何もしない。
     mutating func takeApprovals(from fetched: StateSnapshot) {
-        guard fetched.rev >= snapshotRev else { return }
+        guard fetched.rev >= approvalsRev else { return }
+        approvalsRev = fetched.rev
         for item in fetched.attention where item.permission?.approval != nil {
             if let index = attention.firstIndex(where: { $0.id == item.id }) {
                 attention[index] = item
