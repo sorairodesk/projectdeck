@@ -75,6 +75,10 @@ public final class DeckModel {
     @ObservationIgnored private let outboxStore: MessageOutboxStore?
     /// 送り待ちの文を送っている間は `true`。同時に2本流さない（順番が崩れる）。
     @ObservationIgnored private var sendingOutbox = false
+    /// 送って応答を待っている文。
+    private var deliveringKey: IdempotencyKey?
+    /// 一度送って届かず、つながるのを待っている文。前に開いたときから残っている文も入れる。
+    @ObservationIgnored private var waitedKeys: Set<IdempotencyKey> = []
     /// 送り待ちから届いた bot への文の、届いた先のセッション（鍵ごと）。
     /// その場で待っている bot 宛ての文の鍵と、届いた先のセッション。後から送り待ちで届いた文は残さない。
     @ObservationIgnored private var deliveredCoordinatorSessions: [IdempotencyKey: SessionId?] = [:]
@@ -111,6 +115,7 @@ public final class DeckModel {
         self.outboxStore = outboxStore
         if let saved = outboxStore?.load() {
             outbox = saved
+            waitedKeys = Set(saved.items.map(\.key))
         }
         self.isSample = isSample
         self.retry = retry
@@ -974,10 +979,13 @@ public final class DeckModel {
         defer { sendingOutbox = false }
         while let next = outbox.next {
             let outcome: MessageSendOutcome
+            deliveringKey = next.key
+            defer { deliveringKey = nil }
             do {
                 try await deliver(next)
                 outcome = .delivered
             } catch is CancellationError {
+                waitedKeys.insert(next.key)
                 return false
             } catch {
                 outcome = MessageSendOutcome.of(error)
@@ -986,6 +994,7 @@ public final class DeckModel {
             case .delivered:
                 outbox.sent(next.key)
             case .waiting:
+                waitedKeys.insert(next.key)
                 outboxStore?.save(outbox)
                 return false
             case .refused(let reason):
@@ -993,6 +1002,7 @@ public final class DeckModel {
             case .unconfirmed(let reason):
                 outbox.fail(next.key, reason: reason, unconfirmed: true)
             }
+            waitedKeys.remove(next.key)
             outboxStore?.save(outbox)
         }
         return outbox.isEmpty
@@ -1013,9 +1023,27 @@ public final class DeckModel {
         await sendOutbox()
     }
 
-    /// 送り先の送り待ちをやめ、残っていた文を押した順に空行でつないで返す（送る欄に書き戻す）。
+    /// 送り先の先頭の文を、今送って応答を待っているか（#2352）。待っている間は「送信中」と出し、書き戻させない。
+    /// つながらない間と、待っている文の送り直しでは、応答を長く待つことがあるので、`nil` にして取りやめられるままにする。
+    public func sendingMessage(_ target: OutboxTarget) -> IdempotencyKey? {
+        guard let key = deliveringKey, outbox.pending(target).first?.key == key, !waitedKeys.contains(key)
+        else { return nil }
+        if case .offline = connection { return nil }
+        return key
+    }
+
+    /// 送り先の先頭の文が、もう届いているかもしれないか。一度送って届いたか分からないまま待っているときと、
+    /// 取りやめられる形で送り直しているとき。取りやめて送り直すと、2回届くことがある。
+    public func mayHaveArrived(_ target: OutboxTarget) -> Bool {
+        guard let key = outbox.pending(target).first?.key, outbox.failure(target) == nil else { return false }
+        return deliveringKey == key || waitedKeys.contains(key)
+    }
+
+    /// 送り先の送り待ちをやめ、残っていた文を押した順に空行でつないで返す（送る欄に書き戻す）。送っている途中の文は
+    /// やめない（`sendingMessage`）。
     public func discardOutbox(_ target: OutboxTarget) -> String {
-        let text = outbox.discard(target)
+        let text = outbox.discard(target, except: sendingMessage(target))
+        waitedKeys.formIntersection(outbox.items.map(\.key))
         outboxStore?.save(outbox)
         return text
     }
