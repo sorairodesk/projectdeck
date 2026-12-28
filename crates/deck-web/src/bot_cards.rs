@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use deck_api::{
     AttentionId, BindingTarget, ContentBlock, ConversationMessage, MergeQueueEntryId,
-    MergeQueueState, MessageRole, SessionId, StateSnapshot, TrackId,
+    MergeQueueState, MessageRole, SessionId, SessionState, StateSnapshot, TrackId,
 };
 use serde_json::Value;
 
@@ -68,7 +68,7 @@ fn kind_of(tool: &str) -> Option<Kind> {
     Some(match tool {
         // Idea の精査（#163）は、精査を書いた Track のカードで出す。
         "create_track" | "move_track" | "review_idea" => Kind::Track,
-        "create_issue" => Kind::Issue,
+        "create_issue" | "report_deck_issue" => Kind::Issue,
         "start_track_session" | "send_to_session" => Kind::Session,
         "enqueue_pr" => Kind::Queue,
         _ => return None,
@@ -203,7 +203,7 @@ fn done(name: &str, input: &Value, result: &Value, ask: Option<&str>) -> Option<
                 title: text(track, "title").or_else(input_title),
             })
         }
-        "create_issue" => {
+        "create_issue" | "report_deck_issue" => {
             let issue = result.get("issue")?;
             Some(Written::Issue {
                 repo: text(result, "repo"),
@@ -348,13 +348,23 @@ pub fn card(written: &Written, snapshot: &StateSnapshot) -> BotCard {
                     _ => None,
                 });
             let state = session.map(|s| s.state);
+            let paused = session.is_some_and(|s| chat::paused_since(s).is_some());
             BotCard {
                 kind: Kind::Session.label(),
                 title: linked
                     .or_else(|| session.and_then(|s| s.name.clone()))
                     .unwrap_or_else(|| "作業セッション".into()),
-                status: state.map_or("状態を取れない", chat::state_label).to_owned(),
-                tone: session_class(state),
+                status: if paused {
+                    chat::PAUSED_LABEL
+                } else {
+                    state.map_or("状態を取れない", chat::state_label)
+                }
+                .to_owned(),
+                tone: session_class(if paused {
+                    Some(SessionState::Interrupted)
+                } else {
+                    state
+                }),
                 pending: false,
                 link: Some(Link {
                     href: route::session_href(id),
@@ -514,6 +524,8 @@ mod tests {
                 call("3", "mcp__deck__enqueue_pr", r#"{"repo":"a/b","number":7}"#),
                 call("4", "mcp__deck__create_issue", r#"{"title":"題"}"#),
                 call("5", "mcp__deck__deck_state", "{}"),
+                call("6", "mcp__deck__report_deck_issue", r#"{"title":"題"}"#),
+                call("7", "mcp__deck__report_deck_issue", r#"{"title":"題"}"#),
             ],
             vec![
                 result(
@@ -533,9 +545,21 @@ mod tests {
                     false,
                 ),
                 result("5", r#"{"tracks":[]}"#, false),
+                result(
+                    "6",
+                    r#"{"status":"done","issue":{"number":13,"url":"https://github.com/a/b/issues/13"},"repo":"a/b"}"#,
+                    false,
+                ),
+                // 似た Issue があって作らなかったものは、カードにしない。
+                result(
+                    "7",
+                    r#"{"status":"similar","similar":[{"number":12}]}"#,
+                    false,
+                ),
             ],
         );
-        assert_eq!(found.len(), 4);
+        assert_eq!(found.len(), 5);
+        assert!(matches!(found[4], Written::Issue { number: 13, .. }));
         assert_eq!(
             found[0],
             Written::Track {
@@ -624,6 +648,10 @@ mod tests {
                 id: SessionId("s9".into())
             }]
         );
+        let brought = notice_message(
+            "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: Track を作る\n結果: 許可され、行いました。{\"track\":{\"id\":\"t9\",\"title\":\"T\"},\"status\":\"done\"}\n内容:\n{}\n\n届けた人: （MCP の窓口の duet が、利用者の答えとして届けた。根拠：「1で」）",
+        );
+        assert_eq!(written(&brought, &Results::new()).len(), 1);
         let denied = notice_message(
             "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: Track を作る\n結果: 断られました。何も行っていません。理由: 不要\n内容:\n{}",
         );
@@ -648,6 +676,7 @@ mod tests {
             merge_queue: Vec::new(),
             pr_reviews: Vec::new(),
             said: vec![],
+            steps: vec![],
         }
     }
 
@@ -669,6 +698,26 @@ mod tests {
             &snapshot,
         );
         assert_eq!(session.status, "状態を取れない");
+        // 更新のために止めた作業は、観測がなくなってもそう出す。
+        let mut paused = snapshot.clone();
+        paused.sessions = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "s", "provider": "claude_code", "state": "unknown", "freshness": "stale",
+                "ownership": {"kind": "owned", "data": {"pid": 1}}, "host": "h",
+            }))
+            .unwrap(),
+        ];
+        paused.sessions[0].paused_for_update = Some(at());
+        let shown = card(
+            &Written::Session {
+                id: SessionId("s".into()),
+            },
+            &paused,
+        );
+        assert_eq!(
+            (shown.status.as_str(), shown.tone),
+            (chat::PAUSED_LABEL, "ses-idle")
+        );
         assert_eq!(
             session.link.map(|l| l.href),
             Some("#/sessions/s".to_owned())
@@ -706,6 +755,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

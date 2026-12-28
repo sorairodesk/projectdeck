@@ -45,8 +45,20 @@ pub const DATA_FILES: &[&str] = &[
     // 実績の台帳（#247）。Track の決着ごとの実行役と結果。ターンの記録から作り直せない（決着した
     // 時点の結果とつないだ PR の状態を残す）。
     "run-outcomes.jsonl",
+    // 作業の終わりの報告と、bot への知らせの文字数（#1224）。ほかから作り直せない。
+    "worker-reports.jsonl",
+    // 作業の失敗が続いた Track の、回数とわけと止めた印（#1052）。ほかから作り直せない。
+    "track-attempts.json",
     // Idea・Track に付けた計測の契約（#205）。ほかから作り直せない。
     "measurement-contracts.json",
+    // 候補ごとの計測の結果と判定（#205）。計ったときの契約の写しつきで、ほかから作り直せない。
+    "measurement-results.jsonl",
+    // 答えたあとの「材料が足りなかった」の印と、`ask_user` を差し戻した記録（#226）。
+    "attention-feedback.json",
+    // Idea の一括の判定（#163）と、その費用。費用の台帳が読み、ほかから作り直せない。
+    "idea-judgments.json",
+    // main へ入れる前の材料（#252）。集めた時点の写しで、「作る」と答えたあとの PR を作るまでの続きも持つ。
+    "release-candidates.json",
     // 検索の質の記録（#218）。探した語と開いたかの記録で、ほかから作り直せない。
     "search-log.jsonl",
     // 窓口（Duet・Muse など）のトークンの指紋と便り（`service/cloud/gateway.rs`、cloud.json の横）。
@@ -58,8 +70,12 @@ pub const DATA_FILES: &[&str] = &[
     // 窓口から読んでよい企画と、だれがいつ変えたかの記録（#646、`service/cloud/reads.rs`、cloud.json の
     // 横）。利用者が決めたもので、ほかから作り直せない（なくすと、どの企画も窓口に中身を出さない側に戻る）。
     "gateway-reads.json",
+    "gateway-answers.json",
     // MCP サーバーの一覧（#88）。画面で足したもので、ほかから作り直せない。
     "mcp-servers.json",
+    // 決めた時刻に Track を作る予定と、その記録（#843）。画面で書いたもので、ほかから作り直せない。別の場所へ
+    // 写した Deck では、画面で認めるまで動かない。
+    "schedules.json",
     // 判断待ちの通知（ntfy）の、画面で変えた設定（#355）。
     "notifications.json",
     // おやすみモードの状態（#412）。なくすと今のモードと、夜の間に Deck が答えた判断待ちの記録
@@ -84,6 +100,10 @@ pub const DATA_FILES: &[&str] = &[
     "claude-account-choices.json",
     // 判断の控え（#246）。判断が決まった時点の材料で、あとから作り直せない（材料は後で変わる）。
     "decision-packs.jsonl",
+    // 端末を開いた・閉じた記録（#170）と、大きくなって横に回した前の分。あとから確かめるためのもので、
+    // ほかから作り直せない。打った文字と出力は入っていない。
+    "terminal-log.jsonl",
+    "terminal-log.old.jsonl",
 ];
 
 /// 写さないもの。どれも理由があって外す。ここにも [`DATA_FILES`] にもない名前は、知らないものとして
@@ -111,6 +131,24 @@ pub const NOT_COPIED: &[&str] = &[
     "ssh",
     // `deck-service --agent-check` の使い捨ての作業フォルダ。
     "agent-check",
+    // Claude のアカウントの枠切れの記録（#683）。なくしても、全部使えるものとして始め、次の枠切れで
+    // 書き直す。
+    "claude-account-limits.json",
+    // 保存先に書く Service を1つにする排他（#773）。中身はなく、起動のたびに取り直す。
+    "service.lock",
+    // 会話の中の `gh` の名義の関門（#306）。起動のたびに置き直す。止めた記録は1分ほどで判断待ちになる。
+    "gh-gate",
+    // 作っているアプリの画面を開く道具（#1225）の設定。写しから作った Deck で、知らないうちにブラウザが
+    // 動かないよう、写さない。
+    "screen.json",
+    // その起動ごとの MCP の設定（合言葉が入る）と、ブラウザの使い捨てのフォルダ。起動のときに片付ける。
+    "mcp-launch",
+    "screen-browsers",
+    // bot が残した画面の写真。見るための控えで、撮り直せる。秘密が写っていることがあるので、写しに広げない。
+    "screen-photos",
+    // 端末のスイッチ（#170）。写しから作った Deck（試しの Deck など）で、知らないうちに端末が使える
+    // ようにならないよう、写さない。戻したあとは画面で入れ直す。
+    "terminal.json",
 ];
 
 /// 名前が SQLite の横のファイルか、書きかけの一時フォルダか。
@@ -294,6 +332,8 @@ mod tests {
         fs::write(data.join("ssh/id_ed25519"), "鍵").unwrap();
         fs::write(data.join("backups/deck-20261201T000000Z.sqlite3"), "old").unwrap();
         fs::write(data.join("catalog.sqlite3"), "legacy").unwrap();
+        fs::write(data.join("terminal.json"), "{}").unwrap();
+        fs::write(data.join("terminal-log.jsonl"), "{}\n").unwrap();
         std::os::unix::fs::symlink("1.md", data.join("ideas/p/link.md")).unwrap();
         data
     }
@@ -305,8 +345,17 @@ mod tests {
         let backups = root.path().join("backups");
         let report = backup_data_files(&data, &backups).unwrap();
 
-        assert_eq!(report.copied, ["ideas", "icons", "docs", "devices.json"]);
-        assert_eq!(report.files, 5);
+        assert_eq!(
+            report.copied,
+            [
+                "ideas",
+                "icons",
+                "docs",
+                "devices.json",
+                "terminal-log.jsonl"
+            ]
+        );
+        assert_eq!(report.files, 6);
         assert_eq!(report.unknown, ["catalog.sqlite3"]);
         assert!(report.links.is_empty());
         let dir = &report.dir;
@@ -335,7 +384,15 @@ mod tests {
             fs::read_link(dir.join("ideas/p/link.md")).unwrap(),
             Path::new("1.md")
         );
-        for skipped in ["deck.sqlite3", "deck.sqlite3-wal", "chat", "backups", "ssh"] {
+        // 端末のスイッチを写すと、写しから作った Deck で知らないうちに端末が使える。
+        for skipped in [
+            "deck.sqlite3",
+            "deck.sqlite3-wal",
+            "chat",
+            "backups",
+            "ssh",
+            "terminal.json",
+        ] {
             assert!(!dir.join(skipped).exists(), "{skipped}");
         }
         assert_eq!(

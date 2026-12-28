@@ -2,13 +2,28 @@ use super::*;
 use crate::CommandOutput;
 use crate::testing::FakeRunner;
 
-const ISSUES: &str = "gh issue list --repo o/r --state all --limit 1000 --json number,title,body,labels,state,updatedAt,author";
-const PRS: &str = "gh pr list --repo o/r --state all --limit 1000 --json number,url,state,isDraft,headRefOid,body,closingIssuesReferences,author,headRefName,isCrossRepository,headRepositoryOwner";
+/// `owner/name` の一覧の、初めのページの問い合わせ。
+fn issues_of(owner: &str, name: &str) -> String {
+    format!("gh api graphql -f {ISSUES_QUERY} -f owner={owner} -f name={name} -F first=100")
+}
+
+fn prs_of(owner: &str, name: &str) -> String {
+    format!("gh api graphql -f {PRS_QUERY} -f owner={owner} -f name={name} -F first=100")
+}
+
+fn issues_line() -> String {
+    issues_of("o", "r")
+}
+
+fn prs_line() -> String {
+    prs_of("o", "r")
+}
+
 const CHECKS: &str =
     "gh pr list --repo o/r --state open --limit 1000 --json number,statusCheckRollup";
 
 fn board_line() -> String {
-    format!("gh api graphql --paginate --slurp -f {BOARD_QUERY} -f owner=o -F number=7")
+    format!("gh api graphql -f {BOARD_QUERY} -f owner=o -F number=7")
 }
 
 fn rate_line() -> String {
@@ -90,14 +105,52 @@ fn board(items: &[(u32, Option<&str>)]) -> String {
         // 下書きの項目（URL なし）が混ざっていても読み飛ばす。
         .chain([serde_json::json!({"content": {}, "fieldValueByName": {"name": "Todo"}})])
         .collect();
-    // 2ページに分けて、全部のページを読むことを確かめる。
-    let (first, rest) = nodes.split_at(nodes.len() / 2);
-    let page = |nodes: &[serde_json::Value]| serde_json::json!({"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": nodes}}}}});
-    serde_json::json!([page(first), page(rest)]).to_string()
+    serde_json::json!({"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": nodes,
+        "pageInfo": {"hasNextPage": false, "endCursor": null}}}}}})
+    .to_string()
 }
 
 fn json(values: Vec<serde_json::Value>) -> String {
     serde_json::Value::Array(values).to_string()
+}
+
+/// `gh` の形の Issue か PR を、GraphQL の一覧の形にする。書いた人を決めていなければ Deck の名義にする。
+fn node(mut value: serde_json::Value) -> serde_json::Value {
+    for key in ["labels", "closingIssuesReferences"] {
+        if let Some(items) = value.get(key).cloned() {
+            value[key] = serde_json::json!({ "nodes": items });
+        }
+    }
+    if value.get("author").is_none() {
+        value["author"] = serde_json::json!({"login": "deck"});
+    }
+    if value["author"].is_object() {
+        value["author"]["__typename"] = serde_json::json!("User");
+    }
+    if value.get("updatedAt").is_none() {
+        value["updatedAt"] = serde_json::json!("2026-12-01T09:00:00Z");
+    }
+    value
+}
+
+/// 一覧の1ページ。続きがあれば `next` に位置を入れる。
+fn page(values: Vec<serde_json::Value>, next: Option<&str>) -> String {
+    let nodes: Vec<_> = values.into_iter().map(node).collect();
+    serde_json::json!({"data": {"repository": {"list": {"nodes": nodes,
+        "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}}}}})
+    .to_string()
+}
+
+/// 一覧で読んだ形の PR。
+fn listed(repo: &RepoRef, prs: Vec<serde_json::Value>) -> Vec<ListedPr> {
+    prs.into_iter()
+        .map(|pr| ListedPr::read(repo, serde_json::from_value(node(pr)).unwrap()).unwrap())
+        .collect()
+}
+
+/// 1ページに収まる一覧。
+fn list(values: Vec<serde_json::Value>) -> String {
+    page(values, None)
 }
 
 fn source(runner: FakeRunner) -> GitHubSource<FakeRunner> {
@@ -183,8 +236,8 @@ fn works_get_column_priority_tags_and_pr() {
             ]),
         )
         .ok(
-            ISSUES,
-            &json(vec![
+            &issues_line(),
+            &list(vec![
                 issue(1, "OPEN", &["priority:3", "priority:2", "feature"]),
                 issue(2, "OPEN", &["priority:9"]),
                 issue(3, "CLOSED", &[]),
@@ -193,11 +246,12 @@ fn works_get_column_priority_tags_and_pr() {
             ]),
         )
         .ok(
-            PRS,
-            &json(vec![pr(10, "OPEN", true, "Refs #1\nRefs #2", &[])]),
+            &prs_line(),
+            &list(vec![pr(10, "OPEN", true, "Refs #1\nRefs #2", &[])]),
         )
         .ok(CHECKS, &json(vec![checks(10, &["SUCCESS", "IN_PROGRESS"])]));
-    let works = source(runner).fetch_works().unwrap().items;
+    let mut works = source(runner).fetch_works().unwrap().items;
+    works.reverse(); // 番号の新しい順で来る。
     let columns: Vec<_> = works.iter().map(|w| w.column).collect();
     assert_eq!(
         columns,
@@ -262,16 +316,18 @@ fn priority_labels_cover_0_to_4_highest_wins_and_out_of_range_stays_a_tag() {
 
 #[test]
 fn pr_choice_prefers_closing_then_open_then_newest() {
-    let prs: Vec<Pr> = serde_json::from_str(&json(vec![
-        pr(10, "MERGED", false, "", &[1]),
-        pr(11, "OPEN", false, "refs #1", &[]),
-        pr(12, "CLOSED", false, "Refs #2", &[]),
-        pr(13, "MERGED", false, "Refs #2", &[]),
-        pr(14, "OPEN", false, "Refs #2", &[]),
-        pr(15, "OPEN", false, "Refs #2", &[]),
-    ]))
-    .unwrap();
-    let linked = link_prs(&repo(), &prs).unwrap();
+    let prs = listed(
+        &repo(),
+        vec![
+            pr(10, "MERGED", false, "", &[1]),
+            pr(11, "OPEN", false, "refs #1", &[]),
+            pr(12, "CLOSED", false, "Refs #2", &[]),
+            pr(13, "MERGED", false, "Refs #2", &[]),
+            pr(14, "OPEN", false, "Refs #2", &[]),
+            pr(15, "OPEN", false, "Refs #2", &[]),
+        ],
+    );
+    let linked = link_prs(prs.iter());
     assert_eq!(linked[&1].number, 10);
     assert_eq!(linked[&2].number, 15);
 }
@@ -280,13 +336,15 @@ fn pr_choice_prefers_closing_then_open_then_newest() {
 /// （#319）。fork の PR しかない Issue には PR を付けない。
 #[test]
 fn a_pr_from_a_fork_is_never_linked() {
-    let prs: Vec<Pr> = serde_json::from_str(&json(vec![
-        pr(10, "OPEN", true, "Refs #1", &[]),
-        fork_pr(11, "OPEN", false, "", &[1]),
-        fork_pr(12, "OPEN", false, "Refs #2", &[2]),
-    ]))
-    .unwrap();
-    let linked = link_prs(&repo(), &prs).unwrap();
+    let prs = listed(
+        &repo(),
+        vec![
+            pr(10, "OPEN", true, "Refs #1", &[]),
+            fork_pr(11, "OPEN", false, "", &[1]),
+            fork_pr(12, "OPEN", false, "Refs #2", &[2]),
+        ],
+    );
+    let linked = link_prs(prs.iter());
     assert_eq!(linked.len(), 1);
     assert_eq!(linked[&1].number, 10);
     assert_eq!(
@@ -306,21 +364,21 @@ fn a_pr_whose_head_repository_is_gone_counts_as_a_fork() {
     let mut gone = pr(10, "MERGED", false, "", &[1]);
     gone["headRepositoryOwner"] = serde_json::Value::Null;
     gone["author"] = serde_json::Value::Null;
-    let prs: Vec<Pr> = serde_json::from_str(&json(vec![gone.clone()])).unwrap();
-    assert!(link_prs(&repo(), &prs).unwrap().is_empty());
-    let origin = pr_origin(&repo(), &prs[0].head);
+    let prs = listed(&repo(), vec![gone.clone()]);
+    assert!(link_prs(prs.iter()).is_empty());
+    let origin = prs[0].pr.origin.clone().unwrap();
     assert!(origin.cross_repository);
     assert_eq!(origin.author, "");
 }
 
 #[test]
 fn closing_reference_of_another_repo_is_ignored() {
-    let prs: Vec<Pr> = serde_json::from_str(&json(vec![pr(10, "OPEN", false, "", &[1])])).unwrap();
     let other = RepoRef {
         owner: "o".into(),
         name: "other".into(),
     };
-    assert!(link_prs(&other, &prs).unwrap().is_empty());
+    let prs = listed(&other, vec![pr(10, "OPEN", false, "", &[1])]);
+    assert!(link_prs(prs.iter()).is_empty());
 }
 
 #[test]
@@ -338,27 +396,11 @@ fn first_refs_boundaries() {
 fn unknown_status_fails() {
     let runner = runner()
         .ok(&board_line(), &board(&[(1, Some("Blocked"))]))
-        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
-        .ok(PRS, "[]");
+        .ok(&issues_line(), &list(vec![issue(1, "OPEN", &[])]))
+        .ok(&prs_line(), &list(vec![]));
     assert!(matches!(
         source(runner).fetch_works(),
         Err(SourceError::Failed(message)) if message.contains("Blocked")
-    ));
-}
-
-#[test]
-fn list_at_limit_fails_and_below_limit_succeeds() {
-    let issues = |count: u32| json((1..=count).map(|n| issue(n, "OPEN", &[])).collect());
-    let runner = |count| {
-        self::runner()
-            .ok(&board_line(), &board(&[]))
-            .ok(ISSUES, &issues(count))
-            .ok(PRS, "[]")
-    };
-    assert_eq!(source(runner(999)).fetch_works().unwrap().items.len(), 999);
-    assert!(matches!(
-        source(runner(1000)).fetch_works(),
-        Err(SourceError::Failed(_))
     ));
 }
 
@@ -404,7 +446,10 @@ fn work_detail_includes_pr_body_and_files_from_all_pages() {
             &issue(1, "OPEN", &[]).to_string(),
         )
         .ok(&board_line(), &board(&[(1, Some("Todo"))]))
-        .ok(PRS, &json(vec![pr(10, "OPEN", false, "Refs #1", &[])]))
+        .ok(
+            &prs_line(),
+            &list(vec![pr(10, "OPEN", false, "Refs #1", &[])]),
+        )
         .ok(
             "gh pr view 10 --repo o/r --json title,body,statusCheckRollup",
             r#"{"title":"PR","body":"Refs #1"}"#,
@@ -459,7 +504,7 @@ fn detail_runner(pr_for_issue: bool) -> FakeRunner {
             &issue(1, "OPEN", &[]).to_string(),
         )
         .ok(&board_line(), &board(&[(1, Some("Todo"))]))
-        .ok(PRS, &json(vec![pr(10, "OPEN", false, body, &[])]))
+        .ok(&prs_line(), &list(vec![pr(10, "OPEN", false, body, &[])]))
         .ok(
             "gh pr view 10 --repo o/r --json title,body,statusCheckRollup",
             r#"{"title":"PR","body":"Refs #1"}"#,
@@ -538,7 +583,7 @@ fn work_detail_shares_the_board_fetch_and_works_refresh_it() {
     );
     // 一覧の取得は必ず取り直し、その結果を詳細が使う。
     let runner = detail_runner(true)
-        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
+        .ok(&issues_line(), &list(vec![issue(1, "OPEN", &[])]))
         .ok(CHECKS, "[]");
     let source = self::source(runner);
     source.fetch_works().unwrap();
@@ -587,8 +632,14 @@ fn real_gh_reads_project_deck() {
         board: None,
     };
     let source = GitHubSource::new(vec![project]);
-    let works = source.fetch_works().unwrap().items;
+    let fetched = source.fetch_works().unwrap();
+    assert_eq!(fetched.problem, None);
+    let works = fetched.items;
     assert!(!works.is_empty());
+    // 2回目は、変わった分だけを読む。
+    let again = source.fetch_works().unwrap();
+    assert_eq!(again.problem, None);
+    assert!(again.items.len() >= works.len());
     let with_pr = works.iter().find(|work| work.pr.is_some()).unwrap();
     let detail = source.fetch_work_detail(&with_pr.work).unwrap();
     assert!(!detail.pr.unwrap().files.is_empty());
@@ -608,7 +659,7 @@ fn low_rate_limit_defers_without_listing() {
 
 #[test]
 fn missing_board_fails() {
-    let runner = runner().ok(&board_line(), r#"[{"data":{"repositoryOwner":null}}]"#);
+    let runner = runner().ok(&board_line(), r#"{"data":{"repositoryOwner":null}}"#);
     assert!(matches!(
         source(runner).fetch_works(),
         Err(SourceError::Failed(message)) if message.contains("7 番")
@@ -633,14 +684,14 @@ fn accounts_source(runner: FakeRunner) -> GitHubSource<FakeRunner> {
 
 #[test]
 fn works_use_the_account_of_each_owner() {
-    let side_issues = ISSUES.replace("o/r", "x/y");
-    let side_prs = PRS.replace("o/r", "x/y");
+    let side_issues = issues_of("x", "y");
+    let side_prs = prs_of("x", "y");
     let runner = runner()
         .ok(&board_line(), &board(&[(1, Some("Todo"))]))
-        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
-        .ok(PRS, &json(vec![]))
-        .ok(&side_issues, &json(vec![issue(2, "OPEN", &[])]))
-        .ok(&side_prs, &json(vec![]));
+        .ok(&issues_line(), &list(vec![issue(1, "OPEN", &[])]))
+        .ok(&prs_line(), &list(vec![]))
+        .ok(&side_issues, &list(vec![issue(2, "OPEN", &[])]))
+        .ok(&side_prs, &list(vec![]));
     let source = accounts_source(runner);
     assert_eq!(source.fetch_works().unwrap().items.len(), 2);
     let calls = source.runner.calls.lock().unwrap().clone();
@@ -654,8 +705,8 @@ fn works_use_the_account_of_each_owner() {
             (rate_line(), None),
             (rate_line(), o.clone()),
             (board_line(), o.clone()),
-            (ISSUES.to_string(), o.clone()),
-            (PRS.to_string(), o),
+            (issues_line(), o.clone()),
+            (prs_line(), o),
             (side_issues, None),
             (side_prs, None),
         ]
@@ -737,10 +788,10 @@ fn an_unknown_status_drops_only_that_issue() {
             &board(&[(1, Some("採用・未着手")), (2, Some("Blocked"))]),
         )
         .ok(
-            ISSUES,
-            &json(vec![issue(1, "OPEN", &[]), issue(2, "OPEN", &[])]),
+            &issues_line(),
+            &list(vec![issue(1, "OPEN", &[]), issue(2, "OPEN", &[])]),
         )
-        .ok(PRS, "[]");
+        .ok(&prs_line(), &list(vec![]));
     let fetched = source(runner).fetch_works().unwrap();
     let numbers: Vec<_> = fetched.items.iter().map(|w| w.work.issue.0).collect();
     assert_eq!(numbers, [1]);
@@ -770,11 +821,8 @@ fn two_projects(runner: FakeRunner) -> GitHubSource<FakeRunner> {
 fn a_failing_board_does_not_stop_other_projects() {
     let runner = runner()
         .respond(&board_line(), failing(1, "HTTP 502"))
-        .ok(
-            &ISSUES.replace("o/r", "x/y"),
-            &json(vec![issue(5, "OPEN", &[])]),
-        )
-        .ok(&PRS.replace("o/r", "x/y"), "[]");
+        .ok(&issues_of("x", "y"), &list(vec![issue(5, "OPEN", &[])]))
+        .ok(&prs_of("x", "y"), &list(vec![]));
     let source = two_projects(runner);
     let fetched = source.fetch_works().unwrap();
     let works: Vec<_> = fetched
@@ -788,26 +836,21 @@ fn a_failing_board_does_not_stop_other_projects() {
         Some(SourceError::Failed(message)) if message.contains("企画「Deck」") && message.contains("HTTP 502")
     ));
     // 読めない企画のリポジトリは取らない（列が決まらないため）。
-    assert!(
-        !source
-            .runner
-            .calls
-            .lock()
-            .unwrap()
-            .contains(&ISSUES.to_string())
-    );
+    assert!(!source.runner.calls.lock().unwrap().contains(&issues_line()));
 }
 
 #[test]
 fn a_failing_repo_does_not_stop_other_repos() {
     let runner = runner()
         .ok(&board_line(), &board(&[(1, Some("作業中"))]))
-        .respond(ISSUES, failing(1, "HTTP 404"))
-        .ok(
-            &ISSUES.replace("o/r", "x/y"),
-            &json(vec![issue(5, "OPEN", &[])]),
+        .respond(&issues_line(), failing(1, "HTTP 502"))
+        // 応答が大きすぎたのかもしれないので、小さいページで1度だけ読み直す。
+        .respond(
+            &issues_line().replace("first=100", "first=20"),
+            failing(1, "HTTP 404"),
         )
-        .ok(&PRS.replace("o/r", "x/y"), "[]");
+        .ok(&issues_of("x", "y"), &list(vec![issue(5, "OPEN", &[])]))
+        .ok(&prs_of("x", "y"), &list(vec![]));
     let fetched = two_projects(runner).fetch_works().unwrap();
     assert_eq!(fetched.items.len(), 1);
     assert!(matches!(
@@ -820,7 +863,7 @@ fn a_failing_repo_does_not_stop_other_repos() {
 fn every_failure_fails_the_whole_fetch() {
     let runner = runner()
         .respond(&board_line(), failing(1, "HTTP 502"))
-        .respond(&ISSUES.replace("o/r", "x/y"), failing(4, "gh auth login"));
+        .respond(&issues_of("x", "y"), failing(4, "gh auth login"));
     let error = two_projects(runner).fetch_works().unwrap_err();
     // 認証切れがあれば種類は認証切れにする。文には両方を並べる。
     assert!(
@@ -840,11 +883,8 @@ fn low_rate_limit_of_one_account_does_not_stop_the_other() {
             Some("/o-gh"),
             Ok(ok_output(&rate(MIN_REMAINING - 1))),
         )
-        .ok(
-            &ISSUES.replace("o/r", "x/y"),
-            &json(vec![issue(5, "OPEN", &[])]),
-        )
-        .ok(&PRS.replace("o/r", "x/y"), "[]");
+        .ok(&issues_of("x", "y"), &list(vec![issue(5, "OPEN", &[])]))
+        .ok(&prs_of("x", "y"), &list(vec![]));
     let accounts = GhAccounts::new([("O".to_string(), o)]);
     let source = two_projects(runner).with_accounts(accounts);
     let fetched = source.fetch_works().unwrap();
@@ -1019,21 +1059,21 @@ fn issue_by(number: u32, author: Option<&str>) -> serde_json::Value {
 #[test]
 fn issues_by_someone_other_than_the_deck_account_carry_their_author() {
     let issues = || {
-        json(vec![
+        list(vec![
             issue_by(1, Some("Deck-Owner")),
             issue_by(2, Some("someone")),
-            // 消えたアカウントは見分けられないので、今までどおり扱う。
+            // 消えたアカウントは、Deck の名義ではないので外の人として扱う。
             issue_by(3, None),
-            issue(4, "OPEN", &[]),
+            issue_by(4, Some("deck-owner")),
         ])
     };
     let fetch = |rate: serde_json::Value| {
         let runner = FakeRunner::default()
             .ok(&rate_line(), &rate.to_string())
             .ok(&board_line(), &board(&[]))
-            .ok(ISSUES, &issues())
-            .ok(PRS, &json(vec![]))
-            .ok(&triage_line(&[1, 3, 4]), &no_comments());
+            .ok(&issues_line(), &issues())
+            .ok(&prs_line(), &list(vec![]))
+            .ok(&triage_line(&[4, 1]), &no_comments());
         let works = source(runner).fetch_works().unwrap().items;
         works
             .into_iter()
@@ -1044,10 +1084,10 @@ fn issues_by_someone_other_than_the_deck_account_carry_their_author() {
     assert_eq!(
         fetch(serde_json::json!({"data": {"viewer": {"login": "deck-owner"}, "rateLimit": limit}})),
         [
-            (1, None),
+            (4, None),
+            (3, Some("ghost".to_string())),
             (2, Some("someone".to_string())),
-            (3, None),
-            (4, None)
+            (1, None),
         ],
         "名義は大文字と小文字を区別せずに比べる"
     );
@@ -1096,16 +1136,16 @@ fn idea_issues_carry_the_review_and_hold_read_from_deck_comments() {
         // 3 は Todo なので読まない。4 は閉じているので Done。
         .ok(&board_line(), &board(&[(3, Some("Todo"))]))
         .ok(
-            ISSUES,
-            &json(vec![
+            &issues_line(),
+            &list(vec![
                 issue(1, "OPEN", &[]),
                 issue(2, "OPEN", &[]),
                 issue(3, "OPEN", &[]),
                 issue(4, "CLOSED", &[]),
             ]),
         )
-        .ok(PRS, &json(vec![]))
-        .ok(&triage_line(&[1, 2]), &comments);
+        .ok(&prs_line(), &list(vec![]))
+        .ok(&triage_line(&[2, 1]), &comments);
     let source = source(runner);
     let works = source.fetch_works().unwrap();
     assert_eq!(works.problem, None);
@@ -1140,8 +1180,8 @@ fn a_failed_comment_read_is_a_problem_but_the_works_still_come() {
     let runner = FakeRunner::default()
         .ok(&rate_line(), &viewer_rate())
         .ok(&board_line(), &board(&[]))
-        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
-        .ok(PRS, &json(vec![]))
+        .ok(&issues_line(), &list(vec![issue(1, "OPEN", &[])]))
+        .ok(&prs_line(), &list(vec![]))
         .respond(
             &triage_line(&[1]),
             Ok(CommandOutput {
@@ -1180,12 +1220,12 @@ fn a_partly_failed_comment_read_keeps_what_came_and_asks_again_for_the_rest() {
         .ok(&rate_line(), &viewer_rate())
         .ok(&board_line(), &board(&[]))
         .ok(
-            ISSUES,
-            &json(vec![issue(1, "OPEN", &[]), issue(2, "OPEN", &[])]),
+            &issues_line(),
+            &list(vec![issue(1, "OPEN", &[]), issue(2, "OPEN", &[])]),
         )
-        .ok(PRS, &json(vec![]))
+        .ok(&prs_line(), &list(vec![]))
         .respond(
-            &triage_line(&[1, 2]),
+            &triage_line(&[2, 1]),
             Ok(CommandOutput {
                 code: Some(1),
                 stdout: partial,
@@ -1223,8 +1263,8 @@ fn the_work_detail_carries_the_triage_read_by_the_list() {
     let runner = FakeRunner::default()
         .ok(&rate_line(), &viewer_rate())
         .ok(&board_line(), &board(&[]))
-        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
-        .ok(PRS, &json(vec![]))
+        .ok(&issues_line(), &list(vec![issue(1, "OPEN", &[])]))
+        .ok(&prs_line(), &list(vec![]))
         .ok(&triage_line(&[1]), &comments);
     let source = source(runner);
     source.fetch_works().unwrap();
@@ -1244,3 +1284,5 @@ fn the_work_detail_carries_the_triage_read_by_the_list() {
         Some("dot")
     );
 }
+
+mod large;

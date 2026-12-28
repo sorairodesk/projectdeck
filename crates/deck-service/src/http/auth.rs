@@ -28,6 +28,18 @@ const COOKIE_MAX_AGE: u32 = 400 * 24 * 60 * 60;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ModOriginOnly;
 
+/// トークン（または Tailscale の利用者の見出し）で認証できた要求に付ける印（#773）。bot 一時停止の
+/// 変更操作は、この印のある要求だけを所有者として受ける。トークンを設定していない構成や、mod のオリジンだけで
+/// 通した要求には付かない。要求の外からは付けられない。
+///
+/// 認証した主体も運ぶ。トークンは Deck の所有者、Tailscale の利用者の見出しだけで通した要求は、その login の
+/// 運用管理者（所有者が発行した grant の範囲だけ。設計 §2：回収・取消・発行は所有者だけ）。
+#[derive(Clone, Debug)]
+pub(super) enum Authenticated {
+    Token,
+    Tailscale(String),
+}
+
 /// トークンを設定したときに、トークンのない要求を断る。
 ///
 /// `tailscale_identity` を設定したときは、Tailscale Serve から届いたと確かめられる要求で、利用者の見出し
@@ -61,7 +73,24 @@ pub(super) async fn check_token(
     let open = (!api && (method == HttpMethod::GET || method == HttpMethod::HEAD))
         || path == AUTH_SESSION_PATH
         || method == HttpMethod::OPTIONS;
-    if open || token.allows(request.headers()) || tailscale_allows(&service, &request) {
+    let principal = if token.allows(request.headers()) {
+        Some(Authenticated::Token)
+    } else if tailscale_allows(&service, &request) {
+        // `tailscale_allows` が通した要求は、見出しが1つだけで読める文字（`allows` の条件）。
+        request
+            .headers()
+            .get(crate::auth::TAILSCALE_USER_LOGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(|login| Authenticated::Tailscale(login.trim().to_string()))
+    } else {
+        None
+    };
+    if let Some(principal) = principal {
+        let mut request = request;
+        request.extensions_mut().insert(principal);
+        return next.run(request).await;
+    }
+    if open {
         return next.run(request).await;
     }
     // `%` で書いたパスは、トークンなしでは通さない。mod の画面が使う ID（企画の ID と指示メモの
@@ -133,6 +162,7 @@ fn unauthorized() -> Response {
         hint: None,
         kind: ApiErrorKind::Forbidden,
         message: format!("トークンが要る（ブラウザは {LOGIN_PATH} で入れる）"),
+        approval_kind: None,
     };
     let mut response = (StatusCode::UNAUTHORIZED, axum::Json(error)).into_response();
     response.headers_mut().insert(
@@ -160,6 +190,7 @@ pub(super) fn routes() -> Router<Arc<Service>> {
                 hint: None,
                 kind: ApiErrorKind::NotFound,
                 message: "トークン認証は設定していない".into(),
+                approval_kind: None,
             });
         };
         // トークンなしで呼べるので、本文は小さな上限までしか読まない。
@@ -187,10 +218,19 @@ pub(super) fn routes() -> Router<Arc<Service>> {
         cookie_response(&cookie)
     }
 
-    async fn logout(headers: HeaderMap) -> Response {
+    async fn logout(State(service): State<Arc<Service>>, request: Request) -> Response {
+        let headers = request.headers();
+        // トークンなしでも呼べるので、プレビューの入口まで閉じるのは、確かめられた利用者のときだけ。
+        if service
+            .api_token()
+            .is_some_and(|token| token.allows(headers))
+            || tailscale_allows(&service, &request)
+        {
+            service.preview_gate().clear();
+        }
         let cookie = format!(
             "{TOKEN_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
-            secure_suffix(&headers)
+            secure_suffix(headers)
         );
         cookie_response(&cookie)
     }

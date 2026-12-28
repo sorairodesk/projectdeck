@@ -7,6 +7,7 @@
 //! - 人や順番を待っている：観測できていて、回答・許可・起こす順番を待っている。長く変わらなくても警告しない。
 //! - 動きがない：観測はできている（`freshness` が新しい）が、状態や発言が長く変わっていない。
 //! - 観測できていない：観測そのものが止まっている（セッションの異常終了、監視の失敗など）。
+//! - 一時停止：Deck の更新のために止めた。済んだら Deck が続きを頼むので、警告しない。
 //! - 終わった：セッションが終わったか中断した。観測が止まるのは当たり前なので、観測できていないとは
 //!   言わず、終わった時刻を出す。
 //!
@@ -34,6 +35,8 @@ pub struct Pulse {
     /// 最後に動いた時刻（[`deck_api::TrackCard::moved_at`]）。この欄を返す前のサービスでは
     /// `None` で、そのときは観測の時刻で代える。
     pub moved_at: Option<Timestamp>,
+    /// Deck の更新のために一時停止した時刻（[`crate::chat::paused_since`]）。
+    pub paused_at: Option<Timestamp>,
 }
 
 /// 動きの様子の分け方。
@@ -47,6 +50,8 @@ pub enum PulseKind {
     Idle,
     /// 観測が止まっている。最後の状態を事実として扱わない。
     Unobserved,
+    /// Deck の更新のために一時停止している。済んだら Deck が続きを頼む。
+    Paused,
     /// セッションが終わった（正常終了・失敗）か、中断した。
     Ended,
 }
@@ -102,6 +107,9 @@ impl Pulse {
 
     /// `now` の時点の分け方。
     pub fn kind(&self, now: Timestamp) -> PulseKind {
+        if self.paused_at.is_some() {
+            return PulseKind::Paused;
+        }
         if ended(self.activity) {
             return PulseKind::Ended;
         }
@@ -141,6 +149,10 @@ impl Pulse {
                 },
                 "観測が止まっています（セッションの異常終了や監視の失敗など）。今の状態は分かりません",
             ),
+            PulseKind::Paused => (
+                format!("一時停止 {}", ago(self.paused_at.unwrap_or(now), now)),
+                "Deck の更新のために止めています。更新が済んだら Deck が続きを頼みます",
+            ),
             PulseKind::Ended => (
                 match self.last_move() {
                     Some(at) => format!("{} {}", state_label(self.activity), ago(at, now)),
@@ -172,7 +184,22 @@ mod tests {
             observing,
             observed_at: observed.map(at),
             moved_at: moved.map(at),
+            paused_at: None,
         }
+    }
+
+    #[test]
+    fn a_session_paused_for_an_update_is_not_a_stalled_or_ended_one() {
+        // 止めたセッションの観測は古くなるが、異常ではない。
+        let paused = Pulse {
+            activity: SessionState::Interrupted,
+            paused_at: Some(at(0)),
+            ..pulse(false, Some(0), Some(0))
+        };
+        let line = paused.line(Column::InProgress, false, at(4 * 3600));
+        assert_eq!(line.kind, PulseKind::Paused);
+        assert_eq!(line.text, "一時停止 4時間前");
+        assert!(!line.warn);
     }
 
     #[test]

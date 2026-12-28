@@ -350,6 +350,7 @@ pub(super) mod tests {
             github_projects_write: false,
             vault_exclude_names: Vec::new(),
             gh_accounts: Default::default(),
+            host: Arc::new(crate::UnwiredHostObserver),
         })
         .unwrap()
     }
@@ -380,6 +381,7 @@ pub(super) mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         };
         let mut inner = lock(&service.inner);
         service

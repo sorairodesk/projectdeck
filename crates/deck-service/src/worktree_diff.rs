@@ -875,7 +875,7 @@ fn untracked_file(root: &Root, name: &str, budget: &mut Budget) -> Option<DiffFi
 }
 
 /// 開いたファイル。
-enum Opened {
+pub(crate) enum Opened {
     /// 普通のファイルと、その大きさ（開いたハンドルで確かめたもの）。
     File(File, u64),
     /// あるが、普通のファイルではない（symlink・FIFO・フォルダなど）。
@@ -973,6 +973,25 @@ impl Root {
             Ok(_) => Opened::Other,
             Err(_) => Opened::Missing,
         }
+    }
+}
+
+impl Root {
+    /// 一番上からのパス `path` が普通のファイルなら開く。ファイルと大きさを返す。
+    pub(crate) fn open_file(&self, path: &str) -> Option<(File, u64)> {
+        match self.look(path) {
+            Opened::File(file, len) => Some((file, len)),
+            Opened::Other | Opened::Missing => None,
+        }
+    }
+
+    /// [`Root::open_file`] と同じ。開けないときは、わけも返す。
+    pub(crate) fn look(&self, path: &str) -> Opened {
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.iter().any(|part| matches!(*part, "" | "." | "..")) {
+            return Opened::Missing;
+        }
+        self.open(&parts)
     }
 }
 

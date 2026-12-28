@@ -12,21 +12,33 @@
 //! 渡すと、発言の出来事を配信したあとで保存先から消す。出来事を見てすぐ取り直した画面に渡し終えた発言を
 //! 返さないように、一覧の取得は、渡し始めから消し終わりまで持つ [`QueueRetry::delivery`] を待つ。
 //! `runtime` のロックは起動の処理（`git fetch` など）のあいだも持たれるので、一覧の取得には使わない。
-//! ロックは `runtime` → `delivery` → `inner` の順に取る。
+//! ロックは `runtime` → `delivery` → 起動の門（#773）→ (`dots`) → `inner` の順に取る。
+//!
+//! bot の発言は別の表（`bot_outbox`。[`super::bot_send`]）にためる。ここでは2つの表を1つの列として見て
+//! （[`next_in`]）、停止中・保護中で渡せないものを飛ばし、後ろの利用者の発言を先に渡す。前の版が足した行は、bot の
+//! ものかもしれないとして、bot の発言と同じ確認を通す。
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use deck_agent::AgentRuntime;
+use deck_agent::{AgentError, AgentRuntime, StartedBy};
 use deck_api::*;
-use deck_store::{QueueTarget, QueuedRecord};
+use deck_store::{BotMessage, BotMessageState, QueueRow, QueueTarget, QueuedRecord, StoreError};
 
+use super::attachments::Prepared;
+use super::bot_control::gate::BotTarget;
 use super::{Service, invalid, is_ended, lock, new_id, not_found};
 
 /// 渡せなかった相手に、次に渡そうとするまでの秒数。
 const RETRY_SECS: i64 = 30;
+
+/// 届いたか分からない発言の知らせに載せる、発言の頭の文字数。
+const HEAD_CHARS: usize = 60;
+
+/// 渡したか分からない bot の発言の記録を残す秒数（30日）。
+const UNKNOWN_KEPT_SECS: i64 = 30 * 24 * 60 * 60;
 
 /// 送り先がターンを処理しているか、権限の確認・回答・起こす順番を待っている。
 pub(super) fn session_busy(state: SessionState) -> bool {
@@ -53,36 +65,191 @@ fn view(record: QueuedRecord) -> QueuedMessage {
         id: record.id,
         text: record.text,
         queued_at: record.queued_at,
+        state: None,
+    }
+}
+
+/// 次に渡すもの。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Next {
+    /// 利用者の発言。
+    User(QueuedRecord),
+    /// 前の版が足した行。bot のものかもしれない。
+    Old(QueuedRecord),
+    /// bot の発言。
+    Bot(BotMessage),
+}
+
+/// 2つの表を1つの列として見て、今渡せる先頭を選ぶ。
+///
+/// - bot の発言は、登録したときまでに足された（`after_seq` 以下の）発言が残っていない間だけ渡せる。
+/// - 利用者の発言は、それより前に足された bot の発言のうち、今渡せるものがなければ渡せる。
+/// - bot の発言どうしは番号の順。`Sending`・`Unknown` は記録なので、渡さず、後ろも妨げない。
+/// - 渡せない bot の発言と、渡せない前の版の行（`old_allowed` が偽）は飛ばし、先客に数えない。
+fn next_in(
+    rows: &[QueueRow],
+    bots: &[BotMessage],
+    old_allowed: bool,
+    allowed: &dyn Fn(&BotMessage) -> bool,
+) -> Option<Next> {
+    let row = rows.iter().find(|row| row.user || old_allowed);
+    let bot = bots
+        .iter()
+        .filter(|bot| bot.state == BotMessageState::Waiting)
+        .find(|bot| allowed(bot));
+    match (row, bot) {
+        (Some(row), Some(bot)) if row.seq > bot.after_seq => Some(Next::Bot(bot.clone())),
+        (Some(row), _) if row.user => Some(Next::User(row.record.clone())),
+        (Some(row), _) => Some(Next::Old(row.record.clone())),
+        (None, Some(bot)) => Some(Next::Bot(bot.clone())),
+        (None, None) => None,
+    }
+}
+
+fn waiting(bots: Vec<BotMessage>) -> impl Iterator<Item = BotMessage> {
+    bots.into_iter()
+        .filter(|bot| bot.state == BotMessageState::Waiting)
+}
+
+fn bot_view(bot: BotMessage) -> QueuedMessage {
+    QueuedMessage {
+        id: bot.message.id,
+        text: bot.message.text,
+        queued_at: bot.message.queued_at,
+        state: None,
     }
 }
 
 impl Service {
-    /// 送り先に、まだ渡していない発言が残っているか。
+    /// 送り先に、まだ渡していない発言（渡すのを待っている bot の発言を含む）が残っているか。
     pub(crate) fn has_queued(&self, target: &QueueTarget) -> Result<bool, ApiError> {
-        Ok(!lock(&self.inner).store.queued_messages(target)?.is_empty())
+        let inner = lock(&self.inner);
+        Ok(queued_in(inner.store.as_ref(), target)?)
     }
 
-    /// 発言を順番待ちの最後に足す。
-    pub(crate) fn enqueue_message(
+    /// 送り先に、今渡せる発言が残っているか。すぐに送れるかはこれで見る（止められた発言だけが残っている、空いた
+    /// 相手にはすぐ渡す。#773）。
+    pub(crate) fn has_deliverable(&self, target: &QueueTarget) -> Result<bool, ApiError> {
+        Ok(self.next_waiting(target)?.is_some())
+    }
+
+    /// 次に渡すもの。停止と保護は写しで見るだけなので、渡すときに許可を取り直す。
+    pub(super) fn next_waiting(&self, target: &QueueTarget) -> Result<Option<Next>, StoreError> {
+        let (rows, bots) = {
+            let inner = lock(&self.inner);
+            let rows = inner.store.queue_rows(target)?;
+            (rows, inner.store.bot_messages_for(target)?)
+        };
+        // 失敗が続いて止めている Track の作業には、bot の発言を解けるまで渡さない（#1052）。
+        let stopped = !bots.is_empty()
+            && matches!(target, QueueTarget::Session(id) if self.session_stopped(id));
+        let mut allowed = Vec::new();
+        for bot in &bots {
+            if !stopped && self.bot.gate.allows(&self.bot_row_target(target, bot)?) {
+                allowed.push(bot.seq);
+            }
+        }
+        // 前の版の行の対象は、送り先から決める。
+        let old =
+            rows.iter().any(|row| !row.user) && self.bot.gate.allows(&self.old_row_target(target)?);
+        Ok(next_in(&rows, &bots, old, &|bot| {
+            allowed.contains(&bot.seq)
+        }))
+    }
+
+    /// dot 宛てにためた知らせのうち、今渡せるもの（番号の順）と、渡してよいのにまだ順番の来ないものが残るか。
+    pub(crate) fn dot_rows_to_send(
+        &self,
+        target: &QueueTarget,
+    ) -> Result<(Vec<BotMessage>, bool), StoreError> {
+        let (rows, bots) = {
+            let inner = lock(&self.inner);
+            (
+                inner.store.queue_rows(target)?,
+                inner.store.bot_messages_for(target)?,
+            )
+        };
+        let old = self.bot.gate.allows(&self.old_row_target(target)?);
+        // 先に足された発言が残っている間は、後ろの知らせを渡さない。
+        let first = rows
+            .iter()
+            .find(|row| row.user || old)
+            .map_or(i64::MAX, |row| row.seq);
+        let mut ready = Vec::new();
+        let mut more = false;
+        for bot in waiting(bots) {
+            if !self.bot.gate.allows(&self.bot_row_target(target, &bot)?) {
+                continue;
+            }
+            if bot.after_seq < first {
+                ready.push(bot);
+            } else {
+                more = true;
+            }
+        }
+        Ok((ready, more))
+    }
+
+    /// 前の版が足した行の対象。セッションなら送り先の仕事のリポジトリ、dot 宛てなら決まらない（有効な排他が1つ
+    /// でもあれば渡さない）。
+    pub(crate) fn old_row_target(&self, target: &QueueTarget) -> Result<BotTarget, StoreError> {
+        match target {
+            QueueTarget::Session(id) => self.bot_target_of(id, &[]),
+            QueueTarget::Coordinator(_) => Ok(BotTarget::Unknown),
+        }
+    }
+
+    /// ためた bot の発言の対象。dot への知らせで対象がないものは、リポジトリに属さない。
+    pub(crate) fn bot_row_target(
+        &self,
+        target: &QueueTarget,
+        bot: &BotMessage,
+    ) -> Result<BotTarget, StoreError> {
+        match target {
+            QueueTarget::Session(id) => self.bot_target_of(id, &bot.message.repos),
+            QueueTarget::Coordinator(_) => Ok(BotTarget::of(&bot.message.repos)),
+        }
+    }
+
+    /// 順番待ちの最後に足す行を作る。保存はしない。鍵のある要求では [`Service::once_sending`] に返し、鍵と一緒に
+    /// 書く（#804）。
+    pub(crate) fn queue_row(
         &self,
         target: QueueTarget,
         text: &str,
         key: &IdempotencyKey,
-    ) -> Result<SendOutcome, ApiError> {
+    ) -> QueuedRecord {
         let now = self.clock.now();
         let random = std::hash::RandomState::new().hash_one(&key.0 as &str);
-        let record = QueuedRecord {
+        QueuedRecord {
             id: QueuedMessageId(new_id("qm", now, random)),
             target,
             text: text.to_owned(),
             queued_at: now,
-        };
-        lock(&self.inner).store.put_queued_message(&record)?;
-        Ok(SendOutcome {
-            turn_id: None,
-            queued: true,
-            duplicate: false,
-        })
+        }
+    }
+
+    /// 順番待ちに足した発言の画像に、保存できたあとで「添えた」印を置く。`kept` は、今足した発言の画像。再送
+    /// （`duplicate`）なら、保存と印の間で落ちた分を、発言がまだ残っていれば置き直す。
+    pub(crate) fn mark_queued_attachments(
+        &self,
+        target: &QueueTarget,
+        request: &SendRequest,
+        kept: Option<Prepared>,
+        duplicate: bool,
+    ) {
+        if let Some(prepared) = &kept {
+            self.mark_attachments_sent(prepared);
+        }
+        if !duplicate || request.attachments.is_empty() {
+            return;
+        }
+        let ids = &request.attachments;
+        let carries = |row: &QueuedRecord| ids.iter().all(|id| row.text.contains(&id.0));
+        let waiting = lock(&self.inner).store.queued_messages(target);
+        if waiting.is_ok_and(|rows| rows.iter().any(carries)) {
+            self.mark_attachment_ids(ids);
+        }
     }
 
     /// `GET /v2/sessions/{session}/queue`。
@@ -104,9 +271,9 @@ impl Service {
     fn queue_of(&self, target: &QueueTarget) -> Result<QueuedMessageList, ApiError> {
         let delivery = self.delivery();
         let _delivery = lock(&delivery);
-        let records = lock(&self.inner).store.queued_messages(target)?;
+        let inner = lock(&self.inner);
         Ok(QueuedMessageList {
-            messages: records.into_iter().map(view).collect(),
+            messages: list_in(inner.store.as_ref(), target)?,
         })
     }
 
@@ -122,7 +289,16 @@ impl Service {
         // 渡す処理と重ならないように、`runtime` のロックを持つ。
         let _runtime = lock(&self.runtime);
         let mut inner = lock(&self.inner);
-        let mut record = inner.store.queued_message(id)?.ok_or_else(|| gone(id))?;
+        let Some(mut record) = inner.store.queued_message(id)? else {
+            let bot = waiting_bot(inner.store.as_ref(), id)?.ok_or_else(|| gone(id))?;
+            if !inner.store.edit_bot_message(id, &request.text)? {
+                return Err(gone(id));
+            }
+            return Ok(QueuedMessage {
+                text: request.text,
+                ..bot_view(bot)
+            });
+        };
         record.text = request.text;
         inner.store.put_queued_message(&record)?;
         Ok(view(record))
@@ -132,7 +308,11 @@ impl Service {
     pub fn cancel_queued_message(&self, id: &QueuedMessageId) -> Result<QueuedMessage, ApiError> {
         let _runtime = lock(&self.runtime);
         let mut inner = lock(&self.inner);
-        let record = inner.store.queued_message(id)?.ok_or_else(|| gone(id))?;
+        let Some(record) = inner.store.queued_message(id)? else {
+            let bot = waiting_bot(inner.store.as_ref(), id)?.ok_or_else(|| gone(id))?;
+            inner.store.remove_bot_messages(std::slice::from_ref(id))?;
+            return Ok(bot_view(bot));
+        };
         inner.store.remove_queued_message(id)?;
         self.release_attachments(&record.text);
         Ok(view(record))
@@ -140,12 +320,109 @@ impl Service {
 
     /// 送り先にためた発言を、すべて消す。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn drop_queue(&self, target: &QueueTarget) -> Result<(), ApiError> {
-        let mut inner = lock(&self.inner);
-        for record in inner.store.queued_messages(target)? {
-            inner.store.remove_queued_message(&record.id)?;
+        for record in self.clear_queue(target)? {
             self.release_attachments(&record.text);
         }
         Ok(())
+    }
+
+    /// 送り先にためた発言を、すべて消す。添えたファイルは、ほかの会話に渡したものとして残す。消した利用者の発言を
+    /// 返す。`runtime` のロックを持ったまま呼ぶ。
+    pub(super) fn clear_queue(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, ApiError> {
+        let mut inner = lock(&self.inner);
+        let records = inner.store.queued_messages(target)?;
+        for record in &records {
+            inner.store.remove_queued_message(&record.id)?;
+        }
+        let bots: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(target)?)
+            .map(|bot| bot.message.id)
+            .collect();
+        inner.store.remove_bot_messages(&bots)?;
+        Ok(records)
+    }
+
+    /// 終わったセッションに、渡すのを待っている bot の発言を消す（もう渡す相手がいない）。起動時と、配送のたびに
+    /// 見る。止めている途中は呼ばない（閉じただけのセッションが、終わった記録になっている間があるため）。
+    pub(super) fn drop_bot_messages_to_ended(&self) -> Result<(), StoreError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut inner = lock(&self.inner);
+        let bots: Vec<BotMessage> = waiting(inner.store.bot_messages()?).collect();
+        if bots.is_empty() {
+            return Ok(());
+        }
+        let sessions = inner.store.state()?.sessions;
+        let ended: Vec<QueuedMessageId> = bots
+            .into_iter()
+            .filter(|bot| match &bot.message.target {
+                QueueTarget::Session(id) => {
+                    // 次のアカウントの会話に回すのを待っていれば、残った発言もそこへ渡す（`limit_move.rs`）。
+                    sessions.iter().any(|s| &s.id == id && is_ended(s.state))
+                        && !lock(&self.start_queue).moving(id)
+                }
+                QueueTarget::Coordinator(_) => false,
+            })
+            .map(|bot| bot.message.id)
+            .collect();
+        if !ended.is_empty() {
+            eprintln!(
+                "deck-service: 終わったセッションに渡すのを待っていた bot の発言 {} 件を消す",
+                ended.len()
+            );
+            inner.store.remove_bot_messages(&ended)?;
+        }
+        Ok(())
+    }
+
+    /// 中断した作業の続きを頼む文が、まだ順番を待っていれば消す。利用者が進めたあとに届かないように（#1186）。
+    pub(super) fn drop_waiting_resume(&self, session: &SessionId) -> Result<(), StoreError> {
+        let mut inner = lock(&self.inner);
+        let target = QueueTarget::Session(session.clone());
+        let resumes: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(&target)?)
+            .filter(|bot| bot.message.text == super::revive::RESUME_TEXT)
+            .map(|bot| bot.message.id)
+            .collect();
+        if resumes.is_empty() {
+            return Ok(());
+        }
+        inner.store.remove_bot_messages(&resumes)
+    }
+
+    /// `session` に渡すのを待っている bot の発言を消し、消した数を返す。利用者の発言は残す。
+    pub(super) fn drop_waiting_bot_messages(
+        &self,
+        session: &SessionId,
+    ) -> Result<usize, StoreError> {
+        let mut inner = lock(&self.inner);
+        let target = QueueTarget::Session(session.clone());
+        let bots: Vec<QueuedMessageId> = waiting(inner.store.bot_messages_for(&target)?)
+            .map(|bot| bot.message.id)
+            .collect();
+        if !bots.is_empty() {
+            inner.store.remove_bot_messages(&bots)?;
+        }
+        Ok(bots.len())
+    }
+
+    /// 起動時に、前の実行が渡している途中だった bot の発言を「渡したか分からない」にし、古い記録と、終わった
+    /// セッション宛てのものを消す。
+    pub(super) fn open_bot_outbox(&self) -> Result<(), StoreError> {
+        let now = self.clock.now();
+        let before = Timestamp::from_unix_secs(now.unix_secs() - UNKNOWN_KEPT_SECS).unwrap_or(now);
+        lock(&self.inner).store.settle_bot_messages(before)?;
+        let unknown = lock(&self.inner)
+            .store
+            .bot_messages()?
+            .into_iter()
+            .filter(|bot| bot.state == BotMessageState::Unknown);
+        for bot in unknown {
+            eprintln!(
+                "deck-service: bot の発言 {} は渡したか分からないので、渡し直さない",
+                bot.message.id
+            );
+        }
+        self.drop_bot_messages_to_ended()
     }
 
     /// ターンが終わった相手に、ためた発言を1つずつ渡す。`runtime` のロックを持ったまま呼ぶ。
@@ -167,7 +444,12 @@ impl Service {
             }
         }
         let _release = Release(&self.delivering);
-        let targets = lock(&self.inner).store.queue_targets();
+        // 版の切り替えで止めた作業の続きが先。ためた発言があれば、一緒に渡す（#1237）。
+        self.continue_paused(runtime);
+        if let Err(error) = self.drop_bot_messages_to_ended() {
+            eprintln!("deck-service: bot の順番待ちを片付けられない: {error}");
+        }
+        let targets = self.waiting_targets();
         match targets {
             Ok(targets) => {
                 for target in targets {
@@ -176,6 +458,19 @@ impl Service {
             }
             Err(error) => eprintln!("deck-service: 順番待ちを読めない: {error}"),
         }
+        self.free_room(runtime);
+    }
+
+    /// 渡していない発言のある送り先。
+    fn waiting_targets(&self) -> Result<Vec<QueueTarget>, StoreError> {
+        let inner = lock(&self.inner);
+        let mut targets = inner.store.queue_targets()?;
+        for bot in waiting(inner.store.bot_messages()?) {
+            if !targets.contains(&bot.message.target) {
+                targets.push(bot.message.target);
+            }
+        }
+        Ok(targets)
     }
 
     fn deliver_next(&self, runtime: &mut dyn AgentRuntime, target: &QueueTarget) {
@@ -187,27 +482,48 @@ impl Service {
         {
             return;
         }
+        // 統括 dot は、利用者の発言でも、止まっている間は動かさない（#773）。
+        if matches!(target, QueueTarget::Coordinator(_)) && !self.bot_running() {
+            return;
+        }
         // 作業フォルダの worktree をチェックポイントへ戻している間は渡さない（戻し終わったら渡し直す）。
+        // 版の切り替えで止めた会話には、続きの知らせと一緒に渡す（`update_pause.rs`）。
         if let QueueTarget::Session(id) = target
-            && self.ensure_not_restoring(id).is_err()
+            && (self.ensure_not_restoring(id).is_err() || self.awaits_continuation(id))
         {
             return;
         }
+        let next = match self.next_waiting(target) {
+            Ok(Some(next)) => next,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("deck-service: 順番待ちを読めない: {error}");
+                return;
+            }
+        };
         // 前の実行のものになったセッションにためた発言は、同じ会話を起こし直してから渡す。
         if let QueueTarget::Session(id) = target
             && self
                 .find_session(&lock(&self.inner), id)
                 .is_ok_and(|s| s.state == SessionState::Unknown)
-            && let Err(error) = self.revive_if_unknown(runtime, id)
         {
-            eprintln!(
-                "deck-service: 順番待ちの発言の送り先 {id} を再開できない（{RETRY_SECS}秒後にやり直す）: {}",
-                error.message
-            );
-            if let Some(at) = Timestamp::from_unix_secs(now.unix_secs() + RETRY_SECS) {
-                lock(&self.queue_retry).next.insert(target.clone(), at);
+            // 利用者の発言と分かっているものだけを、手動で起こしたと数える。前の版の行はだれがためたか残って
+            // いないので、停止の確認対象に入る側に倒す（#773）。
+            let by = match &next {
+                Next::User(_) => StartedBy::Manual,
+                Next::Old(_) | Next::Bot(_) => StartedBy::Bot,
+            };
+            if let Err(error) = self.revive_if_unknown(runtime, id, by) {
+                self.retry_later(
+                    target,
+                    now,
+                    &format!(
+                        "順番待ちの発言の送り先 {id} を再開できない: {}",
+                        error.message
+                    ),
+                );
+                return;
             }
-            return;
         }
         // ロックは `dots` → `inner` の順に取る。
         let ready = match target {
@@ -216,55 +532,228 @@ impl Service {
                 .get(id)
                 .is_some_and(|entry| entry.ready_for_queue()),
         };
+        // 前の書き込みが届いたか分からない実行には、もう書かない（#773）。
+        let ready = ready
+            && !self
+                .session_of(target)
+                .is_some_and(|session| runtime.write_unknown(&session));
         if !ready {
             return;
         }
-        let next = {
-            let inner = lock(&self.inner);
-            match inner.store.queued_messages(target) {
-                Ok(records) => records.into_iter().next(),
-                Err(error) => {
-                    eprintln!("deck-service: 順番待ちを読めない: {error}");
-                    None
-                }
-            }
-        };
-        let Some(record) = next else {
+        // 版の切り替えの知らせを添える発言は、枠が空くまで、プールの順番待ちに入れない（#1237）。
+        if let QueueTarget::Session(id) = target
+            && lock(&self.dot_workers).paused(id).is_some()
+            && !runtime.can_run_now(id)
+        {
+            self.want_room();
             return;
-        };
+        }
         let delivery = self.delivery();
         let _delivery = lock(&delivery);
-        let sent = match target {
-            QueueTarget::Session(id) => {
-                let sent = runtime.send(id, &record.text).map(|_| ());
+        match (target, next) {
+            (QueueTarget::Session(id), next) => self.hand_next(runtime, id, next, now),
+            (QueueTarget::Coordinator(id), Next::User(record)) => {
+                let sent = self.send_to_dot(runtime, id, &record.text, &[]);
+                let handed = match sent {
+                    Ok(_) => Handed::Yes,
+                    // 失敗の種類は失われているので、書き込みの印で見分ける。渡し直すと2回届き得る。
+                    Err(_)
+                        if self
+                            .session_of(target)
+                            .is_some_and(|session| runtime.write_unknown(&session)) =>
+                    {
+                        Handed::Unknown
+                    }
+                    Err(error) => Handed::Failed(error.message),
+                };
+                self.finish_record(target, &record, handed, now);
+            }
+            (QueueTarget::Coordinator(id), Next::Old(record)) => {
+                let handed = self.send_old_to_dot(runtime, id, &record.text);
+                self.finish_record(target, &record, handed, now);
+            }
+            // ためた知らせは、メモリの知らせと一緒に1通にまとめて渡す。
+            (QueueTarget::Coordinator(id), Next::Bot(_)) => self.send_dot_results(runtime, id),
+        }
+    }
+
+    /// ためた発言を、動ける会話に渡して、列から消す。[`QueueRetry::delivery`] を持ったまま呼ぶ。
+    fn hand_next(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        next: Next,
+        now: Timestamp,
+    ) {
+        let target = &QueueTarget::Session(id.clone());
+        match next {
+            Next::User(record) => {
+                let sent = self.send_noting(runtime, id, &record.text, &[]).map(|_| ());
                 self.pump_locked(runtime);
-                sent.map_err(|error| error.to_string())
+                self.finish_record(target, &record, Handed::of(sent), now);
             }
-            QueueTarget::Coordinator(id) => self
-                .send_to_dot(runtime, id, &record.text, &[])
-                .map(|_| ())
-                .map_err(|error| error.message),
+            Next::Old(record) => {
+                let handed = self.hand_to_session(runtime, id, &[], &record.text, None);
+                self.finish_record(target, &record, handed, now);
+            }
+            Next::Bot(bot) => {
+                let own = &bot.message;
+                let handed =
+                    self.hand_to_session(runtime, id, &own.repos, &own.text, Some(&own.id));
+                self.finish_bot_messages(target, std::slice::from_ref(&own.id), handed, now);
+            }
+        }
+    }
+
+    /// 続きを頼む会話の先頭の発言を、知らせと一緒に渡す（#1237）。
+    pub(super) fn hand_with_continuation(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        next: Next,
+    ) {
+        let delivery = self.delivery();
+        let _delivery = lock(&delivery);
+        self.hand_next(runtime, id, next, self.clock.now());
+    }
+
+    /// 許可を取り、動ける相手に bot のものかもしれない発言を渡す。`mark` は、渡す直前に「渡している」と書く行。
+    fn hand_to_session(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+        repos: &[RepoRef],
+        text: &str,
+        mark: Option<&QueuedMessageId>,
+    ) -> Handed {
+        let target = match self.bot_target_of(id, repos) {
+            Ok(target) => target,
+            Err(error) => return Handed::Failed(error.to_string()),
         };
-        match sent {
-            Ok(()) => {
-                lock(&self.queue_retry).next.remove(target);
-                if let Err(error) = lock(&self.inner).store.remove_queued_message(&record.id) {
-                    // 消せなければ、次にもう一度渡してしまう。止める手段がないので記録だけ残す。
-                    eprintln!(
-                        "deck-service: 渡した発言 {} を順番待ちから消せない: {error}",
-                        record.id
-                    );
-                }
-            }
-            Err(error) => {
+        self.bot_boundary("bot_deliver");
+        let Some(permit) = self.bot.gate.permit(&target) else {
+            return Handed::No;
+        };
+        // `ProcessPool` の順番待ちには入れない。空くまで、この表で待つ。
+        if !runtime.can_run_now(id) {
+            return Handed::No;
+        }
+        if let Some(mark) = mark
+            && let Err(error) = lock(&self.inner)
+                .store
+                .mark_bot_messages(std::slice::from_ref(mark), BotMessageState::Sending)
+        {
+            return Handed::Failed(format!("渡す印を書けないので渡さない: {error}"));
+        }
+        let sent = self.bot_deliver(&permit, runtime, id, text);
+        drop(permit);
+        self.pump_locked(runtime);
+        Handed::of(sent.map(|_| ()))
+    }
+
+    /// `send_queue` の行の後始末。
+    fn finish_record(
+        &self,
+        target: &QueueTarget,
+        record: &QueuedRecord,
+        handed: Handed,
+        now: Timestamp,
+    ) {
+        match handed {
+            Handed::Yes => {}
+            // 届いていれば、渡し直すと同じ発言が2回になる。
+            Handed::Unknown => {
                 eprintln!(
-                    "deck-service: 順番待ちの発言 {} を渡せない（{RETRY_SECS}秒後にやり直す）: {error}",
+                    "deck-service: 順番待ちの発言 {} が届いたか分からない（渡し直さない）",
                     record.id
                 );
-                if let Some(at) = Timestamp::from_unix_secs(now.unix_secs() + RETRY_SECS) {
-                    lock(&self.queue_retry).next.insert(target.clone(), at);
-                }
+                self.tell_unconfirmed(target, &record.text, now);
             }
+            Handed::No => return,
+            Handed::Failed(error) => {
+                self.retry_later(
+                    target,
+                    now,
+                    &format!("順番待ちの発言 {} を渡せない: {error}", record.id),
+                );
+                return;
+            }
+        }
+        lock(&self.queue_retry).next.remove(target);
+        if let Err(error) = lock(&self.inner).store.remove_queued_message(&record.id) {
+            // 消せなければ、次にもう一度渡してしまう。止める手段がないので記録だけ残す。
+            eprintln!(
+                "deck-service: 渡した発言 {} を順番待ちから消せない: {error}",
+                record.id
+            );
+        }
+    }
+
+    /// 送り先の、発言を渡したセッション。
+    fn session_of(&self, target: &QueueTarget) -> Option<SessionId> {
+        match target {
+            QueueTarget::Session(id) => Some(id.clone()),
+            QueueTarget::Coordinator(id) => lock(&self.dots).get(id)?.session(),
+        }
+    }
+
+    /// 順番待ちから消す利用者の発言が届いたか分からないことを、全体の流れに1行出す。
+    fn tell_unconfirmed(&self, target: &QueueTarget, text: &str, now: Timestamp) {
+        let session = self.session_of(target);
+        // 途中で切ると秘密の形が分からなくなるので、伏せてから切る。
+        let head: String = crate::redact::redacted(text)
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(HEAD_CHARS)
+            .collect();
+        let event = deck_agent::unconfirmed_delivery(session.as_ref(), Some(&head), now);
+        if let Err(error) = self.record(&mut lock(&self.inner), now, event) {
+            eprintln!("deck-service: 届いたか分からない発言の知らせを記録できない: {error}");
+        }
+    }
+
+    /// `bot_outbox` の行の後始末。消せなくても「渡している」の印が残るので、渡し直さない。
+    pub(crate) fn finish_bot_messages(
+        &self,
+        target: &QueueTarget,
+        ids: &[QueuedMessageId],
+        handed: Handed,
+        now: Timestamp,
+    ) {
+        let written = match &handed {
+            Handed::Yes => lock(&self.inner).store.remove_bot_messages(ids),
+            Handed::Unknown => {
+                eprintln!("deck-service: bot の発言 {ids:?} が届いたか分からない（渡し直さない）");
+                lock(&self.inner)
+                    .store
+                    .mark_bot_messages(ids, BotMessageState::Unknown)
+            }
+            Handed::No | Handed::Failed(_) => lock(&self.inner)
+                .store
+                .mark_bot_messages(ids, BotMessageState::Waiting),
+        };
+        if let Err(error) = written {
+            eprintln!("deck-service: bot の発言 {ids:?} の状態を書けない: {error}");
+        }
+        match handed {
+            Handed::Yes | Handed::Unknown => {
+                lock(&self.queue_retry).next.remove(target);
+            }
+            Handed::No => {}
+            Handed::Failed(error) => {
+                self.retry_later(
+                    target,
+                    now,
+                    &format!("bot の発言 {ids:?} を渡せない: {error}"),
+                );
+            }
+        }
+    }
+
+    fn retry_later(&self, target: &QueueTarget, now: Timestamp, why: &str) {
+        eprintln!("deck-service: {why}（{RETRY_SECS}秒後にやり直す）");
+        if let Some(at) = Timestamp::from_unix_secs(now.unix_secs() + RETRY_SECS) {
+            lock(&self.queue_retry).next.insert(target.clone(), at);
         }
     }
 
@@ -277,12 +766,165 @@ impl Service {
         let Ok(session) = self.find_session(&lock(&self.inner), id) else {
             return false;
         };
-        !session_busy(session.state) && !is_ended(session.state)
+        // 前の書き込みが届いたか分からない実行には、もう書かない（#773）。
+        !session_busy(session.state) && !is_ended(session.state) && !runtime.write_unknown(id)
     }
+}
+
+/// 渡そうとした結果。
+pub(crate) enum Handed {
+    Yes,
+    /// 渡していない。止まっているか、保護中か、枠が空いていない。そのまま残し、次の回に見る。
+    No,
+    /// 届いたか分からない。
+    Unknown,
+    /// 渡していない。しばらくしてからやり直す。
+    Failed(String),
+}
+
+impl Handed {
+    pub(crate) fn of(sent: Result<(), AgentError>) -> Self {
+        match sent {
+            Ok(()) => Self::Yes,
+            Err(AgentError::Fenced) => Self::No,
+            Err(AgentError::DeliveryUnknown) => Self::Unknown,
+            Err(error) => Self::Failed(error.to_string()),
+        }
+    }
+}
+
+/// 送り先に、まだ渡していない発言（渡すのを待っている bot の発言を含む）が残っているか。
+pub(super) fn queued_in(
+    store: &dyn deck_store::DeckStore,
+    target: &QueueTarget,
+) -> Result<bool, StoreError> {
+    Ok(!store.queued_messages(target)?.is_empty()
+        || waiting(store.bot_messages_for(target)?).next().is_some())
+}
+
+/// 送り先にためた発言を、渡す順（`next_in`）に並べる。bot の発言は、その `after_seq` までの利用者の発言のあと。
+pub(super) fn list_in(
+    store: &dyn deck_store::DeckStore,
+    target: &QueueTarget,
+) -> Result<Vec<QueuedMessage>, StoreError> {
+    let mut listed: Vec<((i64, i64), QueuedMessage)> = store
+        .queue_rows(target)?
+        .into_iter()
+        .map(|row| ((row.seq, 0), view(row.record)))
+        .collect();
+    listed.extend(
+        waiting(store.bot_messages_for(target)?)
+            .map(|bot| ((bot.after_seq, bot.seq), bot_view(bot))),
+    );
+    listed.sort_by_key(|(order, _)| *order);
+    Ok(listed.into_iter().map(|(_, message)| message).collect())
+}
+
+fn waiting_bot(
+    store: &dyn deck_store::DeckStore,
+    id: &QueuedMessageId,
+) -> Result<Option<BotMessage>, StoreError> {
+    Ok(waiting(store.bot_messages()?).find(|bot| &bot.message.id == id))
 }
 
 fn gone(id: &QueuedMessageId) -> ApiError {
     let mut error = not_found(id);
     error.message = format!("{id} はもう渡したか、取り消した");
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_store::NewBotMessage;
+
+    use super::*;
+
+    fn target() -> QueueTarget {
+        QueueTarget::Session(SessionId("s".into()))
+    }
+
+    fn row(seq: i64, user: bool) -> QueueRow {
+        QueueRow {
+            seq,
+            user,
+            record: QueuedRecord {
+                id: QueuedMessageId(format!("u{seq}")),
+                target: target(),
+                text: String::new(),
+                queued_at: Timestamp::from_unix_secs(1).unwrap(),
+            },
+        }
+    }
+
+    fn bot(seq: i64, after_seq: i64, state: BotMessageState) -> BotMessage {
+        BotMessage {
+            seq,
+            after_seq,
+            state,
+            message: NewBotMessage {
+                id: QueuedMessageId(format!("b{seq}")),
+                target: target(),
+                repos: Vec::new(),
+                text: String::new(),
+                queued_at: Timestamp::from_unix_secs(1).unwrap(),
+            },
+        }
+    }
+
+    /// 渡せるものがなくなるまで、渡す順に取り出す。
+    fn order(
+        mut rows: Vec<QueueRow>,
+        mut bots: Vec<BotMessage>,
+        old: bool,
+        deny: &[i64],
+    ) -> String {
+        let mut out = Vec::new();
+        while let Some(next) = next_in(&rows, &bots, old, &|b| !deny.contains(&b.seq)) {
+            let id = match next {
+                Next::User(record) | Next::Old(record) => record.id,
+                Next::Bot(bot) => bot.message.id,
+            };
+            rows.retain(|r| r.record.id != id);
+            bots.retain(|b| b.message.id != id);
+            out.push(id.0);
+        }
+        out.join(" ")
+    }
+
+    #[test]
+    fn the_two_tables_are_delivered_as_one_line_in_the_order_they_were_added() {
+        use BotMessageState::{Sending, Unknown, Waiting};
+        // 利用者1、bot1（1の後）、利用者2、bot2・bot3（2の後）。
+        let rows = || vec![row(1, true), row(2, true)];
+        let bots = || vec![bot(1, 1, Waiting), bot(2, 2, Waiting), bot(3, 2, Waiting)];
+        assert_eq!(order(rows(), bots(), true, &[]), "u1 b1 u2 b2 b3");
+        // 止められた bot の発言は飛ばし、後ろを先に渡す。
+        assert_eq!(order(rows(), bots(), true, &[1, 2]), "u1 u2 b3");
+        assert_eq!(order(rows(), bots(), true, &[1, 2, 3]), "u1 u2");
+        // 表が一度空になったあとに足した bot の発言は、そのあとの利用者の発言より先に渡る。
+        assert_eq!(
+            order(vec![row(6, true)], vec![bot(4, 5, Waiting)], true, &[]),
+            "b4 u6"
+        );
+        // 渡している途中と、分からないものは、渡さず、後ろも妨げない。
+        assert_eq!(
+            order(
+                rows(),
+                vec![bot(1, 0, Unknown), bot(2, 0, Sending), bot(3, 1, Waiting)],
+                true,
+                &[]
+            ),
+            "u1 b3 u2"
+        );
+        // 前の版の行は、渡せなければ飛ばし、先客に数えない。
+        let mixed = || vec![row(1, false), row(2, true), row(3, false)];
+        assert_eq!(
+            order(mixed(), vec![bot(1, 1, Waiting)], true, &[]),
+            "u1 b1 u2 u3"
+        );
+        assert_eq!(
+            order(mixed(), vec![bot(1, 1, Waiting)], false, &[]),
+            "b1 u2"
+        );
+    }
 }

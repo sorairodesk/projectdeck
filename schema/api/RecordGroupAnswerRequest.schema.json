@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "AttentionId": {
+      "description": "判断待ちの ID。",
+      "type": "string"
+    },
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "組にまとめて同じ答えを送ったことの記録を頼む（`POST /v2/attention/groups`）。応答は [`GroupAnswer`]。\n同じ鍵の再送は最初の応答を返す。",
+  "properties": {
+    "excluded": {
+      "description": "似ているが、利用者が組から外したもの。",
+      "items": {
+        "$ref": "#/$defs/AttentionId"
+      },
+      "type": "array"
+    },
+    "failed": {
+      "description": "送ったが届かなかったもの（開いたまま残る）。",
+      "items": {
+        "$ref": "#/$defs/AttentionId"
+      },
+      "type": "array"
+    },
+    "first": {
+      "$ref": "#/$defs/AttentionId",
+      "description": "利用者が答えた1件。答えはサービスが保存から読む。"
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "sent": {
+      "description": "同じ答えが届いたもの。1件以上。",
+      "items": {
+        "$ref": "#/$defs/AttentionId"
+      },
+      "type": "array"
+    },
+    "skipped": {
+      "description": "選択肢や答えの種類が合わず、送らなかったもの。",
+      "items": {
+        "$ref": "#/$defs/AttentionId"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "idempotency_key",
+    "first",
+    "sent"
+  ],
+  "title": "RecordGroupAnswerRequest",
+  "type": "object"
+}

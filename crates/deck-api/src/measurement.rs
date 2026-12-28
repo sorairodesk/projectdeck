@@ -10,7 +10,11 @@
 //!
 //! 契約は Idea か Track に付ける（[`AttachedMeasurement`]、#205②）。Idea と Track の型には欄を足さず、
 //! 付けた先の ID で引く別の記録にする（Idea・Track を組み立てるところを変えずに済み、契約を付けない
-//! 作業には何も増えない）。候補ごとの結果を残し、判定で自動で捨てるのは次の段で行う。
+//! 作業には何も増えない）。
+//!
+//! 候補を測るたびに結果を1件残す（[`MeasurementResult`]）。残すときに契約の判定の式に当て、採る・
+//! 捨てる・人が決める、を理由と一緒に付ける。「人が決める」は利用者の判断待ちに出し、答えを結果に
+//! 添えて読めるようにする（[`MeasurementAsk`]）。判定も答えも記録だけで、コードや Track には何もしない。
 //!
 //! 付けた契約の読み書きは今は Web 版と CLI だけが使うので、[`MeasurementTarget`] から下の型は Swift に
 //! 書き出さず（typeshare なし）、ルートも [`crate::Route`] に入れない。パスは [`measurement_paths`] に置く。
@@ -19,7 +23,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::{IdeaId, Timestamp, TrackId};
+use crate::{AttentionId, AttentionStatus, IdeaId, IdempotencyKey, Timestamp, TrackId};
 
 /// パス。
 pub mod measurement_paths {
@@ -28,10 +32,16 @@ pub mod measurement_paths {
     pub const MEASUREMENT_CONTRACTS: &str = "/v2/measurement-contracts";
     /// 外す（`POST`、本文は [`super::RemoveMeasurementContractRequest`]、応答の本文はない）。
     pub const MEASUREMENT_CONTRACTS_REMOVE: &str = "/v2/measurement-contracts/remove";
+    /// 候補ごとの結果の一覧（`GET`、問い合わせは [`super::MeasurementResultsQuery`]、応答は
+    /// [`super::MeasurementResultList`]）と、結果を残す（`POST`、本文は
+    /// [`super::RecordMeasurementResultRequest`]、応答は [`super::MeasurementResult`]）。
+    pub const MEASUREMENT_RESULTS: &str = "/v2/measurement-results";
 }
 
 /// 付けられる契約の数の上限。
 pub const MEASUREMENT_CONTRACTS_MAX: usize = 1000;
+/// 候補の名前の長さの上限（文字数）。
+pub const MEASUREMENT_CANDIDATE_MAX_CHARS: usize = 200;
 
 /// 測るものの名前（単位を含む）の長さの上限（文字数）。
 pub const MEASUREMENT_TEXT_MAX_CHARS: usize = 200;
@@ -194,26 +204,48 @@ impl MeasurementContract {
     /// 候補を seed ごとに測った値を、判定の式に当てる。値の数が `seeds` と違う、有限でない値がある、
     /// 契約が欠けているときは人が決める（[`MeasurementVerdict::Exception`]）。
     pub fn judge(&self, samples: &[f64]) -> MeasurementVerdict {
-        if !self.gaps().is_empty()
-            || samples.len() != self.seeds as usize
-            || samples.iter().any(|v| !v.is_finite())
-        {
-            return MeasurementVerdict::Exception;
+        self.assess(samples).0
+    }
+
+    /// [`Self::judge`] と同じ判定に、採らない理由を添える。採るときの理由は空。
+    pub fn assess(&self, samples: &[f64]) -> (MeasurementVerdict, Vec<MeasurementReason>) {
+        let mut unclear = Vec::new();
+        if !self.gaps().is_empty() {
+            unclear.push(MeasurementReason::ContractGap);
         }
-        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
-        let beats = self.gain(mean) > self.noise_floor;
-        let reaches = self.gain(mean) >= self.gain(self.target);
-        let pass = match self.rule {
-            AcceptRule::BeatsBaseline => beats,
-            AcceptRule::ReachesTarget => reaches,
-            AcceptRule::Both => beats && reaches,
-        };
-        if pass {
-            MeasurementVerdict::Accept
+        if samples.len() != self.seeds as usize {
+            unclear.push(MeasurementReason::SeedCount);
+        }
+        let mean = measurement_mean(samples);
+        if !samples.is_empty() && !mean.is_finite() {
+            unclear.push(MeasurementReason::NotFinite);
+        }
+        if !unclear.is_empty() {
+            return (MeasurementVerdict::Exception, unclear);
+        }
+        // 0.1 を3回足して3で割ると 0.1 をわずかに超える、のような計算の端数で判定が変わらないように、
+        // 値の大きさに比べてごく小さい差は同じとみなす。
+        let slack = 1e-9 * self.baseline.abs().max(self.target.abs()).max(mean.abs());
+        let mut short = Vec::new();
+        let needs_beat = matches!(self.rule, AcceptRule::BeatsBaseline | AcceptRule::Both);
+        let needs_reach = matches!(self.rule, AcceptRule::ReachesTarget | AcceptRule::Both);
+        if needs_beat && self.gain(mean) <= self.noise_floor + slack {
+            short.push(MeasurementReason::WithinNoise);
+        }
+        if needs_reach && self.gain(mean) < self.gain(self.target) - slack {
+            short.push(MeasurementReason::TargetNotReached);
+        }
+        if short.is_empty() {
+            (MeasurementVerdict::Accept, short)
         } else {
-            MeasurementVerdict::Reject
+            (MeasurementVerdict::Reject, short)
         }
     }
+}
+
+/// seed ごとの値の平均。値がないか、有限でない値があれば有限の数にならない。
+pub fn measurement_mean(samples: &[f64]) -> f64 {
+    samples.iter().sum::<f64>() / samples.len() as f64
 }
 
 /// 契約を付ける先。
@@ -256,6 +288,131 @@ pub struct SetMeasurementContractRequest {
 pub struct RemoveMeasurementContractRequest {
     pub target: MeasurementTarget,
 }
+
+/// だれが計ったか。送り手の申告で、Deck は確かめない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasuredBy {
+    Bot,
+    /// 人。
+    User,
+}
+
+/// 採らなかった理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementReason {
+    /// 付けた先に契約がない（人が決める）。
+    NoContract,
+    /// 契約を決める前に計っている（人が決める）。あとから決めた基準には当てない。
+    BeforeContract,
+    /// 契約が欠けている（人が決める）。
+    ContractGap,
+    /// 値の数が契約の seed の数と違う（人が決める）。
+    SeedCount,
+    /// 値か平均が有限の数でない（人が決める）。
+    NotFinite,
+    /// 基準との差がノイズの幅を超えない、または基準より悪い（捨てる）。
+    WithinNoise,
+    /// 目標に届いていない（捨てる）。
+    TargetNotReached,
+}
+
+impl MeasurementReason {
+    /// 画面と CLI に出す名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            MeasurementReason::NoContract => "契約が付いていない",
+            MeasurementReason::BeforeContract => "契約を決める前に計っている",
+            MeasurementReason::ContractGap => "契約が欠けている",
+            MeasurementReason::SeedCount => "値の数が契約の seed の数と違う",
+            MeasurementReason::NotFinite => "数でない値がある",
+            MeasurementReason::WithinNoise => "基準より誤差の幅を超えて良くなっていない",
+            MeasurementReason::TargetNotReached => "目標に届いていない",
+        }
+    }
+}
+
+/// 候補を1回（契約の seed の数だけ）計った結果。残したら変えない。契約を変えても外しても、残した
+/// ときの契約の写しと判定のままにする。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MeasurementResult {
+    pub target: MeasurementTarget,
+    /// 候補の名前。同じ名前で計り直したら、別の結果として並べて残す。
+    pub candidate: String,
+    /// seed ごとの値（送られた順）。
+    pub samples: Vec<f64>,
+    /// 計測の値（`samples` の平均。判定に使った値）。
+    pub value: f64,
+    pub measured_at: Timestamp,
+    pub measured_by: MeasuredBy,
+    pub recorded_at: Timestamp,
+    /// 残したときに付いていた契約の写し。付いていなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<AttachedMeasurement>,
+    pub verdict: MeasurementVerdict,
+    /// 採らなかった理由。採ったときは空（省く）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<MeasurementReason>,
+    /// 「人が決める」の結果を利用者に聞いた判断待ちと、その答え。一覧と書き出しを読むときに添える値で、
+    /// 結果の記録には残さない。聞いていないもの（採る・捨てると決まったもの、前の版が残したもの）は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<MeasurementAsk>,
+}
+
+/// 計測の結果を聞いた判断待ち（[`MeasurementResult::ask`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MeasurementAsk {
+    pub attention: AttentionId,
+    pub status: AttentionStatus,
+    /// 利用者の答え（`accept` か `reject`）。まだのときと、取り下げ・計り直しで閉じたときは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided: Option<MeasurementVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<Timestamp>,
+}
+
+// 残した値は有限の数だけ（受け取るときに確かめ、JSON にも書けない）なので、等しさは反射的に扱える。
+impl Eq for MeasurementResult {}
+
+/// `GET /v2/measurement-results` の問い合わせ。どちらも省けば全部。両方は書けない。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MeasurementResultsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<TrackId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idea: Option<IdeaId>,
+}
+
+/// `GET /v2/measurement-results` の応答。残した順。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MeasurementResultList {
+    pub items: Vec<MeasurementResult>,
+    /// 読めずに飛ばした行の数（書きかけの行、新しい版が書いた行）。絞っても全体の数。0 なら省く。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreadable: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// `POST /v2/measurement-results` の本文。判定は送らない（Deck が契約に当てて決める）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordMeasurementResultRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub target: MeasurementTarget,
+    pub candidate: String,
+    /// seed ごとの値。1〜[`MEASUREMENT_SEEDS_MAX`] 個。
+    pub samples: Vec<f64>,
+    /// 計った時刻。省けば受け取った時刻。先の時刻は断る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_at: Option<Timestamp>,
+    pub measured_by: MeasuredBy,
+}
+
+// 値は JSON で送るので有限の数だけになり、等しさは反射的に扱える。
+impl Eq for RecordMeasurementResultRequest {}
 
 #[cfg(test)]
 mod tests {
@@ -326,6 +483,61 @@ mod tests {
             c.judge(&[98.0, f64::INFINITY, 99.0]),
             MeasurementVerdict::Exception
         );
+    }
+
+    #[test]
+    fn assess_gives_the_reasons() {
+        use MeasurementReason::*;
+        let c = latency();
+        let reasons = |c: &MeasurementContract, samples: &[f64]| c.assess(samples).1;
+        assert_eq!(reasons(&c, &[98.0, 101.0, 99.0]), vec![]);
+        assert_eq!(reasons(&c, &[110.0; 3]), vec![TargetNotReached]);
+        assert_eq!(
+            reasons(&c, &[118.0; 3]),
+            vec![WithinNoise, TargetNotReached]
+        );
+        assert_eq!(reasons(&c, &[98.0]), vec![SeedCount]);
+        assert_eq!(reasons(&c, &[]), vec![SeedCount]);
+        // 1つずつは有限でも、平均が有限にならなければ人が決める。
+        assert_eq!(
+            c.assess(&[f64::MAX; 3]),
+            (MeasurementVerdict::Exception, vec![NotFinite])
+        );
+        // 式が見ないほうの条件は、理由にも出さない。
+        let mut beats = latency();
+        beats.rule = AcceptRule::BeatsBaseline;
+        assert_eq!(reasons(&beats, &[118.0; 3]), vec![WithinNoise]);
+        let mut reaches = latency();
+        reaches.rule = AcceptRule::ReachesTarget;
+        assert_eq!(reasons(&reaches, &[118.0; 3]), vec![TargetNotReached]);
+        // ノイズの幅ちょうどの差は、超えていない。
+        assert_eq!(reasons(&beats, &[115.0; 3]), vec![WithinNoise]);
+        let mut gapped = latency();
+        gapped.held_out = None;
+        assert_eq!(gapped.judge(&[98.0; 3]), MeasurementVerdict::Exception);
+        assert_eq!(reasons(&gapped, &[98.0; 3]), vec![ContractGap]);
+    }
+
+    /// 目標ちょうど・ノイズの幅ちょうどの値が、小数の計算の端数で逆の判定にならない。
+    #[test]
+    fn rounding_does_not_flip_the_verdict_at_the_edge() {
+        let edge = |direction, baseline, target, noise_floor, rule| MeasurementContract {
+            direction,
+            baseline,
+            target,
+            noise_floor,
+            rule,
+            ..latency()
+        };
+        use MetricDirection::*;
+        let lower = edge(LowerIsBetter, 0.2, 0.1, 0.01, AcceptRule::Both);
+        assert_eq!(lower.judge(&[0.1; 3]), MeasurementVerdict::Accept);
+        let higher = edge(HigherIsBetter, 0.30, 0.35, 0.01, AcceptRule::Both);
+        assert_eq!(higher.judge(&[0.35; 3]), MeasurementVerdict::Accept);
+        assert_eq!(higher.judge(&[0.3499; 3]), MeasurementVerdict::Reject);
+        let beats = edge(HigherIsBetter, 0.7, 0.9, 0.1, AcceptRule::BeatsBaseline);
+        assert_eq!(beats.judge(&[0.8; 3]), MeasurementVerdict::Reject);
+        assert_eq!(beats.judge(&[0.8001; 3]), MeasurementVerdict::Accept);
     }
 
     #[test]

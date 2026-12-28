@@ -4,11 +4,14 @@
 //! 対象の判断待ちでは、ライブの判断待ちの行（問い・選択肢・推奨・リスク）を表示に混ぜない。サービスが保存して
 //! 返した提示版（[`DecisionPresentation`]）の選択肢・順序・推奨・リスク・材料だけを描き、その版の ID を
 //! 答えに付けて送る。古い版・版 ID なしはサービスが断るので、提示し直して見せ直す。
+//!
+//! 書きかけの答えと直前のエラーの文は、回答の欄ではなく [`Drafts`] が判断待ちごとに持つ。提示を取り直すと
+//! 欄は作り直されるが、書いた文は消えない。
 
 use deck_api::{
-    ApiErrorKind, DECISION_NOT_ENROLLED, DECISION_PRESENTATION_REQUIRED,
-    DECISION_PRESENTATION_STALE, DecisionPresentation, DecisionReason, ExplainedAnswerRequest,
-    IdempotencyKey,
+    ApiErrorKind, AttentionId, AttentionItem, DECISION_NOT_ENROLLED,
+    DECISION_PRESENTATION_REQUIRED, DECISION_PRESENTATION_STALE, DecisionPresentation,
+    DecisionReason, DecisionReasonCode, ExplainedAnswerRequest, IdempotencyKey,
 };
 
 use crate::base::ClientError;
@@ -131,6 +134,238 @@ pub fn view_of(presentation: &DecisionPresentation) -> ExplainedView {
     }
 }
 
+/// 「修正して承認」を出すか。従来の回答欄と同じ条件（サービスが `display.can_edit` を付けた、1つ選択の質問）
+/// で、案は提示版のものを使う。戻し方がなく選んで進められない判断（[`crate::answer::refuses_choice`]）では、
+/// サービスが断るので出さない。
+pub fn offers_edit(item: &AttentionItem, view: &ExplainedView) -> bool {
+    item.display.as_ref().is_some_and(|d| d.can_edit)
+        && !view.options.is_empty()
+        && !view.multi_select
+        && !crate::answer::refuses_choice(item)
+}
+
+/// 選んだ案。提示を取り直して同じキーが別の案を指すようになったら選び直してもらうため、名前も持つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    pub key: String,
+    pub label: String,
+}
+
+impl Picked {
+    pub fn of(option: &OptionRow) -> Self {
+        Self {
+            key: option.key.clone(),
+            label: option.label.clone(),
+        }
+    }
+
+    fn is(&self, option: &OptionRow) -> bool {
+        self.key == option.key && self.label == option.label
+    }
+}
+
+/// 判断待ち1件の、書きかけの答え・送信の状態・直前のエラーの文。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    /// 「この案で回答する」で送る案。
+    pub selected: Vec<Picked>,
+    /// 文章で答える欄。
+    pub text: String,
+    /// 「修正して承認」で直す案。選ぶか書くまでは `None`（推奨の案、なければ先頭を出す）。
+    pub edit_pick: Option<Picked>,
+    /// 「修正して承認」の、直してほしいこと。
+    pub edits: String,
+    pub reason_code: DecisionReasonCode,
+    pub reason_text: String,
+    /// 直前のエラーの文。次に送るまで残す。
+    pub error: Option<String>,
+    /// 送っている最中か。
+    pub sending: bool,
+    /// 最後に送った内容と鍵。同じ版への同じ内容の再送には、同じ鍵を使う（二重に答えない）。
+    sent: Option<(String, IdempotencyKey)>,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            selected: Vec::new(),
+            text: String::new(),
+            edit_pick: None,
+            edits: String::new(),
+            reason_code: DecisionReasonCode::InsufficientEvidence,
+            reason_text: String::new(),
+            error: None,
+            sending: false,
+            sent: None,
+        }
+    }
+}
+
+impl Draft {
+    /// 選んだ案のキー。今の提示版にない案（取り直して中身が変わった）は除く。
+    pub fn selected_keys(&self, view: &ExplainedView) -> Vec<String> {
+        self.selected
+            .iter()
+            .filter(|picked| view.options.iter().any(|option| picked.is(option)))
+            .map(|picked| picked.key.clone())
+            .collect()
+    }
+
+    /// 案を押した。もう一度押すと外す。1つ選択なら入れ替え、複数選択なら足す。
+    pub fn toggle(&mut self, option: &OptionRow, view: &ExplainedView) {
+        let on = self.selected.iter().any(|picked| picked.is(option));
+        self.selected
+            .retain(|picked| view.options.iter().any(|option| picked.is(option)));
+        if on {
+            self.selected.retain(|picked| !picked.is(option));
+        } else if view.multi_select {
+            self.selected.push(Picked::of(option));
+        } else {
+            self.selected = vec![Picked::of(option)];
+        }
+    }
+
+    /// 「修正して承認」で直す案。選んだ案が今の提示版になければ `None`（選び直してもらう）。
+    pub fn edit_target<'a>(&self, view: &'a ExplainedView) -> Option<&'a OptionRow> {
+        match &self.edit_pick {
+            Some(picked) => view.options.iter().find(|option| picked.is(option)),
+            None => view
+                .options
+                .iter()
+                .find(|option| option.recommended)
+                .or(view.options.first()),
+        }
+    }
+
+    /// 直してほしいことを書いた。書き始めたときに見えていた案に決める（取り直して推奨が変わっても、
+    /// 書いた文が別の案に付かないように）。
+    pub fn write_edits(&mut self, text: String, view: &ExplainedView) {
+        if self.edit_pick.is_none() {
+            self.edit_pick = self.edit_target(view).map(Picked::of);
+        }
+        self.edits = text;
+    }
+
+    /// 送る内容の鍵。直前と同じ版への同じ内容なら同じ鍵、違えば新しい鍵。
+    pub fn key_for(
+        &mut self,
+        presentation_id: &str,
+        content: &str,
+        new_key: impl FnOnce() -> IdempotencyKey,
+    ) -> IdempotencyKey {
+        let content = format!("{presentation_id}:{content}");
+        if let Some((_, key)) = self.sent.as_ref().filter(|(sent, _)| *sent == content) {
+            return key.clone();
+        }
+        let key = new_key();
+        self.sent = Some((content, key.clone()));
+        key
+    }
+}
+
+/// 判断待ちごとの書きかけの答え。回答の欄より長く持つ。
+#[derive(Debug, Clone, Default)]
+pub struct Drafts(Vec<(AttentionId, Draft)>);
+
+impl Drafts {
+    /// 書きかけを読む。なければ空のもの。
+    pub fn read<T>(&self, id: &AttentionId, read: impl FnOnce(&Draft) -> T) -> T {
+        match self.0.iter().find(|(other, _)| other == id).map(|(_, d)| d) {
+            Some(draft) => read(draft),
+            None => read(&Draft::default()),
+        }
+    }
+
+    fn find(&mut self, id: &AttentionId) -> Option<&mut Draft> {
+        self.0
+            .iter_mut()
+            .find(|(other, _)| other == id)
+            .map(|(_, draft)| draft)
+    }
+
+    /// 書き換える。なければ空のものを作る。
+    pub fn edit(&mut self, id: &AttentionId) -> &mut Draft {
+        let at = self
+            .0
+            .iter()
+            .position(|(other, _)| other == id)
+            .unwrap_or_else(|| {
+                self.0.push((id.clone(), Draft::default()));
+                self.0.len() - 1
+            });
+        &mut self.0[at].1
+    }
+
+    /// 対象から外れて従来の回答欄に替わるときに、書いた文を引き渡す。書きかけがなければ `None`。
+    /// 印が届き直すと従来の欄も作り直されるので、渡しても答え終えるまで（[`Self::forget`]）手放さない。
+    /// 従来の欄は、書き足した文を [`Self::keep_text`] で書き戻す。
+    pub fn hand_over(&mut self, id: &AttentionId) -> Option<String> {
+        let draft = self.find(id)?;
+        // 従来の欄に案や見送りの理由の欄までは移せないので、書いた文は全部文章の欄へまとめる。
+        draft.text = [
+            std::mem::take(&mut draft.text),
+            std::mem::take(&mut draft.edits),
+            std::mem::take(&mut draft.reason_text),
+        ]
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        Some(draft.text.clone())
+    }
+
+    /// 引き渡したあとに、従来の欄で書き足した文。書きかけがなければ何もせず `false`。
+    pub fn keep_text(&mut self, id: &AttentionId, text: String) -> bool {
+        let Some(draft) = self.find(id) else {
+            return false;
+        };
+        draft.text = text;
+        true
+    }
+
+    /// 送った答えが届かなかった。書きかけがなければ（替わった欄から先に答え終えた）何もせず `false`。
+    pub fn fail(&mut self, id: &AttentionId, message: String) -> bool {
+        let Some(draft) = self.find(id) else {
+            return false;
+        };
+        draft.sending = false;
+        draft.error = Some(message);
+        true
+    }
+
+    /// 送り直した。直前のエラーの文を消す。
+    pub fn clear_error(&mut self, id: &AttentionId) -> bool {
+        self.find(id).is_some_and(|d| d.error.take().is_some())
+    }
+
+    /// 答え終えた。書きかけを捨てる。
+    pub fn forget(&mut self, id: &AttentionId) -> bool {
+        let before = self.0.len();
+        self.0.retain(|(other, _)| other != id);
+        self.0.len() < before
+    }
+}
+
+/// 案を選び、直してほしいことを添えて答える要求（修正して承認）。空の文では作らない（通常の承認に
+/// 変えない）。
+pub fn edited_request(
+    presentation: &DecisionPresentation,
+    option_key: &str,
+    edits: &str,
+    key: IdempotencyKey,
+) -> Option<ExplainedAnswerRequest> {
+    let edits = edits.trim();
+    if edits.is_empty() {
+        return None;
+    }
+    choice_request(
+        presentation,
+        &[option_key.to_owned()],
+        Some(edits.to_owned()),
+        key,
+    )
+}
+
 /// 選んだ案（キー）で答える要求。提示版の ID を付ける。キーが提示版にないときは作らない。
 pub fn choice_request(
     presentation: &DecisionPresentation,
@@ -170,8 +405,9 @@ pub fn dismiss_request(
 mod tests {
     use super::*;
     use deck_api::{
-        ApiError, AttentionAnswer, AttentionId, DecisionReasonCode, DecisionScope,
-        DecisionSnapshot, PresentedOption, ProjectId, RedactionRecord, Timestamp,
+        ApiError, AttentionAnswer, AttentionDisplay, AttentionKind, AttentionStatus,
+        DecisionReasonCode, DecisionScope, DecisionSnapshot, PresentedOption, ProjectId,
+        RedactionRecord, TimeoutDefault, Timestamp,
     };
 
     fn presentation() -> DecisionPresentation {
@@ -233,6 +469,7 @@ mod tests {
             kind: ApiErrorKind::Conflict,
             message: message.into(),
             hint: None,
+            approval_kind: None,
         })
     }
 
@@ -327,5 +564,212 @@ mod tests {
             "decision_not_enrolled: 対象ではない"
         )));
         assert!(!needs_re_presentation(&conflict("別の競合")));
+    }
+
+    /// 直せる判断待ち。`explained` は正式パックの印。
+    fn editable(can_edit: bool, explained: Option<bool>) -> AttentionItem {
+        AttentionItem {
+            id: AttentionId("a".into()),
+            kind: AttentionKind::Question,
+            status: AttentionStatus::Open,
+            ask: "今の問い".into(),
+            options: vec!["A案".into(), "B案".into()],
+            multi_select: false,
+            recommended: Some(0),
+            work: None,
+            session: None,
+            permission: None,
+            answer: None,
+            created_at: Timestamp::from_unix_secs(0).unwrap(),
+            resolved_at: None,
+            deadline: None,
+            on_timeout: TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            risk: None,
+            high_impact: None,
+            by_policy: None,
+            reversal: None,
+            display: Some(AttentionDisplay {
+                kind_label: "質問".into(),
+                title: "今の問い".into(),
+                recommendation: None,
+                permission_input: None,
+                answer_summary: None,
+                can_remember: false,
+                one_tap: true,
+                can_edit,
+                impact: None,
+                missing: Vec::new(),
+                explained,
+            }),
+        }
+    }
+
+    #[test]
+    fn approving_with_edits_is_offered_like_the_ordinary_panel() {
+        let view = view_of(&presentation());
+        assert!(offers_edit(&editable(true, Some(true)), &view));
+        // サービスが「直せる」と言わない質問、`display` のない前の版の応答では出さない。
+        assert!(!offers_edit(&editable(false, Some(true)), &view));
+        let mut old = editable(true, None);
+        old.display = None;
+        assert!(!offers_edit(&old, &view));
+        // 案がない・複数選択のときも、従来の欄と同じく出さない。
+        let mut none = view.clone();
+        none.options.clear();
+        assert!(!offers_edit(&editable(true, Some(true)), &none));
+        let mut many = view.clone();
+        many.multi_select = true;
+        assert!(!offers_edit(&editable(true, Some(true)), &many));
+        // 戻せないのに戻し方がない判断は、選んで進められない。
+        let mut stuck = editable(true, Some(true));
+        stuck.risk = Some(deck_api::RiskTier::Irreversible);
+        assert!(!offers_edit(&stuck, &view));
+    }
+
+    #[test]
+    fn an_approval_with_edits_carries_the_presented_version_the_option_and_the_edits() {
+        let key = || IdempotencyKey("k".into());
+        let request = edited_request(&presentation(), "opt-0", " 題を短く ", key()).unwrap();
+        assert_eq!(request.presentation_id, "pr-1");
+        let AttentionAnswer::Choice(choice) = request.answer.answer else {
+            panic!("choice")
+        };
+        assert_eq!(choice.indexes, vec![1]);
+        assert_eq!(choice.edits.as_deref(), Some("題を短く"));
+        // 直してほしいことがなければ送らない（通常の承認に変えない）。
+        assert!(edited_request(&presentation(), "opt-0", "  ", key()).is_none());
+        assert!(edited_request(&presentation(), "nope", "題を短く", key()).is_none());
+    }
+
+    #[test]
+    fn a_new_presentation_keeps_the_written_text_and_the_last_error() {
+        let id = AttentionId("a".into());
+        let mut drafts = Drafts::default();
+        let first = view_of(&presentation());
+        {
+            let d = drafts.edit(&id);
+            d.text = "書きかけ".into();
+            d.reason_text = "理由".into();
+            d.write_edits("題を短く".into(), &first);
+            d.toggle(&first.options[0], &first);
+            d.error = Some("提示が更新されました".into());
+        }
+        // 取り直した版でも、書いた文・選んだ案・エラーの文はそのまま。
+        let mut again = presentation();
+        again.presentation_id = "pr-2".into();
+        let second = view_of(&again);
+        drafts.read(&id, |d| {
+            assert_eq!(d.text, "書きかけ");
+            assert_eq!(d.reason_text, "理由");
+            assert_eq!(d.edits, "題を短く");
+            assert_eq!(d.error.as_deref(), Some("提示が更新されました"));
+            assert_eq!(d.selected_keys(&second), ["opt-1"]);
+            assert_eq!(d.edit_target(&second).unwrap().key, "opt-0");
+        });
+        // ほかの判断待ちには混ざらない。答え終えたら捨てる。
+        drafts.read(&AttentionId("b".into()), |d| {
+            assert_eq!(*d, Draft::default());
+        });
+        drafts.forget(&id);
+        drafts.read(&id, |d| assert_eq!(*d, Draft::default()));
+    }
+
+    #[test]
+    fn leaving_the_scope_hands_everything_written_to_the_ordinary_panel_until_it_is_answered() {
+        let id = AttentionId("a".into());
+        let mut drafts = Drafts::default();
+        assert_eq!(drafts.hand_over(&id), None);
+        assert!(!drafts.keep_text(&id, "x".into()));
+        let view = view_of(&presentation());
+        {
+            let d = drafts.edit(&id);
+            d.text = "書きかけ".into();
+            d.write_edits("題を短く".into(), &view);
+            d.reason_text = "費用が合わない".into();
+            d.error = Some("提示が更新されました".into());
+        }
+        let handed = "書きかけ\n\n題を短く\n\n費用が合わない";
+        assert_eq!(drafts.hand_over(&id).as_deref(), Some(handed));
+        // 印が届き直して従来の欄が作り直されても、同じ文とエラーが残る。書き足した文も残る。
+        assert_eq!(drafts.hand_over(&id).as_deref(), Some(handed));
+        let error = |drafts: &Drafts| drafts.read(&id, |d| d.error.clone());
+        assert_eq!(error(&drafts).as_deref(), Some("提示が更新されました"));
+        assert!(drafts.keep_text(&id, "書き足した".into()));
+        assert!(drafts.clear_error(&id));
+        assert_eq!(drafts.hand_over(&id).as_deref(), Some("書き足した"));
+        assert_eq!(error(&drafts), None);
+        // 答え終えたら残らない。
+        assert!(drafts.forget(&id));
+        assert_eq!(drafts.hand_over(&id), None);
+        // 案を選んで送っている間に外れても引き継ぐ（あとから分かった失敗を、従来の欄が出せるように）。
+        {
+            let d = drafts.edit(&id);
+            d.toggle(&view.options[0], &view);
+            d.sending = true;
+        }
+        assert_eq!(drafts.hand_over(&id).as_deref(), Some(""));
+        assert!(drafts.fail(&id, "届きませんでした".into()));
+        assert_eq!(error(&drafts).as_deref(), Some("届きませんでした"));
+        assert!(!drafts.read(&id, |d| d.sending));
+        // 替わった欄から答え終えたあとに前の失敗が届いても、書きかけを作り直さない。
+        assert!(drafts.forget(&id));
+        assert!(!drafts.fail(&id, "届きませんでした".into()));
+        assert_eq!(drafts.hand_over(&id), None);
+    }
+
+    #[test]
+    fn a_choice_whose_option_changed_must_be_picked_again() {
+        let first = view_of(&presentation());
+        let mut draft = Draft::default();
+        draft.toggle(&first.options[1], &first);
+        draft.write_edits("題を短く".into(), &first);
+        // 同じキーが別の案を指すようになった版では、選んだことにしない（書いた文は残す）。
+        let mut changed = presentation();
+        changed.snapshot.options[1].label = "C案".into();
+        let second = view_of(&changed);
+        assert!(draft.selected_keys(&second).is_empty());
+        assert_eq!(draft.edit_target(&second), None);
+        assert_eq!(draft.edits, "題を短く");
+        // 推奨だけが変わったときは、書いたときの案のまま。
+        let mut moved = presentation();
+        moved.snapshot.recommended_key = Some("opt-1".into());
+        assert_eq!(draft.edit_target(&view_of(&moved)).unwrap().key, "opt-0");
+        // まだ何も書いていなければ、新しい推奨に合わせる。
+        let fresh = Draft::default();
+        assert_eq!(fresh.edit_target(&view_of(&moved)).unwrap().key, "opt-1");
+    }
+
+    #[test]
+    fn toggling_replaces_a_single_choice_and_adds_to_a_multiple_one() {
+        let mut view = view_of(&presentation());
+        let (b, a) = (view.options[0].clone(), view.options[1].clone());
+        let mut draft = Draft::default();
+        draft.toggle(&b, &view);
+        draft.toggle(&a, &view);
+        assert_eq!(draft.selected_keys(&view), ["opt-0"]);
+        draft.toggle(&a, &view);
+        assert!(draft.selected_keys(&view).is_empty());
+        view.multi_select = true;
+        draft.toggle(&b, &view);
+        draft.toggle(&a, &view);
+        assert_eq!(draft.selected_keys(&view), ["opt-1", "opt-0"]);
+    }
+
+    #[test]
+    fn a_resend_reuses_its_key_only_for_the_same_content_and_version() {
+        let mut count = 0;
+        let mut new_key = || {
+            count += 1;
+            IdempotencyKey(format!("k{count}"))
+        };
+        let mut draft = Draft::default();
+        let first = draft.key_for("pr-1", "text:はい", &mut new_key);
+        assert_eq!(draft.key_for("pr-1", "text:はい", &mut new_key), first);
+        let other = draft.key_for("pr-1", "text:いいえ", &mut new_key);
+        assert_ne!(other, first);
+        assert_ne!(draft.key_for("pr-2", "text:いいえ", &mut new_key), other);
     }
 }

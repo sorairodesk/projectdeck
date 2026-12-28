@@ -20,7 +20,7 @@ async fn cloud_request(
         .unwrap()
 }
 
-async fn cloud_tool(
+pub(crate) async fn cloud_tool(
     app: &Router,
     token: &str,
     name: &str,
@@ -1314,6 +1314,7 @@ async fn cloud_asks_carry_a_deadline_and_a_premise_and_replace_only_their_own() 
         serde_json::json!({
             "track": track, "question": "この PR を merge しますか", "options": ["はい", "いいえ"],
             "recommended": 0, "deadline_minutes": 30, "on_timeout": "proceed", "premise": premise,
+            "high_impact": false, "reversibility": "instant",
         })
     };
     let first = ask(question(&tracks[0], "pr/1=aaa")).await;
@@ -1466,19 +1467,25 @@ async fn at_night_a_cloud_ask_marked_reversible_is_answered_and_marked_by_overni
         .put(&format!("/v2/cloud/tracks/{id}"), &serde_json::json!({}))
         .await;
     assert_eq!(marked.status(), StatusCode::OK);
-    let ask = async |question: &str, reversible: Option<bool>| {
+    let ask = async |question: &str, reversible: Option<bool>, high_impact: Option<bool>| {
         let mut arguments = serde_json::json!({
             "track": id, "question": question, "options": ["A", "B"], "recommended": 1,
         });
         if let Some(reversible) = reversible {
             arguments["reversible"] = reversible.into();
         }
+        if let Some(high_impact) = high_impact {
+            arguments["high_impact"] = high_impact.into();
+        }
         let (failed, asked) = cloud_tool(&app, &token, "ask_user", arguments).await;
         assert!(!failed, "{asked}");
         asked["attention"].clone()
     };
-    let yes = ask("書き方はどちら", Some(true)).await;
-    let no = ask("公開はどちら", None).await;
+    let yes = ask("書き方はどちら", Some(true), Some(false)).await;
+    let no = ask("公開はどちら", None, None).await;
+    // 戻せても、main・費用・権限・公開にかかわるもの、かかわるか書いていないものは待たせる（#829）。
+    let unknown = ask("main に入れるか", Some(true), None).await;
+    let high = ask("本番に出すか", Some(true), Some(true)).await;
 
     let on = SetOvernightRequest {
         on: true,
@@ -1506,9 +1513,11 @@ async fn at_night_a_cloud_ask_marked_reversible_is_answered_and_marked_by_overni
     assert_eq!(decided["status"], "answered", "{decided}");
     assert_eq!(decided["answer"]["chosen"], serde_json::json!(["B"]));
     assert_eq!(decided["by_overnight"], true);
-    let waits = find(&no);
-    assert_eq!(waits["status"], "open", "{waits}");
-    assert_eq!(waits["by_overnight"], false);
+    for waits in [&no, &unknown, &high] {
+        let waits = find(waits);
+        assert_eq!(waits["status"], "open", "{waits}");
+        assert_eq!(waits["by_overnight"], false);
+    }
 
     // #268：クラウドのエージェントも戻し方を付けて出せ、欠けていれば断られる。
     let (failed, refused) = cloud_tool(

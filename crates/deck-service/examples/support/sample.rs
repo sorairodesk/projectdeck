@@ -1,11 +1,17 @@
 //! 見本のサーバー（`dev_server --sample`）が返す、作った企画と作業。README のスクリーンショットと、
 //! 画面の確かめに使う。名前・リポジトリ・番号はすべて作りもので、実在の企画とは関係ない。
 
+use std::sync::Arc;
+
+use deck_agent::fake::FakePrReviewer;
 use deck_api::{
     AgentSession, CiState, Column, DeckEvent, IdempotencyKey, IssueNumber, PrRef, PrState,
     Priority, ProjectId, ProjectSummary, RepoRef, Tag, Timestamp, UpdateTrackRequest, WorkRef,
     WorkSummary,
 };
+use deck_service::{MergeQueue, QueueRepo, ReleaseDesk, SystemDeployer};
+use deck_sources::ReleaseMaterial;
+use deck_sources::fake::{FakeMergeQueueGitHub, FakeRelease};
 
 /// 見本の企画の名前と、その作業（列・題・優先度・PR）。
 struct SampleProject {
@@ -317,6 +323,9 @@ pub fn seed_events(now: Timestamp) -> Result<Vec<DeckEvent>, serde_json::Error> 
             "created_at": now,
             "deadline": deadline,
             "on_timeout": "proceed",
+            "risk": "reversible_write",
+            "reversal": { "reversibility": "instant" },
+            "high_impact": false,
         }),
         // 似た判断待ちの組（#270、#718）。2つのエージェントが、同じことを別の言い方で聞いている。選択肢が同じで、
         // 問いもよく似ているので、判断待ちの画面で「似た判断待ち」の組になる。上の並べ替えの問いとは組にならない。
@@ -355,3 +364,86 @@ pub fn seed_events(now: Timestamp) -> Result<Vec<DeckEvent>, serde_json::Error> 
     }
     Ok(events)
 }
+
+/// main へ入れる前の材料（#252）を、作りものの中身で試せるようにする。GitHub も Python も呼ばない。
+pub fn enable_releases(
+    service: &deck_service::Service,
+    data_dir: &std::path::Path,
+) -> Result<(), String> {
+    let project = PROJECTS.first().ok_or("見本の企画がない")?;
+    let repos = vec![QueueRepo {
+        project: ProjectId(project.id.into()),
+        repo: RepoRef {
+            owner: OWNER.into(),
+            name: project.repo.into(),
+        },
+        base: "develop".into(),
+        label: "queue".into(),
+        dot_enqueue_auto: false,
+        auto_enqueue: false,
+        agent_review: false,
+        review_drafts: false,
+        review_parallel: 1,
+        catch_up: false,
+        dependency_labels: false,
+    }];
+    service.enable_merge_queue(MergeQueue::new(
+        repos,
+        Arc::new(FakeMergeQueueGitHub::default()),
+        Arc::new(SystemDeployer),
+        Arc::new(FakePrReviewer::default()),
+    ))?;
+    let github = FakeRelease::default();
+    {
+        let mut state = github.state();
+        state.heads.insert("main".into(), "1a2b3c4d5e6f".into());
+        state.material = Some(ReleaseMaterial {
+            base_sha: "1a2b3c4d5e6f".into(),
+            head_sha: "9f8e7d6c5b4a".into(),
+            commits: 3,
+            prs: 3,
+            to_check: 1,
+            unsure: 1,
+            unread: 0,
+            checks: Some(
+                [("format", "success"), ("test", "success")]
+                    .map(|(n, r)| (n.into(), r.into()))
+                    .into(),
+            ),
+            markdown: SAMPLE_MATERIAL.into(),
+            pr_body: SAMPLE_MATERIAL.into(),
+        });
+    }
+    service.enable_releases(ReleaseDesk::open(Arc::new(github), data_dir))
+}
+
+const SAMPLE_MATERIAL: &str = "# main に入れる前の材料（見本）
+
+- 入れる先：`main`（`1a2b3c4`）
+- 入れるもの：`develop`（`9f8e7d6`）
+- main にまだないコミット：3 件（PR 3 件、番号のないコミット 0 件）
+
+## 確かめること
+
+### 検査
+
+- `test`（必須）：成功
+- `format`（必須）：成功
+
+### 本文に「確かめていない」「main の前に」などと書いた PR
+
+- #21 feat: 並べ替えを足す
+
+  > - 実機：main の前に、スマホで並べ替えを見る
+
+## 変更履歴の下書き
+
+### 足したこと（1 件）
+
+- #21 feat: 並べ替えを足す
+
+### 直したこと（2 件）
+
+- #22 fix: 長い名前で崩れる
+- #23 fix: 読み込みが2回走る
+";

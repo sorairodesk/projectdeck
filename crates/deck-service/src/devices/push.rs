@@ -513,6 +513,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -582,6 +583,7 @@ mod tests {
         let mut proceed = item();
         proceed.on_timeout = deck_api::TimeoutDefault::Proceed;
         proceed.recommended = Some(0);
+        proceed.high_impact = Some(false);
         let detailed = Ntfy::with_runner(settings(true), Arc::new(Recorder::default()))
             .deadline_message(&proceed, 100 * 60 + 1);
         assert_eq!(

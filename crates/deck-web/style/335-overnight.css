@@ -1,4 +1,4 @@
-/* おやすみモード（view/overnight.rs、#412）：上のバーの月のボタンと欄、ON の間の帯 */
+/* おやすみモード（view/overnight.rs、#412）：上のバーの月のボタンと欄（朝のまとめを含む）、ON の間の帯 */
 .overnight-host { position: relative; display: inline-flex; }
 .overnight-panel {
   position: absolute;
@@ -6,6 +6,8 @@
   top: calc(100% + var(--space-3));
   right: 0;
   width: min(22rem, calc(100vw - 2 * var(--space-5)));
+  max-height: calc(100dvh - 5rem);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
@@ -16,15 +18,33 @@
   border-radius: var(--radius-card);
   box-shadow: var(--shadow-glass);
 }
+/* 上のバーの補助の文字は折り返さない（010-base.css の .top-end .weak）ので、欄の中では戻す */
+.overnight-panel .weak { white-space: normal; }
 .overnight-title { margin: 0; font-size: inherit; color: var(--ink); }
 .overnight-about, .overnight-when, .overnight-state { margin: 0; font-size: var(--text-sm); }
 .overnight-state { color: var(--accent-ink); }
 .overnight-clock { display: flex; align-items: center; gap: var(--space-4); }
 .overnight-clock input { min-height: var(--size-control); }
 .overnight-panel .actions { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+/* 朝のまとめ：欄の下の段。開くと欄を広げ、長い夜は欄ごとスクロールする */
+.overnight-panel:has(.overnight-summary) { width: min(32rem, calc(100vw - 2 * var(--space-5))); }
+.overnight-morning { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-4); padding-top: var(--space-4); border-top: var(--border-hair) solid var(--line); }
+.overnight-summary { display: flex; flex-direction: column; gap: var(--space-5); width: 100%; min-width: 0; }
+.overnight-summary > .notice { margin: 0; }
+.overnight-section { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.overnight-section-title { margin: 0; font-size: var(--text-sm); color: var(--ink-muted); }
+.overnight-rows { display: flex; flex-direction: column; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.overnight-row { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
+.overnight-meta, .overnight-note { margin: 0; font-size: var(--text-sm); }
+.overnight-note { display: flex; gap: var(--space-3); color: var(--ink); }
+.overnight-note-name { flex: none; min-width: 4em; color: var(--ink-muted); }
 .overnight-band { display: flex; align-items: center; gap: var(--space-4); color: var(--accent-ink); background: var(--accent-fill); }
 .overnight-band-icon { flex: none; display: inline-flex; }
 @media (pointer: coarse), (max-width: 759px) {
   .overnight-panel { position: fixed; top: var(--space-6); right: var(--space-5); left: var(--space-5); width: auto; }
-  .overnight-clock input, .overnight-panel .actions button { min-height: var(--size-touch); }
+  /* 下のタブ（260-glass.css）に隠れない高さまで */
+  .overnight-panel { max-height: calc(100dvh - var(--size-icon-lg) - var(--space-6) * 4 - env(safe-area-inset-bottom)); }
+  .overnight-panel:has(.overnight-summary) { width: auto; }
+  .overnight-clock input, .overnight-panel .actions button, .overnight-morning-toggle { min-height: var(--size-touch); }
+  a.overnight-ask { display: flex; align-items: center; min-height: var(--size-touch); }
 }

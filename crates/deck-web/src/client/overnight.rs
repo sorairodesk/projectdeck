@@ -1,4 +1,6 @@
-use deck_api::{OvernightMode, SetOvernightRequest, SettingsRoute, Timestamp};
+use deck_api::{
+    ApiErrorKind, OvernightMode, OvernightSummary, SetOvernightRequest, SettingsRoute, Timestamp,
+};
 
 use super::{ClientError, json_call, json_text};
 
@@ -15,4 +17,13 @@ pub async fn set_overnight(until: Option<Timestamp>) -> Result<OvernightMode, Cl
         until,
     })?;
     json_call("POST", SettingsRoute::SetOvernight.path(), Some(body)).await
+}
+
+/// 最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。まだ一度も夜が終わっていなければ `None`。
+pub async fn fetch_overnight_summary() -> Result<Option<OvernightSummary>, ClientError> {
+    match json_call("GET", SettingsRoute::GetOvernightSummary.path(), None).await {
+        Ok(summary) => Ok(Some(summary)),
+        Err(ClientError::Api(error)) if error.kind == ApiErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }

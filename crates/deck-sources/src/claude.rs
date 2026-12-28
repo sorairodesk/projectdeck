@@ -158,6 +158,7 @@ impl<R: CommandRunner> ClaudeAgentsSource<R> {
                 last_message_preview: None,
                 started_at: None,
                 restart_handling: None,
+                paused_for_update: None,
             };
             sessions.insert(row.session_id, session);
         }

@@ -9,6 +9,7 @@ use deck_api::{
 };
 
 use crate::mcp_calls::{SERVERS, server_key, server_label};
+use crate::sort::SmallSort;
 
 /// 道具ごとの上書き。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +91,7 @@ pub fn set_kind(scopes: &mut McpScopes, server: McpCallServer, kind: McpToolKind
     if on {
         scope.allow.push(kind);
     }
-    scope.allow.sort();
+    scope.allow.small_sort();
 }
 
 /// 窓口の企画を「,」か空白で区切った文から決める。空ならどの企画でも。

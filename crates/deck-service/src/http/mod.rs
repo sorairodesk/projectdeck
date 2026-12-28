@@ -37,29 +37,43 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 
 use crate::limits::{BodyError, JSON_BODY_MAX, announced_length, read_limited, shown_limit};
 use crate::media::{Format, too_large};
-use crate::service::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, media_error, url_origin};
+use crate::service::{
+    HeldWorkColumns, NOTE_ISSUE_NO_TARGET, hide_delivery_error, media_error, url_origin,
+};
 use crate::{Intervals, Service, Subscription, view, web};
 
 mod attention;
+mod attention_feedback;
+mod attention_groups;
 mod auth;
+mod bot_control;
 mod calibration_stats;
 mod decision_explanation;
 mod devices;
 mod dot;
 mod export;
+mod external_prs;
+mod icon_suggest;
+mod idea_judgments;
 mod ideas;
 mod mcp_scopes;
 mod measurement;
 mod merge_queue;
+mod person;
+mod preview;
 mod projects;
+mod release_candidates;
 mod reports;
 mod run_tally;
+mod schedules;
 mod search_log;
 mod sessions;
 mod settings;
 mod state;
+mod terminals;
 mod threads;
 mod time_use;
+mod track_places;
 mod track_provenance;
 mod tracks;
 mod ui_pick;
@@ -100,11 +114,13 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         };
         let handler = move |State(service): State<Arc<Service>>,
                             mod_origin_only: Option<Extension<auth::ModOriginOnly>>,
+                            authenticated: Option<Extension<auth::Authenticated>>,
                             params: RawPathParams,
                             uri: Uri,
                             headers: HeaderMap,
                             body: Body| async move {
             let mod_origin_only = mod_origin_only.is_some();
+            let authenticated = authenticated.map(|Extension(principal)| principal);
             let params: Vec<String> = params.iter().map(|(_, v)| v.to_string()).collect();
             if route == Route::State(StateRoute::StreamEvents) {
                 return state::stream_events(service, &uri, &headers)
@@ -150,6 +166,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                     headers: &headers,
                     payload: &body,
                     mod_origin_only,
+                    authenticated: authenticated.as_ref(),
                 };
                 dispatch(&service, route, &req)
             })
@@ -159,6 +176,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                     hint: None,
                     kind: ApiErrorKind::Internal,
                     message: error.to_string(),
+                    approval_kind: None,
                 })
             })
             .unwrap_or_else(|error| error_response(shown_error(error, mod_origin_only)))
@@ -174,15 +192,24 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(merge_queue::review_score_routes())
         .merge(search_log::routes())
         .merge(measurement::routes())
+        .merge(idea_judgments::routes())
+        .merge(release_candidates::routes())
+        .merge(schedules::routes())
         .merge(export::routes())
+        .merge(external_prs::routes())
+        .merge(icon_suggest::routes())
         .merge(decision_explanation::routes())
         .merge(mcp_usage_routes())
         .merge(mcp_scopes::routes())
         .merge(attention_stats_routes())
+        .merge(attention_feedback::routes())
         .merge(renotify_log_routes())
         .merge(run_tally::routes())
         .merge(calibration_stats::routes())
         .merge(track_provenance::routes())
+        .merge(preview::routes())
+        .merge(terminals::routes())
+        .merge(track_places::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
@@ -207,6 +234,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                         hint: None,
                         kind: ApiErrorKind::NotFound,
                         message: "そのパスはない".into(),
+                        approval_kind: None,
                     })
                 })
             }
@@ -236,6 +264,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         ))
         .layer(middleware::from_fn_with_state(service.clone(), check_host))
         .layer(middleware::from_fn_with_state(service.clone(), add_rev))
+        .layer(middleware::from_fn(isolate))
         // SSE と画像は既定の条件で圧縮の対象から外れる。動画も外す（範囲の指定が使えなくなる）。
         .layer(
             CompressionLayer::new()
@@ -251,6 +280,9 @@ pub async fn serve(service: Arc<Service>, listener: TcpListener) -> std::io::Res
 
 /// ホストごとの空きを測り直す間隔。
 const HOST_CAPACITY_EVERY: Duration = Duration::from_secs(60);
+
+/// 保存先を古い版で開けない理由と、過去の起動を見直す間隔。
+const BOT_REVIEW_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// 出来事の取り出し、`freshness` の判定、取得元の定期取得を始める。
 /// 取得が遅くてもほかが止まらないように、別々の task にする。
@@ -279,6 +311,15 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             s.pump_runtime();
             Ok(())
         }),
+        // 停止の進行（#773）：Pausing の確認対象を実測し、そろえば Paused に確定する。Running では何もしない。
+        repeat(service.clone(), every.runtime, |s| {
+            if let Err(error) = s.bot_drive() {
+                eprintln!("deck-service: bot 停止の進行に失敗した: {}", error.message);
+            }
+            Ok(())
+        }),
+        // 過去の起動の観測と、時間がたつとなくなる理由での `min_reader` の計算し直し（#773）。
+        repeat(service.clone(), BOT_REVIEW_EVERY, Service::bot_hourly),
         repeat(service.clone(), every.freshness, Service::refresh_freshness),
         repeat(service.clone(), every.agents, Service::poll_agents),
         repeat(service.clone(), every.owned, Service::observe_owned),
@@ -288,11 +329,10 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         }),
         repeat(service.clone(), every.outbox, Service::send_board_moves),
         // 前の Track が終わった Track の自動の開始。merge は取得で知るので、取得より短い間隔で見る。
-        repeat(
-            service.clone(),
-            every.coordinators,
-            Service::start_ready_tracks,
-        ),
+        repeat(service.clone(), every.coordinators, |s| {
+            s.measure_before_first_start();
+            s.start_ready_tracks()
+        }),
         repeat(
             service.clone(),
             every.coordinators,
@@ -303,6 +343,12 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             service.clone(),
             every.coordinators,
             Service::notify_todo_tracks,
+        ),
+        // PR が merge されたまま Done に入らない Track を dot に知らせる（#808）。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_leftover_tracks,
         ),
         // 開発の止まりを見張る（5分おき。中で間隔を数える）。
         repeat(service.clone(), every.coordinators, Service::watch_stalls),
@@ -348,6 +394,29 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             Ok(())
         }),
     ];
+    // 決めた時刻に Track を作る（#843）。確かめのコマンドを待つスレッドが `Arc` を持つので、`repeat` は使えない。
+    tasks.push(tokio::spawn({
+        let service = service.clone();
+        async move {
+            let mut ticks = interval(every.coordinators);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let service = service.clone();
+                match spawn_blocking(move || service.tick_schedules()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("deck-service: 予定の処理に失敗した: {error}"),
+                    Err(error) => eprintln!("deck-service: 予定の処理が異常終了した: {error}"),
+                }
+            }
+        }
+    }));
+    // 予定のために読むブランチの CI。`gh` を待つので、上の予定の処理とは分ける。中で間隔をあける。
+    tasks.push(repeat(
+        service.clone(),
+        every.coordinators,
+        Service::read_branch_ci,
+    ));
     // 作業セッションが書いている PR の CI。全件の取得より短い間隔で、その PR だけを読む。
     if let Some(period) = every.work_prs {
         tasks.push(repeat(service, period, Service::poll_work_prs));
@@ -364,12 +433,13 @@ async fn check_host(State(service): State<Arc<Service>>, request: Request, next:
             hint: None,
             kind: ApiErrorKind::Forbidden,
             message: "この Host では受けない".into(),
+            approval_kind: None,
         }),
         _ => next.run(request).await,
     }
 }
 
-fn host_allowed(host: &HeaderValue, names: &[String]) -> bool {
+pub(crate) fn host_allowed(host: &HeaderValue, names: &[String]) -> bool {
     let Ok(host) = host.to_str() else {
         return false;
     };
@@ -440,6 +510,7 @@ fn shown_error(error: ApiError, mod_origin_only: bool) -> ApiError {
         hint: None,
         kind: error.kind,
         message: message.into(),
+        approval_kind: None,
     }
 }
 
@@ -529,6 +600,7 @@ fn other_site() -> ApiError {
         hint: None,
         kind: ApiErrorKind::Forbidden,
         message: "別のサイトからの書き込みは受けない".into(),
+        approval_kind: None,
     }
 }
 
@@ -579,7 +651,7 @@ async fn check_write_content_type(request: Request, next: Next) -> Response {
 }
 
 /// `Origin` がない（ブラウザでないクライアント）か、`Host` と一致する。
-fn origin_allowed(headers: &HeaderMap) -> bool {
+pub(crate) fn origin_allowed(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -589,6 +661,28 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
         .ok()
         .and_then(|origin| origin.split_once("://"))
         .is_some_and(|(_, authority)| Some(authority) == host)
+}
+
+/// 同じ host のほかのポートのページ（作っているアプリのプレビューなど）から守る見出しを付ける。ポートが
+/// 違っても同じサイトなので、枠に入れた Deck には Cookie が届き、利用者に押し間違えさせられる。`/v2` の
+/// 応答（画像など）も、ほかのページに読み込ませない。もう付いているものは変えない。
+async fn isolate(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let api = path == API_PREFIX || path.starts_with(&format!("{API_PREFIX}/"));
+    let mut response = next.run(request).await;
+    let (name, value) = if api {
+        (
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            "same-origin",
+        )
+    } else {
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'self'")
+    };
+    response
+        .headers_mut()
+        .entry(name)
+        .or_insert(HeaderValue::from_static(value));
+    response
 }
 
 /// すべての応答に版番号を付ける。本文の版番号を持つ応答は、自分で付けた値を残す。
@@ -612,6 +706,7 @@ fn invalid(message: String) -> ApiError {
         hint: None,
         kind: ApiErrorKind::Invalid,
         message,
+        approval_kind: None,
     }
 }
 
@@ -620,6 +715,7 @@ fn internal(message: String) -> ApiError {
         hint: None,
         kind: ApiErrorKind::Internal,
         message,
+        approval_kind: None,
     }
 }
 
@@ -885,6 +981,9 @@ fn drain_routes() -> Router<Arc<Service>> {
     #[serde(deny_unknown_fields)]
     struct DrainRequest {
         secs: u32,
+        /// 動いている作業を、操作の切れ目で一時停止する。返事の `can_pause` が真の版だけが受ける。
+        #[serde(default)]
+        pause: bool,
     }
     async fn status(State(service): State<Arc<Service>>) -> Response {
         blocking(service, |s| json(s.drain_status()?)).await
@@ -904,7 +1003,7 @@ fn drain_routes() -> Router<Arc<Service>> {
         };
         blocking(service, move |s| {
             let request: DrainRequest = body(&headers, &payload)?;
-            json(s.start_drain(request.secs)?)
+            json(s.start_drain(request.secs, request.pause)?)
         })
         .await
     }
@@ -930,6 +1029,7 @@ async fn blocking(
                 hint: None,
                 kind: ApiErrorKind::Internal,
                 message: error.to_string(),
+                approval_kind: None,
             })
         })
         .unwrap_or_else(error_response)
@@ -1032,6 +1132,8 @@ struct Req<'a> {
     /// トークンなしで、mod のオリジンだからと通した要求（[`auth::ModOriginOnly`]）。応答で
     /// 内部の文を見せない。
     mod_origin_only: bool,
+    /// トークンか Tailscale の利用者の見出しで認証できた要求（[`auth::Authenticated`]）。
+    authenticated: Option<&'a auth::Authenticated>,
 }
 
 fn dispatch(service: &Arc<Service>, route: Route, req: &Req) -> Result<Response, ApiError> {
@@ -1051,6 +1153,7 @@ fn dispatch(service: &Arc<Service>, route: Route, req: &Req) -> Result<Response,
         Route::Devices(route) => devices::dispatch(service, route, &req),
         Route::MergeQueue(route) => merge_queue::dispatch(service, route, &req),
         Route::Vault(route) => vault::dispatch(service, route, &req),
+        Route::BotControl(route) => bot_control::dispatch(service, route, &req),
     }
 }
 
@@ -1210,6 +1313,7 @@ fn file_response(
             hint: None,
             kind: ApiErrorKind::NotFound,
             message: "報告のファイルがない".into(),
+            approval_kind: None,
         },
         _ => internal(format!("ファイルを読めない: {error}")),
     })?;

@@ -24,6 +24,7 @@ async fn a_users_answer_leaves_one_pack_and_other_closes_leave_none() {
             edits: None,
         }),
         idempotency_key: key("ok"),
+        approval: None,
     };
     let answered: AttentionItem = read(h.post("/v2/attention/d/answer", &request).await).await;
     assert_eq!(answered.status, AttentionStatus::Answered);

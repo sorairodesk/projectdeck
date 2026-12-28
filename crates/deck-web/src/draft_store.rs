@@ -9,6 +9,7 @@
 //! 開いても下書きは分かれる。iOS の Safari はしばらく開かないサイトの保存を消すことがあるので、
 //! 長く残すためのものではない。
 
+use crate::sort::SmallSort;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -169,7 +170,7 @@ pub fn to_evict(
     };
     total += live.iter().map(|(_, _, units)| units).sum::<usize>();
     // 古いものから並べる。
-    live.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    live.small_sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
     let mut left = live.len();
     for (name, _, units) in live {
         if left <= room && total <= MAX_TOTAL_UNITS && freed >= free {

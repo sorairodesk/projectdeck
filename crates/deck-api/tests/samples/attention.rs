@@ -1,5 +1,8 @@
 //! attention の見本。値はすべて架空。
 
+use deck_api::attention_groups::{
+    AnswerConflict, AnswerConflictState, AttentionGroupLog, GroupAnswer, RecordGroupAnswerRequest,
+};
 use deck_api::*;
 use serde_json::Value;
 
@@ -77,6 +80,7 @@ pub fn cases() -> Vec<Case> {
                     edited_risk: None,
                 }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-answer-0001".into()),
+                approval: None,
             },
         ),
         case(
@@ -86,6 +90,7 @@ pub fn cases() -> Vec<Case> {
                     message: "Cargo.toml は統括が直す".into(),
                 }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-answer-0002".into()),
+                approval: None,
             },
         ),
         case(
@@ -95,6 +100,7 @@ pub fn cases() -> Vec<Case> {
                     text: "develop に向けてください".into(),
                 }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-answer-0003".into()),
+                approval: None,
             },
         ),
         case(
@@ -102,6 +108,7 @@ pub fn cases() -> Vec<Case> {
             AnswerRequest {
                 answer: AttentionAnswer::Dismiss(DismissAnswer { reason: None }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-answer-0004".into()),
+                approval: None,
             },
         ),
         case(
@@ -112,6 +119,7 @@ pub fn cases() -> Vec<Case> {
                     edits: Some("題は「12月の変更」にする".into()),
                 }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-answer-0005".into()),
+                approval: None,
             },
         ),
         case(
@@ -125,7 +133,32 @@ pub fn cases() -> Vec<Case> {
                     edited_risk: None,
                 }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-answer-0006".into()),
+                approval: None,
             },
+        ),
+        case(
+            "answer_request_approval",
+            AnswerRequest {
+                answer: AttentionAnswer::Allow(AllowAnswer {
+                    remember: false,
+                    edited_input: None,
+                    edited_risk: None,
+                }),
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0007".into()),
+                approval: Some(ApprovalRef {
+                    generation: "4f0c2a7e-1111-4222-8333-944455556666".into(),
+                    fingerprint: "sha256:0f1e2d3c".into(),
+                    choice: ApprovalChoice::AllowOnce,
+                }),
+            },
+        ),
+        case("attention_item_approval_open", approval(None)),
+        case(
+            "attention_item_approval_not_sent",
+            approval(Some(ApprovalDelivery {
+                state: delivery_states::NOT_SENT.into(),
+                reason: Some("entry_error:stale_generation".into()),
+            })),
         ),
         case("attention_item_decision", decision_attention()),
         case("attention_item_editable_permission", editable_permission()),
@@ -160,7 +193,51 @@ pub fn cases() -> Vec<Case> {
                 items: vec![decision_attention()],
             },
         ),
+        case(
+            "record_group_answer_request",
+            RecordGroupAnswerRequest {
+                idempotency_key: IdempotencyKey("9b2d6c1e-group-0001".into()),
+                first: AttentionId("dot-ask:project-p:1".into()),
+                sent: vec![AttentionId("dot-ask:project-p:2".into())],
+                failed: Vec::new(),
+                skipped: vec![AttentionId("dot-ask:project-p:3".into())],
+                excluded: vec![AttentionId("dot-ask:project-p:4".into())],
+            },
+        ),
+        case("group_answer", group_answer()),
+        case(
+            "attention_group_log",
+            AttentionGroupLog {
+                answers: vec![group_answer()],
+                conflicts: vec![AnswerConflict {
+                    found_at: at(NOW),
+                    state: AnswerConflictState::KeepLater,
+                    attention: Some(AttentionId("answer-conflict:dot-ask:project-p:6".into())),
+                    project: Some(ProjectId("p".into())),
+                    earlier: vec![AttentionId("dot-ask:project-p:5".into())],
+                    later: vec![AttentionId("dot-ask:project-p:6".into())],
+                    others: vec![AttentionId("dot-ask:project-p:7".into())],
+                    after: vec![AttentionId("dot-ask:project-p:8".into())],
+                }],
+            },
+        ),
     ]
+}
+
+/// 組にまとめて送った答え1回の記録。
+fn group_answer() -> GroupAnswer {
+    GroupAnswer {
+        recorded_at: at(NOW),
+        first: AttentionId("dot-ask:project-p:1".into()),
+        answer: AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: None,
+        }),
+        sent: vec![AttentionId("dot-ask:project-p:2".into())],
+        failed: Vec::new(),
+        skipped: vec![AttentionId("dot-ask:project-p:3".into())],
+        excluded: vec![AttentionId("dot-ask:project-p:4".into())],
+    }
 }
 
 pub fn root_schemas() -> Vec<(String, Value)> {
@@ -170,6 +247,9 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<SeenRequest>(),
         schema::<AttentionSeen>(),
         schema::<ResolvedAttentionList>(),
+        schema::<RecordGroupAnswerRequest>(),
+        schema::<GroupAnswer>(),
+        schema::<AttentionGroupLog>(),
         schema::<AttentionStats>(),
         schema::<ReversalPlan>(),
         schema::<MeasurementContract>(),
@@ -314,6 +394,7 @@ fn stats() -> AttentionStats {
             answered_today: 7,
             day_start: at("2026-11-30T15:00:00Z"),
         }),
+        material: None,
     }
 }
 
@@ -332,6 +413,36 @@ fn incomplete_packet() -> AttentionItem {
         display.missing = vec![PacketGap::Recommendation, PacketGap::Premise];
         // 正式パックの対象（#246）の質問の見本。
         display.explained = Some(true);
+    }
+    item
+}
+
+/// 版を確かめて答える権限の確認（#90）。`delivery` があれば、答えたあと。
+fn approval(delivery: Option<ApprovalDelivery>) -> AttentionItem {
+    let mut item = permission_attention();
+    item.risk = None;
+    if delivery.is_some() {
+        item.status = AttentionStatus::Answered;
+        item.answer = Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: None,
+            edited_risk: None,
+        }));
+        item.resolved_at = Some(at("2026-12-01T09:31:00Z"));
+    }
+    if let Some(display) = item.display.as_mut() {
+        display.can_remember = false;
+    }
+    if let Some(permission) = item.permission.as_mut() {
+        permission.approval = Some(ApprovalOffer {
+            generation: "4f0c2a7e-1111-4222-8333-944455556666".into(),
+            fingerprint: "sha256:0f1e2d3c".into(),
+            choices: vec![
+                ApprovalChoice::AllowOnce.name().into(),
+                ApprovalChoice::Deny.name().into(),
+            ],
+            delivery,
+        });
     }
     item
 }

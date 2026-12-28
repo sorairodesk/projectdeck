@@ -2,6 +2,7 @@
 
 pub mod ask;
 
+use crate::sort::SmallSort;
 use deck_api::{AttentionItem, CoordinatorDetail, SessionId};
 
 /// 会話を読むセッションの数の上限。dot は定期整理でセッションを替えるので、新しい順にこの数だけ読む。
@@ -10,7 +11,7 @@ pub const SESSIONS: usize = 3;
 /// dot の会話が入っているセッションを、古い順に返す。今のセッションは必ず末尾に含める。
 pub fn sessions(detail: &CoordinatorDetail) -> Vec<SessionId> {
     let mut history: Vec<_> = detail.sessions.iter().collect();
-    history.sort_by_key(|s| s.generation);
+    history.small_sort_by_key(|s| s.generation);
     let mut ids: Vec<SessionId> = history.iter().map(|s| s.session.clone()).collect();
     if let Some(current) = &detail.coordinator.session {
         ids.retain(|id| id != current);
@@ -36,7 +37,7 @@ pub fn asks(
         .filter(|item| item.session.as_ref().is_some_and(ours))
         .cloned()
         .collect();
-    items.sort_by_key(|item| item.created_at);
+    items.small_sort_by_key(|item| item.created_at);
     items
 }
 
@@ -114,6 +115,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

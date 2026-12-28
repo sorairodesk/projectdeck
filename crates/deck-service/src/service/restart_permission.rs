@@ -17,8 +17,12 @@
 //! いないと判断待ちが出ないまま止まっていた。dot がその作業に送って起き直したら、上のとおり判断待ちは
 //! 失効で閉じる。
 //!
+//! 作業が終わったとき、別のセッションが続けたとき、7日答えがないときは、定期整理が閉じる
+//! （`attention_stale.rs`）。
+//!
 //! 判断待ちの ID は `restart-perm:<前の確認の ID>` にする。
 
+use super::bot_send::BotSent;
 use super::*;
 
 const PREFIX: &str = "restart-perm:";
@@ -96,6 +100,7 @@ pub(super) fn reissued(old: &AttentionItem, now: Timestamp) -> AttentionItem {
         replaces: Some(old.id.clone()),
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -103,7 +108,7 @@ pub(super) fn reissued(old: &AttentionItem, now: Timestamp) -> AttentionItem {
 }
 
 /// 再開を選んだときに、起こし直したセッションへ送る文。
-fn resume_text(item: &AttentionItem, by_overnight: bool) -> String {
+fn resume_text(item: &AttentionItem, by_overnight: bool, via: &str) -> String {
     let stopped = item
         .ask
         .lines()
@@ -115,9 +120,23 @@ fn resume_text(item: &AttentionItem, by_overnight: bool) -> String {
     };
     format!(
         "［Deck からの自動の知らせ］Deck のサービスの再起動で、権限の確認（{stopped}）に答えられないまま\
-         前のターンが止まりました。{who}、同じ会話を再開しています。途中までの作業を\
+         前のターンが止まりました。{who}{via}、同じ会話を再開しています。途中までの作業を\
          確かめてから続けてください。同じ操作が要るなら、もう一度行えば確認が出ます。"
     )
+}
+
+/// 答えて閉じた `item` を、もう一度開くときの形。
+fn again_open(item: &AttentionItem, now: Timestamp) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId(format!("{}~{:x}", item.id.0, now.unix_secs())),
+        status: AttentionStatus::Open,
+        answer: None,
+        resolved_at: None,
+        resolution: None,
+        display: None,
+        created_at: now,
+        ..item.clone()
+    }
 }
 
 impl Service {
@@ -148,19 +167,29 @@ impl Service {
     /// プロセスを閉じると確認は理由なしで取り下がり、次の起動で出し直せなくなるので、閉じる前に呼ぶ。
     pub(super) fn supersede_permissions_on_stop(&self, held: &[SessionId]) {
         let now = self.clock.now();
+        // bot 一時停止（#773 §5）：フェンスが閉じていれば、古い確認は閉じるが、再開の判断待ちは出さない。
+        let may_ask = self.bot_running();
         let mut inner = lock(&self.inner);
         let Ok(state) = inner.store.state() else {
             return;
         };
+        let bot_origins = bot_origin_ids(
+            inner
+                .store
+                .bot_docs(deck_store::BotTable::SessionOrigins)
+                .unwrap_or_default(),
+        );
         for item in state.open_attention {
             let mine = item.session.as_ref().is_some_and(|id| held.contains(id));
             if !mine || !lost_on_restart(&item) {
                 continue;
             }
-            let live = state
-                .sessions
-                .iter()
-                .any(|s| item.session.as_ref() == Some(&s.id) && !is_ended(s.state));
+            // 抑えるのは bot 所有のセッションだけ（手動セッションは停止中でも再開の判断待ちを出す）。
+            let live = state.sessions.iter().any(|s| {
+                item.session.as_ref() == Some(&s.id)
+                    && !is_ended(s.state)
+                    && (may_ask || !is_bot_owned(s, &bot_origins))
+            });
             if let Err(error) = self.supersede_lost_permission(&mut inner, now, &item, live) {
                 eprintln!(
                     "deck-service: {} を再起動で答えられなくなった確認として閉じられない: {error}",
@@ -185,49 +214,98 @@ impl Service {
         };
         let resumed = self.resume_after_restart(runtime, session, item);
         self.pump_locked(runtime);
-        if let Err(error) = &resumed {
-            // 答えはもう閉じたので、選び直せるように同じ判断待ちを出し直す。
-            if let Err(store) = self.reopen_restart_ask(item, &error.message) {
-                eprintln!("deck-service: {session} の再開の判断待ちを出し直せない: {store}");
+        // 答えはもう閉じたので、選び直せるように同じ判断待ちを出し直す。
+        let (again, result) = match resumed {
+            Ok(BotSent::Sent(_) | BotSent::Queued(_)) => return Ok(()),
+            // 答えを閉じたあとで bot が止まったか、保護された。失敗ではないので、理由も「出し直した」印も付けず、
+            // 解けたあとにおやすみモードがもう一度選べるようにする（#773）。
+            Ok(BotSent::Held) => {
+                self.forget_overnight_decision(&item.id);
+                (self.reopen_held_ask(item), Err(self.bot_refusal()))
             }
+            // 届いていれば、選び直すと同じ文が2回になる。出し直さず、会話を見るよう知らせる。
+            Ok(BotSent::Unconfirmed) => {
+                self.tell_unconfirmed_resume(session);
+                return Err(agent_error(AgentError::DeliveryUnknown));
+            }
+            Err(error) => (self.reopen_restart_ask(item, &error.message), Err(error)),
+        };
+        if let Err(store) = again {
+            eprintln!("deck-service: {session} の再開の判断待ちを出し直せない: {store}");
         }
-        resumed
+        result
     }
 
-    /// 再起動で止まったセッションを起こし直し、止まったことを知らせる。
+    /// 再起動で止まったセッションに再開の文を書いたが、届いたか分からないことを、全体の流れに1行出す。
+    pub(super) fn tell_unconfirmed_resume(&self, session: &SessionId) {
+        self.tell_resume(
+            session,
+            "再起動で止まった作業に続きを頼んだが、届いたか分からない。二重に届くのを避けるため、送り直して\
+             いない。会話を見て確かめ、続いていなければ、もう1度送る",
+        );
+    }
+
+    /// 止まった作業に続きを頼めなかったことを、全体の流れに1行出す。
+    pub(super) fn tell_resume(&self, session: &SessionId, summary: &str) {
+        let now = self.clock.now();
+        let entry = DeckEvent::TimelineAppended(TimelineEntry {
+            rev: Rev(0),
+            at: now,
+            kind: TimelineKind::MessageSummary,
+            summary: summary.into(),
+            work: None,
+            session: Some(session.clone()),
+        });
+        let mut inner = lock(&self.inner);
+        if let Err(error) = self.record(&mut inner, now, entry) {
+            eprintln!("deck-service: {session} に続きを頼めなかったことを記録できない: {error}");
+        }
+    }
+
+    /// 再起動で止まったセッションを起こし直し、止まったことを知らせる。Deck が選んだ再開は bot の仕事なので、
+    /// ほかの bot の文と同じ入口で送る（#773）。
     fn resume_after_restart(
         &self,
         runtime: &mut dyn AgentRuntime,
         session: &SessionId,
         item: &AttentionItem,
-    ) -> Result<(), ApiError> {
+    ) -> Result<BotSent, ApiError> {
         if self.draining() {
             return Err(conflict(
                 "サービスの入れ替え中なので、いまは再開しない。入れ替えのあとでもう一度選ぶ",
             ));
         }
-        self.revive_if_unknown(runtime, session)?;
+        let by_deck = self.decided_overnight(&item.id);
+        let text = resume_text(item, by_deck, &self.via_note(&item.id));
+        if by_deck {
+            return self.bot_send_to_session(runtime, session, &text, &[]);
+        }
+        // 利用者が再開を選んだときだけ、手動の作業のままにする。
+        self.revive_if_unknown(runtime, session, StartedBy::Manual)?;
         self.ensure_not_restoring(session)?;
-        runtime
-            .send(
-                session,
-                &resume_text(item, self.decided_overnight(&item.id)),
-            )
-            .map_err(agent_error)?;
-        Ok(())
+        match self.send_noting(runtime, session, &text, &[]) {
+            Ok(outcome) => Ok(BotSent::Sent(outcome)),
+            Err(AgentError::DeliveryUnknown) => Ok(BotSent::Unconfirmed),
+            Err(error) => Err(agent_error(error)),
+        }
+    }
+
+    /// 停止か保護で行えなかった再開の判断待ちを、同じ問いのまま開き直す。閉じた ID には答え直せないので、ID だけを
+    /// 変える。
+    fn reopen_held_ask(&self, item: &AttentionItem) -> Result<(), StoreError> {
+        let again = again_open(item, self.clock.now());
+        let mut inner = lock(&self.inner);
+        self.record(
+            &mut inner,
+            again.created_at,
+            DeckEvent::AttentionOpened(again),
+        )
     }
 
     /// 再開できなかった判断待ちを、理由を添えて出し直す。
     fn reopen_restart_ask(&self, item: &AttentionItem, reason: &str) -> Result<(), StoreError> {
         let now = self.clock.now();
-        let mut again = item.clone();
-        again.id = AttentionId(format!("{}~{:x}", item.id.0, now.unix_secs()));
-        again.status = AttentionStatus::Open;
-        again.answer = None;
-        again.resolved_at = None;
-        again.resolution = None;
-        again.display = None;
-        again.created_at = now;
+        let mut again = again_open(item, now);
         again.replaces = Some(item.id.clone());
         let base = item
             .ask
@@ -244,6 +322,20 @@ impl Service {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         self.close_restart_asks_locked(&mut inner, now, session)
+    }
+
+    /// 再起動で止まった `session` を、利用者が自分で進めたか閉じた。古い「続き」を頼まないように、中断の一覧から
+    /// 外し、再開の判断待ちを閉じる（保護が解けるのを待つ間は、どちらも何日も残り得る）。
+    pub(super) fn user_moved(&self, session: &SessionId) -> Result<(), StoreError> {
+        if lock(&self.dot_workers).drop_interrupted(session) {
+            self.record_restart_handling(
+                session,
+                deck_api::RestartAction::Left,
+                super::restart_record::reason::USER_MOVED,
+            );
+        }
+        self.drop_waiting_resume(session)?;
+        self.close_restart_asks(session)
     }
 
     /// [`Self::close_restart_asks`] の、`inner` を持っているときの形。
@@ -275,9 +367,59 @@ impl Service {
     }
 }
 
+/// セッションの起動元（#773）。bot が起こした作業（統括の指示・Deck の自動起動で dot が受け持つもの）か、
+/// 利用者の手動かを、起動のときに保存する。プロバイダーが同じでも、起動元で分ける。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionOrigin {
+    pub session: String,
+    /// 起こした bot（dot の ID）。手動なら `None`。
+    pub bot: Option<String>,
+    /// 起動したときのプロバイダー（診断用。判別には使わない）。
+    pub provider: serde_json::Value,
+}
+
+/// 保存した起動元のうち、bot が起こしたセッションの ID。読めなければ空（抑制の対象を増やさない）。
+pub(super) fn bot_origin_ids(docs: Vec<(String, String)>) -> std::collections::HashSet<String> {
+    docs.into_iter()
+        .filter_map(|(_, body)| serde_json::from_str::<SessionOrigin>(&body).ok())
+        .filter(|origin| origin.bot.is_some())
+        .map(|origin| origin.session)
+        .collect()
+}
+
+/// bot 所有のセッションか。統括 bot の役割か、保存した起動元が bot のもの。利用者の手動セッションは、同じ
+/// プロバイダーでも含めない。一時停止中の再提示抑制の対象はこれだけにする。
+pub(super) fn is_bot_owned(
+    session: &deck_api::AgentSession,
+    bot_origins: &std::collections::HashSet<String>,
+) -> bool {
+    session.role == Some(deck_api::SessionRole::Coordinator) || bot_origins.contains(&session.id.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_origins_launched_by_a_bot_count_as_bot_owned() {
+        let doc = |id: &str, bot: Option<&str>| {
+            (
+                id.to_string(),
+                serde_json::to_string(&SessionOrigin {
+                    session: id.into(),
+                    bot: bot.map(Into::into),
+                    provider: serde_json::json!("claude_code"),
+                })
+                .unwrap(),
+            )
+        };
+        let ids = bot_origin_ids(vec![
+            doc("bot-1", Some("dot-a")),
+            doc("manual-1", None),
+            ("broken".into(), "{".into()),
+        ]);
+        assert_eq!(ids, ["bot-1".to_string()].into_iter().collect());
+    }
 
     fn reissued_ask() -> AttentionItem {
         reissued(
@@ -301,6 +443,7 @@ mod tests {
                 replaces: None,
                 resolution: None,
                 risk: None,
+                high_impact: None,
                 by_policy: None,
                 reversal: None,
                 display: None,
@@ -319,7 +462,7 @@ mod tests {
         assert_eq!(item.kind, AttentionKind::Decision);
         assert_eq!(item.on_timeout, TimeoutDefault::Hold);
         assert!(item.deadline.is_none());
-        assert!(resume_text(&item, false).contains("権限の確認（ツールの使用）"));
+        assert!(resume_text(&item, false, "").contains("権限の確認（ツールの使用）"));
     }
 
     #[test]

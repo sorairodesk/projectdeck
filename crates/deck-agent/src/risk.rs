@@ -91,6 +91,19 @@ pub struct Worktree {
     /// 決まった形の `git push` を `reversible_write` にする。ないときは `None`（push はいつも
     /// `irreversible`）。
     branch: Option<String>,
+    /// ひらがな・カタカナ・漢字の名前も、普通の名前とみなす。
+    japanese: bool,
+}
+
+/// git の操作で、まとめて扱われるものの範囲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sweep {
+    /// もう `git add` してあるもの（`git commit`）。
+    Staged,
+    /// 追跡しているものの変更まで（`git add -u`・`git commit -a`）。
+    Tracked,
+    /// 追跡も無視もしていないものまで（`git add -A`）。
+    Everything,
 }
 
 /// 作業フォルダの中を指すパスの、作業フォルダからの相対パス。
@@ -108,6 +121,7 @@ impl Worktree {
             root: root.into(),
             follow_links: true,
             branch: None,
+            japanese: false,
         }
     }
 
@@ -121,6 +135,7 @@ impl Worktree {
             root,
             follow_links: true,
             branch,
+            japanese: false,
         }
     }
 
@@ -130,6 +145,7 @@ impl Worktree {
             root: root.into(),
             follow_links: false,
             branch: None,
+            japanese: false,
         }
     }
 
@@ -140,6 +156,13 @@ impl Worktree {
         self
     }
 
+    /// ひらがな・カタカナ・漢字のファイルの名前を受ける（#810 の決まりを入れた企画だけ）。見かけの同じ
+    /// 別の文字で、守る名前を隠すことはできない（守る名前はどれも ASCII）。
+    pub fn with_japanese_names(mut self) -> Self {
+        self.japanese = true;
+        self
+    }
+
     /// セッションの自分のブランチ。
     pub fn branch(&self) -> Option<&str> {
         self.branch.as_deref()
@@ -147,7 +170,7 @@ impl Worktree {
 
     /// 今 checkout されているブランチ。セッションは `git checkout`・`git switch` でブランチを移れるので、
     /// `HEAD` を push する形はそのたびに読み直す。字面だけで確かめるときは自分のブランチとみなす。
-    fn current_branch(&self) -> Option<String> {
+    pub(crate) fn current_branch(&self) -> Option<String> {
         if self.follow_links {
             head_branch(&self.root)
         } else {
@@ -172,6 +195,272 @@ impl Worktree {
         })
     }
 
+    /// 作業フォルダの中の `path` の、作業フォルダからの相対の道のり。中でなければ `None`。
+    pub(crate) fn relative(&self, path: &str) -> Option<PathBuf> {
+        self.locate(path).map(|inside| inside.literal)
+    }
+
+    /// 作業フォルダの中の `path` が、今あるフォルダか。字面だけで確かめるときは、いつもあるとみなす。
+    pub(crate) fn is_dir(&self, path: &str) -> bool {
+        self.contains(path) && (!self.follow_links || self.root.join(path).is_dir())
+    }
+
+    /// `path` に何もないと分かっているか（先のないリンクはあるとみなす）。
+    pub(crate) fn is_missing(&self, path: &str) -> bool {
+        self.follow_links && self.on_disk(path).is_none()
+    }
+
+    /// 作業フォルダの中の `path` が、今あるファイルか。字面だけで確かめるときは、いつもあるとみなす。
+    pub(crate) fn is_file(&self, path: &str) -> bool {
+        self.contains(path) && (!self.follow_links || self.root.join(path).is_file())
+    }
+
+    /// 絶対パスの、作業フォルダより下の部分。作業フォルダで始まらなければそのまま（字面だけで見る）。
+    pub(crate) fn inside_text<'a>(&self, path: &'a str) -> &'a str {
+        self.root
+            .to_str()
+            .and_then(|root| path.strip_prefix(root))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .unwrap_or(path)
+    }
+
+    /// 今いる場所 `cwd`（作業フォルダからの相対の道のり）で git を動かすと、この作業フォルダのものとして
+    /// 動くか。途中のフォルダに別の `.git` か、git のフォルダに見えるもの（`HEAD`）があると、
+    /// その中の設定（動かすプログラムを書ける）が使われる。
+    pub(crate) fn owns_git_at(&self, cwd: &Path) -> bool {
+        if !self.follow_links {
+            return true;
+        }
+        // git は実際の場所の親をたどるので、リンクで入ったときは、字面の道のりと両方を見る。
+        let Some(real) = cwd
+            .to_str()
+            .and_then(|cwd| self.real_relative(if cwd.is_empty() { "." } else { cwd }))
+        else {
+            return false;
+        };
+        // `HEAD` があれば、先のないリンクでも、`objects` が別の場所（`commondir`）でも、git のフォルダに
+        // なりうる。
+        let bare = |dir: &Path| dir.join("HEAD").symlink_metadata().is_ok();
+        !bare(&self.root)
+            && [cwd, real.as_path()].into_iter().all(|path| {
+                let mut dir = self.root.clone();
+                path.components().all(|part| {
+                    dir.push(part);
+                    dir.join(".git").symlink_metadata().is_err() && !bare(&dir)
+                })
+            })
+    }
+
+    /// `git worktree add` で作ったフォルダの、元の clone。元の clone そのものなら `None`。
+    pub(crate) fn main_clone(&self) -> Option<PathBuf> {
+        if !self.follow_links {
+            return None;
+        }
+        let git = git_dir(&self.root)?;
+        let common = std::fs::read_to_string(git.join("commondir")).ok()?;
+        let common = git.join(common.trim()).canonicalize().ok()?;
+        common.parent().map(Path::to_path_buf)
+    }
+
+    /// origin の URL（小文字）。git の設定のファイルを読む。分からなければ `None`。
+    fn origin_url(&self) -> Option<String> {
+        if !self.follow_links {
+            return None;
+        }
+        let git = git_dir(&self.root)?;
+        // `git worktree add` で作ったフォルダの設定は、共通の git のフォルダにある。
+        let common = match std::fs::read_to_string(git.join("commondir")) {
+            Ok(common) => git.join(common.trim()),
+            Err(_) => git,
+        };
+        let config = std::fs::read_to_string(common.join("config")).ok()?;
+        config
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "[remote \"origin\"]")
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .find_map(|line| line.strip_prefix("url")?.trim_start().strip_prefix('='))
+            .map(|url| url.trim().to_ascii_lowercase())
+    }
+
+    /// origin のリポジトリ（`owner/name`、小文字）。分からなければ `None`。
+    pub(crate) fn origin_repo(&self) -> Option<String> {
+        let url = self.origin_url()?;
+        let mut parts = url
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .rsplit(['/', ':']);
+        let (name, owner) = (parts.next()?, parts.next()?);
+        (!name.is_empty() && !owner.is_empty()).then(|| format!("{owner}/{name}"))
+    }
+
+    /// `path` の、リンクをたどった実際の場所の、作業フォルダからの相対の道のり。中でないとき、字面だけで
+    /// 確かめるときは `None`。
+    pub(crate) fn real_relative(&self, path: &str) -> Option<PathBuf> {
+        self.locate(path)?.real
+    }
+
+    /// `path`（絶対パスか、作業フォルダからの道のり）に今あるもの。字面だけで確かめるときは `None`。
+    pub(crate) fn on_disk(&self, path: &str) -> Option<PathBuf> {
+        let full = self.root.join(path);
+        (self.follow_links && full.symlink_metadata().is_ok()).then_some(full)
+    }
+
+    /// 作業フォルダで、git を読み取りだけに使う。設定に書かれた見張りのプログラムは動かさない。失敗すれば
+    /// `None`。
+    fn git(&self, args: &[&str]) -> Option<String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            // `log.showRoot=false` だと、最初の commit の変更が出ない。
+            .args(["-c", "core.fsmonitor=false", "-c", "log.showRoot=true"])
+            .arg("--literal-pathspecs")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        String::from_utf8(output.stdout).ok()
+    }
+
+    /// 作業フォルダの下の `dir`（作業フォルダからの道のり）の中の、`sweep` でまとめて扱われるファイル。
+    /// git で調べられなければ `None`。
+    pub(crate) fn swept_files(&self, dir: &str, sweep: Sweep) -> Option<Vec<String>> {
+        if !self.follow_links {
+            return Some(Vec::new());
+        }
+        let dir = if dir.is_empty() { "." } else { dir };
+        const STAGED: &[&str] = &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--diff-filter=d",
+            "-z",
+        ];
+        const MODIFIED: &[&str] = &["ls-files", "-z", "--modified"];
+        const OTHERS: &[&str] = &["ls-files", "-z", "--others", "--exclude-standard"];
+        let lists: &[&[&str]] = match sweep {
+            Sweep::Staged => &[STAGED],
+            Sweep::Tracked => &[STAGED, MODIFIED],
+            Sweep::Everything => &[STAGED, MODIFIED, OTHERS],
+        };
+        let mut names = Vec::new();
+        for list in lists {
+            let text = self.git(&[list, &["--", dir][..]].concat())?;
+            names.extend(text.split_terminator('\0').map(String::from));
+        }
+        Some(names)
+    }
+
+    /// 効いている git の設定（名前は小文字）。字面だけで確かめるときは空。調べられなければ `None`。
+    pub(crate) fn git_config(&self) -> Option<Vec<(String, String)>> {
+        if !self.follow_links {
+            return Some(Vec::new());
+        }
+        let text = self.git(&["config", "--list", "-z"])?;
+        let mut config: Vec<(String, String)> = text
+            .split_terminator('\0')
+            .map(|entry| {
+                let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+                // 場所の値は、git が `~/` をホームに直して使う。
+                let value = match (value.strip_prefix("~/"), std::env::var("HOME")) {
+                    (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+                    _ => value.to_string(),
+                };
+                (key.to_ascii_lowercase(), value)
+            })
+            .collect();
+        // `docs/../hooks` やリンクごしの場所は、実際の場所でも見られるように足す。
+        let real: Vec<(String, String)> = config
+            .iter()
+            .filter(|(key, _)| ["core.hookspath", "core.excludesfile"].contains(&key.as_str()))
+            .filter_map(|(key, value)| {
+                let root = std::fs::canonicalize(&self.root).ok()?;
+                let real = real_path(&self.root.join(value))?;
+                let inside = self.root.join(real.strip_prefix(root).ok()?);
+                Some((key.clone(), inside.to_str()?.to_string()))
+            })
+            .collect();
+        config.extend(real);
+        Some(config)
+    }
+
+    /// commit `rev` が変えたファイル。見つからなければ `None`。
+    pub(crate) fn commit_files(&self, rev: &str) -> Option<Vec<String>> {
+        if !self.follow_links {
+            return Some(Vec::new());
+        }
+        if rev.starts_with('-') {
+            return None;
+        }
+        let text = self.git(&[
+            "show",
+            "--first-parent",
+            "-m",
+            "--name-only",
+            "--format=",
+            "--no-renames",
+            "--no-ext-diff",
+            "-z",
+            rev,
+            "--",
+        ])?;
+        Some(text.split_terminator('\0').map(String::from).collect())
+    }
+
+    /// 控え（stash）の `number` 番めが、ブランチ `branch` で作ったものか。控えは、同じリポジトリの
+    /// ほかの作業フォルダのものも並ぶ。
+    pub(crate) fn stashed_on(&self, number: usize, branch: &str) -> bool {
+        !self.follow_links
+            || self
+                .git(&["stash", "list", "--format=%gs"])
+                .is_some_and(|list| {
+                    list.lines().nth(number).is_some_and(|title| {
+                        title
+                            .strip_prefix("WIP on ")
+                            .or_else(|| title.strip_prefix("On "))
+                            .and_then(|rest| rest.strip_prefix(branch))
+                            .is_some_and(|rest| rest.starts_with(':'))
+                    })
+                })
+    }
+
+    /// `cwd`（作業フォルダからの道のり）から上へ、作業フォルダの直下までのどこかに、`names` のファイルが
+    /// あるか。道具は手順のファイルを上へ探すので、ないと作業フォルダの外のものが動く。
+    pub(crate) fn has_above(&self, cwd: &Path, names: &[&str]) -> bool {
+        self.found_above(cwd, names).is_some()
+    }
+
+    /// [`Self::has_above`] の、いちばん近いファイルの中身。字面だけで確かめるときは空。
+    pub(crate) fn found_above(&self, cwd: &Path, names: &[&str]) -> Option<String> {
+        if !self.follow_links {
+            return Some(String::new());
+        }
+        // 道具は、リンクをたどった実際の場所から上へ探す。
+        let cwd = match cwd.to_str()? {
+            "" => PathBuf::new(),
+            cwd => self.real_relative(cwd)?,
+        };
+        cwd.ancestors()
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .filter(|path| path.to_str().is_some_and(|path| self.contains(path)))
+            .find_map(|path| std::fs::read_to_string(self.root.join(path)).ok())
+    }
+
+    /// 作業フォルダより上のフォルダに、`names` のファイルがあるか。
+    pub(crate) fn has_outside_above(&self, names: &[&str]) -> bool {
+        self.follow_links
+            && self.root.canonicalize().map_or(true, |root| {
+                root.ancestors()
+                    .skip(1)
+                    .any(|dir| names.iter().any(|name| dir.join(name).exists()))
+            })
+    }
+
     fn locate(&self, path: &str) -> Option<Inside> {
         if path.is_empty() || path.starts_with('~') {
             return None;
@@ -182,7 +471,7 @@ impl Worktree {
         }
         let target = normalize(&root.join(path))?;
         let literal = target.strip_prefix(&root).ok()?.to_path_buf();
-        if has_odd_name(&literal) {
+        if has_odd_name(&literal, self.japanese) {
             return None;
         }
         if !self.follow_links {
@@ -194,7 +483,7 @@ impl Worktree {
         let real_root = std::fs::canonicalize(&root).ok()?;
         let real = real_path(&target)?;
         let real = real.strip_prefix(&real_root).ok()?.to_path_buf();
-        if has_odd_name(&real) {
+        if has_odd_name(&real, self.japanese) {
             return None;
         }
         Some(Inside {
@@ -334,18 +623,26 @@ fn real_path(path: &Path) -> Option<PathBuf> {
 /// 変わった名前。ASCII でない文字・制御文字を含むもの、`~`（Windows の短い名前）・`:`・`\` を含む
 /// もの、`.` か空白で終わるもの（Windows では落とされて別の名前と同じになる）。見かけと実際に開く
 /// ものがずれうるので、`auto` の段階には入れない。
-fn is_odd_name(name: &OsStr) -> bool {
+fn is_odd_name(name: &OsStr, japanese: bool) -> bool {
     let Some(name) = name.to_str() else {
         return true;
     };
-    name.chars()
-        .any(|c| !c.is_ascii() || c.is_ascii_control() || "~:\\".contains(c))
-        || name.ends_with(['.', ' '])
+    name.chars().any(|c| {
+        !(c.is_ascii() || japanese && is_japanese(c)) || c.is_ascii_control() || "~:\\".contains(c)
+    }) || name.ends_with(['.', ' '])
 }
 
-fn has_odd_name(relative: &Path) -> bool {
+/// ひらがな・カタカナ・漢字と、名前によく使う記号。
+fn is_japanese(c: char) -> bool {
+    matches!(c, '\u{3001}'..='\u{3002}' | '\u{3005}' | '\u{300c}'..='\u{300f}' | '\u{3010}'..='\u{3011}'
+ | '\u{301c}' | '\u{3041}'..='\u{3096}' | '\u{3099}'..='\u{309a}' | '\u{30a1}'..='\u{30fc}'
+ | '\u{4e00}'..='\u{9fff}' | '\u{ff01}' | '\u{ff08}'..='\u{ff09}' | '\u{ff10}'..='\u{ff19}'
+ | '\u{ff1f}' | '\u{ff5e}')
+}
+
+fn has_odd_name(relative: &Path, japanese: bool) -> bool {
     relative.components().any(|component| match component {
-        Component::Normal(name) => is_odd_name(name),
+        Component::Normal(name) => is_odd_name(name, japanese),
         _ => true,
     })
 }
@@ -528,7 +825,7 @@ pub fn classify_bash(command: &str, worktree: &Worktree) -> RiskTier {
 /// refspec）、`--delete`・`-d`・`:` で始まる refspec、`--all`・`--mirror`・`--tags`、ほかの旗、origin
 /// 以外の送り先、ほかのブランチ、複数の refspec、シェルが特別に読む文字（`;` `&` `|` `$` `` ` `` など）を
 /// 含むものはすべて受けない。
-fn is_own_branch_push(command: &str, worktree: &Worktree) -> bool {
+pub(crate) fn is_own_branch_push(command: &str, worktree: &Worktree) -> bool {
     let Some(own) = worktree.branch() else {
         return false;
     };

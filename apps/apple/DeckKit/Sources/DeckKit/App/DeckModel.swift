@@ -243,7 +243,7 @@ public final class DeckModel {
                     id: item.id, kind: item.kind, status: closed.status, ask: item.ask, options: item.options,
                     multi_select: item.multi_select, recommended: item.recommended, work: item.work,
                     session: item.session, permission: item.permission, answer: closed.answer,
-                    created_at: item.created_at, resolved_at: closed.resolved_at, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: item.display))
+                    created_at: item.created_at, resolved_at: closed.resolved_at, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: item.display))
         }
         state?.apply(envelope)
         lastFetched = Date()
@@ -597,9 +597,10 @@ public final class DeckModel {
             return true
         }
         do {
-            let updated = try await client.answer(item.id, AnswerRequest(answer: answer, idempotency_key: key))
+            let updated = try await client.answer(item.id, AnswerRequest(answer: answer, idempotency_key: key, approval: nil))
             state?.removeAttention(item.id)
             rollbackRefused.remove(item.id)
+            undeliveredAnswers.removeAll { $0.attention == item.id }
             remember(updated)
             pendingKeys[operation] = nil
             mergeForwardOn.remove(item.id)
@@ -618,6 +619,11 @@ public final class DeckModel {
             pendingKeys[operation] = nil
             rollbackRefused.insert(item.id)
             return false
+        } catch let error where ApprovalRefusal.asksFreshAnswer(error) {
+            // 前の中身に答えた鍵は使い回さない。カードを取り直して、答え直してもらう。
+            pendingKeys[operation] = nil
+            notice = await freshAnswerReason(for: item.id)
+            return false
         } catch {
             notice = Self.describe(error)
             return false
@@ -632,18 +638,22 @@ public final class DeckModel {
         sendingQueuedAnswers = true
         defer { sendingQueuedAnswers = false }
         while let next = answerQueue.first {
-            let outcome: QueuedAnswerOutcome
+            var outcome: QueuedAnswerOutcome
             do {
                 let updated = try await client.answer(
-                    next.attention, AnswerRequest(answer: next.answer, idempotency_key: next.key))
+                    next.attention, AnswerRequest(answer: next.answer, idempotency_key: next.key, approval: nil))
                 state?.removeAttention(next.attention)
                 rollbackRefused.remove(next.attention)
+                undeliveredAnswers.removeAll { $0.attention == next.attention }
                 remember(updated)
                 outcome = .delivered
             } catch is CancellationError {
                 return false
             } catch {
                 outcome = QueuedAnswerOutcome.of(error)
+                if ApprovalRefusal.asksFreshAnswer(error) {
+                    outcome = .rejected(reason: await freshAnswerReason(for: next.attention))
+                }
             }
             switch outcome {
             case .delivered:
@@ -670,6 +680,13 @@ public final class DeckModel {
             answerQueueStore?.save(answerQueue)
         }
         return true
+    }
+
+    /// 中身が変わったと断られたあと、カードを取り直して、知らせる理由を決める（#90）。もう閉じていれば、
+    /// 答え直しは頼まない。
+    private func freshAnswerReason(for id: AttentionId) async -> String {
+        guard await refresh(), let open = state?.attention else { return ApprovalRefusal.freshAnswerText }
+        return open.contains { $0.id == id } ? ApprovalRefusal.freshAnswerText : ApprovalRefusal.changedThenClosedText
     }
 
     /// 選択肢で答えても進められない判断待ちか（#668）。答える前から分かるときと、選んで断られたとき。
@@ -750,7 +767,7 @@ public final class DeckModel {
                 do {
                     let updated = try await client.answer(
                         target.id,
-                        AnswerRequest(answer: forwarded, idempotency_key: DeckAPIClient.newIdempotencyKey()))
+                        AnswerRequest(answer: forwarded, idempotency_key: DeckAPIClient.newIdempotencyKey(), approval: nil))
                     state?.removeAttention(target.id)
                     remember(updated)
                     report.sent += 1

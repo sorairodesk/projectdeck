@@ -226,8 +226,14 @@ pub fn declared(worktree: &Path) -> Result<Option<Declared>, String> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Declared, String> {
-    let hooks: Hooks = serde_json::from_slice(bytes)
-        .map_err(|error| format!("{HOOKS_FILE} の形が違う: {error}"))?;
+    // serde の文には、書いてあった値（コマンドの中の鍵など）がそのまま入るので、場所だけを出す。
+    let hooks: Hooks = serde_json::from_slice(bytes).map_err(|error| {
+        format!(
+            "{HOOKS_FILE} の形が違う（{} 行 {} 列）",
+            error.line(),
+            error.column()
+        )
+    })?;
     for event in Event::ALL {
         let commands = hooks.commands(event);
         if commands.len() > MAX_COMMANDS {
@@ -854,6 +860,12 @@ mod tests {
         assert_eq!(preview.hooks.commands(Event::Preview), ["npm run dev"]);
         assert!(unknown_lines(&preview.hooks).is_empty());
         assert!(parse(br#"{"preview": ["a"]}"#).is_err(), "文字列でない");
+        // 書いてあった値（コマンドの中の鍵など）は、わけに出さない。
+        let error = parse(b"{\n\"setup\": \"curl -H secret\"}").unwrap_err();
+        assert!(
+            error.contains("形が違う（2 行") && !error.contains("secret"),
+            "{error}"
+        );
         let many = format!(r#"{{"setup": [{}]}}"#, vec![r#""a""#; 21].join(","));
         assert!(parse(many.as_bytes()).is_err(), "多すぎる");
         // 中身が1文字でも変わればハッシュが変わる。

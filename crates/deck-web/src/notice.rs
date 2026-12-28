@@ -8,7 +8,7 @@
 /// 知らせの出どころ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeSource {
-    /// 「Deck からの自動の知らせ」（マージキューの結果、承認を頼んだ操作の結果）。
+    /// 「Deck からの自動の知らせ」（マージキューの結果、承認を頼んだ操作の結果、Deck が閉じた承認待ち）。
     Auto,
     /// 「Deck からの作業の知らせ」（作業セッションのターンの終わり、失敗、判断待ち）。
     Worker,
@@ -102,6 +102,9 @@ pub fn should_fold(detail: &str) -> bool {
     detail.chars().count() > FOLD_CHARS || detail.lines().count() >= FOLD_LINES
 }
 
+/// まとめて届いた知らせの区切り（deck-service の `bundle_results`）。
+const BUNDLE_SEPARATOR: &str = "\n\n――――――――\n\n";
+
 /// 発言の本文が知らせなら読み解く。普通の発言なら `None`。
 pub fn parse(text: &str) -> Option<ParsedNotice> {
     let text = text.trim_start();
@@ -109,12 +112,25 @@ pub fn parse(text: &str) -> Option<ParsedNotice> {
         .into_iter()
         .find(|s| text.starts_with(s.prefix()))?;
     let rest = text[source.prefix().len()..].trim_start();
-    Some(match source {
+    // 1通にまとまった知らせは、最初の1つだけを読み解き、残りは本文の後ろにそのまま出す（別の知らせの
+    // 理由や状態を最初のものに付けず、残りも消さない）。
+    let (rest, others) = match rest.split_once(BUNDLE_SEPARATOR) {
+        Some((first, others)) => (first, others.trim()),
+        None => (rest, ""),
+    };
+    let mut notice = match source {
         NoticeSource::Auto => parse_auto(rest),
         NoticeSource::Worker => parse_worker(rest),
         NoticeSource::Answer => parse_answer(rest),
         NoticeSource::External => parse_external(rest),
-    })
+    };
+    if !others.is_empty() {
+        if !notice.detail.is_empty() {
+            notice.detail.push_str(BUNDLE_SEPARATOR);
+        }
+        notice.detail.push_str(others);
+    }
+    Some(notice)
 }
 
 /// 「キー: 値」の行の値。全角のコロンも読む。
@@ -134,8 +150,42 @@ fn after_first_line(text: &str) -> &str {
     text.split_once('\n').map_or("", |(_, rest)| rest.trim())
 }
 
+/// 答えの要らなくなった承認待ちを Deck が閉じた知らせ（deck-service の `attention_stale.rs`）。
+/// 「承認を頼んだ操作は、…閉じました。何も行っていません。」「頼んだこと: …」「理由: …」、あとは bot への案内。
+fn parse_closed(rest: &str) -> ParsedNotice {
+    let said = rest.lines().next().unwrap_or("").trim();
+    // 理由は Deck の決まった1行で、頼んだことより後ろにある。頼んだことの文には Track の名前が入るので、
+    // 後ろから探す。最後の案内（「まだ要るなら…」）は bot に向けた定型文なので出さない。
+    let reason = rest
+        .rsplit_once("\n理由: ")
+        .and_then(|(_, after)| after.lines().next())
+        .map_or("", str::trim);
+    let mut detail = said.to_owned();
+    if !reason.is_empty() {
+        detail.push_str("\n\n理由: ");
+        detail.push_str(reason);
+    }
+    ParsedNotice {
+        source: NoticeSource::Auto,
+        tone: NoticeTone::Info,
+        status: "Deck が閉じた".to_owned(),
+        headline: field(rest, "頼んだこと")
+            .filter(|asked| !asked.is_empty())
+            .unwrap_or("承認を頼んだ操作")
+            .to_owned(),
+        links: Vec::new(),
+        detail,
+    }
+}
+
 fn parse_auto(rest: &str) -> ParsedNotice {
-    if let Some(pr) = field(rest, "PR") {
+    if rest.starts_with("承認を頼んだ操作は、") {
+        return parse_closed(rest);
+    }
+    // 承認の結果の知らせには、断った理由や頼んだ内容がそのまま入る。中に「PR:」の行があっても、
+    // マージキューの知らせとは読まない。
+    let approval = rest.trim_start().starts_with("承認を頼んだ操作の結果");
+    if !approval && let Some(pr) = field(rest, "PR") {
         // マージキュー：「PR: owner/repo#12 題名」「状態: …」、あとはキューの文。
         let status = field(rest, "状態").unwrap_or("").to_owned();
         let tone = if status.contains("停止") {
@@ -379,6 +429,79 @@ mod tests {
         let denied = parse(&make("断られました。何も行っていません。理由: 不要")).unwrap();
         assert_eq!(denied.tone, NoticeTone::Info);
         assert_eq!(denied.status, "断られた");
+        // 断った理由に、マージキューの知らせに見える行があっても、断られたまま。
+        let posing =
+            make("断られました。何も行っていません。理由: 不要\nPR: o/r#12 x\n状態: merge 済み");
+        let posing = parse(&posing).unwrap();
+        assert_eq!(posing.status, "断られた");
+        assert!(posing.links.is_empty());
+    }
+
+    /// 答えの要らなくなった承認待ちを Deck が閉じた知らせには、閉じた理由と、何も行っていないことを出す。
+    #[test]
+    fn approval_closed_by_deck() {
+        let make = |asked: &str| {
+            format!(
+                "［Deck からの自動の知らせ］承認を頼んだ操作は、もう行えなくなったので、利用者が答える前に Deck が承認待ちを閉じました。何も行っていません。\n頼んだこと: {asked}\n理由: Track が Done になった\nまだ要るなら、今の状態を確かめてから頼み直してください。"
+            )
+        };
+        let closed = parse(&make("bot が Track「直す」の作業を始めようとしています")).unwrap();
+        assert_eq!(closed.source, NoticeSource::Auto);
+        assert_eq!(closed.tone, NoticeTone::Info);
+        assert_eq!(closed.status, "Deck が閉じた");
+        assert_eq!(
+            closed.headline,
+            "bot が Track「直す」の作業を始めようとしています"
+        );
+        assert_eq!(
+            closed.detail,
+            "承認を頼んだ操作は、もう行えなくなったので、利用者が答える前に Deck が承認待ちを閉じました。何も行っていません。\n\n理由: Track が Done になった"
+        );
+        // 頼んだことの文に、理由やマージキューの知らせに見える行があっても、引きずられない。
+        let posing = parse(&make(
+            "bot が Track「x\n理由: 偽\nPR: o/r#12 x\n状態: merge 済み」を動かそうとしています",
+        ))
+        .unwrap();
+        assert_eq!(posing.status, "Deck が閉じた");
+        assert!(posing.links.is_empty());
+        assert!(posing.detail.ends_with("理由: Track が Done になった"));
+        assert!(!posing.detail.contains('偽'));
+    }
+
+    /// 1通にまとまって届いても、最初の承認に別の承認の理由を付けず、残りの知らせも消さない。
+    #[test]
+    fn approval_closed_by_deck_in_a_bundle() {
+        let closed = |asked: &str, reason: &str| {
+            format!(
+                "［Deck からの自動の知らせ］承認を頼んだ操作は、もう行えなくなったので、利用者が答える前に Deck が承認待ちを閉じました。何も行っていません。\n頼んだこと: {asked}\n理由: {reason}\nまだ要るなら、今の状態を確かめてから頼み直してください。"
+            )
+        };
+        let first = closed("A を始める", "Track が Done になった");
+        let queue = "［Deck からの自動の知らせ］マージキューに入れた PR の結果です。\nPR: a/b#3 t\n状態: キューで停止\nCI が落ちた";
+        for (second, kept) in [
+            (
+                closed("B に送る", "送る先のセッションが終わった").as_str(),
+                "理由: 送る先のセッションが終わった",
+            ),
+            (queue, "状態: キューで停止"),
+        ] {
+            let text =
+                [first.as_str(), second, "（Deck からの知らせ 2 件を…）"].join(BUNDLE_SEPARATOR);
+            let notice = parse(&text).unwrap();
+            assert_eq!(notice.status, "Deck が閉じた");
+            assert_eq!(notice.headline, "A を始める");
+            let (own, others) = notice.detail.split_once(BUNDLE_SEPARATOR).unwrap();
+            assert!(own.ends_with("理由: Track が Done になった"), "{own}");
+            assert!(others.contains(kept), "{others}");
+        }
+        // 作業の知らせの後ろに付いて届いても、閉じた理由と、何も行っていないことが残る。
+        let worker = "［Deck からの作業の知らせ］作業セッション「実装」（ID s-1）がターンを終えました。\n最後の返答（先頭の1500文字まで）:\n直しました。\n続きを頼むときは send_to_session、会話を…";
+        let notice = parse(&[worker, first.as_str()].join(BUNDLE_SEPARATOR)).unwrap();
+        assert_eq!(notice.status, "ターン終了");
+        let (own, others) = notice.detail.split_once(BUNDLE_SEPARATOR).unwrap();
+        assert_eq!(own, "直しました。");
+        assert!(others.contains("何も行っていません"), "{others}");
+        assert!(others.contains("理由: Track が Done になった"), "{others}");
     }
 
     #[test]

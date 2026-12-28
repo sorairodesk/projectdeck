@@ -1,21 +1,22 @@
 //! 週ごとの振り返り（#230 の最初の段）。「全体の流れ」のページの、もう1つの見せ方。
 //!
-//! 1週間の判断、終わった Track と止まった Track、作業の PR の失敗、Track ごとの時間の使い方（#254）、
-//! Deck が動かした分の費用（#229）、まだ答えていない判断待ちを1枚に並べる。いちばん上には、前の週に
+//! 1週間の判断、終わった Track と止まった Track、作業の PR の失敗、Track ごとの時間の使い方と判断に
+//! かかった時間（#254）、判断の答え合わせ（#216）、Deck が動かした分の費用（#229）、まだ答えていない
+//! 判断待ちを1枚に並べる。いちばん上には、前の週に
 //! 残っていたものの今（「前の週から」、#230 の次の段）を出す。文と数は [`crate::weekly_review`]。
 
 use deck_api::{
     ProjectId, Timestamp, WeeklyDecision, WeeklyIncident, WeeklyPicks, WeeklyReview, WeeklyTrack,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::markdown::safe_external;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::parts::{Notice, NoticeKind};
-use crate::view::time::local_time;
+use crate::view::small::{change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::time::{local_time, utc_offset_secs};
 use crate::weekly_review::{self as review, Count};
 
 /// 振り返る日数の選び肢。
@@ -85,12 +86,12 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
             }
         });
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         project.track();
         days.track();
         load();
     });
-    let projects = Memo::new(move |_| {
+    let projects = memo(move |_| {
         snapshot.with(|s| {
             s.as_ref()
                 .map(|s| {
@@ -111,7 +112,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
     view! {
         <div class="weekly-review" data-ui="weekly-review">
             <p class="weak flow-about">
-                "1週間に決めた判断、終わった Track と止まった Track、PR の失敗、Track ごとの時間の使い方、Deck が動かした分の費用、まだ答えていない判断待ちを1枚に並べます。"
+                "1週間に決めた判断、終わった Track と止まった Track、PR の失敗、Track ごとの時間の使い方、判断にかかった時間、判断の答え合わせ、Deck が動かした分の費用、まだ答えていない判断待ちを1枚に並べます。"
             </p>
             <div class="weekly-filters">
                 <div class="tabs" role="group" aria-label="期間">
@@ -123,7 +124,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                                 class="tab"
                                 class:on=move || days.get() == d
                                 aria-pressed=move || (days.get() == d).to_string()
-                                on:click=move |_| days.set(d)
+                                on:click=click_fn(move |_| days.set(d))
                             >
                                 {review::days_label(d)}
                             </button>
@@ -132,7 +133,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                 </div>
                 <label class="weekly-project">
                     "企画 "
-                    <select on:change=on_project>
+                    <select on:change=change_fn(on_project)>
                         <option value="" selected=move || project.with(Option::is_none)>"すべて"</option>
                         {move || projects
                             .get()
@@ -151,7 +152,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                             .collect_view()}
                     </select>
                 </label>
-                <button type="button" disabled=move || loading.get() on:click=move |_| load()>
+                <button type="button" disabled=move || loading.get() on:click=click_fn(move |_| load())>
                     "取り直す"
                 </button>
             </div>
@@ -234,6 +235,8 @@ fn ReviewBody(
             {tracks_done.into_iter().map(|t| view! { <TrackRow track=t name_of=name_of /> }).collect_view()}
         </Section>
         {time_use.map(|section| view! { <TimeUseSection section=section name_of=name_of /> })}
+        <DecisionTimeSection since=since until=until project=scope.clone() name_of=name_of />
+        <CalibrationSection since=since until=until project=scope.clone() />
         <CostSection since=since until=until project=scope name_of=name_of />
     }
 }
@@ -304,7 +307,7 @@ fn PicksSection(
                 {lines.into_iter().map(|line| view! { <PickRow line=line /> }).collect_view()}
             </ul>
             <p>
-                <button type="button" disabled=move || picking.get() on:click=move |_| ask.run(redo)>
+                <button type="button" disabled=move || picking.get() on:click=click_fn(move |_| ask.run(redo))>
                     {label}
                 </button>
                 {move || picking.get().then(|| view! {
@@ -498,6 +501,140 @@ fn TimeUseRow(
     }
 }
 
+/// 判断にかかった時間の節（#254）。振り返りと同じ期間で、最初に見てから答えるまでの時間を長い順に並べる。
+/// 見た記録のない判断は、0分とせず「分からない」件数で出す。
+#[component]
+fn DecisionTimeSection(
+    since: Timestamp,
+    until: Timestamp,
+    project: Option<ProjectId>,
+    name_of: impl Fn(&ProjectId) -> String + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let found = RwSignal::new(None::<Result<review::DecisionTimeSection, String>>);
+    let path = review::decision_times_path(since, until, project.as_ref());
+    spawn_local(async move {
+        let result = client::fetch_time_use_at(&path)
+            .await
+            .map(|report| review::decision_time_section(&report))
+            .map_err(|failure| format!("判断にかかった時間を取得できません：{failure}"));
+        found.try_set(Some(result));
+    });
+    let body = move || match found.get() {
+        None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+        Some(Err(message)) => view! { <Notice kind=NoticeKind::Warn>{message}</Notice> }.into_any(),
+        Some(Ok(review::DecisionTimeSection {
+            summary,
+            shown,
+            folded,
+        })) => {
+            let rest = (!folded.is_empty()).then(|| {
+                let count = folded.len();
+                view! {
+                    <li>
+                        <details class="fold" data-ui="weekly-decision-time-more">
+                            <summary>{format!("ほか {count} 件")}</summary>
+                            <ul class="weekly-lines">
+                                {folded.into_iter().map(|l| view! { <DecisionTimeRow line=l name_of=name_of /> }).collect_view()}
+                            </ul>
+                        </details>
+                    </li>
+                }
+            });
+            let rows = (!shown.is_empty()).then(|| {
+                view! {
+                    <ul class="weekly-lines">
+                        {shown.into_iter().map(|l| view! { <DecisionTimeRow line=l name_of=name_of /> }).collect_view()}
+                        {rest}
+                    </ul>
+                }
+            });
+            view! {
+                <p class="meta">{summary}</p>
+                {rows}
+            }
+            .into_any()
+        }
+    };
+    view! {
+        <section class="weekly-section" data-ui="weekly-decision-time">
+            <h2>"判断にかかった時間"</h2>
+            {body}
+            <p class="hint">"最初に見てから答えるまでの時間の長い順。数えるのは「決めた判断」のうち、利用者が答えたもの（取り下げを含む）です。権限の確認と、Deck が閉じたものは数えません。知らせ方や判断の流れを見直すための数字で、人の評価には使いません。"</p>
+        </section>
+    }
+}
+
+#[component]
+fn DecisionTimeRow(
+    line: review::DecisionTimeLine,
+    name_of: impl Fn(&ProjectId) -> String + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let mut meta = vec![line.span];
+    if let Some(project) = &line.project {
+        meta.push(name_of(project));
+    }
+    meta.push(format!("{} に回答", local_time(line.answered_at)));
+    view! {
+        <li class="weekly-line">
+            <a href=route::attention_href(&line.attention)>{line.ask}</a>
+            <span class="meta">{meta.join(" · ")}</span>
+        </li>
+    }
+}
+
+/// 判断の答え合わせの節（#216）。採用の的中率・見送りの取りこぼし率・未回答の数を、合計と週ごとに出す。
+/// 割合はいつも件数と一緒に出す。
+#[component]
+fn CalibrationSection(
+    since: Timestamp,
+    until: Timestamp,
+    project: Option<ProjectId>,
+) -> impl IntoView {
+    let found = RwSignal::new(None::<Result<review::CalibrationSection, String>>);
+    let path = review::calibration_path(review::calibration_weeks(since, until), project.as_ref());
+    spawn_local(async move {
+        let result = client::fetch_calibration_stats(&path)
+            .await
+            .map(|stats| review::calibration_section(&stats, utc_offset_secs()))
+            .map_err(|failure| format!("答え合わせの集計を取得できません：{failure}"));
+        found.try_set(Some(result));
+    });
+    let row = |l: review::CalibrationLine| {
+        view! {
+            <li class="weekly-line">
+                <span>{l.label}</span>
+                <span class="meta">{l.line}</span>
+            </li>
+        }
+    };
+    let body = move || match found.get() {
+        None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+        Some(Err(message)) => view! { <Notice kind=NoticeKind::Warn>{message}</Notice> }.into_any(),
+        Some(Ok(section)) if section.total.is_empty() => view! {
+            <p class="weak">{format!("{}に聞いた答え合わせはありません。", section.period)}</p>
+        }
+        .into_any(),
+        Some(Ok(section)) => view! {
+            <p class="meta">{section.period}</p>
+            <ul class="weekly-lines" data-ui="weekly-calibration-total">
+                {section.total.into_iter().map(row).collect_view()}
+            </ul>
+            <h3>"週ごと"</h3>
+            <ul class="weekly-lines" data-ui="weekly-calibration-weeks">
+                {section.weeks.into_iter().map(row).collect_view()}
+            </ul>
+        }
+        .into_any(),
+    };
+    view! {
+        <section class="weekly-section" data-ui="weekly-calibration">
+            <h2>"判断の答え合わせ"</h2>
+            {body}
+            <p class="hint">"週に1回の答え合わせで聞いたもの。短い期間を選んでも、直近4週は数えます。採用と見送りの基準を見直すための数字で、人の評価には使いません。"</p>
+        </section>
+    }
+}
+
 /// 見出しと行の並び。行がなければ `empty` の文を出す。
 #[component]
 fn Section(title: &'static str, empty: &'static str, children: Children) -> impl IntoView {
@@ -573,7 +710,7 @@ fn DecisionRow(
     }
     meta.push(local_time(at));
     if decision.by_deck {
-        meta.push("Deck が決めた".to_owned());
+        meta.push("Deck が閉じた".to_owned());
     }
     let title = match &decision.session {
         Some(session) => {

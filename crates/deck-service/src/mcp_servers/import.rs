@@ -20,7 +20,7 @@ use deck_api::{
 };
 use serde_json::{Map, Value};
 
-use super::{Entry, check_name, entry_of};
+use super::{Entry, check_new_name, entry_of};
 
 /// Claude Code の設定のファイルの大きさの上限（会話の記録も入るので大きくなる）。
 const CLAUDE_JSON_BYTES: u64 = 64 * 1024 * 1024;
@@ -176,7 +176,7 @@ fn one(index: usize, origin: &str, name: &str, value: &Value, vscode: bool, exis
         problem: None,
     };
     match request_of(name, value, vscode, &mut candidate) {
-        Ok(request) => match check_name(name).and_then(|()| entry_of(&request, None)) {
+        Ok(request) => match check_new_name(name).and_then(|()| entry_of(&request, None)) {
             Ok(entry) => Found {
                 candidate,
                 entry: Some(entry),

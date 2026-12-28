@@ -73,16 +73,20 @@ impl Service {
     }
 
     /// 範囲の外の呼び出しの判断待ちを出す（同じ窓口・道具・企画で開いているものは失効させて出し直す）。
+    /// 統括 bot の呼び出しは、bot の停止中（#773）は出さずに `None` を返す。
     pub(crate) fn ask_mcp_scope(
         &self,
         check: &ScopeCheck<'_>,
         kind: McpToolKind,
         project: Option<&ProjectId>,
         reason: &str,
-    ) -> Result<AttentionId, StoreError> {
+    ) -> Result<Option<AttentionId>, StoreError> {
         let head = ask_head(check.server, check.tool, project);
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
+        if check.server == McpCallServer::Dot && !self.bot_running() {
+            return Ok(None);
+        }
         let open: Vec<AttentionId> = inner
             .store
             .state()?
@@ -95,7 +99,7 @@ impl Service {
         let id = item.id.clone();
         if open.contains(&id) {
             // 同じ秒に同じ呼び出しが重なった。開いている判断待ちがそのまま答えになる。
-            return Ok(id);
+            return Ok(Some(id));
         }
         let mut events: Vec<DeckEvent> = open.iter().map(|id| superseded(id, now)).collect();
         events.push(DeckEvent::AttentionOpened(item));
@@ -106,7 +110,7 @@ impl Service {
             check.tool,
             id.0
         );
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// 範囲の外の判断待ちの答え。「足す」なら `mcp-scopes.json` に書き足す（断るなら何もしない）。
@@ -160,6 +164,7 @@ impl Service {
             hint: None,
             kind: ApiErrorKind::Invalid,
             message,
+            approval_kind: None,
         };
         for (at, scope) in request.servers.iter().enumerate() {
             if request.servers[..at]
@@ -180,6 +185,7 @@ impl Service {
             hint: None,
             kind: ApiErrorKind::Internal,
             message: format!("MCP の範囲の設定を書けない: {error}"),
+            approval_kind: None,
         })?;
         Ok(self.mcp_scopes())
     }
@@ -241,6 +247,7 @@ fn scope_item(
         replaces,
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
+        high_impact: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,

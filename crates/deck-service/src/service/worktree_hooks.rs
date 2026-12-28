@@ -127,7 +127,8 @@ fn ask_text(worktree: &Path, declared: &Declared) -> String {
         ""
     };
     let preview = if declared.hooks.preview.is_some() {
-        "preview は、プレビューを開いたときに動かし、だれも見なくなったら止めます。"
+        "preview は、プレビューを開いたときに動かし、だれも見なくなったら止めます。\
+         作業の bot も、自分でこれを始め、画面を開いて押します（ボタンの先が本物の外のサービスなら、本当に送られます）。"
     } else {
         ""
     };
@@ -224,6 +225,7 @@ impl Service {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -277,11 +279,9 @@ impl Service {
     }
 }
 
-// 画面と api（#102 の次の段）から呼ぶ。それまでは試験だけが使う。
-#[cfg_attr(not(test), allow(dead_code))]
 impl Service {
     /// 作業用の worktree `worktree` で、承認された `preview` の dev server を始める（[`preview`]。もう
-    /// 動いていれば今のもの）。出力は Deck のデータのフォルダに残す。画面と api は次の段（#102）。
+    /// 動いていれば今のもの）。出力は Deck のデータのフォルダに残す。
     pub(crate) fn start_preview(&self, worktree: &Path) -> Result<preview::Status, String> {
         preview::start(
             worktree,
@@ -335,6 +335,7 @@ mod tests {
                         edits: None,
                     }),
                     idempotency_key: IdempotencyKey(key.into()),
+                    approval: None,
                 },
             )
             .unwrap();

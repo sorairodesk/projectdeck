@@ -130,6 +130,16 @@
     "path": "/v2/attention/{attention}/seen"
   },
   {
+    "method": "POST",
+    "name": "record_attention_group",
+    "path": "/v2/attention/groups"
+  },
+  {
+    "method": "GET",
+    "name": "list_attention_groups",
+    "path": "/v2/attention/groups"
+  },
+  {
     "method": "GET",
     "name": "list_coordinators",
     "path": "/v2/coordinators"
@@ -588,5 +598,15 @@
     "method": "GET",
     "name": "get_vault_tag",
     "path": "/v2/projects/{project}/vault/tag"
+  },
+  {
+    "method": "GET",
+    "name": "get_bot_control",
+    "path": "/v2/bot-control"
+  },
+  {
+    "method": "POST",
+    "name": "post_bot_control",
+    "path": "/v2/bot-control"
   }
 ]

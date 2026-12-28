@@ -12,8 +12,9 @@ use crate::{CliError, Endpoint, args};
 pub const TIME_USE_USAGE: &str =
     "deck-cli time-use [--days <日数>] [--project <企画のID>] [--json] [--server <URL>]
     Track ごとに、着手待ち・作業中・Preview・止まり・ほかの判断待ちにいた時間と、開いた判断待ちの数を
-    出す。判断ごとに、最初に見てから答えるまでの人の時間も出す。日数は既定 7、上限 31。仕組みを見直すための数字で、人の評価には使わない。--json は API の型を
-    そのまま出す。";
+    出す。判断ごとに、最初に見てから答えるまでの人の時間も出す（利用者が答えた判断だけで、権限の確認と、
+    Deck が閉じたものは数えない）。日数は既定 7、上限 31。仕組みを見直すための数字で、人の評価には
+    使わない。--json は API の型をそのまま出す。";
 
 /// `time-use` の内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +128,7 @@ pub fn time_use_lines(report: &TimeUseReport, offset_secs: i32) -> Vec<String> {
     );
     if report.decisions_unknown > 0 {
         lines.push(format!(
-            "  見た記録がなくて分からない判断 {} 件（数えていません）",
+            "  答えたが、見た記録がなくて時間の分からない判断 {} 件",
             report.decisions_unknown
         ));
     }
@@ -238,7 +239,7 @@ mod tests {
             [
                 "■ 判断ごとの人の時間（最初に見てから答えるまで）（1）",
                 "  ［deck］どちらの案で進めますか：12分（a1）",
-                "  見た記録がなくて分からない判断 2 件（数えていません）",
+                "  答えたが、見た記録がなくて時間の分からない判断 2 件",
             ]
         );
     }

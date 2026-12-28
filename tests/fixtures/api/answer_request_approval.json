@@ -1,0 +1,14 @@
+{
+  "answer": {
+    "data": {
+      "remember": false
+    },
+    "kind": "allow"
+  },
+  "approval": {
+    "choice": "allow_once",
+    "fingerprint": "sha256:0f1e2d3c",
+    "generation": "4f0c2a7e-1111-4222-8333-944455556666"
+  },
+  "idempotency_key": "9b2d6c1e-answer-0007"
+}

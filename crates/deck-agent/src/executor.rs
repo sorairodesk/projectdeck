@@ -16,7 +16,11 @@ use deck_api::{AgentSession, DeckEvent, HostId, SessionId, Timestamp, TraceSpan,
 
 use crate::machine::Machine;
 use crate::otel::TraceExport;
-use crate::{AgentError, ImageInput, LaunchSpec, PermissionDecision};
+use crate::{
+    AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalExpiry,
+    ExecutorRoute, ExpireApprovalErrorKind, ExpiryPlan, ImageInput, LaunchGeneration, LaunchSpec,
+    LimitSeen, PauseStop, PauseView, PermissionDecision, RecoveryTarget,
+};
 
 /// コーディングエージェントの CLI 1種類。
 pub trait Executor: Send + Sync + fmt::Debug {
@@ -48,6 +52,160 @@ pub trait Executor: Send + Sync + fmt::Debug {
         host: HostId,
         pid: u32,
     ) -> Box<dyn ExecutorSession>;
+    /// 起動の前に CLI の版が確定している必要があるか。`true` の実行役（Codex）は、版が読めるまで（起動の
+    /// 期限の枠内で）待ち、読めなければ起動しない。Claude は読めなくても起動する（今までどおり）。
+    fn requires_verified_version(&self) -> bool {
+        false
+    }
+    /// 子孫（子プロセスが始めたプロセス）が消えるまで、終了も実行枠の解放も待つか。
+    ///
+    /// `true` なら、直接の子が終わっても、子孫の停止を確認するまで、終わりの出来事を出さず、実行枠を空けない。
+    /// 既定は `false`：直接の子の終わりだけを待つ（Claude の動き。#90 設計 v2.9 §2.2「孤児隔離の新規要件を既存
+    /// Claude に暗黙適用しない」）。グループの作成・登録・停止の証拠（#773）は、この値で変わらない。
+    fn supervise_descendants(&self) -> bool {
+        false
+    }
+    /// この実行役のセッションが使う経路（保存済み `executor_route` と照合する）。
+    fn route(&self) -> ExecutorRoute {
+        ExecutorRoute::ClaudeCode
+    }
+    /// 起動の前の検査（v2.9 §2.1）。同期・I/Oなしで、実行先・argv・環境・実効の承認方針と sandbox を決める。
+    /// 失敗したらプロセスを起動せず、他の実行役へ自動で代わらない。既定は、検査をしない実行役（Claude）のためのもので、
+    /// 失敗しない。argv は決めずに空で返し、起動役が [`Self::args`] で作る（指示のファイルを読むので、ここでは呼ばない）。
+    /// `version_args`・`trace_env` は実行も上書きもしない。
+    fn prepare_launch(
+        &self,
+        request: &LaunchPreparationRequest<'_>,
+    ) -> Result<PreparedLaunch, LaunchPreparationError> {
+        Ok(PreparedLaunch {
+            program: None,
+            version: request.cli_version.clone(),
+            cwd: request.spec.cwd.clone(),
+            argv: Vec::new(),
+            env: self
+                .launch_env()
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            env_remove: Vec::new(),
+            approval_policy: None,
+            sandbox: None,
+            required_capabilities: Vec::new(),
+        })
+    }
+}
+
+/// 起動の区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchKind {
+    Start,
+    Resume,
+}
+
+/// 再開の束縛（保存済み。再開は同じ実行役・作業領域・プロファイル版・thread だけ）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeBinding {
+    pub thread_id: String,
+    pub cwd: std::path::PathBuf,
+    pub profile_revision: u64,
+}
+
+/// [`Executor::prepare_launch`] の入力。束縛済みのプロファイル・設定版・要求の方針は実行役が持つ。
+#[derive(Debug, Clone)]
+pub struct LaunchPreparationRequest<'a> {
+    pub spec: &'a LaunchSpec,
+    pub kind: LaunchKind,
+    /// 起動の前に読んだ CLI の版（読めなければ `None`）。
+    pub cli_version: Option<String>,
+    /// `kind == Resume` のとき、保存済みの束縛。
+    pub resume: Option<ResumeBinding>,
+}
+
+/// Codex の承認方針。`on-failure` は旧互換で、初版は選べない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalPolicy {
+    Untrusted,
+    OnRequest,
+    OnFailure,
+    Never,
+}
+
+/// Codex の sandbox。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+/// 検査を通った起動の内容。秘密の値は持たない。
+///
+/// 今は、断るかどうかと、断らなかったときの方針の記録だけに使う。**起動は、まだこの値からは組み立てない。**
+/// 検査をしない実行役（Claude）では、`argv` は空、`program` は `None` で、「決めていない」の意味。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedLaunch {
+    /// 検証済みの実行先。`None` は既存どおり launcher の `program`。
+    pub program: Option<std::path::PathBuf>,
+    pub version: Option<String>,
+    pub cwd: std::path::PathBuf,
+    pub argv: Vec<String>,
+    /// 許可する環境変数（キーと値）。
+    pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+    pub approval_policy: Option<ApprovalPolicy>,
+    pub sandbox: Option<SandboxMode>,
+    pub required_capabilities: Vec<String>,
+}
+
+/// 起動の前の検査で断った理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchPreparationError {
+    BinaryUnverified,
+    UnsupportedVersion,
+    InvalidLaunchSpec,
+    ApprovalPolicyRejected,
+    SandboxRejected,
+    ReviewTargetMissing,
+    CapabilityUnavailable,
+    ResumeBindingMismatch,
+    /// ホストの隔離（承認後も効くもの）を独立に確認できない。
+    HostIsolationUnverified,
+}
+
+impl LaunchPreparationError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BinaryUnverified => "binary_unverified",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::InvalidLaunchSpec => "invalid_launch_spec",
+            Self::ApprovalPolicyRejected => "approval_policy_rejected",
+            Self::SandboxRejected => "sandbox_rejected",
+            Self::ReviewTargetMissing => "review_target_missing",
+            Self::CapabilityUnavailable => "capability_unavailable",
+            Self::ResumeBindingMismatch => "resume_binding_mismatch",
+            Self::HostIsolationUnverified => "host_isolation_unverified",
+        }
+    }
+}
+
+/// 起動のあと、送受信を始めてよいか（Codex の initialize → 認証 → thread の確認）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Initializing(ReadinessStage),
+    Ready,
+    /// 契約に合わない。ターンを始めない。
+    Rejected,
+}
+
+/// 初期化のどこまで進んだか（期限の種類を分ける）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadinessStage {
+    /// 子の起動と `initialize` の応答待ち（全体で10秒）。
+    Initialize,
+    /// 認証の確認待ち（30秒）。
+    Auth,
+    /// `thread/start`・`thread/resume` の応答待ち（30秒）。
+    Thread,
 }
 
 /// 1つのセッションの状態。CLI の出力の行と Deck からの操作を受けて、[`SessionOutput`] を返す。
@@ -59,6 +217,11 @@ pub trait ExecutorSession: Send {
     fn exit_code(&self) -> Option<Option<i32>>;
     /// ターンを処理している。
     fn busy(&self) -> bool;
+    /// ターンの外で動き続けている裏の作業（コマンド、サブエージェント）の数。プロセスを終わらせると
+    /// 失われる。知らせない実行役は 0（#807）。
+    fn background_tasks(&self) -> usize {
+        0
+    }
     /// Deck が終わらせようとしている。このあとシグナルで終わっても失敗にしない。
     fn set_closing(&mut self);
     /// 起動する前に読んだ CLI の版（#225 の③）。[`ExecutorSession::started`] より先に呼ぶ。CLI が
@@ -83,19 +246,122 @@ pub trait ExecutorSession: Send {
     ) -> Result<SessionOutput, AgentError>;
     /// 今のターンを止める。`request_id` は CLI への要求に付ける ID。
     fn interrupt(&mut self, request_id: &str, now: Timestamp) -> Result<SessionOutput, AgentError>;
+    /// 回収の対象（元の世代・ターン）を止める。既定は「今のターンを止める」（Claude は1ターンずつなので同じ）。
+    /// 対象のターンが今のターンでなければ、何も送らずに空の出力を返す（別のターンを止めない）。
+    fn interrupt_target(
+        &mut self,
+        request_id: &str,
+        _target: &crate::RecoveryTarget,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        self.interrupt(request_id, now)
+    }
+    /// 回収の対象のターンが終わった（または別の世代・ターンに替わった）。既定はセッション全体の `busy` の否定。
+    fn target_settled(&self, _target: &crate::RecoveryTarget) -> bool {
+        !self.busy()
+    }
+    /// プロセスを終わらせる前に、今のターンを止める。利用者や bot が止めたことにはしない（#1237）。
+    fn interrupt_to_close(
+        &mut self,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        self.interrupt(request_id, now)
+    }
+    /// 版を切り替える前に、操作の切れ目で一時停止するように頼む・やめる（#1237）。何度付けても同じ。
+    /// 切れ目で止められない実行役は何もしない（ターンの終わりまで待つ）。
+    fn set_pausing(&mut self, _pausing: bool, _now: Timestamp) -> SessionOutput {
+        SessionOutput::default()
+    }
+    /// 今の様子。
+    fn pause_view(&self) -> PauseView {
+        PauseView {
+            in_turn: self.busy(),
+            ..PauseView::default()
+        }
+    }
+    /// 前に呼んでから、一時停止で止まった知らせを取り出す。
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        Vec::new()
+    }
+    /// 時間で変わる状態を進める。[`crate::ClaudeRuntime`] が、出来事を取り出すたびに呼ぶ。
+    fn tick(&mut self, _now: Timestamp) -> SessionOutput {
+        SessionOutput::default()
+    }
     /// CLI の stdout の1行。
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput;
     /// プロセスが終わった。
     fn exit(&mut self, code: Option<i32>, now: Timestamp) -> SessionOutput;
+    /// 送受信を始めてよいか。Claude は起動した時点で `Ready`。
+    fn readiness(&self) -> Readiness {
+        Readiness::Ready
+    }
+    /// この起動世代（[`crate::CliRuntime`] が採番して渡す）。Claude は使わない。
+    fn set_generation(&mut self, _generation: LaunchGeneration) {}
+    /// 承認の経路。
+    fn route(&self) -> ExecutorRoute {
+        ExecutorRoute::ClaudeCode
+    }
+    /// 人の承認の回答（Codex 用。v2.9 §3.1）。受付と消費の境界はここ。Claude は呼ばれない（誤経路は拒否）。
+    fn answer_approval(
+        &mut self,
+        _answer: &ApprovalAnswer,
+        _now: Timestamp,
+    ) -> Result<ApprovalAnswerPlan, ApprovalAnswerSessionError> {
+        Err(ApprovalAnswerSessionError::WrongRoute)
+    }
+    /// 承認の期限処理（Codex 用。v2.9 §3.3）。人の回答と同じ表・同じ印を使う。
+    fn expire_approval(
+        &mut self,
+        _expiry: &ApprovalExpiry,
+        _now: Timestamp,
+    ) -> Result<ExpiryPlan, ExpireApprovalErrorKind> {
+        Err(ExpireApprovalErrorKind::WrongRoute)
+    }
+    /// 書込み直前の検査用：この要求の許可を、まだ出してよい範囲か（世代・束縛・範囲）。既に消費された
+    /// 束縛を引く。Claude は常に `false`。
+    fn writer_scope_ok(&self, _request_id: &str, _allow: bool) -> bool {
+        false
+    }
+    /// 世代をまたぐ回収の対象（元世代で確認できたターンを持つ）。
+    fn recovery_target(&self) -> Option<RecoveryTarget> {
+        None
+    }
+    /// 組立て時の期限（`DeadlineElapsed`）で返信を作らなかったとき、人の確定（許可／拒否・非 Expired）を
+    /// 判断待ちの終端として出す。元の ID は消費済み。送らなかったことは送達の欄に別に残る。
+    fn close_after_deadline(&mut self, _answer: &ApprovalAnswer, _now: Timestamp) -> SessionOutput {
+        SessionOutput::default()
+    }
+    /// 保留中の承認要求の Deck 要求 ID。
+    fn open_approvals(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// 承認要求の操作指紋（UI へは出さない。deck-service が保存して回答・期限処理に添える）。
+    fn approval_fingerprint(&self, _request_id: &str) -> Option<String> {
+        None
+    }
+    /// 消費済み印の件数（容量の観測用。早期削除はしない）。
+    fn consumed_stamps(&self) -> usize {
+        0
+    }
+    /// 必須フレームの破損・契約不一致などで、このプロセスをもう信用できない。ランタイムが子を止める。
+    fn fatal(&self) -> bool {
+        false
+    }
+    /// 試験用：消費済みの許可の範囲を、検査後に取り消す（writer 直前の範囲検査の注入）。
+    #[doc(hidden)]
+    fn revoke_scope(&mut self, _request_id: &str) {}
 }
 
-/// 状態を変えた結果。`events` と `spans` は deck-service に渡し、`replies` は CLI の stdin に書く。
+/// 状態を変えた結果。`replies` のほかは deck-service に渡し、`replies` は CLI の stdin に書く。
 #[derive(Debug, Default)]
 pub struct SessionOutput {
     pub events: Vec<DeckEvent>,
     pub replies: Vec<String>,
     /// 実行の記録（#160）。出来事とは別に保存する。
     pub spans: Vec<TraceSpan>,
+    /// 利用枠の知らせ（#1223）。知らせない実行役は空。
+    pub limits: Vec<LimitSeen>,
 }
 
 /// Claude Code（`claude -p --input-format stream-json --output-format stream-json`）。
@@ -103,10 +369,13 @@ pub struct SessionOutput {
 pub struct ClaudeCodeExecutor;
 
 /// Deck が起動する `claude` に渡す環境変数。
-const CLAUDE_LAUNCH_ENV: [(&str, &str); 2] = [
+const CLAUDE_LAUNCH_ENV: [(&str, &str); 3] = [
     ("CLAUDE_CODE_ENTRYPOINT", "project-deck"),
     // `running`・`requires_action`・`idle` の出来事を出させる。
     ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
+    // 裏のサブエージェントが動いていても、ターンの終わりで `idle` を出させる（#1237）。裏だけ動く会話を
+    // 「作業中」と見せるのは、`background_tasks_changed` を見て Deck が決める。
+    ("CLAUDE_CODE_BG_TASKS_REPORT_RUNNING", "0"),
 ];
 
 impl ClaudeCodeExecutor {
@@ -172,6 +441,10 @@ impl ExecutorSession for Machine {
         Machine::busy(self)
     }
 
+    fn background_tasks(&self) -> usize {
+        Machine::background_tasks(self)
+    }
+
     fn set_closing(&mut self) {
         self.closing = true;
     }
@@ -201,6 +474,30 @@ impl ExecutorSession for Machine {
 
     fn interrupt(&mut self, request_id: &str, now: Timestamp) -> Result<SessionOutput, AgentError> {
         Machine::interrupt(self, request_id, now)
+    }
+
+    fn interrupt_to_close(
+        &mut self,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        Machine::interrupt_to_close(self, request_id, now)
+    }
+
+    fn set_pausing(&mut self, pausing: bool, now: Timestamp) -> SessionOutput {
+        Machine::set_pausing(self, pausing, now)
+    }
+
+    fn pause_view(&self) -> PauseView {
+        Machine::pause_view(self)
+    }
+
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        Machine::take_stops(self)
+    }
+
+    fn tick(&mut self, now: Timestamp) -> SessionOutput {
+        Machine::tick(self, now)
     }
 
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput {

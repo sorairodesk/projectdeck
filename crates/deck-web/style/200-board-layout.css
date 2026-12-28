@@ -1,10 +1,13 @@
 /* 企画の看板と、右の bot の欄 */
-.works-split { display: grid; grid-template-columns: minmax(0, 1fr) var(--width-list); gap: var(--space-6); align-items: start; }
+.works-split { display: grid; grid-template-columns: minmax(0, 1fr) var(--width-list); gap: var(--space-6); align-items: start; align-content: start; }
+/* 本文の残りまで伸ばす。上の知らせが出入りすると大きさが変わり、bot の欄が高さを決め直す（bot_pane.rs）。
+   中の並びは上に詰めたままで、見た目は変わらない */
+main > .works-split { flex: 1 0 auto; }
 .works-center { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
 .works-center > .works-head { padding-right: var(--width-tools); margin-bottom: 0; }
 .works-center .works-name { font-weight: var(--weight-strong); }
 .works-stats { white-space: nowrap; }
-.works-back, .bot-backdrop, .col-switch { display: none; }
+.works-back, .bot-backdrop { display: none; }
 /* bot の欄は既定で閉じ、看板を広く使う（#351）。見出しの bot のボタンで開け閉めし、広い画面では
    開け閉めを覚える（works.rs）。閉じているときは看板が全幅になる */
 .works-bot { display: inline-flex; align-items: center; justify-content: center; }

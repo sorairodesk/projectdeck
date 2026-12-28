@@ -1,0 +1,35 @@
+name: Preview inspect
+
+# 作っているアプリの要素を選ぶスクリプト（crates/deck-service/src/preview_proxy/inspect.js、#102）の試験。
+# スクリプトか試験を変えた PR でだけ回す。組み立てがないので1分ほどで終わる。必須のチェックではない。
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/deck-service/src/preview_proxy/inspect.js
+      - crates/deck-service/tests/inspect/**
+      - crates/deck-web/a11y-browser/package-lock.json
+      - .github/workflows/preview-inspect.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-inspect-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: ソースの場所の読み方
+        run: node --test crates/deck-service/tests/inspect/sources.test.mjs
+      - name: 検査の道具の導入
+        working-directory: crates/deck-web/a11y-browser
+        run: npm ci --no-audit --no-fund
+      - name: ブラウザで要素を選ぶ
+        run: |
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-service/tests/inspect/browser.mjs

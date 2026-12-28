@@ -183,8 +183,12 @@ pub fn overnight_lines(mode: &OvernightMode, offset_secs: i32) -> Vec<String> {
 }
 
 fn item_line(item: &AttentionItem) -> String {
+    let mark = match item.high_impact {
+        Some(true) => "（main・費用・権限・公開にかかわる）",
+        _ => "",
+    };
     format!(
-        "  - {}  [{}]",
+        "  - {}{mark}  [{}]",
         item.ask.lines().next().unwrap_or(""),
         item.id.0
     )
@@ -276,6 +280,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -353,9 +358,11 @@ mod tests {
             indexes: vec![0],
             edits: None,
         }));
+        let mut about_main = item("w-2", "main に入れる？");
+        about_main.high_impact = Some(true);
         let summary = OvernightSummary {
             night,
-            waiting: vec![item("w-1", "設計を選ぶ")],
+            waiting: vec![item("w-1", "設計を選ぶ"), about_main],
             decided: vec![decided, item("a-2", "Issue を閉じる？")],
             undo: vec![OvernightUndo {
                 attention: AttentionId("a-1".into()),
@@ -369,8 +376,9 @@ mod tests {
             overnight_summary_lines(&summary, JST),
             [
                 "夜：12/13 23:00 〜 12/14 08:00",
-                "答えを待っている判断（1 件）",
+                "答えを待っている判断（2 件）",
                 "  - 設計を選ぶ  [w-1]",
+                "  - main に入れる？（main・費用・権限・公開にかかわる）  [w-2]",
                 "Deck が決めた判断（2 件）",
                 "  - PR を入れる？  [a-1]",
                 "    選んだ：進める",

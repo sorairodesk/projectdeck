@@ -4,7 +4,7 @@
 #   deckctl install <版> <ソースのフォルダ>  ソースから版を作って releases/<版>/ に置く
 #   deckctl preflight <版>                   本番の保存先の写しで、待機の起動を確かめる（本番は触らない）
 #   deckctl switch [--no-drain] [--force] <版>  前の版を止め、新しい版を空いた枠で立て、確かめてから入口を向け直す。
-#                                            作業中のセッションがあれば、先にドレインでターンが終わるのを待つ
+#                                            作業中のセッションがあれば、先にドレインで一時停止するか、ターンが終わるのを待つ
 #   deckctl rollback                         1つ前の版へ同じ手順で戻す
 #   deckctl status                           今の版・前の版・動いているかを出す
 #   deckctl health <host:port> [<host:port>] 起動確認だけを行う（API と、あればクラウドの MCP）
@@ -17,12 +17,13 @@
 # 仕組みと決まりは docs/release-switch.md と docs/data-compat.md、AI の構成は docs/agent-config.md。
 #
 # 置き場所（DECK_HOME、既定 ~/.local/share/projectdeck-deploy）:
-#   config.json             本番の設定（bind・web_dir・cloud_mcp.bind は版ごとに上書きする）
+#   config.json             本番の設定（bind・web_dir・cloud_mcp.bind・preview.bind は版ごとに上書きする）
+#   claude-accounts.json など  サービスが設定の隣から読むファイル（SIDE_FILES）。進めるとき、版のフォルダへ写す
 #   entry.json              入口（deck-entry）の設定
 #   active.json             今の版と中継先。入口が接続ごとに読む
 #   previous                1つ前の版の名前
-#   releases/<版>/          bin/（deck-service・deck-store-admin・deck-entry）、site/web/、config.json、
-#                           release.json（版・commit・repo・作った時刻）
+#   releases/<版>/          bin/（deck-service・deck-store-admin・deck-entry）、site/web/、config.json と隣のファイル、
+#                           release.json（版・commit・repo・作った時刻・読める保存先の版）
 #   backups/                切り替えの直前に取った保存先の写し
 #   backups/daily/          deckctl backup の写し（DECK_BACKUP_DIR で変えられる）
 #   backups/.staging/       deckctl backup が保存先を DECK_BACKUP_DIR へ写す前に置く一時の置き場所
@@ -31,6 +32,7 @@
 # 環境変数:
 #   DECK_SYSTEMCTL   サービスを動かす命令（既定 "systemctl --user"）
 #   DECK_SLOT_A=18781,18782  DECK_SLOT_B=18791,18792  DECK_CHECK=18771,18772  枠ごとの API とクラウドのポート
+#                    （3つ目にプレビューの入口のポートを書ける。省くとクラウドのポートの次）
 #   DECK_TOKEN_FILE  起動確認で API に送るトークンのファイル（省くと本番の設定の api_token_file）
 #   DECK_HEALTH_SECS 起動確認を待つ秒数（既定 60）
 #   DECK_SOURCE_REPO install で release.json に書く、版を作ったソースのリポジトリ（owner/name）。
@@ -47,7 +49,10 @@
 #   DECK_AUTO_DRAIN_MINUTES  auto が切り替えの前にドレインで待つ上限の分（既定 30、0 で使わない）
 #   DECK_AUTO_DRAIN_ON_TIMEOUT  その上限を過ぎても作業中のときにすること。postpone（既定）は切り替えを見送り、
 #                         DECK_AUTO_DRAIN_COOLDOWN_MINUTES（既定 30）分あとにまたドレインする。interrupt は割り込む
-#   DECK_SWITCH_DRAIN_MINUTES  手の switch がドレインで待つ上限の分（既定 30）。過ぎたら切り替えをやめる（--force で割り込む）
+#   DECK_AUTO_PAUSE_MINUTES  今の版が作業を一時停止できるとき、ドレインで待つ上限の分（既定 20、0 で一時停止を使わない）
+#   DECK_AUTO_PAUSE_TRIES    その上限に何回続けて届いたら、auto が残った操作に割り込むか（既定 2、0 で割り込まない）
+#   DECK_SWITCH_DRAIN_MINUTES  手の switch がドレインで待つ上限の分（既定は、一時停止できる版で 20、ほかは 30）。
+#                         過ぎたら切り替えをやめる（--force で割り込む）
 set -euo pipefail
 
 DECK_HOME="${DECK_HOME:-$HOME/.local/share/projectdeck-deploy}"
@@ -92,7 +97,9 @@ PY
 }
 
 # 設定（本番の設定か、その版が前に使った設定）から版の設定を作る。待ち受けはこのPCの中（loopback）の
-# 枠のポートだけにし、外からは入口（deck-entry）を通す。
+# 枠のポートだけにし、外からは入口（deck-entry）を通す。プレビューの入口（preview）は PREVIEW_PORT で待ち受け、
+# ブラウザから見えるポートを書いていなければ、元の設定の bind のポート（入口が待ち受ける所）を書き足す。
+# PREVIEW_PORT が空なら、この欄を知らない版なので外す（知らない欄があると起動しない）。
 make_config() { # <元の設定> <出力> <API のポート> <クラウドのポート> <web_dir> [<data_dir>]
     python3 -I - "$@" <<'PY'
 import json, os, sys
@@ -103,6 +110,13 @@ if web:
     config["web_dir"] = web
 if config.get("cloud_mcp"):
     config["cloud_mcp"]["bind"] = f"127.0.0.1:{cloud}"
+preview = config.get("preview")
+if preview and not os.environ.get("PREVIEW_PORT"):
+    del config["preview"]
+elif preview:
+    if not preview.get("public_port") and not preview.get("public_origin"):
+        preview["public_port"] = int(preview["bind"].rsplit(":", 1)[1])
+    preview["bind"] = "127.0.0.1:" + os.environ["PREVIEW_PORT"]
 if rest and rest[0]:
     config["data_dir"] = rest[0]
 # 版は入口（deck-entry）の後ろで動くので、Tailscale Serve の見出しは入口の PROXY の行がある接続だけで
@@ -136,6 +150,96 @@ except BaseException:
         pass
     raise
 PY
+}
+
+# サービスが設定のファイルの隣から読むファイル。これだけを、版の設定の隣へ写す（隣にあるほかのものは写さない）。
+# deck-service の CONFIG_SIDE_FILES と同じにする（ずれると crates/deck-service/tests/deploy.rs が落ちる）。
+SIDE_FILES="claude-accounts.json claude-prices.json second-review.json github-identities.json work-autonomy.json agent-traces-off"
+
+# SIDE_FILES を、元の設定の隣から作る設定の隣へ写す。元にないものは、作る設定の隣からも消す（外した設定が、
+# 前に写したファイルで効き続けないように）。書き込む前に全部を読むので、読めないものがあれば何も変えない。
+# symlink は中身を写す。鍵や名義を書くことがあるので、設定と同じく持ち主だけが読めるように作る。
+copy_side_files() { # <元の設定> <出力の設定>
+    # shellcheck disable=SC2086  # 名前を1つずつ渡す
+    python3 -I - "$1" "$2" $SIDE_FILES <<'PY' || die "設定の隣のファイルを写せない"
+import os, stat, sys
+base, out, *names = sys.argv[1:]
+source, target = os.path.dirname(base), os.path.dirname(out)
+files = {}
+for name in names:
+    path = os.path.join(source, name)
+    if not os.path.lexists(path):
+        files[name] = None
+        continue
+    try:
+        mode = os.stat(path).st_mode
+        if not stat.S_ISREG(mode):
+            raise OSError("普通のファイルでない")
+        with open(path, "rb") as f:
+            files[name] = (f.read(), (0o600 & mode) | 0o400)
+    except OSError as error:
+        sys.exit(f"deckctl: {path} を読めない: {error.strerror or error}")
+for name, found in files.items():
+    path = os.path.join(target, name)
+    tmp = path + ".tmp"
+    for stale in (tmp,) if found else (tmp, path):
+        try:
+            os.unlink(stale)
+        except FileNotFoundError:
+            pass
+    if not found:
+        continue
+    data, mode = found
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+PY
+}
+
+# 戻す版は、前に動いたときの隣のファイルのまま起こす（新しい書き方を、古い版は読めずに起動しないことがある）。
+# 今の本番の設定の隣と違えば、名前だけを知らせる文を出す（中身は出さない）。同じなら何も出さない。
+side_files_note() { # <戻す版の設定>
+    local name now="$DECK_HOME" used differ=""
+    used="$(dirname "$1")"
+    for name in $SIDE_FILES; do
+        if [ -e "$now/$name" ] || [ -e "$used/$name" ]; then
+            cmp -s "$now/$name" "$used/$name" || differ="$differ $name"
+        fi
+    done
+    [ -z "$differ" ] || printf '戻す版は、前に動いたときの設定の隣のファイルを使う。今の %s と違うもの:%s' "$DECK_HOME" "$differ"
+}
+
+# 枠のポート（API、クラウド、プレビューの入口）を、空白で分けて出す。
+slot_ports() { # <DECK_SLOT_A などの値>
+    local api cloud preview
+    IFS=, read -r api cloud preview <<<"$1"
+    printf '%s %s %s' "$api" "$cloud" "${preview:-$((cloud + 1))}"
+}
+
+# 版がプレビューの入口（config.json の preview、#102）を知っていれば、そのポートを返す。知らない版の
+# 設定からは欄を外すので、設定に書いてあれば知らせる。
+preview_port() { # <版の deck-service> <元の設定> <ポート> <API のポート> <クラウドのポート>
+    local out
+    out="$("$1" --features 2>/dev/null)" || out=""
+    if grep -qx 'preview-v1' <<<"$out"; then
+        if [ -n "$(config_field "$2" preview.bind)" ] && { [ "$3" = "$4" ] || [ "$3" = "$5" ]; }; then
+            die "プレビューの入口のポート $3 が、同じ枠の API かクラウドのポートと重なる（DECK_SLOT_A・DECK_SLOT_B・DECK_CHECK の3つ目に別のポートを書く）"
+        fi
+        printf '%s' "$3"
+    elif [ -n "$(config_field "$2" preview.bind)" ]; then
+        say "注意: この版はプレビューの入口（preview）を知らないので、版の設定から外す" >&2
+    fi
 }
 
 # 入口（deck-entry）が loopback の外（tailnet など）で API を待ち受けるのに、版の設定に api_token_file が
@@ -239,11 +343,67 @@ print(f"v{version}" + (f"（v{floor[0]} 以降の版で読める）" if floor el
 PY
 }
 
+# 保存先を読める最も古い版（番号だけ）。保存先がまだなければ 0。印の表（deck_compat）がない保存先は、今の版で
+# しか読めない。読めなければ 0 以外で終わる。
+store_floor() { # <保存先>
+    [ -f "$1" ] || { echo 0; return 0; }
+    python3 -I - "$1" 2>/dev/null <<'PY'
+import pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+floor = None
+if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deck_compat'").fetchone():
+    floor = db.execute("SELECT min_reader FROM deck_compat WHERE id = 1").fetchone()
+print(int((floor or db.execute("PRAGMA user_version").fetchone())[0]))
+PY
+}
+
+# その版が読める保存先の版。版を置くとき（install）に書く。書いていない版は、書くようになる前の版とみなす。
+UNRECORDED_READS=41
+release_reads() { # <版>
+    python3 -I - "$(release_dir "$1")/release.json" "$UNRECORDED_READS" <<'PY'
+import json, sys
+try:
+    reads = json.load(open(sys.argv[1])).get("reads_store")
+except (OSError, ValueError, AttributeError):
+    reads = None
+print(reads if type(reads) is int else sys.argv[2])
+PY
+}
+
+# 版が保存先を読めるか。読めなければ、理由を STORE_REFUSAL に入れて 1 を返す（確かめられないときも同じ）。
+STORE_REFUSAL=""
+STORE_FLOOR=""
+store_readable_by() { # <版> <保存先>
+    local reads
+    STORE_FLOOR=""
+    STORE_FLOOR="$(store_floor "$2")" || {
+        STORE_REFUSAL="保存先を読める版を確かめられない: $2"
+        return 1
+    }
+    reads="$(release_reads "$1")"
+    ((STORE_FLOOR > reads)) || return 0
+    STORE_REFUSAL="保存先は v$STORE_FLOOR 以降の版でしか読めないが、$1 が読めるのは v$reads まで"
+    return 1
+}
+
+# 戻す先が保存先を読めないので切り替えなかったときの終わり方（deckctl auto が見分ける）。
+EXIT_UNREADABLE=3
+# 待っている間に、ほかの deckctl が版を替えていたので、切り替えなかったときの終了コード。
+EXIT_MOVED=4
+refuse_unreadable() { # <文>
+    printf 'deckctl: %s\n' "$1" >&2
+    printf 'deckctl: 読めない間の決まりと直し方は docs/release-switch.md の「前の版が保存先を読めないとき」\n' >&2
+    exit "$EXIT_UNREADABLE"
+}
+
 active_field() {
     local file="$DECK_HOME/active.json"
     [ -f "$file" ] || return 0
     python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$file" "$1"
 }
+
+# 今の版と、それに切り替えた時刻。待っている間に、ほかの deckctl（手の rollback など）が版を替えたかを見分ける。
+active_id() { printf '%s %s' "$(active_field version)" "$(active_field switched_at)"; }
 
 active_target() { # <名前>  今の版の中継先（host:port）。PROXY の行を送る中継先（proxy_targets）も見る
     python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1])); n=sys.argv[2]; print((a.get("targets") or {}).get(n) or (a.get("proxy_targets") or {}).get(n) or "")' \
@@ -252,11 +412,13 @@ active_target() { # <名前>  今の版の中継先（host:port）。PROXY の�
 
 # <PROXY の行: 1 か 0> が 1 なら、api の中継先を proxy_targets に書き、入口に中継の初めに PROXY の行を
 # 送らせる（#148。check_entry_tailscale）。cloud へは送らない。
-write_active() { # <版> <枠> <API のポート> <クラウドのポート> <前の版> <PROXY の行: 1 か 0>
-    python3 -I - "$DECK_HOME/active.json" "$@" <<'PY'
+write_active() { # <版> <枠> <API のポート> <クラウドのポート> <前の版> <PROXY の行: 1 か 0> <プレビューの入口のポートか空>
+    if ! python3 -I - "$DECK_HOME/active.json" "$@" <<'PY'
 import datetime, json, os, sys
-out, version, slot, api, cloud, previous, proxy = sys.argv[1:]
+out, version, slot, api, cloud, previous, proxy, preview = sys.argv[1:]
 targets = {"api": f"127.0.0.1:{api}", "cloud": f"127.0.0.1:{cloud}"}
+if preview:
+    targets["preview"] = f"127.0.0.1:{preview}"
 active = {
     "version": version,
     "slot": slot,
@@ -274,6 +436,7 @@ with open(tmp, "w") as f:
     f.write("\n")
 os.replace(tmp, out)  # 入口が書きかけを読まないよう、置き換えで書く
 PY
+    then return 1; fi
     if [ -n "$5" ]; then
         printf '%s\n' "$5" >"$DECK_HOME/previous.tmp"
         mv "$DECK_HOME/previous.tmp" "$DECK_HOME/previous"
@@ -364,13 +527,16 @@ cmd_install() {
     cp "$target/release/deck-service" "$target/release/deck-store-admin" \
         "$target/release/deck-entry" "$work/bin/"
     "$source/crates/deck-web/build.sh" "$work/site/web"
+    # この版が読める保存先の版。戻す前に、保存先の側の印（min_reader）と比べる。
+    local reads
+    reads="$("$work/bin/deck-service" --features | sed -n 's/^store-v\([0-9][0-9]*\)$/\1/p')" || reads=""
     # repo（owner/name）は、マージキューが「本番に入った」を見るリポジトリを決める。
     # DECK_SOURCE_REPO があればそれを、なければ origin の URL（GitHub の形）から読む。
     python3 -I - "$work/release.json" "$version" \
         "$(git -C "$source" rev-parse HEAD 2>/dev/null || true)" \
-        "${DECK_SOURCE_REPO:-$(git -C "$source" remote get-url origin 2>/dev/null || true)}" <<'PY'
+        "${DECK_SOURCE_REPO:-$(git -C "$source" remote get-url origin 2>/dev/null || true)}" "$reads" <<'PY'
 import datetime, json, re, sys
-out, version, commit, origin = sys.argv[1:]
+out, version, commit, origin, reads = sys.argv[1:]
 
 def repo_of(url):
     # owner/name、git@github.com:owner/name.git、https://github.com/owner/name(.git)、
@@ -379,12 +545,15 @@ def repo_of(url):
     m = re.fullmatch(r"(?:[^/:@]+@[^:/]+:|[a-z+]+://(?:[^@/]+@)?[^/]+/)?([^/:\s]+)/([^/\s]+?)(?:\.git)?/?", url)
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
-json.dump({
+release = {
     "version": version,
     "commit": commit or None,
     "repo": repo_of(origin),
     "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-}, open(out, "w"), indent=2)
+}
+if reads:
+    release["reads_store"] = int(reads)
+json.dump(release, open(out, "w"), indent=2)
 PY
     mv "$work" "$dest"
     say "置いた: $dest"
@@ -392,7 +561,7 @@ PY
 
 cmd_preflight() {
     [ $# -eq 1 ] || die "使い方: deckctl preflight <版>"
-    local version="$1" rel data db snap api cloud pid ok=0
+    local version="$1" rel data db snap api cloud preview pid ok=0
     check_version_name "$version"
     rel="$(release_dir "$version")"
     [ -x "$rel/bin/deck-service" ] || die "版がない: $rel"
@@ -401,9 +570,12 @@ cmd_preflight() {
     mkdir -p "$DECK_HOME/preflight"
     check_entry_token "$(base_config)"
     check_entry_tailscale "$(base_config)" "$rel"
+    read -r api cloud preview <<<"$(slot_ports "$CHECK")"
+    preview="$(preview_port "$rel/bin/deck-service" "$(base_config)" "$preview" "$api" "$cloud")" || exit 1
     snap="$(mktemp -d "$DECK_HOME/preflight/$version.XXXXXX")"
     # data_dir になるので、本番と同じく持ち主だけが入れるように作る（起動前の検査が注意を出さないように）。
     mkdir -p -m 700 "$snap/data"
+    copy_side_files "$(base_config)" "$snap/config.json"
     say "本番の保存先の写しを作る: $snap"
     if [ -f "$db" ]; then
         local copy
@@ -423,8 +595,7 @@ cmd_preflight() {
         done
         if [ "$skip" = 0 ]; then cp -a "$entry" "$snap/data/"; fi
     done
-    IFS=, read -r api cloud <<<"$CHECK"
-    make_config "$(base_config)" "$snap/config.json" "$api" "$cloud" "$rel/site" "$snap/data"
+    PREVIEW_PORT="$preview" make_config "$(base_config)" "$snap/config.json" "$api" "$cloud" "$rel/site" "$snap/data"
     say "待機の起動で確かめる（127.0.0.1:$api）"
     "$rel/bin/deck-service" --standby "$snap/config.json" >"$snap/service.log" 2>&1 &
     pid=$!
@@ -460,11 +631,12 @@ detach_if_inside_service() { # <コマンド> <引数…>
     systemd-run --user --collect --unit="$unit" --setenv=DECK_HOME="$DECK_HOME" \
         --setenv=DECK_DETACHED=1 ${DECK_TOKEN_FILE:+--setenv=DECK_TOKEN_FILE="$DECK_TOKEN_FILE"} \
         ${DECK_SWITCH_DRAIN_MINUTES:+--setenv=DECK_SWITCH_DRAIN_MINUTES="$DECK_SWITCH_DRAIN_MINUTES"} \
+        ${DECK_AUTO_PAUSE_MINUTES:+--setenv=DECK_AUTO_PAUSE_MINUTES="$DECK_AUTO_PAUSE_MINUTES"} \
         ${DECK_AUTO_DRAIN_POLL:+--setenv=DECK_AUTO_DRAIN_POLL="$DECK_AUTO_DRAIN_POLL"} \
         -- "$(readlink -f "$0")" "$@" >/dev/null
     say "Deck の中から呼ばれたので、別のユニット $unit で動かした。進み具合: journalctl --user -u $unit -f"
     if [ "$1" = switch ]; then
-        say "切り替えは作業中のターンが終わるのを待つ（このセッションのターンも数える）。このターンを終えると進む"
+        say "切り替えは作業中のターンが終わるか、操作の切れ目で一時停止するのを待つ（このセッションも数える）。このターンを終えると進む"
     fi
     exit 0
 }
@@ -474,31 +646,98 @@ take_lock() {
     flock -n 9 || die "ほかの deckctl が切り替えかバックアップをしている"
 }
 
-# 前の版を止めてから入口を向け直すまでに失敗・中断したら、前の版を立て直す。
+# 前の版を止めてから入口を向け直すまでに失敗・中断したら、前の版を立て直す。前の版が保存先を読めなくなって
+# いれば、読める新しい版で復旧する。
 SWITCH_STOPPED=""
 SWITCH_NEW=""
+SWITCH_DB=""
+# 前の版を止めたときの、保存先を読める最も古い版。前の版はこれで動いていたので、ここまでは読める。
+SWITCH_FLOOR=""
+# 新しい版の枠・ポート・PROXY の行・プレビューの入口のポート（write_active に渡す）。
+SWITCH_PLACE=()
 recover() {
     local status=$?
     trap - EXIT INT TERM HUP
     if [ -n "$SWITCH_NEW" ]; then
         say "切り替えが途中で終わったので、元に戻す"
         ctl stop "deck-service@$SWITCH_NEW.service" || true
-        if [ -n "$SWITCH_STOPPED" ]; then
-            ctl start "deck-service@$SWITCH_STOPPED.service" || true
-            local cur_cloud=""
-            cur_cloud="$(cloud_target "$(release_dir "$SWITCH_STOPPED")/config.json" "$(active_target cloud | cut -d: -f2)")"
-            if wait_healthy "$(active_target api)" "$cur_cloud" "$(has_web "$SWITCH_STOPPED")"; then
-                say "$SWITCH_STOPPED に戻った（入口は向け直していない）"
-            else
-                say "$SWITCH_STOPPED も起動確認を通らない。保存先の形が変わっていれば、写しから戻す（docs/release-switch.md）"
-            fi
-        else
+        if [ -z "$SWITCH_STOPPED" ]; then
             say "前の版は入口の外にあるので、手で起こし直す（docs/release-switch.md の最初の移行）"
+        elif store_readable_by "$SWITCH_STOPPED" "$SWITCH_DB" ||
+            { [ -n "$STORE_FLOOR" ] && [ -n "$SWITCH_FLOOR" ] && ((STORE_FLOOR <= SWITCH_FLOOR)); }; then
+            restart_stopped || say "$SWITCH_STOPPED も起動確認を通らない。保存先の形が変わっていれば、写しから戻す（docs/release-switch.md）"
+        else
+            recover_with_new
         fi
     fi
     # 前の版を止められずに残ったときも、入ったドレインを解く（起こし直した版には何もしない）。
     if [ -n "$DRAIN_STARTED" ]; then auto_drain stop || true; fi
     exit "$((status == 0 ? 1 : status))"
+}
+
+# 止めた版を、元の枠と設定のまま起こし直す（入口は向け直していない）。
+restart_stopped() {
+    ctl start "deck-service@$SWITCH_STOPPED.service" || true
+    local cur_cloud
+    cur_cloud="$(cloud_target "$(release_dir "$SWITCH_STOPPED")/config.json" "$(active_target cloud | cut -d: -f2)")"
+    wait_healthy "$(active_target api)" "$cur_cloud" "$(has_web "$SWITCH_STOPPED")" || return 1
+    say "$SWITCH_STOPPED に戻った（入口は向け直していない）"
+}
+
+# 前の版が保存先を読めないときの復旧。新しい版を起こし直し、普段の切り替えの後半（入口と、次に起動するユニット）
+# まで済ませて、入口から答えたときだけ復旧したと言う。前の版は起こさない。
+recover_with_new() {
+    say "前の版 $SWITCH_STOPPED は起こさない（$STORE_REFUSAL）。$SWITCH_NEW を起こし直す"
+    ctl start "deck-service@$SWITCH_NEW.service" || true
+    if finish_switch "$SWITCH_NEW" "$SWITCH_STOPPED" "${SWITCH_PLACE[@]}" &&
+        enable_only "$SWITCH_NEW" "$SWITCH_STOPPED" && auto_entry_answers "$SWITCH_NEW" "$HEALTH_SECS"; then
+        say "新しい版 $SWITCH_NEW で復旧した（入口も $SWITCH_NEW を向いている）"
+        return 0
+    fi
+    auto_notify "本番が答えていません" "$SWITCH_NEW への切り替えに失敗し、前の版 $SWITCH_STOPPED は保存先を読めない（$STORE_REFUSAL）ので起こしていない。$SWITCH_NEW での復旧も確かめられない。手で見てください（deckctl status、docs/release-switch.md の「前の版が保存先を読めないとき」）"
+}
+
+# 起こした版の起動確認と、入口の向け直し。
+finish_switch() { # <版> <前の版> <枠> <API のポート> <クラウドのポート> <PROXY の行: 1 か 0> <プレビューの入口のポートか空>
+    local version="$1" previous="$2" slot="$3" api="$4" cloud="$5" proxy="$6" preview="$7"
+    wait_healthy "127.0.0.1:$api" "$(cloud_target "$(release_dir "$version")/config.json" "$cloud")" "$(has_web "$version")" ||
+        return 1
+    write_active "$version" "$slot" "$api" "$cloud" "$previous" "$proxy" "$preview"
+}
+
+# 次に PC を起動したときに動く版を向け直す。
+enable_only() { # <版> <前の版>
+    local status=0
+    ctl enable "deck-service@$1.service" >/dev/null 2>&1 || status=1
+    if [ -n "$2" ]; then ctl disable "deck-service@$2.service" >/dev/null 2>&1 || status=1; fi
+    return "$status"
+}
+
+# 今の版を止める前の確かめ。版が保存先を読めなければ、何も変えずに断る。
+check_store() { # <版> <今の版> <保存先>
+    store_readable_by "$1" "$3" && return 0
+    if [ -n "$DRAIN_STARTED" ]; then drain_release; fi
+    if [ -n "$2" ] && ! probe "$(active_target api)" "" 0; then
+        auto_notify "本番が答えていません" "今の版 $2 が答えないが、$1 には切り替えない（$STORE_REFUSAL）。手で見てください（deckctl status、docs/release-switch.md の「前の版が保存先を読めないとき」）"
+    fi
+    refuse_unreadable "$1 に切り替えない: $STORE_REFUSAL。何も変えていない"
+}
+
+# 今の版を止めたあとに読めないと分かったとき。止めた版をそのまま起こし直してから断る。
+back_out() { # <版> <止めた版か空>
+    local refusal="$STORE_REFUSAL" outcome="前の版は入口の外にあるので、手で起こし直す"
+    say "$1 は起こさない: $refusal"
+    if [ -n "$2" ]; then
+        if restart_stopped; then
+            outcome="$2 をそのまま起こし直した"
+        else
+            outcome="$2 を起こし直したが答えない"
+            auto_notify "本番が答えていません" "$1 は保存先を読めない（$refusal）ので起こさず、止めた $2 を起こし直したが答えない。手で見てください（deckctl status、docs/release-switch.md の「前の版が保存先を読めないとき」）"
+        fi
+    fi
+    SWITCH_NEW=""
+    trap - EXIT INT TERM HUP
+    refuse_unreadable "$1 に切り替えない: $refusal。$outcome"
 }
 
 cmd_switch() {
@@ -515,7 +754,7 @@ cmd_switch() {
         shift
     done
     [ $# -eq 1 ] || die "使い方: deckctl switch [--no-drain] [--force] <版>"
-    local version="$1" rel current slot ports api cloud data db before="" started snapshot
+    local version="$1" rel current slot ports api cloud preview data db before="" started snapshot
     check_version_name "$version"
     rel="$(release_dir "$version")"
     [ -x "$rel/bin/deck-service" ] || die "版がない: $rel"
@@ -523,9 +762,25 @@ cmd_switch() {
     # 切り替える」）。待つ間はロックを取らない（定期のバックアップを止めない）。
     local running
     running="$(active_field version)"
-    local drained=0
+    # 戻すときは、その版が前に動いたときの設定を使う（本番の設定に新しい欄を足していると、
+    # 古い版は知らない欄として断るため）。進めるときは本番の設定から作る。
+    local source
+    if [ "$keep_config" = 1 ] && [ -f "$rel/config.json" ]; then
+        source="$rel/config.json"
+    else
+        source="$(base_config)"
+    fi
+    data="$(config_field "$source" data_dir)"
+    db="$data/deck.sqlite3"
+    [ "$running" = "$version" ] || check_store "$version" "$running" "$db"
+    local drained=0 from
+    # deckctl auto が呼ぶときは、auto が見た版から替わっていないかを見る。
+    from="${DECK_SWITCH_FROM:-$(active_id)}"
     if [ "$drain" = 1 ] && [ -n "$running" ] && [ "$running" != "$version" ] && auto_drain_supported; then
-        local minutes="${DECK_SWITCH_DRAIN_MINUTES:-30}" status=0
+        local pause="" minutes status=0
+        minutes="$(pause_minutes)" || exit 1
+        if [ "$minutes" != 0 ] && drain_can_pause; then pause=pause; fi
+        minutes="${DECK_SWITCH_DRAIN_MINUTES:-$([ -n "$pause" ] && echo 20 || echo 30)}"
         [[ "$minutes" =~ ^[0-9]+$ ]] && ((minutes >= 1 && minutes <= 300)) ||
             die "DECK_SWITCH_DRAIN_MINUTES は 1 から 300 までの整数にする: $minutes"
         # deckctl auto と同じドレインを取り合わないよう、auto のロックを持つ（auto は次の回に回る）。
@@ -535,14 +790,34 @@ cmd_switch() {
         # 待ったあとで断らないよう、ほかの deckctl が切り替えかバックアップをしていないかを先に見る。
         flock -n "$DECK_HOME/.lock" true 9>&- 8>&- || die "ほかの deckctl が切り替えかバックアップをしている"
         drained=1
-        drain_until_quiet "$minutes" || status=$?
+        drain_until_quiet "$minutes" "$pause" || status=$?
         case "$status" in
-            0) ;;
+            0) drain_record switch ;;
             1) die "今の版をドレインに入れられないので切り替えない（割り込んでよければ --no-drain）" ;;
+            3) ;; # 下で、ロックを取ってから断る
+            4)
+                local why note
+                why="$(drain_hold_reason "$DRAIN_LAST")"
+                if [ "$force" = 1 ]; then
+                    if [ "$DRAIN_BUSY" = 0 ]; then drain_record switch; else drain_record interrupt; fi
+                    note="$(drain_unstarted_note)"
+                    [ -z "$note" ] || say "$note"
+                    say "${why}が、--force なので切り替える（$(drain_continues)）"
+                else
+                    drain_record postpone
+                    drain_release
+                    die "${why}ので、切り替えをやめた（止めた作業は、今の版が続ける）。もう1度打つか、割り込んでよければ --force"
+                fi
+                ;;
             *)
                 if [ "$force" = 1 ]; then
-                    say "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。--force なので割り込んで切り替える（次の版が同じ会話を続ける）"
+                    drain_record interrupt
+                    local note
+                    note="$(drain_unstarted_note)"
+                    [ -z "$note" ] || say "$note"
+                    say "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。--force なので割り込んで切り替える（$(drain_continues)）"
                 else
+                    drain_record postpone
                     drain_release
                     die "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）ので、切り替えをやめた。あとでやり直すか、割り込んでよければ --force"
                 fi
@@ -556,19 +831,18 @@ cmd_switch() {
     else
         take_lock
     fi
+    # 待っている間に、手の rollback などで版が替わっていれば、上書きしない。
     current="$(active_field version)"
     [ "$current" = "$version" ] && { say "もう $version で動いている"; return 0; }
+    if [ "$(active_id)" != "$from" ]; then
+        say "待っている間に、ほかの deckctl が版を替えた（今は $current）ので、切り替えない" >&2
+        exit "$EXIT_MOVED"
+    fi
     # 今の版がいない枠を使う。
     if [ "$(active_field slot)" = a ]; then slot=b; ports="$SLOT_B"; else slot=a; ports="$SLOT_A"; fi
-    IFS=, read -r api cloud <<<"$ports"
-    # 戻すときは、その版が前に動いたときの設定を使う（本番の設定に新しい欄を足していると、
-    # 古い版は知らない欄として断るため）。進めるときは本番の設定から作る。
-    local source
-    if [ "$keep_config" = 1 ] && [ -f "$rel/config.json" ]; then
-        source="$rel/config.json"
-    else
-        source="$(base_config)"
-    fi
+    read -r api cloud preview <<<"$(slot_ports "$ports")"
+    # ドレインとロックを待っている間に変わっていないか。
+    check_store "$version" "$current" "$db"
     # 本番に手を入れる前に、入口の待ち受けとトークンを確かめる。戻すときは止めずに注意だけ出す。
     if [ "$keep_config" = 1 ]; then
         check_entry_token "$source" warn
@@ -577,12 +851,20 @@ cmd_switch() {
         check_entry_token "$source"
         check_entry_tailscale "$source" "$rel"
     fi
-    TAILSCALE_OFF="$TAILSCALE_OFF" make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
+    preview="$(preview_port "$rel/bin/deck-service" "$source" "$preview" "$api" "$cloud")" || exit 1
+    if [ "$source" = "$rel/config.json" ]; then
+        local note
+        note="$(side_files_note "$source")"
+        [ -z "$note" ] || say "注意: $note"
+    else
+        copy_side_files "$source" "$rel/config.json"
+    fi
+    TAILSCALE_OFF="$TAILSCALE_OFF" PREVIEW_PORT="$preview" make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
     # 見出しを使う版へは、入口に PROXY の行を送らせる（入口と版が扱えることは上で確かめた）。
     local proxy=0
     if [ -n "$(tailscale_enabled "$rel/config.json")" ]; then proxy=1; fi
-    data="$(config_field "$rel/config.json" data_dir)"
-    db="$data/deck.sqlite3"
+    # 入口が中継するのは、設定で使うときだけ。
+    if [ -z "$(config_field "$rel/config.json" preview.bind)" ]; then preview=""; fi
     if [ -f "$db" ]; then
         before="$(schema_of "$db")"
         snapshot="$("$rel/bin/deck-store-admin" backup "$db" "$DECK_HOME/backups")" ||
@@ -592,29 +874,38 @@ cmd_switch() {
 
     say "メンテナンス開始: ${current:-（入口の外の版）} → $version（枠 $slot、127.0.0.1:$api）"
     started=$SECONDS
+    SWITCH_DB="$db"
+    SWITCH_FLOOR="$STORE_FLOOR"
+    SWITCH_PLACE=("$slot" "$api" "$cloud" "$proxy" "$preview")
     trap recover EXIT INT TERM HUP
     SWITCH_NEW="$version"
     if [ -n "$current" ]; then
         SWITCH_STOPPED="$current"
         ctl stop "deck-service@$current.service"
     fi
+    # 保存先に書く版がいなくなったところで、もう1度確かめる（止める直前に、今の版が値を上げていることがある）。
+    store_readable_by "$version" "$db" || { SWITCH_FLOOR="$STORE_FLOOR"; back_out "$version" "$current"; }
+    SWITCH_FLOOR="$STORE_FLOOR"
     ctl start "deck-service@$version.service"
-    if ! wait_healthy "127.0.0.1:$api" "$(cloud_target "$rel/config.json" "$cloud")" "$(has_web "$version")"; then
-        say "$version が起動確認を通らない。記録: journalctl --user -u deck-service@$version"
+    if ! finish_switch "$version" "$current" "${SWITCH_PLACE[@]}"; then
+        say "$version が起動確認を通らないか、入口を向け直せない。記録: journalctl --user -u deck-service@$version"
         exit 1
     fi
-    write_active "$version" "$slot" "$api" "$cloud" "$current" "$proxy"
     SWITCH_NEW=""
     trap - EXIT INT TERM HUP
-    ctl enable "deck-service@$version.service" >/dev/null 2>&1 || true
-    if [ -n "$current" ]; then ctl disable "deck-service@$current.service" >/dev/null 2>&1 || true; fi
+    enable_only "$version" "$current" || true
     say "切り替えた: 入口は $version を向いている（止まっていた時間 約 $((SECONDS - started)) 秒。その間の接続は入口が待たせた）"
     if [ -f "$db" ]; then
         local after
         after="$(schema_of "$db")"
         if [ "$before" != "$after" ]; then say "保存先の形が変わった: ${before:-（なし）} → $after"; fi
     fi
-    if [ -n "$current" ]; then say "戻すとき: deckctl rollback（$current へ）"; fi
+    if [ -z "$current" ]; then return 0; fi
+    if store_readable_by "$current" "$db"; then
+        say "戻すとき: deckctl rollback（$current へ）"
+    else
+        say "今は $current へ戻せない（$STORE_REFUSAL）"
+    fi
 }
 
 cmd_rollback() {
@@ -637,6 +928,10 @@ cmd_status() {
     for unit in deck-entry.service ${current:+deck-service@$current.service} ${previous:+deck-service@$previous.service}; do
         say "$unit: $(ctl is-active "$unit" 2>/dev/null || true)"
     done
+    if [ -n "$current" ] && [ -n "$previous" ] && [ -f "$(release_dir "$current")/config.json" ] &&
+        ! store_readable_by "$previous" "$(config_field "$(release_dir "$current")/config.json" data_dir)/deck.sqlite3"; then
+        say "今は $previous へ戻せない: $STORE_REFUSAL"
+    fi
     if [ -f "$DECK_HOME/entry.json" ]; then
         local entry_api
         entry_api="$(python3 -I -c 'import json,sys; print(next((l["bind"] for l in json.load(open(sys.argv[1]))["listen"] if l["target"]=="api"), ""))' "$DECK_HOME/entry.json")"
@@ -767,21 +1062,33 @@ except Exception:
 print("" if v is None else v)' "$AUTO_STATE" "$1"
 }
 
-# auto.json を書き直す。<欄>=<値> を並べる（値が空の欄は書かない）。
+# auto.json を書き直す。<欄>=<値> を並べる（値が空の欄は書かない）。一時停止の上限に続けて届いた回数（pause_ で
+# 始まる欄）は、渡さなければ前の記録から引き継ぐ。次の回に続ける記録（busy・retry）には、どの版から切り替えようと
+# していたか（AUTO_FROM）を残す。
+AUTO_FROM=""
 auto_record() { # <commit> <結果: ok・failed・blocked・busy・retry> <説明> [<欄>=<値> …]
-    python3 -I - "$AUTO_STATE" "$@" <<'PY'
+    python3 -I - "$AUTO_FROM" "$AUTO_STATE" "$@" <<'PY'
 import datetime, json, os, sys
-out, commit, result, detail, *rest = sys.argv[1:]
+started_from, out, commit, result, detail, *rest = sys.argv[1:]
 state = {
     "commit": commit,
     "result": result,
     "detail": detail,
     "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
 }
+if result in ("busy", "retry"):
+    state["from"] = started_from
+try:
+    before = json.load(open(out))
+    state.update((k, v) for k, v in before.items() if k.startswith("pause_"))
+except Exception:
+    pass
 for pair in rest:
     key, _, value = pair.partition("=")
     if value:
         state[key] = int(value) if value.isdigit() else value
+    else:
+        state.pop(key, None)
 tmp = out + ".tmp"
 with open(tmp, "w") as f:
     json.dump(state, f, ensure_ascii=False, indent=2)
@@ -836,14 +1143,14 @@ print(sum(1 for s in sessions
 
 # 版の切り替えの前のドレイン（docs/release-switch.md の「ターンの切れ目で切り替える」）。今の版の
 # /v2/drain を使う。この API を持たない古い版では使えない（使えるかは auto_drain_supported で見る）。
-auto_drain() { # start <秒> | stop
+auto_drain() { # start <秒> [pause] | stop
     local api
     api="$(active_target api)"
     [ -n "$api" ] || return 1
     case "$1" in
-        start) curl_api -fsS -m 10 -o /dev/null -X POST -H 'Content-Type: application/json' \
-            -d "{\"secs\":$2}" "http://$api/v2/drain" ;;
-        stop) curl_api -fsS -m 10 -o /dev/null -X DELETE "http://$api/v2/drain" ;;
+        start) curl_api -fsS -m 30 -o /dev/null -X POST -H 'Content-Type: application/json' \
+            -d "{\"secs\":$2${3:+,\"pause\":true}}" "http://$api/v2/drain" ;;
+        stop) curl_api -fsS -m 30 -o /dev/null -X DELETE "http://$api/v2/drain" ;;
     esac
 }
 
@@ -853,28 +1160,204 @@ auto_drain_supported() {
     [ -n "$api" ] && curl_api -fsS -m 10 -o /dev/null "http://$api/v2/drain" 2>/dev/null
 }
 
-# 今の版をドレインに入れ、作業中のターンが終わるのを待つ。作業中がなければ入らない。
+# 作業を操作の切れ目で一時停止するときの上限の分。0 なら一時停止を使わない。
+pause_minutes() {
+    local minutes="${DECK_AUTO_PAUSE_MINUTES:-20}"
+    [[ "$minutes" =~ ^[0-9]+$ ]] && ((minutes <= 300)) ||
+        die "DECK_AUTO_PAUSE_MINUTES は 0 から 300 までの整数にする: $minutes"
+    echo "$minutes"
+}
+
+# 今の版のドレインの様子。読めなければ何も出さない。
+drain_status() {
+    local api
+    api="$(active_target api)"
+    [ -n "$api" ] && curl_api -fsS -m 10 "http://$api/v2/drain" 2>/dev/null || true
+}
+
+# 今の版が、作業を一時停止できるか（この直しの前の版と、bot の停止中はできない）。
+drain_can_pause() {
+    drain_status | python3 -I -c '
+import json, sys
+try:
+    sys.exit(json.load(sys.stdin).get("can_pause") is not True)
+except Exception:
+    sys.exit(1)'
+}
+
+# ドレインの様子から、まだ待つ数を出す。読めないか数えられなければ unknown（0件と取り違えない）。
+drain_blocking() { # <様子>
+    python3 -I -c '
+import json, sys
+try:
+    blocking = json.loads(sys.argv[1])["blocking"]
+    print(blocking if type(blocking) is int else "unknown")
+except Exception:
+    print("unknown")' "$1"
+}
+
+# 残った操作に割り込めないわけ。割り込んでよければ、何も出さない。
+HOLD_STOPPED="bot が停止されたか、一時停止できなくなった"
+drain_hold_reason() { # <様子>  一時停止を使わないドレインでは、わけはない
+    [ -n "$DRAIN_PAUSE" ] || return 0
+    python3 -I -c '
+import json, sys
+try:
+    status = json.loads(sys.argv[1])
+    if status["can_pause"] is not True:
+        print(sys.argv[2])
+    elif type(status["blocking"]) is not int:
+        raise ValueError
+    elif int(status["unstarted"]) != 0:
+        print("まだ始まっていない会話がある")
+except Exception:
+    print("ドレインの様子を読めない")' "$1" "$HOLD_STOPPED"
+}
+
+# 切り替えたあと、止めた作業がどう続くか。bot の停止中は、一時停止を使わなかったときも、次の版は続きを頼まない。
+drain_continues() {
+    local status="$DRAIN_LAST"
+    if [ -z "$DRAIN_PAUSE" ]; then status="$(drain_status)"; fi
+    if python3 -I -c 'import json,sys; sys.exit(json.loads(sys.argv[1])["can_pause"] is not False)' "$status" 2>/dev/null; then
+        printf '止めた作業は、bot を再開すると次の版が続ける'
+    else
+        printf '次の版が同じ会話を続ける'
+    fi
+}
+
+# 割り込んで切り替えるときに、まだ始まっていない会話について知らせる文。なければ何も出さない。数を持たない古い版
+# では分からないので、何も言わない。枠のために止めた会話の発言は保存先に残るので、「消えた」とは言い切らない。
+drain_unstarted_note() {
+    local status="$DRAIN_LAST"
+    if [ -z "$DRAIN_PAUSE" ]; then status="$(drain_status)"; fi
+    python3 -I -c '
+import json, sys
+try:
+    status = json.loads(sys.argv[1])
+    if "blocking" not in status:
+        sys.exit()
+    count = int(status["unstarted"])
+except Exception:
+    print("まだ始まっていない会話があるかは読めなかった。切り替えたあと、始めたばかりの会話に最初の指示が届いているかを見る")
+    sys.exit()
+if count:
+    print(f"まだ始まっていない会話が {count} 個ある。切り替えたあと、最初の指示が届いているかを見て、届いていなければ送り直す")' \
+        "$status"
+}
+
+# ドレインの様子の、数の欄（読めなければ 0）。
+drain_number() { # <様子> <欄>
+    python3 -I -c '
+import json, sys
+try:
+    print(int(json.loads(sys.argv[1])[sys.argv[2]]))
+except Exception:
+    print(0)' "$1" "$2"
+}
+
+# ドレインの終わりごとに、待った様子を1行残す（上限と、次の段に進むかを決めるため）。会話の中身・コマンド・
+# リポジトリの名前・会話の ID は書かない。新しいほうから1000行だけ残す。ドレインに入っていなければ書かない。
+drain_record() { # <switch・postpone・interrupt>
+    [ -n "$DRAIN_STARTED" ] || return 0
+    mkdir -p -m 700 "$DECK_HOME/auto"
+    python3 -I - "$DECK_HOME/auto/drain.jsonl" "$1" "$DRAIN_FIRST" "$DRAIN_WAITED" "$DRAIN_PAUSED_SECS" \
+        "$DRAIN_PAUSE" "${DRAIN_LAST:-null}" <<'PY' || say "ドレインの記録を残せなかった"
+import datetime, json, os, sys
+out, result, first, waited, paused_secs, pause, last = sys.argv[1:]
+try:
+    last = json.loads(last) or {}
+except Exception:
+    last = {}
+# 見送ったときに失ったのは、一時停止が止めたものだけ。切り替えると、残りも失う。
+lost = [b for b in last.get("background") or [] if result != "postpone" or b.get("stopped")]
+# 一時停止を使わないドレインでは、残った操作と失った裏の作業を見ていない。0件と読めないように null にする。
+seen = isinstance(last.get("waiting_on"), list)
+row = {
+    "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    "result": result,
+    "pause": bool(pause),
+    "sessions": int(first) if first.isdigit() else None,
+    "waited_secs": int(waited),
+    "still_running": [{"tool": w.get("tool"), "secs": w.get("secs")} for w in last["waiting_on"]] if seen else None,
+    "paused": last.get("paused"),
+    "paused_secs": int(paused_secs) if seen else None,
+    "lost_background": [{"kind": b.get("kind"), "secs": b.get("secs")} for b in lost] if seen else None,
+}
+try:
+    rows = open(out).read().splitlines()[-999:]
+except FileNotFoundError:
+    rows = []
+tmp = out + ".tmp"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    f.write("\n".join([*rows, json.dumps(row, ensure_ascii=False)]) + "\n")
+os.replace(tmp, out)
+PY
+}
+
+# 今の版をドレインに入れ、作業中のターンが終わるのを待つ。作業中がなければ入らない。pause を付けると、動いている
+# 作業を操作の切れ目で一時停止し、まだ止まっていない数が0になるのを待つ（切り替えたあとの版が続きを頼む。見送れば、
+# 今の版が頼む）。
 #   0: 作業中のターンがない（終わった）。1: ドレインに入れない。2: 上限を過ぎても作業中がある。
-# 入ったドレインは、このスクリプトを抜けるとき（EXIT）に解く。2 のときはドレインに入ったまま返すので、
+#   3: 待っている間に、ほかの deckctl が版を替えた（ドレインは前の版と一緒に終わっている）。
+#   4: 作業を止めたが、切り替えられなくなった（途中で bot が停止されると、止めた手動の作業を次の版が起こせない。
+#      ほかに、まだ始まっていない会話が残った）。bot の停止は、残りが止まるのを待たずに返す。
+# 入ったドレインは、このスクリプトを抜けるとき（EXIT）に解く。2 と 4 のときはドレインに入ったまま返すので、
 # 呼んだ側が切り替える（前の版と一緒にドレインも終わる）か、drain_release で解く。
-# 最後に見た作業中の数を DRAIN_BUSY に残す。
+# 最後に見た作業中の数を DRAIN_BUSY に、入る前の数を DRAIN_FIRST に、最後の様子（JSON）を DRAIN_LAST に残す。
 DRAIN_BUSY=""
 DRAIN_STARTED=""
-drain_until_quiet() { # <上限の分>
-    local minutes="$1" poll="${DECK_AUTO_DRAIN_POLL:-10}" waited_from=$SECONDS until
+DRAIN_FIRST=""
+DRAIN_LAST=""
+DRAIN_PAUSE=""
+DRAIN_WAITED=0
+DRAIN_PAUSED_SECS=0
+drain_until_quiet() { # <上限の分> [pause]
+    local minutes="$1" poll="${DECK_AUTO_DRAIN_POLL:-10}" waited_from=$SECONDS until checked paused=0
+    # 上限の1分の長さ。試験だけが短くする。
+    local minute="${DECK_DRAIN_MINUTE_SECS:-60}" from hold
+    from="$(active_id)"
+    DRAIN_PAUSE="${2:-}"
     [[ "$poll" =~ ^[1-9][0-9]*$ ]] || die "DECK_AUTO_DRAIN_POLL は 1 以上の整数にする: $poll"
     DRAIN_BUSY="$(auto_busy_sessions)"
     [ "$DRAIN_BUSY" = 0 ] && return 0
-    auto_drain start $((minutes * 60 + 600)) || return 1
-    DRAIN_STARTED=1
+    DRAIN_FIRST="$DRAIN_BUSY"
+    # 返事が来なくても、版はドレインに入っていることがある。入れたままにすると期限まで作業が止まるので、解いてやめる。
     trap 'auto_drain stop || true' EXIT
-    say "ドレインに入った: 作業中のセッション $DRAIN_BUSY 個のターンが終わるのを待つ（上限 $minutes 分。新しいターンはためて、切り替えのあとに渡す）"
-    until=$((SECONDS + minutes * 60))
+    if ! auto_drain start $((minutes * 60 + 600)) "$DRAIN_PAUSE"; then
+        drain_release
+        return 1
+    fi
+    DRAIN_STARTED=1
+    if [ -n "$DRAIN_PAUSE" ]; then
+        say "ドレインに入った: 作業中のセッション $DRAIN_BUSY 個を、今の操作が終わったところで一時停止する（上限 $minutes 分。切り替えのあとに続きを頼む）"
+    else
+        say "ドレインに入った: 作業中のセッション $DRAIN_BUSY 個のターンが終わるのを待つ（上限 $minutes 分。新しいターンはためて、切り替えのあとに渡す）"
+    fi
+    until=$((SECONDS + minutes * minute))
+    checked=$SECONDS
     while ((SECONDS < until)); do
         sleep "$poll"
-        DRAIN_BUSY="$(auto_busy_sessions)"
+        if [ "$(active_id)" != "$from" ]; then
+            drain_release
+            return 3
+        fi
+        if [ -n "$DRAIN_PAUSE" ]; then
+            DRAIN_LAST="$(drain_status)"
+            DRAIN_BUSY="$(drain_blocking "$DRAIN_LAST")"
+            # 止まっていた時間の合計。見るたびに、前に見たときの数で足す。
+            DRAIN_PAUSED_SECS=$((DRAIN_PAUSED_SECS + paused * (SECONDS - checked)))
+            paused="$(drain_number "$DRAIN_LAST" paused)"
+            checked=$SECONDS
+        else
+            DRAIN_BUSY="$(auto_busy_sessions)"
+        fi
+        DRAIN_WAITED=$((SECONDS - waited_from))
+        if [ "$paused" != 0 ]; then
+            hold="$(drain_hold_reason "$DRAIN_LAST")"
+            if [ "$hold" = "$HOLD_STOPPED" ] || { [ -n "$hold" ] && [ "$DRAIN_BUSY" = 0 ]; }; then return 4; fi
+        fi
         if [ "$DRAIN_BUSY" = 0 ]; then
-            say "作業中のターンが終わった（$((SECONDS - waited_from)) 秒待った）"
+            say "作業中のターンが終わったか、一時停止した（$DRAIN_WAITED 秒待った）"
             return 0
         fi
     done
@@ -928,7 +1411,7 @@ PY
 
 # 入口で、何度か試して確かめる。
 auto_entry_answers() { # <版> [<秒>]
-    local entry_api="" until=$((SECONDS + ${2:-60}))
+    local entry_api="" until=$((SECONDS + ${2:-$HEALTH_SECS}))
     [ -f "$DECK_HOME/entry.json" ] || return 0
     entry_api="$(python3 -I -c 'import json,sys; print(next((l["bind"] for l in json.load(open(sys.argv[1]))["listen"] if l["target"]=="api"), ""))' "$DECK_HOME/entry.json")"
     [ -n "$entry_api" ] || return 0
@@ -963,9 +1446,15 @@ cmd_auto() {
     local cooldown="${DECK_AUTO_DRAIN_COOLDOWN_MINUTES:-30}"
     [[ "$cooldown" =~ ^[0-9]+$ ]] ||
         die "DECK_AUTO_DRAIN_COOLDOWN_MINUTES は 0 以上の整数にする: $cooldown"
+    local pause_tries="${DECK_AUTO_PAUSE_TRIES:-2}" pause="" pause_limit
+    [[ "$pause_tries" =~ ^[0-9]+$ ]] || die "DECK_AUTO_PAUSE_TRIES は 0 以上の整数にする: $pause_tries"
+    pause_limit="$(pause_minutes)" || exit 1
 
     current="$(active_field version)"
     [ -n "$current" ] || die "今の版がない（$DECK_HOME/active.json）。最初の版は手で入れる"
+    local from
+    from="$(active_id)"
+    AUTO_FROM="$from"
     current_commit="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("commit") or "")' \
         "$(release_dir "$current")/release.json" 2>/dev/null || true)"
 
@@ -985,7 +1474,21 @@ cmd_auto() {
         # 今の版が main の先にある（手で新しい版を入れた）なら、古い main へは戻さない。
         if git -C "$source" merge-base --is-ancestor "$commit" "$current_commit"; then return 0; fi
     fi
-    local last_commit last_result last_version tries=0
+    local last_commit last_result last_version tries=0 short="${commit:0:7}"
+    # 待っている間に、手の rollback などで版が替わった。人が選んだ版を上書きしないよう、この commit には続けない。
+    auto_moved() { # <前の版>
+        local now how
+        now="$(active_field version)"
+        if [ "$now" = "${version:-}" ]; then
+            auto_record "$commit" ok "手で $now に切り替わった" "version=$now" "pause_timeouts=" "pause_at=" "pause_version="
+            say "待っている間に、手で $now に切り替わった"
+            return 0
+        fi
+        how="手で $1 から $now に替わった"
+        [ "$now" != "$1" ] || how="手で版が替わった（別の版を経て、今は $now）"
+        auto_record "$commit" blocked "待っている間に、$how" "version=${version:-}" "tries=$tries"
+        auto_notify "自動の切り替えをやめました" "main の $short への切り替えを待っている間に、${how}ので、続けない。次の commit が main に入れば、また自動で試す（同じ commit は deckctl auto --retry）。"
+    }
     last_commit="$(auto_state commit)"
     last_result="$(auto_state result)"
     last_version="$(auto_state version)"
@@ -993,7 +1496,17 @@ cmd_auto() {
         tries="$(auto_state tries)"
         tries="${tries:-0}"
         if [ "$retry" = 0 ]; then
+            local last_from
+            last_from="$(auto_state from)"
             case "$last_result" in
+                # 見送ってから今までに、手で版を替えた。
+                busy | retry)
+                    if [ -n "$last_from" ] && [ "$last_from" != "$from" ]; then
+                        version="$last_version"
+                        auto_moved "${last_from%% *}"
+                        return 0
+                    fi
+                    ;;
                 failed | blocked) return 0 ;; # 止めた commit は試し直さない
                 # 自動で入れたあと手で戻した（今の版が違う）なら、次の commit まで入れ直さない。
                 ok) [ "$last_version" != "$current" ] && return 0 ;;
@@ -1002,7 +1515,6 @@ cmd_auto() {
             tries=0
         fi
     fi
-    local short="${commit:0:7}"
 
     # 前の回で、ドレインの上限を過ぎても作業中だったので見送ったなら、間を置いてからまたドレインする
     # （ドレインの間は新しいターンを始めないので、続けて入ると作業が止まったままになる）。
@@ -1016,7 +1528,14 @@ cmd_auto() {
     # ドレインで新しいターンをためて、作業中のターンが終わるのを待つ（auto_drain_until_quiet）。
     # DECK_AUTO_DRAIN_MINUTES=0 なら使わない。
     local drain=0
-    if ((drain_minutes > 0)) && auto_drain_supported; then drain=1; fi
+    if ((drain_minutes > 0)) && auto_drain_supported; then
+        drain=1
+        # 作業を一時停止できる版なら、待つのは操作1つ分で済む。上限もそれに合わせる。
+        if ((pause_limit > 0)) && drain_can_pause; then
+            pause=pause
+            drain_minutes="$pause_limit"
+        fi
+    fi
 
     # ドレインを使えない版では、切り替えで止めないように、作業中のセッションがある間（と、状態を読めない
     # 間）は待つ。待っている間に main が進めば、新しい commit で作る。
@@ -1053,36 +1572,89 @@ cmd_auto() {
         started="$(date +%s)"
         # 前の回に見送ったときからの待ちを引き継ぐ。古い記録（手で切り替えたあとに残ったものなど）は
         # 引き継がない（すぐ割り込まないように）。
-        local postponed=""
+        local postponed="" told=""
         if [ "$last_result" = busy ]; then postponed="$(auto_state postponed_at)"; fi
         if [ -n "$postponed" ] && ((started - postponed <= (cooldown + drain_minutes) * 60 + 1800)); then
             since="$(auto_state busy_since)"
+            told="$(auto_state busy_told)"
         fi
         [ -n "$since" ] || since="$started"
-        drain_until_quiet "$drain_minutes" || status=$?
+        # 同じ版のまま、一時停止の上限に続けて届いた回数。切り替わったあと（手で切り替えたときも）と、間のあいた
+        # 古い記録は数えない。main が進んで切り替える先が替わっても、数え続ける。
+        local timeouts=0 at hold=""
+        at="$(auto_state pause_at)"
+        if [ "$(auto_state pause_version)" = "$from" ] && [ -n "$at" ] &&
+            ((started - at <= (cooldown + drain_minutes) * 60 + 1800)); then
+            timeouts="$(auto_state pause_timeouts)"
+            timeouts="${timeouts:-0}"
+        fi
+        drain_until_quiet "$drain_minutes" "$pause" || status=$?
         case "$status" in
-            0) return 0 ;;
+            0)
+                drain_record switch
+                return 0
+                ;;
             1)
+                # 返事が遅いだけで、版はドレインに入っていたことがある。続けて試すと、作業を止めては解くのを繰り返す。
+                now="$(date +%s)"
+                if [ -z "$told" ] && ((now - since >= hours * 3600)); then
+                    auto_notify "切り替えを待っています" "main の $short に切り替えたいが、今の版 $current をドレインに入れられないので $hours 時間以上待っている。手で見てください（deckctl status）。割り込んでよければ deckctl switch --no-drain $version。"
+                    told=1
+                fi
                 auto_record "$commit" busy "ドレインに入れない" "tries=$((tries - 1))" \
-                    "busy_since=$since" "postponed_at=${postponed:-}"
-                say "今の版をドレインに入れられないので、$short への切り替えを次の回に回す"
+                    "busy_since=$since" "busy_told=$told" "postponed_at=$now"
+                say "今の版をドレインに入れられないので、$short への切り替えを見送り、$cooldown 分あとにまた試す"
+                return 1
+                ;;
+            3)
+                auto_moved "$current"
                 return 1
                 ;;
         esac
         now="$(date +%s)"
-        if [ "$on_timeout" = interrupt ]; then
-            say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。割り込んで切り替える（次の版が同じ会話を続ける）"
+        if [ -n "$pause" ]; then
+            # 始まっていない会話の最初の指示は、割り込むと消える。bot の停止中は、割り込んだ作業を次の版が起こせない。
+            # どちらも割り込まず、回数にも数えない。
+            hold="$(drain_hold_reason "$DRAIN_LAST")"
+            if [ -z "$hold" ]; then
+                timeouts=$((timeouts + 1))
+                if [ "$on_timeout" != interrupt ] && ((pause_tries > 0 && timeouts >= pause_tries)); then
+                    drain_record interrupt
+                    say "上限の $drain_minutes 分に $timeouts 回続けて届いた（まだ止まらない: $DRAIN_BUSY）。残った操作に割り込んで切り替える（次の版が続きを頼む）"
+                    return 0
+                fi
+            fi
+        fi
+        local note what
+        if [ "$on_timeout" = interrupt ] && [ -z "$hold" ]; then
+            drain_record interrupt
+            note="$(drain_unstarted_note)"
+            say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。割り込んで切り替える（$(drain_continues)）${note:+。$note}"
             return 0
         fi
-        if ((now - since >= hours * 3600)); then
-            say "作業中のセッション（$DRAIN_BUSY）が $hours 時間を過ぎても終わらない。割り込んで切り替える（次の版が同じ会話を続ける）"
-            auto_notify "作業を割り込んで切り替えます" "main の $short へ、$hours 時間待っても作業中のセッションがあるので割り込んで切り替える。次の版が同じ会話を続ける。"
+        # 作業を止めたあとに bot が停止された回は、6時間を過ぎていても見送る（次の回も停止中なら、一時停止を使わずに待つ
+        # ので、続かない）。
+        if { [ "$status" != 4 ] || [ "$hold" != "$HOLD_STOPPED" ]; } && ((now - since >= hours * 3600)); then
+            drain_record interrupt
+            note="$(drain_unstarted_note)"
+            what="作業中のセッションがある（$DRAIN_BUSY）"
+            [ "$status" != 4 ] || what="$hold"
+            say "$hours 時間を過ぎても${what}。割り込んで切り替える（$(drain_continues)）"
+            auto_notify "作業を割り込んで切り替えます" "main の $short へ、$hours 時間待っても${what}ので割り込んで切り替える。$(drain_continues)。$note"
             return 0
         fi
+        drain_record postpone
         drain_release
-        auto_record "$commit" busy "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）" \
-            "busy_since=$since" "postponed_at=$now" "tries=$((tries - 1))"
-        say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。$short への切り替えを見送り、$cooldown 分あとにまたドレインする（待ち始めから $hours 時間を過ぎたら割り込む）"
+        # 数えていない見送りでは、前の回の時刻のまま残す（間があけば、古い回数として使われなくなる）。
+        local counted=()
+        if [ -n "$pause" ] && [ -z "$hold" ]; then
+            counted=("pause_timeouts=$timeouts" "pause_at=$now" "pause_version=$from")
+        fi
+        what="上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）"
+        [ "$status" != 4 ] || what="作業を止めている間に、切り替えられなくなった"
+        auto_record "$commit" busy "$what${hold:+。割り込む回数には数えない（$hold）}" \
+            "busy_since=$since" "busy_told=$told" "postponed_at=$now" "tries=$((tries - 1))" ${counted[@]+"${counted[@]}"}
+        say "$what${hold:+。割り込む回数には数えない（$hold）}。$short への切り替えを見送り、$cooldown 分あとにまたドレインする（待ち始めから $hours 時間を過ぎたら割り込む）"
         return 1
     }
 
@@ -1126,12 +1698,15 @@ cmd_auto() {
     auto_agent_check "$version" "$(base_config)" >>"$log" 2>&1 9>&- 8>&- ||
         auto_fail "エージェントで確かめる" "小さなエージェントが1ターンを終えられない" failed
 
+    # 版を作って確かめている間に、手で版が替わっていたら、続けない（戻したばかりの版の作業も止めない）。
+    if [ "$(active_id)" != "$from" ]; then auto_moved "$current"; return 0; fi
     # 確かめている間に作業が始まっていたら、次の回に回す（次の回は作った版を使い回し、確かめ直す）。
     auto_wait_if_busy && return 0
 
     # 切り替えのロックが空くのを待つ（定期のバックアップと重ならないように）。待っている間に作業が始まって
     # いれば、次の回に回す。
     flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || { say "切り替えのロックが空かないので次に回す"; return 0; }
+    if [ "$(active_id)" != "$from" ]; then auto_moved "$current"; return 0; fi
     auto_wait_if_busy && return 0
     if [ "$drain" = 1 ]; then
         auto_drain_until_quiet || return 0
@@ -1139,8 +1714,15 @@ cmd_auto() {
         flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || { say "切り替えのロックが空かないので次に回す"; return 0; }
     fi
     # ドレインはここまでに済ませた（switch で二度待たない）。
-    if ! DECK_DETACHED=1 "$0" switch --no-drain "$version" >>"$log" 2>&1 9>&- 8>&-; then
-        if ! auto_entry_answers "$(active_field version)" 60 >>"$log" 2>&1; then
+    local switched=0
+    DECK_DETACHED=1 DECK_SWITCH_FROM="$from" "$0" switch --no-drain "$version" >>"$log" 2>&1 9>&- 8>&- || switched=$?
+    if [ "$switched" = "$EXIT_MOVED" ] && [ "$(active_id)" != "$from" ]; then
+        if [ -n "$DRAIN_STARTED" ]; then drain_release; fi
+        auto_moved "$current"
+        return 0
+    fi
+    if [ "$switched" != 0 ]; then
+        if ! auto_entry_answers "$(active_field version)" "$HEALTH_SECS" >>"$log" 2>&1; then
             auto_record "$commit" failed "切り替えに失敗し、本番が答えない" "version=$version" "tries=$tries"
             auto_notify "本番が答えていません" "$version への切り替えに失敗し、入口が答えない。手で見てください（deckctl status、記録: $log）"
             exit 1
@@ -1152,15 +1734,24 @@ cmd_auto() {
     sleep "${DECK_AUTO_SETTLE:-30}"
     # 入口が答え、切り替えた版の環境で小さなエージェントが1ターンを終えられるか。どちらかが駄目なら戻す。
     local broken=""
-    if ! auto_entry_answers "$version" 60 >>"$log" 2>&1; then
+    if ! auto_entry_answers "$version" "$HEALTH_SECS" >>"$log" 2>&1; then
         broken="入口が答えない"
     elif ! auto_agent_check "$version" "$rel/config.json" >>"$log" 2>&1 9>&- 8>&-; then
         broken="小さなエージェントが1ターンを終えられない"
     fi
     if [ -n "$broken" ]; then
         flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || true
-        if DECK_DETACHED=1 "$0" rollback >>"$log" 2>&1 9>&- 8>&- && auto_entry_answers "$current" 60 >>"$log" 2>&1; then
-            auto_fail "切り替えたあとに確かめる" "${broken}ので $current に戻した" failed final
+        local rolled=0
+        DECK_DETACHED=1 "$0" rollback >>"$log" 2>&1 9>&- 8>&- || rolled=$?
+        if [ "$rolled" = 0 ] && auto_entry_answers "$current" "$HEALTH_SECS" >>"$log" 2>&1; then
+            local note
+            note="$(side_files_note "$(release_dir "$current")/config.json")"
+            auto_fail "切り替えたあとに確かめる" "${broken}ので $current に戻した${note:+（$note）}" failed final
+        fi
+        if [ "$rolled" = "$EXIT_UNREADABLE" ]; then
+            auto_record "$commit" failed "戻さなかった（前の版が保存先を読めない）" "version=$version" "tries=$tries"
+            auto_notify "前の版に戻せません" "$version に切り替えたあと${broken}が、$current は今の保存先を読めないので戻していない（$version のまま）。手で見てください（docs/release-switch.md の「前の版が保存先を読めないとき」、記録: $log）"
+            exit 1
         fi
         auto_record "$commit" failed "戻せなかった" "version=$version" "tries=$tries"
         auto_notify "本番が答えていません" "$version に切り替えたあと${broken}ので $current へ戻したが、入口が答えない。手で見てください（deckctl status、記録: $log）"
@@ -1168,7 +1759,7 @@ cmd_auto() {
     fi
     # 確かめが通ったことも記録に残す（通らなかったときだけ書くと、確かめたかが分からない）。
     say "切り替えたあとの確かめが通った（入口が答え、$version の環境で小さなエージェントが1ターンを終えた）" | tee -a "$log"
-    auto_record "$commit" ok "$version" "version=$version"
+    auto_record "$commit" ok "$version" "version=$version" "pause_timeouts=" "pause_at=" "pause_version="
     # deckctl 自身も新しい版にそろえる（読めない形なら置き換えない）。
     local self
     self="$(readlink -f "$0")"
@@ -1426,14 +2017,17 @@ PY
 # ハーネスを確かめる deck-service（DECK_AGENT_SERVICE か、今の版のもの）。ハーネスを読めない（--features に
 # harness-v1 がない）版しかなければ失敗にする。
 agent_harness_checker() {
-    local service="${DECK_AGENT_SERVICE:-}" version
+    local service="${DECK_AGENT_SERVICE:-}" version features
     if [ -z "$service" ]; then
         version="$(active_field version)"
         [ -n "$version" ] || return 1
         service="$(release_dir "$version")/bin/deck-service"
     fi
     [ -x "$service" ] || return 1
-    "$service" --features 2>/dev/null 7>&- 8>&- 9>&- | grep -qx 'harness-v1' || return 1
+    # 出力を全部受け取ってから探す。`| grep -q` だと、見つけた grep が先に終わって書き手が落ち（pipefail）、
+    # harness-v1 があるのに、ときどき「ない」になる。
+    features="$("$service" --features 2>/dev/null 7>&- 8>&- 9>&-)" || return 1
+    grep -qx 'harness-v1' <<<"$features" || return 1
     printf '%s\n' "$service"
 }
 

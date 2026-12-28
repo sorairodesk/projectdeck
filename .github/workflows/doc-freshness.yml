@@ -1,0 +1,43 @@
+name: doc-freshness
+
+# コードの変更に置いていかれた文書（README.md と docs/*.md）を数えて、この実行の要約に一覧で出す（#250）。
+# 数え方と、確かめた文書の印の進め方は .github/scripts/doc_freshness.py にある。AI は使わない。
+#
+# 切れた文書があっても落とさない。Issue やラベルも触らない（docs/github.md「Issue を触る GitHub Actions の
+# workflow を足しません」）。schedule と手動は、このファイルが既定のブランチ（main）に入ってから動く。それまでは、
+# 数え方を変えた PR で動かして確かめる。
+on:
+  schedule:
+    # 毎週月曜（JST 09:30）
+    - cron: "30 0 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/scripts/doc_freshness.py
+      - .github/workflows/doc-freshness.yml
+      - docs/freshness.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doc-freshness-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 定期と、枝を選ばない手動の実行は main で起動するが、文書を直すのは develop なので、develop を数える。
+          ref: ${{ github.ref == 'refs/heads/main' && 'develop' || github.ref }}
+          # 印のコミットから数えるので、履歴が全部要る。
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 置いていかれた文書を数える
+        # 切れた文書があっても 0 で終わる。スクリプトが壊れて数えられないときだけ落とす（pipefail）。
+        run: |
+          set -o pipefail
+          python3 .github/scripts/doc_freshness.py | tee -a "$GITHUB_STEP_SUMMARY"

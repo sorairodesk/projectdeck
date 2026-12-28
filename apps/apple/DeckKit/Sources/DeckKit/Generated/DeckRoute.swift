@@ -34,6 +34,8 @@ public enum DeckRoute: CaseIterable, Sendable {
     case answerAttention
     case listResolvedAttention
     case markAttentionSeen
+    case recordAttentionGroup
+    case listAttentionGroups
 
     // MARK: - dot
     case listCoordinators
@@ -149,6 +151,10 @@ public enum DeckRoute: CaseIterable, Sendable {
     case listVaultTags
     case getVaultTag
 
+    // MARK: - bot_control
+    case getBotControl
+    case postBotControl
+
     public var name: String {
         switch self {
         // MARK: - state
@@ -182,6 +188,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .answerAttention: return "answer_attention"
         case .listResolvedAttention: return "list_resolved_attention"
         case .markAttentionSeen: return "mark_attention_seen"
+        case .recordAttentionGroup: return "record_attention_group"
+        case .listAttentionGroups: return "list_attention_groups"
 
         // MARK: - dot
         case .listCoordinators: return "list_coordinators"
@@ -296,6 +304,10 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getVaultLinks: return "get_vault_links"
         case .listVaultTags: return "list_vault_tags"
         case .getVaultTag: return "get_vault_tag"
+
+        // MARK: - bot_control
+        case .getBotControl: return "get_bot_control"
+        case .postBotControl: return "post_bot_control"
         }
     }
 
@@ -332,6 +344,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .answerAttention: return "POST"
         case .listResolvedAttention: return "GET"
         case .markAttentionSeen: return "POST"
+        case .recordAttentionGroup: return "POST"
+        case .listAttentionGroups: return "GET"
 
         // MARK: - dot
         case .listCoordinators: return "GET"
@@ -446,6 +460,10 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getVaultLinks: return "GET"
         case .listVaultTags: return "GET"
         case .getVaultTag: return "GET"
+
+        // MARK: - bot_control
+        case .getBotControl: return "GET"
+        case .postBotControl: return "POST"
         }
     }
 
@@ -483,6 +501,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .answerAttention: return "/v2/attention/{attention}/answer"
         case .listResolvedAttention: return "/v2/attention/resolved"
         case .markAttentionSeen: return "/v2/attention/{attention}/seen"
+        case .recordAttentionGroup: return "/v2/attention/groups"
+        case .listAttentionGroups: return "/v2/attention/groups"
 
         // MARK: - dot
         case .listCoordinators: return "/v2/coordinators"
@@ -597,6 +617,10 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getVaultLinks: return "/v2/projects/{project}/vault/links"
         case .listVaultTags: return "/v2/projects/{project}/vault/tags"
         case .getVaultTag: return "/v2/projects/{project}/vault/tag"
+
+        // MARK: - bot_control
+        case .getBotControl: return "/v2/bot-control"
+        case .postBotControl: return "/v2/bot-control"
         }
     }
 }

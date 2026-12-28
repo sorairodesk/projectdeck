@@ -52,6 +52,8 @@ use deck_api::{
 };
 use serde::Deserialize;
 
+mod trace_cost;
+
 use super::SessionInfo;
 use super::claude_prices::{Billable, PriceTable};
 

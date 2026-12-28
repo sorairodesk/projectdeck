@@ -1,0 +1,403 @@
+{
+  "$defs": {
+    "BotControlStatus": {
+      "description": "`GET /v2/bot-control` の応答。通信断のときクライアントは最終確認時刻（`checked_at`）と状態未確認を出し、\n成功を先取りしない。",
+      "properties": {
+        "actor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cancelled_unconfirmed": {
+          "description": "停止取消済みで、対象は未確認（Running でも外部作業可と表示しない）。",
+          "type": "boolean"
+        },
+        "checked_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "conditions": {
+          "description": "解除条件・次にできること（理由コード）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "exclusions": {
+          "items": {
+            "$ref": "#/$defs/BotExclusionView"
+          },
+          "type": "array"
+        },
+        "external_work_ready": {
+          "description": "「外部作業開始可」。`Paused` で `registered` の引き渡しが `active` のときだけ真。",
+          "type": "boolean"
+        },
+        "generation": {
+          "description": "稼働世代。停止のたびに進み、旧世代の起点は新規確定できない。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "handoff_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotHandoffMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "handoffs": {
+          "items": {
+            "$ref": "#/$defs/BotHandoffView"
+          },
+          "type": "array"
+        },
+        "late_auto_merge": {
+          "description": "遅れて自動マージが入り得る PR。",
+          "items": {
+            "$ref": "#/$defs/BotLateAutoMergeView"
+          },
+          "type": "array"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "description": "操作起点（`web`／`cli`）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "overlong": {
+          "description": "停止が目安（24時間）を超えた。警告だけで、自動再開しない。",
+          "type": "boolean"
+        },
+        "phase": {
+          "$ref": "#/$defs/BotPhase"
+        },
+        "prior_boots": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BotPriorBootsView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "過去の起動（再起動の前の Service）の実行を確かめたか。起動の記録が1件もなければ省く（今の起動だけの停止）。"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unresolved": {
+          "items": {
+            "$ref": "#/$defs/BotUnresolvedView"
+          },
+          "type": "array"
+        },
+        "withdrawn": {
+          "description": "停止中に外したもの（この停止の間に送った分）。停止中も、この2つの外す操作だけは GitHub に書く。",
+          "items": {
+            "$ref": "#/$defs/BotWithdrawnView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "phase",
+        "revision",
+        "generation",
+        "external_work_ready",
+        "cancelled_unconfirmed",
+        "overlong",
+        "checked_at"
+      ],
+      "type": "object"
+    },
+    "BotExclusionView": {
+      "description": "有効な個別排他。",
+      "properties": {
+        "exclusion_id": {
+          "type": "string"
+        },
+        "origin_generation": {
+          "description": "元の停止世代。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "$ref": "#/$defs/BotScope"
+        },
+        "source": {
+          "description": "由来（`cancelled_unconfirmed`・`ledger`・`local_hold`・`persistent_exclusion`・`handoff`）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "exclusion_id",
+        "scope",
+        "origin_generation",
+        "source"
+      ],
+      "type": "object"
+    },
+    "BotHandoffMode": {
+      "description": "引き渡しの種類。省略や空の範囲を `Without` に解釈しない。",
+      "oneOf": [
+        {
+          "const": "registered",
+          "description": "1件以上の範囲を登録して外部へ引き渡す。",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "外部へ引き渡さない全体停止（`none`）。「外部作業開始可」は出さない。",
+          "type": "string"
+        }
+      ]
+    },
+    "BotHandoffView": {
+      "description": "引き渡し1件（`registered`）の表示。",
+      "properties": {
+        "handoff_id": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/BotScope"
+        },
+        "state": {
+          "description": "`requested`／`active`／`released`／`cancelled`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "handoff_id",
+        "scope",
+        "state"
+      ],
+      "type": "object"
+    },
+    "BotLateAutoMergeView": {
+      "description": "結果の分からない自動マージの有効化が残り、「遅れて自動マージが入り得る」PR。PR が merge されるか、所有者が確かめて閉じるまで消えない。",
+      "properties": {
+        "detail": {
+          "description": "残っている危険と、確実に止める手段。",
+          "type": "string"
+        },
+        "pr": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repo": {
+          "description": "`owner/name`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo",
+        "pr",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "BotPhase": {
+      "description": "停止の4状態。`Pausing` は新規を遮断して排出している途中で、外部作業はまだ始められない。",
+      "enum": [
+        "running",
+        "pausing",
+        "paused",
+        "resuming"
+      ],
+      "type": "string"
+    },
+    "BotPriorBootsView": {
+      "description": "過去の起動の確認。停止の途中・停止済みのときだけ付く。残っている・確かめられない起動は `unresolved` に出る。",
+      "properties": {
+        "detail": {
+          "description": "人に向けた説明。",
+          "type": "string"
+        },
+        "ended": {
+          "description": "実行が残っていないと確かめた起動の数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unknown": {
+          "description": "出所が分からず（この版より前か、別のホストの記録）、確かめていない起動の数。停止済みは妨げない。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ended",
+        "unknown",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "BotScope": {
+      "description": "作業範囲。`repo` は正規の repo ID（`owner/name`、小文字）。`InstanceAll` では持たない。\n`partition` は `Partition` だけが持つ。",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/BotScopeKind"
+        },
+        "partition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "BotScopeKind": {
+      "description": "範囲の種類。`Partition` は管理者が登録した区画、`RepoAll` は同じ repo の全区画、`InstanceAll` は\nこの Deck インスタンスの全 repo。",
+      "enum": [
+        "partition",
+        "repo_all",
+        "instance_all"
+      ],
+      "type": "string"
+    },
+    "BotUnresolvedView": {
+      "description": "未確定の項目（確認対象）。",
+      "properties": {
+        "code": {
+          "description": "理由コード（`bot_pause_handoff_unresolved`・`bot_pause_stop_registration_missing` など）。",
+          "type": "string"
+        },
+        "detail": {
+          "description": "不足している証拠・次の確認。",
+          "type": "string"
+        },
+        "item_id": {
+          "description": "保留の操作（`resolve_local_hold`・`retire_local_hold`）の `hold_id` に使う ID。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin_generation": {
+          "description": "項目が生まれた停止の世代。保留の操作の `stop_generation` に使う。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/BotScope"
+        },
+        "target": {
+          "description": "対象（実行ID・操作ID・保留IDなど）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "target",
+        "scope",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "BotWithdrawnView": {
+      "description": "停止中に bot が GitHub へ送った「外す操作」（キューのラベルか自動マージを外す）。停止中に送るのはこの2つ\nだけで、どちらも PR が merge されにくくなる向きにしか動かない。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "detail": {
+          "description": "何をしたかと、結果が分かっているか。",
+          "type": "string"
+        },
+        "pr": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repo": {
+          "description": "`owner/name`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo",
+        "pr",
+        "detail",
+        "at"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/bot-control` の応答。発行した秘密や ID は一度だけここに返す。",
+  "properties": {
+    "issued_id": {
+      "description": "`issue_approval`・`issue_grant`・`issue_read_delegation`・`resolve_handoff` が返す ID。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "issued_token": {
+      "description": "`issue_read_delegation` が一度だけ返す不透明トークン。サービスは平文を保存しない。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "status": {
+      "$ref": "#/$defs/BotControlStatus"
+    }
+  },
+  "required": [
+    "status"
+  ],
+  "title": "BotControlResponse",
+  "type": "object"
+}

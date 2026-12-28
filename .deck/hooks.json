@@ -1,0 +1,3 @@
+{
+  "preview": "cargo run --quiet --locked --target-dir target/deck-preview/run -p deck-web --example preview"
+}

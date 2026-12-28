@@ -2,12 +2,12 @@
 
 use deck_api::ProjectId;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::mods::{UiPickForm, UrlRow};
 use crate::view::parts::{Loading, Notice, NoticeKind};
 use crate::view::pick::Pick;
+use crate::view::small::{For, Show, change_fn, click_fn, spawn_local};
 
 #[component]
 pub fn ModSettings(project: ProjectId, pick: Pick) -> impl IntoView {
@@ -78,10 +78,10 @@ fn UiPickPanel(project: ProjectId, pick: Pick) -> impl IntoView {
                     <input
                         type="checkbox"
                         prop:checked=move || checked(|f| f.enabled)
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             let on = event_target_checked(&ev);
                             edit(&|f| f.enabled = on);
-                        }
+                        })
                     />
                     "有効にする"
                 </label>
@@ -90,10 +90,10 @@ fn UiPickPanel(project: ProjectId, pick: Pick) -> impl IntoView {
                     <input
                         type="checkbox"
                         prop:checked=move || checked(|f| f.deck_web)
-                        on:change=move |ev| {
+                        on:change=change_fn(move |ev| {
                             let on = event_target_checked(&ev);
                             edit(&|f| f.deck_web = on);
-                        }
+                        })
                     />
                     "Project Deck の Web の画面（/web/）"
                 </label>
@@ -130,10 +130,10 @@ fn UiPickPanel(project: ProjectId, pick: Pick) -> impl IntoView {
                                     aria-label="origin"
                                     placeholder="origin（http://127.0.0.1:8000）"
                                     prop:value=move || value(|row| &row.origin)
-                                    on:input=move |ev| {
+                                    on:input=change_fn(move |ev| {
                                         let text = event_target_value(&ev);
                                         write(&|row| row.origin.clone_from(&text));
-                                    }
+                                    })
                                 />
                                 <input
                                     type="text"
@@ -141,12 +141,12 @@ fn UiPickPanel(project: ProjectId, pick: Pick) -> impl IntoView {
                                     aria-label="path_prefix"
                                     placeholder="path_prefix（/report/）"
                                     prop:value=move || value(|row| &row.path_prefix)
-                                    on:input=move |ev| {
+                                    on:input=change_fn(move |ev| {
                                         let text = event_target_value(&ev);
                                         write(&|row| row.path_prefix.clone_from(&text));
-                                    }
+                                    })
                                 />
-                                <button type="button" on:click=move |_| edit(&|f| f.remove_url(key))>
+                                <button type="button" on:click=click_fn(move |_| edit(&|f| f.remove_url(key)))>
                                     "外す"
                                 </button>
                             </div>
@@ -154,14 +154,14 @@ fn UiPickPanel(project: ProjectId, pick: Pick) -> impl IntoView {
                     }
                 />
                 <div class="actions">
-                    <button type="button" on:click=move |_| edit(&|f| f.push_url("", ""))>
+                    <button type="button" on:click=click_fn(move |_| edit(&|f| f.push_url("", "")))>
                         "別のオリジンの画面を足す"
                     </button>
                     <button
                         type="button"
                         class="primary"
                         disabled=move || busy.get()
-                        on:click=save.clone()
+                        on:click=click_fn(save.clone())
                     >
                         // 画面全体ではなく、この欄だけを保存することが分かる名前にする（#360）。
                         "mod の設定を保存"

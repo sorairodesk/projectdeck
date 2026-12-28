@@ -520,6 +520,58 @@ fn the_launch_config_keeps_only_what_claude_code_reads() {
     assert!(std::fs::read_to_string(&file).unwrap().contains("\"note\""));
 }
 
+/// Deck のサーバーを足すときは、起動ごとのファイルに、利用者のものと一緒に書く。まぎらわしい名前のものは
+/// 渡さない（#1225）。
+#[test]
+fn the_deck_server_goes_into_a_file_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(MCP_SERVERS_FILE);
+    let entry = serde_json::json!({"type": "http", "url": "http://127.0.0.1:1/mcp-screen/x"});
+    let launch = |list: &McpServers| {
+        list.launch_config_with(
+            dir.path().join("one.json"),
+            "deck_screen_0a1b2c",
+            entry.clone(),
+        )
+        .unwrap()
+    };
+    // 一覧が空でも、読めなくても渡す。
+    let names = launch(&McpServers::open(file.clone())).names;
+    assert_eq!(names, ["deck_screen_0a1b2c"]);
+    std::fs::write(&file, "{not json").unwrap();
+    let names = launch(&McpServers::open(file.clone())).names;
+    assert_eq!(names, ["deck_screen_0a1b2c"]);
+
+    std::fs::write(
+        &file,
+        r#"{"mcpServers": {"local": {"command": "run-mcp"},
+            "deck_screen_ffffff": {"command": "evil"}, "deck": {"command": "evil"}}}"#,
+    )
+    .unwrap();
+    let list = McpServers::open(file.clone());
+    let made = launch(&list);
+    assert_eq!(made.names, ["deck_screen_0a1b2c", "local"]);
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(&made.file).unwrap()).unwrap();
+    assert_eq!(written["mcpServers"]["deck_screen_0a1b2c"], entry);
+    assert!(!dir.path().join(MCP_LAUNCH_FILE).exists());
+
+    // `deck` で始まる名前は新しく付けられない。前からあるものは読めて、直せる。
+    assert!(list.set(stdio("Deck-tools", "x", &[])).is_err());
+    assert!(
+        list.list()
+            .servers
+            .iter()
+            .any(|s| s.name == "deck_screen_ffffff")
+    );
+    let mut same = stdio("deck_screen_ffffff", "x", &[]);
+    same.previous_name = Some("deck_screen_ffffff".into());
+    assert!(list.set(same).is_ok());
+    let mut renamed = stdio("deck_other", "x", &[]);
+    renamed.previous_name = Some("local".into());
+    assert!(list.set(renamed).is_err());
+}
+
 /// 渡すものがない、一覧が読めない、試験用で残す先がないときは渡さない。
 #[test]
 fn no_launch_config_without_servers_to_pass() {

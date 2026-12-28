@@ -100,8 +100,7 @@
   .works-back { display: inline-flex; align-items: center; justify-content: center; }
   .works-center > .works-head { flex-wrap: wrap; }
   .works-stats { order: 9; flex-basis: 100%; padding-left: calc(var(--size-control) + var(--space-4)); }
-  .col-switch { display: none; }
-  /* スマホ幅：看板の列をまとめて、列ごとに details/summary で折りたたむ。タップで開く */
+  /* スマホ幅：看板の列をまとめて、列ごとに details/summary で折りたたむ。見出しを押して開け閉めする */
   .works-center .board { grid-template-columns: minmax(0, 1fr); overflow-x: visible; }
   .works-center .column { min-width: 0; }
   .works-center details.column { display: flex; flex-direction: column; gap: var(--space-4); }

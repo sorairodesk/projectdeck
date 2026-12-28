@@ -18,10 +18,12 @@ use deck_api::{
 use leptos::prelude::*;
 
 use crate::browser;
+use crate::sort::SmallSort;
 use crate::sync::Shared;
 use crate::unread::{self, Before, Key, NewAt, ReadMarks, SaidIndex};
 use crate::view::minute;
 use crate::view::session::PaneScroll;
+use crate::view::small::{effect, memo};
 
 thread_local! {
     /// この端末の既読の位置。アプリが開いている間ずっと持つ。
@@ -86,7 +88,7 @@ pub fn thread_is_new(snapshot: Option<&StateSnapshot>, thread: &ThreadListItem) 
 }
 
 /// 企画の bot（企画に紐づく統括のセッション）のある企画。
-fn projects_with_bot(snapshot: &StateSnapshot) -> Vec<&ProjectId> {
+pub(super) fn projects_with_bot(snapshot: &StateSnapshot) -> Vec<&ProjectId> {
     snapshot
         .bindings
         .iter()
@@ -103,7 +105,11 @@ fn projects_with_bot(snapshot: &StateSnapshot) -> Vec<&ProjectId> {
 
 /// 企画の bot が作業の知らせで伝える作業のセッションか。bot のある企画の作業・Track に紐づく作業用の
 /// セッションは、終わりや判断待ちを bot が知らせるので、Agent の印には数えない（一覧の行には出す）。
-fn reported_by_bot(snapshot: &StateSnapshot, bots: &[&ProjectId], session: &AgentSession) -> bool {
+pub(super) fn reported_by_bot(
+    snapshot: &StateSnapshot,
+    bots: &[&ProjectId],
+    session: &AgentSession,
+) -> bool {
     session.role == Some(SessionRole::Work)
         && snapshot.bindings.iter().any(|binding| {
             binding.session == session.id
@@ -119,7 +125,7 @@ fn reported_by_bot(snapshot: &StateSnapshot, bots: &[&ProjectId], session: &Agen
 }
 
 /// Agent の一覧に出るセッション（bot を除く）のうち、まだ読んでいない人に向けた発言があるもの。
-fn agents_unread(snapshot: &StateSnapshot) -> impl Iterator<Item = &AgentSession> {
+pub(super) fn agents_unread(snapshot: &StateSnapshot) -> impl Iterator<Item = &AgentSession> {
     snapshot.sessions.iter().filter(|session| {
         session.role != Some(SessionRole::Coordinator) && session_is_new(snapshot, &session.id)
     })
@@ -261,17 +267,17 @@ pub fn install(shared: Shared) {
         VISIBLE.with(|visible| visible.try_set(browser::is_visible()));
     });
     // 取り直すたびに読み書きしないよう、セッションの顔ぶれが変わったときだけ片付ける。
-    let sessions = Memo::new(move |_| {
+    let sessions = memo(move |_| {
         let live = shared.cached.try_get() == Some(false);
         shared.snapshot.with(|s| {
             s.as_ref().filter(|_| live).map(|s| {
                 let mut ids: Vec<String> = s.sessions.iter().map(|x| x.id.0.clone()).collect();
-                ids.sort();
+                ids.small_sort();
                 ids
             })
         })
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         if sessions.try_with(Option::is_none) != Some(false) {
             return;
         }
@@ -333,7 +339,7 @@ pub fn keep_read(target: Memo<Option<Reading>>) -> ReadSignal<Option<(Key, Befor
             showing.try_set(None);
         }
     };
-    Effect::new(move |_| {
+    effect(move |_| {
         let visible = VISIBLE.with(|v| v.try_get()).unwrap_or(true);
         if let Some(PaneShown(shown)) = shown {
             shown.track();

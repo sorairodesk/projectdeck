@@ -7,7 +7,7 @@ use typeshare::typeshare;
 use crate::{
     AgentSession, AgentSettings, AttentionItem, Column, Detail, DotApproval, IdeaIssueSetting,
     IdeaTriage, MergeQueueEntry, PrReview, Priority, ProjectId, ProjectKind, ProjectTone, RepoRef,
-    Rev, SessionSaid, Tag, Timestamp, TrackCard, Truncation, WorkBinding, WorkRef,
+    Rev, SessionSaid, SessionSteps, Tag, Timestamp, TrackCard, Truncation, WorkBinding, WorkRef,
 };
 
 /// 企画（上の層のカード）。
@@ -232,6 +232,12 @@ pub struct StateSnapshot {
     /// 出来事では届かないので、[`crate::DeckEvent::SessionUpdated`] などで全体を取り直したときに変わる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<SessionSaid>,
+    /// セッションごとの、エージェントが書いた手順の一覧（#1226）。一覧を書いた、Deck が持つセッションの
+    /// うち、動いているものと最近動いたものだけを入れる。出来事では届かないので、`said` と同じく全体を
+    /// 取り直したときに変わる。Swift の型には書き出さない（アプリはまだ使わない）。
+    #[typeshare(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<SessionSteps>,
 }
 
 /// [`StateSnapshot::merge_queue`] に入れる、終わった件の数。

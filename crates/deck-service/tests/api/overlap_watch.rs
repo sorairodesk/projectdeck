@@ -345,6 +345,14 @@ async fn holding_the_later_track_waits_for_the_earlier_one_then_resumes_it() {
     };
     let _: Track = read(h.post(&format!("/v2/tracks/{}", pair.earlier), &done).await).await;
     h.service.start_ready_tracks().unwrap();
+    // まだターンの途中なので、続きは止まるよう頼んだ知らせの後ろに並び、ターンが終わるごとに1つずつ渡る。
+    assert_eq!(h.session_queue(&pair.later_session).await.len(), 2);
+    let next_turn = |state| h.owned_state(&pair.later_session, state, SessionRole::Work);
+    next_turn(SessionState::Idle);
+    assert!(sent_with(h, "の作業を続けてください").is_empty());
+    assert_eq!(sent_with(h, "そこで止まって").len(), 1);
+    next_turn(SessionState::Working);
+    next_turn(SessionState::Idle);
     let resumed = sent_with(h, "の作業を続けてください");
     assert_eq!(resumed.len(), 1, "{resumed:?}");
     assert_eq!(resumed[0].0.as_ref(), Some(&pair.later_session));
@@ -615,4 +623,90 @@ async fn a_dismissed_pair_is_not_asked_again() {
     h.advance(15 * 60);
     h.service.watch_overlaps().unwrap();
     assert!(pair_asks(h).await.is_empty());
+}
+
+/// 先の Track（#2、`two`）の作業を、途中で新しい会話に替える。前の会話は `old` の状態で残す。
+fn swap_earlier_session(pair: &Pair, old: SessionState) -> (SessionId, SessionId) {
+    let (before, dir) = pair.sessions[0].clone();
+    pair.h.advance(10 * 60);
+    let after = SessionId("the-new-one".into());
+    // 会話の集合の順でたまたま新しい方が選ばれないよう、使っていない古い会話を増やす。
+    let mut idle = Vec::new();
+    for n in 0..20 {
+        let id = SessionId(format!("an-old-one-{n}"));
+        idle.push(DeckEvent::SessionUpdated(work_session(&id, &dir, old)));
+        idle.push(DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(pair.earlier.clone()),
+            session: id,
+        }));
+    }
+    pair.h.emit(idle);
+    pair.h.advance(60);
+    pair.h.emit(vec![
+        DeckEvent::SessionUpdated(work_session(&before, &dir, old)),
+        DeckEvent::SessionUpdated(work_session(&after, &dir, SessionState::Idle)),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(pair.earlier.clone()),
+            session: after.clone(),
+        }),
+    ]);
+    (before, after)
+}
+
+/// 途中で会話を替えても、dot には新しい方の会話の ID を知らせ（#787）、先に始めた Track は変わらず、
+/// dot への知らせと利用者の判断待ちが同じ先後を示す（#788）。
+#[tokio::test]
+async fn a_replaced_session_is_not_named_and_does_not_change_which_track_came_first() {
+    // 前の会話が待機中のまま残っていても、もう終わっていても同じ。
+    for old in [SessionState::Idle, SessionState::Done] {
+        let places = tempfile::tempdir().unwrap();
+        let pair = conflicting_pair(
+            MemoryStore::default(),
+            None,
+            places.path(),
+            true,
+            SessionState::Idle,
+        )
+        .await;
+        let h = &pair.h;
+        let (before, after) = swap_earlier_session(&pair, old);
+        h.service.watch_overlaps().unwrap();
+        h.service.tick_coordinators();
+        let told = sent_with(h, "merge されたあと");
+        assert_eq!(told.len(), 1, "{told:?}");
+        let text = &told[0].1;
+        assert!(
+            text.contains(&format!("作業セッション ID {after}")),
+            "{text}"
+        );
+        assert!(!text.contains(&before.0), "{text}");
+        assert!(!text.contains("an-old-one"), "{text}");
+        let title = track(&h.state().await, &pair.earlier).title;
+        assert!(
+            text.contains(&format!("先に始めたのは「{title}」（{}）", pair.earlier)),
+            "{text}"
+        );
+
+        h.advance(60 * 60);
+        h.service.watch_overlaps().unwrap();
+        let asks = pair_asks(h).await;
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert!(
+            asks[0]
+                .id
+                .0
+                .starts_with(&format!("overlap-pair:{}:{}:", pair.earlier, pair.later)),
+            "{}",
+            asks[0].id
+        );
+        assert!(
+            asks[0]
+                .premise
+                .as_deref()
+                .unwrap()
+                .contains(&format!("先に始めた Track「{title}」（{}）", pair.earlier)),
+            "{:?}",
+            asks[0].premise
+        );
+    }
 }

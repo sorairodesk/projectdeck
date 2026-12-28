@@ -24,6 +24,7 @@ use crate::quick_reply;
 use crate::route;
 use crate::view::composer::Draft;
 use crate::view::quick_reply::items as quick_replies;
+use crate::view::small::click_fn;
 
 thread_local! {
     /// 「挿入」メニューを開いているか。アプリを開いている間だけ覚える（既定は畳む）。
@@ -110,7 +111,7 @@ pub fn InsertMenu(
                 on:pointerdown=move |ev| item_press.down(draft, &ev)
                 on:pointercancel=move |ev| item_press.cancel(&ev, false)
                 on:pointerleave=move |ev| item_press.cancel(&ev, true)
-                on:click=on_click
+                on:click=click_fn(on_click)
             >
                 {markup.label()}
             </button>
@@ -134,7 +135,7 @@ pub fn InsertMenu(
                 on:pointerdown=move |ev| item_press.down(draft, &ev)
                 on:pointercancel=move |ev| item_press.cancel(&ev, false)
                 on:pointerleave=move |ev| item_press.cancel(&ev, true)
-                on:click=on_click
+                on:click=click_fn(on_click)
             >
                 {label}
             </button>
@@ -157,7 +158,7 @@ pub fn InsertMenu(
                 on:pointerdown=move |ev| toggle_press.down(draft, &ev)
                 on:pointercancel=move |ev| toggle_press.cancel(&ev, false)
                 on:pointerleave=move |ev| toggle_press.cancel(&ev, true)
-                on:click=toggle
+                on:click=click_fn(toggle)
             >
                 "挿入"
             </button>
@@ -177,11 +178,11 @@ pub fn InsertMenu(
                     } else {
                         "定型文を書き換える（この端末だけ）"
                     }
-                    on:click=move |ev| {
+                    on:click=click_fn(move |ev| {
                         if untrack(photos) {
                             ev.prevent_default();
                         }
-                    }
+                    })
                 >
                     "定型文を編集"
                 </a>

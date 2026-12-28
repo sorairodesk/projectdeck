@@ -12,6 +12,7 @@ use web_sys::{Blob, CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElemen
 use crate::annotate::{
     MAX_MARKS, MAX_NOTE_CHARS, Mark, Point, Tool, arrow_wings, badge_radius, stroke_width, to_image,
 };
+use crate::view::small::{change_fn, click_fn, memo};
 
 /// 注釈の色。どんな画面の上でも目立つ赤に、白い縁を付ける。
 const MARK_COLOR: &str = "#e5484d";
@@ -39,7 +40,7 @@ pub fn AnnotateDialog(
     let stroke = stroke_width(width, height);
     let radius = badge_radius(width, height);
     // 文を打つたびに行を作り直すと欄の焦点が外れるので、行は数が変わったときだけ作り直す。
-    let count = Memo::new(move |_| marks.with(Vec::len));
+    let count = memo(move |_| marks.with(Vec::len));
     let full = move || count.get_untracked() >= MAX_MARKS;
 
     let point_of = move |ev: &PointerEvent| -> Option<Point> {
@@ -115,7 +116,7 @@ pub fn AnnotateDialog(
                             class="tab"
                             class:on=move || tool.get() == t
                             aria-pressed=move || (tool.get() == t).to_string()
-                            on:click=move |_| tool.set(t)
+                            on:click=click_fn(move |_| tool.set(t))
                         >
                             {t.label()}
                         </button>
@@ -124,7 +125,7 @@ pub fn AnnotateDialog(
                 <button
                     type="button"
                     disabled=move || marks.with(Vec::is_empty) || busy.get()
-                    on:click=move |_| marks.update(|marks| { marks.pop(); })
+                    on:click=click_fn(move |_| marks.update(|marks| { marks.pop(); }))
                 >
                     "1つ戻す"
                 </button>
@@ -174,14 +175,14 @@ pub fn AnnotateDialog(
             </ol>
             {move || error.get().map(|m| view! { <p class="notice notice-error" role="alert">{m}</p> })}
             <div class="actions">
-                <button type="button" disabled=move || busy.get() on:click=move |_| cancel.run(())>
+                <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| cancel.run(()))>
                     "やめる"
                 </button>
                 <button
                     type="button"
                     class="primary"
                     disabled=move || busy.get()
-                    on:click=move |_| done.run(marks.get_untracked())
+                    on:click=click_fn(move |_| done.run(marks.get_untracked()))
                 >
                     {move || if busy.get() { "画像を作っています…" } else { "注釈を付けて添える" }}
                 </button>
@@ -215,24 +216,24 @@ fn MarkRow(index: usize, marks: RwSignal<Vec<Mark>>, busy: Signal<bool>) -> impl
                 aria-label=format!("{} 番の文", index + 1)
                 prop:value=text
                 disabled=move || busy.get()
-                on:input=move |ev| {
+                on:input=change_fn(move |ev| {
                     let value = event_target_value(&ev);
                     marks.update(|marks| {
                         if let Some(mark) = marks.get_mut(index) {
                             mark.text = value;
                         }
                     });
-                }
+                })
             />
             <button
                 type="button"
                 aria-label=format!("{} 番を外す", index + 1)
                 disabled=move || busy.get()
-                on:click=move |_| marks.update(|marks| {
+                on:click=click_fn(move |_| marks.update(|marks| {
                     if index < marks.len() {
                         marks.remove(index);
                     }
-                })
+                }))
             >
                 "外す"
             </button>

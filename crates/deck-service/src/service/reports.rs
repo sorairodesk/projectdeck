@@ -32,6 +32,7 @@ impl Service {
             .open_attention
             .iter_mut()
             .for_each(attention::decorate);
+        self.mark_explained_in(&inner, &mut state.open_attention)?;
         Ok(ProgressPage {
             generated_at: now,
             project: project.clone(),

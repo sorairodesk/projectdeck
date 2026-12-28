@@ -974,6 +974,31 @@ fn api_token() -> String {
     "0123456789abcdef".repeat(4)
 }
 
+/// 作っているアプリを中継する入口のオリジンは、企画の mod に書いてあっても、例外に入れない（#102）。
+#[tokio::test]
+async fn the_preview_entry_is_never_a_mod_origin() {
+    let h = harness();
+    let entry = "http://127.0.0.1:28767";
+    let pages = vec![url_page(entry, "/")];
+    let _: ProjectMod = read(h.set_pick_mod("p", &pick_mod(true, pages)).await).await;
+    let upload = || {
+        let path = "/v2/projects/p/ui-pick-images?idempotency_key=i";
+        pick_post(path, Some(entry), "image/png", small_png(0))
+    };
+    let before = h.raw(upload()).await;
+    assert_eq!(before.status(), StatusCode::OK);
+    h.service
+        .enable_preview_proxy(deck_service::PreviewConfig {
+            bind: "127.0.0.1:28767".parse().unwrap(),
+            public_port: None,
+            public_origin: None,
+        })
+        .unwrap();
+    let after = h.raw(upload()).await;
+    assert_eq!(after.status(), StatusCode::FORBIDDEN);
+    assert_eq!(allowed_origin(&after), None);
+}
+
 /// トークンを設定しても、UI pick の4つの POST だけは、そのルートの企画の mod にあるオリジンから
 /// なら、トークンなしで受ける（#108）。ほかはこれまでどおりトークンが要る。
 #[tokio::test]

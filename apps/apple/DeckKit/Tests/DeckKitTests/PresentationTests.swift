@@ -29,7 +29,8 @@ final class PresentationTests: XCTestCase {
             PermissionPreview(
                 PermissionRequest(
                     request_id: "r", tool_name: "Bash", tool_use_id: nil, block_id: nil, input_preview: input,
-                    truncation: truncated ? Truncation(shown_chars: 5, total_bytes: 900) : nil, blocked_path: nil))
+                    truncation: truncated ? Truncation(shown_chars: 5, total_bytes: 900) : nil, blocked_path: nil,
+                    approval: nil))
         }
         XCTAssertEqual(preview(#"{"command":"ls -l"}"#).text, "ls -l")
         // 欄が2つ以上なら、どれも隠さない。
@@ -45,7 +46,7 @@ final class PresentationTests: XCTestCase {
             PermissionRequest(
                 request_id: "r", tool_name: "Bash", tool_use_id: "t", block_id: "t", input_preview: preview,
                 truncation: Truncation(shown_chars: UInt32(preview.count), total_bytes: UInt32(bytes)),
-                blocked_path: nil)
+                blocked_path: nil, approval: nil)
         }
         XCTAssertEqual(
             PermissionPreview.verifiedFullText(full, for: request(#"{"command":"echo"#, bytes: full.utf8.count)),

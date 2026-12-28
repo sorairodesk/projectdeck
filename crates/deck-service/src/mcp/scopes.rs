@@ -7,7 +7,7 @@
 //! - 範囲は `<data_dir>/mcp-scopes.json`（[`deck_api::McpScopes`]）。ファイルがなければ今までどおり全部
 //!   通す。読めない・形が違うときも全部通し、理由を標準エラーに1行出す（同じ理由は1回だけ）。
 //! - 範囲の外の呼び出しは実行しない。判断待ちを1つ出して（`crate::service` の `ask_mcp_scope`）、
-//!   呼び手には `isError` でその ID を返す。
+//!   呼び手には `isError` でその ID を返す。bot の停止中（#773）は、dot の分は判断待ちを出さずに断る。
 //!
 //! 判定は呼び出しのたびにファイルを読み直すので、画面や判断待ちで書き換えたらすぐ効く。
 
@@ -183,7 +183,12 @@ pub(crate) fn check(service: &crate::Service, check: &ScopeCheck<'_>) -> Option<
         return None;
     };
     let id = match service.ask_mcp_scope(check, kind, project.as_ref(), &reason) {
-        Ok(id) => id,
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return Some(format!(
+                "範囲の外なので実行しなかった（{reason}）。bot は停止中なので、判断待ちも出していない。再開してから呼び直す。"
+            ));
+        }
         Err(error) => {
             eprintln!("deck-service: MCP の範囲の外の判断待ちを出せない: {error}");
             return Some(format!(

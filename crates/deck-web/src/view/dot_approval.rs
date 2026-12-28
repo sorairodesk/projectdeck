@@ -3,12 +3,12 @@
 
 use deck_api::{ApprovalMode, DotWriteKind, ProjectId, SetDotApprovalRequest};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
-use crate::client;
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{change_fn, follow, memo, spawn_local};
+use crate::{browser, client};
 
 /// 「使っていいよ」が ON の間に、手動にしていても承認を待たずに行う操作（`dot_writes.rs` が承認を飛ばす）。
 const GO_AHEAD_SKIPS: DotWriteKind = DotWriteKind::StartSession;
@@ -29,14 +29,24 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
     let saved = RwSignal::new(false);
     // 携帯の「使っていいよ」。ON の間は「作業を始める」の手動が効かないので、そのことを出す（#374）。
     // 印は出来事の一覧に載らないので、判断待ちが開いたり閉じたりしたとき（bot の「使っていいよ」の頼みに
-    // 答えたときなど）に取り直す。
-    let asks = Memo::new(move |_| {
-        shared
-            .snapshot
-            .with(|s| s.as_ref().map_or(0, |s| s.attention.len()))
+    // 答えたときなど）と、画面が前に戻ったとき（携帯で印を変えて戻ったときなど）に取り直す。
+    let asks = memo(move |_| {
+        shared.snapshot.with(|s| {
+            s.iter()
+                .flat_map(|s| s.attention.iter().map(|a| a.id.clone()))
+                .collect::<Vec<_>>()
+        })
     });
+    let returned = RwSignal::new(0_u32);
+    let shown = window_event_listener(leptos::ev::visibilitychange, move |_| {
+        if browser::is_visible() {
+            returned.update(|n| *n = n.wrapping_add(1));
+        }
+    });
+    on_cleanup(move || shown.remove());
     let devices = load(move || {
-        asks.track();
+        follow(asks);
+        returned.track();
         client::fetch_devices()
     });
     let go_ahead = move || {
@@ -46,7 +56,7 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
     };
     // チェックのない操作は、bot が判断待ちなしで行う。未チェックが最も強い権限なので、今それが何かを
     // 文で出す（#361）。
-    let start_manual = Memo::new({
+    let start_manual = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -58,7 +68,7 @@ pub fn DotApprovalPanel(shared: Shared, project: ProjectId) -> impl IntoView {
             })
         }
     });
-    let unguarded = Memo::new({
+    let unguarded = memo({
         let project = project.clone();
         move |_| {
             let on = go_ahead();
@@ -117,7 +127,7 @@ fn KindCheck(
 ) -> impl IntoView {
     let busy = RwSignal::new(false);
     // 表示はサービスの出来事で変わる。押した時点では変えない。
-    let manual = Memo::new({
+    let manual = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -164,7 +174,7 @@ fn KindCheck(
                 type="checkbox"
                 prop:checked=move || manual.get()
                 disabled=move || busy.get()
-                on:change=toggle
+                on:change=change_fn(toggle)
             />
             {kind.label()}
         </label>

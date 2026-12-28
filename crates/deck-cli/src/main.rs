@@ -48,7 +48,13 @@ use deck_cli::{
     overnight_on_request, overnight_summary_lines, parse_mcp_calls, parse_overnight, parse_queue,
     picked_entry, queue_entry_title, queue_lines, remove_prompt, remove_queue_entry, set_overnight,
 };
+use deck_cli::{ProvenanceOf, fetch_pr_provenance, pr_provenance_lines};
 use deck_cli::{calibration_lines, fetch_calibration};
+use deck_cli::{
+    fetch_measurement_results, measurement_result_lines, measurement_results_lines,
+    record_measurement,
+};
+use deck_cli::{fetch_track_places, track_places_lines};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -313,11 +319,30 @@ fn run_track(args: &[String], server: Option<String>) -> Result<(), CliError> {
             }
         }
         TrackCommand::Provenance(cmd) => {
-            let provenance = fetch_provenance(&cmd.server, &cmd.id)?;
+            match &cmd.of {
+                ProvenanceOf::Track(id) => {
+                    let found = fetch_provenance(&cmd.server, id)?;
+                    if cmd.json {
+                        return print_json(&found);
+                    }
+                    print_lines(provenance_lines(&found, local_utc_offset()));
+                }
+                ProvenanceOf::Pr { repo, number } => {
+                    let found = fetch_pr_provenance(&cmd.server, repo, *number)?;
+                    if cmd.json {
+                        return print_json(&found);
+                    }
+                    print_lines(pr_provenance_lines(&found, local_utc_offset()));
+                }
+            }
+            Ok(())
+        }
+        TrackCommand::Places(cmd) => {
+            let places = fetch_track_places(&cmd)?;
             if cmd.json {
-                print_json(&provenance)
+                print_json(&places)
             } else {
-                print_lines(provenance_lines(&provenance, local_utc_offset()));
+                print_lines(track_places_lines(&places));
                 Ok(())
             }
         }
@@ -473,7 +498,7 @@ fn run_time_use(args: &[String], server: Option<String>) -> Result<(), CliError>
 }
 
 fn run_measurement(args: &[String], server: Option<String>) -> Result<(), CliError> {
-    match parse_measurement(args, server)? {
+    match parse_measurement(args, server, new_key)? {
         MeasurementCommand::List(cmd) => {
             let list = fetch_measurements(&cmd.server)?;
             if cmd.json {
@@ -497,6 +522,23 @@ fn run_measurement(args: &[String], server: Option<String>) -> Result<(), CliErr
                 "{} の計測の契約を外した（付いていなければ何もしていない）",
                 target_text(&cmd.target)
             );
+            Ok(())
+        }
+        MeasurementCommand::Record(cmd) => {
+            let result = record_measurement(&cmd)?;
+            if cmd.json {
+                return print_json(&result);
+            }
+            println!("計測の結果を残した:");
+            print_lines(measurement_result_lines(&result, local_utc_offset()));
+            Ok(())
+        }
+        MeasurementCommand::Results(cmd) => {
+            let list = fetch_measurement_results(&cmd)?;
+            if cmd.json {
+                return print_json(&list);
+            }
+            print_lines(measurement_results_lines(&list, local_utc_offset()));
             Ok(())
         }
     }

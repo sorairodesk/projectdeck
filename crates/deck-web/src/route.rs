@@ -171,7 +171,9 @@ pub fn parse(hash: &str) -> Page {
             ))
         })(),
         ["threads", thread] => decode(thread).map(|id| Page::Thread(ThreadId(id))),
-        ["sessions", session] => decode(session).map(|id| Page::Session(SessionId(id))),
+        ["sessions", session] | ["sessions", session, APP_PART] => {
+            decode(session).map(|id| Page::Session(SessionId(id)))
+        }
         ["reading"] => Some(Page::Reading),
         ["reading", project, owner, repo, issue] => (|| {
             Some(Page::Work(WorkRef {
@@ -228,6 +230,25 @@ pub fn attention_href(item: &AttentionId) -> String {
 /// セッションの会話への `href`。
 pub fn session_href(session: &SessionId) -> String {
     format!("#/sessions/{}", percent_encode(&session.0))
+}
+
+/// セッションの画面を「アプリを見る」（作っているアプリ、#102）で開く `href` の終わり。
+const APP_PART: &str = "app";
+
+/// セッションの画面を「アプリを見る」で開く `href`。画面は [`session_href`] と同じ [`Page::Session`] で、
+/// 初めに出すものだけが違う（[`opens_app`]）。
+pub fn session_app_href(session: &SessionId) -> String {
+    format!("{}/{APP_PART}", session_href(session))
+}
+
+/// `location.hash` が、`session` の画面を「アプリを見る」で開くものか。
+pub fn opens_app(hash: &str, session: &SessionId) -> bool {
+    hash == session_app_href(session)
+}
+
+/// `location.hash` が、`session` の画面のものか（初めに出すものは問わない）。
+pub fn is_session(hash: &str, session: &SessionId) -> bool {
+    matches!(parse(hash), Page::Session(open) if open == *session)
 }
 
 pub const HOME_HREF: &str = "#/";
@@ -378,6 +399,20 @@ mod tests {
     }
 
     #[test]
+    fn only_the_app_link_of_the_same_session_opens_the_app() {
+        let session = SessionId("app".into());
+        assert!(opens_app(&session_app_href(&session), &session));
+        assert!(!opens_app(&session_href(&session), &session));
+        assert!(!opens_app(
+            &session_app_href(&session),
+            &SessionId("s".into())
+        ));
+        assert!(!opens_app("#/projects/app", &session));
+        assert!(is_session(&session_app_href(&session), &session));
+        assert!(!is_session("", &session));
+    }
+
+    #[test]
     fn hrefs_round_trip_through_parse() {
         let project = ProjectId("企画 1/2".into());
         assert_eq!(
@@ -389,7 +424,16 @@ mod tests {
         assert_eq!(parse(&thread_href(&thread)), Page::Thread(thread));
         assert_eq!(parse(&works_href(&project)), Page::Works(project.clone()));
         let session = SessionId("a b".into());
-        assert_eq!(parse(&session_href(&session)), Page::Session(session));
+        assert_eq!(
+            parse(&session_href(&session)),
+            Page::Session(session.clone())
+        );
+        assert_eq!(session_app_href(&session), "#/sessions/a%20b/app");
+        assert_eq!(
+            parse(&session_app_href(&session)),
+            Page::Session(session.clone())
+        );
+        assert_eq!(parse("#/sessions/a/other"), Page::Home);
         let work = WorkRef {
             project: project.clone(),
             repo: RepoRef {

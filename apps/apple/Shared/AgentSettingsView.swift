@@ -120,7 +120,7 @@ private struct ProjectSettingsRow: View {
             }
             Picker("モデル", selection: $selectedModel) {
                 Text(inheritedModelLabel).tag(String?.none)
-                ForEach(knownModels, id: \.self) { m in
+                ForEach(modelOptions, id: \.self) { m in
                     Text(m).tag(String?.some(m))
                 }
             }
@@ -141,6 +141,12 @@ private struct ProjectSettingsRow: View {
             selectedEffort = current?.effort
             initialized = true
         }
+    }
+
+    /// 選べるモデル。保存済みのモデルが一覧になければ（前の版の名前など）、それも足して選んだまま見せる。
+    private var modelOptions: [String] {
+        guard let saved = current?.model, !knownModels.contains(saved) else { return knownModels }
+        return knownModels + [saved]
     }
 
     private var inheritedModelLabel: String {
@@ -185,8 +191,9 @@ private struct SessionModelRow: View {
 
 // MARK: - 共通
 
+/// 企画の設定で選べるモデル。`opus` は別名で、版は Claude Code が決める（いつも最新の Opus）。
 private let knownModels: [String] = [
-    "claude-opus-4-8",
+    "opus",
     "claude-sonnet-4-6",
     "claude-haiku-4-5-20251001",
     "claude-fable-5",

@@ -1,12 +1,14 @@
 //! 開いている会話の状態と、画面に出す判断。ブラウザに触れないので、そのまま試験できる。
 
+use crate::cards::ago;
+use crate::sort::SmallSort;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use deck_api::{
     AgentConfigUse, AgentSession, AttentionItem, BindingTarget, ContentBlock, ConversationMessage,
-    DeckEvent, LaunchStamp, MessagePage, SessionId, SessionRole, SessionState, StateSnapshot,
-    WorkBinding, WorkRef,
+    DeckEvent, Freshness, LaunchStamp, MessagePage, SessionId, SessionRole, SessionState,
+    StateSnapshot, Timestamp, WorkBinding, WorkRef,
 };
 
 /// 一度に取る発言の数。
@@ -252,6 +254,37 @@ pub fn state_label(state: SessionState) -> &'static str {
     }
 }
 
+/// Deck の更新のために一時停止しているセッションの、一時停止した時刻（#1237）。続きがもう動いているときと、
+/// 失敗したときは、その状態のほうを出すので `None`。
+pub fn paused_since(session: &AgentSession) -> Option<Timestamp> {
+    session
+        .paused_for_update
+        .filter(|_| !session.state.in_turn() && session.state != SessionState::Failed)
+}
+
+/// 一時停止しているあいだ、「中断」などのかわりに出す状態。
+pub const PAUSED_LABEL: &str = "更新のため一時停止中";
+
+/// 会話の画面に出す、一時停止した時刻。止めたことはサービスの記録で分かっているので、観測が古くなっても出す。
+/// サービスとつながっていない（`online` が偽）あいだは、応答が古くなったら出さない（看板と同じ決まり）。
+pub fn paused_shown(
+    session: &AgentSession,
+    generated_at: Timestamp,
+    now: Timestamp,
+    online: bool,
+) -> Option<Timestamp> {
+    paused_since(session)
+        .filter(|_| online || Freshness::Fresh.for_display(generated_at, now).is_fresh())
+}
+
+/// 一時停止しているセッションの画面に出す1行。
+pub fn paused_note(since: Timestamp, now: Timestamp) -> String {
+    format!(
+        "Deck の更新のために一時停止しました（{}）。更新が済んだら Deck が続きを頼みます。bot を止めている間は、再開したあとになります。",
+        ago(since, now)
+    )
+}
+
 pub fn role_label(role: Option<SessionRole>) -> &'static str {
     match role {
         Some(SessionRole::Work) => "作業用",
@@ -277,7 +310,7 @@ pub fn agent_config_label(uses: &[AgentConfigUse]) -> Option<String> {
             let last = mine.last()?;
             let short: String = last.commit.chars().take(12).collect();
             let mut kinds: Vec<&str> = mine.iter().map(|u| u.commit.as_str()).collect();
-            kinds.sort_unstable();
+            kinds.small_sort();
             kinds.dedup();
             Some(if kinds.len() > 1 {
                 format!(
@@ -303,7 +336,7 @@ pub fn cli_version_label(launches: &[LaunchStamp], current: Option<&str>) -> Opt
         .collect();
     let now = current.or_else(|| read.last().copied())?;
     let mut kinds = read.clone();
-    kinds.sort_unstable();
+    kinds.small_sort();
     kinds.dedup();
     Some(if kinds.len() > 1 {
         format!(
@@ -713,6 +746,35 @@ mod tests {
         let mut system = message(2, MessageRole::System);
         system.blocks.clear();
         assert!(is_quiet(&system));
+    }
+
+    #[test]
+    fn a_paused_session_says_so_until_it_moves_again_or_fails() {
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        let mut paused: AgentSession = serde_json::from_value(serde_json::json!({
+            "id": "s", "provider": "claude_code", "state": "unknown", "freshness": "stale",
+            "ownership": {"kind": "owned", "data": {"pid": 1}}, "host": "h",
+        }))
+        .unwrap();
+        paused.paused_for_update = Some(at(1_000));
+        for (state, shown) in [
+            (SessionState::Interrupted, true),
+            (SessionState::Idle, true),
+            (SessionState::Unknown, true),
+            (SessionState::Working, false),
+            (SessionState::Failed, false),
+        ] {
+            paused.state = state;
+            assert_eq!(paused_since(&paused).is_some(), shown, "{state:?}");
+        }
+        // つながっていれば、静かなまま時間がたっても出す。つながっていなければ、応答が古くなるまで。
+        paused.state = SessionState::Unknown;
+        let shown = |now, online| paused_shown(&paused, at(1_000), at(now), online).is_some();
+        assert!(shown(5_000, true) && shown(1_010, false) && !shown(5_000, false));
+        assert!(
+            paused_note(at(1_000), at(1_180))
+                .starts_with("Deck の更新のために一時停止しました（3分前）。更新が済んだら")
+        );
     }
 
     #[test]

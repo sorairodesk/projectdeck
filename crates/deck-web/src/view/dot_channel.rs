@@ -5,7 +5,6 @@
 
 use deck_api::{ChannelRef, CoordinatorId, Detail, ProjectId, SessionId, SessionState};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::base::{ClientError, DataMode, RetryKey};
 use crate::bot_cards;
@@ -23,6 +22,7 @@ use crate::view::dot::ask::{ChoicePanel, body_view};
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::session::{Message, PaneScroll, QuietGroup, follow_bottom, scroll_to_bottom_in};
+use crate::view::small::{For, Show, click_fn, effect, follow, memo, spawn_local};
 use crate::view::unread::{self as reads, EarlierNew, NewBreak};
 
 #[component]
@@ -41,7 +41,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
     // 書きかけの文は企画の dot ごとに分ける。
     let draft_key = crate::composer::DraftKey::Dot(&project).key();
     // 企画に紐づくセッションの状態。dot の起動や交代で変わるので、dot を取り直すきっかけにする。
-    let linked = Memo::new({
+    let linked = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -60,15 +60,19 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         }
     });
     // dot の発言から始めるスレッドは、企画のチャンネルに置く。
-    let channel = Memo::new({
+    let channel = memo({
         let project = project.clone();
         move |_| Some((project.clone(), ChannelRef::Project(project.clone())))
+    });
+    let links = crate::view::start_thread::ThreadLinks::provide(shared, {
+        let project = project.clone();
+        move || Some(project.clone())
     });
     let sent = RwSignal::new(0_u32);
     // 最初に分かった dot の ID。2回目からは取るだけにする。
     let known = StoredValue::new(None::<CoordinatorId>);
     let detail = load(move || {
-        linked.track();
+        follow(linked);
         sent.track();
         let project = project.clone();
         async move {
@@ -81,23 +85,23 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
             client::fetch_coordinator(&id).await
         }
     });
-    let sessions = Memo::new(move |_| {
+    let sessions = memo(move |_| {
         detail
             .data
             .with(|d| d.as_ref().map(dot::sessions).unwrap_or_default())
     });
     // 送った先のセッション。dot を取り直すより先に分かるので、会話はすぐこちらへ切り替える。
     let sent_to = RwSignal::new(None::<SessionId>);
-    Effect::new(move |_| {
+    effect(move |_| {
         sessions.get();
         sent_to.set(None);
     });
-    let current = Memo::new(move |_| {
+    let current = memo(move |_| {
         sent_to
             .get()
             .or_else(|| sessions.with(|ids| ids.last().cloned()))
     });
-    let earlier = Memo::new(move |_| {
+    let earlier = memo(move |_| {
         let current = current.get();
         sessions.with(|ids| {
             ids.iter()
@@ -142,9 +146,9 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
             }
         });
     });
-    let stale = Memo::new(move |_| shared.chat.with(Chat::stale));
+    let stale = memo(move |_| shared.chat.with(Chat::stale));
     // 開き直すのは、セッションが替わったときだけ。出ている発言を消さないようにする。
-    Effect::new(move |_| {
+    effect(move |_| {
         stale.get();
         if let Some(session) = current.get() {
             if !shared.chat.with_untracked(|c| c.is(&session)) {
@@ -157,13 +161,13 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
     let ours = move |chat: &Chat| current.with(|id| id.as_ref().is_some_and(|id| chat.is(id)));
 
     // 省データの間は途中経過が届かないので、出さない。
-    let saver = Memo::new(move |_| shared.mode.get().mode == DataMode::Saver);
-    Effect::new(move |_| {
+    let saver = memo(move |_| shared.mode.get().mode == DataMode::Saver);
+    effect(move |_| {
         if saver.get() {
             shared.chat.update(Chat::drop_partial);
         }
     });
-    let partial = Memo::new(move |_| {
+    let partial = memo(move |_| {
         (!saver.get())
             .then(|| {
                 shared
@@ -195,11 +199,11 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         list
     };
     // 書き込みのカードに使う、ツールの結果。結果は呼び出しと別の発言に入っている。
-    let tool_results = Memo::new(move |_| {
+    let tool_results = memo(move |_| {
         let list = messages();
         bot_cards::results(list.iter().map(|(_, m)| m.as_ref()))
     });
-    let loaded = Memo::new(move |_| {
+    let loaded = memo(move |_| {
         // dot にまだセッションがなければ、取るものはない。
         match current.get() {
             None => detail.data.with(Option::is_some),
@@ -208,7 +212,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
     });
 
     // 答えた判断待ちは、サービスの出来事でここから消える。
-    let asks = Memo::new(move |_| {
+    let asks = memo(move |_| {
         let sent_to = sent_to.get();
         detail.data.with(|d| {
             let Some(d) = d else { return Vec::new() };
@@ -221,7 +225,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
     });
 
     // 開いたあと最初に出た発言と、そのあとの新しい発言は、一番下を見ているときだけ追いかける。
-    let tail = Memo::new(move |_| {
+    let tail = memo(move |_| {
         let last = shared.chat.with(|c| {
             ours(c)
                 .then(|| c.messages().last().map(|m| m.seq))
@@ -233,12 +237,14 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
             past,
             partial.with(|p| p.as_ref().map(String::len)),
             asks.with(Vec::len),
+            // 発言の下にスレッドへの入口の行が増えたとき。
+            links.count(),
         )
     });
     follow_bottom(tail);
     // 会話を開いたとき・別のセッションに替わったときは、読んでいた位置を引き継がず、いちばん新しい
     // 発言まで送って追いかけを再開する。上へ戻って読んでいる間は、新しい発言が来ても動かさない。
-    Effect::new(move |previous: Option<Option<SessionId>>| {
+    effect(move |previous: Option<Option<SessionId>>| {
         let now = current.get();
         if previous.is_some_and(|before| before != now) {
             scroll.jump_to_latest();
@@ -246,12 +252,12 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         now
     });
 
-    let coordinator = Memo::new(move |_| {
+    let coordinator = memo(move |_| {
         detail
             .data
             .with(|d| d.as_ref().map(|d| d.coordinator.clone()))
     });
-    let working = Memo::new(move |_| {
+    let working = memo(move |_| {
         let current = current.get();
         linked.with(|linked| {
             linked.iter().any(|(id, state)| {
@@ -261,7 +267,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
     });
     // 未読：今のセッションを、見えているあいだ既読に保つ。区切りは今のセッションの発言の中にだけ置く
     // （前のセッションの発言は増えないので、既読の位置を持たない）。
-    let said_here = Memo::new(move |_| {
+    let said_here = memo(move |_| {
         let current = current.get();
         let busy = linked.with(|linked| {
             linked.iter().any(|(id, state)| {
@@ -276,7 +282,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
             unread::said_in(&list, busy)
         })
     });
-    let reading = Memo::new(move |_| {
+    let reading = memo(move |_| {
         let session = current.get()?;
         let loaded = said_here.with(|list| list.last().map(|(seq, _)| *seq));
         // 既読の位置は Deck が持つセッションだけ覚える。
@@ -294,7 +300,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
     // 新着の印を置く今のセッションの発言と、その印が「これより前にも新着があります」か。今のセッションの
     // 読み込んだ最初の人に向けた発言から新着で、その前の発言を読み込んでいなければ、区切りの代わりに
     // 断りをその発言の前に置く（上には前のセッションの発言が並ぶので、一覧の先頭ではなく）。
-    let new_at = Memo::new(move |_| {
+    let new_at = memo(move |_| {
         before.with(|before| {
             let (key, before) = before.as_ref()?;
             let unread::Key::Session(session) = key else {
@@ -310,10 +316,10 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         })
     });
 
-    let all_rows = Memo::new(move |_| chat::group_rows(messages(), |(_, m)| chat::is_quiet(m)));
+    let all_rows = memo(move |_| chat::group_rows(messages(), |(_, m)| chat::is_quiet(m)));
     let handing_off =
-        Memo::new(move |_| coordinator.with(|c| c.as_ref().is_some_and(|c| c.handing_off)));
-    let id = Memo::new(move |_| coordinator.with(|c| c.as_ref().map(|c| c.id.clone())));
+        memo(move |_| coordinator.with(|c| c.as_ref().is_some_and(|c| c.handing_off)));
+    let id = memo(move |_| coordinator.with(|c| c.as_ref().map(|c| c.id.clone())));
 
     let failure = move || {
         detail
@@ -326,7 +332,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
     // 入力欄の上の選択パネルに出す、現在のセッションの最新の未回答の問い。
     // 自由に書いて送ったときは、送れた時点で閉じる（順番待ちの文は一覧に入らないため）。
     let dismissed = RwSignal::new(None::<(SessionId, u32)>);
-    let unanswered = Memo::new(move |_| {
+    let unanswered = memo(move |_| {
         let current = current.get()?;
         let items: Vec<_> = messages()
             .into_iter()
@@ -335,7 +341,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
             .collect();
         crate::dot::ask::pending_choices(&items).map(|(seq, c)| (current, seq, c))
     });
-    let pending = Memo::new(move |_| {
+    let pending = memo(move |_| {
         let found = unanswered.get()?;
         let closed = dismissed.with(|d| d.as_ref() == Some(&(found.0.clone(), found.1)));
         (!closed).then_some(found)
@@ -400,7 +406,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         });
     });
 
-    let panel_items = Memo::new(move |_| pending.get().map(|(_, _, c)| c));
+    let panel_items = memo(move |_| pending.get().map(|(_, _, c)| c));
     let panel_error = Signal::derive(move || {
         let (session, seq, _) = pending.get()?;
         choice_error.with(|e| {
@@ -540,7 +546,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
             </div>
             <div class="chat-foot">
                 <Show when=move || scroll.away.get()>
-                    <button type="button" class="jump-latest" on:click=move |_| scroll.jump_to_latest()>
+                    <button type="button" class="jump-latest" on:click=click_fn(move |_| scroll.jump_to_latest())>
                         "最新へ ↓"
                     </button>
                 </Show>
@@ -591,7 +597,7 @@ fn DotComposer(
     let draft = Draft::new(Some(draft_key));
     // 右の欄（画面の欄）で選んだ要素の引用が届いたら、入力欄の末尾に足す。
     if let Some(quotes) = use_context::<crate::view::ui_pick::Quotes>() {
-        Effect::new(move |_| {
+        effect(move |_| {
             if quotes.arrived() {
                 quotes.drain_into(draft);
             }

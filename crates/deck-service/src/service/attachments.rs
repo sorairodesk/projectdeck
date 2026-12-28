@@ -136,7 +136,11 @@ impl Service {
 
     /// 送れた画像に、発言に添えた印を置く。
     pub(crate) fn mark_attachments_sent(&self, prepared: &Prepared) {
-        for id in &prepared.ids {
+        self.mark_attachment_ids(&prepared.ids);
+    }
+
+    pub(crate) fn mark_attachment_ids(&self, ids: &[AttachmentId]) {
+        for id in ids {
             if let Err(error) = self.attachments.mark_sent(&id.0) {
                 eprintln!("添付 {} の印を置けない: {error}", id.0);
             }

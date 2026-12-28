@@ -12,6 +12,7 @@ use crate::view::icons::pin_icon;
 use crate::view::nav::progress_bar;
 use crate::view::parts::{IconSize, ProjectIcon, priority_chip};
 use crate::view::pins;
+use crate::view::small::click_fn;
 
 #[component]
 pub fn ProjectCardView(card: ProjectCard, show_icon: Memo<bool>) -> impl IntoView {
@@ -81,7 +82,7 @@ pub fn ProjectCardView(card: ProjectCard, show_icon: Memo<bool>) -> impl IntoVie
                 title=if pinned { "ピン留めを外す" } else { "ピン留めする（一覧の最上部に固定）" }
                 data-ui="project-pin"
                 data-ui-key=pin_key
-                on:click=move |_| pins::toggle_from_button(&pin_id, &pin_name, !pinned)
+                on:click=click_fn(move |_| pins::toggle_from_button(&pin_id, &pin_name, !pinned))
             >
                 {pin_icon()}
             </button>

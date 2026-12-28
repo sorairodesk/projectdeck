@@ -1,0 +1,160 @@
+//! 版を確かめて答える権限の確認（#90）。カードを見た時点の版（世代と指紋）を答えに添えてもらい、
+//! 違う版への許可を通さないための型と、断った理由の名前。
+//!
+//! 今のサービスは、どの値もまだ出さない。Claude の権限の確認には付かず、答え方も変わらない。
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+/// 権限の確認で選べる答え。
+///
+/// 答えの側（[`ApprovalRef`]）だけがこの enum を使う。応答の側（[`ApprovalOffer::choices`]）は文字列にして、
+/// 値が増えても前の版のアプリが状態の全体を読めるようにする。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalChoice {
+    /// 今回だけ許可する。
+    AllowOnce,
+    /// 断る。エージェントは続ける。
+    Deny,
+    /// 断って、今のターンを止める。
+    Cancel,
+}
+
+impl ApprovalChoice {
+    /// JSON での名前。
+    pub fn name(self) -> &'static str {
+        match self {
+            ApprovalChoice::AllowOnce => "allow_once",
+            ApprovalChoice::Deny => "deny",
+            ApprovalChoice::Cancel => "cancel",
+        }
+    }
+}
+
+/// 権限の確認に添える、今の版と選べる答え（[`crate::PermissionRequest::approval`]）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalOffer {
+    /// 確認を出した実行の世代。起動し直すと変わる。
+    pub generation: String,
+    /// 見せている内容の指紋。
+    pub fingerprint: String,
+    /// 選べる答え（[`ApprovalChoice::name`]）。ここにないものは出さず、送っても断られる。知らない名前は
+    /// 出さない。
+    pub choices: Vec<String>,
+    /// 答えをエージェントに渡せたか。答える前は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<ApprovalDelivery>,
+}
+
+impl ApprovalOffer {
+    /// この答えを選べるか。
+    pub fn offers(&self, choice: ApprovalChoice) -> bool {
+        self.choices.iter().any(|name| name == choice.name())
+    }
+}
+
+/// 答えに添える、見ていた版と選んだ答え（[`crate::AnswerRequest::approval`]）。
+/// `generation` と `fingerprint` は [`ApprovalOffer`] の値をそのまま返す。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalRef {
+    pub generation: String,
+    pub fingerprint: String,
+    pub choice: ApprovalChoice,
+}
+
+/// 確定した答えを、エージェントに渡せたか。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalDelivery {
+    /// 段階（[`delivery_states`]）。知らない値は `unknown` と同じに扱う。
+    pub state: String,
+    /// 渡していない・分からない理由の名前。画面の文ではない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// [`ApprovalDelivery::state`] の値。
+pub mod delivery_states {
+    /// 渡している途中。
+    pub const PENDING: &str = "pending";
+    /// エージェントに渡した。実行したかは別。
+    pub const WRITTEN: &str = "written";
+    /// 渡していない。
+    pub const NOT_SENT: &str = "not_sent";
+    /// 渡ったか分からない。操作が途中まで行われた可能性がある。
+    pub const UNKNOWN: &str = "unknown";
+}
+
+/// [`crate::ApiError::approval_kind`] の値。
+///
+/// enum にしないのは、値が増えても前の版のクライアントが失敗の応答を読めるようにするため。知らない値は、
+/// 今までどおり `kind` と `hint` で扱う。
+pub mod approval_kinds {
+    /// 期限が過ぎた。
+    pub const DEADLINE_ELAPSED: &str = "deadline_elapsed";
+    /// もう答えが確定している。
+    pub const ALREADY_CONSUMED: &str = "already_consumed";
+    /// 確認を出した実行が、もう終わったか入れ替わった。
+    pub const STALE_GENERATION: &str = "stale_generation";
+    /// 返す先の要求が見つからない。
+    pub const RPC_BINDING_MISSING: &str = "rpc_binding_missing";
+    /// 答えを確かめている間に、確認の中身が変わった。
+    pub const APPROVAL_VALIDATION_CONFLICT: &str = "approval_validation_conflict";
+    /// 今は中身を確かめられない。
+    pub const VALIDATION_UNAVAILABLE: &str = "validation_unavailable";
+    /// 選べない答え。
+    pub const RESPONSE_NOT_ALLOWED: &str = "response_not_allowed";
+    /// 見ていた内容が、今の内容と違う。
+    pub const FINGERPRINT_MISMATCH: &str = "fingerprint_mismatch";
+    /// ほかの経路の確認への答え。
+    pub const WRONG_ROUTE: &str = "wrong_route";
+
+    /// 起動の枠が空いていない。
+    pub const NO_SLOT: &str = "no_slot";
+    /// 枠を、手の空いているセッションか本人の答え待ちのセッションが持っている。
+    pub const SLOT_HELD_IDLE: &str = "slot_held_idle";
+    /// 実行ファイルをまだ確かめている途中。
+    pub const BINARY_PENDING: &str = "binary_pending";
+    /// 実行ファイルを確かめられなかった。
+    pub const BINARY_UNVERIFIED: &str = "binary_unverified";
+    /// 許可の方針が受け入れられない。
+    pub const APPROVAL_POLICY_REJECTED: &str = "approval_policy_rejected";
+    /// 前の実行を止めている途中。
+    pub const RECLAIMING: &str = "reclaiming";
+    /// 前の実行が止まったと確かめられていない。
+    pub const UNRECLAIMED: &str = "unreclaimed";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choice_names_match_their_json() {
+        for choice in [
+            ApprovalChoice::AllowOnce,
+            ApprovalChoice::Deny,
+            ApprovalChoice::Cancel,
+        ] {
+            assert_eq!(serde_json::to_value(choice).unwrap(), choice.name());
+        }
+    }
+
+    #[test]
+    fn an_offer_with_names_we_do_not_know_is_still_read() {
+        let offer: ApprovalOffer = serde_json::from_value(serde_json::json!({
+            "generation": "g",
+            "fingerprint": "f",
+            "choices": ["deny", "something_new"],
+            "delivery": { "state": "something_new" },
+        }))
+        .unwrap();
+        assert!(offer.offers(ApprovalChoice::Deny));
+        assert!(!offer.offers(ApprovalChoice::AllowOnce));
+    }
+}

@@ -46,10 +46,11 @@ pub struct TimeUseReport {
     /// Track ごとの行。列にいた時間の長い順。
     pub rows: Vec<WeeklyTimeUse>,
     /// 期間に答えた判断ごとの人の時間（最初に見てから答えるまで、#237・#254）。答えた時刻の順。
-    /// 見た記録のないものは入れない。前の版の応答にはない。
+    /// 権限の確認・Deck が閉じたもの・見た記録のないものは入れない。前の版の応答にはない。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<DecisionTime>,
-    /// 期間に人が答えた判断のうち、見た記録がなくて人の時間が分からないものの数。前の版の応答にはない。
+    /// 期間に人が答えた判断（`decisions` と同じ数え方）のうち、見た記録がなくて人の時間が分からないものの数。
+    /// 前の版の応答にはない。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub decisions_unknown: u32,
 }

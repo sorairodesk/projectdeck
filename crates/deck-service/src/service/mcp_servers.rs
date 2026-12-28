@@ -55,7 +55,15 @@ impl Service {
         if spec.role != SessionRole::Work || spec.remote.is_some() || spec.mcp_config.is_some() {
             return;
         }
-        let Some(launch) = self.mcp_servers.launch_config() else {
+        // 作っているアプリの画面を開く道具（#1225）。渡すときは、利用者のサーバーも同じファイルに書く。
+        let offer = self.screen_offer(spec);
+        let with_screen = offer.as_ref().and_then(|offer| {
+            let (file, entry) = (offer.file.clone(), offer.entry.clone());
+            self.mcp_servers
+                .launch_config_with(file, &offer.server, entry)
+        });
+        let offer = offer.filter(|_| with_screen.is_some());
+        let Some(launch) = with_screen.or_else(|| self.mcp_servers.launch_config()) else {
             return;
         };
         let Some(file) = launch.file.to_str() else {
@@ -63,5 +71,8 @@ impl Service {
         };
         spec.mcp_config = Some(file.to_string());
         spec.mcp_server_names = launch.names;
+        if let Some(offer) = offer {
+            self.accept_screen_offer(spec, offer);
+        }
     }
 }

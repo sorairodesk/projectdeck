@@ -9,6 +9,7 @@ use crate::bot_cards::{self, BotCard, Link, Results};
 use crate::chat;
 use crate::sync::Shared;
 use crate::view::session::RowItem;
+use crate::view::small::memo;
 
 /// 1つの発言の中の書き込みごとにカードを出す。なければ何も出さない。
 #[component]
@@ -55,7 +56,7 @@ fn CardList(
     messages: Signal<Vec<Arc<ConversationMessage>>>,
     results: Memo<Results>,
 ) -> impl IntoView {
-    let written = Memo::new(move |_| {
+    let written = memo(move |_| {
         let list = messages.get();
         results.with(|r| {
             list.iter()
@@ -71,7 +72,7 @@ fn CardList(
                     {list
                         .into_iter()
                         .map(|w| {
-                            let card = Memo::new(move |_| {
+                            let card = memo(move |_| {
                                 shared.snapshot.with(|s| {
                                     s.as_ref().map(|s| bot_cards::card(&w, s))
                                 })

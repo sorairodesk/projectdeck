@@ -43,7 +43,7 @@ pub use ideas::{IdeaRecord, IdeaStore};
 pub use legacy::{ImportReport, LegacyClaudeLink, LegacyCodexLink, LegacyTarget, import_legacy};
 pub use pick_image::{PickImage, PickImageError, PickImageStore};
 pub use repair::{REPAIR_REASON, REPAIRABLE, RESTORE_ONLY, RepairPlan, plan_repair};
-pub use sqlite::SqliteStore;
+pub use sqlite::{SUPPORTED_SCHEMA, SqliteStore};
 pub use vault_index::{
     VAULT_INDEX_SCHEMA_VERSION, VaultBacklinkRow, VaultIndex, VaultIndexFile, VaultIndexLink,
     VaultIndexRow,

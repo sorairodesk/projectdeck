@@ -1,5 +1,37 @@
 {
   "$defs": {
+    "AskSender": {
+      "description": "判断待ちの出し手。",
+      "properties": {
+        "id": {
+          "description": "bot の ID か Track の ID。",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/AskSenderKind"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "type": "object"
+    },
+    "AskSenderKind": {
+      "description": "判断待ちの出し手の種類。",
+      "oneOf": [
+        {
+          "const": "bot",
+          "description": "企画の bot。",
+          "type": "string"
+        },
+        {
+          "const": "cloud_track",
+          "description": "Track のクラウドのエージェント。",
+          "type": "string"
+        }
+      ]
+    },
     "AttentionBudget": {
       "description": "注意の予算（#272）。判断待ちがどれだけ溜まり、どれだけ捌いているか。",
       "properties": {
@@ -194,6 +226,104 @@
       ],
       "type": "object"
     },
+    "MaterialCounts": {
+      "description": "判断の材料の質を数えたもの。割合（%、切り捨て）は、もとの件数が [`MATERIAL_PERCENT_MIN`] 件に\n届かなければ省く。",
+      "properties": {
+        "asked": {
+          "description": "人に出した判断待ち。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "decided": {
+          "description": "出したもののうち、人が答えたか取り下げたもの（[`MaterialStats::decided_since`] から。夜に Deck が答えた\nものは入らない）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "incomplete": {
+          "description": "そのうち、材料がどれか欠けていたもの（[`crate::PacketGap`]）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "incomplete_percent": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sent_back": {
+          "description": "人に出す前に、材料の欠けで差し戻した数（[`MaterialStats::sent_back_since`] から）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sent_back_percent": {
+          "description": "同じ期間に出そうとした数（出したもの ＋ 差し戻したもの）のうち、差し戻した割合。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "short": {
+          "description": "そのうち、あとで「材料が足りなかった」と付いたもの。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "short_percent": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "asked",
+        "incomplete",
+        "decided",
+        "short",
+        "sent_back"
+      ],
+      "type": "object"
+    },
+    "MaterialStats": {
+      "description": "判断の材料の質（`GET /v2/attention-stats` の `material`、#226）。",
+      "properties": {
+        "decided_since": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "`decided` を数え始めた時刻（印を付けられるようになった時刻）。前の判断は、印を付けたものだけ数える。"
+        },
+        "senders": {
+          "description": "出し手ごと。出そうとした数の多い順。",
+          "items": {
+            "$ref": "#/$defs/SenderMaterial"
+          },
+          "type": "array"
+        },
+        "sent_back_since": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "差し戻しを数え始めた時刻。"
+        },
+        "total": {
+          "$ref": "#/$defs/MaterialCounts"
+        }
+      },
+      "required": [
+        "total",
+        "senders",
+        "decided_since",
+        "sent_back_since"
+      ],
+      "type": "object"
+    },
     "PacketGap": {
       "description": "判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。",
       "oneOf": [
@@ -317,6 +447,29 @@
       ],
       "type": "object"
     },
+    "SenderMaterial": {
+      "description": "出し手1つの材料の質。",
+      "properties": {
+        "counts": {
+          "$ref": "#/$defs/MaterialCounts"
+        },
+        "name": {
+          "description": "企画か Track の名前。もうなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sender": {
+          "$ref": "#/$defs/AskSender"
+        }
+      },
+      "required": [
+        "sender",
+        "counts"
+      ],
+      "type": "object"
+    },
     "Timestamp": {
       "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
       "format": "date-time",
@@ -358,6 +511,17 @@
         "$ref": "#/$defs/AttentionKindStats"
       },
       "type": "array"
+    },
+    "material": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MaterialStats"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "判断の材料の質（#226）：答えたあとに「材料が足りなかった」と付いた割合と、出し手ごとの数。欄がない\n前の版は省く。Swift には書き出さない。"
     },
     "packets": {
       "$ref": "#/$defs/PacketStats",

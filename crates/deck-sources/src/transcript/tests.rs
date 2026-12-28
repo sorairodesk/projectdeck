@@ -859,3 +859,107 @@ fn an_unreadable_account_folder_does_not_hide_the_rest() {
     assert_eq!(reader.recent(epoch(), 10).unwrap().len(), 1);
     assert!(reader.has_record(&id()));
 }
+
+/// 塊の境目のどこに鍵があっても、素直に探したときと同じ所を返す。
+#[test]
+fn finds_every_cwd_key() {
+    let key = std::str::from_utf8(CWD_KEY).unwrap();
+    for before in 0..200 {
+        // `cwd` だけの文字や、途中までの鍵には当たらない。
+        let text = format!("{}cwd \"cwd\": {key}/a\"", "あ\"c".repeat(before));
+        let text = format!("{text}{}{key}/b\"", "x".repeat(before));
+        let plain: Vec<usize> = text.match_indices(key).map(|(at, _)| at).collect();
+        assert_eq!(plain.len(), 2);
+        let mut found = Vec::new();
+        let mut from = 0;
+        while let Some(at) = find_cwd(text.as_bytes(), from) {
+            found.push(at);
+            from = at + CWD_KEY.len();
+        }
+        assert_eq!(found, plain, "{before}");
+    }
+    assert_eq!(find_cwd(b"", 0), None);
+    assert_eq!(find_cwd(CWD_KEY, 0), Some(0));
+    assert_eq!(find_cwd(CWD_KEY, CWD_KEY.len()), None);
+}
+
+/// UTF-8 でない並びや `\u` の形が混ざっていても、除く範囲を見落とさない。
+#[test]
+fn hides_work_sessions_written_in_other_forms() {
+    let home = Home::new();
+    let work = home.path().join("company/repo");
+    let work = work.to_str().unwrap();
+    let escaped = work.replace("company", "\\u0063ompany");
+    let own = br#"{"cwd":"/w/app"}"#.to_vec();
+    let dir = home.path().join(".claude/projects/-w-app");
+    fs::create_dir_all(&dir).unwrap();
+    let hides = |lines: &[Vec<u8>]| {
+        fs::write(dir.join(format!("{ID}.jsonl")), lines.join(&b'\n')).unwrap();
+        home.reader().hides(&id(), None)
+    };
+    assert!(!hides(&[own.clone(), own.clone()]));
+    let line = format!(r#"{{"cwd":"{escaped}"}}"#).into_bytes();
+    assert!(hides(&[own.clone(), line]));
+    let broken = [b"{\"cwd\":\"", work.as_bytes(), b"/\xff\"}"].concat();
+    assert!(hides(&[b"\xff\xfe".to_vec(), own.clone(), broken]));
+    // 前の行の作業フォルダで始まる、除くフォルダ。前と同じ並びとして読み飛ばさない。
+    let parent = home.path().join("comp");
+    let near = [
+        own.clone(),
+        format!(r#"{{"cwd":"{}"}}"#, parent.display()).into_bytes(),
+        format!(r#"{{"cwd":"{}any"}}"#, parent.display()).into_bytes(),
+    ];
+    assert!(!hides(&near[..2]));
+    assert!(hides(&near));
+    // 1度に読む大きさの境目をまたぐ、除くフォルダ。
+    let line = format!(r#"{{"cwd":"{work}"}}"#).into_bytes();
+    for cut in (0..=line.len()).step_by(7) {
+        let mut before = own.clone();
+        before.resize(SCAN_CHUNK - cut - 1, b'x');
+        assert!(hides(&[before, line.clone(), own.clone()]), "{cut}");
+    }
+}
+
+/// 起動した直後のように、何か所もが同時に全部の記録を求めても、答えは同じで、記録を調べるのは1回だけ。
+/// 手分けする大きさでも、除く記録を見落とさない。
+#[test]
+fn many_records_are_judged_once_for_everyone() {
+    let home = Home::new();
+    let work = home.path().join("company/repo");
+    let long = "x".repeat(1024 * 1024);
+    let ids: Vec<SessionId> = (0..24)
+        .map(|n| SessionId(format!("000000{n:02}-9999-4999-8999-999999999999")))
+        .collect();
+    for (n, id) in ids.iter().enumerate() {
+        let mut lines = vec![user(&long)];
+        if n % 5 == 0 {
+            lines.push(user_in(&work, "業務"));
+        }
+        lines.push(user("後"));
+        home.write(&id.0, &lines);
+    }
+    let reader = home.reader();
+    let sessions: Vec<_> = ids.iter().map(|id| (id, Some("/w/app"))).collect();
+    let expected: Vec<Visibility> = (0..ids.len())
+        .map(|n| match n % 5 {
+            0 => Visibility::Hidden,
+            _ => Visibility::Recorded,
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| assert_eq!(reader.visibility(&sessions), expected));
+        }
+        let shown = reader.recent(epoch(), 100).unwrap();
+        assert_eq!(shown.len(), ids.len() - ids.len().div_ceil(5));
+    });
+    assert_eq!(reader.scans.load(Ordering::Relaxed), ids.len());
+
+    // 追記した記録だけを調べ直す。
+    home.write(
+        &ids[1].0,
+        &[user(&long), user("後"), user_in(&work, "業務")],
+    );
+    assert_eq!(reader.visibility(&sessions)[1], Visibility::Hidden);
+    assert_eq!(reader.scans.load(Ordering::Relaxed), ids.len() + 1);
+}

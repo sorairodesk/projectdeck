@@ -1,0 +1,21 @@
+{
+  "answer": {
+    "data": {
+      "indexes": [
+        1
+      ]
+    },
+    "kind": "choice"
+  },
+  "excluded": [
+    "dot-ask:project-p:4"
+  ],
+  "first": "dot-ask:project-p:1",
+  "recorded_at": "2026-12-01T09:30:00Z",
+  "sent": [
+    "dot-ask:project-p:2"
+  ],
+  "skipped": [
+    "dot-ask:project-p:3"
+  ]
+}

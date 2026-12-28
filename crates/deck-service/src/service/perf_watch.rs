@@ -84,7 +84,7 @@ pub(crate) fn message(over: &[Over]) -> Option<(String, String)> {
     if over.len() > MAX_LISTED {
         lines.push(format!("ほか {} 件", over.len() - MAX_LISTED));
     }
-    lines.push("詳しくは Deck の「表示の速さ」の画面か `deck perf` で見られます。".into());
+    lines.push("詳しくは Deck の「表示の速さ」の画面か `deck-cli perf` で見られます。".into());
     Some(("Deck: 今週の表示の速さ".into(), lines.join("\n")))
 }
 
@@ -272,7 +272,7 @@ mod tests {
             "直近7日で p95 が目標を超えた操作 2 件\n\
              ・探す（結果が出るまで）：p95 450ms（目標 200ms、50 回）\n\
              ・起動：p95 2.40秒（目標 2.00秒、30 回）\n\
-             詳しくは Deck の「表示の速さ」の画面か `deck perf` で見られます。"
+             詳しくは Deck の「表示の速さ」の画面か `deck-cli perf` で見られます。"
         );
         assert!(!text.contains("企画の一覧"));
         assert!(!text.contains("スレッド"));

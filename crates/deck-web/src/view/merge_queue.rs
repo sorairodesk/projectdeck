@@ -3,7 +3,6 @@
 
 use deck_api::{GitHubItem, ProjectId, REVIEW_SCORES_DAYS};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::cards::{self, QueueLine, ReviewLine};
 use crate::client;
@@ -13,12 +12,13 @@ use crate::sync::Shared;
 use crate::view::icons::{bot_icon, merge_icon};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, click_fn, memo, spawn_local};
 
 /// 企画のマージキュー。案C のとおり看板の上の帯にたたんで置き、「開く」で中身を出す。
 /// キューに件がなければ出さない。
 #[component]
 pub fn MergeQueueBand(shared: Shared, project: ProjectId) -> impl IntoView {
-    let lines = Memo::new(move |_| {
+    let lines = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
                 .map(|s| cards::queue_lines(s, &project.0))
@@ -28,9 +28,9 @@ pub fn MergeQueueBand(shared: Shared, project: ProjectId) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let open = RwSignal::new(false);
-    let active = Memo::new(move |_| lines.with(|l| l.iter().filter(|l| !l.finished).count()));
+    let active = memo(move |_| lines.with(|l| l.iter().filter(|l| !l.finished).count()));
     // 帯に出す、先頭の件の番号と状態。
-    let head = Memo::new(move |_| {
+    let head = memo(move |_| {
         lines.with(|l| {
             l.iter().find(|l| !l.finished).map(|line| {
                 let number = line.title.split_whitespace().next().unwrap_or_default();
@@ -45,7 +45,7 @@ pub fn MergeQueueBand(shared: Shared, project: ProjectId) -> impl IntoView {
                     type="button"
                     class="queue-band-head"
                     aria-expanded=move || open.get().to_string()
-                    on:click=move |_| open.update(|o| *o = !*o)
+                    on:click=click_fn(move |_| open.update(|o| *o = !*o))
                 >
                     {merge_icon()}
                     <span class="queue-band-title">
@@ -77,7 +77,7 @@ pub fn MergeQueueBand(shared: Shared, project: ProjectId) -> impl IntoView {
 #[component]
 pub fn PrReviewBand(shared: Shared, project: ProjectId) -> impl IntoView {
     let scores_project = StoredValue::new(project.clone());
-    let lines = Memo::new(move |_| {
+    let lines = memo(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
                 .map(|s| cards::review_lines(s, &project.0))
@@ -85,9 +85,9 @@ pub fn PrReviewBand(shared: Shared, project: ProjectId) -> impl IntoView {
         })
     });
     let open = RwSignal::new(false);
-    let active = Memo::new(move |_| lines.with(|l| l.iter().filter(|l| !l.finished).count()));
+    let active = memo(move |_| lines.with(|l| l.iter().filter(|l| !l.finished).count()));
     // 帯に出す、一番上の件の番号と状態。
-    let head = Memo::new(move |_| {
+    let head = memo(move |_| {
         lines.with(|l| {
             l.iter().find(|l| !l.finished).map(|line| {
                 let number = line.title.split_whitespace().next().unwrap_or_default();
@@ -102,7 +102,7 @@ pub fn PrReviewBand(shared: Shared, project: ProjectId) -> impl IntoView {
                     type="button"
                     class="queue-band-head"
                     aria-expanded=move || open.get().to_string()
-                    on:click=move |_| open.update(|o| *o = !*o)
+                    on:click=click_fn(move |_| open.update(|o| *o = !*o))
                 >
                     {bot_icon()}
                     <span class="queue-band-title">
@@ -294,7 +294,7 @@ fn QueueRow(
             {message.map(|m| view! { <span class="weak">{m}</span> })}
             {waiting.then(|| view! {
                 <span class="actions">
-                    <button type="button" disabled=move || busy.get() on:click=remove>"外す"</button>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(remove)>"外す"</button>
                 </span>
             })}
         </li>
@@ -324,13 +324,13 @@ pub fn EnqueueButton(project: ProjectId, pr: GitHubItem) -> impl IntoView {
             {move || if asking.get() {
                 view! {
                     <span class="weak">{format!("#{number} を入れると、Actions のキューが CI を通して merge し、本番にも入る")}</span>
-                    <button type="button" disabled=move || busy.get() on:click=confirm.clone()>"入れる"</button>
-                    <button type="button" disabled=move || busy.get() on:click=move |_| asking.set(false)>"やめる"</button>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(confirm.clone())>"入れる"</button>
+                    <button type="button" disabled=move || busy.get() on:click=click_fn(move |_| asking.set(false))>"やめる"</button>
                 }
                 .into_any()
             } else {
                 view! {
-                    <button type="button" on:click=move |_| asking.set(true)>"キューに入れる"</button>
+                    <button type="button" on:click=click_fn(move |_| asking.set(true))>"キューに入れる"</button>
                 }
                 .into_any()
             }}

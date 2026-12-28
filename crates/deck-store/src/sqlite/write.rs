@@ -803,6 +803,14 @@ fn insert_attention(c: &Connection, rev: Rev, item: &AttentionItem) -> Result<()
                 .map(Timestamp::unix_secs),
         },
     )?;
+    // 印のある質問だけに書く（#829）。印のないものは NULL のままで、列のない旧い版の保存先（旧版の挙動を
+    // 確かめる試験）にも書ける。
+    if item.high_impact.is_some() {
+        c.execute(
+            "UPDATE attention SET high_impact = ?2 WHERE rev = ?1",
+            params![rev.0, item.high_impact],
+        )?;
+    }
     for (pos, label) in item.options.iter().enumerate() {
         c.execute(
             "INSERT INTO attention_options(rev, pos, label) VALUES (?1, ?2, ?3)",

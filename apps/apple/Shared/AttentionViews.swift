@@ -56,6 +56,7 @@ struct AttentionListView: View {
                 }
                 if item.kind == .permission, let request = item.permission {
                     PermissionBody(item: item, request: request, compact: true)
+                        .id(ApprovalRefusal.viewVersion(request))
                 }
                 QueuedAnswerLine(item: item)
             }

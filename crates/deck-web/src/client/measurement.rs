@@ -1,6 +1,7 @@
 use deck_api::{
-    AttachedMeasurement, MeasurementContract, MeasurementContractList, MeasurementTarget,
-    RemoveMeasurementContractRequest, SetMeasurementContractRequest, measurement_paths,
+    AttachedMeasurement, MeasurementContract, MeasurementContractList, MeasurementResultList,
+    MeasurementTarget, RemoveMeasurementContractRequest, SetMeasurementContractRequest,
+    measurement_paths,
 };
 
 use super::REQUEST_TIMEOUT_MS;
@@ -31,4 +32,11 @@ pub async fn remove_measurement_contract(target: MeasurementTarget) -> Result<()
     )
     .await
     .map(|_| ())
+}
+
+/// 候補ごとの結果と判定（`GET /v2/measurement-results?track=…`、Idea なら `?idea=…`）。残した順。
+pub async fn fetch_measurement_results(
+    target: &MeasurementTarget,
+) -> Result<MeasurementResultList, ClientError> {
+    json_call("GET", &crate::measurement::results_path(target), None).await
 }

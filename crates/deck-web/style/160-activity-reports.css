@@ -97,6 +97,7 @@ a.flow-link:hover { color: var(--link); }
 .weekly-count { font-size: 1.5em; font-weight: var(--weight-strong); font-variant-numeric: tabular-nums; }
 .weekly-count-label { color: var(--ink-subtle); }
 .weekly-section h2 { margin: 0 0 var(--space-4); font-size: 1em; }
+.weekly-section h3 { margin: var(--space-4) 0; font-size: 1em; font-weight: var(--weight-strong); color: var(--ink-subtle); }
 .weekly-section > p { margin: 0; }
 .weekly-lines { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
 .weekly-line { display: grid; gap: var(--space-2); }

@@ -8,6 +8,7 @@ async fn permission_is_answered_through_the_runtime() {
     let answer = |answer, k: &str| AnswerRequest {
         answer,
         idempotency_key: key(k),
+        approval: None,
     };
     let path = "/v2/attention/a-1/answer";
     let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
@@ -63,6 +64,7 @@ async fn permission_allowed_with_edits_sends_the_edited_input_to_the_runtime() {
             edited_risk: None,
         }),
         idempotency_key: key(k),
+        approval: None,
     };
     // JSON のオブジェクトでない入力と、見せた入力と欄や型が違う入力（欄を足す・消す・型を変える）は断る。
     for (n, bad) in [
@@ -127,6 +129,7 @@ async fn edits_are_refused_where_the_asker_cannot_take_them() {
             edits: Some("直して".into()),
         }),
         idempotency_key: key("e"),
+        approval: None,
     };
     error(
         h.post("/v2/attention/d/answer", &request).await,
@@ -148,6 +151,7 @@ async fn choice_answers_are_checked() {
             edits: None,
         }),
         idempotency_key: key(k),
+        approval: None,
     };
     for (n, bad) in [vec![], vec![2], vec![0, 1], vec![0, 0]]
         .into_iter()
@@ -207,6 +211,7 @@ async fn closed_attention_is_listed_with_display_text() {
         let request = AnswerRequest {
             answer,
             idempotency_key: key(id),
+            approval: None,
         };
         let path = format!("/v2/attention/{id}/answer");
         let item: AttentionItem = read(h.post(&path, &request).await).await;

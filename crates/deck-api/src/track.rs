@@ -651,6 +651,59 @@ pub struct TrackProvenanceQuery {
     pub track: TrackId,
 }
 
+/// PR の番号から、つながる Track の出所を引く口（`GET /v2/pr-provenance?repo=<owner/name>&number=<番号>`、
+/// #225）。[`crate::Route`] には入れない。
+pub const PR_PROVENANCE_PATH: &str = "/v2/pr-provenance";
+
+/// [`PR_PROVENANCE_PATH`] の問い合わせ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrProvenanceQuery {
+    /// `owner/name`。大文字と小文字は区別しない。
+    pub repo: String,
+    /// PR の番号。
+    pub number: u32,
+}
+
+/// Track の作業セッション1つの、起動の記録（#225）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionProvenance {
+    pub session: SessionId,
+    /// Track かつないだ Issue に紐づいた時刻（[`CardSession::started_at`]）。読めなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// 実行役が最後に使ったモデル（`AgentSession::model`）。起動の記録の `model` は `opus` のような別名の
+    /// ことがあるので、解いた名前をここで見る。途中で変わったときも最後の1つだけ。分からなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model: Option<String>,
+    /// 起動の古い順で、設定が変わったときだけ増える。空なら記録なし（記録を残す前の版で起動した、Deck が
+    /// 起動していない）で、省かずに空の配列で出す。
+    pub launches: Vec<crate::LaunchStamp>,
+}
+
+/// [`TRACK_PROVENANCE_PATH`] の応答：[`TrackProvenance`] の欄に、作業セッションの起動の記録を足したもの
+/// （#225）。`sessions` を知らない読み手は [`TrackProvenance`] のまま読める。
+///
+/// 応答の文字列から直接読む。`flatten` の中では [`TrackActor`] の `data` が `kind` より先に来る並びを
+/// 読めないので、`serde_json::Value`（キーが名前順になる）を通さない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackProvenanceDetail {
+    #[serde(flatten)]
+    pub provenance: TrackProvenance,
+    /// 看板のカードに出るのと同じ作業セッション（[`TrackCard::sessions`]。会話用と統括 bot は入らない）。
+    /// 始めた時刻の古い順で、時刻が読めないものは後ろ。なければ空（省く）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionProvenance>,
+}
+
+/// [`PR_PROVENANCE_PATH`] の応答（#225）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrProvenance {
+    pub pr: GitHubItem,
+    /// PR をつないだ Track と、PR が今対応している Issue をつないだ Track（最初に作った順）。1つの PR が
+    /// 2つの Issue を閉じるときなどは2つ以上になる。しまった Track は入らない。1つもなければ空。
+    pub tracks: Vec<TrackProvenanceDetail>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,6 +724,47 @@ mod tests {
             pick(&[SessionState::Done, SessionState::Failed]),
             Some(SessionState::Failed)
         );
+    }
+
+    /// 起動の記録を足した応答は、作った人のどの種類でも書いて読み戻せ、前の型のままでも読める（#225）。
+    #[test]
+    fn provenance_detail_round_trips_and_reads_as_the_older_type() {
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        for by in [
+            TrackActor::User,
+            TrackActor::Dot(CoordinatorId("main".into())),
+            TrackActor::Duet,
+            TrackActor::Gateway("duet".into()),
+            TrackActor::Imported,
+        ] {
+            let detail = TrackProvenanceDetail {
+                provenance: TrackProvenance {
+                    track: TrackId("t".into()),
+                    created_by: by.clone(),
+                    created_at: Some(at(1)),
+                    adoptions: vec![TrackAdoption {
+                        at: at(2),
+                        by,
+                        approval: None,
+                    }],
+                },
+                sessions: vec![SessionProvenance {
+                    session: SessionId("s".into()),
+                    started_at: None,
+                    last_model: None,
+                    launches: vec![],
+                }],
+            };
+            let text = serde_json::to_string(&detail).unwrap();
+            assert_eq!(
+                serde_json::from_str::<TrackProvenanceDetail>(&text).unwrap(),
+                detail
+            );
+            assert_eq!(
+                serde_json::from_str::<TrackProvenance>(&text).unwrap(),
+                detail.provenance
+            );
+        }
     }
 
     #[test]

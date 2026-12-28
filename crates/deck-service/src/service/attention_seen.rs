@@ -6,9 +6,10 @@
 //! - **知らせ直し：** 答えのない判断の知らせ直し（`attention_timeout.rs`）の文を、まだ見ていないものと、
 //!   見たがまだ答えていないもので分ける。知らせ直す間隔と回数は変えない。
 //! - **人の時間：** 判断待ちが閉じたら（定期の処理か、読むとき）、人が答えたものは最初に見てから答える
-//!   までの秒数を数えて残し、見た時刻の覚えは消す。期限で閉じたもの・失効したもの・Deck が設定で
-//!   答えたもの・見る前に答えたものは数えない。数えたものは `GET /v2/time-use` の `decisions` に、
-//!   答えた時刻で期間に入るものを出す。見た記録のない判断は「分からない」として `decisions_unknown` に
+//!   までの秒数を数えて残し、見た時刻の覚えは消す。権限の確認・期限で閉じたもの・失効したもの・Deck が
+//!   設定かおやすみモードで答えたもの・答えのないまま閉じたもの・見る前に答えたものは数えない（[`decided_by_person`]。週の
+//!   振り返りの「決めた判断」のうち、利用者が答えたものと同じ）。数えたものは `GET /v2/time-use` の `decisions` に、
+//!   答えた時刻で期間に入るものを出す（どちらも、閉じた判断待ちの新しい方から2000件までを見る）。見た記録のない判断は「分からない」として `decisions_unknown` に
 //!   数だけ出す。開いていた長さは測らない。
 //! - **置き場：** bot の記憶のフォルダの `attention_seen.json`（知らせ直しの記録と同じ置き方）。DB の形は
 //!   変えない。数えた分は [`KEPT_DAYS`] 日より古いものと、[`KEPT`] 件を超えた古いものから消す。
@@ -20,6 +21,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::weekly_review::{project_of, session_projects};
 use super::*;
 
 /// 数えた人の時間を残す日数（`GET /v2/time-use` の上限の2倍）。
@@ -134,9 +136,33 @@ impl AttentionSeenLog {
     }
 }
 
-/// 閉じた判断待ちのうち、人の時間を数えるもの（人が答えた・取り下げた。期限・失効・設定の答えは除く）。
-fn answered_by_person(item: &AttentionItem) -> Option<Timestamp> {
-    (item.status != AttentionStatus::Open && item.resolution.is_none() && item.by_policy.is_none())
+/// 人が答えて（取り下げを含む）閉じた判断待ちか。期限・失効・設定の答えと、セッションが終わったなどで
+/// 答えのないまま閉じたもの、おやすみモードの夜に Deck が答えたもの（`overnight`、
+/// [`DecisionPacks::overnight`]）、整合性の直し（`deck_store::plan_repair`）で閉じたものは違う。
+///
+/// [`DecisionPacks::overnight`]: super::decision_packs::DecisionPacks::overnight
+pub(super) fn decided_by_person(item: &AttentionItem, overnight: &HashSet<AttentionId>) -> bool {
+    item.status != AttentionStatus::Open
+        && item.resolution.is_none()
+        && !item.is_by_policy()
+        && item.answer.is_some()
+        && !overnight.contains(&item.id)
+        && !closed_by_repair(item)
+}
+
+/// 整合性の直しで閉じたか。利用者が賛成したのは直す案で、この判断に答えたのではない（#1016）。
+fn closed_by_repair(item: &AttentionItem) -> bool {
+    matches!(
+        &item.answer,
+        Some(AttentionAnswer::Dismiss(DismissAnswer { reason: Some(reason) }))
+            if reason == deck_store::REPAIR_REASON
+    )
+}
+
+/// 閉じた判断待ちのうち、人の時間を数えるものの、答えた時刻。権限の確認は、週の振り返りの「決めた判断」と
+/// 同じく判断に数えない（#819）。
+fn answered_by_person(item: &AttentionItem, overnight: &HashSet<AttentionId>) -> Option<Timestamp> {
+    (item.kind != AttentionKind::Permission && decided_by_person(item, overnight))
         .then_some(item.resolved_at)
         .flatten()
 }
@@ -215,11 +241,8 @@ impl Service {
             }
         };
         let owners = super::time_use::attention_tracks(&state);
-        let tracks: HashMap<&TrackId, &ProjectId> = state
-            .tracks
-            .iter()
-            .map(|track| (&track.id, &track.project))
-            .collect();
+        let projects = session_projects(&state);
+        let overnight = lock(&self.decision_packs).overnight().clone();
         let mut log = lock(&self.attention_seen);
         let mut changed = false;
         for (id, item) in items {
@@ -236,7 +259,7 @@ impl Service {
             let Some(item) = item else {
                 continue;
             };
-            let Some(answered_at) = answered_by_person(&item) else {
+            let Some(answered_at) = answered_by_person(&item, &overnight) else {
                 continue;
             };
             // 見る前に答えたもの（別の端末で答えたあとに開いたなど）は分からないとする。
@@ -244,15 +267,7 @@ impl Service {
                 continue;
             }
             let track = owners(&item);
-            let project = item
-                .work
-                .as_ref()
-                .map(|work| work.project.clone())
-                .or_else(|| {
-                    track
-                        .as_ref()
-                        .and_then(|t| tracks.get(t).map(|p| (*p).clone()))
-                });
+            let project = project_of(&item, &projects);
             log.file.counted.push(Counted {
                 attention: id,
                 project,
@@ -294,16 +309,43 @@ impl Service {
             .store
             .closed_attention_by_policy(false, super::attention_stats::STATS_CLOSED_LIMIT)?;
         let in_period = |at: Timestamp| since <= at && at < until;
+        let overnight = lock(&self.decision_packs).overnight().clone();
+        let hidden = self.hidden_ids(state);
+        let projects = session_projects(state);
+        // 閉じた判断待ちごとの、答えた時刻（人の判断に数えなければ `None`）と企画。出さないセッションのものと
+        // 企画の決め方も、週の振り返りの「決めた判断」に合わせる。
+        let closed: HashMap<&AttentionId, (Option<Timestamp>, Option<ProjectId>)> = closed
+            .iter()
+            .map(|item| {
+                let shown = item.session.as_ref().is_none_or(|id| !hidden.contains(id));
+                let answered = answered_by_person(item, &overnight).filter(|_| shown);
+                (&item.id, (answered, project_of(item, &projects)))
+            })
+            .collect();
+        // 前の版は、権限の確認なども数え、企画も今より分からないまま残した。読むときに今の数え方に直す。読む
+        // 件数から押し出された古い判断は、「決めた判断」にも出ないので、こちらでも数えない。企画も、残した
+        // ときのものではなく今の紐づけで決める（#1456）。
+        let counts = |row: &Counted| {
+            closed
+                .get(&row.attention)
+                .is_some_and(|(answered, _)| answered.is_some())
+        };
+        let row_project = |row: &Counted| {
+            closed
+                .get(&row.attention)
+                .and_then(|(_, project)| project.clone())
+        };
         let log = lock(&self.attention_seen);
         let decisions: Vec<DecisionTime> = log
             .file
             .counted
             .iter()
-            .filter(|row| in_period(row.answered_at))
-            .filter(|row| project.is_none() || row.project.as_ref() == project)
-            .map(|row| DecisionTime {
+            .filter(|row| in_period(row.answered_at) && counts(row))
+            .map(|row| (row, row_project(row)))
+            .filter(|(_, own)| project.is_none() || own.as_ref() == project)
+            .map(|(row, own)| DecisionTime {
                 attention: row.attention.clone(),
-                project: row.project.clone(),
+                project: own,
                 track: row.track.clone(),
                 ask: row.ask.clone(),
                 first_seen_at: row.first_seen_at,
@@ -311,25 +353,13 @@ impl Service {
                 human_secs: row.first_seen_at.secs_until(row.answered_at),
             })
             .collect();
-        let owners = super::time_use::attention_tracks(state);
-        let tracks: HashMap<&TrackId, &ProjectId> = state
-            .tracks
-            .iter()
-            .map(|track| (&track.id, &track.project))
-            .collect();
-        let item_project = |item: &AttentionItem| {
-            item.work
-                .as_ref()
-                .map(|work| work.project.clone())
-                .or_else(|| owners(item).and_then(|t| tracks.get(&t).map(|p| (*p).clone())))
-        };
-        let counted: Vec<&AttentionId> =
+        let counted: HashSet<&AttentionId> =
             log.file.counted.iter().map(|row| &row.attention).collect();
         let unknown = closed
             .iter()
-            .filter(|item| answered_by_person(item).is_some_and(in_period))
-            .filter(|item| project.is_none() || item_project(item).as_ref() == project)
-            .filter(|item| !counted.contains(&&item.id))
+            .filter(|(_, (answered, _))| answered.is_some_and(in_period))
+            .filter(|(_, (_, own))| project.is_none() || own.as_ref() == project)
+            .filter(|(id, _)| !counted.contains(*id))
             .count();
         Ok((decisions, u32::try_from(unknown).unwrap_or(u32::MAX)))
     }
@@ -370,6 +400,136 @@ mod tests {
         fs::write(dir.path().join("attention_seen.json"), "{}").unwrap();
         let log = AttentionSeenLog::open(dir.path());
         assert!(log.file.open.is_empty() && log.file.counted.is_empty());
+    }
+
+    /// `at(100)` に人が答えた判断待ち。
+    fn item(id: &str, kind: AttentionKind) -> AttentionItem {
+        AttentionItem {
+            id: AttentionId(id.into()),
+            kind,
+            status: AttentionStatus::Answered,
+            ask: id.into(),
+            options: vec![],
+            multi_select: false,
+            recommended: None,
+            work: None,
+            session: None,
+            permission: None,
+            answer: Some(AttentionAnswer::Allow(AllowAnswer {
+                remember: false,
+                edited_input: None,
+                edited_risk: None,
+            })),
+            created_at: at(0),
+            resolved_at: Some(at(100)),
+            deadline: None,
+            on_timeout: TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            risk: None,
+            high_impact: None,
+            by_policy: None,
+            reversal: None,
+            display: None,
+        }
+    }
+
+    fn counted(item: &AttentionItem) -> Counted {
+        Counted {
+            attention: item.id.clone(),
+            project: None,
+            track: None,
+            ask: item.ask.clone(),
+            first_seen_at: at(40),
+            answered_at: at(100),
+        }
+    }
+
+    /// 前の版が数えて残した権限の確認は、読むときに外す（#819）。
+    #[test]
+    fn permissions_counted_by_a_previous_version_are_left_out() {
+        let home = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let mut items = [
+            item("permission", AttentionKind::Permission),
+            item("decision", AttentionKind::Decision),
+        ];
+        // 前の版は、セッションの企画を見ずに残した（下の `project: None`）。読むときに今の決め方で補う。
+        items[1].session = Some(SessionId("s".into()));
+        for item in &items {
+            let row = counted(item);
+            lock(&service.attention_seen).file.counted.push(row);
+        }
+        let state = {
+            let mut inner = lock(&service.inner);
+            let mut events = items.map(DeckEvent::AttentionOpened).to_vec();
+            events.push(DeckEvent::BindingAdded(WorkBinding {
+                target: BindingTarget::Project(ProjectId("p".into())),
+                session: SessionId("s".into()),
+            }));
+            inner.store.commit(at(0), events).unwrap();
+            inner.store.state().unwrap()
+        };
+        let p = ProjectId("p".into());
+        for project in [None, Some(&p)] {
+            let (decisions, unknown) = service
+                .decision_times(&state, at(0), at(200), project)
+                .unwrap();
+            let ids: Vec<&str> = decisions.iter().map(|d| d.attention.0.as_str()).collect();
+            assert_eq!((ids, unknown), (vec!["decision"], 0));
+            assert_eq!(decisions[0].project.as_ref(), Some(&p));
+        }
+    }
+
+    /// 企画は、数えたときに残したものではなく、今の紐づけで決める（#1456）。
+    #[test]
+    fn a_decision_follows_the_current_project_of_its_session() {
+        let home = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let mut old = item("a", AttentionKind::Decision);
+        old.session = Some(SessionId("s".into()));
+        let p = ProjectId("p".into());
+        let row = Counted {
+            project: Some(p.clone()),
+            ..counted(&old)
+        };
+        lock(&service.attention_seen).file.counted.push(row);
+        let state = {
+            let mut inner = lock(&service.inner);
+            let opened = vec![DeckEvent::AttentionOpened(old)];
+            inner.store.commit(at(0), opened).unwrap();
+            inner.store.state().unwrap()
+        };
+        let count = |project| {
+            let times = service.decision_times(&state, at(0), at(200), project);
+            times.unwrap().0.len()
+        };
+        assert_eq!((count(None), count(Some(&p))), (1, 0));
+    }
+
+    /// 読む件数から押し出された判断は「決めた判断」に出ないので、見た時刻を数えてあっても出さない（#1456）。
+    #[test]
+    fn a_decision_pushed_out_of_the_read_range_is_left_out() {
+        let home = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let old = item("old", AttentionKind::Decision);
+        let row = counted(&old);
+        lock(&service.attention_seen).file.counted.push(row);
+        let add = |items: Vec<AttentionItem>| {
+            let events = items.into_iter().map(DeckEvent::AttentionOpened).collect();
+            let mut inner = lock(&service.inner);
+            inner.store.commit(at(0), events).unwrap();
+            inner.store.state().unwrap()
+        };
+        let counts = |state: &StoredState| {
+            let (decisions, unknown) = service.decision_times(state, at(0), at(200), None).unwrap();
+            (decisions.len(), unknown)
+        };
+        assert_eq!(counts(&add(vec![old])), (1, 0));
+        let limit = super::super::attention_stats::STATS_CLOSED_LIMIT;
+        let newer = (0..limit).map(|n| item(&format!("n{n}"), AttentionKind::Decision));
+        assert_eq!(counts(&add(newer.collect())), (0, limit));
     }
 
     #[test]

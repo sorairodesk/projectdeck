@@ -1,0 +1,6 @@
+{
+  "approval_kind": "approval_validation_conflict",
+  "hint": "retry_later",
+  "kind": "not_fetched",
+  "message": "確かめている間に、確認の中身が変わった。新しい内容を見て答え直す"
+}

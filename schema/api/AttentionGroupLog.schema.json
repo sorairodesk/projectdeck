@@ -1,0 +1,387 @@
+{
+  "$defs": {
+    "AllowAnswer": {
+      "properties": {
+        "edited_input": {
+          "description": "「修正して許可」で直した入力（JSON のオブジェクトの文字列）。元の入力の代わりにこれを行う。\n答えの種類は `allow` のまま足した欄で、ない答え（前の版を含む）は見せた入力のとおりに許可した。\n直せる権限の確認（[`AttentionDisplay::can_edit`]）にだけ使え、`remember` とは一緒に使えない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "edited_risk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "直した入力を Deck が段階分けし直した結果が、見せた入力の段階（[`AttentionItem::risk`]）と\n違うときの、実際に行った入力の段階。Deck が入れる欄で、答えるときには付けない。見せた入力より\n上の段階になる修正は受けないので、入るのは下がったときだけ。"
+        },
+        "remember": {
+          "description": "同じ種類の操作を、このセッションでは以後も許可する。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "remember"
+      ],
+      "type": "object"
+    },
+    "AnswerConflict": {
+      "description": "似た質問への答えの食い違い1つの記録。",
+      "properties": {
+        "after": {
+          "description": "決まったあとに同じ組へ加わったものと、並べた質問より詳しいことを聞いていたもの。決まったことは、\nこれの答えを変えない。",
+          "items": {
+            "$ref": "#/$defs/AttentionId"
+          },
+          "type": "array"
+        },
+        "attention": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "開いた判断待ち。上限で開かなかったものは省く。"
+        },
+        "earlier": {
+          "description": "前の答えの質問。先頭が判断待ちに並べた1件。",
+          "items": {
+            "$ref": "#/$defs/AttentionId"
+          },
+          "type": "array"
+        },
+        "found_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "later": {
+          "description": "後の答えの質問。先頭が判断待ちに並べた1件。",
+          "items": {
+            "$ref": "#/$defs/AttentionId"
+          },
+          "type": "array"
+        },
+        "others": {
+          "description": "聞いているあいだに加わった、どちらの答えとも違うもの。そろえると決まれば、これの答えも変わる。",
+          "items": {
+            "$ref": "#/$defs/AttentionId"
+          },
+          "type": "array"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "質問の企画。分からなければ省く。"
+        },
+        "state": {
+          "$ref": "#/$defs/AnswerConflictState"
+        }
+      },
+      "required": [
+        "found_at",
+        "state",
+        "earlier",
+        "later"
+      ],
+      "type": "object"
+    },
+    "AnswerConflictState": {
+      "description": "似た質問への答えの食い違い1つの、今の状態。",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "判断待ちが開いている。",
+          "type": "string"
+        },
+        {
+          "const": "keep_earlier",
+          "description": "前の答えにそろえると決めた。",
+          "type": "string"
+        },
+        {
+          "const": "keep_later",
+          "description": "後の答えにそろえると決めた。",
+          "type": "string"
+        },
+        {
+          "const": "separate",
+          "description": "別の問いなのでこのままにすると決めた。同じ組では、もう聞かない。",
+          "type": "string"
+        },
+        {
+          "const": "written",
+          "description": "案を選ばず、文章で答えた。その文を、両方の側の相手に伝える。",
+          "type": "string"
+        },
+        {
+          "const": "dismissed",
+          "description": "答えずに閉じた。",
+          "type": "string"
+        },
+        {
+          "const": "over_limit",
+          "description": "1日の上限を超えたので、判断待ちを開かずに記録だけした。",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionAnswer": {
+      "description": "判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ChoiceAnswer"
+            },
+            "kind": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TextAnswer"
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AllowAnswer"
+            },
+            "kind": {
+              "const": "allow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DenyAnswer"
+            },
+            "kind": {
+              "const": "deny",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DismissAnswer"
+            },
+            "kind": {
+              "const": "dismiss",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AttentionId": {
+      "description": "判断待ちの ID。",
+      "type": "string"
+    },
+    "ChoiceAnswer": {
+      "properties": {
+        "edits": {
+          "description": "「修正して選ぶ」で添えた、選んだ案に直してほしいこと（文章）。頼んだエージェントに選んだ案と\n一緒に渡す。答えの種類は `choice` のまま足した欄で、ない答え（前の版を含む）は修正なし。\n頼んだエージェントに渡せる判断待ち（[`AttentionDisplay::can_edit`]）にだけ使える。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "indexes": {
+          "description": "選んだ `options` の添字。`multi_select` でなければ1つだけ。",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "indexes"
+      ],
+      "type": "object"
+    },
+    "DenyAnswer": {
+      "properties": {
+        "message": {
+          "description": "Agent に返す理由。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "DismissAnswer": {
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GroupAnswer": {
+      "description": "組にまとめて送った答え1回の記録。",
+      "properties": {
+        "answer": {
+          "$ref": "#/$defs/AttentionAnswer",
+          "description": "`first` への答え（選んだ番号は `first` の選択肢の並び）。"
+        },
+        "excluded": {
+          "items": {
+            "$ref": "#/$defs/AttentionId"
+          },
+          "type": "array"
+        },
+        "failed": {
+          "items": {
+            "$ref": "#/$defs/AttentionId"
+          },
+          "type": "array"
+        },
+        "first": {
+          "$ref": "#/$defs/AttentionId"
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "sent": {
+          "items": {
+            "$ref": "#/$defs/AttentionId"
+          },
+          "type": "array"
+        },
+        "skipped": {
+          "items": {
+            "$ref": "#/$defs/AttentionId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "recorded_at",
+        "first",
+        "answer",
+        "sent"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "RiskTier": {
+      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と\nクラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "読むだけ（作業フォルダの中のファイルを読む、検索する、`git status` など）。",
+          "type": "string"
+        },
+        {
+          "const": "reversible_write",
+          "description": "元に戻せる書き込み（作業フォルダの中のファイルの編集、Deck の中の Track の変更など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "元に戻せない、または外へ出る操作（push、GitHub への書き込み、外への送信、作業フォルダの外の\n削除、作業を始める・指示を送るなど）。分からない操作もここに入れる。",
+          "type": "string"
+        }
+      ]
+    },
+    "TextAnswer": {
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "似た判断待ちの組の記録（`GET /v2/attention/groups` の応答）。どちらも新しい順。",
+  "properties": {
+    "answers": {
+      "items": {
+        "$ref": "#/$defs/GroupAnswer"
+      },
+      "type": "array"
+    },
+    "conflicts": {
+      "items": {
+        "$ref": "#/$defs/AnswerConflict"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "answers",
+    "conflicts"
+  ],
+  "title": "AttentionGroupLog",
+  "type": "object"
+}

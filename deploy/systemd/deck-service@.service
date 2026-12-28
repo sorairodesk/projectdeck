@@ -12,6 +12,10 @@ ExecStart=%h/.local/share/projectdeck-deploy/releases/%i/bin/deck-service %h/.lo
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # 止めるときは本体にだけ TERM を送る。本体が子プロセス（claude）を終わらせ、再開できる印を残してから抜ける。
 KillMode=mixed
+# 実行ごとの cgroup を作り、bot を停止したときにプロセスが残っていないことを確かめる（docs/release-switch.md の
+# 「bot の停止を最後まで進める設定」）。2行を一緒に足す・外す。
+Delegate=yes
+Environment=DECK_EXEC_CGROUP=1
 TimeoutStopSec=60
 Restart=on-failure
 RestartSec=3

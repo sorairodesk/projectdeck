@@ -135,15 +135,14 @@ fn scope<'a>(state: &'a StoredState, item: &GitHubItem, body: Option<&str>) -> S
     }
 }
 
-/// 見送る理由。入れてよければ `None`。
-///
-/// `open` はリポジトリの開いている PR（`pr` を含む）、`waiting` はキューで待っている件の PR。
-pub(crate) fn hold_reason(
+/// まだ merge してはいけない理由（待ちと順番）。なければ `None`。入れる前に見るほか、入れたあとも
+/// 定期の処理のたびに見て、当たれば引き戻す（[`super::withdraw`]）。二重は、入れたあとに外す理由には
+/// しない（先に入れた方を外してしまう）。
+pub(crate) fn wait_reason(
     state: &StoredState,
     repo: &RepoRef,
     pr: &QueuePr,
     open: &[QueuePr],
-    waiting: &[GitHubItem],
 ) -> Option<String> {
     let item = GitHubItem::new(repo.clone(), IssueNumber(pr.number));
     // 2. 待ち
@@ -175,6 +174,23 @@ pub(crate) fn hold_reason(
         return Some(format!(
             "本文で前に入れると決めた #{number} がまだ merge されていないので見送った。merge されたら入れる"
         ));
+    }
+    None
+}
+
+/// 見送る理由。入れてよければ `None`。
+///
+/// `open` はリポジトリの開いている PR（`pr` を含む）、`waiting` はキューで待っている件の PR。
+pub(crate) fn hold_reason(
+    state: &StoredState,
+    repo: &RepoRef,
+    pr: &QueuePr,
+    open: &[QueuePr],
+    waiting: &[GitHubItem],
+) -> Option<String> {
+    let item = GitHubItem::new(repo.clone(), IssueNumber(pr.number));
+    if let Some(reason) = wait_reason(state, repo, pr, open) {
+        return Some(reason);
     }
     // 3. 二重
     let mine = scope(state, &item, Some(&pr.body));

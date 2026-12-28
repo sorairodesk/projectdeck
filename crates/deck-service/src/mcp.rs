@@ -23,6 +23,10 @@
 //! 書くツール（`service/dot_writes.rs`）：`create_track`、`move_track`、`start_track_session`、
 //! `send_to_session`、`create_issue`、`enqueue_pr`。企画の承認の設定が「手動」の種類は、行わずに判断待ちを開く
 //! （`create_issue` は企画の「Idea から Issue を作るときの設定」を見る）。
+//! `report_deck_issue`（`service/deck_reports.rs`、#796）は、受け持ちの外の Deck のリポジトリに、Deck 自身の
+//! 不具合の Issue を作る。動いている版のリポジトリを持つ企画があるときだけ出す。
+//! `collect_release_material`（`service/release_candidate.rs`、#252）は、main へ入れる前の材料を集めて利用者に聞くよう
+//! 頼むだけで、答えることも PR を作ることもできない。マージキューを設定したリポジトリがあるときだけ出す。
 //! `enqueue_pr`（マージキューに入れる）は merge と本番投入の承認になるので、企画の設定は見ず、config.json の
 //! `merge_queue` の `dot_enqueue` が `auto` でなければ開く。承認の設定を
 //! 変えるツールと、判断待ちに答えるツールは出さない。
@@ -36,6 +40,8 @@
 //!
 //! 窓口は Deck を直接は書き換えない。
 //!
+//! 作業のセッションには、作っているアプリの画面を開く道具だけの入口を別に持つ（`mcp/screen.rs`、#1225）。
+//!
 //! どちらの入口も、`tools/call` の前に道具ごとの範囲（`mcp-scopes.json`、[`scopes`]）を確かめ、範囲の外は
 //! 実行せずに判断待ちへ回す。
 //!
@@ -45,6 +51,7 @@
 use std::sync::Arc;
 
 pub(crate) mod scopes;
+mod screen;
 
 use axum::Router;
 use axum::body::Body;
@@ -71,13 +78,16 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const DUET_MCP_PATH: &str = "/mcp-duet";
 /// 窓口が使えるツール。`claude` の設定の許可のリストにも使う（サーバーの名前は
 /// [`deck_agent::DECK_MCP_SERVER`]）。
-pub const DUET_TOOLS: [&str; 5] = [
+pub const DUET_TOOLS: [&str; 6] = [
     "deck_state",
     "deck_work",
     "list_dots",
     "read_dot",
     "send_to_dot",
+    BOT_CONTROL_STATUS_TOOL,
 ];
+/// bot 一時停止（#773）の状態を読むだけのツール。所有者が発行した閲覧委任のトークンが要る。
+pub const BOT_CONTROL_STATUS_TOOL: &str = "bot_control_status";
 /// `read_dot` で返す発言の数の既定と上限。
 const READ_DOT_DEFAULT: u32 = 10;
 const READ_DOT_MAX: u32 = 30;
@@ -92,6 +102,10 @@ pub fn mcp_router(service: Arc<Service>) -> Router {
     Router::new()
         .route("/mcp/{coordinator}", post(handle_dot))
         .route(DUET_MCP_PATH, post(handle_duet))
+        .route(
+            &format!("{}/{{token}}", crate::service::SCREEN_MCP_PATH),
+            post(screen::handle),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(MCP_BODY_MAX))
         .with_state(service)
 }
@@ -149,6 +163,21 @@ async fn respond(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    reply(headers, body, move |request, bearer| {
+        Ok(answer(&service, &caller, request, bearer))
+    })
+    .await
+}
+
+/// 要求を確かめて読み、`answer` の結果を JSON-RPC の形で返す。`answer` は、要求と `Authorization: Bearer` の
+/// トークンを受ける。`Err` は、中身を返さずにその状態で断る。
+async fn reply(
+    headers: HeaderMap,
+    body: Body,
+    answer: impl FnOnce(&Value, Option<&str>) -> Result<Result<Value, (i64, String)>, StatusCode>
+    + Send
+    + 'static,
+) -> Response {
     // ブラウザのページからの要求は受けない（DNS rebinding を含む）。`claude` は `Origin` を送らない。
     let local = headers
         .get(header::HOST)
@@ -170,11 +199,20 @@ async fn respond(
     let Some(id) = request.get("id").cloned() else {
         return StatusCode::ACCEPTED.into_response();
     };
-    let answer = spawn_blocking(move || answer(&service, &caller, &request)).await;
+    // 閲覧委任のトークンは `Authorization: Bearer` だけから受ける（引数・応答・ログには載せない）。
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let answer = spawn_blocking(move || answer(&request, bearer.as_deref())).await;
     let mut reply = json!({ "jsonrpc": "2.0", "id": id });
     match answer {
-        Ok(Ok(result)) => reply["result"] = result,
-        Ok(Err((code, message))) => reply["error"] = json!({ "code": code, "message": message }),
+        Ok(Err(status)) => return status.into_response(),
+        Ok(Ok(Ok(result))) => reply["result"] = result,
+        Ok(Ok(Err((code, message)))) => {
+            reply["error"] = json!({ "code": code, "message": message });
+        }
         Err(error) => reply["error"] = json!({ "code": -32603, "message": error.to_string() }),
     }
     axum::Json(reply).into_response()
@@ -184,6 +222,7 @@ fn answer(
     service: &Arc<Service>,
     caller: &Caller,
     request: &Value,
+    bearer: Option<&str>,
 ) -> Result<Value, (i64, String)> {
     let params = &request["params"];
     match request["method"].as_str().unwrap_or_default() {
@@ -211,6 +250,17 @@ fn answer(
                 Caller::Dot(coordinator) => service.coordinator_scope(coordinator).ok().flatten(),
                 Caller::Duet => None,
             };
+            // 停止の状態読取は、道具スコープの判定（範囲外の起票を伴う）を通さず、委任トークンで認可する。
+            if matches!(caller, Caller::Duet) && name == BOT_CONTROL_STATUS_TOOL {
+                let result = bot_control_status_call(service, bearer);
+                let (text, is_error) = match result {
+                    Ok(value) => (value.to_string(), false),
+                    Err(error) => (error.message, true),
+                };
+                return Ok(
+                    json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
+                );
+            }
             let outside = scopes::check(
                 service,
                 &scopes::ScopeCheck {
@@ -227,13 +277,14 @@ fn answer(
                     hint: None,
                     kind: ApiErrorKind::Forbidden,
                     message: text.clone(),
+                    approval_kind: None,
                 }),
                 (None, Caller::Dot(coordinator)) => call(service, coordinator, name, arguments),
                 (None, Caller::Duet) => duet_call(service, name, arguments, None),
             };
             let (text, is_error) = match result {
                 Ok(value) => (value.to_string(), false),
-                Err(error) => (error.message, true),
+                Err(error) => (error.text(), true),
             };
             // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
             service.mcp_calls.record(
@@ -311,7 +362,7 @@ fn tools() -> Value {
                     "project": { "type": "string", "description": "企画の ID。企画の dot は省ける" },
                     "title": { "type": "string" },
                     "column": column_schema(),
-                    "priority": { "type": "string", "enum": deck_api::Priority::WRITABLE },
+                    "priority": { "type": "string", "enum": deck_api::Priority::WRITABLE, "description": "優先度（p1 がいちばん高い）。企画のリポジトリに優先度の決まり（docs/priority.md）があれば、それで決める。決められないときは省く" },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "タグ。仕事の種類は tags ではなく kind で付ける（kind: のタグも5種類のどれかに限る）" },
                     "links": {
                         "type": "array",
@@ -351,7 +402,7 @@ fn tools() -> Value {
         {
             "name": "start_track_session",
             "annotations": scopes::hints(false, true),
-            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track が Done の列に入るかしまわれたら、Deck がこの指示で自動で始める。{APPROVAL_NOTE}"),
+            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track が Done の列に入るかしまわれたら、Deck がこの指示で自動で始める。ホストの枠か機械の重さで始められないときも waiting で、順番待ちに入り、空きしだい Deck が自動で始める。{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -362,7 +413,7 @@ fn tools() -> Value {
                     "model": { "type": "string", "description": "作業に使うモデル（sonnet、opus など）。省くと Track のモデル、企画の設定、既定の順" },
                     "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "推論の強さ。省くと企画の設定か既定" },
                     "lanes": LANES_SCHEMA.clone(),
-                    "host": { "type": "string", "description": "起こすホスト（deck_state の hosts にある host。サービスの PC は service でもよい）。省くと、企画で決めた PC か、決めていなければ空き（ディスクの空き、ホストごとの作業の上限、CPU）を見て Deck が選ぶ。空きのないホストは断る" },
+                    "host": { "type": "string", "description": "起こすホスト（deck_state の hosts にある host。サービスの PC は service でもよい）。省くと、企画で決めた PC か、決めていなければ空き（ディスクの空き、ホストごとの作業の上限、メモリ、CPU）を見て Deck が選ぶ" },
                     "clarify": {
                         "type": "object",
                         "description": "作業の前に曖昧な点と食い違いを確かめた結果。asked か none のどちらか1つと、analyzed を渡す（どれか1つは要る）。asked の問いと答えは「作業の前に決めたこと」、analyzed.found は「作業の前に確かめた食い違い」として、Deck が prompt の後ろに足す。企画の書類に constitution.md があれば、clarify を省いても「この企画の原則」として足す",
@@ -422,13 +473,23 @@ fn tools() -> Value {
     ])
 }
 
-/// dot のツール。Slack は設定しているときだけ出す。
+/// dot のツール。Slack・Deck の不具合の報告・main へ入れる前の材料は、使えるときだけ出す。
 pub(crate) fn dot_tools(service: &Service) -> Value {
     let mut list = tools();
     if service.slack_enabled()
         && let Some(items) = list.as_array_mut()
     {
         items.push(read_slack_tool());
+    }
+    if service.deck_reports_enabled()
+        && let Some(items) = list.as_array_mut()
+    {
+        items.push(crate::service::report_deck_issue_tool());
+    }
+    if service.releases_enabled()
+        && let Some(items) = list.as_array_mut()
+    {
+        items.push(crate::service::collect_release_tool());
     }
     list
 }
@@ -617,6 +678,29 @@ fn read_session_tool() -> Value {
     })
 }
 
+/// `bot_control_status`：委任トークンを呼出しごとに照合し、通れば bot の状態を返す（読むだけ）。
+fn bot_control_status_call(
+    service: &Arc<Service>,
+    bearer: Option<&str>,
+) -> Result<Value, ApiError> {
+    let Some(token) = bearer else {
+        return Err(ApiError {
+            hint: None,
+            approval_kind: None,
+            kind: ApiErrorKind::Forbidden,
+            message: "状態閲覧の委任（Authorization: Bearer）がない".into(),
+        });
+    };
+    service.bot_verify_read_token(token)?;
+    let status = service.bot_status()?;
+    serde_json::to_value(status).map_err(|error| ApiError {
+        hint: None,
+        approval_kind: None,
+        kind: ApiErrorKind::Internal,
+        message: error.to_string(),
+    })
+}
+
 /// 窓口のツール。`deck_state` と `deck_work` は dot と同じもの。
 pub(crate) fn duet_tools() -> Value {
     let dot_tools = tools();
@@ -647,6 +731,12 @@ pub(crate) fn duet_tools() -> Value {
             },
         }),
         json!({
+            "name": BOT_CONTROL_STATUS_TOOL,
+            "annotations": scopes::hints(true, false),
+            "description": "Deck 内 bot の一時停止の状態（状態・世代・理由・時刻）を返す。読み取りだけ。所有者が Deck で発行した閲覧委任のトークンが要る（15分）。変更はできない。",
+            "inputSchema": { "type": "object", "properties": {} },
+        }),
+        json!({
             "name": "send_to_dot",
             "annotations": scopes::hints(false, true),
             "description": "dot に発言を送る。dot のプロセスがなければ起こす。dot か project のどちらかを指定する。project を指定してその企画の dot がなければ作る。返事は少し待ってから read_dot で読む。dot が Deck に書き込むときは、企画の承認の設定に従う。",
@@ -669,6 +759,7 @@ fn invalid_argument(message: &str) -> ApiError {
         hint: None,
         kind: ApiErrorKind::Invalid,
         message: message.into(),
+        approval_kind: None,
     }
 }
 
@@ -684,6 +775,7 @@ pub(crate) fn duet_call(
         "deck_state" => {
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &all, &options);
+            service.mark_waiting_tracks(&mut summary);
             if options.wants("hosts") {
                 summary["hosts"] = hosts_summary(service, &options)?;
             }
@@ -726,6 +818,7 @@ pub(crate) fn duet_call(
             hint: None,
             kind: ApiErrorKind::NotFound,
             message: format!("{name} というツールはない"),
+            approval_kind: None,
         }),
     }
 }
@@ -836,6 +929,7 @@ fn call(
         "deck_state" => {
             let options = StateOptions::from_arguments(arguments)?;
             let mut summary = state_summary(service.snapshot()?, &in_scope, &options);
+            service.mark_waiting_tracks(&mut summary);
             if options.wants("ideas") {
                 let in_scope = |p: &ProjectId| in_scope(p) && options.project_matches(p);
                 summary["ideas"] = ideas_summary(service, &in_scope, scope.is_none());
@@ -865,6 +959,7 @@ fn call(
                     hint: None,
                     kind: ApiErrorKind::Invalid,
                     message: "session を指定する".into(),
+                    approval_kind: None,
                 })?;
             let number = |key: &str| arguments[key].as_u64().and_then(|n| u32::try_from(n).ok());
             service.dot_read_session(
@@ -875,8 +970,10 @@ fn call(
             )
         }
         "read_slack" => service.dot_read_slack(coordinator, arguments),
+        "report_deck_issue" => service.dot_report_deck_issue(coordinator, arguments),
         "ask_user" => service.dot_ask(coordinator, arguments),
         "supersede_asks" => service.dot_supersede_asks(coordinator, arguments),
+        "collect_release_material" => service.dot_collect_release(coordinator, arguments),
         "request_go_ahead" => service.dot_request_go_ahead(coordinator, arguments),
         "post_to_gateway" => service.dot_post_to_gateway(coordinator, arguments),
         "create_track" => {
@@ -911,6 +1008,7 @@ fn call(
             hint: None,
             kind: ApiErrorKind::NotFound,
             message: format!("{name} というツールはない"),
+            approval_kind: None,
         }),
     }
 }
@@ -925,6 +1023,7 @@ fn suggestions_summary(
         hint: None,
         kind: ApiErrorKind::Internal,
         message: error.to_string(),
+        approval_kind: None,
     })
 }
 
@@ -938,6 +1037,7 @@ fn hosts_summary(service: &Arc<Service>, options: &StateOptions) -> Result<Value
         hint: None,
         kind: ApiErrorKind::Internal,
         message: error.to_string(),
+        approval_kind: None,
     })
 }
 
@@ -951,6 +1051,7 @@ fn work_tool(
         hint: None,
         kind: ApiErrorKind::Invalid,
         message: "project、repo（owner/name）、issue を指定する".into(),
+        approval_kind: None,
     };
     let project = ProjectId(arguments["project"].as_str().ok_or_else(invalid)?.into());
     let (owner, repo) = arguments["repo"]
@@ -966,6 +1067,7 @@ fn work_tool(
             hint: None,
             kind: ApiErrorKind::Forbidden,
             message: "受け持ちの企画ではない".into(),
+            approval_kind: None,
         });
     }
     let work = WorkRef {
@@ -985,6 +1087,7 @@ fn work_tool(
             kind: ApiErrorKind::Forbidden,
             message: "外の人が書いた Issue で、利用者がまだ Track に取り込んでいないので読めない"
                 .into(),
+            approval_kind: None,
         });
     }
     let detail = service.work_detail(&work, Detail::Full)?;

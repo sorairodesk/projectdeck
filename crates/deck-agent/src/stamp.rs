@@ -11,13 +11,42 @@ use sha2::{Digest, Sha256};
 
 use crate::{LaunchSpec, TierAction};
 
+/// 作っているアプリの画面を開く道具（#1225）の、MCP のサーバーの名前の頭。起動ごとに `_` と乱数
+/// （[`SCREEN_SERVER_RANDOM`] 桁の16進）を足す。
+pub const SCREEN_MCP_SERVER: &str = "deck_screen";
+pub const SCREEN_SERVER_RANDOM: usize = 6;
+
+/// 起動ごとの乱数を外す。そのまま入れると、起こし直すたびに設定を変えたことになる。
+fn without_random(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(SCREEN_MCP_SERVER) {
+        let end = at + SCREEN_MCP_SERVER.len();
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+        let random = rest.strip_prefix('_').and_then(|tail| {
+            let hex = tail.get(..SCREEN_SERVER_RANDOM)?;
+            hex.bytes()
+                .all(|b| b.is_ascii_hexdigit())
+                .then(|| &tail[SCREEN_SERVER_RANDOM..])
+        });
+        rest = random.unwrap_or(rest);
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `spec` を `executor` で起動したときの記録。
 pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchStamp {
     LaunchStamp {
         executor: executor.to_string(),
         model: spec.model.clone(),
         effort: spec.effort,
-        permission_mode: spec.permission_mode.clone(),
+        permission_mode: if crate::autonomy::applies(spec) {
+            Some("default".into())
+        } else {
+            spec.permission_mode.clone()
+        },
         settings_hash: settings_hash(executor, spec),
         at,
         // 起動の仕様はモデルを決めた層を知らない。起こす側が決めたときに入れる（#613）。
@@ -63,7 +92,11 @@ fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
     h.field("risk.read", tier(risk.read));
     h.field("risk.reversible_write", tier(risk.reversible_write));
     h.field("risk.irreversible", tier(risk.irreversible));
-    let mut tools: Vec<&str> = spec.allowed_tools.iter().map(String::as_str).collect();
+    let mut tools: Vec<String> = spec
+        .allowed_tools
+        .iter()
+        .map(|t| without_random(t))
+        .collect();
     tools.sort_unstable();
     tools.dedup();
     h.list("allowed_tools", tools);
@@ -90,7 +123,11 @@ fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
     );
     // 作業用のセッションに渡した MCP サーバーの名前（#88）。空なら入れず、今までのハッシュを保つ。
     if !spec.mcp_server_names.is_empty() {
-        let mut names: Vec<&str> = spec.mcp_server_names.iter().map(String::as_str).collect();
+        let mut names: Vec<String> = spec
+            .mcp_server_names
+            .iter()
+            .map(|name| without_random(name))
+            .collect();
         names.sort_unstable();
         names.dedup();
         h.list("mcp_servers", names);
@@ -108,6 +145,14 @@ fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
     // 今までのハッシュを保つ。
     if let Some(account) = &spec.claude_account {
         h.field("claude_account", &account.name);
+    }
+    // 戻せる操作を聞かずに進める決まり（#810）。なければ入れず、今までのハッシュを保つ。
+    if let Some(autonomy) = spec
+        .autonomy
+        .as_ref()
+        .filter(|_| crate::autonomy::applies(spec))
+    {
+        h.field("autonomy", &without_random(&format!("{autonomy:?}")));
     }
     let digest = h.0.finalize();
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
@@ -244,7 +289,8 @@ mod tests {
     #[test]
     fn the_hash_changes_with_the_settings_and_the_executor() {
         let base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
-        let changes: [fn(&mut LaunchSpec); 17] = [
+        let changes: [fn(&mut LaunchSpec); 18] = [
+            |s| s.autonomy = Some(crate::WorkAutonomy::default()),
             |s| s.model = Some("sonnet".into()),
             |s| s.effort = Some(Effort::Max),
             |s| s.permission_mode = None,
@@ -341,6 +387,50 @@ mod tests {
         let a = launch_stamp("claude_code", &a, at("2026-12-14T00:00:00Z"));
         let b = launch_stamp("claude_code", &b, at("2026-12-14T00:00:00Z"));
         assert_eq!(a.settings_hash, b.settings_hash);
+    }
+
+    /// 画面を開く道具の名前に入る起動ごとの乱数は、設定の違いに数えない（#1225）。渡したかどうかは数える。
+    #[test]
+    fn the_random_part_of_the_screen_server_is_not_a_change() {
+        let hash = |random: Option<&str>, autonomous: bool| {
+            let mut s = spec();
+            if let Some(random) = random {
+                let server = format!("{SCREEN_MCP_SERVER}_{random}");
+                let tool = format!("mcp__{server}__screen_open");
+                s.mcp_server_names = vec![server];
+                s.allowed_tools.push(tool.clone());
+                s.autonomy =
+                    autonomous.then(|| crate::WorkAutonomy::default().with_deck_tools([tool]));
+            }
+            launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z")).settings_hash
+        };
+        for autonomous in [false, true] {
+            assert_eq!(
+                hash(Some("0a1b2c"), autonomous),
+                hash(Some("ffffff"), autonomous)
+            );
+        }
+        assert_ne!(hash(None, false), hash(Some("0a1b2c"), false));
+        for (text, want) in [
+            (
+                "a deck_screen_0a1b2c, deck_screen_12",
+                "a deck_screen, deck_screen_12",
+            ),
+            ("deck_screen_あいう", "deck_screen_あいう"),
+            ("deck_screen", "deck_screen"),
+        ] {
+            assert_eq!(without_random(text), want);
+        }
+    }
+
+    /// 道具を渡していない決まりの文は、欄を足す前と同じ（前の記録のハッシュを変えない）。
+    #[test]
+    fn the_autonomy_text_is_as_it_was_without_deck_tools() {
+        let autonomy = crate::WorkAutonomy::new(Some("develop")).unwrap();
+        assert_eq!(
+            format!("{autonomy:?}"),
+            r#"WorkAutonomy { pr_base: Some("develop"), commands: [], read_dirs: [], agent_dirs: [] }"#
+        );
     }
 
     #[test]

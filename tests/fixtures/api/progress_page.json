@@ -25,6 +25,7 @@
             "recommendation": "推奨：提供元の ID のまま（ほか1案）",
             "title": "SessionId を提供元の ID のままにするか"
           },
+          "high_impact": false,
           "id": "att-2",
           "kind": "decision",
           "multi_select": false,

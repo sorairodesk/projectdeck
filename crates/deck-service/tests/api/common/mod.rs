@@ -7,8 +7,8 @@ pub use axum::response::Response;
 pub use deck_agent::DotPolicy;
 pub use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter, RuntimeCall};
 pub use deck_agent::{
-    AgentError, AgentRuntime, ImageInput, LaunchSpec, PermissionDecision, PoolLimits, ProcessPool,
-    RemoteHost, SshKeys, StartFrom, StartedSession,
+    AgentError, AgentRuntime, ImageInput, LaunchSpec, PauseStop, PauseView, PermissionDecision,
+    PoolLimits, ProcessPool, RemoteHost, SshKeys, StartFrom, StartedSession, WaitingMessages,
 };
 pub use deck_api::*;
 pub use deck_service::{
@@ -28,7 +28,7 @@ pub use deck_store::{
 pub use http_body_util::BodyExt;
 pub use serde::Serialize;
 pub use serde::de::DeserializeOwned;
-pub use std::collections::{HashMap, VecDeque};
+pub use std::collections::{HashMap, HashSet, VecDeque};
 pub use std::io::Read;
 pub use std::path::PathBuf;
 pub use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -59,10 +59,29 @@ pub struct RuntimeState {
     pub seq: u32,
     /// 別の端末で起動したセッションの端末。終えたときの出来事にも付ける。
     pub hosts: HashMap<SessionId, HostId>,
+    /// 起動したセッションの役割。終えたときの出来事にも付ける。
+    pub roles: HashMap<SessionId, SessionRole>,
+    /// 発言を渡したときに続けて出す出来事（本物はターンの途中になる）。
+    pub on_send: HashMap<SessionId, Vec<DeckEvent>>,
+    /// 送った発言を、本物のプールの順番待ちに入ったときと同じ返事（ターンの ID がまだない）にする。
+    pub queued_sends: bool,
     /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
+    /// 権限の確認に答えたときに、続けて出す出来事（答えの途中でほかの状態が変わる場合の代わり）。
+    pub on_permission: Vec<DeckEvent>,
     /// 次の取り出しで渡す実行の記録（#160）。
     pub spans: Vec<TraceSpan>,
+    /// 裏の作業が動いているセッション（#807）。
+    pub background: Vec<SessionId>,
+    /// bot の仕事を受けたと記録された実行（#773）。
+    pub bot_work: Vec<SessionId>,
+    /// 今すぐ動かせないことにする実行（枠が空いていない、#773）。
+    pub no_room: bool,
+    /// 次の送信を、この失敗にする（渡していない）。
+    pub fail_send: Option<AgentError>,
+    /// 届いたか分からない失敗のあと、本物と同じくその実行に印を残す（[`AgentRuntime::write_unknown`]）。
+    pub keep_unknown: bool,
+    pub write_unknown: HashSet<SessionId>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -88,6 +107,42 @@ impl AgentRuntime for TestRuntime {
         self.0.lock().unwrap().fake.live_sessions()
     }
 
+    fn parked_sessions(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().fake.parked_sessions()
+    }
+
+    fn set_pausing(&mut self, id: &SessionId, pausing: bool) -> Result<(), AgentError> {
+        self.0.lock().unwrap().fake.set_pausing(id, pausing)
+    }
+
+    fn pause_view(&self, id: &SessionId) -> Option<PauseView> {
+        self.0.lock().unwrap().fake.pause_view(id)
+    }
+
+    fn take_stops(&mut self) -> Vec<PauseStop> {
+        self.0.lock().unwrap().fake.take_stops()
+    }
+
+    fn unstarted_sessions(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().fake.unstarted_sessions()
+    }
+
+    fn take_waiting(&mut self) -> Vec<WaitingMessages> {
+        self.0.lock().unwrap().fake.take_waiting()
+    }
+
+    fn left_nothing(&self, id: &SessionId) -> bool {
+        self.0.lock().unwrap().fake.left_nothing(id)
+    }
+
+    fn background_sessions(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().background.clone()
+    }
+
+    fn write_unknown(&self, id: &SessionId) -> bool {
+        self.0.lock().unwrap().write_unknown.contains(id)
+    }
+
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
         let mut state = self.0.lock().unwrap();
         let role = spec.role;
@@ -101,6 +156,7 @@ impl AgentRuntime for TestRuntime {
         let mut session = session(&started.id.0, SessionState::Idle);
         session.ownership = Ownership::Owned(OwnedProcess { pid: started.pid });
         session.role = Some(role);
+        state.roles.insert(started.id.clone(), role);
         session.cwd = Some(cwd);
         session.effort = effort;
         if let Some(host) = remote {
@@ -122,11 +178,32 @@ impl AgentRuntime for TestRuntime {
         images: &[ImageInput],
     ) -> Result<SendOutcome, AgentError> {
         let mut state = self.0.lock().unwrap();
-        let outcome = state.fake.send_with_images(id, text, images)?;
+        if let Some(error) = state.fail_send.take() {
+            if state.keep_unknown && error == AgentError::DeliveryUnknown {
+                state.write_unknown.insert(id.clone());
+            }
+            return Err(error);
+        }
+        let mut outcome = state.fake.send_with_images(id, text, images)?;
+        if state.queued_sends {
+            outcome.turn_id = None;
+            outcome.queued = true;
+        }
         state.seq += 1;
         let message = message(&id.0, state.seq, vec![text_block(text)]);
         state.pending.push_back(DeckEvent::MessageAppended(message));
+        let after = state.on_send.remove(id).unwrap_or_default();
+        state.pending.extend(after);
         Ok(outcome)
+    }
+
+    fn mark_bot_work(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        self.0.lock().unwrap().bot_work.push(id.clone());
+        Ok(())
+    }
+
+    fn can_run_now(&self, _: &SessionId) -> bool {
+        !self.0.lock().unwrap().no_room
     }
 
     fn answer_permission(
@@ -149,6 +226,8 @@ impl AgentRuntime for TestRuntime {
                 resolved_at: at(T0),
                 resolution,
             }));
+        let changes = std::mem::take(&mut state.on_permission);
+        state.pending.extend(changes);
         Ok(())
     }
 
@@ -166,11 +245,16 @@ impl AgentRuntime for TestRuntime {
         }
         let mut session = session(&id.0, SessionState::Done);
         session.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        session.role = state.roles.get(id).copied();
         if let Some(host) = state.hosts.get(id) {
             session.host = host.clone();
         }
         state.pending.push_back(DeckEvent::SessionUpdated(session));
         Ok(())
+    }
+
+    fn drain_limits(&mut self) -> Vec<deck_agent::LimitSeen> {
+        self.0.lock().unwrap().fake.drain_limits()
     }
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {
@@ -240,6 +324,7 @@ pub fn session(id: &str, state: SessionState) -> AgentSession {
         last_message_preview: None,
         started_at: None,
         restart_handling: None,
+        paused_for_update: None,
     }
 }
 
@@ -328,6 +413,7 @@ pub fn permission(id: &str, session: &str) -> AttentionItem {
         input_preview: "{}".into(),
         truncation: None,
         blocked_path: None,
+        approval: None,
     });
     item
 }
@@ -353,6 +439,7 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         replaces: None,
         resolution: None,
         risk: None,
+        high_impact: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -426,14 +513,27 @@ pub struct GitHubState {
     /// 作成の応答を失敗にする。`created_anyway` なら Issue はできている（応答だけが失われた）。
     pub fail_create: bool,
     pub created_anyway: bool,
+    /// 看板の列の書き込みを失敗にする。
     pub fail_column: bool,
+    /// 看板の列を書く前の読み取りを失敗にする。
+    pub unreadable_board: bool,
     /// 書いたコメント（Issue の API のパスと本文）と、足したラベル（パスとラベル）（#163）。
     pub comments: Vec<(String, String)>,
     pub labels: Vec<(String, String)>,
     /// コメントの書き込みを失敗にする。
     pub fail_comment: bool,
+    /// コメントの失敗を返しても、GitHub の側では書けている（応答だけが失われた）。
+    pub commented_anyway: bool,
+    /// 失敗を、GitHub が断ったことにする（結果が分からないのではなく、反映されない）。
+    pub refused: bool,
+    /// ラベルを足すのを失敗にする。
+    pub fail_label: bool,
+    /// 次の書き込みを `gh` が送っている間に、1回だけ呼ぶ。
+    pub during_write: Option<Box<dyn FnOnce() + Send>>,
     /// この番号の Issue へのコメントだけを失敗にする。
     pub fail_comment_on: Option<u32>,
+    /// `Some` なら、このリポジトリ（`o/r` など）の一覧にだけ Issue が出る。
+    pub issues_in: Option<String>,
 }
 
 impl TestGitHub {
@@ -441,14 +541,14 @@ impl TestGitHub {
         self.0.lock().unwrap()
     }
 
-    pub fn writer(&self) -> GitHubIssueWriter {
+    pub fn writer(&self, repos: Vec<RepoRef>) -> GitHubIssueWriter {
         let config = ProjectConfig {
             id: ProjectId("p".into()),
             name: "P".into(),
             column: Column::Todo,
             priority: None,
             tags: vec![],
-            repos: vec![work_ref(1).repo],
+            repos,
             board: Some(GitHubBoard {
                 owner: "o".into(),
                 number: 3,
@@ -472,7 +572,14 @@ pub fn issue_json(number: usize, body: &str) -> serde_json::Value {
 impl CommandRunner for TestGitHub {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
         assert_eq!(program, "gh");
+        if !args.contains(&"--paginate") {
+            let hook = self.state().during_write.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut state = self.state();
+        let refused = state.refused;
         state
             .calls
             .push(args.iter().map(|a| a.to_string()).collect());
@@ -480,7 +587,7 @@ impl CommandRunner for TestGitHub {
             Ok(CommandOutput {
                 code: Some(1),
                 stdout: String::new(),
-                stderr: "boom".into(),
+                stderr: if refused { "gh: no (HTTP 422)" } else { "boom" }.into(),
             })
         };
         let ok = |value: serde_json::Value| {
@@ -490,16 +597,35 @@ impl CommandRunner for TestGitHub {
                 stderr: String::new(),
             })
         };
-        if args[0] == "project" {
-            return if state.fail_column {
-                failed()
-            } else {
-                ok(serde_json::json!({}))
-            };
+        if args[..2] == ["api", "graphql"] {
+            // ボードの列：ID を引く読み取り、項目を足す変更、欄を書く変更。
+            let sends = |what: &str| args.iter().any(|arg| arg.contains(what));
+            if sends("query=query") {
+                return match state.unreadable_board {
+                    true => failed(),
+                    false => ok(serde_json::json!({ "data": {
+                        "repositoryOwner": { "projectV2": { "id": "P", "field": {
+                            "id": "F", "options": [{ "id": "idea-option", "name": "Idea" }],
+                        } } },
+                        "repository": { "issueOrPullRequest": { "id": "I" } },
+                    } })),
+                };
+            }
+            if state.fail_column {
+                return failed();
+            }
+            let item = serde_json::json!({ "id": "T", "updatedAt": "2026-12-13T05:00:00Z" });
+            return ok(match sends("addProjectV2ItemById") {
+                true => serde_json::json!({ "data": { "addProjectV2ItemById": { "item": item } } }),
+                false => serde_json::json!({ "data": {
+                    "updateProjectV2ItemFieldValue": { "projectV2Item": item },
+                } }),
+            });
         }
         if args[0] == "api" && args[1].ends_with("/comments") {
             let issue = format!("/issues/{}/", state.fail_comment_on.unwrap_or(0));
-            if state.fail_comment || args[1].contains(&issue) {
+            let fail = state.fail_comment || args[1].contains(&issue);
+            if fail && !state.commented_anyway {
                 return failed();
             }
             let body = args
@@ -507,6 +633,9 @@ impl CommandRunner for TestGitHub {
                 .find_map(|arg| arg.strip_prefix("body="))
                 .expect("コメントには本文がある");
             state.comments.push((args[1].to_string(), body.to_string()));
+            if fail {
+                return failed();
+            }
             let id = state.comments.len();
             let issue = args[1].trim_end_matches("/comments").replace("repos/", "");
             return ok(serde_json::json!({
@@ -514,13 +643,45 @@ impl CommandRunner for TestGitHub {
                 "created_at": "2026-12-13T05:00:00Z",
             }));
         }
+        if args[0] == "api" && args[1].contains("/comments?") {
+            let path = args[1].split('?').next().unwrap();
+            let comments: Vec<_> = state
+                .comments
+                .iter()
+                .enumerate()
+                .filter(|(_, (at, _))| at == path)
+                .map(|(id, (_, body))| {
+                    serde_json::json!({
+                        "html_url": format!("https://github.com/#issuecomment-{}", id + 1),
+                        "created_at": "2026-12-13T05:00:00Z",
+                        "body": body,
+                    })
+                })
+                .collect();
+            return ok(serde_json::json!([comments]));
+        }
         if args[0] == "api" && args[1].ends_with("/labels") {
+            if state.fail_label {
+                return failed();
+            }
             let label = args
                 .iter()
                 .find_map(|arg| arg.strip_prefix("labels[]="))
                 .expect("ラベルの名前がある");
             state.labels.push((args[1].to_string(), label.to_string()));
             return ok(serde_json::json!([]));
+        }
+        if args[0] == "api" && args[1].contains("/labels?") {
+            let path = args[1].split('?').next().unwrap();
+            let names = state.labels.iter().filter(|(at, _)| at == path);
+            let names: Vec<_> = names
+                .map(|(_, name)| serde_json::json!({ "name": name }))
+                .collect();
+            return ok(serde_json::json!(names));
+        }
+        let elsewhere = |repo: &String| !args[1].contains(&format!("repos/{repo}/issues?"));
+        if args.contains(&"--paginate") && state.issues_in.as_ref().is_some_and(elsewhere) {
+            return ok(serde_json::json!([[]]));
         }
         if args.contains(&"--paginate") {
             let issues: Vec<_> = (FIRST_NUMBER..)
@@ -619,11 +780,164 @@ pub fn harness_with_models(
     gh_accounts: GhAccounts,
     models: DefaultModels,
 ) -> Harness {
+    let limits = idle_stop_secs.map(|secs| PoolLimits {
+        max_live_processes: None,
+        idle_stop_secs: Some(secs),
+    });
+    harness_with_limits(
+        store,
+        dots_dir,
+        work_folders,
+        limits,
+        devices,
+        gh_accounts,
+        models,
+    )
+}
+
+/// 同時に動かすプロセスの枠を決めた Harness。
+pub fn harness_with_limits(
+    store: impl DeckStore + 'static,
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    limits: Option<PoolLimits>,
+    devices: Devices,
+    gh_accounts: GhAccounts,
+    models: DefaultModels,
+) -> Harness {
+    build(
+        store,
+        Setup {
+            dots_dir,
+            data_dir: None,
+            work_folders,
+            limits,
+            devices,
+            gh_accounts,
+            models,
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: None,
+            repos: vec![work_ref(1).repo],
+        },
+    )
+}
+
+/// ホストの観測口（起動の記録と、前の Service の実行の観測）を渡して組み立てる。
+pub fn harness_on_host(
+    store: impl DeckStore + 'static,
+    host: Arc<dyn deck_service::HostObserver>,
+) -> Harness {
+    build(
+        store,
+        Setup {
+            dots_dir: None,
+            data_dir: None,
+            work_folders: false,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels::default(),
+            host,
+            process: None,
+            repos: vec![work_ref(1).repo],
+        },
+    )
+}
+
+/// `data_dir` のデータベース・bot の記憶・知らせの記録で組み立てる（同じ場所で開き直すと、Deck の再起動になる）。
+pub fn harness_in_data_dir(data_dir: &std::path::Path) -> Harness {
+    harness_in_data_dir_on(data_dir, Arc::new(deck_service::UnwiredHostObserver))
+}
+
+/// [`harness_in_data_dir`] を、`host` の上で動かす。
+pub fn harness_in_data_dir_on(
+    data_dir: &std::path::Path,
+    host: Arc<dyn deck_service::HostObserver>,
+) -> Harness {
+    let location = StoreLocation {
+        database: data_dir.join("deck.sqlite3"),
+        backup_dir: data_dir.join("backups"),
+    };
+    build(
+        SqliteStore::open(location).unwrap(),
+        Setup {
+            dots_dir: Some(data_dir.join("coordinators")),
+            data_dir: Some(data_dir.to_path_buf()),
+            work_folders: true,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels {
+                work_permission_mode: Some("bypassPermissions".into()),
+                ..DefaultModels::default()
+            },
+            host,
+            process: None,
+            repos: vec![work_ref(1).repo],
+        },
+    )
+}
+
+struct Setup {
+    dots_dir: Option<PathBuf>,
+    /// `Some` なら、`<data_dir>` に置くファイル（知らせの記録など）を、一時のホームの代わりにここに置く。
+    data_dir: Option<PathBuf>,
+    work_folders: bool,
+    limits: Option<PoolLimits>,
+    devices: Devices,
+    gh_accounts: GhAccounts,
+    models: DefaultModels,
+    host: Arc<dyn deck_service::HostObserver>,
+    /// `Some` なら、`TestRuntime` の代わりにこの実行環境で動かす（偽の `claude` を本当に起動する試験）。
+    process: Option<Box<dyn AgentRuntime>>,
+    /// Issue を作れるリポジトリ（企画 `p`）。
+    repos: Vec<RepoRef>,
+}
+
+/// 企画に `o/r` と `o/r2` の2つのリポジトリがある Harness（作業フォルダつき）。
+pub fn harness_with_two_repos(store: impl DeckStore + 'static) -> Harness {
+    let first = work_ref(1).repo;
+    let second = RepoRef {
+        owner: first.owner.clone(),
+        name: format!("{}2", first.name),
+    };
+    build(
+        store,
+        Setup {
+            dots_dir: None,
+            data_dir: None,
+            work_folders: true,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels::default(),
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: None,
+            repos: vec![first, second],
+        },
+    )
+}
+
+fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
+    let Setup {
+        dots_dir,
+        data_dir,
+        work_folders,
+        limits,
+        devices,
+        gh_accounts,
+        models,
+        host,
+        process,
+        repos,
+    } = setup;
+    let idle_stop_secs = limits.and_then(|limits| limits.idle_stop_secs);
     let runtime = TestRuntime::default();
     let agents = SharedAgents::default();
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
     // 会話の記録は、テストごとの空のホームから読む。
     let home = tempfile::tempdir().unwrap();
+    let data_dir = data_dir.unwrap_or_else(|| home.path().to_path_buf());
     let media = FakeMedia::default();
     let works = FakeWorkSource {
         projects: vec![project()],
@@ -650,13 +964,10 @@ pub fn harness_with_models(
     let github = TestGitHub::default();
     let drafter = FakeIdeaDrafter::default();
     let picker = deck_agent::FakeWeeklyPicker::default();
-    let process: Box<dyn AgentRuntime> = match idle_stop_secs {
-        None => Box::new(runtime.clone()),
-        Some(secs) => {
-            let limits = PoolLimits {
-                max_live_processes: None,
-                idle_stop_secs: Some(secs),
-            };
+    let process: Box<dyn AgentRuntime> = match (process, limits) {
+        (Some(process), _) => process,
+        (None, None) => Box::new(runtime.clone()),
+        (None, Some(limits)) => {
             let clock = clock.clone();
             let host = HostId("deck-server".into());
             Box::new(
@@ -693,10 +1004,10 @@ pub fn harness_with_models(
                 },
             },
             ideas: IdeaStore::new(home.path().join("ideas")),
-            issues: github.writer(),
+            issues: github.writer(repos),
             drafter: Arc::new(drafter.clone()),
             picker: Arc::new(picker.clone()),
-            reports_dir: home.path().join("reports"),
+            reports_dir: data_dir.join("reports"),
             reports_limit_bytes: 1 << 30,
             media_runner: Arc::new(media.clone()),
             icons: IconStore::new(home.path().join("icons")),
@@ -707,6 +1018,7 @@ pub fn harness_with_models(
             vault_exclude_names: vec!["company".into()],
             devices,
             gh_accounts,
+            host,
         })
         .unwrap(),
     );
@@ -726,6 +1038,32 @@ pub fn harness_with_models(
         drafter,
         picker,
     }
+}
+
+/// `process` の実行環境で動かす Harness。
+pub fn harness_on(process: Box<dyn AgentRuntime>) -> Harness {
+    harness_on_with_folders(process, false)
+}
+
+/// [`harness_on`]。`work_folders` なら、作業の作業フォルダも用意できる。
+pub fn harness_on_with_folders(process: Box<dyn AgentRuntime>, work_folders: bool) -> Harness {
+    let harness = build(
+        MemoryStore::default(),
+        Setup {
+            dots_dir: None,
+            data_dir: None,
+            work_folders,
+            limits: None,
+            devices: Devices::none(),
+            gh_accounts: GhAccounts::default(),
+            models: DefaultModels::default(),
+            host: Arc::new(deck_service::UnwiredHostObserver),
+            process: Some(process),
+            repos: vec![work_ref(1).repo],
+        },
+    );
+    harness.service.poll_works().unwrap();
+    harness
 }
 
 /// 企画と作業を取り込んだ状態。
@@ -1092,6 +1430,7 @@ pub async fn answer(h: &Harness, id: &AttentionId, answer: AttentionAnswer, k: &
     let request = AnswerRequest {
         answer,
         idempotency_key: key(k),
+        approval: None,
     };
     h.post(&format!("/v2/attention/{}/answer", id.0), &request)
         .await
@@ -1322,4 +1661,122 @@ pub fn card_of(state: &StateSnapshot, issue: u32) -> TrackCard {
         .find(|card| card.track.links.iter().any(|link| link.item == wanted))
         .unwrap_or_else(|| panic!("#{issue} の Track がない"))
         .clone()
+}
+
+/// bot を止める（#773）。引き渡しのない停止で、停止済みまで進むかは見ない。
+pub fn pause_bot(h: &Harness) {
+    pause_bot_on(&h.service);
+}
+
+/// [`pause_bot`] を、サービスだけで行う（処理の途中に差し込むため）。
+pub fn pause_bot_on(service: &Service) {
+    let mut command = bot_command(service, BotOperation::Pause);
+    command.handoff_mode = Some(BotHandoffMode::Without);
+    run_bot_command(service, command);
+    assert!(!service.bot_running());
+}
+
+/// 停止ポートを、今あるすべてのセッションの実行を登録したものにする。`alive` の1つだけは動いていて、
+/// ほかは終わったと確かめられる。
+pub fn register_sessions(h: &Harness, alive: Option<&SessionId>) {
+    register_sessions_on(&h.service, alive);
+}
+
+pub fn register_sessions_on(service: &Arc<Service>, alive: Option<&SessionId>) {
+    let port = deck_agent::StopPort::new(0);
+    for session in service.snapshot().unwrap().sessions {
+        port.register(deck_agent::Registration {
+            execution_id: session.id.0.clone(),
+            role: "work".into(),
+            started_by: deck_agent::StartedBy::Bot,
+            bot_work: false,
+            scope_digest: deck_agent::scope_digest(&["/tmp/ws-work", &session.id.0]),
+            supervision: deck_agent::Supervision::ExecutionUnit,
+            supervisor: if alive == Some(&session.id) {
+                deck_agent::FakeSupervisor::alive()
+            } else {
+                deck_agent::FakeSupervisor::exited()
+            },
+        })
+        .unwrap();
+    }
+    service.set_bot_stop_port(port);
+}
+
+/// 停止を終わらせて（動いていた実行がすべて終わったと確かめられたことにする）から、再開する。
+pub fn resume_bot(h: &Harness) {
+    register_sessions(h, None);
+    h.service.bot_drive().unwrap();
+    let mut command = bot_command(&h.service, BotOperation::Resume);
+    command.confirm = true;
+    run_bot_command(&h.service, command);
+    assert!(h.service.bot_running());
+}
+
+/// 停止の途中で取り消す。終わったと確かめられなかった実行の範囲は、保護として残る。
+pub fn cancel_bot_pause(h: &Harness) {
+    cancel_bot_pause_on(&h.service);
+}
+
+/// [`cancel_bot_pause`] を、サービスだけで行う（処理の途中に差し込むため）。
+pub fn cancel_bot_pause_on(service: &Service) {
+    service.bot_drive().unwrap();
+    let status = service.bot_status().unwrap();
+    let mut command = bot_command(service, BotOperation::CancelPause);
+    command.confirm = true;
+    command.stop_generation = Some(status.generation);
+    run_bot_command(service, command);
+    assert!(service.bot_running());
+}
+
+fn run_bot_command(service: &Service, command: BotControlCommand) {
+    try_bot_command(service, command).unwrap();
+}
+
+pub fn try_bot_command(
+    service: &Service,
+    command: BotControlCommand,
+) -> Result<BotControlResponse, ApiError> {
+    let owner = deck_service::BotActor::Owner("deck".into());
+    service.bot_command(&owner, "web", command)
+}
+
+/// 停止を取り消したあとの保留を、所有者として全部解除する。1つでも断られたら、その理由を返す。
+pub fn resolve_bot_holds(h: &Harness) -> Result<(), ApiError> {
+    for held in h.service.bot_status().unwrap().unresolved {
+        let mut command = bot_command(&h.service, BotOperation::ResolveLocalHold);
+        command.hold_id = held.item_id;
+        command.stop_generation = held.origin_generation;
+        command.evidence_ref = Some("実行の終わりを見た".into());
+        try_bot_command(&h.service, command)?;
+    }
+    Ok(())
+}
+
+pub fn bot_command(service: &Service, op: BotOperation) -> BotControlCommand {
+    let revision = service.bot_status().unwrap().revision;
+    BotControlCommand {
+        op,
+        request_id: format!("bot-{revision}"),
+        expected_revision: revision,
+        stop_generation: None,
+        reason: None,
+        note: None,
+        handoff_mode: None,
+        scopes: Vec::new(),
+        handoff_id: None,
+        operation_id: None,
+        hold_id: None,
+        execution_id: None,
+        execution_generation: None,
+        run_id: None,
+        run_attempt: None,
+        approval_id: None,
+        approval_kind: None,
+        evidence_ref: None,
+        link: None,
+        confirm: false,
+        grant_operation: None,
+        subject: None,
+    }
 }

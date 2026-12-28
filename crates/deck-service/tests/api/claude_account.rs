@@ -4,7 +4,10 @@
 use std::sync::{Arc, Mutex};
 
 use crate::common::*;
-use deck_agent::{ClaudeAccount, LoginCheck, LoginState};
+use deck_agent::{
+    ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, RateLimit, RateLimitKind,
+    RateLimitSource,
+};
 use deck_service::ClaudeAccounts;
 use deck_store::AgentConfigStore;
 
@@ -65,7 +68,9 @@ fn lab(dir: &str) -> Option<ClaudeAccount> {
 
 /// 作業フォルダを用意できる Deck。
 fn work_harness() -> Harness {
-    let h = harness_built(MemoryStore::default(), None, true, None);
+    // サービスの PC は `server`（`limit_for` が枠切れを残す端末）。
+    let devices = Devices::none().serving(HostId("server".into()), Vec::new());
+    let h = harness_full(MemoryStore::default(), None, true, None, devices);
     h.service.poll_works().unwrap();
     h
 }
@@ -907,4 +912,633 @@ async fn changing_the_account_settles_the_open_ask() {
     );
     assert_eq!(starts(&h).len(), before + 1, "既定のログインで始める");
     assert_eq!(last_start(&h).claude_account, None);
+}
+
+/// 順番だけを書き、どの企画のアカウントも決めない（#683）。
+const ORDER: &str = r#"{"accounts": {"team": {"config_dir": "~/.claude-team"},
+                                     "personal": {"config_dir": "~/.claude-personal"}},
+                        "order": ["team", "default"]}"#;
+
+fn team() -> Option<ClaudeAccount> {
+    named("~/.claude-team", "team")
+}
+
+fn personal() -> Option<ClaudeAccount> {
+    named("~/.claude-personal", "personal")
+}
+
+/// `secs` 秒後に戻る枠切れを残す。`None` は既定のログイン。
+fn limit_for(h: &Harness, account: Option<&str>, kind: RateLimitKind, secs: i64) {
+    let until = Timestamp::from_unix_secs(h.clock.now().unix_secs() + secs).unwrap();
+    h.service.note_claude_account_limit(
+        account,
+        &HostId("server".into()),
+        RateLimit {
+            kind,
+            until: Some(until),
+            source: RateLimitSource::Event,
+            overage: false,
+        },
+    );
+}
+
+/// 作業セッションを始め、渡したアカウントを返す。
+async fn started_on(h: &Harness, k: &str) -> (SessionId, Option<ClaudeAccount>) {
+    let started: SessionResponse = read(h.post("/v2/sessions", &work_request(k)).await).await;
+    (started.session.id, last_start(h).claude_account)
+}
+
+/// セッションを終わらせる（同時に動かせる作業の数を空ける）。
+async fn finish(h: &Harness, id: &SessionId) {
+    let sessions = h.state().await.sessions;
+    let mut session = sessions.into_iter().find(|s| &s.id == id).unwrap();
+    session.state = SessionState::Done;
+    h.emit(vec![DeckEvent::SessionUpdated(session)]);
+}
+
+/// 作業セッションを始めてすぐ終わらせ、渡したアカウントを返す。
+async fn ran_on(h: &Harness, k: &str) -> Option<ClaudeAccount> {
+    let (id, account) = started_on(h, k).await;
+    finish(h, &id).await;
+    account
+}
+
+/// 順番を書くと、アカウントを決めていない企画の作業を先頭から始める。枠が切れたら次で始め、戻る時刻を
+/// 過ぎたら先頭に戻る。
+#[tokio::test]
+async fn the_order_starts_on_the_first_account_with_room() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    enable(&h, ORDER, &login);
+    let (on_team, account) = started_on(&h, "w1").await;
+    assert_eq!(account, team());
+    assert_eq!(recorded(&h, &on_team).await.as_deref(), Some("team"));
+
+    limit_for(&h, Some("team"), RateLimitKind::Session, 3_600);
+    let (on_default, account) = started_on(&h, "w2").await;
+    assert_eq!(account, None, "既定のログイン");
+    let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{on_default}")).await).await;
+    assert!(shown.launches.last().unwrap().claude_default_login);
+    assert!(account_asks(&h).await.is_empty(), "枠切れでは聞かない");
+
+    // fork は順番ではなく、残った記録のアカウントで起こす（枠が切れていても、戻っていても）。
+    h.service.pump_runtime();
+    let forked = h.fork(&on_team, "f1").await;
+    assert_eq!(last_start(&h).claude_account, team());
+    finish(&h, &forked.session.id).await;
+    h.advance(3_599);
+    assert_eq!(ran_on(&h, "w3").await, None);
+    h.advance(1);
+    assert_eq!(ran_on(&h, "w4").await, team(), "先頭に戻る");
+    h.service.pump_runtime();
+    let forked = h.fork(&on_default, "f2").await;
+    assert_eq!(last_start(&h).claude_account, None);
+    finish(&h, &forked.session.id).await;
+
+    // モデルごとの枠は、そのモデルで始める作業だけに効く。
+    limit_for(&h, Some("team"), RateLimitKind::Opus, 3_600);
+    let on = async |model: &str, k: &str| {
+        let mut request = work_request(k);
+        request.model = Some(model.into());
+        let started: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+        finish(&h, &started.session.id).await;
+        last_start(&h).claude_account
+    };
+    assert_eq!(on("opus", "w5").await, None);
+    assert_eq!(on("sonnet", "w6").await, team());
+}
+
+/// 前の実行のセッションを起こし直すときも、順番ではなく、残った記録のアカウントで起こす。
+#[tokio::test]
+async fn the_order_does_not_move_resumed_sessions() {
+    for (limited, account) in [(None, team()), (Some("team"), None)] {
+        let h = work_harness();
+        let login = FakeLogin::new(LoginState::Ready);
+        enable(&h, ORDER, &login);
+        limit_for(&h, limited, RateLimitKind::Session, 3_600);
+        let (id, first) = started_on(&h, "w1").await;
+        assert_eq!(first, account);
+        // 起こし直すときは、新しく始めれば別のアカウントになる状態にする。
+        h.advance(3_600);
+        let other = if limited.is_none() {
+            Some("team")
+        } else {
+            None
+        };
+        limit_for(&h, other, RateLimitKind::Session, 3_600);
+        let work = tempfile::tempdir().unwrap();
+        h.service.shutdown();
+        let mut kept = session(&id.0, SessionState::Unknown);
+        kept.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        kept.role = Some(SessionRole::Work);
+        kept.cwd = Some(work.path().display().to_string());
+        h.emit(vec![DeckEvent::SessionUpdated(kept)]);
+        let path = format!("/v2/sessions/{id}/messages");
+        let _: SendOutcome = read(h.post(&path, &say("続きをお願い", "r1")).await).await;
+        let spec = last_start(&h);
+        assert_eq!(spec.start, StartFrom::Resume(id));
+        assert_eq!(spec.claude_account, account);
+    }
+}
+
+/// 別の端末で動く作業にも順番を使い、その端末に書いたフォルダを渡す。
+#[tokio::test]
+async fn the_order_uses_the_folder_of_the_device() {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    let login = FakeLogin::new(LoginState::Ready);
+    let text = ORDER.replace(
+        r#""~/.claude-team""#,
+        r#""~/.claude-team", "devices": {"macbook": "/Users/user/.claude-team"}"#,
+    );
+    enable(&h, &text, &login);
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    let mac = Some(HostId("macbook".into()));
+    let expected = named("/Users/user/.claude-team", "team");
+    assert_eq!(ran_on(&h, "w1").await, expected);
+    assert_eq!(last_start(&h).remote.map(|r| r.host), mac);
+    limit_for(&h, Some("team"), RateLimitKind::Session, 3_600);
+    assert_eq!(ran_on(&h, "w2").await, None);
+    assert_eq!(last_start(&h).remote.map(|r| r.host), mac);
+}
+
+/// 画面で選んだものを読めなかった企画は、固定していたかもしれないので、選び直すまで順番を使わない。
+#[tokio::test]
+async fn projects_with_unreadable_choices_do_not_join_the_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("claude-account-choices.json");
+    let deck = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        let h = work_harness();
+        let accounts = ClaudeAccounts::read(ORDER, &["server", "macbook", "iphone"], &["p"]);
+        let login = FakeLogin::new(LoginState::Ready);
+        h.service
+            .enable_claude_accounts_saved(accounts.unwrap(), Arc::new(login), file.clone())
+            .unwrap();
+        h
+    };
+    assert_eq!(ran_on(&deck("{not json"), "w1").await, None);
+    let h = deck(r#"{"projects": {"p": {"later": 1}}}"#);
+    assert_eq!(ran_on(&h, "w1").await, None);
+    let file_choice = pick("p", None, false, "c1");
+    read::<ClaudeAccountsResponse>(h.post("/v2/project-claude-account", &file_choice).await).await;
+    assert_eq!(ran_on(&h, "w2").await, team());
+    assert_eq!(ran_on(&deck("{}"), "w1").await, team());
+}
+
+/// 読めない項目は、ほかの企画を選び直しても消さない（起こし直したあと、固定していたかもしれない企画が順番に
+/// 入らないように）。その企画を選び直したときだけ消える。
+#[tokio::test]
+async fn unreadable_choices_are_written_back_until_chosen_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("claude-account-choices.json");
+    std::fs::write(
+        &file,
+        r#"{"projects": {"p": {"later": 1}, "gone": {"x": [2]}}}"#,
+    )
+    .unwrap();
+    let saved = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+    };
+    let deck = || {
+        let h = work_harness();
+        let accounts = ClaudeAccounts::read(ORDER, &["server", "macbook", "iphone"], &["p"]);
+        let login = FakeLogin::new(LoginState::Ready);
+        h.service
+            .enable_claude_accounts_saved(accounts.unwrap(), Arc::new(login), file.clone())
+            .unwrap();
+        h
+    };
+    let h = deck();
+    let choice = pick("p", Some("team"), false, "c1");
+    read::<ClaudeAccountsResponse>(h.post("/v2/project-claude-account", &choice).await).await;
+    assert_eq!(
+        saved()["projects"],
+        serde_json::json!({"p": "team", "gone": {"x": [2]}})
+    );
+    read::<ClaudeAccountsResponse>(
+        deck()
+            .post("/v2/project-claude-account", &pick("p", None, false, "c2"))
+            .await,
+    )
+    .await;
+    assert_eq!(saved()["projects"], serde_json::json!({"gone": {"x": [2]}}));
+}
+
+/// 順番のアカウントを使えない理由が、利用者が閉じた理由に戻ったら、途中の理由の判断待ちは残さない。
+#[tokio::test]
+async fn an_ask_for_a_past_reason_closes_even_if_the_reason_was_dismissed() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::NoFolder);
+    enable(&h, ORDER, &login);
+    assert_eq!(ran_on(&h, "w1").await, None);
+    let first = account_asks(&h).await.pop().expect("判断待ち");
+    assert!(
+        first.ask.contains("またこのアカウントも順番に入ります"),
+        "{}",
+        first.ask
+    );
+    let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+    let _: AttentionItem = read(answer(&h, &first.id, dismiss, "d1").await).await;
+
+    login.set(LoginState::NotLoggedIn);
+    h.advance(61);
+    assert_eq!(ran_on(&h, "w2").await, None);
+    assert_eq!(account_asks(&h).await.len(), 1);
+
+    login.set(LoginState::NoFolder);
+    h.advance(61);
+    h.service.start_ready_tracks().unwrap();
+    assert!(account_asks(&h).await.is_empty(), "前の理由のまま残さない");
+    assert_eq!(ran_on(&h, "w3").await, None);
+    assert!(
+        account_asks(&h).await.is_empty(),
+        "閉じたものは出し直さない"
+    );
+}
+
+/// 2台の端末で同じアカウントを使えないとき、始めるたびに判断待ちが入れ替わらない。
+#[tokio::test]
+async fn asks_do_not_alternate_between_devices() {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    let login = FakeLogin::new(LoginState::NoFolder);
+    let text = ORDER.replace(
+        r#""~/.claude-team""#,
+        r#""~/.claude-team", "devices": {"macbook": "/Users/user/.claude-team"}"#,
+    );
+    enable(&h, &text, &login);
+    let mac = async |available: bool| {
+        let on = SetDeviceAvailableRequest { available };
+        read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    };
+    mac(true).await;
+    assert_eq!(ran_on(&h, "w1").await, None);
+    assert!(last_start(&h).remote.is_some());
+    let first = account_asks(&h).await.pop().expect("判断待ち");
+    mac(false).await;
+    h.advance(61);
+    assert_eq!(ran_on(&h, "w2").await, None);
+    assert!(last_start(&h).remote.is_none());
+    let asks = account_asks(&h).await;
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(asks[0].id, first.id);
+}
+
+/// 順番で既定でないアカウントになったセッションの会話は、企画にアカウントを決めていなくても、窓口には
+/// 出さない。既定のログインで動いた会話は今までどおり読める。
+#[tokio::test]
+async fn sessions_moved_by_the_order_are_withheld_from_the_gateway() {
+    let h = work_harness();
+    let dir = tempfile::tempdir().unwrap();
+    let access = CloudAccess::open(dir.path().join("cloud.json"), dir.path().join("docs")).unwrap();
+    h.service.enable_cloud(access).unwrap();
+    let made: serde_json::Value = read(
+        h.post("/v2/cloud/agents/muse/token", &serde_json::json!({}))
+            .await,
+    )
+    .await;
+    let token = made["token"].as_str().unwrap().to_owned();
+    let login = FakeLogin::new(LoginState::Ready);
+    enable(&h, ORDER, &login);
+    let (on_team, account) = started_on(&h, "w1").await;
+    assert_eq!(account, team());
+    limit_for(&h, Some("team"), RateLimitKind::Session, 3_600);
+    let (on_default, account) = started_on(&h, "w2").await;
+    assert_eq!(account, None);
+
+    let app = cloud_router(h.service.clone());
+    let read_session = async |id: &SessionId| {
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "read_session", "arguments": { "session": id.0 } },
+        });
+        let request = Request::post(CLOUD_MCP_PATH)
+            .header(header::HOST, "deck-server.example.ts.net")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(call.to_string()))
+            .unwrap();
+        let reply: serde_json::Value = read(app.clone().oneshot(request).await.unwrap()).await;
+        let result = reply["result"].clone();
+        (result["isError"].as_bool().unwrap(), result.to_string())
+    };
+    let (refused, text) = read_session(&on_team).await;
+    assert!(refused && text.contains("アカウント team"), "{text}");
+    let (refused, text) = read_session(&on_default).await;
+    assert!(!refused, "{text}");
+}
+
+/// 名前を残す前の版で起こしたセッションの会話は既定のフォルダにあるので、順番では起こさない。
+#[tokio::test]
+async fn the_order_does_not_move_sessions_without_a_record() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    enable(&h, ORDER, &login);
+    let (id, account) = started_on(&h, "w1").await;
+    assert_eq!(account, team());
+    let old = copy_without_records(&h, &id, "old").await;
+    h.service.pump_runtime();
+    h.fork(&old, "f1").await;
+    assert_eq!(last_start(&h).claude_account, None);
+}
+
+/// ファイルか画面でアカウントを決めた企画は、枠が切れていても固定のまま。会話用と統括の bot は、今まで
+/// どおり既定のログインで動く。
+#[tokio::test]
+async fn fixed_projects_chats_and_bots_ignore_the_order() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    let fixed = ORDER.replace("\"order\"", "\"projects\": {\"p\": \"team\"}, \"order\"");
+    enable(&h, &fixed, &login);
+    limit_for(&h, Some("team"), RateLimitKind::Weekly, 86_400);
+    assert_eq!(started_on(&h, "w1").await.1, team(), "ファイルで固定");
+    let choose = async |account: Option<&str>, default_login: bool, k: &str| {
+        let body = pick("p", account, default_login, k);
+        read::<ClaudeAccountsResponse>(h.post("/v2/project-claude-account", &body).await).await
+    };
+    choose(Some("personal"), false, "c1").await;
+    assert_eq!(started_on(&h, "w2").await.1, personal(), "画面で固定");
+    choose(None, true, "c2").await;
+    limit_for(&h, None, RateLimitKind::Weekly, 86_400);
+    assert_eq!(started_on(&h, "w3").await.1, None, "既定のログインに固定");
+
+    let h = work_harness();
+    enable(&h, ORDER, &login);
+    h.start(SessionRole::Chat, "chat").await;
+    let spec = last_start(&h);
+    assert_eq!((spec.role, spec.claude_account), (SessionRole::Chat, None));
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    h.say("/v2/coordinators/project-p/messages", "相談", "b1")
+        .await;
+    let spec = last_start(&h);
+    assert_eq!(
+        (spec.role, spec.claude_account),
+        (SessionRole::Coordinator, None)
+    );
+}
+
+/// 順番の途中のアカウントを使えなければ次で始め、判断待ちを1つ出す。直れば閉じて、先頭に戻る。企画の
+/// アカウントを決めたときも閉じる。
+#[tokio::test]
+async fn an_unusable_account_in_the_order_is_skipped_with_one_ask() {
+    let h = work_harness();
+    let check = PerAccount::default();
+    check.0.lock().unwrap().push("team".into());
+    let accounts = ClaudeAccounts::read(ORDER, &["server", "macbook", "iphone"], &["p"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, Arc::new(check.clone()))
+        .unwrap();
+    for k in ["w1", "w2"] {
+        assert_eq!(ran_on(&h, k).await, None);
+        h.advance(61);
+        h.service.start_ready_tracks().unwrap();
+    }
+    let asks = account_asks(&h).await;
+    let [ask] = asks.as_slice() else {
+        panic!("1件だけ: {asks:?}");
+    };
+    assert!(ask.id.0.starts_with("claude-account:p:team:"));
+    assert!(
+        ask.ask.contains("順番の次のアカウントで始め"),
+        "{}",
+        ask.ask
+    );
+    assert!(
+        ask.ask
+            .contains("CLAUDE_CONFIG_DIR=~/.claude-team claude auth login"),
+        "{}",
+        ask.ask
+    );
+    assert!(!ask.ask.contains("回しません"), "{}", ask.ask);
+
+    check.0.lock().unwrap().clear();
+    h.advance(61);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(
+        closed(&h, &ask.id).resolution,
+        Some(AttentionResolution::Superseded)
+    );
+    assert!(account_asks(&h).await.is_empty());
+    assert_eq!(ran_on(&h, "w3").await, team());
+
+    // 同じアカウントに固定すると、固定のときの文に差し替わる（次へは進まない）。
+    check.0.lock().unwrap().push("team".into());
+    h.advance(601);
+    assert_eq!(ran_on(&h, "w4").await, None);
+    let in_order = account_asks(&h).await.pop().expect("判断待ち");
+    let fixed = pick("p", Some("team"), false, "c1");
+    read::<ClaudeAccountsResponse>(h.post("/v2/project-claude-account", &fixed).await).await;
+    error(
+        h.post("/v2/sessions", &work_request("w5")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    let asks = account_asks(&h).await;
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(asks[0].replaces.as_ref(), Some(&in_order.id));
+    assert!(asks[0].ask.contains("回しません"), "{}", asks[0].ask);
+
+    // 固定を外せば、「始めずに止めている」という文は事実と違うので、次の見回りで閉じる。
+    let back = pick("p", None, false, "c2");
+    read::<ClaudeAccountsResponse>(h.post("/v2/project-claude-account", &back).await).await;
+    h.service.start_ready_tracks().unwrap();
+    assert!(account_asks(&h).await.is_empty());
+    // 判断待ちの ID は開いた時刻まで含むので、w4 のときと時刻を変える。
+    h.advance(1);
+    assert_eq!(ran_on(&h, "w6").await, None);
+    let asks = account_asks(&h).await;
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert!(!asks[0].ask.contains("回しません"), "{}", asks[0].ask);
+
+    // 別のアカウントに決めれば、当てはまらないので閉じる。
+    let other = pick("p", Some("personal"), false, "c3");
+    read::<ClaudeAccountsResponse>(h.post("/v2/project-claude-account", &other).await).await;
+    h.service.start_ready_tracks().unwrap();
+    assert!(account_asks(&h).await.is_empty());
+}
+
+/// 利用者が閉じた判断待ちは、順番のほかのアカウントのものが開いていても、直るまで出し直さない。
+#[tokio::test]
+async fn a_dismissed_ask_in_the_order_stays_closed() {
+    let h = work_harness();
+    let check = PerAccount::default();
+    *check.0.lock().unwrap() = vec!["team".into(), "personal".into()];
+    let text = ORDER.replace("[\"team\"", "[\"team\", \"personal\"");
+    let accounts = ClaudeAccounts::read(&text, &["server", "macbook", "iphone"], &["p"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, Arc::new(check.clone()))
+        .unwrap();
+    assert_eq!(ran_on(&h, "w1").await, None);
+    let first = account_asks(&h).await.pop().expect("判断待ち");
+    assert!(first.id.0.starts_with("claude-account:p:team:"));
+    let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+    let _: AttentionItem = read(answer(&h, &first.id, dismiss, "d1").await).await;
+
+    // 先頭の枠が切れている間は、次のアカウントのことを聞く。
+    h.advance(61);
+    limit_for(&h, Some("team"), RateLimitKind::Session, 3_600);
+    assert_eq!(ran_on(&h, "w2").await, None);
+    let second = account_asks(&h).await.pop().expect("判断待ち");
+    assert!(second.id.0.starts_with("claude-account:p:personal:"));
+
+    // 枠が戻っても、閉じたものと入れ替わらない。
+    h.advance(3_600);
+    assert_eq!(ran_on(&h, "w3").await, None);
+    let asks = account_asks(&h).await;
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert_eq!(asks[0].id, second.id);
+}
+
+/// 順番のどれも使えなければ始めず、Track は待つ。枠が戻った時刻のあとの見回りで始まる。
+#[tokio::test]
+async fn work_waits_when_no_account_in_the_order_is_usable() {
+    let h = work_harness();
+    let check = PerAccount::default();
+    check.0.lock().unwrap().push("team".into());
+    let accounts = ClaudeAccounts::read(ORDER, &["server", "macbook", "iphone"], &["p"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, Arc::new(check.clone()))
+        .unwrap();
+    limit_for(&h, None, RateLimitKind::Session, 3_600);
+    waiting_track(&h).await;
+    let before = starts(&h).len();
+    for _ in 0..3 {
+        h.service.start_ready_tracks().unwrap();
+        h.advance(30);
+    }
+    assert_eq!(starts(&h).len(), before, "始めない");
+    assert_eq!(second_started(&h).await, None, "Track は待ったまま");
+    assert_eq!(account_asks(&h).await.len(), 1);
+    let refused = error(
+        h.post("/v2/sessions", &work_request("w1")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    for part in [
+        "team：この端末にフォルダがない",
+        "default：利用枠が切れている",
+    ] {
+        assert!(refused.message.contains(part), "{}", refused.message);
+    }
+    assert!(!refused.message.contains(".claude"), "{}", refused.message);
+
+    h.advance(3_600);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(starts(&h).len(), before + 1);
+    assert_eq!(last_start(&h).claude_account, None);
+    assert!(second_started(&h).await.unwrap().session.is_some());
+}
+
+/// 枠切れは選んだ対応のファイルの横に残り、作り直した Deck でも使う。順番にないアカウントの分も残す。
+#[tokio::test]
+async fn limits_are_kept_beside_the_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let choices = dir.path().join("claude-account-choices.json");
+    let limits = dir.path().join("claude-account-limits.json");
+    let login = FakeLogin::new(LoginState::Ready);
+    let deck = |text: &str| {
+        let h = work_harness();
+        let accounts = ClaudeAccounts::read(text, &["server", "macbook", "iphone"], &["p"]);
+        h.service
+            .enable_claude_accounts_saved(
+                accounts.unwrap(),
+                Arc::new(login.clone()),
+                choices.clone(),
+            )
+            .unwrap();
+        h
+    };
+    // アカウントを1つも書いていない Deck でも、既定のログインの分を残す。
+    limit_for(&deck("{}"), None, RateLimitKind::Weekly, 1_800);
+    limit_for(&deck(TWO), Some("lab"), RateLimitKind::Session, 1_800);
+    let h = deck(ORDER);
+    limit_for(&h, Some("team"), RateLimitKind::Session, 3_600);
+    let text = std::fs::read_to_string(&limits).unwrap();
+    for name in ["default", "lab", "team"] {
+        assert!(text.contains(&format!("\"{name}\"")), "{name}: {text}");
+    }
+    assert!(!text.contains(".claude"), "{text}");
+
+    let h = deck(ORDER);
+    h.advance(1_800);
+    assert_eq!(ran_on(&h, "w1").await, None);
+    h.advance(1_800);
+    assert_eq!(ran_on(&h, "w2").await, team());
+}
+
+/// `session` から、`host` で届いた利用枠の知らせを Deck に渡す。
+fn seen(h: &Harness, session: &SessionId, host: &HostId, model: &str, signal: LimitSignal) {
+    let seen = LimitSeen {
+        session: session.clone(),
+        host: host.clone(),
+        model: Some(model.into()),
+        turn: None,
+        signal,
+    };
+    h.runtime.0.lock().unwrap().fake.pending_limits.push(seen);
+    h.service.pump_runtime();
+}
+
+/// 時刻の分からない枠切れ（`result` の文だけで届いたもの）。
+fn text_only(kind: RateLimitKind) -> LimitSignal {
+    LimitSignal::Hit(RateLimit {
+        kind,
+        until: None,
+        source: RateLimitSource::ResultText,
+        overage: false,
+    })
+}
+
+/// 動いているセッションの枠切れは、そのセッションのアカウントの分として残り、次に始める作業から効く。枠が使えると
+/// 分かれば、戻る時刻の前でも消える。
+#[tokio::test]
+async fn limits_seen_in_a_running_session_are_kept_for_its_account() {
+    let h = work_harness();
+    enable(&h, ORDER, &FakeLogin::new(LoginState::Ready));
+    let here = HostId("server".into());
+    let (on_team, account) = started_on(&h, "w1").await;
+    assert_eq!(account, team());
+
+    seen(
+        &h,
+        &on_team,
+        &here,
+        "opus",
+        text_only(RateLimitKind::Session),
+    );
+    let (on_default, account) = started_on(&h, "w2").await;
+    assert_eq!(account, None);
+    // 戻る時刻が分からないので、30分後に試す。
+    h.advance(1_799);
+    assert_eq!(ran_on(&h, "w3").await, None);
+
+    // 既定のログインで通っても、team の枠は戻らない。
+    seen(&h, &on_default, &here, "opus", LimitSignal::Allowed);
+    assert_eq!(ran_on(&h, "w4").await, None);
+    seen(&h, &on_team, &here, "opus", LimitSignal::Allowed);
+    assert_eq!(ran_on(&h, "w5").await, team());
+
+    // 会話用と bot のセッションの枠切れは、既定のログインの分になる。
+    limit_for(&h, Some("team"), RateLimitKind::Session, 3_600);
+    let chat = h.start(SessionRole::Chat, "chat").await.session.id;
+    // 別の端末の既定のログインは、別のアカウントかもしれない。
+    let other = HostId("macbook".into());
+    seen(&h, &chat, &other, "opus", text_only(RateLimitKind::Weekly));
+    assert_eq!(ran_on(&h, "w6").await, None);
+    seen(&h, &chat, &here, "opus", text_only(RateLimitKind::Weekly));
+    let refused = error(
+        h.post("/v2/sessions", &work_request("w7")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(
+        refused.message.contains("default：利用枠が切れている"),
+        "{}",
+        refused.message
+    );
 }

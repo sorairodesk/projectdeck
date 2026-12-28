@@ -984,6 +984,10 @@ impl Service {
 
     /// 定期の見回り（1分ごと）：見直しを起こし、確認済みの増加を知らせる。掲示板がなければ何もしない。
     pub fn cloud_board_tick(&self) {
+        // bot 一時停止（#773）：停止中は、統括 bot への新規の知らせ・起動をしない。
+        if !self.bot_running() {
+            return;
+        }
         let Some(access) = self.cloud.get() else {
             return;
         };

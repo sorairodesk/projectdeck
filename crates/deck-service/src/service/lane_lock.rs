@@ -238,7 +238,7 @@ impl Service {
             "lanes": track.lanes,
             "holders": blockers,
             "message": format!(
-                "区画 {} がほかの Track で使われているので、まだ始めていない。持っている Track が Done の列に入るかしまわれたら、この指示で自動で始める（モデルと推論の強さは企画の設定か既定になる）",
+                "区画 {} がほかの Track で使われているので、まだ始めていない。持っている Track が Done の列に入るかしまわれたら、この指示で自動で始める（モデル・推論の強さ・ホストは企画の設定か既定になる）",
                 busy.join("、")
             ),
         })))
@@ -452,6 +452,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         });
         assert!(holders(&chat).is_empty());
     }

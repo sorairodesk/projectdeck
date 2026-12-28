@@ -8,11 +8,11 @@ use std::hash::{BuildHasher, RandomState};
 
 use crate::check_model;
 use deck_api::*;
-use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState, TrackRecord};
+use deck_store::{BoardMove, DeckStore, IdempotentResponse, StoreWrite, StoredState, TrackRecord};
 
 use super::{
     Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
-    lock, not_found, stall_watch::LEFT_NOTICE_SECS, stored_project, track_order,
+    lock, measurement, not_found, stall_watch::LEFT_NOTICE_SECS, stored_project, track_order,
 };
 
 mod done;
@@ -20,9 +20,12 @@ mod progress;
 mod triage;
 
 pub(super) use done::finish_tracks;
-pub(in crate::service) use done::mark_manual_move;
+pub(in crate::service) use done::{kept_open, mark_manual_move};
 pub(super) use progress::ProgressMemory;
 pub(in crate::service) use progress::column_name;
+pub(in crate::service) use progress::{
+    AUTHOR as MILESTONE_AUTHOR, THREAD_PREFIX as MILESTONE_THREAD_PREFIX,
+};
 
 /// `sort_key` で、更新の新しい順に並べるために時刻を引く値。12桁の秒に収まる最大値。
 const SORT_TIME_MAX: i64 = 999_999_999_999;
@@ -97,12 +100,30 @@ impl Service {
         })
     }
 
-    /// Track の出所（#319、`GET /v2/track-provenance`）：作った人と採用の記録。しまった Track も読める。
-    pub fn track_provenance(&self, id: &TrackId) -> Result<TrackProvenance, ApiError> {
+    /// Track の出所（`GET /v2/track-provenance`）：作った人と採用の記録（#319）と、作業セッションの起動の
+    /// 記録（#225）。しまった Track は、ない Track と同じ扱い。
+    pub fn track_provenance(&self, id: &TrackId) -> Result<TrackProvenanceDetail, ApiError> {
         let inner = lock(&self.inner);
-        let state = inner.store.state()?;
-        stored_track(&state, id)?;
-        Ok(inner.store.track_provenance(id)?)
+        let state = self.provenance_state(&inner)?;
+        provenance_detail(&*inner.store, &state, stored_track(&state, id)?)
+    }
+
+    /// PR につながる Track の出所（#225、`GET /v2/pr-provenance`）。
+    pub fn pr_provenance(&self, pr: GitHubItem) -> Result<PrProvenance, ApiError> {
+        let inner = lock(&self.inner);
+        let state = self.provenance_state(&inner)?;
+        let tracks = tracks_with_pr(&state, &pr)
+            .map(|track| provenance_detail(&*inner.store, &state, track))
+            .collect::<Result<_, _>>()?;
+        Ok(PrProvenance { pr, tracks })
+    }
+
+    /// 出さないセッションを除いた状態。
+    fn provenance_state(&self, inner: &Inner) -> Result<StoredState, ApiError> {
+        let mut state = inner.store.state()?;
+        let hidden = self.hidden_ids(&state);
+        state.sessions.retain(|s| !hidden.contains(&s.id));
+        Ok(state)
     }
 
     pub fn update_track(
@@ -546,17 +567,72 @@ pub(super) fn stored_track<'a>(
         .ok_or_else(|| not_found(format!("Track {id}")))
 }
 
+/// PR につながる Track：PR をつないだものと、PR が今対応している作業の Issue をつないだもの。PR の link は
+/// 1つの Track にしか付かないので、1つの PR が2つの Issue を閉じるときや、PR を手で別の Track に
+/// つないだときは、Issue の側から見つかるものと合わせて2つ以上になる。
+fn tracks_with_pr<'a>(
+    state: &'a StoredState,
+    pr: &'a GitHubItem,
+) -> impl Iterator<Item = &'a Track> {
+    let issues: HashSet<GitHubItem> = state
+        .works
+        .iter()
+        .filter(|work| pr_of(work).as_ref() == Some(pr))
+        .map(issue_of)
+        .collect();
+    state.tracks.iter().filter(move |track| {
+        track.links.iter().any(|link| match &link.item {
+            TrackItem::Pr(item) => item == pr,
+            TrackItem::Issue(item) => issues.contains(item),
+            TrackItem::Doc(_) => false,
+        })
+    })
+}
+
+/// Track の出所に、カードに出る作業セッションの起動の記録を足す（#225）。起動の記録を読めないときは、
+/// 「記録なし」と取り違えないよう失敗にする。
+fn provenance_detail(
+    store: &dyn DeckStore,
+    state: &StoredState,
+    track: &Track,
+) -> Result<TrackProvenanceDetail, ApiError> {
+    let mut cards = card_sessions(track, state);
+    cards.sort_by(|a, b| {
+        (a.started_at.is_none(), a.started_at, &a.session.0).cmp(&(
+            b.started_at.is_none(),
+            b.started_at,
+            &b.session.0,
+        ))
+    });
+    let sessions = cards
+        .into_iter()
+        .map(|card| {
+            let last_model = state
+                .sessions
+                .iter()
+                .find(|session| session.id == card.session)
+                .and_then(|session| session.model.clone());
+            Ok(SessionProvenance {
+                launches: store.launch_stamps(&card.session)?,
+                session: card.session,
+                started_at: card.started_at,
+                last_model,
+            })
+        })
+        .collect::<Result<_, ApiError>>()?;
+    Ok(TrackProvenanceDetail {
+        provenance: store.track_provenance(&track.id)?,
+        sessions,
+    })
+}
+
 fn new_track_id(now: Timestamp) -> TrackId {
     let random = RandomState::new().hash_one(now.unix_secs());
     TrackId(format!("tr{:x}-{random:016x}", now.unix_secs()))
 }
 
 fn github_items(track: &Track) -> Vec<GitHubItem> {
-    track
-        .links
-        .iter()
-        .filter_map(|link| link.item.github().cloned())
-        .collect()
+    links_of(track).cloned().collect()
 }
 
 /// 見送りのラベルが付いた作業か（#163）。
@@ -579,6 +655,66 @@ fn pr_of(work: &WorkSummary) -> Option<GitHubItem> {
         work.work.repo.clone(),
         IssueNumber(pr.number),
     ))
+}
+
+/// `work` が `item` の Issue の作業か。企画の全部の Track と作業を見比べる所で使うので、先に番号だけを比べる
+/// （[`GitHubItem`] を作ると、名前の写しを毎回作る）。
+pub(super) fn is_issue(work: &WorkRef, item: &GitHubItem) -> bool {
+    work.issue == item.number() && GitHubItem::new(work.repo.clone(), work.issue) == *item
+}
+
+/// 作業を Issue と PR から引く表。Track 1つごとに全部の作業を見ると、件数の2乗で重くなる（#2451）。
+/// 引いた作業は、一覧の順に並べる。
+pub(super) struct WorkIndex<'a> {
+    works: &'a [WorkSummary],
+    issues: HashMap<GitHubItem, Vec<usize>>,
+    prs: HashMap<GitHubItem, Vec<usize>>,
+}
+
+impl<'a> WorkIndex<'a> {
+    pub(super) fn of(works: &'a [WorkSummary]) -> Self {
+        let mut index = Self {
+            works,
+            issues: HashMap::with_capacity(works.len()),
+            prs: HashMap::new(),
+        };
+        for (at, work) in works.iter().enumerate() {
+            index.issues.entry(issue_of(work)).or_default().push(at);
+            if let Some(pr) = pr_of(work) {
+                index.prs.entry(pr).or_default().push(at);
+            }
+        }
+        index
+    }
+
+    /// `item` の Issue の作業。
+    fn issue(&self, item: &GitHubItem) -> impl Iterator<Item = &'a WorkSummary> {
+        let found = self.issues.get(item).into_iter().flatten();
+        found.map(|at| &self.works[*at])
+    }
+
+    /// Track につないだ PR を持つ作業。
+    fn with_prs(&self, track: &Track) -> Vec<&'a WorkSummary> {
+        let found = links_of(track).filter_map(|item| self.prs.get(item));
+        self.pick(found.flatten().copied().collect())
+    }
+
+    /// Track につないだ Issue の作業と、つないだ PR を持つ作業。
+    fn of_track(&self, track: &Track) -> Vec<&'a WorkSummary> {
+        let found = links_of(track).flat_map(|item| [self.issues.get(item), self.prs.get(item)]);
+        self.pick(found.flatten().flatten().copied().collect())
+    }
+
+    fn pick(&self, mut found: Vec<usize>) -> Vec<&'a WorkSummary> {
+        found.sort_unstable();
+        found.dedup();
+        found.into_iter().map(|at| &self.works[at]).collect()
+    }
+}
+
+/// Track につないだ Issue と PR。
+fn links_of(track: &Track) -> impl Iterator<Item = &GitHubItem> {
+    track.links.iter().filter_map(|link| link.item.github())
 }
 
 /// 取得した作業から、記録する Track の変更を作る。`works` は今回の取得、`state` は取得の前の保存。
@@ -604,10 +740,12 @@ pub(super) fn tracks_from_works(
         }
     }
     let mut changed: Vec<usize> = Vec::new();
+    let stored: HashMap<&WorkRef, &WorkSummary> =
+        state.works.iter().map(|work| (&work.work, work)).collect();
 
     for work in works {
         let Some(pr) = pr_of(work) else { continue };
-        let before = state.works.iter().find(|w| w.work == work.work);
+        let before = stored.get(&work.work).copied();
         if before.and_then(pr_of).as_ref() == Some(&pr) || holders.contains_key(&pr) {
             continue;
         }
@@ -643,10 +781,8 @@ pub(super) fn tracks_from_works(
         // 戻さない）。取得が見送りの前に読んだ古い値でも戻さないよう、Issue の更新時刻が記録より新しく
         // ない取得では記録の作業も見る（ラベルを外すと更新時刻が進む）。
         if declined(work)
-            || state.works.iter().any(|stored| {
-                stored.work == work.work
-                    && declined(stored)
-                    && !newer(work.updated_at, stored.updated_at)
+            || stored.get(&work.work).is_some_and(|stored| {
+                declined(stored) && !newer(work.updated_at, stored.updated_at)
             })
         {
             continue;
@@ -717,9 +853,7 @@ pub(super) fn track_session_ids<'a>(
         .iter()
         .filter(|binding| match &binding.target {
             BindingTarget::Track(id) => id == &track.id,
-            BindingTarget::Work(work) => {
-                issues.contains(&GitHubItem::new(work.repo.clone(), work.issue))
-            }
+            BindingTarget::Work(work) => issues.iter().any(|issue| is_issue(work, issue)),
             BindingTarget::Project(_) => false,
         })
         .map(|binding| &binding.session)
@@ -741,11 +875,12 @@ pub(super) fn track_cards(
     from_body: &HashMap<GitHubItem, Vec<String>>,
 ) -> Vec<TrackCard> {
     let holders = lane_lock::holders(state);
+    let works = WorkIndex::of(&state.works);
     let mut cards: Vec<TrackCard> = state
         .tracks
         .iter()
         .map(|track| {
-            let card = track_card(track, state, &holders, now, queueable, cloud, moved);
+            let card = track_card(track, state, &works, &holders, now, queueable, cloud, moved);
             // 一覧は見張りの回ごとにしか変わらないので、その後に動いたセッションがあれば赤くしない。
             let moved_lately = track_session_ids(track, &state.bindings)
                 .into_iter()
@@ -779,9 +914,11 @@ fn mark_left(mut card: TrackCard, track: &Track, left: bool) -> TrackCard {
 /// 取り残しの Track の札。
 const LEFT_BADGE: &str = "作業中だが、作業が動いていない";
 
+#[allow(clippy::too_many_arguments)]
 fn track_card(
     track: &Track,
     state: &StoredState,
+    works: &WorkIndex<'_>,
     holders: &lane_lock::Holders<'_>,
     now: Timestamp,
     queueable: &dyn Fn(&ProjectId, &GitHubItem) -> bool,
@@ -795,8 +932,7 @@ fn track_card(
             .any(|link| link.item.github() == Some(wanted))
     };
     let issues = linked_issues(track);
-    let on_issue =
-        |work: &WorkRef| issues.contains(&GitHubItem::new(work.repo.clone(), work.issue));
+    let on_issue = |work: &WorkRef| issues.iter().any(|issue| is_issue(work, issue));
     let session_ids = track_session_ids(track, &state.bindings);
     let sessions: Vec<&AgentSession> = state
         .sessions
@@ -815,7 +951,7 @@ fn track_card(
     // 観測できていても、状態や発言が長く変わらなければ「動きがない」として出す。
     let moved_at = picked().filter_map(|session| moved(&session.id)).max();
 
-    let open_attention = state
+    let mine: Vec<&AttentionItem> = state
         .open_attention
         .iter()
         .filter(|item| {
@@ -825,19 +961,22 @@ fn track_card(
                     .as_ref()
                     .is_some_and(|id| session_ids.contains(id))
         })
-        .count() as u32;
+        .collect();
+    let open_attention = mine.len() as u32;
 
-    let pr = linked_pr(track, &state.works).cloned();
+    let pr = pick_pr(works.with_prs(track).into_iter()).cloned();
 
-    let updated = state
-        .works
-        .iter()
-        .filter(|work| linked(&issue_of(work)))
+    let updated = links_of(track)
+        .flat_map(|item| works.issue(item))
         .filter_map(|work| work.updated_at)
         .fold(track.updated_at, Timestamp::max);
 
     let freshness = Freshness::classify(observed_at, now);
-    let waiting = open_attention > 0;
+    // 計測の結果を採るかの問い（#205）は、答えなくても作業が進むので、作業が待っているとは言わない
+    // （止まりの見張りと同じ）。待ちの色にすると、取り残しの赤い札が隠れる。件数と並びには入れたままにする。
+    let waiting = mine
+        .iter()
+        .any(|item| !measurement::is_measurement_ask(&item.id));
     // 作業中の列なのに、動いているセッションがない（紐づくセッションがない、またはすべて終わった・失敗した）。
     // クラウドで動かす Track（Deck のセッションを持たない）と、PR が merge・close で済んだ Track は除く。
     let work_done = pr
@@ -863,8 +1002,8 @@ fn track_card(
         .filter(|item| queueable(&track.project, item));
     // キューに入る前なら、独立レビューと bot の判断のようすを出す（キューに入れるボタンは残す）。
     let queue = queue.or_else(|| super::merge_queue::review_badge(&state.pr_reviews, linked));
-    let proposed_by = proposer(track, &state.works);
-    let issues = card_issues(track, &state.works);
+    let proposed_by = proposer(track, works);
+    let issues = card_issues(track, works);
     let display = CardDisplay {
         tags: card_tags(&track.tags, track.column, proposed_by.is_some()),
         issue: issues.first().cloned(),
@@ -879,7 +1018,7 @@ fn track_card(
         planned_lanes: Vec::new(),
         lane_overlaps: Vec::new(),
         proposed_by,
-        idea: card_idea(track, &state.works, now),
+        idea: card_idea(track, works, now),
     };
 
     TrackCard {
@@ -899,23 +1038,25 @@ fn track_card(
 
 /// つないだ PR のうち、開いているものか、いちばん新しいもの。PR の状態は作業の一覧が持つ分だけ
 /// 分かる。どの作業にも出ない PR は選べない。
+///
+/// 1つの Track だけを見るときに使う。たくさんの Track を見る所は [`WorkIndex`] で引く。
 pub(super) fn linked_pr<'a>(track: &Track, works: &'a [WorkSummary]) -> Option<&'a PrRef> {
-    let linked = |wanted: &GitHubItem| {
-        track
-            .links
-            .iter()
-            .any(|link| link.item.github() == Some(wanted))
+    let linked = |work: &&WorkSummary| {
+        let pr = work.pr.as_ref()?;
+        let mut same = links_of(track).filter(|item| item.number().0 == pr.number);
+        same.find(|item| pr_of(work).as_ref() == Some(*item))
     };
-    works
-        .iter()
-        .filter(|work| pr_of(work).is_some_and(|pr| linked(&pr)))
-        .filter_map(|work| work.pr.as_ref())
-        .max_by_key(|pr| {
-            (
-                matches!(pr.state, PrState::Open | PrState::Draft),
-                pr.number,
-            )
-        })
+    pick_pr(works.iter().filter(|work| linked(work).is_some()))
+}
+
+/// 開いているものか、いちばん新しいもの。
+fn pick_pr<'a>(works: impl Iterator<Item = &'a WorkSummary>) -> Option<&'a PrRef> {
+    works.filter_map(|work| work.pr.as_ref()).max_by_key(|pr| {
+        (
+            matches!(pr.state, PrState::Open | PrState::Draft),
+            pr.number,
+        )
+    })
 }
 
 /// カードのタグ（3つまで）。カードのある列と同じ状態を表すタグは、列を見れば分かるので省く。
@@ -947,14 +1088,14 @@ fn proposer_of_label(label: &str) -> Option<&'static str> {
 }
 
 /// Track の提案のエージェント。つないだ Issue のラベルを、つないだ順に見て最初に見つかったもの。
-fn proposer(track: &Track, works: &[WorkSummary]) -> Option<String> {
+fn proposer(track: &Track, works: &WorkIndex<'_>) -> Option<String> {
     track.links.iter().find_map(|link| {
         let TrackItem::Issue(item) = &link.item else {
             return None;
         };
         works
-            .iter()
-            .filter(|w| w.work.project == track.project && issue_of(w) == *item)
+            .issue(item)
+            .filter(|w| w.work.project == track.project)
             .flat_map(|w| w.tags.iter())
             .find_map(|tag| proposer_of_label(&tag.0))
             .map(str::to_owned)
@@ -967,15 +1108,19 @@ fn proposer(track: &Track, works: &[WorkSummary]) -> Option<String> {
 /// 記録と同じなら、コメントも変わっていないので、記録の精査を使う。これで、読めなかっただけで記録を
 /// 消さない。GitHub の列が Idea でない作業はコメントを読まないので、更新時刻によらず記録を使う。
 pub(super) fn keep_known_triage(known: &[WorkSummary], works: &mut [WorkSummary]) {
+    let known: HashMap<&WorkRef, &WorkSummary> = known
+        .iter()
+        .filter(|stored| stored.triage.is_some())
+        .map(|stored| (&stored.work, stored))
+        .collect();
     for work in works.iter_mut().filter(|work| work.triage.is_none()) {
         // 取得元がコメントを読むのは GitHub の列が Idea の作業だけ。Deck の Track が Idea でも、看板の
         // Status がずれている作業ではコメントを読まないので、記録を残す（カードに出すかは Track の列で決める）。
         let unread = work.column != Column::Idea;
-        if let Some(stored) = known.iter().find(|stored| {
-            stored.work == work.work
-                && (unread || stored.updated_at == work.updated_at)
-                && stored.triage.is_some()
-        }) {
+        if let Some(stored) = known
+            .get(&work.work)
+            .filter(|stored| unread || stored.updated_at == work.updated_at)
+        {
             work.triage = stored.triage.clone();
         }
     }
@@ -983,7 +1128,7 @@ pub(super) fn keep_known_triage(known: &[WorkSummary], works: &mut [WorkSummary]
 
 /// Idea の Track のカードに出す精査と保留（#163）。つないだ Issue のうち、いちばん新しい精査と、
 /// `now` の時点で続いている、いちばん新しい保留。Idea の列でない Track と、どちらもない Track では `None`。
-fn card_idea(track: &Track, works: &[WorkSummary], now: Timestamp) -> Option<CardIdea> {
+pub(super) fn card_idea(track: &Track, works: &WorkIndex<'_>, now: Timestamp) -> Option<CardIdea> {
     if track.column != Column::Idea {
         return None;
     }
@@ -994,11 +1139,8 @@ fn card_idea(track: &Track, works: &[WorkSummary], now: Timestamp) -> Option<Car
             TrackItem::Issue(item) => Some(item),
             _ => None,
         })
-        .flat_map(|item| {
-            works
-                .iter()
-                .filter(move |w| w.work.project == track.project && issue_of(w) == *item)
-        })
+        .flat_map(|item| works.issue(item))
+        .filter(|w| w.work.project == track.project)
         .filter_map(|w| w.triage.as_ref())
         .collect();
     let recommend = triages
@@ -1041,7 +1183,7 @@ fn github_url(item: &GitHubItem, kind: &str) -> String {
 
 /// つないだ最初の Issue と、開く先。
 /// つないだ Issue すべて（つないだ順）。
-fn card_issues(track: &Track, works: &[WorkSummary]) -> Vec<CardIssue> {
+fn card_issues(track: &Track, works: &WorkIndex<'_>) -> Vec<CardIssue> {
     track
         .links
         .iter()
@@ -1050,9 +1192,7 @@ fn card_issues(track: &Track, works: &[WorkSummary]) -> Vec<CardIssue> {
             TrackItem::Pr(_) | TrackItem::Doc(_) => None,
         })
         .map(|item| {
-            let work = works
-                .iter()
-                .find(|w| w.work.project == track.project && issue_of(w) == *item);
+            let work = works.issue(item).find(|w| w.work.project == track.project);
             CardIssue {
                 number: item.number(),
                 work: work.map(|w| w.work.clone()),
@@ -1071,9 +1211,7 @@ fn card_sessions(track: &Track, state: &StoredState) -> Vec<CardSession> {
     for binding in &state.bindings {
         let ours = match &binding.target {
             BindingTarget::Track(id) => id == &track.id,
-            BindingTarget::Work(work) => {
-                issues.contains(&GitHubItem::new(work.repo.clone(), work.issue))
-            }
+            BindingTarget::Work(work) => issues.iter().any(|issue| is_issue(work, issue)),
             BindingTarget::Project(_) => false,
         };
         if !ours {
@@ -1205,7 +1343,7 @@ fn agent_badge(
 
 /// 列の中の並び。判断待ちがあるもの、優先度の高い順、更新の新しい順。
 /// 優先度は 0 が最も高く、4 保留が最後。優先度のない Track は 保留のあと。
-fn sort_key(track: &Track, waiting: bool, updated: Timestamp) -> String {
+pub(super) fn sort_key(track: &Track, waiting: bool, updated: Timestamp) -> String {
     let priority = track.priority.map_or(5, |p| p.value());
     let age = SORT_TIME_MAX - updated.unix_secs().clamp(0, SORT_TIME_MAX);
     format!("{}{priority}{age:012}{}", u8::from(!waiting), track.id)
@@ -1280,7 +1418,82 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         }
+    }
+
+    /// 表から引いても、全部の作業を見比べたときと同じ作業が、同じ順に出る（#2451）。
+    #[test]
+    fn the_index_finds_the_same_works_as_a_full_scan() {
+        let mut works: Vec<WorkSummary> = (1..=6)
+            .map(|n| work(n, (n % 2 == 0).then_some(10 + n / 4)))
+            .collect();
+        // 名前の大文字・小文字だけが違う作業、別のリポジトリの同じ番号、別の企画の同じ Issue。
+        works[1].work.repo.owner = works[1].work.repo.owner.to_uppercase();
+        works[2].work.repo.name = "other".into();
+        works.push(work(1, Some(11)));
+        works[6].work.project = ProjectId("q".into());
+        works[5].pr.as_mut().unwrap().state = PrState::Merged;
+        let issue = |number| TrackLink {
+            item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(number))),
+            origin: LinkOrigin::Manual,
+        };
+        let pr = |number| pr_link(number, LinkOrigin::Auto);
+        let index = WorkIndex::of(&works);
+        let base = fetched(vec![work(1, None)]).tracks.remove(0);
+        for links in [
+            vec![],
+            vec![issue(1)],
+            vec![issue(3), issue(2)],
+            vec![pr(11), issue(1), pr(10)],
+            vec![pr(11), pr(11), issue(99), pr(99)],
+        ] {
+            let track = Track {
+                links,
+                ..base.clone()
+            };
+            let items = github_items(&track);
+            let has_pr = |w: &&WorkSummary| pr_of(w).is_some_and(|pr| items.contains(&pr));
+            let scanned = |keep: &dyn Fn(&&WorkSummary) -> bool| -> Vec<&WorkSummary> {
+                works.iter().filter(|w| keep(w)).collect()
+            };
+            assert_eq!(index.with_prs(&track), scanned(&has_pr));
+            let either = |w: &&WorkSummary| items.contains(&issue_of(w)) || has_pr(w);
+            assert_eq!(index.of_track(&track), scanned(&either));
+            for item in &items {
+                let same = |w: &&WorkSummary| issue_of(w) == *item;
+                assert_eq!(index.issue(item).collect::<Vec<_>>(), scanned(&same));
+                let named = |w: &&WorkSummary| is_issue(&w.work, item);
+                assert_eq!(scanned(&named), scanned(&same));
+            }
+            let picked = pick_pr(scanned(&has_pr).into_iter());
+            assert_eq!(linked_pr(&track, &works), picked);
+        }
+    }
+
+    /// 同じ Issue が別の企画の作業にもあるとき、カードには自分の企画の作業の値だけを出す。
+    #[test]
+    fn a_card_takes_nothing_from_the_same_issue_in_another_project() {
+        let track = fetched(vec![work(1, None)]).tracks.remove(0);
+        assert_eq!(track.column, Column::Idea);
+        let mut other = work(1, None);
+        other.work.project = ProjectId("q".into());
+        other.tags = vec![Tag("AIagent: Muse".into())];
+        other.triage = Some(IdeaTriage {
+            review: Some(IdeaReview {
+                recommend: IdeaRecommendation::Adopt,
+                text_markdown: String::new(),
+                by: None,
+                at: at(),
+                url: String::new(),
+            }),
+            hold: None,
+        });
+        let works = [other];
+        let index = WorkIndex::of(&works);
+        assert_eq!(proposer(&track, &index), None);
+        assert_eq!(card_idea(&track, &index, at()), None);
+        assert_eq!(card_issues(&track, &index)[0].work, None);
     }
 
     #[test]
@@ -1435,6 +1648,7 @@ mod tests {
             last_message_preview: None,
             started_at: None,
             restart_handling: None,
+            paused_for_update: None,
         };
         state.sessions = vec![
             session("working", SessionState::Working, 60),
@@ -1663,7 +1877,7 @@ mod tests {
             .track
             .clone();
         todo.column = Column::Todo;
-        assert_eq!(card_idea(&todo, &state.works, at()), None);
+        assert_eq!(card_idea(&todo, &WorkIndex::of(&state.works), at()), None);
     }
 
     #[test]
@@ -1733,9 +1947,9 @@ mod tests {
             lanes: vec![],
             model: None,
         };
-        let issue = card_issues(&track, &[work(1, None)]).remove(0);
+        let issue = card_issues(&track, &WorkIndex::of(&[work(1, None)])).remove(0);
         assert_eq!(issue.work, Some(work(1, None).work));
-        let issue = card_issues(&track, &[]).remove(0);
+        let issue = card_issues(&track, &WorkIndex::of(&[])).remove(0);
         assert_eq!(issue.work, None);
         assert_eq!(issue.url, "https://github.com/o/r/issues/1");
 
@@ -1755,7 +1969,7 @@ mod tests {
         assert_eq!(known.ci, Some(badge("CI 失敗", CardTone::Failed)));
 
         track.links.clear();
-        assert!(card_issues(&track, &[]).is_empty());
+        assert!(card_issues(&track, &WorkIndex::of(&[])).is_empty());
         assert_eq!(card_pr(&track, None), None);
     }
 
@@ -1844,6 +2058,70 @@ mod tests {
         assert_eq!(mark_left(shown.clone(), &track, false).display.agent, idle);
         track.column = Column::Preview;
         assert_eq!(mark_left(shown, &track, true).display.agent, idle);
+    }
+
+    /// 計測の結果を採るかの問いは、答えなくても作業が進むので、取り残しの赤い札を隠さない（#971）。
+    #[test]
+    fn a_measurement_ask_does_not_hide_that_the_track_is_left_behind() {
+        let mut state = fetched(vec![work(1, None)]);
+        state.tracks[0].column = Column::InProgress;
+        let mut stopped = agent("s", SessionState::Idle, Some(SessionRole::Work));
+        stopped.observed = Some(SessionObservation {
+            at: at(),
+            source: ObservationSource::StreamJson,
+        });
+        state.sessions = vec![stopped];
+        state.bindings = vec![WorkBinding {
+            target: BindingTarget::Track(state.tracks[0].id.clone()),
+            session: SessionId("s".into()),
+        }];
+        let agent_of = |id: &str| {
+            let mut state = state.clone();
+            state.open_attention = vec![AttentionItem {
+                id: AttentionId(id.into()),
+                kind: AttentionKind::Decision,
+                status: AttentionStatus::Open,
+                ask: "採りますか".into(),
+                options: vec![],
+                multi_select: false,
+                recommended: None,
+                work: Some(work(1, None).work),
+                session: None,
+                permission: None,
+                answer: None,
+                created_at: at(),
+                resolved_at: None,
+                deadline: None,
+                on_timeout: TimeoutDefault::Hold,
+                premise: None,
+                replaces: None,
+                resolution: None,
+                risk: None,
+                high_impact: None,
+                by_policy: None,
+                reversal: None,
+                display: None,
+            }];
+            let card = track_cards(
+                &state,
+                at(),
+                &|_, _| false,
+                &|_| false,
+                &|_| None,
+                &|_| true,
+                &HashMap::new(),
+            )
+            .remove(0);
+            // 件数と並びは変わらない。
+            assert_eq!(card.open_attention, 1);
+            assert!(card.sort_key.starts_with('0'));
+            card.display.agent
+        };
+        assert_eq!(
+            agent_of("measurement:track:0a:t"),
+            badge(LEFT_BADGE, CardTone::Failed)
+        );
+        assert_eq!(agent_of("dot-ask:project-p:1").tone, CardTone::Waiting);
     }
 
     #[test]

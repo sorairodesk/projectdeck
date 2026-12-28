@@ -4,13 +4,13 @@
 
 use deck_api::{AgentDefaults, ProjectId, TrackId};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::cards::{self, OrderEntry, OrderLine, OrderSetting};
 use crate::client;
 use crate::models;
 use crate::sync::Shared;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{Show, change_fn, click_fn, memo, spawn_local};
 
 fn names(lines: &[OrderLine]) -> String {
     lines
@@ -78,7 +78,7 @@ pub fn OrderPanel(
     let error = RwSignal::new(None::<String>);
     let choices = {
         let track = track.clone();
-        Memo::new(move |_| {
+        memo(move |_| {
             shared.snapshot.with(|s| {
                 s.as_ref()
                     .map(|s| cards::order_choices(s, &project, &track))
@@ -133,7 +133,7 @@ pub fn OrderPanel(
                                     type="checkbox"
                                     prop:checked=checked
                                     disabled=move || busy.get()
-                                    on:change=move |ev| {
+                                    on:change=change_fn(move |ev| {
                                         let on = event_target_checked(&ev);
                                         selected.update(|s| {
                                             s.retain(|x| x != &id);
@@ -141,7 +141,7 @@ pub fn OrderPanel(
                                                 s.push(id.clone());
                                             }
                                         });
-                                    }
+                                    })
                                 />
                                 {choice.label}
                             </label>
@@ -155,7 +155,7 @@ pub fn OrderPanel(
                     type="checkbox"
                     prop:checked=move || auto.get()
                     disabled=move || busy.get() || selected.with(Vec::is_empty)
-                    on:change=move |ev| auto.set(event_target_checked(&ev))
+                    on:change=change_fn(move |ev| auto.set(event_target_checked(&ev)))
                 />
                 "前の Track がすべて merge されたら、作業を自動で始める"
             </label>
@@ -166,7 +166,7 @@ pub fn OrderPanel(
                     placeholder="最初に送る指示（空なら Issue を実装して Draft PR を作る）"
                     aria-label="自動で始めるときの指示"
                     prop:value=move || instruction.get()
-                    on:input=move |ev| instruction.set(event_target_value(&ev))
+                    on:input=change_fn(move |ev| instruction.set(event_target_value(&ev)))
                 ></textarea>
             </Show>
             <div class="actions">
@@ -175,7 +175,7 @@ pub fn OrderPanel(
                     class="primary"
                     data-ui="track-order-save"
                     disabled=move || busy.get()
-                    on:click=save
+                    on:click=click_fn(save)
                 >
                     "保存"
                 </button>
@@ -273,7 +273,7 @@ pub fn TrackModelPanel(
                             aria-label="この Track の作業のモデル"
                             data-ui="track-model-select"
                             disabled=move || busy.get()
-                            on:change=choose
+                            on:change=change_fn(choose)
                         >
                             <option value="" selected=selected.is_none()>
                                 "継承（企画の設定か既定）"
@@ -304,7 +304,7 @@ pub fn TrackModelPanel(
                                     type="button"
                                     data-ui="model-suggestion-apply"
                                     disabled=move || busy.get()
-                                    on:click=move |_| save(Some(model.clone()))
+                                    on:click=click_fn(move |_| save(Some(model.clone())))
                                 >
                                     "この提案にする"
                                 </button>

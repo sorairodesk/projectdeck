@@ -412,7 +412,7 @@ impl RunOutcomes {
 }
 
 /// ファイルが空か、改行で終わっているか。
-fn ends_with_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
+pub(super) fn ends_with_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let len = file.metadata()?.len();
     if len == 0 {

@@ -33,7 +33,7 @@ fn stop_ends_running_command_run_through_an_account() {
     // 止めたあとは起動もしない。
     let refused = runner.run("sh", &["-c", "exit 0"]);
     assert!(
-        matches!(refused, Err(SourceError::Failed(_))),
+        matches!(refused, Err(SourceError::Unavailable(_))),
         "{refused:?}"
     );
 }

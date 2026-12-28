@@ -5,13 +5,13 @@
 
 use deck_api::{ProjectId, TimelineEntry};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
 use crate::route;
 use crate::sync::Shared;
 use crate::timeline::Timeline;
 use crate::view::parts::{Notice, NoticeKind};
+use crate::view::small::{For, Show, click_fn, effect, memo, spawn_local};
 use crate::view::time::local_time;
 use crate::view::weekly_review::WeeklyReviewView;
 
@@ -24,8 +24,8 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
     let loaded = RwSignal::new(0_u32);
     let loading_first = RwSignal::new(false);
     let loading_older = RwSignal::new(false);
-    let generation = Memo::new(move |_| live.with(|live| live.generation));
-    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    let generation = memo(move |_| live.with(|live| live.generation));
+    let saver = memo(move |_| shared.mode.get().mode.is_saver());
     // 「週の振り返り」を見ているか（#230）。出来事の並びは見えない間も最新に保つ。
     let weekly = RwSignal::new(false);
 
@@ -85,7 +85,7 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
         });
     };
 
-    Effect::new(move |_| {
+    effect(move |_| {
         let current = generation.get();
         let saver = saver.get();
         if current == 0 || current == loaded.get_untracked() {
@@ -96,7 +96,7 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
         }
         load_first();
     });
-    Effect::new(move |_| {
+    effect(move |_| {
         live.with(|live| {
             list.update(|list| {
                 if let Some(list) = list {
@@ -118,7 +118,7 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
                 class="tab"
                 class:on=move || !weekly.get()
                 aria-pressed=move || (!weekly.get()).to_string()
-                on:click=move |_| weekly.set(false)
+                on:click=click_fn(move |_| weekly.set(false))
             >
                 "出来事"
             </button>
@@ -127,7 +127,7 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
                 class="tab"
                 class:on=move || weekly.get()
                 aria-pressed=move || weekly.get().to_string()
-                on:click=move |_| weekly.set(true)
+                on:click=click_fn(move |_| weekly.set(true))
             >
                 "週の振り返り"
             </button>
@@ -147,7 +147,7 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
         </Show>
         <Show when=move || (behind() && saver.get()) || error.with(Option::is_some)>
             <div class="actions">
-                <button type="button" on:click=move |_| load_first() disabled=move || loading_first.get()>
+                <button type="button" on:click=click_fn(move |_| load_first()) disabled=move || loading_first.get()>
                     "読み直す"
                 </button>
             </div>
@@ -168,7 +168,7 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
         </ul>
         <Show when=move || list.with(|list| list.as_ref().is_some_and(Timeline::has_more))>
             <div class="actions">
-                <button type="button" on:click=move |_| load_older() disabled=move || loading_older.get()>
+                <button type="button" on:click=click_fn(move |_| load_older()) disabled=move || loading_older.get()>
                     "さらに前を読み込む"
                 </button>
             </div>

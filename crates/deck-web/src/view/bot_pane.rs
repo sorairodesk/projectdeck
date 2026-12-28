@@ -18,6 +18,7 @@ use crate::view::dot_channel::DotChannel;
 use crate::view::icons::{close_icon, expand_icon};
 use crate::view::load::{Loaded, load};
 use crate::view::session::PaneScroll;
+use crate::view::small::{click_fn, effect, memo};
 use crate::view::thread_list::ThreadList;
 use crate::view::unread::{self as reads, NewDot};
 
@@ -40,7 +41,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
     provide_context(reads::PaneShown(Signal::derive(move || {
         open.try_get().unwrap_or(false)
     })));
-    let bot_new = Memo::new({
+    let bot_new = memo({
         let project = project.clone();
         move |_| {
             shared
@@ -48,7 +49,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
                 .with(|s| s.as_ref().is_some_and(|s| reads::bot_has_new(s, &project)))
         }
     });
-    let name = Memo::new({
+    let name = memo({
         let project = project.clone();
         move |_| {
             shared.snapshot.with(|s| {
@@ -73,7 +74,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
                 aria-selected=move || on().to_string()
                 data-ui="bot-tab"
                 data-ui-key=key
-                on:click=move |_| tab.set(target)
+                on:click=click_fn(move |_| tab.set(target))
             >
                 {label}
                 {mark}
@@ -109,7 +110,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
                     class="icon-button bot-close"
                     title="閉じる"
                     aria-label="bot の欄を閉じる"
-                    on:click=move |_| open.set(false)
+                    on:click=click_fn(move |_| open.set(false))
                 >
                     {close_icon()}
                 </button>
@@ -131,7 +132,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
 /// 欄は画面の上に貼り付く（sticky）が、ページを下へ送るまでは看板の見出しや知らせの下から始まる。
 /// 高さを画面の高さで決めると、その分だけ下が画面の外に出て、送るボタンが切れる（#372）。
 /// そこで欄の上の端の位置を測って `--pane-top` に入れ、高さは CSS でその残りにする。
-/// ページを送ったとき、画面の大きさが変わったとき、上の知らせが出入りしてページの高さが
+/// ページを送ったとき、画面の大きさが変わったとき、上の知らせが出入りしてページの高さか並べた枠の大きさが
 /// 変わったときに測り直す。値が変わらないときは書かない（貼り付いたあとは測るだけで済む）。
 fn fit_to_view(aside: NodeRef<Aside>) {
     let last = StoredValue::new(None::<i32>);
@@ -149,15 +150,11 @@ fn fit_to_view(aside: NodeRef<Aside>) {
         last.try_set_value(Some(top));
         let _ = node.style().set_property("--pane-top", &format!("{top}px"));
     };
-    Effect::new(move |_| {
-        if aside.get().is_some() {
-            request_animation_frame(measure);
-        }
-    });
     let on_scroll = window_event_listener(leptos::ev::scroll, move |_| measure());
     let on_resize = window_event_listener(leptos::ev::resize, move |_| measure());
-    // ページの高さが変わったとき（上の知らせが出入りした）。見張りの中で測ると次の知らせが
-    // 回ってきて警告が出るので、測るのは次の描画の前にする。
+    // ページの高さか、並べた枠の大きさが変わったとき（上の知らせが出入りした、UI pick の欄を開け閉めした）。
+    // 中身が画面より短いページは高さが変わらないので、枠も見る（枠は本文の残りまで伸びる。200-board-layout.css）。
+    // 見張りの中で測ると次の知らせが回ってきて警告が出るので、測るのは次の描画の前にする。
     let on_change = Closure::<dyn FnMut()>::new(move || request_animation_frame(measure));
     let observer = ResizeObserver::new(on_change.as_ref().unchecked_ref()).ok();
     if let (Some(observer), Some(body)) = (
@@ -169,6 +166,17 @@ fn fit_to_view(aside: NodeRef<Aside>) {
         observer.observe(&body);
     }
     let watch = StoredValue::new_local(observer.map(|observer| (observer, on_change)));
+    effect(move |_| {
+        let Some(node) = aside.get() else {
+            return;
+        };
+        request_animation_frame(measure);
+        watch.try_with_value(|watch| {
+            if let (Some((observer, _)), Some(split)) = (watch, node.parent_element()) {
+                observer.observe(&split);
+            }
+        });
+    });
     on_cleanup(move || {
         on_scroll.remove();
         on_resize.remove();
@@ -198,7 +206,7 @@ fn view_top(node: &HtmlElement) -> Option<f64> {
 fn BotChat(shared: Shared, project: ProjectId) -> impl IntoView {
     let coordinators: Loaded<CoordinatorList> = load(client::fetch_coordinators);
     let start = RwSignal::new(false);
-    let exists = Memo::new({
+    let exists = memo({
         let project = project.clone();
         move |_| {
             coordinators.data.with(|list| {
@@ -215,7 +223,7 @@ fn BotChat(shared: Shared, project: ProjectId) -> impl IntoView {
         (Some(false), false) => view! {
             <div class="bot-empty">
                 <p class="weak">"この企画の bot はまだいません。"</p>
-                <button type="button" class="primary" on:click=move |_| start.set(true)>
+                <button type="button" class="primary" on:click=click_fn(move |_| start.set(true))>
                     "bot と話し始める"
                 </button>
             </div>

@@ -173,6 +173,18 @@ impl IdeaStore {
             .map_err(io)
     }
 
+    /// [`IdeaStore::delete`] で消した Idea か。一覧にないだけ（置き場が空に見える、手で動かしたなど）では
+    /// 消したことにしない。
+    pub fn was_deleted(&self, id: &IdeaId) -> bool {
+        is_valid_id(id)
+            && matches!(self.get(id), Err(StoreError::NotFound))
+            && self
+                .dir
+                .join(DELETED_DIR)
+                .join(format!("{id}.md"))
+                .is_file()
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }

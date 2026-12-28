@@ -411,6 +411,7 @@ pub fn run_answer(command: &AnswerCommand) -> Result<AttentionItem, CliError> {
     let request = AnswerRequest {
         answer: build_answer(item, &command.answer)?,
         idempotency_key: IdempotencyKey(command.key.clone()),
+        approval: None,
     };
     let path = AttentionRoute::AnswerAttention
         .path()
@@ -712,6 +713,7 @@ mod tests {
                     edited_risk: None
                 }),
                 idempotency_key: IdempotencyKey("k".into()),
+                approval: None,
             }
         );
 

@@ -1,5 +1,6 @@
 //! Idea の保存、Issue の下書き、Issue 化。GitHub に書くのは Issue 化の処理（`promote_locked`）だけで、
-//! 呼ぶのは [`Service::promote_idea`] と、自動の設定の企画で下書きができたときの2つ。
+//! 呼ぶのは [`Service::promote_idea`]、自動の設定の企画で下書きができたとき、bot の道具
+//! （[`Service::dot_create_issue`]）の3つ。bot の道具の書き込みだけは、停止の台帳を通す（[`ByBot`]）。
 //!
 //! 下書きは保存した Idea を返したあとに別のスレッドで作る。AI の失敗や遅れは、Idea の保存に
 //! 影響しない。
@@ -15,8 +16,10 @@ use std::sync::Arc;
 
 use deck_agent::AgentError;
 use deck_api::*;
+use deck_sources::SourceError;
 use deck_store::{IdeaRecord, StoreError};
 
+use super::bot_control::{NotCreated, ToolSet, ToolTarget, is_pause_refusal};
 use super::{
     Service, api_error, check_target, conflict, internal, invalid, lock, not_found, upstream,
 };
@@ -24,10 +27,21 @@ use super::{
 /// Issue の題名の長さの上限（本文の1行目から取る）。
 const TITLE_CHARS: usize = 100;
 
+/// 停止か保護で、bot が看板の列に入れられなかったときの、画面の文。
+const COLUMN_HELD: &str = "Issue はできたが、bot が停止中かリポジトリが保護中なので、看板の Idea の列には入れていない。ここから続けるか、解けてから bot に頼み直す";
+
 const KEY_MAX_CHARS: usize = 200;
 
 /// 最初に作成を頼んだ時刻より前から Issue を探す幅。サーバーと GitHub の時計のずれを見込む。
 const SEARCH_MARGIN_SECS: i64 = 3600;
+
+/// bot の道具が頼んだ Issue 化。GitHub への書き込みは、bot の停止の台帳を通す（#1186）。
+struct ByBot<'a> {
+    /// できた Issue をあとで付ける Track。
+    track: Option<&'a TrackId>,
+    /// 道具が動き始めたときの、bot の世代。
+    permit: u64,
+}
 
 impl Service {
     pub fn ideas(&self) -> Result<IdeaList, ApiError> {
@@ -113,6 +127,7 @@ impl Service {
             StoreError::NotFound => not_found(format!("Idea {id}")),
             other => idea_error(other),
         })?;
+        self.close_measurement_asks_of(id);
         Ok(record.idea)
     }
 
@@ -273,12 +288,29 @@ impl Service {
         idea: Option<&IdeaId>,
         track: Option<&TrackId>,
     ) -> Result<Idea, ApiError> {
+        let permit = self.bot_generation();
         let content = check_issue_text(content)?;
         let _one_at_a_time = lock(&self.promotion);
         let id = match idea {
-            Some(id) => id.clone(),
+            Some(id) => {
+                let idea = self.idea_record(id)?.idea;
+                if idea.state != IdeaState::Promoted {
+                    // Issue ができていれば、残りはその Issue の列だけ。まだなら、頼まれた作成先に書く。
+                    let made = idea
+                        .target
+                        .filter(|_| idea.state == IdeaState::ColumnPending);
+                    let target = match made {
+                        Some(target) => target,
+                        None => self.issues.target(project, repo).map_err(invalid)?,
+                    };
+                    self.bot_tool_ready(&target.repo)?;
+                }
+                id.clone()
+            }
             None => {
                 let target = self.issues.target(project, repo).map_err(invalid)?;
+                // 書けないうちは、Idea も残さない。
+                self.bot_tool_ready(&target.repo)?;
                 let text: String = format!("{}\n\n{}", content.title, content.body)
                     .trim()
                     .chars()
@@ -301,24 +333,26 @@ impl Service {
             repo: repo.cloned(),
             content: Some(content),
         };
-        self.promote_locked(&id, request, track)
+        self.promote_locked(&id, request, Some(ByBot { track, permit }))
     }
 
-    /// 呼ぶ側が `promotion` のロックを持つ。`track` は、できた Issue をあとで付ける Track（bot の
-    /// `create_issue`）。渡さなければ、Issue のカードと一緒に Track も作る。
+    /// 呼ぶ側が `promotion` のロックを持つ。`bot` は、bot の道具が頼んだとき。その `track` がなければ、Issue の
+    /// カードと一緒に Track も作る。
     fn promote_locked(
         &self,
         id: &IdeaId,
         request: PromoteIdeaRequest,
-        track: Option<&TrackId>,
+        bot: Option<ByBot<'_>>,
     ) -> Result<Idea, ApiError> {
         let mut record = self.idea_record(id)?;
         match record.idea.state {
             IdeaState::Promoted => return Ok(record.idea),
             IdeaState::ColumnPending => {}
-            IdeaState::Saved | IdeaState::Creating => self.create_issue(&mut record, request)?,
+            IdeaState::Saved | IdeaState::Creating => {
+                self.create_issue(&mut record, request, bot.as_ref())?
+            }
         }
-        self.put_in_column(record, track)
+        self.put_in_column(record, bot.as_ref())
     }
 
     pub(super) fn idea_record(&self, id: &IdeaId) -> Result<IdeaRecord, ApiError> {
@@ -333,6 +367,7 @@ impl Service {
         &self,
         record: &mut IdeaRecord,
         request: PromoteIdeaRequest,
+        bot: Option<&ByBot<'_>>,
     ) -> Result<(), ApiError> {
         let marker = format!("<!-- project-deck-idea: {} -->", record.idea.id);
         // 前の作成の結果が分からなければ、そのときの作成先を先に確かめる。今回の要求や設定が
@@ -351,6 +386,22 @@ impl Service {
                 return self.save_issue(record, issue);
             }
         }
+        // bot が前に頼んだ作成の結果が分からない間は、bot からは作り直さない（二重にできる）。
+        if bot.is_some()
+            && let Some((repo, issue)) = self.bot_tool_issue_sent(&record.idea.id)?
+        {
+            // そのあとに利用者が別のリポジトリへ作ろうとしていても、できた Issue のほうに合わせる。
+            let known = record.idea.target.iter().map(|target| &target.project);
+            let target = known
+                .chain([&request.project])
+                .find_map(|project| self.issues.target(project, Some(&repo)).ok());
+            record.idea.target = Some(target.unwrap_or(IdeaTarget {
+                project: request.project,
+                repo,
+            }));
+            return self.save_issue(record, issue);
+        }
+        let before = record.clone();
         let target = self
             .issues
             .target(&request.project, request.repo.as_ref())
@@ -366,14 +417,37 @@ impl Service {
         record.issue_title = Some(title.clone());
         self.save_idea(record)?;
         let body = format!("{body}\n\n{marker}\n");
-        match self.issues.create_issue(&target.repo, &title, &body) {
-            Ok(issue) => self.save_issue(record, issue),
-            Err(error) => {
-                record.idea.error = Some(error.to_string());
-                self.save_idea(record)?;
-                Err(upstream(error))
+        let send = |body: &str| self.issues.create_issue(&target.repo, &title, body);
+        let created = match bot {
+            None => send(&body).map_err(NotCreated::Failed),
+            Some(bot) => {
+                self.bot_tool_create_issue(&record.idea.id, &target.repo, bot.permit, |mark| {
+                    send(&format!("{body}{mark}\n"))
+                })
             }
-        }
+        };
+        let (shown, error) = match created {
+            Ok(issue) => return self.save_issue(record, issue),
+            // 停止や保護で送っていないので、作成を始めなかったことにする。
+            Err(NotCreated::Held(error)) => {
+                *record = before;
+                self.save_idea(record)?;
+                return Err(error);
+            }
+            // 画面からの続きは、見つからなければ作り直すので、bot に返す文とは分ける。
+            Err(NotCreated::Failed(error)) => match (bot, &error) {
+                (Some(_), SourceError::Failed(why)) => (
+                    format!(
+                        "bot が頼んだ Issue ができたか分からない。GitHub で確かめてから続ける（続けると、できた Issue を探し、見つからなければ作り直す）: {why}"
+                    ),
+                    super::bot_control::issue_failed(error),
+                ),
+                _ => (error.to_string(), upstream(error)),
+            },
+        };
+        record.idea.error = Some(shown);
+        self.save_idea(record)?;
+        Err(error)
     }
 
     fn save_issue(&self, record: &mut IdeaRecord, issue: IdeaIssue) -> Result<(), ApiError> {
@@ -387,7 +461,7 @@ impl Service {
     fn put_in_column(
         &self,
         mut record: IdeaRecord,
-        track: Option<&TrackId>,
+        bot: Option<&ByBot<'_>>,
     ) -> Result<Idea, ApiError> {
         let (Some(target), Some(issue)) = (record.idea.target.clone(), record.idea.issue.clone())
         else {
@@ -396,17 +470,35 @@ impl Service {
                 "Idea のファイルに作成先か Issue がない",
             ));
         };
-        match self.issues.put_in_idea_column(&target.project, &issue.url) {
+        let item = GitHubItem::new(target.repo.clone(), issue.number);
+        let put = || self.issues.put_in_idea_column(&target.project, &item);
+        let put = match bot {
+            // 看板のない企画では何も送らないので、台帳を通さない（停止中も終えられる）。
+            Some(bot) if self.issues.has_board(&target.project) => {
+                let to = ToolTarget {
+                    repo: &target.repo,
+                    issue: issue.number,
+                    permit: bot.permit,
+                };
+                self.bot_tool_set(&to, ToolSet::IdeaColumn, put)
+            }
+            _ => put().map_err(upstream),
+        };
+        match put {
             Ok(()) => {
                 record.idea.state = IdeaState::Promoted;
                 record.idea.error = None;
             }
-            Err(error) => record.idea.error = Some(error.to_string()),
+            Err(error) if is_pause_refusal(&error.message) => {
+                record.idea.error = Some(COLUMN_HELD.into());
+            }
+            Err(error) => record.idea.error = Some(error.message),
         }
         self.save_idea(&record)?;
         // GitHub への反映は済んでいるので、カードを出せなくても失敗にしない（次の取得で出る）。
         if record.idea.state == IdeaState::Promoted
-            && let Err(error) = self.show_new_work(&record, target, issue.number, track)
+            && let Err(error) =
+                self.show_new_work(&record, target, issue.number, bot.and_then(|b| b.track))
         {
             eprintln!("deck-service: Idea の Issue をカードに出せない: {error:?}");
         }

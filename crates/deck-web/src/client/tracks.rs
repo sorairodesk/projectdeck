@@ -103,6 +103,13 @@ pub async fn fetch_time_use(project: &ProjectId) -> Result<deck_api::TimeUseRepo
     json_call("GET", &crate::cards::time_use_path(&project.0), None).await
 }
 
+/// 企画の Track の場所（`GET /v2/track-places?project=…`、#488）：worktree・ブランチ・PR。
+pub async fn fetch_track_places(
+    project: &ProjectId,
+) -> Result<deck_api::TrackPlacesList, ClientError> {
+    json_call("GET", &crate::cards::track_places_path(&project.0), None).await
+}
+
 /// 実績からの振り分けの提案（`GET /v2/model-suggestion?kind=…&project=…`、#247 の④）。企画を省けば
 /// 全部の企画の実績から。
 pub async fn fetch_model_suggestion(
@@ -121,15 +128,37 @@ pub async fn take_in_issue(
     number: u32,
     title: String,
 ) -> Result<Track, ClientError> {
+    let issue = TrackItem::Issue(GitHubItem::new(repo, IssueNumber(number)));
+    take_in(project, title, issue, new_key()).await
+}
+
+/// 外部 PR を Idea の Track にする（#319）。Track の題は bot が読むので、PR の題は使わない
+/// （[`crate::external_prs::track_title`]）。サービスは同じ PR の Track を断らないので、結果が分からずに押し直す
+/// ときも同じ `key` を渡す。
+pub async fn take_in_pr(
+    project: &ProjectId,
+    pr: GitHubItem,
+    key: IdempotencyKey,
+) -> Result<Track, ClientError> {
+    let title = crate::external_prs::track_title(&pr);
+    take_in(project, title, TrackItem::Pr(pr), key).await
+}
+
+async fn take_in(
+    project: &ProjectId,
+    title: String,
+    item: TrackItem,
+    idempotency_key: IdempotencyKey,
+) -> Result<Track, ClientError> {
     let body = json_text(&CreateTrackRequest {
         project: project.clone(),
         title,
         column: Column::Idea,
         priority: None,
         tags: Vec::new(),
-        links: vec![TrackItem::Issue(GitHubItem::new(repo, IssueNumber(number)))],
+        links: vec![item],
         model: None,
-        idempotency_key: new_key(),
+        idempotency_key,
     })?;
     json_call(
         "POST",

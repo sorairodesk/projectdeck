@@ -16,11 +16,15 @@
 //! ターンを止めたままにならない）。版を止めれば終わるので、保存先には残さない。
 
 use std::sync::atomic::Ordering;
+use std::sync::{MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
+use deck_agent::AgentRuntime;
 use deck_api::*;
-use deck_store::QueueTarget;
+use deck_store::{QueueTarget, QueuedRecord};
 use serde_json::{Value, json};
 
+use super::bot_send::queued;
 use super::{Service, conflict, invalid, lock};
 
 /// ドレインの API。`POST`（本文 `{"secs": 秒}`）で入れ、`DELETE` で解き、`GET` で今の様子を返す。
@@ -29,9 +33,17 @@ pub const DRAIN_PATH: &str = "/v2/drain";
 /// 1回のドレインの長さの上限（秒）。
 pub const DRAIN_MAX_SECS: u32 = 6 * 60 * 60;
 
+/// `GET /v2/drain` が、起動の処理などの終わりを待つ長さ。
+const STATUS_WAIT: Duration = Duration::from_secs(2);
+
 /// ドレインの間に新しいセッションを始めようとしたときの断りの文。
 pub(crate) const DRAINING: &str = "版の切り替えの準備中（ドレイン）なので、新しいセッションは始めない。\
      切り替えのあと（作業中のターンが終わって数秒）にやり直す。発言は順番待ちにためて、切り替えのあとに渡す";
+
+/// 版の切り替えの準備中なので断られただけか。切り替えたあとの版で始められる。
+pub(super) fn is_drain_refusal(message: &str) -> bool {
+    message.starts_with(DRAINING)
+}
 
 impl Service {
     /// ドレインの期限の中にいる。
@@ -54,23 +66,32 @@ impl Service {
         target: QueueTarget,
         text: &str,
     ) -> Result<SendOutcome, ApiError> {
+        let row = self.draining_row(target, text);
+        lock(&self.inner).store.put_queued_message(&row)?;
+        Ok(queued())
+    }
+
+    /// [`Self::hold_while_draining`] でためる行。保存はしない。
+    pub(crate) fn draining_row(&self, target: QueueTarget, text: &str) -> QueuedRecord {
         let now = self.clock.now();
         let key = IdempotencyKey(format!(
             "drain-{}-{}",
             now.unix_secs(),
             self.drain_held.fetch_add(1, Ordering::SeqCst)
         ));
-        self.enqueue_message(target, text, &key)
+        self.queue_row(target, text, &key)
     }
 
-    /// `POST /v2/drain`。今から `secs` 秒のドレインに入る（入っていれば期限を置き換える）。
-    pub fn start_drain(&self, secs: u32) -> Result<Value, ApiError> {
+    /// `POST /v2/drain`。今から `secs` 秒のドレインに入る（入っていれば期限を置き換える）。`pause` なら、動いている
+    /// 作業を操作の切れ目で一時停止する（`update_pause.rs`）。
+    pub fn start_drain(&self, secs: u32, pause: bool) -> Result<Value, ApiError> {
         if secs == 0 || secs > DRAIN_MAX_SECS {
             return Err(invalid(format!(
                 "secs は 1 から {DRAIN_MAX_SECS} までにする"
             )));
         }
         let until = self.clock.now().unix_secs() + i64::from(secs);
+        lock(&self.update_pause).begin(pause);
         self.drain_until.store(until, Ordering::SeqCst);
         eprintln!("deck-service: ドレインに入った（{secs} 秒まで。新しいターンを始めない）");
         self.drain_status()
@@ -86,7 +107,9 @@ impl Service {
         self.drain_status()
     }
 
-    /// `GET /v2/drain`。`busy` は、この版を止めると割り込まれるターンの途中のセッション。
+    /// `GET /v2/drain`。`busy` は、この版を止めると割り込まれるターンの途中のセッション。`blocking` は、そのうち
+    /// 一時停止のドレインで待つ数。起動の処理などで `runtime` のロックが空かなければ、`blocking` を `null` にする
+    /// （0件と取り違えない）。
     pub fn drain_status(&self) -> Result<Value, ApiError> {
         let draining = self.draining();
         let until = self.drain_until.load(Ordering::SeqCst);
@@ -96,6 +119,12 @@ impl Service {
             for target in inner.store.queue_targets()? {
                 held += inner.store.queued_messages(&target)?.len();
             }
+            held += inner
+                .store
+                .bot_messages()?
+                .iter()
+                .filter(|bot| bot.state == deck_store::BotMessageState::Waiting)
+                .count();
             (inner.store.state()?, held)
         };
         let busy: Vec<&SessionId> = state
@@ -104,12 +133,41 @@ impl Service {
             .filter(|s| matches!(s.ownership, Ownership::Owned(_)) && turn_running(s.state))
             .map(|s| &s.id)
             .collect();
-        Ok(json!({
+        let mut status = json!({
             "draining": draining,
             "until": (draining).then(|| Timestamp::from_unix_secs(until)).flatten(),
             "busy": busy,
             "queued_messages": held,
-        }))
+            // bot の停止中は、止めた作業を起こし直せないので、一時停止しない（#773）。
+            "can_pause": self.bot_running(),
+            "pausing": self.pausing(),
+            "blocking": null,
+        });
+        if let Some(mut runtime) = self.runtime_within(STATUS_WAIT) {
+            // 止まったばかりの作業を先に記録し、読む直前の様子で数える。
+            self.pump_locked(runtime.as_mut());
+            let state = lock(&self.inner).store.state()?;
+            let more = self.pause_status(runtime.as_ref(), &state);
+            if let (Value::Object(status), Value::Object(more)) = (&mut status, more) {
+                status.extend(more);
+            }
+        }
+        Ok(status)
+    }
+
+    /// `runtime` のロックを、長くても `limit` だけ待って取る。
+    fn runtime_within(&self, limit: Duration) -> Option<MutexGuard<'_, Box<dyn AgentRuntime>>> {
+        let until = Instant::now() + limit;
+        loop {
+            match self.runtime.try_lock() {
+                Ok(runtime) => return Some(runtime),
+                Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => return None,
+            }
+        }
     }
 }
 

@@ -15,10 +15,10 @@ pub const CHAT_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 /// 統括 dot が使える MCP のツール。サービスの MCP サーバーの名前は [`DECK_MCP_SERVER`] にする。
 ///
 /// `deck_state`・`deck_work`・`read_session`・`read_slack` は読むだけ（`read_slack` はサービスが Slack を
-/// 設定しているときだけ出す）。`post_to_gateway` は窓口（Duet・Muse など）への質問と報告を残すだけで、
+/// 設定しているときだけ出す）。`report_deck_issue` は、動いている版のリポジトリを持つ企画があるときだけ出す。`collect_release_material` は、マージキューを設定したリポジトリがあるときだけ出し、利用者への判断待ちを頼むだけ。`post_to_gateway` は窓口（Duet・Muse など）への質問と報告を残すだけで、
 /// Deck の状態は変えない。残りは Deck への書き込みで、利用者の承認を挟むかは
 /// サービスが企画の設定で決める（CLI の権限の確認では止めない）。
-pub const COORDINATOR_MCP_TOOLS: [&str; 15] = [
+pub const COORDINATOR_MCP_TOOLS: [&str; 17] = [
     "mcp__deck__deck_state",
     "mcp__deck__deck_work",
     "mcp__deck__read_session",
@@ -28,12 +28,14 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 15] = [
     "mcp__deck__start_track_session",
     "mcp__deck__send_to_session",
     "mcp__deck__create_issue",
+    "mcp__deck__report_deck_issue",
     "mcp__deck__review_idea",
     "mcp__deck__ask_user",
     "mcp__deck__supersede_asks",
     "mcp__deck__request_go_ahead",
     "mcp__deck__enqueue_pr",
     "mcp__deck__post_to_gateway",
+    "mcp__deck__collect_release_material",
 ];
 
 /// 作業用のセッションで、権限の確認（分類器と Deck の判断待ち）を通さずに使ってよい開発のコマンド。
@@ -181,6 +183,9 @@ impl LaunchSpec {
     fn new(role: SessionRole, cwd: PathBuf) -> Self {
         Self {
             role,
+            started_by: crate::StartedBy::default(),
+            bot_work: false,
+            bot_repos: Vec::new(),
             cwd,
             start: StartFrom::New,
             prompt: None,
@@ -204,6 +209,7 @@ impl LaunchSpec {
             push_branch: None,
             plugin_dirs: Vec::new(),
             claude_account: None,
+            autonomy: None,
         }
     }
 

@@ -17,6 +17,7 @@ struct AskCard: View {
             EarlierAnswersNote(item: item)
             if item.kind == .permission, let request = item.permission {
                 PermissionBody(item: item, request: request)
+                    .id(ApprovalRefusal.viewVersion(request))
             } else {
                 QuestionBody(item: item)
             }

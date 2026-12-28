@@ -1,0 +1,30 @@
+/*
+ * 作っているアプリ（#102）。セッションの画面の「アプリを見る」。上に様子と操作、下に出力の最後と、アプリを出す枠。
+ */
+.app-preview { display: grid; gap: var(--space-4); min-width: 0; }
+.app-preview > .hint, .app-preview > .notice { margin: 0; max-width: var(--width-read); }
+.app-preview-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3) var(--space-4); }
+.app-preview-state { margin: 0; }
+.app-preview-log { box-sizing: border-box; max-height: 40vh; margin: 0; padding: var(--space-3) var(--space-4); overflow: auto; font-family: var(--font-mono); font-size: var(--text-note); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+.app-preview-devices { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+/* 端末の幅が画面より広ければ、枠の中で横に送る。 */
+.app-preview-frame { min-width: 0; overflow-x: auto; border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+/* 地の色を決めていないアプリは、ブラウザの白い紙の上に出る。Deck の暗い面を透かさない。 */
+.app-preview-frame iframe { display: block; margin: 0 auto; color-scheme: light; background: Canvas; border: 0; }
+.app-preview-frame.fit iframe { width: 100%; height: 75vh; }
+.app-pick-start { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+.app-pick-start .hint, .app-pick .hint, .app-pick-what { margin: 0; }
+.app-pick { display: grid; gap: var(--space-4); min-width: 0; padding: var(--space-4); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+.app-pick-what { overflow-wrap: anywhere; }
+.app-pick-rows { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.app-pick-rows li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); min-width: 0; overflow-wrap: anywhere; }
+.app-pick-rows button { max-width: 100%; font-family: var(--font-mono); white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.app-pick-source { position: relative; box-sizing: border-box; max-height: 40vh; margin: 0; padding: var(--space-3) 0; overflow: auto; font-family: var(--font-mono); font-size: var(--text-note); background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+.app-pick-line { display: block; width: max-content; min-width: 100%; }
+.app-pick-line.here { background: var(--accent-fill); }
+.app-pick-number { display: inline-block; min-width: 4ch; padding: 0 var(--space-3); color: var(--ink-subtle); text-align: end; user-select: none; }
+
+/* 指で触る画面。押す場所は --size-touch を取る */
+@media (pointer: coarse), (max-width: 759px) {
+  .app-preview button { min-height: var(--size-touch); }
+}

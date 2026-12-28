@@ -11,5 +11,14 @@ deck-api.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 
+# 統合試験が子プロセスとして起動する偽の Codex app-server（外部通信なし。#90 設計 v2.9 §8.1）。
+[[bin]]
+name = "fake_app_server"
+path = "src/bin/fake_app_server.rs"
+doc = false
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [lints]
 workspace = true

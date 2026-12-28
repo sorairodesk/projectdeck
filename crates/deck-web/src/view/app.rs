@@ -8,21 +8,20 @@ use crate::view::attention::{AttentionBudgetLine, DecisionBand};
 use crate::view::parts::Loading;
 use crate::view::pins::{self, PinStatus};
 use crate::view::project_card::ProjectCardView;
+use crate::view::small::{For, Show, memo};
 
 #[component]
 pub fn App(shared: Shared) -> impl IntoView {
     let Shared { snapshot, mode, .. } = shared;
     // 省通信の間は、企画のアイコンの画像を取らない。
-    let show_icons = Memo::new(move |_| !mode.get().mode.is_saver());
+    let show_icons = memo(move |_| !mode.get().mode.is_saver());
     // 値が変わったプレートだけ描き直すよう、スナップショットからプレートの値を作って比べる。
     // 判断待ちの数は、スヌーズ中のものを除く。
-    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(pins::board)));
-    let active = Memo::new(move |_| {
-        board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default())
-    });
-    let inactive = Memo::new(move |_| {
-        board.with(|b| b.as_ref().map(|b| b.inactive.clone()).unwrap_or_default())
-    });
+    let board = memo(move |_| snapshot.with(|s| s.as_ref().map(pins::board)));
+    let active =
+        memo(move |_| board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default()));
+    let inactive =
+        memo(move |_| board.with(|b| b.as_ref().map(|b| b.inactive.clone()).unwrap_or_default()));
 
     view! {
         <DecisionBand shared=shared />

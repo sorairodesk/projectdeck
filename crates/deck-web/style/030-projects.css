@@ -103,6 +103,13 @@
 }
 .fold[open] summary { margin-bottom: var(--space-4); }
 
+/* アイコンの提案の候補（#169）。見本・名前と理由・決めるボタンを1行に並べる */
+.icon-choices { display: flex; flex-direction: column; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.icon-choice { display: flex; align-items: center; gap: var(--space-4); }
+.icon-choice-text { flex: 1; min-width: 0; }
+.icon-choice-text .hint { margin: 0; overflow-wrap: anywhere; }
+.icon-choice button { flex: none; }
+
 /* 判断待ち。琥珀の丸と文字 */
 .waiting {
   display: flex;

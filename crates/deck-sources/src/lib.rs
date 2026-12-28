@@ -1,7 +1,7 @@
 //! 取得の adapter（GitHub、Claude Code、Slack。Orca は引き継ぎ用）。外へ書き込むのは
 //! [`GitHubIssueWriter`]（Idea の Issue 化と、Idea の保留・見送りのコメントとラベル）と
 //! [`BoardWriter`]（Track の列を GitHub Projects の Status へ）と [`MergeQueueGitHub`]（マージキュー）
-//! だけで、呼ぶのは deck-service だけ。
+//! と [`ReleaseGitHub`]（main への Draft の PR）だけで、呼ぶのは deck-service だけ。
 //!
 //! - GitHub: [`GitHubSource`]（`gh`）。GitHub Projects との同期は [`GitHubBoards`]。`gh` のアカウントは
 //!   GitHub の owner ごとに [`GhAccounts`] で選ぶ。
@@ -13,6 +13,7 @@
 mod accounts;
 mod base;
 mod board;
+mod branch_ci;
 mod claude;
 mod command;
 pub mod conformance;
@@ -23,8 +24,10 @@ mod merge_queue;
 #[cfg(feature = "orca-import")]
 pub mod orca;
 mod path_policy;
+mod release;
 mod sessions;
 mod slack;
+mod squash_body;
 #[cfg(test)]
 mod testing;
 mod transcript;
@@ -32,17 +35,21 @@ mod transcript;
 pub use accounts::{AccountRunner, GH_CONFIG_DIR, GH_TOKEN_VARS, GhAccounts};
 pub use base::*;
 pub use board::GitHubBoards;
+pub use branch_ci::{BranchCi, BranchRun, GitHubBranchCi, RunEnd, RunJobs};
 pub use claude::{CLAUDE_CONFIG_DIR, CLAUDE_TOKEN_VARS, ClaudeAgentsSource};
 pub use command::{SystemRunner, stop_commands};
 pub use github::{GitHubBoard, GitHubSource, ProjectConfig};
-pub use issue_writer::{GitHubIssueWriter, PostedComment};
+pub use issue_writer::{GitHubIssueWriter, PostedComment, write_mark};
 pub use merge_queue::{
-    BranchState, ChecksSummary, GitHubMergeQueue, MergeQueueGitHub, PrBranch, QueuePr,
-    ReviewMaterial,
+    AutoMerge, BranchState, ChecksSummary, GitHubMergeQueue, MergeQueueGitHub, OPEN_PRS_MAX,
+    PrBranch, PrCommit, QueuePr, ReviewMaterial, WEB_FLOW,
 };
 #[cfg(feature = "orca-import")]
 pub use orca::{OrcaCli, OrcaInventory, OrcaItemQuestion, OrcaTranscript};
 pub use path_policy::PathPolicy;
+pub use release::{
+    GitHubRelease, ReleaseDraft, ReleaseGitHub, ReleaseMaterial, ReleasePr, release_branch,
+};
 pub use sessions::ClaudeSessions;
 pub use slack::{
     SLACK_API, SLACK_MAX_MESSAGES, SlackApi, SlackChannel, SlackMe, SlackMessage, SlackPage,

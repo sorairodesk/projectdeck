@@ -40,6 +40,7 @@ use crate::view::icons::send_icon;
 use crate::view::insert_menu::InsertMenu;
 use crate::view::markdown::markdown_view;
 use crate::view::session::PaneScroll;
+use crate::view::small::{Show, change_fn, click_fn, effect};
 
 /// 1つの会話の、書きかけの文と添える写真。
 ///
@@ -82,7 +83,7 @@ impl Draft {
             // 文が変わったら残す（打つたびには書かず、止まってから書く）。最初の1回は、いま戻した文と
             // 同じなら書かない（作ってから最初に動くまでに、引用などで文が変わっていれば書く）。
             let name = saved.clone();
-            Effect::new(move |first: Option<()>| {
+            effect(move |first: Option<()>| {
                 let now = text.get();
                 if first.is_some() || now != restored {
                     browser::save_draft(name.clone(), now);
@@ -468,7 +469,7 @@ pub fn Composer(
     // 送って空にしたとき、引用や戻した文が入ったとき、プレビューから戻ったときにも測り直す。
     // 文が欄に入るのを待ってから測る（打ったときは入力の場で測ってあるので、ここでは測り直さない）。
     // プレビューの間は欄を隠している（幅が無いので測らない）。
-    Effect::new(move |_| {
+    effect(move |_| {
         draft.text.track();
         input.track();
         previewing();
@@ -497,7 +498,7 @@ pub fn Composer(
     let observer = ResizeObserver::new(on_resize.as_ref().unchecked_ref()).ok();
     // 欄が片付くときに見張りをやめてから、呼び出し先を捨てる。
     let watch = StoredValue::new_local(observer.map(|observer| (observer, on_resize)));
-    Effect::new(move |_| {
+    effect(move |_| {
         let Some(area) = input.get() else {
             return;
         };
@@ -554,10 +555,10 @@ pub fn Composer(
                 disabled=move || disabled.get() && draft.text.with(|t| t.is_empty())
                 readonly=move || disabled.get()
                 prop:value=move || draft.text.get()
-                on:input=move |ev| {
+                on:input=change_fn(move |ev| {
                     draft.text.set(event_target_value(&ev));
                     fit();
-                }
+                })
                 on:paste=move |ev| {
                     if !disabled.get_untracked() {
                         on_paste(staged, ev);
@@ -610,7 +611,7 @@ pub fn Composer(
                     aria-keyshortcuts=SEND_SHORTCUTS
                     disabled=move || !sendable()
                     on:pointerdown=on_press
-                    on:click=on_click
+                    on:click=click_fn(on_click)
                 >
                     {send_icon()}
                 </button>

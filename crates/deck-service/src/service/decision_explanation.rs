@@ -507,8 +507,12 @@ impl Service {
         Ok(())
     }
 
-    /// [`Service::mark_explained_in`] を、ロックを持たずに呼ぶ版。
+    /// [`Service::mark_explained_in`] を、ロックを持たずに呼ぶ版。有効化に対応しないビルド（既定）では
+    /// 付ける印がないので、共有のロックも取らずに戻る（新しい判断待ちを画面へ送るたびに待たせない）。
     pub(crate) fn mark_explained(&self, items: &mut [AttentionItem]) -> Result<(), StoreError> {
+        if !ENROLLMENT_BUILD {
+            return Ok(());
+        }
         self.mark_explained_in(&lock(&self.inner), items)
     }
 
@@ -919,6 +923,30 @@ fn project_pack(
 mod tests {
     use super::*;
 
+    /// 有効化に対応しないビルド（既定）では、ほかの処理が共有のロックを持っていても、印を付ける道は待たずに
+    /// 戻り、何も付けない。
+    #[cfg(not(feature = "decision_explanation_ordinary_enrollment"))]
+    #[test]
+    fn marking_does_not_wait_for_the_shared_lock_without_the_build_feature() {
+        let home = tempfile::tempdir().unwrap();
+        let service = super::super::checkpoints::tests::service(home.path());
+        let mut item = item();
+        crate::attention::decorate(&mut item);
+        let held = lock(&service.inner);
+        let (done, marked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = service.mark_explained(std::slice::from_mut(&mut item));
+                done.send(result.is_ok()).unwrap();
+            });
+            let returned = marked.recv_timeout(std::time::Duration::from_secs(5));
+            // 待たせたままだと scope が終わらないので、確かめる前に放す。
+            drop(held);
+            assert_eq!(returned, Ok(true), "共有のロックを待っている");
+        });
+        assert_eq!(item.display.unwrap().explained, None);
+    }
+
     fn enrollment() -> DecisionEnrollment {
         DecisionEnrollment {
             judgment_id: AttentionId("a".into()),
@@ -950,6 +978,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: Some(RiskTier::Irreversible),
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

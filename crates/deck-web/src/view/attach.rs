@@ -7,7 +7,7 @@
 use deck_api::{AttachmentId, AttachmentRef, MAX_ATTACHMENTS_PER_SEND, SessionRoute};
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast as _, closure::Closure};
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     Blob, CanvasRenderingContext2d, ClipboardEvent, DragEvent, File, FileList, HtmlCanvasElement,
     HtmlInputElement, ImageBitmap, Url,
@@ -20,6 +20,7 @@ use crate::attach::{
 use crate::client;
 use crate::route;
 use crate::view::annotate::{AnnotateDialog, render};
+use crate::view::small::{For, Show, change_fn, click_fn, effect, spawn_local};
 
 /// 上げ済みで、まだ送っていない写真。
 #[derive(Clone, PartialEq)]
@@ -409,7 +410,7 @@ pub fn AttachBar(
                     class="attach-input"
                     aria-label="写真を添える"
                     disabled=move || disabled.get()
-                    on:change=on_change
+                    on:change=change_fn(on_change)
                 />
                 "写真を添える"
             </label>
@@ -439,10 +440,10 @@ pub fn AttachBar(
                                 type="button"
                                 class="attach-remove"
                                 aria-label="この写真を外す"
-                                on:click=move |_| {
+                                on:click=click_fn(move |_| {
                                     tell(note.clone(), None);
                                     staged.remove(&id);
-                                }
+                                })
                             >
                                 "×"
                             </button>
@@ -452,7 +453,7 @@ pub fn AttachBar(
                                     class="attach-annotate"
                                     title="枠・矢印・メモを付けて添えます"
                                     disabled=move || disabled.get()
-                                    on:click=move |_| editing.set(Some(open_id.clone()))
+                                    on:click=click_fn(move |_| editing.set(Some(open_id.clone())))
                                 >
                                     {if annotated { "注釈を直す" } else { "注釈" }}
                                 </button>
@@ -541,14 +542,14 @@ pub fn ConversationImage(
             return view! {
                 <span class="attach-failed">
                     <span class="weak">{failed_note.try_get_value().unwrap_or_default()}</span>
-                    <button type="button" class="attach-load" on:click=retry>"もう一度"</button>
+                    <button type="button" class="attach-load" on:click=click_fn(retry)>"もう一度"</button>
                 </span>
             }
             .into_any();
         }
         if saver.try_get().unwrap_or(true) && !asked.try_get().unwrap_or(false) {
             return view! {
-                <button type="button" class="attach-load" on:click=move |_| { asked.try_set(true); }>
+                <button type="button" class="attach-load" on:click=click_fn(move |_| { asked.try_set(true); })>
                     {load_label.try_get_value().unwrap_or_default()}
                 </button>
             }
@@ -565,7 +566,7 @@ pub fn ConversationImage(
             }
         };
         view! {
-            <a node_ref=opener href=link target="_blank" rel="noopener" class="attach-open" title="押すと大きく出します" on:click=open>
+            <a node_ref=opener href=link target="_blank" rel="noopener" class="attach-open" title="押すと大きく出します" on:click=click_fn(open)>
                 <img
                     src=href
                     loading="lazy"
@@ -594,7 +595,7 @@ pub fn ConversationImage(
 #[component]
 fn ZoomDialog(src: String, alt: String, close: Callback<()>) -> impl IntoView {
     let close_button = NodeRef::<leptos::html::Button>::new();
-    Effect::new(move |_| {
+    effect(move |_| {
         if let Some(button) = close_button.try_get().flatten() {
             let _ = button.focus();
         }
@@ -612,7 +613,7 @@ fn ZoomDialog(src: String, alt: String, close: Callback<()>) -> impl IntoView {
             role="dialog"
             aria-modal="true"
             aria-label="画像を大きく出しています"
-            on:click=move |_| close.run(())
+            on:click=click_fn(move |_| close.run(()))
         >
             <img src=src alt=alt />
             <button type="button" class="attach-zoom-close" node_ref=close_button>"閉じる"</button>

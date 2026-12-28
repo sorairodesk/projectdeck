@@ -8,6 +8,7 @@ use leptos::prelude::*;
 use crate::notice::{NoticeTone, ParsedNotice, should_fold};
 use crate::view::icons::{tone_failure_icon, tone_info_icon, tone_success_icon, tone_waiting_icon};
 use crate::view::markdown::markdown_view;
+use crate::view::small::click_fn;
 
 #[component]
 pub fn NoticeCard(notice: ParsedNotice, at: String) -> impl IntoView {
@@ -49,7 +50,7 @@ pub fn NoticeCard(notice: ParsedNotice, at: String) -> impl IntoView {
             view! {
                 <div class="notice-fold" class:is-open=move || open.get()>
                     <div class="notice-fold-body">{markdown_view(&detail)}</div>
-                    <button type="button" class="notice-fold-toggle" on:click=move |_| open.update(|o| *o = !*o)>
+                    <button type="button" class="notice-fold-toggle" on:click=click_fn(move |_| open.update(|o| *o = !*o))>
                         {move || if open.get() { "たたむ" } else { "続きを読む" }}
                     </button>
                 </div>

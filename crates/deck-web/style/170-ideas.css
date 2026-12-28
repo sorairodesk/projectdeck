@@ -47,3 +47,11 @@
 :root[data-density="compact"] .idea-body-folded { max-height: 4.5em; }
 :root[data-density="focus"] .idea-body-folded { max-height: none; -webkit-mask-image: none; mask-image: none; }
 :root[data-density="focus"] .idea-body-toggle { display: none; }
+
+/* Idea の相談のスレッド（#166）。カードと「1枚ずつ見る」の「相談する」と、スレッドの上のカードへ戻る欄 */
+.idea-consult { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; }
+.idea-consult .notice { flex-basis: 100%; margin: 0; }
+.idea-consult-head { display: grid; gap: var(--space-3); max-width: var(--width-read); margin-bottom: var(--space-5); }
+.idea-consult-head .actions { align-items: center; }
+.idea-consult-head .notice { margin: 0; }
+.idea-consult button[aria-disabled="true"], .idea-consult-head button[aria-disabled="true"] { opacity: 0.6; cursor: progress; }

@@ -49,6 +49,7 @@ impl FetchClient {
                     hint: None,
                     kind: ApiErrorKind::Internal,
                     message: "出来事のストリームを開けません".to_owned(),
+                    approval_kind: None,
                 })),
             ));
             return;
@@ -78,6 +79,7 @@ impl FetchClient {
                     hint: None,
                     kind: ApiErrorKind::Upstream,
                     message: "出来事のストリームが終了しました".to_owned(),
+                    approval_kind: None,
                 })
             } else {
                 ClientError::Offline("出来事のストリームが切れました".to_owned())

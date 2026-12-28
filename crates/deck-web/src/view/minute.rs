@@ -4,11 +4,11 @@
 
 use deck_api::Timestamp;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::browser;
 use crate::client;
 use crate::pulse;
+use crate::view::small::spawn_local;
 use crate::view::time::now;
 
 /// 1分ごとに進む今の時刻。

@@ -85,6 +85,7 @@ pub fn parse(
                 hint: None,
                 kind: ApiErrorKind::Upstream,
                 message: format!("HTTP {status}"),
+                approval_kind: None,
             }),
         ));
     }

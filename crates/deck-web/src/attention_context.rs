@@ -3,6 +3,7 @@
 //! 通知（ntfy）から判断待ちを1件だけ開いたときに、問いの文だけでなく、同じセッションや
 //! 同じ Track のスレッドに投稿された画像も見て答えられるようにする。ブラウザなしで試験できる。
 
+use crate::sort::SmallSort;
 use std::cmp::Reverse;
 
 use deck_api::{
@@ -129,7 +130,7 @@ pub fn related_threads(
             from_session || from_track
         })
         .collect();
-    related.sort_by_key(|thread| Reverse(thread.last_post_at));
+    related.small_sort_by_key(|thread| Reverse(thread.last_post_at));
     related
         .into_iter()
         .take(MAX_RELATED_THREADS)
@@ -172,6 +173,7 @@ mod tests {
             replaces: None,
             resolution: None,
             risk: None,
+            high_impact: None,
             by_policy: None,
             reversal: None,
             display: None,

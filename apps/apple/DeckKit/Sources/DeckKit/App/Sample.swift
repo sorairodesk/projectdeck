@@ -169,8 +169,8 @@ public enum Sample {
                 permission: PermissionRequest(
                     request_id: "req-1", tool_name: "Bash", tool_use_id: "toolu-3", block_id: "toolu-3",
                     input_preview: "{\"command\":\"cargo run -p inventory -- import ~/samples/stock.csv --apply\"}",
-                    truncation: nil, blocked_path: "~/samples/stock.csv"),
-                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                    truncation: nil, blocked_path: "~/samples/stock.csv", approval: nil),
+                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil,
                 reversal: ReversalPlan(
                     reversibility: .irreversible, how: "取り込んだ行は自動では消えない。おかしければ在庫の表を手で直す", until: nil),
                 display: nil),
@@ -178,7 +178,7 @@ public enum Sample {
                 id: "a-photo", kind: .decision, status: .open, ask: "写真の保存先はどちらにしますか。",
                 options: ["データのフォルダに置く", "SQLite に埋め込む"], multi_select: nil, recommended: 0,
                 work: ref("plant-log", 14), session: "s-photo", permission: nil, answer: nil,
-                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil,
                 reversal: ReversalPlan(
                     reversibility: .windowed, how: "設定で保存先を戻し、移した写真を元のフォルダに戻す",
                     until: now.addingTimeInterval(3 * 86_400)),
@@ -186,20 +186,20 @@ public enum Sample {
             AttentionItem(
                 id: "a-review", kind: .reviewRequest, status: .open, ask: "PR #22 の画面を確認してください",
                 options: nil, multi_select: nil, recommended: nil, work: ref("bike", 6), session: nil,
-                permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
+                permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil),
             // 別のセッションが同じことを聞いている（#711）。選択肢の並びが違っても、同じ答えを送れる。
             AttentionItem(
                 id: "a-photo-again", kind: .decision, status: .open, ask: "写真の保存先は、どちらにしますか？",
                 options: ["SQLite に埋め込む", "データのフォルダに置く"], multi_select: nil, recommended: nil,
                 work: ref("plant-log", 14), session: nil, permission: nil, answer: nil,
-                created_at: now.ago(300), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                created_at: now.ago(300), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil,
                 reversal: nil, display: nil),
             // 戻し方のない戻せない判断（#668）。選択肢は押せず、取り下げて聞き直す。
             AttentionItem(
                 id: "a-announce", kind: .decision, status: .open, ask: "利用者に料金の改定のお知らせを送りますか。",
                 options: ["今日送る", "来週送る"], multi_select: nil, recommended: 0, work: ref("bike", 6),
                 session: nil, permission: nil, answer: nil, created_at: now.ago(7200), resolved_at: nil,
-                deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil,
                 reversal: ReversalPlan(reversibility: .irreversible, how: nil, until: nil),
                 display: nil),
         ]
@@ -214,7 +214,7 @@ public enum Sample {
                 work: ref("plant-log", 12), session: nil, permission: nil,
                 answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), created_at: now.ago(10_800),
                 resolved_at: now.ago(7200), deadline: nil, on_timeout: nil, premise: nil, replaces: nil,
-                resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil)
+                resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
         ]
     }
 
@@ -325,7 +325,7 @@ public enum Sample {
             observed: SessionObservation(at: observed, source: .streamJson), freshness: .fresh,
             host: "thinkpad-server", cwd: "~/worktrees/sample", name: name, model: "opus", effort: nil, permission_mode: nil,
             cli_version: nil, parent: nil, usage: nil, context_tokens: 62000, last_message_preview: preview,
-            started_at: nil, restart_handling: nil)
+            started_at: nil, restart_handling: nil, paused_for_update: nil)
     }
 
     private static func external(
@@ -337,7 +337,7 @@ public enum Sample {
             state: state, observed: SessionObservation(at: observed, source: source),
             freshness: id == "s-terminal" ? .stale : .fresh, host: "thinkpad-server", cwd: nil, name: name,
             model: nil, effort: nil, permission_mode: nil, cli_version: nil, parent: nil, usage: nil, context_tokens: nil,
-            last_message_preview: preview, started_at: nil, restart_handling: nil)
+            last_message_preview: preview, started_at: nil, restart_handling: nil, paused_for_update: nil)
     }
 
     private static func bind(_ session: SessionId, _ project: String, _ issue: IssueNumber) -> WorkBinding {
@@ -453,7 +453,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
             if case .choice = answer, RollbackGate.refusesChoice(item) {
                 let error = ApiError(
                     kind: .invalid, message: "戻し方のない戻せない判断なので、選んで進めることはできない",
-                    hint: .rollbackNeeded)
+                    hint: .rollbackNeeded, approval_kind: nil)
                 return (400, try encoder.encode(error))
             }
             return (200, try encoder.encode(resolve(item, with: answer, now: now)))
@@ -461,7 +461,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         if !isGet, let entry = try mergeQueueWrite(parts: parts, body: request.httpBody, now: now) {
             return (200, try encoder.encode(entry))
         }
-        let error = ApiError(kind: .forbidden, message: "見本のデータではできない操作です", hint: nil)
+        let error = ApiError(kind: .forbidden, message: "見本のデータではできない操作です", hint: nil, approval_kind: nil)
         return (403, try encoder.encode(error))
     }
 
@@ -543,7 +543,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         return AttentionItem(
             id: item.id, kind: item.kind, status: status, ask: item.ask, options: item.options,
             multi_select: item.multi_select, recommended: item.recommended, work: item.work, session: item.session,
-            permission: item.permission, answer: answer, created_at: item.created_at, resolved_at: now, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil,
+            permission: item.permission, answer: answer, created_at: item.created_at, resolved_at: now, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil,
             display: item.display)
     }
 }
