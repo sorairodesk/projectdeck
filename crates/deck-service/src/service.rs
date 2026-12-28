@@ -575,6 +575,8 @@ pub struct Service {
     codex: std::sync::OnceLock<crate::CodexPort>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
     diff_reads: Arc<tokio::sync::Semaphore>,
+    /// 起動して最初の状態にかかった時間を記録に出したか（[`state::Laps`]）。
+    first_state_told: AtomicBool,
 }
 
 /// worktree の変更（`git diff`）を同時に読む数。
@@ -1204,6 +1206,7 @@ impl Service {
             terminals: Default::default(),
             screens: Default::default(),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
+            first_state_told: AtomicBool::new(false),
             bot: Default::default(),
             standby: deps.standby,
             executor_guards: Mutex::default(),
