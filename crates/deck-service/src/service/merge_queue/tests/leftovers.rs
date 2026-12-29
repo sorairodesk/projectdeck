@@ -931,6 +931,7 @@ fn work_with_ci(h: &Harness, state: PrState, ci: CiState) {
             state,
             head_sha: Some("h1".into()),
             ci: Some(ci),
+            ci_note: None,
             origin: None,
         }),
         updated_at: None,

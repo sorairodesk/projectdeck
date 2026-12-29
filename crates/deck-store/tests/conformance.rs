@@ -261,6 +261,10 @@ fn batches() -> Vec<Vec<DeckEvent>> {
                 state: PrState::Draft,
                 head_sha: None,
                 ci: None,
+                ci_note: Some(CiNote {
+                    kind: CiNoteKind::Unreadable,
+                    reason: Some("HTTP 502".into()),
+                }),
                 origin: Some(PrOrigin {
                     author: "sorairodesk".into(),
                     head_branch: "feature/b".into(),

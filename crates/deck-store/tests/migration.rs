@@ -7,8 +7,8 @@ use deck_store::{
     StoreLocation, StoreWrite, TrackRecord,
 };
 
-/// いまの最新の版（作業フォルダの守りの版。表も欄も変えない移行）。移行を足すときはここだけ直す。
-const LATEST: u32 = 47;
+/// いまの最新の版（CI の注記の欄を足す移行）。移行を足すときはここだけ直す。
+const LATEST: u32 = 48;
 /// 影響の印の移行（V44）の直前の版。
 const BEFORE_IMPACT_MARK: usize = 43;
 /// bot の一時停止の表の移行（V45）の直前の版。

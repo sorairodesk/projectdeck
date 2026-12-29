@@ -57,6 +57,7 @@ mod budget_policy;
 mod clarify;
 mod claude_account;
 mod cloud;
+mod codex_import;
 mod codex_messages;
 mod codex_tidy;
 mod codex_undelivered;
@@ -76,7 +77,7 @@ pub(crate) use deck_reports::report_deck_issue_tool;
 mod devices;
 mod diff;
 pub use diff::DiffPlaces;
-mod doc_files;
+pub(crate) mod doc_files;
 mod dot_go_ahead;
 pub(crate) use dot_go_ahead::is_dot_go;
 mod dot_questions;
@@ -447,6 +448,8 @@ pub struct Service {
     /// 終わるまでターンを始めさせない（`service/checkpoints.rs`）。`runtime` を持ったまま入れ、
     /// `runtime` を持ったまま見る。ほかのロックを持ったまま取ってよい。
     restoring: Mutex<HashSet<PathBuf>>,
+    /// Codex の変更を取り込んでいる worktree。使い方は `restoring` と同じ（`service/codex_import.rs`）。
+    importing: Mutex<HashSet<PathBuf>>,
     /// クラウド接続。config.json の `cloud_mcp` がなければ空のまま。
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
@@ -1123,6 +1126,7 @@ impl Service {
             diff_places: std::sync::OnceLock::new(),
             checkpoint_writes: Mutex::default(),
             restoring: Mutex::default(),
+            importing: Mutex::default(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
             deck_reports: std::sync::OnceLock::new(),
@@ -2398,6 +2402,7 @@ mod tests {
                 state,
                 head_sha: None,
                 ci: None,
+                ci_note: None,
                 origin: None,
             }),
             triage: None,

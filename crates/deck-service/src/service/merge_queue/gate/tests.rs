@@ -33,6 +33,7 @@ fn work(issue: u32, pr: u32) -> WorkSummary {
             state: PrState::Open,
             head_sha: None,
             ci: None,
+            ci_note: None,
             origin: None,
         }),
         updated_at: None,

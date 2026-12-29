@@ -1325,7 +1325,7 @@ fn card_pr(track: &Track, pr: Option<&PrRef>) -> Option<CardPr> {
                 PrState::Closed => format!("PR #{number} クローズ"),
             },
             url: pr.url.clone(),
-            ci: pr.ci.map(ci_badge),
+            ci: ci_badge(pr),
         });
     }
     let item = track.links.iter().find_map(|link| match &link.item {
@@ -1346,12 +1346,20 @@ fn badge(label: &str, tone: CardTone) -> CardBadge {
     }
 }
 
-fn ci_badge(state: CiState) -> CardBadge {
-    match state {
+/// PR の CI の札。読めなかったものと時間切れは、成功とも失敗とも別の文言にし、理由を付ける。
+fn ci_badge(pr: &PrRef) -> Option<CardBadge> {
+    if let Some(note) = &pr.ci_note {
+        let reason = note.reason.as_deref().unwrap_or("理由は分からない");
+        return Some(match note.kind {
+            CiNoteKind::Unreadable => badge(&format!("CI 読めない（{reason}）"), CardTone::Waiting),
+            CiNoteKind::TimedOut => badge(&format!("CI 時間切れ（{reason}）"), CardTone::Failed),
+        });
+    }
+    pr.ci.map(|state| match state {
         CiState::Pending => badge("CI 実行中", CardTone::Idle),
         CiState::Passed => badge("CI 成功", CardTone::Working),
         CiState::Failed => badge("CI 失敗", CardTone::Failed),
-    }
+    })
 }
 
 /// カードに出す Agent の状態。`activity` がなければ「Agent 未着手」。`fresh` が偽（観測がないか古い）の
@@ -1446,6 +1454,7 @@ mod tests {
                 state: PrState::Open,
                 head_sha: None,
                 ci: None,
+                ci_note: None,
                 origin: None,
             }),
             updated_at: None,
@@ -2053,11 +2062,29 @@ mod tests {
             state: PrState::Merged,
             head_sha: None,
             ci: Some(CiState::Failed),
+            ci_note: None,
             origin: None,
         };
         let known = card_pr(&track, Some(&merged)).unwrap();
         assert_eq!(known.label, "PR #9 マージ済み");
         assert_eq!(known.ci, Some(badge("CI 失敗", CardTone::Failed)));
+        // 読めなかったものと時間切れは、成功・失敗と別の文言にし、わけがなければそう書く。
+        let noted = |kind, reason: Option<&str>| {
+            let mut pr = merged.clone();
+            pr.ci_note = Some(CiNote {
+                kind,
+                reason: reason.map(str::to_owned),
+            });
+            card_pr(&track, Some(&pr)).unwrap().ci.unwrap()
+        };
+        assert_eq!(
+            noted(CiNoteKind::Unreadable, None),
+            badge("CI 読めない（理由は分からない）", CardTone::Waiting)
+        );
+        assert_eq!(
+            noted(CiNoteKind::TimedOut, Some("test")),
+            badge("CI 時間切れ（test）", CardTone::Failed)
+        );
 
         track.links.clear();
         assert!(card_issues(&track, &WorkIndex::of(&[])).is_empty());

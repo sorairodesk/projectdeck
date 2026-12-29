@@ -13,6 +13,7 @@
 use std::cmp::Reverse;
 
 use super::*;
+use crate::hidden::is_hidden;
 
 /// 読んだ一覧を使い続ける長さ（秒）。
 const KEEP_SECS: i64 = 60;
@@ -82,30 +83,7 @@ impl MergeQueue {
 /// 画面に出す写し。制御文字と、見えない文字・向きを変える文字を除く（取り込むかを決める人に、見た目で
 /// 別の題や理由に見せないため）。
 fn shown(text: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(
-                c as u32,
-                0xad | 0x34f
-                    | 0x61c
-                    | 0x115f..=0x1160
-                    | 0x17b4..=0x17b5
-                    | 0x180b..=0x180f
-                    | 0x200b..=0x200f
-                    | 0x2028..=0x202e
-                    | 0x2060..=0x206f
-                    | 0x2800
-                    | 0x3164
-                    | 0xfe00..=0xfe0e
-                    | 0xfeff
-                    | 0xffa0
-                    | 0xfff0..=0xfffb
-                    | 0x1bca0..=0x1bca3
-                    | 0x1d173..=0x1d17a
-                    | 0xe0000..=0xe0fff
-            )
-    };
-    text.chars().filter(|c| !hidden(*c)).collect()
+    text.chars().filter(|c| !is_hidden(*c)).collect()
 }
 
 fn external_pr(pr: &QueuePr, reason: &str) -> ExternalPr {
