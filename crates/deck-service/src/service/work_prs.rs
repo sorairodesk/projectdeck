@@ -30,6 +30,7 @@ use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
 use super::merge_queue::notices::{NoticeTarget, writers};
+use super::stall_watch::ci_unreadable;
 use super::{REFRESH_MIN_SECS, Service, batch, lock};
 
 /// 検査のない head を続けてこの回数読んだら、書いているセッションが動くまで読まない。
@@ -53,6 +54,8 @@ struct Watched {
     number: u32,
     /// 保存の head。
     head: Option<String>,
+    /// 保存の値が「CI を読めない」。
+    unreadable: bool,
     marks: Marks,
 }
 
@@ -97,7 +100,10 @@ impl WorkPrWatch {
     fn due(&self, watched: &Watched) -> bool {
         match self.seen.get(&watched.key) {
             None | Some(Seen::Settling { .. } | Seen::NoChecks { .. }) => true,
-            Some(Seen::Settled { head, marks }) => head != &watched.head || marks != &watched.marks,
+            // 全件の取得で CI だけ読めなかった PR は、head も版も同じでも読み直す。
+            Some(Seen::Settled { head, marks }) => {
+                watched.unreadable || head != &watched.head || marks != &watched.marks
+            }
             Some(Seen::Pending {
                 head,
                 marks,
@@ -236,6 +242,7 @@ fn watched_prs(
             repo: work.work.repo.clone(),
             number: pr.number,
             head: pr.head_sha.clone(),
+            unreadable: ci_unreadable(pr),
             marks,
         });
     }
@@ -359,6 +366,7 @@ mod tests {
             },
             number: 7,
             head: Some(head.into()),
+            unreadable: false,
             marks: vec![(SessionId("s".into()), Some(Rev(rev)))],
         }
     }
@@ -396,6 +404,11 @@ mod tests {
         assert!(watch.due(&w), "終わったと1回読んだだけでは決めない");
         watch.read(&w, &read(PrState::Open, "a", Some(CiState::Failed)));
         assert!(!watch.due(&w));
+        // 保存の値が「CI を読めない」なら読む。
+        assert!(watch.due(&Watched {
+            unreadable: true,
+            ..w.clone()
+        }));
         // 書いているセッションが動いたか、head が変わったら読む。
         assert!(watch.due(&watched("a", 2)));
         assert!(watch.due(&watched("b", 1)));

@@ -53,6 +53,7 @@ use super::super::codex_messages::is_codex_drain_refusal;
 use super::super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::super::executor_guard::{is_guard_refusal, is_leaving, reads_only};
 use super::super::fix_loop::{FixGo, PrLoop, not_run_head, prs_of_removed};
+use super::super::stall_watch::ci_unreadable;
 use super::super::{Service, is_ended, lock, project_of};
 use crate::coordinator::{coordinator_id, project_of_dot};
 
@@ -278,6 +279,10 @@ fn only_in(state: &StoredState, id: &SessionId, projects: &HashSet<ProjectId>) -
 }
 
 /// 作業の PR の head の CI が通った節目の鍵。
+fn ci_failed_key(item: &GitHubItem, head: &str) -> String {
+    format!("ci-failed:{}:{head}", repo_key(item))
+}
+
 pub(crate) fn ci_passed_key(item: &GitHubItem, head: &str) -> String {
     format!("ci-passed:{}:{head}", repo_key(item))
 }
@@ -432,7 +437,7 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
         match (pr.state, pr.ci, &pr.head_sha) {
             (PrState::Open | PrState::Draft, Some(CiState::Failed), Some(head)) => {
                 notices.push(PrNotice {
-                    key: format!("ci-failed:{}:{head}", repo_key(&item)),
+                    key: ci_failed_key(&item, head),
                     project: work.work.project.clone(),
                     target: NoticeTarget::Pr(item.clone()),
                     text: format!(
@@ -913,6 +918,22 @@ impl NoticeMemory {
             .collect()
     }
 
+    /// CI を読めない PR の今の head の節目は、今の節目にないが、保存に残す（読めたあと、再起動を挟んでも同じ
+    /// 結果を知らせ直さないため）。[`Self::take_new`] のあとに呼ぶ。
+    fn keep_unreadable(&mut self, state: &StoredState) {
+        for work in &state.works {
+            let Some(pr) = work.pr.as_ref().filter(|pr| ci_unreadable(pr)) else {
+                continue;
+            };
+            let (PrState::Open | PrState::Draft, Some(head)) = (pr.state, &pr.head_sha) else {
+                continue;
+            };
+            let item = GitHubItem::new(work.work.repo.clone(), IssueNumber(pr.number));
+            self.current.insert(ci_failed_key(&item, head));
+            self.current.insert(ci_passed_key(&item, head));
+        }
+    }
+
     /// 知らせ済みとして覚える。送った、送れたか分からない、知らせないと決めた、のどれかになってから呼ぶ。
     pub(crate) fn mark_seen(&mut self, key: &str) {
         self.doubtful.remove(key);
@@ -1162,6 +1183,7 @@ impl Service {
         if !memory.seeded {
             memory.forget_reopened(&state, &current);
             memory.take_new(current);
+            memory.keep_unreadable(&state);
             memory.keep(&state, now);
         }
     }
@@ -1242,7 +1264,9 @@ impl Service {
         let fresh = {
             let mut memory = lock(&self.pr_notices);
             memory.forget_reopened(&state, &current);
-            memory.take_new(current)
+            let fresh = memory.take_new(current);
+            memory.keep_unreadable(&state);
+            fresh
         };
         self.send_late_checks(&state, now);
         let removed = self.removed_projects();
@@ -2202,6 +2226,41 @@ mod tests {
     }
 
     /// 中身が変わらなければ書き直さないが、しばらく経ったら保存の時刻を新しくする。
+    /// CI を読めない間に保存して起動し直しても、同じ head の失敗は知らせ直さない（#1346）。
+    #[test]
+    fn a_told_failure_survives_unreadable_checks_and_a_restart() {
+        let work: WorkSummary = serde_json::from_value(serde_json::json!({
+            "work": { "project": "p", "repo": { "owner": "o", "name": "r" }, "issue": 1 },
+            "title": "W",
+            "column": "todo",
+            "tags": [],
+            "pr": { "number": 9, "url": "", "state": "open", "head_sha": "abc", "ci": "failed" },
+        }))
+        .unwrap();
+        let failed = StoredState {
+            works: vec![work],
+            ..StoredState::default()
+        };
+        let mut unreadable = failed.clone();
+        let pr = unreadable.works[0].pr.as_mut().unwrap();
+        pr.ci = None;
+        pr.ci_note = Some(CiNote {
+            kind: CiNoteKind::Unreadable,
+            reason: None,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(NOTICES_FILE);
+        let mut memory = NoticeMemory::open(file.clone(), NOW);
+        take_and_tell(&mut memory, Vec::new());
+        assert_eq!(take_and_tell(&mut memory, pr_notices(&failed)).len(), 1);
+        assert!(take_and_tell(&mut memory, pr_notices(&unreadable)).is_empty());
+        memory.keep_unreadable(&unreadable);
+        memory.save(NOW);
+
+        let mut again = NoticeMemory::open(file, NOW);
+        assert!(take_and_tell(&mut again, pr_notices(&failed)).is_empty());
+    }
+
     #[test]
     fn an_unchanged_record_is_refreshed_now_and_then() {
         let dir = tempfile::tempdir().unwrap();

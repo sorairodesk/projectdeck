@@ -28,7 +28,7 @@ use super::dot_writes::adopted_work;
 use super::executor_guard::{is_leaving, reads_only};
 use super::overlap_watch::is_resume_prompt;
 use super::quoted::quoted;
-use super::stall_watch::track_prs;
+use super::stall_watch::{ci_unreadable, track_prs};
 use super::start_gate::{is_passing_folder_refusal, start_order, wait_of_refusal};
 use super::start_log::StartVia;
 use super::start_queue::is_put_off;
@@ -353,7 +353,7 @@ impl BeforeProblem {
     }
 }
 
-/// `track` に、CI の落ちていない開いた PR があるか。レビューか merge を待っているので、会話がなくても止まっていない。
+/// `track` に、CI の落ちていない（読めないものは数えない）開いた PR があるか。レビューか merge を待っているので、会話がなくても止まっていない。
 fn passing_pr(track: &Track, state: &StoredState) -> bool {
     let linked = track_prs(track, state);
     state.works.iter().any(|work| {
@@ -361,6 +361,7 @@ fn passing_pr(track: &Track, state: &StoredState) -> bool {
             let item = GitHubItem::new(work.work.repo.clone(), IssueNumber(pr.number));
             matches!(pr.state, PrState::Open | PrState::Draft)
                 && pr.ci != Some(CiState::Failed)
+                && !ci_unreadable(pr)
                 && linked.contains(&item)
         })
     })
@@ -1190,6 +1191,22 @@ mod tests {
             }),
             updated_at: None,
         }
+    }
+
+    /// CI を読めない PR は、落ちていないとは数えない（#1346）。
+    #[test]
+    fn a_pr_with_unreadable_checks_is_not_passing() {
+        let track = track("a", 1, Some(9));
+        let mut state = StoredState {
+            works: vec![work(1, Some((9, PrState::Open)))],
+            ..StoredState::default()
+        };
+        assert!(passing_pr(&track, &state));
+        state.works[0].pr.as_mut().unwrap().ci_note = Some(CiNote {
+            kind: CiNoteKind::Unreadable,
+            reason: None,
+        });
+        assert!(!passing_pr(&track, &state));
     }
 
     fn request(after: &[&str], auto_start: bool) -> SetTrackAfterRequest {

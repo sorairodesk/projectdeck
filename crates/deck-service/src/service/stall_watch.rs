@@ -1328,11 +1328,7 @@ impl StallWatch {
                     _ if waits.is_some() => {}
                     Some(CiState::Passed) => {}
                     // 同じ head の CI の走り直しか、読めなかっただけ。時計は止めず、解けたことにもしない。
-                    ci if (ci == Some(CiState::Pending)
-                        || pr
-                            .ci_note
-                            .as_ref()
-                            .is_some_and(|note| note.kind == CiNoteKind::Unreadable))
+                    ci if (ci == Some(CiState::Pending) || ci_unreadable(pr))
                         && self.file.green.contains_key(&green_key) =>
                     {
                         seen.insert(green_key);
@@ -1445,6 +1441,15 @@ impl StallWatch {
                 continue;
             }
             told.insert(track.id.clone());
+            // CI を読めないだけの回は、時計と知らせた印を始めも消しもせず、次の回へ送る。
+            if pr == LeftPr::Unreadable {
+                counting.insert(track.id.clone());
+                if self.asking.contains(&track.id) {
+                    asking.insert(track.id.clone());
+                }
+                self.keep_reported(track, StallKind::Left, left_key(&track.id), plan);
+                continue;
+            }
             let work: Vec<&AgentSession> = bound
                 .iter()
                 .filter(|s| s.role == Some(SessionRole::Work))
@@ -1941,8 +1946,17 @@ enum LeftPr {
     Nothing,
     /// 開いた PR の CI が落ちている（`owner/repo#番号`）。
     Failed(String),
+    /// 開いた PR の CI を読めないので、落ちているかが分からない。
+    Unreadable,
     /// 開いた PR がなく、merge された PR がある（Done の候補）。
     Finished,
+}
+
+/// CI を読めなかっただけの PR か（落ちたとも通ったとも言えない）。
+pub(super) fn ci_unreadable(pr: &PrRef) -> bool {
+    pr.ci_note
+        .as_ref()
+        .is_some_and(|note| note.kind == CiNoteKind::Unreadable)
 }
 
 /// Track の PR が何かを待っていれば `None`（取り残しではない）。
@@ -1959,11 +1973,16 @@ fn pr_look(
     let mut failed = None;
     let mut merged = false;
     let mut kept = false;
+    let mut unreadable = false;
     for item in &items {
         // 状態の読めない PR は、待っているものとする。
         let (pr, _) = prs.get(item)?;
         match pr.state {
             PrState::Open | PrState::Draft => {
+                if ci_unreadable(pr) {
+                    unreadable = true;
+                    continue;
+                }
                 if pr.ci != Some(CiState::Failed) {
                     return None;
                 }
@@ -1983,6 +2002,9 @@ fn pr_look(
             PrState::Merged => merged = true,
             PrState::Closed => {}
         }
+    }
+    if unreadable {
+        return Some(LeftPr::Unreadable);
     }
     // 直しを止めた PR しか開いていなければ、CI が通るか閉じるまで、利用者の決めを待っている（#1704）。
     if failed.is_none() && kept {
@@ -2031,6 +2053,7 @@ fn left_detail(
     let pr = match pr {
         LeftPr::Nothing => "PR もない".to_owned(),
         LeftPr::Failed(name) => format!("PR {name} は CI が落ちたまま"),
+        LeftPr::Unreadable => "PR の CI を読めない".to_owned(),
         LeftPr::Finished => "PR は merge 済み（Done の候補）".to_owned(),
     };
     format!("{session}、{pr}")
@@ -3037,6 +3060,62 @@ mod tests {
         state.works = vec![green];
         world.plan(&mut watch, &state, at(10 * 60));
         assert_eq!(watch.file.green, started);
+    }
+
+    /// CI の落ちた PR を一時読めなくなっても、取り残しの時計と知らせは変わらない（#1346）。
+    #[test]
+    fn unreadable_checks_keep_the_left_clock_and_notices() {
+        let failed = work(
+            1,
+            Some((11, PrState::Open, Some(CiState::Failed), "aaaaaaaa1")),
+        );
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            works: vec![failed.clone()],
+            sessions: vec![session("s1", SessionState::Idle)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        assert_eq!(
+            world
+                .plan(&mut watch, &state, at(30 * 60))
+                .dot_notices
+                .len(),
+            1
+        );
+        assert_eq!(
+            keys(&world.plan(&mut watch, &state, at(60 * 60))),
+            ["left:a"]
+        );
+        watch.file.reported.insert("left:a".into());
+        let clocks = (watch.file.left.clone(), watch.file.left_told.clone());
+
+        let pr = state.works[0].pr.as_mut().unwrap();
+        pr.ci = None;
+        pr.ci_note = Some(deck_api::CiNote {
+            kind: CiNoteKind::Unreadable,
+            reason: None,
+        });
+        let plan = world.plan(&mut watch, &state, at(65 * 60));
+        assert!(
+            plan.stalls.is_empty() && plan.dot_notices.is_empty(),
+            "{plan:?}"
+        );
+        let held = (project(), StallKind::Left, "left:a".to_owned());
+        assert_eq!(plan.held, [held]);
+        assert_eq!(
+            (watch.file.left.clone(), watch.file.left_told.clone()),
+            clocks
+        );
+
+        state.works = vec![failed];
+        let plan = world.plan(&mut watch, &state, at(70 * 60));
+        assert!(plan.dot_notices.is_empty(), "{plan:?}");
+        assert_eq!(keys(&plan), ["left:a"]);
+        assert_eq!((watch.file.left, watch.file.left_told), clocks);
     }
 
     /// 覚えのファイルを失って起動しても、並べた止まりが続いていれば、閉じて鳴らし直さない（#894）。
