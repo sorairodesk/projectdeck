@@ -13,7 +13,7 @@ pub const TAKEN: &str = "取り込みました。commit していない変更と
 pub const DROPPED: &str = "Codex の変更を捨てました。";
 /// 取り込みの確かめの窓に出す文。
 pub const TAKE_NOTES: [&str; 2] = [
-    "動いているプレビューや `cargo watch` は、取り込んだ瞬間に新しいコードを動かします。",
+    "動いているプレビューや cargo watch は、取り込んだ瞬間に新しいコードを動かします。",
     "取り込んだものは、commit していない変更になります。",
 ];
 /// 捨てる確かめの窓に出す文。

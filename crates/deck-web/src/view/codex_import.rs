@@ -8,6 +8,7 @@ use deck_api::{
     BindingTarget, CodexChange, CodexChanges, CodexImport, CodexLines, CodexSort, DiffLine,
     DiffLineKind, SessionId, SessionState, TakeCodexChangesRequest,
 };
+use leptos::html::Div;
 use leptos::prelude::*;
 
 use crate::base::ClientError;
@@ -112,7 +113,7 @@ impl Panel {
                     let request = TakeCodexChangesRequest { version, picked };
                     client::take_codex_changes(&id, &request).await
                 }
-                (Act::Take, None) => return,
+                (Act::Take, None) => return self.busy.set(false),
                 (Act::Continue, _) => client::continue_codex_changes(&id).await,
                 (Act::Drop, _) => client::drop_codex_changes(&id).await,
             };
@@ -222,6 +223,42 @@ fn body(panel: Panel, shown: CodexImport) -> AnyView {
     }
 }
 
+/// 押す前の確かめの窓。開いたら、画面の中ほどへ送る。
+#[component]
+fn Confirm(
+    panel: Panel,
+    asking: RwSignal<bool>,
+    act: Act,
+    label: &'static str,
+    ui: &'static str,
+    go: &'static str,
+    children: Children,
+) -> impl IntoView {
+    let node = NodeRef::<Div>::new();
+    // 欄は会話の下の固定の欄より上にあるので、端に寄せると後ろに隠れる。画面の中ほどへ送る。
+    request_animation_frame(move || {
+        if let Some(node) = node.try_get_untracked().flatten() {
+            let middle = web_sys::ScrollIntoViewOptions::new();
+            middle.set_block(web_sys::ScrollLogicalPosition::Center);
+            node.scroll_into_view_with_scroll_into_view_options(&middle);
+        }
+    });
+    view! {
+        <div class="tell-now" node_ref=node role="group" aria-label=label data-ui=ui>
+            {children()}
+            <div class="actions">
+                <button type="button" class="primary" disabled=move || panel.busy.get() on:click=click_fn(move |ev| {
+                    // 続けて押した2つ目（ダブルクリック）は、確かめの文を読んでいないので数えない。
+                    if ev.detail() <= 1 {
+                        panel.act(act);
+                    }
+                })>{go}</button>
+                <button type="button" on:click=click_fn(move |_| asking.set(false))>"やめる"</button>
+            </div>
+        </div>
+    }
+}
+
 /// 「捨てる」と、その確かめ。
 #[component]
 fn DropButton(panel: Panel) -> impl IntoView {
@@ -241,17 +278,9 @@ fn DropButton(panel: Panel) -> impl IntoView {
             "捨てる"
         </button>
         <Show when=move || asking.get()>
-            <div class="tell-now" role="group" aria-label="捨てるの確かめ" data-ui="codex-drop-confirm">
+            <Confirm panel=panel asking=asking act=Act::Drop label="捨てるの確かめ" ui="codex-drop-confirm" go="捨てる">
                 <p>{rules::DROP_NOTE}</p>
-                <div class="actions">
-                    <button type="button" class="primary" disabled=move || panel.busy.get() on:click=click_fn(move |ev| {
-                        if ev.detail() <= 1 {
-                            panel.act(Act::Drop);
-                        }
-                    })>"捨てる"</button>
-                    <button type="button" on:click=click_fn(move |_| asking.set(false))>"やめる"</button>
-                </div>
-            </div>
+            </Confirm>
         </Show>
     }
 }
@@ -321,17 +350,9 @@ fn changes_view(panel: Panel, changes: CodexChanges) -> impl IntoView {
             <DropButton panel=panel />
         </div>
         <Show when=move || asking.get() && refusal.get().is_none()>
-            <div class="tell-now" role="group" aria-label="取り込むの確かめ" data-ui="codex-take-confirm">
+            <Confirm panel=panel asking=asking act=Act::Take label="取り込むの確かめ" ui="codex-take-confirm" go="取り込む">
                 <ul>{rules::TAKE_NOTES.map(|note| view! { <li>{note}</li> }).collect_view()}</ul>
-                <div class="actions">
-                    <button type="button" class="primary" disabled=move || panel.busy.get() on:click=click_fn(move |ev| {
-                        if ev.detail() <= 1 {
-                            panel.act(Act::Take);
-                        }
-                    })>"取り込む"</button>
-                    <button type="button" on:click=click_fn(move |_| asking.set(false))>"やめる"</button>
-                </div>
-            </div>
+            </Confirm>
         </Show>
         {move || panel.busy.get().then(|| view! { <p class="weak" role="status">"作業フォルダに書いています…"</p> })}
     }
