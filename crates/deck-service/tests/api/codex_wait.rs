@@ -213,6 +213,13 @@ async fn an_idle_claude_before_the_waiting_codex_is_not_offered_to_be_resumed() 
     let mut request = on_codex("claude");
     request.provider = None;
     let claude = d.start(request).unwrap().id;
+    // 手の空いた会話を利用者に知らせるのは、作業中の列の Track だけ（Todo のままだと、待ちがなくても 0 件）。
+    let change = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("wip")
+    };
+    let path = format!("/v2/tracks/{}", track_id(&d.h, 1).await);
+    read::<Track>(d.h.post(&path, &change).await).await;
     d.claude.finish_turn(0);
     d.until(&claude, SessionState::Idle).await;
     d.h.advance(60);

@@ -2899,6 +2899,7 @@ mod tests {
         unadopted: UnadoptedPrs,
         removed: bool,
         stuck: StuckPrs,
+        importing: bool,
         /// 開いている知らせを、行の文でしか見分けられないものにする（2件以上を並べた知らせと同じ）。
         by_text: bool,
     }
@@ -2920,6 +2921,7 @@ mod tests {
                 unadopted: UnadoptedPrs::default(),
                 removed: false,
                 stuck: StuckPrs::default(),
+                importing: false,
                 by_text: false,
             }
         }
@@ -2956,7 +2958,7 @@ mod tests {
                     unadopted: &self.unadopted,
                     removed: &|_| self.removed,
                     stopped: &|_| false,
-                    importing: &|_| false,
+                    importing: &|_| self.importing,
                     fix_stopped: &|pr| self.fix_stopped.contains(pr),
                     configured: None,
                     stuck: &self.stuck,
@@ -4418,6 +4420,44 @@ mod tests {
         state.bindings.push(bind("s5", "a"));
         assert_eq!(world.plan(&mut watch, &state, at(50 * 60)), Plan::default());
         assert!(watch.file.failed.is_empty());
+    }
+
+    /// Codex の取り込み待ちがある Track は、dot への知らせで、送信も始め直しも勧めない（#90）。
+    #[test]
+    fn a_notice_of_a_track_waiting_for_import_offers_no_restart() {
+        // 失敗で終わった会話（`session_stalls`）と、手の空いたまま残った会話（`left_stalls`）。
+        let cases = [
+            (
+                SessionState::Failed,
+                FAILED_NOTICE_SECS,
+                "start_track_session",
+            ),
+            (SessionState::Idle, LEFT_NOTICE_SECS, "send_to_session"),
+        ];
+        for (session_state, wait, usual) in cases {
+            for importing in [false, true] {
+                let state = StoredState {
+                    tracks: vec![track("a", Column::InProgress, 1)],
+                    sessions: vec![session("s1", session_state)],
+                    bindings: vec![bind("s1", "a")],
+                    ..StoredState::default()
+                };
+                let mut world = World::new();
+                world.importing = importing;
+                world.moved.insert(SessionId("s1".into()), at(0));
+                let mut watch = StallWatch::default();
+                world.plan(&mut watch, &state, at(0));
+                let plan = world.plan(&mut watch, &state, at(wait));
+                assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+                let text = &plan.dot_notices[0].1;
+                assert_eq!(text.contains(CODEX_IMPORT_NOTE), importing, "{text}");
+                assert_eq!(text.contains(usual), !importing, "{text}");
+                if importing {
+                    assert!(!text.contains("send_to_session"), "{text}");
+                    assert!(!text.contains("start_track_session"), "{text}");
+                }
+            }
+        }
     }
 
     #[test]
