@@ -1679,14 +1679,17 @@ fn SessionComposer(
         });
     });
     let can_restart = memo(move |_| {
-        restart_to.with(Option::is_some)
-            && !restarting.get()
+        !restarting.get()
             && outbox.with(Outbox::text_only)
-            && shared.snapshot.with(|s| {
-                let (codex, sessions) = s
-                    .as_ref()
-                    .map_or((None, &[][..]), |s| (s.codex.as_ref(), &s.sessions));
-                codex::can_restart(provider, codex, sessions)
+            && restart_to.with(|to| {
+                let Some(to) = to else { return false };
+                let project = codex::project_of(&to.target);
+                shared.snapshot.with(|s| {
+                    let (codex, sessions) = s
+                        .as_ref()
+                        .map_or((None, &[][..]), |s| (s.codex.as_ref(), &s.sessions));
+                    codex::can_restart(provider, codex, project, sessions)
+                })
             })
     });
     // Codex では、先に説明を開く。
@@ -1697,9 +1700,12 @@ fn SessionComposer(
     };
     // 説明を読んでいる間に使えなくなったら、説明も閉じる。
     effect(move |_| {
-        let offered = shared
-            .snapshot
-            .with(|s| codex::offer(s.as_ref().and_then(|s| s.codex.as_ref())) == Offer::Button);
+        let offered = restart_to.with(|to| {
+            let project = to.as_ref().and_then(|to| codex::project_of(&to.target));
+            shared.snapshot.with(|s| {
+                codex::offer(s.as_ref().and_then(|s| s.codex.as_ref()), project) == Offer::Button
+            })
+        });
         if !offered && explaining.get_untracked() {
             explaining.set(false);
             closing.focus_note();
@@ -1914,9 +1920,10 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
     };
     // 「Codex で始める」（#90）。押すと説明を開き、もう一度押すと始める。
     let offer = memo(move |_| {
-        shared
-            .snapshot
-            .with(|s| codex::offer(s.as_ref().and_then(|s| s.codex.as_ref())))
+        shared.snapshot.with(|s| {
+            let codex = s.as_ref().and_then(|s| s.codex.as_ref());
+            work.with_value(|work| codex::offer(codex, Some(&work.project)))
+        })
     });
     let offered = move || offer.with(|offer| *offer == Offer::Button);
     let explaining = RwSignal::new(false);

@@ -241,6 +241,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     settings.ignored.join("、")
                 );
             }
+            let known = ProjectRegistry::in_use(
+                &config.service().data_dir,
+                config
+                    .projects
+                    .iter()
+                    .cloned()
+                    .map(ProjectConfig::from)
+                    .collect(),
+            );
+            for line in settings.describe_projects(|id| known.contains(id)) {
+                if check {
+                    println!("{line}");
+                } else {
+                    eprintln!("deck-service: {line}");
+                }
+            }
             if check {
                 println!("{}", settings.describe_binary());
             }
@@ -485,7 +501,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let codex_gate = codex.gate();
     let codex = match &codex {
-        CodexPort::Ready(desk) => {
+        CodexPort::Ready(desk, _) => {
             let launcher = ProcessCliLauncher::with_executor(Arc::new(desk.executor()))
                 .with_exec_cgroup(&exec);
             Some(ClaudeRuntime::new(launcher, host.clone()).with_stop_port(stop_port.clone()))

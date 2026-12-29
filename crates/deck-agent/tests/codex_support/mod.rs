@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{
     AgentError, AgentRuntime, ApprovalAnswer, ApprovalChoice, ApprovalExpiry, ApprovalSender,
-    BinaryIdentity, CliChild, CliInput, CliLauncher, CliReader, CliRuntime, CliWriter,
+    Approvals, BinaryIdentity, CliChild, CliInput, CliLauncher, CliReader, CliRuntime, CliWriter,
     CodexAppServerExecutor, CodexFaults, CodexProfile, Executor, ExecutorRoute, ExecutorSession,
     ExecutorSignal, FrameWrite, HeldChild, HomeItem, InputDirs, KnownVersion, LaunchFailure,
     LaunchGeneration, LaunchSpec, PreparedLaunch, ProcessExit, REQUIRED_CAPABILITIES, Setting,
@@ -38,6 +38,8 @@ pub struct Script {
     pub reviewer: Option<String>,
     /// 応答の実効 cwd。`None` なら、要求の cwd をそのまま返す。`Some(Value::Null)` は欠落。
     pub cwd: Option<Value>,
+    /// thread の応答の、効いている権限の型。
+    pub permissions: Option<Value>,
     /// `turn/interrupt` を受けたら `turn/completed (interrupted)` を返す。
     pub ack_interrupt: bool,
     /// `list` が返す、裏の端末の item の ID。
@@ -80,6 +82,7 @@ impl Default for Script {
             sandbox_raw: None,
             reviewer: Some("user".into()),
             cwd: None,
+            permissions: None,
             ack_interrupt: false,
             terminals: Vec::new(),
             silent_start: false,
@@ -202,6 +205,9 @@ impl World {
                 }
                 if let Some(reviewer) = &script.reviewer {
                     result["approvalsReviewer"] = json!(reviewer);
+                }
+                if let Some(permissions) = &script.permissions {
+                    result["activePermissionProfile"] = permissions.clone();
                 }
                 self.push_json(json!({ "id": id, "result": result }));
             }
@@ -509,6 +515,7 @@ pub static KNOWN: [KnownVersion; 1] = [KnownVersion {
         ("notify", Setting::EmptyArray),
     ],
     ignored: &["features.unified_exec"],
+    approvals: Approvals::Asked,
 }];
 
 /// 検査を通る置き場所の一式。作業フォルダは `work`。
@@ -524,9 +531,7 @@ impl Place {
         for dir in ["work", "codex-home", "home", "etc"] {
             std::fs::create_dir_all(place.0.join(dir)).unwrap();
         }
-        let work = place.work();
-        let config = render_config(&KNOWN[0], &[work.to_str().unwrap()]);
-        place.put("codex-home/config.toml", &config);
+        place.configure(&KNOWN[0], place.work().to_str().unwrap());
         place.put("codex", "binary");
         // 企画の一番上をここにして、試験を動かすリポジトリの中身を見ないようにする。
         place.put(".git/HEAD", "ref: refs/heads/main");
@@ -544,15 +549,25 @@ impl Place {
         std::fs::write(path, text).unwrap();
     }
 
+    /// `cwd` で動かす時の `config.toml` を書く。
+    pub fn configure(&self, known: &KnownVersion, cwd: &str) {
+        let config = render_config(known, &self.dirs(), &[cwd]).unwrap();
+        self.put("codex-home/config.toml", &config);
+    }
+
+    fn dirs(&self) -> InputDirs {
+        InputDirs {
+            codex_home: self.0.join("codex-home"),
+            home: self.0.join("home"),
+            etc_codex: self.0.join("etc/codex"),
+            etc_codex_sha256: None,
+        }
+    }
+
     pub fn profile(&self) -> CodexProfile {
         CodexProfile {
             binary: Some(verified(&self.0.join("codex"))),
-            dirs: Some(InputDirs {
-                codex_home: self.0.join("codex-home"),
-                home: self.0.join("home"),
-                etc_codex: self.0.join("etc/codex"),
-                etc_codex_sha256: None,
-            }),
+            dirs: Some(self.dirs()),
             ..base_profile()
         }
     }

@@ -28,17 +28,22 @@ impl Service {
     /// 設定も守りもなければ `None`。`inner` は取らない。
     pub(super) fn codex_view(&self) -> Option<CodexView> {
         let guards = self.codex_guards();
+        let mut projects = Vec::new();
         let refused = match self.codex.get() {
             None | Some(CodexPort::Off) if guards.is_empty() => return None,
             None | Some(CodexPort::Off) => Some(NO_SETTING.into()),
             // 起動のときのわけは、OS のエラーを含むことがある。
             Some(CodexPort::Refused { why, .. }) => Some(shown_message(why)),
-            Some(CodexPort::Ready(_)) if self.api_token().is_none() => Some(NO_TOKEN.into()),
-            Some(CodexPort::Ready(_)) => None,
+            Some(CodexPort::Ready(..)) if self.api_token().is_none() => Some(NO_TOKEN.into()),
+            Some(CodexPort::Ready(_, allowed)) => {
+                projects.extend(allowed.iter().cloned());
+                None
+            }
         };
         let held = lock(&self.shown_waits).guards.held.clone();
         Some(CodexView {
             refused,
+            projects,
             guards,
             held: held.into_iter().collect(),
         })

@@ -1939,18 +1939,19 @@ fn read_loop<R: CliReader, W: CliWriter + 'static>(
                 let (replies, fatal) = {
                     let mut machine = lock(&sup.machine);
                     let out = machine.line(&line, now());
-                    (sup.emit(out), machine.fatal())
+                    let why = machine.fatal_why().unwrap_or(why::UNREADABLE);
+                    (sup.emit(out), machine.fatal().then_some(why))
                 };
                 // 書けないのはプロセスが終わったときで、このあと stdout も閉じる。
                 if let Err(error) = write_lines(&sup.child, &sup.input, replies, WRITE_LIMIT) {
                     sup.comm_ok.store(false, Ordering::SeqCst);
                     eprintln!("deck-agent: CLI への応答を書けない: {error}");
                 }
-                if fatal {
+                if let Some(why) = fatal {
                     // 必須フレームの破損・契約不一致：追加の RPC は送らず、実行の全員を止めて回収する。
                     sup.comm_ok.store(false, Ordering::SeqCst);
                     if sup.reclaim.is_some() {
-                        approvals::begin_reap(sup, Some(why::UNREADABLE));
+                        approvals::begin_reap(sup, Some(why));
                     }
                     let _ = lock(&sup.child).kill_group();
                 }

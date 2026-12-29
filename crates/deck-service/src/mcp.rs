@@ -1518,9 +1518,23 @@ fn state_summary(
     if outside > 0 && options.wants("works") {
         summary["outside_issues_untaken"] = json!(outside);
     }
-    let can_start_codex = state.codex.as_ref().is_some_and(|c| c.refused.is_none());
-    if can_start_codex && (options.wants("tracks") || options.wants("sessions")) {
-        summary["codex"] = json!(CODEX_START_NOTE);
+    if options.wants("tracks") || options.wants("sessions") {
+        let codex = state.codex.iter().filter(|codex| codex.refused.is_none());
+        let allowed: Vec<_> = codex.flat_map(|codex| &codex.projects).collect();
+        let shown = projects.iter().map(|project| &project.id);
+        let usable: Vec<_> = shown.filter(|id| allowed.contains(id)).collect();
+        // ボタンの出ない企画の bot に伝えると、ないボタンを案内して止まる。
+        if !usable.is_empty() {
+            let mut note = CODEX_START_NOTE.to_owned();
+            if usable.len() < projects.len() {
+                let ids: Vec<_> = usable.iter().map(|id| id.0.as_str()).collect();
+                note += &format!(
+                    "。Codex を使えるのは、企画 {} の作業だけ（ほかの企画では、今までどおり Claude で始める）",
+                    ids.join("・")
+                );
+            }
+            summary["codex"] = json!(note);
+        }
     }
     summary
 }

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use deck_api::Timestamp;
 use serde_json::{Value, json};
 
+use super::requests::Request;
 use super::{Call, CodexSession, Stop, StopOf};
 use crate::SessionOutput;
 
@@ -134,7 +135,7 @@ impl CodexSession {
         } else if !self.stops[at].sent {
             self.stops[at].sent = true;
             self.left.unknown = false;
-            self.ask_terminals(Call::Clean, "thread/backgroundTerminals/clean", out);
+            self.ask_terminals(Call::Clean, Request::TerminalsClean, out);
         }
     }
 
@@ -145,13 +146,13 @@ impl CodexSession {
             let running = self.left.running.iter();
             let known = running.map(|(id, turn)| (id.clone(), self.is_left(turn.as_deref())));
             self.left.known = known.collect();
-            self.ask_terminals(Call::Terminals, "thread/backgroundTerminals/list", out);
+            self.ask_terminals(Call::Terminals, Request::TerminalsList, out);
         }
     }
 
-    fn ask_terminals(&mut self, call: Call, method: &str, out: &mut SessionOutput) {
+    fn ask_terminals(&mut self, call: Call, request: Request, out: &mut SessionOutput) {
         self.left.rpc = Rpc::Waiting;
-        let frame = self.call(call, method, json!({ "threadId": self.thread_id }));
+        let frame = self.call(call, request, json!({ "threadId": self.thread_id }));
         out.replies.push(frame);
     }
 

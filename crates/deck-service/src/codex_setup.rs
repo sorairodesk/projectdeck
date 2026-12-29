@@ -3,7 +3,7 @@
 //! 設定の隣の [`CODEX_FILE`] がなければ、Codex に関わるものは何も作らず、読みもしない。あっても、版と隔離を
 //! 確かめられなければ使えない。版の表は空で、隔離の確認はまだないので、**今の版では、どの PC でも使えない**。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use deck_agent::{
     KNOWN_VERSIONS, LaunchSpec, PoolLimits, ProcessPool, RoutedRuntime, Supervision,
     inspect_binary,
 };
-use deck_api::{AgentSession, HostId, SessionId, approval_kinds};
+use deck_api::{AgentSession, HostId, ProjectId, SessionId, approval_kinds};
 use serde::Deserialize;
 
 /// Codex の実行ファイルを書くファイル。設定のファイルと同じフォルダに置く。
@@ -21,7 +21,7 @@ use serde::Deserialize;
 /// [`crate::CLAUDE_ACCOUNTS_FILE`] と同じく設定の欄にしないのは、前の版が設定の知らない欄を受け付けないため。別の
 /// ファイルなら、書いたままでも前の版に戻せる。
 ///
-/// 中身は `{"program": "/opt/codex/codex", "env": {"PATH": "/usr/bin:/bin"}}`。
+/// 中身は `{"program": "/opt/codex/codex", "projects": ["demo"], "env": {"PATH": "/usr/bin:/bin"}}`。
 pub const CODEX_FILE: &str = "codex.json";
 
 /// Codex のフォルダ（`<data_dir>/` の下）。認証が入るので、保存先の写しにも、切り替えの前の確認の写しにも入れない。
@@ -37,6 +37,8 @@ const MAX_LIVE: u32 = 1;
 struct CodexFile {
     program: PathBuf,
     #[serde(default)]
+    projects: BTreeSet<ProjectId>,
+    #[serde(default)]
     env: BTreeMap<String, String>,
     /// この版の知らない欄（読み飛ばす）。
     #[serde(flatten)]
@@ -47,6 +49,8 @@ struct CodexFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexSettings {
     program: PathBuf,
+    /// 使ってよい企画。書いていなければ、どの企画でも使えない。
+    projects: BTreeSet<ProjectId>,
     env: Vec<(String, String)>,
     /// 読み飛ばした欄の名前（起動のときに知らせる）。
     pub ignored: Vec<String>,
@@ -62,7 +66,7 @@ impl CodexSettings {
         // 誤りの文には、書いた値が入ることがある。
         let file: CodexFile = serde_json::from_str(text).map_err(|error| {
             let (line, column) = (error.line(), error.column());
-            format!("{line}行{column}文字目が、決まった形でない（program は文字列、env は名前と文字列の表）")
+            format!("{line}行{column}文字目が、決まった形でない（program は文字列、projects は企画の ID の列、env は名前と文字列の表）")
         })?;
         if !file.program.is_absolute() {
             return Err("program は絶対パスで書く".into());
@@ -81,9 +85,31 @@ impl CodexSettings {
         }
         Ok(Self {
             program: file.program,
+            projects: file.projects,
             env: file.env.into_iter().collect(),
             ignored: file.unknown.keys().map(|name| shown(name).into()).collect(),
         })
+    }
+
+    /// 使ってよい企画と、書き間違いかもしれないもの。`known` は、この Deck で使っている企画か。
+    pub fn describe_projects(&self, known: impl Fn(&ProjectId) -> bool) -> Vec<String> {
+        let list = |ids: Vec<&ProjectId>| {
+            let ids: Vec<_> = ids.iter().map(|id| id.0.as_str()).collect();
+            ids.join("、")
+        };
+        let (usable, unknown): (Vec<_>, Vec<_>) = self.projects.iter().partition(|id| known(id));
+        let usable = match usable.is_empty() {
+            true => "なし".into(),
+            false => list(usable),
+        };
+        let mut lines = vec![format!("Codex を使ってよい企画：{usable}")];
+        if !unknown.is_empty() {
+            lines.push(format!(
+                "{CODEX_FILE} の projects に、知らない企画がある（ID の書き間違いか、今使っていない企画）：{}",
+                list(unknown)
+            ));
+        }
+        lines
     }
 
     /// 実行ファイルを確かめた結果の1行。全部を読む。
@@ -131,6 +157,8 @@ pub trait CodexGate: Send + Sync {
     fn record(&self, spec: &LaunchSpec, id: SessionId, host: HostId) -> AgentSession;
     fn codex_home(&self) -> &Path;
     fn version(&self) -> &str;
+    /// 権限の上限の JSON。予約の記録に残す。
+    fn permission_limit(&self) -> String;
 }
 
 impl CodexGate for CodexDesk {
@@ -153,6 +181,10 @@ impl CodexGate for CodexDesk {
     fn version(&self) -> &str {
         CodexDesk::version(self)
     }
+
+    fn permission_limit(&self) -> String {
+        CodexDesk::permission_limit(self).to_string()
+    }
 }
 
 /// Codex を使えるか。
@@ -161,11 +193,9 @@ pub enum CodexPort<G: ?Sized = dyn CodexGate> {
     /// 設定がない。
     Off,
     /// 設定はあるが、使えない。`kind` は [`approval_kinds`] の名前。
-    Refused {
-        why: String,
-        kind: &'static str,
-    },
-    Ready(Arc<G>),
+    Refused { why: String, kind: &'static str },
+    /// 2つ目は、使ってよい企画。
+    Ready(Arc<G>, BTreeSet<ProjectId>),
 }
 
 impl<G: ?Sized> CodexPort<G> {
@@ -186,7 +216,7 @@ impl CodexPort<CodexDesk> {
                 why: why.clone(),
                 kind,
             },
-            Self::Ready(desk) => CodexPort::Ready(desk.clone()),
+            Self::Ready(desk, projects) => CodexPort::Ready(desk.clone(), projects.clone()),
         }
     }
 
@@ -209,6 +239,9 @@ impl CodexPort<CodexDesk> {
         if limits.max_live_processes.is_some_and(|max| max <= MAX_LIVE) {
             return Self::refused("max_live_processes が、Claude の枠を残せない数");
         }
+        if settings.projects.is_empty() {
+            return Self::refused(format!("{CODEX_FILE} の projects に、使ってよい企画がない"));
+        }
         let desk = CodexDesk::open(CodexSetup {
             program: settings.program.clone(),
             env: settings.env.clone(),
@@ -219,7 +252,7 @@ impl CodexPort<CodexDesk> {
             isolation: None,
         });
         match desk {
-            Ok(desk) => Self::Ready(Arc::new(desk)),
+            Ok(desk) => Self::Ready(Arc::new(desk), settings.projects.clone()),
             Err(why @ CodexRefusal::Binary(_)) => Self::Refused {
                 why: why.to_string(),
                 kind: approval_kinds::BINARY_UNVERIFIED,
@@ -257,16 +290,21 @@ where
 mod tests {
     use super::*;
 
+    fn projects(ids: &[&str]) -> BTreeSet<ProjectId> {
+        ids.iter().map(|id| ProjectId(id.to_string())).collect()
+    }
+
     #[test]
     fn only_a_plain_setting_is_read() {
         let read = CodexSettings::read(
-            r#"{"program": "/opt/codex", "env": {"PATH": "/bin", "LANG": "C.UTF-8"}, "later": 1}"#,
+            r#"{"program": "/opt/codex", "projects": ["b", "a"], "env": {"PATH": "/bin", "LANG": "C.UTF-8"}, "later": 1}"#,
         )
         .unwrap();
         assert_eq!(read.program, Path::new("/opt/codex"));
         let env = [("LANG", "C.UTF-8"), ("PATH", "/bin")];
         assert_eq!(read.env, env.map(|(k, v)| (k.to_string(), v.to_string())));
         assert_eq!(read.ignored, ["later"]);
+        assert_eq!(read.projects, projects(&["a", "b"]));
         for text in [
             r#"{"program": "/c", "env": "KEY=secret"}"#,
             r#"{"program": "/c", "env": {"KEY=secret": ""}}"#,
@@ -274,6 +312,17 @@ mod tests {
             let error = CodexSettings::read(text).unwrap_err();
             assert!(!error.contains("secret"), "{error}");
         }
+        let lines = read.describe_projects(|id| id.0 == "a");
+        assert_eq!(lines[0], "Codex を使ってよい企画：a");
+        assert!(lines[1].contains("知らない企画") && lines[1].ends_with("：b"));
+        assert_eq!(read.describe_projects(|_| true).len(), 1);
+        // 書かなければ、どの企画も使えない。前の版で書いたファイルも、このまま読む。
+        let read = CodexSettings::read(r#"{"program": "/c"}"#).unwrap();
+        assert!(read.projects.is_empty());
+        let lines = read.describe_projects(|_| true);
+        assert_eq!(lines, ["Codex を使ってよい企画：なし"]);
+        let one = r#"{"program": "/c", "projects": "p"}"#;
+        assert!(CodexSettings::read(one).unwrap_err().contains("projects"));
         let read = CodexSettings::read(r#"{"program": "/c", "KEY=secret": ""}"#).unwrap();
         assert_eq!(read.ignored, ["KEY"]);
         for (text, why) in [
@@ -315,6 +364,7 @@ mod tests {
         std::fs::write(&program, "\x7fELF").unwrap();
         let settings = CodexSettings {
             program,
+            projects: projects(&["p"]),
             env: Vec::new(),
             ignored: Vec::new(),
         };
@@ -346,6 +396,15 @@ mod tests {
                 "{port:?}"
             );
         }
+        let nowhere = CodexSettings {
+            projects: BTreeSet::new(),
+            ..settings.clone()
+        };
+        let port = open(&Ok(Some(nowhere)), false, None);
+        assert!(
+            matches!(&port, CodexPort::Refused { why, .. } if why.contains("projects")),
+            "{port:?}"
+        );
         assert!(!dir.path().join(CODEX_HOME_DIR).exists());
         assert!(settings.describe_binary().contains("使えない"));
     }

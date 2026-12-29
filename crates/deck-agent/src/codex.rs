@@ -9,6 +9,7 @@
 //! 同じ表・同じ印で一つの終端だけを取る。許可（accept）は、表示でき、worktree の内側に収まる単発の操作に
 //! 限る。`acceptForSession`・execpolicy／network-policy の amendment・managed network・permissions・
 //! MCP elicitation・未知の要求は許可に割り当てない。
+//! ここまでは、確認を使う仮の版だけの話で、確認を使わない版（[`Approvals::Never`]）では、来た確認を全部断る。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -34,21 +35,25 @@ use crate::{
     RecoveryTarget, ResumeBinding, SandboxMode, SessionOutput, StartFrom, Supervision,
 };
 
+mod accept;
 mod binary;
 mod desk;
 mod launch_inputs;
 mod leftover;
 mod readback;
+mod requests;
 
+use accept::{AcceptPass, Decision, rpc_reply};
 use leftover::Leftover;
 use readback::SettingsRead;
+use requests::Request;
 
 pub use binary::{BinaryIdentity, BinaryRefusal, VerifiedBinary, inspect_binary};
 pub use desk::{CodexDenial, CodexDesk, CodexRefusal, CodexSetup, private_dir};
 pub use launch_inputs::{
-    FORBIDDEN as FORBIDDEN_NAMES, HomeItem, InputContent, InputDirs, InputLayer, InputName,
-    InputRefusal, InputRefusalReason, KNOWN_VERSIONS, KnownVersion, LaunchInputs, Setting,
-    inspect_launch_inputs, render_config,
+    Approvals, FORBIDDEN as FORBIDDEN_NAMES, HomeItem, InputContent, InputDirs, InputLayer,
+    InputName, InputRefusal, InputRefusalReason, KNOWN_VERSIONS, KnownVersion, LaunchInputs,
+    PermissionProfile, Setting, inspect_launch_inputs, render_config,
 };
 
 /// 初版の最低の検証候補（これ未満は不可。新しい版も自動では可にしない）。
@@ -87,7 +92,9 @@ pub struct CodexProfile {
     pub env: Vec<(String, String)>,
     /// 許可リストの版で確かめた能力。[`REQUIRED_CAPABILITIES`] を全て含まなければ起動しない。
     pub verified_capabilities: Vec<String>,
+    /// 版の行（[`KnownVersion::approvals`]）が決めるものと同じでなければ、起動しない。
     pub approval_policy: ApprovalPolicy,
+    /// 確認を使わない版では渡さない。
     pub sandbox: SandboxMode,
     /// 管理者が承認した workspace-write のプロファイル。なければ read-only だけ。
     pub workspace_write_approved: bool,
@@ -206,8 +213,8 @@ impl CodexAppServerExecutor {
         if parse_version(known.version).is_none_or(|version| version < MIN_CODEX_VERSION) {
             return Err(E::UnsupportedVersion);
         }
-        // on-failure は旧互換で選べない。on-request 以外は初版の有効設定にしない（never・untrusted も）。
-        if self.profile.approval_policy != ApprovalPolicy::OnRequest {
+        // 版の行が決めた方針のほかは使わない（on-failure・untrusted は、どの行も使わない）。
+        if self.profile.approval_policy != known.approval_policy() {
             return Err(E::ApprovalPolicyRejected);
         }
         match self.profile.sandbox {
@@ -270,7 +277,7 @@ impl CodexAppServerExecutor {
             argv: vec!["app-server".to_string()],
             env,
             approval_policy: Some(self.profile.approval_policy),
-            sandbox: Some(self.profile.sandbox),
+            sandbox: known.profile().is_none().then_some(self.profile.sandbox),
             required_capabilities: REQUIRED_CAPABILITIES.map(String::from).to_vec(),
             inputs: Some(inputs.clone()),
         })
@@ -350,6 +357,16 @@ fn sandbox_effective_ok(policy: &Value, mode: SandboxMode, cwd: &Path) -> bool {
         }
         SandboxMode::DangerFullAccess => false,
     }
+}
+
+/// 権限の型で起こした thread の応答に、型より広い sandbox が出ているか。出ていないのはよい。知らない種類も、広いとみなす。
+/// `:workspace` の本物の応答は未確認なので、`/tmp` 系の除外か `writableRoots` がない `workspaceWrite` も広いとみなす。
+fn sandbox_contradicts(policy: &Value, cwd: &Path) -> bool {
+    let kinds = [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite];
+    !policy.is_null()
+        && !kinds
+            .into_iter()
+            .any(|mode| sandbox_effective_ok(policy, mode, cwd))
 }
 
 /// 応答の実効 cwd（`thread/start`・`thread/resume` 応答の `cwd`）が、要求した作業ディレクトリと同じか。
@@ -451,8 +468,10 @@ impl Executor for CodexAppServerExecutor {
         request: &LaunchPreparationRequest<'_>,
     ) -> Result<PreparedLaunch, LaunchPreparationError> {
         let prepared = self.admit(request)?;
-        let config = self.profile.known().zip(prepared.cwd.to_str());
-        let config = config.map(|(known, cwd)| render_config(known, &[cwd]));
+        let from = self.profile.known().zip(self.profile.dirs.as_ref());
+        let config = from
+            .zip(prepared.cwd.to_str())
+            .and_then(|((known, dirs), cwd)| render_config(known, dirs, &[cwd]));
         let inputs = prepared.inputs.as_ref();
         if !config.is_some_and(|config| inputs.is_some_and(|inputs| inputs.has_config(&config))) {
             eprintln!("deck-agent: Codex の config.toml が、この起動のものでない");
@@ -560,6 +579,7 @@ struct CodexSession {
     cwd: PathBuf,
     /// 動かしている版の行。読み返した設定を比べるのに使う。
     known: Option<&'static KnownVersion>,
+    dirs: Option<InputDirs>,
     policy: ApprovalPolicy,
     sandbox: SandboxMode,
     resume_thread: Option<String>,
@@ -612,7 +632,12 @@ struct CodexSession {
     unsupported: u32,
     /// 今の thread のものと言えないので読まなかった通知の件数（診断。本文は残さない）。
     foreign: u32,
+    /// 確認を使わないのに、確認を求めてきた回数。
+    uninvited: u32,
 }
+
+/// 確認を使わない Codex が、確認を求めてよい回数。これに達したら、設定が効いていないとみて終わらせる。
+const MAX_UNINVITED: u32 = 3;
 
 /// 通知がどの thread のものか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -666,6 +691,7 @@ impl CodexSession {
             },
             cwd: spec.cwd.clone(),
             known: profile.known(),
+            dirs: profile.dirs.clone(),
             policy: profile.approval_policy,
             sandbox: profile.sandbox,
             resume_thread,
@@ -703,14 +729,41 @@ impl CodexSession {
             faults,
             unsupported: 0,
             foreign: 0,
+            uninvited: 0,
         }
     }
 
-    fn call(&mut self, kind: Call, method: &str, params: Value) -> String {
+    fn call(&mut self, kind: Call, request: Request, params: Value) -> String {
         self.next_call += 1;
         let id = self.next_call;
         self.calls.insert(id, kind);
-        json!({ "id": id, "method": method, "params": params }).to_string()
+        json!({ "id": id, "method": request.method(), "params": params }).to_string()
+    }
+
+    /// 許可を書いてよい版か。
+    fn accept_pass(&self) -> Option<AcceptPass> {
+        AcceptPass::of(self.known?)
+    }
+
+    fn permission_profile(&self) -> Option<&'static PermissionProfile> {
+        self.known?.profile()
+    }
+
+    /// thread の応答で、コマンドの権限が決めたとおりか。
+    fn permissions_ok(&self, result: &Value) -> bool {
+        match self.permission_profile() {
+            // sandbox は型付きオブジェクト（{"type":"readOnly",…}）。文字列は固定版の形ではないので拒否する。
+            // 種別に加え、実効値（networkAccess・writableRoots・/tmp 系）も検査する。
+            None => result
+                .get("sandbox")
+                .is_some_and(|v| sandbox_effective_ok(v, self.sandbox, &self.cwd)),
+            Some(profile) => {
+                let mut active = profile.active.iter();
+                !profile.active.is_empty()
+                    && active.all(|(at, want)| result.pointer(at) == Some(&want.json()))
+                    && !sandbox_contradicts(&result["sandbox"], &self.cwd)
+            }
+        }
     }
 
     fn refresh(&mut self, now: Timestamp, out: &mut SessionOutput) {
@@ -830,8 +883,8 @@ impl CodexSession {
         self.unread = SettingsRead::ALL.len();
         let cwd = self.cwd.display().to_string();
         for read in SettingsRead::ALL {
-            let (method, params) = read.request(&cwd);
-            let frame = self.call(Call::Settings(read), method, params);
+            let (request, params) = read.request(&cwd);
+            let frame = self.call(Call::Settings(read), request, params);
             out.replies.push(frame);
         }
     }
@@ -841,17 +894,20 @@ impl CodexSession {
         let mut params = json!({
             "cwd": self.cwd.display().to_string(),
             "approvalPolicy": policy_str(self.policy),
-            "sandbox": sandbox_str(self.sandbox),
             "approvalsReviewer": APPROVALS_REVIEWER,
         });
-        let method = match &self.resume_thread {
+        // 権限の型と sandbox は、いっしょに使えない。型は `config.toml` で選んである。
+        if self.permission_profile().is_none() {
+            params["sandbox"] = json!(sandbox_str(self.sandbox));
+        }
+        let request = match &self.resume_thread {
             Some(thread) => {
                 params["threadId"] = json!(thread);
-                "thread/resume"
+                Request::ThreadResume
             }
-            None => "thread/start",
+            None => Request::ThreadStart,
         };
-        let frame = self.call(Call::Thread, method, params);
+        let frame = self.call(Call::Thread, request, params);
         out.replies.push(frame);
     }
 
@@ -890,7 +946,7 @@ impl CodexSession {
         self.turn_items.clear();
         let frame = self.call(
             Call::TurnStart,
-            "turn/start",
+            Request::TurnStart,
             json!({ "threadId": thread, "input": [{ "type": "text", "text": text }] }),
         );
         out.replies.push(frame);
@@ -939,7 +995,11 @@ impl CodexSession {
                 self.stage = Stage::AwaitAuth;
                 out.replies
                     .push(json!({ "method": "initialized" }).to_string());
-                let frame = self.call(Call::Auth, "account/read", json!({ "refreshToken": false }));
+                let frame = self.call(
+                    Call::Auth,
+                    Request::AccountRead,
+                    json!({ "refreshToken": false }),
+                );
                 out.replies.push(frame);
             }
             Call::Auth => {
@@ -953,7 +1013,9 @@ impl CodexSession {
             Call::Settings(read) => {
                 let cwd = self.cwd.display().to_string();
                 let refusal = match (self.known, result.filter(|_| !failed)) {
-                    (Some(known), Some(result)) => read.refusal(known, &cwd, result),
+                    (Some(known), Some(result)) => {
+                        read.refusal(known, self.dirs.as_ref(), &cwd, result)
+                    }
                     _ => Some("読み返せない".into()),
                 };
                 if let Some(key) = refusal {
@@ -976,15 +1038,11 @@ impl CodexSession {
                     .and_then(|r| r.get("thread"))
                     .and_then(|t| t.get("id"))
                     .and_then(Value::as_str);
-                // 有効な方針・sandbox を応答で照合する。欠落や不一致は拒否（ターン開始で上書きしない）。
+                // 有効な方針と権限を応答で照合する。欠落や不一致は拒否（ターン開始で上書きしない）。
                 let policy = result
                     .and_then(|r| r.get("approvalPolicy"))
                     .and_then(Value::as_str);
-                // sandbox は型付きオブジェクト（{"type":"readOnly",…}）。文字列は固定版の形ではないので拒否する。
-                // 種別に加え、実効値（networkAccess・writableRoots・/tmp 系）も検査する。
-                let sandbox = result
-                    .and_then(|r| r.get("sandbox"))
-                    .filter(|v| sandbox_effective_ok(v, self.sandbox, &self.cwd));
+                let permitted = result.is_some_and(|r| self.permissions_ok(r));
                 // 承認の送り先は人。欠落・不一致（自動レビュー等）は作業開始前に拒否する。
                 let reviewer = result
                     .and_then(|r| r.get("approvalsReviewer"))
@@ -995,10 +1053,10 @@ impl CodexSession {
                     .resume_thread
                     .as_deref()
                     .is_none_or(|asked| Some(asked) == thread);
-                match (thread, policy, sandbox, reviewer) {
-                    (Some(thread), Some(p), Some(s), Some(r))
+                match (thread, policy, reviewer) {
+                    (Some(thread), Some(p), Some(r))
                         if p == policy_str(self.policy)
-                            && s.is_object()
+                            && permitted
                             && r == APPROVALS_REVIEWER
                             && cwd_ok
                             && resumed_ok =>
@@ -1443,7 +1501,8 @@ impl CodexSession {
             .as_ref()
             .is_none_or(|start| start.started.as_ref() == of)
             && !self.stops.iter().any(|stop| stop.what == StopOf::Attempt);
-        let allow = binding.allow_in_scope && reflected && going && settled;
+        let allow =
+            binding.allow_in_scope && reflected && going && settled && self.accept_pass().is_some();
         let deny = binding.decline_representable;
         [
             (allow, ApprovalChoice::AllowOnce),
@@ -1526,11 +1585,17 @@ impl CodexSession {
             self.unsupported = self.unsupported.saturating_add(1);
             out.replies.push(rpc_error(&rpc, "unsupported request"));
             self.request_interrupt(false, out);
+            if self.permission_profile().is_some() {
+                self.count_uninvited(now, out);
+            }
             return;
         };
         if self.stage != Stage::Ready {
             // ターンを始めていないのに、承認を求めてきた。
             return self.reject(now, out);
+        }
+        if self.permission_profile().is_some() {
+            return self.decline_uninvited(&rpc, params, now, out);
         }
         if params.get("threadId").and_then(Value::as_str) != self.thread_id.as_deref() {
             // 別のスレッドの要求への承認転送は受けない。
@@ -1586,6 +1651,38 @@ impl CodexSession {
             }),
         };
         self.open_card(binding, kind, shown, now, out);
+    }
+
+    /// 確認を使わない Codex からの確認を、だれにも見せずに断る。束縛を作らないので、後から答える道もない。
+    fn decline_uninvited(
+        &mut self,
+        rpc: &RpcId,
+        params: &Value,
+        now: Timestamp,
+        out: &mut SessionOutput,
+    ) {
+        let offered = decisions(params);
+        let offers = |decision: &str| offered.iter().any(|d| d == decision);
+        if offers("decline") {
+            out.replies.push(rpc_reply(rpc, Decision::Decline));
+        } else if offers("cancel") {
+            out.replies.push(rpc_reply(rpc, Decision::Cancel));
+        } else {
+            out.replies.push(rpc_error(rpc, "unsupported request"));
+            self.request_interrupt(false, out);
+        }
+        self.count_uninvited(now, out);
+    }
+
+    fn count_uninvited(&mut self, now: Timestamp, out: &mut SessionOutput) {
+        self.uninvited += 1;
+        eprintln!(
+            "deck-agent: 確認を使わない Codex が、確認か質問をした（{}回目）",
+            self.uninvited
+        );
+        if self.uninvited >= MAX_UNINVITED {
+            self.reject(now, out);
+        }
     }
 
     /// 束縛を登録し、判断待ち（カード）を開く。出し直しにも使う。
@@ -1670,17 +1767,7 @@ impl CodexSession {
         kind: ApprovalMethod,
         params: &Value,
     ) -> (String, bool, Vec<String>, CardText) {
-        let decisions: Vec<String> =
-            match params.get("availableDecisions").and_then(Value::as_array) {
-                // `acceptForSession` や amendment のオブジェクトは割り当てない（文字列の accept/decline/cancel だけ）。
-                Some(list) => list
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|d| DEFAULT_DECISIONS.contains(d))
-                    .map(String::from)
-                    .collect(),
-                None => DEFAULT_DECISIONS.map(String::from).to_vec(),
-            };
+        let decisions = decisions(params);
         let reason = given(params, "reason");
         match kind {
             ApprovalMethod::CommandExecution => {
@@ -1914,7 +2001,7 @@ impl CodexSession {
             stop.sent = true;
             let frame = self.call(
                 Call::Interrupt,
-                "turn/interrupt",
+                Request::TurnInterrupt,
                 json!({ "threadId": thread, "turnId": turn.0 }),
             );
             out.replies.push(frame);
@@ -1975,8 +2062,18 @@ fn admit_to_expire(e: Admit) -> ExpireApprovalErrorKind {
     }
 }
 
-fn rpc_reply(rpc: &RpcId, decision: &str) -> String {
-    json!({ "id": rpc.to_value(), "result": { "decision": decision } }).to_string()
+/// 要求が受け付ける答え。`acceptForSession` や amendment のオブジェクトは割り当てない（文字列の
+/// accept/decline/cancel だけ）。
+fn decisions(params: &Value) -> Vec<String> {
+    match params.get("availableDecisions").and_then(Value::as_array) {
+        Some(list) => list
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|d| DEFAULT_DECISIONS.contains(d))
+            .map(String::from)
+            .collect(),
+        None => DEFAULT_DECISIONS.map(String::from).to_vec(),
+    }
 }
 
 /// 断られた・失敗したわけの文。1行にして、長すぎれば、伏字の効かない切れ端を残さないように [`keep`] で切る。
@@ -2332,7 +2429,7 @@ impl ExecutorSession for CodexSession {
         let mut out = SessionOutput::default();
         let frame = self.call(
             Call::Initialize,
-            "initialize",
+            Request::Initialize,
             json!({
                 "clientInfo": { "name": "project-deck", "title": "ProjectDeck", "version": "1" },
                 // 残ったコマンドを止める口に要る。
@@ -2564,6 +2661,11 @@ impl ExecutorSession for CodexSession {
         self.fatal
     }
 
+    fn fatal_why(&self) -> Option<&'static str> {
+        (self.uninvited >= MAX_UNINVITED)
+            .then_some("Codex が、使わないはずの確認や質問を繰り返した")
+    }
+
     fn set_generation(&mut self, generation: LaunchGeneration) {
         self.bindings = ApprovalBindings::new(self.session.id.clone(), generation);
     }
@@ -2600,7 +2702,7 @@ impl ExecutorSession for CodexSession {
             return Err(ApprovalAnswerSessionError::AdapterFailure);
         }
         enum Reply {
-            Decision(&'static str),
+            Decision(Decision),
             Unrepresentable,
         }
         let reply = match answer.choice {
@@ -2608,20 +2710,29 @@ impl ExecutorSession for CodexSession {
                 // 検査の後に止めたターンが、また今のターンに戻っていることもあるので、止めた回数でも見る。
                 let asked = answer.stamp.as_ref();
                 let stopped = asked.is_some_and(|stamp| stamp.0 != self.stop_count);
-                if stopped || !self.choices(&binding).contains(&ApprovalChoice::AllowOnce) {
+                let open = !stopped && self.choices(&binding).contains(&ApprovalChoice::AllowOnce);
+                let Some(pass) = self.accept_pass().filter(|_| open) else {
                     // 保存する前の検査のあとに、範囲の外になった。人の確定は残し、返信は作らない（A7）。
                     self.bindings.consume(&answer.request_id);
                     let output = self.close_request(&answer.request_id, now);
                     let target = self.target(binding.turn);
                     return Ok(ApprovalAnswerPlan::AbortBeforeReply { output, target });
-                }
-                Reply::Decision("accept")
+                };
+                Reply::Decision(Decision::Accept(pass))
             }
-            ApprovalChoice::Deny if binding.decline_representable => Reply::Decision("decline"),
-            ApprovalChoice::Deny if binding.cancel_representable => Reply::Decision("cancel"),
-            ApprovalChoice::Cancel if binding.cancel_representable => Reply::Decision("cancel"),
+            ApprovalChoice::Deny if binding.decline_representable => {
+                Reply::Decision(Decision::Decline)
+            }
+            ApprovalChoice::Deny if binding.cancel_representable => {
+                Reply::Decision(Decision::Cancel)
+            }
+            ApprovalChoice::Cancel if binding.cancel_representable => {
+                Reply::Decision(Decision::Cancel)
+            }
             // 取消と同じ効果が確認済みの拒否があれば元 ID へ返す。
-            ApprovalChoice::Cancel if binding.decline_representable => Reply::Decision("decline"),
+            ApprovalChoice::Cancel if binding.decline_representable => {
+                Reply::Decision(Decision::Decline)
+            }
             _ => Reply::Unrepresentable,
         };
         let consumed = self
@@ -2686,7 +2797,7 @@ impl ExecutorSession for CodexSession {
         let output = self.close_request(&expiry.request_id, now);
         if binding.decline_representable {
             self.arm(&expiry.request_id, None, &consumed.rpc_id);
-            let frame = rpc_reply(&consumed.rpc_id, "decline");
+            let frame = rpc_reply(&consumed.rpc_id, Decision::Decline);
             let target = self.target(consumed.turn);
             Ok(ExpiryPlan::Decline {
                 output,

@@ -228,6 +228,12 @@ async fn what_is_not_the_works_failure_is_not_counted() {
     hear(limit(false));
     fail(&h, &worker);
     assert_eq!(count(&h), 1, "枠切れ");
+    // Codex の利用上限は、ターンの終わりのわけだけで分かる。
+    for _ in 0..3 {
+        let stop = Some(deck_agent::USAGE_LIMIT);
+        h.emit(vec![finished(&worker, "t", stop, true)]);
+    }
+    assert_eq!(count(&h), 1, "Codex の利用上限");
     // 利用者が止めた、セッションを閉じた。
     h.emit(vec![
         finished(&worker, "t", Some("interrupted"), false),

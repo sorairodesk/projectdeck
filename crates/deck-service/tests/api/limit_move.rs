@@ -1553,6 +1553,135 @@ async fn a_move_already_begun_only_closes_the_old_conversation() {
     assert_eq!(badge(&h, 1).await, None);
 }
 
+/// 利用者が、Issue #1 の作業で Codex の会話を開く。最初の文はない。
+fn codex_opens(h: &Harness, state: SessionState) -> SessionId {
+    let id = SessionId("by-codex".into());
+    let DeckEvent::SessionUpdated(mut codex) = in_state(&id, state) else {
+        unreachable!()
+    };
+    codex.provider = Provider::Codex;
+    codex.role = Some(SessionRole::Work);
+    codex.started_at = Some(h.clock.now());
+    h.emit(vec![
+        DeckEvent::SessionUpdated(codex),
+        DeckEvent::BindingAdded(work_binding(1, &id)),
+    ]);
+    id
+}
+
+/// 手の空いた Codex が同じ作業を持っていれば、続きとはみなさず、重ねて始めもしない。枠が戻ったら、止まった会話で1回だけ
+/// 続ける。dot が頼み直していれば、渡していないことを知らせる（#2171）。
+#[tokio::test]
+async fn an_idle_codex_sends_the_stopped_work_back_to_the_reset() {
+    for case in ["待つ間", "前から", "頼み直したあと", "頼み直しの承認の前"] {
+        let before = case == "前から";
+        let asked_again = case == "頼み直したあと";
+        let approved = case == "頼み直しの承認の前";
+        let (h, app) = deck(TEAM_FIRST).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let first = started(&h, &app, 1, "opus").await;
+        h.advance(60);
+        if before {
+            codex_opens(&h, SessionState::Idle);
+            h.advance(60);
+        }
+        stop_by_limit(&h, &first, "t1");
+        assert!(h.service.limit_moved(&first), "{case}");
+        if asked_again {
+            let session = limit(&h, RateLimitKind::Session, 3_600);
+            let here = HostId(HERE.into());
+            h.service.note_claude_account_limit(None, &here, session);
+            let held = ask_start(&h, &app, 1, "sonnet").await;
+            assert_eq!(held["status"], "waiting", "{held}");
+        }
+        let mut ask = None;
+        if approved {
+            set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "ask").await;
+            let held = ask_start(&h, &app, 1, "sonnet").await;
+            assert_eq!(held["status"], "awaiting_approval", "{held}");
+            let open = h.state().await.attention.into_iter();
+            ask = open.map(|a| a.id).find(|id| id.0.starts_with("dot-write:"));
+        }
+        h.advance(1);
+        if !before {
+            codex_opens(&h, SessionState::Idle);
+        }
+        if approved {
+            let refused = answer(&h, &ask.unwrap(), allow(), "yes").await;
+            let error = error(refused, ApiErrorKind::Conflict).await;
+            assert!(
+                error.message.contains("Codex の会話が持っている"),
+                "{error:?}"
+            );
+            assert!(h.service.limit_moved(&first), "待ちは残す");
+        }
+        look(&h);
+        assert!(!h.service.limit_moved(&first), "{case}");
+        assert_eq!((starts(&h).len(), closes(&h).len()), (1, 0), "{case}");
+        assert_eq!(told(&h, "続けられませんでした"), 0, "{case}");
+        let label = badge(&h, 1).await.unwrap();
+        assert!(label.contains("戻ったら同じ会話で続ける"), "{case} {label}");
+        let asked = || sent_to(&h, &first, "同じ会話で続けます");
+        h.advance(3_600);
+        assert_eq!(asked(), 0, "{case}");
+        for _ in 0..4 {
+            h.advance(600);
+            look(&h);
+        }
+        assert_eq!((asked(), starts(&h).len()), (1, 1), "{case}");
+        let undelivered = told(
+            &h,
+            "同じ作業を Codex の会話が持っているので、新しくは始めません",
+        );
+        assert_eq!(undelivered, usize::from(asked_again), "{case}");
+        assert!(closes(&h).is_empty(), "{case}");
+    }
+}
+
+/// Codex が動いている間は待ち、終われば次のアカウントで続ける。枠が戻ってからも、動いている間は続きを頼まない。
+#[tokio::test]
+async fn a_working_codex_only_delays_the_stopped_work() {
+    for ends in [true, false] {
+        let (h, app) = deck(TEAM_FIRST).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let first = started(&h, &app, 1, "opus").await;
+        stop_by_limit(&h, &first, "t1");
+        h.advance(1);
+        let codex = codex_opens(&h, SessionState::Working);
+        look(&h);
+        assert!(h.service.limit_moved(&first));
+        assert_eq!((starts(&h).len(), closes(&h).len()), (1, 0));
+        let asked = || sent_to(&h, &first, "同じ会話で続けます");
+        let mut now = h.state().await.sessions;
+        let mut now = now.swap_remove(now.iter().position(|s| s.id == codex).unwrap());
+        let mut turn = |state| {
+            now.state = state;
+            h.emit(vec![DeckEvent::SessionUpdated(now.clone())]);
+        };
+        if ends {
+            turn(SessionState::Done);
+            h.advance(180);
+            look(&h);
+            assert_eq!((starts(&h).len(), asked()), (2, 0));
+            assert_eq!(closes(&h), [first]);
+            continue;
+        }
+        turn(SessionState::Idle);
+        look(&h);
+        assert!(!h.service.limit_moved(&first));
+        turn(SessionState::Working);
+        h.advance(4_200);
+        look(&h);
+        assert_eq!(asked(), 0);
+        turn(SessionState::Idle);
+        for _ in 0..3 {
+            h.advance(600);
+            look(&h);
+        }
+        assert_eq!((starts(&h).len(), asked()), (1, 1));
+    }
+}
+
 /// 待つ間に止まった会話へ届き、また枠切れで失敗した頼みは、次のアカウントも一時使えなかったときも、dot が
 /// 頼み直したときも、新しい会話に渡る。
 #[tokio::test]

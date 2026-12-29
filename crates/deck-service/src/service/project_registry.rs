@@ -149,6 +149,17 @@ impl ProjectRegistry {
         }
     }
 
+    /// 使っている企画の ID。`projects.json` を読むだけで、何も作らない（`--check` でも呼ぶ）。読めなければ、設定のファイル
+    /// の企画だけ。
+    pub fn in_use(data_dir: &Path, config: Vec<ProjectConfig>) -> HashSet<ProjectId> {
+        let saved = read(&data_dir.join(PROJECTS_FILE)).unwrap_or_else(|error| {
+            eprintln!("deck-service: {error}");
+            Saved::default()
+        });
+        let catalog = saved.catalog(&config);
+        catalog.projects().iter().map(|p| p.id.clone()).collect()
+    }
+
     /// GitHub を読み書きする部品に渡す、共有の一覧。
     pub fn catalog(&self) -> ProjectCatalog {
         self.catalog.clone()

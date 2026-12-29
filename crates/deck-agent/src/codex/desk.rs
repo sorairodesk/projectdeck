@@ -46,6 +46,8 @@ pub enum CodexRefusal {
     Binary(BinaryRefusal),
     /// このフォルダを、本人だけが使えるフォルダとして用意できない。
     Folder(PathBuf),
+    /// 道のりを、権限の型に字のとおりに書けない。
+    FolderName,
 }
 
 /// 画面にも出すので、パスは入れない（起動の記録に出す）。
@@ -62,6 +64,9 @@ impl fmt::Display for CodexRefusal {
             Self::Folder(_) => {
                 f.write_str("Codex 用のフォルダを、本人だけが使えるフォルダとして用意できない")
             }
+            Self::FolderName => f.write_str(
+                "Codex 用のフォルダの道のりに、使えない文字がある（* ? [ ] { } ! \\ か、UTF-8 でない字。data_dir を変えると使える）",
+            ),
         }
     }
 }
@@ -161,6 +166,10 @@ impl CodexDesk {
             etc_codex: ETC_CODEX.into(),
             etc_codex_sha256: None,
         };
+        if known.profile().is_some() && dirs.private().is_none() {
+            eprintln!("deck-agent: {}: 使えない文字がある", root.display());
+            return Err(CodexRefusal::FolderName);
+        }
         for dir in [root, &dirs.codex_home, &dirs.home] {
             private_dir(dir).map_err(|error| {
                 eprintln!("deck-agent: {}: {error}", dir.display());
@@ -168,6 +177,7 @@ impl CodexDesk {
             })?;
         }
         profile.dirs = Some(dirs.clone());
+        profile.approval_policy = known.approval_policy();
         Ok(Self {
             executor: CodexAppServerExecutor::new(profile),
             supervision,
@@ -187,6 +197,11 @@ impl CodexDesk {
 
     pub fn version(&self) -> &'static str {
         self.known.version
+    }
+
+    /// 起こした Codex の権限の上限（[`KnownVersion::permission_limit`]）。
+    pub fn permission_limit(&self) -> serde_json::Value {
+        self.known.permission_limit()
     }
 
     /// `spec` を起こしてよいか。`config.toml` は [`Self::configure`] で書くので、違っていても断らない。起こすときに、
@@ -222,6 +237,8 @@ impl CodexDesk {
     /// `config.toml` を `spec` のものに書き直す。同時に動かす Codex は1つなので、前の会話の分は残さない。
     pub fn configure(&self, spec: &LaunchSpec) -> io::Result<()> {
         let cwd = spec.cwd.to_str().ok_or(ErrorKind::InvalidInput)?;
+        let config = render_config(self.known, &self.dirs, &[cwd]);
+        let config = config.ok_or(ErrorKind::InvalidInput)?;
         match fs::remove_file(&self.draft) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
             _ => {}
@@ -231,7 +248,7 @@ impl CodexDesk {
             .create_new(true)
             .mode(0o600)
             .open(&self.draft)?;
-        file.write_all(render_config(self.known, &[cwd]).as_bytes())?;
+        file.write_all(config.as_bytes())?;
         file.sync_all()?;
         fs::rename(&self.draft, self.dirs.codex_home.join("config.toml"))
     }
@@ -261,6 +278,7 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Approvals;
     use super::*;
     use crate::testing::TempDir;
     use std::os::unix::fs::PermissionsExt;
@@ -280,6 +298,7 @@ mod tests {
         codex_home: &[],
         settings: &[],
         ignored: &[],
+        approvals: Approvals::Asked,
     }];
 
     fn known_profile(program: &Path) -> CodexProfile {

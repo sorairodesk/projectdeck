@@ -296,6 +296,9 @@ pub struct CodexView {
     /// この Deck で Codex を使えないわけ（画面に出せる文）。なければ使える。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// Codex で始められる企画。使えない間は空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectId>,
     /// まだ終わったと確かめられない Codex の会話。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guards: Vec<CodexGuard>,
@@ -370,6 +373,7 @@ mod tests {
         assert_eq!(shape(&CodexView::default()), serde_json::json!({}));
         let view = CodexView {
             refused: Some("まだ使えない".into()),
+            projects: vec![ProjectId("p".into())],
             guards: vec![CodexGuard {
                 session: SessionId("c".into()),
                 ending: true,
@@ -378,6 +382,7 @@ mod tests {
         };
         let mut json = serde_json::json!({
             "refused": "まだ使えない",
+            "projects": ["p"],
             "guards": [{ "session": "c", "ending": true }],
             "held": ["s"],
         });

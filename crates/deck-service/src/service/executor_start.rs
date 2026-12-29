@@ -4,6 +4,7 @@
 //! 1つにまとめて保存先に残す（予約）。予約の前の断りは、何も残さない。予約の後の失敗は、終わったセッションとして残り、
 //! わけを会話の中で知らせる。
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +16,6 @@ use deck_api::*;
 use deck_store::{
     NewExecutorBinding, NewMessage, QueueTarget, Reserved, SessionReservation, StoreError,
 };
-use serde_json::json;
 
 use super::executor_guard::{Held, guard_refusal};
 use super::sessions::work_hint;
@@ -23,7 +23,7 @@ use super::{
     Remembered, Service, agent_error, api_error, batch, conflict, internal, invalid, launch_spec,
     lock, project_of,
 };
-use crate::{CodexGate, CodexPort};
+use crate::{CODEX_FILE, CodexGate, CodexPort};
 
 /// 保存先に残す、プロファイルの名前。今は1つだけ。
 const PROFILE: &str = "default";
@@ -44,7 +44,8 @@ impl Service {
         let _ = self.codex.set(port);
     }
 
-    fn codex_gate(&self) -> Result<Arc<dyn CodexGate>, ApiError> {
+    /// Codex の口と、使ってよい企画。
+    fn codex_gate(&self) -> Result<(Arc<dyn CodexGate>, &BTreeSet<ProjectId>), ApiError> {
         match self.codex.get() {
             None | Some(CodexPort::Off) => {
                 Err(invalid(format!("{NO_SETTING}ので、Codex では始められない")))
@@ -53,7 +54,7 @@ impl Service {
                 let refused = conflict(format!("この Deck では、まだ Codex を使えない: {why}"));
                 Err(refused.with_approval_kind(kind))
             }
-            Some(CodexPort::Ready(gate)) => Ok(gate.clone()),
+            Some(CodexPort::Ready(gate, projects)) => Ok((gate.clone(), projects)),
         }
     }
 
@@ -89,7 +90,7 @@ impl Service {
         }
         let targets = vec![request.target.clone()];
         let primary = self.check_start_targets(SessionRole::Work, &targets)?;
-        let gate = self.codex_gate()?;
+        let (gate, allowed) = self.codex_gate()?;
         self.refuse_while_draining()?;
         if !lock(&self.executor_guards).is_empty() {
             return Err(conflict(UNRECLAIMED).with_approval_kind(approval_kinds::UNRECLAIMED));
@@ -101,6 +102,12 @@ impl Service {
         {
             let state = lock(&self.inner).store.state()?;
             let project = project_of(primary, &state.tracks);
+            if !project.is_some_and(|project| allowed.contains(project)) {
+                let refused = conflict(format!(
+                    "この企画では Codex を使えない（{CODEX_FILE} の projects にない）"
+                ));
+                return Err(refused.with_approval_kind(approval_kinds::APPROVAL_POLICY_REJECTED));
+            }
             self.ensure_place_here(&state, project)?;
         }
 
@@ -199,8 +206,7 @@ impl Service {
             codex_home_hash: inputs,
             profile: PROFILE.into(),
             profile_version: gate.version().into(),
-            permission_limit: json!({ "approval_policy": "on-request", "sandbox": "read-only" })
-                .to_string(),
+            permission_limit: gate.permission_limit(),
         };
         let mut events = vec![DeckEvent::SessionUpdated(gate.record(
             spec,

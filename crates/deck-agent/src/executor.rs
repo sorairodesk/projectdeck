@@ -499,6 +499,10 @@ pub trait ExecutorSession: Send {
     fn fatal(&self) -> bool {
         false
     }
+    /// 信用できなくなったわけのうち、会話に出す文が決まっているもの（「…ので」に続く）。
+    fn fatal_why(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// [`ExecutorSession::begin_send`] の結果。

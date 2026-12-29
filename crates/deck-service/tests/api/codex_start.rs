@@ -86,6 +86,23 @@ impl CodexGate for Gate {
     fn version(&self) -> &str {
         self.desk.version()
     }
+
+    fn permission_limit(&self) -> String {
+        CodexGate::permission_limit(&self.desk)
+    }
+}
+
+/// 試験の企画だけで使えるようにする。
+fn allowed() -> std::collections::BTreeSet<ProjectId> {
+    [ProjectId("p".into())].into()
+}
+
+/// 使えて、何も残っていない時の見え方。
+pub(crate) fn ready() -> CodexView {
+    CodexView {
+        projects: allowed().into_iter().collect(),
+        ..CodexView::default()
+    }
 }
 
 /// 保存先と、Codex の置き場所。開き直すと、サービスを起動し直した形になる。
@@ -210,7 +227,8 @@ impl Disk {
         let h = with_token(h);
         h.service.set_bot_stop_port(port.clone());
         h.service.poll_works().unwrap();
-        h.service.enable_codex(CodexPort::Ready(gate.clone()));
+        h.service
+            .enable_codex(CodexPort::Ready(gate.clone(), allowed()));
         Deck {
             h,
             gate,
@@ -390,6 +408,10 @@ async fn a_start_is_reserved_before_the_process() {
     );
     assert_eq!(row.binding.workdir, "/tmp/ws-work");
     assert_eq!(row.thread, None);
+    assert_eq!(
+        row.binding.permission_limit,
+        r#"{"approval_policy":"on-request","sandbox":"read-only"}"#
+    );
 
     // 最初の発言は、準備が済むまで渡さずに見せる。
     assert_eq!(d.h.session_queue(&started.id).await, ["実装して"]);
@@ -451,6 +473,29 @@ async fn codex_starts_only_where_it_is_enabled() {
     }
 }
 
+/// `projects` に書いた企画でだけ始められる。Claude は、どの企画でも今までどおり。
+#[tokio::test]
+async fn codex_starts_only_in_a_listed_project() {
+    let files = Place::new("svc-projects");
+    let h = with_token(harness_built(MemoryStore::default(), None, true, None));
+    h.service.poll_works().unwrap();
+    let gate = Arc::new(Gate::new(&files));
+    let other = [ProjectId("other".into())].into();
+    h.service.enable_codex(CodexPort::Ready(gate, other));
+    let shown = h.state().await.codex.unwrap();
+    assert_eq!(shown.projects, [ProjectId("other".into())]);
+    let error = h.service.start_session(on_codex("k"), true).unwrap_err();
+    assert_eq!(error.kind, ApiErrorKind::Conflict);
+    assert!(error.message.contains("projects"), "{error:?}");
+    let kind = error.approval_kind.as_deref();
+    assert_eq!(kind, Some(kinds::APPROVAL_POLICY_REJECTED));
+    assert!(h.launched().is_empty());
+    assert!(h.state().await.sessions.is_empty());
+    h.service
+        .start_session(request("c", 1, None), true)
+        .unwrap();
+}
+
 /// 画面の前の人の要求でなければ、API のトークンがあっても始めない。Claude は今までどおり始められる。
 #[tokio::test]
 async fn only_a_person_at_the_screen_starts_codex() {
@@ -487,7 +532,7 @@ async fn codex_needs_an_api_token() {
     let h = harness_built(MemoryStore::default(), None, true, None);
     h.service.poll_works().unwrap();
     h.service
-        .enable_codex(CodexPort::Ready(Arc::new(Gate::new(&files))));
+        .enable_codex(CodexPort::Ready(Arc::new(Gate::new(&files)), allowed()));
     let why = "この Deck には API のトークンがないので、Codex は使えない（設定の api_token_file）";
     let refused = h.state().await.codex.unwrap().refused;
     assert_eq!(refused.as_deref(), Some(why));
@@ -502,7 +547,7 @@ async fn codex_needs_an_api_token() {
     assert!(h.launched().is_empty());
     assert!(h.state().await.sessions.is_empty());
     let h = with_token(h);
-    assert_eq!(h.state().await.codex, Some(CodexView::default()));
+    assert_eq!(h.state().await.codex, Some(ready()));
 }
 
 /// 予約の前の断りは、何も残さず、わけに合う名前を付ける。直したら、同じ鍵で始められる。
@@ -592,7 +637,7 @@ async fn codex_does_not_ignore_the_chosen_device() {
     let h = with_token(h);
     let files = Place::new("svc-device");
     let gate = Arc::new(Gate::new(&files));
-    h.service.enable_codex(CodexPort::Ready(gate));
+    h.service.enable_codex(CodexPort::Ready(gate, allowed()));
     choose_mac(&h).await;
     let refused = |k: &str| h.service.start_session(on_codex(k), true).unwrap_err();
     let error = refused("k1");
@@ -1320,15 +1365,19 @@ async fn the_bot_is_told_that_only_the_user_starts_codex() {
         assert_eq!(told(&text), None);
     }
 
-    // 使えない Deck では、設定のない Deck と1文字も変わらない。
+    // 使えない Deck と、使ってよい企画がこの Deck にない時は、設定のない Deck と1文字も変わらない。
+    let files = Place::new("bot-told-other");
+    let gate: Arc<dyn CodexGate> = Arc::new(Gate::new(&files));
+    let elsewhere = [ProjectId("other".into())].into();
     for port in [
+        CodexPort::Ready(gate, elsewhere),
         CodexPort::Off,
         CodexPort::Refused {
             why: "隔離の確認がない".into(),
             kind: kinds::APPROVAL_POLICY_REJECTED,
         },
     ] {
-        let h = harness_built(MemoryStore::default(), None, true, None);
+        let h = with_token(harness_built(MemoryStore::default(), None, true, None));
         let app = set_up_dot(&h, "").await;
         crate::start_queue::monitor(&h, crate::start_queue::ROOMY);
         let before = state(&app, None).await;
