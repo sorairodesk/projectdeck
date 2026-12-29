@@ -6,6 +6,8 @@
 //!     <実行ファイル> --ignored --test-threads=1
 //! ```
 //!
+//! 本体をユニットの1段下で動かす形は、`-p DelegateSubgroup=deck` を足す（systemd 254 以上）。CI は両方の形で回す。
+//!
 //! ユニットは試験の終わりに消える。中で起こしたプロセスと cgroup が残っていないことも、試験が確かめる。
 
 #![cfg(target_os = "linux")]

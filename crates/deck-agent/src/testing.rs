@@ -51,6 +51,8 @@ impl FakeCgroup {
         let (cgroup, proc) = (fake.cgroup(), fake.proc());
         let unit = fake.at(FAKE_UNIT);
         fs::create_dir_all(&unit).unwrap();
+        fs::write(unit.join("cgroup.controllers"), "memory pids\n").unwrap();
+        fs::write(unit.join("cgroup.subtree_control"), "").unwrap();
         fs::write(cgroup.join("cgroup.controllers"), "cpu memory\n").unwrap();
         fs::write(
             unit.join("cgroup.procs"),
@@ -91,6 +93,19 @@ impl FakeCgroup {
         }
     }
 
+    /// 本体を、ユニットの1段下へ移した形にする。
+    pub fn move_below_unit(&self) {
+        let below = format!("{FAKE_UNIT}/deck");
+        fs::create_dir(self.at(&below)).unwrap();
+        fs::write(
+            self.at(&below).join("cgroup.procs"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+        fs::write(self.at(FAKE_UNIT).join("cgroup.procs"), "").unwrap();
+        fs::write(self.proc().join("self/cgroup"), format!("0::{below}\n")).unwrap();
+    }
+
     /// 使えると確かめた状態。
     pub fn ready(self: &std::sync::Arc<Self>) -> crate::ExecCgroup {
         let exec = crate::ExecCgroup::detect_in(true, self.paths());
@@ -114,8 +129,17 @@ impl crate::FakeKernel for FakeCgroup {
             ("cgroup.procs", ""),
             ("cgroup.kill", ""),
             ("cgroup.events", "populated 0\nfrozen 0\n"),
+            ("cgroup.controllers", "memory pids\n"),
+            ("cgroup.subtree_control", ""),
         ] {
             fs::write(dir.join(name), text).unwrap();
+        }
+        // kernel は、親がコントローラーを有効にしている cgroup にだけ、上限のファイルを作る。
+        let parent = dir.parent().unwrap().join("cgroup.subtree_control");
+        if fs::read_to_string(parent).is_ok_and(|enabled| enabled.contains("+memory")) {
+            for name in ["memory.max", "pids.max"] {
+                fs::write(dir.join(name), "").unwrap();
+            }
         }
     }
 
@@ -138,7 +162,15 @@ impl crate::FakeKernel for FakeCgroup {
         if self.sticky.load(Ordering::SeqCst) {
             return Err(std::io::ErrorKind::ResourceBusy.into());
         }
-        for name in ["cgroup.procs", "cgroup.kill", "cgroup.events"] {
+        for name in [
+            "cgroup.procs",
+            "cgroup.kill",
+            "cgroup.events",
+            "cgroup.controllers",
+            "cgroup.subtree_control",
+            "memory.max",
+            "pids.max",
+        ] {
             let _ = fs::remove_file(dir.join(name));
         }
         Ok(())

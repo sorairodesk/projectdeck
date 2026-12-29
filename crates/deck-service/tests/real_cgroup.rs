@@ -2,6 +2,8 @@
 //!
 //! ```sh
 //! cargo test -p deck-service --test real_cgroup -- --ignored --test-threads=1
+//! # 本体をユニットの1段下で動かす形（systemd 254 以上）
+//! DECK_TEST_DELEGATE_SUBGROUP=deck cargo test -p deck-service --test real_cgroup -- --ignored --test-threads=1
 //! ```
 //!
 //! 利用者単位の systemd（`systemd-run --user`）と cgroup v2 が要るので、普段は飛ばす。ユニットは `deck-test-…` の
@@ -107,6 +109,10 @@ impl Deck {
         }
         if ready {
             command.args(["-p", "Delegate=yes", "-E", "DECK_EXEC_CGROUP=1"]);
+            let below = std::env::var("DECK_TEST_DELEGATE_SUBGROUP");
+            if let Some(name) = below.ok().filter(|name| !name.is_empty()) {
+                command.args(["-p", &format!("DelegateSubgroup={name}")]);
+            }
         }
         let done = command
             .args(["-E", &format!("PATH={}:/usr/bin:/bin", at("bin"))])

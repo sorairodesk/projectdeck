@@ -270,15 +270,66 @@ jobs:
       - name: 作業のビルドと試験を箱に入れる試験
         run: python3 .github/scripts/named_tests.py cargo test -p deck-agent --lib --locked -- --ignored real_box
 
-  # ブランチ保護の必須の検査の名前（`test`）を保つためのまとめ。5つのどれかが落ちた・止まった・飛ばされた
+  # 本物の cgroup v2 で、実行ごとの停止の証拠と Codex の上限を確かめる試験（`--ignored`）。委任されたユニットが
+  # 要るので、ふつうの試験では飛ばす。Deck の本体がユニットの直下の形と、1段下（`DelegateSubgroup=`）の形の両方で回す。
+  cgroup:
+    needs: scope
+    if: ${{ needs.scope.outputs.sandbox == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: 利用者単位の systemd を使えるようにする
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          for _ in $(seq 30); do
+            XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user list-units >/dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          echo "::error::利用者単位の systemd に届かない"; exit 1
+      - name: 実行役の cgroup の試験（直下と1段下）
+        run: |
+          built() {
+            cargo test -p deck-agent --locked --no-run --message-format=json "$@" \
+              | jq -r 'select(.reason == "compiler-artifact" and .profile.test) | .executable // empty'
+          }
+          stop=$(built --test stop_real_cgroup)
+          lib=$(built --lib)
+          in_unit() {
+            systemd-run --user --wait --pipe --collect -p Delegate=yes -p KillMode=mixed -p RuntimeMaxSec=600 \
+              -E DECK_EXEC_CGROUP=1 "$@"
+          }
+          for form in "" "-p DelegateSubgroup=deck"; do
+            # shellcheck disable=SC2086
+            in_unit $form "$stop" --ignored --test-threads=1
+            # shellcheck disable=SC2086
+            in_unit $form "$lib" --ignored --exact exec_cgroup::tests::real_cgroup_codex_limits \
+              | tee "$RUNNER_TEMP/limits.log"
+            # 名前が変わって0件でも成功で終わるので、数を見る。
+            grep -q '1 passed' "$RUNNER_TEMP/limits.log"
+          done
+      - name: bot の停止を本物の Service で通す試験（直下と1段下）
+        run: |
+          for below in "" deck; do
+            DECK_TEST_DELEGATE_SUBGROUP="$below" \
+              python3 .github/scripts/named_tests.py cargo test -p deck-service --test real_cgroup --locked -- --ignored --test-threads=1
+          done
+
+  # ブランチ保護の必須の検査の名前（`test`）を保つためのまとめ。6つのどれかが落ちた・止まった・飛ばされた
   # ときも、この job が落ちるように `always()` で必ず走らせる（飛ばされた必須の検査は通った扱いになるため）。
   # 飛ばされてよいのは、scope が「関わる変更がない」と決めた job だけ。
   test:
     runs-on: ubuntu-latest
-    needs: [scope, clippy, unit-tests, orca, decision-explanation-feature, sandbox]
+    needs: [scope, clippy, unit-tests, orca, decision-explanation-feature, sandbox, cgroup]
     if: ${{ always() }}
     steps:
-      - name: Clippy・テスト・Orca・説明パック・箱の結果
+      - name: Clippy・テスト・Orca・説明パック・箱・cgroup の結果
         env:
           SCOPE: ${{ needs.scope.result }}
           REASON: ${{ needs.scope.outputs.reason }}
@@ -289,6 +340,7 @@ jobs:
             orca=${{ needs.orca.result }}=${{ needs.scope.outputs.orca }}
             decision-explanation-feature=${{ needs.decision-explanation-feature.result }}=${{ needs.scope.outputs.explanation }}
             sandbox=${{ needs.sandbox.result }}=${{ needs.scope.outputs.sandbox }}
+            cgroup=${{ needs.cgroup.result }}=${{ needs.scope.outputs.sandbox }}
         run: |
           if [ "$SCOPE" != success ]; then
             echo "::error::回す範囲を決める job（scope）が $SCOPE。何も確かめていないので落とす。"
