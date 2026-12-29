@@ -237,3 +237,42 @@ async fn an_idle_claude_before_the_waiting_codex_is_not_offered_to_be_resumed() 
     d.h.service.drop_codex_changes(&id).unwrap();
     assert!(told_of_claude().await > 0);
 }
+
+#[tokio::test]
+async fn an_unreadable_end_can_still_be_dropped() {
+    let disk = Disk::new("wait-unreadable");
+    let d = disk.open();
+    let app = set_up_dot(&d.h, "").await;
+    let id = ended(&disk, &d).await;
+    d.copies.unreadable.store(true, Ordering::SeqCst);
+    d.h.service.settle_codex_waits();
+    d.h.service.settle_codex_waits();
+    let told = d.h.state().await.attention.into_iter();
+    let told = told.filter(|item| item.id.0.starts_with("codex-import-unreadable:"));
+    assert_eq!(told.count(), 1);
+    assert!(waits(&d));
+
+    d.h.service.drop_codex_changes(&id).unwrap();
+    assert!(!waits(&d) && !bot_refused(&d, &app).await);
+}
+
+/// 期限切れを残した後、知らせる前に落ちたもの。
+#[tokio::test]
+async fn an_expiry_not_yet_told_is_told_at_the_next_start() {
+    let disk = Disk::new("wait-untold");
+    let d = disk.open();
+    let id = ended(&disk, &d).await;
+    let mut end = End::default();
+    end.outcome = Some((Outcome::Expired, at(T0)));
+    d.copies.set_end(&id, &end).unwrap();
+    *disk.reuse.lock().unwrap() = Some(d.copies.clone());
+    drop(d);
+
+    let d = disk.open();
+    d.h.service.settle_codex_waits();
+    d.h.service.settle_codex_waits();
+    assert!(end_of(&d, &id).told);
+    let told = d.h.state().await.attention.into_iter();
+    let told = told.filter(|item| item.id.0.starts_with("codex-import-expired:"));
+    assert_eq!(told.count(), 1);
+}
