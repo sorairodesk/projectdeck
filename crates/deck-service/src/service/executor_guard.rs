@@ -357,7 +357,7 @@ impl Service {
 
     /// 取り出した出来事で、段階を進める。出来事を保存する前に呼ぶ。保存が先だと、「中断した会話」に見える間に、
     /// worktree の片付けがそのフォルダに触れる。
-    pub(super) fn follow_executors(&self, events: &[DeckEvent]) {
+    pub(super) fn follow_executors(&self, events: &mut [DeckEvent]) {
         if lock(&self.executors).is_empty() {
             return;
         }
@@ -369,10 +369,12 @@ impl Service {
                 SessionState::Interrupted => self.executor_closing(&session.id),
                 // 消えたと証明した後に出る。起こすのに失敗した子だけは、残っていても出ることがある。
                 SessionState::Done | SessionState::Failed => {
-                    self.change_executor(&session.id, |held| {
-                        if held.phase != Phase::Left {
-                            held.phase = Phase::Gone(session.state);
+                    self.change_executor(&session.id, |held| match held.phase {
+                        // 始められなかったものは、行儀よく終わっても「完了」にしない。
+                        Phase::Left | Phase::Gone(SessionState::Failed) => {
+                            session.state = SessionState::Failed;
                         }
+                        _ => held.phase = Phase::Gone(session.state),
                     });
                 }
                 _ => {}
@@ -1010,7 +1012,7 @@ pub(super) mod tests {
         let mut failed = service.owned_session(&work).unwrap();
         failed.id = id;
         failed.state = SessionState::Failed;
-        service.follow_executors(&[DeckEvent::SessionUpdated(failed)]);
+        service.follow_executors(&mut [DeckEvent::SessionUpdated(failed)]);
         assert_eq!(held(&service), Some((Phase::Left, None)));
     }
 

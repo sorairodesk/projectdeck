@@ -1601,8 +1601,15 @@ async fn codex_is_not_kept_running_on_a_marked_copy() {
     let disk = Disk::new("svc-copy-unwritable");
     let deck = disk.open();
     deck.copies.unwritable.store(true, Ordering::SeqCst);
-    let failed = deck.start(on_codex("k")).unwrap();
-    assert_eq!(failed.state, SessionState::Failed);
+    let id = deck.start(on_codex("k")).unwrap().id;
+    // 終わるように頼んだだけなので、消えるまでは終わらせている途中に見える。
+    deck.until_free(&disk, &id);
+    assert_eq!(deck.session(&id).await.state, SessionState::Failed);
+    let notes = deck.notes(&id).await;
+    assert!(
+        notes.len() == 1 && notes[0].contains("写しの記録を書けない"),
+        "{notes:?}"
+    );
     let sent = deck.world().sent();
     assert!(!sent.iter().any(|frame| frame["method"] == "turn/start"));
 }
