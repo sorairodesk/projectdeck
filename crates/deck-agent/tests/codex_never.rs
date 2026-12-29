@@ -224,20 +224,33 @@ fn a_profile_that_is_not_in_force_is_refused() {
     refused("応答の方針が違う", |o| {
         o.script.policy = Some("on-request".into());
     });
+    // 仮の版の作業フォルダの中と外。欠けた欄は、`/tmp` などへ書けるとみなして断る。
+    let workspace = |roots: Value| {
+        json!({ "type": "workspaceWrite", "networkAccess": false, "writableRoots": roots,
+            "excludeSlashTmp": true, "excludeTmpdirEnvVar": true })
+    };
+    let mut tmp_writable = workspace(json!([]));
+    tmp_writable["excludeSlashTmp"] = json!(false);
     let sandboxes = [
-        json!({ "type": "dangerFullAccess" }),
-        json!({ "type": "workspaceWrite", "networkAccess": true }),
-        json!({ "type": "externalSandbox", "networkAccess": false }),
-        json!("read-only"),
-    ];
-    for (sandbox, ok) in sandboxes
-        .map(|sandbox| (sandbox, false))
-        .into_iter()
-        .chain([(
+        (json!({ "type": "dangerFullAccess" }), false),
+        (
+            json!({ "type": "workspaceWrite", "networkAccess": true }),
+            false,
+        ),
+        (
+            json!({ "type": "externalSandbox", "networkAccess": false }),
+            false,
+        ),
+        (json!("read-only"), false),
+        (workspace(json!(["/"])), false),
+        (tmp_writable, false),
+        (
             json!({ "type": "workspaceWrite", "networkAccess": false }),
-            true,
-        )])
-    {
+            false,
+        ),
+        (workspace(json!([])), true),
+    ];
+    for (sandbox, ok) in sandboxes {
         let mut opts = opts("never-sandbox", |_| {});
         opts.script.sandbox_raw = Some(sandbox.clone());
         assert_eq!(Harness::try_new(opts).is_ok(), ok, "{sandbox}");

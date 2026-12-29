@@ -360,10 +360,13 @@ fn sandbox_effective_ok(policy: &Value, mode: SandboxMode, cwd: &Path) -> bool {
 }
 
 /// 権限の型で起こした thread の応答に、型より広い sandbox が出ているか。出ていないのはよい。知らない種類も、広いとみなす。
-fn sandbox_contradicts(policy: &Value) -> bool {
-    let kinds = [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite].map(sandbox_policy_type);
-    let known = policy["type"].as_str().is_some_and(|t| kinds.contains(&t));
-    !policy.is_null() && !(known && policy["networkAccess"] == false)
+/// `:workspace` の本物の応答は未確認なので、`/tmp` 系の除外か `writableRoots` がない `workspaceWrite` も広いとみなす。
+fn sandbox_contradicts(policy: &Value, cwd: &Path) -> bool {
+    let kinds = [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite];
+    !policy.is_null()
+        && !kinds
+            .into_iter()
+            .any(|mode| sandbox_effective_ok(policy, mode, cwd))
 }
 
 /// 応答の実効 cwd（`thread/start`・`thread/resume` 応答の `cwd`）が、要求した作業ディレクトリと同じか。
@@ -758,7 +761,7 @@ impl CodexSession {
                 let mut active = profile.active.iter();
                 !profile.active.is_empty()
                     && active.all(|(at, want)| result.pointer(at) == Some(&want.json()))
-                    && !sandbox_contradicts(&result["sandbox"])
+                    && !sandbox_contradicts(&result["sandbox"], &self.cwd)
             }
         }
     }
