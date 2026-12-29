@@ -139,3 +139,61 @@ fn a_standby_start_neither_looks_nor_expires() {
     assert_eq!(desk.workshop.end(&desk.id).unwrap(), before);
     assert!(desk.service.codex_changes(&desk.id).is_err());
 }
+
+/// 書いている途中の計画が残ったまま捨てたら、次の起動は続けない。
+#[test]
+fn a_dropped_import_is_not_resumed_at_the_next_start() {
+    let desk = Desk::new();
+    desk.crash("\"writing\"", "1\n");
+    desk.service.drop_codex_changes(&desk.id).unwrap();
+    assert!(
+        !desk
+            .place
+            .copies
+            .record(&desk.id)
+            .unwrap()
+            .join("plan.json")
+            .exists()
+    );
+    desk.service.recover_codex_imports();
+    assert_eq!(desk.outcome(), Some(Outcome::Discarded));
+    assert_eq!(desk.text(), "1\n");
+}
+
+/// 捨てた後、計画を消す前に落ちたもの。
+#[test]
+fn a_plan_left_behind_by_a_drop_is_not_resumed() {
+    let desk = Desk::new();
+    desk.crash("\"writing\"", "1\n");
+    let mut end = desk.workshop.end(&desk.id).unwrap();
+    end.outcome = Some((Outcome::Discarded, Timestamp::from_unix_secs(0).unwrap()));
+    desk.workshop.set_end(&desk.id, &end).unwrap();
+    desk.service.recover_codex_imports();
+    assert_eq!(desk.outcome(), Some(Outcome::Discarded));
+    assert_eq!(desk.text(), "1\n");
+}
+
+#[test]
+fn a_track_is_quiet_only_while_nothing_else_needs_watching() {
+    let home = tempfile::tempdir().unwrap();
+    let service = service(home.path());
+    let id = work_session(&service, home.path());
+    let state = lock(&service.inner).store.state().unwrap();
+    let base = state.sessions.into_iter().find(|s| s.id == id).unwrap();
+    let session = |name: &str, provider, state, secs| AgentSession {
+        id: SessionId(name.into()),
+        provider,
+        state,
+        started_at: Timestamp::from_unix_secs(secs),
+        ..base.clone()
+    };
+    let codex = session("x", Provider::Codex, SessionState::Done, 2);
+    let done = session("d", Provider::ClaudeCode, SessionState::Done, 1);
+    let failed = session("f", Provider::ClaudeCode, SessionState::Failed, 1);
+    let later = session("l", Provider::ClaudeCode, SessionState::Done, 3);
+    let waiting = [codex.id.clone()];
+    assert!(only_waits_for_import(&[&done, &codex], &waiting));
+    assert!(!only_waits_for_import(&[&failed, &codex], &waiting));
+    assert!(!only_waits_for_import(&[&codex, &later], &waiting));
+    assert!(!only_waits_for_import(&[&done], &waiting));
+}

@@ -586,6 +586,10 @@ pub struct Service {
     codex_tidying: Mutex<std::collections::BTreeSet<SessionId>>,
     /// Codex の取り込みを待っている会話（`codex_wait.rs`）。
     codex_waits: Mutex<std::collections::BTreeMap<SessionId, codex_wait::Wait>>,
+    /// `end.json` を読んで書き直す間の鍵（`codex_wait.rs`）。
+    codex_ends: Mutex<()>,
+    /// 期限切れを、まだ利用者に知らせていない会話。
+    codex_untold: Mutex<std::collections::BTreeSet<SessionId>>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
     diff_reads: Arc<tokio::sync::Semaphore>,
     /// 起動して最初の状態にかかった時間を記録に出したか（[`state::Laps`]）。
@@ -1227,6 +1231,8 @@ impl Service {
             codex_starting: Mutex::default(),
             codex_tidying: Mutex::default(),
             codex_waits: Mutex::default(),
+            codex_ends: Mutex::default(),
+            codex_untold: Mutex::default(),
             executor_guards: Mutex::default(),
             executors: Mutex::default(),
             codex_turns: Mutex::default(),

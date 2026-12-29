@@ -1,6 +1,7 @@
 //! Codex の取り込み待ち（#90）。写しを扱う部品は [`crate::codex_start::Copies`] の偽物。
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use axum::Router;
 use deck_service::codex_workshop::{CodexWorkshop, End, Outcome};
@@ -43,9 +44,9 @@ async fn the_bot_waits_until_the_changes_are_dropped_but_the_user_does_not() {
     d.copies.changes.store(2, Ordering::SeqCst);
     let id = ended(&disk, &d).await;
 
-    // 調べる前から、待たせる。
+    // 調べる前から、待たせる。終わったときは、何も書かない。
     assert!(waits(&d) && bot_refused(&d, &app).await);
-    assert_eq!(end_of(&d, &id).waiting.unwrap().changes, None);
+    assert_eq!(end_of(&d, &id).waiting, None);
     d.h.service.settle_codex_waits();
     assert_eq!(end_of(&d, &id).waiting.unwrap().changes, Some(2));
     assert!(bot_refused(&d, &app).await);
@@ -145,17 +146,96 @@ async fn a_restart_while_looking_keeps_the_wait() {
     assert_eq!(end_of(&d, &id).outcome.unwrap().0, Outcome::Unchanged);
 }
 
-/// 守りを解いた後、印を書く前に落ちたもの。
+/// 守りを解いた後、`end.json` を書く前に落ちたもの。
 #[tokio::test]
 async fn an_end_that_was_not_recorded_is_picked_up_at_the_next_start() {
     let disk = Disk::new("wait-lost");
     let d = disk.open();
     let id = ended(&disk, &d).await;
-    d.copies.set_end(&id, &End::default()).unwrap();
+    assert_eq!(end_of(&d, &id), End::default());
     *disk.reuse.lock().unwrap() = Some(d.copies.clone());
     drop(d);
 
     let d = disk.open();
     assert!(waits(&d));
     assert!(end_of(&d, &id).waiting.is_some());
+}
+
+/// 閉じる途中の Codex には、まだ印がない。写しは作業フォルダと別なので、守りには当たらない。
+#[tokio::test]
+async fn the_bot_waits_for_a_closing_codex() {
+    let mut disk = Disk::new("wait-closing");
+    disk.grace = Duration::from_secs(30);
+    let d = disk.open();
+    let apart = tempfile::tempdir().unwrap();
+    d.copies.set_apart(apart.path());
+    let app = set_up_dot(&d.h, "").await;
+    let (id, world) = d.codex("k").await;
+    world.stuck.store(true, Ordering::SeqCst);
+    let _ = d.h.service.close_session(&id);
+    assert!(waits(&d) && bot_refused(&d, &app).await);
+    assert_eq!(d.claude_starts(), 0);
+    // 利用者が始めるのは止めない。
+    let mut request = on_codex("claude");
+    request.provider = None;
+    d.start(request).unwrap();
+}
+
+/// 再起動の後、前の Codex が残っているか分からない間。
+#[tokio::test]
+async fn the_bot_waits_for_a_codex_that_may_be_left_from_the_last_run() {
+    let disk = Disk::new("wait-unknown");
+    let d = disk.open();
+    let apart = tempfile::tempdir().unwrap();
+    d.copies.set_apart(apart.path());
+    let (id, world) = d.codex("k").await;
+    world.descendants_alive.store(true, Ordering::SeqCst);
+    *disk.reuse.lock().unwrap() = Some(d.copies.clone());
+    d.h.service.shutdown();
+    drop(d);
+
+    let d = disk.open();
+    let app = set_up_dot(&d.h, "").await;
+    assert_eq!(d.session(&id).await.state, SessionState::Unknown);
+    assert!(waits(&d) && bot_refused(&d, &app).await);
+    assert_eq!(d.claude_starts(), 0);
+}
+
+#[tokio::test]
+async fn an_unreadable_end_can_still_be_dropped() {
+    let disk = Disk::new("wait-unreadable");
+    let d = disk.open();
+    let app = set_up_dot(&d.h, "").await;
+    let id = ended(&disk, &d).await;
+    d.copies.unreadable.store(true, Ordering::SeqCst);
+    d.h.service.settle_codex_waits();
+    d.h.service.settle_codex_waits();
+    let told = d.h.state().await.attention.into_iter();
+    let told = told.filter(|item| item.id.0.starts_with("codex-import-unreadable:"));
+    assert_eq!(told.count(), 1);
+    assert!(waits(&d));
+
+    d.h.service.drop_codex_changes(&id).unwrap();
+    assert!(!waits(&d) && !bot_refused(&d, &app).await);
+}
+
+/// 期限切れを残した後、知らせる前に落ちたもの。
+#[tokio::test]
+async fn an_expiry_not_yet_told_is_told_at_the_next_start() {
+    let disk = Disk::new("wait-untold");
+    let d = disk.open();
+    let id = ended(&disk, &d).await;
+    let mut end = End::default();
+    end.outcome = Some((Outcome::Expired, at(T0)));
+    d.copies.set_end(&id, &end).unwrap();
+    *disk.reuse.lock().unwrap() = Some(d.copies.clone());
+    drop(d);
+
+    let d = disk.open();
+    d.h.service.settle_codex_waits();
+    d.h.service.settle_codex_waits();
+    assert!(end_of(&d, &id).told);
+    let told = d.h.state().await.attention.into_iter();
+    let told = told.filter(|item| item.id.0.starts_with("codex-import-expired:"));
+    assert_eq!(told.count(), 1);
 }

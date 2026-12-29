@@ -153,10 +153,13 @@ impl Service {
         if self.standby {
             return Vec::new();
         }
-        codex_import::unfinished(copies).unwrap_or_else(|error| {
+        let mut left = codex_import::unfinished(copies).unwrap_or_else(|error| {
             eprintln!("deck-service: 途中の取り込みを探せない: {error}");
             Vec::new()
-        })
+        });
+        // 捨てたものなど、終わり方の決まったものは、続けない。
+        left.retain(|(id, _)| !self.codex_import_closed(id));
+        left
     }
 }
 

@@ -17,6 +17,8 @@ use crate::codex_import;
 use crate::project_registry::write_private;
 
 const END_FILE: &str = "end.json";
+/// `end.json` を読めないまま、利用者が捨てた印。
+const DROPPED_FILE: &str = "dropped";
 /// `end.json` の形の版。知らない版は、読まず、消さない。
 const END_VERSION: u32 = 1;
 
@@ -43,6 +45,9 @@ pub struct End {
     /// 取り込みを待っている（`outcome` が `None` の間）。
     #[serde(default)]
     pub waiting: Option<Waiting>,
+    /// 期限切れを利用者に知らせた。
+    #[serde(default)]
+    pub told: bool,
 }
 
 /// 取り込み待ちの記録。
@@ -52,6 +57,9 @@ pub struct Waiting {
     pub since: Timestamp,
     /// 変わったものと読めなかったものの数。`None` は調べ中。
     pub changes: Option<u64>,
+    /// 途中で止まったまま7日たったことを、利用者に知らせた。
+    #[serde(default)]
+    pub overdue_told: bool,
 }
 
 impl Default for End {
@@ -61,6 +69,7 @@ impl Default for End {
             outcome: None,
             ignored: None,
             waiting: None,
+            told: false,
         }
     }
 }
@@ -82,6 +91,10 @@ pub trait CodexWorkshop: Send + Sync {
     fn end(&self, id: &SessionId) -> Result<End, CopyError>;
     /// 控えのない会話には、何も書かない。
     fn set_end(&self, id: &SessionId, end: &End) -> Result<(), CopyError>;
+    /// `end.json` を読めないまま捨てたか。
+    fn is_dropped(&self, id: &SessionId) -> bool;
+    /// 捨てた印を置く。`end.json` は書き換えない。
+    fn set_dropped(&self, id: &SessionId) -> Result<(), CopyError>;
     /// 無視されるものを消し、消した数を返す。
     fn prune_ignored(&self, id: &SessionId) -> Result<u64, CopyError>;
     /// 取り込みの部品に渡す写し。`None` なら、取り込めない。
@@ -196,6 +209,16 @@ impl CodexWorkshop for Workshop {
         }
         let text = serde_json::to_vec(end).map_err(|error| failed(&path, error))?;
         write_private(&path, &text).map_err(|error| failed(&path, error))
+    }
+
+    fn is_dropped(&self, id: &SessionId) -> bool {
+        let record = self.copies.record(id);
+        record.is_ok_and(|record| record.join(DROPPED_FILE).exists())
+    }
+
+    fn set_dropped(&self, id: &SessionId) -> Result<(), CopyError> {
+        let path = self.copies.record(id)?.join(DROPPED_FILE);
+        write_private(&path, b"").map_err(|error| failed(&path, error))
     }
 
     fn prune_ignored(&self, id: &SessionId) -> Result<u64, CopyError> {

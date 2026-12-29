@@ -43,7 +43,7 @@ mod write;
 
 use originals::Originals;
 use secrets::{Quota, Seen};
-pub use write::{Halt, Import, Imports, State, progress, resume, unfinished, write};
+pub use write::{Halt, Import, Imports, State, abandon, progress, resume, unfinished, write};
 
 const LOOK_FILE: &str = "look.json";
 /// 取り込む中身。名前は中身のハッシュ。

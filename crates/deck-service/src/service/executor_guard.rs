@@ -348,6 +348,16 @@ impl Service {
         held.any(|held| held.phase != Phase::Running)
     }
 
+    /// 前の起動の守りのある Codex と、終わる途中の Codex。
+    pub(super) fn unreleased_codex(&self) -> Vec<SessionId> {
+        let guards = lock(&self.executor_guards).clone();
+        let mut ids: Vec<_> = guards.into_iter().map(|guard| guard.session).collect();
+        let executors = lock(&self.executors);
+        let leaving = executors.iter().filter(|held| held.phase != Phase::Running);
+        ids.extend(leaving.map(|held| held.binding.session.clone()));
+        ids
+    }
+
     /// 終わる途中の Codex があるか。
     pub(super) fn executor_is_ending(&self) -> bool {
         lock(&self.executors)

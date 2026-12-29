@@ -115,6 +115,17 @@ pub(crate) struct Copies {
     pub(crate) changes: AtomicU64,
     /// 調べるのに失敗することにする。
     pub(crate) unlookable: AtomicBool,
+    /// `end.json` を読めないまま捨てた会話。
+    dropped: Mutex<BTreeSet<SessionId>>,
+    /// `end.json` を読めないことにする。
+    pub(crate) unreadable: AtomicBool,
+}
+
+impl Copies {
+    /// 写しを、作業フォルダと別の場所（`dir` の下）にする。
+    pub(crate) fn set_apart(&self, dir: &Path) {
+        *self.apart.lock().unwrap() = Some(dir.into());
+    }
 }
 
 impl CodexWorkshop for Copies {
@@ -169,6 +180,9 @@ impl CodexWorkshop for Copies {
     }
 
     fn end(&self, id: &SessionId) -> Result<End, CopyError> {
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(CopyError::UnknownVersion(9));
+        }
         Ok(self
             .kept
             .lock()
@@ -185,6 +199,15 @@ impl CodexWorkshop for Copies {
         if let Some(kept) = self.kept.lock().unwrap().get_mut(id) {
             *kept = end.clone();
         }
+        Ok(())
+    }
+
+    fn is_dropped(&self, id: &SessionId) -> bool {
+        self.dropped.lock().unwrap().contains(id)
+    }
+
+    fn set_dropped(&self, id: &SessionId) -> Result<(), CopyError> {
+        self.dropped.lock().unwrap().insert(id.clone());
         Ok(())
     }
 

@@ -2248,7 +2248,7 @@ impl Service {
             waits
         };
         let queued = |id: &TrackId| queued.contains(id);
-        let importing = self.tracks_awaiting_import(&state);
+        let importing = self.tracks_quiet_for_import(&state);
         let configured = self.configured_projects();
         let removed = self.unused_projects(&state);
         let stuck = self.stuck_prs();

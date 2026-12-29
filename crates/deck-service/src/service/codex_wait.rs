@@ -6,23 +6,29 @@
 //! 鍵の中で「調べ中」を付けるので、守りが解けてから印が付くまでの間に始まるものはない。待機の起動では、調べず、
 //! 期限切れにせず、書かない。
 //!
-//! 鍵の順は `codex_tidying` → `checkpoint_slot` → `runtime` → `codex_waits`。`codex_waits` を持ったまま、ほかの鍵を
-//! 取らない。`end.json` を読んで書き直すのは、この鍵の中で行う。
+//! 終わる途中の Codex と、前の起動の守りのある Codex には、まだ印がない。始めるのと片付けるのを決める所では、
+//! これも待っているものに数える（[`Service::codex_to_import`]）。
+//!
+//! `runtime` の鍵の中では、メモリの印だけを付ける。`end.json` は後で書き、書く前に落ちたものは起動のときに拾う。
+//!
+//! 鍵の順は `codex_tidying` → `checkpoint_slot` → `runtime` → `codex_ends` → `codex_waits`。`codex_waits` はメモリの
+//! 読み書きの間だけ持ち、持ったまま、ほかの鍵を取らない。`end.json` を読んで書き直すのは、`codex_ends` の中で行う。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use deck_api::{
-    ApiError, AttentionId, AttentionItem, AttentionKind, AttentionStatus, BindingTarget, DeckEvent,
-    RepoRef, SessionId, TimeoutDefault, Timestamp, TrackId, TrackItem, WorkRef,
+    AgentSession, ApiError, AttentionId, AttentionItem, AttentionKind, AttentionStatus,
+    BindingTarget, DeckEvent, Provider, RepoRef, SessionId, SessionRole, SessionState,
+    TimeoutDefault, Timestamp, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{ExecutorGuard, StoredState};
 use serde_json::{Value, json};
 
 use super::checkpoints::uses_dir;
 use super::dot_writes::same_repo;
-use super::{Service, conflict, internal, lock};
+use super::{Service, conflict, internal, lock, tracks};
 use crate::codex_import::{self, Import, Look, State};
 use crate::codex_workshop::{CodexWorkshop, End, Outcome, Waiting};
 
@@ -45,6 +51,19 @@ pub(super) struct Wait {
     dir: Option<PathBuf>,
     /// 調べるのに失敗した。起動し直すまで、定期の調べは繰り返さない。
     unlookable: bool,
+}
+
+/// 作業の会話が、取り込み待ちの Codex のほかに、見張るものを持たないか：最後に始めたものが取り込み待ちで、
+/// ほかの会話は Codex か、正常に終わったもの。
+fn only_waits_for_import(work: &[&AgentSession], waiting: &[SessionId]) -> bool {
+    let last = work.iter().max_by_key(|s| (s.started_at, &s.id));
+    let quiet = |s: &&AgentSession| s.provider == Provider::Codex || s.state == SessionState::Done;
+    last.is_some_and(|last| waiting.contains(&last.id)) && work.iter().all(quiet)
+}
+
+/// 取り込みを、もう待たないと決まっているか（終わり方があるか、読めないまま捨てた）。
+fn import_closed(workshop: &dyn CodexWorkshop, id: &SessionId) -> bool {
+    workshop.is_dropped(id) || workshop.end(id).is_ok_and(|end| end.outcome.is_some())
 }
 
 /// 会話が紐づく作業。
@@ -87,7 +106,24 @@ impl Service {
             return false;
         };
         let kept = workshop.kept().is_ok_and(|kept| kept.contains(id));
-        kept && workshop.end(id).is_ok_and(|end| end.outcome.is_none())
+        kept && !import_closed(workshop.as_ref(), id)
+    }
+
+    /// 取り込みを待っている会話と、これから待つかもしれない会話（終わる途中と、前の起動の守りのある Codex）。
+    fn codex_to_import(&self) -> Vec<SessionId> {
+        // 印は、守りや Codex の控えから外す前に付く。先にそちらを読めば、取りこぼさない。
+        let mut ids = self.unreleased_codex();
+        ids.retain(|id| self.may_await_import(id));
+        ids.extend(self.waiting_ids());
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// 取り込みを、もう待たないと決まっている会話か。
+    pub(super) fn codex_import_closed(&self, id: &SessionId) -> bool {
+        let workshop = self.codex_workshop.get();
+        workshop.is_some_and(|workshop| import_closed(workshop.as_ref(), id))
     }
 
     /// `targets` のどれかが、取り込み待ちの作業か。
@@ -96,10 +132,16 @@ impl Service {
         state: &StoredState,
         targets: &[BindingTarget],
     ) -> bool {
-        let waiting = self.waiting_ids();
-        if waiting.is_empty() {
-            return false;
-        }
+        let waiting = self.codex_to_import();
+        !waiting.is_empty() && self.works_among(state, &waiting, targets)
+    }
+
+    fn works_among(
+        &self,
+        state: &StoredState,
+        waiting: &[SessionId],
+        targets: &[BindingTarget],
+    ) -> bool {
         let named: Vec<(&RepoRef, u32)> = targets
             .iter()
             .filter_map(|target| match target {
@@ -131,14 +173,34 @@ impl Service {
 
     /// 取り込み待ちの作業を持つ Track。
     pub(super) fn tracks_awaiting_import(&self, state: &StoredState) -> BTreeSet<TrackId> {
-        if lock(&self.codex_waits).is_empty() {
+        let waiting = self.codex_to_import();
+        if waiting.is_empty() {
             return BTreeSet::new();
         }
         let waits = |id: &&TrackId| {
-            self.targets_await_import(state, &[BindingTarget::Track((*id).clone())])
+            self.works_among(state, &waiting, &[BindingTarget::Track((*id).clone())])
         };
         let ids = state.tracks.iter().map(|track| &track.id);
         ids.filter(waits).cloned().collect()
+    }
+
+    /// 止まりの見張りから外す Track。ほかの会話が失敗したか止まったものは、外さない。
+    pub(super) fn tracks_quiet_for_import(&self, state: &StoredState) -> BTreeSet<TrackId> {
+        let waiting = self.codex_to_import();
+        if waiting.is_empty() {
+            return BTreeSet::new();
+        }
+        let quiet = |track: &&deck_api::Track| {
+            let ids = tracks::track_session_ids(track, &state.bindings);
+            let work: Vec<_> = state
+                .sessions
+                .iter()
+                .filter(|s| ids.contains(&s.id) && s.role == Some(SessionRole::Work))
+                .collect();
+            only_waits_for_import(&work, &waiting)
+        };
+        let quiet = state.tracks.iter().filter(quiet);
+        quiet.map(|track| track.id.clone()).collect()
     }
 
     /// 利用者がこの作業を始めると、取り込めなくなることがあるか（画面の確かめの窓が出す）。
@@ -149,8 +211,13 @@ impl Service {
 
     /// `dir` が、取り込み待ちの作業フォルダか、それを含むか。
     pub(super) fn holds_for_import(&self, dir: &Path) -> bool {
+        // [`Self::codex_to_import`] と同じく、印の付く前のものを先に読む。
+        let mut ids = self.unreleased_codex();
+        ids.retain(|id| !self.awaits_import(id) && self.may_await_import(id));
+        let mut folders: Vec<PathBuf> = ids.iter().filter_map(|id| self.session_cwd(id)).collect();
         let waits = lock(&self.codex_waits);
-        let mut folders = waits.values().filter_map(|wait| wait.dir.as_deref());
+        folders.extend(waits.values().filter_map(|wait| wait.dir.clone()));
+        let mut folders = folders.iter();
         folders.any(|folder| folder.to_str().is_some_and(|cwd| uses_dir(cwd, dir)))
     }
 
@@ -161,7 +228,7 @@ impl Service {
         id: &SessionId,
         change: impl FnOnce(&mut End) -> bool,
     ) -> Result<End, String> {
-        let _waits = lock(&self.codex_waits);
+        let _ends = lock(&self.codex_ends);
         let mut end = workshop.end(id).map_err(|error| error.to_string())?;
         if change(&mut end) {
             workshop
@@ -171,7 +238,8 @@ impl Service {
         Ok(end)
     }
 
-    /// 終わった Codex の会話に「調べ中」を付ける。守りを解いたのと同じ `runtime` の鍵の中で呼ぶ。
+    /// 終わった Codex の会話に「調べ中」を付ける。守りを解いたのと同じ `runtime` の鍵の中で呼ぶので、メモリに
+    /// 付けるだけで、`end.json` は [`Service::settle_codex_waits`] が書く。
     pub(super) fn note_codex_ended(&self, id: &SessionId) {
         let Some(workshop) = self.codex_workshop.get() else {
             return;
@@ -182,8 +250,17 @@ impl Service {
             Ok(_) => {}
             Err(error) => eprintln!("deck-service: Codex の写しの一覧を読めない: {error}"),
         }
-        let cwd = self.session_cwd(id);
-        self.begin_wait(workshop.as_ref(), id, cwd);
+        if !import_closed(workshop.as_ref(), id) {
+            self.mark_waiting(id, self.session_cwd(id));
+        }
+    }
+
+    fn mark_waiting(&self, id: &SessionId, dir: Option<PathBuf>) {
+        let wait = Wait {
+            dir,
+            unlookable: false,
+        };
+        lock(&self.codex_waits).entry(id.clone()).or_insert(wait);
     }
 
     fn session_cwd(&self, id: &SessionId) -> Option<PathBuf> {
@@ -193,6 +270,9 @@ impl Service {
     }
 
     fn begin_wait(&self, workshop: &dyn CodexWorkshop, id: &SessionId, dir: Option<PathBuf>) {
+        if workshop.is_dropped(id) {
+            return;
+        }
         let now = self.clock.now();
         let standby = self.standby;
         let end = self.update_end(workshop, id, |end| {
@@ -201,21 +281,24 @@ impl Service {
                 end.waiting = Some(Waiting {
                     since: now,
                     changes: None,
+                    overdue_told: false,
                 });
             }
             first
         });
         match end {
-            Ok(end) if end.outcome.is_some() => return,
+            Ok(end) if end.outcome.is_some() => {
+                // 期限切れを残した後、知らせる前に落ちた。
+                if matches!(end.outcome, Some((Outcome::Expired, _))) && !end.told {
+                    lock(&self.codex_untold).insert(id.clone());
+                }
+                return;
+            }
             Ok(_) => {}
             // 読めなければ、待つ側に倒す。
             Err(error) => eprintln!("deck-service: {id} の Codex の終わり方を残せない: {error}"),
         }
-        let wait = Wait {
-            dir,
-            unlookable: false,
-        };
-        lock(&self.codex_waits).insert(id.clone(), wait);
+        self.mark_waiting(id, dir);
     }
 
     /// 起動のときに、記録から印を読む。調べている途中で落ちたもの、守りを解いた後に印を付ける前に落ちたものも拾う。
@@ -263,11 +346,15 @@ impl Service {
             eprintln!("deck-service: {id} の Codex の終わり方を残せない: {error}");
             return false;
         }
+        self.release_wait(id);
+        true
+    }
+
+    fn release_wait(&self, id: &SessionId) {
         lock(&self.codex_waits).remove(id);
         // 待たせていた開始を、見直す。
         self.queue_dirty
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        true
     }
 
     /// 定期の処理：調べ中のものを調べ、7日たったものを期限切れにする。待機の起動では何もしない。
@@ -280,52 +367,74 @@ impl Service {
             let _reading = lock(&self.codex_tidying);
             self.settle_codex_wait(workshop.as_ref(), &id);
         }
+        let untold: Vec<_> = lock(&self.codex_untold).iter().cloned().collect();
+        for id in untold {
+            self.tell_import_expired(workshop.as_ref(), &id);
+        }
     }
 
     fn settle_codex_wait(&self, workshop: &dyn CodexWorkshop, id: &SessionId) {
         let Some(wait) = lock(&self.codex_waits).get(id).cloned() else {
             return;
         };
-        // 読めない版には、書かない。
+        if workshop.is_dropped(id) {
+            lock(&self.codex_waits).remove(id);
+            return;
+        }
+        // 読めない版には、書かない。いつから待つかも分からないので、すぐに知らせる。
         let Ok(end) = workshop.end(id) else {
+            let ask = "Codex の終わり方の記録を読めないので、変更を取り込めません。捨てるまで、この作業は自動で始まりません。";
+            self.tell_about_import(&format!("codex-import-unreadable:{id}"), id, ask);
             return;
         };
         if end.outcome.is_some() {
             lock(&self.codex_waits).remove(id);
             return;
         }
+        if end.waiting.is_none() {
+            // 終わったときは、メモリに印を付けただけ。
+            self.begin_wait(workshop, id, wait.dir);
+        }
+        let Some(waiting) = workshop.end(id).ok().and_then(|end| end.waiting) else {
+            return;
+        };
+        let overdue = waiting.since.secs_until(self.clock.now()) >= WAIT_SECS;
         match workshop
             .copies()
             .map(|copies| codex_import::progress(copies, id))
         {
-            Some(Ok(Some(import))) => {
-                // 書き終えた後、終わり方を残す前に落ちた。途中のものは、期限で手放さない。
-                if import.state == State::Done {
-                    self.end_import_wait(workshop, id, Outcome::Applied);
+            // 書き終えた後、終わり方を残す前に落ちた。
+            Some(Ok(Some(import))) if import.state == State::Done => {
+                self.end_import_wait(workshop, id, Outcome::Applied);
+            }
+            // 途中のものは、期限で手放さない。
+            Some(Ok(Some(_))) => {
+                if overdue && !waiting.overdue_told {
+                    self.tell_import_overdue(workshop, id);
                 }
-                return;
             }
             Some(Err(error)) => {
-                return eprintln!("deck-service: {id} の取り込みの計画を読めない: {error}");
+                eprintln!("deck-service: {id} の取り込みの計画を読めない: {error}");
+                if overdue && !waiting.overdue_told {
+                    self.tell_import_overdue(workshop, id);
+                }
             }
-            Some(Ok(None)) | None => {}
-        }
-        let Some(waiting) = end.waiting else {
-            // 前に書けなかった。
-            return self.begin_wait(workshop, id, wait.dir);
-        };
-        if waiting.since.secs_until(self.clock.now()) >= WAIT_SECS {
-            if self.end_import_wait(workshop, id, Outcome::Expired) {
-                self.tell_import_expired(id);
+            Some(Ok(None)) | None if overdue => {
+                if self.end_import_wait(workshop, id, Outcome::Expired) {
+                    self.tell_import_expired(workshop, id);
+                }
             }
-        } else if waiting.changes.is_none()
-            && !wait.unlookable
-            && let Err(error) = self.look_at_waiting(workshop, id)
-        {
-            let why = error.message;
-            eprintln!("deck-service: {id} の Codex の変更を調べられない: {why}");
-            if let Some(wait) = lock(&self.codex_waits).get_mut(id) {
-                wait.unlookable = true;
+            Some(Ok(None)) | None => {
+                if waiting.changes.is_none()
+                    && !wait.unlookable
+                    && let Err(error) = self.look_at_waiting(workshop, id)
+                {
+                    let why = error.message;
+                    eprintln!("deck-service: {id} の Codex の変更を調べられない: {why}");
+                    if let Some(wait) = lock(&self.codex_waits).get_mut(id) {
+                        wait.unlookable = true;
+                    }
+                }
             }
         }
     }
@@ -361,14 +470,41 @@ impl Service {
         Ok(())
     }
 
-    fn tell_import_expired(&self, id: &SessionId) {
+    /// 期限切れを知らせ、知らせたことを残す。知らせられなければ、次の回にやり直す。
+    fn tell_import_expired(&self, workshop: &dyn CodexWorkshop, id: &SessionId) {
         let ask = "Codex の変更を7日たっても取り込まなかったので、取り込み待ちをやめました。この作業は、また自動で始まります。\
                    写しは、あと7日残します。";
-        self.tell_about_import(&format!("codex-import-expired:{id}"), id, ask);
+        if !self.tell_about_import(&format!("codex-import-expired:{id}"), id, ask) {
+            lock(&self.codex_untold).insert(id.clone());
+            return;
+        }
+        lock(&self.codex_untold).remove(id);
+        let written = self.update_end(workshop, id, |end| {
+            end.told = true;
+            true
+        });
+        if let Err(error) = written {
+            eprintln!("deck-service: {id} の知らせたことを残せない: {error}");
+        }
     }
 
-    /// 利用者に1回知らせる。
-    fn tell_about_import(&self, key: &str, id: &SessionId, ask: &str) {
+    /// 途中で止まったまま7日たったことを、1回だけ知らせる。
+    fn tell_import_overdue(&self, workshop: &dyn CodexWorkshop, id: &SessionId) {
+        let ask = "Codex の変更の取り込みが途中で止まったまま、7日たちました。続けるか捨てるまで、この作業は自動で始まりません。";
+        if !self.tell_about_import(&format!("codex-import-overdue:{id}"), id, ask) {
+            return;
+        }
+        let written = self.update_end(workshop, id, |end| {
+            let waiting = end.waiting.as_mut();
+            waiting.map(|waiting| waiting.overdue_told = true).is_some()
+        });
+        if let Err(error) = written {
+            eprintln!("deck-service: {id} の知らせたことを残せない: {error}");
+        }
+    }
+
+    /// 利用者に1回知らせる。知らせてあるか、知らせられれば `true`。
+    fn tell_about_import(&self, key: &str, id: &SessionId, ask: &str) -> bool {
         let now = self.clock.now();
         let item = AttentionItem {
             id: AttentionId(key.into()),
@@ -396,9 +532,14 @@ impl Service {
             display: None,
         };
         let mut inner = lock(&self.inner);
-        if let Err(error) = self.record(&mut inner, now, DeckEvent::AttentionOpened(item)) {
+        if inner.store.attention(&AttentionId(key.into())).is_ok() {
+            return true;
+        }
+        let recorded = self.record(&mut inner, now, DeckEvent::AttentionOpened(item));
+        if let Err(error) = &recorded {
             eprintln!("deck-service: {id} の取り込みのことを知らせられない: {error}");
         }
+        recorded.is_ok()
     }
 
     /// 起動のとき、公開の前に、書いている途中で落ちた取り込みを続ける。作業フォルダの場所が決まった後に呼ぶ。
@@ -491,11 +632,28 @@ impl Service {
         let _reading = lock(&self.codex_tidying);
         let slot = self.checkpoint_slot(id);
         let _writes = slot.as_deref().map(lock);
-        let (workshop, _) = self.import_session(id)?;
-        match self.end_import_wait(workshop.as_ref(), id, Outcome::Discarded) {
-            true => Ok(()),
-            false => Err(internal("捨てたことを記録できない")),
+        if self.standby {
+            return Err(conflict("待機の起動では、Codex の変更を扱わない"));
         }
+        let workshop = self.codex_workshop.get().cloned();
+        let workshop = workshop.filter(|_| self.awaits_import(id));
+        let workshop = workshop.ok_or_else(|| conflict(NOT_WAITING))?;
+        if workshop.end(id).is_ok() {
+            if !self.end_import_wait(workshop.as_ref(), id, Outcome::Discarded) {
+                return Err(internal("捨てたことを記録できない"));
+            }
+        } else {
+            // 読めない `end.json` は書き換えない（知らない版の写しは消さない）。捨てた印を隣に置く。
+            workshop.set_dropped(id).map_err(internal)?;
+            self.release_wait(id);
+        }
+        // 書いている途中の計画が残ると、次の起動が続けてしまう。
+        if let Some(copies) = workshop.copies()
+            && let Err(error) = codex_import::abandon(copies, id)
+        {
+            eprintln!("deck-service: {id} の取り込みの計画を消せない: {error}");
+        }
+        Ok(())
     }
 
     /// `deck_state` の、取り込み待ちの Codex の会話の行に、始め直さないように添える。

@@ -244,6 +244,19 @@ fn withdraw(mut plan: Plan, file: &Path, error: ImportError) -> Result<Import, I
     }
 }
 
+/// 捨てた取り込みの、書き終えていない計画を消す。書いた分は作業フォルダに残す。
+pub fn abandon(copies: &CodexCopies, session: &SessionId) -> Result<(), ImportError> {
+    let Some(plan) = own_plan(copies, session)? else {
+        return Ok(());
+    };
+    if plan.state == State::Done {
+        return Ok(());
+    }
+    clear_temps(&plan);
+    let file = plan_file(copies, session)?;
+    fs::remove_file(&file).map_err(failed(&file))
+}
+
 /// 途中で落ちたか止まった取り込みを、続ける。もう済んでいれば、そのまま返す。
 pub fn resume(copies: &CodexCopies, session: &SessionId) -> Result<Import, ImportError> {
     let mut plan = own_plan(copies, session)?.ok_or(ImportError::NotLooked)?;
