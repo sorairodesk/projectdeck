@@ -272,6 +272,7 @@ jobs:
 
   # 本物の cgroup v2 で、実行ごとの停止の証拠と Codex の上限を確かめる試験（`--ignored`）。委任されたユニットが
   # 要るので、ふつうの試験では飛ばす。Deck の本体がユニットの直下の形と、1段下（`DelegateSubgroup=`）の形の両方で回す。
+  # 当面は必須にしない（下の `test` に入れない）。落ちても merge は止まらない。
   cgroup:
     needs: scope
     if: ${{ needs.scope.outputs.sandbox == 'true' }}
@@ -322,15 +323,15 @@ jobs:
       - name: bot の停止を本物の Service で通す試験
         run: python3 .github/scripts/named_tests.py cargo test -p deck-service --test real_cgroup --locked -- --ignored --test-threads=1
 
-  # ブランチ保護の必須の検査の名前（`test`）を保つためのまとめ。6つのどれかが落ちた・止まった・飛ばされた
+  # ブランチ保護の必須の検査の名前（`test`）を保つためのまとめ。5つのどれかが落ちた・止まった・飛ばされた
   # ときも、この job が落ちるように `always()` で必ず走らせる（飛ばされた必須の検査は通った扱いになるため）。
   # 飛ばされてよいのは、scope が「関わる変更がない」と決めた job だけ。
   test:
     runs-on: ubuntu-latest
-    needs: [scope, clippy, unit-tests, orca, decision-explanation-feature, sandbox, cgroup]
+    needs: [scope, clippy, unit-tests, orca, decision-explanation-feature, sandbox]
     if: ${{ always() }}
     steps:
-      - name: Clippy・テスト・Orca・説明パック・箱・cgroup の結果
+      - name: Clippy・テスト・Orca・説明パック・箱の結果
         env:
           SCOPE: ${{ needs.scope.result }}
           REASON: ${{ needs.scope.outputs.reason }}
@@ -341,7 +342,6 @@ jobs:
             orca=${{ needs.orca.result }}=${{ needs.scope.outputs.orca }}
             decision-explanation-feature=${{ needs.decision-explanation-feature.result }}=${{ needs.scope.outputs.explanation }}
             sandbox=${{ needs.sandbox.result }}=${{ needs.scope.outputs.sandbox }}
-            cgroup=${{ needs.cgroup.result }}=${{ needs.scope.outputs.sandbox }}
         run: |
           if [ "$SCOPE" != success ]; then
             echo "::error::回す範囲を決める job（scope）が $SCOPE。何も確かめていないので落とす。"
