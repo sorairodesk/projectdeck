@@ -2295,6 +2295,7 @@ mod tests {
             state: PrState::Draft,
             head_sha: None,
             ci: None,
+            ci_note: None,
             origin: None,
         });
         let state = snapshot(

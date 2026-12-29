@@ -64,6 +64,8 @@
 /* 面から外した行は「操作・詳細」の重ねで出す。札は折り返して全部読めるようにする */
 .work-details { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .work-details .work-chips { flex-wrap: wrap; }
+/* CI を読めないわけ（#1346）のように長い札は、重ねからはみ出さないように折り返す */
+.work-details .work-chips .chip { flex: 0 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .work-details .work-tags, .work-details .work-tags .tags { flex-wrap: wrap; white-space: normal; }
 
 /* 開く入口と操作は、カードの下に重ねて出す（カードの大きさは変えない）。指を乗せられる画面では

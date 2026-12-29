@@ -158,6 +158,7 @@ pub fn sample(now: Timestamp) -> (Vec<ProjectSummary>, Vec<WorkSummary>) {
                 state,
                 head_sha: None,
                 ci,
+                ci_note: None,
                 origin: None,
             });
             works.push(WorkSummary {

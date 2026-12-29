@@ -182,6 +182,7 @@ async fn a_stall_notice_moves_to_the_work_that_is_still_stalled() {
         state,
         head_sha: Some(format!("{number:0>9}")),
         ci: Some(CiState::Passed),
+        ci_note: None,
         origin: None,
     };
     let set = |h: &Harness, first: Option<PrRef>, second: Option<PrRef>| {
