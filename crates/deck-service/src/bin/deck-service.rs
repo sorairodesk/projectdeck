@@ -992,20 +992,9 @@ fn spawn_cleanup(
             tick.tick().await;
             let service = service.clone();
             let workspaces = clones.workspaces(&workspaces);
-            let swept = tokio::task::spawn_blocking(move || {
-                let state = service.snapshot().map_err(|error| error.message)?;
-                // セッションの様子は、片付ける worktree ごとに読み直す。
-                let sessions = || {
-                    service
-                        .snapshot()
-                        // 端末を開いている worktree には触らない。
-                        .map(|state| service.hold_for_terminals(state.sessions))
-                        .map_err(|error| error.message)
-                };
-                let guarded = |dir: &Path| service.is_guarded(dir);
-                Ok::<_, String>(workspaces.clean_merged(&state.works, sessions, guarded))
-            })
-            .await;
+            let swept =
+                tokio::task::spawn_blocking(move || service.clean_merged_worktrees(&workspaces))
+                    .await;
             match swept {
                 Ok(Ok(sweep)) => {
                     for path in sweep.removed {

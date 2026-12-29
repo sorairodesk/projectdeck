@@ -18,6 +18,7 @@ use super::bot_control::LeftBehind;
 use super::codex_messages::rejected;
 use super::{Inner, Service, batch, conflict, is_ended, lock, restart_record};
 use crate::GuardedDirs;
+use crate::workspace::{Sweep, Workspaces};
 
 /// 守っている作業フォルダを使おうとしたときの断り。
 pub(super) const GUARDED: &str = "この作業フォルダを使っていた前の Codex が、まだ終わったと確かめられないので始められない。確かめられたら始められる（PC を再起動すると確かめられる）";
@@ -514,6 +515,27 @@ impl Service {
     /// `dir` を、残っているかもしれない Codex が使っているか。
     pub fn is_guarded(&self, dir: &Path) -> bool {
         refuse_guarded(&self.guarded_dirs(), dir).is_err()
+    }
+
+    /// 守っているか、ファイルを書き換えている途中（チェックポイントへ戻す、Codex の変更を取り込む）の作業フォルダか。
+    pub(super) fn is_off_limits(&self, dir: &Path) -> bool {
+        self.is_guarded(dir)
+            || self
+                .ensure_dir_not_restoring(&dir.to_string_lossy())
+                .is_err()
+    }
+
+    /// PR が終わった worktree を片付ける（[`Workspaces::clean_merged`]）。使わせない作業フォルダには触らない。
+    pub fn clean_merged_worktrees(&self, workspaces: &Workspaces) -> Result<Sweep, String> {
+        let state = self.snapshot().map_err(|error| error.message)?;
+        // セッションの様子は、片付ける worktree ごとに読み直す。
+        let sessions = || {
+            self.snapshot()
+                // 端末を開いている worktree には触らない。
+                .map(|state| self.hold_for_terminals(state.sessions))
+                .map_err(|error| error.message)
+        };
+        Ok(workspaces.clean_merged(&state.works, sessions, |dir| self.is_off_limits(dir)))
     }
 
     /// `dir` を使い始めてよいか。残っているかもしれない Codex が使っていれば断る。

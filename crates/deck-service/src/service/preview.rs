@@ -191,6 +191,7 @@ impl Service {
         dir: &Path,
     ) -> Result<preview::Status, ApiError> {
         self.ensure_reclaimed(dir)?;
+        self.ensure_dir_not_restoring(&dir.to_string_lossy())?;
         match preview::readiness(dir) {
             Readiness::Approved => {}
             Readiness::Missing => {

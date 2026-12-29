@@ -568,10 +568,10 @@ const HANDED_OUT_GRACE: Duration = Duration::from_secs(600);
 const DISPOSABLE: [&str; 2] = ["target/", ".yomiyasu/"];
 
 /// 作業用の worktree を渡した時刻。鍵を兼ねていて、[`Workspaces::work`] と片付けの1件分は
-/// 同時に動かない。
+/// 同時に動かない。`runtime` の後に取る。
 static HANDED_OUT: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 
-fn handed_out() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
+pub(crate) fn handed_out() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
     HANDED_OUT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

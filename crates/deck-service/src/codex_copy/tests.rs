@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 use super::*;
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -20,13 +20,13 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-fn put(dir: &Path, path: &str, text: impl AsRef<[u8]>) {
+pub(crate) fn put(dir: &Path, path: &str, text: impl AsRef<[u8]>) {
     let path = dir.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
 
-fn commit(dir: &Path, message: &str) {
+pub(crate) fn commit(dir: &Path, message: &str) {
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", message]);
 }
@@ -35,7 +35,7 @@ fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().mode() & 0o777
 }
 
-fn names(dir: &Path) -> Vec<String> {
+pub(crate) fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -44,7 +44,7 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-fn hash(text: &str) -> String {
+pub(crate) fn hash(text: &str) -> String {
     hex(&Sha256::digest(text))
 }
 
@@ -66,21 +66,21 @@ fn link(target: &str) -> Kind {
     }
 }
 
-fn id(name: &str) -> SessionId {
+pub(crate) fn id(name: &str) -> SessionId {
     SessionId(name.into())
 }
 
 /// 本体の clone と、Issue の作業フォルダ（枝 `issue-1`）。
-struct Place {
-    dir: tempfile::TempDir,
-    clone: PathBuf,
-    worktree: PathBuf,
-    copies: CodexCopies,
+pub(crate) struct Place {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) clone: PathBuf,
+    pub(crate) worktree: PathBuf,
+    pub(crate) copies: CodexCopies,
 }
 
 impl Place {
     /// `fill` で、最初の commit の中身を足す。
-    fn new(fill: impl FnOnce(&Path)) -> Self {
+    pub(crate) fn new(fill: impl FnOnce(&Path)) -> Self {
         Self::with_format("sha1", fill)
     }
 
@@ -111,7 +111,7 @@ impl Place {
         }
     }
 
-    fn make(&self) -> Result<Base, CopyError> {
+    pub(crate) fn make(&self) -> Result<Base, CopyError> {
         let shown = head(&self.worktree, &self.clone)?;
         self.make_shown(&shown)
     }
@@ -541,6 +541,18 @@ fn a_failure_leaves_nothing_behind() {
     for bad in ["", "../x", ".x", "a/b"] {
         assert!(place.copies.tree(&id(bad)).is_err(), "{bad}");
     }
+}
+
+/// 2つ目の `git status` は、用意からやり直す。読んでいる間に変わった設定や commit を、古い確かめのまま使わない。
+#[test]
+fn a_worktree_that_moves_while_it_is_read_is_refused() {
+    let place = Place::new(|_| {});
+    let base = place.make().unwrap();
+    put(&place.worktree, "a.txt", "2\n");
+    let found = compare_then(&place.worktree, &place.clone, &base, || {
+        commit(&place.worktree, "second");
+    });
+    assert!(matches!(found, Err(CopyError::Moved)), "{found:?}");
 }
 
 #[test]
