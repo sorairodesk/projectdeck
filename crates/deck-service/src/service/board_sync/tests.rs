@@ -550,6 +550,7 @@ fn a_changed_pull_request_refetches_works_at_most_once_a_minute() {
             state: PrState::Open,
             head_sha: Some("abc".into()),
             ci: None,
+            ci_note: None,
             origin: None,
         }),
         updated_at: Some(at(T0)),

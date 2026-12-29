@@ -441,6 +441,7 @@ fn track_card() -> TrackCard {
             state: PrState::Draft,
             head_sha: None,
             ci: None,
+            ci_note: None,
             origin: None,
         }),
         sort_key: "0-1-8000000000".into(),
@@ -538,6 +539,7 @@ fn work() -> WorkSummary {
             state: PrState::Draft,
             head_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
             ci: Some(CiState::Passed),
+            ci_note: None,
             origin: Some(PrOrigin {
                 author: "sorairodesk".into(),
                 head_branch: "feature/cargo-workspace".into(),

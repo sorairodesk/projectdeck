@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use deck_api::{
     AgentSession, AgentSettings, AllowAnswer, AttachmentBlock, AttentionAnswer, AttentionId,
     AttentionItem, AttentionResolved, AutoStart, AutoStarted, BindingTarget, BlockId, ChannelRef,
-    ChoiceAnswer, ContentBlock, ConversationMessage, DeckEvent, DenyAnswer, DismissAnswer, DocItem,
-    DotApproval, ExternalSession, HostId, IdeaIssueSetting, IdeaTriage, IssueNumber,
+    ChoiceAnswer, CiNote, ContentBlock, ConversationMessage, DeckEvent, DenyAnswer, DismissAnswer,
+    DocItem, DotApproval, ExternalSession, HostId, IdeaIssueSetting, IdeaTriage, IssueNumber,
     MergeQueueEntry, MessageRef, NewThread, OmittedBlock, OwnedProcess, Ownership,
     PermissionRequest, PostDraft, PrOrigin, PrRef, PrReview, ProgressReport, ProjectId,
     ProjectKind, ProjectSummary, RepoRef, ReportId, ReportLink, ReportMedia, RestartHandling, Rev,
@@ -181,6 +181,12 @@ fn triage(row: &Row<'_>) -> rusqlite::Result<Option<IdeaTriage>> {
     Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
 }
 
+/// 作業の PR の CI の注記（JSON）。読めない形は、次の取得で埋まるので無しにする。
+fn ci_note(row: &Row<'_>) -> rusqlite::Result<Option<CiNote>> {
+    let text: Option<String> = row.get("pr_ci_note")?;
+    Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+}
+
 pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> {
     let tags = tags(
         c,
@@ -199,6 +205,7 @@ pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> 
                     state: parse(row.get("pr_state")?)?,
                     head_sha: row.get("pr_head_sha")?,
                     ci: parse_opt(row.get("pr_ci")?)?,
+                    ci_note: ci_note(row)?,
                     origin: pr_origin(row)?,
                 }),
                 None => None,

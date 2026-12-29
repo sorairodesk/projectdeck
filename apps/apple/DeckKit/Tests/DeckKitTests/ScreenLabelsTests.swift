@@ -104,7 +104,7 @@ final class ScreenLabelsTests: XCTestCase {
 
     func testPrLabels() {
         func pr(_ state: PrState) -> PrRef {
-            PrRef(number: 1234, url: "https://example.com", state: state, head_sha: nil, ci: nil, origin: nil)
+            PrRef(number: 1234, url: "https://example.com", state: state, head_sha: nil, ci: nil, ci_note: nil, origin: nil)
         }
         XCTAssertEqual(Presentation.prLabel(pr(.draft)), "Draft #1234")
         XCTAssertEqual(Presentation.prLabel(pr(.open)), "PR #1234")

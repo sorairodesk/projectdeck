@@ -12,8 +12,9 @@ use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deck_api::{
-    CiState, Column, IdeaTriage, IssueNumber, PrDetail, PrFile, PrOrigin, PrRef, PrState, Priority,
-    ProjectId, ProjectSummary, RepoRef, Tag, Timestamp, WorkDetail, WorkRef, WorkSummary,
+    CiNote, CiNoteKind, CiState, Column, IdeaTriage, IssueNumber, PrDetail, PrFile, PrOrigin,
+    PrRef, PrState, Priority, ProjectId, ProjectSummary, RepoRef, Tag, Timestamp, WorkDetail,
+    WorkRef, WorkSummary,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -262,6 +263,8 @@ struct PrChecks {
 #[serde(tag = "__typename")]
 enum Check {
     CheckRun {
+        #[serde(default)]
+        name: Option<String>,
         status: String,
         conclusion: Option<String>,
     },
@@ -323,6 +326,7 @@ impl ListedPr {
                 state: state_of(pr.number, &pr.state, pr.is_draft)?,
                 head_sha: pr.head_ref_oid,
                 ci: None,
+                ci_note: None,
                 origin: Some(pr_origin(repo, &head)),
             },
         })
@@ -595,7 +599,9 @@ fn is_open(pr: &PrRef) -> bool {
 /// 検査1つの結果。check run（Actions など）と commit status の2つの形がある。
 fn check_state(check: &Check) -> CiState {
     match check {
-        Check::CheckRun { status, conclusion } => {
+        Check::CheckRun {
+            status, conclusion, ..
+        } => {
             if status != "COMPLETED" {
                 CiState::Pending
             } else if matches!(
@@ -620,6 +626,63 @@ fn ci_state(checks: &[Check]) -> Option<CiState> {
     [CiState::Failed, CiState::Pending, CiState::Passed]
         .into_iter()
         .find(|state| states.contains(state))
+}
+
+/// 時間切れの検査の名前を、理由に並べる数。
+const TIMED_OUT_NAMES: usize = 3;
+
+/// 時間切れになった検査があれば、その注記。ほかの失敗もあれば理由に書き足す。
+fn timed_out_note(checks: &[Check]) -> Option<CiNote> {
+    let timed_out = |check: &Check| matches!(check, Check::CheckRun { conclusion, .. } if conclusion.as_deref() == Some("TIMED_OUT"));
+    let count = checks.iter().filter(|check| timed_out(check)).count();
+    if count == 0 {
+        return None;
+    }
+    let names: Vec<&str> = checks
+        .iter()
+        .filter(|check| timed_out(check))
+        .filter_map(|check| match check {
+            Check::CheckRun { name, .. } => name.as_deref().filter(|name| !name.is_empty()),
+            Check::StatusContext { .. } => None,
+        })
+        .take(TIMED_OUT_NAMES)
+        .collect();
+    let mut reason = match names.as_slice() {
+        [] => "どの検査かは分からない".to_owned(),
+        names => names.join("、"),
+    };
+    if !names.is_empty() && count > names.len() {
+        reason.push_str(&format!(" ほか{}件", count - names.len()));
+    }
+    if checks
+        .iter()
+        .any(|check| !timed_out(check) && check_state(check) == CiState::Failed)
+    {
+        reason.push_str("。ほかに失敗もある");
+    }
+    Some(CiNote {
+        kind: CiNoteKind::TimedOut,
+        reason: Some(reason),
+    })
+}
+
+/// 開いている PR に、検査の結果を付ける。
+fn set_ci(pr: &mut PrRef, checks: &[Check]) {
+    pr.ci = ci_state(checks);
+    pr.ci_note = timed_out_note(checks);
+}
+
+/// 読めなかった理由に残す、`gh` のエラーの最初の行の長さ。
+const REASON_CHARS: usize = 80;
+
+/// CI を読めなかった PR にする。前に読んだ結果は残さない（緑に見せないため）。
+fn set_ci_unreadable(pr: &mut PrRef, why: &str) {
+    let line = why.lines().map(str::trim).find(|line| !line.is_empty());
+    pr.ci = None;
+    pr.ci_note = Some(CiNote {
+        kind: CiNoteKind::Unreadable,
+        reason: line.map(|line| line.chars().take(REASON_CHARS).collect()),
+    });
 }
 
 /// Issue を書いたのが `viewer`（その owner を読む Deck の名義）でなければ、書いたアカウント。
@@ -1083,7 +1146,7 @@ impl<R: CommandRunner> GitHubSource<R> {
             problems.push(partly("Issue の全件の読み直しが止まった", error));
         }
         // `unread` は、開いているが、今の値（下では CI も）を読めなかった PR。
-        let (mut prs, mut unread) = {
+        let (mut prs, unread) = {
             let mut prs = lists.prs.lock().unwrap_or_else(|e| e.into_inner());
             let read = self.read_prs(repo);
             if let Err(error) = prs.catch_up(&read) {
@@ -1104,7 +1167,7 @@ impl<R: CommandRunner> GitHubSource<R> {
                 .collect();
             (linked, unread)
         };
-        if let Err(error) = self.add_ci(repo, &mut prs, &mut unread) {
+        if let Err(error) = self.add_ci(repo, &mut prs, &unread) {
             problems.push(partly("CI を読めない PR がある", error));
         }
         let mut works = Vec::new();
@@ -1248,12 +1311,13 @@ impl<R: CommandRunner> GitHubSource<R> {
         Ok(link_prs(prs.items()))
     }
 
-    /// 開いている PR に CI の結果を付ける。開いている PR がなければ呼ばない。読めなかった PR は `unread` に入れる。
+    /// 開いている PR に CI の結果を付ける。開いている PR がなければ呼ばない。CI を読めなかった PR は、
+    /// 読めなかった注記（[`CiNoteKind::Unreadable`]）を付けて返す。`unread` の PR には触らない。
     fn add_ci(
         &self,
         repo: &RepoRef,
         prs: &mut HashMap<u32, PrRef>,
-        unread: &mut HashSet<u32>,
+        unread: &HashSet<u32>,
     ) -> Result<(), SourceError> {
         let open: HashSet<u32> = prs
             .values()
@@ -1275,28 +1339,31 @@ impl<R: CommandRunner> GitHubSource<R> {
         let checks = match read {
             Ok(checks) => checks,
             Err(error) => {
-                unread.extend(open);
+                let why = error.to_string();
+                for pr in prs.values_mut().filter(|pr| open.contains(&pr.number)) {
+                    set_ci_unreadable(pr, &why);
+                }
                 return Err(error);
             }
         };
         let full = checks.len() >= CI_LIMIT;
-        let states: HashMap<u32, Option<CiState>> = checks
+        let rollups: HashMap<u32, Vec<Check>> = checks
             .into_iter()
-            .map(|pr| (pr.number, ci_state(&pr.status_check_rollup)))
+            .map(|pr| (pr.number, pr.status_check_rollup))
             .collect();
-        for pr in prs.values_mut().filter(|pr| is_open(pr)) {
-            pr.ci = states.get(&pr.number).copied().flatten();
+        let too_many = format!("開いている PR が、1回で読む上限の {CI_LIMIT} 件に届いた");
+        for pr in prs.values_mut().filter(|pr| open.contains(&pr.number)) {
+            match rollups.get(&pr.number) {
+                Some(checks) => set_ci(pr, checks),
+                // 一覧にないのは、上限で切れたか、読む間に閉じたか。
+                None if full => set_ci_unreadable(pr, &too_many),
+                None => pr.ci = None,
+            }
         }
         if !full {
             return Ok(());
         }
-        unread.extend(
-            open.into_iter()
-                .filter(|number| !states.contains_key(number)),
-        );
-        Err(SourceError::Failed(format!(
-            "開いている PR が、1回で読む上限の {CI_LIMIT} 件に届いた"
-        )))
+        Err(SourceError::Failed(too_many))
     }
 
     /// PR の本文と差分。`gh` を2つ並べて呼ぶ。`repo` は `owner/name`。
@@ -1326,7 +1393,7 @@ impl<R: CommandRunner> GitHubSource<R> {
         let (text, pages) = (text?, pages?);
         let mut pr = pr.clone();
         if is_open(&pr) {
-            pr.ci = ci_state(&text.status_check_rollup);
+            set_ci(&mut pr, &text.status_check_rollup);
         }
         Ok(PrDetail {
             pr,
@@ -1557,10 +1624,11 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             state: state_of(number, &view.state, view.is_draft)?,
             head_sha: view.head_ref_oid,
             ci: None,
+            ci_note: None,
             origin: Some(pr_origin(repo, &view.head)),
         };
         if is_open(&pr) {
-            pr.ci = ci_state(&view.status_check_rollup);
+            set_ci(&mut pr, &view.status_check_rollup);
         }
         Ok(pr)
     }
