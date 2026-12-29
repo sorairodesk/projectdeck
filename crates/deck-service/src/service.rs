@@ -1602,7 +1602,7 @@ impl Service {
         // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
-        self.follow_executors(&events);
+        self.follow_executors(&mut events);
         // 許可した保留と同じ操作は、記録する前に通す（#841）。
         let settled = self.settle_held_asks(runtime, &mut events);
         self.record_events(&events);
