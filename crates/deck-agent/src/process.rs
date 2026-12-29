@@ -825,7 +825,7 @@ fn spawn_failure(
         || default_program.to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    if !spec.cwd.is_dir() {
+    if !spec.run_dir().is_dir() {
         return "作業フォルダがもうない".to_string();
     }
     match error.kind() {

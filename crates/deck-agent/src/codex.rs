@@ -196,7 +196,7 @@ impl CodexAppServerExecutor {
         use LaunchPreparationError as E;
         let spec = request.spec;
         // 別の端末（SSH）では動かさない。作業フォルダは絶対パス。
-        if spec.remote.is_some() || !spec.cwd.is_absolute() {
+        if spec.remote.is_some() || !spec.run_dir().is_absolute() {
             return Err(E::InvalidLaunchSpec);
         }
         let generation = spec.generation.as_deref();
@@ -232,7 +232,7 @@ impl CodexAppServerExecutor {
             .profile
             .host_isolation
             .as_ref()
-            .is_some_and(|check| check.verified(&spec.cwd))
+            .is_some_and(|check| check.verified(spec.run_dir()))
         {
             return Err(E::HostIsolationUnverified);
         }
@@ -245,7 +245,7 @@ impl CodexAppServerExecutor {
         let dirs = self.profile.dirs.as_ref();
         let dirs = dirs.ok_or(E::ApprovalPolicyRejected)?;
         let env = self.profile.child_env(dirs).ok_or(E::InvalidLaunchSpec)?;
-        spec.cwd.to_str().ok_or(E::InvalidLaunchSpec)?;
+        spec.run_dir().to_str().ok_or(E::InvalidLaunchSpec)?;
         let inputs = request.inputs.as_ref();
         let inputs = inputs.ok_or(E::ApprovalPolicyRejected)?;
         if !inputs.refusals.is_empty() {
@@ -259,7 +259,7 @@ impl CodexAppServerExecutor {
             let ok = match (&request.resume, &self.resume) {
                 (Some(asked), Some(bound)) => {
                     asked == bound
-                        && asked.cwd == spec.cwd
+                        && asked.cwd == spec.run_dir()
                         && asked.profile_revision == self.profile.profile_revision
                         && matches!(spec.start, StartFrom::Resume(_))
                 }
@@ -272,7 +272,7 @@ impl CodexAppServerExecutor {
         Ok(PreparedLaunch {
             program: Some(binary.path.clone()),
             version: Some(known.version.to_string()),
-            cwd: spec.cwd.clone(),
+            cwd: spec.run_dir().to_path_buf(),
             // 承認方針と sandbox は argv でなく thread 要求で明示する（応答で照合する）。
             argv: vec!["app-server".to_string()],
             env,
@@ -369,6 +369,27 @@ fn sandbox_contradicts(policy: &Value, cwd: &Path) -> bool {
             .any(|mode| sandbox_effective_ok(policy, mode, cwd))
 }
 
+/// `text` の中の `from`（とその下）の道のりを、`to` に読み替える。名前が続くもの（`from-other`）は替えない。
+fn read_as(text: &str, from: &Path, to: &Path) -> String {
+    let (Some(from), Some(to)) = (from.to_str(), to.to_str()) else {
+        return text.into();
+    };
+    if from == to || from.is_empty() {
+        return text.into();
+    }
+    let named = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(from) {
+        let after = &rest[at + from.len()..];
+        let other = after.chars().next().is_some_and(named);
+        out += &rest[..at];
+        out += if other { from } else { to };
+        rest = after;
+    }
+    out + rest
+}
+
 /// 応答の実効 cwd（`thread/start`・`thread/resume` 応答の `cwd`）が、要求した作業ディレクトリと同じか。
 /// 欠落・非文字列・相対パス・不一致は拒否する。
 fn effective_cwd_ok(response_cwd: Option<&Value>, cwd: &Path) -> bool {
@@ -432,7 +453,7 @@ impl Executor for CodexAppServerExecutor {
 
     fn inspect_launch(&self, spec: &LaunchSpec) -> Option<LaunchInputs> {
         let (known, dirs) = (self.profile.known()?, self.profile.dirs.as_ref()?);
-        Some(inspect_launch_inputs(known, dirs, &spec.cwd))
+        Some(inspect_launch_inputs(known, dirs, spec.run_dir()))
     }
 
     fn launch_recheck(
@@ -442,7 +463,7 @@ impl Executor for CodexAppServerExecutor {
     ) -> Option<LaunchRecheck> {
         let (known, dirs) = (self.profile.known(), self.profile.dirs.clone());
         let (binary, before) = (self.profile.binary.clone(), prepared.inputs.clone());
-        let (cwd, hook) = (spec.cwd.clone(), self.faults.before_recheck);
+        let (cwd, hook) = (spec.run_dir().to_path_buf(), self.faults.before_recheck);
         Some(Box::new(move || {
             if let Some(hook) = hook {
                 hook();
@@ -576,7 +597,10 @@ struct PendingCard {
 #[derive(Debug)]
 struct CodexSession {
     session: AgentSession,
+    /// Codex を動かすフォルダ（専用の写し）。Codex との照合はこれで行う。
     cwd: PathBuf,
+    /// 会話の作業フォルダ。利用者に見せる文では、`cwd` をこれに読み替える。
+    shown_cwd: PathBuf,
     /// 動かしている版の行。読み返した設定を比べるのに使う。
     known: Option<&'static KnownVersion>,
     dirs: Option<InputDirs>,
@@ -689,7 +713,8 @@ impl CodexSession {
                 paused_for_update: None,
                 paused_hold: None,
             },
-            cwd: spec.cwd.clone(),
+            cwd: spec.run_dir().to_path_buf(),
+            shown_cwd: spec.cwd.clone(),
             known: profile.known(),
             dirs: profile.dirs.clone(),
             policy: profile.approval_policy,
@@ -1787,7 +1812,7 @@ impl CodexSession {
                 let kind = kind.map(Value::to_string);
                 let ok = ok && kind.is_none();
                 let kind = kind.unwrap_or_default();
-                let shown = CardText::new(Some(cwd), reason, command);
+                let shown = self.card(Some(cwd), reason, command);
                 (
                     fingerprint(&[
                         "command",
@@ -1812,6 +1837,17 @@ impl CodexSession {
         }
     }
 
+    /// カードの文。写しの道のりは、会話の作業フォルダに読み替える（指紋と範囲の検査は、届いた値のまま）。
+    fn card(&self, cwd: Option<&str>, reason: Option<&Value>, body: &str) -> CardText {
+        let read_as = |text: &str| read_as(text, &self.cwd, &self.shown_cwd);
+        let cwd = cwd.map(&read_as);
+        let reason = reason.map(|reason| match reason.as_str() {
+            Some(text) => Value::String(read_as(text)),
+            None => reason.clone(),
+        });
+        CardText::new(cwd.as_deref(), reason.as_ref(), &read_as(body))
+    }
+
     /// パッチ承認の (指紋, 許可境界内か, カードの文)。変更を全件型検査し、元・移動先・内容を同じ指紋に束縛する。
     /// 1件でも欠落・不明・空 diff・範囲外があれば、一括で許可しない。
     fn file_change_view(
@@ -1831,7 +1867,7 @@ impl CodexSession {
         let why = reason.map(Value::to_string).unwrap_or_default();
         parts.push(&why);
         let files: Vec<String> = changes.iter().map(FileChange::label).collect();
-        let shown = CardText::new(None, reason, &files.join("\n"));
+        let shown = self.card(None, reason, &files.join("\n"));
         (fingerprint(&parts), ok && shown.complete(), shown)
     }
 
@@ -3080,5 +3116,19 @@ mod tests {
             assert!(!effective_cwd_ok(Some(&bad), cwd), "{bad}");
         }
         assert!(!effective_cwd_ok(None, cwd));
+    }
+
+    #[test]
+    fn the_copy_is_read_as_the_work_folder() {
+        let (copy, work) = (
+            Path::new("/w/.deck-codex/a/tree"),
+            Path::new("/w/o/r/issue-1"),
+        );
+        let text = "rm /w/.deck-codex/a/tree/x /w/.deck-codex/a/tree /w/.deck-codex/a/tree-2/y";
+        assert_eq!(
+            read_as(text, copy, work),
+            "rm /w/o/r/issue-1/x /w/o/r/issue-1 /w/.deck-codex/a/tree-2/y"
+        );
+        assert_eq!(read_as(text, copy, copy), text);
     }
 }

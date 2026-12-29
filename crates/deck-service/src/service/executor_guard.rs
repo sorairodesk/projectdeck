@@ -7,7 +7,7 @@
 //! 今の起動が起こした Codex（[`Held`]）は、動いている間は守らない。今の Claude どうしと同じく、同じフォルダで別の会話を
 //! 始められる。終わり始めたら、消えたと確かめるまで守る。守りがなければ、どの操作も、OS もファイルも見ない。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use deck_agent::{AgentRuntime, ExecutorSignal, FencedWhy, both_paths, overlaps};
@@ -243,6 +243,28 @@ impl Service {
                 true => Phase::Left,
                 false => Phase::Gone(SessionState::Failed),
             };
+        });
+    }
+
+    /// 動いている Codex の会話と、その `CODEX_HOME`。
+    pub(super) fn running_executors(&self) -> Vec<(SessionId, PathBuf)> {
+        let executors = lock(&self.executors);
+        let running = executors.iter().filter(|held| held.phase == Phase::Running);
+        running
+            .map(|held| {
+                let home = PathBuf::from(&held.binding.codex_home);
+                (held.binding.session.clone(), home)
+            })
+            .collect()
+    }
+
+    /// Deck が終わらせる。`why` は、会話の中で知らせる。
+    pub(super) fn executor_ends_because(&self, id: &SessionId, why: String) {
+        self.change_executor(id, |held| {
+            held.told = Some(why);
+            if held.phase == Phase::Running {
+                held.phase = Phase::Ending;
+            }
         });
     }
 

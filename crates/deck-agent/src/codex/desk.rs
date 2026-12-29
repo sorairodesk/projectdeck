@@ -236,7 +236,7 @@ impl CodexDesk {
 
     /// `config.toml` を `spec` のものに書き直す。同時に動かす Codex は1つなので、前の会話の分は残さない。
     pub fn configure(&self, spec: &LaunchSpec) -> io::Result<()> {
-        let cwd = spec.cwd.to_str().ok_or(ErrorKind::InvalidInput)?;
+        let cwd = spec.run_dir().to_str().ok_or(ErrorKind::InvalidInput)?;
         let config = render_config(self.known, &self.dirs, &[cwd]);
         let config = config.ok_or(ErrorKind::InvalidInput)?;
         match fs::remove_file(&self.draft) {

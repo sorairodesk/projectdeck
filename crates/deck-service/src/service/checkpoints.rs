@@ -26,6 +26,7 @@
 //! - 残る問題：CLI は会話の記録を作業フォルダごとの場所に置くので、別の worktree から `--resume` したとき
 //!   に元の会話を見つけられるかを、まだ確かめていない。新しい worktree を同じ Issue にもう1つ作る仕組み
 //!   （[`crate::Workspaces`] は Issue ごとに1つのフォルダを使い回し、片付けもその前提）もまだない。
+use super::diff::refuse_copies;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -208,6 +209,7 @@ impl Service {
     /// いるかもしれなければ断る（`executor_guard.rs`）。起こす前に、`runtime` を持ったまま呼ぶ。
     pub(super) fn ensure_dir_free(&self, cwd: &str) -> Result<(), ApiError> {
         self.ensure_dir_not_restoring(cwd)?;
+        refuse_copies(Path::new(cwd))?;
         self.ensure_reclaimed(Path::new(cwd))
     }
 

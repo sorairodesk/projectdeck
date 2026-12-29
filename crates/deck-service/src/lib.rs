@@ -17,7 +17,7 @@
 //! - bot が作っているアプリの画面を開いて確かめる道具（`screen.rs`、#1225）：画面なしの Chrome を使うときだけ
 //!   起こし、出口をその作業の dev server の1つのポートだけにする。まだどこからも呼ばない。
 //! - Codex に渡す、企画のコードの専用の写し（[`codex_copy`]、#90）：Issue の枝だけの浅い clone を作り、控えを
-//!   取る。まだどこからも呼ばない。
+//!   取る。サービスは [`codex_workshop`] を通して呼び、Codex はこの写しの中で動かす。
 //! - MCP の道具の定義と返却の大きさの見積もり（`GET /v2/mcp-usage`、#144）：dot・Duet・クラウドの
 //!   MCP の道具ごとに、定義と返却をトークンの数に見積もって数える。`mcp_usage.rs`。
 //! - MCP の窓口で呼ばれた道具の履歴（`GET /v2/mcp-calls`、#244）：dot・Duet・クラウドの `tools/call` を
@@ -36,6 +36,7 @@ mod clones;
 mod cloud;
 pub mod codex_copy;
 mod codex_setup;
+pub mod codex_workshop;
 mod config;
 mod coordinator;
 mod devices;

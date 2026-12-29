@@ -1,6 +1,6 @@
 //! 役割ごとの起動の設定。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use deck_api::{HostId, SessionRole};
 
@@ -202,6 +202,7 @@ impl LaunchSpec {
             by_person: false,
             bot_repos: Vec::new(),
             cwd,
+            run_dir: None,
             start: StartFrom::New,
             prompt: None,
             model: None,
@@ -227,6 +228,11 @@ impl LaunchSpec {
             claude_account: None,
             autonomy: None,
         }
+    }
+
+    /// プログラムを動かすフォルダ（[`LaunchSpec::run_dir`]、なければ `cwd`）。
+    pub fn run_dir(&self) -> &Path {
+        self.run_dir.as_deref().unwrap_or(&self.cwd)
     }
 
     /// セッションが動く端末。別の端末で動かすならその端末、そうでなければ `local`。
