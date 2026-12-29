@@ -671,3 +671,4 @@ impl Service {
 
 #[cfg(test)]
 mod tests;
+mod view;

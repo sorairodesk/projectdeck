@@ -25,6 +25,7 @@ pub mod claude_accounts;
 pub mod claude_usage;
 pub mod cloud;
 pub mod codex;
+pub mod codex_import;
 pub mod composer;
 pub mod cost_ledger;
 pub mod day_break;

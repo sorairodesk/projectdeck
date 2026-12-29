@@ -48,6 +48,7 @@ mod attention_groups;
 mod auth;
 mod bot_control;
 mod calibration_stats;
+mod codex_import;
 mod decision_explanation;
 mod delegation;
 mod devices;
@@ -220,6 +221,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(track_places::routes())
         .merge(limit_resume::routes())
         .merge(role_models::routes())
+        .merge(codex_import::routes())
         .merge(start_stats::routes())
         .merge(delegation::routes())
         .merge(perf_routes())

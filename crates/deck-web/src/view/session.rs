@@ -29,6 +29,7 @@ use crate::view::attach::ConversationImage;
 use crate::view::checkpoint::SessionCheckpointsView;
 use crate::view::choices::chat_markdown_view;
 use crate::view::codex::{CloseButton, CloseConfirm, Closing, StartGuide};
+use crate::view::codex_import::{ImportPanel, ImportWarning};
 use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::diff::{ReviewDraft, ReviewPending};
 use crate::view::markdown::markdown_view;
@@ -407,6 +408,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     let on_restored = Callback::new(move |()| {
         diff_mounted.try_set(false);
     });
+    let codex_state = memo(move |_| info.with(|i| i.as_ref().map(|i| i.session.state)));
     let session_state = Signal::derive(move || {
         info.try_with(|i| i.as_ref().map(|i| i.session.state))
             .flatten()
@@ -875,6 +877,9 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     })
                 }}
             </ol>
+            <Show when=move || info.with(|i| i.as_ref().is_some_and(|i| i.session.provider == Provider::Codex))>
+                <ImportPanel session=id state=codex_state />
+            </Show>
         </div>
         // ターミナルの上には重ねない（打つ行が隠れる）。書きかけは残す。
         <div class="chat-foot session-foot" hidden=move || showing_terminal.get()>
@@ -1617,6 +1622,14 @@ fn SessionComposer(
                 .and_then(|s| chat::restart_target(&session, &s.bindings))
         })
     });
+    let restart_work = memo(move |_| restart_to.with(|to| to.as_ref().map(|to| to.target.clone())));
+    // Claude で始め直す口が出ている間だけ、取り込み待ちかを確かめる。
+    let warn_asked = memo(move |_| {
+        (provider == Provider::ClaudeCode && outbox.with(Outbox::refused))
+            .then(|| restart_work.get())
+            .flatten()
+            .map(|target| (target, Vec::new()))
+    });
     let restarting = RwSignal::new(false);
     // 失敗や時間切れのあとに押し直しても2つ起動しないように、始められるまで同じ鍵を使う。
     let restart_key = StoredValue::new(None::<IdempotencyKey>);
@@ -1786,8 +1799,9 @@ fn SessionComposer(
             on_restart=on_restart
             can_restart=can_restart
         />
+        <ImportWarning asked=warn_asked />
         <Show when=move || explaining.get() && outbox.with(Outbox::refused)>
-            <StartGuide shared=shared starting=restarting pinned=true on_start=restart on_cancel=stop_explaining />
+            <StartGuide shared=shared target=restart_work starting=restarting pinned=true on_start=restart on_cancel=stop_explaining />
         </Show>
         <Composer
             draft=draft
@@ -1807,7 +1821,7 @@ fn SessionComposer(
                     "中断"
                 </button>
             </Show>
-            <CloseButton closing=closing />
+            <CloseButton closing=closing state=state />
             <Show when=move || can_tell_now.get()>
                 <button
                     type="button"
@@ -1887,6 +1901,22 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
             })
         })
     });
+    let guide_target = memo(move |_| Some(BindingTarget::Work(work.get_value())));
+    // この作業に Codex の会話があるときだけ、取り込み待ちかを確かめる。会話の状態が変わるたびに確かめ直す。
+    let codex_states = memo(move |_| {
+        sessions.with(|list| {
+            let codex = list
+                .iter()
+                .filter(|i| i.session.provider == Provider::Codex);
+            codex
+                .map(|i| (i.session.id.clone(), i.session.state))
+                .collect::<Vec<_>>()
+        })
+    });
+    let warn_asked = memo(move |_| {
+        let states = codex_states.get();
+        (!states.is_empty()).then(|| (BindingTarget::Work(work.get_value()), states))
+    });
     let starting = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let keys = StoredValue::new(codex::StartKeys::default());
@@ -1963,6 +1993,7 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
                 </button>
                 {move || starting.get().then(|| view! { <span class="weak">"起動中…"</span> })}
             </div>
+            <ImportWarning asked=warn_asked />
             {move || match offer.get() {
                 Offer::Refused(why) => Some(view! { <p class="hint" data-ui="codex-refused">{why}</p> }),
                 Offer::Hidden | Offer::Button => None,
@@ -1970,6 +2001,7 @@ pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
             <Show when=move || explaining.get() && offered()>
                 <StartGuide
                     shared=shared
+                    target=guide_target
                     starting=starting
                     on_start=Callback::new(move |()| start(SessionRole::Work, Provider::Codex))
                     on_cancel=stop_explaining

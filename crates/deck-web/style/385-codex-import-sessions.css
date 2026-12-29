@@ -1,0 +1,15 @@
+/* Codex の変更の取り込み（#90）。行の色は、変更（diff）の画面と同じ。 */
+.codex-import { display: grid; gap: var(--space-4); padding: var(--space-4) var(--space-5); min-width: 0; }
+.codex-import h2, .codex-import h3, .codex-import p { margin: 0; }
+.codex-import h3 { font-size: var(--text-sm); }
+.codex-changes { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; min-width: 0; }
+.codex-change { display: grid; gap: var(--space-2); min-width: 0; padding: var(--space-3) var(--space-4); border: var(--border-hair) solid var(--line); border-radius: var(--radius-control); }
+.codex-change-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-4); }
+.codex-path { min-width: 0; font-family: var(--font-mono); font-size: var(--text-sm); overflow-wrap: anywhere; unicode-bidi: isolate; }
+.codex-pick { display: flex; align-items: center; gap: var(--space-2); min-height: var(--size-control); }
+.codex-reasons { margin: 0; padding-inline-start: 1.2em; list-style: disc; }
+.codex-import .diff-row { cursor: default; }
+.codex-import .diff-code { unicode-bidi: isolate; }
+@media (pointer: coarse) {
+  .codex-pick, .codex-import summary { min-height: var(--size-touch); }
+}

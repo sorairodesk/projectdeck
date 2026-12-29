@@ -60,5 +60,7 @@ mod tests {
         assert!(stale(&[KNOWN, NEVER], "確認に10分答えないと、断ります"));
         assert!(!stale(&[KNOWN], "確認に10分答えないと、断ります"));
         assert!(!stale(KNOWN_VERSIONS, screen));
+        // 版の表が空でも、画面の文は確認を言わない。行を足しても古くならない。
+        assert!(!stale(&[KNOWN], screen));
     }
 }
