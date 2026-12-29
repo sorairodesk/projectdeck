@@ -646,7 +646,7 @@ impl<R: AgentRuntime> ProcessPool<R> {
             tracked.is_codex() && matches!(tracked.slot, Slot::Ending | Slot::Stopping { .. })
         });
         let dirs: Vec<PathBuf> = leaving
-            .flat_map(|tracked| both_paths(&tracked.spec.cwd))
+            .flat_map(|tracked| both_paths(tracked.spec.run_dir()))
             .collect();
         overlaps(&dirs, &spec.cwd)
     }

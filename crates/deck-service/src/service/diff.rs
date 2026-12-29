@@ -1,6 +1,7 @@
 //! 作業用のセッションの worktree の変更（`GET /v2/sessions/{session}/diff`）。読み方は
 //! [`crate::worktree_diff`]。ここは、どのセッションのどのフォルダなら読んでよいかと、起点の候補を決める。
 
+use crate::codex_copy::is_inside_copies;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,19 @@ pub struct DiffPlaces {
     /// `owner/name`（大文字と小文字は区別しない）ごとの、作業の PR が merge される先のブランチ
     /// （マージキューの `base`）。
     pub bases: BTreeMap<String, String>,
+}
+
+/// Codex の写しは、作業フォルダとして受けない（#90）。写しを読むのは、取り込みの部品だけ。
+pub(super) fn refuse_copies(dir: &Path) -> Result<(), ApiError> {
+    let real = std::fs::canonicalize(dir);
+    let inside = is_inside_copies(dir) || real.is_ok_and(|real| is_inside_copies(&real));
+    match inside {
+        true => Err(api_error(
+            ApiErrorKind::Forbidden,
+            "Codex の写しのフォルダは、作業フォルダに使えない",
+        )),
+        false => Ok(()),
+    }
 }
 
 impl Service {
@@ -98,6 +112,7 @@ impl Service {
                 "このセッションの作業フォルダは、Deck の worktree の置き場所の外にある",
             ));
         };
+        refuse_copies(&dir)?;
         Ok((dir, places))
     }
 

@@ -702,6 +702,7 @@ mod tests {
             by_person: false,
             bot_repos: Vec::new(),
             cwd: PathBuf::from("/tmp"),
+            run_dir: None,
             start: StartFrom::New,
             prompt: None,
             model: None,

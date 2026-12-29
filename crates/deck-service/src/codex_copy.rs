@@ -1,4 +1,4 @@
-//! Codex に渡す、企画のコードの専用の写し（#90）。**まだどこからも呼ばない。**
+//! Codex に渡す、企画のコードの専用の写し（#90）。呼ぶのは [`crate::codex_workshop`]。
 //!
 //! Codex には Issue の作業フォルダを渡さず、その今の commit だけの浅い clone を、会話ごとに1つ作って渡す。
 //! できた中身は、作った直後に取った控え（[`Base`]）と比べて、後で取り込む。
@@ -41,9 +41,9 @@ mod walk;
 mod wipe;
 
 pub use ignores::IgnoreRules;
-use walk::MAX_PATH_BYTES;
 pub(crate) use walk::Reader;
 pub use walk::{Found, Kind, Limits, NotSeen, Tee, walk};
+use walk::{IgnoredIn, MAX_PATH_BYTES, ignored_in};
 use wipe::remove_tree;
 
 /// 写しの置き場所（`worktree_root` の中）。
@@ -144,6 +144,8 @@ pub enum Refusal {
     PartialClone,
     /// `git` の一覧が上限で切れ、残りに何があるか分からない。
     ListCut,
+    /// 写しを作った直後から作業フォルダと違う（取り込めない）。
+    DiffersFromStart(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -185,6 +187,19 @@ impl fmt::Display for Refusal {
             Self::NotUtf8(path) => write!(f, "UTF-8 でない名前がある: {path:?}"),
             Self::PartialClone => f.write_str("中身の一部を持たない clone（部分 clone）"),
             Self::ListCut => f.write_str("ファイルが多すぎて、一覧を最後まで読めない"),
+            Self::DiffersFromStart(paths) => {
+                let shown: Vec<_> = paths
+                    .iter()
+                    .take(5)
+                    .map(|path| format!("{path:?}"))
+                    .collect();
+                write!(
+                    f,
+                    "変えていないのに、写しと中身の違うファイルが {} 件ある（改行の変換など）: {}",
+                    paths.len(),
+                    shown.join("、")
+                )
+            }
         }
     }
 }
@@ -245,6 +260,16 @@ fn failed(path: &Path) -> impl Fn(io::Error) -> CopyError {
 /// clone。
 pub fn head(worktree: &Path, clone: &Path) -> Result<String, CopyError> {
     head_of(&prepare_of(worktree, clone)?.git)
+}
+
+/// commit していない変更の数。写しには入らないので、始める前に利用者に見せる。
+pub fn uncommitted(worktree: &Path, clone: &Path) -> Result<usize, CopyError> {
+    Ok(changed(&prepare_of(worktree, clone)?.git)?.len())
+}
+
+/// `path` が、写しの置き場所の下か。作業フォルダとして受けないために使う。
+pub fn is_inside_copies(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == COPIES_DIR)
 }
 
 /// 守りを置いた、作業フォルダの `git`。作業フォルダの `.git`（中から書き換えられる）が、企画の `clone` を指して
@@ -485,6 +510,34 @@ impl CodexCopies {
             temps.push(temp);
         }
         wipe_all(&temps)
+    }
+
+    /// 写しの中の、控えの `.gitignore` で無視されるもの（`target/` など）を消し、消した数を返す。フォルダは1つと
+    /// 数える。件数や時間の上限に当たったら、そこまでに見つけたものだけを消す。Codex が残っていないと確かめてから
+    /// 呼ぶ。
+    pub fn prune_ignored(&self, session: &SessionId) -> Result<u64, CopyError> {
+        self.prune_within(session, &Limits::default())
+    }
+
+    fn prune_within(&self, session: &SessionId, limits: &Limits) -> Result<u64, CopyError> {
+        let tree = self.tree(session)?;
+        let rules = self.base(session)?.ignore_rules()?;
+        let IgnoredIn { found, stopped } = ignored_in(&tree, limits, &rules)?;
+        if let Some(why) = stopped {
+            eprintln!("deck-service: {session} の写しは、{why}。見つけた分だけを消す");
+        }
+        let mut removed = 0;
+        for (path, folder) in found {
+            let path = tree.join(path);
+            let done = match folder {
+                true => wipe(&path),
+                // リンクは、指す先ではなくリンクを消す。
+                false => fs::remove_file(&path),
+            };
+            done.map_err(failed(&path))?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     /// 前に途中で落ちた、作りかけと消しかけを消す。

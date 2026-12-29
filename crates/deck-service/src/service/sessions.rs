@@ -662,10 +662,11 @@ impl Service {
         request: StartSessionRequest,
         person: bool,
     ) -> Result<SessionResponse, ApiError> {
-        let mut runtime = lock(&self.runtime);
+        // Codex は、写しを作る間 `runtime` を放すので、鍵は中で取る。
         if request.provider == Some(Provider::Codex) {
-            return self.start_codex(runtime.as_mut(), request, person);
+            return self.start_codex(request, person);
         }
+        let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(SessionRoute::StartSession, "", &request);
         let key = request.idempotency_key.clone();
         let (response, _) = self.once(&key, print, || {

@@ -7,7 +7,7 @@
 //! 今の起動が起こした Codex（[`Held`]）は、動いている間は守らない。今の Claude どうしと同じく、同じフォルダで別の会話を
 //! 始められる。終わり始めたら、消えたと確かめるまで守る。守りがなければ、どの操作も、OS もファイルも見ない。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use deck_agent::{AgentRuntime, ExecutorSignal, FencedWhy, both_paths, overlaps};
@@ -247,6 +247,28 @@ impl Service {
         });
     }
 
+    /// 動いている Codex の会話と、その `CODEX_HOME`。
+    pub(super) fn running_executors(&self) -> Vec<(SessionId, PathBuf)> {
+        let executors = lock(&self.executors);
+        let running = executors.iter().filter(|held| held.phase == Phase::Running);
+        running
+            .map(|held| {
+                let home = PathBuf::from(&held.binding.codex_home);
+                (held.binding.session.clone(), home)
+            })
+            .collect()
+    }
+
+    /// Deck が終わらせる。`why` は、会話の中で知らせる。
+    pub(super) fn executor_ends_because(&self, id: &SessionId, why: String) {
+        self.change_executor(id, |held| {
+            held.told = Some(why);
+            if held.phase == Phase::Running {
+                held.phase = Phase::Ending;
+            }
+        });
+    }
+
     /// 終わるように頼んだ。
     pub(super) fn executor_closing(&self, id: &SessionId) {
         self.change_executor(id, |held| {
@@ -330,7 +352,7 @@ impl Service {
 
     /// 取り出した出来事で、段階を進める。出来事を保存する前に呼ぶ。保存が先だと、「中断した会話」に見える間に、
     /// worktree の片付けがそのフォルダに触れる。
-    pub(super) fn follow_executors(&self, events: &[DeckEvent]) {
+    pub(super) fn follow_executors(&self, events: &mut [DeckEvent]) {
         if lock(&self.executors).is_empty() {
             return;
         }
@@ -342,10 +364,12 @@ impl Service {
                 SessionState::Interrupted => self.executor_closing(&session.id),
                 // 消えたと証明した後に出る。起こすのに失敗した子だけは、残っていても出ることがある。
                 SessionState::Done | SessionState::Failed => {
-                    self.change_executor(&session.id, |held| {
-                        if held.phase != Phase::Left {
-                            held.phase = Phase::Gone(session.state);
+                    self.change_executor(&session.id, |held| match held.phase {
+                        // 始められなかったものは、行儀よく終わっても「完了」にしない。
+                        Phase::Left | Phase::Gone(SessionState::Failed) => {
+                            session.state = SessionState::Failed;
                         }
+                        _ => held.phase = Phase::Gone(session.state),
                     });
                 }
                 _ => {}
@@ -980,7 +1004,7 @@ pub(super) mod tests {
         let mut failed = service.owned_session(&work).unwrap();
         failed.id = id;
         failed.state = SessionState::Failed;
-        service.follow_executors(&[DeckEvent::SessionUpdated(failed)]);
+        service.follow_executors(&mut [DeckEvent::SessionUpdated(failed)]);
         assert_eq!(held(&service), Some((Phase::Left, None)));
     }
 

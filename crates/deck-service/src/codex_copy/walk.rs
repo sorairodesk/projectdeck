@@ -157,6 +157,62 @@ pub fn walk(
     Ok(found)
 }
 
+/// [`ignored_in`] の結果。
+pub(super) struct IgnoredIn {
+    /// 道のりと、フォルダか。
+    pub found: Vec<(String, bool)>,
+    /// 途中で当たった上限。
+    pub stopped: Option<NotSeen>,
+}
+
+/// `top` の中の無視されるものを返す。ファイルの中身は読まないので、大きさの上限はない。
+/// 残りの上限に当たったら、そこまでに見つけたものと、当たったわけを返す。
+pub(super) fn ignored_in(
+    top: &Path,
+    limits: &Limits,
+    rules: &IgnoreRules,
+) -> Result<IgnoredIn, NotSeen> {
+    let root = Root::at(top).map_err(|error| NotSeen::Failed(error.to_string()))?;
+    let mut reader = Reader::new(root, limits);
+    let mut found = Vec::new();
+    let mut level = vec![String::new()];
+    let mut stopped = None;
+    while stopped.is_none() && !level.is_empty() {
+        let mut listed = Vec::new();
+        for folder in std::mem::take(&mut level) {
+            match reader.list(&folder, &mut listed, &mut Vec::new()) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) if folder.is_empty() => {
+                    return Err(NotSeen::Failed(error.to_string()));
+                }
+                // 開けないフォルダの中は、消さない。
+                Ok(Err(_)) => {}
+                Err(why) => {
+                    stopped = Some(why);
+                    break;
+                }
+            }
+        }
+        // 途中で止まった段も、名前ごとに決まるので、挙げた分は聞ける。
+        let ignored = match rules.ignored(&listed, reader.until) {
+            Ok(ignored) => ignored,
+            Err(NotSeen::TooSlow) => {
+                stopped = Some(NotSeen::TooSlow);
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        for Listed { path, folder } in listed {
+            if ignored.contains(&path) {
+                found.push((path, folder));
+            } else if folder {
+                level.push(path);
+            }
+        }
+    }
+    Ok(IgnoredIn { found, stopped })
+}
+
 /// 一覧にあった名前1つ。まだ中は見ていない。
 pub(super) struct Listed {
     pub path: String,

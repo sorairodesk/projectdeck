@@ -59,6 +59,7 @@ mod claude_account;
 mod cloud;
 mod codex_import;
 mod codex_messages;
+mod codex_tidy;
 mod codex_undelivered;
 mod codex_view;
 mod cost_watch;
@@ -576,6 +577,12 @@ pub struct Service {
     approvals: approvals::Approvals,
     /// Codex を始める口（`executor_start.rs`）。入れるまでは、設定がないのと同じ。
     codex: std::sync::OnceLock<crate::CodexPort>,
+    codex_workshop: std::sync::OnceLock<Arc<dyn crate::codex_workshop::CodexWorkshop>>,
+    /// Codex を始めている途中。写しを作る間は `runtime` を持たないので、同時の開始と片付けをこれで止める。
+    /// 鍵の順は、これ → `runtime` → `inner`。
+    codex_starting: Mutex<()>,
+    /// 写しを消している途中（消す列どうしが重ならないように）。中身は、無視されるものを消せなかった会話。
+    codex_tidying: Mutex<std::collections::BTreeSet<SessionId>>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
     diff_reads: Arc<tokio::sync::Semaphore>,
     /// 起動して最初の状態にかかった時間を記録に出したか（[`state::Laps`]）。
@@ -1213,6 +1220,9 @@ impl Service {
             first_state_told: AtomicBool::new(false),
             bot: Default::default(),
             standby: deps.standby,
+            codex_workshop: std::sync::OnceLock::new(),
+            codex_starting: Mutex::default(),
+            codex_tidying: Mutex::default(),
             executor_guards: Mutex::default(),
             executors: Mutex::default(),
             codex_turns: Mutex::default(),
@@ -1596,7 +1606,7 @@ impl Service {
         // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
-        self.follow_executors(&events);
+        self.follow_executors(&mut events);
         // 許可した保留と同じ操作は、記録する前に通す（#841）。
         let settled = self.settle_held_asks(runtime, &mut events);
         self.record_events(&events);
