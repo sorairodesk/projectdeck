@@ -85,7 +85,7 @@ impl Service {
             request,
         };
         let first = match self.plan_codex(lock(&self.runtime).as_mut(), &asked)? {
-            Planned::Known(response) => return Ok(response),
+            Planned::Known(response) => return Ok(*response),
             Planned::Go(plan) => plan,
         };
         let workshop = first.workshop.clone();
@@ -108,7 +108,7 @@ impl Service {
                 "写しを作る間に、作業フォルダが変わった。もう一度始める",
             ));
         }
-        let Plan { mut spec, gate, .. } = plan;
+        let Plan { mut spec, gate, .. } = *plan;
         spec.run_dir = Some(tree);
         // 「企画」の層の検査は、Codex が実際に読む写しに対して行う。
         let inputs = gate.examine(&spec).map_err(|denial| {
@@ -126,6 +126,8 @@ impl Service {
             }
         })?;
 
+        // 起こせるまでは「起こせなかった」と書いておく。途中で Deck が落ちても、消せなくても、片付けが拾う。
+        copy.not_started(self.clock.now());
         let known = self.reserve_codex(gate.as_ref(), &spec, inputs, &asked)?;
         if let Some(response) = known {
             return Ok(response);
@@ -135,11 +137,24 @@ impl Service {
         stamp.claude_default_login = false;
         stamp.cli_version = Some(gate.version().into());
         let started = match gate.configure(&spec) {
-            Ok(()) => runtime.start(spec).map(drop).map_err(|error| match error {
-                // `Spawn` の文は「claude を」で始まる。
-                AgentError::LaunchedThenFailed { reason, .. } | AgentError::Spawn(reason) => reason,
-                error => error.to_string(),
-            }),
+            Ok(()) => runtime
+                .start(spec)
+                .map_err(|error| match error {
+                    // `Spawn` の文は「claude を」で始まる。
+                    AgentError::LaunchedThenFailed { reason, .. } | AgentError::Spawn(reason) => {
+                        reason
+                    }
+                    error => error.to_string(),
+                })
+                // 印が残ったまま動かすと、終わった後に写しごと消える。最初の発言を渡す（`pump_locked`）前に止める。
+                .and_then(|_| {
+                    copy.started().map_err(|error| {
+                        if let Err(error) = runtime.close(id) {
+                            eprintln!("deck-service: {id} の Codex を終わらせられない: {error}");
+                        }
+                        format!("写しの記録を書けない: {error}")
+                    })
+                }),
             Err(error) => Err(format!("設定を書けない: {error}")),
         };
         let begun = started.is_ok();
@@ -153,7 +168,6 @@ impl Service {
                 // 子が残っていれば、写しは消えたと確かめた後の片付けに任せる。
                 if left {
                     copy.keep = true;
-                    copy.not_started(self.clock.now());
                 }
                 self.executor_failed(id, left, Some(format!("Codex を始められなかった: {why}")));
             }
@@ -206,7 +220,7 @@ impl Service {
         let request = &asked.request;
         let key = &request.idempotency_key;
         if let Some(response) = Self::replay(&lock(&self.inner), key, &asked.print)? {
-            return Ok(Planned::Known(response));
+            return Ok(Planned::Known(Box::new(response)));
         }
         if request.role != SessionRole::Work {
             return Err(invalid("Codex で始められるのは、作業だけ"));
@@ -252,12 +266,12 @@ impl Service {
         self.pump_locked(runtime);
         room.map_err(agent_error)?;
         spec.cwd = self.codex_folder(primary)?;
-        Ok(Planned::Go(Plan {
+        Ok(Planned::Go(Box::new(Plan {
             spec,
             repo,
             gate,
             workshop,
-        }))
+        })))
     }
 
     /// 起こす前の予約。同じ鍵の応答がもうあれば、それを返す（起こさない）。
@@ -367,8 +381,8 @@ struct Asked {
 
 enum Planned {
     /// 同じ鍵の応答がもうある（起こさない）。
-    Known(SessionResponse),
-    Go(Plan),
+    Known(Box<SessionResponse>),
+    Go(Box<Plan>),
 }
 
 /// 検査を通った始め方。`spec` の `run_dir` は、まだ入っていない。
@@ -387,6 +401,10 @@ struct Unused<'a> {
 }
 
 impl Unused<'_> {
+    fn started(&self) -> Result<(), CopyError> {
+        self.workshop.set_end(self.id, &End::default())
+    }
+
     fn not_started(&self, now: Timestamp) {
         let end = End {
             outcome: Some((Outcome::NotStarted, now)),

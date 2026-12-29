@@ -107,7 +107,10 @@ impl Service {
         let Ok(_starting) = self.codex_starting.try_lock() else {
             return;
         };
-        let _tidying = lock(&self.codex_tidying);
+        // 無視されるものを消している間は、次の回にする。待つと、その間の開始が止まる。
+        let Ok(_tidying) = self.codex_tidying.try_lock() else {
+            return;
+        };
         if let Err(error) = workshop.remove_unfinished() {
             eprintln!("deck-service: Codex の作りかけの写しを消せない: {error}");
         }

@@ -42,7 +42,7 @@ mod wipe;
 
 pub use ignores::IgnoreRules;
 pub use walk::{Found, Kind, Limits, NotSeen, Tee, walk};
-use walk::{MAX_PATH_BYTES, Reader};
+use walk::{IgnoredIn, MAX_PATH_BYTES, Reader, ignored_in};
 use wipe::remove_tree;
 
 /// 写しの置き場所（`worktree_root` の中）。
@@ -507,17 +507,22 @@ impl CodexCopies {
     }
 
     /// 写しの中の、控えの `.gitignore` で無視されるもの（`target/` など）を消し、消した数を返す。フォルダは1つと
-    /// 数える。Codex が残っていないと確かめてから呼ぶ。
+    /// 数える。件数や時間の上限に当たったら、そこまでに見つけたものだけを消す。Codex が残っていないと確かめてから
+    /// 呼ぶ。
     pub fn prune_ignored(&self, session: &SessionId) -> Result<u64, CopyError> {
+        self.prune_within(session, &Limits::default())
+    }
+
+    fn prune_within(&self, session: &SessionId, limits: &Limits) -> Result<u64, CopyError> {
         let tree = self.tree(session)?;
         let rules = self.base(session)?.ignore_rules()?;
-        let found = walk(&tree, &Limits::default(), Some(&rules), &mut |_, _| Ok(()))?;
+        let IgnoredIn { found, stopped } = ignored_in(&tree, limits, &rules)?;
+        if let Some(why) = stopped {
+            eprintln!("deck-service: {session} の写しは、{why}。見つけた分だけを消す");
+        }
         let mut removed = 0;
-        for one in found {
-            let Kind::Ignored { folder } = one.kind else {
-                continue;
-            };
-            let path = tree.join(&one.path);
+        for (path, folder) in found {
+            let path = tree.join(path);
             let done = match folder {
                 true => wipe(&path),
                 // リンクは、指す先ではなくリンクを消す。

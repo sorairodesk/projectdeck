@@ -105,6 +105,12 @@ pub(crate) struct Copies {
     removed: Mutex<Vec<SessionId>>,
     /// 空きが少ないことにする。
     low: AtomicBool,
+    /// 写しを消せないことにする。
+    stuck: AtomicBool,
+    /// 起こせた後の記録を書けないことにする。
+    unwritable: AtomicBool,
+    /// 無視されるものを消している途中で、1回だけ呼ぶ。
+    during_prune: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl CodexWorkshop for Copies {
@@ -139,6 +145,9 @@ impl CodexWorkshop for Copies {
     }
 
     fn remove(&self, id: &SessionId) -> Result<(), CopyError> {
+        if self.stuck.load(Ordering::SeqCst) {
+            return Err(CopyError::Failed("消せない".into()));
+        }
         self.kept.lock().unwrap().remove(id);
         self.removed.lock().unwrap().push(id.clone());
         Ok(())
@@ -155,6 +164,9 @@ impl CodexWorkshop for Copies {
     }
 
     fn set_end(&self, id: &SessionId, end: &End) -> Result<(), CopyError> {
+        if end.outcome.is_none() && self.unwritable.load(Ordering::SeqCst) {
+            return Err(CopyError::Failed("書けない".into()));
+        }
         if let Some(kept) = self.kept.lock().unwrap().get_mut(id) {
             *kept = end.clone();
         }
@@ -162,6 +174,10 @@ impl CodexWorkshop for Copies {
     }
 
     fn prune_ignored(&self, _: &SessionId) -> Result<u64, CopyError> {
+        let during = self.during_prune.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
         Ok(3)
     }
 }
@@ -1501,7 +1517,7 @@ async fn codex_runs_in_the_copy_and_the_conversation_stays_in_the_work_folder() 
     assert_eq!(row.worktree.as_deref(), Some(tree));
     let sessions = disk.store().state().unwrap().sessions;
     let saved = sessions.iter().find(|s| s.id == id).unwrap();
-    assert_eq!(saved.cwd.as_deref(), Some("/tmp/ws"));
+    assert_eq!(saved.cwd.as_deref(), Some("/tmp/ws-work"));
     assert_eq!(
         deck.h.service.codex_uncommitted(&on_codex("k").target),
         Ok(2)
@@ -1524,6 +1540,76 @@ async fn a_refused_start_leaves_no_copy() {
     let failed = deck.start(on_codex("k2")).unwrap();
     assert_eq!(failed.state, SessionState::Failed);
     assert!(deck.copies.kept.lock().unwrap().is_empty());
+}
+
+/// 起こす前は「起こせなかった」と書いてあり、起こせたら外れる。起こせずに写しを消せなくても、残る。
+#[tokio::test]
+async fn a_copy_is_marked_until_codex_has_started() {
+    let outcomes = |copies: &Copies| -> Vec<Option<Outcome>> {
+        let kept = copies.kept.lock().unwrap();
+        kept.values()
+            .map(|end| end.outcome.map(|(o, _)| o))
+            .collect()
+    };
+    let disk = Disk::new("svc-copy-mark");
+    let deck = disk.open();
+    let (copies, seen) = (deck.copies.clone(), Arc::new(Mutex::new(Vec::new())));
+    let record = seen.clone();
+    *deck.gate.before_configure.lock().unwrap() = Some(Box::new(move || {
+        *record.lock().unwrap() = outcomes(&copies);
+        Ok(())
+    }));
+    deck.codex("k1").await;
+    assert_eq!(*seen.lock().unwrap(), [Some(Outcome::NotStarted)]);
+    assert_eq!(outcomes(&deck.copies), [None]);
+
+    let disk = Disk::new("svc-copy-stuck");
+    let deck = disk.open();
+    deck.copies.stuck.store(true, Ordering::SeqCst);
+    *deck.gate.before_configure.lock().unwrap() =
+        Some(Box::new(|| Err(std::io::Error::other("書けない"))));
+    let failed = deck.start(on_codex("k2")).unwrap();
+    assert_eq!(failed.state, SessionState::Failed);
+    assert_eq!(outcomes(&deck.copies), [Some(Outcome::NotStarted)]);
+}
+
+/// 起こした後に印を外せなければ、動かし続けない。
+#[tokio::test]
+async fn codex_is_not_kept_running_on_a_marked_copy() {
+    let disk = Disk::new("svc-copy-unwritable");
+    let deck = disk.open();
+    deck.copies.unwritable.store(true, Ordering::SeqCst);
+    let failed = deck.start(on_codex("k")).unwrap();
+    assert_eq!(failed.state, SessionState::Failed);
+    let sent = deck.world().sent();
+    assert!(!sent.iter().any(|frame| frame["method"] == "turn/start"));
+}
+
+/// 無視されるものを消している間の片付けは、待たずに次の回にする。
+#[tokio::test]
+async fn tidying_does_not_wait_for_pruning() {
+    let disk = Disk::new("svc-copy-busy");
+    let deck = disk.open();
+    let (id, _) = deck.codex("k").await;
+    deck.copies.low.store(true, Ordering::SeqCst);
+    deck.h.service.watch_codex_disk();
+    deck.until(&id, SessionState::Done).await;
+    let service = deck.h.service.clone();
+    let returned = Arc::new(AtomicBool::new(false));
+    let record = returned.clone();
+    *deck.copies.during_prune.lock().unwrap() = Some(Box::new(move || {
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            service.tidy_codex_copies();
+            done.send(()).ok();
+        });
+        record.store(
+            waited.recv_timeout(Duration::from_secs(5)).is_ok(),
+            Ordering::SeqCst,
+        );
+    }));
+    deck.h.service.prune_codex_copies();
+    assert!(returned.load(Ordering::SeqCst));
 }
 
 /// 空きが 20GB を切ったら、会話を終わらせて、わけを出す。

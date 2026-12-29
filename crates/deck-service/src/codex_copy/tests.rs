@@ -1019,6 +1019,32 @@ fn ignored_things_are_named_but_not_read() {
     assert_eq!(slow, Err(NotSeen::TooSlow));
 }
 
+/// 消すための走査は中身を読まず、件数の上限に当たっても、そこまでの無視されるものは挙げる。
+#[test]
+fn pruning_goes_on_past_big_files_and_many_entries() {
+    let place = Place::new(|clone| put(clone, ".gitignore", "target/\n"));
+    place.make().unwrap();
+    let tree = place.copies.tree(&id("s-1")).unwrap();
+    put(&tree, "target/a", "a");
+    let big = fs::File::create(tree.join("big")).unwrap();
+    big.set_len(1 << 40).unwrap();
+    for n in 0..20 {
+        put(&tree, &format!("many/{n}"), "");
+    }
+    let limits = Limits {
+        entries: 10,
+        ..Limits::default()
+    };
+    assert_eq!(place.copies.prune_within(&id("s-1"), &limits).unwrap(), 1);
+    assert!(!tree.join("target").exists());
+    assert!(tree.join("big").exists());
+    assert!(tree.join("many/0").exists());
+
+    put(&tree, "target/a", "a");
+    assert_eq!(place.copies.prune_ignored(&id("s-1")).unwrap(), 1);
+    assert!(!tree.join("target").exists());
+}
+
 /// `git` に何回かに分けて聞いても、答えがずれない。
 #[test]
 fn many_names_are_asked_in_parts() {

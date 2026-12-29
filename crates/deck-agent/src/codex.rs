@@ -1840,7 +1840,7 @@ impl CodexSession {
     /// カードの文。写しの道のりは、会話の作業フォルダに読み替える（指紋と範囲の検査は、届いた値のまま）。
     fn card(&self, cwd: Option<&str>, reason: Option<&Value>, body: &str) -> CardText {
         let read_as = |text: &str| read_as(text, &self.cwd, &self.shown_cwd);
-        let cwd = cwd.map(&read_as);
+        let cwd = cwd.map(read_as);
         let reason = reason.map(|reason| match reason.as_str() {
             Some(text) => Value::String(read_as(text)),
             None => reason.clone(),
