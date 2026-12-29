@@ -26,13 +26,16 @@
 //! - 残る問題：CLI は会話の記録を作業フォルダごとの場所に置くので、別の worktree から `--resume` したとき
 //!   に元の会話を見つけられるかを、まだ確かめていない。新しい worktree を同じ Issue にもう1つ作る仕組み
 //!   （[`crate::Workspaces`] は Issue ごとに1つのフォルダを使い回し、片付けもその前提）もまだない。
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use deck_api::*;
 
+use super::diff::refuse_copies;
 use super::send_queue::session_busy;
+use super::worktree_hooks::setup_running;
 use super::{MAX_PAGE, Service, api_error, conflict, invalid, is_ended, lock};
 use crate::worktree_checkpoint::{
     self, CheckpointError, ErrorKind, Meta, Restored, UserExcludes, clean_label, parse_number,
@@ -42,21 +45,40 @@ use crate::worktree_checkpoint::{
 const WHAT: &str = "チェックポイントを使える";
 
 /// 戻している worktree のセッションに、ターンを始めさせないときの文。
-const RESTORING: &str = "この worktree のファイルをチェックポイントへ戻している途中なので、今は始められない。戻し終わってからもう一度送る";
-/// 止めたプロセスが消えていないときの断り。
-const STILL_STOPPING: &str =
-    "この worktree を使っていたプロセスがまだ消えていないので戻せない。少し待ってからもう一度戻す";
+pub(super) const RESTORING: &str = "この worktree のファイルをチェックポイントへ戻している途中なので、今は始められない。戻し終わってからもう一度送る";
+/// Codex の変更を取り込んでいる worktree の、同じ断り。
+pub(super) const IMPORTING: &str = "この worktree に Codex の変更を取り込んでいる途中なので、今は始められない。取り込み終わってからもう一度送る";
 
-/// ファイルを戻している worktree の印（[`Service::restoring`]）。戻し終わったら（失敗しても）外し、
-/// 待たせた発言を渡し直させる。
-struct RestoringMark<'a> {
+/// worktree のファイルを、まとめて書き換えるわけ。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rewrite {
+    /// チェックポイントへ戻す。
+    Restore,
+    /// Codex の変更を取り込む（`codex_import.rs`）。
+    Import,
+}
+
+impl Rewrite {
+    /// 断りの文に入れる、「できない」と「する」。
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Restore => ("戻せない", "戻す"),
+            Self::Import => ("取り込めない", "取り込む"),
+        }
+    }
+}
+
+/// ファイルを書き換えている worktree の印（[`Service::restoring`] か [`Service::importing`]）。書き終わったら
+/// （失敗しても）外し、待たせた発言を渡し直させる。
+pub(super) struct RestoringMark<'a> {
     service: &'a Service,
     dir: PathBuf,
+    why: Rewrite,
 }
 
 impl Drop for RestoringMark<'_> {
     fn drop(&mut self) {
-        lock(&self.service.restoring).remove(&self.dir);
+        lock(self.service.rewriting(self.why)).remove(&self.dir);
         self.service.queue_dirty.store(true, Ordering::SeqCst);
     }
 }
@@ -80,7 +102,7 @@ fn checkpoint_number(raw: &str) -> Result<u32, ApiError> {
 }
 
 /// セッションの作業フォルダ `cwd` が、worktree の一番上 `dir`（実体のパス）か、その中か。
-fn uses_dir(cwd: &str, dir: &Path) -> bool {
+pub(super) fn uses_dir(cwd: &str, dir: &Path) -> bool {
     let cwd = Path::new(cwd);
     if cwd.as_os_str().is_empty() || !cwd.is_absolute() {
         return false;
@@ -161,13 +183,13 @@ impl Service {
         let _writes = slot.as_deref().map(lock);
         let (outcome, _) = self.once(&key, print, || {
             let (dir, _) = self.work_dir(id, WHAT)?;
-            self.ensure_worktree_idle(id, &dir, false)?;
+            self.ensure_worktree_idle(id, &dir, Rewrite::Restore, false)?;
             let plan =
                 worktree_checkpoint::plan_restore(&dir, &id.0, number, &UserExcludes::from_env())
                     .map_err(|error| checkpoint_error(id, error))?;
             // 確かめている間に始まったターンがあれば、書き換えない。なければ、書き換え終わるまで
             // ターンを始めさせない。
-            let _restoring = self.ensure_worktree_idle(id, &dir, true)?;
+            let _restoring = self.ensure_worktree_idle(id, &dir, Rewrite::Restore, true)?;
             let before = self.checkpoint_meta(id, None, CheckpointKind::BeforeRestore)?;
             let Restored { target, kept } = plan
                 .apply(&before, MAX_CHECKPOINTS_PER_SESSION as usize)
@@ -184,18 +206,40 @@ impl Service {
 
     /// `id` の worktree の、チェックポイントの操作の鍵（[`Service::checkpoint_writes`]）。worktree が
     /// 分からなければ `None`（鍵なしで進め、再送なら記録した結果を返し、そうでなければ断る）。
-    fn checkpoint_slot(&self, id: &SessionId) -> Option<Arc<Mutex<()>>> {
+    pub(super) fn checkpoint_slot(&self, id: &SessionId) -> Option<Arc<Mutex<()>>> {
         let (dir, _) = self.work_dir(id, WHAT).ok()?;
+        Some(self.dir_slot(dir))
+    }
+
+    /// worktree `dir`（実体のパス）の、同じ鍵。
+    pub(super) fn dir_slot(&self, dir: PathBuf) -> Arc<Mutex<()>> {
         let mut slots = lock(&self.checkpoint_writes);
         // 誰も持っていない鍵は片付ける（持っている間は、表のほかに数が増える）。
         slots.retain(|_, slot| Arc::strong_count(slot) > 1);
-        Some(slots.entry(dir).or_default().clone())
+        slots.entry(dir).or_default().clone()
     }
 
-    /// セッション `id` の作業フォルダの worktree を戻している途中なら断る。ターンを始める前（送る・
+    fn rewriting(&self, why: Rewrite) -> &Mutex<HashSet<PathBuf>> {
+        match why {
+            Rewrite::Restore => &self.restoring,
+            Rewrite::Import => &self.importing,
+        }
+    }
+
+    /// `dir`（worktree の一番上の実体のパス）に、書き換えている印を付ける。落とすと外れる。
+    pub(super) fn mark_rewriting(&self, dir: &Path, why: Rewrite) -> RestoringMark<'_> {
+        lock(self.rewriting(why)).insert(dir.to_path_buf());
+        RestoringMark {
+            service: self,
+            dir: dir.to_path_buf(),
+            why,
+        }
+    }
+
+    /// セッション `id` の作業フォルダの worktree を戻している途中（取り込んでいる途中も）なら断る。ターンを始める前（送る・
     /// 起こし直す前）に、`runtime` を持ったまま、`inner` を持たずに呼ぶ。
     pub(super) fn ensure_not_restoring(&self, id: &SessionId) -> Result<(), ApiError> {
-        if lock(&self.restoring).is_empty() {
+        if lock(&self.restoring).is_empty() && lock(&self.importing).is_empty() {
             return Ok(());
         }
         match self.owned_session(id).ok().and_then(|session| session.cwd) {
@@ -208,36 +252,65 @@ impl Service {
     /// いるかもしれなければ断る（`executor_guard.rs`）。起こす前に、`runtime` を持ったまま呼ぶ。
     pub(super) fn ensure_dir_free(&self, cwd: &str) -> Result<(), ApiError> {
         self.ensure_dir_not_restoring(cwd)?;
+        refuse_copies(Path::new(cwd))?;
         self.ensure_reclaimed(Path::new(cwd))
     }
 
     /// 作業フォルダ `cwd` が、戻している途中の worktree か、その中なら断る。
-    fn ensure_dir_not_restoring(&self, cwd: &str) -> Result<(), ApiError> {
-        let restoring: Vec<PathBuf> = lock(&self.restoring).iter().cloned().collect();
-        if restoring.iter().any(|dir| uses_dir(cwd, dir)) {
-            return Err(conflict(RESTORING).with_hint(ApiErrorHint::RetryLater));
+    pub(super) fn ensure_dir_not_restoring(&self, cwd: &str) -> Result<(), ApiError> {
+        for (why, message) in [(Rewrite::Restore, RESTORING), (Rewrite::Import, IMPORTING)] {
+            let marked: Vec<PathBuf> = lock(self.rewriting(why)).iter().cloned().collect();
+            if marked.iter().any(|dir| uses_dir(cwd, dir)) {
+                return Err(conflict(message).with_hint(ApiErrorHint::RetryLater));
+            }
         }
         Ok(())
     }
 
     /// `dir`（worktree の一番上の実体のパス）を作業フォルダにしているセッションが、どれも作業中でなく、
     /// 送る順番を待つ発言もないことを確かめる。`id` のほか、同じ worktree を使う fork なども見る。
-    /// `mark` なら、確かめた同じ鍵の中で「戻している」印を付けて返す（落とすと外れる）。
-    fn ensure_worktree_idle(
+    /// `mark` なら、確かめた同じ鍵の中で、書き換えている印を付けて返す（落とすと外れる）。
+    ///
+    /// 取り込みでは、手の空いた会話の裏の作業と、動いている setup も断り、worktree の片付けと入れ違わないように
+    /// する。戻すときは、どちらも見ない。
+    pub(super) fn ensure_worktree_idle(
         &self,
         id: &SessionId,
         dir: &Path,
+        why: Rewrite,
         mark: bool,
     ) -> Result<Option<RestoringMark<'_>>, ApiError> {
+        let (cannot, then) = why.words();
         let mut runtime = lock(&self.runtime);
         // 今の状態で決める。
         self.pump_locked(runtime.as_mut());
         self.owned_session(id)?;
         self.ensure_reclaimed(dir)?;
+        // 起動してから続きを書き終えるまでの取り込みは、`checkpoint_slot` を待つだけでは避けられない。印は
+        // フォルダごとに1つなので、重ねると、先に終わった方が外してしまう。
+        if self
+            .ensure_dir_not_restoring(&dir.to_string_lossy())
+            .is_err()
+        {
+            return Err(conflict(format!(
+                "この worktree のファイルを、別の操作が書き換えている途中なので{cannot}。終わってからもう一度{then}"
+            ))
+            .with_hint(ApiErrorHint::RetryLater));
+        }
         let live = runtime.live_sessions();
         // 止めている途中の会話は `Idle` に見えるが、プロセスがまだ書けるし、消えたら待っている発言で起き直す。
         let unreaped = runtime.unreaped();
         let unstarted = runtime.unstarted_sessions();
+        let background = match why {
+            Rewrite::Restore => Vec::new(),
+            Rewrite::Import => runtime.background_sessions(),
+        };
+        if why == Rewrite::Import && setup_running(dir) {
+            return Err(conflict(
+                "この worktree の setup が動いているので取り込めない。終わってからもう一度取り込む",
+            )
+            .with_hint(ApiErrorHint::RetryLater));
+        }
         let sessions = lock(&self.inner).store.state()?.sessions;
         for session in sessions.iter().filter(|session| {
             &session.id == id || session.cwd.as_deref().is_some_and(|cwd| uses_dir(cwd, dir))
@@ -248,15 +321,23 @@ impl Service {
             if busy {
                 return Err(conflict(if other {
                     format!(
-                        "同じ worktree を使う別のセッション（{}）が作業中なので戻せない。ターンが終わるのを待つか、止めてから戻す",
+                        "同じ worktree を使う別のセッション（{}）が作業中なので{cannot}。ターンが終わるのを待つか、止めてから{then}",
                         session.id.0
                     )
                 } else {
-                    "作業中は戻せない。ターンが終わるのを待つか、止めてから戻す".to_string()
+                    format!("作業中は{cannot}。ターンが終わるのを待つか、止めてから{then}")
                 }));
             }
             if unreaped.contains(&session.id) {
-                return Err(conflict(STILL_STOPPING).with_hint(ApiErrorHint::RetryLater));
+                return Err(conflict(format!(
+                    "この worktree を使っていたプロセスがまだ消えていないので{cannot}。少し待ってからもう一度{then}"
+                )).with_hint(ApiErrorHint::RetryLater));
+            }
+            if background.contains(&session.id) {
+                return Err(conflict(format!(
+                    "同じ worktree を使う会話（{}）の裏の作業が動いているので取り込めない。終わるのを待つか、止めてから取り込む",
+                    session.id.0
+                )));
             }
             // 終わった Codex に残った発言は、もう渡らない。
             if session.provider == Provider::Codex && is_ended(session.state) {
@@ -267,34 +348,34 @@ impl Service {
             if self.has_rejected(&target)? {
                 return Err(conflict(if other {
                     format!(
-                        "同じ worktree を使う別のセッション（{}）に受け付けられなかった発言があるので戻せない。もう一度送るか取り消してから戻す",
+                        "同じ worktree を使う別のセッション（{}）に受け付けられなかった発言があるので{cannot}。もう一度送るか取り消してから{then}",
                         session.id.0
                     )
                 } else {
-                    "受け付けられなかった発言があるので戻せない。もう一度送るか取り消してから戻す"
-                        .to_string()
+                    format!(
+                        "受け付けられなかった発言があるので{cannot}。もう一度送るか取り消してから{then}"
+                    )
                 }));
             }
             if unstarted.contains(&session.id) || self.has_queued(&target)? {
                 return Err(conflict(if other {
                     format!(
-                        "同じ worktree を使う別のセッション（{}）に送る順番を待っている発言があるので戻せない。送り終わるか取りやめてから戻す",
+                        "同じ worktree を使う別のセッション（{}）に送る順番を待っている発言があるので{cannot}。送り終わるか取りやめてから{then}",
                         session.id.0
                     )
                 } else {
-                    "送る順番を待っている発言があるので戻せない。送り終わるか取りやめてから戻す"
-                        .to_string()
+                    format!(
+                        "送る順番を待っている発言があるので{cannot}。送り終わるか取りやめてから{then}"
+                    )
                 }));
             }
         }
         if !mark {
             return Ok(None);
         }
-        lock(&self.restoring).insert(dir.to_path_buf());
-        Ok(Some(RestoringMark {
-            service: self,
-            dir: dir.to_path_buf(),
-        }))
+        // 片付けは、この鍵の中で確かめてから外す。
+        let _tidying = (why == Rewrite::Import).then(crate::workspace::handed_out);
+        Ok(Some(self.mark_rewriting(dir, why)))
     }
 
     /// 残すときの中身。会話の位置は、保存にある最新の発言の `seq` と、Claude の最新の返答（サブエージェント
@@ -476,7 +557,9 @@ pub(super) mod tests {
         service.checkpoint_slot(&other).unwrap();
         assert_eq!(lock(&service.checkpoint_writes).len(), 1);
 
-        let mark = service.ensure_worktree_idle(&id, &dir, true).unwrap();
+        let mark = service
+            .ensure_worktree_idle(&id, &dir, Rewrite::Restore, true)
+            .unwrap();
         assert!(mark.is_some());
         for target in [&id, &inside] {
             let refused = send(&service, target, &format!("k-{}", target.0)).unwrap_err();

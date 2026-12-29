@@ -102,7 +102,8 @@ pub fn close_notes(state: SessionState) -> Vec<&'static str> {
     let always = [
         "終わらせると、この会話の続きはできません。記録と、作業フォルダの変更は残ります。渡していない文は、渡しません。",
         // 見張りは、利用者が終わらせたのかを見ない。
-        "Track が作業中のままなら、bot が Claude で始め直すことがあります。",
+        // 取り込み待ちの間は、bot の開始を待たせる。
+        "Codex の変更があれば、取り込むか捨てるまで（7日まで）待ちます。なければ、bot が Claude で始め直すことがあります。",
     ];
     busy.into_iter().chain(always).collect()
 }

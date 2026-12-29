@@ -216,15 +216,18 @@ pub const KEY_KIND: &str = "PRIVATE KEY";
 /// カードの文を組む側も同じものを見て、伏せて見えなくなる所のある確認を許可させない（#2177）。
 pub fn private_key_header(text: &str, from: usize) -> Option<usize> {
     let begin = format!("{KEY_DASHES}{KEY_BEGIN}");
-    let mut search = from;
+    let close = format!("{KEY_KIND}{KEY_DASHES}");
+    let (mut search, mut end) = (from, from);
     while let Some(found) = text[search..].find(&begin) {
         let at = search + found;
-        let line_end = text[at..].find('\n').map_or(text.len(), |end| at + end);
-        if text[at..line_end].contains(&format!("{KEY_KIND}{KEY_DASHES}")) {
-            return Some(at);
+        // 行の終わりや同じ `end` を毎回探すと、長い行や頭だけが並ぶ文で時間がかかる。
+        if end <= at {
+            end = at + text[at..].find(&close)?;
         }
-        // この行の後ろのほうにも、頭の行の終わりはない（1つずつ見直すと、長い行で時間がかかる）。
-        search = line_end;
+        match text[at..end].find('\n') {
+            None => return Some(at),
+            Some(line) => search = at + line,
+        }
     }
     None
 }

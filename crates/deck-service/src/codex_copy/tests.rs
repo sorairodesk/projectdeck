@@ -1,9 +1,10 @@
+use deck_api::{RepoRef, Timestamp};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::process::{Command, Stdio};
 
 use super::*;
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -20,13 +21,13 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-fn put(dir: &Path, path: &str, text: impl AsRef<[u8]>) {
+pub(crate) fn put(dir: &Path, path: &str, text: impl AsRef<[u8]>) {
     let path = dir.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
 
-fn commit(dir: &Path, message: &str) {
+pub(crate) fn commit(dir: &Path, message: &str) {
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", message]);
 }
@@ -35,7 +36,7 @@ fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().mode() & 0o777
 }
 
-fn names(dir: &Path) -> Vec<String> {
+pub(crate) fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -44,7 +45,7 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-fn hash(text: &str) -> String {
+pub(crate) fn hash(text: &str) -> String {
     hex(&Sha256::digest(text))
 }
 
@@ -66,21 +67,21 @@ fn link(target: &str) -> Kind {
     }
 }
 
-fn id(name: &str) -> SessionId {
+pub(crate) fn id(name: &str) -> SessionId {
     SessionId(name.into())
 }
 
 /// 本体の clone と、Issue の作業フォルダ（枝 `issue-1`）。
-struct Place {
-    dir: tempfile::TempDir,
-    clone: PathBuf,
-    worktree: PathBuf,
-    copies: CodexCopies,
+pub(crate) struct Place {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) clone: PathBuf,
+    pub(crate) worktree: PathBuf,
+    pub(crate) copies: CodexCopies,
 }
 
 impl Place {
     /// `fill` で、最初の commit の中身を足す。
-    fn new(fill: impl FnOnce(&Path)) -> Self {
+    pub(crate) fn new(fill: impl FnOnce(&Path)) -> Self {
         Self::with_format("sha1", fill)
     }
 
@@ -111,7 +112,7 @@ impl Place {
         }
     }
 
-    fn make(&self) -> Result<Base, CopyError> {
+    pub(crate) fn make(&self) -> Result<Base, CopyError> {
         let shown = head(&self.worktree, &self.clone)?;
         self.make_shown(&shown)
     }
@@ -543,6 +544,18 @@ fn a_failure_leaves_nothing_behind() {
     }
 }
 
+/// 2つ目の `git status` は、用意からやり直す。読んでいる間に変わった設定や commit を、古い確かめのまま使わない。
+#[test]
+fn a_worktree_that_moves_while_it_is_read_is_refused() {
+    let place = Place::new(|_| {});
+    let base = place.make().unwrap();
+    put(&place.worktree, "a.txt", "2\n");
+    let found = compare_then(&place.worktree, &place.clone, &base, || {
+        commit(&place.worktree, "second");
+    });
+    assert!(matches!(found, Err(CopyError::Moved)), "{found:?}");
+}
+
 #[test]
 fn compare_tells_uncommitted_changes_from_differences_at_the_start() {
     let place = Place::new(|clone| {
@@ -587,6 +600,87 @@ fn compare_tells_uncommitted_changes_from_differences_at_the_start() {
 
     commit(worktree, "next");
     assert!(matches!(place.compare(&base), Err(CopyError::Moved)));
+}
+
+/// 終わった写しからは、元の `.gitignore` で無視されるものだけが消える。写しの外は消えない。
+#[test]
+fn only_ignored_things_are_pruned() {
+    let place = Place::new(|clone| {
+        put(clone, ".gitignore", "target/\n*.log\n");
+        put(clone, "kept.log", "tracked\n");
+        git(clone, &["add", "-f", "kept.log"]);
+    });
+    place.make().unwrap();
+    let tree = place.copies.tree(&id("s-1")).unwrap();
+    put(&tree, "target/debug/out", "x");
+    put(&tree, "new.log", "x");
+    put(&tree, "new.txt", "x");
+    symlink(&place.worktree, tree.join("out.log")).unwrap();
+    // Codex が `.gitignore` を書き換えても、元の決まりで見る。
+    put(&tree, ".gitignore", "new.txt\n");
+    assert_eq!(place.copies.prune_ignored(&id("s-1")).unwrap(), 3);
+    for gone in ["target", "new.log", "out.log"] {
+        assert!(fs::symlink_metadata(tree.join(gone)).is_err(), "{gone}");
+    }
+    for kept in ["new.txt", "kept.log", "a.txt"] {
+        assert!(tree.join(kept).exists(), "{kept}");
+    }
+    assert!(place.worktree.join("a.txt").exists());
+}
+
+/// サービスが使う部品は、始めからの違いがあれば何も残さず断り、終わり方を控えの隣に残す。
+#[test]
+fn the_workshop_refuses_differences_and_keeps_the_end() {
+    use crate::codex_workshop::{CodexWorkshop, End, Outcome, Workshop};
+    let repo = RepoRef {
+        owner: "o".into(),
+        name: "r".into(),
+    };
+    let workshop = |place: &Place| {
+        let clone = place.clone.clone();
+        let root = place.worktree.ancestors().nth(3).unwrap().to_path_buf();
+        Workshop {
+            copies: CodexCopies {
+                free: |_| Ok(u64::MAX),
+                ..CodexCopies::new(&root, &place.dir.path().join("data"))
+            },
+            worktree_root: root,
+            clone_of: Box::new(move |_| Some(clone.clone())),
+        }
+    };
+    let crlf = Place::new(|clone| {
+        put(clone, ".gitattributes", "*.bat eol=crlf\n");
+        put(clone, "b.bat", "b\n");
+    });
+    let refused = workshop(&crlf).make(&id("s-1"), &crlf.worktree, &repo);
+    assert!(matches!(
+        refused,
+        Err(CopyError::Refused(Refusal::DiffersFromStart(paths))) if paths == ["b.bat"]
+    ));
+    crlf.nothing_left();
+
+    let place = Place::new(|_| {});
+    let workshop = workshop(&place);
+    put(&place.worktree, "new.txt", "n\n");
+    assert_eq!(workshop.uncommitted(&place.worktree, &repo).unwrap(), 1);
+    let tree = workshop.make(&id("s-1"), &place.worktree, &repo).unwrap();
+    assert_eq!(tree, fs::canonicalize(&tree).unwrap());
+    assert!(!tree.join("new.txt").exists());
+    assert_eq!(workshop.end(&id("s-1")).unwrap(), End::default());
+    let end = End {
+        outcome: Some((Outcome::Unchanged, Timestamp::from_unix_secs(1).unwrap())),
+        ignored: Some(2),
+        ..End::default()
+    };
+    workshop.set_end(&id("s-1"), &end).unwrap();
+    assert_eq!(workshop.end(&id("s-1")).unwrap(), end);
+    // 知らない形は、読まない（片付けは、読めなければ消さない）。
+    let path = workshop.copies.record(&id("s-1")).unwrap().join("end.json");
+    fs::write(path, r#"{"version":2,"outcome":null,"ignored":null}"#).unwrap();
+    assert!(matches!(
+        workshop.end(&id("s-1")),
+        Err(CopyError::UnknownVersion(2))
+    ));
 }
 
 /// 途中で落ちて控えだけが残ったら、その会話では作らず、控えも消さない。
@@ -935,6 +1029,32 @@ fn ignored_things_are_named_but_not_read() {
     };
     let slow = walk(&tree, &slow, Some(&rules), &mut |_, _| Ok(()));
     assert_eq!(slow, Err(NotSeen::TooSlow));
+}
+
+/// 消すための走査は中身を読まず、件数の上限に当たっても、そこまでの無視されるものは挙げる。
+#[test]
+fn pruning_goes_on_past_big_files_and_many_entries() {
+    let place = Place::new(|clone| put(clone, ".gitignore", "target/\n"));
+    place.make().unwrap();
+    let tree = place.copies.tree(&id("s-1")).unwrap();
+    put(&tree, "target/a", "a");
+    let big = fs::File::create(tree.join("big")).unwrap();
+    big.set_len(1 << 40).unwrap();
+    for n in 0..20 {
+        put(&tree, &format!("many/{n}"), "");
+    }
+    let limits = Limits {
+        entries: 10,
+        ..Limits::default()
+    };
+    assert_eq!(place.copies.prune_within(&id("s-1"), &limits).unwrap(), 1);
+    assert!(!tree.join("target").exists());
+    assert!(tree.join("big").exists());
+    assert!(tree.join("many/0").exists());
+
+    put(&tree, "target/a", "a");
+    assert_eq!(place.copies.prune_ignored(&id("s-1")).unwrap(), 1);
+    assert!(!tree.join("target").exists());
 }
 
 /// `git` に何回かに分けて聞いても、答えがずれない。

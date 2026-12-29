@@ -662,10 +662,11 @@ impl Service {
         request: StartSessionRequest,
         person: bool,
     ) -> Result<SessionResponse, ApiError> {
-        let mut runtime = lock(&self.runtime);
+        // Codex は、写しを作る間 `runtime` を放すので、鍵は中で取る。
         if request.provider == Some(Provider::Codex) {
-            return self.start_codex(runtime.as_mut(), request, person);
+            return self.start_codex(request, person);
         }
+        let mut runtime = lock(&self.runtime);
         let print = Self::fingerprint(SessionRoute::StartSession, "", &request);
         let key = request.idempotency_key.clone();
         let (response, _) = self.once(&key, print, || {
@@ -789,6 +790,13 @@ impl Service {
             AskedBy::Bot(_) => StartedBy::Bot,
         };
         let primary = self.check_start_targets(role, &targets)?;
+        // Codex の取り込み待ちの作業は、利用者が始めるものだけ通す。
+        if role == SessionRole::Work && matches!(asked, AskedBy::Bot(_)) {
+            let state = lock(&self.inner).store.state()?;
+            if let Some(refusal) = self.import_refusal(&state, &targets) {
+                return Err(conflict(refusal).with_hint(ApiErrorHint::RetryLater));
+            }
+        }
         // 企画ごとの上限（#484）。利用者が画面から始めるものは止めない。
         if role == SessionRole::Work && matches!(asked, AskedBy::Bot(_)) {
             self.check_project_cap(&targets)?;

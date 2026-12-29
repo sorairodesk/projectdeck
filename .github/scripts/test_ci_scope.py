@@ -213,6 +213,8 @@ class Readers(unittest.TestCase):
         ("deck-service", ".deck/hooks.json"),
         ("deck-service", "apps/apple/DeckKit/Tests/DeckKitTests/ClientTests.swift"),
         ("deck-service", "apps/apple/DeckKit/Sources/DeckKit/Generated/DeckApi.swift"),
+        # 取り込みの分け方の試験が、見本の名前に使う。
+        ("deck-service", "apps/apple/project.yml"),
     }
 
     def named(self):

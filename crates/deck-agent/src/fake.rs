@@ -229,6 +229,8 @@ pub struct FakeAgentRuntime {
     pub waiting: Vec<crate::WaitingMessages>,
     /// プロセスだけを止めたセッション。
     pub parked: Vec<SessionId>,
+    /// ターンの外で裏の作業が動いているセッション。
+    pub background: Vec<SessionId>,
     /// 終わらせたあと、子孫が残っていないと確かめたセッション。
     pub emptied: Vec<SessionId>,
     /// 入れると、[`AgentRuntime::approval_sender`] が、断りをここに足して「書けた」と返す送り口を返す。
@@ -423,6 +425,10 @@ impl AgentRuntime for FakeAgentRuntime {
 
     fn take_stops(&mut self) -> Vec<crate::PauseStop> {
         std::mem::take(&mut self.pending_stops)
+    }
+
+    fn background_sessions(&self) -> Vec<SessionId> {
+        self.background.clone()
     }
 
     fn unstarted_sessions(&self) -> Vec<SessionId> {
@@ -696,6 +702,7 @@ mod tests {
             by_person: false,
             bot_repos: Vec::new(),
             cwd: PathBuf::from("/tmp"),
+            run_dir: None,
             start: StartFrom::New,
             prompt: None,
             model: None,

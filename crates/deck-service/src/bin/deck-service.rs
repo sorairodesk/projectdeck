@@ -30,6 +30,7 @@ use deck_agent::{
     run_agent_check,
 };
 use deck_api::HostId;
+use deck_service::codex_workshop::Workshop;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloneSettings, CloudAccess, CodexPort,
     CommandLauncher, DeckClones, Deps, Devices, DiffPlaces, DuetGateway, FileConfig,
@@ -482,6 +483,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let catalog = registry.catalog();
     let clones = registry.clones();
     let cleaner = cleaner.map(|workspaces| (workspaces, clones.clone()));
+    let codex_clones = (clones.clone(), workspaces.clone());
     let board_io = Arc::new(GitHubBoards::new(catalog.clone()).with_accounts(gh_accounts.clone()));
     // #773：すべての実行を開始時に登録する停止ポート。起動世代は Service が決めてから合わせる。
     let stop_port = deck_agent::StopPort::new(0);
@@ -639,6 +641,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .with_claude_accounts(account_dirs),
     )?;
     // Codex で作業を始める口（#90）。設定で入れ、起動のときの検査に通ったときだけ始められる。
+    let copies_of = codex_clones.clone();
+    service.enable_codex_workshop(Arc::new(Workshop::new(
+        &config.worktree_root,
+        &settings.data_dir,
+        Box::new(move |repo| {
+            let name = format!("{}/{}", repo.owner, repo.name);
+            let repos = copies_of.0.workspaces(&copies_of.1).repos;
+            let found = repos
+                .into_iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(&name));
+            found.map(|(_, path)| path)
+        }),
+    )));
     service.enable_codex(codex_gate);
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;
@@ -673,6 +688,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .collect(),
         bases: config.worktree_bases(),
     })?;
+    // 書いている途中で落ちた Codex の取り込みは、公開の前に続ける。
+    service.recover_codex_imports();
     for note in config.queue_notes() {
         eprintln!("deck-service: {note}");
     }
@@ -992,20 +1009,9 @@ fn spawn_cleanup(
             tick.tick().await;
             let service = service.clone();
             let workspaces = clones.workspaces(&workspaces);
-            let swept = tokio::task::spawn_blocking(move || {
-                let state = service.snapshot().map_err(|error| error.message)?;
-                // セッションの様子は、片付ける worktree ごとに読み直す。
-                let sessions = || {
-                    service
-                        .snapshot()
-                        // 端末を開いている worktree には触らない。
-                        .map(|state| service.hold_for_terminals(state.sessions))
-                        .map_err(|error| error.message)
-                };
-                let guarded = |dir: &Path| service.is_guarded(dir);
-                Ok::<_, String>(workspaces.clean_merged(&state.works, sessions, guarded))
-            })
-            .await;
+            let swept =
+                tokio::task::spawn_blocking(move || service.clean_merged_worktrees(&workspaces))
+                    .await;
             match swept {
                 Ok(Ok(sweep)) => {
                     for path in sweep.removed {

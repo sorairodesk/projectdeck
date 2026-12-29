@@ -7,7 +7,7 @@
 //! 今の起動が起こした Codex（[`Held`]）は、動いている間は守らない。今の Claude どうしと同じく、同じフォルダで別の会話を
 //! 始められる。終わり始めたら、消えたと確かめるまで守る。守りがなければ、どの操作も、OS もファイルも見ない。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use deck_agent::{AgentRuntime, ExecutorSignal, FencedWhy, both_paths, overlaps};
@@ -18,6 +18,7 @@ use super::bot_control::LeftBehind;
 use super::codex_messages::rejected;
 use super::{Inner, Service, batch, conflict, is_ended, lock, restart_record};
 use crate::GuardedDirs;
+use crate::workspace::{Sweep, Workspaces};
 
 /// 守っている作業フォルダを使おうとしたときの断り。
 pub(super) const GUARDED: &str = "この作業フォルダを使っていた前の Codex が、まだ終わったと確かめられないので始められない。確かめられたら始められる（PC を再起動すると確かめられる）";
@@ -137,8 +138,13 @@ impl Service {
                 let why = if ending { EXECUTOR_ENDING } else { why };
                 fail_on_restart(session, now, why);
             };
+            // 守りが解けてから取り込み待ちの印が付くまでの間に、同じ作業を始めさせない（`codex_wait.rs`）。
+            let _runtime = lock(&self.runtime);
             match self.reclaim_guarded(&guard, lost, None, end) {
-                Ok(()) => lock(&self.executor_guards).retain(|kept| *kept != guard),
+                Ok(()) => {
+                    self.note_codex_ended(&guard.session);
+                    lock(&self.executor_guards).retain(|kept| *kept != guard);
+                }
                 Err(error) => eprintln!(
                     "deck-service: {} の作業フォルダの守りを解けない: {error}",
                     guard.session
@@ -246,6 +252,28 @@ impl Service {
         });
     }
 
+    /// 動いている Codex の会話と、その `CODEX_HOME`。
+    pub(super) fn running_executors(&self) -> Vec<(SessionId, PathBuf)> {
+        let executors = lock(&self.executors);
+        let running = executors.iter().filter(|held| held.phase == Phase::Running);
+        running
+            .map(|held| {
+                let home = PathBuf::from(&held.binding.codex_home);
+                (held.binding.session.clone(), home)
+            })
+            .collect()
+    }
+
+    /// Deck が終わらせる。`why` は、会話の中で知らせる。
+    pub(super) fn executor_ends_because(&self, id: &SessionId, why: String) {
+        self.change_executor(id, |held| {
+            held.told = Some(why);
+            if held.phase == Phase::Running {
+                held.phase = Phase::Ending;
+            }
+        });
+    }
+
     /// 終わるように頼んだ。
     pub(super) fn executor_closing(&self, id: &SessionId) {
         self.change_executor(id, |held| {
@@ -320,6 +348,21 @@ impl Service {
         held.any(|held| held.phase != Phase::Running)
     }
 
+    /// 前の起動の守りのある Codex と、終わる途中の Codex。
+    pub(super) fn unreleased_codex(&self) -> Vec<SessionId> {
+        let guards = lock(&self.executor_guards).clone();
+        let mut ids: Vec<_> = guards.into_iter().map(|guard| guard.session).collect();
+        ids.extend(self.ending_codex());
+        ids
+    }
+
+    /// 今の起動の、終わる途中の Codex。
+    pub(super) fn ending_codex(&self) -> Vec<SessionId> {
+        let executors = lock(&self.executors);
+        let leaving = executors.iter().filter(|held| held.phase != Phase::Running);
+        leaving.map(|held| held.binding.session.clone()).collect()
+    }
+
     /// 終わる途中の Codex があるか。
     pub(super) fn executor_is_ending(&self) -> bool {
         lock(&self.executors)
@@ -329,7 +372,7 @@ impl Service {
 
     /// 取り出した出来事で、段階を進める。出来事を保存する前に呼ぶ。保存が先だと、「中断した会話」に見える間に、
     /// worktree の片付けがそのフォルダに触れる。
-    pub(super) fn follow_executors(&self, events: &[DeckEvent]) {
+    pub(super) fn follow_executors(&self, events: &mut [DeckEvent]) {
         if lock(&self.executors).is_empty() {
             return;
         }
@@ -341,10 +384,12 @@ impl Service {
                 SessionState::Interrupted => self.executor_closing(&session.id),
                 // 消えたと証明した後に出る。起こすのに失敗した子だけは、残っていても出ることがある。
                 SessionState::Done | SessionState::Failed => {
-                    self.change_executor(&session.id, |held| {
-                        if held.phase != Phase::Left {
-                            held.phase = Phase::Gone(session.state);
+                    self.change_executor(&session.id, |held| match held.phase {
+                        // 始められなかったものは、行儀よく終わっても「完了」にしない。
+                        Phase::Left | Phase::Gone(SessionState::Failed) => {
+                            session.state = SessionState::Failed;
                         }
+                        _ => held.phase = Phase::Gone(session.state),
                     });
                 }
                 _ => {}
@@ -444,6 +489,7 @@ impl Service {
             });
             match written {
                 Ok(()) if matches!(held.phase, Phase::Gone(_)) => {
+                    self.note_codex_ended(&id);
                     self.forget_executor(&id);
                     self.forget_turn(&id);
                     continue;
@@ -514,6 +560,29 @@ impl Service {
     /// `dir` を、残っているかもしれない Codex が使っているか。
     pub fn is_guarded(&self, dir: &Path) -> bool {
         refuse_guarded(&self.guarded_dirs(), dir).is_err()
+    }
+
+    /// 守っているか、ファイルを書き換えている途中（チェックポイントへ戻す、Codex の変更を取り込む）の作業フォルダか。
+    pub(super) fn is_off_limits(&self, dir: &Path) -> bool {
+        self.is_guarded(dir)
+            || self
+                .ensure_dir_not_restoring(&dir.to_string_lossy())
+                .is_err()
+    }
+
+    /// PR が終わった worktree を片付ける（[`Workspaces::clean_merged`]）。使わせない作業フォルダには触らない。
+    pub fn clean_merged_worktrees(&self, workspaces: &Workspaces) -> Result<Sweep, String> {
+        let state = self.snapshot().map_err(|error| error.message)?;
+        // セッションの様子は、片付ける worktree ごとに読み直す。
+        let sessions = || {
+            self.snapshot()
+                // 端末を開いている worktree には触らない。
+                .map(|state| self.hold_for_terminals(state.sessions))
+                .map_err(|error| error.message)
+        };
+        // Codex の取り込み待ちの作業フォルダは、外さず、`target/` も消さない。
+        let keeps = |dir: &Path| self.is_off_limits(dir) || self.holds_for_import(dir);
+        Ok(workspaces.clean_merged(&state.works, sessions, keeps))
     }
 
     /// `dir` を使い始めてよいか。残っているかもしれない Codex が使っていれば断る。
@@ -958,7 +1027,7 @@ pub(super) mod tests {
         let mut failed = service.owned_session(&work).unwrap();
         failed.id = id;
         failed.state = SessionState::Failed;
-        service.follow_executors(&[DeckEvent::SessionUpdated(failed)]);
+        service.follow_executors(&mut [DeckEvent::SessionUpdated(failed)]);
         assert_eq!(held(&service), Some((Phase::Left, None)));
     }
 

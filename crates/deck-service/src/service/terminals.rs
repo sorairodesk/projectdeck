@@ -566,6 +566,8 @@ impl Service {
                 why: RefuseReason::Place,
                 error,
             })?;
+        // 見てから開き終わるまでに、ファイルの書き換えが始まらないように持っておく。
+        let _runtime = lock(&self.runtime);
         self.ensure_dir_free(&place.dir.to_string_lossy())
             .map_err(not_now)?;
 
@@ -756,7 +758,7 @@ impl Service {
 
     /// worktree の片付けに見せるセッション。端末を開いている間は、作業中として扱わせて、その worktree に
     /// 触らせない。
-    pub fn hold_for_terminals(&self, mut sessions: Vec<AgentSession>) -> Vec<AgentSession> {
+    pub(super) fn hold_for_terminals(&self, mut sessions: Vec<AgentSession>) -> Vec<AgentSession> {
         if let Some(terminals) = self.terminals.get() {
             let open = lock(&terminals.open);
             for session in &mut sessions {
