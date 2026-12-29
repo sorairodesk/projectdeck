@@ -1,7 +1,14 @@
 //! #90 設計 v2.9 §8.1：偽 app-server を**実プロセス**として、既存の `ProcessCliLauncher`（実行役の差し替え）・
 //! `CliRuntime`・`ExecutorSession` を通して動かす。外部通信なし。
+//! Codex は上限を付けられる cgroup がないと起きないので、偽の cgroupfs を使う。
+
+#![cfg(target_os = "linux")]
 
 mod codex_support;
+/// crate の中の試験と同じ偽の cgroupfs。中の `crate::` は、下の `use` が受ける。
+#[allow(dead_code)]
+#[path = "../src/testing.rs"]
+mod testing;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +21,7 @@ use deck_agent::{
     CodexAppServerExecutor, Executor, ExecutorRoute, HeldChild, LaunchSpec, PreparedLaunch,
     ProcessCliLauncher, ProcessCliReader, ProcessCliWriter, Supervision,
 };
+use deck_agent::{ExecCgroup, ExecPaths, FakeKernel};
 use deck_api::{DeckEvent, HostId, SessionState};
 use serde_json::Value;
 
@@ -70,8 +78,13 @@ fn runtime(clock: i64, place: &Place, env: Vec<(String, String)>) -> CliRuntime<
     profile
         .env
         .push(("FAKE_APP_SERVER_REPLIES".into(), replies));
+    let fake = testing::FakeCgroup::new();
+    fake.move_below_unit();
+    fake.empties
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let launcher =
-        ProcessCliLauncher::with_executor(Arc::new(CodexAppServerExecutor::new(profile)));
+        ProcessCliLauncher::with_executor(Arc::new(CodexAppServerExecutor::new(profile)))
+            .with_exec_cgroup(&fake.ready());
     CliRuntime::new(InUnit(launcher), HostId("host".into()))
         .with_stop_port(deck_agent::StopPort::new(1))
         .with_close_grace(Duration::from_secs(2))
