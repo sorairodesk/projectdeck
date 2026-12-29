@@ -123,10 +123,10 @@ use std::path::{Path, PathBuf};
 
 use deck_api::{
     AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
-    AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, Freshness,
-    GitHubItem, IssueNumber, Ownership, PrRef, PrReviewState, PrState, ProjectId, ProjectSummary,
-    Provider, SessionId, SessionRole, SessionState, StartWait, TimeoutDefault, Timestamp, Track,
-    TrackId, TrackItem, WorkRef,
+    AttentionResolved, AttentionStatus, BindingTarget, CiNoteKind, CiState, Column, DeckEvent,
+    Freshness, GitHubItem, IssueNumber, Ownership, PrRef, PrReviewState, PrState, ProjectId,
+    ProjectSummary, Provider, SessionId, SessionRole, SessionState, StartWait, TimeoutDefault,
+    Timestamp, Track, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 
@@ -135,6 +135,7 @@ use serde::{Deserialize, Serialize};
 
 use super::attention_stale::{is_open, unneeded};
 use super::claude_account::ask_head;
+use super::codex_wait::CODEX_IMPORT_NOTE;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::executor_guard::{cannot_resume, is_leaving};
@@ -307,6 +308,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) waits: &'a BTreeMap<TrackId, Unstarted>,
     /// 作業の失敗が続いて、利用者の判断を待っている Track（#1052）。
     pub(crate) stopped: &'a dyn Fn(&TrackId) -> bool,
+    /// Codex の取り込み待ちがある Track。知らせで、始め直しや送信を勧めない。
+    pub(crate) importing: &'a dyn Fn(&TrackId) -> bool,
     /// CI の直しを止めて、続けるかを利用者に聞いたか、止めたままと決めた PR か（`fix_loop.rs`）。
     pub(crate) fix_stopped: &'a dyn Fn(&GitHubItem) -> bool,
     /// Track を Todo に上げれば Deck が読み始める PR（`merge_queue/adoption.rs`）。
@@ -1167,13 +1170,21 @@ impl StallWatch {
                         true => ("Deck の再起動で終わったまま", "Codex の"),
                         false => ("失敗で終わったまま", "失敗で終わった"),
                     };
+                    let next = match (inputs.importing)(&track.id) {
+                        true => format!(
+                            "{CODEX_IMPORT_NOTE}進められない理由があれば、ask_user で利用者に伝えてください。"
+                        ),
+                        false => format!(
+                            "{kind}セッションは続きから再開できないので、続けるなら start_track_session で\
+                             この Track の作業を始め直してください。始め直せない理由があれば、ask_user で\
+                             利用者に伝えてください。"
+                        ),
+                    };
                     plan.dot_notices.push((
                         track.project.clone(),
                         format!(
                             "{WORKER_NOTICE}作業セッション「{}」（ID {}）が{ended}、\
-                             Track「{}」（Track {}）の作業が止まっています。{kind}セッションは\
-                             続きから再開できないので、続けるなら start_track_session でこの Track の作業を\
-                             始め直してください。始め直せない理由があれば、ask_user で利用者に伝えてください。",
+                             Track「{}」（Track {}）の作業が止まっています。{next}",
                             quoted(name),
                             session.id,
                             quoted(&track.title),
@@ -1327,8 +1338,10 @@ impl StallWatch {
                 match pr.ci {
                     _ if waits.is_some() => {}
                     Some(CiState::Passed) => {}
-                    // 同じ head の CI の走り直し。時計は止めず、解けたことにもしない。
-                    Some(CiState::Pending) if self.file.green.contains_key(&green_key) => {
+                    // 同じ head の CI の走り直しか、読めなかっただけ。時計は止めず、解けたことにもしない。
+                    ci if (ci == Some(CiState::Pending) || ci_unreadable(pr))
+                        && self.file.green.contains_key(&green_key) =>
+                    {
                         seen.insert(green_key);
                         plan.held.push((track.project.clone(), StallKind::Pr, key));
                         continue;
@@ -1439,6 +1452,15 @@ impl StallWatch {
                 continue;
             }
             told.insert(track.id.clone());
+            // CI を読めないだけの回は、時計と知らせた印を始めも消しもせず、次の回へ送る。
+            if pr == LeftPr::Unreadable {
+                counting.insert(track.id.clone());
+                if self.asking.contains(&track.id) {
+                    asking.insert(track.id.clone());
+                }
+                self.keep_reported(track, StallKind::Left, left_key(&track.id), plan);
+                continue;
+            }
             let work: Vec<&AgentSession> = bound
                 .iter()
                 .filter(|s| s.role == Some(SessionRole::Work))
@@ -1530,7 +1552,10 @@ impl StallWatch {
                                  利用者に伝えてください。",
                                 quoted(&track.title),
                                 track.id,
-                                left_hint(resumable, &pr)
+                                match (inputs.importing)(&track.id) {
+                                    true => CODEX_IMPORT_NOTE.to_owned(),
+                                    false => left_hint(resumable, &pr),
+                                }
                             ),
                         ));
                         None
@@ -1935,8 +1960,17 @@ enum LeftPr {
     Nothing,
     /// 開いた PR の CI が落ちている（`owner/repo#番号`）。
     Failed(String),
+    /// 開いた PR の CI を読めないので、落ちているかが分からない。
+    Unreadable,
     /// 開いた PR がなく、merge された PR がある（Done の候補）。
     Finished,
+}
+
+/// CI を読めなかっただけの PR か（落ちたとも通ったとも言えない）。
+pub(super) fn ci_unreadable(pr: &PrRef) -> bool {
+    pr.ci_note
+        .as_ref()
+        .is_some_and(|note| note.kind == CiNoteKind::Unreadable)
 }
 
 /// Track の PR が何かを待っていれば `None`（取り残しではない）。
@@ -1953,11 +1987,16 @@ fn pr_look(
     let mut failed = None;
     let mut merged = false;
     let mut kept = false;
+    let mut unreadable = false;
     for item in &items {
         // 状態の読めない PR は、待っているものとする。
         let (pr, _) = prs.get(item)?;
         match pr.state {
             PrState::Open | PrState::Draft => {
+                if ci_unreadable(pr) {
+                    unreadable = true;
+                    continue;
+                }
                 if pr.ci != Some(CiState::Failed) {
                     return None;
                 }
@@ -1977,6 +2016,9 @@ fn pr_look(
             PrState::Merged => merged = true,
             PrState::Closed => {}
         }
+    }
+    if unreadable {
+        return Some(LeftPr::Unreadable);
     }
     // 直しを止めた PR しか開いていなければ、CI が通るか閉じるまで、利用者の決めを待っている（#1704）。
     if failed.is_none() && kept {
@@ -2025,6 +2067,7 @@ fn left_detail(
     let pr = match pr {
         LeftPr::Nothing => "PR もない".to_owned(),
         LeftPr::Failed(name) => format!("PR {name} は CI が落ちたまま"),
+        LeftPr::Unreadable => "PR の CI を読めない".to_owned(),
         LeftPr::Finished => "PR は merge 済み（Done の候補）".to_owned(),
     };
     format!("{session}、{pr}")
@@ -2248,7 +2291,8 @@ impl Service {
             waits
         };
         let queued = |id: &TrackId| queued.contains(id);
-        let importing = self.tracks_quiet_for_import(&state);
+        let quiet_for_import = self.tracks_quiet_for_import(&state);
+        let importing = self.tracks_with_import(&state);
         let configured = self.configured_projects();
         let removed = self.unused_projects(&state);
         let stuck = self.stuck_prs();
@@ -2268,7 +2312,8 @@ impl Service {
             queued: &queued,
             waits: &waits,
             // Codex の取り込み待ちの作業は、止まっていると数えない（始め直させない）。
-            stopped: &|id| self.track_stopped(id) || importing.contains(id),
+            stopped: &|id| self.track_stopped(id) || quiet_for_import.contains(id),
+            importing: &|id| importing.contains(id),
             unadopted: &unadopted,
             removed: &|id| removed.contains(id),
             fix_stopped: &|pr| fix_stopped.contains(&repo_key(pr)),
@@ -2816,6 +2861,7 @@ mod tests {
                 state,
                 head_sha: Some(head.into()),
                 ci,
+                ci_note: None,
                 origin: None,
             }),
             updated_at: None,
@@ -2883,6 +2929,7 @@ mod tests {
         unadopted: UnadoptedPrs,
         removed: bool,
         stuck: StuckPrs,
+        importing: bool,
         /// 開いている知らせを、行の文でしか見分けられないものにする（2件以上を並べた知らせと同じ）。
         by_text: bool,
     }
@@ -2904,6 +2951,7 @@ mod tests {
                 unadopted: UnadoptedPrs::default(),
                 removed: false,
                 stuck: StuckPrs::default(),
+                importing: false,
                 by_text: false,
             }
         }
@@ -2940,6 +2988,7 @@ mod tests {
                     unadopted: &self.unadopted,
                     removed: &|_| self.removed,
                     stopped: &|_| false,
+                    importing: &|_| self.importing,
                     fix_stopped: &|pr| self.fix_stopped.contains(pr),
                     configured: None,
                     stuck: &self.stuck,
@@ -3002,6 +3051,92 @@ mod tests {
         h.service.bot_test_command(deck_api::BotOperation::Resume);
         h.service.report_stalls(&state(), &plan("b"), at(120));
         assert_eq!(state().open_attention.len(), 1);
+    }
+
+    /// CI の通った PR が、いっとき検査を読めなくなっても、止まりの時計は進め直さない（#1346）。
+    #[test]
+    fn unreadable_checks_do_not_restart_the_green_clock() {
+        let green = work(
+            3,
+            Some((9, PrState::Open, Some(CiState::Passed), "0123456789")),
+        );
+        let mut state = StoredState {
+            tracks: vec![track("c", Column::Preview, 3)],
+            works: vec![green.clone()],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let started = watch.file.green.clone();
+        assert!(!started.is_empty());
+        let pr = state.works[0].pr.as_mut().unwrap();
+        pr.ci = None;
+        pr.ci_note = Some(deck_api::CiNote {
+            kind: CiNoteKind::Unreadable,
+            reason: None,
+        });
+        world.plan(&mut watch, &state, at(5 * 60));
+        assert_eq!(watch.file.green, started);
+        state.works = vec![green];
+        world.plan(&mut watch, &state, at(10 * 60));
+        assert_eq!(watch.file.green, started);
+    }
+
+    /// CI の落ちた PR を一時読めなくなっても、取り残しの時計と知らせは変わらない（#1346）。
+    #[test]
+    fn unreadable_checks_keep_the_left_clock_and_notices() {
+        let failed = work(
+            1,
+            Some((11, PrState::Open, Some(CiState::Failed), "aaaaaaaa1")),
+        );
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            works: vec![failed.clone()],
+            sessions: vec![session("s1", SessionState::Idle)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        assert_eq!(
+            world
+                .plan(&mut watch, &state, at(30 * 60))
+                .dot_notices
+                .len(),
+            1
+        );
+        assert_eq!(
+            keys(&world.plan(&mut watch, &state, at(60 * 60))),
+            ["left:a"]
+        );
+        watch.file.reported.insert("left:a".into());
+        let clocks = (watch.file.left.clone(), watch.file.left_told.clone());
+
+        let pr = state.works[0].pr.as_mut().unwrap();
+        pr.ci = None;
+        pr.ci_note = Some(deck_api::CiNote {
+            kind: CiNoteKind::Unreadable,
+            reason: None,
+        });
+        let plan = world.plan(&mut watch, &state, at(65 * 60));
+        assert!(
+            plan.stalls.is_empty() && plan.dot_notices.is_empty(),
+            "{plan:?}"
+        );
+        let held = (project(), StallKind::Left, "left:a".to_owned());
+        assert_eq!(plan.held, [held]);
+        assert_eq!(
+            (watch.file.left.clone(), watch.file.left_told.clone()),
+            clocks
+        );
+
+        state.works = vec![failed];
+        let plan = world.plan(&mut watch, &state, at(70 * 60));
+        assert!(plan.dot_notices.is_empty(), "{plan:?}");
+        assert_eq!(keys(&plan), ["left:a"]);
+        assert_eq!((watch.file.left, watch.file.left_told), clocks);
     }
 
     /// 覚えのファイルを失って起動しても、並べた止まりが続いていれば、閉じて鳴らし直さない（#894）。
@@ -4401,6 +4536,44 @@ mod tests {
         state.bindings.push(bind("s5", "a"));
         assert_eq!(world.plan(&mut watch, &state, at(50 * 60)), Plan::default());
         assert!(watch.file.failed.is_empty());
+    }
+
+    /// Codex の取り込み待ちがある Track は、dot への知らせで、送信も始め直しも勧めない（#90）。
+    #[test]
+    fn a_notice_of_a_track_waiting_for_import_offers_no_restart() {
+        // 失敗で終わった会話（`session_stalls`）と、手の空いたまま残った会話（`left_stalls`）。
+        let cases = [
+            (
+                SessionState::Failed,
+                FAILED_NOTICE_SECS,
+                "start_track_session",
+            ),
+            (SessionState::Idle, LEFT_NOTICE_SECS, "send_to_session"),
+        ];
+        for (session_state, wait, usual) in cases {
+            for importing in [false, true] {
+                let state = StoredState {
+                    tracks: vec![track("a", Column::InProgress, 1)],
+                    sessions: vec![session("s1", session_state)],
+                    bindings: vec![bind("s1", "a")],
+                    ..StoredState::default()
+                };
+                let mut world = World::new();
+                world.importing = importing;
+                world.moved.insert(SessionId("s1".into()), at(0));
+                let mut watch = StallWatch::default();
+                world.plan(&mut watch, &state, at(0));
+                let plan = world.plan(&mut watch, &state, at(wait));
+                assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+                let text = &plan.dot_notices[0].1;
+                assert_eq!(text.contains(CODEX_IMPORT_NOTE), importing, "{text}");
+                assert_eq!(text.contains(usual), !importing, "{text}");
+                if importing {
+                    assert!(!text.contains("send_to_session"), "{text}");
+                    assert!(!text.contains("start_track_session"), "{text}");
+                }
+            }
+        }
     }
 
     #[test]

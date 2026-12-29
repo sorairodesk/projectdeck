@@ -247,6 +247,7 @@ fn a_folder_being_imported_into_is_not_tidied() {
         priority: None,
         tags: vec![],
         pr: Some(PrRef {
+            ci_note: None,
             number: 1,
             url: "u".into(),
             state: PrState::Merged,

@@ -839,6 +839,7 @@ mod tests {
                 state,
                 head_sha: None,
                 ci: None,
+                ci_note: None,
                 origin: None,
             });
             let state = StoredState {

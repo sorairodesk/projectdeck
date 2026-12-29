@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47,
+    V41, V42, V43, V44, V45, V46, V47, V48,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -1238,6 +1238,9 @@ CREATE TABLE executor_bindings (
 /// 作業フォルダの守りを知る版の印（#90）。表は変えない。番号が要るのは、守りの行が残っている間、守りを知らない版に
 /// 開かせないため（[`EXECUTOR_GUARD_VERSION`]）。
 const V47: &str = "SELECT 1;";
+
+/// CI の読めなかった・時間切れの注記（#1346）。NULL を許す列なので、前の版も読める。
+const V48: &str = "ALTER TABLE work_versions ADD COLUMN pr_ci_note TEXT;";
 
 /// V46 が足す表と欄（[`check_added_tables`] が起動時に照らす）。
 const EXECUTOR_SCHEMA: &[(&str, &[&str])] = &[

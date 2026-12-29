@@ -1246,6 +1246,40 @@
       ],
       "type": "object"
     },
+    "CiNote": {
+      "description": "読めなかった、または時間切れになった CI の結果の注記。",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/CiNoteKind"
+        },
+        "reason": {
+          "description": "読めなかったわけ、または時間切れになった検査の名前。分からなければ持たない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "CiNoteKind": {
+      "description": "CI の結果を、[`CiState`] だけでは言えないわけ（[`PrRef::ci_note`]）。",
+      "oneOf": [
+        {
+          "const": "unreadable",
+          "description": "検査の結果を読めなかった。[`PrRef::ci`] は持たない。",
+          "type": "string"
+        },
+        {
+          "const": "timed_out",
+          "description": "時間切れになった検査がある。[`PrRef::ci`] は失敗。",
+          "type": "string"
+        }
+      ]
+    },
     "CiState": {
       "description": "PR の head の CI をまとめた結果。1つでも失敗していれば `failed`、次に実行中があれば `pending`。",
       "enum": [
@@ -2108,6 +2142,17 @@
             }
           ],
           "description": "開いている PR の CI。検査がないときと、閉じた PR では持たない。"
+        },
+        "ci_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CiNote"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "CI が読めなかった、または時間切れのときだけ持つ。"
         },
         "head_sha": {
           "type": [

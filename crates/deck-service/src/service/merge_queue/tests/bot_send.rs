@@ -335,6 +335,7 @@ fn pr_of_issue(h: &Harness, issue: u32, head: &str, ci: CiState) {
                 state: PrState::Open,
                 head_sha: Some(head.into()),
                 ci: Some(ci),
+                ci_note: None,
                 origin: None,
             }),
             updated_at: None,

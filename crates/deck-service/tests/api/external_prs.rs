@@ -299,6 +299,7 @@ async fn a_pr_of_an_idea_track_says_why_it_is_not_read_until_it_is_adopted() {
             state,
             head_sha: Some(format!("h{number}")),
             ci,
+            ci_note: None,
             origin: None,
         });
         h.emit(vec![DeckEvent::WorkUpdated(work)]);

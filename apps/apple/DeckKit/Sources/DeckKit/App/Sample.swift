@@ -314,7 +314,7 @@ public enum Sample {
     }
 
     private static func pr(_ number: UInt32, _ state: PrState) -> PrRef {
-        PrRef(number: number, url: "https://example.com/pull/\(number)", state: state, head_sha: nil, ci: nil, origin: nil)
+        PrRef(number: number, url: "https://example.com/pull/\(number)", state: state, head_sha: nil, ci: nil, ci_note: nil, origin: nil)
     }
 
     private static func session(
