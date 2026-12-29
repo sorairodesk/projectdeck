@@ -8,6 +8,7 @@ use deck_api::*;
 use super::bot_control::gate::BotTarget;
 use super::bot_send::queued;
 use super::claude_account::{UsageSeat, limit_refusal_until};
+use super::codex_wait::CODEX_IMPORT_WAIT;
 use super::devices::is_busy_refusal;
 use super::dot_workers::{WORKER_NOTICE, tracks_of};
 use super::executor_guard::{guard_refusal, is_guard_refusal};
@@ -790,6 +791,13 @@ impl Service {
             AskedBy::Bot(_) => StartedBy::Bot,
         };
         let primary = self.check_start_targets(role, &targets)?;
+        // Codex の取り込み待ちの作業は、利用者が始めるものだけ通す。
+        if role == SessionRole::Work && matches!(asked, AskedBy::Bot(_)) {
+            let state = lock(&self.inner).store.state()?;
+            if self.targets_await_import(&state, &targets) {
+                return Err(conflict(CODEX_IMPORT_WAIT).with_hint(ApiErrorHint::RetryLater));
+            }
+        }
         // 企画ごとの上限（#484）。利用者が画面から始めるものは止めない。
         if role == SessionRole::Work && matches!(asked, AskedBy::Bot(_)) {
             self.check_project_cap(&targets)?;

@@ -62,6 +62,7 @@ mod codex_messages;
 mod codex_tidy;
 mod codex_undelivered;
 mod codex_view;
+mod codex_wait;
 mod cost_watch;
 mod costs;
 mod model_suggest;
@@ -583,6 +584,8 @@ pub struct Service {
     codex_starting: Mutex<()>,
     /// 写しを消している途中（消す列どうしが重ならないように）。中身は、無視されるものを消せなかった会話。
     codex_tidying: Mutex<std::collections::BTreeSet<SessionId>>,
+    /// Codex の取り込みを待っている会話（`codex_wait.rs`）。
+    codex_waits: Mutex<std::collections::BTreeMap<SessionId, codex_wait::Wait>>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
     diff_reads: Arc<tokio::sync::Semaphore>,
     /// 起動して最初の状態にかかった時間を記録に出したか（[`state::Laps`]）。
@@ -1223,6 +1226,7 @@ impl Service {
             codex_workshop: std::sync::OnceLock::new(),
             codex_starting: Mutex::default(),
             codex_tidying: Mutex::default(),
+            codex_waits: Mutex::default(),
             executor_guards: Mutex::default(),
             executors: Mutex::default(),
             codex_turns: Mutex::default(),

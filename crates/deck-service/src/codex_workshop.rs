@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clones::free_mib;
 use crate::codex_copy::{CodexCopies, CopyError, Refusal, compare, head, uncommitted};
+use crate::codex_import;
 use crate::project_registry::write_private;
 
 const END_FILE: &str = "end.json";
@@ -39,6 +40,18 @@ pub struct End {
     pub outcome: Option<(Outcome, Timestamp)>,
     /// 終わった後に消した、無視されるものの数。`None` は、まだ消していない。
     pub ignored: Option<u64>,
+    /// 取り込みを待っている（`outcome` が `None` の間）。
+    #[serde(default)]
+    pub waiting: Option<Waiting>,
+}
+
+/// 取り込み待ちの記録。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    /// Codex が終わったと分かった時刻。7日はここから数える。
+    pub since: Timestamp,
+    /// 変わったものと読めなかったものの数。`None` は調べ中。
+    pub changes: Option<u64>,
 }
 
 impl Default for End {
@@ -47,6 +60,7 @@ impl Default for End {
             version: END_VERSION,
             outcome: None,
             ignored: None,
+            waiting: None,
         }
     }
 }
@@ -70,6 +84,17 @@ pub trait CodexWorkshop: Send + Sync {
     fn set_end(&self, id: &SessionId, end: &End) -> Result<(), CopyError>;
     /// 無視されるものを消し、消した数を返す。
     fn prune_ignored(&self, id: &SessionId) -> Result<u64, CopyError>;
+    /// 取り込みの部品に渡す写し。`None` なら、取り込めない。
+    fn copies(&self) -> Option<&CodexCopies>;
+    /// 写しを控えと比べ（[`codex_import::look`]）、変わったものと読めなかったものの数を返す。`login` は、その Codex の
+    /// `auth.json`。Codex が残っていないと確かめてから呼ぶ。
+    fn look(
+        &self,
+        id: &SessionId,
+        worktree: &Path,
+        repo: &RepoRef,
+        login: &Path,
+    ) -> Result<u64, String>;
 }
 
 /// 企画の本体の clone の場所。画面から足した企画は動いたまま増えるので、呼ぶたびに聞く。
@@ -175,5 +200,22 @@ impl CodexWorkshop for Workshop {
 
     fn prune_ignored(&self, id: &SessionId) -> Result<u64, CopyError> {
         self.copies.prune_ignored(id)
+    }
+
+    fn copies(&self) -> Option<&CodexCopies> {
+        Some(&self.copies)
+    }
+
+    fn look(
+        &self,
+        id: &SessionId,
+        worktree: &Path,
+        repo: &RepoRef,
+        login: &Path,
+    ) -> Result<u64, String> {
+        let clone = self.clone_path(repo).map_err(|error| error.to_string())?;
+        let look = codex_import::look(&self.copies, id, worktree, &clone, Some(login))
+            .map_err(|error| error.to_string())?;
+        Ok((look.seen.changes.len() + look.seen.unread.len()) as u64)
     }
 }

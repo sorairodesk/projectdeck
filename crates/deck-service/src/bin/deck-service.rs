@@ -688,6 +688,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .collect(),
         bases: config.worktree_bases(),
     })?;
+    // 書いている途中で落ちた Codex の取り込みは、公開の前に続ける。
+    service.recover_codex_imports();
     for note in config.queue_notes() {
         eprintln!("deck-service: {note}");
     }

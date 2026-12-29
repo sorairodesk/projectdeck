@@ -349,6 +349,11 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             s.watch_codex_disk();
             Ok(())
         }),
+        // 終わった Codex の写しを調べ、取り込み待ちの期限を見る。
+        repeat(service.clone(), CODEX_DISK_EVERY, |s| {
+            s.settle_codex_waits();
+            Ok(())
+        }),
         repeat(service.clone(), CODEX_DISK_EVERY, |s| {
             s.prune_codex_copies();
             Ok(())

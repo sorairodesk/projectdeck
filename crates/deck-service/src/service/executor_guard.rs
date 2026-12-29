@@ -138,8 +138,13 @@ impl Service {
                 let why = if ending { EXECUTOR_ENDING } else { why };
                 fail_on_restart(session, now, why);
             };
+            // 守りが解けてから取り込み待ちの印が付くまでの間に、同じ作業を始めさせない（`codex_wait.rs`）。
+            let _runtime = lock(&self.runtime);
             match self.reclaim_guarded(&guard, lost, None, end) {
-                Ok(()) => lock(&self.executor_guards).retain(|kept| *kept != guard),
+                Ok(()) => {
+                    self.note_codex_ended(&guard.session);
+                    lock(&self.executor_guards).retain(|kept| *kept != guard);
+                }
                 Err(error) => eprintln!(
                     "deck-service: {} の作業フォルダの守りを解けない: {error}",
                     guard.session
@@ -467,6 +472,7 @@ impl Service {
             });
             match written {
                 Ok(()) if matches!(held.phase, Phase::Gone(_)) => {
+                    self.note_codex_ended(&id);
                     self.forget_executor(&id);
                     self.forget_turn(&id);
                     continue;
@@ -557,7 +563,9 @@ impl Service {
                 .map(|state| self.hold_for_terminals(state.sessions))
                 .map_err(|error| error.message)
         };
-        Ok(workspaces.clean_merged(&state.works, sessions, |dir| self.is_off_limits(dir)))
+        // Codex の取り込み待ちの作業フォルダは、外さず、`target/` も消さない。
+        let keeps = |dir: &Path| self.is_off_limits(dir) || self.holds_for_import(dir);
+        Ok(workspaces.clean_merged(&state.works, sessions, keeps))
     }
 
     /// `dir` を使い始めてよいか。残っているかもしれない Codex が使っていれば断る。

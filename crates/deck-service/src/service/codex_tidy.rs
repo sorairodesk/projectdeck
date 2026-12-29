@@ -11,6 +11,7 @@ use deck_api::SessionId;
 use deck_store::ExecutorGuard;
 
 use super::{Service, lock};
+use crate::codex_copy::CopyError;
 use crate::codex_workshop::{CodexWorkshop, End, Outcome};
 
 /// 写しか `CODEX_HOME` のディスクの空きがこれを切ったら、Codex の会話を終わらせる（MiB）。
@@ -22,6 +23,7 @@ impl Service {
     /// 写しを扱う口を入れる。起動のときに1回だけ呼ぶ。呼ばなければ、Codex は始められない。
     pub fn enable_codex_workshop(&self, workshop: Arc<dyn CodexWorkshop>) {
         let _ = self.codex_workshop.set(workshop);
+        self.load_codex_waits();
     }
 
     /// 空きが足りなければ、動いている Codex の会話を終わらせて、わけを会話に出す。
@@ -71,16 +73,19 @@ impl Service {
             if failed.contains(&id) || !self.codex_is_gone(&id) {
                 continue;
             }
-            let pruned = workshop.end(&id).and_then(|mut end| {
+            let pruned = workshop.end(&id).and_then(|end| {
                 // 起こせなかったものは、丸ごと消すので、先に中を見ない。
                 if end.ignored.is_some() || matches!(end.outcome, Some((Outcome::NotStarted, _))) {
                     return Ok(());
                 }
                 let ignored = workshop.prune_ignored(&id)?;
                 // 消している間に、終わり方が書かれることがある。
-                end = workshop.end(&id)?;
-                end.ignored = Some(ignored);
-                workshop.set_end(&id, &end)
+                self.update_end(workshop.as_ref(), &id, |end| {
+                    end.ignored = Some(ignored);
+                    true
+                })
+                .map(drop)
+                .map_err(CopyError::Failed)
             });
             if let Err(error) = pruned {
                 eprintln!("deck-service: {id} の写しの無視されるものを消せない: {error}");

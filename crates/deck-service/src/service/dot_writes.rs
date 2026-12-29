@@ -23,6 +23,7 @@ use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::charter::Verdict;
 use super::claude_account::UsageSeat;
+use super::codex_wait::CODEX_IMPORT_WAIT;
 use super::decision_packs::DecidedBy;
 use super::deck_reports::similar;
 use super::quoted::{one_line, quoted};
@@ -1097,6 +1098,10 @@ impl Service {
                 // 必ず断られる開始を、利用者に許可させない。
                 if self.codex_at_work(&state, &track.id, &work) {
                     return Err(conflict(CODEX_AT_WORK));
+                }
+                let targets = [BindingTarget::Work(work.clone())];
+                if self.targets_await_import(&state, &targets) {
+                    return Err(conflict(CODEX_IMPORT_WAIT));
                 }
                 let clarified = args
                     .clarify

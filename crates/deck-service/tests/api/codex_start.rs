@@ -5,7 +5,7 @@ pub(crate) mod codex_support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::time::{Duration, Instant};
 
 use codex_support::{Launcher, Opts, Place, World, launcher, runtime_for};
@@ -14,7 +14,7 @@ use deck_agent::{
     RoutedRuntime, StopPort, Supervision,
 };
 use deck_api::approval_kinds as kinds;
-use deck_service::codex_copy::CopyError;
+use deck_service::codex_copy::{CodexCopies, CopyError};
 use deck_service::codex_workshop::{CodexWorkshop, End, Outcome};
 use deck_service::{CodexGate, CodexPort};
 use deck_store::{
@@ -111,9 +111,24 @@ pub(crate) struct Copies {
     unwritable: AtomicBool,
     /// 無視されるものを消している途中で、1回だけ呼ぶ。
     during_prune: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// 調べて見つかる変更の数。
+    pub(crate) changes: AtomicU64,
+    /// 調べるのに失敗することにする。
+    pub(crate) unlookable: AtomicBool,
 }
 
 impl CodexWorkshop for Copies {
+    fn copies(&self) -> Option<&CodexCopies> {
+        None
+    }
+
+    fn look(&self, _: &SessionId, _: &Path, _: &RepoRef, _: &Path) -> Result<u64, String> {
+        match self.unlookable.load(Ordering::SeqCst) {
+            true => Err("読めない".into()),
+            false => Ok(self.changes.load(Ordering::SeqCst)),
+        }
+    }
+
     fn uncommitted(&self, _: &Path, _: &RepoRef) -> Result<usize, CopyError> {
         Ok(2)
     }
@@ -207,6 +222,8 @@ pub(crate) struct Disk {
     pub(crate) rpc: Duration,
     /// 確認への返信を書き終えるのを待つ長さ。
     pub(crate) write: Duration,
+    /// 開き直した後も、同じ写しの部品を使う。
+    pub(crate) reuse: Mutex<Option<Arc<Copies>>>,
 }
 
 pub(crate) struct Deck {
@@ -232,6 +249,7 @@ impl Disk {
             grace: Duration::from_millis(100),
             rpc: Duration::from_secs(30),
             write: deck_agent::WRITE_LIMIT,
+            reuse: Mutex::default(),
         }
     }
 
@@ -320,7 +338,7 @@ impl Disk {
         h.service.poll_works().unwrap();
         h.service
             .enable_codex(CodexPort::Ready(gate.clone(), allowed()));
-        let copies = Arc::new(Copies::default());
+        let copies = self.reuse.lock().unwrap().clone().unwrap_or_default();
         h.service.enable_codex_workshop(copies.clone());
         Deck {
             h,
@@ -1259,7 +1277,11 @@ impl Deck {
     }
 
     /// bot の道具で頼む。断られたら、その文。
-    async fn bot_asks(&self, app: &Router, extra: serde_json::Value) -> Result<String, String> {
+    pub(crate) async fn bot_asks(
+        &self,
+        app: &Router,
+        extra: serde_json::Value,
+    ) -> Result<String, String> {
         let track = track_id(&self.h, 1).await;
         let mut arguments = serde_json::json!({ "track": track, "prompt": "Codex で実装して" });
         let extra = extra.as_object().unwrap().clone();

@@ -2248,6 +2248,7 @@ impl Service {
             waits
         };
         let queued = |id: &TrackId| queued.contains(id);
+        let importing = self.tracks_awaiting_import(&state);
         let configured = self.configured_projects();
         let removed = self.unused_projects(&state);
         let stuck = self.stuck_prs();
@@ -2266,7 +2267,8 @@ impl Service {
             cloud: &cloud,
             queued: &queued,
             waits: &waits,
-            stopped: &|id| self.track_stopped(id),
+            // Codex の取り込み待ちの作業は、止まっていると数えない（始め直させない）。
+            stopped: &|id| self.track_stopped(id) || importing.contains(id),
             unadopted: &unadopted,
             removed: &|id| removed.contains(id),
             fix_stopped: &|pr| fix_stopped.contains(&repo_key(pr)),
