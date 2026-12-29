@@ -103,6 +103,13 @@ const ENDS: &[&str] = &[
     ".nix",
     ".podspec",
     ".tf",
+    // IDE のプロジェクト。ビルドのときに動くコマンドを書ける
+    ".pbxproj",
+    ".xcconfig",
+    ".csproj",
+    ".vcxproj",
+    ".props",
+    ".targets",
     // 裏で動かす決まり
     ".service",
     ".timer",
@@ -220,6 +227,12 @@ mod tests {
             "sub/package-lock.json",
             "pnpm-lock.yaml",
             "requirements-dev.txt",
+            "App.xcodeproj/project.pbxproj",
+            "Config/Release.xcconfig",
+            "src/App.csproj",
+            "src/App.vcxproj",
+            "Directory.Build.props",
+            "Directory.Build.targets",
         ] {
             assert!(runs_later(path), "{path}");
         }

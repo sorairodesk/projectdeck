@@ -9,7 +9,7 @@ use deck_api::DiffFile;
 
 use super::originals::{Originals, soon};
 use super::secrets::{Seen, masked};
-use super::{Change, ImportError, Kind, Lines, Mark, Stash, failed};
+use super::{Change, ImportError, Kind, Lines, Mark, Sort, Stash, failed};
 use crate::codex_copy::CopyError;
 use crate::hidden::visible;
 use crate::worktree_diff::{Budget, Limits, fresh_git, parse};
@@ -53,7 +53,18 @@ pub(super) fn add_lines(
             group.push(at);
         }
     }
-    compare(changes, &group, originals, stash, &mut budget)
+    compare(changes, &group, originals, stash, &mut budget)?;
+    mark_unshown(changes);
+    Ok(())
+}
+
+/// 行を見せられないのに、いつも取り込むものを残さない。
+pub(super) fn mark_unshown(changes: &mut [Change]) {
+    for change in changes {
+        if change.sort == Sort::Plain && change.lines.is_none() {
+            change.mark(Mark::Big);
+        }
+    }
 }
 
 fn compare(

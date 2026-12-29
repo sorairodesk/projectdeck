@@ -358,10 +358,13 @@ fn only_new_secrets_are_refused() {
 
     let look = desk.look();
     let github = "GitHub のトークン";
-    for path in ["had.txt", "to.txt", "moved.txt", "drop.txt"] {
+    for path in ["had.txt", "to.txt", "drop.txt"] {
         let secret = marked(Mark::Secret(github.into()));
         assert_eq!(sort(&look, path), &secret, "{path}");
     }
+    // 移した先は選ばないと取り込まれないので、消すだけの方も知らせる。
+    let moved = Sort::Marked(vec![Mark::Secret(github.into()), Mark::Lost]);
+    assert_eq!(sort(&look, "moved.txt"), &moved);
     for path in ["key.pem", "open.pem"] {
         assert_eq!(
             sort(&look, path),
@@ -572,6 +575,63 @@ fn a_file_moved_out_of_reach_is_not_just_deleted() {
     assert_eq!(sort(&look, "gone.md"), &Sort::Plain);
 }
 
+/// 移した先を選ばないと取り込まれないときも、元が消えるだけにならない。
+#[test]
+fn a_file_moved_to_a_marked_place_is_not_just_deleted() {
+    let desk = Desk::new(|clone| {
+        put(clone, "tool.py", "tool\n");
+        put(clone, "z.txt", "moved\n");
+    });
+    fs::create_dir(desk.tree.join("scripts")).unwrap();
+    fs::rename(desk.tree.join("tool.py"), desk.tree.join("scripts/tool.py")).unwrap();
+    // 移した先が、行の差分の上限で初めて目立つ。
+    fs::rename(desk.tree.join("z.txt"), desk.tree.join("zz.txt")).unwrap();
+    for n in 0..310 {
+        desk.put(&format!("u{n:03}"), "x\n");
+    }
+    let look = desk.look();
+    assert_eq!(sort(&look, "scripts/tool.py"), &marked(Mark::Runs));
+    assert_eq!(sort(&look, "tool.py"), &marked(Mark::Lost));
+    assert_eq!(sort(&look, "zz.txt"), &marked(Mark::Big));
+    let Sort::Marked(marks) = sort(&look, "z.txt") else {
+        panic!("z.txt");
+    };
+    assert!(marks.contains(&Mark::Lost));
+}
+
+/// 元の中身だけを調べきれなかったものも、目立たせる。行の差分は作れない。
+#[test]
+fn what_could_not_be_searched_before_is_marked() {
+    // 覚える数を使い切る。
+    let many: String = (0..10_000).map(|n| format!("ghp_{n:036}\n")).collect();
+    let desk = Desk::new(|clone| {
+        put(clone, "assets.txt", &many);
+        put(
+            clone,
+            "src/x.rs",
+            format!("// {}\nfn x() {{}}\n", token('a')),
+        );
+    });
+    fs::remove_file(desk.tree.join("assets.txt")).unwrap();
+    desk.put("src/x.rs", "fn x() { run() }\n");
+    let look = desk.look();
+    assert_eq!(sort(&look, "src/x.rs"), &marked(Mark::Unchecked));
+    assert!(change(&look, "src/x.rs").lines.is_none());
+}
+
+/// 行を見せられないのに目立たないものは、残さない。
+#[test]
+fn a_change_without_lines_is_never_plain() {
+    let file = Found {
+        path: "a".into(),
+        kind: Kind::Socket,
+    };
+    let mut changes = compare("c".into(), vec![], vec![file]).changes;
+    changes[0].sort = Sort::Plain;
+    text::mark_unshown(&mut changes);
+    assert_eq!(changes[0].sort, marked(Mark::Big));
+}
+
 /// 大文字小文字だけが違う名前が並ぶと、区別しないディスクで片方が消え、次の写しも作れない。
 #[test]
 fn names_that_differ_only_in_case_are_refused() {
@@ -699,7 +759,7 @@ fn contents_that_do_not_match_the_record_are_not_used() {
 fn many_changes() -> Desk {
     let desk = Desk::new(|clone| {
         put(clone, "tool", "true\n");
-        put(clone, "dir/sub/gone.txt", "x\n");
+        put(clone, "dir/sub/gone.txt", "gone\n");
         put(clone, "dir/stay.txt", "x\n");
     });
     desk.put("a.txt", "2\n");
@@ -885,7 +945,7 @@ fn an_import_that_was_cut_short_is_continued() {
             match path.as_str() {
                 "a.txt" => put(worktree, path, "1\n"),
                 "tool" => put(worktree, path, "true\n"),
-                "dir/sub/gone.txt" => put(worktree, path, "x\n"),
+                "dir/sub/gone.txt" => put(worktree, path, "gone\n"),
                 _ => {}
             }
         }

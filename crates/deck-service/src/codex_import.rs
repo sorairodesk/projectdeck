@@ -129,7 +129,7 @@ pub enum Mark {
     Big,
     /// 調べる量の上限を超え、秘密に見える文字列があるか分からない。
     Unchecked,
-    /// 消したものと同じ中身が、取り込めないものの中にある。
+    /// 消したものと同じ中身が、取り込めないか、選ばないと取り込まれないものの中にある。
     Lost,
     /// 秘密に見える文字列（種類）が、元からある。行の中では伏せる。
     Secret(String),
@@ -164,7 +164,9 @@ impl fmt::Display for Mark {
             Self::LongLine => "長すぎて、途中までしか見せられない行がある",
             Self::Big => "大きすぎて、行の全部は見せられない",
             Self::Unchecked => "大きすぎるか数が多すぎて、秘密に見える文字列がないか調べられない",
-            Self::Lost => "同じ中身のものが取り込めない所にあり、これだけを取り込むと消えてしまう",
+            Self::Lost => {
+                "同じ中身のものが、取り込めないか、選ばないと取り込まれない所にあり、これだけを取り込むと消えてしまう"
+            },
             Self::Secret(kind) => return write!(f, "秘密に見える文字列（{kind}）が元からある"),
         })
     }
@@ -425,6 +427,7 @@ fn examine(
     let before = originals.examine(&seen.changes, &login)?;
     sort_out(&mut seen.changes, &before, &after, &originals.called()?);
     text::add_lines(&mut seen.changes, &before, &after, &originals, stash)?;
+    mark_lost(&mut seen.changes);
     stash.keep_only(&seen.changes)?;
     // 元の中身を探し終わるまでは、そのままの名前が要る。
     mask_names(&mut seen, &login);
@@ -603,7 +606,7 @@ fn sort_out(
                     || is.script,
                 Mark::Runs,
             ),
-            (is.unchecked, Mark::Unchecked),
+            (was.unchecked || is.unchecked, Mark::Unchecked),
             (was.binary || is.binary, Mark::Binary),
             (was.not_utf8 || is.not_utf8, Mark::NotUtf8),
             (was.long_line || is.long_line, Mark::LongLine),
@@ -621,13 +624,17 @@ fn sort_out(
             change.sort = Sort::Marked(marks);
         }
     }
+}
 
+/// 消したものと同じ中身が、取り込めないか、選ばないと取り込まれないものの中にあれば、消す方を目立たせる。
+/// 行の差分を付けるときにも目立つものが増えるので、そのあとで呼ぶ。
+fn mark_lost(changes: &mut [Change]) {
     let sha256 = |kind: &Option<Kind>| match kind {
         Some(Kind::File { sha256, .. }) => Some(sha256.clone()),
         _ => None,
     };
-    let refused = changes.iter().filter(|change| change.is_refused());
-    let left: HashSet<String> = refused.filter_map(|change| sha256(&change.after)).collect();
+    let held = changes.iter().filter(|change| change.sort != Sort::Plain);
+    let left: HashSet<String> = held.filter_map(|change| sha256(&change.after)).collect();
     for change in changes {
         if change.after.is_none() && sha256(&change.before).is_some_and(|was| left.contains(&was)) {
             change.mark(Mark::Lost);
