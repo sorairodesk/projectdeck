@@ -62,7 +62,7 @@ async function main() {
     // 判断待ち（省くと、見本のまま）、`codex` は状態の全体に付く Codex の欄、`closes` は「終わらせる」への答えを順に並べた
     // もの（省くと、終わる途中に入る。関数なら、それが答える）、`starts` は会話を始める要求への答えを順に並べたもの（省くと、
     // この会話が始まったことにする）、`others` は一覧に足す会話。
-    const now = { state, provider: undefined, mark: {}, resends: [], hold: undefined, limit: undefined, paused: undefined, stops: [], codex: undefined, closes: [], starts: [], others: [], ...waits };
+    const now = { state, provider: undefined, mark: {}, resends: [], hold: undefined, limit: undefined, paused: undefined, stops: [], codex: undefined, closes: [], starts: [], others: [], imports: undefined, taken: [], importWaits: false, ...waits };
     page.on("pageerror", (error) => errors.push(String(error)));
     const own = (session) => {
       session.ownership = { kind: "owned", data: { pid: 1 } };
@@ -114,6 +114,17 @@ async function main() {
       if (answer) return route.fulfill(answer);
       now.mark = {};
       return route.fulfill({ json: { id: "q1", text: WAITING, queued_at: "2026-12-24T00:00:00Z" } });
+    });
+    // Codex の取り込み（#90）。見本の Deck にはトークンがないので、ここで答える。`imports` は取り込みの欄の様子、
+    // `taken` は「取り込む」で送られた中身、`importWaits` はその作業が取り込み待ちか。
+    await page.route(/\/v2\/codex\/uncommitted$/, (route) => route.fulfill({ json: { uncommitted: 2 } }));
+    await page.route(/\/v2\/codex\/import-waits$/, (route) => route.fulfill({ json: { waiting: now.importWaits } }));
+    await page.route(/\/v2\/sessions\/[^/]+\/codex-import(\/take)?$/, (route) => {
+      if (route.request().method() === "POST") {
+        now.taken.push(route.request().postDataJSON());
+        now.imports = { state: "not_waiting" };
+      }
+      return route.fulfill({ json: now.imports ?? { state: "not_waiting" } });
     });
     await page.route(/\/v2\/limit-resume$/, (route) => route.fulfill({ json: { enabled: true, stops: now.stops } }));
     await page.route(new RegExp(`/v2/sessions/${SESSION}/messages$`), (route) => {
@@ -919,8 +930,9 @@ async function main() {
       const at = await open({ at: WORK, waits: { codex: {}, starts: [refused] } });
       const start = button(at.page, "Codex で始める");
       await start.dblclick();
-      await guide(at).getByText(/^ファイルは読むだけです/).waitFor();
-      assert.equal(await guide(at).getByRole("listitem").count(), 5);
+      await guide(at).getByText(/^Codex は専用の写しの中だけで動き/).waitFor();
+      assert.equal(await guide(at).getByRole("listitem").count(), 9);
+      await guide(at).getByText(/commit していない変更 2 件は、写しに入りません/).waitFor();
       assert.equal(await start.getAttribute("aria-expanded"), "true");
       assert.deepEqual(at.started, [], "説明を見る前に始めた");
       await sound(at, "始める前の説明");
@@ -1075,6 +1087,51 @@ async function main() {
         }
         assert.deepEqual(seen, steps.map(([hash]) => `${hash}: 0`), `通信のモード ${mode}`);
       }
+    },
+    async "終わった Codex の会話の取り込みは、選んでから確かめて送り、名前は文字のまま出す"() {
+      const file = (bytes) => ({ kind: "file", exec: false, bytes, sha256: "a".repeat(64) });
+      const lines = {
+        hunks: [{ header: "@@ -1 +1 @@", old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, lines: [
+          { kind: "removed", old_line: 1, text: "<b>old</b>" },
+          { kind: "added", new_line: 1, text: "<img src=x onerror=alert(1)>" },
+        ] }],
+        additions: 1, deletions: 1, truncated: false, open_end_before: false, open_end_after: false,
+      };
+      const change = (sort, shown, more = {}) => ({ sort, shown, id: sort === "refused" ? undefined : shown, before: file(3), after: file(4), reasons: [], ...more });
+      const imports = { state: "changes", version: "v1", ignored: 3, unread: [], changes: [
+        change("plain", "src/<i>a</i>.rs", { lines }),
+        change("marked", "build.rs", { reasons: ["あとで自動で動くか、道具やエージェントの動きを変えるファイル"], lines }),
+        change("marked", "logo.png", { before: undefined, reasons: ["文字のファイルではない"] }),
+        change("refused", ".claude/a\\u{202e}b", { reasons: ["エージェントや git の設定になる名前"] }),
+      ] };
+      const panel = ({ page }) => page.locator('[data-ui="codex-import"]');
+      for (const [mobile, theme] of [[false, "dark"], [true, "light"]]) {
+        const at = await open({ mobile, theme, state: "done", at: `#/sessions/${SESSION}`, waits: { provider: "codex", imports } });
+        await panel(at).getByText("src/<i>a</i>.rs").waitFor();
+        await panel(at).getByText(/^無視されるもの/).waitFor();
+        for (const summary of await panel(at).locator("summary").all()) await summary.click();
+        await panel(at).getByText("<img src=x onerror=alert(1)>").first().waitFor();
+        assert.equal(await panel(at).locator("img, i, b").count(), 0, "中身を HTML として入れた");
+        await sound(at, "取り込みの欄");
+        await at.page.screenshot({ path: path.join(SHOTS, `codex-import-${mobile ? "mobile" : "wide"}.png`), fullPage: true });
+        await panel(at).getByRole("checkbox", { name: "build.rs を取り込む" }).check();
+        await at.page.locator('[data-ui="codex-take"]').click();
+        const confirmed = at.page.locator('[data-ui="codex-take-confirm"]');
+        await confirmed.getByText(/cargo watch/).waitFor();
+        assert.deepEqual(at.now.taken, [], "確かめる前に送った");
+        await button(confirmed, "取り込む").click();
+        await panel(at).getByText(/^取り込みました/).waitFor();
+        assert.deepEqual(at.now.taken, [{ version: "v1", picked: ["build.rs"] }]);
+        assert.deepEqual(at.errors, []);
+      }
+    },
+    async "読めないものがある Codex の取り込みは、押せない"() {
+      const imports = { state: "changes", version: "v1", ignored: 0, unread: ["big.bin"], changes: [] };
+      const at = await open({ state: "done", at: `#/sessions/${SESSION}`, waits: { provider: "codex", imports } });
+      await at.page.getByText("読めなかったものがあるので、取り込めません。").waitFor();
+      assert.ok(await at.page.locator('[data-ui="codex-take"]').isDisabled());
+      await sound(at, "読めないもの");
+      assert.deepEqual(at.errors, []);
     },
     async "許可を待っている間は出さない"() {
       const at = await open({ state: "waiting_permission" });

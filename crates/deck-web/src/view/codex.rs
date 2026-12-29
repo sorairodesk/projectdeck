@@ -1,6 +1,6 @@
 //! Codex の会話（#90）だけに出す部品。文と決まりは [`crate::codex`]。
 
-use deck_api::{AgentSession, SessionId};
+use deck_api::{AgentSession, BindingTarget, SessionId, SessionState};
 use leptos::html::{Button, Div, P};
 use leptos::prelude::*;
 
@@ -102,7 +102,18 @@ impl Closing {
 }
 
 #[component]
-pub fn CloseButton(closing: Closing) -> impl IntoView {
+pub fn CloseButton(
+    closing: Closing,
+    /// 会話の状態。手が空いていれば、「終わらせて差分を見る」も出す。
+    state: Memo<Option<SessionState>>,
+) -> impl IntoView {
+    // どちらのボタンも、同じ確かめを開く。
+    let ask = move |ev: web_sys::MouseEvent| {
+        // 続けて押した2つ目（ダブルクリック）は、確かめの文を読んでいないので数えない。
+        if ev.detail() <= 1 {
+            closing.asking.update(|asking| *asking = !*asking);
+        }
+    };
     view! {
         <Show when=move || closing.open.get()>
             <button
@@ -111,15 +122,21 @@ pub fn CloseButton(closing: Closing) -> impl IntoView {
                 data-ui="codex-close"
                 aria-expanded=move || closing.asking.get().to_string()
                 disabled=move || closing.busy.get()
-                // 続けて押した2つ目（ダブルクリック）は、確かめの文を読んでいないので数えない。
-                on:click=click_fn(move |ev| {
-                    if ev.detail() <= 1 {
-                        closing.asking.update(|asking| *asking = !*asking);
-                    }
-                })
+                on:click=click_fn(ask)
             >
                 "この会話を終わらせる"
             </button>
+            <Show when=move || state.get() == Some(SessionState::Idle)>
+                <button
+                    type="button"
+                    data-ui="codex-close-diff"
+                    aria-expanded=move || closing.asking.get().to_string()
+                    disabled=move || closing.busy.get()
+                    on:click=click_fn(ask)
+                >
+                    "終わらせて差分を見る"
+                </button>
+            </Show>
         </Show>
     }
 }
@@ -196,6 +213,8 @@ pub fn CloseConfirm(
 #[component]
 pub fn StartGuide(
     shared: Shared,
+    /// 始める先。
+    target: Memo<Option<BindingTarget>>,
     /// 始めている途中。
     starting: RwSignal<bool>,
     /// 画面の下に貼り付いた欄に置くか。長い説明を中で送るので、キーボードで送れるようにする。
@@ -225,11 +244,24 @@ pub fn StartGuide(
     });
     let panel = NodeRef::<Div>::new();
     reveal(panel);
+    let counted = RwSignal::new(None::<String>);
+    effect(move |_| {
+        let Some(target) = target.get() else {
+            return;
+        };
+        counted.set(None);
+        spawn_local(async move {
+            let answer = client::fetch_codex_uncommitted(target).await;
+            let note = codex::uncommitted_note(answer.map_err(|why| why.to_string()));
+            counted.try_set(Some(note));
+        });
+    });
     view! {
         <div class="tell-now" node_ref=panel role="group" aria-label="Codex で始める前の説明" data-ui="codex-start-guide">
             <div class="codex-notes" role="status" tabindex=pinned.then_some("0")>
                 <p>"Codex で始める前に"</p>
                 <ul>{codex::START_NOTES.map(|note| view! { <li>{note}</li> }).collect_view()}</ul>
+                <p data-ui="codex-uncommitted">{move || counted.get().unwrap_or_else(|| "commit していない変更を数えています…".into())}</p>
             </div>
             {move || blocked.get().map(|why| view! {
                 <p role="status" data-ui="codex-start-blocked">

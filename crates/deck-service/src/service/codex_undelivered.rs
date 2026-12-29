@@ -40,7 +40,9 @@ impl Service {
         for session in state.sessions.iter().filter(gone) {
             let target = QueueTarget::Session(session.id.clone());
             let own = bots.iter().filter(|bot| bot.message.target == target);
-            let what = if is_ended(session.state) {
+            let what = if is_ended(session.state) && self.may_await_import(&session.id) {
+                "の Codex は終わりました。Codex の変更があれば、利用者が差分を見ます。始め直すのは待ってください。"
+            } else if is_ended(session.state) {
                 "の Codex は終わりました。同じ会話の続きはできないので、続けるなら新しく始めてください。"
             } else {
                 "の Codex は、Deck を起動し直す前のもので、終わったかをまだ確かめられません。続きの発言は渡せません。続けるかは、利用者に確かめてから決めてください。"

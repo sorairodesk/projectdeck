@@ -135,6 +135,7 @@ use serde::{Deserialize, Serialize};
 
 use super::attention_stale::{is_open, unneeded};
 use super::claude_account::ask_head;
+use super::codex_wait::CODEX_IMPORT_NOTE;
 use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::executor_guard::{cannot_resume, is_leaving};
@@ -307,6 +308,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) waits: &'a BTreeMap<TrackId, Unstarted>,
     /// 作業の失敗が続いて、利用者の判断を待っている Track（#1052）。
     pub(crate) stopped: &'a dyn Fn(&TrackId) -> bool,
+    /// Codex の取り込み待ちがある Track。知らせで、始め直しや送信を勧めない。
+    pub(crate) importing: &'a dyn Fn(&TrackId) -> bool,
     /// CI の直しを止めて、続けるかを利用者に聞いたか、止めたままと決めた PR か（`fix_loop.rs`）。
     pub(crate) fix_stopped: &'a dyn Fn(&GitHubItem) -> bool,
     /// Track を Todo に上げれば Deck が読み始める PR（`merge_queue/adoption.rs`）。
@@ -1167,13 +1170,21 @@ impl StallWatch {
                         true => ("Deck の再起動で終わったまま", "Codex の"),
                         false => ("失敗で終わったまま", "失敗で終わった"),
                     };
+                    let next = match (inputs.importing)(&track.id) {
+                        true => format!(
+                            "{CODEX_IMPORT_NOTE}進められない理由があれば、ask_user で利用者に伝えてください。"
+                        ),
+                        false => format!(
+                            "{kind}セッションは続きから再開できないので、続けるなら start_track_session で\
+                             この Track の作業を始め直してください。始め直せない理由があれば、ask_user で\
+                             利用者に伝えてください。"
+                        ),
+                    };
                     plan.dot_notices.push((
                         track.project.clone(),
                         format!(
                             "{WORKER_NOTICE}作業セッション「{}」（ID {}）が{ended}、\
-                             Track「{}」（Track {}）の作業が止まっています。{kind}セッションは\
-                             続きから再開できないので、続けるなら start_track_session でこの Track の作業を\
-                             始め直してください。始め直せない理由があれば、ask_user で利用者に伝えてください。",
+                             Track「{}」（Track {}）の作業が止まっています。{next}",
                             quoted(name),
                             session.id,
                             quoted(&track.title),
@@ -1541,7 +1552,10 @@ impl StallWatch {
                                  利用者に伝えてください。",
                                 quoted(&track.title),
                                 track.id,
-                                left_hint(resumable, &pr)
+                                match (inputs.importing)(&track.id) {
+                                    true => CODEX_IMPORT_NOTE.to_owned(),
+                                    false => left_hint(resumable, &pr),
+                                }
                             ),
                         ));
                         None
@@ -2277,6 +2291,8 @@ impl Service {
             waits
         };
         let queued = |id: &TrackId| queued.contains(id);
+        let quiet_for_import = self.tracks_quiet_for_import(&state);
+        let importing = self.tracks_with_import(&state);
         let configured = self.configured_projects();
         let removed = self.unused_projects(&state);
         let stuck = self.stuck_prs();
@@ -2295,7 +2311,9 @@ impl Service {
             cloud: &cloud,
             queued: &queued,
             waits: &waits,
-            stopped: &|id| self.track_stopped(id),
+            // Codex の取り込み待ちの作業は、止まっていると数えない（始め直させない）。
+            stopped: &|id| self.track_stopped(id) || quiet_for_import.contains(id),
+            importing: &|id| importing.contains(id),
             unadopted: &unadopted,
             removed: &|id| removed.contains(id),
             fix_stopped: &|pr| fix_stopped.contains(&repo_key(pr)),
@@ -2911,6 +2929,7 @@ mod tests {
         unadopted: UnadoptedPrs,
         removed: bool,
         stuck: StuckPrs,
+        importing: bool,
         /// 開いている知らせを、行の文でしか見分けられないものにする（2件以上を並べた知らせと同じ）。
         by_text: bool,
     }
@@ -2932,6 +2951,7 @@ mod tests {
                 unadopted: UnadoptedPrs::default(),
                 removed: false,
                 stuck: StuckPrs::default(),
+                importing: false,
                 by_text: false,
             }
         }
@@ -2968,6 +2988,7 @@ mod tests {
                     unadopted: &self.unadopted,
                     removed: &|_| self.removed,
                     stopped: &|_| false,
+                    importing: &|_| self.importing,
                     fix_stopped: &|pr| self.fix_stopped.contains(pr),
                     configured: None,
                     stuck: &self.stuck,
@@ -4515,6 +4536,44 @@ mod tests {
         state.bindings.push(bind("s5", "a"));
         assert_eq!(world.plan(&mut watch, &state, at(50 * 60)), Plan::default());
         assert!(watch.file.failed.is_empty());
+    }
+
+    /// Codex の取り込み待ちがある Track は、dot への知らせで、送信も始め直しも勧めない（#90）。
+    #[test]
+    fn a_notice_of_a_track_waiting_for_import_offers_no_restart() {
+        // 失敗で終わった会話（`session_stalls`）と、手の空いたまま残った会話（`left_stalls`）。
+        let cases = [
+            (
+                SessionState::Failed,
+                FAILED_NOTICE_SECS,
+                "start_track_session",
+            ),
+            (SessionState::Idle, LEFT_NOTICE_SECS, "send_to_session"),
+        ];
+        for (session_state, wait, usual) in cases {
+            for importing in [false, true] {
+                let state = StoredState {
+                    tracks: vec![track("a", Column::InProgress, 1)],
+                    sessions: vec![session("s1", session_state)],
+                    bindings: vec![bind("s1", "a")],
+                    ..StoredState::default()
+                };
+                let mut world = World::new();
+                world.importing = importing;
+                world.moved.insert(SessionId("s1".into()), at(0));
+                let mut watch = StallWatch::default();
+                world.plan(&mut watch, &state, at(0));
+                let plan = world.plan(&mut watch, &state, at(wait));
+                assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+                let text = &plan.dot_notices[0].1;
+                assert_eq!(text.contains(CODEX_IMPORT_NOTE), importing, "{text}");
+                assert_eq!(text.contains(usual), !importing, "{text}");
+                if importing {
+                    assert!(!text.contains("send_to_session"), "{text}");
+                    assert!(!text.contains("start_track_session"), "{text}");
+                }
+            }
+        }
     }
 
     #[test]

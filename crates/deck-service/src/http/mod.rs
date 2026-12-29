@@ -48,6 +48,7 @@ mod attention_groups;
 mod auth;
 mod bot_control;
 mod calibration_stats;
+mod codex_import;
 mod decision_explanation;
 mod delegation;
 mod devices;
@@ -220,6 +221,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(track_places::routes())
         .merge(limit_resume::routes())
         .merge(role_models::routes())
+        .merge(codex_import::routes())
         .merge(start_stats::routes())
         .merge(delegation::routes())
         .merge(perf_routes())
@@ -298,6 +300,10 @@ const BOT_REVIEW_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// 前の起動の Codex が残っているかを確かめ直す間隔（#90）。
 const EXECUTOR_REVIEW_EVERY: Duration = Duration::from_secs(60);
+/// Codex のディスクの空きを見る間隔と、終わった会話の無視されるものを消す間隔（#90）。
+const CODEX_DISK_EVERY: Duration = Duration::from_secs(5);
+/// 使い終わった Codex の写しを消す間隔（#90）。
+const CODEX_TIDY_EVERY: Duration = Duration::from_secs(60);
 
 /// 出来事の取り出し、`freshness` の判定、取得元の定期取得を始める。
 /// 取得が遅くてもほかが止まらないように、別々の task にする。
@@ -338,6 +344,24 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         // 前の起動の Codex が残っているかの確かめ直し（#90）。守りがなければ何もしない。
         repeat(service.clone(), EXECUTOR_REVIEW_EVERY, |s| {
             s.review_executor_guards();
+            Ok(())
+        }),
+        // Codex のディスクの見張りと、写しの片付け（#90）。写しがなければ何もしない。
+        repeat(service.clone(), CODEX_DISK_EVERY, |s| {
+            s.watch_codex_disk();
+            Ok(())
+        }),
+        // 終わった Codex の写しを調べ、取り込み待ちの期限を見る。
+        repeat(service.clone(), CODEX_DISK_EVERY, |s| {
+            s.settle_codex_waits();
+            Ok(())
+        }),
+        repeat(service.clone(), CODEX_DISK_EVERY, |s| {
+            s.prune_codex_copies();
+            Ok(())
+        }),
+        repeat(service.clone(), CODEX_TIDY_EVERY, |s| {
+            s.tidy_codex_copies();
             Ok(())
         }),
         repeat(service.clone(), every.freshness, Service::refresh_freshness),

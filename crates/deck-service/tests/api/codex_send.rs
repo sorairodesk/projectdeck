@@ -515,6 +515,8 @@ async fn the_continuation_of_a_held_work_prefers_a_session_that_can_write() {
         assert!(world.turns().is_empty() && d.rows(&last).is_empty());
         world.crash();
         d.until_free(&disk, &last);
+        // 調べて変更がないと分かるまでは、取り込み待ち。
+        d.h.service.settle_codex_waits();
         d.h.service.start_ready_tracks().unwrap();
         d.h.service.start_ready_tracks().unwrap();
         let session = started().await.unwrap().session;
@@ -584,6 +586,7 @@ async fn an_automatic_start_never_waits_inside_codex() {
         world.stuck.store(false, Ordering::SeqCst);
         world.crash();
         d.until_free(&disk, &id);
+        d.h.service.settle_codex_waits();
         d.h.service.start_ready_tracks().unwrap();
         d.h.service.start_ready_tracks().unwrap();
         let started = started().await.unwrap();

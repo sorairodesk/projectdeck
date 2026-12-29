@@ -87,6 +87,9 @@ pub struct LaunchSpec {
     pub bot_repos: Vec<deck_api::RepoRef>,
     /// 作業フォルダ。作業用はその Issue の worktree。
     pub cwd: PathBuf,
+    /// プログラムを動かす場所が `cwd` と違うとき（Codex の専用の写し、#90）。会話に残すのは `cwd` のまま。
+    /// 読むのは [`LaunchSpec::run_dir`] で、Codex の実行役と Pool の守りだけが使う。
+    pub run_dir: Option<PathBuf>,
     pub start: StartFrom,
     /// 起動してすぐ送る最初の発言。
     pub prompt: Option<String>,

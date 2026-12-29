@@ -3,7 +3,9 @@
 #[path = "../../../deck-agent/tests/codex_support/mod.rs"]
 pub(crate) mod codex_support;
 
-use std::sync::atomic::AtomicI64;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::time::{Duration, Instant};
 
 use codex_support::{Launcher, Opts, Place, World, launcher, runtime_for};
@@ -12,6 +14,8 @@ use deck_agent::{
     RoutedRuntime, StopPort, Supervision,
 };
 use deck_api::approval_kinds as kinds;
+use deck_service::codex_copy::{CodexCopies, CopyError};
+use deck_service::codex_workshop::{CodexWorkshop, End, Outcome};
 use deck_service::{CodexGate, CodexPort};
 use deck_store::{
     ExecutorBinding, ExecutorGuard, ExecutorStore, MarkState, MessageQueue, MessageStore,
@@ -92,6 +96,130 @@ impl CodexGate for Gate {
     }
 }
 
+/// 写しを扱う偽の部品。何も指定しなければ、作業フォルダをそのまま写しとして返す（`git` を使わない）。
+#[derive(Default)]
+pub(crate) struct Copies {
+    /// `Some` なら、この下の会話ごとのフォルダを写しにする。
+    apart: Mutex<Option<std::path::PathBuf>>,
+    kept: Mutex<BTreeMap<SessionId, End>>,
+    removed: Mutex<Vec<SessionId>>,
+    /// 空きが少ないことにする。
+    low: AtomicBool,
+    /// 写しを消せないことにする。
+    stuck: AtomicBool,
+    /// 起こせた後の記録を書けないことにする。
+    unwritable: AtomicBool,
+    /// 無視されるものを消している途中で、1回だけ呼ぶ。
+    during_prune: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// 調べて見つかる変更の数。
+    pub(crate) changes: AtomicU64,
+    /// 調べるのに失敗することにする。
+    pub(crate) unlookable: AtomicBool,
+    /// `end.json` を読めないまま捨てた会話。
+    dropped: Mutex<BTreeSet<SessionId>>,
+    /// `end.json` を読めないことにする。
+    pub(crate) unreadable: AtomicBool,
+}
+
+impl Copies {
+    /// 写しを、作業フォルダと別の場所（`dir` の下）にする。
+    pub(crate) fn set_apart(&self, dir: &Path) {
+        *self.apart.lock().unwrap() = Some(dir.into());
+    }
+}
+
+impl CodexWorkshop for Copies {
+    fn copies(&self) -> Option<&CodexCopies> {
+        None
+    }
+
+    fn look(&self, _: &SessionId, _: &Path, _: &RepoRef, _: &Path) -> Result<u64, String> {
+        match self.unlookable.load(Ordering::SeqCst) {
+            true => Err("読めない".into()),
+            false => Ok(self.changes.load(Ordering::SeqCst)),
+        }
+    }
+
+    fn uncommitted(&self, _: &Path, _: &RepoRef) -> Result<usize, CopyError> {
+        Ok(2)
+    }
+
+    fn make(&self, id: &SessionId, worktree: &Path, _: &RepoRef) -> Result<PathBuf, CopyError> {
+        self.kept.lock().unwrap().insert(id.clone(), End::default());
+        let apart = self.apart.lock().unwrap().clone();
+        let Some(dir) = apart else {
+            return Ok(worktree.into());
+        };
+        let tree = dir.join(&id.0);
+        std::fs::create_dir_all(&tree).unwrap();
+        Ok(std::fs::canonicalize(tree).unwrap())
+    }
+
+    fn free_mib(&self, _: &Path) -> Result<u64, String> {
+        Ok(match self.low.load(Ordering::SeqCst) {
+            true => 19 * 1024,
+            false => 100 * 1024,
+        })
+    }
+
+    fn kept(&self) -> Result<BTreeSet<SessionId>, CopyError> {
+        Ok(self.kept.lock().unwrap().keys().cloned().collect())
+    }
+
+    fn remove_unfinished(&self) -> Result<(), CopyError> {
+        Ok(())
+    }
+
+    fn remove(&self, id: &SessionId) -> Result<(), CopyError> {
+        if self.stuck.load(Ordering::SeqCst) {
+            return Err(CopyError::Failed("消せない".into()));
+        }
+        self.kept.lock().unwrap().remove(id);
+        self.removed.lock().unwrap().push(id.clone());
+        Ok(())
+    }
+
+    fn end(&self, id: &SessionId) -> Result<End, CopyError> {
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(CopyError::UnknownVersion(9));
+        }
+        Ok(self
+            .kept
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn set_end(&self, id: &SessionId, end: &End) -> Result<(), CopyError> {
+        if end.outcome.is_none() && self.unwritable.load(Ordering::SeqCst) {
+            return Err(CopyError::Failed("書けない".into()));
+        }
+        if let Some(kept) = self.kept.lock().unwrap().get_mut(id) {
+            *kept = end.clone();
+        }
+        Ok(())
+    }
+
+    fn is_dropped(&self, id: &SessionId) -> bool {
+        self.dropped.lock().unwrap().contains(id)
+    }
+
+    fn set_dropped(&self, id: &SessionId) -> Result<(), CopyError> {
+        self.dropped.lock().unwrap().insert(id.clone());
+        Ok(())
+    }
+
+    fn prune_ignored(&self, _: &SessionId) -> Result<u64, CopyError> {
+        let during = self.during_prune.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
+        Ok(3)
+    }
+}
+
 /// 試験の企画だけで使えるようにする。
 fn allowed() -> std::collections::BTreeSet<ProjectId> {
     [ProjectId("p".into())].into()
@@ -117,11 +245,14 @@ pub(crate) struct Disk {
     pub(crate) rpc: Duration,
     /// 確認への返信を書き終えるのを待つ長さ。
     pub(crate) write: Duration,
+    /// 開き直した後も、同じ写しの部品を使う。
+    pub(crate) reuse: Mutex<Option<Arc<Copies>>>,
 }
 
 pub(crate) struct Deck {
     pub(crate) h: Harness,
     gate: Arc<Gate>,
+    pub(crate) copies: Arc<Copies>,
     pub(crate) codex: Launcher,
     pub(crate) claude: OpenCli,
     /// プールの時計。
@@ -141,6 +272,7 @@ impl Disk {
             grace: Duration::from_millis(100),
             rpc: Duration::from_secs(30),
             write: deck_agent::WRITE_LIMIT,
+            reuse: Mutex::default(),
         }
     }
 
@@ -229,9 +361,12 @@ impl Disk {
         h.service.poll_works().unwrap();
         h.service
             .enable_codex(CodexPort::Ready(gate.clone(), allowed()));
+        let copies = self.reuse.lock().unwrap().clone().unwrap_or_default();
+        h.service.enable_codex_workshop(copies.clone());
         Deck {
             h,
             gate,
+            copies,
             codex,
             claude,
             time,
@@ -459,6 +594,7 @@ async fn codex_starts_only_where_it_is_enabled() {
         h.service.poll_works().unwrap();
         if let Some(port) = port {
             h.service.enable_codex(port);
+            h.service.enable_codex_workshop(Arc::new(Copies::default()));
         }
         let error = h.service.start_session(on_codex("k"), true).unwrap_err();
         assert_eq!(
@@ -482,6 +618,7 @@ async fn codex_starts_only_in_a_listed_project() {
     let gate = Arc::new(Gate::new(&files));
     let other = [ProjectId("other".into())].into();
     h.service.enable_codex(CodexPort::Ready(gate, other));
+    h.service.enable_codex_workshop(Arc::new(Copies::default()));
     let shown = h.state().await.codex.unwrap();
     assert_eq!(shown.projects, [ProjectId("other".into())]);
     let error = h.service.start_session(on_codex("k"), true).unwrap_err();
@@ -638,6 +775,7 @@ async fn codex_does_not_ignore_the_chosen_device() {
     let files = Place::new("svc-device");
     let gate = Arc::new(Gate::new(&files));
     h.service.enable_codex(CodexPort::Ready(gate, allowed()));
+    h.service.enable_codex_workshop(Arc::new(Copies::default()));
     choose_mac(&h).await;
     let refused = |k: &str| h.service.start_session(on_codex(k), true).unwrap_err();
     let error = refused("k1");
@@ -1162,7 +1300,11 @@ impl Deck {
     }
 
     /// bot の道具で頼む。断られたら、その文。
-    async fn bot_asks(&self, app: &Router, extra: serde_json::Value) -> Result<String, String> {
+    pub(crate) async fn bot_asks(
+        &self,
+        app: &Router,
+        extra: serde_json::Value,
+    ) -> Result<String, String> {
         let track = track_id(&self.h, 1).await;
         let mut arguments = serde_json::json!({ "track": track, "prompt": "Codex で実装して" });
         let extra = extra.as_object().unwrap().clone();
@@ -1383,6 +1525,7 @@ async fn the_bot_is_told_that_only_the_user_starts_codex() {
         let before = state(&app, None).await;
         assert!(before.iter().all(|text| told(text).is_none()));
         h.service.enable_codex(port);
+        h.service.enable_codex_workshop(Arc::new(Copies::default()));
         assert_eq!(state(&app, None).await, before);
     }
     // 設定を外した後に残りだけがある Deck でも、始められない。
@@ -1395,4 +1538,211 @@ async fn the_bot_is_told_that_only_the_user_starts_codex() {
             .iter()
             .all(|text| told(text).is_none())
     );
+}
+
+/// Codex は写しで動き、予約に残して守るのも写し。会話の作業フォルダは Issue のもののまま。
+#[tokio::test]
+async fn codex_runs_in_the_copy_and_the_conversation_stays_in_the_work_folder() {
+    let disk = Disk::new("svc-copy");
+    let deck = disk.open();
+    let apart = tempfile::tempdir().unwrap();
+    *deck.copies.apart.lock().unwrap() = Some(apart.path().into());
+    let (id, world) = deck.codex("k").await;
+    let tree = std::fs::canonicalize(apart.path().join(&id.0)).unwrap();
+    let tree = tree.to_str().unwrap();
+    assert_eq!(world.cwd, tree);
+    let thread = world.sent();
+    let thread = thread
+        .iter()
+        .find(|f| f["method"] == "thread/start")
+        .unwrap();
+    assert_eq!(thread["params"]["cwd"], tree);
+    let row = disk.row(&id).unwrap().binding;
+    assert_eq!(row.workdir, tree);
+    assert_eq!(row.worktree.as_deref(), Some(tree));
+    let sessions = disk.store().state().unwrap().sessions;
+    let saved = sessions.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(saved.cwd.as_deref(), Some("/tmp/ws-work"));
+    assert_eq!(
+        deck.h.service.codex_uncommitted(&on_codex("k").target),
+        Ok(2)
+    );
+}
+
+/// 起こせなければ、写しは残らない。
+#[tokio::test]
+async fn a_refused_start_leaves_no_copy() {
+    let disk = Disk::new("svc-copy-refused");
+    let deck = disk.open();
+    *deck.gate.deny.lock().unwrap() = Some(LaunchPreparationError::ApprovalPolicyRejected);
+    deck.start(on_codex("k1")).unwrap_err();
+    assert_eq!(deck.copies.removed.lock().unwrap().len(), 1);
+    assert!(deck.copies.kept.lock().unwrap().is_empty());
+
+    *deck.gate.deny.lock().unwrap() = None;
+    *deck.gate.before_configure.lock().unwrap() =
+        Some(Box::new(|| Err(std::io::Error::other("書けない"))));
+    let failed = deck.start(on_codex("k2")).unwrap();
+    assert_eq!(failed.state, SessionState::Failed);
+    assert!(deck.copies.kept.lock().unwrap().is_empty());
+}
+
+/// 起こす前は「起こせなかった」と書いてあり、起こせたら外れる。起こせずに写しを消せなくても、残る。
+#[tokio::test]
+async fn a_copy_is_marked_until_codex_has_started() {
+    let outcomes = |copies: &Copies| -> Vec<Option<Outcome>> {
+        let kept = copies.kept.lock().unwrap();
+        kept.values()
+            .map(|end| end.outcome.map(|(o, _)| o))
+            .collect()
+    };
+    let disk = Disk::new("svc-copy-mark");
+    let deck = disk.open();
+    let (copies, seen) = (deck.copies.clone(), Arc::new(Mutex::new(Vec::new())));
+    let record = seen.clone();
+    *deck.gate.before_configure.lock().unwrap() = Some(Box::new(move || {
+        *record.lock().unwrap() = outcomes(&copies);
+        Ok(())
+    }));
+    deck.codex("k1").await;
+    assert_eq!(*seen.lock().unwrap(), [Some(Outcome::NotStarted)]);
+    assert_eq!(outcomes(&deck.copies), [None]);
+
+    let disk = Disk::new("svc-copy-stuck");
+    let deck = disk.open();
+    deck.copies.stuck.store(true, Ordering::SeqCst);
+    *deck.gate.before_configure.lock().unwrap() =
+        Some(Box::new(|| Err(std::io::Error::other("書けない"))));
+    let failed = deck.start(on_codex("k2")).unwrap();
+    assert_eq!(failed.state, SessionState::Failed);
+    assert_eq!(outcomes(&deck.copies), [Some(Outcome::NotStarted)]);
+}
+
+/// 起こした後に印を外せなければ、動かし続けない。
+#[tokio::test]
+async fn codex_is_not_kept_running_on_a_marked_copy() {
+    let disk = Disk::new("svc-copy-unwritable");
+    let deck = disk.open();
+    deck.copies.unwritable.store(true, Ordering::SeqCst);
+    let id = deck.start(on_codex("k")).unwrap().id;
+    // 終わるように頼んだだけなので、消えるまでは終わらせている途中に見える。
+    deck.until_free(&disk, &id);
+    assert_eq!(deck.session(&id).await.state, SessionState::Failed);
+    let notes = deck.notes(&id).await;
+    assert!(
+        notes.len() == 1 && notes[0].contains("写しの記録を書けない"),
+        "{notes:?}"
+    );
+    let sent = deck.world().sent();
+    assert!(!sent.iter().any(|frame| frame["method"] == "turn/start"));
+}
+
+/// 無視されるものを消している間の片付けは、待たずに次の回にする。
+#[tokio::test]
+async fn tidying_does_not_wait_for_pruning() {
+    let disk = Disk::new("svc-copy-busy");
+    let deck = disk.open();
+    let (id, _) = deck.codex("k").await;
+    deck.copies.low.store(true, Ordering::SeqCst);
+    deck.h.service.watch_codex_disk();
+    deck.until(&id, SessionState::Done).await;
+    let service = deck.h.service.clone();
+    let returned = Arc::new(AtomicBool::new(false));
+    let record = returned.clone();
+    *deck.copies.during_prune.lock().unwrap() = Some(Box::new(move || {
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            service.tidy_codex_copies();
+            done.send(()).ok();
+        });
+        record.store(
+            waited.recv_timeout(Duration::from_secs(5)).is_ok(),
+            Ordering::SeqCst,
+        );
+    }));
+    deck.h.service.prune_codex_copies();
+    assert!(returned.load(Ordering::SeqCst));
+}
+
+/// 空きが 20GB を切ったら、会話を終わらせて、わけを出す。
+#[tokio::test]
+async fn a_full_disk_ends_codex() {
+    let disk = Disk::new("svc-copy-full");
+    let deck = disk.open();
+    let (id, _) = deck.codex("k").await;
+    deck.h.service.watch_codex_disk();
+    assert_eq!(deck.session(&id).await.state, SessionState::Idle);
+    deck.copies.low.store(true, Ordering::SeqCst);
+    deck.h.service.watch_codex_disk();
+    deck.until(&id, SessionState::Done).await;
+    let notes = deck.notes(&id).await;
+    assert!(
+        notes.iter().any(|note| note.contains("ディスクの空き")),
+        "{notes:?}"
+    );
+}
+
+/// 動いている会話と、まだ調べていない会話の写しは消さない。予約のないもの、変更がなかったもの、取り込んでから
+/// 7日たったものは消す。無視されるものは、会話が終わった後に消す。
+#[tokio::test]
+async fn only_finished_copies_are_removed() {
+    let disk = Disk::new("svc-copy-tidy");
+    let deck = disk.open();
+    let (id, _) = deck.codex("k").await;
+    let orphan = SessionId("orphan".into());
+    let copies = &deck.copies;
+    copies
+        .kept
+        .lock()
+        .unwrap()
+        .insert(orphan.clone(), End::default());
+    let kept = || copies.kept.lock().unwrap().contains_key(&id);
+    let set = |outcome| {
+        let mut end = copies.end(&id).unwrap();
+        end.outcome = outcome;
+        copies.set_end(&id, &end).unwrap();
+    };
+
+    deck.h.service.prune_codex_copies();
+    assert_eq!(copies.end(&id).unwrap().ignored, None, "動いている");
+    deck.h.service.tidy_codex_copies();
+    assert!(!copies.kept.lock().unwrap().contains_key(&orphan));
+    assert!(kept(), "動いている");
+
+    deck.h.service.close_session(&id).unwrap();
+    deck.until(&id, SessionState::Done).await;
+    deck.h.service.prune_codex_copies();
+    assert_eq!(copies.end(&id).unwrap().ignored, Some(3));
+    deck.h.service.tidy_codex_copies();
+    assert!(kept(), "まだ調べていない");
+
+    let now = deck.h.clock.now();
+    set(Some((Outcome::Applied, now)));
+    deck.h
+        .clock
+        .0
+        .fetch_add(7 * 24 * 60 * 60 - 1, Ordering::SeqCst);
+    deck.h.service.tidy_codex_copies();
+    assert!(kept(), "7日たっていない");
+    deck.h.clock.0.fetch_add(1, Ordering::SeqCst);
+    deck.h.service.tidy_codex_copies();
+    assert!(!kept());
+}
+
+/// 待機の起動では、片付けない。
+#[tokio::test]
+async fn a_standby_removes_no_copy() {
+    let data = tempfile::tempdir().unwrap();
+    let host: Arc<dyn deck_service::HostObserver> =
+        crate::bot_boots::host("b1", deck_agent::ExecMode::Ready, "deck.service", 1);
+    for standby in [true, false] {
+        let h = harness_in_data_dir_as(data.path(), host.clone(), standby);
+        let copies = Arc::new(Copies::default());
+        let orphan = SessionId("orphan".into());
+        copies.kept.lock().unwrap().insert(orphan, End::default());
+        h.service.enable_codex_workshop(copies.clone());
+        h.service.tidy_codex_copies();
+        h.service.prune_codex_copies();
+        assert_eq!(copies.kept.lock().unwrap().len(), usize::from(standby));
+    }
 }

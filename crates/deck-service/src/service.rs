@@ -57,9 +57,12 @@ mod budget_policy;
 mod clarify;
 mod claude_account;
 mod cloud;
+mod codex_import;
 mod codex_messages;
+mod codex_tidy;
 mod codex_undelivered;
 mod codex_view;
+mod codex_wait;
 mod cost_watch;
 mod costs;
 mod model_suggest;
@@ -75,7 +78,7 @@ pub(crate) use deck_reports::report_deck_issue_tool;
 mod devices;
 mod diff;
 pub use diff::DiffPlaces;
-mod doc_files;
+pub(crate) mod doc_files;
 mod dot_go_ahead;
 pub(crate) use dot_go_ahead::is_dot_go;
 mod dot_questions;
@@ -446,6 +449,8 @@ pub struct Service {
     /// 終わるまでターンを始めさせない（`service/checkpoints.rs`）。`runtime` を持ったまま入れ、
     /// `runtime` を持ったまま見る。ほかのロックを持ったまま取ってよい。
     restoring: Mutex<HashSet<PathBuf>>,
+    /// Codex の変更を取り込んでいる worktree。使い方は `restoring` と同じ（`service/codex_import.rs`）。
+    importing: Mutex<HashSet<PathBuf>>,
     /// クラウド接続。config.json の `cloud_mcp` がなければ空のまま。
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
@@ -573,6 +578,18 @@ pub struct Service {
     approvals: approvals::Approvals,
     /// Codex を始める口（`executor_start.rs`）。入れるまでは、設定がないのと同じ。
     codex: std::sync::OnceLock<crate::CodexPort>,
+    codex_workshop: std::sync::OnceLock<Arc<dyn crate::codex_workshop::CodexWorkshop>>,
+    /// Codex を始めている途中。写しを作る間は `runtime` を持たないので、同時の開始と片付けをこれで止める。
+    /// 鍵の順は、これ → `runtime` → `inner`。
+    codex_starting: Mutex<()>,
+    /// 写しを消している途中（消す列どうしが重ならないように）。中身は、無視されるものを消せなかった会話。
+    codex_tidying: Mutex<std::collections::BTreeSet<SessionId>>,
+    /// Codex の取り込みを待っている会話（`codex_wait.rs`）。
+    codex_waits: Mutex<std::collections::BTreeMap<SessionId, codex_wait::Wait>>,
+    /// `end.json` を読んで書き直す間の鍵（`codex_wait.rs`）。
+    codex_ends: Mutex<()>,
+    /// 期限切れを、まだ利用者に知らせていない会話。
+    codex_untold: Mutex<std::collections::BTreeSet<SessionId>>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
     diff_reads: Arc<tokio::sync::Semaphore>,
     /// 起動して最初の状態にかかった時間を記録に出したか（[`state::Laps`]）。
@@ -1116,6 +1133,7 @@ impl Service {
             diff_places: std::sync::OnceLock::new(),
             checkpoint_writes: Mutex::default(),
             restoring: Mutex::default(),
+            importing: Mutex::default(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
             deck_reports: std::sync::OnceLock::new(),
@@ -1209,6 +1227,12 @@ impl Service {
             first_state_told: AtomicBool::new(false),
             bot: Default::default(),
             standby: deps.standby,
+            codex_workshop: std::sync::OnceLock::new(),
+            codex_starting: Mutex::default(),
+            codex_tidying: Mutex::default(),
+            codex_waits: Mutex::default(),
+            codex_ends: Mutex::default(),
+            codex_untold: Mutex::default(),
             executor_guards: Mutex::default(),
             executors: Mutex::default(),
             codex_turns: Mutex::default(),
@@ -1592,7 +1616,7 @@ impl Service {
         // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
         // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
         crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
-        self.follow_executors(&events);
+        self.follow_executors(&mut events);
         // 許可した保留と同じ操作は、記録する前に通す（#841）。
         let settled = self.settle_held_asks(runtime, &mut events);
         self.record_events(&events);

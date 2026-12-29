@@ -263,6 +263,28 @@ async fn it_does_not_open_while_files_are_being_put_back() {
     gone(&open).await;
 }
 
+/// 見てから開き終わるまでに、書き換えは始まらない。書き換えの印は `runtime` を持って付ける。
+#[tokio::test(flavor = "multi_thread")]
+async fn it_waits_for_whoever_decides_what_uses_the_folder() {
+    let deck = &Deck::new();
+    let real = deck.worktree.path().canonicalize().unwrap();
+    std::thread::scope(|scope| {
+        let runtime = lock(&deck.service.runtime);
+        let tokio = tokio::runtime::Handle::current();
+        let opening = scope.spawn(move || {
+            let _tokio = tokio.enter();
+            deck.try_open(&person()).err()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!opening.is_finished());
+        lock(&deck.service.importing).insert(real);
+        drop(runtime);
+        let refused = opening.join().unwrap().unwrap();
+        assert_eq!(refused.kind, ApiErrorKind::Conflict);
+    });
+    assert_eq!(deck.count(), 0);
+}
+
 /// 除くと決めたフォルダでは、作業セッションがあっても開かない。
 #[tokio::test(flavor = "multi_thread")]
 async fn it_does_not_open_in_an_excluded_folder() {

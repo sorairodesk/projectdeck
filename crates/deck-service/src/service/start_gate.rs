@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 
 use super::bot_control::{held, is_pause_refusal};
 use super::claude_account::{is_account_refusal, limit_refusal_until};
+use super::codex_wait::CODEX_IMPORT_WAIT;
 use super::drain::is_drain_refusal;
 use super::executor_guard::is_guard_refusal;
 use super::project_clones::is_preparing_refusal;
@@ -70,6 +71,7 @@ pub(super) fn wait_of_refusal(message: &str) -> Option<StartWait> {
     let known = [
         (is_drain_refusal(message), StartWait::Update),
         (is_cap_refusal(message), StartWait::ProjectCap),
+        (message == CODEX_IMPORT_WAIT, StartWait::SessionBusy),
         (devices::is_busy_refusal(message), StartWait::Host),
         (
             devices::is_unreachable_refusal(message),

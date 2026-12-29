@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, Dir, FileType, readlinkat, statat};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -156,6 +157,62 @@ pub fn walk(
     Ok(found)
 }
 
+/// [`ignored_in`] の結果。
+pub(super) struct IgnoredIn {
+    /// 道のりと、フォルダか。
+    pub found: Vec<(String, bool)>,
+    /// 途中で当たった上限。
+    pub stopped: Option<NotSeen>,
+}
+
+/// `top` の中の無視されるものを返す。ファイルの中身は読まないので、大きさの上限はない。
+/// 残りの上限に当たったら、そこまでに見つけたものと、当たったわけを返す。
+pub(super) fn ignored_in(
+    top: &Path,
+    limits: &Limits,
+    rules: &IgnoreRules,
+) -> Result<IgnoredIn, NotSeen> {
+    let root = Root::at(top).map_err(|error| NotSeen::Failed(error.to_string()))?;
+    let mut reader = Reader::new(root, limits);
+    let mut found = Vec::new();
+    let mut level = vec![String::new()];
+    let mut stopped = None;
+    while stopped.is_none() && !level.is_empty() {
+        let mut listed = Vec::new();
+        for folder in std::mem::take(&mut level) {
+            match reader.list(&folder, &mut listed, &mut Vec::new()) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) if folder.is_empty() => {
+                    return Err(NotSeen::Failed(error.to_string()));
+                }
+                // 開けないフォルダの中は、消さない。
+                Ok(Err(_)) => {}
+                Err(why) => {
+                    stopped = Some(why);
+                    break;
+                }
+            }
+        }
+        // 途中で止まった段も、名前ごとに決まるので、挙げた分は聞ける。
+        let ignored = match rules.ignored(&listed, reader.until) {
+            Ok(ignored) => ignored,
+            Err(NotSeen::TooSlow) => {
+                stopped = Some(NotSeen::TooSlow);
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        for Listed { path, folder } in listed {
+            if ignored.contains(&path) {
+                found.push((path, folder));
+            } else if folder {
+                level.push(path);
+            }
+        }
+    }
+    Ok(IgnoredIn { found, stopped })
+}
+
 /// 一覧にあった名前1つ。まだ中は見ていない。
 pub(super) struct Listed {
     pub path: String,
@@ -168,7 +225,7 @@ fn is_dir(dir: &OwnedFd, name: &str) -> bool {
 }
 
 /// 上限を数えながら読む。
-pub(super) struct Reader {
+pub(crate) struct Reader {
     root: Root,
     limits: Limits,
     until: Instant,
@@ -178,7 +235,7 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub(super) fn new(root: Root, limits: &Limits) -> Self {
+    pub(crate) fn new(root: Root, limits: &Limits) -> Self {
         Self {
             root,
             limits: limits.clone(),
@@ -250,7 +307,7 @@ impl Reader {
     }
 
     /// 一番上からの道のり1つを見る。フォルダなら `None`。
-    pub(super) fn at(&mut self, path: &str, tee: Tee<'_>) -> Result<Option<Kind>, NotSeen> {
+    pub(crate) fn at(&mut self, path: &str, tee: Tee<'_>) -> Result<Option<Kind>, NotSeen> {
         self.in_time()?;
         let mut folders: Vec<&str> = path.split('/').collect();
         let name = folders.pop().unwrap_or_default();
@@ -258,6 +315,27 @@ impl Reader {
             Ok(dir) => self.look(&dir, name, path, tee),
             Err(_) => Ok(Some(Kind::Unreadable)),
         }
+    }
+
+    /// [`Reader::at`] と同じ。なければ `None`、フォルダなら [`Kind::Unreadable`]。
+    pub(crate) fn present(&mut self, path: &str) -> Result<Option<Kind>, NotSeen> {
+        let mut folders: Vec<&str> = path.split('/').collect();
+        let name = folders.pop().unwrap_or_default();
+        let missing = match self.root.folder(&folders) {
+            Ok(dir) => matches!(
+                statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            ),
+            // 途中がリンクかファイルなら、ここには入らない。
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        if missing {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.at(path, &mut |_, _| Ok(()))?
+                .unwrap_or(Kind::Unreadable),
+        ))
     }
 
     fn count(&mut self) -> Result<(), NotSeen> {

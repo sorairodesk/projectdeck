@@ -1098,6 +1098,10 @@ impl Service {
                 if self.codex_at_work(&state, &track.id, &work) {
                     return Err(conflict(CODEX_AT_WORK));
                 }
+                let targets = [BindingTarget::Work(work.clone())];
+                if let Some(refusal) = self.import_refusal(&state, &targets) {
+                    return Err(conflict(refusal));
+                }
                 let clarified = args
                     .clarify
                     .map(|clarify| {

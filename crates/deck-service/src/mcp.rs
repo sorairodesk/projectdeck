@@ -874,6 +874,7 @@ pub(crate) fn duet_call(
             let mut summary = state_summary(service.snapshot()?, &all, &options);
             service.mark_waiting_tracks(&mut summary);
             service.mark_stuck_codex(&mut summary);
+            service.mark_codex_waits(&mut summary);
             add_overview(service, &mut summary, &all, &options)?;
             if options.wants("hosts") {
                 summary["hosts"] = hosts_summary(service, &options)?;
@@ -1034,6 +1035,7 @@ fn call(
             let mut summary = state_summary(service.snapshot()?, &in_scope, &options);
             service.mark_waiting_tracks(&mut summary);
             service.mark_stuck_codex(&mut summary);
+            service.mark_codex_waits(&mut summary);
             add_overview(service, &mut summary, &in_scope, &options)?;
             if options.wants("ideas") {
                 let in_scope = |p: &ProjectId| in_scope(p) && options.project_matches(p);

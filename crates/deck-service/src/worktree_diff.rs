@@ -68,11 +68,11 @@ const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// stderr を読む量の上限（記録に残す分）。
 const MAX_STDERR_BYTES: u64 = 16 * 1024;
 /// 追跡していないファイル1つを読む量の上限。超えたファイルは頭だけを出す。
-const MAX_UNTRACKED_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_UNTRACKED_BYTES: u64 = 512 * 1024;
 /// フィルターの名前を探す属性のファイルを読む量の上限。
 const MAX_ATTRIBUTES_BYTES: u64 = 64 * 1024;
 /// バイナリかどうかを見る頭の大きさ（git と同じ）。
-const BINARY_PROBE_BYTES: usize = 8_000;
+pub(crate) const BINARY_PROBE_BYTES: usize = 8_000;
 /// 1行ごとに、本文のほかに応答で増える大きさ（JSON の枠・種類・行番号）の見積もり。
 const LINE_OVERHEAD: usize = 48;
 /// 空の tree（SHA-1 と SHA-256）。git は オブジェクトが無くても知っている。
@@ -469,7 +469,7 @@ fn complete_lines(out: &[u8], cut: bool) -> &[u8] {
 }
 
 /// 残りの量。
-struct Budget {
+pub(crate) struct Budget {
     limits: Limits,
     files: u32,
     lines: u32,
@@ -477,11 +477,11 @@ struct Budget {
     omitted_files: u32,
     truncated: bool,
     /// 全体の行の数か大きさの上限に達した。これより後のファイルは行を出さない。
-    exhausted: bool,
+    pub(crate) exhausted: bool,
 }
 
 impl Budget {
-    fn new(limits: Limits) -> Self {
+    pub(crate) fn new(limits: Limits) -> Self {
         Self {
             limits,
             files: 0,
@@ -559,7 +559,7 @@ impl Building {
 }
 
 /// `git diff` の出力（unified の形）を、ファイル・まとまり・行に分ける。
-fn parse(out: &[u8], budget: &mut Budget) -> Vec<DiffFile> {
+pub(crate) fn parse(out: &[u8], budget: &mut Budget) -> Vec<DiffFile> {
     let mut files = Vec::new();
     let mut current: Option<Building> = None;
     let finish = |current: Option<Building>, files: &mut Vec<DiffFile>| {

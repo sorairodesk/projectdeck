@@ -1551,6 +1551,10 @@ impl Service {
             s.provider == Provider::Codex && (super::is_ended(s.state) || is_leaving(s))
         };
         let go_on = match found.is_some_and(over) {
+            true if self.may_await_import(session) => {
+                "この会話の続きはできません。Codex の変更があれば、利用者が差分を見ます。始め直すのは待ってください。\
+                 会話を読むときは"
+            }
             true => {
                 "この会話の続きはできません。続けるなら、新しく始めてください。会話を読むときは"
             }
