@@ -1433,8 +1433,8 @@ impl Service {
                 let key = (super::conflicts::repo_name(config), pr.number);
                 let refused = lock(&queue.ready_refused)
                     .get(&key)
-                    .filter(|(head, ..)| *head == pr.head_sha)
-                    .map(|(_, retry, why)| (*retry, why.clone()));
+                    .filter(|refused| refused.head == pr.head_sha)
+                    .map(|refused| (refused.retry, refused.why.clone()));
                 if let Some((retry, why)) = &refused
                     && !retry.may_ask(now)
                 {
@@ -1463,7 +1463,11 @@ impl Service {
                             let retry = super::withdraw::Retry::refused(before, now);
                             let why = crate::redact::redacted_note(&error.to_string());
                             let why: String = why.chars().take(200).collect();
-                            let value = (pr.head_sha.clone(), retry, why.clone());
+                            let value = super::ReadyRefused {
+                                head: pr.head_sha.clone(),
+                                retry,
+                                why: why.clone(),
+                            };
                             lock(&queue.ready_refused).insert(key, value);
                             return self.note_ready_refused(&mut review, retry, &why, now);
                         }
