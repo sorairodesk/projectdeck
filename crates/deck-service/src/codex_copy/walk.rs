@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, Dir, FileType, readlinkat, statat};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -224,7 +225,7 @@ fn is_dir(dir: &OwnedFd, name: &str) -> bool {
 }
 
 /// 上限を数えながら読む。
-pub(super) struct Reader {
+pub(crate) struct Reader {
     root: Root,
     limits: Limits,
     until: Instant,
@@ -234,7 +235,7 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub(super) fn new(root: Root, limits: &Limits) -> Self {
+    pub(crate) fn new(root: Root, limits: &Limits) -> Self {
         Self {
             root,
             limits: limits.clone(),
@@ -306,7 +307,7 @@ impl Reader {
     }
 
     /// 一番上からの道のり1つを見る。フォルダなら `None`。
-    pub(super) fn at(&mut self, path: &str, tee: Tee<'_>) -> Result<Option<Kind>, NotSeen> {
+    pub(crate) fn at(&mut self, path: &str, tee: Tee<'_>) -> Result<Option<Kind>, NotSeen> {
         self.in_time()?;
         let mut folders: Vec<&str> = path.split('/').collect();
         let name = folders.pop().unwrap_or_default();
@@ -314,6 +315,27 @@ impl Reader {
             Ok(dir) => self.look(&dir, name, path, tee),
             Err(_) => Ok(Some(Kind::Unreadable)),
         }
+    }
+
+    /// [`Reader::at`] と同じ。なければ `None`、フォルダなら [`Kind::Unreadable`]。
+    pub(crate) fn present(&mut self, path: &str) -> Result<Option<Kind>, NotSeen> {
+        let mut folders: Vec<&str> = path.split('/').collect();
+        let name = folders.pop().unwrap_or_default();
+        let missing = match self.root.folder(&folders) {
+            Ok(dir) => matches!(
+                statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            ),
+            // 途中がリンクかファイルなら、ここには入らない。
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        if missing {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.at(path, &mut |_, _| Ok(()))?
+                .unwrap_or(Kind::Unreadable),
+        ))
     }
 
     fn count(&mut self) -> Result<(), NotSeen> {
