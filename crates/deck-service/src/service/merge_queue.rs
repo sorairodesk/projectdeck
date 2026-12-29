@@ -177,7 +177,7 @@ pub struct MergeQueue {
     /// 覚え（[`withdraw`]）。
     released: Mutex<HashMap<(String, u32), (String, withdraw::Retry)>>,
     /// Ready にするのを断られた PR（リポジトリと番号）の、head と頼み直す間隔の覚え（#2208）。
-    ready_refused: Mutex<HashMap<(String, u32), (String, withdraw::Retry)>>,
+    ready_refused: Mutex<HashMap<(String, u32), (String, withdraw::Retry, String)>>,
     /// 独立レビューが終わらずに止まっている PR の一覧（[`stuck`]）。
     stuck: Mutex<stuck::StuckLists>,
     /// Track を Todo に上げれば読み始める PR の一覧（[`adoption`]）。

@@ -2630,6 +2630,88 @@ fn a_refused_ready_is_asked_less_often_and_does_not_hold_other_prs() {
 }
 
 #[test]
+fn a_refused_ready_is_shown_on_the_card_until_it_goes_through() {
+    let h = reviewing(true);
+    lock(&h.service.attention_digest).set_read_offset(at(0), 9 * 3600);
+    h.open_pr(1);
+    h.label(1, &["hold"]);
+    {
+        let mut repo = h.github.repo.lock().unwrap();
+        repo.prs.get_mut(&1).unwrap().state = PrState::Draft;
+        repo.ready_error = Some(SourceError::Refused("API rate limit exceeded".into()));
+    }
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.tick();
+    assert!(h.review(1).judgment.unwrap().contains("hold"));
+
+    // 次に頼むのは4分後。時刻はサービスの PC の時間帯で出す。
+    let next_time = || {
+        let next = h.clock.now().unix_secs() + super::withdraw::refused_wait(1) + 9 * 3600;
+        at(next).to_string()[11..16].to_string()
+    };
+    let refused_at_next_time = |time: &str| {
+        let review = h.review(1);
+        assert_eq!(review.state, PrReviewState::Judging);
+        assert_eq!(review.judgment, None);
+        let message = review.message.unwrap();
+        assert!(
+            message.starts_with("Ready にするのを断られた（"),
+            "{message}"
+        );
+        assert!(message.contains("API rate limit exceeded"), "{message}");
+        let end = format!("。{time} ごろにもう一度頼む");
+        assert!(message.ends_with(&end), "{message}");
+    };
+    h.label(1, &[]);
+    h.tick();
+    let time = next_time();
+    refused_at_next_time(&time);
+
+    // 頼み直しを待つ間に `hold` を付けて外しても、`hold` のわけは残らない。
+    h.label(1, &["hold"]);
+    h.tick();
+    assert!(h.review(1).judgment.unwrap().contains("hold"));
+    h.label(1, &[]);
+    h.tick();
+    refused_at_next_time(&time);
+    assert_eq!(h.writes().iter().filter(|w| *w == "ready #1").count(), 1);
+
+    // Ready にできたら消える。
+    h.github.repo.lock().unwrap().ready_error = None;
+    h.wait(super::withdraw::refused_wait(1));
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    assert_eq!(review.message.as_deref(), Some("キューに入れた"));
+}
+
+#[test]
+fn a_refused_ready_is_cleared_when_someone_else_makes_the_pr_ready() {
+    let h = reviewing(true);
+    h.open_pr(1);
+    {
+        let mut repo = h.github.repo.lock().unwrap();
+        repo.prs.get_mut(&1).unwrap().state = PrState::Draft;
+        repo.ready_error = Some(SourceError::Refused("権限がない".into()));
+    }
+    h.tick();
+    h.wait(review::DRAFT_QUIET_SECS);
+    h.tick();
+    let message = h.review(1).message.unwrap();
+    assert!(
+        message.starts_with("Ready にするのを断られた（"),
+        "{message}"
+    );
+
+    h.github.repo.lock().unwrap().prs.get_mut(&1).unwrap().state = PrState::Open;
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    assert_eq!(review.message.as_deref(), Some("キューに入れた"));
+}
+
+#[test]
 fn mark_ready_is_not_sent_to_a_protected_repo() {
     let h = reviewing(true);
     h.open_pr(1);

@@ -56,6 +56,12 @@ pub(crate) const DRAFT_QUIET_SECS: i64 = 30 * 60;
 pub(crate) const FORK_REASON: &str =
     "fork からの PR は自動では読まない。人が中身を確かめて GitHub で merge してください";
 
+/// レビューを通して、キューに入れるかを決めている件の文。
+const PASSED_MESSAGE: &str = "レビューを通した。決まりでキューに入れるかを確かめている";
+
+/// Ready にするのを断られている件の文の頭。
+const READY_REFUSED: &str = "Ready にするのを断られた";
+
 /// レビューの記録で、2人目の指摘が始まる印。
 pub(crate) const SECOND_FINDINGS: &str = "［別の目の指摘］";
 
@@ -1276,7 +1282,7 @@ impl Service {
                     review.state = PrReviewState::Judging;
                     review.message = Some(
                         match self.bot_repo_writable(&config.repo) {
-                            true => "レビューを通した。決まりでキューに入れるかを確かめている",
+                            true => PASSED_MESSAGE,
                             false => {
                                 "レビューを通した。停止中なので、再開後にキューに入れるかを決める"
                             }
@@ -1377,6 +1383,14 @@ impl Service {
             return Ok(());
         }
         drop(state);
+        // 断られたあと、人か作業セッションが Ready にした。断られた文は残さない。
+        let refused_before = review
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with(READY_REFUSED));
+        if pr.state != PrState::Draft && refused_before {
+            self.note_judging(&mut review, PASSED_MESSAGE.into(), now)?;
+        }
         // `mark_ready` と `auto_add` の外部発行の直前にも再照合する。`mark_ready` 待ちの間に停止されたら、
         // 返答の再照合だけで `auto_add` へ進まない。
         self.bot_boundary("before_ready");
@@ -1417,13 +1431,17 @@ impl Service {
                 // 断られている間（GitHub の利用制限、権限がない）は、見直しのたびに頼み直さず、間隔を延ばす。
                 // ほかの PR は、そのあいだも進める。
                 let key = (super::conflicts::repo_name(config), pr.number);
-                let before = lock(&queue.ready_refused)
+                let refused = lock(&queue.ready_refused)
                     .get(&key)
-                    .filter(|(head, _)| *head == pr.head_sha)
-                    .map(|(_, retry)| *retry);
-                if before.is_some_and(|retry| !retry.may_ask(now)) {
-                    return Ok(());
+                    .filter(|(head, ..)| *head == pr.head_sha)
+                    .map(|(_, retry, why)| (*retry, why.clone()));
+                if let Some((retry, why)) = &refused
+                    && !retry.may_ask(now)
+                {
+                    // 待つ間に `hold` などで見送って外れたあとも、古いわけを残さない。
+                    return self.note_ready_refused(&mut review, *retry, why, now);
                 }
+                let before = refused.map(|(retry, _)| retry);
                 let Ok(ticket) = self.bot_issue_begin(&target) else {
                     return Ok(());
                 };
@@ -1432,6 +1450,8 @@ impl Service {
                         lock(&queue.ready_refused).remove(&key);
                         self.bot_issue_finish(&ticket, super::bot_control::IssueResult::Applied);
                         self.bot_issue_settle(&ticket);
+                        // このあと停止などで抜けても、断られた文は残さない。
+                        self.note_judging(&mut review, PASSED_MESSAGE.into(), now)?;
                     }
                     Err(error) => {
                         self.bot_issue_finish(&ticket, super::bot_control::IssueResult::of(&error));
@@ -1441,8 +1461,11 @@ impl Service {
                                 key.0, key.1
                             );
                             let retry = super::withdraw::Retry::refused(before, now);
-                            lock(&queue.ready_refused).insert(key, (pr.head_sha.clone(), retry));
-                            return Ok(());
+                            let why = crate::redact::redacted_note(&error.to_string());
+                            let why: String = why.chars().take(200).collect();
+                            let value = (pr.head_sha.clone(), retry, why.clone());
+                            lock(&queue.ready_refused).insert(key, value);
+                            return self.note_ready_refused(&mut review, retry, &why, now);
                         }
                         return Err(error.into());
                     }
@@ -1476,6 +1499,44 @@ impl Service {
                 self.save_review(&review)?;
             }
         }
+        Ok(())
+    }
+
+    /// Ready にするのを断られたわけと、次に頼む時刻を記録に書く（カードに出る）。
+    fn note_ready_refused(
+        &self,
+        review: &mut PrReview,
+        retry: super::withdraw::Retry,
+        why: &str,
+        now: Timestamp,
+    ) -> Result<(), QueueError> {
+        let next = retry.next_ask().unwrap_or(now);
+        let offset = i64::from(self.last_utc_offset());
+        let local = Timestamp::from_unix_secs(next.unix_secs() + offset).unwrap_or(next);
+        let text = local.to_string();
+        let time = text.get(11..16).unwrap_or(&text);
+        let message = format!("{READY_REFUSED}（{why}）。{time} ごろにもう一度頼む");
+        self.note_judging(review, message, now)
+    }
+
+    /// 件を「判断中」にして `message` を書く。前の見送りの理由は消す。変わらなければ書かない。
+    fn note_judging(
+        &self,
+        review: &mut PrReview,
+        message: String,
+        now: Timestamp,
+    ) -> Result<(), QueueError> {
+        if review.state == PrReviewState::Judging
+            && review.judgment.is_none()
+            && review.message.as_deref() == Some(&message)
+        {
+            return Ok(());
+        }
+        review.state = PrReviewState::Judging;
+        review.judgment = None;
+        review.message = Some(message);
+        review.updated_at = now;
+        self.save_review(review)?;
         Ok(())
     }
 
