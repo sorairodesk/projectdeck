@@ -23,7 +23,6 @@ use super::bot_control::ToolTarget;
 use super::bot_send::BotSent;
 use super::charter::Verdict;
 use super::claude_account::UsageSeat;
-use super::codex_wait::CODEX_IMPORT_WAIT;
 use super::decision_packs::DecidedBy;
 use super::deck_reports::similar;
 use super::quoted::{one_line, quoted};
@@ -1100,8 +1099,8 @@ impl Service {
                     return Err(conflict(CODEX_AT_WORK));
                 }
                 let targets = [BindingTarget::Work(work.clone())];
-                if self.targets_await_import(&state, &targets) {
-                    return Err(conflict(CODEX_IMPORT_WAIT));
+                if let Some(refusal) = self.import_refusal(&state, &targets) {
+                    return Err(conflict(refusal));
                 }
                 let clarified = args
                     .clarify

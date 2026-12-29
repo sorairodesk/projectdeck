@@ -171,6 +171,8 @@ fn a_plan_left_behind_by_a_drop_is_not_resumed() {
     desk.service.recover_codex_imports();
     assert_eq!(desk.outcome(), Some(Outcome::Discarded));
     assert_eq!(desk.text(), "1\n");
+    let record = desk.place.copies.record(&desk.id).unwrap();
+    assert!(!record.join("plan.json").exists());
 }
 
 #[test]
@@ -192,8 +194,13 @@ fn a_track_is_quiet_only_while_nothing_else_needs_watching() {
     let failed = session("f", Provider::ClaudeCode, SessionState::Failed, 1);
     let later = session("l", Provider::ClaudeCode, SessionState::Done, 3);
     let waiting = [codex.id.clone()];
-    assert!(only_waits_for_import(&[&done, &codex], &waiting));
-    assert!(!only_waits_for_import(&[&failed, &codex], &waiting));
-    assert!(!only_waits_for_import(&[&codex, &later], &waiting));
-    assert!(!only_waits_for_import(&[&done], &waiting));
+    let quiet = |work: &[&AgentSession]| only_waits_for_import(work, &waiting, |_| false);
+    assert!(quiet(&[&done, &codex]));
+    assert!(!quiet(&[&failed, &codex]));
+    assert!(!quiet(&[&codex, &later]));
+    assert!(!quiet(&[&done]));
+    // Codex より前に止まった会話は、見張らない。
+    assert!(only_waits_for_import(&[&failed, &codex], &waiting, |_| {
+        true
+    }));
 }

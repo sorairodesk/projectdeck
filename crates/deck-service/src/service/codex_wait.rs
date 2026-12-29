@@ -28,7 +28,10 @@ use serde_json::{Value, json};
 
 use super::checkpoints::uses_dir;
 use super::dot_writes::same_repo;
+use super::executor_guard::GUARDED;
+use super::moved::MovedMemo;
 use super::{Service, conflict, internal, lock, tracks};
+use crate::codex_copy::CodexCopies;
 use crate::codex_import::{self, Import, Look, State};
 use crate::codex_workshop::{CodexWorkshop, End, Outcome, Waiting};
 
@@ -54,16 +57,29 @@ pub(super) struct Wait {
 }
 
 /// 作業の会話が、取り込み待ちの Codex のほかに、見張るものを持たないか：最後に始めたものが取り込み待ちで、
-/// ほかの会話は Codex か、正常に終わったもの。
-fn only_waits_for_import(work: &[&AgentSession], waiting: &[SessionId]) -> bool {
+/// ほかの会話は Codex か、正常に終わったものか、その Codex より前に止まったもの（`stopped_before`）。
+fn only_waits_for_import(
+    work: &[&AgentSession],
+    waiting: &[SessionId],
+    mut stopped_before: impl FnMut(&AgentSession) -> bool,
+) -> bool {
     let last = work.iter().max_by_key(|s| (s.started_at, &s.id));
-    let quiet = |s: &&AgentSession| s.provider == Provider::Codex || s.state == SessionState::Done;
+    let quiet = |s: &&AgentSession| {
+        s.provider == Provider::Codex || s.state == SessionState::Done || stopped_before(s)
+    };
     last.is_some_and(|last| waiting.contains(&last.id)) && work.iter().all(quiet)
 }
 
 /// 取り込みを、もう待たないと決まっているか（終わり方があるか、読めないまま捨てた）。
 fn import_closed(workshop: &dyn CodexWorkshop, id: &SessionId) -> bool {
     workshop.is_dropped(id) || workshop.end(id).is_ok_and(|end| end.outcome.is_some())
+}
+
+/// 書き終えていない取り込みの計画と、仮のファイルを消す。
+fn abandon_plan(copies: &CodexCopies, id: &SessionId) {
+    if let Err(error) = codex_import::abandon(copies, id) {
+        eprintln!("deck-service: {id} の取り込みの計画を消せない: {error}");
+    }
 }
 
 /// 会話が紐づく作業。
@@ -73,6 +89,15 @@ fn works_of<'a>(state: &'a StoredState, id: &'a SessionId) -> impl Iterator<Item
         BindingTarget::Work(work) => Some(work),
         _ => None,
     })
+}
+
+/// 2つの会話が、別の Issue のものか。紐づく Issue のない会話は、別とは言わない。
+fn on_other_issues(state: &StoredState, one: &SessionId, other: &SessionId) -> bool {
+    let mut own = works_of(state, one).peekable();
+    let shared = |a: &WorkRef| {
+        works_of(state, other).any(|b| a.issue.0 == b.issue.0 && same_repo(&a.repo, &b.repo))
+    };
+    own.peek().is_some() && !own.any(shared)
 }
 
 /// Track がつないでいる Issue の番号とリポジトリ。
@@ -118,6 +143,32 @@ impl Service {
         ids.sort();
         ids.dedup();
         ids
+    }
+
+    /// 印の付いた会話と、今の起動の終わる途中の Codex。前の起動の守りだけのものは入らない（期限がないので）。
+    fn codex_marked_or_ending(&self) -> Vec<SessionId> {
+        // [`Self::codex_to_import`] と同じく、印の付く前のものを先に読む。
+        let mut ids = self.ending_codex();
+        ids.retain(|id| self.may_await_import(id));
+        ids.extend(self.waiting_ids());
+        ids
+    }
+
+    /// bot と Deck の自動の開始への断り。取り込み待ちでなければ `None`。
+    pub(super) fn import_refusal(
+        &self,
+        state: &StoredState,
+        targets: &[BindingTarget],
+    ) -> Option<&'static str> {
+        if !self.targets_await_import(state, targets) {
+            return None;
+        }
+        let known = self.codex_marked_or_ending();
+        // 前の起動の守りだけなら、7日の期限も捨てる操作もないので、そう言わない。
+        Some(match self.works_among(state, &known, targets) {
+            true => CODEX_IMPORT_WAIT,
+            false => GUARDED,
+        })
     }
 
     /// 取り込みを、もう待たないと決まっている会話か。
@@ -173,23 +224,34 @@ impl Service {
 
     /// 取り込み待ちの作業を持つ Track。
     pub(super) fn tracks_awaiting_import(&self, state: &StoredState) -> BTreeSet<TrackId> {
-        let waiting = self.codex_to_import();
+        self.tracks_among(state, &self.codex_to_import())
+    }
+
+    /// 取り込み待ちの Codex を持つ Track。前の起動の守りだけのものは入らない。止まりの知らせの文が使う。
+    pub(super) fn tracks_with_import(&self, state: &StoredState) -> BTreeSet<TrackId> {
+        self.tracks_among(state, &self.codex_marked_or_ending())
+    }
+
+    fn tracks_among(&self, state: &StoredState, waiting: &[SessionId]) -> BTreeSet<TrackId> {
         if waiting.is_empty() {
             return BTreeSet::new();
         }
         let waits = |id: &&TrackId| {
-            self.works_among(state, &waiting, &[BindingTarget::Track((*id).clone())])
+            self.works_among(state, waiting, &[BindingTarget::Track((*id).clone())])
         };
         let ids = state.tracks.iter().map(|track| &track.id);
         ids.filter(waits).cloned().collect()
     }
 
-    /// 止まりの見張りから外す Track。ほかの会話が失敗したか止まったものは、外さない。
+    /// 止まりの見張りから外す Track。取り込み待ちの Codex が始まった後に動いて失敗したか止まった会話と、別の
+    /// Issue の会話があれば、外さない。
     pub(super) fn tracks_quiet_for_import(&self, state: &StoredState) -> BTreeSet<TrackId> {
-        let waiting = self.codex_to_import();
+        let waiting = self.codex_marked_or_ending();
         if waiting.is_empty() {
             return BTreeSet::new();
         }
+        let mut memo = MovedMemo::default();
+        let mut moved = memo.round();
         let quiet = |track: &&deck_api::Track| {
             let ids = tracks::track_session_ids(track, &state.bindings);
             let work: Vec<_> = state
@@ -197,7 +259,16 @@ impl Service {
                 .iter()
                 .filter(|s| ids.contains(&s.id) && s.role == Some(SessionRole::Work))
                 .collect();
-            only_waits_for_import(&work, &waiting)
+            let codex: Vec<_> = work.iter().filter(|s| waiting.contains(&s.id)).collect();
+            only_waits_for_import(&work, &waiting, |session| {
+                let at = moved.get(lock(&self.inner).store.as_ref(), &session.id);
+                at.is_some_and(|at| {
+                    codex.iter().any(|codex| {
+                        codex.started_at.is_some_and(|started| at <= started)
+                            && !on_other_issues(state, &session.id, &codex.id)
+                    })
+                })
+            })
         };
         let quiet = state.tracks.iter().filter(quiet);
         quiet.map(|track| track.id.clone()).collect()
@@ -551,6 +622,12 @@ impl Service {
         let Some(copies) = workshop.copies() else {
             return;
         };
+        // 終わり方を残した後、計画を消す前に落ちたもの。続けずに、仮のファイルごと消す。
+        for (id, _) in codex_import::unfinished(copies).unwrap_or_default() {
+            if self.codex_import_closed(&id) {
+                abandon_plan(copies, &id);
+            }
+        }
         self.mark_unfinished_codex_imports(copies);
         for (id, import) in self.resume_codex_imports(copies) {
             let why = match import {
@@ -648,10 +725,8 @@ impl Service {
             self.release_wait(id);
         }
         // 書いている途中の計画が残ると、次の起動が続けてしまう。
-        if let Some(copies) = workshop.copies()
-            && let Err(error) = codex_import::abandon(copies, id)
-        {
-            eprintln!("deck-service: {id} の取り込みの計画を消せない: {error}");
+        if let Some(copies) = workshop.copies() {
+            abandon_plan(copies, id);
         }
         Ok(())
     }

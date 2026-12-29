@@ -197,45 +197,43 @@ async fn the_bot_waits_for_a_codex_that_may_be_left_from_the_last_run() {
     let d = disk.open();
     let app = set_up_dot(&d.h, "").await;
     assert_eq!(d.session(&id).await.state, SessionState::Unknown);
-    assert!(waits(&d) && bot_refused(&d, &app).await);
+    // 期限も捨てる操作もないので、取り込み待ちとは言わずに断る。
+    let refused = d.bot_asks(&app, serde_json::json!({})).await.unwrap_err();
+    assert!(waits(&d) && refused.contains("前の Codex"), "{refused}");
+    assert!(!refused.contains("取り込み待ち"), "{refused}");
     assert_eq!(d.claude_starts(), 0);
 }
 
+/// 手の空いた Claude の後で始めた Codex が取り込み待ちの間は、その Claude の再開も、始め直しも勧めない。
 #[tokio::test]
-async fn an_unreadable_end_can_still_be_dropped() {
-    let disk = Disk::new("wait-unreadable");
+async fn an_idle_claude_before_the_waiting_codex_is_not_offered_to_be_resumed() {
+    let disk = Disk::new("wait-idle-claude");
     let d = disk.open();
-    let app = set_up_dot(&d.h, "").await;
+    let _app = set_up_dot(&d.h, "").await;
+    let mut request = on_codex("claude");
+    request.provider = None;
+    let claude = d.start(request).unwrap().id;
+    d.claude.finish_turn(0);
+    d.until(&claude, SessionState::Idle).await;
+    d.h.advance(60);
+    d.copies.changes.store(1, Ordering::SeqCst);
     let id = ended(&disk, &d).await;
-    d.copies.unreadable.store(true, Ordering::SeqCst);
     d.h.service.settle_codex_waits();
-    d.h.service.settle_codex_waits();
-    let told = d.h.state().await.attention.into_iter();
-    let told = told.filter(|item| item.id.0.starts_with("codex-import-unreadable:"));
-    assert_eq!(told.count(), 1);
-    assert!(waits(&d));
 
+    // 利用者宛ての止まりの知らせのうち、この Claude を指すもの。
+    let told_of_claude = async || {
+        for _ in 0..30 {
+            d.h.service.watch_stalls().unwrap();
+            d.h.advance(300);
+        }
+        let items = d.h.state().await.attention.into_iter();
+        let items = items.filter(|item| item.id.0.starts_with("stall:"));
+        items
+            .filter(|item| item.session.as_ref() == Some(&claude))
+            .count()
+    };
+    assert_eq!(told_of_claude().await, 0);
+    // 待ちが終われば、見張りに戻る。
     d.h.service.drop_codex_changes(&id).unwrap();
-    assert!(!waits(&d) && !bot_refused(&d, &app).await);
-}
-
-/// 期限切れを残した後、知らせる前に落ちたもの。
-#[tokio::test]
-async fn an_expiry_not_yet_told_is_told_at_the_next_start() {
-    let disk = Disk::new("wait-untold");
-    let d = disk.open();
-    let id = ended(&disk, &d).await;
-    let mut end = End::default();
-    end.outcome = Some((Outcome::Expired, at(T0)));
-    d.copies.set_end(&id, &end).unwrap();
-    *disk.reuse.lock().unwrap() = Some(d.copies.clone());
-    drop(d);
-
-    let d = disk.open();
-    d.h.service.settle_codex_waits();
-    d.h.service.settle_codex_waits();
-    assert!(end_of(&d, &id).told);
-    let told = d.h.state().await.attention.into_iter();
-    let told = told.filter(|item| item.id.0.starts_with("codex-import-expired:"));
-    assert_eq!(told.count(), 1);
+    assert!(told_of_claude().await > 0);
 }

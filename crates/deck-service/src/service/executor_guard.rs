@@ -352,10 +352,15 @@ impl Service {
     pub(super) fn unreleased_codex(&self) -> Vec<SessionId> {
         let guards = lock(&self.executor_guards).clone();
         let mut ids: Vec<_> = guards.into_iter().map(|guard| guard.session).collect();
+        ids.extend(self.ending_codex());
+        ids
+    }
+
+    /// 今の起動の、終わる途中の Codex。
+    pub(super) fn ending_codex(&self) -> Vec<SessionId> {
         let executors = lock(&self.executors);
         let leaving = executors.iter().filter(|held| held.phase != Phase::Running);
-        ids.extend(leaving.map(|held| held.binding.session.clone()));
-        ids
+        leaving.map(|held| held.binding.session.clone()).collect()
     }
 
     /// 終わる途中の Codex があるか。
