@@ -328,6 +328,7 @@ impl Service {
             next.state = pr.state;
             next.head_sha = pr.head_sha.clone();
             next.ci = pr.ci;
+            next.ci_note = pr.ci_note.clone();
             if &next != stored {
                 let mut work = work.clone();
                 work.pr = Some(next);
@@ -369,6 +370,7 @@ mod tests {
             state,
             head_sha: Some(head.into()),
             ci,
+            ci_note: None,
             origin: None,
         }
     }

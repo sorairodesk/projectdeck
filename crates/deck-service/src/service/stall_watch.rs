@@ -123,10 +123,10 @@ use std::path::{Path, PathBuf};
 
 use deck_api::{
     AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
-    AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, Freshness,
-    GitHubItem, IssueNumber, Ownership, PrRef, PrReviewState, PrState, ProjectId, ProjectSummary,
-    Provider, SessionId, SessionRole, SessionState, StartWait, TimeoutDefault, Timestamp, Track,
-    TrackId, TrackItem, WorkRef,
+    AttentionResolved, AttentionStatus, BindingTarget, CiNoteKind, CiState, Column, DeckEvent,
+    Freshness, GitHubItem, IssueNumber, Ownership, PrRef, PrReviewState, PrState, ProjectId,
+    ProjectSummary, Provider, SessionId, SessionRole, SessionState, StartWait, TimeoutDefault,
+    Timestamp, Track, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 
@@ -1327,8 +1327,14 @@ impl StallWatch {
                 match pr.ci {
                     _ if waits.is_some() => {}
                     Some(CiState::Passed) => {}
-                    // 同じ head の CI の走り直し。時計は止めず、解けたことにもしない。
-                    Some(CiState::Pending) if self.file.green.contains_key(&green_key) => {
+                    // 同じ head の CI の走り直しか、読めなかっただけ。時計は止めず、解けたことにもしない。
+                    ci if (ci == Some(CiState::Pending)
+                        || pr
+                            .ci_note
+                            .as_ref()
+                            .is_some_and(|note| note.kind == CiNoteKind::Unreadable))
+                        && self.file.green.contains_key(&green_key) =>
+                    {
                         seen.insert(green_key);
                         plan.held.push((track.project.clone(), StallKind::Pr, key));
                         continue;
@@ -2814,6 +2820,7 @@ mod tests {
                 state,
                 head_sha: Some(head.into()),
                 ci,
+                ci_note: None,
                 origin: None,
             }),
             updated_at: None,
@@ -3000,6 +3007,36 @@ mod tests {
         h.service.bot_test_command(deck_api::BotOperation::Resume);
         h.service.report_stalls(&state(), &plan("b"), at(120));
         assert_eq!(state().open_attention.len(), 1);
+    }
+
+    /// CI の通った PR が、いっとき検査を読めなくなっても、止まりの時計は進め直さない（#1346）。
+    #[test]
+    fn unreadable_checks_do_not_restart_the_green_clock() {
+        let green = work(
+            3,
+            Some((9, PrState::Open, Some(CiState::Passed), "0123456789")),
+        );
+        let mut state = StoredState {
+            tracks: vec![track("c", Column::Preview, 3)],
+            works: vec![green.clone()],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let started = watch.file.green.clone();
+        assert!(!started.is_empty());
+        let pr = state.works[0].pr.as_mut().unwrap();
+        pr.ci = None;
+        pr.ci_note = Some(deck_api::CiNote {
+            kind: CiNoteKind::Unreadable,
+            reason: None,
+        });
+        world.plan(&mut watch, &state, at(5 * 60));
+        assert_eq!(watch.file.green, started);
+        state.works = vec![green];
+        world.plan(&mut watch, &state, at(10 * 60));
+        assert_eq!(watch.file.green, started);
     }
 
     /// 覚えのファイルを失って起動しても、並べた止まりが続いていれば、閉じて鳴らし直さない（#894）。

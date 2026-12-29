@@ -1185,6 +1185,7 @@ mod tests {
                 state,
                 head_sha: None,
                 ci: None,
+                ci_note: None,
                 origin: None,
             }),
             updated_at: None,

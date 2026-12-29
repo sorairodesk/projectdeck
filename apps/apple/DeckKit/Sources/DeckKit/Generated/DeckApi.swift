@@ -2465,6 +2465,26 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// CI の結果を、[`CiState`] だけでは言えないわけ（[`PrRef::ci_note`]）。
+public enum CiNoteKind: String, Codable, Sendable, Equatable, Hashable {
+	/// 検査の結果を読めなかった。[`PrRef::ci`] は持たない。
+	case unreadable
+	/// 時間切れになった検査がある。[`PrRef::ci`] は失敗。
+	case timedOut = "timed_out"
+}
+
+/// 読めなかった、または時間切れになった CI の結果の注記。
+public struct CiNote: Codable, Sendable, Equatable, Hashable {
+	public let kind: CiNoteKind
+	/// 読めなかったわけ、または時間切れになった検査の名前。分からなければ持たない。
+	public let reason: String?
+
+	public init(kind: CiNoteKind, reason: String?) {
+		self.kind = kind
+		self.reason = reason
+	}
+}
+
 /// トークンの内訳。
 public struct ClaudeTokens: Codable, Sendable, Equatable, Hashable {
 	public let input: Int64
@@ -6334,16 +6354,19 @@ public struct PrRef: Codable, Sendable, Equatable, Hashable {
 	public let head_sha: String?
 	/// 開いている PR の CI。検査がないときと、閉じた PR では持たない。
 	public let ci: CiState?
+	/// CI が読めなかった、または時間切れのときだけ持つ。
+	public let ci_note: CiNote?
 	/// PR を出した人と head のブランチ。マージキューや Track のつなぎが、Deck の作業セッションの
 	/// ブランチから出た PR かを確かめるのに使う。取得元が読めなかったとき（前の版の記録も）は持たない。
 	public let origin: PrOrigin?
 
-	public init(number: UInt32, url: String, state: PrState, head_sha: String?, ci: CiState?, origin: PrOrigin?) {
+	public init(number: UInt32, url: String, state: PrState, head_sha: String?, ci: CiState?, ci_note: CiNote?, origin: PrOrigin?) {
 		self.number = number
 		self.url = url
 		self.state = state
 		self.head_sha = head_sha
 		self.ci = ci
+		self.ci_note = ci_note
 		self.origin = origin
 	}
 }

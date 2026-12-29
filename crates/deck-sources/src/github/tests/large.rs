@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use deck_api::CiNoteKind;
+
 use super::*;
 
 /// 偽の GitHub。`gh` の引数を読んで、更新の新しい順に、頼まれた件数ずつ返す。続きの位置は、返した最後の件の更新時刻と番号。
@@ -287,9 +289,16 @@ fn one_failing_list_does_not_hold_back_the_others() {
         assert!(problem.contains("HTTP 502"), "{problem}");
         assert_eq!(find(&fetched, 100).column, Column::Done, "{kind}");
         assert_eq!(find(&fetched, 300).column, Column::Todo, "{kind}");
-        // 開いている PR の今の head か CI を読めない作業（#200）は返さないので、前回の値が残る。
-        let returned = fetched.items.iter().any(|work| work.work.issue.0 == 200);
-        assert_eq!(returned, kind == "board", "{kind}");
+        // 開いている PR の今の head を読めない作業（#200）は返さないので、前回の値が残る。
+        let returned = fetched.items.iter().find(|work| work.work.issue.0 == 200);
+        assert_eq!(returned.is_some(), kind != "prs", "{kind}");
+        // CI だけ読めなければ、前の結果を残さず、読めなかったとわけを付けて返す。
+        if kind == "ci" {
+            let pr = returned.unwrap().pr.as_ref().unwrap();
+            let note = pr.ci_note.as_ref().unwrap();
+            assert_eq!((pr.ci, note.kind), (None, CiNoteKind::Unreadable));
+            assert!(note.reason.as_ref().unwrap().contains("HTTP 502"));
+        }
     }
 }
 
@@ -346,13 +355,14 @@ fn open_prs_beyond_the_ci_limit_only_leave_out_their_own_works() {
         *pr = at(self::pr(*number, "OPEN", false, "", &[*number]), *number);
     }
     let fetched = source_of(github).fetch_works().unwrap();
-    assert_eq!(fetched.items.len(), 1000);
-    assert!(
-        fetched
-            .items
-            .iter()
-            .all(|w| w.pr.as_ref().unwrap().ci == Some(CiState::Passed))
-    );
+    assert_eq!(fetched.items.len(), 1100);
+    let passed = |w: &&WorkSummary| w.pr.as_ref().unwrap().ci == Some(CiState::Passed);
+    assert_eq!(fetched.items.iter().filter(passed).count(), 1000);
+    // 上限で切れた PR は、緑にせず、読めなかったと出す。
+    assert!(fetched.items.iter().filter(|w| !passed(w)).all(|w| {
+        let pr = w.pr.as_ref().unwrap();
+        pr.ci.is_none() && pr.ci_note.as_ref().map(|n| n.kind) == Some(CiNoteKind::Unreadable)
+    }));
     assert!(
         fetched
             .problem

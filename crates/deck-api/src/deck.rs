@@ -92,6 +92,27 @@ pub enum CiState {
     Failed,
 }
 
+/// CI の結果を、[`CiState`] だけでは言えないわけ（[`PrRef::ci_note`]）。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CiNoteKind {
+    /// 検査の結果を読めなかった。[`PrRef::ci`] は持たない。
+    Unreadable,
+    /// 時間切れになった検査がある。[`PrRef::ci`] は失敗。
+    TimedOut,
+}
+
+/// 読めなかった、または時間切れになった CI の結果の注記。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CiNote {
+    pub kind: CiNoteKind,
+    /// 読めなかったわけ、または時間切れになった検査の名前。分からなければ持たない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// 作業に対応する PR。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -104,6 +125,9 @@ pub struct PrRef {
     /// 開いている PR の CI。検査がないときと、閉じた PR では持たない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiState>,
+    /// CI が読めなかった、または時間切れのときだけ持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_note: Option<CiNote>,
     /// PR を出した人と head のブランチ。マージキューや Track のつなぎが、Deck の作業セッションの
     /// ブランチから出た PR かを確かめるのに使う。取得元が読めなかったとき（前の版の記録も）は持たない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
