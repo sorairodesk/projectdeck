@@ -211,6 +211,38 @@ fn ci_is_failed_over_pending_over_passed() {
 }
 
 #[test]
+fn timed_out_checks_are_noted_apart_from_other_failures() {
+    let note = |results: &[(&str, &str)]| {
+        let rollup: Vec<_> = results
+            .iter()
+            .map(|(name, result)| {
+                serde_json::json!({"__typename": "CheckRun", "name": name,
+                    "status": "COMPLETED", "conclusion": result})
+            })
+            .collect();
+        let pr: PrChecks =
+            serde_json::from_value(serde_json::json!({"number": 1, "statusCheckRollup": rollup}))
+                .unwrap();
+        timed_out_note(&pr.status_check_rollup).map(|note| note.reason.unwrap())
+    };
+    assert_eq!(note(&[("lint", "CANCELLED"), ("test", "FAILURE")]), None);
+    assert_eq!(
+        note(&[("test", "TIMED_OUT"), ("lint", "SUCCESS")]),
+        Some("test".to_owned())
+    );
+    assert_eq!(
+        note(&[("test", "TIMED_OUT"), ("lint", "CANCELLED")]),
+        Some("test。ほかに失敗もある".to_owned())
+    );
+    assert_eq!(
+        note(&[("", "TIMED_OUT")]),
+        Some("どの検査かは分からない".to_owned())
+    );
+    let many = ["a", "b", "c", "d"].map(|name| (name, "TIMED_OUT"));
+    assert_eq!(note(&many), Some("a、b、c ほか1件".to_owned()));
+}
+
+#[test]
 fn projects_come_from_config_without_calling_gh() {
     let source = source(FakeRunner::default());
     let projects = source.fetch_projects().unwrap().items;
@@ -1053,6 +1085,7 @@ fn one_pr_is_read_with_a_single_view_in_the_account_of_its_owner() {
             state: PrState::Draft,
             head_sha: Some("def".into()),
             ci: Some(CiState::Failed),
+            ci_note: None,
             origin: Some(PrOrigin {
                 author: "sorairodesk".into(),
                 head_branch: "deck/9".into(),

@@ -21,6 +21,8 @@ const CHARS_MAX: usize = 300_000;
 const DEPTH_MAX: usize = 300;
 /// 部品の名前と比べる、伏せた秘密の切れ端の数の上限。
 const SCRAPS_MAX: usize = 500;
+/// 切れ端の一部だけが伏字になった名前で、切れ端がこのバイト数以上続けて残っていれば、残ったとみなす。
+const LEFT_MIN: usize = 6;
 
 /// 一覧の1行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,6 +405,24 @@ fn bare(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// `shown`（部品の名前や値 `raw` を伏せたもの）に、切れ端 `secrets` が残っているか。どちらも空白を除いて比べる。
+///
+/// 切れ端の中の番号や、隣のメールや別の鍵だけが先に伏字になると、切れ端の全体とは一致しなくなる。`raw` に切れ端が
+/// あったときは、その一部が残っていないかも見る（#2501）。
+fn left_in<'a>(raw: &str, shown: &str, mut secrets: impl Iterator<Item = &'a String>) -> bool {
+    let mut parts = None;
+    secrets.any(|secret| {
+        shown.contains(secret.as_str())
+            || raw.contains(secret.as_str()) && {
+                let parts = parts.get_or_insert_with(|| {
+                    shown.as_bytes().windows(LEFT_MIN).collect::<HashSet<_>>()
+                });
+                let mut windows = secret.as_bytes().windows(LEFT_MIN);
+                windows.any(|part| parts.contains(part))
+            }
+    })
+}
+
 /// 伏せて、行にする。
 fn render(items: &[Item]) -> Vec<Line> {
     let texts: Vec<(usize, (Edge, &str))> = items
@@ -456,10 +476,11 @@ fn render(items: &[Item]) -> Vec<Line> {
                 acts,
             } => {
                 let clean = |text: &str| {
+                    // 切れ端は端末の逃がしを落とした文から取るので、比べる元の文も落とす。
+                    let raw = bare(&cut(text, READ_MAX));
                     let text = hide_words(text.split(' '));
-                    let plain = bare(&text);
-                    let left = inside.get(&at).into_iter().flatten().chain(&scraps);
-                    if left.into_iter().any(|secret| plain.contains(secret)) {
+                    let secrets = inside.get(&at).into_iter().flatten().chain(&scraps);
+                    if left_in(&raw, &bare(&text), secrets) {
                         "[伏字]".to_owned()
                     } else {
                         cut(&text, NAME_MAX)
@@ -664,6 +685,54 @@ mod tests {
             ]));
             assert!(!shown[0].contains("ghp"), "{shown:?}");
         }
+    }
+
+    /// 割れた秘密の切れ端の中や隣が、先に番号・メール・別の鍵として伏字になる名前でも、残りを出さない（#2501）。
+    #[test]
+    fn the_rest_of_a_partly_hidden_scrap_is_not_shown() {
+        // Slack の形の後ろ半分には、電話番号に見える数の並びがある。
+        let head = ["xox", "b-1234567890"].concat();
+        let tail = "-0987654321-AbCdEfGhIjKlMnOpQrStUvWx";
+        // 秘密鍵の中身の行は `/` を含むので、後ろだけがメールアドレスの名前に見える。
+        let begin = ["-----BEGIN", " PRIVATE KEY-----"].concat();
+        let body = "MIIEvQIBADANBgkq/hkiG9w0BAQEFAASC";
+        let other = KEY.concat();
+        for (first, second, name) in [
+            (head.as_str(), tail, format!("{tail} 090-1234-5678")),
+            (&begin, body, format!("{body}@corp.jp")),
+            (&head, tail, format!("{other}{head}")),
+        ] {
+            let shown = texts(&tree(&[
+                (1, "RootWebArea", "", &[2, 3, 4]),
+                (2, "StaticText", first, &[]),
+                (3, "StaticText", second, &[]),
+                (4, "button", &name, &[]),
+            ]));
+            assert_eq!(shown.last().unwrap(), "button \"[伏字]\"", "{name}");
+        }
+    }
+
+    /// 切れ端の全体がなかった名前は、切れ端と同じ字の並びや、番号・メールがあっても、名前ごとは伏せない。
+    #[test]
+    fn an_ordinary_name_is_not_hidden_whole() {
+        let head = ["xox", "b-1234567890"].concat();
+        let tail = "-0987654321-AbCdEfGhIjKlMnOpQrStUvWx";
+        let shown = texts(&tree(&[
+            (1, "RootWebArea", "", &[2, 3, 4, 5, 6]),
+            (2, "StaticText", &head, &[]),
+            (3, "StaticText", tail, &[]),
+            (4, "button", "注文 1234567890 の明細", &[]),
+            (5, "button", "AbCdEfGh の設定", &[]),
+            (6, "button", "電話 090-1234-5678", &[]),
+        ]));
+        assert_eq!(
+            shown[1..],
+            [
+                "button \"注文 1234567890 の明細\"",
+                "button \"AbCdEfGh の設定\"",
+                "button \"電話 [伏字: 電話番号]\""
+            ]
+        );
     }
 
     /// 枠がいくつあっても、上限で読むのをやめる。
