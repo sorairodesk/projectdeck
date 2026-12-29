@@ -1,12 +1,17 @@
 //! 実行ごとの cgroup v2（#773）。停止の証拠を、その実行の子孫だけで作るための置き場所。
 //!
 //! ```text
-//! <サービスのユニットの cgroup>/deck-exec-<乱数>/   … Service の起動1回につき1つ（実行の親）
-//!     e-<通し番号>/                                 … 実行1回につき1つ
+//! <サービスのユニットの cgroup>/                      … Deck の本体は、ここの直下か1段下（`DelegateSubgroup=`）
+//!     deck-exec-<乱数>/                              … Service の起動1回につき1つ（実行の親）
+//!         e-<通し番号>/                              … 実行1回につき1つ
 //! ```
 //!
-//! コントローラーは有効にしない（使うのは `cgroup.procs`・`cgroup.events`・`cgroup.kill` だけ）。委任されて
-//! いるかはファイルの権限からは分からないので、ユニットが [`ENABLE_ENV`] で許したときだけ使う。
+//! 停止の証拠に使うのは `cgroup.procs`・`cgroup.events`・`cgroup.kill` だけ。委任されているかはファイルの権限
+//! からは分からないので、ユニットが [`ENABLE_ENV`] で許したときだけ使う。
+//!
+//! コントローラー（`memory`・`pids`）を有効にするのは、Codex の実行に上限を付けるときだけ
+//! （[`ExecCgroup::codex_limits`]）。本体が直にいる cgroup の下では有効にできないので、本体が1段下にいることが
+//! 要る。Claude の実行に上限は付けない。
 //!
 //! 言えるのは「観測した時点で、割り当てた cgroup とその配下に生きたプロセスがいない」ことまで。同じ利用者の
 //! 権限で別の cgroup へ移ったもの、systemd・docker・cron などの常駐に頼んで起こしたもの、ssh の先で起こした
@@ -17,7 +22,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// ユニットが、自分の cgroup の下を使ってよいと示す環境変数。子の環境には渡さない。
@@ -25,6 +30,15 @@ pub const ENABLE_ENV: &str = "DECK_EXEC_CGROUP";
 
 /// 実行の親の名前の前半。
 const ROOT_PREFIX: &str = "deck-exec-";
+
+/// Codex の実行1回が使えるメモリ（4 GiB）。超えると、kernel がその実行の中のプロセスを止める。
+const CODEX_MEMORY_MAX: u64 = 4 << 30;
+
+/// Codex の実行1回が持てるプロセスとスレッドの数。
+const CODEX_PIDS_MAX: u64 = 1024;
+
+/// 上限に使うコントローラー。
+const LIMIT_CONTROLLERS: [&str; 2] = ["memory", "pids"];
 
 /// 片付け（ゾンビの回収と `rmdir`）をやり直す長さ。過ぎたらログに出してやめ、次の Service の起動に任せる。
 const SWEEP_LIMIT: Duration = Duration::from_secs(600);
@@ -130,12 +144,61 @@ impl ExecPaths {
         Some(link.to_str()?.to_string())
     }
 
+    /// cgroup のファイルに書く。kernel が用意していないファイルは作らない。
+    fn write(&self, path: &str, file: &str, value: &str) -> std::io::Result<()> {
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(self.dir(path).join(file))?
+            .write_all(value.as_bytes())
+    }
+
+    /// `path` の直下の cgroup で、[`LIMIT_CONTROLLERS`] を使えるようにする。
+    fn enable_controllers(&self, path: &str) -> Result<(), String> {
+        let available = fs::read_to_string(self.dir(path).join("cgroup.controllers"))
+            .map_err(|error| format!("cgroup.controllers を読めない（{}）", error.kind()))?;
+        if let Some(missing) = LIMIT_CONTROLLERS
+            .iter()
+            .find(|name| !available.split_whitespace().any(|have| have == **name))
+        {
+            return Err(format!("{missing} のコントローラーが委任されていない"));
+        }
+        let enable = LIMIT_CONTROLLERS.map(|name| format!("+{name}")).join(" ");
+        self.write(path, "cgroup.subtree_control", &enable)
+            .map_err(|error| format!("コントローラーを有効にできない（{}）", error.kind()))
+    }
+
     /// `/proc/<pid>/cgroup` の v2 の道のり。
     fn cgroup_of(&self, pid: &str) -> Option<String> {
         let text = fs::read_to_string(self.proc.join(pid).join("cgroup")).ok()?;
         text.lines()
             .find_map(|line| line.strip_prefix("0::"))
             .map(str::to_string)
+    }
+}
+
+/// 自分の cgroup の道のりから、サービスのユニットの道のりを求める。ユニットの直下ならそのまま、1段下
+/// （`DelegateSubgroup=`）なら親。どちらでもなければ、そのまま返す。
+fn unit_of(own: &str) -> &str {
+    let Some((parent, name)) = own.rsplit_once('/') else {
+        return own;
+    };
+    // systemd が作る単位と、実行の親は、本体を移した先ではない。
+    let another_unit = [".service", ".scope", ".slice"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    // `user@….service` の下は利用者の systemd が配る場所で、手で作った cgroup も Deck のユニットの中ではない。
+    let user_manager = parent
+        .rsplit_once('/')
+        .is_some_and(|(_, last)| last.starts_with("user@"));
+    if parent.ends_with(".service")
+        && !user_manager
+        && !another_unit
+        && !name.starts_with(ROOT_PREFIX)
+    {
+        parent
+    } else {
+        own
     }
 }
 
@@ -215,7 +278,7 @@ impl ExecCgroup {
         Self {
             mode: ExecMode::Off,
             reason: Some(reason.to_string()),
-            unit_cgroup: paths.cgroup_of("self"),
+            unit_cgroup: paths.cgroup_of("self").map(|own| unit_of(&own).to_string()),
             process: service_process(&paths),
             root: None,
         }
@@ -223,10 +286,11 @@ impl ExecCgroup {
 
     /// 場所と指定を決めて確かめる。
     pub fn detect_in(enabled: bool, paths: ExecPaths) -> Self {
+        let own = paths.cgroup_of("self");
         let mut found = Self {
             mode: ExecMode::Off,
             reason: None,
-            unit_cgroup: paths.cgroup_of("self"),
+            unit_cgroup: own.as_deref().map(|own| unit_of(own).to_string()),
             process: service_process(&paths),
             root: None,
         };
@@ -235,7 +299,7 @@ impl ExecCgroup {
         } else if !enabled {
             found.reason = Some(format!("{ENABLE_ENV}=1 が設定されていない"));
         } else {
-            match found.open(&paths) {
+            match found.open(&paths, own.as_deref()) {
                 Ok(root) => {
                     found.mode = ExecMode::Ready;
                     found.root = Some(Arc::new(root));
@@ -250,14 +314,12 @@ impl ExecCgroup {
         found
     }
 
-    fn open(&self, paths: &ExecPaths) -> Result<ExecRoot, String> {
+    fn open(&self, paths: &ExecPaths, own: Option<&str>) -> Result<ExecRoot, String> {
         if !paths.is_cgroup2() || !paths.cgroup.join("cgroup.controllers").is_file() {
             return Err("cgroup が v2 だけの構成でない".into());
         }
-        let unit = self
-            .unit_cgroup
-            .clone()
-            .ok_or("自分の cgroup の道のりを読めない")?;
+        let own = own.ok_or("自分の cgroup の道のりを読めない")?;
+        let unit = unit_of(own).to_string();
         if !unit.ends_with(".service") {
             return Err("自分の cgroup がサービスのユニットでない".into());
         }
@@ -265,13 +327,13 @@ impl ExecCgroup {
             .process
             .as_ref()
             .ok_or("自分の開始時刻か名前空間の番号を読めない")?;
-        let members = fs::read_to_string(paths.dir(&unit).join("cgroup.procs"))
-            .map_err(|error| format!("ユニットの cgroup.procs を読めない（{}）", error.kind()))?;
+        let members = fs::read_to_string(paths.dir(own).join("cgroup.procs"))
+            .map_err(|error| format!("自分の cgroup.procs を読めない（{}）", error.kind()))?;
         if !members
             .lines()
             .any(|line| line.trim() == process.pid.to_string())
         {
-            return Err("ユニットの cgroup に自分がいない".into());
+            return Err("自分の cgroup に自分がいない".into());
         }
         for (file, what) in [
             ("sys/kernel/random/boot_id", "boot_id"),
@@ -299,6 +361,8 @@ impl ExecCgroup {
         Ok(ExecRoot {
             paths: paths.clone(),
             path,
+            below_unit: own != unit,
+            limits: OnceLock::new(),
             next: AtomicU64::new(1),
             pending: Mutex::new(Vec::new()),
         })
@@ -313,7 +377,14 @@ impl ExecCgroup {
         self.reason.as_deref()
     }
 
-    /// Service 自身の cgroup の道のり（読めたとき）。
+    /// Codex の実行に上限（`memory.max`・`pids.max`）を付けられるか。最初に呼んだときにコントローラーを有効に
+    /// するので、Codex を使う構成でだけ呼ぶ。`Err` の PC では、Codex の隔離を確認できたと扱わない。
+    pub fn codex_limits(&self) -> Result<(), String> {
+        let root = self.root.as_ref();
+        root.ok_or("実行ごとの cgroup を使っていない")?.limits()
+    }
+
+    /// Service のユニットの cgroup の道のり（読めたとき）。本体が1段下にいても、ユニットのほうを返す。
     pub fn unit_cgroup(&self) -> Option<&str> {
         self.unit_cgroup.as_deref()
     }
@@ -364,6 +435,10 @@ fn sweep_leftovers(paths: &ExecPaths, unit: &str) {
 pub(crate) struct ExecRoot {
     paths: ExecPaths,
     path: String,
+    /// Deck の本体が、ユニットの1段下にいる。
+    below_unit: bool,
+    /// コントローラーを有効にした結果。
+    limits: OnceLock<Result<(), String>>,
     next: AtomicU64,
     /// 空と確かめたが、まだ消せていない実行。
     pending: Mutex<Vec<Leftover>>,
@@ -394,6 +469,37 @@ impl ExecRoot {
             empty: AtomicBool::new(false),
             finished: AtomicBool::new(false),
         })
+    }
+
+    fn limits(&self) -> Result<(), String> {
+        self.limits.get_or_init(|| self.enable_limits()).clone()
+    }
+
+    fn enable_limits(&self) -> Result<(), String> {
+        if !self.below_unit {
+            return Err("Deck の本体がユニットの直下にいる（DelegateSubgroup= が要る）".into());
+        }
+        // ユニット、実行の親の順に有効にすると、実行の cgroup に上限のファイルができる。
+        let (unit, _) = self.path.rsplit_once('/').ok_or("実行の親の道のりが違う")?;
+        self.paths.enable_controllers(unit)?;
+        self.paths.enable_controllers(&self.path)
+    }
+
+    /// 上限を付けた、Codex の実行1回分の cgroup。付けられなければ作らない。
+    pub(crate) fn codex_cell(self: &Arc<Self>) -> Result<ExecCell, String> {
+        // 有効にしてから作る。
+        self.limits()?;
+        let cell = self.cell()?;
+        for (file, value) in [
+            ("memory.max", CODEX_MEMORY_MAX),
+            ("pids.max", CODEX_PIDS_MAX),
+        ] {
+            if let Err(error) = self.paths.write(&cell.path, file, &value.to_string()) {
+                cell.finish();
+                return Err(format!("{file} を書けない（{}）", error.kind()));
+            }
+        }
+        Ok(cell)
     }
 
     /// 停止したシェルが、自分の道のりを確かめるために読むファイル。
@@ -703,6 +809,96 @@ mod tests {
         assert!(exec.reason().unwrap().contains("cgroup.kill"));
         let dirs = fs::read_dir(fake.at(FAKE_UNIT)).unwrap().flatten();
         assert_eq!(dirs.filter(|e| e.path().is_dir()).count(), 0);
+    }
+
+    #[test]
+    fn the_unit_is_found_from_directly_below_it_and_nowhere_else() {
+        for (own, unit) in [
+            ("/a.slice/x.service", "/a.slice/x.service"),
+            ("/a.slice/x.service/deck", "/a.slice/x.service"),
+            ("/user@1.service/init.scope", "/user@1.service/init.scope"),
+            ("/user@1.service/app.slice", "/user@1.service/app.slice"),
+            ("/user@1.service/deck", "/user@1.service/deck"),
+            ("/x.service/deck-exec-1", "/x.service/deck-exec-1"),
+            ("/x.service/deck/deeper", "/x.service/deck/deeper"),
+        ] {
+            assert_eq!(unit_of(own), unit, "{own}");
+        }
+    }
+
+    /// 本体が1段下でも使え、実行の親はユニットの直下に作る。起動の記録に残すのはユニットの道のり。
+    #[test]
+    fn a_service_one_level_below_its_unit_uses_the_unit() {
+        let fake = FakeCgroup::new();
+        fake.move_below_unit();
+        let exec = fake.ready();
+        assert_eq!(exec.unit_cgroup(), Some(FAKE_UNIT));
+        let root = exec.exec_root().unwrap();
+        assert!(
+            root.starts_with(&format!("{FAKE_UNIT}/deck-exec-")),
+            "{root}"
+        );
+    }
+
+    /// 上限は、本体が1段下で、コントローラーが委任されているときだけ付く。頼まれるまでは何も有効にしない。
+    #[test]
+    fn codex_limits_need_a_service_below_its_unit_and_both_controllers() {
+        let enabled = |fake: &FakeCgroup, path: &str| {
+            fs::read_to_string(fake.at(path).join("cgroup.subtree_control")).unwrap()
+        };
+        let direct = FakeCgroup::new();
+        let exec = direct.ready();
+        assert!(exec.codex_limits().unwrap_err().contains("直下"));
+        assert_eq!(enabled(&direct, FAKE_UNIT), "");
+
+        let without = FakeCgroup::new();
+        without.move_below_unit();
+        fs::write(without.at(FAKE_UNIT).join("cgroup.controllers"), "pids\n").unwrap();
+        let exec = without.ready();
+        assert!(exec.codex_limits().unwrap_err().contains("memory"));
+        assert_eq!(enabled(&without, FAKE_UNIT), "");
+
+        let below = FakeCgroup::new();
+        below.move_below_unit();
+        let exec = below.ready();
+        let root = exec.exec_root().unwrap().to_string();
+        let claude = exec.root().unwrap().cell().unwrap();
+        assert_eq!(enabled(&below, FAKE_UNIT), "");
+        assert_eq!(exec.codex_limits(), Ok(()));
+        for path in [FAKE_UNIT, root.as_str()] {
+            assert_eq!(enabled(&below, path), "+memory +pids");
+        }
+        let codex = exec.root().unwrap().codex_cell().unwrap();
+        let read = |cell: &ExecCell, file: &str| {
+            fs::read_to_string(below.at(cell.path()).join(file)).unwrap_or_default()
+        };
+        assert_eq!(read(&codex, "memory.max"), "4294967296");
+        assert_eq!(read(&codex, "pids.max"), "1024");
+        assert_eq!(read(&claude, "memory.max"), "");
+    }
+
+    /// 本物の kernel で、上限が書けて効いている値になる。委任されたユニットの中でだけ動く。ユニットの直下なら
+    /// 付けられず、1段下（`-p DelegateSubgroup=deck`）なら付く。1段下で回すときは
+    /// `-E DECK_TEST_DELEGATE_SUBGROUP=deck` も足す。指定と実際の形が違えば落ちる。
+    #[test]
+    #[ignore = "委任されたユニットの中で動かす（tests/stop_real_cgroup.rs の先頭の手順）"]
+    fn real_cgroup_codex_limits() {
+        let exec = ExecCgroup::detect();
+        assert_eq!(exec.mode(), ExecMode::Ready, "{:?}", exec.reason());
+        let paths = ExecPaths::default();
+        let own = paths.cgroup_of("self").unwrap();
+        let below = std::env::var_os("DECK_TEST_DELEGATE_SUBGROUP").is_some_and(|v| !v.is_empty());
+        assert_eq!(exec.unit_cgroup() != Some(own.as_str()), below, "{own}");
+        if !below {
+            assert!(exec.codex_limits().is_err());
+            return;
+        }
+        assert_eq!(exec.codex_limits(), Ok(()));
+        let cell = exec.root().unwrap().codex_cell().unwrap();
+        let read = |file: &str| fs::read_to_string(paths.dir(cell.path()).join(file)).unwrap();
+        assert_eq!(read("memory.max").trim(), "4294967296");
+        assert_eq!(read("pids.max").trim(), "1024");
+        cell.finish();
     }
 
     #[test]

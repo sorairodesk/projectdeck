@@ -14,8 +14,9 @@ use serde_json::json;
 
 use crate::{
     AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliInput,
-    CliLauncher, CliReader, CliWriter, Executor, HeldChild, LaunchFailure, LaunchSpec,
-    PreparedLaunch, ProcessExit, RemoteHost, SshKeys, StartFrom, Supervision, WORK_ASK_RULES,
+    CliLauncher, CliReader, CliWriter, Executor, ExecutorRoute, HeldChild, LaunchFailure,
+    LaunchSpec, PreparedLaunch, ProcessExit, RemoteHost, SshKeys, StartFrom, Supervision,
+    WORK_ASK_RULES,
     exec_cgroup::{ExecCell, ExecCgroup, ExecRoot},
     launch_push_branch, own_push_rules,
 };
@@ -647,6 +648,12 @@ fn hold_command(command: &Command, cell: Option<(&str, &Path)>) -> Command {
     held
 }
 
+/// Codex の実行を、上限なしでは起こさないと決めたときの誤り。理由はログにだけ出す。
+fn unlimited(reason: String) -> AgentError {
+    eprintln!("deck-agent: Codex の実行に上限を付けられない: {reason}");
+    AgentError::Spawn("Codex の実行に上限を付けられない".into())
+}
+
 /// 自分を止め、再開したら自分の cgroup を確かめてから実行役に替わる。`$1` は読むファイル、`$2` は期待する行。
 const HOLD_IN_CELL: &str = r#"kill -STOP $$
 file=$1 want=$2 in=
@@ -707,8 +714,12 @@ impl ProcessCliLauncher {
                 .into());
             }
         }
+        // Codex の実行にだけ上限を付ける。付けられなければ起こさない。
+        let limited = self.executor.route() == ExecutorRoute::CodexAppServer;
         let mut cell = match cells {
+            Some(root) if limited => Some(root.codex_cell().map_err(unlimited)?),
             Some(root) => Some(root.cell().map_err(AgentError::Spawn)?),
+            None if limited => return Err(unlimited("実行ごとの cgroup がない".into()).into()),
             None => None,
         };
         if hold {
@@ -2674,6 +2685,47 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let env = env.map(|(key, value)| (key.to_string(), value.to_string()));
         let cwd = fs::read_to_string(dir.join("cwd")).unwrap();
         (list("args"), env.collect(), cwd.trim_end().to_string())
+    }
+
+    /// Codex の実行の cgroup には、子を入れる前に上限を付ける。付けられなければ起こさない。Claude には付けない。
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_codex_run_is_limited_or_not_started() {
+        for below_unit in [false, true] {
+            let dir = TempDir::new();
+            let fake = crate::testing::FakeCgroup::new();
+            if below_unit {
+                fake.move_below_unit();
+            }
+            let exec = fake.ready();
+            let without_cgroup = ProcessCliLauncher::with_executor(Arc::new(
+                crate::CodexAppServerExecutor::default(),
+            ));
+            let codex = without_cgroup.clone().with_exec_cgroup(&exec);
+            let prepared = PreparedLaunch {
+                program: Some(script(dir.path(), "codex", "exit 0")),
+                version: None,
+                cwd: dir.path().into(),
+                argv: Vec::new(),
+                env: Vec::new(),
+                approval_policy: None,
+                sandbox: None,
+                required_capabilities: Vec::new(),
+                inputs: None,
+            };
+            let unlimited = without_cgroup.launch_prepared(&work(dir.path()), &prepared);
+            assert!(unlimited.is_err());
+            let launched = codex.launch_prepared(&work(dir.path()), &prepared);
+            assert_eq!(launched.is_ok(), below_unit);
+            if let Ok(child) = launched {
+                let mut child = child.stdin;
+                let cell = child.cell.as_ref().unwrap().path().to_string();
+                let limit = fs::read_to_string(fake.at(&cell).join("memory.max"));
+                assert_eq!(limit.unwrap(), "4294967296");
+                child.release().unwrap();
+                child.wait().unwrap();
+            }
+        }
     }
 
     /// 検査を通った内容からの起動では、親の環境も `spec` の引数・環境も届かない。止めるシェルにも効く。
