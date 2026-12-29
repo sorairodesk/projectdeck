@@ -42,6 +42,8 @@ READERS: dict[str, tuple[str, ...]] = {
     # deck-service の tests/api/codex_start.rs も使う。
     "crates/deck-agent/tests/codex_support/": ("deck-agent", "deck-service"),
     "evals/": ("deck-eval",),
+    # deck-agent の src/codex/accept.rs が始める前の説明を読む。置き場所の crate は足されないので両方書く。
+    "crates/deck-web/src/codex.rs": ("deck-agent", "deck-web"),
     # deck-sources が組み込んで動かす（src/release.rs）。
     ".github/scripts/release_material.py": ("deck-sources",),
     # Deck 自身のプレビュー。deck-web の example がコマンドを確かめる。
