@@ -187,7 +187,15 @@ fn unit_of(own: &str) -> &str {
     let another_unit = [".service", ".scope", ".slice"]
         .iter()
         .any(|suffix| name.ends_with(suffix));
-    if parent.ends_with(".service") && !another_unit && !name.starts_with(ROOT_PREFIX) {
+    // `user@….service` の下は利用者の systemd が配る場所で、手で作った cgroup も Deck のユニットの中ではない。
+    let user_manager = parent
+        .rsplit_once('/')
+        .is_some_and(|(_, last)| last.starts_with("user@"));
+    if parent.ends_with(".service")
+        && !user_manager
+        && !another_unit
+        && !name.starts_with(ROOT_PREFIX)
+    {
         parent
     } else {
         own
@@ -810,6 +818,7 @@ mod tests {
             ("/a.slice/x.service/deck", "/a.slice/x.service"),
             ("/user@1.service/init.scope", "/user@1.service/init.scope"),
             ("/user@1.service/app.slice", "/user@1.service/app.slice"),
+            ("/user@1.service/deck", "/user@1.service/deck"),
             ("/x.service/deck-exec-1", "/x.service/deck-exec-1"),
             ("/x.service/deck/deeper", "/x.service/deck/deeper"),
         ] {
@@ -869,7 +878,8 @@ mod tests {
     }
 
     /// 本物の kernel で、上限が書けて効いている値になる。委任されたユニットの中でだけ動く。ユニットの直下なら
-    /// 付けられず、1段下（`-p DelegateSubgroup=deck`）なら付く。
+    /// 付けられず、1段下（`-p DelegateSubgroup=deck`）なら付く。1段下で回すときは
+    /// `-E DECK_TEST_DELEGATE_SUBGROUP=deck` も足す。指定と実際の形が違えば落ちる。
     #[test]
     #[ignore = "委任されたユニットの中で動かす（tests/stop_real_cgroup.rs の先頭の手順）"]
     fn real_cgroup_codex_limits() {
@@ -877,7 +887,9 @@ mod tests {
         assert_eq!(exec.mode(), ExecMode::Ready, "{:?}", exec.reason());
         let paths = ExecPaths::default();
         let own = paths.cgroup_of("self").unwrap();
-        if exec.unit_cgroup() == Some(own.as_str()) {
+        let below = std::env::var_os("DECK_TEST_DELEGATE_SUBGROUP").is_some_and(|v| !v.is_empty());
+        assert_eq!(exec.unit_cgroup() != Some(own.as_str()), below, "{own}");
+        if !below {
             assert!(exec.codex_limits().is_err());
             return;
         }

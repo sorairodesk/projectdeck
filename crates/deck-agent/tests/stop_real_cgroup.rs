@@ -6,7 +6,8 @@
 //!     <実行ファイル> --ignored --test-threads=1
 //! ```
 //!
-//! 本体をユニットの1段下で動かす形は、`-p DelegateSubgroup=deck` を足す（systemd 254 以上）。CI は両方の形で回す。
+//! 本体をユニットの1段下で動かす形は、`-p DelegateSubgroup=deck -E DECK_TEST_DELEGATE_SUBGROUP=deck` を足す
+//! （systemd 254 以上）。CI は両方の形で回す。
 //!
 //! ユニットは試験の終わりに消える。中で起こしたプロセスと cgroup が残っていないことも、試験が確かめる。
 
@@ -261,6 +262,31 @@ fn every_kind_of_leftover_is_seen_and_ended() {
             running.nothing_is_left(&what);
         }
     }
+}
+
+/// Codex の上限のためにコントローラーを有効にした後も、Claude の実行は止まり、上限は付かない。1段下の形だけで見る。
+#[test]
+#[ignore = "委任されたユニットの中で動かす"]
+fn a_claude_run_still_stops_after_codex_limits_are_enabled() {
+    if std::env::var_os("DECK_TEST_DELEGATE_SUBGROUP").is_none_or(|name| name.is_empty()) {
+        return;
+    }
+    let exec = ready();
+    assert_eq!(exec.codex_limits(), Ok(()));
+    let mut running = Running::new(&exec, work_dir("limited"));
+    running.start("after", Some(LEAVINGS[1].1), false);
+    let cell = fs::read_dir(&running.root)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.path().is_dir())
+        .unwrap()
+        .path();
+    let limit = fs::read_to_string(cell.join("memory.max")).unwrap();
+    assert_eq!(limit.trim(), "max");
+    let done = running.ask("after", StopOp::Terminate);
+    assert!(done.proves_no_write(), "{done:?}");
+    let _ = running.runtime.close(&SessionId("after".into()));
+    running.nothing_is_left("コントローラーを有効にした後");
 }
 
 /// 別の実行の子孫が残っていても、終わった実行は証拠を出せる。残っているほうは出せない。

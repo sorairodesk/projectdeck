@@ -36,6 +36,8 @@ pub(crate) struct FakeCgroup {
     pub stray: std::sync::atomic::AtomicBool,
     /// `rmdir` を断る。
     pub sticky: std::sync::atomic::AtomicBool,
+    /// 子を入れても `populated 0` のままにする（子を本当に動かす試験で、終わりが見えるようにする）。
+    pub empties: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) const FAKE_UNIT: &str = r"/user.slice/app-deck\x2dservice.slice/deck.service";
@@ -47,6 +49,7 @@ impl FakeCgroup {
             dir: TempDir::new(),
             stray: false.into(),
             sticky: false.into(),
+            empties: false.into(),
         };
         let (cgroup, proc) = (fake.cgroup(), fake.proc());
         let unit = fake.at(FAKE_UNIT);
@@ -150,7 +153,9 @@ impl crate::FakeKernel for FakeCgroup {
         } else {
             format!("/{path}")
         };
-        fs::write(dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let populated = u8::from(!self.empties.load(Ordering::SeqCst));
+        let events = format!("populated {populated}\nfrozen 0\n");
+        fs::write(dir.join("cgroup.events"), events).unwrap();
         let proc = self.proc().join(pid.to_string());
         fs::create_dir_all(&proc).unwrap();
         for at in [proc, self.proc().join("self")] {

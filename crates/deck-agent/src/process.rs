@@ -648,6 +648,12 @@ fn hold_command(command: &Command, cell: Option<(&str, &Path)>) -> Command {
     held
 }
 
+/// Codex の実行を、上限なしでは起こさないと決めたときの誤り。理由はログにだけ出す。
+fn unlimited(reason: String) -> AgentError {
+    eprintln!("deck-agent: Codex の実行に上限を付けられない: {reason}");
+    AgentError::Spawn("Codex の実行に上限を付けられない".into())
+}
+
 /// 自分を止め、再開したら自分の cgroup を確かめてから実行役に替わる。`$1` は読むファイル、`$2` は期待する行。
 const HOLD_IN_CELL: &str = r#"kill -STOP $$
 file=$1 want=$2 in=
@@ -711,11 +717,9 @@ impl ProcessCliLauncher {
         // Codex の実行にだけ上限を付ける。付けられなければ起こさない。
         let limited = self.executor.route() == ExecutorRoute::CodexAppServer;
         let mut cell = match cells {
-            Some(root) if limited => Some(root.codex_cell().map_err(|reason| {
-                eprintln!("deck-agent: Codex の実行に上限を付けられない: {reason}");
-                AgentError::Spawn("Codex の実行に上限を付けられない".into())
-            })?),
+            Some(root) if limited => Some(root.codex_cell().map_err(unlimited)?),
             Some(root) => Some(root.cell().map_err(AgentError::Spawn)?),
+            None if limited => return Err(unlimited("実行ごとの cgroup がない".into()).into()),
             None => None,
         };
         if hold {
@@ -2694,10 +2698,10 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
                 fake.move_below_unit();
             }
             let exec = fake.ready();
-            let codex = ProcessCliLauncher::with_executor(Arc::new(
+            let without_cgroup = ProcessCliLauncher::with_executor(Arc::new(
                 crate::CodexAppServerExecutor::default(),
-            ))
-            .with_exec_cgroup(&exec);
+            ));
+            let codex = without_cgroup.clone().with_exec_cgroup(&exec);
             let prepared = PreparedLaunch {
                 program: Some(script(dir.path(), "codex", "exit 0")),
                 version: None,
@@ -2709,6 +2713,8 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
                 required_capabilities: Vec::new(),
                 inputs: None,
             };
+            let unlimited = without_cgroup.launch_prepared(&work(dir.path()), &prepared);
+            assert!(unlimited.is_err());
             let launched = codex.launch_prepared(&work(dir.path()), &prepared);
             assert_eq!(launched.is_ok(), below_unit);
             if let Ok(child) = launched {
