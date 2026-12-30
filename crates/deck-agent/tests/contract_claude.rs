@@ -115,14 +115,19 @@ fn finished(events: &[DeckEvent]) -> Option<&TurnFinished> {
     })
 }
 
-/// ターンが終わり、CLI が手の空いたことを知らせるまで。
-fn turn(runtime: &mut ClaudeRuntime) -> Vec<DeckEvent> {
+/// ターンが終わり、セッションが `state` になるまで。
+fn turn_until(runtime: &mut ClaudeRuntime, state: SessionState) -> Vec<DeckEvent> {
     until(runtime, |events| {
         finished(events).is_some()
-            && events.iter().any(|event| {
-                matches!(event, DeckEvent::SessionUpdated(s) if s.state == SessionState::Idle)
-            })
+            && events
+                .iter()
+                .any(|event| matches!(event, DeckEvent::SessionUpdated(s) if s.state == state))
     })
+}
+
+/// ターンが終わり、CLI が手の空いたことを知らせるまで。
+fn turn(runtime: &mut ClaudeRuntime) -> Vec<DeckEvent> {
+    turn_until(runtime, SessionState::Idle)
 }
 
 /// 未ログインの CLI が返したエラーの終わり。
@@ -223,7 +228,7 @@ fn interrupt_ends_the_turn_as_interrupted() {
     std::thread::sleep(Duration::from_secs(2));
     assert!(finished(&runtime.drain_events()).is_none());
     runtime.interrupt(&session).unwrap();
-    let events = turn(&mut runtime);
+    let events = turn_until(&mut runtime, SessionState::Interrupted);
     let ended = finished(&events).unwrap();
     assert!(!ended.is_error, "中断がエラーになっている: {ended:?}");
     assert_eq!(ended.stop_reason.as_deref(), Some("interrupted"));
