@@ -1339,7 +1339,7 @@ mod tests {
         let h = super::super::board_sync::tests::harness();
         let service = &h.service;
         let mut r = reservation("r", 1, &["api"], 0);
-        r.column = Column::InProgress;
+        (r.column, r.auto_start) = (Column::InProgress, None);
         let b = track("b", 2, &["api"], 1);
         put(service, &[&r, &b]);
         *lock(&service.start_waits) =
@@ -1415,7 +1415,7 @@ mod tests {
         let h = super::super::board_sync::tests::harness();
         let service = &h.service;
         let mut r = reservation("r", 1, &["api"], 0);
-        r.column = Column::InProgress;
+        (r.column, r.auto_start) = (Column::InProgress, None);
         let mut b = after(reservation("b", 2, &["api"], 1), &["r"]);
         b.tags = vec![];
         // 待つものがないまま残っていた、もう始めた Track の自動の開始は外れる。

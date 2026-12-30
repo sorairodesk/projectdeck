@@ -1403,14 +1403,13 @@ mod tests {
             session: SessionId("s".into()),
         }];
         assert_eq!(ids(&s), ["b"]);
-        // 外で進めているリファクタは、自動の開始が残っていても、`b` を待たずに終わるので、待つ。
-        for (column, auto) in [
-            (Column::InProgress, None),
-            (Column::InProgress, waiting()),
-            (Column::Preview, waiting()),
-        ] {
-            (s.tracks[0].column, s.tracks[0].auto_start) = (column, auto);
-            assert!(ids(&s).is_empty(), "{column:?}");
+        // 外で進めているリファクタは `b` を待たずに終わるので、待つ。
+        (s.tracks[0].column, s.tracks[0].auto_start) = (Column::InProgress, None);
+        assert!(ids(&s).is_empty());
+        // 自動の開始を待つものは、作業中や Preview の列でも Deck がこれから始めるので、待たない（#2205）。
+        for column in [Column::InProgress, Column::Preview] {
+            (s.tracks[0].column, s.tracks[0].auto_start) = (column, waiting());
+            assert_eq!(ids(&s), ["b"], "{column:?}");
         }
     }
 
