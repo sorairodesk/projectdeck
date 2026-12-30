@@ -538,7 +538,8 @@ fn let_the_review_pass(h: &Harness, read: Read) {
         Read::Reading => {}
         Read::Failed => {
             h.reviewer.fail(None);
-            h.wait(600);
+            // 続けて読めないと間隔が延びるので、上限まで待つ。
+            h.wait(3600);
         }
         Read::Declined => {
             h.reviewer.accept(1);
