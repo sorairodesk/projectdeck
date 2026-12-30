@@ -260,18 +260,6 @@ impl<C: DeckClient> DeckApp<C> {
             notice(ui, &format!("取得に失敗しました：{error}"), p.red, p.red_bg);
         }
         if let Some(snapshot) = &self.model.snapshot {
-            if let Some(count) = snapshot.sources.iter().find_map(|s| s.held_writes) {
-                let unsent = match count {
-                    0 => String::new(),
-                    count => format!("送っていない変更が {count} 件あります。"),
-                };
-                notice(
-                    ui,
-                    &format!("GitHub Projects への書き込みは止めてあります。{unsent}"),
-                    p.amber,
-                    p.amber_bg,
-                );
-            }
             for source in snapshot
                 .sources
                 .iter()

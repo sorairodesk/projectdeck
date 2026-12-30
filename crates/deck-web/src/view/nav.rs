@@ -496,6 +496,7 @@ fn MoreMenu(
                     <li class="menu-line" data-ui="source-status" data-ui-key=row.key>
                         <span class=health_class(row.health)>{row.name}</span>
                         <span class="weak">{row.text}</span>
+                        {row.note.map(|note| view! { <span class="weak menu-note">{note}</span> })}
                     </li>
                 }).collect_view()}
             </ul>

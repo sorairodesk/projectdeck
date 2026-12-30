@@ -9,8 +9,8 @@ use deck_api::{
     FetchState, Freshness, GitHubItem, IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId,
     MergeQueueState, PausedHold, PrReview, PrReviewId, PrReviewState, PrState, Priority, ProjectId,
     ProjectRoute, ProjectSummary, Provider, RepoRef, RestartHandling, SessionId, SessionRole,
-    SessionState, SourceKind, StateSnapshot, Tag, Timestamp, TrackActor, TrackCard, TrackItem,
-    TrackPlaces, TrackProvenance, TrackWorktree, WeeklyTimeUse, WorkRef, WorktreeState,
+    SessionState, SourceKind, SourceStatus, StateSnapshot, Tag, Timestamp, TrackActor, TrackCard,
+    TrackItem, TrackPlaces, TrackProvenance, TrackWorktree, WeeklyTimeUse, WorkRef, WorktreeState,
     percent_encode, project_hue,
 };
 
@@ -1844,21 +1844,6 @@ pub fn source_failures(
         .collect()
 }
 
-/// GitHub Projects への書き込みを止めていることの知らせ。失敗の帯（赤）とは別に出す。
-pub fn held_writes(snapshot: &StateSnapshot) -> Option<String> {
-    let count = snapshot
-        .sources
-        .iter()
-        .find_map(|source| source.held_writes)?;
-    let unsent = match count {
-        0 => String::new(),
-        count => format!("送っていない変更が {count} 件あります。"),
-    };
-    Some(format!(
-        "GitHub Projects への書き込みは止めてあります。{unsent}"
-    ))
-}
-
 /// 取得元1つの様子と、全部をまとめた「接続」の印。正常と失敗のほかに、どちらとも言えないときを分ける。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceHealth {
@@ -1876,6 +1861,17 @@ pub struct SourceRow {
     pub health: SourceHealth,
     /// 名前の横の文。色が見えなくても分かるよう、失敗は言葉でも書く。
     pub text: String,
+    /// 行のすぐ下に薄い字で出す補足。失敗ではないので、`health` には数えない。
+    pub note: Option<String>,
+}
+
+/// GitHub Projects への書き込みを止めていることの文。止めていない取得元には出さない。
+fn held_writes(source: &SourceStatus) -> Option<String> {
+    let unsent = match source.held_writes? {
+        0 => String::new(),
+        count => format!("送っていない変更が {count} 件あります。"),
+    };
+    Some(format!("書き込みは止めてあります。{unsent}"))
 }
 
 /// 取得元の行。帯（[`source_failures`]）を閉じていても、失敗している間は失敗のまま並べる。
@@ -1915,6 +1911,7 @@ pub fn source_rows(
                 name,
                 health,
                 text,
+                note: held_writes(source),
             }
         })
         .collect()
@@ -3823,7 +3820,6 @@ mod tests {
             "GitHub の取得に失敗しています。0:16 に取得した内容を表示しています。企画・判断待ち・Idea の画面はこのまま使えます。"
         );
         assert_eq!(failures[0].detail.as_deref(), Some("gh が見つからない"));
-        assert_eq!(held_writes(&state), None);
     }
 
     fn source(source: SourceKind, state: FetchState, last: Option<Timestamp>) -> SourceStatus {
@@ -3978,15 +3974,28 @@ mod tests {
             held_writes: Some(0),
         }];
         assert!(source_failures(&state, at(), 0).is_empty());
+    }
+
+    #[test]
+    fn held_writes_are_noted_only_under_their_source() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.sources = vec![
+            source(SourceKind::GitHub, FetchState::Ok, Some(at())),
+            source(SourceKind::GitHubProjects, FetchState::Ok, Some(at())),
+        ];
+        let notes = |state: &StateSnapshot| -> Vec<Option<String>> {
+            let rows = source_rows(state, true, at(), 0);
+            rows.into_iter().map(|row| row.note).collect()
+        };
+        assert_eq!(notes(&state), [None, None]);
+        state.sources[1].held_writes = Some(0);
         assert_eq!(
-            held_writes(&state).as_deref(),
-            Some("GitHub Projects への書き込みは止めてあります。")
+            notes(&state),
+            [None, Some("書き込みは止めてあります。".to_owned())]
         );
-        state.sources[0].held_writes = Some(3);
-        assert_eq!(
-            held_writes(&state).as_deref(),
-            Some("GitHub Projects への書き込みは止めてあります。送っていない変更が 3 件あります。")
-        );
+        state.sources[1].held_writes = Some(3);
+        let text = "書き込みは止めてあります。送っていない変更が 3 件あります。";
+        assert_eq!(notes(&state), [None, Some(text.to_owned())]);
     }
 
     #[test]

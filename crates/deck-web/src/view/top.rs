@@ -142,8 +142,7 @@ pub fn TopBar(shared: Shared, refresh: Refresh, pick: Pick, page: Signal<Page>) 
     }
 }
 
-/// 本文の上の知らせ。オフラインと GitHub Projects への書き込みの停止（琥珀）、取得の失敗と
-/// 取得元ごとの失敗（赤）、取り直さなかったこと。
+/// 本文の上の知らせ。オフライン（琥珀）、取得の失敗と取得元ごとの失敗（赤）、取り直さなかったこと。
 #[component]
 pub fn Notices(shared: Shared, refresh: Refresh) -> impl IntoView {
     let Shared {
@@ -202,7 +201,6 @@ pub fn Notices(shared: Shared, refresh: Refresh) -> impl IntoView {
                 .unwrap_or_default()
         })
     });
-    let held = memo(move |_| snapshot.with(|s| s.as_ref().and_then(cards::held_writes)));
     // 閉じた取得元の失敗の鍵。ページを開き直すと、まだ失敗していれば帯をもう一度出す。
     let closed = RwSignal::new(HashSet::<&'static str>::new());
     // 失敗でなくなった取得元は忘れる。いったん直ってまた失敗したら、帯をもう一度出す。
@@ -219,10 +217,6 @@ pub fn Notices(shared: Shared, refresh: Refresh) -> impl IntoView {
             refresh.skipped.get().map(|text| {
                 view! { <p class="notice" role="status">{text}</p> }
             })
-        }}
-        {move || {
-            held.get()
-                .map(|text| view! { <Notice kind=NoticeKind::Warn>{text}</Notice> })
         }}
         {move || {
             refresh.error.get().map(|error| {
