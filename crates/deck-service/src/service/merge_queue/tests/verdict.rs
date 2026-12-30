@@ -170,6 +170,8 @@ fn a_verdict_without_a_reason_is_a_failed_review() {
             }
             assert!(h.writes().is_empty() && findings(&h).is_empty(), "{case}");
             h.reviewer.accept(1);
+            // 続けて読めないと間隔が延びるので、上限まで待つ。
+            h.wait(3600);
             h.tick();
             let passed = match paused {
                 true => PrReviewState::Judging,

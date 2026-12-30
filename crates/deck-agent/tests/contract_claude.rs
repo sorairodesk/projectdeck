@@ -547,3 +547,32 @@ fn the_pin_names_a_version() {
             .is_file()
     );
 }
+
+/// Deck は CLI の申告した権限のモードで、自動の許可を切り替える。起動のときと、ターンの途中で変わった
+/// ときの両方で、申告が届くことを確かめる。
+#[test]
+#[ignore = "固定した版の claude が要る"]
+fn the_permission_mode_is_declared_at_start_and_when_it_changes() {
+    let enter = Reply::tool(
+        "toolu_contract_plan",
+        "EnterPlanMode",
+        &json!({}),
+        Tokens::new(101, 13, 7, 23),
+    );
+    let api = FakeApi::start(vec![enter, text()]);
+    let sandbox = Sandbox::with_api("mode", &api);
+    let mut runtime = sandbox.runtime();
+    let session = runtime.start(sandbox.work("contract-mode")).unwrap().id;
+    let events = turn(&mut runtime);
+    let mut modes: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            DeckEvent::SessionUpdated(session) => session.permission_mode.as_deref(),
+            _ => None,
+        })
+        .collect();
+    modes.dedup();
+    assert_eq!(modes, ["default", "plan"]);
+    assert_eq!(api.requests().len(), 2);
+    runtime.close(&session).unwrap();
+}

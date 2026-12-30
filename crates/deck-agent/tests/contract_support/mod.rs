@@ -49,8 +49,13 @@ impl Reply {
     /// `Bash` で `command` を動かすように頼む。
     pub fn bash(id: &str, command: &str, tokens: Tokens) -> Self {
         let input = json!({ "command": command, "description": "contract" });
+        Self::tool(id, "Bash", &input, tokens)
+    }
+
+    /// 道具 `name` を `input` で呼ぶように頼む。
+    pub fn tool(id: &str, name: &str, input: &Value, tokens: Tokens) -> Self {
         Self {
-            block: json!({ "type": "tool_use", "id": id, "name": "Bash", "input": {} }),
+            block: json!({ "type": "tool_use", "id": id, "name": name, "input": {} }),
             delta: json!({ "type": "input_json_delta", "partial_json": input.to_string() }),
             stop_reason: "tool_use",
             tokens,

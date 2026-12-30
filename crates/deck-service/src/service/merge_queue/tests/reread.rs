@@ -283,7 +283,7 @@ fn text_fixes_alone_stop_calling_the_reviewer_after_three_declines() {
         h.review(1)
             .message
             .unwrap()
-            .contains("新しい push があれば")
+            .contains("差分が変わる push があれば")
     );
     for turn in 4..20 {
         h.body(1, &format!("言い分 {turn}"));
