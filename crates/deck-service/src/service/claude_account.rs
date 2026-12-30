@@ -851,6 +851,13 @@ impl Service {
         }
     }
 
+    /// どれかのアカウントに、戻る時刻を待っている枠切れの記録があるか。
+    pub(super) fn any_limit_waiting(&self) -> bool {
+        let now = self.clock.now();
+        let limits = self.account_limits().all();
+        limits.iter().any(|known| known.waiting(now))
+    }
+
     /// 企画の bot が使う既定のログインの枠が、bot のモデルで切れていると分かっていれば、また使えるとみなす
     /// 時刻と、それが Claude Code の知らせた時刻か（#843）。bot がいなければ `None`。
     pub(super) fn bot_limit(

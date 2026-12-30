@@ -81,6 +81,10 @@ impl Service {
     /// bot の会話のログインの枠が、そのモデルで切れていると分かっているか。戻る時刻を過ぎれば、戻ったかがまだ分からなくても
     /// `false`。まだ会話がなければ `false`。
     pub(crate) fn dot_limited(&self, id: &CoordinatorId) -> bool {
+        // どの枠も切れていなければ、bot のモデルと PC を調べない（調べるには状態の全体を読む）。
+        if !self.any_limit_waiting() {
+            return false;
+        }
         self.dot_phase(id).unwrap_or_else(|error| {
             eprintln!(
                 "deck-service: {id} の利用枠が切れているか分からないので、知らせを待たせない: {}",
@@ -95,7 +99,7 @@ impl Service {
             return Ok(None);
         };
         let mut session = self.find_session(&lock(&self.inner), &session)?;
-        // 設定を替えても、止まった会話の記録は前のモデルのまま残る。
+        // 設定を替えても、止まった会話の記録は前のモデルと PC のまま残る。
         if let Some((model, host)) = next {
             session.model = Some(model);
             session.host = host;
