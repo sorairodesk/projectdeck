@@ -103,7 +103,7 @@ pub fn OrderPanel(
         busy.set(true);
         error.set(None);
         spawn_local(async move {
-            // 保存できるとカードが作り直され、この欄の信号はなくなる。
+            // 保存できると値が変わってこの欄は作り直され、欄の信号はなくなる。
             if let Err(failed) = client::set_track_after(&track, after, auto_start, prompt).await {
                 error.try_set(Some(failed.to_string()));
             }
@@ -215,9 +215,11 @@ pub fn TrackModelPanel(
 
     let open = move |ev: leptos::ev::Event| {
         let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
-        if !details.has_attribute("open") || defaults.with_untracked(Option::is_some) {
+        // 開くたびに読み直す。読めるまでは、前のものを出しておく。
+        if !details.has_attribute("open") {
             return;
         }
+        error.set(None);
         if let Some(kind) = kind {
             spawn_local(async move {
                 if let Some(found) = fetch_suggestion(kind, project.get_value()).await {
@@ -244,7 +246,7 @@ pub fn TrackModelPanel(
         busy.set(true);
         error.set(None);
         spawn_local(async move {
-            // 保存できるとカードが作り直され、この欄の信号はなくなる。
+            // 保存できると値が変わってこの欄は作り直され、欄の信号はなくなる。
             if let Err(failed) = client::set_track_model(&track, model).await {
                 error.try_set(Some(format!("保存できません：{failed}")));
             }

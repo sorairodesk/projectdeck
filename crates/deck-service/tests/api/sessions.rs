@@ -1375,6 +1375,30 @@ async fn work_session_checkpoints_keep_list_and_restore_files() {
     // HEAD は動かさない。
     assert_eq!(git(&["rev-parse", "HEAD"]), head);
 
+    // チェックポイントからの差分。戻したあとの worktree は 1 と同じで、2（戻す前）には後のファイルがある。
+    let diff_path = format!("/v2/sessions/{id}/checkpoints/1/diff");
+    let same: CheckpointDiff = read(h.get(&diff_path).await).await;
+    assert_eq!(same.from.number, 1);
+    assert!(same.to.is_none());
+    assert!(same.files.is_empty());
+    let between: CheckpointDiff = read(h.get(&format!("{diff_path}?to=2")).await).await;
+    assert_eq!(between.to.map(|to| to.number), Some(2));
+    assert!(between.files.iter().any(|file| file.path == "later.rs"));
+    for (path, kind) in [
+        (
+            format!("/v2/sessions/{id}/checkpoints/9/diff"),
+            ApiErrorKind::NotFound,
+        ),
+        (format!("{diff_path}?to=9"), ApiErrorKind::NotFound),
+        (
+            format!("/v2/sessions/{id}/checkpoints/x1/diff"),
+            ApiErrorKind::Invalid,
+        ),
+        (format!("{diff_path}?to=x"), ApiErrorKind::Invalid),
+    ] {
+        error(h.get(&path).await, kind).await;
+    }
+
     // worktree のないセッションには使えない。
     let chat = h.start(SessionRole::Chat, "k2").await.session.id;
     error(
@@ -1397,6 +1421,14 @@ async fn work_session_checkpoints_keep_list_and_restore_files() {
         ApiErrorKind::NotFound,
     )
     .await;
+    for (session, kind) in [
+        (chat.0.as_str(), ApiErrorKind::Forbidden),
+        ("ext", ApiErrorKind::Forbidden),
+        ("none", ApiErrorKind::NotFound),
+    ] {
+        let path = format!("/v2/sessions/{session}/checkpoints/1/diff");
+        error(h.get(&path).await, kind).await;
+    }
 }
 
 /// 再起動で前の実行のもの（未確認）になった作業セッションは、定期整理で、紐づいた Track が Done なら

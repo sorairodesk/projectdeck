@@ -116,9 +116,9 @@ async fn three_failures_stop_every_automatic_start_and_ask_the_user() {
     assert_eq!(ask.work, Some(work_ref(1)));
     for part in [
         "3回続いた",
-        "1回目: ターンが失敗した",
+        "1回目: AI の応答がエラーで終わりました",
         "2回目",
-        "3回目: 「できなかった」",
+        "3回目: 作業が「できなかった」と報告しました：",
         "直し方が分からない",
     ] {
         assert!(ask.ask.contains(part), "{part}: {}", ask.ask);
@@ -561,6 +561,45 @@ async fn a_stopped_track_is_not_offered_to_the_bot_again() {
     h.service.start_ready_tracks().unwrap();
     h.advance(16 * 60);
     assert!(round(), "再開したら、また知らせる");
+}
+
+/// カードに出ている札の文と、Track の列。
+async fn shown(h: &Harness) -> (Option<String>, Column) {
+    let card = card_of(&h.state().await, 1);
+    let badge = card.display.order.and_then(|order| order.badge);
+    (badge.map(|badge| badge.label), card.track.column)
+}
+
+/// 作業中の Track のカードに、直近のわけと n/3 回を出す。列は動かさず、回数が 0 に戻ったら消す（#1385）。
+#[tokio::test]
+async fn the_card_shows_the_latest_reason_and_count_until_the_count_resets() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let worker = start(&h, &app).await;
+    put_in(&h, Column::InProgress, "column").await;
+    assert_eq!(shown(&h).await, (None, Column::InProgress));
+
+    let says = |text: &str| (Some(text.to_owned()), Column::InProgress);
+    fail(&h, &worker);
+    let first = "失敗 1/3回：AI の応答がエラーで終わりました";
+    assert_eq!(shown(&h).await, says(first));
+    h.emit(vec![finished(&worker, "t", Some("process_exited"), true)]);
+    let second = "失敗 2/3回：作業のプロセスが途中で終わりました";
+    assert_eq!(shown(&h).await, says(second));
+    reported(
+        &h,
+        &worker,
+        100,
+        r#"{"result":"failed","left":"直し方が分からない"}"#,
+    );
+    let third = "停止中 3/3回（再開は利用者が選ぶ）：\
+                 作業が「できなかった」と報告しました：直し方が分からない";
+    assert_eq!(shown(&h).await, says(third));
+
+    let ask = stops(&h).await.remove(0).id;
+    let answered = answer(&h, &ask, choice(0), "resume").await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    stops(&h).await;
+    assert_eq!(shown(&h).await, (None, Column::InProgress));
 }
 
 /// 文章では答えられない。再開したつもりで、止まったままになるのを防ぐ。

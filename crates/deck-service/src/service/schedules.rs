@@ -35,7 +35,7 @@ use deck_store::{QueueTarget, StoreError, StoredState};
 use super::attention_stale::unneeded;
 use super::merge_queue::notices::{clip, data_block};
 use super::quoted::quoted;
-use super::tracks::{MILESTONE_AUTHOR, MILESTONE_THREAD_PREFIX};
+use super::tracks::MILESTONE_AUTHOR;
 use super::{
     Service, api_error, conflict, draining_refusal, internal, invalid, lock, new_id, not_found,
     shown_message,
@@ -1106,7 +1106,7 @@ impl Service {
                     }
                 },
                 Stage::Posting => {
-                    let note = match self.post_to_track(entry, current) {
+                    let note = match self.post_to_track(current) {
                         Ok(()) => None,
                         Err(error) if self.schedule_gives_up(run, &error) => {
                             Some(format!("スレッドに書けなかった: {}", error.message))
@@ -1157,24 +1157,27 @@ impl Service {
         Ok(track.id)
     }
 
-    /// 頼みの文と確かめの出力を、Track のスレッドに書く。あとの節目も同じスレッドに入るよう、題の頭をそろえる。
-    fn post_to_track(&self, entry: &Entry, current: &Current) -> Result<(), ApiError> {
-        let track = current.track.as_ref().ok_or_else(|| not_found("Track"))?;
-        self.create_text_thread(
-            &entry.project,
-            &CreateTextThreadRequest {
-                // Track を作る鍵と同じにすると、別の要求として断られる。
-                idempotency_key: IdempotencyKey(format!("schedule-run:{}:post", current.run)),
-                title: format!("{MILESTONE_THREAD_PREFIX}{}", current.title),
-                body: current.post.clone(),
-                author: Some(MILESTONE_AUTHOR.into()),
-                anchor: Some(ThreadAnchor {
-                    channel: ChannelRef::Track(track.clone()),
-                    message: None,
-                }),
-            },
-        )?;
-        Ok(())
+    /// 頼みの文と確かめの出力を、Track のスレッドに書く。節目が先にスレッドを作っていれば、そこに書き足す。
+    fn post_to_track(&self, current: &Current) -> Result<(), ApiError> {
+        let id = current.track.as_ref().ok_or_else(|| not_found("Track"))?;
+        let state = lock(&self.inner).store.state()?;
+        let track = state.tracks.iter().find(|track| &track.id == id);
+        let track = track.ok_or_else(|| not_found("Track"))?;
+        // Track を作る鍵と同じにすると、別の要求として断られる。
+        let key = IdempotencyKey(format!("schedule-run:{}:post", current.run));
+        let posted = self.post_on_track_thread(track, &current.post, MILESTONE_AUTHOR, key.clone());
+        match posted {
+            Ok(_) => Ok(()),
+            // やり直しでは、1回目がスレッドの作成、2回目が投稿の追加になり、同じ鍵が別の要求として
+            // 断られる。この鍵が記録にあれば、この回の投稿はもう書けている。記録がなければ、ほかの失敗。
+            Err(error)
+                if error.kind == ApiErrorKind::Conflict
+                    && lock(&self.inner).store.idempotent_response(&key)?.is_some() =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// 作った Track の下調べを、企画の bot に1通頼んで、回を終える。頼まない予定なら、そのまま終える。

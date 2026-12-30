@@ -13,6 +13,7 @@
 // - 切れている間に開いて失敗した画面と一覧が、つながり直すと開き直さずに出る。
 // - 切れている間は取りに行かず、1回のつながり直しで同じ取得を2度しない。取れているものは取り直さない。
 // - 省通信の間は、発言の下のための一覧を読まない。
+// - 切れている間に届いた看板の取り直しの返事は入れず、手元の版から開き直して、間の出来事を受け直す（#2372）。
 // - 全体を取ったあとに届いた出来事も、ブラウザに残る。つながらないまま開き直しても、当てた状態が出る（#746）。
 
 import assert from "node:assert/strict";
@@ -251,6 +252,51 @@ async function main() {
       await drop(at, false, async () => {});
       await at.page.waitForTimeout(CALM_MS);
       assert.equal(count(at, list), 0, "取れているのに取り直した");
+      await finish(at);
+    },
+    async "切れている間に届いた全体の応答は入れず、つながり直すと間の出来事が届く"() {
+      const at = await open(`#/projects/${PROJECT}/threads`);
+      const since = [];
+      at.page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (url.pathname === "/v2/events") since.push(Number(url.searchParams.get("since")));
+      });
+      // 看板の取り直しの最初の1回だけ、返事を止めておく。
+      let held;
+      await at.page.route(/\/v2\/state$/, (route) => {
+        if (held) return route.continue();
+        held = route;
+      });
+      const made = await fetch(new URL("/v2/tracks", api), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ project: PROJECT, title: "切れている間の版の確かめ", column: "todo", idempotency_key: `reconnect-rev-${Date.now()}` }),
+      });
+      assert.ok(made.ok, `/v2/tracks が ${made.status}`);
+      await until(() => held, "看板を取り直し始めた");
+      line.cut();
+      const offline = at.page.locator("main > .notice", { hasText: "オフライン：サービスに届きません。" });
+      await offline.waitFor();
+      await thread("版が進むと届かない相談");
+      // 切れている間の出来事まで入った全体を、止めていた取り直しの返事にする。
+      const fresh = await (await fetch(new URL("/v2/state", api))).json();
+      await held.fulfill({ json: fresh });
+      await at.page.waitForTimeout(1_500);
+      // ブラウザ任せのつなぎ直しは前の URL を使うので、画面に手元の版から開き直させる。
+      since.length = 0;
+      await offline.getByRole("button", { name: "今すぐつなぐ" }).click();
+      await until(() => since.length > 0, "開き直した");
+      assert.ok(since[0] < fresh.rev, `手元の版が進んだ（since=${since[0]}、捨てる応答の版=${fresh.rev}）`);
+      at.gets.length = 0;
+      line.join();
+      await at.page.locator('[data-ui="thread-list"]', { hasText: "版が進むと届かない相談" }).waitFor();
+      await at.page.waitForTimeout(CALM_MS);
+      assert.equal(count(at, list), 1, "1回のつながり直しで、一覧を1度だけ取り直す");
+      // 捨てた看板は取り直し終えていて、それ以上は取りに行かない。
+      assert.ok(count(at, "/v2/state") > 0, "看板を取り直していない");
+      at.gets.length = 0;
+      await at.page.waitForTimeout(CALM_MS);
+      assert.equal(count(at, "/v2/state"), 0, "看板を取り直し続けている");
       await finish(at);
     },
     async "つながらないまま開き直しても、あとから届いた出来事まで当てた状態が出る"() {

@@ -469,7 +469,21 @@ impl Service {
         text: &str,
         key: &str,
     ) -> Result<(), ApiError> {
-        // スレッドがあるかを読んでから作るまでを、ほかの節目と重ねない（重なると2本できる。#1210）。
+        let key = IdempotencyKey(format!("milestone:{}:{key}", track.id.0));
+        self.post_on_track_thread(track, text, AUTHOR, key)?;
+        Ok(())
+    }
+
+    /// Track のスレッドに1件書き、書いたスレッドと投稿を返す。スレッドがなければ作る。節目とクラウドの
+    /// 作業の報告（`service/cloud.rs`）が使う。`runtime` と `inner` のロックを持たずに呼ぶ。
+    pub(in crate::service) fn post_on_track_thread(
+        &self,
+        track: &Track,
+        text: &str,
+        author: &str,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<(ThreadId, ThreadPostId), ApiError> {
+        // スレッドがあるかを読んでから作るまでを、ほかの投稿と重ねない（重なると2本できる。#1210、#2405）。
         let _posting = lock(&self.milestone_posting);
         let state = lock(&self.inner).store.state()?;
         let cloud = self.cloud_thread(&track.id);
@@ -489,18 +503,17 @@ impl Service {
                 .max_by_key(|t| t.created_at)
                 .map(|t| t.id.clone())
         });
-        let idempotency_key = IdempotencyKey(format!("milestone:{}:{key}", track.id.0));
         if let Some(thread) = known {
             let posted = self.add_text_post(
                 &thread,
                 &AddTextPostRequest {
                     idempotency_key: idempotency_key.clone(),
                     body: text.into(),
-                    author: Some(AUTHOR.into()),
+                    author: Some(author.into()),
                 },
             );
             match posted {
-                Ok(_) => return Ok(()),
+                Ok(post) => return Ok((thread, post.id)),
                 // スレッドが消えていれば、作り直す。
                 Err(error) if error.kind == ApiErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -513,7 +526,7 @@ impl Service {
                 idempotency_key,
                 title: format!("{prefix}{}", track.title),
                 body: text.into(),
-                author: Some(AUTHOR.into()),
+                author: Some(author.into()),
                 anchor: Some(ThreadAnchor {
                     channel: ChannelRef::Track(track.id.clone()),
                     message: None,
@@ -521,9 +534,9 @@ impl Service {
             },
         )?;
         if cloud.is_some() {
-            self.set_cloud_thread(&track.id, created.thread)?;
+            self.set_cloud_thread(&track.id, created.thread.clone())?;
         }
-        Ok(())
+        Ok((created.thread, created.first_post.id))
     }
 }
 

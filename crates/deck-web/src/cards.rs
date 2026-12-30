@@ -410,6 +410,19 @@ pub struct OrderEntry {
     pub next: Vec<OrderLine>,
 }
 
+/// カードの面で「bot の様子」の行に代えて出す札の文と色のクラス（#2219）。出すのは止まっている・
+/// 待っているわけの札だけで、進みを言う札（自動で始めた、前の Track は終わった）は重ねに置いたままにする。
+/// 黄色は判断待ちだけに使うので、前の Track の問題の札も面では待ちの色にする。
+pub fn face_reason(order: Option<&OrderEntry>) -> Option<(String, &'static str)> {
+    let (label, tone) = order?.badge.as_ref()?;
+    let tone = match *tone {
+        "ses-working" | "ses-done" => return None,
+        "ses-waiting" => "ses-idle",
+        other => other,
+    };
+    Some((label.clone(), tone))
+}
+
 /// 前後につながった Track 1つ。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OrderLine {
@@ -2137,6 +2150,22 @@ mod tests {
             started_at: at(),
             updated_at: Timestamp::from_unix_secs(secs).unwrap(),
         }
+    }
+
+    #[test]
+    fn face_shows_only_the_reasons_for_stopping_or_waiting() {
+        let order = |tone| OrderEntry {
+            badge: Some(("札".to_owned(), tone)),
+            after: Vec::new(),
+            next: Vec::new(),
+        };
+        let shown = |tone| face_reason(Some(&order(tone))).map(|(_, tone)| tone);
+        assert_eq!(shown("ses-idle"), Some("ses-idle"));
+        assert_eq!(shown("ses-failed"), Some("ses-failed"));
+        assert_eq!(shown("ses-waiting"), Some("ses-idle"));
+        assert_eq!(shown("ses-working"), None);
+        assert_eq!(shown("ses-done"), None);
+        assert_eq!(face_reason(None), None);
     }
 
     #[test]

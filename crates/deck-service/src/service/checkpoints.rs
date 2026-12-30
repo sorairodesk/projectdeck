@@ -40,6 +40,7 @@ use super::{MAX_PAGE, Service, api_error, conflict, invalid, is_ended, lock};
 use crate::worktree_checkpoint::{
     self, CheckpointError, ErrorKind, Meta, Restored, UserExcludes, clean_label, parse_number,
 };
+use crate::worktree_diff::Limits;
 
 /// 何ができるかを、断るときの文に入れる。
 const WHAT: &str = "チェックポイントを使える";
@@ -121,6 +122,45 @@ impl Service {
             session: id.clone(),
             checkpoints: listed.iter().map(|found| found.to_api()).collect(),
             max_checkpoints: MAX_CHECKPOINTS_PER_SESSION,
+        })
+    }
+
+    /// `checkpoint` から、`query.to` のチェックポイント（省くと今の worktree）までの変更。読むだけなので、
+    /// 作業中でも読め、worktree ごとの鍵も取らない。
+    pub fn checkpoint_diff(
+        &self,
+        id: &SessionId,
+        checkpoint: &str,
+        query: CheckpointDiffQuery,
+    ) -> Result<CheckpointDiff, ApiError> {
+        let number = checkpoint_number(checkpoint)?;
+        let (dir, _) = self.work_dir(id, WHAT)?;
+        let found = worktree_checkpoint::compare(
+            &dir,
+            &id.0,
+            number,
+            query.to,
+            Limits::default(),
+            &UserExcludes::from_env(),
+        )
+        .map_err(|error| checkpoint_error(id, error))?;
+        let mut files = found.files;
+        // 変更（diff）と同じく、鍵らしい文字列は返す前に伏せる（#228）。
+        let hidden = crate::redact::redact_diff(&mut files);
+        if !hidden.is_empty() {
+            eprintln!(
+                "deck-service: セッション {} のチェックポイントの差分に秘密の形の文字列があったので伏せた（{hidden}）",
+                id.0
+            );
+        }
+        Ok(CheckpointDiff {
+            generated_at: self.clock.now(),
+            session: id.clone(),
+            from: found.from.to_api(),
+            to: found.to.map(|to| to.to_api()),
+            files,
+            omitted_files: found.omitted_files,
+            truncated: found.truncated,
         })
     }
 

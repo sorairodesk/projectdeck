@@ -33,11 +33,17 @@
 //!   「戻す前」の記録を済ませてから書き換えるので、書き換えが途中で止まっても「戻す前」へ戻せる。
 //!   確かめ（[`plan_restore`]）と書き換え（[`RestorePlan::apply`]）は分けてあり、呼ぶ側はその間に
 //!   セッションが作業中でないことを確かめ直す。
+//! - 差分（[`compare`]、`worktree_checkpoint/diff.rs`）は読むだけで、書くオブジェクトは使い捨ての場所に
+//!   置く。
 //! - 一覧は ref とコミットのメッセージだけを読み、worktree は読まない（ファイルを読み直さず、
 //!   オブジェクトも増やさない）。
 //!
 //! 残るもの：確かめてから書き換えるまでの短い間に、利用者やほかのプログラムが無視されるファイルを
 //! 置くと防げない（エージェントは作業中でないことを確かめてから戻す）。
+
+mod diff;
+
+pub(crate) use diff::compare;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -977,10 +983,7 @@ pub(crate) fn state_commit(
         .map_err(|error| CheckpointError::git(format!("{}: {error}", dir.display())))?;
     let git = checkpoint_git(&dir, &UserExcludes::from_env())?;
     let head = head(&git)?;
-    let mut write = git.borrowing(git_dir.to_path_buf(), objects);
-    for setting in repo_settings(&git, &dir) {
-        write.add_config(setting);
-    }
+    let write = borrowed(&git, &dir, git_dir, objects);
     let (_temp, index) = temp_index()?;
     let tree = snapshot(&git, &write, &dir, &index, &head)?;
     let git = write;
@@ -1001,6 +1004,16 @@ pub(crate) fn state_commit(
         return Err(CheckpointError::git(format!("git commit-tree: {commit:?}")));
     }
     Ok(commit)
+}
+
+/// 使い捨てのリポジトリ `git_dir` を借りて動かす `git`。元のリポジトリの設定は、[`repo_settings`] の分
+/// だけを写す。
+fn borrowed<'a>(git: &Git<'a>, dir: &Path, git_dir: &Path, objects: ObjectDirs) -> Git<'a> {
+    let mut write = git.borrowing(git_dir.to_path_buf(), objects);
+    for setting in repo_settings(git, dir) {
+        write.add_config(setting);
+    }
+    write
 }
 
 /// チェックポイントの一覧（番号の大きい順）。ref とコミットのメッセージだけを読み、worktree は

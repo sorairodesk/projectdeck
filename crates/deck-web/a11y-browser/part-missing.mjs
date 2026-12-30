@@ -311,6 +311,64 @@ async function main() {
       await panel.waitFor({ state: "detached" });
       await finish(at);
     },
+    async "読み込み中と読めない bot の一時停止の欄の後ろで、判断待ちの A は効かず、欄の外の入力欄の Esc では閉じない"() {
+      for (const block of ["404", "hang"]) {
+        // 起動のときに読ませないでおくと、判断待ちの画面を読んだあとも、欄の中身だけが読まれていない。
+        const at = await open("#/", { block: "404" });
+        await at.page.waitForTimeout(2_000);
+        at.now.block = null;
+        const sent = [];
+        await at.page.route(/\/v2\/attention\/[^/]+\/answer$/, (route) => void sent.push(route.request().url()));
+        await go(at, "#/attention/sample-att-3");
+        await at.page.locator(".attention-detail .choice-recommended").waitFor();
+        at.now.block = block;
+        await at.page.locator('[data-ui="bot-control-button"]').click();
+        const panel = at.page.getByRole("dialog", { name: "bot の一時停止" });
+        if (block === "hang") await panel.getByText("読み込み中…").waitFor();
+        else await told(panel.locator('[data-ui="part-missing"]'));
+        await until(() => at.page.evaluate(() => document.activeElement?.closest(".bot-control-panel") != null), "焦点が欄に入った");
+
+        // 欄の中（上の帯の中）にある焦点は、それだけで A が効かないので、ページの地へ落としてから押す。
+        await at.page.evaluate(() => document.activeElement?.blur());
+        await at.page.keyboard.press("a");
+        await at.page.waitForTimeout(500);
+        const held = at.page.locator(".attention-detail .answer-hold");
+        assert.equal(await held.count(), 0, `${block}：欄の後ろの A が効いた`);
+
+        const field = at.page.locator(".attention-detail textarea").first();
+        await field.focus();
+        await at.page.keyboard.press("Escape");
+        await at.page.waitForTimeout(500);
+        assert.equal(await panel.count(), 1, `${block}：欄の外の入力欄の Esc で閉じた`);
+
+        // 欄を閉じれば同じキーが効く（上の「効かない」が、欄のためであること）。
+        await panel.getByRole("button", { name: "閉じる" }).click();
+        await panel.waitFor({ state: "detached" });
+        await at.page.evaluate(() => document.activeElement?.blur());
+        await at.page.keyboard.press("a");
+        await held.waitFor();
+        await held.getByRole("button", { name: "取り消す" }).click();
+        await held.waitFor({ state: "detached" });
+        assert.deepEqual(sent, [], "答えを送った");
+        await finish(at);
+      }
+    },
+    async "知らせの外に焦点があるときに要素を選ぶ部品が読めても、焦点は元の所に残る"() {
+      const at = await open("#/", { block: "404" });
+      await at.page.waitForTimeout(2_000);
+      await at.page.keyboard.press("Alt+Shift+KeyP");
+      const notice = missing(at, ".up-missing");
+      await told(notice);
+      const link = at.page.locator('.deck-nav a[href="#/attention"]');
+      await link.focus();
+      at.now.block = null;
+      line.cut();
+      await at.page.locator(".top .link-state.offline").waitFor();
+      line.join();
+      await notice.waitFor({ state: "detached" });
+      assert.equal(await link.evaluate((element) => document.activeElement === element), true, "焦点が奪われた");
+      await finish(at);
+    },
     async "要素を選ぶ部品がつながり直して読めても、焦点はページの先頭へ戻らない"() {
       const at = await open("#/", { block: "404" });
       await at.page.waitForTimeout(2_000);
@@ -430,10 +488,10 @@ async function main() {
             await at.page.waitForTimeout(500);
             assert.doesNotMatch(await at.page.locator("main").innerText(), /書き込みは止めて/, route);
           }
-          // 失敗の赤い帯は、止めていても出る。
+          // 失敗の赤い帯は、止めていても出る。帯はそれ1本だけ。
           const failure = at.page.locator('main [data-ui="source-failure"]', { hasText: "GitHub Projects との同期に失敗しています。" });
           if (state === "failed") await failure.waitFor();
-          else assert.equal(await at.page.locator("main > .notice").count(), 0, "上の帯が出た");
+          assert.equal(await at.page.locator("main > .notice").count(), state === "failed" ? 1 : 0, "上の帯の数が違う");
           // 右上の道具は、何にも隠れずに押せる（押しはしない）。
           for (const tool of await at.page.locator(".top button:visible, .top a:visible").all()) await tool.click({ trial: true });
 
@@ -468,6 +526,8 @@ async function main() {
             assert.ok(found.cut <= 1 && found.out <= 1, `文が切れる：${JSON.stringify(found)}`);
             assert.equal(found.close, false, "閉じるボタンに重なる");
           }
+          // 失敗していれば、失敗の文と補足が同じ行に並ぶ。
+          if (state === "failed") assert.match(await row.innerText(), /失敗（.+ の内容を表示）/, "行に失敗の文がない");
           // 取得元の印と「接続」の印は、止めていても変わらない。
           if (state === "ok") {
             assert.equal(await row.locator(".link-state.online").count(), 1, "取得元の印");

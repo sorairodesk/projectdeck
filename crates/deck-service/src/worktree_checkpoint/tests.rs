@@ -1,6 +1,9 @@
 use std::process::{Command, Stdio};
 
+use deck_api::DiffFileStatus;
+
 use super::*;
+use crate::worktree_diff::Limits;
 
 const SESSION: &str = "s-1";
 
@@ -638,4 +641,150 @@ fn a_nested_repository_without_commits_is_left_out_and_left_alone() {
     assert_eq!(read(&repo.join("a.txt")).as_deref(), Some("first\n"));
     assert_eq!(read(&sub.join("note.txt")).as_deref(), Some("2\n"));
     assert!(sub.join(".git").is_dir());
+}
+
+fn compare_all(repo: &Path, from: u32, to: Option<u32>, limits: Limits) -> diff::Compared {
+    compare(repo, SESSION, from, to, limits, &UserExcludes::default()).unwrap()
+}
+
+/// パスの順の（パス、元のパス、変わり方）。
+fn statuses(found: &diff::Compared) -> Vec<(&str, Option<&str>, DiffFileStatus)> {
+    let mut list: Vec<_> = found
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.old_path.as_deref(), file.status))
+        .collect();
+    list.sort_by_key(|entry| entry.0);
+    list
+}
+
+/// 差分の全部の行の本文。
+fn texts(found: &diff::Compared) -> String {
+    found
+        .files
+        .iter()
+        .flat_map(|file| &file.hunks)
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| format!("{}\n", line.text))
+        .collect()
+}
+
+#[test]
+fn checkpoint_diffs_show_changes_and_leave_the_repository_alone() {
+    let dir = repo();
+    let repo = dir.path();
+    fs::write(repo.join("gone.txt"), "gone\n").unwrap();
+    fs::write(repo.join("old.txt"), "same 1\nsame 2\nsame 3\n").unwrap();
+    create(repo, SESSION, &manual(1_000), 50).unwrap();
+
+    fs::write(repo.join("a.txt"), "2\n").unwrap();
+    fs::remove_file(repo.join("gone.txt")).unwrap();
+    fs::rename(repo.join("old.txt"), repo.join("new.txt")).unwrap();
+    fs::write(repo.join("added.txt"), "added\n").unwrap();
+    fs::write(repo.join("x.log"), "ignored\n").unwrap();
+    create(repo, SESSION, &manual(2_000), 50).unwrap();
+
+    let view = user_view(repo);
+    let objects = object_count(repo);
+    use DiffFileStatus::{Added, Deleted, Modified, Renamed, Untracked};
+    let between = compare_all(repo, 1, Some(2), Limits::default());
+    assert_eq!(
+        (between.from.number, between.to.as_ref().unwrap().number),
+        (1, 2)
+    );
+    assert_eq!(
+        statuses(&between),
+        [
+            ("a.txt", None, Modified),
+            ("added.txt", None, Added),
+            ("gone.txt", None, Deleted),
+            ("new.txt", Some("old.txt"), Renamed),
+        ]
+    );
+    assert!(!between.truncated);
+    assert!(
+        compare_all(repo, 2, Some(2), Limits::default())
+            .files
+            .is_empty()
+    );
+
+    // 今の作業フォルダと比べる。追跡していないファイルはそう示す。
+    fs::write(repo.join("later.txt"), "later\n").unwrap();
+    let now = compare_all(repo, 2, None, Limits::default());
+    assert!(now.to.is_none());
+    assert_eq!(statuses(&now), [("later.txt", None, Untracked)]);
+    assert!(texts(&now).contains("later"));
+
+    // 読むだけ。索引・HEAD・ブランチ・ファイル・.git のオブジェクトは変わらない。
+    assert_eq!(user_view(repo), view);
+    assert_eq!(object_count(repo), objects);
+    assert_eq!(read(&repo.join("a.txt")).unwrap(), "2\n");
+    assert_eq!(read(&repo.join("x.log")).unwrap(), "ignored\n");
+}
+
+#[test]
+fn checkpoint_diffs_hide_files_that_are_ignored_now() {
+    let dir = repo();
+    let repo = dir.path();
+    // まだ無視していないときに残すと、チェックポイントに入る。
+    fs::write(repo.join(".env"), "TOKEN=first-value\n").unwrap();
+    fs::create_dir_all(repo.join("private")).unwrap();
+    fs::write(repo.join("private/note.txt"), "private-value\n").unwrap();
+    create(repo, SESSION, &manual(1_000), 50).unwrap();
+    fs::write(repo.join(".env"), "TOKEN=second-value\n").unwrap();
+    create(repo, SESSION, &manual(2_000), 50).unwrap();
+    fs::write(repo.join(".gitignore"), "target/\n*.log\n.env\nprivate/\n").unwrap();
+    // 無視するフォルダが symlink に替わっていても、読める。
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(repo.join("private")).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
+        std::os::unix::fs::symlink("target", repo.join("private")).unwrap();
+    }
+
+    for to in [Some(2), None] {
+        let found = compare_all(repo, 1, to, Limits::default());
+        let shown = texts(&found);
+        assert!(!shown.contains("value"), "{to:?}: {shown}");
+        assert!(
+            found
+                .files
+                .iter()
+                .all(|file| file.path != ".env" && !file.path.starts_with("private/")),
+            "{to:?}"
+        );
+    }
+}
+
+#[test]
+fn checkpoint_diffs_are_cut_at_the_limits_and_unknown_numbers_are_not_found() {
+    let dir = repo();
+    let repo = dir.path();
+    create(repo, SESSION, &manual(1_000), 50).unwrap();
+    fs::write(repo.join("b.txt"), "1\n2\n3\n").unwrap();
+    fs::write(repo.join("c.txt"), "1\n").unwrap();
+
+    let limits = Limits {
+        files: 1,
+        lines_per_file: 2,
+        ..Limits::default()
+    };
+    let found = compare_all(repo, 1, None, limits);
+    assert!(found.truncated);
+    assert_eq!(found.omitted_files, 1);
+    assert_eq!(found.files.len(), 1);
+    assert!(found.files[0].truncated);
+
+    for (from, to) in [(9, None), (1, Some(9))] {
+        let error = compare(
+            repo,
+            SESSION,
+            from,
+            to,
+            Limits::default(),
+            &UserExcludes::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+    }
 }
