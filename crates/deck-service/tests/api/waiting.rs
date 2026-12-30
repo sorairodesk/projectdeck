@@ -460,6 +460,37 @@ async fn a_stopped_bot_does_not_wait_for_the_limit_of_its_former_device() {
     }
 }
 
+/// bot にまだ会話がなくても、次に起こすモデルと PC の枠が戻るまで待ち、戻ったら1回だけ渡す（#2365）。
+#[tokio::test]
+async fn notices_wait_for_the_limit_before_the_bot_has_a_conversation() {
+    for (kind, known, waits) in [
+        (RateLimitKind::Session, true, true),
+        (RateLimitKind::Session, false, true),
+        // 起こすモデル（Opus）に当たらない枠では、待たない。
+        (RateLimitKind::Haiku, true, false),
+    ] {
+        let case = format!("{kind:?} {known}");
+        let (h, _app, work) = working().await;
+        bot_limit(&h, kind, known);
+        work_ends(&h, &work, "t1");
+        assert_eq!(notices(&h), usize::from(!waits), "{case} {:?}", h.sent());
+        if !waits {
+            continue;
+        }
+        let list = dot_queue(&h).await;
+        let held = Some(WaitHold::UsageLimit);
+        assert_eq!((list.messages.len(), list.hold), (1, held), "{case}");
+        // 時刻が分からなければ、30分後に試す。
+        h.advance(if known { BACK } else { 30 * 60 + 60 });
+        look(&h);
+        assert_eq!(notices(&h), 1, "{case} {:?}", h.sent());
+        assert!(dot_queue(&h).await.messages.is_empty(), "{case}");
+        h.advance(BACK);
+        look(&h);
+        assert_eq!(notices(&h), 1, "{case}");
+    }
+}
+
 /// bot の会話が使わないアカウントとモデルの枠では、待たない。
 #[tokio::test]
 async fn notices_do_not_wait_for_a_limit_the_bot_does_not_use() {
