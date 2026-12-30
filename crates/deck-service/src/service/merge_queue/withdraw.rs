@@ -134,8 +134,13 @@ impl Retry {
 
     /// 自動マージを有効にするのを、また頼んでよいか。
     pub(super) fn may_ask(self, now: Timestamp) -> bool {
-        self.refused
-            .is_none_or(|(at, times)| now.unix_secs() - at.unix_secs() >= refused_wait(times))
+        self.next_ask().is_none_or(|next| now >= next)
+    }
+
+    /// 断られたあと、また頼んでよくなる時刻。断られていなければ `None`。
+    pub(super) fn next_ask(self) -> Option<Timestamp> {
+        let (at, times) = self.refused?;
+        Timestamp::from_unix_secs(at.unix_secs() + refused_wait(times))
     }
 
     /// 印を、また付け外ししてよいか。
