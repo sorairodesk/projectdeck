@@ -224,6 +224,27 @@ impl Service {
         }
     }
 
+    /// 記録に残っている、この記録を書く版が始めた会話。前の版が始めた会話は載らない。読めなければ `None`。
+    pub(super) fn logged_starts(&self) -> Option<HashSet<SessionId>> {
+        let bytes = match fs::read(&self.start_log_file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(HashSet::new()),
+            Err(error) => {
+                eprintln!("deck-service: 作業を始めた記録を読めなかった: {error}");
+                return None;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let lines = text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok());
+        let started = lines.filter_map(|line: Line| match line.what {
+            StartEvent::Started { session, .. } => Some(session),
+            StartEvent::Waited { .. } | StartEvent::Dropped { .. } => None,
+        });
+        Some(started.collect())
+    }
+
     /// 作業を始めるのを待たせているわけと、始めた・待った数の集計（`GET /v2/start-stats`）。
     pub fn start_stats(&self, query: &StartStatsQuery) -> Result<StartStats, ApiError> {
         let days = query.days.unwrap_or(START_STATS_DEFAULT_DAYS);

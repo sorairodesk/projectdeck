@@ -258,6 +258,64 @@ async fn the_users_start_is_not_taken_for_the_bots() {
     assert_eq!(log(&h).len(), 2);
 }
 
+/// 作業の会話を `id` で置く（前の版が始めた分は、この版の記録に載らない）。
+fn conversation(h: &Harness, id: &str) {
+    put_state(h, id, SessionState::Idle);
+}
+
+/// 会話を、`issue` の作業と `track_of` の Issue の Track につなぐ。
+async fn bind(h: &Harness, id: &str, issue: u32, track_of: u32) {
+    let track = TrackId(track_id(h, track_of).await);
+    let targets = [
+        BindingTarget::Work(work_ref(issue)),
+        BindingTarget::Track(track),
+    ];
+    h.emit(
+        targets
+            .map(|target| {
+                DeckEvent::BindingAdded(WorkBinding {
+                    target,
+                    session: SessionId(id.into()),
+                })
+            })
+            .to_vec(),
+    );
+}
+
+/// 待っていた頼みを前の版が始めると、この版には始まった記録がない。待ちのあとで始まった同じ Track と Issue の会話が
+/// あれば始まったものとし、なければ始めずにやめたままにする（#2169）。
+#[tokio::test]
+async fn a_wait_the_previous_version_started_is_not_dropped() {
+    let (h, app) = one_slot(None).await;
+    let first = started_session(&start(&h, &app, 1).await);
+    put_state(&h, &first, SessionState::Working);
+    conversation(&h, "before");
+    h.advance(60);
+    assert_eq!(start(&h, &app, 2).await["status"], "waiting");
+    // 前の版は、待ちの控えを残さない。
+    move_to(&h, 2, Column::Idea, "idea").await;
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(states(&view(&h).await), [ActState::Dropped, ActState::Done]);
+
+    // 待ちより前からある会話と、別の Issue の会話は、この頼みの始まりではない。
+    h.advance(60);
+    bind(&h, "before", 2, 2).await;
+    conversation(&h, "other-issue");
+    bind(&h, "other-issue", 1, 2).await;
+    assert_eq!(states(&view(&h).await), [ActState::Dropped, ActState::Done]);
+
+    conversation(&h, "old-version");
+    bind(&h, "old-version", 2, 2).await;
+    let shown = view(&h).await;
+    assert_eq!(states(&shown), [ActState::Started, ActState::Done]);
+    let act = &shown.acts[0];
+    assert_eq!(act.target.session, Some(SessionId("old-version".into())));
+    assert_eq!(act.target.issues, ["o/r#2"]);
+    assert!(act.started_at.unwrap() > act.at);
+    assert!(act.undo.is_some());
+    assert_eq!(log(&h).len(), 2, "読むだけで、書き足さない");
+}
+
 /// 区画を待つ頼みを残したまま、頼み直しが先に始まっても、残った頼みが届いたら、その待ちの行と結ぶ。
 #[tokio::test]
 async fn an_older_wait_that_is_delivered_later_is_recorded() {
