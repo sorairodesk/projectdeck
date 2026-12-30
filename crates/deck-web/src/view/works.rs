@@ -801,13 +801,16 @@ fn TrackCardView(
                 <span class="work-title">{title}</span>
             </span>
             {match reason {
-                Some((label, tone)) => view! {
-                    <span class=format!("work-status {tone}") title=label.clone() data-ui="work-reason">
-                        <i class="dot"></i>
-                        {label}
-                    </span>
+                Some((label, tone)) => {
+                    let title = label.clone();
+                    view! {
+                        <span class=format!("work-status {tone}") title=title data-ui="work-reason">
+                            <i class="dot"></i>
+                            {label}
+                        </span>
+                    }
+                    .into_any()
                 }
-                .into_any(),
                 None => agent_line(tone, agent, observed_at, sessions.steps).into_any(),
             }}
             <span class="work-meta">
