@@ -5,7 +5,8 @@
 //
 // 見ること：待っている PR のカードだけに「キューから外す」が出ること、確かめてから1回だけ外すこと、外すと「キューに
 // 入れる」に戻ること、断られたらわけがカードに出てやり直せること、キーボードだけでもできること（途中で操作の欄が
-// 隠れない）、merge 済みと別のリポジトリの同じ番号では出ないこと、本番に入ると言わないこと、狭い画面で横にはみ出さない
+// 隠れない）、観測の時刻が変わって取り直しても確かめと焦点が残ること、返事を待つ間に取り直しても断られたわけが出ること、
+// merge 済みと別のリポジトリの同じ番号では出ないこと、本番に入ると言わないこと、狭い画面で横にはみ出さない
 // こと、axe の違反がないこと。画面の写真を queue-move/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
@@ -37,6 +38,9 @@ const ENTRY = {
 };
 const OUT_ASK = "#41 を外すと、今の変更は自動では入りません。新しい push があると、また入ることがあります。止めておくなら、GitHub で hold ラベルを付けます。";
 const IN_ASK = "#41 を入れると、検査が通ったときに、マージキューの merge 先に merge されます。";
+// 観測の時刻の前と後。カードの状態の title に、日本時間の時刻で出る。
+const SEEN = { at: "2026-12-30T01:02:00Z", shown: "10:02" };
+const SEEN_LATER = { at: "2026-12-30T03:04:00Z", shown: "12:04" };
 
 async function main() {
   const [webDir, api] = process.argv.slice(2);
@@ -51,9 +55,9 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
   /// 看板を開き、#12 のカードの操作を出す。`queue` はキューの件（`null` ならなし）、`refuse` は外すのを断る回数、`held`
-  /// なら、返事を `at.release()` まで待たせる。
-  async function open({ mobile = false, theme = "dark", queue = ENTRY, refuse = 0, held = false } = {}) {
-    const now = { queue, refuse };
+  /// なら、返事を `at.release()` まで待たせる。`observed` は、カードの観測の時刻（`at.observe` で変える）。
+  async function open({ mobile = false, theme = "dark", queue = ENTRY, refuse = 0, held = false, observed } = {}) {
+    const now = { queue, refuse, observed };
     let release;
     const free = held ? new Promise((done) => (release = done)) : undefined;
     const context = await browser.newContext({
@@ -77,6 +81,11 @@ async function main() {
       card.display.queue = waiting ? { label: "キュー 先頭", tone: "working" } : undefined;
       card.display.enqueue = waiting || now.queue?.state === "merged" ? undefined : PR;
       snapshot.merge_queue = now.queue ? [now.queue] : [];
+      if (now.observed) {
+        // 観測の時刻は、状態の分かるカードにだけ出る。
+        card.activity ??= "idle";
+        card.observed_at = now.observed.at;
+      }
       await route.fulfill({ response, json: snapshot });
     });
     await page.route(/\/v2\/merge-queue(\/[^/]+\/remove)?$/, async (route) => {
@@ -89,6 +98,15 @@ async function main() {
       }
       now.queue = pathname.endsWith("/remove") ? { ...ENTRY, state: "removed" } : ENTRY;
       return route.fulfill({ json: now.queue });
+    });
+    // 取り直しの合図を入れられるように、出来事の流れを覚える。
+    await page.addInitScript(() => {
+      window.EventSource = class extends window.EventSource {
+        constructor(...args) {
+          super(...args);
+          window.deckStream = this;
+        }
+      };
     });
     await page.goto(`${base}/web/?theme=${theme}#/projects/shop`);
     const card = page.locator('[data-ui="work-card"]').filter({ has: page.locator(".issue", { hasText: /^#12$/ }) });
@@ -104,8 +122,21 @@ async function main() {
       await card.waitFor();
       await at.show();
     };
+    at.seen = (time) => card.locator(`.work-status[title*="${time.shown}"]`).waitFor({ state: "attached" });
+    /// 開き直さずに、観測の時刻だけを変えて全体を取り直させ、描き直されるまで待つ。
+    at.observe = async (time) => {
+      now.observed = time;
+      await page.waitForFunction(() => window.deckStream?.readyState === EventSource.OPEN);
+      await page.evaluate(() => {
+        const event = { kind: "gap", data: { since: 0, reason: "検査" } };
+        window.deckStream.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ rev: 1_000_000, at: new Date().toISOString(), event }) }));
+      });
+      await at.seen(time);
+    };
     return at;
   }
+
+  const hasFocus = (locator) => locator.evaluate((el) => el === document.activeElement);
 
   async function sound({ page }, what) {
     const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
@@ -188,6 +219,37 @@ async function main() {
       await at.page.keyboard.press("Enter");
       await at.button("外す").waitFor({ state: "detached" });
       assert.equal(at.sent.length, 2);
+      assert.deepEqual(at.errors, []);
+    },
+    async "確かめを開いたまま観測の時刻が変わっても、確かめと焦点が残る"() {
+      for (const mobile of [false, true]) {
+        const at = await open({ mobile, observed: SEEN });
+        await at.show();
+        await at.seen(SEEN);
+        await at.press(at.button("キューから外す"));
+        await at.card.getByText(OUT_ASK, { exact: true }).waitFor();
+        await at.button("やめる").focus();
+        const before = await at.button("やめる").elementHandle();
+        await at.observe(SEEN_LATER);
+        assert.ok(await at.card.getByText(OUT_ASK, { exact: true }).isVisible(), "確かめが消えた");
+        assert.ok(await before.evaluate((el) => el === document.activeElement), "焦点が消えた");
+        assert.deepEqual(at.sent, []);
+        assert.deepEqual(at.errors, []);
+      }
+    },
+    async "返事を待つ間にカードを描き直しても、断られたわけが出る"() {
+      const at = await open({ held: true, refuse: 1, observed: SEEN });
+      await at.show();
+      await at.seen(SEEN);
+      await at.button("キューから外す").click();
+      const go = at.button("外す");
+      await go.click();
+      await at.card.locator('.queue-move button[aria-disabled="true"]').first().waitFor();
+      await at.observe(SEEN_LATER);
+      at.release();
+      await at.card.getByText(/キューから外せません：.*GitHub が断った/).waitFor();
+      assert.ok(await hasFocus(go), "断られたら焦点が消えた");
+      assert.deepEqual(at.sent, ["/v2/merge-queue/mq1/remove"]);
       assert.deepEqual(at.errors, []);
     },
     async "続けて2回押しても、確かめを飛ばさない"() {
