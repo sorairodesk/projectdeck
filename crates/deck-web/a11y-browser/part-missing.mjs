@@ -418,14 +418,16 @@ async function main() {
           const source = { ...board, state, held_writes: held, message: state === "failed" ? "取得できない" : undefined };
           const before = (page) =>
             page.route(/\/v2\/state$/, async (at) => {
-              const response = await at.fetch();
+              const response = await at.fetch().catch(() => null);
+              if (!response) return at.abort("connectionreset");
               return at.fulfill({ response, json: { ...(await response.json()), sources: [github, claude, source] } });
             });
           const at = await open(`#/projects/${PROJECT}`, { theme, mobile, before });
           await at.page.locator('main [data-ui="works-head"]').waitFor();
-          for (const route of ["#/", "#/attention", "#/ideas", `#/projects/${PROJECT}`]) {
+          // 帯は画面の中身より先に出るので、行き先ごとの中身は待たず、描き直す間だけ置く。中身の少ない画面もある。
+          for (const route of ["#/attention", "#/ideas", "#/", `#/projects/${PROJECT}`]) {
             await go(at, route);
-            await at.page.locator("main [data-ui]").first().waitFor({ state: "attached" });
+            await at.page.waitForTimeout(500);
             assert.doesNotMatch(await at.page.locator("main").innerText(), /書き込みは止めて/, route);
           }
           // 失敗の赤い帯は、止めていても出る。
@@ -435,6 +437,9 @@ async function main() {
           // 右上の道具は、何にも隠れずに押せる（押しはしない）。
           for (const tool of await at.page.locator(".top button:visible, .top a:visible").all()) await tool.click({ trial: true });
 
+          // 左の欄の「その他」はホームで開く（ほかの検査と同じ）。
+          await go(at, "#/");
+          await at.page.locator("main [data-ui]").first().waitFor({ state: "attached" });
           if (mobile) await at.page.locator('[data-ui="tab-item"][data-ui-key="more"]').click();
           const menu = at.page.locator(mobile ? ".sheet" : ".nav-more");
           if (!mobile && !(await menu.count())) await at.page.locator('[data-ui="nav-more"]').click();
@@ -466,7 +471,8 @@ async function main() {
           // 取得元の印と「接続」の印は、止めていても変わらない。
           if (state === "ok") {
             assert.equal(await row.locator(".link-state.online").count(), 1, "取得元の印");
-            await menu.locator(".menu-line > .link-state.online", { hasText: /^接続$/ }).waitFor();
+            const section = menu.locator("section", { has: at.page.locator('[data-ui="source-status"]') });
+            await section.locator("p.menu-line > .link-state.online", { hasText: /^接続$/ }).waitFor();
           }
           await shot(at, `held-writes-${held ?? "none"}-${state}-${name}`);
           await finish(at);
