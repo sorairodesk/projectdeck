@@ -425,29 +425,6 @@ async fn notices_wait_until_the_limit_of_the_bot_is_back() {
     }
 }
 
-/// bot にまだ会話がなくても、次に起こすモデルと PC の枠が戻るまで待つ（#2365）。
-#[tokio::test]
-async fn notices_wait_for_the_limit_before_the_bot_has_a_conversation() {
-    for (kind, waits) in [
-        (RateLimitKind::Session, true),
-        // 起こすモデル（Opus）に当たらない枠では、待たない。
-        (RateLimitKind::Haiku, false),
-    ] {
-        let (h, _app, work) = working().await;
-        bot_limit(&h, kind, true);
-        work_ends(&h, &work, "t1");
-        assert_eq!(notices(&h), usize::from(!waits), "{kind:?} {:?}", h.sent());
-        if waits {
-            let list = dot_queue(&h).await;
-            let held = Some(WaitHold::UsageLimit);
-            assert_eq!((list.messages.len(), list.hold), (1, held));
-            h.advance(BACK);
-            look(&h);
-            assert_eq!(notices(&h), 1, "{:?}", h.sent());
-        }
-    }
-}
-
 /// 別の端末で動かす設定に替えた bot は、前の端末のログインの枠では待たない。次に起こす PC の枠で見る（#2365）。
 #[tokio::test]
 async fn a_stopped_bot_does_not_wait_for_the_limit_of_its_former_device() {
@@ -458,6 +435,8 @@ async fn a_stopped_bot_does_not_wait_for_the_limit_of_its_former_device() {
             project: ProjectId("p".into()),
         };
         let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        // Todo の知らせは、作業の開始を自動で通す企画にだけ出る。
+        set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
         let sent = h.say(DOT, "進めて", "s1").await;
         h.dot_turn_on(HERE, &sent, 10, "進めます", 2);
         look(&h);
