@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/sessions/{session}/checkpoints/{checkpoint}/diff` の問い合わせ。",
+  "properties": {
+    "to": {
+      "description": "比べる先のチェックポイントの番号。省くと今の worktree と比べる。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "title": "CheckpointDiffQuery",
+  "type": "object"
+}

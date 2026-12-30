@@ -16,6 +16,9 @@
 //!   こと自体も戻せる。戻すのはファイルだけで、会話・`HEAD`・ブランチ・利用者の索引は戻さない（エージェン
 //!   トが後で積んだコミットはブランチに残り、ファイルの中身だけがその時点に戻る）。作業中（ターンを処理
 //!   している、判断や入力を待っている、起こす順番を待っている）のセッションでは断る。
+//! - 差分（`GET /v2/sessions/{session}/checkpoints/{checkpoint}/diff`、[`CheckpointDiff`]）：チェックポイント
+//!   から、別のチェックポイントか今の worktree までの変更を返す。今は型とルートだけで、サービスは
+//!   まだ対応せず `conflict` を返す。
 //!
 //! 会話をその時点から分けて続ける（fork）は、まだない（`deck-service` の `service/checkpoints.rs` の
 //! 先頭の説明）。
@@ -24,7 +27,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::{IdempotencyKey, SessionId, Timestamp};
+use crate::{DiffFile, IdempotencyKey, SessionId, Timestamp};
 
 /// 1つのセッションが持つチェックポイントの数の上限。超えたら古いもの（番号の小さいもの）から消す。
 pub const MAX_CHECKPOINTS_PER_SESSION: u32 = 50;
@@ -121,4 +124,32 @@ pub struct RestoreCheckpointOutcome {
     pub restored: Checkpoint,
     /// 戻す前に残した、今の状態（「戻す前」）。これへ戻せば、戻したことを取り消せる。
     pub kept: Checkpoint,
+}
+
+/// `GET /v2/sessions/{session}/checkpoints/{checkpoint}/diff` の問い合わせ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointDiffQuery {
+    /// 比べる先のチェックポイントの番号。省くと今の worktree と比べる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u32>,
+}
+
+/// チェックポイントからの変更。起点のブランチとの差分（[`crate::SessionDiff`]）とは別の型。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointDiff {
+    /// この応答を作った時刻。
+    pub generated_at: Timestamp,
+    pub session: SessionId,
+    /// 比べる元（パスの `{checkpoint}`）。
+    pub from: Checkpoint,
+    /// 比べた先。今の worktree と比べたときは省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<Checkpoint>,
+    pub files: Vec<DiffFile>,
+    /// 上限（[`crate::MAX_DIFF_FILES`]）を超えて並べなかったファイルの数。
+    pub omitted_files: u32,
+    /// どこかを上限で切った（ファイルを省いた、行を省いた、出力が大きすぎて読み切らなかった）。
+    pub truncated: bool,
 }

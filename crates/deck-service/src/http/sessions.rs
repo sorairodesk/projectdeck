@@ -108,6 +108,11 @@ pub(super) fn dispatch(
         SessionRoute::RestoreCheckpoint => {
             json(service.restore_checkpoint(&session(), &param(1), body(headers, payload)?)?)
         }
+        // 型とルートだけを先に入れた（#3015）。差分を作る処理は #100 の実装で入れる。
+        SessionRoute::GetCheckpointDiff => Err(crate::service::api_error(
+            ApiErrorKind::Conflict,
+            "チェックポイントからの差分は、まだ対応していない",
+        )),
         SessionRoute::AddBinding => json(service.add_binding(body(headers, payload)?)?),
         SessionRoute::RemoveBinding => json(service.remove_binding(body(headers, payload)?)?),
     }
