@@ -37,5 +37,6 @@ DECK_CONTRACT_CLAUDE="$claude" cargo test -p deck-agent --test contract_claude -
 | 断ると道具が動かず、結果がエラーで入って理由がモデルに届く | `denying_a_permission_does_not_run_the_tool` |
 | 答える前の中断で確認が取り下げになり、後から答えられない | `interrupting_before_the_answer_dismisses_the_permission` |
 | 入力・出力・キャッシュの数、費用、コンテキストの大きさ | `usage_is_counted_per_turn_and_in_total` |
+| 権限のモードが起動のときと、ターンの途中で変わったときに申告される | `the_permission_mode_is_declared_at_start_and_when_it_changes` |
 
 承認の試験で CLI が動かすコマンドは、試験の作業フォルダに空のファイルを作る `touch` だけです。

@@ -582,7 +582,7 @@ impl Machine {
         Ok((risk != pending.risk).then_some(risk))
     }
 
-    /// 今の CLI の権限のモード。CLI の `init` が言ったものを、なければ起動で渡したものを使う。
+    /// 今の CLI の権限のモード。CLI が `init` か `status` で最後に言ったものを、なければ起動で渡したものを使う。
     fn permission_mode(&self) -> Option<&str> {
         self.session
             .permission_mode
@@ -910,7 +910,14 @@ impl Machine {
                 }
                 _ => {}
             },
-            Some("status") => self.compacting = value["status"] == "compacting",
+            Some("status") => {
+                self.compacting = value["status"] == "compacting";
+                // ターンの途中で権限のモードが変わると（`EnterPlanMode` など）、次の `init` を待たずに
+                // ここで申告が来る。読まないと、毎回は聞かないモードに移っても `auto` が効き続ける。
+                if let Some(mode) = str_of(value, "permissionMode") {
+                    self.session.permission_mode = Some(mode.to_string());
+                }
+            }
             // 動いている裏の作業の、変わったあとの全部。始まりと終わりの対は数えず、届いた一覧で
             // 置き換える。`ambient` は見張りなどで、作業ではない。
             Some("background_tasks_changed") => {
