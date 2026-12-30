@@ -1433,6 +1433,7 @@ mod strict {
             answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![index],
                 edits: Some(edits.into()),
+                reason: None,
             })),
             resolved_at: at(10),
             resolution: None,

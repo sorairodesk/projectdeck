@@ -967,6 +967,7 @@ mod strict {
             AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0],
                 edits: Some(edits),
+                reason: None,
             })
         };
         let before = (
@@ -1036,6 +1037,7 @@ mod strict {
         let conditional = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1],
             edits: Some(format!("見出しを直して進める（{secret}）")),
+            reason: None,
         });
         let done: AttentionItem =
             read(explained(&f, &id, conditional, &shown.presentation_id, None, "k1").await).await;
@@ -1539,6 +1541,7 @@ mod strict {
         let edited = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: Some(format!("{edits_secret} に直す")),
+            reason: None,
         });
         for (k, answer, secret) in [
             ("k-text", text, text_secret),
