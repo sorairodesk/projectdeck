@@ -918,6 +918,7 @@ impl Service {
 
     /// 許可した開始の作業が、もう動いているか（#2194）。ターンや答えを待つ会話のほか、承認を頼んだあと
     /// （`asked`）に始まった会話は、次の送信を待っていても数える。前からある、送信を待つだけの会話は数えない。
+    /// Codex の会話はここでは見ず、始めるときの [`Self::codex_at_work`] に任せる。
     fn start_already_runs(&self, write: &DotWrite, asked: Timestamp) -> Result<bool, ApiError> {
         let DotWrite::StartSession { track, work, .. } = write else {
             return Ok(false);
@@ -928,7 +929,8 @@ impl Service {
         };
         Ok(start_queue::work_sessions(&state, track)
             .into_iter()
-            .filter(|s| attention_stale::works_on(&state, &s.id, work) && !self.is_ending(&s.id))
+            .filter(|s| s.provider != Provider::Codex && !self.is_ending(&s.id))
+            .filter(|s| attention_stale::works_on(&state, &s.id, work))
             .any(|s| {
                 matches!(
                     s.state,
