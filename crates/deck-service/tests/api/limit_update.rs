@@ -638,8 +638,14 @@ async fn the_bot_is_told_about_work_dropped_without_a_word() {
         sent.filter(|(_, text)| text.contains(CLOSED) && text.contains(&id.0))
             .count()
     };
-    assert_eq!(about(&h), 1);
+    // 起動し直したあとは bot の枠も切れているので、知らせは戻るまで待つ。
+    let kept = dot_queue(&h).await.messages.into_iter();
+    let kept = kept.filter(|m| m.text.contains(CLOSED) && m.text.contains(&id.0));
+    assert_eq!((about(&h), kept.count()), (0, 1));
     assert_eq!(sent_to(&h, &id, DECK), 0);
+    h.advance(BACK);
+    look(&h);
+    assert_eq!(about(&h), 1);
 }
 
 /// 続けないと知らせてあれば、そのあと同じ作業を新しい会話で始めても、前の会話のことは知らせ直さない。

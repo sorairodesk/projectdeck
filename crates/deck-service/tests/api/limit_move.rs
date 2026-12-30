@@ -233,6 +233,13 @@ pub(crate) fn told(h: &Harness, text: &str) -> usize {
     first.chain(sent).filter(|sent| sent.contains(text)).count()
 }
 
+/// dot への知らせのうち、送れずに順番待ちに残っていて `text` を含むものの件数。
+pub(crate) async fn kept_for_dot(h: &Harness, text: &str) -> usize {
+    let list = crate::waiting::dot_queue(h).await;
+    let messages = list.messages.iter();
+    messages.filter(|m| m.text.contains(text)).count()
+}
+
 pub(crate) async fn badge(h: &Harness, issue: u32) -> Option<String> {
     let order = card_of(&h.state().await, issue).display.order;
     order.and_then(|order| order.badge).map(|badge| badge.label)
@@ -887,7 +894,9 @@ async fn a_start_asked_again_waits_with_the_stopped_conversation() {
             look(&h);
             assert_eq!(starts(&h).len(), 1, "動いている間は始めない");
             fail(&h, &first, "t2");
-            assert_eq!(told(&h, "失敗しました"), 1);
+            // bot も既定のログインの枠が切れているので、知らせは戻るまで待つ。
+            let kept = kept_for_dot(&h, "失敗しました").await;
+            assert_eq!((told(&h, "失敗しました"), kept), (0, 1));
             assert!(!h.service.limit_moved(&first));
         }
         h.advance(3_600);
@@ -896,6 +905,7 @@ async fn a_start_asked_again_waits_with_the_stopped_conversation() {
         assert_eq!(last_start(&h).model.as_deref(), Some("sonnet"));
         assert_eq!(closes(&h).len(), usize::from(!goes_on));
         assert_eq!(h.service.limit_moved(&first), !goes_on);
+        assert_eq!(told(&h, "失敗しました"), usize::from(goes_on));
     }
 }
 
@@ -1360,18 +1370,34 @@ async fn another_issue_that_waits_for_its_lane_does_not_drop_the_stopped_work() 
         h.advance(10);
         look(&h);
         assert_eq!((starts(&h).len(), closes(&h).len()), (2, 0), "{case}");
-        let given_up =
-            told(&h, "次のアカウントでは続けられませんでした") + told(&h, "順番待ちをやめました");
-        assert_eq!(given_up, usize::from(!goes_on), "{case}");
-        let unasked = told(&h, "頼み直した指示は渡していません");
-        assert_eq!(unasked, usize::from(goes_on && asked_again), "{case}");
-        if unasked > 0 {
-            h.assert_told_titles_inside("頼み直した指示は渡していません");
+        // 頼み直したときは bot の枠も切れているので、知らせは順番待ちに残る。
+        let gave_up = [
+            "次のアカウントでは続けられませんでした",
+            "順番待ちをやめました",
+        ];
+        let unasked = "頼み直した指示は渡していません";
+        let mut given_up = 0;
+        for text in gave_up {
+            given_up += told(&h, text) + kept_for_dot(&h, text).await;
         }
+        assert_eq!(given_up, usize::from(!goes_on), "{case}");
+        let not_passed = told(&h, unasked) + kept_for_dot(&h, unasked).await;
+        assert_eq!(not_passed, usize::from(goes_on && asked_again), "{case}");
 
         // 続けるものは、枠の戻りを待つ一覧に残る。
         let list: LimitResumeList = read(h.get(LIMIT_RESUME_PATH).await).await;
         assert_eq!(list.stops.len(), usize::from(goes_on), "{case}");
+        if asked_again {
+            h.advance(3_660);
+            look(&h);
+            let given_up: usize = gave_up.iter().map(|text| told(&h, text)).sum();
+            if !goes_on {
+                assert_eq!(given_up, 1, "{case}: {:?}", h.sent());
+            } else {
+                assert_eq!(told(&h, unasked), 1, "{case}: {:?}", h.sent());
+                h.assert_told_titles_inside(unasked);
+            }
+        }
     }
 }
 
@@ -1998,7 +2024,14 @@ async fn a_dropped_move_returns_the_undelivered_message() {
     look(&h);
     h.advance(60);
     look(&h);
-    assert_eq!(told(&h, "渡せなかった頼み:\n表も直して"), 1);
+    // bot も同じ枠なので、知らせは戻るまで待つ。
+    let returned = "渡せなかった頼み:\n表も直して";
+    let kept = kept_for_dot(&h, returned).await;
+    assert_eq!((told(&h, returned), kept), (0, 1));
+    assert_eq!(kept_for_dot(&h, "止まった会話は残っています").await, 0);
+    h.advance(86_460);
+    look(&h);
+    assert_eq!(told(&h, returned), 1);
     assert_eq!(told(&h, "止まった会話は残っています"), 0);
 }
 
@@ -2112,9 +2145,17 @@ async fn a_message_left_in_the_ended_conversation_is_returned_when_the_move_is_d
             h.advance(60);
         }
         assert_eq!(starts(&h).len(), before, "{case}: 始めない");
-        let returned = told(&h, "渡せなかった頼み:\n表も直して");
+        let mark = "渡せなかった頼み:\n表も直して";
+        // 頼み直したときは bot の枠も切れているので、知らせは戻るまで待つ。
+        if case.starts_with("頼み直したあと") {
+            let kept = kept_for_dot(&h, mark).await;
+            assert_eq!((told(&h, mark), kept), (0, 1), "{case}");
+            h.advance(3_600);
+            look(&h);
+        }
+        let returned = told(&h, mark);
         assert_eq!(returned, 1, "{case}: {:?}", h.sent());
-        h.assert_told_titles_inside("渡せなかった頼み:\n表も直して");
+        h.assert_told_titles_inside(mark);
     }
 }
 
