@@ -470,10 +470,19 @@ fn WorkColumnBody(
         <ul class="work-cards">
             <For
                 each=move || tracks.get()
-                key=|card| card.clone()
+                // 行は Track の ID で見分ける。値が変わってもカードは作り直さず、開いていた確かめ、断られた
+                // わけ、焦点を残す（#2461）。変わった値は、カードの中で読み直す。
+                key=|card| card.id.clone()
                 children={
                     let project = project.clone();
-                    move |card| view! { <TrackCardView shared=shared project=project.clone() card=card selected=selected /> }
+                    move |first: BoardCard| {
+                        let card = memo(move |before: Option<&BoardCard>| {
+                            let found = tracks.with(|t| t.iter().find(|c| c.id == first.id).cloned());
+                            // 列から消えた直後は、行が片付くまで前の値を出す。
+                            found.unwrap_or_else(|| before.unwrap_or(&first).clone())
+                        });
+                        view! { <TrackCardView shared=shared project=project.clone() card=card selected=selected /> }
+                    }
                 }
             />
         </ul>
@@ -703,212 +712,221 @@ fn lane_rows(lanes: cards::LaneEntry) -> impl IntoView {
     }
 }
 
+/// カードの値のうち `pick` で取り出したものが変わったときだけ、`draw` で作り直す。ほかの値が変わっても、
+/// 部品の中の焦点と入力の途中の値は残る。
+fn part<T: Clone + PartialEq + Send + Sync + 'static>(
+    card: Memo<BoardCard>,
+    pick: fn(&BoardCard) -> T,
+    draw: impl Fn(T) -> AnyView + Send + 'static,
+) -> impl IntoView {
+    let picked = memo(move |_| card.with(pick));
+    move || draw(picked.get())
+}
+
 /// 看板のカード（deck-ui の `work_card`）。下地と枠はエージェントの状態の色にする。
 /// 本体は Issue を開き、下の入口は Issue、PR、エージェントと会話のセッションの会話を開く。
+///
+/// 値が変わってもカードの要素は残る。押せるもののない面と詳細の札は丸ごと作り直し、リンク、ボタン、欄は
+/// 自分の使う値が変わったときだけ作り直す（[`part`]）。
 #[component]
 fn TrackCardView(
     shared: Shared,
     project: String,
-    card: BoardCard,
+    card: Memo<BoardCard>,
     /// 候補の列の、採用するカードの選択。ほかの列では `None`。
     selected: Option<RwSignal<Vec<String>>>,
 ) -> impl IntoView {
-    let BoardCard {
-        id,
-        title,
-        column,
-        priority,
-        tags,
-        kind: track_kind,
-        track_tags,
-        work_kind,
-        issue,
-        pr,
-        agent,
-        tone,
-        observed_at,
-        pulse,
-        waiting,
-        sessions,
-        queue,
-        queue_move,
-        order,
-        order_setting,
-        model,
-        lanes,
-        proposed_by,
-        idea,
-    } = card;
-    let held_until = idea.as_ref().and_then(|i| i.held_until);
-    let held = held_until.is_some();
-    let has_issue = issue.is_some();
-    let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
-    let kind = match &pr {
-        Some(pr) => (pr_kind(&pr.label), "chip chip-violet"),
-        None if issue.is_some() => ("Issue".to_owned(), "chip chip-info"),
-        None => ("Track".to_owned(), "chip"),
-    };
-    let observed =
-        observed_at.map(|at| format!("観測 {}", cards::clock(at, now(), utc_offset_secs())));
+    // ID と列は変わらない（列を移ったカードは、移り先の列で新しく作る）。
+    let (id, column) = card.with_untracked(|c| (c.id.clone(), c.column));
     // 最後の動きからの経過。文言は画面全体の「今」（1分ごと）で作り直す。
     let minute = minute::current(shared.clock_skew);
-    let pulse = pulse.map(|pulse| memo(move |_| pulse.line(column, waiting, minute.get())));
     // 指で触る画面では指を乗せたときの重ねが出ないので、操作の欄は押すボタンで開く。
     let more_open = RwSignal::new(false);
-    let key = id.clone();
-    let key_docs = id.clone();
-    // 再起動のあと Deck がこの作業をどう扱ったか（#491）。1日以内で、そのあと作業のセッションが
-    // 話すまで出す。日付の添え方が変わるので、文言は画面全体の「今」（1分ごと）で作り直す。
-    let restart = sessions.restart.clone().map(|handling| {
-        memo(move |_| agent_list::restart_label(&handling, minute.get(), utc_offset_secs()))
-    });
+    // マージキューの出し入れを断られたわけ。押したボタンが変わったり消えたりしても出す。
+    let queue_error = RwSignal::new(None::<String>);
     // カードの面（140px）：上面の進捗バー、題2行、bot の様子、付け札（区画・優先度）。
     // 状態管理の札（design:done など）は面には出さず、進捗バーと色で示す。札や動きの様子など
     // ほかの行は「操作・詳細」の重ね（.work-details）へ移す。
-    let face = view! {
-        <span class="work-progress" aria-hidden="true">
-            <span
-                class="work-progress-fill"
-                style=format!("width: {}%", column_progress(column))
-            ></span>
-        </span>
-        {waiting.then(|| view! { <span class="work-wait-badge">"判断待ち"</span> })}
-        <span class="work-title-row">
-            {issue.as_ref().map(|issue| view! {
-                <span class=format!("issue {}", column_class(column))>{format!("#{}", issue.number)}</span>
-            })}
-            <span class="work-title">{title}</span>
-        </span>
-        <span class=format!("work-status {tone}") title=observed.unwrap_or_default()>
-            <i class="dot"></i>
-            {agent}
-            // エージェントが書いた手順の、済んだ数と今の行（#1226）。1行に収め、入らない分は省く。
-            {sessions.steps.clone().map(|line| {
-                let title = line.clone();
-                view! { <span class="work-steps" data-ui="work-steps" title=title>{line}</span> }
-            })}
-        </span>
-        <span class="work-meta">
-            {cards::face_tag(&tags).map(|tag| view! { <span class=cards::tag_class(tag)>{tag.to_owned()}</span> })}
-            {priority_chip(priority)}
-        </span>
-    }
-    .into_any();
-    // 面から外した行。カードを開いたときに「操作・詳細」の重ねで出す。
-    let details = view! {
-        <div class="work-details">
-            <span class="work-chips">
-                <span class=kind.1>{kind.0}</span>
-                // エージェントの提案（#289）。利用者と bot の Track と見分けられるように、種類の札の隣に出す。
-                {proposed_by.map(|name| {
-                    let title = format!("{name} が立てた提案");
-                    view! { <span class="chip" data-ui="proposed-by" data-detail="more" title=title>{name}</span> }
-                })}
-                // Idea の精査（AI の意見）と、利用者が置いた保留（#163）。
-                {idea.map(|idea| view! {
-                    {idea.review.map(|(label, class)| view! {
-                        <span class=class data-ui="idea-review" title="AI の精査の勧め。本文は Issue のコメントにある">{label}</span>
-                    })}
-                    {idea.held_until.map(|until| {
-                        let day = time::local_date(until);
-                        let this_year = time::local_date(now()).year;
-                        let label = if day.year == this_year {
-                            format!("保留・{}/{} に戻る", day.month, day.day)
-                        } else {
-                            format!("保留・{}/{}/{} に戻る", day.year, day.month, day.day)
-                        };
-                        view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。その日になるか、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
-                    })}
-                })}
-                // 仕事の種類（#247）。選び直すのは作業の詳細の欄だけで、カードでは変えない。
+    let face = move || {
+        let BoardCard {
+            title,
+            priority,
+            tags,
+            issue,
+            agent,
+            tone,
+            observed_at,
+            waiting,
+            sessions,
+            ..
+        } = card.get();
+        let observed =
+            observed_at.map(|at| format!("観測 {}", cards::clock(at, now(), utc_offset_secs())));
+        view! {
+            <span class="work-progress" aria-hidden="true">
                 <span
-                    class="chip"
-                    data-ui="track-kind"
-                    title="この Track の仕事の種類。作業の詳細の欄で選ぶ"
-                >
-                    {cards::track_kind_label(track_kind)}
-                </span>
-                // 計測の契約が付いているか（#205）。中身は作業の詳細の欄で見る。
-                <MeasurementChip target=MeasurementTarget::Track(TrackId(id.clone())) />
-                {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
-                {queue.map(|label| view! { <span class="chip chip-tone ses-done" data-ui="queue-badge">{label}</span> })}
+                    class="work-progress-fill"
+                    style=format!("width: {}%", column_progress(column))
+                ></span>
             </span>
-            // 付け札は補足の項目。詰める密度（#238）では畳む。
-            {tag_row(tags).map(|row| view! { <div class="work-tags" data-detail="more">{row}</div> })}
-            {pulse.map(|line| view! {
-                <span
-                    class=move || line.with(|l| format!("work-pulse {}", pulse_class(l)))
-                    title=move || line.with(|l| l.note)
-                    data-ui="work-pulse"
-                >
-                    {move || line.with(|l| l.text.clone())}
+            {waiting.then(|| view! { <span class="work-wait-badge">"判断待ち"</span> })}
+            <span class="work-title-row">
+                {issue.as_ref().map(|issue| view! {
+                    <span class=format!("issue {}", column_class(column))>{format!("#{}", issue.number)}</span>
+                })}
+                <span class="work-title">{title}</span>
+            </span>
+            <span class=format!("work-status {tone}") title=observed.unwrap_or_default()>
+                <i class="dot"></i>
+                {agent}
+                // エージェントが書いた手順の、済んだ数と今の行（#1226）。1行に収め、入らない分は省く。
+                {sessions.steps.clone().map(|line| {
+                    let title = line.clone();
+                    view! { <span class="work-steps" data-ui="work-steps" title=title>{line}</span> }
+                })}
+            </span>
+            <span class="work-meta">
+                {cards::face_tag(&tags).map(|tag| view! { <span class=cards::tag_class(tag)>{tag.to_owned()}</span> })}
+                {priority_chip(priority)}
+            </span>
+        }
+    };
+    // 面から外した行。カードを開いたときに「操作・詳細」の重ねで出す。
+    let details = move || {
+        let BoardCard {
+            id,
+            tags,
+            kind: track_kind,
+            issue,
+            pr,
+            pulse,
+            waiting,
+            sessions,
+            queue,
+            order,
+            lanes,
+            proposed_by,
+            idea,
+            ..
+        } = card.get();
+        let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
+        let kind = match &pr {
+            Some(pr) => (pr_kind(&pr.label), "chip chip-violet"),
+            None if issue.is_some() => ("Issue".to_owned(), "chip chip-info"),
+            None => ("Track".to_owned(), "chip"),
+        };
+        let pulse = pulse.map(|pulse| memo(move |_| pulse.line(column, waiting, minute.get())));
+        // 再起動のあと Deck がこの作業をどう扱ったか（#491）。1日以内で、そのあと作業のセッションが
+        // 話すまで出す。日付の添え方が変わるので、文言は画面全体の「今」（1分ごと）で作り直す。
+        let restart = sessions.restart.map(|handling| {
+            memo(move |_| agent_list::restart_label(&handling, minute.get(), utc_offset_secs()))
+        });
+        view! {
+            <div class="work-details">
+                <span class="work-chips">
+                    <span class=kind.1>{kind.0}</span>
+                    // エージェントの提案（#289）。利用者と bot の Track と見分けられるように、種類の札の隣に出す。
+                    {proposed_by.map(|name| {
+                        let title = format!("{name} が立てた提案");
+                        view! { <span class="chip" data-ui="proposed-by" data-detail="more" title=title>{name}</span> }
+                    })}
+                    // Idea の精査（AI の意見）と、利用者が置いた保留（#163）。
+                    {idea.map(|idea| view! {
+                        {idea.review.map(|(label, class)| view! {
+                            <span class=class data-ui="idea-review" title="AI の精査の勧め。本文は Issue のコメントにある">{label}</span>
+                        })}
+                        {idea.held_until.map(|until| {
+                            let day = time::local_date(until);
+                            let this_year = time::local_date(now()).year;
+                            let label = if day.year == this_year {
+                                format!("保留・{}/{} に戻る", day.month, day.day)
+                            } else {
+                                format!("保留・{}/{}/{} に戻る", day.year, day.month, day.day)
+                            };
+                            view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。その日になるか、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
+                        })}
+                    })}
+                    // 仕事の種類（#247）。選び直すのは作業の詳細の欄だけで、カードでは変えない。
+                    <span
+                        class="chip"
+                        data-ui="track-kind"
+                        title="この Track の仕事の種類。作業の詳細の欄で選ぶ"
+                    >
+                        {cards::track_kind_label(track_kind)}
+                    </span>
+                    // 計測の契約が付いているか（#205）。中身は作業の詳細の欄で見る。
+                    <MeasurementChip target=MeasurementTarget::Track(TrackId(id.clone())) />
+                    {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
+                    {queue.map(|label| view! { <span class="chip chip-tone ses-done" data-ui="queue-badge">{label}</span> })}
                 </span>
-            })}
-            {restart.map(|text| view! { <span class="weak work-restart" data-ui="work-restart">{move || text.get()}</span> })}
-            {lanes.clone().map(lane_rows)}
-            {order_rows(order.clone())}
-        </div>
-    }
-    .into_any();
-    let body = match &issue {
-        Some(issue) => entry_link(issue.href.clone(), issue.external, "work-body", face),
-        None => view! { <div class="work-body">{face}</div> }.into_any(),
+                // 付け札は補足の項目。詰める密度（#238）では畳む。
+                {tag_row(tags).map(|row| view! { <div class="work-tags" data-detail="more">{row}</div> })}
+                {pulse.map(|line| view! {
+                    <span
+                        class=move || line.with(|l| format!("work-pulse {}", pulse_class(l)))
+                        title=move || line.with(|l| l.note)
+                        data-ui="work-pulse"
+                    >
+                        {move || line.with(|l| l.text.clone())}
+                    </span>
+                })}
+                {restart.map(|text| view! { <span class="weak work-restart" data-ui="work-restart">{move || text.get()}</span> })}
+                {lanes.map(lane_rows)}
+                {order_rows(order)}
+            </div>
+        }
     };
-    let issue_entry = match issue {
-        Some(issue) => entry_link(
-            issue.href,
-            issue.external,
-            "entry-link",
-            entry_icon(Entry::Requirements, true, "Issue を開く").into_any(),
-        ),
-        None => entry_icon(Entry::Requirements, false, "Issue 未紐づけ").into_any(),
-    };
-    let (pr_entry, pr_label) = match pr {
-        Some(pr) => (
-            entry_link(
-                pr.url,
-                true,
-                "entry-link",
-                entry_icon(Entry::Pr, true, "PR を開く").into_any(),
-            ),
-            Some(pr.label),
-        ),
-        None => (entry_icon(Entry::Pr, false, "PR 未紐づけ").into_any(), None),
-    };
-    let session_entry = |kind, href: Option<String>, open, none| match href {
-        Some(href) => entry_link(
-            href,
-            false,
-            "entry-link",
-            entry_icon(kind, true, open).into_any(),
-        ),
-        None => entry_icon(kind, false, none).into_any(),
-    };
-    // 始める前の列では、動かすアプリがまだない。
-    let app_href = sessions.app.filter(|_| cards::shows_places(column));
-    // bot が残した写真（#1225）は、見て決める列のカードだけに出す。
-    let shows_photos = app_href.is_some() && column == Column::Preview;
-    let terminal_href = sessions.terminal.filter(|_| cards::shows_places(column));
-    let agent_entry = session_entry(
-        Entry::Agent,
-        sessions.work,
-        "Agent の会話を開く",
-        "Agent のセッションなし",
+    // Issue を開く先は面と下の入口で使う。
+    let body = part(
+        card,
+        |c| c.issue.as_ref().map(|i| (i.href.clone(), i.external)),
+        move |issue: IssueLink| match issue {
+            Some((href, external)) => entry_link(href, external, "work-body", face.into_any()),
+            None => view! { <div class="work-body">{face}</div> }.into_any(),
+        },
     );
-    let chat_entry = session_entry(
-        Entry::Chat,
-        sessions.chat,
-        "チャットの会話を開く",
-        "チャットのセッションなし",
+    // 開く入口。行き先と PR の札が変わったときだけ作り直す。
+    let entries = part(
+        card,
+        |c| {
+            let sessions = &c.sessions;
+            (
+                c.issue.as_ref().map(|i| (i.href.clone(), i.external)),
+                c.pr.as_ref().map(|pr| (pr.url.clone(), pr.label.clone())),
+                [
+                    sessions.work.clone(),
+                    sessions.chat.clone(),
+                    sessions.app.clone(),
+                    sessions.terminal.clone(),
+                ],
+            )
+        },
+        {
+            let project = project.clone();
+            let id = id.clone();
+            move |targets: EntryTargets| entry_row(&project, &id, column, targets)
+        },
     );
     view! {
         <li>
             <div
-                class=format!("plate work-card {tone} {}", column_stage_class(column))
-                class:held=held
-                class:open=move || more_open.get()
+                class=move || {
+                    card.with(|c| {
+                        format!(
+                            "plate work-card {} {}{}{}",
+                            c.tone,
+                            column_stage_class(column),
+                            if c.idea.as_ref().is_some_and(|i| i.held_until.is_some()) {
+                                " held"
+                            } else {
+                                ""
+                            },
+                            if more_open.get() { " open" } else { "" },
+                        )
+                    })
+                }
                 data-ui="work-card"
-                data-ui-key=key
+                data-ui-key=id.clone()
             >
                 {selected.map(|selected| pick_check(id.clone(), selected))}
                 {body}
@@ -926,6 +944,124 @@ fn TrackCardView(
                 // 「操作・詳細」のボタンで開いたときだけ、カードの下に重ねて出す（カードの大きさは変えない）。
                 <div class="work-more">
                     {details}
+                    {entries}
+                    {part(card, |c| c.queue_move.clone(), {
+                        let project = project.clone();
+                        move |act: Option<cards::QueueMove>| act
+                            .map(|act| view! { <QueueMoveButton project=ProjectId(project.clone()) act=act error=queue_error /> })
+                            .into_any()
+                    })}
+                    {move || queue_error.get().map(|e| view! { <Notice kind=NoticeKind::Error>{e}</Notice> })}
+                    <div class="work-tools">
+                        // bot が残した写真（#1225）は、見て決める列の、動かすアプリのあるカードだけに出す。
+                        {(column == Column::Preview).then(|| part(card, |c| c.sessions.app.is_some(), {
+                            let id = id.clone();
+                            move |app: bool| app.then(|| view! { <TrackPhotosPanel track=id.clone() /> }).into_any()
+                        }))}
+                        {cards::shows_places(column).then(|| view! { <TrackPlacesPanel track=id.clone() /> })}
+                        {part(
+                            card,
+                            |c| (c.lanes.as_ref().map(|l| l.overlaps.clone()).unwrap_or_default(), c.order.clone()),
+                            {
+                                let id = id.clone();
+                                move |(overlaps, order): (Vec<cards::LaneOverlap>, Option<cards::OrderEntry>)| relations_panel(&id, overlaps, order).into_any()
+                            },
+                        )}
+                        {part(card, |c| c.order_setting.clone(), {
+                            let (project, id) = (project.clone(), id.clone());
+                            move |setting: cards::OrderSetting| view! { <OrderPanel shared=shared project=project.clone() track=id.clone() setting=setting /> }.into_any()
+                        })}
+                        {part(card, |c| (c.model.clone(), c.work_kind), {
+                            let (project, id) = (project.clone(), id.clone());
+                            move |(model, kind): (Option<String>, Option<&'static str>)| view! { <TrackModelPanel track=id.clone() model=model project=project.clone() kind=kind /> }.into_any()
+                        })}
+                        {part(card, |c| (c.kind, c.track_tags.clone()), {
+                            let id = id.clone();
+                            move |(kind, tags): (Option<&'static str>, Vec<Tag>)| view! { <TrackKindPanel track=id.clone() kind=kind tags=tags /> }.into_any()
+                        })}
+                        <TrackCostPanel track=id.clone() />
+                        <TrackProvenancePanel track=id.clone() />
+                        <TrackTimeUsePanel track=id.clone() />
+                        <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
+                        {(column == Column::Idea).then(|| view! { <IdeaConsultButton shared=shared track=id.clone() /> })}
+                        // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
+                        {(column == Column::Idea).then(|| part(
+                            card,
+                            |c| (c.issue.is_some(), c.idea.as_ref().and_then(|i| i.held_until)),
+                            {
+                                let id = id.clone();
+                                move |(has_issue, held_until): (bool, Option<deck_api::Timestamp>)| has_issue
+                                    .then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })
+                                    .into_any()
+                            },
+                        ))}
+                        <MoveButtons id=id.clone() column=column />
+                    </div>
+                </div>
+            </div>
+        </li>
+    }
+}
+
+/// Issue を開く先と、画面の外（新しいタブ）で開くか。
+type IssueLink = Option<(String, bool)>;
+/// 下の入口の行き先：Issue、PR（URL と札の文言）、Agent の会話・チャット・アプリ・ターミナル。
+type EntryTargets = (IssueLink, Option<(String, String)>, [Option<String>; 4]);
+
+/// カードの下の入口の並び。
+fn entry_row(
+    project: &str,
+    track: &str,
+    column: Column,
+    (issue, pr, hrefs): EntryTargets,
+) -> AnyView {
+    let issue_entry = match issue {
+        Some((href, external)) => entry_link(
+            href,
+            external,
+            "entry-link",
+            entry_icon(Entry::Requirements, true, "Issue を開く").into_any(),
+        ),
+        None => entry_icon(Entry::Requirements, false, "Issue 未紐づけ").into_any(),
+    };
+    let (pr_entry, pr_label) = match pr {
+        Some((url, label)) => (
+            entry_link(
+                url,
+                true,
+                "entry-link",
+                entry_icon(Entry::Pr, true, "PR を開く").into_any(),
+            ),
+            Some(label),
+        ),
+        None => (entry_icon(Entry::Pr, false, "PR 未紐づけ").into_any(), None),
+    };
+    let session_entry = |kind, href: Option<String>, open, none| match href {
+        Some(href) => entry_link(
+            href,
+            false,
+            "entry-link",
+            entry_icon(kind, true, open).into_any(),
+        ),
+        None => entry_icon(kind, false, none).into_any(),
+    };
+    let [work, chat, app, terminal] = hrefs;
+    // 始める前の列では、動かすアプリがまだない。
+    let app_href = app.filter(|_| cards::shows_places(column));
+    let terminal_href = terminal.filter(|_| cards::shows_places(column));
+    let agent_entry = session_entry(
+        Entry::Agent,
+        work,
+        "Agent の会話を開く",
+        "Agent のセッションなし",
+    );
+    let chat_entry = session_entry(
+        Entry::Chat,
+        chat,
+        "チャットの会話を開く",
+        "チャットのセッションなし",
+    );
+    view! {
                     <span class="entries">
                         {issue_entry}
                         {pr_entry}
@@ -955,7 +1091,7 @@ fn TrackCardView(
                         })}
                         <a
                             class="entry-link entry-docs"
-                            href=route::docs_href(&ProjectId(project.clone()), Some(&TrackId(key_docs)))
+                            href=route::docs_href(&ProjectId(project.to_owned()), Some(&TrackId(track.to_owned())))
                             title="この Track の書類を開く・作る"
                             aria-label="この Track の書類を開く・作る"
                             data-ui="work-docs"
@@ -964,27 +1100,8 @@ fn TrackCardView(
                         </a>
                         {pr_label.map(|label| view! { <span class="pr-label">{label}</span> })}
                     </span>
-                    {queue_move.map(|act| view! { <QueueMoveButton project=ProjectId(project.clone()) act=act /> })}
-                    <div class="work-tools">
-                        {shows_photos.then(|| view! { <TrackPhotosPanel track=id.clone() /> })}
-                        {cards::shows_places(column).then(|| view! { <TrackPlacesPanel track=id.clone() /> })}
-                        {relations_panel(&id, lanes.map(|l| l.overlaps).unwrap_or_default(), order)}
-                        <OrderPanel shared=shared project=project.clone() track=id.clone() setting=order_setting />
-                        <TrackModelPanel track=id.clone() model=model project=project.clone() kind=work_kind />
-                        <TrackKindPanel track=id.clone() kind=track_kind tags=track_tags />
-                        <TrackCostPanel track=id.clone() />
-                    <TrackProvenancePanel track=id.clone() />
-                    <TrackTimeUsePanel track=id.clone() />
-                        <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
-                        {(column == Column::Idea).then(|| view! { <IdeaConsultButton shared=shared track=id.clone() /> })}
-                        // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
-                        {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
-                        <MoveButtons id=id column=column />
-                    </div>
-                </div>
-            </div>
-        </li>
     }
+    .into_any()
 }
 
 /// 作業の詳細の「重なりと順番」。カードでは件数と1行に省いた、区画が重なる Track の一覧と、前後の
@@ -1050,7 +1167,7 @@ fn TrackKindPanel(track: String, kind: Option<&'static str>, tags: Vec<Tag>) -> 
         busy.set(true);
         error.set(None);
         spawn_local(async move {
-            // 保存できるとカードが作り直され、この欄の信号はなくなる。
+            // 保存できると値が変わってこの欄は作り直され、欄の信号はなくなる。
             if let Err(failed) = client::set_track_tags(&track, next).await {
                 error.try_set(Some(format!("保存できません：{failed}")));
             }
@@ -1094,7 +1211,7 @@ struct PlacesIndex {
     reading: RwSignal<bool>,
     /// 最後に読み始めた時刻（この端末の時計）。
     tried_at: StoredValue<Option<i64>>,
-    /// 欄を開いているカードの Track。作業中のカードは観測が届くたびに作り直されるので、開いたままにする。
+    /// 欄を開いているカードの Track。列の幅が変わるとカードは作り直されるので、開いたままにする。
     opened: StoredValue<Vec<String>>,
 }
 
@@ -1346,7 +1463,8 @@ fn TrackProvenancePanel(track: String) -> impl IntoView {
     let track = StoredValue::new(TrackId(track));
     let open = move |ev: leptos::ev::Event| {
         let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
-        if !details.has_attribute("open") || lines.with_untracked(Option::is_some) {
+        // 開くたびに読み直す。読めるまでは、前のものを出しておく。
+        if !details.has_attribute("open") {
             return;
         }
         spawn_local(async move {
@@ -1384,7 +1502,8 @@ fn TrackCostPanel(track: String) -> impl IntoView {
     let track = StoredValue::new(TrackId(track));
     let open = move |ev: leptos::ev::Event| {
         let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
-        if !details.has_attribute("open") || line.with_untracked(Option::is_some) {
+        // 開くたびに読み直す。読めるまでは、前のものを出しておく。
+        if !details.has_attribute("open") {
             return;
         }
         spawn_local(async move {
