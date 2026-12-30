@@ -723,6 +723,28 @@ fn part<T: Clone + PartialEq + Send + Sync + 'static>(
     move || draw(picked.get())
 }
 
+/// bot の様子の行。観測の時刻は `title` に置く。
+fn agent_line(
+    tone: &'static str,
+    agent: String,
+    observed_at: Option<deck_api::Timestamp>,
+    steps: Option<String>,
+) -> impl IntoView {
+    let observed =
+        observed_at.map(|at| format!("観測 {}", cards::clock(at, now(), utc_offset_secs())));
+    view! {
+        <span class=format!("work-status {tone}") title=observed.unwrap_or_default()>
+            <i class="dot"></i>
+            {agent}
+            // エージェントが書いた手順の、済んだ数と今の行（#1226）。1行に収め、入らない分は省く。
+            {steps.map(|line| {
+                let title = line.clone();
+                view! { <span class="work-steps" data-ui="work-steps" title=title>{line}</span> }
+            })}
+        </span>
+    }
+}
+
 /// 看板のカード（deck-ui の `work_card`）。下地と枠はエージェントの状態の色にする。
 /// 本体は Issue を開き、下の入口は Issue、PR、エージェントと会話のセッションの会話を開く。
 ///
@@ -758,10 +780,12 @@ fn TrackCardView(
             observed_at,
             waiting,
             sessions,
+            order,
             ..
         } = card.get();
-        let observed =
-            observed_at.map(|at| format!("観測 {}", cards::clock(at, now(), utc_offset_secs())));
+        // 止まっている・待っているわけがあれば、bot の様子の行に代えて出す（#2219）。全文は DOM に置いて CSS で
+        // 1行に省くので、カードのリンクの読み上げの名前には全文が入る。
+        let reason = cards::face_reason(order.as_ref());
         view! {
             <span class="work-progress" aria-hidden="true">
                 <span
@@ -776,15 +800,19 @@ fn TrackCardView(
                 })}
                 <span class="work-title">{title}</span>
             </span>
-            <span class=format!("work-status {tone}") title=observed.unwrap_or_default()>
-                <i class="dot"></i>
-                {agent}
-                // エージェントが書いた手順の、済んだ数と今の行（#1226）。1行に収め、入らない分は省く。
-                {sessions.steps.clone().map(|line| {
-                    let title = line.clone();
-                    view! { <span class="work-steps" data-ui="work-steps" title=title>{line}</span> }
-                })}
-            </span>
+            {match reason {
+                Some((label, tone)) => {
+                    let title = label.clone();
+                    view! {
+                        <span class=format!("work-status {tone}") title=title data-ui="work-reason">
+                            <i class="dot"></i>
+                            {label}
+                        </span>
+                    }
+                    .into_any()
+                }
+                None => agent_line(tone, agent, observed_at, sessions.steps).into_any(),
+            }}
             <span class="work-meta">
                 {cards::face_tag(&tags).map(|tag| view! { <span class=cards::tag_class(tag)>{tag.to_owned()}</span> })}
                 {priority_chip(priority)}
@@ -807,8 +835,14 @@ fn TrackCardView(
             lanes,
             proposed_by,
             idea,
+            agent,
+            tone,
+            observed_at,
             ..
         } = card.get();
+        // 面の行が札の文に代わったカードは、bot の様子をここに出す（#2219）。
+        let agent = cards::face_reason(order.as_ref())
+            .map(|_| agent_line(tone, agent, observed_at, sessions.steps.clone()));
         let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
         let kind = match &pr {
             Some(pr) => (pr_kind(&pr.label), "chip chip-violet"),
@@ -861,6 +895,7 @@ fn TrackCardView(
                 </span>
                 // 付け札は補足の項目。詰める密度（#238）では畳む。
                 {tag_row(tags).map(|row| view! { <div class="work-tags" data-detail="more">{row}</div> })}
+                {agent}
                 {pulse.map(|line| view! {
                     <span
                         class=move || line.with(|l| format!("work-pulse {}", pulse_class(l)))

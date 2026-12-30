@@ -8,6 +8,8 @@
 // 隠れない）、観測の時刻が変わって取り直しても確かめと焦点が残ること、返事を待つ間に取り直しても断られたわけが出ること、
 // merge 済みと別のリポジトリの同じ番号では出ないこと、本番に入ると言わないこと、狭い画面で横にはみ出さない
 // こと、axe の違反がないこと。画面の写真を queue-move/ に残す（見た目の確かめに使う）。
+//
+// 同じ看板のカードの面に止まっている・待っているわけが出るか（#2219、board-reason.mjs）も、ここから走らせる。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -15,6 +17,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { reasonChecks } from "./board-reason.mjs";
 import { serve } from "./run.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -157,6 +160,7 @@ async function main() {
   };
 
   const checks = {
+    ...reasonChecks(browser, base, SHOTS),
     async "確かめてから外し、外すと「キューに入れる」に戻る"() {
       for (const [mobile, theme] of [[false, "dark"], [false, "light"], [true, "dark"], [true, "light"]]) {
         const what = `${mobile ? "mobile" : "desktop"}-${theme}`;
