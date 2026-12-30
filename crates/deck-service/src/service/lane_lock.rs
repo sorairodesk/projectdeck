@@ -374,9 +374,12 @@ pub(super) fn refuse_mutual(
 /// 足した前の Track も返す。互いに待つ形になるか、利用者が置いた順番を逆にするなら断る。区画がふさがっていなくても、足した
 /// 区画のせいで前の Track が自分を待つことになるなら断る。
 ///
-/// `added` は、Deck が足した前の Track の控え。手放す区画を待つためのものは、次の見回りで外れるので、先に外して確かめる
-/// （[`stale_waits`]）。`None`（承認を聞く前の確かめ）は控えを読まないので、手放す区画だけを共にする前の Track を、足した分と
-/// みなす。利用者が置いたものなら、待ちに入れるときに控えを見て断る。
+/// `added` は、Deck が足した前の Track の控え。手放す区画を待つためのものは、次の見回りで外れるので、確かめるときは数えない
+/// （[`stale_waits`]）。返す Track からは外さない。ここで外すと、前から待っていた頼みの番が来たことになり、この開始で
+/// 済んだものとして消える（`start_queue.rs`）。
+///
+/// `added` が `None`（承認を聞く前の確かめ）は控えを読まないので、手放す区画だけを共にする前の Track を、足した分とみなす。
+/// 利用者が置いたものなら、待ちに入れるときに控えを見て断る。
 fn claim(
     state: &StoredState,
     asked: &Track,
@@ -396,10 +399,13 @@ fn claim(
         None => asked.after.iter().filter(dropped_only).cloned().collect(),
     };
     let stale = stale_waits(&replaced(state, &track), &track, &added);
-    track.after.retain(|id| !stale.contains(id));
-    // 頼む前の Track から、もう待たない前の Track を外したもの。
-    let mut kept = asked.clone();
-    kept.after.clone_from(&track.after);
+    // 確かめに使う、もう待たない前の Track を外したもの。
+    let pruned = |track: &Track| {
+        let mut track = track.clone();
+        track.after.retain(|id| !stale.contains(id));
+        track
+    };
+    let kept = pruned(asked);
 
     let blockers = blockers(&track, &holders(state));
     let new: Vec<TrackId> = blockers
@@ -416,7 +422,8 @@ fn claim(
             started: None,
         });
     }
-    if let Some(before) = overtaken(&replaced(state, &kept), &kept, &track) {
+    let checked = pruned(&track);
+    if let Some(before) = overtaken(&replaced(state, &kept), &kept, &checked) {
         let title = quoted(&before.title);
         return Err(conflict(format!(
             "区画を足すと、前の Track（順番）の「{title}」が、この Track が区画を手放すまで進めなくなる。置いた順番が逆になるか、互いに待って止まるので、この頼みは始めず、待ちにも入れていない。足した区画を外して頼み直すか、利用者が画面で前の Track（順番）を直すと進む"
@@ -440,7 +447,7 @@ fn claim(
             "作業中の「{title}」は、この Track のあとに置いてあり、足した区画を使っている。待ちに入れると「{title}」が先に進んで、置いた順番が逆になるので、この頼みは始めず、待ちにも入れていない。足した区画を外して頼み直すか、利用者がこの Track を画面から始めるか、「{title}」の前の Track（順番）を直すと進む"
         )));
     }
-    let mutual = mutual_waits(state, &track);
+    let mutual = mutual_waits(state, &checked);
     if !mutual.is_empty() {
         return Err(conflict(format!(
             "区画 {} を使っている Track と、互いに終わるのを待つ形になる。待っても始まらないので、この頼みは始めず、待ちにも入れていない。足した区画があれば外して頼み直すか、利用者が画面で前の Track（順番）を直すと進む",
@@ -1772,6 +1779,9 @@ mod tests {
         let asked = ["api".to_owned(), "docs".to_owned()];
         refuse_mutual(&state, &saved(service, "s"), Some(&asked)).unwrap();
         assert_eq!(ask(service, "s", &["api", "docs"]), Ok(false));
+        // 頼みの時点では残し、見回りが外す。
+        assert_eq!(saved(service, "s").after, std::slice::from_ref(&held.id));
+        service.drop_stale_lane_waits().unwrap();
         assert!(saved(service, "s").after.is_empty());
     }
 
