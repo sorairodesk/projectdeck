@@ -29,6 +29,10 @@ use super::quoted::{one_line, quoted};
 use super::start_queue::AllowedBy;
 use super::*;
 
+/// 開始を頼み直されて閉じた、前の承認の理由（#2194）。
+const REASKED_REASON: &str = "bot が同じ作業の開始を出し直した";
+/// 許可した開始の作業が、もう動いているとき。
+const ALREADY_AT_WORK: &str = "この作業はもう動いているので、重ねて始めない。続きは send_to_session で頼む。この承認は断ってよい";
 /// dot の書き込みの承認待ちの、判断待ちの ID の先頭。CLI の権限の確認（`permission:`）と区別する。
 pub(super) const DOT_WRITE_PREFIX: &str = "dot-write:";
 /// Codex の会話が残っている作業を、bot が重ねて始めようとしたとき。
@@ -155,6 +159,51 @@ impl DotWrite {
             DotWrite::CreateTrack { .. } | DotWrite::MoveTrack { .. }
         )
     }
+}
+
+/// `coordinator` が同じ Track の同じ Issue の開始を `write` で頼み直したので、閉じる前の承認（#2194）。開始でない
+/// 書き込みは、何も閉じない。`keep` は、開いたままにする1件。
+fn reasked_starts(
+    open: &[AttentionItem],
+    coordinator: &CoordinatorId,
+    write: &DotWrite,
+    keep: Option<&AttentionId>,
+) -> Vec<AttentionId> {
+    let DotWrite::StartSession { track, work, .. } = write else {
+        return Vec::new();
+    };
+    let same = |preview: &str| {
+        matches!(
+            serde_json::from_str(preview),
+            Ok(DotWrite::StartSession { track: t, work: w, .. })
+                if t == *track
+                    && w.project == work.project
+                    && w.issue == work.issue
+                    && same_repo(&w.repo, &work.repo)
+        )
+    };
+    open.iter()
+        .filter(|a| is_dot_write(&a.id) && Some(&a.id) != keep)
+        .filter(|a| {
+            a.permission
+                .as_ref()
+                .is_some_and(|p| p.request_id == coordinator.0 && same(&p.input_preview))
+        })
+        .map(|a| a.id.clone())
+        .collect()
+}
+
+/// 頼み直しで前の承認を閉じる出来事。「出し直した」と分かる理由を残す。
+fn reasked(id: AttentionId, now: Timestamp) -> DeckEvent {
+    DeckEvent::AttentionResolved(AttentionResolved {
+        id,
+        status: AttentionStatus::Dismissed,
+        answer: Some(AttentionAnswer::Dismiss(DismissAnswer {
+            reason: Some(REASKED_REASON.into()),
+        })),
+        resolved_at: now,
+        resolution: Some(AttentionResolution::Superseded),
+    })
 }
 
 /// 承認の設定のどれを見るか。
@@ -841,12 +890,55 @@ impl Service {
             return Ok(value);
         }
         let allowed = AllowedBy::Settings;
-        self.replacing_unasked(&write, || {
+        let value = self.replacing_unasked(&write, || {
             let value =
                 self.run_dot_write(runtime.as_mut(), &write, Some(coordinator), Some(allowed))?;
             self.record_unasked(&write, basis, projects, &state, &value);
             Ok(value)
-        })
+        })?;
+        // 承認を挟まずに始められた頼み直しも、前の指示の承認を残さない（#2194）。
+        self.close_reasked_starts(coordinator, &write);
+        Ok(value)
+    }
+
+    /// `write`（承認なしに受けた開始の頼み）で置き換わる、開いている開始の承認を閉じる。頼みはもう受けたので、
+    /// 閉じられなくても失敗にしない（残った承認を許可しても、動いている作業には重ねて始めない）。
+    fn close_reasked_starts(&self, coordinator: &CoordinatorId, write: &DotWrite) {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let closed = inner.store.state().and_then(|state| {
+            let ids = reasked_starts(&state.open_attention, coordinator, write, None);
+            let events = ids.into_iter().map(|id| reasked(id, now)).collect();
+            self.record_all(&mut inner, now, events)
+        });
+        if let Err(error) = closed {
+            eprintln!("deck-service: 出し直された開始の承認を閉じられない: {error}");
+        }
+    }
+
+    /// 許可した開始の作業が、もう動いているか（#2194）。ターンや答えを待つ会話のほか、承認を頼んだあと
+    /// （`asked`）に始まった会話は、次の送信を待っていても数える。前からある、送信を待つだけの会話は数えない。
+    fn start_already_runs(&self, write: &DotWrite, asked: Timestamp) -> Result<bool, ApiError> {
+        let DotWrite::StartSession { track, work, .. } = write else {
+            return Ok(false);
+        };
+        let state = lock(&self.inner).store.state()?;
+        let Some(track) = state.tracks.iter().find(|t| &t.id == track) else {
+            return Ok(false);
+        };
+        Ok(start_queue::work_sessions(&state, track)
+            .into_iter()
+            .filter(|s| attention_stale::works_on(&state, &s.id, work) && !self.is_ending(&s.id))
+            .any(|s| {
+                matches!(
+                    s.state,
+                    SessionState::Queued
+                        | SessionState::Working
+                        | SessionState::WaitingPermission
+                        | SessionState::WaitingInput
+                ) || s.started_at.is_some_and(|at| at >= asked)
+                    && start_queue::started_meanwhile(s, asked)
+            }))
     }
 
     /// この頼みの Issue を、もう作り始めているか（同じ Idea か、同じ中身の頼み直し）。できた Issue 自身に似ていると
@@ -1452,15 +1544,23 @@ impl Service {
         // 同じ内容の承認待ちがもうあれば、増やさない（2回許可して2回行うことがないように）。内容が行うことを
         // 決めるので、dot の会話がまだない（`session` が `None`）どうしも1件にまとめる。結果を返す先が
         // 違う dot の分は分ける。
-        let waiting = inner.store.state()?.open_attention.into_iter().find(|a| {
+        // 作業の開始は、中身を変えた頼み直しも1件にする。前の承認は、出し直したとして閉じる（#2194）。
+        let open = inner.store.state()?.open_attention;
+        let waiting = open.iter().find(|a| {
             is_dot_write(&a.id)
                 && a.session == session
                 && a.permission
                     .as_ref()
                     .is_some_and(|p| p.request_id == coordinator.0 && p.input_preview == preview)
         });
-        let id = match waiting {
-            Some(item) => item.id,
+        let keep = waiting.map(|item| item.id.clone());
+        let superseded = reasked_starts(&open, coordinator, write, keep.as_ref());
+        let mut events: Vec<DeckEvent> = superseded
+            .iter()
+            .map(|id| reasked(id.clone(), now))
+            .collect();
+        let id = match keep {
+            Some(id) => id,
             None => {
                 let id = approval_id(now, &preview);
                 let item = AttentionItem {
@@ -1499,15 +1599,21 @@ impl Service {
                     reversal: None,
                     display: None,
                 };
-                self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
+                events.push(DeckEvent::AttentionOpened(item));
                 id
             }
         };
-        Ok(json!({
+        // 閉じるのと開くのは、1つのトランザクションで記録する。
+        self.record_all(&mut inner, now, events)?;
+        let mut reply = json!({
             "status": "awaiting_approval",
             "attention": id,
             "message": "利用者の承認待ちで、まだ行っていない。許可されると行われ、結果はこの会話に届く。同じ操作を繰り返し呼ばず、承認を頼んだことを利用者に伝える。",
-        }))
+        });
+        if !superseded.is_empty() {
+            reply["superseded"] = json!(superseded);
+        }
+        Ok(reply)
     }
 
     /// dot の書き込みの承認待ちに答える。許可なら見せた内容のとおりに行い、断るなら何もしない。
@@ -1607,6 +1713,10 @@ impl Service {
                 Some(DecidedBy::User) => AllowedBy::User,
                 _ => AllowedBy::Deck,
             };
+            // 承認を待つ間に、利用者や自動の開始が同じ作業を始めていれば、重ねない（#2194）。
+            if self.start_already_runs(write, item.created_at)? {
+                return Err(conflict(ALREADY_AT_WORK));
+            }
             let dot = requester.as_ref();
             let run = || self.run_dot_write(runtime, write, dot, Some(allowed));
             result = Some(self.replacing_unasked(write, run)?);
