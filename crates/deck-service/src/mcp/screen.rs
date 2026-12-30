@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{PROTOCOL_VERSION, reply, scopes};
 use crate::Service;
-use crate::mcp_usage::McpServer;
+use crate::mcp_usage::{McpServer, McpUsage};
 use crate::service::ScreenReply;
 
 pub(super) async fn handle(
@@ -53,40 +53,44 @@ fn answer(service: &Arc<Service>, token: &str, request: &Value) -> Result<Value,
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
-            // 返却の大きさ（`crate::mcp_usage`）は文の分だけを数える。
-            let count = |text: &str, is_error| {
-                service
-                    .mcp_usage
-                    .called(McpServer::Screen, name, &tools(), text, is_error);
-            };
-            let content = match service.screen_call(token, name, &params["arguments"]) {
-                Ok(ScreenReply::Text(text)) => {
-                    count(&text, false);
-                    json!([{ "type": "text", "text": text }])
-                }
-                Ok(ScreenReply::Photo { png, text }) => {
-                    count(&text, false);
-                    json!([
-                        { "type": "text", "text": text },
-                        {
-                            "type": "image",
-                            "data": base64::engine::general_purpose::STANDARD.encode(png),
-                            "mimeType": "image/png",
-                        },
-                    ])
-                }
-                Err(why) => {
-                    count(&why, true);
-                    return Ok(json!({
-                        "content": [{ "type": "text", "text": why }],
-                        "isError": true,
-                    }));
-                }
-            };
-            Ok(json!({ "content": content, "isError": false }))
+            let result = service.screen_call(token, name, &params["arguments"]);
+            Ok(call_reply(&service.mcp_usage, name, result))
         }
         method => Err((-32601, format!("{method} はない"))),
     }
+}
+
+/// 道具 `name` の結果を、返す形にして、返却の大きさを数える。
+fn call_reply(usage: &McpUsage, name: &str, result: Result<ScreenReply, String>) -> Value {
+    // 返却の大きさ（`crate::mcp_usage`）は文の分だけを数える。
+    let count = |text: &str, is_error| {
+        usage.called(McpServer::Screen, name, &tools(), text, is_error);
+    };
+    let content = match result {
+        Ok(ScreenReply::Text(text)) => {
+            count(&text, false);
+            json!([{ "type": "text", "text": text }])
+        }
+        Ok(ScreenReply::Photo { png, text }) => {
+            count(&text, false);
+            json!([
+                { "type": "text", "text": text },
+                {
+                    "type": "image",
+                    "data": base64::engine::general_purpose::STANDARD.encode(png),
+                    "mimeType": "image/png",
+                },
+            ])
+        }
+        Err(why) => {
+            count(&why, true);
+            return json!({
+                "content": [{ "type": "text", "text": why }],
+                "isError": true,
+            });
+        }
+    };
+    json!({ "content": content, "isError": false })
 }
 
 /// 道具の定義。どれも画面を動かすか、読むと減るもの（エラー）なので、並べて呼べる「読むだけ」とは言わない。
@@ -148,4 +152,124 @@ pub(super) fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": {} },
         },
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter};
+    use deck_sources::fake::{FakeAgentSource, FakeBoard, FakeWorkSource};
+    use deck_sources::{GitHubIssueWriter, SystemRunner, TranscriptReader};
+    use deck_store::fake::MemoryStore;
+    use deck_store::{IconStore, IdeaStore};
+
+    use super::*;
+    use crate::mcp_usage::{ServerUsage, ToolUsage, estimate_tokens, usage_report};
+    use crate::{DefaultModels, Deps, DotSettings, SystemClock};
+
+    fn service(home: &Path) -> Arc<Service> {
+        let board = Arc::new(FakeBoard::default());
+        let service = Service::new(Deps {
+            store: Box::new(MemoryStore::default()),
+            runtime: Box::new(FakeAgentRuntime::default()),
+            drafter: Arc::new(FakeIdeaDrafter::default()),
+            picker: Arc::new(deck_agent::FakeWeeklyPicker::default()),
+            work_source: Arc::new(FakeWorkSource::default()),
+            agent_source: Arc::new(FakeAgentSource::default()),
+            transcripts: Arc::new(TranscriptReader::for_home(home)),
+            clock: Arc::new(SystemClock),
+            workspaces: Arc::new(|_, _, _| Ok(PathBuf::from("/tmp/ws"))),
+            models: DefaultModels::default(),
+            host_names: Vec::new(),
+            devices: crate::Devices::none(),
+            dots: DotSettings {
+                dir: home.join("coordinators"),
+                ..Default::default()
+            },
+            ideas: IdeaStore::new(home.join("ideas")),
+            issues: GitHubIssueWriter::new(Vec::new()),
+            reports_dir: home.join("reports"),
+            reports_limit_bytes: 1 << 30,
+            media_runner: Arc::new(SystemRunner::default()),
+            icons: IconStore::new(home.join("icons")),
+            boards: Default::default(),
+            board_writer: board.clone(),
+            board_reader: board,
+            github_projects_write: false,
+            vault_exclude_names: Vec::new(),
+            gh_accounts: Default::default(),
+            host: Arc::new(crate::UnwiredHostObserver),
+            standby: false,
+        });
+        Arc::new(service.unwrap())
+    }
+
+    /// 面ごとの `tools/list` に答えた回数。
+    fn lists(service: &Service) -> Vec<(McpServer, u64)> {
+        let servers = usage_report(service).servers.into_iter();
+        servers.map(|s| (s.server, s.lists)).collect()
+    }
+
+    fn screen(mut servers: Vec<ServerUsage>) -> ServerUsage {
+        let at = servers.iter().position(|s| s.server == McpServer::Screen);
+        servers.swap_remove(at.unwrap())
+    }
+
+    fn tool<'a>(screen: &'a ServerUsage, name: &str) -> &'a ToolUsage {
+        screen.tools.iter().find(|t| t.name == name).unwrap()
+    }
+
+    #[test]
+    fn listing_the_tools_counts_only_the_screen_surface() {
+        let home = tempfile::tempdir().unwrap();
+        let service = service(home.path());
+        let mut expected = lists(&service);
+        for (server, count) in &mut expected {
+            *count += u64::from(*server == McpServer::Screen);
+        }
+        answer(&service, "t", &json!({ "method": "tools/list" })).unwrap();
+        assert_eq!(lists(&service), expected);
+    }
+
+    #[test]
+    fn a_failed_call_counts_an_error_and_the_size_of_its_text() {
+        let home = tempfile::tempdir().unwrap();
+        let service = service(home.path());
+        // 知らない合言葉なので、`screen_call` が失敗する。
+        let request = json!({
+            "method": "tools/call",
+            "params": { "name": "screen_look", "arguments": {} },
+        });
+        let reply = answer(&service, "t", &request).unwrap();
+        assert_eq!(reply["isError"], true);
+        let why = reply["content"][0]["text"].as_str().unwrap();
+
+        let screen = screen(usage_report(&service).servers);
+        let look = tool(&screen, "screen_look");
+        assert_eq!((look.calls, look.errors), (1, 1));
+        assert_eq!(look.result_tokens_total, estimate_tokens(why));
+        assert_eq!(screen.calls, 1);
+    }
+
+    #[test]
+    fn a_photo_counts_only_its_text() {
+        let home = tempfile::tempdir().unwrap();
+        let service = service(home.path());
+        let text = "今の画面（PC）";
+        let photo = ScreenReply::Photo {
+            png: vec![0; 3000],
+            text: text.into(),
+        };
+        let reply = call_reply(&service.mcp_usage, "screen_photo", Ok(photo));
+        // 画像は返している。
+        assert_eq!(reply["content"][1]["data"].as_str().unwrap().len(), 4000);
+
+        let screen = screen(usage_report(&service).servers);
+        let taken = tool(&screen, "screen_photo");
+        assert_eq!((taken.calls, taken.errors), (1, 0));
+        assert_eq!(taken.result_tokens_total, estimate_tokens(text));
+        let chars = taken.result_ascii_chars + taken.result_other_chars;
+        assert_eq!(chars, text.chars().count() as u64);
+    }
 }
