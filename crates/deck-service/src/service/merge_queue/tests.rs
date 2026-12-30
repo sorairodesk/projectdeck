@@ -20,6 +20,7 @@ use deck_store::{IconStore, IdeaStore};
 use super::*;
 use crate::{Clock, DefaultModels, Deps, DotSettings};
 
+mod carried_decline;
 mod deck_decides;
 mod unknown;
 mod withdraw;
@@ -1102,8 +1103,10 @@ fn reviews_in_parallel_before_ci_and_the_bot_enqueues_what_passed() {
     h.tick();
     assert_eq!(h.reviewer.requests().len(), 3);
 
-    // 新しい push があれば読み直し、通せば入れる。
+    // 差分が変わる push があれば読み直し、通せば入れる。
     h.reviewer.accept(2);
+    let fixed = Some("+fixed".into());
+    h.github.repo.lock().unwrap().diffs.insert(2, fixed);
     h.push(2, "h2b");
     h.tick();
     assert_eq!(h.reviewer.requests().len(), 4);
