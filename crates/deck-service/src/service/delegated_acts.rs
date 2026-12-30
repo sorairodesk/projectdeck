@@ -4,12 +4,14 @@
 //! - 作業を始める頼みが待ちに入ったら `waiting` を1行、始まったら同じ ID で `started`（動いている会話に頼んだが、届いたか
 //!   分からなければ `unconfirmed`）を1行足す。待っている間の ID
 //!   は、順番待ちの頼み（`start_queue.rs`）か、自動の開始の控え（`start_waits.rs`）に付けて置く。
+//! - 前の版に戻していた間にその版が始めた分は、始まった行がない。`dropped` と読む前に、待ちのあとで始まった同じ
+//!   Track と Issue の作業の会話を探し、あれば `started` と読む（[`Begun`]。ファイルには書き足さない）。
 //! - 書けなくても、書き込みは止めない。題と戻し方は、秘密を伏せてから書く。指示の本文は書かない。
 //! - [`MAX_BYTES`] を超えたら、新しいほうの半分を残す。読めない行は飛ばす。
 //!
 //! 見る口は `delegation.rs`。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
@@ -140,27 +142,105 @@ fn target_of(write: &DotWrite, value: &Value, state: &StoredState) -> ActTarget 
     }
 }
 
+/// この版が始めた記録のない、作業の会話。前の版が待ちの頼みを始めたものかもしれない。
+#[derive(Debug, Clone)]
+struct Begun {
+    session: SessionId,
+    track: TrackId,
+    issue: String,
+    at: Timestamp,
+}
+
+/// 作業の Issue と Track の両方につながる会話のうち、`logged`（この版が始めたもの）にないもの。ほかの会話から
+/// 分けたものや引き継いだもの（`parent` がある）は、前からの会話の続きなので除く。
+fn begun_in(state: &StoredState, logged: &HashSet<SessionId>) -> Vec<Begun> {
+    let mut found = Vec::new();
+    for session in &state.sessions {
+        let Some(at) = session.started_at else {
+            continue;
+        };
+        if session.role != Some(SessionRole::Work)
+            || session.parent.is_some()
+            || logged.contains(&session.id)
+        {
+            continue;
+        }
+        let own = || state.bindings.iter().filter(|b| b.session == session.id);
+        for binding in own() {
+            let BindingTarget::Work(work) = &binding.target else {
+                continue;
+            };
+            for other in own() {
+                if let BindingTarget::Track(track) = &other.target {
+                    found.push(Begun {
+                        session: session.id.clone(),
+                        track: track.clone(),
+                        issue: issue_of(work),
+                        at,
+                    });
+                }
+            }
+        }
+    }
+    found
+}
+
+/// 待ちの行 `line` の頼みで始まった会話。待ちより後で、同じ Track と Issue の次の頼み（`until`）より前に始まり、
+/// ほかの行が持っていないもののうち、最初のもの。
+fn begun_for<'a>(
+    begun: &'a [Begun],
+    line: &Line,
+    until: Option<Timestamp>,
+    claimed: &HashSet<SessionId>,
+) -> Option<&'a Begun> {
+    let track = line.target.track.as_ref()?;
+    let issue = line.target.issues.first()?;
+    begun
+        .iter()
+        .filter(|b| &b.track == track && b.issue.eq_ignore_ascii_case(issue))
+        .filter(|b| b.at > line.at && until.is_none_or(|until| b.at < until))
+        .filter(|b| !claimed.contains(&b.session))
+        .min_by_key(|b| b.at)
+}
+
 /// 新しい順に、`project` のもの（省けば全部）を `shown` 件まで。待ちの行と始めた行は1件にまとめる。`waiting` に
-/// ない待ちは、始めずにやめたもの。
+/// ない待ちは、`begun` に始まった会話があれば始まったもの、なければ始めずにやめたもの。
 fn latest(
     text: &str,
     project: Option<&ProjectId>,
     waiting: &HashSet<String>,
+    begun: &[Begun],
     shown: usize,
 ) -> Vec<DelegatedAct> {
     let mut started: BTreeMap<String, Line> = BTreeMap::new();
     let mut acts = Vec::new();
-    for line in text.lines().rev() {
+    let lines: Vec<Line> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let mut claimed: HashSet<SessionId> = lines
+        .iter()
+        .filter_map(|line| line.target.session.clone())
+        .collect();
+    // Track と Issue ごとの、今見ている行より新しい頼みの時刻。
+    let mut newer: HashMap<(TrackId, String), Timestamp> = HashMap::new();
+    for mut line in lines.into_iter().rev() {
         if acts.len() >= shown {
             break;
         }
-        let Ok(mut line) = serde_json::from_str::<Line>(line) else {
-            continue;
-        };
         if project.is_some_and(|project| !line.projects.contains(project)) {
             continue;
         }
         let mut started_at = None;
+        let request = line.op == BotOp::StartSession
+            && matches!(
+                line.state,
+                ActState::Waiting | ActState::Done | ActState::Partial
+            );
+        let key = line.target.track.clone().zip(line.target.issues.first());
+        let until = key
+            .filter(|_| request)
+            .and_then(|(track, issue)| newer.insert((track, issue.to_ascii_lowercase()), line.at));
         match line.state {
             // 待ちの行とまとめる。待ちの行が古くて消えていれば、終わりに拾う。
             ActState::Started => {
@@ -180,7 +260,18 @@ fn latest(
                         ..after
                     };
                 }
-                None if !waiting.contains(&line.id) => line.state = ActState::Dropped,
+                None if !waiting.contains(&line.id) => {
+                    match begun_for(begun, &line, until, &claimed) {
+                        Some(found) => {
+                            claimed.insert(found.session.clone());
+                            line.state = ActState::Started;
+                            line.undo = line.target.title.as_deref().map(undo_start);
+                            line.target.session = Some(found.session.clone());
+                            started_at = Some(found.at);
+                        }
+                        None => line.state = ActState::Dropped,
+                    }
+                }
                 None => {}
             },
             _ => {}
@@ -388,7 +479,16 @@ impl Service {
             }
         };
         let waiting = self.unasked_waits(state);
-        Ok(latest(&text, project, &waiting, DELEGATED_ACTS_SHOWN))
+        // この版の記録を読めなければ、どの会話を前の版が始めたのか分からないので、探さない。
+        let begun = self.logged_starts();
+        let begun = begun.map(|logged| begun_in(state, &logged));
+        Ok(latest(
+            &text,
+            project,
+            &waiting,
+            &begun.unwrap_or_default(),
+            DELEGATED_ACTS_SHOWN,
+        ))
     }
 }
 
@@ -451,7 +551,7 @@ mod tests {
         let waiting = HashSet::from(["b".to_owned()]);
         let states = |project: Option<&str>, shown| {
             let project = project.map(|p| ProjectId(p.into()));
-            latest(&text, project.as_ref(), &waiting, shown)
+            latest(&text, project.as_ref(), &waiting, &[], shown)
                 .into_iter()
                 .map(|act| (act.at, act.state, act.started_at, act.undo.is_some()))
                 .collect::<Vec<_>>()
@@ -468,5 +568,34 @@ mod tests {
         assert_eq!(states(None, 2), all[..2]);
         assert_eq!(states(Some("p"), 50), all[1..4]);
         assert!(states(Some("r"), 50).is_empty());
+    }
+
+    /// 頼み直しで代わった待ちがあるとき、後から始まった1つの会話は新しい頼みのもの。頼み直しより前に始まった会話は
+    /// 古い頼みのもの。
+    #[test]
+    fn a_conversation_goes_to_the_request_it_followed() {
+        let wait = |secs, id: &str| {
+            let mut wait: Line =
+                serde_json::from_str(&line(secs, id, "p", ActState::Waiting)).unwrap();
+            wait.target.track = Some(TrackId("t".into()));
+            wait.target.issues = vec!["O/r#1".into()];
+            serde_json::to_string(&wait).unwrap()
+        };
+        let text = [wait(0, "a"), wait(10, "b")].join("\n");
+        let states = |secs| {
+            let begun = [Begun {
+                session: SessionId("s".into()),
+                track: TrackId("t".into()),
+                issue: "o/r#1".into(),
+                at: at(secs),
+            }];
+            latest(&text, None, &HashSet::new(), &begun, 50)
+                .into_iter()
+                .map(|act| act.state)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(states(20), [ActState::Started, ActState::Dropped]);
+        assert_eq!(states(5), [ActState::Dropped, ActState::Started]);
+        assert_eq!(states(0), [ActState::Dropped, ActState::Dropped]);
     }
 }
