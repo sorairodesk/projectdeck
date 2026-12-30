@@ -199,10 +199,92 @@ impl Default for Intervals {
     }
 }
 
+/// 待っても直らない、作業を始める前の失敗の種類。失敗が続いた Track の数に入れる（`service/track_attempts.rs`）。
+/// 種類は失敗の起きた所で付ける。文を読んで見分けない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkdirFailure {
+    /// merge 先のブランチが GitHub にないと確かめられた。
+    MissingBase,
+    /// 作業フォルダ（worktree）や、その元の clone を用意できない。
+    Worktree,
+}
+
+/// 作業フォルダを用意できないわけ。文は今までどおりで、待っても直らないと分かるものだけ種類を持つ。
+/// 文字列として扱う所は変えずに済むように、文字列との変換と比較を持つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkdirError {
+    message: String,
+    failure: Option<WorkdirFailure>,
+}
+
+impl WorkdirError {
+    pub fn new(message: impl Into<String>, failure: WorkdirFailure) -> Self {
+        Self {
+            message: message.into(),
+            failure: Some(failure),
+        }
+    }
+
+    pub fn failure(&self) -> Option<WorkdirFailure> {
+        self.failure
+    }
+}
+
+impl From<String> for WorkdirError {
+    /// 種類を付けない（数えない）。
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            failure: None,
+        }
+    }
+}
+
+impl From<&str> for WorkdirError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<WorkdirError> for String {
+    fn from(error: WorkdirError) -> Self {
+        error.message
+    }
+}
+
+impl std::ops::Deref for WorkdirError {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for WorkdirError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl PartialEq<&str> for WorkdirError {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
+}
+
+impl PartialEq<String> for WorkdirError {
+    fn eq(&self, other: &String) -> bool {
+        &self.message == other
+    }
+}
+
 /// セッションを起動する作業フォルダを決める。第3引数は作業の手がかり（企画への紐づけでは空）。
 /// 用意できなければ理由を返す（起動は 409 で断る）。
-pub type WorkspaceResolver =
-    Arc<dyn Fn(SessionRole, &BindingTarget, WorkHint<'_>) -> Result<PathBuf, String> + Send + Sync>;
+pub type WorkspaceResolver = Arc<
+    dyn Fn(SessionRole, &BindingTarget, WorkHint<'_>) -> Result<PathBuf, WorkdirError>
+        + Send
+        + Sync,
+>;
 
 /// まだ Codex が使っているかもしれないフォルダ（#90、書いてあるパスと実体のパス）と、使おうとしたときの断り。
 #[derive(Debug, Clone, PartialEq, Eq)]
