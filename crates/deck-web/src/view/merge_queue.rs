@@ -307,10 +307,14 @@ fn QueueRow(
 /// 替え、送っている間も `disabled` にしない。断られたら確かめたままにして、そこからやり直せる。カードの中身が変わって
 /// カードごと描き直されたときは、確かめもわけも初めに戻る。
 #[component]
-pub fn QueueMoveButton(project: ProjectId, act: QueueMove) -> impl IntoView {
+pub fn QueueMoveButton(
+    project: ProjectId,
+    act: QueueMove,
+    /// 断られたわけ。ボタンが作り直されても残るように、カードが持って出す。
+    error: RwSignal<Option<String>>,
+) -> impl IntoView {
     let asking = RwSignal::new(false);
     let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
     let number = match &act {
         QueueMove::Enqueue(pr) => pr.number().0,
         QueueMove::Remove(_, number) => *number,
@@ -375,6 +379,5 @@ pub fn QueueMoveButton(project: ProjectId, act: QueueMove) -> impl IntoView {
                 {move || if asking.get() { "やめる" } else { open }}
             </button>
         </span>
-        {move || error.get().map(|e| view! { <Notice kind=NoticeKind::Error>{e}</Notice> })}
     }
 }
