@@ -430,10 +430,10 @@ async function main() {
             await at.page.waitForTimeout(500);
             assert.doesNotMatch(await at.page.locator("main").innerText(), /書き込みは止めて/, route);
           }
-          // 失敗の赤い帯は、止めていても出る。
+          // 失敗の赤い帯は、止めていても出る。帯はそれ1本だけ。
           const failure = at.page.locator('main [data-ui="source-failure"]', { hasText: "GitHub Projects との同期に失敗しています。" });
           if (state === "failed") await failure.waitFor();
-          else assert.equal(await at.page.locator("main > .notice").count(), 0, "上の帯が出た");
+          assert.equal(await at.page.locator("main > .notice").count(), state === "failed" ? 1 : 0, "上の帯の数が違う");
           // 右上の道具は、何にも隠れずに押せる（押しはしない）。
           for (const tool of await at.page.locator(".top button:visible, .top a:visible").all()) await tool.click({ trial: true });
 
@@ -468,6 +468,8 @@ async function main() {
             assert.ok(found.cut <= 1 && found.out <= 1, `文が切れる：${JSON.stringify(found)}`);
             assert.equal(found.close, false, "閉じるボタンに重なる");
           }
+          // 失敗していれば、失敗の文と補足が同じ行に並ぶ。
+          if (state === "failed") assert.match(await row.innerText(), /失敗（.+ の内容を表示）/, "行に失敗の文がない");
           // 取得元の印と「接続」の印は、止めていても変わらない。
           if (state === "ok") {
             assert.equal(await row.locator(".link-state.online").count(), 1, "取得元の印");

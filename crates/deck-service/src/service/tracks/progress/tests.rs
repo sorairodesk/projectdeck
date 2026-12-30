@@ -365,36 +365,45 @@ fn works_of_other_tracks_are_not_mixed_in() {
     assert_eq!(fresh(&mut memory, &now), vec![]);
 }
 
-/// まだスレッドのない Track で、定期の処理の節目と、ほかの道の節目が同時に来ても、スレッドは1本になる（#1210）。
-/// 1つ目が「スレッドがない」と読んでから作るまでの間に、2つ目を必ず差し込む。
-#[test]
-fn two_milestones_at_once_make_one_thread() {
-    let (service, _home) = super::super::super::board_sync::tests::harness().shared();
-    let record = |event: DeckEvent| {
-        let mut inner = lock(&service.inner);
-        service.record(&mut inner, at(1), event).unwrap();
-    };
-    record(DeckEvent::ProjectUpdated(ProjectSummary {
-        active: true,
-        icon_version: None,
-        id: ProjectId("deck".into()),
-        name: "企画".into(),
-        column: Column::InProgress,
-        priority: None,
-        tags: vec![],
-        kinds: vec![],
-        tone: None,
-        hue: None,
-        repos: vec![],
-        updated_at: None,
-    }));
-    let mut started = Track {
+type Shared = std::sync::Arc<Service>;
+
+/// 企画と、まだスレッドのない Track `t`（Todo）を持つサービス。起動して最初の定期の処理は済ませる。
+fn service_with_a_track() -> (Shared, impl Sized, Track) {
+    let (service, home) = super::super::super::board_sync::tests::harness().shared();
+    let track = Track {
         project: ProjectId("deck".into()),
         ..track("t", Column::Todo, 1)
     };
-    record(DeckEvent::TrackUpdated(started.clone()));
+    record(
+        &service,
+        DeckEvent::ProjectUpdated(ProjectSummary {
+            active: true,
+            icon_version: None,
+            id: ProjectId("deck".into()),
+            name: "企画".into(),
+            column: Column::InProgress,
+            priority: None,
+            tags: vec![],
+            kinds: vec![],
+            tone: None,
+            hue: None,
+            repos: vec![],
+            updated_at: None,
+        }),
+    );
+    record(&service, DeckEvent::TrackUpdated(track.clone()));
     service.advance_track_progress().unwrap();
-    started.auto_start = Some(AutoStart {
+    (service, home, track)
+}
+
+fn record(service: &Service, event: DeckEvent) {
+    let mut inner = lock(&service.inner);
+    service.record(&mut inner, at(1), event).unwrap();
+}
+
+/// 次の定期の処理で書く節目（自動で作業を始めた）を Track に作る。
+fn add_a_milestone(service: &Service, mut track: Track) {
+    track.auto_start = Some(AutoStart {
         prompt: None,
         started: Some(AutoStarted {
             at: at(2),
@@ -402,38 +411,113 @@ fn two_milestones_at_once_make_one_thread() {
             error: None,
         }),
     });
-    record(DeckEvent::TrackUpdated(started.clone()));
+    record(service, DeckEvent::TrackUpdated(track));
+}
 
-    let (second, other) = (service.clone(), started.clone());
+/// `first` が「スレッドがない」と読んでから作るまでの間に、`second` を必ず差し込んで、両方を終える。
+fn overlap(service: &Shared, first: impl FnOnce(), second: impl FnOnce(&Shared) + Send + 'static) {
+    let other = service.clone();
     let (joined, join) = std::sync::mpsc::channel();
     service.bot_test_run_at("milestone_thread", move |_| {
         let poster = std::thread::spawn({
-            let second = second.clone();
-            move || second.post_milestone(&other, "2つ目", "other")
+            let other = other.clone();
+            move || second(&other)
         });
-        // 1つ目が書く間のロックを持っていなければ、2つ目は必ず書き終わるので、それを待つ。持っていれば、
-        // 2つ目がそのロックの前まで進む間を置いてから、1つ目を先に進める。
+        // `first` が書く間のロックを持っていなければ、`second` は必ず書き終わるので、それを待つ。持って
+        // いれば、`second` がそのロックの前まで進む間を置いてから、`first` を先に進める。
         let since = std::time::Instant::now();
-        let waits = || second.milestone_posting.try_lock().is_err();
+        let waits = || other.milestone_posting.try_lock().is_err();
         while !(poster.is_finished() || waits() && since.elapsed().as_millis() > 500) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         joined.send(poster).unwrap();
     });
-    service.advance_track_progress().unwrap();
-    join.recv().unwrap().join().unwrap().unwrap();
+    first();
+    join.try_recv()
+        .expect("`first` がスレッドを作る所を通らなかった")
+        .join()
+        .unwrap();
+}
 
+/// スレッドは1本だけで、その題と投稿の本文を返す。
+fn the_only_thread(service: &Service) -> (String, Vec<String>) {
     let state = lock(&service.inner).store.state().unwrap();
     let [thread] = state.threads.as_slice() else {
         panic!("スレッドは1本: {:?}", state.threads);
     };
     let page = service.get_thread(&thread.id).unwrap();
-    let posts: Vec<&str> = page.posts.iter().map(|p| p.body.as_str()).collect();
+    let posts = page.posts.iter().map(|p| p.body.clone()).collect();
+    (thread.title.clone(), posts)
+}
+
+/// まだスレッドのない Track で、定期の処理の節目と、ほかの道の節目が同時に来ても、スレッドは1本になる（#1210）。
+#[test]
+fn two_milestones_at_once_make_one_thread() {
+    let (service, _home, track) = service_with_a_track();
+    add_a_milestone(&service, track.clone());
+    overlap(
+        &service,
+        || service.advance_track_progress().unwrap(),
+        move |s| s.post_milestone(&track, "2つ目", "other").unwrap(),
+    );
     assert_eq!(
-        posts,
+        the_only_thread(&service).1,
         [
             "前の Track が終わったので、作業を続けた\n列を「WIP」に動かした",
             "2つ目"
         ]
     );
+}
+
+/// クラウドで動かす Track `t` を持つサービスと、その最初の報告。
+fn cloud_service() -> (Shared, impl Sized, Track) {
+    let (service, home, track) = service_with_a_track();
+    let dir = tempfile::tempdir().unwrap();
+    let access = crate::service::cloud::CloudAccess::open(
+        dir.path().join("cloud.json"),
+        dir.path().join("docs"),
+    )
+    .unwrap();
+    service.enable_cloud(access).unwrap();
+    service.cloud_set_track(&track.id, b"").unwrap();
+    (service, (home, dir), track)
+}
+
+fn report(service: &Shared) {
+    let arguments = serde_json::json!({ "track": "t", "text": "最初の報告" });
+    service.cloud_call("report_progress", &arguments).unwrap();
+}
+
+/// 節目がスレッドを作っている間にクラウドの最初の報告が来ても、スレッドは1本になる（#2405）。
+#[test]
+fn a_first_cloud_report_during_a_milestone_makes_one_thread() {
+    let (service, _home, track) = cloud_service();
+    add_a_milestone(&service, track.clone());
+    overlap(
+        &service,
+        || service.advance_track_progress().unwrap(),
+        report,
+    );
+    let (title, posts) = the_only_thread(&service);
+    assert!(title.starts_with("クラウドの作業："), "{title}");
+    assert_eq!(
+        posts,
+        [
+            "前の Track が終わったので、作業を続けた\n列を「WIP」に動かした",
+            "最初の報告"
+        ]
+    );
+    assert!(service.cloud_thread(&track.id).flatten().is_some());
+}
+
+/// クラウドの最初の報告がスレッドを作っている間に節目が来ても、スレッドは1本になる（#2405）。
+#[test]
+fn a_milestone_during_a_first_cloud_report_makes_one_thread() {
+    let (service, _home, track) = cloud_service();
+    overlap(
+        &service,
+        || report(&service),
+        move |s| s.post_milestone(&track, "節目", "other").unwrap(),
+    );
+    assert_eq!(the_only_thread(&service).1, ["最初の報告", "節目"]);
 }

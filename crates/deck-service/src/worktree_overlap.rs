@@ -47,9 +47,9 @@ pub(crate) struct Scratch {
 
 /// 使い捨ての bare リポジトリ。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ScratchRepo {
-    git_dir: PathBuf,
-    objects: ObjectDirs,
+pub(crate) struct ScratchRepo {
+    pub(crate) git_dir: PathBuf,
+    pub(crate) objects: ObjectDirs,
     format: String,
 }
 
@@ -66,7 +66,7 @@ impl Scratch {
     }
 
     /// `common`（元のリポジトリの共有の `.git`）の使い捨てのリポジトリ。なければ作る。
-    fn repo(&self, common: &Path, format: &str) -> Result<ScratchRepo, String> {
+    pub(crate) fn repo(&self, common: &Path, format: &str) -> Result<ScratchRepo, String> {
         if let Some((_, repo)) = self.repos.borrow().iter().find(|(c, _)| c == common) {
             if repo.format != format {
                 return Err("同じリポジトリの形が読むたびに違う".into());

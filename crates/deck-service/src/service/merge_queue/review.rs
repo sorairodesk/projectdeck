@@ -7,8 +7,9 @@
 //!    [`DRAFT_QUIET_SECS`] 変わっていないものだけ（作業セッションが書いている途中の PR を読まないため）。
 //!    書いている Deck の作業セッションがどれも手を止めていれば、待つのは
 //!    [`super::notices::DRAFT_IDLE_QUIET_SECS`] でよい。
-//!    通さなければ「差し戻し」で止め、新しい push か、題・本文の直し（[`super::reread`]）があれば
-//!    読み直す。AI を呼ぶ前に決まった検査
+//!    通さなければ「差し戻し」で止め、差分か題・本文が変わる push か、題・本文の直し
+//!    （[`super::reread`]）があれば読み直す。AI が差し戻した head と差分も題・本文も同じ push は、
+//!    AI を呼ばずに同じ理由で差し戻す（#2216）。AI を呼ぶ前に決まった検査
 //!    （[`super::prechecks`]）を通し、書きかけの印と秘密の形はその場で差し戻す。差分と
 //!    題・本文が前に通した head と同じなら（develop の取り込みだけ）、読み直さずに前の判断を引き継ぐ。
 //! 2. キューに入れるかの判断：レビューを通した PR を、決まり（[`super::rules`]）で「今キューに
@@ -47,6 +48,15 @@ use super::*;
 
 /// レビューに失敗したら、この長さ待ってからやり直す。
 const RETRY_SECS: i64 = 600;
+
+/// 続けて失敗すると待つ長さを倍にしていき、この長さで止める。
+const RETRY_MAX_SECS: i64 = 3600;
+
+/// `failures` 回続けて失敗したあとに待つ長さ。
+fn retry_secs(failures: u32) -> i64 {
+    let doubled = RETRY_SECS << failures.saturating_sub(1).min(10);
+    doubled.min(RETRY_MAX_SECS)
+}
 
 /// Draft の PR は、head がこの長さ変わらなかったらレビューする（作業セッションが書いている途中の
 /// PR を読まないため）。
@@ -358,7 +368,7 @@ type JobKey = (String, u32, String);
 struct Outcome {
     verdict: PrVerdict,
     print: Option<Prints>,
-    /// 前に通した head（ここに入る）と同じ変更なので、読まずに引き継いだ。
+    /// 前に読んだ head（ここに入る）と同じ変更なので、読まずに判断（`verdict.pass`）を引き継いだ。
     inherited: Option<String>,
     /// 変えたファイルとテストの対応表（[`super::test_map`]）か、作れなかったわけ。要らなければ `None`。
     tests: Option<String>,
@@ -392,10 +402,32 @@ pub(crate) struct Jobs {
     /// 読んだ head（引き継ぎが続いても、最初に読んだ head のまま）。メモリだけに持つので、サービスを
     /// 入れ替えたあとの最初の新しい head は読み直す。
     passed: HashMap<(String, u32), (Prints, String)>,
+    /// PR ごとの、AI が最後に差し戻した変更。通したら消す。`passed` と同じく、メモリだけに持つ。
+    declined: HashMap<(String, u32), Declined>,
+    /// PR ごとの、レビューを続けて読めなかった回数。読めたら消す。
+    failures: HashMap<(String, u32), u32>,
     /// リポジトリごとの、GitHub から読んだ開いている PR（Draft を含む）の番号。定期の処理が読むたびに
     /// 置き換える。応答に出す終わったレビューを、PR が開いているかで分けるのに使う。まだ読んでいない
     /// リポジトリは、開いている PR がないものとして扱う。
     open_prs: HashMap<String, HashSet<u32>>,
+}
+
+/// AI が差し戻した変更。
+#[derive(Clone)]
+struct Declined {
+    /// 差分と題・本文の指紋（[`Prints::exact`]）。
+    print: u64,
+    /// レビュー担当が実際に読んだ head。
+    read: String,
+    /// 差し戻しの理由。
+    reason: String,
+}
+
+/// PR の、前に AI が読んだ判断。
+#[derive(Default)]
+struct Known {
+    passed: Option<(Prints, String)>,
+    declined: Option<Declined>,
 }
 
 /// 仕事を受け取った結果。
@@ -440,13 +472,13 @@ fn taken_off(state: &StoredState, config: &QueueRepo, pr: &QueuePr) -> Option<St
 }
 
 /// 独立レビューをして判断を返す。差分が大きすぎて読めない PR は読ませずに通さない。決まった検査に
-/// 当たれば AI を呼ばずに差し戻し、変更が前に通した head（`passed`）と同じなら前の判断を引き継ぐ。
+/// 当たれば AI を呼ばずに差し戻し、変更が前に AI が読んだ head（`known`）と同じなら前の判断を引き継ぐ。
 fn run_review(
     github: &dyn MergeQueueGitHub,
     (reviewer, second): (&dyn PrReviewer, Option<&SecondReview>),
     (repo, base): (&RepoRef, &str),
     pr: &QueuePr,
-    passed: Option<(Prints, String)>,
+    known: Known,
     (guide_files, who): (Vec<std::path::PathBuf>, String),
     issues: Vec<u32>,
 ) -> Result<Outcome, String> {
@@ -532,7 +564,24 @@ fn run_review(
         return declined("Issue の完了の条件", reason).map(|o| Outcome { unread, ..o });
     }
     let print = Prints::of(&pr.title, &material.body, &diff);
-    if let Some((_, read)) = passed.filter(|(before, _)| before.exact == print.exact) {
+    // 通したら差し戻しの覚えは消すので、両方に当たるときは差し戻しの方が新しい。
+    if let Some(before) = known.declined.filter(|before| before.print == print.exact) {
+        let reason = format!(
+            "{}\n\n（前の head と同じ変更なので、読み直していない。レビュー担当が読んだ head は {}）",
+            before.reason,
+            before.read.get(..12).unwrap_or(&before.read)
+        );
+        return Ok(Outcome {
+            print: Some(print),
+            inherited: Some(before.read),
+            unread,
+            ..outcome(false, reason)
+        });
+    }
+    if let Some((_, read)) = known
+        .passed
+        .filter(|(before, _)| before.exact == print.exact)
+    {
         let reason = format!(
             "差分と題・本文が前に通した head と同じ（develop の取り込みだけ）なので、\
              読み直さずに前のレビューを引き継いだ（レビュー担当が読んだ head は {}）",
@@ -623,11 +672,16 @@ impl MergeQueue {
             }
             Some(Slot::RetryAt(_)) | None => Taken::Idle,
             Some(Slot::Done(Err(error))) => {
-                jobs.slots
-                    .insert(key.clone(), Slot::RetryAt(now.unix_secs() + RETRY_SECS));
+                let failures = jobs.failures.entry((key.0.clone(), key.1)).or_default();
+                *failures = failures.saturating_add(1);
+                let at = now.unix_secs() + retry_secs(*failures);
+                jobs.slots.insert(key.clone(), Slot::RetryAt(at));
                 Taken::Done(Err(error))
             }
-            Some(Slot::Done(done)) => Taken::Done(done),
+            Some(Slot::Done(done)) => {
+                jobs.failures.remove(&(key.0.clone(), key.1));
+                Taken::Done(done)
+            }
         }
     }
 
@@ -674,7 +728,14 @@ impl MergeQueue {
         issues: Vec<u32>,
     ) -> bool {
         let name = repo_key(&config.repo);
-        let passed = self.jobs().passed.get(&(name.clone(), pr.number)).cloned();
+        let known = {
+            let jobs = self.jobs();
+            let of = (name.clone(), pr.number);
+            Known {
+                passed: jobs.passed.get(&of).cloned(),
+                declined: jobs.declined.get(&of).cloned(),
+            }
+        };
         let key = (name, pr.number, pr.head_sha.clone());
         let (github, reviewer) = (self.github.clone(), self.reviewer.clone());
         let (second, base) = (self.second_review.clone(), config.base.clone());
@@ -692,7 +753,7 @@ impl MergeQueue {
                 (&*reviewer, second.as_ref()),
                 (&repo, &base),
                 &pr,
-                passed,
+                known,
                 (files, who),
                 issues,
             )
@@ -712,6 +773,18 @@ impl MergeQueue {
         self.jobs()
             .passed
             .insert((repo_key(repo), number), (print, read));
+    }
+
+    /// AI が差し戻した変更を覚える。
+    fn remember_declined(&self, repo: &RepoRef, number: u32, declined: Declined) {
+        self.jobs()
+            .declined
+            .insert((repo_key(repo), number), declined);
+    }
+
+    /// 差し戻した変更の覚えを捨てて、次は同じ変更でも AI に読ませる。
+    fn forget_declined(&self, repo: &RepoRef, number: u32) {
+        self.jobs().declined.remove(&(repo_key(repo), number));
     }
 
     /// 仕事が終わっていて、結果をまだ受け取っていないか。
@@ -802,6 +875,15 @@ impl MergeQueue {
             .retain(|(r, number), (sha, _)| *r != name || current(*number, sha));
         jobs.passed
             .retain(|(r, number), _| *r != name || open.iter().any(|pr| pr.number == *number));
+        // 閉じた PR の差し戻しは覚えない（開き直したら読み直す）。
+        let live = |number: u32| {
+            open.iter()
+                .any(|pr| pr.number == number && matches!(pr.state, PrState::Open | PrState::Draft))
+        };
+        jobs.declined
+            .retain(|(r, number), _| *r != name || live(*number));
+        jobs.failures
+            .retain(|(r, number), _| *r != name || live(*number));
     }
 }
 
@@ -1059,6 +1141,10 @@ impl Service {
                     {
                         continue;
                     }
+                    // 利用者が「もう1度」と許した読み直しは、題と本文を戻していても AI に読ませる。
+                    if limited.is_some() {
+                        queue.forget_declined(&config.repo, pr.number);
+                    }
                     let issues = self.pr_issues(config, pr)?;
                     if queue.start_review(config, pr, self.review_guide(&config.project), issues) {
                         let review = PrReview {
@@ -1201,7 +1287,8 @@ impl Service {
                     } = *outcome;
                     let reviewer = reviewers.first().cloned();
                     self.bot_boundary("result_taken");
-                    let basis = self.basis_of(&review, reviewers, check, inherited.as_deref())?;
+                    let from = inherited.as_deref().map(|head| (head, verdict.pass));
+                    let basis = self.basis_of(&review, reviewers, check, from)?;
                     eprintln!(
                         "deck-service: マージキュー {repo} の #{}（{}）のレビュー {}: {}。根拠: {}",
                         pr.number,
@@ -1225,7 +1312,10 @@ impl Service {
                         None => vec![(reviewer, verdict.clone())],
                     };
                     let author = self.pr_author(&review.pr);
-                    for (reviewer, judged) in &judged {
+                    // 引き継いだ差し戻しは、当たり外れの記録に何も足さない（同じ差分の head が「棄却」に
+                    // ならないように）。
+                    let carried_decline = inherited.is_some() && !verdict.pass;
+                    for (reviewer, judged) in judged.iter().filter(|_| !carried_decline) {
                         self.note_review_finding(
                             super::review_findings::Judged {
                                 review: &review,
@@ -1236,6 +1326,19 @@ impl Service {
                             },
                             now,
                         );
+                    }
+                    // AI の差し戻し（決まった検査でも引き継ぎでもないもの）は、同じ変更で呼び直さないように覚える。
+                    if !verdict.pass
+                        && check.is_none()
+                        && inherited.is_none()
+                        && let Some(print) = &print
+                    {
+                        let declined = Declined {
+                            print: print.exact,
+                            read: pr.head_sha.clone(),
+                            reason: verdict.reason.clone(),
+                        };
+                        queue.remember_declined(&config.repo, pr.number, declined);
                     }
                     // テストの案は、対応が見つからない本体のファイルがあるときだけ使う（#251）。
                     let ideas = verdict
@@ -1253,15 +1356,19 @@ impl Service {
                         let mut records = self.review_records()?;
                         records.retain(|r| r.id != review.id);
                         records.push(review.clone());
-                        review.message = Some(
-                            match super::reread::text_is_not_enough(&records, &review) {
-                                true => {
-                                    "差し戻した。同じ変更を何度も差し戻しているので、新しい push があれば読み直す"
-                                }
-                                false => "差し戻した。新しい push か、題・本文の直しがあれば読み直す",
+                        let message = match super::reread::text_is_not_enough(&records, &review) {
+                            _ if carried_decline => {
+                                "差し戻した（前の head と同じ変更なので、読み直していない）。差分が変わる \
+                                 push か、題・本文の直しがあれば読み直す"
                             }
-                            .into(),
-                        );
+                            true => {
+                                "差し戻した。同じ変更を何度も差し戻しているので、差分が変わる push があれば読み直す"
+                            }
+                            false => {
+                                "差し戻した。差分が変わる push か、題・本文の直しがあれば読み直す"
+                            }
+                        };
+                        review.message = Some(message.into());
                         self.save_review(&review)?;
                         return Ok(None);
                     }
@@ -1275,6 +1382,9 @@ impl Service {
                         _ => self.keep_test_ideas(config, pr, exact, ideas.as_deref(), now)?,
                     }
                     self.bot_boundary("ideas_saved");
+                    if inherited.is_none() {
+                        queue.forget_declined(&config.repo, pr.number);
+                    }
                     if let Some(print) = print {
                         let read = inherited.unwrap_or_else(|| pr.head_sha.clone());
                         queue.remember_passed(&config.repo, pr.number, print, read);
@@ -1305,7 +1415,7 @@ impl Service {
         review: &PrReview,
         reviewers: Vec<String>,
         check: Option<&'static str>,
-        inherited: Option<&str>,
+        inherited: Option<(&str, bool)>,
     ) -> Result<ReviewBasis, StoreError> {
         if let Some(name) = check {
             return Ok(ReviewBasis {
@@ -1318,7 +1428,7 @@ impl Service {
             let file = super::review_findings::REVIEW_FINDINGS_FILE;
             format!("{file} の review {id}")
         };
-        let Some(head) = inherited else {
+        let Some((head, pass)) = inherited else {
             return Ok(ReviewBasis {
                 source: ReviewSource::Ai,
                 reviewers,
@@ -1328,8 +1438,8 @@ impl Service {
         let mut records = self.review_records()?.into_iter().rev();
         let read = records.find(|r| {
             let ai = |b: &ReviewBasis| b.source == ReviewSource::Ai;
-            let passed = r.state != PrReviewState::Declined && r.review.is_some();
-            r.pr == review.pr && r.head_sha == head && passed && r.basis.as_ref().is_none_or(ai)
+            let same = (r.state != PrReviewState::Declined) == pass && r.review.is_some();
+            r.pr == review.pr && r.head_sha == head && same && r.basis.as_ref().is_none_or(ai)
         });
         Ok(ReviewBasis {
             source: ReviewSource::Inherited,

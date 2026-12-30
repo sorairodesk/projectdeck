@@ -187,28 +187,7 @@ pub(crate) fn read(
     }
 
     let mut budget = Budget::new(limits);
-    let diff = git.run(&[
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-relative",
-        "--find-renames",
-        "--submodule=short",
-        "--ignore-submodules=dirty",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--unified=3",
-        &since,
-        "--",
-    ])?;
-    if !diff.ok() && !diff.cut {
-        return Err(ReadError::git(format!("git diff: {}", diff.stderr.trim())));
-    }
-    out.files = parse(complete_lines(&diff.stdout, diff.cut), &mut budget);
-    if diff.cut {
-        budget.truncated = true;
-    }
+    out.files = diff_files(&git, &[&since], &mut budget)?;
 
     let untracked = git.run(&["ls-files", "--others", "--exclude-standard", "-z", "--"])?;
     if !untracked.ok() && !untracked.cut {
@@ -241,6 +220,39 @@ pub(crate) fn read(
     out.omitted_files = budget.omitted_files;
     out.truncated = budget.truncated;
     Ok(out)
+}
+
+/// `git diff <revs>` を読んで、上限（`budget`）で切ったファイルの一覧にする。`revs` はコミットか tree を
+/// 1つ（作業フォルダと比べる）か2つ（その2つを比べる）。
+pub(crate) fn diff_files(
+    git: &Git<'_>,
+    revs: &[&str],
+    budget: &mut Budget,
+) -> Result<Vec<DiffFile>, ReadError> {
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--find-renames",
+        "--submodule=short",
+        "--ignore-submodules=dirty",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--unified=3",
+    ];
+    args.extend_from_slice(revs);
+    args.push("--");
+    let diff = git.run(&args)?;
+    if !diff.ok() && !diff.cut {
+        return Err(ReadError::git(format!("git diff: {}", diff.stderr.trim())));
+    }
+    let files = parse(complete_lines(&diff.stdout, diff.cut), budget);
+    if diff.cut {
+        budget.truncated = true;
+    }
+    Ok(files)
 }
 
 /// 守りの設定を置いた、1つの要求の `git` と、worktree の一番上のハンドル。
@@ -474,8 +486,8 @@ pub(crate) struct Budget {
     files: u32,
     lines: u32,
     bytes: usize,
-    omitted_files: u32,
-    truncated: bool,
+    pub(crate) omitted_files: u32,
+    pub(crate) truncated: bool,
     /// 全体の行の数か大きさの上限に達した。これより後のファイルは行を出さない。
     pub(crate) exhausted: bool,
 }

@@ -10,7 +10,7 @@
 //!
 //! 同じ head を AI が [`AI_READS`] 回差し戻したら、題か本文だけの直しではもう読み直さず、利用者に聞く（#892）。
 //! 差分を変えずに本文だけで言い返すたびに AI を呼び続けないため。聞くのは、差し戻しの記録ごとに1回。
-//! 「もう1度」で読むのも1回だけで、また差し戻されて本文が変われば、また聞く。新しい push は今までどおり読む。
+//! 「もう1度」で読むのも1回だけで、また差し戻されて本文が変われば、また聞く。差分が変わる push は今までどおり読む。
 //! 覚えは持たず、判断待ちの ID を差し戻しの記録から決めるので、再起動をまたいでも2つ開かない。
 
 use deck_api::*;
@@ -148,7 +148,7 @@ fn ask(reviews: &[PrReview], review: &PrReview, title: &str) -> String {
     format!(
         "PR #{}「{title}」の同じ変更（head {}）を、独立レビューが {} 回差し戻しました。そのあと題か本文だけが\
          直されましたが、変更は同じなので、読み直しを止めています。もう1度読み直しますか？\n\
-         新しい push があれば、答えなくても読みます。\n\n最後の差し戻しの理由:\n{}",
+         差分が変わる push があれば、答えなくても読みます。\n\n最後の差し戻しの理由:\n{}",
         review.pr.number().0,
         head.get(..7).unwrap_or(head),
         ai_declines(reviews, review),
@@ -215,7 +215,7 @@ impl Service {
             let pr = review.and_then(|r| open.iter().find(|pr| pr.number == r.pr.number().0));
             let reason = match (review, pr) {
                 (Some(review), Some(pr)) if pr.head_sha != review.head_sha => {
-                    "新しい push があったので、新しい変更を読む"
+                    "新しい push があったので、この head の問いは閉じる"
                 }
                 (Some(_), Some(pr)) if (queue.pr_gate)(state, &config.repo, pr).is_err() => {
                     "Deck が読まない PR になった"

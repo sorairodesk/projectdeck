@@ -1071,42 +1071,15 @@ impl Service {
         if text.chars().count() > REPORT_MAX_CHARS {
             return Err(invalid(format!("text は {REPORT_MAX_CHARS} 文字まで")));
         }
-        let now = self.clock.now();
-        let track = &scoped.track;
-        if let Some(thread) = &scoped.cloud.thread {
-            let posted = self.add_text_post(
-                thread,
-                &AddTextPostRequest {
-                    idempotency_key: idempotency("report", now),
-                    body: text.into(),
-                    author: Some(AUTHOR.into()),
-                },
-            );
-            match posted {
-                Ok(post) => {
-                    return Ok(json!({ "status": "posted", "thread": thread, "post": post.id }));
-                }
-                // スレッドが消えていれば、作り直す。
-                Err(error) if error.kind == ApiErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let created = self.create_text_thread(
-            &track.project,
-            &CreateTextThreadRequest {
-                idempotency_key: idempotency("thread", now),
-                title: format!("クラウドの作業：{}", track.title),
-                body: text.into(),
-                author: Some(AUTHOR.into()),
-                anchor: Some(ThreadAnchor {
-                    channel: ChannelRef::Track(track.id.clone()),
-                    message: None,
-                }),
-            },
+        // スレッドがあるかは、節目と同じロックの中で読み直す。`scoped` の控えは読んでから時間がたっていて、
+        // そのあいだに節目がスレッドを作っていることがある（#2405）。
+        let (thread, post) = self.post_on_track_thread(
+            &scoped.track,
+            text,
+            AUTHOR,
+            idempotency("report", self.clock.now()),
         )?;
-        let thread = created.thread.clone();
-        self.cloud_update(&track.id, |entry| entry.thread = Some(thread.clone()))?;
-        Ok(json!({ "status": "posted", "thread": created.thread, "post": created.first_post.id }))
+        Ok(json!({ "status": "posted", "thread": thread, "post": post }))
     }
 
     fn cloud_ask(&self, scoped: &Scoped, arguments: &Value) -> Result<Value, ApiError> {
