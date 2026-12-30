@@ -152,15 +152,17 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                         Err(error) => return error_response(internal(error.to_string())),
                     }
                 }
-                // worktree の変更を読む要求とチェックポイントの一覧も、同時に動かす git の数を抑える。
+                // worktree の変更を読む要求、チェックポイントの一覧と差分も、同時に動かす git の数を抑える。
                 // チェックポイントを残す・戻す要求は、ここでは枠を取らない（worktree ごとの鍵で1つずつ
                 // 動くので、待っている間に枠を持ったままにして変更を読む要求を止めないように）。
-                Route::Sessions(SessionRoute::GetSessionDiff | SessionRoute::ListCheckpoints) => {
-                    match service.diff_read_slots().acquire_owned().await {
-                        Ok(slot) => Some(slot),
-                        Err(error) => return error_response(internal(error.to_string())),
-                    }
-                }
+                Route::Sessions(
+                    SessionRoute::GetSessionDiff
+                    | SessionRoute::ListCheckpoints
+                    | SessionRoute::GetCheckpointDiff,
+                ) => match service.diff_read_slots().acquire_owned().await {
+                    Ok(slot) => Some(slot),
+                    Err(error) => return error_response(internal(error.to_string())),
+                },
                 _ => None,
             };
             // 保存と子プロセスの操作は同期の処理なので、実行環境のスレッドを塞がないようにする。
