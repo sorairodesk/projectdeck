@@ -862,6 +862,7 @@ fn budget_item(
             until: None,
         }),
         display: None,
+        suggestion: None,
     }
 }
 

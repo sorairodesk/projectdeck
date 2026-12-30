@@ -136,6 +136,7 @@ impl Service {
                     by_policy: None,
                     reversal: None,
                     display: None,
+                    suggestion: None,
                 };
                 self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
                 id
@@ -191,6 +192,7 @@ impl Service {
         let answer = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         });
         let closed: Vec<CoordinatorId> = {
             let mut inner = lock(&self.inner);
@@ -251,6 +253,7 @@ mod tests {
             AttentionAnswer::Choice(ChoiceAnswer {
                 indexes,
                 edits: None,
+                reason: None,
             })
         };
         assert!(allowed(Some(&choice(vec![0]))));

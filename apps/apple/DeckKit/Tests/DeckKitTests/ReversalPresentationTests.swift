@@ -16,10 +16,10 @@ final class ReversalPresentationTests: XCTestCase {
             id: "a", kind: kind, status: .open, ask: "本番を切り替えますか", options: ["切り替える", "待つ"],
             multi_select: nil, recommended: 0, work: nil, session: nil, permission: nil, answer: nil,
             created_at: now, resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil,
-            resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: reversal, display: nil)
+            resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: reversal, suggestion: nil, display: nil)
     }
 
-    private let choose = AttentionAnswer.choice(ChoiceAnswer(indexes: [0], edits: nil))
+    private let choose = AttentionAnswer.choice(ChoiceAnswer(indexes: [0], edits: nil, reason: nil))
 
     func testFixtureDecodes() throws {
         let decoded = try DeckJSON.decoder().decode(ReversalPlan.self, from: try fixture("reversal_plan_windowed"))

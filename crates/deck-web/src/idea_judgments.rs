@@ -185,6 +185,7 @@ mod tests {
                 options: vec![],
                 at: at(),
                 model: None,
+                confidence: None,
             }),
             answer: None,
             moved: false,

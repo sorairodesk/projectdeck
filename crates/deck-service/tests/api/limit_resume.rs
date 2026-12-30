@@ -1094,6 +1094,7 @@ async fn a_track_stopped_after_failures_waits_for_the_user() {
     let resume = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let done = answer(&h, &ask.expect("判断待ちがない").id, resume, "resume").await;
     assert!(done.status().is_success());
@@ -1123,6 +1124,7 @@ async fn a_wait_that_will_not_go_on_is_left_to_the_bot() {
         let resume = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         });
         let done = answer(&h, &ask.unwrap().id, resume, "resume").await;
         assert!(done.status().is_success());

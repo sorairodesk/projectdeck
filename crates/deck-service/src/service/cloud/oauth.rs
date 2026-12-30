@@ -475,6 +475,7 @@ impl Service {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         };
         let mut inner = lock(&self.inner);
         self.record(&mut inner, now, DeckEvent::AttentionOpened(item))

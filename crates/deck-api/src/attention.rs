@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-    ApprovalOffer, ApprovalRef, AttentionId, BlockId, IdempotencyKey, ReversalPlan, RiskTier,
-    SessionId, Timestamp, Truncation, WorkRef,
+    ApprovalOffer, ApprovalRef, AttentionId, BlockId, IdeaRecommendation, IdempotencyKey,
+    ReversalPlan, RiskTier, SessionId, Timestamp, TrackId, Truncation, WorkRef,
 };
 
 #[typeshare]
@@ -120,6 +120,10 @@ pub struct ChoiceAnswer {
     /// 頼んだエージェントに渡せる判断待ち（[`AttentionDisplay::can_edit`]）にだけ使える。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edits: Option<String>,
+    /// この答えを選んだ理由。まとめて判断しても、判断待ち1件ごとに持つ。記録に残すための欄で、ない答え（前の
+    /// 版を含む）は理由なし。保存の実装（#203）が入るまでは残らない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[typeshare]
@@ -177,6 +181,23 @@ crate::adjacent::adjacent_deserialize!(AttentionAnswer, content = "data", {
     "deny" => Deny(DenyAnswer),
     "dismiss" => Dismiss(DismissAnswer),
 });
+
+/// 確度がしきい値に届かず、利用者の判断を待つ Idea の提案（[`AttentionItem::suggestion`]）。
+///
+/// 確度は目安で、権限の境界ではない。自動で進めるのは「精査済み」の印（[`crate::CardIdea::vetted`]）までで、
+/// 採用は利用者だけが決める。この判断待ちの `options` にも採用は入れない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdeaSuggestion {
+    /// 提案の対象の Track。
+    pub track: TrackId,
+    /// 確度（0〜100、エージェントの自己申告）。
+    pub confidence: u8,
+    /// 精査の勧め。読むための情報で、`adopt` でも採用はしない。
+    pub recommend: IdeaRecommendation,
+    /// 根拠（Markdown）。
+    pub rationale_markdown: String,
+}
 
 /// 判断待ち。
 #[typeshare]
@@ -248,6 +269,9 @@ pub struct AttentionItem {
     /// 欄がない前の版の判断待ちは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reversal: Option<ReversalPlan>,
+    /// Idea の提案の判断待ちなら、その中身。ほかの判断待ちと、欄がない前の版の判断待ちは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<IdeaSuggestion>,
     /// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<AttentionDisplay>,
@@ -494,6 +518,24 @@ pub struct AttentionResolved {
 mod tests {
     use super::*;
 
+    /// 理由と提案の欄がない前の版の JSON は、どちらもなしで読む。
+    #[test]
+    fn old_json_without_reason_or_suggestion_still_reads() {
+        let answer: AttentionAnswer =
+            serde_json::from_value(serde_json::json!({"kind": "choice", "data": {"indexes": [0]}}))
+                .unwrap();
+        assert!(matches!(
+            answer,
+            AttentionAnswer::Choice(ChoiceAnswer { reason: None, .. })
+        ));
+        let item: AttentionItem = serde_json::from_value(serde_json::json!({
+            "id": "att-1", "kind": "decision", "status": "open", "ask": "どちらか",
+            "created_at": "2026-12-01T08:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(item.suggestion, None);
+    }
+
     fn decision() -> AttentionItem {
         AttentionItem {
             id: AttentionId("d".into()),
@@ -519,6 +561,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 

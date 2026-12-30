@@ -995,6 +995,7 @@ async fn dot_asks_the_user_and_hears_the_answer() {
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![1],
         edits: None,
+        reason: None,
     });
     let closed: AttentionItem = read(answer(&h, &id, pick.clone(), "c").await).await;
     assert_eq!(closed.status, AttentionStatus::Answered);
@@ -1096,7 +1097,8 @@ async fn an_unanswered_ask_proceeds_with_the_recommended_option_once() {
         closed.answer,
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1],
-            edits: None
+            edits: None,
+            reason: None,
         }))
     );
     assert_eq!(closed.resolution, Some(AttentionResolution::Expired));
@@ -1119,6 +1121,7 @@ async fn an_unanswered_ask_proceeds_with_the_recommended_option_once() {
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     error(answer(&h, &id, pick, "late").await, ApiErrorKind::Conflict).await;
     h.advance(600);
@@ -1211,6 +1214,7 @@ async fn a_human_answer_before_the_deadline_wins() {
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let _: AttentionItem = read(answer(&h, &id, pick.clone(), "human").await).await;
     h.advance(120);
@@ -1219,7 +1223,8 @@ async fn a_human_answer_before_the_deadline_wins() {
         closed.answer,
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
-            edits: None
+            edits: None,
+            reason: None,
         }))
     );
     assert_eq!(closed.resolution, None);
@@ -1575,6 +1580,7 @@ async fn phone_flag_lets_the_dot_start_work_and_the_dot_can_ask_for_it() {
     let no = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![1],
         edits: None,
+        reason: None,
     });
     let _: AttentionItem = read(answer(&h, &id, no, "no").await).await;
     assert!(answer_notices(&h)[0].contains("今はやめておく"));
@@ -1627,6 +1633,7 @@ async fn phone_flag_lets_the_dot_start_work_and_the_dot_can_ask_for_it() {
     let yes = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let _: AttentionItem = read(answer(&h, &id, yes, "yes").await).await;
     assert_eq!(go_ahead().await, true);
@@ -3267,6 +3274,7 @@ fn choose(index: u32, k: &str) -> AnswerRequest {
         answer: AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![index],
             edits: None,
+            reason: None,
         }),
         idempotency_key: key(k),
         approval: None,
@@ -4765,12 +4773,14 @@ async fn dot_ask_shows_impacts_and_hears_an_answer_approved_with_edits() {
     let empty = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: Some("  ".into()),
+        reason: None,
     });
     error(answer(&h, &id, empty, "e").await, ApiErrorKind::Invalid).await;
 
     let edited = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: Some("題を「12月の変更」にして".into()),
+        reason: None,
     });
     let closed: AttentionItem = read(answer(&h, &id, edited, "c").await).await;
     assert_eq!(closed.status, AttentionStatus::Answered);
@@ -5610,6 +5620,7 @@ async fn the_questions_asked_before_the_work_are_added_to_its_prompt() {
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
     let started = written(&app, "start_track_session", start).await;
@@ -5744,6 +5755,7 @@ async fn a_merged_pr_asks_dot_to_check_it_against_what_was_decided_once() {
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![1],
         edits: None,
+        reason: None,
     });
     assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
     let start = serde_json::json!({
@@ -5782,6 +5794,7 @@ async fn a_merged_pr_of_an_earlier_stage_or_a_restart_is_told_once() {
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![1],
         edits: None,
+        reason: None,
     });
     assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
     let start = serde_json::json!({
@@ -6684,6 +6697,7 @@ async fn principles_and_checked_differences_go_to_the_work_and_back_to_the_merge
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![1],
         edits: None,
+        reason: None,
     });
     assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
     let start = serde_json::json!({
@@ -7052,6 +7066,7 @@ async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_aga
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let refused = error(answer(&h, &id, pick, "pick").await, ApiErrorKind::Invalid).await;
     assert_eq!(refused.hint, Some(ApiErrorHint::RollbackNeeded));

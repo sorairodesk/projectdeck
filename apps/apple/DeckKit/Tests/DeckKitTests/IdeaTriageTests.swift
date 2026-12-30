@@ -16,7 +16,7 @@ final class IdeaTriageTests: XCTestCase {
         let held = try XCTUnwrap(state.works.first { $0.work.project == "plant-log" && $0.work.issue == 23 })
         let todo = try XCTUnwrap(state.works.first { $0.work.project == "plant-log" && $0.work.issue == 12 })
 
-        XCTAssertEqual(state.cardIdea(reviewed), CardIdea(recommend: .adopt, held_until: nil))
+        XCTAssertEqual(state.cardIdea(reviewed), CardIdea(recommend: .adopt, held_until: nil, confidence: nil, vetted: nil))
         XCTAssertEqual(state.triageTrack(reviewed), "t-plant-21")
         XCTAssertEqual(state.cardIdea(held)?.held_until, now.addingTimeInterval(5 * 86400))
         XCTAssertEqual(state.triageTrack(held), "t-plant-23")
@@ -49,10 +49,10 @@ final class IdeaTriageTests: XCTestCase {
             IdeaTriagePresentation.heldLabel(date("2026-12-19T15:00:00Z"), timeZone: tokyo), "12月20日まで保留")
 
         let review = IdeaReview(
-            recommend: .hold, text_markdown: "本文", by: "muse", at: date("2026-12-10T00:38:00Z"), url: "https://example.com")
+            recommend: .hold, text_markdown: "本文", by: "muse", at: date("2026-12-10T00:38:00Z"), url: "https://example.com", confidence: nil)
         XCTAssertEqual(IdeaTriagePresentation.reviewNote(review, timeZone: tokyo), "muse・12月10日 9:38")
         let unnamed = IdeaReview(
-            recommend: .hold, text_markdown: "本文", by: nil, at: date("2026-12-10T00:38:00Z"), url: "https://example.com")
+            recommend: .hold, text_markdown: "本文", by: nil, at: date("2026-12-10T00:38:00Z"), url: "https://example.com", confidence: nil)
         XCTAssertEqual(IdeaTriagePresentation.reviewNote(unnamed, timeZone: tokyo), "12月10日 9:38")
 
         let hold = IdeaHold(

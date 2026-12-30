@@ -1003,6 +1003,7 @@ fn open_decision(id: &str) -> AttentionItem {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 

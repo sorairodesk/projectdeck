@@ -21,6 +21,7 @@ async fn export_holds_closed_decisions_but_not_permissions() {
             AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![1],
                 edits: None,
+                reason: None,
             }),
         ),
         (

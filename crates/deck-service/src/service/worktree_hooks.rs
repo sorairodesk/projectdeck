@@ -247,6 +247,7 @@ impl Service {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         };
         self.record(&mut inner, now, DeckEvent::AttentionOpened(item))
     }
@@ -357,6 +358,7 @@ mod tests {
                     answer: AttentionAnswer::Choice(ChoiceAnswer {
                         indexes: vec![0],
                         edits: None,
+                        reason: None,
                     }),
                     idempotency_key: IdempotencyKey(key.into()),
                     approval: None,

@@ -638,6 +638,7 @@ async fn a_connector_connects_after_the_owner_allows_it_in_the_deck() {
     let choice = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![1],
         edits: None,
+        reason: None,
     });
     let answered = answer(&h, &item.id, choice, "allow-muse").await;
     assert!(answered.status().is_success(), "{}", answered.status());
@@ -676,6 +677,7 @@ async fn a_connector_connects_after_the_owner_allows_it_in_the_deck() {
     let choice = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![1],
         edits: None,
+        reason: None,
     });
     let _ = answer(&h, &item.id, choice, "allow-muse-2").await;
     let back = location(&send(&app, get_from(&waiting, &cookie)).await);
@@ -741,6 +743,7 @@ async fn a_refused_or_expired_connect_returns_no_code() {
     let refuse = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![2],
         edits: None,
+        reason: None,
     });
     let _ = answer(&h, &item.id, refuse, "refuse").await;
     let back = location(&send(&app, get_from(&waiting, &cookie)).await);
@@ -760,6 +763,7 @@ async fn a_refused_or_expired_connect_returns_no_code() {
         let refuse = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![2],
             edits: None,
+            reason: None,
         });
         let _ = answer(&h, &item.id, refuse, &format!("refuse-{}", item.id.0)).await;
     }

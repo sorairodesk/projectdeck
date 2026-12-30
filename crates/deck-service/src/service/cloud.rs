@@ -1185,6 +1185,7 @@ impl Service {
                         by_policy: None,
                         reversal,
                         display: None,
+                        suggestion: None,
                     };
                     events.push(DeckEvent::AttentionOpened(item));
                     id

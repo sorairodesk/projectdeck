@@ -60,6 +60,7 @@ fn pick(index: u32) -> AttentionAnswer {
     AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![index],
         edits: None,
+        reason: None,
     })
 }
 
@@ -445,6 +446,7 @@ async fn long_answers_and_their_edits_arrive_whole() {
         let given = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![index],
             edits: Some(format!("字下げは{index}つ")),
+            reason: None,
         });
         answered(&h, item, given).await;
     }

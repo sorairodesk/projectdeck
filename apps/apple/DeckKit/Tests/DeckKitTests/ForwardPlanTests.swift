@@ -16,7 +16,7 @@ final class ForwardPlanTests: XCTestCase {
             id: id, kind: .decision, status: .open, ask: ask, options: options, multi_select: false, recommended: nil,
             work: nil, session: nil, permission: nil, answer: nil, created_at: base.addingTimeInterval(created),
             resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil,
-            risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
+            risk: nil, high_impact: nil, by_policy: nil, reversal: nil, suggestion: nil, display: nil)
     }
 
     private func snapshot(_ items: [AttentionItem]) throws -> FakeTransport.Reply {
@@ -44,7 +44,7 @@ final class ForwardPlanTests: XCTestCase {
         await model.refresh(full: true)
         excluding.forEach(model.excludeFromMerge)
         model.setMergeForward(first.id, on: true)
-        let sent = await model.answer(first, with: .choice(ChoiceAnswer(indexes: [0], edits: nil)))
+        let sent = await model.answer(first, with: .choice(ChoiceAnswer(indexes: [0], edits: nil, reason: nil)))
         XCTAssertTrue(sent)
         await model.groupRecording?.value
         return (transport, model)

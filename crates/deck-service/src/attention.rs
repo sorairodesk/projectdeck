@@ -692,6 +692,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 
@@ -1106,7 +1107,8 @@ mod tests {
         assert_eq!(
             answered(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0, 1],
-                edits: None
+                edits: None,
+                reason: None,
             })),
             "A、B"
         );
@@ -1149,7 +1151,8 @@ mod tests {
         assert_eq!(
             answered(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0],
-                edits: Some(format!("{}\n2行目", "直".repeat(70)))
+                edits: Some(format!("{}\n2行目", "直".repeat(70))),
+                reason: None,
             })),
             format!("A（修正：{}…）", "直".repeat(60))
         );
@@ -1183,6 +1186,7 @@ mod tests {
         item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1],
             edits: None,
+            reason: None,
         }));
         item.resolution = Some(AttentionResolution::Expired);
         assert_eq!(
@@ -1321,6 +1325,7 @@ mod tests {
         item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         }));
         assert!(display(item.clone()).missing.is_empty());
         assert_eq!(packet_gaps(&item), vec![PacketGap::Premise]);

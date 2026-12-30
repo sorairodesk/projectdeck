@@ -81,6 +81,7 @@ pub fn cases() -> Vec<Case> {
             by: Some("muse".into()),
             at: at("2026-12-01T08:00:00Z"),
             url: "https://github.com/example/project-deck/issues/44#issuecomment-1001".into(),
+            confidence: Some(55),
         }),
         hold: Some(IdeaHold {
             until: at("2027-01-15T00:00:00Z"),
@@ -95,6 +96,8 @@ pub fn cases() -> Vec<Case> {
         CardIdea {
             recommend: Some(IdeaRecommendation::Hold),
             held_until: Some(at("2027-01-15T00:00:00Z")),
+            confidence: Some(85),
+            vetted: true,
         },
     ));
     // 取り込んだ Track を、窓口が利用者の承認を受けて上げた（#319）。

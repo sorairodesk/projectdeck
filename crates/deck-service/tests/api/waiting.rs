@@ -76,6 +76,7 @@ async fn a_queue_held_by_a_stopped_track_says_so() {
     let resume = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let answered = answer(&h, &ask, resume, "resume").await;
     assert!(answered.status().is_success());

@@ -222,6 +222,7 @@ async fn answers_from_the_screen_carry_no_gateway_mark() {
     let pick = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let id = AttentionId("dot-ask:project-p:1".into());
     let _: AttentionItem = read(answer(&g.h, &id, pick, "web").await).await;
@@ -275,7 +276,8 @@ async fn free_text_several_choices_and_dismiss_reach_the_ask() {
         g.closed(&many).await.answer,
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0, 2],
-            edits: None
+            edits: None,
+            reason: None,
         }))
     );
 
@@ -541,7 +543,8 @@ async fn a_stale_version_and_a_second_answer_change_nothing() {
         g.closed(id).await.answer,
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
-            edits: None
+            edits: None,
+            reason: None,
         }))
     );
     assert_eq!(g.read(id).await["via"]["agent"], "duet");
@@ -582,7 +585,8 @@ async fn the_deadline_and_the_gateway_close_an_ask_only_once() {
         closed.answer,
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
-            edits: None
+            edits: None,
+            reason: None,
         }))
     );
 }
@@ -599,6 +603,7 @@ async fn answers_from_the_screen_and_the_gateway_at_once_close_it_once() {
             answer: AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![1],
                 edits: None,
+                reason: None,
             }),
             idempotency_key: key(&format!("web-{round}")),
             approval: None,
@@ -621,7 +626,8 @@ async fn answers_from_the_screen_and_the_gateway_at_once_close_it_once() {
             g.closed(&id).await.answer,
             Some(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![expected],
-                edits: None
+                edits: None,
+                reason: None,
             }))
         );
         // 負けたほうの答えを、窓口から届いたものとして残さない。
@@ -1089,6 +1095,7 @@ async fn an_answer_cut_off_before_its_record_is_settled_at_the_next_start() {
     let other = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![1],
         edits: None,
+        reason: None,
     });
     let _: AttentionItem =
         read(answer(&g.h, &AttentionId(ids[1].clone()), other, "web").await).await;

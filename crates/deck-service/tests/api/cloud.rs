@@ -349,6 +349,7 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
         AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1],
             edits: Some("日付は金曜にして".into()),
+            reason: None,
         }),
         "ans",
     )

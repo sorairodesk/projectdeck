@@ -970,6 +970,7 @@ fn answer(c: &Connection, rev: Rev) -> Result<Option<AttentionAnswer>, StoreErro
                 |row| Ok(row.get(0)?),
             )?,
             edits: body,
+            reason: None,
         }),
         "text" => AttentionAnswer::Text(TextAnswer {
             text: required(body)?,
@@ -1078,6 +1079,7 @@ fn attention_row(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreError> 
                     None => None,
                 },
                 display: None,
+                suggestion: None,
             })
         },
     )

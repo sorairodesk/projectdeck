@@ -22,6 +22,7 @@ async fn a_users_answer_leaves_one_pack_and_other_closes_leave_none() {
         answer: AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1],
             edits: None,
+            reason: None,
         }),
         idempotency_key: key("ok"),
         approval: None,
