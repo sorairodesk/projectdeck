@@ -1124,6 +1124,8 @@ fn pick_pr<'a>(works: impl Iterator<Item = &'a WorkSummary>) -> Option<&'a PrRef
 fn card_tags(tags: &[Tag], column: Column, proposed: bool) -> Vec<String> {
     visible_tags(tags)
         .filter(|tag| !repeats_column(tag, column))
+        // 順番を待たせたままにするための内部の印。
+        .filter(|tag| *tag != lane_lock::LEFT_OUTSIDE_TAG)
         .filter(|tag| !(proposed && proposer_of_label(tag).is_some()))
         .take(3)
         .map(str::to_owned)
@@ -1842,6 +1844,8 @@ mod tests {
             card_tags(&tags, Column::InProgress, false),
             ["Idea", "research", "ui"]
         );
+        let inner = [lane_lock::LEFT_OUTSIDE_TAG, "ui"].map(|tag| Tag(tag.into()));
+        assert_eq!(card_tags(&inner, Column::Todo, false), ["ui"]);
     }
 
     #[test]

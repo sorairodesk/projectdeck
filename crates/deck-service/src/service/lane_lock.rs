@@ -18,7 +18,8 @@
 //! - dot が作業を始めるとき、区画がほかの Track に持たれていれば始めない。持ち主の Track を前の Track
 //!   （[`Track::after`]）にして、自動で始める設定（[`Track::auto_start`]）にする（[`Service::claim_lanes`]）。足した
 //!   前の Track は控え（`start_waits.rs`）に残し、待たなくてよくなれば外す（[`Service::drop_stale_lane_waits`]）。
-//!   持ち主と互いに待つ形になるときは、待っても両方が止まるので、待たせずに断る（[`mutual_waits`]、#1808）。
+//!   持ち主と互いに待つ形になるときは、待っても両方が止まるので、待たせずに断る（[`mutual_waits`]、#1808）。利用者が
+//!   置いた順番が逆になるときと、足した区画のせいで前の Track が自分を待つことになるとき（[`overtaken`]）も断る（#2205）。
 //! - 自動で始めるときも、区画が空いているかを確かめる（`track_order.rs` の `pending_starts`）。区画を
 //!   待っている前の Track は、Done の列に入れば終わったものとする（PR が merge されていなくても）。
 //! - ロックは保存しない。読むたびに Track・紐づけ・作業から計算する。
@@ -126,6 +127,29 @@ pub(super) fn from_labels(tags: &[Tag]) -> (Vec<String>, Option<AutoStart>) {
     (lanes, auto_start)
 }
 
+/// 「作業中」か Preview の列にあった、Deck が始めていない Track を、利用者が Todo に戻した印。前に置かれたこの Track を
+/// 待っていた続きは、待たせたままにする（#2205）。列を書き換えるところ（`tracks/done.rs` の `mark_manual_move`）で付け外しする。
+pub(super) const LEFT_OUTSIDE_TAG: &str = "outside:left";
+
+/// 列を `before` から変えた `track` の、[`LEFT_OUTSIDE_TAG`] を直す。
+pub(super) fn mark_left_outside(before: Column, track: &mut Track) {
+    let was_outside = matches!(before, Column::InProgress | Column::Preview);
+    if track.column != Column::Todo {
+        track.tags.retain(|tag| tag.0 != LEFT_OUTSIDE_TAG);
+    } else if was_outside
+        && !track_order::pending_auto(track)
+        && !track.tags.iter().any(|tag| tag.0 == LEFT_OUTSIDE_TAG)
+    {
+        track.tags.push(Tag(LEFT_OUTSIDE_TAG.to_owned()));
+    }
+}
+
+/// 外で進めていたのを Todo に戻した Track か。自動の開始を付けたら、Deck が始める作業になるので数えない（数えると、
+/// この Track は区画を、続きはこの Track を待って、両方が止まる）。
+fn left_outside(track: &Track) -> bool {
+    !track_order::pending_auto(track) && track.tags.iter().any(|tag| tag.0 == LEFT_OUTSIDE_TAG)
+}
+
 /// Deck がまだ始めていないリファクタの Track が、区画を取っておくか（#845）。
 ///
 /// - 採用されていて、自動の開始を待っている間。始まらない Track が区画をふさがないように、始める条件
@@ -138,9 +162,11 @@ fn reserving(track: &Track, state: &StoredState) -> bool {
             || (track_order::pending_auto(track) && track_order::adopted(track, state)))
 }
 
-/// Deck が始めていないリファクタの Track（[`reserving`]）を、外で進めているか。
+/// Deck が始めていない Track を、外で進めているか。「作業中」か Preview の列にあっても、自動の開始を待つものは、Deck が
+/// これから始めるので、まだ始まっていないものとして数える（#2205）。
 fn outside(track: &Track) -> bool {
     matches!(track.column, Column::InProgress | Column::Preview)
+        && !track_order::pending_auto(track)
 }
 
 fn share_lane(a: &Track, b: &Track) -> bool {
@@ -150,7 +176,8 @@ fn share_lane(a: &Track, b: &Track) -> bool {
 /// `before` が `track` と同じ区画のまだ始めていない Track で、`track` の前の Track になっていても待たなくて
 /// よいか（#845）。`track` がもう作業を始めているとき、`before` は `track` が区画を手放すまで始まらないので、待つと
 /// 両方が止まる。リファクタの予約のほか、利用者が前に置いたふつうの Track も同じで、`track` の PR が先に merge される
-/// （#1808）。外で進めている `before`（[`outside`]）は `track` を待たずに終わるので、待つ。
+/// （#1808）。外で進めている `before`（[`outside`]）は `track` を待たずに終わるので、待つ。外で進めていたのを Todo に戻した
+/// `before`（[`left_outside`]）も、`track` が続きを待っているなら、待たせたままにする（#2205）。
 ///
 /// `track` をまだ始めていなければ、前に置いたものは待つ。区画がふさがっていて Deck が足した前の Track は、待たなくて
 /// よくなれば `after` から外れる（[`Service::drop_stale_lane_waits`]）。残っているものは利用者が置いた順番なので、Idea の
@@ -161,6 +188,7 @@ pub(super) fn passes_reservation(track: &Track, before: &Track, state: &StoredSt
         && !started(before, state)
         && started(track, state)
         && !outside(before)
+        && !(track_order::pending_auto(track) && left_outside(before))
 }
 
 /// Deck が足した前の Track `added` のうち、`track` がもう待たなくてよいもの（#1668）。
@@ -328,31 +356,49 @@ pub(super) fn unkept_order(
     }
 }
 
-/// `track` の作業を始める頼みが、区画を使っている Track と互いに待つ形になるなら断る（[`mutual_waits`]）。利用者に承認を
-/// 聞く前にも見る。
+/// `track` の作業を始める頼みが、区画を使っている Track と互いに待つ形になる（[`mutual_waits`]）、利用者が置いた順番が
+/// 逆になる、または前の Track が足した区画のせいで `track` を待つことになる（[`overtaken`]）なら断る。利用者に承認を聞く前
+/// にも見る。
 pub(super) fn refuse_mutual(
     state: &StoredState,
     track: &Track,
     lanes: Option<&[String]>,
 ) -> Result<(), ApiError> {
-    claim(state, track, lanes).map(drop)
+    claim(state, track, lanes, None).map(drop)
 }
 
 /// 頼みの区画を書いた Track。区画がふさがっていれば、持ち主を前の Track に足して自動の開始（指示は空）を付け、その持ち主と、
-/// 足した前の Track も返す。互いに待つ形になるか、利用者が置いた順番を逆にするなら断る。
+/// 足した前の Track も返す。互いに待つ形になるか、利用者が置いた順番を逆にするなら断る。区画がふさがっていなくても、足した
+/// 区画のせいで前の Track が自分を待つことになるなら断る。
+///
+/// `added` は、Deck が足した前の Track の控え。手放す区画を待つためのものは、次の見回りで外れるので、先に外して確かめる
+/// （[`stale_waits`]）。`None`（承認を聞く前の確かめ）は控えを読まないので、手放す区画だけを共にする前の Track を、足した分と
+/// みなす。利用者が置いたものなら、待ちに入れるときに控えを見て断る。
 fn claim(
     state: &StoredState,
     asked: &Track,
     lanes: Option<&[String]>,
+    added: Option<&[TrackId]>,
 ) -> Result<(Track, Vec<LaneHolder>, Vec<TrackId>), ApiError> {
     let mut track = asked.clone();
     if let Some(lanes) = lanes {
         track.lanes = lanes.to_vec();
     }
+    let dropped_only = |id: &&TrackId| {
+        let found = state.tracks.iter().find(|before| &before.id == *id);
+        found.is_some_and(|before| share_lane(before, asked) && !share_lane(before, &track))
+    };
+    let added: Vec<TrackId> = match added {
+        Some(added) => added.to_vec(),
+        None => asked.after.iter().filter(dropped_only).cloned().collect(),
+    };
+    let stale = stale_waits(&replaced(state, &track), &track, &added);
+    track.after.retain(|id| !stale.contains(id));
+    // 頼む前の Track から、もう待たない前の Track を外したもの。
+    let mut kept = asked.clone();
+    kept.after.clone_from(&track.after);
+
     let blockers = blockers(&track, &holders(state));
-    if blockers.is_empty() {
-        return Ok((track, blockers, Vec::new()));
-    }
     let new: Vec<TrackId> = blockers
         .iter()
         .map(|blocker| &blocker.track)
@@ -360,23 +406,35 @@ fn claim(
         .filter(|id| !track_order::reaches(state, id, &track.id, &Added::new()))
         .cloned()
         .collect();
-    track.after.extend(new.iter().cloned());
-    track.auto_start = Some(AutoStart {
-        prompt: None,
-        started: None,
-    });
-    // 利用者が「`track` が終わったら続きを始める」と決めた作業の区画を足すと、その作業は `track` を待たなくなり
-    // （[`passes_reservation`]）、続きがすぐ始まる。
+    if !blockers.is_empty() {
+        track.after.extend(new.iter().cloned());
+        track.auto_start = Some(AutoStart {
+            prompt: None,
+            started: None,
+        });
+    }
+    if let Some(before) = overtaken(&replaced(state, &kept), &kept, &track) {
+        let title = quoted(&before.title);
+        return Err(conflict(format!(
+            "区画を足すと、前の Track（順番）の「{title}」が、この Track が区画を手放すまで進めなくなる。置いた順番が逆になるか、互いに待って止まるので、この頼みは始めず、待ちにも入れていない。足した区画を外して頼み直すか、利用者が画面で前の Track（順番）を直すと進む"
+        )));
+    }
+    if blockers.is_empty() {
+        return Ok((track, blockers, new));
+    }
+    // 利用者が `track` のあとに置いた作業の区画を足すと、その作業は `track` を待たなくなり（[`passes_reservation`]）、
+    // 続きがすぐ始まるか、PR が先に merge される。
     let let_go = |other: &&Track| {
         other.after.contains(&track.id)
-            && track_order::pending_auto(other)
+            && !released(other)
+            && (track_order::pending_auto(other) || !track_order::is_done(other, &state.works))
             && passes_reservation(other, &track, state)
             && !passes_reservation(other, asked, state)
     };
     if let Some(other) = state.tracks.iter().find(let_go) {
         let title = quoted(&other.title);
         return Err(conflict(format!(
-            "作業中の「{title}」が、この Track が終わったら続きを始めることになっていて、足した区画を使っている。待ちに入れると、その順番が逆になるので、この頼みは始めず、待ちにも入れていない。足した区画を外して頼み直すか、利用者がこの Track を画面から始めるか、「{title}」の前の Track（順番）を直すと進む"
+            "作業中の「{title}」は、この Track のあとに置いてあり、足した区画を使っている。待ちに入れると「{title}」が先に進んで、置いた順番が逆になるので、この頼みは始めず、待ちにも入れていない。足した区画を外して頼み直すか、利用者がこの Track を画面から始めるか、「{title}」の前の Track（順番）を直すと進む"
         )));
     }
     let mutual = mutual_waits(state, &track);
@@ -387,6 +445,54 @@ fn claim(
         )));
     }
     Ok((track, blockers, new))
+}
+
+/// `state` の同じ ID の Track を、`track` に置き換えたもの。
+fn replaced(state: &StoredState, track: &Track) -> StoredState {
+    let mut state = state.clone();
+    for other in state.tracks.iter_mut().filter(|other| other.id == track.id) {
+        *other = track.clone();
+    }
+    state
+}
+
+/// 作業中の `asked` が区画を足して `claimed` になると、`asked` が（いくつか先まで）待っていた前の Track のうち、足した区画の
+/// せいで `asked` を待つことになるもの（#2205）。すぐ前に置いたものは `asked` が待たなくなって追い越し
+/// （[`passes_reservation`]）、いくつか先のものは互いに待って止まる。
+///
+/// まだ始めていない `asked` は見ない。前に置いたものより先に始めてよい（#1808）。
+fn overtaken<'a>(state: &'a StoredState, asked: &Track, claimed: &Track) -> Option<&'a Track> {
+    if !started(asked, state) {
+        return None;
+    }
+    let after = replaced(state, claimed);
+    let old = [holders(state)];
+    let new = [holders(state), holders(&after)];
+    let mut seen: HashSet<&TrackId> = HashSet::new();
+    let mut stack = waits_on(asked, state);
+    while let Some(before) = stack.pop() {
+        if !seen.insert(&before.id) {
+            continue;
+        }
+        if waits_for(&before.id, &asked.id, &after, &new)
+            && !waits_for(&before.id, &asked.id, state, &old)
+        {
+            return Some(before);
+        }
+        stack.extend(waits_on(before, state));
+    }
+    None
+}
+
+/// `track` が終わるのを待っている前の Track。まだ始めていないか、区画を足して続きを待つ Track なら、始めるのを待たせるもの。
+/// もう始めた Track なら、PR の順番（`merge_queue/rules.rs`）で見るものだけ。
+fn waits_on<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a Track> {
+    if track_order::pending_auto(track) || !first_group(track, state) {
+        return track_order::waited_tracks(track, state);
+    }
+    let open = track_order::open_after(track, state).into_iter();
+    open.filter(|before| !track_order::is_done(before, &state.works))
+        .collect()
 }
 
 /// 採用されていないので始めないわけ（[`NotAdopted::alone`]）の、bot に返す形。カードのバッジは題のまま出す。
@@ -405,10 +511,7 @@ fn why_held(held: NotAdopted) -> String {
 /// 作った順に並ぶので、`track` を待っている作業より `track` のほうが前になることがあり、待たせると、進んでいる作業を
 /// 追い越すか、両方が止まる。
 fn mutual_waits(state: &StoredState, track: &Track) -> Vec<String> {
-    let mut asked = state.clone();
-    for other in asked.tracks.iter_mut().filter(|other| other.id == track.id) {
-        *other = track.clone();
-    }
+    let asked = replaced(state, track);
     let orders = [holders(state), holders(&asked)];
     let mut found: Vec<String> = Vec::new();
     for lane in &track.lanes {
@@ -425,9 +528,8 @@ fn mutual_waits(state: &StoredState, track: &Track) -> Vec<String> {
     found
 }
 
-/// `from` が、`target` の終わるのを（いくつか先までたどって）待っているか。待つのは、まだ始めていないか、区画を足して
-/// 続きを待つ Track なら、前の Track と区画。もう始めた Track なら、PR の順番（`merge_queue/rules.rs`）で見る前の Track だけ。
-/// `target` が頼みで手放す区画は、`target` を待っているとは数えない。
+/// `from` が、`target` の終わるのを（いくつか先までたどって）待っているか。待つのは、前の Track（[`waits_on`]）と、まだ
+/// 始めていないか続きを待つ Track なら区画。`target` が頼みで手放す区画は、`target` を待っているとは数えない。
 fn waits_for(
     from: &TrackId,
     target: &TrackId,
@@ -446,18 +548,17 @@ fn waits_for(
         let Some(track) = found.filter(|_| seen.insert(id)) else {
             continue;
         };
+        stack.extend(
+            waits_on(track, state)
+                .iter()
+                .map(|before| before.id.clone()),
+        );
         if track_order::pending_auto(track) || !first_group(track, state) {
-            let before = track_order::waited_tracks(track, state).into_iter();
-            stack.extend(before.map(|before| before.id.clone()));
             for lane in &track.lanes {
                 let ahead = orders.iter().flat_map(|order| order.ahead(track, lane));
                 let ahead = ahead.filter(|holder| &holder.id != target || keeps(lane));
                 stack.extend(ahead.map(|holder| holder.id.clone()));
             }
-        } else {
-            let before = track_order::open_after(track, state).into_iter();
-            let open = before.filter(|before| !track_order::is_done(before, &state.works));
-            stack.extend(open.map(|before| before.id.clone()));
         }
     }
     false
@@ -604,7 +705,8 @@ impl Service {
     /// dot が作業を始める前に、区画を決める。`lanes` があれば Track の区画を書き換える。区画がほかの
     /// Track に持たれていれば、持ち主を前の Track にし、`prompt` で自動で始める設定にして、待たせた結果を
     /// 返す（作業は始めない）。`approved` は、利用者が1件ずつ許可した頼みか。区画が空いていれば `None` を返す。bot の停止中と、
-    /// 持ち主と互いに待つ形になるとき（[`mutual_waits`]）は、何も書かずに断る。`runtime` のロックを持ったまま呼ぶ。
+    /// 持ち主と互いに待つ形になるとき（[`mutual_waits`]）、利用者が置いた順番が逆になるとき、足した区画のせいで前の Track が
+    /// 自分を待つことになるとき（[`overtaken`]。区画が空いていても）は、何も書かずに断る。`runtime` のロックを持ったまま呼ぶ。
     pub(super) fn claim_lanes(
         &self,
         id: &TrackId,
@@ -623,7 +725,8 @@ impl Service {
             .iter()
             .find(|t| &t.id == id && t.archived_at.is_none())
             .ok_or_else(|| super::not_found(format!("Track {id}")))?;
-        let (mut track, blockers, new) = claim(&state, before, lanes)?;
+        let added = lock(&self.start_waits).added(id).to_vec();
+        let (mut track, blockers, new) = claim(&state, before, lanes, Some(&added))?;
         if !blockers.is_empty() {
             track.auto_start = Some(AutoStart {
                 prompt: Some(prompt.to_string()),
@@ -632,9 +735,11 @@ impl Service {
             // 控えを先に書く。書けなければ前の Track には足さず、区画が空くのを待つだけにする（足すと、利用者が置いた順番と
             // 見分けられない）。
             let mut waits = lock(&self.start_waits);
-            let added = [waits.added(id), &new].concat();
+            let mut added = waits.added(id).to_vec();
+            added.retain(|id| track.after.contains(id));
+            added.extend(new.iter().cloned());
             if !new.is_empty() && !waits.set_added(id, added) {
-                track.after.clone_from(&before.after);
+                track.after.retain(|id| !new.contains(id));
             }
         }
         if !blockers.is_empty() || track.lanes != before.lanes {
@@ -1457,16 +1562,6 @@ mod tests {
     /// 使っているほうが自分を待たずに終わるなら、断らずに待たせる（#1808）。
     #[test]
     fn a_claim_waits_when_the_holder_can_finish_first() {
-        // まだ始めていない s のあとの h が先に始まっている。区画が重なると、h は s を待たない。
-        let deck = super::super::board_sync::tests::harness();
-        let service = &deck.service;
-        let mut s = track("s", 1, &[], 0);
-        s.column = Column::Todo;
-        let held = after(track("h", 2, &["web"], 1), &["s"]);
-        begin(service, &[&s, &held], &["h"]);
-        assert_eq!(ask(service, "s", &["web"]), Ok(true));
-        assert!(saved(service, "s").after.is_empty());
-
         // h の前に置いた s の途中の PR が、もう merge されている。h の PR は s を待たない。
         let deck = super::super::board_sync::tests::harness();
         let service = &deck.service;
@@ -1571,6 +1666,147 @@ mod tests {
         let works = (1..4).map(|issue| work(issue, None)).collect();
         let s = state(vec![s0, x, r], works, vec![bound("s", "s1")]);
         assert_eq!(play(s), ["x", "s", "r"]);
+    }
+
+    /// 断られて何も書かれず、わけに「Track {by}」が出る。
+    fn assert_refused(service: &Service, id: &str, lanes: &[&str], by: &str) {
+        let before = saved(service, id);
+        let why = ask(service, id, lanes).unwrap_err();
+        assert!(why.contains(&format!("「Track {by}」")), "{why}");
+        assert_eq!(super::super::start_gate::wait_of_refusal(&why), None);
+        assert_eq!(saved(service, id), before);
+    }
+
+    /// まだ始めていない、自動の開始もない Todo の Track。
+    fn todo(id: &str, issue: u32, lanes: &[&str]) -> Track {
+        let mut t = track(id, issue, lanes, i64::from(issue));
+        t.column = Column::Todo;
+        t
+    }
+
+    /// 足した区画のせいで、いくつか先の前の Track が自分を待つことになる頼みは、区画が空いていても、待ちに入るときも断る
+    /// （#2205）。
+    #[test]
+    fn a_lane_that_makes_an_earlier_track_wait_is_refused() {
+        let deck = super::super::board_sync::tests::harness();
+        let service = &deck.service;
+        let a = todo("a", 1, &["api"]);
+        let b = after(todo("b", 2, &["docs"]), &["a"]);
+        let c = after(track("c", 3, &["web"], 3), &["b"]);
+        let d = track("d", 4, &["store"], 4);
+        begin(service, &[&a, &b, &c, &d], &["c", "d"]);
+        // c が足す api は a が使う。すぐ前の b は a を待つので、b も c を待つことになる。
+        assert_refused(service, "c", &["web", "api"], "b");
+        assert_refused(service, "c", &["web", "api", "store"], "b");
+        // 前の Track が使わない区画は足せる。
+        assert_eq!(ask(service, "c", &["web", "ci"]), Ok(false));
+    }
+
+    /// すぐ前に置いた Track の区画を足すのも断る。追い越さない。外で進めているものは、待てば終わるので断らない（#2205）。
+    #[test]
+    fn a_lane_of_the_track_right_before_is_refused() {
+        let deck = super::super::board_sync::tests::harness();
+        let service = &deck.service;
+        let x = todo("x", 1, &["api"]);
+        let t = after(track("t", 2, &["web"], 2), &["x"]);
+        begin(service, &[&x, &t], &["t"]);
+        assert_refused(service, "t", &["web", "api"], "x");
+        let mut x = x;
+        x.column = Column::InProgress;
+        put(service, &[&x]);
+        assert!(ask(service, "t", &["web", "api"]).is_ok());
+    }
+
+    /// 「作業中」の列で自動の開始を待つものは、まだ始まっていないものと数える（#2205）。
+    #[test]
+    fn a_track_waiting_to_start_in_progress_is_not_work_done_outside() {
+        let mut x = reservation("x", 1, &["api"], 0);
+        (x.tags, x.column) = (vec![], Column::InProgress);
+        let t = after(track("t", 2, &["api"], 1), &["x"]);
+        let works = vec![work(1, None), work(2, None)];
+        let s = state(vec![x, t], works, vec![bound("t", "s1")]);
+        assert_eq!(play(s), ["t", "x"]);
+    }
+
+    /// あとに置いた作業中の Track の区画を足すと順番が逆になるので断る。置いた順番がないか、前から追い越すと決まっていれば、
+    /// 待たせる（#2205）。
+    #[test]
+    fn a_lane_of_a_running_track_placed_after_is_refused_only_when_it_reverses_the_order() {
+        for (placed, before, refused) in [
+            (true, &[][..], true),
+            (false, &[][..], false),
+            (true, &["web"][..], false),
+        ] {
+            let deck = super::super::board_sync::tests::harness();
+            let service = &deck.service;
+            let x = todo("x", 1, before);
+            let mut t = track("t", 2, &["web"], 2);
+            if placed {
+                t = after(t, &["x"]);
+            }
+            begin(service, &[&x, &t], &["t"]);
+            if refused {
+                assert_refused(service, "x", &["web"], "t");
+            } else {
+                assert_eq!(ask(service, "x", &["web"]), Ok(true), "{placed} {before:?}");
+            }
+        }
+    }
+
+    /// Deck が足した前の Track は、待っていた区画を手放す頼みでは数えない（#2205）。
+    #[test]
+    fn a_wait_deck_added_does_not_refuse_the_request_that_drops_the_lane() {
+        let deck = super::super::board_sync::tests::harness();
+        let service = &deck.service;
+        let a = todo("a", 1, &["docs"]);
+        let held = after(track("h", 2, &["web"], 2), &["a"]);
+        let s = track("s", 3, &["api"], 3);
+        begin(service, &[&a, &held, &s], &["h", "s"]);
+        assert_eq!(ask(service, "s", &["api", "web"]), Ok(true));
+        assert_eq!(saved(service, "s").after, std::slice::from_ref(&held.id));
+
+        let state = lock(&service.inner).store.state().unwrap();
+        let asked = ["api".to_owned(), "docs".to_owned()];
+        refuse_mutual(&state, &saved(service, "s"), Some(&asked)).unwrap();
+        assert_eq!(ask(service, "s", &["api", "docs"]), Ok(false));
+        assert!(saved(service, "s").after.is_empty());
+    }
+
+    /// 外で進めていたのを Todo に戻しても、待っていた続きは待たせたままにする。Idea に戻せば待たない（#2205）。
+    #[test]
+    fn a_continuation_keeps_waiting_for_work_moved_back_to_todo() {
+        let x = track("x", 1, &["api"], 0);
+        let mut t = after(track("t", 2, &["api"], 1), &["x"]);
+        t.auto_start = Some(AutoStart {
+            prompt: None,
+            started: None,
+        });
+        let moved = |x: &Track, column: Column| {
+            let mut moved = x.clone();
+            moved.column = column;
+            super::super::tracks::mark_manual_move(x.column, &mut moved);
+            moved
+        };
+        let waits = |x: &Track, t: &Track| {
+            let works = vec![work(1, None), work(2, None)];
+            let s = state(vec![x.clone(), t.clone()], works, vec![bound("t", "s1")]);
+            !track_order::waited_tracks(t, &s).is_empty()
+        };
+        let back = moved(&x, Column::Todo);
+        assert!(waits(&x, &t) && waits(&back, &t));
+        assert!(!waits(&moved(&back, Column::Idea), &t));
+        // はじめから Todo のものは待たない。
+        assert!(!waits(&todo("x", 1, &["api"]), &t));
+        // 続きを待っていない作業中の Track の PR の順番は、これまでどおり。
+        let mut running = t.clone();
+        running.auto_start = None;
+        assert!(!waits(&back, &running));
+
+        // x を始める頼みは、順番が逆になるので断る。
+        let deck = super::super::board_sync::tests::harness();
+        let service = &deck.service;
+        begin(service, &[&back, &t], &["t"]);
+        assert_refused(service, "x", &["api"], "t");
     }
 
     /// 停止のあとに届いた開始は、区画も待ちの設定も書かずに断る（#877）。

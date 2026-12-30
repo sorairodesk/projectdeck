@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use deck_api::{Column, GitHubItem, LinkOrigin, PrState, Track, TrackId, TrackItem, WorkSummary};
 use deck_store::{BoardMove, StoreError, StoredState};
 
-use super::super::{Inner, Service};
+use super::super::{Inner, Service, lane_lock};
 use super::{github_items, issue_of, pr_of};
 
 /// 手で Done から出した Track に付ける印。見直しで Done に戻さない。
@@ -43,6 +43,7 @@ pub(in crate::service) fn mark_manual_move(before: Column, track: &mut Track) {
     } else if before != Column::Done && track.column == Column::Done {
         track.tags.retain(|tag| tag.0 != KEEP_OPEN_TAG);
     }
+    lane_lock::mark_left_outside(before, track);
 }
 
 /// 手で Done から出した印があるか。
