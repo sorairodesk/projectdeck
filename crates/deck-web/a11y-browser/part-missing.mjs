@@ -10,6 +10,8 @@
 // こと。切れている間に開いた画面が、つながり直すと押さなくても出ること。写真を part-missing/ に残す。
 //
 // 回線を切れるので、切れている間の上の知らせが右上の道具に重ならず、読める幅があるか（#2221）もここで見る。
+// 同じ上の帯の検査として、GitHub Projects への書き込みを止めている知らせが帯に出ず、「その他」の「通信と取得」に
+// だけ出ること（#3020）もここで見る。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -403,6 +405,70 @@ async function main() {
           await shot(at, `offline-${others.length + 1}-${name}`);
           line.join();
           await offline.waitFor({ state: "detached" });
+          await finish(at);
+        }
+      }
+    },
+    async "書き込みを止めている知らせは、上の帯に出ず、「その他」の「通信と取得」にだけ出る"() {
+      const board = { source: "github_projects", state: "ok", last_success_at: "2026-12-24T00:00:00Z" };
+      const github = { ...board, source: "github" };
+      const claude = { ...board, source: "claude_code" };
+      for (const { name, theme, mobile = false } of LOOKS) {
+        for (const { held, state = "ok" } of [{ held: 3 }, { held: 0 }, { held: undefined }, { held: 3, state: "failed" }]) {
+          const source = { ...board, state, held_writes: held, message: state === "failed" ? "取得できない" : undefined };
+          const before = (page) =>
+            page.route(/\/v2\/state$/, async (at) => {
+              const response = await at.fetch();
+              return at.fulfill({ response, json: { ...(await response.json()), sources: [github, claude, source] } });
+            });
+          const at = await open(`#/projects/${PROJECT}`, { theme, mobile, before });
+          await at.page.locator('main [data-ui="works-head"]').waitFor();
+          for (const route of ["#/", "#/attention", "#/ideas", `#/projects/${PROJECT}`]) {
+            await go(at, route);
+            await at.page.locator("main [data-ui]").first().waitFor({ state: "attached" });
+            assert.doesNotMatch(await at.page.locator("main").innerText(), /書き込みは止めて/, route);
+          }
+          // 失敗の赤い帯は、止めていても出る。
+          const failure = at.page.locator('main [data-ui="source-failure"]', { hasText: "GitHub Projects との同期に失敗しています。" });
+          if (state === "failed") await failure.waitFor();
+          else assert.equal(await at.page.locator("main > .notice").count(), 0, "上の帯が出た");
+          // 右上の道具は、何にも隠れずに押せる（押しはしない）。
+          for (const tool of await at.page.locator(".top button:visible, .top a:visible").all()) await tool.click({ trial: true });
+
+          if (mobile) await at.page.locator('[data-ui="tab-item"][data-ui-key="more"]').click();
+          const menu = at.page.locator(mobile ? ".sheet" : ".nav-more");
+          if (!mobile && !(await menu.count())) await at.page.locator('[data-ui="nav-more"]').click();
+          const row = menu.locator('[data-ui="source-status"][data-ui-key="github-projects"]');
+          await row.waitFor();
+          const note = row.locator(".menu-note");
+          if (held === undefined) {
+            assert.equal(await menu.locator(".menu-note").count(), 0, "止めていないのに出た");
+          } else {
+            const unsent = held ? `送っていない変更が ${held} 件あります。` : "";
+            assert.equal(await note.innerText(), `書き込みは止めてあります。${unsent}`);
+            assert.equal(await menu.locator(".menu-note").count(), 1, "ほかの行にも出た");
+            await note.scrollIntoViewIfNeeded();
+            const found = await note.evaluate((element) => {
+              const box = element.getBoundingClientRect();
+              const others = [...element.parentElement.children].filter((other) => other !== element);
+              const close = document.querySelector(".sheet-close")?.getBoundingClientRect();
+              return {
+                below: others.every((other) => other.getBoundingClientRect().bottom <= box.top + 1),
+                cut: element.scrollWidth - element.clientWidth,
+                out: box.right - element.parentElement.getBoundingClientRect().right,
+                close: Boolean(close) && close.left < box.right && close.right > box.left && close.top < box.bottom && close.bottom > box.top,
+              };
+            });
+            assert.ok(found.below, "行のすぐ下にない");
+            assert.ok(found.cut <= 1 && found.out <= 1, `文が切れる：${JSON.stringify(found)}`);
+            assert.equal(found.close, false, "閉じるボタンに重なる");
+          }
+          // 取得元の印と「接続」の印は、止めていても変わらない。
+          if (state === "ok") {
+            assert.equal(await row.locator(".link-state.online").count(), 1, "取得元の印");
+            await menu.locator(".menu-line > .link-state.online", { hasText: /^接続$/ }).waitFor();
+          }
+          await shot(at, `held-writes-${held ?? "none"}-${state}-${name}`);
           await finish(at);
         }
       }
