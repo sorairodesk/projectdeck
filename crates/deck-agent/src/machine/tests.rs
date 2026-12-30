@@ -857,6 +857,18 @@ fn auto_is_ignored_unless_the_cli_asks_every_time() {
         send(&mut machine, "x", "t1");
         assert!(!asks(&mut machine, "req-1"), "{mode}");
     }
+    // ターンの途中でモードが変わったと `status` が言えば、次の `init` を待たずに従う。
+    let mut machine = machine_with_policy(&dir, policy);
+    feed(
+        &mut machine,
+        json!({ "type": "system", "subtype": "init", "permissionMode": "default" }),
+    );
+    send(&mut machine, "x", "t1");
+    let status = |mode: &str| json!({ "type": "system", "subtype": "status", "status": null, "permissionMode": mode });
+    feed(&mut machine, status("plan"));
+    assert!(asks(&mut machine, "req-1"), "plan に入ったあとは聞く");
+    feed(&mut machine, status("default"));
+    assert!(!asks(&mut machine, "req-2"), "default に戻れば自動で答える");
     // 断るのはどのモードでも効く。
     let mut spec = LaunchSpec::work(dir.path());
     spec.risk_policy = crate::RiskPolicy {
