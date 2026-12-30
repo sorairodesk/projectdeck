@@ -18,6 +18,9 @@
 //! - bot か Deck が新しい会話で作業を始めるときは、同じ作業の新しい失敗 [`SHOWN_FAILURES`] 件までのわけを、最初の
 //!   指示に資料として添える（#1031）。PR が新しく merge されたあとは、前の失敗を添えない。
 //!
+//! 利用者に見せるわけは、失敗の種類から作る文にする（#1385）。作業中の Track のカードには、直近のわけと回数
+//! （n/[`MAX_FAILURES`]回）を1行で出し、判断待ちの文も同じ言葉にする。Track の列は動かさない。
+//!
 //! 記録は `<data_dir>/track-attempts.json` に置く。DB には入れないので、このファイルを知らない前の版に戻すと、
 //! 止まらないだけになる。
 
@@ -54,13 +57,25 @@ const KEEP_FAILURES: usize = 20;
 const SHOWN_FAILURES: usize = 3;
 /// わけに残す文の上限（文字数）。
 const REASON_CHARS: usize = 160;
+/// カードの1行に出すわけの上限（文字数）。超えた分は「…」にする。
+const CARD_REASON_CHARS: usize = 60;
 /// 判断待ちの ID の頭。
 const STOP_PREFIX: &str = "track-attempts:";
 /// 判断待ちの選択肢。先頭が「再開する」。
 const STOP_OPTIONS: [&str; 2] = ["再開する（失敗の回数を0に戻す）", "止めたままにする"];
 
+/// 失敗の種類。記録には文字列で書き、知らない値や空（種類を書かない前の版の記録）は「分からない」と読む。
+const PROCESS_EXITED: &str = "process_exited";
+const TURN_FAILED: &str = "turn_failed";
+const RESUME_FAILED: &str = "resume_failed";
+const REPORTED_FAILED: &str = "reported_failed";
+
 /// 再開できなかったときのわけ。
 const FAILED_RESUME: &str = "再起動で止まったあと、再開できなかった";
+/// 「できなかった」と報告したときのわけの頭。要点があれば「：」で続ける。
+const REPORTED: &str = "作業が「できなかった」と報告しました";
+/// 種類の分からない失敗の、利用者に見せる文。
+const UNKNOWN_SENTENCE: &str = "失敗しました（理由は分かりません）";
 
 /// 止めている Track の作業の知らせに足す行。
 pub(super) const STOPPED_LINE: &str = "\nこの Track は作業の失敗が続いたので、Deck が自動のやり直しを止め、利用者の判断待ちに出しました。利用者が再開を選ぶまで start_track_session と send_to_session は断られるので、頼み直さず、ask_user でも聞かないでください。";
@@ -90,7 +105,23 @@ struct Failure {
     /// UNIX 時刻の秒。
     at: i64,
     session: SessionId,
+    /// 次の会話に資料として渡すわけ。[`REPORTED_FAILED`] では、利用者に見せる文も兼ねる。
     reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    kind: String,
+}
+
+impl Failure {
+    /// 利用者に見せる文。CLI のコードは混ぜない。
+    fn sentence(&self) -> &str {
+        match self.kind.as_str() {
+            PROCESS_EXITED => "作業のプロセスが途中で終わりました",
+            TURN_FAILED => "AI の応答がエラーで終わりました",
+            RESUME_FAILED => "再起動のあと、続きを再開できませんでした",
+            REPORTED_FAILED => &self.reason,
+            _ => UNKNOWN_SENTENCE,
+        }
+    }
 }
 
 /// 止めたこと。
@@ -308,13 +339,19 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// 終わったターンが失敗なら、そのわけ。
-fn turn_reason(turn: &TurnFinished, reading: Option<&Reading>) -> Option<String> {
+/// 終わったターンが失敗なら、その種類とわけ。
+fn turn_reason(turn: &TurnFinished, reading: Option<&Reading>) -> Option<(&'static str, String)> {
     if turn.is_error {
         return Some(match turn.stop_reason.as_deref() {
-            Some("process_exited") => "プロセスがターンの途中で終わった".to_owned(),
-            Some(reason) => one_line(&format!("ターンが失敗した（{reason}）")),
-            None => "ターンが失敗した".to_owned(),
+            Some("process_exited") => (
+                PROCESS_EXITED,
+                "プロセスがターンの途中で終わった".to_owned(),
+            ),
+            Some(reason) => (
+                TURN_FAILED,
+                one_line(&format!("ターンが失敗した（{reason}）")),
+            ),
+            None => (TURN_FAILED, "ターンが失敗した".to_owned()),
         });
     }
     let reading = reading.filter(|reading| reading.says_failed())?;
@@ -325,9 +362,32 @@ fn turn_reason(turn: &TurnFinished, reading: Option<&Reading>) -> Option<String>
             false => report.left.as_str(),
         })
         .filter(|detail| !detail.is_empty());
-    Some(match detail {
-        Some(detail) => one_line(&format!("「できなかった」と報告した：{detail}")),
-        None => "「できなかった」と報告した".to_owned(),
+    let reason = match detail {
+        Some(detail) => one_line(&format!("{REPORTED}：{detail}")),
+        None => REPORTED.to_owned(),
+    };
+    Some((REPORTED_FAILED, reason))
+}
+
+/// カードの札に出す、直近の失敗のわけと回数。回数が 0 なら出さない（止めた記録だけが残るものは除く）。
+fn card_label(attempts: &Attempts) -> Option<String> {
+    let stopped = attempts.stop.is_some();
+    if attempts.count == 0 && !stopped {
+        return None;
+    }
+    let sentence = attempts
+        .failures
+        .last()
+        .map_or(UNKNOWN_SENTENCE, Failure::sentence);
+    let mut why: String = sentence.chars().take(CARD_REASON_CHARS).collect();
+    if why.len() < sentence.len() {
+        why.pop();
+        why.push('…');
+    }
+    let count = attempts.count.min(MAX_FAILURES);
+    Some(match stopped {
+        true => format!("停止中 {count}/{MAX_FAILURES}回（再開は利用者が選ぶ）：{why}"),
+        false => format!("失敗 {count}/{MAX_FAILURES}回：{why}"),
     })
 }
 
@@ -354,7 +414,7 @@ fn stop_ask(track: &Track, attempts: &Attempts) -> String {
     let list: String = shown
         .iter()
         .enumerate()
-        .map(|(n, failure)| format!("\n{}回目: {}", first + n, failure.reason))
+        .map(|(n, failure)| format!("\n{}回目: {}", first + n, failure.sentence()))
         .collect();
     let before = match skip {
         0 => String::new(),
@@ -396,16 +456,28 @@ fn refused(title: &str) -> ApiError {
     ))
 }
 
-/// 止めている Track のカードに、止めていることを出す。前の Track や区画を待つバッジより優先する。
+/// 作業中の Track のカードに直近の失敗を、止めている Track のカードに止めていることを出す。止めた札は、前の
+/// Track や区画を待つ札より優先する。止める前の失敗の札は、今の待ちを出している札を置き換えない。
 pub(super) fn fill_cards(attempts: &TrackAttempts, cards: &mut [TrackCard]) {
-    for card in cards.iter_mut().filter(|c| attempts.stopped(&c.track.id)) {
+    for card in cards {
+        let Some(entry) = attempts.file.tracks.get(&card.track.id) else {
+            continue;
+        };
+        let badge = card.display.order.as_ref().and_then(|o| o.badge.as_ref());
+        let waits = badge.is_some_and(|badge| badge.tone == CardTone::Idle);
+        if entry.stop.is_none() && (card.track.column != Column::InProgress || waits) {
+            continue;
+        }
+        let Some(label) = card_label(entry) else {
+            continue;
+        };
         let order = card.display.order.get_or_insert_with(|| CardOrder {
             after: Vec::new(),
             next: Vec::new(),
             badge: None,
         });
         order.badge = Some(CardBadge {
-            label: "失敗が続いたので停止中（再開は利用者）".into(),
+            label,
             tone: CardTone::Failed,
         });
     }
@@ -524,20 +596,20 @@ impl Service {
         // Codex は、枠切れの知らせを別に出さず、終わりのわけに書く（#2172）。
         let codex_limited = turn.stop_reason.as_deref() == Some(deck_agent::USAGE_LIMIT);
         let limited = lock(&self.track_attempts).take_limited(turn) || codex_limited;
-        let Some(reason) = turn_reason(turn, reading) else {
+        let Some((kind, reason)) = turn_reason(turn, reading) else {
             return;
         };
         let first = counted.insert(turn.session.clone());
         if limited || !first || lock(&self.dot_workers).asks(&turn.session) {
             return;
         }
-        self.count_failure(&turn.session, reason);
+        self.count_failure(&turn.session, kind, reason);
     }
 
     /// 版の切り替えで止めた作業に頼んだ続きが、返事のないまま終わった。枠切れなら数えない。
     pub(super) fn count_ended_continuation(&self, session: &SessionId) {
         if !lock(&self.track_attempts).is_limited(session) {
-            self.count_failure(session, FAILED_RESUME.to_owned());
+            self.count_failure(session, RESUME_FAILED, FAILED_RESUME.to_owned());
         }
     }
 
@@ -547,11 +619,11 @@ impl Service {
             .owned_session(session)
             .is_ok_and(|s| super::revive::previous_process_running(&s));
         if !waits {
-            self.count_failure(session, FAILED_RESUME.to_owned());
+            self.count_failure(session, RESUME_FAILED, FAILED_RESUME.to_owned());
         }
     }
 
-    fn count_failure(&self, session: &SessionId, reason: String) {
+    fn count_failure(&self, session: &SessionId, kind: &str, reason: String) {
         // bot の停止で止めたプロセスの終わりを、失敗と見ない（#773）。
         if !self.bot_running() {
             return;
@@ -570,6 +642,7 @@ impl Service {
             at: self.clock.now().unix_secs(),
             session: session.clone(),
             reason,
+            kind: kind.to_owned(),
         };
         let ids = tracks_of(&state, session);
         let mut stopped = Vec::new();
@@ -931,6 +1004,7 @@ mod tests {
             at: n,
             session: SessionId("s".into()),
             reason: format!("わけ{n}"),
+            kind: TURN_FAILED.into(),
         }
     }
 
@@ -976,11 +1050,74 @@ mod tests {
                 cost_usd: 0.0,
             },
         };
-        let reason = turn_reason(&turn, None).unwrap();
+        let (kind, reason) = turn_reason(&turn, None).unwrap();
+        assert_eq!(kind, TURN_FAILED);
         assert!(
             !reason.contains('\n') && !reason.contains("ghp_"),
             "{reason}"
         );
         assert_eq!(reason.chars().count(), REASON_CHARS);
+    }
+
+    #[test]
+    fn each_kind_has_its_own_sentence_without_codes() {
+        let said = |kind: &str| {
+            let failure = Failure {
+                kind: kind.into(),
+                ..failure(1)
+            };
+            failure.sentence().to_owned()
+        };
+        for (kind, sentence) in [
+            (PROCESS_EXITED, "作業のプロセスが途中で終わりました"),
+            (TURN_FAILED, "AI の応答がエラーで終わりました"),
+            (RESUME_FAILED, "再起動のあと、続きを再開できませんでした"),
+            (REPORTED_FAILED, "わけ1"),
+            ("", UNKNOWN_SENTENCE),
+            ("quota_of_the_future", UNKNOWN_SENTENCE),
+        ] {
+            assert_eq!(said(kind), sentence, "{kind}");
+        }
+    }
+
+    #[test]
+    fn old_records_and_unknown_kinds_are_read_and_stay_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TRACK_ATTEMPTS_FILE);
+        let old = r#"{"version":1,"tracks":{
+            "old":{"count":3,"failures":[{"at":1,"session":"s","reason":"ターンが失敗した（x）"}],
+                "stop":{"at":1}},
+            "new":{"count":1,"failures":[{"at":1,"session":"s","reason":"r","kind":"later"}]}}}"#;
+        fs::write(&path, old).unwrap();
+        let attempts = TrackAttempts::open(path.clone());
+        assert!(attempts.stopped(&TrackId("old".into())));
+        assert!(!path.with_extension("json.broken").exists());
+        for (id, label) in [
+            ("old", "停止中 3/3回（再開は利用者が選ぶ）："),
+            ("new", "失敗 1/3回："),
+        ] {
+            let entry = &attempts.file.tracks[&TrackId(id.into())];
+            assert_eq!(
+                card_label(entry).unwrap(),
+                format!("{label}{UNKNOWN_SENTENCE}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_point_is_cut_to_fit_the_card() {
+        let mut attempts = Attempts::default();
+        let long = Failure {
+            reason: format!("{REPORTED}：{}", "長".repeat(100)),
+            kind: REPORTED_FAILED.into(),
+            ..failure(1)
+        };
+        attempts.fail(long, BTreeSet::new());
+        let label = card_label(&attempts).unwrap();
+        let why = label.strip_prefix("失敗 1/3回：").unwrap();
+        assert_eq!(why.chars().count(), CARD_REASON_CHARS);
+        assert!(why.starts_with(REPORTED) && why.ends_with('…'), "{why}");
+        attempts.reset();
+        assert_eq!(card_label(&attempts), None);
     }
 }
