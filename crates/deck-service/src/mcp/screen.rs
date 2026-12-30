@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::{PROTOCOL_VERSION, reply, scopes};
 use crate::Service;
+use crate::mcp_usage::McpServer;
 use crate::service::ScreenReply;
 
 pub(super) async fn handle(
@@ -46,20 +47,36 @@ fn answer(service: &Arc<Service>, token: &str, request: &Value) -> Result<Value,
             },
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools() })),
+        "tools/list" => {
+            service.mcp_usage.listed(McpServer::Screen);
+            Ok(json!({ "tools": tools() }))
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
+            // 返却の大きさ（`crate::mcp_usage`）は文の分だけを数える。
+            let count = |text: &str, is_error| {
+                service
+                    .mcp_usage
+                    .called(McpServer::Screen, name, &tools(), text, is_error);
+            };
             let content = match service.screen_call(token, name, &params["arguments"]) {
-                Ok(ScreenReply::Text(text)) => json!([{ "type": "text", "text": text }]),
-                Ok(ScreenReply::Photo { png, text }) => json!([
-                    { "type": "text", "text": text },
-                    {
-                        "type": "image",
-                        "data": base64::engine::general_purpose::STANDARD.encode(png),
-                        "mimeType": "image/png",
-                    },
-                ]),
+                Ok(ScreenReply::Text(text)) => {
+                    count(&text, false);
+                    json!([{ "type": "text", "text": text }])
+                }
+                Ok(ScreenReply::Photo { png, text }) => {
+                    count(&text, false);
+                    json!([
+                        { "type": "text", "text": text },
+                        {
+                            "type": "image",
+                            "data": base64::engine::general_purpose::STANDARD.encode(png),
+                            "mimeType": "image/png",
+                        },
+                    ])
+                }
                 Err(why) => {
+                    count(&why, true);
                     return Ok(json!({
                         "content": [{ "type": "text", "text": why }],
                         "isError": true,
@@ -73,7 +90,7 @@ fn answer(service: &Arc<Service>, token: &str, request: &Value) -> Result<Value,
 }
 
 /// 道具の定義。どれも画面を動かすか、読むと減るもの（エラー）なので、並べて呼べる「読むだけ」とは言わない。
-fn tools() -> Value {
+pub(super) fn tools() -> Value {
     json!([
         {
             "name": "screen_open",

@@ -61,7 +61,17 @@ async fn mcp_usage_counts_definitions_and_results_per_tool() {
         .iter()
         .map(|s| s["server"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["dot", "duet", "cloud", "cloud_board"]);
+    assert_eq!(
+        names,
+        [
+            "dot",
+            "duet",
+            "cloud",
+            "cloud_board",
+            "cloud_agent",
+            "screen"
+        ]
+    );
     assert_eq!(before["ascii_chars_per_token"], 4);
     for server in before["servers"].as_array().unwrap() {
         assert_eq!(server["calls"], 0, "{server}");
@@ -74,6 +84,12 @@ async fn mcp_usage_counts_definitions_and_results_per_tool() {
             .inspect(|&n| assert!(n > 0, "{server}"))
             .sum();
         assert_eq!(server["definition_tokens"], sum, "{server}");
+        assert_eq!(server["definition"]["total"]["tokens"], sum, "{server}");
+        assert_eq!(server["tool_count"], tools.len() as u64, "{server}");
+        for part in ["chars", "bytes"] {
+            let size = &server["definition"]["total"][part];
+            assert!(size.as_u64().unwrap() > 0, "{server}");
+        }
     }
     // 定義の見積もりは、tools/list で送る1件の JSON の見積もり。
     let app = mcp_router(h.service.clone());
@@ -199,11 +215,11 @@ async fn mcp_usage_reports_cloud_instructions() {
     let h = harness();
     let report = usage(&h).await;
     // クラウドは initialize で instructions を返すので、定義とは別に見積もる。dot と Duet は返さない。
-    for name in ["cloud", "cloud_board"] {
+    for name in ["cloud", "cloud_board", "cloud_agent"] {
         let s = server(&report, name);
         assert!(s["instructions_tokens"].as_u64().unwrap() > 0, "{s}");
     }
-    for name in ["dot", "duet"] {
+    for name in ["dot", "duet", "screen"] {
         assert_eq!(server(&report, name)["instructions_tokens"], 0);
     }
     // instructions の見積もりは、initialize で送る文の見積もり。
