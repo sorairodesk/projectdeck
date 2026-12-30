@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::common::*;
-use crate::limit_resume::{move_to, show_pr, start_issue, two_issues};
+use crate::limit_resume::{asked, move_to, show_pr, start_issue, states, two_issues};
 use crate::send_queue::marks::put;
 use deck_agent::{
     ClaudeAccount, LimitSeen, LimitSignal, LoginCheck, LoginState, PauseView, RateLimit,
@@ -1172,6 +1172,77 @@ async fn an_interrupt_that_crosses_the_limit_stops_the_work() {
         stop_by_limit(&h, &first, "t2");
         assert_eq!(h.service.limit_moved(&first), order == TEAM_FIRST);
         assert!(badge(&h, 1).await.is_some(), "{order}: 続きを待つ");
+    }
+}
+
+/// 枠が戻って続きを頼んだターンが、中断とすれ違いに枠切れで終わったら、前の枠切れの記録も一覧に残さない（#2360）。
+#[tokio::test]
+async fn an_interrupt_that_crosses_a_continued_turn_clears_the_record() {
+    let (h, app) = deck(r#"["default"]"#).await;
+    h.runtime.0.lock().unwrap().sends_as_user = true;
+    let first = started(&h, &app, 1, "opus").await;
+    stop_by_limit(&h, &first, "t1");
+    look(&h);
+    h.advance(3_660);
+    look(&h);
+    assert_eq!(asked(&h, &first), 1);
+    assert_eq!(states(&h).await, [LimitStopState::Asked]);
+    h.emit(vec![in_state(&first, SessionState::Working)]);
+    // bot の停止の強制の中断は、画面の中断と違い、記録を外さずに印だけが付く。
+    let view = PauseView {
+        stopped_by_other: true,
+        ..PauseView::default()
+    };
+    {
+        let views = &mut h.runtime.0.lock().unwrap().fake.views;
+        views.insert(first.clone(), view);
+    }
+    stop_by_limit(&h, &first, "t2");
+    assert_eq!(states(&h).await, []);
+    assert_eq!(badge(&h, 1).await, None);
+    h.advance(3_660);
+    look(&h);
+    assert_eq!(asked(&h, &first), 1, "止めたのに、また頼んだ");
+}
+
+/// 中断がすれ違わずに効いたあとでも、止めた印は次の発言まで残るので、CLI が自分で始めたターンの枠切れは続けない
+/// （#2360）。
+#[tokio::test]
+async fn an_interrupt_also_covers_a_later_turn_of_the_cli() {
+    for order in [TEAM_FIRST, r#"["default"]"#] {
+        let (h, app) = deck(order).await;
+        h.runtime.0.lock().unwrap().sends_as_user = true;
+        let first = started(&h, &app, 1, "opus").await;
+        let path = format!("/v2/sessions/{first}/interrupt");
+        let _: SessionResponse = read(h.post(&path, &serde_json::json!({})).await).await;
+        let view = PauseView {
+            stopped_by_other: true,
+            ..PauseView::default()
+        };
+        {
+            let views = &mut h.runtime.0.lock().unwrap().fake.views;
+            views.insert(first.clone(), view);
+        }
+        // 枠切れではなく、中断で終わる。
+        let DeckEvent::TurnFinished(mut turn) = finished(&first, "t1", true) else {
+            unreachable!()
+        };
+        turn.stop_reason = Some("interrupted".into());
+        h.emit(vec![
+            DeckEvent::TurnFinished(turn),
+            in_state(&first, SessionState::Idle),
+        ]);
+        own_turn_hits_the_limit(&h, &first);
+        assert!(!h.service.limit_moved(&first), "{order}");
+        assert_eq!(states(&h).await, [], "{order}");
+        for _ in 0..3 {
+            h.advance(3_660);
+            look(&h);
+        }
+        assert_eq!(starts(&h).len(), 1, "{order}: 止めたのに始まった");
+        // 中断で終わったターンは bot に知らせるので、止めた会話あてだけを見る。
+        let to_first = h.sent().into_iter().filter(|(id, _)| id == &first).count();
+        assert_eq!(to_first, 0, "{order}: {:?}", h.sent());
     }
 }
 

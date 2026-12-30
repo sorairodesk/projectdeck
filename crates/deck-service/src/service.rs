@@ -339,9 +339,11 @@ pub struct Service {
     todo_notices: Mutex<todo_notice::TodoNotices>,
     /// PR が merge されたまま残った Track の覚え（`track_leftover.rs`、#808）。中でほかのロックを取らない。
     track_leftovers: Mutex<track_leftover::TrackLeftovers>,
-    /// ホストの空きを待つ作業（`start_queue.rs`、#807）。ほかのロックを持ったまま取ってよい。
+    /// ホストの空きを待つ作業（`start_queue.rs`、#807）。ほかのロックを持ったまま取ってよい（`limit_stops` を持ったまま
+    /// も取る）。これを持ったまま `limit_stops` は取らない。
     start_queue: Mutex<start_queue::StartQueue>,
-    /// 動いているターンに届いた利用枠切れ（`limit_move.rs`、#683）。ほかのロックを持ったまま取ってよい。
+    /// 動いているターンに届いた利用枠切れ（`limit_move.rs`、#683）。ほかのロックを持ったまま取ってよい。ただし
+    /// `start_queue` とは順があり、`limit_stops`、`start_queue` の順に取る（逆順に取ると行き詰まる）。
     limit_stops: Mutex<limit_move::LimitStops>,
     /// 枠切れで止まり、枠が戻ったら続ける会話（`limit_resume.rs`、#1223）。ほかのロックを持ったまま取ってよい。
     limit_resumes: Mutex<limit_resume::LimitResumes>,
