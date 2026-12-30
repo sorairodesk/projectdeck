@@ -20,6 +20,7 @@ use super::codex_view::ShownGuards;
 use super::dot_workers::tracks_of;
 use super::executor_guard::is_leaving;
 use super::{Service, lock, merge_queue};
+use crate::coordinator::project_of_dot;
 
 /// 前の見回りで見たこと。
 #[derive(Debug, Default)]
@@ -79,28 +80,34 @@ impl Service {
     }
 
     /// bot の会話のログインの枠が、そのモデルで切れていると分かっているか。戻る時刻を過ぎれば、戻ったかがまだ分からなくても
-    /// `false`。まだ会話がなければ `false`。
+    /// `false`。まだ会話がなければ、次に起こすモデルと PC の枠を見る。
     pub(crate) fn dot_limited(&self, id: &CoordinatorId) -> bool {
-        self.dot_phase(id).unwrap_or_else(|error| {
+        // どの枠も切れていなければ、bot のモデルと PC を調べない（調べるには状態の全体を読む）。
+        self.any_limit_waiting() && self.dot_limit_reached(id).unwrap_or_else(|error| {
             eprintln!(
                 "deck-service: {id} の利用枠が切れているか分からないので、知らせを待たせない: {}",
                 error.message
             );
-            None
-        }).is_some_and(|phase| matches!(phase, LimitPhase::Open { .. }))
+            false
+        })
     }
 
-    fn dot_phase(&self, id: &CoordinatorId) -> Result<Option<LimitPhase>, ApiError> {
+    fn dot_limit_reached(&self, id: &CoordinatorId) -> Result<bool, ApiError> {
         let Some((session, next)) = self.dot_next_run(id)? else {
-            return Ok(None);
+            let Some(project) = project_of_dot(id) else {
+                return Ok(false);
+            };
+            // 会話がなくても、bot は既定のログインで起こす。
+            return Ok(self.bot_limit(&project)?.is_some());
         };
         let mut session = self.find_session(&lock(&self.inner), &session)?;
-        // 設定を替えても、止まった会話の記録は前のモデルのまま残る。
+        // 設定を替えても、止まった会話の記録は前のモデルと PC のまま残る。
         if let Some((model, host)) = next {
             session.model = Some(model);
             session.host = host;
         }
-        Ok(Some(self.limit_phase(&session)?.1))
+        let phase = self.limit_phase(&session)?.1;
+        Ok(matches!(phase, LimitPhase::Open { .. }))
     }
 
     /// 順番待ちに、相手の手が空いても渡せる発言がなければ、そのわけ。空なら `None`。

@@ -425,6 +425,62 @@ async fn notices_wait_until_the_limit_of_the_bot_is_back() {
     }
 }
 
+/// bot にまだ会話がなくても、次に起こすモデルと PC の枠が戻るまで待つ（#2365）。
+#[tokio::test]
+async fn notices_wait_for_the_limit_before_the_bot_has_a_conversation() {
+    for (kind, waits) in [
+        (RateLimitKind::Session, true),
+        // 起こすモデル（Opus）に当たらない枠では、待たない。
+        (RateLimitKind::Haiku, false),
+    ] {
+        let (h, _app, work) = working().await;
+        bot_limit(&h, kind, true);
+        work_ends(&h, &work, "t1");
+        assert_eq!(notices(&h), usize::from(!waits), "{kind:?} {:?}", h.sent());
+        if waits {
+            let list = dot_queue(&h).await;
+            let held = Some(WaitHold::UsageLimit);
+            assert_eq!((list.messages.len(), list.hold), (1, held));
+            h.advance(BACK);
+            look(&h);
+            assert_eq!(notices(&h), 1, "{:?}", h.sent());
+        }
+    }
+}
+
+/// 別の端末で動かす設定に替えた bot は、前の端末のログインの枠では待たない。次に起こす PC の枠で見る（#2365）。
+#[tokio::test]
+async fn a_stopped_bot_does_not_wait_for_the_limit_of_its_former_device() {
+    for (limited, waits) in [("macbook", false), (HERE, true)] {
+        let h = harness_full(MemoryStore::default(), None, true, None, devices());
+        h.service.poll_works().unwrap();
+        let create = CreateCoordinatorRequest {
+            project: ProjectId("p".into()),
+        };
+        let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        let sent = h.say(DOT, "進めて", "s1").await;
+        h.dot_turn_on(HERE, &sent, 10, "進めます", 2);
+        look(&h);
+        // 前は MacBook で動いていた会話が、止まっている。今の設定で起こすのは、サービスの PC。
+        let DeckEvent::SessionUpdated(mut own) = bot_in(&sent.session, SessionState::Idle) else {
+            unreachable!()
+        };
+        own.host = HostId("macbook".into());
+        h.emit(vec![DeckEvent::SessionUpdated(own)]);
+        let parked = sent.session.clone();
+        h.runtime.0.lock().unwrap().fake.parked.push(parked);
+        let hit = crate::limit_move::limit(&h, RateLimitKind::Session, 3_600);
+        h.service
+            .note_claude_account_limit(None, &HostId(limited.into()), hit);
+        let track = crate::limit_move::track_id(&h, 1).await;
+        adopt(&h, &track, "adopt-1").await;
+        h.service.notify_todo_tracks().unwrap();
+        look(&h);
+        let got = told(&h, "［Deck からの Todo の知らせ］");
+        assert_eq!(got, usize::from(!waits), "{limited} {:?}", h.sent());
+    }
+}
+
 /// bot の会話が使わないアカウントとモデルの枠では、待たない。
 #[tokio::test]
 async fn notices_do_not_wait_for_a_limit_the_bot_does_not_use() {
