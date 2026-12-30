@@ -1,0 +1,352 @@
+{
+  "$defs": {
+    "Checkpoint": {
+      "description": "チェックポイント1つ。",
+      "properties": {
+        "changes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointChanges"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "今の worktree との違い。今のサービスは付けない（一覧で worktree のファイルを全部読み直すのを\n避けるため）。省いてあれば数えていない。"
+        },
+        "commit": {
+          "description": "残したコミット（短い形）。",
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "head": {
+          "description": "残したときの `HEAD`（短い形）。",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/CheckpointKind"
+        },
+        "label": {
+          "description": "利用者が付けた名前。「戻す前」には付けない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message_seq": {
+          "description": "残したときの、会話の最新の発言の `seq`。発言がまだなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "message_uuid": {
+          "description": "残したときの、Claude の最新の返答（サブエージェントの中のものを除く）の、CLI が付けた UUID\n（会話の記録の行の `uuid`）。分からなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "description": "セッションの中の番号（1から、残すたびに増える）。戻すときのパスの `{checkpoint}`。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "number",
+        "commit",
+        "head",
+        "kind",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "CheckpointChanges": {
+      "description": "チェックポイントと今の worktree の違いの数（`git diff --numstat` の形。バイナリは行を数えない）。",
+      "properties": {
+        "additions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "files",
+        "additions",
+        "deletions"
+      ],
+      "type": "object"
+    },
+    "CheckpointKind": {
+      "description": "チェックポイントの種類。",
+      "oneOf": [
+        {
+          "const": "manual",
+          "description": "利用者が「いまを残す」で残した。",
+          "type": "string"
+        },
+        {
+          "const": "before_restore",
+          "description": "戻す前に、サービスが今の状態を自動で残した（「戻す前」）。",
+          "type": "string"
+        }
+      ]
+    },
+    "DiffFile": {
+      "description": "変わったファイル1つ。",
+      "properties": {
+        "additions": {
+          "description": "足した行の数。読んだ分だけを数える（出力を読み切らなかったときは少なめ）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "binary": {
+          "description": "バイナリ（中身は出さない）。",
+          "type": "boolean"
+        },
+        "deletions": {
+          "description": "消した行の数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hunks": {
+          "items": {
+            "$ref": "#/$defs/DiffHunk"
+          },
+          "type": "array"
+        },
+        "old_path": {
+          "description": "名前を変えたときの、元の側のパス。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "worktree の中の相対パス（新しい側）。消したファイルは元の側のパス。",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/DiffFileStatus"
+        },
+        "truncated": {
+          "description": "行を上限で省いた（[`MAX_DIFF_LINES_PER_FILE`]・[`MAX_DIFF_TOTAL_LINES`]・\n[`MAX_DIFF_TOTAL_BYTES`]）。全体の上限を超えたあとの追跡していないファイルは、名前だけを並べる。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "status",
+        "binary",
+        "additions",
+        "deletions",
+        "hunks",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "DiffFileStatus": {
+      "description": "ファイルの変わり方。",
+      "oneOf": [
+        {
+          "enum": [
+            "added",
+            "modified",
+            "deleted",
+            "renamed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "untracked",
+          "description": "git が追跡していない新しいファイル（無視するものは除く）。",
+          "type": "string"
+        }
+      ]
+    },
+    "DiffHunk": {
+      "description": "変わった行のまとまり（`@@ -a,b +c,d @@`）。",
+      "properties": {
+        "header": {
+          "description": "`@@` の行（後ろの関数名などを含む）。",
+          "type": "string"
+        },
+        "lines": {
+          "items": {
+            "$ref": "#/$defs/DiffLine"
+          },
+          "type": "array"
+        },
+        "new_lines": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "new_start": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "old_lines": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "old_start": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "header",
+        "old_start",
+        "old_lines",
+        "new_start",
+        "new_lines",
+        "lines"
+      ],
+      "type": "object"
+    },
+    "DiffLine": {
+      "description": "1行。",
+      "properties": {
+        "cr": {
+          "description": "行の終わりが CRLF だった（本文からは `\\r` を落としてある）。同じ本文の消した行と足した行で\nこれだけが違えば、改行の形だけを変えた行。",
+          "type": "boolean"
+        },
+        "cut": {
+          "description": "本文を [`MAX_DIFF_LINE_CHARS`] で切った。",
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/$defs/DiffLineKind"
+        },
+        "new_line": {
+          "description": "新しい側の行番号（消した行にはない）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "old_line": {
+          "description": "元の側の行番号（足した行にはない）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "行の本文（先頭の `+`・`-`・空白と、行の終わりの改行は含まない）。UTF-8 でない部分は置き換える。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
+    "DiffLineKind": {
+      "description": "行の種類。",
+      "oneOf": [
+        {
+          "enum": [
+            "added",
+            "removed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "context",
+          "description": "変わっていない前後の行。",
+          "type": "string"
+        }
+      ]
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "チェックポイントからの変更。起点のブランチとの差分（[`crate::SessionDiff`]）とは別の型。",
+  "properties": {
+    "files": {
+      "items": {
+        "$ref": "#/$defs/DiffFile"
+      },
+      "type": "array"
+    },
+    "from": {
+      "$ref": "#/$defs/Checkpoint",
+      "description": "比べる元（パスの `{checkpoint}`）。"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "この応答を作った時刻。"
+    },
+    "omitted_files": {
+      "description": "上限（[`crate::MAX_DIFF_FILES`]）を超えて並べなかったファイルの数。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "session": {
+      "$ref": "#/$defs/SessionId"
+    },
+    "to": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Checkpoint"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "比べた先。今の worktree と比べたときは省く。"
+    },
+    "truncated": {
+      "description": "どこかを上限で切った（ファイルを省いた、行を省いた、出力が大きすぎて読み切らなかった）。",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "generated_at",
+    "session",
+    "from",
+    "files",
+    "omitted_files",
+    "truncated"
+  ],
+  "title": "CheckpointDiff",
+  "type": "object"
+}

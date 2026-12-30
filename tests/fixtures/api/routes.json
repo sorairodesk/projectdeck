@@ -105,6 +105,11 @@
     "path": "/v2/sessions/{session}/checkpoints/{checkpoint}/restore"
   },
   {
+    "method": "GET",
+    "name": "get_checkpoint_diff",
+    "path": "/v2/sessions/{session}/checkpoints/{checkpoint}/diff"
+  },
+  {
     "method": "POST",
     "name": "add_binding",
     "path": "/v2/bindings"

@@ -51,6 +51,9 @@ lane_routes! {
         /// 戻さない。作業中のセッションには `conflict`、`confirm` が `true` でなければ `invalid`、git が
         /// 無視するファイルとぶつかるときも `conflict`（何も書き換えない）。
         RestoreCheckpoint = (Post, "/v2/sessions/{session}/checkpoints/{checkpoint}/restore", "restore_checkpoint"),
+        /// `?to=`（[`crate::CheckpointDiffQuery`]）→ [`crate::CheckpointDiff`]。チェックポイントから、
+        /// `to` のチェックポイントか今の worktree までの変更。まだ対応していないので、今は `conflict` を返す。
+        GetCheckpointDiff = (Get, "/v2/sessions/{session}/checkpoints/{checkpoint}/diff", "get_checkpoint_diff"),
         /// [`crate::BindingRequest`] → [`crate::WorkBinding`]。既存のセッション（観測しているだけのものも）を
         /// 企画・作業に紐づける。
         AddBinding = (Post, "/v2/bindings", "add_binding"),

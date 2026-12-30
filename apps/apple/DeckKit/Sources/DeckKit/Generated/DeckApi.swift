@@ -2434,6 +2434,135 @@ public struct Checkpoint: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// ファイルの変わり方。
+public enum DiffFileStatus: String, Codable, Sendable, Equatable, Hashable {
+	case added
+	case modified
+	case deleted
+	case renamed
+	/// git が追跡していない新しいファイル（無視するものは除く）。
+	case untracked
+}
+
+/// 行の種類。
+public enum DiffLineKind: String, Codable, Sendable, Equatable, Hashable {
+	/// 変わっていない前後の行。
+	case context
+	case added
+	case removed
+}
+
+/// 1行。
+public struct DiffLine: Codable, Sendable, Equatable, Hashable {
+	public let kind: DiffLineKind
+	/// 元の側の行番号（足した行にはない）。
+	public let old_line: UInt32?
+	/// 新しい側の行番号（消した行にはない）。
+	public let new_line: UInt32?
+	/// 行の本文（先頭の `+`・`-`・空白と、行の終わりの改行は含まない）。UTF-8 でない部分は置き換える。
+	public let text: String
+	/// 本文を [`MAX_DIFF_LINE_CHARS`] で切った。
+	public let cut: Bool?
+	/// 行の終わりが CRLF だった（本文からは `\r` を落としてある）。同じ本文の消した行と足した行で
+	/// これだけが違えば、改行の形だけを変えた行。
+	public let cr: Bool?
+
+	public init(kind: DiffLineKind, old_line: UInt32?, new_line: UInt32?, text: String, cut: Bool?, cr: Bool?) {
+		self.kind = kind
+		self.old_line = old_line
+		self.new_line = new_line
+		self.text = text
+		self.cut = cut
+		self.cr = cr
+	}
+}
+
+/// 変わった行のまとまり（`@@ -a,b +c,d @@`）。
+public struct DiffHunk: Codable, Sendable, Equatable, Hashable {
+	/// `@@` の行（後ろの関数名などを含む）。
+	public let header: String
+	public let old_start: UInt32
+	public let old_lines: UInt32
+	public let new_start: UInt32
+	public let new_lines: UInt32
+	public let lines: [DiffLine]
+
+	public init(header: String, old_start: UInt32, old_lines: UInt32, new_start: UInt32, new_lines: UInt32, lines: [DiffLine]) {
+		self.header = header
+		self.old_start = old_start
+		self.old_lines = old_lines
+		self.new_start = new_start
+		self.new_lines = new_lines
+		self.lines = lines
+	}
+}
+
+/// 変わったファイル1つ。
+public struct DiffFile: Codable, Sendable, Equatable, Hashable {
+	/// worktree の中の相対パス（新しい側）。消したファイルは元の側のパス。
+	public let path: String
+	/// 名前を変えたときの、元の側のパス。
+	public let old_path: String?
+	public let status: DiffFileStatus
+	/// バイナリ（中身は出さない）。
+	public let binary: Bool
+	/// 足した行の数。読んだ分だけを数える（出力を読み切らなかったときは少なめ）。
+	public let additions: UInt32
+	/// 消した行の数。
+	public let deletions: UInt32
+	public let hunks: [DiffHunk]
+	/// 行を上限で省いた（[`MAX_DIFF_LINES_PER_FILE`]・[`MAX_DIFF_TOTAL_LINES`]・
+	/// [`MAX_DIFF_TOTAL_BYTES`]）。全体の上限を超えたあとの追跡していないファイルは、名前だけを並べる。
+	public let truncated: Bool
+
+	public init(path: String, old_path: String?, status: DiffFileStatus, binary: Bool, additions: UInt32, deletions: UInt32, hunks: [DiffHunk], truncated: Bool) {
+		self.path = path
+		self.old_path = old_path
+		self.status = status
+		self.binary = binary
+		self.additions = additions
+		self.deletions = deletions
+		self.hunks = hunks
+		self.truncated = truncated
+	}
+}
+
+/// チェックポイントからの変更。起点のブランチとの差分（[`crate::SessionDiff`]）とは別の型。
+public struct CheckpointDiff: Codable, Sendable, Equatable, Hashable {
+	/// この応答を作った時刻。
+	public let generated_at: Date
+	public let session: SessionId
+	/// 比べる元（パスの `{checkpoint}`）。
+	public let from: Checkpoint
+	/// 比べた先。今の worktree と比べたときは省く。
+	public let to: Checkpoint?
+	public let files: [DiffFile]
+	/// 上限（[`crate::MAX_DIFF_FILES`]）を超えて並べなかったファイルの数。
+	public let omitted_files: UInt32
+	/// どこかを上限で切った（ファイルを省いた、行を省いた、出力が大きすぎて読み切らなかった）。
+	public let truncated: Bool
+
+	public init(generated_at: Date, session: SessionId, from: Checkpoint, to: Checkpoint?, files: [DiffFile], omitted_files: UInt32, truncated: Bool) {
+		self.generated_at = generated_at
+		self.session = session
+		self.from = from
+		self.to = to
+		self.files = files
+		self.omitted_files = omitted_files
+		self.truncated = truncated
+	}
+}
+
+/// `GET /v2/sessions/{session}/checkpoints/{checkpoint}/diff` の問い合わせ。
+public struct CheckpointDiffQuery: Codable, Sendable, Equatable, Hashable {
+	/// 比べる先のチェックポイントの番号。省くと今の worktree と比べる。
+	public let to: UInt32?
+
+	public init(to: UInt32?) {
+		self.to = to
+	}
+}
+
 /// チェックポイントの一覧（`GET /v2/sessions/{session}/checkpoints`）。
 public struct CheckpointList: Codable, Sendable, Equatable, Hashable {
 	public let generated_at: Date
@@ -4141,99 +4270,6 @@ public struct DeviceList: Codable, Sendable, Equatable, Hashable {
 		self.project_hosts = project_hosts
 		self.service_host = service_host
 		self.service_mounts = service_mounts
-	}
-}
-
-/// ファイルの変わり方。
-public enum DiffFileStatus: String, Codable, Sendable, Equatable, Hashable {
-	case added
-	case modified
-	case deleted
-	case renamed
-	/// git が追跡していない新しいファイル（無視するものは除く）。
-	case untracked
-}
-
-/// 行の種類。
-public enum DiffLineKind: String, Codable, Sendable, Equatable, Hashable {
-	/// 変わっていない前後の行。
-	case context
-	case added
-	case removed
-}
-
-/// 1行。
-public struct DiffLine: Codable, Sendable, Equatable, Hashable {
-	public let kind: DiffLineKind
-	/// 元の側の行番号（足した行にはない）。
-	public let old_line: UInt32?
-	/// 新しい側の行番号（消した行にはない）。
-	public let new_line: UInt32?
-	/// 行の本文（先頭の `+`・`-`・空白と、行の終わりの改行は含まない）。UTF-8 でない部分は置き換える。
-	public let text: String
-	/// 本文を [`MAX_DIFF_LINE_CHARS`] で切った。
-	public let cut: Bool?
-	/// 行の終わりが CRLF だった（本文からは `\r` を落としてある）。同じ本文の消した行と足した行で
-	/// これだけが違えば、改行の形だけを変えた行。
-	public let cr: Bool?
-
-	public init(kind: DiffLineKind, old_line: UInt32?, new_line: UInt32?, text: String, cut: Bool?, cr: Bool?) {
-		self.kind = kind
-		self.old_line = old_line
-		self.new_line = new_line
-		self.text = text
-		self.cut = cut
-		self.cr = cr
-	}
-}
-
-/// 変わった行のまとまり（`@@ -a,b +c,d @@`）。
-public struct DiffHunk: Codable, Sendable, Equatable, Hashable {
-	/// `@@` の行（後ろの関数名などを含む）。
-	public let header: String
-	public let old_start: UInt32
-	public let old_lines: UInt32
-	public let new_start: UInt32
-	public let new_lines: UInt32
-	public let lines: [DiffLine]
-
-	public init(header: String, old_start: UInt32, old_lines: UInt32, new_start: UInt32, new_lines: UInt32, lines: [DiffLine]) {
-		self.header = header
-		self.old_start = old_start
-		self.old_lines = old_lines
-		self.new_start = new_start
-		self.new_lines = new_lines
-		self.lines = lines
-	}
-}
-
-/// 変わったファイル1つ。
-public struct DiffFile: Codable, Sendable, Equatable, Hashable {
-	/// worktree の中の相対パス（新しい側）。消したファイルは元の側のパス。
-	public let path: String
-	/// 名前を変えたときの、元の側のパス。
-	public let old_path: String?
-	public let status: DiffFileStatus
-	/// バイナリ（中身は出さない）。
-	public let binary: Bool
-	/// 足した行の数。読んだ分だけを数える（出力を読み切らなかったときは少なめ）。
-	public let additions: UInt32
-	/// 消した行の数。
-	public let deletions: UInt32
-	public let hunks: [DiffHunk]
-	/// 行を上限で省いた（[`MAX_DIFF_LINES_PER_FILE`]・[`MAX_DIFF_TOTAL_LINES`]・
-	/// [`MAX_DIFF_TOTAL_BYTES`]）。全体の上限を超えたあとの追跡していないファイルは、名前だけを並べる。
-	public let truncated: Bool
-
-	public init(path: String, old_path: String?, status: DiffFileStatus, binary: Bool, additions: UInt32, deletions: UInt32, hunks: [DiffHunk], truncated: Bool) {
-		self.path = path
-		self.old_path = old_path
-		self.status = status
-		self.binary = binary
-		self.additions = additions
-		self.deletions = deletions
-		self.hunks = hunks
-		self.truncated = truncated
 	}
 }
 

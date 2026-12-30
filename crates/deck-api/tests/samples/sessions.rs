@@ -375,6 +375,12 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "checkpoint_diff_query",
+            CheckpointDiffQuery { to: Some(4) },
+        ),
+        case("checkpoint_diff", checkpoint_diff()),
+        case("checkpoint_diff_worktree", checkpoint_diff_worktree()),
+        case(
             "binding_request",
             BindingRequest {
                 binding: WorkBinding {
@@ -413,6 +419,8 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<CreateCheckpointRequest>(),
         schema::<RestoreCheckpointRequest>(),
         schema::<RestoreCheckpointOutcome>(),
+        schema::<CheckpointDiffQuery>(),
+        schema::<CheckpointDiff>(),
         schema::<BindingRequest>(),
         schema::<WorkBinding>(),
     ]
@@ -558,5 +566,26 @@ fn checkpoint_list() -> CheckpointList {
         session: session_owned().id,
         checkpoints: vec![before, manual],
         max_checkpoints: MAX_CHECKPOINTS_PER_SESSION,
+    }
+}
+
+/// 2つのチェックポイントの間の変更。
+fn checkpoint_diff() -> CheckpointDiff {
+    CheckpointDiff {
+        generated_at: at(NOW),
+        session: session_owned().id,
+        from: manual_checkpoint(),
+        to: Some(before_restore_checkpoint()),
+        files: session_diff().files,
+        omitted_files: 0,
+        truncated: false,
+    }
+}
+
+/// チェックポイントから今の worktree までの変更（`to` を省く）。
+fn checkpoint_diff_worktree() -> CheckpointDiff {
+    CheckpointDiff {
+        to: None,
+        ..checkpoint_diff()
     }
 }
