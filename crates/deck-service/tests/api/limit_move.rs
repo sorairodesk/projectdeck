@@ -1240,7 +1240,9 @@ async fn an_interrupt_also_covers_a_later_turn_of_the_cli() {
             look(&h);
         }
         assert_eq!(starts(&h).len(), 1, "{order}: 止めたのに始まった");
-        assert!(h.sent().is_empty(), "{order}: {:?}", h.sent());
+        // 中断で終わったターンは bot に知らせるので、止めた会話あてだけを見る。
+        let to_first = h.sent().into_iter().filter(|(id, _)| id == &first).count();
+        assert_eq!(to_first, 0, "{order}: {:?}", h.sent());
     }
 }
 
