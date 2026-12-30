@@ -154,7 +154,7 @@ fn left_outside(track: &Track) -> bool {
 ///
 /// - 採用されていて、自動の開始を待っている間。始まらない Track が区画をふさがないように、始める条件
 ///   （`track_order.rs` の `pending_starts`）と同じ採用の判定で見る。
-/// - 作業中か Preview の列にある間。Deck の外で進めているので、同じ区画の作業を重ねない。開いた PR では
+/// - 作業中か Preview の列にあり、自動の開始を待っていない間（[`outside`]）。Deck の外で進めているので、同じ区画の作業を重ねない。開いた PR では
 ///   見ない（公開のリポジトリでは、だれの PR でも Issue につながる）。
 fn reserving(track: &Track, state: &StoredState) -> bool {
     refactor(track)
@@ -164,6 +164,9 @@ fn reserving(track: &Track, state: &StoredState) -> bool {
 
 /// Deck が始めていない Track を、外で進めているか。「作業中」か Preview の列にあっても、自動の開始を待つものは、Deck が
 /// これから始めるので、まだ始まっていないものとして数える（#2205）。
+///
+/// Preview も同じにする。Preview の Track が Done に入るのは Issue が閉じたときなので、PR が merge されずに閉じた、`Refs` の
+/// PR だけが merge された、などでは列に残る。外で進めていると数えると、後ろの作業はそれを、それは区画を待って止まる。
 fn outside(track: &Track) -> bool {
     matches!(track.column, Column::InProgress | Column::Preview)
         && !track_order::pending_auto(track)
@@ -1770,6 +1773,28 @@ mod tests {
         refuse_mutual(&state, &saved(service, "s"), Some(&asked)).unwrap();
         assert_eq!(ask(service, "s", &["api", "docs"]), Ok(false));
         assert!(saved(service, "s").after.is_empty());
+    }
+
+    /// Preview に残ったまま自動の開始を待つ Track は、PR が merge されずに閉じても、Issue を閉じない PR が merge されても、
+    /// Done に入らない。外で進めていると数えると、後ろの作業はそれを、それは区画を待って、どちらも始まらない（#2205）。
+    #[test]
+    fn a_track_left_in_preview_and_waiting_to_start_does_not_block_the_one_after_it() {
+        for (pr, continuation) in [(PrState::Closed, false), (PrState::Merged, true)] {
+            let mut x = reservation("x", 1, &["api"], 0);
+            (x.tags, x.column) = (vec![], Column::Preview);
+            x.links.push(TrackLink {
+                item: TrackItem::Pr(GitHubItem::new(repo(), IssueNumber(10))),
+                origin: LinkOrigin::Auto,
+            });
+            let mut t = after(track("t", 2, &["api"], 1), &["x"]);
+            t.auto_start = continuation.then_some(AutoStart {
+                prompt: None,
+                started: None,
+            });
+            let works = vec![work(1, Some(pr)), work(2, None)];
+            let s = state(vec![x, t], works, vec![bound("t", "s1")]);
+            assert_eq!(play(s), ["t", "x"], "{pr:?}");
+        }
     }
 
     /// 外で進めていたのを Todo に戻しても、待っていた続きは待たせたままにする。Idea に戻せば待たない（#2205）。

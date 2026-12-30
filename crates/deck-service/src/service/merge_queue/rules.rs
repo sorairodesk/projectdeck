@@ -337,7 +337,8 @@ mod tests {
 
     /// 同じ区画のまだ始めていない前の Track は、先に始めた作業の PR では待たない。待つと、前の Track は区画を待つので
     /// 両方が止まる。リファクタの予約（#845）も、利用者が前に置いたふつうの Track も同じ（#1808。置いた順番より先に
-    /// merge される）。外で進めているもの、もう始めたもの、区画の違うものは待つ。
+    /// merge される）。「作業中」か Preview の列で自動の開始を待つものも、始めていないので待たない（#2205）。外で進めているもの、
+    /// もう始めたもの、区画の違うものは待つ。
     #[test]
     fn a_pr_does_not_wait_for_an_unstarted_track_that_waits_for_its_lane() {
         let mut refactor = track("r", 1, &[], Column::Idea);
@@ -371,7 +372,10 @@ mod tests {
             }
             for column in [Column::InProgress, Column::Preview] {
                 state.tracks[0].column = column;
+                assert_eq!(wait(&state), None, "自動の開始待ち: {refactor} {column:?}");
+                let auto = state.tracks[0].auto_start.take();
                 assert!(waits(&state), "外で進めている: {refactor} {column:?}");
+                state.tracks[0].auto_start = auto;
             }
         }
         state.tracks[0].column = Column::Todo;
