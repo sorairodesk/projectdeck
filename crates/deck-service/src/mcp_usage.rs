@@ -4,10 +4,14 @@
 //! 道具を呼んだ結果（`tools/call` で返す本文）の大きさを、トークンの数に見積もって持つ。
 //!
 //! - 定義：`tools/list` で返す道具1件の JSON（名前・説明・`inputSchema`・`annotations`）。
-//!   読み出すたびに今の定義から作る。
+//!   読み出すたびに今の定義から作る。文字の数・バイトの数・トークンの見積もりを、全体と、名前・説明・
+//!   `inputSchema` の内訳で出す（#65）。
 //! - 返却：`tools/call` の `content` の本文（成功なら結果の JSON、失敗なら失敗の文）。呼ぶたびに
 //!   サーバーと道具の名前ごとに、回数・失敗の回数・見積もりの合計と最大・元の文字の数を足す。中身は持たない。
+//!   画面の道具の写真（`image`）は数えず、文の分だけを数える。
 //! - instructions：`initialize` で返す `instructions`（クラウドの MCP だけ）。定義とは別に見積もる。
+//! - 定義の大きさは、サービスを起こさずに単体の試験 `definition_sizes_of_every_surface` でも数え、面ごとの表を
+//!   標準エラーに出す。
 //!
 //! 数はサービスを起動してからのもので、メモリにだけ持つ（再起動で 0 に戻る）。読むのは
 //! `GET` [`MCP_USAGE_PATH`]（読み取りだけ）。
@@ -66,9 +70,66 @@ pub(crate) fn estimate_tokens(text: &str) -> u64 {
     tokens_of(ascii, other)
 }
 
-/// 道具1件の定義（`tools/list` で送る JSON）の見積もり。
-pub(crate) fn definition_tokens(tool: &Value) -> u64 {
-    estimate_tokens(&tool.to_string())
+/// 文の大きさ。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct TextSize {
+    /// 文字（Unicode のスカラー値）の数。
+    pub chars: u64,
+    /// UTF-8 のバイトの数。
+    pub bytes: u64,
+    /// [`estimate_tokens`] の見積もり。
+    pub tokens: u64,
+}
+
+impl TextSize {
+    fn of(text: &str) -> Self {
+        Self {
+            chars: text.chars().count() as u64,
+            bytes: text.len() as u64,
+            tokens: estimate_tokens(text),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.chars += other.chars;
+        self.bytes += other.bytes;
+        self.tokens += other.tokens;
+    }
+}
+
+/// 道具の定義の大きさ。内訳の合計は、JSON の記号・キーと `annotations` の分だけ `total` より小さい。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct DefinitionSize {
+    /// `tools/list` で送る道具1件の JSON の全体。
+    pub total: TextSize,
+    /// 名前の文。
+    pub name: TextSize,
+    /// 説明の文（引数の説明は `input_schema` に入る）。
+    pub description: TextSize,
+    /// `inputSchema` の JSON（引数の名前・型・説明）。
+    pub input_schema: TextSize,
+}
+
+impl DefinitionSize {
+    fn of(tool: &Value) -> Self {
+        let text = |key: &str| TextSize::of(tool[key].as_str().unwrap_or_default());
+        Self {
+            total: TextSize::of(&tool.to_string()),
+            name: text("name"),
+            description: text("description"),
+            input_schema: tool
+                .get("inputSchema")
+                .map(|schema| TextSize::of(&schema.to_string()))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.total.add(other.total);
+        self.name.add(other.name);
+        self.description.add(other.description);
+        self.input_schema.add(other.input_schema);
+    }
 }
 
 /// `tools`（`tools/list` の `tools` の配列）に、名前が `name` の道具があるか。
@@ -90,6 +151,10 @@ pub(crate) enum McpServer {
     Cloud,
     /// クラウドのエージェントの掲示板（`/mcp-cloud`、掲示板のトークン）。
     CloudBoard,
+    /// ほかのエージェントの窓口（`/mcp-cloud`、窓口のトークンか OAuth）。
+    CloudAgent,
+    /// 作業のセッションに渡す画面の道具（`/mcp-screen/{合言葉}`、loopback）。
+    Screen,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -220,7 +285,7 @@ fn server_usage(definitions: &Definitions, totals: ServerTotals) -> ServerUsage 
         .map(|tool| {
             let name = tool["name"].as_str().unwrap_or_default().to_string();
             let totals = called.remove(&name).unwrap_or_default();
-            ToolUsage::new(name, Some(definition_tokens(tool)), totals)
+            ToolUsage::new(name, Some(DefinitionSize::of(tool)), totals)
         })
         .collect();
     // 定義にない名前（今は出していない道具、ない道具を呼んだもの）も、呼ばれた分は出す。
@@ -236,11 +301,21 @@ fn server_usage(definitions: &Definitions, totals: ServerTotals) -> ServerUsage 
             .then(b.definition_tokens.cmp(&a.definition_tokens))
             .then(a.name.cmp(&b.name))
     });
-    let definition_tokens: u64 = tools.iter().filter_map(|t| t.definition_tokens).sum();
+    let mut definition = DefinitionSize::default();
+    let mut tool_count = 0;
+    for size in tools.iter().filter_map(|t| t.definition) {
+        definition.add(size);
+        tool_count += 1;
+    }
+    let definition_tokens = definition.total.tokens;
+    let instructions = TextSize::of(definitions.instructions);
     ServerUsage {
         server: definitions.server,
+        tool_count,
+        definition,
         definition_tokens,
-        instructions_tokens: estimate_tokens(definitions.instructions),
+        instructions,
+        instructions_tokens: instructions.tokens,
         lists,
         definition_tokens_listed: definition_tokens.saturating_mul(lists),
         calls: tools.iter().map(|t| t.calls).sum(),
@@ -258,7 +333,7 @@ pub(crate) struct McpUsageReport {
     /// 見積もりの式の説明。
     pub estimator: &'static str,
     pub ascii_chars_per_token: u64,
-    /// dot、Duet、クラウド、掲示板の順。使っていないサーバーも、定義の見積もりは出す。
+    /// dot、Duet、クラウド、掲示板、窓口、画面の順。使っていないサーバーも、定義の見積もりは出す。
     pub servers: Vec<ServerUsage>,
 }
 
@@ -266,8 +341,14 @@ pub(crate) struct McpUsageReport {
 #[derive(Debug, Serialize)]
 pub(crate) struct ServerUsage {
     pub server: McpServer,
-    /// `tools/list` 1回分（今の定義の全部）の見積もり。
+    /// 今の定義にある道具の数。
+    pub tool_count: u64,
+    /// `tools/list` 1回分（今の定義の全部）の大きさ。
+    pub definition: DefinitionSize,
+    /// `definition` の全体のトークンの見積もり。
     pub definition_tokens: u64,
+    /// `initialize` で返す `instructions` の大きさ。返さないサーバーは 0。
+    pub instructions: TextSize,
     /// `initialize` で返す `instructions` の見積もり。返さないサーバーは 0。定義とは別に、
     /// セッションごとに文脈に入る。
     pub instructions_tokens: u64,
@@ -290,6 +371,9 @@ pub(crate) struct ToolUsage {
     /// 定義1件の見積もり。今の定義にない名前は持たない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub definition_tokens: Option<u64>,
+    /// 定義1件の大きさ。今の定義にない名前は持たない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition: Option<DefinitionSize>,
     pub calls: u64,
     /// 失敗を返した回数（失敗の文も返却に数える）。
     pub errors: u64,
@@ -304,10 +388,11 @@ pub(crate) struct ToolUsage {
 }
 
 impl ToolUsage {
-    fn new(name: String, definition_tokens: Option<u64>, totals: ToolTotals) -> Self {
+    fn new(name: String, definition: Option<DefinitionSize>, totals: ToolTotals) -> Self {
         Self {
             name,
-            definition_tokens,
+            definition_tokens: definition.map(|size| size.total.tokens),
+            definition,
             calls: totals.calls,
             errors: totals.errors,
             result_tokens_total: totals.result_tokens_total,
@@ -322,30 +407,38 @@ impl ToolUsage {
     }
 }
 
+/// 面ごとの今の定義。`dot` は統括 dot の道具（設定で増えるので、呼ぶ側が渡す）。
+fn surfaces(dot: Value) -> [Definitions; 6] {
+    let surface = |server, tools, instructions| Definitions {
+        server,
+        tools,
+        instructions,
+    };
+    [
+        surface(McpServer::Dot, dot, ""),
+        surface(McpServer::Duet, crate::mcp::duet_tools(), ""),
+        surface(
+            McpServer::Cloud,
+            crate::cloud::tools(),
+            crate::cloud::INSTRUCTIONS,
+        ),
+        surface(
+            McpServer::CloudBoard,
+            crate::cloud::board_tools(),
+            crate::cloud::BOARD_INSTRUCTIONS,
+        ),
+        surface(
+            McpServer::CloudAgent,
+            crate::cloud::agent_tools(),
+            crate::cloud::AGENT_INSTRUCTIONS,
+        ),
+        surface(McpServer::Screen, crate::mcp::screen_tools(), ""),
+    ]
+}
+
 /// 今の定義と、起動してからの使い方。
 pub(crate) fn usage_report(service: &Service) -> McpUsageReport {
-    let definitions = [
-        Definitions {
-            server: McpServer::Dot,
-            tools: crate::mcp::dot_tools(service),
-            instructions: "",
-        },
-        Definitions {
-            server: McpServer::Duet,
-            tools: crate::mcp::duet_tools(),
-            instructions: "",
-        },
-        Definitions {
-            server: McpServer::Cloud,
-            tools: crate::cloud::tools(),
-            instructions: crate::cloud::INSTRUCTIONS,
-        },
-        Definitions {
-            server: McpServer::CloudBoard,
-            tools: crate::cloud::board_tools(),
-            instructions: crate::cloud::BOARD_INSTRUCTIONS,
-        },
-    ];
+    let definitions = surfaces(crate::mcp::dot_tools(service));
     service.mcp_usage.report(service.clock.now(), &definitions)
 }
 
@@ -375,12 +468,79 @@ mod tests {
     }
 
     #[test]
-    fn definition_counts_the_whole_tool_json() {
-        let tool = json!({ "name": "x", "description": "読む" });
+    fn definition_counts_the_whole_tool_json_and_its_parts() {
+        let tool =
+            json!({ "name": "x", "description": "読む", "inputSchema": { "type": "object" } });
+        let size = DefinitionSize::of(&tool);
+        let sent = r#"{"description":"読む","inputSchema":{"type":"object"},"name":"x"}"#;
+        assert_eq!(size.total, TextSize::of(sent));
         assert_eq!(
-            definition_tokens(&tool),
-            estimate_tokens(r#"{"description":"読む","name":"x"}"#)
+            (size.description.chars, size.description.bytes),
+            (2, "読む".len() as u64)
         );
+        assert_eq!(size.name.chars, 1);
+        assert_eq!(size.input_schema, TextSize::of(r#"{"type":"object"}"#));
+        let bare = DefinitionSize::of(&json!({ "name": "x" }));
+        assert_eq!(bare.input_schema, TextSize::default());
+    }
+
+    /// 全部の面の定義を数え、表を標準エラーに出す（#65 の実測）。モデルも外の API も呼ばない。
+    /// dot は、設定で増える道具も全部足した一番大きい形で数える。
+    ///
+    /// `eprintln!` は試験の実行が隠すので、標準エラーに直接書く。nextest は通った試験の出力を出さないので、
+    /// CI では `cargo test -p deck-service --lib` を回す job のログに表が出る。
+    #[test]
+    fn definition_sizes_of_every_surface() {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+
+        let definitions = surfaces(crate::mcp::all_dot_tools());
+        let report = McpUsage::new(at(0)).report(at(0), &definitions);
+        let mut table = format!(
+            "\nMCP の定義の大きさ（#65）。{ESTIMATOR}\n\
+             面\t道具の数\t文字\tバイト\tトークン\t名前\t説明\tinputSchema\tinstructions\n"
+        );
+        for server in &report.servers {
+            assert!(server.tool_count > 0, "{:?}", server.server);
+            let size = server.definition;
+            assert!(size.total.bytes >= size.total.chars);
+            assert!(size.total.chars >= size.description.chars + size.input_schema.chars);
+            writeln!(
+                table,
+                "{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                server.server,
+                server.tool_count,
+                size.total.chars,
+                size.total.bytes,
+                size.total.tokens,
+                size.name.tokens,
+                size.description.tokens,
+                size.input_schema.tokens,
+                server.instructions.tokens,
+            )
+            .unwrap();
+        }
+        table.push_str("面\t道具\tトークン\t文字\tバイト\t説明の文字\n");
+        for server in &report.servers {
+            let mut tools: Vec<_> = server.tools.iter().collect();
+            tools.sort_by_key(|tool| std::cmp::Reverse(tool.definition_tokens));
+            for tool in tools {
+                let size = tool.definition.unwrap();
+                assert!(size.total.tokens > 0 && size.description.chars > 0);
+                writeln!(
+                    table,
+                    "{:?}\t{}\t{}\t{}\t{}\t{}",
+                    server.server,
+                    tool.name,
+                    size.total.tokens,
+                    size.total.chars,
+                    size.total.bytes,
+                    size.description.chars,
+                )
+                .unwrap();
+            }
+        }
+        std::io::stderr().write_all(table.as_bytes()).unwrap();
     }
 
     fn at(secs: i64) -> Timestamp {

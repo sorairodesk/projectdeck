@@ -166,7 +166,7 @@ impl Kind {
         match self {
             Kind::Track => McpServer::Cloud,
             Kind::Board => McpServer::CloudBoard,
-            Kind::Agent(_) => McpServer::Duet,
+            Kind::Agent(_) => McpServer::CloudAgent,
         }
     }
 

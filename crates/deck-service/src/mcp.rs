@@ -483,6 +483,21 @@ const OPTIONAL_TOOLS: [OptionalTool; 3] = [
     ),
 ];
 
+/// 画面の道具の定義（定義の大きさの計測 `crate::mcp_usage` 用）。
+pub(crate) fn screen_tools() -> Value {
+    screen::tools()
+}
+
+/// 設定で増える道具を全部足した dot の道具（定義の大きさの計測の試験用）。
+#[cfg(test)]
+pub(crate) fn all_dot_tools() -> Value {
+    let mut list = tools();
+    if let Some(items) = list.as_array_mut() {
+        items.extend(OPTIONAL_TOOLS.iter().map(|(_, tool)| tool()));
+    }
+    list
+}
+
 /// dot のツール。[`OPTIONAL_TOOLS`] は、使えるときだけ出す。
 pub(crate) fn dot_tools(service: &Service) -> Value {
     let mut list = tools();
