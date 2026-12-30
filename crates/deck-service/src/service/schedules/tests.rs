@@ -113,6 +113,120 @@ fn a_crash_at_any_stage_makes_neither_two_tracks_nor_two_posts() {
     }
 }
 
+/// `first` が「スレッドがない」と読んでから作るまでの間に、`second` を必ず差し込んで、両方を終える。
+fn overlap(
+    service: &Arc<Service>,
+    first: impl FnOnce(),
+    second: impl FnOnce(&Arc<Service>) + Send + 'static,
+) {
+    let other = service.clone();
+    let (joined, join) = std::sync::mpsc::channel();
+    service.bot_test_run_at("milestone_thread", move |_| {
+        let poster = std::thread::spawn({
+            let other = other.clone();
+            move || second(&other)
+        });
+        // `first` が書く間のロックを持っていなければ、`second` は必ず書き終わるので、それを待つ。持って
+        // いれば、`second` がそのロックの前まで進む間を置いてから、`first` を先に進める。
+        let since = Instant::now();
+        let waits = || other.milestone_posting.try_lock().is_err();
+        while !(poster.is_finished() || waits() && since.elapsed().as_millis() > 500) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        joined.send(poster).unwrap();
+    });
+    first();
+    join.try_recv()
+        .expect("`first` がスレッドを作る所を通らなかった")
+        .join()
+        .unwrap();
+}
+
+/// 予定が Track を作り、まだ投稿していないところ。
+fn about_to_post() -> (Deck, String, Track) {
+    let h = harness();
+    let id = add(&h.service, "見回り");
+    let track = h
+        .service
+        .create_track(CreateTrackRequest {
+            project: ProjectId(P.into()),
+            title: "見る（12/24）".into(),
+            column: Column::Idea,
+            priority: None,
+            tags: Vec::new(),
+            links: Vec::new(),
+            model: None,
+            idempotency_key: IdempotencyKey("made".into()),
+        })
+        .unwrap();
+    put(
+        &h.service,
+        &id,
+        Some(half_done(Stage::Posting, Some(track.id.clone()))),
+    );
+    (h, id, track)
+}
+
+/// スレッドは1本だけで、その投稿の本文を返す。
+fn the_only_thread(service: &Service) -> Vec<String> {
+    let state = lock(&service.inner).store.state().unwrap();
+    let [thread] = state.threads.as_slice() else {
+        panic!("スレッドは1本: {:?}", state.threads);
+    };
+    let page = service.get_thread(&thread.id).unwrap();
+    page.posts.iter().map(|p| p.body.clone()).collect()
+}
+
+/// 同じ回の投稿をやり直しても、投稿は増えず、失敗も記録しない。
+fn post_again(service: &Service, id: &str, track: &Track, posts: &[&str]) {
+    put(
+        service,
+        id,
+        Some(half_done(Stage::Posting, Some(track.id.clone()))),
+    );
+    service.advance_schedule(id);
+    let done = entry(service, id);
+    assert_eq!(done.current, None);
+    let run = done.runs.last().unwrap();
+    assert_eq!(
+        (run.outcome, run.note.as_deref()),
+        (ScheduleOutcome::Made, None)
+    );
+    assert_eq!(the_only_thread(service), posts);
+}
+
+/// 予定の最初の投稿がスレッドを作っている間に節目が来ても、スレッドは1本になる（#2405）。
+#[test]
+fn a_milestone_during_the_first_post_makes_one_thread() {
+    let (h, id, track) = about_to_post();
+    let service = &h.service;
+    let milestone = track.clone();
+    overlap(
+        service,
+        || service.advance_schedule(&id),
+        move |s| s.post_milestone(&milestone, "節目", "other").unwrap(),
+    );
+    let posts = ["頼みの文", "節目"];
+    assert_eq!(the_only_thread(service), posts);
+    post_again(service, &id, &track, &posts);
+}
+
+/// 節目がスレッドを作っている間に予定の最初の投稿が来ても、スレッドは1本になる（#2405）。
+#[test]
+fn the_first_post_during_a_milestone_makes_one_thread() {
+    let (h, id, track) = about_to_post();
+    let service = &h.service;
+    let run = id.clone();
+    overlap(
+        service,
+        || service.post_milestone(&track, "節目", "other").unwrap(),
+        move |s| s.advance_schedule(&run),
+    );
+    let posts = ["節目", "頼みの文"];
+    assert_eq!(the_only_thread(service), posts);
+    post_again(service, &id, &track, &posts);
+}
+
 #[test]
 fn a_half_done_turn_waits_out_the_night() {
     let h = harness();
