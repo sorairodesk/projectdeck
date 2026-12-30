@@ -1877,6 +1877,10 @@ async fn manual_dot_writes_do_nothing_without_permission() {
     .await;
     unchanged().await;
 
+    // 前の会話が送信を待っているだけなら、改めて頼んだ開始は許可できる（動いている作業には重ねない、#2194）。
+    move_session(&h, &session, SessionState::Idle).await;
+    h.clock.0.fetch_add(60, Ordering::SeqCst);
+
     // 改めて頼んで許可すると、行われる。同じ鍵の再送では2回行わない。
     for (index, (name, arguments)) in requests.iter().enumerate() {
         let reply = written(&app, name, arguments.clone()).await;
@@ -1901,6 +1905,120 @@ async fn manual_dot_writes_do_nothing_without_permission() {
         dot_provenance(&h, &made.track.id.0).await.created_by,
         TrackActor::Dot(CoordinatorId("project-p".into()))
     );
+}
+
+/// 本物の CLI の出来事の代わりに、会話の状態だけを変える。始めた時刻は残す。
+async fn move_session(h: &Harness, id: &str, state: SessionState) {
+    let sessions = h.state().await.sessions;
+    let mut moved = sessions.into_iter().find(|s| s.id.0 == id).unwrap();
+    moved.state = state;
+    h.emit(vec![DeckEvent::SessionUpdated(moved)]);
+}
+
+/// 開始の承認だけが「手動」の dot。
+async fn manual_starts() -> (Harness, Router) {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Manual, "m").await;
+    (h, app)
+}
+
+async fn start_args(h: &Harness, issue: u32, prompt: &str) -> serde_json::Value {
+    let track = card_of(&h.state().await, issue).track.id.0;
+    serde_json::json!({ "track": track, "prompt": prompt })
+}
+
+async fn ask_start(
+    h: &Harness,
+    app: &Router,
+    issue: u32,
+    prompt: &str,
+) -> (AttentionId, serde_json::Value) {
+    let args = start_args(h, issue, prompt).await;
+    let reply = written(app, "start_track_session", args).await;
+    assert_eq!(reply["status"], "awaiting_approval", "{reply}");
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    (id, reply)
+}
+
+fn start_prompts(h: &Harness) -> Vec<String> {
+    let calls = h.runtime.calls().into_iter();
+    calls
+        .filter_map(|call| match call {
+            RuntimeCall::Start(spec) => spec.prompt,
+            _ => None,
+        })
+        .filter(|prompt| prompt.contains("指示"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_start_asked_again_replaces_the_open_approval() {
+    let (h, app) = manual_starts().await;
+    let (old, _) = ask_start(&h, &app, 1, "古い指示").await;
+    let (other, _) = ask_start(&h, &app, 2, "別の作業の指示").await;
+    let (new, reply) = ask_start(&h, &app, 1, "新しい指示").await;
+    assert_eq!(reply["superseded"], serde_json::json!([old.0]));
+
+    // 開いているのは、別の Track の開始と、新しい頼みだけ。
+    let mut open = open_ids(&h).await;
+    open.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut kept = vec![other, new.clone()];
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(open, kept);
+    let closed = closed_item(&h, &old).await;
+    assert_eq!(closed.resolution, Some(AttentionResolution::Superseded));
+    let summary = closed.display.and_then(|d| d.answer_summary).unwrap();
+    assert!(summary.contains("出し直した"), "{summary}");
+
+    // 古い承認を許可しても、古い指示では始まらない。
+    error(
+        answer(&h, &old, allow(), "old").await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(start_prompts(&h).is_empty());
+    let _: AttentionItem = read(answer(&h, &new, allow(), "new").await).await;
+    let started = start_prompts(&h);
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert!(started[0].starts_with("新しい指示"), "{started:?}");
+}
+
+#[tokio::test]
+async fn a_start_that_passes_without_approval_closes_the_older_approval() {
+    let (h, app) = manual_starts().await;
+    let (old, _) = ask_start(&h, &app, 1, "古い指示").await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "a").await;
+    let args = start_args(&h, 1, "新しい指示").await;
+    let started = written(&app, "start_track_session", args).await;
+    assert_eq!(started["status"], "done", "{started}");
+    let closed = closed_item(&h, &old).await;
+    assert_eq!(closed.resolution, Some(AttentionResolution::Superseded));
+}
+
+#[tokio::test]
+async fn an_allowed_start_is_not_run_beside_the_same_work_already_at_work() {
+    let (h, app) = manual_starts().await;
+    let (id, _) = ask_start(&h, &app, 1, "bot の指示").await;
+    // 承認を待つ間に、利用者が同じ作業を始める。
+    let works = h.state().await.works;
+    let work = works.into_iter().find(|w| w.work.issue.0 == 1).unwrap();
+    let request = StartSessionRequest {
+        role: SessionRole::Work,
+        target: BindingTarget::Work(work.work),
+        prompt: Some("利用者が始める".into()),
+        model: None,
+        effort: None,
+        provider: None,
+        idempotency_key: key("by-user"),
+    };
+    let response: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    let session = response.session.id.0;
+    for (state, k) in [(SessionState::Working, "w"), (SessionState::Idle, "i")] {
+        move_session(&h, &session, state).await;
+        error(answer(&h, &id, allow(), k).await, ApiErrorKind::Conflict).await;
+    }
+    assert!(start_prompts(&h).iter().all(|p| !p.contains("bot の指示")));
+    assert_eq!(open_ids(&h).await, [id]);
 }
 
 #[tokio::test]
