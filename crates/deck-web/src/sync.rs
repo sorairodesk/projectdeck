@@ -243,7 +243,7 @@ fn note_clock(shared: Shared, snapshot: &StateSnapshot) {
 }
 
 /// 印が立っていれば、全体を取り直す。計算した欄は出来事で届かないためである。
-/// 手元より古い版の応答は捨てて、次の回に取り直す。
+/// 手元より古い版の応答と、つながっていない間の応答は捨てて、次の回に取り直す。
 async fn refetch_cards(shared: Shared, outdated: Rc<Cell<bool>>, stash: Rc<RefCell<Stash>>) {
     loop {
         let saver = shared.mode.get_untracked().mode.is_saver();
@@ -257,7 +257,8 @@ async fn refetch_cards(shared: Shared, outdated: Rc<Cell<bool>>, stash: Rc<RefCe
                 let current = shared
                     .snapshot
                     .with_untracked(|s| s.as_ref().map(|s| s.rev));
-                if current.is_some_and(|rev| fetched.rev >= rev) {
+                let connection = shared.connection.get_untracked();
+                if reconnect::take_fetched(&connection, current, fetched.rev) {
                     stash.borrow_mut().restart(text, fetched.rev);
                     shared.snapshot.set(Some(fetched));
                 } else {

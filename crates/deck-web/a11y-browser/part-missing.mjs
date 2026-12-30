@@ -50,7 +50,7 @@ async function main() {
   const base = `http://127.0.0.1:${line.port}`;
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
-  /// 画面を開く。`block` は、分けたファイルの読み込みの失敗のさせ方（"404" か "cut"。`null` なら読める）。
+  /// 画面を開く。`block` は、分けたファイルの読み込みの失敗のさせ方（"404" か "cut"。"hang" は返事をしない。`null` なら読める）。
   /// `before` は、開く前にページへすること。
   async function open(route, { block = null, theme = "dark", mobile = false, width = 1280, touch = mobile, before } = {}) {
     const context = await browser.newContext({
@@ -69,6 +69,7 @@ async function main() {
     await page.route(PARTS, (at) => {
       if (!now.block) return at.continue();
       now.failed += 1;
+      if (now.block === "hang") return undefined;
       return now.block === "404" ? at.fulfill({ status: 404, body: "" }) : at.abort("connectionreset");
     });
     if (before) await before(page);
@@ -286,6 +287,57 @@ async function main() {
       await at.page.keyboard.press("Escape");
       await panel.waitFor({ state: "detached" });
       await finish(at);
+    },
+    async "読み込み中の bot の一時停止の欄は、スマホの幅で閉じられる"() {
+      const at = await open("#/", { block: "hang", mobile: true });
+      const button = at.page.locator('[data-ui="bot-control-button"]');
+      const panel = at.page.getByRole("dialog", { name: "bot の一時停止" });
+      await button.tap();
+      await panel.getByText("読み込み中…").waitFor();
+      await panel.getByRole("button", { name: "閉じる" }).tap();
+      await panel.waitFor({ state: "detached" });
+      assert.equal(await button.evaluate((element) => document.activeElement === element), true, "焦点がボタンに戻らない");
+      await finish(at);
+    },
+    async "読めない bot の一時停止の欄は、後ろのキーを止める枠で、焦点が外れても Esc で閉じる"() {
+      const at = await open("#/", { block: "404" });
+      await at.page.locator('[data-ui="bot-control-button"]').click();
+      const panel = at.page.getByRole("dialog", { name: "bot の一時停止" });
+      await told(panel.locator('[data-ui="part-missing"]'));
+      await at.page.evaluate(() => document.activeElement?.blur());
+      await at.page.keyboard.press("Escape");
+      await panel.waitFor({ state: "detached" });
+      await finish(at);
+    },
+    async "要素を選ぶ部品がつながり直して読めても、焦点はページの先頭へ戻らない"() {
+      const at = await open("#/", { block: "404" });
+      await at.page.waitForTimeout(2_000);
+      await at.page.keyboard.press("Alt+Shift+KeyP");
+      const notice = missing(at, ".up-missing");
+      await told(notice);
+      await again(notice).focus();
+      at.now.block = null;
+      line.cut();
+      await at.page.locator(".top .link-state.offline").waitFor();
+      line.join();
+      await notice.waitFor({ state: "detached" });
+      assert.equal(await at.page.evaluate(() => document.activeElement?.closest(".up-missing") != null), true, "焦点が知らせのあった所にない");
+      await finish(at);
+    },
+    async "左の欄のある狭い画面でも、読めない知らせは幅がある"() {
+      for (const width of [760, 850]) {
+        const at = await home({ width });
+        at.now.block = "404";
+        await go(at, `#/projects/${PROJECT}/threads`);
+        await told(missing(at, "main"));
+        await clear(at);
+        const found = await missing(at, "main").evaluate((element) => ({
+          notice: element.getBoundingClientRect().width,
+          main: element.parentElement.clientWidth,
+        }));
+        assert.ok(found.notice > found.main * 0.8, `幅 ${width}px で知らせが ${found.notice}px（本文は ${found.main}px）`);
+        await finish(at);
+      }
     },
     async "切れている間に初めて開いた画面は、つながり直すと押さなくても出る"() {
       const res = await fetch(new URL(`/v2/projects/${PROJECT}/threads`, api), {

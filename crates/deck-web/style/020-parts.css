@@ -148,6 +148,12 @@ main > .part-missing { margin-right: var(--tools-room, var(--width-tools)); }
 @media (max-width: 759px) {
   main > .part-missing { margin-top: calc(var(--size-touch) + var(--space-4)); margin-right: 0; }
 }
+/* 左の欄のあるスマホより少し広い画面も、道具の左に残る幅では細いので、道具の下から幅いっぱいに置く（#2372）。
+   上の知らせがあるときは、その下に続けて置く */
+@media (min-width: 760px) and (max-width: 959px) {
+  main > .part-missing { margin-top: var(--below-tools); margin-right: 0; }
+  main > .notice ~ .part-missing { margin-top: 0; }
+}
 /* 要素を選ぶ部品の知らせ。下へ送った所で押しても見えるように、上に貼り付ける */
 .up-missing { position: sticky; top: 0; z-index: 6; }
 .up-missing > .part-missing { padding: var(--space-5) var(--space-6); background: var(--surface-page); }
