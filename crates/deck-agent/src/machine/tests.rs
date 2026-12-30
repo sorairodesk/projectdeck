@@ -1407,3 +1407,23 @@ fn ordinary_lines_give_no_limit_and_allowed_ones_say_so() {
     assert_eq!(limits.len(), 1);
     assert_eq!(limits[0].signal, LimitSignal::Allowed);
 }
+
+/// `assistant` の行の出力の数は途中の値なので、`message_delta` の確定した数で数え直す。
+#[test]
+fn the_context_size_takes_the_final_output_count() {
+    let mut machine = machine();
+    feed(
+        &mut machine,
+        json!({ "type": "assistant", "message": { "role": "assistant", "content": [],
+            "usage": { "input_tokens": 1, "cache_read_input_tokens": 20,
+                       "cache_creation_input_tokens": 300, "output_tokens": 1 } } }),
+    );
+    let delta = |parent: Option<&str>, output: i64| {
+        json!({ "type": "stream_event", "parent_tool_use_id": parent,
+            "event": { "type": "message_delta", "usage": { "output_tokens": output } } })
+    };
+    // サブエージェントの返事の数は入れない。
+    feed(&mut machine, delta(Some("toolu_sub"), 9000));
+    let out = feed(&mut machine, delta(None, 4000));
+    assert_eq!(session_of(&out).context_tokens, Some(4321));
+}

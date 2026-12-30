@@ -132,6 +132,9 @@ pub(crate) struct Machine {
     /// `result` の `total_cost_usd` は累計（再開先と fork 先には元の分も入る）なので、差分を取る。
     /// 元の累計が分からないあいだは `None`。
     cost_seen: Option<f64>,
+    /// 出力中の返事の、入力の側のトークン（キャッシュを含む）。`assistant` の行の出力の数は途中の値なので、
+    /// `message_delta` の確定した数と足し直す。
+    reply_input: Option<i64>,
     /// 最後に `SessionUpdated` で出した値。
     emitted: Option<AgentSession>,
     exited: Option<Option<i32>>,
@@ -229,6 +232,7 @@ impl Machine {
             kills: None,
             stops: Vec::new(),
             turn_ended: None,
+            reply_input: None,
             cost_seen: match (&spec.start, &spec.prior_usage) {
                 (_, Some(prior)) => Some(prior.cost_usd),
                 (StartFrom::New, None) => Some(0.0),
@@ -1003,6 +1007,14 @@ impl Machine {
             return;
         }
         self.trace_stream(&value["event"], now, out);
+        let event = &value["event"];
+        if str_of(event, "type") == Some("message_delta")
+            && event["usage"]["output_tokens"].is_i64()
+            && let Some(input) = self.reply_input.take()
+        {
+            let total = input + count(&event["usage"], "output_tokens");
+            self.session.context_tokens = Some(clamp_u32(total));
+        }
         let delta = &value["event"]["delta"];
         if str_of(delta, "type") == Some("text_delta")
             && let Some(text) = str_of(delta, "text")
@@ -1022,16 +1034,16 @@ impl Machine {
         if parent_tool.is_none()
             && let Some(usage) = message.get("usage")
         {
-            let total = [
+            let input = [
                 "input_tokens",
                 "cache_read_input_tokens",
                 "cache_creation_input_tokens",
-                "output_tokens",
             ]
             .iter()
             .map(|key| count(usage, key))
-            .sum();
-            self.session.context_tokens = Some(clamp_u32(total));
+            .sum::<i64>();
+            self.reply_input = Some(input);
+            self.session.context_tokens = Some(clamp_u32(input + count(usage, "output_tokens")));
         }
         let uuid = str_of(value, "uuid").map(String::from);
         let mut blocks = Vec::new();
