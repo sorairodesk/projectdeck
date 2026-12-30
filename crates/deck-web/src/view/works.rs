@@ -880,7 +880,7 @@ fn TrackCardView(
     let body = part(
         card,
         |c| c.issue.as_ref().map(|i| (i.href.clone(), i.external)),
-        move |issue: Option<(String, bool)>| match issue {
+        move |issue: IssueLink| match issue {
             Some((href, external)) => entry_link(href, external, "work-body", face.into_any()),
             None => view! { <div class="work-body">{face}</div> }.into_any(),
         },
@@ -904,11 +904,7 @@ fn TrackCardView(
         {
             let project = project.clone();
             let id = id.clone();
-            move |(issue, pr, hrefs): (
-                Option<(String, bool)>,
-                Option<(String, String)>,
-                [Option<String>; 4],
-            )| { entry_row(&project, &id, column, issue, pr, hrefs) }
+            move |targets: EntryTargets| entry_row(&project, &id, column, targets)
         },
     );
     view! {
@@ -1007,14 +1003,17 @@ fn TrackCardView(
     }
 }
 
-/// カードの下の入口の並び。`hrefs` は Agent の会話、チャット、アプリ、ターミナルの行き先。
+/// Issue を開く先と、画面の外（新しいタブ）で開くか。
+type IssueLink = Option<(String, bool)>;
+/// 下の入口の行き先：Issue、PR（URL と札の文言）、Agent の会話・チャット・アプリ・ターミナル。
+type EntryTargets = (IssueLink, Option<(String, String)>, [Option<String>; 4]);
+
+/// カードの下の入口の並び。
 fn entry_row(
     project: &str,
     track: &str,
     column: Column,
-    issue: Option<(String, bool)>,
-    pr: Option<(String, String)>,
-    hrefs: [Option<String>; 4],
+    (issue, pr, hrefs): EntryTargets,
 ) -> AnyView {
     let issue_entry = match issue {
         Some((href, external)) => entry_link(
