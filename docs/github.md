@@ -123,7 +123,7 @@ develop 向けの PR では、変えた crate と、それに依存する crate 
 
 - **組み立てと実行の違い：** 絞るのは、走らせる試験と、ドキュメント・WASM などの job です。`clippy` と `unit-tests` の組み立ては、いつも全部の crate を渡します（下の「変えた crate だけを組み直す」）。
 - **範囲の決め方：** 変えたファイルから crate を決め、`cargo metadata` の依存を逆にたどります。文書や Swift だけの PR では、Rust の job を回しません。`format` の中の整形・区画の表・リンク・スクリプトの試験は、いつも回します。
-- **全部を回す変更：** `Cargo.toml`・`Cargo.lock`・ツールチェーン・`.cargo/`・`.config/`・`.github/workflows/`・`.github/actions/`・このスクリプト・`target_mtime.py`・`named_tests.py`。どこに関わるか分からないファイルと、差を読めないときも全部です。
+- **全部を回す変更：** `Cargo.toml`・`Cargo.lock`・ツールチェーン・`.cargo/`・`.config/`・`.github/workflows/`・`.github/actions/`・このスクリプト・`target_mtime.py`・`named_tests.py`・`fetch_claude.py`。どこに関わるか分からないファイルと、差を読めないときも全部です。
 - **crate の外を読む試験：** `docs/lanes.md` や `schema/api/` のように、試験が crate の外のファイルを読むときは、`ci_scope.py` の `READERS` に「ファイル → 読む crate」を書きます。書き忘れると、`docs/lanes.md` のように `/` を含む道のりが文字列にそのまま出ていれば、`test_ci_scope.py` が落ちます。名前を組み立てる書き方、根の直下のファイル、`crates/` から書いたほかの crate の中は見つけられないことがあるので、`include_str!("../../…")` のように書きます。見逃しても、develop に入ったあとの全部の検査で見つかります。
 - **必須のチェック：** `format` と `test` はいつも結果を出します。`test` は、範囲を決める job が通り、「回す」と決めた job が全部通り、飛んだのが「関わらない」と決めた job だけのときに通ります。何をなぜ飛ばしたかは、実行の要約に出ます。
 - **名前で絞った試験：** `cargo test` は、当たる試験が0件でも成功で終わります。ワークフローで名前を付けて絞るときは `named_tests.py` を通し、0件なら落とします（#1228。通していないと `test_named_tests.py` が落ちます）。
@@ -141,6 +141,15 @@ develop 向けの PR では、変えた crate と、それに依存する crate 
 - **試験の道具：** cargo-nextest を使います。試験を1つずつ別のプロセスで、crate をまたいで並べて走らせます。nextest が走らせない文書の中の試験は、`cargo test --doc` で別に回します。手元では今までどおり `cargo test` で回せます。
 - **使い回しを疑うとき：** `coverage`（develop で毎回）は自分たちの crate を最初から組み立てて同じ試験を回します。`unit-tests` だけが通り `coverage` が落ちるなら、`build-cache/action.yml` の鍵の `build-v1` を上げて、保存を作り直します。`clippy` には比べる job がないので、疑うときは同じく `build-v1` を上げて結果を見ます。
 - `deck-api` の型を変えると、下の crate が全部組み直しになります。この場合は速くなりません。
+
+### 実行役の契約試験（`ci.yml` の `contract` の job、#206）
+
+Deck が Claude Code を起動する引数と出力の読み方が、本物の CLI に合うかを確かめます。起動・中断・再開と fork、権限の確認、usage の数え方などを、`crates/deck-agent/tests/contract_claude.rs` で試します。
+
+- **回すとき：** PR では `deck-agent` か、それが依存する crate を変えたときと、全部を回す変更のときです。develop と main に入ったあと、main 向けの PR、定期と手動の実行では、いつも回します。必須の `test` は、この job の結果も見ます。
+- **版：** 取り込むのは `crates/deck-agent/contract/claude-code.json` に固定した版だけです。`.github/scripts/fetch_claude.py` が npm の配布物を読み、ハッシュが違えば展開せずに落ちます。本番の PC で動く CLI の版は変わりません。
+- **使わないもの：** ログイン、本物の API の鍵、本物のモデル。CLI は空の環境で起こし、API の接続先は `127.0.0.1` にします。返事が要る試験では、試験が立てる偽の API が返します。
+- **版を上げる・手元で流す：** 手順と、試験の一覧は [contract/README.md](../crates/deck-agent/contract/README.md) にあります。
 
 ### 独立レビューの差し戻しは再現で示す（`deck-agent/src/review.rs`、#146）
 
