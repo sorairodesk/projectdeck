@@ -138,7 +138,7 @@ fn show(part: Part, make: Box<dyn Fn() -> Loading + Send>) -> AnyView {
                 match view.await {
                     Ok(view) => view,
                     Err(PartMissing) => {
-                        let notice = notice(what, retry, close, seen, frame.is_some());
+                        let notice = notice(what, retry, close, seen, frame.is_some(), false);
                         match frame {
                             Some(frame) => frame(notice),
                             None => notice,
@@ -154,19 +154,24 @@ fn show(part: Part, make: Box<dyn Fn() -> Loading + Send>) -> AnyView {
 
 /// 読めなかったわけと「もう一度」。[`Part`] を使わない所のためのもの。
 pub fn missing(what: &'static str, retry: Callback<()>, close: Callback<()>) -> AnyView {
-    notice(what, retry, Some(close), None, false)
+    notice(what, retry, Some(close), None, false, true)
 }
 
 /// `seen` は、読み始めたときの [`Recovered`]。そのあとつながり直したら、押さなくても1度だけ読み直す。`framed` は、
-/// 枠に入れて出すか。
+/// 枠に入れて出すか。`outside` は、知らせを出し入れするのが呼ぶ側か（呼ぶ側が消すときも、焦点を移す）。
 fn notice(
     what: &'static str,
     retry: Callback<()>,
     close: Option<Callback<()>>,
     seen: Option<u32>,
     framed: bool,
+    outside: bool,
 ) -> AnyView {
     let node = NodeRef::<html::Div>::new();
+    // 呼ぶ側が読み直して取り付けられると、押さなくても知らせが消える（#2372）。消える前に焦点を移す。
+    if outside {
+        on_cleanup(move || keep_focus(node, framed));
+    }
     let retry = move || {
         keep_focus(node, framed);
         retry.run(());
@@ -204,7 +209,7 @@ fn notice(
 /// 知らせの中のボタンに焦点があれば、知らせを消す前に、置いてあった所へ移す（消えると、ページの先頭に戻る）。
 /// 枠は知らせと一緒に消えるので、枠の外へ移す。
 fn keep_focus(node: NodeRef<html::Div>, framed: bool) {
-    let Some(notice) = node.get_untracked() else {
+    let Some(notice) = node.try_get_untracked().flatten() else {
         return;
     };
     let inside = document()

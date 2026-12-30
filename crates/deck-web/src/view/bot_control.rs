@@ -5,12 +5,14 @@
 
 mod parts;
 
+use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast as _;
 
 use crate::bot_control::Control;
 use crate::sync::Shared;
 use crate::view::lazy_part::Part as LazyPart;
+use crate::view::palette::focus_when_shown;
 use crate::view::small::{Show, click_fn, effect, spawn_local};
 
 /// 画面で1つだけ持つ状態。`Root` で作る。
@@ -118,32 +120,69 @@ pub fn BotControlButton() -> impl IntoView {
             </button>
             <Show when=move || open.get()>
                 {LazyPart::new("bot の一時停止の欄")
-                    .loading(|| view! {
-                        <div class="bot-control-panel" aria-busy="true">
+                    .loading(move || view! {
+                        <Waiting state=state busy=true>
                             <p class="weak" role="status">"読み込み中…"</p>
-                        </div>
+                            <div class="actions">
+                                <button type="button" on:click=click_fn(move |_| state.close())>
+                                    "閉じる"
+                                </button>
+                            </div>
+                        </Waiting>
                     })
                     // 欄は、狭い画面では開いたボタンを覆う。中身を読めなくても、閉じられるようにする。
                     .close(Callback::new(move |()| state.close()))
-                    .frame(move |notice| view! {
-                        <div
-                            class="bot-control-panel"
-                            on:keydown=move |ev| {
-                                if ev.key() == "Escape" {
-                                    ev.prevent_default();
-                                    state.close();
-                                }
-                            }
-                        >
-                            {notice}
-                        </div>
-                    }
-                    .into_any())
+                    .frame(move |notice| {
+                        view! { <Waiting state=state busy=false>{notice}</Waiting> }.into_any()
+                    })
                     .show(move || parts::load(state, Part::Panel))}
             </Show>
         </div>
     }
     .into_any()
+}
+
+/// 欄の中身を読めるまでと、読めなかったときの枠。読めた欄（`parts`）と同じく `role="dialog"` にして、後ろの画面の
+/// キー（判断待ちの答えなど）を止め、焦点が欄の外へ戻ったあとも Esc で閉じる（#2372）。
+#[component]
+fn Waiting(state: BotControl, busy: bool, children: Children) -> impl IntoView {
+    let frame = NodeRef::<html::Div>::new();
+    effect(move |_| {
+        if let Some(frame) = frame.get() {
+            focus_when_shown(frame.into());
+        }
+    });
+    let esc = window_event_listener(leptos::ev::keydown, move |ev: web_sys::KeyboardEvent| {
+        if ev.key() == "Escape" && !ev.is_composing() && is_ours(&ev) {
+            ev.prevent_default();
+            state.close();
+        }
+    });
+    on_cleanup(move || esc.remove());
+    view! {
+        <div
+            class="bot-control-panel"
+            role="dialog"
+            aria-label="bot の一時停止"
+            aria-busy=busy.then_some("true")
+            tabindex="-1"
+            node_ref=frame
+        >
+            {children()}
+        </div>
+    }
+}
+
+/// 欄や帯の中で押したキーか、焦点がどこにもないときに押したキーか。
+fn is_ours(event: &web_sys::KeyboardEvent) -> bool {
+    let element: Option<web_sys::Element> = event.target().and_then(|t| t.dyn_into().ok());
+    element.is_none_or(|e| {
+        matches!(&*e.tag_name().to_ascii_lowercase(), "body" | "html")
+            || matches!(
+                e.closest(".bot-control-host, .bot-control-band"),
+                Ok(Some(_))
+            )
+    })
 }
 
 /// 止まっている間と、確かめられない間に、どの画面でも本文の上に出す帯。

@@ -3,6 +3,10 @@
 //! つなぎ直しは諦めない。回数で止めず、待ちは [`MAX_RETRY_MS`] で頭打ちにする。
 //! 画面が前面に戻ったときと回線が戻ったときは、待ちを切り上げてすぐ試す。
 
+use deck_api::Rev;
+
+use crate::base::Connection;
+
 /// 最初のつなぎ直しまでの待ち。
 pub const MIN_RETRY_MS: i32 = 1_000;
 /// つなぎ直しの待ちの上限。
@@ -122,6 +126,14 @@ impl CatchUp {
             threads: std::mem::take(&mut self.threads),
         })
     }
+}
+
+/// 出来事のストリームと別に取った全体の版 `fetched` を、手元（版 `current`）に入れてよいか。
+///
+/// つながっていない間は入れない。開き直すときは手元の版から受けるので、版だけが先に進むと、間の出来事が届かない
+/// （#2372）。手元より古い版も入れない。
+pub fn take_fetched(connection: &Connection, current: Option<Rev>, fetched: Rev) -> bool {
+    matches!(connection, Connection::Online) && current.is_some_and(|rev| fetched >= rev)
 }
 
 #[cfg(test)]
@@ -264,5 +276,17 @@ mod tests {
         assert_eq!(seconds_left(0.0, 4_000.0), 4);
         assert_eq!(seconds_left(0.0, 1.0), 1);
         assert_eq!(seconds_left(5_000.0, 4_000.0), 0);
+    }
+
+    #[test]
+    fn a_fetched_state_is_taken_only_while_connected() {
+        let current = Some(Rev(5));
+        assert!(take_fetched(&Connection::Online, current, Rev(5)));
+        assert!(take_fetched(&Connection::Online, current, Rev(9)));
+        assert!(!take_fetched(&Connection::Online, current, Rev(4)));
+        assert!(!take_fetched(&Connection::Online, None, Rev(9)));
+        let offline = Connection::Offline("つなぎ直している".into());
+        assert!(!take_fetched(&offline, current, Rev(9)));
+        assert!(!take_fetched(&Connection::Connecting, current, Rev(9)));
     }
 }

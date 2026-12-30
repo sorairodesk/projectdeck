@@ -7,9 +7,8 @@
 use deck_api::{BotConfirm, BotControlCommand, BotOperation};
 use leptos::html;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast as _;
 
-use super::{BotControl, Part, focus, pause_icon};
+use super::{BotControl, Part, focus, is_ours, pause_icon};
 use crate::base::Connection;
 use crate::bot_control::{self, Ask, Band, Control, Message, Row, Section, Step};
 use crate::browser;
@@ -186,18 +185,6 @@ impl BotControl {
         // 端末の時計が戻ったら、直後とみなさない。
         (0.0..TWICE_MS).contains(&(browser::now_ms() - self.pressed_at.get_untracked()))
     }
-}
-
-/// 欄や帯の中で押したキーか、焦点がどこにもないときに押したキーか。
-fn is_ours(event: &web_sys::KeyboardEvent) -> bool {
-    let element: Option<web_sys::Element> = event.target().and_then(|t| t.dyn_into().ok());
-    element.is_none_or(|e| {
-        matches!(&*e.tag_name().to_ascii_lowercase(), "body" | "html")
-            || matches!(
-                e.closest(".bot-control-host, .bot-control-band"),
-                Ok(Some(_))
-            )
-    })
 }
 
 /// 画面のどこかに焦点があるか（焦点のあった要素が消えると、`body` に戻る）。
