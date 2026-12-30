@@ -27,7 +27,7 @@ import sys
 from dataclasses import dataclass
 
 # これが変わったら全部を回す。
-ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py", ".github/scripts/target_mtime.py", ".github/scripts/named_tests.py"}
+ALL_FILES = {"Cargo.lock", "clippy.toml", ".clippy.toml", "rust-toolchain", "rust-toolchain.toml", ".github/scripts/ci_scope.py", ".github/scripts/target_mtime.py", ".github/scripts/named_tests.py", ".github/scripts/fetch_claude.py"}
 ALL_PREFIXES = (".cargo/", ".config/", ".github/workflows/", ".github/actions/")
 # crate の外で、crate の試験（かビルド）が読むファイルと、読む crate。
 READERS: dict[str, tuple[str, ...]] = {
@@ -57,6 +57,8 @@ WASM = {"deck-api", "deck-pick", "deck-ui", "deck-web"}
 EXPLANATION = {"deck-store", "deck-service"}
 # 本物の `bwrap` で箱を作る試験（`--ignored` の `real_box`）を持つ crate。
 SANDBOX = {"deck-agent", "deck-box"}
+# 固定した版の本物の実行役との契約試験（`contract_claude`）を持つ crate。
+CONTRACT = {"deck-agent"}
 
 
 @dataclass
@@ -82,6 +84,7 @@ class Scope:
             "explanation": flag(crates & EXPLANATION),
             "wasm": flag(crates & WASM),
             "sandbox": flag(crates & SANDBOX),
+            "contract": flag(crates & CONTRACT),
             "audit": flag(self.audit),
             # ファイルの名前に改行などがあっても、GITHUB_OUTPUT のほかの値を書き換えないようにする。
             "reason": "".join(c if c.isprintable() else "?" for c in self.reason),
@@ -168,7 +171,7 @@ def summary(out: dict[str, str]) -> str:
             "",
             f"- 試験を走らせる crate：{'全部' if out['packages'] == '--workspace' else '、'.join(json.loads(out['crates'])) or 'なし'}",
             f"- Clippy（全部の crate）・テスト・ドキュメント：{said('rust')}",
-            f"- Orca：{said('orca')}、説明パック：{said('explanation')}、WASM：{said('wasm')}、脆弱性：{said('audit')}",
+            f"- Orca：{said('orca')}、説明パック：{said('explanation')}、WASM：{said('wasm')}、実行役の契約：{said('contract')}、脆弱性：{said('audit')}",
         ]
     )
 

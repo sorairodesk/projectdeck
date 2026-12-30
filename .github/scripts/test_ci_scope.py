@@ -79,15 +79,15 @@ class Decide(unittest.TestCase):
     def test_jobs_follow_the_crates(self):
         def jobs(*files):
             out = decide(list(files), BACK).outputs()
-            return [key for key in ("rust", "orca", "explanation", "wasm", "sandbox", "audit") if out[key] == "true"]
+            return [key for key in ("rust", "orca", "explanation", "wasm", "sandbox", "contract", "audit") if out[key] == "true"]
 
         self.assertEqual(jobs("docs/a.md"), [])
         self.assertEqual(jobs("crates/deck-web/src/lib.rs"), ["rust", "wasm"])
-        self.assertEqual(jobs("crates/deck-box/src/lib.rs"), ["rust", "explanation", "sandbox"])
+        self.assertEqual(jobs("crates/deck-box/src/lib.rs"), ["rust", "explanation", "sandbox", "contract"])
         self.assertEqual(jobs("crates/deck-service/src/lib.rs"), ["rust", "explanation"])
         self.assertEqual(jobs("crates/deck-sources/src/lib.rs"), ["rust", "orca", "explanation"])
         self.assertEqual(jobs("crates/deck-cli/src/main.rs"), ["rust"])
-        self.assertEqual(jobs("Cargo.lock"), ["rust", "orca", "explanation", "wasm", "sandbox", "audit"])
+        self.assertEqual(jobs("Cargo.lock"), ["rust", "orca", "explanation", "wasm", "sandbox", "contract", "audit"])
 
     def test_outputs(self):
         out = decide(["crates/deck-pick/src/lib.rs"], BACK).outputs()
@@ -168,7 +168,7 @@ class Wiring(unittest.TestCase):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         job = re.search(r"\n  test:\n(.*?)\n  \w[\w-]*:\n", text, re.S).group(1)
         needs = [n.strip() for n in re.search(r"needs: \[(.*)\]", job).group(1).split(",")]
-        self.assertGreaterEqual(set(needs), {"scope", "clippy", "unit-tests", "orca", "decision-explanation-feature", "sandbox"})
+        self.assertGreaterEqual(set(needs), {"scope", "clippy", "unit-tests", "orca", "decision-explanation-feature", "sandbox", "contract"})
         self.assertIn("if: ${{ always() }}", job)
         self.assertIn("SCOPE: ${{ needs.scope.result }}", job)
         for name in needs[1:]:
