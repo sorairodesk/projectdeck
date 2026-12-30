@@ -257,7 +257,11 @@ impl Service {
     /// 残したあと、dot に節目を知らせる前に呼ぶ（回すものは、失敗として知らせない）。
     ///
     /// 利用者か bot が中断したのとすれ違いに枠切れで終わったターンは、回さず、枠が戻っても続けない（#1797）。中断した
-    /// ときには、まだ止まった記録がなく、`interrupt_session` では決められない。
+    /// ときには、まだ止まった記録がなく、`interrupt_session` では決められない。前の枠切れの記録（枠が戻って続きを頼んだ
+    /// もの）も、ここで外す（#2360）。
+    ///
+    /// 止めた印（`stopped_by_other`）は、次の発言まで残る。そのため、すれ違わずに中断が効いたあとでも、CLI が自分で
+    /// 始めたターンの枠切れは続けない。
     pub(super) fn note_limit_stops(
         &self,
         runtime: &dyn AgentRuntime,
@@ -280,6 +284,8 @@ impl Service {
                     let view = stopped.then(|| runtime.pause_view(&turn.session)).flatten();
                     if view.is_some_and(|view| view.stopped_by_other) {
                         self.cancel_limit_move(&turn.session);
+                        // 下の `note_limit_turn` は、続けないと決めた会話の記録に触らない。
+                        self.drop_limit_stop(&turn.session);
                         self.decline_continuation(runtime, &turn.session, true);
                     } else if !stopped {
                         // 止まった会話が先に進んだ。
