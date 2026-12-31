@@ -1415,7 +1415,8 @@ async fn a_failed_automatic_start_is_one_failure_on_one_badge() {
     h.service.start_ready_tracks().unwrap();
     assert_eq!(count(&h), 1);
     let auto = card_of(&h.state().await, 1).track.auto_start.unwrap();
-    assert!(auto.started.unwrap().error.unwrap().contains("/home/deck"));
+    // 記録にはエラー文が残る（道のりは `api_error` が伏せる）が、札には出さない。
+    assert!(auto.started.unwrap().error.unwrap().contains("fatal: 128"));
     assert_eq!(
         badge(&h).await,
         "自動の開始に失敗 1/3回：merge 先のブランチが GitHub にありません"
