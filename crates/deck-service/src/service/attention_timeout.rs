@@ -811,6 +811,7 @@ impl Service {
                         AttentionAnswer::Choice(ChoiceAnswer {
                             indexes,
                             edits: None,
+                            reason: None,
                         }),
                     );
                 }
@@ -1046,6 +1047,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 
@@ -1138,6 +1140,7 @@ mod tests {
         item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         }));
         item.reversal = Some(ReversalPlan {
             reversibility: Reversibility::Windowed,

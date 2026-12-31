@@ -2710,6 +2710,7 @@ impl Service {
                 by_policy: None,
                 reversal: None,
                 display: None,
+                suggestion: None,
             };
             let mut inner = lock(&self.inner);
             // 頭で確かめてからここまでの間に停止していれば、開かずに次の回へ残す（#773）。
@@ -3001,6 +3002,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 

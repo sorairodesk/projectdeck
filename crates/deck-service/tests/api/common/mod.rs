@@ -510,6 +510,7 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 

@@ -40,7 +40,7 @@ pub fn cases() -> Vec<Case> {
                     status: AttentionStatus::Answered,
                     answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
                         indexes: vec![0],
-                        edits: None,
+                        edits: None, reason: None,
                     })),
                     resolved_at: at(NOW),
                     resolution: Some(AttentionResolution::Expired),
@@ -116,12 +116,25 @@ pub fn cases() -> Vec<Case> {
             AnswerRequest {
                 answer: AttentionAnswer::Choice(ChoiceAnswer {
                     indexes: vec![0],
-                    edits: Some("題は「12月の変更」にする".into()),
+                    edits: Some("題は「12月の変更」にする".into()), reason: None,
                 }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-answer-0005".into()),
                 approval: None,
             },
         ),
+        case(
+            "answer_request_choice_with_reason",
+            AnswerRequest {
+                answer: AttentionAnswer::Choice(ChoiceAnswer {
+                    indexes: vec![1],
+                    edits: None,
+                    reason: Some("今の計画と重なるので、まだ付けない".into()),
+                }),
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0007".into()),
+                approval: None,
+            },
+        ),
+        case("attention_item_idea_suggestion", idea_suggestion()),
         case(
             "answer_request_allow_edited",
             AnswerRequest {
@@ -232,6 +245,7 @@ fn group_answer() -> GroupAnswer {
         answer: AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1],
             edits: None,
+            reason: None,
         }),
         sent: vec![AttentionId("dot-ask:project-p:2".into())],
         failed: Vec::new(),
@@ -257,6 +271,40 @@ pub fn root_schemas() -> Vec<(String, Value)> {
 }
 
 /// リスクの段階の設定で、Deck が聞かずに許可した権限の確認。
+fn idea_suggestion() -> AttentionItem {
+    AttentionItem {
+        id: AttentionId("att-idea-suggestion".into()),
+        kind: AttentionKind::Decision,
+        status: AttentionStatus::Open,
+        ask: "この Idea に「精査済み」の印を付けるか".into(),
+        options: vec!["精査済みにする".into(), "付けない".into()],
+        multi_select: false,
+        recommended: Some(0),
+        work: None,
+        session: None,
+        permission: None,
+        answer: None,
+        created_at: at(NOW),
+        resolved_at: None,
+        deadline: None,
+        on_timeout: TimeoutDefault::Hold,
+        premise: None,
+        replaces: None,
+        resolution: None,
+        risk: None,
+        high_impact: None,
+        by_policy: None,
+        reversal: None,
+        suggestion: Some(IdeaSuggestion {
+            track: TrackId("tr-idea".into()),
+            confidence: 55,
+            recommend: IdeaRecommendation::Adopt,
+            rationale_markdown: "朝の確認が短くなる。手間は中。".into(),
+        }),
+        display: None,
+    }
+}
+
 fn auto_approved() -> AttentionItem {
     let mut item = permission_attention();
     item.id = AttentionId("att-3".into());

@@ -339,6 +339,7 @@ fn overnight_answer(
             AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0],
                 edits: None,
+                reason: None,
             })
         });
     }
@@ -361,6 +362,7 @@ fn overnight_answer(
             AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![recommended],
                 edits: None,
+                reason: None,
             })
         });
     }
@@ -544,6 +546,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 

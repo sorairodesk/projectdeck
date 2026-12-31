@@ -41,6 +41,7 @@ fn choice(indexes: Vec<u32>) -> AttentionAnswer {
     AttentionAnswer::Choice(ChoiceAnswer {
         indexes,
         edits: None,
+        reason: None,
     })
 }
 

@@ -403,6 +403,7 @@ impl AnswerArgs {
             AnswerAction::Choose => AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: chosen(&self.choices, &shown.options)?,
                 edits: self.edits.as_deref().map(plain).transpose()?,
+                reason: None,
             }),
             AnswerAction::Text if text.is_empty() => return Err(invalid("text に答えを書く")),
             AnswerAction::Text => AttentionAnswer::Text(TextAnswer { text: text.into() }),

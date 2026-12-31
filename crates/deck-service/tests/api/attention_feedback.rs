@@ -34,6 +34,7 @@ fn choose() -> AttentionAnswer {
     AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     })
 }
 

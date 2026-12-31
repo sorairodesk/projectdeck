@@ -109,6 +109,10 @@ pub struct IdeaJudgment {
     /// 判定したモデル。読めなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// 確度（0〜100、AI の自己申告）。目安であって、権限の境界ではない。自動で進めるのは「精査済み」の印
+    /// （[`crate::CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない判定は省き、自動で進めない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
 }
 
 impl IdeaJudgment {
@@ -185,6 +189,15 @@ pub struct IdeaJudgmentList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_judgment_without_confidence_still_reads() {
+        let judgment: IdeaJudgment = serde_json::from_value(serde_json::json!({
+            "verdict": "adopt", "reason": "理由", "at": "2026-12-01T08:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(judgment.confidence, None);
+    }
 
     #[test]
     fn a_row_without_a_judgment_is_written_short() {

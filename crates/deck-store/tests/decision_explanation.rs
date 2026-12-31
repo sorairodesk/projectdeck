@@ -134,6 +134,7 @@ fn item(id: &str) -> AttentionItem {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 
@@ -148,6 +149,7 @@ fn choose(id: &str, index: u32) -> DeckEvent {
         answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![index],
             edits: None,
+            reason: None,
         })),
         resolved_at: at(10),
         resolution: None,
@@ -1431,6 +1433,7 @@ mod strict {
             answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![index],
                 edits: Some(edits.into()),
+                reason: None,
             })),
             resolved_at: at(10),
             resolution: None,

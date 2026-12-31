@@ -97,6 +97,10 @@ final class ConformanceTests: XCTestCase {
         case "update_idea_request": try roundTrip(UpdateIdeaRequest.self, name)
         case "idea_issue_setting": try roundTrip(IdeaIssueSetting.self, name)
         case "set_idea_issue_setting_request": try roundTrip(SetIdeaIssueSettingRequest.self, name)
+        case "idea_confidence_setting": try roundTrip(IdeaConfidenceSetting.self, name)
+        case "idea_confidence_setting_list": try roundTrip(IdeaConfidenceSettingList.self, name)
+        case "set_idea_confidence_setting_request":
+            try roundTrip(SetIdeaConfidenceSettingRequest.self, name)
         case "add_text_post_request": try roundTrip(AddTextPostRequest.self, name)
         case "create_text_thread_request": try roundTrip(CreateTextThreadRequest.self, name)
         case "new_thread": try roundTrip(NewThread.self, name)

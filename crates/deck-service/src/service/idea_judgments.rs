@@ -593,6 +593,7 @@ impl Service {
                         options: answer.options.iter().map(|o| plain(o)).collect(),
                         at,
                         model: reply.model.clone(),
+                        confidence: None,
                     },
                     fingerprint: ready.fingerprint.clone(),
                     base: ready.base.clone(),

@@ -546,6 +546,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         };
         assert!(!interrupts(&item));
         item.deadline = Some(at("2026-12-14T01:00:00Z"));

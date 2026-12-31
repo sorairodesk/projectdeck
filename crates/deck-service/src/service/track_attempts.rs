@@ -1037,6 +1037,7 @@ impl Service {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         };
         // 停止中と保護中は開かない。記録に ID を書かないので、解けたあとの回が開く。
         match self.bot_open_attention(repo, item, |_| Ok(true))? {

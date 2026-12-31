@@ -86,6 +86,7 @@ async fn scopes_hold_calls_outside_and_an_answer_widens_them() {
         answer: AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1],
             edits: None,
+            reason: None,
         }),
         idempotency_key: key("widen"),
         approval: None,

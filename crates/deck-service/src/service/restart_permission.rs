@@ -106,6 +106,7 @@ pub(super) fn reissued(old: &AttentionItem, now: Timestamp) -> AttentionItem {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 
@@ -503,6 +504,7 @@ mod tests {
                 by_policy: None,
                 reversal: None,
                 display: None,
+                suggestion: None,
             },
             Timestamp::from_unix_secs(10).unwrap(),
         )
@@ -527,6 +529,7 @@ mod tests {
             Some(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes,
                 edits: None,
+                reason: None,
             }))
         };
         assert!(resume_chosen(choice(vec![0]).as_ref()));

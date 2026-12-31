@@ -232,6 +232,7 @@ mod tests {
                     by: Some("muse".into()),
                     at: at(1),
                     url: "https://github.com/o/r/issues/12#c".into(),
+                    confidence: None,
                 }),
                 hold: None,
             }),
@@ -323,6 +324,8 @@ mod tests {
         idea.display.idea = Some(CardIdea {
             recommend: None,
             held_until: Some(at(500)),
+            confidence: None,
+            vetted: false,
         });
         let mut todo = idea.clone();
         todo.track.id = id("b");

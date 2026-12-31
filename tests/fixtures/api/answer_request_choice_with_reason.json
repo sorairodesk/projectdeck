@@ -1,0 +1,12 @@
+{
+  "answer": {
+    "data": {
+      "indexes": [
+        1
+      ],
+      "reason": "今の計画と重なるので、まだ付けない"
+    },
+    "kind": "choice"
+  },
+  "idempotency_key": "9b2d6c1e-answer-0007"
+}

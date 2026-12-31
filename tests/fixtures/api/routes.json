@@ -216,6 +216,16 @@
   },
   {
     "method": "GET",
+    "name": "get_idea_confidence_settings",
+    "path": "/v2/idea-confidence-settings"
+  },
+  {
+    "method": "POST",
+    "name": "set_idea_confidence_setting",
+    "path": "/v2/idea-confidence-settings"
+  },
+  {
+    "method": "GET",
     "name": "get_agent_defaults",
     "path": "/v2/agent-defaults"
   },

@@ -896,6 +896,8 @@ async fn ideas_are_held_until_a_date_or_declined_with_a_comment() {
         Some(CardIdea {
             recommend: None,
             held_until: Some(until),
+            confidence: None,
+            vetted: false,
         })
     );
     // 同じ鍵の再送は書き直さない。

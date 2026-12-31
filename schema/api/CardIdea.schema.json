@@ -19,6 +19,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "看板のカードに出す Idea の精査と保留（[`crate::CardDisplay::idea`]）。サービスが表示の時点で決める。",
   "properties": {
+    "confidence": {
+      "description": "いちばん新しい精査の確度（[`IdeaReview::confidence`]）。確度がなければ省く。権限の境界ではない。",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "held_until": {
       "anyOf": [
         {
@@ -40,6 +50,10 @@
         }
       ],
       "description": "いちばん新しい精査の勧め。精査がなければ省く。"
+    },
+    "vetted": {
+      "description": "精査済みの印。確度が企画のしきい値（[`crate::IdeaConfidenceSetting`]）以上のときに付ける。確度か\nしきい値がなければ付けない。看板の列は増やさない。自動で進めるのはこの印までで、採用（Idea → Todo）は\n利用者だけが決める。確度は目安で、この印を権限の判断に使わない。",
+      "type": "boolean"
     }
   },
   "title": "CardIdea",
