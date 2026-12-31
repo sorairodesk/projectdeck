@@ -54,6 +54,9 @@ lane_routes! {
         /// `?to=`（[`crate::CheckpointDiffQuery`]）→ [`crate::CheckpointDiff`]。チェックポイントから、
         /// `to` のチェックポイントか今の worktree までの変更。まだ対応していないので、今は `conflict` を返す。
         GetCheckpointDiff = (Get, "/v2/sessions/{session}/checkpoints/{checkpoint}/diff", "get_checkpoint_diff"),
+        /// → [`crate::SessionSkillList`]。入力欄の「/」で出す技能の一覧（`skills.rs` の先頭の説明）。
+        /// まだ仮で、ある会話には常に `not_yet` を返す。
+        GetSessionSkills = (Get, "/v2/sessions/{session}/skills", "get_session_skills"),
         /// [`crate::BindingRequest`] → [`crate::WorkBinding`]。既存のセッション（観測しているだけのものも）を
         /// 企画・作業に紐づける。
         AddBinding = (Post, "/v2/bindings", "add_binding"),
