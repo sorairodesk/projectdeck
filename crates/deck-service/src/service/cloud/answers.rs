@@ -748,7 +748,7 @@ impl Service {
             }
             .into();
         }
-        if let Some(caution) = caution(item) {
+        if let Some(caution) = caution(item, &look.state) {
             row["caution"] = caution.into();
         }
         if is_notice(&item.id) {

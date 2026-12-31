@@ -1641,19 +1641,59 @@ fn bash(id: &str, session: &SessionId, input: Value, risk: RiskTier) -> Attentio
     item
 }
 
-const DRAFT_PR: &str =
-    "gh pr create --draft --base develop --title 'feat: x' --body \"Refs #1\n\n本文\"";
+/// `work_ref(1)` のリポジトリに、Deck が `feature/x` を記録した作業のセッション。
+struct Own {
+    session: SessionId,
+    repo: String,
+    _worktree: tempfile::TempDir,
+}
+
+impl Own {
+    async fn start(g: &Gateway) -> Self {
+        let links = vec![TrackItem::Issue(item(7))];
+        let track: Track = read(g.h.post("/v2/tracks", &new_track("PR", links, "t")).await).await;
+        let mut request = start_request(SessionRole::Work, "k");
+        request.target = BindingTarget::Track(track.id);
+        let started: SessionResponse = read(g.h.post("/v2/sessions", &request).await).await;
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        std::fs::write(path.join(".git/deck-push-branch"), "feature/x\n").unwrap();
+        let mut session = started.session;
+        session.cwd = Some(path.display().to_string());
+        let id = session.id.clone();
+        g.h.emit(vec![DeckEvent::SessionUpdated(session)]);
+        let repo = item(7).repo().clone();
+        Self {
+            session: id,
+            repo: format!("{}/{}", repo.owner, repo.name),
+            _worktree: worktree,
+        }
+    }
+
+    fn draft_pr(&self, repo: &str, head: &str) -> String {
+        format!(
+            "gh pr create --repo {repo} --head {head} --draft --base develop --title 'feat: x' --body \"Refs #1\n\n本文\""
+        )
+    }
+}
 
 /// 権限の確認で広げるのは、develop 向けの Draft PR の作成を今回だけ。自分のブランチの push は、段階が
 /// 「元に戻せる」になる（`deck-agent` の `risk.rs`）ので、もとから答えられる（#3129）。
 #[tokio::test]
 async fn a_draft_pr_to_develop_is_allowed_once_from_the_gateway() {
     let g = Gateway::new().await;
-    let work = g.h.start(SessionRole::Work, "k").await.session.id;
+    let own = Own::start(&g).await;
     let push = json!({ "command": "git push origin feature/x" });
-    g.open(bash("push", &work, push, RiskTier::ReversibleWrite));
-    let pr = json!({ "command": DRAFT_PR, "description": "Draft PR を作る" });
-    g.open(bash("pr", &work, pr, RiskTier::Irreversible));
+    g.open(bash("push", &own.session, push, RiskTier::ReversibleWrite));
+    let command = own.draft_pr(&own.repo, "feature/x");
+    let pr = json!({ "command": command, "description": "Draft PR を作る" });
+    g.open(bash("pr", &own.session, pr, RiskTier::Irreversible));
     let item = g.read("a-pr").await;
     assert_eq!(item["actions"], json!(["allow", "deny"]), "{item}");
     assert!(item["caution"].as_str().unwrap().contains("Draft PR"));
@@ -1673,28 +1713,36 @@ async fn a_draft_pr_to_develop_is_allowed_once_from_the_gateway() {
 #[tokio::test]
 async fn other_pushes_and_pull_requests_stay_on_the_screen() {
     let g = Gateway::new().await;
-    let work = g.h.start(SessionRole::Work, "k").await.session.id;
+    let own = Own::start(&g).await;
+    // つないだリポジトリもブランチの記録もないセッション。
+    let unknown = g.h.start(SessionRole::Work, "u").await.session.id;
+    let ok = own.draft_pr(&own.repo, "feature/x");
     let command = |command: &str| json!({ "command": command });
     let inputs = [
         command("git push --force origin feature/x"),
         command("git push"),
         command("git push origin develop"),
-        command("gh pr create --base develop --title t --body b"),
-        command("gh pr create --draft --base main --title t --body b"),
-        command(&format!("{DRAFT_PR} && git push -f")),
-        command("gh pr create --draft --base develop --title t --body \"$(cat x)\""),
+        // 作業フォルダによって作る先が変わる形。
+        command("gh pr create --draft --base develop --title t --body b"),
+        command(&own.draft_pr("other/repo", "feature/x")),
+        command(&own.draft_pr(&own.repo, "feature/y")),
+        command(&ok.replace("--draft ", "")),
+        command(&ok.replace("--base develop", "--base main")),
+        command(&format!("{ok} && git push -f")),
+        command(&format!("cd /tmp && {ok}")),
+        command(&ok.replace("'feat: x'", "\"$(cat x)\"")),
         command("gh pr ready 1"),
         command("gh pr merge 1"),
         // 伏せて見せる鍵らしい文字があると、利用者の見ていないものを公開する。
-        command(&format!(
-            "gh pr create --draft --base develop --title t --body 'ghp_{}'",
-            "a1B2".repeat(9)
-        )),
-        json!({ "command": DRAFT_PR, "dangerouslyDisableSandbox": true }),
+        command(&ok.replace("'feat: x'", &format!("'ghp_{}'", "a1B2".repeat(9)))),
+        json!({ "command": ok, "dangerouslyDisableSandbox": true }),
     ];
-    for (n, input) in inputs.into_iter().enumerate() {
+    let mut cases: Vec<(Value, &SessionId)> =
+        inputs.into_iter().map(|i| (i, &own.session)).collect();
+    cases.push((command(&ok), &unknown));
+    for (n, (input, session)) in cases.into_iter().enumerate() {
         let name = n.to_string();
-        g.open(bash(&name, &work, input.clone(), RiskTier::Irreversible));
+        g.open(bash(&name, session, input.clone(), RiskTier::Irreversible));
         let id = format!("a-{name}");
         let item = g.read(&id).await;
         assert_eq!(item["can_answer"], false, "{input}: {item}");
@@ -1781,13 +1829,10 @@ async fn test_ideas_can_be_adopted_or_declined_but_not_recreated() {
 #[tokio::test]
 async fn at_night_the_deck_leaves_the_widened_asks_to_the_user() {
     let g = Gateway::new().await;
-    let work = g.h.start(SessionRole::Work, "k").await.session.id;
-    g.open(bash(
-        "pr",
-        &work,
-        json!({ "command": DRAFT_PR }),
-        RiskTier::Irreversible,
-    ));
+    let own = Own::start(&g).await;
+    let pr = json!({ "command": own.draft_pr(&own.repo, "feature/x") });
+    g.open(bash("pr", &own.session, pr, RiskTier::Irreversible));
+    assert_eq!(g.read("a-pr").await["can_answer"], true);
     let mut ideas = attention("test-ideas:o:r:1", AttentionKind::Decision);
     ideas.options = vec!["Track にする".into(), "足さない".into()];
     ideas.recommended = Some(0);

@@ -127,7 +127,7 @@ pub(in crate::service) fn refusal(
         return match (&item.session, item.risk) {
             (Some(_), Some(RiskTier::Read | RiskTier::ReversibleWrite)) => None,
             (Some(_), Some(RiskTier::Irreversible))
-                if by == By::Gateway && is_draft_pr_to_develop(item) =>
+                if by == By::Gateway && is_draft_pr_to_develop(item, state) =>
             {
                 None
             }
@@ -184,7 +184,7 @@ fn is_test_ideas(id: &AttentionId) -> bool {
 }
 
 /// 窓口に返す注意。費用や公開にかかわる問いは、選択肢ごとの影響と戻し方を書く。
-pub(super) fn caution(item: &AttentionItem) -> Option<&'static str> {
+pub(super) fn caution(item: &AttentionItem, state: &StoredState) -> Option<&'static str> {
     if budget_policy::is_budget_ask(&item.id) {
         return Some(
             "費用にかかわる。「止めたままにする」は何も変えない。「今回の1回だけ始める」と「24時間外す」は、予算の決まりを超えて作業を始め、費用が増える。答えは budget-overrides.json に残り、該当の行を消せば、そのあとの開始からは戻る（使った費用は戻らない）。",
@@ -195,7 +195,7 @@ pub(super) fn caution(item: &AttentionItem) -> Option<&'static str> {
             "公開にかかわる。「Track にする」は、案を書いた Issue を GitHub に立て（公開のリポジトリなら誰でも読める）、Track を Todo に置くので、作業が始まると費用（使用量）がかかる。戻すには Issue を閉じて Track をしまう（書いた Issue の通知は戻らない）。「足さない」は何も作らない。",
         );
     }
-    if is_draft_pr_to_develop(item) {
+    if is_draft_pr_to_develop(item, state) {
         return Some(
             "公開にかかわる。allow は今回の1回だけ、題と本文を GitHub に書いて develop 向けの Draft PR を作る（公開のリポジトリなら誰でも読める）。戻すには PR を閉じる（通知と本文の記録は残る）。deny は何も作らない。",
         );
