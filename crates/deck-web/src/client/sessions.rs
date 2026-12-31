@@ -1,9 +1,9 @@
 use deck_api::{
     AgentList, AttachmentId, AttachmentRef, BindingRequest, BlockBody, BlockId, ChatPage,
-    Checkpoint, CheckpointList, CreateCheckpointRequest, Detail, IdempotencyKey, MessagePage,
-    RestoreCheckpointOutcome, RestoreCheckpointRequest, SESSIONS_SCREEN, SendOutcome, SendRequest,
-    SessionDiff, SessionId, SessionResponse, SessionRoute, SpanQuery, StartSessionRequest,
-    TraceList, WorkBinding, trace_paths,
+    Checkpoint, CheckpointDiff, CheckpointList, CreateCheckpointRequest, Detail, IdempotencyKey,
+    MessagePage, RestoreCheckpointOutcome, RestoreCheckpointRequest, SESSIONS_SCREEN, SendOutcome,
+    SendRequest, SessionDiff, SessionId, SessionResponse, SessionRoute, SpanQuery,
+    StartSessionRequest, TraceList, WorkBinding, trace_paths,
 };
 
 use super::{
@@ -190,6 +190,23 @@ pub async fn fetch_checkpoints(session: &SessionId) -> Result<CheckpointList, Cl
         CHECKPOINT_TIMEOUT_MS,
     )
     .await
+}
+
+/// チェックポイントから、`to` のチェックポイントか今の worktree までの変更
+/// （`GET /v2/sessions/{session}/checkpoints/{n}/diff`）。
+pub async fn fetch_checkpoint_diff(
+    session: &SessionId,
+    from: u32,
+    to: Option<u32>,
+) -> Result<CheckpointDiff, ClientError> {
+    let mut path = route::api_path(
+        SessionRoute::GetCheckpointDiff,
+        &[&session.0, &from.to_string()],
+    );
+    if let Some(to) = to {
+        path.push_str(&format!("?to={to}"));
+    }
+    json_call_within("GET", &path, None, CHECKPOINT_TIMEOUT_MS).await
 }
 
 /// 今の worktree を残す（`POST /v2/sessions/{session}/checkpoints`）。
