@@ -14,12 +14,13 @@ use std::sync::{Mutex, RwLock};
 use deck_api::{CloneProjectRequest, ProjectClone, ProjectCloneState};
 use deck_sources::{Exclusions, GhAccounts, ProjectConfig};
 
+use super::sessions::StartRefusal;
 use super::*;
-use crate::WorkHint;
 use crate::clones::{CloneState, CloneTarget, Clones, aim_prs, targets};
 use crate::coordinator::coordinator_id;
 use crate::project_registry::{Saved, same_repo};
 use crate::workspace::Workspaces;
+use crate::{WorkHint, WorkdirError};
 
 /// 用意している途中の断りの頭。待てば始められるので、順番待ちはやめない（`start_gate.rs`）。
 const PREPARING: &str = "手元の clone を用意している途中なので、まだ作業を始められない";
@@ -140,7 +141,7 @@ impl DeckClones {
         role: SessionRole,
         target: &BindingTarget,
         hint: WorkHint<'_>,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, WorkdirError> {
         let folder = self.workspaces(base).resolve(role, target, hint)?;
         if role == SessionRole::Work
             && let BindingTarget::Work(work) = target
@@ -295,22 +296,29 @@ impl Service {
 
     /// 画面から足した企画の作業なら、サービスの PC に clone があるかを見る。どの端末で動かすかを決める前に呼ぶ（別の端末に
     /// だけある clone は、ないものとして扱うため）。
-    pub(super) fn check_clone_ready(&self, target: &BindingTarget) -> Result<(), ApiError> {
+    /// clone を用意できなかったわけが待っても直らないものなら、断りに種類を付ける。
+    pub(super) fn check_clone_ready(&self, target: &BindingTarget) -> Result<(), StartRefusal> {
         let BindingTarget::Work(work) = target else {
             return Ok(());
         };
         match self.deck_clones().and_then(|c| c.state(&work.repo)) {
-            None => self.check_has_clone(target),
+            None => Ok(self.check_has_clone(target)?),
             Some(CloneState::Ready) => Ok(()),
-            Some(CloneState::Failed(why)) => Err(conflict(format!(
-                "企画「{}」の手元の clone を用意できなかったので、作業を始められない。直してから、もう一度用意する: {why}",
-                work.project
-            ))),
+            Some(CloneState::Failed(why)) => Err(StartRefusal {
+                error: conflict(format!(
+                    "企画「{}」の手元の clone を用意できなかったので、作業を始められない。直してから、もう一度用意する: {why}",
+                    work.project
+                )),
+                failure: self
+                    .deck_clones()
+                    .and_then(|c| c.0.clones.failure(&work.repo)),
+            }),
             Some(CloneState::Missing | CloneState::Queued | CloneState::Cloning) => {
                 Err(conflict(format!(
                     "{PREPARING}。できたら始められる（企画「{}」）",
                     work.project
-                )))
+                ))
+                .into())
             }
         }
     }

@@ -30,6 +30,7 @@ use sha2::{Digest as _, Sha256};
 use crate::devices::placement::MIN_FREE_DISK_MIB;
 use crate::project_registry::Saved;
 use crate::redact::redacted;
+use crate::{WorkdirError, WorkdirFailure};
 
 /// clone の置き場所（`worktree_root` の中）。
 const CLONES_DIR: &str = ".clones";
@@ -223,7 +224,7 @@ impl Host for ThisPc {
 enum Progress {
     Queued,
     Cloning,
-    Failed(String),
+    Failed(WorkdirError),
 }
 
 #[derive(Default)]
@@ -299,7 +300,15 @@ impl Clones {
             None => CloneState::Missing,
             Some(Progress::Queued) => CloneState::Queued,
             Some(Progress::Cloning) => CloneState::Cloning,
-            Some(Progress::Failed(why)) => CloneState::Failed(why.clone()),
+            Some(Progress::Failed(why)) => CloneState::Failed(why.to_string()),
+        }
+    }
+
+    /// 用意に失敗したわけが、待っても直らないものなら、その種類。
+    pub(crate) fn failure(&self, repo: &RepoRef) -> Option<WorkdirFailure> {
+        match self.lock().progress.get(&key(repo)) {
+            Some(Progress::Failed(why)) => why.failure(),
+            _ => None,
         }
     }
 
@@ -489,7 +498,7 @@ impl Clones {
         }
     }
 
-    fn make(&self, target: &CloneTarget) -> Result<(), String> {
+    fn make(&self, target: &CloneTarget) -> Result<(), WorkdirError> {
         let place = self.path(&target.repo)?;
         if place.is_dir() {
             return Ok(());
@@ -539,7 +548,7 @@ impl Clones {
     }
 
     /// `temp` の中に clone し、作業の場所を作れることを確かめてから、`place` に移す。
-    fn fill(&self, target: &CloneTarget, temp: &Path, place: &Path) -> Result<(), String> {
+    fn fill(&self, target: &CloneTarget, temp: &Path, place: &Path) -> Result<(), WorkdirError> {
         let CloneTarget { repo, base } = target;
         let (clone, trial) = (temp.join("clone"), temp.join("trial"));
         let (clone_text, trial_text) = (text(&clone)?, text(&trial)?);
@@ -550,16 +559,29 @@ impl Clones {
             args.extend(["--branch", base]);
         }
         args.extend(["-c", NO_HELPER, "-c", GH_HELPER, "--", &url, clone_text]);
-        self.run(repo, "git", &args, CLONE_LIMIT, true)?;
+        if let Err(why) = self.run(repo, "git", &args, CLONE_LIMIT, true) {
+            return Err(match base {
+                Some(base) if self.lacks_branch(repo, &url, base) => {
+                    WorkdirError::new(why, WorkdirFailure::MissingBase)
+                }
+                _ => why.into(),
+            });
+        }
         let list = ["for-each-ref", "--format=%(refname)"];
         if self.git(repo, &clone, &list)?.is_empty() {
-            return Err("まだコミットがない。最初のコミットを入れてから、もう一度用意する".into());
+            return Err(WorkdirError::new(
+                "まだコミットがない。最初のコミットを入れてから、もう一度用意する",
+                WorkdirFailure::Worktree,
+            ));
         }
         if let Some(base) = base {
             // 同じ名前のタグしかないと、`--branch` はタグを取り出し、手元の枝はできない。
             let made = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
             if self.git(repo, &clone, &made)?.trim() != format!("refs/heads/{base}") {
-                return Err(format!("枝 {base} がない"));
+                return Err(WorkdirError::new(
+                    format!("枝 {base} がない"),
+                    WorkdirFailure::MissingBase,
+                ));
             }
         }
         // clone だけできて、作業の開始が毎回時間切れになるのを、先に見つける。
@@ -574,7 +596,20 @@ impl Clones {
         let parent = place.parent().ok_or("clone の置き場所の親がない")?;
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         sync(&clone);
-        fs::rename(&clone, place).map_err(|error| format!("{}: {error}", place.display()))
+        fs::rename(&clone, place).map_err(|error| format!("{}: {error}", place.display()))?;
+        Ok(())
+    }
+
+    /// clone に失敗したあと、枝 `base` が GitHub にないと確かめられるか。聞けなければ `false`（分からない）。
+    fn lacks_branch(&self, repo: &RepoRef, url: &str, base: &str) -> bool {
+        let head = format!("refs/heads/{base}");
+        let mut args = vec!["-c", NO_HELPER, "-c", GH_HELPER];
+        args.extend(["ls-remote", "--heads", "--", url, head.as_str()]);
+        self.run(repo, "git", &args, SHORT_LIMIT, true)
+            .is_ok_and(|listed| {
+                let mut names = listed.lines().filter_map(|line| line.split_once('\t'));
+                !names.any(|(_, name)| name.trim() == head)
+            })
     }
 
     fn refresh_one(&self, target: &CloneTarget) -> Result<(), String> {
@@ -722,3 +757,55 @@ fn remove_temp(path: &Path) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    /// `ls-remote` の答えだけを決める。
+    struct Listed(Option<&'static str>);
+
+    impl Host for Listed {
+        fn run(
+            &self,
+            _: &str,
+            _: &[&str],
+            _: &[(&str, &OsStr)],
+            _: Duration,
+            _: bool,
+        ) -> Result<CommandOutput, SourceError> {
+            Ok(CommandOutput {
+                code: Some(if self.0.is_some() { 0 } else { 128 }),
+                stdout: self.0.unwrap_or_default().into(),
+                stderr: String::new(),
+            })
+        }
+
+        fn free_mib(&self, _: &Path) -> Result<u64, String> {
+            Ok(u64::MAX)
+        }
+
+        fn stopping(&self) -> bool {
+            false
+        }
+    }
+
+    /// 枝がないと決めるのは、GitHub に聞けて、答えになかったときだけ。
+    #[test]
+    fn a_branch_is_missing_only_when_github_answers_without_it() {
+        let repo = RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let lacks = |listed| {
+            let dir = tempfile::tempdir().unwrap();
+            let host = Box::new(Listed(listed));
+            let accounts = GhAccounts::default();
+            Clones::with_host(dir.path().into(), dir.path(), accounts, host)
+                .lacks_branch(&repo, "url", "next")
+        };
+        assert!(lacks(Some("")));
+        assert!(lacks(Some("abc\trefs/heads/old/next\n")));
+        assert!(!lacks(Some("abc\trefs/heads/next\n")));
+        assert!(!lacks(None), "つながらないときは分からない");
+    }
+}

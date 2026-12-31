@@ -14,7 +14,8 @@ pub use deck_api::*;
 pub use deck_service::{
     CLOUD_MCP_PATH, Clock, CloudAccess, DUET_MCP_PATH, DefaultModels, Deps, DeviceSettings,
     Devices, DotSettings, GLOBAL_COORDINATOR, HostMonitor, HostProbe, HostSample, MCP_USAGE_PATH,
-    ProcRow, RemoteDevice, Service, cloud_router, mcp_router, router, router_with_web,
+    ProcRow, RemoteDevice, Service, WorkdirError, WorkdirFailure, cloud_router, mcp_router, router,
+    router_with_web,
 };
 pub use deck_sources::fake::{FakeAgentSource, FakeWorkSource};
 pub use deck_sources::{
@@ -565,6 +566,8 @@ pub struct Harness {
     pub media: FakeMedia,
     pub drafter: FakeIdeaDrafter,
     pub picker: deck_agent::FakeWeeklyPicker,
+    /// 入れると、作業の作業フォルダはこのわけで用意できない。
+    pub folder_fails: Arc<Mutex<Option<WorkdirError>>>,
 }
 
 /// Idea の書き込み先の偽の GitHub。作った Issue を覚える。
@@ -1057,6 +1060,8 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
             )
         }
     };
+    let folder_fails = Arc::new(Mutex::new(None::<WorkdirError>));
+    let fails = folder_fails.clone();
     let service = Arc::new(
         Service::new(Deps {
             store: Box::new(store),
@@ -1069,6 +1074,9 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
             )),
             clock: clock.clone(),
             workspaces: Arc::new(move |_, target, hint| match target {
+                BindingTarget::Work(_) if fails.lock().unwrap().is_some() => {
+                    Err(fails.lock().unwrap().clone().unwrap())
+                }
                 BindingTarget::Project(_) | BindingTarget::Track(_) => Ok(PathBuf::from("/tmp/ws")),
                 // 守りの試験（#90）では、#1 と、ほかの作業のフォルダを分ける。
                 BindingTarget::Work(work)
@@ -1126,6 +1134,7 @@ fn build(store: impl DeckStore + 'static, setup: Setup) -> Harness {
         media,
         drafter,
         picker,
+        folder_fails,
     }
 }
 

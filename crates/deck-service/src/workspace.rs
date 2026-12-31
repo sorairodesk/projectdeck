@@ -39,8 +39,8 @@ use deck_api::{
 };
 use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, SystemRunner};
 
-use crate::WorkHint;
 use crate::service::executor_guard::refuse_guarded;
+use crate::{WorkHint, WorkdirError, WorkdirFailure};
 
 pub(crate) mod hooks;
 pub(crate) mod preview;
@@ -237,12 +237,12 @@ impl Workspaces {
         role: SessionRole,
         target: &BindingTarget,
         hint: WorkHint<'_>,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, WorkdirError> {
         match (role, target) {
             (SessionRole::Chat, _) if self.shell != Shell::Local => {
                 Err("会話用のセッションは別の端末で動かさない".into())
             }
-            (SessionRole::Chat, target) => self.chat(target),
+            (SessionRole::Chat, target) => Ok(self.chat(target)?),
             (SessionRole::Work, BindingTarget::Work(work)) => self.work(work, hint),
             (SessionRole::Work, BindingTarget::Project(_) | BindingTarget::Track(_)) => {
                 Err("作業用のセッションは Issue に紐づけて始める".into())
@@ -267,7 +267,7 @@ impl Workspaces {
 
     /// 作業用の worktree を用意する。片付けと同時に動かないよう [`HANDED_OUT`] の鍵を取り、渡した
     /// フォルダと時刻を残す（セッションが起きて状態に載るまでのあいだ、片付けに外させないため）。
-    fn work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, String> {
+    fn work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, WorkdirError> {
         let mut handed_out = handed_out();
         let path = self.prepare_work(work, hint)?;
         self.record_slot(work, &path);
@@ -306,31 +306,39 @@ impl Workspaces {
         }
     }
 
-    fn prepare_work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, String> {
+    fn prepare_work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, WorkdirError> {
         let name = format!("{}/{}", work.repo.owner, work.repo.name);
         let (_, repo) = self
             .repos
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-            .ok_or_else(|| format!("{name} の手元の clone が設定にない"))?;
+            .ok_or_else(|| {
+                let message = format!("{name} の手元の clone が設定にない");
+                WorkdirError::new(message, WorkdirFailure::Worktree)
+            })?;
         if safe_name(&work.repo.name) != work.repo.name {
-            return Err(format!(
-                "リポジトリ名 {} はフォルダ名にできない",
-                work.repo.name
-            ));
+            return Err(format!("リポジトリ名 {} はフォルダ名にできない", work.repo.name).into());
         }
         if safe_name(&work.repo.owner) != work.repo.owner {
-            return Err(format!("owner {} はフォルダ名にできない", work.repo.owner));
+            return Err(format!("owner {} はフォルダ名にできない", work.repo.owner).into());
         }
         let path = self.work_path(work);
         refuse_guarded(hint.guarded, &path)?;
         let shell = &self.shell;
         if shell.exists(&path)? {
             let ours = common_dir(shell, repo)?;
-            return if common_dir(shell, &path)? == ours {
-                Ok(path)
-            } else {
-                Err(format!("{} は {name} の worktree ではない", path.display()))
+            let foreign = || {
+                let message = format!("{} は {name} の worktree ではない", path.display());
+                WorkdirError::new(message, WorkdirFailure::Worktree)
+            };
+            return match common_dir(shell, &path) {
+                Ok(found) if found == ours => Ok(path),
+                Ok(_) => Err(foreign()),
+                // git の管理の印がないフォルダは、何度試しても worktree にならない。ほかの失敗は分からない。
+                Err(error) if *shell == Shell::Local && !path.join(".git").exists() => {
+                    Err(WorkdirError::new(error, WorkdirFailure::Worktree))
+                }
+                Err(error) => Err(error.into()),
             };
         }
         // 前の版の置き場所（owner なし）に、この clone の worktree があれば、それを使い続ける。
@@ -348,7 +356,8 @@ impl Workspaces {
             .into_iter()
             .collect();
         // 取れなくても、手元にある最新から作る（オフラインでも起動できるように）。
-        if let Err(error) = shell.git_env(repo, &["fetch", "--quiet", "origin"], &env) {
+        let fetched = shell.git_env(repo, &["fetch", "--quiet", "origin"], &env);
+        if let Err(error) = &fetched {
             eprintln!("deck-service: {name} を fetch できない: {error}");
         }
         let parent = path.parent().ok_or("worktree の親がない")?;
@@ -362,25 +371,29 @@ impl Workspaces {
                     // ブランチ名は GitHub から来るので、`--end-of-options` のあとに置き、`-` で始まる
                     // 名前を git のオプションとして読ませない。
                     if exists(shell, repo, &format!("refs/heads/{branch}")) {
-                        shell.git(
-                            repo,
-                            &["worktree", "add", "--end-of-options", path_text, &branch],
-                        )?;
+                        shell
+                            .git(
+                                repo,
+                                &["worktree", "add", "--end-of-options", path_text, &branch],
+                            )
+                            .map_err(|error| add_failed(shell, repo, &path, &branch, error))?;
                     } else {
                         let remote = format!("origin/{branch}");
-                        shell.git(
-                            repo,
-                            &[
-                                "worktree",
-                                "add",
-                                "--track",
-                                "-b",
-                                &branch,
-                                "--end-of-options",
-                                path_text,
-                                &remote,
-                            ],
-                        )?;
+                        shell
+                            .git(
+                                repo,
+                                &[
+                                    "worktree",
+                                    "add",
+                                    "--track",
+                                    "-b",
+                                    &branch,
+                                    "--end-of-options",
+                                    path_text,
+                                    &remote,
+                                ],
+                            )
+                            .map_err(|error| add_failed(shell, repo, &path, &branch, error))?;
                     }
                     let default = default_branch(shell, repo, &env);
                     self.record_push_branch(&name, &path, &branch, default.as_deref());
@@ -408,10 +421,15 @@ impl Workspaces {
                 .chain(["origin/develop".to_string(), "origin/main".to_string()])
                 .find(|base| exists(shell, repo, base))
                 .ok_or_else(|| {
-                    format!(
+                    let message = format!(
                         "{name} の新しいブランチの起点が見つからない（origin の既定のブランチ、origin/develop、\
                          origin/main のどれもない）。手元の HEAD からは始めない"
-                    )
+                    );
+                    // origin につながって取り込めたときだけ、ないと決める。
+                    match listed.is_some() && fetched.is_ok() {
+                        true => WorkdirError::new(message, WorkdirFailure::MissingBase),
+                        false => message.into(),
+                    }
                 })?,
         };
         let slug = slug(hint.title.unwrap_or_default());
@@ -424,21 +442,26 @@ impl Workspaces {
                 !exists(shell, repo, &format!("refs/heads/{branch}"))
                     && !exists(shell, repo, &format!("refs/remotes/origin/{branch}"))
             })
-            .ok_or_else(|| format!("feature/{slug} の空いたブランチ名がない"))?;
+            .ok_or_else(|| {
+                let message = format!("feature/{slug} の空いたブランチ名がない");
+                WorkdirError::new(message, WorkdirFailure::Worktree)
+            })?;
         check_branch(&branch)?;
-        shell.git(
-            repo,
-            &[
-                "worktree",
-                "add",
-                "--no-track",
-                "-b",
-                &branch,
-                "--end-of-options",
-                path_text,
-                &base,
-            ],
-        )?;
+        shell
+            .git(
+                repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--no-track",
+                    "-b",
+                    &branch,
+                    "--end-of-options",
+                    path_text,
+                    &base,
+                ],
+            )
+            .map_err(|error| add_failed(shell, repo, &path, &branch, error))?;
         self.record_push_branch(&name, &path, &branch, default_name.as_deref());
         Ok(path)
     }
@@ -953,6 +976,44 @@ fn usage(sessions: &[AgentSession], path: &Path) -> Use {
         .unwrap_or(Use::Free)
 }
 
+/// `git worktree add` の失敗。待っても直らない邪魔が残っていると確かめられたときだけ種類を付ける。時間切れや
+/// 接続の切れは、文からも終わりの値からも分けられないので、git のあとの様子で決める：ブランチをほかの
+/// worktree が使っている、同じ場所にフォルダのない登録が残っている、ブランチ名の頭（`feature`）がブランチとして
+/// ある。
+fn add_failed(
+    shell: &Shell,
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    error: String,
+) -> WorkdirError {
+    // git は実体のパスを出すので、`<owner>/<リポジトリ名>/issue-<番号>` の部分で比べる。
+    let mut tail: Vec<_> = path.components().rev().take(3).collect();
+    tail.reverse();
+    let tail: PathBuf = tail.into_iter().collect();
+    let used = format!("branch refs/heads/{branch}");
+    let listed = shell
+        .git(repo, &["worktree", "list", "--porcelain"])
+        .unwrap_or_default();
+    let blocked = listed.split("\n\n").any(|entry| {
+        let mut lines = entry.lines();
+        let Some(at) = lines.next().and_then(|line| line.strip_prefix("worktree ")) else {
+            return false;
+        };
+        match Path::new(at).ends_with(&tail) {
+            true => lines.any(|line| line.starts_with("prunable")),
+            false => lines.any(|line| line == used),
+        }
+    });
+    let taken = branch
+        .split_once('/')
+        .is_some_and(|(head, _)| exists(shell, repo, &format!("refs/heads/{head}")));
+    match blocked || taken {
+        true => WorkdirError::new(error, WorkdirFailure::Worktree),
+        false => error.into(),
+    }
+}
+
 /// PR の head と同じコミットを指す origin のブランチの名前。fork からの PR など、origin に
 /// ブランチがなければ `None`。複数あれば名前の順で最初のものにする。
 fn pr_branch(shell: &Shell, repo: &Path, number: u32, env: &[(&str, &OsStr)]) -> Option<String> {
@@ -1017,18 +1078,19 @@ fn configured_base(
     name: &str,
     base: &str,
     listed: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, WorkdirError> {
     let head = format!("refs/heads/{base}");
     let on_origin = listed.map(|listed| {
         let mut names = listed.lines().filter_map(|line| line.split_once('\t'));
         names.any(|(_, name)| name.trim() == head)
     });
     if on_origin == Some(false) {
-        return Err(format!(
+        let message = format!(
             "{name} の merge 先に決めてある枝 {base} が GitHub にない。別の枝からは始めない。GitHub に {base} を\
              作るか、決めてある枝を直す（設定ファイルの企画なら `merge_queue` の `base`。省くと develop。画面で\
              足した企画なら、外して、ある枝で足し直す）"
-        ));
+        );
+        return Err(WorkdirError::new(message, WorkdirFailure::MissingBase));
     }
     let remote = format!("refs/remotes/origin/{base}");
     if exists(shell, repo, &remote) {
@@ -1043,7 +1105,8 @@ fn configured_base(
             "{name} の merge 先に決めてある枝 {base} を手元の clone に取れていない。別の枝からは始めない。clone の\
              `remote.origin.fetch` がこの枝を取る設定か、`git fetch origin` が通るかを確かめてから、もう一度始める"
         ),
-    })
+    }
+    .into())
 }
 
 /// [`list_origin`] の答えの中の、origin の既定のブランチ。
@@ -2119,6 +2182,7 @@ mod tests {
             let error = start(issue).unwrap_err();
             assert!(error.contains("枝 next が GitHub にない"), "{error}");
             assert!(error.contains("`merge_queue` の `base`"), "{error}");
+            assert_eq!(error.failure(), Some(WorkdirFailure::MissingBase));
             let path = dir.path().join(format!("worktrees/o/r/issue-{issue}"));
             assert!(!path.exists());
             assert_eq!(heads(&repo), before);
@@ -2182,6 +2246,7 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("GitHub にない"), "{error}");
+        assert_eq!(error.failure(), None);
         assert!(!dir.path().join("worktrees/o/r/issue-2").exists());
         assert_eq!(heads(&repo), before);
     }
@@ -2296,11 +2361,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut workspaces = fixture(dir.path());
         fs::create_dir_all(dir.path().join("worktrees/o/r/issue-1")).unwrap();
-        assert!(
-            workspaces
-                .resolve(SessionRole::Work, &work(1), WorkHint::default())
-                .is_err()
-        );
+        let start =
+            |issue| workspaces.resolve(SessionRole::Work, &work(issue), WorkHint::default());
+        let failure = |issue| start(issue).unwrap_err().failure();
+        // git の管理の印がないフォルダは、clone の置き場所が git の中でなければ worktree にならない。
+        assert_eq!(failure(1), Some(WorkdirFailure::Worktree));
+        // ブランチ名の頭がブランチとしてあると、`feature/…` は作れない。
+        let repo = workspaces.repos["O/R"].clone();
+        git(&repo, &["branch", "feature"]).unwrap();
+        assert_eq!(failure(2), Some(WorkdirFailure::Worktree));
+        git(&repo, &["branch", "-D", "feature"]).unwrap();
+        // フォルダだけを消すと、登録が残って作れない。
+        let path = start(3).unwrap();
+        fs::remove_dir_all(path).unwrap();
+        assert_eq!(failure(3), Some(WorkdirFailure::Worktree));
         let project = BindingTarget::Project(ProjectId("P1".into()));
         assert!(
             workspaces
