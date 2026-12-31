@@ -112,6 +112,7 @@ pub fn forwarded(
             Ok(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes,
                 edits: None,
+                reason: None,
             }))
         }
         AttentionAnswer::Allow(allow) => {
@@ -323,6 +324,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 
@@ -351,6 +353,7 @@ mod tests {
         AttentionAnswer::Choice(ChoiceAnswer {
             indexes: indexes.to_vec(),
             edits: None,
+            reason: None,
         })
     }
 
@@ -518,6 +521,7 @@ mod tests {
         let edited = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: Some("テストを足して".into()),
+            reason: None,
         });
         assert_eq!(forwarded(&a, &edited, &b), Err("修正を添えた答えは1件ずつ"));
         let text = AttentionAnswer::Text(TextAnswer {

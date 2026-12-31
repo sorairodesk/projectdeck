@@ -127,6 +127,7 @@ async fn edits_are_refused_where_the_asker_cannot_take_them() {
         answer: AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: Some("直して".into()),
+            reason: None,
         }),
         idempotency_key: key("e"),
         approval: None,
@@ -149,6 +150,7 @@ async fn choice_answers_are_checked() {
         answer: AttentionAnswer::Choice(ChoiceAnswer {
             indexes,
             edits: None,
+            reason: None,
         }),
         idempotency_key: key(k),
         approval: None,
@@ -200,6 +202,7 @@ async fn closed_attention_is_listed_with_display_text() {
             AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![1],
                 edits: None,
+                reason: None,
             }),
         ),
         (

@@ -727,6 +727,7 @@ impl Service {
                     by_policy: None,
                     reversal,
                     display: None,
+                    suggestion: None,
                 };
                 // 登録するのは、この新規の Open だけ（既存の Open を再利用するときは登録しない）。
                 if matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)

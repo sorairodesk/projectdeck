@@ -172,7 +172,7 @@ struct QuestionBody: View {
                 Button(writing ? "文章をやめる" : "文章で答える") { writing.toggle() }
                     .buttonStyle(DeckButtonStyle())
                 if !options.isEmpty && !writing {
-                    Button("この案で回答") { reply(.choice(ChoiceAnswer(indexes: selected.sorted(), edits: nil))) }
+                    Button("この案で回答") { reply(.choice(ChoiceAnswer(indexes: selected.sorted(), edits: nil, reason: nil))) }
                         .buttonStyle(DeckButtonStyle(kind: .primary))
                         .disabled(selected.isEmpty || blocked)
                 }

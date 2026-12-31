@@ -14,6 +14,7 @@ fn pick(index: u32) -> AttentionAnswer {
     AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![index],
         edits: None,
+        reason: None,
     })
 }
 

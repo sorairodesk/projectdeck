@@ -982,6 +982,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 

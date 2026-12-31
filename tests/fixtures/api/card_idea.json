@@ -1,4 +1,6 @@
 {
+  "confidence": 85,
   "held_until": "2027-01-15T00:00:00Z",
-  "recommend": "hold"
+  "recommend": "hold",
+  "vetted": true
 }

@@ -2070,6 +2070,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 
@@ -3122,6 +3123,8 @@ mod tests {
         state.tracks[0].display.idea = Some(deck_api::CardIdea {
             recommend: Some(IdeaRecommendation::Decline),
             held_until: Some(until),
+            confidence: None,
+            vetted: false,
         });
         assert_eq!(
             board_cards(&state, "p", Column::Idea, at(), true)[0].idea,
@@ -3151,12 +3154,16 @@ mod tests {
         plain.display.idea = Some(deck_api::CardIdea {
             recommend: Some(IdeaRecommendation::Adopt),
             held_until: None,
+            confidence: None,
+            vetted: false,
         });
         let mut held = track("b", "p", Column::Idea, vec![]);
         held.display.issue = Some(issue(2));
         held.display.idea = Some(deck_api::CardIdea {
             recommend: None,
             held_until: Some(Timestamp::parse_rfc3339("2027-01-15T00:00:00Z").unwrap()),
+            confidence: None,
+            vetted: false,
         });
         let memo = track("c", "p", Column::Idea, vec![]);
         let mut todo = track("d", "p", Column::Todo, vec![]);
@@ -3182,6 +3189,7 @@ mod tests {
                 by: Some("muse".into()),
                 at: at(),
                 url: "https://github.com/o/r/issues/1#c".into(),
+                confidence: None,
             }),
             hold: None,
         });

@@ -426,6 +426,7 @@ pub(crate) fn integrity_item(
             until: None,
         }),
         display: None,
+        suggestion: None,
     };
     (item, ids)
 }
@@ -580,6 +581,7 @@ fn fixed_note(ask: String, now: Timestamp) -> AttentionItem {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 
@@ -791,11 +793,13 @@ mod tests {
         let both = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0, 1],
             edits: None,
+            reason: None,
         });
         assert!(check_integrity_answer(&item, &both).is_err());
         let fix = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         });
         assert!(check_integrity_answer(&item, &fix).is_ok());
         // 前の版で賛成した項目は推す。
@@ -978,6 +982,7 @@ mod tests {
                         answer: AttentionAnswer::Choice(ChoiceAnswer {
                             indexes,
                             edits: None,
+                            reason: None,
                         }),
                         idempotency_key: IdempotencyKey(format!("k-{}", id.0)),
                         approval: None,

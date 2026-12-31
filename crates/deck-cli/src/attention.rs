@@ -467,6 +467,7 @@ pub fn build_answer(item: &AttentionItem, spec: &AnswerSpec) -> Result<Attention
             Ok(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes,
                 edits: edits.clone(),
+                reason: None,
             }))
         }
         AnswerSpec::Text(text) if text.trim().is_empty() => Err(reject("答えが空".into())),
@@ -756,14 +757,16 @@ mod tests {
             build_answer(&decision, &choice(Picks::Numbers(vec![3]))),
             Ok(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![2],
-                edits: None
+                edits: None,
+                reason: None,
             }))
         );
         assert_eq!(
             build_answer(&decision, &choice(Picks::Recommended)),
             Ok(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![1],
-                edits: None
+                edits: None,
+                reason: None,
             }))
         );
         for bad in [

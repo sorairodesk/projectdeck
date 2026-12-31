@@ -17,6 +17,7 @@ async fn the_week_lists_answered_and_open_decisions_without_permission_checks() 
         answer: AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1],
             edits: None,
+            reason: None,
         }),
         idempotency_key: key("w"),
         approval: None,

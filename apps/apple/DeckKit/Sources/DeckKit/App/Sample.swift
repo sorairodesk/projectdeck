@@ -84,9 +84,9 @@ public enum Sample {
                 track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
                 pr: pr(22, .open), sort_key: "0", display: display, lane_lock: nil, sessions: nil),
             museProposal(now: now),
-            ideaCard("t-plant-21", 21, "鉢ごとの日当たりを記録する", CardIdea(recommend: .adopt, held_until: nil), now: now),
+            ideaCard("t-plant-21", 21, "鉢ごとの日当たりを記録する", CardIdea(recommend: .adopt, held_until: nil, confidence: nil, vetted: nil), now: now),
             ideaCard(
-                "t-plant-23", 23, "鉢の置き場所を地図にする", CardIdea(recommend: .hold, held_until: now.addingTimeInterval(5 * 86400)),
+                "t-plant-23", 23, "鉢の置き場所を地図にする", CardIdea(recommend: .hold, held_until: now.addingTimeInterval(5 * 86400), confidence: nil, vetted: nil),
                 now: now),
         ]
     }
@@ -96,7 +96,7 @@ public enum Sample {
         let review = IdeaReview(
             recommend: .adopt,
             text_markdown: "- 良い点：水やりの記録と合わせると、枯れた理由が追いやすい\n- 手間：小さい（入力欄を1つ足す）",
-            by: "muse", at: now.ago(86400), url: "https://example.com/issues/21#issuecomment-1")
+            by: "muse", at: now.ago(86400), url: "https://example.com/issues/21#issuecomment-1", confidence: nil)
         return WorkSummary(
             work: ref("plant-log", 21), title: "鉢ごとの日当たりを記録する", column: .idea, priority: .p3, tags: nil,
             pr: nil, updated_at: nil, outside_author: nil, triage: IdeaTriage(review: review, hold: nil))
@@ -173,7 +173,7 @@ public enum Sample {
                 answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil,
                 reversal: ReversalPlan(
                     reversibility: .irreversible, how: "取り込んだ行は自動では消えない。おかしければ在庫の表を手で直す", until: nil),
-                display: nil),
+                suggestion: nil, display: nil),
             AttentionItem(
                 id: "a-photo", kind: .decision, status: .open, ask: "写真の保存先はどちらにしますか。",
                 options: ["データのフォルダに置く", "SQLite に埋め込む"], multi_select: nil, recommended: 0,
@@ -182,18 +182,18 @@ public enum Sample {
                 reversal: ReversalPlan(
                     reversibility: .windowed, how: "設定で保存先を戻し、移した写真を元のフォルダに戻す",
                     until: now.addingTimeInterval(3 * 86_400)),
-                display: nil),
+                suggestion: nil, display: nil),
             AttentionItem(
                 id: "a-review", kind: .reviewRequest, status: .open, ask: "PR #22 の画面を確認してください",
                 options: nil, multi_select: nil, recommended: nil, work: ref("bike", 6), session: nil,
-                permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil),
+                permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, suggestion: nil, display: nil),
             // 別のセッションが同じことを聞いている（#711）。選択肢の並びが違っても、同じ答えを送れる。
             AttentionItem(
                 id: "a-photo-again", kind: .decision, status: .open, ask: "写真の保存先は、どちらにしますか？",
                 options: ["SQLite に埋め込む", "データのフォルダに置く"], multi_select: nil, recommended: nil,
                 work: ref("plant-log", 14), session: nil, permission: nil, answer: nil,
                 created_at: now.ago(300), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil,
-                reversal: nil, display: nil),
+                reversal: nil, suggestion: nil, display: nil),
             // 戻し方のない戻せない判断（#668）。選択肢は押せず、取り下げて聞き直す。
             AttentionItem(
                 id: "a-announce", kind: .decision, status: .open, ask: "利用者に料金の改定のお知らせを送りますか。",
@@ -201,7 +201,7 @@ public enum Sample {
                 session: nil, permission: nil, answer: nil, created_at: now.ago(7200), resolved_at: nil,
                 deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil,
                 reversal: ReversalPlan(reversibility: .irreversible, how: nil, until: nil),
-                display: nil),
+                suggestion: nil, display: nil),
         ]
     }
 
@@ -212,9 +212,9 @@ public enum Sample {
                 id: "a-photo-earlier", kind: .decision, status: .answered, ask: "写真の保存先はどこにしますか。",
                 options: ["データのフォルダに置く", "SQLite に埋め込む"], multi_select: nil, recommended: nil,
                 work: ref("plant-log", 12), session: nil, permission: nil,
-                answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), created_at: now.ago(10_800),
+                answer: .choice(ChoiceAnswer(indexes: [1], edits: nil, reason: nil)), created_at: now.ago(10_800),
                 resolved_at: now.ago(7200), deadline: nil, on_timeout: nil, premise: nil, replaces: nil,
-                resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
+                resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, suggestion: nil, display: nil)
         ]
     }
 
@@ -553,6 +553,6 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
             id: item.id, kind: item.kind, status: status, ask: item.ask, options: item.options,
             multi_select: item.multi_select, recommended: item.recommended, work: item.work, session: item.session,
             permission: item.permission, answer: answer, created_at: item.created_at, resolved_at: now, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil,
-            display: item.display)
+            suggestion: item.suggestion, display: item.display)
     }
 }

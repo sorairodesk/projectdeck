@@ -49,6 +49,11 @@ pub struct IdeaReview {
     pub at: Timestamp,
     /// コメントの URL。
     pub url: String,
+    /// 確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは
+    /// 「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を
+    /// 含む）は「確度なし」として省き、自動で進めない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
 }
 
 /// 精査の勧め。
@@ -142,6 +147,14 @@ pub struct CardIdea {
     /// 保留中なら、寝かせる期限。保留がないか、日付が過ぎたか、保留のあとに動きがあれば省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until: Option<Timestamp>,
+    /// いちばん新しい精査の確度（[`IdeaReview::confidence`]）。確度がなければ省く。権限の境界ではない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
+    /// 精査済みの印。確度が企画のしきい値（[`crate::IdeaConfidenceSetting`]）以上のときに付ける。確度か
+    /// しきい値がなければ付けない。看板の列は増やさない。自動で進めるのはこの印までで、採用（Idea → Todo）は
+    /// 利用者だけが決める。確度は目安で、この印を権限の判断に使わない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vetted: bool,
 }
 
 /// 保留と見送りの理由の長さの上限（文字数）。サービスはこれを超える理由を `Invalid` で断る。
@@ -283,6 +296,20 @@ pub fn idea_comment_text(comment: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 確度と精査済みの欄がない前の版の JSON は、確度なし・印なしで読む。
+    #[test]
+    fn old_json_without_confidence_reads_as_unscored() {
+        let review: IdeaReview = serde_json::from_value(serde_json::json!({
+            "recommend": "adopt", "text_markdown": "本文",
+            "at": "2026-12-01T08:00:00Z", "url": "u",
+        }))
+        .unwrap();
+        assert_eq!(review.confidence, None);
+        let card: CardIdea =
+            serde_json::from_value(serde_json::json!({"recommend": "adopt"})).unwrap();
+        assert_eq!((card.confidence, card.vetted), (None, false));
+    }
 
     fn at(text: &str) -> Timestamp {
         Timestamp::parse_rfc3339(text).unwrap()

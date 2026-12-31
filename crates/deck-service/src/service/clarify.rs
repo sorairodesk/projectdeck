@@ -548,6 +548,7 @@ mod tests {
         AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![index],
             edits: None,
+            reason: None,
         })
     }
 
@@ -675,6 +676,7 @@ mod tests {
             Some(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0, 1],
                 edits: Some("名前は\n大文字で".into()),
+                reason: None,
             })),
         );
         item.ask = "一覧の\n並びは？\n\n選択肢ごとの影響:\n- 「新しい順」: a.rs".into();
@@ -707,6 +709,7 @@ mod tests {
             Some(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0, 7],
                 edits: None,
+                reason: None,
             })),
         );
         assert!(run(serde_json::json!({"asked": [mine(1)]}), vec![item]).is_err());

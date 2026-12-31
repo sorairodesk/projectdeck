@@ -1779,6 +1779,7 @@ impl CodexSession {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }));
         let card = PendingCard { attention, choices };
         self.cards.insert(request_id, card);

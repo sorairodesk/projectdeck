@@ -284,6 +284,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 
@@ -357,6 +358,7 @@ mod tests {
         decided.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         }));
         let mut about_main = item("w-2", "main に入れる？");
         about_main.high_impact = Some(true);

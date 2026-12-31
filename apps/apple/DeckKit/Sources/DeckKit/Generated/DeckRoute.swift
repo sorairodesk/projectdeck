@@ -55,6 +55,8 @@ public enum DeckRoute: CaseIterable, Sendable {
     case updateIdea
     case deleteIdea
     case setIdeaIssueSetting
+    case getIdeaConfidenceSettings
+    case setIdeaConfidenceSetting
 
     // MARK: - settings
     case getAgentDefaults
@@ -210,6 +212,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .updateIdea: return "update_idea"
         case .deleteIdea: return "delete_idea"
         case .setIdeaIssueSetting: return "set_idea_issue_setting"
+        case .getIdeaConfidenceSettings: return "get_idea_confidence_settings"
+        case .setIdeaConfidenceSetting: return "set_idea_confidence_setting"
 
         // MARK: - settings
         case .getAgentDefaults: return "get_agent_defaults"
@@ -367,6 +371,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .updateIdea: return "PUT"
         case .deleteIdea: return "POST"
         case .setIdeaIssueSetting: return "POST"
+        case .getIdeaConfidenceSettings: return "GET"
+        case .setIdeaConfidenceSetting: return "POST"
 
         // MARK: - settings
         case .getAgentDefaults: return "GET"
@@ -525,6 +531,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .updateIdea: return "/v2/ideas/{idea}/text"
         case .deleteIdea: return "/v2/ideas/{idea}/delete"
         case .setIdeaIssueSetting: return "/v2/idea-issue-settings"
+        case .getIdeaConfidenceSettings: return "/v2/idea-confidence-settings"
+        case .setIdeaConfidenceSetting: return "/v2/idea-confidence-settings"
 
         // MARK: - settings
         case .getAgentDefaults: return "/v2/agent-defaults"

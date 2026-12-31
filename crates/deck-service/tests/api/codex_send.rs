@@ -406,6 +406,7 @@ async fn a_codex_told_to_wait_goes_on_after_the_earlier_track() {
         let hold = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         });
         let _: AttentionItem = read(answer(&d.h, &ask, hold, "hold").await).await;
         if draining {
@@ -478,6 +479,7 @@ async fn the_continuation_of_a_held_work_prefers_a_session_that_can_write() {
         let hold = AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         });
         let _: AttentionItem = read(answer(&d.h, &ask, hold, "hold").await).await;
         if let (Some(id), true) = (&stopped, d.claude_starts() == 1) {

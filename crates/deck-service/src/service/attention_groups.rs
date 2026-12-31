@@ -780,6 +780,7 @@ fn conflict_item(
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 
@@ -1340,6 +1341,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 
@@ -1348,6 +1350,7 @@ mod tests {
         item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: indexes.to_vec(),
             edits: None,
+            reason: None,
         }));
         item
     }

@@ -154,6 +154,7 @@ fn ask_item(held: &Held, now: Timestamp) -> AttentionItem {
             until: None,
         }),
         display: None,
+        suggestion: None,
     }
 }
 

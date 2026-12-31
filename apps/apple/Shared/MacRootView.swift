@@ -172,7 +172,7 @@ import SwiftUI
                         !model.choicesBlocked(item)
                     {
                         Button("推奨で回答") {
-                            Task { await model.answer(item, with: .choice(ChoiceAnswer(indexes: [recommended], edits: nil))) }
+                            Task { await model.answer(item, with: .choice(ChoiceAnswer(indexes: [recommended], edits: nil, reason: nil))) }
                         }
                     }
                 }

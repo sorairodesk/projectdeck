@@ -2134,6 +2134,7 @@ async fn a_message_left_in_the_ended_conversation_is_returned_when_the_move_is_d
                 let no = AttentionAnswer::Choice(ChoiceAnswer {
                     indexes: vec![1],
                     edits: None,
+                    reason: None,
                 });
                 let answered = answer(&h, &ask.unwrap().id, no, "no").await;
                 assert!(answered.status().is_success(), "{case}");
@@ -2326,6 +2327,7 @@ async fn work_of_a_stopped_track_is_moved_only_after_the_user_resumes_it() {
     let resume = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let answered = answer(&h, &ask.id, resume, "resume").await;
     assert_eq!(answered.status(), StatusCode::OK);

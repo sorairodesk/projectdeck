@@ -128,7 +128,7 @@ final class PresentationTests: XCTestCase {
                 id: id, kind: .permission, status: .open, ask: "?", options: nil, multi_select: nil, recommended: nil,
                 work: nil, session: "s-csv", permission: nil, answer: nil, created_at: now.addingTimeInterval(after),
                 resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil,
-                risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
+                risk: nil, high_impact: nil, by_policy: nil, reversal: nil, suggestion: nil, display: nil)
         }
         func state(_ attention: [AttentionItem]) -> DeckState {
             DeckState(

@@ -113,6 +113,7 @@ fn choose(index: u32) -> AttentionAnswer {
     AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![index],
         edits: Default::default(),
+        reason: None,
     })
 }
 

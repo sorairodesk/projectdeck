@@ -685,6 +685,7 @@ mod tests {
             AttentionAnswer::Choice(deck_api::ChoiceAnswer {
                 indexes: vec![0],
                 edits: None,
+                reason: None,
             }),
             || IdempotencyKey("k".into()),
         );

@@ -246,6 +246,7 @@ pub fn edited_choice(index: u32, edits: &str) -> Option<AttentionAnswer> {
         AttentionAnswer::Choice(deck_api::ChoiceAnswer {
             indexes: vec![index],
             edits: Some(edits.to_owned()),
+            reason: None,
         })
     })
 }
@@ -645,6 +646,7 @@ impl Hold {
         AttentionAnswer::Choice(deck_api::ChoiceAnswer {
             indexes: vec![index],
             edits: None,
+            reason: None,
         })
     }
 }
@@ -2125,7 +2127,8 @@ mod tests {
             Hold::answer(2),
             AttentionAnswer::Choice(deck_api::ChoiceAnswer {
                 indexes: vec![2],
-                edits: None
+                edits: None,
+                reason: None,
             })
         );
     }
@@ -2159,6 +2162,7 @@ mod tests {
             Some(AttentionAnswer::Choice(deck_api::ChoiceAnswer {
                 indexes: vec![0],
                 edits: Some("題を短く".into()),
+                reason: None,
             }))
         );
     }

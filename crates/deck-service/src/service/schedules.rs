@@ -1682,6 +1682,7 @@ fn notice(id: &AttentionId, ask: String, now: Timestamp) -> AttentionItem {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 

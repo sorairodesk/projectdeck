@@ -604,6 +604,7 @@ mod tests {
                 missing: Vec::new(),
                 explained,
             }),
+            suggestion: None,
         }
     }
 

@@ -1217,6 +1217,8 @@ pub(super) fn card_idea(track: &Track, works: &WorkIndex<'_>, now: Timestamp) ->
     (recommend.is_some() || held_until.is_some()).then_some(CardIdea {
         recommend,
         held_until,
+        confidence: None,
+        vetted: false,
     })
 }
 
@@ -1559,6 +1561,7 @@ mod tests {
                 by: None,
                 at: at(),
                 url: String::new(),
+                confidence: None,
             }),
             hold: None,
         });
@@ -1899,6 +1902,7 @@ mod tests {
             by: None,
             at: secs(offset),
             url: String::new(),
+            confidence: None,
         };
         let hold = |until, offset| IdeaHold {
             until: secs(until),
@@ -1961,6 +1965,8 @@ mod tests {
             Some(CardIdea {
                 recommend: Some(IdeaRecommendation::Adopt),
                 held_until: Some(secs(3600)),
+                confidence: None,
+                vetted: false,
             })
         );
         assert_eq!(
@@ -1968,6 +1974,8 @@ mod tests {
             Some(CardIdea {
                 recommend: Some(IdeaRecommendation::Decline),
                 held_until: None,
+                confidence: None,
+                vetted: false,
             })
         );
         assert_eq!(card(3), None);
@@ -1991,6 +1999,7 @@ mod tests {
                 by: None,
                 at: at(),
                 url: String::new(),
+                confidence: None,
             }),
             hold: None,
         };
@@ -2221,6 +2230,7 @@ mod tests {
                 by_policy: None,
                 reversal: None,
                 display: None,
+                suggestion: None,
             }];
             let card = track_cards(
                 &state,

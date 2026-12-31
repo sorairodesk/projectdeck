@@ -253,7 +253,7 @@ public enum AttentionMerge {
                 }
                 indexes.append(UInt32(found))
             }
-            return .success(.choice(ChoiceAnswer(indexes: indexes, edits: nil)))
+            return .success(.choice(ChoiceAnswer(indexes: indexes, edits: nil, reason: nil)))
         case .allow(let allow):
             if allow.edited_input != nil {
                 return .failure(Refusal("入力を直した許可は1件ずつ"))

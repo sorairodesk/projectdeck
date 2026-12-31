@@ -112,6 +112,7 @@ pub(super) fn read(
                     by,
                     at,
                     url: comment.url.clone(),
+                    confidence: None,
                 });
             }
             Some(IdeaMarker::Hold { until }) => {

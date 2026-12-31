@@ -177,6 +177,7 @@ impl Service {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         };
         self.record(&mut inner, now, DeckEvent::AttentionOpened(item))
     }

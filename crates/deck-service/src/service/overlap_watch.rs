@@ -811,6 +811,7 @@ fn pair_item(ask: &PairAsk, now: Timestamp) -> AttentionItem {
             until: None,
         }),
         display: None,
+        suggestion: None,
     }
 }
 
@@ -2105,6 +2106,7 @@ mod tests {
         answered.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1],
             edits: None,
+            reason: None,
         }));
         assert_eq!(chosen(&answered), Some(SPLIT_OPTION));
         answered.answer = None;

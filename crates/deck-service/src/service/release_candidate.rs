@@ -808,6 +808,7 @@ impl Service {
                 by_policy: None,
                 reversal: None,
                 display: None,
+                suggestion: None,
             }));
             self.record_all(&mut inner, now, events).map_err(cannot_ask)
         })();

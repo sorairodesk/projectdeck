@@ -251,6 +251,7 @@ impl Service {
                 by_policy: None,
                 reversal: None,
                 display: None,
+                suggestion: None,
             }));
         }
         if !events.is_empty() {

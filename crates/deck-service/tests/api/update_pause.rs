@@ -1222,6 +1222,7 @@ async fn work_waiting_for_an_answer_is_told_with_the_resume() {
     let resume = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let done = answer(&h, &ask.id, resume, "a").await;
     assert_eq!(done.status(), StatusCode::OK);
@@ -1918,6 +1919,7 @@ async fn a_stopped_track_is_not_continued_until_the_user_resumes_it() {
     let resume = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let answered = answer(&h, &ask.unwrap().id, resume, "resume").await;
     assert_eq!(answered.status(), StatusCode::OK);
