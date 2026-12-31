@@ -26,7 +26,7 @@
 
 use deck_store::CoordinatorRecord;
 
-use super::answer_line::{By, is_notice, refusal};
+use super::answer_line::{By, caution, is_notice, refusal};
 use super::sessions::Visibility;
 use super::*;
 use crate::service::decision_packs::AnswerVia;
@@ -747,6 +747,9 @@ impl Service {
                 _ => "断る理由（text）は、エージェントに渡らない。",
             }
             .into();
+        }
+        if let Some(caution) = caution(item) {
+            row["caution"] = caution.into();
         }
         if is_notice(&item.id) {
             row["caution"] =

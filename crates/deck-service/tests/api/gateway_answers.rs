@@ -4,6 +4,7 @@ use deck_agent::{ClaudeRuntime, ProcessCliLauncher};
 use deck_store::{ApprovalOpening, StoreWrite};
 use serde_json::{Value, json};
 
+use crate::budget_policy::{busy_five_hours, policy};
 use crate::common::*;
 use crate::gateway::{AlwaysReady, agent_token, enable_cloud, gateway_request, gateway_tool};
 use crate::overnight::night_until;
@@ -1631,4 +1632,170 @@ async fn a_named_destination_or_a_withdrawn_mark_keeps_the_ask_on_the_screen() {
     assert_ne!(again, id, "印は開いたあとに変えず、出し直しで置き換える");
     assert!(!g.is_open(&id).await);
     assert_eq!(g.read(&again).await["can_answer"], false);
+}
+
+/// Bash の権限の確認。`input` は CLI が渡す入力。
+fn bash(id: &str, session: &SessionId, input: Value, risk: RiskTier) -> AttentionItem {
+    let mut item = risky(id, session, Some(risk));
+    item.permission.as_mut().unwrap().input_preview = input.to_string();
+    item
+}
+
+const DRAFT_PR: &str =
+    "gh pr create --draft --base develop --title 'feat: x' --body \"Refs #1\n\n本文\"";
+
+/// 権限の確認で広げるのは、develop 向けの Draft PR の作成を今回だけ。自分のブランチの push は、段階が
+/// 「元に戻せる」になる（`deck-agent` の `risk.rs`）ので、もとから答えられる（#3129）。
+#[tokio::test]
+async fn a_draft_pr_to_develop_is_allowed_once_from_the_gateway() {
+    let g = Gateway::new().await;
+    let work = g.h.start(SessionRole::Work, "k").await.session.id;
+    let push = json!({ "command": "git push origin feature/x" });
+    g.open(bash("push", &work, push, RiskTier::ReversibleWrite));
+    let pr = json!({ "command": DRAFT_PR, "description": "Draft PR を作る" });
+    g.open(bash("pr", &work, pr, RiskTier::Irreversible));
+    let item = g.read("a-pr").await;
+    assert_eq!(item["actions"], json!(["allow", "deny"]), "{item}");
+    assert!(item["caution"].as_str().unwrap().contains("Draft PR"));
+    for id in ["a-push", "a-pr"] {
+        let (is_error, done) = g.answer(id, json!({ "action": "allow" })).await;
+        assert!(!is_error, "{done}");
+        assert_eq!(done["via"]["agent"], "duet");
+        assert_eq!(done["via"]["approval"], APPROVAL);
+    }
+    let once = PermissionDecision::Allow {
+        remember: false,
+        updated_input: None,
+    };
+    assert_eq!(g.permission_answers(), [once.clone(), once]);
+}
+
+#[tokio::test]
+async fn other_pushes_and_pull_requests_stay_on_the_screen() {
+    let g = Gateway::new().await;
+    let work = g.h.start(SessionRole::Work, "k").await.session.id;
+    let command = |command: &str| json!({ "command": command });
+    let inputs = [
+        command("git push --force origin feature/x"),
+        command("git push"),
+        command("git push origin develop"),
+        command("gh pr create --base develop --title t --body b"),
+        command("gh pr create --draft --base main --title t --body b"),
+        command(&format!("{DRAFT_PR} && git push -f")),
+        command("gh pr create --draft --base develop --title t --body \"$(cat x)\""),
+        command("gh pr ready 1"),
+        command("gh pr merge 1"),
+        // 伏せて見せる鍵らしい文字があると、利用者の見ていないものを公開する。
+        command(&format!(
+            "gh pr create --draft --base develop --title t --body 'ghp_{}'",
+            "a1B2".repeat(9)
+        )),
+        json!({ "command": DRAFT_PR, "dangerouslyDisableSandbox": true }),
+    ];
+    for (n, input) in inputs.into_iter().enumerate() {
+        let name = n.to_string();
+        g.open(bash(&name, &work, input.clone(), RiskTier::Irreversible));
+        let id = format!("a-{name}");
+        let item = g.read(&id).await;
+        assert_eq!(item["can_answer"], false, "{input}: {item}");
+        assert_eq!(item["version"], Value::Null, "{input}: {item}");
+        let arguments = json!({
+            "attention": id, "version": "x", "approval": APPROVAL, "action": "allow",
+        });
+        let (is_error, refused) = g.call("answer_attention", arguments).await;
+        assert!(is_error, "{input}: {refused}");
+        assert!(g.is_open(&id).await, "{input}");
+    }
+    assert!(g.permission_answers().is_empty());
+}
+
+#[tokio::test]
+async fn every_choice_of_a_budget_stop_can_be_answered() {
+    for (choice, key) in [
+        ("止めたままにする", None),
+        ("今回の1回だけ始める", Some("once")),
+        ("この企画のこの決まりを24時間外す", Some("skips")),
+    ] {
+        let g = Gateway::new().await;
+        busy_five_hours(&g.h);
+        policy(
+            &g.h,
+            r#"{"rules":[{"id":"five","five_hour_percent":80,"action":"stop"}]}"#,
+        );
+        let request = start_request(SessionRole::Work, "w");
+        assert!(
+            !g.h.post("/v2/sessions", &request)
+                .await
+                .status()
+                .is_success()
+        );
+        let state = g.h.state().await;
+        let ask = state
+            .attention
+            .iter()
+            .find(|a| a.id.0.starts_with("budget:"))
+            .expect("予算の判断待ち");
+        let id = ask.id.0.clone();
+        let item = g.read(&id).await;
+        assert_eq!(item["can_answer"], true, "{item}");
+        assert!(item["caution"].as_str().unwrap().contains("費用"));
+        let (is_error, done) = g
+            .answer(&id, json!({ "action": "choose", "choices": [choice] }))
+            .await;
+        assert!(!is_error, "{done}");
+        assert_eq!(done["via"]["agent"], "duet");
+        let kept = std::fs::read_to_string(g.h.home.path().join("budget-overrides.json"))
+            .map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        match key {
+            Some(key) => assert_eq!(kept.unwrap()[key].as_array().unwrap().len(), 1),
+            None => assert!(kept.is_err(), "止めたままは何も残さない"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_ideas_can_be_adopted_or_declined_but_not_recreated() {
+    let g = Gateway::new().await;
+    let with_options = |id: &str, options: [&str; 2]| {
+        let mut item = attention(id, AttentionKind::Decision);
+        item.options = options.iter().map(|o| (*o).to_owned()).collect();
+        item
+    };
+    for (n, choice) in ["Track にする", "足さない"].into_iter().enumerate() {
+        let id = format!("test-ideas:o:r:{n}");
+        g.open(with_options(&id, ["Track にする", "足さない"]));
+        let item = g.read(&id).await;
+        assert!(item["caution"].as_str().unwrap().contains("公開"), "{item}");
+        let (is_error, done) = g
+            .answer(&id, json!({ "action": "choose", "choices": [choice] }))
+            .await;
+        assert!(!is_error, "{done}");
+        assert_eq!(g.closed(&id).await.status, AttentionStatus::Answered);
+    }
+    let again = "test-ideas-again:o:r:1:1";
+    g.open(with_options(again, ["もう1度作る", "やめる"]));
+    assert_eq!(g.read(again).await["can_answer"], false);
+}
+
+/// 窓口で広げた分は、おやすみモードの夜の Deck は決めない。
+#[tokio::test]
+async fn at_night_the_deck_leaves_the_widened_asks_to_the_user() {
+    let g = Gateway::new().await;
+    let work = g.h.start(SessionRole::Work, "k").await.session.id;
+    g.open(bash(
+        "pr",
+        &work,
+        json!({ "command": DRAFT_PR }),
+        RiskTier::Irreversible,
+    ));
+    let mut ideas = attention("test-ideas:o:r:1", AttentionKind::Decision);
+    ideas.options = vec!["Track にする".into(), "足さない".into()];
+    ideas.recommended = Some(0);
+    g.open(ideas);
+    night_until(&g.h, T0 + 8 * 3600);
+    g.h.advance(20);
+    for id in ["a-pr", "test-ideas:o:r:1"] {
+        assert!(g.is_open(id).await, "{id}");
+    }
+    assert!(g.permission_answers().is_empty());
 }
