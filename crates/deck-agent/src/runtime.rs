@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, TurnId};
+use deck_api::{
+    DeckEvent, HostId, SendOutcome, SessionId, SessionSkill, Timestamp, TraceSpan, TurnId,
+};
 
 use approvals::track_events;
 use prepare::Preparation;
@@ -1078,7 +1080,16 @@ where
             let _ = self.close(&id);
             return Err(error);
         }
-        let pid = self.handle(&id)?.pid;
+        // 技能の一覧を聞く（#2431）。最初の発言のあとに書くので、書けなくても起動と最初の発言は変わらない。
+        // 答えは待たず、読むスレッドが受け取る。
+        let handle = self.handle(&id)?;
+        let ask = lock(&handle.machine).ask_skills();
+        if let Some(ask) = ask
+            && let Err(error) = handle.input.write(vec![ask], WRITE_LIMIT)
+        {
+            eprintln!("deck-agent: 技能の一覧を聞けない: {error}");
+        }
+        let pid = handle.pid;
         Ok(StartedSession {
             id,
             pid,
@@ -1260,6 +1271,12 @@ where
         self.apply(session, |machine| {
             Ok(((), machine.set_pausing(pausing, now())))
         })
+    }
+
+    fn skills(&self, session: &SessionId) -> Option<Vec<SessionSkill>> {
+        let handle = self.sessions.get(session).filter(|handle| !handle.closed)?;
+        let machine = lock(&handle.machine);
+        machine.exit_code().is_none().then(|| machine.skills())?
     }
 
     fn pause_view(&self, session: &SessionId) -> Option<PauseView> {

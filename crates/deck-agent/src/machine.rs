@@ -11,8 +11,8 @@ use deck_api::{
     ConversationMessage, DeckEvent, DenyAnswer, Freshness, HostId, MessageDelta, MessageRole,
     ObservationSource, OmitReason, OmittedBlock, OwnedProcess, Ownership, PERMISSION_WAIT_SECS,
     PermissionRequest, Provider, RiskTier, SessionId, SessionObservation, SessionRole,
-    SessionState, SpanStatus, SpanTokens, TextBlock, TimeoutDefault, Timestamp, ToolResultBlock,
-    ToolUseBlock, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
+    SessionSkill, SessionState, SpanStatus, SpanTokens, TextBlock, TimeoutDefault, Timestamp,
+    ToolResultBlock, ToolUseBlock, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
 };
 use serde_json::{Value, json};
 
@@ -147,6 +147,8 @@ pub(crate) struct Machine {
     pub closing: bool,
     /// 実行の記録（#160）。
     tracer: Tracer,
+    /// CLI が `initialize` に返した技能と独自のコマンド（#2431）。答えがまだなら `None`。
+    skills: Option<Vec<SessionSkill>>,
     /// いちばん外側で最後に受けた応答の、終わりのトークン数（#825）。
     streamed: Option<Streamed>,
     /// スパンの時刻に使う UNIX 時刻のミリ秒。`None` なら渡された `now` の秒から作る（試験で時刻を決める）。
@@ -244,6 +246,7 @@ impl Machine {
             follow_up: None,
             closing: false,
             tracer: Tracer::new(id_for_tracer),
+            skills: None,
             streamed: None,
             ms_clock: None,
         }
@@ -320,6 +323,16 @@ impl Machine {
         let mut out = Output::default();
         self.refresh(now, &mut out);
         out
+    }
+
+    /// 技能の一覧を聞く行（#2431）。一覧を出すのは作業の会話だけなので、ほかの役割は聞かない。
+    pub fn ask_skills(&self) -> Option<String> {
+        (self.session.role == Some(SessionRole::Work)).then(crate::skills::request)
+    }
+
+    /// CLI が返した技能の一覧。聞いていないか、答えがまだか、読めなければ `None`。
+    pub fn skills(&self) -> Option<Vec<SessionSkill>> {
+        self.skills.clone()
     }
 
     /// 発言を送る。返す値は (作業中だったので後で処理される, CLI に書く行を含む出力)。
@@ -850,6 +863,9 @@ impl Machine {
                 pause::received(&mut self.interrupting, &value);
                 if let Some(watch) = &mut self.kills {
                     watch.control_response(&value);
+                }
+                if let Some(skills) = crate::skills::read(&value) {
+                    self.skills = Some(skills);
                 }
             }
             Some("control_request") => self.control_request(&value, now, &mut out),
