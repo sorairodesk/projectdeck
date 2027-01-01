@@ -118,6 +118,7 @@ mod overnight_decide;
 mod pause_record;
 mod perf_watch;
 mod release_candidate;
+mod slow_run;
 pub(crate) use held_permission::answered_by_held;
 pub(crate) use merge_queue::is_promote;
 pub use release_candidate::ReleaseDesk;

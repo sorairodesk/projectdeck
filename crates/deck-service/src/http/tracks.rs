@@ -38,11 +38,13 @@ pub(super) fn dispatch(
             json(service.triage_track(&track, body(headers, payload)?)?)
         }
         // 型とルートだけを先に入れた（#1769）。保存と読み出しは次の PR で入れる。
-        TrackRoute::GetSlowRunSettings
-        | TrackRoute::SetSlowRunSetting
-        | TrackRoute::ListSlowRuns => Err(crate::service::api_error(
-            ApiErrorKind::Conflict,
-            "実行の「遅い」の設定と記録は、まだ対応していない",
-        )),
+        TrackRoute::GetSlowRunSettings => json(service.slow_run_settings()?),
+        TrackRoute::SetSlowRunSetting => {
+            json(service.set_slow_run_setting(&body(headers, payload)?)?)
+        }
+        TrackRoute::ListSlowRuns => {
+            let runs: SlowRunQuery = query(req.uri)?;
+            json(service.slow_runs(&runs)?)
+        }
     }
 }

@@ -302,6 +302,10 @@ impl Service {
     pub fn advance_track_progress(&self) -> Result<(), StoreError> {
         // もう動かした記録の続きで、bot の新しい仕事ではないので、停止中でも書く。
         self.write_move_reasons();
+        // 実行の「遅い」の記録（#1769）も観測の記録なので、停止中でも残す。失敗しても列は進める。
+        if let Err(error) = self.record_slow_runs() {
+            eprintln!("deck-service: 遅かった実行を記録できない: {error}");
+        }
         // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
         if !self.bot_running() {
             return Ok(());
