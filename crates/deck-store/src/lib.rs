@@ -27,6 +27,7 @@ mod legacy;
 mod messages;
 mod pick_image;
 mod repair;
+mod slow_run;
 mod sqlite;
 mod vault_index;
 
@@ -49,6 +50,7 @@ pub use legacy::{ImportReport, LegacyClaudeLink, LegacyCodexLink, LegacyTarget, 
 pub use messages::*;
 pub use pick_image::{PickImage, PickImageError, PickImageStore};
 pub use repair::{REPAIR_REASON, REPAIRABLE, RESTORE_ONLY, RepairPlan, plan_repair};
+pub use slow_run::*;
 pub use sqlite::{SUPPORTED_SCHEMA, SqliteStore};
 pub use vault_index::{
     VAULT_INDEX_SCHEMA_VERSION, VaultBacklinkRow, VaultIndex, VaultIndexFile, VaultIndexLink,
