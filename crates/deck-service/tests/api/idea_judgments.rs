@@ -11,14 +11,14 @@ use deck_sources::fake::FakeIdeaMaterials;
 use crate::common::*;
 use crate::gateway::{AlwaysReady, agent_token, enable_cloud, gateway_tool};
 
-struct Judged<J = FakeIdeaJudge> {
-    h: Harness,
-    judge: J,
+pub(crate) struct Judged<J = FakeIdeaJudge> {
+    pub(crate) h: Harness,
+    pub(crate) judge: J,
     materials: FakeIdeaMaterials,
 }
 
 /// Idea の列に `titles` の Issue（#1 から）を置く。
-fn ideas(titles: &[&str]) -> Judged {
+pub(crate) fn ideas(titles: &[&str]) -> Judged {
     ideas_with(titles, FakeIdeaJudge::default())
 }
 
@@ -67,7 +67,7 @@ impl<J> Judged<J> {
     }
 
     /// 始めて、終わるまで待つ。
-    async fn run(&self) -> IdeaJudgmentList {
+    pub(crate) async fn run(&self) -> IdeaJudgmentList {
         read::<IdeaJudgmentList>(self.start().await).await;
         self.wait().await
     }
@@ -107,7 +107,7 @@ impl<J> Judged<J> {
     }
 
     /// Issue の本文を書き直す。
-    fn rewrite(&self, number: u32, body: &str) {
+    pub(crate) fn rewrite(&self, number: u32, body: &str) {
         let mut state = self.materials.0.lock().unwrap();
         state.materials.get_mut(&number).unwrap().body = body.into();
     }
@@ -411,6 +411,7 @@ fn asking(idea: &IdeaToJudge, question: &str, options: &[&str]) -> JudgedIdea {
         reason: "理由".into(),
         question: Some(question.into()),
         options: options.iter().map(|o| (*o).to_string()).collect(),
+        confidence: None,
     }
 }
 

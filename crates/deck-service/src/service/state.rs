@@ -131,6 +131,16 @@ impl Service {
         super::track_attempts::fill_cards(&lock(&self.track_attempts), &mut tracks);
         self.before_problems(&state, &HashSet::new())
             .fill_cards(&mut tracks);
+        let vetted = self.vetted_ideas(&state);
+        for card in tracks.iter_mut().filter(|c| vetted.contains(&c.track.id)) {
+            let idea = card.display.idea.get_or_insert(CardIdea {
+                recommend: None,
+                held_until: None,
+                confidence: None,
+                vetted: false,
+            });
+            idea.vetted = true;
+        }
         round.into_inner().finish(&mut inner.moved);
         inner.fill_done_at(&mut tracks);
         laps.lap("看板");
