@@ -508,7 +508,7 @@ mod tests {
             }
         }
         assert_eq!(
-            found, 19,
+            found, 20,
             "隣接タグの enum の数が変わった（every_kind_matches_the_schema にも足す）"
         );
     }
