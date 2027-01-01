@@ -79,13 +79,24 @@ impl Carried {
         }
     }
 
-    /// 戻す文に、控えた文が段落として入っているか（ほかの文とつないで戻ることがある）。
+    /// 戻す文に、控えた文が段落として入っているか（ほかの文とつないで戻ることがある）。控えは前後の空白を
+    /// 落としてあるが、戻る文は欄のままなので、同じ行の前後に空白だけが残るのは同じ文と見る。
     pub fn found_in(&self, back: &str) -> bool {
         self.0.iter().any(|kept| {
             back.match_indices(kept.as_str()).any(|(at, _)| {
                 let (before, after) = (&back[..at], &back[at + kept.len()..]);
-                (before.is_empty() || before.ends_with('\n'))
-                    && (after.is_empty() || after.starts_with('\n'))
+                before
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                    && after
+                        .split('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
             })
         })
     }
@@ -756,6 +767,13 @@ mod tests {
         assert!(carried.found_in("前の文\n\n直して"));
         assert!(!carried.found_in("これも直して"));
         assert!(!carried.found_in("直してほしい"));
+        // 文の前後に空白（半角・全角）があっても、戻る文は欄のままなので分かる。
+        for sent in ["直して ", "直して\u{3000}", "  直して", "直して \r\n"] {
+            let mut carried = Carried::default();
+            carried.sent_from_field(sent, true);
+            assert!(carried.found_in(sent), "{sent:?}");
+            assert!(carried.found_in(&format!("{sent}\n\n次の文")), "{sent:?}");
+        }
         // 注意のない欄から同じ文を送ったら、控えは捨てる。
         carried.sent_from_field("直して", false);
         assert!(!carried.found_in("直して"));
