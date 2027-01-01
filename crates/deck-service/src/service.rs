@@ -102,6 +102,7 @@ mod export;
 mod fix_loop;
 mod gh_gate;
 mod icon_suggest;
+mod idea_confidence;
 mod idea_judgments;
 pub use idea_judgments::IdeaJudging;
 mod ideas;
@@ -493,6 +494,8 @@ pub struct Service {
     measurements: Mutex<measurement::Measurements>,
     /// Idea の一括の判定（`idea_judgments.rs`、#163）。持ったままほかのロックは取らない。
     idea_judgments: Mutex<idea_judgments::IdeaJudgments>,
+    /// 確度のしきい値と提案への答え（`idea_confidence.rs`、#203）。持ったままほかのロックは取らない。
+    idea_confidence: Mutex<idea_confidence::IdeaConfidence>,
     /// 判定役と材料の取得元。設定しなければ、判定は使えない。
     idea_judging: std::sync::OnceLock<IdeaJudging>,
     /// main へ入れる前の材料（`release_candidate.rs`、#252）。設定しなければ使えない。
@@ -1181,6 +1184,9 @@ impl Service {
             )),
             idea_judgments: Mutex::new(idea_judgments::IdeaJudgments::open(
                 data_dir.join(idea_judgments::IDEA_JUDGMENTS_FILE),
+            )),
+            idea_confidence: Mutex::new(idea_confidence::IdeaConfidence::open(
+                data_dir.join(idea_confidence::IDEA_CONFIDENCE_FILE),
             )),
             idea_judging: std::sync::OnceLock::new(),
             release_desk: std::sync::OnceLock::new(),

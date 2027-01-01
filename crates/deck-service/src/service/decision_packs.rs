@@ -454,6 +454,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_hides_a_key_in_the_reason_of_a_choice() {
+        let secret = format!("ghp_{}", "a".repeat(36));
+        let mut item = closed("d");
+        item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: None,
+            reason: Some(format!("{secret} を使うから")),
+        }));
+        let pack = pack(&StoredState::default(), item, 7, DecidedBy::User);
+        let line = serde_json::to_string(&pack).unwrap();
+        assert!(!line.contains(&secret), "{line}");
+        assert!(line.contains("を使うから"), "{line}");
+    }
+
+    #[test]
     fn a_pack_keeps_the_materials_and_hides_secrets() {
         let secret = format!("ghp_{}", "a".repeat(36));
         let mut item = closed("d");

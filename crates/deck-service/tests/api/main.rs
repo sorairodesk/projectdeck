@@ -44,6 +44,7 @@ mod gh_gate;
 mod harness;
 mod held_permission;
 mod icon_suggest;
+mod idea_confidence;
 mod idea_judgments;
 mod ideas;
 mod lane_drift;

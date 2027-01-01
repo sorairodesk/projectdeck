@@ -65,7 +65,7 @@ use super::dot_writes::{DotWrite, dot_requester, same_repo};
 use super::quoted::one_line;
 use super::stall_watch::track_prs;
 use super::{Inner, Service, is_dot_write, is_ended, lock, measurement, merge_queue, tracks};
-use super::{restart_permission, worktree_hooks};
+use super::{idea_confidence, restart_permission, worktree_hooks};
 
 /// 再起動のあとの「作業を再開するか」に答えがないまま、開いておく長さ（7日）。
 pub(super) const RESTART_ASK_KEEP_SECS: i64 = 7 * 24 * 60 * 60;
@@ -365,7 +365,15 @@ fn stale_reason(state: &Look<'_>, item: &AttentionItem, now: Timestamp) -> Optio
     if item.status != AttentionStatus::Open {
         return None;
     }
-    let reason = if merge_queue::is_promote(id) {
+    let reason = if let Some(suggestion) = &item.suggestion {
+        // 利用者が決めた Idea（採用・保留・見送り）の提案は要らない（`idea_confidence.rs`、#203）。
+        state
+            .tracks
+            .iter()
+            .find(|track| track.id == suggestion.track)
+            .is_none_or(|track| !idea_confidence::undecided(state, track))
+            .then_some("Idea はもう決まったか、提案の対象でなくなった")
+    } else if merge_queue::is_promote(id) {
         Some("Deck は main を進めなくなった")
     } else if is_dot_write(id) {
         write_reason(state, item)
