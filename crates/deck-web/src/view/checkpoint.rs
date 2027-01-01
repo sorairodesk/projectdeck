@@ -189,10 +189,6 @@ pub fn SessionCheckpointsView(
 
     // 差分を出しているチェックポイントの番号。出している間、一覧は隠すだけにする。
     let comparing = RwSignal::new(None::<u32>);
-    let back = NodeRef::<leptos::html::Button>::new();
-    back.on_load(move |button| {
-        let _ = button.focus();
-    });
     let close_diff = move |_| {
         let from = comparing.try_get_untracked().flatten();
         comparing.try_set(None);
@@ -204,9 +200,16 @@ pub fn SessionCheckpointsView(
 
     view! {
         <section class="checkpoint-view" aria-label="チェックポイント">
-            {move || comparing.get().map(|from| view! {
-                <button type="button" class="checkpoint-back" node_ref=back on:click=click_fn(close_diff)>"一覧へ戻る"</button>
-                <LazyCheckpointDiff session=session from=from list=list shown=shown />
+            {move || comparing.get().map(|from| {
+                // 参照は開くたびに作る。`on_load` は1回しか呼べず、1つを使い回すと2回目に落ちる。
+                let back = NodeRef::<leptos::html::Button>::new();
+                back.on_load(move |button| {
+                    let _ = button.focus();
+                });
+                view! {
+                    <button type="button" class="checkpoint-back" node_ref=back on:click=click_fn(close_diff)>"一覧へ戻る"</button>
+                    <LazyCheckpointDiff session=session from=from list=list shown=shown />
+                }
             })}
             <div class="checkpoint-view checkpoint-main-view" hidden=move || comparing.get().is_some()>
             <p class="hint">"今の worktree のファイル（コミットしていない変更と、追跡していないファイル）を残しておき、あとでその時点へ戻せます。戻すのはファイルだけで、会話とコミットは戻りません。"</p>
