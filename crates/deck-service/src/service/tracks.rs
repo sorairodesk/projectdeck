@@ -1048,6 +1048,8 @@ fn track_card(
         lane_overlaps: Vec::new(),
         proposed_by,
         idea: card_idea(track, works, now),
+        // 実行の費用とモデルは、まだ数えない（#2832 の次の PR）。
+        run: None,
     };
 
     TrackCard {

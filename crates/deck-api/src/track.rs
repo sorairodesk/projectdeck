@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-    CardIdea, Column, CoordinatorId, Freshness, IdempotencyKey, IssueNumber, PrRef, Priority,
-    ProjectId, RepoRef, SessionId, SessionState, Tag, Timestamp, TrackId, WorkRef,
+    CardIdea, CardRun, Column, CoordinatorId, Freshness, IdempotencyKey, IssueNumber, PrRef,
+    Priority, ProjectId, RepoRef, SessionId, SessionState, Tag, Timestamp, TrackId, WorkRef,
 };
 
 /// 会話の場所（チャンネル）。企画と Track から決まるので、表に保存しない。
@@ -485,6 +485,9 @@ pub struct CardDisplay {
     /// 表示の時点で決めたもので、画面は描くだけにする。なければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idea: Option<CardIdea>,
+    /// 実行の費用と使ったモデル（#2832）。まだ実行がない Track と、この欄を返す前のサービスでは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<CardRun>,
 }
 
 /// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
@@ -541,6 +544,7 @@ impl Default for CardDisplay {
             lane_overlaps: Vec::new(),
             proposed_by: None,
             idea: None,
+            run: None,
         }
     }
 }

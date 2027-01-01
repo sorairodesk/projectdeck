@@ -133,6 +133,7 @@ fn finished(id: &SessionId, turn: Option<TurnId>, stop_reason: Option<&str>) -> 
             cache_read_tokens: 0,
             cost_usd: 0.0,
         },
+        models: Vec::new(),
     })
 }
 

@@ -137,6 +137,7 @@ impl Harness {
                 cache_read_tokens: 0,
                 cost_usd: 0.0,
             },
+            models: Vec::new(),
         };
         self.dot.observe(&DeckEvent::TurnFinished(done), at(now));
         self.state_event(SessionState::Idle, None, now);
@@ -564,6 +565,7 @@ fn events_of_other_sessions_are_ignored() {
             cache_read_tokens: 0,
             cost_usd: 0.0,
         },
+        models: Vec::new(),
     });
     let before = h.dot.state().clone();
     h.dot.observe(&other, at(5));

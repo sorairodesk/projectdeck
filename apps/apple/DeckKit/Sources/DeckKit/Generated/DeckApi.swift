@@ -2302,6 +2302,40 @@ public struct CardIdea: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 費用がどこまで取れたか。まだ実行がない Track は [`CardRun`] そのものを省く。
+public enum CardCostState: String, Codable, Sendable, Equatable, Hashable {
+	/// 全部の実行の費用が取れた。
+	case complete
+	/// 一部の実行の費用が取れない。[`CardRun::cost_micro_usd`] は取れた分で、実際はそれ以上。
+	case partial
+	/// どの実行の費用も取れない。[`CardRun::cost_micro_usd`] は省く（0 ドルとは別）。
+	case unknown
+}
+
+/// 1本の Track の実行の記録（[`crate::CardDisplay::run`]）。
+public struct CardRun: Codable, Sendable, Equatable, Hashable {
+	public let cost_state: CardCostState
+	/// カードに出す費用の文言（`API換算 $1.23`、`API換算 $1.23以上`、`費用不明`）。
+	public let cost_label: String
+	/// 取れた費用の合計（100万分の1ドル）。[`CardCostState::Unknown`] では省く。
+	public let cost_micro_usd: Int64?
+	/// 費用が取れなかった理由。1件が1行の文。[`CardCostState::Complete`] では空。
+	public let missing: [String]?
+	/// カードに出すモデルの文言（`Opus 5.6`、`Opus 5.6 ほか1`）。モデルが分からなければ省く。
+	public let model_label: String?
+	/// 使ったモデルの名前すべて。先頭が代表。詳細に全部出す。
+	public let models: [String]?
+
+	public init(cost_state: CardCostState, cost_label: String, cost_micro_usd: Int64?, missing: [String]?, model_label: String?, models: [String]?) {
+		self.cost_state = cost_state
+		self.cost_label = cost_label
+		self.cost_micro_usd = cost_micro_usd
+		self.missing = missing
+		self.model_label = model_label
+		self.models = models
+	}
+}
+
 /// カードに描く値。deck-service が計算し、画面は描くだけにする。
 public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 出すタグ（3つまで）。`kanban:`、`priority:`、列と同じ意味のタグは除いてある。
@@ -2339,8 +2373,10 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// Idea の精査と保留（#163）。Idea の列の Track で、精査か続いている保留があるときに入る。サービスが
 	/// 表示の時点で決めたもので、画面は描くだけにする。なければ省く。
 	public let idea: CardIdea?
+	/// 実行の費用と使ったモデル（#2832）。まだ実行がない Track と、この欄を返す前のサービスでは省く。
+	public let run: CardRun?
 
-	public init(tags: [String], issue: CardIssue?, issues: [CardIssue]?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?, idea: CardIdea?) {
+	public init(tags: [String], issue: CardIssue?, issues: [CardIssue]?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?, idea: CardIdea?, run: CardRun?) {
 		self.tags = tags
 		self.issue = issue
 		self.issues = issues
@@ -2354,6 +2390,7 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 		self.lane_overlaps = lane_overlaps
 		self.proposed_by = proposed_by
 		self.idea = idea
+		self.run = run
 	}
 }
 
@@ -8344,14 +8381,18 @@ public struct TurnFinished: Codable, Sendable, Equatable, Hashable {
 	public let stop_reason: String?
 	public let duration_ms: UInt32
 	public let usage: Usage
+	/// このターンで実際に動いたモデルの ID。先頭が主なモデル。分からないターンと、この欄を足す前の版の
+	/// 記録では空で、省く。
+	public let models: [String]?
 
-	public init(session: SessionId, turn_id: TurnId?, is_error: Bool, stop_reason: String?, duration_ms: UInt32, usage: Usage) {
+	public init(session: SessionId, turn_id: TurnId?, is_error: Bool, stop_reason: String?, duration_ms: UInt32, usage: Usage, models: [String]?) {
 		self.session = session
 		self.turn_id = turn_id
 		self.is_error = is_error
 		self.stop_reason = stop_reason
 		self.duration_ms = duration_ms
 		self.usage = usage
+		self.models = models
 	}
 }
 
