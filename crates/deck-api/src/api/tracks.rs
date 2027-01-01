@@ -15,5 +15,11 @@ lane_routes! {
         /// [`crate::TriageTrackRequest`] → [`crate::Track`]。Idea の列の Track を保留か見送りにする
         /// （#163）。採用は [`TrackRoute::UpdateTrack`] で行う。
         TriageTrack = (Post, "/v2/tracks/{track}/triage", "triage_track"),
+        /// → [`crate::SlowRunSettingList`]。企画ごとの「遅い」のしきい値（#1769）。
+        GetSlowRunSettings = (Get, "/v2/slow-run-settings", "get_slow_run_settings"),
+        /// [`crate::SetSlowRunSettingRequest`] → [`crate::SlowRunSetting`]
+        SetSlowRunSetting = (Post, "/v2/slow-run-settings", "set_slow_run_setting"),
+        /// `?track=`（[`crate::SlowRunQuery`]）→ [`crate::SlowRunList`]。「遅い」の警告が出た実行の記録。
+        ListSlowRuns = (Get, "/v2/slow-runs", "list_slow_runs"),
     }
 }

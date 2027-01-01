@@ -147,7 +147,68 @@ pub fn cases() -> Vec<Case> {
         "event_track_archived",
         envelope(1219, DeckEvent::TrackUpdated(archived)),
     ));
+    cases.extend(slow_run_cases());
     cases
+}
+
+fn slow_run_cases() -> Vec<Case> {
+    let project = track_card().track.project;
+    let run = SlowRun {
+        track: track_card().track.id,
+        session: SessionId("0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01".into()),
+        running_since: at("2026-12-01T09:05:00Z"),
+        threshold_minutes: DEFAULT_SLOW_RUN_MINUTES,
+        noticed_at: at("2026-12-01T09:35:00Z"),
+        ended_at: Some(at("2026-12-01T09:50:00Z")),
+    };
+    let setting = SlowRunSetting {
+        project: project.clone(),
+        threshold: Some(SlowRunThreshold::Minutes(45)),
+    };
+    vec![
+        case("slow_run_setting", setting.clone()),
+        case(
+            "slow_run_setting_list",
+            SlowRunSettingList {
+                default_minutes: DEFAULT_SLOW_RUN_MINUTES,
+                settings: vec![
+                    setting,
+                    SlowRunSetting {
+                        project: ProjectId("sample-app".into()),
+                        threshold: Some(SlowRunThreshold::Off),
+                    },
+                ],
+            },
+        ),
+        case(
+            "set_slow_run_setting_request",
+            SetSlowRunSettingRequest {
+                project,
+                threshold: Some(SlowRunThreshold::Off),
+                idempotency_key: IdempotencyKey("9b2d6c1e-slow-run-0001".into()),
+            },
+        ),
+        case(
+            "slow_run_query",
+            SlowRunQuery {
+                track: Some(run.track.clone()),
+            },
+        ),
+        case(
+            "slow_run_list",
+            SlowRunList {
+                runs: vec![
+                    SlowRun {
+                        running_since: at("2026-12-01T10:00:00Z"),
+                        noticed_at: at("2026-12-01T10:30:00Z"),
+                        ended_at: None,
+                        ..run.clone()
+                    },
+                    run,
+                ],
+            },
+        ),
+    ]
 }
 
 pub fn root_schemas() -> Vec<(String, Value)> {
@@ -161,5 +222,10 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<CardIdea>(),
         schema::<Track>(),
         schema::<TrackProvenance>(),
+        schema::<SlowRunSetting>(),
+        schema::<SlowRunSettingList>(),
+        schema::<SetSlowRunSettingRequest>(),
+        schema::<SlowRunQuery>(),
+        schema::<SlowRunList>(),
     ]
 }

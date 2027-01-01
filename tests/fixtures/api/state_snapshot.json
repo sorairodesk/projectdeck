@@ -437,6 +437,7 @@
         "state": "draft",
         "url": "https://github.com/example/project-deck/pull/134"
       },
+      "running_since": "2026-12-01T09:05:00Z",
       "sessions": [
         {
           "name": "Track の型",
@@ -450,6 +451,7 @@
           "state": "done"
         }
       ],
+      "slow_at": "2026-12-01T09:35:00Z",
       "sort_key": "0-1-8000000000",
       "track": {
         "after": [

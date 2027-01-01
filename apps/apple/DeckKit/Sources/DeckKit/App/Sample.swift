@@ -81,7 +81,7 @@ public enum Sample {
             enqueue: GitHubItem(repo: repo, number: 22), order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: nil, idea: nil)
         return [
             TrackCard(
-                track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, done_at: nil, open_attention: 0,
+                track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, done_at: nil, running_since: nil, slow_at: nil, open_attention: 0,
                 pr: pr(22, .open), sort_key: "0", display: display, lane_lock: nil, sessions: nil),
             museProposal(now: now),
             ideaCard("t-plant-21", 21, "鉢ごとの日当たりを記録する", CardIdea(recommend: .adopt, held_until: nil, confidence: nil, vetted: nil), now: now),
@@ -117,7 +117,7 @@ public enum Sample {
             tags: [], issue: nil, issues: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
             enqueue: nil, order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: nil, idea: idea)
         return TrackCard(
-            track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, done_at: nil, open_attention: 0,
+            track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, done_at: nil, running_since: nil, slow_at: nil, open_attention: 0,
             pr: nil, sort_key: "2\(issue)", display: display, lane_lock: nil, sessions: nil)
     }
 
@@ -134,7 +134,7 @@ public enum Sample {
             tags: [], issue: nil, issues: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
             enqueue: nil, order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: "Muse", idea: nil)
         return TrackCard(
-            track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, done_at: nil, open_attention: 0,
+            track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, done_at: nil, running_since: nil, slow_at: nil, open_attention: 0,
             pr: nil, sort_key: "1", display: display, lane_lock: nil, sessions: nil)
     }
 

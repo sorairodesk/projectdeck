@@ -1058,6 +1058,9 @@ fn track_card(
         moved_at,
         // 版の履歴を読むので、看板を作ったあとに `moved.rs` で埋める。
         done_at: None,
+        // 実行の始まりと「遅い」になる時刻は、まだ計算しない（#1769 の次の PR）。
+        running_since: None,
+        slow_at: None,
         open_attention,
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),
