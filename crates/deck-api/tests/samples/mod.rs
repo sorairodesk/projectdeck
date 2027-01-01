@@ -437,6 +437,7 @@ fn track_card() -> TrackCard {
         freshness: Freshness::Fresh,
         observed_at: Some(at("2026-12-01T09:19:00Z")),
         moved_at: Some(at("2026-12-01T09:18:00Z")),
+        done_at: None,
         open_attention: 1,
         pr: Some(PrRef {
             number: 134,

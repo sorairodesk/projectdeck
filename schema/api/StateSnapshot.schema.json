@@ -3223,6 +3223,17 @@
           },
           "description": "カードに描く値（タグ、Issue と PR の行き先、Agent の表示）。"
         },
+        "done_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後に Done の列に入った時刻。Done でない Track、時刻が分からない Track、この欄を返す前の\nサービスでは省く。[`Track::updated_at`] は列の移動のほかでも進むので、代わりにしない。"
+        },
         "freshness": {
           "$ref": "#/$defs/Freshness",
           "description": "`activity` の元にした観測の新しさ。応答を作った時刻（`generated_at`）で判定した値で、\n古い応答を出すときは [`Freshness::for_display`] で下げる。"
