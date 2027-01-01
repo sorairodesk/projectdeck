@@ -381,6 +381,34 @@ pub fn cases() -> Vec<Case> {
         case("checkpoint_diff", checkpoint_diff()),
         case("checkpoint_diff_worktree", checkpoint_diff_worktree()),
         case(
+            "session_skill_list",
+            skill_list(
+                SkillListState::Ready,
+                vec![
+                    SessionSkill {
+                        name: "code-review".into(),
+                        description: "今の差分を見直す".into(),
+                    },
+                    SessionSkill {
+                        name: "release-notes".into(),
+                        description: String::new(),
+                    },
+                ],
+            ),
+        ),
+        case(
+            "session_skill_list_empty",
+            skill_list(SkillListState::Ready, Vec::new()),
+        ),
+        case(
+            "session_skill_list_not_yet",
+            skill_list(SkillListState::NotYet, Vec::new()),
+        ),
+        case(
+            "session_skill_list_not_offered",
+            skill_list(SkillListState::NotOffered, Vec::new()),
+        ),
+        case(
             "binding_request",
             BindingRequest {
                 binding: WorkBinding {
@@ -421,9 +449,18 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<RestoreCheckpointOutcome>(),
         schema::<CheckpointDiffQuery>(),
         schema::<CheckpointDiff>(),
+        schema::<SessionSkillList>(),
         schema::<BindingRequest>(),
         schema::<WorkBinding>(),
     ]
+}
+
+fn skill_list(state: SkillListState, skills: Vec<SessionSkill>) -> SessionSkillList {
+    SessionSkillList {
+        session: session_owned().id,
+        state,
+        skills,
+    }
 }
 
 /// 作業の変更。コミットした変更と、追跡していない新しいファイル、バイナリ。

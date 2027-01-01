@@ -161,6 +161,9 @@ final class ConformanceTests: XCTestCase {
         case "restore_checkpoint_outcome": try roundTrip(RestoreCheckpointOutcome.self, name)
         case "checkpoint_diff_query": try roundTrip(CheckpointDiffQuery.self, name)
         case "checkpoint_diff", "checkpoint_diff_worktree": try roundTrip(CheckpointDiff.self, name)
+        case "session_skill_list", "session_skill_list_empty", "session_skill_list_not_yet",
+             "session_skill_list_not_offered":
+            try roundTrip(SessionSkillList.self, name)
         case "create_vault_doc_request": try roundTrip(CreateVaultDocRequest.self, name)
         case "save_vault_doc_request": try roundTrip(SaveVaultDocRequest.self, name)
         case "vault_doc", "vault_doc_image": try roundTrip(VaultDoc.self, name)

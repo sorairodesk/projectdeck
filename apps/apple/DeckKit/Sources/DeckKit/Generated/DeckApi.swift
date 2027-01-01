@@ -7280,6 +7280,43 @@ public struct SessionSaid: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 技能か独自のコマンド1つ。
+public struct SessionSkill: Codable, Sendable, Equatable, Hashable {
+	/// 名前。先頭の「/」は付けない。
+	public let name: String
+	/// 説明。CLI が返さなければ空。
+	public let description: String
+
+	public init(name: String, description: String) {
+		self.name = name
+		self.description = description
+	}
+}
+
+/// 技能の一覧の状態。
+public enum SkillListState: String, Codable, Sendable, Equatable, Hashable {
+	/// この会話では一覧を出さない。画面は「/」に何も出さない。
+	case notOffered = "not_offered"
+	/// 出す会話だが、一覧がまだない。画面は「技能の一覧はまだありません」と出す。
+	case notYet = "not_yet"
+	/// 一覧がある（0件のこともある）。
+	case ready
+}
+
+/// 会話の技能の一覧。
+public struct SessionSkillList: Codable, Sendable, Equatable, Hashable {
+	public let session: SessionId
+	public let state: SkillListState
+	/// [`SkillListState::Ready`] 以外では空。
+	public let skills: [SessionSkill]
+
+	public init(session: SessionId, state: SkillListState, skills: [SessionSkill]) {
+		self.session = session
+		self.state = state
+		self.skills = skills
+	}
+}
+
 /// 1つの先の設定を、この内容に置き換える（`POST /v2/agent-settings`）。省いた項目は継承に戻す。
 /// モデルが使えるかは、ここでは確かめず、起動のときに `claude` が確かめる。
 public struct SetAgentSettingsRequest: Codable, Sendable, Equatable, Hashable {
