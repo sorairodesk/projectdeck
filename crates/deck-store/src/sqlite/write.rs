@@ -2,10 +2,10 @@
 
 use deck_api::{
     AgentSession, AgentSettings, ApprovalMode, AttentionAnswer, AttentionItem, AttentionResolved,
-    AttentionStatus, BindingTarget, ChannelRef, ContentBlock, ConversationMessage, DeckEvent,
-    DotApproval, IdeaIssueSetting, MergeQueueEntry, NewThread, Ownership, PrReview, ProgressReport,
-    ProjectSummary, Rev, SettingsTarget, SourceStatus, ThreadPost, ThreadSession, TimelineEntry,
-    Timestamp, Track, TrackItem, Truncation, TurnFinished, WorkBinding, WorkSummary,
+    AttentionStatus, BindingTarget, ChannelRef, ChoiceAnswer, ContentBlock, ConversationMessage,
+    DeckEvent, DotApproval, IdeaIssueSetting, MergeQueueEntry, NewThread, Ownership, PrReview,
+    ProgressReport, ProjectSummary, Rev, SettingsTarget, SourceStatus, ThreadPost, ThreadSession,
+    TimelineEntry, Timestamp, Track, TrackItem, Truncation, TurnFinished, WorkBinding, WorkSummary,
 };
 use rusqlite::{Connection, OptionalExtension, named_params, params};
 
@@ -735,6 +735,18 @@ fn insert_answer(
         "INSERT INTO answers(rev, kind, text, remember) VALUES (?1, ?2, ?3, ?4)",
         params![rev.0, kind, body, remember],
     )?;
+    // 理由のある答えにだけ書く（#203）。理由のないものは NULL のままで、列のない旧い版の保存先（旧版の挙動を
+    // 確かめる試験）にも書ける。
+    if let AttentionAnswer::Choice(ChoiceAnswer {
+        reason: Some(reason),
+        ..
+    }) = answer
+    {
+        c.execute(
+            "UPDATE answers SET reason = ?2 WHERE rev = ?1",
+            params![rev.0, reason],
+        )?;
+    }
     for (pos, choice) in indexes.iter().enumerate() {
         c.execute(
             "INSERT INTO answer_indexes(rev, pos, choice) VALUES (?1, ?2, ?3)",
@@ -813,6 +825,15 @@ fn insert_attention(c: &Connection, rev: Rev, item: &AttentionItem) -> Result<()
         c.execute(
             "UPDATE attention SET high_impact = ?2 WHERE rev = ?1",
             params![rev.0, item.high_impact],
+        )?;
+    }
+    // 提案の判断待ちにだけ、中身を JSON の本文で書く（#203）。ほかは NULL のまま。
+    if let Some(suggestion) = &item.suggestion {
+        let body = serde_json::to_string(suggestion)
+            .map_err(|error| StoreError::Io(format!("提案を保存できない: {error}")))?;
+        c.execute(
+            "UPDATE attention SET suggestion = ?2 WHERE rev = ?1",
+            params![rev.0, body],
         )?;
     }
     for (pos, label) in item.options.iter().enumerate() {

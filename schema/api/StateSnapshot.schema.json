@@ -684,6 +684,17 @@
         "status": {
           "$ref": "#/$defs/AttentionStatus"
         },
+        "suggestion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaSuggestion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Idea の提案の判断待ちなら、その中身。ほかの判断待ちと、欄がない前の版の判断待ちは省く。"
+        },
         "work": {
           "anyOf": [
             {
@@ -1004,6 +1015,16 @@
     "CardIdea": {
       "description": "看板のカードに出す Idea の精査と保留（[`crate::CardDisplay::idea`]）。サービスが表示の時点で決める。",
       "properties": {
+        "confidence": {
+          "description": "いちばん新しい精査の確度（[`IdeaReview::confidence`]）。確度がなければ省く。権限の境界ではない。",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "held_until": {
           "anyOf": [
             {
@@ -1025,6 +1046,10 @@
             }
           ],
           "description": "いちばん新しい精査の勧め。精査がなければ省く。"
+        },
+        "vetted": {
+          "description": "精査済みの印。確度が企画のしきい値（[`crate::IdeaConfidenceSetting`]）以上のときに付ける。確度か\nしきい値がなければ付けない。看板の列は増やさない。自動で進めるのはこの印までで、採用（Idea → Todo）は\n利用者だけが決める。確度は目安で、この印を権限の判断に使わない。",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -1239,6 +1264,13 @@
             "type": "integer"
           },
           "type": "array"
+        },
+        "reason": {
+          "description": "この答えを選んだ理由。まとめて判断しても、判断待ち1件ごとに持つ。記録に残すための欄で、ない答え（前の\n版を含む）は理由なし。保存の実装（#203）が入るまでは残らない。",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1634,6 +1666,16 @@
             "null"
           ]
         },
+        "confidence": {
+          "description": "確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは\n「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を\n含む）は「確度なし」として省き、自動で進めない。",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "recommend": {
           "$ref": "#/$defs/IdeaRecommendation",
           "description": "勧め。"
@@ -1652,6 +1694,37 @@
         "text_markdown",
         "at",
         "url"
+      ],
+      "type": "object"
+    },
+    "IdeaSuggestion": {
+      "description": "確度がしきい値に届かず、利用者の判断を待つ Idea の提案（[`AttentionItem::suggestion`]）。\n\n確度は目安で、権限の境界ではない。自動で進めるのは「精査済み」の印（[`crate::CardIdea::vetted`]）までで、\n採用は利用者だけが決める。この判断待ちの `options` にも採用は入れない。",
+      "properties": {
+        "confidence": {
+          "description": "確度（0〜100、エージェントの自己申告）。",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rationale_markdown": {
+          "description": "根拠（Markdown）。",
+          "type": "string"
+        },
+        "recommend": {
+          "$ref": "#/$defs/IdeaRecommendation",
+          "description": "精査の勧め。読むための情報で、`adopt` でも採用はしない。"
+        },
+        "track": {
+          "$ref": "#/$defs/TrackId",
+          "description": "提案の対象の Track。"
+        }
+      },
+      "required": [
+        "track",
+        "confidence",
+        "recommend",
+        "rationale_markdown"
       ],
       "type": "object"
     },
@@ -3149,6 +3222,17 @@
             "tags": []
           },
           "description": "カードに描く値（タグ、Issue と PR の行き先、Agent の表示）。"
+        },
+        "done_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後に Done の列に入った時刻。Done でない Track、時刻が分からない Track、この欄を返す前の\nサービスでは省く。[`Track::updated_at`] は列の移動のほかでも進むので、代わりにしない。"
         },
         "freshness": {
           "$ref": "#/$defs/Freshness",

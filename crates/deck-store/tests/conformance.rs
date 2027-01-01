@@ -150,6 +150,7 @@ fn attention(id: &str) -> AttentionItem {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 
@@ -242,6 +243,7 @@ fn batches() -> Vec<Vec<DeckEvent>> {
                     by: Some("muse".into()),
                     at: at(5),
                     url: "c1".into(),
+                    confidence: None,
                 }),
                 hold: Some(IdeaHold {
                     until: at(500),
@@ -306,10 +308,12 @@ fn batches() -> Vec<Vec<DeckEvent>> {
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1, 0],
             edits: None,
+            reason: None,
         })),
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![],
             edits: None,
+            reason: None,
         })),
         Some(AttentionAnswer::Text(TextAnswer { text: "x".into() })),
         Some(AttentionAnswer::Allow(AllowAnswer {
@@ -321,6 +325,7 @@ fn batches() -> Vec<Vec<DeckEvent>> {
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: Some("題を短くして".into()),
+            reason: None,
         })),
         Some(AttentionAnswer::Allow(AllowAnswer {
             remember: false,
@@ -368,6 +373,7 @@ fn batches() -> Vec<Vec<DeckEvent>> {
         answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         })),
         resolved_at: at(5),
         resolution: Some(deck_api::AttentionResolution::Expired),
@@ -638,6 +644,7 @@ fn assert_edits(store: &dyn DeckStore) {
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: Some("題を短くして".into()),
+            reason: None,
         }))
     );
     let allow = store.attention(&AttentionId("answer-6".into())).unwrap();

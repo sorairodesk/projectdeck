@@ -18,7 +18,7 @@ use super::{
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
 };
 use crate::devices::placement::AskedBy;
-use crate::{DeviceSettings, GuardedDirs, WorkHint, check_model, view};
+use crate::{DeviceSettings, GuardedDirs, WorkHint, WorkdirFailure, check_model, view};
 use deck_sources::TranscriptBlock;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -139,6 +139,34 @@ fn from_transcript(session: &AgentSession) -> bool {
 
 /// 端末に作業フォルダを用意できない断りの文の頭。
 pub(super) const DEVICE_FOLDER: &str = "端末に作業フォルダを用意できない";
+
+/// 作業を始められない断り。`failure` は、待っても直らないと分かる失敗の種類。
+#[derive(Debug)]
+pub(super) struct StartRefusal {
+    pub error: ApiError,
+    pub failure: Option<WorkdirFailure>,
+}
+
+impl From<ApiError> for StartRefusal {
+    fn from(error: ApiError) -> Self {
+        Self {
+            error,
+            failure: None,
+        }
+    }
+}
+
+impl From<deck_store::StoreError> for StartRefusal {
+    fn from(error: deck_store::StoreError) -> Self {
+        ApiError::from(error).into()
+    }
+}
+
+impl From<StartRefusal> for ApiError {
+    fn from(refusal: StartRefusal) -> Self {
+        refusal.error
+    }
+}
 
 /// 新しく起こすセッションの指定。
 #[derive(Clone, Copy)]
@@ -724,7 +752,7 @@ impl Service {
         &self,
         role: SessionRole,
         targets: &'a [BindingTarget],
-    ) -> Result<&'a BindingTarget, ApiError> {
+    ) -> Result<&'a BindingTarget, StartRefusal> {
         let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
         {
             let inner = lock(&self.inner);
@@ -757,14 +785,35 @@ impl Service {
         role: SessionRole,
         primary: &BindingTarget,
         hint: WorkHint<'_>,
-    ) -> Result<PathBuf, ApiError> {
+    ) -> Result<PathBuf, StartRefusal> {
         if role == SessionRole::Work {
             self.check_has_clone(primary)?;
         }
         (self.workspaces)(role, primary, hint).map_err(|reason| match is_guard_refusal(&reason) {
-            true => guard_refusal(reason),
-            false => conflict(format!("作業フォルダを用意できない: {reason}")),
+            true => guard_refusal(reason.into()).into(),
+            false => StartRefusal {
+                failure: reason.failure(),
+                error: conflict(format!("作業フォルダを用意できない: {reason}")),
+            },
         })
+    }
+
+    /// bot か Deck が始めようとした作業が、待っても直らないわけで始まらなかったら、ここで1回だけ Track の失敗に
+    /// 数える。利用者が画面から始めたものは数えない。
+    fn count_refused_start(
+        &self,
+        role: SessionRole,
+        asked: AskedBy<'_>,
+        targets: &[BindingTarget],
+        refusal: StartRefusal,
+    ) -> ApiError {
+        if role == SessionRole::Work
+            && matches!(asked, AskedBy::Bot(_))
+            && let Some(failure) = refusal.failure
+        {
+            self.count_failed_start(targets, failure);
+        }
+        refusal.error
     }
 
     /// 新しいセッションを起動して `targets` に紐づける。作業フォルダと企画の設定は、最初の紐づけ先から
@@ -789,7 +838,9 @@ impl Service {
             AskedBy::User => StartedBy::Manual,
             AskedBy::Bot(_) => StartedBy::Bot,
         };
-        let primary = self.check_start_targets(role, &targets)?;
+        let primary = self
+            .check_start_targets(role, &targets)
+            .map_err(|refusal| self.count_refused_start(role, asked, &targets, refusal))?;
         // 企画ごとの上限（#484）。利用者が画面から始めるものは止めない。
         if role == SessionRole::Work && matches!(asked, AskedBy::Bot(_)) {
             self.check_project_cap(&targets)?;
@@ -970,8 +1021,9 @@ impl Service {
                     guarded: &[],
                     ..hint
                 };
-                (remote.workspaces)(role, primary, hint).map_err(|reason| {
-                    conflict(format!("{DEVICE_FOLDER}（{}）: {reason}", device.name))
+                (remote.workspaces)(role, primary, hint).map_err(|reason| StartRefusal {
+                    failure: reason.failure(),
+                    error: conflict(format!("{DEVICE_FOLDER}（{}）: {reason}", device.name)),
                 })
             }
             None => self.folder_here(role, primary, hint),
@@ -983,11 +1035,13 @@ impl Service {
                 self.devices.note_no_folder(host, primary, self.clock.now());
                 eprintln!(
                     "deck-service: 利用枠が切れていない {} で作業を始められないので、枠が戻るのを待つ: {}",
-                    host.0, error.message
+                    host.0, error.error.message
                 );
                 return Err(wait(limit, &waited));
             }
-            (Err(error), None) => return Err(error),
+            (Err(refusal), None) => {
+                return Err(self.count_refused_start(role, asked, &targets, refusal));
+            }
         };
         if !spent.is_empty() {
             let spent: Vec<&str> = spent.iter().map(|host| host.0.as_str()).collect();

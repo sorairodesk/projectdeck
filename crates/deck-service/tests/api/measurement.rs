@@ -522,6 +522,7 @@ async fn exceptions_are_asked_once_and_the_answer_is_shown_with_the_result() {
     let choice = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![1],
         edits: None,
+        reason: None,
     });
     read::<AttentionItem>(answer(&h, &ask.id, choice, "c").await).await;
     let decided = listed(&h).await.pop().unwrap();

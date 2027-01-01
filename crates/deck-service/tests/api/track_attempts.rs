@@ -74,6 +74,7 @@ fn choice(index: u32) -> AttentionAnswer {
     AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![index],
         edits: None,
+        reason: None,
     })
 }
 
@@ -1305,4 +1306,119 @@ async fn a_resume_after_an_earlier_merge_keeps_the_reasons() {
     start(&h, &app).await;
     let prompt = last_prompt(&h);
     assert_eq!(prompt.matches("次の段のわけ").count(), 3, "{prompt}");
+}
+
+/// 作業を始める前の失敗のわけ。道のりとエラー文は、カードにも判断待ちにも出さない。
+const RAW: &str = "git worktree add /home/deck/wt: fatal: 128";
+
+fn fail_folder(h: &Harness, failure: Option<WorkdirFailure>) {
+    *h.folder_fails.lock().unwrap() = Some(match failure {
+        Some(failure) => WorkdirError::new(RAW, failure),
+        None => "GitHub につながらず、確かめられない".into(),
+    });
+}
+
+async fn badge(h: &Harness) -> String {
+    let card = card_of(&h.state().await, 1);
+    let badge = card.display.order.and_then(|order| order.badge);
+    badge.map(|badge| badge.label).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn failures_before_a_session_stop_the_track_and_show_on_the_todo_card() {
+    for (failure, sentence) in [
+        (
+            WorkdirFailure::MissingBase,
+            "merge 先のブランチが GitHub にありません",
+        ),
+        (
+            WorkdirFailure::Worktree,
+            "作業フォルダ（worktree）を用意できませんでした",
+        ),
+    ] {
+        let (h, app) = dot_harness(MemoryStore::default()).await;
+        let args = serde_json::json!({ "track": track_id(&h, 1).await, "prompt": "実装して" });
+        fail_folder(&h, Some(failure));
+        for n in 1..=3 {
+            assert!(stops(&h).await.is_empty(), "3回までは止めない");
+            refused(&app, "start_track_session", args.clone()).await;
+            assert_eq!(count(&h), n, "1回の開始は1回と数える");
+            assert_eq!(card_of(&h.state().await, 1).track.column, Column::Todo);
+            let head = match n {
+                3 => "停止中 3/3回（再開は利用者が選ぶ）".to_owned(),
+                n => format!("失敗 {n}/3回"),
+            };
+            assert_eq!(badge(&h).await, format!("{head}：{sentence}"));
+        }
+        let asks = stops(&h).await;
+        assert_eq!(asks.len(), 1);
+        let ask = &asks[0];
+        assert!(
+            ask.ask.contains(&format!("3回目: {sentence}")),
+            "{}",
+            ask.ask
+        );
+        assert!(!ask.ask.contains("/home/deck"), "{}", ask.ask);
+        assert_eq!(ask.session, None);
+        let file = std::fs::read_to_string(h.home.path().join("track-attempts.json")).unwrap();
+        assert!(file.contains(r#""session": """#), "{file}");
+        // 止めたあとは、作業フォルダを試しもせず、数も増えない。
+        let text = refused(&app, "start_track_session", args.clone()).await;
+        assert!(text.contains("止めている"), "{text}");
+        assert_eq!(count(&h), 3);
+
+        let answered = answer(&h, &ask.id, choice(0), "resume").await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        assert!(stops(&h).await.is_empty());
+        assert_eq!(count(&h), 0);
+        *h.folder_fails.lock().unwrap() = None;
+        written(&app, "start_track_session", args).await;
+    }
+}
+
+#[tokio::test]
+async fn what_may_clear_by_itself_or_the_user_starts_is_not_counted() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let args = serde_json::json!({ "track": track_id(&h, 1).await, "prompt": "実装して" });
+    // 種類のない失敗（GitHub や端末につながらないなど）。
+    fail_folder(&h, None);
+    for _ in 0..3 {
+        refused(&app, "start_track_session", args.clone()).await;
+    }
+    // 利用者が画面から始めたもの。
+    fail_folder(&h, Some(WorkdirFailure::Worktree));
+    let mut request = start_request(SessionRole::Work, "screen");
+    request.target = BindingTarget::Work(work_ref(1));
+    let response = h.post("/v2/sessions", &request).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(count(&h), 0);
+    assert!(stops(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_automatic_start_is_one_failure_on_one_badge() {
+    let (h, _app) = dot_harness(MemoryStore::default()).await;
+    fail_folder(&h, Some(WorkdirFailure::MissingBase));
+    let request = SetTrackAfterRequest {
+        after: vec![TrackId(track_id(&h, 2).await)],
+        auto_start: true,
+        prompt: None,
+        idempotency_key: key("after"),
+    };
+    let path = format!("/v2/tracks/{}/after", track_id(&h, 1).await);
+    assert_eq!(h.post(&path, &request).await.status(), StatusCode::OK);
+    let mut done = work_summary(2, Column::Done);
+    done.pr = Some(pr(PrState::Merged));
+    h.works.lock().unwrap().works[1] = done;
+    h.service.poll_works().unwrap();
+    h.service.start_ready_tracks().unwrap();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(count(&h), 1);
+    let auto = card_of(&h.state().await, 1).track.auto_start.unwrap();
+    // 記録にはエラー文が残る（道のりは `api_error` が伏せる）が、札には出さない。
+    assert!(auto.started.unwrap().error.unwrap().contains("fatal: 128"));
+    assert_eq!(
+        badge(&h).await,
+        "自動の開始に失敗 1/3回：merge 先のブランチが GitHub にありません"
+    );
 }

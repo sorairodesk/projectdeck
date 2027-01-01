@@ -45,6 +45,7 @@ fn item(id: &str, kind: AttentionKind) -> AttentionItem {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 
@@ -283,6 +284,7 @@ fn an_unconfirmed_resume_is_told_and_not_offered_again() {
             let choice = AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0],
                 edits: None,
+                reason: None,
             });
             let error = answer(&h, &ask.id, choice).unwrap_err();
             assert!(error.message.contains("届いたかは分からない"), "{error:?}");

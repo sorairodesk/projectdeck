@@ -7,8 +7,10 @@ use deck_store::{
     StoreLocation, StoreWrite, TrackRecord,
 };
 
-/// いまの最新の版（CI の注記の欄を足す移行）。移行を足すときはここだけ直す。
-const LATEST: u32 = 48;
+/// いまの最新の版（提案の中身と答えの理由の欄を足す移行）。移行を足すときはここだけ直す。
+const LATEST: u32 = 49;
+/// 提案の中身と答えの理由の移行（V49）の直前の版。
+const BEFORE_SUGGESTION: usize = 48;
 /// 影響の印の移行（V44）の直前の版。
 const BEFORE_IMPACT_MARK: usize = 43;
 /// bot の一時停止の表の移行（V45）の直前の版。
@@ -1003,6 +1005,7 @@ fn open_decision(id: &str) -> AttentionItem {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 
@@ -1277,6 +1280,97 @@ fn a_v43_store_gains_the_impact_mark_and_stays_open_to_v43() {
         ("yes", Some(true)),
     ];
     assert_eq!(read, expect.map(|(id, mark)| (id.to_string(), mark)));
+}
+
+/// 開いた判断待ち `id` を、`reason` を添えた答えで閉じる出来事。
+fn answered(id: &str, reason: Option<&str>) -> DeckEvent {
+    DeckEvent::AttentionResolved(AttentionResolved {
+        id: AttentionId(id.into()),
+        status: AttentionStatus::Answered,
+        answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: None,
+            reason: reason.map(Into::into),
+        })),
+        resolved_at: at2(),
+        resolution: None,
+    })
+}
+
+/// 判断待ち `id` の、提案の中身と答えの理由。
+fn suggestion_and_reason(
+    store: &SqliteStore,
+    id: &str,
+) -> (Option<IdeaSuggestion>, Option<String>) {
+    let item = store.attention(&AttentionId(id.into())).unwrap();
+    let reason = match item.answer {
+        Some(AttentionAnswer::Choice(choice)) => choice.reason,
+        _ => None,
+    };
+    (item.suggestion, reason)
+}
+
+/// #203: V48 の保存先を開くと、前の判断待ちと答えは提案も理由も「ない」と読める。新しい版で書いた提案と理由は
+/// 読み戻せて、`min_reader` は上がらない。前の版（V48 までの移行だけを知るコード）でも開いて読み書きでき、
+/// 戻ってきても提案と理由は残り、前の版が書いた行は「ない」と読める。
+#[test]
+fn a_v48_store_gains_suggestions_and_reasons_and_stays_open_to_v48() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let suggestion = IdeaSuggestion {
+        track: TrackId("t".into()),
+        confidence: 40,
+        recommend: IdeaRecommendation::Hold,
+        rationale_markdown: "手間が読めない".into(),
+    };
+    let suggested = |id: &str| {
+        let mut item = open_decision(id);
+        item.suggestion = Some(suggestion.clone());
+        DeckEvent::AttentionOpened(item)
+    };
+    let plain = |id: &str| DeckEvent::AttentionOpened(open_decision(id));
+    {
+        let mut old =
+            SqliteStore::create_up_to_version(location.clone(), BEFORE_SUGGESTION).unwrap();
+        old.commit(at(), vec![project(), plain("old")]).unwrap();
+        old.commit(at2(), vec![answered("old", None)]).unwrap();
+    }
+    {
+        let mut store = SqliteStore::open(location.clone()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SchemaVersion(LATEST));
+        assert_eq!(suggestion_and_reason(&store, "old"), (None, None));
+        store
+            .commit(at(), vec![suggested("new"), suggested("waiting")])
+            .unwrap();
+        store
+            .commit(at2(), vec![answered("new", Some("あとで"))])
+            .unwrap();
+    }
+    assert_eq!(
+        number(&raw(&location), "SELECT min_reader FROM deck_compat"),
+        i64::from(OLDEST_READER)
+    );
+    {
+        let mut back =
+            SqliteStore::create_up_to_version(location.clone(), BEFORE_SUGGESTION).unwrap();
+        assert_eq!(back.state().unwrap().open_attention.len(), 1);
+        back.commit(at(), vec![plain("from-old")]).unwrap();
+        back.commit(at2(), vec![answered("from-old", None)])
+            .unwrap();
+    }
+    let store = SqliteStore::open(location).unwrap();
+    let kept = Some(suggestion);
+    assert_eq!(suggestion_and_reason(&store, "old"), (None, None));
+    assert_eq!(suggestion_and_reason(&store, "from-old"), (None, None));
+    assert_eq!(
+        suggestion_and_reason(&store, "new"),
+        (kept.clone(), Some("あとで".to_string()))
+    );
+    assert_eq!(suggestion_and_reason(&store, "waiting"), (kept, None));
+    assert_eq!(store.state().unwrap().open_attention.len(), 1);
 }
 
 /// V46（#90）が足す表。

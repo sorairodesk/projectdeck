@@ -1,0 +1,11 @@
+{
+  "settings": [
+    {
+      "project": "project-deck",
+      "threshold": 80
+    },
+    {
+      "project": "sample-app"
+    }
+  ]
+}

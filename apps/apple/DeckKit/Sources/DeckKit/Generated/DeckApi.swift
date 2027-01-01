@@ -1255,6 +1255,35 @@ public struct ReversalPlan: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 精査の勧め。
+public enum IdeaRecommendation: String, Codable, Sendable, Equatable, Hashable {
+	case adopt
+	case hold
+	case decline
+}
+
+/// 確度がしきい値に届かず、利用者の判断を待つ Idea の提案（[`AttentionItem::suggestion`]）。
+/// 
+/// 確度は目安で、権限の境界ではない。自動で進めるのは「精査済み」の印（[`crate::CardIdea::vetted`]）までで、
+/// 採用は利用者だけが決める。この判断待ちの `options` にも採用は入れない。
+public struct IdeaSuggestion: Codable, Sendable, Equatable, Hashable {
+	/// 提案の対象の Track。
+	public let track: TrackId
+	/// 確度（0〜100、エージェントの自己申告）。
+	public let confidence: UInt8
+	/// 精査の勧め。読むための情報で、`adopt` でも採用はしない。
+	public let recommend: IdeaRecommendation
+	/// 根拠（Markdown）。
+	public let rationale_markdown: String
+
+	public init(track: TrackId, confidence: UInt8, recommend: IdeaRecommendation, rationale_markdown: String) {
+		self.track = track
+		self.confidence = confidence
+		self.recommend = recommend
+		self.rationale_markdown = rationale_markdown
+	}
+}
+
 /// 判断待ち。
 public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	public let id: AttentionId
@@ -1306,10 +1335,12 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// として入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、
 	/// 欄がない前の版の判断待ちは省く。
 	public let reversal: ReversalPlan?
+	/// Idea の提案の判断待ちなら、その中身。ほかの判断待ちと、欄がない前の版の判断待ちは省く。
+	public let suggestion: IdeaSuggestion?
 	/// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
 	public let display: AttentionDisplay?
 
-	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, high_impact: Bool?, by_policy: Bool?, reversal: ReversalPlan?, display: AttentionDisplay?) {
+	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, high_impact: Bool?, by_policy: Bool?, reversal: ReversalPlan?, suggestion: IdeaSuggestion?, display: AttentionDisplay?) {
 		self.id = id
 		self.kind = kind
 		self.status = status
@@ -1332,6 +1363,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 		self.high_impact = high_impact
 		self.by_policy = by_policy
 		self.reversal = reversal
+		self.suggestion = suggestion
 		self.display = display
 	}
 }
@@ -2249,23 +2281,24 @@ public struct CardLaneOverlap: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
-/// 精査の勧め。
-public enum IdeaRecommendation: String, Codable, Sendable, Equatable, Hashable {
-	case adopt
-	case hold
-	case decline
-}
-
 /// 看板のカードに出す Idea の精査と保留（[`crate::CardDisplay::idea`]）。サービスが表示の時点で決める。
 public struct CardIdea: Codable, Sendable, Equatable, Hashable {
 	/// いちばん新しい精査の勧め。精査がなければ省く。
 	public let recommend: IdeaRecommendation?
 	/// 保留中なら、寝かせる期限。保留がないか、日付が過ぎたか、保留のあとに動きがあれば省く。
 	public let held_until: Date?
+	/// いちばん新しい精査の確度（[`IdeaReview::confidence`]）。確度がなければ省く。権限の境界ではない。
+	public let confidence: UInt8?
+	/// 精査済みの印。確度が企画のしきい値（[`crate::IdeaConfidenceSetting`]）以上のときに付ける。確度か
+	/// しきい値がなければ付けない。看板の列は増やさない。自動で進めるのはこの印までで、採用（Idea → Todo）は
+	/// 利用者だけが決める。確度は目安で、この印を権限の判断に使わない。
+	public let vetted: Bool?
 
-	public init(recommend: IdeaRecommendation?, held_until: Date?) {
+	public init(recommend: IdeaRecommendation?, held_until: Date?, confidence: UInt8?, vetted: Bool?) {
 		self.recommend = recommend
 		self.held_until = held_until
+		self.confidence = confidence
+		self.vetted = vetted
 	}
 }
 
@@ -2587,10 +2620,14 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	/// 一緒に渡す。答えの種類は `choice` のまま足した欄で、ない答え（前の版を含む）は修正なし。
 	/// 頼んだエージェントに渡せる判断待ち（[`AttentionDisplay::can_edit`]）にだけ使える。
 	public let edits: String?
+	/// この答えを選んだ理由。まとめて判断しても、判断待ち1件ごとに持つ。記録に残すための欄で、ない答え（前の
+	/// 版を含む）は理由なし。保存の実装（#203）が入るまでは残らない。
+	public let reason: String?
 
-	public init(indexes: [UInt32], edits: String?) {
+	public init(indexes: [UInt32], edits: String?, reason: String?) {
 		self.indexes = indexes
 		self.edits = edits
+		self.reason = reason
 	}
 }
 
@@ -5333,6 +5370,31 @@ public struct Idea: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 企画の、精査の確度のしきい値。確度がしきい値以上の Idea には、自動で「精査済み」の印
+/// （[`crate::CardIdea::vetted`]）を付ける。自動で進めるのはこの印までで、採用は利用者だけが決める。
+/// 
+/// 確度はエージェントの自己申告の目安で、しきい値は権限の境界ではない（権限の確認と予算は別に持つ）。
+public struct IdeaConfidenceSetting: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// しきい値（0〜100）。省くと自動で進めない。保存していない企画も同じ。
+	public let threshold: UInt8?
+
+	public init(project: ProjectId, threshold: UInt8?) {
+		self.project = project
+		self.threshold = threshold
+	}
+}
+
+/// `GET /v2/idea-confidence-settings` の応答。
+public struct IdeaConfidenceSettingList: Codable, Sendable, Equatable, Hashable {
+	/// 保存してある企画の設定。ここにない企画は、自動で進めない。
+	public let settings: [IdeaConfidenceSetting]
+
+	public init(settings: [IdeaConfidenceSetting]) {
+		self.settings = settings
+	}
+}
+
 /// 利用者が決めた保留1つ。
 public struct IdeaHold: Codable, Sendable, Equatable, Hashable {
 	/// この時刻まで寝かせる。
@@ -5391,13 +5453,18 @@ public struct IdeaReview: Codable, Sendable, Equatable, Hashable {
 	public let at: Date
 	/// コメントの URL。
 	public let url: String
+	/// 確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは
+	/// 「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を
+	/// 含む）は「確度なし」として省き、自動で進めない。
+	public let confidence: UInt8?
 
-	public init(recommend: IdeaRecommendation, text_markdown: String, by: String?, at: Date, url: String) {
+	public init(recommend: IdeaRecommendation, text_markdown: String, by: String?, at: Date, url: String, confidence: UInt8?) {
 		self.recommend = recommend
 		self.text_markdown = text_markdown
 		self.by = by
 		self.at = at
 		self.url = url
+		self.confidence = confidence
 	}
 }
 
@@ -7213,6 +7280,43 @@ public struct SessionSaid: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 技能か独自のコマンド1つ。
+public struct SessionSkill: Codable, Sendable, Equatable, Hashable {
+	/// 名前。先頭の「/」は付けない。
+	public let name: String
+	/// 説明。CLI が返さなければ空。
+	public let description: String
+
+	public init(name: String, description: String) {
+		self.name = name
+		self.description = description
+	}
+}
+
+/// 技能の一覧の状態。
+public enum SkillListState: String, Codable, Sendable, Equatable, Hashable {
+	/// この会話では一覧を出さない。画面は「/」に何も出さない。
+	case notOffered = "not_offered"
+	/// 出す会話だが、一覧がまだない。画面は「技能の一覧はまだありません」と出す。
+	case notYet = "not_yet"
+	/// 一覧がある（0件のこともある）。
+	case ready
+}
+
+/// 会話の技能の一覧。
+public struct SessionSkillList: Codable, Sendable, Equatable, Hashable {
+	public let session: SessionId
+	public let state: SkillListState
+	/// [`SkillListState::Ready`] 以外では空。
+	public let skills: [SessionSkill]
+
+	public init(session: SessionId, state: SkillListState, skills: [SessionSkill]) {
+		self.session = session
+		self.state = state
+		self.skills = skills
+	}
+}
+
 /// 1つの先の設定を、この内容に置き換える（`POST /v2/agent-settings`）。省いた項目は継承に戻す。
 /// モデルが使えるかは、ここでは確かめず、起動のときに `claude` が確かめる。
 public struct SetAgentSettingsRequest: Codable, Sendable, Equatable, Hashable {
@@ -7278,6 +7382,20 @@ public struct SetDotApprovalRequest: Codable, Sendable, Equatable, Hashable {
 		self.project = project
 		self.kind = kind
 		self.mode = mode
+		self.idempotency_key = idempotency_key
+	}
+}
+
+/// `POST /v2/idea-confidence-settings`。
+public struct SetIdeaConfidenceSettingRequest: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// しきい値（0〜100）。省くと、しきい値を外す（自動で進めない）。100 を超える値は `Invalid`。
+	public let threshold: UInt8?
+	public let idempotency_key: IdempotencyKey
+
+	public init(project: ProjectId, threshold: UInt8?, idempotency_key: IdempotencyKey) {
+		self.project = project
+		self.threshold = threshold
 		self.idempotency_key = idempotency_key
 	}
 }
@@ -7642,6 +7760,9 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 	/// 古ければ「観測できているが動きがない」、`freshness` が `fresh` でなければ「観測できていない」と
 	/// 分けて出す。セッションがないか、この欄を返す前のサービスでは省く。
 	public let moved_at: Date?
+	/// 最後に Done の列に入った時刻。Done でない Track、時刻が分からない Track、この欄を返す前の
+	/// サービスでは省く。[`Track::updated_at`] は列の移動のほかでも進むので、代わりにしない。
+	public let done_at: Date?
 	/// Track の Issue・PR・セッションに開いている判断待ちの数。0 より大きければ判断待ちとして出す。
 	public let open_attention: UInt32
 	/// つないだ PR のうち、開いているものか、いちばん新しいもの。
@@ -7658,12 +7779,13 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 	/// 読めないものは後ろに置く。`state` は応答を作った時点の値。なければ省く。
 	public let sessions: [CardSession]?
 
-	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?, sessions: [CardSession]?) {
+	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, done_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?, sessions: [CardSession]?) {
 		self.track = track
 		self.activity = activity
 		self.freshness = freshness
 		self.observed_at = observed_at
 		self.moved_at = moved_at
+		self.done_at = done_at
 		self.open_attention = open_attention
 		self.pr = pr
 		self.sort_key = sort_key

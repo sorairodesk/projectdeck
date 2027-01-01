@@ -435,6 +435,7 @@ mod tests {
             answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0],
                 edits: None,
+                reason: None,
             })),
             created_at: at(created),
             resolved_at: Some(at(created + 60)),
@@ -448,6 +449,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 

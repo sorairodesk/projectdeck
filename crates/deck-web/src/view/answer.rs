@@ -1719,6 +1719,7 @@ fn multi_choices(
         sending.send(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: selected.get_untracked(),
             edits: None,
+            reason: None,
         }))
     };
     let recommended = item.recommended;

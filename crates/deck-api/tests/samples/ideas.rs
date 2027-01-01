@@ -34,6 +34,13 @@ fn idea() -> Idea {
     }
 }
 
+fn idea_confidence_setting() -> IdeaConfidenceSetting {
+    IdeaConfidenceSetting {
+        project: ProjectId("project-deck".into()),
+        threshold: Some(80),
+    }
+}
+
 pub fn cases() -> Vec<Case> {
     vec![
         case("idea", idea()),
@@ -107,6 +114,27 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case("idea_issue_setting", idea_issue_setting()),
+        case("idea_confidence_setting", idea_confidence_setting()),
+        case(
+            "idea_confidence_setting_list",
+            IdeaConfidenceSettingList {
+                settings: vec![
+                    idea_confidence_setting(),
+                    IdeaConfidenceSetting {
+                        project: ProjectId("sample-app".into()),
+                        threshold: None,
+                    },
+                ],
+            },
+        ),
+        case(
+            "set_idea_confidence_setting_request",
+            SetIdeaConfidenceSettingRequest {
+                project: ProjectId("project-deck".into()),
+                threshold: Some(80),
+                idempotency_key: IdempotencyKey("9b2d6c1e-idea-confidence-0001".into()),
+            },
+        ),
     ]
 }
 
@@ -119,5 +147,8 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<PromoteIdeaRequest>(),
         schema::<SetIdeaIssueSettingRequest>(),
         schema::<IdeaIssueSetting>(),
+        schema::<IdeaConfidenceSetting>(),
+        schema::<IdeaConfidenceSettingList>(),
+        schema::<SetIdeaConfidenceSettingRequest>(),
     ]
 }

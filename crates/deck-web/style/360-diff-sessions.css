@@ -44,6 +44,11 @@
 .diff-table { display: grid; width: max-content; min-width: 100%; font-family: var(--font-mono); font-size: var(--text-sm); line-height: var(--leading-normal); }
 .diff-row { display: flex; align-items: stretch; cursor: pointer; }
 .diff-row:hover, .diff-row:focus-visible { background: var(--surface-hover); }
+/* 読むだけの行（チェックポイントからの差分）。押せるように見せない */
+.diff-plain { position: relative; cursor: auto; }
+.diff-row.diff-plain:hover { background: none; }
+.diff-row.diff-plain.diff-add:hover { background: var(--ok-fill); }
+.diff-row.diff-plain.diff-del:hover { background: var(--danger-fill); }
 .diff-row[aria-expanded="true"] { outline: var(--border-hair) solid var(--accent); outline-offset: calc(var(--border-hair) * -1); }
 .diff-add { background: var(--ok-fill); }
 .diff-del { background: var(--danger-fill); }

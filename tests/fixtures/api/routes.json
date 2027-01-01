@@ -110,6 +110,11 @@
     "path": "/v2/sessions/{session}/checkpoints/{checkpoint}/diff"
   },
   {
+    "method": "GET",
+    "name": "get_session_skills",
+    "path": "/v2/sessions/{session}/skills"
+  },
+  {
     "method": "POST",
     "name": "add_binding",
     "path": "/v2/bindings"
@@ -213,6 +218,16 @@
     "method": "POST",
     "name": "set_idea_issue_setting",
     "path": "/v2/idea-issue-settings"
+  },
+  {
+    "method": "GET",
+    "name": "get_idea_confidence_settings",
+    "path": "/v2/idea-confidence-settings"
+  },
+  {
+    "method": "POST",
+    "name": "set_idea_confidence_setting",
+    "path": "/v2/idea-confidence-settings"
   },
   {
     "method": "GET",

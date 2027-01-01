@@ -15,7 +15,7 @@ final class AttentionMergeTests: XCTestCase {
             id: id, kind: kind, status: .open, ask: ask, options: options, multi_select: false, recommended: nil,
             work: nil, session: nil, permission: nil, answer: nil, created_at: base.addingTimeInterval(created),
             resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil,
-            risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
+            risk: nil, high_impact: nil, by_policy: nil, reversal: nil, suggestion: nil, display: nil)
     }
 
     private func permission(
@@ -30,11 +30,11 @@ final class AttentionMergeTests: XCTestCase {
             recommended: nil, work: nil, session: session, permission: request, answer: nil,
             created_at: base.addingTimeInterval(created), resolved_at: nil, deadline: nil, on_timeout: nil,
             premise: nil, replaces: nil, resolution: nil, risk: risk, high_impact: nil, by_policy: nil, reversal: nil,
-            display: nil)
+            suggestion: nil, display: nil)
     }
 
     private func choice(_ indexes: [UInt32]) -> AttentionAnswer {
-        .choice(ChoiceAnswer(indexes: indexes, edits: nil))
+        .choice(ChoiceAnswer(indexes: indexes, edits: nil, reason: nil))
     }
 
     private func allow(remember: Bool = false, edited: String? = nil) -> AttentionAnswer {
@@ -128,7 +128,7 @@ final class AttentionMergeTests: XCTestCase {
             id: "m", kind: .decision, status: .open, ask: b.ask, options: b.options, multi_select: true,
             recommended: nil, work: nil, session: nil, permission: nil, answer: nil, created_at: b.created_at,
             resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil,
-            risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
+            risk: nil, high_impact: nil, by_policy: nil, reversal: nil, suggestion: nil, display: nil)
         XCTAssertEqual(AttentionMerge.canSendTogether(a, multi), "選択肢が違う")
         let open = item("d", 4, .question, "設定は？", [])
         XCTAssertEqual(AttentionMerge.canSendTogether(open, open), "選択肢のない問い")
@@ -138,7 +138,7 @@ final class AttentionMergeTests: XCTestCase {
     func testAnswersThatMeanSomethingElseElsewhereAreNotSent() {
         let a = item("a", 1, .decision, "マージする？", ["はい", "いいえ"])
         let b = item("b", 2, .decision, "マージする？", ["いいえ", "はい"])
-        let edited = AttentionAnswer.choice(ChoiceAnswer(indexes: [0], edits: "テストを足して"))
+        let edited = AttentionAnswer.choice(ChoiceAnswer(indexes: [0], edits: "テストを足して", reason: nil))
         XCTAssertEqual(refusal(AttentionMerge.forwarded(from: a, answer: edited, to: b)), "修正を添えた答えは1件ずつ")
         let text = AttentionAnswer.text(TextAnswer(text: "後で"))
         XCTAssertEqual(refusal(AttentionMerge.forwarded(from: a, answer: text, to: b)), "文章の答えは1件ずつ")
@@ -254,7 +254,7 @@ final class AttentionMergeTests: XCTestCase {
             recommended: nil, work: nil, session: nil, permission: nil, answer: nil, created_at: base,
             resolved_at: base.addingTimeInterval(resolved), deadline: nil, on_timeout: nil, premise: nil,
             replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: byPolicy, reversal: nil,
-            display: AttentionDisplay(
+            suggestion: nil, display: AttentionDisplay(
                 kind_label: "判断", title: ask, recommendation: nil, permission_input: nil, answer_summary: answered,
                 can_remember: false, one_tap: false, can_edit: false, impact: nil, missing: [],
                 explained: nil))

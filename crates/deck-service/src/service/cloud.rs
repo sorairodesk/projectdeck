@@ -51,6 +51,7 @@ use super::*;
 pub(super) mod answer_line;
 mod answers;
 mod board;
+mod draft_pr;
 mod gateway;
 mod idea_judgments;
 mod mcp_scopes;
@@ -1158,6 +1159,7 @@ impl Service {
                         by_policy: None,
                         reversal,
                         display: None,
+                        suggestion: None,
                     };
                     events.push(DeckEvent::AttentionOpened(item));
                     id

@@ -416,6 +416,9 @@ impl BeforeProblems {
 
 const AFTER_MERGE: &str = "（merge 後に自動で開始）";
 
+/// 自動の開始が失敗した札の頭。失敗の回数の札（`track_attempts.rs`）とまとめるときにも使う。
+pub(super) const AUTO_FAILED: &str = "自動の開始に失敗";
+
 /// 前の Track `title` のほか `rest` 件を待つと言う札の頭。
 fn before_label(title: &str, problem: &str, rest: usize) -> String {
     let more = match rest {
@@ -505,7 +508,7 @@ fn order_badge(
 ) -> Option<CardBadge> {
     if let Some(started) = track.auto_start.as_ref().and_then(|a| a.started.as_ref()) {
         return Some(match &started.error {
-            Some(error) => badge(format!("自動の開始に失敗：{error}"), CardTone::Failed),
+            Some(error) => badge(format!("{AUTO_FAILED}：{error}"), CardTone::Failed),
             None => badge("前の Track の merge 後に自動で開始", CardTone::Working),
         });
     }

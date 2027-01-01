@@ -90,6 +90,10 @@
   .works-center .work-more-toggle { display: none; }
   .works-center .work-card:not(:hover):not(:focus-within):not(.open) .work-more { display: none; }
   .works-center .work-card:is(:hover, :focus-within, .open) { z-index: 2; }
+  /* Issue のないカードは面にリンクがないので、ボタンを残してキーボードで止まれるようにする（#2219）。
+     焦点が当たるまでは見せず、押せもしない。面の上に重ねるので、カードの見え方と高さは変わらない */
+  .works-center .work-card > div.work-body + .work-more-toggle { display: inline-flex; position: absolute; right: var(--space-4); bottom: var(--space-4); z-index: 1; margin: 0; opacity: 0; pointer-events: none; }
+  .works-center .work-card > div.work-body + .work-more-toggle:focus-visible { opacity: 1; pointer-events: auto; }
 }
 @media (hover: none) {
   .works-center .work-card:not(.open) .work-more { display: none; }

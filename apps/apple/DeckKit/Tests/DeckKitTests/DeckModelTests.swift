@@ -90,7 +90,7 @@ final class DeckModelTests: XCTestCase {
         let detail = await model.workDetail(try XCTUnwrap(model.state?.works.first).work)
         XCTAssertNotNil(detail)
 
-        let answered = await model.answer(items[1], with: .choice(ChoiceAnswer(indexes: [0], edits: nil)))
+        let answered = await model.answer(items[1], with: .choice(ChoiceAnswer(indexes: [0], edits: nil, reason: nil)))
         XCTAssertTrue(answered)
         XCTAssertEqual(model.state?.attention.count, 4)
         XCTAssertEqual(Presentation.answerSummary(model.resolved[0]), "データのフォルダに置く")
@@ -128,7 +128,7 @@ final class DeckModelTests: XCTestCase {
                     truncation: Truncation(shown_chars: 16, total_bytes: UInt32(full.utf8.count)),
                     blocked_path: nil, approval: nil),
                 answer: nil, created_at: Date(), resolved_at: nil, deadline: nil, on_timeout: nil,
-                premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, display: nil)
+                premise: nil, replaces: nil, resolution: nil, risk: nil, high_impact: nil, by_policy: nil, reversal: nil, suggestion: nil, display: nil)
         }
         let body = try DeckJSON.encoder().encode(
             BlockBody(block_id: "b", media_type: "application/json", text: full))

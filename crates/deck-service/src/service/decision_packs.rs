@@ -253,6 +253,9 @@ fn redact_answer(answer: &mut AttentionAnswer, found: &mut Found) {
             if let Some(edits) = &mut choice.edits {
                 redact_in_place(edits, found);
             }
+            if let Some(reason) = &mut choice.reason {
+                redact_in_place(reason, found);
+            }
         }
         AttentionAnswer::Text(text) => redact_in_place(&mut text.text, found),
         AttentionAnswer::Allow(allow) => {
@@ -403,6 +406,7 @@ mod tests {
             answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![1],
                 edits: None,
+                reason: None,
             })),
             created_at: at(10),
             resolved_at: Some(at(20)),
@@ -416,6 +420,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 

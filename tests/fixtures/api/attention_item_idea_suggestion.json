@@ -1,0 +1,20 @@
+{
+  "ask": "この Idea に「精査済み」の印を付けるか",
+  "created_at": "2026-12-01T09:30:00Z",
+  "id": "att-idea-suggestion",
+  "kind": "decision",
+  "multi_select": false,
+  "on_timeout": "hold",
+  "options": [
+    "精査済みにする",
+    "付けない"
+  ],
+  "recommended": 0,
+  "status": "open",
+  "suggestion": {
+    "confidence": 55,
+    "rationale_markdown": "朝の確認が短くなる。手間は中。",
+    "recommend": "adopt",
+    "track": "tr-idea"
+  }
+}

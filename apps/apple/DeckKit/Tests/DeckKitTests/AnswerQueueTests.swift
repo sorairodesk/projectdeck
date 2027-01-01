@@ -57,7 +57,7 @@ final class AnswerQueueTests: XCTestCase {
             .status(200, try reply("att-b")),  // 2件目
         ])
         let model = model(transport)
-        let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil))
+        let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil, reason: nil))
 
         let a = await model.answer(first, with: choice)
         let b = await model.answer(second, with: .text(TextAnswer(text: "あとで")))
@@ -94,7 +94,7 @@ final class AnswerQueueTests: XCTestCase {
         ])
         let model = model(transport)
         _ = await model.answer(try item("att-a"), with: .dismiss(DismissAnswer(reason: nil)))
-        _ = await model.answer(try item("att-b"), with: .choice(ChoiceAnswer(indexes: [0], edits: nil)))
+        _ = await model.answer(try item("att-b"), with: .choice(ChoiceAnswer(indexes: [0], edits: nil, reason: nil)))
 
         await model.sendQueuedAnswers()
 
@@ -134,14 +134,14 @@ final class AnswerQueueTests: XCTestCase {
         let a = try item("att-a")
         let b = try item("att-b")
         var queue = AnswerQueue()
-        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [0], edits: nil)), approval: nil, key: "k1", now: now)
+        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [0], edits: nil, reason: nil)), approval: nil, key: "k1", now: now)
         queue.enqueue(b, answer: .dismiss(DismissAnswer(reason: nil)), approval: nil, key: "k2", now: now)
-        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), approval: nil, key: "k3", now: now)
+        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [1], edits: nil, reason: nil)), approval: nil, key: "k3", now: now)
         XCTAssertEqual(queue.items.map(\.attention), ["att-a", "att-b"])
         XCTAssertEqual(queue.queued("att-a")?.key, "k3")
         XCTAssertEqual(queue.queued("att-a")?.label, "Deck が別に振る")
         // 同じ答えをもう一度押しても、鍵は変えない。
-        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), approval: nil, key: "k4", now: now)
+        queue.enqueue(a, answer: .choice(ChoiceAnswer(indexes: [1], edits: nil, reason: nil)), approval: nil, key: "k4", now: now)
         XCTAssertEqual(queue.queued("att-a")?.key, "k3")
 
         // 送っている間に答えを変えた（鍵が違う）ら、送り終えても変えた答えを残す。
@@ -197,7 +197,7 @@ final class AnswerQueueTests: XCTestCase {
             try snapshot(open: ["att-a", "att-b"]), .status(200, try reply("att-b")), .status(200, try reply("att-a")),
         ])
         let model = model(transport)
-        let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil))
+        let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil, reason: nil))
         _ = await model.answer(try item("att-a"), with: choice)
         _ = await model.answer(try item("att-b"), with: choice)
         let emptied = await model.sendQueuedAnswers()
@@ -216,7 +216,7 @@ final class AnswerQueueTests: XCTestCase {
     func testAChangedApprovalThatHasClosedDoesNotAskAgain() async throws {
         let changed = FakeTransport.Reply.status(503, try DeckJSON.encoder().encode(approvalChanged()))
         let model = model(FakeTransport([changed, try snapshot(open: [])]))
-        let refused = await model.answer(try item("att-a"), with: .choice(ChoiceAnswer(indexes: [1], edits: nil)))
+        let refused = await model.answer(try item("att-a"), with: .choice(ChoiceAnswer(indexes: [1], edits: nil, reason: nil)))
         XCTAssertFalse(refused)
         XCTAssertEqual(model.notice, ApprovalRefusal.changedThenClosedText)
     }
@@ -248,7 +248,7 @@ final class AnswerQueueTests: XCTestCase {
             changed, try snapshot(open: ["att-a"]), .status(200, try reply("att-a")),
         ])
         let model = model(transport)
-        let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil))
+        let choice = AttentionAnswer.choice(ChoiceAnswer(indexes: [1], edits: nil, reason: nil))
         let refused = await model.answer(try item("att-a"), with: choice)
         XCTAssertFalse(refused)
         XCTAssertEqual(model.notice, ApprovalRefusal.freshAnswerText)

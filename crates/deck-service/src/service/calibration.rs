@@ -376,6 +376,7 @@ pub(crate) fn calibration_item(asked: &[(Asked, String)], now: Timestamp) -> Att
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 
@@ -735,6 +736,7 @@ mod tests {
             AttentionAnswer::Choice(ChoiceAnswer {
                 indexes,
                 edits: None,
+                reason: None,
             })
         };
         assert!(check_calibration_answer(&item, &choice(vec![0])).is_ok());
@@ -924,6 +926,7 @@ mod tests {
             Some(AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0],
                 edits: None,
+                reason: None,
             })),
         );
         assert_eq!(Reply::of(Some(&answered)), chosen(&[0]));

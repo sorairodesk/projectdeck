@@ -5,9 +5,13 @@
 //! サービスを再起動しても、続けて数える。CI の直しの上限（`fix_loop.rs`）とは別に数える。
 //!
 //! - 数える：ターンの失敗（プロセスが途中で終わったものを含む）、再起動のあとに再開できなかった停止、終わりの
-//!   報告（`worker_report.rs`）の「できなかった」。
+//!   報告（`worker_report.rs`）の「できなかった」。セッションが始まる前の失敗は、待っても直らないと分かるもの
+//!   （merge 先のブランチがない、作業フォルダを用意できない。[`WorkdirFailure`]）だけを、bot か Deck が始めようと
+//!   したときに数える（`sessions.rs` の `start_new_on`）。
 //! - 数えない：利用枠切れ、Deck の再起動と版の切り替えそのもの、利用者か bot が止めたもの、判断待ち、bot の
-//!   停止中（#773）の失敗。届いたか分からない発言や、返事がないだけのものも、失敗と決めない。
+//!   停止中（#773）の失敗。届いたか分からない発言や、返事がないだけのものも、失敗と決めない。始まる前の失敗の
+//!   うち、GitHub や端末につながらないもの、区画・ホスト・利用枠の待ち、承認待ち、待てば直るか分からないもの、
+//!   利用者が画面から始めたものも数えない。
 //! - 0 に戻す：Track の PR が新しく merge された、利用者が判断待ちで「再開する」を選んだ、利用者が画面から
 //!   その Track の作業を始めた。成功したターンでは戻さない。「再開する」と画面からの開始では、前の失敗の一覧は残す。
 //! - 止めている間：bot の `start_track_session`・`send_to_session` は断る。自動の開始と待ち行列は、並びを残して
@@ -18,7 +22,7 @@
 //! - bot か Deck が新しい会話で作業を始めるときは、同じ作業の新しい失敗 [`SHOWN_FAILURES`] 件までのわけを、最初の
 //!   指示に資料として添える（#1031）。PR が新しく merge されたあとは、前の失敗を添えない。
 //!
-//! 利用者に見せるわけは、失敗の種類から作る文にする（#1385）。作業中の Track のカードには、直近のわけと回数
+//! 利用者に見せるわけは、失敗の種類から作る文にする（#1385）。Todo と作業中の Track のカードには、直近のわけと回数
 //! （n/[`MAX_FAILURES`]回）を1行で出し、判断待ちの文も同じ言葉にする。Track の列は動かさない。
 //!
 //! 記録は `<data_dir>/track-attempts.json` に置く。DB には入れないので、このファイルを知らない前の版に戻すと、
@@ -44,8 +48,10 @@ use super::limit_move::in_motion;
 use super::merge_queue::notices::repo_key;
 use super::quoted::quoted;
 use super::restart_record::reason;
+use super::track_order::AUTO_FAILED;
 use super::worker_report::Reading;
 use super::{Service, conflict, invalid, is_ended, lock, stall_watch};
+use crate::WorkdirFailure;
 
 /// 記録のファイル（`<data_dir>` の下）。
 pub(crate) const TRACK_ATTEMPTS_FILE: &str = "track-attempts.json";
@@ -69,6 +75,12 @@ const PROCESS_EXITED: &str = "process_exited";
 const TURN_FAILED: &str = "turn_failed";
 const RESUME_FAILED: &str = "resume_failed";
 const REPORTED_FAILED: &str = "reported_failed";
+const MISSING_BASE: &str = "missing_base";
+const WORKTREE: &str = "worktree";
+
+/// 始まる前の失敗の、利用者に見せる文。
+const MISSING_BASE_SENTENCE: &str = "merge 先のブランチが GitHub にありません";
+const WORKTREE_SENTENCE: &str = "作業フォルダ（worktree）を用意できませんでした";
 
 /// 再開できなかったときのわけ。
 const FAILED_RESUME: &str = "再起動で止まったあと、再開できなかった";
@@ -104,6 +116,7 @@ pub(super) fn check_attempt_answer(
 struct Failure {
     /// UNIX 時刻の秒。
     at: i64,
+    /// セッションが始まる前の失敗では空。欄は省かない（前の版が読めなくなる）。
     session: SessionId,
     /// 次の会話に資料として渡すわけ。[`REPORTED_FAILED`] では、利用者に見せる文も兼ねる。
     reason: String,
@@ -112,6 +125,10 @@ struct Failure {
 }
 
 impl Failure {
+    fn before_session(&self) -> bool {
+        self.session.0.is_empty()
+    }
+
     /// 利用者に見せる文。CLI のコードは混ぜない。
     fn sentence(&self) -> &str {
         match self.kind.as_str() {
@@ -119,6 +136,8 @@ impl Failure {
             TURN_FAILED => "AI の応答がエラーで終わりました",
             RESUME_FAILED => "再起動のあと、続きを再開できませんでした",
             REPORTED_FAILED => &self.reason,
+            MISSING_BASE => MISSING_BASE_SENTENCE,
+            WORKTREE => WORKTREE_SENTENCE,
             _ => UNKNOWN_SENTENCE,
         }
     }
@@ -370,7 +389,7 @@ fn turn_reason(turn: &TurnFinished, reading: Option<&Reading>) -> Option<(&'stat
 }
 
 /// カードの札に出す、直近の失敗のわけと回数。回数が 0 なら出さない（止めた記録だけが残るものは除く）。
-fn card_label(attempts: &Attempts) -> Option<String> {
+fn card_label(attempts: &Attempts, auto_failed: bool) -> Option<String> {
     let stopped = attempts.stop.is_some();
     if attempts.count == 0 && !stopped {
         return None;
@@ -387,6 +406,7 @@ fn card_label(attempts: &Attempts) -> Option<String> {
     let count = attempts.count.min(MAX_FAILURES);
     Some(match stopped {
         true => format!("停止中 {count}/{MAX_FAILURES}回（再開は利用者が選ぶ）：{why}"),
+        false if auto_failed => format!("{AUTO_FAILED} {count}/{MAX_FAILURES}回：{why}"),
         false => format!("失敗 {count}/{MAX_FAILURES}回：{why}"),
     })
 }
@@ -456,19 +476,33 @@ fn refused(title: &str) -> ApiError {
     ))
 }
 
-/// 作業中の Track のカードに直近の失敗を、止めている Track のカードに止めていることを出す。止めた札は、前の
-/// Track や区画を待つ札より優先する。止める前の失敗の札は、今の待ちを出している札を置き換えない。
+/// Todo と作業中の Track のカードに直近の失敗を、止めている Track のカードに止めていることを出す。止めた札は、
+/// 前の Track や区画を待つ札より優先する。止める前の失敗の札は、今の待ちを出している札を置き換えない。
+///
+/// 自動の開始が始まる前の失敗で終わった Track は、「自動の開始に失敗」の札とまとめて1つにする。その札にある
+/// エラー文（フォルダの道のりなど）は、回数を 0 に戻したあとも出さない。
 pub(super) fn fill_cards(attempts: &TrackAttempts, cards: &mut [TrackCard]) {
     for card in cards {
         let Some(entry) = attempts.file.tracks.get(&card.track.id) else {
             continue;
         };
         let badge = card.display.order.as_ref().and_then(|o| o.badge.as_ref());
-        let waits = badge.is_some_and(|badge| badge.tone == CardTone::Idle);
-        if entry.stop.is_none() && (card.track.column != Column::InProgress || waits) {
+        let waits =
+            badge.is_some_and(|badge| matches!(badge.tone, CardTone::Idle | CardTone::Waiting));
+        let shown = matches!(card.track.column, Column::Todo | Column::InProgress);
+        if entry.stop.is_none() && (!shown || waits) {
             continue;
         }
-        let Some(label) = card_label(entry) else {
+        let auto = card.track.auto_start.as_ref();
+        let auto = auto.and_then(|auto| auto.started.as_ref());
+        let before_auto = entry.failures.last().filter(|last| {
+            last.before_session()
+                && badge.is_some_and(|badge| badge.label.starts_with(AUTO_FAILED))
+                && auto.is_some_and(|auto| last.at >= auto.at.unix_secs())
+        });
+        let label = card_label(entry, before_auto.is_some())
+            .or_else(|| before_auto.map(|last| format!("{AUTO_FAILED}：{}", last.sentence())));
+        let Some(label) = label else {
             continue;
         };
         let order = card.display.order.get_or_insert_with(|| CardOrder {
@@ -517,6 +551,8 @@ impl Service {
                 track.is_some_and(|track| !entry.is_past(&merged_prs(track, &state)))
             })
             .flat_map(|(_, entry)| entry.failures.iter().rev())
+            // 始まる前の失敗は、会話がないので渡さない。
+            .filter(|failure| !failure.before_session())
             .filter(|failure| work.is_none_or(|work| works_on(&state, &failure.session, work)))
             .collect();
         failures.truncate(SHOWN_FAILURES);
@@ -623,6 +659,27 @@ impl Service {
         }
     }
 
+    /// bot か Deck の開始が、会話ができる前に、待っても直らないわけで失敗した。`targets` の Track に数える。
+    pub(super) fn count_failed_start(&self, targets: &[BindingTarget], failure: WorkdirFailure) {
+        let (kind, sentence) = match failure {
+            WorkdirFailure::MissingBase => (MISSING_BASE, MISSING_BASE_SENTENCE),
+            WorkdirFailure::Worktree => (WORKTREE, WORKTREE_SENTENCE),
+        };
+        let ids = targets.iter().filter_map(|target| match target {
+            BindingTarget::Track(id) => Some(id.clone()),
+            _ => None,
+        });
+        let ids: Vec<TrackId> = ids.collect();
+        if !self.bot_running() {
+            return;
+        }
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return;
+        };
+        let session = SessionId(String::new());
+        self.add_failure(&state, &ids, session, kind, sentence.to_owned());
+    }
+
     fn count_failure(&self, session: &SessionId, kind: &str, reason: String) {
         // bot の停止で止めたプロセスの終わりを、失敗と見ない（#773）。
         if !self.bot_running() {
@@ -638,20 +695,33 @@ impl Service {
         if !work {
             return;
         }
+        let ids = tracks_of(&state, session);
+        let ids: Vec<TrackId> = ids.into_iter().collect();
+        self.add_failure(&state, &ids, session.clone(), kind, reason);
+    }
+
+    /// `ids` の Track の、終わっていないものに失敗を1回ずつ足す。
+    fn add_failure(
+        &self,
+        state: &StoredState,
+        ids: &[TrackId],
+        session: SessionId,
+        kind: &str,
+        reason: String,
+    ) {
         let failure = Failure {
             at: self.clock.now().unix_secs(),
-            session: session.clone(),
+            session,
             reason,
             kind: kind.to_owned(),
         };
-        let ids = tracks_of(&state, session);
         let mut stopped = Vec::new();
         let mut attempts = lock(&self.track_attempts);
         for track in state.tracks.iter().filter(|t| ids.contains(&t.id)) {
             if track.archived_at.is_some() || track.column == Column::Done {
                 continue;
             }
-            let merged = merged_prs(track, &state);
+            let merged = merged_prs(track, state);
             let entry = attempts.file.tracks.entry(track.id.clone()).or_default();
             if entry.fail(failure.clone(), merged) {
                 eprintln!(
@@ -947,7 +1017,11 @@ impl Service {
             multi_select: false,
             recommended: None,
             work: work.cloned(),
-            session: attempts.failures.last().map(|f| f.session.clone()),
+            session: attempts
+                .failures
+                .last()
+                .filter(|f| !f.before_session())
+                .map(|f| f.session.clone()),
             permission: None,
             answer: None,
             created_at: now,
@@ -963,6 +1037,7 @@ impl Service {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         };
         // 停止中と保護中は開かない。記録に ID を書かないので、解けたあとの回が開く。
         match self.bot_open_attention(repo, item, |_| Ok(true))? {
@@ -1073,6 +1148,8 @@ mod tests {
             (TURN_FAILED, "AI の応答がエラーで終わりました"),
             (RESUME_FAILED, "再起動のあと、続きを再開できませんでした"),
             (REPORTED_FAILED, "わけ1"),
+            (MISSING_BASE, MISSING_BASE_SENTENCE),
+            (WORKTREE, WORKTREE_SENTENCE),
             ("", UNKNOWN_SENTENCE),
             ("quota_of_the_future", UNKNOWN_SENTENCE),
         ] {
@@ -1098,7 +1175,7 @@ mod tests {
         ] {
             let entry = &attempts.file.tracks[&TrackId(id.into())];
             assert_eq!(
-                card_label(entry).unwrap(),
+                card_label(entry, false).unwrap(),
                 format!("{label}{UNKNOWN_SENTENCE}")
             );
         }
@@ -1113,11 +1190,36 @@ mod tests {
             ..failure(1)
         };
         attempts.fail(long, BTreeSet::new());
-        let label = card_label(&attempts).unwrap();
+        let label = card_label(&attempts, false).unwrap();
         let why = label.strip_prefix("失敗 1/3回：").unwrap();
         assert_eq!(why.chars().count(), CARD_REASON_CHARS);
         assert!(why.starts_with(REPORTED) && why.ends_with('…'), "{why}");
         attempts.reset();
-        assert_eq!(card_label(&attempts), None);
+        assert_eq!(card_label(&attempts, false), None);
+    }
+
+    #[test]
+    fn a_record_without_a_session_is_read_and_stays_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TRACK_ATTEMPTS_FILE);
+        let mut attempts = TrackAttempts::open(path.clone());
+        let entry = attempts.file.tracks.entry(TrackId("t".into())).or_default();
+        for at in 1..=3 {
+            let before = Failure {
+                at,
+                session: SessionId(String::new()),
+                reason: WORKTREE_SENTENCE.into(),
+                kind: WORKTREE.into(),
+            };
+            entry.fail(before, BTreeSet::new());
+        }
+        attempts.save();
+        // 前の版は `session` の欄がないと全体を読めず、止めた状態が消える。
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains(r#""session": """#)
+        );
+        assert!(TrackAttempts::open(path).stopped(&TrackId("t".into())));
     }
 }

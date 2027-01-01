@@ -326,6 +326,7 @@ fn permission_attention() -> AttentionItem {
             missing: Vec::new(),
             explained: None,
         }),
+        suggestion: None,
     }
 }
 
@@ -344,6 +345,7 @@ fn decision_attention() -> AttentionItem {
         answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![0],
             edits: None,
+            reason: None,
         })),
         created_at: at("2026-12-01T08:00:00Z"),
         resolved_at: Some(at("2026-12-01T08:10:00Z")),
@@ -369,6 +371,7 @@ fn decision_attention() -> AttentionItem {
             missing: Vec::new(),
             explained: None,
         }),
+        suggestion: None,
     }
 }
 
@@ -434,6 +437,7 @@ fn track_card() -> TrackCard {
         freshness: Freshness::Fresh,
         observed_at: Some(at("2026-12-01T09:19:00Z")),
         moved_at: Some(at("2026-12-01T09:18:00Z")),
+        done_at: None,
         open_attention: 1,
         pr: Some(PrRef {
             number: 134,

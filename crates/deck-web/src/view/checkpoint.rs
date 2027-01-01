@@ -4,11 +4,14 @@
 //! ファイルをその時点へ戻す。戻す前に確かめる窓を出し、戻す前の状態はサービスが「戻す前」として残す。
 //! 戻すのはファイルだけで、会話とコミットは戻らない（文は [`crate::checkpoint`]）。
 //!
+//! 「差分を見る」で、一覧の代わりにそのチェックポイントからの差分を出す（[`LazyCheckpointDiff`]）。
+//!
 //! チェックポイントから会話ごと分けて別の案を試す「ここから分ける」は、まだない（サービスの
 //! `service/checkpoints.rs` の先頭の説明）。
 
 use deck_api::{Checkpoint, CheckpointList, SessionId, SessionState};
 use leptos::prelude::*;
+use wasm_bindgen::JsCast as _;
 
 use crate::cards;
 use crate::checkpoint::{
@@ -16,6 +19,7 @@ use crate::checkpoint::{
     restore_blocked, restore_question, restored_text, title,
 };
 use crate::client;
+use crate::view::diff::LazyCheckpointDiff;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::small::{For, change_fn, click_fn, effect, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
@@ -183,8 +187,31 @@ pub fn SessionCheckpointsView(
 
     let blocked = memo(move |_| restore_blocked(state.get()));
 
+    // 差分を出しているチェックポイントの番号。出している間、一覧は隠すだけにする。
+    let comparing = RwSignal::new(None::<u32>);
+    let close_diff = move |_| {
+        let from = comparing.try_get_untracked().flatten();
+        comparing.try_set(None);
+        // 開いたボタンへ焦点を戻す（一覧が見えるようになってから）。
+        if let Some(from) = from {
+            request_animation_frame(move || focus_diff_button(from));
+        }
+    };
+
     view! {
         <section class="checkpoint-view" aria-label="チェックポイント">
+            {move || comparing.get().map(|from| {
+                // 参照は開くたびに作る。`on_load` は1回しか呼べず、1つを使い回すと2回目に落ちる。
+                let back = NodeRef::<leptos::html::Button>::new();
+                back.on_load(move |button| {
+                    let _ = button.focus();
+                });
+                view! {
+                    <button type="button" class="checkpoint-back" node_ref=back on:click=click_fn(close_diff)>"一覧へ戻る"</button>
+                    <LazyCheckpointDiff session=session from=from list=list shown=shown />
+                }
+            })}
+            <div class="checkpoint-view checkpoint-main-view" hidden=move || comparing.get().is_some()>
             <p class="hint">"今の worktree のファイル（コミットしていない変更と、追跡していないファイル）を残しておき、あとでその時点へ戻せます。戻すのはファイルだけで、会話とコミットは戻りません。"</p>
             <form class="checkpoint-new" on:submit=keep_now>
                 <label class="checkpoint-label">
@@ -231,6 +258,8 @@ pub fn SessionCheckpointsView(
                         meta.push(format!("コミット {}", checkpoint.head.chars().take(7).collect::<String>()));
                         let changes = changes_text(checkpoint.changes);
                         let label = format!("「{heading}」へ戻す");
+                        let diff_label = format!("「{heading}」からの差分を見る");
+                        let number = checkpoint.number;
                         let target = checkpoint.clone();
                         view! {
                             <li class="checkpoint-item">
@@ -239,6 +268,14 @@ pub fn SessionCheckpointsView(
                                     <p class="checkpoint-meta">{meta.join("・")}</p>
                                     {changes.map(|text| view! { <p class="checkpoint-meta">{text}</p> })}
                                 </div>
+                                <button
+                                    type="button"
+                                    data-diff-from=number.to_string()
+                                    aria-label=diff_label
+                                    on:click=click_fn(move |_| { comparing.try_set(Some(number)); })
+                                >
+                                    "差分を見る"
+                                </button>
                                 <button
                                     type="button"
                                     aria-label=label
@@ -252,6 +289,19 @@ pub fn SessionCheckpointsView(
                     }
                 />
             </ol>
+            </div>
         </section>
+    }
+}
+
+/// チェックポイント `number` の「差分を見る」へ焦点を移す。
+fn focus_diff_button(number: u32) {
+    let selector = format!("[data-diff-from=\"{number}\"]");
+    if let Some(button) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector(&selector).ok().flatten())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = button.focus();
     }
 }

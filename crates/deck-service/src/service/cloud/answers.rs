@@ -26,7 +26,7 @@
 
 use deck_store::CoordinatorRecord;
 
-use super::answer_line::{By, is_notice, refusal};
+use super::answer_line::{By, caution, is_notice, refusal};
 use super::sessions::Visibility;
 use super::*;
 use crate::service::decision_packs::AnswerVia;
@@ -403,6 +403,7 @@ impl AnswerArgs {
             AnswerAction::Choose => AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: chosen(&self.choices, &shown.options)?,
                 edits: self.edits.as_deref().map(plain).transpose()?,
+                reason: None,
             }),
             AnswerAction::Text if text.is_empty() => return Err(invalid("text に答えを書く")),
             AnswerAction::Text => AttentionAnswer::Text(TextAnswer { text: text.into() }),
@@ -746,6 +747,9 @@ impl Service {
                 _ => "断る理由（text）は、エージェントに渡らない。",
             }
             .into();
+        }
+        if let Some(caution) = caution(item, &look.state) {
+            row["caution"] = caution.into();
         }
         if is_notice(&item.id) {
             row["caution"] =

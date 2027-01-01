@@ -15,14 +15,14 @@ final class RollbackGateTests: XCTestCase {
             id: id, kind: kind, status: .open, ask: "どれ", options: ["A", "B"], multi_select: nil, recommended: 0,
             work: nil, session: nil, permission: nil, answer: nil, created_at: now, resolved_at: nil, deadline: nil,
             on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: risk, high_impact: nil, by_policy: nil,
-            reversal: reversal, display: nil)
+            reversal: reversal, suggestion: nil, display: nil)
     }
 
     private func plan(_ reversibility: Reversibility, how: String? = nil, until: Date? = nil) -> ReversalPlan {
         ReversalPlan(reversibility: reversibility, how: how, until: until)
     }
 
-    private let choose = AttentionAnswer.choice(ChoiceAnswer(indexes: [0], edits: nil))
+    private let choose = AttentionAnswer.choice(ChoiceAnswer(indexes: [0], edits: nil, reason: nil))
 
     private func rollbackReply() throws -> FakeTransport.Reply {
         let error = ApiError(kind: .invalid, message: "戻し方のない戻せない判断", hint: .rollbackNeeded, approval_kind: nil)

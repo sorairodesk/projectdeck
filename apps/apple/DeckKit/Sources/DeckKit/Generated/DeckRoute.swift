@@ -28,6 +28,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case createCheckpoint
     case restoreCheckpoint
     case getCheckpointDiff
+    case getSessionSkills
     case addBinding
     case removeBinding
 
@@ -55,6 +56,8 @@ public enum DeckRoute: CaseIterable, Sendable {
     case updateIdea
     case deleteIdea
     case setIdeaIssueSetting
+    case getIdeaConfidenceSettings
+    case setIdeaConfidenceSetting
 
     // MARK: - settings
     case getAgentDefaults
@@ -183,6 +186,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .createCheckpoint: return "create_checkpoint"
         case .restoreCheckpoint: return "restore_checkpoint"
         case .getCheckpointDiff: return "get_checkpoint_diff"
+        case .getSessionSkills: return "get_session_skills"
         case .addBinding: return "add_binding"
         case .removeBinding: return "remove_binding"
 
@@ -210,6 +214,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .updateIdea: return "update_idea"
         case .deleteIdea: return "delete_idea"
         case .setIdeaIssueSetting: return "set_idea_issue_setting"
+        case .getIdeaConfidenceSettings: return "get_idea_confidence_settings"
+        case .setIdeaConfidenceSetting: return "set_idea_confidence_setting"
 
         // MARK: - settings
         case .getAgentDefaults: return "get_agent_defaults"
@@ -340,6 +346,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .createCheckpoint: return "POST"
         case .restoreCheckpoint: return "POST"
         case .getCheckpointDiff: return "GET"
+        case .getSessionSkills: return "GET"
         case .addBinding: return "POST"
         case .removeBinding: return "POST"
 
@@ -367,6 +374,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .updateIdea: return "PUT"
         case .deleteIdea: return "POST"
         case .setIdeaIssueSetting: return "POST"
+        case .getIdeaConfidenceSettings: return "GET"
+        case .setIdeaConfidenceSetting: return "POST"
 
         // MARK: - settings
         case .getAgentDefaults: return "GET"
@@ -498,6 +507,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .createCheckpoint: return "/v2/sessions/{session}/checkpoints"
         case .restoreCheckpoint: return "/v2/sessions/{session}/checkpoints/{checkpoint}/restore"
         case .getCheckpointDiff: return "/v2/sessions/{session}/checkpoints/{checkpoint}/diff"
+        case .getSessionSkills: return "/v2/sessions/{session}/skills"
         case .addBinding: return "/v2/bindings"
         case .removeBinding: return "/v2/bindings/remove"
 
@@ -525,6 +535,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .updateIdea: return "/v2/ideas/{idea}/text"
         case .deleteIdea: return "/v2/ideas/{idea}/delete"
         case .setIdeaIssueSetting: return "/v2/idea-issue-settings"
+        case .getIdeaConfidenceSettings: return "/v2/idea-confidence-settings"
+        case .setIdeaConfidenceSetting: return "/v2/idea-confidence-settings"
 
         // MARK: - settings
         case .getAgentDefaults: return "/v2/agent-defaults"

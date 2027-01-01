@@ -8,6 +8,9 @@
 //!   （`docs/overnight-mode.md`）で「決める」もののうち段階が「元に戻せる」bot の書き込み、戻せて、
 //!   しかも main・費用・権限・公開にかかわらないと印の付いたエージェントの質問、Deck が自分で出す
 //!   戻せる問いと知らせ。
+//! - 窓口からだけ答えられる（夜の Deck は答えない。#3129）：予算の決まりで止めた問い、テストの案を
+//!   Track にするか、develop 向けの Draft PR を作る権限の確認（[`super::draft_pr`]）。
+//! - `high_impact` が `true` か未指定の質問は、main へ進める判断と見分ける印がないので答えない。
 //! - 答えない：戻せないもの、`main` へ進める判断、費用や権限が動くもの、**戻せるか分からないもの**。窓口に
 //!   つなぐ許可など、窓口や bot の権限・設定そのものを変えるものもここ（自分の権限を自分で広げさせない）。
 //! - 新しい種類の判断待ちを足したら、ここに書くまで答えられない。
@@ -19,6 +22,7 @@
 use deck_api::*;
 use deck_store::{CoordinatorRecord, StoredState};
 
+use super::draft_pr::is_draft_pr_to_develop;
 use super::is_cloud_ask;
 use super::mcp_scopes::is_mcp_scope_ask;
 use super::oauth::is_connect_ask;
@@ -73,13 +77,27 @@ pub(in crate::service) fn refusal(
             "worktree のフックの承認は以後の自動の実行を許すので、Deck の画面でだけ答える",
         );
     }
-    if harness::is_harness_unreadable_ask(id)
-        || claude_account::is_account_ask(id)
-        || budget_policy::is_budget_ask(id)
-    {
-        return Some(
-            "企画の設定（ハーネス・アカウント・予算）にかかわる判断は、Deck の画面でだけ答える",
-        );
+    if harness::is_harness_unreadable_ask(id) || claude_account::is_account_ask(id) {
+        return Some("企画の設定（ハーネス・アカウント）にかかわる判断は、Deck の画面でだけ答える");
+    }
+    // 予算の答えは `budget-overrides.json` に残るだけで戻せる（#3129）。費用が増える答えなので、夜の
+    // Deck は決めない。
+    if budget_policy::is_budget_ask(id) {
+        let undoable = item
+            .reversal
+            .as_ref()
+            .is_some_and(|plan| by.can_undo(plan, now));
+        return match by == By::Gateway && undoable {
+            true => None,
+            false => Some("利用者が戻せる形で答えられない予算の判断は、Deck の画面で答える"),
+        };
+    }
+    // 「もう1度作る／やめる」（`test-ideas-again:`）は含まない。
+    if is_test_ideas(id) {
+        return match by {
+            By::Gateway => None,
+            By::Overnight { .. } => Some("テストの案を Track にするかは、利用者が答える"),
+        };
     }
     if is_promote(id) || is_release_ask(id) {
         return Some("main へ進める判断なので、Deck の画面で答える");
@@ -108,6 +126,11 @@ pub(in crate::service) fn refusal(
     if item.kind == AttentionKind::Permission {
         return match (&item.session, item.risk) {
             (Some(_), Some(RiskTier::Read | RiskTier::ReversibleWrite)) => None,
+            (Some(_), Some(RiskTier::Irreversible))
+                if by == By::Gateway && is_draft_pr_to_develop(item, state) =>
+            {
+                None
+            }
             // Codex の確認（#90）には段階が付かないので、いつもここに来る。
             (_, None)
                 if item
@@ -155,6 +178,31 @@ pub(in crate::service) fn refusal(
     Some("窓口から答えてよいと決めていない種類なので、Deck の画面で答える")
 }
 
+/// レビューで出たテストの案を Track にするかの問い（`merge_queue/test_ideas.rs`）。
+fn is_test_ideas(id: &AttentionId) -> bool {
+    id.0.starts_with("test-ideas:")
+}
+
+/// 窓口に返す注意。費用や公開にかかわる問いは、選択肢ごとの影響と戻し方を書く。
+pub(super) fn caution(item: &AttentionItem, state: &StoredState) -> Option<&'static str> {
+    if budget_policy::is_budget_ask(&item.id) {
+        return Some(
+            "費用にかかわる。「止めたままにする」は何も変えない。「今回の1回だけ始める」と「24時間外す」は、予算の決まりを超えて作業を始め、費用が増える。答えは budget-overrides.json に残り、該当の行を消せば、そのあとの開始からは戻る（使った費用は戻らない）。",
+        );
+    }
+    if is_test_ideas(&item.id) {
+        return Some(
+            "公開にかかわる。「Track にする」は、案を書いた Issue を GitHub に立て（公開のリポジトリなら誰でも読める）、Track を Todo に置くので、作業が始まると費用（使用量）がかかる。戻すには Issue を閉じて Track をしまう（書いた Issue の通知は戻らない）。「足さない」は何も作らない。",
+        );
+    }
+    if is_draft_pr_to_develop(item, state) {
+        return Some(
+            "公開にかかわる。allow は今回の1回だけ、題と本文を GitHub に書いて develop 向けの Draft PR を作る（公開のリポジトリなら誰でも読める）。戻すには PR を閉じる（通知と本文の記録は残る）。deny は何も作らない。",
+        );
+    }
+    None
+}
+
 /// 知らせるだけの判断待ち（閉じても何も起きない）か。
 pub(super) fn is_notice(id: &AttentionId) -> bool {
     [
@@ -197,6 +245,7 @@ mod tests {
             by_policy: None,
             reversal: None,
             display: None,
+            suggestion: None,
         }
     }
 
@@ -215,7 +264,9 @@ mod tests {
             "harness-unreadable:p:r:n:1",
             "claude-account:p:1",
             "gh-identity:1-2:1",
+            // 戻し方のない予算の問いは、戻せるか分からない。
             "budget:p:r:1",
+            "test-ideas-again:o:r:1:1",
             "merge-queue-promote:1",
             "release:1",
             "integrity:1",
@@ -234,8 +285,27 @@ mod tests {
             "measurement:0a",
             "stall:pr:p:1",
             "schedule-failed:sc1:1",
+            "test-ideas:o:r:1",
         ] {
             assert!(!refused(&item(id, AttentionKind::Decision)), "{id}");
+        }
+    }
+
+    #[test]
+    fn budget_and_test_ideas_are_answered_by_the_user_not_at_night() {
+        let now = Timestamp::from_unix_secs(1000).unwrap();
+        let ends = Timestamp::from_unix_secs(30_000).unwrap();
+        let mut budget = item("budget:p:r:1", AttentionKind::Decision);
+        budget.reversal = Some(ReversalPlan {
+            reversibility: Reversibility::Instant,
+            how: None,
+            until: None,
+        });
+        let ideas = item("test-ideas:o:r:1", AttentionKind::Decision);
+        for ask in [budget, ideas] {
+            let why = |by| refusal(&ask, &StoredState::default(), &[], by, now);
+            assert_eq!(why(By::Gateway), None, "{}", ask.id);
+            assert!(why(By::Overnight { ends }).is_some(), "{}", ask.id);
         }
     }
 

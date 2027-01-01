@@ -26,5 +26,12 @@ lane_routes! {
         DeleteIdea = (Post, "/v2/ideas/{idea}/delete", "delete_idea"),
         /// [`crate::SetIdeaIssueSettingRequest`] → [`crate::IdeaIssueSetting`]
         SetIdeaIssueSetting = (Post, "/v2/idea-issue-settings", "set_idea_issue_setting"),
+        /// → [`crate::IdeaConfidenceSettingList`]。企画ごとの確度のしきい値。
+        GetIdeaConfidenceSettings =
+            (Get, "/v2/idea-confidence-settings", "get_idea_confidence_settings"),
+        /// [`crate::SetIdeaConfidenceSettingRequest`] → [`crate::IdeaConfidenceSetting`]。確度は目安で
+        /// 権限の境界ではない。
+        SetIdeaConfidenceSetting =
+            (Post, "/v2/idea-confidence-settings", "set_idea_confidence_setting"),
     }
 }

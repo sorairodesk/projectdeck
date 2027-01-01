@@ -255,6 +255,7 @@ fn scope_item(
             until: None,
         }),
         display: None,
+        suggestion: None,
     }
 }
 

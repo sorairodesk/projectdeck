@@ -14,12 +14,13 @@ use std::sync::{Mutex, RwLock};
 use deck_api::{CloneProjectRequest, ProjectClone, ProjectCloneState};
 use deck_sources::{Exclusions, GhAccounts, ProjectConfig};
 
+use super::sessions::StartRefusal;
 use super::*;
-use crate::WorkHint;
 use crate::clones::{CloneState, CloneTarget, Clones, aim_prs, targets};
 use crate::coordinator::coordinator_id;
 use crate::project_registry::{Saved, same_repo};
 use crate::workspace::Workspaces;
+use crate::{WorkHint, WorkdirError};
 
 /// 用意している途中の断りの頭。待てば始められるので、順番待ちはやめない（`start_gate.rs`）。
 const PREPARING: &str = "手元の clone を用意している途中なので、まだ作業を始められない";
@@ -140,7 +141,7 @@ impl DeckClones {
         role: SessionRole,
         target: &BindingTarget,
         hint: WorkHint<'_>,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, WorkdirError> {
         let folder = self.workspaces(base).resolve(role, target, hint)?;
         if role == SessionRole::Work
             && let BindingTarget::Work(work) = target
@@ -295,22 +296,29 @@ impl Service {
 
     /// 画面から足した企画の作業なら、サービスの PC に clone があるかを見る。どの端末で動かすかを決める前に呼ぶ（別の端末に
     /// だけある clone は、ないものとして扱うため）。
-    pub(super) fn check_clone_ready(&self, target: &BindingTarget) -> Result<(), ApiError> {
+    /// clone を用意できなかったわけが待っても直らないものなら、断りに種類を付ける。
+    pub(super) fn check_clone_ready(&self, target: &BindingTarget) -> Result<(), StartRefusal> {
         let BindingTarget::Work(work) = target else {
             return Ok(());
         };
         match self.deck_clones().and_then(|c| c.state(&work.repo)) {
-            None => self.check_has_clone(target),
+            None => Ok(self.check_has_clone(target)?),
             Some(CloneState::Ready) => Ok(()),
-            Some(CloneState::Failed(why)) => Err(conflict(format!(
-                "企画「{}」の手元の clone を用意できなかったので、作業を始められない。直してから、もう一度用意する: {why}",
-                work.project
-            ))),
+            Some(CloneState::Failed(why)) => Err(StartRefusal {
+                error: conflict(format!(
+                    "企画「{}」の手元の clone を用意できなかったので、作業を始められない。直してから、もう一度用意する: {why}",
+                    work.project
+                )),
+                failure: self
+                    .deck_clones()
+                    .and_then(|c| c.0.clones.failure(&work.repo)),
+            }),
             Some(CloneState::Missing | CloneState::Queued | CloneState::Cloning) => {
                 Err(conflict(format!(
                     "{PREPARING}。できたら始められる（企画「{}」）",
                     work.project
-                )))
+                ))
+                .into())
             }
         }
     }
@@ -381,5 +389,187 @@ impl Service {
                 lock(&clones.0.reread).remove(&project);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use deck_sources::SystemRunner;
+    use serde_json::json;
+
+    use super::super::checkpoints::tests::service;
+    use super::super::sessions::StartOptions;
+    use super::*;
+    use crate::devices::placement::AskedBy;
+    use crate::project_registry::PROJECTS_FILE;
+    use crate::{GhIdentities, ProjectRegistry, RepoRules, WorkdirFailure};
+
+    /// 画面から足して clone を用意する企画 `p`（`o/r`）と、その #1 の Todo の Track がある Deck。
+    struct Deck {
+        service: Service,
+        home: tempfile::TempDir,
+    }
+
+    fn repo() -> RepoRef {
+        RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        }
+    }
+
+    fn work() -> BindingTarget {
+        BindingTarget::Work(WorkRef {
+            project: ProjectId("p".into()),
+            repo: repo(),
+            issue: IssueNumber(1),
+        })
+    }
+
+    fn deck() -> Deck {
+        let home = tempfile::tempdir().unwrap();
+        let service = service(home.path());
+        let entry = json!({"projects": [{
+            "id": "p", "name": "P", "clone": true, "repos": [{"owner": "o", "name": "r"}],
+            "added_at": "2026-12-22T07:00:00Z",
+        }]});
+        fs::write(home.path().join(PROJECTS_FILE), entry.to_string()).unwrap();
+        let rules = RepoRules {
+            runner: Arc::new(SystemRunner::reads()),
+            accounts: GhAccounts::default(),
+            identities: GhIdentities::default(),
+            exclude_names: Vec::new(),
+            exclude_dirs: Vec::new(),
+        };
+        let settings = CloneSettings {
+            repos: Default::default(),
+            worktree_root: home.path().join("worktrees"),
+            exclusions: Exclusions::for_home(home.path()),
+        };
+        let registry = ProjectRegistry::open(home.path(), Vec::new(), settings, rules);
+        service.enable_project_registry(registry).unwrap();
+
+        let work_summary = serde_json::from_value(json!({
+            "work": {"project": "p", "repo": {"owner": "o", "name": "r"}, "issue": 1},
+            "title": "最初の Issue", "column": "todo",
+        }));
+        let track = serde_json::from_value(json!({
+            "id": "t1", "project": "p", "title": "最初の Track", "column": "todo",
+            "tags": [], "links": [],
+            "created_at": "2026-12-22T07:00:00Z", "updated_at": "2026-12-22T07:00:00Z",
+        }));
+        let mut inner = lock(&service.inner);
+        for event in [
+            DeckEvent::WorkUpdated(work_summary.unwrap()),
+            DeckEvent::TrackUpdated(track.unwrap()),
+        ] {
+            let now = service.clock.now();
+            service.record(&mut inner, now, event).unwrap();
+        }
+        drop(inner);
+        Deck { service, home }
+    }
+
+    impl Deck {
+        fn clones(&self) -> &Arc<Clones> {
+            &self.service.deck_clones().unwrap().0.clones
+        }
+
+        /// `begin_clones` を呼んでいないので、順番待ちのまま進まず、`git` も `gh` も呼ばない。
+        fn prepare(&self) {
+            self.service.deck_clones().unwrap().prepare(&repo());
+        }
+
+        fn made(&self) {
+            let place = self.clones().path(&repo()).unwrap();
+            fs::create_dir_all(place).unwrap();
+        }
+
+        /// bot が Track の #1 の作業を始めようとする。
+        fn bot_start(&self) -> Result<(), ApiError> {
+            let track = BindingTarget::Track(TrackId("t1".into()));
+            let options = StartOptions {
+                asked: AskedBy::Bot(None),
+                bot_origin: None,
+                person: false,
+                ahead: &[],
+                continues: false,
+            };
+            let mut runtime = lock(&self.service.runtime);
+            let started = self.service.start_new_on(
+                runtime.as_mut(),
+                SessionRole::Work,
+                vec![work(), track],
+                None,
+                Chosen::default(),
+                options,
+            );
+            started.map(drop)
+        }
+
+        /// Track の失敗の回数。1回も数えていなければ 0。
+        fn counted(&self) -> u64 {
+            let path = self.home.path().join("track-attempts.json");
+            let Ok(text) = fs::read_to_string(path) else {
+                return 0;
+            };
+            let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+            file["tracks"]["t1"]["count"].as_u64().unwrap()
+        }
+
+        fn refused_kind(&self) -> Option<WorkdirFailure> {
+            let refusal = self.service.check_clone_ready(&work());
+            refusal.expect_err("断られる").failure
+        }
+    }
+
+    fn missing_base() -> WorkdirError {
+        WorkdirError::new("枝 next がない", WorkdirFailure::MissingBase)
+    }
+
+    #[test]
+    fn a_missing_base_is_counted_once_for_one_start() {
+        let deck = deck();
+        deck.clones().fail_for_test(&repo(), missing_base());
+        assert_eq!(deck.refused_kind(), Some(WorkdirFailure::MissingBase));
+        assert_eq!(deck.counted(), 0, "確かめるだけでは数えない");
+        let refusal = deck.bot_start().unwrap_err();
+        assert!(refusal.message.contains("枝 next がない"), "{refusal:?}");
+        assert_eq!(deck.counted(), 1);
+    }
+
+    #[test]
+    fn a_clone_on_its_way_or_failed_without_a_kind_is_not_counted() {
+        type Arrange = fn(&Deck);
+        let cases: [(&str, Arrange); 4] = [
+            ("未作成", |_| {}),
+            ("順番待ち", Deck::prepare),
+            ("用意中", |deck| deck.clones().cloning_for_test(&repo())),
+            ("ディスクの空き不足", |deck| {
+                let why = WorkdirError::from("ディスクの空きが足りない");
+                deck.clones().fail_for_test(&repo(), why);
+            }),
+        ];
+        for (name, arrange) in cases {
+            let deck = deck();
+            arrange(&deck);
+            assert_eq!(deck.refused_kind(), None, "{name}");
+            deck.bot_start().unwrap_err();
+            assert_eq!(deck.counted(), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn preparing_again_forgets_the_kind_and_a_ready_clone_passes() {
+        let deck = deck();
+        deck.clones().fail_for_test(&repo(), missing_base());
+        deck.prepare();
+        assert_eq!(deck.clones().state(&repo()), CloneState::Queued);
+        assert_eq!(deck.clones().failure(&repo()), None);
+        assert_eq!(deck.refused_kind(), None);
+        deck.made();
+        assert_eq!(deck.clones().state(&repo()), CloneState::Ready);
+        assert!(deck.service.check_clone_ready(&work()).is_ok());
     }
 }

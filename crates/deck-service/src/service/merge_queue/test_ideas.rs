@@ -167,6 +167,7 @@ pub(super) fn question(
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 

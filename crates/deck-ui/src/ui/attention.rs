@@ -231,6 +231,7 @@ fn answer_panel(
                                 AttentionAnswer::Choice(ChoiceAnswer {
                                     indexes: draft.choices.iter().copied().collect(),
                                     edits: None,
+                                    reason: None,
                                 }),
                             );
                         }

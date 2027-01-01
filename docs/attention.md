@@ -77,7 +77,7 @@
 
 ## 窓口（Duet・Muse）からの答え
 
-利用者がチャットで決めた答えを、Duet や Muse が MCP の窓口から届けられます（#791）。画面と同じ道で閉じるので、期限・おやすみモード・画面の答えと重なっても、先に閉じた1つだけが効きます。閉じた一覧の答えには「窓口の duet から。根拠：…」と付きます。どの種類に答えられるかと守りは [bot-gateway.md](bot-gateway.md#判断待ちに答えるread_attentionanswer_attention) にあります。
+利用者がチャットで決めた答えを、Duet や Muse が MCP の窓口から届けられます（#791）。画面と同じ道で閉じるので、期限・おやすみモード・画面の答えと重なっても、先に閉じた1つだけが効きます。閉じた一覧の答えには「窓口の duet から。根拠：…」と付きます。答えられるのは戻せるものと、予算の決まりで止めた問い・テストの案・develop 向けの Draft PR を1つ作る権限の確認（今回だけ）です。どの種類に答えられるかと守りは [bot-gateway.md](bot-gateway.md#判断待ちに答えるread_attentionanswer_attention) にあります。
 
 新しい種類の判断待ちを足すときは、`crates/deck-service/src/service/cloud/answer_line.rs` でどの組に入れるかを決めます。書かないうちは、窓口からは答えられません。
 

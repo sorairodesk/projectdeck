@@ -447,6 +447,7 @@ async fn a_permission_lost_by_a_restart_is_offered_again_as_a_resume() {
     let choice = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     let answered: AttentionItem = read(answer(&h, &ask.id, choice, "k1").await).await;
     assert_eq!(answered.status, AttentionStatus::Answered);
@@ -581,6 +582,7 @@ async fn a_resume_that_fails_is_offered_again_with_the_reason() {
     let choice = AttentionAnswer::Choice(ChoiceAnswer {
         indexes: vec![0],
         edits: None,
+        reason: None,
     });
     error(
         answer(&h, &ask.id, choice, "k1").await,

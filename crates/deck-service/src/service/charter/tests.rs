@@ -336,6 +336,7 @@ fn ask(preview: Option<String>, dot: &str, risk: Option<RiskTier>) -> AttentionI
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     }
 }
 

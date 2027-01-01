@@ -481,7 +481,11 @@ impl ExplainedAnswerRequest {
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
             answer: AnswerRequest {
-                answer: crate::AttentionAnswer::Choice(crate::ChoiceAnswer { indexes, edits }),
+                answer: crate::AttentionAnswer::Choice(crate::ChoiceAnswer {
+                    indexes,
+                    edits,
+                    reason: None,
+                }),
                 idempotency_key,
                 approval: None,
             },

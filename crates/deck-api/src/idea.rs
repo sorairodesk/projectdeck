@@ -158,3 +158,35 @@ pub struct SetIdeaIssueSettingRequest {
     pub mode: ApprovalMode,
     pub idempotency_key: IdempotencyKey,
 }
+
+/// 企画の、精査の確度のしきい値。確度がしきい値以上の Idea には、自動で「精査済み」の印
+/// （[`crate::CardIdea::vetted`]）を付ける。自動で進めるのはこの印までで、採用は利用者だけが決める。
+///
+/// 確度はエージェントの自己申告の目安で、しきい値は権限の境界ではない（権限の確認と予算は別に持つ）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdeaConfidenceSetting {
+    pub project: ProjectId,
+    /// しきい値（0〜100）。省くと自動で進めない。保存していない企画も同じ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u8>,
+}
+
+/// `GET /v2/idea-confidence-settings` の応答。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdeaConfidenceSettingList {
+    /// 保存してある企画の設定。ここにない企画は、自動で進めない。
+    pub settings: Vec<IdeaConfidenceSetting>,
+}
+
+/// `POST /v2/idea-confidence-settings`。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetIdeaConfidenceSettingRequest {
+    pub project: ProjectId,
+    /// しきい値（0〜100）。省くと、しきい値を外す（自動で進めない）。100 を超える値は `Invalid`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u8>,
+    pub idempotency_key: IdempotencyKey,
+}

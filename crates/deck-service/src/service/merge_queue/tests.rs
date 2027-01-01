@@ -734,6 +734,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
         by_policy: None,
         reversal: None,
         display: None,
+        suggestion: None,
     };
     {
         let mut inner = lock(&h.service.inner);
@@ -749,6 +750,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
                 answer: AttentionAnswer::Choice(ChoiceAnswer {
                     indexes: vec![0],
                     edits: None,
+                    reason: None,
                 }),
                 idempotency_key: h.key(),
                 approval: None,
@@ -1925,6 +1927,7 @@ fn choose(h: &Harness, id: &AttentionId, index: u32) {
                 answer: AttentionAnswer::Choice(ChoiceAnswer {
                     indexes: vec![index],
                     edits: None,
+                    reason: None,
                 }),
                 idempotency_key: h.key(),
                 approval: None,

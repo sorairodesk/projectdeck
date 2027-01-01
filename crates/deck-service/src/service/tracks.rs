@@ -23,11 +23,9 @@ mod triage;
 
 pub(super) use done::finish_tracks;
 pub(in crate::service) use done::{kept_open, mark_manual_move};
+pub(in crate::service) use progress::AUTHOR as MILESTONE_AUTHOR;
 pub(super) use progress::ProgressMemory;
 pub(in crate::service) use progress::column_name;
-pub(in crate::service) use progress::{
-    AUTHOR as MILESTONE_AUTHOR, THREAD_PREFIX as MILESTONE_THREAD_PREFIX,
-};
 
 /// `sort_key` で、更新の新しい順に並べるために時刻を引く値。12桁の秒に収まる最大値。
 const SORT_TIME_MAX: i64 = 999_999_999_999;
@@ -1058,6 +1056,8 @@ fn track_card(
         freshness,
         observed_at,
         moved_at,
+        // 版の履歴を読むので、看板を作ったあとに `moved.rs` で埋める。
+        done_at: None,
         open_attention,
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),
@@ -1219,6 +1219,8 @@ pub(super) fn card_idea(track: &Track, works: &WorkIndex<'_>, now: Timestamp) ->
     (recommend.is_some() || held_until.is_some()).then_some(CardIdea {
         recommend,
         held_until,
+        confidence: None,
+        vetted: false,
     })
 }
 
@@ -1561,6 +1563,7 @@ mod tests {
                 by: None,
                 at: at(),
                 url: String::new(),
+                confidence: None,
             }),
             hold: None,
         });
@@ -1901,6 +1904,7 @@ mod tests {
             by: None,
             at: secs(offset),
             url: String::new(),
+            confidence: None,
         };
         let hold = |until, offset| IdeaHold {
             until: secs(until),
@@ -1963,6 +1967,8 @@ mod tests {
             Some(CardIdea {
                 recommend: Some(IdeaRecommendation::Adopt),
                 held_until: Some(secs(3600)),
+                confidence: None,
+                vetted: false,
             })
         );
         assert_eq!(
@@ -1970,6 +1976,8 @@ mod tests {
             Some(CardIdea {
                 recommend: Some(IdeaRecommendation::Decline),
                 held_until: None,
+                confidence: None,
+                vetted: false,
             })
         );
         assert_eq!(card(3), None);
@@ -1993,6 +2001,7 @@ mod tests {
                 by: None,
                 at: at(),
                 url: String::new(),
+                confidence: None,
             }),
             hold: None,
         };
@@ -2223,6 +2232,7 @@ mod tests {
                 by_policy: None,
                 reversal: None,
                 display: None,
+                suggestion: None,
             }];
             let card = track_cards(
                 &state,
