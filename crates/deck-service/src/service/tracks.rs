@@ -1056,6 +1056,8 @@ fn track_card(
         freshness,
         observed_at,
         moved_at,
+        // Done に入った時刻は、まだ計算しない（#2295 の次の PR）。
+        done_at: None,
         open_attention,
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),

@@ -7760,6 +7760,9 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 	/// 古ければ「観測できているが動きがない」、`freshness` が `fresh` でなければ「観測できていない」と
 	/// 分けて出す。セッションがないか、この欄を返す前のサービスでは省く。
 	public let moved_at: Date?
+	/// 最後に Done の列に入った時刻。Done でない Track、時刻が分からない Track、この欄を返す前の
+	/// サービスでは省く。[`Track::updated_at`] は列の移動のほかでも進むので、代わりにしない。
+	public let done_at: Date?
 	/// Track の Issue・PR・セッションに開いている判断待ちの数。0 より大きければ判断待ちとして出す。
 	public let open_attention: UInt32
 	/// つないだ PR のうち、開いているものか、いちばん新しいもの。
@@ -7776,12 +7779,13 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 	/// 読めないものは後ろに置く。`state` は応答を作った時点の値。なければ省く。
 	public let sessions: [CardSession]?
 
-	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?, sessions: [CardSession]?) {
+	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, done_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?, sessions: [CardSession]?) {
 		self.track = track
 		self.activity = activity
 		self.freshness = freshness
 		self.observed_at = observed_at
 		self.moved_at = moved_at
+		self.done_at = done_at
 		self.open_attention = open_attention
 		self.pr = pr
 		self.sort_key = sort_key
