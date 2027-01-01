@@ -1124,6 +1124,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cost_usd: 0.0,
             },
+            models: Vec::new(),
         };
         let (kind, reason) = turn_reason(&turn, None).unwrap();
         assert_eq!(kind, TURN_FAILED);

@@ -794,6 +794,7 @@ impl Machine {
                     cache_read_tokens: 0,
                     cost_usd: 0.0,
                 },
+                models: Vec::new(),
             }));
         }
         self.session.state = if ok {
@@ -1289,6 +1290,7 @@ impl Machine {
                 cache_read_tokens: clamp_u32(cache_read),
                 cost_usd: cost,
             },
+            models: Vec::new(),
         }));
         self.tools.clear();
         self.owner = None;

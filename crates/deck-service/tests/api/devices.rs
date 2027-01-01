@@ -837,6 +837,7 @@ async fn cost_ledger_counts_finished_turns_by_project_and_executor() {
                 cache_read_tokens: 100,
                 cost_usd,
             },
+            models: Vec::new(),
         })
     };
     h.emit(vec![finished(0.25), finished(0.5)]);
