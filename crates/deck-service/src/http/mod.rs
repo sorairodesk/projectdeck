@@ -1459,3 +1459,248 @@ fn opened_file_response(
     }
     Ok(response)
 }
+
+/// 変更を読む枠（`diff_read_slots`）の試験。枠はこの crate の中からしか取れないので、ここに置く。
+#[cfg(test)]
+mod diff_slot_tests {
+    use std::future::Future;
+    use std::process::{Command, Stdio};
+
+    use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter};
+    use deck_sources::fake::{FakeAgentSource, FakeBoard, FakeWorkSource};
+    use deck_sources::{GitHubIssueWriter, SystemRunner, TranscriptReader};
+    use deck_store::fake::MemoryStore;
+    use deck_store::{DeckStore, IconStore, IdeaStore};
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::{Clock, DefaultModels, Deps, DiffPlaces, DotSettings, SystemClock};
+
+    const SESSION: &str = "work";
+
+    /// チェックポイントの使える作業セッションを1つ持つサービス。
+    struct Deck {
+        service: Arc<Service>,
+        app: Router,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Deck {
+        async fn with_checkpoint() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let repo = home.join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let status = Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args)
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?}");
+            };
+            git(&["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", "base"]);
+
+            let service = service(home, store_with_work_session(&repo));
+            service
+                .enable_session_diff(DiffPlaces {
+                    roots: vec![home.to_path_buf()],
+                    bases: Default::default(),
+                })
+                .unwrap();
+            let deck = Self {
+                app: router(service.clone()),
+                service,
+                _dir: dir,
+            };
+            let (status, body) = deck.create("first").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            deck
+        }
+
+        /// 応答の状態と本文。
+        fn ask(&self, request: Request) -> impl Future<Output = (StatusCode, String)> + use<> {
+            let app = self.app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        }
+
+        /// `path` は、セッションのチェックポイントの並びより後ろ。
+        fn diff(&self, path: &str) -> impl Future<Output = (StatusCode, String)> + use<> {
+            let uri = format!("/v2/sessions/{SESSION}/checkpoints/{path}");
+            self.ask(Request::get(uri).body(Body::empty()).unwrap())
+        }
+
+        fn post<B: Serialize>(
+            &self,
+            path: &str,
+            body: &B,
+        ) -> impl Future<Output = (StatusCode, String)> + use<B> {
+            let uri = format!("/v2/sessions/{SESSION}/checkpoints{path}");
+            let request = Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(body).unwrap()));
+            self.ask(request.unwrap())
+        }
+
+        fn create(&self, key: &str) -> impl Future<Output = (StatusCode, String)> + use<> {
+            let request = CreateCheckpointRequest {
+                label: None,
+                idempotency_key: IdempotencyKey(key.into()),
+            };
+            self.post("", &request)
+        }
+    }
+
+    /// 止めた時計の上で待つ。`git` などを動かしている間（`spawn_blocking`）は時計が進まないので、
+    /// 時間切れになるのは、要求が何かの空きを待ったまま動かないときだけ（機械の速さに左右されない）。
+    async fn unless_stuck<T>(future: impl Future<Output = T>) -> Option<T> {
+        timeout(Duration::from_secs(1), future).await.ok()
+    }
+
+    fn store_with_work_session(cwd: &Path) -> MemoryStore {
+        let session = AgentSession {
+            id: SessionId(SESSION.into()),
+            provider: Provider::ClaudeCode,
+            role: Some(SessionRole::Work),
+            ownership: Ownership::Owned(OwnedProcess { pid: 1 }),
+            state: SessionState::Idle,
+            observed: None,
+            freshness: Freshness::Fresh,
+            host: HostId("h".into()),
+            cwd: Some(cwd.display().to_string()),
+            name: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            cli_version: None,
+            parent: None,
+            usage: None,
+            context_tokens: None,
+            last_message_preview: None,
+            started_at: None,
+            restart_handling: None,
+            paused_for_update: None,
+            paused_hold: None,
+        };
+        let mut store = MemoryStore::default();
+        store
+            .commit(SystemClock.now(), vec![DeckEvent::SessionUpdated(session)])
+            .unwrap();
+        store
+    }
+
+    fn service(home: &Path, store: MemoryStore) -> Arc<Service> {
+        let board = Arc::new(FakeBoard::default());
+        let service = Service::new(Deps {
+            store: Box::new(store),
+            runtime: Box::new(FakeAgentRuntime::default()),
+            drafter: Arc::new(FakeIdeaDrafter::default()),
+            picker: Arc::new(deck_agent::FakeWeeklyPicker::default()),
+            work_source: Arc::new(FakeWorkSource::default()),
+            agent_source: Arc::new(FakeAgentSource::default()),
+            transcripts: Arc::new(TranscriptReader::for_home(home)),
+            clock: Arc::new(SystemClock),
+            workspaces: Arc::new(|_, _, _| Ok(PathBuf::from("/tmp/ws"))),
+            models: DefaultModels::default(),
+            host_names: Vec::new(),
+            devices: crate::Devices::none(),
+            dots: DotSettings {
+                dir: home.join("coordinators"),
+                ..Default::default()
+            },
+            ideas: IdeaStore::new(home.join("ideas")),
+            issues: GitHubIssueWriter::new(Vec::new()),
+            reports_dir: home.join("reports"),
+            reports_limit_bytes: 1 << 30,
+            media_runner: Arc::new(SystemRunner::default()),
+            icons: IconStore::new(home.join("icons")),
+            boards: Default::default(),
+            board_writer: board.clone(),
+            board_reader: board,
+            github_projects_write: false,
+            vault_exclude_names: Vec::new(),
+            gh_accounts: Default::default(),
+            host: Arc::new(crate::UnwiredHostObserver),
+            standby: false,
+        });
+        Arc::new(service.unwrap())
+    }
+
+    /// 枠がすべて取られている間、差分の要求は待ち、枠が1つ返ると応答が返る。
+    #[tokio::test(start_paused = true)]
+    async fn checkpoint_diff_waits_for_a_read_slot() {
+        let deck = Deck::with_checkpoint().await;
+        let slots = deck.service.diff_read_slots();
+        let all = u32::try_from(slots.available_permits()).unwrap();
+        let mut held = slots.acquire_many_owned(all).await.unwrap();
+
+        let mut diff = std::pin::pin!(deck.diff("1/diff"));
+        assert_eq!(unless_stuck(&mut diff).await, None);
+
+        drop(held.split(1).unwrap());
+        let (status, body) = unless_stuck(&mut diff)
+            .await
+            .expect("枠を返したのに待っている");
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// 差分の要求が失敗しても枠は返る。枠の数より多く繰り返しても、次の要求は止まらない。
+    #[tokio::test(start_paused = true)]
+    async fn failed_checkpoint_diffs_give_their_read_slot_back() {
+        let deck = Deck::with_checkpoint().await;
+        let slots = deck.service.diff_read_slots();
+        let all = slots.available_permits();
+
+        for (path, expected) in [
+            ("9/diff", StatusCode::NOT_FOUND),
+            ("1/diff?to=9", StatusCode::NOT_FOUND),
+            ("x1/diff", StatusCode::BAD_REQUEST),
+            ("1/diff?to=x", StatusCode::BAD_REQUEST),
+        ] {
+            for _ in 0..=all {
+                let answer = unless_stuck(deck.diff(path)).await;
+                let (status, body) = answer.unwrap_or_else(|| panic!("{path} が枠を待っている"));
+                assert_eq!(status, expected, "{path}: {body}");
+            }
+            assert_eq!(slots.available_permits(), all, "{path}");
+        }
+
+        let answer = unless_stuck(deck.diff("1/diff")).await;
+        let (status, body) = answer.expect("失敗のあとの要求が枠を待っている");
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// 枠がすべて取られていても、チェックポイントを残す・戻す要求は待たずに終わる。
+    #[tokio::test(start_paused = true)]
+    async fn keeping_and_restoring_checkpoints_do_not_wait_for_a_read_slot() {
+        let deck = Deck::with_checkpoint().await;
+        let slots = deck.service.diff_read_slots();
+        let all = u32::try_from(slots.available_permits()).unwrap();
+        let _held = slots.acquire_many_owned(all).await.unwrap();
+
+        let answer = unless_stuck(deck.create("second")).await;
+        let (status, body) = answer.expect("残す要求が枠を待っている");
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let restore = RestoreCheckpointRequest {
+            confirm: true,
+            idempotency_key: IdempotencyKey("restore".into()),
+        };
+        let answer = unless_stuck(deck.post("/1/restore", &restore)).await;
+        let (status, body) = answer.expect("戻す要求が枠を待っている");
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
