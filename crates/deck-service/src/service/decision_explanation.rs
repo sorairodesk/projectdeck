@@ -699,6 +699,7 @@ fn redact_answer(answer: AttentionAnswer) -> AttentionAnswer {
         AttentionAnswer::Choice(mut c) => {
             // 空になった修正指示も `Some("")` のまま残す（原文の検査で断られるので保存はされない）。
             c.edits = c.edits.map(|e| redact::redacted(e.trim()));
+            c.reason = c.reason.map(|r| redact::redacted(r.trim()));
             AttentionAnswer::Choice(c)
         }
         AttentionAnswer::Text(mut t) => {

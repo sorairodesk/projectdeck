@@ -29,7 +29,7 @@ use wasm_bindgen::JsCast as _;
 
 use crate::browser;
 use crate::cards;
-use crate::checkpoint::{WORKTREE, diff_summary, no_files_text, omitted_note, title};
+use crate::checkpoint::{WORKTREE, diff_summary, no_files_text, omitted_note, target_gone, title};
 use crate::client;
 use crate::highlight::{self, Tok};
 use crate::review::{Comment, LineSide, NewComment, Review, cut_graphemes};
@@ -1077,7 +1077,20 @@ fn CheckpointDiffView(
         }
         now
     });
+    // 選んでいた比べる先が一覧から消えると、選択欄は先頭（今の作業フォルダ）の表示になる。実際の比べる先も
+    // 合わせて取り直し、わけを出す。
+    let dropped = RwSignal::new(false);
+    effect(move |_: Option<()>| {
+        let gone = list.with(|l| target_gone(l.as_ref(), to.get_untracked()));
+        if gone {
+            to.try_set(None);
+            dropped.try_set(true);
+            diff.try_set(None);
+            load();
+        }
+    });
     let choose = move |ev: leptos::ev::Event| {
+        dropped.try_set(false);
         to.try_set(event_target_value(&ev).parse().ok());
         // 前の比べる先の結果を、新しい先の結果として見せない。
         diff.try_set(None);
@@ -1098,22 +1111,15 @@ fn CheckpointDiffView(
             })
         })
     };
-    let options = move || {
+    // 選択肢は番号ごとに同じ要素を使い続ける。位置で使い回すと、一覧が変わったときに選択の表示がほかの
+    // チェックポイントへずれる。
+    let targets = move || {
         list.with(|l| {
             l.iter()
                 .flat_map(|l| &l.checkpoints)
                 .filter(|c| c.number != from)
-                .map(|c| {
-                    let number = c.number;
-                    let text = format!(
-                        "{}（{}）",
-                        title(c),
-                        cards::clock(c.created_at, now(), utc_offset_secs())
-                    );
-                    let selected = to.get_untracked() == Some(number);
-                    view! { <option value=number.to_string() selected=selected>{text}</option> }
-                })
-                .collect_view()
+                .cloned()
+                .collect::<Vec<_>>()
         })
     };
     view! {
@@ -1122,7 +1128,18 @@ fn CheckpointDiffView(
                 <span class="weak">"比べる先"</span>
                 <select on:change=choose>
                     <option value="">{WORKTREE}</option>
-                    {options}
+                    <For
+                        each=targets
+                        key=|c| c.number
+                        children=move |c| {
+                            let text = format!(
+                                "{}（{}）",
+                                title(&c),
+                                cards::clock(c.created_at, now(), utc_offset_secs())
+                            );
+                            view! { <option value=c.number.to_string()>{text}</option> }
+                        }
+                    />
                 </select>
             </label>
             <div class="diff-head">
@@ -1132,6 +1149,9 @@ fn CheckpointDiffView(
                 </button>
             </div>
             <p class="hint">"読むだけの画面です。行へのコメントは「変更」で書けます。"</p>
+            {move || dropped.get().then(|| view! {
+                <Notice kind=NoticeKind::Warn>"比べる先に選んでいたチェックポイントが一覧から消えたので、今の作業フォルダと比べています。"</Notice>
+            })}
             {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("差分を取得できません：{m}")}</Notice> })}
             {move || {
                 (diff.with(Option::is_none) && loading.get()).then(|| view! {

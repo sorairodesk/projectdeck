@@ -5,8 +5,8 @@
 //! [`restore_question`] にまとめる。
 
 use deck_api::{
-    Checkpoint, CheckpointChanges, CheckpointKind, IdempotencyKey, MAX_CHECKPOINT_LABEL_CHARS,
-    SessionState,
+    Checkpoint, CheckpointChanges, CheckpointKind, CheckpointList, IdempotencyKey,
+    MAX_CHECKPOINT_LABEL_CHARS, SessionState,
 };
 
 use crate::chat;
@@ -150,6 +150,12 @@ pub fn no_files_text(omitted_files: u32, truncated: bool) -> &'static str {
     }
 }
 
+/// 比べる先に選んだ番号が、取り直した一覧から消えたか。一覧をまだ読めていなければ、消えたとはみなさない。
+pub fn target_gone(list: Option<&CheckpointList>, to: Option<u32>) -> bool {
+    list.zip(to)
+        .is_some_and(|(list, to)| !list.checkpoints.iter().any(|c| c.number == to))
+}
+
 /// チェックポイントの数の文（上限に近いと、古いものが消えることも書く）。
 pub fn count_text(count: usize, max: u32) -> String {
     let max = max as usize;
@@ -178,6 +184,20 @@ mod tests {
             message_uuid: None,
             changes: None,
         }
+    }
+
+    #[test]
+    fn a_compare_target_dropped_from_the_list_is_noticed() {
+        let list = CheckpointList {
+            generated_at: Timestamp::parse_rfc3339("2027-01-02T00:00:00Z").unwrap(),
+            session: deck_api::SessionId("s".into()),
+            checkpoints: vec![checkpoint(3, None, CheckpointKind::Manual)],
+            max_checkpoints: 50,
+        };
+        assert!(target_gone(Some(&list), Some(2)));
+        assert!(!target_gone(Some(&list), Some(3)));
+        assert!(!target_gone(Some(&list), None));
+        assert!(!target_gone(None, Some(2)));
     }
 
     #[test]
