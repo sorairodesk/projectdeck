@@ -516,7 +516,15 @@ fn counted(h: &Harness) -> bool {
     h.home.path().join("track-attempts.json").exists()
 }
 
-/// clone が未作成・順番待ちの間は、bot の開始は待つだけで、Track の失敗に数えない。
+/// bot が #1 の作業を始めようとして返った断り。
+async fn refused_first(h: &Harness, bot: &Router) -> String {
+    let args = json!({"track": track_id(h, 1).await, "prompt": "#1 を実装する"});
+    let (failed, text) = tool(bot, "project-p", "start_track_session", args).await;
+    assert!(failed, "{text}");
+    text
+}
+
+/// clone が未作成・順番待ちの間は、bot の開始を断り、Track の失敗に数えない。
 #[tokio::test]
 async fn a_start_before_the_clone_is_made_is_not_a_failure() {
     let (h, bot) = one_slot(None).await;
@@ -534,7 +542,8 @@ async fn a_start_before_the_clone_is_made_is_not_a_failure() {
         let list = h.service.project_registry(None).unwrap();
         let clone = list.projects[0].clone.clone().unwrap();
         assert_eq!(clone.state, expected);
-        assert_eq!(start(&h, &bot, 1).await["status"], "waiting");
+        let text = refused_first(&h, &bot).await;
+        assert!(text.contains("用意している途中"), "{text}");
         assert!(!counted(&h), "{expected:?}");
     }
     assert!(starts(&h, "#1 を実装する").is_empty());
@@ -553,9 +562,8 @@ async fn a_bot_starts_once_a_failed_clone_is_ready() {
     h.service.begin_clones();
     assert_eq!(settled(&h).await.state, ProjectCloneState::Failed);
 
-    let args = json!({"track": track_id(&h, 1).await, "prompt": "#1 を実装する"});
-    let (failed, text) = tool(&bot, "project-p", "start_track_session", args).await;
-    assert!(failed && text.contains("用意できなかった"), "{text}");
+    let text = refused_first(&h, &bot).await;
+    assert!(text.contains("用意できなかった"), "{text}");
     assert!(!counted(&h));
 
     // フォルダを置いてから用意を頼むので、`git` も `gh` も呼ばない。
