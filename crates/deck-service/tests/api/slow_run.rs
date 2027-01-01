@@ -43,25 +43,30 @@ impl Board {
         self.h.advance(secs);
     }
 
-    /// 今の時刻で観測した作業セッションの版を1つ足す。
-    fn report(&self, id: &str, state: SessionState) {
-        self.report_session(id, state, |_| {});
-    }
-
-    fn report_session(
-        &self,
-        id: &str,
-        state: SessionState,
-        change: impl FnOnce(&mut AgentSession),
-    ) {
+    /// 今の時刻で観測した作業セッション。
+    fn work_session(&self, id: &str, state: SessionState) -> AgentSession {
         let mut session = session(id, state);
         session.role = Some(SessionRole::Work);
         session.observed = Some(SessionObservation {
             at: at(T0 + self.now),
             source: ObservationSource::AgentsCli,
         });
-        change(&mut session);
+        session
+    }
+
+    /// Deck が持つ作業セッションの版を1つ足す。
+    fn report(&self, id: &str, state: SessionState) {
+        let mut session = self.work_session(id, state);
+        session.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
         self.h.emit(vec![DeckEvent::SessionUpdated(session)]);
+    }
+
+    /// 観測しているだけの作業セッションを、一覧の取得で届ける。一覧にも会話の記録にもないものは、看板に
+    /// 出ない。
+    fn list(&self, id: &str, state: SessionState) {
+        let session = self.work_session(id, state);
+        self.h.agents.0.lock().unwrap().sessions = vec![session];
+        self.h.service.poll_agents().unwrap();
     }
 
     fn bind(&self, id: &str) {
@@ -222,7 +227,7 @@ async fn a_restart_keeps_the_start_and_the_single_record() {
     let dir = tempfile::tempdir().unwrap();
     let mut board = Board::new(dir.path()).await;
     board.set(Some(SlowRunThreshold::Minutes(1)), "one").await;
-    board.report("a", SessionState::Working);
+    board.list("a", SessionState::Working);
     board.bind("a");
     board.advance(60);
     let recorded = board.runs().await;
@@ -231,7 +236,7 @@ async fn a_restart_keeps_the_start_and_the_single_record() {
     // 観測しているだけのセッションは、起動し直しても作業中のまま。
     let mut board = board.restart(dir.path());
     board.advance(10);
-    board.report("a", SessionState::Working);
+    board.list("a", SessionState::Working);
     assert_eq!(board.times().await, (Some(0), Some(60)));
     assert_eq!(board.runs().await, recorded);
 }
@@ -241,9 +246,7 @@ async fn a_run_left_by_a_crashed_service_has_no_end_time() {
     let dir = tempfile::tempdir().unwrap();
     let mut board = Board::new(dir.path()).await;
     board.set(Some(SlowRunThreshold::Minutes(1)), "one").await;
-    board.report_session("a", SessionState::Working, |session| {
-        session.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
-    });
+    board.report("a", SessionState::Working);
     board.bind("a");
     board.advance(60);
     assert_eq!(board.runs().await.len(), 1);

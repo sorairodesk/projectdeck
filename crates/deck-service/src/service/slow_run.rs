@@ -34,6 +34,11 @@ fn slow_at(since: Timestamp, minutes: u32) -> Option<Timestamp> {
     Timestamp::from_unix_secs(since.unix_secs() + i64::from(minutes) * 60)
 }
 
+/// 作業中の作業セッションか。
+fn is_working_session(session: &AgentSession) -> bool {
+    session.role == Some(SessionRole::Work) && session.state == SessionState::Working
+}
+
 /// Track の作業セッションのうち、作業中で観測が新しいものと、その作業中の並び。
 fn working_runs(
     store: &dyn DeckStore,
@@ -46,8 +51,7 @@ fn working_runs(
     for session in &state.sessions {
         let observed_at = session.observed.as_ref().map(|o| o.at);
         if !ids.contains(&session.id)
-            || session.role != Some(SessionRole::Work)
-            || session.state != SessionState::Working
+            || !is_working_session(session)
             || Freshness::classify(observed_at, now) != Freshness::Fresh
         {
             continue;
@@ -107,7 +111,11 @@ impl Service {
                 inner.store.end_slow_run(&open, ended_at)?;
             }
         }
-        let state = inner.store.state()?;
+        let mut state = inner.store.state()?;
+        // 看板と同じく、出さないセッションは数えない。調べるのは、数え得るものだけにする。
+        state.sessions.retain(is_working_session);
+        let hidden = self.hidden_ids(&state);
+        state.sessions.retain(|s| !hidden.contains(&s.id));
         let thresholds = Thresholds::read(inner.store.as_ref())?;
         for track in state.tracks.iter().filter(|t| t.archived_at.is_none()) {
             let Some(minutes) = thresholds.minutes(&track.project) else {

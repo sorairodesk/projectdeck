@@ -7,7 +7,7 @@ use deck_api::{
 use rusqlite::{OptionalExtension, Row, params};
 
 use super::SqliteStore;
-use super::read::{many, session_version};
+use super::read::{self, many};
 use super::value::{text, time, time_opt};
 use crate::{OpenSlowRun, SlowRunStore, StoreError, WorkingRun};
 
@@ -106,7 +106,8 @@ impl SlowRunStore for SqliteStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        end.map(|(rev, at)| Ok((session_version(&tx, Rev(rev))?, time(at)?)))
+        // 版の列だけでなく、再起動のあとの扱いも埋めて読む（終わった時刻が分かるかの判断に要る）。
+        end.map(|(rev, at)| Ok((read::session(&tx, Rev(rev))?, time(at)?)))
             .transpose()
     }
 
