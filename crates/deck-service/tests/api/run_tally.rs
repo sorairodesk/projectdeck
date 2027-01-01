@@ -15,6 +15,7 @@ fn finished(session: &SessionId, cost_usd: f64) -> DeckEvent {
             cache_read_tokens: 100,
             cost_usd,
         },
+        models: Vec::new(),
     })
 }
 

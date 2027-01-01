@@ -42,13 +42,16 @@ const PROMPT: &str = "\
 分からないことが理由なら、そう書く。merged_prs があるだけでは済んだとしない（一部だけのことがある）。
 
 reason は日本語で1〜2文（120字まで）。済んだ・重なる・先に要るときは、その番号（#12 など）を入れる。
+confidence は、その勧めがどれくらい確かかを 0〜100 の整数で書く。材料だけで言い切れないほど低くする。
+これは利用者が後で見直すかを決める目安で、何かを実行する許可にはならない。
+
 question と options は ask のときだけ書く。question は利用者に聞くことを1つだけ、これだけ読んで答えられる
 1文にする。options は答えの選択肢を2〜4個、それぞれ30字まで、おすすめを先頭に置く。なぜおすすめかは reason
 に書く。コメントに利用者の答えがもうあるなら、同じことは聞かず、答えに沿って勧めを決める。
 
 次の形の JSON だけを出力する。前置き・後書き・コードブロックの印は付けない。渡した Idea すべてに1つずつ
 答える。
-{\"judgments\":[{\"ref\":\"i1\",\"verdict\":\"later\",\"reason\":\"理由\"},{\"ref\":\"i2\",\"verdict\":\"ask\",\"reason\":\"理由\",\"question\":\"問い\",\"options\":[\"おすすめの案\",\"別の案\"]}]}
+{\"judgments\":[{\"ref\":\"i1\",\"verdict\":\"later\",\"confidence\":60,\"reason\":\"理由\"},{\"ref\":\"i2\",\"verdict\":\"ask\",\"confidence\":40,\"reason\":\"理由\",\"question\":\"問い\",\"options\":[\"おすすめの案\",\"別の案\"]}]}
 ";
 
 /// 判定する Idea 1つ（AI に渡す分だけ）。
@@ -77,6 +80,8 @@ pub struct JudgedIdea {
     pub question: Option<String>,
     /// 問いの答えの選択肢（先頭がおすすめ）。
     pub options: Vec<String>,
+    /// 勧めの確度（0〜100、AI の自己申告）。目安で、権限の境界ではない。0〜100 の整数でなければ `None`。
+    pub confidence: Option<u8>,
 }
 
 /// 1回分の答えと、使った量。答えが読めなかった回にも費用はかかるので、分けて返す。
@@ -224,10 +229,19 @@ fn parse_judgments(text: &str) -> Option<Vec<JudgedIdea>> {
                     } else {
                         Vec::new()
                     },
+                    confidence: confidence(&item["confidence"]),
                 })
             })
             .collect(),
     )
+}
+
+/// 確度。0〜100 の整数だけを読む（文字列・小数・範囲の外は、確度がないものとする）。
+fn confidence(value: &Value) -> Option<u8> {
+    value
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|n| *n <= 100)
 }
 
 /// 選択肢。空と重なりは落とす。1つしか残らなければ選ぶ形にならないので、なしにする。
@@ -260,6 +274,8 @@ pub struct FakeIdeaJudge(Arc<Mutex<FakeJudgments>>);
 struct FakeJudgments {
     /// 題に含まれる語ごとの勧め。どれにも当たらなければ [`IdeaVerdict::Later`]。
     answers: Vec<(String, IdeaVerdict)>,
+    /// 題に含まれる語ごとの確度。どれにも当たらなければ確度なし。
+    confidences: Vec<(String, u8)>,
     /// 答えに入れない Idea の題。
     skipped: Vec<String>,
     failure: Option<String>,
@@ -273,6 +289,13 @@ impl FakeIdeaJudge {
     /// 題に `word` を含む Idea への勧めを決める。
     pub fn answer(&self, word: &str, verdict: IdeaVerdict) {
         self.state().answers.push((word.to_string(), verdict));
+    }
+
+    /// 題に `word` を含む Idea の確度を決める。あとから決めた値が勝つ。
+    pub fn confidence(&self, word: &str, confidence: u8) {
+        self.state()
+            .confidences
+            .insert(0, (word.to_string(), confidence));
     }
 
     /// 題に `word` を含む Idea を、答えから落とす。
@@ -323,6 +346,11 @@ impl IdeaJudge for FakeIdeaJudge {
                         } else {
                             Vec::new()
                         },
+                        confidence: state
+                            .confidences
+                            .iter()
+                            .find(|(word, _)| idea.title.contains(word))
+                            .map(|(_, confidence)| *confidence),
                     }
                 })
                 .collect()),
@@ -391,6 +419,7 @@ mod tests {
                 reason: "すぐ直せる".into(),
                 question: None,
                 options: vec![],
+                confidence: None,
             }]
         );
         assert_eq!(reply.usage.unwrap().cost_usd, 0.5);
@@ -436,6 +465,26 @@ mod tests {
         assert_eq!(found[0].options, ["使わない", "使う", "条件つきで使う"]);
         assert!(options(&json!(["1つだけ"])).is_empty());
         assert_eq!(found[1].reason.chars().count(), REASON_CHARS + 1);
+    }
+
+    #[test]
+    fn confidence_is_read_only_as_an_integer_from_0_to_100() {
+        let values = [
+            json!(0),
+            json!(100),
+            json!(101),
+            json!(-1),
+            json!(80.5),
+            json!("80"),
+            Value::Null,
+        ];
+        let judgments: Vec<Value> = values
+            .iter()
+            .map(|v| json!({"ref": "i1", "verdict": "later", "reason": "理由", "confidence": v}))
+            .collect();
+        let found = parse_judgments(&json!({"judgments": judgments}).to_string()).unwrap();
+        let read: Vec<Option<u8>> = found.iter().map(|j| j.confidence).collect();
+        assert_eq!(read, [Some(0), Some(100), None, None, None, None, None]);
     }
 
     #[test]

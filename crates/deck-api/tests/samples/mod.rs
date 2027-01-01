@@ -504,6 +504,14 @@ fn track_card() -> TrackCard {
             }],
             proposed_by: Some("Muse".into()),
             idea: None,
+            run: Some(CardRun {
+                cost_state: CardCostState::Partial,
+                cost_label: "API換算 $1.23以上".into(),
+                cost_micro_usd: Some(1_230_000),
+                missing: vec!["Codex の実行は費用が分かりません".into()],
+                model_label: Some("Opus 5.5 ほか1".into()),
+                models: vec!["Opus 5.5".into(), "Sonnet 5.5".into()],
+            }),
         },
         lane_lock: Some(LaneLock {
             held: vec!["tracks".into()],
