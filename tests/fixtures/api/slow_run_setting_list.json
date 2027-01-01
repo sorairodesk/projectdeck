@@ -1,0 +1,18 @@
+{
+  "default_minutes": 30,
+  "settings": [
+    {
+      "project": "project-deck",
+      "threshold": {
+        "data": 45,
+        "kind": "minutes"
+      }
+    },
+    {
+      "project": "sample-app",
+      "threshold": {
+        "kind": "off"
+      }
+    }
+  ]
+}

@@ -438,6 +438,8 @@ fn track_card() -> TrackCard {
         observed_at: Some(at("2026-12-01T09:19:00Z")),
         moved_at: Some(at("2026-12-01T09:18:00Z")),
         done_at: None,
+        running_since: Some(at("2026-12-01T09:05:00Z")),
+        slow_at: Some(at("2026-12-01T09:35:00Z")),
         open_attention: 1,
         pr: Some(PrRef {
             number: 134,

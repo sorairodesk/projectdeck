@@ -460,6 +460,7 @@ mod tests {
         check::<ChannelRef>();
         check::<TrackItem>();
         check::<TrackActor>();
+        check::<SlowRunThreshold>();
         check::<NoteDelivery>();
         check::<ModConfig>();
         check::<PageMatch>();
