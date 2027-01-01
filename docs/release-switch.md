@@ -2,6 +2,7 @@
 
 本番の deck-service を、止まる時間を数秒にとどめて新しい版へ入れ替え、だめならすぐ前の版へ戻すための仕組みと手順です。
 道具は [`deploy/deckctl`](../deploy/deckctl)、データの形の決まりは [data-compat.md](data-compat.md) にあります。
+版の切り替えでは変わらない、サービスが起こす Claude Code の版を固定する手順は [claude-version-pin.md](claude-version-pin.md) にあります。
 
 ## 仕組み
 
