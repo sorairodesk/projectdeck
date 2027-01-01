@@ -40,7 +40,9 @@ pub struct IdeaTriage {
 pub struct IdeaReview {
     /// 勧め。
     pub recommend: IdeaRecommendation,
-    /// 精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。
+    /// 精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。確度のある
+    /// 精査では、これが確度の根拠にもなる（提案にするときは [`crate::IdeaSuggestion::rationale_markdown`] に
+    /// 入れる）。
     pub text_markdown: String,
     /// 書いたエージェントの名前（目印に書いたもの。`muse`、`dot` など）。書いていなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,7 +53,7 @@ pub struct IdeaReview {
     pub url: String,
     /// 確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは
     /// 「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を
-    /// 含む）は「確度なし」として省き、自動で進めない。
+    /// 含む）は「確度なし」として省き、自動で進めない。コメントでの書き方は [`idea_review_comment_scored`]。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<u8>,
 }
@@ -168,6 +170,7 @@ const MARK_CLOSE: &str = " -->";
 const REVIEW_TAG: &str = "deck-idea-review:";
 const HOLD_TAG: &str = "deck-idea-hold:";
 const DECLINE_TAG: &str = "deck-idea-decline";
+const CONFIDENCE_TAG: &str = "deck-idea-confidence:";
 
 /// コメントの目印1つ。目印は1行で、コメントの最初の行に書く。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,13 +287,53 @@ pub fn idea_review_comment(recommend: IdeaRecommendation, by: &str, text: &str) 
     format!("{}\n\n{}", marker.to_line(), text.trim())
 }
 
-/// 目印の行を除いた本文。
+/// 確度と根拠のある精査のコメントの本文。[`idea_review_comment`] の目印の次の行に、確度の行
+/// （`<!-- deck-idea-confidence: 80 -->`）を足す。`text` は確度の根拠を含む精査の本文。
+///
+/// 目印の行には足さない。前の版は目印の行に知らない語があると精査そのものを読まないが、2行目は本文の中の
+/// HTML のコメントとして読み飛ばせる。
+///
+/// `confidence` は 0〜100。呼ぶ側が確かめる（範囲の外の値は、読むときに「確度なし」になる）。確度は
+/// エージェントの自己申告の目安で、権限の境界ではない。
+pub fn idea_review_comment_scored(
+    recommend: IdeaRecommendation,
+    by: &str,
+    confidence: u8,
+    text: &str,
+) -> String {
+    let marker = IdeaMarker::Review {
+        recommend,
+        by: Some(by.to_string()),
+    };
+    format!(
+        "{}\n{MARK_OPEN}{CONFIDENCE_TAG} {confidence}{MARK_CLOSE}\n\n{}",
+        marker.to_line(),
+        text.trim()
+    )
+}
+
+/// 精査のコメントの確度。精査の目印の次の行だけを読む（本文に書いた確度の行は読まない）。確度の行がないか、
+/// 0〜100 の整数でなければ `None`。
+pub fn idea_review_confidence(comment: &str) -> Option<u8> {
+    let Some(IdeaMarker::Review { .. }) = IdeaMarker::parse(comment) else {
+        return None;
+    };
+    let body = marker_body(comment.lines().nth(1)?)?;
+    let value: u8 = body.strip_prefix(CONFIDENCE_TAG)?.trim().parse().ok()?;
+    (value <= 100).then_some(value)
+}
+
+/// 目印の行と、読めた確度の行を除いた本文。
 pub fn idea_comment_text(comment: &str) -> &str {
-    match comment.split_once('\n') {
-        Some((first, rest)) if IdeaMarker::parse(first).is_some() => rest.trim_start_matches('\n'),
-        _ if IdeaMarker::parse(comment).is_some() => "",
-        _ => comment,
+    if IdeaMarker::parse(comment).is_none() {
+        return comment;
     }
+    let after_first_line = |text| str::split_once(text, '\n').map_or("", |(_, rest)| rest);
+    let mut rest = after_first_line(comment);
+    if idea_review_confidence(comment).is_some() {
+        rest = after_first_line(rest);
+    }
+    rest.trim_start_matches('\n')
 }
 
 #[cfg(test)]
@@ -358,6 +401,50 @@ mod tests {
             assert_eq!(IdeaMarker::parse(comment), None, "{comment}");
             assert_eq!(idea_comment_text(comment), comment);
         }
+    }
+
+    #[test]
+    fn a_scored_review_comment_carries_its_confidence_apart_from_the_marker() {
+        let body = idea_review_comment_scored(IdeaRecommendation::Adopt, "dot", 80, " 根拠 ");
+        assert_eq!(
+            body,
+            "<!-- deck-idea-review: adopt by=dot -->\n<!-- deck-idea-confidence: 80 -->\n\n根拠"
+        );
+        // 目印の行は確度のない精査と同じなので、前の版も精査として読める。
+        assert_eq!(
+            IdeaMarker::parse(&body),
+            Some(IdeaMarker::Review {
+                recommend: IdeaRecommendation::Adopt,
+                by: Some("dot".into()),
+            })
+        );
+        assert_eq!(idea_review_confidence(&body), Some(80));
+        assert_eq!(idea_comment_text(&body), "根拠");
+        let edited = body.replace('\n', "\r\n");
+        assert_eq!(idea_review_confidence(&edited), Some(80));
+        assert_eq!(idea_comment_text(&edited).trim(), "根拠");
+    }
+
+    #[test]
+    fn a_review_without_a_readable_confidence_line_is_unscored() {
+        let unscored = idea_review_comment(
+            IdeaRecommendation::Adopt,
+            "dot",
+            "<!-- deck-idea-confidence: 99 -->",
+        );
+        assert_eq!(idea_review_confidence(&unscored), None);
+        assert_eq!(
+            idea_comment_text(&unscored),
+            "<!-- deck-idea-confidence: 99 -->"
+        );
+        for line in ["101", "-1", "80.5", "高い", ""] {
+            let body = format!(
+                "<!-- deck-idea-review: adopt -->\n<!-- deck-idea-confidence: {line} -->\n本文"
+            );
+            assert_eq!(idea_review_confidence(&body), None, "{line}");
+        }
+        let hold = "<!-- deck-idea-hold: until=2027-01-15T00:00:00Z -->\n<!-- deck-idea-confidence: 80 -->";
+        assert_eq!(idea_review_confidence(hold), None);
     }
 
     #[test]
