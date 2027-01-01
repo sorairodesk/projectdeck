@@ -22,6 +22,8 @@ async fn done_at(h: &Harness, id: &TrackId) -> Option<Timestamp> {
 async fn card_shows_when_the_track_last_entered_done() {
     let dir = tempfile::tempdir().unwrap();
     let h = harness_in_data_dir(dir.path());
+    // 本物の保存は空なので、偽の GitHub から企画を取り込む。
+    h.service.poll_works().unwrap();
     let request = new_track("完了の時刻", Vec::new(), "new");
     let track: Track = read(h.post("/v2/tracks", &request).await).await;
     let id = track.id;
