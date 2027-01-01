@@ -614,7 +614,7 @@ pub fn resume_on_connect(shared: Shared, outbox: RwSignal<Outbox>, drain: impl F
 /// 「新しいセッションで始める」のボタンの目印。
 pub const RESTART_UI: &str = "outbox-restart";
 
-/// まだサービスが受け取っていない文。つながらずに待っていれば「未送信 N 件」と、つながったら押した順に
+/// まだサービスが受け取っていない文。つながらずに待っていれば「送信待ち N 件」と、つながったら押した順に
 /// 送ることを出す。送れなかったら、送り直すか取りやめるかを選ぶ。どちらでも、取りやめれば欄に書き戻す
 /// （レビューのコメントをまとめた文は書き戻さない）。
 #[component]
@@ -634,17 +634,7 @@ pub fn OutboxView(
             .filter(|_| outbox.with(Outbox::refused) && can_restart.is_some_and(|can| can.get()))
     };
     let waiting = move || outbox.with(Outbox::waiting);
-    let held = move || waiting() || outbox.with(|o| o.failed().is_some());
-    // 先頭の文の印。後ろの文はまだ送っていない。
-    let mark = move |first: bool| {
-        if first && outbox.with(Outbox::unconfirmed) {
-            "届いたか不明"
-        } else if held() {
-            "未送信"
-        } else {
-            "送信中"
-        }
-    };
+    let mark = move |first: bool| outbox.with(|o| o.chip(first));
     // 届いたか分からない文を、届いていたと見て外し、残りを送る。
     let took = move |_| {
         outbox.try_update(Outbox::sent);
@@ -664,7 +654,7 @@ pub fn OutboxView(
             <section class="queued outbox" class:outbox-waiting=waiting aria-label="まだ送っていない文">
                 {move || waiting().then(|| view! {
                     <p class="outbox-count" role="status" data-ui="outbox-waiting">
-                        <span class="chip chip-warn">{move || format!("未送信 {} 件", outbox.with(Outbox::len))}</span>
+                        <span class="chip chip-warn">{move || format!("送信待ち {} 件", outbox.with(Outbox::len))}</span>
                         {move || if outbox.with(Outbox::needs_press) {
                             "　サービスにつながりませんでした。「今すぐ伝える」の文は、ひとりでには送りません。今も割り込むなら「今すぐ送る」を押してください。"
                         } else {

@@ -1056,7 +1056,7 @@ fn track_card(
         freshness,
         observed_at,
         moved_at,
-        // Done に入った時刻は、まだ計算しない（#2295 の次の PR）。
+        // 版の履歴を読むので、看板を作ったあとに `moved.rs` で埋める。
         done_at: None,
         open_attention,
         pr,
