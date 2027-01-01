@@ -32,15 +32,21 @@ fn usage_line(time: &str, id: &str, input: u64) -> String {
 /// Claude Code の記録を書き、稼働状況から5時間の枠を読めるようにする。終わったブロックは 100 トークン、
 /// いまのブロックは 30 分で 1,000 トークン（見込みは上限の目安を大きく超える）。
 pub(crate) fn busy_five_hours(h: &Harness) {
+    five_hours(
+        h,
+        &[
+            usage_line("2026-11-30T13:30:00Z", "m1", 50),
+            usage_line("2026-11-30T13:40:00Z", "m2", 50),
+            usage_line("2026-12-01T08:50:00Z", "m3", 500),
+            usage_line("2026-12-01T09:20:00Z", "m4", 500),
+        ],
+    );
+}
+
+fn five_hours(h: &Harness, lines: &[String]) {
     let projects = h.home.path().join("claude/projects");
     let folder = projects.join("work");
     std::fs::create_dir_all(&folder).unwrap();
-    let lines = [
-        usage_line("2026-11-30T13:30:00Z", "m1", 50),
-        usage_line("2026-11-30T13:40:00Z", "m2", 50),
-        usage_line("2026-12-01T08:50:00Z", "m3", 500),
-        usage_line("2026-12-01T09:20:00Z", "m4", 500),
-    ];
     std::fs::write(folder.join("s.jsonl"), lines.join("\n") + "\n").unwrap();
     h.service
         .enable_host_monitor(
@@ -330,6 +336,66 @@ async fn over_week_budget(h: &Harness) {
         h,
         r#"{"rules":[{"id":"week","project":"p","week_cost_usd":50,"action":"stop"}]}"#,
     );
+}
+
+/// 終わったブロックは 1,000 トークン（上限の目安）。いまのブロックは `first` と `second` の2回の使用。
+fn stop_at_ninety(h: &Harness, first: (&str, u64), second: (&str, u64)) {
+    five_hours(
+        h,
+        &[
+            usage_line("2026-11-30T13:30:00Z", "m1", 500),
+            usage_line("2026-11-30T13:40:00Z", "m2", 500),
+            usage_line(first.0, "m3", first.1),
+            usage_line(second.0, "m4", second.1),
+        ],
+    );
+    policy(
+        h,
+        r#"{"rules":[{"id":"five","five_hour_percent":90,"action":"stop"}]}"#,
+    );
+}
+
+/// 使い始めの直後は、見込みが上限を超えても始められる（#3130）。
+#[tokio::test]
+async fn an_early_five_hour_projection_does_not_stop_new_work() {
+    let h = harness();
+    stop_at_ninety(
+        &h,
+        ("2026-12-01T09:20:00Z", 100),
+        ("2026-12-01T09:25:00Z", 100),
+    );
+    let _: SessionResponse = read(start_work(&h, None, "w1").await).await;
+    assert!(budget_items(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_settled_five_hour_projection_stops_new_work() {
+    let h = harness();
+    stop_at_ninety(
+        &h,
+        ("2026-12-01T08:50:00Z", 100),
+        ("2026-12-01T09:20:00Z", 100),
+    );
+    let refused = error(start_work(&h, None, "w1").await, ApiErrorKind::Conflict).await;
+    assert!(refused.message.contains("見込み"), "{}", refused.message);
+    assert_eq!(budget_items(&h).await.len(), 1);
+}
+
+#[tokio::test]
+async fn early_actual_usage_over_the_limit_still_stops_new_work() {
+    let h = harness();
+    stop_at_ninety(
+        &h,
+        ("2026-12-01T09:20:00Z", 600),
+        ("2026-12-01T09:25:00Z", 600),
+    );
+    let refused = error(start_work(&h, None, "w1").await, ApiErrorKind::Conflict).await;
+    assert!(
+        refused.message.contains("使った量") && refused.message.contains("120%"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(budget_items(&h).await.len(), 1);
 }
 
 #[tokio::test]
