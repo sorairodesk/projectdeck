@@ -629,6 +629,8 @@ async function main() {
       await at.page.keyboard.press("Control+Enter");
       await settled(() => at.sent.length === 2, "送った状態");
       assert.notEqual(at.sent[1].idempotency_key, at.sent[0].idempotency_key);
+      // 応答を画面が受け取る前に移ると、送っている途中の文として下書きに残る（#2343）。
+      await outbox(at).waitFor({ state: "detached" });
       await doubt(at).waitFor({ state: "detached" });
       await at.field.fill("次の文");
       await away(at);
