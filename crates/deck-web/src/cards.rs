@@ -2568,6 +2568,7 @@ mod tests {
                 lane_overlaps: vec![],
                 proposed_by: None,
                 idea: None,
+                run: None,
             },
             ..track("t", "p", Column::Todo, vec![])
         }];

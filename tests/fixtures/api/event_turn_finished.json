@@ -4,6 +4,10 @@
     "data": {
       "duration_ms": 18250,
       "is_error": false,
+      "models": [
+        "claude-opus-5-5",
+        "claude-haiku-4-5"
+      ],
       "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
       "stop_reason": "end_turn",
       "turn_id": "turn-5",

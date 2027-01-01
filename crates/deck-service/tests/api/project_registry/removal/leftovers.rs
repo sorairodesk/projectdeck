@@ -58,6 +58,7 @@ pub(super) fn turn_finished(session: &SessionId, is_error: bool, reason: &str) -
             cache_read_tokens: 0,
             cost_usd: 0.0,
         },
+        models: Vec::new(),
     })
 }
 

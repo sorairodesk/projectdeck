@@ -3953,6 +3953,13 @@
         "is_error": {
           "type": "boolean"
         },
+        "models": {
+          "description": "このターンで実際に動いたモデルの ID。先頭が主なモデル。分からないターンと、この欄を足す前の版の\n記録では空で、省く。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "session": {
           "$ref": "#/$defs/SessionId"
         },

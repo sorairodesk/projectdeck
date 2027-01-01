@@ -1048,6 +1048,7 @@ fn track_card(
         lane_overlaps: Vec::new(),
         proposed_by,
         idea: card_idea(track, works, now),
+        run: None,
     };
 
     TrackCard {

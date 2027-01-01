@@ -322,6 +322,7 @@ mod tests {
                     cache_read_tokens: 1_000,
                     cost_usd,
                 },
+                models: Vec::new(),
             },
         )
     }

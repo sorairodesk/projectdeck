@@ -408,6 +408,19 @@
           "label": "キュー 2番目",
           "tone": "working"
         },
+        "run": {
+          "cost_label": "API換算 $1.23以上",
+          "cost_micro_usd": 1230000,
+          "cost_state": "partial",
+          "missing": [
+            "Codex の実行は費用が分かりません"
+          ],
+          "model_label": "Opus 5.5 ほか1",
+          "models": [
+            "Opus 5.5",
+            "Sonnet 5.5"
+          ]
+        },
         "stale_agent": {
           "label": "Agent・未確認",
           "tone": "waiting"

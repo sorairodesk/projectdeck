@@ -138,6 +138,10 @@ pub struct TurnFinished {
     pub stop_reason: Option<String>,
     pub duration_ms: u32,
     pub usage: Usage,
+    /// このターンで実際に動いたモデルの ID。先頭が主なモデル。分からないターンと、この欄を足す前の版の
+    /// 記録では空で、省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 #[typeshare]
