@@ -30,6 +30,7 @@ use super::attention_feedback::Asker;
 use super::attention_timeout::{
     ask_timeout, parse_premise, premise_key_value, same_timeout, superseded, undoable_after,
 };
+use super::what_if::{WHAT_IF_HEADING, without_what_if};
 use super::*;
 
 const DOT_ASK_PREFIX: &str = "dot-ask:";
@@ -408,6 +409,11 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &Asker<'_>) -> Res
             "question は 1〜{QUESTION_MAX_CHARS} 文字にし、制御文字を入れない"
         )));
     }
+    if question.contains(WHAT_IF_HEADING.trim_start()) {
+        return Err(invalid(
+            "question に「Deck の記録から見た影響する Track」の節を書かない（Deck が足す）",
+        ));
+    }
     let options: Vec<String> = args.options.iter().map(|o| o.trim().to_string()).collect();
     if options.len() == 1 || options.len() > OPTIONS_MAX {
         return Err(invalid(format!(
@@ -651,8 +657,13 @@ impl Service {
         input: &Value,
     ) -> Result<Value, ApiError> {
         let now = self.clock.now();
-        let ask = parse_ask(input, now, &self.dot_asker(coordinator))?;
+        let mut ask = parse_ask(input, now, &self.dot_asker(coordinator))?;
         let note = ask_note(&ask);
+        // 同じ問いかは、Deck が影響を足す前の文で比べる（足す中身は時間がたつと変わる）。
+        let asked = ask.question.clone();
+        if let Some(section) = self.what_if(coordinator, &asked, &ask.options, input) {
+            ask.question.push_str(&section);
+        }
         let mut inner = lock(&self.inner);
         // bot 一時停止（#773）：停止も `inner` の内側でフェンスを閉じるので、停止が先なら1件も開かない。
         if !self.bot_running() {
@@ -668,7 +679,7 @@ impl Service {
             inner.store.as_ref(),
             &ask,
             mine,
-            |a| a.ask == ask.question,
+            |a| without_what_if(&a.ask) == asked,
             now,
         )?;
         let record = inner
@@ -784,7 +795,7 @@ impl Service {
             .map(|item| {
                 json!({
                     "attention": item.id,
-                    "question": item.ask,
+                    "question": without_what_if(&item.ask),
                     "options": item.options,
                     "premise": item.premise,
                 })
@@ -873,24 +884,26 @@ impl Service {
             },
             Some(AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_)) => return None,
         };
+        // Deck が問いに足した影響の節は、知らせには写さない。
+        let question = without_what_if(&item.ask);
         let text = match item.resolution {
             // 失効させたのは dot 自身なので、知らせない。
             Some(AttentionResolution::Superseded) => return None,
             Some(AttentionResolution::Expired) => format!(
                 "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、期限までに利用者の答えがありませんでした。\
                  on_timeout に従って Deck が閉じました（利用者が選んだものではありません）。\n質問: {}\n{answer}",
-                item.ask
+                question
             ),
             None if self.decided_overnight(&item.id) => format!(
                 "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、利用者が寝ている間（おやすみモード）だったので、\
                  あなたが付けた「やり直せる」の印（reversible）に従って Deck が推す案（recommended）を選びました\
                  （利用者が選んだものではありません）。利用者は朝にこの選択を見て、戻すよう頼むことがあります。\n質問: {}\n{answer}",
-                item.ask
+                question
             ),
             None => format!(
                 "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、利用者が答えました{}。\n質問: {}\n{answer}",
                 self.via_note(&item.id),
-                item.ask
+                question
             ),
         };
         Some((coordinator, text))
