@@ -288,12 +288,10 @@ impl Service {
                 Err("区画の表を読めない")
             }
         };
-        // 実績の台帳は、ほかのデータのファイルと同じ data_dir にある（台帳の場所は `run_outcomes.rs` の
-        // 中だけが持っている）。区画の表がなければ推定を出せないので読まない。読むのは `inner` の
-        // ロックの外。
-        let history = table.is_ok().then(|| {
-            let file = self.role_models_file.with_file_name(RUN_OUTCOMES_FILE);
-            estimate::read_history(&file, &project)
+        // 区画の表がなければ推定を出せないので、実績の台帳は読まない。読むのは `inner` のロックの外。
+        let data_dir = table.is_ok().then(|| self.mcp_calls.data_dir()).flatten();
+        let history = data_dir.and_then(|data_dir| {
+            estimate::read_history(&data_dir.join(RUN_OUTCOMES_FILE), &project)
         });
         Some(section(
             options,
@@ -301,7 +299,7 @@ impl Service {
             table.as_ref().map_err(|reason| *reason),
             &project,
             &state.tracks,
-            history.flatten().as_ref(),
+            history.as_ref(),
         ))
     }
 }
