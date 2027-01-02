@@ -894,6 +894,11 @@ fn read_turn(row: &Row<'_>) -> Result<TurnFinished, StoreError> {
             cache_read_tokens: row.get("cache_read_tokens")?,
             cost_usd: row.get("cost_usd")?,
         },
+        // 読めない値は、費用の記録まで読めなくしないように「分からない」にする。
+        models: row
+            .get::<_, Option<String>>("models")?
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -909,6 +914,19 @@ pub(super) fn finished_turns(
          WHERE e.at >= ?1 AND e.at < ?2 ORDER BY t.rev",
         [since.unix_secs(), until.unix_secs()],
         |row| Ok((time(row.get("finished_at")?)?, read_turn(row)?)),
+    )
+}
+
+/// [`crate::DeckStore::finished_turns_after`]。
+pub(super) fn finished_turns_after(
+    c: &Connection,
+    after: Rev,
+) -> Result<Vec<(Rev, TurnFinished)>, StoreError> {
+    many(
+        c,
+        "SELECT * FROM turns_finished WHERE rev > ?1 ORDER BY rev",
+        [after.0],
+        |row| Ok((Rev(row.get("rev")?), read_turn(row)?)),
     )
 }
 

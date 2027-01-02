@@ -28,6 +28,8 @@ const BESIDE: &[(&str, &str)] = &[
     ("devices/notifications.rs", "attention-pushes.json"),
     // `measurement-contracts.json` の横の、候補ごとの計測の結果（#205）。
     ("service/measurement.rs", "measurement-results.jsonl"),
+    // `review-findings.jsonl` の横の、独立レビューの費用の記録（#2832）。
+    ("service/merge_queue/review_costs.rs", "review-costs.jsonl"),
 ];
 
 /// `with_file_name` を使っているファイルと回数。どれも確かめ済み。
@@ -38,6 +40,7 @@ const BESIDE: &[(&str, &str)] = &[
 /// - `service/claude_account.rs`：`claude-account-choices.json` の横の `claude-account-limits.json`（[`BESIDE`]）。
 /// - `service/dot_workers.rs`：`coordinators/` の中（写す `coordinators` に含まれる）。
 /// - `service/measurement.rs`：`measurement-contracts.json` の横の `measurement-results.jsonl`（[`BESIDE`]）。
+/// - `service/merge_queue/review_costs.rs`：`review-findings.jsonl` の横の `review-costs.jsonl`（[`BESIDE`]）。
 const WITH_FILE_NAME: &[(&str, usize)] = &[
     ("config.rs", 1),
     ("devices/notifications.rs", 1),
@@ -47,6 +50,7 @@ const WITH_FILE_NAME: &[(&str, usize)] = &[
     ("service/cloud.rs", 4),
     ("service/dot_workers.rs", 1),
     ("service/measurement.rs", 1),
+    ("service/merge_queue/review_costs.rs", 1),
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -1092,6 +1092,7 @@ mod prechecks;
 mod reread;
 mod review;
 pub use review::SecondReview;
+pub(super) mod review_costs;
 mod review_findings;
 mod review_scores;
 pub(crate) use review_findings::{REVIEW_FINDINGS_FILE, ReviewFindings};

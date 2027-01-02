@@ -12,10 +12,17 @@
 //! - 画面に出さないセッションの費用も数える（払った額は消えないので）。
 //! - Idea の一括の判定（`idea_judgments.rs`）は使い捨ての `claude` でターンの記録がないので、判定の側が
 //!   残した費用を足す。企画の行と、実行役の「Idea の判定 / モデル」の行に入る。セッションの数には入れない。
+//! - 独立レビュー（`merge_queue/review_costs.rs`、#2832）も同じように、企画の行と、実行役の
+//!   「独立レビュー / モデル」の行に足す。費用もトークンも分からない回は数えない。予算の決まりと費用の
+//!   見張りが使う台帳（[`Service::work_cost_ledger`]）には入れない。
+//! - 看板のカードに出す Track の累計は、下位の [`run_cost`] が数える。
+
+pub(super) mod run_cost;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::idea_judgments::JudgeCost;
+use super::merge_queue::review_costs::{self, ReviewCost};
 use super::*;
 
 /// 期間を省いたときに、さかのぼる長さ（7日）。
@@ -27,6 +34,8 @@ const UNBOUND_LABEL: &str = "紐づけなし";
 const SHARED_LABEL: &str = "いくつもの企画";
 /// Idea の一括の判定の、実行役の名前。
 const IDEA_JUDGE_LABEL: &str = "Idea の判定";
+/// 独立レビューの、実行役の名前。
+const REVIEW_LABEL: &str = "独立レビュー";
 
 /// 1行ぶんの数え途中。セッションは重ねて数えないように集合で持つ。
 #[derive(Default)]
@@ -143,11 +152,13 @@ fn sorted(mut rows: Vec<CostLedgerRow>) -> Vec<CostLedgerRow> {
     rows
 }
 
-/// 台帳を数える。`turns` は期間の中に終わったターン、`judged` は期間の中の Idea の判定の費用。
+/// 台帳を数える。`turns` は期間の中に終わったターン、`judged` は期間の中の Idea の判定の費用、`reviews` は
+/// 期間の中の独立レビューの費用。
 pub(crate) fn ledger(
     state: &StoredState,
     turns: &[(Timestamp, TurnFinished)],
     judged: &[JudgeCost],
+    reviews: &[ReviewCost],
     generated_at: Timestamp,
     since: Timestamp,
     until: Timestamp,
@@ -178,17 +189,24 @@ pub(crate) fn ledger(
             .or_default()
             .add(session, &turn.usage);
     }
-    let mut by_judge: HashMap<Option<String>, Sum> = HashMap::new();
-    for cost in judged {
-        total.add_usage(&cost.usage);
+    // ターンの記録がない使い捨ての実行。実行役の行は、何をしたかとモデルで分ける。
+    let judged = judged
+        .iter()
+        .map(|c| (IDEA_JUDGE_LABEL, &c.project, &c.model, c.usage.clone()));
+    let reviews = reviews
+        .iter()
+        .filter_map(|c| Some((REVIEW_LABEL, &c.project, &c.model, c.usage()?)));
+    let mut by_disposable: HashMap<(&str, Option<String>), Sum> = HashMap::new();
+    for (what, project, model, usage) in judged.chain(reviews) {
+        total.add_usage(&usage);
         by_project
-            .entry(ProjectKey::One(cost.project.clone()))
+            .entry(ProjectKey::One(project.clone()))
             .or_default()
-            .add_usage(&cost.usage);
-        by_judge
-            .entry(cost.model.clone())
+            .add_usage(&usage);
+        by_disposable
+            .entry((what, model.clone()))
             .or_default()
-            .add_usage(&cost.usage);
+            .add_usage(&usage);
     }
     let project_name = |id: &ProjectId| {
         state
@@ -246,18 +264,19 @@ pub(crate) fn ledger(
             model,
             tally: sum.finish(),
         })
-        .chain(by_judge.into_iter().map(|(model, sum)| CostLedgerRow {
-            kind: CostLedgerRowKind::Executor,
-            label: format!(
-                "{IDEA_JUDGE_LABEL} / {}",
-                model.as_deref().unwrap_or("モデル不明")
-            ),
-            project: None,
-            track: None,
-            role: None,
-            model,
-            tally: sum.finish(),
-        }))
+        .chain(
+            by_disposable
+                .into_iter()
+                .map(|((what, model), sum)| CostLedgerRow {
+                    kind: CostLedgerRowKind::Executor,
+                    label: format!("{what} / {}", model.as_deref().unwrap_or("モデル不明")),
+                    project: None,
+                    track: None,
+                    role: None,
+                    model,
+                    tally: sum.finish(),
+                }),
+        )
         .collect();
     CostLedger {
         generated_at,
@@ -273,6 +292,20 @@ pub(crate) fn ledger(
 impl Service {
     /// `GET /v2/cost-ledger`。期間を省けば直近7日。
     pub fn cost_ledger(&self, query: CostLedgerQuery) -> Result<CostLedger, ApiError> {
+        self.ledger_of(query, true)
+    }
+
+    /// 独立レビューの費用を入れない台帳。予算の決まりと費用の見張りはこちらを使う（#2832 で台帳に
+    /// レビューを足しても、止める・知らせる条件は変えない）。
+    pub(super) fn work_cost_ledger(&self, query: CostLedgerQuery) -> Result<CostLedger, ApiError> {
+        self.ledger_of(query, false)
+    }
+
+    fn ledger_of(
+        &self,
+        query: CostLedgerQuery,
+        with_reviews: bool,
+    ) -> Result<CostLedger, ApiError> {
         let now = self.clock.now();
         // 省いたときは、今の秒に終わったターンも入るように、終わりを1秒先にする（終わりは含まない）。
         let until = match query.until {
@@ -295,7 +328,12 @@ impl Service {
         let turns = inner.store.finished_turns(since, until)?;
         drop(inner);
         let judged = lock(&self.idea_judgments).costs(since, until);
-        Ok(ledger(&state, &turns, &judged, now, since, until))
+        let findings = lock(&self.review_findings).path();
+        let reviews = match findings.filter(|_| with_reviews) {
+            Some(path) => review_costs::between(&review_costs::file_beside(&path), since, until),
+            None => Vec::new(),
+        };
+        Ok(ledger(&state, &turns, &judged, &reviews, now, since, until))
     }
 }
 
@@ -322,6 +360,7 @@ mod tests {
                     cache_read_tokens: 1_000,
                     cost_usd,
                 },
+                models: Vec::new(),
             },
         )
     }
@@ -377,7 +416,7 @@ mod tests {
             turn("c", 2.0),
             turn("d", 0.125),
         ];
-        let ledger = ledger(&state, &turns, &[], at(10), at(-100), at(100));
+        let ledger = ledger(&state, &turns, &[], &[], at(10), at(-100), at(100));
         assert_eq!(ledger.total.cost_micro_usd, 3_875_000);
         assert_eq!(ledger.total.turns, 5);
         assert_eq!(ledger.total.sessions, 4);
@@ -436,6 +475,7 @@ mod tests {
             &state,
             &[turn("a", 1.0)],
             &judged,
+            &[],
             at(10),
             at(-100),
             at(100),
@@ -450,6 +490,35 @@ mod tests {
     }
 
     #[test]
+    fn reviews_are_added_to_the_project_and_unknown_ones_are_not_counted() {
+        let state = StoredState {
+            projects: vec![project("deck", "Project Deck")],
+            ..StoredState::default()
+        };
+        let review = |cost_usd: Option<f64>| ReviewCost {
+            v: 1,
+            kind: "review".into(),
+            at: at(0),
+            project: ProjectId("deck".into()),
+            repo: "example/deck".into(),
+            pr: 7,
+            head: "h1".into(),
+            reviewer: "claude".into(),
+            ok: true,
+            model: cost_usd.map(|_| "model-a".into()),
+            cost_usd,
+            tokens: None,
+        };
+        let reviews = [review(Some(0.5)), review(None)];
+        let ledger = ledger(&state, &[], &[], &reviews, at(10), at(-100), at(100));
+        assert_eq!(ledger.total.cost_micro_usd, 500_000);
+        assert_eq!((ledger.total.turns, ledger.total.sessions), (1, 0));
+        assert_eq!(ledger.by_project[0].tally.cost_micro_usd, 500_000);
+        assert_eq!(ledger.by_executor.len(), 1);
+        assert_eq!(ledger.by_executor[0].label, "独立レビュー / model-a");
+    }
+
+    #[test]
     fn broken_costs_count_as_zero() {
         assert_eq!(micro_usd(f64::NAN), 0);
         assert_eq!(micro_usd(-1.0), 0);
@@ -460,7 +529,7 @@ mod tests {
 
     #[test]
     fn no_turns_make_an_empty_ledger() {
-        let ledger = ledger(&StoredState::default(), &[], &[], at(0), at(-1), at(0));
+        let ledger = ledger(&StoredState::default(), &[], &[], &[], at(0), at(-1), at(0));
         assert_eq!(ledger.total, CostTally::default());
         assert!(ledger.by_project.is_empty() && ledger.by_executor.is_empty());
     }

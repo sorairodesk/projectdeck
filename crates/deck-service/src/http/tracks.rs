@@ -37,5 +37,14 @@ pub(super) fn dispatch(
             let track = TrackId(param(0));
             json(service.triage_track(&track, body(headers, payload)?)?)
         }
+        // 型とルートだけを先に入れた（#1769）。保存と読み出しは次の PR で入れる。
+        TrackRoute::GetSlowRunSettings => json(service.slow_run_settings()?),
+        TrackRoute::SetSlowRunSetting => {
+            json(service.set_slow_run_setting(&body(headers, payload)?)?)
+        }
+        TrackRoute::ListSlowRuns => {
+            let runs: SlowRunQuery = query(req.uri)?;
+            json(service.slow_runs(&runs)?)
+        }
     }
 }

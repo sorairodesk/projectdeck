@@ -1,0 +1,7 @@
+{
+  "project": "project-deck",
+  "threshold": {
+    "data": 45,
+    "kind": "minutes"
+  }
+}

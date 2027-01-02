@@ -500,6 +500,19 @@ fn body_arg(arguments: &Value) -> Result<String, ApiError> {
     Ok(body.to_string())
 }
 
+/// `board_idea_review` の `confidence`。省けば確度なし。0〜100 の整数でなければ断る。
+fn confidence_arg(arguments: &Value) -> Result<Option<u8>, ApiError> {
+    match &arguments["confidence"] {
+        Value::Null => Ok(None),
+        value => value
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|n| *n <= 100)
+            .map(Some)
+            .ok_or_else(|| invalid("confidence は 0〜100 の整数にする")),
+    }
+}
+
 /// 精査の名乗りの既定。
 const DEFAULT_REVIEWER: &str = "cloud";
 
@@ -688,6 +701,7 @@ impl Service {
             "board_idea_review" => {
                 let number = number_arg(arguments)?;
                 let (recommend, by, text) = review_args(arguments)?;
+                let confidence = confidence_arg(arguments)?;
                 let issue = self.board_issue(access, &base, number)?;
                 if labels_of(&issue)
                     .iter()
@@ -701,7 +715,12 @@ impl Service {
                 let path = format!("{base}/{number}/comments");
                 let body = format!(
                     "body={}",
-                    deck_api::idea_review_comment(recommend, &by, &text)
+                    match confidence {
+                        Some(confidence) => {
+                            deck_api::idea_review_comment_scored(recommend, &by, confidence, &text)
+                        }
+                        None => deck_api::idea_review_comment(recommend, &by, &text),
+                    }
                 );
                 let comment = access.gh(&["api", "-X", "POST", &path, "-f", &body])?;
                 self.board_touched(access, &[number]);

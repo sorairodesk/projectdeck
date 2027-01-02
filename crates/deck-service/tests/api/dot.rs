@@ -400,6 +400,21 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(read_only, ["deck_state", "deck_work", "read_session"]);
+    // 精査の確度は 0〜100 の整数で、省ける（#203）。
+    let review = tools.iter().find(|t| t["name"] == "review_idea").unwrap();
+    let confidence = &review["inputSchema"]["properties"]["confidence"];
+    assert_eq!(
+        (
+            &confidence["type"],
+            &confidence["minimum"],
+            &confidence["maximum"]
+        ),
+        (&"integer".into(), &0.into(), &100.into())
+    );
+    assert_eq!(
+        review["inputSchema"]["required"],
+        serde_json::json!(["track", "recommend", "text"])
+    );
     // 問いは Markdown で書けて、コマンドはコードの囲みに書く（dot の指示文と同じ）。
     let ask = tools.iter().find(|t| t["name"] == "ask_user").unwrap();
     let question = ask["inputSchema"]["properties"]["question"]["description"]
@@ -1672,6 +1687,7 @@ fn worker_turn(session: &SessionId, is_error: bool) -> DeckEvent {
             cache_read_tokens: 0,
             cost_usd: 0.0,
         },
+        models: Vec::new(),
     })
 }
 
@@ -5323,6 +5339,40 @@ async fn dot_reviews_an_idea_with_a_marked_comment_after_approval() {
     assert_title_kept_inside(&late.message);
 }
 
+/// bot は精査に確度を付けて書ける。0〜100 の整数でなければ、承認を頼む前に断る（#203）。
+#[tokio::test]
+async fn dot_writes_the_confidence_of_a_review() {
+    let (h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let arguments = |confidence: serde_json::Value| {
+        serde_json::json!({
+            "track": track, "recommend": "adopt", "text": "根拠", "confidence": confidence,
+        })
+    };
+    for bad in [
+        serde_json::json!(101),
+        serde_json::json!(-1),
+        serde_json::json!(80.5),
+        serde_json::json!("80"),
+    ] {
+        let (is_error, text) = tool(&app, "project-p", "review_idea", arguments(bad)).await;
+        assert!(is_error, "{text}");
+    }
+    let waiting = written(&app, "review_idea", arguments(serde_json::json!(0))).await;
+    let id = AttentionId(waiting["attention"].as_str().unwrap().into());
+    let _: AttentionItem = read(answer(&h, &id, allow(), "a").await).await;
+    let comments = h.github.state().comments.clone();
+    let [(_, body)] = comments.as_slice() else {
+        panic!("{comments:?}");
+    };
+    assert!(
+        body.starts_with(
+            "<!-- deck-idea-review: adopt by=dot -->\n<!-- deck-idea-confidence: 0 -->\n\n根拠"
+        ),
+        "{body}"
+    );
+}
+
 /// 再起動のあと、Deck が作業セッションをどう扱ったかを、理由つきでセッションに残す（#491）。
 #[tokio::test]
 async fn a_restart_records_how_each_worker_was_handled() {
@@ -7408,6 +7458,7 @@ fn stop_by_failures(h: &Harness, session: &SessionId) {
                 cache_read_tokens: 0,
                 cost_usd: 0.0,
             },
+            models: Vec::new(),
         })]);
     }
 }

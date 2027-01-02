@@ -102,6 +102,7 @@ mod export;
 mod fix_loop;
 mod gh_gate;
 mod icon_suggest;
+mod idea_confidence;
 mod idea_judgments;
 pub use idea_judgments::IdeaJudging;
 mod ideas;
@@ -117,6 +118,7 @@ mod overnight_decide;
 mod pause_record;
 mod perf_watch;
 mod release_candidate;
+mod slow_run;
 pub(crate) use held_permission::answered_by_held;
 pub(crate) use merge_queue::is_promote;
 pub use release_candidate::ReleaseDesk;
@@ -214,6 +216,7 @@ mod user_run;
 mod vault;
 mod waiting;
 mod weekly_review;
+mod what_if;
 mod withdrawn;
 mod work_autonomy;
 mod work_column;
@@ -493,6 +496,8 @@ pub struct Service {
     measurements: Mutex<measurement::Measurements>,
     /// Idea の一括の判定（`idea_judgments.rs`、#163）。持ったままほかのロックは取らない。
     idea_judgments: Mutex<idea_judgments::IdeaJudgments>,
+    /// 確度のしきい値と提案への答え（`idea_confidence.rs`、#203）。持ったままほかのロックは取らない。
+    idea_confidence: Mutex<idea_confidence::IdeaConfidence>,
     /// 判定役と材料の取得元。設定しなければ、判定は使えない。
     idea_judging: std::sync::OnceLock<IdeaJudging>,
     /// main へ入れる前の材料（`release_candidate.rs`、#252）。設定しなければ使えない。
@@ -1182,6 +1187,9 @@ impl Service {
             idea_judgments: Mutex::new(idea_judgments::IdeaJudgments::open(
                 data_dir.join(idea_judgments::IDEA_JUDGMENTS_FILE),
             )),
+            idea_confidence: Mutex::new(idea_confidence::IdeaConfidence::open(
+                data_dir.join(idea_confidence::IDEA_CONFIDENCE_FILE),
+            )),
             idea_judging: std::sync::OnceLock::new(),
             release_desk: std::sync::OnceLock::new(),
             fix_loop: std::sync::OnceLock::new(),
@@ -1751,7 +1759,9 @@ impl Service {
     /// 企画と作業を取得して、変わったものを記録する。取得中は保存のロックを持たない。
     pub fn poll_works(&self) -> Result<(), StoreError> {
         self.follow_fixed_file();
-        self.fetch_works_locked(&mut lock(&self.works_fetched_at))
+        self.fetch_works_locked(&mut lock(&self.works_fetched_at))?;
+        self.sort_ideas_by_new_reviews();
+        Ok(())
     }
 
     /// 要求を受けて企画と作業を取り直し、取得元の状態を返す。取得中なら終わるのを待つ。
@@ -1763,6 +1773,7 @@ impl Service {
         let fetch = fetched_at.is_none_or(|at| at.secs_until(self.clock.now()) >= REFRESH_MIN_SECS);
         if fetch {
             self.fetch_works_locked(&mut fetched_at)?;
+            self.sort_ideas_by_new_reviews();
         }
         // 画面の更新操作のあとは、作業の詳細も取り直す。
         lock(&self.details).clear();

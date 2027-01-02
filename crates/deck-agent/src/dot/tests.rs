@@ -137,6 +137,7 @@ impl Harness {
                 cache_read_tokens: 0,
                 cost_usd: 0.0,
             },
+            models: Vec::new(),
         };
         self.dot.observe(&DeckEvent::TurnFinished(done), at(now));
         self.state_event(SessionState::Idle, None, now);
@@ -564,8 +565,17 @@ fn events_of_other_sessions_are_ignored() {
             cache_read_tokens: 0,
             cost_usd: 0.0,
         },
+        models: Vec::new(),
     });
     let before = h.dot.state().clone();
     h.dot.observe(&other, at(5));
     assert_eq!(h.dot.state(), &before);
+}
+
+/// 精査の確度をいつも付け、根拠を本文に書くよう指示する（#203）。
+#[test]
+fn the_instructions_ask_for_the_confidence_of_a_review() {
+    let instructions = dot_instructions("dot", "p", &[]);
+    assert!(instructions.contains("`confidence`（0〜100 の整数）はいつも付け"));
+    assert!(instructions.contains("根拠を精査の本文に書きます"));
 }

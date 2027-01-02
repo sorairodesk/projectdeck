@@ -98,7 +98,10 @@ impl CliInput for FakeCliInput {
         if let Some(exit) = *self.exit.lock().unwrap() {
             return Err(AgentError::Exited { code: exit.code });
         }
-        self.written.lock().unwrap().push(line.to_string());
+        // 起動ごとに聞く技能の一覧の行（#2431）は、発言や応答を数える試験の外なので残さない。
+        if line != crate::skills::request() {
+            self.written.lock().unwrap().push(line.to_string());
+        }
         Ok(())
     }
 }

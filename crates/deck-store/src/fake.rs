@@ -25,11 +25,11 @@ use crate::{
     CoordinatorStore, DeckStore, EventsSince, ExecutorBinding, ExecutorGuard, ExecutorStore,
     HarnessStore, HumanApproval, IdempotentResponse, MarkState, MessageEnd, MessageMark,
     MessageQueue, MessageRef, MessageStore, NewBotMessage, NewMessage, OUTBOX_MAX_ATTEMPTS,
-    OutboxEntry, PressureAudit, PressureCommit, QueueRow, QueueTarget, QueuedRecord, Resent,
-    Reserved, SERVICE_STOPPED, SendQueueStore, SessionReservation, SpanDetailRecord, SpanFilter,
-    StoreError, StoreWrite, StoredSettingsResponse, StoredState, TimelineScope, TraceStore,
-    TrackRecord, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
-    span_replaces,
+    OpenSlowRun, OutboxEntry, PressureAudit, PressureCommit, QueueRow, QueueTarget, QueuedRecord,
+    Resent, Reserved, SERVICE_STOPPED, SendQueueStore, SessionReservation, SlowRunStore,
+    SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredSettingsResponse, StoredState,
+    TimelineScope, TraceStore, TrackRecord, UiPickStore, WorkingRun, attach_span_detail,
+    merge_span_detail, span_elapsed_ms, span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -89,6 +89,8 @@ pub struct MemoryStore {
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
+    slow_run_thresholds: BTreeMap<ProjectId, deck_api::SlowRunThreshold>,
+    slow_runs: Vec<KeptSlowRun>,
     attention_limits: BTreeMap<ProjectId, deck_api::ProjectAttentionLimit>,
     bot_control: Option<BotControlRow>,
     bot_audit: Vec<String>,
@@ -1185,6 +1187,134 @@ impl AttentionPressureStore for MemoryStore {
     }
 }
 
+/// 遅かった実行の記録1件と、その作業中の並びの最初の版。
+#[derive(Debug, Clone)]
+struct KeptSlowRun {
+    run: deck_api::SlowRun,
+    first: Rev,
+    closed: bool,
+}
+
+impl MemoryStore {
+    /// セッションの版を古い順に返す。
+    fn versions_of<'a>(
+        &'a self,
+        session: &'a SessionId,
+    ) -> impl DoubleEndedIterator<Item = (Rev, &'a deck_api::AgentSession, Timestamp)> {
+        self.events.iter().filter_map(move |e| match &e.event {
+            DeckEvent::SessionUpdated(s) if &s.id == session => Some((e.rev, s, e.at)),
+            _ => None,
+        })
+    }
+}
+
+impl SlowRunStore for MemoryStore {
+    fn slow_run_thresholds(
+        &self,
+    ) -> Result<Vec<(ProjectId, deck_api::SlowRunThreshold)>, StoreError> {
+        Ok(self.slow_run_thresholds.clone().into_iter().collect())
+    }
+
+    fn set_slow_run_threshold(
+        &mut self,
+        project: &ProjectId,
+        threshold: Option<deck_api::SlowRunThreshold>,
+    ) -> Result<(), StoreError> {
+        match threshold {
+            Some(threshold) => self.slow_run_thresholds.insert(project.clone(), threshold),
+            None => self.slow_run_thresholds.remove(project),
+        };
+        Ok(())
+    }
+
+    fn working_run(&self, session: &SessionId) -> Result<Option<WorkingRun>, StoreError> {
+        Ok(self
+            .versions_of(session)
+            .rev()
+            .take_while(|(_, s, _)| s.state == deck_api::SessionState::Working)
+            .last()
+            .map(|(first, _, since)| WorkingRun { first, since }))
+    }
+
+    fn working_run_end(
+        &self,
+        session: &SessionId,
+        first: Rev,
+    ) -> Result<Option<(deck_api::AgentSession, Timestamp)>, StoreError> {
+        Ok(self
+            .versions_of(session)
+            .find(|(rev, s, _)| *rev > first && s.state != deck_api::SessionState::Working)
+            .map(|(_, s, at)| (s.clone(), at)))
+    }
+
+    fn record_slow_run(&mut self, run: &deck_api::SlowRun, first: Rev) -> Result<(), StoreError> {
+        let known = self.slow_runs.iter().any(|kept| {
+            kept.run.track == run.track
+                && kept.run.session == run.session
+                && kept.run.running_since == run.running_since
+        });
+        if !known {
+            self.slow_runs.push(KeptSlowRun {
+                run: run.clone(),
+                first,
+                closed: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn open_slow_runs(&self) -> Result<Vec<OpenSlowRun>, StoreError> {
+        Ok(self
+            .slow_runs
+            .iter()
+            .filter(|kept| !kept.closed)
+            .map(|kept| OpenSlowRun {
+                track: kept.run.track.clone(),
+                session: kept.run.session.clone(),
+                running_since: kept.run.running_since,
+                first: kept.first,
+            })
+            .collect())
+    }
+
+    fn end_slow_run(
+        &mut self,
+        run: &OpenSlowRun,
+        ended_at: Option<Timestamp>,
+    ) -> Result<(), StoreError> {
+        for kept in &mut self.slow_runs {
+            if kept.run.track == run.track
+                && kept.run.session == run.session
+                && kept.run.running_since == run.running_since
+            {
+                kept.run.ended_at = ended_at;
+                kept.closed = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn slow_runs(
+        &self,
+        track: Option<&deck_api::TrackId>,
+    ) -> Result<Vec<deck_api::SlowRun>, StoreError> {
+        let mut runs: Vec<_> = self
+            .slow_runs
+            .iter()
+            .map(|kept| kept.run.clone())
+            .filter(|run| track.is_none_or(|track| &run.track == track))
+            .collect();
+        runs.sort_by(|a, b| {
+            (b.running_since, &a.track.0, &a.session.0).cmp(&(
+                a.running_since,
+                &b.track.0,
+                &b.session.0,
+            ))
+        });
+        Ok(runs)
+    }
+}
+
 impl HarnessStore for MemoryStore {
     fn project_harnesses(&self) -> Result<Vec<deck_api::ProjectHarness>, StoreError> {
         Ok(self.project_harnesses.values().cloned().collect())
@@ -1578,6 +1708,21 @@ impl DeckStore for MemoryStore {
             .filter(|e| e.at >= since && e.at < until)
             .filter_map(|e| match &e.event {
                 DeckEvent::TurnFinished(turn) => Some((e.at, turn.clone())),
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn finished_turns_after(
+        &self,
+        after: Rev,
+    ) -> Result<Vec<(Rev, deck_api::TurnFinished)>, StoreError> {
+        Ok(self
+            .events
+            .iter()
+            .filter(|e| e.rev > after)
+            .filter_map(|e| match &e.event {
+                DeckEvent::TurnFinished(turn) => Some((e.rev, turn.clone())),
                 _ => None,
             })
             .collect())

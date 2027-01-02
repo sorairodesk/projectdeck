@@ -15,6 +15,7 @@ use deck_api::{
 };
 
 use crate::chat;
+use crate::day_break::LocalDate;
 use crate::deck::is_active;
 use crate::kind::kind_labels;
 use crate::markdown::safe_href;
@@ -1563,16 +1564,38 @@ pub fn board_cards(
     now: Timestamp,
     live: bool,
 ) -> Vec<BoardCard> {
+    board_cards_where(snapshot, project, column, now, live, |_| true)
+}
+
+/// [`board_cards`] のうち、`keep` が選んだ Track だけ。
+pub fn board_cards_where(
+    snapshot: &StateSnapshot,
+    project: &str,
+    column: Column,
+    now: Timestamp,
+    live: bool,
+    keep: impl Fn(&TrackCard) -> bool,
+) -> Vec<BoardCard> {
     let mut cards: Vec<&TrackCard> = snapshot
         .tracks
         .iter()
-        .filter(|c| c.track.project.0 == project && c.track.column == column)
+        .filter(|c| c.track.project.0 == project && c.track.column == column && keep(c))
         .collect();
     cards.small_sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     cards
         .into_iter()
         .map(|c| board_card(snapshot, c, now, live))
         .collect()
+}
+
+/// 完了の列を「今日」に絞るときに出すか（#2295）。`date` は、見ている端末の時間帯の日付。
+/// Done に入った時刻が分からないものは、今日の完了とは数えない。
+pub fn done_today(
+    done_at: Option<Timestamp>,
+    now: Timestamp,
+    date: impl Fn(Timestamp) -> LocalDate,
+) -> bool {
+    done_at.is_some_and(|at| date(at) == date(now))
 }
 
 /// レビュー（独立レビューと bot の判断）の一覧の1行。
@@ -2387,6 +2410,49 @@ mod tests {
         assert_eq!(ids, ["a", "b"]);
     }
 
+    /// 日本時間の日付。試験はブラウザの時間帯の代わりに、時差を決めて渡す。
+    fn jst_date(at: Timestamp) -> LocalDate {
+        let days = (at.unix_secs() + 9 * 60 * 60).div_euclid(24 * 60 * 60);
+        LocalDate {
+            year: 1970,
+            month: 1,
+            day: u32::try_from(days).unwrap(),
+            weekday: 0,
+        }
+    }
+
+    #[test]
+    fn done_today_starts_at_the_local_midnight() {
+        let time = |text: &str| -> Timestamp { serde_json::from_value(text.into()).unwrap() };
+        let shown = |done: &str, now: &str| done_today(Some(time(done)), time(now), jst_date);
+        // 日本時間の 0 時は、UTC の前の日の 15 時。
+        let now = "2026-12-02T03:00:00Z";
+        assert!(shown("2026-12-01T15:00:00Z", now));
+        assert!(!shown("2026-12-01T14:59:59Z", now));
+        // 画面を開いたまま日付が変わると、前の日の完了は外れる。
+        let done = "2026-12-02T14:59:00Z";
+        assert!(shown(done, "2026-12-02T14:59:59Z"));
+        assert!(!shown(done, "2026-12-02T15:00:00Z"));
+    }
+
+    #[test]
+    fn done_today_leaves_out_tracks_without_a_done_time() {
+        assert!(!done_today(None, at(), jst_date));
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let done = |id: &str, done_at: Option<Timestamp>| TrackCard {
+            done_at,
+            ..track(id, "p", Column::Done, vec![])
+        };
+        state.tracks = vec![done("today", Some(at())), done("unknown", None)];
+        let ids = |cards: Vec<BoardCard>| cards.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let today = board_cards_where(&state, "p", Column::Done, at(), true, |c| {
+            done_today(c.done_at, at(), jst_date)
+        });
+        assert_eq!(ids(today), ["today"]);
+        let all = board_cards(&state, "p", Column::Done, at(), true);
+        assert_eq!(ids(all).len(), 2);
+    }
+
     #[test]
     fn board_card_draws_the_order_and_its_setting() {
         let mut state = snapshot(vec![], vec![], vec![]);
@@ -2568,6 +2634,7 @@ mod tests {
                 lane_overlaps: vec![],
                 proposed_by: None,
                 idea: None,
+                run: None,
             },
             ..track("t", "p", Column::Todo, vec![])
         }];

@@ -6,7 +6,7 @@ use super::*;
 use crate::limit_move::finished;
 use crate::start_queue::{
     ROOMY, badge, monitor, one_slot, open_queue, put_on_mac, put_state, start, started_session,
-    starts,
+    starts, track_id,
 };
 
 /// `target` の clone が、できたことにする。
@@ -509,6 +509,79 @@ async fn a_failed_preparation_ends_the_wait() {
     put_clone(dir.path(), "o/r");
     h.service.start_ready_tracks().unwrap();
     assert!(starts(&h, "#2 を実装する").is_empty());
+}
+
+/// Track の失敗の回数の記録。1回も数えていなければ、ファイルがない。
+fn counted(h: &Harness) -> bool {
+    h.home.path().join("track-attempts.json").exists()
+}
+
+/// bot が #1 の作業を始めようとして返った断り。
+async fn refused_first(h: &Harness, bot: &Router) -> String {
+    let args = json!({"track": track_id(h, 1).await, "prompt": "#1 を実装する"});
+    let (failed, text) = tool(bot, "project-p", "start_track_session", args).await;
+    assert!(failed, "{text}");
+    text
+}
+
+/// clone が未作成・順番待ちの間は、bot の開始を断り、Track の失敗に数えない。
+#[tokio::test]
+async fn a_start_before_the_clone_is_made_is_not_a_failure() {
+    let (h, bot) = one_slot(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
+    for expected in [ProjectCloneState::Missing, ProjectCloneState::Queued] {
+        if expected == ProjectCloneState::Queued {
+            // `begin_clones` を呼んでいないので、順番待ちのまま進まない。
+            let request = CloneProjectRequest {
+                id: id("p"),
+                base: None,
+            };
+            h.service.prepare_project_clone(request).unwrap();
+        }
+        let list = h.service.project_registry(None).unwrap();
+        let clone = list.projects[0].clone.clone().unwrap();
+        assert_eq!(clone.state, expected);
+        let text = refused_first(&h, &bot).await;
+        assert!(text.contains("用意している途中"), "{text}");
+        assert!(!counted(&h), "{expected:?}");
+    }
+    assert!(starts(&h, "#1 を実装する").is_empty());
+}
+
+/// 種類のない失敗の clone で断られても数えず、そのあと clone ができれば bot が始められる。
+#[tokio::test]
+async fn a_bot_starts_once_a_failed_clone_is_ready() {
+    let (h, bot) = one_slot(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    // 置き場所にファイルがあるので、`git` も `gh` も呼ばずに失敗する。
+    let root = dir.path().join("worktrees/.clones");
+    fs::create_dir_all(dir.path().join("worktrees")).unwrap();
+    fs::write(&root, "").unwrap();
+    register_p_with(&h, dir.path(), &[], &json!({"clone": true}));
+    h.service.begin_clones();
+    assert_eq!(settled(&h).await.state, ProjectCloneState::Failed);
+
+    let text = refused_first(&h, &bot).await;
+    assert!(text.contains("用意できなかった"), "{text}");
+    assert!(!counted(&h));
+
+    // フォルダを置いてから用意を頼むので、`git` も `gh` も呼ばない。
+    fs::remove_file(&root).unwrap();
+    put_clone(dir.path(), "o/r");
+    let request = CloneProjectRequest {
+        id: id("p"),
+        base: None,
+    };
+    let list = h.service.prepare_project_clone(request).unwrap();
+    let clone = list.projects[0].clone.clone().unwrap();
+    assert_eq!(
+        (clone.state, clone.reason),
+        (ProjectCloneState::Ready, None)
+    );
+    started_session(&start(&h, &bot, 1).await);
+    assert_eq!(starts(&h, "#1 を実装する").len(), 1);
+    assert!(!counted(&h));
 }
 
 /// 企画 `p` の clone の用意が終わるまで待つ。

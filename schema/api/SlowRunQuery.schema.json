@@ -1,0 +1,25 @@
+{
+  "$defs": {
+    "TrackId": {
+      "description": "Track（Issue・PR・書類・会話をまとめた単位）の ID。サービスが\n`tr{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/slow-runs` の問い合わせ。",
+  "properties": {
+    "track": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TrackId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "この Track の記録だけ。省くと全部の Track。"
+    }
+  },
+  "title": "SlowRunQuery",
+  "type": "object"
+}

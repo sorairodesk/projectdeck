@@ -948,6 +948,19 @@ mod tests {
         assert_eq!(item.display.unwrap().explained, None);
     }
 
+    #[test]
+    fn the_stored_answer_hides_a_key_in_the_reason_of_a_choice() {
+        let secret = format!("ghp_{}", "a".repeat(36));
+        let answer = AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+            reason: Some(format!("{secret} を使うから")),
+        });
+        let text = serde_json::to_string(&redact_answer(answer)).unwrap();
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("を使うから"), "{text}");
+    }
+
     fn enrollment() -> DecisionEnrollment {
         DecisionEnrollment {
             judgment_id: AttentionId("a".into()),

@@ -220,6 +220,42 @@ fn pinned_version_answers_initialize() {
     assert!(commands.iter().any(|command| command["name"] == "compact"));
 }
 
+/// 作業の会話の技能の一覧（#2431）：固定した版の `initialize` の答えを読め、組み込みには `builtin` の印が
+/// 付き、作業フォルダの技能には付かない。
+#[test]
+#[ignore = "固定した版の claude が要る"]
+fn pinned_version_lists_skills_without_builtin_commands() {
+    let sandbox = Sandbox::new("skills", false);
+    let skill = sandbox.root.join("work/.claude/skills/deck-probe");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: deck-probe\ndescription: contract probe\n---\nbody\n",
+    )
+    .unwrap();
+    let mut runtime = sandbox.runtime();
+    let spec = LaunchSpec::work(sandbox.root.join("work"));
+    let session = runtime.start(spec).unwrap().id;
+    let deadline = Instant::now() + TIMEOUT;
+    let skills = loop {
+        if let Some(skills) = runtime.skills(&session) {
+            break skills;
+        }
+        assert!(Instant::now() < deadline, "技能の一覧が届かない");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let probe = skills.iter().find(|skill| skill.name == "deck-probe");
+    assert!(
+        probe.is_some_and(|skill| skill.description.contains("contract probe")),
+        "{skills:?}"
+    );
+    assert!(
+        !skills.iter().any(|skill| skill.name == "compact"),
+        "{skills:?}"
+    );
+    runtime.close(&session).unwrap();
+}
+
 #[test]
 #[ignore = "固定した版の claude が要る"]
 fn not_logged_in_ends_the_turn_as_an_error() {

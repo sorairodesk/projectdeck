@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::draft::run_once;
+use deck_api::Usage;
+
+use crate::draft::run_once_counted;
 use crate::{AgentError, CliLauncher, ProcessCliLauncher};
 
 /// 1件のレビューを待つ時間の上限。差分を読むので下書きより長くとる。
@@ -102,6 +104,26 @@ pub struct PrVerdict {
     pub kind: Option<String>,
 }
 
+/// 判断と、そのレビューで使った量。失敗した回にも費用はかかるので、分けて持つ。
+#[derive(Debug)]
+pub struct PrReviewReply {
+    pub verdict: Result<PrVerdict, AgentError>,
+    /// 使った量。分からなければ（結果が届かない、担当が数を返さない）`None`。
+    pub usage: Option<Usage>,
+    /// 実際に動いたモデル。分からなければ `None`。
+    pub model: Option<String>,
+}
+
+impl PrReviewReply {
+    fn uncounted(verdict: Result<PrVerdict, AgentError>) -> Self {
+        Self {
+            verdict,
+            usage: None,
+            model: None,
+        }
+    }
+}
+
 /// 独立したレビュー担当として PR を読み、merge してよい内容かを判断する。deck-service のテストは差し替えた実装を使う。
 ///
 /// レビュー担当は書き込みの道具を持たないので、bot の停止中も動かし、停止の確認対象にしない（#773）。書き込める
@@ -109,6 +131,12 @@ pub struct PrVerdict {
 pub trait PrReviewer: Send + Sync {
     /// 終わるまで返らないので、呼ぶ側は別のスレッドで呼ぶ。
     fn review(&self, request: &PrReviewRequest) -> Result<PrVerdict, AgentError>;
+
+    /// [`Self::review`] と同じことをして、使った量とモデルも返す。数を返さない担当は、この既定のまま
+    /// 「分からない」にする。
+    fn review_counted(&self, request: &PrReviewRequest) -> PrReviewReply {
+        PrReviewReply::uncounted(self.review(request))
+    }
 
     /// レビュー担当の名前（モデルと指示の版）。レビューの当たり外れの記録（#249）で、誰の判断かを
     /// 分けるのに使う。
@@ -214,7 +242,11 @@ where
     L::Reader: 'static,
 {
     fn review(&self, request: &PrReviewRequest) -> Result<PrVerdict, AgentError> {
-        let text = run_once(
+        self.review_counted(request).verdict
+    }
+
+    fn review_counted(&self, request: &PrReviewRequest) -> PrReviewReply {
+        let reply = run_once_counted(
             &self.launcher,
             &self.cwd,
             &self.model,
@@ -222,9 +254,20 @@ where
             message(request),
             &request.guide_files,
             AgentError::Review,
-        )?;
-        parse_verdict(&text)
-            .ok_or_else(|| AgentError::Review("判断が決めた形で返らなかった".into()))
+        );
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => return PrReviewReply::uncounted(Err(error)),
+        };
+        let verdict = reply.text.and_then(|text| {
+            parse_verdict(&text)
+                .ok_or_else(|| AgentError::Review("判断が決めた形で返らなかった".into()))
+        });
+        PrReviewReply {
+            verdict,
+            usage: Some(reply.usage),
+            model: reply.model,
+        }
     }
 
     fn name(&self) -> String {
@@ -385,6 +428,38 @@ mod tests {
         // 企画の決まりがないときは、システムプロンプトに何も足さず、断りも書かない。
         assert!(spec.system_prompt_files.is_empty());
         assert!(!written[0].contains("この企画のレビューの決まり"));
+    }
+
+    #[test]
+    fn returns_the_cost_and_model_even_when_the_review_fails() {
+        for (subtype, text) in [
+            (
+                "success",
+                "<verdict>pass</verdict><reason>目的どおり。</reason>",
+            ),
+            ("success", "よさそうです"),
+            ("error_during_execution", ""),
+        ] {
+            let line = json!({
+                "type": "result", "subtype": subtype, "is_error": subtype != "success",
+                "result": text, "total_cost_usd": 0.25,
+                "usage": {"input_tokens": 3, "output_tokens": 4, "cache_read_input_tokens": 5},
+                "modelUsage": {"model-a": {"outputTokens": 4}},
+            });
+            let (_dir, reviewer) = reviewer(vec![line.to_string()]);
+
+            let reply = reviewer.review_counted(&request());
+
+            assert_eq!(
+                reply.verdict.is_ok(),
+                text.starts_with("<verdict>"),
+                "{text}"
+            );
+            assert_eq!(reply.usage.unwrap().cost_usd, 0.25);
+            assert_eq!(reply.model.as_deref(), Some("model-a"));
+        }
+        let (_dir, reviewer) = reviewer(vec![]);
+        assert!(reviewer.review_counted(&request()).usage.is_none());
     }
 
     #[test]

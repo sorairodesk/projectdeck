@@ -1048,6 +1048,7 @@ fn track_card(
         lane_overlaps: Vec::new(),
         proposed_by,
         idea: card_idea(track, works, now),
+        run: None,
     };
 
     TrackCard {
@@ -1056,8 +1057,11 @@ fn track_card(
         freshness,
         observed_at,
         moved_at,
-        // Done に入った時刻は、まだ計算しない（#2295 の次の PR）。
+        // 版の履歴を読むので、看板を作ったあとに `moved.rs` で埋める。
         done_at: None,
+        // 版の履歴を読むので、看板を作ったあとに `slow_run.rs` で埋める。
+        running_since: None,
+        slow_at: None,
         open_attention,
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),
@@ -1194,7 +1198,26 @@ pub(super) fn card_idea(track: &Track, works: &WorkIndex<'_>, now: Timestamp) ->
     if track.column != Column::Idea {
         return None;
     }
-    let triages: Vec<&IdeaTriage> = track
+    let review = newest_review(track, works);
+    let held_until = idea_triages(track, works)
+        .filter_map(|triage| triage.hold.as_ref())
+        .max_by_key(|hold| hold.at)
+        .filter(|hold| hold.is_active(now))
+        .map(|hold| hold.until);
+    (review.is_some() || held_until.is_some()).then_some(CardIdea {
+        recommend: review.map(|review| review.recommend),
+        held_until,
+        confidence: review.and_then(|review| review.confidence),
+        vetted: false,
+    })
+}
+
+/// Track につないだ Issue の、精査と保留の写し。
+fn idea_triages<'a>(
+    track: &'a Track,
+    works: &'a WorkIndex<'_>,
+) -> impl Iterator<Item = &'a IdeaTriage> {
+    track
         .links
         .iter()
         .filter_map(|link| match &link.item {
@@ -1204,24 +1227,16 @@ pub(super) fn card_idea(track: &Track, works: &WorkIndex<'_>, now: Timestamp) ->
         .flat_map(|item| works.issue(item))
         .filter(|w| w.work.project == track.project)
         .filter_map(|w| w.triage.as_ref())
-        .collect();
-    let recommend = triages
-        .iter()
+}
+
+/// つないだ Issue のうち、いちばん新しい精査。
+pub(super) fn newest_review<'a>(
+    track: &'a Track,
+    works: &'a WorkIndex<'_>,
+) -> Option<&'a IdeaReview> {
+    idea_triages(track, works)
         .filter_map(|triage| triage.review.as_ref())
         .max_by_key(|review| review.at)
-        .map(|review| review.recommend);
-    let held_until = triages
-        .iter()
-        .filter_map(|triage| triage.hold.as_ref())
-        .max_by_key(|hold| hold.at)
-        .filter(|hold| hold.is_active(now))
-        .map(|hold| hold.until);
-    (recommend.is_some() || held_until.is_some()).then_some(CardIdea {
-        recommend,
-        held_until,
-        confidence: None,
-        vetted: false,
-    })
 }
 
 /// タグが列の名前か。大文字・小文字と、空白・`-`・`_` の違いは見ない。
@@ -1921,7 +1936,10 @@ mod tests {
             idea(
                 1,
                 IdeaTriage {
-                    review: Some(review(IdeaRecommendation::Adopt, -100)),
+                    review: Some(IdeaReview {
+                        confidence: Some(80),
+                        ..review(IdeaRecommendation::Adopt, -100)
+                    }),
                     hold: Some(hold(3600, -50)),
                 },
             ),
@@ -1967,7 +1985,7 @@ mod tests {
             Some(CardIdea {
                 recommend: Some(IdeaRecommendation::Adopt),
                 held_until: Some(secs(3600)),
-                confidence: None,
+                confidence: Some(80),
                 vetted: false,
             })
         );

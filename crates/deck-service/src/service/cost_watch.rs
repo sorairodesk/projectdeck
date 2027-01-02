@@ -313,11 +313,11 @@ impl Service {
                 .ok_or_else(|| invalid("費用の見張りの期間が表せない"))
         };
         let (until, middle, start) = (at(1)?, at(1 - WEEK_SECS)?, at(1 - 2 * WEEK_SECS)?);
-        let recent = self.cost_ledger(CostLedgerQuery {
+        let recent = self.work_cost_ledger(CostLedgerQuery {
             since: Some(middle),
             until: Some(until),
         })?;
-        let before = self.cost_ledger(CostLedgerQuery {
+        let before = self.work_cost_ledger(CostLedgerQuery {
             since: Some(start),
             until: Some(middle),
         })?;

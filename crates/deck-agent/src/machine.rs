@@ -11,8 +11,8 @@ use deck_api::{
     ConversationMessage, DeckEvent, DenyAnswer, Freshness, HostId, MessageDelta, MessageRole,
     ObservationSource, OmitReason, OmittedBlock, OwnedProcess, Ownership, PERMISSION_WAIT_SECS,
     PermissionRequest, Provider, RiskTier, SessionId, SessionObservation, SessionRole,
-    SessionState, SpanStatus, SpanTokens, TextBlock, TimeoutDefault, Timestamp, ToolResultBlock,
-    ToolUseBlock, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
+    SessionSkill, SessionState, SpanStatus, SpanTokens, TextBlock, TimeoutDefault, Timestamp,
+    ToolResultBlock, ToolUseBlock, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
 };
 use serde_json::{Value, json};
 
@@ -74,6 +74,49 @@ struct Streamed {
     tokens: Option<SpanTokens>,
 }
 
+/// 1つのターンで動いたモデル。
+#[derive(Debug, Default)]
+struct TurnModels(Vec<ModelReplies>);
+
+#[derive(Debug)]
+struct ModelReplies {
+    model: String,
+    /// いちばん外側の応答の数と、サブエージェントの応答の数。
+    outer: u32,
+    inner: u32,
+}
+
+impl TurnModels {
+    fn note(&mut self, model: &str, outer: bool) {
+        // CLI が自分で作る知らせ（API のエラーなど）は、`<synthetic>` という名前で届く。
+        if model.is_empty() || model.starts_with('<') {
+            return;
+        }
+        let at = match self.0.iter().position(|seen| seen.model == model) {
+            Some(at) => at,
+            None => {
+                self.0.push(ModelReplies {
+                    model: model.to_string(),
+                    outer: 0,
+                    inner: 0,
+                });
+                self.0.len() - 1
+            }
+        };
+        match outer {
+            true => self.0[at].outer += 1,
+            false => self.0[at].inner += 1,
+        }
+    }
+
+    /// 主なモデル（いちばん外側の応答が多いもの）を先頭にして取り出し、空に戻す。
+    fn take(&mut self) -> Vec<String> {
+        let mut seen = std::mem::take(&mut self.0);
+        seen.sort_by_key(|m| std::cmp::Reverse((m.outer, m.inner)));
+        seen.into_iter().map(|m| m.model).collect()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Machine {
     session: AgentSession,
@@ -119,6 +162,9 @@ pub(crate) struct Machine {
     replied: bool,
     /// 前の `result` のあとに、いちばん外側の返事を受けた。
     turn_replied: bool,
+    /// 前の `result` のあとに受けた応答の `message.model`。`result` の `modelUsage` は、累計か回ごとかを
+    /// 確かめられていないうえ、題を付けるなどの小さな仕事のモデルも混ざるので使わない。
+    turn_models: TurnModels,
     /// いちばん外側で動いている操作。
     tools: Vec<RunningTool>,
     /// 操作の切れ目で止まるように頼まれている（#1237）。
@@ -147,6 +193,8 @@ pub(crate) struct Machine {
     pub closing: bool,
     /// 実行の記録（#160）。
     tracer: Tracer,
+    /// CLI が `initialize` に返した技能と独自のコマンド（#2431）。答えがまだなら `None`。
+    skills: Option<Vec<SessionSkill>>,
     /// いちばん外側で最後に受けた応答の、終わりのトークン数（#825）。
     streamed: Option<Streamed>,
     /// スパンの時刻に使う UNIX 時刻のミリ秒。`None` なら渡された `now` の秒から作る（試験で時刻を決める）。
@@ -226,6 +274,7 @@ impl Machine {
             echoes_ids: false,
             replied: false,
             turn_replied: false,
+            turn_models: TurnModels::default(),
             tools: Vec::new(),
             pausing: false,
             stopped_by_other: false,
@@ -244,6 +293,7 @@ impl Machine {
             follow_up: None,
             closing: false,
             tracer: Tracer::new(id_for_tracer),
+            skills: None,
             streamed: None,
             ms_clock: None,
         }
@@ -320,6 +370,16 @@ impl Machine {
         let mut out = Output::default();
         self.refresh(now, &mut out);
         out
+    }
+
+    /// 技能の一覧を聞く行（#2431）。一覧を出すのは作業の会話だけなので、ほかの役割は聞かない。
+    pub fn ask_skills(&self) -> Option<String> {
+        (self.session.role == Some(SessionRole::Work)).then(crate::skills::request)
+    }
+
+    /// CLI が返した技能の一覧。聞いていないか、答えがまだか、読めなければ `None`。
+    pub fn skills(&self) -> Option<Vec<SessionSkill>> {
+        self.skills.clone()
     }
 
     /// 発言を送る。返す値は (作業中だったので後で処理される, CLI に書く行を含む出力)。
@@ -794,6 +854,8 @@ impl Machine {
                     cache_read_tokens: 0,
                     cost_usd: 0.0,
                 },
+                // 途中まで動いたのは先頭のターンだけなので、モデルはそれにだけ残る。
+                models: self.turn_models.take(),
             }));
         }
         self.session.state = if ok {
@@ -850,6 +912,9 @@ impl Machine {
                 pause::received(&mut self.interrupting, &value);
                 if let Some(watch) = &mut self.kills {
                     watch.control_response(&value);
+                }
+                if let Some(skills) = crate::skills::read(&value) {
+                    self.skills = Some(skills);
                 }
             }
             Some("control_request") => self.control_request(&value, now, &mut out),
@@ -1038,6 +1103,9 @@ impl Machine {
         let message = &value["message"];
         self.rephrases.message(str_of(message, "id"));
         let parent_tool = str_of(value, "parent_tool_use_id").map(String::from);
+        if let Some(model) = str_of(message, "model") {
+            self.turn_models.note(model, parent_tool.is_none());
+        }
         if parent_tool.is_none()
             && let Some(usage) = message.get("usage")
         {
@@ -1289,6 +1357,7 @@ impl Machine {
                 cache_read_tokens: clamp_u32(cache_read),
                 cost_usd: cost,
             },
+            models: self.turn_models.take(),
         }));
         self.tools.clear();
         self.owner = None;

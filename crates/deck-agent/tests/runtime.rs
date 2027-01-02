@@ -10,7 +10,7 @@ use deck_agent::{
     Fence, FencedWhy, ImageInput, LaunchSpec, LimitSignal, PauseKind, PermissionDecision,
     PoolLimits, ProcessExit, ProcessPool, RateLimitKind, StartFrom,
 };
-use deck_api::{DeckEvent, HostId, MessageRole, SessionId, SessionState, Timestamp};
+use deck_api::{DeckEvent, HostId, MessageRole, SessionId, SessionRole, SessionState, Timestamp};
 use serde_json::{Value, json};
 
 /// 偽の子プロセスを外から操作する口。
@@ -19,6 +19,10 @@ struct Process {
     spec: LaunchSpec,
     stdout: Arc<Mutex<Option<Sender<String>>>>,
     written: Arc<Mutex<Vec<Value>>>,
+    /// 技能の一覧を聞いた行（`initialize`）。
+    asked: Arc<Mutex<Vec<Value>>>,
+    /// `initialize` の行を書けないことにする。
+    ask_fails: bool,
     exit: Arc<Mutex<Option<ProcessExit>>>,
     killed: Arc<Mutex<bool>>,
     /// 開始が許可された（`release` が呼ばれた）。
@@ -57,6 +61,8 @@ struct Launcher {
     during_release: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 開始の許可（SIGCONT）に失敗する。
     release_fails: bool,
+    /// `initialize` の行を書けないことにする（#2431）。
+    ask_fails: bool,
     /// 停止状態で起こせない起動先（別の端末など）として振る舞う。
     cannot_hold: bool,
 }
@@ -82,7 +88,15 @@ impl CliInput for Input {
         if let Some(exit) = *self.process.exit.lock().unwrap() {
             return Err(AgentError::Exited { code: exit.code });
         }
-        let value = serde_json::from_str(line).unwrap();
+        let value: Value = serde_json::from_str(line).unwrap();
+        // 起動のあとに聞く技能の一覧（#2431）は、発言や応答と分けて残す。
+        if value["request"]["subtype"] == "initialize" {
+            if self.process.ask_fails {
+                return Err(AgentError::Io("書けない".into()));
+            }
+            self.process.asked.lock().unwrap().push(value);
+            return Ok(());
+        }
         self.process.written.lock().unwrap().push(value);
         Ok(())
     }
@@ -171,6 +185,8 @@ impl CliLauncher for Launcher {
             spec: spec.clone(),
             stdout: Arc::new(Mutex::new(Some(sender))),
             written: Arc::default(),
+            asked: Arc::default(),
+            ask_fails: self.ask_fails,
             exit: Arc::default(),
             killed: Arc::default(),
             released: Arc::default(),
@@ -527,7 +543,7 @@ fn unsupervised_descendants_never_hold_the_execution_slot() {
     assert_eq!(launcher.processes.lock().unwrap().len(), 2);
 }
 
-/// C5：Claude は、最初の発言まで stdin に何も書かない。
+/// C5：Claude は、最初の発言まで stdin に発言を書かない（技能の一覧を聞く行だけを書く）。
 #[test]
 fn claude_writes_nothing_before_the_first_message() {
     let launcher = Launcher::default();
@@ -535,8 +551,82 @@ fn claude_writes_nothing_before_the_first_message() {
     let started = runtime.start(LaunchSpec::work("/work")).unwrap();
     let process = launcher.process(0);
     assert!(process.written.lock().unwrap().is_empty());
+    assert_eq!(process.asked.lock().unwrap().len(), 1);
     runtime.send(&started.id, "x").unwrap();
     assert_eq!(process.written.lock().unwrap()[0]["type"], "user");
+}
+
+/// `initialize` への答えの行。
+fn asked_answer(process: &Process, subtype: &str) -> Value {
+    let id = process.asked.lock().unwrap()[0]["request_id"].clone();
+    json!({ "type": "control_response", "response": {
+        "subtype": subtype, "request_id": id,
+        "response": { "commands": [
+            { "name": "compact", "description": "まとめる", "builtin": true },
+            { "name": "check", "description": "確かめる" },
+        ] },
+    } })
+}
+
+/// 技能の一覧（#2431）は、作業の会話の CLI にだけ聞き、答えが来てから組み込みを除いて出す。終わったら出さない。
+#[test]
+fn work_sessions_list_the_skills_the_cli_answers() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    let started = runtime.start(LaunchSpec::work("/work")).unwrap();
+    let process = launcher.process(0);
+    assert_eq!(runtime.skills(&started.id), None);
+    process.print(asked_answer(&process, "success"));
+    wait_until("答えが読まれない", || {
+        runtime.skills(&started.id).is_some()
+    });
+    let names: Vec<String> = runtime
+        .skills(&started.id)
+        .unwrap()
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    assert_eq!(names, ["check"]);
+    runtime.close(&started.id).unwrap();
+    assert_eq!(runtime.skills(&started.id), None);
+}
+
+#[test]
+fn chat_sessions_are_not_asked_for_skills() {
+    let launcher = Launcher::default();
+    let mut runtime = runtime(&launcher);
+    let mut spec = LaunchSpec::work("/work");
+    spec.role = SessionRole::Chat;
+    runtime.start(spec).unwrap();
+    assert!(launcher.process(0).asked.lock().unwrap().is_empty());
+}
+
+/// 一覧を聞けなくても、断られても、会話は始まって発言も渡る。
+#[test]
+fn a_failed_skill_request_does_not_stop_the_session() {
+    for ask_fails in [true, false] {
+        let launcher = Launcher {
+            ask_fails,
+            ..Launcher::default()
+        };
+        let mut runtime = runtime(&launcher);
+        let mut spec = LaunchSpec::work("/work");
+        spec.prompt = Some("始め".into());
+        let started = runtime.start(spec).unwrap();
+        let process = launcher.process(0);
+        if !ask_fails {
+            process.print(asked_answer(&process, "error"));
+        }
+        assert!(runtime.send(&started.id, "続き").unwrap().queued);
+        // 答えの行のあとの行まで読ませてから、一覧がないことを見る。
+        process.print(
+            json!({ "type": "control_request", "request_id": "after", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } } }),
+        );
+        events_until(&mut runtime, |e| matches!(e, DeckEvent::AttentionOpened(_)));
+        assert_eq!(runtime.skills(&started.id), None);
+        assert_eq!(written(&process), ["始め", "続き"]);
+    }
 }
 
 type Pool = ProcessPool<ClaudeRuntime<Launcher>>;
