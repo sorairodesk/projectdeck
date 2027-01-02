@@ -218,7 +218,7 @@ export function doneChecks(browser, base, shots) {
       await at.press(at.choice("すべて"));
       await at.shows("すべて", ALL);
       await at.page.setViewportSize({ width: 390, height: 844 });
-      const fold = at.column.locator("summary");
+      const fold = at.column.locator("summary.column-fold-head");
       await fold.waitFor();
       assert.equal(await at.count.textContent(), String(ALL.length), "畳んだ見出しの件数が違う");
       await fold.click();
