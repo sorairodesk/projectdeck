@@ -424,6 +424,95 @@ async fn stop_refuses_new_work_with_one_ask() {
     h.start(SessionRole::Chat, "c1").await;
 }
 
+/// 今の時刻に終わった、企画 p の $`cost_usd` の独立レビューを1件残す。
+fn reviewed(h: &Harness, cost_usd: f64) {
+    let line = serde_json::json!({
+        "v": 1, "kind": "review", "at": h.clock.now(), "project": "p", "repo": "o/r", "pr": 1,
+        "head": "h1", "reviewer": "claude", "ok": true, "cost_usd": cost_usd,
+    });
+    std::fs::write(
+        h.home.path().join("review-costs.jsonl"),
+        format!("{line}\n"),
+    )
+    .unwrap();
+}
+
+/// ntfy へ送った本文（標準入力）を覚える。
+#[derive(Default)]
+struct Sent(std::sync::Mutex<Vec<String>>);
+
+impl CommandRunner for Sent {
+    fn run(&self, _: &str, _: &[&str]) -> Result<CommandOutput, SourceError> {
+        panic!("ntfy の本文は標準入力で渡す");
+    }
+
+    fn run_input(&self, _: &str, _: &[&str], input: &[u8]) -> Result<CommandOutput, SourceError> {
+        let body = String::from_utf8(input.to_vec()).unwrap();
+        self.0.lock().unwrap().push(body);
+        Ok(CommandOutput {
+            code: Some(0),
+            ..CommandOutput::default()
+        })
+    }
+}
+
+/// #2832: 費用の見張りは、独立レビューの費用を急に増えた実行役に数えない。
+#[tokio::test]
+async fn review_costs_are_not_told_by_the_cost_watch() {
+    use deck_service::{Notifications, NtfySettings};
+    let h = harness();
+    let sent = Arc::new(Sent::default());
+    let settings = NtfySettings {
+        server: "https://ntfy.sh".into(),
+        topic: "deck-test".into(),
+        token_file: None,
+        detail: true,
+        click: None,
+        delay: Duration::from_secs(10),
+    };
+    h.service
+        .enable_notifications(Arc::new(Notifications::in_memory(
+            Some(settings),
+            sent.clone(),
+        )))
+        .unwrap();
+    let work: SessionResponse = read(start_work(&h, None, "spent").await).await;
+    h.emit(vec![finished(&work.session.id, 40.0)]);
+    reviewed(&h, 30.0);
+
+    h.service.cost_watch_tick();
+
+    let bodies = sent.0.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].contains("作業 / "), "{}", bodies[0]);
+    assert!(!bodies[0].contains("独立レビュー"), "{}", bodies[0]);
+}
+
+/// #2832: 独立レビューの費用は台帳に出るが、予算の決まりには数えない。
+#[tokio::test]
+async fn review_costs_do_not_count_toward_the_week_budget() {
+    let h = harness();
+    let work: SessionResponse = read(start_work(&h, None, "spent").await).await;
+    h.emit(vec![finished(&work.session.id, 40.0)]);
+    reviewed(&h, 30.0);
+    policy(
+        &h,
+        r#"{"rules":[{"id":"week","project":"p","week_cost_usd":50,"action":"stop"}]}"#,
+    );
+
+    let ledger = h
+        .service
+        .cost_ledger(CostLedgerQuery {
+            since: None,
+            until: None,
+        })
+        .unwrap();
+    assert_eq!(ledger.total.cost_micro_usd, 70_000_000);
+
+    let _: SessionResponse = read(start_work(&h, None, "w1").await).await;
+    assert!(budget_items(&h).await.is_empty());
+}
+
 /// 利用者が画面から始める作業は、bot の停止中でも、断ったら判断待ちを出す（#877）。
 #[tokio::test]
 async fn the_user_is_asked_even_while_the_bot_is_paused() {

@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50, V51,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -1271,6 +1271,12 @@ CREATE TABLE slow_runs (
 CREATE INDEX session_versions_by_session ON session_versions(id, rev, state);
 ";
 
+/// #2832: ターンで実際に動いたモデル（名前の JSON の配列）。NULL を許す列を足すだけなので、前の版も読み書き
+/// できる。前の版が書いた行は NULL のままで、「モデルは分からない」と読む。
+const V51: &str = "
+ALTER TABLE turns_finished ADD COLUMN models TEXT;
+";
+
 /// V46 が足す表と欄（[`check_added_tables`] が起動時に照らす）。
 const EXECUTOR_SCHEMA: &[(&str, &[&str])] = &[
     (
@@ -1582,6 +1588,28 @@ mod tests {
         assert_eq!(reasons, 2);
         let columns = names(&c, "SELECT name FROM pragma_table_info('attention')");
         assert!(columns.iter().any(|name| name == "suggestion"));
+    }
+
+    /// #2832: V51 は列を足すだけで、前の行は NULL になり、列を名指ししない前の版の書き込みと読み出しも通る。
+    #[test]
+    fn the_turn_models_column_leaves_old_rows_and_old_statements_working() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MIGRATIONS[..50]).unwrap();
+        c.pragma_update(None, "foreign_keys", false).unwrap();
+        let write = "INSERT INTO turns_finished(rev, session, is_error, duration_ms, input_tokens,
+                output_tokens, cache_read_tokens, cost_usd) VALUES (?1, 's', 0, 0, 0, 0, 0, 0)";
+        c.execute(write, [1]).unwrap();
+
+        c.execute_batch(V51).unwrap();
+        c.execute(write, [2]).unwrap();
+        let unknown: i64 = c
+            .query_row(
+                "SELECT count(*) FROM turns_finished WHERE models IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unknown, 2);
     }
 
     /// 起動時に照らす一覧が、V46 の SQL が作る表と欄に一致する。

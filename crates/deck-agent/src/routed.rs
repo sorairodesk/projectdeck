@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use deck_api::{DeckEvent, SendOutcome, SessionId, TraceSpan};
+use deck_api::{DeckEvent, SendOutcome, SessionId, SessionSkill, TraceSpan};
 
 use crate::{
     AgentError, AgentRuntime, ApprovalAnswerErrorKind, ApprovalSender, ExecutorRoute,
@@ -258,6 +258,10 @@ impl AgentRuntime for RoutedRuntime {
 
     fn set_pausing(&mut self, session: &SessionId, pausing: bool) -> Result<(), AgentError> {
         self.of_mut(session).set_pausing(session, pausing)
+    }
+
+    fn skills(&self, session: &SessionId) -> Option<Vec<SessionSkill>> {
+        self.of(session).skills(session)
     }
 
     fn pause_view(&self, session: &SessionId) -> Option<PauseView> {

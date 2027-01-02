@@ -84,3 +84,23 @@ async fn the_run_tally_lists_thin_rows_and_follows_the_filters() {
     let bad = h.get(&format!("{RUN_TALLY_PATH}?since=yesterday")).await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn the_track_card_carries_the_running_total_of_its_work() {
+    let h = harness();
+    let track = card_of(&h.state().await, 1).track.id;
+    let mut request = start_request(SessionRole::Work, "w1");
+    request.target = BindingTarget::Track(track);
+    let work: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    assert_eq!(card_of(&h.state().await, 1).display.run, None);
+
+    h.emit(vec![finished(&work.session.id, 0.25)]);
+    let run = card_of(&h.state().await, 1).display.run.expect("累計");
+    assert_eq!(run.cost_state, CardCostState::Complete);
+    assert_eq!(run.cost_micro_usd, Some(250_000));
+
+    h.emit(vec![finished(&work.session.id, 0.0)]);
+    let run = card_of(&h.state().await, 1).display.run.expect("累計");
+    assert_eq!(run.cost_state, CardCostState::Partial);
+    assert_eq!(run.cost_label, "API換算 $0.25以上");
+}

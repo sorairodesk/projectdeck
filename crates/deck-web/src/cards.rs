@@ -15,6 +15,7 @@ use deck_api::{
 };
 
 use crate::chat;
+use crate::day_break::LocalDate;
 use crate::deck::is_active;
 use crate::kind::kind_labels;
 use crate::markdown::safe_href;
@@ -197,6 +198,31 @@ pub struct IdeaEntry {
     pub review: Option<(&'static str, &'static str)>,
     /// 続いている保留の期限。保留がなければ `None`。
     pub held_until: Option<Timestamp>,
+    /// いちばん新しい精査の確度（#203）。一括の判定の確度は入れない。
+    pub confidence: Option<u8>,
+    /// 精査済みの印。サービスが決めたものをそのまま出す。
+    pub vetted: bool,
+}
+
+impl IdeaEntry {
+    /// 精査の札（`data-ui`、色のクラス、文言）。確度がないことも、色でなく文で出す。
+    pub fn chips(&self) -> Vec<(&'static str, &'static str, String)> {
+        let review = self
+            .review
+            .map(|(label, class)| ("idea-review", class, label.to_owned()));
+        let confidence = self.confidence.map_or_else(
+            || "精査の確度なし".to_owned(),
+            |confidence| format!("精査の確度 {confidence}%"),
+        );
+        let vetted = self
+            .vetted
+            .then(|| ("idea-vetted", "chip", "✓ 精査済み".to_owned()));
+        review
+            .into_iter()
+            .chain([("idea-confidence", "chip", confidence)])
+            .chain(vetted)
+            .collect()
+    }
 }
 
 /// AI の精査の勧めの札。勧めは AI の意見なので、利用者の判断（保留の札）と色を分ける。
@@ -1470,15 +1496,16 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
         model: card.track.model.clone(),
         lanes: lane_entry(snapshot, card),
         proposed_by: card.display.proposed_by.clone(),
-        idea: card
-            .display
-            .idea
-            .as_ref()
-            .filter(|_| card.track.column == Column::Idea)
-            .map(|idea| IdeaEntry {
-                review: idea.recommend.map(recommend_chip),
-                held_until: idea.held_until,
-            }),
+        // 精査も保留もない Idea はサービスが欄を省くが、「確度なし」は出す。
+        idea: (card.track.column == Column::Idea).then(|| {
+            let idea = card.display.idea.as_ref();
+            IdeaEntry {
+                review: idea.and_then(|i| i.recommend).map(recommend_chip),
+                held_until: idea.and_then(|i| i.held_until),
+                confidence: idea.and_then(|i| i.confidence),
+                vetted: idea.is_some_and(|i| i.vetted),
+            }
+        }),
     }
 }
 
@@ -1563,16 +1590,38 @@ pub fn board_cards(
     now: Timestamp,
     live: bool,
 ) -> Vec<BoardCard> {
+    board_cards_where(snapshot, project, column, now, live, |_| true)
+}
+
+/// [`board_cards`] のうち、`keep` が選んだ Track だけ。
+pub fn board_cards_where(
+    snapshot: &StateSnapshot,
+    project: &str,
+    column: Column,
+    now: Timestamp,
+    live: bool,
+    keep: impl Fn(&TrackCard) -> bool,
+) -> Vec<BoardCard> {
     let mut cards: Vec<&TrackCard> = snapshot
         .tracks
         .iter()
-        .filter(|c| c.track.project.0 == project && c.track.column == column)
+        .filter(|c| c.track.project.0 == project && c.track.column == column && keep(c))
         .collect();
     cards.small_sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     cards
         .into_iter()
         .map(|c| board_card(snapshot, c, now, live))
         .collect()
+}
+
+/// 完了の列を「今日」に絞るときに出すか（#2295）。`date` は、見ている端末の時間帯の日付。
+/// Done に入った時刻が分からないものは、今日の完了とは数えない。
+pub fn done_today(
+    done_at: Option<Timestamp>,
+    now: Timestamp,
+    date: impl Fn(Timestamp) -> LocalDate,
+) -> bool {
+    done_at.is_some_and(|at| date(at) == date(now))
 }
 
 /// レビュー（独立レビューと bot の判断）の一覧の1行。
@@ -2387,6 +2436,49 @@ mod tests {
         assert_eq!(ids, ["a", "b"]);
     }
 
+    /// 日本時間の日付。試験はブラウザの時間帯の代わりに、時差を決めて渡す。
+    fn jst_date(at: Timestamp) -> LocalDate {
+        let days = (at.unix_secs() + 9 * 60 * 60).div_euclid(24 * 60 * 60);
+        LocalDate {
+            year: 1970,
+            month: 1,
+            day: u32::try_from(days).unwrap(),
+            weekday: 0,
+        }
+    }
+
+    #[test]
+    fn done_today_starts_at_the_local_midnight() {
+        let time = |text: &str| -> Timestamp { serde_json::from_value(text.into()).unwrap() };
+        let shown = |done: &str, now: &str| done_today(Some(time(done)), time(now), jst_date);
+        // 日本時間の 0 時は、UTC の前の日の 15 時。
+        let now = "2026-12-02T03:00:00Z";
+        assert!(shown("2026-12-01T15:00:00Z", now));
+        assert!(!shown("2026-12-01T14:59:59Z", now));
+        // 画面を開いたまま日付が変わると、前の日の完了は外れる。
+        let done = "2026-12-02T14:59:00Z";
+        assert!(shown(done, "2026-12-02T14:59:59Z"));
+        assert!(!shown(done, "2026-12-02T15:00:00Z"));
+    }
+
+    #[test]
+    fn done_today_leaves_out_tracks_without_a_done_time() {
+        assert!(!done_today(None, at(), jst_date));
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let done = |id: &str, done_at: Option<Timestamp>| TrackCard {
+            done_at,
+            ..track(id, "p", Column::Done, vec![])
+        };
+        state.tracks = vec![done("today", Some(at())), done("unknown", None)];
+        let ids = |cards: Vec<BoardCard>| cards.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let today = board_cards_where(&state, "p", Column::Done, at(), true, |c| {
+            done_today(c.done_at, at(), jst_date)
+        });
+        assert_eq!(ids(today), ["today"]);
+        let all = board_cards(&state, "p", Column::Done, at(), true);
+        assert_eq!(ids(all).len(), 2);
+    }
+
     #[test]
     fn board_card_draws_the_order_and_its_setting() {
         let mut state = snapshot(vec![], vec![], vec![]);
@@ -3116,10 +3208,15 @@ mod tests {
     fn idea_cards_show_the_review_and_the_hold_only_in_the_idea_column() {
         let mut state = snapshot(vec![], vec![], vec![]);
         state.tracks = vec![track("t", "p", Column::Idea, vec![])];
-        assert_eq!(
-            board_cards(&state, "p", Column::Idea, at(), true)[0].idea,
-            None
-        );
+        // 精査のない Idea にも「確度なし」を出す。
+        let labels = |state: &StateSnapshot| -> Vec<String> {
+            let idea = board_cards(state, "p", Column::Idea, at(), true)[0]
+                .idea
+                .clone();
+            let chips = idea.map(|idea| idea.chips()).unwrap_or_default();
+            chips.into_iter().map(|(_, _, label)| label).collect()
+        };
+        assert_eq!(labels(&state), ["精査の確度なし"]);
         let until = Timestamp::parse_rfc3339("2027-01-15T00:00:00Z").unwrap();
         state.tracks[0].display.idea = Some(deck_api::CardIdea {
             recommend: Some(IdeaRecommendation::Decline),
@@ -3132,7 +3229,16 @@ mod tests {
             Some(IdeaEntry {
                 review: Some(("精査：見送りを勧める", "chip chip-warn")),
                 held_until: Some(until),
+                confidence: None,
+                vetted: false,
             })
+        );
+        let idea = state.tracks[0].display.idea.as_mut().unwrap();
+        idea.confidence = Some(85);
+        idea.vetted = true;
+        assert_eq!(
+            labels(&state),
+            ["精査：見送りを勧める", "精査の確度 85%", "✓ 精査済み"]
         );
         // 採用して Todo に移ったカードには、古い値が残っていても出さない。
         state.tracks[0].track.column = Column::Todo;

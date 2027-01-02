@@ -198,6 +198,15 @@ async fn the_users_choice_reaches_the_bot_with_who_brought_it() {
     }
     // 閉じた一覧（Web）と、判断の控えにも残る。
     let closed = g.closed(&id).await;
+    // 選んだ番号と修正はそのまま残り、窓口は理由を足さない。
+    assert_eq!(
+        closed.answer,
+        Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: Some("色は青で".into()),
+            reason: None,
+        }))
+    );
     let summary = closed.display.unwrap().answer_summary.unwrap();
     assert!(
         summary.contains("窓口の duet") && summary.contains(APPROVAL),
@@ -1645,7 +1654,7 @@ fn bash(id: &str, session: &SessionId, input: Value, risk: RiskTier) -> Attentio
 struct Own {
     session: SessionId,
     repo: String,
-    _worktree: tempfile::TempDir,
+    worktree: tempfile::TempDir,
 }
 
 impl Own {
@@ -1672,7 +1681,7 @@ impl Own {
         Self {
             session: id,
             repo: format!("{}/{}", repo.owner, repo.name),
-            _worktree: worktree,
+            worktree,
         }
     }
 
@@ -1843,4 +1852,83 @@ async fn at_night_the_deck_leaves_the_widened_asks_to_the_user() {
         assert!(g.is_open(id).await, "{id}");
     }
     assert!(g.permission_answers().is_empty());
+}
+
+/// 知らせるだけの判断待ちには、費用や公開の注意ではなく、閉じても何も起きないことを書く。
+#[tokio::test]
+async fn notices_keep_their_own_caution() {
+    let g = Gateway::new().await;
+    for id in [
+        "stall:pr:p:1",
+        "overlap:p:1",
+        "schedule-failed:sc1:1",
+        "integrity-fixed:1",
+        "budget-note:p:r:1",
+    ] {
+        g.open(attention(id, AttentionKind::Decision));
+        let item = g.read(id).await;
+        assert_eq!(
+            item["caution"], "知らせるだけの判断待ち。dismiss で閉じても、ほかには何も起きない。",
+            "{item}"
+        );
+    }
+}
+
+/// 保存した判断待ちの中身は書き換わらないので、同じ ID で中身だけ違うものは、別の Deck に開いて比べる。
+#[tokio::test]
+async fn a_draft_pr_with_another_title_or_body_refuses_the_old_version() {
+    let open_pr = async |from: &str, to: &str| {
+        let g = Gateway::new().await;
+        let own = Own::start(&g).await;
+        let command = own.draft_pr(&own.repo, "feature/x").replace(from, to);
+        let input = json!({ "command": command });
+        g.open(bash("pr", &own.session, input, RiskTier::Irreversible));
+        (g, own)
+    };
+    let (first, _own) = open_pr("", "").await;
+    let arguments = first.arguments("a-pr", json!({ "action": "allow" })).await;
+    assert!(arguments["version"].is_string(), "{arguments}");
+    // 中身が同じなら version も同じ。下で version が変わるのは、題か本文の違いによる。
+    let (same, _own) = open_pr("", "").await;
+    assert_eq!(same.read("a-pr").await["version"], arguments["version"]);
+
+    for (from, to) in [("'feat: x'", "'feat: y'"), ("本文", "別の本文")] {
+        let (changed, _own) = open_pr(from, to).await;
+        let item = changed.read("a-pr").await;
+        assert_eq!(item["can_answer"], true, "{item}");
+        assert_ne!(item["version"], arguments["version"], "{to}");
+        let (is_error, refused) = changed.call("answer_attention", arguments.clone()).await;
+        assert!(
+            is_error && refused.to_string().contains("version"),
+            "{to}: {refused}"
+        );
+        assert!(changed.is_open("a-pr").await, "{to}");
+        assert!(changed.permission_answers().is_empty(), "{to}");
+    }
+}
+
+/// 許可の確認を読んだあとに、Deck が記録したブランチが変わるか消えたら、その version でも許可しない。
+#[tokio::test]
+async fn a_changed_or_removed_branch_record_refuses_the_allow() {
+    for record in [Some("feature/y\n"), None] {
+        let g = Gateway::new().await;
+        let own = Own::start(&g).await;
+        let input = json!({ "command": own.draft_pr(&own.repo, "feature/x") });
+        g.open(bash("pr", &own.session, input, RiskTier::Irreversible));
+        let arguments = g.arguments("a-pr", json!({ "action": "allow" })).await;
+        assert!(arguments["version"].is_string(), "{arguments}");
+
+        let file = own.worktree.path().join(".git/deck-push-branch");
+        match record {
+            Some(branch) => std::fs::write(file, branch).unwrap(),
+            None => std::fs::remove_file(file).unwrap(),
+        }
+        let (is_error, refused) = g.call("answer_attention", arguments).await;
+        assert!(
+            is_error && refused.to_string().contains("窓口からは答えられない"),
+            "{record:?}: {refused}"
+        );
+        assert!(g.is_open("a-pr").await, "{record:?}");
+        assert!(g.permission_answers().is_empty(), "{record:?}");
+    }
 }

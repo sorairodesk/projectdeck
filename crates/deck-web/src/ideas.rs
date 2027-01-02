@@ -411,8 +411,36 @@ pub fn chat_project(idea: &Idea, selected: Option<&str>) -> Option<ProjectId> {
         })
 }
 
+/// 精査の確度のしきい値の欄（#203）を読む。0〜100 の整数だけを受ける。空欄は保存に使わない
+/// （外すときは、専用のボタンを押す）。
+pub fn parse_threshold(raw: &str) -> Result<u8, &'static str> {
+    raw.trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|threshold| *threshold <= 100)
+        .ok_or("しきい値は 0〜100 の整数で入れてください。")
+}
+
+/// 今のしきい値の文。
+pub fn threshold_text(threshold: Option<u8>) -> String {
+    threshold.map_or_else(
+        || "今は未設定です。何も自動で進みません。".to_owned(),
+        |threshold| format!("今のしきい値は {threshold}% です。"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_confidence_threshold_is_a_whole_number_from_0_to_100() {
+        assert_eq!(super::parse_threshold("0"), Ok(0));
+        assert_eq!(super::parse_threshold(" 100 "), Ok(100));
+        for raw in ["", "101", "-1", "80.5", "八十"] {
+            assert!(super::parse_threshold(raw).is_err(), "{raw}");
+        }
+        assert!(super::threshold_text(None).contains("未設定"));
+    }
+
     use deck_api::{IdeaId, IdeaIssue, IssueNumber, Timestamp};
 
     use super::*;

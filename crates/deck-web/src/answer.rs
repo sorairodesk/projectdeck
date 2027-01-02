@@ -18,6 +18,7 @@ use crate::sort::SmallSort;
 pub mod delivery;
 pub mod limits;
 pub mod renotified;
+pub mod suggestion;
 
 /// 1つ選択の肢を押してから送るまで、取り消せる時間（ミリ秒）。
 pub const UNDO_MS: f64 = 4_000.0;
@@ -40,6 +41,8 @@ pub fn answers_in_one_tap(item: &AttentionItem) -> bool {
         && !item.multi_select
         && item.kind != AttentionKind::Permission
         && item.permission.is_none()
+        // Idea の提案（#203）は、確度と根拠を見せて、理由を添えられる欄で答える。
+        && item.suggestion.is_none()
         && item.display.as_ref().is_some_and(|d| d.one_tap)
 }
 

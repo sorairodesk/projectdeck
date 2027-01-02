@@ -261,6 +261,7 @@ pub fn show_returned_card(
     project: &ProjectId,
     show_more: RwSignal<bool>,
     picked: RwSignal<Option<Column>>,
+    done_all: RwSignal<bool>,
 ) {
     let Some(track) = RETURN_TO.take() else {
         return;
@@ -277,6 +278,10 @@ pub fn show_returned_card(
     };
     if matches!(column, Column::Idea | Column::Done) {
         show_more.set(true);
+    }
+    // 戻り先が、今日より前に完了したカードでも出す（#2295）。
+    if column == Column::Done {
+        done_all.set(true);
     }
     picked.set(Some(column));
     let from = current_hash();

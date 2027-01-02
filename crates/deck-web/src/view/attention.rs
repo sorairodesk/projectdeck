@@ -8,6 +8,7 @@
 //! 一覧の続きに、終わって未読・動いている・待機のセッションを並べ、上から順に片付けられるようにする（[`AttentionRest`]、#482）。
 //! 似た判断待ちは組にして並べ、切り替えを入れたときだけ同じ答えを組のほかへも送る（[`forward`]、#270）。
 
+mod bulk;
 mod decision_band;
 mod feedback;
 mod forward;
@@ -172,6 +173,8 @@ pub fn AttentionPage(
                         attention_merge::groups(
                             &e.iter()
                                 .map(|e| &e.item)
+                                // Idea の提案は、専用の欄（[`bulk`]）でまとめる。理由を落とさず、ほかと混ぜない。
+                                .filter(|item| item.suggestion.is_none())
                                 .filter(|item| !excluded.contains(&item.id))
                                 .collect::<Vec<_>>(),
                         )
@@ -180,6 +183,17 @@ pub fn AttentionPage(
             })
         })
     });
+    // Idea の提案（#203）。まとめて判断する欄は、これだけを扱う。
+    let suggestions = memo(move |_| {
+        entries.with(|e| {
+            e.iter()
+                .flatten()
+                .filter(|e| e.item.suggestion.is_some())
+                .map(|e| e.item.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    let bulk = bulk::Bulk::new();
     // 直近に閉じた判断待ち。似た問いへの前の答え（食い違いの注意）に使う。読めなければ出さない。
     let resolved = RwSignal::new(Vec::<AttentionItem>::new());
     let show_resolved = RwSignal::new(false);
@@ -387,6 +401,9 @@ pub fn AttentionPage(
                             };
                             view! { <p>{text}</p> }
                         })}
+                        <Show when=move || bulk.busy() || suggestions.with(|s| !s.is_empty())>
+                            <bulk::SuggestionBulk shared=shared items=suggestions bulk=bulk />
+                        </Show>
                         <MergeCandidates groups=merge entries=entries selected=selected excluded=excluded />
                         <ul class="attention-items" on:focusin=on_row_focus>
                             <For
