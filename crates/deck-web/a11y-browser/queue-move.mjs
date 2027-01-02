@@ -12,7 +12,8 @@
 // カードの描き直し（#3135）も見る：観測の時刻だけが変わっても、カード、ボタン、入力の途中の値が残ること、押せる操作が
 // 変わると確かめは閉じ、断られたわけは次に押すまで残ること、モデルの欄は開き直すと読み直し、失敗しても前の値が残ること。
 //
-// 同じ看板のカードの面に止まっている・待っているわけが出るか（#2219、board-reason.mjs）も、ここから走らせる。
+// 同じ看板のカードの面に止まっている・待っているわけが出るか（#2219、board-reason.mjs）と、完了の列の
+// 「今日／すべて」（#2295、done-column.mjs）も、ここから走らせる。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -21,6 +22,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { reasonChecks } from "./board-reason.mjs";
+import { doneChecks } from "./done-column.mjs";
 import { serve } from "./run.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -164,6 +166,7 @@ async function main() {
 
   const checks = {
     ...reasonChecks(browser, base, SHOTS),
+    ...doneChecks(browser, base, SHOTS),
     async "確かめてから外し、外すと「キューに入れる」に戻る"() {
       for (const [mobile, theme] of [[false, "dark"], [false, "light"], [true, "dark"], [true, "light"]]) {
         const what = `${mobile ? "mobile" : "desktop"}-${theme}`;

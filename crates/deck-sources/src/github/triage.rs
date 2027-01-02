@@ -6,7 +6,10 @@
 
 use std::collections::HashMap;
 
-use deck_api::{IdeaHold, IdeaMarker, IdeaReview, IdeaTriage, Timestamp, idea_comment_text};
+use deck_api::{
+    IdeaHold, IdeaMarker, IdeaReview, IdeaTriage, Timestamp, idea_comment_text,
+    idea_review_confidence,
+};
 use serde::Deserialize;
 
 use super::{GraphQl, Login};
@@ -112,7 +115,7 @@ pub(super) fn read(
                     by,
                     at,
                     url: comment.url.clone(),
-                    confidence: None,
+                    confidence: idea_review_confidence(&comment.body),
                 });
             }
             Some(IdeaMarker::Hold { until }) => {
@@ -173,6 +176,41 @@ mod tests {
         let comments = comments(response);
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[&3].len(), 1);
+    }
+
+    /// 確度は、精査の目印と同じく Deck の名義のコメントからだけ読む。
+    #[test]
+    fn the_confidence_is_read_only_from_the_viewers_review() {
+        let scored = |author, confidence, time| {
+            let body = deck_api::idea_review_comment_scored(
+                IdeaRecommendation::Adopt,
+                "dot",
+                confidence,
+                "根拠",
+            );
+            comment(author, &body, time)
+        };
+        let read_confidence = |comments: &[Comment]| {
+            let review = read(comments, "deck", None).unwrap().review.unwrap();
+            (review.confidence, review.text_markdown)
+        };
+        let mine = scored("deck", 60, "2026-12-01T00:00:00Z");
+        let outsider = scored("someone", 100, "2026-12-02T00:00:00Z");
+        assert_eq!(
+            read_confidence(&[mine, outsider]),
+            (Some(60), "根拠".to_string())
+        );
+        // 確度のない書き直しは「確度なし」で、前の確度を引き継がない。
+        let mine = scored("deck", 60, "2026-12-01T00:00:00Z");
+        let unscored = comment(
+            "deck",
+            "<!-- deck-idea-review: adopt by=muse -->\n\n根拠",
+            "2026-12-03T00:00:00Z",
+        );
+        assert_eq!(
+            read_confidence(&[mine, unscored]),
+            (None, "根拠".to_string())
+        );
     }
 
     #[test]

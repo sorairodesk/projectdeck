@@ -1,4 +1,4 @@
-//! Idea の一括の判定の確度による振り分け（#203）。企画ごとのしきい値（[`deck_api::IdeaConfidenceSetting`]）と
+//! Idea の確度による振り分け（#203）。企画ごとのしきい値（[`deck_api::IdeaConfidenceSetting`]）と
 //! 比べて、確度が届いた Idea には「精査済み」の印（[`CardIdea::vetted`]）を付け、届かない Idea は提案
 //! （[`AttentionItem::suggestion`]）を付けた判断待ちにする。
 //!
@@ -6,9 +6,12 @@
 //! までで、採用（Idea から Todo へ）・作業の開始・承認・予算の判断には使わない。この印を読んで何かを
 //! 実行する処理を足すときは、確度ではなく利用者の判断を根拠にする。
 //!
-//! - **自動で進めない：** しきい値を保存していない企画、確度のない判定、要相談、判定のあとで題や Issue が
-//!   動いた Idea、利用者が決めた Idea（採用・保留・見送り、前の提案への答え）、外の人の Issue。
-//! - **精査済みの印は保存しない。** 看板を作るたびに、判定としきい値から計算する。
+//! - **材料は Idea ごとに1つ：** いちばん新しい精査（Issue のコメント）に確度があればその精査、なければ
+//!   一括の判定。2つの確度は比べも混ぜもしない。提案も1つの材料から作るので、二重に積まない。
+//! - **自動で進めない：** しきい値を保存していない企画、確度のない材料、答えていない要相談、判定のあとで
+//!   題や Issue が動いた Idea（一括の判定だけ）、利用者が決めた Idea（採用・保留・見送り、前の提案への
+//!   答え）、外の人の Issue。
+//! - **精査済みの印は保存しない。** 看板を作るたびに、材料としきい値から計算する。
 //! - **提案は作業もセッションも付けない。** 付けないと、開いた判断待ちの企画ごとの上限（10件で自動の開始が
 //!   止まる）の数に入らない。代わりに、開いておく提案は企画ごとに [`SUGGESTION_CAP`] 件までにする。
 //! - **置き場：** `<data_dir>/idea-confidence.json`。しきい値と、提案への利用者の答え。
@@ -19,10 +22,12 @@ use std::path::PathBuf;
 use deck_api::*;
 use deck_store::StoredState;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::attention_stale::unneeded;
 use super::dot_writes::same_repo;
-use super::idea_judgments::IdeaStanding;
+use super::idea_judgments::{IdeaStanding, idea_heading};
+use super::tracks::{WorkIndex, newest_review};
 use super::{Inner, Service, internal, invalid, lock, not_found};
 
 /// 保存するファイルの名前（データのフォルダの中）。
@@ -41,7 +46,7 @@ const OPTIONS: [&str; 2] = ["精査済みにする", "精査済みにしない"]
 struct Decision {
     /// 「精査済みにする」を選んだ。
     approved: bool,
-    /// 答えたときの判定の指紋。中身が変われば、精査済みの印は外れる。
+    /// 答えたときの材料（判定か精査）の指紋。中身が変われば、精査済みの印は外れる。
     fingerprint: String,
 }
 
@@ -56,7 +61,12 @@ struct File {
     decisions: BTreeMap<String, Decision>,
 }
 
+/// Track ごとの、確度のある精査の指紋。
+type Reviews = BTreeMap<String, String>;
+
 pub(super) struct IdeaConfidence {
+    /// 企画ごとの、前に振り分けたときの精査。覚えるだけで保存しない（起動のあとに1回そろえ直す）。
+    sorted_reviews: BTreeMap<String, Reviews>,
     path: PathBuf,
     kept: File,
     /// 読めなかった理由。あれば書き込みを断り、何も自動で進めない。
@@ -83,7 +93,12 @@ impl IdeaConfidence {
                 path.display()
             );
         }
-        Self { path, kept, broken }
+        Self {
+            sorted_reviews: BTreeMap::new(),
+            path,
+            kept,
+            broken,
+        }
     }
 
     fn readable(&self) -> Result<(), ApiError> {
@@ -152,15 +167,83 @@ fn recommendation(verdict: IdeaVerdict) -> Option<IdeaRecommendation> {
     }
 }
 
+/// 1つの Idea を振り分ける材料。
+struct Basis {
+    track: TrackId,
+    number: u32,
+    title: String,
+    sort_key: String,
+    /// 精査なら真、一括の判定なら偽。
+    reviewed: bool,
+    /// 要相談には勧めがない。
+    recommend: Option<IdeaRecommendation>,
+    confidence: Option<u8>,
+    rationale: String,
+    fingerprint: String,
+    /// 今は自動で進めず、提案も積まない。
+    waiting: bool,
+}
+
+fn judged_basis(standing: &IdeaStanding) -> Basis {
+    let recommend = recommendation(standing.verdict);
+    Basis {
+        track: standing.track.clone(),
+        number: standing.number,
+        title: standing.title.clone(),
+        sort_key: standing.sort_key.clone(),
+        reviewed: false,
+        recommend,
+        confidence: standing.confidence,
+        rationale: standing.reason.clone(),
+        fingerprint: standing.fingerprint.clone(),
+        waiting: standing.moved || standing.answered || recommend.is_none(),
+    }
+}
+
+/// 確度のある精査が材料なら、それを返す。確度のない精査は材料にしない。
+fn reviewed_basis(
+    track: &Track,
+    state: &StoredState,
+    works: &WorkIndex<'_>,
+    standing: Option<&IdeaStanding>,
+) -> Option<Basis> {
+    let review = newest_review(track, works)?;
+    let confidence = review.confidence.filter(|c| *c <= 100)?;
+    let (number, title, sort_key) = idea_heading(track, state)?;
+    let material = serde_json::to_string(&(
+        &review.url,
+        review.recommend,
+        confidence,
+        &review.text_markdown,
+    ))
+    .unwrap_or_default();
+    Some(Basis {
+        track: track.id.clone(),
+        number,
+        title,
+        sort_key,
+        reviewed: true,
+        recommend: Some(review.recommend),
+        confidence: Some(confidence),
+        rationale: review.text_markdown.clone(),
+        fingerprint: Sha256::digest(material.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        // 要相談の問いが開いている間は、重ねて聞かない。
+        waiting: standing.is_some_and(|s| s.verdict == IdeaVerdict::Ask && !s.answered),
+    })
+}
+
 /// 精査済みの印を付けるか。確度がないときと、読めないときは付けない。
-fn is_vetted(file: &File, project: &ProjectId, standing: &IdeaStanding) -> bool {
-    if standing.moved || standing.answered || recommendation(standing.verdict).is_none() {
+fn is_vetted(file: &File, project: &ProjectId, basis: &Basis) -> bool {
+    if basis.waiting {
         return false;
     }
-    if let Some(decision) = file.decisions.get(&standing.track.0) {
-        return decision.approved && decision.fingerprint == standing.fingerprint;
+    if let Some(decision) = file.decisions.get(&basis.track.0) {
+        return decision.approved && decision.fingerprint == basis.fingerprint;
     }
-    match (file.thresholds.get(&project.0), standing.confidence) {
+    match (file.thresholds.get(&project.0), basis.confidence) {
         (Some(threshold), Some(confidence)) => confidence >= *threshold,
         _ => false,
     }
@@ -170,20 +253,20 @@ fn is_vetted(file: &File, project: &ProjectId, standing: &IdeaStanding) -> bool 
 fn wanted_suggestion(
     file: &File,
     project: &ProjectId,
-    standing: &IdeaStanding,
+    basis: &Basis,
 ) -> Option<(IdeaSuggestion, u8)> {
     let threshold = *file.thresholds.get(&project.0)?;
-    let confidence = standing.confidence.filter(|c| *c < threshold)?;
-    if standing.moved || standing.answered || file.decisions.contains_key(&standing.track.0) {
+    let confidence = basis.confidence.filter(|c| *c < threshold)?;
+    if basis.waiting || file.decisions.contains_key(&basis.track.0) {
         return None;
     }
     Some((
         IdeaSuggestion {
-            track: standing.track.clone(),
+            track: basis.track.clone(),
             confidence,
-            recommend: recommendation(standing.verdict)?,
+            recommend: basis.recommend?,
             // 判断待ちを出すときの伏字は根拠の欄を見ないので、残す前に伏せる。
-            rationale_markdown: crate::redact::redacted(&standing.reason),
+            rationale_markdown: crate::redact::redacted(&basis.rationale),
         },
         threshold,
     ))
@@ -193,7 +276,7 @@ fn suggestion_item(
     id: AttentionId,
     suggestion: IdeaSuggestion,
     threshold: u8,
-    standing: &IdeaStanding,
+    basis: &Basis,
     replaces: Option<AttentionId>,
     now: Timestamp,
 ) -> AttentionItem {
@@ -202,9 +285,12 @@ fn suggestion_item(
         kind: AttentionKind::Decision,
         status: AttentionStatus::Open,
         ask: format!(
-            "Idea #{} {}：判定の確度は {}%（企画のしきい値は {threshold}%）です。精査済みにしますか。\
+            "Idea #{} {}：{}の確度は {}%（企画のしきい値は {threshold}%）です。精査済みにしますか。\
              採用はしません。",
-            standing.number, standing.title, suggestion.confidence
+            basis.number,
+            basis.title,
+            if basis.reviewed { "精査" } else { "判定" },
+            suggestion.confidence
         ),
         options: OPTIONS.map(String::from).to_vec(),
         multi_select: false,
@@ -284,19 +370,84 @@ impl Service {
 
     /// 看板で精査済みの印を付ける Track。
     pub(super) fn vetted_ideas(&self, state: &StoredState) -> HashSet<TrackId> {
-        let standings = self.idea_standings(state);
+        let bases = self.idea_bases(state);
         let confidence = lock(&self.idea_confidence);
-        standings
+        state
+            .tracks
             .iter()
-            .filter(|standing| {
-                state.tracks.iter().any(|track| {
-                    track.id == standing.track
+            .filter(|track| {
+                bases.iter().any(|basis| {
+                    basis.track == track.id
                         && undecided(state, track)
-                        && is_vetted(&confidence.kept, &track.project, standing)
+                        && is_vetted(&confidence.kept, &track.project, basis)
                 })
             })
-            .map(|standing| standing.track.clone())
+            .map(|track| track.id.clone())
             .collect()
+    }
+
+    /// Idea の列の Track ごとの材料。確度のある精査を、一括の判定より先にする。
+    fn idea_bases(&self, state: &StoredState) -> Vec<Basis> {
+        let standings = self.idea_standings(state);
+        let works = WorkIndex::of(&state.works);
+        state
+            .tracks
+            .iter()
+            .filter(|track| track.column == Column::Idea && track.archived_at.is_none())
+            .filter_map(|track| {
+                let standing = standings.iter().find(|s| s.track == track.id);
+                reviewed_basis(track, state, &works, standing)
+                    .or_else(|| standing.map(judged_basis))
+            })
+            .collect()
+    }
+
+    /// 作業を取り直したあとに、確度のある精査が変わった企画の提案をそろえる。同じ精査を読み直しただけ
+    /// なら何もしない。
+    pub(super) fn sort_ideas_by_new_reviews(&self) {
+        if lock(&self.idea_confidence).kept.thresholds.is_empty() {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        let Ok(state) = inner.store.state() else {
+            return;
+        };
+        let bases = self.idea_bases(&state);
+        let changed: Vec<(ProjectId, Reviews)> = {
+            let confidence = lock(&self.idea_confidence);
+            confidence
+                .kept
+                .thresholds
+                .keys()
+                .filter_map(|project| {
+                    let reviews: Reviews = state
+                        .tracks
+                        .iter()
+                        .filter(|t| &t.project.0 == project && undecided(&state, t))
+                        .filter_map(|t| {
+                            let basis = bases.iter().find(|b| b.track == t.id && b.reviewed)?;
+                            Some((t.id.0.clone(), basis.fingerprint.clone()))
+                        })
+                        .collect();
+                    let sorted = confidence.sorted_reviews.get(project);
+                    (sorted.cloned().unwrap_or_default() != reviews)
+                        .then(|| (ProjectId(project.clone()), reviews))
+                })
+                .collect()
+        };
+        for (project, reviews) in changed {
+            match self.sort_ideas_locked(&mut inner, &project) {
+                Ok(()) => {
+                    lock(&self.idea_confidence)
+                        .sorted_reviews
+                        .insert(project.0, reviews);
+                }
+                Err(error) => eprintln!(
+                    "deck-service: 精査の確度の提案をそろえられない: {}",
+                    error.message
+                ),
+            }
+        }
     }
 
     /// 判定やしきい値が変わったあとに、企画の提案をそろえて、看板を取り直させる。失敗は記録だけにする
@@ -315,7 +466,7 @@ impl Service {
     fn sort_ideas_locked(&self, inner: &mut Inner, project: &ProjectId) -> Result<(), ApiError> {
         let now = self.clock.now();
         let state = inner.store.state()?;
-        let standings = self.idea_standings(&state);
+        let bases = self.idea_bases(&state);
         let file = {
             let confidence = lock(&self.idea_confidence);
             confidence.readable()?;
@@ -334,14 +485,14 @@ impl Service {
 
         let mut kept = HashSet::new();
         let mut waiting = Vec::new();
-        for standing in &standings {
-            let Some(track) = tracks().find(|t| t.id == standing.track) else {
+        for basis in &bases {
+            let Some(track) = tracks().find(|t| t.id == basis.track) else {
                 continue;
             };
             if !undecided(&state, track) {
                 continue;
             }
-            let Some((suggestion, threshold)) = wanted_suggestion(&file, project, standing) else {
+            let Some((suggestion, threshold)) = wanted_suggestion(&file, project, basis) else {
                 continue;
             };
             let old = open
@@ -351,33 +502,33 @@ impl Service {
                 Some(item) if item.suggestion.as_ref() == Some(&suggestion) => {
                     kept.insert(item.id.clone());
                 }
-                _ => waiting.push((suggestion, threshold, standing, old.map(|i| i.id.clone()))),
+                _ => waiting.push((suggestion, threshold, basis, old.map(|i| i.id.clone()))),
             }
         }
 
         let mut events: Vec<DeckEvent> = open
             .iter()
             .filter(|item| !kept.contains(&item.id))
-            .map(|item| unneeded(&item.id, "判定かしきい値が変わった", now))
+            .map(|item| unneeded(&item.id, "精査・判定かしきい値が変わった", now))
             .collect();
         // 出し直すものを先にして、空いた分を看板の順に積む。
-        waiting.sort_by_key(|(_, _, standing, old)| (old.is_none(), standing.sort_key.clone()));
+        waiting.sort_by_key(|(_, _, basis, old)| (old.is_none(), basis.sort_key.clone()));
         let room = SUGGESTION_CAP.saturating_sub(kept.len());
-        for (suggestion, threshold, standing, replaces) in waiting.into_iter().take(room) {
+        for (suggestion, threshold, basis, replaces) in waiting.into_iter().take(room) {
             let mut at = now.unix_secs();
             let id = loop {
-                let id = AttentionId(format!("{SUGGESTION_PREFIX}{}:{at}", standing.track.0));
+                let id = AttentionId(format!("{SUGGESTION_PREFIX}{}:{at}", basis.track.0));
                 if inner.store.attention(&id).is_err() {
                     break id;
                 }
                 at += 1;
             };
             events.push(DeckEvent::AttentionOpened(suggestion_item(
-                id, suggestion, threshold, standing, replaces, now,
+                id, suggestion, threshold, basis, replaces, now,
             )));
         }
         // 精査済みの印は出来事で届かないので、企画の Track を1つ記録し直して、画面に看板を取り直させる。
-        if let Some(track) = tracks().find(|t| standings.iter().any(|s| s.track == t.id)) {
+        if let Some(track) = tracks().find(|t| bases.iter().any(|b| b.track == t.id)) {
             events.push(DeckEvent::TrackUpdated(track.clone()));
         }
         self.record_all(inner, now, events)?;
@@ -391,7 +542,13 @@ impl Service {
         answer: &AttentionAnswer,
     ) -> Result<(), ApiError> {
         let approved = matches!(answer, AttentionAnswer::Choice(choice) if choice.indexes == [0]);
-        let fingerprint = self.idea_fingerprint(&suggestion.track).unwrap_or_default();
+        let state = lock(&self.inner).store.state()?;
+        let fingerprint = self
+            .idea_bases(&state)
+            .into_iter()
+            .find(|basis| basis.track == suggestion.track)
+            .map(|basis| basis.fingerprint)
+            .unwrap_or_default();
         let mut confidence = lock(&self.idea_confidence);
         let mut next = confidence.kept.clone();
         next.decisions.insert(

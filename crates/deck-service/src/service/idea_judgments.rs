@@ -318,12 +318,6 @@ impl Service {
             .collect()
     }
 
-    /// 残した判定の指紋。
-    pub(super) fn idea_fingerprint(&self, track: &TrackId) -> Option<String> {
-        let judgments = lock(&self.idea_judgments);
-        judgments.record(track).map(|r| r.fingerprint.clone())
-    }
-
     /// 判定を裏で始める（`POST /v2/idea-judgments`）。もう進んでいれば断る。
     pub fn start_idea_judgment(
         self: &Arc<Self>,
@@ -809,6 +803,11 @@ fn target(track: &Track, state: &StoredState) -> Option<Target> {
         labels,
         issue_updated_at,
     })
+}
+
+/// 判定していない Idea を、提案に出すときの番号・題・並び。Issue のない Track は `None`。
+pub(super) fn idea_heading(track: &Track, state: &StoredState) -> Option<(u32, String, String)> {
+    target(track, state).map(|t| (t.issue.number().0, t.title, t.sort_key))
 }
 
 /// 題と材料の全部（切る前）の指紋。ラベルは判定に効きにくいので入れない。`comments` が偽なら、コメントも
