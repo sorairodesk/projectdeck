@@ -302,10 +302,11 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
     transform: translate(var(--space-5), calc(var(--space-3) * -1));
   }
 }
-/* 下のタブでは、記号の右上に重ねる。タブの左と名前は一覧へ行く */
+/* 下のタブでは、記号の右上に重ねる。タブの左と名前は一覧へ行く。印の高さは 24px にして、印の下に残るタブ（高さ
+   約50px）にも 24px 以上の押せる範囲を残す（WCAG 2.2 の target-size） */
 @media (max-width: 759px) {
   .tab-cell > .tab-item { width: 100%; }
-  .tab-cell .nav-jump { left: calc(50% - var(--space-3)); padding-left: var(--space-3); place-items: start; min-width: 0; height: calc(var(--size-touch) * 0.6); }
+  .tab-cell .nav-jump { left: calc(50% - var(--space-3)); padding-left: var(--space-3); place-items: start; min-width: 0; height: var(--size-icon-sm); }
   .tab-cell .nav-jump .tab-count { position: static; }
 }
 
