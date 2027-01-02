@@ -647,7 +647,7 @@ impl Service {
                 }
                 Measure::WeekCost(limit) => {
                     let ledger = week.get_or_insert_with(|| {
-                        self.cost_ledger(CostLedgerQuery {
+                        self.work_cost_ledger(CostLedgerQuery {
                             since: None,
                             until: None,
                         })

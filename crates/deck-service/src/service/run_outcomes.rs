@@ -57,6 +57,7 @@ use deck_store::{DeckStore, StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::costs::micro_usd;
+use super::costs::run_cost;
 use super::restart_record::ended_by_restart;
 use super::tracks::track_session_ids;
 use super::{Service, lock};
@@ -253,6 +254,8 @@ pub(crate) struct RunOutcomes {
     /// 作業セッションがなく行を書かずに決着した Track。メモリだけに持つ（Done のまま書き換えるたびに
     /// 決着を調べ直さないため）。再起動のあとは、最初の更新で1回だけ調べ直す。
     quiet: HashSet<TrackId>,
+    /// 看板のカードに出す費用の累計の覚え（[`run_cost`]）。
+    pub(super) run_costs: run_cost::RunCostMemo,
 }
 
 impl RunOutcomes {
