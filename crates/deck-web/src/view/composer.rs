@@ -242,8 +242,19 @@ impl Draft {
     }
 
     /// 欄の文を `done` に入れ替え、焦点を欄に置く（技能の一覧で選んだ文。#2431）。送りはしない。
+    ///
+    /// [`Draft::insert`] と違い、欄の値とカーソルはこの場で決める（次の描画を待ってカーソルを置くと、
+    /// その前に打った文字より手前へ戻り、文字の順が入れ替わる）。欄が片付いていたら何もせず `false`。
     pub fn complete(self, done: Inserted) -> bool {
-        self.edit(false, true, |_, _| done)
+        let Some(area) = self.area() else {
+            return false;
+        };
+        let caret = composer::utf16_index(&done.text, done.caret);
+        area.set_value(&done.text);
+        let _ = area.focus();
+        let _ = area.set_selection_range(caret, caret);
+        self.text.try_set(done.text);
+        true
     }
 
     /// 書く欄へ焦点を戻す（押したボタンへ焦点が移ってしまうブラウザで、押す前に欄にあったとき）。
