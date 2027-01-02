@@ -3,7 +3,7 @@
 // cards.rs の試験で見る。
 //
 // 見ること（幅 1280px と 390px）：既定では今日の完了だけが出て件数も合うこと、「すべて」にして戻すのを2回くり返せる
-// こと、キーボードでも切り替えられて焦点が残り、今どちらかが aria-pressed で分かること、開き直すと「今日」に戻ること、
+// こと、相談のスレッドから戻る先が前に完了したカードなら「すべて」で出すこと、キーボードでも切り替えられて焦点が残り、今どちらかが aria-pressed で分かること、開き直すと「今日」に戻ること、
 // 今日の完了が0件なら文が出ること、横にはみ出さないこと、axe の違反がないこと。写真は queue-move/ に残す。
 
 import assert from "node:assert/strict";
@@ -18,6 +18,8 @@ const OLD = "前に終わった作業";
 const UNKNOWN = "いつ終わったか分からない作業";
 const NONE_TODAY = "今日完了した Track はありません。前に完了した分は「すべて」で見られます。";
 const EMPTY = "完了した Track はまだありません。";
+
+const daysBefore = (days) => new Date(Date.now() - days * 86_400_000).toISOString().replace(/\.\d+Z$/, "Z");
 
 export function doneChecks(browser, base, shots) {
   /// 看板を開き、完了の列を出す。`done` は、完了の Track の題と、Done に入ったのが何日前か（`null` は時刻なし）。
@@ -34,6 +36,8 @@ export function doneChecks(browser, base, shots) {
     page.setDefaultTimeout(30_000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(String(error)));
+    // `finished` に Track の ID を入れると、次に取り直したとき、その Track は3日前に完了したことになる。
+    const now = { finished: null };
     await page.route(/\/v2\/state(\?|$)/, async (route) => {
       const response = await route.fetch();
       const snapshot = await response.json();
@@ -44,12 +48,26 @@ export function doneChecks(browser, base, shots) {
         card.track.id = `done-check-${index}`;
         card.track.title = title;
         card.track.column = "done";
-        card.done_at = daysAgo === null ? undefined : new Date(Date.now() - daysAgo * 86_400_000).toISOString().replace(/\.\d+Z$/, "Z");
+        card.done_at = daysAgo === null ? undefined : daysBefore(daysAgo);
         snapshot.tracks.push(card);
       });
+      const finished = snapshot.tracks.find(({ track }) => track.id === now.finished);
+      if (finished) {
+        finished.track.column = "done";
+        finished.done_at = daysBefore(3);
+      }
       await route.fulfill({ response, json: snapshot });
     });
-    const at = { page, errors, mobile };
+    // 取り直しの合図を入れられるように、出来事の流れを覚える。
+    await page.addInitScript(() => {
+      window.EventSource = class extends window.EventSource {
+        constructor(...args) {
+          super(...args);
+          window.deckStream = this;
+        }
+      };
+    });
+    const at = { page, errors, mobile, now };
     at.column = page.locator('[data-ui="column"][data-ui-key="done"]');
     at.count = at.column.locator(".column-count");
     at.group = at.column.getByRole("group", { name: "完了の列に出す範囲" });
@@ -130,6 +148,28 @@ export function doneChecks(browser, base, shots) {
         await at.shows(name, titles);
         assert.ok(await at.choice(name).evaluate((el) => el === document.activeElement), "焦点が消えた");
       }
+      assert.deepEqual(at.errors, []);
+    },
+    async "相談のスレッドから戻る先が前に完了したカードなら、「すべて」にして出す"() {
+      const at = await open();
+      const idea = at.page.locator('[data-ui="column"][data-ui-key="idea"] [data-ui="work-card"]').first();
+      const id = await idea.getAttribute("data-ui-key");
+      await idea.hover();
+      await idea.locator('[data-ui="idea-consult"]').click();
+      await at.page.locator('[data-ui="idea-consult-back"]').waitFor();
+      // スレッドを見ている間に、その Track が完了していたことになる。
+      at.now.finished = id;
+      await at.page.waitForFunction(() => window.deckStream?.readyState === EventSource.OPEN);
+      await at.page.evaluate(() => {
+        const event = { kind: "gap", data: { since: 0, reason: "検査" } };
+        window.deckStream.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ rev: 1_000_000, at: new Date().toISOString(), event }) }));
+      });
+      await at.page.locator('[data-ui="idea-consult-state"]', { hasText: /^Done$/ }).waitFor();
+      await at.page.locator('[data-ui="idea-consult-back"]').click();
+      await at.group.getByRole("button", { name: "すべて", exact: true, pressed: true }).waitFor();
+      const card = at.column.locator(`[data-ui="work-card"][data-ui-key="${id}"]`);
+      await card.waitFor();
+      await at.page.waitForFunction((key) => document.activeElement?.closest('[data-ui="work-card"]')?.dataset.uiKey === key, id);
       assert.deepEqual(at.errors, []);
     },
     async "今日の完了が0件なら文を出し、「すべて」で前の分が見られる"() {
