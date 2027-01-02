@@ -35,18 +35,21 @@ use std::collections::HashSet;
 
 use deck_api::{
     AllowAnswer, AttentionAnswer, AttentionId, AttentionItem, AttentionKind, ChoiceAnswer,
-    DenyAnswer, DismissAnswer, PermissionRequest, StateSnapshot, TextAnswer,
+    DenyAnswer, DismissAnswer, IdeaSuggestion, PermissionRequest, StateSnapshot, TextAnswer,
 };
 use leptos::prelude::*;
 
 use crate::answer::delivery::{self, Sends, Sent};
+use crate::answer::suggestion;
 use crate::answer::{
     self, Dropped, FreshAsks, Hold, Holds, LateAllows, Notice, Outcome, SentAnswer,
 };
 use crate::sync::Shared;
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
 use crate::view::explained::{self, ExplainedGate};
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::load::paced;
+use crate::view::markdown::markdown_view;
 use crate::view::small::{For, Memo, change_fn, click_fn, effect, follow, memo, spawn_local};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{browser, client};
@@ -761,6 +764,15 @@ pub fn AnswerPanel(
             view! { <PermissionAnswer item=item.clone() request=request.clone() sending=sending /> }
                 .into_any()
         }
+        _ if item.suggestion.is_some() => item.suggestion.clone().map_or_else(
+            || ().into_any(),
+            |found| {
+                let item = item.clone();
+                // 判断待ちの画面は最初に読む分なので、提案の欄は分けた WASM から読む（#520）。
+                Part::new("提案の欄")
+                    .show(move || suggestion_part(item.clone(), found.clone(), sending))
+            },
+        ),
         // 正式パック（#246）の対象なら、提示版を描いて提示版の ID で答える欄にする。対象外は従来の欄。
         _ if ungated || crate::answer::shows_live_question(&item) => {
             view! { <ReplyAnswer item=item.clone() sending=sending /> }.into_any()
@@ -1056,6 +1068,60 @@ fn PermissionAnswer(
             })}
         </div>
     }
+}
+
+split_fn! {
+    fn suggestion_part(item: AttentionItem, found: IdeaSuggestion, sending: Sending) -> AnyView {
+        suggestion_view(&item, found, sending)
+    }
+}
+
+/// Idea の提案（#203）。確度・勧め・根拠を出し、理由を添えて「精査済みにする／しない」で答える。
+fn suggestion_view(item: &AttentionItem, found: IdeaSuggestion, sending: Sending) -> AnyView {
+    let reason = RwSignal::new(String::new());
+    let buttons = (0_u32..)
+        .zip(item.options.clone())
+        .map(|(index, label)| {
+            view! {
+                <button
+                    type="button"
+                    disabled=move || sending.locked()
+                    on:click=click_fn(move |_| {
+                        sending.send(suggestion::answer(index, &reason.get_untracked()))
+                    })
+                >
+                    {label}
+                </button>
+            }
+        })
+        .collect_view();
+    let head = format!(
+        "確度 {}%・勧め：{}",
+        found.confidence,
+        suggestion::recommend_label(found.recommend)
+    );
+    view! {
+        <div class="answer-suggestion" data-ui="answer-suggestion">
+            <p><span class="chip">{head}</span></p>
+            <p class="weak">{suggestion::NOTE}</p>
+            <details class="fold" open=true>
+                <summary>"根拠"</summary>
+                <div class="attention-ask-md">{markdown_view(&found.rationale_markdown)}</div>
+            </details>
+            <textarea
+                class="draft-text"
+                rows="2"
+                placeholder="選んだ理由（任意）"
+                aria-label="選んだ理由"
+                prop:value=move || reason.get()
+                on:input=change_fn(move |ev| {
+                    reason.try_set(event_target_value(&ev));
+                })
+            ></textarea>
+            <div class="actions">{buttons}</div>
+        </div>
+    }
+    .into_any()
 }
 
 /// 権限の確認でない判断待ち。選択肢、文章、取り下げで答える。

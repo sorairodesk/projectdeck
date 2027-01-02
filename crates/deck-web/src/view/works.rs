@@ -941,9 +941,9 @@ fn TrackCardView(
                     })}
                     // Idea の精査（AI の意見）と、利用者が置いた保留（#163）。
                     {idea.map(|idea| view! {
-                        {idea.review.map(|(label, class)| view! {
-                            <span class=class data-ui="idea-review" title="AI の精査の勧め。本文は Issue のコメントにある">{label}</span>
-                        })}
+                        {idea.chips().into_iter().map(|(ui, class, label)| view! {
+                            <span class=class data-ui=ui title="AI の精査の目安。確度は自己申告で、本文は Issue のコメントにある">{label}</span>
+                        }).collect_view()}
                         {idea.held_until.map(|until| {
                             let day = time::local_date(until);
                             let this_year = time::local_date(now()).year;

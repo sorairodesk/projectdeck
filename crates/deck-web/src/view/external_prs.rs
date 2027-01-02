@@ -10,6 +10,7 @@ use wasm_bindgen::JsCast as _;
 use crate::client;
 use crate::external_prs::{self as logic, Row};
 use crate::sync::Shared;
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::load::load;
 use crate::view::minute;
 use crate::view::small::{click_fn, follow, memo, spawn_local};
@@ -110,6 +111,21 @@ fn refocus(key: &str, inside: &str) {
 /// 出さない。
 #[component]
 pub fn ExternalPrBand(shared: Shared, project: ProjectId) -> impl IntoView {
+    Part::new("外部 PR の帯")
+        .loading(|| ())
+        .show(move || external_pr_band(shared, project.clone()))
+}
+
+split_fn! {
+    /// 外部 PR があるときにだけ使うので、WASM を分けるビルドでは別の WASM から読む（#520）。看板の WASM を
+    /// 大きくしない。
+    fn external_pr_band(shared: Shared, project: ProjectId) -> AnyView {
+        view! { <LoadedBand shared=shared project=project /> }.into_any()
+    }
+}
+
+#[component]
+fn LoadedBand(shared: Shared, project: ProjectId) -> impl IntoView {
     let band = Band {
         project: StoredValue::new(project),
         retry: StoredValue::new(client::new_key().0),

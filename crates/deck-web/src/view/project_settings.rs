@@ -2,7 +2,7 @@
 //! AI を動かす PC とデータの PC、Claude のアカウント（#646）、dot の書き込みの承認、判断待ちの上限
 //! （#272）、予定（#843）、mod の設定、画面から足した企画を外すところ（#419）を置く。
 
-use deck_api::ProjectId;
+use deck_api::{IdempotencyKey, ProjectId, SetIdeaConfidenceSettingRequest};
 use leptos::prelude::*;
 
 use crate::answer::limits;
@@ -10,6 +10,7 @@ use crate::cards;
 use crate::claude_accounts::{self as accounts, Pick as AccountPick};
 use crate::client;
 use crate::deck;
+use crate::ideas;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::add_project::{AddProjectHint, RemoveProjectPanel};
@@ -70,7 +71,7 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                 </PageHead>
                 // 保存の作法を先に書く（#360）。選ぶ欄はすぐ保存し、予定と mod の設定だけはボタンで保存する。
                 <p class="hint">
-                    "この画面の項目は、選ぶとすぐ保存され「保存しました」と出ます。予定と mod の設定だけは、書き終えてから保存のボタンで保存します。"
+                    "この画面の項目は、選ぶとすぐ保存され「保存しました」と出ます。予定・mod の設定・精査の確度のしきい値は、書き終えてから保存のボタンで保存します。"
                 </p>
                 <ActivePanel shared=shared project=project.get_value() />
                 <IconPanel project=project.get_value() has_icon=has_icon />
@@ -79,6 +80,7 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                 <ClaudeAccountPanel project=project.get_value() />
                 <DotApprovalPanel shared=shared project=project.get_value() />
                 <AttentionLimitPanel project=project.get_value() />
+                <IdeaConfidencePanel project=project.get_value() />
                 <SchedulesPanel shared=shared project=project.get_value() />
                 <ModSettings project=project.get_value() pick=pick />
                 <AddProjectHint />
@@ -362,6 +364,124 @@ fn AttentionLimitPanel(project: ProjectId) -> impl IntoView {
             })}
             {move || saved.get().then(|| view! { <p class="hint" role="status">"保存しました"</p> })}
             {move || limits.error.get().or_else(|| error.get()).map(|message| view! {
+                <p class="notice notice-error" role="alert">{message}</p>
+            })}
+        </details>
+    }
+}
+
+/// 精査の確度のしきい値（#203）。既定は未設定で、未設定なら何も自動で進まない。
+#[component]
+fn IdeaConfidencePanel(project: ProjectId) -> impl IntoView {
+    let settings = load(client::fetch_idea_confidence_settings);
+    let project = StoredValue::new(project);
+    // 今のしきい値。取れるまでは `None`（未設定は `Some(None)`）。
+    let current = memo(move |_| {
+        settings.data.with(|list| {
+            list.as_ref().map(|list| {
+                let mine = list
+                    .settings
+                    .iter()
+                    .find(|s| s.project == project.get_value());
+                mine.and_then(|s| s.threshold)
+            })
+        })
+    });
+    // 打ちかけの値。打っていなければ今の値を出す。
+    let draft = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let saved = RwSignal::new(false);
+    // 失敗した保存を押し直すときは、同じ鍵で送る（届いていたら、二重に保存されない）。
+    let sent = StoredValue::new(None::<(Option<u8>, IdempotencyKey)>);
+    let save = move |threshold: Option<u8>| {
+        if busy.get_untracked() {
+            return;
+        }
+        let key = match sent.get_value() {
+            Some((value, key)) if value == threshold => key,
+            _ => client::new_key(),
+        };
+        sent.set_value(Some((threshold, key.clone())));
+        busy.set(true);
+        error.set(None);
+        saved.set(false);
+        let request = SetIdeaConfidenceSettingRequest {
+            project: project.get_value(),
+            threshold,
+            idempotency_key: key,
+        };
+        spawn_local(async move {
+            match client::set_idea_confidence_setting(&request).await {
+                Ok(updated) => {
+                    sent.try_update_value(|sent| *sent = None);
+                    settings.data.try_update(|list| {
+                        if let Some(list) = list {
+                            list.settings.retain(|s| s.project != updated.project);
+                            list.settings.push(updated);
+                        }
+                    });
+                    draft.try_set(None);
+                    saved.try_set(true);
+                }
+                Err(failure) => {
+                    error.try_set(Some(failure.to_string()));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    let locked = move || busy.get() || current.get().is_none();
+    view! {
+        <details class="fold" open=true data-ui="idea-confidence-panel">
+            <summary>"精査の確度のしきい値"</summary>
+            <p>{move || current.get().map(ideas::threshold_text)}</p>
+            <label>
+                "しきい値（0〜100） "
+                <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    disabled=locked
+                    prop:value=move || {
+                        draft.get().unwrap_or_else(|| {
+                            current.get().flatten().map_or_else(String::new, |n| n.to_string())
+                        })
+                    }
+                    on:input=change_fn(move |ev| {
+                        saved.set(false);
+                        draft.set(Some(event_target_value(&ev)));
+                    })
+                />
+            </label>
+            <div class="actions">
+                <button
+                    type="button"
+                    class="primary"
+                    disabled=move || locked() || draft.with(Option::is_none)
+                    on:click=click_fn(move |_| {
+                        match ideas::parse_threshold(&draft.get_untracked().unwrap_or_default()) {
+                            Ok(threshold) => save(Some(threshold)),
+                            Err(why) => error.set(Some(why.to_owned())),
+                        }
+                    })
+                >
+                    "保存"
+                </button>
+                <button
+                    type="button"
+                    disabled=move || busy.get() || current.get().flatten().is_none()
+                    on:click=click_fn(move |_| save(None))
+                >
+                    "しきい値をなしにする"
+                </button>
+            </div>
+            <p class="hint">
+                "確度は AI の自己申告の目安で、権限の境界ではありません。しきい値に届いた Idea に自動で付くのは「精査済み」の印までで、採用はしません。届かない Idea は判断待ちに出ます。"
+            </p>
+            {move || saved.get().then(|| view! { <p class="hint" role="status">"保存しました"</p> })}
+            {move || settings.error.get().or_else(|| error.get()).map(|message| view! {
                 <p class="notice notice-error" role="alert">{message}</p>
             })}
         </details>
