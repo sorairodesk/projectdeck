@@ -4,7 +4,7 @@
 use deck_api::{
     BindingTarget, CreateIdeaRequest, IDEA_TEXT_MAX_CHARS, Idea, IdeaDraft, IdeaState, IdeaTarget,
     IdempotencyKey, ProjectId, ProjectSummary, PromoteIdeaRequest, RepoRef, SessionRole,
-    StartSessionRequest,
+    SlowRunThreshold, StartSessionRequest,
 };
 
 use crate::base::RetryKey;
@@ -429,8 +429,39 @@ pub fn threshold_text(threshold: Option<u8>) -> String {
     )
 }
 
+/// 「遅い」にするまでの分の欄（#1769）を読む。1 以上の整数だけを受ける。
+pub fn parse_slow_minutes(raw: &str) -> Result<u32, &'static str> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|minutes| *minutes >= 1)
+        .ok_or("分は 1 以上の整数で入れてください。")
+}
+
+/// 今の「遅い」のしきい値の文。保存していなければ、サービスの既定の分を出す。
+pub fn slow_run_text(threshold: Option<SlowRunThreshold>, default_minutes: u32) -> String {
+    match threshold {
+        None => format!("今は既定で、{default_minutes}分を超えると「遅い」と出します。"),
+        Some(SlowRunThreshold::Minutes(minutes)) => {
+            format!("今は、{minutes}分を超えると「遅い」と出します。")
+        }
+        Some(SlowRunThreshold::Off) => "今は警告しません。".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slow_run_threshold_is_a_whole_number_of_minutes_from_1() {
+        assert_eq!(super::parse_slow_minutes("1"), Ok(1));
+        assert_eq!(super::parse_slow_minutes(" 45 "), Ok(45));
+        for raw in ["", "0", "-1", "1.5", "三十"] {
+            assert!(super::parse_slow_minutes(raw).is_err(), "{raw}");
+        }
+        assert!(super::slow_run_text(None, 30).contains("既定で、30分"));
+        assert!(super::slow_run_text(Some(SlowRunThreshold::Off), 30).contains("警告しません"));
+    }
+
     #[test]
     fn a_confidence_threshold_is_a_whole_number_from_0_to_100() {
         assert_eq!(super::parse_threshold("0"), Ok(0));

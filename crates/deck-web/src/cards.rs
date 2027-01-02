@@ -22,6 +22,7 @@ use crate::markdown::safe_href;
 use crate::pulse::Pulse;
 use crate::route;
 use crate::sort::SmallSort;
+use crate::weekly_review::time_span;
 
 /// 企画1つ分のプレート（Deck の上の層）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -159,6 +160,30 @@ pub struct BoardCard {
     pub proposed_by: Option<String>,
     /// Idea の精査と保留（#163）。Idea の列で、精査か続いている保留があるときだけ。
     pub idea: Option<IdeaEntry>,
+    /// 続いている実行（#1769）。作業中でなければ `None`。
+    pub running: Option<Running>,
+}
+
+/// 続いている実行の始まりと、「遅い」になる時刻（[`TrackCard::running_since`]・[`TrackCard::slow_at`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Running {
+    pub since: Timestamp,
+    /// 警告しない企画では `None`。
+    pub slow_at: Option<Timestamp>,
+}
+
+impl Running {
+    /// カードに出す文と、「遅い」か。`now` はサービスの時計に寄せた今。
+    pub fn line(self, now: Timestamp) -> (String, bool) {
+        let span = match now.unix_secs() - self.since.unix_secs() {
+            // 描き直しは1分ごとなので、秒は出さない。
+            secs if secs < 60 => "1分未満".to_owned(),
+            secs => time_span(secs),
+        };
+        let slow = self.slow_at.is_some_and(|at| now >= at);
+        let head = if slow { "遅い・" } else { "" };
+        (format!("{head}実行 {span}"), slow)
+    }
 }
 
 /// 看板のカードからできる、マージキューの出し入れ（#2213）。
@@ -1505,6 +1530,10 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
                 confidence: idea.and_then(|i| i.confidence),
                 vetted: idea.is_some_and(|i| i.vetted),
             }
+        }),
+        running: card.running_since.map(|since| Running {
+            since,
+            slow_at: card.slow_at,
         }),
     }
 }
@@ -3246,6 +3275,28 @@ mod tests {
             board_cards(&state, "p", Column::Todo, at(), true)[0].idea,
             None
         );
+    }
+
+    #[test]
+    fn a_running_card_says_how_long_and_turns_slow_at_slow_at() {
+        let after = |secs| Timestamp::from_unix_secs(at().unix_secs() + secs).unwrap();
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track("a", "p", Column::InProgress, vec![])];
+        let running = |state: &StateSnapshot| {
+            board_cards(state, "p", Column::InProgress, at(), true)[0].running
+        };
+        assert_eq!(running(&state), None);
+        state.tracks[0].running_since = Some(at());
+        state.tracks[0].slow_at = Some(after(1_800));
+        let run = running(&state).unwrap();
+        assert_eq!(run.line(after(59)), ("実行 1分未満".into(), false));
+        assert_eq!(run.line(after(1_799)), ("実行 29分".into(), false));
+        assert_eq!(run.line(after(1_800)), ("遅い・実行 30分".into(), true));
+        assert_eq!(run.line(after(3_900)), ("遅い・実行 1時間5分".into(), true));
+        // 警告しない企画は `slow_at` がないので、長く続いても「遅い」にしない。
+        state.tracks[0].slow_at = None;
+        let run = running(&state).unwrap();
+        assert_eq!(run.line(after(3_900)), ("実行 1時間5分".into(), false));
     }
 
     #[test]
