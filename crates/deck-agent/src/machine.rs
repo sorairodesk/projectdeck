@@ -74,6 +74,49 @@ struct Streamed {
     tokens: Option<SpanTokens>,
 }
 
+/// 1つのターンで動いたモデル。
+#[derive(Debug, Default)]
+struct TurnModels(Vec<ModelReplies>);
+
+#[derive(Debug)]
+struct ModelReplies {
+    model: String,
+    /// いちばん外側の応答の数と、サブエージェントの応答の数。
+    outer: u32,
+    inner: u32,
+}
+
+impl TurnModels {
+    fn note(&mut self, model: &str, outer: bool) {
+        // CLI が自分で作る知らせ（API のエラーなど）は、`<synthetic>` という名前で届く。
+        if model.is_empty() || model.starts_with('<') {
+            return;
+        }
+        let at = match self.0.iter().position(|seen| seen.model == model) {
+            Some(at) => at,
+            None => {
+                self.0.push(ModelReplies {
+                    model: model.to_string(),
+                    outer: 0,
+                    inner: 0,
+                });
+                self.0.len() - 1
+            }
+        };
+        match outer {
+            true => self.0[at].outer += 1,
+            false => self.0[at].inner += 1,
+        }
+    }
+
+    /// 主なモデル（いちばん外側の応答が多いもの）を先頭にして取り出し、空に戻す。
+    fn take(&mut self) -> Vec<String> {
+        let mut seen = std::mem::take(&mut self.0);
+        seen.sort_by_key(|m| std::cmp::Reverse((m.outer, m.inner)));
+        seen.into_iter().map(|m| m.model).collect()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Machine {
     session: AgentSession,
@@ -119,6 +162,9 @@ pub(crate) struct Machine {
     replied: bool,
     /// 前の `result` のあとに、いちばん外側の返事を受けた。
     turn_replied: bool,
+    /// 前の `result` のあとに受けた応答の `message.model`。`result` の `modelUsage` は、累計か回ごとかを
+    /// 確かめられていないうえ、題を付けるなどの小さな仕事のモデルも混ざるので使わない。
+    turn_models: TurnModels,
     /// いちばん外側で動いている操作。
     tools: Vec<RunningTool>,
     /// 操作の切れ目で止まるように頼まれている（#1237）。
@@ -228,6 +274,7 @@ impl Machine {
             echoes_ids: false,
             replied: false,
             turn_replied: false,
+            turn_models: TurnModels::default(),
             tools: Vec::new(),
             pausing: false,
             stopped_by_other: false,
@@ -807,7 +854,8 @@ impl Machine {
                     cache_read_tokens: 0,
                     cost_usd: 0.0,
                 },
-                models: Vec::new(),
+                // 途中まで動いたのは先頭のターンだけなので、モデルはそれにだけ残る。
+                models: self.turn_models.take(),
             }));
         }
         self.session.state = if ok {
@@ -1055,6 +1103,9 @@ impl Machine {
         let message = &value["message"];
         self.rephrases.message(str_of(message, "id"));
         let parent_tool = str_of(value, "parent_tool_use_id").map(String::from);
+        if let Some(model) = str_of(message, "model") {
+            self.turn_models.note(model, parent_tool.is_none());
+        }
         if parent_tool.is_none()
             && let Some(usage) = message.get("usage")
         {
@@ -1306,7 +1357,7 @@ impl Machine {
                 cache_read_tokens: clamp_u32(cache_read),
                 cost_usd: cost,
             },
-            models: Vec::new(),
+            models: self.turn_models.take(),
         }));
         self.tools.clear();
         self.owner = None;

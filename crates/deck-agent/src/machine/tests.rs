@@ -201,6 +201,32 @@ fn stream_assistant_and_result_become_events() {
 }
 
 #[test]
+fn a_turn_keeps_the_models_that_replied_with_the_main_one_first() {
+    fn said(model: &str, parent: Value) -> Value {
+        json!({ "type": "assistant", "parent_tool_use_id": parent,
+            "message": { "model": model, "content": [{ "type": "text", "text": "OK" }] } })
+    }
+    let mut machine = machine();
+    send(&mut machine, "1", "t1");
+    for line in [
+        said("helper", json!("toolu_1")),
+        said("helper", json!("toolu_1")),
+        said("main", Value::Null),
+        said("<synthetic>", Value::Null),
+    ] {
+        feed(&mut machine, line);
+    }
+    let out = feed(&mut machine, result_line(0.010));
+    assert_eq!(turn_finished(&out).models, ["main", "helper"]);
+
+    // 次のターンに持ち越さない。応答の前にプロセスが終われば、分からないまま。
+    feed(&mut machine, state_line("idle"));
+    send(&mut machine, "2", "t2");
+    let out = machine.exit(Some(1), now());
+    assert!(turn_finished(&out).models.is_empty());
+}
+
+#[test]
 fn usage_accumulates_and_cost_is_difference() {
     let mut machine = machine();
     send(&mut machine, "1", "t1");

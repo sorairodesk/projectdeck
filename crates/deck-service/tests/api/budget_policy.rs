@@ -424,6 +424,39 @@ async fn stop_refuses_new_work_with_one_ask() {
     h.start(SessionRole::Chat, "c1").await;
 }
 
+/// #2832: 独立レビューの費用は台帳に出るが、予算の決まりには数えない。
+#[tokio::test]
+async fn review_costs_do_not_count_toward_the_week_budget() {
+    let h = harness();
+    let work: SessionResponse = read(start_work(&h, None, "spent").await).await;
+    h.emit(vec![finished(&work.session.id, 40.0)]);
+    let line = serde_json::json!({
+        "v": 1, "kind": "review", "at": h.clock.now(), "project": "p", "repo": "o/r", "pr": 1,
+        "head": "h1", "reviewer": "claude", "ok": true, "cost_usd": 30.0,
+    });
+    std::fs::write(
+        h.home.path().join("review-costs.jsonl"),
+        format!("{line}\n"),
+    )
+    .unwrap();
+    policy(
+        &h,
+        r#"{"rules":[{"id":"week","project":"p","week_cost_usd":50,"action":"stop"}]}"#,
+    );
+
+    let ledger = h
+        .service
+        .cost_ledger(CostLedgerQuery {
+            since: None,
+            until: None,
+        })
+        .unwrap();
+    assert_eq!(ledger.total.cost_micro_usd, 70_000_000);
+
+    let _: SessionResponse = read(start_work(&h, None, "w1").await).await;
+    assert!(budget_items(&h).await.is_empty());
+}
+
 /// 利用者が画面から始める作業は、bot の停止中でも、断ったら判断待ちを出す（#877）。
 #[tokio::test]
 async fn the_user_is_asked_even_while_the_bot_is_paused() {

@@ -687,8 +687,8 @@ fn insert_dot_approval(c: &Connection, rev: Rev, approval: &DotApproval) -> Resu
 fn insert_turn(c: &Connection, rev: Rev, turn: &TurnFinished) -> Result<(), StoreError> {
     c.execute(
         "INSERT INTO turns_finished(rev, session, turn_id, is_error, stop_reason, duration_ms,
-             input_tokens, output_tokens, cache_read_tokens, cost_usd)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             input_tokens, output_tokens, cache_read_tokens, cost_usd, models)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             rev.0,
             turn.session.0,
@@ -700,9 +700,19 @@ fn insert_turn(c: &Connection, rev: Rev, turn: &TurnFinished) -> Result<(), Stor
             turn.usage.output_tokens,
             turn.usage.cache_read_tokens,
             turn.usage.cost_usd,
+            models_json(&turn.models)?,
         ],
     )?;
     Ok(())
+}
+
+/// `turns_finished.models` の値。分からない（空）なら NULL。
+fn models_json(models: &[String]) -> Result<Option<String>, StoreError> {
+    if models.is_empty() {
+        return Ok(None);
+    }
+    let text = serde_json::to_string(models).map_err(|error| StoreError::Io(error.to_string()))?;
+    Ok(Some(text))
 }
 
 fn insert_answer(
