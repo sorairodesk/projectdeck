@@ -917,6 +917,19 @@ pub(super) fn finished_turns(
     )
 }
 
+/// [`crate::DeckStore::finished_turns_after`]。
+pub(super) fn finished_turns_after(
+    c: &Connection,
+    after: Rev,
+) -> Result<Vec<(Rev, TurnFinished)>, StoreError> {
+    many(
+        c,
+        "SELECT * FROM turns_finished WHERE rev > ?1 ORDER BY rev",
+        [after.0],
+        |row| Ok((Rev(row.get("rev")?), read_turn(row)?)),
+    )
+}
+
 /// [`crate::DeckStore::track_columns`]。版の時刻は出来事（`events.at`）から取る。期間の前の最後の版は
 /// Track ごとに1つ選び、時刻を `since` に直す。
 pub(super) fn track_columns(

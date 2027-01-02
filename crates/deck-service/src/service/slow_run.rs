@@ -3,12 +3,15 @@
 //!
 //! 数えるのは、作業セッションが「作業中」になり、そのまま続いている時間。始まりは保存の版の履歴から
 //! 出すので、サービスを起動し直してもずれない。
+//!
+//! 同じ所で、カードの実行の費用とモデル（[`super::costs::run_cost`]）も埋める。
 
 use std::collections::HashMap;
 
 use deck_api::*;
 use deck_store::{DeckStore, StoreError, StoredState, WorkingRun};
 
+use super::merge_queue::review_costs;
 use super::tracks::track_session_ids;
 use super::{Inner, Service, invalid, lock, not_found};
 
@@ -97,6 +100,20 @@ impl Service {
         };
         if let Err(error) = fill(cards) {
             eprintln!("deck-service: 実行の経過時間を読めない: {error}");
+        }
+        self.fill_run_costs(inner, state, cards);
+    }
+
+    /// 看板のカードの [`CardDisplay::run`]（実行の費用とモデルの累計、#2832）を埋める。読めなければ省く。
+    fn fill_run_costs(&self, inner: &Inner, state: &StoredState, cards: &mut [TrackCard]) {
+        let findings = lock(&self.review_findings).path();
+        let file = findings.map(|path| review_costs::file_beside(&path));
+        let memo = &mut lock(&self.run_outcomes).run_costs;
+        let cards = cards
+            .iter_mut()
+            .map(|card| (&card.track, &mut card.display.run));
+        if let Err(error) = memo.fill(inner.store.as_ref(), state, file, cards) {
+            eprintln!("deck-service: 実行の費用を読めない: {error}");
         }
     }
 
