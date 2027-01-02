@@ -47,6 +47,7 @@ use crate::answer::{
 use crate::sync::Shared;
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
 use crate::view::explained::{self, ExplainedGate};
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::load::paced;
 use crate::view::markdown::markdown_view;
 use crate::view::small::{For, Memo, change_fn, click_fn, effect, follow, memo, spawn_local};
@@ -765,7 +766,12 @@ pub fn AnswerPanel(
         }
         _ if item.suggestion.is_some() => item.suggestion.clone().map_or_else(
             || ().into_any(),
-            |found| suggestion_view(&item, found, sending),
+            |found| {
+                let item = item.clone();
+                // 判断待ちの画面は最初に読む分なので、提案の欄は分けた WASM から読む（#520）。
+                Part::new("提案の欄")
+                    .show(move || suggestion_part(item.clone(), found.clone(), sending))
+            },
         ),
         // 正式パック（#246）の対象なら、提示版を描いて提示版の ID で答える欄にする。対象外は従来の欄。
         _ if ungated || crate::answer::shows_live_question(&item) => {
@@ -1061,6 +1067,12 @@ fn PermissionAnswer(
                 </button>
             })}
         </div>
+    }
+}
+
+split_fn! {
+    fn suggestion_part(item: AttentionItem, found: IdeaSuggestion, sending: Sending) -> AnyView {
+        suggestion_view(&item, found, sending)
     }
 }
 
