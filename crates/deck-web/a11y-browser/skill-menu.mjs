@@ -43,7 +43,7 @@ async function main() {
   const base = `http://127.0.0.1:${web.address().port}`;
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ["--no-sandbox"] });
 
-  /// 会話を開く。`skills` は一覧の要求への答え。
+  /// 会話を開く。`skills` は一覧の要求への答え（並びなら順に答え、尽きたら最後のものを返す）。
   async function open({ mobile = false, theme = "dark", role = "work", provider = "claude_code", skills = ready() } = {}) {
     const context = await browser.newContext({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
@@ -79,7 +79,7 @@ async function main() {
     });
     await page.route(new RegExp(`/v2/sessions/${SESSION}/skills$`), (route) => {
       asked.push(route.request().method());
-      return route.fulfill(skills);
+      return route.fulfill(Array.isArray(skills) ? skills[Math.min(asked.length, skills.length) - 1] : skills);
     });
     await page.route(new RegExp(`/v2/sessions/${SESSION}/messages$`), (route) => {
       if (route.request().method() !== "POST") return route.fallback();
@@ -305,6 +305,49 @@ async function main() {
         assert.equal(at.sent[0].text, "/\n続き");
         assert.deepEqual(at.errors, []);
       }
+    },
+    async "取り直しに失敗しても、前の一覧が出たままで、選んで入れられる"() {
+      const at = await open({ skills: [ready(), { status: 500, json: { kind: "internal", message: "失敗" } }] });
+      await reopen(at);
+      const again = at.page.waitForResponse((response) => response.url().endsWith("/skills") && response.status() === 500);
+      await reopen(at);
+      await (await again).finished();
+      // 失敗を受けた画面が描き直すのを待つ。
+      await at.page.waitForTimeout(500);
+      assert.equal(at.asked.length, 2);
+      assert.deepEqual(await names(at), ["/code-review", "/release-notes", "/review"]);
+      assert.equal((await status(at).innerText()).includes("読めませんでした"), false);
+      await press(at, "ArrowDown");
+      await press(at, "Enter");
+      await menu(at).waitFor({ state: "detached" });
+      assert.equal(await at.field.inputValue(), "/release-notes ");
+      assert.deepEqual(at.sent, []);
+      assert.deepEqual(at.errors, []);
+    },
+    async "プレビューの間は一覧を隠し、編集に戻しても文は変わらず、キーは今までどおり"() {
+      const at = await open();
+      await reopen(at);
+      await type(at, "re");
+      const tool = (name) => at.page.locator(".composer-field").getByRole("button", { name, exact: true });
+      await tool("プレビュー").click();
+      await menu(at).waitFor({ state: "hidden" });
+      await tool("編集に戻る").click();
+      assert.equal(await at.field.inputValue(), "/re");
+      // 欄に戻ると一覧がまた出て、↑↓と Esc が効く。
+      await at.field.focus();
+      await options(at).first().waitFor();
+      await press(at, "ArrowDown");
+      assert.equal(await chosen(at), "/review");
+      await press(at, "Escape");
+      await menu(at).waitFor({ state: "detached" });
+      // 閉じたあとの Enter と Tab は、改行と焦点の移動。
+      await press(at, "End");
+      await press(at, "Enter");
+      assert.equal(await at.field.inputValue(), "/re\n");
+      await press(at, "Tab");
+      assert.equal(await focused(at), false);
+      assert.deepEqual(at.sent, []);
+      assert.deepEqual(at.errors, []);
     },
     async "not_offered・会話用・Codex の会話では何も変わらない"() {
       for (const [opening, asks] of [
