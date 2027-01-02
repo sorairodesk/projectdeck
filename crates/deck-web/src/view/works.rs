@@ -58,8 +58,10 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let show_more = RwSignal::new(false);
     // スマホ幅で開いている列（1つまで）。はじめは WIP を開き、見出しを押して畳むと `None`。
     let picked = RwSignal::new(Some(Column::InProgress));
+    // 完了の列で、今日より前に完了した分も出すか（#2295）。保存せず、開き直すと「今日」に戻る。
+    let done_all = RwSignal::new(false);
     // 相談のスレッドの「カードへ戻る」で来たら、そのカードの列を出す（#166）。
-    show_returned_card(shared, &project, show_more, picked);
+    show_returned_card(shared, &project, show_more, picked, done_all);
     // 列を折りたたみにする狭い画面か。画面の幅が変わったら合わせる（列の要素と role が変わる）。
     let narrow_now = RwSignal::new(narrow_screen());
     // 看板・bot の欄・判断待ちの3つを横に並べる広い画面か（#384）。
@@ -252,7 +254,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     key=|column| *column
                     children={
                         let id = id.clone();
-                        move |column| view! { <WorkColumn shared=shared project=id.clone() column=column picked=picked narrow=narrow /> }
+                        move |column| view! { <WorkColumn shared=shared project=id.clone() column=column picked=picked narrow=narrow done_all=done_all /> }
                     }
                 />
             </div>
@@ -368,8 +370,11 @@ fn WorkColumn(
     picked: RwSignal<Option<Column>>,
     /// 狭い画面か。狭い画面では列を折りたたみ（details／summary）にする。
     narrow: Signal<bool>,
+    /// 完了の列で、今日より前の分も出すか。
+    done_all: RwSignal<bool>,
 ) -> impl IntoView {
     let board = project.clone();
+    let range = (column == Column::Done).then_some(done_all);
     let minute = minute::current(shared.clock_skew);
     let tracks = memo(move |_| {
         // つながっている間は、観測の新しさはサービスの値を信じる（古くなれば出来事が来て取り直す）。
@@ -380,7 +385,11 @@ fn WorkColumn(
             s.as_ref()
                 .map(|s| {
                     let now = minute::server_now(shared.clock_skew);
-                    cards::board_cards(s, &board, column, now, live)
+                    // 完了の列は、既定では端末の時間帯で今日の分だけ（#2295）。1分ごとに数え直す。
+                    let all = column != Column::Done || done_all.get();
+                    cards::board_cards_where(s, &board, column, now, live, |c| {
+                        all || cards::done_today(c.done_at, now, time::local_date)
+                    })
                 })
                 .unwrap_or_default()
         })
@@ -422,7 +431,7 @@ fn WorkColumn(
                             <span class="column-count">{move || tracks.with(Vec::len)}</span>
                         </span>
                     </summary>
-                    <WorkColumnBody shared=shared project=project.clone() selected=selected tracks=tracks />
+                    <WorkColumnBody shared=shared project=project.clone() selected=selected tracks=tracks range=range />
                 </details>
             }
             .into_any()
@@ -440,7 +449,7 @@ fn WorkColumn(
                         class=column_class(column)
                         count=Signal::derive(move || tracks.with(Vec::len))
                     />
-                    <WorkColumnBody shared=shared project=project.clone() selected=selected tracks=tracks />
+                    <WorkColumnBody shared=shared project=project.clone() selected=selected tracks=tracks range=range />
                 </section>
             }
             .into_any()
@@ -455,8 +464,16 @@ fn WorkColumnBody(
     project: String,
     selected: Option<RwSignal<Vec<String>>>,
     tracks: Memo<Vec<BoardCard>>,
+    /// 完了の列の「今日／すべて」。ほかの列では `None`。
+    range: Option<RwSignal<bool>>,
 ) -> impl IntoView {
+    let range = range.map(|all| {
+        let project = project.clone();
+        Part::new("完了の列の切り替え")
+            .show(move || done_range(shared, project.clone(), tracks, all))
+    });
     view! {
+        {range}
         {selected.map(|selected| {
             let project = project.clone();
             view! {
@@ -486,6 +503,64 @@ fn WorkColumnBody(
                 }
             />
         </ul>
+    }
+}
+
+split_fn! {
+    /// 完了の列の「今日／すべて」（#2295）。看板の WASM の予算に収めるため、分けるビルドでは別の WASM に置く。
+    fn done_range(
+        shared: Shared,
+        project: String,
+        tracks: Memo<Vec<BoardCard>>,
+        all: RwSignal<bool>,
+    ) -> AnyView {
+        view! { <DoneRange shared=shared project=project tracks=tracks all=all /> }.into_any()
+    }
+}
+
+/// 切り替えと、出すカードがないときの文。
+#[component]
+fn DoneRange(
+    shared: Shared,
+    project: String,
+    tracks: Memo<Vec<BoardCard>>,
+    all: RwSignal<bool>,
+) -> impl IntoView {
+    // 今日の分が0件でも、前の分があるかで文を変える。
+    let any = memo(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref().is_some_and(|s| {
+                s.tracks
+                    .iter()
+                    .any(|c| c.track.project.0 == project && c.track.column == Column::Done)
+            })
+        })
+    });
+    let choice = move |value: bool, label: &'static str| {
+        view! {
+            <button
+                type="button"
+                aria-pressed=move || (all.get() == value).to_string()
+                on:click=click_fn(move |_| all.set(value))
+            >
+                {label}
+            </button>
+        }
+    };
+    view! {
+        <div class="done-range" role="group" aria-label="完了の列に出す範囲">
+            {choice(false, "今日")}
+            {choice(true, "すべて")}
+        </div>
+        {move || tracks.with(Vec::is_empty).then(|| view! {
+            <p class="weak done-empty">
+                {if any.get() {
+                    "今日完了した Track はありません。前に完了した分は「すべて」で見られます。"
+                } else {
+                    "完了した Track はまだありません。"
+                }}
+            </p>
+        })}
     }
 }
 
