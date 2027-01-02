@@ -172,3 +172,49 @@ async fn the_section_is_written_only_by_the_deck() {
     assert!(!question.contains("Deck の記録から見た"), "{question}");
     assert!(h.state().await.attention.is_empty());
 }
+
+#[tokio::test]
+async fn the_estimate_reads_the_ledger_of_finished_tracks() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    with_queue(&h)
+        .repo
+        .lock()
+        .unwrap()
+        .files
+        .insert("docs/lanes.md".into(), TABLE.into());
+    let mut track = card_of(&h.state().await, 1).track;
+    track.lanes = vec!["api".into()];
+    let id = track.id.clone();
+    h.emit(vec![DeckEvent::TrackUpdated(track)]);
+    let mut request = start_request(SessionRole::Work, "estimate");
+    request.target = BindingTarget::Track(id.clone());
+    let work: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+    h.emit(vec![DeckEvent::TurnFinished(TurnFinished {
+        session: work.session.id,
+        turn_id: None,
+        is_error: false,
+        stop_reason: None,
+        duration_ms: 60_000,
+        usage: Usage {
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_read_tokens: 0,
+            cost_usd: 1.5,
+        },
+        models: Vec::new(),
+    })]);
+    // Done に入ると、台帳の側が1行を書く。
+    let done = UpdateTrackRequest {
+        column: Some(Column::Done),
+        ..track_change("done")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &done).await).await;
+
+    let shown = asked_text(&h, &app, with_files("次はどれ？")).await;
+    assert!(
+        shown.contains(
+            "Deck の推定：費用（API換算） 分からない（実績 1 件） ／ 時間 分からない（実績 1 件）"
+        ),
+        "{shown}"
+    );
+}
