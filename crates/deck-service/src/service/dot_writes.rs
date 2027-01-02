@@ -25,7 +25,7 @@ use super::charter::Verdict;
 use super::claude_account::UsageSeat;
 use super::decision_packs::DecidedBy;
 use super::deck_reports::similar;
-use super::quoted::{one_line, quoted};
+use super::quoted::{quoted, quoted_ask};
 use super::start_queue::AllowedBy;
 use super::*;
 
@@ -577,6 +577,19 @@ pub(super) fn dot_requester(
 pub(super) const UNCONFIRMED: &str = "unconfirmed";
 const UNCONFIRMED_SEND: &str = "ただし、届いたか分かりません。同じ指示を送り直さず、read_session で相手の会話を見て、届いたかを確かめてください。";
 
+/// 題を2つ囲む問い（`create_issue` で Issue を Track に付けるとき）の、題と題の間の文。
+const ISSUE_TO_TRACK: &str = "」を作り、Track「";
+
+/// 承認を頼んだ dot への知らせの「頼んだこと」。問いに写った題が、Deck の付けた「」を先に閉じない形にする。
+pub(super) fn asked_for_bot(item: &AttentionItem) -> String {
+    let write = item
+        .permission
+        .as_ref()
+        .and_then(|p| serde_json::from_str::<DotWrite>(&p.input_preview).ok());
+    let two_titles = matches!(write, Some(DotWrite::CreateIssue { track: Some(_), .. }));
+    quoted_ask(&item.ask, two_titles.then_some(ISSUE_TO_TRACK))
+}
+
 /// 答えの結果を dot に知らせる文。
 fn dot_write_report(
     item: &AttentionItem,
@@ -639,7 +652,7 @@ fn dot_write_report(
     };
     format!(
         "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: {}\n結果: {outcome}\n内容:\n{content}{brought}",
-        one_line(&item.ask)
+        asked_for_bot(item)
     )
 }
 
@@ -1392,7 +1405,7 @@ impl Service {
                 let place = format!("{}/{}", target.repo.owner, target.repo.name);
                 let ask = match track {
                     Some(track) => format!(
-                        "bot が {place} に Issue「{}」を作り、Track「{}」に付けようとしています",
+                        "bot が {place} に Issue「{}{ISSUE_TO_TRACK}{}」に付けようとしています",
                         text.title, track.title
                     ),
                     None => format!(
@@ -2259,5 +2272,55 @@ mod tests {
             .collect();
         assert_eq!(results.len(), 1, "{text}");
         assert!(results[0].starts_with("結果: 断られました"), "{text}");
+    }
+
+    /// 題のかっこと改行は、結果の知らせの「頼んだこと」の囲みを先に閉じない。画面の問いは変わらない。
+    #[test]
+    fn a_title_cannot_close_the_quotes_of_the_result_notice() {
+        let (title, shown) = crate::service::quoted::TRICKY;
+        let with_track = DotWrite::CreateIssue {
+            project: ProjectId("p".into()),
+            repo: None,
+            title: title.into(),
+            body: "本文".into(),
+            idea: None,
+            track: Some(TrackId("t".into())),
+            adopted_track: false,
+        };
+        for (preview, ask, want) in [
+            (
+                String::new(),
+                format!("bot が Track「{title}」の作業を始めようとしています"),
+                format!("bot が Track「{shown}」の作業を始めようとしています"),
+            ),
+            (
+                serde_json::to_string(&with_track).unwrap(),
+                format!(
+                    "bot が o/r に Issue「{title}{ISSUE_TO_TRACK}{title}」に付けようとしています"
+                ),
+                format!(
+                    "bot が o/r に Issue「{shown}」を作り、Track「{shown}」に付けようとしています"
+                ),
+            ),
+        ] {
+            let item: AttentionItem = serde_json::from_value(json!({
+                "id": "dot-write:1-2",
+                "kind": "permission",
+                "scene": "場面",
+                "ask": ask,
+                "status": "open",
+                "permission": { "request_id": "c", "tool_name": "t", "input_preview": preview },
+                "created_at": "2026-12-01T00:00:00Z",
+            }))
+            .unwrap();
+            let answer = AttentionAnswer::Deny(DenyAnswer {
+                message: "いらない".into(),
+            });
+            let closed = Ok((item.clone(), None));
+            let text = dot_write_report(&item, &answer, None, &closed, "");
+            let line = format!("\n頼んだこと: {want}\n結果: ");
+            assert!(text.contains(&line), "{text}");
+            assert_eq!(item.ask, ask);
+        }
     }
 }

@@ -22,6 +22,7 @@ use deck_api::*;
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
+use super::super::quoted::quoted;
 use super::super::track_order;
 use super::notices::{track_of, works_of_pr};
 
@@ -151,10 +152,10 @@ pub(crate) fn wait_reason(
     }
     // 1. 順番：Track の前の Track
     if let Some(track) = track_of(state, &item) {
-        let pending: Vec<&str> = track_order::open_after(track, state)
+        let pending: Vec<String> = track_order::open_after(track, state)
             .into_iter()
             .filter(|t| !track_order::is_done(t, &state.works))
-            .map(|t| t.title.as_str())
+            .map(|t| quoted(&t.title))
             .collect();
         if !pending.is_empty() {
             return Some(format!(
@@ -332,6 +333,33 @@ mod tests {
         assert_eq!(
             closing_refs("Closes #5. fixes #6, (Resolves: #7) close #x 関係 #8"),
             [5, 6, 7]
+        );
+    }
+
+    /// 前の Track の題のかっこと改行は、見送りのわけの囲みを先に閉じない。
+    #[test]
+    fn a_title_cannot_close_the_quotes_of_the_wait_reason() {
+        let (title, shown) = crate::service::quoted::TRICKY;
+        let mut before = track("a", 1, &[], Column::InProgress);
+        before.title = title.into();
+        let state = StoredState {
+            tracks: vec![before, track("b", 2, &["a"], Column::InProgress)],
+            works: vec![
+                work(1, Some((10, PrState::Open))),
+                work(2, Some((20, PrState::Open))),
+            ],
+            ..StoredState::default()
+        };
+        let own = pr(20, "", &[]);
+        let why = wait_reason(&state, &repo(), &own, std::slice::from_ref(&own));
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                format!(
+                    "前の Track「{shown}」がまだ終わっていないので見送った。merge されたら入れる"
+                )
+                .as_str()
+            )
         );
     }
 

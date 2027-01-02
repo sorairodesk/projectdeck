@@ -59,6 +59,7 @@ use deck_store::CoordinatorRecord;
 use serde_json::{Value, json};
 
 use super::attention_timeout::premise_key_value;
+use super::quoted::quoted;
 use super::*;
 
 /// 企画ごとに、24時間で開く食い違いの判断待ちの上限。
@@ -610,7 +611,7 @@ fn shown_text(text: &str, other: &str, max: usize) -> String {
         let rest: String = text.chars().skip(same.saturating_sub(10)).collect();
         cut = format!("…{}", clip(&rest, max));
     }
-    cut.replace('「', "『").replace('」', "』")
+    quoted(&cut)
 }
 
 /// どの範囲の質問か。同じ範囲のものだけを比べる。
