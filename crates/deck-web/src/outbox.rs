@@ -141,6 +141,8 @@ pub struct Outbox {
     /// サービスに届かず、つながるのを待っている。あるあいだは次を送らない（押した順を守る）。
     /// 中身は届かなかった理由。
     offline: Option<String>,
+    /// 先頭の文は、一度送って受け取られなかった。待ちにも失敗にもなっていなければ、送り直している途中（#2343）。
+    tried: bool,
 }
 
 /// 送った結果をどう扱うか（[`Outbox::settle`]）。
@@ -203,6 +205,7 @@ impl Outbox {
     /// 先頭の文をサービスが受け取った。届いたか分からない文を、届いていたと見て外すときも同じ。
     pub fn sent(&mut self) {
         self.items.pop_front();
+        self.tried = false;
         self.retry();
     }
 
@@ -239,6 +242,7 @@ impl Outbox {
     /// 先頭の文がサービスに届かなかった。つながるまで、残りも待たせる。
     pub fn wait(&mut self, reason: String) {
         self.offline = Some(reason);
+        self.tried = true;
     }
 
     /// つながったので、待っていた文を押した順に送り直す（同じ鍵）。待っていなければ何もしない。
@@ -265,6 +269,7 @@ impl Outbox {
         self.refused = false;
         self.unconfirmed = false;
         self.unread = false;
+        self.tried = true;
     }
 
     /// 先頭の文を、サービスが今の状態では受けられないと断った。残りも止める。
@@ -287,6 +292,7 @@ impl Outbox {
     pub fn discard(&mut self) -> Unsent {
         let maybe_sent = self.maybe_sent();
         self.retry();
+        self.tried = false;
         let texts: Vec<String> = self
             .items
             .drain(..)
@@ -301,10 +307,14 @@ impl Outbox {
 
     /// 欄や下書きへ戻す文に、先に届いているかもしれないものがあるか（#1639）。
     ///
-    /// 応答を待つ間に切れた文、届いたか分からない文、応答を読めなかった文がそう。送ってみたのは先頭だけで、
-    /// 断られた文は届いていない。レビューの文と写真だけの文は、欄へ戻さないので数えない。
+    /// 応答を待つ間に切れた文、届いたか分からない文、応答を読めなかった文、送り直している途中の文がそう。
+    /// 送ってみたのは先頭だけで、断られて止まっている文は届いていない。レビューの文と写真だけの文は、
+    /// 欄へ戻さないので数えない。
     pub fn maybe_sent(&self) -> bool {
-        let doubtful = self.waiting() || self.unconfirmed() || self.failed.is_some() && self.unread;
+        let doubtful = self.waiting()
+            || self.unconfirmed()
+            || self.failed.is_some() && self.unread
+            || self.resending();
         doubtful
             && self
                 .items
@@ -312,13 +322,32 @@ impl Outbox {
                 .is_some_and(|p| !p.review && !p.text.trim().is_empty())
     }
 
+    /// 先頭の文を送り直している途中か。前に送った分も、いま送っている分も、届くかもしれない。
+    fn resending(&self) -> bool {
+        self.tried && self.failed.is_none() && self.offline.is_none()
+    }
+
+    /// 文に付ける札。`first` は先頭の文か。後ろの文はまだ送っていない。
+    pub fn chip(&self, first: bool) -> &'static str {
+        if first && self.unconfirmed() {
+            "届いたか不明"
+        } else if first && self.waiting() {
+            // 下に出す [`WAITING_NOTE`] とそろえる（#2343）。
+            "届いたか未確認"
+        } else if self.failed.is_some() || self.offline.is_some() {
+            "未送信"
+        } else {
+            "送信中"
+        }
+    }
+
     /// まだ送っていない文を、押した順に空行でつないで返す（画面を移るときに、下書きとして残す）。
-    /// `in_flight` なら先頭の文は送っている途中なので含めない（届いたかどうかは送りの結果で決まり、
-    /// 下書きに戻すと二重に送るおそれがある）。空の文（写真だけ）とレビューの文は含めない。残す文が無ければ
-    /// `None`。
+    /// `in_flight` で初めて送っている途中の先頭は含めない（届いたかどうかは送りの結果で決まり、下書きに戻すと
+    /// 二重に送るおそれがある）。送り直している途中の先頭は、届かなければ文が消えるので含める（#2343。注意は
+    /// [`Outbox::maybe_sent`]）。空の文（写真だけ）とレビューの文は含めない。残す文が無ければ `None`。
     pub fn unsent(&self, in_flight: bool) -> Option<String> {
         let held = self.failed.is_some() || self.offline.is_some();
-        let skip = usize::from(in_flight && !held);
+        let skip = usize::from(in_flight && !held && !self.tried);
         let texts: Vec<&str> = self
             .items
             .iter()
@@ -722,10 +751,10 @@ mod tests {
             assert!(!outbox.maybe_sent(), "まだ送っていない");
             outbox.settle(&result);
             assert_eq!(outbox.maybe_sent(), marked, "{result:?}");
-            // 送り直している間は、先頭の文は戻さないので、印もない。
+            // 送り直している間は、いま送っている分が届くかもしれない（断られたあとの送り直しも）。
             let mut again = outbox.clone();
             again.retry();
-            assert!(!again.maybe_sent());
+            assert!(again.maybe_sent());
             // 先に届いているかもしれないのは先頭だけ。届いたか、届いていたと見て外せば、残りに印は付かない。
             again.settle(&ok());
             again.fail("x".into());
@@ -740,6 +769,44 @@ mod tests {
             outbox.fail("x".into());
             assert!(!outbox.discard().maybe_sent);
         }
+    }
+
+    #[test]
+    fn a_text_being_sent_again_is_kept_when_leaving() {
+        let mut outbox = Outbox::default();
+        outbox.push("一つ目".into(), key("k1"));
+        outbox.push("二つ目".into(), key("k2"));
+        // 初めて送っている途中の先頭は残さない。
+        assert_eq!(outbox.unsent(true).as_deref(), Some("二つ目"));
+        outbox.settle(&offline());
+        outbox.resume();
+        assert_eq!(outbox.unsent(true).as_deref(), Some("一つ目\n\n二つ目"));
+        assert!(outbox.maybe_sent());
+        // 受け取られたら、次の文は初めて送る文。
+        outbox.settle(&Ok::<(), ClientError>(()));
+        assert_eq!(outbox.unsent(true), None);
+        assert!(!outbox.maybe_sent());
+        // 取りやめたあとの文にも、送り直しの印は残らない。
+        outbox.settle(&offline());
+        outbox.discard();
+        outbox.push("三つ目".into(), key("k3"));
+        assert_eq!(outbox.unsent(true), None);
+        assert!(!outbox.maybe_sent());
+    }
+
+    #[test]
+    fn the_chip_of_a_waiting_head_does_not_say_it_was_never_sent() {
+        let mut outbox = Outbox::default();
+        outbox.push("一つ目".into(), key("k1"));
+        outbox.push("二つ目".into(), key("k2"));
+        assert_eq!(outbox.chip(true), "送信中");
+        outbox.settle(&offline());
+        assert_eq!(outbox.chip(true), "届いたか未確認");
+        assert_eq!(outbox.chip(false), "未送信");
+        outbox.resume();
+        assert_eq!(outbox.chip(true), "送信中");
+        outbox.settle(&refused());
+        assert_eq!(outbox.chip(true), "未送信");
     }
 
     #[test]

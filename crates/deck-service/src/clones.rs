@@ -755,6 +755,20 @@ fn remove_temp(path: &Path) {
     }
 }
 
+/// crate の中の試験が、`git` と `gh` を呼ばずに、用意の途中や失敗の様子を作る。
+#[cfg(test)]
+impl Clones {
+    pub(crate) fn fail_for_test(&self, repo: &RepoRef, why: WorkdirError) {
+        self.lock()
+            .progress
+            .insert(key(repo), Progress::Failed(why));
+    }
+
+    pub(crate) fn cloning_for_test(&self, repo: &RepoRef) {
+        self.lock().progress.insert(key(repo), Progress::Cloning);
+    }
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -807,5 +821,54 @@ mod failure_tests {
         assert!(lacks(Some("abc\trefs/heads/old/next\n")));
         assert!(!lacks(Some("abc\trefs/heads/next\n")));
         assert!(!lacks(None), "つながらないときは分からない");
+    }
+
+    /// `gh` はリポジトリの大きさを答え、ディスクには空きがない。
+    struct Full;
+
+    impl Host for Full {
+        fn run(
+            &self,
+            _: &str,
+            _: &[&str],
+            _: &[(&str, &OsStr)],
+            _: Duration,
+            _: bool,
+        ) -> Result<CommandOutput, SourceError> {
+            Ok(CommandOutput {
+                code: Some(0),
+                stdout: "100\n".into(),
+                stderr: String::new(),
+            })
+        }
+
+        fn free_mib(&self, _: &Path) -> Result<u64, String> {
+            Ok(0)
+        }
+
+        fn stopping(&self) -> bool {
+            false
+        }
+    }
+
+    /// ディスクの空き不足は、待てば直りうるので、失敗の種類を付けない。
+    #[test]
+    fn a_full_disk_is_a_failure_without_a_kind() {
+        let target = CloneTarget {
+            repo: RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            base: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = GhAccounts::default();
+        let clones = Clones::with_host(dir.path().into(), dir.path(), accounts, Box::new(Full));
+        let why = clones.make(&target).unwrap_err();
+        assert!(
+            why.to_string().contains("ディスクの空きが足りない"),
+            "{why}"
+        );
+        assert_eq!(why.failure(), None);
     }
 }

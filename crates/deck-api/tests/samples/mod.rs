@@ -438,6 +438,8 @@ fn track_card() -> TrackCard {
         observed_at: Some(at("2026-12-01T09:19:00Z")),
         moved_at: Some(at("2026-12-01T09:18:00Z")),
         done_at: None,
+        running_since: Some(at("2026-12-01T09:05:00Z")),
+        slow_at: Some(at("2026-12-01T09:35:00Z")),
         open_attention: 1,
         pr: Some(PrRef {
             number: 134,
@@ -502,6 +504,14 @@ fn track_card() -> TrackCard {
             }],
             proposed_by: Some("Muse".into()),
             idea: None,
+            run: Some(CardRun {
+                cost_state: CardCostState::Partial,
+                cost_label: "API換算 $1.23以上".into(),
+                cost_micro_usd: Some(1_230_000),
+                missing: vec!["Codex の実行は費用が分かりません".into()],
+                model_label: Some("Opus 5.5 ほか1".into()),
+                models: vec!["Opus 5.5".into(), "Sonnet 5.5".into()],
+            }),
         },
         lane_lock: Some(LaneLock {
             held: vec!["tracks".into()],

@@ -12,7 +12,9 @@
 
 use std::fmt;
 
-use deck_api::{AgentSession, DeckEvent, HostId, SessionId, Timestamp, TraceSpan, TurnId};
+use deck_api::{
+    AgentSession, DeckEvent, HostId, SessionId, SessionSkill, Timestamp, TraceSpan, TurnId,
+};
 
 use crate::machine::Machine;
 use crate::otel::TraceExport;
@@ -369,6 +371,15 @@ pub trait ExecutorSession: Send {
     fn set_pausing(&mut self, _pausing: bool, _now: Timestamp) -> SessionOutput {
         SessionOutput::default()
     }
+    /// 起動のあと、最初の発言に続けて1回だけ書く、技能の一覧を聞く行（#2431）。一覧のない実行役と、
+    /// 一覧を出さない会話は `None`。
+    fn ask_skills(&self) -> Option<String> {
+        None
+    }
+    /// 技能の一覧。まだ分からなければ `None`。
+    fn skills(&self) -> Option<Vec<SessionSkill>> {
+        None
+    }
     /// 今の様子。
     fn pause_view(&self) -> PauseView {
         PauseView {
@@ -676,6 +687,14 @@ impl ExecutorSession for Machine {
 
     fn set_pausing(&mut self, pausing: bool, now: Timestamp) -> SessionOutput {
         Machine::set_pausing(self, pausing, now)
+    }
+
+    fn ask_skills(&self) -> Option<String> {
+        Machine::ask_skills(self)
+    }
+
+    fn skills(&self) -> Option<Vec<SessionSkill>> {
+        Machine::skills(self)
     }
 
     fn pause_view(&self) -> PauseView {

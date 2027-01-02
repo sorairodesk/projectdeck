@@ -28,7 +28,7 @@ use web_sys::{HtmlTextAreaElement, ResizeObserver};
 use crate::annotate;
 use crate::browser;
 use crate::composer::{
-    self, InsertAt, InsertShape, Inserted, Keystroke, Measured, SEND_SHORTCUTS, can_send,
+    self, Carried, InsertAt, InsertShape, Inserted, Keystroke, Measured, SEND_SHORTCUTS, can_send,
     fit_height, is_send_key, kept_on_leave, parse_px, put_back, sized_by_css,
 };
 use crate::draft_store;
@@ -58,6 +58,8 @@ pub struct Draft {
     /// 先に届いているかもしれない文が入っている（#1639）。欄を空にするか送るまで、欄の下に知らせる
     /// （[`maybe_sent_note`]）。下書きと一緒に残す。
     maybe_sent: RwSignal<bool>,
+    /// 注意が付いた欄から送った文の控え。戻すときに注意を付け直す（#2343）。
+    carried: StoredValue<Carried>,
     /// 書く欄（`textarea`）。プレビューを出している間も、隠して残す（押した操作の中で焦点を移せる
     /// ように）。欄が片付いても、つないだ要素は外れない（tachys の `NodeRef` は消えない）ので、
     /// 読むときは [`Draft::area`] で、ページにあるかを確かめる。
@@ -81,6 +83,7 @@ impl Draft {
             key: StoredValue::new(key),
             cut,
             maybe_sent,
+            carried: StoredValue::new(Carried::default()),
             input: NodeRef::new(),
             preview: StoredValue::new(None),
         };
@@ -256,6 +259,10 @@ impl Draft {
 
     /// 送る文を受け取った（順番待ちに入れた）ので、欄と残した下書きを空にする。
     pub fn clear(self) {
+        let sent = self.text.try_get_untracked().unwrap_or_default();
+        let maybe_sent = self.maybe_sent.try_get_untracked().unwrap_or_default();
+        self.carried
+            .try_update_value(|carried| carried.sent_from_field(&sent, maybe_sent));
         self.text.try_set(String::new());
         self.cut.try_set(false);
         self.maybe_sent.try_set(false);
@@ -266,7 +273,11 @@ impl Draft {
 
     /// 送れなかった文を欄へ戻す。書きかけの文があれば、その前に置く。戻した文は下書きとして残る。
     pub fn put_back(self, back: &Unsent) {
-        if back.maybe_sent {
+        let carried = self
+            .carried
+            .try_with_value(|carried| carried.found_in(&back.text))
+            .unwrap_or_default();
+        if back.maybe_sent || carried {
             self.maybe_sent.try_set(true);
         }
         self.text.try_update(|t| *t = put_back(t, &back.text));
@@ -274,7 +285,8 @@ impl Draft {
 
     /// 画面を移って欄が片付くときに、まだ送っていない文（`outbox` に残った文）を、書きかけの文の前に
     /// 置いて下書きとして残す（[`crate::composer::kept_on_leave`]）。戻ってきたら欄に戻る。`in_flight`
-    /// なら先頭の文は送っている途中なので残さない。欄が片付く処理（`on_cleanup`）から呼ぶ。
+    /// なら先頭の文は送っている途中で、初めて送る文なら残さない（送り直している文は残す）。欄が片付く処理
+    /// （`on_cleanup`）から呼ぶ。
     pub fn keep_unsent(self, outbox: RwSignal<Outbox>, in_flight: bool) {
         let Some(saved) = self.saved() else {
             return;
@@ -282,7 +294,11 @@ impl Draft {
         let now = self.text.try_get_untracked().unwrap_or_default();
         let maybe_sent = self.maybe_sent.try_get_untracked().unwrap_or_default();
         let Some(kept) = outbox
-            .try_with_untracked(|o| kept_on_leave(&now, maybe_sent, o, in_flight))
+            .try_with_untracked(|o| {
+                self.carried
+                    .try_with_value(|c| kept_on_leave(&now, maybe_sent, c, o, in_flight))
+                    .flatten()
+            })
             .flatten()
         else {
             return;

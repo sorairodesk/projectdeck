@@ -2204,6 +2204,7 @@ fn finished_turns_are_read_by_the_time_they_ended() {
                 cache_read_tokens: 30,
                 cost_usd,
             },
+            models: Vec::new(),
         })
     }
     fn scenario(store: &mut dyn DeckStore) -> Vec<(Timestamp, String, f64)> {

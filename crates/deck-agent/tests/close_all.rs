@@ -57,6 +57,10 @@ struct Reader(Receiver<String>);
 
 impl CliInput for Input {
     fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
+        // 起動のあとに聞く技能の一覧（#2431）は、この試験の台本の外。
+        if line.contains(r#""subtype":"initialize""#) {
+            return Ok(());
+        }
         let ended = || self.0.exit.lock().unwrap().is_some();
         while self.0.plan.deaf && !self.0.lines.lock().unwrap().is_empty() && !ended() {
             std::thread::sleep(Duration::from_millis(2));

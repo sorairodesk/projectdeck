@@ -10,8 +10,8 @@ use deck_agent::{
     StartedSession, WaitingMessages,
 };
 use deck_api::{
-    DeckEvent, HostId, MessageDelta, SendOutcome, SessionId, SpanKind, SpanStatus, Timestamp,
-    TraceSpan,
+    DeckEvent, HostId, MessageDelta, SendOutcome, SessionId, SessionSkill, SpanKind, SpanStatus,
+    Timestamp, TraceSpan,
 };
 
 type Calls = Arc<Mutex<Vec<(&'static str, &'static str)>>>;
@@ -177,6 +177,10 @@ impl AgentRuntime for Side {
     fn set_pausing(&mut self, _: &SessionId, _: bool) -> Result<(), AgentError> {
         self.log("set_pausing");
         Ok(())
+    }
+    fn skills(&self, _: &SessionId) -> Option<Vec<SessionSkill>> {
+        self.log("skills");
+        None
     }
     fn pause_view(&self, _: &SessionId) -> Option<PauseView> {
         self.log("pause_view");
@@ -356,7 +360,7 @@ impl StartPermit for Yes {
 fn every_call_reaches_the_side_of_its_session() {
     type Call = fn(&mut RoutedRuntime, &SessionId);
     type Whole = fn(&mut RoutedRuntime);
-    let own: [(&str, Call); 27] = [
+    let own: [(&str, Call); 28] = [
         ("send", |r, s| drop(r.send(s, "x"))),
         ("send_with_images", |r, s| {
             drop(r.send_with_images(s, "x", &[]))
@@ -390,6 +394,7 @@ fn every_call_reaches_the_side_of_its_session() {
         ("close", |r, s| r.close(s).unwrap()),
         ("set_pausing", |r, s| r.set_pausing(s, true).unwrap()),
         ("pause_view", |r, s| drop(r.pause_view(s))),
+        ("skills", |r, s| assert_eq!(r.skills(s), None)),
         ("left_nothing", |r, s| assert!(r.left_nothing(s))),
         ("park", |r, s| assert!(r.park(s))),
         ("can_run_now", |r, s| assert!(r.can_run_now(s))),

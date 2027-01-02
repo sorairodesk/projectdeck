@@ -9,7 +9,8 @@
 // 違反がないこと。断られた文と、届いたか分からない文を、もう一度送れること（#90）。Codex に渡らなかった
 // 確認の答えの知らせが、閉じるまで残ること。応答を受け取れなかった答えは、届いたかを確かめて言うこと。後から増えた「許可」は、
 // すぐには押せないこと（#90）。Codex で始める前に説明を出し、1回だけ始めること。Codex の会話を、確かめてから1回だけ終わらせること（#90）。順番待ちと、枠切れ・bot の停止・失敗で止めた Track が重なったとき、画面が本当のわけを言うこと。
-// 先に届いているかもしれない文を欄へ戻したら、空にするか送るまで、欄の下に注意が残ること（#1639）。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
+// 先に届いているかもしれない文を欄へ戻したら、空にするか送るまで、欄の下に注意が残ること（#1639）。送り直している途中で
+// 画面を移っても文が残り、断られて戻る文にも注意が付くこと（#2343）。画面の写真を tell-now/ に残す（見た目の確かめに使う）。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -628,6 +629,8 @@ async function main() {
       await at.page.keyboard.press("Control+Enter");
       await settled(() => at.sent.length === 2, "送った状態");
       assert.notEqual(at.sent[1].idempotency_key, at.sent[0].idempotency_key);
+      // 応答を画面が受け取る前に移ると、送っている途中の文として下書きに残る（#2343）。
+      await outbox(at).waitFor({ state: "detached" });
       await doubt(at).waitFor({ state: "detached" });
       await at.field.fill("次の文");
       await away(at);
@@ -682,6 +685,41 @@ async function main() {
         await warned(at);
         assert.deepEqual(at.errors, []);
       }
+    },
+    async "送り直している途中で画面を移っても、文は注意を付けて下書きに残り、2回は送らない"() {
+      // 1回目はつながらず、「今すぐ送る」の送り直しは答えを返さないまま画面を移る。
+      const at = await open({ state: "idle", answers: ["offline"] });
+      await at.field.fill(TEXT);
+      await at.page.keyboard.press("Control+Enter");
+      await outbox(at).getByText("届いたか未確認", { exact: true }).waitFor();
+      const hung = [];
+      await at.page.route(new RegExp(`/v2/sessions/${SESSION}/messages$`), (route) => {
+        if (route.request().method() !== "POST") return route.fallback();
+        hung.push(route.request().postDataJSON());
+      });
+      await button(outbox(at), "今すぐ送る").click();
+      await settled(() => hung.length === 1, "送り直した状態");
+      await away(at);
+      assert.equal(await at.field.inputValue(), TEXT);
+      await warned(at);
+      assert.equal(at.sent.length + hung.length, 2, "ひとりでに送り直した");
+      assert.deepEqual(at.errors, []);
+    },
+    async "注意の付いた文を送って断られたら、書き戻した文にも注意が付く"() {
+      const at = await open({ state: "idle", answers: [UNKNOWN, { status: 409, json: { kind: "conflict", message: "今は送れない" } }] });
+      // 末尾の空白は欄に残ったまま送り、戻る。
+      const spaced = `${TEXT}\u3000`;
+      await at.field.fill(spaced);
+      await at.page.keyboard.press("Control+Enter");
+      await button(outbox(at), "欄に書き戻す").click();
+      await warned(at);
+      await at.field.focus();
+      await at.page.keyboard.press("Control+Enter");
+      await outbox(at).getByText(/今は送れない/).waitFor();
+      await button(outbox(at), "取りやめて書き戻す").click();
+      assert.equal(await at.field.inputValue(), spaced);
+      await warned(at);
+      assert.deepEqual(at.errors, []);
     },
     async "印のない前の下書きも読め、注意はほかの会話の下書きへ移らない"() {
       const at = await open({ state: "idle" });

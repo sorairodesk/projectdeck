@@ -108,16 +108,7 @@ pub(super) fn dispatch(
         SessionRoute::RestoreCheckpoint => {
             json(service.restore_checkpoint(&session(), &param(1), body(headers, payload)?)?)
         }
-        // 仮の受け手。CLI から一覧を取る処理を入れるまで（#2431）。
-        SessionRoute::GetSessionSkills => {
-            let id = session();
-            service.session(&id)?;
-            json(SessionSkillList {
-                session: id,
-                state: SkillListState::NotYet,
-                skills: Vec::new(),
-            })
-        }
+        SessionRoute::GetSessionSkills => json(service.session_skills(&session())?),
         SessionRoute::GetCheckpointDiff => {
             json(service.checkpoint_diff(&session(), &param(1), query(uri)?)?)
         }

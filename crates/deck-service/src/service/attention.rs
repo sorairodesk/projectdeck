@@ -64,6 +64,9 @@ impl Service {
                 return Err(conflict("この判断待ちはもう閉じている"));
             }
             check_answer(&item, &request.answer)?;
+            if let Some(suggestion) = &item.suggestion {
+                self.keep_idea_decision(suggestion, &request.answer)?;
+            }
             if item.kind == AttentionKind::Permission {
                 let (Some(session), Some(permission)) = (&item.session, &item.permission) else {
                     return Err(internal("権限の確認にセッションがない"));
@@ -151,6 +154,9 @@ impl Service {
         }
         if !duplicate && super::integrity_watch::is_integrity_ask(id) {
             self.deliver_integrity_answer(&item);
+        }
+        if !duplicate && let Some(suggestion) = &item.suggestion {
+            self.follow_idea_suggestion(suggestion);
         }
         if !duplicate {
             self.follow_answer_groups(runtime, &item);

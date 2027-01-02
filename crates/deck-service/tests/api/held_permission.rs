@@ -96,6 +96,7 @@ impl Work {
                 cache_read_tokens: 0,
                 cost_usd: 0.0,
             },
+            models: Vec::new(),
         })]);
         self.is(SessionState::Idle);
         self.h.service.pump_runtime();
