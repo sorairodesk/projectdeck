@@ -1443,7 +1443,33 @@ async fn board_agents_write_idea_reviews_only_through_the_review_tool() {
         .await;
         assert!(failed, "{body}: {message}");
     }
+    for confidence in [
+        serde_json::json!(101),
+        serde_json::json!(-1),
+        serde_json::json!(80.5),
+        serde_json::json!("80"),
+    ] {
+        let arguments = serde_json::json!({
+            "number": 1, "recommend": "adopt", "text": "x", "confidence": confidence,
+        });
+        let (failed, message) =
+            cloud_tool(&b.app, &b.board, "board_idea_review", arguments.clone()).await;
+        assert!(failed, "{arguments}: {message}");
+    }
     assert_eq!(b.gh.0.lock().unwrap().calls.len(), calls);
+
+    let (failed, reviewed) = cloud_tool(
+        &b.app,
+        &b.board,
+        "board_idea_review",
+        serde_json::json!({ "number": 1, "recommend": "adopt", "text": "根拠", "confidence": 100 }),
+    )
+    .await;
+    assert!(!failed, "{reviewed}");
+    let state = b.gh.0.lock().unwrap();
+    let call = state.calls.last().unwrap();
+    assert!(call.iter().any(|a| a
+        == "body=<!-- deck-idea-review: adopt by=cloud -->\n<!-- deck-idea-confidence: 100 -->\n\n根拠"));
 }
 
 #[tokio::test]

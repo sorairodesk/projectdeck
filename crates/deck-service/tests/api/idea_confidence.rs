@@ -203,3 +203,94 @@ async fn open_suggestions_stay_under_the_cap_and_the_rest_follow() {
     assert_eq!(next.len(), 5);
     assert!(next.iter().all(|item| item.id != open[0].id));
 }
+
+/// `issue` に、確度が `confidence` の精査が付いた状態で取り直す。`n` は何番目の精査か。
+fn review(j: &Judged, issue: u32, confidence: Option<u8>, n: i64) {
+    change_work(j, issue, |work| {
+        work.triage = Some(IdeaTriage {
+            review: Some(IdeaReview {
+                recommend: IdeaRecommendation::Adopt,
+                text_markdown: format!("根拠{n}"),
+                by: Some("dot".into()),
+                at: at(T0 - 100 + n),
+                url: format!("https://example.com/{n}"),
+                confidence,
+            }),
+            hold: None,
+        });
+    });
+}
+
+async fn card_confidence(j: &Judged, issue: u32) -> Option<u8> {
+    let card = card_of(&j.h.state().await, issue);
+    card.display.idea.and_then(|idea| idea.confidence)
+}
+
+#[tokio::test]
+async fn a_scored_review_is_split_by_the_threshold() {
+    let j = ideas(&["上", "同じ", "下", "確度なし"]);
+    set(&j, Some(70), "s1").await;
+    review(&j, 1, Some(71), 1);
+    review(&j, 2, Some(70), 1);
+    review(&j, 3, Some(69), 1);
+    review(&j, 4, None, 1);
+
+    assert!(vetted(&j, 1).await);
+    assert!(vetted(&j, 2).await);
+    assert!(!vetted(&j, 3).await);
+    assert!(!vetted(&j, 4).await);
+    assert_eq!(card_confidence(&j, 1).await, Some(71));
+    assert_eq!(card_confidence(&j, 4).await, None);
+    assert_eq!(card_of(&j.h.state().await, 1).track.column, Column::Idea);
+    let open = suggestions(&j).await;
+    assert_eq!(open.len(), 1);
+    let suggestion = open[0].suggestion.as_ref().unwrap();
+    assert_eq!(suggestion.confidence, 69);
+    assert_eq!(suggestion.rationale_markdown, "根拠1");
+    assert!(open[0].ask.contains("精査の確度は 69%"), "{}", open[0].ask);
+
+    // 同じ精査を読み直しても、増えも出し直しもしない。
+    review(&j, 3, Some(69), 1);
+    j.h.service.poll_works().unwrap();
+    let same = suggestions(&j).await;
+    assert_eq!(same.len(), 1);
+    assert_eq!(same[0].id, open[0].id);
+
+    // 新しい精査に確度がなければ、提案を閉じる。
+    review(&j, 3, None, 2);
+    assert!(suggestions(&j).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_scored_review_without_a_threshold_does_nothing() {
+    let j = ideas(&["案1"]);
+    review(&j, 1, Some(100), 1);
+    assert!(!vetted(&j, 1).await);
+    assert!(suggestions(&j).await.is_empty());
+    assert_eq!(card_confidence(&j, 1).await, Some(100));
+}
+
+#[tokio::test]
+async fn a_review_and_a_judgment_ask_about_an_idea_only_once() {
+    let j = ideas(&["案1"]);
+    j.judge.confidence("案1", 40);
+    set(&j, Some(70), "s1").await;
+    j.run().await;
+    let judged = suggestions(&j).await.remove(0);
+
+    review(&j, 1, Some(50), 1);
+    let open = suggestions(&j).await;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].replaces.as_ref(), Some(&judged.id));
+    assert_eq!(open[0].suggestion.as_ref().unwrap().confidence, 50);
+    // 一括の判定の値は、カードの確度に入れない。
+    assert_eq!(card_confidence(&j, 1).await, Some(50));
+
+    choose(&j, &open[0], 0, "a1").await;
+    assert!(vetted(&j, 1).await);
+
+    // 材料が変わると印は外れ、聞き直さない。
+    review(&j, 1, Some(60), 2);
+    assert!(!vetted(&j, 1).await);
+    assert!(suggestions(&j).await.is_empty());
+}

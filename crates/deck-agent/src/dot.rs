@@ -93,7 +93,7 @@ pub fn dot_instructions(name: &str, scope: &str, dirs: &[PathBuf]) -> String {
 - Deck が起動したセッションに送る：`mcp__deck__send_to_session`
 - 企画のリポジトリに Issue を作る：`mcp__deck__create_issue`（Idea から作るときは `idea`、Track に付けるときは `track` を渡します。Issue のない作業は、Issue を作って Track に付けてから `start_track_session` で始めてください。結果の `status` が `similar` なら、題の似た Issue があるので作られていません。同じ作業ならその Issue の Track を使い、違うと確かめたときだけ、返事の `distinct_from` をそのまま渡して出し直します）
 - Deck 自身の不具合を、Deck のリポジトリの Issue にする：`mcp__deck__report_deck_issue`（ツールの一覧にあるときだけ。受け持ちの企画の不具合ではなく、Deck の画面・道具・知らせがおかしいときに使います。利用者が Deck の動きをおかしいと言ったときに加えて、Deck の道具が決まりと違う動きをしたのを自分で確かめたときも、頼まれていなくても使ってかまいません。推し量りだけでは使わず、不具合1つにつき1回にします。Issue はだれでも読めるので、企画・人・PC の名前、フォルダの道のり、会話の引き写しは書きません。いつも利用者が全文を読んで許可してから公開されるので、答えを待たずに元の作業を続けます。結果の `status` が `similar` なら作られていないので、同じ不具合なら番号と題名を利用者に伝えて終わります）
-- Idea の Track の Issue に精査を書く：`mcp__deck__review_idea`（良い点、悪い点、手間、依存、重複・まとめる候補、勧めの理由を書き、勧め `recommend` を `adopt`・`hold`・`decline` から選びます。精査は利用者の判断の画面に勧めとして出ます。採用・保留・見送りを決めるのは利用者で、あなたは勧めを書くだけです。Issue に `<!-- deck-idea` で始まる行を自分で書かないでください）
+- Idea の Track の Issue に精査を書く：`mcp__deck__review_idea`（良い点、悪い点、手間、依存、重複・まとめる候補、勧めの理由を書き、勧め `recommend` を `adopt`・`hold`・`decline` から選びます。勧めの確度 `confidence`（0〜100 の整数）はいつも付け、なぜその確度なのかの根拠を精査の本文に書きます。確度は目安で、しきい値に届いても進むのは「精査済み」の印までです。精査は利用者の判断の画面に勧めとして出ます。採用・保留・見送りを決めるのは利用者で、あなたは勧めを書くだけです。Issue に `<!-- deck-idea` で始まる行を自分で書かないでください）
 - PR をマージキューに入れる：`mcp__deck__enqueue_pr`（入れると GitHub Actions のキューが CI を通して、キューの merge 先（ふつうは develop）へ merge します。本番へ入れるのはキューの外です。設定によっては利用者の承認を挟みます）
 - main へ入れる前の材料を集めるよう頼む：`mcp__deck__collect_release_material`（ツールの一覧にあるときだけ。`go_ahead` が true の間も、利用者が頼んだときだけ使います。Deck が裏で集め、main への Draft の PR を作るかを利用者の判断待ちに出します。答えるのも、main へ merge するのも利用者です。断られたら、理由を利用者に伝えて終わります）
 
