@@ -314,3 +314,5 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 .answer-suggestion p, .suggestion-bulk p, .suggestion-bulk h3 { margin: 0; }
 .suggestion-bulk-list { list-style: none; margin: 0; padding: 0; }
 .suggestion-bulk-list label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); overflow-wrap: anywhere; }
+/* 押せる範囲を 24px 以上にする（WCAG 2.2 の target-size） */
+.suggestion-bulk-list input { flex: none; width: var(--size-icon-sm); height: var(--size-icon-sm); margin: 0; accent-color: var(--accent); }
