@@ -259,6 +259,8 @@ async function main() {
       await at.page.locator('[data-ui="bot-control-button"]').click();
       const panel = missing(at, ".bot-control-panel");
       await told(panel);
+      // コマンドパレットと同じく、枠は出て少しあとに焦点を取る。その前にボタンへ移すと、Enter が枠に行く。
+      await until(() => at.page.evaluate(() => document.activeElement?.closest(".bot-control-panel") != null), "焦点が枠の中に入った");
       await recovers(at, panel, at.page.locator(".bot-control-panel .bot-control-headline"));
       await finish(at);
     };
