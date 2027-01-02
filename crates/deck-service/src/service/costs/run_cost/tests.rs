@@ -207,7 +207,7 @@ fn reviews_without_a_cost_or_a_record_are_unknown() {
     ];
     std::fs::write(&file, lines.concat()).unwrap();
     let t1 = track("t1", &[2, 3, 4]);
-    let mut state = state(&[t1.clone()], vec![bind("a", "t1")]);
+    let mut state = state(std::slice::from_ref(&t1), vec![bind("a", "t1")]);
     let mut checked = review(3, "checked", 5);
     checked.basis = Some(ReviewBasis {
         source: ReviewSource::Check,
@@ -289,7 +289,7 @@ fn only_what_was_added_is_read_again() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(REVIEWS);
     let t1 = track("t1", &[1]);
-    let state = state(&[t1.clone()], vec![bind("a", "t1")]);
+    let state = state(std::slice::from_ref(&t1), vec![bind("a", "t1")]);
     let mut store = store(vec![turn("a", 1.0, &[])]);
     let mut memo = RunCostMemo::default();
     let mut cost = |store: &MemoryStore| {
