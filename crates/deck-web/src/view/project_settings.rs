@@ -398,7 +398,10 @@ fn IdeaConfidencePanel(project: ProjectId) -> impl IntoView {
         if busy.get_untracked() {
             return;
         }
-        let key = ideas::threshold_key(sent.get_value(), threshold, client::new_key);
+        let key = match sent.get_value() {
+            Some((value, key)) if value == threshold => key,
+            _ => client::new_key(),
+        };
         sent.set_value(Some((threshold, key.clone())));
         busy.set(true);
         error.set(None);

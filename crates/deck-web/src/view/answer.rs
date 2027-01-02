@@ -1095,7 +1095,11 @@ fn suggestion_view(item: &AttentionItem, found: IdeaSuggestion, sending: Sending
             }
         })
         .collect_view();
-    let head = suggestion::head(&found);
+    let head = format!(
+        "確度 {}%・勧め：{}",
+        found.confidence,
+        suggestion::recommend_label(found.recommend)
+    );
     view! {
         <div class="answer-suggestion" data-ui="answer-suggestion">
             <p><span class="chip">{head}</span></p>
