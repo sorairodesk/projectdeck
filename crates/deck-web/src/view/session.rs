@@ -1450,6 +1450,13 @@ fn SessionComposer(
     let provider = provider.unwrap_or(Provider::ClaudeCode);
     let closed = memo(move |_| session.with(|s| s.as_ref().and_then(codex::closed_note)));
     let is_codex = provider == Provider::Codex;
+    // 「/」の技能の一覧は、Claude Code の作業の会話だけ（#2431）。ほかの会話の欄は何も変えない。
+    let work = session.with_untracked(|s| {
+        s.as_ref()
+            .is_some_and(|s| s.role == Some(SessionRole::Work))
+    });
+    let completion = (work && provider == Provider::ClaudeCode)
+        .then(|| crate::view::skill_menu::skill_completion(id.get_value(), draft));
     let closing = Closing::new(memo(move |_| {
         session.with(|s| s.as_ref().is_some_and(codex::is_open))
     }));
@@ -1798,6 +1805,7 @@ fn SessionComposer(
             disabled=Signal::derive(move || closed.get().is_some())
             send_label=Signal::derive(move || if busy() { "順番待ちに入れる" } else { "送る" })
             preview=preview
+            completion=completion
         >
             <button type="button" aria-pressed=move || preview.get().to_string() on:click=click_fn(move |_| preview.update(|p| *p = !*p))>
                 {move || if preview.get() { "編集に戻る" } else { "プレビュー" }}

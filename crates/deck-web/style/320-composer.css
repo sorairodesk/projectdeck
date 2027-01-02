@@ -32,6 +32,21 @@
 .send-button { flex: none; width: var(--size-icon-lg); height: var(--size-icon-lg); min-height: var(--size-icon-lg); padding: 0; color: var(--accent-ink); background: var(--accent-fill); border-color: var(--accent-line); border-radius: var(--radius-round); }
 .send-button:hover:not(:disabled) { background: var(--accent-fill); border-color: var(--accent); }
 .composer-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); min-width: 0; }
+/* 「/」の技能の一覧（view/skill_menu.rs、#2431）。欄の上に重ねて出し、長ければ中を送る。流れの中に
+   置くと、焦点が外れて一覧が消えたときに下のボタンが動き、押したクリックが空振りする */
+.composer-field:has(> .skill-menu-slot) { position: relative; }
+.skill-menu-slot { position: absolute; inset-inline: 0; bottom: 100%; display: grid; margin-bottom: var(--space-2); }
+.skill-menu-slot[hidden] { display: none; }
+.skill-menu-note { margin: 0; padding: var(--space-2) var(--space-4); background: var(--surface-card); border: var(--border-hair) solid var(--line-strong); border-radius: var(--radius-card); box-shadow: var(--shadow-pop); }
+/* 会話が短いと欄が画面の上のほうにあるので、高さは低いほうの上限にする */
+.skill-menu { position: relative; display: grid; gap: var(--space-1); max-height: var(--size-composer-max-narrow); padding: var(--space-2); overflow-y: auto; background: var(--surface-card); border: var(--border-hair) solid var(--line-strong); border-radius: var(--radius-card); box-shadow: var(--shadow-pop); }
+.skill-option { display: flex; align-items: baseline; justify-content: flex-start; gap: var(--space-4); min-width: 0; text-align: start; background: transparent; border-color: transparent; }
+.skill-option[aria-selected="true"] { color: var(--accent-ink); background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); border-color: var(--accent-line); }
+.skill-name { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
+.skill-description { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-muted); font-size: var(--text-note); }
+@media (pointer: coarse), (max-width: 759px) {
+  .skill-option { min-height: var(--size-touch); }
+}
 /* 「今すぐ伝える」（#487）の確かめ。今の手を止めるので、押したあとにもう一度聞く */
 .tell-now { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5); color: var(--ink); background: var(--danger-fill); border: var(--border-plate) solid var(--danger); border-radius: var(--radius-control); }
 .tell-now p { margin: 0; }

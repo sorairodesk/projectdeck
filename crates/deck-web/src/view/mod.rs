@@ -86,6 +86,7 @@ mod send_queue;
 mod session;
 mod share_panel;
 mod side_rail;
+mod skill_menu;
 mod small;
 mod snooze;
 mod start_thread;

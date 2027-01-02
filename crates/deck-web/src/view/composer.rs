@@ -241,6 +241,22 @@ impl Draft {
             .filter(|area| area.is_connected())
     }
 
+    /// 欄の文を `done` に入れ替え、焦点を欄に置く（技能の一覧で選んだ文。#2431）。送りはしない。
+    ///
+    /// [`Draft::insert`] と違い、欄の値とカーソルはこの場で決める（次の描画を待ってカーソルを置くと、
+    /// その前に打った文字より手前へ戻り、文字の順が入れ替わる）。欄が片付いていたら何もせず `false`。
+    pub fn complete(self, done: Inserted) -> bool {
+        let Some(area) = self.area() else {
+            return false;
+        };
+        let caret = composer::utf16_index(&done.text, done.caret);
+        area.set_value(&done.text);
+        let _ = area.focus();
+        let _ = area.set_selection_range(caret, caret);
+        self.text.try_set(done.text);
+        true
+    }
+
     /// 書く欄へ焦点を戻す（押したボタンへ焦点が移ってしまうブラウザで、押す前に欄にあったとき）。
     /// 欄が片付いていたら何もしない。
     pub fn refocus(self) {
@@ -417,6 +433,24 @@ impl ComposerSlot {
     }
 }
 
+/// 打つ途中の欄に候補を出すもの（技能の一覧。[`crate::view::skill_menu`]）。欄は打った文、キー、焦点を
+/// 渡し、候補の一覧を欄の上に置く。書けない間とプレビューの間は、キーを渡さず一覧も出さない。
+#[derive(Clone)]
+pub struct Completion {
+    /// 打って欄の文が変わった（前の文と後の文）。
+    pub typed: Callback<(String, String)>,
+    /// 欄で押されたキー。候補が受け取ったら `true` を返し、欄は何もしない。
+    pub key: Callback<web_sys::KeyboardEvent, bool>,
+    /// 欄の焦点が入った・外れた。
+    pub focus: Callback<bool>,
+    /// 欄が操っている一覧の `id`（`aria-controls`）。一覧がなければ `None`。
+    pub controls: Signal<Option<String>>,
+    /// 選んでいる項目の `id`（`aria-activedescendant`）。
+    pub active: Signal<Option<String>>,
+    /// 欄の上に置く一覧。
+    pub above: ViewFn,
+}
+
 /// 指で触る端末か（`(pointer: coarse)`。幅では決めない。350-touch.css と同じ見方）。
 pub fn is_touch() -> bool {
     let Some(window) = web_sys::window() else {
@@ -471,6 +505,9 @@ pub fn Composer(
     /// あれば、true のあいだ入力欄の代わりに Markdown の見た目を出す。
     #[prop(optional)]
     preview: Option<RwSignal<bool>>,
+    /// あれば、打つ途中の欄に候補を出す。
+    #[prop(optional_no_strip)]
+    completion: Option<Completion>,
     #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
     let staged = draft.staged;
@@ -575,6 +612,17 @@ pub fn Composer(
         }
     };
 
+    // 候補を出せるのは、書けて、プレビューでないときだけ。
+    let completing = move || !disabled.get() && !previewing();
+    let completion = StoredValue::new(completion);
+    let (controls, active, above) = completion.with_value(|c| {
+        c.as_ref().map_or_else(Default::default, |c| {
+            (Some(c.controls), Some(c.active), Some(c.above.clone()))
+        })
+    });
+    let controls = move || controls.and_then(|c| c.get());
+    let active = move || active.and_then(|a| a.get());
+
     let field = move || {
         view! {
             <textarea
@@ -584,6 +632,19 @@ pub fn Composer(
                 // CSS で伸ばすときの、何も書いていないときの行数。
                 style=format!("--composer-rows: {rows}")
                 aria-label=label
+                aria-autocomplete=move || controls().map(|_| "list")
+                aria-controls=controls
+                aria-activedescendant=active
+                on:focus=move |_| {
+                    if let Some(c) = completion.get_value() {
+                        c.focus.run(true);
+                    }
+                }
+                on:blur=move |_| {
+                    if let Some(c) = completion.try_get_value().flatten() {
+                        c.focus.try_run(false);
+                    }
+                }
                 placeholder=crate::composer::placeholder_for(placeholder, is_touch())
                 // プレビューの間も欄は残し、隠すだけにする（引用を入れるとき、押した操作の中で
                 // 焦点を移せるように）。
@@ -594,7 +655,12 @@ pub fn Composer(
                 readonly=move || disabled.get()
                 prop:value=move || draft.text.get()
                 on:input=change_fn(move |ev| {
-                    draft.text.set(event_target_value(&ev));
+                    let before = draft.text.get_untracked();
+                    let after = event_target_value(&ev);
+                    draft.text.set(after.clone());
+                    if let Some(c) = completion.get_value() {
+                        c.typed.run((before, after));
+                    }
                     fit();
                 })
                 on:paste=move |ev| {
@@ -612,6 +678,11 @@ pub fn Composer(
                     }
                 }
                 on:keydown=move |ev| {
+                    if untrack(completing)
+                        && completion.get_value().is_some_and(|c| c.key.run(ev.clone()))
+                    {
+                        return;
+                    }
                     let key = ev.key();
                     let stroke = Keystroke {
                         key: &key,
@@ -636,6 +707,9 @@ pub fn Composer(
                     "長すぎたので、下書きは先頭の部分だけを残しています。"
                 </p>
             </Show>
+            {above.map(|above| view! {
+                <div class="skill-menu-slot" hidden=move || !completing()>{above.run()}</div>
+            })}
             <div class="composer-row">
                 {field()}
                 {move || previewing().then(|| view! {

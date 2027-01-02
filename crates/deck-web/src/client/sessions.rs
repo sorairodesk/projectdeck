@@ -2,8 +2,8 @@ use deck_api::{
     AgentList, AttachmentId, AttachmentRef, BindingRequest, BlockBody, BlockId, ChatPage,
     Checkpoint, CheckpointDiff, CheckpointList, CreateCheckpointRequest, Detail, IdempotencyKey,
     MessagePage, RestoreCheckpointOutcome, RestoreCheckpointRequest, SESSIONS_SCREEN, SendOutcome,
-    SendRequest, SessionDiff, SessionId, SessionResponse, SessionRoute, SpanQuery,
-    StartSessionRequest, TraceList, WorkBinding, trace_paths,
+    SendRequest, SessionDiff, SessionId, SessionResponse, SessionRoute, SessionSkillList,
+    SpanQuery, StartSessionRequest, TraceList, WorkBinding, trace_paths,
 };
 
 use super::{
@@ -76,6 +76,16 @@ pub async fn fetch_session(session: &SessionId) -> Result<SessionResponse, Clien
     json_call(
         "GET",
         &route::api_path(SessionRoute::GetSession, &[&session.0]),
+        None,
+    )
+    .await
+}
+
+/// 会話の技能の一覧（`GET /v2/sessions/{session}/skills`、#2431）。
+pub async fn fetch_session_skills(session: &SessionId) -> Result<SessionSkillList, ClientError> {
+    json_call(
+        "GET",
+        &route::api_path(SessionRoute::GetSessionSkills, &[&session.0]),
         None,
     )
     .await
