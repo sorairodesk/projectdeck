@@ -10,6 +10,10 @@
 .works-center .column-heading.col-preview { --tone: var(--stage-preview); }
 .works-center .column-heading.col-done { --tone: var(--stage-done); }
 .works-center .work-cards { gap: var(--space-4); }
+/* 完了の列の「今日／すべて」（#2295） */
+.works-center .done-range { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.works-center .done-range button[aria-pressed="true"] { color: var(--accent-ink); background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); border-color: var(--accent-line); font-weight: var(--weight-strong); }
+.works-center .done-empty { margin: 0; }
 
 /* 作業のカード：面は 140px で一定。上は直角・下だけ角丸。上面に 4px の進捗バーを置く。
    進捗は段階の位置（Idea 10・Todo 30・WIP 55・Preview 85・Done 100）で、残りは薄い色 */
