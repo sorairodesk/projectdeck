@@ -102,6 +102,7 @@ export async function suggestionChecks(browser, base) {
   const failed = (at) => bulkOf(at).locator('[data-ui="suggestion-bulk-failed"]');
   const reasonOf = (at) => bulkOf(at).getByRole("textbox", { name: "まとめて判断する理由" });
 
+  /// 違反は集めて返す。最初の画面で止めず、残りの画面も見る。
   async function sound({ page }, what) {
     await page.addScriptTag({ content: axeSource });
     const violations = await page.evaluate(
@@ -111,7 +112,7 @@ export async function suggestionChecks(browser, base) {
         ),
       TAGS,
     );
-    assert.deepEqual(violations, [], what);
+    return violations.map((violation) => `${what} ${violation}`);
   }
 
   const checks = {
@@ -255,22 +256,24 @@ export async function suggestionChecks(browser, base) {
       assert.deepEqual(at.errors, []);
     },
     async "提案の欄と、まとめて判断する欄を出した画面に、axe の違反がない"() {
+      const found = [];
       for (const look of [{ theme: "dark" }, { theme: "light" }, { mobile: true }]) {
         const what = JSON.stringify(look);
         const list = await open("#/attention", look);
         await box(list, TITLES[0]).check();
-        await sound(list, `選んだところ ${what}`);
+        found.push(...(await sound(list, `選んだところ ${what}`)));
         await choose(list, 1, APPROVE).click();
         await send(list).waitFor();
-        await sound(list, `確かめ ${what}`);
+        found.push(...(await sound(list, `確かめ ${what}`)));
         list.fail.add(SUGGESTIONS.find((s) => s.title === TITLES[0]).id);
         await send(list).click();
         await failed(list).waitFor();
-        await sound(list, `失敗 ${what}`);
+        found.push(...(await sound(list, `失敗 ${what}`)));
         const one = await open(`#/attention/${SUGGESTIONS[0].id}`, look);
         await one.page.locator('[data-ui="answer-suggestion"]').waitFor();
-        await sound(one, `1件 ${what}`);
+        found.push(...(await sound(one, `1件 ${what}`)));
       }
+      assert.deepEqual(found, []);
     },
   };
 
