@@ -104,6 +104,8 @@ pub const DATA_FILES: &[&str] = &[
     "weekly-reviews.json",
     // レビューの当たり外れの記録（#249）。
     "review-findings.jsonl",
+    // 独立レビューの費用の記録（#2832、`review-findings.jsonl` の横）。費用の台帳が読み、ほかから作り直せない。
+    "review-costs.jsonl",
     // MCP の窓口で呼ばれた道具の履歴（#244）。後から辿るための記録。
     "mcp-calls.jsonl",
     // MCP の窓口の道具ごとの範囲（#244）。画面と判断待ちで書いたもので、ほかから作り直せない。

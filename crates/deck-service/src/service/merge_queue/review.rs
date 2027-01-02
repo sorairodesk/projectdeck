@@ -44,6 +44,7 @@ use deck_sources::{MergeQueueGitHub, QueuePr};
 use super::super::bot_control::Tracked;
 use super::prechecks::Prints;
 use super::reread::TextAsk;
+use super::review_costs::{self, ReviewMeter};
 use super::*;
 
 /// レビューに失敗したら、この長さ待ってからやり直す。
@@ -249,7 +250,13 @@ impl SecondReview {
     /// 1人目が通した判断（`first`、担当 `who`）に2人目の判断を合わせる。止めるのは再現を付けた「誤り」
     /// だけで、そのときの担当は2人目。それ以外は1人目の判断のまま、理由に2人目の指摘か、読めなかった
     /// 理由を足す。当たり外れの記録には、1人目の判断（足す前の理由）と、止めたときだけ2人目の判断を残す。
-    fn look(&self, request: &PrReviewRequest, first: PrVerdict, who: String) -> Looked {
+    fn look(
+        &self,
+        request: &PrReviewRequest,
+        first: PrVerdict,
+        who: String,
+        meter: &ReviewMeter,
+    ) -> Looked {
         let name = self.reviewer.name();
         let mut findings = vec![(who.clone(), first.clone())];
         let mut reviewers = vec![who.clone()];
@@ -257,7 +264,9 @@ impl SecondReview {
             reason: format!("{}\n\n{text}", first.reason),
             ..first.clone()
         };
-        let verdict = match self.reviewer.review(request).and_then(with_reason) {
+        let reply = self.reviewer.review_counted(request);
+        meter.note(&name, &reply);
+        let verdict = match reply.verdict.and_then(with_reason) {
             Ok(mut second) => {
                 // 2人目の理由はモデルが PR を読んで書くので、記録の文を切る印を含めない。
                 second.reason = unmark(&second.reason);
@@ -475,7 +484,7 @@ fn taken_off(state: &StoredState, config: &QueueRepo, pr: &QueuePr) -> Option<St
 /// 当たれば AI を呼ばずに差し戻し、変更が前に AI が読んだ head（`known`）と同じなら前の判断を引き継ぐ。
 fn run_review(
     github: &dyn MergeQueueGitHub,
-    (reviewer, second): (&dyn PrReviewer, Option<&SecondReview>),
+    (reviewer, second, meter): (&dyn PrReviewer, Option<&SecondReview>, &ReviewMeter),
     (repo, base): (&RepoRef, &str),
     pr: &QueuePr,
     known: Known,
@@ -604,14 +613,16 @@ fn run_review(
         guide_files,
         tests: table,
     };
-    let verdict = reviewer
-        .review(&request)
+    let reply = reviewer.review_counted(&request);
+    meter.note(&reviewer.name(), &reply);
+    let verdict = reply
+        .verdict
         .and_then(with_reason)
         .map_err(|error| error.to_string())?;
     // 1人目が通したら、決めた区画かファイルに触る PR だけを2人目にも読ませる（#685）。
     let (verdict, reviewers, findings) = match second {
         Some(second) if verdict.pass && second.wanted(github, repo, base, &request.diff) => {
-            let looked = second.look(&request, verdict, who);
+            let looked = second.look(&request, verdict, who, meter);
             (looked.verdict, looked.reviewers, Some(looked.findings))
         }
         _ => (verdict, vec![who], None),
@@ -726,6 +737,7 @@ impl MergeQueue {
         pr: &QueuePr,
         guide: crate::ResolvedReview,
         issues: Vec<u32>,
+        meter: ReviewMeter,
     ) -> bool {
         let name = repo_key(&config.repo);
         let known = {
@@ -750,7 +762,7 @@ impl MergeQueue {
         let started = self.spawn(key, config.review_parallel.max(1), move || {
             run_review(
                 &*github,
-                (&*reviewer, second.as_ref()),
+                (&*reviewer, second.as_ref(), &meter),
                 (&repo, &base),
                 &pr,
                 known,
@@ -1146,7 +1158,13 @@ impl Service {
                         queue.forget_declined(&config.repo, pr.number);
                     }
                     let issues = self.pr_issues(config, pr)?;
-                    if queue.start_review(config, pr, self.review_guide(&config.project), issues) {
+                    if queue.start_review(
+                        config,
+                        pr,
+                        self.review_guide(&config.project),
+                        issues,
+                        self.review_meter(config, pr),
+                    ) {
                         let review = PrReview {
                             id: review_id(now, &item, &pr.head_sha),
                             project: config.project.clone(),
@@ -1183,6 +1201,19 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// `pr` のレビューで担当を呼んだ分を残す先（[`review_costs`]）。
+    fn review_meter(&self, config: &QueueRepo, pr: &QueuePr) -> ReviewMeter {
+        let findings = lock(&self.review_findings).path();
+        ReviewMeter {
+            file: findings.map(|path| review_costs::file_beside(&path)),
+            clock: self.clock.clone(),
+            project: config.project.clone(),
+            repo: repo_key(&config.repo),
+            pr: pr.number,
+            head: pr.head_sha.clone(),
+        }
     }
 
     /// 企画のレビューの決まり：AI の構成（`agent_repos` の `skills` の `review`）の今の `current` の、
@@ -1245,7 +1276,13 @@ impl Service {
                 Taken::Busy => return Ok(None),
                 Taken::Idle => {
                     let issues = self.pr_issues(config, pr)?;
-                    if queue.start_review(config, pr, self.review_guide(&config.project), issues) {
+                    if queue.start_review(
+                        config,
+                        pr,
+                        self.review_guide(&config.project),
+                        issues,
+                        self.review_meter(config, pr),
+                    ) {
                         // 前に読み始めてから題か本文が変わっていれば、今から読む方の指紋にする。
                         let print = Some(super::reread::text_print(pr));
                         if review.text_print != print {

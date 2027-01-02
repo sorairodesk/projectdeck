@@ -2238,6 +2238,45 @@ fn finished_turns_are_read_by_the_time_they_ended() {
 }
 
 #[test]
+fn the_models_of_a_finished_turn_are_kept_in_order() {
+    fn turn(models: &[&str]) -> DeckEvent {
+        DeckEvent::TurnFinished(TurnFinished {
+            session: SessionId("s".into()),
+            turn_id: None,
+            is_error: false,
+            stop_reason: None,
+            duration_ms: 0,
+            usage: Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cost_usd: 0.0,
+            },
+            models: models.iter().map(ToString::to_string).collect(),
+        })
+    }
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Vec<String>> {
+        store
+            .commit(at(10), vec![turn(&["main", "helper"]), turn(&[])])
+            .unwrap();
+        store
+            .finished_turns(at(0), at(20))
+            .unwrap()
+            .into_iter()
+            .map(|(_, turn)| turn.models)
+            .collect()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let kept = scenario(&mut sqlite);
+    assert_eq!(kept, scenario(&mut MemoryStore::default()));
+    assert_eq!(
+        kept,
+        vec![vec!["main".to_string(), "helper".into()], vec![]]
+    );
+}
+
+#[test]
 fn track_columns_start_with_the_column_before_the_period() {
     fn moved(id: &str, column: Column) -> DeckEvent {
         let mut track = track(id, &[]);

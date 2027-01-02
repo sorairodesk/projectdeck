@@ -8,7 +8,7 @@ use deck_store::{
 };
 
 /// いまの最新の版（提案の中身と答えの理由の欄を足す移行）。移行を足すときはここだけ直す。
-const LATEST: u32 = 50;
+const LATEST: u32 = 51;
 /// 提案の中身と答えの理由の移行（V49）の直前の版。
 const BEFORE_SUGGESTION: usize = 48;
 /// 影響の印の移行（V44）の直前の版。
