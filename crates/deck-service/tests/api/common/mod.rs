@@ -480,6 +480,7 @@ pub fn permission(id: &str, session: &str) -> AttentionItem {
         input_preview: "{}".into(),
         truncation: None,
         blocked_path: None,
+        cwd: None,
         approval: None,
     });
     item
@@ -507,6 +508,7 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         resolution: None,
         risk: None,
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: None,
         display: None,

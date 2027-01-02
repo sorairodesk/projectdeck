@@ -30,7 +30,7 @@ final class PresentationTests: XCTestCase {
             PermissionPreview(
                 PermissionRequest(
                     request_id: "r", tool_name: "Bash", tool_use_id: nil, block_id: nil, input_preview: input,
-                    truncation: truncated ? Truncation(shown_chars: 5, total_bytes: 900) : nil, blocked_path: nil,
+                    truncation: truncated ? Truncation(shown_chars: 5, total_bytes: 900) : nil, blocked_path: nil, cwd: nil,
                     approval: nil))
         }
         XCTAssertEqual(preview(#"{"command":"ls -l"}"#).text, "ls -l")
@@ -48,7 +48,7 @@ final class PresentationTests: XCTestCase {
                 PermissionRequest(
                     request_id: "r", tool_name: "report_deck_issue", tool_use_id: nil, block_id: nil,
                     input_preview: input,
-                    truncation: truncated ? Truncation(shown_chars: 5, total_bytes: 900) : nil, blocked_path: nil,
+                    truncation: truncated ? Truncation(shown_chars: 5, total_bytes: 900) : nil, blocked_path: nil, cwd: nil,
                     approval: nil),
                 display: AttentionDisplay(
                     kind_label: "権限の確認", title: "題", recommendation: nil, permission_input: shown,
@@ -94,7 +94,7 @@ final class PresentationTests: XCTestCase {
             PermissionRequest(
                 request_id: "r", tool_name: "Bash", tool_use_id: "t", block_id: "t", input_preview: preview,
                 truncation: Truncation(shown_chars: UInt32(preview.count), total_bytes: UInt32(bytes)),
-                blocked_path: nil, approval: nil)
+                blocked_path: nil, cwd: nil, approval: nil)
         }
         XCTAssertEqual(
             PermissionPreview.verifiedFullText(full, for: request(#"{"command":"echo"#, bytes: full.utf8.count)),
@@ -128,7 +128,7 @@ final class PresentationTests: XCTestCase {
                 id: id, kind: .permission, status: .open, ask: "?", options: nil, multi_select: nil, recommended: nil,
                 work: nil, session: "s-csv", permission: nil, answer: nil, created_at: now.addingTimeInterval(after),
                 resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil,
-                risk: nil, high_impact: nil, by_policy: nil, reversal: nil, suggestion: nil, display: nil)
+                risk: nil, high_impact: nil, touches_main: nil, by_policy: nil, reversal: nil, suggestion: nil, display: nil)
         }
         func state(_ attention: [AttentionItem]) -> DeckState {
             DeckState(

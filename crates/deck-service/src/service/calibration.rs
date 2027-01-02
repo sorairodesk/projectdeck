@@ -373,6 +373,7 @@ pub(crate) fn calibration_item(asked: &[(Asked, String)], now: Timestamp) -> Att
         resolution: None,
         risk: Some(RiskTier::Read),
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: None,
         display: None,

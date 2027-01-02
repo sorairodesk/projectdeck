@@ -416,6 +416,7 @@ pub(crate) fn integrity_item(
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,
@@ -578,6 +579,7 @@ fn fixed_note(ask: String, now: Timestamp) -> AttentionItem {
         resolution: None,
         risk: None,
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: None,
         display: None,

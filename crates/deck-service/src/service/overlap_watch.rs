@@ -804,6 +804,7 @@ fn pair_item(ask: &PairAsk, now: Timestamp) -> AttentionItem {
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,

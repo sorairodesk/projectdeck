@@ -1002,6 +1002,7 @@ fn open_decision(id: &str) -> AttentionItem {
         resolution: None,
         risk: None,
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -1689,4 +1690,40 @@ fn the_executor_tables_keep_their_keys() {
     approve(Some("a")).unwrap();
     assert!(approve(Some("a")).is_err(), "同じ判断待ち");
     assert!(approve(None).is_err(), "空の判断待ち");
+}
+
+/// 本番にかかわるかの申告（`touches_main`）と、確認の時の作業フォルダ（`cwd`）がない版の保存先にある
+/// 判断待ちは、どちらも「分からない」（`None`）として読む（#3129）。
+#[test]
+fn a_permission_saved_by_an_older_store_has_no_working_folder_and_no_production_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let mut item = open_decision("a1");
+    item.kind = AttentionKind::Permission;
+    item.permission = Some(PermissionRequest {
+        request_id: "r1".into(),
+        tool_name: "Bash".into(),
+        tool_use_id: None,
+        block_id: None,
+        input_preview: "{\"command\":\"git push origin feature/x\"}".into(),
+        truncation: None,
+        blocked_path: None,
+        cwd: None,
+        approval: None,
+    });
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 41).unwrap();
+        store
+            .commit(at(), vec![project(), DeckEvent::AttentionOpened(item)])
+            .unwrap();
+    }
+
+    let store = SqliteStore::open(location).unwrap();
+    let open = store.state().unwrap().open_attention;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].touches_main, None);
+    assert_eq!(open[0].permission.as_ref().unwrap().cwd, None);
 }

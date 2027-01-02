@@ -1182,11 +1182,15 @@ public struct PermissionRequest: Codable, Sendable, Equatable, Hashable {
 	public let truncation: Truncation?
 	/// 作業フォルダの外への書き込みなどで止められたパス。
 	public let blocked_path: String?
+	/// 確認を出した時の作業フォルダ（絶対パス。#3129）。起動時のフォルダではなく、途中の `cd` のあとの
+	/// フォルダを入れる。取れないときは省く（`None`）。省かれていれば分からないので、起動時のフォルダで
+	/// 埋めない。欄がない前の版の判断待ちは省く。
+	public let cwd: String?
 	/// 版を確かめて答える確認の、今の版と選べる答え（#90）。ある確認には [`AnswerRequest::approval`] を
 	/// 添えて答える。Claude の確認と、前の版のサービスにはない。
 	public let approval: ApprovalOffer?
 
-	public init(request_id: String, tool_name: String, tool_use_id: String?, block_id: BlockId?, input_preview: String, truncation: Truncation?, blocked_path: String?, approval: ApprovalOffer?) {
+	public init(request_id: String, tool_name: String, tool_use_id: String?, block_id: BlockId?, input_preview: String, truncation: Truncation?, blocked_path: String?, cwd: String?, approval: ApprovalOffer?) {
 		self.request_id = request_id
 		self.tool_name = tool_name
 		self.tool_use_id = tool_use_id
@@ -1194,6 +1198,7 @@ public struct PermissionRequest: Codable, Sendable, Equatable, Hashable {
 		self.input_preview = input_preview
 		self.truncation = truncation
 		self.blocked_path = blocked_path
+		self.cwd = cwd
 		self.approval = approval
 	}
 }
@@ -1326,6 +1331,10 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// 答えられる。印のない質問は、かかわるか分からないものとして利用者を待つ。ほかの判断待ちと、欄がない
 	/// 前の版の判断待ちは省く。
 	public let high_impact: Bool?
+	/// main（本番が追うブランチ）への反映か、本番にかかわるか（#3129）。`high_impact` のうち、この2つだけを
+	/// 分けて申告する欄。`Some(true)` はかかわる、`Some(false)` はかかわらないと頼んだ側が明示した、`None` は
+	/// 分からない（申告のない質問と、欄がない前の版の判断待ち）。`None` を `false` と同じに扱わない。
+	public let touches_main: Bool?
 	/// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。
 	/// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
 	/// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
@@ -1340,7 +1349,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
 	public let display: AttentionDisplay?
 
-	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, high_impact: Bool?, by_policy: Bool?, reversal: ReversalPlan?, suggestion: IdeaSuggestion?, display: AttentionDisplay?) {
+	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, high_impact: Bool?, touches_main: Bool?, by_policy: Bool?, reversal: ReversalPlan?, suggestion: IdeaSuggestion?, display: AttentionDisplay?) {
 		self.id = id
 		self.kind = kind
 		self.status = status
@@ -1361,6 +1370,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 		self.resolution = resolution
 		self.risk = risk
 		self.high_impact = high_impact
+		self.touches_main = touches_main
 		self.by_policy = by_policy
 		self.reversal = reversal
 		self.suggestion = suggestion

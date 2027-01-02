@@ -147,6 +147,7 @@ fn ask_item(held: &Held, now: Timestamp) -> AttentionItem {
         resolution: None,
         risk: Some(DotWriteKind::StartSession.risk()),
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,

@@ -1662,6 +1662,7 @@ mod tests {
             input_preview: "ls".into(),
             truncation: None,
             blocked_path: None,
+            cwd: None,
             approval: None,
         });
         assert!(!answers_in_one_tap(&with_permission));
@@ -1702,6 +1703,7 @@ mod tests {
                 input_preview: "ls".into(),
                 truncation: None,
                 blocked_path: None,
+                cwd: None,
                 approval: Some(deck_api::ApprovalOffer {
                     generation: generation.into(),
                     fingerprint: fingerprint.into(),
@@ -1736,6 +1738,7 @@ mod tests {
                 input_preview: "ls".into(),
                 truncation: None,
                 blocked_path: None,
+                cwd: None,
                 approval,
             });
             (shown.allow, shown.deny, shown.reason, shown.note)
@@ -1991,6 +1994,7 @@ mod tests {
             input_preview: "ls".into(),
             truncation: None,
             blocked_path: None,
+            cwd: None,
             approval: None,
         });
         assert!(shows_live_question(&permission));
@@ -2226,6 +2230,7 @@ mod tests {
             input_preview: "ls".into(),
             truncation: None,
             blocked_path: None,
+            cwd: None,
             approval: None,
         };
         assert!(can_allow(&request, None));

@@ -1044,6 +1044,7 @@ fn attention_row(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreError> 
                         "permission_total_bytes",
                     )?,
                     blocked_path: row.get("permission_blocked_path")?,
+                    cwd: None,
                     approval: None,
                 }),
                 None => None,
@@ -1073,6 +1074,7 @@ fn attention_row(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreError> 
                 risk: parse_known(row.get("risk")?),
                 // 列のない旧い版の保存先は、どの質問も印なし（かかわるか分からない）として読む。
                 high_impact: added_column(row, "high_impact")?,
+                touches_main: None,
                 by_policy: row.get("by_policy")?,
                 // 知らない値（後の版が足した段階）は、状態全体を読めなくせず、印なしとして読む。
                 reversal: match parse_known::<Reversibility>(row.get("reversibility")?) {

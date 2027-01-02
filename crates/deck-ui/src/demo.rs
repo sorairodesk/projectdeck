@@ -116,6 +116,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         resolution: None,
         risk: None,
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -136,6 +137,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         input_preview: "cargo run --bin migrate -- --dry-run".into(),
         truncation: None,
         blocked_path: None,
+        cwd: None,
         approval: None,
     });
     let mut decision = attention(

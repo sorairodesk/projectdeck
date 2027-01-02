@@ -32,6 +32,7 @@
   "recommended": 0,
   "resolved_at": "2026-12-01T08:10:00Z",
   "status": "answered",
+  "touches_main": false,
   "work": {
     "issue": 44,
     "project": "project-deck",

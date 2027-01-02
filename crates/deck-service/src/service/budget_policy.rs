@@ -912,6 +912,7 @@ fn budget_item(
         resolution: None,
         risk: stop.then_some(RiskTier::ReversibleWrite),
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: stop.then(|| ReversalPlan {
             reversibility: Reversibility::Instant,
