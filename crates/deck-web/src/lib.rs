@@ -79,6 +79,7 @@ pub mod schedules;
 pub mod search;
 pub mod search_log;
 pub mod search_stats;
+pub mod skill_menu;
 pub mod snooze;
 pub mod sort;
 pub mod steps;
