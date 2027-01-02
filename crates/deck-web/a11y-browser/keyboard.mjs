@@ -2,6 +2,7 @@
 // 判断待ちのキー（#383）と、判断待ちを開いたときの「見た」（#237・#254）も見る。
 // 判断待ちの続きのセッションの行と、入口の数の印（#482）も見る。
 // 広い画面の3つ並び（#384）と、UI pick の欄を開いたときの並び（#895）も見る。
+// Idea の提案の画面（#203）は、同じ見本のサーバーで suggestions.mjs が見る（キーボードの表とは別で、1つでも落ちれば失敗）。
 // 同じ流れで、焦点が移るたびに読み上げで聞こえるもの（役割・名前・状態）を記録し、読み上げで通せるかも見る。
 //
 // 使い方: node keyboard.mjs <deck-web の出力先> <API のオリジン>
@@ -31,6 +32,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import { serve } from "./run.mjs";
+import { suggestionChecks } from "./suggestions.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const baselinePath = path.join(here, "..", "a11y-keyboard-baseline.txt");
@@ -1812,6 +1814,8 @@ async function main() {
     }
     await desktop.close();
     await mobile.close();
+    // 下の早い戻りでも失敗が残るように、終了の値に入れる。
+    if (await suggestionChecks(browser, base)) process.exitCode = 1;
   } finally {
     await browser.close();
     server.closeAllConnections();
