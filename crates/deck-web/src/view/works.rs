@@ -856,8 +856,11 @@ fn TrackCardView(
             waiting,
             sessions,
             order,
+            running,
             ..
         } = card.get();
+        // 経過は1分ごとの「今」で、この札の文だけを作り直す（#1769）。
+        let running = running.map(|running| memo(move |_| running.line(minute.get())));
         // 止まっている・待っているわけがあれば、bot の様子の行に代えて出す（#2219）。全文は DOM に置いて CSS で
         // 1行に省くので、カードのリンクの読み上げの名前には全文が入る。
         let reason = cards::face_reason(order.as_ref());
@@ -889,6 +892,14 @@ fn TrackCardView(
                 None => agent_line(tone, agent, observed_at, sessions.steps).into_any(),
             }}
             <span class="work-meta">
+                {running.map(|line| view! {
+                    <span
+                        class=move || line.with(|l| if l.1 { "chip chip-warn" } else { "chip" })
+                        data-ui="work-running"
+                    >
+                        {move || line.with(|l| l.0.clone())}
+                    </span>
+                })}
                 {cards::face_tag(&tags).map(|tag| view! { <span class=cards::tag_class(tag)>{tag.to_owned()}</span> })}
                 {priority_chip(priority)}
             </span>

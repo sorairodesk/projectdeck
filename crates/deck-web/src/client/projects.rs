@@ -1,6 +1,7 @@
 use deck_api::{
     ICON_SUGGESTIONS_PATH, IconSuggestions, ProjectId, ProjectKind, ProjectRoute, ProjectSummary,
-    SetProjectActiveRequest, SetProjectKindsRequest, SuggestIconsRequest,
+    SetProjectActiveRequest, SetProjectKindsRequest, SetSlowRunSettingRequest, SlowRunSetting,
+    SlowRunSettingList, SuggestIconsRequest, TrackRoute,
 };
 use web_sys::{AbortSignal, Blob, RequestInit};
 
@@ -15,6 +16,19 @@ pub async fn set_project_active(
     let body = json_text(&SetProjectActiveRequest { active })?;
     let path = route::api_path(ProjectRoute::SetProjectActive, &[&project.0]);
     json_call("POST", &path, Some(body)).await
+}
+
+/// 企画ごとの「遅い」のしきい値（`GET /v2/slow-run-settings`、#1769）。
+pub async fn fetch_slow_run_settings() -> Result<SlowRunSettingList, ClientError> {
+    json_call("GET", TrackRoute::GetSlowRunSettings.path(), None).await
+}
+
+/// 「遅い」のしきい値を保存する（`POST /v2/slow-run-settings`）。省くと既定に戻す。
+pub async fn set_slow_run_setting(
+    request: &SetSlowRunSettingRequest,
+) -> Result<SlowRunSetting, ClientError> {
+    let body = json_text(request)?;
+    json_call("POST", TrackRoute::SetSlowRunSetting.path(), Some(body)).await
 }
 
 /// 企画の種類のタグを置き換える（`POST /v2/projects/{project}/kinds`）。

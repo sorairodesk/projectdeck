@@ -2,15 +2,20 @@
 //! AI を動かす PC とデータの PC、Claude のアカウント（#646）、dot の書き込みの承認、判断待ちの上限
 //! （#272）、予定（#843）、mod の設定、画面から足した企画を外すところ（#419）を置く。
 
-use deck_api::{IdempotencyKey, ProjectId, SetIdeaConfidenceSettingRequest};
+use deck_api::{
+    IdempotencyKey, ProjectId, SetIdeaConfidenceSettingRequest, SetSlowRunSettingRequest,
+    SlowRunThreshold,
+};
 use leptos::prelude::*;
 
 use crate::answer::limits;
+use crate::base::RetryKey;
 use crate::cards;
 use crate::claude_accounts::{self as accounts, Pick as AccountPick};
 use crate::client;
 use crate::deck;
 use crate::ideas;
+use crate::reconnect;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::add_project::{AddProjectHint, RemoveProjectPanel};
@@ -71,7 +76,7 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                 </PageHead>
                 // 保存の作法を先に書く（#360）。選ぶ欄はすぐ保存し、予定と mod の設定だけはボタンで保存する。
                 <p class="hint">
-                    "この画面の項目は、選ぶとすぐ保存され「保存しました」と出ます。予定・mod の設定・精査の確度のしきい値は、書き終えてから保存のボタンで保存します。"
+                    "この画面の項目は、選ぶとすぐ保存され「保存しました」と出ます。予定・mod の設定・精査の確度のしきい値・「遅い」の分は、書き終えてから保存のボタンで保存します。"
                 </p>
                 <ActivePanel shared=shared project=project.get_value() />
                 <IconPanel project=project.get_value() has_icon=has_icon />
@@ -81,6 +86,7 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                 <DotApprovalPanel shared=shared project=project.get_value() />
                 <AttentionLimitPanel project=project.get_value() />
                 <IdeaConfidencePanel project=project.get_value() />
+                <SlowRunPanel shared=shared project=project.get_value() />
                 <SchedulesPanel shared=shared project=project.get_value() />
                 <ModSettings project=project.get_value() pick=pick />
                 <AddProjectHint />
@@ -485,5 +491,153 @@ fn IdeaConfidencePanel(project: ProjectId) -> impl IntoView {
                 <p class="notice notice-error" role="alert">{message}</p>
             })}
         </details>
+    }
+}
+
+/// 実行を「遅い」と出すまでの時間（#1769）。既定・分の指定・警告しないから選ぶ。実行は止めない。
+#[component]
+fn SlowRunPanel(shared: Shared, project: ProjectId) -> impl IntoView {
+    let settings = load(client::fetch_slow_run_settings);
+    let project = StoredValue::new(project);
+    // 今の設定と既定の分。取れるまでは `None`（保存していなければ中が `None`）。
+    let current = memo(move |_| {
+        settings.data.with(|list| {
+            list.as_ref().map(|list| {
+                let mine = list
+                    .settings
+                    .iter()
+                    .find(|s| s.project == project.get_value());
+                (mine.and_then(|s| s.threshold), list.default_minutes)
+            })
+        })
+    });
+    // 打ちかけの値。打っていなければ今の値を出す。
+    let draft = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let saved = RwSignal::new(false);
+    // 失敗した保存を押し直すときは、同じ鍵で送る。
+    let retry = StoredValue::new(RetryKey::<Option<SlowRunThreshold>>::default());
+    let save = move |threshold: Option<SlowRunThreshold>| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(key) = retry.try_update_value(|retry| retry.key_for(&threshold, client::new_key))
+        else {
+            return;
+        };
+        busy.set(true);
+        error.set(None);
+        saved.set(false);
+        let request = SetSlowRunSettingRequest {
+            project: project.get_value(),
+            threshold,
+            idempotency_key: key,
+        };
+        spawn_local(async move {
+            match client::set_slow_run_setting(&request).await {
+                Ok(updated) => {
+                    retry.try_update_value(RetryKey::clear);
+                    settings.data.try_update(|list| {
+                        if let Some(list) = list {
+                            list.settings.retain(|s| s.project != updated.project);
+                            list.settings.push(updated);
+                        }
+                    });
+                    draft.try_set(None);
+                    saved.try_set(true);
+                    reread_state(shared).await;
+                }
+                Err(failure) => {
+                    error.try_set(Some(failure.to_string()));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    let locked = move || busy.get() || current.get().is_none();
+    let chosen = move || current.get().and_then(|c| c.0);
+    view! {
+        <details class="fold" open=true data-ui="slow-run-panel">
+            <summary>"「遅い」の警告"</summary>
+            <p>{move || current.get().map(|(threshold, default)| ideas::slow_run_text(threshold, default))}</p>
+            <label>
+                "分（1以上） "
+                <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    disabled=locked
+                    prop:value=move || {
+                        draft.get().unwrap_or_else(|| match chosen() {
+                            Some(SlowRunThreshold::Minutes(minutes)) => minutes.to_string(),
+                            _ => String::new(),
+                        })
+                    }
+                    on:input=change_fn(move |ev| {
+                        saved.set(false);
+                        draft.set(Some(event_target_value(&ev)));
+                    })
+                />
+            </label>
+            <div class="actions">
+                <button
+                    type="button"
+                    class="primary"
+                    disabled=move || locked() || draft.with(Option::is_none)
+                    on:click=click_fn(move |_| {
+                        match ideas::parse_slow_minutes(&draft.get_untracked().unwrap_or_default()) {
+                            Ok(minutes) => save(Some(SlowRunThreshold::Minutes(minutes))),
+                            Err(why) => error.set(Some(why.to_owned())),
+                        }
+                    })
+                >
+                    "保存"
+                </button>
+                <button
+                    type="button"
+                    disabled=move || busy.get() || chosen().is_none()
+                    on:click=click_fn(move |_| save(None))
+                >
+                    {move || current.get().map_or_else(
+                        || "既定に戻す".to_owned(),
+                        |(_, default)| format!("既定（{default}分）に戻す"),
+                    )}
+                </button>
+                <button
+                    type="button"
+                    disabled=move || locked() || chosen() == Some(SlowRunThreshold::Off)
+                    on:click=click_fn(move |_| save(Some(SlowRunThreshold::Off)))
+                >
+                    "警告しない"
+                </button>
+            </div>
+            <p class="hint">
+                "作業セッションが「作業中」のまま続いた時間で比べます。警告を出すだけで、実行は止めません。"
+            </p>
+            {move || saved.get().then(|| view! { <p class="hint" role="status">"保存しました"</p> })}
+            {move || settings.error.get().or_else(|| error.get()).map(|message| view! {
+                <p class="notice notice-error" role="alert">{message}</p>
+            })}
+        </details>
+    }
+}
+
+/// 状態を取り直して、看板のカードの `slow_at` を新しい設定の値にする。サービスは設定を変えても
+/// 知らせないためである。取れなければ、次に状態を読み直すときに変わる。
+async fn reread_state(shared: Shared) {
+    // 取る間に出来事が手元を進めたら、古い応答は捨ててもう一度取る。
+    for _ in 0..3 {
+        let Ok((fetched, _)) = client::fetch_state().await else {
+            return;
+        };
+        let current = shared
+            .snapshot
+            .with_untracked(|s| s.as_ref().map(|s| s.rev));
+        let connection = shared.connection.get_untracked();
+        if reconnect::take_fetched(&connection, current, fetched.rev) {
+            shared.snapshot.set(Some(fetched));
+            return;
+        }
     }
 }
