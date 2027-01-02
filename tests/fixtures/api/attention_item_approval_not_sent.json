@@ -34,6 +34,7 @@
       "generation": "4f0c2a7e-1111-4222-8333-944455556666"
     },
     "block_id": "blk-12-2",
+    "cwd": "/home/deck/worktrees/project-deck",
     "input_preview": "{\"file_path\":\"Cargo.toml\",\"old_string\":\"[package]\"",
     "request_id": "req-7",
     "tool_name": "Edit",

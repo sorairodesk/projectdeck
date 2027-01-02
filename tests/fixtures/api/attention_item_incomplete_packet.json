@@ -24,6 +24,7 @@
     "Deck が別に振る"
   ],
   "status": "open",
+  "touches_main": false,
   "work": {
     "issue": 44,
     "project": "project-deck",

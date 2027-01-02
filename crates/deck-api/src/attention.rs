@@ -92,6 +92,11 @@ pub struct PermissionRequest {
     /// 作業フォルダの外への書き込みなどで止められたパス。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_path: Option<String>,
+    /// 確認を出した時の作業フォルダ（絶対パス。#3129）。起動時のフォルダではなく、途中の `cd` のあとの
+    /// フォルダを入れる。取れないときは省く（`None`）。省かれていれば分からないので、起動時のフォルダで
+    /// 埋めない。欄がない前の版の判断待ちは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// 版を確かめて答える確認の、今の版と選べる答え（#90）。ある確認には [`AnswerRequest::approval`] を
     /// 添えて答える。Claude の確認と、前の版のサービスにはない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,6 +264,11 @@ pub struct AttentionItem {
     /// 前の版の判断待ちは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_impact: Option<bool>,
+    /// main（本番が追うブランチ）への反映か、本番にかかわるか（#3129）。`high_impact` のうち、この2つだけを
+    /// 分けて申告する欄。`Some(true)` はかかわる、`Some(false)` はかかわらないと頼んだ側が明示した、`None` は
+    /// 分からない（申告のない質問と、欄がない前の版の判断待ち）。`None` を `false` と同じに扱わない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touches_main: Option<bool>,
     /// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。
     /// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
     /// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
@@ -559,6 +569,7 @@ mod tests {
             resolution: None,
             risk: None,
             high_impact: Some(false),
+            touches_main: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -622,6 +633,30 @@ mod tests {
         let old = r#"{"id":"a","status":"answered","resolved_at":"2026-12-01T00:00:00Z"}"#;
         let resolved: AttentionResolved = serde_json::from_str(old).unwrap();
         assert_eq!(resolved.resolution, None);
+    }
+
+    #[test]
+    fn touches_main_keeps_unknown_apart_from_off_main() {
+        let old = r#"{"id":"a","kind":"question","status":"open","ask":"?","created_at":"2026-12-01T00:00:00Z","high_impact":false}"#;
+        let item: AttentionItem = serde_json::from_str(old).unwrap();
+        assert_eq!(item.touches_main, None, "high_impact から推し量らない");
+        let mut item = decision();
+        for touches_main in [None, Some(false), Some(true)] {
+            item.touches_main = touches_main;
+            let json = serde_json::to_value(&item).unwrap();
+            assert_eq!(json.get("touches_main").is_some(), touches_main.is_some());
+            let read: AttentionItem = serde_json::from_value(json).unwrap();
+            assert_eq!(read.touches_main, touches_main);
+        }
+    }
+
+    #[test]
+    fn a_permission_without_a_working_folder_reads_as_none() {
+        let old = r#"{"request_id":"r","tool_name":"Bash","input_preview":"{}"}"#;
+        let permission: PermissionRequest = serde_json::from_str(old).unwrap();
+        assert_eq!(permission.cwd, None);
+        let json = serde_json::to_value(&permission).unwrap();
+        assert_eq!(json.get("cwd"), None, "取れないときは欄を出さない");
     }
 
     #[test]

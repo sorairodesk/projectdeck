@@ -1156,6 +1156,7 @@ impl Service {
                         resolution: None,
                         risk,
                         high_impact,
+                        touches_main: None,
                         by_policy: None,
                         reversal,
                         display: None,

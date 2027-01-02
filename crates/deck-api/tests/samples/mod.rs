@@ -297,6 +297,7 @@ fn permission_attention() -> AttentionItem {
                 total_bytes: 912,
             }),
             blocked_path: None,
+            cwd: Some("/home/deck/worktrees/project-deck".into()),
             approval: None,
         }),
         answer: None,
@@ -309,6 +310,7 @@ fn permission_attention() -> AttentionItem {
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {
@@ -356,6 +358,7 @@ fn decision_attention() -> AttentionItem {
         resolution: None,
         risk: None,
         high_impact: Some(false),
+        touches_main: Some(false),
         by_policy: None,
         reversal: None,
         display: Some(AttentionDisplay {

@@ -42,6 +42,7 @@ fn item(id: &str, kind: AttentionKind) -> AttentionItem {
         resolution: None,
         risk: None,
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: None,
         display: None,
@@ -58,6 +59,7 @@ fn permission(request: &str, tool: &str, preview: String) -> PermissionRequest {
         input_preview: preview,
         truncation: None,
         blocked_path: None,
+        cwd: None,
         approval: None,
     }
 }

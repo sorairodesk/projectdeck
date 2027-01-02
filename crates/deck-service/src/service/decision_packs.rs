@@ -417,6 +417,7 @@ mod tests {
             resolution: None,
             risk: Some(RiskTier::Irreversible),
             high_impact: None,
+            touches_main: None,
             by_policy: None,
             reversal: None,
             display: None,

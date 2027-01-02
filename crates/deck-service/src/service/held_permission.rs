@@ -876,6 +876,7 @@ mod tests {
             input_preview: input.to_string(),
             truncation: None,
             blocked_path: None,
+            cwd: None,
             approval: None,
         }
     }

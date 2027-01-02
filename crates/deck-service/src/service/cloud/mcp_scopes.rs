@@ -248,6 +248,7 @@ fn scope_item(
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
         high_impact: None,
+        touches_main: None,
         by_policy: None,
         reversal: Some(ReversalPlan {
             reversibility: Reversibility::Instant,

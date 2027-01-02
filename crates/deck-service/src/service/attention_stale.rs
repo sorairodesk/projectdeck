@@ -680,6 +680,7 @@ mod tests {
             resolution: None,
             risk: None,
             high_impact: None,
+            touches_main: None,
             by_policy: None,
             reversal: None,
             display: None,
@@ -698,6 +699,7 @@ mod tests {
             input_preview: serde_json::to_string(write).unwrap(),
             truncation: None,
             blocked_path: None,
+            cwd: None,
             approval: None,
         });
         item

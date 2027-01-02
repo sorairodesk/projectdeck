@@ -224,7 +224,7 @@ final class AnswerQueueTests: XCTestCase {
     func testThePermissionViewIsRebuiltOnlyWhenAVersionedApprovalChanges() throws {
         let plain = PermissionRequest(
             request_id: "r", tool_name: "Bash", tool_use_id: nil, block_id: nil, input_preview: "ls",
-            truncation: nil, blocked_path: nil, approval: nil)
+            truncation: nil, blocked_path: nil, cwd: nil, approval: nil)
         XCTAssertEqual(ApprovalRefusal.viewVersion(plain), "")
 
         let open = try DeckJSON.decoder().decode(AttentionItem.self, from: fixture("attention_item_approval_open"))
@@ -233,7 +233,7 @@ final class AnswerQueueTests: XCTestCase {
         XCTAssertEqual(offer.choices, ["allow_once", "deny"])
         let changed = PermissionRequest(
             request_id: request.request_id, tool_name: request.tool_name, tool_use_id: nil, block_id: nil,
-            input_preview: request.input_preview, truncation: nil, blocked_path: nil,
+            input_preview: request.input_preview, truncation: nil, blocked_path: nil, cwd: nil,
             approval: ApprovalOffer(
                 generation: offer.generation, fingerprint: "another", choices: offer.choices, delivery: nil))
         XCTAssertNotEqual(ApprovalRefusal.viewVersion(request), ApprovalRefusal.viewVersion(changed))
