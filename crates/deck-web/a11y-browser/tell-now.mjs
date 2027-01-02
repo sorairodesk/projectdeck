@@ -629,6 +629,8 @@ async function main() {
       await at.page.keyboard.press("Control+Enter");
       await settled(() => at.sent.length === 2, "送った状態");
       assert.notEqual(at.sent[1].idempotency_key, at.sent[0].idempotency_key);
+      // 応答を画面が受け取る前に移ると、送っている途中の文として下書きに残る（#2343）。
+      await outbox(at).waitFor({ state: "detached" });
       await doubt(at).waitFor({ state: "detached" });
       await at.field.fill("次の文");
       await away(at);
@@ -705,7 +707,9 @@ async function main() {
     },
     async "注意の付いた文を送って断られたら、書き戻した文にも注意が付く"() {
       const at = await open({ state: "idle", answers: [UNKNOWN, { status: 409, json: { kind: "conflict", message: "今は送れない" } }] });
-      await at.field.fill(TEXT);
+      // 末尾の空白は欄に残ったまま送り、戻る。
+      const spaced = `${TEXT}\u3000`;
+      await at.field.fill(spaced);
       await at.page.keyboard.press("Control+Enter");
       await button(outbox(at), "欄に書き戻す").click();
       await warned(at);
@@ -713,7 +717,7 @@ async function main() {
       await at.page.keyboard.press("Control+Enter");
       await outbox(at).getByText(/今は送れない/).waitFor();
       await button(outbox(at), "取りやめて書き戻す").click();
-      assert.equal(await at.field.inputValue(), TEXT);
+      assert.equal(await at.field.inputValue(), spaced);
       await warned(at);
       assert.deepEqual(at.errors, []);
     },

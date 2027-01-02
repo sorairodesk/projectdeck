@@ -1551,3 +1551,80 @@ async fn closing_a_session_left_by_a_restart_ends_it_once_its_process_is_gone() 
     let refused = error(refused, ApiErrorKind::Conflict).await;
     assert_eq!(refused.hint, Some(ApiErrorHint::NewSession));
 }
+
+/// `initialize` に `answer` の行を返す偽の CLI で、作業と会話用の会話を持つサービスを作る。
+fn harness_answering(dir: &std::path::Path, answer: &str) -> Harness {
+    std::fs::create_dir_all("/tmp/ws").unwrap();
+    let program = dir.join("claude");
+    let script = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*) printf '%s\n' '{answer}' ;;
+  esac
+done
+"#
+    );
+    std::fs::write(&program, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&program, mode).unwrap();
+    let launcher = deck_agent::ProcessCliLauncher::default().with_program(&program);
+    let runtime = deck_agent::ClaudeRuntime::new(launcher, HostId("deck-server".into()));
+    harness_on(Box::new(runtime))
+}
+
+async fn skill_list(h: &Harness, id: &SessionId) -> (SkillListState, Vec<SessionSkill>) {
+    let path = format!("/v2/sessions/{}/skills", id.0);
+    let list: SessionSkillList = read(h.get(&path).await).await;
+    assert_eq!(&list.session, id);
+    (list.state, list.skills)
+}
+
+/// 技能の一覧（#2431）：作業の会話は CLI の答えから組み込みを除いて出し、終わったら「まだない」。
+/// 会話用には出さず、ない会話は 404。
+#[tokio::test]
+async fn work_sessions_list_the_skills_and_others_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = r#"{"type":"control_response","response":{"subtype":"success","request_id":"deck-skills","response":{"commands":[{"name":"compact","builtin":true},{"name":"check","description":"確かめる"}]}}}"#;
+    let h = harness_answering(dir.path(), answer);
+    let work = h.start(SessionRole::Work, "work").await.session.id;
+    let chat = h.start(SessionRole::Chat, "chat").await.session.id;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let (state, skills) = loop {
+        let listed = skill_list(&h, &work).await;
+        if listed.0 != SkillListState::NotYet {
+            break listed;
+        }
+        assert!(std::time::Instant::now() < deadline, "一覧が届かない");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(state, SkillListState::Ready);
+    let check = SessionSkill {
+        name: "check".into(),
+        description: "確かめる".into(),
+    };
+    assert_eq!(skills, [check]);
+    let not_offered = (SkillListState::NotOffered, Vec::new());
+    assert_eq!(skill_list(&h, &chat).await, not_offered);
+    error(
+        h.get("/v2/sessions/none/skills").await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+
+    let close = format!("/v2/sessions/{}/close", work.0);
+    h.post(&close, &serde_json::json!({})).await;
+    let not_yet = (SkillListState::NotYet, Vec::new());
+    assert_eq!(skill_list(&h, &work).await, not_yet);
+}
+
+/// CLI の答えが読めなくても会話は始まり、一覧は「まだない」のまま。
+#[tokio::test]
+async fn an_unreadable_skill_answer_leaves_the_session_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_answering(dir.path(), "これは JSON ではない");
+    let work = h.start(SessionRole::Work, "work").await.session.id;
+    let not_yet = (SkillListState::NotYet, Vec::new());
+    assert_eq!(skill_list(&h, &work).await, not_yet);
+}

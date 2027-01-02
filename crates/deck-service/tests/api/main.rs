@@ -82,6 +82,7 @@ mod search_log;
 mod send_queue;
 mod sessions;
 mod settings;
+mod slow_run;
 mod start_asks;
 mod start_cap;
 mod start_queue;

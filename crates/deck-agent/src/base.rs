@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use deck_api::{
-    AttentionId, DeckEvent, Effort, HostId, Rev, SendOutcome, SessionId, SessionRole,
+    AttentionId, DeckEvent, Effort, HostId, Rev, SendOutcome, SessionId, SessionRole, SessionSkill,
     TimelineEntry, TimelineKind, Timestamp, UsageTotal,
 };
 
@@ -520,6 +520,11 @@ pub trait AgentRuntime: Send {
     /// で、呼ぶ側は順番待ちに並べる（実装へ直接渡すと、順番待ちの一覧に出ず、取り消せない）。
     fn can_send_now(&self, _session: &SessionId) -> bool {
         false
+    }
+    /// 動いている作業の会話の CLI が持つ技能と独自のコマンド（組み込みは除く、#2431）。終わった会話、
+    /// 起こしていない会話、CLI の答えがまだか読めなかった会話は `None`。
+    fn skills(&self, _session: &SessionId) -> Option<Vec<SessionSkill>> {
+        None
     }
     /// Deck の画面を開いている人の発言を渡す（#1455）。`now` なら [`AgentRuntime::send_now`]、ほかは
     /// [`AgentRuntime::send`] と同じで、違うのは、止まっている会話を bot の停止中も起こせることだけ。

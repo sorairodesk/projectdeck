@@ -976,6 +976,7 @@ pub trait DeckStore:
     + BotOutboxStore
     + AgentConfigStore
     + HarnessStore
+    + crate::SlowRunStore
     + AttentionLimitStore
     + BotControlStore
     + AttentionPressureStore

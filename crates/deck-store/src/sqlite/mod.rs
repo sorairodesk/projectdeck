@@ -16,6 +16,7 @@ mod provenance;
 mod read;
 mod schema;
 mod send_queue;
+mod slow_run;
 mod trace;
 mod ui_pick;
 mod value;

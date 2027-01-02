@@ -143,6 +143,7 @@ impl Service {
         }
         round.into_inner().finish(&mut inner.moved);
         inner.fill_done_at(&mut tracks);
+        self.fill_running(&inner, &state, now, &mut tracks);
         laps.lap("看板");
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);
