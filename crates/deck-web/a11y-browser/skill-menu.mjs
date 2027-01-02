@@ -409,7 +409,8 @@ async function main() {
   await browser.close();
   web.close();
   web.closeAllConnections();
-  if (failed.length) process.exit(1);
+  // 通ったときも終わらせる。中継の接続が残ると node が終わらず、CI の job が時間切れになる。
+  process.exit(failed.length ? 1 : 0);
 }
 
 main().catch((error) => {
