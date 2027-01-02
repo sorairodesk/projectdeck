@@ -201,6 +201,7 @@ async function main() {
       for (const theme of ["dark", "light"]) {
         const at = await open({ mobile: true, theme });
         await reopen(at);
+        assert.ok((await menu(at).boundingBox()).y >= 0, "一覧が画面の上へはみ出す");
         await sound(at, `狭い画面の一覧（${theme}）`);
         await at.page.screenshot({ path: path.join(SHOTS, `list-mobile-${theme}.png`) });
         await options(at).nth(2).tap();
@@ -326,9 +327,12 @@ async function main() {
     },
     async "プレビューの間は一覧を隠し、編集に戻しても文は変わらず、キーは今までどおり"() {
       const at = await open();
+      const tool = (name) => at.page.locator(".composer-field").getByRole("button", { name, exact: true });
+      const before = await tool("プレビュー").boundingBox();
       await reopen(at);
       await type(at, "re");
-      const tool = (name) => at.page.locator(".composer-field").getByRole("button", { name, exact: true });
+      // 一覧は重ねて出すので、下のボタンは動かない（動くと、押したクリックが空振りする）。
+      assert.deepEqual(await tool("プレビュー").boundingBox(), before);
       await tool("プレビュー").click();
       await menu(at).waitFor({ state: "hidden" });
       await tool("編集に戻る").click();
@@ -383,6 +387,7 @@ async function main() {
       await press(at, "ArrowDown");
       assert.equal(await chosen(at), "/skill-00");
       assert.equal(await visible(), true);
+      assert.ok((await menu(at).boundingBox()).y >= 0, "一覧が画面の上へはみ出す");
       await sound(at, "長い一覧");
       await at.page.screenshot({ path: path.join(SHOTS, "long-desktop-dark.png") });
       assert.deepEqual(at.errors, []);
