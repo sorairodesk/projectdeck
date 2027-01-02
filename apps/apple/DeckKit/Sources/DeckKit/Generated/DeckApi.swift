@@ -2302,6 +2302,40 @@ public struct CardIdea: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 費用がどこまで取れたか。まだ実行がない Track は [`CardRun`] そのものを省く。
+public enum CardCostState: String, Codable, Sendable, Equatable, Hashable {
+	/// 全部の実行の費用が取れた。
+	case complete
+	/// 一部の実行の費用が取れない。[`CardRun::cost_micro_usd`] は取れた分で、実際はそれ以上。
+	case partial
+	/// どの実行の費用も取れない。[`CardRun::cost_micro_usd`] は省く（0 ドルとは別）。
+	case unknown
+}
+
+/// 1本の Track の実行の記録（[`crate::CardDisplay::run`]）。
+public struct CardRun: Codable, Sendable, Equatable, Hashable {
+	public let cost_state: CardCostState
+	/// カードに出す費用の文言（`API換算 $1.23`、`API換算 $1.23以上`、`費用不明`）。
+	public let cost_label: String
+	/// 取れた費用の合計（100万分の1ドル）。[`CardCostState::Unknown`] では省く。
+	public let cost_micro_usd: Int64?
+	/// 費用が取れなかった理由。1件が1行の文。[`CardCostState::Complete`] では空。
+	public let missing: [String]?
+	/// カードに出すモデルの文言（`Opus 5.6`、`Opus 5.6 ほか1`）。モデルが分からなければ省く。
+	public let model_label: String?
+	/// 使ったモデルの名前すべて。先頭が代表。詳細に全部出す。
+	public let models: [String]?
+
+	public init(cost_state: CardCostState, cost_label: String, cost_micro_usd: Int64?, missing: [String]?, model_label: String?, models: [String]?) {
+		self.cost_state = cost_state
+		self.cost_label = cost_label
+		self.cost_micro_usd = cost_micro_usd
+		self.missing = missing
+		self.model_label = model_label
+		self.models = models
+	}
+}
+
 /// カードに描く値。deck-service が計算し、画面は描くだけにする。
 public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 出すタグ（3つまで）。`kanban:`、`priority:`、列と同じ意味のタグは除いてある。
@@ -2339,8 +2373,10 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// Idea の精査と保留（#163）。Idea の列の Track で、精査か続いている保留があるときに入る。サービスが
 	/// 表示の時点で決めたもので、画面は描くだけにする。なければ省く。
 	public let idea: CardIdea?
+	/// 実行の費用と使ったモデル（#2832）。まだ実行がない Track と、この欄を返す前のサービスでは省く。
+	public let run: CardRun?
 
-	public init(tags: [String], issue: CardIssue?, issues: [CardIssue]?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?, idea: CardIdea?) {
+	public init(tags: [String], issue: CardIssue?, issues: [CardIssue]?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?, idea: CardIdea?, run: CardRun?) {
 		self.tags = tags
 		self.issue = issue
 		self.issues = issues
@@ -2354,6 +2390,7 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 		self.lane_overlaps = lane_overlaps
 		self.proposed_by = proposed_by
 		self.idea = idea
+		self.run = run
 	}
 }
 
@@ -2621,7 +2658,8 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	/// 頼んだエージェントに渡せる判断待ち（[`AttentionDisplay::can_edit`]）にだけ使える。
 	public let edits: String?
 	/// この答えを選んだ理由。まとめて判断しても、判断待ち1件ごとに持つ。記録に残すための欄で、ない答え（前の
-	/// 版を含む）は理由なし。保存の実装（#203）が入るまでは残らない。
+	/// 版を含む）は理由なし。複数の提案をまとめて判断するときは、同じ答えと理由を
+	/// 判断待ち1件ずつに送る（まとめて送るルートはない）。
 	public let reason: String?
 
 	public init(indexes: [UInt32], edits: String?, reason: String?) {
@@ -5445,7 +5483,9 @@ public struct IdeaList: Codable, Sendable, Equatable, Hashable {
 public struct IdeaReview: Codable, Sendable, Equatable, Hashable {
 	/// 勧め。
 	public let recommend: IdeaRecommendation
-	/// 精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。
+	/// 精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。確度のある
+	/// 精査では、これが確度の根拠にもなる（提案にするときは [`crate::IdeaSuggestion::rationale_markdown`] に
+	/// 入れる）。
 	public let text_markdown: String
 	/// 書いたエージェントの名前（目印に書いたもの。`muse`、`dot` など）。書いていなければ省く。
 	public let by: String?
@@ -5455,7 +5495,7 @@ public struct IdeaReview: Codable, Sendable, Equatable, Hashable {
 	public let url: String
 	/// 確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは
 	/// 「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を
-	/// 含む）は「確度なし」として省き、自動で進めない。
+	/// 含む）は「確度なし」として省き、自動で進めない。コメントでの書き方は [`idea_review_comment_scored`]。
 	public let confidence: UInt8?
 
 	public init(recommend: IdeaRecommendation, text_markdown: String, by: String?, at: Date, url: String, confidence: UInt8?) {
@@ -7280,6 +7320,43 @@ public struct SessionSaid: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 技能か独自のコマンド1つ。
+public struct SessionSkill: Codable, Sendable, Equatable, Hashable {
+	/// 名前。先頭の「/」は付けない。
+	public let name: String
+	/// 説明。CLI が返さなければ空。
+	public let description: String
+
+	public init(name: String, description: String) {
+		self.name = name
+		self.description = description
+	}
+}
+
+/// 技能の一覧の状態。
+public enum SkillListState: String, Codable, Sendable, Equatable, Hashable {
+	/// この会話では一覧を出さない。画面は「/」に何も出さない。
+	case notOffered = "not_offered"
+	/// 出す会話だが、一覧がまだない。画面は「技能の一覧はまだありません」と出す。
+	case notYet = "not_yet"
+	/// 一覧がある（0件のこともある）。
+	case ready
+}
+
+/// 会話の技能の一覧。
+public struct SessionSkillList: Codable, Sendable, Equatable, Hashable {
+	public let session: SessionId
+	public let state: SkillListState
+	/// [`SkillListState::Ready`] 以外では空。
+	public let skills: [SessionSkill]
+
+	public init(session: SessionId, state: SkillListState, skills: [SessionSkill]) {
+		self.session = session
+		self.state = state
+		self.skills = skills
+	}
+}
+
 /// 1つの先の設定を、この内容に置き換える（`POST /v2/agent-settings`）。省いた項目は継承に戻す。
 /// モデルが使えるかは、ここでは確かめず、起動のときに `claude` が確かめる。
 public struct SetAgentSettingsRequest: Codable, Sendable, Equatable, Hashable {
@@ -7526,6 +7603,65 @@ public struct SetProjectModRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 企画で選ぶ、「遅い」の警告のしかた。
+public enum SlowRunThreshold: Codable, Sendable, Equatable, Hashable {
+	/// この分数を超えて続いた実行を「遅い」にする。1 以上で、0 は `Invalid`。
+	case minutes(UInt32)
+	/// 警告しない。カードの `slow_at` を省き、記録もしない。
+	case off
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case minutes,
+			off
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case kind, data
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .kind) {
+			switch type {
+			case .minutes:
+				if let content = try? container.decode(UInt32.self, forKey: .data) {
+					self = .minutes(content)
+					return
+				}
+			case .off:
+				self = .off
+				return
+			}
+		}
+		throw DecodingError.typeMismatch(SlowRunThreshold.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for SlowRunThreshold"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .minutes(let content):
+			try container.encode(CodingKeys.minutes, forKey: .kind)
+			try container.encode(content, forKey: .data)
+		case .off:
+			try container.encode(CodingKeys.off, forKey: .kind)
+		}
+	}
+}
+
+/// `POST /v2/slow-run-settings`。
+public struct SetSlowRunSettingRequest: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 省くと、保存を消して既定に戻す。
+	public let threshold: SlowRunThreshold?
+	public let idempotency_key: IdempotencyKey
+
+	public init(project: ProjectId, threshold: SlowRunThreshold?, idempotency_key: IdempotencyKey) {
+		self.project = project
+		self.threshold = threshold
+		self.idempotency_key = idempotency_key
+	}
+}
+
 /// `POST /v2/tracks/{track}/after` の本文。前の Track と自動で始める設定を、まとめて置き換える。
 /// 自動で始めた結果は消え、条件がそろえばもう一度始める。
 public struct SetTrackAfterRequest: Codable, Sendable, Equatable, Hashable {
@@ -7542,6 +7678,76 @@ public struct SetTrackAfterRequest: Codable, Sendable, Equatable, Hashable {
 		self.auto_start = auto_start
 		self.prompt = prompt
 		self.idempotency_key = idempotency_key
+	}
+}
+
+/// 「遅い」の警告が出た実行1回の記録。同じ Track・セッション・始まりの記録は1つだけ。
+public struct SlowRun: Codable, Sendable, Equatable, Hashable {
+	public let track: TrackId
+	public let session: SessionId
+	/// 作業中が続き始めた時刻。
+	public let running_since: Date
+	/// 警告した時点のしきい値（分）。あとで設定を変えても変わらない。
+	public let threshold_minutes: UInt32
+	/// 警告を記録した時刻。
+	public let noticed_at: Date
+	/// 作業中でなくなった時刻。まだ続いていれば省く。遅れた長さは、この時刻と `running_since` の差から
+	/// `threshold_minutes` を引いたもの。
+	public let ended_at: Date?
+
+	public init(track: TrackId, session: SessionId, running_since: Date, threshold_minutes: UInt32, noticed_at: Date, ended_at: Date?) {
+		self.track = track
+		self.session = session
+		self.running_since = running_since
+		self.threshold_minutes = threshold_minutes
+		self.noticed_at = noticed_at
+		self.ended_at = ended_at
+	}
+}
+
+/// `GET /v2/slow-runs` の応答。
+public struct SlowRunList: Codable, Sendable, Equatable, Hashable {
+	/// 始まりの新しい順。
+	public let runs: [SlowRun]
+
+	public init(runs: [SlowRun]) {
+		self.runs = runs
+	}
+}
+
+/// `GET /v2/slow-runs` の問い合わせ。
+public struct SlowRunQuery: Codable, Sendable, Equatable, Hashable {
+	/// この Track の記録だけ。省くと全部の Track。
+	public let track: TrackId?
+
+	public init(track: TrackId?) {
+		self.track = track
+	}
+}
+
+/// 企画の「遅い」のしきい値。
+public struct SlowRunSetting: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 省くと保存していない（[`DEFAULT_SLOW_RUN_MINUTES`] 分で警告する）。警告しない企画は
+	/// [`SlowRunThreshold::Off`]。
+	public let threshold: SlowRunThreshold?
+
+	public init(project: ProjectId, threshold: SlowRunThreshold?) {
+		self.project = project
+		self.threshold = threshold
+	}
+}
+
+/// `GET /v2/slow-run-settings` の応答。
+public struct SlowRunSettingList: Codable, Sendable, Equatable, Hashable {
+	/// 保存していない企画の分（[`DEFAULT_SLOW_RUN_MINUTES`]）。画面はこの値を既定として出す。
+	public let default_minutes: UInt32
+	/// 保存してある企画の設定。ここにない企画は、`default_minutes` で警告する。
+	public let settings: [SlowRunSetting]
+
+	public init(default_minutes: UInt32, settings: [SlowRunSetting]) {
+		self.default_minutes = default_minutes
+		self.settings = settings
 	}
 }
 
@@ -7723,6 +7929,15 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 	/// 古ければ「観測できているが動きがない」、`freshness` が `fresh` でなければ「観測できていない」と
 	/// 分けて出す。セッションがないか、この欄を返す前のサービスでは省く。
 	public let moved_at: Date?
+	/// 最後に Done の列に入った時刻。Done でない Track、時刻が分からない Track、この欄を返す前の
+	/// サービスでは省く。[`Track::updated_at`] は列の移動のほかでも進むので、代わりにしない。
+	public let done_at: Date?
+	/// 作業セッションが「作業中」になり、そのまま続き始めた時刻（[`crate::SlowRun`] の数え方）。
+	/// 作業中で観測が新しいセッションがないときと、この欄を返す前のサービスでは省く。
+	public let running_since: Date?
+	/// この実行が「遅い」になる時刻（`running_since` に企画のしきい値を足したもの）。画面は今の時刻と
+	/// 比べるだけにする。`running_since` がないとき、警告しない企画、この欄を返す前のサービスでは省く。
+	public let slow_at: Date?
 	/// Track の Issue・PR・セッションに開いている判断待ちの数。0 より大きければ判断待ちとして出す。
 	public let open_attention: UInt32
 	/// つないだ PR のうち、開いているものか、いちばん新しいもの。
@@ -7739,12 +7954,15 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 	/// 読めないものは後ろに置く。`state` は応答を作った時点の値。なければ省く。
 	public let sessions: [CardSession]?
 
-	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?, sessions: [CardSession]?) {
+	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, done_at: Date?, running_since: Date?, slow_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?, sessions: [CardSession]?) {
 		self.track = track
 		self.activity = activity
 		self.freshness = freshness
 		self.observed_at = observed_at
 		self.moved_at = moved_at
+		self.done_at = done_at
+		self.running_since = running_since
+		self.slow_at = slow_at
 		self.open_attention = open_attention
 		self.pr = pr
 		self.sort_key = sort_key
@@ -8166,14 +8384,18 @@ public struct TurnFinished: Codable, Sendable, Equatable, Hashable {
 	public let stop_reason: String?
 	public let duration_ms: UInt32
 	public let usage: Usage
+	/// このターンで実際に動いたモデルの ID。先頭が主なモデル。分からないターンと、この欄を足す前の版の
+	/// 記録では空で、省く。
+	public let models: [String]?
 
-	public init(session: SessionId, turn_id: TurnId?, is_error: Bool, stop_reason: String?, duration_ms: UInt32, usage: Usage) {
+	public init(session: SessionId, turn_id: TurnId?, is_error: Bool, stop_reason: String?, duration_ms: UInt32, usage: Usage, models: [String]?) {
 		self.session = session
 		self.turn_id = turn_id
 		self.is_error = is_error
 		self.stop_reason = stop_reason
 		self.duration_ms = duration_ms
 		self.usage = usage
+		self.models = models
 	}
 }
 

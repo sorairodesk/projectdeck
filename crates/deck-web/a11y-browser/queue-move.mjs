@@ -9,6 +9,9 @@
 // merge 済みと別のリポジトリの同じ番号では出ないこと、本番に入ると言わないこと、狭い画面で横にはみ出さない
 // こと、axe の違反がないこと。画面の写真を queue-move/ に残す（見た目の確かめに使う）。
 //
+// カードの描き直し（#3135）も見る：観測の時刻だけが変わっても、カード、ボタン、入力の途中の値が残ること、押せる操作が
+// 変わると確かめは閉じ、断られたわけは次に押すまで残ること、モデルの欄は開き直すと読み直し、失敗しても前の値が残ること。
+//
 // 同じ看板のカードの面に止まっている・待っているわけが出るか（#2219、board-reason.mjs）も、ここから走らせる。
 
 import assert from "node:assert/strict";
@@ -240,6 +243,122 @@ async function main() {
         assert.deepEqual(at.sent, []);
         assert.deepEqual(at.errors, []);
       }
+    },
+    async "観測の時刻だけが変わると、面だけが新しくなり、要素と開いた欄と入力の途中の値は残る"() {
+      for (const mobile of [false, true]) {
+        const at = await open({ mobile, observed: SEEN });
+        await at.show();
+        await at.seen(SEEN);
+        const order = at.card.locator('[data-ui="track-order"]');
+        await at.press(order.locator("summary"));
+        const before = order.getByRole("checkbox").first();
+        await at.press(before);
+        const auto = order.getByRole("checkbox", { name: "前の Track がすべて merge されたら、作業を自動で始める" });
+        await at.press(auto);
+        const instruction = order.getByRole("textbox", { name: "自動で始めるときの指示" });
+        await instruction.fill("書きかけの指示");
+        const card = await at.card.elementHandle();
+        const button = await at.button("キューから外す").elementHandle();
+        const input = await instruction.elementHandle();
+        await at.observe(SEEN_LATER);
+        await at.card.locator(`.work-body .work-status[title*="${SEEN_LATER.shown}"]`).waitFor({ state: "attached" });
+        assert.ok(await card.evaluate((el) => el.isConnected), "カードが作り直された");
+        assert.ok(await button.evaluate((el) => el.isConnected), "ボタンが作り直された");
+        assert.ok(await input.evaluate((el) => el === document.activeElement), "入力の欄の焦点が消えた");
+        assert.equal(await instruction.inputValue(), "書きかけの指示");
+        assert.ok(await before.isChecked(), "選んだ前の Track が消えた");
+        assert.ok(await auto.isChecked(), "自動で始める指定が消えた");
+        assert.ok(await order.evaluate((el) => el.open), "開いた欄が閉じた");
+        if (mobile) {
+          assert.equal(await at.card.locator(".work-more-toggle").getAttribute("aria-expanded"), "true", "「操作・詳細」が閉じた");
+        }
+        assert.deepEqual(at.errors, []);
+      }
+    },
+    async "押せる操作が変わると確かめは閉じ、断られたわけは次に押すまで残る"() {
+      for (const mobile of [false, true]) {
+        const at = await open({ mobile, refuse: 1, observed: SEEN });
+        const refused = at.card.getByText(/キューから外せません：.*GitHub が断った/);
+        /// キューの件を差し替えて取り直させ、指を乗せる画面では指を乗せ直す。
+        const change = async (queue, time) => {
+          at.now.queue = queue;
+          await at.observe(time);
+          if (!mobile) await at.show();
+        };
+        const closed = async (ask) => {
+          assert.equal(await at.card.getByText(ask, { exact: true }).count(), 0, "確かめが残った");
+          assert.equal(await at.button("やめる").count(), 0, "確かめが残った");
+        };
+        await at.show();
+        await at.seen(SEEN);
+        await at.press(at.button("キューから外す"));
+        await at.press(at.button("外す"));
+        await refused.waitFor();
+
+        // 「外す」から「入れる」に替わる。
+        await change({ ...ENTRY, state: "removed" }, SEEN_LATER);
+        await at.button("キューに入れる").waitFor();
+        await closed(OUT_ASK);
+        assert.equal(await at.button("外す").count(), 0);
+        await refused.waitFor();
+
+        // ボタンがなくなる。
+        await change({ ...ENTRY, state: "merged" }, SEEN);
+        await at.card.locator(".queue-move").waitFor({ state: "detached" });
+        await refused.waitFor();
+
+        // ボタンが戻って押すと、わけは消える。
+        await change(null, SEEN_LATER);
+        await refused.waitFor();
+        await at.press(at.button("キューに入れる"));
+        await at.card.getByText(IN_ASK, { exact: true }).waitFor();
+        await refused.waitFor({ state: "detached" });
+
+        // 「入れる」の確かめを開いたまま「外す」に替わる。
+        await change(ENTRY, SEEN);
+        await at.button("キューから外す").waitFor();
+        await closed(IN_ASK);
+        assert.equal(await at.button("入れる").count(), 0);
+        assert.equal(at.sent.length, 1, "確かめる前に送った");
+        assert.deepEqual(at.errors, []);
+      }
+    },
+    async "モデルの欄は開き直すと読み直し、読み直しに失敗したら前の値を残してエラーを出す"() {
+      // 指を乗せる画面は欄が縮むと重ねが隠れるので、押して開いたままになる狭い画面で見る。
+      const at = await open({ mobile: true });
+      let answer = "first";
+      await at.page.route(/\/v2\/agent-defaults$/, async (route) => {
+        if (answer === "fail") {
+          return route.fulfill({ status: 500, json: { kind: "internal", message: "読めない" } });
+        }
+        const response = await route.fetch();
+        const defaults = await response.json();
+        if (answer === "second") defaults.models.push({ ...defaults.models[0], model: "reread-model" });
+        await route.fulfill({ response, json: defaults });
+      });
+      await at.show();
+      const panel = at.card.locator('[data-ui="track-model"]');
+      const summary = panel.locator("summary");
+      const select = panel.locator('[data-ui="track-model-select"]');
+      const added = select.locator('option[value="reread-model"]');
+      const failure = panel.getByText(/選べるモデルを取得できません：/);
+      await summary.tap();
+      await select.waitFor();
+      assert.equal(await added.count(), 0);
+      await summary.tap();
+      await select.waitFor({ state: "hidden" });
+      answer = "second";
+      await summary.tap();
+      await added.waitFor({ state: "attached" });
+      const options = await select.locator("option").allTextContents();
+      await summary.tap();
+      await select.waitFor({ state: "hidden" });
+      answer = "fail";
+      await summary.tap();
+      await failure.waitFor();
+      assert.ok(await select.isVisible(), "前の欄が消えた");
+      assert.deepEqual(await select.locator("option").allTextContents(), options, "前の値が消えた");
+      assert.deepEqual(at.errors, []);
     },
     async "返事を待つ間にカードを描き直しても、断られたわけが出る"() {
       const at = await open({ held: true, refuse: 1, observed: SEEN });

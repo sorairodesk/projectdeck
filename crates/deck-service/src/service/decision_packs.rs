@@ -253,6 +253,9 @@ fn redact_answer(answer: &mut AttentionAnswer, found: &mut Found) {
             if let Some(edits) = &mut choice.edits {
                 redact_in_place(edits, found);
             }
+            if let Some(reason) = &mut choice.reason {
+                redact_in_place(reason, found);
+            }
         }
         AttentionAnswer::Text(text) => redact_in_place(&mut text.text, found),
         AttentionAnswer::Allow(allow) => {
@@ -448,6 +451,21 @@ mod tests {
         let mut open = closed("o");
         open.status = AttentionStatus::Open;
         assert_eq!(decided_by(&open, Some(DecidedBy::User)), None);
+    }
+
+    #[test]
+    fn a_pack_hides_a_key_in_the_reason_of_a_choice() {
+        let secret = format!("ghp_{}", "a".repeat(36));
+        let mut item = closed("d");
+        item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: None,
+            reason: Some(format!("{secret} を使うから")),
+        }));
+        let pack = pack(&StoredState::default(), item, 7, DecidedBy::User);
+        let line = serde_json::to_string(&pack).unwrap();
+        assert!(!line.contains(&secret), "{line}");
+        assert!(line.contains("を使うから"), "{line}");
     }
 
     #[test]

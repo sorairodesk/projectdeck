@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-    CardIdea, Column, CoordinatorId, Freshness, IdempotencyKey, IssueNumber, PrRef, Priority,
-    ProjectId, RepoRef, SessionId, SessionState, Tag, Timestamp, TrackId, WorkRef,
+    CardIdea, CardRun, Column, CoordinatorId, Freshness, IdempotencyKey, IssueNumber, PrRef,
+    Priority, ProjectId, RepoRef, SessionId, SessionState, Tag, Timestamp, TrackId, WorkRef,
 };
 
 /// 会話の場所（チャンネル）。企画と Track から決まるので、表に保存しない。
@@ -340,6 +340,18 @@ pub struct TrackCard {
     /// 分けて出す。セッションがないか、この欄を返す前のサービスでは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_at: Option<Timestamp>,
+    /// 最後に Done の列に入った時刻。Done でない Track、時刻が分からない Track、この欄を返す前の
+    /// サービスでは省く。[`Track::updated_at`] は列の移動のほかでも進むので、代わりにしない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<Timestamp>,
+    /// 作業セッションが「作業中」になり、そのまま続き始めた時刻（[`crate::SlowRun`] の数え方）。
+    /// 作業中で観測が新しいセッションがないときと、この欄を返す前のサービスでは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_since: Option<Timestamp>,
+    /// この実行が「遅い」になる時刻（`running_since` に企画のしきい値を足したもの）。画面は今の時刻と
+    /// 比べるだけにする。`running_since` がないとき、警告しない企画、この欄を返す前のサービスでは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_at: Option<Timestamp>,
     /// Track の Issue・PR・セッションに開いている判断待ちの数。0 より大きければ判断待ちとして出す。
     pub open_attention: u32,
     /// つないだ PR のうち、開いているものか、いちばん新しいもの。
@@ -473,6 +485,9 @@ pub struct CardDisplay {
     /// 表示の時点で決めたもので、画面は描くだけにする。なければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idea: Option<CardIdea>,
+    /// 実行の費用と使ったモデル（#2832）。まだ実行がない Track と、この欄を返す前のサービスでは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<CardRun>,
 }
 
 /// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
@@ -529,6 +544,7 @@ impl Default for CardDisplay {
             lane_overlaps: Vec::new(),
             proposed_by: None,
             idea: None,
+            run: None,
         }
     }
 }
@@ -543,6 +559,9 @@ impl TrackCard {
             freshness: Freshness::Unobserved,
             observed_at: None,
             moved_at: None,
+            done_at: None,
+            running_since: None,
+            slow_at: None,
             open_attention: 0,
             pr: None,
             sort_key: String::new(),
@@ -840,5 +859,59 @@ mod tests {
         TrackCard::apply_update(&mut cards, archived);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].track.id, TrackId("b".into()));
+    }
+
+    #[test]
+    fn done_at_is_optional_in_json() {
+        let track: Track = serde_json::from_value(serde_json::json!({
+            "id": "a",
+            "project": "p",
+            "title": "t",
+            "column": "done",
+            "created_at": "2026-12-01T09:00:00Z",
+            "updated_at": "2026-12-01T09:00:00Z",
+        }))
+        .unwrap();
+        let mut card = TrackCard::unobserved(track);
+        let mut json = serde_json::to_value(&card).unwrap();
+        assert!(json.get("done_at").is_none(), "分からない時刻は書かない");
+        assert_eq!(
+            serde_json::from_value::<TrackCard>(json.clone()).unwrap(),
+            card
+        );
+
+        json["done_at"] = "2026-12-02T10:00:00Z".into();
+        card.done_at = serde_json::from_value(json["done_at"].clone()).unwrap();
+        assert!(card.done_at.is_some());
+        assert_eq!(serde_json::from_value::<TrackCard>(json).unwrap(), card);
+    }
+
+    #[test]
+    fn running_times_are_optional_in_json() {
+        let track: Track = serde_json::from_value(serde_json::json!({
+            "id": "a",
+            "project": "p",
+            "title": "t",
+            "column": "in_progress",
+            "created_at": "2026-12-01T09:00:00Z",
+            "updated_at": "2026-12-01T09:00:00Z",
+        }))
+        .unwrap();
+        let mut card = TrackCard::unobserved(track);
+        let mut json = serde_json::to_value(&card).unwrap();
+        for field in ["running_since", "slow_at"] {
+            assert!(json.get(field).is_none(), "ない時刻は書かない: {field}");
+        }
+        assert_eq!(
+            serde_json::from_value::<TrackCard>(json.clone()).unwrap(),
+            card
+        );
+
+        json["running_since"] = "2026-12-02T10:00:00Z".into();
+        json["slow_at"] = "2026-12-02T10:30:00Z".into();
+        card.running_since = serde_json::from_value(json["running_since"].clone()).unwrap();
+        card.slow_at = serde_json::from_value(json["slow_at"].clone()).unwrap();
+        assert!(card.running_since.is_some() && card.slow_at.is_some());
+        assert_eq!(serde_json::from_value::<TrackCard>(json).unwrap(), card);
     }
 }

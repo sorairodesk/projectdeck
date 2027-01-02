@@ -121,7 +121,8 @@ pub struct ChoiceAnswer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edits: Option<String>,
     /// この答えを選んだ理由。まとめて判断しても、判断待ち1件ごとに持つ。記録に残すための欄で、ない答え（前の
-    /// 版を含む）は理由なし。保存の実装（#203）が入るまでは残らない。
+    /// 版を含む）は理由なし。複数の提案をまとめて判断するときは、同じ答えと理由を
+    /// 判断待ち1件ずつに送る（まとめて送るルートはない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

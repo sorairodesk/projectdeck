@@ -892,6 +892,26 @@
       ],
       "type": "object"
     },
+    "CardCostState": {
+      "description": "費用がどこまで取れたか。まだ実行がない Track は [`CardRun`] そのものを省く。",
+      "oneOf": [
+        {
+          "const": "complete",
+          "description": "全部の実行の費用が取れた。",
+          "type": "string"
+        },
+        {
+          "const": "partial",
+          "description": "一部の実行の費用が取れない。[`CardRun::cost_micro_usd`] は取れた分で、実際はそれ以上。",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "どの実行の費用も取れない。[`CardRun::cost_micro_usd`] は省く（0 ドルとは別）。",
+          "type": "string"
+        }
+      ]
+    },
     "CardDisplay": {
       "description": "カードに描く値。deck-service が計算し、画面は描くだけにする。",
       "properties": {
@@ -992,6 +1012,17 @@
             }
           ],
           "description": "つないだ PR がマージキューで処理中なら、その状態（`キュー 2番目`、`本番に投入中` など）。"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "実行の費用と使ったモデル（#2832）。まだ実行がない Track と、この欄を返す前のサービスでは省く。"
         },
         "stale_agent": {
           "$ref": "#/$defs/CardBadge",
@@ -1189,6 +1220,52 @@
       ],
       "type": "object"
     },
+    "CardRun": {
+      "description": "1本の Track の実行の記録（[`crate::CardDisplay::run`]）。",
+      "properties": {
+        "cost_label": {
+          "description": "カードに出す費用の文言（`API換算 $1.23`、`API換算 $1.23以上`、`費用不明`）。",
+          "type": "string"
+        },
+        "cost_micro_usd": {
+          "description": "取れた費用の合計（100万分の1ドル）。[`CardCostState::Unknown`] では省く。",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost_state": {
+          "$ref": "#/$defs/CardCostState"
+        },
+        "missing": {
+          "description": "費用が取れなかった理由。1件が1行の文。[`CardCostState::Complete`] では空。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "model_label": {
+          "description": "カードに出すモデルの文言（`Opus 5.6`、`Opus 5.6 ほか1`）。モデルが分からなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "models": {
+          "description": "使ったモデルの名前すべて。先頭が代表。詳細に全部出す。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "cost_state",
+        "cost_label"
+      ],
+      "type": "object"
+    },
     "CardSession": {
       "description": "カードに出す、Track の作業セッション1つ（[`TrackCard::sessions`]）。",
       "properties": {
@@ -1266,7 +1343,7 @@
           "type": "array"
         },
         "reason": {
-          "description": "この答えを選んだ理由。まとめて判断しても、判断待ち1件ごとに持つ。記録に残すための欄で、ない答え（前の\n版を含む）は理由なし。保存の実装（#203）が入るまでは残らない。",
+          "description": "この答えを選んだ理由。まとめて判断しても、判断待ち1件ごとに持つ。記録に残すための欄で、ない答え（前の\n版を含む）は理由なし。複数の提案をまとめて判断するときは、同じ答えと理由を\n判断待ち1件ずつに送る（まとめて送るルートはない）。",
           "type": [
             "string",
             "null"
@@ -1667,7 +1744,7 @@
           ]
         },
         "confidence": {
-          "description": "確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは\n「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を\n含む）は「確度なし」として省き、自動で進めない。",
+          "description": "確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは\n「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を\n含む）は「確度なし」として省き、自動で進めない。コメントでの書き方は [`idea_review_comment_scored`]。",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -1681,7 +1758,7 @@
           "description": "勧め。"
         },
         "text_markdown": {
-          "description": "精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。",
+          "description": "精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。確度のある\n精査では、これが確度の根拠にもなる（提案にするときは [`crate::IdeaSuggestion::rationale_markdown`] に\n入れる）。",
           "type": "string"
         },
         "url": {
@@ -3223,6 +3300,17 @@
           },
           "description": "カードに描く値（タグ、Issue と PR の行き先、Agent の表示）。"
         },
+        "done_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後に Done の列に入った時刻。Done でない Track、時刻が分からない Track、この欄を返す前の\nサービスでは省く。[`Track::updated_at`] は列の移動のほかでも進むので、代わりにしない。"
+        },
         "freshness": {
           "$ref": "#/$defs/Freshness",
           "description": "`activity` の元にした観測の新しさ。応答を作った時刻（`generated_at`）で判定した値で、\n古い応答を出すときは [`Freshness::for_display`] で下げる。"
@@ -3277,12 +3365,34 @@
           ],
           "description": "つないだ PR のうち、開いているものか、いちばん新しいもの。"
         },
+        "running_since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "作業セッションが「作業中」になり、そのまま続き始めた時刻（[`crate::SlowRun`] の数え方）。\n作業中で観測が新しいセッションがないときと、この欄を返す前のサービスでは省く。"
+        },
         "sessions": {
           "description": "Track の作業セッションの履歴（#44）。Track かつないだ Issue に紐づいたセッションのうち、\n会話用と dot を除いたもの（役割の分からない Deck の外のセッションは含める）。今のセッションも\n終わったセッションも、作業を始めた時刻（[`CardSession::started_at`]）の新しい順に並べ、時刻が\n読めないものは後ろに置く。`state` は応答を作った時点の値。なければ省く。",
           "items": {
             "$ref": "#/$defs/CardSession"
           },
           "type": "array"
+        },
+        "slow_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "この実行が「遅い」になる時刻（`running_since` に企画のしきい値を足したもの）。画面は今の時刻と\n比べるだけにする。`running_since` がないとき、警告しない企画、この欄を返す前のサービスでは省く。"
         },
         "sort_key": {
           "description": "列の中の並び。画面はこの文字列の昇順（バイト順）に並べるだけにする。",

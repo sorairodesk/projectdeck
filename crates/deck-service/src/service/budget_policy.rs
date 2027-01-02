@@ -7,6 +7,9 @@
 //! - 測るものは読むだけ：5時間の枠は稼働状況の `claude_usage`（いまのブロックの `projected_tokens`
 //!   と、終わったブロックの最大 `largest_finished_tokens` を上限の目安にする）、費用は費用の台帳
 //!   （[`super::costs`]、直近7日）。
+//! - 5時間の枠の `stop` は、ブロックの最初の使用から最後の使用までが [`PROJECTION_SETTLE_SECS`] に
+//!   満たない間、見込みではなく実際に使った量で見る（#3130。使い始めは速さが大きく出るため）。
+//!   `warn` と `downgrade` は、いつも見込みで見る。
 //! - 下げるのは新しく始める作業セッションだけ。統括の dot・会話用・動いているセッションは変えない。
 //!   起動の要求（と fork の元）で決まったモデルは下げずに知らせるだけ。Track・企画・ハーネス・役割の
 //!   既定で決まったものは、下げる順（既定 `opus` → `sonnet`。`haiku` は書いたときだけ）の次へ。
@@ -48,6 +51,10 @@ const DEFAULT_ORDER: [&str; 2] = ["opus", "sonnet"];
 const SKIP_SECS: i64 = 24 * 60 * 60;
 /// 7日の費用を数える長さ（台帳の既定と同じ）。
 const DAY_SECS: i64 = 24 * 60 * 60;
+/// 5時間の枠の見込みを `stop` に使い始めるまでの、ブロックの最初の使用から最後の使用までの長さ（30分）。
+/// 見込みは「使った量 ×（1 + 残り時間 ÷ この長さ）」なので、短いほど大きく振れる。30分なら、残りが
+/// 長くても使った量の10倍までに収まる。
+const PROJECTION_SETTLE_SECS: i64 = 30 * 60;
 
 /// 推す選択肢：止めたままにする。
 const KEEP_OPTION: &str = "止めたままにする";
@@ -351,13 +358,56 @@ fn usd(micro: i64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
-/// 5時間の枠の見込みが、上限の目安の何%か（と、いまのブロックの始まり）。いまのブロックの見込みと
-/// 終わったブロックの最大がそろっていなければ `None`。
-pub(crate) fn five_hour_percent(usage: &ClaudeUsage) -> Option<(i64, Timestamp)> {
+/// いまのブロックの、上限の目安（終わったブロックの最大）に対する割合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FiveHour {
+    /// いまのブロックの始まり。
+    started_at: Timestamp,
+    /// 実際に使った量の割合（%）。
+    used: i64,
+    /// 見込みの割合（%）。見込みを出せないときは `None`。
+    projected: Option<i64>,
+    /// 見込みを `stop` に使えるだけの時間（[`PROJECTION_SETTLE_SECS`]）がたったか。
+    settled: bool,
+}
+
+/// 決まりの振る舞いが見る値。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FiveHourValue {
+    percent: i64,
+    /// 見込みの値か（`false` なら実際に使った量）。
+    projected: bool,
+}
+
+impl FiveHour {
+    /// `action` の決まりが比べる値。`stop` は、見込みが落ち着くまで実際に使った量を見る。`warn` と
+    /// `downgrade` は見込みだけを見る（見込みがなければ当てない）。
+    pub(crate) fn value_for(self, action: Action) -> Option<FiveHourValue> {
+        if action == Action::Stop && !self.settled {
+            return Some(FiveHourValue {
+                percent: self.used,
+                projected: false,
+            });
+        }
+        self.projected.map(|percent| FiveHourValue {
+            percent,
+            projected: true,
+        })
+    }
+}
+
+/// 5時間の枠を割合にする。いまのブロックと終わったブロックの最大がそろっていなければ `None`。
+pub(crate) fn five_hour(usage: &ClaudeUsage) -> Option<FiveHour> {
     let current = usage.current.as_ref()?;
-    let projected = current.projected_tokens?;
     let limit = usage.largest_finished_tokens.filter(|limit| *limit > 0)?;
-    Some((projected.saturating_mul(100) / limit, current.started_at))
+    let percent = |tokens: i64| tokens.saturating_mul(100) / limit;
+    let span = current.last_used_at.unix_secs() - current.first_used_at.unix_secs();
+    Some(FiveHour {
+        started_at: current.started_at,
+        used: percent(current.tokens.total()),
+        projected: current.projected_tokens.map(percent),
+        settled: span >= PROJECTION_SETTLE_SECS,
+    })
 }
 
 /// 使う「今回だけ」。起動が済んでから [`Service::use_budget_once`] で消す。
@@ -570,20 +620,27 @@ impl Service {
         state: &StoredState,
     ) -> Option<Hit<'a>> {
         // 測るのは要るときに1回だけ。
-        let mut five_hour: Option<Option<(i64, Timestamp)>> = None;
+        let mut five_hour: Option<Option<FiveHour>> = None;
         let mut week: Option<Option<CostLedger>> = None;
         for rule in rules.iter().filter(|rule| scope.covers(rule)) {
             match rule.measure {
                 Measure::FiveHourPercent(limit) => {
                     let reading = *five_hour.get_or_insert_with(|| self.five_hour_reading(state));
-                    if let Some((percent, period)) = reading
-                        && percent >= i64::from(limit)
+                    if let Some(reading) = reading
+                        && let Some(value) = reading.value_for(rule.action)
+                        && value.percent >= i64::from(limit)
                     {
+                        let what = if value.projected {
+                            "見込み"
+                        } else {
+                            "使った量"
+                        };
                         return Some(Hit {
                             rule,
-                            period,
+                            period: reading.started_at,
                             reading: format!(
-                                "5時間の枠の見込みが上限の目安の {percent}%（決まりは {limit}%）"
+                                "5時間の枠の{what}が上限の目安の {}%（決まりは {limit}%）",
+                                value.percent
                             ),
                         });
                     }
@@ -640,7 +697,7 @@ impl Service {
     }
 
     /// 5時間の枠を読む（CPU やプロセスは測らない）。稼働状況を測るものを決めていなければ読まない。
-    fn five_hour_reading(&self, state: &StoredState) -> Option<(i64, Timestamp)> {
+    fn five_hour_reading(&self, state: &StoredState) -> Option<FiveHour> {
         let monitor = self.host_monitor.get()?;
         let host = self.devices.service_host().clone();
         let sessions =
@@ -648,7 +705,7 @@ impl Service {
         monitor
             .claude_usage(self.clock.now(), &sessions)
             .as_ref()
-            .and_then(five_hour_percent)
+            .and_then(five_hour)
     }
 
     /// その ID の判断待ちがもうあるか（開いていても閉じていても）。
@@ -944,14 +1001,16 @@ mod tests {
         assert!(!plain_name(ALL_PROJECTS), "企画の ID と重ならない");
     }
 
-    #[test]
-    fn five_hour_percent_needs_a_projection_and_a_finished_block() {
-        let block = |projected: Option<i64>| ClaudeUsageBlock {
+    fn block(span: i64, tokens: i64, projected: Option<i64>) -> ClaudeUsageBlock {
+        ClaudeUsageBlock {
             started_at: at(3_600),
             ends_at: at(3_600 * 6),
             first_used_at: at(3_600),
-            last_used_at: at(3_700),
-            tokens: ClaudeTokens::default(),
+            last_used_at: at(3_600 + span),
+            tokens: ClaudeTokens {
+                input: tokens,
+                ..ClaudeTokens::default()
+            },
             requests: 2,
             models: Vec::new(),
             tokens_per_minute: None,
@@ -960,24 +1019,43 @@ mod tests {
             projected_cost_micro_usd: None,
             unpriced_requests: 0,
             breakdown: None,
-        };
-        let usage = |current: Option<ClaudeUsageBlock>, largest: Option<i64>| ClaudeUsage {
+        }
+    }
+
+    fn usage(current: Option<ClaudeUsageBlock>, largest: Option<i64>) -> ClaudeUsage {
+        ClaudeUsage {
             counted_since: at(0),
             current,
             finished: Vec::new(),
             largest_finished_tokens: largest,
             range: ClaudeUsageBreakdown::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn five_hour_needs_a_current_and_a_finished_block() {
         assert_eq!(
-            five_hour_percent(&usage(Some(block(Some(920))), Some(1_000))),
-            Some((92, at(3_600)))
-        );
-        assert_eq!(
-            five_hour_percent(&usage(Some(block(None)), Some(1_000))),
+            five_hour(&usage(Some(block(1_800, 1, Some(9))), None)),
             None
         );
-        assert_eq!(five_hour_percent(&usage(Some(block(Some(9))), None)), None);
-        assert_eq!(five_hour_percent(&usage(None, Some(1_000))), None);
+        assert_eq!(five_hour(&usage(None, Some(1_000))), None);
+    }
+
+    #[test]
+    fn stop_ignores_the_projection_until_thirty_minutes_of_use() {
+        let value = |span, projected, action| {
+            five_hour(&usage(Some(block(span, 100, projected)), Some(1_000)))
+                .unwrap()
+                .value_for(action)
+                .map(|value| (value.percent, value.projected))
+        };
+        assert_eq!(value(1_799, Some(920), Action::Stop), Some((10, false)));
+        assert_eq!(value(1_800, Some(920), Action::Stop), Some((92, true)));
+        assert_eq!(value(0, None, Action::Stop), Some((10, false)));
+        for action in [Action::Warn, Action::Downgrade] {
+            assert_eq!(value(60, Some(920), action), Some((92, true)));
+            assert_eq!(value(0, None, action), None);
+        }
     }
 
     #[test]

@@ -1,0 +1,70 @@
+{
+  "$defs": {
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "SessionSkill": {
+      "description": "技能か独自のコマンド1つ。",
+      "properties": {
+        "description": {
+          "description": "説明。CLI が返さなければ空。",
+          "type": "string"
+        },
+        "name": {
+          "description": "名前。先頭の「/」は付けない。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description"
+      ],
+      "type": "object"
+    },
+    "SkillListState": {
+      "description": "技能の一覧の状態。",
+      "oneOf": [
+        {
+          "const": "not_offered",
+          "description": "この会話では一覧を出さない。画面は「/」に何も出さない。",
+          "type": "string"
+        },
+        {
+          "const": "not_yet",
+          "description": "出す会話だが、一覧がまだない。画面は「技能の一覧はまだありません」と出す。",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "一覧がある（0件のこともある）。",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "会話の技能の一覧。",
+  "properties": {
+    "session": {
+      "$ref": "#/$defs/SessionId"
+    },
+    "skills": {
+      "description": "[`SkillListState::Ready`] 以外では空。",
+      "items": {
+        "$ref": "#/$defs/SessionSkill"
+      },
+      "type": "array"
+    },
+    "state": {
+      "$ref": "#/$defs/SkillListState"
+    }
+  },
+  "required": [
+    "session",
+    "state",
+    "skills"
+  ],
+  "title": "SessionSkillList",
+  "type": "object"
+}

@@ -116,7 +116,7 @@
           ]
         },
         "confidence": {
-          "description": "確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは\n「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を\n含む）は「確度なし」として省き、自動で進めない。",
+          "description": "確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは\n「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を\n含む）は「確度なし」として省き、自動で進めない。コメントでの書き方は [`idea_review_comment_scored`]。",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -130,7 +130,7 @@
           "description": "勧め。"
         },
         "text_markdown": {
-          "description": "精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。",
+          "description": "精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。確度のある\n精査では、これが確度の根拠にもなる（提案にするときは [`crate::IdeaSuggestion::rationale_markdown`] に\n入れる）。",
           "type": "string"
         },
         "url": {

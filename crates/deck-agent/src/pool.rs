@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 
 use deck_api::{
     AgentSession, DeckEvent, Freshness, HostId, ObservationSource, OwnedProcess, Ownership,
-    RepoRef, SendOutcome, SessionId, SessionObservation, SessionRole, SessionState, Timestamp,
-    TurnFinished,
+    RepoRef, SendOutcome, SessionId, SessionObservation, SessionRole, SessionSkill, SessionState,
+    Timestamp, TurnFinished,
 };
 
 use crate::input::WRITE_LIMIT;
@@ -1645,6 +1645,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             }
             Some(Slot::Running { .. }) | None => self.inner.set_pausing(session, pausing),
         }
+    }
+
+    fn skills(&self, session: &SessionId) -> Option<Vec<SessionSkill>> {
+        self.inner.skills(session)
     }
 
     fn pause_view(&self, session: &SessionId) -> Option<PauseView> {

@@ -161,6 +161,9 @@ final class ConformanceTests: XCTestCase {
         case "restore_checkpoint_outcome": try roundTrip(RestoreCheckpointOutcome.self, name)
         case "checkpoint_diff_query": try roundTrip(CheckpointDiffQuery.self, name)
         case "checkpoint_diff", "checkpoint_diff_worktree": try roundTrip(CheckpointDiff.self, name)
+        case "session_skill_list", "session_skill_list_empty", "session_skill_list_not_yet",
+             "session_skill_list_not_offered":
+            try roundTrip(SessionSkillList.self, name)
         case "create_vault_doc_request": try roundTrip(CreateVaultDocRequest.self, name)
         case "save_vault_doc_request": try roundTrip(SaveVaultDocRequest.self, name)
         case "vault_doc", "vault_doc_image": try roundTrip(VaultDoc.self, name)
@@ -174,6 +177,11 @@ final class ConformanceTests: XCTestCase {
         case "vault_tags": try roundTrip(VaultTags.self, name)
         case "work_summary_idea_triage": try roundTrip(WorkSummary.self, name)
         case "card_idea": try roundTrip(CardIdea.self, name)
+        case "slow_run_setting": try roundTrip(SlowRunSetting.self, name)
+        case "slow_run_setting_list": try roundTrip(SlowRunSettingList.self, name)
+        case "set_slow_run_setting_request": try roundTrip(SetSlowRunSettingRequest.self, name)
+        case "slow_run_query": try roundTrip(SlowRunQuery.self, name)
+        case "slow_run_list": try roundTrip(SlowRunList.self, name)
         case "bot_control_status": try roundTrip(BotControlStatus.self, name)
         case "bot_control_command_pause": try roundTrip(BotControlCommand.self, name)
         case "bot_control_response": try roundTrip(BotControlResponse.self, name)

@@ -25,7 +25,7 @@ use std::sync::Arc;
 use deck_agent::{IdeaJudge, IdeaToJudge};
 use deck_api::{
     AnswerIdeaRequest, ApiError, Column, GitHubItem, IDEA_ANSWER_MAX_CHARS, IdeaAnswer,
-    IdeaJudgment, IdeaJudgmentList, IdeaJudgmentRow, IdeaJudgmentRun, ProjectId,
+    IdeaJudgment, IdeaJudgmentList, IdeaJudgmentRow, IdeaJudgmentRun, IdeaVerdict, ProjectId,
     StartIdeaJudgmentRequest, Timestamp, Track, TrackId, TrackItem, Usage, idea_judgment_paths,
 };
 use deck_sources::{IdeaMaterial, IdeaMaterialSource};
@@ -195,6 +195,22 @@ struct Target {
     sort_key: String,
 }
 
+/// Idea の列の、判定のある Idea 1つの今の状態（確度の振り分け `idea_confidence.rs` が読む）。
+pub(super) struct IdeaStanding {
+    pub(super) track: TrackId,
+    pub(super) number: u32,
+    pub(super) title: String,
+    pub(super) sort_key: String,
+    pub(super) verdict: IdeaVerdict,
+    pub(super) reason: String,
+    pub(super) confidence: Option<u8>,
+    /// 判定のあとで題か Issue が動いた。
+    pub(super) moved: bool,
+    /// 要相談への答えがあり、まだ判定し直していない。
+    pub(super) answered: bool,
+    pub(super) fingerprint: String,
+}
+
 /// 材料がそろった Idea 1つ。
 struct Ready {
     target: Target,
@@ -275,6 +291,39 @@ impl Service {
         })
     }
 
+    /// 判定のある Idea の今の状態。ほかのロックを持ったまま呼んでよい。
+    pub(super) fn idea_standings(&self, state: &StoredState) -> Vec<IdeaStanding> {
+        let judgments = lock(&self.idea_judgments);
+        state
+            .tracks
+            .iter()
+            .filter(|track| track.column == Column::Idea && track.archived_at.is_none())
+            .filter_map(|track| {
+                let record = judgments.record(&track.id)?;
+                let target = target(track, state)?;
+                Some(IdeaStanding {
+                    track: target.track,
+                    number: target.issue.number().0,
+                    moved: record.title != target.title
+                        || record.issue_updated_at != target.issue_updated_at,
+                    title: target.title,
+                    sort_key: target.sort_key,
+                    verdict: record.judgment.verdict,
+                    reason: record.judgment.reason.clone(),
+                    confidence: record.judgment.confidence.filter(|c| *c <= 100),
+                    answered: record.answer.is_some(),
+                    fingerprint: record.fingerprint.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// 残した判定の指紋。
+    pub(super) fn idea_fingerprint(&self, track: &TrackId) -> Option<String> {
+        let judgments = lock(&self.idea_judgments);
+        judgments.record(track).map(|r| r.fingerprint.clone())
+    }
+
     /// 判定を裏で始める（`POST /v2/idea-judgments`）。もう進んでいれば断る。
     pub fn start_idea_judgment(
         self: &Arc<Self>,
@@ -316,6 +365,8 @@ impl Service {
                     error: None,
                 };
                 running.error = service.judge_ideas(&project, targets, &others).err();
+                // 途中で止まっても、残せた判定は振り分ける。
+                service.sort_ideas_by_confidence(&project);
             });
         }
         self.idea_judgments(project)
@@ -593,7 +644,7 @@ impl Service {
                         options: answer.options.iter().map(|o| plain(o)).collect(),
                         at,
                         model: reply.model.clone(),
-                        confidence: None,
+                        confidence: answer.confidence.filter(|c| *c <= 100),
                     },
                     fingerprint: ready.fingerprint.clone(),
                     base: ready.base.clone(),

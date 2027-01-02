@@ -28,6 +28,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case createCheckpoint
     case restoreCheckpoint
     case getCheckpointDiff
+    case getSessionSkills
     case addBinding
     case removeBinding
 
@@ -118,6 +119,9 @@ public enum DeckRoute: CaseIterable, Sendable {
     case removeTrackLink
     case setTrackAfter
     case triageTrack
+    case getSlowRunSettings
+    case setSlowRunSetting
+    case listSlowRuns
 
     // MARK: - ui_pick
     case getPickContext
@@ -185,6 +189,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .createCheckpoint: return "create_checkpoint"
         case .restoreCheckpoint: return "restore_checkpoint"
         case .getCheckpointDiff: return "get_checkpoint_diff"
+        case .getSessionSkills: return "get_session_skills"
         case .addBinding: return "add_binding"
         case .removeBinding: return "remove_binding"
 
@@ -275,6 +280,9 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .removeTrackLink: return "remove_track_link"
         case .setTrackAfter: return "set_track_after"
         case .triageTrack: return "triage_track"
+        case .getSlowRunSettings: return "get_slow_run_settings"
+        case .setSlowRunSetting: return "set_slow_run_setting"
+        case .listSlowRuns: return "list_slow_runs"
 
         // MARK: - ui_pick
         case .getPickContext: return "get_pick_context"
@@ -344,6 +352,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .createCheckpoint: return "POST"
         case .restoreCheckpoint: return "POST"
         case .getCheckpointDiff: return "GET"
+        case .getSessionSkills: return "GET"
         case .addBinding: return "POST"
         case .removeBinding: return "POST"
 
@@ -434,6 +443,9 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .removeTrackLink: return "POST"
         case .setTrackAfter: return "POST"
         case .triageTrack: return "POST"
+        case .getSlowRunSettings: return "GET"
+        case .setSlowRunSetting: return "POST"
+        case .listSlowRuns: return "GET"
 
         // MARK: - ui_pick
         case .getPickContext: return "GET"
@@ -504,6 +516,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .createCheckpoint: return "/v2/sessions/{session}/checkpoints"
         case .restoreCheckpoint: return "/v2/sessions/{session}/checkpoints/{checkpoint}/restore"
         case .getCheckpointDiff: return "/v2/sessions/{session}/checkpoints/{checkpoint}/diff"
+        case .getSessionSkills: return "/v2/sessions/{session}/skills"
         case .addBinding: return "/v2/bindings"
         case .removeBinding: return "/v2/bindings/remove"
 
@@ -594,6 +607,9 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .removeTrackLink: return "/v2/tracks/{track}/links/remove"
         case .setTrackAfter: return "/v2/tracks/{track}/after"
         case .triageTrack: return "/v2/tracks/{track}/triage"
+        case .getSlowRunSettings: return "/v2/slow-run-settings"
+        case .setSlowRunSetting: return "/v2/slow-run-settings"
+        case .listSlowRuns: return "/v2/slow-runs"
 
         // MARK: - ui_pick
         case .getPickContext: return "/v2/ui-pick/context"

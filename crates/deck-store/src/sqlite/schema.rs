@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44, V45, V46, V47, V48,
+    V41, V42, V43, V44, V45, V46, V47, V48, V49, V50,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -1242,6 +1242,35 @@ const V47: &str = "SELECT 1;";
 /// CI の読めなかった・時間切れの注記（#1346）。NULL を許す列なので、前の版も読める。
 const V48: &str = "ALTER TABLE work_versions ADD COLUMN pr_ci_note TEXT;";
 
+/// #203: Idea の提案の判断待ちの中身（JSON の本文）と、答えを選んだ理由。NULL を許す列なので前の版も読め、
+/// 前の版が書いた行は「ない」と読む。提案の確度は目安で、権限の判断には使わない。
+const V49: &str = "
+ALTER TABLE attention ADD COLUMN suggestion TEXT;
+ALTER TABLE answers ADD COLUMN reason TEXT;
+";
+
+/// #1769: 実行の「遅い」の企画ごとのしきい値と、遅かった実行の記録。表と索引を足すだけなので、前の版も読める。
+/// `minutes` の NULL は「警告しない」。`closed` は、終わりを確かめた行（時刻が分からなければ `ended_at` は
+/// NULL のまま）。索引は、作業中の並びの始まりを、そのセッションの版だけを読んで出すため。
+const V50: &str = "
+CREATE TABLE slow_run_settings (
+    project TEXT PRIMARY KEY,
+    minutes INTEGER
+);
+CREATE TABLE slow_runs (
+    track TEXT NOT NULL,
+    session TEXT NOT NULL,
+    running_since INTEGER NOT NULL,
+    first_rev INTEGER NOT NULL,
+    threshold_minutes INTEGER NOT NULL,
+    noticed_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    closed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (track, session, running_since)
+);
+CREATE INDEX session_versions_by_session ON session_versions(id, rev, state);
+";
+
 /// V46 が足す表と欄（[`check_added_tables`] が起動時に照らす）。
 const EXECUTOR_SCHEMA: &[(&str, &[&str])] = &[
     (
@@ -1528,6 +1557,31 @@ mod tests {
             let made = names(c, &format!("SELECT name FROM pragma_table_info('{table}')"));
             assert_eq!(made, *columns, "{table}");
         }
+    }
+
+    /// #203: V49 は列を足すだけで、前の行は NULL になり、列を名指ししない前の版の書き込みと読み出しも通る。
+    #[test]
+    fn the_suggestion_columns_leave_old_rows_and_old_statements_working() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MIGRATIONS[..48]).unwrap();
+        // 親の出来事の行は、この試験では要らない。
+        c.pragma_update(None, "foreign_keys", false).unwrap();
+        let write =
+            "INSERT INTO answers(rev, kind, text, remember) VALUES (?1, 'choice', NULL, NULL)";
+        c.execute(write, [1]).unwrap();
+
+        c.execute_batch(V49).unwrap();
+        c.execute(write, [2]).unwrap();
+        let reasons: i64 = c
+            .query_row(
+                "SELECT count(*) FROM answers WHERE reason IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reasons, 2);
+        let columns = names(&c, "SELECT name FROM pragma_table_info('attention')");
+        assert!(columns.iter().any(|name| name == "suggestion"));
     }
 
     /// 起動時に照らす一覧が、V46 の SQL が作る表と欄に一致する。

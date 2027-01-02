@@ -110,6 +110,11 @@
     "path": "/v2/sessions/{session}/checkpoints/{checkpoint}/diff"
   },
   {
+    "method": "GET",
+    "name": "get_session_skills",
+    "path": "/v2/sessions/{session}/skills"
+  },
+  {
     "method": "POST",
     "name": "add_binding",
     "path": "/v2/bindings"
@@ -478,6 +483,21 @@
     "method": "POST",
     "name": "triage_track",
     "path": "/v2/tracks/{track}/triage"
+  },
+  {
+    "method": "GET",
+    "name": "get_slow_run_settings",
+    "path": "/v2/slow-run-settings"
+  },
+  {
+    "method": "POST",
+    "name": "set_slow_run_setting",
+    "path": "/v2/slow-run-settings"
+  },
+  {
+    "method": "GET",
+    "name": "list_slow_runs",
+    "path": "/v2/slow-runs"
   },
   {
     "method": "GET",

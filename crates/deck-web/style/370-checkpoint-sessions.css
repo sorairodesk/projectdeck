@@ -15,9 +15,16 @@
 .checkpoint-title { margin: 0; overflow-wrap: anywhere; }
 .checkpoint-meta { margin: 0; font-size: var(--text-note); color: var(--ink-subtle); overflow-wrap: anywhere; }
 .checkpoint-item > button { flex: none; }
+.checkpoint-item { flex-wrap: wrap; }
+.checkpoint-item > .checkpoint-main { flex-basis: 16rem; }
+/* 差分を出している間は、一覧の側を隠す */
+.checkpoint-main-view[hidden] { display: none; }
+.checkpoint-back { justify-self: start; }
+.checkpoint-compare { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); min-width: 0; }
+.checkpoint-compare select { min-width: 0; max-width: 100%; }
 
 /* 指で触る画面。押す場所は --size-touch を取る */
 @media (pointer: coarse), (max-width: 759px) {
-  .checkpoint-new button, .checkpoint-item > button, .checkpoint-head button { min-height: var(--size-touch); }
+  .checkpoint-new button, .checkpoint-item > button, .checkpoint-head button, .checkpoint-back, .checkpoint-compare select { min-height: var(--size-touch); }
   .checkpoint-label input { min-height: var(--size-touch); }
 }

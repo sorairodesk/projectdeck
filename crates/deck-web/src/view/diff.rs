@@ -11,23 +11,33 @@
 //! 上下の矢印で行を移る（roving tabindex。DOM の属性を直接書き換え、信号は使わない）。行に付いた
 //! コメントは、パスと行番号で引く表（[`Memo`]）から行ごとに引き、開いている行は [`Selector`] で
 //! その行だけに知らせる。
+//!
+//! チェックポイントからの差分（#100、[`LazyCheckpointDiff`]）も、同じファイルと行の部品で出す。こちらは
+//! 読むだけで、行へのコメントは付けない（比べる先がチェックポイントだと、行番号が今のファイルを指さない）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use deck_api::{DiffFile, DiffFileStatus, DiffLine, DiffLineKind, SessionDiff, SessionId};
+use deck_api::{
+    CheckpointDiff, CheckpointList, DiffFile, DiffFileStatus, DiffLine, DiffLineKind, SessionDiff,
+    SessionId,
+};
 use leptos::html::Textarea;
 use leptos::prelude::*;
 use leptos::reactive::computed::Selector;
 use wasm_bindgen::JsCast as _;
 
 use crate::browser;
+use crate::cards;
+use crate::checkpoint::{WORKTREE, diff_summary, no_files_text, omitted_note, target_gone, title};
 use crate::client;
 use crate::highlight::{self, Tok};
 use crate::review::{Comment, LineSide, NewComment, Review, cut_graphemes};
 use crate::sort::SmallSort;
+use crate::view::lazy_part::{Part, split_fn};
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::small::{For, Memo, Show, change_fn, click_fn, effect, memo, spawn_local};
+use crate::view::time::{now, utc_offset_secs};
 
 /// この行数より多いファイルは、畳んだまま出す。
 const OPEN_FILE_LINES: usize = 400;
@@ -278,20 +288,25 @@ pub fn SessionDiffView(
                 if d.files.is_empty() {
                     return view! { <p class="weak">"変更はありません。"</p> }.into_any();
                 }
-                let total: usize = d.files.iter().map(line_count).sum();
-                d.files
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(index, file)| {
-                        let open = total <= OPEN_TOTAL_LINES && line_count(&file) <= OPEN_FILE_LINES;
-                        view! { <FileView index=index file=file start_open=open parts=parts /> }
-                    })
-                    .collect_view()
-                    .into_any()
+                files_view(&d.files, Some(parts))
             })}
         </section>
     }
+}
+
+/// ファイルを並べる。`parts` がなければ読むだけ。
+fn files_view(files: &[DiffFile], parts: Option<LineParts>) -> AnyView {
+    let total: usize = files.iter().map(line_count).sum();
+    files
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, file)| {
+            let open = total <= OPEN_TOTAL_LINES && line_count(&file) <= OPEN_FILE_LINES;
+            view! { <FileView index=index file=file start_open=open parts=parts /> }
+        })
+        .collect_view()
+        .into_any()
 }
 
 /// 行を描くのに使う信号。
@@ -365,7 +380,12 @@ fn status_label(status: DiffFileStatus) -> &'static str {
 
 /// ファイル1つ。畳んでいる間は行を描かない。
 #[component]
-fn FileView(index: usize, file: DiffFile, start_open: bool, parts: LineParts) -> impl IntoView {
+fn FileView(
+    index: usize,
+    file: DiffFile,
+    start_open: bool,
+    parts: Option<LineParts>,
+) -> impl IntoView {
     let open = RwSignal::new(start_open);
     let path: Arc<str> = Arc::from(file.path.as_str());
     let shown_path = match &file.old_path {
@@ -373,45 +393,11 @@ fn FileView(index: usize, file: DiffFile, start_open: bool, parts: LineParts) ->
         None => file.path.clone(),
     };
     let stat = format!("+{} −{}", file.additions, file.deletions);
-    let notes = parts.notes;
-    let comments = {
-        let path = Arc::clone(&path);
-        memo(move |_| {
-            notes.with(|notes| {
-                notes
-                    .iter()
-                    .filter(|((p, _, _), _)| **p == *path)
-                    .map(|(_, list)| list.len())
-                    .sum::<usize>()
-            })
-        })
-    };
-    // 今の変更に無い行（取り直して行の内容が変わった、上限で省いた）に付いたコメント。行には付けずに
-    // 「ずれた」として並べる。
-    let lines: Arc<HashSet<LineId>> = Arc::new(
-        file.hunks
-            .iter()
-            .flat_map(|hunk| &hunk.lines)
-            .map(|line| (line.new_line, line.old_line, line.text.clone()))
-            .collect(),
-    );
-    let drifted = {
-        let path = Arc::clone(&path);
-        memo(move |_| {
-            notes.with(|notes| {
-                let mut list: Vec<Comment> = notes
-                    .iter()
-                    .filter(|((p, _, _), _)| **p == *path)
-                    .flat_map(|(_, list)| list)
-                    .filter(|c| !lines.contains(&(c.new_line, c.old_line, c.line_text.clone())))
-                    .cloned()
-                    .collect();
-                list.small_sort_by_key(|c| c.id);
-                list
-            })
-        })
-    };
-    let review = parts.review;
+    let marks = parts.map(|parts| file_comments(&file, &path, parts));
+    let (count, drifted) = marks.map_or((None, None), |(count, drifted)| {
+        (Some(count), Some(drifted))
+    });
+    let review = parts.map(|parts| parts.review);
     let file = StoredValue::new(file);
     view! {
         <details
@@ -426,34 +412,12 @@ fn FileView(index: usize, file: DiffFile, start_open: bool, parts: LineParts) ->
                 <span class="chip">{status_label(file.with_value(|f| f.status))}</span>
                 <span class="diff-path">{shown_path}</span>
                 <span class="diff-stat">{stat}</span>
-                {move || {
-                    let count = comments.get();
+                {count.map(|count| move || {
+                    let count = count.get();
                     (count > 0).then(|| view! { <span class="chip">{format!("コメント {count}")}</span> })
-                }}
+                })}
             </summary>
-            {move || {
-                let list = drifted.get();
-                (!list.is_empty()).then(|| view! {
-                    <div class="diff-drifted">
-                        <p class="hint">"行の内容が変わったか、今は出していない行へのコメント（ずれた）："</p>
-                        {list.into_iter().map(|note| {
-                            let id = note.id;
-                            let place = note.place();
-                            let label = format!("{place} のコメントを外す");
-                            view! {
-                                <div class="diff-note">
-                                    <div class="diff-note-main">
-                                        <p class="review-place">{format!("{place}・ずれた")}</p>
-                                        <code class="review-line">{note.line_text.trim().to_string()}</code>
-                                        <p class="diff-note-body">{note.body}</p>
-                                    </div>
-                                    <button type="button" aria-label=label on:click=click_fn(move |_| review.remove(id))>"外す"</button>
-                                </div>
-                            }
-                        }).collect_view()}
-                    </div>
-                })
-            }}
+            {drifted.zip(review).map(|(drifted, review)| drifted_view(drifted, review))}
             <Show when=move || open.get()>
                 {
                     let path = Arc::clone(&path);
@@ -461,6 +425,77 @@ fn FileView(index: usize, file: DiffFile, start_open: bool, parts: LineParts) ->
                 }
             </Show>
         </details>
+    }
+}
+
+/// ファイルに付いたコメントの数と、今の変更に無い行（取り直して行の内容が変わった、上限で省いた）に
+/// 付いたもの。後者は行には付けずに「ずれた」として並べる。
+fn file_comments(
+    file: &DiffFile,
+    path: &Arc<str>,
+    parts: LineParts,
+) -> (Memo<usize>, Memo<Vec<Comment>>) {
+    let notes = parts.notes;
+    let comments = {
+        let path = Arc::clone(path);
+        memo(move |_| {
+            notes.with(|notes| {
+                notes
+                    .iter()
+                    .filter(|((p, _, _), _)| **p == *path)
+                    .map(|(_, list)| list.len())
+                    .sum::<usize>()
+            })
+        })
+    };
+    let lines: Arc<HashSet<LineId>> = Arc::new(
+        file.hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .map(|line| (line.new_line, line.old_line, line.text.clone()))
+            .collect(),
+    );
+    let path = Arc::clone(path);
+    let drifted = memo(move |_| {
+        notes.with(|notes| {
+            let mut list: Vec<Comment> = notes
+                .iter()
+                .filter(|((p, _, _), _)| **p == *path)
+                .flat_map(|(_, list)| list)
+                .filter(|c| !lines.contains(&(c.new_line, c.old_line, c.line_text.clone())))
+                .cloned()
+                .collect();
+            list.small_sort_by_key(|c| c.id);
+            list
+        })
+    });
+    (comments, drifted)
+}
+
+/// 「ずれた」コメントの並び。
+fn drifted_view(drifted: Memo<Vec<Comment>>, review: ReviewDraft) -> impl IntoView {
+    move || {
+        let list = drifted.get();
+        (!list.is_empty()).then(|| view! {
+            <div class="diff-drifted">
+                <p class="hint">"行の内容が変わったか、今は出していない行へのコメント（ずれた）："</p>
+                {list.into_iter().map(|note| {
+                    let id = note.id;
+                    let place = note.place();
+                    let label = format!("{place} のコメントを外す");
+                    view! {
+                        <div class="diff-note">
+                            <div class="diff-note-main">
+                                <p class="review-place">{format!("{place}・ずれた")}</p>
+                                <code class="review-line">{note.line_text.trim().to_string()}</code>
+                                <p class="diff-note-body">{note.body}</p>
+                            </div>
+                            <button type="button" aria-label=label on:click=click_fn(move |_| review.remove(id))>"外す"</button>
+                        </div>
+                    }
+                }).collect_view()}
+            </div>
+        })
     }
 }
 
@@ -486,7 +521,7 @@ fn eol_only(lines: &[DiffLine]) -> Vec<bool> {
         .collect()
 }
 
-fn file_body(index: usize, file: &DiffFile, path: &Arc<str>, parts: LineParts) -> AnyView {
+fn file_body(index: usize, file: &DiffFile, path: &Arc<str>, parts: Option<LineParts>) -> AnyView {
     if file.binary {
         return view! { <p class="weak diff-empty">"バイナリのファイルです（中身は出しません）。"</p> }
             .into_any();
@@ -511,21 +546,28 @@ fn file_body(index: usize, file: &DiffFile, path: &Arc<str>, parts: LineParts) -
                 .iter()
                 .zip(eol)
                 .enumerate()
-                .map(|(l, (line, eol))| {
-                    line_row(
+                .map(|(l, (line, eol))| match parts {
+                    Some(parts) => line_row(
                         Arc::clone(path),
                         (index, h, l),
                         line.clone(),
                         eol,
                         lang.as_deref(),
                         parts,
-                    )
+                    ),
+                    None => plain_row(line, eol, lang.as_deref()),
                 })
                 .collect_view();
+            // 読むだけのときは行に焦点が止まらないので、横に送る塊をキーボードで選べるようにする。
+            let scroll_stop = parts.is_none().then_some("0");
+            let scroll_role = parts.is_none().then_some("group");
+            let scroll_label = parts
+                .is_none()
+                .then(|| format!("{path} {}", hunk.header));
             view! {
                 <div class="diff-hunk">
                     <p class="diff-hunk-head">{hunk.header.clone()}</p>
-                    <div class="diff-scroll">
+                    <div class="diff-scroll" tabindex=scroll_stop role=scroll_role aria-label=scroll_label>
                         <div class="diff-table">{rows}</div>
                     </div>
                 </div>
@@ -641,6 +683,30 @@ fn move_focus(row: &web_sys::Element, step: Step) {
         take_tab_stop(&next);
         let _ = next.focus();
     }
+}
+
+/// 読むだけの1行。追加か削除かは、読み上げにだけ言葉で入れる（左の印は読み上げから外している）。
+fn plain_row(line: &DiffLine, eol: bool, lang: Option<&str>) -> AnyView {
+    let (class, mark, said) = match line.kind {
+        DiffLineKind::Added => ("diff-row diff-plain diff-add", "+", Some("追加：")),
+        DiffLineKind::Removed => ("diff-row diff-plain diff-del", "-", Some("削除：")),
+        DiffLineKind::Context => ("diff-row diff-plain", " ", None),
+    };
+    view! {
+        <div class=class>
+            <span class="diff-gutter" aria-hidden="true">
+                <span class="diff-num">{line.old_line}</span>
+                <span class="diff-num">{line.new_line}</span>
+                <span class="diff-mark">{mark}</span>
+            </span>
+            {said.map(|said| view! { <span class="visually-hidden">{said}</span> })}
+            <code class="diff-code">{code_parts(lang, &line.text)}{line.cut.then_some("…")}</code>
+            {eol.then(|| view! {
+                <span class="diff-eol" title="改行の形（CRLF と LF）だけが違う行">"改行の形"</span>
+            })}
+        </div>
+    }
+    .into_any()
 }
 
 /// 1行。押すと下にコメントの欄を開く（もう一度押すと閉じる）。
@@ -934,5 +1000,175 @@ pub fn ReviewPending(
                 </div>
             </section>
         </Show>
+    }
+}
+
+/// チェックポイントからの差分。WASM を分けるビルドでは、別の WASM から読んで出す。
+#[component]
+pub fn LazyCheckpointDiff(
+    session: StoredValue<SessionId>,
+    /// 比べる元のチェックポイントの番号。
+    from: u32,
+    /// 比べる先に選べるチェックポイントの一覧。
+    list: RwSignal<Option<CheckpointList>>,
+    /// 今見えているか。隠れていたあと見えたときに取り直す。
+    shown: Signal<bool>,
+) -> impl IntoView {
+    Part::new("差分").show(move || checkpoint_diff_pane(session, from, list, shown))
+}
+
+split_fn! {
+    fn checkpoint_diff_pane(
+        session: StoredValue<SessionId>,
+        from: u32,
+        list: RwSignal<Option<CheckpointList>>,
+        shown: Signal<bool>,
+    ) -> AnyView {
+        view! { <CheckpointDiffView session=session from=from list=list shown=shown /> }.into_any()
+    }
+}
+
+#[component]
+fn CheckpointDiffView(
+    session: StoredValue<SessionId>,
+    from: u32,
+    list: RwSignal<Option<CheckpointList>>,
+    shown: Signal<bool>,
+) -> impl IntoView {
+    // 比べる先（`None` は今の作業フォルダ）。
+    let to = RwSignal::new(None::<u32>);
+    let diff = RwSignal::new(None::<Arc<CheckpointDiff>>);
+    let error = RwSignal::new(None::<String>);
+    let loading = RwSignal::new(false);
+    // 何回目の取得か。比べる先を替えたあとに届いた前の答えは捨てる。
+    let asked = RwSignal::new(0_u32);
+    let load = move || {
+        let Some(id) = session.try_get_value() else {
+            return;
+        };
+        let Some(turn) = asked.try_get_untracked().map(|n| n.wrapping_add(1)) else {
+            return;
+        };
+        asked.try_set(turn);
+        loading.try_set(true);
+        error.try_set(None);
+        let target = to.try_get_untracked().flatten();
+        spawn_local(async move {
+            let found = client::fetch_checkpoint_diff(&id, from, target).await;
+            if asked.try_get_untracked() != Some(turn) {
+                return;
+            }
+            match found {
+                Ok(found) => {
+                    diff.try_set(Some(Arc::new(found)));
+                }
+                Err(failure) => {
+                    error.try_set(Some(failure.to_string()));
+                }
+            }
+            loading.try_set(false);
+        });
+    };
+    load();
+    effect(move |before: Option<bool>| {
+        let now = shown.try_get().unwrap_or(false);
+        if now && before == Some(false) {
+            load();
+        }
+        now
+    });
+    // 選んでいた比べる先が一覧から消えると、選択欄は先頭（今の作業フォルダ）の表示になる。実際の比べる先も
+    // 合わせて取り直し、わけを出す。
+    let dropped = RwSignal::new(false);
+    effect(move |_: Option<()>| {
+        let gone = list.with(|l| target_gone(l.as_ref(), to.get_untracked()));
+        if gone {
+            to.try_set(None);
+            dropped.try_set(true);
+            diff.try_set(None);
+            load();
+        }
+    });
+    let choose = move |ev: leptos::ev::Event| {
+        dropped.try_set(false);
+        to.try_set(event_target_value(&ev).parse().ok());
+        // 前の比べる先の結果を、新しい先の結果として見せない。
+        diff.try_set(None);
+        load();
+    };
+    let summary = move || {
+        diff.with(|d| {
+            d.as_deref().map(|d| {
+                let (adds, dels) = d.files.iter().fold((0_u32, 0_u32), |(a, r), file| {
+                    (a + file.additions, r + file.deletions)
+                });
+                let files = d.files.len() as u32 + d.omitted_files;
+                let at = cards::clock(d.generated_at, now(), utc_offset_secs());
+                format!(
+                    "{}（{at} に取得）",
+                    diff_summary(&d.from, d.to.as_ref(), files, adds, dels)
+                )
+            })
+        })
+    };
+    // 選択肢は番号ごとに同じ要素を使い続ける。位置で使い回すと、一覧が変わったときに選択の表示がほかの
+    // チェックポイントへずれる。
+    let targets = move || {
+        list.with(|l| {
+            l.iter()
+                .flat_map(|l| &l.checkpoints)
+                .filter(|c| c.number != from)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+    view! {
+        <section class="diff-view" aria-label="チェックポイントからの差分">
+            <label class="checkpoint-compare">
+                <span class="weak">"比べる先"</span>
+                <select on:change=choose>
+                    <option value="">{WORKTREE}</option>
+                    <For
+                        each=targets
+                        key=|c| c.number
+                        children=move |c| {
+                            let text = format!(
+                                "{}（{}）",
+                                title(&c),
+                                cards::clock(c.created_at, now(), utc_offset_secs())
+                            );
+                            view! { <option value=c.number.to_string()>{text}</option> }
+                        }
+                    />
+                </select>
+            </label>
+            <div class="diff-head">
+                <p class="diff-summary">{summary}</p>
+                <button type="button" disabled=move || loading.get() on:click=click_fn(move |_| load())>
+                    {move || if loading.get() { "取得中…" } else { "取り直す" }}
+                </button>
+            </div>
+            <p class="hint">"読むだけの画面です。行へのコメントは「変更」で書けます。"</p>
+            {move || dropped.get().then(|| view! {
+                <Notice kind=NoticeKind::Warn>"比べる先に選んでいたチェックポイントが一覧から消えたので、今の作業フォルダと比べています。"</Notice>
+            })}
+            {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("差分を取得できません：{m}")}</Notice> })}
+            {move || {
+                (diff.with(Option::is_none) && loading.get()).then(|| view! {
+                    <p class="weak loading"><span class="spinner" aria-hidden="true"></span>"取得中…"</p>
+                })
+            }}
+            {move || {
+                diff.with(|d| d.as_deref().and_then(|d| omitted_note(d.omitted_files, d.truncated)))
+                    .map(|note| view! { <Notice kind=NoticeKind::Warn>{note}</Notice> })
+            }}
+            {move || diff.get().map(|d| {
+                if d.files.is_empty() {
+                    let text = no_files_text(d.omitted_files, d.truncated);
+                    return view! { <p class="weak">{text}</p> }.into_any();
+                }
+                files_view(&d.files, None)
+            })}
+        </section>
     }
 }

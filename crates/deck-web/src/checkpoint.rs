@@ -5,8 +5,8 @@
 //! [`restore_question`] にまとめる。
 
 use deck_api::{
-    Checkpoint, CheckpointChanges, CheckpointKind, IdempotencyKey, MAX_CHECKPOINT_LABEL_CHARS,
-    SessionState,
+    Checkpoint, CheckpointChanges, CheckpointKind, CheckpointList, IdempotencyKey,
+    MAX_CHECKPOINT_LABEL_CHARS, SessionState,
 };
 
 use crate::chat;
@@ -110,6 +110,52 @@ pub fn restored_text(restored: &Checkpoint, kept: &Checkpoint, agent: &str) -> S
     )
 }
 
+/// 差分の比べる先が、今の作業フォルダのときの呼び名。
+pub const WORKTREE: &str = "今の作業フォルダ";
+
+/// 差分の上の要約。`files` は並べたファイルの数と省いた数の合計。`to` がなければ今の作業フォルダ。
+pub fn diff_summary(
+    from: &Checkpoint,
+    to: Option<&Checkpoint>,
+    files: u32,
+    additions: u32,
+    deletions: u32,
+) -> String {
+    let to = to.map_or_else(|| WORKTREE.to_string(), |to| format!("「{}」", title(to)));
+    format!(
+        "「{}」から{to}まで・{files} ファイル・+{additions} −{deletions}",
+        title(from)
+    )
+}
+
+/// 上限で省いたときの知らせ。
+pub fn omitted_note(omitted_files: u32, truncated: bool) -> Option<String> {
+    if !truncated && omitted_files == 0 {
+        return None;
+    }
+    let mut note = "大きいので一部を省いています。".to_string();
+    if omitted_files > 0 {
+        note.push_str(&format!("{omitted_files} ファイルは並べていません。"));
+    }
+    note.push_str("省いた分は、この画面では見られません。");
+    Some(note)
+}
+
+/// 並べるファイルがないときの文。省いたものがあれば、差がないとは言わない。
+pub fn no_files_text(omitted_files: u32, truncated: bool) -> &'static str {
+    if truncated || omitted_files > 0 {
+        "並べられる変更はありません。上限で省いたので、差がないとは限りません。"
+    } else {
+        "差はありません。"
+    }
+}
+
+/// 比べる先に選んだ番号が、取り直した一覧から消えたか。一覧をまだ読めていなければ、消えたとはみなさない。
+pub fn target_gone(list: Option<&CheckpointList>, to: Option<u32>) -> bool {
+    list.zip(to)
+        .is_some_and(|(list, to)| !list.checkpoints.iter().any(|c| c.number == to))
+}
+
 /// チェックポイントの数の文（上限に近いと、古いものが消えることも書く）。
 pub fn count_text(count: usize, max: u32) -> String {
     let max = max as usize;
@@ -138,6 +184,44 @@ mod tests {
             message_uuid: None,
             changes: None,
         }
+    }
+
+    #[test]
+    fn a_compare_target_dropped_from_the_list_is_noticed() {
+        let list = CheckpointList {
+            generated_at: Timestamp::parse_rfc3339("2027-01-02T00:00:00Z").unwrap(),
+            session: deck_api::SessionId("s".into()),
+            checkpoints: vec![checkpoint(3, None, CheckpointKind::Manual)],
+            max_checkpoints: 50,
+        };
+        assert!(target_gone(Some(&list), Some(2)));
+        assert!(!target_gone(Some(&list), Some(3)));
+        assert!(!target_gone(Some(&list), None));
+        assert!(!target_gone(None, Some(2)));
+    }
+
+    #[test]
+    fn a_diff_says_what_is_compared() {
+        let from = checkpoint(3, Some("テストが通った"), CheckpointKind::Manual);
+        let to = checkpoint(4, None, CheckpointKind::Manual);
+        assert_eq!(
+            diff_summary(&from, None, 2, 5, 1),
+            "「テストが通った」から今の作業フォルダまで・2 ファイル・+5 −1"
+        );
+        assert_eq!(
+            diff_summary(&from, Some(&to), 0, 0, 0),
+            "「テストが通った」から「チェックポイント #4」まで・0 ファイル・+0 −0"
+        );
+    }
+
+    #[test]
+    fn omitted_files_are_never_reported_as_no_difference() {
+        assert_eq!(omitted_note(0, false), None);
+        assert!(omitted_note(3, true).unwrap().contains("3 ファイル"));
+        assert!(!omitted_note(0, true).unwrap().contains("ファイルは並べて"));
+        assert_eq!(no_files_text(0, false), "差はありません。");
+        assert!(no_files_text(0, true).contains("限りません"));
+        assert!(no_files_text(2, false).contains("限りません"));
     }
 
     #[test]

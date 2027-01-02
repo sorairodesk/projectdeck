@@ -16,6 +16,7 @@ use deck_api::{
     TrackItem, TrackLink, Truncation, TurnFinished, TurnId, Usage, WorkBinding, WorkRef,
     WorkSummary, derived_hue, project_tone,
 };
+use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
 use super::value::{
@@ -893,6 +894,7 @@ fn read_turn(row: &Row<'_>) -> Result<TurnFinished, StoreError> {
             cache_read_tokens: row.get("cache_read_tokens")?,
             cost_usd: row.get("cost_usd")?,
         },
+        models: Vec::new(),
     })
 }
 
@@ -942,20 +944,18 @@ pub(super) fn track_columns(
 }
 
 fn answer(c: &Connection, rev: Rev) -> Result<Option<AttentionAnswer>, StoreError> {
+    // 列のない旧い版の保存先も読めるように、列は名前で取る。
     let row = c
-        .query_row(
-            "SELECT kind, text, remember FROM answers WHERE rev = ?1",
-            [rev.0],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<bool>>(2)?,
-                ))
-            },
-        )
+        .query_row("SELECT * FROM answers WHERE rev = ?1", [rev.0], |row| {
+            Ok((
+                row.get::<_, String>("kind")?,
+                row.get::<_, Option<String>>("text")?,
+                row.get::<_, Option<bool>>("remember")?,
+                added_column(row, "reason")?,
+            ))
+        })
         .optional()?;
-    let Some((kind, body, remember)) = row else {
+    let Some((kind, body, remember, reason)) = row else {
         return Ok(None);
     };
     let required = |body: Option<String>| {
@@ -970,7 +970,7 @@ fn answer(c: &Connection, rev: Rev) -> Result<Option<AttentionAnswer>, StoreErro
                 |row| Ok(row.get(0)?),
             )?,
             edits: body,
-            reason: None,
+            reason,
         }),
         "text" => AttentionAnswer::Text(TextAnswer {
             text: required(body)?,
@@ -996,6 +996,14 @@ fn answer(c: &Connection, rev: Rev) -> Result<Option<AttentionAnswer>, StoreErro
         "dismiss" => AttentionAnswer::Dismiss(DismissAnswer { reason: body }),
         other => return Err(StoreError::Io(format!("知らない回答の種類: {other}"))),
     }))
+}
+
+/// あとの移行で足した、NULL を許す列。列のない旧い版の保存先（旧版の挙動を確かめる試験）では `None`。
+fn added_column<T: FromSql>(row: &Row<'_>, name: &str) -> rusqlite::Result<Option<T>> {
+    match row.get(name) {
+        Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
+        read => read,
+    }
 }
 
 /// 開いた出来事の時点の判断待ち。版を確かめる確認（#90）には版と選べる答えを入れ、送達は入れない。
@@ -1064,10 +1072,7 @@ fn attention_row(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreError> 
                 // 知らない段階（後の版が足したもの）は、状態全体を読めなくせず、段階なしとして読む。
                 risk: parse_known(row.get("risk")?),
                 // 列のない旧い版の保存先は、どの質問も印なし（かかわるか分からない）として読む。
-                high_impact: match row.get("high_impact") {
-                    Err(rusqlite::Error::InvalidColumnName(_)) => None,
-                    read => read?,
-                },
+                high_impact: added_column(row, "high_impact")?,
                 by_policy: row.get("by_policy")?,
                 // 知らない値（後の版が足した段階）は、状態全体を読めなくせず、印なしとして読む。
                 reversal: match parse_known::<Reversibility>(row.get("reversibility")?) {
@@ -1079,7 +1084,10 @@ fn attention_row(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreError> 
                     None => None,
                 },
                 display: None,
-                suggestion: None,
+                // 前の版が書いた行は NULL。読めない中身（後の版が足した勧めなど）は、状態全体を読めなくせず、
+                // 提案なしとして読む。
+                suggestion: added_column::<String>(row, "suggestion")?
+                    .and_then(|body| serde_json::from_str(&body).ok()),
             })
         },
     )
