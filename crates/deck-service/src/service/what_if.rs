@@ -6,6 +6,8 @@
 //! Track と、その後ろで待つ Track（[`Track::after`]）の数を並べる。比べた件数と、区画が未確定で比べられない
 //! 件数を必ず添え、記録が足りなければ「分からない」と書く。
 //!
+//! 区画の決まる案には、終わった Track の実績から出した費用と所要時間の推定も足す（`estimate.rs`）。
+//!
 //! 問いの文の一部として保存するので、判断の記録には、問いを出した時点で利用者に見せた内容がそのまま残る。
 //! 時間がたつと中身が変わるので、同じ問いかを比べるときは [`without_what_if`] で外す。
 
@@ -14,9 +16,13 @@ use std::collections::BTreeSet;
 use deck_api::*;
 use serde_json::Value;
 
+mod estimate;
+
+use self::estimate::History;
 use super::lane_drift::{Lane, LaneTable, exempt};
 use super::merge_queue::adopted_column;
 use super::quoted::quoted;
+use super::run_outcomes::RUN_OUTCOMES_FILE;
 use super::{Service, lock};
 
 /// 足す節の見出し。選択肢ごとの影響の一覧より後ろに置く（その見出しから後ろを外して問いを読む所が、
@@ -96,15 +102,18 @@ fn column_label(column: Column) -> &'static str {
     }
 }
 
-/// 案1つの行の中身。`compared` は区画の決まっている採用済みの Track。
+/// 案1つの行の中身と、案の区画（決まらなければ空）。`compared` は区画の決まっている採用済みの Track。
 fn option_line(
     files: &[String],
     table: &LaneTable,
     compared: &[&Track],
     open: &[&Track],
-) -> String {
+) -> (String, BTreeSet<String>) {
     if files.is_empty() {
-        return "分からない（ファイルが書かれていない）".into();
+        return (
+            "分からない（ファイルが書かれていない）".into(),
+            BTreeSet::new(),
+        );
     }
     let mut lanes: BTreeSet<String> = BTreeSet::new();
     let mut unlisted = 0;
@@ -121,10 +130,11 @@ fn option_line(
         n => format!("（区画の表にないファイル {n} 件は数えていない）"),
     };
     if lanes.is_empty() {
-        return match unlisted {
-            0 => "重なる Track はない（区画を持たなくてよいファイルだけ）".into(),
-            _ => "分からない（区画の表にあるファイルがない）".into(),
+        let found = match unlisted {
+            0 => "重なる Track はない（区画を持たなくてよいファイルだけ）",
+            _ => "分からない（区画の表にあるファイルがない）",
         };
+        return (found.into(), lanes);
     }
     let names = lanes.iter().cloned().collect::<Vec<_>>().join("・");
     let hit: Vec<String> = compared
@@ -160,24 +170,30 @@ fn option_line(
         ),
         n => format!("{n} 件：{}", hit.join("、")),
     };
-    format!("区画 {names} → {found}{skipped}")
+    (format!("区画 {names} → {found}{skipped}"), lanes)
 }
 
-/// 節の本文。`table` は区画の表か、読めなかった理由。
+/// 節の本文。`table` は区画の表か、読めなかった理由。`history` は実績の台帳で、読めなければ `None`。
 fn section(
     options: &[String],
     files: &[Vec<String>],
     table: Result<&LaneTable, &str>,
     project: &ProjectId,
     tracks: &[Track],
+    history: Option<&History>,
 ) -> String {
     let table = match table {
         Ok(table) => table,
         Err(reason) => return format!("{WHAT_IF_HEADING} 分からない（{reason}）"),
     };
-    let open: Vec<&Track> = tracks
+    let same_project: Vec<&Track> = tracks
         .iter()
-        .filter(|t| &t.project == project && t.archived_at.is_none() && t.column != Column::Done)
+        .filter(|t| &t.project == project && t.archived_at.is_none())
+        .collect();
+    let open: Vec<&Track> = same_project
+        .iter()
+        .copied()
+        .filter(|t| t.column != Column::Done)
         .collect();
     let adopted: Vec<&Track> = open
         .iter()
@@ -193,15 +209,24 @@ fn section(
         .iter()
         .zip(files)
         .map(|(option, files)| {
-            format!(
-                "- 「{}」 {}",
-                quoted(option),
-                option_line(files, table, &compared, &open)
-            )
+            let (found, lanes) = option_line(files, table, &compared, &open);
+            let line = format!("- 「{}」 {found}", quoted(option));
+            match history {
+                Some(history) if !lanes.is_empty() => {
+                    format!("{line}\n{}", estimate::line(&lanes, &same_project, history))
+                }
+                _ => line,
+            }
         })
         .collect();
+    let estimated = match history {
+        Some(_) => {
+            "Deck の推定は、確定の区画が案の区画と重なる Done の Track の、作業セッションの実績を Track ごとに足した値（独立レビューと相談の会話は含まない）。頼んだ側が書いた費用・時間とは別。"
+        }
+        None => "費用と時間の推定は分からない（実績の台帳を読めない）。",
+    };
     format!(
-        "{WHAT_IF_HEADING}\n{}\n\n根拠：案のファイルを merge 先の `{TABLE}` で区画に直し、採用済み（Todo・作業中・Preview）の Track の確定の区画と比べた。比べた Track は {} 件。区画が未確定の {} 件への影響は分からない。",
+        "{WHAT_IF_HEADING}\n{}\n\n根拠：案のファイルを merge 先の `{TABLE}` で区画に直し、採用済み（Todo・作業中・Preview）の Track の確定の区画と比べた。比べた Track は {} 件。区画が未確定の {} 件への影響は分からない。{estimated}",
         lines.join("\n"),
         compared.len(),
         adopted.len() - compared.len(),
@@ -263,12 +288,20 @@ impl Service {
                 Err("区画の表を読めない")
             }
         };
+        // 実績の台帳は、ほかのデータのファイルと同じ data_dir にある（台帳の場所は `run_outcomes.rs` の
+        // 中だけが持っている）。区画の表がなければ推定を出せないので読まない。読むのは `inner` の
+        // ロックの外。
+        let history = table.is_ok().then(|| {
+            let file = self.role_models_file.with_file_name(RUN_OUTCOMES_FILE);
+            estimate::read_history(&file, &project)
+        });
         Some(section(
             options,
             &files,
             table.as_ref().map_err(|reason| *reason),
             &project,
             &state.tracks,
+            history.flatten().as_ref(),
         ))
     }
 }
@@ -315,6 +348,7 @@ mod tests {
             Ok(&LaneTable::parse(TEXT)),
             &ProjectId("p".into()),
             tracks,
+            Some(&History::new()),
         )
     }
 
@@ -358,7 +392,27 @@ mod tests {
         );
         assert!(text.contains("比べた Track は 1 件"), "{text}");
         assert!(text.contains("区画が未確定の 1 件"), "{text}");
+        // 区画の決まる案にだけ推定を足す。案0と案1の2つ。
+        assert_eq!(text.matches("Deck の推定：").count(), 2, "{text}");
         assert_eq!(without_what_if(&format!("どれ？{text}")), "どれ？");
+    }
+
+    #[test]
+    fn an_unreadable_ledger_is_said_once_and_the_tracks_are_still_shown() {
+        let text = section(
+            &["案".into()],
+            &[vec!["api/x.rs".into()]],
+            Ok(&LaneTable::parse(TEXT)),
+            &ProjectId("p".into()),
+            &[track("a", Column::Todo, &["api"], &[])],
+            None,
+        );
+        assert!(text.contains("→ 1 件：「題 a」"), "{text}");
+        assert!(!text.contains("Deck の推定："), "{text}");
+        assert!(
+            text.contains("分からない（実績の台帳を読めない）"),
+            "{text}"
+        );
     }
 
     #[test]
