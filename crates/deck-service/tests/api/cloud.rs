@@ -948,6 +948,27 @@ async fn board_and_track_tokens_do_not_cross() {
     );
     let track_tools = tool_names(&b.app, &b.track).await;
     assert!(track_tools.iter().all(|name| !name.starts_with("board_")));
+    // 精査の確度は 0〜100 の整数で、省ける（#203）。
+    let reply = cloud_request(&b.app, Some(&b.board), "tools/list", serde_json::json!({})).await;
+    let listed: serde_json::Value = read(reply).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let review = tools
+        .iter()
+        .find(|t| t["name"] == "board_idea_review")
+        .unwrap();
+    let confidence = &review["inputSchema"]["properties"]["confidence"];
+    assert_eq!(
+        (
+            &confidence["type"],
+            &confidence["minimum"],
+            &confidence["maximum"]
+        ),
+        (&"integer".into(), &0.into(), &100.into())
+    );
+    assert_eq!(
+        review["inputSchema"]["required"],
+        serde_json::json!(["number", "recommend", "text"])
+    );
 
     let (failed, message) = cloud_tool(&b.app, &b.board, "deck_state", serde_json::json!({})).await;
     assert!(

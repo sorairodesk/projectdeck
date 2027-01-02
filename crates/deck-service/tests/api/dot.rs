@@ -400,6 +400,21 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(read_only, ["deck_state", "deck_work", "read_session"]);
+    // 精査の確度は 0〜100 の整数で、省ける（#203）。
+    let review = tools.iter().find(|t| t["name"] == "review_idea").unwrap();
+    let confidence = &review["inputSchema"]["properties"]["confidence"];
+    assert_eq!(
+        (
+            &confidence["type"],
+            &confidence["minimum"],
+            &confidence["maximum"]
+        ),
+        (&"integer".into(), &0.into(), &100.into())
+    );
+    assert_eq!(
+        review["inputSchema"]["required"],
+        serde_json::json!(["track", "recommend", "text"])
+    );
     // 問いは Markdown で書けて、コマンドはコードの囲みに書く（dot の指示文と同じ）。
     let ask = tools.iter().find(|t| t["name"] == "ask_user").unwrap();
     let question = ask["inputSchema"]["properties"]["question"]["description"]

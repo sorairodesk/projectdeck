@@ -294,3 +294,18 @@ async fn a_review_and_a_judgment_ask_about_an_idea_only_once() {
     assert!(!vetted(&j, 1).await);
     assert!(suggestions(&j).await.is_empty());
 }
+
+/// 答えていない要相談の Idea は、精査の確度が高くても低くても、印も提案も付けない。
+#[tokio::test]
+async fn an_open_consultation_keeps_a_scored_review_waiting() {
+    let j = ideas(&["相談1", "相談2"]);
+    j.judge.answer("相談", IdeaVerdict::Ask);
+    set(&j, Some(70), "s1").await;
+    j.run().await;
+    review(&j, 1, Some(100), 1);
+    review(&j, 2, Some(10), 1);
+
+    assert!(!vetted(&j, 1).await);
+    assert!(!vetted(&j, 2).await);
+    assert!(suggestions(&j).await.is_empty());
+}
