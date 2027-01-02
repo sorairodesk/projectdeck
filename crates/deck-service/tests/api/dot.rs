@@ -1672,6 +1672,7 @@ fn worker_turn(session: &SessionId, is_error: bool) -> DeckEvent {
             cache_read_tokens: 0,
             cost_usd: 0.0,
         },
+        models: Vec::new(),
     })
 }
 
@@ -7408,6 +7409,7 @@ fn stop_by_failures(h: &Harness, session: &SessionId) {
                 cache_read_tokens: 0,
                 cost_usd: 0.0,
             },
+            models: Vec::new(),
         })]);
     }
 }

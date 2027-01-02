@@ -1048,6 +1048,7 @@ fn track_card(
         lane_overlaps: Vec::new(),
         proposed_by,
         idea: card_idea(track, works, now),
+        run: None,
     };
 
     TrackCard {
@@ -1056,8 +1057,11 @@ fn track_card(
         freshness,
         observed_at,
         moved_at,
-        // Done に入った時刻は、まだ計算しない（#2295 の次の PR）。
+        // 版の履歴を読むので、看板を作ったあとに `moved.rs` で埋める。
         done_at: None,
+        // 版の履歴を読むので、看板を作ったあとに `slow_run.rs` で埋める。
+        running_since: None,
+        slow_at: None,
         open_attention,
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),

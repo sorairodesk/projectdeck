@@ -61,18 +61,65 @@ pub fn put_back(current: &str, back: &str) -> String {
     }
 }
 
-/// 画面を移って欄が片付くときに下書きとして残す文。まだ送っていない文（`outbox` に残った文。送っている
+/// 注意（先に届いているかもしれない）が付いた欄から送った文の控え。欄を空にすると注意は消えるので、その文が
+/// 断られて欄へ戻るときや、送っている途中で画面を移るときに、ここを見て付け直す（#2343）。
+#[derive(Debug, Clone, Default)]
+pub struct Carried(Vec<String>);
+
+impl Carried {
+    /// 欄の文 `text` を送った。`maybe_sent` は、そのとき注意が付いていたか。付いていなければ、同じ文の控えは捨てる。
+    pub fn sent_from_field(&mut self, text: &str, maybe_sent: bool) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.0.retain(|kept| kept != text);
+        if maybe_sent {
+            self.0.push(text.to_owned());
+        }
+    }
+
+    /// 戻す文に、控えた文が段落として入っているか（ほかの文とつないで戻ることがある）。控えは前後の空白を
+    /// 落としてあるが、戻る文は欄のままなので、同じ行の前後に空白だけが残るのは同じ文と見る。
+    pub fn found_in(&self, back: &str) -> bool {
+        self.0.iter().any(|kept| {
+            back.match_indices(kept.as_str()).any(|(at, _)| {
+                let (before, after) = (&back[..at], &back[at + kept.len()..]);
+                before
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                    && after
+                        .split('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+            })
+        })
+    }
+}
+
+/// 画面を移って欄が片付くときに下書きとして残す文。まだ送っていない文（`outbox` に残った文。初めて送っている
 /// 途中のものは除く）を、書きかけの文 `now` の前に置く。残す文が無ければ `None`（下書きはそのまま）。
-/// `maybe_sent` は、書きかけの文に、先に届いているかもしれない文がもう入っているか（#1639）。
+/// `maybe_sent` は、書きかけの文に、先に届いているかもしれない文がもう入っているか（#1639）。注意の付いた欄から
+/// 送った文（`carried`）は、人が送り直している文なので、送っている途中でも残す（#2343）。
 pub fn kept_on_leave(
     now: &str,
     maybe_sent: bool,
+    carried: &Carried,
     outbox: &Outbox,
     in_flight: bool,
 ) -> Option<Unsent> {
-    outbox.unsent(in_flight).map(|unsent| Unsent {
+    let again = outbox
+        .items()
+        .first()
+        .is_some_and(|head| !head.review && carried.found_in(&head.text));
+    outbox.unsent(in_flight && !again).map(|unsent| Unsent {
+        maybe_sent: maybe_sent || outbox.maybe_sent() || carried.found_in(&unsent),
         text: put_back(now, &unsent),
-        maybe_sent: maybe_sent || outbox.maybe_sent(),
     })
 }
 
@@ -675,23 +722,60 @@ mod tests {
         // つながらずに待っている間に画面を移る。待っている文は、書きかけの文の前に下書きとして残る。
         outbox.settle(&Err::<(), _>(ClientError::Offline("切れた".into())));
         let kept = |now: &str, maybe_sent, outbox: &Outbox| {
-            kept_on_leave(now, maybe_sent, outbox, true).map(|kept| (kept.text, kept.maybe_sent))
+            kept_on_leave(now, maybe_sent, &Carried::default(), outbox, true)
+                .map(|kept| (kept.text, kept.maybe_sent))
         };
         // 応答を受け取れなかった先頭の文は、先に届いているかもしれないので、印を付けて残す（#1639）。
         assert_eq!(
             kept("書きかけ", false, &outbox),
             Some(("一つ目\n\n二つ目\n\n書きかけ".into(), true))
         );
-        // 送っている途中の先頭は、届いたかもしれないので残さない。
+        // 送り直している途中の先頭も、届かなければ消えるので、印を付けて残す（#2343）。
         outbox.retry();
-        assert_eq!(kept("", false, &outbox), Some(("二つ目".into(), false)));
+        assert_eq!(
+            kept("", false, &outbox),
+            Some(("一つ目\n\n二つ目".into(), true))
+        );
+        // 初めて送っている途中の先頭は、届いたかもしれないので残さない。
+        outbox.sent();
+        outbox.push("三つ目".into(), IdempotencyKey("k3".into()));
+        assert_eq!(kept("", false, &outbox), Some(("三つ目".into(), false)));
         // 書きかけの文にもう付いていた印は、残す。
         assert_eq!(
             kept("前の文", true, &outbox),
-            Some(("二つ目\n\n前の文".into(), true))
+            Some(("三つ目\n\n前の文".into(), true))
         );
         // 送り終えていれば、下書きには触らない。
         let empty = Outbox::default();
-        assert_eq!(kept_on_leave("書きかけ", true, &empty, false), None);
+        assert_eq!(
+            kept_on_leave("書きかけ", true, &Carried::default(), &empty, false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_text_sent_from_a_marked_field_keeps_the_mark() {
+        use deck_api::IdempotencyKey;
+        let mut carried = Carried::default();
+        carried.sent_from_field("直して\n", true);
+        // 初めて送っている途中でも、人が送り直した文は残す。
+        let mut outbox = Outbox::default();
+        outbox.push("直して\n".into(), IdempotencyKey("k1".into()));
+        let kept = kept_on_leave("", false, &carried, &outbox, true).unwrap();
+        assert_eq!((kept.text.as_str(), kept.maybe_sent), ("直して\n", true));
+        // ほかの文とつないで戻っても分かる。文の一部が同じだけなら、付けない。
+        assert!(carried.found_in("前の文\n\n直して"));
+        assert!(!carried.found_in("これも直して"));
+        assert!(!carried.found_in("直してほしい"));
+        // 文の前後に空白（半角・全角）があっても、戻る文は欄のままなので分かる。
+        for sent in ["直して ", "直して\u{3000}", "  直して", "直して \r\n"] {
+            let mut carried = Carried::default();
+            carried.sent_from_field(sent, true);
+            assert!(carried.found_in(sent), "{sent:?}");
+            assert!(carried.found_in(&format!("{sent}\n\n次の文")), "{sent:?}");
+        }
+        // 注意のない欄から同じ文を送ったら、控えは捨てる。
+        carried.sent_from_field("直して", false);
+        assert!(!carried.found_in("直して"));
     }
 }

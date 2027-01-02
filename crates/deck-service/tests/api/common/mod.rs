@@ -1499,6 +1499,7 @@ impl Harness {
                     cache_read_tokens: 0,
                     cost_usd: 0.0,
                 },
+                models: Vec::new(),
             }),
             DeckEvent::SessionUpdated(idle),
         ]);

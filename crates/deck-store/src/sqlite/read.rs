@@ -894,6 +894,7 @@ fn read_turn(row: &Row<'_>) -> Result<TurnFinished, StoreError> {
             cache_read_tokens: row.get("cache_read_tokens")?,
             cost_usd: row.get("cost_usd")?,
         },
+        models: Vec::new(),
     })
 }
 

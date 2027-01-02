@@ -1,0 +1,19 @@
+{
+  "runs": [
+    {
+      "noticed_at": "2026-12-01T10:30:00Z",
+      "running_since": "2026-12-01T10:00:00Z",
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "threshold_minutes": 30,
+      "track": "tr6a1f0000-0123456789abcdef"
+    },
+    {
+      "ended_at": "2026-12-01T09:50:00Z",
+      "noticed_at": "2026-12-01T09:35:00Z",
+      "running_since": "2026-12-01T09:05:00Z",
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "threshold_minutes": 30,
+      "track": "tr6a1f0000-0123456789abcdef"
+    }
+  ]
+}

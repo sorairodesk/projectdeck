@@ -32,12 +32,9 @@ pub(super) fn dispatch(
         IdeaRoute::SetIdeaIssueSetting => {
             json(service.set_idea_issue_setting(body(headers, payload)?)?)
         }
-        // 型とルートだけを先に入れた（#3014）。保存と読み出しは #203 の実装で入れる。
-        IdeaRoute::GetIdeaConfidenceSettings | IdeaRoute::SetIdeaConfidenceSetting => {
-            Err(crate::service::api_error(
-                ApiErrorKind::Conflict,
-                "確度のしきい値の設定は、まだ対応していない",
-            ))
+        IdeaRoute::GetIdeaConfidenceSettings => json(service.idea_confidence_settings()?),
+        IdeaRoute::SetIdeaConfidenceSetting => {
+            json(service.set_idea_confidence_setting(&body(headers, payload)?)?)
         }
     }
 }
