@@ -429,7 +429,8 @@ pub(crate) fn board_tools() -> Value {
                 "properties": {
                     "number": number_property(),
                     "recommend": { "type": "string", "enum": ["adopt", "hold", "decline"], "description": "勧め（採用・保留・見送り）" },
-                    "text": { "type": "string", "description": "精査の本文（Markdown）。良い点、悪い点、手間、依存、重複・まとめる候補、勧めの理由（1〜2行）" },
+                    "text": { "type": "string", "description": "精査の本文（Markdown）。良い点、悪い点、手間、依存、重複・まとめる候補、勧めの理由（1〜2行）。確度を付けるときは、その根拠も書く" },
+                    "confidence": { "type": "integer", "minimum": 0, "maximum": 100, "description": "勧めの確度（0〜100 の整数、自己申告の目安）。いつも付ける。省くと「確度なし」で、自動では何も進まない" },
                     "by": { "type": "string", "description": "書いたエージェントの名前（英小文字・数字・-。例: muse）。省くと cloud" },
                 },
                 "required": ["number", "recommend", "text"],

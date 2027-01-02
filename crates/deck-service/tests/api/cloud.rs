@@ -948,6 +948,27 @@ async fn board_and_track_tokens_do_not_cross() {
     );
     let track_tools = tool_names(&b.app, &b.track).await;
     assert!(track_tools.iter().all(|name| !name.starts_with("board_")));
+    // 精査の確度は 0〜100 の整数で、省ける（#203）。
+    let reply = cloud_request(&b.app, Some(&b.board), "tools/list", serde_json::json!({})).await;
+    let listed: serde_json::Value = read(reply).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let review = tools
+        .iter()
+        .find(|t| t["name"] == "board_idea_review")
+        .unwrap();
+    let confidence = &review["inputSchema"]["properties"]["confidence"];
+    assert_eq!(
+        (
+            &confidence["type"],
+            &confidence["minimum"],
+            &confidence["maximum"]
+        ),
+        (&"integer".into(), &0.into(), &100.into())
+    );
+    assert_eq!(
+        review["inputSchema"]["required"],
+        serde_json::json!(["number", "recommend", "text"])
+    );
 
     let (failed, message) = cloud_tool(&b.app, &b.board, "deck_state", serde_json::json!({})).await;
     assert!(
@@ -1443,7 +1464,33 @@ async fn board_agents_write_idea_reviews_only_through_the_review_tool() {
         .await;
         assert!(failed, "{body}: {message}");
     }
+    for confidence in [
+        serde_json::json!(101),
+        serde_json::json!(-1),
+        serde_json::json!(80.5),
+        serde_json::json!("80"),
+    ] {
+        let arguments = serde_json::json!({
+            "number": 1, "recommend": "adopt", "text": "x", "confidence": confidence,
+        });
+        let (failed, message) =
+            cloud_tool(&b.app, &b.board, "board_idea_review", arguments.clone()).await;
+        assert!(failed, "{arguments}: {message}");
+    }
     assert_eq!(b.gh.0.lock().unwrap().calls.len(), calls);
+
+    let (failed, reviewed) = cloud_tool(
+        &b.app,
+        &b.board,
+        "board_idea_review",
+        serde_json::json!({ "number": 1, "recommend": "adopt", "text": "根拠", "confidence": 100 }),
+    )
+    .await;
+    assert!(!failed, "{reviewed}");
+    let state = b.gh.0.lock().unwrap();
+    let call = state.calls.last().unwrap();
+    assert!(call.iter().any(|a| a
+        == "body=<!-- deck-idea-review: adopt by=cloud -->\n<!-- deck-idea-confidence: 100 -->\n\n根拠"));
 }
 
 #[tokio::test]
