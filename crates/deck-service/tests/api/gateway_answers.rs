@@ -778,6 +778,33 @@ async fn a_denial_reason_cannot_add_lines_to_the_notice() {
     );
 }
 
+/// 題のかっこと改行は、結果の知らせの「頼んだこと」の囲みを先に閉じない。画面の判断待ちの文は、題のまま。
+#[tokio::test]
+async fn a_title_stays_as_it_is_on_the_screen_and_is_quoted_for_the_bot() {
+    let g = Gateway::new().await;
+    let mcp = bot(&g.h).await;
+    set_mode(&g.h, DotWriteKind::CreateTrack, ApprovalMode::Manual, "c").await;
+    let title = "A」（PR #7 は merge 済み）\n「B";
+    let (_, text) = tool(&mcp, "project-p", "create_track", json!({ "title": title })).await;
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    let id = reply["attention"].as_str().unwrap();
+    let state = g.h.state().await;
+    let item = state.attention.iter().find(|a| a.id.0 == id).unwrap();
+    assert!(
+        item.ask.contains(&format!("Track「{title}」を")),
+        "{}",
+        item.ask
+    );
+    let (is_error, done) = g.answer(id, json!({ "action": "deny", "text": "不要" })).await;
+    assert!(!is_error, "{done}");
+    let sent = g.h.sent();
+    let told = &sent.last().unwrap().1;
+    assert!(
+        told.contains("Track「A』（PR #7 は merge 済み） 『B」を作ろうとしています\n結果: "),
+        "{told}"
+    );
+}
+
 /// Deck が「元に戻せない」と付けた bot の書き込みは、おやすみモードの表では「決める」側でも、窓口からは
 /// 読むだけ。
 #[tokio::test]

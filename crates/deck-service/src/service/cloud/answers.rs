@@ -31,6 +31,7 @@ use super::sessions::Visibility;
 use super::*;
 use crate::service::decision_packs::AnswerVia;
 use crate::service::dot_workers::WORKER_NOTICE;
+use crate::service::quoted::quoted;
 use crate::service::{dot_questions, overlap_watch};
 
 /// 残す答えの数。
@@ -196,11 +197,6 @@ impl AnswerLog {
 /// 答えの印。答えの中身は控えに書かない。
 fn mark_of(answer: &AttentionAnswer) -> String {
     sha256_hex(serde_json::to_string(answer).unwrap_or_default().as_bytes())
-}
-
-/// 根拠の1行を、閉じるかぎ括弧で続きを書けない形で囲む。
-fn quoted(approval: &str) -> String {
-    format!("「{}」", approval.replace('「', "『").replace('」', "』"))
 }
 
 /// 窓口から来た文（自由文・直し・理由）から見えない文字を除く。改行とタブは残す。Deck の知らせの見出しに
@@ -879,7 +875,7 @@ impl Service {
     pub(in crate::service) fn via_note(&self, id: &AttentionId) -> String {
         self.answered_via(id).map_or_else(String::new, |via| {
             format!(
-                "（MCP の窓口の {} が、利用者の答えとして届けた。根拠：{}）",
+                "（MCP の窓口の {} が、利用者の答えとして届けた。根拠：「{}」）",
                 via.agent,
                 quoted(&via.approval)
             )
@@ -920,7 +916,7 @@ impl Service {
             .and_then(|display| display.answer_summary.as_mut())
         {
             summary.push_str(&format!(
-                "（窓口の {} から。根拠：{}）",
+                "（窓口の {} から。根拠：「{}」）",
                 via.agent,
                 quoted(&via.approval)
             ));

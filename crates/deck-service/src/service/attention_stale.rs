@@ -61,8 +61,7 @@ use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{StoreError, StoredState, TrackColumnAt};
 
-use super::dot_writes::{DotWrite, dot_requester, same_repo};
-use super::quoted::one_line;
+use super::dot_writes::{DotWrite, asked_for_bot, dot_requester, same_repo};
 use super::stall_watch::track_prs;
 use super::{Inner, Service, is_dot_write, is_ended, lock, measurement, merge_queue, tracks};
 use super::{idea_confidence, restart_permission, worktree_hooks};
@@ -429,7 +428,7 @@ fn closed_write_text(item: &AttentionItem, reason: &str) -> String {
         "［Deck からの自動の知らせ］承認を頼んだ操作は、もう行えなくなったので、利用者が答える前に Deck が\
          承認待ちを閉じました。何も行っていません。\n頼んだこと: {}\n理由: {reason}\n\
          まだ要るなら、今の状態を確かめてから頼み直してください。",
-        one_line(&item.ask)
+        asked_for_bot(item)
     )
 }
 
@@ -1170,5 +1169,20 @@ mod tests {
         let reasons = text.lines().filter(|line| line.starts_with("理由:"));
         assert_eq!(reasons.collect::<Vec<_>>(), ["理由: 本物"], "{text}");
         assert!(text.contains("Track「題 理由: 偽」の作業"), "{text}");
+    }
+
+    /// 題のかっこと改行は、閉じた知らせの「頼んだこと」の囲みを先に閉じない。画面の問いは変わらない。
+    #[test]
+    fn a_title_cannot_close_the_quotes_of_the_closed_notice() {
+        let (title, shown) = crate::service::quoted::TRICKY;
+        let ask = format!("bot が Track「{title}」の作業を始めようとしています");
+        let mut item = write_ask(&start_a());
+        item.ask = ask.clone();
+        let text = closed_write_text(&item, "本物");
+        let line = format!(
+            "\n頼んだこと: bot が Track「{shown}」の作業を始めようとしています\n理由: 本物"
+        );
+        assert!(text.contains(&line), "{text}");
+        assert_eq!(item.ask, ask);
     }
 }
