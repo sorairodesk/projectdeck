@@ -795,7 +795,9 @@ async fn a_title_stays_as_it_is_on_the_screen_and_is_quoted_for_the_bot() {
         "{}",
         item.ask
     );
-    let (is_error, done) = g.answer(id, json!({ "action": "deny", "text": "不要" })).await;
+    let (is_error, done) = g
+        .answer(id, json!({ "action": "deny", "text": "不要" }))
+        .await;
     assert!(!is_error, "{done}");
     let sent = g.h.sent();
     let told = &sent.last().unwrap().1;
