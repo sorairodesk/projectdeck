@@ -15,6 +15,9 @@
 //! - 独立レビュー（`merge_queue/review_costs.rs`、#2832）も同じように、企画の行と、実行役の
 //!   「独立レビュー / モデル」の行に足す。費用もトークンも分からない回は数えない。予算の決まりと費用の
 //!   見張りが使う台帳（[`Service::work_cost_ledger`]）には入れない。
+//! - 看板のカードに出す Track の累計は、下位の [`run_cost`] が数える。
+
+pub(super) mod run_cost;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 

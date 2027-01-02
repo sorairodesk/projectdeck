@@ -1713,6 +1713,21 @@ impl DeckStore for MemoryStore {
             .collect())
     }
 
+    fn finished_turns_after(
+        &self,
+        after: Rev,
+    ) -> Result<Vec<(Rev, deck_api::TurnFinished)>, StoreError> {
+        Ok(self
+            .events
+            .iter()
+            .filter(|e| e.rev > after)
+            .filter_map(|e| match &e.event {
+                DeckEvent::TurnFinished(turn) => Some((e.rev, turn.clone())),
+                _ => None,
+            })
+            .collect())
+    }
+
     fn track_columns(
         &self,
         since: deck_api::Timestamp,

@@ -1086,6 +1086,12 @@ pub trait DeckStore:
         since: Timestamp,
         until: Timestamp,
     ) -> Result<Vec<(Timestamp, deck_api::TurnFinished)>, StoreError>;
+    /// `after` より後の版で終わったターンを、版の古い順に読む。Track の実行の費用の累計（#2832）が、
+    /// 増えた分だけを足すのに使う。
+    fn finished_turns_after(
+        &self,
+        after: Rev,
+    ) -> Result<Vec<(Rev, deck_api::TurnFinished)>, StoreError>;
     /// Track の列の移り変わりを、期間 `[since, until)` の分だけ版の古い順に読む。Track ごとの時間の
     /// 使い方（#254）が使う。期間の前からある Track は、`since` より前の最後の版を `at` を `since` に
     /// 直して先に入れる（期間の始めの列が分かるように）。版は消さないので、昔の期間も同じ答えになる。

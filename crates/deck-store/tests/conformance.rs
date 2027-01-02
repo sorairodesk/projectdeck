@@ -2235,6 +2235,14 @@ fn finished_turns_are_read_by_the_time_they_ended() {
         ]
     );
     assert!(sqlite.finished_turns(at(31), at(40)).unwrap().is_empty());
+
+    // 版の後ろだけを読む口は、時刻で読んだ全部と同じ並びで、読んだ版の後は空。
+    let all = sqlite.finished_turns_after(Rev(0)).unwrap();
+    assert_eq!(all, memory.finished_turns_after(Rev(0)).unwrap());
+    assert_eq!(all.len(), 4);
+    let (second, last) = (all[1].0, all[3].0);
+    assert_eq!(sqlite.finished_turns_after(second).unwrap(), all[2..]);
+    assert!(sqlite.finished_turns_after(last).unwrap().is_empty());
 }
 
 #[test]

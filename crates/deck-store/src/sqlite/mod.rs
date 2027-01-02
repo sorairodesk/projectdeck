@@ -730,6 +730,13 @@ impl DeckStore for SqliteStore {
         read::finished_turns(&self.connection, since, until)
     }
 
+    fn finished_turns_after(
+        &self,
+        after: Rev,
+    ) -> Result<Vec<(Rev, deck_api::TurnFinished)>, StoreError> {
+        read::finished_turns_after(&self.connection, after)
+    }
+
     fn track_columns(
         &self,
         since: deck_api::Timestamp,
@@ -890,6 +897,72 @@ mod tests {
             Ok(entries) => entries.count(),
             Err(_) => 0,
         }
+    }
+
+    fn finished(models: &[&str]) -> DeckEvent {
+        DeckEvent::TurnFinished(deck_api::TurnFinished {
+            session: SessionId("s".into()),
+            turn_id: None,
+            is_error: false,
+            stop_reason: None,
+            duration_ms: 1,
+            usage: deck_api::Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: 0,
+                cost_usd: 0.5,
+            },
+            models: models.iter().map(ToString::to_string).collect(),
+        })
+    }
+
+    fn read_models(store: &SqliteStore) -> Vec<(f64, Vec<String>)> {
+        store
+            .finished_turns_after(Rev(0))
+            .unwrap()
+            .into_iter()
+            .map(|(_, turn)| (turn.usage.cost_usd, turn.models))
+            .collect()
+    }
+
+    #[test]
+    fn a_turn_without_models_is_kept_as_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteStore::open(location(dir.path())).unwrap();
+        let now = Timestamp::from_unix_secs(1).unwrap();
+        store.commit(now, vec![finished(&[])]).unwrap();
+        let kept: Option<String> = store
+            .connection
+            .query_row("SELECT models FROM turns_finished", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, None);
+        assert_eq!(read_models(&store), [(0.5, Vec::new())]);
+    }
+
+    #[test]
+    fn unreadable_models_do_not_hide_the_cost_of_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteStore::open(location(dir.path())).unwrap();
+        let now = Timestamp::from_unix_secs(1).unwrap();
+        for broken in ["[\"a\"", "{\"a\":1}", "[1]"] {
+            store.commit(now, vec![finished(&["m"])]).unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE turns_finished SET models = ?1
+                     WHERE rev = (SELECT max(rev) FROM turns_finished)",
+                    [broken],
+                )
+                .unwrap();
+        }
+        assert_eq!(read_models(&store), vec![(0.5, Vec::new()); 3]);
+        let by_time = store
+            .finished_turns(
+                Timestamp::from_unix_secs(0).unwrap(),
+                Timestamp::from_unix_secs(2).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(by_time.len(), 3);
     }
 
     #[test]
