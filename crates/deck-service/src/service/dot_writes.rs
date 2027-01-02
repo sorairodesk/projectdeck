@@ -133,6 +133,9 @@ pub(super) enum DotWrite {
         track: TrackId,
         issues: Vec<GitHubItem>,
         recommend: IdeaRecommendation,
+        /// 確度（0〜100）。前の版の承認待ちにはない。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confidence: Option<u8>,
         text: String,
     },
 }
@@ -310,6 +313,7 @@ struct CreateIssueArgs {
 struct ReviewIdeaArgs {
     track: TrackId,
     recommend: IdeaRecommendation,
+    confidence: Option<u8>,
     text: String,
 }
 
@@ -1430,6 +1434,9 @@ impl Service {
                 if text.is_empty() {
                     return Err(invalid("text（精査の本文）を書く"));
                 }
+                if args.confidence.is_some_and(|confidence| confidence > 100) {
+                    return Err(invalid("confidence は 0〜100 の整数にする"));
+                }
                 if text.chars().count() > MAX_REVIEW_CHARS {
                     return Err(invalid(format!("text は {MAX_REVIEW_CHARS} 文字まで")));
                 }
@@ -1466,6 +1473,7 @@ impl Service {
                         track: track.id.clone(),
                         issues,
                         recommend: args.recommend,
+                        confidence: args.confidence,
                         text,
                     }),
                 })
@@ -2024,6 +2032,7 @@ impl Service {
                 track,
                 issues,
                 recommend,
+                confidence,
                 text,
                 ..
             } => {
@@ -2045,7 +2054,12 @@ impl Service {
                     ));
                 }
                 // 精査は目印つきのコメント。読むのは次の取得（Issue の更新時刻が進むので読み直す）。
-                let body = deck_api::idea_review_comment(*recommend, "dot", text);
+                let body = match confidence {
+                    Some(confidence) => {
+                        deck_api::idea_review_comment_scored(*recommend, "dot", *confidence, text)
+                    }
+                    None => deck_api::idea_review_comment(*recommend, "dot", text),
+                };
                 let permit = self.bot_generation();
                 let mut written = Vec::new();
                 for item in targets {

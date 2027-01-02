@@ -247,6 +247,7 @@ fn writes() -> Vec<DotWrite> {
             project: project(),
             track: t(),
             issues,
+            confidence: None,
             recommend: IdeaRecommendation::Adopt,
             text: "精査".into(),
         });
@@ -503,6 +504,7 @@ fn a_review_stays_within_the_bots_project() {
         project: ProjectId("p".into()),
         track: TrackId("t".into()),
         issues: vec![issue(9)],
+        confidence: None,
         recommend: IdeaRecommendation::Adopt,
         text: "精査".into(),
     };

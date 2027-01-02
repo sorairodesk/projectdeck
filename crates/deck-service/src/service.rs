@@ -1758,7 +1758,9 @@ impl Service {
     /// 企画と作業を取得して、変わったものを記録する。取得中は保存のロックを持たない。
     pub fn poll_works(&self) -> Result<(), StoreError> {
         self.follow_fixed_file();
-        self.fetch_works_locked(&mut lock(&self.works_fetched_at))
+        self.fetch_works_locked(&mut lock(&self.works_fetched_at))?;
+        self.sort_ideas_by_new_reviews();
+        Ok(())
     }
 
     /// 要求を受けて企画と作業を取り直し、取得元の状態を返す。取得中なら終わるのを待つ。
@@ -1770,6 +1772,7 @@ impl Service {
         let fetch = fetched_at.is_none_or(|at| at.secs_until(self.clock.now()) >= REFRESH_MIN_SECS);
         if fetch {
             self.fetch_works_locked(&mut fetched_at)?;
+            self.sort_ideas_by_new_reviews();
         }
         // 画面の更新操作のあとは、作業の詳細も取り直す。
         lock(&self.details).clear();
