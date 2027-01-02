@@ -1,6 +1,7 @@
 use deck_api::{
-    ApprovalMode, CreateIdeaRequest, Idea, IdeaId, IdeaIssueSetting, IdeaList, IdeaRoute,
-    IdempotencyKey, ProjectId, PromoteIdeaRequest, SetIdeaIssueSettingRequest, UpdateIdeaRequest,
+    ApprovalMode, CreateIdeaRequest, Idea, IdeaConfidenceSetting, IdeaConfidenceSettingList,
+    IdeaId, IdeaIssueSetting, IdeaList, IdeaRoute, IdempotencyKey, ProjectId, PromoteIdeaRequest,
+    SetIdeaConfidenceSettingRequest, SetIdeaIssueSettingRequest, UpdateIdeaRequest,
 };
 
 use super::{ClientError, json_call, json_text};
@@ -73,4 +74,22 @@ pub async fn set_idea_issue_setting(
         idempotency_key: key,
     })?;
     json_call("POST", IdeaRoute::SetIdeaIssueSetting.path(), Some(body)).await
+}
+
+/// 企画ごとの精査の確度のしきい値（`GET /v2/idea-confidence-settings`、#203）。
+pub async fn fetch_idea_confidence_settings() -> Result<IdeaConfidenceSettingList, ClientError> {
+    json_call("GET", IdeaRoute::GetIdeaConfidenceSettings.path(), None).await
+}
+
+/// しきい値を保存する（`POST /v2/idea-confidence-settings`）。省くと外す。
+pub async fn set_idea_confidence_setting(
+    request: &SetIdeaConfidenceSettingRequest,
+) -> Result<IdeaConfidenceSetting, ClientError> {
+    let body = json_text(request)?;
+    json_call(
+        "POST",
+        IdeaRoute::SetIdeaConfidenceSetting.path(),
+        Some(body),
+    )
+    .await
 }

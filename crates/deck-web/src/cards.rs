@@ -198,6 +198,31 @@ pub struct IdeaEntry {
     pub review: Option<(&'static str, &'static str)>,
     /// 続いている保留の期限。保留がなければ `None`。
     pub held_until: Option<Timestamp>,
+    /// いちばん新しい精査の確度（#203）。一括の判定の確度は入れない。
+    pub confidence: Option<u8>,
+    /// 精査済みの印。サービスが決めたものをそのまま出す。
+    pub vetted: bool,
+}
+
+impl IdeaEntry {
+    /// 精査の札（`data-ui`、色のクラス、文言）。確度がないことも、色でなく文で出す。
+    pub fn chips(&self) -> Vec<(&'static str, &'static str, String)> {
+        let review = self
+            .review
+            .map(|(label, class)| ("idea-review", class, label.to_owned()));
+        let confidence = self.confidence.map_or_else(
+            || "精査の確度なし".to_owned(),
+            |confidence| format!("精査の確度 {confidence}%"),
+        );
+        let vetted = self
+            .vetted
+            .then(|| ("idea-vetted", "chip", "✓ 精査済み".to_owned()));
+        review
+            .into_iter()
+            .chain([("idea-confidence", "chip", confidence)])
+            .chain(vetted)
+            .collect()
+    }
 }
 
 /// AI の精査の勧めの札。勧めは AI の意見なので、利用者の判断（保留の札）と色を分ける。
@@ -1471,15 +1496,16 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
         model: card.track.model.clone(),
         lanes: lane_entry(snapshot, card),
         proposed_by: card.display.proposed_by.clone(),
-        idea: card
-            .display
-            .idea
-            .as_ref()
-            .filter(|_| card.track.column == Column::Idea)
-            .map(|idea| IdeaEntry {
-                review: idea.recommend.map(recommend_chip),
-                held_until: idea.held_until,
-            }),
+        // 精査も保留もない Idea はサービスが欄を省くが、「確度なし」は出す。
+        idea: (card.track.column == Column::Idea).then(|| {
+            let idea = card.display.idea.as_ref();
+            IdeaEntry {
+                review: idea.and_then(|i| i.recommend).map(recommend_chip),
+                held_until: idea.and_then(|i| i.held_until),
+                confidence: idea.and_then(|i| i.confidence),
+                vetted: idea.is_some_and(|i| i.vetted),
+            }
+        }),
     }
 }
 
@@ -3182,10 +3208,15 @@ mod tests {
     fn idea_cards_show_the_review_and_the_hold_only_in_the_idea_column() {
         let mut state = snapshot(vec![], vec![], vec![]);
         state.tracks = vec![track("t", "p", Column::Idea, vec![])];
-        assert_eq!(
-            board_cards(&state, "p", Column::Idea, at(), true)[0].idea,
-            None
-        );
+        // 精査のない Idea にも「確度なし」を出す。
+        let labels = |state: &StateSnapshot| -> Vec<String> {
+            let idea = board_cards(state, "p", Column::Idea, at(), true)[0]
+                .idea
+                .clone();
+            let chips = idea.map(|idea| idea.chips()).unwrap_or_default();
+            chips.into_iter().map(|(_, _, label)| label).collect()
+        };
+        assert_eq!(labels(&state), ["精査の確度なし"]);
         let until = Timestamp::parse_rfc3339("2027-01-15T00:00:00Z").unwrap();
         state.tracks[0].display.idea = Some(deck_api::CardIdea {
             recommend: Some(IdeaRecommendation::Decline),
@@ -3198,7 +3229,16 @@ mod tests {
             Some(IdeaEntry {
                 review: Some(("精査：見送りを勧める", "chip chip-warn")),
                 held_until: Some(until),
+                confidence: None,
+                vetted: false,
             })
+        );
+        let idea = state.tracks[0].display.idea.as_mut().unwrap();
+        idea.confidence = Some(85);
+        idea.vetted = true;
+        assert_eq!(
+            labels(&state),
+            ["精査：見送りを勧める", "精査の確度 85%", "✓ 精査済み"]
         );
         // 採用して Todo に移ったカードには、古い値が残っていても出さない。
         state.tracks[0].track.column = Column::Todo;
