@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use deck_api::{AttentionId, AttentionItem};
 use leptos::prelude::*;
 
-use crate::answer::suggestion::{self as logic, Batch, Stage, Target};
+use crate::answer::suggestion::{self as logic, Batch, Stage};
 use crate::client;
 use crate::sync::Shared;
 use crate::view::lazy_part::{Part, split_fn};
@@ -37,27 +37,20 @@ impl Bulk {
 
     /// 選んだ件で確かめを出す。1件も選んでいなければ何もしない。
     fn ask(self, shared: Shared, items: Memo<Vec<AttentionItem>>, index: u32) {
-        let targets: Vec<Target> = self.selected.with_untracked(|selected| {
+        let batch = self.selected.with_untracked(|selected| {
             items.with_untracked(|items| {
-                items
-                    .iter()
-                    .filter(|item| selected.contains(&item.id))
-                    .map(|item| Target {
-                        title: title(shared, item),
-                        item: item.clone(),
-                        key: client::new_key(),
-                        result: None,
-                    })
-                    .collect()
+                Batch::pick(
+                    items,
+                    selected,
+                    index,
+                    self.reason.get_untracked(),
+                    |item| title(shared, item),
+                    client::new_key,
+                )
             })
         });
-        if !targets.is_empty() {
-            let reason = self.reason.get_untracked();
-            self.stage.set(Stage::Confirm(Batch {
-                index,
-                reason,
-                targets,
-            }));
+        if let Some(batch) = batch {
+            self.stage.set(Stage::Confirm(batch));
         }
     }
 
@@ -213,20 +206,8 @@ fn pick_view(shared: Shared, items: Memo<Vec<AttentionItem>>, bulk: Bulk) -> Any
     .into_any()
 }
 
-fn decision_label(index: u32) -> &'static str {
-    if index == logic::APPROVE {
-        "精査済みにする"
-    } else {
-        "精査済みにしない"
-    }
-}
-
 fn confirm_view(bulk: Bulk, batch: Batch) -> AnyView {
-    let head = format!(
-        "次の {} 件を「{}」で答えます。",
-        batch.targets.len(),
-        decision_label(batch.index)
-    );
+    let head = batch.confirm_head();
     let reason = batch.reason.trim();
     let reason = (!reason.is_empty()).then(|| format!("理由：{reason}"));
     view! {
@@ -251,7 +232,7 @@ fn confirm_view(bulk: Bulk, batch: Batch) -> AnyView {
 
 fn done_view(bulk: Bulk, batch: &Batch) -> AnyView {
     let (done, failed) = batch.outcome();
-    let label = decision_label(batch.index);
+    let label = logic::decision_label(batch.index);
     let retry = !failed.is_empty();
     let done = (!done.is_empty()).then(|| {
         view! {

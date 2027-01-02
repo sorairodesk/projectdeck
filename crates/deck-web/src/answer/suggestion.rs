@@ -3,8 +3,11 @@
 //! まとめて判断する専用のルートはないので、1件ずつの答えのルートを順に呼ぶ。件ごとの鍵は、確かめを出した
 //! ときに決め、やり直しでも同じものを使う（届いていた答えは、二重に記録されない）。
 
+use std::collections::HashSet;
+
 use deck_api::{
-    AttentionAnswer, AttentionId, AttentionItem, ChoiceAnswer, IdeaRecommendation, IdempotencyKey,
+    AttentionAnswer, AttentionId, AttentionItem, ChoiceAnswer, IdeaRecommendation, IdeaSuggestion,
+    IdempotencyKey,
 };
 
 /// 「精査済みにする」の添字（サービスの選択肢の並び）。
@@ -24,6 +27,15 @@ pub fn recommend_label(recommend: IdeaRecommendation) -> &'static str {
     }
 }
 
+/// 提案の欄の見出し（確度と勧め）。
+pub fn head(found: &IdeaSuggestion) -> String {
+    format!(
+        "確度 {}%・勧め：{}",
+        found.confidence,
+        recommend_label(found.recommend)
+    )
+}
+
 /// 提案への答え。理由は前後の空白を落とし、空なら付けない。
 pub fn answer(index: u32, reason: &str) -> AttentionAnswer {
     let reason = reason.trim();
@@ -32,6 +44,15 @@ pub fn answer(index: u32, reason: &str) -> AttentionAnswer {
         edits: None,
         reason: (!reason.is_empty()).then(|| reason.to_owned()),
     })
+}
+
+/// まとめての判断で出す、答えの名前。
+pub fn decision_label(index: u32) -> &'static str {
+    if index == APPROVE {
+        "精査済みにする"
+    } else {
+        "精査済みにしない"
+    }
 }
 
 /// まとめて判断するうちの1件。
@@ -55,6 +76,41 @@ pub struct Batch {
 }
 
 impl Batch {
+    /// 選んだ件だけを、画面の並びのまま確かめに載せる。1件も選んでいなければ `None`。
+    pub fn pick(
+        items: &[AttentionItem],
+        selected: &HashSet<AttentionId>,
+        index: u32,
+        reason: String,
+        title: impl Fn(&AttentionItem) -> String,
+        mut key: impl FnMut() -> IdempotencyKey,
+    ) -> Option<Self> {
+        let targets: Vec<Target> = items
+            .iter()
+            .filter(|item| selected.contains(&item.id))
+            .map(|item| Target {
+                title: title(item),
+                item: item.clone(),
+                key: key(),
+                result: None,
+            })
+            .collect();
+        (!targets.is_empty()).then_some(Batch {
+            index,
+            reason,
+            targets,
+        })
+    }
+
+    /// 送る前の確かめの1行目。
+    pub fn confirm_head(&self) -> String {
+        format!(
+            "次の {} 件を「{}」で答えます。",
+            self.targets.len(),
+            decision_label(self.index)
+        )
+    }
+
     /// 送る答え。全部の件で同じ。
     pub fn answer(&self) -> AttentionAnswer {
         answer(self.index, &self.reason)
@@ -174,6 +230,37 @@ mod tests {
                 })
                 .collect(),
         })
+    }
+
+    #[test]
+    fn only_the_chosen_ones_are_confirmed_with_their_count_and_titles() {
+        let items = [item("a"), item("b"), item("c")];
+        let pick = |ids: &[&str]| {
+            let selected = ids.iter().map(|id| AttentionId((*id).to_owned())).collect();
+            Batch::pick(
+                &items,
+                &selected,
+                REJECT,
+                String::new(),
+                |item| format!("題 {}", item.id.0),
+                || IdempotencyKey("key".to_owned()),
+            )
+        };
+        // 何も選ばないうちは、確かめも出ない。
+        assert_eq!(pick(&[]), None);
+        let batch = pick(&["c", "a", "消えた件"]).unwrap();
+        assert_eq!(
+            batch.confirm_head(),
+            "次の 2 件を「精査済みにしない」で答えます。"
+        );
+        let titles: Vec<&str> = batch.targets.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["題 a", "題 c"]);
+    }
+
+    #[test]
+    fn the_head_shows_the_confidence_and_the_recommendation() {
+        let found = item("a").suggestion.unwrap();
+        assert_eq!(head(&found), "確度 40%・勧め：保留を勧める");
     }
 
     #[test]

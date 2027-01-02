@@ -421,6 +421,19 @@ pub fn parse_threshold(raw: &str) -> Result<u8, &'static str> {
         .ok_or("しきい値は 0〜100 の整数で入れてください。")
 }
 
+/// しきい値の保存で使う鍵。失敗した保存を同じ値で押し直すときは同じ鍵を返す（届いていたら、二重に
+/// 保存されない）。値を変えたら新しい鍵にする。
+pub fn threshold_key(
+    sent: Option<(Option<u8>, IdempotencyKey)>,
+    threshold: Option<u8>,
+    new_key: impl FnOnce() -> IdempotencyKey,
+) -> IdempotencyKey {
+    match sent {
+        Some((value, key)) if value == threshold => key,
+        _ => new_key(),
+    }
+}
+
 /// 今のしきい値の文。
 pub fn threshold_text(threshold: Option<u8>) -> String {
     threshold.map_or_else(
@@ -439,6 +452,16 @@ mod tests {
             assert!(super::parse_threshold(raw).is_err(), "{raw}");
         }
         assert!(super::threshold_text(None).contains("未設定"));
+    }
+
+    #[test]
+    fn pressing_save_again_with_the_same_value_reuses_the_key() {
+        let key = |name: &str| deck_api::IdempotencyKey(name.to_owned());
+        let again = |sent, value| super::threshold_key(sent, value, || key("new"));
+        assert_eq!(again(Some((Some(80), key("old"))), Some(80)), key("old"));
+        assert_eq!(again(Some((None, key("old"))), None), key("old"));
+        assert_eq!(again(Some((Some(80), key("old"))), None), key("new"));
+        assert_eq!(again(None, Some(80)), key("new"));
     }
 
     use deck_api::{IdeaId, IdeaIssue, IssueNumber, Timestamp};
