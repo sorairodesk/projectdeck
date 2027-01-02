@@ -2658,7 +2658,8 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	/// 頼んだエージェントに渡せる判断待ち（[`AttentionDisplay::can_edit`]）にだけ使える。
 	public let edits: String?
 	/// この答えを選んだ理由。まとめて判断しても、判断待ち1件ごとに持つ。記録に残すための欄で、ない答え（前の
-	/// 版を含む）は理由なし。保存の実装（#203）が入るまでは残らない。
+	/// 版を含む）は理由なし。複数の提案をまとめて判断するときは、同じ答えと理由を
+	/// 判断待ち1件ずつに送る（まとめて送るルートはない）。
 	public let reason: String?
 
 	public init(indexes: [UInt32], edits: String?, reason: String?) {
@@ -5482,7 +5483,9 @@ public struct IdeaList: Codable, Sendable, Equatable, Hashable {
 public struct IdeaReview: Codable, Sendable, Equatable, Hashable {
 	/// 勧め。
 	public let recommend: IdeaRecommendation
-	/// 精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。
+	/// 精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。確度のある
+	/// 精査では、これが確度の根拠にもなる（提案にするときは [`crate::IdeaSuggestion::rationale_markdown`] に
+	/// 入れる）。
 	public let text_markdown: String
 	/// 書いたエージェントの名前（目印に書いたもの。`muse`、`dot` など）。書いていなければ省く。
 	public let by: String?
@@ -5492,7 +5495,7 @@ public struct IdeaReview: Codable, Sendable, Equatable, Hashable {
 	public let url: String
 	/// 確度（0〜100、エージェントの自己申告）。目安であって、権限の境界ではない。自動で進めるのは
 	/// 「精査済み」の印（[`CardIdea::vetted`]）までで、採用は利用者だけが決める。この欄のない精査（前の版を
-	/// 含む）は「確度なし」として省き、自動で進めない。
+	/// 含む）は「確度なし」として省き、自動で進めない。コメントでの書き方は [`idea_review_comment_scored`]。
 	public let confidence: UInt8?
 
 	public init(recommend: IdeaRecommendation, text_markdown: String, by: String?, at: Date, url: String, confidence: UInt8?) {

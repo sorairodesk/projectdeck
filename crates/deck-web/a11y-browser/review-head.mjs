@@ -9,6 +9,7 @@
 // 古いと言って取り直せること、狭い画面で横にはみ出さないこと、axe の違反がないこと。
 // 画面ごとに分けたビルド（#520）を渡すと、「変更」の部品を押すまで読まないことと、読めないときにわけと「もう一度」を出すことも見る。
 // 画面の写真を review-head/ に残す（見た目の確かめに使う）。
+// チェックポイントからの差分の画面の検査（checkpoint-diff.mjs、#100）も、ここから続けて回す。
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -16,6 +17,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { checkpointDiffChecks } from "./checkpoint-diff.mjs";
 import { serve } from "./run.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -325,6 +327,8 @@ async function main() {
       assert.deepEqual(at.errors, []);
     };
   }
+
+  Object.assign(checks, checkpointDiffChecks({ browser, base, shots: SHOTS }));
 
   let failed = 0;
   for (const [name, check] of Object.entries(checks)) {

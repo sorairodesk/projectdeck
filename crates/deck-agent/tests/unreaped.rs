@@ -249,6 +249,10 @@ impl CliWriter for Writer {
 
 impl CliInput for Input {
     fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
+        // 起動のあとに聞く技能の一覧（#2431）は、この試験の台本の外。
+        if line.contains(r#""subtype":"initialize""#) {
+            return Ok(());
+        }
         if self.1.fail == Some(Fail::Write) {
             return Err(AgentError::Io("台本の失敗".into()));
         }

@@ -231,6 +231,26 @@ impl Service {
         })
     }
 
+    /// 入力欄の「/」で出す技能の一覧（#2431）。出すのは Claude Code の作業の会話だけ。CLI から取れた
+    /// 一覧は実行役がメモリにだけ持つので、終わった会話と起こし直していない会話は「まだない」になる。
+    pub fn session_skills(&self, id: &SessionId) -> Result<SessionSkillList, ApiError> {
+        let session = self.session(id)?.session;
+        let offered =
+            session.provider == Provider::ClaudeCode && session.role == Some(SessionRole::Work);
+        let (state, skills) = match offered {
+            false => (SkillListState::NotOffered, Vec::new()),
+            true => match lock(&self.runtime).skills(id) {
+                Some(skills) => (SkillListState::Ready, skills),
+                None => (SkillListState::NotYet, Vec::new()),
+            },
+        };
+        Ok(SessionSkillList {
+            session: session.id,
+            state,
+            skills,
+        })
+    }
+
     pub fn messages(
         &self,
         session: &SessionId,

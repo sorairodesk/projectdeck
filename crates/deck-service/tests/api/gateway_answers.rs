@@ -198,6 +198,15 @@ async fn the_users_choice_reaches_the_bot_with_who_brought_it() {
     }
     // 閉じた一覧（Web）と、判断の控えにも残る。
     let closed = g.closed(&id).await;
+    // 選んだ番号と修正はそのまま残り、窓口は理由を足さない。
+    assert_eq!(
+        closed.answer,
+        Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: Some("色は青で".into()),
+            reason: None,
+        }))
+    );
     let summary = closed.display.unwrap().answer_summary.unwrap();
     assert!(
         summary.contains("窓口の duet") && summary.contains(APPROVAL),
