@@ -193,7 +193,7 @@ mod tests {
     fn a_suggestion_is_not_answered_in_one_tap() {
         let mut item = item("a");
         item.display = serde_json::from_value(serde_json::json!({
-            "kind_label": "判断", "title": "問い", "one_tap": true,
+            "kind_label": "判断", "title": "問い", "can_remember": false, "one_tap": true,
         }))
         .unwrap();
         assert!(!crate::answer::answers_in_one_tap(&item));
